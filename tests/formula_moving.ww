@@ -1,0 +1,300 @@
+// import Formula, part 4 (the formula plan): moving references. Snips' RefRewriterTest and the
+// cell, formula and fill parts of SheetOpsTest, ported, give Snips' answers, but where a
+// reference marked $ meets an insert or a delete: there it follows its cell, as in Excel (Snips
+// leaves it on the place, reading what moved in). SheetOpsTest's merges, freeze split,
+// validations, filters, locks, row and column defaults and copies of a table are Snips' table's
+// own, not the library's. Then a book's edits: insert, delete, move, copy and fill, with the
+// values after each; and random edits, after each of which every cell is what a book made anew
+// from the same formulas gives, and after an insert, what it was. Quick (WW_TEST_QUICK=1, under
+// GC stress): 60 random edits of the 600.
+import Formula.*
+
+val quick = Program.environment["WW_TEST_QUICK"] == "1"
+
+// ---- Snips' sheets, for RefRewriterTest ----
+// A one-part path is a sheet (T1, t1) of the formula's own document (D1 in D1.T5a), else a name;
+// two parts a document and its sheet.
+fun canon(s : string, letter : char) : string? {
+  if (s.size < 2 or s[0].upper() != letter) { return null }
+  var i = 1
+  while (i < s.size and s[i].isDigit()) { i += 1 }
+  if (i == 1) { return null }
+  for (j in i..<s.size) { if (!s[j].isLetter()) { return null } }
+  return "$letter" + s[1..<i] + s[i..].lower()
+}
+
+fun snipsSheet(self : string?, path : List<string>, names : Map<string, string>) : string? {
+  if (path.isEmpty()) { return self }
+  if (path.size == 1) {
+    val t = canon(path[0], 'T')
+    if (t == null) { return names[path[0]] }
+    if (self != null and self!!.contains('.')) {
+      val doc = canon(self!![0..<self!!.indexOf('.')], 'D')
+      if (doc != null) { return doc!! + "." + t!! }
+    }
+    return t
+  }
+  if (path.size == 2) {
+    val d = canon(path[0], 'D')
+    val t = canon(path[1], 'T')
+    return d != null and t != null ? d!! + "." + t!! : null
+  }
+  return null
+}
+
+val snips : (string?, List<string>) -> string? = { self, path -> snipsSheet(self, path, {:}) }
+val cols = FormulaAxis.columns
+val rows = FormulaAxis.rows
+
+// ---- RefRewriterTest: inserting and deleting ----
+
+// A column inserted at B of T1, the formula in T1; $ follows its cell.
+fun s1(f : string) : string => FormulaReferences.shift(f, "T1", cols, 1, 1, "T1", snips)
+print(s1("=A1"), s1("=B1"), s1("=\$B\$1"), s1("=A1:B3"), s1("=sum(A1:B1)"))   // expect: =A1 =C1 =$C$1 =A1:C3 =sum(A1:C1)
+// Row 1 deleted: a later row moves up, the deleted one is #REF!, $ or not.
+fun s2(f : string) : string => FormulaReferences.shift(f, "T1", rows, 0, -1, "T1", snips)
+print(s2("=A2"), s2("=A1"), s2("=A\$1"), s2("=A\$2"))   // expect: =A1 =#REF! =#REF! =A$1
+// Only references to the edited sheet change.
+print(FormulaReferences.shift("=T1.A1 + A1", "T1", cols, 0, 1, "T2", snips))   // expect: =T1.B1 + A1
+// Snips' cell looks (#bg=heat(B1)) are its own; each of their formulas is rewritten alike.
+print(FormulaReferences.shift("=A1", "T1", cols, 0, 1, "T1", snips), FormulaReferences.shift("heat(B1)", "T1", cols, 0, 1, "T1", snips))
+// expect: =B1 heat(C1)
+
+// ---- RefRewriterTest: copying ----
+
+fun o1(f : string) : string => FormulaReferences.offset(f, 1, 1)
+print(o1("=A1"), o1("=\$A\$1"), o1("=\$A1"), o1("=A\$1"), o1("=A1:B2"))   // expect: =B2 =$A$1 =$A2 =B$1 =B2:C3
+print(FormulaReferences.offset("=T2.A1 + A1", 1, 1), FormulaReferences.offset("=T1.A1", 1, 0))   // expect: =T2.B2 + B2 =T1.B1
+print(FormulaReferences.offset("=B2 + A2", -1, -1), FormulaReferences.offset("=SUM(A1:B2)", 0, -1))   // expect: =A1 + #REF! =SUM(#REF!)
+
+// ---- RefRewriterTest: names' formulas ----
+
+fun e1(f : string) : string => FormulaReferences.shift(f, "D1.T5a", cols, 1, 1, null, snips)
+print(e1("D1.T5a.B1"), e1("D1.T5a.A1:B9"), e1("D1.T5a"), e1("D2.T1.B1"))   // expect: D1.T5a.C1 D1.T5a.A1:C9 D1.T5a D2.T1.B1
+// A name standing for a sheet (apple for T5a) leads there.
+val withApple : (string?, List<string>) -> string? = { self, path -> snipsSheet(self, path, {"apple": "T5a"}) }
+print(FormulaReferences.shift("=apple.B1 + apple.A1", "T5a", cols, 1, 1, "T1", withApple))   // expect: =apple.C1 + apple.A1
+print(FormulaReferences.shift("=apple.B1", "T5a", cols, 1, 1, "T1", snips))   // expect: =apple.B1
+
+// ---- RefRewriterTest: moving cells (A2:B3 of T1 to C5) ----
+
+fun moved(f : string, self : string) : string => FormulaReferences.move(f, "T1", 0, 1, 1, 2, 2, 3, self, snips)
+print(moved("=A2+\$B\$3+A\$2", "T1"), moved("=A1+C2", "T1"))   // expect: =C5+$D$6+C$5 =A1+C2
+print(moved("=SUM(A2:B3)", "T1"), moved("=SUM(A1:B3)", "T1"), moved("=SUM(A:A)", "T1"))   // expect: =SUM(C5:D6) =SUM(A1:B3) =SUM(A:A)
+print(moved("=T1.A2+A2", "T2"), moved("=T2.A2", "T1"))   // expect: =T1.C5+A2 =T2.A2
+// Into T3, top left C5.
+fun across(f : string, readIn : string, writtenIn : string) : string =>
+  FormulaReferences.relocate(f, "T1", 0, 1, 1, 2, "T3", 2, 3, readIn, writtenIn, snips)
+print(across("=A1+A2+T2.B1+A:A", "T1", "T3"))   // expect: =T1.A1+C5+T2.B1+T1.A:A
+print(across("=A2+A1", "T1", "T1"), across("=T1.A2:B3", "T2", "T2"), across("=T1.A2", "T3", "T3"))   // expect: =T3.C5+A1 =T3.C5:D6 =C5
+
+// ---- The rest of a formula stays as written ----
+
+fun s3(f : string) : string => FormulaReferences.shift(f, "S", cols, 1, 1, "S")
+print(s3("=\"B1\" & B1  &  TRUE and FALSE or c2r1 + c1r1"))   // expect: ="B1" & C1  &  TRUE and FALSE or C1 + c1r1
+print(s3("=AND(B1 > 0, NOT(B2)) or SUM( B1 : B3 )"))   // expect: =AND(C1 > 0, NOT(C2)) or SUM( C1:C3 )
+print(s3("=1.2.3 + B1"), s3("=#REF! + B1"), s3("=#v + B1"))   // expect: =1.2.3 + B1 =#REF! + C1 =#v + C1
+// A range loses what was deleted of it; open ends stay open.
+fun s4(f : string) : string => FormulaReferences.shift(f, "S", rows, 2, -2, "S")
+print(s4("=SUM(A1:A5)"), s4("=SUM(A5:A1)"), s4("=SUM(A3:A4)"), s4("=SUM(A4:A9)"), s4("=SUM(A:A)"), s4("=SUM(A4:A)"))
+// expect: =SUM(A1:A3) =SUM(A3:A1) =SUM(#REF!) =SUM(A3:A7) =SUM(A:A) =SUM(A3:A)
+print(FormulaReferences.shift("=SUM(A:C) + SUM(B:B)", "S", cols, 1, -1, "S"), FormulaReferences.shift("=SUM(A1:C1)", "S", cols, 1, 3, "S"))
+// expect: =SUM(A:B) + SUM(#REF!) =SUM(A1:F1)
+print(Formula.evaluate("#REF! + 1"), Formula.evaluate("ISERROR(#N/A)"), Formula.evaluate("IFERROR(#DIV/0!, 7)"))   // expect: #REF! TRUE 7
+
+// ---- SheetOpsTest: the cells ----
+
+// A 4x4 sheet whose cells say where they are.
+fun grid() : Sheet {
+  val s = Workbook().sheet("T1")
+  for (c in 0..<4) { for (r in 0..<4) { s.set(c, r, "c${c}r$r") } }
+  return s
+}
+fun text(s : Sheet, ref : string) : string => s.source(ref) ?: ""
+
+var g = grid()
+g.insertColumns(1)
+print(g.columns, text(g, "A1"), "[${text(g, "B1")}]", text(g, "C1"))   // expect: 5 c0r0 [] c1r0
+g = grid()
+g.deleteColumns(1)
+print(g.columns, text(g, "A1"), text(g, "B1"))   // expect: 3 c0r0 c2r0
+// A size given never goes below 1.
+val one = Workbook().sheet("T1")
+one.setSize(1, 1)
+one.deleteColumns(0, 5)
+one.deleteRows(0, 5)
+print(one.columns, one.rows)   // expect: 1 1
+g = grid()
+g["D1"] = "=B1"
+g.insertColumns(1)
+print(g.source("E1"))   // expect: =C1
+// A literal is no formula: it moves as written.
+g = grid()
+g["D1"] = "B1"
+g.insertColumns(1)
+print(g.source("E1"))   // expect: B1
+
+// ---- SheetOpsTest: filling a series ----
+
+fun filled(seed : List<string>, n : int) : List<string> {
+  val s = Workbook().sheet("F")
+  for (i in 0..<seed.size) { s.set(0, i, seed[i]) }
+  s.fillDown("A1:A$n")
+  return List<string>(n) { r -> s.source("A${r + 1}") ?: "" }
+}
+print(filled(["1", "2"], 5), filled(["10", "20", "30"], 4), filled(["7"], 3))
+// expect: ["1", "2", "3", "4", "5"] ["10", "20", "30", "40"] ["7", "7", "7"]
+print(filled(["1", "2", "4"], 5), filled(["=B1", "=C1"], 5), filled(["a", "b"], 3))
+// expect: ["1", "2", "4", "1", "2"] ["=B1", "=C1", "=B3", "=C3", "=B5"] ["a", "b", "a"]
+print(filled(["3", "-1"], 4), filled(["1", "1.5"], 4), filled(["0.5"], 2))   // expect: ["3", "-1", "-5", "-9"] ["1", "1.5", "2", "2.5"] ["0.5", "0.5"]
+// Right, and a line with nothing at its start emptied.
+val f = Workbook().sheet("F")
+f["A1"] = "=A2 * 2"
+f["B2"] = 9
+f["A2"] = 4
+f.fillRight("A1:C2")
+print(f.source("B1"), f.source("C1"), f.value("C1"), f.source("C2"), f.value("B2"))   // expect: =B2 * 2 =C2 * 2 28 14 9
+
+// ---- A book's edits, and the values after them ----
+
+val book = Workbook()
+val s = book.sheet("S")
+val other = book.sheet("O")
+s["A1"] = 1
+s["A2"] = 2
+s["A3"] = "=SUM(A1:A2)"
+s["B1"] = "=A1 * 10"
+s["B4"] = "=\$A\$2 + A2"
+other["A1"] = "=S.A2 + 1"
+book.setName("first", "S.A1")
+print(s.value("A3"), s.value("B1"), s.value("B4"), other.value("A1"))   // expect: 3 10 4 3
+s.insertRows(0)
+print(s.source("A4"), s.value("A4"), s.source("B2"), s.value("B2"), s.source("B5"), other.source("A1"), book.names["first"])
+// expect: =SUM(A2:A3) 3 =A2 * 10 10 =$A$3 + A3 =S.A3 + 1 S.A2
+s["A2"] = 5
+print(s.value("A4"), s.value("B2"), Formula.evaluate("1").toString(), other.value("A1"))   // expect: 7 50 1 3
+s.deleteRows(1)
+print(s.source("A3"), s.value("A3"), s.source("B4"), s.value("B4"), other.source("A1"), other.value("A1"), book.names["first"])
+// expect: =SUM(A2:A2) 2 =$A$2 + A2 4 =S.A2 + 1 3 #REF!
+s["C2"] = "=first"
+s["C3"] = "=\$A\$1"
+s.deleteRows(0)
+print(s.value("C1"), s.source("C1"), s.value("A2"), s.source("C2"))   // expect: #REF! =first 2 =#REF!
+// Columns, with a sheet reading another.
+other["B1"] = "=SUM(S.A:A) + S.B3"
+s.insertColumns(0, 2)
+print(other.source("B1"), other.value("B1"), s.source("D3"))   // expect: =SUM(S.C:C) + S.D3 8 =$C$1 + C1
+s.deleteColumns(0, 3)
+print(other.source("B1"), other.value("B1"), s.refs)   // expect: =SUM(#REF!) + S.A3 #REF! ["B1", "B2", "A3"]
+
+// Moving within a sheet, and into another.
+val m = Workbook()
+val t1 = m.sheet("T1")
+val t2 = m.sheet("T2")
+t1["A2"] = 5
+t1["B3"] = "=A2 * 2"
+t1["A1"] = "=SUM(A2:B3)"
+t1["D1"] = "=B3 + A9"
+t2["A1"] = "=T1.B3"
+t1["C6"] = "replaced"
+t1.move("A2:B3", "C5")
+print(t1.source("D6"), t1.source("A1"), t1.source("D1"), t2.source("A1"), t1.refs)   // expect: =C5 * 2 =SUM(C5:D6) =D6 + A9 =T1.D6 ["A1", "D1", "C5", "D6"]
+print(t1.value("A1"), t1.value("D1"), t2.value("A1"))   // expect: 15 10 10
+t1.move("D6", "B2", t2)
+print(t2.source("B2"), t1.source("D1"), t2.source("A1"), t2.value("A1"), t1.value("D1"))   // expect: =T1.C5 * 2 =T2.B2 + A9 =B2 10 10
+// A copy: references move with it, but for $.
+t1["E1"] = "=C5 + \$C\$5"
+t1.copy("E1", "F3")
+t1.copy("E1:E1", "F2", t2)
+print(t1.source("F3"), t1.value("F3"), t2.source("F2"), t2.value("F2"))   // expect: =D7 + $C$5 5 =D6 + $C$5 0
+
+// ---- Random edits ----
+
+var seed = 2026
+fun next(n : int) : int {
+  seed = (seed * 1103515245 + 12345) % 2147483648
+  return (seed / 65536) % n
+}
+val sheetNames = ["S", "D1.T"]
+val sources = ["1", "2", "-3", "4.5", "x", "", "=A1+B2", "=SUM(A1:C3)", "=IF(B1>2, C2, D3)", "=IFERROR(A2/B3, -1)", "=T.A1*2", "=D1.T.B2 + 1",
+  "=COUNT(A:A)", "=MAX(B:B)+1", "=A1&B1", "=D4", "=A1", "=C3*2", "=AVERAGE(A1:D1)", "=total + 1", "=IF(ISERROR(B2), 0, B2)", "=SUMIF(A1:D4, \">1\")",
+  "=E5 + 1", "=OR(A1>1, B4)", "=\$A\$1 + B\$2", "=S.C3 - 1", "=SUM(B2:D4)"]
+val live = Workbook()
+for (n in sheetNames) { live.sheet(n) }
+live.setName("total", "S.A1 + D1.T.A1")
+val area = 8
+
+fun values(b : Workbook) : List<string> {
+  val out : open List<string> = []
+  for (n in sheetNames) { for (r in 0..<area) { for (c in 0..<area) { out.add(b.sheet(n).value(c, r).toString()) } } }
+  return out
+}
+
+fun cellRef(c : int, r : int) : string => CellRef.columnName(c) + (r + 1).toString()
+
+val edits = quick ? 60 : 600
+var differ = 0
+var lost = 0
+var inserts = 0
+var kinds = Set<int>()
+for (e in 0..<edits) {
+  // The name again now and then: deletes make it #REF!.
+  if (e % 40 == 0) { live.setName("total", "S.A1 + D1.T.A1") }
+  val sheet = live.sheet(sheetNames[next(2)])
+  val kind = next(10)
+  kinds.add(kind)
+  if (kind < 4) {
+    sheet.set(next(6), next(6), next(9) == 0 ? null : sources[next(sources.size)])
+  } else if (kind == 4 or kind == 5) {
+    // An insert: every cell is what it was, where it went.
+    val columns = kind == 4
+    val at = next(6)
+    val count = 1 + next(2)
+    val before = values(live)
+    if (columns) { sheet.insertColumns(at, count) } else { sheet.insertRows(at, count) }
+    var i = 0
+    for (n in sheetNames) {
+      for (r in 0..<area) {
+        for (c in 0..<area) {
+          val moves = n == sheet.name
+          val c2 = moves and columns and c >= at ? c + count : c
+          val r2 = moves and !columns and r >= at ? r + count : r
+          if (live.sheet(n).value(c2, r2).toString() != before[i]) { lost += 1 }
+          i += 1
+        }
+      }
+    }
+    inserts += 1
+  } else if (kind == 6) {
+    if (next(2) == 0) { sheet.deleteColumns(next(6), 1 + next(2)) } else { sheet.deleteRows(next(6), 1 + next(2)) }
+  } else if (kind == 7) {
+    val c = next(5)
+    val r = next(5)
+    sheet.move(cellRef(c, r) + ":" + cellRef(c + next(2), r + next(2)), cellRef(next(6), next(6)), live.sheet(sheetNames[next(2)]))
+  } else if (kind == 8) {
+    val c = next(5)
+    val r = next(5)
+    sheet.copy(cellRef(c, r) + ":" + cellRef(c + next(2), r + next(2)), cellRef(next(6), next(6)), live.sheet(sheetNames[next(2)]))
+  } else {
+    val c = next(5)
+    val r = next(5)
+    val range = cellRef(c, r) + ":" + cellRef(c + next(3), r + next(3))
+    if (next(2) == 0) { sheet.fillDown(range) } else { sheet.fillRight(range) }
+  }
+  // A book made anew from the same formulas gives the same.
+  val whole = Workbook()
+  for (n in sheetNames) {
+    whole.sheet(n)
+    for (ref in live.sheet(n).refs) { whole.sheet(n)[ref] = live.sheet(n).source(ref) }
+  }
+  for (entry in live.names) { whole.setName(entry.key, entry.value) }
+  if (values(whole) != values(live)) { differ += 1 }
+  // Kept small: what moved far is let go.
+  for (n in sheetNames) {
+    for (ref in live.sheet(n).refs) {
+      val at = CellRef.parseCell(ref)!!
+      if (at.first >= area + 2 or at.second >= area + 2) { live.sheet(n).clear(ref) }
+    }
+  }
+}
+print(differ, lost, inserts > 0, kinds.size)   // expect: 0 0 true 10

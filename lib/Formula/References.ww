@@ -1,0 +1,248 @@
+// ---- Moving references (formula plan, part 4; Snips' RefRewriter.kt) ----
+//
+//   // Column B inserted in Stats: a formula of Stats reading B1 now reads C1.
+//   FormulaReferences.shift("=SUM(A1:B3) + B1", "Stats", FormulaAxis.columns, 1, 1, "Stats")
+//                                                  // "=SUM(A1:C3) + C1"
+//   FormulaReferences.offset("=A1 + $B$1", 1, 2)  // "=B3 + $B$1": a formula copied 1 right, 2 down
+//
+// A formula's text with its references rewritten for a change to the cells they name, the rest
+// of it (spaces, functions, text in quotes, names) as it was. A Workbook does this to every one
+// of its formulas when its cells move (Sheet.insertColumns, move, copy, fillDown); these are for
+// a program that keeps formulas of its own. Each takes a formula with or without its "=", and
+// one that does not parse comes back as it was.
+//
+// Which sheet a reference names is the program's: `sheetOf(self, path)` gives the sheet the
+// path before a cell (["Stats"] in Stats.A1, [] in A1) names in a formula of the sheet `self`
+// (null: a formula of no sheet, as a name's). By default the path names the sheet of that name,
+// and an empty one `self`.
+//
+// What moves, as in Excel:
+// - Inserting or deleting columns or rows (shift) moves every reference to the cells after them,
+//   $ or not: a reference follows its cell. A reference to a deleted cell is #REF!; a range loses
+//   what was deleted of it, and is #REF! only when nothing of it is left. Inserting inside a range
+//   widens it.
+// - Copying (offset) moves the parts not marked $, to any sheet; one moved off the sheet's top or
+//   left is #REF!.
+// - Moving cells (move, relocate) moves every reference to them, $ or not, from anywhere: to a
+//   cell, or to a range lying wholly inside them. A range reaching outside them, and a whole row
+//   or column, stay as they are.
+enum FormulaAxis { columns, rows }
+
+object FormulaReferences {
+  // `formula` after `count` columns or rows were inserted at `at` (counted from 0) in the sheet
+  // `sheet`, or deleted where `count` is below 0: the formula is in the sheet `self`.
+  fun shift(formula : string, sheet : string, axis : FormulaAxis, at : int, count : int, self : string?,
+            sheetOf : (string?, List<string>) -> string? = __fxSheetNamed) : string =>
+    __fxRewriteReferences(formula) { chain -> __fxShiftChain(chain, sheet, axis == FormulaAxis.columns, at, count, self, sheetOf) }
+
+  // `formula` copied `columns` to the right and `rows` down (left and up where below 0): every
+  // reference moves by as much, but for the parts marked $.
+  fun offset(formula : string, columns : int, rows : int) : string =>
+    __fxRewriteReferences(formula) { chain -> __fxOffsetChain(chain, columns, rows) }
+
+  // `formula`, of the sheet `self`, after the cells `left`..`right` × `top`..`bottom` of the sheet
+  // `sheet` moved `columns` to the right and `rows` down, within that sheet.
+  fun move(formula : string, sheet : string, left : int, top : int, right : int, bottom : int, columns : int, rows : int,
+           self : string?, sheetOf : (string?, List<string>) -> string? = __fxSheetNamed) : string =>
+    relocate(formula, sheet, left, top, right, bottom, sheet, columns, rows, self, self, sheetOf)
+
+  // move, across sheets: the cells went from the sheet `from` to the sheet `to`. The formula was
+  // read in the sheet `readIn` and is now written in `writtenIn`: the two differ for a moved
+  // cell's own formula. A reference to the moved cells names where they went (no sheet where that
+  // is the sheet it is written in); one that named no sheet, read elsewhere than it is written,
+  // names the sheet it meant, so =A1 moved out of T1 reads =T1.A1, still the cell it read.
+  fun relocate(formula : string, from : string, left : int, top : int, right : int, bottom : int, to : string, columns : int, rows : int,
+               readIn : string?, writtenIn : string?, sheetOf : (string?, List<string>) -> string? = __fxSheetNamed) : string =>
+    __fxRewriteReferences(formula) { chain ->
+      __fxRelocateChain(chain, from, Math.min(left, right), Math.min(top, bottom), Math.max(left, right), Math.max(top, bottom),
+                        to, columns, rows, readIn, writtenIn, sheetOf)
+    }
+}
+
+// The sheet a path names by default: the sheet of that name ([] is the formula's own).
+fun __fxSheetNamed(self : string?, path : List<string>) : string? => path.isEmpty() ? self : path.join(".")
+
+// A reference as written: the path before its cell (["D1", "T1"] in D1.T1.A1), its cell or first
+// cell (A1), and a range's end (B3), or null.
+class __FxChain(val qualifier : List<string>, val first : string, val end : string?) {
+  val prefix : string
+    get() => qualifier.isEmpty() ? "" : qualifier.join(".") + "."
+
+  override fun toString() : string => prefix + first + (end == null ? "" : ":" + end!!)
+}
+
+// `formula` with each reference handed to `rewrite`, which gives its new text, or null to leave
+// it as written. A call's name is no reference (its arguments are read on), nor are TRUE,
+// FALSE, and, or and not; text in quotes is passed over whole.
+fun __fxRewriteReferences(formula : string, rewrite : (__FxChain) -> string?) : string {
+  var tokens : List<__FxToken> = []
+  try {
+    tokens = __fxTokenize(formula)
+  } catch (e : FormulaException) {
+    return formula
+  }
+  val out = StringBuilder()
+  var last = 0
+  var i = 0
+  while (i < tokens.size) {
+    val t = tokens[i]
+    if (t.kind != __fxNameToken or t.text.startsWith("#")) {
+      i += 1
+      continue
+    }
+    val path : open List<string> = [t.text]
+    var j = i + 1
+    while (tokens[j].isSymbol(".") and tokens[j + 1].kind == __fxNameToken) {
+      path.add(tokens[j + 1].text)
+      j += 2
+    }
+    if (tokens[j].isSymbol("(")) {
+      i = j
+      continue
+    }
+    var end : string? = null
+    if (tokens[j].isSymbol(":") and tokens[j + 1].kind == __fxNameToken) {
+      end = tokens[j + 1].text
+      j += 2
+    }
+    if (path.size == 1 and end == null and path[0].lower() in __fxNotReferences) {
+      i = j
+      continue
+    }
+    val replaced = rewrite(__FxChain(path[0..<path.size - 1], path[path.size - 1], end))
+    if (replaced != null) {
+      out.append(formula[last..<t.start])
+      out.append(replaced!!)
+      last = tokens[j - 1].end
+    }
+    i = j
+  }
+  if (last == 0) { return formula }
+  out.append(formula[last..])
+  return out.toString()
+}
+
+val __fxNotReferences = Set<string>(["true", "false", "and", "or", "not"])
+
+// Where an index lands after `count` were inserted at `at` (deleted, where `count` is below 0),
+// or null where it was deleted.
+fun __fxShifted(index : int, at : int, count : int) : int? {
+  if (index < at) { return index }
+  if (count >= 0) { return index + count }
+  if (index < at - count) { return null }
+  return index + count
+}
+
+fun __fxShiftChain(chain : __FxChain, sheet : string, columns : bool, at : int, count : int, self : string?,
+                   sheetOf : (string?, List<string>) -> string?) : string? {
+  val a = CellRef.parse(chain.first)
+  if (a == null) { return null }
+  var b : CellRef? = null
+  if (chain.end != null) {
+    b = CellRef.parse(chain.end!!)
+    if (b == null) { return null }
+  }
+  if (sheetOf(self, chain.qualifier) != sheet) { return null }
+  var na = a!!
+  var nb = b
+  if (b == null) {
+    val v = columns ? a!!.column : a!!.row
+    if (v == null) { return null }
+    val moved = __fxShifted(v!!, at, count)
+    if (moved == null) { return "#REF!" }
+    na = columns ? CellRef(moved!!, a!!.row, a!!.columnAbsolute, a!!.rowAbsolute) : CellRef(a!!.column, moved!!, a!!.columnAbsolute, a!!.rowAbsolute)
+  } else {
+    var va = columns ? a!!.column : a!!.row
+    var vb = columns ? b!!.column : b!!.row
+    if (va == null and vb == null) { return null }
+    if (va != null and vb != null and count < 0) {
+      // A range keeps what is left of it, and is gone only when all of it was deleted.
+      val lo = Math.min(va!!, vb!!)
+      val hi = Math.max(va!!, vb!!)
+      if (lo >= at and hi < at - count) { return "#REF!" }
+      val newLo = lo < at ? lo : (lo < at - count ? at : lo + count)
+      val newHi = hi < at ? hi : (hi < at - count ? at - 1 : hi + count)
+      if (va!! <= vb!!) {
+        va = newLo
+        vb = newHi
+      } else {
+        va = newHi
+        vb = newLo
+      }
+    } else {
+      // An insert, or a range with an open end: each end where its index lands; a deleted start
+      // where the deleted ones were, a deleted end before them.
+      if (va != null) { va = __fxShifted(va!!, at, count) ?: at }
+      if (vb != null) { vb = __fxShifted(vb!!, at, count) ?: at - 1 }
+    }
+    na = columns ? CellRef(va, a!!.row, a!!.columnAbsolute, a!!.rowAbsolute) : CellRef(a!!.column, va, a!!.columnAbsolute, a!!.rowAbsolute)
+    nb = columns ? CellRef(vb, b!!.row, b!!.columnAbsolute, b!!.rowAbsolute) : CellRef(b!!.column, vb, b!!.columnAbsolute, b!!.rowAbsolute)
+  }
+  return __fxChainText(chain, a!!, na, b, nb)
+}
+
+fun __fxOffsetChain(chain : __FxChain, columns : int, rows : int) : string? {
+  val a = CellRef.parse(chain.first)
+  if (a == null) { return null }
+  var b : CellRef? = null
+  if (chain.end != null) {
+    b = CellRef.parse(chain.end!!)
+    if (b == null) { return null }
+  }
+  val na = __fxOffsetAtom(a!!, columns, rows)
+  if (na == null) { return "#REF!" }
+  var nb : CellRef? = null
+  if (b != null) {
+    nb = __fxOffsetAtom(b!!, columns, rows)
+    if (nb == null) { return "#REF!" }
+  }
+  return __fxChainText(chain, a!!, na!!, b, nb)
+}
+
+// `a` copied by `columns` and `rows`, but for its parts marked $; null where it goes off the
+// sheet's top or left.
+fun __fxOffsetAtom(a : CellRef, columns : int, rows : int) : CellRef? {
+  var column = a.column
+  var row = a.row
+  if (column != null and !a.columnAbsolute) { column = column!! + columns }
+  if (row != null and !a.rowAbsolute) { row = row!! + rows }
+  if ((column != null and column!! < 0) or (row != null and row!! < 0)) { return null }
+  return CellRef(column, row, a.columnAbsolute, a.rowAbsolute)
+}
+
+fun __fxRelocateChain(chain : __FxChain, from : string, left : int, top : int, right : int, bottom : int, to : string, columns : int, rows : int,
+                      readIn : string?, writtenIn : string?, sheetOf : (string?, List<string>) -> string?) : string? {
+  val a = CellRef.parse(chain.first)
+  if (a == null) { return null }
+  var b : CellRef? = null
+  if (chain.end != null) {
+    b = CellRef.parse(chain.end!!)
+    if (b == null) { return null }
+  }
+  // Read elsewhere than it is written, a reference that named no sheet names the one it meant.
+  val stays : string? = chain.qualifier.isEmpty() and readIn != null and readIn != writtenIn ? readIn!! + "." + chain.toString() : null
+  if (sheetOf(readIn, chain.qualifier) != from) { return stays }
+  val bb = b ?: a!!
+  if (a!!.column == null or a!!.row == null or bb.column == null or bb.row == null) { return stays }
+  val c1 = Math.min(a!!.column!!, bb.column!!)
+  val c2 = Math.max(a!!.column!!, bb.column!!)
+  val r1 = Math.min(a!!.row!!, bb.row!!)
+  val r2 = Math.max(a!!.row!!, bb.row!!)
+  if (c1 < left or c2 > right or r1 < top or r2 > bottom) { return stays }
+  val prefix = from == to ? chain.prefix : (writtenIn == to ? "" : to + ".")
+  val na = CellRef(a!!.column!! + columns, a!!.row!! + rows, a!!.columnAbsolute, a!!.rowAbsolute)
+  if (b == null) { return prefix + na.toString() }
+  val nb = CellRef(b!!.column!! + columns, b!!.row!! + rows, b!!.columnAbsolute, b!!.rowAbsolute)
+  return prefix + na.toString() + ":" + nb.toString()
+}
+
+// A reference written again with its cells moved: each as written where it did not move (a hint
+// form as c1r1 stays one), in A1 form where it did; null where neither moved.
+fun __fxChainText(chain : __FxChain, a : CellRef, na : CellRef, b : CellRef?, nb : CellRef?) : string? {
+  val firstMoved = na != a
+  val endMoved = b != null and nb != b
+  if (!firstMoved and !endMoved) { return null }
+  val first = firstMoved ? na.toString() : chain.first
+  if (b == null) { return chain.prefix + first }
+  return chain.prefix + first + ":" + (endMoved ? nb!!.toString() : chain.end!!)
+}

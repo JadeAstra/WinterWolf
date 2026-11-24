@@ -23,6 +23,10 @@
 // D2.T5a), then beside the formula's own sheet (T2.A1 in a cell of D2.T1 is D2.T2.A1), then from
 // the book's top (D1.T1.A1). An open range (A:A, r5) ends at the sheet's size: its last cell
 // holding anything, or what setSize gave.
+//
+// Cells move as in a spreadsheet (part 4): sheet.insertColumns(1), deleteRows(0, 2), move("A2:B3",
+// "C5"), copy, fillDown("A1:A10"); every formula of the book, and every name, has its references
+// to the moved cells rewritten (FormulaReferences says how).
 class Workbook {
   // The functions the book's formulas call: the library's, and any the program adds.
   val functions : FormulaFunctions = FormulaFunctions()
@@ -245,6 +249,162 @@ class Workbook {
     }
     return find(joined)
   }
+
+  // ---- Moving cells (part 4) ----
+
+  // Where a reference's path leads, by sheet name: for FormulaReferences.
+  internal fun sheetNames() : (string?, List<string>) -> string? =>
+    { self, path -> sheetAt(path, self == null ? null : find(self!!))?.name }
+
+  // Puts `c` (null: nothing) at `column`, `row` of `s`, and marks what read the place.
+  internal fun put(s : Sheet, column : int, row : int, c : __FxCell?) {
+    val key = "${s.id}:$column:$row"
+    val before = s.extent()
+    if (c == null) { cells.remove(key) } else { cells[key] = c!! }
+    changed(key)
+    if (s.extent() != before) { changed("${s.id}:size") }
+  }
+
+  // `c` again at `column`, `row` of `s`, holding `source` (a formula's text, rewritten or not).
+  internal fun copyCell(c : __FxCell, s : Sheet, column : int, row : int, source : string) : __FxCell {
+    val made = __FxCell(s, column, row, "${s.id}:$column:$row")
+    made.source = source
+    if (c.tree == null) {
+      made.literal = c.literal
+    } else {
+      made.tree = source == c.source ? c.tree : Formula.parse(source)
+    }
+    return made
+  }
+
+  // The book's cells, every one placed again: what each read is forgotten, and every formula
+  // worked out again when next read.
+  internal fun replaceCells(placed : List<__FxCell>) {
+    cells.clear()
+    readers.clear()
+    volatileCells.clear()
+    for (c in placed) { cells[c.key] = c }
+    markAll()
+  }
+
+  // Each name's formula rewritten by `rewrite`.
+  internal fun rewriteNames(rewrite : (string) -> string) {
+    for (n in nameTargets.keys.toList()) {
+      val target = nameTargets[n]!!
+      val now = rewrite(target)
+      if (now != target) {
+        nameTargets[n] = now
+        nameTrees[n] = Formula.parse(now)
+      }
+    }
+  }
+
+  // `count` columns (or rows) inserted at `at` of `s`, or deleted where `count` is below 0.
+  internal fun shiftCells(s : Sheet, columns : bool, at : int, count : int) {
+    if (at < 0) { throw IllegalArgumentException("Bad ${columns ? "column" : "row"}: $at") }
+    if (count == 0) { return }
+    val axis = columns ? FormulaAxis.columns : FormulaAxis.rows
+    val sheets = sheetNames()
+    val placed : open List<__FxCell> = []
+    for (c in cells.values) {
+      var column = c.column
+      var row = c.row
+      if (c.sheet === s) {
+        val moved = __fxShifted(columns ? column : row, at, count)
+        if (moved == null) { continue }
+        if (columns) { column = moved!! } else { row = moved!! }
+      }
+      val source = c.tree == null ? c.source : FormulaReferences.shift(c.source, s.name, axis, at, count, c.sheet.name, sheets)
+      placed.add(copyCell(c, c.sheet, column, row, source))
+    }
+    rewriteNames { FormulaReferences.shift(it, s.name, axis, at, count, null, sheets) }
+    // A size given stays at least 1.
+    if (columns and s.givenColumns >= 0) { s.givenColumns = Math.max(1, s.givenColumns + count) }
+    if (!columns and s.givenRows >= 0) { s.givenRows = Math.max(1, s.givenRows + count) }
+    replaceCells(placed)
+  }
+
+  // The cells `left`..`right` × `top`..`bottom` of `from` moved to `to`, top left at `toColumn`,
+  // `toRow`.
+  internal fun moveCells(from : Sheet, left : int, top : int, right : int, bottom : int, to : Sheet, toColumn : int, toRow : int) {
+    if (toColumn < 0 or toRow < 0) { throw IllegalArgumentException("Bad place to move to: $toColumn, $toRow") }
+    val columns = toColumn - left
+    val rows = toRow - top
+    val sheets = sheetNames()
+    val placed : open List<__FxCell> = []
+    for (c in cells.values) {
+      val moved = c.sheet === from and c.column >= left and c.column <= right and c.row >= top and c.row <= bottom
+      val covered = c.sheet === to and c.column >= toColumn and c.column <= toColumn + right - left and c.row >= toRow and c.row <= toRow + bottom - top
+      if (covered and !moved) { continue }
+      val s = moved ? to : c.sheet
+      // A moved cell's formula is read in the sheet it left; every other in its own.
+      val readIn = moved ? from.name : c.sheet.name
+      val source = c.tree == null ? c.source :
+        FormulaReferences.relocate(c.source, from.name, left, top, right, bottom, to.name, columns, rows, readIn, s.name, sheets)
+      placed.add(copyCell(c, s, moved ? c.column + columns : c.column, moved ? c.row + rows : c.row, source))
+    }
+    rewriteNames { FormulaReferences.relocate(it, from.name, left, top, right, bottom, to.name, columns, rows, null, null, sheets) }
+    replaceCells(placed)
+  }
+
+  // The cells `left`..`right` × `top`..`bottom` of `from` copied to `to`, top left at `toColumn`,
+  // `toRow`: the copies' references moved as far.
+  internal fun copyCells(from : Sheet, left : int, top : int, right : int, bottom : int, to : Sheet, toColumn : int, toRow : int) {
+    if (toColumn < 0 or toRow < 0) { throw IllegalArgumentException("Bad place to copy to: $toColumn, $toRow") }
+    val columns = toColumn - left
+    val rows = toRow - top
+    // Read first: the copy may cover what it copies.
+    val copies : open List<__FxCell?> = []
+    for (r in top..bottom) {
+      for (c in left..right) {
+        val was = cells["${from.id}:$c:$r"]
+        copies.add(was == null ? null : copyCell(was!!, to, c + columns, r + rows,
+                                                 was!!.tree == null ? was!!.source : FormulaReferences.offset(was!!.source, columns, rows)))
+      }
+    }
+    var i = 0
+    for (r in top..bottom) {
+      for (c in left..right) {
+        put(to, c + columns, r + rows, copies[i])
+        i += 1
+      }
+    }
+  }
+
+  // `area` filled down (or right), line by line, from the run of cells holding anything at its
+  // start: a series goes on, anything else repeats, formulas moved as copies.
+  internal fun fill(s : Sheet, left : int, top : int, right : int, bottom : int, down : bool) {
+    val lines = down ? left..right : top..bottom
+    val span = down ? bottom - top + 1 : right - left + 1
+    for (line in lines) {
+      // The k-th cell along the line.
+      val column = { k : int -> down ? line : left + k }
+      val row = { k : int -> down ? top + k : line }
+      val seed : open List<__FxCell> = []
+      for (k in 0..<span) {
+        val c = cells["${s.id}:${column(k)}:${row(k)}"]
+        if (c == null or c!!.source.trim() == "") { break }
+        seed.add(c!!)
+      }
+      val n = Math.max(1, seed.size)
+      val series = __fxSeries(seed.map { it.source })
+      var v = series?.first ?: 0.0
+      for (k in n..<span) {
+        if (series != null) {
+          v += series!!.second
+          s.set(column(k), row(k), __fxSeriesText(v))
+        } else if (seed.isEmpty()) {
+          put(s, column(k), row(k), null)
+        } else {
+          // A copy of the seed cell k falls on, moved by whole runs of the seed.
+          val from = seed[k % n]
+          val by = (k / n) * n
+          val source = from.tree == null ? from.source : FormulaReferences.offset(from.source, down ? 0 : by, down ? by : 0)
+          put(s, column(k), row(k), copyCell(from, s, column(k), row(k), source))
+        }
+      }
+    }
+  }
 }
 
 // A sheet of a Workbook: cells by reference (A1) or by column and row counted from 0.
@@ -263,26 +423,22 @@ class Sheet(val book : Workbook, val name : string, internal val id : int) {
   }
 
   fun set(column : int, row : int, value : any?) {
-    val key = "$id:$column:$row"
-    val before = extent()
     if (value == null) {
-      book.cells.remove(key)
-    } else {
-      val c = __FxCell(this, column, row, key)
-      if (value is string and (value as string).startsWith("=")) {
-        c.source = value as string
-        c.tree = Formula.parse(value as string)
-      } else if (value is string) {
-        c.source = value as string
-        c.literal = (value as string).trim() == "" ? EmptyValue : Formula.literal((value as string).trim())
-      } else {
-        c.literal = Formula.valueOf(value)
-        c.source = c.literal.toString()
-      }
-      book.cells[key] = c
+      book.put(this, column, row, null)
+      return
     }
-    book.changed(key)
-    if (extent() != before) { book.changed("$id:size") }
+    val c = __FxCell(this, column, row, "$id:$column:$row")
+    if (value is string and (value as string).startsWith("=")) {
+      c.source = value as string
+      c.tree = Formula.parse(value as string)
+    } else if (value is string) {
+      c.source = value as string
+      c.literal = (value as string).trim() == "" ? EmptyValue : Formula.literal((value as string).trim())
+    } else {
+      c.literal = Formula.valueOf(value)
+      c.source = c.literal.toString()
+    }
+    book.put(this, column, row, c)
   }
 
   // Empties the cell `ref`.
@@ -326,6 +482,59 @@ class Sheet(val book : Workbook, val name : string, internal val id : int) {
     book.changed("$id:size")
   }
 
+  // ---- Moving cells (part 4) ----
+  //
+  // Every formula of the book, and every name, has its references to the cells moved rewritten
+  // (FormulaReferences, which says how, as Excel moves them).
+
+  // Inserts `count` empty columns at `at` (counted from 0, so 1 is before B): the columns from
+  // there on move right.
+  fun insertColumns(at : int, count : int = 1) { book.shiftCells(this, true, at, count) }
+
+  // Deletes `count` columns from `at`: those after move left; a reference to a deleted cell is
+  // #REF!.
+  fun deleteColumns(at : int, count : int = 1) { book.shiftCells(this, true, at, -count) }
+
+  // Inserts `count` empty rows at `at` (0 is before row 1): the rows from there on move down.
+  fun insertRows(at : int, count : int = 1) { book.shiftCells(this, false, at, count) }
+
+  // Deletes `count` rows from `at`: those below move up.
+  fun deleteRows(at : int, count : int = 1) { book.shiftCells(this, false, at, -count) }
+
+  // Moves the cells `area` ("A2:B3", or one cell) so that its top left is `to` ("C5"), of `sheet`
+  // (this one, or another): what was there is replaced. A moved formula keeps its references
+  // (into another sheet, naming this one where it named none, so it reads the same cells), and
+  // every reference to the moved cells, from anywhere, follows them.
+  fun move(area : string, to : string, sheet : Sheet = this) {
+    val a = __fxAreaAt(area)
+    val t = __fxCellAt(to)
+    book.moveCells(this, a[0], a[1], a[2], a[3], sheet, t.first, t.second)
+  }
+
+  // Copies the cells `area` so that its top left is `to`, of `sheet`: each copied formula's
+  // references move as far as it did, but for their parts marked $. What was there is replaced,
+  // an empty cell copied too.
+  fun copy(area : string, to : string, sheet : Sheet = this) {
+    val a = __fxAreaAt(area)
+    val t = __fxCellAt(to)
+    book.copyCells(this, a[0], a[1], a[2], a[3], sheet, t.first, t.second)
+  }
+
+  // Fills `area` ("A1:A10") down, column by column, from the cells at its top holding anything
+  // (a run, up to the first empty one): numbers with one step between them (1, 2; 10, 20, 30)
+  // go on with that step, one number repeats; anything else is repeated as it is, a formula's
+  // references moved as a copy's are.
+  fun fillDown(area : string) {
+    val a = __fxAreaAt(area)
+    book.fill(this, a[0], a[1], a[2], a[3], true)
+  }
+
+  // fillDown, row by row to the right.
+  fun fillRight(area : string) {
+    val a = __fxAreaAt(area)
+    book.fill(this, a[0], a[1], a[2], a[3], false)
+  }
+
   internal fun extent() : Pair<int, int> {
     var columns = 0
     var rows = 0
@@ -348,6 +557,37 @@ fun __fxCellAt(ref : string) : Pair<int, int> {
   val at = CellRef.parseCell(ref)
   if (at == null) { throw IllegalArgumentException("'$ref' is not a cell, as A1 or AB12 is") }
   return at!!
+}
+
+// An area ("A2:B3", "B3:A2", or one cell) as its left, top, right and bottom.
+fun __fxAreaAt(area : string) : List<int> {
+  val colon = area.indexOf(':')
+  val a = __fxCellAt(colon < 0 ? area : area[0..<colon])
+  val b = colon < 0 ? a : __fxCellAt(area[colon + 1..])
+  return [Math.min(a.first, b.first), Math.min(a.second, b.second), Math.max(a.first, b.first), Math.max(a.second, b.second)]
+}
+
+// Seed cells as a series: its last number and its step, or null where they are none (a formula,
+// text, or steps that differ). One number is a series of step 0.
+fun __fxSeries(seed : List<string>) : Pair<float, float>? {
+  if (seed.isEmpty()) { return null }
+  val numbers : open List<float> = []
+  for (s in seed) {
+    if (s.startsWith("=")) { return null }
+    val n = __fxJavaDouble(s.trim())
+    if (n == null) { return null }
+    numbers.add(n!!)
+  }
+  if (numbers.size == 1) { return Pair(numbers[0], 0.0) }
+  val step = numbers[1] - numbers[0]
+  for (i in 2..<numbers.size) { if (numbers[i] - numbers[i - 1] != step) { return null } }
+  return Pair(numbers[numbers.size - 1], step)
+}
+
+// A number of a series as a person would type it: a whole one without ".0".
+fun __fxSeriesText(v : float) : string {
+  if (Math.abs(v) < 1e15 and v == __fxFloor(v)) { return v.toInt().toString() }
+  return v.toString()
 }
 
 // A cell holding something: its value as written, or its formula and its value once worked out
