@@ -30,6 +30,9 @@ class PyScope(val kind : PyScopeKind, val name : string, val parent : PyScope?, 
   // A function that uses super() or __class__.
   var usesClassCell = false
   var importsStar = false
+  // PEP 695: the type parameters of the def or class it is (def f[T]), by name, each a WinterWolf
+  // variable made where the def or class is.
+  val typeParams : open Map<string, string> = {:}
   // The qualified name of what it makes (Python's __qualname__).
   var qualname = ""
 
@@ -51,10 +54,12 @@ class PyScope(val kind : PyScopeKind, val name : string, val parent : PyScope?, 
     if (kind == PyScopeKind.Class) {
       if (name in nonlocals) { return outer(name) }
       if (name in bound) { return PyRef(PyRefKind.ClassName, null, this) }
+      if (name in typeParams.keys) { return PyRef(PyRefKind.Free, typeParams[name]!!, this) }
       return outer(name)
     }
     if (name in nonlocals) { return outer(name) }
     if (name in bound) { return PyRef(PyRefKind.Local, wwName(name), this) }
+    if (name in typeParams.keys) { return PyRef(PyRefKind.Free, typeParams[name]!!, this) }
     return outer(name)
   }
 
@@ -64,6 +69,7 @@ class PyScope(val kind : PyScopeKind, val name : string, val parent : PyScope?, 
     var p = parent
     while (p != null) {
       val s = p!!
+      if (name in s.typeParams.keys) { return PyRef(PyRefKind.Free, s.typeParams[name]!!, s) }
       if (s.kind == PyScopeKind.Class) {
         if (name == "__class__" and s.needsClassCell) { return PyRef(PyRefKind.Free, "k_" + s.id + ".value", s) }
         p = s.parent
@@ -164,6 +170,7 @@ class PyScopes(val file : string) {
         bind(st.name, s)
         val f = make(PyScopeKind.Function, st.name, s, st)
         f.isCoroutine = st.isAsync
+        typeParamsOf(st.typeParams, f, s)
         bindParams(st.args, f)
         stmts(st.body, f)
         if (f.isCoroutine and f.isGenerator) { f.isGenerator = true }
@@ -175,6 +182,7 @@ class PyScopes(val file : string) {
         for k in st.keywords { expr(k.value, s) }
         bind(st.name, s)
         val c = make(PyScopeKind.Class, st.name, s, st)
+        typeParamsOf(st.typeParams, c, s)
         stmts(st.body, c)
       }
       is PyReturn -> {
@@ -188,6 +196,8 @@ class PyScopes(val file : string) {
       }
       is PyTypeAlias -> {
         expr(st.name, s)
+        for p in st.typeParams { typeParamParts(p, s) }
+        expr(st.value, s)
       }
       is PyAugAssign -> {
         expr(st.value, s)
@@ -272,6 +282,27 @@ class PyScopes(val file : string) {
         s.nonlocals.add(n)
       }
       is PyExprStmt -> expr(st.value, s)
+      else -> {}
+    }
+  }
+
+  // PEP 695: the type parameters of a def or class, each a variable of its own (tp<scope>_<name>),
+  // their bounds and defaults read in the scope around it.
+  private fun typeParamsOf(params : List<PyTypeParam>, made : PyScope, s : PyScope) {
+    for p in params {
+      made.typeParams[pyTypeParamName(p)] = "tp${made.id}_" + pyMangle(pyTypeParamName(p))
+      typeParamParts(p, s)
+    }
+  }
+
+  private fun typeParamParts(p : PyTypeParam, s : PyScope) {
+    when (p) {
+      is PyTypeVar -> {
+        if (p.bound != null) { annotation(p.bound!!, s) }
+        if (p.defaultValue != null) { annotation(p.defaultValue!!, s) }
+      }
+      is PyParamSpec -> { if (p.defaultValue != null) { annotation(p.defaultValue!!, s) } }
+      is PyTypeVarTuple -> { if (p.defaultValue != null) { annotation(p.defaultValue!!, s) } }
       else -> {}
     }
   }
@@ -459,4 +490,12 @@ class PyScopes(val file : string) {
       else -> {}
     }
   }
+}
+
+// A type parameter's name (PEP 695).
+fun pyTypeParamName(p : PyTypeParam) : string => when (p) {
+  is PyTypeVar -> (p as PyTypeVar).name
+  is PyParamSpec -> (p as PyParamSpec).name
+  is PyTypeVarTuple -> (p as PyTypeVarTuple).name
+  else -> "?"
 }

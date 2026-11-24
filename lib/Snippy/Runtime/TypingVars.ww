@@ -1,0 +1,381 @@
+import Snippy.Text.*
+// What CPython 3.14 writes in C for typing (Objects/typevarobject.c, unionobject.c,
+// genericaliasobject.c), in WinterWolf (part 5.3, step 5): TypeVar, ParamSpec with its args and
+// kwargs, TypeVarTuple, NoDefault, TypeAliasType (the `type` statement), and the substitution of
+// type parameters in list[T][int] and (T | None)[int]. PEP 695's def f[T], class C[T] and
+// type X = ... are made by the translator through pyTypeParam, pyTypeParamsOf and pyTypeAlias.
+
+internal lazy val __tvTypeVarType : PyType = __tvType("TypeVar")
+internal lazy val __tvParamSpecType : PyType = __tvType("ParamSpec")
+internal lazy val __tvTypeVarTupleType : PyType = __tvType("TypeVarTuple")
+internal lazy val __tvParamSpecArgsType : PyType = pyNativeType("ParamSpecArgs", "typing", ["__repr__", "__eq__", "__hash__", "__mro_entries__"], null)
+internal lazy val __tvParamSpecKwargsType : PyType = pyNativeType("ParamSpecKwargs", "typing", ["__repr__", "__eq__", "__hash__", "__mro_entries__"], null)
+
+internal fun __tvType(name : string) : PyType {
+  val t = pyNativeType(name, "typing", ["__repr__", "__or__", "__ror__", "__mro_entries__", "__iter__", "has_default", "__typing_subst__",
+    "__typing_prepare_subst__", "__reduce__"], { t, args, kw -> __tvMake(name, PyArgs(args, kw, "$name()")) })
+  return t
+}
+
+// NoDefault: what a type parameter's __default__ is where it has none.
+internal lazy val __tvNoDefaultType : PyType = pyNativeType("NoDefaultType", "typing", ["__repr__"], null)
+object PyNoDefaultT : PyNative() {
+  override fun pyType() : PyType => __tvNoDefaultType
+  override fun call(name : string, a : PyArgs) : any? => name == "__repr__" ? "typing.NoDefault" : throw pyAttributeError("'NoDefaultType' object has no attribute '$name'", this, name)
+}
+val pyNoDefault : any = PyNoDefaultT
+
+// A type parameter: kind 0 TypeVar, 1 ParamSpec, 2 TypeVarTuple. Its bound, constraints and
+// default may be worked out when first asked for (PEP 695's are lazy).
+class PyTypeVarObj(val kind : int, val name : string) : PyNative() {
+  var bound : any? = null
+  var boundMake : (() -> any?)? = null
+  var constraints : PyTuple = pyEmptyTuple as PyTuple
+  var constraintsMake : (() -> any?)? = null
+  var default : any? = pyNoDefault
+  var defaultMake : (() -> any?)? = null
+  var covariant = false
+  var contravariant = false
+  var inferVariance = false
+  var module : any? = "typing"
+
+  override fun pyType() : PyType => kind == 0 ? __tvTypeVarType : kind == 1 ? __tvParamSpecType : __tvTypeVarTupleType
+
+  fun boundOf() : any? {
+    val m = boundMake
+    if (m != null) {
+      boundMake = null
+      bound = __tvTypeCheck(m!!(), "Bound must be a type.")
+    }
+    return bound
+  }
+
+  fun constraintsOf() : PyTuple {
+    val m = constraintsMake
+    if (m != null) {
+      constraintsMake = null
+      constraints = PyTuple(pyIterable(m!!()).map { __tvTypeCheck(it, "TypeVar(name, constraint, ...): constraints must be types.") })
+    }
+    return constraints
+  }
+
+  fun defaultOf() : any? {
+    val m = defaultMake
+    if (m != null) {
+      defaultMake = null
+      default = m!!()
+    }
+    return default
+  }
+
+  fun hasDefault() : bool => defaultMake != null or default !== pyNoDefault
+
+  fun repr() : string {
+    if (kind == 2) { return name }
+    if (inferVariance) { return name }
+    return (covariant ? "+" : contravariant ? "-" : "~") + name
+  }
+
+  override fun call(name : string, a : PyArgs) : any? {
+    return when (name) {
+      "__repr__" -> repr()
+      "__or__" -> pyTypingUnion([this, a.pos[0]])
+      "__ror__" -> pyTypingUnion([a.pos[0], this])
+      "__mro_entries__" -> throw pyTypeError("Cannot subclass an instance of ${pyType().name}")
+      "__iter__" -> {
+        if (kind != 2) { throw pyTypeError("'${pyType().name}' object is not iterable") }
+        pyIter(PyTuple([pyTypingUnpack(this)]))
+      }
+      "has_default" -> hasDefault()
+      "__typing_subst__" -> __tvSubst(this, a.pos[0])
+      "__typing_prepare_subst__" -> __tvPrepare(this, a.pos[0], a.pos[1])
+      "__reduce__" -> this.name
+      else -> throw pyAttributeError("'${pyType().name}' object has no attribute '$name'", this, name)
+    }
+  }
+
+  override fun attr(n : string) : any? {
+    return when (n) {
+      "__name__" -> name
+      "__bound__" -> boundOf()
+      "__constraints__" -> constraintsOf()
+      "__covariant__" -> covariant
+      "__contravariant__" -> contravariant
+      "__infer_variance__" -> inferVariance
+      "__default__" -> defaultOf()
+      "__module__" -> module
+      "args" -> kind == 1 ? PyParamSpecPart(this, false) : pyUnbound
+      "kwargs" -> kind == 1 ? PyParamSpecPart(this, true) : pyUnbound
+      "evaluate_bound", "evaluate_constraints", "evaluate_default" -> pyUnbound
+      else -> pyUnbound
+    }
+  }
+}
+
+// P.args and P.kwargs.
+class PyParamSpecPart(val origin : PyTypeVarObj, val kwargs : bool) : PyNative() {
+  override fun pyType() : PyType => kwargs ? __tvParamSpecKwargsType : __tvParamSpecArgsType
+  override fun call(name : string, a : PyArgs) : any? {
+    return when (name) {
+      "__repr__" -> origin.name + (kwargs ? ".kwargs" : ".args")
+      "__eq__" -> {
+        val o = a.pos[0]
+        if (!(o is PyParamSpecPart)) { pyNotImplemented } else { (o as PyParamSpecPart).origin === origin and (o as PyParamSpecPart).kwargs == kwargs }
+      }
+      "__hash__" -> pyHash(origin) + (kwargs ? 1 : 0)
+      "__mro_entries__" -> throw pyTypeError("Cannot subclass an instance of ${pyType().name}")
+      else -> throw pyAttributeError("'${pyType().name}' object has no attribute '$name'", this, name)
+    }
+  }
+  override fun attr(n : string) : any? => n == "__origin__" ? origin : pyUnbound
+}
+
+internal fun __tvTypeCheck(x : any?, msg : string) : any? => pyTypingTypeCheck(x, msg)
+
+// TypeVar(name, *constraints, bound=None, covariant=False, contravariant=False,
+// infer_variance=False, default=NoDefault), ParamSpec(name, *, ...), TypeVarTuple(name, *, default=...)
+internal fun __tvMake(kind : string, a : PyArgs) : any? {
+  if (a.pos.isEmpty()) { throw pyTypeError("$kind() missing required argument 'name' (pos 1)") }
+  val name = a.pos[0]
+  if (!(name is string)) { throw pyTypeError("$kind() argument 'name' must be str, not ${pyTypeName(name)}") }
+  val k = kind == "TypeVar" ? 0 : kind == "ParamSpec" ? 1 : 2
+  val tv = PyTypeVarObj(k, name as string)
+  if (k == 2) {
+    a.only(["default"])
+    if (a.pos.size > 1) { throw pyTypeError("TypeVarTuple() takes at most 1 positional argument (${a.pos.size} given)") }
+  } else {
+    a.only(k == 0 ? ["bound", "covariant", "contravariant", "infer_variance", "default"] : ["bound", "covariant", "contravariant", "infer_variance", "default"])
+    tv.covariant = pyTruth(a.get("covariant", false))
+    tv.contravariant = pyTruth(a.get("contravariant", false))
+    tv.inferVariance = pyTruth(a.get("infer_variance", false))
+    if (tv.covariant and tv.contravariant) { throw pyValueError("Bivariant types are not supported.") }
+    if (tv.inferVariance and (tv.covariant or tv.contravariant)) { throw pyValueError("Variance cannot be specified with infer_variance.") }
+    val bound = a.get("bound", null)
+    if (bound != null) { tv.bound = __tvTypeCheck(bound, "Bound must be a type.") }
+    if (k == 0) {
+      val cons = a.pos[1..]
+      if (cons.size == 1) { throw pyTypeError("A single constraint is not allowed") }
+      if (cons.isNotEmpty() and bound != null) { throw pyTypeError("Constraints cannot be combined with bound=...") }
+      tv.constraints = PyTuple(cons.map { __tvTypeCheck(it, "TypeVar(name, constraint, ...): constraints must be types.") })
+    } else if (a.pos.size > 1) {
+      throw pyTypeError("ParamSpec() takes at most 1 positional argument (${a.pos.size} given)")
+    }
+  }
+  if (a.has("default")) {
+    val d = a.get("default", null)
+    tv.default = d == null ? pyNoneType : d
+  }
+  tv.module = __pyEnumCallerModule()
+  return tv
+}
+
+// What a type parameter is replaced with (typing's _typevar_subst, _paramspec_subst; a bare
+// TypeVarTuple cannot be).
+internal fun __tvSubst(tv : PyTypeVarObj, arg : any?) : any? {
+  return when (tv.kind) {
+    0 -> {
+      val v = pyTypingTypeCheck(arg, "Parameters to generic types must be types.")
+      if (pyTypingIsUnpack(v) or (v is PyGenericAlias and (v as PyGenericAlias).unpacked)) { throw pyTypeError("${pyStr(v)} is not valid as type argument") }
+      v
+    }
+    1 -> {
+      if (arg is open List<any?> or arg is PyTuple) { PyTuple(pyIterable(arg).map { pyTypingTypeCheck(it, "Expected a type.") }) }
+      else if (!__pyIsParamExpr(arg)) { throw pyTypeError("Expected a list of types, an ellipsis, ParamSpec, or Concatenate. Got ${pyStr(arg)}") }
+      else { arg }
+    }
+    else -> throw pyTypeError("Substitution of bare TypeVarTuple is not supported")
+  }
+}
+
+// The arguments made ready for this parameter (_paramspec_prepare_subst, _typevartuple_prepare_subst).
+internal fun __tvPrepare(tv : PyTypeVarObj, alias : any?, args0 : any?) : any? {
+  val params = pyIterable(pyGetAttr(alias, "__parameters__"))
+  var args : List<any?> = pyIterable(args0)
+  val i = params.indexOfFirst { it === tv }
+  if (tv.kind == 1) {
+    if (i == args.size and tv.hasDefault()) { args = args + [tv.defaultOf()] }
+    if (i >= args.size) { throw pyTypeError("Too few arguments for ${pyStr(alias)}") }
+    if (params.size == 1 and !__pyIsParamExpr(args[0])) { return PyTuple([PyTuple(args)]) }
+    if (args[i] is open List<any?>) {
+      val out = args.toOpenList()
+      out[i] = PyTuple(pyIterable(args[i]))
+      return PyTuple(out)
+    }
+    return PyTuple(args)
+  }
+  if (tv.kind != 2) { return PyTuple(args) }
+  for p in params[(i + 1)..] {
+    if (p is PyTypeVarObj and (p as PyTypeVarObj).kind == 2) { throw pyTypeError("More than one TypeVarTuple parameter in ${pyStr(alias)}") }
+  }
+  val alen = args.size
+  val plen = params.size
+  var left = i
+  var right = plen - i - 1
+  var varTupleIndex = -1
+  var fill : any? = null
+  for (k, arg) in args.withIndex() {
+    if (!(arg is PyType)) {
+      val sub = pyGetAttrOr(arg, "__typing_unpacked_tuple_args__", null)
+      if (sub is PyTuple and (sub as PyTuple).items.size == 2 and (sub as PyTuple).items[1] === pyEllipsis) {
+        if (varTupleIndex >= 0) { throw pyTypeError("More than one unpacked arbitrary-length tuple argument") }
+        varTupleIndex = k
+        fill = (sub as PyTuple).items[0]
+      }
+    }
+  }
+  if (varTupleIndex >= 0) {
+    left = left < varTupleIndex ? left : varTupleIndex
+    right = right < alen - varTupleIndex - 1 ? right : alen - varTupleIndex - 1
+  } else if (left + right > alen) {
+    throw pyTypeError("Too few arguments for ${pyStr(alias)}; actual $alen, expected at least ${plen - 1}")
+  }
+  val replacement : any? = left == alen - right and tv.hasDefault() ? PyTuple(pyTypingUnpackArgs([tv.defaultOf()])) : PyTuple(args[left..<(alen - right)])
+  val out : open List<any?> = []
+  out.addAll(args[..<left])
+  for x in 0..<(i - left) { out.add(fill) }
+  out.add(replacement)
+  for x in 0..<(plen - right - left - i - 1) { out.add(fill) }
+  out.addAll(args[(alen - right)..])
+  return PyTuple(out)
+}
+
+// ---- Substitution ----
+
+// alias[args] for an alias with type parameters (_GenericAlias.__getitem__, _Py_subs_parameters):
+// each parameter's __typing_prepare_subst__, the count checked, then the arguments made anew.
+fun pyTypingSubstitute(alias : any?, oldArgs : List<any?>, args0 : any?, isCallable : bool) : List<any?> {
+  val params = pyIterable(pyGetAttr(alias, "__parameters__"))
+  if (params.isEmpty()) { throw pyTypeError("${pyStr(alias)} is not a generic class") }
+  var args : any? = PyTuple(pyTypingUnpackArgs((args0 is PyTuple ? (args0 as PyTuple).items : [args0]).map { pyTypingTypeConvert(it) }))
+  for p in params {
+    val prepare = pyGetAttrOr(p, "__typing_prepare_subst__", null)
+    if (prepare != null) { args = pyCall2(prepare, alias, args) }
+  }
+  val a = pyIterable(args)
+  if (a.size != params.size) {
+    throw pyTypeError("Too ${a.size > params.size ? "many" : "few"} arguments for ${pyStr(alias)}; actual ${a.size}, expected ${params.size}")
+  }
+  return __tvMakeSubstitution(oldArgs, params, a, isCallable)
+}
+
+internal fun __tvLookup(params : List<any?>, values : List<any?>, p : any?) : any? {
+  for (i, q) in params.withIndex() { if (q === p or pyEqB(q, p)) { return values[i] } }
+  throw pyKeyError(p)
+}
+
+internal fun __tvMakeSubstitution(oldArgs : List<any?>, params : List<any?>, values : List<any?>, isCallable : bool) : List<any?> {
+  val out : open List<any?> = []
+  for old in oldArgs {
+    if (old is PyType) {
+      out.add(old)
+      continue
+    }
+    var made : any? = null
+    val subst = pyGetAttrOr(old, "__typing_subst__", null)
+    if (subst != null) {
+      made = pyCall1(subst, __tvLookup(params, values, old))
+    } else {
+      val sub = pyGetAttrOr(old, "__parameters__", pyEmptyTuple)
+      val subParams = pyIterable(sub)
+      if (subParams.isEmpty()) {
+        made = old
+      } else {
+        val subArgs : open List<any?> = []
+        for x in subParams {
+          if (x is PyTypeVarObj and (x as PyTypeVarObj).kind == 2) { subArgs.addAll(pyIterable(__tvLookup(params, values, x))) }
+          else { subArgs.add(__tvLookup(params, values, x)) }
+        }
+        made = pyGetItem(old, PyTuple(subArgs))
+      }
+    }
+    if (isCallable and made is PyTuple) { out.addAll((made as PyTuple).items) }
+    else if (pyTypingIsUnpackedTypeVarTuple(old)) { out.addAll(pyIterable(made)) }
+    else if (old is PyTuple) { out.add(PyTuple(__tvMakeSubstitution((old as PyTuple).items, params, values, isCallable))) }
+    else { out.add(made) }
+  }
+  return out
+}
+
+// ---- TypeAliasType ----
+
+internal lazy val __tvTypeAliasType : PyType = pyNativeType("TypeAliasType", "typing",
+  ["__repr__", "__getitem__", "__or__", "__ror__", "__mro_entries__", "__reduce__"],
+  { t, args, kw ->
+    val a = PyArgs(args, kw, "TypeAliasType()")
+    a.only(["name", "value", "type_params"])
+    val name = a.pos.isNotEmpty() ? a.pos[0] : a.get("name", null)
+    val value = a.pos.size > 1 ? a.pos[1] : a.get("value", null)
+    if (!(name is string)) { throw pyTypeError("TypeAliasType() argument 'name' must be str, not ${pyTypeName(name)}") }
+    val tp = a.get("type_params", pyEmptyTuple)
+    if (!(tp is PyTuple)) { throw pyTypeError("type_params must be a tuple") }
+    val ta = PyTypeAliasObj(name as string, tp as PyTuple, null)
+    ta.value = value
+    ta.made = true
+    ta.module = __pyEnumCallerModule()
+    ta
+  })
+
+class PyTypeAliasObj(val name : string, val typeParams : PyTuple, var make : (() -> any?)?) : PyNative() {
+  var value : any? = null
+  var made = false
+  var module : any? = "__main__"
+  override fun pyType() : PyType => __tvTypeAliasType
+  fun valueOf() : any? {
+    if (!made) {
+      value = make!!()
+      made = true
+      make = null
+    }
+    return value
+  }
+  override fun call(n : string, a : PyArgs) : any? {
+    return when (n) {
+      "__repr__" -> name
+      "__getitem__" -> {
+        if (typeParams.items.isEmpty()) { throw pyTypeError("Only generic type aliases are subscriptable") }
+        PyGenericAlias(this, a.pos[0])
+      }
+      "__or__" -> pyTypingUnion([this, a.pos[0]])
+      "__ror__" -> pyTypingUnion([a.pos[0], this])
+      "__mro_entries__" -> throw pyTypeError("Cannot subclass an instance of TypeAliasType")
+      "__reduce__" -> name
+      else -> throw pyAttributeError("'typing.TypeAliasType' object has no attribute '$n'", this, n)
+    }
+  }
+  override fun attr(n : string) : any? {
+    return when (n) {
+      "__name__" -> name
+      "__value__" -> valueOf()
+      "__type_params__" -> typeParams
+      "__parameters__" -> pyTypeParameters(typeParams.items)
+      "__module__" -> module
+      else -> pyUnbound
+    }
+  }
+}
+
+// ---- PEP 695, as the translator writes it ----
+
+// A type parameter of def f[...], class C[...] or type X[...] = ...: kind 0 TypeVar (its bound or,
+// as a tuple, constraints), 1 TypeVarTuple, 2 ParamSpec; each worked out when first asked for.
+fun pyTypeParam(kind : int, name : string, module : string, bound : (() -> any?)?, isTuple : bool, default : (() -> any?)?) : any? {
+  val tv = PyTypeVarObj(kind == 0 ? 0 : kind == 1 ? 2 : 1, name)
+  tv.inferVariance = kind != 1
+  tv.module = module
+  if (bound != null) { if (isTuple) { tv.constraintsMake = bound } else { tv.boundMake = bound } }
+  tv.defaultMake = default
+  return tv
+}
+
+// A def's __type_params__, set on the function made.
+fun pyTypeParamsOf(f : any?, params : List<any?>) : any? {
+  if (f is PyFunction) { (f as PyFunction).typeParams = PyTuple(params) }
+  return f
+}
+
+// type X[params] = value
+fun pyTypeAlias(name : string, module : string, params : List<any?>, value : () -> any?) : any? {
+  val ta = PyTypeAliasObj(name, PyTuple(params), value)
+  ta.module = module
+  return ta
+}

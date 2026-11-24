@@ -54,6 +54,8 @@ val pyStaticMethodType : PyType = __pyNewBuiltinType("staticmethod", pyObjectTyp
 val pySuperType : PyType = __pyNewBuiltinType("super", pyObjectType, 0)
 val pyIteratorType : PyType = __pyNewBuiltinType("iterator", pyObjectType, 0)
 val pyCellType : PyType = __pyNewBuiltinType("cell", pyObjectType, 0)
+val pyCodeType : PyType = __pyNewBuiltinType("code", pyObjectType, 0)
+val pyTracebackType : PyType = __pyNewBuiltinType("traceback", pyObjectType, 0)
 val pyTextIOType : PyType = __pyNewBuiltinType("TextIOWrapper", pyObjectType, 0)
 
 // ---- Exceptions ----
@@ -193,6 +195,8 @@ fun pyTypeOf(x : any?) : PyType {
     is PyDictView -> (x as PyDictView).pyType()
     is PyStdStream -> pyTextIOType
     is PyNative -> (x as PyNative).pyType()
+    is PyCode -> pyCodeType
+    is PyTraceback -> pyTracebackType
     else -> {
       if (x === pyEllipsis) { pyEllipsisType } else if (x === pyNotImplemented) { pyNotImplementedType } else { pyForeignType(x) }
     }
@@ -233,6 +237,14 @@ fun pyIsInstance(x : any?, cls : any?) : bool {
     for c in (cls as PyTuple).items { if (pyIsInstance(x, c)) { return true } }
     return false
   }
+  if (cls is PyUnion) {
+    for c in (cls as PyUnion).args { if (pyIsInstance(x, c)) { return true } }
+    return false
+  }
+  if (cls is PyNative) {
+    val r = pyNativeSpecial(cls as PyNative, "__instancecheck__", [x])
+    if (r !== pyUnbound) { return pyTruth(r) }
+  }
   if (cls is PyObject) {
     val check = (cls as PyObject).cls.lookup("__instancecheck__")
     if (check !== pyUnbound) { return pyTruth(pyCall2(check, cls, x)) }
@@ -253,6 +265,18 @@ fun pyIsSubclass(x : any?, cls : any?) : bool {
   if (cls is PyTuple) {
     for c in (cls as PyTuple).items { if (pyIsSubclass(x, c)) { return true } }
     return false
+  }
+  if (cls is PyUnion) {
+    for c in (cls as PyUnion).args { if (pyIsSubclass(x, c)) { return true } }
+    return false
+  }
+  if (cls is PyNative) {
+    val r = pyNativeSpecial(cls as PyNative, "__subclasscheck__", [x])
+    if (r !== pyUnbound) { return pyTruth(r) }
+  }
+  if (cls is PyObject) {
+    val check = (cls as PyObject).cls.lookup("__subclasscheck__")
+    if (check !== pyUnbound) { return pyTruth(pyCall2(check, cls, x)) }
   }
   throw pyTypeError("issubclass() arg 2 must be a class, a tuple of classes, or a union")
 }
@@ -302,9 +326,10 @@ fun pyMakeClass(name : string, qualname : string, module : string, bases : List<
     if (b is PyType) {
       realBases.add(b)
     } else {
-      val entries = pyTypeOf(b).lookup("__mro_entries__")
+      // What stands for bases: its __mro_entries__, looked for on it, as CPython's __build_class__ does.
+      val entries = pyGetAttrOr(b, "__mro_entries__", pyUnbound)
       if (entries === pyUnbound) { throw pyTypeError("bases must be types") }
-      for x in pyIterable(pyCall2(entries, b, PyTuple(bases))) { realBases.add(x) }
+      for x in pyIterable(pyCall1(entries, PyTuple(bases))) { realBases.add(x) }
     }
   }
   if (meta == null) {
@@ -318,6 +343,8 @@ fun pyMakeClass(name : string, qualname : string, module : string, bases : List<
   val ns = PyDict()
   ns.set("__module__", module)
   ns.set("__qualname__", qualname)
+  // Bases an object stood for (__mro_entries__): the ones written kept as __orig_bases__.
+  if (bases.any { !(it is PyType) }) { ns.set("__orig_bases__", PyTuple(bases)) }
   if (meta is PyType and meta !== pyTypeType) {
     val prepare = pyGetAttrOr(meta, "__prepare__", null)
     if (prepare != null and !((meta as PyType).isSubtype(pyTypeType) and pyTypeType.dict["__prepare__"] === prepare)) {
@@ -377,7 +404,10 @@ internal fun pyFinishClass(meta : any?, name : string, bases : List<any?>, ns : 
 fun pyNewClass(meta : PyType, name : string, baseList : List<any?>, ns : PyDict, kw : List<string>, kwv : List<any?>) : PyType {
   val bases : open List<PyType> = []
   for b in baseList {
-    if (!(b is PyType)) { throw pyTypeError("bases must be types") }
+    if (!(b is PyType)) {
+      if (pyGetAttrOr(b, "__mro_entries__", pyUnbound) !== pyUnbound) { throw pyTypeError("type() doesn't support MRO entry resolution; use types.new_class()") }
+      throw pyTypeError("bases must be types")
+    }
     val bt = b as PyType
     if (bt === pyBoolType) { throw pyTypeError("type 'bool' is not an acceptable base type") }
     bases.add(bt)

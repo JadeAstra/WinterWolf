@@ -21,6 +21,9 @@ class PyAbcData : PyNative() {
 // Counts registrations: a negative cache older than it is stale.
 internal var __pyAbcInvalidation = 0
 
+// How deep abc's own subclass checks are (typing's protocols let them through).
+var pyAbcInternal = 0
+
 internal fun __abcHas(l : List<PyType>, t : any?) : bool => l.any { it === t }
 internal fun __abcAdd(l : open List<PyType>, t : any?) {
   if (t is PyType and !__abcHas(l, t)) { l.add(t as PyType) }
@@ -125,17 +128,24 @@ internal fun __pyAbcSubclassCheck(cls : any?, subclass : any?) : bool {
   }
   // A class registered itself is one, without being cached (as _abc.c's fast path).
   if (__abcHas(data.registry, subclass)) { return true }
-  for r in data.registry.toList() {
-    if (pyIsSubclass(subclass, r)) {
-      __abcAdd(data.cache, subclass)
-      return true
+  // What these ask of the registered classes and the subclasses is abc's own asking (a protocol
+  // that is not runtime checkable lets it: typing's _allow_reckless_class_checks).
+  pyAbcInternal += 1
+  try {
+    for r in data.registry.toList() {
+      if (pyIsSubclass(subclass, r)) {
+        __abcAdd(data.cache, subclass)
+        return true
+      }
     }
-  }
-  for s in pyIterable(pyCall0(pyGetAttr(cls, "__subclasses__"))) {
-    if (pyIsSubclass(subclass, s)) {
-      __abcAdd(data.cache, subclass)
-      return true
+    for s in pyIterable(pyCall0(pyGetAttr(cls, "__subclasses__"))) {
+      if (pyIsSubclass(subclass, s)) {
+        __abcAdd(data.cache, subclass)
+        return true
+      }
     }
+  } finally {
+    pyAbcInternal -= 1
   }
   __abcAdd(data.negative, subclass)
   return false

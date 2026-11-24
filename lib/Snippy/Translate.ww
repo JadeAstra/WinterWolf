@@ -132,6 +132,9 @@ class PyTranslator(val tree : PyModule, val scopes : PyScopes, val path : string
   // While an annotation is made into code: the variable of the lambda that makes annotations that
   // holds what a name not found becomes (annotationlib's FORWARDREF format), else null.
   private var annFr : string? = null
+  // PEP 695: the type parameters in view where what is translated is worked out in their scope (a
+  // def's annotations, a class's bases, a type alias's value), innermost last.
+  private val typeOverride : open List<Map<string, string>> = []
   // `from __future__ import annotations`: annotations kept as their text.
   private val futureAnnotations : bool = tree.body.any {
     it is PyImportFrom and (it as PyImportFrom).module == "__future__" and (it as PyImportFrom).names.any { a -> a.name == "annotations" }
@@ -369,7 +372,7 @@ class PyTranslator(val tree : PyModule, val scopes : PyScopes, val path : string
       is PyImport -> for a in s.names { importName(a) }
       is PyImportFrom -> importFrom(s)
       is PyMatch -> matchStmt(s)
-      is PyTypeAlias -> {}
+      is PyTypeAlias -> typeAlias(s)
       else -> emit("throw pyRaise(pyNotImplementedError(${wwString("this statement is not supported yet")}))")
     }
   }
@@ -390,6 +393,12 @@ class PyTranslator(val tree : PyModule, val scopes : PyScopes, val path : string
   }
 
   private fun loadPlain(name : string) : string {
+    var oi = typeOverride.size - 1
+    while (oi >= 0) {
+      val v = typeOverride[oi][name]
+      if (v != null) { return v!! }
+      oi -= 1
+    }
     val r = cx.scope.resolve(name)
     return when (r.kind) {
       PyRefKind.Local -> name in cx.sure ? r.ww!! : "pyL(${r.ww}, ${wwString(name)})"
@@ -812,8 +821,12 @@ class PyTranslator(val tree : PyModule, val scopes : PyScopes, val path : string
     val outer = cx
     val inner = innerCtx(f)
     val doc = docstring(s.body)
+    // PEP 695: its type parameters, made first, in view of its annotations.
+    val tpVars = typeParamsStart(s.typeParams, f)
     // Its annotations, worked out when first asked for (PEP 649, Python 3.14), in the scope around it (part 5.3).
     val annotate = annotationsOf(s)
+    typeParamsEnd(tpVars)
+    val tpList = "[" + tpVars.join(", ") + "]"
     if (decorators.isEmpty()) {
       // A local function, named for the traceback: f12_name.
       val ww = (f.isGenerator or f.isCoroutine ? "m" : "f") + "${id}_${pyMangle(s.name)}"
@@ -826,6 +839,7 @@ class PyTranslator(val tree : PyModule, val scopes : PyScopes, val path : string
       close()
       var made = "pyDef${many ? "N" : ps.size.toString()}($ww, $sp, $dflt)"
       if (annotate != null) { made = "pyAnnotate($made, $annotate)" }
+      if (tpVars.isNotEmpty()) { made = "pyTypeParamsOf($made, $tpList)" }
       if (doc != null) { made = "pyDoc($made, ${wwString(doc!!)})" }
       emit(store(s.name, made))
       return
@@ -841,6 +855,7 @@ class PyTranslator(val tree : PyModule, val scopes : PyScopes, val path : string
     for d in decorators { head += "pyCall1($d, "; tail = ")" + tail }
     if (doc != null) { head += "pyDoc("; tail = ", ${wwString(doc!!)})" + tail }
     if (annotate != null) { head += "pyAnnotate("; tail = ", $annotate)" + tail }
+    if (tpVars.isNotEmpty()) { head += "pyTypeParamsOf("; tail = ", $tpList)" + tail }
     head += "pyDef${many ? "N" : ps.size.toString()}($label@ { "
     if (ps.isNotEmpty() or many) { head += paramText(f, ps, many) + " ->" }
     emit(head)
@@ -876,6 +891,61 @@ class PyTranslator(val tree : PyModule, val scopes : PyScopes, val path : string
     }
     if (names.isEmpty()) { return null }
     return "{ -> ${annSource(names, values, null, null)} }"
+  }
+
+  // PEP 695: the type parameters of a def, class or type alias made, each into the variable its
+  // scope gives it (or one of its own, for a type alias), their bounds, constraints and defaults
+  // worked out when first asked for; the names put in view (typeOverride) until typeParamsEnd.
+  private fun typeParamsStart(params : List<PyTypeParam>, scope : PyScope?) : List<string> {
+    if (params.isEmpty()) { return [] }
+    val map : open Map<string, string> = {:}
+    val vars : open List<string> = []
+    for p in params {
+      val name = pyTypeParamName(p)
+      val v = scope != null ? scope!!.typeParams[name]!! : "tpa${next()}_" + pyMangle(name)
+      map[name] = v
+      vars.add(v)
+    }
+    typeOverride.add(map)
+    for p in params {
+      val name = pyTypeParamName(p)
+      var kind = 0
+      var bound : PyExpr? = null
+      var dflt : PyExpr? = null
+      when (p) {
+        is PyTypeVar -> {
+          bound = p.bound
+          dflt = p.defaultValue
+        }
+        is PyTypeVarTuple -> {
+          kind = 1
+          dflt = p.defaultValue
+        }
+        is PyParamSpec -> {
+          kind = 2
+          dflt = p.defaultValue
+        }
+        else -> {}
+      }
+      val boundText = bound == null ? "null" : "{ -> ${ex(bound!!)} }"
+      val isTuple = bound != null and bound is PyTuple
+      val dfltText = dflt == null ? "null" : "{ -> ${ex(dflt!!)} }"
+      emit("val ${map[name]!!} = pyTypeParam($kind, ${wwString(name)}, ${wwString(moduleName)}, $boundText, $isTuple, $dfltText)")
+    }
+    return vars
+  }
+
+  private fun typeParamsEnd(vars : List<string>) {
+    if (vars.isNotEmpty()) { typeOverride.removeLast() }
+  }
+
+  // type X[params] = value: a TypeAliasType, its value worked out when first asked for.
+  private fun typeAlias(s : PyTypeAlias) {
+    val name = (s.name as PyName).id
+    val vars = typeParamsStart(s.typeParams, null)
+    val value = ex(s.value)
+    typeParamsEnd(vars)
+    emit(store(name, "pyTypeAlias(${wwString(name)}, ${wwString(moduleName)}, [${vars.join(", ")}], { -> $value })"))
   }
 
   // An annotation's text: as ast.unparse writes it, a string's own text where it is one (as the
@@ -982,7 +1052,11 @@ class PyTranslator(val tree : PyModule, val scopes : PyScopes, val path : string
     // one expression from the first line, the body a lambda named by the frame table.
     if (c.needsClassCell) { emit("val k_${c.id} = PyCellBox()") }
     val decorators = s.decoratorList.map { ex(it) }
-    val bases = args(s.bases)
+    // PEP 695: its type parameters, in view of its bases, which end in Generic[params].
+    val tpVars = typeParamsStart(s.typeParams, c)
+    var bases = args(s.bases)
+    if (tpVars.isNotEmpty()) { bases = "pyNewList([" + (s.bases.map { ex(it) } + ["pyGenericBase([" + tpVars.join(", ") + "])"]).join(", ") + "])" }
+    typeParamsEnd(tpVars)
     val kwNames = s.keywords.filter { it.arg != null }.map { wwString(it.arg!!) }.join(", ")
     val kwValues = s.keywords.filter { it.arg != null }.map { ex(it.value) }.join(", ")
     frameNames.add(Triple(s.line, s.endLine, s.name))
@@ -1006,6 +1080,7 @@ class PyTranslator(val tree : PyModule, val scopes : PyScopes, val path : string
     cx = inner
     val classDoc = docstring(s.body)
     if (classDoc != null) { emit("$ns.set(\"__doc__\", ${wwString(classDoc!!)})") }
+    if (tpVars.isNotEmpty()) { emit("pyNsSet($ns, \"__type_params__\", PyTuple([" + tpVars.join(", ") + "]))") }
     // Its annotations: an __annotate__ that works them out when asked for, the conditional ones
     // counted once run; under `from __future__ import annotations`, __annotations__ filled as run.
     val anns : open List<Pair<PyAnnAssign, bool>> = []

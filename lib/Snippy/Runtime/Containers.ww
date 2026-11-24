@@ -223,11 +223,19 @@ fun pyGetItem(o : any?, k : any?) : any? {
 // its origin and arguments, compared and hashed by them, written as CPython writes it, called as
 // its origin is, a base standing for its origin.
 internal lazy val __pyGenericAliasType : PyType = pyNativeType("GenericAlias", "types",
-  ["__eq__", "__hash__", "__repr__", "__call__", "__mro_entries__"], null)
+  ["__eq__", "__hash__", "__repr__", "__call__", "__mro_entries__", "__or__", "__ror__", "__instancecheck__", "__subclasscheck__",
+   "__getitem__", "__iter__"],
+  { t, args, kw ->
+    if (args.size != 2) { throw pyTypeError("GenericAlias expected 2 arguments, got ${args.size}") }
+    if (!(args[0] is PyType)) { throw pyTypeError("GenericAlias's origin must be a class here, not '${pyTypeName(args[0])}'") }
+    PyGenericAlias(args[0] as PyType, args[1])
+  })
 
-class PyGenericAlias(val origin : PyType, val args : any?) : PyNative() {
+class PyGenericAlias(val origin : any?, val args : any?) : PyNative() {
   val argTuple : PyTuple = args is PyTuple ? args as PyTuple : PyTuple([args])
-  override fun pyType() : PyType => __pyGenericAliasType
+  var kind = 0  // 1: collections.abc.Callable[...] (a _CallableGenericAlias)
+  var unpacked = false  // *tuple[int, ...]
+  override fun pyType() : PyType => kind == 1 ? __pyCallableAliasType : __pyGenericAliasType
   override fun call(name : string, a : PyArgs) : any? {
     return when (name) {
       "__eq__" -> {
@@ -244,6 +252,16 @@ class PyGenericAlias(val origin : PyType, val args : any?) : PyNative() {
         r
       }
       "__mro_entries__" -> PyTuple([origin])
+      "__or__" -> pyUnionOr(this, a.pos[0])
+      "__getitem__" -> {
+        val made = PyGenericAlias(origin, PyTuple(pyTypingSubstitute(this, argTuple.items, a.pos[0], kind == 1)))
+        made.kind = kind
+        made
+      }
+      "__iter__" -> pyIter(PyTuple([__pyStarredAlias(this)]))
+      "__ror__" -> pyUnionOr(a.pos[0], this)
+      "__instancecheck__" -> throw pyTypeError("isinstance() argument 2 cannot be a parameterized generic")
+      "__subclasscheck__" -> throw pyTypeError("issubclass() argument 2 cannot be a parameterized generic")
       else -> throw pyAttributeError("'GenericAlias' object has no attribute '$name'", this, name)
     }
   }
@@ -251,8 +269,9 @@ class PyGenericAlias(val origin : PyType, val args : any?) : PyNative() {
     return when (name) {
       "__origin__" -> origin
       "__args__" -> argTuple
-      "__parameters__" -> pyEmptyTuple
-      "__unpacked__" -> false
+      "__parameters__" -> pyTypeParameters(argTuple.items)
+      "__unpacked__" -> unpacked
+      "__typing_unpacked_tuple_args__" -> unpacked and origin === pyTupleType ? argTuple : null
       else -> {
         // What is not its own is its origin's, but for these (genericaliasobject.c's exceptions).
         if (name in __pyGenericAliasOwn) { pyUnbound } else { pyGetAttrOr(origin, name, pyUnbound) }
@@ -282,8 +301,12 @@ fun pyTypeArgRepr(p : any?) : string {
 
 fun pyGenericAliasRepr(g : PyGenericAlias) : string {
   val items = g.argTuple.items
+  if (g.kind == 1 and !(items.size == 2 and __pyIsParamExpr(items[0]))) {
+    // Callable[[a, b], r], its arguments as annotationlib.type_repr writes them.
+    return "collections.abc.Callable[[" + items[..<(items.size - 1)].map { pyTypeRepr(it) }.join(", ") + "], " + pyTypeRepr(items[items.size - 1]) + "]"
+  }
   val inner = items.isEmpty() ? "()" : items.map { pyTypeArgRepr(it) }.join(", ")
-  return pyTypeArgRepr(g.origin) + "[" + inner + "]"
+  return (g.unpacked ? "*" : "") + pyTypeArgRepr(g.origin) + "[" + inner + "]"
 }
 
 fun pyGetSlice(o : any?, lower : any?, upper : any?, step : any?) : any? => pyGetItem(o, PySlice(lower, upper, step))
@@ -680,3 +703,162 @@ fun pyMatchArgs(subject : any?, cls : any?, n : int) : List<any?>? {
 }
 
 fun pyMatchAttr(subject : any?, name : string) : any? => pyGetAttrOr(subject, name, pyUnbound)
+
+internal lazy val __pyCallableAliasType : PyType = __pyMakeCallableAliasType()
+
+internal fun __pyMakeCallableAliasType() : PyType {
+  val t = pyNativeType("_CallableGenericAlias", "collections.abc", ["__eq__", "__hash__", "__repr__", "__call__", "__mro_entries__"], null)
+  t.bases = [__pyGenericAliasType]
+  t.mro = [t, __pyGenericAliasType, pyObjectType]
+  return t
+}
+
+// Whether it stands for a function's parameters as a whole: ..., a list, a ParamSpec or a
+// Concatenate (_collections_abc._is_param_expr).
+fun __pyIsParamExpr(x : any?) : bool {
+  if (x === pyEllipsis or x is open List<any?>) { return true }
+  val t = pyTypeOf(x)
+  return t.module == "typing" and (t.name == "ParamSpec" or t.name == "_ConcatenateGenericAlias")
+}
+
+// Callable[args, result]: its arguments' types (a list, or ..., a ParamSpec or a Concatenate) then
+// its result's, as _CallableGenericAlias.__new__ takes them.
+fun pyCallableAlias(origin : PyType, args : any?) : any? {
+  if (!(args is PyTuple and (args as PyTuple).items.size == 2)) { throw pyTypeError("Callable must be used as Callable[[arg, ...], result].") }
+  val params = (args as PyTuple).items[0]
+  val result = (args as PyTuple).items[1]
+  val all : open List<any?> = []
+  if (params is PyTuple or params is open List<any?>) {
+    all.addAll(pyIterable(params))
+    all.add(result)
+  } else if (__pyIsParamExpr(params)) {
+    all.add(params)
+    all.add(result)
+  } else {
+    throw pyTypeError("Expected a list of types, an ellipsis, ParamSpec, or Concatenate. Got ${pyStr(params)}")
+  }
+  val g = PyGenericAlias(origin, PyTuple(all))
+  g.kind = 1
+  return g
+}
+
+// ---- Unions ----
+
+// int | str, typing.Union[int, str] (types.UnionType is it): its arguments flattened, without
+// repeats, None as NoneType; compared and hashed without regard to their order; written as
+// CPython writes it; asked by isinstance and issubclass, each argument in turn.
+internal lazy val __pyUnionType : PyType = __pyMakeUnionType()
+internal fun __pyMakeUnionType() : PyType {
+  val t = pyNativeType("Union", "typing",
+    ["__eq__", "__hash__", "__repr__", "__or__", "__ror__", "__instancecheck__", "__subclasscheck__", "__mro_entries__", "__getitem__"], null)
+  // Union[int, str]: each checked, then a union (typing.Union's __class_getitem__).
+  t.dict["__class_getitem__"] = PyClassMethod(PyBuiltin("__class_getitem__", { a, k -> pyTypingUnion(a[1] is PyTuple ? (a[1] as PyTuple).items : [a[1]]) }))
+  return t
+}
+fun pyUnionType() : PyType => __pyUnionType
+
+class PyUnion(val args : List<any?>) : PyNative() {
+  val argTuple : PyTuple = PyTuple(args)
+  override fun pyType() : PyType => __pyUnionType
+  override fun call(name : string, a : PyArgs) : any? {
+    return when (name) {
+      "__eq__" -> {
+        val o = a.pos[0]
+        if (!(o is PyUnion)) { pyNotImplemented } else {
+          val other = (o as PyUnion).args
+          args.size == other.size and args.all { x -> other.any { pyEqB(it, x) } }
+        }
+      }
+      "__hash__" -> {
+        val s = PySet(true)
+        for x in args { s.add(x) }
+        pyHash(s)
+      }
+      "__repr__" -> args.map { pyTypeArgRepr(it) }.join(" | ")
+      "__or__" -> pyUnionOr(this, a.pos[0])
+      "__ror__" -> pyUnionOr(a.pos[0], this)
+      "__instancecheck__" -> pyIsInstance(a.pos[0], this)
+      "__subclasscheck__" -> pyIsSubclass(a.pos[0], this)
+      "__mro_entries__" -> throw pyTypeError("Cannot subclass typing.Union")
+      "__getitem__" -> pyUnionOf(pyTypingSubstitute(this, args, a.pos[0], false))
+      else -> throw pyAttributeError("'Union' object has no attribute '$name'", this, name)
+    }
+  }
+  override fun attr(name : string) : any? {
+    return when (name) {
+      "__args__" -> argTuple
+      "__origin__" -> __pyUnionType
+      "__parameters__" -> pyTypeParameters(args)
+      else -> pyUnbound
+    }
+  }
+}
+
+// What may stand on either side of | to make a union (unionobject.c's is_unionable).
+fun pyIsUnionable(x : any?) : bool => x == null or x is PyType or x is PyGenericAlias or x is PyUnion or
+  pyTypeOf(x).name == "TypeAliasType" and pyTypeOf(x).module == "typing"
+
+// A union of `items`: unions in them spread, None made NoneType, repeats left out; one alone itself.
+fun pyUnionOf(items : List<any?>) : any? {
+  val out : open List<any?> = []
+  fun add(x : any?) {
+    if (x is PyUnion) {
+      for y in (x as PyUnion).args { add(y) }
+      return
+    }
+    val v = x == null ? pyNoneType : x
+    if (!out.any { it === v or pyEqB(it, v) }) { out.add(v) }
+  }
+  for x in items { add(x) }
+  if (out.size == 1) { return out[0] }
+  return PyUnion(out)
+}
+
+// a | b of types: their union, NotImplemented where either may not be in one.
+fun pyUnionOr(a : any?, b : any?) : any? {
+  if (!pyIsUnionable(a) or !pyIsUnionable(b)) { return pyNotImplemented }
+  return pyUnionOf([a, b])
+}
+
+// Whether a | b is a union the runtime makes itself: a type (one whose metaclass has no | of its
+// own), a generic alias or a union on one side, what may be in a union on both.
+fun pyIsTypeOr(a : any?, b : any?) : bool {
+  fun typeish(x : any?) : bool {
+    if (x is PyGenericAlias or x is PyUnion) { return true }
+    if (!(x is PyType)) { return false }
+    val meta = (x as PyType).metaclass
+    if (meta == null) { return true }
+    val own = meta!!.lookup("__or__")
+    val rown = meta!!.lookup("__ror__")
+    return (own === pyUnbound or own is PyMethodDescriptor) and (rown === pyUnbound or rown is PyMethodDescriptor)
+  }
+  return (typeish(a) or typeish(b)) and pyIsUnionable(a) and pyIsUnionable(b)
+}
+
+// The type parameters among `args`, in order (_Py_make_parameters): those with __typing_subst__
+// (TypeVar, ParamSpec, TypeVarTuple), and those of what has __parameters__ of its own.
+fun pyTypeParameters(args : List<any?>) : any? {
+  val out : open List<any?> = []
+  fun add(p : any?) { if (!out.any { it === p }) { out.add(p) } }
+  for x in args {
+    if (x is PyType) { continue }
+    if (x is open List<any?> or x is PyTuple) {
+      for p in pyIterable(pyTypeParameters(pyIterable(x))) { add(p) }
+      continue
+    }
+    if (pyGetAttrOr(x, "__typing_subst__", pyUnbound) !== pyUnbound) {
+      add(x)
+      continue
+    }
+    val ps = pyGetAttrOr(x, "__parameters__", pyUnbound)
+    if (ps is PyTuple) { for p in (ps as PyTuple).items { add(p) } }
+  }
+  return PyTuple(out)
+}
+
+// *tuple[int, ...]: the alias unpacked, as a starred alias in a subscript or a tuple makes it.
+internal fun __pyStarredAlias(g : PyGenericAlias) : PyGenericAlias {
+  val s = PyGenericAlias(g.origin, g.argTuple)
+  s.unpacked = true
+  return s
+}

@@ -1,0 +1,637 @@
+import Snippy.Text.*
+// collections.abc (part 5.3, step 5), in WinterWolf, after CPython 3.14's _collections_abc.py: the
+// ABCs on ABCMeta (ModAbc.ww), each one-method ABC answering by what a class's __dict__ holds
+// (__subclasshook__ with _check_methods, None refusing), the builtins registered where CPython
+// registers them, and the mixin methods Sequence, MutableSequence, Set, MutableSet, Mapping,
+// MutableMapping and the views give a class that gives their abstract methods. Callable[...] is a
+// _CallableGenericAlias (Containers.ww's PyGenericAlias, kind 1). Where CPython's mixins are
+// generators (Sequence.__iter__, the views' __iter__), these are iterators of the runtime's.
+
+internal fun __cabcClass(name : string, bases : List<PyType>, members : Map<string, any?>) : PyType {
+  val ns = PyDict()
+  ns.set("__module__", "collections.abc")
+  ns.set("__qualname__", name)
+  ns.set("__slots__", pyEmptyTuple)
+  for (k, v) in members { ns.set(k, v) }
+  return __pyAbcNew([__pyAbcMetaType, name, PyTuple(pyListOfAny(bases)), ns], null) as PyType
+}
+
+// An abstract method: what it does where called through super() (CPython's bodies).
+internal fun __cabcAbstract(owner : string, name : string, code : (any?, PyArgs) -> any?) : PyBuiltin {
+  val m = pyLibMethod(owner, name, code)
+  m.abstract = true
+  return m
+}
+
+// _check_methods(C, *methods): True where each is in the __dict__ of a class of C's mro (and not
+// None there), NotImplemented otherwise.
+internal fun __cabcCheck(c : any?, names : List<string>) : any? {
+  if (!(c is PyType)) { return pyNotImplemented }
+  for n in names {
+    var found = false
+    for b in (c as PyType).mro {
+      if (n in b.dict.keys) {
+        if (b.dict[n] == null) { return pyNotImplemented }
+        found = true
+        break
+      }
+    }
+    if (!found) { return pyNotImplemented }
+  }
+  return true
+}
+
+// __subclasshook__ of a one-method ABC: the methods checked where it is the class asked.
+internal fun __cabcHook(owner : string, self : () -> PyType, names : List<string>) : PyClassMethod =>
+  pyLibClassMethod(owner, "__subclasshook__") { cls, a -> cls === self() ? __cabcCheck(a.pos[0], names) : pyNotImplemented }
+
+internal fun __cabcGetItem(owner : string) : PyClassMethod =>
+  pyLibClassMethod(owner, "__class_getitem__") { cls, a -> PyGenericAlias(cls as PyType, a.pos[0]) }
+
+internal fun __cabcIsSet(x : any?) : bool => pyIsInstance(x, __cabcSet)
+internal fun __cabcIsIterable(x : any?) : bool => pyIsInstance(x, __cabcIterable)
+internal fun __cabcHas(c : any?, x : any?) : bool => pyContains(c, x)
+internal fun __cabcSame(a : any?, b : any?) : bool => a === b or pyEqB(a, b)
+
+// An iterator over what a function gives, until it gives pyEnd.
+class PyCabcIter(val step : () -> any?) : PyIterator() {
+  var done = false
+  override fun next() : any? {
+    if (done) { return pyEnd }
+    val v = step()
+    if (v === pyEnd) { done = true }
+    return v
+  }
+}
+
+// ---- The one-method ABCs ----
+
+internal lazy val __cabcHashable : PyType = __cabcClass("Hashable", [], {
+  "__hash__": __cabcAbstract("Hashable", "__hash__") { s, a -> 0 },
+  "__subclasshook__": __cabcHook("Hashable", { -> __cabcHashable }, ["__hash__"])
+})
+
+internal lazy val __cabcAwaitable : PyType = __cabcClass("Awaitable", [], {
+  "__await__": __cabcAbstract("Awaitable", "__await__") { s, a -> pyIter(pyEmptyTuple) },
+  "__subclasshook__": __cabcHook("Awaitable", { -> __cabcAwaitable }, ["__await__"]),
+  "__class_getitem__": __cabcGetItem("Awaitable")
+})
+
+internal fun __cabcThrow(a : PyArgs) : any? {
+  val typ = a.pos[0]
+  var v = a.pos.size > 1 ? a.pos[1] : null
+  val tb = a.pos.size > 2 ? a.pos[2] : null
+  if (v == null) {
+    if (tb == null) { throw pyRaise(typ) }
+    v = pyCall0(typ)
+  }
+  if (tb != null) { v = pyCallM1(v, "with_traceback", tb) }
+  throw pyRaise(v)
+}
+
+// close(): GeneratorExit thrown in, which it must not ignore.
+internal fun __cabcClose(self : any?, what : string, isAsync : bool) : any? {
+  try {
+    pyCallM1(self, isAsync ? "athrow" : "throw", pyGeneratorExitType)
+  } catch (e : PyError) {
+    if (e.exc.cls.isSubtype(pyGeneratorExitType) or e.exc.cls.isSubtype(isAsync ? pyStopAsyncIterationType : pyStopIterationType)) { return null }
+    throw e
+  }
+  throw pyRuntimeError("$what ignored GeneratorExit")
+}
+
+internal lazy val __cabcCoroutine : PyType = __cabcClass("Coroutine", [__cabcAwaitable], {
+  "send": __cabcAbstract("Coroutine", "send") { s, a -> throw PyError(pyNewException(pyStopIterationType, [])) },
+  "throw": __cabcAbstract("Coroutine", "throw") { s, a -> __cabcThrow(a) },
+  "close": pyLibMethod("Coroutine", "close") { s, a -> __cabcClose(s, "coroutine", false) },
+  "__subclasshook__": __cabcHook("Coroutine", { -> __cabcCoroutine }, ["__await__", "send", "throw", "close"])
+})
+
+internal lazy val __cabcAsyncIterable : PyType = __cabcClass("AsyncIterable", [], {
+  "__aiter__": __cabcAbstract("AsyncIterable", "__aiter__") { s, a -> pyCall0(__cabcAsyncIterator) },
+  "__subclasshook__": __cabcHook("AsyncIterable", { -> __cabcAsyncIterable }, ["__aiter__"]),
+  "__class_getitem__": __cabcGetItem("AsyncIterable")
+})
+
+internal lazy val __cabcAsyncIterator : PyType = __cabcClass("AsyncIterator", [__cabcAsyncIterable], {
+  "__anext__": __cabcAbstract("AsyncIterator", "__anext__") { s, a -> throw PyError(pyNewException(pyStopAsyncIterationType, [])) },
+  "__aiter__": pyLibMethod("AsyncIterator", "__aiter__") { s, a -> s },
+  "__subclasshook__": __cabcHook("AsyncIterator", { -> __cabcAsyncIterator }, ["__anext__", "__aiter__"])
+})
+
+internal lazy val __cabcAsyncGenerator : PyType = __cabcClass("AsyncGenerator", [__cabcAsyncIterator], {
+  "__anext__": pyLibMethod("AsyncGenerator", "__anext__") { s, a -> pyCallM1(s, "asend", null) },
+  "asend": __cabcAbstract("AsyncGenerator", "asend") { s, a -> throw PyError(pyNewException(pyStopAsyncIterationType, [])) },
+  "athrow": __cabcAbstract("AsyncGenerator", "athrow") { s, a -> __cabcThrow(a) },
+  "aclose": pyLibMethod("AsyncGenerator", "aclose") { s, a -> __cabcClose(s, "asynchronous generator", true) },
+  "__subclasshook__": __cabcHook("AsyncGenerator", { -> __cabcAsyncGenerator }, ["__aiter__", "__anext__", "asend", "athrow", "aclose"])
+})
+
+internal lazy val __cabcIterable : PyType = __cabcClass("Iterable", [], {
+  "__iter__": __cabcAbstract("Iterable", "__iter__") { s, a -> pyIter(pyEmptyTuple) },
+  "__subclasshook__": __cabcHook("Iterable", { -> __cabcIterable }, ["__iter__"]),
+  "__class_getitem__": __cabcGetItem("Iterable")
+})
+
+internal lazy val __cabcIterator : PyType = __cabcClass("Iterator", [__cabcIterable], {
+  "__next__": __cabcAbstract("Iterator", "__next__") { s, a -> throw PyError(pyNewException(pyStopIterationType, [])) },
+  "__iter__": pyLibMethod("Iterator", "__iter__") { s, a -> s },
+  "__subclasshook__": __cabcHook("Iterator", { -> __cabcIterator }, ["__iter__", "__next__"])
+})
+
+internal lazy val __cabcReversible : PyType = __cabcClass("Reversible", [__cabcIterable], {
+  "__reversed__": __cabcAbstract("Reversible", "__reversed__") { s, a -> pyIter(pyEmptyTuple) },
+  "__subclasshook__": __cabcHook("Reversible", { -> __cabcReversible }, ["__reversed__", "__iter__"])
+})
+
+internal lazy val __cabcGenerator : PyType = __cabcClass("Generator", [__cabcIterator], {
+  "__next__": pyLibMethod("Generator", "__next__") { s, a -> pyCallM1(s, "send", null) },
+  "send": __cabcAbstract("Generator", "send") { s, a -> throw PyError(pyNewException(pyStopIterationType, [])) },
+  "throw": __cabcAbstract("Generator", "throw") { s, a -> __cabcThrow(a) },
+  "close": pyLibMethod("Generator", "close") { s, a -> __cabcClose(s, "generator", false) },
+  "__subclasshook__": __cabcHook("Generator", { -> __cabcGenerator }, ["__iter__", "__next__", "send", "throw", "close"])
+})
+
+internal lazy val __cabcSized : PyType = __cabcClass("Sized", [], {
+  "__len__": __cabcAbstract("Sized", "__len__") { s, a -> 0 },
+  "__subclasshook__": __cabcHook("Sized", { -> __cabcSized }, ["__len__"])
+})
+
+internal lazy val __cabcContainer : PyType = __cabcClass("Container", [], {
+  "__contains__": __cabcAbstract("Container", "__contains__") { s, a -> false },
+  "__subclasshook__": __cabcHook("Container", { -> __cabcContainer }, ["__contains__"]),
+  "__class_getitem__": __cabcGetItem("Container")
+})
+
+internal lazy val __cabcCollection : PyType = __cabcClass("Collection", [__cabcSized, __cabcIterable, __cabcContainer], {
+  "__subclasshook__": __cabcHook("Collection", { -> __cabcCollection }, ["__len__", "__iter__", "__contains__"])
+})
+
+internal lazy val __cabcBuffer : PyType = __cabcClass("Buffer", [], {
+  "__buffer__": __cabcAbstract("Buffer", "__buffer__") { s, a -> throw PyError(pyNewException(pyNotImplementedErrorType, [])) },
+  "__subclasshook__": __cabcHook("Buffer", { -> __cabcBuffer }, ["__buffer__"])
+})
+
+internal lazy val __cabcCallable : PyType = __cabcClass("Callable", [], {
+  "__call__": __cabcAbstract("Callable", "__call__") { s, a -> false },
+  "__subclasshook__": __cabcHook("Callable", { -> __cabcCallable }, ["__call__"]),
+  "__class_getitem__": pyLibClassMethod("Callable", "__class_getitem__") { cls, a -> pyCallableAlias(cls as PyType, a.pos[0]) }
+})
+
+// ---- Set ----
+
+internal fun __cabcFromIterable(self : any?, items : List<any?>) : any? => pyCallM1(self, "_from_iterable", pyNewList(items.toOpenList()))
+internal fun __cabcList(x : any?) : List<any?> => pyIterable(x)
+
+internal fun __cabcSetLe(self : any?, other : any?) : any? {
+  if (!__cabcIsSet(other)) { return pyNotImplemented }
+  if (pyLength(self) > pyLength(other)) { return false }
+  for e in __cabcList(self) { if (!__cabcHas(other, e)) { return false } }
+  return true
+}
+
+internal fun __cabcSetGe(self : any?, other : any?) : any? {
+  if (!__cabcIsSet(other)) { return pyNotImplemented }
+  if (pyLength(self) < pyLength(other)) { return false }
+  for e in __cabcList(other) { if (!__cabcHas(self, e)) { return false } }
+  return true
+}
+
+// Another operand of a set operation as a set of this kind, or null where it is no iterable.
+internal fun __cabcAsSet(self : any?, other : any?) : any? {
+  if (__cabcIsSet(other)) { return other }
+  if (!__cabcIsIterable(other)) { return null }
+  return __cabcFromIterable(self, __cabcList(other))
+}
+
+internal fun __cabcSetSub(self : any?, other0 : any?, reflected : bool) : any? {
+  val other = __cabcAsSet(self, other0)
+  if (other == null) { return pyNotImplemented }
+  val from = reflected ? other : self
+  val not = reflected ? self : other
+  return __cabcFromIterable(self, __cabcList(from).filter { !__cabcHas(not, it) })
+}
+
+internal fun __cabcSetAnd(self : any?, other : any?) : any? {
+  if (!__cabcIsIterable(other)) { return pyNotImplemented }
+  return __cabcFromIterable(self, __cabcList(other).filter { __cabcHas(self, it) })
+}
+
+internal fun __cabcSetOr(self : any?, other : any?) : any? {
+  if (!__cabcIsIterable(other)) { return pyNotImplemented }
+  return __cabcFromIterable(self, __cabcList(self) + __cabcList(other))
+}
+
+internal fun __cabcSetXor(self : any?, other0 : any?) : any? {
+  val other = __cabcAsSet(self, other0)
+  if (other == null) { return pyNotImplemented }
+  return pyOr(pySub(self, other), pySub(other, self))
+}
+
+// Set._hash: CPython's set hash, worked out over the elements' hashes.
+internal fun __cabcSetHash(self : any?) : any? {
+  val max = BigInt.of(9223372036854775807)
+  val mask = max * BigInt.of(2) + BigInt.of(1)
+  val n = pyLength(self)
+  var h = (BigInt.of(1927868237) * BigInt.of(n + 1)) & mask
+  for x in __cabcList(self) {
+    val hx = BigInt.of(pyHash(x))
+    h = h ^ ((hx ^ (hx << 16) ^ BigInt.of(89869747)) * BigInt.of(3644798167))
+    h = h & mask
+  }
+  h = h ^ ((h >> 11) ^ (h >> 25))
+  h = (h * BigInt.of(69069) + BigInt.of(907133923)) & mask
+  if (h > max) { h = h - (mask + BigInt.of(1)) }
+  val r = pyNorm(h)
+  return r == -1 ? 590923713 : r
+}
+
+internal lazy val __cabcSet : PyType = __cabcClass("Set", [__cabcCollection], {
+  "__le__": pyLibMethod("Set", "__le__") { s, a -> __cabcSetLe(s, a.pos[0]) },
+  "__lt__": pyLibMethod("Set", "__lt__") { s, a ->
+    val o = a.pos[0]
+    if (!__cabcIsSet(o)) { pyNotImplemented } else { pyLength(s) < pyLength(o) and pyTruth(pyCallM1(s, "__le__", o)) }
+  },
+  "__gt__": pyLibMethod("Set", "__gt__") { s, a ->
+    val o = a.pos[0]
+    if (!__cabcIsSet(o)) { pyNotImplemented } else { pyLength(s) > pyLength(o) and pyTruth(pyCallM1(s, "__ge__", o)) }
+  },
+  "__ge__": pyLibMethod("Set", "__ge__") { s, a -> __cabcSetGe(s, a.pos[0]) },
+  "__eq__": pyLibMethod("Set", "__eq__") { s, a ->
+    val o = a.pos[0]
+    if (!__cabcIsSet(o)) { pyNotImplemented } else { pyLength(s) == pyLength(o) and pyTruth(pyCallM1(s, "__le__", o)) }
+  },
+  "_from_iterable": pyLibClassMethod("Set", "_from_iterable") { cls, a -> pyCall1(cls, a.pos[0]) },
+  "__and__": pyLibMethod("Set", "__and__") { s, a -> __cabcSetAnd(s, a.pos[0]) },
+  "__rand__": pyLibMethod("Set", "__and__") { s, a -> __cabcSetAnd(s, a.pos[0]) },
+  "isdisjoint": pyLibMethod("Set", "isdisjoint") { s, a -> __cabcList(a.pos[0]).none { __cabcHas(s, it) } },
+  "__or__": pyLibMethod("Set", "__or__") { s, a -> __cabcSetOr(s, a.pos[0]) },
+  "__ror__": pyLibMethod("Set", "__or__") { s, a -> __cabcSetOr(s, a.pos[0]) },
+  "__sub__": pyLibMethod("Set", "__sub__") { s, a -> __cabcSetSub(s, a.pos[0], false) },
+  "__rsub__": pyLibMethod("Set", "__rsub__") { s, a -> __cabcSetSub(s, a.pos[0], true) },
+  "__xor__": pyLibMethod("Set", "__xor__") { s, a -> __cabcSetXor(s, a.pos[0]) },
+  "__rxor__": pyLibMethod("Set", "__xor__") { s, a -> __cabcSetXor(s, a.pos[0]) },
+  "_hash": pyLibMethod("Set", "_hash") { s, a -> __cabcSetHash(s) }
+})
+
+internal fun __cabcPopOne(self : any?, empty : () -> PyError) : any? {
+  val it = pyIter(self)
+  val v = pyNext(it)
+  if (v === pyEnd) { throw empty() }
+  return v
+}
+
+internal lazy val __cabcMutableSet : PyType = __cabcClass("MutableSet", [__cabcSet], {
+  "add": __cabcAbstract("MutableSet", "add") { s, a -> throw PyError(pyNewException(pyNotImplementedErrorType, [])) },
+  "discard": __cabcAbstract("MutableSet", "discard") { s, a -> throw PyError(pyNewException(pyNotImplementedErrorType, [])) },
+  "remove": pyLibMethod("MutableSet", "remove") { s, a ->
+    val v = a.pos[0]
+    if (!__cabcHas(s, v)) { throw pyKeyError(v) }
+    pyCallM1(s, "discard", v)
+  },
+  "pop": pyLibMethod("MutableSet", "pop") { s, a ->
+    val v = __cabcPopOne(s) { -> PyError(pyNewException(pyKeyErrorType, [])) }
+    pyCallM1(s, "discard", v)
+    v
+  },
+  "clear": pyLibMethod("MutableSet", "clear") { s, a ->
+    try {
+      while (true) { pyCallM0(s, "pop") }
+    } catch (e : PyError) {
+      if (!e.exc.cls.isSubtype(pyKeyErrorType)) { throw e }
+    }
+    null
+  },
+  "__ior__": pyLibMethod("MutableSet", "__ior__") { s, a ->
+    for v in __cabcList(a.pos[0]) { pyCallM1(s, "add", v) }
+    s
+  },
+  "__iand__": pyLibMethod("MutableSet", "__iand__") { s, a ->
+    for v in __cabcList(pySub(s, a.pos[0])) { pyCallM1(s, "discard", v) }
+    s
+  },
+  "__ixor__": pyLibMethod("MutableSet", "__ixor__") { s, a ->
+    var it = a.pos[0]
+    if (it === s) { pyCallM0(s, "clear") } else {
+      if (!__cabcIsSet(it)) { it = __cabcFromIterable(s, __cabcList(it)) }
+      for v in __cabcList(it) { if (__cabcHas(s, v)) { pyCallM1(s, "discard", v) } else { pyCallM1(s, "add", v) } }
+    }
+    s
+  },
+  "__isub__": pyLibMethod("MutableSet", "__isub__") { s, a ->
+    val it = a.pos[0]
+    if (it === s) { pyCallM0(s, "clear") } else { for v in __cabcList(it) { pyCallM1(s, "discard", v) } }
+    s
+  }
+})
+
+// ---- Mapping ----
+
+internal fun __cabcTryGet(m : any?, k : any?) : any? {
+  try {
+    return pyGetItem(m, k)
+  } catch (e : PyError) {
+    if (e.exc.cls.isSubtype(pyKeyErrorType)) { return pyUnbound }
+    throw e
+  }
+}
+
+internal lazy val __cabcMapping : PyType = __cabcClass("Mapping", [__cabcCollection], {
+  "__abc_tpflags__": 64,
+  "__getitem__": __cabcAbstract("Mapping", "__getitem__") { s, a -> throw PyError(pyNewException(pyKeyErrorType, [])) },
+  "get": pyLibMethod("Mapping", "get") { s, a ->
+    val v = __cabcTryGet(s, a.pos[0])
+    v === pyUnbound ? (a.pos.size > 1 ? a.pos[1] : a.get("default", null)) : v
+  },
+  "__contains__": pyLibMethod("Mapping", "__contains__") { s, a -> __cabcTryGet(s, a.pos[0]) !== pyUnbound },
+  "keys": pyLibMethod("Mapping", "keys") { s, a -> pyCall1(__cabcKeysView, s) },
+  "items": pyLibMethod("Mapping", "items") { s, a -> pyCall1(__cabcItemsView, s) },
+  "values": pyLibMethod("Mapping", "values") { s, a -> pyCall1(__cabcValuesView, s) },
+  "__eq__": pyLibMethod("Mapping", "__eq__") { s, a ->
+    val o = a.pos[0]
+    if (!pyIsInstance(o, __cabcMapping)) { pyNotImplemented } else {
+      pyEq(pyCall1(pyDictType, pyCallM0(s, "items")), pyCall1(pyDictType, pyCallM0(o, "items")))
+    }
+  },
+  "__reversed__": null
+})
+
+internal fun __cabcMappingOf(self : any?) : any? => pyGetAttr(self, "_mapping")
+
+internal lazy val __cabcMappingView : PyType = __cabcClass("MappingView", [__cabcSized], {
+  "__slots__": PyTuple(["_mapping"]),
+  "__init__": pyLibMethod("MappingView", "__init__") { s, a -> pySetAttr(s, "_mapping", a.pos[0]); null },
+  "__len__": pyLibMethod("MappingView", "__len__") { s, a -> pyLength(__cabcMappingOf(s)) },
+  "__repr__": pyLibMethod("MappingView", "__repr__") { s, a -> "${pyTypeOf(s).name}(${pyRepr(__cabcMappingOf(s))})" },
+  "__class_getitem__": __cabcGetItem("MappingView")
+})
+
+// An iterator over a mapping's keys, giving what `make` makes of each.
+internal fun __cabcViewIter(self : any?, make : (any?, any?) -> any?) : any? {
+  val m = __cabcMappingOf(self)
+  val it = pyIter(m)
+  return PyCabcIter { ->
+    val k = pyNext(it)
+    k === pyEnd ? pyEnd : make(m, k)
+  }
+}
+
+internal lazy val __cabcKeysView : PyType = __cabcClass("KeysView", [__cabcMappingView, __cabcSet], {
+  "_from_iterable": pyLibClassMethod("KeysView", "_from_iterable") { cls, a -> pyCall1(pySetType, a.pos[0]) },
+  "__contains__": pyLibMethod("KeysView", "__contains__") { s, a -> __cabcHas(__cabcMappingOf(s), a.pos[0]) },
+  "__iter__": pyLibMethod("KeysView", "__iter__") { s, a -> __cabcViewIter(s) { m, k -> k } }
+})
+
+internal lazy val __cabcItemsView : PyType = __cabcClass("ItemsView", [__cabcMappingView, __cabcSet], {
+  "_from_iterable": pyLibClassMethod("ItemsView", "_from_iterable") { cls, a -> pyCall1(pySetType, a.pos[0]) },
+  "__contains__": pyLibMethod("ItemsView", "__contains__") { s, a ->
+    val kv = pyIterable(a.pos[0])
+    if (kv.size != 2) { throw pyValueError(kv.size > 2 ? "too many values to unpack (expected 2)" : "not enough values to unpack (expected 2, got ${kv.size})") }
+    val v = __cabcTryGet(__cabcMappingOf(s), kv[0])
+    v !== pyUnbound and __cabcSame(v, kv[1])
+  },
+  "__iter__": pyLibMethod("ItemsView", "__iter__") { s, a -> __cabcViewIter(s) { m, k -> PyTuple([k, pyGetItem(m, k)]) } }
+})
+
+internal lazy val __cabcValuesView : PyType = __cabcClass("ValuesView", [__cabcMappingView, __cabcCollection], {
+  "__contains__": pyLibMethod("ValuesView", "__contains__") { s, a ->
+    val m = __cabcMappingOf(s)
+    pyIterable(m).any { __cabcSame(pyGetItem(m, it), a.pos[0]) }
+  },
+  "__iter__": pyLibMethod("ValuesView", "__iter__") { s, a -> __cabcViewIter(s) { m, k -> pyGetItem(m, k) } }
+})
+
+internal lazy val __cabcMarker : any = PyObject(pyObjectType)
+
+internal lazy val __cabcMutableMapping : PyType = __cabcClass("MutableMapping", [__cabcMapping], {
+  "__setitem__": __cabcAbstract("MutableMapping", "__setitem__") { s, a -> throw PyError(pyNewException(pyKeyErrorType, [])) },
+  "__delitem__": __cabcAbstract("MutableMapping", "__delitem__") { s, a -> throw PyError(pyNewException(pyKeyErrorType, [])) },
+  "pop": pyLibMethod("MutableMapping", "pop") { s, a ->
+    val k = a.pos[0]
+    val dflt = a.pos.size > 1 ? a.pos[1] : a.get("default", __cabcMarker)
+    try {
+      val v = pyGetItem(s, k)
+      pyDelItem(s, k)
+      v
+    } catch (e : PyError) {
+      if (!e.exc.cls.isSubtype(pyKeyErrorType) or dflt === __cabcMarker) { throw e }
+      dflt
+    }
+  },
+  "popitem": pyLibMethod("MutableMapping", "popitem") { s, a ->
+    val k = __cabcPopOne(s) { -> PyError(pyNewException(pyKeyErrorType, [])) }
+    val v = pyGetItem(s, k)
+    pyDelItem(s, k)
+    PyTuple([k, v])
+  },
+  "clear": pyLibMethod("MutableMapping", "clear") { s, a ->
+    try {
+      while (true) { pyCallM0(s, "popitem") }
+    } catch (e : PyError) {
+      if (!e.exc.cls.isSubtype(pyKeyErrorType)) { throw e }
+    }
+    null
+  },
+  "update": pyLibMethod("MutableMapping", "update") { s, a ->
+    if (a.pos.size > 1) { throw pyTypeError("update expected at most 1 argument, got ${a.pos.size}") }
+    if (a.pos.isNotEmpty()) {
+      val other = a.pos[0]
+      if (pyIsInstance(other, __cabcMapping)) {
+        for k in pyIterable(other) { pySetItem(s, k, pyGetItem(other, k)) }
+      } else if (pyTruth(pyHasAttr(other, "keys"))) {
+        for k in pyIterable(pyCallM0(other, "keys")) { pySetItem(s, k, pyGetItem(other, k)) }
+      } else {
+        for kv in pyIterable(other) {
+          val p = pyIterable(kv)
+          pySetItem(s, p[0], p[1])
+        }
+      }
+    }
+    for (k, v) in a.kw { pySetItem(s, k, v) }
+    null
+  },
+  "setdefault": pyLibMethod("MutableMapping", "setdefault") { s, a ->
+    val k = a.pos[0]
+    val dflt = a.pos.size > 1 ? a.pos[1] : a.get("default", null)
+    val v = __cabcTryGet(s, k)
+    if (v !== pyUnbound) { v } else {
+      pySetItem(s, k, dflt)
+      dflt
+    }
+  }
+})
+
+// ---- Sequence ----
+
+internal fun __cabcSeqAt(s : any?, i : int) : any? {
+  try {
+    return pyGetItem(s, i)
+  } catch (e : PyError) {
+    if (e.exc.cls.isSubtype(pyIndexErrorType)) { return pyEnd }
+    throw e
+  }
+}
+
+internal lazy val __cabcSequence : PyType = __cabcClass("Sequence", [__cabcReversible, __cabcCollection], {
+  "__abc_tpflags__": 32,
+  "__getitem__": __cabcAbstract("Sequence", "__getitem__") { s, a -> throw PyError(pyNewException(pyIndexErrorType, [])) },
+  "__iter__": pyLibMethod("Sequence", "__iter__") { s, a ->
+    var i = 0
+    PyCabcIter { ->
+      val v = __cabcSeqAt(s, i)
+      i += 1
+      v
+    }
+  },
+  "__contains__": pyLibMethod("Sequence", "__contains__") { s, a -> pyIterable(s).any { __cabcSame(it, a.pos[0]) } },
+  "__reversed__": pyLibMethod("Sequence", "__reversed__") { s, a ->
+    var i = pyLength(s)
+    PyCabcIter { ->
+      i -= 1
+      i < 0 ? pyEnd : pyGetItem(s, i)
+    }
+  },
+  "index": pyLibMethod("Sequence", "index") { s, a ->
+    val value = a.pos[0]
+    var start : any? = a.pos.size > 1 ? a.pos[1] : a.get("start", 0)
+    var stop : any? = a.pos.size > 2 ? a.pos[2] : a.get("stop", null)
+    if (start != null and pyTruth(pyLt(start, 0))) { start = pyMax2(pyAdd(pyLength(s), start), 0) }
+    if (stop != null and pyTruth(pyLt(stop, 0))) { stop = pyAdd(stop, pyLength(s)) }
+    var i = start
+    var found : any? = null
+    while (stop == null or pyTruth(pyLt(i, stop))) {
+      val v = __cabcSeqAt(s, pyIndex(i))
+      if (v === pyEnd) { break }
+      if (__cabcSame(v, value)) {
+        found = i
+        break
+      }
+      i = pyAdd(i, 1)
+    }
+    if (found == null) { throw PyError(pyNewException(pyValueErrorType, [])) }
+    found
+  },
+  "count": pyLibMethod("Sequence", "count") { s, a -> pyIterable(s).count { __cabcSame(it, a.pos[0]) } }
+})
+
+internal fun pyMax2(a : any?, b : any?) : any? => pyTruth(pyLt(a, b)) ? b : a
+
+internal lazy val __cabcByteString : PyType = __cabcClass("ByteString", [__cabcSequence], {:})
+
+internal lazy val __cabcMutableSequence : PyType = __cabcClass("MutableSequence", [__cabcSequence], {
+  "__setitem__": __cabcAbstract("MutableSequence", "__setitem__") { s, a -> throw PyError(pyNewException(pyIndexErrorType, [])) },
+  "__delitem__": __cabcAbstract("MutableSequence", "__delitem__") { s, a -> throw PyError(pyNewException(pyIndexErrorType, [])) },
+  "insert": __cabcAbstract("MutableSequence", "insert") { s, a -> throw PyError(pyNewException(pyIndexErrorType, [])) },
+  "append": pyLibMethod("MutableSequence", "append") { s, a -> pyCallM2(s, "insert", pyLength(s), a.pos[0]) },
+  "clear": pyLibMethod("MutableSequence", "clear") { s, a ->
+    try {
+      while (true) { pyCallM0(s, "pop") }
+    } catch (e : PyError) {
+      if (!e.exc.cls.isSubtype(pyIndexErrorType)) { throw e }
+    }
+    null
+  },
+  "reverse": pyLibMethod("MutableSequence", "reverse") { s, a ->
+    val n = pyLength(s)
+    for i in 0..<(n / 2) {
+      val x = pyGetItem(s, i)
+      val y = pyGetItem(s, n - i - 1)
+      pySetItem(s, i, y)
+      pySetItem(s, n - i - 1, x)
+    }
+    null
+  },
+  "extend": pyLibMethod("MutableSequence", "extend") { s, a ->
+    for v in pyIterable(a.pos[0]).toList() { pyCallM1(s, "append", v) }
+    null
+  },
+  "pop": pyLibMethod("MutableSequence", "pop") { s, a ->
+    val i = a.pos.isEmpty() ? a.get("index", -1) : a.pos[0]
+    val v = pyGetItem(s, i)
+    pyDelItem(s, i)
+    v
+  },
+  "remove": pyLibMethod("MutableSequence", "remove") { s, a ->
+    pyDelItem(s, pyCallM1(s, "index", a.pos[0]))
+    null
+  },
+  "__iadd__": pyLibMethod("MutableSequence", "__iadd__") { s, a ->
+    pyCallM1(s, "extend", a.pos[0])
+    s
+  }
+})
+
+// ---- Registered builtins, and the module ----
+
+internal var __cabcReady = false
+
+internal fun __cabcRegister() {
+  if (__cabcReady) { return }
+  __cabcReady = true
+  fun reg(abc : PyType, t : PyType) { __pyAbcRegister(abc, t) }
+  reg(__cabcCoroutine, pyCoroutineType)
+  reg(__cabcAsyncGenerator, pyAsyncGeneratorType)
+  for name in ["bytes_iterator", "bytearray_iterator", "dict_keyiterator", "dict_valueiterator", "dict_itemiterator", "list_iterator",
+               "list_reverseiterator", "range_iterator", "longrange_iterator", "set_iterator", "str_ascii_iterator", "tuple_iterator", "zip"] {
+    reg(__cabcIterator, __pyIterType(name))
+  }
+  reg(__cabcGenerator, pyGeneratorType)
+  reg(__cabcSet, pyFrozenSetType)
+  reg(__cabcMutableSet, pySetType)
+  reg(__cabcKeysView, __pyIterType("dict_keys"))
+  reg(__cabcItemsView, __pyIterType("dict_items"))
+  reg(__cabcValuesView, __pyIterType("dict_values"))
+  reg(__cabcMutableMapping, pyDictType)
+  for t in [pyTupleType, pyStrType, pyBytesType, pyRangeType, pyMemoryViewType] { reg(__cabcSequence, t) }
+  reg(__cabcByteString, pyBytesType)
+  reg(__cabcByteString, pyByteArrayType)
+  reg(__cabcMutableSequence, pyListType)
+  reg(__cabcMutableSequence, pyByteArrayType)
+  reg(__cabcMutableSequence, __pyDequeType)
+}
+
+// The ABCs by name, registered.
+fun pyCollectionsAbc(name : string) : PyType {
+  __cabcRegister()
+  return when (name) {
+    "Awaitable" -> __cabcAwaitable
+    "Coroutine" -> __cabcCoroutine
+    "AsyncIterable" -> __cabcAsyncIterable
+    "AsyncIterator" -> __cabcAsyncIterator
+    "AsyncGenerator" -> __cabcAsyncGenerator
+    "Hashable" -> __cabcHashable
+    "Iterable" -> __cabcIterable
+    "Iterator" -> __cabcIterator
+    "Generator" -> __cabcGenerator
+    "Reversible" -> __cabcReversible
+    "Sized" -> __cabcSized
+    "Container" -> __cabcContainer
+    "Callable" -> __cabcCallable
+    "Collection" -> __cabcCollection
+    "Set" -> __cabcSet
+    "MutableSet" -> __cabcMutableSet
+    "Mapping" -> __cabcMapping
+    "MutableMapping" -> __cabcMutableMapping
+    "MappingView" -> __cabcMappingView
+    "KeysView" -> __cabcKeysView
+    "ItemsView" -> __cabcItemsView
+    "ValuesView" -> __cabcValuesView
+    "Sequence" -> __cabcSequence
+    "MutableSequence" -> __cabcMutableSequence
+    "ByteString" -> __cabcByteString
+    else -> __cabcBuffer
+  }
+}
+
+internal val __cabcNames : List<string> = ["Awaitable", "Coroutine", "AsyncIterable", "AsyncIterator", "AsyncGenerator", "Hashable",
+  "Iterable", "Iterator", "Generator", "Reversible", "Sized", "Container", "Callable", "Collection", "Set", "MutableSet", "Mapping",
+  "MutableMapping", "MappingView", "KeysView", "ItemsView", "ValuesView", "Sequence", "MutableSequence", "ByteString", "Buffer"]
+
+fun pyCollectionsAbcModule() : PyModule {
+  val m : open Map<string, any?> = {:}
+  for n in __cabcNames { m[n] = pyCollectionsAbc(n) }
+  val all : open List<any?> = []
+  for n in __cabcNames { all.add(n) }
+  m["__all__"] = all
+  return pyNativeModule("collections.abc", m)
+}

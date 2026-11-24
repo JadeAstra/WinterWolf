@@ -1,0 +1,1518 @@
+import Snippy.Text.*
+// typing (part 5.3, step 5), in WinterWolf, after CPython 3.14's typing.py: its classes are
+// library classes whose objects hold what CPython's hold (_name, _inst, __origin__, __args__,
+// __parameters__...), so that what a program reads of them is CPython's. TypingVars.ww has what
+// CPython writes in C (TypeVar and its kin, TypeAliasType); Union is the runtime's PyUnion.
+
+internal fun __tyD(o : any?) : PyDict => (o as PyObject).dict!!
+internal fun __tyGet(o : any?, name : string) : any? => (o as PyObject).dict!!.get(name, null)
+
+// A class of this module's, made as CPython's are (with _root=True where _Final asks for it).
+internal fun __tyClass(name : string, bases : List<PyType>, members : Map<string, any?>, meta : PyType = pyTypeType) : PyType {
+  val ns = PyDict()
+  ns.set("__module__", "typing")
+  ns.set("__qualname__", name)
+  for (k, v) in members { ns.set(k, v) }
+  val root = bases.any { it.isSubtype(__tyFinal) }
+  return pyNewClass(meta, name, bases, ns, root ? ["_root"] : [], root ? [true] : [])
+}
+
+internal fun __tyM(owner : string, name : string, code : (any?, PyArgs) -> any?) : PyBuiltin => pyLibMethod(owner, name, code)
+
+internal lazy val __tyFinal : PyType = __tyMakeFinal()
+internal fun __tyMakeFinal() : PyType {
+  val ns = PyDict()
+  ns.set("__module__", "typing")
+  ns.set("__qualname__", "_Final")
+  ns.set("__slots__", PyTuple(["__weakref__"]))
+  ns.set("__init_subclass__", pyLibClassMethod("_Final", "__init_subclass__") { cls, a ->
+    if (!a.has("_root")) { throw pyTypeError("Cannot subclass special typing classes") }
+    null
+  })
+  return pyNewClass(pyTypeType, "_Final", [], ns, [], [])
+}
+
+internal lazy val __tyNotIterable : PyType = __tyClass("_NotIterable", [], { "__slots__": pyEmptyTuple, "__iter__": null })
+
+// ---- Helpers ----
+
+// _type_convert: None as NoneType, a string as a ForwardRef.
+fun pyTypingTypeConvert(x : any?, module : any? = null, allowSpecialForms : bool = false, owner : any? = null) : any? {
+  if (x == null) { return pyNoneType }
+  if (x is string) { return pyForwardRef(x as string, module, owner, allowSpecialForms) }
+  return x
+}
+
+// _type_check: what may stand as a type, else TypeError.
+fun pyTypingTypeCheck(x0 : any?, msg : string, isArgument : bool = true, module : any? = null, allowSpecialForms : bool = false,
+                      owner : any? = null) : any? {
+  val x = pyTypingTypeConvert(x0, module, allowSpecialForms, owner)
+  if (pyIsInstance(x, __tyGenericAliasT)) {
+    val o = __tyGet(x, "__origin__")
+    var bad = o === __tyGeneric or o === __tyProtocol
+    if (!allowSpecialForms) {
+      bad = bad or o === __tyClassVar
+      if (isArgument) { bad = bad or o === __tyFinalForm }
+    }
+    if (bad) { throw pyTypeError("${pyStr(x)} is not valid as type argument") }
+  }
+  if (x === __tyAny or x === __tyLiteralString or x === __tyNoReturn or x === __tyNever or x === __tySelf or x === __tyTypeAlias) { return x }
+  if (allowSpecialForms and (x === __tyClassVar or x === __tyFinalForm)) { return x }
+  if (pyIsInstance(x, __tySpecialFormT) or x === __tyGeneric or x === __tyProtocol) { throw pyTypeError("Plain ${pyStr(x)} is not valid as type argument") }
+  if (x is PyTuple) {
+    var r = pyRepr(x)
+    if (r.size > 100) { r = r[..<100] }
+    throw pyTypeError("$msg Got $r.")
+  }
+  return x
+}
+
+// Union[items]: each checked, then made a union.
+fun pyTypingUnion(items : List<any?>) : any? {
+  if (items.isEmpty()) { throw pyTypeError("Cannot take a Union of no types.") }
+  return pyUnionOf(items.map { pyTypingTypeCheck(it, "Union[arg, ...]: each arg must be a type.") })
+}
+
+fun pyTypingIsUnpack(x : any?) : bool => pyIsInstance(x, __tyGenericAliasT) and __tyGet(x, "__origin__") === __tyUnpack
+
+fun pyTypingIsUnpackedTypeVarTuple(x : any?) : bool => !(x is PyType) and pyGetAttrOr(x, "__typing_is_unpacked_typevartuple__", false) == true
+
+// _unpack_args: Unpack[tuple[a, b]] spread into a, b.
+fun pyTypingUnpackArgs(args : List<any?>) : List<any?> {
+  val out : open List<any?> = []
+  for a in args {
+    val sub = a is PyType ? null : pyGetAttrOr(a, "__typing_unpacked_tuple_args__", null)
+    if (sub is PyTuple and !((sub as PyTuple).items.isNotEmpty() and (sub as PyTuple).items[(sub as PyTuple).items.size - 1] === pyEllipsis)) {
+      out.addAll((sub as PyTuple).items)
+    } else {
+      out.add(a)
+    }
+  }
+  return out
+}
+
+// _type_repr: a tuple as its items in brackets, else annotationlib.type_repr.
+internal fun __tyRepr(x : any?) : string {
+  if (x is PyTuple) { return "[" + (x as PyTuple).items.map { __tyRepr(it) }.join(", ") + "]" }
+  return pyTypeRepr(x)
+}
+
+// _collect_type_parameters
+internal fun __tyCollect(args : List<any?>, enforce : bool) : List<any?> {
+  var defaultSeen = false
+  var tupleSeen = false
+  val out : open List<any?> = []
+  fun has(p : any?) : bool => out.any { it === p or pyEqB(it, p) }
+  for t in args {
+    if (t is PyType) { continue }
+    if (t is PyTuple) {
+      for x in (t as PyTuple).items { for c in __tyCollect([x], true) { if (!has(c)) { out.add(c) } } }
+      continue
+    }
+    if (pyGetAttrOr(t, "__typing_subst__", pyUnbound) !== pyUnbound) {
+      if (!has(t)) {
+        if (enforce) {
+          val hd = pyTruth(pyCallM0(t, "has_default"))
+          if (tupleSeen and hd) { throw pyTypeError("Type parameter with a default follows TypeVarTuple") }
+          if (hd) { defaultSeen = true } else if (defaultSeen) { throw pyTypeError("Type parameter ${pyRepr(t)} without a default follows type parameter with a default") }
+        }
+        out.add(t)
+      }
+      continue
+    }
+    if (pyTypingIsUnpackedTypeVarTuple(t)) { tupleSeen = true }
+    for x in pyIterable(pyGetAttrOr(t, "__parameters__", pyEmptyTuple)) { if (!has(x)) { out.add(x) } }
+  }
+  return out
+}
+
+// The marker _TypingEllipsis stands for ... in Callable[..., r] and Tuple[t, ...].
+internal val __tyEllipsisMark : any = PyEndT
+
+// ---- Special forms ----
+
+class PyTyForm(val getitem : (any?, any?) -> any?, val typed : bool)
+
+internal lazy val __tySpecialFormT : PyType = __tyClass("_SpecialForm", [__tyFinal, __tyNotIterable], {
+  "__slots__": PyTuple(["_name", "__doc__", "_getitem"]),
+  "__getattr__": __tyM("_SpecialForm", "__getattr__") { s, a ->
+    val item = a.pos[0]
+    if (item == "__name__" or item == "__qualname__") { __tyGet(s, "_name") } else { throw PyError(pyNewException(pyAttributeErrorType, [item])) }
+  },
+  "__mro_entries__": __tyM("_SpecialForm", "__mro_entries__") { s, a -> throw pyTypeError("Cannot subclass ${pyRepr(s)}") },
+  "__repr__": __tyM("_SpecialForm", "__repr__") { s, a -> "typing." + pyStr(__tyGet(s, "_name")) },
+  "__reduce__": __tyM("_SpecialForm", "__reduce__") { s, a -> __tyGet(s, "_name") },
+  "__call__": __tyM("_SpecialForm", "__call__") { s, a -> throw pyTypeError("Cannot instantiate ${pyRepr(s)}") },
+  "__or__": __tyM("_SpecialForm", "__or__") { s, a -> pyTypingUnion([s, a.pos[0]]) },
+  "__ror__": __tyM("_SpecialForm", "__ror__") { s, a -> pyTypingUnion([a.pos[0], s]) },
+  "__instancecheck__": __tyM("_SpecialForm", "__instancecheck__") { s, a -> throw pyTypeError("${pyStr(s)} cannot be used with isinstance()") },
+  "__subclasscheck__": __tyM("_SpecialForm", "__subclasscheck__") { s, a -> throw pyTypeError("${pyStr(s)} cannot be used with issubclass()") },
+  "__getitem__": __tyM("_SpecialForm", "__getitem__") { s, a ->
+    val f = (s as PyObject).value as PyTyForm
+    f.getitem(s, a.pos[0])
+  }
+})
+
+internal lazy val __tyTypedCacheSpecialFormT : PyType = __tyClass("_TypedCacheSpecialForm", [__tySpecialFormT], {
+  "__getitem__": __tyM("_TypedCacheSpecialForm", "__getitem__") { s, a ->
+    val f = (s as PyObject).value as PyTyForm
+    f.getitem(s, a.pos[0] is PyTuple ? a.pos[0] : PyTuple([a.pos[0]]))
+  }
+})
+
+internal fun __tyForm(name : string, typed : bool, getitem : (any?, any?) -> any?) : PyObject {
+  val o = PyObject(typed ? __tyTypedCacheSpecialFormT : __tySpecialFormT)
+  o.dict!!.set("_name", name)
+  o.dict!!.set("__doc__", null)
+  o.value = PyTyForm(getitem, typed)
+  return o
+}
+
+internal fun __tyNotSubscriptable(name : string) : PyObject => __tyForm(name, false) { s, p -> throw pyTypeError("${pyStr(s)} is not subscriptable") }
+
+internal fun __tySingle(name : string, allowSpecial : bool, onlyName : bool) : PyObject => __tyForm(name, false) { s, p ->
+  val label = onlyName ? pyStr(__tyGet(s, "_name")) + " accepts only a single type." : pyStr(s) + " accepts only single type."
+  __tyGA(__tyGenericAliasT, s, PyTuple([pyTypingTypeCheck(p, label, true, null, allowSpecial)]), true, null)
+}
+
+internal lazy val __tyNoReturn : PyObject = __tyNotSubscriptable("NoReturn")
+internal lazy val __tyNever : PyObject = __tyNotSubscriptable("Never")
+internal lazy val __tySelf : PyObject = __tyNotSubscriptable("Self")
+internal lazy val __tyLiteralString : PyObject = __tyNotSubscriptable("LiteralString")
+internal lazy val __tyTypeAlias : PyObject = __tyNotSubscriptable("TypeAlias")
+internal lazy val __tyClassVar : PyObject = __tySingle("ClassVar", true, false)
+internal lazy val __tyFinalForm : PyObject = __tySingle("Final", true, false)
+internal lazy val __tyTypeGuard : PyObject = __tySingle("TypeGuard", false, false)
+internal lazy val __tyTypeIs : PyObject = __tySingle("TypeIs", false, false)
+internal lazy val __tyRequired : PyObject = __tySingle("Required", false, true)
+internal lazy val __tyNotRequired : PyObject = __tySingle("NotRequired", false, true)
+internal lazy val __tyReadOnly : PyObject = __tySingle("ReadOnly", false, true)
+internal lazy val __tyOptional : PyObject = __tyForm("Optional", false) { s, p ->
+  val arg = pyTypingTypeCheck(p, "${pyStr(s)} requires a single type.")
+  pyTypingUnion([arg, pyNoneType])
+}
+internal lazy val __tyLiteral : PyObject = __tyForm("Literal", true) { s, p ->
+  // Literals in it spread, repeats (same value and type) left out.
+  val flat : open List<any?> = []
+  for x in pyIterable(p) {
+    if (pyIsInstance(x, __tyLiteralGenericAliasT)) { flat.addAll((__tyGet(x, "__args__") as PyTuple).items) } else { flat.add(x) }
+  }
+  val out : open List<any?> = []
+  for x in flat {
+    if (!out.any { pyTypeOf(it) === pyTypeOf(x) and pyEqB(it, x) }) { out.add(x) }
+  }
+  __tyGA(__tyLiteralGenericAliasT, s, PyTuple(out), true, null)
+}
+internal lazy val __tyConcatenate : PyObject = __tyForm("Concatenate", false) { s, p0 ->
+  if (p0 is PyTuple and (p0 as PyTuple).items.isEmpty()) { throw pyTypeError("Cannot take a Concatenate of no types.") }
+  val p = p0 is PyTuple ? (p0 as PyTuple).items : [p0]
+  val last = p[p.size - 1]
+  if (!(last === pyEllipsis or (last is PyTypeVarObj and (last as PyTypeVarObj).kind == 1))) {
+    throw pyTypeError("The last parameter to Concatenate should be a ParamSpec variable or ellipsis.")
+  }
+  val items : open List<any?> = p[..<(p.size - 1)].map { pyTypingTypeCheck(it, "Concatenate[arg, ...]: each arg must be a type.") }.toOpenList()
+  items.add(last)
+  __tyGA(__tyConcatenateT, s, PyTuple(items), true, null)
+}
+internal lazy val __tyUnpack : PyObject = __tyForm("Unpack", false) { s, p ->
+  __tyGA(__tyUnpackT, s, PyTuple([pyTypingTypeCheck(p, "${pyStr(s)} accepts only single type.")]), true, null)
+}
+internal lazy val __tyAnnotated : PyObject = __tyForm("Annotated", true) { s, p ->
+  val params = pyIterable(p)
+  if (params.size < 2) { throw pyTypeError("Annotated[...] should be used with at least two arguments (a type and an annotation).") }
+  if (pyTypingIsUnpackedTypeVarTuple(params[0])) { throw pyTypeError("Annotated[...] should not be used with an unpacked TypeVarTuple") }
+  val origin = pyTypingTypeCheck(params[0], "Annotated[t, ...]: t must be a type.", true, null, true)
+  __tyAnnotatedOf(origin, PyTuple(params[1..]))
+}
+
+// Unpack[x], made from WinterWolf.
+fun pyTypingUnpack(x : any?) : any? => pyGetItem(__tyUnpack, x)
+
+// ---- Any ----
+
+internal lazy val __tyAnyMeta : PyType = __tyClass("_AnyMeta", [pyTypeType], {
+  "__instancecheck__": __tyM("_AnyMeta", "__instancecheck__") { s, a ->
+    if (s === __tyAny) { throw pyTypeError("typing.Any cannot be used with isinstance()") }
+    pyIsInstance(a.pos[0], s)
+  },
+  "__repr__": __tyM("_AnyMeta", "__repr__") { s, a ->
+    if (s === __tyAny) { "typing.Any" } else {
+      val t = s as PyType
+      "<class '${pyStr(pyGetAttr(t, "__module__"))}.${t.qualname}'>"
+    }
+  }
+})
+
+internal lazy val __tyAny : PyType = __tyClass("Any", [], {
+  "__new__": PyStaticMethod(PyBuiltin("__new__", { args, kw ->
+    if (args[0] === __tyAny) { throw pyTypeError("Any cannot be instantiated") }
+    PyObject(args[0] as PyType)
+  }))
+}, __tyAnyMeta)
+
+// ---- Generic aliases ----
+
+// A _GenericAlias (or one of its kind) of `origin` with `args`.
+internal fun __tyGA(cls : PyType, origin : any?, args : any?, inst : bool, name : any?) : PyObject {
+  val o = PyObject(cls)
+  val d = o.dict!!
+  d.set("_inst", inst)
+  d.set("_name", name)
+  d.set("__origin__", origin)
+  d.set("__slots__", null)
+  val items = args is PyTuple ? (args as PyTuple).items : [args]
+  d.set("__args__", PyTuple(items.map { it === __tyEllipsisMark ? pyEllipsis : it }))
+  d.set("__parameters__", PyTuple(__tyCollect(items, origin === __tyGeneric or origin === __tyProtocol)))
+  if (name == null) { d.set("__module__", pyGetAttrOr(origin, "__module__", null)) }
+  return o
+}
+
+internal fun __tySpecialGA(cls : PyType, origin : PyType, nparams : int, inst : bool, name : string?, defaults : List<any?>) : PyObject {
+  val o = PyObject(cls)
+  val d = o.dict!!
+  d.set("_inst", inst)
+  d.set("_name", name ?: origin.name)
+  d.set("__origin__", origin)
+  d.set("__slots__", null)
+  d.set("_nparams", nparams)
+  d.set("_defaults", PyTuple(defaults))
+  val mod = pyStr(pyGetAttr(origin, "__module__"))
+  d.set("__doc__", mod == "builtins" ? "Deprecated alias to ${origin.qualname}." : "Deprecated alias to $mod.${origin.qualname}.")
+  return o
+}
+
+// copy_with: the same kind of alias with other arguments.
+internal fun __tyCopyWith(self : any?, params : any?) : any? {
+  val cls = pyTypeOf(self)
+  val d = __tyD(self)
+  if (cls.isSubtype(__tySpecialGenericAliasT)) {
+    val target = cls.isSubtype(__tyCallableTypeT) ? __tyCallableGenericAliasT : __tyGenericAliasT
+    return __tyGA(target, d.get("__origin__", null), params, pyTruth(d.get("_inst", true)), d.get("_name", null))
+  }
+  if (cls.isSubtype(__tyAnnotatedAliasT)) {
+    val p = pyIterable(params)
+    return __tyAnnotatedOf(p[0], d.get("__metadata__", null))
+  }
+  if (cls.isSubtype(__tyConcatenateT)) {
+    val p = pyIterable(params)
+    val last = p[p.size - 1]
+    if (last is PyTuple or last is open List<any?>) { return PyTuple(p[..<(p.size - 1)] + pyIterable(last)) }
+    if (pyIsInstance(last, __tyConcatenateT)) {
+      return __tyGA(cls, d.get("__origin__", null), PyTuple(p[..<(p.size - 1)] + (__tyGet(last, "__args__") as PyTuple).items),
+                    pyTruth(d.get("_inst", true)), d.get("_name", null))
+    }
+  }
+  return __tyGA(cls, d.get("__origin__", null), params, pyTruth(d.get("_inst", true)), d.get("_name", null))
+}
+
+internal fun __tyAnnotatedOf(origin0 : any?, metadata0 : any?) : PyObject {
+  var origin = origin0
+  var metadata = metadata0
+  if (pyIsInstance(origin, __tyAnnotatedAliasT)) {
+    metadata = PyTuple((__tyGet(origin, "__metadata__") as PyTuple).items + pyIterable(metadata))
+    origin = __tyGet(origin, "__origin__")
+  }
+  val o = __tyGA(__tyAnnotatedAliasT, origin, PyTuple([origin]), true, "Annotated")
+  o.dict!!.set("__metadata__", metadata)
+  return o
+}
+
+internal fun __tyIsGA(x : any?) : bool => pyIsInstance(x, __tyBaseGenericAliasT)
+
+// _BaseGenericAlias.__mro_entries__
+internal fun __tyBaseMroEntries(self : any?, bases : any?) : any? {
+  val origin = __tyGet(self, "__origin__")
+  val bs = pyIterable(bases)
+  val res : open List<any?> = []
+  if (!bs.any { it === origin or pyEqB(it, origin) }) { res.add(origin) }
+  val i = bs.indexOfFirst { it === self }
+  var stop = false
+  for b in bs[(i + 1)..] {
+    if (__tyIsGA(b)) {
+      stop = true
+      break
+    }
+    if (!(b is PyType)) {
+      val meth = pyGetAttrOr(b, "__mro_entries__", null)
+      val made = meth != null ? pyCall1(meth, bases) : null
+      if (made is PyTuple and (made as PyTuple).items.any { it is PyType and pyIsSubclass(it, __tyGeneric) }) {
+        stop = true
+        break
+      }
+    } else if (pyIsSubclass(b, __tyGeneric)) {
+      stop = true
+      break
+    }
+  }
+  if (!stop) { res.add(__tyGeneric) }
+  return PyTuple(res)
+}
+
+internal lazy val __tyBaseGenericAliasT : PyType = __tyClass("_BaseGenericAlias", [__tyFinal], {
+  "__call__": __tyM("_BaseGenericAlias", "__call__") { s, a ->
+    val origin = __tyGet(s, "__origin__")
+    if (!pyTruth(__tyGet(s, "_inst"))) {
+      throw pyTypeError("Type ${pyStr(__tyGet(s, "_name"))} cannot be instantiated; use ${pyStr(pyGetAttr(origin, "__name__"))}() instead")
+    }
+    val r = pyCallV(origin, a.args, a.kw.isEmpty() ? null : a.kw.keys.toList())
+    try { pySetAttr(r, "__orig_class__", s) } catch (e : PyError) {}
+    r
+  },
+  "__mro_entries__": __tyM("_BaseGenericAlias", "__mro_entries__") { s, a -> __tyBaseMroEntries(s, a.pos[0]) },
+  "__getattr__": __tyM("_BaseGenericAlias", "__getattr__") { s, a ->
+    val attr = a.pos[0] as string
+    if (attr == "__name__" or attr == "__qualname__") {
+      val n = __tyGet(s, "_name")
+      if (n != null) { n } else { pyGetAttr(__tyGet(s, "__origin__"), "__name__") }
+    } else if (__tyD(s).has("__origin__") and !(attr.startsWith("__") and attr.endsWith("__"))) {
+      pyGetAttr(__tyGet(s, "__origin__"), attr)
+    } else {
+      throw PyError(pyNewException(pyAttributeErrorType, [attr]))
+    }
+  },
+  "__instancecheck__": __tyM("_BaseGenericAlias", "__instancecheck__") { s, a -> pyCallM1(s, "__subclasscheck__", pyTypeOf(a.pos[0])) },
+  "__subclasscheck__": __tyM("_BaseGenericAlias", "__subclasscheck__") { s, a ->
+    throw pyTypeError("Subscripted generics cannot be used with class and instance checks")
+  }
+})
+
+internal fun __tyGAGetItem(s : any?, args : any?) : any? {
+  val origin = __tyGet(s, "__origin__")
+  if (origin === __tyGeneric or origin === __tyProtocol) { throw pyTypeError("Cannot subscript already-subscripted ${pyStr(s)}") }
+  val params = __tyGet(s, "__parameters__") as PyTuple
+  if (params.items.isEmpty()) { throw pyTypeError("${pyStr(s)} is not a generic class") }
+  val isCallable = origin === __cabcCallable
+  val newArgs = pyTypingSubstitute(s, (__tyGet(s, "__args__") as PyTuple).items, args, isCallable)
+  return pyCallM1(s, "copy_with", PyTuple(newArgs))
+}
+
+internal fun __tyGARepr(s : any?) : string {
+  val n = __tyGet(s, "_name")
+  val name = n != null ? "typing." + pyStr(n) : __tyRepr(__tyGet(s, "__origin__"))
+  val args = (__tyGet(s, "__args__") as PyTuple).items
+  return "$name[" + (args.isEmpty() ? "()" : args.map { __tyRepr(it) }.join(", ")) + "]"
+}
+
+internal lazy val __tyGenericAliasT : PyType = __tyClass("_GenericAlias", [__tyBaseGenericAliasT], {
+  "__eq__": __tyM("_GenericAlias", "__eq__") { s, a ->
+    val o = a.pos[0]
+    if (!pyIsInstance(o, __tyGenericAliasT)) { pyNotImplemented } else {
+      pyEqB(__tyGet(s, "__origin__"), __tyGet(o, "__origin__")) and pyEqB(__tyGet(s, "__args__"), __tyGet(o, "__args__"))
+    }
+  },
+  "__hash__": __tyM("_GenericAlias", "__hash__") { s, a -> pyHash(PyTuple([__tyGet(s, "__origin__"), __tyGet(s, "__args__")])) },
+  "__or__": __tyM("_GenericAlias", "__or__") { s, a -> pyTypingUnion([s, a.pos[0]]) },
+  "__ror__": __tyM("_GenericAlias", "__ror__") { s, a -> pyTypingUnion([a.pos[0], s]) },
+  "__getitem__": __tyM("_GenericAlias", "__getitem__") { s, a -> __tyGAGetItem(s, a.pos[0]) },
+  "copy_with": __tyM("_GenericAlias", "copy_with") { s, a -> __tyCopyWith(s, a.pos[0]) },
+  "__repr__": __tyM("_GenericAlias", "__repr__") { s, a -> __tyGARepr(s) },
+  "__mro_entries__": __tyM("_GenericAlias", "__mro_entries__") { s, a ->
+    val origin = __tyGet(s, "__origin__")
+    val bases = pyIterable(a.pos[0])
+    if (pyIsInstance(origin, __tySpecialFormT)) { throw pyTypeError("Cannot subclass ${pyRepr(s)}") }
+    if (__tyGet(s, "_name") != null) { __tyBaseMroEntries(s, a.pos[0]) }
+    else if (origin === __tyGeneric) {
+      if (bases.any { it === __tyProtocol }) { pyEmptyTuple } else {
+        val i = bases.indexOfFirst { it === s }
+        if (bases[(i + 1)..].any { __tyIsGA(it) and it !== s }) { pyEmptyTuple } else { PyTuple([origin]) }
+      }
+    } else { PyTuple([origin]) }
+  },
+  "__iter__": __tyM("_GenericAlias", "__iter__") { s, a -> pyIter(PyTuple([pyTypingUnpack(s)])) }
+})
+
+internal lazy val __tySpecialGenericAliasT : PyType = __tyClass("_SpecialGenericAlias", [__tyNotIterable, __tyBaseGenericAliasT], {
+  "__getitem__": __tyM("_SpecialGenericAlias", "__getitem__") { s, a ->
+    var params = a.pos[0] is PyTuple ? (a.pos[0] as PyTuple).items : [a.pos[0]]
+    params = params.map { pyTypingTypeCheck(it, "Parameters to generic types must be types.") }
+    val n = __tyGet(s, "_nparams") as int
+    val defaults = (__tyGet(s, "_defaults") as PyTuple).items
+    if (defaults.isNotEmpty() and params.size < n and params.size + defaults.size >= n) {
+      params = params + defaults[(defaults.size - (n - params.size))..]
+    }
+    if (params.size != n) {
+      if (n == 0) { throw pyTypeError("${pyStr(s)} is not a generic class") }
+      val expected = defaults.isNotEmpty() ? "at least ${n - defaults.size}" : n.toString()
+      throw pyTypeError("Too ${params.size > n ? "many" : "few"} arguments for ${pyStr(s)}; actual ${params.size}, expected $expected")
+    }
+    __tyCopyWith(s, PyTuple(params))
+  },
+  "copy_with": __tyM("_SpecialGenericAlias", "copy_with") { s, a -> __tyCopyWith(s, a.pos[0]) },
+  "__repr__": __tyM("_SpecialGenericAlias", "__repr__") { s, a -> "typing." + pyStr(__tyGet(s, "_name")) },
+  "__subclasscheck__": __tyM("_SpecialGenericAlias", "__subclasscheck__") { s, a ->
+    val c = a.pos[0]
+    if (pyIsInstance(c, __tySpecialGenericAliasT)) { pyIsSubclass(__tyGet(c, "__origin__"), __tyGet(s, "__origin__")) }
+    else if (!pyIsInstance(c, __tyGenericAliasT)) { pyIsSubclass(c, __tyGet(s, "__origin__")) }
+    else { throw pyTypeError("Subscripted generics cannot be used with class and instance checks") }
+  },
+  "__reduce__": __tyM("_SpecialGenericAlias", "__reduce__") { s, a -> __tyGet(s, "_name") },
+  "__or__": __tyM("_SpecialGenericAlias", "__or__") { s, a -> pyTypingUnion([s, a.pos[0]]) },
+  "__ror__": __tyM("_SpecialGenericAlias", "__ror__") { s, a -> pyTypingUnion([a.pos[0], s]) }
+})
+
+internal lazy val __tyCallableGenericAliasT : PyType = __tyClass("_CallableGenericAlias", [__tyNotIterable, __tyGenericAliasT], {
+  "__repr__": __tyM("_CallableGenericAlias", "__repr__") { s, a ->
+    val args = (__tyGet(s, "__args__") as PyTuple).items
+    if (args.size == 2 and __pyIsParamExpr(args[0])) { __tyGARepr(s) } else {
+      "typing.Callable[[" + args[..<(args.size - 1)].map { __tyRepr(it) }.join(", ") + "], " + __tyRepr(args[args.size - 1]) + "]"
+    }
+  }
+})
+
+internal lazy val __tyCallableTypeT : PyType = __tyClass("_CallableType", [__tySpecialGenericAliasT], {
+  "__getitem__": __tyM("_CallableType", "__getitem__") { s, a ->
+    val p = a.pos[0]
+    if (!(p is PyTuple) or (p as PyTuple).items.size != 2) { throw pyTypeError("Callable must be used as Callable[[arg, ...], result].") }
+    var args = (p as PyTuple).items[0]
+    val result = pyTypingTypeCheck((p as PyTuple).items[1], "Callable[args, result]: result must be a type.")
+    if (args is open List<any?>) { args = PyTuple(pyIterable(args)) }
+    if (args === pyEllipsis) { __tyCopyWith(s, PyTuple([__tyEllipsisMark, result])) } else {
+      val items = args is PyTuple ? (args as PyTuple).items : [args]
+      __tyCopyWith(s, PyTuple(items.map { pyTypingTypeConvert(it) } + [result]))
+    }
+  }
+})
+
+internal lazy val __tyTupleTypeT : PyType = __tyClass("_TupleType", [__tySpecialGenericAliasT], {
+  "__getitem__": __tyM("_TupleType", "__getitem__") { s, a ->
+    val p = a.pos[0] is PyTuple ? (a.pos[0] as PyTuple).items : [a.pos[0]]
+    if (p.size >= 2 and p[p.size - 1] === pyEllipsis) {
+      __tyCopyWith(s, PyTuple(p[..<(p.size - 1)].map { pyTypingTypeCheck(it, "Tuple[t, ...]: t must be a type.") } + [__tyEllipsisMark]))
+    } else {
+      __tyCopyWith(s, PyTuple(p.map { pyTypingTypeCheck(it, "Tuple[t0, t1, ...]: each t must be a type.") }))
+    }
+  }
+})
+
+internal fun __tyValueTypes(x : any?) : PySet {
+  val s = PySet(true)
+  for v in (__tyGet(x, "__args__") as PyTuple).items { s.add(PyTuple([v, pyTypeOf(v)])) }
+  return s
+}
+
+internal lazy val __tyLiteralGenericAliasT : PyType = __tyClass("_LiteralGenericAlias", [__tyGenericAliasT], {
+  "__eq__": __tyM("_LiteralGenericAlias", "__eq__") { s, a ->
+    val o = a.pos[0]
+    if (!pyIsInstance(o, __tyLiteralGenericAliasT)) { pyNotImplemented } else { pyEqB(__tyValueTypes(s), __tyValueTypes(o)) }
+  },
+  "__hash__": __tyM("_LiteralGenericAlias", "__hash__") { s, a -> pyHash(__tyValueTypes(s)) }
+})
+
+internal lazy val __tyConcatenateT : PyType = __tyClass("_ConcatenateGenericAlias", [__tyGenericAliasT], {
+  "copy_with": __tyM("_ConcatenateGenericAlias", "copy_with") { s, a -> __tyCopyWith(s, a.pos[0]) }
+})
+
+internal lazy val __tyUnpackT : PyType = __tyClass("_UnpackGenericAlias", [__tyGenericAliasT], {
+  "__repr__": __tyM("_UnpackGenericAlias", "__repr__") { s, a -> "typing.Unpack[${__tyRepr((__tyGet(s, "__args__") as PyTuple).items[0])}]" },
+  "__getitem__": __tyM("_UnpackGenericAlias", "__getitem__") { s, a ->
+    if (pyTruth(pyGetAttr(s, "__typing_is_unpacked_typevartuple__"))) { a.pos[0] } else { __tyGAGetItem(s, a.pos[0]) }
+  },
+  "__typing_unpacked_tuple_args__": PyProperty(__tyM("_UnpackGenericAlias", "__typing_unpacked_tuple_args__") { s, a ->
+    val arg = (__tyGet(s, "__args__") as PyTuple).items[0]
+    if (pyIsInstance(arg, __tyGenericAliasT) or arg is PyGenericAlias) {
+      if (pyGetAttr(arg, "__origin__") !== pyTupleType) { throw pyTypeError("Unpack[...] must be used with a tuple type") }
+      pyGetAttr(arg, "__args__")
+    } else { null }
+  }, null, null, null),
+  "__typing_is_unpacked_typevartuple__": PyProperty(__tyM("_UnpackGenericAlias", "__typing_is_unpacked_typevartuple__") { s, a ->
+    val arg = (__tyGet(s, "__args__") as PyTuple).items[0]
+    arg is PyTypeVarObj and (arg as PyTypeVarObj).kind == 2
+  }, null, null, null)
+})
+
+internal lazy val __tyAnnotatedAliasT : PyType = __tyClass("_AnnotatedAlias", [__tyNotIterable, __tyGenericAliasT], {
+  "copy_with": __tyM("_AnnotatedAlias", "copy_with") { s, a -> __tyCopyWith(s, a.pos[0]) },
+  "__repr__": __tyM("_AnnotatedAlias", "__repr__") { s, a ->
+    "typing.Annotated[${__tyRepr(__tyGet(s, "__origin__"))}, " + pyIterable(__tyGet(s, "__metadata__")).map { pyRepr(it) }.join(", ") + "]"
+  },
+  "__eq__": __tyM("_AnnotatedAlias", "__eq__") { s, a ->
+    val o = a.pos[0]
+    if (!pyIsInstance(o, __tyAnnotatedAliasT)) { pyNotImplemented } else {
+      pyEqB(__tyGet(s, "__origin__"), __tyGet(o, "__origin__")) and pyEqB(__tyGet(s, "__metadata__"), __tyGet(o, "__metadata__"))
+    }
+  },
+  "__hash__": __tyM("_AnnotatedAlias", "__hash__") { s, a -> pyHash(PyTuple([__tyGet(s, "__origin__"), __tyGet(s, "__metadata__")])) },
+  "__getattr__": __tyM("_AnnotatedAlias", "__getattr__") { s, a ->
+    val attr = a.pos[0] as string
+    if (attr == "__name__" or attr == "__qualname__") { "Annotated" } else {
+      if (!(attr.startsWith("__") and attr.endsWith("__"))) { pyGetAttr(__tyGet(s, "__origin__"), attr) }
+      else { throw PyError(pyNewException(pyAttributeErrorType, [attr])) }
+    }
+  },
+  "__mro_entries__": __tyM("_AnnotatedAlias", "__mro_entries__") { s, a -> PyTuple([__tyGet(s, "__origin__")]) }
+})
+
+// ---- Generic ----
+
+// _generic_class_getitem
+internal fun __tyGenericGetItem(cls : any?, args0 : any?) : any? {
+  var args : List<any?> = (args0 is PyTuple ? (args0 as PyTuple).items : [args0]).map { pyTypingTypeConvert(it) }
+  if (cls === __tyGeneric or cls === __tyProtocol) {
+    val name = (cls as PyType).name
+    if (args.isEmpty()) { throw pyTypeError("Parameter list to ${(cls as PyType).qualname}[...] cannot be empty") }
+    if (!args.all { (it is PyTypeVarObj and (it as PyTypeVarObj).kind != 2) or pyTypingIsUnpackedTypeVarTuple(it) }) {
+      throw pyTypeError("Parameters to $name[...] must all be type variables or parameter specification variables.")
+    }
+    for (i, x) in args.withIndex() { if (args[..<i].any { it === x }) { throw pyTypeError("Parameters to $name[...] must all be unique") } }
+  } else {
+    val params = pyIterable(pyGetAttr(cls, "__parameters__"))
+    var a : any? = PyTuple(args)
+    for p in params {
+      val prepare = pyGetAttrOr(p, "__typing_prepare_subst__", null)
+      if (prepare != null) { a = pyCall2(prepare, cls, a) }
+    }
+    args = pyIterable(a)
+    __tyCheckSpecialization(cls, params, args)
+    val out : open List<any?> = []
+    for (i, p) in params.withIndex() {
+      if (i >= args.size) { break }
+      if (p is PyTypeVarObj and (p as PyTypeVarObj).kind == 2) { out.addAll(pyIterable(args[i])) } else { out.add(args[i]) }
+    }
+    args = out
+  }
+  return __tyGA(__tyGenericAliasT, cls, PyTuple(args), true, null)
+}
+
+internal fun __tyCheckSpecialization(cls : any?, params : List<any?>, args : List<any?>) {
+  var expected = params.size
+  if (expected == 0) { throw pyTypeError("${pyStr(cls)} is not a generic class") }
+  val actual = args.size
+  if (actual != expected) {
+    var expectVal = expected.toString()
+    if (actual < expected) {
+      if (pyTruth(pyCallM0(params[actual], "has_default"))) { return }
+      expected -= params.count { pyTruth(pyCallM0(it, "has_default")) }
+      expectVal = "at least $expected"
+    }
+    throw pyTypeError("Too ${actual > expected ? "many" : "few"} arguments for ${pyStr(cls)}; actual $actual, expected $expectVal")
+  }
+}
+
+// _generic_init_subclass
+internal fun __tyGenericInitSubclass(cls : PyType) {
+  val own = cls.dict["__orig_bases__", default = pyUnbound]
+  val hasOrig = own !== pyUnbound
+  val error = hasOrig ? pyIterable(own).any { it === __tyGeneric } :
+    (cls.bases.any { it === __tyGeneric } and cls.name != "Protocol" and pyTypeOf(cls) !== __tyTypedDictMeta)
+  if (error) { throw pyTypeError("Cannot inherit from plain Generic") }
+  var tvars : List<any?> = []
+  if (hasOrig) {
+    tvars = __tyCollect(pyIterable(own), true)
+    var gvars : List<any?>? = null
+    for b in pyIterable(own) {
+      if (pyIsInstance(b, __tyGenericAliasT) and __tyGet(b, "__origin__") === __tyGeneric) {
+        if (gvars != null) { throw pyTypeError("Cannot inherit from Generic[...] multiple times.") }
+        gvars = (__tyGet(b, "__parameters__") as PyTuple).items
+      }
+    }
+    if (gvars != null) {
+      val missing = tvars.filter { t -> !gvars!!.any { it === t } }
+      if (missing.isNotEmpty()) {
+        throw pyTypeError("Some type variables (${missing.map { pyStr(it) }.join(", ")}) are not listed in Generic[${gvars!!.map { pyStr(it) }.join(", ")}]")
+      }
+      tvars = gvars!!
+    }
+  }
+  cls.dict["__parameters__"] = PyTuple(tvars)
+}
+
+internal lazy val __tyGeneric : PyType = __tyClass("Generic", [], {
+  "__slots__": pyEmptyTuple,
+  "_is_protocol": false,
+  "__class_getitem__": pyLibClassMethod("Generic", "__class_getitem__") { cls, a -> __tyGenericGetItem(cls, a.pos[0]) },
+  "__init_subclass__": pyLibClassMethod("Generic", "__init_subclass__") { cls, a ->
+    __tyGenericInitSubclass(cls as PyType)
+    null
+  }
+})
+
+// class C[T]: its bases end in Generic[T].
+fun pyGenericBase(params : List<any?>) : any? => __tyGenericGetItem(__tyGeneric, PyTuple(params.map { (it is PyTypeVarObj and (it as PyTypeVarObj).kind == 2) ? pyTypingUnpack(it) : it }))
+
+// ---- Protocol ----
+
+internal val __tyExcluded : Set<string> = setOf("__parameters__", "__orig_bases__", "__orig_class__", "_is_protocol", "_is_runtime_protocol",
+  "__protocol_attrs__", "__non_callable_proto_members__", "__type_params__", "__abstractmethods__", "__annotations__", "__dict__",
+  "__doc__", "__init__", "__module__", "__new__", "__slots__", "__subclasshook__", "__weakref__", "__class_getitem__", "__match_args__",
+  "__static_attributes__", "__firstlineno__", "__annotate__", "__annotate_func__", "__annotations_cache__", "_MutableMapping__marker",
+  "__qualname__", "_abc_impl")
+
+internal fun __tyProtocolAttrs(cls : PyType) : PySet {
+  val attrs = PySet(false)
+  for b in cls.mro[..<(cls.mro.size - 1)] {
+    if (b.name == "Protocol" or b.name == "Generic") { continue }
+    val names : open List<any?> = []
+    for k in b.dict.keys { names.add(k) }
+    if (!b.builtin) {
+      val ann = pyCallAnnotateFunction(pyTypeAnnotate(b) ?: PyBuiltin("x", { a, k -> PyDict() }), 3, b)
+      for k in pyIterable(ann) { names.add(k) }
+    }
+    for n in names {
+      val s = n as string
+      if (!s.startsWith("_abc_") and !(s in __tyExcluded)) { attrs.add(s) }
+    }
+  }
+  return attrs
+}
+
+// Whether a check comes from within abc's own (_allow_reckless_class_checks).
+fun pyTypingReckless() : bool => pyAbcInternal > 0
+
+// inspect.getattr_static: an attribute found without running anything.
+internal fun __tyGetattrStatic(obj : any?, name : string) : any? {
+  if (obj is PyObject and (obj as PyObject).dict != null) {
+    val v = (obj as PyObject).dict!!.get(name, pyUnbound)
+    if (v !== pyUnbound) { return v }
+  }
+  for t in pyTypeOf(obj).mro {
+    if (name in t.dict.keys) { return t.dict[name] }
+  }
+  return pyUnbound
+}
+
+internal fun __tyProtoMember(cls : PyType, name : string) : any? => cls.dict[name, default = pyUnbound]
+
+internal lazy val __tyProtocolMeta : PyType = __tyMakeProtocolMeta()
+internal fun __tyMakeProtocolMeta() : PyType {
+  val m : open Map<string, any?> = {:}
+  m["__new__"] = PyStaticMethod(PyBuiltin("__new__", { args, kw ->
+    val a = PyArgs(args, kw, "_ProtocolMeta.__new__()")
+    val name = a.pos[1]
+    val bases = pyIterable(a.pos[2])
+    if (!(name == "Protocol" and bases.size == 1 and bases[0] === __tyGeneric) and bases.any { it === __tyProtocol }) {
+      for b in bases {
+        val t = b as PyType
+        val allowed = b === pyObjectType or b === __tyGeneric or
+          (pyStr(pyGetAttr(t, "__module__")) == "collections.abc" and t.name in __tyProtoAllow) or
+          (pyIsSubclass(t, __tyGeneric) and pyTruth(pyGetAttrOr(t, "_is_protocol", false)))
+        if (!allowed) { throw pyTypeError("Protocols can only inherit from other protocols, got ${pyRepr(b)}") }
+      }
+    }
+    __pyAbcNew(args, kw)
+  }))
+  m["__init__"] = __tyM("_ProtocolMeta", "__init__") { cls, a ->
+    if (pyTruth(pyGetAttrOr(cls, "_is_protocol", false))) { pyTypeSetAttr(cls as PyType, "__protocol_attrs__", __tyProtocolAttrs(cls as PyType)) }
+    null
+  }
+  m["__subclasscheck__"] = __tyM("_ProtocolMeta", "__subclasscheck__") { cls, a ->
+    val other = a.pos[0]
+    if (cls === __tyProtocol) { other is PyType and (other as PyType).isSubtype(cls as PyType) } else {
+      if (pyTruth(pyGetAttrOr(cls, "_is_protocol", false)) and !pyTypingReckless()) {
+        if (!pyTruth(pyGetAttrOr(cls, "_is_runtime_protocol", false))) {
+          if (!(other is PyType)) { throw pyTypeError("issubclass() arg 1 must be a class") }
+          throw pyTypeError("Instance and class checks can only be used with @runtime_checkable protocols")
+        }
+        val nonCallable = pyGetAttrOr(cls, "__non_callable_proto_members__", null)
+        if (pyTruth(nonCallable) and __tyProtoMember(cls as PyType, "__subclasshook__") === __tyProtoHook) {
+          if (!(other is PyType)) { throw pyTypeError("issubclass() arg 1 must be a class") }
+          val names = pyIterable(nonCallable).map { pyStr(it) }.toOpenList()
+          names.sort()
+          throw pyTypeError("Protocols with non-method members don't support issubclass(). Non-method members: ${names.map { pyRepr(it) }.join(", ")}.")
+        }
+      }
+      __pyAbcSubclassCheck(cls, other)
+    }
+  }
+  m["__instancecheck__"] = __tyM("_ProtocolMeta", "__instancecheck__") { cls, a ->
+    val inst = a.pos[0]
+    if (cls === __tyProtocol) { pyIsInstance(inst, cls) } else if (!pyTruth(pyGetAttrOr(cls, "_is_protocol", false))) { __pyAbcInstanceCheck(cls, inst) } else {
+      if (!pyTruth(pyGetAttrOr(cls, "_is_runtime_protocol", false)) and !pyTypingReckless()) {
+        throw pyTypeError("Instance and class checks can only be used with @runtime_checkable protocols")
+      }
+      if (__pyAbcInstanceCheck(cls, inst)) { true } else {
+        val nonCallable = pyGetAttrOr(cls, "__non_callable_proto_members__", PySet(false))
+        var ok = true
+        for attr in pyIterable(pyGetAttr(cls, "__protocol_attrs__")) {
+          val v = __tyGetattrStatic(inst, attr as string)
+          if (v === pyUnbound or (v == null and !pyContains(nonCallable, attr))) {
+            ok = false
+            break
+          }
+        }
+        ok
+      }
+    }
+  }
+  return __tyClass("_ProtocolMeta", [__pyAbcMetaType], m)
+}
+
+internal val __tyProtoAllow : List<string> = ["Callable", "Awaitable", "Iterable", "Iterator", "AsyncIterable", "AsyncIterator", "Hashable",
+  "Sized", "Container", "Collection", "Reversible", "Buffer"]
+
+// _proto_hook
+internal lazy val __tyProtoHook : PyClassMethod = pyLibClassMethod("Protocol", "_proto_hook") { cls, a ->
+  val other = a.pos[0] as PyType
+  if (!pyTruth((cls as PyType).dict["_is_protocol", default = false])) { pyNotImplemented } else {
+    var result : any? = true
+    for attr in pyIterable(pyGetAttr(cls, "__protocol_attrs__")) {
+      var found = false
+      for b in other.mro {
+        if ((attr as string) in b.dict.keys) {
+          if (b.dict[attr as string] == null) { result = pyNotImplemented }
+          found = true
+          break
+        }
+        if (pyIsSubclass(other, __tyGeneric) and pyTruth(pyGetAttrOr(other, "_is_protocol", false))) {
+          if (pyContains(pyTypeAnnotations(b), attr)) {
+            found = true
+            break
+          }
+        }
+      }
+      if (!found or result === pyNotImplemented) {
+        result = pyNotImplemented
+        break
+      }
+    }
+    result
+  }
+}
+
+// _no_init_or_replace_init
+internal lazy val __tyNoInit : PyBuiltin = pyLibMethod("Protocol", "_no_init_or_replace_init") { self, a ->
+  val cls = pyTypeOf(self)
+  if (pyTruth(pyGetAttrOr(cls, "_is_protocol", false))) { throw pyTypeError("Protocols cannot be instantiated") }
+  // A class that only follows a protocol: the first __init__ of its own kind, kept as its own.
+  var init : any? = __pyObjectInit
+  for b in cls.mro {
+    val i = b.dict["__init__", default = __tyNoInit]
+    if (i !== __tyNoInit) {
+      init = i
+      break
+    }
+  }
+  cls.dict["__init__"] = init
+  pyTypeChanged()
+  pyCallV(pyGetAttr(self, "__init__"), a.args, a.kw.isEmpty() ? null : a.kw.keys.toList())
+}
+
+internal lazy val __tyProtocol : PyType = __tyMakeProtocol()
+internal fun __tyMakeProtocol() : PyType {
+  val ns = PyDict()
+  ns.set("__module__", "typing")
+  ns.set("__qualname__", "Protocol")
+  ns.set("__slots__", pyEmptyTuple)
+  ns.set("_is_protocol", true)
+  ns.set("_is_runtime_protocol", false)
+  ns.set("__init_subclass__", pyLibClassMethod("Protocol", "__init_subclass__") { c, a ->
+    val cls = c as PyType
+    __tyGenericInitSubclass(cls)
+    if (!pyTruth(cls.dict["_is_protocol", default = false])) { cls.dict["_is_protocol"] = cls.bases.any { it === __tyProtocol } }
+    if (!("__subclasshook__" in cls.dict.keys)) { cls.dict["__subclasshook__"] = __tyProtoHook }
+    if (pyTruth(cls.dict["_is_protocol", default = false]) and cls.lookup("__init__") === __tyNoInit) { cls.dict["__init__"] = __tyNoInit }
+    null
+  })
+  ns.set("__init__", __tyNoInit)
+  return pyCallV(__tyProtocolMeta, ["Protocol", PyTuple([__tyGeneric]), ns], null) as PyType
+}
+
+internal fun __tyRuntimeCheckable(cls : any?) : any? {
+  if (!(cls is PyType) or !pyIsSubclass(cls, __tyGeneric) or !pyTruth(pyGetAttrOr(cls, "_is_protocol", false))) {
+    throw pyTypeError("@runtime_checkable can be only applied to protocol classes, got ${pyRepr(cls)}")
+  }
+  val t = cls as PyType
+  t.dict["_is_runtime_protocol"] = true
+  val non = PySet(false)
+  for attr in pyIterable(pyGetAttr(t, "__protocol_attrs__")) {
+    if (!pyTruth(pyCallable(pyGetAttrOr(t, attr as string, null)))) { non.add(attr) }
+  }
+  t.dict["__non_callable_proto_members__"] = non
+  pyTypeChanged()
+  return cls
+}
+
+// A protocol of this module's: its methods abstract, runtime checkable.
+internal fun __tySupports(name : string, method : string, generic : bool) : PyType {
+  val ns = PyDict()
+  ns.set("__module__", "typing")
+  ns.set("__qualname__", name)
+  ns.set("__slots__", pyEmptyTuple)
+  val m = pyLibMethod(name, method) { s, a -> null }
+  m.abstract = true
+  ns.set(method, m)
+  val bases : List<any?> = generic ? [__tyProtocol, pyGenericBase([__tyT])] : [__tyProtocol]
+  val resolved = pyResolveBases(PyTuple(bases))
+  if (generic) {
+    ns.set("__orig_bases__", PyTuple(bases))
+    ns.set("__type_params__", PyTuple([__tyT]))
+  }
+  val made = pyCallV(__tyProtocolMeta, [name, resolved, ns], null)
+  return __tyRuntimeCheckable(made) as PyType
+}
+
+// ---- NamedTuple ----
+
+internal val __tyNtProhibited : Set<string> = setOf("__new__", "__init__", "__slots__", "__getnewargs__", "_fields", "_field_defaults", "_make",
+  "_replace", "_asdict", "_source")
+internal val __tyNtSpecial : Set<string> = setOf("__module__", "__name__", "__annotations__", "__annotate__", "__annotate_func__",
+  "__annotations_cache__")
+
+internal fun __tyMakeNamedTuple(name : string, fields : List<string>, types : PyDict, defaults : List<any?>, module : any?) : PyType {
+  val a = PyArgs([name, pyNewList(fields.map { it as any? }.toOpenList()), pyNewList(defaults.toOpenList()), module], ["defaults", "module"], "namedtuple()")
+  val t = pyNamedTuple(a)
+  val checked = PyDict()
+  for k in types.keyList() { checked.set(k, pyTypingTypeCheck(types.get(k, null), "field ${pyStr(k)} annotation must be a type")) }
+  val annotate = PyBuiltin("annotate", { args, k ->
+    val f = __anFormat(args[0])
+    if (f == 1 or f == 3) { checked } else if (f == 4) { __anToString(types) } else { throw PyError(pyNewException(pyNotImplementedErrorType, [args[0]])) }
+  })
+  __pyTypeSetAnnotate(t, annotate)
+  return t
+}
+
+internal lazy val __tyNamedTupleMeta : PyType = __tyClass("NamedTupleMeta", [pyTypeType], {
+  "__new__": PyStaticMethod(PyBuiltin("__new__", { args, kw ->
+    val typename = args[1] as string
+    val bases = pyIterable(args[2])
+    val ns = args[3]
+    for b in bases { if (b !== __tyNamedTupleBase and b !== __tyGeneric) { throw pyTypeError("can only inherit from a NamedTuple type and Generic") } }
+    var types = PyDict()
+    var fieldNames : List<string> = []
+    val annotate = pyContains(ns, "__annotations__") ? null : pyCall1(pyGetAttr(__anModule, "get_annotate_from_class_namespace"), ns)
+    if (pyContains(ns, "__annotations__")) {
+      types = pyCall1(pyDictType, pyGetItem(ns, "__annotations__")) as PyDict
+    } else if (annotate != null) {
+      types = pyCallAnnotateFunction(annotate, 3, null) as PyDict
+      for v in types.valueList() { pyTypingTypeCheck(v, "field annotation must be a type") }
+    }
+    fieldNames = types.keyList().map { it as string }
+    val defaultNames : open List<string> = []
+    for f in fieldNames {
+      if (pyContains(ns, f)) { defaultNames.add(f) } else if (defaultNames.isNotEmpty()) {
+        throw pyTypeError("Non-default namedtuple field $f cannot follow default field${defaultNames.size > 1 ? "s" : ""} ${defaultNames.join(", ")}")
+      }
+    }
+    val t = __tyMakeNamedTuple(typename, fieldNames, types, defaultNames.map { pyGetItem(ns, it) }, pyGetItem(ns, "__module__"))
+    if (bases.any { it === __tyGeneric }) {
+      t.bases = [pyTupleType, __tyGeneric]
+      t.dict["__class_getitem__"] = pyLibClassMethod(typename, "__class_getitem__") { cls, a -> __tyGenericGetItem(cls, a.pos[0]) }
+    }
+    for k in pyIterable(ns) {
+      val key = k as string
+      if (key in __tyNtProhibited) { throw pyAttributeError("Cannot overwrite NamedTuple attribute $key", t, key) }
+      if (key in __tyNtSpecial) { continue }
+      val v = pyGetItem(ns, k)
+      if (!pyContains(pyGetAttr(t, "_fields"), key)) { pyTypeSetAttr(t, key, v) }
+      if (v is PyObject) {
+        val setName = (v as PyObject).cls.lookup("__set_name__")
+        if (setName !== pyUnbound) { pyCall3(setName, v, t, key) }
+      }
+    }
+    if (bases.any { it === __tyGeneric }) { __tyGenericInitSubclass(t) }
+    t
+  }))
+})
+
+internal lazy val __tyNamedTupleBase : PyType = pyNewClass(__tyNamedTupleMeta, "NamedTuple", [], __tyNs("NamedTuple"), [], [])
+
+internal fun __tyNs(name : string) : PyDict {
+  val ns = PyDict()
+  ns.set("__module__", "typing")
+  ns.set("__qualname__", name)
+  return ns
+}
+
+// A function of this module's that also stands for a base class (NamedTuple, TypedDict).
+class PyTyFunction(val name : string, val code : (PyArgs) -> any?, val entries : () -> any?) : PyNative() {
+  override fun pyType() : PyType => pyFunctionType
+  override fun call(n : string, a : PyArgs) : any? {
+    return when (n) {
+      "__call__" -> code(a)
+      "__repr__" -> "<function $name at ${pyHexId(this)}>"
+      else -> throw pyAttributeError("'function' object has no attribute '$n'", this, n)
+    }
+  }
+  override fun attr(n : string) : any? {
+    return when (n) {
+      "__name__", "__qualname__" -> name
+      "__module__" -> "typing"
+      "__mro_entries__" -> PyBuiltin("__mro_entries__", { args, kw -> PyTuple([entries()]) })
+      else -> pyUnbound
+    }
+  }
+}
+
+internal lazy val __tyNamedTupleFn : PyTyFunction = PyTyFunction("NamedTuple", { a ->
+  val typename = a.pos[0] as string
+  val fields = a.pos.size > 1 ? a.pos[1] : null
+  if (fields != null and a.kw.isNotEmpty()) { throw pyTypeError("Either list of fields or keywords can be provided to NamedTuple, not both") }
+  val types = PyDict()
+  val names : open List<string> = []
+  if (fields != null) {
+    for p in pyIterable(fields) {
+      val pr = pyIterable(p)
+      names.add(pr[0] as string)
+      types.set(pr[0], pr[1])
+    }
+  } else {
+    for (k, v) in a.kw {
+      names.add(k)
+      types.set(k, v)
+    }
+  }
+  val t = __tyMakeNamedTuple(typename, names, types, [], __pyEnumCallerModule())
+  t.dict["__orig_bases__"] = PyTuple([__tyNamedTupleFn])
+  t
+}, { -> __tyNamedTupleBase })
+
+// ---- TypedDict ----
+
+internal fun __tyQualifiers(t0 : any?) : List<any?> {
+  var t = t0
+  val out : open List<any?> = []
+  while (true) {
+    val origin = __tyGetOrigin(t)
+    if (origin === __tyAnnotated) {
+      val args = pyIterable(__tyGetArgs(t))
+      if (args.isNotEmpty()) { t = args[0] } else { break }
+    } else if (origin === __tyRequired or origin === __tyNotRequired or origin === __tyReadOnly) {
+      out.add(origin)
+      t = pyIterable(__tyGetArgs(t))[0]
+    } else {
+      break
+    }
+  }
+  return out
+}
+
+internal fun __tyTypedDictNew(name : string, bases : List<any?>, ns : any?, total : bool) : PyType {
+  for b in bases { if (pyTypeOf(b) !== __tyTypedDictMeta and b !== __tyGeneric) { throw pyTypeError("cannot inherit from both a TypedDict type and a non-TypedDict base class") } }
+  val genericBase = bases.any { it is PyType and pyIsSubclass(it, __tyGeneric) }
+  var nsAnnotations : any? = null
+  if (pyContains(ns, "__annotations__")) {
+    nsAnnotations = pyGetItem(ns, "__annotations__")
+    pyDelItem(ns, "__annotations__")
+  }
+  val tbases : List<any?> = genericBase ? [__tyGeneric, pyDictType] : [pyDictType]
+  val t = pyNewClass(__tyTypedDictMeta, name, tbases, pyAsDict(ns)!!, [], [])
+  if (!("__orig_bases__" in t.dict.keys)) { t.dict["__orig_bases__"] = PyTuple(bases) }
+  var ownAnnotate : any? = null
+  var own = PyDict()
+  if (nsAnnotations != null) {
+    own = pyCall1(pyDictType, nsAnnotations) as PyDict
+  } else {
+    ownAnnotate = pyCall1(pyGetAttr(__anModule, "get_annotate_from_class_namespace"), ns)
+    if (ownAnnotate != null) { own = pyCallAnnotateFunction(ownAnnotate, 3, t) as PyDict }
+  }
+  val msg = "TypedDict('Name', {f0: t0, f1: t1, ...}); each t must be a type"
+  val checked = PyDict()
+  for k in own.keyList() { checked.set(k, pyTypingTypeCheck(own.get(k, null), msg, true, pyGetAttr(t, "__module__"), false, t)) }
+  val required = PySet(false)
+  val optional = PySet(false)
+  val readonly = PySet(false)
+  val mutable = PySet(false)
+  for b in bases {
+    val bd = (b as PyType).dict
+    val br = bd["__required_keys__", default = PySet(true)]
+    for k in pyIterable(br) { required.add(k); optional.discard(k) }
+    val bo = bd["__optional_keys__", default = PySet(true)]
+    for k in pyIterable(bo) { required.discard(k); optional.add(k) }
+    for k in pyIterable(bd["__readonly_keys__", default = PySet(true)]) { readonly.add(k) }
+    for k in pyIterable(bd["__mutable_keys__", default = PySet(true)]) { mutable.add(k) }
+  }
+  for k in checked.keyList() {
+    val q = __tyQualifiers(checked.get(k, null))
+    val isRequired = q.any { it === __tyRequired } ? true : q.any { it === __tyNotRequired } ? false : total
+    if (isRequired) { required.add(k); optional.discard(k) } else { optional.add(k); required.discard(k) }
+    if (q.any { it === __tyReadOnly }) {
+      if (mutable.contains(k)) { throw pyTypeError("Cannot override mutable key ${pyRepr(k)} with read-only key") }
+      readonly.add(k)
+    } else {
+      mutable.add(k)
+      readonly.discard(k)
+    }
+  }
+  val annotate = PyBuiltin("__annotate__", { args, kw ->
+    val format = args[0]
+    val annos = PyDict()
+    for b in bases {
+      if (b === __tyGeneric) { continue }
+      val ba = pyTypeAnnotate(b as PyType)
+      if (ba == null) { continue }
+      val got = pyCallAnnotateFunction(ba, format, b)
+      for k in pyIterable(got) { annos.set(k, pyGetItem(got, k)) }
+    }
+    val f = __anFormat(format)
+    val mine : any? = if (ownAnnotate != null) {
+      val o = pyCallAnnotateFunction(ownAnnotate, format, t)
+      if (f != 4) {
+        val c = PyDict()
+        for k in pyIterable(o) { c.set(k, pyTypingTypeCheck(pyGetItem(o, k), msg)) }
+        c
+      } else { o }
+    } else if (f == 4) { __anToString(own) } else if (f == 1 or f == 3) { checked } else { throw PyError(pyNewException(pyNotImplementedErrorType, [format])) }
+    for k in pyIterable(mine) { annos.set(k, pyGetItem(mine, k)) }
+    annos
+  })
+  t.dict["__annotate_func__"] = annotate
+  __pyMapDrop(t.dict, "__annotations_cache__")
+  t.dict["__required_keys__"] = __tyFrozen(required)
+  t.dict["__optional_keys__"] = __tyFrozen(optional)
+  t.dict["__readonly_keys__"] = __tyFrozen(readonly)
+  t.dict["__mutable_keys__"] = __tyFrozen(mutable)
+  t.dict["__total__"] = total
+  pyTypeChanged()
+  return t
+}
+
+internal fun __tyFrozen(s : PySet) : PySet => s.copy(true)
+
+internal lazy val __tyTypedDictMeta : PyType = __tyClass("_TypedDictMeta", [pyTypeType], {
+  "__new__": PyStaticMethod(PyBuiltin("__new__", { args, kw ->
+    val a = PyArgs(args, kw, "_TypedDictMeta.__new__()")
+    a.only(["total"])
+    __tyTypedDictNew(a.pos[1] as string, pyIterable(a.pos[2]), a.pos[3], pyTruth(a.get("total", true)))
+  })),
+  "__init__": __tyM("_TypedDictMeta", "__init__") { s, a -> null },
+  "__call__": __tyM("_TypedDictMeta", "__call__") { s, a -> pyCallV(pyDictType, a.args, a.kw.isEmpty() ? null : a.kw.keys.toList()) },
+  "__subclasscheck__": __tyM("_TypedDictMeta", "__subclasscheck__") { s, a -> throw pyTypeError("TypedDict does not support instance and class checks") },
+  "__instancecheck__": __tyM("_TypedDictMeta", "__instancecheck__") { s, a -> throw pyTypeError("TypedDict does not support instance and class checks") }
+})
+
+internal lazy val __tyTypedDictBase : PyType = __tyMakeTypedDictBase()
+internal fun __tyMakeTypedDictBase() : PyType {
+  val t = PyType("TypedDict", "TypedDict", "typing")
+  t.metaclass = __tyTypedDictMeta
+  t.bases = [pyDictType]
+  t.mro = [t, pyDictType, pyObjectType]
+  t.dict["__module__"] = "typing"
+  return t
+}
+
+internal lazy val __tyTypedDictFn : PyTyFunction = PyTyFunction("TypedDict", { a ->
+  a.only(["total"])
+  val typename = a.pos[0] as string
+  val fields = a.pos.size > 1 ? a.pos[1] : PyDict()
+  val ns = PyDict()
+  ns.set("__annotations__", pyCall1(pyDictType, fields))
+  ns.set("__module__", __pyEnumCallerModule())
+  ns.set("__qualname__", typename)
+  val t = __tyTypedDictNew(typename, [], ns, pyTruth(a.get("total", true)))
+  t.dict["__orig_bases__"] = PyTuple([__tyTypedDictFn])
+  t
+}, { -> __tyTypedDictBase })
+
+// ---- NewType ----
+
+internal lazy val __tyNewType : PyType = __tyClass("NewType", [], {
+  "__init__": __tyM("NewType", "__init__") { s, a ->
+    val name = (a.pos.isNotEmpty() ? a.pos[0] : a.get("name", null)) as string
+    val tp = a.pos.size > 1 ? a.pos[1] : a.get("tp", null)
+    pySetAttr(s, "__qualname__", name)
+    pySetAttr(s, "__name__", name.contains(".") ? name[(name.lastIndexOf(".") + 1)..] : name)
+    pySetAttr(s, "__supertype__", tp)
+    val mod = __pyEnumCallerModule()
+    if (mod != "typing") { pySetAttr(s, "__module__", mod) }
+    null
+  },
+  "__call__": __tyM("NewType", "__call__") { s, a -> a.pos[0] },
+  "__mro_entries__": __tyM("NewType", "__mro_entries__") { s, a ->
+    val superName = pyStr(pyGetAttr(s, "__name__"))
+    val dummy = __tyClass("Dummy", [], {
+      "__init_subclass__": pyLibClassMethod("Dummy", "__init_subclass__") { cls, b ->
+        val sub = (cls as PyType).name
+        throw pyTypeError("Cannot subclass an instance of NewType. Perhaps you were looking for: `$sub = NewType(${pyRepr(sub)}, $superName)`")
+      }
+    })
+    PyTuple([dummy])
+  },
+  "__repr__": __tyM("NewType", "__repr__") { s, a -> "${pyStr(pyGetAttr(s, "__module__"))}.${pyStr(pyGetAttr(s, "__qualname__"))}" },
+  "__reduce__": __tyM("NewType", "__reduce__") { s, a -> pyGetAttr(s, "__qualname__") },
+  "__or__": __tyM("NewType", "__or__") { s, a -> pyTypingUnion([s, a.pos[0]]) },
+  "__ror__": __tyM("NewType", "__ror__") { s, a -> pyTypingUnion([a.pos[0], s]) }
+})
+
+// ---- Functions ----
+
+internal fun __tyGetOrigin(tp : any?) : any? {
+  if (pyIsInstance(tp, __tyAnnotatedAliasT)) { return __tyAnnotated }
+  if (__tyIsGA(tp) or tp is PyGenericAlias or tp is PyParamSpecPart) { return pyGetAttr(tp, "__origin__") }
+  if (tp === __tyGeneric) { return __tyGeneric }
+  if (tp is PyUnion) { return pyUnionType() }
+  return null
+}
+
+internal fun __tyGetArgs(tp : any?) : any? {
+  if (pyIsInstance(tp, __tyAnnotatedAliasT)) { return PyTuple([__tyGet(tp, "__origin__")] + pyIterable(__tyGet(tp, "__metadata__"))) }
+  if (pyIsInstance(tp, __tyGenericAliasT) or tp is PyGenericAlias) {
+    val res = pyIterable(pyGetAttr(tp, "__args__"))
+    val origin = pyGetAttr(tp, "__origin__")
+    if (origin === __cabcCallable and !(res.size == 2 and __pyIsParamExpr(res[0]))) {
+      return PyTuple([pyNewList(res[..<(res.size - 1)].toOpenList()), res[res.size - 1]])
+    }
+    return pyGetAttr(tp, "__args__")
+  }
+  if (tp is PyUnion) { return (tp as PyUnion).argTuple }
+  return pyEmptyTuple
+}
+
+// _eval_type
+internal fun __tyEvalType(t : any?, globals : any?, locals : any?, guard : List<string>, owner : any?) : any? {
+  if (pyIsInstance(t, __pyForwardRefType)) {
+    val arg = __pyForwardArg(t)
+    if (arg in guard) { return t }
+    var value = __pyForwardEvaluate(t, globals, locals, owner, false)
+    if (value is string) { value = pyForwardRef(value as string, __pyFwd(t, "__forward_module__"), owner ?: __pyFwd(t, "__owner__"), pyTruth(__pyFwd(t, "__forward_is_class__"))) }
+    return __tyEvalType(value, globals, locals, guard + [arg], owner ?: __pyFwd(t, "__owner__"))
+  }
+  var x = t
+  if (x is PyGenericAlias) {
+    val g = x as PyGenericAlias
+    val args = g.argTuple.items.map { it is string ? pyForwardRef(it as string, null, null, false) : it }
+    if (g.origin === __cabcCallable and !(args.size == 2 and __pyIsParamExpr(args[0]))) {
+      x = pyGetItem(g.origin, PyTuple([pyNewList(args[..<(args.size - 1)].toOpenList()), args[args.size - 1]]))
+    } else {
+      x = pyGetItem(g.origin, PyTuple(args))
+    }
+    if (g.unpacked) { x = pyTypingUnpack(x) }
+  }
+  if (x is PyGenericAlias or x is PyUnion or pyIsInstance(x, __tyGenericAliasT)) {
+    val old = pyIterable(pyGetAttr(x, "__args__"))
+    val ev = old.map { __tyEvalType(it, globals, locals, guard, owner) }
+    var same = true
+    for (i, v) in ev.withIndex() { if (v !== old[i] and !pyEqB(v, old[i])) { same = false } }
+    if (same) { return x }
+    if (x is PyGenericAlias) { return PyGenericAlias((x as PyGenericAlias).origin, PyTuple(ev)) }
+    if (x is PyUnion) { return pyUnionOf(ev) }
+    return pyCallM1(x, "copy_with", PyTuple(ev))
+  }
+  return x
+}
+
+// _strip_annotations
+internal fun __tyStrip(t : any?) : any? {
+  if (pyIsInstance(t, __tyAnnotatedAliasT)) { return __tyStrip(__tyGet(t, "__origin__")) }
+  if (__tyIsGA(t)) {
+    val o = __tyGet(t, "__origin__")
+    if (o === __tyRequired or o === __tyNotRequired or o === __tyReadOnly) { return __tyStrip((__tyGet(t, "__args__") as PyTuple).items[0]) }
+  }
+  if (pyIsInstance(t, __tyGenericAliasT) or t is PyGenericAlias or t is PyUnion) {
+    val old = pyIterable(pyGetAttr(t, "__args__"))
+    val s = old.map { __tyStrip(it) }
+    var same = true
+    for (i, v) in s.withIndex() { if (v !== old[i] and !pyEqB(v, old[i])) { same = false } }
+    if (same) { return t }
+    if (t is PyGenericAlias) { return PyGenericAlias((t as PyGenericAlias).origin, PyTuple(s)) }
+    if (t is PyUnion) { return pyUnionOf(s) }
+    return pyCallM1(t, "copy_with", PyTuple(s))
+  }
+  return t
+}
+
+internal fun __tyDictOf(x : any?) : PyDict {
+  if (x is PyDict) { return x as PyDict }
+  if (x is PyModule) { return pyGlobalsOf(x as PyModule) as PyDict }
+  val d = PyDict()
+  if (x != null) { for k in pyIterable(x) { d.set(k, pyGetItem(x, k)) } }
+  return d
+}
+
+internal fun __tyWithTypeParams(params : any?, globals : PyDict, locals : PyDict, isClass : bool) : Pair<PyDict, PyDict> {
+  val ps = params == null ? [] : pyIterable(params)
+  if (ps.isEmpty()) { return Pair(globals, locals) }
+  val g = globals.copy()
+  val l = locals.copy()
+  for p in ps {
+    val n = pyGetAttr(p, "__name__")
+    if (!isClass or !g.has(n)) {
+      g.set(n, p)
+      l.remove(n)
+    }
+  }
+  return Pair(g, l)
+}
+
+// get_type_hints(obj, globalns=None, localns=None, include_extras=False, *, format=None)
+fun pyGetTypeHints(obj : any?, globalns : any?, localns : any?, includeExtras : bool, format0 : any?) : any? {
+  if (pyTruth(pyGetAttrOr(obj, "__no_type_check__", null))) { return PyDict() }
+  val format = format0 ?: 1
+  val f = __anFormat(format)
+  if (obj is PyType) {
+    val hints = PyDict()
+    for b in (obj as PyType).mro.reversed() {
+      val ann = pyGetAnnotations(b, null, null, false, format) as PyDict
+      if (f == 4) {
+        for k in ann.keyList() { hints.set(k, ann.get(k, null)) }
+        continue
+      }
+      var bg = globalns == null ? __tyDictOf(__pyModuleNamed(pyGetAttrOr(b, "__module__", null))) : __tyDictOf(globalns)
+      var bl = localns == null ? __tyDictOf(pyGetAttr(b, "__dict__")) : __tyDictOf(localns)
+      if (localns == null and globalns == null) {
+        val tmp = bg
+        bg = bl
+        bl = tmp
+      }
+      val scoped = __tyWithTypeParams(pyGetAttrOr(b, "__type_params__", null), bg, bl, true)
+      for k in ann.keyList() {
+        var v = ann.get(k, null)
+        if (v is string) { v = pyForwardRef(v as string, null, null, true) }
+        v = __tyEvalType(v, scoped.first, scoped.second, [], obj)
+        hints.set(k, v == null ? pyNoneType : v)
+      }
+    }
+    if (includeExtras or f == 4) { return hints }
+    val out = PyDict()
+    for k in hints.keyList() { out.set(k, __tyStrip(hints.get(k, null))) }
+    return out
+  }
+  val hints = pyGetAnnotations(obj, null, null, false, format) as PyDict
+  if (hints.keyList().isEmpty() and !(obj is PyModule) and !pyTruth(pyCallable(obj)) and !pyTruth(pyHasAttr(obj, "__annotations__")) and
+      !pyTruth(pyHasAttr(obj, "__annotate__"))) {
+    throw pyTypeError("${pyRepr(obj)} is not a module, class, or callable.")
+  }
+  if (f == 4) { return hints }
+  var g : PyDict = PyDict()
+  var l : PyDict = PyDict()
+  if (globalns == null) {
+    if (obj is PyModule) { g = __tyDictOf(obj) } else {
+      var ns = obj
+      while (pyTruth(pyHasAttr(ns, "__wrapped__"))) { ns = pyGetAttr(ns, "__wrapped__") }
+      g = __tyDictOf(__pyModuleNamed(pyGetAttrOr(ns, "__module__", null)))
+    }
+    l = localns == null ? g : __tyDictOf(localns)
+  } else {
+    g = __tyDictOf(globalns)
+    l = localns == null ? g : __tyDictOf(localns)
+  }
+  val scoped = __tyWithTypeParams(pyGetAttrOr(obj, "__type_params__", null), g, l, false)
+  for k in hints.keyList() {
+    var v = hints.get(k, null)
+    if (v is string) { v = pyForwardRef(v as string, null, null, false) }
+    v = __tyEvalType(v, scoped.first, scoped.second, [], obj)
+    hints.set(k, v == null ? pyNoneType : v)
+  }
+  if (includeExtras) { return hints }
+  val out = PyDict()
+  for k in hints.keyList() { out.set(k, __tyStrip(hints.get(k, null))) }
+  return out
+}
+
+// overload's registry: by module, qualified name and line.
+internal val __tyOverloads : PyDict = PyDict()
+
+internal lazy val __tyOverloadDummy : PyBuiltin = PyBuiltin("_overload_dummy", { a, k ->
+  throw pyError(pyNotImplementedErrorType, "You should not call an overloaded function. A series of @overload-decorated functions outside a stub module should always be followed by an implementation that is not @overload-ed.")
+})
+
+internal fun __tyOverloadKey(f0 : any?) : PyTuple? {
+  val f = pyGetAttrOr(f0, "__func__", f0)
+  if (!(f is PyFunction)) { return null }
+  return PyTuple([(f as PyFunction).module, (f as PyFunction).qualname])
+}
+
+// ---- The module ----
+
+internal lazy val __tyT : PyTypeVarObj = __tyVar("T", false, false, null)
+internal fun __tyVar(name : string, co : bool, contra : bool, bound : any?) : PyTypeVarObj {
+  val v = PyTypeVarObj(0, name)
+  v.covariant = co
+  v.contravariant = contra
+  v.bound = bound
+  v.module = "typing"
+  return v
+}
+
+internal lazy val __anModule : any? = pyImport("annotationlib", 0, pyMainModuleOrAny())
+
+internal fun pyMainModuleOrAny() : PyModule {
+  val m = pyModules.get("__main__", null)
+  if (m is PyModule) { return m as PyModule }
+  return pyNativeModule("typing", {:})
+}
+
+internal fun __tyIOClass(name : string, base : any?) : PyType {
+  val ns = __tyNs(name)
+  ns.set("__slots__", pyEmptyTuple)
+  ns.set("__orig_bases__", PyTuple([base]))
+  return __pyAbcNew([__pyAbcMetaType, name, pyResolveBases(PyTuple([base])), ns], null) as PyType
+}
+
+fun pyTypingModule() : PyModule {
+  __cabcRegister()
+  val m : open Map<string, any?> = {:}
+  m["Any"] = __tyAny
+  m["NoReturn"] = __tyNoReturn
+  m["Never"] = __tyNever
+  m["Self"] = __tySelf
+  m["LiteralString"] = __tyLiteralString
+  m["ClassVar"] = __tyClassVar
+  m["Final"] = __tyFinalForm
+  m["Optional"] = __tyOptional
+  m["Union"] = pyUnionType()
+  m["Literal"] = __tyLiteral
+  m["TypeAlias"] = __tyTypeAlias
+  m["Concatenate"] = __tyConcatenate
+  m["TypeGuard"] = __tyTypeGuard
+  m["TypeIs"] = __tyTypeIs
+  m["Unpack"] = __tyUnpack
+  m["Required"] = __tyRequired
+  m["NotRequired"] = __tyNotRequired
+  m["ReadOnly"] = __tyReadOnly
+  m["Annotated"] = __tyAnnotated
+  m["TypeVar"] = __tvTypeVarType
+  m["ParamSpec"] = __tvParamSpecType
+  m["TypeVarTuple"] = __tvTypeVarTupleType
+  m["ParamSpecArgs"] = __tvParamSpecArgsType
+  m["ParamSpecKwargs"] = __tvParamSpecKwargsType
+  m["TypeAliasType"] = __tvTypeAliasType
+  m["NoDefault"] = pyNoDefault
+  m["Generic"] = __tyGeneric
+  m["Protocol"] = __tyProtocol
+  m["ForwardRef"] = __pyForwardRefType
+  m["T"] = __tyT
+  m["KT"] = __tyVar("KT", false, false, null)
+  m["VT"] = __tyVar("VT", false, false, null)
+  m["T_co"] = __tyVar("T_co", true, false, null)
+  m["V_co"] = __tyVar("V_co", true, false, null)
+  m["VT_co"] = __tyVar("VT_co", true, false, null)
+  m["T_contra"] = __tyVar("T_contra", false, true, null)
+  m["CT_co"] = __tyVar("CT_co", true, false, pyTypeType)
+  val anyStr = __tyVar("AnyStr", false, false, null)
+  anyStr.constraints = PyTuple([pyBytesType, pyStrType])
+  m["AnyStr"] = anyStr
+  fun alias(name : string, origin : PyType, n : int, inst : bool = true, aliasName : string? = null, defaults : List<any?> = []) {
+    m[name] = __tySpecialGA(__tySpecialGenericAliasT, origin, n, inst, aliasName, defaults)
+  }
+  for (n, k) in [Pair("Hashable", 0), Pair("Awaitable", 1), Pair("Coroutine", 3), Pair("AsyncIterable", 1), Pair("AsyncIterator", 1),
+                 Pair("Iterable", 1), Pair("Iterator", 1), Pair("Reversible", 1), Pair("Sized", 0), Pair("Container", 1),
+                 Pair("Collection", 1), Pair("MutableSet", 1), Pair("Mapping", 2), Pair("MutableMapping", 2), Pair("Sequence", 1),
+                 Pair("MutableSequence", 1), Pair("MappingView", 1), Pair("KeysView", 1), Pair("ItemsView", 2), Pair("ValuesView", 1)] {
+    alias(n, pyCollectionsAbc(n), k)
+  }
+  m["Callable"] = __tySpecialGA(__tyCallableTypeT, __cabcCallable, 2, true, null, [])
+  alias("AbstractSet", __cabcSet, 1, true, "AbstractSet")
+  alias("ByteString", __cabcByteString, 0)
+  m["Tuple"] = __tySpecialGA(__tyTupleTypeT, pyTupleType, -1, false, "Tuple", [])
+  alias("List", pyListType, 1, false, "List")
+  alias("Deque", __pyDequeType, 1, true, "Deque")
+  alias("Set", pySetType, 1, false, "Set")
+  alias("FrozenSet", pyFrozenSetType, 1, false, "FrozenSet")
+  alias("Dict", pyDictType, 2, false, "Dict")
+  val coll = pyImport("collections", 0, pyMainModuleOrAny())
+  alias("DefaultDict", pyGetAttr(coll, "defaultdict") as PyType, 2, true, "DefaultDict")
+  alias("OrderedDict", pyGetAttr(coll, "OrderedDict") as PyType, 2)
+  alias("Counter", pyGetAttr(coll, "Counter") as PyType, 1)
+  alias("ChainMap", pyGetAttr(coll, "ChainMap") as PyType, 2)
+  alias("Generator", __cabcGenerator, 3, true, null, [pyNoneType, pyNoneType])
+  alias("AsyncGenerator", __cabcAsyncGenerator, 2, true, null, [pyNoneType])
+  alias("Type", pyTypeType, 1, false, "Type")
+  val re = pyImport("re", 0, pyMainModuleOrAny())
+  alias("Pattern", pyGetAttr(re, "Pattern") as PyType, 1)
+  alias("Match", pyGetAttr(re, "Match") as PyType, 1)
+  m["SupportsInt"] = __tySupports("SupportsInt", "__int__", false)
+  m["SupportsFloat"] = __tySupports("SupportsFloat", "__float__", false)
+  m["SupportsComplex"] = __tySupports("SupportsComplex", "__complex__", false)
+  m["SupportsBytes"] = __tySupports("SupportsBytes", "__bytes__", false)
+  m["SupportsIndex"] = __tySupports("SupportsIndex", "__index__", false)
+  m["SupportsAbs"] = __tySupports("SupportsAbs", "__abs__", true)
+  m["SupportsRound"] = __tySupports("SupportsRound", "__round__", true)
+  m["NamedTuple"] = __tyNamedTupleFn
+  m["TypedDict"] = __tyTypedDictFn
+  m["NewType"] = __tyNewType
+  m["Text"] = pyStrType
+  m["TYPE_CHECKING"] = false
+  val io = __tyIOClass("IO", pyGenericBase([anyStr]))
+  m["IO"] = io
+  m["BinaryIO"] = __tyIOClass("BinaryIO", pyGetItem(io, pyBytesType))
+  m["TextIO"] = __tyIOClass("TextIO", pyGetItem(io, pyStrType))
+  m["cast"] = __pyB("cast") { a -> a.pos[1] }
+  m["assert_type"] = __pyB("assert_type") { a -> a.pos[0] }
+  m["assert_never"] = __pyB("assert_never") { a ->
+    var v = pyRepr(a.pos[0])
+    if (v.size > 100) { v = v[..<100] + "..." }
+    throw pyError(pyAssertionErrorType, "Expected code to be unreachable, but got: $v")
+  }
+  m["reveal_type"] = __pyB("reveal_type") { a ->
+    pyCallKw(pyBuiltin("print"), ["Runtime type is ${pyRepr(pyTypeOf(a.pos[0]).name)}", pyGetAttr(pyImport("sys", 0, pyMainModuleOrAny()), "stderr")], ["file"])
+    a.pos[0]
+  }
+  m["get_origin"] = __pyB("get_origin") { a -> __tyGetOrigin(a.pos[0]) }
+  m["get_args"] = __pyB("get_args") { a -> __tyGetArgs(a.pos[0]) }
+  m["is_typeddict"] = __pyB("is_typeddict") { a -> pyTypeOf(a.pos[0]) === __tyTypedDictMeta }
+  m["runtime_checkable"] = __pyB("runtime_checkable") { a -> __tyRuntimeCheckable(a.pos[0]) }
+  m["is_protocol"] = __pyB("is_protocol") { a ->
+    val tp = a.pos[0]
+    tp is PyType and pyTruth(pyGetAttrOr(tp, "_is_protocol", false)) and tp !== __tyProtocol
+  }
+  m["get_protocol_members"] = __pyB("get_protocol_members") { a ->
+    val tp = a.pos[0]
+    if (!(tp is PyType and pyTruth(pyGetAttrOr(tp, "_is_protocol", false)) and tp !== __tyProtocol)) { throw pyTypeError("${pyRepr(tp)} is not a Protocol") }
+    (pyGetAttr(tp, "__protocol_attrs__") as PySet).copy(true)
+  }
+  m["get_type_hints"] = __pyB("get_type_hints") { a ->
+    a.only(["globalns", "localns", "include_extras", "format"])
+    pyGetTypeHints(a.pos[0], __eArg(a, 1, "globalns", null), __eArg(a, 2, "localns", null), pyTruth(__eArg(a, 3, "include_extras", false)), a.get("format", null))
+  }
+  m["evaluate_forward_ref"] = __pyB("evaluate_forward_ref") { a ->
+    val fr = a.pos[0]
+    val format = a.get("format", null)
+    if (format != null and __anFormat(format) == 4) { __pyForwardArg(fr) } else {
+      val v = __pyForwardEvaluate(fr, a.get("globals", null), a.get("locals", null), a.get("owner", null), format != null and __anFormat(format) == 3)
+      __tyEvalType(v, a.get("globals", null), a.get("locals", null), [__pyForwardArg(fr)], a.get("owner", null))
+    }
+  }
+  m["no_type_check"] = __pyB("no_type_check") { a ->
+    val arg = a.pos[0]
+    try { pySetAttr(arg, "__no_type_check__", true) } catch (e : PyError) {}
+    arg
+  }
+  m["no_type_check_decorator"] = __pyB("no_type_check_decorator") { a -> a.pos[0] }
+  m["overload"] = __pyB("overload") { a ->
+    val key = __tyOverloadKey(a.pos[0])
+    if (key != null) {
+      var l = __tyOverloads.get(key, null)
+      if (l == null) {
+        l = pyNewList([])
+        __tyOverloads.set(key, l)
+      }
+      (l as open List<any?>).add(a.pos[0])
+    }
+    __tyOverloadDummy
+  }
+  m["get_overloads"] = __pyB("get_overloads") { a ->
+    val key = __tyOverloadKey(a.pos[0])
+    val l = key == null ? null : __tyOverloads.get(key, null)
+    l == null ? pyNewList([]) : pyNewList(pyIterable(l).toOpenList())
+  }
+  m["clear_overloads"] = __pyB("clear_overloads") { a -> __tyOverloads.clear(); null }
+  m["final"] = __pyB("final") { a ->
+    try { pySetAttr(a.pos[0], "__final__", true) } catch (e : PyError) {}
+    a.pos[0]
+  }
+  m["override"] = __pyB("override") { a ->
+    try { pySetAttr(a.pos[0], "__override__", true) } catch (e : PyError) {}
+    a.pos[0]
+  }
+  m["dataclass_transform"] = __pyB("dataclass_transform") { a ->
+    val spec = PyDict()
+    spec.set("eq_default", a.get("eq_default", true))
+    spec.set("order_default", a.get("order_default", false))
+    spec.set("kw_only_default", a.get("kw_only_default", false))
+    spec.set("frozen_default", a.get("frozen_default", false))
+    spec.set("field_specifiers", a.get("field_specifiers", pyEmptyTuple))
+    val rest = PyDict()
+    for (k, v) in a.kw { if (!(k in ["eq_default", "order_default", "kw_only_default", "frozen_default", "field_specifiers"])) { rest.set(k, v) } }
+    spec.set("kwargs", rest)
+    PyBuiltin("decorator", { args, kw ->
+      pySetAttr(args[0], "__dataclass_transform__", spec)
+      args[0]
+    })
+  }
+  val all : open List<any?> = []
+  for n in __tyAll { all.add(n) }
+  m["__all__"] = all
+  return pyNativeModule("typing", m)
+}
+
+internal val __tyAll : List<string> = ["Annotated", "Any", "Callable", "ClassVar", "Concatenate", "Final", "ForwardRef", "Generic", "Literal",
+  "Optional", "ParamSpec", "Protocol", "Tuple", "Type", "TypeVar", "TypeVarTuple", "Union", "AbstractSet", "ByteString", "Container",
+  "ContextManager", "Hashable", "ItemsView", "Iterable", "Iterator", "KeysView", "Mapping", "MappingView", "MutableMapping",
+  "MutableSequence", "MutableSet", "Sequence", "Sized", "ValuesView", "Awaitable", "AsyncIterator", "AsyncIterable", "Coroutine",
+  "Collection", "AsyncGenerator", "AsyncContextManager", "Reversible", "SupportsAbs", "SupportsBytes", "SupportsComplex", "SupportsFloat",
+  "SupportsIndex", "SupportsInt", "SupportsRound", "ChainMap", "Counter", "Deque", "Dict", "DefaultDict", "List", "OrderedDict", "Set",
+  "FrozenSet", "NamedTuple", "TypedDict", "Generator", "BinaryIO", "IO", "Match", "Pattern", "TextIO", "AnyStr", "assert_type",
+  "assert_never", "cast", "clear_overloads", "dataclass_transform", "evaluate_forward_ref", "final", "get_args", "get_origin",
+  "get_overloads", "get_protocol_members", "get_type_hints", "is_protocol", "is_typeddict", "LiteralString", "Never", "NewType",
+  "no_type_check", "no_type_check_decorator", "NoDefault", "NoReturn", "NotRequired", "overload", "override", "ParamSpecArgs",
+  "ParamSpecKwargs", "ReadOnly", "Required", "reveal_type", "runtime_checkable", "Self", "Text", "TYPE_CHECKING", "TypeAlias",
+  "TypeGuard", "TypeIs", "TypeAliasType", "Unpack"]
