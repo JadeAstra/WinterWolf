@@ -226,7 +226,7 @@ fun pyIsInstance(x : any?, cls : any?) : bool {
     val t = pyTypeOf(x)
     if (t === c or t.isSubtype(c)) { return true }
     val check = pyTypeOf(c).lookup("__instancecheck__")
-    if (check !== pyUnbound and !pyTypeOf(c).builtin) { return pyTruth(pyCall2(check, c, x)) }
+    if (check !== pyUnbound and !(check is PyMethodDescriptor) and !pyTypeOf(c).builtin) { return pyTruth(pyCall2(check, c, x)) }
     return false
   }
   if (cls is PyTuple) {
@@ -247,7 +247,7 @@ fun pyIsSubclass(x : any?, cls : any?) : bool {
   if (cls is PyType) {
     if ((x as PyType).isSubtype(cls as PyType)) { return true }
     val check = pyTypeOf(cls).lookup("__subclasscheck__")
-    if (check !== pyUnbound and !pyTypeOf(cls).builtin) { return pyTruth(pyCall2(check, cls, x)) }
+    if (check !== pyUnbound and !(check is PyMethodDescriptor) and !pyTypeOf(cls).builtin) { return pyTruth(pyCall2(check, cls, x)) }
     return false
   }
   if (cls is PyTuple) {
@@ -325,7 +325,23 @@ fun pyMakeClass(name : string, qualname : string, module : string, bases : List<
       if (made is PyDict) {
         pyDictUpdate(made as PyDict, ns)
         body(made as PyDict)
-        return pyFinishClass(meta, name, realBases, made as PyDict, kw, kwv)
+        return pyFinishClass(meta, name, realBases, made, kw, kwv)
+      }
+      // A dict subclass (enum's EnumDict): the body's names stored through its __setitem__, read
+      // from the dict it is.
+      if (made is PyObject and (made as PyObject).value is PyDict) {
+        val inner = (made as PyObject).value as PyDict
+        pySetItem(made, "__module__", module)
+        pySetItem(made, "__qualname__", qualname)
+        __pyNsDicts.add(inner)
+        __pyNsMappings.add(made)
+        try {
+          body(inner)
+        } finally {
+          __pyNsDicts.removeAt(__pyNsDicts.size - 1)
+          __pyNsMappings.removeAt(__pyNsMappings.size - 1)
+        }
+        return pyFinishClass(meta, name, realBases, made, kw, kwv)
       }
     }
   }
@@ -333,8 +349,25 @@ fun pyMakeClass(name : string, qualname : string, module : string, bases : List<
   return pyFinishClass(meta, name, realBases, ns, kw, kwv)
 }
 
-internal fun pyFinishClass(meta : any?, name : string, bases : List<any?>, ns : PyDict, kw : List<string>, kwv : List<any?>) : any? {
-  if (meta === pyTypeType) { return pyNewClass(pyTypeType, name, bases, ns, kw, kwv) }
+// The class bodies under way whose namespace is a dict subclass: what each stores through.
+internal val __pyNsDicts : open List<PyDict> = []
+internal val __pyNsMappings : open List<any?> = []
+
+// A name stored by a class body.
+fun pyNsSet(ns : PyDict, name : string, v : any?) {
+  if (__pyNsDicts.isNotEmpty()) {
+    for i in (__pyNsDicts.size - 1) downTo 0 {
+      if (__pyNsDicts[i] === ns) {
+        pySetItem(__pyNsMappings[i], name, v)
+        return
+      }
+    }
+  }
+  ns.set(name, v)
+}
+
+internal fun pyFinishClass(meta : any?, name : string, bases : List<any?>, ns : any?, kw : List<string>, kwv : List<any?>) : any? {
+  if (meta === pyTypeType) { return pyNewClass(pyTypeType, name, bases, pyAsDict(ns)!!, kw, kwv) }
   val args : open List<any?> = [name, PyTuple(bases), ns]
   args.addAll(kwv)
   return pyCallV(meta, args, kw.isEmpty() ? null : kw)

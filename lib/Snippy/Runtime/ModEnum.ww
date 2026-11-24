@@ -1,0 +1,1529 @@
+import Snippy.Text.*
+// enum (part 5.3, step 5), in WinterWolf, after CPython 3.14's enum.py, function for function:
+// EnumType (the metaclass: its __prepare__ gives an EnumDict, whose __setitem__ numbers auto()
+// and keeps the members' names; its __new__ turns each member's value into a _proto_member, whose
+// __set_name__ makes the member as the class is made), Enum, ReprEnum, IntEnum, StrEnum, Flag with
+// its boundaries, IntFlag, auto, member, nonmember, enum.property, unique, verify, global_enum and
+// the functional API (Enum("Name", "A B C")). Each method is called through the class or the
+// object, as CPython calls it, so that a program's own _missing_, _generate_next_value_,
+// __init__ or __new__ is used. Python's own classes are made by the same steps as a class
+// statement makes them (Enum, then ReprEnum, IntEnum, StrEnum, FlagBoundary, Flag, IntFlag).
+
+// ---- What the module is made of ----
+
+internal var __pyEnumMade = false
+internal var __pyEnumMetaT : PyType? = null       // EnumType
+internal var __pyEnumDictT : PyType? = null       // EnumDict
+internal var __pyEnumT : PyType? = null           // Enum, null while Enum itself is made
+internal var __pyReprEnumT : PyType? = null
+internal var __pyIntEnumT : PyType? = null
+internal var __pyStrEnumT : PyType? = null
+internal var __pyFlagT : PyType? = null           // Flag, null until it is made
+internal var __pyIntFlagT : PyType? = null
+internal var __pyFlagBoundaryT : PyType? = null
+internal var __pyEnumCheckT : PyType? = null
+internal var __pyAutoT : PyType? = null
+internal var __pyMemberT : PyType? = null
+internal var __pyNonmemberT : PyType? = null
+internal var __pyProtoMemberT : PyType? = null
+internal var __pyEnumPropertyT : PyType? = null
+internal var __pyVerifyT : PyType? = null
+internal var __pyAutoNull : any? = null
+internal var __pyEnumNotGiven : any? = null
+internal var __pyBoundaryStrict : any? = null
+internal var __pyBoundaryConform : any? = null
+internal var __pyBoundaryEject : any? = null
+internal var __pyBoundaryKeep : any? = null
+internal var __pyCheckContinuous : any? = null
+internal var __pyCheckNamedFlags : any? = null
+internal var __pyCheckUnique : any? = null
+// Enum.__new__, which every enum class has as its __new__ once it is made.
+internal var __pyEnumNewFn : any? = null
+
+// ---- Small things ----
+
+// Whether `v` is an object of the library's class `t` (or of a subclass of it).
+internal fun __eIs(v : any?, t : PyType?) : bool => t != null and v is PyObject and (v as PyObject).cls.isSubtype(t!!)
+internal fun __eSub(cls : any?, t : PyType?) : bool => t != null and cls is PyType and (cls as PyType).isSubtype(t!!)
+
+// An attribute of an object of one of this module's classes: from its own table, else as
+// getattr finds it, else `otherwise`.
+internal fun __eAttr(o : any?, name : string, otherwise : any?) : any? {
+  if (o is PyObject) {
+    val d = (o as PyObject).dict
+    if (d != null) {
+      val v = d!!.get(name, pyUnbound)
+      if (v !== pyUnbound) { return v }
+    }
+  }
+  return pyGetAttrOr(o, name, otherwise)
+}
+
+// A member's _value_ and _name_.
+internal fun __eV(m : any?) : any? => __eAttr(m, "_value_", pyUnbound).let { it === pyUnbound ? pyGetAttr(m, "_value_") : it }
+internal fun __eN(m : any?) : any? => __eAttr(m, "_name_", pyUnbound).let { it === pyUnbound ? pyGetAttr(m, "_name_") : it }
+
+// A class attribute (cls._member_map_ and the like).
+internal fun __eC(cls : any?, name : string) : any? => pyGetAttr(cls, name)
+internal fun __eMap(cls : any?) : PyDict => pyAsDict(pyGetAttr(cls, "_member_map_"))!!
+
+internal fun __eIsTypeError(e : PyError) : bool => e.exc.cls.isSubtype(pyTypeErrorType)
+
+// The positional or keyword argument `i`/`name`, or `otherwise`.
+internal fun __eArg(a : PyArgs, i : int, name : string, otherwise : any?) : any? =>
+  a.pos.size > i ? a.pos[i] : a.get(name, otherwise)
+
+internal fun __eIsDunder(name : string) : bool =>
+  name.size > 4 and name.startsWith("__") and name.endsWith("__") and name[2] != '_' and name[name.size - 3] != '_'
+internal fun __eIsSunder(name : string) : bool =>
+  name.size > 2 and name[0] == '_' and name[name.size - 1] == '_' and name[1] != '_' and name[name.size - 2] != '_'
+internal fun __eIsPrivate(clsName : string, name : string) : bool {
+  val pattern = "_${clsName}__"
+  return name.size > pattern.size and name.startsWith(pattern) and (name[name.size - 1] != '_' or name[name.size - 2] != '_')
+}
+internal fun __eIsInternalClass(clsName : string, obj : any?) : bool {
+  if (!(obj is PyType)) { return false }
+  val q = (obj as PyType).qualname
+  val s = clsName + "." + (obj as PyType).name
+  return q == s or q.endsWith("." + s)
+}
+
+// _is_descriptor: what has __get__, __set__ or __delete__ (a function has __get__).
+internal fun __eIsDescriptor(v : any?) : bool {
+  return when (v) {
+    is PyFunction, is PyBuiltin, is PyProperty, is PyClassMethod, is PyStaticMethod, is PyMethodDescriptor -> true
+    is PyObject -> {
+      val c = (v as PyObject).cls
+      c.lookup("__get__") !== pyUnbound or c.lookup("__set__") !== pyUnbound or c.lookup("__delete__") !== pyUnbound
+    }
+    is PyNative -> pyTruth(pyHasAttr(v, "__get__")) or pyTruth(pyHasAttr(v, "__set__")) or pyTruth(pyHasAttr(v, "__delete__"))
+    else -> false
+  }
+}
+
+internal fun __eIsInt(v : any?) : bool => pyIsInstance(v, pyIntType)
+internal fun __eTrue(v : any?) : bool => pyTruth(v)
+internal fun __eBitLength(v : any?) : any? => pyCallM0(v, "bit_length")
+internal fun __eSingleBit(num : any?) : bool {
+  if (pyEqB(num, 0)) { return false }
+  return pyEqB(pyAnd(num, pySub(num, 1)), 0)
+}
+// 2 ** n - 1
+internal fun __eAllBits(mask : any?) : any? => pySub(pyPow(2, __eBitLength(mask)), 1)
+
+// _iter_bits_lsb: the bits of a number, lowest first.
+internal fun __eBitsLsb(num0 : any?) : List<any?> {
+  var num = num0
+  if (__eIs(num, __pyEnumT)) { num = pyGetAttr(num, "value") }
+  if (pyLtB(num, 0)) { throw pyValueError("${pyRepr(num0)} is not a positive integer") }
+  val out : open List<any?> = []
+  while (pyTruth(num)) {
+    val b = pyAnd(num, pyAdd(pyInvert(num), 1))
+    out.add(b)
+    num = pyXor(num, b)
+  }
+  return out
+}
+
+// enum.bin: a number in two's complement, sign first.
+internal fun __eBin(num0 : any?, maxBits : any?) : string {
+  val num = pyIndexValue(num0)
+  val ceiling = pyPow(2, __eBitLength(num))
+  var s = ""
+  if (pyGeB(num, 0)) {
+    s = (pyBinOf(pyAdd(num, ceiling)) as string).replaceFirst("1", "0")
+  } else {
+    s = pyBinOf(pyXor(pyInvert(num), pyAdd(pySub(ceiling, 1), ceiling))) as string
+  }
+  val sign = s[..<3]
+  var digits = s[3..]
+  if (maxBits != null) {
+    val n = pyIndex(maxBits)
+    if (digits.size < n) {
+      val all = sign[sign.size - 1].toString().repeat(n) + digits
+      digits = all[(all.size - n)..]
+    }
+  }
+  return "$sign $digits"
+}
+
+// A list's copy, as last_values[:].
+internal fun __eCopy(l : any?) : open List<any?> => pyNewList(pyIterable(l).toOpenList())
+
+// ---- nonmember, member, auto, _proto_member, enum.property ----
+
+internal fun __pyEnumHolder(name : string) : PyType => pyLibClass(name, "enum", [pyObjectType], {
+  "__init__": pyLibMethod(name, "__init__") { self, a ->
+    a.only(["value"])
+    if (a.pos.size + a.kw.size != 1) {
+      throw pyTypeError(a.pos.size + a.kw.size == 0 ? "$name.__init__() missing 1 required positional argument: 'value'" :
+                        "$name.__init__() takes 2 positional arguments but ${a.pos.size + 1} were given")
+    }
+    pySetAttr(self, "value", __eArg(a, 0, "value", null))
+    null
+  }
+})
+
+internal fun __pyAutoClass() : PyType => pyLibClass("auto", "enum", [pyObjectType], {
+  "__init__": pyLibMethod("auto", "__init__") { self, a ->
+    a.only(["value"])
+    pySetAttr(self, "value", __eArg(a, 0, "value", __pyAutoNull))
+    null
+  },
+  "__repr__": pyLibMethod("auto", "__repr__") { self, a -> "auto(${pyRepr(pyGetAttr(self, "value"))})" }
+})
+
+// _proto_member: a member's value until the class is made; its __set_name__ makes the member.
+internal fun __pyProtoMemberClass() : PyType => pyLibClass("_proto_member", "enum", [pyObjectType], {
+  "__init__": pyLibMethod("_proto_member", "__init__") { self, a -> pySetAttr(self, "value", a.pos[0]); null },
+  "__set_name__": pyLibMethod("_proto_member", "__set_name__") { self, a -> __pyProtoSetName(self, a.pos[0] as PyType, a.pos[1] as string); null }
+})
+
+internal fun __pyProtoSetName(self : any?, enumClass : PyType, memberName : string) {
+  pyDelAttr(enumClass, memberName)
+  var value = __eAttr(self, "value", null)
+  var args : List<any?> = pyIsInstance(value, pyTupleType) ? pyIterable(value) : [value]
+  val memberType = __eC(enumClass, "_member_type_")
+  if (memberType === pyTupleType) { args = [PyTuple(args)] }
+  var newMember = __eC(enumClass, "_new_member_")
+  if (newMember is PyStaticMethod) { newMember = (newMember as PyStaticMethod).function }
+  var enumMember : any? = null
+  if (!pyTruth(__eC(enumClass, "_use_args_"))) {
+    enumMember = pyCallV(newMember, [enumClass], null)
+  } else {
+    enumMember = pyCallV(newMember, ([enumClass] as List<any?>) + args, null)
+  }
+  if (!pyTruth(pyHasAttr(enumMember, "_value_"))) {
+    if (memberType === pyObjectType) {
+      pySetAttr(enumMember, "_value_", value)
+    } else {
+      var made : any? = null
+      try {
+        made = pyCallV(memberType, args, null)
+      } catch (e : PyError) {
+        if (!e.exc.cls.isSubtype(pyExceptionType)) { throw e }
+        val ne = pyTypeError("_value_ not set in __new__, unable to create it")
+        ne.exc.cause = e.exc
+        throw ne
+      }
+      pySetAttr(enumMember, "_value_", made)
+    }
+  }
+  value = pyGetAttr(enumMember, "_value_")
+  pySetAttr(enumMember, "_name_", memberName)
+  pySetAttr(enumMember, "__objclass__", enumClass)
+  pyCallV(pyGetAttr(enumMember, "__init__"), args, null)
+  val memberNames = __eC(enumClass, "_member_names_")
+  pySetAttr(enumMember, "_sort_order_", pyLength(memberNames))
+  val isFlag = __eSub(enumClass, __pyFlagT)
+  if (isFlag) {
+    if (__eIsInt(value)) {
+      pySetAttr(enumClass, "_flag_mask_", pyOr(__eC(enumClass, "_flag_mask_"), value))
+      if (__eSingleBit(value)) { pySetAttr(enumClass, "_singles_mask_", pyOr(__eC(enumClass, "_singles_mask_"), value)) }
+    }
+    pySetAttr(enumClass, "_all_bits_", __eAllBits(__eC(enumClass, "_flag_mask_")))
+  }
+  val v2m = pyAsDict(__eC(enumClass, "_value2member_map_"))!!
+  val memberMap = __eMap(enumClass)
+  // The member of that value already, if there is one (an alias), else this one, a new name.
+  var found = -2
+  try {
+    found = v2m.find(value)
+    if (found >= 0) { enumMember = v2m.vals[found] }
+  } catch (e : PyError) {
+    if (!__eIsTypeError(e)) { throw e }
+    found = -1
+    for k in memberMap.keyList() {
+      val canonical = memberMap.get(k, null)
+      if (pyEqB(pyGetAttr(canonical, "_value_"), value)) {
+        enumMember = canonical
+        found = 0
+        break
+      }
+    }
+  }
+  if (found < 0) {
+    if (!isFlag or (__eIsInt(value) and __eSingleBit(value))) { pyCallM1(memberNames, "append", memberName) }
+  }
+  __pyEnumAddMember(enumClass, memberName, enumMember)
+  try {
+    if (!v2m.has(value)) { v2m.set(value, enumMember) }
+    val hashable = __eC(enumClass, "_hashable_values_")
+    if (!pyContains(hashable, value)) { pyCallM1(hashable, "append", value) }
+  } catch (e : PyError) {
+    if (!__eIsTypeError(e)) { throw e }
+    pyCallM1(__eC(enumClass, "_unhashable_values_"), "append", value)
+    val um = pyAsDict(__eC(enumClass, "_unhashable_values_map_"))!!
+    if (!um.has(memberName)) { um.set(memberName, pyNewList([])) }
+    pyCallM1(um.get(memberName, null), "append", value)
+  }
+}
+
+// enum.property: a class attribute that is the member of its name when read on the class, and
+// what its function gives when read on a member (name and value are such).
+internal fun __pyEnumPropertyClass() : PyType => pyLibClass("property", "enum", [pyObjectType], {
+  "member": null,
+  "_attr_type": null,
+  "_cls_type": null,
+  "__init__": pyLibMethod("property", "__init__") { self, a ->
+    a.only(["fget", "fset", "fdel", "doc"])
+    val fget = __eArg(a, 0, "fget", null)
+    pySetAttr(self, "fget", fget)
+    pySetAttr(self, "fset", __eArg(a, 1, "fset", null))
+    pySetAttr(self, "fdel", __eArg(a, 2, "fdel", null))
+    val doc = __eArg(a, 3, "doc", null)
+    pySetAttr(self, "__doc__", doc != null ? doc : (fget == null ? null : pyGetAttrOr(fget, "__doc__", null)))
+    pySetAttr(self, "overwrite_doc", doc == null)
+    null
+  },
+  "__get__": pyLibMethod("property", "__get__") { self, a -> __pyEnumPropertyGet(self, a.pos[0], a.pos.size > 1 ? a.pos[1] : null) },
+  "__set__": pyLibMethod("property", "__set__") { self, a ->
+    val fset = __eAttr(self, "fset", null)
+    if (fset != null) { pyCall2(fset, a.pos[0], a.pos[1]) } else {
+      throw pyAttributeError("<enum ${pyRepr(__eAttr(self, "clsname", null))}> cannot set attribute ${pyRepr(__eAttr(self, "name", null))}", self, "name")
+    }
+  },
+  "__delete__": pyLibMethod("property", "__delete__") { self, a ->
+    val fdel = __eAttr(self, "fdel", null)
+    if (fdel != null) { pyCall1(fdel, a.pos[0]) } else {
+      throw pyAttributeError("<enum ${pyRepr(__eAttr(self, "clsname", null))}> cannot delete attribute ${pyRepr(__eAttr(self, "name", null))}", self, "name")
+    }
+  },
+  "__set_name__": pyLibMethod("property", "__set_name__") { self, a ->
+    pySetAttr(self, "name", a.pos[1])
+    pySetAttr(self, "clsname", pyGetAttr(a.pos[0], "__name__"))
+    null
+  },
+  "getter": pyLibMethod("property", "getter") { self, a -> __pyEnumPropertyCopy(self, "fget", a.pos[0]) },
+  "setter": pyLibMethod("property", "setter") { self, a -> __pyEnumPropertyCopy(self, "fset", a.pos[0]) },
+  "deleter": pyLibMethod("property", "deleter") { self, a -> __pyEnumPropertyCopy(self, "fdel", a.pos[0]) }
+})
+
+internal fun __pyEnumPropertyCopy(self : any?, which : string, f : any?) : any? {
+  val fget = which == "fget" ? f : __eAttr(self, "fget", null)
+  val doc = pyTruth(__eAttr(self, "overwrite_doc", false)) ? null : __eAttr(self, "__doc__", null)
+  val made = pyCallV(pyTypeOf(self), [fget, which == "fset" ? f : __eAttr(self, "fset", null),
+                                      which == "fdel" ? f : __eAttr(self, "fdel", null), doc], null)
+  return made
+}
+
+internal fun __pyEnumPropertyGet(self : any?, instance : any?, owner : any?) : any? {
+  val name = __eAttr(self, "name", null)
+  if (instance == null) {
+    val member = __eAttr(self, "member", null)
+    if (member != null) { return member }
+    throw pyAttributeError("${pyRepr(owner)} has no attribute ${pyRepr(name)}", owner, name is string ? name as string : "")
+  }
+  val fget = __eAttr(self, "fget", null)
+  if (fget != null) { return pyCall1(fget, instance) }
+  val kind = __eAttr(self, "_attr_type", null)
+  if (pyEqB(kind, "attr")) { return pyGetAttr(__eAttr(self, "_cls_type", null), name as string) }
+  if (pyEqB(kind, "desc")) { return pyGetAttr(pyGetAttr(instance, "_value_"), name as string) }
+  val mm = __eMap(owner)
+  if (!mm.has(name)) { throw pyAttributeError("${pyRepr(owner)} has no attribute ${pyRepr(name)}", owner, name is string ? name as string : "") }
+  return mm.get(name, null)
+}
+
+// ---- EnumDict ----
+
+internal fun __pyEnumDictClass() : PyType => pyLibClass("EnumDict", "enum", [pyDictType], {
+  "__init__": pyLibMethod("EnumDict", "__init__") { self, a ->
+    a.only(["cls_name"])
+    pySetAttr(self, "_member_names", pyNewDict())
+    pySetAttr(self, "_last_values", pyNewList([]))
+    pySetAttr(self, "_ignore", pyNewList([]))
+    pySetAttr(self, "_auto_called", false)
+    pySetAttr(self, "_cls_name", __eArg(a, 0, "cls_name", null))
+    null
+  },
+  "__setitem__": pyLibMethod("EnumDict", "__setitem__") { self, a -> __pyEnumDictSet(self as PyObject, a.pos[0], a.pos[1]); null },
+  "member_names": PyProperty(PyBuiltin("member_names", { args, kw -> pyNewList(pyAsDict(pyGetAttr(args[0], "_member_names"))!!.keyList().toOpenList()) }), null, null, null),
+  "update": pyLibMethod("EnumDict", "update") { self, a ->
+    if (a.pos.isNotEmpty()) {
+      val members = a.pos[0]
+      val keys = pyGetAttrOr(members, "keys", pyUnbound)
+      if (keys !== pyUnbound) {
+        for name in pyIterable(pyCall0(keys)) { pySetItem(self, name, pyGetItem(members, name)) }
+      } else {
+        for pair in pyIterable(members) {
+          val nv = pyUnpack(pair, 2)
+          pySetItem(self, nv[0], nv[1])
+        }
+      }
+    }
+    for (k, v) in a.kw { pySetItem(self, k, v) }
+    null
+  }
+})
+
+internal val __pyEnumSunders = ["_order_", "_generate_next_value_", "_numeric_repr_", "_missing_", "_ignore_", "_iter_member_",
+  "_iter_member_by_value_", "_iter_member_by_def_", "_add_alias_", "_add_value_alias_"]
+
+// EnumDict.__setitem__: a name the class body binds.
+internal fun __pyEnumDictSet(self : PyObject, key0 : any?, value0 : any?) {
+  var key = key0
+  var value = value0
+  val inner = self.value as PyDict
+  if (!(key is string)) {
+    inner.set(key, value)
+    return
+  }
+  val k = key as string
+  val clsName = __eAttr(self, "_cls_name", null)
+  val memberNames = pyAsDict(__eAttr(self, "_member_names", null))!!
+  if (clsName is string and __eIsPrivate(clsName as string, k)) {
+    // a private name: not a member
+  } else if (__eIsSunder(k)) {
+    if (!(k in __pyEnumSunders) and !k.startsWith("_repr_")) {
+      throw pyValueError("_sunder_ names, such as ${pyRepr(k)}, are reserved for future Enum use")
+    }
+    if (k == "_generate_next_value_") {
+      if (pyTruth(__eAttr(self, "_auto_called", false))) { throw pyTypeError("_generate_next_value_ must be defined before members") }
+      pySetAttr(self, "_generate_next_value", value is PyStaticMethod ? (value as PyStaticMethod).function : value)
+    } else if (k == "_ignore_") {
+      val names : open List<any?> = value is string ? pyNewList((value as string).replace(",", " ").split(" ").filter { it.isNotEmpty() }.map { it as any? }.toOpenList()) : pyNewList(pyIterable(value).toOpenList())
+      value = names
+      pySetAttr(self, "_ignore", names)
+      val already = PySet(false)
+      for n in names { if (memberNames.has(n)) { already.add(n) } }
+      if (already.size > 0) { throw pyValueError("_ignore_ cannot specify already set names: ${pyRepr(already)}") }
+    }
+  } else if (__eIsDunder(k)) {
+    if (k == "__order__") { key = "_order_" }
+  } else if (memberNames.has(k)) {
+    throw pyTypeError("${pyRepr(k)} already defined as ${pyRepr(inner.get(k, null))}")
+  } else if (pyContains(__eAttr(self, "_ignore", null), k)) {
+    // ignored
+  } else if (__eIs(value, __pyNonmemberT)) {
+    value = pyGetAttr(value, "value")
+  } else if (__eIsDescriptor(value)) {
+    // a method, property...: not a member
+  } else if (clsName is string and __eIsInternalClass(clsName as string, value)) {
+    // a class defined in the body
+  } else {
+    if (inner.has(k)) {
+      throw pyTypeError("${pyRepr(k)} already defined as ${pyRepr(inner.get(k, null))}")
+    } else if (__eIs(value, __pyMemberT)) {
+      value = pyGetAttr(value, "value")
+    }
+    var nonAutoStore = true
+    var single = false
+    if (__eIs(value, __pyAutoT)) {
+      single = true
+      value = PyTuple([value])
+    }
+    val lastValues = __eAttr(self, "_last_values", null)
+    if (pyIsInstance(value, pyTupleType) and pyIterable(value).any { __eIs(it, __pyAutoT) }) {
+      val autoValued : open List<any?> = []
+      val t = pyTypeOf(value)
+      for v0 in pyIterable(value) {
+        var v = v0
+        if (__eIs(v, __pyAutoT)) {
+          nonAutoStore = false
+          if (pyEqB(pyGetAttr(v, "value"), __pyAutoNull)) {
+            val gnv = pyGetAttr(self, "_generate_next_value")
+            pySetAttr(v, "value", pyCallV(gnv, [k, 1, memberNames.size, __eCopy(lastValues)], null))
+            pySetAttr(self, "_auto_called", true)
+          }
+          v = pyGetAttr(v, "value")
+          pyCallM1(lastValues, "append", v)
+        }
+        autoValued.add(v)
+      }
+      if (single) {
+        value = autoValued[0]
+      } else {
+        try {
+          value = pyCall1(t, pyNewList(autoValued))
+        } catch (e : PyError) {
+          if (!__eIsTypeError(e)) { throw e }
+          value = pyCallV(t, autoValued, null)
+        }
+      }
+    }
+    memberNames.set(k, null)
+    if (nonAutoStore) { pyCallM1(lastValues, "append", value) }
+  }
+  inner.set(key, value)
+}
+
+// ---- EnumType ----
+
+internal fun __pyEnumMetaClass() : PyType => pyLibClass("EnumType", "enum", [pyTypeType], {
+  "__prepare__": pyLibClassMethod("EnumType", "__prepare__") { metacls, a -> __pyEnumPrepare(metacls as PyType, a.pos[0] as string, pyIterable(a.pos[1])) },
+  "__new__": PyStaticMethod(PyBuiltin("__new__", { args, kw -> __pyEnumTypeNewArgs(PyArgs(args, kw, "EnumType.__new__()")) })),
+  "__bool__": pyLibMethod("EnumType", "__bool__") { cls, a -> true },
+  "__call__": pyLibMethod("EnumType", "__call__") { cls, a -> __pyEnumCall(cls as PyType, a) },
+  "__contains__": pyLibMethod("EnumType", "__contains__") { cls, a -> __pyEnumContains(cls as PyType, a.pos[0]) },
+  "__delattr__": pyLibMethod("EnumType", "__delattr__") { cls, a ->
+    val attr = a.pos[0] as string
+    if (__eMap(cls).has(attr)) { throw pyAttributeError("${pyRepr((cls as PyType).name)} cannot delete member ${pyRepr(attr)}.", cls, attr) }
+    pyTypeDelAttr(cls as PyType, attr)
+    null
+  },
+  "__dir__": pyLibMethod("EnumType", "__dir__") { cls, a -> __pyEnumTypeDir(cls as PyType) },
+  "__getitem__": pyLibMethod("EnumType", "__getitem__") { cls, a ->
+    val mm = __eMap(cls)
+    val i = mm.find(a.pos[0])
+    if (i < 0) { throw pyKeyError(a.pos[0]) }
+    mm.vals[i]
+  },
+  "__iter__": pyLibMethod("EnumType", "__iter__") { cls, a -> PyListIter(__pyEnumMembers(cls)) },
+  "__len__": pyLibMethod("EnumType", "__len__") { cls, a -> pyLength(__eC(cls, "_member_names_")) },
+  "__members__": PyProperty(PyBuiltin("__members__", { args, kw -> PyMappingProxy(__eMap(args[0])) }), null, null, null),
+  "__repr__": pyLibMethod("EnumType", "__repr__") { cls, a ->
+    __eSub(cls, __pyFlagT) ? "<flag ${pyRepr((cls as PyType).name)}>" : "<enum ${pyRepr((cls as PyType).name)}>"
+  },
+  "__reversed__": pyLibMethod("EnumType", "__reversed__") { cls, a -> PyListIter(__pyEnumMembers(cls).reversed()) },
+  "__setattr__": pyLibMethod("EnumType", "__setattr__") { cls, a ->
+    val name = a.pos[0] as string
+    val own = (cls as PyType).dict["_member_map_", default = null]
+    if (own is PyDict and (own as PyDict).has(name)) { throw pyAttributeError("cannot reassign member ${pyRepr(name)}", cls, name) }
+    pyTypeSetAttr(cls as PyType, name, a.pos[1])
+    null
+  },
+  "_create_": pyLibMethod("EnumType", "_create_") { cls, a ->
+    a.only(["class_name", "names", "module", "qualname", "type", "start", "boundary"])
+    __pyEnumCreate(cls as PyType, __eArg(a, 0, "class_name", null) as string, __eArg(a, 1, "names", null), a.get("module", null),
+                   a.get("qualname", null), a.get("type", null), a.get("start", 1), a.get("boundary", null))
+  },
+  "_check_for_existing_members_": pyLibClassMethod("EnumType", "_check_for_existing_members_") { mcls, a ->
+    __pyEnumCheckExisting(a.pos[0] as string, pyIterable(a.pos[1]))
+    null
+  },
+  "_get_mixins_": pyLibClassMethod("EnumType", "_get_mixins_") { mcls, a ->
+    val r = __pyEnumMixins(a.pos[0] as string, pyIterable(a.pos[1]))
+    PyTuple([r[0], r[1]])
+  },
+  "_find_data_repr_": pyLibClassMethod("EnumType", "_find_data_repr_") { mcls, a -> __pyEnumDataRepr(pyIterable(a.pos[1])) },
+  "_find_data_type_": pyLibClassMethod("EnumType", "_find_data_type_") { mcls, a -> __pyEnumDataType(a.pos[0], pyIterable(a.pos[1])) },
+  "_find_new_": pyLibClassMethod("EnumType", "_find_new_") { mcls, a ->
+    val r = __pyEnumFindNew(pyAsDict(a.pos[0])!!, a.pos[1] as PyType, a.pos[2])
+    PyTuple([r[0], r[1], r[2]])
+  },
+  "_add_member_": pyLibMethod("EnumType", "_add_member_") { cls, a -> __pyEnumAddMember(cls as PyType, a.pos[0] as string, a.pos[1]); null }
+})
+
+// The members, in order, without aliases.
+internal fun __pyEnumMembers(cls : any?) : open List<any?> {
+  val mm = __eMap(cls)
+  val out : open List<any?> = []
+  for n in pyIterable(__eC(cls, "_member_names_")) { out.add(mm.get(n, null)) }
+  return out
+}
+
+// EnumType.__prepare__: the EnumDict a class body binds its names in.
+internal fun __pyEnumPrepare(metacls : PyType, cls : string, bases : List<any?>) : any? {
+  __pyEnumCheckExisting(cls, bases)
+  val enumDict = pyTypeCall(__pyEnumDictT!!, [cls], null)
+  val mixins = __pyEnumMixins(cls, bases)
+  val firstEnum = mixins[1]
+  if (firstEnum != null) { pySetItem(enumDict, "_generate_next_value_", pyGetAttrOr(firstEnum, "_generate_next_value_", null)) }
+  return enumDict
+}
+
+internal fun __pyEnumCheckExisting(className : string, bases : List<any?>) {
+  for chain in bases {
+    for base in (chain as PyType).mro {
+      if (pyTypeOf(base).isSubtype(__pyEnumMetaT!!) and pyTruth(pyGetAttrOr(base, "_member_names_", null))) {
+        throw pyTypeError("<enum ${pyRepr(className)}> cannot extend ${pyRepr(base)}")
+      }
+    }
+  }
+}
+
+// (member_type, first_enum)
+internal fun __pyEnumMixins(className : any?, bases : List<any?>) : List<any?> {
+  if (bases.isEmpty()) { return [pyObjectType, __pyEnumT] }
+  val firstEnum = bases[bases.size - 1]
+  if (!(firstEnum is PyType) or !pyTypeOf(firstEnum).isSubtype(__pyEnumMetaT!!)) {
+    throw pyTypeError("new enumerations should be created as `EnumName([mixin_type, ...] [data_type,] enum_type)`")
+  }
+  val memberType = __pyEnumDataType(className, bases)
+  return [memberType == null ? pyObjectType : memberType, firstEnum]
+}
+
+internal fun __eHasDataclass(base : PyType) : bool => "__dataclass_fields__" in base.dict.keys
+
+internal fun __pyEnumDataRepr(bases : List<any?>) : any? {
+  for chain in bases {
+    for base in (chain as PyType).mro {
+      if (base === pyObjectType) { continue }
+      if (pyTypeOf(base).isSubtype(__pyEnumMetaT!!)) { return pyGetAttrOr(base, "_value_repr_", null) }
+      if ("__repr__" in base.dict.keys) {
+        if (__eHasDataclass(base) and "__dataclass_params__" in base.dict.keys and pyTruth(pyGetAttrOr(base.dict["__dataclass_params__"], "repr", false))) {
+          return __pyEnumDataclassRepr
+        }
+        return base.dict["__repr__"]
+      }
+    }
+  }
+  return null
+}
+
+internal val __pyEnumDataclassRepr : PyBuiltin = PyBuiltin("_dataclass_repr", { args, kw ->
+  val self = args[0]
+  val dcf = pyGetAttr(self, "__dataclass_fields__")
+  val parts : open List<string> = []
+  for k in pyIterable(pyCallM0(dcf, "keys")) {
+    if (pyTruth(pyGetAttr(pyGetItem(dcf, k), "repr"))) { parts.add("${pyStr(k)}=${pyRepr(pyGetAttr(self, k as string))}") }
+  }
+  parts.join(", ")
+})
+
+// Whether a base makes its own objects' values (int, str, a class with __new__, a dataclass).
+internal fun __eMakesValues(base : PyType) : bool => "__new__" in base.dict.keys or __eHasDataclass(base) or (base.builtin and base.layout >= 2)
+
+internal fun __pyEnumDataType(className : any?, bases : List<any?>) : any? {
+  val dataTypes : open List<any?> = []
+  for chain in bases {
+    var candidate : PyType? = null
+    for base in (chain as PyType).mro {
+      if (base === pyObjectType) { continue }
+      if (pyTypeOf(base).isSubtype(__pyEnumMetaT!!)) {
+        val mt = pyGetAttrOr(base, "_member_type_", pyObjectType)
+        if (mt !== pyObjectType) {
+          if (!dataTypes.any { it === mt }) { dataTypes.add(mt) }
+          break
+        }
+      } else if (__eMakesValues(base)) {
+        val t = candidate ?: base
+        if (!dataTypes.any { it === t }) { dataTypes.add(t) }
+        break
+      } else {
+        if (candidate == null) { candidate = base }
+      }
+    }
+  }
+  if (dataTypes.size > 1) {
+    val s = PySet(false)
+    for t in dataTypes { s.add(t) }
+    throw pyTypeError("too many data types for ${pyRepr(className)}: ${pyRepr(s)}")
+  }
+  return dataTypes.isEmpty() ? null : dataTypes[0]
+}
+
+// (__new__, save_new, use_args). A builtin's own __new__ is object's here, which makes the
+// builtin's value from the arguments; it counts as the data type's own.
+internal fun __pyEnumFindNew(classdict : PyDict, memberType : PyType, firstEnum : any?) : List<any?> {
+  var newFn = classdict.get("__new__", null)
+  val saveNew = firstEnum != null and newFn != null
+  var dataNew = false
+  if (newFn == null) {
+    var done = false
+    for method in ["__new_member__", "__new__"] {
+      for possible in [memberType as any?, firstEnum] {
+        if (possible == null) { continue }
+        val target = pyGetAttrOr(possible, method, null)
+        if (method == "__new__" and possible === memberType and target === __pyObjectNew and memberType.layout >= 2) {
+          newFn = target
+          dataNew = true
+          done = true
+          break
+        }
+        if (target != null and target !== __pyObjectNew and target !== __pyEnumNewFn) {
+          newFn = target
+          done = true
+          break
+        }
+      }
+      if (done) { break }
+    }
+    if (!done) { newFn = __pyObjectNew }
+  }
+  val useArgs = firstEnum != null and (dataNew or !(newFn === __pyEnumNewFn or newFn === __pyObjectNew))
+  return [newFn, saveNew, useArgs]
+}
+
+// EnumType._add_member_: the member under `name`, as an attribute of the class (through an
+// enum.property where a class above has a property or descriptor of that name).
+internal fun __pyEnumAddMember(cls : PyType, name : string, member : any?) {
+  val mm = __eMap(cls)
+  if (mm.has(name)) {
+    if (mm.get(name, null) !== member) { throw pyError(pyNameErrorType, "${pyRepr(name)} is already bound: ${pyRepr(mm.get(name, null))}") }
+    return
+  }
+  var foundDescriptor : any? = null
+  var descriptorType : string? = null
+  var classType : any? = null
+  for base in cls.mro[1..] {
+    val attr = base.dict[name, default = null]
+    if (attr != null) {
+      if (__eIs(attr, __pyEnumPropertyT)) {
+        foundDescriptor = attr
+        classType = base
+        descriptorType = "enum"
+        break
+      } else if (__eIsDescriptor(attr)) {
+        foundDescriptor = attr
+        if (descriptorType == null) { descriptorType = "desc" }
+        if (classType == null) { classType = base }
+        continue
+      } else {
+        descriptorType = "attr"
+        classType = base
+      }
+    }
+  }
+  if (foundDescriptor != null) {
+    val redirect = pyCallV(__pyEnumPropertyT!!, [], null)
+    pySetAttr(redirect, "member", member)
+    pyCallM2(redirect, "__set_name__", cls, name)
+    if (descriptorType == "enum" or descriptorType == "desc") {
+      pySetAttr(redirect, "fget", pyGetAttrOr(foundDescriptor, "fget", null))
+      pySetAttr(redirect, "_get", pyGetAttrOr(foundDescriptor, "__get__", null))
+      pySetAttr(redirect, "fset", pyGetAttrOr(foundDescriptor, "fset", null))
+      pySetAttr(redirect, "_set", pyGetAttrOr(foundDescriptor, "__set__", null))
+      pySetAttr(redirect, "fdel", pyGetAttrOr(foundDescriptor, "fdel", null))
+      pySetAttr(redirect, "_del", pyGetAttrOr(foundDescriptor, "__delete__", null))
+    }
+    pySetAttr(redirect, "_attr_type", descriptorType)
+    pySetAttr(redirect, "_cls_type", classType)
+    pySetAttr(cls, name, redirect)
+  } else {
+    pySetAttr(cls, name, member)
+  }
+  mm.set(name, member)
+}
+
+internal fun __pyEnumTypeNewArgs(a : PyArgs) : any? {
+  val metacls = a.pos[0] as PyType
+  val kw : open List<string> = []
+  val kwv : open List<any?> = []
+  var boundary : any? = null
+  var simple = false
+  for (k, v) in a.kw {
+    if (k == "boundary") { boundary = v } else if (k == "_simple") { simple = pyTruth(v) } else { kw.add(k); kwv.add(v) }
+  }
+  return __pyEnumTypeNew(metacls, a.pos[1] as string, pyIterable(a.pos[2]), a.pos[3], boundary, simple, kw, kwv)
+}
+
+// EnumType.__new__: the class, its members made as type.__new__ sets each _proto_member's name.
+internal fun __pyEnumTypeNew(metacls : PyType, cls : string, bases : List<any?>, classdictIn : any?, boundary : any?, simple : bool,
+                             kw : List<string>, kwv : List<any?>) : any? {
+  if (simple) { return pyNewClass(metacls, cls, bases, pyAsDict(classdictIn)!!, kw, kwv) }
+  val inner = pyAsDict(classdictIn)!!
+  if (!inner.has("_ignore_")) { inner.set("_ignore_", pyNewList([])) }
+  pyCallM1(inner.get("_ignore_", null), "append", "_ignore_")
+  for key in pyIterable(inner.get("_ignore_", null)) { inner.remove(key) }
+  val memberNames : List<any?> = pyAsDict(pyGetAttr(classdictIn, "_member_names"))!!.keyList()
+  val invalid : open List<any?> = []
+  for n in memberNames { if (pyEqB(n, "mro") or pyEqB(n, "")) { invalid.add(n) } }
+  if (invalid.isNotEmpty()) { throw pyValueError("invalid enum member name(s) ${invalid.map { pyRepr(it) }.join(",")}") }
+  var order = inner.get("_order_", null)
+  inner.remove("_order_")
+  var gnv = inner.get("_generate_next_value_", null)
+  if (gnv != null and !(gnv is PyStaticMethod)) { gnv = PyStaticMethod(gnv) }
+  val classdict = PyDict()
+  for k in inner.keyList() { classdict.set(k, inner.get(k, null)) }
+  if (gnv != null) { classdict.set("_generate_next_value_", gnv) }
+  val mixins = __pyEnumMixins(cls, bases)
+  val memberType = mixins[0] as PyType
+  val firstEnum = mixins[1]
+  val found = __pyEnumFindNew(classdict, memberType, firstEnum)
+  val newFn = found[0]
+  val saveNew = found[1] as bool
+  classdict.set("_new_member_", newFn)
+  classdict.set("_use_args_", found[2])
+  for name in memberNames { classdict.set(name, pyCall1(__pyProtoMemberT!!, classdict.get(name, null))) }
+  classdict.set("_member_names_", pyNewList([]))
+  classdict.set("_member_map_", pyNewDict())
+  classdict.set("_value2member_map_", pyNewDict())
+  classdict.set("_hashable_values_", pyNewList([]))
+  classdict.set("_unhashable_values_", pyNewList([]))
+  classdict.set("_unhashable_values_map_", pyNewDict())
+  classdict.set("_member_type_", memberType)
+  classdict.set("_value_repr_", __pyEnumDataRepr(bases))
+  classdict.set("_boundary_", pyTruth(boundary) ? boundary : (firstEnum == null ? null : pyGetAttrOr(firstEnum, "_boundary_", null)))
+  classdict.set("_flag_mask_", 0)
+  classdict.set("_singles_mask_", 0)
+  classdict.set("_all_bits_", 0)
+  classdict.set("_inverted_", null)
+  val progress = "_${cls}__in_progress"
+  classdict.set(progress, true)
+  val enumClass = pyNewClass(metacls, cls, bases, classdict, kw, kwv)
+  pyDelAttr(enumClass, progress)
+  for (k, v) in enumClass.dict { classdict.set(k, v) }
+  if (__pyReprEnumT != null and bases.any { it === __pyReprEnumT }) {
+    if (memberType === pyObjectType) { throw pyTypeError("ReprEnum subclasses must be mixed with a data type (i.e. int, str, float, etc.)") }
+    if (!classdict.has("__format__")) {
+      pySetAttr(enumClass, "__format__", memberType.builtin ? __pyEnumDataFormat(memberType) : memberType.lookup("__format__"))
+      classdict.set("__format__", enumClass.lookup("__format__"))
+    }
+    if (!classdict.has("__str__")) {
+      var method = memberType.lookup("__str__")
+      if (method === pyObjectType.lookup("__str__")) { method = memberType.lookup("__repr__") }
+      pySetAttr(enumClass, "__str__", memberType.builtin ? __pyEnumDataStr(memberType) : method)
+      classdict.set("__str__", enumClass.lookup("__str__"))
+    }
+  }
+  for name in ["__repr__", "__str__", "__format__", "__reduce_ex__"] {
+    if (!classdict.has(name)) {
+      val foundMethod = enumClass.lookup(name)
+      if (foundMethod === memberType.lookup(name) or foundMethod === pyObjectType.lookup(name)) {
+        pySetAttr(enumClass, name, (firstEnum as PyType).lookup(name))
+      }
+    }
+  }
+  val isFlag = __eSub(enumClass, __pyFlagT)
+  if (isFlag) {
+    for name in ["__or__", "__and__", "__xor__", "__ror__", "__rand__", "__rxor__", "__invert__"] {
+      if (!classdict.has(name)) {
+        val m = __pyFlagT!!.lookup(name)
+        pySetAttr(enumClass, name, m)
+        classdict.set(name, m)
+      }
+    }
+  }
+  if (__pyEnumT != null) {
+    if (saveNew) { pySetAttr(enumClass, "__new_member__", newFn) }
+    pySetAttr(enumClass, "__new__", __pyEnumNewFn)
+  }
+  var orderNames : open List<any?>? = null
+  if (order != null) {
+    orderNames = order is string ? (order as string).replace(",", " ").split(" ").filter { it.isNotEmpty() }.map { it as any? }.toOpenList()
+                                 : pyIterable(order).toOpenList()
+  }
+  val mm = __eMap(enumClass)
+  if ((__pyFlagT == null and cls != "Flag") or (__pyFlagT != null and !isFlag)) {
+    for name in ["_boundary_", "_flag_mask_", "_singles_mask_", "_all_bits_", "_inverted_"] { pyDelAttr(enumClass, name) }
+  } else if (isFlag) {
+    val values = __pyEnumMembers(enumClass).map { __eV(it) }.toOpenList()
+    val sorted = values.toOpenList()
+    pySortList(sorted, null, false)
+    if (!pyEqB(pyNewList(values), pyNewList(sorted))) { pySetAttr(enumClass, "_iter_member_", pyGetAttr(enumClass, "_iter_member_by_def_")) }
+    if (orderNames != null and orderNames!!.isNotEmpty()) {
+      orderNames = orderNames!!.filter { !mm.has(it) or __eSingleBit(__eV(mm.get(it, null))) }.toOpenList()
+    }
+  }
+  if (orderNames != null and orderNames!!.isNotEmpty()) {
+    val names = __eC(enumClass, "_member_names_")
+    orderNames = orderNames!!.filter { !mm.has(it) or pyContains(names, it) }.toOpenList()
+    if (!pyEqB(pyNewList(orderNames!!), names)) {
+      throw pyTypeError("member order does not match _order_:\n  ${pyRepr(names)}\n  ${pyRepr(pyNewList(orderNames!!))}")
+    }
+  }
+  return enumClass
+}
+
+// A builtin data type's __str__ and __format__ (int's, str's...), as ReprEnum takes them: here
+// a builtin's methods are the runtime's, which work on the member's value.
+internal fun __pyEnumDataStr(t : PyType) : PyBuiltin => pyLibMethod(t.name, "__str__") { self, a -> pyStr(pyUnwrap(self)) }
+internal fun __pyEnumDataFormat(t : PyType) : PyBuiltin =>
+  pyLibMethod(t.name, "__format__") { self, a -> pyFormat(pyUnwrap(self), a.pos.isEmpty() ? "" : a.pos[0] as string) }
+
+// EnumType.__call__: a member by value, or a new enum class (the functional API).
+internal fun __pyEnumCall(cls : PyType, a : PyArgs) : any? {
+  a.only(["value", "names", "module", "qualname", "type", "start", "boundary"])
+  var value : any? = pyUnbound
+  var names : any? = __pyEnumNotGiven
+  var values : List<any?> = []
+  if (a.pos.size >= 1) { value = a.pos[0] }
+  if (a.pos.size >= 2) { names = a.pos[1] }
+  if (a.pos.size >= 3) { values = a.pos[2..] }
+  if (a.has("value")) {
+    if (a.pos.size >= 1) { throw pyTypeError("EnumType.__call__() got multiple values for argument 'value'") }
+    value = a.get("value", null)
+  }
+  if (a.has("names")) {
+    if (a.pos.size >= 2) { throw pyTypeError("EnumType.__call__() got multiple values for argument 'names'") }
+    names = a.get("names", null)
+  }
+  if (value === pyUnbound) { throw pyTypeError("EnumType.__call__() missing 1 required positional argument: 'value'") }
+  if (__eMap(cls).size > 0) {
+    if (names !== __pyEnumNotGiven) { value = PyTuple(([value, names] as List<any?>) + values) }
+    return pyCall2(pyGetAttr(cls, "__new__"), cls, value)
+  }
+  val type = a.get("type", null)
+  if (names === __pyEnumNotGiven and type == null) {
+    throw pyTypeError("${pyStr(cls)} has no members; specify `names=()` if you meant to create a new, empty, enum")
+  }
+  return __pyEnumCreate(cls, value as string, names === __pyEnumNotGiven ? null : names, a.get("module", null), a.get("qualname", null),
+                        type, a.get("start", 1), a.get("boundary", null))
+}
+
+// The module of the Snippy code that called: where the functional API's class belongs.
+internal fun __pyEnumCallerModule() : string {
+  for f in __snippyFrames() {
+    val open = f.lastIndexOf(" (")
+    if (!f.startsWith("at ") or open < 0 or !f.endsWith(")")) { continue }
+    val where = f[(open + 2)..<(f.size - 1)]
+    val colon = where.lastIndexOf(":")
+    if (colon < 0) { continue }
+    val file = where[..<colon]
+    if (file.endsWith(".ww")) { continue }
+    for k in pyModules.keyList() {
+      val m = pyModules.get(k, null)
+      if (m is PyModule) {
+        val path = (m as PyModule).file
+        if (path == file or path.endsWith("/" + file) or path.endsWith("\\" + file)) { return k as string }
+      }
+    }
+  }
+  return "__main__"
+}
+
+// EnumType._create_
+internal fun __pyEnumCreate(cls : PyType, className : string, names0 : any?, module0 : any?, qualname : any?, type : any?, start : any?,
+                            boundary : any?) : any? {
+  val metacls = pyTypeOf(cls)
+  val bases : List<any?> = type == null ? [cls] : [type, cls]
+  val firstEnum = __pyEnumMixins(className, bases)[1]
+  val classdict = pyCallV(pyGetAttr(metacls, "__prepare__"), [className, PyTuple(bases)], null)
+  var names = names0
+  if (names is string) { names = pyNewList((names as string).replace(",", " ").split(" ").filter { it.isNotEmpty() }.map { it as any? }.toOpenList()) }
+  if ((pyIsInstance(names, pyListType) or pyIsInstance(names, pyTupleType))) {
+    val original = pyIterable(names)
+    if (original.isNotEmpty() and original[0] is string) {
+      val made : open List<any?> = []
+      val lastValues : open List<any?> = []
+      val gnv = pyGetAttr(firstEnum, "_generate_next_value_")
+      for (count, name) in original.withIndex() {
+        val value = pyCallV(gnv, [name, start, count, pyNewList(lastValues.toOpenList())], null)
+        lastValues.add(value)
+        made.add(PyTuple([name, value]))
+      }
+      names = pyNewList(made)
+    }
+  }
+  if (names == null) { names = pyEmptyTuple }
+  for item in pyIterable(names) {
+    if (item is string) {
+      pySetItem(classdict, item, pyGetItem(names, item))
+    } else {
+      val nv = pyUnpack(item, 2)
+      pySetItem(classdict, nv[0], nv[1])
+    }
+  }
+  val module = module0 != null ? module0 : __pyEnumCallerModule()
+  pySetItem(classdict, "__module__", module)
+  if (qualname != null) { pySetItem(classdict, "__qualname__", qualname) }
+  return pyCallV(pyGetAttr(metacls, "__new__"), [metacls, className, PyTuple(bases), classdict, boundary], ["boundary"])
+}
+
+internal fun __pyEnumContains(cls : PyType, value : any?) : bool {
+  if (pyIsInstance(value, cls)) { return true }
+  if (__eSub(cls, __pyFlagT)) {
+    try {
+      val result = pyCall1(pyGetAttr(cls, "_missing_"), value)
+      return pyIsInstance(result, cls)
+    } catch (e : PyError) {
+      if (!e.exc.cls.isSubtype(pyValueErrorType)) { throw e }
+    }
+  }
+  return pyContains(__eC(cls, "_unhashable_values_"), value) or pyContains(__eC(cls, "_hashable_values_"), value)
+}
+
+internal fun __pyEnumTypeDir(cls : PyType) : any? {
+  val interesting = PySet(false)
+  for n in ["__class__", "__contains__", "__doc__", "__getitem__", "__iter__", "__len__", "__members__", "__module__", "__name__",
+            "__qualname__"] { interesting.add(n) }
+  for n in pyIterable(__eC(cls, "_member_names_")) { interesting.add(n) }
+  if (__eC(cls, "_new_member_") !== __pyObjectNew) { interesting.add("__new__") }
+  // cls.__init_subclass__ is not object.__init_subclass__: two bound methods, never the same.
+  interesting.add("__init_subclass__")
+  val memberType = __eC(cls, "_member_type_")
+  if (memberType !== pyObjectType) { for n in pyIterable(pyDir(memberType)) { interesting.add(n) } }
+  val out = pyNewList(pyIterable(interesting).toOpenList())
+  pySortList(out, null, false)
+  return out
+}
+
+// ---- Enum ----
+
+// Enum.__new__: the member of a value, by value, then by _missing_.
+internal fun __pyEnumNewOf(cls0 : any?, value : any?) : any? {
+  val cls = cls0 as PyType
+  if (pyTypeOf(value) === cls) { return value }
+  val v2m = pyAsDict(__eC(cls, "_value2member_map_"))!!
+  val mm = __eMap(cls)
+  try {
+    val i = v2m.find(value)
+    if (i >= 0) { return v2m.vals[i] }
+  } catch (e : PyError) {
+    if (!__eIsTypeError(e)) { throw e }
+    val um = pyAsDict(__eC(cls, "_unhashable_values_map_"))!!
+    for name in um.keyList() {
+      if (pyContains(um.get(name, null), value)) { return mm.get(name, null) }
+    }
+    for name in mm.keyList() {
+      if (pyEqB(value, pyGetAttr(mm.get(name, null), "_value_"))) { return mm.get(name, null) }
+    }
+  }
+  if (mm.size == 0) {
+    if (pyTruth(pyGetAttrOr(cls, "_${cls.name}__in_progress", false))) {
+      throw pyTypeError("do not use `super().__new__; call the appropriate __new__ directly")
+    }
+    throw pyTypeError("${pyRepr(cls)} has no members defined")
+  }
+  var exc : PyExc? = null
+  var result : any? = null
+  try {
+    result = pyCall1(pyGetAttr(cls, "_missing_"), value)
+  } catch (e : PyError) {
+    if (!e.exc.cls.isSubtype(pyExceptionType)) { throw e }
+    exc = e.exc
+  }
+  if (pyIsInstance(result, cls)) { return result }
+  if (__eSub(cls, __pyFlagT) and __eC(cls, "_boundary_") === __pyBoundaryEject and __eIsInt(result)) { return result }
+  val ve = pyValueError("${pyRepr(value)} is not a valid ${cls.qualname}")
+  if (result == null and exc == null) { throw ve }
+  if (exc == null) {
+    exc = pyTypeError("error in ${cls.name}._missing_: returned ${pyRepr(result)} instead of None or a valid member").exc
+  }
+  if (!exc!!.cls.isSubtype(pyValueErrorType)) { exc!!.context = ve.exc }
+  throw pyThrowable(exc!!)
+}
+
+internal fun __pyEnumGenerateNext(a : PyArgs) : any? {
+  val start = __eArg(a, 1, "start", null)
+  val lastValues = __eArg(a, 3, "last_values", null)
+  if (!pyTruth(lastValues)) { return start }
+  val sorted = pyIterable(lastValues).toOpenList()
+  try {
+    pySortList(sorted, null, false)
+  } catch (e : PyError) {
+    if (!__eIsTypeError(e)) { throw e }
+    throw pyRaiseFrom(pyTypeError("unable to sort non-numeric values").exc, null)
+  }
+  val last = sorted[sorted.size - 1]
+  try {
+    return pyAdd(last, 1)
+  } catch (e : PyError) {
+    if (!__eIsTypeError(e)) { throw e }
+    throw pyRaiseFrom(pyTypeError("unable to increment ${pyRepr(last)}").exc, null)
+  }
+}
+
+internal fun __pyEnumValueRepr(self : any?) : string {
+  val vr = pyGetAttrOr(pyTypeOf(self), "_value_repr_", null)
+  val v = __eV(self)
+  return vr == null ? pyRepr(v) : pyStr(pyCall1(vr, v))
+}
+
+internal fun __pyEnumDir(self : any?) : any? {
+  val cls = pyTypeOf(self)
+  val mm = __eMap(cls)
+  val interesting = PySet(false)
+  if (__eC(cls, "_member_type_") !== pyObjectType) { for n in pyIterable(__pyDirPlain(self)) { interesting.add(n) } }
+  if (self is PyObject and (self as PyObject).dict != null) {
+    for n in (self as PyObject).dict!!.keyList() {
+      if (n is string and !(n as string).startsWith("_") and !mm.has(n)) { interesting.add(n) }
+    }
+  }
+  for c in cls.mro {
+    for (name, obj) in c.dict {
+      if (name.startsWith("_")) { continue }
+      if (__eIs(obj, __pyEnumPropertyT)) {
+        if (__eAttr(obj, "fget", null) != null or !mm.has(name)) { interesting.add(name) } else { interesting.discard(name) }
+      } else if (!mm.has(name)) {
+        interesting.add(name)
+      }
+    }
+  }
+  for n in ["__class__", "__doc__", "__eq__", "__hash__", "__module__"] { interesting.add(n) }
+  val out = pyNewList(pyIterable(interesting).toOpenList())
+  pySortList(out, null, false)
+  return out
+}
+
+internal fun __pyEnumAddValueAlias(self : any?, value : any?) {
+  val cls = pyTypeOf(self)
+  val v2m = pyAsDict(__eC(cls, "_value2member_map_"))!!
+  try {
+    if (v2m.has(value)) {
+      if (v2m.get(value, null) !== self) { throw pyValueError("${pyRepr(value)} is already bound: ${pyRepr(v2m.get(value, null))}") }
+      return
+    }
+  } catch (e : PyError) {
+    if (!__eIsTypeError(e)) { throw e }
+    val mm = __eMap(cls)
+    for k in mm.keyList() {
+      val m = mm.get(k, null)
+      if (pyEqB(pyGetAttr(m, "_value_"), value)) {
+        if (m !== self) { throw pyValueError("${pyRepr(value)} is already bound: ${pyRepr(pyGetItem(v2m, value))}") }
+        return
+      }
+    }
+  }
+  try {
+    if (!v2m.has(value)) { v2m.set(value, self) }
+    pyCallM1(__eC(cls, "_hashable_values_"), "append", value)
+  } catch (e : PyError) {
+    if (!__eIsTypeError(e)) { throw e }
+    pyCallM1(__eC(cls, "_unhashable_values_"), "append", value)
+    val um = pyAsDict(__eC(cls, "_unhashable_values_map_"))!!
+    val name = pyGetAttr(self, "name")
+    if (!um.has(name)) { um.set(name, pyNewList([])) }
+    pyCallM1(um.get(name, null), "append", value)
+  }
+}
+
+internal fun __pyEnumMembersOfEnum() : Map<string, any?> {
+  val nameProp = pyCall1(__pyEnumPropertyT!!, PyBuiltin("name", { args, kw -> __eN(args[0]) }))
+  val valueProp = pyCall1(__pyEnumPropertyT!!, PyBuiltin("value", { args, kw -> __eV(args[0]) }))
+  return {
+    "__new__": __pyEnumNewFn,
+    "_add_alias_": pyLibMethod("Enum", "_add_alias_") { self, a -> __pyEnumAddMember(pyTypeOf(self), a.pos[0] as string, self); null },
+    "_add_value_alias_": pyLibMethod("Enum", "_add_value_alias_") { self, a -> __pyEnumAddValueAlias(self, a.pos[0]); null },
+    "_generate_next_value_": PyStaticMethod(__pyB("_generate_next_value_") { a -> __pyEnumGenerateNext(a) }),
+    "_missing_": pyLibClassMethod("Enum", "_missing_") { cls, a -> null },
+    "__repr__": pyLibMethod("Enum", "__repr__") { self, a -> "<${pyTypeOf(self).name}.${pyStr(__eN(self))}: ${__pyEnumValueRepr(self)}>" },
+    "__str__": pyLibMethod("Enum", "__str__") { self, a -> "${pyTypeOf(self).name}.${pyStr(__eN(self))}" },
+    "__dir__": pyLibMethod("Enum", "__dir__") { self, a -> __pyEnumDir(self) },
+    "__format__": pyLibMethod("Enum", "__format__") { self, a -> pyFormat(pyStr(self), a.pos[0] as string) },
+    "__hash__": pyLibMethod("Enum", "__hash__") { self, a -> pyHash(__eN(self)) },
+    "__reduce_ex__": pyLibMethod("Enum", "__reduce_ex__") { self, a -> PyTuple([pyTypeOf(self), PyTuple([__eV(self)])]) },
+    "__deepcopy__": pyLibMethod("Enum", "__deepcopy__") { self, a -> self },
+    "__copy__": pyLibMethod("Enum", "__copy__") { self, a -> self },
+    "name": nameProp,
+    "value": valueProp
+  }
+}
+
+// ---- Flag ----
+
+internal fun __pyFlagGenerateNext(a : PyArgs) : any? {
+  val start = __eArg(a, 1, "start", null)
+  val count = __eArg(a, 2, "count", null)
+  val lastValues = __eArg(a, 3, "last_values", null)
+  if (!pyTruth(count)) { return start != null ? start : 1 }
+  var last : any? = null
+  for v in pyIterable(lastValues) { if (last == null or pyGtB(v, last)) { last = v } }
+  var high : any? = null
+  try {
+    high = pySub(__eBitLength(last), 1)
+  } catch (e : PyError) {
+    if (!e.exc.cls.isSubtype(pyExceptionType)) { throw e }
+    throw pyRaiseFrom(pyTypeError("invalid flag value ${pyRepr(last)}").exc, null)
+  }
+  return pyPow(2, pyAdd(high, 1))
+}
+
+internal fun __pyFlagIterByValue(cls : any?, value : any?) : open List<any?> {
+  val v2m = pyAsDict(__eC(cls, "_value2member_map_"))!!
+  return __eBitsLsb(pyAnd(value, __eC(cls, "_flag_mask_"))).map { v2m.get(it, null) }.toOpenList()
+}
+
+internal fun __pyFlagIterByDef(cls : any?, value : any?) : open List<any?> {
+  val ms = __pyFlagIterByValue(cls, value)
+  pySortList(ms, PyBuiltin("_sort_order_", { args, kw -> pyGetAttr(args[0], "_sort_order_") }), false)
+  return ms
+}
+
+internal fun __pyFlagMissing(cls0 : any?, value0 : any?) : any? {
+  val cls = cls0 as PyType
+  var value = value0
+  if (!__eIsInt(value)) { throw pyValueError("${pyRepr(value)} is not a valid ${cls.qualname}") }
+  val flagMask = __eC(cls, "_flag_mask_")
+  val singlesMask = __eC(cls, "_singles_mask_")
+  val allBits = __eC(cls, "_all_bits_")
+  val boundary = __eC(cls, "_boundary_")
+  var negValue : any? = null
+  if (!(pyLeB(pyInvert(allBits), value) and pyLeB(value, allBits)) or pyTruth(pyAnd(value, pyXor(allBits, flagMask)))) {
+    if (boundary === __pyBoundaryStrict) {
+      val a = __eBitLength(value)
+      val b = __eBitLength(flagMask)
+      val maxBits = pyGtB(b, a) ? b : a
+      throw pyValueError("${pyRepr(cls)} invalid value ${pyRepr(value)}\n    given ${__eBin(value, maxBits)}\n  allowed ${__eBin(flagMask, maxBits)}")
+    } else if (boundary === __pyBoundaryConform) {
+      value = pyAnd(value, flagMask)
+    } else if (boundary === __pyBoundaryEject) {
+      return value
+    } else if (boundary === __pyBoundaryKeep) {
+      if (pyLtB(value, 0)) {
+        val a = pyAdd(allBits, 1)
+        val b = pyPow(2, __eBitLength(value))
+        value = pyAdd(pyGtB(b, a) ? b : a, value)
+      }
+    } else {
+      throw pyValueError("${pyRepr(cls)} unknown flag boundary ${pyRepr(boundary)}")
+    }
+  }
+  if (pyLtB(value, 0)) {
+    negValue = value
+    value = pyAdd(pyAdd(allBits, 1), value)
+  }
+  var unknown = pyAnd(value, pyInvert(flagMask))
+  val aliases = pyAnd(value, pyInvert(singlesMask))
+  val memberValue = pyAnd(value, singlesMask)
+  if (pyTruth(unknown) and boundary !== __pyBoundaryKeep) {
+    throw pyValueError("${cls.name}(${pyRepr(value)}) -->  unknown values ${pyRepr(unknown)} [${__eBin(unknown, null)}]")
+  }
+  val memberType = __eC(cls, "_member_type_")
+  var pseudo : any? = memberType === pyObjectType ? pyCallV(__pyObjectNew, [cls], null)
+                                                  : pyCallV(pyGetAttr(memberType, "__new__"), [cls, value], null)
+  if (!pyTruth(pyHasAttr(pseudo, "_value_"))) { pySetAttr(pseudo, "_value_", value) }
+  if (pyTruth(memberValue) or pyTruth(aliases)) {
+    val members : open List<any?> = []
+    var combined : any? = 0
+    for m in pyIterable(pyCall1(pyGetAttr(cls, "_iter_member_"), memberValue)) {
+      members.add(m)
+      combined = pyOr(combined, __eV(m))
+    }
+    if (pyTruth(aliases)) {
+      value = pyOr(memberValue, aliases)
+      val mm = __eMap(cls)
+      for n in mm.keyList() {
+        val pm = mm.get(n, null)
+        val pv = __eV(pm)
+        if (!pyContains(members, pm) and pyTruth(pv) and pyEqB(pyAnd(pv, value), pv)) {
+          members.add(pm)
+          combined = pyOr(combined, pv)
+        }
+      }
+    }
+    unknown = pyXor(value, combined)
+    var name : any? = members.map { pyStr(__eN(it)) }.join("|")
+    if (!pyTruth(combined)) {
+      name = null
+    } else if (pyTruth(unknown) and boundary === __pyBoundaryStrict) {
+      throw pyValueError("${pyRepr(cls)}: no members with value ${pyRepr(unknown)}")
+    } else if (pyTruth(unknown)) {
+      name = (name as string) + "|" + pyStr(pyCall1(pyGetAttr(cls, "_numeric_repr_"), unknown))
+    }
+    pySetAttr(pseudo, "_name_", name)
+  } else {
+    pySetAttr(pseudo, "_name_", null)
+  }
+  val v2m = pyAsDict(__eC(cls, "_value2member_map_"))!!
+  if (v2m.has(value)) { pseudo = v2m.get(value, null) } else { v2m.set(value, pseudo) }
+  if (negValue != null) { v2m.set(negValue, pseudo) }
+  return pseudo
+}
+
+internal fun __pyFlagGetValue(self : any?, flag : any?) : any? {
+  val cls = pyTypeOf(self)
+  if (pyIsInstance(flag, cls)) { return __eV(flag) }
+  val mt = __eC(self, "_member_type_")
+  if (mt !== pyObjectType and pyIsInstance(flag, mt)) { return flag }
+  return pyNotImplemented
+}
+
+internal fun __pyFlagOp(self : any?, other : any?, op : string) : any? {
+  val otherValue = __pyFlagGetValue(self, other)
+  if (otherValue === pyNotImplemented) { return pyNotImplemented }
+  for flag in [self, other] {
+    if (__pyFlagGetValue(self, flag) == null) { throw pyTypeError("'${pyFormat(flag, "")}' cannot be combined with other flags with $op") }
+  }
+  val value = __eV(self)
+  val combined = op == "|" ? pyOr(value, otherValue) : op == "&" ? pyAnd(value, otherValue) : pyXor(value, otherValue)
+  return pyCall1(pyTypeOf(self), combined)
+}
+
+internal fun __pyFlagInvert(self : any?) : any? {
+  if (__pyFlagGetValue(self, self) == null) { throw pyTypeError("'${pyFormat(self, "")}' cannot be inverted") }
+  var inverted = pyGetAttr(self, "_inverted_")
+  if (inverted == null) {
+    val b = __eC(self, "_boundary_")
+    val v = __eV(self)
+    inverted = (b === __pyBoundaryEject or b === __pyBoundaryKeep) ? pyCall1(pyTypeOf(self), pyInvert(v))
+                                                                    : pyCall1(pyTypeOf(self), pyAnd(__eC(self, "_singles_mask_"), pyInvert(v)))
+    pySetAttr(self, "_inverted_", inverted)
+  }
+  return inverted
+}
+
+internal fun __pyFlagMembers() : Map<string, any?> {
+  val iterByValue = pyLibClassMethod("Flag", "_iter_member_by_value_") { cls, a -> PyListIter(__pyFlagIterByValue(cls, a.pos[0])) }
+  val orF = pyLibMethod("Flag", "__or__") { self, a -> __pyFlagOp(self, a.pos[0], "|") }
+  val andF = pyLibMethod("Flag", "__and__") { self, a -> __pyFlagOp(self, a.pos[0], "&") }
+  val xorF = pyLibMethod("Flag", "__xor__") { self, a -> __pyFlagOp(self, a.pos[0], "^") }
+  return {
+    "_numeric_repr_": pyBuiltin("repr"),
+    "_generate_next_value_": PyStaticMethod(__pyB("_generate_next_value_") { a -> __pyFlagGenerateNext(a) }),
+    "_iter_member_by_value_": iterByValue,
+    "_iter_member_": iterByValue,
+    "_iter_member_by_def_": pyLibClassMethod("Flag", "_iter_member_by_def_") { cls, a -> PyListIter(__pyFlagIterByDef(cls, a.pos[0])) },
+    "_missing_": pyLibClassMethod("Flag", "_missing_") { cls, a -> __pyFlagMissing(cls, a.pos[0]) },
+    "__contains__": pyLibMethod("Flag", "__contains__") { self, a ->
+      val other = a.pos[0]
+      if (!pyIsInstance(other, pyTypeOf(self))) {
+        throw pyTypeError("unsupported operand type(s) for 'in': ${pyRepr(pyTypeOf(other).qualname)} and ${pyRepr(pyTypeOf(self).qualname)}")
+      }
+      val ov = __eV(other)
+      pyEqB(pyAnd(ov, __eV(self)), ov)
+    },
+    "__iter__": pyLibMethod("Flag", "__iter__") { self, a -> pyIter(pyCall1(pyGetAttr(self, "_iter_member_"), __eV(self))) },
+    "__len__": pyLibMethod("Flag", "__len__") { self, a -> pyCallM0(__eV(self), "bit_count") },
+    "__repr__": pyLibMethod("Flag", "__repr__") { self, a ->
+      val name = __eN(self)
+      name == null ? "<${pyTypeOf(self).name}: ${__pyEnumValueRepr(self)}>" : "<${pyTypeOf(self).name}.${pyStr(name)}: ${__pyEnumValueRepr(self)}>"
+    },
+    "__str__": pyLibMethod("Flag", "__str__") { self, a ->
+      val name = __eN(self)
+      name == null ? "${pyTypeOf(self).name}(${pyRepr(__eV(self))})" : "${pyTypeOf(self).name}.${pyStr(name)}"
+    },
+    "__bool__": pyLibMethod("Flag", "__bool__") { self, a -> pyTruth(__eV(self)) },
+    "_get_value": pyLibMethod("Flag", "_get_value") { self, a -> __pyFlagGetValue(self, a.pos[0]) },
+    "__or__": orF,
+    "__and__": andF,
+    "__xor__": xorF,
+    "__invert__": pyLibMethod("Flag", "__invert__") { self, a -> __pyFlagInvert(self) },
+    "__rand__": andF,
+    "__ror__": orF,
+    "__rxor__": xorF
+  }
+}
+
+// ---- unique, verify, global_enum ----
+
+internal fun __pyEnumUnique(enumeration : any?) : any? {
+  val dup = __pyEnumAliases(enumeration)
+  if (dup.isNotEmpty()) { throw pyValueError("duplicate values found in ${pyRepr(enumeration)}: ${dup.join(", ")}") }
+  return enumeration
+}
+
+internal fun __pyEnumAliases(enumeration : any?) : List<string> {
+  val out : open List<string> = []
+  val mm = pyGetAttr(enumeration, "__members__")
+  for pair in pyIterable(pyCallM0(mm, "items")) {
+    val nm = pyUnpack(pair, 2)
+    val mname = pyGetAttr(nm[1], "name")
+    if (!pyEqB(nm[0], mname)) { out.add("${pyStr(nm[0])} -> ${pyStr(mname)}") }
+  }
+  return out
+}
+
+internal fun __pyEnumVerify(self : any?, enumeration : any?) : any? {
+  val checks = pyIterable(pyGetAttr(self, "checks"))
+  val clsName = pyGetAttr(enumeration, "__name__") as string
+  var enumType = ""
+  if (__eSub(enumeration, __pyFlagT)) { enumType = "flag" } else if (__eSub(enumeration, __pyEnumT)) { enumType = "enum" } else {
+    throw pyTypeError("the 'verify' decorator only works with Enum and Flag")
+  }
+  for check in checks {
+    if (check === __pyCheckUnique) {
+      val dup = __pyEnumAliases(enumeration)
+      if (dup.isNotEmpty()) { throw pyValueError("aliases found in ${pyRepr(enumeration)}: ${dup.join(", ")}") }
+    } else if (check === __pyCheckContinuous) {
+      val values = PySet(false)
+      for e in pyIterable(enumeration) { values.add(pyGetAttr(e, "value")) }
+      if (values.size < 2) { continue }
+      val all = pyIterable(values)
+      var low = all[0]
+      var high = all[0]
+      for v in all {
+        if (pyLtB(v, low)) { low = v }
+        if (pyGtB(v, high)) { high = v }
+      }
+      val missing : open List<any?> = []
+      if (enumType == "flag") {
+        var i = pyAdd(pySub(__eBitLength(low), 1), 1)
+        val end = pySub(__eBitLength(high), 1)
+        while (pyLtB(i, end)) {
+          val p = pyPow(2, i)
+          if (!values.contains(p)) { missing.add(p) }
+          i = pyAdd(i, 1)
+        }
+      } else {
+        var i = pyAdd(low, 1)
+        while (pyLtB(i, high)) {
+          if (!values.contains(i)) { missing.add(i) }
+          i = pyAdd(i, 1)
+        }
+      }
+      if (missing.isNotEmpty()) {
+        val text = "invalid $enumType ${pyRepr(clsName)}: missing values ${missing.map { pyStr(it) }.join(", ")}"
+        throw pyValueError(text.size > 256 ? text[..<256] : text)
+      }
+    } else if (check === __pyCheckNamedFlags) {
+      val memberNames = __eC(enumeration, "_member_names_")
+      val memberValues = pyIterable(enumeration).map { pyGetAttr(it, "value") }.toOpenList()
+      val missingNames : open List<string> = []
+      var missingValue : any? = 0
+      val mm = __eMap(enumeration)
+      for name in mm.keyList() {
+        if (pyContains(memberNames, name)) { continue }
+        val alias = mm.get(name, null)
+        val av = pyGetAttr(alias, "value")
+        if (pyLtB(av, 0)) { continue }
+        val missed = __eBitsLsb(av).filter { !pyContains(memberValues, it) }
+        if (missed.isNotEmpty()) {
+          missingNames.add(pyStr(name))
+          for v in missed { missingValue = pyOr(missingValue, v) }
+        }
+      }
+      if (missingNames.isNotEmpty()) {
+        val alias = missingNames.size == 1 ? "alias ${missingNames[0]} is missing" :
+                    "aliases ${missingNames[..<(missingNames.size - 1)].join(", ")} and ${missingNames[missingNames.size - 1]} are missing"
+        val hex = pyFormat(missingValue, "x")
+        val value = __eSingleBit(missingValue) ? "value 0x$hex" : "combined values of 0x$hex"
+        throw pyValueError("invalid Flag ${pyRepr(clsName)}: $alias $value [use enum.show_flag_values(value) for details]")
+      }
+    }
+  }
+  return enumeration
+}
+
+internal fun __pyEnumModuleName(self : any?) : string {
+  val m = pyStr(pyGetAttr(pyTypeOf(self), "__module__"))
+  val parts = m.split(".")
+  return parts[parts.size - 1]
+}
+
+internal val __pyGlobalEnumRepr : PyBuiltin = PyBuiltin("global_enum_repr", { args, kw -> "${__pyEnumModuleName(args[0])}.${pyStr(__eN(args[0]))}" })
+
+internal val __pyGlobalFlagRepr : PyBuiltin = PyBuiltin("global_flag_repr", { args, kw -> __pyGlobalFlagReprOf(args[0]) })
+
+internal fun __pyGlobalFlagReprOf(self : any?) : string {
+  val module = __pyEnumModuleName(self)
+  val clsName = pyTypeOf(self).name
+  val name = __eN(self)
+  if (name == null) { return "$module.$clsName(${pyRepr(__eV(self))})" }
+  if (__eSingleBit(__eV(self))) { return "$module.${pyStr(name)}" }
+  if (__eC(self, "_boundary_") !== __pyBoundaryKeep) {
+    return (pyStr(pyGetAttr(self, "name"))).split("|").map { "$module.$it" }.join("|")
+  }
+  return pyStr(name).split("|").map { it.isNotEmpty() and it[0].isDigit() ? it : "$module.$it" }.join("|")
+}
+
+internal val __pyGlobalStr : PyBuiltin = PyBuiltin("global_str", { args, kw ->
+  val self = args[0]
+  val name = __eN(self)
+  name == null ? "${pyTypeOf(self).name}(${pyRepr(__eV(self))})" : pyStr(name)
+})
+
+// global_enum: members' reprs as the module's names, and the members in the module.
+fun pyGlobalEnum(cls : any?, updateStr : bool) : any? {
+  __pyEnumInit()
+  if (__eSub(cls, __pyFlagT)) { pySetAttr(cls, "__repr__", __pyGlobalFlagRepr) } else { pySetAttr(cls, "__repr__", __pyGlobalEnumRepr) }
+  if (!__eSub(cls, __pyReprEnumT) or updateStr) { pySetAttr(cls, "__str__", __pyGlobalStr) }
+  val module = pyModules.get(pyGetAttr(cls, "__module__"), null)
+  if (module is PyModule) {
+    val mm = __eMap(cls)
+    for k in mm.keyList() { (module as PyModule).set(k as string, mm.get(k, null)) }
+  }
+  return cls
+}
+
+// ---- Making the module's classes ----
+
+// A class made as a class statement makes it: __prepare__, its body's names, EnumType.__new__.
+internal fun __pyEnumClass(name : string, bases : List<any?>, members : Map<string, any?>, boundary : any?) : PyType {
+  val ed = __pyEnumPrepare(__pyEnumMetaT!!, name, bases)
+  pySetItem(ed, "__module__", "enum")
+  pySetItem(ed, "__qualname__", name)
+  for (k, v) in members { pySetItem(ed, k, v) }
+  return __pyEnumTypeNew(__pyEnumMetaT!!, name, bases, ed, boundary, false, [], []) as PyType
+}
+
+internal fun __pyEnumInit() {
+  if (__pyEnumMade) { return }
+  __pyEnumMade = true
+  __pyAutoNull = pyCallV(pyLibClass("_auto_null", "enum", [pyObjectType], {
+    "__repr__": pyLibMethod("_auto_null", "__repr__") { self, a -> "_auto_null" }
+  }), [], null)
+  __pyEnumNotGiven = pyCallV(pyLibClass("_not_given", "enum", [pyObjectType], {
+    "__repr__": pyLibMethod("_not_given", "__repr__") { self, a -> "<not given>" }
+  }), [], null)
+  __pyNonmemberT = __pyEnumHolder("nonmember")
+  __pyMemberT = __pyEnumHolder("member")
+  __pyAutoT = __pyAutoClass()
+  __pyProtoMemberT = __pyProtoMemberClass()
+  __pyEnumPropertyT = __pyEnumPropertyClass()
+  __pyEnumDictT = __pyEnumDictClass()
+  __pyEnumMetaT = __pyEnumMetaClass()
+  __pyEnumNewFn = PyBuiltin("__new__", { args, kw ->
+    if (args.size != 2 or (kw != null and kw!!.isNotEmpty())) { throw pyTypeError("Enum.__new__() takes 2 positional arguments but ${args.size} were given") }
+    __pyEnumNewOf(args[0], args[1])
+  })
+  val enumT = __pyEnumClass("Enum", [], __pyEnumMembersOfEnum(), null)
+  __pyEnumT = enumT
+  val reprEnumT = __pyEnumClass("ReprEnum", [enumT], {:}, null)
+  __pyReprEnumT = reprEnumT
+  __pyIntEnumT = __pyEnumClass("IntEnum", [pyIntType, reprEnumT], {:}, null)
+  __pyStrEnumT = __pyEnumClass("StrEnum", [pyStrType, reprEnumT], {
+    "__new__": PyBuiltin("__new__", { args, kw -> __pyStrEnumNew(args) }),
+    "_generate_next_value_": PyStaticMethod(__pyB("_generate_next_value_") { a -> pyCallM0(__eArg(a, 0, "name", null), "lower") })
+  }, null)
+  val boundaries = __pyEnumClass("FlagBoundary", [__pyStrEnumT], {
+    "STRICT": pyCallV(__pyAutoT!!, [], null),
+    "CONFORM": pyCallV(__pyAutoT!!, [], null),
+    "EJECT": pyCallV(__pyAutoT!!, [], null),
+    "KEEP": pyCallV(__pyAutoT!!, [], null)
+  }, null)
+  __pyFlagBoundaryT = boundaries
+  val bm = __pyEnumMembers(boundaries)
+  __pyBoundaryStrict = bm[0]
+  __pyBoundaryConform = bm[1]
+  __pyBoundaryEject = bm[2]
+  __pyBoundaryKeep = bm[3]
+  __pyFlagT = __pyEnumClass("Flag", [enumT], __pyFlagMembers(), __pyBoundaryStrict)
+  __pyIntFlagT = __pyEnumClass("IntFlag", [pyIntType, reprEnumT, __pyFlagT], {:}, __pyBoundaryKeep)
+  val checks = __pyEnumClass("EnumCheck", [__pyStrEnumT], {
+    "CONTINUOUS": "no skipped integer values",
+    "NAMED_FLAGS": "multi-flag aliases may not contain unnamed flags",
+    "UNIQUE": "one name per value"
+  }, null)
+  __pyEnumCheckT = checks
+  val cm = __pyEnumMembers(checks)
+  __pyCheckContinuous = cm[0]
+  __pyCheckNamedFlags = cm[1]
+  __pyCheckUnique = cm[2]
+  __pyVerifyT = pyLibClass("verify", "enum", [pyObjectType], {
+    "__init__": pyLibMethod("verify", "__init__") { self, a -> pySetAttr(self, "checks", PyTuple(a.pos)); null },
+    "__call__": pyLibMethod("verify", "__call__") { self, a -> __pyEnumVerify(self, a.pos[0]) }
+  })
+}
+
+// StrEnum.__new__
+internal fun __pyStrEnumNew(args : List<any?>) : any? {
+  val cls = args[0]
+  val values = args[1..]
+  if (values.size > 3) { throw pyTypeError("too many arguments for str(): ${pyRepr(PyTuple(values))}") }
+  if (values.size == 1 and !pyIsInstance(values[0], pyStrType)) { throw pyTypeError("${pyRepr(values[0])} is not a string") }
+  if (values.size >= 2 and !pyIsInstance(values[1], pyStrType)) { throw pyTypeError("encoding must be a string, not ${pyRepr(values[1])}") }
+  if (values.size == 3 and !pyIsInstance(values[2], pyStrType)) { throw pyTypeError("errors must be a string, not ${pyRepr(values[2])}") }
+  val value = pyCallV(pyStrType, values, null)
+  val member = pyCallV(__pyObjectNew, [cls, value], null)
+  pySetAttr(member, "_value_", value)
+  return member
+}
+
+// ---- The module ----
+
+fun pyEnumModule() : PyModule {
+  __pyEnumInit()
+  val m : open Map<string, any?> = {:}
+  m["EnumType"] = __pyEnumMetaT
+  m["EnumMeta"] = __pyEnumMetaT
+  m["EnumDict"] = __pyEnumDictT
+  m["_EnumDict"] = __pyEnumDictT
+  m["Enum"] = __pyEnumT
+  m["ReprEnum"] = __pyReprEnumT
+  m["IntEnum"] = __pyIntEnumT
+  m["StrEnum"] = __pyStrEnumT
+  m["Flag"] = __pyFlagT
+  m["IntFlag"] = __pyIntFlagT
+  m["FlagBoundary"] = __pyFlagBoundaryT
+  m["STRICT"] = __pyBoundaryStrict
+  m["CONFORM"] = __pyBoundaryConform
+  m["EJECT"] = __pyBoundaryEject
+  m["KEEP"] = __pyBoundaryKeep
+  m["EnumCheck"] = __pyEnumCheckT
+  m["CONTINUOUS"] = __pyCheckContinuous
+  m["NAMED_FLAGS"] = __pyCheckNamedFlags
+  m["UNIQUE"] = __pyCheckUnique
+  m["auto"] = __pyAutoT
+  m["member"] = __pyMemberT
+  m["nonmember"] = __pyNonmemberT
+  m["property"] = __pyEnumPropertyT
+  m["verify"] = __pyVerifyT
+  m["_proto_member"] = __pyProtoMemberT
+  m["_auto_null"] = __pyAutoNull
+  m["unique"] = __pyB("unique") { a -> __pyEnumUnique(a.pos[0]) }
+  m["global_enum"] = __pyB("global_enum") { a -> pyGlobalEnum(a.pos[0], pyTruth(__eArg(a, 1, "update_str", false))) }
+  m["global_enum_repr"] = __pyGlobalEnumRepr
+  m["global_flag_repr"] = __pyGlobalFlagRepr
+  m["global_str"] = __pyGlobalStr
+  m["show_flag_values"] = __pyB("show_flag_values") { a -> pyNewList(__eBitsLsb(a.pos[0]).toOpenList()) }
+  m["bin"] = __pyB("bin") { a -> __eBin(a.pos[0], __eArg(a, 1, "max_bits", null)) }
+  m["pickle_by_global_name"] = __pyB("pickle_by_global_name") { a -> pyGetAttr(a.pos[0], "name") }
+  m["pickle_by_enum_name"] = __pyB("pickle_by_enum_name") { a -> PyTuple([pyBuiltin("getattr"), PyTuple([pyTypeOf(a.pos[0]), __eN(a.pos[0])])]) }
+  m["__all__"] = pyNewList(["EnumType", "EnumMeta", "EnumDict", "Enum", "IntEnum", "StrEnum", "Flag", "IntFlag", "ReprEnum", "auto",
+    "unique", "property", "verify", "member", "nonmember", "FlagBoundary", "STRICT", "CONFORM", "EJECT", "KEEP", "global_flag_repr",
+    "global_enum_repr", "global_str", "global_enum", "EnumCheck", "CONTINUOUS", "NAMED_FLAGS", "UNIQUE", "pickle_by_global_name",
+    "pickle_by_enum_name"].map { it as any? }.toOpenList())
+  return pyNativeModule("enum", m)
+}

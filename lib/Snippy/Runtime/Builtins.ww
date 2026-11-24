@@ -519,6 +519,13 @@ fun pyReversed(x : any?) : any? {
       throw pyTypeError("'${o.cls.name}' object is not reversible")
     }
     is Bytes, is PyByteArray -> PyReversedListIter(pyIterable(x))
+    is PyType -> {
+      // A class whose metaclass has __reversed__ (enum's EnumType).
+      val meta = pyTypeOf(x)
+      val m = meta.builtin ? pyUnbound : meta.lookup("__reversed__")
+      if (m === pyUnbound or m == null) { throw pyTypeError("'${meta.name}' object is not reversible") }
+      pyCall1(m, x)
+    }
     is PyNative -> {
       // The runtime's own objects (part 5.3): their __reversed__, or __len__ and __getitem__.
       val r = pyNativeSpecial(x as PyNative, "__reversed__", [])
@@ -830,6 +837,21 @@ fun pyInput(prompt : any?) : any? {
 
 // dir(x): the names of its attributes, sorted.
 fun pyDir(x : any?) : any? {
+  // A class's own __dir__ (enum's), as dir() asks type(x).__dir__.
+  val t = pyTypeOf(x)
+  if (!t.builtin) {
+    val d = t.lookup("__dir__")
+    if (d !== pyUnbound and d != null and !(d is PyMethodDescriptor)) {
+      val names = pyIterable(pyCall1(d, x)).toOpenList()
+      pySortList(names, null, false)
+      return pyNewList(names)
+    }
+  }
+  return __pyDirPlain(x)
+}
+
+// object.__dir__: the names of an object, its class and the classes above it.
+fun __pyDirPlain(x : any?) : any? {
   val names : open List<any?> = []
   val seen : open Set<string> = Set<string>()
   fun add(n : any?) {
@@ -1029,6 +1051,7 @@ internal fun __pyComplexFromText(s0 : string) : any? {
 
 // bytes(x): from a count of zeros, from ints, from text with an encoding, from bytes.
 fun pyBytesOf(x : any?, encoding : any?) : any? {
+  if (x is PyObject and ((x as PyObject).cls.layout == 11 or (x as PyObject).cls.layout == 12) and encoding == null) { return pyBytesOf((x as PyObject).value, null) }
   if (x is string) {
     if (encoding == null) { throw pyTypeError("string argument without an encoding") }
     return pyEncode(x as string, encoding as string, "strict")

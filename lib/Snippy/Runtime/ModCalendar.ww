@@ -9,51 +9,16 @@ import Snippy.Text.*
 
 // ---- Day and Month: an IntEnum each ----
 
-// A class of named ints, as enum.IntEnum makes them, made by EnumType below: its members by
-// name and in order.
-internal class PyCalEnum(val names : List<string>, val members : List<any?>)
-internal val __pyCalEnums : open Map<string, PyCalEnum> = {:}
-internal fun __pyCalEnumOf(cls : any?) : PyCalEnum => __pyCalEnums[(cls as PyType).name]!!
-
-// EnumType: iterating over the class gives its members, cls(value) the member of that value,
-// cls[name] the member of that name, as enum's metaclass does.
-internal lazy val __pyCalEnumType : PyType = pyLibClass("EnumType", "enum", [pyTypeType], {
-  "__iter__": pyLibMethod("EnumType", "__iter__") { cls, a -> PyListIter(__pyCalEnumOf(cls).members) },
-  "__reversed__": pyLibMethod("EnumType", "__reversed__") { cls, a -> PyListIter(__pyCalEnumOf(cls).members.reversed()) },
-  "__len__": pyLibMethod("EnumType", "__len__") { cls, a -> __pyCalEnumOf(cls).members.size },
-  "__contains__": pyLibMethod("EnumType", "__contains__") { cls, a -> __pyCalEnumOf(cls).members.any { pyEqB(it, a.pos[0]) } },
-  "__getitem__": pyLibMethod("EnumType", "__getitem__") { cls, a ->
-    val e = __pyCalEnumOf(cls)
-    val i = a.pos[0] is string ? e.names.indexOf(a.pos[0] as string) : -1
-    if (i < 0) { throw pyKeyError(a.pos[0]) }
-    e.members[i]
-  },
-  "__call__": pyLibMethod("EnumType", "__call__") { cls, a ->
-    val e = __pyCalEnumOf(cls)
-    val found = e.members.firstOrNull { pyEqB(it, a.pos[0]) }
-    if (found == null) { throw pyValueError("${pyRepr(a.pos[0])} is not a valid ${(cls as PyType).name}") }
-    found
-  },
-  "__repr__": pyLibMethod("EnumType", "__repr__") { cls, a -> "<enum '${(cls as PyType).name}'>" }
-})
-
-// A class of named ints from `first` on: calendar.NAME as its members' repr, name and value
-// read as enum's are.
+// Made as calendar.py makes them: `@global_enum class Month(IntEnum)` with the module calendar,
+// so that a member's repr is calendar.MONDAY and its str its int's (ModEnum.ww).
 internal fun __pyCalMakeEnum(name : string, first : int, names : List<string>) : PyType {
-  val ns = PyDict()
-  ns.set("__module__", "calendar")
-  ns.set("__qualname__", name)
-  ns.set("__repr__", pyLibMethod(name, "__repr__") { self, a -> "calendar." + __pyCalEnumOf(pyTypeOf(self)).names[pyIndex(self) - first] })
-  // An IntEnum's str and format are its int's (ReprEnum): str(calendar.MONDAY) is "0".
-  ns.set("__str__", pyLibMethod(name, "__str__") { self, a -> "${pyIndex(self)}" })
-  ns.set("__format__", pyLibMethod(name, "__format__") { self, a -> pyFormatValue(pyIndex(self), 0, a.pos[0] as string) })
-  ns.set("name", pyCallV(pyPropertyType, [pyLibMethod(name, "name") { self, a -> __pyCalEnumOf(pyTypeOf(self)).names[pyIndex(self) - first] }], null))
-  ns.set("value", pyCallV(pyPropertyType, [pyLibMethod(name, "value") { self, a -> pyIndex(self) }], null))
-  val cls = pyNewClass(__pyCalEnumType, name, [pyIntType], ns, [], [])
-  val members : open List<any?> = []
-  for i in names.indices { members.add(pyTypeCall(cls, [first + i], null)) }
-  __pyCalEnums[name] = PyCalEnum(names, members)
-  for i in names.indices { cls.dict[names[i]] = members[i] }
+  __pyEnumInit()
+  val ed = __pyEnumPrepare(__pyEnumMetaT!!, name, [__pyIntEnumT])
+  pySetItem(ed, "__module__", "calendar")
+  pySetItem(ed, "__qualname__", name)
+  for (i, n) in names.withIndex() { pySetItem(ed, n, first + i) }
+  val cls = __pyEnumTypeNew(__pyEnumMetaT!!, name, [__pyIntEnumT], ed, null, false, [], []) as PyType
+  pyGlobalEnum(cls, false)
   return cls
 }
 
@@ -62,7 +27,9 @@ internal val __pyCalMonthNames = ["JANUARY", "FEBRUARY", "MARCH", "APRIL", "MAY"
 internal val __pyCalDayNames = ["MONDAY", "TUESDAY", "WEDNESDAY", "THURSDAY", "FRIDAY", "SATURDAY", "SUNDAY"]
 internal lazy val __pyCalMonthType : PyType = __pyCalMakeEnum("Month", 1, __pyCalMonthNames)
 internal lazy val __pyCalDayType : PyType = __pyCalMakeEnum("Day", 0, __pyCalDayNames)
-internal fun __pyCalDay(n : int) : any? => __pyCalEnumOf(__pyCalDayType).members[n]
+internal lazy val __pyCalMonthMembers : List<any?> = __pyEnumMembers(__pyCalMonthType)
+internal lazy val __pyCalDayMembers : List<any?> = __pyEnumMembers(__pyCalDayType)
+internal fun __pyCalDay(n : int) : any? => __pyCalDayMembers[n]
 
 // ---- Errors ----
 
@@ -230,7 +197,7 @@ internal lazy val __pyCalendarType : PyType = pyLibClass("Calendar", "calendar",
 internal fun __pyCalYear(self : any?, a : PyArgs, method : string) : any? {
   a.only(["width"])
   val width = pyIndex(a.pos.size > 1 ? a.pos[1] : a.get("width", 3))
-  val months = __pyCalEnumOf(__pyCalMonthType).members.map { __pyCalCall(self, method, [a.pos[0], it]) }
+  val months = __pyCalMonthMembers.map { __pyCalCall(self, method, [a.pos[0], it]) }
   return __pyCalRows(months, width)
 }
 
@@ -439,8 +406,8 @@ fun pyCalendarModule() : PyModule {
   m["IllegalWeekdayError"] = __pyIllegalWeekdayType
   m["Month"] = __pyCalMonthType
   m["Day"] = __pyCalDayType
-  for (i, name) in __pyCalMonthNames.withIndex() { m[name] = __pyCalEnumOf(__pyCalMonthType).members[i] }
-  for (i, name) in __pyCalDayNames.withIndex() { m[name] = __pyCalEnumOf(__pyCalDayType).members[i] }
+  for (i, name) in __pyCalMonthNames.withIndex() { m[name] = __pyCalMonthMembers[i] }
+  for (i, name) in __pyCalDayNames.withIndex() { m[name] = __pyCalDayMembers[i] }
   m["mdays"] = pyNewList(__pyCalMdays.map { it as any? }.toOpenList())
   m["day_name"] = __pyCalDayName
   m["day_abbr"] = __pyCalDayAbbr

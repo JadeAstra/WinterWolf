@@ -473,17 +473,16 @@ fun pySetAttr(o : any?, name : string, v : any?) {
     }
     is PyType -> {
       val t = o as PyType
-      if (t.builtin) { throw pyTypeError("cannot set '$name' attribute of immutable type '${t.name}'") }
-      when (name) {
-        "__name__" -> t.name = v as string
-        "__qualname__" -> t.qualname = v as string
-        else -> t.dict[name] = v
+      // A metaclass's own __setattr__ (enum's EnumType keeps members from being reassigned).
+      val meta = t.metaclass
+      if (meta != null) {
+        val sa = meta!!.lookup("__setattr__")
+        if (sa !== pyUnbound and !(sa is PyMethodDescriptor)) {
+          pyCall3(sa, o, name, v)
+          return
+        }
       }
-      if (v is PyObject) {
-        val setName = (v as PyObject).cls.lookup("__set_name__")
-        if (setName !== pyUnbound and false) { pyCall3(setName, v, t, name) }
-      }
-      pyTypeChanged()
+      pyTypeSetAttr(t, name, v)
     }
     is PyModule -> (o as PyModule).set(name, v)
     is PyFunction -> {
@@ -575,10 +574,15 @@ fun pyDelAttr(o : any?, name : string) {
       pyGenericDelAttr(ob, name)
     }
     is PyType -> {
-      if ((o as PyType).builtin) { throw pyTypeError("cannot delete '$name' attribute of immutable type '${(o as PyType).name}'") }
-      if (!(name in (o as PyType).dict.keys)) { throw pyAttributeError("type object '${(o as PyType).name}' has no attribute '$name'", o, name) }
-      (o as PyType).dict.remove(name)
-      pyTypeChanged()
+      val meta = (o as PyType).metaclass
+      if (meta != null) {
+        val da = meta!!.lookup("__delattr__")
+        if (da !== pyUnbound and !(da is PyMethodDescriptor)) {
+          pyCall2(da, o, name)
+          return
+        }
+      }
+      pyTypeDelAttr(o as PyType, name)
     }
     is PyModule -> {
       if (!(o as PyModule).delete(name)) { throw pyAttributeError("module '${(o as PyModule).name}' has no attribute '$name'", o, name) }
@@ -691,7 +695,27 @@ fun pyGetAttrOf3(o : any?, name : any?, otherwise : any?) : any? {
   if (!(name is string)) { throw pyTypeError("attribute name must be string, not '${pyTypeName(name)}'") }
   return pyGetAttrOr(o, name as string, otherwise)
 }
-fun pySetAttrOf(o : any?, name : any?, v : any?) : any? {
+// type.__setattr__: an attribute of a class set, whatever its metaclass.
+fun pyTypeSetAttr(t : PyType, name : string, v : any?) {
+  if (t.builtin) { throw pyTypeError("cannot set '$name' attribute of immutable type '${t.name}'") }
+  when (name) {
+    "__name__" -> t.name = v as string
+    "__qualname__" -> t.qualname = v as string
+    else -> t.dict[name] = v
+  }
+  pyTypeChanged()
+}
+
+// type.__delattr__: an attribute of a class deleted, whatever its metaclass.
+fun pyTypeDelAttr(t : PyType, name : string) {
+  if (t.builtin) { throw pyTypeError("cannot delete '$name' attribute of immutable type '${t.name}'") }
+  if (!(name in t.dict.keys)) { throw pyAttributeError("type object '${t.name}' has no attribute '$name'", t, name) }
+  t.dict.remove(name)
+  pyTypeChanged()
+}
+
+fun pySetAttrOf(
+o : any?, name : any?, v : any?) : any? {
   if (!(name is string)) { throw pyTypeError("attribute name must be string, not '${pyTypeName(name)}'") }
   pySetAttr(o, name as string, v)
   return null
