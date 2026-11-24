@@ -1,0 +1,198 @@
+// import Formula, part 3 (the formula plan): workbooks, sheets, names and recalculation. Snips'
+// EvaluatorTest and NamesTest, ported, give Snips' answers; then what working out only what
+// changed promises: an edit works out the formulas that read what it changed and no others, and
+// over thousands of random edits every cell is what a book worked out from the start gives. Left
+// for part 5 (the hooks), as Snips' own blocks: math sections (M1.x, M1.f(5), and names standing
+// for them) and the one-line Snippy fallback. Quick (WW_TEST_QUICK=1, under GC stress): shorter
+// chains and 50 random edits of the 2000.
+import Formula.*
+
+val quick = Program.environment["WW_TEST_QUICK"] == "1"
+
+fun book(cells : List<List<string>>) : Workbook {
+  val b = Workbook()
+  for (c in cells) { b.sheet(c[0])[c[1]] = c[2] }
+  return b
+}
+
+fun at(b : Workbook, sheet : string, ref : string) : string => b.sheet(sheet).value(ref).toString()
+
+// ---- EvaluatorTest ----
+
+var b = book([["T1", "A1", "1"], ["T1", "A2", "2"], ["T1", "A3", "3"], ["T1", "B1", "=A1+A2*A3"], ["T1", "B2", "=sum(A1:A3)"], ["T1", "B3", "=1/0"]])
+print(at(b, "T1", "B1"), at(b, "T1", "B2"), at(b, "T1", "B3"))   // expect: 7 6 #DIV/0!
+b = book([["T1", "A1", "5"], ["T2", "A1", "=T1.A1 * 2"]])
+print(at(b, "T2", "A1"))   // expect: 10
+b = book([["T1", "A1", "=YEAR(DATE(2024, 3, 15))"], ["T1", "A2", "=MONTH(DATE(2024, 3, 15))"], ["T1", "A3", "=DAY(DATE(2024, 3, 15))"],
+  ["T1", "A4", "=DAYS(DATE(2024, 1, 11), DATE(2024, 1, 1))"], ["T1", "B1", "a"], ["T1", "B2", "b"], ["T1", "B3", "c"], ["T1", "C1", "10"],
+  ["T1", "C2", "20"], ["T1", "C3", "30"], ["T1", "D1", "=XLOOKUP(\"b\", B1:B3, C1:C3)"], ["T1", "D2", "=XLOOKUP(\"z\", B1:B3, C1:C3, \"missing\")"]])
+print(at(b, "T1", "A1"), at(b, "T1", "A2"), at(b, "T1", "A3"), at(b, "T1", "A4"), at(b, "T1", "D1"), at(b, "T1", "D2"))
+// expect: 2024 3 15 10 20 missing
+b = book([["T1", "A1", "=TRUE"], ["T1", "A2", "=3 > 2"], ["T1", "A3", "=AND(1>0, 2>5)"], ["T1", "A4", "=OR(1>0, 2>5)"], ["T1", "A5", "=NOT(TRUE)"],
+  ["T1", "A6", "=1>0 and 2>5"], ["T1", "A7", "=1>0 or 2>5"], ["T1", "A8", "=IF(2>5, \"y\", \"n\")"], ["T1", "A9", "=IFERROR(1/0, \"oops\")"], ["T1", "A10", "=TRUE + 1"]])
+print(List<string>(10) { i -> at(b, "T1", "A${i + 1}") })
+// expect: ["TRUE", "TRUE", "FALSE", "TRUE", "FALSE", "FALSE", "TRUE", "n", "oops", "2"]
+b = book([["T1", "A1", "=LEFT(\"hello\", 3)"], ["T1", "A2", "=RIGHT(\"hello\", 2)"], ["T1", "A3", "=MID(\"hello\", 2, 3)"], ["T1", "A4", "=LEN(\"hello\")"],
+  ["T1", "A5", "=UPPER(\"ab\") & LOWER(\"CD\")"], ["T1", "A6", "=SUBSTITUTE(\"a-b-c\", \"-\", \"+\")"], ["T1", "A7", "=ROUNDUP(2.1, 0)"], ["T1", "A8", "=ROUNDDOWN(2.9, 0)"],
+  ["T1", "A9", "=TRUNC(-2.7)"], ["T1", "A10", "=CHOOSE(2, \"x\", \"y\", \"z\")"], ["T1", "A11", "=FIND(\"l\", \"hello\")"]])
+print(List<string>(11) { i -> at(b, "T1", "A${i + 1}") })
+// expect: ["hel", "lo", "ell", "5", "ABcd", "a+b+c", "3", "2", "-2", "y", "3"]
+b = book([["T1", "A1", "apple"], ["T1", "B1", "10"], ["T1", "A2", "pear"], ["T1", "B2", "20"], ["T1", "A3", "plum"], ["T1", "B3", "30"],
+  ["T1", "C1", "=VLOOKUP(\"pear\", A1:B3, 2)"], ["T1", "C2", "=MATCH(\"plum\", A1:A3)"], ["T1", "C3", "=INDEX(B1:B3, 3)"],
+  ["T1", "C4", "=SUMIF(B1:B3, \">15\")"], ["T1", "C5", "=COUNTIF(B1:B3, \">=20\")"], ["T1", "C6", "=MEDIAN(B1:B3)"]])
+print(List<string>(6) { i -> at(b, "T1", "C${i + 1}") })   // expect: ["20", "3", "30", "50", "2", "20"]
+b = book([["T1", "A1", "foo"], ["T1", "A2", "5"], ["T1", "B1", "=A1 & \"bar\""], ["T1", "B2", "=\"n=\" & A2"], ["T1", "B3", "=1 + 2 & \"!\""]])
+print(at(b, "T1", "B1"), at(b, "T1", "B2"), at(b, "T1", "B3"))   // expect: foobar n=5 3!
+b = book([["T1", "A1", "=clip(5, 0, 10)"], ["T1", "A2", "=clip(-3, 0, 10)"], ["T1", "A3", "=clip(42, 0, 10)"]])
+print(at(b, "T1", "A1"), at(b, "T1", "A2"), at(b, "T1", "A3"))   // expect: 5 0 10
+b = book([["T1", "A1", "=B1"], ["T1", "B1", "=A1"]])
+print(at(b, "T1", "A1"))   // expect: #CIRC!
+
+// ---- NamesTest ----
+
+b = book([["D1.T1", "A1", "5"], ["D1.T1", "A2", "7"], ["D2.T1", "A1", "=D1.T1.A1 * 2"], ["D2.T1", "A2", "=sum(D1.T1.A1:A2)"]])
+print(at(b, "D2.T1", "A1"), at(b, "D2.T1", "A2"))   // expect: 10 12
+// A reference without a path is the formula's own sheet; T2 beside it before any other T2.
+b = book([["D1.T1", "A1", "1"], ["D2.T1", "A1", "100"], ["D2.T1", "B1", "=A1 + 1"], ["D1.T2", "A1", "-1"], ["D2.T2", "A1", "2"], ["D2.T1", "B2", "=T2.A1"]])
+print(at(b, "D2.T1", "B1"), at(b, "D2.T1", "B2"))   // expect: 101 2
+b = book([["D2.T5a", "A1", "3"], ["D2.T5a", "B1", "4"], ["D1.T1", "A1", "=apple.A1"], ["D1.T1", "A2", "=sum(apple.A1:B1)"]])
+b.setName("apple", "D2.T5a")
+print(at(b, "D1.T1", "A1"), at(b, "D1.T1", "A2"))   // expect: 3 7
+b = book([["D1.T1", "A1", "10"], ["D1.T1", "A2", "20"], ["D1.T1", "A3", "30"], ["D2.T1", "A1", "=total + 1"], ["D2.T1", "A2", "=sum(data)"], ["D2.T1", "A3", "=rate * 100"]])
+b.setName("total", "D1.T1.A1")
+b.setName("data", "D1.T1.A1:A3")
+b.setName("rate", "0.25")
+print(at(b, "D2.T1", "A1"), at(b, "D2.T1", "A2"), at(b, "D2.T1", "A3"))   // expect: 11 60 25
+b = book([["D1.T1", "A1", "=a"]])
+b.setName("a", "b")
+b.setName("b", "a")
+print(at(b, "D1.T1", "A1"))   // expect: #CIRC!
+b = book([["D1.T1", "A1", "=nope + 1"]])
+print(at(b, "D1.T1", "A1"))   // expect: #NAME? 'nope'
+
+// ---- Working out only what changed ----
+
+b = Workbook()
+val s = b.sheet("Stats")
+s["A1"] = 10
+s["A2"] = 32
+s["A3"] = "=SUM(A1:A2) * 2"
+s["B1"] = "=A3 + 1"
+s["C1"] = "=100"
+print(s.value("A3"), s.value("B1"), s.value("C1"), b.formulasWorkedOut)   // expect: 84 85 100 3
+s["A1"] = 20
+print(s.value("A3"), s.value("B1"), s.value("C1"), b.formulasWorkedOut)   // expect: 104 105 100 5
+print(s.value("B1"), b.formulasWorkedOut, s.source("A3"), s.source("A1"), s.source("Z9"))   // expect: 105 5 =SUM(A1:A2) * 2 20 null
+// A cell empty when a formula read it, filled after: the formula is worked out again.
+s["D1"] = "=E1 * 2"
+print(s.value("D1"))   // expect: 0
+s["E1"] = 21
+print(s.value("D1"))   // expect: 42
+// An open range grows with what is put after it; a given size holds it.
+s["F1"] = "=SUM(A:A)"
+print(s.value("F1"), s.rows, s.columns)   // expect: 156 3 6
+s["A9"] = 1
+print(s.value("F1"), s.rows)   // expect: 157 9
+s.setSize(null, 2)
+print(s.value("F1"), s.rows)   // expect: 52 2
+s.setSize(null, null)
+s.clear("A9")
+print(s.value("F1"), s.rows, s.refs)   // expect: 156 3 ["A1", "B1", "C1", "D1", "E1", "F1", "A2", "A3"]
+// Values of every kind; text that reads as a number is one.
+s.set(0, 5, " 42 ")
+s.set(1, 5, "words")
+s.set(2, 5, true)
+s.set(3, 5, 2.5)
+s["E6"] = ""
+print(s.value("A6"), s.value("B6"), s.value("C6"), s.value("D6"), s.value("E6") == EmptyValue, s.value(0, 5))   // expect: 42 words TRUE 2.5 true 42
+// A cycle made by an edit, and broken by one; every cell of it #CIRC!, whichever is read first.
+s["G1"] = "=G2 + 1"
+s["G2"] = "=G3 + 1"
+s["G3"] = "=1"
+print(s.value("G1"), s.value("G2"))   // expect: 3 2
+s["G3"] = "=IFERROR(G1, 5)"
+print(s.value("G2"), s.value("G1"), s.value("G3"))   // expect: #CIRC! #CIRC! #CIRC!
+s["G3"] = "=7"
+print(s.value("G3"), s.value("G1"))   // expect: 7 9
+// A sheet taken away: what read it is #REF!.
+val t = b.sheet("Other")
+t["A1"] = 5
+s["H1"] = "=Other.A1 + 1"
+print(s.value("H1"))   // expect: 6
+b.removeSheet("other")
+print(s.value("H1"), b.sheets.map { it.name }, b.find("OTHER"))   // expect: #REF! ["Stats"] null
+// RAND and its kind are worked out again after every change, and by recalculate().
+s["I1"] = "=RAND()"
+s["I2"] = "=I1 * 0 + 1"
+val r1 = s.value("I1")
+print(s.value("I1") == r1)   // expect: true
+s["J1"] = 1
+val r2 = s.value("I1")
+print(r2 != r1, s.value("I2"))   // expect: true 1
+b.recalculate()
+print(s.value("I1") != r2)   // expect: true
+// A chain of 3000 cells, each the one before plus 1 (worked out a stack's depth at a time), and a
+// cycle of 500; quick, 210 and 205, still longer than the depth, so that GC stress (a collection
+// at every safe point, each walking a stack up to the depth) stays in its time. The chain starts
+// where its last cell comes out 3000 either way.
+val chain = quick ? 210 : 3000
+val ring = quick ? 205 : 500
+val long = b.sheet("Long")
+long["A1"] = 3001 - chain
+for (i in 2..chain) { long.set(0, i - 1, "=A${i - 1} + 1") }
+print(long.value("A$chain"))   // expect: 3000
+long["A1"] = 3002 - chain
+print(long.value("A$chain"))   // expect: 3001
+long["B1"] = "=B$ring"
+for (i in 2..ring) { long.set(1, i - 1, "=B${i - 1}") }
+print(long.value("B200"), long.value("B1"))   // expect: #CIRC! #CIRC!
+// Functions a program adds to its book.
+b.functions.add("double") { a -> a[0].number * 2 }
+s["K1"] = "=DOUBLE(21)"
+print(s.value("K1"))   // expect: 42
+
+// ---- Random edits: working out what changed gives what working out everything gives ----
+
+// The same numbers on every system: a generator of the test's own.
+var seed = 2026
+fun next(n : int) : int {
+  seed = (seed * 1103515245 + 12345) % 2147483648
+  return (seed / 65536) % n
+}
+val sheetNames = ["S", "D1.T"]
+val sources = ["1", "2", "-3", "4.5", "x", "", "=A1+B2", "=SUM(A1:C3)", "=IF(B1>2, C2, D3)", "=IFERROR(A2/B3, -1)", "=T.A1*2", "=D1.T.B2 + 1",
+  "=COUNT(A:A)", "=MAX(B:B)+1", "=A1&B1", "=D4", "=A1", "=C3*2", "=AVERAGE(A1:D1)", "=total + 1", "=IF(ISERROR(B2), 0, B2)", "=SUMIF(A1:D4, \">1\")",
+  "=MATCH(2, A1:A4)", "=E5 + 1", "=INDEX(A1:D4, 2, 2)", "=OR(A1>1, B4)"]
+val live = Workbook()
+for (n in sheetNames) { live.sheet(n) }
+live.setName("total", "S.A1 + D1.T.A1")
+val edits = quick ? 50 : 2000
+var differ = 0
+var cycles = 0
+var fresh = 0
+for (e in 0..<edits) {
+  val sheet = live.sheet(sheetNames[next(2)])
+  val col = next(5)
+  val row = next(5)
+  val src = sources[next(sources.size)]
+  sheet.set(col, row, next(9) == 0 ? null : src)
+  // Every cell read, in turn, from the book worked out step by step and from one made anew.
+  val whole = Workbook()
+  for (n in sheetNames) {
+    whole.sheet(n)
+    for (ref in live.sheet(n).refs) { whole.sheet(n)[ref] = live.sheet(n).source(ref) }
+  }
+  whole.setName("total", "S.A1 + D1.T.A1")
+  for (n in sheetNames) {
+    for (r in 0..<5) {
+      for (c in 0..<5) {
+        val a = live.sheet(n).value(c, r).toString()
+        val w = whole.sheet(n).value(c, r).toString()
+        if (a != w) { differ += 1 }
+        if (a == "#CIRC!") { cycles += 1 }
+      }
+    }
+  }
+  fresh += whole.formulasWorkedOut
+}
+print(differ, cycles > 0, live.formulasWorkedOut < fresh)   // expect: 0 true true

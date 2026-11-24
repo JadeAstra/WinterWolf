@@ -1,0 +1,392 @@
+// ---- Workbooks, sheets and recalculation (formula plan, part 3) ----
+//
+//   val book = Workbook()
+//   val stats = book.sheet("Stats")
+//   stats["A1"] = 10
+//   stats["A2"] = 32
+//   stats["A3"] = "=SUM(A1:A2) * 2"
+//   print(stats.value("A3"))          // 84
+//   stats["A1"] = 20                   // A3 is marked; read again, it is 104
+//   book.setName("rate", "0.25")       // =rate * 100 in any cell is 25
+//
+// Sheets of cells, each cell a value or a formula, worked out when read and kept until something
+// it read changes: a formula records the cells, names and sheet sizes it reads as it is worked
+// out, and a change marks every formula that read it, and those that read them, to be worked out
+// again when next read (the formula plan's question 3); nothing else is worked out again. A cell
+// that needs itself is #CIRC!, every cell of the cycle alike, whichever is read first. A formula
+// that calls RAND, RANDBETWEEN, NOW or TODAY is worked out again after every change, and by
+// recalculate(). recalculate() works everything out from the start, as a check.
+//
+// Sheets have names, any case (Stats, stats and STATS are one), with dots in them where a
+// program groups them (D2.T1 in a project of documents): a reference's path before its cell
+// names a sheet, first through a name (book.setName("apple", "D2.T5a") makes apple.A1 a cell of
+// D2.T5a), then beside the formula's own sheet (T2.A1 in a cell of D2.T1 is D2.T2.A1), then from
+// the book's top (D1.T1.A1). An open range (A:A, r5) ends at the sheet's size: its last cell
+// holding anything, or what setSize gave.
+class Workbook {
+  // The functions the book's formulas call: the library's, and any the program adds.
+  val functions : FormulaFunctions = FormulaFunctions()
+  internal val sheetList : open List<Sheet> = []
+  internal val nameTargets : open Map<string, string> = {:}
+  internal val nameTrees : open Map<string, FormulaTree> = {:}
+  internal val cells : open Map<string, __FxCell> = {:}
+  internal val readers : open Map<string, open Set<string>> = {:}
+  internal val volatileCells : open Set<string> = Set<string>()
+  internal val stack : open List<__FxCell> = []
+  internal val nameStack : open List<string> = []
+  internal var nextId = 0
+  internal var putOff : __FxCell? = null
+  // How many times a formula has been worked out since the book was made: an edit works out only
+  // what it changed, which this shows.
+  var formulasWorkedOut = 0
+
+  // The sheet `name`, made where there is none.
+  fun sheet(name : string) : Sheet {
+    val found = find(name)
+    if (found != null) { return found!! }
+    val made = Sheet(this, name, nextId)
+    nextId += 1
+    sheetList.add(made)
+    markAll()
+    return made
+  }
+
+  // The sheet `name`, or null where there is none.
+  fun find(name : string) : Sheet? {
+    val n = name.lower()
+    for (s in sheetList) { if (s.name.lower() == n) { return s } }
+    return null
+  }
+
+  // Every sheet, in the order they were made.
+  val sheets : List<Sheet>
+    get() => sheetList.toList()
+
+  // Takes the sheet `name` away, and its cells; what read them is #REF! after.
+  fun removeSheet(name : string) {
+    val s = find(name)
+    if (s == null) { return }
+    for (key in cells.keys.toList()) { if (key.startsWith("${s!!.id}:")) { cells.remove(key) } }
+    sheetList.remove(s!!)
+    markAll()
+  }
+
+  // Makes `name` stand for `target`, a formula without its "=": a sheet (D2.T5a), a cell
+  // (D1.T1.A1), a range (D1.T1.A1:A3), a value or any formula (0.25, rate * 2). A name that
+  // stands for itself, through others or not, is #CIRC!.
+  fun setName(name : string, target : string) {
+    nameTargets[name.lower()] = target
+    nameTrees[name.lower()] = Formula.parse(target)
+    markAll()
+  }
+
+  // Takes the name away.
+  fun removeName(name : string) {
+    nameTargets.remove(name.lower())
+    nameTrees.remove(name.lower())
+    markAll()
+  }
+
+  // Every name and what it stands for, the names in lower case.
+  val names : Map<string, string>
+    get() => nameTargets.toMap()
+
+  // Works every formula out again from the start, when next read: a check, and the way to
+  // change what NOW and RAND give without changing a cell.
+  fun recalculate() { markAll() }
+
+  // ---- Inside ----
+
+  internal fun markAll() {
+    for (c in cells.values) {
+      if (c.tree != null) {
+        c.value = null
+        c.cycle = false
+      }
+    }
+  }
+
+  // Marks `key` changed: every formula that read it, and those that read them, to be worked out
+  // again; the formulas that call RAND and its kind too.
+  internal fun changed(key : string) {
+    val todo : open List<string> = [key]
+    for (v in volatileCells) { todo.add(v) }
+    val seen : open Set<string> = Set<string>()
+    while (!todo.isEmpty()) {
+      val k = todo.removeAt(todo.size - 1)
+      if (k in seen) { continue }
+      seen.add(k)
+      val c = cells[k]
+      if (c != null and c!!.tree != null) {
+        c!!.value = null
+        c!!.cycle = false
+      }
+      val rs = readers[k]
+      if (rs != null) { for (r in rs!!) { todo.add(r) } }
+    }
+  }
+
+  // Notes that the formula being worked out reads `key`.
+  internal fun read(key : string) {
+    if (stack.isEmpty()) { return }
+    val c = stack[stack.size - 1]
+    if (key in c.reads) { return }
+    c.reads.add(key)
+    var rs = readers[key]
+    if (rs == null) {
+      rs = Set<string>()
+      readers[key] = rs!!
+    }
+    rs!!.add(c.key)
+  }
+
+  internal fun valueAt(sheet : Sheet, column : int, row : int) : FormulaValue {
+    val key = "${sheet.id}:$column:$row"
+    read(key)
+    val c = cells[key]
+    if (c == null) { return EmptyValue }
+    if (c!!.tree == null) { return c!!.literal }
+    if (c!!.busy) {
+      // A cycle: this cell and every one worked out since it (each reads the next) are on it.
+      var i = stack.size - 1
+      while (i >= 0) {
+        stack[i].cycle = true
+        if (stack[i] === c) { break }
+        i -= 1
+      }
+      return ErrorValue.circular()
+    }
+    if (c!!.value != null) { return c!!.value!! }
+    if (stack.isEmpty()) { return fromTop(c!!) }
+    if (stack.size >= __fxCellsDeep) {
+      // Too deep to work out here: put off, worked out first from the top (fromTop), and this
+      // pass, which keeps nothing, run again after it.
+      if (putOff == null) { putOff = c }
+      return ErrorValue("#DEEP!")
+    }
+    return workOut(c!!)
+  }
+
+  // Works `c` out with nothing below it: what is put off on the way first, each from the top, so
+  // that a chain of any length works out in a stack of a set depth. A chain put off again where
+  // it began is a cycle longer than the depth: each of it #CIRC!.
+  internal fun fromTop(c : __FxCell) : FormulaValue {
+    val todo : open List<__FxCell> = [c]
+    while (true) {
+      val x = todo[todo.size - 1]
+      val v = workOut(x)
+      val d = putOff
+      if (d == null) {
+        todo.removeAt(todo.size - 1)
+        if (todo.isEmpty()) { return v }
+        continue
+      }
+      putOff = null
+      val again = todo.indexOf(d!!)
+      if (again >= 0) {
+        for (i in again..<todo.size) { todo[i].value = ErrorValue.circular() }
+        todo.removeRange(again, todo.size)
+        if (todo.isEmpty()) { return c.value!! }
+        continue
+      }
+      todo.add(d!!)
+    }
+  }
+
+  internal fun workOut(c : __FxCell) : FormulaValue {
+    for (k in c.reads) { readers[k]?.remove(c.key) }
+    c.reads.clear()
+    c.volatile = false
+    volatileCells.remove(c.key)
+    c.busy = true
+    c.cycle = false
+    stack.add(c)
+    formulasWorkedOut += 1
+    var v = c.tree!!.evaluate(__FxBookContext(this, c.sheet))
+    stack.removeAt(stack.size - 1)
+    c.busy = false
+    if (c.cycle) { v = ErrorValue.circular() }
+    if (c.volatile) { volatileCells.add(c.key) }
+    // A pass that put a cell off keeps nothing: what it worked out read a stand-in.
+    if (putOff == null) { c.value = v }
+    return v
+  }
+
+  internal fun nameValue(name : string) : FormulaValue? {
+    val n = name.lower()
+    val tree = nameTrees[n]
+    if (tree == null) { return null }
+    if (n in nameStack) { return ErrorValue.circular() }
+    nameStack.add(n)
+    // Read as from the book's top: a name has no sheet of its own.
+    val v = tree!!.evaluate(__FxBookContext(this, null))
+    nameStack.removeAt(nameStack.size - 1)
+    return v
+  }
+
+  // The sheet a reference's path names, from the sheet `from` (null: the book's top).
+  internal fun sheetAt(path : List<string>, from : Sheet?) : Sheet? {
+    if (path.isEmpty()) { return from }
+    val target = nameTargets[path[0].lower()]
+    if (target != null) {
+      val named = find(target!!.trim())
+      if (named != null) {
+        if (path.size == 1) { return named }
+        return find(named!!.name + "." + path[1..].join("."))
+      }
+    }
+    val joined = path.join(".")
+    if (from != null) {
+      val dot = from!!.name.lastIndexOf('.')
+      if (dot > 0) {
+        val beside = find(from!!.name[0..<dot] + "." + joined)
+        if (beside != null) { return beside }
+      }
+    }
+    return find(joined)
+  }
+}
+
+// A sheet of a Workbook: cells by reference (A1) or by column and row counted from 0.
+class Sheet(val book : Workbook, val name : string, internal val id : int) {
+  internal var givenColumns = -1
+  internal var givenRows = -1
+
+  // Puts `value` in the cell `ref`: text starting with "=" is a formula; other text is what it
+  // reads as (a number where it is one, as "42" or " 1e3 "); a number, a bool, a FormulaValue as
+  // it is; null empties the cell.
+  op []=(ref : string, value : any?) { set(ref, value) }
+
+  fun set(ref : string, value : any?) {
+    val at = __fxCellAt(ref)
+    set(at.first, at.second, value)
+  }
+
+  fun set(column : int, row : int, value : any?) {
+    val key = "$id:$column:$row"
+    val before = extent()
+    if (value == null) {
+      book.cells.remove(key)
+    } else {
+      val c = __FxCell(this, column, row, key)
+      if (value is string and (value as string).startsWith("=")) {
+        c.source = value as string
+        c.tree = Formula.parse(value as string)
+      } else if (value is string) {
+        c.source = value as string
+        c.literal = (value as string).trim() == "" ? EmptyValue : Formula.literal((value as string).trim())
+      } else {
+        c.literal = Formula.valueOf(value)
+        c.source = c.literal.toString()
+      }
+      book.cells[key] = c
+    }
+    book.changed(key)
+    if (extent() != before) { book.changed("$id:size") }
+  }
+
+  // Empties the cell `ref`.
+  fun clear(ref : string) { set(ref, null) }
+
+  // The cell `ref`'s value: worked out now where it is a formula not worked out since what it
+  // reads last changed.
+  fun value(ref : string) : FormulaValue {
+    val at = __fxCellAt(ref)
+    return value(at.first, at.second)
+  }
+
+  fun value(column : int, row : int) : FormulaValue => book.valueAt(this, column, row)
+
+  // What the cell `ref` holds as it was put there ("=A1 * 2", "42"), or null where it is empty.
+  fun source(ref : string) : string? {
+    val at = __fxCellAt(ref)
+    return book.cells["$id:${at.first}:${at.second}"]?.source
+  }
+
+  // Every cell holding anything, by reference (A1), row by row.
+  val refs : List<string>
+    get() {
+      val out : open List<Pair<int, int>> = []
+      for (c in book.cells.values) { if (c.sheet === this) { out.add(Pair(c.row, c.column)) } }
+      return out.sortedWith { a, b -> a.first != b.first ? a.first - b.first : a.second - b.second }
+                .map { CellRef.columnName(it.second) + (it.first + 1).toString() }
+    }
+
+  // How many columns and rows the sheet has, where an open range ends: as setSize gave them, or
+  // to its last cell holding anything.
+  val columns : int
+    get() => givenColumns >= 0 ? givenColumns : extent().first
+  val rows : int
+    get() => givenRows >= 0 ? givenRows : extent().second
+
+  // Gives the sheet a size of its own (null: back to its last cell's).
+  fun setSize(columns : int?, rows : int?) {
+    givenColumns = columns ?: -1
+    givenRows = rows ?: -1
+    book.changed("$id:size")
+  }
+
+  internal fun extent() : Pair<int, int> {
+    var columns = 0
+    var rows = 0
+    for (c in book.cells.values) {
+      if (c.sheet === this) {
+        columns = Math.max(columns, c.column + 1)
+        rows = Math.max(rows, c.row + 1)
+      }
+    }
+    return Pair(columns, rows)
+  }
+
+  override fun toString() : string => name
+}
+
+// How many cells deep one formula's working out goes before what it reads is put off.
+val __fxCellsDeep = 200
+
+fun __fxCellAt(ref : string) : Pair<int, int> {
+  val at = CellRef.parseCell(ref)
+  if (at == null) { throw IllegalArgumentException("'$ref' is not a cell, as A1 or AB12 is") }
+  return at!!
+}
+
+// A cell holding something: its value as written, or its formula and its value once worked out
+// (null: to be worked out), the keys it read, and whether it is being worked out now.
+class __FxCell(val sheet : Sheet, val column : int, val row : int, val key : string) {
+  var source : string = ""
+  var tree : FormulaTree? = null
+  var literal : FormulaValue = EmptyValue
+  var value : FormulaValue? = null
+  val reads : open List<string> = []
+  var busy = false
+  var cycle = false
+  var volatile = false
+}
+
+// What a book's formula reads, through its book: cells of its sheets, their sizes, the book's
+// names, and its functions; each noted as read by the formula being worked out.
+class __FxBookContext(val book : Workbook, val from : Sheet?) : FormulaContext(book.functions) {
+  override fun sheet(path : List<string>) : any? => book.sheetAt(path, from)
+
+  override fun cell(sheet : any, column : int, row : int) : FormulaValue => book.valueAt(sheet as Sheet, column, row)
+
+  override fun columns(sheet : any) : int {
+    book.read("${(sheet as Sheet).id}:size")
+    return (sheet as Sheet).columns
+  }
+
+  override fun rows(sheet : any) : int {
+    book.read("${(sheet as Sheet).id}:size")
+    return (sheet as Sheet).rows
+  }
+
+  override fun name(name : string) : FormulaValue? => book.nameValue(name)
+
+  override fun call(path : List<string>, arguments : List<FormulaValue>) : FormulaValue? {
+    if (path.size == 1 and !book.stack.isEmpty()) {
+      val n = path[0].lower()
+      if (n == "rand" or n == "randbetween" or n == "now" or n == "today") { book.stack[book.stack.size - 1].volatile = true }
+    }
+    return null
+  }
+}
