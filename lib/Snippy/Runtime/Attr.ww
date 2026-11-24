@@ -8,6 +8,8 @@ import Snippy.Text.*
 
 class PyProperty(val fget : any?, val fset : any?, val fdel : any?, var doc : any?) : PyIdentified() {
   var name : any? = null
+  // Made by abc.abstractproperty.
+  var abstract = false
 
   fun get(obj : any?) : any? {
     if (fget == null) { throw pyAttributeError("property ${__pyPropName(this)}of '${pyTypeName(obj)}' object has no getter", obj, "") }
@@ -24,6 +26,9 @@ class PyProperty(val fget : any?, val fset : any?, val fdel : any?, var doc : an
     pyCall1(fdel, obj)
   }
 }
+
+// Whether a function, property or descriptor is abstract (abc): its __isabstractmethod__.
+internal fun __pyIsAbstract(f : any?) : bool => f != null and pyTruth(pyGetAttrOr(f, "__isabstractmethod__", false))
 
 internal fun __pyPropName(p : PyProperty) : string => p.name is string ? "'${p.name}' " : ""
 
@@ -230,7 +235,14 @@ internal fun __pyTypeGetAttr(t : PyType, name : string) : any? {
         val d = t.dict["__doc__", default = pyUnbound]
         return d === pyUnbound ? null : d
       }
-      "__subclasses__" -> return PyBuiltin("__subclasses__", { a, k -> pyNewList([]) })
+      "__subclasses__" -> return PyBuiltin("__subclasses__", { a, k -> pyTypeSubclasses(t) })
+      "__abstractmethods__" -> {
+        // type's own attribute: the class's own, never a base's.
+        val v = t.dict[name, default = pyUnbound]
+        if (v === pyUnbound) { throw pyAttributeError("type object '${t.name}' has no attribute '$name'", t, name) }
+        return v
+      }
+
       else -> {}
     }
   }
@@ -349,12 +361,18 @@ internal fun __pyBuiltinAttrOrUnbound(o : any?, name : string) : any? {
         "getter" -> return PyBuiltin("getter", { a, k -> __pyCopyProperty(p, a[0], p.fset, p.fdel) })
         "setter" -> return PyBuiltin("setter", { a, k -> __pyCopyProperty(p, p.fget, a[0], p.fdel) })
         "deleter" -> return PyBuiltin("deleter", { a, k -> __pyCopyProperty(p, p.fget, p.fset, a[0]) })
-        "__isabstractmethod__" -> return false
+        "__isabstractmethod__" -> return p.abstract or __pyIsAbstract(p.fget) or __pyIsAbstract(p.fset) or __pyIsAbstract(p.fdel)
         else -> {}
       }
     }
-    is PyClassMethod -> if (name == "__func__" or name == "__wrapped__") { return (o as PyClassMethod).function }
-    is PyStaticMethod -> if (name == "__func__" or name == "__wrapped__") { return (o as PyStaticMethod).function }
+    is PyClassMethod -> {
+      if (name == "__func__" or name == "__wrapped__") { return (o as PyClassMethod).function }
+      if (name == "__isabstractmethod__") { return __pyIsAbstract((o as PyClassMethod).function) }
+    }
+    is PyStaticMethod -> {
+      if (name == "__func__" or name == "__wrapped__") { return (o as PyStaticMethod).function }
+      if (name == "__isabstractmethod__") { return __pyIsAbstract((o as PyStaticMethod).function) }
+    }
     is PySlice -> {
       when (name) {
         "start" -> return (o as PySlice).lower
@@ -703,14 +721,30 @@ fun pyTypeSetAttr(t : PyType, name : string, v : any?) {
     "__qualname__" -> t.qualname = v as string
     else -> t.dict[name] = v
   }
+  if (name == "__abstractmethods__") { __pySetAbstract(t, v) }
   pyTypeChanged()
 }
+
+// What setting __abstractmethods__ does besides: the class is abstract while the names are some.
+internal fun __pySetAbstract(t : PyType, v : any?) {
+  if (v == null or !pyTruth(v)) {
+    t.abstractNames = null
+    return
+  }
+  val names = pyIterable(v).map { pyStr(it) }.toOpenList()
+  names.sort()
+  t.abstractNames = names
+}
+
+// type.__subclasses__(): the classes made with it as a base.
+fun pyTypeSubclasses(t : PyType) : any? => pyNewList(t.subclassList == null ? [] : pyListOfAny(t.subclassList!!).toOpenList())
 
 // type.__delattr__: an attribute of a class deleted, whatever its metaclass.
 fun pyTypeDelAttr(t : PyType, name : string) {
   if (t.builtin) { throw pyTypeError("cannot delete '$name' attribute of immutable type '${t.name}'") }
   if (!(name in t.dict.keys)) { throw pyAttributeError("type object '${t.name}' has no attribute '$name'", t, name) }
   t.dict.remove(name)
+  if (name == "__abstractmethods__") { t.abstractNames = null }
   pyTypeChanged()
 }
 

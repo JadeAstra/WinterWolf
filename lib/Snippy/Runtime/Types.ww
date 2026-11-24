@@ -388,6 +388,10 @@ fun pyNewClass(meta : PyType, name : string, baseList : List<any?>, ns : PyDict,
   val t = PyType(name, qual is string ? qual as string : name, mod is string ? mod as string : "__main__")
   t.bases = bases
   t.mro = pyMro(t, bases)
+  for b in bases {
+    if (b.subclassList == null) { b.subclassList = [] }
+    b.subclassList!!.add(t)
+  }
   if (meta !== pyTypeType) { t.metaclass = meta }
   var layout = 0
   for b in bases {
@@ -449,7 +453,15 @@ fun pyConstruct(cls : PyType, args : List<any?>, kwnames : List<string>?) : any?
     if (args.size == 1 and kwnames == null) { return pyTypeOf(args[0]) }
     if (args.size == 3) {
       val bases = args[1]
-      return pyNewClass(pyTypeType, args[0] as string, bases is PyTuple ? (bases as PyTuple).items : [], pyAsDict(args[2])!!, [], [])
+      val baseList = bases is PyTuple ? (bases as PyTuple).items : []
+      // The bases' most derived metaclass makes it, as type.__new__ hands it over (an ABC's).
+      var winner : PyType = pyTypeType
+      for b in baseList {
+        val m = pyTypeOf(b)
+        if (m.isSubtype(winner)) { winner = m }
+      }
+      if (winner !== pyTypeType) { return pyCallV(winner, args, kwnames) }
+      return pyNewClass(pyTypeType, args[0] as string, baseList, pyAsDict(args[2])!!, [], [])
     }
     throw pyTypeError("type() takes 1 or 3 arguments")
   }
@@ -495,6 +507,11 @@ fun pyTypeCall(cls : PyType, args : List<any?>, kwnames : List<string>?) : any? 
 // object.__new__(cls, ...): an empty object of the class, or for a class made from a builtin, one
 // standing for that builtin's value.
 fun pyMakeInstance(cls : PyType, args : List<any?>, kwnames : List<string>?) : any? {
+  val abstract = cls.abstractNames
+  if (abstract != null) {
+    val names = abstract!!.map { "'$it'" }.join(", ")
+    throw pyTypeError("Can't instantiate abstract class ${cls.name} without an implementation for abstract method${abstract!!.size == 1 ? "" : "s"} $names")
+  }
   if (cls.layout == 1) {
     val e = PyExc(cls)
     val n = kwnames == null ? args.size : args.size - kwnames!!.size
