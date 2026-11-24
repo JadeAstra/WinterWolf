@@ -27,9 +27,20 @@
 // Cells move as in a spreadsheet (part 4): sheet.insertColumns(1), deleteRows(0, 2), move("A2:B3",
 // "C5"), copy, fillDown("A1:A10"); every formula of the book, and every name, has its references
 // to the moved cells rewritten (FormulaReferences says how).
+//
+// A program joins its own things to the book (part 5): functions (book.functions.add), what a
+// dotted path that names no sheet reaches (book.resolver: Snips' M1.x, M1.f(5), S1.fn()), and
+// values of its own (OtherValue: Snips' styled values and text with pictures).
 class Workbook {
   // The functions the book's formulas call: the library's, and any the program adds.
   val functions : FormulaFunctions = FormulaFunctions()
+  // What the book's formulas reach past its sheets and names (FormulaResolver); with none, M1.x
+  // is #REF! and M1.f(5) #NAME?. Every formula is worked out again when it is given.
+  var resolver : FormulaResolver? = null
+    set(value) {
+      field = value
+      markAll()
+    }
   internal val sheetList : open List<Sheet> = []
   internal val nameTargets : open Map<string, string> = {:}
   internal val nameTrees : open Map<string, FormulaTree> = {:}
@@ -98,6 +109,31 @@ class Workbook {
   // Works every formula out again from the start, when next read: a check, and the way to
   // change what NOW and RAND give without changing a cell.
   fun recalculate() { markAll() }
+
+  // Tells the book that what its resolver gives for paths that begin with `first` (M1, in any
+  // case) may have changed, other than through cells it read (a math section's lines edited, a
+  // script loaded again): every formula that asked it about one is worked out again when next
+  // read. With no name, every formula that asked it anything.
+  fun resolverChanged(first : string? = null) {
+    if (first != null) {
+      changed("~" + first!!.lower())
+      return
+    }
+    for (k in readers.keys.toList()) { if (k.startsWith("~")) { changed(k) } }
+  }
+
+  // `formula` (with its "=" or without) worked out as in a cell of `sheet`, or with no sheet as
+  // a name is, from the book's top. `local`, where given, is asked first, before the book's own,
+  // for every name, path and call (a function's parameters, the names and functions of a
+  // program's block: Snips' math section, where f(y) = y^2 + rate). For a resolver: worked out
+  // while a cell is, what it reads is that cell's reading, so a change to it works the cell out
+  // again.
+  fun evaluate(formula : string, sheet : Sheet? = null, local : FormulaResolver? = null) : FormulaValue =>
+    Formula.parse(formula).evaluate(__FxBookContext(this, sheet, local))
+
+  // A formula parsed once (Formula.parse) worked out so.
+  fun evaluate(formula : FormulaTree, sheet : Sheet? = null, local : FormulaResolver? = null) : FormulaValue =>
+    formula.evaluate(__FxBookContext(this, sheet, local))
 
   // ---- Inside ----
 
@@ -207,6 +243,17 @@ class Workbook {
     stack.add(c)
     formulasWorkedOut += 1
     var v = c.tree!!.evaluate(__FxBookContext(this, c.sheet))
+    // An error the resolver may answer for (Snips' Snippy for what is no formula), as the cell.
+    val r = resolver
+    if (r != null and !c.cycle and putOff == null and __fxHasError(v)) {
+      try {
+        v = r!!.fallback(c.source.startsWith("=") ? c.source[1..] : c.source, v, c.sheet, c.column, c.row) ?: v
+      } catch (e : FormulaException) {
+        v = e.error
+      } catch (e : RuntimeException) {
+        v = ErrorValue("#ERR!", e.message)
+      }
+    }
     stack.removeAt(stack.size - 1)
     c.busy = false
     if (c.cycle) { v = ErrorValue.circular() }
@@ -603,12 +650,48 @@ class __FxCell(val sheet : Sheet, val column : int, val row : int, val key : str
   var volatile = false
 }
 
+// What a book's dotted references and calls reach past its sheets and names (book.resolver): the
+// program's own things, as Snips' math sections (M1.x, M1.f(5)) and scripts (S1.fn()). It is
+// asked while a formula is worked out, `sheet` the formula's (null for a name's). What it works
+// out through book.evaluate, and the cells that reads, are the formula's reading too, so a change
+// to them works the formula out again; where what it gives changes otherwise (a section's lines
+// edited), the program says so: book.resolverChanged("M1"). Each member has a body giving
+// nothing, so a program declares only those it wants.
+interface FormulaResolver {
+  // The value `path` stands for (["M1", "x"]; ["v"] for a name the book does not know, ["#x"]),
+  // or null where it is none: a dotted one is then #REF!, a name #NAME?.
+  fun reference(path : List<string>, sheet : Sheet?) : FormulaValue? => null
+
+  // What a call on `path` gives (["M1", "f"], ["S1", "fn"]; ["f"] for a function the book has
+  // none of), its arguments worked out, or null where it is none (#NAME?).
+  fun call(path : List<string>, arguments : List<FormulaValue>, sheet : Sheet?) : FormulaValue? => null
+
+  // A cell of `sheet` whose formula gave an error, or a matrix with one in it: `formula` its text
+  // without "=" (one that does not parse is #ERR!), `error` what it gave. What the cell holds
+  // instead, or null to keep the error. Snips works out as Snippy what is no formula here
+  // (=sorted([3, 1, 2])).
+  fun fallback(formula : string, error : FormulaValue, sheet : Sheet, column : int, row : int) : FormulaValue? => null
+}
+
+// Whether `v` is an error or a matrix with one in it.
+fun __fxHasError(v : FormulaValue) : bool {
+  if (v is ErrorValue) { return true }
+  if (v is MatrixValue) { return (v as MatrixValue).rows.any { row -> row.any { it is ErrorValue } } }
+  return false
+}
+
 // What a book's formula reads, through its book: cells of its sheets, their sizes, the book's
-// names, and its functions; each noted as read by the formula being worked out.
-class __FxBookContext(val book : Workbook, val from : Sheet?) : FormulaContext(book.functions) {
+// names, its functions, and its resolver; each noted as read by the formula being worked out.
+// `local` is asked first (Workbook.evaluate's).
+class __FxBookContext(val book : Workbook, val from : Sheet?, val local : FormulaResolver? = null) : FormulaContext(book.functions) {
   override fun sheet(path : List<string>) : any? => book.sheetAt(path, from)
 
-  override fun cell(sheet : any, column : int, row : int) : FormulaValue => book.valueAt(sheet as Sheet, column, row)
+  // A value that stays in its cell is read as what it stands for.
+  override fun cell(sheet : any, column : int, row : int) : FormulaValue {
+    val v = book.valueAt(sheet as Sheet, column, row)
+    if (v is OtherValue and (v as OtherValue).staysInCell) { return (v as OtherValue).plain ?: v }
+    return v
+  }
 
   override fun columns(sheet : any) : int {
     book.read("${(sheet as Sheet).id}:size")
@@ -620,13 +703,41 @@ class __FxBookContext(val book : Workbook, val from : Sheet?) : FormulaContext(b
     return (sheet as Sheet).rows
   }
 
-  override fun name(name : string) : FormulaValue? => book.nameValue(name)
-
-  override fun call(path : List<string>, arguments : List<FormulaValue>) : FormulaValue? {
-    if (path.size == 1 and !book.stack.isEmpty()) {
-      val n = path[0].lower()
-      if (n == "rand" or n == "randbetween" or n == "now" or n == "today") { book.stack[book.stack.size - 1].volatile = true }
+  override fun name(name : string) : FormulaValue? {
+    if (local != null) {
+      val v = local!!.reference([name], from)
+      if (v != null) { return v }
     }
-    return null
+    return book.nameValue(name)
+  }
+
+  // A path no sheet or name has: `local`'s, else the resolver's, which every formula that asks
+  // has read (book.resolverChanged). A plain name was put to `local` already (name).
+  override fun reference(path : List<string>) : FormulaValue? {
+    if (local != null and (path.size > 1 or path[0].startsWith("#"))) {
+      val v = local!!.reference(path, from)
+      if (v != null) { return v }
+    }
+    val r = book.resolver
+    if (r == null) { return null }
+    book.read("~" + path[0].lower())
+    return r!!.reference(path, from)
+  }
+
+  // `local`'s, else a function of the book's (null, for the table to answer: a volatile one marks
+  // the formula), else the resolver's.
+  override fun call(path : List<string>, arguments : List<FormulaValue>) : FormulaValue? {
+    if (local != null) {
+      val v = local!!.call(path, arguments, from)
+      if (v != null) { return v }
+    }
+    if (path.size == 1 and book.functions.contains(path[0])) {
+      if (!book.stack.isEmpty() and book.functions.isVolatile(path[0])) { book.stack[book.stack.size - 1].volatile = true }
+      return null
+    }
+    val r = book.resolver
+    if (r == null) { return null }
+    book.read("~" + path[0].lower())
+    return r!!.call(path, arguments, from)
   }
 }

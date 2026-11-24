@@ -23,18 +23,24 @@ class FormulaFunctions {
     infos.addAll(__fxReference)
   }
 
-  // Adds `body` as the function `name`, in place of any of that name.
-  fun add(name : string, body : (List<FormulaValue>) -> any?) {
-    entries[name.lower()] = __FxFunction(name.lower(), body, null)
+  // Adds `body` as the function `name`, in place of any of that name. Its arguments are given as
+  // they are, an OtherValue too. `volatile`: it gives what it reads from outside the book (a
+  // game's state, the clock), so a cell that calls it is worked out again after every change, as
+  // one that calls RAND or NOW is.
+  fun add(name : string, volatile : bool = false, body : (List<FormulaValue>) -> any?) {
+    entries[name.lower()] = __FxFunction(name.lower(), body, null, volatile, false)
   }
 
   // Adds `body` as the function `info.name`, in place of any of that name, with `info` its entry
   // in the reference.
-  fun add(info : FormulaFunctionInfo, body : (List<FormulaValue>) -> any?) {
-    add(info.name, body)
+  fun add(info : FormulaFunctionInfo, volatile : bool = false, body : (List<FormulaValue>) -> any?) {
+    add(info.name, volatile, body)
     infos.removeIf { it.name == info.name.lower() }
     infos.add(info)
   }
+
+  // Whether the function `name` is volatile: RAND, RANDBETWEEN, NOW, TODAY, and those added so.
+  fun isVolatile(name : string) : bool => entries[name.lower()]?.volatile ?: false
 
   // Takes the function `name` away, and its entry.
   fun remove(name : string) {
@@ -76,10 +82,20 @@ data FormulaFunctionInfo(val name : string, val category : string, val signature
 }
 
 // A function: given its arguments worked out (eager), or given them as they are written, to
-// work out only what it takes (lazy: IF, IFS, IFERROR, IFNA, CHOOSE, AND, OR).
-class __FxFunction(val name : string, val eager : ((List<FormulaValue>) -> any?)?, val lazy : ((List<__FxNode>, __FxEvaluator) -> FormulaValue)?) {
+// work out only what it takes (lazy: IF, IFS, IFERROR, IFNA, CHOOSE, AND, OR). `volatile`: its
+// cell is worked out again after every change. `plain`: given its arguments' plain values (an
+// OtherValue's, the library's functions), and where it gives one of them back, the argument
+// whole (Snips' Compute.call).
+class __FxFunction(val name : string, val eager : ((List<FormulaValue>) -> any?)?, val lazy : ((List<__FxNode>, __FxEvaluator) -> FormulaValue)?,
+                   val volatile : bool = false, val plain : bool = true) {
   fun call(arguments : List<FormulaValue>) : FormulaValue {
     try {
+      if (plain and arguments.any { it is OtherValue }) {
+        val plains = arguments.map { __fxPlain(it) }
+        val r = __fxFinite(Formula.valueOf(eager!!(plains)))
+        for (i in 0..<plains.size) { if (plains[i] === r) { return arguments[i] } }
+        return r
+      }
       return __fxFinite(Formula.valueOf(eager!!(arguments)))
     } catch (e : FormulaException) {
       return e.error
@@ -103,7 +119,8 @@ class __FxFunction(val name : string, val eager : ((List<FormulaValue>) -> any?)
   }
 }
 
-fun __fxEager(name : string, body : (List<FormulaValue>) -> any?) : __FxFunction => __FxFunction(name, body, null)
+fun __fxEager(name : string, body : (List<FormulaValue>) -> any?) : __FxFunction =>
+  __FxFunction(name, body, null, name == "rand" or name == "randbetween" or name == "now" or name == "today")
 
 fun __fxLazy(name : string, body : (List<__FxNode>, __FxEvaluator) -> FormulaValue) : __FxFunction => __FxFunction(name, null, body)
 
@@ -111,7 +128,7 @@ fun __fxLazy(name : string, body : (List<__FxNode>, __FxEvaluator) -> FormulaVal
 fun __fxAlias(out : open List<__FxFunction>, name : string, of : string) {
   for (f in out) {
     if (f.name == of) {
-      out.add(__FxFunction(name, f.eager, f.lazy))
+      out.add(__FxFunction(name, f.eager, f.lazy, f.volatile, f.plain))
       return
     }
   }

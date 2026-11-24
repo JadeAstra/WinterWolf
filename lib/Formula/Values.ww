@@ -94,10 +94,19 @@ data MatrixValue(val rows : List<List<FormulaValue>>) : FormulaValue() {
 }
 
 // A value of the program's own (a coloured value, a picture), carried through formulas as it
-// is: handed on by =A1 or out of an IF untouched. A function that does not know it gives
-// #VALUE!.
-data OtherValue(val value : any) : FormulaValue() {
-  override fun toString() : string => "$value"
+// is: handed on by =A1, out of an IF, or out of a function that gives back one of its arguments
+// as it is, untouched.
+//
+// `plain` is what it stands for wherever it is worked with (Snips' styled 5 is 5; text with
+// pictures among it, the text): operators, comparisons, the library's functions and number,
+// truth and text take it, and it is what the value shows. With none, those give #VALUE! (text
+// shows `value`). A function a program adds is given the value as it is.
+//
+// `staysInCell`: the value is its cell's only, and any formula that reads the cell reads `plain`
+// (Snips' look, which formats the cell it is worked out in and no other); sheet.value still
+// gives it whole.
+data OtherValue(val value : any, val plain : FormulaValue? = null, val staysInCell : bool = false) : FormulaValue() {
+  override fun toString() : string => plain != null ? plain!!.toString() : "$value"
 }
 
 // An error met while a formula is worked out: the error is the formula's value (or the value of
@@ -106,17 +115,29 @@ class FormulaException(val error : ErrorValue) : RuntimeException(error.detail =
 
 // ---- Conversions (Snips' Compute.num, truth, str) ----
 
+// `v`, or what it stands for where it is an OtherValue with a plain value.
+fun __fxPlain(v : FormulaValue) : FormulaValue {
+  var x = v
+  while (x is OtherValue and (x as OtherValue).plain != null) { x = (x as OtherValue).plain!! }
+  return x
+}
+
 fun __fxNumber(v : FormulaValue) : float => when (v) {
   is NumberValue -> v.value
   is BoolValue -> v.value ? 1.0 : 0.0
   is TextValue -> __fxJavaDouble(v.value) ?: throw FormulaException(ErrorValue.value())
   is ErrorValue -> throw FormulaException(v)
   is MatrixValue -> v.rows.size == 1 and v.columnCount == 1 ? __fxNumber(v.rows[0][0]) : throw FormulaException(ErrorValue.value())
+  is OtherValue -> v.plain != null ? __fxNumber(v.plain!!) : throw FormulaException(ErrorValue.value())
   else -> v == EmptyValue ? 0.0 : throw FormulaException(ErrorValue.value())
 }
 
 fun __fxTruth(v : FormulaValue) : bool {
   when (v) {
+    is OtherValue -> {
+      if (v.plain != null) { return __fxTruth(v.plain!!) }
+      throw FormulaException(ErrorValue.value())
+    }
     is BoolValue -> return v.value
     is NumberValue -> return v.value != 0.0
     is TextValue -> {
@@ -142,6 +163,7 @@ fun __fxTruth(v : FormulaValue) : bool {
 fun __fxText(v : FormulaValue) : string => when (v) {
   is TextValue -> v.value
   is ErrorValue -> throw FormulaException(v)
+  is OtherValue -> v.plain != null ? __fxText(v.plain!!) : v.toString()
   else -> v.toString()
 }
 

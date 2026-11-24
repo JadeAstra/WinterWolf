@@ -1,0 +1,347 @@
+// import Formula, part 5 (the formula plan): the hooks a program joins its own things to a book
+// with, in a notebook shaped as Snips': tables T1 and T2 reading each other, a math section M1
+// (M1.rate, M1.f(5)) and a Snippy block S1 (S1.double(A1)) reached through the book's resolver,
+// what is no formula worked out as Snippy (Snips' fallback), the program's own functions (one of
+// them volatile), and values of its own: a styled value, whose look stays in its cell, and text
+// with a picture, handed on whole.
+import Formula.*
+import Snippy.*
+
+// A look a value brings to its cell (Snips' Styled), and text with pictures among it (Rich).
+class Look(val background : string) {
+  override fun toString() : string => "bg=$background"
+}
+class Pictures(val text : string, val alt : string) {
+  override fun toString() : string => "Pictures($alt)"
+}
+
+// One VM for every Snippy block and one-liner: the runtime is compiled into it once.
+val vm = ScriptVM()
+
+// A Snippy block run in `vm`: its functions called by name, with values a script takes.
+fun startSnippy(source : string, name : string) : RunningScript {
+  val module = name.replace(".py", "")
+  val ww = pyTranslate(source, name, false) +
+    "\nfun call(name : string, args : List<any?>) : any? { pyImportFile(pyModule_$module); return pyCallV(pyModule_$module.get(name), args, null) }\n"
+  return vm.compile(ww, name = module + ".ww").start()
+}
+
+// A formula's value as Snippy takes it (Snips' snippyLiteral): a whole number as an int, a
+// vector as a list, empty as None; null for an error.
+fun toSnippy(v : FormulaValue) : any? {
+  val p = v is OtherValue and (v as OtherValue).plain != null ? (v as OtherValue).plain!! : v
+  return when (p) {
+    is NumberValue -> p.value == Math.floor(p.value).toFloat() and Math.abs(p.value) < 1e15 ? p.value.toInt() : p.value
+    is TextValue -> p.value
+    is BoolValue -> p.value
+    is MatrixValue -> p.rowCount <= 1 or p.columnCount <= 1 ? p.flatten().map { toSnippy(it) } : p.rows.map { row -> row.map { toSnippy(it) } }
+    is ErrorValue -> null
+    else -> p == EmptyValue ? null : p.toString()
+  }
+}
+
+// The literal a value is in a Snippy one-liner.
+fun snippyLiteral(v : FormulaValue) : string? {
+  val x = toSnippy(v)
+  if (x == null) { return v is ErrorValue ? null : "None" }
+  return pyRepr(x)
+}
+
+// The notebook's blocks, as the book's resolver: math sections (lines "x = formula" and
+// "f(a, b) = formula", worked out from the book's top) and Snippy blocks.
+class Notebook(val book : Workbook) : FormulaResolver {
+  val sections : open Map<string, List<string>> = {:}
+  val scripts : open Map<string, RunningScript> = {:}
+  private val busy : open Set<string> = Set<string>()
+  // How many times a section's line has been worked out.
+  var linesWorkedOut = 0
+
+  fun section(id : string, lines : List<string>) {
+    sections[id.lower()] = lines
+    book.resolverChanged(id)
+  }
+
+  fun script(id : string, source : string) {
+    scripts[id.lower()] = startSnippy(source, id.lower() + ".py")
+    book.resolverChanged(id)
+  }
+
+  // The line of section `id` defining `name`: its parameters and its formula.
+  fun definition(id : string, name : string) : Pair<List<string>, string>? {
+    for (line in sections[id] ?: []) {
+      val eq = line.indexOf('=')
+      val head = line[0..<eq].trim()
+      val open = head.indexOf('(')
+      val n = open < 0 ? head : head[0..<open]
+      if (n.lower() != name.lower()) { continue }
+      val params = open < 0 ? [] : head[open + 1..<head.size - 1].split(",").map { it.trim() }.filter { it != "" }
+      return Pair(params, line[eq + 1..].trim())
+    }
+    return null
+  }
+
+  // The section's variable `name` (null where it has none), worked out from the book's top with
+  // the section's own names and functions first; one that needs itself is #CIRC!.
+  fun variable(id : string, name : string) : FormulaValue? {
+    val d = definition(id, name)
+    if (d == null or !d!!.first.isEmpty()) { return null }
+    val key = "$id.${name.lower()}"
+    if (key in busy) { return ErrorValue.circular() }
+    busy.add(key)
+    linesWorkedOut += 1
+    val v = book.evaluate(d!!.second, null, SectionScope(this, id, {:}))
+    busy.remove(key)
+    return v
+  }
+
+  // The section's function `name` called with `arguments` (null where it has none).
+  fun function(id : string, name : string, arguments : List<FormulaValue>) : FormulaValue? {
+    val d = definition(id, name)
+    if (d == null or d!!.first.isEmpty()) { return null }
+    if (arguments.size != d!!.first.size) { return ErrorValue("#VALUE!", "$name takes ${d!!.first.size}") }
+    val params : open Map<string, FormulaValue> = {:}
+    for (i, p) in d!!.first.withIndex() { params[p.lower()] = arguments[i] }
+    linesWorkedOut += 1
+    return book.evaluate(d!!.second, null, SectionScope(this, id, params))
+  }
+
+  override fun reference(path : List<string>, sheet : Sheet?) : FormulaValue? {
+    if (path.size != 2 or !(path[0].lower() in sections.keys)) { return null }
+    return variable(path[0].lower(), path[1])
+  }
+
+  override fun call(path : List<string>, arguments : List<FormulaValue>, sheet : Sheet?) : FormulaValue? {
+    if (path.size != 2) { return null }
+    val id = path[0].lower()
+    val script = scripts[id]
+    if (script != null) {
+      try {
+        return Formula.valueOf(script!!.call("call", [path[1], arguments.map { toSnippy(it) }]))
+      } catch (e : ScriptException) {
+        return ErrorValue("#ERR!", e.message)
+      }
+    }
+    if (!(id in sections.keys)) { return null }
+    return function(id, path[1], arguments)
+  }
+
+  // Snips' fallback: a formula the engine cannot work out (an unknown name, or no formula at all)
+  // as a one-line Snippy expression, its cell references worked out first.
+  override fun fallback(formula : string, error : FormulaValue, sheet : Sheet, column : int, row : int) : FormulaValue? {
+    val errors = error is MatrixValue ? (error as MatrixValue).flatten() : [error]
+    if (!errors.any { it is ErrorValue and ((it as ErrorValue).code.startsWith("#NAME?") or (it as ErrorValue).code.startsWith("#ERR!")) }) { return null }
+    var bad = false
+    val expression = Regex("\\b(?:[A-Za-z][A-Za-z0-9]*\\.)?\\$?[A-Z]{1,3}\\$?[0-9]+\\b").replace(formula) { m ->
+      val literal = snippyLiteral(book.evaluate(m.value, sheet))
+      if (literal == null) { bad = true }
+      literal ?: "None"
+    }
+    if (bad) { return null }
+    try {
+      val line = startSnippy("def cell():\n    return $expression\n", "line.py")
+      return Formula.valueOf(line.call("call", ["cell", []]))
+    } catch (e : ScriptError) {
+      return null
+    } catch (e : ScriptException) {
+      return null
+    }
+  }
+}
+
+// Inside a section's line: its parameters, then the section's own variables and functions.
+class SectionScope(val notebook : Notebook, val id : string, val params : Map<string, FormulaValue>) : FormulaResolver {
+  override fun reference(path : List<string>, sheet : Sheet?) : FormulaValue? {
+    if (path.size != 1) { return null }
+    return params[path[0].lower()] ?: notebook.variable(id, path[0])
+  }
+
+  override fun call(path : List<string>, arguments : List<FormulaValue>, sheet : Sheet?) : FormulaValue? =>
+    path.size == 1 ? notebook.function(id, path[0], arguments) : null
+}
+
+val book = Workbook()
+val t1 = book.sheet("T1")
+val t2 = book.sheet("T2")
+val notebook = Notebook(book)
+book.resolver = notebook
+
+// ---- Tables reading each other ----
+t1["A1"] = 10
+t1["A2"] = 32
+t1["A3"] = "=SUM(A1:A2)"
+t2["A1"] = "=T1.A3 * 2"
+t1["B1"] = "=T2.A1 + 1"
+print("${t2.value("A1")} ${t1.value("B1")}")
+// expect: 84 85
+
+// ---- A math section through the resolver ----
+notebook.section("M1", ["rate = T1.A1 / 100", "f(y) = y^2 + rate", "g(a, b) = f(a) * b", "loop = T2.F1 + 1", "p = q", "q = p"])
+t2["B1"] = "=M1.f(5)"
+t2["B2"] = "=M1.rate"
+t2["B3"] = "=M1.g(2, 10)"
+t2["B4"] = "=M1.nothing"
+t2["B5"] = "=M1.f(1, 2)"
+t2["B6"] = "=m1.F(3) + M1.RATE"
+t2["F1"] = "=M1.loop"
+t2["B7"] = "=M1.p"
+t2["B8"] = "=SUM(M1.f(1), M1.f(2))"
+print(["B1", "B2", "B3", "B4", "B5", "B6", "F1", "B7", "B8"].map { t2.value(it).toString() }.join(" "))
+// expect: 25.1 0.1 41 #REF! #VALUE! 9.2 #CIRC! #CIRC! 5.2
+
+// A cell the section reads changes: what read the section through it is worked out again, and
+// only that.
+t2["Z9"] = "=1 + 1"
+print(t2.value("Z9"))
+val before = book.formulasWorkedOut
+t1["A1"] = 20
+print(["B1", "B2", "B3", "B6", "B8"].map { t2.value(it).toString() }.join(" "))
+print(t2.value("Z9"))
+print(book.formulasWorkedOut - before)
+// expect: 2
+// expect: 25.2 0.2 42 9.4 5.4
+// expect: 2
+// expect: 5
+
+// The section's lines change: the program says so, and what asked M1 is worked out again.
+notebook.section("M1", ["rate = T1.A1 / 10", "f(y) = y^2 + rate", "g(a, b) = f(a) * b", "loop = T2.F1 + 1", "p = 1", "q = p"])
+print(["B1", "B2", "B7"].map { t2.value(it).toString() }.join(" "))
+// expect: 27 2 1
+
+// A name standing for a section's value.
+book.setName("tax", "M1.rate * 2")
+t2["B9"] = "=tax + 1"
+print(t2.value("B9"))
+// expect: 5
+
+// Rows inserted in T1: the book's own formulas follow; the section's lines are the program's,
+// moved with FormulaReferences.
+t1.insertRows(0)
+notebook.section("M1", notebook.sections["m1"]!!.map { line ->
+  val eq = line.indexOf('=')
+  line[0..eq] + FormulaReferences.shift(line[eq + 1..], "T1", FormulaAxis.rows, 0, 1, null)
+})
+print(notebook.sections["m1"]!![0])
+print("${t2.value("A1")} ${t2.value("B2")} ${t1.source("B2")}")
+// expect: rate = T1.A2 / 10
+// expect: 104 2 =T2.A1 + 1
+
+// ---- A Snippy block's functions from cells ----
+notebook.script("S1", "def double(n):\n    return n * 2\n\ndef greet(s):\n    return 'hi ' + s\n\ndef mean(xs):\n    return sum(xs) / len(xs)\n\ndef broken():\n    return 1 / 0\n")
+t2["C1"] = "=S1.double(T1.A2)"
+t2["C2"] = "=S1.greet(\"you\")"
+t2["C3"] = "=S1.mean(T1.A2:A3)"
+t2["C4"] = "=S1.nope()"
+t2["C5"] = "=S1.broken()"
+print(["C1", "C2", "C3"].map { t2.value(it).toString() }.join(" "))
+print(t2.value("C4").toString() + " " + (t2.value("C4") as ErrorValue).detail!!.contains("not callable"))
+print(t2.value("C5").toString() + " " + (t2.value("C5") as ErrorValue).detail!!.contains("ZeroDivisionError"))
+t1["A2"] = 4
+print(["C1", "C3"].map { t2.value(it).toString() }.join(" "))
+// expect: 40 hi you 26
+// expect: #ERR! true
+// expect: #ERR! true
+// expect: 8 18
+
+// ---- What is no formula, as Snippy ----
+t1["D1"] = "=sorted([3, 1, 2])"
+t1["D2"] = "=[x * x for x in range(4)]"
+t1["D3"] = "=sum(x for x in [A2, A3])"
+t1["D4"] = "=1 / 0"
+t1["D5"] = "=nothing_here + 1"
+print(["D1", "D2", "D3", "D4", "D5"].map { t1.value(it).toString() }.join(" "))
+t1["A3"] = 6
+print(t1.value("D3"))
+// expect: [1, 2, 3] [0, 1, 4, 9] 36 #DIV/0! #NAME? 'nothing_here'
+// expect: 10
+
+// ---- The program's functions ----
+book.functions.add(FormulaFunctionInfo("damage", "Game", "DAMAGE(hit, armour)", "A hit after armour.")) { args ->
+  args[0].number * (1.0 - args[1].number)
+}
+var tick = 1
+book.functions.add("TICK", volatile = true) { args -> tick }
+book.functions.add("STYLED") { args -> OtherValue(Look(args[1].text), args[0] is OtherValue ? (args[0] as OtherValue).plain : args[0], true) }
+book.functions.add("LOOK") { args -> args[0] is OtherValue and (args[0] as OtherValue).value is Look ? ((args[0] as OtherValue).value as Look).background : "none" }
+t2["D1"] = "=DAMAGE(100, 0.25)"
+t2["D2"] = "=TICK() * 2"
+t2["D3"] = "=D2 + 1"
+print("${t2.value("D1")} ${t2.value("D2")} ${t2.value("D3")} ${book.functions.info("damage")!!.signature}")
+tick = 5
+print(t2.value("D2"))
+t1["Z1"] = 0
+print("${t2.value("D2")} ${t2.value("D3")}")
+// expect: 75 2 3 DAMAGE(hit, armour)
+// expect: 2
+// expect: 10 11
+
+// ---- Values of the program's own ----
+// A styled value: its look stays in its cell; what reads the cell reads the number.
+t1["E1"] = "=STYLED(A3 * 2, \"f00\")"
+t1["E2"] = "=E1 + 1"
+t1["E3"] = "=E1"
+t1["E4"] = "=IF(E2 > 0, STYLED(5, \"0f0\"), 0)"
+t1["E5"] = "=MAX(STYLED(7, \"00f\"), 3)"
+t1["E6"] = "=LOOK(STYLED(1, \"abc\")) & \" \" & LOOK(E1)"
+t1["E7"] = "=STYLED(9, \"111\") & \"!\""
+for (ref in ["E1", "E2", "E3", "E4", "E5", "E6", "E7"]) {
+  val v = t1.value(ref)
+  print("$ref $v ${v is OtherValue ? (v as OtherValue).value.toString() : "plain"}")
+}
+// expect: E1 12 bg=f00
+// expect: E2 13 plain
+// expect: E3 12 plain
+// expect: E4 5 bg=0f0
+// expect: E5 7 plain
+// expect: E6 abc none plain
+// expect: E7 9! plain
+
+// Text with a picture: handed on whole by =F1 and out of IF; anything else works with its text.
+t1["F1"] = OtherValue(Pictures("a ￼ b", "cat"), TextValue("a cat b"))
+t1["F2"] = "=F1"
+t1["F3"] = "=IF(TRUE, F1, \"\")"
+t1["F4"] = "=LEN(F1)"
+t1["F5"] = "=UPPER(F1)"
+t1["F6"] = "=F1 = \"A CAT B\""
+t1["F7"] = "=F1 * 2"
+for (ref in ["F1", "F2", "F3", "F4", "F5", "F6", "F7"]) {
+  val v = t1.value(ref)
+  print("$ref $v ${v is OtherValue ? (v as OtherValue).value.toString() : "plain"}")
+}
+// expect: F1 a cat b Pictures(cat)
+// expect: F2 a cat b Pictures(cat)
+// expect: F3 a cat b Pictures(cat)
+// expect: F4 7 plain
+// expect: F5 A CAT B plain
+// expect: F6 TRUE plain
+// expect: F7 #VALUE! plain
+
+// A value with no plain one: carried, but #VALUE! to work with.
+t1["G1"] = OtherValue(Look("x"))
+t1["G2"] = "=G1"
+t1["G3"] = "=G1 + 1"
+print("${t1.value("G2")} ${t1.value("G3")}")
+// expect: bg=x #VALUE!
+
+// ---- No resolver ----
+book.resolver = null
+print("${t2.value("B2")} ${t2.value("B1")} ${t2.value("C1")} ${t1.value("D1")}")
+// expect: #REF! #NAME? #NAME? #NAME?
+
+// Every cell as a book worked out anew gives it.
+book.resolver = notebook
+val all : open List<string> = []
+for (s in book.sheets) { for (ref in s.refs) { all.add("${s.name}.$ref ${s.value(ref)}") } }
+book.recalculate()
+var same = true
+for (s in book.sheets) {
+  for (ref in s.refs) {
+    val again = "${s.name}.$ref ${s.value(ref)}"
+    if (!(again in all)) {
+      print("differs: $again")
+      same = false
+    }
+  }
+}
+print(same)
+// expect: true
+vm.stop()
