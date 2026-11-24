@@ -22,6 +22,9 @@ class Checker;
 // Snippy files (.py, .snippy), made into WinterWolf source as they are read (snippy.cpp).
 bool isSnippyPath(const std::string& path);
 std::string translateSnippy(const std::string& path, const std::string& name, const std::string& source, bool main);
+// The files of Snippy's translator (lib/Snippy, its Text and Translator folders): what a Snippy
+// file is made into depends on them, as on the file itself.
+std::vector<std::string> snippyTranslatorFiles();
 
 struct GlobalName {
     enum Visibility : uint8_t { Public, Internal, Private };
@@ -227,6 +230,7 @@ private:
     std::unordered_map<std::string, std::unique_ptr<std::vector<StmtPtr>>> parsed_;
     std::vector<std::unique_ptr<std::vector<StmtPtr>>> sources_;
     std::vector<SourceRead> sourcesRead_;
+    bool snippyTranslatorRead_ = false;  // the translator's files are among sourcesRead_
     std::vector<Program::Source> rawSources_;  // each file's text as read, for keepSourcesIn
     bool reusingUnits_ = true;                 // false in compileAgain
     // compileAgain's: the sources the program carries, which its later compiles read too.

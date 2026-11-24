@@ -1,0 +1,532 @@
+import Snippy.Text.*
+// An expression written back as source, as CPython 3.14's ast.unparse writes it (its
+// _ast_unparse.Unparser, the expression part): parentheses only where the precedence asks for
+// them, strings and numbers as repr() writes them. It gives annotations their text (the STRING
+// format of annotationlib, and `from __future__ import annotations`).
+
+// Python's precedences, lowest first (_ast_unparse._Precedence).
+internal val __upNamedExpr = 1
+internal val __upTuple = 2
+internal val __upYield = 3
+internal val __upTest = 4
+internal val __upOr = 5
+internal val __upAnd = 6
+internal val __upNot = 7
+internal val __upCmp = 8
+internal val __upExpr = 9  // also |
+internal val __upBXor = 10
+internal val __upBAnd = 11
+internal val __upShift = 12
+internal val __upArith = 13
+internal val __upTerm = 14
+internal val __upFactor = 15
+internal val __upPower = 16
+internal val __upAwait = 17
+internal val __upAtom = 18
+
+internal fun __upNext(p : int) : int => p < __upAtom ? p + 1 : p
+
+// `e` as source, `p` the precedence of where it stands (TEST at the top, as ast.unparse has it).
+fun pyUnparse(e : PyExpr) : string {
+  val sb = StringBuilder()
+  __PyUnparser(sb).expr(e, __upTest)
+  return sb.toString()
+}
+
+internal fun __upBinOp(op : PyOperator) : string => when (op) {
+  PyOperator.Add -> "+"
+  PyOperator.Sub -> "-"
+  PyOperator.Mult -> "*"
+  PyOperator.MatMult -> "@"
+  PyOperator.Div -> "/"
+  PyOperator.Mod -> "%"
+  PyOperator.Pow -> "**"
+  PyOperator.LShift -> "<<"
+  PyOperator.RShift -> ">>"
+  PyOperator.BitOr -> "|"
+  PyOperator.BitXor -> "^"
+  PyOperator.BitAnd -> "&"
+  PyOperator.FloorDiv -> "//"
+}
+
+internal fun __upBinPrec(op : PyOperator) : int => when (op) {
+  PyOperator.Add, PyOperator.Sub -> __upArith
+  PyOperator.Mult, PyOperator.MatMult, PyOperator.Div, PyOperator.Mod, PyOperator.FloorDiv -> __upTerm
+  PyOperator.LShift, PyOperator.RShift -> __upShift
+  PyOperator.BitOr -> __upExpr
+  PyOperator.BitXor -> __upBXor
+  PyOperator.BitAnd -> __upBAnd
+  PyOperator.Pow -> __upPower
+}
+
+internal fun __upCmpOp(op : PyCmpOp) : string => when (op) {
+  PyCmpOp.Eq -> "=="
+  PyCmpOp.NotEq -> "!="
+  PyCmpOp.Lt -> "<"
+  PyCmpOp.LtE -> "<="
+  PyCmpOp.Gt -> ">"
+  PyCmpOp.GtE -> ">="
+  PyCmpOp.Is -> "is"
+  PyCmpOp.IsNot -> "is not"
+  PyCmpOp.In -> "in"
+  PyCmpOp.NotIn -> "not in"
+}
+
+internal val __upSingleQuotes : List<string> = ["'", "\""]
+internal val __upMultiQuotes : List<string> = ["\"\"\"", "'''"]
+internal val __upAllQuotes : List<string> = ["'", "\"", "\"\"\"", "'''"]
+
+internal class __PyUnparser(val out : StringBuilder) {
+  fun write(s : string) { out.append(s) }
+
+  // `inner` between parentheses where `cond`.
+  fun parens(cond : bool, inner : () -> unit) {
+    if (cond) { write("(") }
+    inner()
+    if (cond) { write(")") }
+  }
+
+  // items separated by ", ", a single one followed by ",".
+  fun items(xs : List<PyExpr>, p : int) {
+    if (xs.size == 1) {
+      expr(xs[0], p)
+      write(",")
+      return
+    }
+    for (i, x) in xs.withIndex() {
+      if (i > 0) { write(", ") }
+      expr(x, p)
+    }
+  }
+
+  fun list(xs : List<PyExpr>, p : int) {
+    for (i, x) in xs.withIndex() {
+      if (i > 0) { write(", ") }
+      expr(x, p)
+    }
+  }
+
+  fun constant(v : any?) {
+    if (v is float) {
+      write(pyRepr(v).replace("inf", "1e309").replace("nan", "(1e309-1e309)"))
+    } else if (v is Complex) {
+      write(pyRepr(v).replace("inf", "1e309").replace("nan", "(1e309-1e309)"))
+    } else if (v == PyEllipsis) {
+      write("...")
+    } else {
+      write(pyRepr(v))
+    }
+  }
+
+  fun expr(e : PyExpr, p : int) {
+    when (e) {
+      is PyName -> write((e as PyName).id)
+      is PyConstant -> {
+        val c = e as PyConstant
+        if (c.kind == "u") { write("u") }
+        constant(c.value)
+      }
+      is PyNamedExpr -> {
+        val n = e as PyNamedExpr
+        parens(p > __upNamedExpr) {
+          expr(n.target, __upAtom)
+          write(" := ")
+          expr(n.value, __upAtom)
+        }
+      }
+      is PyAwait -> parens(p > __upAwait) {
+        write("await ")
+        expr((e as PyAwait).value, __upAtom)
+      }
+      is PyYield -> {
+        val y = e as PyYield
+        parens(p > __upYield) {
+          write("yield")
+          if (y.value != null) {
+            write(" ")
+            expr(y.value!!, __upAtom)
+          }
+        }
+      }
+      is PyYieldFrom -> parens(p > __upYield) {
+        write("yield from ")
+        expr((e as PyYieldFrom).value, __upAtom)
+      }
+      is PyListExpr -> {
+        write("[")
+        list((e as PyListExpr).elts, __upTest)
+        write("]")
+      }
+      is PyTuple -> {
+        val t = e as PyTuple
+        parens(t.elts.isEmpty() or p > __upTuple) { items(t.elts, __upTest) }
+      }
+      is PySet -> {
+        val s = e as PySet
+        if (s.elts.isEmpty()) { write("{*()}") } else {
+          write("{")
+          list(s.elts, __upTest)
+          write("}")
+        }
+      }
+      is PyDict -> {
+        val d = e as PyDict
+        write("{")
+        for (i, k) in d.keys.withIndex() {
+          if (i > 0) { write(", ") }
+          if (k == null) {
+            write("**")
+            expr(d.values[i], __upExpr)
+          } else {
+            expr(k!!, __upTest)
+            write(": ")
+            expr(d.values[i], __upTest)
+          }
+        }
+        write("}")
+      }
+      is PyListComp -> {
+        val c = e as PyListComp
+        write("[")
+        expr(c.elt, __upTest)
+        generators(c.generators)
+        write("]")
+      }
+      is PyGeneratorExp -> {
+        val c = e as PyGeneratorExp
+        write("(")
+        expr(c.elt, __upTest)
+        generators(c.generators)
+        write(")")
+      }
+      is PySetComp -> {
+        val c = e as PySetComp
+        write("{")
+        expr(c.elt, __upTest)
+        generators(c.generators)
+        write("}")
+      }
+      is PyDictComp -> {
+        val c = e as PyDictComp
+        write("{")
+        expr(c.key, __upTest)
+        write(": ")
+        expr(c.value, __upTest)
+        generators(c.generators)
+        write("}")
+      }
+      is PyIfExp -> {
+        val c = e as PyIfExp
+        parens(p > __upTest) {
+          expr(c.body, __upNext(__upTest))
+          write(" if ")
+          expr(c.test, __upNext(__upTest))
+          write(" else ")
+          expr(c.orelse, __upTest)
+        }
+      }
+      is PyUnaryOpExpr -> {
+        val u = e as PyUnaryOpExpr
+        val op = when (u.op) {
+          PyUnaryOp.Invert -> "~"
+          PyUnaryOp.Not -> "not"
+          PyUnaryOp.UAdd -> "+"
+          PyUnaryOp.USub -> "-"
+        }
+        val prec = u.op == PyUnaryOp.Not ? __upNot : __upFactor
+        parens(p > prec) {
+          write(op)
+          if (prec != __upFactor) { write(" ") }
+          expr(u.operand, prec)
+        }
+      }
+      is PyBinOp -> {
+        val b = e as PyBinOp
+        val prec = __upBinPrec(b.op)
+        val right = b.op == PyOperator.Pow
+        parens(p > prec) {
+          expr(b.left, right ? __upNext(prec) : prec)
+          write(" ${__upBinOp(b.op)} ")
+          expr(b.right, right ? prec : __upNext(prec))
+        }
+      }
+      is PyCompare -> {
+        val c = e as PyCompare
+        parens(p > __upCmp) {
+          expr(c.left, __upNext(__upCmp))
+          for (i, o) in c.ops.withIndex() {
+            write(" ${__upCmpOp(o)} ")
+            expr(c.comparators[i], __upNext(__upCmp))
+          }
+        }
+      }
+      is PyBoolOpExpr -> {
+        val b = e as PyBoolOpExpr
+        var prec = b.op == PyBoolOp.And ? __upAnd : __upOr
+        parens(p > prec) {
+          for (i, v) in b.values.withIndex() {
+            if (i > 0) { write(b.op == PyBoolOp.And ? " and " : " or ") }
+            prec = __upNext(prec)
+            expr(v, prec)
+          }
+        }
+      }
+      is PyAttribute -> {
+        val a = e as PyAttribute
+        expr(a.value, __upAtom)
+        val v = a.value
+        if (v is PyConstant and ((v as PyConstant).value is int or (v as PyConstant).value is BigInt)) { write(" ") }
+        write(".")
+        write(a.attr)
+      }
+      is PyCall -> {
+        val c = e as PyCall
+        expr(c.func, __upAtom)
+        write("(")
+        var comma = false
+        for a in c.args {
+          if (comma) { write(", ") } else { comma = true }
+          expr(a, __upTest)
+        }
+        for k in c.keywords {
+          if (comma) { write(", ") } else { comma = true }
+          keyword(k)
+        }
+        write(")")
+      }
+      is PySubscript -> {
+        val s = e as PySubscript
+        expr(s.value, __upAtom)
+        write("[")
+        val sl = s.slice
+        if (sl is PyTuple and (sl as PyTuple).elts.isNotEmpty()) { items((sl as PyTuple).elts, __upTest) } else { expr(sl, __upTest) }
+        write("]")
+      }
+      is PyStarred -> {
+        write("*")
+        expr((e as PyStarred).value, __upExpr)
+      }
+      is PySlice -> {
+        val s = e as PySlice
+        if (s.lower != null) { expr(s.lower!!, __upTest) }
+        write(":")
+        if (s.upper != null) { expr(s.upper!!, __upTest) }
+        if (s.step != null) {
+          write(":")
+          expr(s.step!!, __upTest)
+        }
+      }
+      is PyLambda -> {
+        val l = e as PyLambda
+        parens(p > __upTest) {
+          write("lambda")
+          val sb = StringBuilder()
+          __PyUnparser(sb).arguments(l.args)
+          val text = sb.toString()
+          if (text.isNotEmpty()) { write(" " + text) }
+          write(": ")
+          expr(l.body, __upTest)
+        }
+      }
+      is PyJoinedStr -> ftstring((e as PyJoinedStr).values, "f")
+      is PyTemplateStr -> ftstring((e as PyTemplateStr).values, "t")
+      is PyFormattedValue -> {
+        val f = e as PyFormattedValue
+        interpolation(f.value, null, f.conversion, f.formatSpec)
+      }
+      is PyInterpolation -> {
+        val f = e as PyInterpolation
+        interpolation(f.value, f.text, f.conversion, f.formatSpec)
+      }
+      else -> write("...")
+    }
+  }
+
+  fun generators(gs : List<PyComprehension>) {
+    for g in gs {
+      write(g.isAsync != 0 ? " async for " : " for ")
+      expr(g.target, __upTuple)
+      write(" in ")
+      expr(g.iter, __upNext(__upTest))
+      for c in g.ifs {
+        write(" if ")
+        expr(c, __upNext(__upTest))
+      }
+    }
+  }
+
+  fun keyword(k : PyKeyword) {
+    if (k.arg == null) { write("**") } else { write(k.arg!! + "=") }
+    expr(k.value, __upTest)
+  }
+
+  fun arg(a : PyArg) {
+    write(a.arg)
+    if (a.annotation != null) {
+      write(": ")
+      expr(a.annotation!!, __upTest)
+    }
+  }
+
+  fun arguments(a : PyArguments) {
+    var first = true
+    val all = a.posonlyargs + a.args
+    val missing = all.size - a.defaults.size
+    for (i, x) in all.withIndex() {
+      if (first) { first = false } else { write(", ") }
+      arg(x)
+      if (i >= missing) {
+        write("=")
+        expr(a.defaults[i - missing], __upTest)
+      }
+      if (i + 1 == a.posonlyargs.size) { write(", /") }
+    }
+    if (a.vararg != null or a.kwonlyargs.isNotEmpty()) {
+      if (first) { first = false } else { write(", ") }
+      write("*")
+      if (a.vararg != null) {
+        write(a.vararg!!.arg)
+        if (a.vararg!!.annotation != null) {
+          write(": ")
+          expr(a.vararg!!.annotation!!, __upTest)
+        }
+      }
+    }
+    for (i, k) in a.kwonlyargs.withIndex() {
+      write(", ")
+      arg(k)
+      val d = a.kwDefaults[i]
+      if (d != null) {
+        write("=")
+        expr(d!!, __upTest)
+      }
+    }
+    if (a.kwarg != null) {
+      if (first) { first = false } else { write(", ") }
+      write("**" + a.kwarg!!.arg)
+      if (a.kwarg!!.annotation != null) {
+        write(": ")
+        expr(a.kwarg!!.annotation!!, __upTest)
+      }
+    }
+  }
+
+  // ---- f-strings and t-strings ----
+
+  fun ftstring(values : List<PyExpr>, prefix : string) {
+    write(prefix)
+    val parts : open List<Pair<string, bool>> = []
+    for v in values {
+      val sb = StringBuilder()
+      __PyUnparser(sb).ftInner(v, false)
+      parts.add(Pair(sb.toString(), v is PyConstant))
+    }
+    var quotes : List<string> = __upAllQuotes
+    val newParts : open List<string> = []
+    var fallback = false
+    for (value, isConstant) in parts {
+      var v = value
+      if (isConstant) {
+        val (escaped, q) = __upStrLiteral(value, quotes, true)
+        if (!q.any { it in quotes }) {
+          fallback = true
+          break
+        }
+        v = escaped
+        quotes = q
+      } else {
+        if (value.contains("\n")) { quotes = quotes.filter { it in __upMultiQuotes } }
+        val q = quotes.filter { !value.contains(it) }
+        if (q.isNotEmpty()) { quotes = q }
+      }
+      newParts.add(v)
+    }
+    if (fallback) {
+      quotes = ["'''"]
+      newParts.clear()
+      for (value, isConstant) in parts {
+        if (isConstant) {
+          val r = pyReprStr("\"" + value)
+          newParts.add(r[2..<(r.size - 1)])
+        } else {
+          newParts.add(value)
+        }
+      }
+    }
+    write(quotes[0] + newParts.join("") + quotes[0])
+  }
+
+  fun ftInner(e : PyExpr, isSpec : bool) {
+    if (e is PyJoinedStr) {
+      for v in (e as PyJoinedStr).values { ftInner(v, isSpec) }
+    } else if (e is PyConstant and (e as PyConstant).value is string) {
+      var v = ((e as PyConstant).value as string).replace("{", "{{").replace("}", "}}")
+      if (isSpec) { v = v.replace("\\", "\\\\").replace("'", "\\'").replace("\"", "\\\"").replace("\n", "\\n") }
+      write(v)
+    } else {
+      expr(e, __upTest)
+    }
+  }
+
+  fun interpolation(value : PyExpr, text : string?, conversion : int, spec : PyExpr?) {
+    write("{")
+    var x = text
+    if (x == null) {
+      val sb = StringBuilder()
+      __PyUnparser(sb).expr(value, __upNext(__upTest))
+      x = sb.toString()
+    }
+    if (x!!.startsWith("{")) { write(" ") }
+    write(x!!)
+    if (conversion != -1) { write("!" + conversion.char.toString()) }
+    if (spec != null) {
+      write(":")
+      ftInner(spec!!, true)
+    }
+    write("}")
+  }
+}
+
+// A string's literal with as few escapes as may be, and the quotes it may stand in
+// (_ast_unparse's _str_literal_helper).
+internal fun __upStrLiteral(s : string, quotes : List<string>, escapeWhitespace : bool) : Pair<string, List<string>> {
+  val sb = StringBuilder()
+  for cp in __pyCodePoints(s) {
+    if (!escapeWhitespace and (cp == 10 or cp == 9)) {
+      sb.append(pyChar(cp))
+    } else if (cp == 92 or !pyIsPrintable(cp)) {
+      sb.append(__upUnicodeEscape(cp))
+    } else {
+      sb.append(pyChar(cp))
+    }
+  }
+  var escaped = sb.toString()
+  var possible = quotes
+  if (escaped.contains("\n")) { possible = possible.filter { it in __upMultiQuotes } }
+  possible = possible.filter { !escaped.contains(it) }
+  if (possible.isEmpty()) {
+    val r = pyReprStr(s)
+    val q = quotes.firstOrNull { it.contains(r[0].toString()) } ?: r[0].toString()
+    return Pair(r[1..<(r.size - 1)], [q])
+  }
+  if (escaped.isNotEmpty()) {
+    val last = escaped[escaped.size - 1].toString()
+    // Those whose quote is not the last character first, in their order.
+    val sorted : open List<string> = possible.filter { it[0].toString() != last }.toOpenList()
+    sorted.addAll(possible.filter { it[0].toString() == last })
+    possible = sorted
+    if (possible[0][0].toString() == last) { escaped = escaped[..<(escaped.size - 1)] + "\\" + last }
+  }
+  return Pair(escaped, possible)
+}
+
+// A code point as Python's unicode_escape codec writes it.
+internal fun __upUnicodeEscape(cp : int) : string {
+  if (cp == 92) { return "\\\\" }
+  if (cp == 9) { return "\\t" }
+  if (cp == 10) { return "\\n" }
+  if (cp == 13) { return "\\r" }
+  if (cp < 0x20 or (cp >= 0x7F and cp < 0x100)) { return "\\x" + pyHex(cp, 2) }
+  if (cp < 0x10000) { return "\\u" + pyHex(cp, 4) }
+  return "\\U" + pyHex(cp, 8)
+}

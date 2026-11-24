@@ -110,6 +110,8 @@ class PyScopes(val file : string) {
   lateinit var module : PyScope
   // A SyntaxError the symbol table finds (a nonlocal with no binding, return outside a function).
   var problem : PySyntaxError? = null
+  // Inside an annotation (not in a lambda or comprehension in it).
+  private var inAnnotation = false
 
   fun make(kind : PyScopeKind, name : string, parent : PyScope?, node : PyNode?) : PyScope {
     val s = PyScope(kind, name, parent, count)
@@ -158,6 +160,7 @@ class PyScopes(val file : string) {
       is PyFunctionDef -> {
         for d in st.decoratorList { expr(d, s) }
         args(st.args, s)
+        annotations(st, s)
         bind(st.name, s)
         val f = make(PyScopeKind.Function, st.name, s, st)
         f.isCoroutine = st.isAsync
@@ -193,6 +196,7 @@ class PyScopes(val file : string) {
       }
       is PyAnnAssign -> {
         if (st.value != null) { expr(st.value!!, s) }
+        annotation(st.annotation, s)
         if (st.target is PyName) {
           if (st.value != null or s.kind != PyScopeKind.Module) { bind((st.target as PyName).id, s) }
           if (st.value == null and s.kind != PyScopeKind.Module and s.kind != PyScopeKind.Class) { s.bound.add((st.target as PyName).id) }
@@ -272,6 +276,24 @@ class PyScopes(val file : string) {
     }
   }
 
+  // A def's annotations: worked out later (PEP 649), but in the scope around it, so read there.
+  private fun annotations(st : PyFunctionDef, s : PyScope) {
+    val a = st.args
+    for p in a.posonlyargs + a.args + a.kwonlyargs { if (p.annotation != null) { annotation(p.annotation!!, s) } }
+    if (a.vararg != null and a.vararg!!.annotation != null) { annotation(a.vararg!!.annotation!!, s) }
+    if (a.kwarg != null and a.kwarg!!.annotation != null) { annotation(a.kwarg!!.annotation!!, s) }
+    if (st.returns != null) { annotation(st.returns!!, s) }
+  }
+
+  // An annotation, where a walrus, a yield and an await may not be (but for inside a lambda or a
+  // comprehension in it).
+  private fun annotation(e : PyExpr, s : PyScope) {
+    val saved = inAnnotation
+    inAnnotation = true
+    expr(e, s)
+    inAnnotation = saved
+  }
+
   // Defaults are worked out where the function is made; annotations are not (PEP 649).
   private fun args(a : PyArguments, s : PyScope) {
     for d in a.defaults { expr(d, s) }
@@ -306,6 +328,13 @@ class PyScopes(val file : string) {
   // A comprehension or generator expression: its first iterable is worked out outside it.
   private fun comprehension(node : PyExpr, gens : List<PyComprehension>, parts : List<PyExpr>, s : PyScope, genexp : bool) {
     expr(gens[0].iter, s)
+    val saved = inAnnotation
+    inAnnotation = false
+    comprehensionInside(node, gens, parts, s, genexp)
+    inAnnotation = saved
+  }
+
+  private fun comprehensionInside(node : PyExpr, gens : List<PyComprehension>, parts : List<PyExpr>, s : PyScope, genexp : bool) {
     val name = when (node) {
       is PyListComp -> "<listcomp>"
       is PySetComp -> "<setcomp>"
@@ -337,6 +366,7 @@ class PyScopes(val file : string) {
         }
       }
       is PyNamedExpr -> {
+        if (inAnnotation) { fail("named expression cannot be used within an annotation", e) }
         expr(e.value, s)
         val t = walrusScope(s, e)
         val name = (e.target as PyName).id
@@ -346,21 +376,27 @@ class PyScopes(val file : string) {
         args(e.args, s)
         val f = make(PyScopeKind.Function, "<lambda>", s, e)
         bindParams(e.args, f)
+        val saved = inAnnotation
+        inAnnotation = false
         expr(e.body, f)
+        inAnnotation = saved
       }
       is PyListComp -> comprehension(e, e.generators, [e.elt], s, false)
       is PySetComp -> comprehension(e, e.generators, [e.elt], s, false)
       is PyDictComp -> comprehension(e, e.generators, [e.key, e.value], s, false)
       is PyGeneratorExp -> comprehension(e, e.generators, [e.elt], s, true)
       is PyYield -> {
+        if (inAnnotation) { fail("yield expression cannot be used within an annotation", e) }
         markGenerator(s, e)
         if (e.value != null) { expr(e.value!!, s) }
       }
       is PyYieldFrom -> {
+        if (inAnnotation) { fail("yield expression cannot be used within an annotation", e) }
         markGenerator(s, e)
         expr(e.value, s)
       }
       is PyAwait -> {
+        if (inAnnotation) { fail("await expression cannot be used within an annotation", e) }
         expr(e.value, s)
       }
       else -> {

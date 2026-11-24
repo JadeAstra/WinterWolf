@@ -108,6 +108,7 @@ fun pyGetAttr(o : any?, name : string) : any? {
     is PyModule -> {
       val v = (o as PyModule).get(name)
       if (v !== pyUnbound) { return v }
+      if (name == "__annotations__" or name == "__annotate__") { return pyModuleAnnotation(o as PyModule, name) }
       if (name == "__dict__") { return pyGlobalsOf(o as PyModule) }
       if (name == "__name__") { return (o as PyModule).name }
       val ga = (o as PyModule).get("__getattr__")
@@ -242,6 +243,8 @@ internal fun __pyTypeGetAttr(t : PyType, name : string) : any? {
         if (v === pyUnbound) { throw pyAttributeError("type object '${t.name}' has no attribute '$name'", t, name) }
         return v
       }
+      "__annotations__" -> return pyTypeAnnotations(t)
+      "__annotate__" -> return pyTypeAnnotate(t)
 
       else -> {}
     }
@@ -302,10 +305,8 @@ internal fun __pyBuiltinAttrOrUnbound(o : any?, name : string) : any? {
           if (f.attrs == null) { f.attrs = PyDict() }
           return f.attrs
         }
-        "__annotations__" -> {
-          if (f.annotations == null and f.annotate != null) { f.annotations = f.annotate!!(); f.annotate = null }
-          return f.annotations ?: pyNewDict()
-        }
+        "__annotations__" -> return __pyFunctionAnnotations(f)
+        "__annotate__" -> return __pyFunctionAnnotate(f)
         "__closure__" -> return null
         "__code__" -> return PyCode(f.spec)
         "__globals__" -> return pyNewDict()
@@ -511,7 +512,8 @@ fun pySetAttr(o : any?, name : string, v : any?) {
         "__doc__" -> f.doc = v
         "__module__" -> f.module = v
         "__defaults__" -> f.defaults = v == null ? null : pyIterable(v)
-        "__annotations__" -> f.annotations = v
+        "__annotations__" -> __pyFunctionSetAnnotations(f, v)
+        "__annotate__" -> __pyFunctionSetAnnotate(f, v)
         "__kwdefaults__" -> {
           if (v == null) { f.kwdefaults = null } else {
             val m : open Map<string, any?> = {:}
@@ -606,6 +608,10 @@ fun pyDelAttr(o : any?, name : string) {
       if (!(o as PyModule).delete(name)) { throw pyAttributeError("module '${(o as PyModule).name}' has no attribute '$name'", o, name) }
     }
     is PyFunction -> {
+      if (name == "__annotations__") {
+        __pyFunctionSetAnnotations(o as PyFunction, null)
+        return
+      }
       val a = (o as PyFunction).attrs
       if (a == null or !a!!.remove(name)) { throw pyAttributeError("'function' object has no attribute '$name'", o, name) }
     }
@@ -719,6 +725,8 @@ fun pyTypeSetAttr(t : PyType, name : string, v : any?) {
   when (name) {
     "__name__" -> t.name = v as string
     "__qualname__" -> t.qualname = v as string
+    "__annotations__" -> __pyTypeSetAnnotations(t, v, false)
+    "__annotate__" -> __pyTypeSetAnnotate(t, v)
     else -> t.dict[name] = v
   }
   if (name == "__abstractmethods__") { __pySetAbstract(t, v) }
@@ -742,6 +750,11 @@ fun pyTypeSubclasses(t : PyType) : any? => pyNewList(t.subclassList == null ? []
 // type.__delattr__: an attribute of a class deleted, whatever its metaclass.
 fun pyTypeDelAttr(t : PyType, name : string) {
   if (t.builtin) { throw pyTypeError("cannot delete '$name' attribute of immutable type '${t.name}'") }
+  if (name == "__annotations__") {
+    __pyTypeSetAnnotations(t, null, true)
+    pyTypeChanged()
+    return
+  }
   if (!(name in t.dict.keys)) { throw pyAttributeError("type object '${t.name}' has no attribute '$name'", t, name) }
   t.dict.remove(name)
   if (name == "__abstractmethods__") { t.abstractNames = null }

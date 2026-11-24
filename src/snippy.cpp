@@ -7,6 +7,7 @@
 #include "compiler.h"
 #include "vm.h"
 
+#include <algorithm>
 #include <filesystem>
 #include <memory>
 #include <mutex>
@@ -66,6 +67,24 @@ Translator& translator() {
 }
 
 }  // namespace
+
+std::vector<std::string> snippyTranslatorFiles() {
+    namespace fs = std::filesystem;
+    std::vector<std::string> files;
+    std::error_code ec;
+    for (const std::string& library : commandLibraryPaths()) {
+        const fs::path root = fs::path(library) / "Snippy";
+        if (!fs::is_regular_file(root / "Translator" / "Translator.ww", ec)) continue;
+        for (const fs::path& dir : {root, root / "Text", root / "Translator"}) {
+            for (const auto& entry : fs::directory_iterator(dir, ec)) {
+                if (entry.is_regular_file(ec) && entry.path().extension() == ".ww") files.push_back(entry.path().string());
+            }
+        }
+        break;
+    }
+    std::sort(files.begin(), files.end());
+    return files;
+}
 
 bool isSnippyPath(const std::string& path) {
     const std::string ext = std::filesystem::path(path).extension().string();

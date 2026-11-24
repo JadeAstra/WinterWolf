@@ -103,6 +103,10 @@ internal class __PyCtx(val scope : PyScope, val parent : __PyCtx?) {
   var ns : string? = null         // the namespace being filled, in a class body
   // The loops this code is in, innermost last: the flag a break sets where the loop has an else.
   val loops : open List<string?> = []
+  // In a class body or the module: its simple annotations, in order, each with whether it is
+  // written inside a compound statement; and the set that records those of them run.
+  var anns : List<Pair<PyAnnAssign, bool>>? = null
+  var annHits : string? = null
 }
 
 class PyTranslator(val tree : PyModule, val scopes : PyScopes, val path : string, val main : bool) {
@@ -125,10 +129,27 @@ class PyTranslator(val tree : PyModule, val scopes : PyScopes, val path : string
   // Every name the module holds as a global: those it binds, and those a function says are global.
   private val globalNames : open Set<string> = Set<string>()
   private lateinit var cx : __PyCtx
+  // While an annotation is made into code: the variable of the lambda that makes annotations that
+  // holds what a name not found becomes (annotationlib's FORWARDREF format), else null.
+  private var annFr : string? = null
+  // `from __future__ import annotations`: annotations kept as their text.
+  private val futureAnnotations : bool = tree.body.any {
+    it is PyImportFrom and (it as PyImportFrom).module == "__future__" and (it as PyImportFrom).names.any { a -> a.name == "annotations" }
+  }
 
   fun run() : string {
     val m = scopes.module
     for name in ["__name__", "__file__", "__doc__"] { m.bound.add(name) }
+    // The module's annotations: its __annotate__, or under `from __future__ import annotations`
+    // its __annotations__; and __conditional_annotations__, the set of those run, for at module
+    // level every annotation counts only once run (as CPython has it: a module may be asked for
+    // its annotations before it has run them all).
+    val found : open List<Pair<PyAnnAssign, bool>> = []
+    annotationsIn(tree.body, true, found)
+    val anns = found.map { Pair(it.first, true) }
+    val annCond = anns.isNotEmpty()
+    if (anns.isNotEmpty()) { m.bound.add(futureAnnotations ? "__annotations__" : "__annotate__") }
+    if (annCond) { m.bound.add("__conditional_annotations__") }
     globalNames.addAll(m.bound)
     for s in scopes.byNode.values { globalNames.addAll(s.globals) }
     cx = __PyCtx(m, null)
@@ -138,6 +159,24 @@ class PyTranslator(val tree : PyModule, val scopes : PyScopes, val path : string
     if (tree.body.isNotEmpty() and tree.body[0] is PyExprStmt and (tree.body[0] as PyExprStmt).value is PyConstant and
         ((tree.body[0] as PyExprStmt).value as PyConstant).value is string) {
       emit("g___doc__ = " + wwString(((tree.body[0] as PyExprStmt).value as PyConstant).value as string))
+    }
+    if (annCond) {
+      cx.annHits = "g___conditional_annotations__"
+      emit("g___conditional_annotations__ = pyNewSet()")
+      cx.sure.add("__conditional_annotations__")
+    }
+    if (futureAnnotations) {
+      if (anns.isNotEmpty()) {
+        cx.anns = anns
+        emit("g___annotations__ = pyNewDict()")
+        cx.sure.add("__annotations__")
+      }
+    } else {
+      if (anns.isNotEmpty()) {
+        cx.anns = anns
+        emit("g___annotate__ = pyAnnotateFn(\"__annotate__\", ${wwString(moduleName)}, ${scopeAnnSource(anns, cx.annHits)})")
+        cx.sure.add("__annotate__")
+      }
     }
     body(tree.body)
     out.append(" }")
@@ -267,9 +306,7 @@ class PyTranslator(val tree : PyModule, val scopes : PyScopes, val path : string
         }
       }
       is PyAugAssign -> augAssign(s)
-      is PyAnnAssign -> {
-        if (s.value != null) { assign(s.target, ex(s.value!!)) }
-      }
+      is PyAnnAssign -> annAssign(s)
       is PyIf -> {
         open("if (${cond(s.test)})")
         val before = cx.sure.toSet()
@@ -345,6 +382,14 @@ class PyTranslator(val tree : PyModule, val scopes : PyScopes, val path : string
 
   // The value of `name` where it is read here.
   private fun load(name : string) : string {
+    val plain = loadPlain(name)
+    val fr = annFr
+    if (fr == null) { return plain }
+    // In an annotation, a name not found may become a forward reference.
+    return "pyAnnName($fr, ${wwString(name)}) { -> $plain }"
+  }
+
+  private fun loadPlain(name : string) : string {
     val r = cx.scope.resolve(name)
     return when (r.kind) {
       PyRefKind.Local -> name in cx.sure ? r.ww!! : "pyL(${r.ww}, ${wwString(name)})"
@@ -809,11 +854,11 @@ class PyTranslator(val tree : PyModule, val scopes : PyScopes, val path : string
     sep = true
   }
 
-  // A def's annotations as a lambda making their dict, in the order CPython gives them (its
-  // parameters as written, then return), or null where it has none.
+  // A def's annotations as a lambda making their source (PyAnnSource), in the order CPython gives
+  // them (its parameters as written, then return), or null where it has none.
   private fun annotationsOf(s : PyFunctionDef) : string? {
     val names : open List<string> = []
-    val values : open List<string> = []
+    val values : open List<PyExpr> = []
     val a = s.args
     val all : open List<PyArg> = (a.posonlyargs + a.args).toOpenList()
     if (a.vararg != null) { all.add(a.vararg!!) }
@@ -821,16 +866,112 @@ class PyTranslator(val tree : PyModule, val scopes : PyScopes, val path : string
     if (a.kwarg != null) { all.add(a.kwarg!!) }
     for p in all {
       if (p.annotation != null) {
-        names.add(wwString(p.arg))
-        values.add(ex(p.annotation!!))
+        names.add(p.arg)
+        values.add(p.annotation!!)
       }
     }
     if (s.returns != null) {
-      names.add(wwString("return"))
-      values.add(ex(s.returns!!))
+      names.add("return")
+      values.add(s.returns!!)
     }
     if (names.isEmpty()) { return null }
-    return "{ -> pyAnnotationsOf([${names.join(", ")}], [${values.join(", ")}]) }"
+    return "{ -> ${annSource(names, values, null, null)} }"
+  }
+
+  // An annotation's text: as ast.unparse writes it, a string's own text where it is one (as the
+  // STRING format of annotationlib gives it); under `from __future__ import annotations`, what
+  // CPython's compiler keeps.
+  private fun annText(e : PyExpr) : string {
+    if (!futureAnnotations and e is PyConstant and (e as PyConstant).value is string) { return (e as PyConstant).value as string }
+    return pyUnparse(e)
+  }
+
+  // The runtime's PyAnnSource of annotations: their names, their texts, which of them count only
+  // once run (with the set that records those run), and a lambda that works out the one asked for
+  // (its value, or under `from __future__ import annotations`, none: the text is the value).
+  private fun annSource(names : List<string>, exprs : List<PyExpr>, cond : List<int>?, hits : string?) : string {
+    val sb = StringBuilder()
+    sb.append("pyAnnSource([${names.map { wwString(it) }.join(", ")}], [${exprs.map { wwString(annText(it)) }.join(", ")}], ")
+    sb.append(cond == null ? "null, " : "[${cond!!.map { it.toString() }.join(", ")}], ")
+    sb.append((hits ?: "null") + ", ")
+    if (futureAnnotations) {
+      sb.append("null)")
+      return sb.toString()
+    }
+    val id = next()
+    val fr = "afr$id"
+    val ai = "ai$id"
+    val saved = annFr
+    annFr = fr
+    sb.append("{ $fr : any?, $ai : int -> when ($ai) { ")
+    for (i, e) in exprs.withIndex() { sb.append("$i -> ${ex(e)}; ") }
+    sb.append("else -> null } })")
+    annFr = saved
+    return sb.toString()
+  }
+
+  // The simple annotations of a class body or the module, in order (those in its functions and
+  // classes left out), each with whether it is inside a compound statement.
+  private fun annotationsIn(body : List<PyStmt>, inside : bool, out : open List<Pair<PyAnnAssign, bool>>) {
+    for s in body {
+      when (s) {
+        is PyAnnAssign -> if (s.simple == 1 and s.target is PyName) { out.add(Pair(s, inside)) }
+        is PyIf -> {
+          annotationsIn(s.body, true, out)
+          annotationsIn(s.orelse, true, out)
+        }
+        is PyFor -> {
+          annotationsIn(s.body, true, out)
+          annotationsIn(s.orelse, true, out)
+        }
+        is PyWhile -> {
+          annotationsIn(s.body, true, out)
+          annotationsIn(s.orelse, true, out)
+        }
+        is PyWith -> annotationsIn(s.body, true, out)
+        is PyTry -> {
+          annotationsIn(s.body, true, out)
+          for h in s.handlers { annotationsIn(h.body, true, out) }
+          annotationsIn(s.orelse, true, out)
+          annotationsIn(s.finalbody, true, out)
+        }
+        is PyMatch -> for c in s.cases { annotationsIn(c.body, true, out) }
+        else -> {}
+      }
+    }
+  }
+
+  // The annotations of a class body or the module, worked out when asked for: the source of its
+  // __annotate__, with the conditional ones' indices.
+  private fun scopeAnnSource(anns : List<Pair<PyAnnAssign, bool>>, hits : string?) : string {
+    val cond : open List<int> = []
+    for (i, p) in anns.withIndex() { if (p.second) { cond.add(i) } }
+    return annSource(anns.map { (it.first.target as PyName).id }, anns.map { it.first.annotation }, cond.isEmpty() ? null : cond, hits)
+  }
+
+  // x: T = v. The value is given; a target that is no plain name has its parts worked out; in a
+  // class body or the module the annotation is recorded as run, or under `from __future__ import
+  // annotations`, its text stored in __annotations__.
+  private fun annAssign(s : PyAnnAssign) {
+    if (s.value != null) {
+      assign(s.target, ex(s.value!!))
+    } else if (s.target is PyAttribute) {
+      emit("pyDiscard(${ex((s.target as PyAttribute).value)})")
+    } else if (s.target is PySubscript) {
+      emit("pyDiscard(${ex((s.target as PySubscript).value)})")
+      emit("pyDiscard(${ex((s.target as PySubscript).slice)})")
+    }
+    val anns = cx.anns
+    if (anns == null) { return }
+    val i = anns!!.indexOfFirst { it.first === s }
+    if (i < 0) { return }
+    if (futureAnnotations) {
+      val dict = cx.scope.kind == PyScopeKind.Class ? "${cx.ns}.get(\"__annotations__\", null)" : "g___annotations__"
+      emit("pySetItem($dict, ${wwString((s.target as PyName).id)}, ${wwString(annText(s.annotation))})")
+      if (cx.annHits != null) { emit("pyAnnHit(${cx.annHits}, $i)") }
+    } else if (anns!![i].second) {
+      emit("pyAnnHit(${cx.annHits}, $i)")
+    }
   }
 
   private fun classDef(s : PyClassDef) {
@@ -865,7 +1006,23 @@ class PyTranslator(val tree : PyModule, val scopes : PyScopes, val path : string
     cx = inner
     val classDoc = docstring(s.body)
     if (classDoc != null) { emit("$ns.set(\"__doc__\", ${wwString(classDoc!!)})") }
+    // Its annotations: an __annotate__ that works them out when asked for, the conditional ones
+    // counted once run; under `from __future__ import annotations`, __annotations__ filled as run.
+    val anns : open List<Pair<PyAnnAssign, bool>> = []
+    annotationsIn(s.body, false, anns)
+    if (anns.isNotEmpty()) {
+      inner.anns = anns
+      if (futureAnnotations) {
+        emit("pyNsSet($ns, \"__annotations__\", pyNewDict())")
+      } else if (anns.any { it.second }) {
+        inner.annHits = "ah$id"
+        emit("val ah$id = pyNewSet()")
+      }
+    }
     body(s.body)
+    if (anns.isNotEmpty() and !futureAnnotations) {
+      emit("pyNsSet($ns, \"__annotate_func__\", pyAnnotateFn(${wwString(c.qualname + ".__annotate__")}, ${wwString(moduleName)}, ${scopeAnnSource(anns, inner.annHits)}))")
+    }
     cx = outer
     out.append(" })" + tail)
     sep = true
@@ -1222,6 +1379,7 @@ class PyTranslator(val tree : PyModule, val scopes : PyScopes, val path : string
   private fun localsCall() : string {
     val s = cx.scope
     if (s.kind == PyScopeKind.Module) { return "pyGlobalsOf($moduleVal)" }
+    if (s.kind == PyScopeKind.Class and cx.ns != null) { return cx.ns!! }
     if (s.kind != PyScopeKind.Function) { return "pyNewDict()" }
     val names : open List<string> = []
     for p in s.params { if (!(p in names)) { names.add(p) } }
@@ -1242,6 +1400,7 @@ class PyTranslator(val tree : PyModule, val scopes : PyScopes, val path : string
         return "pySuper($cellName, ${cx.selfName ?: "pyUnbound"})"
       }
       if (name == "locals" and c.args.isEmpty()) { return localsCall() }
+      if (name == "dir" and c.args.isEmpty() and c.keywords.isEmpty()) { return "pyDirOfLocals(${localsCall()})" }
       if (name == "globals" and c.args.isEmpty()) { return "pyGlobalsOf($moduleVal)" }
       val direct = __pyDirectCalls[name]
       if (plain and direct != null and c.args.size >= direct!!.second and c.args.size <= direct!!.third) {

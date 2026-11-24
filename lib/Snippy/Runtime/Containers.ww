@@ -219,9 +219,71 @@ fun pyGetItem(o : any?, k : any?) : any? {
   }
 }
 
-// list[int], dict[str, int]...: what an annotation writes, kept as Python keeps it.
-class PyGenericAlias(val origin : PyType, val args : any?) : PyIdentified() {
-  override fun toString() : string => pyRepr(this)
+// list[int], dict[str, int]...: what an annotation writes, kept as Python keeps it (types.GenericAlias):
+// its origin and arguments, compared and hashed by them, written as CPython writes it, called as
+// its origin is, a base standing for its origin.
+internal lazy val __pyGenericAliasType : PyType = pyNativeType("GenericAlias", "types",
+  ["__eq__", "__hash__", "__repr__", "__call__", "__mro_entries__"], null)
+
+class PyGenericAlias(val origin : PyType, val args : any?) : PyNative() {
+  val argTuple : PyTuple = args is PyTuple ? args as PyTuple : PyTuple([args])
+  override fun pyType() : PyType => __pyGenericAliasType
+  override fun call(name : string, a : PyArgs) : any? {
+    return when (name) {
+      "__eq__" -> {
+        val o = a.pos[0]
+        if (!(o is PyGenericAlias)) { pyNotImplemented } else {
+          pyEqB(origin, (o as PyGenericAlias).origin) and pyEqB(argTuple, (o as PyGenericAlias).argTuple)
+        }
+      }
+      "__hash__" -> pyHash(origin) ^ pyHash(argTuple)
+      "__repr__" -> pyGenericAliasRepr(this)
+      "__call__" -> {
+        val r = pyCallV(origin, a.args, a.kw.isEmpty() ? null : a.kw.keys.toList())
+        try { pySetAttr(r, "__orig_class__", this) } catch (e : PyError) {}
+        r
+      }
+      "__mro_entries__" -> PyTuple([origin])
+      else -> throw pyAttributeError("'GenericAlias' object has no attribute '$name'", this, name)
+    }
+  }
+  override fun attr(name : string) : any? {
+    return when (name) {
+      "__origin__" -> origin
+      "__args__" -> argTuple
+      "__parameters__" -> pyEmptyTuple
+      "__unpacked__" -> false
+      else -> {
+        // What is not its own is its origin's, but for these (genericaliasobject.c's exceptions).
+        if (name in __pyGenericAliasOwn) { pyUnbound } else { pyGetAttrOr(origin, name, pyUnbound) }
+      }
+    }
+  }
+}
+
+internal val __pyGenericAliasOwn : Set<string> = setOf("__class__", "__bases__", "__origin__", "__args__", "__unpacked__",
+  "__parameters__", "__typing_unpacked_tuple_args__", "__mro_entries__", "__reduce_ex__", "__reduce__", "__copy__", "__deepcopy__")
+
+// How CPython writes an argument of a generic alias: ... as ..., a class by its qualified name (its
+// module before it but for builtins), a generic alias and what has neither name by its repr, a
+// list as its items between brackets.
+fun pyTypeArgRepr(p : any?) : string {
+  if (p === pyEllipsis) { return "..." }
+  if (p === pyNoneType) { return "None" }
+  if (p is open List<any?>) { return "[" + (p as List<any?>).map { pyTypeArgRepr(it) }.join(", ") + "]" }
+  if (pyGetAttrOr(p, "__origin__", pyUnbound) !== pyUnbound and pyGetAttrOr(p, "__args__", pyUnbound) !== pyUnbound) { return pyRepr(p) }
+  val qualname = pyGetAttrOr(p, "__qualname__", pyUnbound)
+  if (qualname === pyUnbound) { return pyRepr(p) }
+  val module = pyGetAttrOr(p, "__module__", null)
+  if (module == null or !(module is string)) { return pyRepr(p) }
+  if (module == "builtins") { return pyStr(qualname) }
+  return "${pyStr(module)}.${pyStr(qualname)}"
+}
+
+fun pyGenericAliasRepr(g : PyGenericAlias) : string {
+  val items = g.argTuple.items
+  val inner = items.isEmpty() ? "()" : items.map { pyTypeArgRepr(it) }.join(", ")
+  return pyTypeArgRepr(g.origin) + "[" + inner + "]"
 }
 
 fun pyGetSlice(o : any?, lower : any?, upper : any?, step : any?) : any? => pyGetItem(o, PySlice(lower, upper, step))

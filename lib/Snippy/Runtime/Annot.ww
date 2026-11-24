@@ -1,0 +1,982 @@
+import Snippy.Text.*
+// Annotations (part 5.3, step 5), as CPython 3.14 keeps them (PEP 649 and 749): a function's, a
+// class body's and a module's annotations are worked out only when asked for, by its
+// __annotate__, a function the translator writes (here a PyAnnotateFunction over a PyAnnSource).
+// __annotations__ is what __annotate__(1) gives, kept once made. annotationlib (ModAnnotationlib.ww)
+// asks the same source for the other formats: FORWARDREF, where a name not found becomes a
+// ForwardRef, and STRING, each annotation's text.
+
+// The annotations of one def, class body or module, as the translator wrote them: their names,
+// their texts (as ast.unparse writes them), the indices of those that count only once run (written
+// inside an if, a loop, a with, a try or a match) with the set that records those run, and a
+// lambda that works out annotation i, given null, or the forward context (FORWARDREF) in which a
+// name not found becomes a stringifier. Under `from __future__ import annotations`, no lambda: the
+// texts are the values.
+class PyAnnSource(val names : List<string>, val texts : List<string>, val cond : List<int>?, val hits : PySet?,
+                  val eval : ((any?, int) -> any?)?) {
+  fun present(i : int) : bool => cond == null or !(i in cond!!) or hits!!.contains(i)
+
+  // Format VALUE: each value.
+  fun values() : PyDict {
+    val d = PyDict()
+    for i in 0..<names.size {
+      if (present(i)) { d.set(names[i], eval == null ? texts[i] : eval!!(null, i)) }
+    }
+    return d
+  }
+
+  // Format STRING: each text (those not run among them too, as CPython's fake globals give them).
+  fun strings() : PyDict {
+    val d = PyDict()
+    for i in 0..<names.size { d.set(names[i], texts[i]) }
+    return d
+  }
+
+  // Format FORWARDREF: each value, a name not found in it a ForwardRef; where it fails even so, the
+  // whole annotation a ForwardRef, worked out as far as it can be.
+  fun forward(owner : any?) : PyDict {
+    val d = PyDict()
+    val isClass = owner is PyType
+    for i in 0..<names.size {
+      if (!present(i)) { continue }
+      if (eval == null) {
+        d.set(names[i], texts[i])
+        continue
+      }
+      val cx = PyAnnForward(owner, isClass)
+      var v : any? = null
+      try {
+        v = eval!!(cx, i)
+        cx.settle()
+      } catch (e : PyError) {
+        v = __pyForwardEvaluate(pyForwardRef(texts[i], null, owner, isClass), null, null, null, true)
+      }
+      d.set(names[i], v)
+    }
+    return d
+  }
+}
+
+fun pyAnnSource(names : List<string>, texts : List<string>, cond : List<int>?, hits : any?, eval : ((any?, int) -> any?)?) : PyAnnSource =>
+  PyAnnSource(names, texts, cond, hits as PySet?, eval)
+
+// A conditional annotation of a class body or module run.
+fun pyAnnHit(hits : any?, i : int) { (hits as PySet).add(i) }
+
+// A name read in an annotation: in the FORWARDREF format, one not found is a stringifier.
+fun pyAnnName(fr : any?, name : string, load : () -> any?) : any? {
+  if (fr == null) { return load() }
+  try {
+    return load()
+  } catch (e : PyError) {
+    if (!e.exc.cls.isSubtype(pyNameErrorType)) { throw e }
+    return (fr as PyAnnForward).name(name)
+  }
+}
+
+// The __annotate__ the translator writes: __annotate__(format, /), which gives the values for
+// format 1 (VALUE) and 2 (VALUE_WITH_FAKE_GLOBALS), and raises NotImplementedError for the others.
+class PyAnnotateFunction(val source : PyAnnSource, spec : PySpec) : PyFunction(spec, null, null) {
+  override fun invoke(slots : List<any?>) : any? {
+    if (pyTruth(pyGt(slots[0], 2))) { throw PyError(pyNewException(pyNotImplementedErrorType, [])) }
+    return source.values()
+  }
+}
+
+fun pyAnnotateFn(qualname : string, module : string, source : PyAnnSource) : any? =>
+  PyAnnotateFunction(source, PySpec("__annotate__", qualname, module, ["format"], 1, 1, 0, false, false, 0, 0))
+
+// A function's annotations: the lambda that makes their source, kept until asked for.
+fun pyAnnotate(f : any?, make : () -> PyAnnSource) : any? {
+  if (f is PyFunction) { (f as PyFunction).annotate = make }
+  return f
+}
+
+// What __annotate__(1) gives, checked to be a dict.
+internal fun __pyAnnValues(annotate : any?) : any? {
+  if (annotate is PyAnnotateFunction) { return (annotate as PyAnnotateFunction).source.values() }
+  val v = pyCall1(annotate, 1)
+  if (!(v is PyDict)) { throw pyTypeError("__annotate__ returned non-dict of type '${pyTypeName(v)}'") }
+  return v
+}
+
+// ---- Functions ----
+
+internal fun __pyFunctionAnnotate(f : PyFunction) : any? {
+  val make = f.annotate
+  if (f.annotateFn == null and make != null) {
+    val q = f.qualname
+    val dot = q.lastIndexOf(".")
+    val qualname = dot < 0 ? "__annotate__" : q[..<dot] + ".__annotate__"
+    f.annotateFn = pyAnnotateFn(qualname, f.module is string ? f.module as string : "__main__", make!!())
+    f.annotate = null
+  }
+  return f.annotateFn
+}
+
+internal fun __pyFunctionAnnotations(f : PyFunction) : any? {
+  if (f.annotations == null) {
+    val fn = __pyFunctionAnnotate(f)
+    f.annotations = fn != null ? __pyAnnValues(fn) : pyNewDict()
+  }
+  return f.annotations
+}
+
+internal fun __pyFunctionSetAnnotations(f : PyFunction, v : any?) {
+  if (v != null and !(v is PyDict)) { throw pyTypeError("__annotations__ must be set to a dict object") }
+  f.annotations = v
+  f.annotate = null
+  f.annotateFn = null
+}
+
+internal fun __pyFunctionSetAnnotate(f : PyFunction, v : any?) {
+  if (v != null and !pyTruth(pyCallable(v))) { throw pyTypeError("__annotate__ must be callable or None") }
+  f.annotate = null
+  f.annotateFn = v
+  if (v != null) { f.annotations = null }
+}
+
+// ---- Classes ----
+
+// type.__annotate__: the class's own (__annotate__ set on it, or __annotate_func__ as type()
+// keeps the one its body made), None kept where it has none.
+fun pyTypeAnnotate(t : PyType) : any? {
+  if (t.builtin) { throw pyAttributeError("type object '${t.name}' has no attribute '__annotate__'", t, "__annotate__") }
+  var a = t.dict["__annotate__", default = pyUnbound]
+  if (a === pyUnbound) { a = t.dict["__annotate_func__", default = pyUnbound] }
+  if (a === pyUnbound) {
+    t.dict["__annotate_func__"] = null
+    return null
+  }
+  return a
+}
+
+// type.__annotations__: the class's own (from `from __future__ import annotations`, or kept once
+// worked out), else what its __annotate__ gives, kept.
+fun pyTypeAnnotations(t : PyType) : any? {
+  if (t.builtin) { throw pyAttributeError("type object '${t.name}' has no attribute '__annotations__'", t, "__annotations__") }
+  var a = t.dict["__annotations__", default = pyUnbound]
+  if (a === pyUnbound) { a = t.dict["__annotations_cache__", default = pyUnbound] }
+  if (a !== pyUnbound) { return a }
+  val annotate = pyTypeAnnotate(t)
+  val v = annotate != null and pyTruth(pyCallable(annotate)) ? __pyAnnValues(annotate) : pyNewDict()
+  t.dict["__annotations_cache__"] = v
+  return v
+}
+
+internal fun __pyTypeSetAnnotations(t : PyType, v : any?, delete : bool) {
+  if (t.builtin) { throw pyTypeError("cannot set '__annotations__' attribute of immutable type '${t.name}'") }
+  if (delete) {
+    if (!("__annotations_cache__" in t.dict.keys) and !("__annotations__" in t.dict.keys)) {
+      throw pyAttributeError("__annotations__", t, "__annotations__")
+    }
+    __pyMapDrop(t.dict, "__annotations_cache__")
+    __pyMapDrop(t.dict, "__annotations__")
+  } else {
+    t.dict["__annotations_cache__"] = v
+  }
+  __pyMapDrop(t.dict, "__annotate_func__")
+  __pyMapDrop(t.dict, "__annotate__")
+}
+
+internal fun __pyTypeSetAnnotate(t : PyType, v : any?) {
+  if (t.builtin) { throw pyTypeError("cannot set '__annotate__' attribute of immutable type '${t.name}'") }
+  if (v != null and !pyTruth(pyCallable(v))) { throw pyTypeError("__annotate__ must be callable or None") }
+  t.dict["__annotate_func__"] = v
+  if (v != null) { __pyMapDrop(t.dict, "__annotations_cache__") }
+}
+
+internal fun __pyMapDrop(m : open Map<string, any?>, k : string) {
+  if (k in m.keys) { m.remove(k) }
+}
+
+// ---- Modules ----
+
+// A module's __annotate__ or __annotations__ where it holds none: None, or what its __annotate__
+// gives ({} without one), kept in the module.
+fun pyModuleAnnotation(m : PyModule, name : string) : any? {
+  if (name == "__annotate__") {
+    m.set("__annotate__", null)
+    return null
+  }
+  var annotate = m.get("__annotate__")
+  if (annotate === pyUnbound) {
+    annotate = null
+    m.set("__annotate__", null)
+  }
+  val v = annotate != null and pyTruth(pyCallable(annotate)) ? __pyAnnValues(annotate) : pyNewDict()
+  m.set("__annotations__", v)
+  return v
+}
+
+// ---- Forward references ----
+
+// Where FORWARDREF works an annotation out: a name not found becomes a stringifier, an object
+// that every operation on makes another, its text growing, as CPython's _Stringifier; once the
+// annotation is worked out, each becomes a ForwardRef (settle).
+class PyAnnForward(val owner : any?, val isClass : bool) {
+  // The globals its stringifiers keep: the owner's module (CPython keeps the module's dict).
+  val globals : any? = owner is PyModule ? owner : (owner == null ? null : __pyModuleNamed(pyGetAttrOr(owner, "__module__", null)))
+  val made : open List<PyObject> = []
+  var nextId = 1
+
+  fun name(n : string) : any? => stringifier(n, __saAtom, null)
+
+  fun stringifier(text : string, prec : int, extra : PyDict?) : PyObject {
+    val o = PyObject(__pyStringifierType)
+    o.value = __PyStringifierState(text, prec, this)
+    val d = o.dict!!
+    d.set("__arg__", null)
+    d.set("__forward_is_argument__", false)
+    d.set("__forward_is_class__", isClass)
+    d.set("__forward_module__", null)
+    d.set("__code__", null)
+    d.set("__ast_node__", text)
+    d.set("__globals__", globals)
+    d.set("__extra_names__", extra)
+    d.set("__cell__", null)
+    d.set("__owner__", owner)
+    made.add(o)
+    return o
+  }
+
+  fun uniqueName() : string {
+    val n = "__annotationlib_name_${nextId}__"
+    nextId += 1
+    return n
+  }
+
+  // Each stringifier made a ForwardRef, in place.
+  fun settle() {
+    for o in made {
+      val st = o.value as __PyStringifierState
+      o.cls = __pyForwardRefType
+      o.value = null
+      o.dict!!.set("__arg__", st.text)
+      o.dict!!.set("__ast_node__", null)
+    }
+  }
+}
+
+// The precedences of the stringifiers' text (_ast_unparse._Precedence's), lowest first.
+internal val __saTuple = 2
+internal val __saTest = 4
+internal val __saCmp = 8
+internal val __saExpr = 9
+internal val __saBXor = 10
+internal val __saBAnd = 11
+internal val __saShift = 12
+internal val __saArith = 13
+internal val __saTerm = 14
+internal val __saFactor = 15
+internal val __saPower = 16
+internal val __saAtom = 18
+internal fun __saNext(p : int) : int => p < __saAtom ? p + 1 : p
+
+internal class __PyStringifierState(val text : string, val prec : int, val cx : PyAnnForward)
+
+// A value as text in a stringifier's (its precedence with it): a stringifier its text; None, a
+// string, a number its repr; a dict, a list, a tuple or a set its elements'; anything else a name
+// of its own, kept in the stringifier's __extra_names__ (CPython's __convert_to_ast).
+internal fun __pyStrText(cx : PyAnnForward, v : any?, extra : PyDict) : Pair<string, int> {
+  if (v is PyObject and (v as PyObject).value is __PyStringifierState) {
+    val st = (v as PyObject).value as __PyStringifierState
+    val e = (v as PyObject).dict!!.get("__extra_names__", null)
+    if (e is PyDict) { for k in (e as PyDict).keyList() { extra.set(k, (e as PyDict).get(k, null)) } }
+    return Pair(st.text, st.prec)
+  }
+  if (v == null or v is string or v is bool or v is int or v is BigInt or v is float or v is Complex) { return Pair(pyRepr(v), __saAtom) }
+  if (v is PyDict) {
+    val d = v as PyDict
+    val parts = d.keyList().map { __pyStrWrap(cx, it, __saTest, extra) + ": " + __pyStrWrap(cx, d.get(it, null), __saTest, extra) }
+    return Pair("{" + parts.join(", ") + "}", __saAtom)
+  }
+  if (v is PyTuple or (v is List<any?> and !(v is PyTuple))) {
+    val items = v is PyTuple ? (v as PyTuple).items : v as List<any?>
+    val parts = items.map { __pyStrWrap(cx, it, __saTest, extra) }
+    if (v is PyTuple) {
+      if (parts.isEmpty()) { return Pair("()", __saAtom) }
+      return Pair(parts.size == 1 ? parts[0] + "," : parts.join(", "), __saTuple)
+    }
+    return Pair("[" + parts.join(", ") + "]", __saAtom)
+  }
+  if (v is PySet and !(v as PySet).frozen) {
+    val parts = (v as PySet).items().map { __pyStrWrap(cx, it, __saTest, extra) }
+    return Pair(parts.isEmpty() ? "{*()}" : "{" + parts.join(", ") + "}", __saAtom)
+  }
+  val n = cx.uniqueName()
+  extra.set(n, v)
+  return Pair(n, __saAtom)
+}
+
+// Its text, in parentheses where it binds more loosely than `p`.
+internal fun __pyStrWrap(cx : PyAnnForward, v : any?, p : int, extra : PyDict) : string {
+  val (t, prec) = __pyStrText(cx, v, extra)
+  return prec < p ? "(" + t + ")" : t
+}
+
+// A subscript's key as text: a tuple's items, slices as written.
+internal fun __pyStrKey(cx : PyAnnForward, k : any?, extra : PyDict) : string {
+  if (k is PySlice) {
+    val s = k as PySlice
+    var t = (s.lower == null ? "" : __pyStrWrap(cx, s.lower, __saTest, extra)) + ":" + (s.upper == null ? "" : __pyStrWrap(cx, s.upper, __saTest, extra))
+    if (s.step != null) { t += ":" + __pyStrWrap(cx, s.step, __saTest, extra) }
+    return t
+  }
+  if (k is PyTuple and (k as PyTuple).items.isNotEmpty()) {
+    val parts = (k as PyTuple).items.map { __pyStrKey(cx, it, extra) }
+    return parts.size == 1 ? parts[0] + "," : parts.join(", ")
+  }
+  return __pyStrWrap(cx, k, __saTest, extra)
+}
+
+internal fun __pyStrState(self : any?) : __PyStringifierState => (self as PyObject).value as __PyStringifierState
+
+// A stringifier of `text` from `self` and the values that went into it.
+internal fun __pyStrMake(self : any?, text : string, prec : int, extra : PyDict) : any? {
+  val st = __pyStrState(self)
+  val all = PyDict()
+  val own = (self as PyObject).dict!!.get("__extra_names__", null)
+  if (own is PyDict) { for k in (own as PyDict).keyList() { all.set(k, (own as PyDict).get(k, null)) } }
+  for k in extra.keyList() { all.set(k, extra.get(k, null)) }
+  return st.cx.stringifier(text, prec, all.keyList().isEmpty() ? null : all)
+}
+
+internal fun __pyStrBinOp(op : string, prec : int, right : bool) : PyBuiltin => pyLibMethod("_Stringifier", "binop") { self, a ->
+  val st = __pyStrState(self)
+  val extra = PyDict()
+  val other = __pyStrWrap(st.cx, a.pos[0], right ? prec : __saNext(prec), extra)
+  val me = st.prec < (right ? __saNext(prec) : prec) ? "(" + st.text + ")" : st.text
+  __pyStrMake(self, right ? me + " $op " + other : me + " $op " + other, prec, extra)
+}
+
+internal fun __pyStrRBinOp(op : string, prec : int, right : bool) : PyBuiltin => pyLibMethod("_Stringifier", "rbinop") { self, a ->
+  val st = __pyStrState(self)
+  val extra = PyDict()
+  val other = __pyStrWrap(st.cx, a.pos[0], right ? __saNext(prec) : prec, extra)
+  val me = st.prec < (right ? prec : __saNext(prec)) ? "(" + st.text + ")" : st.text
+  __pyStrMake(self, other + " $op " + me, prec, extra)
+}
+
+internal fun __pyStrCompare(op : string) : PyBuiltin => pyLibMethod("_Stringifier", "compare") { self, a ->
+  val st = __pyStrState(self)
+  val extra = PyDict()
+  val other = __pyStrWrap(st.cx, a.pos[0], __saNext(__saCmp), extra)
+  val me = st.prec < __saNext(__saCmp) ? "(" + st.text + ")" : st.text
+  __pyStrMake(self, me + " $op " + other, __saCmp, extra)
+}
+
+internal fun __pyStrUnary(op : string) : PyBuiltin => pyLibMethod("_Stringifier", "unary") { self, a ->
+  val st = __pyStrState(self)
+  __pyStrMake(self, op + (st.prec < __saFactor ? "(" + st.text + ")" : st.text), __saFactor, PyDict())
+}
+
+internal lazy val __pyStringifierType : PyType = __pyMakeStringifierType()
+
+internal fun __pyMakeStringifierType() : PyType {
+  val m : open Map<string, any?> = {:}
+  m["__getattr__"] = pyLibMethod("_Stringifier", "__getattr__") { self, a ->
+    val st = __pyStrState(self)
+    __pyStrMake(self, (st.prec < __saAtom ? "(" + st.text + ")" : st.text) + "." + pyStr(a.pos[0]), __saAtom, PyDict())
+  }
+  m["__getitem__"] = pyLibMethod("_Stringifier", "__getitem__") { self, a ->
+    val st = __pyStrState(self)
+    val extra = PyDict()
+    val key = __pyStrKey(st.cx, a.pos[0], extra)
+    __pyStrMake(self, (st.prec < __saAtom ? "(" + st.text + ")" : st.text) + "[" + key + "]", __saAtom, extra)
+  }
+  m["__call__"] = pyLibMethod("_Stringifier", "__call__") { self, a ->
+    val st = __pyStrState(self)
+    val extra = PyDict()
+    val parts : open List<string> = []
+    for x in a.pos { parts.add(__pyStrWrap(st.cx, x, __saTest, extra)) }
+    for (k, v) in a.kw { parts.add(k + "=" + __pyStrWrap(st.cx, v, __saTest, extra)) }
+    __pyStrMake(self, (st.prec < __saAtom ? "(" + st.text + ")" : st.text) + "(" + parts.join(", ") + ")", __saAtom, extra)
+  }
+  m["__iter__"] = pyLibMethod("_Stringifier", "__iter__") { self, a ->
+    val st = __pyStrState(self)
+    pyIter(PyTuple([__pyStrMake(self, "*" + (st.prec < __saExpr ? "(" + st.text + ")" : st.text), __saAtom, PyDict())]))
+  }
+  m["__repr__"] = pyLibMethod("_Stringifier", "__repr__") { self, a -> __pyStrState(self).text }
+  m["__format__"] = pyLibMethod("_Stringifier", "__format__") { self, a ->
+    throw pyTypeError("Cannot stringify annotation containing string formatting")
+  }
+  m["__hash__"] = pyLibMethod("_Stringifier", "__hash__") { self, a -> pyId(self) }
+  val ops = [Triple("add", "+", __saArith), Triple("sub", "-", __saArith), Triple("mul", "*", __saTerm), Triple("matmul", "@", __saTerm),
+             Triple("truediv", "/", __saTerm), Triple("mod", "%", __saTerm), Triple("lshift", "<<", __saShift),
+             Triple("rshift", ">>", __saShift), Triple("or", "|", __saExpr), Triple("xor", "^", __saBXor),
+             Triple("and", "&", __saBAnd), Triple("floordiv", "//", __saTerm), Triple("pow", "**", __saPower)]
+  for t in ops {
+    m["__${t.first}__"] = __pyStrBinOp(t.second, t.third, t.second == "**")
+    m["__r${t.first}__"] = __pyStrRBinOp(t.second, t.third, t.second == "**")
+  }
+  for (name, op) in [Pair("lt", "<"), Pair("le", "<="), Pair("eq", "=="), Pair("ne", "!="), Pair("gt", ">"), Pair("ge", ">=")] {
+    m["__${name}__"] = __pyStrCompare(op)
+  }
+  m["__invert__"] = __pyStrUnary("~")
+  m["__pos__"] = __pyStrUnary("+")
+  m["__neg__"] = __pyStrUnary("-")
+  return pyLibClass("_Stringifier", "annotationlib", [], m)
+}
+
+// ForwardRef(arg, ...), made from WinterWolf.
+fun pyForwardRef(arg : string, module : any?, owner : any?, isClass : bool) : PyObject {
+  val o = PyObject(__pyForwardRefType)
+  __pyForwardRefInit(o, arg, module, owner, true, isClass)
+  return o
+}
+
+internal fun __pyForwardRefInit(o : any?, arg : string, module : any?, owner : any?, isArgument : any?, isClass : any?) {
+  val d = (o as PyObject).dict!!
+  d.set("__arg__", arg)
+  d.set("__forward_is_argument__", isArgument)
+  d.set("__forward_is_class__", isClass)
+  d.set("__forward_module__", module)
+  d.set("__owner__", owner)
+  d.set("__globals__", null)
+  d.set("__cell__", null)
+  d.set("__extra_names__", null)
+  d.set("__code__", null)
+  d.set("__ast_node__", null)
+}
+
+internal fun __pyFwd(o : any?, name : string) : any? => (o as PyObject).dict!!.get(name, null)
+
+internal fun __pyForwardArg(o : any?) : string {
+  val a = __pyFwd(o, "__arg__")
+  if (a is string) { return a as string }
+  val n = __pyFwd(o, "__ast_node__")
+  if (n is string) { return n as string }
+  throw pyError(pyAssertionErrorType, "Attempted to access '__forward_arg__' on an uninitialized ForwardRef")
+}
+
+// A namespace's value for a name, pyUnbound where it has none: a module's, a dict's, a mapping's.
+internal fun __pyNsLookup(ns : any?, name : string) : any? {
+  if (ns == null) { return pyUnbound }
+  if (ns is PyModule) { return (ns as PyModule).get(name) }
+  if (ns is PyDict) { return (ns as PyDict).get(name, pyUnbound) }
+  if (!pyContains(ns, name)) { return pyUnbound }
+  return pyGetItem(ns, name)
+}
+
+internal fun __pyModuleNamed(name : any?) : any? {
+  if (!(name is string)) { return null }
+  val m = pyModules.get(name, null)
+  return m is PyModule ? m : null
+}
+
+// ForwardRef.evaluate: its text worked out with the names of `locals`, then `globals` (the
+// owner's module where none is given), then the builtins; a name not found raises NameError, or in
+// the FORWARDREF format leaves the reference as it is.
+internal fun __pyForwardEvaluate(self : any?, globals0 : any?, locals0 : any?, owner0 : any?, forwardFormat : bool) : any? {
+  val owner = owner0 ?: __pyFwd(self, "__owner__")
+  var globals = globals0
+  if (globals == null) { globals = __pyModuleNamed(__pyFwd(self, "__forward_module__")) }
+  if (globals == null) { globals = __pyFwd(self, "__globals__") }
+  if (globals == null and owner != null) {
+    if (owner is PyModule) { globals = owner } else { globals = __pyModuleNamed(pyGetAttrOr(owner, "__module__", null)) }
+  }
+  val locals = PyDict()
+  if (locals0 == null) {
+    if (owner is PyType) {
+      for (k, v) in (owner as PyType).dict { locals.set(k, v) }
+    }
+  } else if (locals0 is PyDict) {
+    for k in (locals0 as PyDict).keyList() { locals.set(k, (locals0 as PyDict).get(k, null)) }
+  } else {
+    for k in pyIterable(locals0) { locals.set(k, pyGetItem(locals0, k)) }
+  }
+  if (owner != null) {
+    val tp = pyGetAttrOr(owner, "__type_params__", null)
+    if (tp != null) {
+      for p in pyIterable(tp) {
+        val n = pyGetAttr(p, "__name__")
+        if (!locals.has(n)) { locals.set(n, p) }
+      }
+    }
+  }
+  val extra = __pyFwd(self, "__extra_names__")
+  if (extra is PyDict) { for k in (extra as PyDict).keyList() { locals.set(k, (extra as PyDict).get(k, null)) } }
+  val lookup = { n : string ->
+    var v = locals.get(n, pyUnbound)
+    if (v === pyUnbound) { v = __pyNsLookup(globals, n) }
+    if (v === pyUnbound) { v = __pyBuiltinTable()[n, default = pyUnbound] }
+    v
+  }
+  val arg = __pyForwardArg(self)
+  try {
+    return __PyAnnEval(arg, lookup).run()
+  } catch (e : PyError) {
+    if (!forwardFormat) { throw e }
+    return self
+  }
+}
+
+// ---- Annotation text worked out ----
+
+// What eval() gives for the text of an annotation: names, attributes, subscripts (slices and
+// starred items in them), calls, numbers, strings, None, True, False and ..., parentheses, tuples,
+// lists, dicts and sets, the unary and binary operators, comparisons, not, and, or, and if-else;
+// `*X` alone the first thing X gives (annotationlib's (*X,)[0]).
+internal class __PyAnnEval(val text : string, val lookup : (string) -> any?) {
+  var pos = 0
+  val cps : List<int> = __pyCodePoints(text)
+
+  fun fail() : PyError => pyError(pySyntaxErrorType, "Forward reference must be an expression -- got ${pyRepr(text)}")
+
+  fun peekCp() : int => pos < cps.size ? cps[pos] : -1
+
+  fun skip() {
+    while (pos < cps.size and (cps[pos] == 32 or cps[pos] == 9 or cps[pos] == 10 or cps[pos] == 13)) { pos += 1 }
+  }
+
+  // Whether `s` comes next (then taken); a word only where no name character follows it.
+  fun take(s : string) : bool {
+    skip()
+    val c = __pyCodePoints(s)
+    if (pos + c.size > cps.size) { return false }
+    for i in 0..<c.size { if (cps[pos + i] != c[i]) { return false } }
+    if (__aeNameChar(c[c.size - 1]) and pos + c.size < cps.size and __aeNameChar(cps[pos + c.size])) { return false }
+    // An operator that is the start of a longer one is not it.
+    if (!__aeNameChar(c[0]) and pos + c.size < cps.size) {
+      val after = cps[pos + c.size]
+      if ((s == "*" and after == 42) or (s == "/" and after == 47) or (s == "<" and (after == 60 or after == 61)) or
+          (s == ">" and (after == 62 or after == 61)) or (s == "=" and after == 61) or (s == "!" and after == 61)) { return false }
+    }
+    pos += c.size
+    return true
+  }
+
+  fun expect(s : string) { if (!take(s)) { throw fail() } }
+
+  fun run() : any? {
+    skip()
+    var v : any? = null
+    if (take("*")) {
+      v = pyNextOf1(pyIterOf(orTest()))
+    } else {
+      v = test()
+      if (take(",")) {
+        val items : open List<any?> = [v]
+        while (true) {
+          skip()
+          if (pos >= cps.size) { break }
+          items.add(test())
+          if (!take(",")) { break }
+        }
+        v = PyTuple(items)
+      }
+    }
+    skip()
+    if (pos < cps.size) { throw fail() }
+    return v
+  }
+
+  fun test() : any? {
+    val v = orTest()
+    if (take("if")) {
+      val c = orTest()
+      expect("else")
+      val other = test()
+      return pyTruth(c) ? v : other
+    }
+    return v
+  }
+
+  fun orTest() : any? {
+    var v = andTest()
+    while (take("or")) {
+      val r = andTest()
+      if (!pyTruth(v)) { v = r }
+    }
+    return v
+  }
+
+  fun andTest() : any? {
+    var v = notTest()
+    while (take("and")) {
+      val r = notTest()
+      if (pyTruth(v)) { v = r }
+    }
+    return v
+  }
+
+  fun notTest() : any? {
+    if (take("not")) { return !pyTruth(notTest()) }
+    return comparison()
+  }
+
+  fun comparison() : any? {
+    var left = bitOr()
+    var result : any? = true
+    var any = false
+    while (true) {
+      val op = if (take("==")) { "==" } else if (take("!=")) { "!=" } else if (take("<=")) { "<=" } else if (take(">=")) { ">=" }
+        else if (take("<")) { "<" } else if (take(">")) { ">" } else if (take("in")) { "in" }
+        else if (take("not")) { expect("in"); "not in" } else if (take("is")) { take("not") ? "is not" : "is" } else { "" }
+      if (op == "") { break }
+      val right = bitOr()
+      val r : any? = when (op) {
+        "==" -> pyEq(left, right)
+        "!=" -> pyNe(left, right)
+        "<" -> pyLt(left, right)
+        "<=" -> pyLe(left, right)
+        ">" -> pyGt(left, right)
+        ">=" -> pyGe(left, right)
+        "in" -> pyContains(right, left)
+        "not in" -> !pyContains(right, left)
+        "is" -> pyIs(left, right)
+        else -> !pyIs(left, right)
+      }
+      if (!any) { result = r } else if (pyTruth(result)) { result = r }
+      any = true
+      left = right
+    }
+    return any ? result : left
+  }
+
+  fun bitOr() : any? {
+    var v = bitXor()
+    while (take("|")) { v = pyOr(v, bitXor()) }
+    return v
+  }
+
+  fun bitXor() : any? {
+    var v = bitAnd()
+    while (take("^")) { v = pyXor(v, bitAnd()) }
+    return v
+  }
+
+  fun bitAnd() : any? {
+    var v = shift()
+    while (take("&")) { v = pyAnd(v, shift()) }
+    return v
+  }
+
+  fun shift() : any? {
+    var v = arith()
+    while (true) {
+      if (take("<<")) { v = pyLShift(v, arith()) } else if (take(">>")) { v = pyRShift(v, arith()) } else { break }
+    }
+    return v
+  }
+
+  fun arith() : any? {
+    var v = term()
+    while (true) {
+      if (take("+")) { v = pyAdd(v, term()) } else if (take("-")) { v = pySub(v, term()) } else { break }
+    }
+    return v
+  }
+
+  fun term() : any? {
+    var v = factor()
+    while (true) {
+      if (take("*")) { v = pyMul(v, factor()) } else if (take("//")) { v = pyFloorDiv(v, factor()) }
+      else if (take("/")) { v = pyDiv(v, factor()) } else if (take("%")) { v = pyMod(v, factor()) }
+      else if (take("@")) { v = pyMatMul(v, factor()) } else { break }
+    }
+    return v
+  }
+
+  fun factor() : any? {
+    if (take("-")) { return pyNeg(factor()) }
+    if (take("+")) { return pyPos(factor()) }
+    if (take("~")) { return pyInvert(factor()) }
+    val v = primary()
+    if (take("**")) { return pyPow(v, factor()) }
+    return v
+  }
+
+  fun primary() : any? {
+    var v = atom()
+    while (true) {
+      if (take(".")) {
+        v = pyGetAttr(v, name())
+      } else if (take("[")) {
+        v = pyGetItem(v, subscript())
+        expect("]")
+      } else if (take("(")) {
+        val args : open List<any?> = []
+        val kwNames : open List<string> = []
+        val kwValues : open List<any?> = []
+        while (!take(")")) {
+          if (take("**")) {
+            val m = test()
+            for k in pyIterable(m) {
+              kwNames.add(k as string)
+              kwValues.add(pyGetItem(m, k))
+            }
+          } else if (take("*")) {
+            args.addAll(pyIterable(test()))
+          } else {
+            val save = pos
+            skip()
+            var named : string? = null
+            if (__aeNameStart(peekCp())) {
+              val n = name()
+              if (take("=")) { named = n } else { pos = save }
+            }
+            if (named != null) {
+              kwNames.add(named!!)
+              kwValues.add(test())
+            } else {
+              args.add(test())
+            }
+          }
+          if (!take(",")) {
+            expect(")")
+            break
+          }
+        }
+        v = pyCallV(v, args + kwValues, kwNames.isEmpty() ? null : kwNames)
+      } else {
+        break
+      }
+    }
+    return v
+  }
+
+  fun sliceItem() : any? {
+    if (take("*")) { return __PyAnnStar(bitOr()) }
+    skip()
+    var lower : any? = null
+    if (peekCp() != 58) { lower = test() }
+    if (!take(":")) { return lower }
+    var upper : any? = null
+    skip()
+    if (peekCp() != 58 and peekCp() != 93 and peekCp() != 44) { upper = test() }
+    var step : any? = null
+    if (take(":")) {
+      skip()
+      if (peekCp() != 93 and peekCp() != 44) { step = test() }
+    }
+    return PySlice(lower, upper, step)
+  }
+
+  fun subscript() : any? {
+    val first = sliceItem()
+    if (!take(",")) { return first is __PyAnnStar ? PyTuple(pyIterable((first as __PyAnnStar).value)) : first }
+    val items : open List<any?> = []
+    __aeAddItem(items, first)
+    while (true) {
+      skip()
+      if (peekCp() == 93) { break }
+      __aeAddItem(items, sliceItem())
+      if (!take(",")) { break }
+    }
+    return PyTuple(items)
+  }
+
+  fun name() : string {
+    skip()
+    if (!__aeNameStart(peekCp())) { throw fail() }
+    val start = pos
+    while (pos < cps.size and __aeNameChar(cps[pos])) { pos += 1 }
+    return text[start..<pos]
+  }
+
+  // Items of a display: expressions, starred ones spread.
+  fun items(close : string) : open List<any?> {
+    val out : open List<any?> = []
+    while (!take(close)) {
+      if (take("*")) { out.addAll(pyIterable(bitOr())) } else { out.add(test()) }
+      if (!take(",")) {
+        expect(close)
+        break
+      }
+    }
+    return out
+  }
+
+  fun atom() : any? {
+    skip()
+    val c = peekCp()
+    if (c == -1) { throw fail() }
+    if (take("...")) { return pyEllipsis }
+    if (take("(")) {
+      if (take(")")) { return pyEmptyTuple }
+      if (take("*")) {
+        val elts : open List<any?> = []
+        elts.addAll(pyIterable(bitOr()))
+        if (take(",")) { elts.addAll(items(")")) } else { expect(")") }
+        return PyTuple(elts)
+      }
+      val v = test()
+      if (take(")")) { return v }
+      expect(",")
+      val elts : open List<any?> = [v]
+      elts.addAll(items(")"))
+      return PyTuple(elts)
+    }
+    if (take("[")) { return pyNewList(items("]")) }
+    if (take("{")) {
+      if (take("}")) { return pyNewDict() }
+      if (take("**")) { throw fail() }
+      if (take("*")) {
+        val s = pyNewSet()
+        for x in pyIterable(bitOr()) { s.add(x) }
+        if (take(",")) { for x in items("}") { s.add(x) } } else { expect("}") }
+        return s
+      }
+      val first = test()
+      if (take(":")) {
+        val d = pyNewDict()
+        d.set(first, test())
+        while (take(",")) {
+          if (take("}")) { return d }
+          val k = test()
+          expect(":")
+          d.set(k, test())
+        }
+        expect("}")
+        return d
+      }
+      val s = pyNewSet()
+      s.add(first)
+      if (take(",")) { for x in items("}") { s.add(x) } } else { expect("}") }
+      return s
+    }
+    if ((c >= 48 and c <= 57) or (c == 46 and pos + 1 < cps.size and cps[pos + 1] >= 48 and cps[pos + 1] <= 57)) { return number() }
+    if (c == 39 or c == 34) { return strings() }
+    if (__aeNameStart(c)) {
+      // A string's prefix (r, b, u and their mixes) directly before its quote.
+      var end = pos
+      while (end < cps.size and __aeNameChar(cps[end])) { end += 1 }
+      val word = text[pos..<end]
+      if (end < cps.size and (cps[end] == 39 or cps[end] == 34) and word.size <= 2 and word.lower().all { it == 'r' or it == 'b' or it == 'u' }) {
+        return strings()
+      }
+      val n = name()
+      if (n == "None") { return null }
+      if (n == "True") { return true }
+      if (n == "False") { return false }
+      if (n in ["lambda", "await", "yield", "if", "else", "for", "in", "not", "and", "or", "is", "import", "def", "class", "return"]) { throw fail() }
+      val v = lookup(n)
+      if (v === pyUnbound) { throw pyNameError(n) }
+      return v
+    }
+    throw fail()
+  }
+
+  fun number() : any? {
+    val start = pos
+    while (pos < cps.size and (__aeNameChar(cps[pos]) or cps[pos] == 46 or
+           ((cps[pos] == 43 or cps[pos] == 45) and pos > start and (cps[pos - 1] == 101 or cps[pos - 1] == 69) and
+            !text[start..<pos].lower().startsWith("0x")))) { pos += 1 }
+    val t = text[start..<pos].replace("_", "")
+    val low = t.lower()
+    if (low.endsWith("j")) { return Complex(0.0, __aeFloat(t[..<(t.size - 1)])) }
+    if (low.startsWith("0x")) { return __aeInt(low[2..], 16) }
+    if (low.startsWith("0o")) { return __aeInt(low[2..], 8) }
+    if (low.startsWith("0b")) { return __aeInt(low[2..], 2) }
+    if (low.contains(".") or low.contains("e")) { return __aeFloat(t) }
+    return __aeInt(t, 10)
+  }
+
+  // Strings side by side, joined; bytes with bytes.
+  fun strings() : any? {
+    val sb = StringBuilder()
+    var bytes : Bytes? = null
+    var isBytes = false
+    var first = true
+    while (true) {
+      skip()
+      var raw = false
+      var b = false
+      while (pos < cps.size and cps[pos] != 39 and cps[pos] != 34) {
+        val p = cps[pos]
+        if (p == 114 or p == 82) { raw = true } else if (p == 98 or p == 66) { b = true } else if (p != 117 and p != 85) { break }
+        pos += 1
+      }
+      if (pos >= cps.size or (cps[pos] != 39 and cps[pos] != 34)) { throw fail() }
+      if (!first and b != isBytes) { throw fail() }
+      isBytes = b
+      first = false
+      val q = cps[pos]
+      val triple = pos + 2 < cps.size and cps[pos + 1] == q and cps[pos + 2] == q
+      pos += triple ? 3 : 1
+      while (true) {
+        if (pos >= cps.size) { throw fail() }
+        val c = cps[pos]
+        if (c == q and (!triple or (pos + 2 < cps.size and cps[pos + 1] == q and cps[pos + 2] == q))) {
+          pos += triple ? 3 : 1
+          break
+        }
+        if (c == 92 and !raw and pos + 1 < cps.size) {
+          pos += 1
+          sb.append(escape())
+        } else {
+          sb.append(pyChar(c))
+          pos += 1
+        }
+        if (c == 92 and raw) {
+          if (pos < cps.size) {
+            sb.append(pyChar(cps[pos]))
+            pos += 1
+          }
+        }
+      }
+      skip()
+      val n = peekCp()
+      if (!(n == 39 or n == 34 or ((n == 114 or n == 82 or n == 98 or n == 66 or n == 117 or n == 85) and __aeStringAhead()))) { break }
+    }
+    if (isBytes) {
+      val s = sb.toString()
+      val out = Bytes(s.size)
+      for (i, cp) in __pyCodePoints(s).withIndex() { out[i] = (cp & 255).toByte() }
+      return out
+    }
+    return sb.toString()
+  }
+
+  fun __aeStringAhead() : bool {
+    var p = pos
+    while (p < cps.size and p < pos + 2 and __aeNameChar(cps[p])) { p += 1 }
+    return p < cps.size and (cps[p] == 39 or cps[p] == 34)
+  }
+
+  // A backslash escape, the backslash read.
+  fun escape() : string {
+    val c = cps[pos]
+    pos += 1
+    return when (c) {
+      110 -> "\n"
+      116 -> "\t"
+      114 -> "\r"
+      48 -> "\u{0}"
+      92 -> "\\"
+      39 -> "'"
+      34 -> "\""
+      97 -> "\u{7}"
+      98 -> "\u{8}"
+      102 -> "\u{C}"
+      118 -> "\u{B}"
+      10 -> ""
+      120 -> pyChar(hexDigits(2)).toString()
+      117 -> pyChar(hexDigits(4)).toString()
+      85 -> pyChar(hexDigits(8)).toString()
+      else -> "\\" + pyChar(c).toString()
+    }
+  }
+
+  fun hexDigits(n : int) : int {
+    if (pos + n > cps.size) { throw fail() }
+    val v = __aeInt(text[pos..<pos + n], 16)
+    pos += n
+    return v as int
+  }
+}
+
+// A starred item of a subscript: its items spread into the key's tuple.
+internal class __PyAnnStar(val value : any?)
+
+internal fun __aeAddItem(items : open List<any?>, x : any?) {
+  if (x is __PyAnnStar) { items.addAll(pyIterable((x as __PyAnnStar).value)) } else { items.add(x) }
+}
+
+internal fun __aeNameStart(c : int) : bool => c == 95 or (c >= 65 and c <= 90) or (c >= 97 and c <= 122) or (c > 127 and pyIsIdentifier(pyChar(c).toString()))
+internal fun __aeNameChar(c : int) : bool => __aeNameStart(c) or (c >= 48 and c <= 57)
+
+internal fun __aeInt(t : string, base : int) : any? => pyIntOf2(t, base)
+internal fun __aeFloat(t : string) : float => pyFloatOf1(t) as float

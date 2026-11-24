@@ -9481,7 +9481,20 @@ std::vector<StmtPtr>* CompilerSession::parseFile(const std::string& key, const s
     SourceRead read{path, textHash(source)};
     // Snippy is made into WinterWolf first; its units are kept by what it was made into, so
     // that a new translator never puts back units of an old one's.
-    if (isSnippyPath(path)) source = translateSnippy(path, name, source, key == mainKey_);
+    if (isSnippyPath(path)) {
+        source = translateSnippy(path, name, source, key == mainKey_);
+        // What it was made into depends on the translator too: its files count as read, so that a
+        // program kept in the cache is made again when the translator has changed.
+        if (!snippyTranslatorRead_) {
+            snippyTranslatorRead_ = true;
+            for (const std::string& file : snippyTranslatorFiles()) {
+                std::string text;
+                if (!readFile(file, text)) continue;
+                SourceRead t{file, textHash(text)};
+                if (fileStamp(file, t.size, t.time)) sourcesRead_.push_back(std::move(t));
+            }
+        }
+    }
     textHashes_[key] = textHash(source);
     if (fileStamp(path, read.size, read.time)) sourcesRead_.push_back(std::move(read));
     auto statements = std::make_unique<std::vector<StmtPtr>>(parseSource(source, name, true, &skeletons_[key]));

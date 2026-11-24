@@ -1,0 +1,72 @@
+// Snippy's pyUnparse against CPython's ast.unparse: each .py file in a folder that
+// tools/snippy/unparse.py has written name.py.unparse beside, its every expression written back
+// as source and compared, line by line. Prints each file that differs, its first difference, and
+// the count.
+//
+//   ww tools/snippy/unparse.ww <folder> [--only <part of a path>]
+import Snippy.*
+
+val args = Program.arguments
+if (args.size < 1) {
+  print("usage: ww tools/snippy/unparse.ww <folder> [--only <text>]")
+  exit(2)
+}
+val root = FilePath(args[0])
+val onlyAt = args.indexOf("--only")
+val only = onlyAt >= 0 and onlyAt + 1 < args.size ? args[onlyAt + 1] : null
+
+val files : open List<FilePath> = []
+fun gather(dir : FilePath) {
+  for (entry in dir.list().sortedBy { it.name }) {
+    if (entry.isDirectory()) {
+      gather(entry)
+    } else if (entry.name.endsWith(".py") and FilePath(entry.toString() + ".unparse").exists()) {
+      files.add(entry)
+    }
+  }
+}
+gather(root)
+
+// Every expression of `node`, the node before its fields.
+fun walk(node : any?, out : open List<string>) {
+  if (node is List<any?>) {
+    for x in node as List<any?> { walk(x, out) }
+    return
+  }
+  if (!(node is PyNode)) { return }
+  if (node is PyExpr) { out.add(pyUnparse(node as PyExpr).replace("\\", "\\\\").replace("\n", "\n")) }
+  for f in (node as PyNode).fields() { walk(f, out) }
+}
+
+var same = 0
+var differ = 0
+for (file in files) {
+  val rel = file.toString()[root.toString().size + 1 ..< file.toString().size].replace("\\", "/")
+  if (only != null and !rel.contains(only!!)) { continue }
+  val expected = FilePath(file.toString() + ".unparse").readText().split("\n")
+  val got : open List<string> = []
+  try {
+    walk(pyParse(file.readText(), file.name), got)
+  } catch (e : PySyntaxError) {
+    print("$rel: SyntaxError")
+    differ += 1
+    continue
+  }
+  got.add("")
+  var at = -1
+  for i in 0..<(expected.size > got.size ? expected.size : got.size) {
+    val a = i < expected.size ? expected[i] : "<none>"
+    val b = i < got.size ? got[i] : "<none>"
+    if (a != b) {
+      at = i
+      break
+    }
+  }
+  if (at < 0) { same += 1 } else {
+    differ += 1
+    print("$rel: expression ${at + 1}")
+    print("  CPython: ${at < expected.size ? expected[at] : "<none>"}")
+    print("  Snippy:  ${at < got.size ? got[at] : "<none>"}")
+  }
+}
+print("$same same, $differ differ")
