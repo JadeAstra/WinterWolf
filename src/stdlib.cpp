@@ -882,6 +882,11 @@ void registerCharMethods(VM& vm) {
     vm.defineMethod(T, "title", 0, 0, [](VM&, Value self, int, Value*) -> Value {
         return Value::character(unicode::toTitle(static_cast<uint32_t>(self.as.i)));
     });
+    // Its name, Unicode's Name property (Unicode 16.0): null where it has none.
+    vm.defineMethod(T, "unicodeName", 0, 0, [](VM& vm, Value self, int, Value*) -> Value {
+        std::string n = unicode::name(static_cast<uint32_t>(self.as.i));
+        return n.empty() ? Value::null() : vm.str(std::move(n));
+    });
     // The number a digit stands for: '7' is 7, and with a radix past 10, 'f' is 15. As Java's
     // Character.digit (Kotlin's digitToInt): a decimal digit of any script ('٣' is 3), and the
     // letters, Latin and fullwidth, past 9 (W4 of docs/snippy-ww-checklist.html).
@@ -1363,6 +1368,20 @@ void registerRangeMethods(VM& vm) {
 void registerGlobals(VM& vm) {
     vm.defineNative("compareValues", 2, 2, [](VM& vm, int, Value* args) -> Value {
         return Value::integer(compareValues(vm, args[0], args[1]));
+    });
+
+    // The character a Unicode name or alias names (Unicode 16.0, ASCII letters in either case), null
+    // where none does; the characters a named sequence stands for, null where it is not one.
+    vm.defineNative("charNamed", 1, 1, [](VM&, int, Value* args) -> Value {
+        const int64_t c = unicode::codeNamed(asString(args[0])->utf8(), true);
+        return c < 0 ? Value::null() : Value::character(static_cast<uint32_t>(c));
+    });
+    vm.defineNative("unicodeNamedSequence", 1, 1, [](VM& vm, int, Value* args) -> Value {
+        const std::vector<uint32_t> codes = unicode::namedSequence(asString(args[0])->utf8());
+        if (codes.empty()) return Value::null();
+        std::string text;
+        for (uint32_t c : codes) appendUtf8(text, c);
+        return vm.str(std::move(text));
     });
 
     // The largest and the smallest of the values given.

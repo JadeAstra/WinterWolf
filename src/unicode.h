@@ -7,6 +7,7 @@
 
 #include <cstdint>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace ww::unicode {
@@ -75,5 +76,13 @@ std::u32string foldCase(const std::u32string& s);
 std::u32string title(const std::u32string& s);
 std::u32string capitalize(const std::u32string& s);
 std::u32string swapCase(const std::u32string& s);
+
+// Names (unicode_names.cpp, Unicode 16.0): a character's name, Unicode's Name property with the
+// names it works out from the code point, "" where it has none (a control, an unassigned code
+// point); the character a name or (where `aliases`) an alias names, ASCII letters in either case,
+// -1 where none does; the characters a named sequence stands for, none where it is not one.
+std::string name(uint32_t c);
+int64_t codeNamed(std::string_view name, bool aliases);
+std::vector<uint32_t> namedSequence(std::string_view name);
 
 }  // namespace ww::unicode

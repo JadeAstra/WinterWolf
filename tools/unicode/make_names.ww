@@ -1,0 +1,164 @@
+// Makes src/unicode_names.inc, the names of WinterWolf's characters, from the Unicode Character
+// Database kept in tools/unicode/ucd-16.0.0 (Unicode's own files, under its license there):
+// each character's name (UnicodeData.txt), its aliases (NameAliases.txt) and the named sequences
+// (NamedSequences.txt). From the repository's top:
+//
+//   ww tools/unicode/make_names.ww
+//
+// Layout. A name is its words, each a number into the lexicon (kNameWords, the words one after
+// another; kNameWordStart[w] where word w starts, kNameWordStart[w + 1] where it ends), the
+// words most used first. kNameData holds, for each block of 256 code points, its named code
+// points in order, each as: its low byte, its word count, then each word's number (one byte below
+// 128, else two: 0x80 | high bits, low byte, the number less 128). kNameBlock[c >> 8] is where
+// block c >> 8 starts in kNameData, kNameBlock[(c >> 8) + 1] where it ends.
+//
+// The names Unicode works out from the code point (its rule NR2: CJK UNIFIED IDEOGRAPH-4E00,
+// TANGUT IDEOGRAPH-17000...) are not stored but given as ranges (kNameRange: first, last, the
+// prefix's number in kNamePrefix); the Hangul syllables' (rule NR1) are worked out from their
+// jamo, as Unicode's chapter 3.12 says.
+
+val folder = FilePath("tools/unicode/ucd-16.0.0")
+
+// The data lines of a file: comments and blank lines left out, fields trimmed.
+fun fieldsOf(name : string) : List<List<string>> {
+  val out : open List<List<string>> = []
+  for (line in folder.resolve(name).readLines()) {
+    val text = line.contains("#") ? line[..<line.indexOf("#")] : line
+    if (text.trim().isEmpty()) { continue }
+    out.add(text.split(";").map { it.trim() })
+  }
+  return out
+}
+
+fun hex(n : int) : string {
+  val h = n.toString(16).upper()
+  return h.size < 4 ? h.padStart(4, '0') : h
+}
+
+val prefixes = ["CJK UNIFIED IDEOGRAPH-", "TANGUT IDEOGRAPH-", "KHITAN SMALL SCRIPT CHARACTER-", "NUSHU CHARACTER-",
+                "CJK COMPATIBILITY IDEOGRAPH-", "EGYPTIAN HIEROGLYPH-"]
+// Derived ranges: first, last, prefix number (-1 for the Hangul syllables).
+val ranges : open List<List<int>> = []
+fun addDerived(c : int, prefix : int) {
+  if (ranges.isNotEmpty()) {
+    val last = ranges[ranges.size - 1]
+    if (last[2] == prefix and last[1] == c - 1) {
+      ranges[ranges.size - 1] = [last[0], c, prefix]
+      return
+    }
+  }
+  ranges.add([c, c, prefix])
+}
+
+// The names stored: code point and name, in order.
+val named : open List<Pair<int, string>> = []
+var rangeStart = -1
+for (f in fieldsOf("UnicodeData.txt")) {
+  val c = f[0].toInt(16)
+  val name = f[1]
+  if (name.startsWith("<")) {
+    if (name.endsWith(", First>")) {
+      rangeStart = c
+    } else if (name.endsWith(", Last>")) {
+      val prefix = name.contains("CJK Ideograph") ? 0 : name.contains("Tangut Ideograph") ? 1 : name.contains("Hangul Syllable") ? -1 : -2
+      if (prefix != -2) { ranges.add([rangeStart, c, prefix]) }
+    }
+    continue
+  }
+  // A name that is its prefix and its code point is given as a range.
+  var derived = -1
+  for (i, p) in prefixes.withIndex() {
+    if (name == p + hex(c)) { derived = i }
+  }
+  if (derived >= 0) { addDerived(c, derived) } else { named.add(Pair(c, name)) }
+}
+ranges.sortBy { it[0] }
+
+// The lexicon, the words most used first.
+val counts : open Map<string, int> = {:}
+for (c, name) in named {
+  for (w in name.split(" ")) { counts[w] = counts[w, default = 0] + 1 }
+}
+val words = counts.keys.toList().sortedBy { -counts[it]!! * 1000000 + it.size }
+val wordNumber : open Map<string, int> = {:}
+for (i, w) in words.withIndex() { wordNumber[w] = i }
+
+// The blocks.
+val data : open List<int> = []
+val blockStart : open List<int> = []
+var next = 0
+for (block in 0..<0x1100) {
+  blockStart.add(data.size)
+  while (next < named.size and named[next].first >> 8 == block) {
+    val (c, name) = named[next]
+    val ws = name.split(" ")
+    data.add(c & 0xFF)
+    data.add(ws.size)
+    for (w in ws) {
+      val n = wordNumber[w]!!
+      if (n < 128) {
+        data.add(n)
+      } else {
+        val m = n - 128
+        data.add(0x80 | (m >> 8))
+        data.add(m & 0xFF)
+      }
+    }
+    next += 1
+  }
+}
+blockStart.add(data.size)
+
+// Aliases: code point, kind, name; named sequences: name, code points.
+val aliases = fieldsOf("NameAliases.txt")
+val sequences = fieldsOf("NamedSequences.txt")
+
+val sb = StringBuilder()
+sb.append("// Made by tools/unicode/make_names.ww from the Unicode Character Database 16.0.0 (tools/unicode/ucd-16.0.0):\n")
+sb.append("// the names of the characters, their aliases and the named sequences. Do not edit.\n\n")
+fun numbers(name : string, type : string, values : List<int>, perLine : int) {
+  sb.append("static const $type $name[] = {\n")
+  for (i, v) in values.withIndex() {
+    if (i % perLine == 0) { sb.append("  ") }
+    sb.append(v.toString())
+    sb.append(i + 1 < values.size ? (i % perLine == perLine - 1 ? ",\n" : ",") : "\n")
+  }
+  sb.append("};\n")
+}
+// The words, as one string literal in parts (C++ joins them).
+sb.append("static const char kNameWords[] =\n")
+val wordStart : open List<int> = []
+var at = 0
+val line = StringBuilder()
+for (w in words) {
+  wordStart.add(at)
+  at += w.size
+  line.append(w)
+  if (line.size > 100) {
+    sb.append("  \"" + line.toString() + "\"\n")
+    line.clear()
+  }
+}
+wordStart.add(at)
+sb.append("  \"" + line.toString() + "\";\n")
+numbers("kNameWordStart", "uint32_t", wordStart, 16)
+numbers("kNameBlock", "uint32_t", blockStart, 16)
+numbers("kNameData", "uint8_t", data, 32)
+sb.append("static const char* const kNamePrefix[] = {" + prefixes.map { "\"$it\"" }.join(", ") + "};\n")
+sb.append("struct NameRange { uint32_t first, last; int prefix; };\n")
+sb.append("static const NameRange kNameRange[] = {\n")
+for (r in ranges) { sb.append("  {0x${hex(r[0])}, 0x${hex(r[1])}, ${r[2]}},\n") }
+sb.append("};\n")
+sb.append("struct NameAlias { uint32_t code; const char* kind; const char* name; };\n")
+sb.append("static const NameAlias kNameAlias[] = {\n")
+for (a in aliases) { sb.append("  {0x${a[0]}, \"${a[2]}\", \"${a[1]}\"},\n") }
+sb.append("};\n")
+sb.append("struct NamedSequence { const char* name; uint32_t codes[8]; int count; };\n")
+sb.append("static const NamedSequence kNamedSequence[] = {\n")
+for (s in sequences) {
+  val codes = s[1].split(" ").filter { it.isNotEmpty() }
+  sb.append("  {\"${s[0]}\", {" + codes.map { "0x$it" }.join(", ") + "}, ${codes.size}},\n")
+}
+sb.append("};\n")
+FilePath("src/unicode_names.inc").writeText(sb.toString())
+print("${named.size} names stored, ${ranges.size} ranges, ${words.size} words, ${data.size} bytes of names, ${aliases.size} aliases, ${sequences.size} sequences")

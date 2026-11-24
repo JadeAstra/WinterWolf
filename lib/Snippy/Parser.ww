@@ -1466,11 +1466,19 @@ class PyParser {
           i += 8
         }
         'N' -> {
+          // CPython's errors give where the escape is in the body's bytes: from its \ to its }
+          // (or to its { or N, where it has no name).
+          val start = __pyBodyByte(body, i - 2)
           val close = body.indexOf('}', i)
-          if (i >= n or body[i] != '{' or close < 0) { throw PySyntaxError("(unicode error) 'unicodeescape' codec can't decode bytes: malformed \\N character escape", file, t.line, t.col) }
+          if (i >= n or body[i] != '{' or close < 0 or close == i + 1) {
+            val end = __pyBodyByte(body, i < n and body[i] == '{' ? i : i - 1)
+            throw PySyntaxError("(unicode error) 'unicodeescape' codec can't decode bytes in position $start-$end: malformed \\N character escape", file, t.line, t.col)
+          }
           val name = body[i + 1 ..< close]
           val cp = pyCharacterNamed(name)
-          if (cp < 0) { throw PySyntaxError("(unicode error) 'unicodeescape' codec can't decode bytes: unknown Unicode character name", file, t.line, t.col) }
+          if (cp < 0) {
+            throw PySyntaxError("(unicode error) 'unicodeescape' codec can't decode bytes in position $start-${__pyBodyByte(body, close)}: unknown Unicode character name", file, t.line, t.col)
+          }
           sb.append(cp.char)
           i = close + 1
         }
@@ -1790,6 +1798,20 @@ internal fun __pyFloatOf(text : string) : float {
   return e >= 0 and t[e + 1] == '-' ? 0.0 : 1.0 / 0.0
 }
 
-// A character's code point from its Unicode name (\N{...}); -1 where the name is not known.
-// The names come with the unicodedata module (part 5.3); until then, none is.
-fun pyCharacterNamed(name : string) : int => -1
+// A character's code point from its Unicode name or alias (\N{...}), as WinterWolf's charNamed
+// finds it (Unicode 16.0, CPython's); -1 where none is so named.
+fun pyCharacterNamed(name : string) : int {
+  val c = charNamed(name)
+  return c == null ? -1 : c!!.code
+}
+
+// Where character `k` of a string literal's body is, as CPython's escape errors count positions: in
+// the bytes it decodes, where each character past ASCII is written  AND EIGHT HEX DIGITS (TEN).
+internal fun __pyBodyByte(body : string, k : int) : int {
+  var n = 0
+  for j in 0..<k {
+    val c = body[j].code
+    n += c < 0x80 ? 1 : 10
+  }
+  return n
+}
