@@ -80,11 +80,16 @@ struct Outcome {
     bool unknownHost = false;  // a name the system could not find: an UnknownHostException
     std::vector<std::string> texts;  // the addresses a name was found at
     std::string address;  // where a datagram came from, and its port in `number`
+    std::error_code why;  // a file that could not be opened: what the system said, for the kind of IOException
+    std::string path;     // and its path
 };
 
 // A read that ran past a socket's readTimeout is a SocketTimeoutException, an IOException as in
 // Java (D120), told by the mark the wait left, not by the message's text (8.8f).
-WwThrow ioError(VM& vm, const Outcome& out) { return vm.errorOf(out.timedOut ? "SocketTimeoutException" : out.unknownHost ? "UnknownHostException" : "IOException", out.error); }
+WwThrow ioError(VM& vm, const Outcome& out) {
+    if (out.why) return vm.fileError(out.why, out.error, out.path);
+    return vm.errorOf(out.timedOut ? "SocketTimeoutException" : out.unknownHost ? "UnknownHostException" : "IOException", out.error);
+}
 
 // The buffers a read into the program's bytes goes through (RandomAccessFile.readAt into a
 // buffer), kept for the next read: a file read a megabyte at a time would otherwise take new
@@ -916,13 +921,26 @@ struct Spawn {
 
 // ---- Windows: a file read and written at a position (RandomAccessFile, M9/M10) ----
 
+// Why Windows would not open a file: a directory says "access denied", which is the directory's
+// being one.
+std::error_code windowsOpenError(const std::string& path, DWORD code) {
+    if (code == ERROR_ACCESS_DENIED) {
+        const DWORD attributes = GetFileAttributesW(widen(path).c_str());
+        if (attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_DIRECTORY) != 0) return std::make_error_code(std::errc::is_a_directory);
+    }
+    return std::error_code(static_cast<int>(code), std::system_category());
+}
+
 // Opened to read ("r") or to read and write ("rw", made if it is not there), others free to read
 // and write it too, as Java's RandomAccessFile leaves it.
 bool openRandom(const std::string& path, bool writable, Outcome& out) {
     HANDLE handle = CreateFileW(widen(path).c_str(), GENERIC_READ | (writable ? GENERIC_WRITE : 0), FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                                 nullptr, writable ? OPEN_ALWAYS : OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (handle == INVALID_HANDLE_VALUE) {
-        out.error = std::string(writable ? "cannot open file '" : "cannot read file '") + path + "': " + systemMessage(GetLastError());
+        const DWORD code = GetLastError();
+        out.error = std::string(writable ? "cannot open file '" : "cannot read file '") + path + "': " + systemMessage(code);
+        out.why = windowsOpenError(path, code);
+        out.path = path;
         return false;
     }
     out.made = std::make_shared<Stream>(Stream::Kind::File);
@@ -1016,7 +1034,10 @@ bool openFile(const std::string& path, const std::string& mode, Outcome& out) {
                                 FILE_SHARE_READ | (reading ? FILE_SHARE_WRITE : 0), nullptr,
                                 reading ? OPEN_EXISTING : (mode == "a" ? OPEN_ALWAYS : CREATE_ALWAYS), FILE_ATTRIBUTE_NORMAL, nullptr);
     if (handle == INVALID_HANDLE_VALUE) {
-        out.error = std::string(reading ? "cannot read file '" : "cannot write file '") + path + "': " + systemMessage(GetLastError());
+        const DWORD code = GetLastError();
+        out.error = std::string(reading ? "cannot read file '" : "cannot write file '") + path + "': " + systemMessage(code);
+        out.why = windowsOpenError(path, code);
+        out.path = path;
         return false;
     }
     out.made = std::make_shared<Stream>(Stream::Kind::File);
@@ -1437,7 +1458,10 @@ std::shared_ptr<Stream> listenUnix(VM& vm, const std::string& path, int backlog)
 bool openRandom(const std::string& path, bool writable, Outcome& out) {
     const int fd = ::open(path.c_str(), (writable ? O_RDWR | O_CREAT : O_RDONLY) | O_CLOEXEC, 0666);
     if (fd < 0) {
-        out.error = std::string(writable ? "cannot open file '" : "cannot read file '") + path + "': " + std::strerror(errno);
+        const int code = errno;
+        out.error = std::string(writable ? "cannot open file '" : "cannot read file '") + path + "': " + std::strerror(code);
+        out.why = std::error_code(code, std::generic_category());
+        out.path = path;
         return false;
     }
     out.made = std::make_shared<Stream>(Stream::Kind::File);
@@ -1518,7 +1542,10 @@ bool openFile(const std::string& path, const std::string& mode, Outcome& out) {
     const int flags = reading ? O_RDONLY : O_WRONLY | O_CREAT | (mode == "a" ? O_APPEND : O_TRUNC);
     const int fd = ::open(path.c_str(), flags | O_CLOEXEC, 0666);
     if (fd < 0) {
-        out.error = std::string(reading ? "cannot read file '" : "cannot write file '") + path + "': " + systemMessage(errno);
+        const int code = errno;
+        out.error = std::string(reading ? "cannot read file '" : "cannot write file '") + path + "': " + systemMessage(code);
+        out.why = std::error_code(code, std::generic_category());
+        out.path = path;
         return false;
     }
     out.made = std::make_shared<Stream>(Stream::Kind::File);

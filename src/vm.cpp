@@ -1807,7 +1807,8 @@ const std::vector<std::string>& VM::globalsFoundByName() {
         "IllegalArgumentException", "NumberFormatException", "IllegalStateException", "UnsupportedOperationException",
         "NoSuchElementException", "ConcurrentModificationException", "AssertionError", "StackOverflowError", "OutOfMemoryError",
         "InternalError", "IOException", "Throwable", "SocketTimeoutException", "TimeoutException", "CancellationException", "SecurityException", "ScriptLimitException",
-        "UnknownHostException", "MapEntry"};
+        "UnknownHostException", "FileSystemException", "NoSuchFileException", "FileAlreadyExistsException", "AccessDeniedException",
+        "NotDirectoryException", "IsDirectoryException", "DirectoryNotEmptyException", "MapEntry"};
     return names;
 }
 
@@ -1827,6 +1828,26 @@ WwThrow VM::errorOf(const char* className, const std::string& message) {
     for (size_t k = 0; k < static_cast<size_t>(Thrown::Count_); k++)
         if (known[k] == className) return runtimeError(static_cast<Thrown>(k), message);
     return runtimeError(message);
+}
+
+WwThrow VM::fileError(const std::error_code& ec, const std::string& message, const std::string& path) {
+    Thrown kind = Thrown::FileSystemException;
+    if (ec == std::errc::no_such_file_or_directory) kind = Thrown::NoSuchFileException;
+    else if (ec == std::errc::file_exists) kind = Thrown::FileAlreadyExistsException;
+    else if (ec == std::errc::permission_denied || ec == std::errc::operation_not_permitted) kind = Thrown::AccessDeniedException;
+    else if (ec == std::errc::not_a_directory) kind = Thrown::NotDirectoryException;
+    else if (ec == std::errc::is_a_directory) kind = Thrown::IsDirectoryException;
+    else if (ec == std::errc::directory_not_empty) kind = Thrown::DirectoryNotEmptyException;
+#ifdef _WIN32
+    // What Windows says in its own words that the generic conditions leave out.
+    else if (ec.category() == std::system_category() && (ec.value() == 3 || ec.value() == 123 || ec.value() == 161)) kind = Thrown::NoSuchFileException;  // a path not found, a bad name
+    else if (ec.category() == std::system_category() && ec.value() == 267) kind = Thrown::NotDirectoryException;  // ERROR_DIRECTORY
+    else if (ec.category() == std::system_category() && (ec.value() == 145)) kind = Thrown::DirectoryNotEmptyException;  // ERROR_DIR_NOT_EMPTY
+    else if (ec.category() == std::system_category() && (ec.value() == 5 || ec.value() == 32 || ec.value() == 1314)) kind = Thrown::AccessDeniedException;
+#endif
+    WwThrow t = runtimeError(kind, message);
+    if (t.value.isObj() && thrownClasses_[static_cast<size_t>(kind)] != nullptr) asInstance(t.value)->setFieldText(intern("path"), str(path));
+    return t;
 }
 
 // What the program is told when memory runs out: an OutOfMemoryError, which it can catch.

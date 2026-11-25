@@ -6,9 +6,14 @@
 #define NOMINMAX
 #include <windows.h>
 #else
+#include <fcntl.h>
+#include <sys/stat.h>
 #include <unistd.h>
+
+#include <cerrno>
 #endif
 
+#include <algorithm>
 #include <atomic>
 #include <cctype>
 #include <chrono>
@@ -30,20 +35,252 @@ std::string fromPath(const fs::path& path) {
     return std::string(text.begin(), text.end());
 }
 
+// Why a file could not be opened, where the stream says only that it failed: nothing there (or
+// no directory for it), a directory there, or else not allowed.
+std::error_code whyNotOpened(const fs::path& path, bool writing) {
+    std::error_code ec;
+    const fs::file_status status = fs::status(path, ec);
+    if (fs::is_directory(status)) return std::make_error_code(std::errc::is_a_directory);
+    if (!fs::exists(status)) {
+        if (!writing) return std::make_error_code(std::errc::no_such_file_or_directory);
+        const fs::path parent = path.has_parent_path() ? path.parent_path() : fs::path(".");
+        const fs::file_status above = fs::status(parent, ec);
+        if (!fs::exists(above)) return std::make_error_code(std::errc::no_such_file_or_directory);
+        if (!fs::is_directory(above)) return std::make_error_code(std::errc::not_a_directory);
+    }
+    return std::make_error_code(std::errc::permission_denied);
+}
+
+#ifdef _WIN32
+// A FILETIME (100 ns steps since 1601) in nanoseconds since 1970, and back.
+int64_t nanosOf(uint64_t ticks) { return (static_cast<int64_t>(ticks) - 116444736000000000LL) * 100; }
+int64_t nanosOf(const FILETIME& t) { return nanosOf((static_cast<uint64_t>(t.dwHighDateTime) << 32) | t.dwLowDateTime); }
+int64_t ticksOf(int64_t nanos) {
+    int64_t steps = nanos / 100;
+    if (nanos % 100 < 0) steps--;
+    return steps + 116444736000000000LL;
+}
+std::error_code lastError() { return std::error_code(static_cast<int>(GetLastError()), std::system_category()); }
+
+// The permission bits Windows' attributes stand for, as CPython's os.stat gives them: read-only
+// or not, and the run bits of a directory and of a program (by its extension).
+int permissionsOf(DWORD attributes, const fs::path& path) {
+    int bits = (attributes & FILE_ATTRIBUTE_READONLY) != 0 ? 0444 : 0666;
+    if ((attributes & FILE_ATTRIBUTE_DIRECTORY) != 0) return bits | 0111;
+    std::wstring ext = path.extension().wstring();
+    for (wchar_t& c : ext) c = static_cast<wchar_t>(towlower(c));
+    if (ext == L".exe" || ext == L".bat" || ext == L".cmd" || ext == L".com") bits |= 0111;
+    return bits;
+}
+
+// A file opened for what is kept of it, not its bytes: through a link unless `followLinks` is false.
+HANDLE openAttributes(const fs::path& path, bool followLinks, DWORD access) {
+    return CreateFileW(path.c_str(), access, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+                       FILE_FLAG_BACKUP_SEMANTICS | (followLinks ? 0 : FILE_FLAG_OPEN_REPARSE_POINT), nullptr);
+}
+#else
+int64_t nanosOf(const struct timespec& t) { return static_cast<int64_t>(t.tv_sec) * 1000000000LL + t.tv_nsec; }
+std::error_code lastError() { return std::error_code(errno, std::generic_category()); }
+#endif
+
 class RealHost final : public Host {
 public:
-    // The system says no more than that it failed: the standard library's message says the rest.
+    // The stream says no more than that it failed: why is worked out from what is there.
     std::error_code readWhole(const std::string& path, std::string& data) override {
+        // Linux opens a directory as a stream, which then throws as it is read (libstdc++'s
+        // underflow error): a directory is refused first.
+        std::error_code ec;
+        if (fs::is_directory(toPath(path), ec)) return std::make_error_code(std::errc::is_a_directory);
         std::ifstream in(toPath(path), std::ios::binary);
-        if (!in) return std::make_error_code(std::errc::io_error);
-        data.assign((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        if (!in) return whyNotOpened(toPath(path), false);
+        try {
+            data.assign((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        } catch (const std::exception&) {
+            return std::make_error_code(std::errc::io_error);
+        }
         return {};
     }
 
     std::error_code writeWhole(const std::string& path, const std::string& data, bool append) override {
         std::ofstream out(toPath(path), std::ios::binary | (append ? std::ios::app : std::ios::trunc));
-        if (out && out.write(data.data(), static_cast<std::streamsize>(data.size())).flush()) return {};
+        if (!out) return whyNotOpened(toPath(path), true);
+        if (out.write(data.data(), static_cast<std::streamsize>(data.size())).flush()) return {};
         return std::make_error_code(std::errc::io_error);
+    }
+
+    std::error_code info(const std::string& path, bool followLinks, Info& out) override {
+        const fs::path p = toPath(path);
+#ifdef _WIN32
+        HANDLE h = openAttributes(p, followLinks, FILE_READ_ATTRIBUTES);
+        if (h == INVALID_HANDLE_VALUE) {
+            const std::error_code failed = lastError();
+            // A file the system will not open even for what is kept of it (pagefile.sys): what
+            // its directory's listing says, as CPython does.
+            if (failed.value() == ERROR_ACCESS_DENIED || failed.value() == ERROR_SHARING_VIOLATION) {
+                WIN32_FIND_DATAW found;
+                HANDLE f = FindFirstFileW(p.c_str(), &found);
+                if (f != INVALID_HANDLE_VALUE) {
+                    FindClose(f);
+                    out.attributes = found.dwFileAttributes;
+                    out.kind = (found.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0 ? 1 : 0;
+                    out.size = out.kind == 1 ? 0 : (static_cast<uint64_t>(found.nFileSizeHigh) << 32) | found.nFileSizeLow;
+                    out.permissions = permissionsOf(found.dwFileAttributes, p);
+                    out.modified = nanosOf(found.ftLastWriteTime);
+                    out.accessed = nanosOf(found.ftLastAccessTime);
+                    out.created = nanosOf(found.ftCreationTime);
+                    return {};
+                }
+            }
+            return failed;
+        }
+        FILE_ATTRIBUTE_TAG_INFO tag{};
+        const bool tagged = GetFileInformationByHandleEx(h, FileAttributeTagInfo, &tag, sizeof tag) != 0;
+        const bool reparse = tagged && (tag.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+        const bool link = reparse && (tag.ReparseTag == IO_REPARSE_TAG_SYMLINK || tag.ReparseTag == IO_REPARSE_TAG_MOUNT_POINT);
+        if (!followLinks && reparse && !link) {
+            // A reparse point of another kind (a cloud file's, an app's alias) is what it leads to.
+            CloseHandle(h);
+            return info(path, true, out);
+        }
+        BY_HANDLE_FILE_INFORMATION known{};
+        FILE_BASIC_INFO basic{};
+        const bool got = GetFileInformationByHandle(h, &known) != 0;
+        const std::error_code failed = got ? std::error_code() : lastError();
+        const bool gotBasic = GetFileInformationByHandleEx(h, FileBasicInfo, &basic, sizeof basic) != 0;
+        CloseHandle(h);
+        if (!got) return failed;
+        out.attributes = known.dwFileAttributes;
+        out.kind = link && !followLinks ? 2 : (known.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0 ? 1 : 0;
+        out.size = out.kind == 1 ? 0 : (static_cast<uint64_t>(known.nFileSizeHigh) << 32) | known.nFileSizeLow;
+        out.permissions = permissionsOf(known.dwFileAttributes, p);
+        out.modified = nanosOf(known.ftLastWriteTime);
+        out.accessed = nanosOf(known.ftLastAccessTime);
+        out.created = nanosOf(known.ftCreationTime);
+        if (gotBasic) out.changed = nanosOf(static_cast<uint64_t>(basic.ChangeTime.QuadPart));
+        out.fileId = (static_cast<uint64_t>(known.nFileIndexHigh) << 32) | known.nFileIndexLow;
+        out.device = known.dwVolumeSerialNumber;
+        out.links = known.nNumberOfLinks;
+        return {};
+#else
+        struct stat st{};
+        if ((followLinks ? ::stat(p.c_str(), &st) : ::lstat(p.c_str(), &st)) != 0) return lastError();
+        out.kind = S_ISREG(st.st_mode) ? 0 : S_ISDIR(st.st_mode) ? 1 : S_ISLNK(st.st_mode) ? 2 : 3;
+        out.size = static_cast<uint64_t>(st.st_size);
+        out.permissions = static_cast<int>(st.st_mode & 07777);
+#ifdef __APPLE__
+        out.modified = nanosOf(st.st_mtimespec);
+        out.accessed = nanosOf(st.st_atimespec);
+        out.changed = nanosOf(st.st_ctimespec);
+        out.created = nanosOf(st.st_birthtimespec);
+#else
+        out.modified = nanosOf(st.st_mtim);
+        out.accessed = nanosOf(st.st_atim);
+        out.changed = nanosOf(st.st_ctim);
+#if defined(__linux__) && defined(STATX_BTIME)
+        struct statx sx{};
+        if (::statx(AT_FDCWD, p.c_str(), followLinks ? 0 : AT_SYMLINK_NOFOLLOW, STATX_BTIME, &sx) == 0 && (sx.stx_mask & STATX_BTIME) != 0)
+            out.created = static_cast<int64_t>(sx.stx_btime.tv_sec) * 1000000000LL + sx.stx_btime.tv_nsec;
+#endif
+#endif
+        out.fileId = static_cast<uint64_t>(st.st_ino);
+        out.device = static_cast<uint64_t>(st.st_dev);
+        out.links = static_cast<uint64_t>(st.st_nlink);
+        out.user = static_cast<int64_t>(st.st_uid);
+        out.group = static_cast<int64_t>(st.st_gid);
+        return {};
+#endif
+    }
+
+    std::error_code setPermissions(const std::string& path, int permissions, bool followLinks) override {
+        const fs::path p = toPath(path);
+#ifdef _WIN32
+        // Windows keeps only whether it may be written: its read-only flag, as CPython's chmod.
+        HANDLE h = openAttributes(p, followLinks, FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES);
+        if (h == INVALID_HANDLE_VALUE) return lastError();
+        FILE_BASIC_INFO basic{};
+        bool done = GetFileInformationByHandleEx(h, FileBasicInfo, &basic, sizeof basic) != 0;
+        if (done) {
+            DWORD attributes = basic.FileAttributes;
+            if ((permissions & 0200) != 0) attributes &= ~static_cast<DWORD>(FILE_ATTRIBUTE_READONLY);
+            else attributes |= FILE_ATTRIBUTE_READONLY;
+            FILE_BASIC_INFO change{};  // times of 0 are left as they are
+            change.FileAttributes = attributes == 0 ? FILE_ATTRIBUTE_NORMAL : attributes;
+            done = SetFileInformationByHandle(h, FileBasicInfo, &change, sizeof change) != 0;
+        }
+        const std::error_code failed = done ? std::error_code() : lastError();
+        CloseHandle(h);
+        return failed;
+#else
+        const int r = followLinks ? ::chmod(p.c_str(), static_cast<mode_t>(permissions))
+                                  : ::fchmodat(AT_FDCWD, p.c_str(), static_cast<mode_t>(permissions), AT_SYMLINK_NOFOLLOW);
+        return r == 0 ? std::error_code() : lastError();
+#endif
+    }
+
+    std::error_code setTimes(const std::string& path, std::optional<int64_t> accessed, std::optional<int64_t> modified, bool followLinks) override {
+        const fs::path p = toPath(path);
+#ifdef _WIN32
+        HANDLE h = openAttributes(p, followLinks, FILE_WRITE_ATTRIBUTES);
+        if (h == INVALID_HANDLE_VALUE) return lastError();
+        FILE_BASIC_INFO change{};  // what is 0 is left as it is
+        if (accessed) change.LastAccessTime.QuadPart = ticksOf(*accessed);
+        if (modified) change.LastWriteTime.QuadPart = ticksOf(*modified);
+        const bool done = SetFileInformationByHandle(h, FileBasicInfo, &change, sizeof change) != 0;
+        const std::error_code failed = done ? std::error_code() : lastError();
+        CloseHandle(h);
+        return failed;
+#else
+        struct timespec times[2];
+        for (int i = 0; i < 2; i++) {
+            const std::optional<int64_t>& t = i == 0 ? accessed : modified;
+            if (!t) {
+                times[i].tv_sec = 0;
+                times[i].tv_nsec = UTIME_OMIT;
+            } else {
+                int64_t seconds = *t / 1000000000LL, nanos = *t % 1000000000LL;
+                if (nanos < 0) {
+                    seconds--;
+                    nanos += 1000000000LL;
+                }
+                times[i].tv_sec = static_cast<time_t>(seconds);
+                times[i].tv_nsec = static_cast<long>(nanos);
+            }
+        }
+        return ::utimensat(AT_FDCWD, p.c_str(), times, followLinks ? 0 : AT_SYMLINK_NOFOLLOW) == 0 ? std::error_code() : lastError();
+#endif
+    }
+
+    std::error_code makeLink(const std::string& link, const std::string& target, bool symbolic, bool directory) override {
+#ifdef _WIN32
+        if (!symbolic) return CreateHardLinkW(toPath(link).c_str(), toPath(target).c_str(), nullptr) ? std::error_code() : lastError();
+        // Windows reads a link's target with its own separators.
+        std::string written = target;
+        std::replace(written.begin(), written.end(), '/', static_cast<char>(92));
+        const DWORD flags = (directory ? SYMBOLIC_LINK_FLAG_DIRECTORY : 0) | SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE;
+        return CreateSymbolicLinkW(toPath(link).c_str(), toPath(written).c_str(), flags) ? std::error_code() : lastError();
+#else
+        (void)directory;
+        const int r = symbolic ? ::symlink(target.c_str(), link.c_str()) : ::link(target.c_str(), link.c_str());
+        return r == 0 ? std::error_code() : lastError();
+#endif
+    }
+
+    std::error_code readLink(const std::string& path, std::string& target) override {
+        std::error_code ec;
+        const fs::path found = fs::read_symlink(toPath(path), ec);
+        if (!ec) target = fromPath(found);
+        return ec;
+    }
+
+    std::string currentDirectory() override {
+        std::error_code ec;
+        const fs::path here = fs::current_path(ec);
+        return ec ? std::string(".") : fromPath(here);
+    }
+    std::error_code changeDirectory(const std::string& path) override {
+        std::error_code ec;
+        fs::current_path(toPath(path), ec);
+        return ec;
     }
 
     bool exists(const std::string& path) override {

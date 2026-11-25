@@ -37,6 +37,12 @@ fun pyStandardModules() : open Map<string, () -> PyModule> {
   m["abc"] = { -> pyAbcModule() }
   m["annotationlib"] = { -> pyAnnotationlibModule() }
   m["__future__"] = { -> pyFutureModule() }
+  m["os"] = { -> pyOsModule() }
+  m["posixpath"] = { -> pyPathModule(false) }
+  m["ntpath"] = { -> pyPathModule(true) }
+  m["os.path"] = { -> pyImport(PathSyntax.system.isWindows ? "ntpath" : "posixpath", 0, pyNativeModule("os", {:})) as PyModule }
+  m["errno"] = { -> pyErrnoModule() }
+  m["stat"] = { -> pyStatModule() }
   return m
 }
 
@@ -91,14 +97,36 @@ fun pySysModule() : PyModule {
   values["maxsize"] = 9223372036854775807
   values["byteorder"] = "little"
   values["version"] = "3.14.0 (Snippy, WinterWolf)"
-  values["version_info"] = PyTuple([3, 14, 0, "final", 0])
+  values["version_info"] = pyCall1(pyStructSeqType("version_info", "sys", ["major", "minor", "micro", "releaselevel", "serial"], "sys.version_info"),
+                                   PyTuple([3, 14, 0, "final", 0]))
   values["hexversion"] = 0x030E00F0
-  values["platform"] = "win32"
+  values["platform"] = PathSyntax.system.isWindows ? "win32" : "linux"
   values["implementation"] = pyNativeModule("implementation", {"name": "snippy"})
   values["modules"] = pyModules
-  values["path"] = pyNewList([])
+  // The directory of the program's file first, as CPython's sys.path has it.
+  values["path"] = pyNewList([pyMainFile.isEmpty() ? "" : (FilePath(pyMainFile).absolute.parent?.text ?: "")])
   values["executable"] = ""
-  values["float_info"] = PyTuple([1.7976931348623157e+308, 1024, 308, 2.2250738585072014e-308, -1021, -307, 15, 53, 2.220446049250313e-16, 2, 1])
+  values["orig_argv"] = pyNewList(argv.toOpenList())
+  values["prefix"] = ""
+  values["exec_prefix"] = ""
+  values["base_prefix"] = ""
+  values["base_exec_prefix"] = ""
+  values["platlibdir"] = "lib"
+  values["maxunicode"] = 0x10FFFF
+  values["api_version"] = 1013
+  values["dont_write_bytecode"] = true
+  values["float_info"] = pyCall1(pyStructSeqType("float_info", "sys", ["max", "max_exp", "max_10_exp", "min", "min_exp", "min_10_exp", "dig", "mant_dig",
+                                                                       "epsilon", "radix", "rounds"], "sys.float_info"),
+    PyTuple([1.7976931348623157e+308, 1024, 308, 2.2250738585072014e-308, -1021, -307, 15, 53, 2.220446049250313e-16, 2, 1]))
+  values["int_info"] = pyCall1(pyStructSeqType("int_info", "sys", ["bits_per_digit", "sizeof_digit", "default_max_str_digits", "str_digits_check_threshold"],
+                                               "sys.int_info"), PyTuple([30, 4, 4300, 640]))
+  values["float_repr_style"] = "short"
+  values["stdin"] = PyStdin()
+  values["__stdin__"] = values["stdin"]
+  values["getfilesystemencoding"] = __pyB("getfilesystemencoding") { a -> "utf-8" }
+  values["getfilesystemencodeerrors"] = __pyB("getfilesystemencodeerrors") { a -> "surrogateescape" }
+  values["builtin_module_names"] = PyTuple(["builtins", "sys"])
+  values["stdlib_module_names"] = pyFrozenSetOf1(pyNewList(__pyModuleMakers().keys.filter { !it.contains(".") }.map { it as any? }.toOpenList()))
   values["exit"] = __pyB("exit") { a -> throw PyError(pyNewException(pySystemExitType, a.pos.isEmpty() ? [] : [a.pos[0]])) }
   values["getrecursionlimit"] = __pyB("getrecursionlimit") { a -> pyRecursionLimit }
   values["setrecursionlimit"] = __pyB("setrecursionlimit") { a ->
@@ -117,6 +145,74 @@ fun pySysModule() : PyModule {
 }
 
 var pyRecursionLimit = 1000
+
+// sys.stdin: lines read from the program's input as input() reads them.
+internal lazy val __pyStdinType : PyType = pyNativeType("TextIOWrapper", "_io", ["read", "readline", "readlines", "__iter__", "__next__", "isatty",
+  "fileno", "readable", "writable", "seekable", "close", "__enter__", "__exit__"], null).also { it.cName = "_io.TextIOWrapper" }
+
+class PyStdin : PyNative() {
+  var ended = false
+  override fun pyType() : PyType => __pyStdinType
+  override fun attr(name : string) : any? => when (name) {
+    "name" -> "<stdin>"
+    "mode" -> "r"
+    "encoding" -> "utf-8"
+    "errors" -> "strict"
+    "closed" -> false
+    "newlines" -> null
+    else -> pyUnbound
+  }
+  // A line with its line end; "" at the end.
+  fun line() : string {
+    if (ended) { return "" }
+    flush()
+    val l = input("")
+    if (l == null) {
+      ended = true
+      return ""
+    }
+    return l!! + "\n"
+  }
+  override fun call(name : string, a : PyArgs) : any? {
+    return when (name) {
+      "readline" -> {
+        val limit = a.pos.isEmpty() or a.pos[0] == null ? -1 : pyIndex(a.pos[0])
+        val l = line()
+        (limit >= 0 and l.size > limit) ? l[..<limit] : l
+      }
+      "read" -> {
+        val sb = StringBuilder()
+        while (true) {
+          val l = line()
+          if (l.isEmpty()) { break }
+          sb.append(l)
+        }
+        sb.toString()
+      }
+      "readlines" -> {
+        val out = pyNewList([])
+        while (true) {
+          val l = line()
+          if (l.isEmpty()) { break }
+          out.add(l)
+        }
+        out
+      }
+      "__iter__", "__enter__" -> this
+      "__next__" -> {
+        val l = line()
+        if (l.isEmpty()) { throw pyError(pyStopIterationType, "") }
+        l
+      }
+      "isatty" -> false
+      "fileno" -> 0
+      "readable" -> true
+      "writable", "seekable" -> false
+      "close", "__exit__" -> null
+      else -> throw pyAttributeError("'_io.TextIOWrapper' object has no attribute '$name'", this, name)
+    }
+  }
+}
 
 // sys.stdout's and sys.stderr's methods.
 internal fun __pyStreamMethod(s : PyStdStream, name : string, a : PyArgs) : any? {

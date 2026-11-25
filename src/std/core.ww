@@ -111,6 +111,16 @@ object Program {
       return known
     }
   private var systemEnvironment : Environment? = null
+  // The current directory: where a path that does not start at a root starts from, for this
+  // program and the programs it starts (in a sandbox, the sandbox's root).
+  val currentDirectory : FilePath
+    get() => FilePath(__file.currentDirectory())
+  // Makes `path` the current directory, for the whole program, every thread: an IOException
+  // (NoSuchFileException, NotDirectoryException) where it is not a directory there is.
+  //   Program.changeDirectory(FilePath.home)
+  fun changeDirectory(path : FilePath | string) throws IOException {
+    __file.changeDirectory(path is FilePath ? path.text : path as string)
+  }
   // Its own process id, as the system knows it (1 in a sandbox).
   val processId : int
     get() => __processId()
@@ -177,16 +187,26 @@ object Program {
   }
 }
 
-// The environment variables a program was started with (Program.environment): read like a
-// map, each name giving its value or null. On Windows a name is the same whatever its case, as
-// the system has it (SystemRoot, SYSTEMROOT); elsewhere case counts.
+// The environment variables of the program (Program.environment): read like a map, each name
+// giving its value or null. On Windows a name is the same whatever its case, as the system has
+// it (SystemRoot, SYSTEMROOT); elsewhere case counts. Set or removed, a variable changes for the
+// program and for the programs it starts from then on (5.3 step 6); a sandbox's program has
+// none, and can set none.
+//   Program.environment["LANG"] = "C"
+//   Program.environment.remove("DEBUG")
 class Environment {
-  private val vars : Map<string, string>
-  private val folded : Map<string, string>?     // on Windows: each name in capitals, and its value
+  private val vars : open Map<string, string>
+  private val folded : open Map<string, string>?     // on Windows: each name in capitals, and its name as spelt
 
   internal fun init(vars : Map<string, string>) {
-    this.vars = vars
-    this.folded = __file.separator() == "\\" ? vars.mapKeys { it.key.upper() } : null
+    this.vars = vars.toOpenMap()
+    if (__file.separator() == "\\") {
+      val f : open Map<string, string> = {:}
+      for name in vars.keys { f[name.upper()] = name }
+      this.folded = f
+    } else {
+      this.folded = null
+    }
   }
 
   // The variable's value: environment["TEMP"]; null where it is not set.
@@ -194,7 +214,29 @@ class Environment {
   // The variable's value, as [] gives it.
   fun get(name : string) : string? {
     val f = folded
-    return f != null ? f[name.upper()] : vars[name]
+    if (f == null) { return vars[name] }
+    val spelt = f[name.upper()]
+    return spelt == null ? null : vars[spelt]
+  }
+  // Sets the variable, for the program and the programs it starts from now on; with null,
+  // removes it. An IllegalArgumentException for a name that is empty or holds "=" (or a NUL),
+  // and a SecurityException in a sandbox.
+  op []=(name : string, value : string?) {
+    __setEnvironment(name, value)
+    val f = folded
+    var key = name
+    if (f != null) {
+      val spelt = f[name.upper()]
+      if (spelt != null) { key = spelt!! }
+      if (value == null) { f.remove(name.upper()) } else if (spelt == null) { f[name.upper()] = name }
+    }
+    if (value == null) { vars.remove(key) } else { vars[key] = value!! }
+  }
+  // Removes the variable: whether it was set.
+  fun remove(name : string) : bool {
+    val was = get(name) != null
+    this[name] = null
+    return was
   }
   // Whether the variable is set.
   fun containsKey(name : string) : bool => get(name) != null

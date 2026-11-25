@@ -38,6 +38,10 @@ class FilePath {
 
     // The tops of the file system: each drive on Windows (C:\, D:\), / elsewhere (M8).
     fun roots() : List<FilePath> => __file.roots().map { FilePath(it) }
+
+    // The user's home directory: HOME, or on Windows USERPROFILE (else HOMEDRIVE and
+    // HOMEPATH), as Python's os.path.expanduser finds it; the root where none is set.
+    val home : FilePath get() => __homeDirectory()
   }
 
   // -- What the path says --
@@ -235,6 +239,68 @@ class FilePath {
   fun setWritable(writable : bool) throws IOException { __file.setWritable(text, writable) }
   // Sets when it was last written (G54); an IOException where nothing is there.
   fun setLastModified(time : Instant) throws IOException { __file.setLastModified(text, time.epochNanoseconds) }
+  // Sets when it was last read and last written, either left as it is where null. With
+  // `followLinks` false, a link's own times.
+  fun setTimes(lastAccessed : Instant? = null, lastModified : Instant? = null, followLinks : bool = true) throws IOException {
+    __file.setTimes(text, lastAccessed?.epochNanoseconds, lastModified?.epochNanoseconds, followLinks)
+  }
+  // Sets its permissions, POSIX's bits, 0xFFF at most (0x1A4, 644 in octal: its owner reads and
+  // writes, the rest read). Windows keeps only whether it may be written: the owner's write bit,
+  // 0x80, there or not makes it writable or read-only.
+  // With `followLinks` false, a link's own, where the system has them (not Linux).
+  fun setPermissions(permissions : int, followLinks : bool = true) throws IOException { __file.setPermissions(text, permissions, followLinks) }
+
+  // What the system keeps of it (5.3 step 6): what it is, its size, its permissions and times,
+  // where it is on the disk (POSIX's stat; Windows' attributes). With `followLinks` false, of a
+  // symbolic link itself rather than what it leads to. An IOException (NoSuchFileException) where
+  // nothing is there.
+  //   val info = FilePath("notes.txt").info()
+  //   print("${info.size} bytes, written ${info.lastModified}")
+  fun info(followLinks : bool = true) : FileInfo throws IOException {
+    val v : List<any?> = __file.info(text, followLinks)
+    val kind = v[0] as int
+    val changed = v[5] as int?
+    val created = v[6] as int?
+    return FileInfo(kind == 1, kind == 0, kind == 2, v[1] as int, v[2] as int, Instant(v[3] as int), Instant(v[4] as int),
+                    changed == null ? null : Instant(changed), created == null ? null : Instant(created),
+                    v[7] as int, v[8] as int, v[9] as int, v[10] as int, v[11] as int, v[12] as int)
+  }
+
+  // -- Links --
+
+  // Makes this path a symbolic link to `target`, which is kept as written: relative to the link's
+  // directory where it is not absolute. On Windows a link to a directory is marked as one: say
+  // so with `directory` (made without Developer Mode only by an administrator there). An
+  // IOException where something is here already or the system will not.
+  //   FilePath("latest").createSymbolicLink("build-42", directory = true)
+  fun createSymbolicLink(target : FilePath | string, directory : bool = false) throws IOException {
+    __file.makeLink(text, target is FilePath ? target.text : target as string, true, directory)
+  }
+  // Makes this path a hard link: another name for the file at `existing`, on the same volume.
+  fun createLink(existing : FilePath | string) throws IOException {
+    __file.makeLink(text, existing is FilePath ? existing.text : existing as string, false, false)
+  }
+  // What this symbolic link holds, as it was written; an IOException where it is not one.
+  fun linkTarget() : FilePath throws IOException => FilePath(__file.readLink(text) as string)
+
+  // -- The path as text --
+
+  // Whether it starts at a root: /data, C:\data, \\server\share\data. (On Windows \data and C:data
+  // are not: the one has no drive, the other no root.)
+  val isAbsolute : bool
+    get() => PathSyntax.system.isAbsolute(text)
+  // With `.` and `..` and doubled separators worked out from the text alone, as Python's
+  // os.path.normpath: a/./b/../c is a/c. Links are not looked at, so a/link/.. is a even where
+  // link leads elsewhere.
+  val normalized : FilePath
+    get() => FilePath(PathSyntax.system.normalize(text))
+  // The way from `base` to this path, from their absolute forms, as Python's os.path.relpath:
+  // FilePath("/a/b/c").relativeTo("/a/d") is ../b/c. On Windows, an IllegalArgumentException for
+  // paths on different drives.
+  fun relativeTo(base : FilePath | string) : FilePath {
+    val syntax = PathSyntax.system
+    return FilePath(syntax.relative(absolute.text, (base is FilePath ? base : FilePath(base as string)).absolute.text))
+  }
 
   // Whether `other` is a FilePath with the same text. Paths that name one file in different words,
   // as "a" and "./a", are not ==; their canonical() Paths are, where the file is there.
@@ -285,6 +351,389 @@ suspend fun SequenceScope<FilePath>.__walkBelow(directory : FilePath, onError : 
 }
 
 // What FilePath is built on (stdlib.cpp), declared with its types and what it throws.
+// FilePath.home's directory.
+fun __homeDirectory() : FilePath {
+  val env = Program.environment
+  if (__file.separator() == "\\") {
+    val profile = env["USERPROFILE"]
+    if (profile != null) { return FilePath(profile!!) }
+    val homePath = env["HOMEPATH"]
+    if (homePath != null) { return FilePath(PathSyntax.windows.join(env["HOMEDRIVE"] ?: "", homePath!!)) }
+    return FilePath("C:\\")
+  }
+  return FilePath(env["HOME"] ?: "/")
+}
+
+// ---- What the system keeps of a file ----
+
+// What the system keeps of a file, a directory or a symbolic link (FilePath.info, 5.3 step 6):
+// POSIX's stat and what Windows keeps, in one form.
+value FileInfo(
+  // Whether it is a directory (through a link, unless the info is of the link itself).
+  val isDirectory : bool,
+  // Whether it is an ordinary file.
+  val isFile : bool,
+  // Whether it is a symbolic link (on Windows a junction too): only where the info is of the link
+  // itself, FilePath.info(followLinks = false).
+  val isSymbolicLink : bool,
+  // A file's size in bytes; a link's, the length of what it holds; a directory's as the system
+  // says (0 on Windows).
+  val size : int,
+  // Its permission bits as POSIX has them, 0xFFF at most: 644 in octal (0x1A4) for a file its
+  // owner may write and everyone read. On Windows 444 in octal for a read-only file and 666 for
+  // another, with the run bits (111) more for a directory and a program (.exe, .bat, .cmd, .com),
+  // as Python gives them.
+  val permissions : int,
+  // When it was last written.
+  val lastModified : Instant,
+  // When it was last read, as far as the system keeps that up.
+  val lastAccessed : Instant,
+  // When what is kept of it last changed (its name, permissions, links, and its bytes): POSIX's
+  // ctime, Windows' change time.
+  val statusChanged : Instant?,
+  // When it was made, where the system says (Windows, macOS, Linux with statx).
+  val created : Instant?,
+  // Its number on its volume: POSIX's inode, Windows' file index. With `device`, the same for any
+  // two paths to the one file.
+  val fileId : int,
+  // The volume it is on: POSIX's device, Windows' volume serial number.
+  val device : int,
+  // How many names (hard links) it has.
+  val linkCount : int,
+  // Its owner's user number; 0 on Windows.
+  val userId : int,
+  // Its group's number; 0 on Windows.
+  val groupId : int,
+  // Windows' attribute bits (read-only 1, hidden 2, system 4, directory 16, archive 32, ...); 0
+  // elsewhere.
+  val windowsAttributes : int) {
+  // Whether `other` is of the same file: the same number on the same volume.
+  fun isSameFile(other : FileInfo) : bool => fileId == other.fileId and device == other.device
+}
+
+// ---- The rules of paths, as text ----
+
+// Where a path's drive and root end and the rest begins (PathSyntax.splitRoot): drive + root +
+// rest is the path. C:\data\a.txt is "C:", "\", "data\a.txt"; /data/a.txt is "", "/",
+// "data/a.txt"; a.txt is "", "", "a.txt".
+value PathRoot(
+  // A Windows drive (C:) or share (\\server\share); "" elsewhere and where there is none.
+  val drive : string,
+  // The separator after the drive that makes the path start at the top; "" for a relative path.
+  // POSIX keeps exactly two slashes, //, as a root of its own.
+  val root : string,
+  // What follows.
+  val rest : string)
+
+// The rules of a system's paths, as text alone (5.3 step 6): where the root is, how paths are
+// joined and split, what `.` and `..` come to. PathSyntax.posix is Linux's and macOS's (`/`
+// between names); PathSyntax.windows is Windows' (`\` or `/` between names, drives as `C:`,
+// shares as `\\server\share`); PathSyntax.system is the one this program runs on. Nothing here
+// looks at the disk, and the rules are those of Python's posixpath and ntpath, the same on every
+// system: a Windows path can be worked on under Linux, and the other way round.
+//   PathSyntax.windows.join("C:\\data", "logs", "a.txt")   // C:\data\logs\a.txt
+//   PathSyntax.posix.normalize("/a/./b/../c")             // /a/c
+//   PathSyntax.posix.splitExtension("notes.tar.gz")       // ("notes.tar", ".gz")
+class PathSyntax {
+  // Whether these are Windows' rules.
+  val isWindows : bool
+
+  internal fun init(isWindows : bool) { this.isWindows = isWindows }
+
+  static {
+    // Linux's and macOS's.
+    val posix = PathSyntax(false)
+    // Windows'.
+    val windows = PathSyntax(true)
+    // The system's this program runs on (in a sandbox, the sandbox's).
+    val system : PathSyntax get() => __file.separator() == "\\" ? windows : posix
+  }
+
+  // What these paths put between names: "/", or on Windows "\".
+  val separator : string
+    get() => isWindows ? "\\" : "/"
+  // The other separator they take: "/" on Windows; null for POSIX.
+  val altSeparator : string?
+    get() => isWindows ? "/" : null
+
+  // Whether `c` separates names.
+  fun isSeparator(c : char) : bool => c == '/' or (isWindows and c == '\\')
+
+  // The path's drive, root and the rest (Python's os.path.splitroot).
+  fun splitRoot(path : string) : PathRoot {
+    if (!isWindows) {
+      if (path.size == 0 or path[0] != '/') { return PathRoot("", "", path) }
+      if (path.size < 2 or path[1] != '/' or (path.size > 2 and path[2] == '/')) { return PathRoot("", "/", path[1..]) }
+      return PathRoot("", path[0..<2], path[2..])
+    }
+    val n = path.replace("/", "\\")
+    if (n.size > 0 and n[0] == '\\') {
+      if (n.size > 1 and n[1] == '\\') {
+        // A share, \\server\share, or a device, \\.\device or \\?\device.
+        val start = (n.size >= 8 and n[0..<8].upper() == "\\\\?\\UNC\\") ? 8 : 2
+        val first = n.indexOf("\\", start)
+        if (first < 0) { return PathRoot(path, "", "") }
+        val second = n.indexOf("\\", first + 1)
+        if (second < 0) { return PathRoot(path, "", "") }
+        return PathRoot(path[0..<second], path[second..<second + 1], path[second + 1..])
+      }
+      return PathRoot("", path[0..<1], path[1..])   // \Windows: a root with no drive
+    }
+    if (n.size > 1 and n[1] == ':') {
+      if (n.size > 2 and n[2] == '\\') { return PathRoot(path[0..<2], path[2..<3], path[3..]) }
+      return PathRoot(path[0..<2], "", path[2..])   // C:Windows: a drive with no root
+    }
+    return PathRoot("", "", path)
+  }
+
+  // Whether the path starts at the top: /a; C:\a or \\server\share. (\a and C:a are not, on
+  // Windows: the one has no drive, the other no root.)
+  fun isAbsolute(path : string) : bool {
+    if (!isWindows) { return path.startsWith("/") }
+    val s = path[0..<Math.min(3, path.size)].replace("/", "\\")
+    return (s.size >= 3 and s[1] == ':' and s[2] == '\\') or s.startsWith("\\\\")
+  }
+
+  // The paths joined, a separator between each where the one before does not end in one, as
+  // Python's os.path.join: a path that is absolute (on Windows, one with a root or another drive)
+  // starts again from itself. join("a", "") ends in a separator.
+  fun join(first : string, vararg more : string) : string {
+    if (!isWindows) {
+      var path = first
+      for b in more {
+        if (b.startsWith("/") or path.isEmpty()) {
+          path = b
+        } else if (path.endsWith("/")) {
+          path += b
+        } else {
+          path += "/" + b
+        }
+      }
+      return path
+    }
+    val start = splitRoot(first)
+    var drive = start.drive
+    var root = start.root
+    var rest = start.rest
+    for p in more {
+      val r = splitRoot(p)
+      if (r.root.isNotEmpty()) {
+        // An absolute one: it starts again, on its own drive or this one.
+        if (r.drive.isNotEmpty() or drive.isEmpty()) { drive = r.drive }
+        root = r.root
+        rest = r.rest
+        continue
+      }
+      if (r.drive.isNotEmpty() and r.drive != drive) {
+        if (r.drive.lower() != drive.lower()) {
+          // Another drive: what came before is left behind.
+          drive = r.drive
+          root = r.root
+          rest = r.rest
+          continue
+        }
+        drive = r.drive   // the same drive in another case
+      }
+      if (rest.isNotEmpty() and !isSeparator(rest[rest.size - 1])) { rest += "\\" }
+      rest += r.rest
+    }
+    // A separator between a share and a relative path.
+    if (rest.isNotEmpty() and root.isEmpty() and drive.isNotEmpty() and !(drive[drive.size - 1] == ':' or isSeparator(drive[drive.size - 1]))) {
+      return drive + "\\" + rest
+    }
+    return drive + root + rest
+  }
+
+  // The path up to its last separator, and what follows it (Python's os.path.split): the first
+  // without separators at its end unless it is the root. "a/b/c.txt" is ("a/b", "c.txt"),
+  // "a/b/" is ("a/b", ""), "c.txt" is ("", "c.txt").
+  fun split(path : string) : Pair<string, string> {
+    if (!isWindows) {
+      val i = path.lastIndexOf("/") + 1
+      var head = path[0..<i]
+      val tail = path[i..]
+      if (head.isNotEmpty() and head != "/".repeat(head.size)) { head = __trimSeparators(head) }
+      return Pair(head, tail)
+    }
+    val r = splitRoot(path)
+    val p = r.rest
+    var i = p.size
+    while (i > 0 and !isSeparator(p[i - 1])) { i -= 1 }
+    return Pair(r.drive + r.root + __trimSeparators(p[0..<i]), p[i..])
+  }
+  // The last name in the path (Python's os.path.basename): "" where it ends in a separator.
+  fun name(path : string) : string => split(path).second
+  // The path without its last name (Python's os.path.dirname).
+  fun directory(path : string) : string => split(path).first
+
+  // The path, and the extension of its last name (Python's os.path.splitext): from the last dot
+  // of the name, dots at its start not counting. "a/b.tar.gz" is ("a/b.tar", ".gz"); ".bashrc"
+  // is (".bashrc", "").
+  fun splitExtension(path : string) : Pair<string, string> {
+    var sepAt = path.lastIndexOf("/")
+    if (isWindows) { sepAt = Math.max(sepAt, path.lastIndexOf("\\")) }
+    val dot = path.lastIndexOf(".")
+    if (dot > sepAt) {
+      var at = sepAt + 1
+      while (at < dot) {
+        if (path[at] != '.') { return Pair(path[0..<dot], path[dot..]) }
+        at += 1
+      }
+    }
+    return Pair(path, "")
+  }
+
+  // The path with `.`, `..` and doubled separators worked out from the text (Python's
+  // os.path.normpath): "a//b/./c/../d" is a/b/d; "" is "."; ".." at the root goes. On Windows
+  // "/" becomes "\". Links are not looked at, so a/link/.. is a even where the link leads
+  // elsewhere.
+  fun normalize(path : string) : string {
+    if (!isWindows) {
+      if (path.isEmpty()) { return "." }
+      val r = splitRoot(path)
+      val initial = r.root
+      val comps : open List<string> = []
+      for comp in r.rest.split("/") {
+        if (comp.isEmpty() or comp == ".") { continue }
+        if (comp != ".." or (initial.isEmpty() and comps.isEmpty()) or (comps.isNotEmpty() and comps.last() == "..")) {
+          comps.add(comp)
+        } else if (comps.isNotEmpty()) {
+          comps.removeLast()
+        }
+      }
+      val made = initial + comps.join("/")
+      return made.isEmpty() ? "." : made
+    }
+    val r = splitRoot(path.replace("/", "\\"))
+    val prefix = r.drive + r.root
+    val comps : open List<string> = r.rest.split("\\").toOpenList()
+    var i = 0
+    while (i < comps.size) {
+      if (comps[i].isEmpty() or comps[i] == ".") {
+        comps.removeAt(i)
+      } else if (comps[i] == "..") {
+        if (i > 0 and comps[i - 1] != "..") {
+          comps.removeAt(i)
+          comps.removeAt(i - 1)
+          i -= 1
+        } else if (i == 0 and r.root.isNotEmpty()) {
+          comps.removeAt(i)
+        } else {
+          i += 1
+        }
+      } else {
+        i += 1
+      }
+    }
+    if (prefix.isEmpty() and comps.isEmpty()) { comps.add(".") }
+    return prefix + comps.join("\\")
+  }
+
+  // The path as Windows compares paths: in small letters, "\" between names (Python's
+  // os.path.normcase); a POSIX path as it is.
+  fun normalizeCase(path : string) : string => isWindows ? path.replace("/", "\\").lower() : path
+
+  // The way from `start` to `path`, both absolute or both relative, from their text alone
+  // (Python's os.path.relpath, after its abspath): relative("/a/b/c", "/a/d") is ../b/c, and a
+  // path to itself is ".". An IllegalArgumentException where the one is absolute and the other
+  // not, or (on Windows) they are on different drives.
+  fun relative(path : string, start : string) : string {
+    if (path.isEmpty()) { throw IllegalArgumentException("no path given") }
+    if (isAbsolute(path) != isAbsolute(start)) { throw IllegalArgumentException("'$path' and '$start' are not both absolute or both relative") }
+    val p = normalize(path)
+    val s = normalize(start)
+    var pRest = p
+    var sRest = s
+    val sep = separator
+    if (isWindows) {
+      val pr = splitRoot(p)
+      val sr = splitRoot(s)
+      if (normalizeCase(pr.drive) != normalizeCase(sr.drive)) {
+        throw IllegalArgumentException("path is on mount '${pr.drive}', start on mount '${sr.drive}'")
+      }
+      pRest = pr.rest
+      sRest = sr.rest
+    } else {
+      pRest = __trimStartSeparators(p)
+      sRest = __trimStartSeparators(s)
+    }
+    if (pRest == ".") { pRest = "" }
+    if (sRest == ".") { sRest = "" }
+    val pList = pRest.isEmpty() ? listOf<string>() : pRest.split(sep)
+    val sList = sRest.isEmpty() ? listOf<string>() : sRest.split(sep)
+    var i = 0
+    while (i < pList.size and i < sList.size and normalizeCase(pList[i]) == normalizeCase(sList[i])) { i += 1 }
+    val made : open List<string> = []
+    for k in i..<sList.size { made.add("..") }
+    for k in i..<pList.size { made.add(pList[k]) }
+    return made.isEmpty() ? "." : made.join(sep)
+  }
+
+  // The longest path all the paths start with, name by name (Python's os.path.commonpath); on
+  // Windows, letters' case and the two separators aside, in the first path's spelling. An
+  // IllegalArgumentException for no paths, for absolute and relative ones mixed, and on Windows
+  // for paths on different drives.
+  fun commonPath(paths : List<string>) : string {
+    if (paths.isEmpty()) { throw IllegalArgumentException("no paths given") }
+    if (!isWindows) {
+      val absolute = paths[0].startsWith("/")
+      for p in paths { if (p.startsWith("/") != absolute) { throw IllegalArgumentException("absolute and relative paths cannot be mixed") } }
+      val split = paths.map { p -> p.split("/").filter { it.isNotEmpty() and it != "." } }
+      val common = __commonNames(split, split)
+      return (absolute ? "/" : "") + common.join("/")
+    }
+    val roots = paths.map { splitRoot(it.replace("/", "\\").lower()) }
+    for r in roots { if (r.drive != roots[0].drive) { throw IllegalArgumentException("the paths are on different drives") } }
+    val first = splitRoot(paths[0].replace("/", "\\"))
+    for r in roots {
+      if (r.root != roots[0].root) {
+        throw IllegalArgumentException(first.drive.isNotEmpty() ? "absolute and relative paths cannot be mixed" : "rooted and not-rooted paths cannot be mixed")
+      }
+    }
+    val split = roots.map { r -> r.rest.split("\\").filter { it.isNotEmpty() and it != "." } }
+    val names = first.rest.split("\\").filter { it.isNotEmpty() and it != "." }
+    return first.drive + first.root + __commonNames(split, [names]).join("\\")
+  }
+
+  // `path` without the separators at its end.
+  internal fun __trimSeparators(path : string) : string {
+    var end = path.size
+    while (end > 0 and isSeparator(path[end - 1])) { end -= 1 }
+    return path[0..<end]
+  }
+  internal fun __trimStartSeparators(path : string) : string {
+    var at = 0
+    while (at < path.size and isSeparator(path[at])) { at += 1 }
+    return path[at..]
+  }
+  // The names the smallest and the largest of `lists` (compared name by name) start with alike,
+  // taken from the first of `spelled` (which has the same names, in the case to give back).
+  internal fun __commonNames(lists : List<List<string>>, spelled : List<List<string>>) : List<string> {
+    var s1 = lists[0]
+    var s2 = lists[0]
+    for l in lists {
+      if (__compareNames(l, s1) < 0) { s1 = l }
+      if (__compareNames(l, s2) > 0) { s2 = l }
+    }
+    var n = 0
+    while (n < s1.size and s1[n] == s2[n]) { n += 1 }
+    val source = spelled.size == 1 ? spelled[0] : s1
+    return source[0..<Math.min(n, source.size)]
+  }
+  internal fun __compareNames(a : List<string>, b : List<string>) : int {
+    var i = 0
+    while (i < a.size and i < b.size) {
+      val c = a[i].compareTo(b[i])
+      if (c != 0) { return c }
+      i += 1
+    }
+    return a.size - b.size
+  }
+
+  // "PathSyntax.posix" or "PathSyntax.windows".
+  override fun toString() : string => isWindows ? "PathSyntax.windows" : "PathSyntax.posix"
+}
+
 // ---- A file at any position ----
 // A file read and written at a position, rather than from its start to its end as a stream is
 // (M9/M10; Java's RandomAccessFile): a page of a file of many gigabytes read where it is, a byte
@@ -386,4 +835,11 @@ external object __file {
   fun join(base : string, child : string) : string
   fun space(path : string) : List<int> throws IOException
   fun roots() : List<string>
+  fun info(path : string, followLinks : bool) : List<any?> throws IOException
+  fun setPermissions(path : string, permissions : int, followLinks : bool) throws IOException
+  fun setTimes(path : string, accessed : int?, modified : int?, followLinks : bool) throws IOException
+  fun makeLink(link : string, target : string, symbolic : bool, directory : bool) throws IOException
+  fun readLink(path : string) : string throws IOException
+  fun currentDirectory() : string
+  fun changeDirectory(path : string) throws IOException
 }

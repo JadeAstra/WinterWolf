@@ -767,7 +767,7 @@ void makeSafe(VM& vm) {
     refuseIn(vm, "__script", refuseNesting, {"vm", "compile", "start"});  // its own api and handles go on
     refuseIn(vm, "__text", refuseFonts, {"families", "hasFamily", "typefaces", "countIn", "load", "find", "fallback"});
     refuseGlobal(vm, "input", refuseInput);
-    for (const char* name : {"__arguments", "__environment", "__processId", "__hostName"}) refuseGlobal(vm, name, refuseProgram);
+    for (const char* name : {"__arguments", "__environment", "__setEnvironment", "__processId", "__hostName"}) refuseGlobal(vm, name, refuseProgram);
 }
 
 // Where a script's print goes when the program gave a function for it: each line a call of that

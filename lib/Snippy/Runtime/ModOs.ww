@@ -1,0 +1,1006 @@
+import Snippy.Text.*
+// os, errno and stat (the Snippy plan, part 5.3, step 6), in WinterWolf: thin over std's
+// FilePath, FileInfo, PathSyntax, Program.environment and Program.currentDirectory, which carry
+// what is done (5.3 step 6 made them public for every program). os.path is ModOsPath.ww.
+//
+// The system's own rules where they are the program's: os.name is "nt" and os.path ntpath on
+// Windows, "posix" and posixpath elsewhere, as CPython has them. What goes wrong is said as
+// CPython on Linux says it, on every system: [Errno 2] No such file or directory, the errno
+// numbers Linux's (errno's names and os.strerror are Linux's, ErrnoTable.ww), as open() and io
+// have it (ModIo.ww). A safe script, which ww lets touch no file, gets PermissionError ([Errno 1]
+// Operation not permitted) for what it cannot do.
+
+internal fun __pyOsWindows() : bool => PathSyntax.system.isWindows
+
+// ---- Paths given ----
+
+// A path a function was given: its text, whether it came as bytes (what comes back is then
+// bytes too), and the object itself, for the errors' filename.
+class PyOsPath(val text : string, val isBytes : bool, val given : any?) {
+  // A name or path from the system as this path's kind: bytes where it came as bytes.
+  fun back(s : string) : any? => isBytes ? pyEncode(s, "utf-8", "surrogateescape") : s
+}
+
+// The text of a str, bytes or os.PathLike, as os.fspath gives it: str or bytes, never
+// another object.
+fun pyFsPathValue(path : any?) : any? {
+  if (path is string or path is Bytes) { return path }
+  if (path is PyObject) {
+    val t = (path as PyObject).cls
+    val m = t.lookup("__fspath__")
+    if (m !== pyUnbound) {
+      if (m == null) { throw pyTypeError("expected str, bytes or os.PathLike object, not ${t.name}") }
+      val r = pyCall1(m, path)
+      if (r is string or r is Bytes) { return r }
+      throw pyTypeError("expected ${t.name}.__fspath__() to return str or bytes, not ${pyTypeName(r)}")
+    }
+  }
+  if (path is PyNative) {
+    val r = pyNativeSpecial(path as PyNative, "__fspath__", [])
+    if (r !== pyUnbound) { return r }
+  }
+  throw pyTypeError("expected str, bytes or os.PathLike object, not ${pyTypeName(path)}")
+}
+
+// A path argument of `fname` as CPython's path converter takes it: str, bytes or os.PathLike
+// (with `allowFd` an integer, with `allowNone` None, which is "."); the TypeError and the
+// ValueError (a NUL in it) in its words.
+fun pyOsPathArg(x : any?, fname : string, arg : string = "path", allowFd : bool = false, allowNone : bool = false) : PyOsPath {
+  if (x == null and allowNone) { return PyOsPath(".", false, null) }
+  if (allowFd and pyIsInt(x) and !(x is bool)) { throw pyOSError(pyOSErrorType, 9, "Bad file descriptor", null) }
+  var v : any? = null
+  if (x is string or x is Bytes) {
+    v = x
+  } else if ((x is PyObject and (x as PyObject).cls.lookup("__fspath__") !== pyUnbound) or (x is PyNative and (x as PyNative).pyType().lookup("__fspath__") !== pyUnbound)) {
+    v = pyFsPathValue(x)
+  } else {
+    val kinds = allowFd and allowNone ? "string, bytes, os.PathLike, integer or None" : allowFd ? "string, bytes, os.PathLike or integer"
+              : allowNone ? "string, bytes, os.PathLike or None" : "string, bytes or os.PathLike"
+    throw pyTypeError("$fname: $arg should be $kinds, not ${pyTypeName(x)}")
+  }
+  val isBytes = v is Bytes
+  val text = isBytes ? pyDecodeUtf8(v as Bytes, "surrogateescape") : v as string
+  if (text.contains('\u{0}')) { throw pyValueError("$fname: embedded null character in $arg") }
+  return PyOsPath(text, isBytes, x)
+}
+
+// What a failure of std's comes to, as CPython on Linux says it: the OSError of its kind, its
+// errno and message, and the file names.
+fun pyOsFailed(e : Throwable, filename : any?, filename2 : any? = null) : PyError {
+  return when (e) {
+    is NoSuchFileException -> pyOSError(pyFileNotFoundErrorType, 2, "No such file or directory", filename, filename2)
+    is FileAlreadyExistsException -> pyOSError(pyFileExistsErrorType, 17, "File exists", filename, filename2)
+    is AccessDeniedException -> pyOSError(pyPermissionErrorType, 13, "Permission denied", filename, filename2)
+    is NotDirectoryException -> pyOSError(pyNotADirectoryErrorType, 20, "Not a directory", filename, filename2)
+    is IsDirectoryException -> pyOSError(pyIsADirectoryErrorType, 21, "Is a directory", filename, filename2)
+    is DirectoryNotEmptyException -> pyOSError(pyOSErrorType, 39, "Directory not empty", filename, filename2)
+    is SecurityException -> pyOSError(pyPermissionErrorType, 1, "Operation not permitted", filename, filename2)
+    is PyError -> e as PyError
+    else -> pyOSError(pyOSErrorType, 5, "Input/output error", filename, filename2)
+  }
+}
+
+// What is at a path, without following a link at the end: null where nothing is.
+internal fun __pyOsInfo(p : PyOsPath, follow : bool) : FileInfo? {
+  try {
+    return FilePath(p.text).info(follow)
+  } catch (e : NoSuchFileException) {
+    return null
+  } catch (e : NotDirectoryException) {
+    return null
+  } catch (e : Throwable) {
+    throw pyOsFailed(e, p.given)
+  }
+}
+
+// ---- stat_result ----
+
+internal val __pyStatFields = ["st_mode", "st_ino", "st_dev", "st_nlink", "st_uid", "st_gid", "st_size", "st_atime", "st_mtime", "st_ctime"]
+
+internal lazy val __pyStatResultType : PyType = __pyMakeStatResult()
+internal fun __pyMakeStatResult() : PyType {
+  val m : open Map<string, any?> = {:}
+  m["__new__"] = PyStaticMethod(PyBuiltin("__new__", { args, kw ->
+    val a = PyArgs(args[1..], kw, "stat_result()")
+    val seq = a.pos.size > 0 ? a.pos[0] : a.get("sequence", null)
+    val items = pyIterable(seq)
+    val most = __pyOsWindows() ? 20 : 19
+    if (items.size < 10) { throw pyTypeError("os.stat_result() takes an at least 10-sequence (${items.size}-sequence given)") }
+    if (items.size > most) { throw pyTypeError("os.stat_result() takes an at most $most-sequence (${items.size}-sequence given)") }
+    val o = PyObject(args[0] as PyType)
+    o.value = PyTuple(items[..<10].toList())
+    o.dict = PyDict()
+    val extra = __pyStatExtraFields()
+    for (i, f) in extra.withIndex() {
+      // st_atime, st_mtime and st_ctime as floats where given, else the whole seconds.
+      o.dict!!.set(f, 10 + i < items.size ? items[10 + i] : (i < 3 ? items[7 + i] : null))
+    }
+    o
+  }))
+  for (i, f) in __pyStatFields.withIndex() {
+    if (i >= 7) { continue }   // the times are floats, kept beside the tuple
+    m[f] = PyProperty(PyBuiltin(f, { args, kw -> ((args[0] as PyObject).value as PyTuple).items[i] }), null, null, null)
+  }
+  m["n_sequence_fields"] = 10
+  m["n_fields"] = 10 + __pyStatExtraFields().size
+  m["n_unnamed_fields"] = 3
+  m["__repr__"] = pyLibMethod("stat_result", "__repr__") { self, a ->
+    val t = ((self as PyObject).value as PyTuple).items
+    "os.stat_result(" + __pyStatFields.indices.map { "${__pyStatFields[it]}=${pyRepr(t[it])}" }.join(", ") + ")"
+  }
+  val t = pyLibClass("stat_result", "os", [pyTupleType], m)
+  t.cName = "os.stat_result"
+  return t
+}
+
+// The fields kept by name only, after the ten of the tuple, in CPython's order for the system.
+internal fun __pyStatExtraFields() : List<string> => __pyOsWindows()
+  ? ["st_atime", "st_mtime", "st_ctime", "st_atime_ns", "st_mtime_ns", "st_ctime_ns", "st_birthtime", "st_birthtime_ns", "st_file_attributes", "st_reparse_tag"]
+  : ["st_atime", "st_mtime", "st_ctime", "st_atime_ns", "st_mtime_ns", "st_ctime_ns", "st_blksize", "st_blocks", "st_rdev"]
+
+// A time as stat_result keeps it: whole seconds, the float, the nanoseconds.
+internal fun __pySeconds(t : Instant) : int => t.epochSeconds
+internal fun __pySecondsFloat(t : Instant) : float => t.epochSeconds.toFloat() + t.nanosecondOfSecond.toFloat() * 1e-9
+
+// os.stat_result of what the system keeps of a file.
+fun pyStatResult(info : FileInfo) : any? {
+  val type = info.isSymbolicLink ? 0xA000 : info.isDirectory ? 0x4000 : info.isFile ? 0x8000 : 0
+  val changed = __pyOsWindows() ? (info.statusChanged ?: info.created ?: info.lastModified) : (info.statusChanged ?: info.lastModified)
+  val items : open List<any?> = [type | info.permissions, info.fileId, info.device, info.linkCount, info.userId, info.groupId, info.size,
+                                 __pySeconds(info.lastAccessed), __pySeconds(info.lastModified), __pySeconds(changed),
+                                 __pySecondsFloat(info.lastAccessed), __pySecondsFloat(info.lastModified), __pySecondsFloat(changed),
+                                 info.lastAccessed.epochNanoseconds, info.lastModified.epochNanoseconds, changed.epochNanoseconds]
+  if (__pyOsWindows()) {
+    val born = info.created ?: info.lastModified
+    items.add(__pySecondsFloat(born))
+    items.add(born.epochNanoseconds)
+    items.add(info.windowsAttributes)
+    items.add(info.isSymbolicLink ? 0xA000000C : 0)
+  } else {
+    items.add(4096)
+    items.add((info.size + 511) / 512)
+    items.add(0)
+  }
+  return pyCall1(__pyStatResultType, PyTuple(items))
+}
+
+// ---- DirEntry and scandir ----
+
+internal lazy val __pyDirEntryType : PyType = pyNativeType("DirEntry", "posix", ["is_dir", "is_file", "is_symlink", "is_junction", "stat", "inode",
+  "__fspath__", "__repr__", "__class_getitem__"], { t, args, kw -> throw pyTypeError("cannot create 'posix.DirEntry' instances") }).also {
+  it.module = __pyOsWindows() ? "nt" : "posix"
+  it.cName = (__pyOsWindows() ? "nt" : "posix") + ".DirEntry"
+}
+
+// An entry os.scandir gives: its name and path (bytes where the directory was), what it is as
+// the listing said, and its stat, asked once for each way.
+class PyDirEntry(val entry : DirEntry, val name : any?, val path : any?, val pathText : string) : PyNative() {
+  var followed : any? = null
+  var itself : any? = null
+  override fun pyType() : PyType => __pyDirEntryType
+  override fun attr(name : string) : any? => when (name) {
+    "name" -> this.name
+    "path" -> this.path
+    else -> pyUnbound
+  }
+  internal fun follow(a : PyArgs) : bool {
+    a.only(["follow_symlinks"])
+    if (a.pos.isNotEmpty()) { throw pyTypeError("${a.fname} takes no positional arguments") }
+    return pyTruth(a.get("follow_symlinks", true))
+  }
+  fun statOf(follow : bool) : any? {
+    if (!follow or !entry.isSymbolicLink) {
+      if (itself == null) {
+        try {
+          itself = pyStatResult(entry.path.info(false))
+        } catch (e : Throwable) {
+          throw pyOsFailed(e, path)
+        }
+      }
+      if (!follow or !entry.isSymbolicLink) { return itself }
+    }
+    if (followed == null) {
+      try {
+        followed = pyStatResult(entry.path.info(true))
+      } catch (e : Throwable) {
+        throw pyOsFailed(e, path)
+      }
+    }
+    return followed
+  }
+  override fun call(name : string, a : PyArgs) : any? {
+    return when (name) {
+      "is_dir" -> {
+        val f = follow(a)
+        if (!entry.isSymbolicLink) { entry.isDirectory } else { f and entry.path.isDirectory() }
+      }
+      "is_file" -> {
+        val f = follow(a)
+        if (!entry.isSymbolicLink) { entry.isFile } else { f and entry.path.isFile() }
+      }
+      "is_symlink" -> entry.isSymbolicLink
+      "is_junction" -> false
+      "stat" -> statOf(follow(a))
+      "inode" -> {
+        try {
+          entry.path.info(false).fileId
+        } catch (e : Throwable) {
+          throw pyOsFailed(e, path)
+        }
+      }
+      "__fspath__" -> path
+      "__repr__" -> "<DirEntry ${pyRepr(this.name)}>"
+      "__class_getitem__" -> PyGenericAlias(__pyDirEntryType, a.pos[0])
+      else -> throw pyAttributeError("'DirEntry' object has no attribute '$name'", this, name)
+    }
+  }
+}
+
+internal lazy val __pyScandirType : PyType = pyNativeType("ScandirIterator", "posix", ["__iter__", "__next__", "__enter__", "__exit__", "close"],
+  { t, args, kw -> throw pyTypeError("cannot create 'posix.ScandirIterator' instances") }).also {
+  it.module = __pyOsWindows() ? "nt" : "posix"
+  it.cName = (__pyOsWindows() ? "nt" : "posix") + ".ScandirIterator"
+}
+
+class PyScandir(val entries : List<PyDirEntry>) : PyNative() {
+  var at = 0
+  var closed = false
+  override fun pyType() : PyType => __pyScandirType
+  override fun call(name : string, a : PyArgs) : any? {
+    return when (name) {
+      "__iter__", "__enter__" -> this
+      "__next__" -> {
+        if (closed or at >= entries.size) {
+          closed = true
+          throw pyError(pyStopIterationType, "")
+        }
+        at += 1
+        entries[at - 1]
+      }
+      "__exit__", "close" -> { closed = true; null }
+      else -> throw pyAttributeError("'ScandirIterator' object has no attribute '$name'", this, name)
+    }
+  }
+}
+
+// os.scandir(path): the entries of the directory, read now.
+fun pyScandir(x : any?) : PyScandir {
+  val p = pyOsPathArg(x, "scandir", allowFd = true, allowNone = true)
+  var found : List<DirEntry> = []
+  try {
+    found = FilePath(p.text).entries()
+  } catch (e : Throwable) {
+    throw pyOsFailed(e, x == null ? "." : p.given)
+  }
+  val sep = PathSyntax.system.separator
+  val made = found.map { e ->
+    // The path as CPython joins it: the directory ("." for scandir()), a separator unless it
+    // ends in one, the name.
+    val last = p.text.size == 0 ? ' ' : p.text[p.text.size - 1]
+    val full = (last == '/' or (__pyOsWindows() and (last == '\\' or last == ':')) or p.text.isEmpty()) ? p.text + e.name : p.text + sep + e.name
+    PyDirEntry(e, p.back(e.name), p.back(full), full)
+  }
+  return PyScandir(made)
+}
+
+// ---- walk ----
+
+// os.walk as CPython 3.14's: a stack of directories still to read, and (bottom up) of the
+// triples to give once what is below each has been given.
+class PyWalk(top : any?, val topdown : bool, val onerror : any?, val followlinks : bool) : PyIterator() {
+  val stack : open List<any?> = [top]
+  override fun pyType() : PyType => __pyIterType("generator")
+  override fun next() : any? {
+    while (stack.isNotEmpty()) {
+      val top = stack.removeLast()
+      if (top is PyTuple) { return top }
+      if (top is __PyWalkDescend) {
+        // Top down, into the directories still listed now the caller has had the triple.
+        val d = top as __PyWalkDescend
+        val pm = __pyOsImport(__pyOsWindows() ? "ntpath" : "posixpath")
+        var k = d.dirs.size - 1
+        while (k >= 0) {
+          val newPath = pyCallM2(pm, "join", d.top, d.dirs[k])
+          if (d.followlinks or !pyTruth(pyCallM1(pm, "islink", newPath))) { stack.add(newPath) }
+          k -= 1
+        }
+        continue
+      }
+      val dirs = pyNewList([])
+      val nondirs = pyNewList([])
+      val walkDirs : open List<any?> = []
+      var it : PyScandir? = null
+      try {
+        it = pyScandir(top)
+      } catch (e : PyError) {
+        if (!e.exc.cls.isSubtype(pyOSErrorType)) { throw e }
+        if (onerror != null) { pyCall1(onerror, e.exc) }
+        continue
+      }
+      for entry in it!!.entries {
+        var isDir = false
+        try {
+          isDir = pyTruth(entry.call("is_dir", PyArgs([], null, "is_dir()")))
+        } catch (e : PyError) {
+          isDir = false
+        }
+        if (isDir) { dirs.add(entry.name) } else { nondirs.add(entry.name) }
+        if (!topdown and isDir) {
+          if (followlinks or !entry.entry.isSymbolicLink) { walkDirs.add(entry.path) }
+        }
+      }
+      if (topdown) {
+        // Into the directories still listed once the triple is given: the caller may change the list.
+        stack.add(__PyWalkDescend(top, dirs, followlinks))
+        return PyTuple([top, dirs, nondirs])
+      }
+      stack.add(PyTuple([top, dirs, nondirs]))
+      var k = walkDirs.size - 1
+      while (k >= 0) {
+        stack.add(walkDirs[k])
+        k -= 1
+      }
+    }
+    return pyEnd
+  }
+}
+
+// Top down, the subdirectories of `top` to go into: worked out after the caller has had the
+// triple, from the list as it is then.
+class __PyWalkDescend(val top : any?, val dirs : List<any?>, val followlinks : bool)
+
+// ---- environ ----
+
+// The environment as os.environ keeps it: each name (on Windows in capitals, as CPython keeps
+// them there) and its value, read at the start; a change goes to the program's environment too.
+internal var __pyEnvData : open Map<string, string>? = null
+internal fun __pyEnv() : open Map<string, string> {
+  if (__pyEnvData == null) {
+    val made : open Map<string, string> = {:}
+    try {
+      for (k, v) in Program.environment.toMap() { made[__pyOsWindows() ? k.upper() : k] = v }
+    } catch (e : Throwable) {}   // a safe script has none
+    __pyEnvData = made
+  }
+  return __pyEnvData!!
+}
+
+internal fun __pyEnvKey(key : any?, bytes : bool) : string {
+  if (bytes) {
+    if (!(key is Bytes)) { throw pyTypeError("bytes expected, not ${pyTypeName(key)}") }
+    return pyDecodeUtf8(key as Bytes, "surrogateescape")
+  }
+  if (!(key is string)) { throw pyTypeError("str expected, not ${pyTypeName(key)}") }
+  return __pyOsWindows() ? (key as string).upper() : key as string
+}
+
+internal fun __pyPutEnv(name : string, value : string?, fname : string) {
+  if (name.isEmpty() or name.contains('=')) { throw pyValueError("illegal environment variable name") }
+  if (name.contains('\u{0}') or (value != null and value!!.contains('\u{0}'))) { throw pyValueError("embedded null byte") }
+  try {
+    Program.environment[name] = value
+  } catch (e : SecurityException) {
+    throw pyOSError(pyPermissionErrorType, 1, "Operation not permitted", null)
+  }
+}
+
+internal fun __pyEnvironClass(bytes : bool) : PyType {
+  val m : open Map<string, any?> = {:}
+  val back = { s : string -> bytes ? pyEncode(s, "utf-8", "surrogateescape") : s as any? }
+  m["__getitem__"] = pyLibMethod("_Environ", "__getitem__") { self, a ->
+    val v = __pyEnv()[__pyEnvKey(a.pos[0], bytes)]
+    if (v == null) { throw pyKeyError(a.pos[0]) }
+    back(v!!)
+  }
+  m["__setitem__"] = pyLibMethod("_Environ", "__setitem__") { self, a ->
+    val key = __pyEnvKey(a.pos[0], bytes)
+    val v = a.pos[1]
+    if (bytes and !(v is Bytes)) { throw pyTypeError("bytes expected, not ${pyTypeName(v)}") }
+    if (!bytes and !(v is string)) { throw pyTypeError("str expected, not ${pyTypeName(v)}") }
+    val value = bytes ? pyDecodeUtf8(v as Bytes, "surrogateescape") : v as string
+    __pyPutEnv(key, value, "putenv")
+    __pyEnv()[key] = value
+    null
+  }
+  m["__delitem__"] = pyLibMethod("_Environ", "__delitem__") { self, a ->
+    val key = __pyEnvKey(a.pos[0], bytes)
+    __pyPutEnv(key, null, "unsetenv")
+    if (!(key in __pyEnv().keys)) { throw pyKeyError(a.pos[0]) }
+    __pyEnv().remove(key)
+    null
+  }
+  m["__iter__"] = pyLibMethod("_Environ", "__iter__") { self, a -> pyIter(pyNewList(__pyEnv().keys.map { back(it) }.toOpenList())) }
+  m["__len__"] = pyLibMethod("_Environ", "__len__") { self, a -> __pyEnv().size }
+  m["__repr__"] = pyLibMethod("_Environ", "__repr__") { self, a ->
+    "environ({" + __pyEnv().keys.map { "${pyRepr(back(it))}: ${pyRepr(back(__pyEnv()[it]!!))}" }.join(", ") + "})"
+  }
+  m["copy"] = pyLibMethod("_Environ", "copy") { self, a ->
+    val d = pyNewDict()
+    for (k, v) in __pyEnv() { d.set(back(k), back(v)) }
+    d
+  }
+  m["setdefault"] = pyLibMethod("_Environ", "setdefault") { self, a ->
+    if (!pyTruth(pyCallM1(self, "__contains__", a.pos[0]))) { pyCallM2(self, "__setitem__", a.pos[0], a.pos[1]) }
+    pyCallM1(self, "__getitem__", a.pos[0])
+  }
+  m["__ior__"] = pyLibMethod("_Environ", "__ior__") { self, a ->
+    pyCallM1(self, "update", a.pos[0])
+    self
+  }
+  m["__or__"] = pyLibMethod("_Environ", "__or__") { self, a ->
+    if (!pyIsInstance(a.pos[0], pyCollectionsAbc("Mapping"))) { pyNotImplemented } else {
+      val d = pyCallM0(self, "copy")
+      pyCallM1(d, "update", a.pos[0])
+      d
+    }
+  }
+  m["__ror__"] = pyLibMethod("_Environ", "__ror__") { self, a ->
+    if (!pyIsInstance(a.pos[0], pyCollectionsAbc("Mapping"))) { pyNotImplemented } else {
+      val d = pyCall1(pyDictType, a.pos[0])
+      pyCallM1(d, "update", self)
+      d
+    }
+  }
+  return pyLibClass("_Environ", "os", [pyCollectionsAbc("MutableMapping")], m)
+}
+
+internal lazy val __pyEnvironType : PyType = __pyEnvironClass(false)
+internal lazy val __pyEnvironbType : PyType = __pyEnvironClass(true)
+
+// ---- The functions ----
+
+internal fun __pyOsNotImplemented(name : string) : PyError => pyError(pyNotImplementedErrorType, "$name unavailable on this platform")
+
+// The times utime takes: now, (atime, mtime) in seconds, or ns=(atime_ns, mtime_ns).
+internal fun __pyUtimeTimes(a : PyArgs) : List<Instant> {
+  val times = a.pos.size > 1 ? a.pos[1] : a.get("times", null)
+  val ns = a.get("ns", null)
+  if (times != null and ns != null) { throw pyValueError("utime: you may specify either 'times' or 'ns' but not both") }
+  if (times != null) {
+    if (!(times is PyTuple) or (times as PyTuple).size != 2) { throw pyTypeError("utime: 'times' must be either a tuple of two ints or None") }
+    return (times as PyTuple).items.map { t ->
+      if (!(pyIsNumber(t)) or t is Complex) { throw pyTypeError("unsupported type for timestamp: '${pyTypeName(t)}'") }
+      if (pyIsInt(t)) { Instant.fromEpochSeconds(pyIndex(t)) } else {
+        val f = t as float
+        val whole = __pyFloorF(f)
+        Instant.fromEpochSeconds(whole.toInt(), Math.round((f - whole) * 1e9))
+      }
+    }
+  }
+  if (ns != null) {
+    if (!(ns is PyTuple) or (ns as PyTuple).size != 2) { throw pyTypeError("utime: 'ns' must be a tuple of two ints") }
+    return (ns as PyTuple).items.map { t ->
+      if (!pyIsInt(t)) { throw pyTypeError("utime: 'ns' must be a tuple of two ints") }
+      Instant.fromEpochSeconds(0, pyIndex(t))
+    }
+  }
+  val now = Instant.now()
+  return [now, now]
+}
+
+fun pyOsModule() : PyModule {
+  val win = __pyOsWindows()
+  val v : open Map<string, any?> = {:}
+  v["name"] = win ? "nt" : "posix"
+  v["sep"] = win ? "\\" : "/"
+  v["altsep"] = win ? "/" : null
+  v["extsep"] = "."
+  v["pathsep"] = win ? ";" : ":"
+  v["linesep"] = win ? "\r\n" : "\n"
+  v["curdir"] = "."
+  v["pardir"] = ".."
+  v["defpath"] = win ? ".;C:\\bin" : "/bin:/usr/bin"
+  v["devnull"] = win ? "nul" : "/dev/null"
+  v["path"] = __pyOsImport(win ? "ntpath" : "posixpath")
+  v["error"] = pyOSErrorType
+  v["SEEK_SET"] = 0
+  v["SEEK_CUR"] = 1
+  v["SEEK_END"] = 2
+  v["F_OK"] = 0
+  v["R_OK"] = 4
+  v["W_OK"] = 2
+  v["X_OK"] = 1
+  v["stat_result"] = __pyStatResultType
+  v["DirEntry"] = __pyDirEntryType
+  v["supports_bytes_environ"] = !win
+  v["PathLike"] = __pyPathLikeType
+
+  val environ = pyCall0(__pyEnvironType)
+  v["environ"] = environ
+  if (!win) {
+    v["environb"] = pyCall0(__pyEnvironbType)
+    val environb = v["environb"]
+    v["getenvb"] = __pyB("getenvb") { a -> pyCallM2(environb, "get", a.pos[0], a.pos.size > 1 ? a.pos[1] : a.get("default", null)) }
+  }
+  v["getenv"] = __pyB("getenv") { a ->
+    a.only(["key", "default"])
+    val key = a.pos.size > 0 ? a.pos[0] : a.get("key", null)
+    pyCallM2(environ, "get", key, a.pos.size > 1 ? a.pos[1] : a.get("default", null))
+  }
+  v["putenv"] = __pyB("putenv") { a ->
+    if (a.pos.size != 2) { throw pyTypeError("putenv expected 2 arguments, got ${a.pos.size}") }
+    val name = pyOsPathArg(a.pos[0], "putenv", "name")
+    val value = pyOsPathArg(a.pos[1], "putenv", "value")
+    __pyPutEnv(name.text, value.text, "putenv")
+    null
+  }
+  v["unsetenv"] = __pyB("unsetenv") { a ->
+    if (a.pos.size != 1) { throw pyTypeError("unsetenv() takes exactly one argument (${a.pos.size} given)") }
+    val name = pyOsPathArg(a.pos[0], "unsetenv", "name")
+    __pyPutEnv(name.text, null, "unsetenv")
+    null
+  }
+
+  v["fspath"] = __pyB("fspath") { a ->
+    a.only(["path"])
+    if (a.pos.size + a.kw.size != 1) { throw pyTypeError("fspath() takes exactly one argument (${a.pos.size + a.kw.size} given)") }
+    pyFsPathValue(a.pos.size > 0 ? a.pos[0] : a.get("path", null))
+  }
+  v["fsencode"] = __pyB("fsencode") { a ->
+    val p = pyFsPathValue(a.pos[0])
+    p is string ? pyEncode(p as string, "utf-8", "surrogateescape") : p
+  }
+  v["fsdecode"] = __pyB("fsdecode") { a ->
+    val p = pyFsPathValue(a.pos[0])
+    p is Bytes ? pyDecodeUtf8(p as Bytes, "surrogateescape") : p
+  }
+
+  v["getcwd"] = __pyB("getcwd") { a ->
+    if (a.pos.isNotEmpty() or a.kw.isNotEmpty()) { throw pyTypeError("getcwd() takes no arguments (${a.pos.size} given)") }
+    Program.currentDirectory.text
+  }
+  v["getcwdb"] = __pyB("getcwdb") { a -> pyEncode(Program.currentDirectory.text, "utf-8", "surrogateescape") }
+  v["chdir"] = __pyB("chdir") { a ->
+    a.only(["path"])
+    val p = pyOsPathArg(a.pos.size > 0 ? a.pos[0] : a.get("path", null), "chdir", allowFd = true)
+    try {
+      Program.changeDirectory(p.text)
+    } catch (e : Throwable) {
+      throw pyOsFailed(e, p.given)
+    }
+    null
+  }
+
+  v["listdir"] = __pyB("listdir") { a ->
+    a.only(["path"])
+    val x = a.pos.size > 0 ? a.pos[0] : a.get("path", null)
+    val p = pyOsPathArg(x, "listdir", allowFd = true, allowNone = true)
+    try {
+      pyNewList(FilePath(p.text).list().map { p.back(it.name) }.toOpenList())
+    } catch (e : Throwable) {
+      throw pyOsFailed(e, x == null ? "." : p.given)
+    }
+  }
+  v["scandir"] = __pyB("scandir") { a ->
+    a.only(["path"])
+    pyScandir(a.pos.size > 0 ? a.pos[0] : a.get("path", null))
+  }
+  v["walk"] = __pyB("walk") { a ->
+    a.only(["top", "topdown", "onerror", "followlinks"])
+    val top = pyFsPathValue(a.pos.size > 0 ? a.pos[0] : a.get("top", null))
+    PyWalk(top, pyTruth(a.pos.size > 1 ? a.pos[1] : a.get("topdown", true)), a.pos.size > 2 ? a.pos[2] : a.get("onerror", null),
+           pyTruth(a.pos.size > 3 ? a.pos[3] : a.get("followlinks", false)))
+  }
+
+  v["stat"] = __pyB("stat") { a ->
+    a.only(["path", "dir_fd", "follow_symlinks"])
+    val p = pyOsPathArg(a.pos.size > 0 ? a.pos[0] : a.get("path", null), "stat", allowFd = true)
+    try {
+      pyStatResult(FilePath(p.text).info(pyTruth(a.get("follow_symlinks", true))))
+    } catch (e : Throwable) {
+      throw pyOsFailed(e, p.given)
+    }
+  }
+  v["lstat"] = __pyB("lstat") { a ->
+    a.only(["path", "dir_fd"])
+    val p = pyOsPathArg(a.pos.size > 0 ? a.pos[0] : a.get("path", null), "lstat")
+    try {
+      pyStatResult(FilePath(p.text).info(false))
+    } catch (e : Throwable) {
+      throw pyOsFailed(e, p.given)
+    }
+  }
+
+  v["mkdir"] = __pyB("mkdir") { a ->
+    a.only(["path", "mode", "dir_fd"])
+    val p = pyOsPathArg(a.pos.size > 0 ? a.pos[0] : a.get("path", null), "mkdir")
+    if (__pyOsInfo(p, false) != null) { throw pyOSError(pyFileExistsErrorType, 17, "File exists", p.given) }
+    try {
+      FilePath(p.text).mkdir(false)
+    } catch (e : Throwable) {
+      throw pyOsFailed(e, p.given)
+    }
+    null
+  }
+  v["makedirs"] = __pyB("makedirs") { a ->
+    a.only(["name", "mode", "exist_ok"])
+    __pyMakedirs(a.pos.size > 0 ? a.pos[0] : a.get("name", null), pyTruth(a.pos.size > 2 ? a.pos[2] : a.get("exist_ok", false)))
+    null
+  }
+  v["rmdir"] = __pyB("rmdir") { a ->
+    a.only(["path", "dir_fd"])
+    __pyRmdir(a.pos.size > 0 ? a.pos[0] : a.get("path", null))
+    null
+  }
+  v["removedirs"] = __pyB("removedirs") { a ->
+    val name = a.pos.size > 0 ? a.pos[0] : a.get("name", null)
+    __pyRmdir(name)
+    val pm = __pyOsImport(win ? "ntpath" : "posixpath")
+    var parts = pyCallM1(pm, "split", name) as PyTuple
+    if (!pyTruth(parts[1])) { parts = pyCallM1(pm, "split", parts[0]) as PyTuple }
+    while (pyTruth(parts[0]) and pyTruth(parts[1])) {
+      try {
+        __pyRmdir(parts[0])
+      } catch (e : PyError) {
+        if (!e.exc.cls.isSubtype(pyOSErrorType)) { throw e }
+        break
+      }
+      parts = pyCallM1(pm, "split", parts[0]) as PyTuple
+    }
+    null
+  }
+  val remove = __pyB("remove") { a ->
+    a.only(["path", "dir_fd"])
+    val p = pyOsPathArg(a.pos.size > 0 ? a.pos[0] : a.get("path", null), a.fname == "unlink()" ? "unlink" : "remove")
+    val info = __pyOsInfo(p, false)
+    if (info == null) { throw pyOSError(pyFileNotFoundErrorType, 2, "No such file or directory", p.given) }
+    if (info!!.isDirectory) { throw pyOSError(pyIsADirectoryErrorType, 21, "Is a directory", p.given) }
+    try {
+      FilePath(p.text).delete()
+    } catch (e : Throwable) {
+      throw pyOsFailed(e, p.given)
+    }
+    null
+  }
+  v["remove"] = remove
+  v["unlink"] = __pyB("unlink") { a -> pyCallV(remove, a.args, a.kw.isEmpty() ? null : a.kw.keys.toList()) }
+  val rename = __pyB("rename") { a ->
+    a.only(["src", "dst", "src_dir_fd", "dst_dir_fd"])
+    val fname = a.fname == "replace()" ? "replace" : "rename"
+    val src = pyOsPathArg(a.pos.size > 0 ? a.pos[0] : a.get("src", null), fname, "src")
+    val dst = pyOsPathArg(a.pos.size > 1 ? a.pos[1] : a.get("dst", null), fname, "dst")
+    __pyRename(src, dst)
+    null
+  }
+  v["rename"] = rename
+  v["replace"] = __pyB("replace") { a ->
+    a.only(["src", "dst", "src_dir_fd", "dst_dir_fd"])
+    val src = pyOsPathArg(a.pos.size > 0 ? a.pos[0] : a.get("src", null), "replace", "src")
+    val dst = pyOsPathArg(a.pos.size > 1 ? a.pos[1] : a.get("dst", null), "replace", "dst")
+    __pyRename(src, dst)
+    null
+  }
+  v["renames"] = __pyB("renames") { a ->
+    val old = a.pos[0]
+    val target = a.pos[1]
+    val pm = __pyOsImport(win ? "ntpath" : "posixpath")
+    var parts = pyCallM1(pm, "split", target) as PyTuple
+    if (pyTruth(parts[0]) and pyTruth(parts[1]) and !pyTruth(pyCallM1(pm, "exists", parts[0]))) { __pyMakedirs(parts[0], false) }
+    __pyRename(pyOsPathArg(old, "rename", "src"), pyOsPathArg(target, "rename", "dst"))
+    parts = pyCallM1(pm, "split", old) as PyTuple
+    if (pyTruth(parts[0]) and pyTruth(parts[1])) {
+      try {
+        pyCallM1(__pyOsImport("os"), "removedirs", parts[0])
+      } catch (e : PyError) {
+        if (!e.exc.cls.isSubtype(pyOSErrorType)) { throw e }
+      }
+    }
+    null
+  }
+
+  v["chmod"] = __pyB("chmod") { a ->
+    a.only(["path", "mode", "dir_fd", "follow_symlinks"])
+    val p = pyOsPathArg(a.pos.size > 0 ? a.pos[0] : a.get("path", null), "chmod", allowFd = true)
+    val mode = pyIndex(a.pos.size > 1 ? a.pos[1] : a.get("mode", null))
+    val follow = pyTruth(a.get("follow_symlinks", true))
+    if (!follow and !win) { throw __pyOsNotImplemented("chmod: follow_symlinks") }
+    try {
+      FilePath(p.text).setPermissions(mode & 0xFFF, follow)
+    } catch (e : Throwable) {
+      throw pyOsFailed(e, p.given)
+    }
+    null
+  }
+  v["utime"] = __pyB("utime") { a ->
+    a.only(["path", "times", "ns", "dir_fd", "follow_symlinks"])
+    val p = pyOsPathArg(a.pos.size > 0 ? a.pos[0] : a.get("path", null), "utime", allowFd = true)
+    val t = __pyUtimeTimes(a)
+    try {
+      FilePath(p.text).setTimes(t[0], t[1], pyTruth(a.get("follow_symlinks", true)))
+    } catch (e : Throwable) {
+      throw pyOsFailed(e, p.given)
+    }
+    null
+  }
+  v["truncate"] = __pyB("truncate") { a ->
+    val p = pyOsPathArg(a.pos[0], "truncate", allowFd = true)
+    val length = pyIndex(a.pos[1])
+    if (length < 0) { throw pyOSError(pyOSErrorType, 22, "Invalid argument", p.given) }
+    if (__pyOsInfo(p, true) == null) { throw pyOSError(pyFileNotFoundErrorType, 2, "No such file or directory", p.given) }
+    try {
+      val f = RandomAccessFile(p.text, "rw")
+      f.setSize(length)
+      f.close()
+    } catch (e : Throwable) {
+      throw pyOsFailed(e, p.given)
+    }
+    null
+  }
+
+  v["link"] = __pyB("link") { a ->
+    a.only(["src", "dst", "src_dir_fd", "dst_dir_fd", "follow_symlinks"])
+    val src = pyOsPathArg(a.pos.size > 0 ? a.pos[0] : a.get("src", null), "link", "src")
+    val dst = pyOsPathArg(a.pos.size > 1 ? a.pos[1] : a.get("dst", null), "link", "dst")
+    if (__pyOsInfo(dst, false) != null) { throw pyOSError(pyFileExistsErrorType, 17, "File exists", src.given, dst.given) }
+    try {
+      FilePath(dst.text).createLink(src.text)
+    } catch (e : Throwable) {
+      throw pyOsFailed(e, src.given, dst.given)
+    }
+    null
+  }
+  v["symlink"] = __pyB("symlink") { a ->
+    a.only(["src", "dst", "target_is_directory", "dir_fd"])
+    val src = pyOsPathArg(a.pos.size > 0 ? a.pos[0] : a.get("src", null), "symlink", "src")
+    val dst = pyOsPathArg(a.pos.size > 1 ? a.pos[1] : a.get("dst", null), "symlink", "dst")
+    val directory = pyTruth(a.pos.size > 2 ? a.pos[2] : a.get("target_is_directory", false))
+    if (__pyOsInfo(dst, false) != null) { throw pyOSError(pyFileExistsErrorType, 17, "File exists", src.given, dst.given) }
+    try {
+      FilePath(dst.text).createSymbolicLink(src.text, directory)
+    } catch (e : Throwable) {
+      throw pyOsFailed(e, src.given, dst.given)
+    }
+    null
+  }
+  v["readlink"] = __pyB("readlink") { a ->
+    a.only(["path", "dir_fd"])
+    val p = pyOsPathArg(a.pos.size > 0 ? a.pos[0] : a.get("path", null), "readlink")
+    val info = __pyOsInfo(p, false)
+    if (info == null) { throw pyOSError(pyFileNotFoundErrorType, 2, "No such file or directory", p.given) }
+    if (!info!!.isSymbolicLink) { throw pyOSError(pyOSErrorType, 22, "Invalid argument", p.given) }
+    try {
+      p.back(FilePath(p.text).linkTarget().text)
+    } catch (e : Throwable) {
+      throw pyOsFailed(e, p.given)
+    }
+  }
+  v["access"] = __pyB("access") { a ->
+    a.only(["path", "mode", "dir_fd", "effective_ids", "follow_symlinks"])
+    val p = pyOsPathArg(a.pos.size > 0 ? a.pos[0] : a.get("path", null), "access", allowFd = true)
+    val mode = pyIndex(a.pos.size > 1 ? a.pos[1] : a.get("mode", null))
+    val f = FilePath(p.text)
+    if (!f.exists() and !f.isSymbolicLink()) { false } else {
+      ((mode & 4) == 0 or f.isReadable()) and ((mode & 2) == 0 or f.isWritable()) and ((mode & 1) == 0 or f.isExecutable())
+    }
+  }
+
+  v["getpid"] = __pyB("getpid") { a -> Program.processId }
+  v["cpu_count"] = __pyB("cpu_count") { a -> availableProcessors() }
+  v["process_cpu_count"] = __pyB("process_cpu_count") { a -> availableProcessors() }
+  v["urandom"] = __pyB("urandom") { a ->
+    val n = pyIndex(a.pos[0])
+    if (n < 0) { throw pyValueError("negative argument not allowed") }
+    SecureRandom.bytes(n)
+  }
+  v["strerror"] = __pyB("strerror") { a -> pyStrerror(pyIndex(a.pos[0])) }
+  v["system"] = __pyB("system") { a ->
+    val command = a.pos.size > 0 ? a.pos[0] : a.get("command", null)
+    val cmd = pyOsPathArg(command, "system", "command").text
+    flush()
+    try {
+      val proc = win ? Process("cmd.exe", "/c", cmd, input = Stream.inherit, output = Stream.inherit, error = Stream.inherit)
+                     : Process("/bin/sh", "-c", cmd, input = Stream.inherit, output = Stream.inherit, error = Stream.inherit)
+      val code = proc.waitFor()
+      win ? code : (code & 0xFF) << 8
+    } catch (e : SecurityException) {
+      throw pyOSError(pyPermissionErrorType, 1, "Operation not permitted", null)
+    } catch (e : IOException) {
+      win ? 1 : 127 << 8
+    }
+  }
+  return pyNativeModule("os", v)
+}
+
+internal fun __pyOsImport(name : string) : any? => pyImport(name, 0, pyNativeModule("os", {:}))
+
+internal fun __pyRmdir(x : any?) {
+  val p = pyOsPathArg(x, "rmdir")
+  val info = __pyOsInfo(p, false)
+  if (info == null) { throw pyOSError(pyFileNotFoundErrorType, 2, "No such file or directory", p.given) }
+  if (!info!!.isDirectory) { throw pyOSError(pyNotADirectoryErrorType, 20, "Not a directory", p.given) }
+  try {
+    FilePath(p.text).delete()
+  } catch (e : Throwable) {
+    throw pyOsFailed(e, p.given)
+  }
+}
+
+// rename and replace as Linux has them: a file onto a file replaces it, onto a directory is
+// IsADirectoryError, a directory onto an empty directory replaces it, onto one with something
+// in it is "Directory not empty", onto a file NotADirectoryError.
+internal fun __pyRename(src : PyOsPath, dst : PyOsPath) {
+  val from = __pyOsInfo(src, false)
+  if (from == null) { throw pyOSError(pyFileNotFoundErrorType, 2, "No such file or directory", src.given, dst.given) }
+  val to = __pyOsInfo(dst, false)
+  if (to != null and !(PathSyntax.system.normalizeCase(FilePath(src.text).absolute.normalized.text) == PathSyntax.system.normalizeCase(FilePath(dst.text).absolute.normalized.text))) {
+    if (from!!.isDirectory and !to!!.isDirectory) { throw pyOSError(pyNotADirectoryErrorType, 20, "Not a directory", src.given, dst.given) }
+    if (!from!!.isDirectory and to!!.isDirectory) { throw pyOSError(pyIsADirectoryErrorType, 21, "Is a directory", src.given, dst.given) }
+    if (to!!.isDirectory) {
+      var empty = false
+      try {
+        empty = FilePath(dst.text).list().isEmpty()
+      } catch (e : Throwable) {}
+      if (!empty) { throw pyOSError(pyOSErrorType, 39, "Directory not empty", src.given, dst.given) }
+      try {
+        FilePath(dst.text).delete()
+      } catch (e : Throwable) {
+        throw pyOsFailed(e, src.given, dst.given)
+      }
+    }
+  }
+  try {
+    FilePath(src.text).moveTo(dst.text, true)
+  } catch (e : Throwable) {
+    throw pyOsFailed(e, src.given, dst.given)
+  }
+}
+
+// os.makedirs as CPython's os.py has it.
+internal fun __pyMakedirs(name : any?, existOk : bool) {
+  val pm = __pyOsImport(__pyOsWindows() ? "ntpath" : "posixpath")
+  var parts = pyCallM1(pm, "split", name) as PyTuple
+  if (!pyTruth(parts[1])) { parts = pyCallM1(pm, "split", parts[0]) as PyTuple }
+  val head = parts[0]
+  val tail = parts[1]
+  if (pyTruth(head) and pyTruth(tail) and !pyTruth(pyCallM1(pm, "exists", head))) {
+    try {
+      __pyMakedirs(head, existOk)
+    } catch (e : PyError) {
+      if (!e.exc.cls.isSubtype(pyFileExistsErrorType)) { throw e }
+    }
+    if (pyEqB(tail, ".") or pyEqB(tail, pyEncode(".", "utf-8", "strict"))) { return }
+  }
+  try {
+    pyCallM1(__pyOsImport("os"), "mkdir", name)
+  } catch (e : PyError) {
+    if (!e.exc.cls.isSubtype(pyOSErrorType)) { throw e }
+    if (!existOk or !pyTruth(pyCallM1(pm, "isdir", name))) { throw e }
+  }
+}
+
+// os.PathLike: an abstract class whose subclasses are the classes with __fspath__.
+internal lazy val __pyPathLikeType : PyType = __pyMakePathLike()
+internal fun __pyMakePathLike() : PyType {
+  val m : open Map<string, any?> = {:}
+  m["__slots__"] = pyEmptyTuple
+  val fspath = PyBuiltin("__fspath__", { args, kw -> throw pyError(pyNotImplementedErrorType, "") })
+  fspath.abstract = true
+  m["__fspath__"] = fspath
+  m["__subclasshook__"] = pyLibClassMethod("PathLike", "__subclasshook__") { cls, a ->
+    if (cls === __pyPathLikeTypeMade) { __cabcCheck(a.pos[0], ["__fspath__"]) } else { pyNotImplemented }
+  }
+  m["__class_getitem__"] = pyLibClassMethod("PathLike", "__class_getitem__") { cls, a -> PyGenericAlias(cls, a.pos[0]) }
+  val t = __pyAbcNew([__pyAbcMetaType, "PathLike", PyTuple([__pyAbcType]), __pyNamespace("os", "PathLike", m)], null) as PyType
+  __pyPathLikeTypeMade = t
+  return t
+}
+internal var __pyPathLikeTypeMade : PyType? = null
+
+// A class body's namespace, for a class made by calling its metaclass.
+internal fun __pyNamespace(module : string, name : string, members : Map<string, any?>) : PyDict {
+  val ns = PyDict()
+  ns.set("__module__", module)
+  ns.set("__qualname__", name)
+  for (k, v) in members { ns.set(k, v) }
+  return ns
+}
+
+// ---- errno ----
+
+// What os.strerror says of an error number: Linux's words.
+fun pyStrerror(code : int) : string {
+  if (code >= 0 and code < __pyStrerrors.size) { return __pyStrerrors[code] }
+  return "Unknown error $code"
+}
+
+fun pyErrnoModule() : PyModule {
+  val v : open Map<string, any?> = {:}
+  for (i, name) in __pyErrnoNames.withIndex() { v[name] = __pyErrnoValues[i] }
+  val codes = PyDict()
+  for p in __pyErrorCodeNames { codes.set(p.first, p.second) }
+  v["errorcode"] = codes
+  return pyNativeModule("errno", v)
+}
+
+// ---- stat ----
+
+fun pyStatModule() : PyModule {
+  val v : open Map<string, any?> = {:}
+  val ints = {
+    "ST_MODE": 0, "ST_INO": 1, "ST_DEV": 2, "ST_NLINK": 3, "ST_UID": 4, "ST_GID": 5, "ST_SIZE": 6, "ST_ATIME": 7, "ST_MTIME": 8, "ST_CTIME": 9,
+    "S_IFDIR": 0x4000, "S_IFCHR": 0x2000, "S_IFBLK": 0x6000, "S_IFREG": 0x8000, "S_IFIFO": 0x1000, "S_IFLNK": 0xA000,
+    "S_IFSOCK": 0xC000, "S_IFDOOR": 0, "S_IFPORT": 0, "S_IFWHT": 0,
+    "S_ISUID": 0x800, "S_ISGID": 0x400, "S_ENFMT": 0x400, "S_ISVTX": 0x200, "S_IREAD": 0x100, "S_IWRITE": 0x80, "S_IEXEC": 0x40,
+    "S_IRWXU": 0x1C0, "S_IRUSR": 0x100, "S_IWUSR": 0x80, "S_IXUSR": 0x40, "S_IRWXG": 0x38, "S_IRGRP": 0x20, "S_IWGRP": 0x10,
+    "S_IXGRP": 0x8, "S_IRWXO": 0x7, "S_IROTH": 0x4, "S_IWOTH": 0x2, "S_IXOTH": 0x1,
+    "UF_SETTABLE": 0x0000ffff, "UF_NODUMP": 0x00000001, "UF_IMMUTABLE": 0x00000002, "UF_APPEND": 0x00000004, "UF_OPAQUE": 0x00000008,
+    "UF_NOUNLINK": 0x00000010, "UF_COMPRESSED": 0x00000020, "UF_TRACKED": 0x00000040, "UF_DATAVAULT": 0x00000080, "UF_HIDDEN": 0x00008000,
+    "SF_SETTABLE": 0x3fff0000, "SF_ARCHIVED": 0x00010000, "SF_IMMUTABLE": 0x00020000, "SF_APPEND": 0x00040000, "SF_RESTRICTED": 0x00080000,
+    "SF_NOUNLINK": 0x00100000, "SF_SNAPSHOT": 0x00200000, "SF_FIRMLINK": 0x00800000, "SF_DATALESS": 0x40000000, "SF_SUPPORTED": 0x9f0000,
+    "SF_SYNTHETIC": 0xc0000000,
+    "FILE_ATTRIBUTE_ARCHIVE": 32, "FILE_ATTRIBUTE_COMPRESSED": 2048, "FILE_ATTRIBUTE_DEVICE": 64, "FILE_ATTRIBUTE_DIRECTORY": 16,
+    "FILE_ATTRIBUTE_ENCRYPTED": 16384, "FILE_ATTRIBUTE_HIDDEN": 2, "FILE_ATTRIBUTE_INTEGRITY_STREAM": 32768, "FILE_ATTRIBUTE_NORMAL": 128,
+    "FILE_ATTRIBUTE_NOT_CONTENT_INDEXED": 8192, "FILE_ATTRIBUTE_NO_SCRUB_DATA": 131072, "FILE_ATTRIBUTE_OFFLINE": 4096,
+    "FILE_ATTRIBUTE_READONLY": 1, "FILE_ATTRIBUTE_REPARSE_POINT": 1024, "FILE_ATTRIBUTE_SPARSE_FILE": 512, "FILE_ATTRIBUTE_SYSTEM": 4,
+    "FILE_ATTRIBUTE_TEMPORARY": 256, "FILE_ATTRIBUTE_VIRTUAL": 65536
+  }
+  for (k, x) in ints { v[k] = x }
+  val fmt = { m : any? -> pyIndex(m) & 0xF000 }
+  v["S_IMODE"] = __pyB("S_IMODE") { a -> pyIndex(a.pos[0]) & 0xFFF }
+  v["S_IFMT"] = __pyB("S_IFMT") { a -> fmt(a.pos[0]) }
+  v["S_ISDIR"] = __pyB("S_ISDIR") { a -> fmt(a.pos[0]) == 0x4000 }
+  v["S_ISCHR"] = __pyB("S_ISCHR") { a -> fmt(a.pos[0]) == 0x2000 }
+  v["S_ISBLK"] = __pyB("S_ISBLK") { a -> fmt(a.pos[0]) == 0x6000 }
+  v["S_ISREG"] = __pyB("S_ISREG") { a -> fmt(a.pos[0]) == 0x8000 }
+  v["S_ISFIFO"] = __pyB("S_ISFIFO") { a -> fmt(a.pos[0]) == 0x1000 }
+  v["S_ISLNK"] = __pyB("S_ISLNK") { a -> fmt(a.pos[0]) == 0xA000 }
+  v["S_ISSOCK"] = __pyB("S_ISSOCK") { a -> fmt(a.pos[0]) == 0xC000 }
+  v["S_ISDOOR"] = __pyB("S_ISDOOR") { a -> false }
+  v["S_ISPORT"] = __pyB("S_ISPORT") { a -> false }
+  v["S_ISWHT"] = __pyB("S_ISWHT") { a -> false }
+  v["filemode"] = __pyB("filemode") { a -> pyFileMode(pyIndex(a.pos[0])) }
+  return pyNativeModule("stat", v)
+}
+
+// stat.filemode: "-rw-r--r--" and the like, as CPython's _filemode_table has it.
+fun pyFileMode(mode : int) : string {
+  val type = when (mode & 0xF000) {
+    0xA000 -> "l"
+    0xC000 -> "s"
+    0x8000 -> "-"
+    0x6000 -> "b"
+    0x4000 -> "d"
+    0x2000 -> "c"
+    0x1000 -> "p"
+    else -> "?"
+  }
+  val sb = StringBuilder(type)
+  val bits = [0x100, 0x80, 0x40, 0x20, 0x10, 0x8, 0x4, 0x2, 0x1]
+  val letters = "rwxrwxrwx"
+  for (i, b) in bits.withIndex() {
+    var c = (mode & b) != 0 ? letters[i] : '-'
+    if (i == 2 and (mode & 0x800) != 0) { c = (mode & b) != 0 ? 's' : 'S' }
+    if (i == 5 and (mode & 0x400) != 0) { c = (mode & b) != 0 ? 's' : 'S' }
+    if (i == 8 and (mode & 0x200) != 0) { c = (mode & b) != 0 ? 't' : 'T' }
+    sb.append(c)
+  }
+  return sb.toString()
+}
+
+// ---- Struct sequences ----
+
+// A type of CPython's struct sequences (sys.version_info, sys.float_info...): a tuple whose
+// items have names, its repr `cName(name=value, ...)`.
+fun pyStructSeqType(name : string, module : string, fields : List<string>, cName : string) : PyType {
+  val m : open Map<string, any?> = {:}
+  m["__new__"] = PyStaticMethod(PyBuiltin("__new__", { args, kw ->
+    val items = pyIterable(args[1])
+    if (items.size != fields.size) { throw pyTypeError("$cName() takes a ${fields.size}-sequence (${items.size}-sequence given)") }
+    val o = PyObject(args[0] as PyType)
+    o.value = PyTuple(items.toList())
+    o
+  }))
+  for (i, f) in fields.withIndex() {
+    m[f] = PyProperty(PyBuiltin(f, { args, kw -> ((args[0] as PyObject).value as PyTuple).items[i] }), null, null, null)
+  }
+  m["n_sequence_fields"] = fields.size
+  m["n_fields"] = fields.size
+  m["n_unnamed_fields"] = 0
+  m["__repr__"] = pyLibMethod(name, "__repr__") { self, a ->
+    val t = ((self as PyObject).value as PyTuple).items
+    cName + "(" + fields.indices.map { "${fields[it]}=${pyRepr(t[it])}" }.join(", ") + ")"
+  }
+  val t = pyLibClass(name, module, [pyTupleType], m)
+  t.cName = cName
+  return t
+}

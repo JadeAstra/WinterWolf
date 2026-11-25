@@ -450,6 +450,30 @@ public:
         node->writable = writable;
         return {};
     }
+    // What a sandbox keeps of a file: what it is, its size, whether it may be written, and one
+    // time, which stands for all of them; it has no links, owners or devices.
+    std::error_code info(const std::string& path, bool, Info& out) override {
+        std::lock_guard<std::mutex> hold(mutex_);
+        Node* node = find(path);
+        if (node == nullptr) return errc(std::errc::no_such_file_or_directory);
+        out.kind = node->directory ? 1 : 0;
+        out.size = node->directory ? 0 : node->data.size();
+        out.permissions = node->directory ? 0755 : node->writable ? 0644 : 0444;
+        out.modified = out.accessed = node->modified;
+        out.changed = node->modified;
+        out.fileId = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(node) >> 4);
+        return {};
+    }
+    std::error_code setPermissions(const std::string& path, int permissions, bool) override {
+        return setWritable(path, (permissions & 0200) != 0);
+    }
+    std::error_code setTimes(const std::string& path, std::optional<int64_t>, std::optional<int64_t> modified, bool) override {
+        std::lock_guard<std::mutex> hold(mutex_);
+        Node* node = find(path);
+        if (node == nullptr) return errc(std::errc::no_such_file_or_directory);
+        if (modified) node->modified = *modified;
+        return {};
+    }
     std::optional<std::string> createTemp(const std::string& prefix, const std::string& suffix, bool directory, std::string& base,
                                           std::error_code& ec) override {
         base = windows_ ? "C:\\Temp" : "/tmp";

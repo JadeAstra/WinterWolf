@@ -95,6 +95,38 @@ public:
     // Linux's (`/data/a.txt`): what the path functions (name, parent, join) go by.
     virtual bool windowsPaths() const = 0;
 
+    // ---- What the system keeps of a file (FilePath.info, 5.3 step 6) ----
+
+    // What the system says of a file, a directory or a link: the stat of POSIX, and what Windows
+    // keeps (its attributes, its three times, its volume and file index).
+    struct Info {
+        int kind = 0;                     // 0 a file, 1 a directory, 2 a symbolic link (on Windows a junction too), 3 anything else
+        uint64_t size = 0;                // a file's bytes; a link's, the length of what it holds
+        int permissions = 0;              // POSIX's bits, 07777; on Windows 0444 or 0666 (read-only or not), 0111 more for a directory and a program
+        int64_t modified = 0, accessed = 0;  // nanoseconds since the start of 1970
+        std::optional<int64_t> changed;   // when what is kept of it (not its bytes) last changed, where the system says
+        std::optional<int64_t> created;   // when it was made, where the system says
+        uint64_t fileId = 0, device = 0, links = 1;
+        int64_t user = 0, group = 0;      // its owner's numbers; 0 on Windows
+        uint32_t attributes = 0;          // Windows' FILE_ATTRIBUTE bits; 0 elsewhere
+    };
+    // An error (none there, not to be reached) where the system says nothing of it; `followLinks`
+    // false for the link itself.
+    virtual std::error_code info(const std::string&, bool, Info&) { return unsupported(); }
+    // Its permission bits as POSIX has them (on Windows only whether it may be written, 0200, as
+    // its read-only flag); `followLinks` false for a link itself, where the system has that.
+    virtual std::error_code setPermissions(const std::string&, int, bool) { return unsupported(); }
+    // When it was last read and written, each in nanoseconds since 1970, either left as it is.
+    virtual std::error_code setTimes(const std::string&, std::optional<int64_t>, std::optional<int64_t>, bool) { return unsupported(); }
+    // A link at `link`: symbolic, holding `target` as written (`directory` for Windows, which marks
+    // a link to a directory), or hard, another name for the file at `target`.
+    virtual std::error_code makeLink(const std::string&, const std::string&, bool, bool) { return unsupported(); }
+    // What a symbolic link holds, as it was written.
+    virtual std::error_code readLink(const std::string&, std::string&) { return unsupported(); }
+    // The current directory, which paths that do not start at a root start from; and changing it.
+    virtual std::string currentDirectory() { return windowsPaths() ? "C:\\" : "/"; }
+    virtual std::error_code changeDirectory(const std::string&) { return unsupported(); }
+
     // ---- Streams ----
 
     // A file opened as a stream ("r", "w" or "a"): a sandbox's channel to it, or null with
@@ -104,6 +136,9 @@ public:
     // Whether it is a sandbox's: what it has no form of yet is refused there, never done on the
     // system.
     virtual bool isSandbox() const { return false; }
+
+protected:
+    static std::error_code unsupported() { return std::make_error_code(std::errc::operation_not_supported); }
 };
 
 // The system's.

@@ -1,0 +1,65 @@
+// What the system keeps of a file (5.3 step 6): FilePath.info, setTimes, setPermissions, links;
+// the kinds of FileSystemException; the current directory; an environment that can change.
+val dir = FilePath.createTempDirectory("fileinfo")
+val f = FilePath(dir, "a.txt")
+f.writeText("hello")
+
+// What it is, its size, its times.
+val info = f.info()
+print(info.isFile, info.isDirectory, info.isSymbolicLink, info.size, info.linkCount)   // expect: true false false 5 1
+print(dir.info().isDirectory, dir.info().isFile, info.isSameFile(FilePath(dir, "./a.txt").info()), info.isSameFile(dir.info()))   // expect: true false true false
+print(info.lastModified == f.lastModified(), info.created != null or PathSyntax.system === PathSyntax.posix)   // expect: true true
+f.setTimes(Instant.fromEpochSeconds(1000000000), Instant.fromEpochSeconds(1500000000, 700))
+print(f.info().lastAccessed, f.info().lastModified.epochSeconds, f.info().lastModified.nanosecondOfSecond)   // expect: 2001-09-09T01:46:40Z 1500000000 700
+f.setTimes(lastModified = Instant.fromEpochSeconds(1600000000))
+print(f.info().lastAccessed.epochSeconds, f.info().lastModified.epochSeconds)   // expect: 1000000000 1600000000
+
+// Permissions: the owner's write bit is the one every system keeps.
+f.setPermissions(0x124)   // 444 in octal
+print(f.info().permissions & 0x92, f.isWritable())   // expect: 0 false
+f.setPermissions(0x1A4)   // 644 in octal
+print(f.info().permissions & 0x80, f.isWritable())   // expect: 128 true
+try { f.setPermissions(0x1000) } catch (e : IllegalArgumentException) { print(e.message) }   // expect: permissions are bits of 0xFFF, not 4096
+
+// A hard link: two names, one file.
+FilePath(dir, "b.txt").createLink(f)
+print(f.info().linkCount, FilePath(dir, "b.txt").readText(), f.info().isSameFile(FilePath(dir, "b.txt").info()))   // expect: 2 hello true
+
+// The kinds of FileSystemException, each with its path.
+val missing = FilePath(dir, "nope")
+try { missing.readText() } catch (e : NoSuchFileException) { print("read", e.path == missing.text, e is FileSystemException, e is IOException) }   // expect: read true true true
+try { missing.info() } catch (e : NoSuchFileException) { print("info", e.path == missing.text) }   // expect: info true
+try { missing.delete() } catch (e : NoSuchFileException) { print("delete") }   // expect: delete
+try { FilePath(dir, "x/y").mkdir(false) } catch (e : NoSuchFileException) { print("mkdir") }   // expect: mkdir
+try { RandomAccessFile(FilePath(dir, "x/y"), "r") } catch (e : NoSuchFileException) { print("random access") }   // expect: random access
+try { missing.reader() } catch (e : NoSuchFileException) { print("reader") }   // expect: reader
+try { dir.readText() } catch (e : IsDirectoryException) { print("a directory", e.path == dir.text) }   // expect: a directory true
+try { f.moveTo(FilePath(dir, "b.txt")) } catch (e : FileAlreadyExistsException) { print("already there", e.path == FilePath(dir, "b.txt").text) }   // expect: already there true
+try { f.copyTo(FilePath(dir, "b.txt")) } catch (e : FileAlreadyExistsException) { print("copy: already there") }   // expect: copy: already there
+try { dir.delete() } catch (e : DirectoryNotEmptyException) { print("not empty") }   // expect: not empty
+try { FilePath(f, "inner").readText() } catch (e : FileSystemException) { print("through a file", e is NoSuchFileException or e is NotDirectoryException) }   // expect: through a file true
+try { missing.linkTarget() } catch (e : NoSuchFileException) { print("no link") }   // expect: no link
+
+// The current directory.
+val here = Program.currentDirectory
+Program.changeDirectory(dir)
+print(Program.currentDirectory.canonical() == dir.canonical(), FilePath("a.txt").readText(), FilePath("a.txt").absolute.isAbsolute)   // expect: true hello true
+try { Program.changeDirectory("nope") } catch (e : NoSuchFileException) { print("cd nope") }   // expect: cd nope
+try { Program.changeDirectory("a.txt") } catch (e : NotDirectoryException) { print("cd a file") }   // expect: cd a file
+Program.changeDirectory(here)
+print(Program.currentDirectory == here)   // expect: true
+
+// The environment: set, read, seen by a program started, removed.
+Program.environment["WW_FILE_INFO_TEST"] = "one two"
+print(Program.environment["WW_FILE_INFO_TEST"], Program.environment.containsKey("WW_FILE_INFO_TEST"))   // expect: one two true
+Program.environment["WW_FILE_INFO_TEST"] = "three"
+print(Program.environment["WW_FILE_INFO_TEST"])   // expect: three
+print(Program.environment.remove("WW_FILE_INFO_TEST"), Program.environment["WW_FILE_INFO_TEST"], Program.environment.remove("WW_FILE_INFO_TEST"))   // expect: true null false
+for bad in ["", "A=B"] {
+  try { Program.environment[bad] = "x" } catch (e : IllegalArgumentException) { print(e.message) }
+}
+// expect: not a variable's name: ''
+// expect: not a variable's name: 'A=B'
+
+print(FilePath.home.isAbsolute)   // expect: true
+print(dir.deleteRecursively(), dir.exists())   // expect: true false

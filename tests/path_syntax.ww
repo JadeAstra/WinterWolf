@@ -1,0 +1,104 @@
+// PathSyntax (5.3 step 6): the rules of POSIX's and Windows' paths as text, the same on every
+// system, as Python's posixpath and ntpath have them (the expect lines are CPython 3.14's).
+val p = PathSyntax.posix
+val w = PathSyntax.windows
+print(p, w, p.separator, w.separator, p.altSeparator, w.altSeparator)   // expect: PathSyntax.posix PathSyntax.windows / \ null /
+print(PathSyntax.system === PathSyntax.posix or PathSyntax.system === PathSyntax.windows)   // expect: true
+
+// Where the root ends.
+for s in ["", "/", "//", "///x", "a/b", "//a//b"] {
+  val r = p.splitRoot(s)
+  print("[${r.drive}|${r.root}|${r.rest}]")
+}
+// expect: [||]
+// expect: [|/|]
+// expect: [|//|]
+// expect: [|/|//x]
+// expect: [||a/b]
+// expect: [|//|a//b]
+for s in ["c:", "c:\\x", "c:x", "\\x", "\\\\server\\share\\a", "//server/share", "\\\\?\\UNC\\s\\h\\y", "\\\\.\\dev\\z", "a\\b"] {
+  val r = w.splitRoot(s)
+  print("[${r.drive}|${r.root}|${r.rest}]")
+}
+// expect: [c:||]
+// expect: [c:|\|x]
+// expect: [c:||x]
+// expect: [|\|x]
+// expect: [\\server\share|\|a]
+// expect: [//server/share||]
+// expect: [\\?\UNC\s\h|\|y]
+// expect: [\\.\dev|\|z]
+// expect: [||a\b]
+
+print(p.isAbsolute("/a"), p.isAbsolute("a"), w.isAbsolute("c:\\a"), w.isAbsolute("c:a"), w.isAbsolute("\\a"), w.isAbsolute("//s/h"))
+// expect: true false true false false true
+
+// Joining.
+print(p.join("a", "b", "c"), p.join("a/", "/b", "c"), p.join("", "a"), p.join("a", ""))   // expect: a/b/c /b/c a a/
+print(w.join("c:", "a"), w.join("c:\\", "a"), w.join("c:\\x", "d:y"), w.join("c:\\x", "C:y"), w.join("a", "\\b"), w.join("\\\\server\\share", "x"))
+// expect: c:a c:\a d:y C:\x\y \b \\server\share\x
+
+// Splitting.
+print(p.split("a/b/c.txt"), p.split("/"), p.split("a/b/"), p.split("//a"), p.name("/x/y.z"), p.directory("/x/y.z"))
+// expect: Pair(first="a/b", second="c.txt") Pair(first="/", second="") Pair(first="a/b", second="") Pair(first="//", second="a") y.z /x
+print(w.split("c:\\a\\b"), w.split("c:\\"), w.split("\\\\s\\h\\x"))
+// expect: Pair(first="c:\\a", second="b") Pair(first="c:\\", second="") Pair(first="\\\\s\\h\\", second="x")
+for s in ["a.txt", "a.tar.gz", ".bashrc", "a/.b.c", "a.b/c", "...", "a."] {
+  val e = p.splitExtension(s)
+  print("[${e.first}|${e.second}]")
+}
+// expect: [a|.txt]
+// expect: [a.tar|.gz]
+// expect: [.bashrc|]
+// expect: [a/.b|.c]
+// expect: [a.b/c|]
+// expect: [...|]
+// expect: [a|.]
+print(w.splitExtension("a.b\\c")) // expect: Pair(first="a.b\\c", second="")
+
+// Normalizing.
+for s in ["", "/", "//", "///", "a//b/./c/../d", "../../a", "a/..", "/..", "/../a", "a/./"] { print("[${p.normalize(s)}]") }
+// expect: [.]
+// expect: [/]
+// expect: [//]
+// expect: [/]
+// expect: [a/b/d]
+// expect: [../../a]
+// expect: [.]
+// expect: [/]
+// expect: [/a]
+// expect: [a]
+for s in ["c:\\a\\..\\..\\b", "..\\..\\a", "c:..\\a", "a/b\\c", ".\\", "\\\\s\\h\\..\\x"] { print("[${w.normalize(s)}]") }
+// expect: [c:\b]
+// expect: [..\..\a]
+// expect: [c:..\a]
+// expect: [a\b\c]
+// expect: [.]
+// expect: [\\s\h\x]
+print(w.normalizeCase("C:/Users/A.TXT"), p.normalizeCase("A/B"))   // expect: c:\users\a.txt A/B
+
+// Relative paths and common ones.
+print(p.relative("/a/b/c", "/a/d"), p.relative("/a", "/a"), p.relative("/a/b", "/"), p.relative("/", "/a/b"), p.relative("a/b", "a"))
+// expect: ../b/c . a/b ../.. b
+print(w.relative("c:\\a\\b\\c", "c:\\a\\d"), w.relative("C:\\A\\B", "c:\\a"))   // expect: ..\b\c B
+print(p.commonPath(["/a/b/c", "/a/b/d", "/a/bc"]), p.commonPath(["a/b", "a/./b/c"]), w.commonPath(["c:\\a\\b", "C:/A/c"]))   // expect: /a a/b c:\a
+for bad in [{ -> p.relative("/a", "b") }, { -> w.relative("c:\\a", "d:\\b") }, { -> p.commonPath(["/a", "b"]) },
+            { -> w.commonPath(["c:\\a", "d:\\a"]) }, { -> w.commonPath(["\\a", "a"]) }, { -> p.commonPath([]) }] {
+  try {
+    print(bad())
+  } catch (e : IllegalArgumentException) {
+    print(e.message)
+  }
+}
+// expect: '/a' and 'b' are not both absolute or both relative
+// expect: path is on mount 'c:', start on mount 'd:'
+// expect: absolute and relative paths cannot be mixed
+// expect: the paths are on different drives
+// expect: rooted and not-rooted paths cannot be mixed
+// expect: no paths given
+
+// FilePath's own, by the system's rules.
+print(FilePath("a/./b/../c").normalized == FilePath(PathSyntax.system.normalize("a/c")), FilePath("x").isAbsolute, FilePath("x").absolute.isAbsolute)
+// expect: true false true
+val here = Program.currentDirectory
+print(FilePath(here, "q/r").relativeTo(here) == FilePath(PathSyntax.system.join("q", "r")), here.relativeTo(here))   // expect: true .

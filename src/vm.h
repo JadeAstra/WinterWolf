@@ -15,6 +15,7 @@
 #include <random>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -274,7 +275,9 @@ enum class Thrown : uint8_t {
     RuntimeException, ArithmeticException, IndexOutOfBoundsException, NullPointerException, ClassCastException,
     IllegalArgumentException, NumberFormatException, IllegalStateException, UnsupportedOperationException,
     NoSuchElementException, ConcurrentModificationException, AssertionError, StackOverflowError, OutOfMemoryError,
-    InternalError, IOException, Throwable, SocketTimeoutException, TimeoutException, CancellationException, SecurityException, ScriptLimitException, UnknownHostException, Count_
+    InternalError, IOException, Throwable, SocketTimeoutException, TimeoutException, CancellationException, SecurityException, ScriptLimitException, UnknownHostException,
+    FileSystemException, NoSuchFileException, FileAlreadyExistsException, AccessDeniedException, NotDirectoryException, IsDirectoryException,
+    DirectoryNotEmptyException, Count_
 };
 
 // The instructions as functions (M6.7): built with Clang, each instruction of instructions.inc is
@@ -948,6 +951,10 @@ public:
     WwThrow runtimeError(Thrown kind, const std::string& message);
     // An error of a class the standard library declares (IOException, say), by its name.
     WwThrow errorOf(const char* className, const std::string& message);
+    // An IOException for what the system said of a file (5.3 step 6): a NoSuchFileException,
+    // AccessDeniedException and the like where `ec` says which, a FileSystemException where it
+    // says something else, its `path` the path.
+    WwThrow fileError(const std::error_code& ec, const std::string& message, const std::string& path);
     // The globals the VM itself finds by name: kept in a built program whether or not its code
     // names them (M6.5 part 5). errorOf takes no other name.
     static const std::vector<std::string>& globalsFoundByName();

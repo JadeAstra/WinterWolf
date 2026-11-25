@@ -78,6 +78,15 @@ static std::string wideToUtf8(const std::wstring& wide) {
     if (size > 0) WideCharToMultiByte(CP_UTF8, 0, wide.data(), static_cast<int>(wide.size()), utf8.data(), size, nullptr, nullptr);
     return utf8;
 }
+
+// UTF-8 as Windows' UTF-16.
+static std::wstring utf8ToWide(const std::string& utf8) {
+    if (utf8.empty()) return std::wstring();
+    const int size = MultiByteToWideChar(CP_UTF8, 0, utf8.data(), static_cast<int>(utf8.size()), nullptr, 0);
+    std::wstring wide(static_cast<size_t>(size > 0 ? size : 0), L'\0');
+    if (size > 0) MultiByteToWideChar(CP_UTF8, 0, utf8.data(), static_cast<int>(utf8.size()), wide.data(), size);
+    return wide;
+}
 #endif
 
 // ---- Helpers (declared in builtins.h; stdlib.cpp uses them too) ----
@@ -534,6 +543,29 @@ void registerGlobals(VM& vm) {
 #endif
         vm.account(made->map.size() * 2 * sizeof(Value));
         return Value::object(made);
+    });
+    // Sets an environment variable of the program's process, or with null removes it (5.3 step
+    // 6): what the processes it starts get, and what the system's getenv gives. A sandbox has an
+    // environment of none, which stays so.
+    vm.defineNative("__setEnvironment", 2, 2, [](VM& vm, int, Value* args) -> Value {
+        if (vm.currentHost().isSandbox()) throw vm.errorOf("SecurityException", "a sandbox's program cannot change the environment");
+        const std::string name = vm.toStr(args[0], "variable name");
+        if (name.empty() || name.find('=') != std::string::npos || name.find('\0') != std::string::npos)
+            throw vm.runtimeError(Thrown::IllegalArgumentException, "not a variable's name: '" + name + "'");
+        const bool removing = args[1].isNull();
+        const std::string value = removing ? std::string() : vm.toStr(args[1], "value");
+        if (value.find('\0') != std::string::npos) throw vm.runtimeError(Thrown::IllegalArgumentException, "a variable's value cannot hold a NUL");
+#ifdef _WIN32
+        const std::wstring wideName = utf8ToWide(name);
+        const std::wstring wideValue = utf8ToWide(value);
+        if (!SetEnvironmentVariableW(wideName.c_str(), removing ? nullptr : wideValue.c_str()) && !removing)
+            throw vm.errorOf("IOException", "cannot set the variable '" + name + "'");
+        _wputenv_s(wideName.c_str(), removing ? L"" : wideValue.c_str());  // the C library's copy, which getenv reads
+#else
+        if ((removing ? ::unsetenv(name.c_str()) : ::setenv(name.c_str(), value.c_str(), 1)) != 0)
+            throw vm.errorOf("IOException", "cannot set the variable '" + name + "'");
+#endif
+        return Value::null();
     });
     // The program's own process id (Program.processId); 1 in a sandbox.
     vm.defineNative("__processId", 0, 0, [](VM& vm, int, Value*) -> Value {

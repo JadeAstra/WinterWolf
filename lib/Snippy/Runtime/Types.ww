@@ -543,8 +543,9 @@ fun pyMakeInstance(cls : PyType, args : List<any?>, kwnames : List<string>?) : a
     throw pyTypeError("Can't instantiate abstract class ${cls.name} without an implementation for abstract method${abstract!!.size == 1 ? "" : "s"} $names")
   }
   if (cls.layout == 1) {
-    val e = PyExc(cls)
     val n = kwnames == null ? args.size : args.size - kwnames!!.size
+    if (cls.isSubtype(pyOSErrorType)) { return __pyNewOSError(cls, args[..<n]) }
+    val e = PyExc(cls)
     e.args = PyTuple(args[..<n])
     return e
   }
@@ -582,6 +583,44 @@ class PyExc(cls : PyType) : PyObject(cls) {
   var caughtDepth = -1
   // The calls of the stacks it left as it came out of generators, each outside the last.
   var outerFrames : open List<string>? = null
+}
+
+// OSError(errno, strerror[, filename[, winerror[, filename2]]]) as CPython makes it (5.3 step 6):
+// OSError itself with an errno that has a class of its own is one of that class
+// (OSError(2, "x") is a FileNotFoundError); with two to five arguments, args is the first two,
+// and the file names are kept beside them.
+internal fun __pyNewOSError(cls : PyType, pos : List<any?>) : PyExc {
+  var t = cls
+  if (cls === pyOSErrorType and pos.size >= 2 and pyIsInt(pos[0])) {
+    val code = pyIndex(pos[0])
+    t = when (code) {
+      11, 114, 115 -> pyBlockingIOErrorType
+      10 -> pyChildProcessErrorType
+      32, 108 -> pyBrokenPipeErrorType
+      103 -> pyConnectionAbortedErrorType
+      111 -> pyConnectionRefusedErrorType
+      104 -> pyConnectionResetErrorType
+      17 -> pyFileExistsErrorType
+      2 -> pyFileNotFoundErrorType
+      21 -> pyIsADirectoryErrorType
+      20 -> pyNotADirectoryErrorType
+      4 -> pyInterruptedErrorType
+      1, 13 -> pyPermissionErrorType
+      3 -> pyProcessLookupErrorType
+      110 -> pyTimeoutErrorType
+      else -> cls
+    }
+  }
+  val e = PyExc(t)
+  if (pos.size >= 2 and pos.size <= 5) {
+    e.args = PyTuple(pos[..<2])
+    // The fourth, Windows' own error number, is not kept, as CPython on Linux keeps it not.
+    if (pos.size >= 3) { e.dict!!.set("filename", pos[2]) }
+    if (pos.size == 5) { e.dict!!.set("filename2", pos[4]) }
+  } else {
+    e.args = PyTuple(pos)
+  }
+  return e
 }
 
 // An exception of a builtin type with `args`.

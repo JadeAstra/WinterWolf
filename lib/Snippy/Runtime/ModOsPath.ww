@@ -1,0 +1,449 @@
+import Snippy.Text.*
+// posixpath and ntpath, os.path being the system's one (the Snippy plan, part 5.3, step 6): the
+// rules of paths are std's PathSyntax (posix and windows, the same on every system, as CPython's
+// posixpath and ntpath are importable everywhere); what asks the disk is FilePath. Here, what
+// Python adds: str or bytes in and the same out, os.PathLike, the errors in CPython's words.
+
+// The texts of path arguments, and whether they were bytes.
+class PyPathTexts(val texts : List<string>, val isBytes : bool) {
+  fun back(s : string) : any? => isBytes ? pyEncode(s, "utf-8", "surrogateescape") : s
+}
+
+// One path argument (os.fspath's TypeError where it is none).
+internal fun __pyPathText(x : any?) : PyPathTexts {
+  val v = pyFsPathValue(x)
+  return PyPathTexts([v is Bytes ? pyDecodeUtf8(v as Bytes, "surrogateescape") : v as string], v is Bytes)
+}
+
+// One path argument of a function CPython writes in C: its converter's TypeError.
+internal fun __pyPathTextC(x : any?, fname : string) : PyPathTexts {
+  if (!(x is string or x is Bytes or (x is PyObject and (x as PyObject).cls.lookup("__fspath__") !== pyUnbound))) {
+    throw pyTypeError("$fname: path should be string, bytes or os.PathLike, not ${pyTypeName(x)}")
+  }
+  return __pyPathText(x)
+}
+
+// Several, as genericpath._check_arg_types checks them: the first by os.fspath, the rest each a
+// path, and all str or all bytes.
+internal fun __pyPathTexts(fname : string, args : List<any?>, firstByFspath : bool = true) : PyPathTexts {
+  val texts : open List<string> = []
+  var bytes = false
+  var strs = false
+  for (i, x) in args.withIndex() {
+    var v : any? = null
+    if (i == 0 and firstByFspath) {
+      v = pyFsPathValue(x)
+    } else if (x is string or x is Bytes) {
+      v = x
+    } else {
+      try {
+        v = pyFsPathValue(x)
+      } catch (e : PyError) {
+        throw pyTypeError("$fname() argument must be str, bytes, or os.PathLike object, not '${pyTypeName(x)}'")
+      }
+    }
+    if (v is Bytes) {
+      bytes = true
+      texts.add(pyDecodeUtf8(v as Bytes, "surrogateescape"))
+    } else {
+      strs = true
+      texts.add(v as string)
+    }
+  }
+  if (bytes and strs) { throw pyTypeError("Can't mix strings and bytes in path components") }
+  return PyPathTexts(texts, bytes)
+}
+
+// What exists, isdir and the like ask: what is there, or null where nothing is or the path is
+// not one the system can look for.
+internal fun __pyPathInfo(x : any?, follow : bool) : FileInfo? {
+  var v : any? = null
+  try {
+    v = pyFsPathValue(x)
+  } catch (e : PyError) {
+    if (pyIsInt(x)) { return null }
+    throw e
+  }
+  val text = v is Bytes ? pyDecodeUtf8(v as Bytes, "surrogateescape") : v as string
+  if (text.contains('\u{0}')) { return null }
+  try {
+    return FilePath(text).info(follow)
+  } catch (e : Throwable) {
+    return null
+  }
+}
+
+// What os.stat would give for getsize and the like, its errors as os.stat's.
+internal fun __pyPathStat(x : any?, fname : string) : FileInfo {
+  val p = pyOsPathArg(x, fname)
+  try {
+    return FilePath(p.text).info(true)
+  } catch (e : Throwable) {
+    throw pyOsFailed(e, p.given)
+  }
+}
+
+// The environment as os.environ has it, for expanduser and expandvars.
+internal fun __pyPathEnv(name : string) : string? => __pyEnv()[__pyOsWindows() ? name.upper() : name]
+
+internal fun __pyIsWordChar(c : char) : bool => (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or (c >= '0' and c <= '9') or c == '_'
+
+// posixpath.expandvars: $name and ${name}, left as they are where not set.
+internal fun __pyExpandVarsPosix(path : string) : string {
+  if (!path.contains('$')) { return path }
+  val out = StringBuilder()
+  var i = 0
+  while (i < path.size) {
+    val c = path[i]
+    if (c != '$' or i + 1 >= path.size) {
+      out.append(c)
+      i += 1
+      continue
+    }
+    val n = path[i + 1]
+    if (__pyIsWordChar(n)) {
+      var j = i + 1
+      while (j < path.size and __pyIsWordChar(path[j])) { j += 1 }
+      val name = path[(i + 1)..<j]
+      out.append(__pyPathEnv(name) ?: path[i..<j])
+      i = j
+    } else if (n == '{') {
+      val close = path.indexOf("}", i + 2)
+      if (close < 0) {
+        out.append(path[i..])
+        i = path.size
+      } else {
+        val name = path[(i + 2)..<close]
+        out.append(__pyPathEnv(name) ?: path[i..(close)])
+        i = close + 1
+      }
+    } else {
+      out.append(c)
+      i += 1
+    }
+  }
+  return out.toString()
+}
+
+// ntpath.expandvars: %name%, $name, ${name}, %% and $$, nothing inside single quotes.
+internal fun __pyExpandVarsNt(path : string) : string {
+  if (!path.contains('$') and !path.contains('%')) { return path }
+  val out = StringBuilder()
+  var i = 0
+  val isName = { c : char -> __pyIsWordChar(c) or c == '-' }
+  while (i < path.size) {
+    val c = path[i]
+    if (c == '\'') {
+      val close = path.indexOf("'", i + 1)
+      val end = close < 0 ? path.size : close + 1
+      out.append(path[i..<end])
+      i = end
+    } else if (c == '%') {
+      if (i + 1 < path.size and path[i + 1] == '%') {
+        out.append("%")
+        i += 2
+      } else {
+        val close = path.indexOf("%", i + 1)
+        if (close < 0) {
+          out.append(path[i..])
+          i = path.size
+        } else {
+          val name = path[(i + 1)..<close]
+          out.append(__pyPathEnv(name) ?: path[i..(close)])
+          i = close + 1
+        }
+      }
+    } else if (c == '$' and i + 1 < path.size) {
+      val n = path[i + 1]
+      if (n == '$') {
+        out.append("$")
+        i += 2
+      } else if (isName(n)) {
+        var j = i + 1
+        while (j < path.size and isName(path[j])) { j += 1 }
+        out.append(__pyPathEnv(path[(i + 1)..<j]) ?: path[i..<j])
+        i = j
+      } else if (n == '{') {
+        val close = path.indexOf("}", i + 2)
+        if (close < 0) {
+          out.append(path[i..])
+          i = path.size
+        } else {
+          out.append(__pyPathEnv(path[(i + 2)..<close]) ?: path[i..(close)])
+          i = close + 1
+        }
+      } else {
+        out.append(c)
+        i += 1
+      }
+    } else {
+      out.append(c)
+      i += 1
+    }
+  }
+  return out.toString()
+}
+
+// posixpath.expanduser: ~ is HOME (the user's database, which ww does not read, otherwise: the
+// path as it is); ~user stays as it is.
+internal fun __pyExpandUserPosix(path : string) : string {
+  if (!path.startsWith("~")) { return path }
+  var i = path.indexOf("/", 1)
+  if (i < 0) { i = path.size }
+  if (i != 1) { return path }
+  val home = __pyPathEnv("HOME")
+  if (home == null) { return path }
+  var h = home!!
+  while (h.endsWith("/")) { h = h[..<(h.size - 1)] }
+  val made = h + path[i..]
+  return made.isEmpty() ? "/" : made
+}
+
+// ntpath.expanduser: USERPROFILE, or HOMEDRIVE and HOMEPATH; ~user beside the user's own home.
+internal fun __pyExpandUserNt(path : string) : string {
+  if (!path.startsWith("~")) { return path }
+  var i = 1
+  while (i < path.size and path[i] != '/' and path[i] != '\\') { i += 1 }
+  var home = __pyPathEnv("USERPROFILE")
+  if (home == null) {
+    val homePath = __pyPathEnv("HOMEPATH")
+    if (homePath == null) { return path }
+    home = PathSyntax.windows.join(__pyPathEnv("HOMEDRIVE") ?: "", homePath!!)
+  }
+  var userhome = home!!
+  if (i != 1) {
+    val target = path[1..<i]
+    val current = __pyPathEnv("USERNAME")
+    if (target != current) {
+      if (current != PathSyntax.windows.name(userhome)) { return path }
+      userhome = PathSyntax.windows.join(PathSyntax.windows.directory(userhome), target)
+    }
+  }
+  return userhome + path[i..]
+}
+
+// ntpath.isreserved's test of one name.
+internal fun __pyIsReservedName(name : string) : bool {
+  if (name.endsWith(".") or name.endsWith(" ")) { return name != "." and name != ".." }
+  for c in name {
+    if (c.code < 32 or "\"*:<>?|/\\".contains(c)) { return true }
+  }
+  var base = name
+  val dot = base.indexOf(".")
+  if (dot >= 0) { base = base[..<dot] }
+  while (base.endsWith(" ")) { base = base[..<(base.size - 1)] }
+  val up = base.upper()
+  if (up in ["CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"]) { return true }
+  if (up.size == 4 and (up.startsWith("COM") or up.startsWith("LPT")) and "123456789\u{B9}\u{B2}\u{B3}".contains(up[3])) { return true }
+  return false
+}
+
+// The longest leading part every item of `m` shares (genericpath.commonprefix), for strings,
+// bytes, and lists or tuples of names.
+internal fun __pyCommonPrefix(m : any?) : any? {
+  val items = pyIterable(m)
+  if (items.isEmpty()) { return "" }
+  val first = items[0]
+  val all = (first is PyTuple or first is List) ? items : items.map { pyFsPathValue(it) }
+  val builtins = __pyBuiltinTable()
+  val s1 = pyCall1(builtins["min"], pyNewList(all.toOpenList()))
+  val s2 = pyCall1(builtins["max"], pyNewList(all.toOpenList()))
+  val n = pyIndex(pyLen(s1))
+  var i = 0
+  while (i < n and pyEqB(pyGetItem(s1, i), pyGetItem(s2, i))) { i += 1 }
+  return pyGetItem(s1, PySlice(null, i, null))
+}
+
+// The path's absolute form as os.path.abspath gives it.
+internal fun __pyAbsText(syntax : PathSyntax, path : string) : string {
+  if (syntax.isAbsolute(path)) { return syntax.normalize(path) }
+  if (syntax.isWindows and __pyOsWindows()) {
+    // Windows' own: a drive's current directory for C:x, the current drive for \x.
+    return syntax.normalize(FilePath(path.isEmpty() ? "." : path).absolute.text)
+  }
+  return syntax.normalize(syntax.join(Program.currentDirectory.text, path))
+}
+
+// realpath: links worked out as far as there is something there, the rest as written; with
+// strict, FileNotFoundError where something is missing (ALLOW_MISSING: missing is no error).
+internal fun __pyRealPath(syntax : PathSyntax, path : PyPathTexts, strict : any?, allowMissing : any?) : any? {
+  val abs = __pyAbsText(syntax, path.texts[0])
+  try {
+    return path.back(FilePath(abs).canonical().text)
+  } catch (e : Throwable) {}
+  if (pyTruth(strict) and strict !== allowMissing) {
+    throw pyOSError(pyFileNotFoundErrorType, 2, "No such file or directory", path.back(abs))
+  }
+  // The longest part that is there, worked out; the rest after it as it is.
+  var head = abs
+  val tail : open List<string> = []
+  while (true) {
+    val parts = syntax.split(head)
+    if (parts.second.isEmpty()) { break }
+    tail.add(0, parts.second)
+    head = parts.first
+    try {
+      val real = FilePath(head).canonical().text
+      var made = real
+      for t in tail { made = syntax.join(made, t) }
+      return path.back(made)
+    } catch (e : Throwable) {}
+  }
+  return path.back(abs)
+}
+
+fun pyPathModule(windows : bool) : PyModule {
+  val syntax = windows ? PathSyntax.windows : PathSyntax.posix
+  val name = windows ? "ntpath" : "posixpath"
+  val v : open Map<string, any?> = {:}
+  v["sep"] = windows ? "\\" : "/"
+  v["altsep"] = windows ? "/" : null
+  v["curdir"] = "."
+  v["pardir"] = ".."
+  v["extsep"] = "."
+  v["pathsep"] = windows ? ";" : ":"
+  v["defpath"] = windows ? ".;C:\\bin" : "/bin:/usr/bin"
+  v["devnull"] = windows ? "nul" : "/dev/null"
+  v["supports_unicode_filenames"] = windows
+  val allowMissing = PyObject(pyObjectType)
+  v["ALLOW_MISSING"] = allowMissing
+
+  v["normcase"] = __pyB("normcase") { a ->
+    val p = __pyPathText(a.pos[0])
+    windows ? p.back(syntax.normalizeCase(p.texts[0])) : pyFsPathValue(a.pos[0])
+  }
+  v["isabs"] = __pyB("isabs") { a ->
+    val p = __pyPathText(a.pos[0])
+    syntax.isAbsolute(p.texts[0])
+  }
+  v["join"] = __pyB("join") { a ->
+    if (a.pos.isEmpty()) { throw pyTypeError("join() missing 1 required positional argument: '${windows ? "path" : "a"}'") }
+    val p = __pyPathTexts("join", a.pos)
+    p.back(syntax.join(p.texts[0], *p.texts[1..]))
+  }
+  v["split"] = __pyB("split") { a ->
+    val p = __pyPathText(a.pos[0])
+    val s = syntax.split(p.texts[0])
+    PyTuple([p.back(s.first), p.back(s.second)])
+  }
+  v["splitext"] = __pyB("splitext") { a ->
+    val p = __pyPathText(a.pos[0])
+    val s = syntax.splitExtension(p.texts[0])
+    PyTuple([p.back(s.first), p.back(s.second)])
+  }
+  v["splitdrive"] = __pyB("splitdrive") { a ->
+    val p = __pyPathText(a.pos[0])
+    val r = syntax.splitRoot(p.texts[0])
+    PyTuple([p.back(r.drive), p.back(r.root + r.rest)])
+  }
+  v["splitroot"] = __pyB("splitroot") { a ->
+    val p = windows ? __pyPathText(a.pos[0]) : __pyPathTextC(a.pos[0], "_path_splitroot_ex")
+    val r = syntax.splitRoot(p.texts[0])
+    PyTuple([p.back(r.drive), p.back(r.root), p.back(r.rest)])
+  }
+  v["basename"] = __pyB("basename") { a ->
+    val p = __pyPathText(a.pos[0])
+    p.back(syntax.name(p.texts[0]))
+  }
+  v["dirname"] = __pyB("dirname") { a ->
+    val p = __pyPathText(a.pos[0])
+    p.back(syntax.directory(p.texts[0]))
+  }
+  v["normpath"] = __pyB("normpath") { a ->
+    // posixpath's is C in CPython (posix._path_normpath), with its converter's words.
+    val p = windows ? __pyPathText(a.pos[0]) : __pyPathTextC(a.pos[0], "_path_normpath")
+    p.back(syntax.normalize(p.texts[0]))
+  }
+  v["abspath"] = __pyB("abspath") { a ->
+    val p = __pyPathText(a.pos[0])
+    p.back(__pyAbsText(syntax, p.texts[0]))
+  }
+  v["realpath"] = __pyB("realpath") { a ->
+    a.only(["filename", "path", "strict"])
+    val p = __pyPathText(a.pos.size > 0 ? a.pos[0] : a.get(windows ? "path" : "filename", null))
+    __pyRealPath(syntax, p, a.get("strict", false), allowMissing)
+  }
+  v["relpath"] = __pyB("relpath") { a ->
+    a.only(["path", "start"])
+    val path = a.pos.size > 0 ? a.pos[0] : a.get("path", null)
+    val start = a.pos.size > 1 ? a.pos[1] : a.get("start", null)
+    val pv = pyFsPathValue(path)
+    if (!pyTruth(pv)) { throw pyValueError("no path specified") }
+    val p = __pyPathTexts("relpath", start == null ? [pv] : [pv, start], false)
+    val startText = start == null ? "." : p.texts[1]
+    try {
+      p.back(syntax.relative(__pyAbsText(syntax, p.texts[0]), __pyAbsText(syntax, startText)))
+    } catch (e : IllegalArgumentException) {
+      val pd = syntax.splitRoot(__pyAbsText(syntax, p.texts[0])).drive
+      val sd = syntax.splitRoot(__pyAbsText(syntax, startText)).drive
+      throw pyValueError("path is on mount ${pyRepr(p.back(pd))}, start on mount ${pyRepr(p.back(sd))}")
+    }
+  }
+  v["commonpath"] = __pyB("commonpath") { a ->
+    val items = pyIterable(a.pos[0])
+    if (items.isEmpty()) { throw pyValueError(windows ? "commonpath() arg is an empty iterable" : "commonpath() arg is an empty sequence") }
+    val p = __pyPathTexts("commonpath", items.map { pyFsPathValue(it) })
+    try {
+      p.back(syntax.commonPath(p.texts))
+    } catch (e : IllegalArgumentException) {
+      val m = e.message ?: ""
+      throw pyValueError(m.contains("drives") ? "Paths don't have the same drive" : m.contains("rooted") ? "Can't mix rooted and not-rooted paths"
+                         : "Can't mix absolute and relative paths")
+    }
+  }
+  v["commonprefix"] = __pyB("commonprefix") { a -> __pyCommonPrefix(a.pos[0]) }
+  v["expanduser"] = __pyB("expanduser") { a ->
+    val p = __pyPathText(a.pos[0])
+    p.back(windows ? __pyExpandUserNt(p.texts[0]) : __pyExpandUserPosix(p.texts[0]))
+  }
+  v["expandvars"] = __pyB("expandvars") { a ->
+    val p = __pyPathText(a.pos[0])
+    p.back(windows ? __pyExpandVarsNt(p.texts[0]) : __pyExpandVarsPosix(p.texts[0]))
+  }
+
+  v["exists"] = __pyB("exists") { a -> __pyPathInfo(a.pos[0], true) != null }
+  v["lexists"] = __pyB("lexists") { a -> __pyPathInfo(a.pos[0], false) != null }
+  v["isfile"] = __pyB("isfile") { a -> __pyPathInfo(a.pos[0], true)?.isFile ?: false }
+  v["isdir"] = __pyB("isdir") { a -> __pyPathInfo(a.pos[0], true)?.isDirectory ?: false }
+  v["islink"] = __pyB("islink") { a -> __pyPathInfo(a.pos[0], false)?.isSymbolicLink ?: false }
+  v["isjunction"] = __pyB("isjunction") { a ->
+    pyFsPathValue(a.pos[0])
+    false
+  }
+  v["isdevdrive"] = __pyB("isdevdrive") { a ->
+    pyFsPathValue(a.pos[0])
+    false
+  }
+  v["ismount"] = __pyB("ismount") { a ->
+    val p = __pyPathText(a.pos[0])
+    if (windows) {
+      val r = syntax.splitRoot(__pyAbsText(syntax, p.texts[0]))
+      r.drive.isNotEmpty() and (r.root.isNotEmpty() or r.drive.startsWith("\\\\") or r.drive.startsWith("//")) and r.rest.isEmpty()
+    } else {
+      val here = __pyPathInfo(p.texts[0], false)
+      if (here == null or here!!.isSymbolicLink) { false } else {
+        val parent = __pyPathInfo(syntax.join(p.texts[0], ".."), false)
+        parent != null and (parent!!.device != here!!.device or parent!!.fileId == here!!.fileId)
+      }
+    }
+  }
+  v["getsize"] = __pyB("getsize") { a -> __pyPathStat(a.pos[0], "stat").size }
+  v["getmtime"] = __pyB("getmtime") { a -> __pySecondsFloat(__pyPathStat(a.pos[0], "stat").lastModified) }
+  v["getatime"] = __pyB("getatime") { a -> __pySecondsFloat(__pyPathStat(a.pos[0], "stat").lastAccessed) }
+  v["getctime"] = __pyB("getctime") { a ->
+    val info = __pyPathStat(a.pos[0], "stat")
+    __pySecondsFloat(windows ? (info.statusChanged ?: info.created ?: info.lastModified) : (info.statusChanged ?: info.lastModified))
+  }
+  v["samefile"] = __pyB("samefile") { a -> __pyPathStat(a.pos[0], "stat").isSameFile(__pyPathStat(a.pos[1], "stat")) }
+  v["samestat"] = __pyB("samestat") { a ->
+    pyEqB(pyGetAttr(a.pos[0], "st_ino"), pyGetAttr(a.pos[1], "st_ino")) and pyEqB(pyGetAttr(a.pos[0], "st_dev"), pyGetAttr(a.pos[1], "st_dev"))
+  }
+  if (windows) {
+    v["isreserved"] = __pyB("isreserved") { a ->
+      val p = __pyPathText(a.pos[0])
+      val rest = syntax.splitRoot(p.texts[0]).rest.replace("/", "\\")
+      rest.split("\\").any { __pyIsReservedName(it) }
+    }
+  }
+  return pyNativeModule(name, v)
+}

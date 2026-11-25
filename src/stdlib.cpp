@@ -1425,6 +1425,7 @@ struct FileJob {
     std::string path;
     std::string data;
     std::string error;
+    std::error_code why;              // what the host said, for the kind of IOException
     Charset charset = Charset::Utf8;  // what text read is in (D127)
     bool markIfNew = false;           // text appended in Charset.utf16: a byte order mark only where the file is empty (G53)
 };
@@ -1433,7 +1434,10 @@ struct FileJob {
 std::string because(const Host& host, const std::error_code& ec) { return host.isSandbox() ? ": " + ec.message() : ""; }
 
 void readWhole(FileJob& job) {
-    if (const std::error_code ec = job.host->readWhole(job.path, job.data)) job.error = "cannot read file '" + job.path + "'" + because(*job.host, ec);
+    if (const std::error_code ec = job.host->readWhole(job.path, job.data)) {
+        job.error = "cannot read file '" + job.path + "'" + because(*job.host, ec);
+        job.why = ec;
+    }
 }
 
 void writeWhole(FileJob& job, bool append) {
@@ -1441,7 +1445,10 @@ void writeWhole(FileJob& job, bool append) {
         const auto size = job.host->size(job.path);
         if (!size || *size == 0) job.data.insert(0, "\xFE\xFF", 2);
     }
-    if (const std::error_code ec = job.host->writeWhole(job.path, job.data, append)) job.error = "cannot write file '" + job.path + "'" + because(*job.host, ec);
+    if (const std::error_code ec = job.host->writeWhole(job.path, job.data, append)) {
+        job.error = "cannot write file '" + job.path + "'" + because(*job.host, ec);
+        job.why = ec;
+    }
 }
 
 Value readFile(VM& vm, Value path, bool asBytes, Value charset = Value::null()) {
@@ -1453,7 +1460,7 @@ Value readFile(VM& vm, Value path, bool asBytes, Value charset = Value::null()) 
         readWhole(*job);
         if (!asBytes && job->error.empty() && job->charset != Charset::Utf8) job->data = decodeText(job->data, job->charset);
     }, [job, asBytes](VM& vm) -> Value {
-        if (!job->error.empty()) throw vm.errorOf("IOException", job->error);
+        if (!job->error.empty()) throw vm.fileError(job->why, job->error, job->path);
         if (!asBytes) return vm.str(std::move(job->data));
         ObjBytes* made = vm.alloc<ObjBytes>();
         made->data.assign(job->data.begin(), job->data.end());
@@ -1476,14 +1483,21 @@ Value writeFile(VM& vm, Value path, Value content, bool bytesOnly, bool append, 
         job->data = encodeText(vm.stringify(content), job->markIfNew ? Charset::Utf16Be : cs);
     }
     return vm.blocking([job, append] { writeWhole(*job, append); }, [job](VM& vm) -> Value {
-        if (!job->error.empty()) throw vm.errorOf("IOException", job->error);
+        if (!job->error.empty()) throw vm.fileError(job->why, job->error, job->path);
         return Value::null();
     });
 }
 
-// An IOException for something done to a path, with what the system said.
+// An IOException for something done to a path, with what the system said: of the kind it says
+// (NoSuchFileException, AccessDeniedException...), the path in it.
 WwThrow pathError(VM& vm, const std::string& what, const std::string& path, const std::error_code& ec) {
-    return vm.errorOf("IOException", "cannot " + what + " '" + path + "'" + (ec ? ": " + ec.message() : ""));
+    return vm.fileError(ec, "cannot " + what + " '" + path + "'" + (ec ? ": " + ec.message() : ""), path);
+}
+
+// A time in nanoseconds since 1970, or null.
+std::optional<int64_t> optionalTime(VM& vm, Value v) {
+    if (v.isNull()) return std::nullopt;
+    return vm.toInt(v, "time");
 }
 
 // What the FilePath class (src/std/file.ww) is built on. The name starts with two
@@ -1558,7 +1572,8 @@ void registerFiles(VM& vm) {
         const std::string& path = vm.toStr(args[0], "file path");
         const bool removed = vm.currentHost().remove(path, ec);
         if (ec) throw pathError(vm, "delete", path, ec);
-        if (!removed && args[1].truthy()) throw vm.errorOf("IOException", "cannot delete '" + path + "': there is nothing there");
+        if (!removed && args[1].truthy())
+            throw vm.fileError(std::make_error_code(std::errc::no_such_file_or_directory), "cannot delete '" + path + "': there is nothing there", path);
         return Value::boolean(removed);
     });
     def("deleteRecursively", 1, 1, [](VM& vm, int, Value* args) -> Value {
@@ -1581,9 +1596,9 @@ void registerFiles(VM& vm) {
         const std::string& from = vm.toStr(args[0], "file path");
         const std::string& to = vm.toStr(args[1], "new path");
         if (!args[2].truthy() && vm.currentHost().exists(to))
-            throw vm.errorOf("IOException", "cannot move '" + from + "' to '" + to + "': it is already there");
+            throw vm.fileError(std::make_error_code(std::errc::file_exists), "cannot move '" + from + "' to '" + to + "': it is already there", to);
         if (const std::error_code ec = vm.currentHost().move(from, to))
-            throw vm.errorOf("IOException", "cannot move '" + from + "' to '" + to + "': " + ec.message());
+            throw vm.fileError(ec, "cannot move '" + from + "' to '" + to + "': " + ec.message(), from);
         return Value::null();
     });
     def("copy", 3, 3, [](VM& vm, int, Value* args) -> Value {
@@ -1592,7 +1607,8 @@ void registerFiles(VM& vm) {
         const std::string& to = vm.toStr(args[1], "new path");
         const bool copied = vm.currentHost().copy(from, to, args[2].truthy(), ec);
         if (ec || !copied)
-            throw vm.runtimeError(Thrown::IOException, "cannot copy '" + from + "' to '" + to + "'" + (ec ? ": " + ec.message() : ": it is already there"));
+            throw vm.fileError(ec ? ec : std::make_error_code(std::errc::file_exists),
+                               "cannot copy '" + from + "' to '" + to + "'" + (ec ? ": " + ec.message() : ": it is already there"), ec ? from : to);
         return Value::null();
     });
     // The names in a directory, in order; an IOException if it is not one, or if reading it fails
@@ -1666,6 +1682,61 @@ void registerFiles(VM& vm) {
         throw vm.errorOf("IOException", std::string("cannot make a temporary ") + (directory ? "directory" : "file") + " in '" + base + "'");
     });
     def("absolute", 1, 1, [](VM& vm, int, Value* args) -> Value { return vm.str(vm.currentHost().absolute(vm.toStr(args[0], "file path"))); });
+
+    // What the system keeps of a file (FilePath.info, 5.3 step 6), as a list FilePath makes a
+    // FileInfo of: kind (0 file, 1 directory, 2 link, 3 other), size, permissions, modified,
+    // accessed, changed or null, created or null, file id, device, links, user, group, attributes.
+    def("info", 2, 2, [](VM& vm, int, Value* args) -> Value {
+        const std::string& path = vm.toStr(args[0], "file path");
+        Host::Info info;
+        if (const std::error_code ec = vm.currentHost().info(path, args[1].truthy(), info)) throw pathError(vm, "read the details of", path, ec);
+        std::vector<Value> items{Value::integer(info.kind), Value::integer(static_cast<int64_t>(info.size)), Value::integer(info.permissions),
+                                 Value::integer(info.modified), Value::integer(info.accessed),
+                                 info.changed ? Value::integer(*info.changed) : Value::null(), info.created ? Value::integer(*info.created) : Value::null(),
+                                 Value::integer(static_cast<int64_t>(info.fileId)), Value::integer(static_cast<int64_t>(info.device)),
+                                 Value::integer(static_cast<int64_t>(info.links)), Value::integer(info.user), Value::integer(info.group),
+                                 Value::integer(static_cast<int64_t>(info.attributes))};
+        return Value::object(newList(vm, std::move(items)));
+    });
+    // setPermissions(path, bits, followLinks): POSIX's 07777 bits; on Windows only 0200, its
+    // read-only flag.
+    def("setPermissions", 3, 3, [](VM& vm, int, Value* args) -> Value {
+        const std::string& path = vm.toStr(args[0], "file path");
+        const int64_t bits = vm.toInt(args[1], "permissions");
+        if (bits < 0 || bits > 07777) throw vm.runtimeError(Thrown::IllegalArgumentException, "permissions are bits of 0xFFF, not " + std::to_string(bits));
+        if (const std::error_code ec = vm.currentHost().setPermissions(path, static_cast<int>(bits), args[2].truthy())) throw pathError(vm, "change the permissions of", path, ec);
+        return Value::null();
+    });
+    // setTimes(path, accessed, modified, followLinks), each in nanoseconds since 1970 or null
+    // for as it is.
+    def("setTimes", 4, 4, [](VM& vm, int, Value* args) -> Value {
+        const std::string& path = vm.toStr(args[0], "file path");
+        if (const std::error_code ec = vm.currentHost().setTimes(path, optionalTime(vm, args[1]), optionalTime(vm, args[2]), args[3].truthy()))
+            throw pathError(vm, "set the times of", path, ec);
+        return Value::null();
+    });
+    // makeLink(link, target, symbolic, directory): a symbolic link holding `target` as written,
+    // or a hard link to the file at `target`.
+    def("makeLink", 4, 4, [](VM& vm, int, Value* args) -> Value {
+        const std::string& link = vm.toStr(args[0], "file path");
+        const std::string& target = vm.toStr(args[1], "target");
+        if (const std::error_code ec = vm.currentHost().makeLink(link, target, args[2].truthy(), args[3].truthy())) throw pathError(vm, "make the link", link, ec);
+        return Value::null();
+    });
+    // What a symbolic link holds.
+    def("readLink", 1, 1, [](VM& vm, int, Value* args) -> Value {
+        const std::string& path = vm.toStr(args[0], "file path");
+        std::string target;
+        if (const std::error_code ec = vm.currentHost().readLink(path, target)) throw pathError(vm, "read the link", path, ec);
+        return vm.str(std::move(target));
+    });
+    // The current directory, and changing it (Program.currentDirectory, changeDirectory).
+    def("currentDirectory", 0, 0, [](VM& vm, int, Value*) -> Value { return vm.str(vm.currentHost().currentDirectory()); });
+    def("changeDirectory", 1, 1, [](VM& vm, int, Value* args) -> Value {
+        const std::string& path = vm.toStr(args[0], "file path");
+        if (const std::error_code ec = vm.currentHost().changeDirectory(path)) throw pathError(vm, "go to the directory", path, ec);
+        return Value::null();
+    });
 
     // The last name of a path, the path of the folder it is in (null if the path says none),
     // and a path with a name added, in the host's style of paths.
