@@ -150,6 +150,7 @@ fun pyCaught(t : Throwable) : PyExc {
   val made : PyExc = when (t) {
     is StackOverflowError -> pyNewException(pyRecursionErrorType, ["maximum recursion depth exceeded"])
     is OutOfMemoryError -> pyNewException(pyMemoryErrorType, [])
+    is SecurityException -> pyNewException(pyPermissionErrorType, [text])   // what a safe script is refused
     is ArithmeticException -> text.contains("zero") ? pyNewException(pyZeroDivisionErrorType, ["division by zero"])
                                                     : pyNewException(pyOverflowErrorType, [text])
     is IndexOutOfBoundsException -> pyNewException(pyIndexErrorType, [text])
@@ -159,12 +160,23 @@ fun pyCaught(t : Throwable) : PyExc {
     is NoSuchElementException -> pyNewException(pyStopIterationType, [])
     else -> pyNewException(pySystemErrorType, [t.toString()])
   }
-  made.frames = __environment()["SNIPPY_DEBUG", default = ""] != "" ? t.stackTrace : t.stackTrace.filter { pyIsSnippyFrame(it) }
+  made.frames = __pySnippyDebug ? t.stackTrace : t.stackTrace.filter { pyIsSnippyFrame(it) }
   made.caughtDepth = __pyDepthHere()
   val err = PyError(made)
   made.thrown = err
   if (__pyHandling.isNotEmpty()) { made.context = __pyHandling[__pyHandling.size - 1] }
   return made
+}
+
+// SNIPPY_DEBUG set: WinterWolf's own frames kept in a traceback, and printed with it. Read once; a
+// safe script, which sees no environment, has it off.
+internal lazy val __pySnippyDebug : bool = __pyReadSnippyDebug()
+internal fun __pyReadSnippyDebug() : bool {
+  try {
+    return __environment()["SNIPPY_DEBUG", default = ""] != ""
+  } catch (e : SecurityException) {
+    return false
+  }
 }
 
 // except T: whether `e` is a T, T a class or a tuple of them.
@@ -357,7 +369,7 @@ fun pyReportUncaught(t : Throwable) : int {
     return 1
   }
   pyFlushOutput()
-  if (__environment()["SNIPPY_DEBUG", default = ""] != "") { for f in pyExcFrames(e) { printError("  [ww] " + f) } }
+  if (__pySnippyDebug) { for f in pyExcFrames(e) { printError("  [ww] " + f) } }
   for line in pyFormatException(e, []) { printError(line) }
   return 1
 }

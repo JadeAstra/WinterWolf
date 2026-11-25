@@ -69,6 +69,10 @@ bool cachedProgram(const std::string& path, std::string& bytecode);
 void keepProgram(const std::string& path, std::vector<SourceRead> files, std::vector<FolderRead> folders,
                  std::function<std::string()> bytecode);
 void finishKeeping();
+// waitForKeeping waits for what the writer is doing and starts nothing more: for `ww build`,
+// whose session's units are kept for no one (it leaves out what its program does not use, after
+// they were made ready to keep), while Snippy's translator, compiled fresh, sets the writer going.
+void waitForKeeping();
 
 // A unit of a program kept compiled (D145, points 1 and 2): a file's modules, or a folder's.
 // It is kept with its own files' texts and summaries, by hash, and with the summary of every

@@ -462,6 +462,10 @@ void finishKeeping() {
     if (writing().writer.joinable()) writing().writer.join();
 }
 
+void waitForKeeping() {
+    if (writing().writer.joinable()) writing().writer.join();
+}
+
 bool keptUnit(const std::string& unit, KeptUnit& out) {
     const fs::path entry = unitEntryFor(unit);
     if (entry.empty()) return false;

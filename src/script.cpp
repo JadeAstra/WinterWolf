@@ -131,6 +131,7 @@ struct ScriptRun {
     bool limited = false;  // its top level failed by a limit
     std::shared_ptr<Message> api;  // the program's object for the script's `api`
     std::shared_ptr<Message> value;  // what its top level's last expression gave (RunningScript.value)
+    std::string valueRefused;        // why that value could not be copied over (asked for, it says so)
     std::shared_ptr<Message> modules;  // the host's modules, by name (part 5.4, step 4)
     std::shared_ptr<Message> hook;     // the host's statement hook
 };
@@ -949,7 +950,17 @@ std::string runTopLevel(VM& vm, const std::shared_ptr<ScriptRun>& run) {
                 if (module == run->compiled->entry) given = made;
             }
             TempRoot keepGiven(vm, given);
-            run->value = write(vm, run, kScript, given);
+            // A last value that cannot be copied over (an object of no contract, a Snippy module)
+            // fails the start of nothing: the script ran; asked for, the value says why it is not there.
+            try {
+                run->value = write(vm, run, kScript, given);
+            } catch (WwThrow& refused) {
+                if (refused.limit) throw;
+                std::string why = vm.stringify(refused.value);
+                const std::string prefix = "IllegalArgumentException: ";
+                if (why.rfind(prefix, 0) == 0) why = why.substr(prefix.size());
+                run->valueRefused = why.empty() ? std::string("it could not be copied") : why;
+            }
         } catch (WwThrow& thrown) {
             limited = thrown.limit;
             failure = limited ? vm.limitText() : describe(vm, thrown);
@@ -1482,6 +1493,8 @@ void registerScriptsHere(VM& vm) {
     // it ended with none).
     def("value", 1, 1, [](VM& vm, int, Value* args) -> Value {
         std::shared_ptr<ScriptRun> run = runOf(vm, args[0]);
+        if (!run->valueRefused.empty())
+            throw vm.runtimeError(Thrown::IllegalArgumentException, run->compiled->name + "'s last value is not here: " + run->valueRefused);
         return run->value == nullptr ? Value::null() : read(vm, run, kProgram, *run->value);
     });
 

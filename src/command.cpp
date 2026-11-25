@@ -884,6 +884,14 @@ int buildFile(const std::string& path, std::string outPath, bool asExecutable, b
 
     VM vm;
     CompilerSession session(vm);
+    // The cache's writer waited for before this returns, starting nothing more (the session's own
+    // units are not kept: what the build leaves out goes from them). Snippy's translator, compiled
+    // fresh as a .py file is built, sets the writer going; its thread, still to be joined as the
+    // process ended, was std::terminate (0xC0000409, `ww build app.py` with nothing kept yet,
+    // 2026-11-25).
+    struct WriterDone {
+        ~WriterDone() { waitForKeeping(); }
+    } writerDone;
     session.libraryPaths = libraryPaths();
     try {
         session.compileFile(path);

@@ -1,5 +1,6 @@
-// What the tests snippy_lib*.ww and snippy_run*.ww share: each runs part of a folder of Snippy
-// programs (a .py or .snippy file; one whose name starts with _ is a module the others import) by
+// What the tests snippy_lib*.ww, snippy_run*.ww, snippy_built*.ww and snippy_snips.ww share: each
+// runs part of a folder of Snippy programs (a .py or .snippy file; one whose name starts with _ is a
+// module the others import) by
 // `ww <file>`, and checks that each gives what CPython 3.14 gave: its output (<file>.out), and in
 // <file>.err its exit code, each traceback frame's line and function, and the last line it wrote to
 // standard error. Those were made by tools/snippy/expect.sh in WSL; tools/snippy/check.sh compares
@@ -31,7 +32,14 @@ fun summary(code : int, error : string) : string {
 // starts carries `childVariable`, and a run that finds it starts nothing; ww is started only where
 // the program running this is ww (2026-11-20, after a test that started itself ran the machine out
 // of memory). A built program, started alone, has no ww to ask, and says what ww says.
-fun checkSnippyPrograms(folderName : string, childVariable : string, title : string, part : int, parts : int, least : int) {
+//
+// With `built` (the Snippy plan, part 5.4, step 5), each program is made a program of its own,
+// `ww build --exe <file>`, into a folder of the test's own that is gone after it, and that program
+// is run in the programs' folder in ww's place: what it gives checked the same way. Under GC stress
+// a built check runs a third of its programs (i % 3 == 0), quick or not: each is compiled once by
+// the build and once more as it runs, and the build is the compile `ww <file>` stresses already.
+fun checkSnippyPrograms(folderName : string, childVariable : string, title : string, part : int, parts : int, least : int,
+                        built : bool = false) {
   if (Program.environment[childVariable] != null) { return }
   val command = Process.currentCommand()
   if (command.size < 2 or FilePath(command[0]).nameWithoutExtension != "ww") {
@@ -48,7 +56,7 @@ fun checkSnippyPrograms(folderName : string, childVariable : string, title : str
   // CPython's) is left out under GC stress: an exhaustive check of data (every code point's case)
   // takes past the limit there, and tells the collector nothing more than a short program does.
   val gcStress = Program.environment["WW_GC_STRESS"] != null
-  val programs = every.indices.filter { (it / 3) % parts == part and (!quick or it % 3 == 0) }.map { every[it] }
+  val programs = every.indices.filter { (it / 3) % parts == part and (!(quick or (built and gcStress)) or it % 3 == 0) }.map { every[it] }
                      .filter { !gcStress or !it.readText().contains("\n# gc stress: leave out") }
   val asChild = {childVariable: "1"}
   val differ : open List<string> = []
@@ -57,10 +65,22 @@ fun checkSnippyPrograms(folderName : string, childVariable : string, title : str
   fun clean() {
     for f in folder.list() { if (f.name.endsWith(".tmp")) { f.deleteIfExists() } }
   }
+  val exes = built ? FilePath.createTempDirectory("snippy-built") : null
   for p in programs {
     clean()
-    val run = Process.run([ww, p.name], directory = folder, environment = asChild)
+    var command = [ww, p.name]
+    if (exes != null) {
+      val exe = exes!!.resolve(p.nameWithoutExtension + ".exe").text
+      val made = Process.run([ww, "build", "--exe", p.name, "-o", exe], directory = folder, environment = asChild)
+      if (made.exitCode != 0) {
+        differ.add("${p.name}: not built: ${made.output} ${made.error}".replace("\r\n", " / ").replace("\n", " / "))
+        continue
+      }
+      command = [exe]
+    }
+    val run = Process.run(command, directory = folder, environment = asChild)
     clean()
+    if (exes != null) { exes!!.resolve(p.nameWithoutExtension + ".exe").deleteIfExists() }
     val output = run.output.replace("\r\n", "\n")
     val expected = folder.resolve(p.name + ".out").readText()
     val err = summary(run.exitCode, run.error)
@@ -71,6 +91,7 @@ fun checkSnippyPrograms(folderName : string, childVariable : string, title : str
       differ.add("${p.name}: output from ${at}: ${output[at..<Math.min(output.size, at + 60)]} | ${expected[at..<Math.min(expected.size, at + 60)]}; errors: ${err.replace("\n", " / ")} | ${expectedErr.replace("\n", " / ")}")
     }
   }
+  if (exes != null) { exes!!.deleteRecursively() }
   if (differ.isEmpty()) { print("$title: all as CPython's") } else {
     print("$title: ${differ.size} of ${programs.size} differ")
     for d in differ { print("  " + d) }

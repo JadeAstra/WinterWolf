@@ -571,6 +571,8 @@ fun pyRound1(x : any?) : any? {
 }
 fun pyRound2(x : any?, n : any?) : any? {
   if (n == null) { return pyRound1(x) }
+  // Its own __round__ first, as CPython asks: the digits are the type's to read.
+  if (!(x is float) and !pyIsInt(x)) { return __pyRoundSpecial(x, n, true) }
   val digits = pyIndex(n)
   if (x is float) {
     val f = x as float
@@ -683,11 +685,17 @@ internal fun __pyMakeBuiltins() : open Map<string, any?> {
   b["NotImplemented"] = pyNotImplemented
   b["__debug__"] = true
   b["__name__"] = "builtins"
+  // A builtin of positional arguments only, CPython's words where a call gives too few or too many
+  // (CPython 3.14's, checked by tests/snippy_programs/run/builtin_arity.py): "takes exactly one
+  // argument" for one (reversed, a type in CPython, "expected 1 argument"), "takes no arguments"
+  // for none, "expected 2 arguments" for more.
   fun fixed(name : string, min : int, max : int, code : (List<any?>) -> any?) {
     b[name] = __pyB(name) { a ->
-      a.only([])
+      if (a.kw.isNotEmpty()) { throw pyTypeError("$name() takes no keyword arguments") }
       if (a.pos.size < min or a.pos.size > max) {
-        if (min == max) { throw pyTypeError("$name() takes exactly ${min == 1 ? "one argument" : "$min arguments"} (${a.pos.size} given)") }
+        if (min == max and min == 0) { throw pyTypeError("$name() takes no arguments (${a.pos.size} given)") }
+        if (min == max and min == 1 and name != "reversed") { throw pyTypeError("$name() takes exactly one argument (${a.pos.size} given)") }
+        if (min == max) { throw pyTypeError("$name expected $min argument${min == 1 ? "" : "s"}, got ${a.pos.size}") }
         if (a.pos.size < min) { throw pyTypeError("$name expected at least $min argument${min == 1 ? "" : "s"}, got ${a.pos.size}") }
         throw pyTypeError("$name expected at most $max argument${max == 1 ? "" : "s"}, got ${a.pos.size}")
       }
@@ -716,7 +724,10 @@ internal fun __pyMakeBuiltins() : open Map<string, any?> {
   fixed("any", 1, 1) { a -> pyAny(a[0]) }
   fixed("all", 1, 1) { a -> pyAll(a[0]) }
   fixed("format", 1, 2) { a -> a.size == 1 ? pyFormatOf1(a[0]) : pyFormatOf2(a[0], a[1]) }
-  fixed("iter", 1, 2) { a -> a.size == 1 ? pyIter(a[0]) : PyCallIter(a[0], a[1]) }
+  fixed("iter", 1, 2) { a ->
+    if (a.size == 2 and !pyTruth(pyCallable(a[0]))) { throw pyTypeError("iter(v, w): v must be callable") }
+    a.size == 1 ? pyIter(a[0]) : PyCallIter(a[0], a[1])
+  }
   fixed("next", 1, 2) { a -> a.size == 1 ? pyNextOf1(a[0]) : pyNextOf2(a[0], a[1]) }
   fixed("reversed", 1, 1) { a -> pyReversed(a[0]) }
   fixed("vars", 0, 1) { a ->
@@ -741,14 +752,18 @@ internal fun __pyMakeBuiltins() : open Map<string, any?> {
   b["sum"] = __pyB("sum") { a ->
     a.only(["start"])
     if (a.pos.isEmpty()) { throw pyTypeError("sum() takes at least 1 positional argument (0 given)") }
+    if (a.pos.size > 2) { throw pyTypeError("sum() takes at most 2 arguments (${a.pos.size} given)") }
     pySum2(a.pos[0], a.pos.size > 1 ? a.pos[1] : a.get("start", 0))
   }
   b["min"] = __pyB("min") { a -> __pyMinMax(a, false) }
   b["max"] = __pyB("max") { a -> __pyMinMax(a, true) }
+  // As CPython's: the items listed first, then list.sort's keywords, its name in their errors.
   b["sorted"] = __pyB("sorted") { a ->
-    a.only(["key", "reverse"])
     if (a.pos.size != 1) { throw pyTypeError("sorted expected 1 argument, got ${a.pos.size}") }
     val l = pyIterable(a.pos[0]).toOpenList()
+    for k in a.kw.keys {
+      if (!(k in ["key", "reverse"])) { throw pyTypeError("sort() got an unexpected keyword argument '$k'" + pyDidYouMean(["key", "reverse"], k)) }
+    }
     pySortList(l, a.get("key", null), pyTruth(a.get("reverse", false)))
     l
   }
@@ -794,12 +809,17 @@ internal fun __pyMakeBuiltins() : open Map<string, any?> {
     })
   }
   b["round"] = __pyB("round") { a ->
+    if (a.pos.isEmpty() and !a.has("number")) { throw pyTypeError("round() missing required argument 'number' (pos 1)") }
+    if (a.pos.size > 2) { throw pyTypeError("round() takes at most 2 arguments (${a.pos.size} given)") }
     a.only(["ndigits", "number"])
     val x = a.pos.isNotEmpty() ? a.pos[0] : a.get("number", null)
     val n = a.pos.size > 1 ? a.pos[1] : a.get("ndigits", null)
     n == null ? pyRound1(x) : pyRound2(x, n)
   }
   b["pow"] = __pyB("pow") { a ->
+    if (a.pos.isEmpty() and !a.has("base")) { throw pyTypeError("pow() missing required argument 'base' (pos 1)") }
+    if (a.pos.size < 2 and !a.has("exp")) { throw pyTypeError("pow() missing required argument 'exp' (pos 2)") }
+    if (a.pos.size > 3) { throw pyTypeError("pow() takes at most 3 arguments (${a.pos.size} given)") }
     a.only(["base", "exp", "mod"])
     val x = a.pos.size > 0 ? a.pos[0] : a.get("base", null)
     val y = a.pos.size > 1 ? a.pos[1] : a.get("exp", null)
@@ -817,8 +837,14 @@ internal fun __pyMakeBuiltins() : open Map<string, any?> {
   b["credits"] = PyPrinter("credits", "Snippy, a Python-like language of WinterWolf's.")
   b["license"] = PyPrinter("license", "Type license() to see the full license text")
   b["__import__"] = __pyB("__import__") { a -> pyImport(a.pos[0] as string, 0, PyModule("<import>", "", [], { i : int -> null }, { i : int, v : any? -> }, null)) }
-  b["aiter"] = __pyB("aiter") { a -> pyCallM0(a.pos[0], "__aiter__") }
-  b["anext"] = __pyB("anext") { a -> pyCallM0(a.pos[0], "__anext__") }
+  fixed("aiter", 1, 1) { a ->
+    if (!pyTruth(pyHasAttr(a[0], "__aiter__"))) { throw pyTypeError("'${pyTypeName(a[0])}' object is not an async iterable") }
+    pyCallM0(a[0], "__aiter__")
+  }
+  fixed("anext", 1, 2) { a ->
+    if (!pyTruth(pyHasAttr(a[0], "__anext__"))) { throw pyTypeError("'${pyTypeName(a[0])}' object is not an async iterator") }
+    pyCallM0(a[0], "__anext__")
+  }
   b["eval"] = __pyB("eval") { a -> throw pyError(pyNotImplementedErrorType, "eval() is not available in Snippy") }
   b["exec"] = __pyB("exec") { a -> throw pyError(pyNotImplementedErrorType, "exec() is not available in Snippy") }
   b["compile"] = __pyB("compile") { a -> throw pyError(pyNotImplementedErrorType, "compile() is not available in Snippy") }
