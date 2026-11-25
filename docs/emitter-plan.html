@@ -88,7 +88,7 @@ td.num, th.num { text-align: right; white-space: nowrap; font-variant-numeric: t
 <body>
 <main>
 <h1>Plan: native code written by ww itself, for x86-64 and ARM64</h1>
-<p class="lede">Written 2026-11-19 at the user's word ("write the plan for after we're done with image io, before we continue M9.5", then "maybe it would be better to do the emitter before image io?"). Why: games made with the engine are to run fast on ARM computers too ("people on arm computers who buy any game made with our engine will not be able to play what they paid for if it runs too slow for them"), where ww has no native code now; and on x86-64, native code made by ww's own instructions rather than copied from Clang's stencils has more registers and less waste. The questions at the end answered 2026-11-19 (the user: "go with the recommendations"): before the image parts, part 1 first. Parts 6 to 8 (calls, classes and objects) added 2026-11-25 at the user's word ("add 3-5 to the emitter plan"); their questions answered the same day as recommended (the user: "go with Recommended for questions 7 and 8"): after part 5 and before the image parts, part 8 inside a region only.</p>
+<p class="lede">Written 2026-11-19 at the user's word ("write the plan for after we're done with image io, before we continue M9.5", then "maybe it would be better to do the emitter before image io?"). Why: games made with the engine are to run fast on ARM computers too ("people on arm computers who buy any game made with our engine will not be able to play what they paid for if it runs too slow for them"), where ww has no native code now; and on x86-64, native code made by ww's own instructions rather than copied from Clang's stencils has more registers and less waste. The questions at the end answered 2026-11-19 (the user: "go with the recommendations"): before the image parts, part 1 first. Parts 6 to 8 (calls, classes and objects) added 2026-11-25 at the user's word ("add 3-5 to the emitter plan"); their questions answered the same day as recommended (the user: "go with Recommended for questions 7 and 8"): after part 5 and before the image parts, part 8 inside a region only. Classes compiled while the program runs, and parts 9 to 11 (what else C2 and Graal do), added the same day at the user's word ("yes, add it all with option 1"): question 9 decided so, question 10 waits for the user.</p>
 
 <nav>
 <h2>Contents</h2>
@@ -97,6 +97,7 @@ td.num, th.num { text-align: right; white-space: nowrap; font-variant-numeric: t
 <li><a href="#ep-why">Why an emitter</a></li>
 <li><a href="#ep-design">The design</a></li>
 <li><a href="#ep-objects">Calls, classes and objects (parts 6 to 8)</a></li>
+<li><a href="#ep-more">What else C2 and Graal do (parts 9 to 11)</a></li>
 <li><a href="#ep-parts">The parts, each with its gate</a></li>
 <li><a href="#ep-checks">How it is checked</a></li>
 <li><a href="#ep-outside">What it leaves to other plans</a></li>
@@ -169,6 +170,7 @@ td.num, th.num { text-align: right; white-space: nowrap; font-variant-numeric: t
 <li>Where one to four classes make almost all the calls, the region puts each one's body in place behind a check of the class, larger bodies than today's small ones, within a budget per region. Inside a body put in place, the object's class is known: its fields are read at their places, with no check.</li>
 <li>A class the region has not seen leaves for the VM (a miss, as a wrong guess does now). After a number of misses the region is made again with the classes now seen.</li>
 <li>Where many classes reach a call (toww's 172), nothing is put in place: the call finds the method by the class's number in a table, and makes part 6's call to its native code, a few instructions in place of 12 ns.</li>
+<li><strong>A limit on making a region again:</strong> where one call's misses have made its region again three times (its classes changing in turn), the call takes the general form, part 6's call through the class's table, and is not made again for it. A call whose classes keep changing would otherwise be made again for ever.</li>
 </ul>
 
 <h3>Part 8: objects that never leave</h3>
@@ -179,6 +181,38 @@ td.num, th.num { text-align: right; white-space: nowrap; font-variant-numeric: t
 <li>Value types (Point, Color) are already kept in place; this is for objects of classes: a Pair, a data class given back from a method put in place, an iterator, toww's small decoded values.</li>
 </ul>
 
+
+<h3 id="ep-compiled-classes">Classes compiled while the program runs</h3>
+<p>A ww program is not a closed world: <code>Compiler.compile</code> (0.9.5066, <code>import Compile</code>) loads code into the program's own VM as it runs, and its classes may implement the program's interfaces and extend its classes. Java's compilers face the same with classes loaded at any time; C2 puts a body in place with no check where one class has the method, and throws the compiled code away when another class loads (for code running in it at that moment too, its frames made the VM's again).</p>
+<p>ww does not (question 9, decided 2026-11-25): <strong>a region never relies on the set of classes being complete.</strong> Every body put in place stays behind a check of the object's class, as the objects plan's part 2.1 does now: checked 2026-11-25, an interface and an abstract class with one class below each, their calls put in place in regions, then a class of each compiled by <code>Compiler.compile</code> and called at the same places: the right answers with native code and in the interpreter. A check is a compare and a jump; part 9 takes away the repeats, so about one is left for each object a region works with. Nothing need be thrown away when <code>Compiler.compile</code> adds a class, and no region's assumption can turn false under a running thread.</p>
+<p>Every gate of parts 7 to 9 includes it: the suite's tests of objects, with classes compiled by <code>Compiler.compile</code> after the regions are made, called at the same places, giving the same answers (<code>tests/native_compiled_classes.ww</code>, written at part 7).</p>
+
+<h2 id="ep-more">What else C2 and Graal do (parts 9 to 11)</h2>
+<p>Added 2026-11-25 at the user's word ("yes, add it all with option 1"), after asking whether anything the JVM's compilers have is missing here. A search of <code>regions.cpp</code> finds none of the following in general form, only within the loop templates' shapes.</p>
+
+<h3>Part 9: a region cleaned up</h3>
+<ul>
+<li><strong>Repeated work done once:</strong> a value worked out twice from the same inputs (global value numbering), constants worked out where they meet, steps whose result nothing reads left out. After part 7 puts bodies in place, the same field read, argument check and class check come again and again; C2 and Graal clean this up right after putting bodies in place.</li>
+<li><strong>A class check that one before it answers</strong> left out (conditional elimination): the same object, already checked on every path here, of a class that is final for it.</li>
+<li><strong>What does not change in a loop worked out before it:</strong> a field of an object the loop does not write, a list's size where the loop does not change the list, a class check of an object the loop does not replace (in general, not only in the templates).</li>
+<li><strong>A branch never taken left out:</strong> a branch whose count is 0 when the region is made becomes a way out to the VM (a miss), so the hot path is straight and holds fewer values; taken later, the miss makes the region again, within part 7's limit.</li>
+</ul>
+
+<h3>Part 10: checks that cannot fail left out</h3>
+<ul>
+<li><strong>The ranges values are held to:</strong> worked out over a region, from counters and their limits, comparisons that guard a path, sizes and constants (range analysis, induction variables).</li>
+<li><strong>Bounds checks</strong> left out where the index is known to be inside the list (<code>for (i in 0..&lt;list.size)</code> reading <code>list[i]</code>, the list not changed in the loop), or done once before the loop for the whole range (C2's range check elimination).</li>
+<li><strong>Overflow checks</strong> left out where the result is known to fit: a counter going up by 1 to a limit that is an int, an index plus a small constant, a sum of bytes. This matters more for ww than for Java, which never checks: ww checks every add, subtract and multiply of whole numbers, and most of them in loops are counters and indices.</li>
+<li>What is left still throws where it should: the edges (a counter near the largest int, an index one past the end) tested, every answer and error as the VM gives.</li>
+</ul>
+
+<h3>Part 11: objects made quickly, and the library's hot functions as instructions</h3>
+<ul>
+<li><strong>Making an object in the emitted code:</strong> the memory taken by moving a pointer within a block the thread holds (as the per-thread size pools are now, but inline, with no call into C++), the header and fields written by the emitted steps, C++ called only when the block runs out. Objects that leave (part 8 makes the others not at all) still cost 18 to 28 ns today, against a few on the JVM.</li>
+<li><strong>Intrinsics:</strong> functions of the standard library that are an instruction or a few, emitted in place of a call: <code>Math.sqrt</code>, <code>abs</code>, <code>min</code>, <code>max</code>, <code>floor</code>; bit counts (population, leading and trailing zeros); a string's equality, comparison and hash; a list's copy and fill; each where both processors have it, and called where one does not.</li>
+</ul>
+<p>Not built here, measured first: <strong>loop unrolling and SIMD on loops in general</strong> (C2's superword, Graal's vectorization). The loop templates already cover the shapes measured so far (sums, byte mixes, copies, pixel loops); a loop that is not a template and would gain from them is looked for after part 10, and planned then.</p>
+
 <h2 id="ep-parts">The parts, each with its gate</h2>
 <div class="table"><table>
 <tr><th>Part</th><th>What</th><th>Gate</th></tr>
@@ -188,11 +222,14 @@ td.num, th.num { text-align: right; white-space: nowrap; font-variant-numeric: t
 <tr><td class="part">4. Its registers and flags</td><td>With no stencil left in any region, the conventions changed at once: 13 whole number registers (14 tried); comparisons on the processor's flags; floats in whole XMM registers.</td><td>Faster: the kernels' tight loops by a fifth at least, LZW no slower; nothing slower.</td></tr>
 <tr><td class="part">5. The ARM64 encoder</td><td>The AArch64 encoder and its test; the steps for it; code memory as ARM wants it.</td><td>The suite, every setting, under QEMU on aarch64 Linux with native code; then timed on an ARM computer (question 6): its loops as much faster than its VM as x86's are.</td></tr>
 <tr><td class="part">6. Calls from native code to native code</td><td>A call from a region to a function's or a method's own region made by the emitted code, as above: the frame pushed, the code entered, the return back; ww's own convention between regions; the slow ways as the native-calls plan decided.</td><td>The native-calls plan's gate: mix16 called a million times in 13 ms or less (21.2 now), fib(25) no slower (2.56 ms); the objects plan's: a method with a whole function's region called from native code at 8 ns or less over its body (calls2.ww's method row, 22.7 ns, at 13 or less); nothing slower; toww measured.</td></tr>
-<tr><td class="part">7. Methods put in place by the classes seen</td><td>The classes each call met, kept; their bodies put in place behind class checks where up to four make almost all calls, fields then read at their places; misses, and regions made again; where many classes reach a call, part 6's call through the class's table.</td><td>A call through an interface met by two to four classes at 2 ns or less in native code; one met by a hundred at part 6's cost; tests of misses and regions made again (a class first seen late, classes changing in turn); nothing slower; toww measured.</td></tr>
+<tr><td class="part">7. Methods put in place by the classes seen</td><td>The classes each call met, kept; their bodies put in place behind class checks where up to four make almost all calls, fields then read at their places; misses, and regions made again; where many classes reach a call, part 6's call through the class's table.</td><td>A call through an interface met by two to four classes at 2 ns or less in native code; one met by a hundred at part 6's cost; tests of misses and regions made again (a class first seen late, classes changing in turn, made again at most three times); classes compiled by <code>Compiler.compile</code> after the regions are made, called at the same places, giving the same answers; nothing slower; toww measured.</td></tr>
 <tr><td class="part">8. Objects that never leave</td><td>Objects a region makes and nothing keeps, held as their fields' values; made at a way out that would see them, and only on the paths where they leave.</td><td>A loop making and reading a small object (two or three fields) at 2 ns or less a round (about 20 now); the same loop storing the object in a list one round in a hundred at 3 ns or less a round, the list holding the right objects; the setting that leaves at every way out passing the suite; nothing slower; toww measured.</td></tr>
+<tr><td class="part">9. A region cleaned up</td><td>Repeated work done once, constants worked out, unread steps left out; class checks answered by one before them left out; what a loop does not change worked out before it; branches never taken made ways out.</td><td>A region putting five calls on one object in place checks its class once; a loop reading an unchanged field and a list's size reads each once; the kernels and the objects benchmarks no slower and toww measured; the suite with a branch first taken after the region is made (its miss, the region made again, the answer right); classes compiled by <code>Compiler.compile</code> as in part 7.</td></tr>
+<tr><td class="part">10. Checks that cannot fail left out</td><td>Ranges of values over a region; bounds checks left out or done once before a loop; overflow checks left out where the result is known to fit.</td><td>A loop over a list by index that is no template (a call or a field read in it) with no bounds or overflow check on its index left in its code (counted in the region's steps); the edges still throwing as the VM does (a counter near the largest int, an index one past the end, a list changed in the loop); nothing slower.</td></tr>
+<tr><td class="part">11. Objects made quickly; intrinsics</td><td>Objects made by the emitted code from the thread's block, C++ only when it runs out; the standard library's small hot functions emitted as instructions on both processors.</td><td>A small object made and kept in a list at 5 ns or less for its making (18 to 28 now; the collector's part measured apart); each intrinsic called in a loop no slower than the same in C++; the suite and GC stress, every setting.</td></tr>
 </table></div>
 <p>Why the stencils go before the conventions change (2026-11-19, the user: "yes, fix the order"): while a region has stencils and emitted steps side by side, the emitted steps keep the stencils' conventions, as a stencil sees only the eleven registers <code>preserve_none</code> passes and finds its answers in i9; so more registers and the flags come only once no stencil is left, the large steps calls to C++ first. Side by side holds through parts 2 and 3, where the steps are moved a group at a time; part 4 is one change, with nothing mixed.</p>
-<p>Each part finished, tested, committed (a version a build) and reported before the next, on the user's word. Then the speed plan's image parts (PNG, WebP; question 1), their new steps written for the emitter only; parts 6 to 8 before or after them, as question 7 decides.</p>
+<p>Each part finished, tested, committed (a version a build) and reported before the next, on the user's word. Then the speed plan's image parts (PNG, WebP; question 1), their new steps written for the emitter only; parts 6 to 8 after part 5 and before them (question 7), and parts 9 to 11 as question 10 decides.</p>
 
 <h2 id="ep-checks">How it is checked</h2>
 <ul>
@@ -207,6 +244,7 @@ td.num, th.num { text-align: right; white-space: nowrap; font-variant-numeric: t
 <li><strong>macOS:</strong> ww has no macOS build and Jade no macOS platform layer; a game on a Mac also wants a Metal renderer behind <code>render.h</code> (OpenGL there is deprecated, stopped at 4.1). Part 5 makes the code ARM's; a Mac port is a plan of its own.</li>
 <li><strong>Windows on ARM's graphics:</strong> OpenGL 3.3 runs there through Microsoft's layer over Direct3D 12; whether that is quick enough for a game is the engine's question.</li>
 <li><strong>The small fixes to the stencils</strong> (constants and offsets built in, a shorter overflow check), proposed 2026-11-19: not done, as the emitter replaces them.</li>
+<li><strong>A collector for young objects</strong> (objects that die young kept apart from those that last, collected without looking at the others, as the JVM's does): with part 11's quick making, what keeps an object that leaves cheap. It is the collector's work, not native code's, and a plan of its own (the objects plan measured the collector's part of a kept object at about 10 ns of 97).</li>
 </ul>
 
 <h2 id="ep-questions">Questions for the user</h2>
@@ -292,6 +330,27 @@ td.num, th.num { text-align: right; white-space: nowrap; font-variant-numeric: t
 </ul>
 <p><em>Recommended:</em> inside a region only; across calls measured afterwards, if what is left of toww's time says so.</p>
 <div class="verdict decided"><span class="label">Decided</span><span class="note">2026-11-25, the user ("go with Recommended for questions 7 and 8"): inside a region only, an object made only on the path where it leaves; across calls measured afterwards.</span></div>
+</section>
+
+<section class="decision">
+<h3><span class="code">9</span>Classes compiled while the program runs: always checked, or thrown away when one comes?</h3>
+<ul>
+<li><strong>Option 1, always checked:</strong> every body put in place behind a check of the object's class, as now; a class <code>Compiler.compile</code> adds fails the check and is called. A compare and a jump each, the repeats taken away by part 9.</li>
+<li><strong>Option 2, thrown away:</strong> no check where one class has the method; when <code>Compiler.compile</code> adds a class below it, every region that relied on that thrown away, those running at that moment too (their frames made the VM's again at their next safe point), as C2 does. A cycle or two saved a call, for the hardest machinery in HotSpot, whose faults are wrong answers.</li>
+</ul>
+<p><em>Recommended:</em> option 1.</p>
+<div class="verdict decided"><span class="label">Decided</span><span class="note">2026-11-25, the user ("yes, add it all with option 1"): always checked; a region never relies on the set of classes being complete.</span></div>
+</section>
+
+<section class="decision">
+<h3><span class="code">10</span>Where parts 9 to 11 go</h3>
+<ul>
+<li><strong>After part 8, before the image parts:</strong> each written once for both encoders, as parts 6 to 8 are (question 7); part 9 straight after part 7's bodies put in place, which make most of its work.</li>
+<li><strong>After the image parts:</strong> PNG and WebP sooner.</li>
+<li><strong>Some before, some after:</strong> part 9 with parts 6 to 8, parts 10 and 11 after the image parts.</li>
+</ul>
+<p><em>Recommended:</em> after part 8, before the image parts, for the same reasons as question 7; parts 10 and 11 speed up the image code too (bounds and overflow checks in its loops, intrinsics in its maths).</p>
+<div class="verdict"><span class="label">Decision</span><span class="blank"></span></div>
 </section>
 </main>
 </body>
