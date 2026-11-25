@@ -8,9 +8,12 @@ import Snippy.Text.*
 //
 // ww calls pyTranslate for each .py or .snippy file it compiles (src/snippy.cpp).
 
-// What `source`, the Snippy file at `path`, is made into; `main` for the program's own file. A
-// SyntaxError comes back as "\u{1}line\u{1}column\u{1}SyntaxError: what".
-fun pyTranslate(source : string, path : string, main : bool) : string {
+// What `source`, the Snippy file at `path`, is made into; `main` for the program's own file;
+// `script` for a script's or code compiled while a program runs (part 5.4): its top level run as
+// __main__ without ending the process (pyRunScript), its last expression kept as what it gives,
+// and for each def and class at its top level a WinterWolf function __py_name the program calls
+// it by. A SyntaxError comes back as "\u{1}line\u{1}column\u{1}SyntaxError: what".
+fun pyTranslate(source : string, path : string, main : bool, script : bool = false) : string {
   val file = FilePath(path).name
   try {
     val tree = pyParse(source, file)
@@ -18,7 +21,7 @@ fun pyTranslate(source : string, path : string, main : bool) : string {
     scopes.analyze(tree)
     val problem = scopes.problem
     if (problem != null) { throw problem!! }
-    return PyTranslator(tree, scopes, path, main).run()
+    return PyTranslator(tree, scopes, path, main, script).run()
   } catch (e : PySyntaxError) {
     return "\u{1}${e.line}\u{1}${e.col + 1}\u{1}${e.kind}: ${e.description}"
   }
@@ -109,7 +112,7 @@ internal class __PyCtx(val scope : PyScope, val parent : __PyCtx?) {
   var annHits : string? = null
 }
 
-class PyTranslator(val tree : PyModule, val scopes : PyScopes, val path : string, val main : bool) {
+class PyTranslator(val tree : PyModule, val scopes : PyScopes, val path : string, val main : bool, val script : bool = false) {
   private val out = StringBuilder()
   private var line = 1
   private var sep = false
@@ -125,7 +128,9 @@ class PyTranslator(val tree : PyModule, val scopes : PyScopes, val path : string
   private val file = FilePath(path).name
   private val stem = file.contains(".") ? file[..<file.lastIndexOf(".")] : file
   private val moduleVal = "pyModule_" + pyMangle(stem)
-  private val moduleName = main ? "__main__" : stem
+  private val moduleName = main or script ? "__main__" : stem
+  // A script's last statement, where it is an expression: what the script gives (RunningScript.value).
+  private val lastTop : PyStmt? = script and tree.body.isNotEmpty() ? tree.body[tree.body.size - 1] : null
   // Every name the module holds as a global: those it binds, and those a function says are global.
   private val globalNames : open Set<string> = Set<string>()
   private lateinit var cx : __PyCtx
@@ -194,6 +199,16 @@ class PyTranslator(val tree : PyModule, val scopes : PyScopes, val path : string
     for (i, name) in names.withIndex() { sb.append("$i -> { g_${pyMangle(name)} = v }; ") }
     sb.append("else -> {} } }, f0__module_)")
     if (main) { sb.append("; pyRunMain($moduleVal)") }
+    if (script) {
+      // Its defs and classes, each a function the program calls by name; then its top level, run
+      // and giving its last expression (the unit's own last expression).
+      for st in tree.body {
+        val named = st is PyFunctionDef ? (st as PyFunctionDef).name : st is PyClassDef ? (st as PyClassDef).name : null
+        if (named == null or !__pyPlainName(named!!)) { continue }
+        sb.append("; fun __py_${named!!}(vararg args : any?) : any? => pyScriptCall($moduleVal, ${wwString(named!!)}, args)")
+      }
+      sb.append("; pyRunScript($moduleVal)")
+    }
     out.append(sb.toString())
     val first = StringBuilder()
     first.append("import Snippy.Runtime.*; ")
@@ -295,6 +310,10 @@ class PyTranslator(val tree : PyModule, val scopes : PyScopes, val path : string
     when (s) {
       is PyExprStmt -> {
         val v = s.value
+        if (lastTop != null and s === lastTop) {
+          emit("${moduleVal}.lastValue = ${ex(v)}")
+          return
+        }
         if (v is PyConstant) { return }
         emit(ex(v))
       }
@@ -1625,6 +1644,12 @@ class PyTranslator(val tree : PyModule, val scopes : PyScopes, val path : string
 }
 
 // `s` as a WinterWolf string literal.
+// A Python name WinterWolf can write after __py_ as it is: letters, digits and _ of ASCII.
+internal fun __pyPlainName(name : string) : bool {
+  for c in name { if (!((c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or (c >= '0' and c <= '9') or c == '_')) { return false } }
+  return name.isNotEmpty()
+}
+
 fun wwString(s : string) : string {
   val sb = StringBuilder()
   sb.append('"')

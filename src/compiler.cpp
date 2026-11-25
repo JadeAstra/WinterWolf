@@ -936,7 +936,7 @@ public:
                 }
                 continue;
             }
-            if (shell && i + 1 == statements.size() && stmt.kind == StmtKind::Expr &&
+            if ((shell || session_.lastValue_) && i + 1 == statements.size() && stmt.kind == StmtKind::Expr &&
                 static_cast<const ExprStmt&>(stmt).expr->kind != ExprKind::IncDec &&
                 static_cast<const ExprStmt&>(stmt).expr->kind != ExprKind::Assign) {
                 compileExpr(*static_cast<const ExprStmt&>(stmt).expr);
@@ -9322,11 +9322,18 @@ bool CompilerSession::usePrelude(const std::string& prelude, const std::string& 
 }
 
 int CompilerSession::compileSource(const std::string& source, const std::string& name,
-                                   const std::string& baseDirectory, bool shell) {
+                                   const std::string& baseDirectory, bool shell, bool snippy,
+                                   std::unordered_map<std::string, int>* names) {
     UsingCarried using_(carried_);
     forgetPaths();
+    // The names of its folder before it: those it adds are its own.
+    std::unordered_set<std::string> before;
+    if (names != nullptr)
+        for (const auto& [n, global] : namespaceOf(baseDirectory)->names)
+            if (global.declared) before.insert(n);
     try {
-        FunctionProto* proto = compileUnit(source, name, baseDirectory, name, shell);
+        const std::string text = snippy ? translateSnippy(name, name, source, false, true) : source;
+        FunctionProto* proto = compileUnit(text, name, baseDirectory, name, shell);
         checkConstAssignments();
         program.modules.push_back(proto);
         noteModule(static_cast<int>(program.modules.size()) - 1, "<input>");
@@ -9335,6 +9342,9 @@ int CompilerSession::compileSource(const std::string& source, const std::string&
         throw;
     }
     globalAssignments_.clear();
+    if (names != nullptr)
+        for (const auto& [n, global] : namespaceOf(baseDirectory)->names)
+            if (global.declared && before.count(n) == 0) (*names)[n] = global.slot;
     program.entry = static_cast<int>(program.modules.size()) - 1;
     return program.entry;
 }
@@ -9980,7 +9990,8 @@ int CompilerSession::compileScript(const std::string& source, const std::string&
 int CompilerSession::compileScript(const std::string& source, const std::string& name, const std::string& baseDirectory,
                                    std::unordered_map<std::string, int>& names, const std::string& contractSource,
                                    const std::string& contractName, const std::string& api, const std::string& gives,
-                                   std::vector<int>& modules, std::unordered_map<std::string, int>* contractSlots) {
+                                   std::vector<int>& modules, std::unordered_map<std::string, int>* contractSlots,
+                                   bool snippy) {
     forgetPaths();
     // What the script imports (a library, a folder of its own) is put back from the units ww keeps
     // compiled where nothing it was made from has changed, and kept so where compiled here: a
@@ -10025,7 +10036,17 @@ int CompilerSession::compileScript(const std::string& source, const std::string&
         }
         // What the contract and its proxies declared is not the script's own.
         for (const auto& [n, global] : ns->names) contractNames.insert(n);
-        entry = unit(source, name, key);
+        // Snippy's source made into WinterWolf's first; the script's own unit gives its last
+        // expression (RunningScript.value).
+        const std::string text = snippy ? translateSnippy(name, name, source, false, true) : source;
+        lastValue_ = true;
+        try {
+            entry = unit(text, name, key);
+        } catch (...) {
+            lastValue_ = false;
+            throw;
+        }
+        lastValue_ = false;
         if (contract != nullptr && !gives.empty()) {
             // Each member it gives, written in the script: a name missing is told as such, before the
             // object that calls them is checked against the interface.

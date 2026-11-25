@@ -68,6 +68,8 @@ struct CompiledScript {
     bool gives = false;                          // it gives its contract's interface
     mutable bool started = false;
     bool safe = true;                            // its VM reaches nothing outside the program (part 3)
+    int entry = -1;                              // its own module, whose last expression it gives (5.4)
+    bool snippy = false;                         // written in Snippy: its functions are __py_name (5.4)
 };
 
 enum Side : int { kProgram = 0, kScript = 1 };
@@ -128,6 +130,7 @@ struct ScriptRun {
     std::string failure;  // why it ended, where it failed
     bool limited = false;  // its top level failed by a limit
     std::shared_ptr<Message> api;  // the program's object for the script's `api`
+    std::shared_ptr<Message> value;  // what its top level's last expression gave (RunningScript.value)
 };
 
 // A handle: what one side's object or function stands for on the other side.
@@ -187,6 +190,9 @@ std::string describe(VM& vm, WwThrow& thrown) {
     } catch (const WwThrow&) {
         text = "exception (its toString() failed)";
     }
+    // A Snippy script's failure carries Python's traceback, which says where (part 5.4): the
+    // runtime's own frames are not the script's.
+    if (text.find("Traceback (most recent call last):") != std::string::npos) return text;
     for (const std::string& line : thrown.trace) text += "\n  " + line;
     return text;
 }
@@ -524,8 +530,9 @@ void serve(VM& vm, Side me, const std::shared_ptr<Request>& request) {
         const auto& names = run->compiled->names;
         switch (request->kind) {
             case Request::TopLevel: {
-                const auto found = names.find(request->member);
-                const Value function = found == names.end() || request->member.rfind("__", 0) == 0 ? Value::null() : vm.globalAt(found->second);
+                auto found = names.find(request->member);
+                if (run->compiled->snippy) found = names.find("__py_" + request->member);
+                const Value function = found == names.end() || (!run->compiled->snippy && request->member.rfind("__", 0) == 0) ? Value::null() : vm.globalAt(found->second);
                 if (!function.isObjType(ObjType::Closure)) {
                     failure = "the script has no function named '" + request->member + "'";
                     break;
@@ -871,7 +878,13 @@ std::string runTopLevel(VM& vm, const std::shared_ptr<ScriptRun>& run) {
     {
         CallLimits limits(vm, *run->host);  // the top level is the first call, and limited as one
         try {
-            for (int module : run->compiled->modules) vm.runModule(module);
+            Value given = Value::null();
+            for (int module : run->compiled->modules) {
+                const Value made = vm.runModule(module);
+                if (module == run->compiled->entry) given = made;
+            }
+            TempRoot keepGiven(vm, given);
+            run->value = write(vm, run, kScript, given);
         } catch (WwThrow& thrown) {
             limited = thrown.limit;
             failure = limited ? vm.limitText() : describe(vm, thrown);
@@ -1038,6 +1051,7 @@ Value problemList(VM& vm, std::vector<Problem> problems) {
 struct CompileArgs {
     std::string source, name, directory, contractName, contractSource, api, gives;
     bool safe = true;
+    bool snippy = false;     // the source is Snippy's (Script.compile(..., language = Language.snippy))
     std::string importRoot;  // a safe one's imports only from under it (and the libraries ww carries)
 };
 
@@ -1063,8 +1077,9 @@ void compileAlone(const CompileArgs& a, std::shared_ptr<CompiledScript>& made, s
             compiled->safe = a.safe;
             session.importsLimited = a.safe;
             if (!a.importRoot.empty()) session.importRoots = {a.importRoot};
-            session.compileScript(a.source, a.name, a.directory, compiled->names, a.contractSource, a.contractName, a.api, a.gives, compiled->modules,
-                                  &compiled->contractSlots);
+            compiled->snippy = a.snippy;
+            compiled->entry = session.compileScript(a.source, a.name, a.directory, compiled->names, a.contractSource, a.contractName, a.api, a.gives,
+                                                    compiled->modules, &compiled->contractSlots, a.snippy);
             const double compiledAt = since(began);
             std::ostringstream image;
             writeProgram(session.program, image);
@@ -1115,8 +1130,9 @@ void compileShared(VM& vm, const std::shared_ptr<ScriptHost>& host, const std::s
             session->importsLimited = host->safe;
             session->importRoots.clear();
             if (!a.importRoot.empty()) session->importRoots.push_back(a.importRoot);
-            session->compileScript(a.source, a.name, a.directory, compiled->names, a.contractSource, a.contractName, a.api, a.gives, compiled->modules,
-                                   &compiled->contractSlots);
+            compiled->snippy = a.snippy;
+            compiled->entry = session->compileScript(a.source, a.name, a.directory, compiled->names, a.contractSource, a.contractName, a.api, a.gives,
+                                                     compiled->modules, &compiled->contractSlots, a.snippy);
             vm.load(session->program);
             if (std::getenv("WW_TIMES") != nullptr)
                 std::fprintf(stderr, "ww: script %s compiled in its ScriptVM in %.1f ms\n", a.name.c_str(),
@@ -1232,10 +1248,11 @@ void registerScriptsHere(VM& vm) {
     // where it is null, as a program of its own, safe as `safe` says), or a list of what is wrong
     // with it. A safe one imports only from under `importRoot` and the libraries ww carries. This
     // thread lets the program's other threads go on meanwhile.
-    def("compile", 10, 10, [](VM& vm, int, Value* args) -> Value {
+    def("compile", 11, 11, [](VM& vm, int, Value* args) -> Value {
         CompileArgs a{vm.toStr(args[1], "the script's source"), vm.toStr(args[2], "the script's name"), vm.toStr(args[3], "the script's folder"),
                       vm.toStr(args[4], "the contract's name"), vm.toStr(args[5], "the contract"), vm.toStr(args[6], "the api's interface"),
-                      vm.toStr(args[7], "the interface it gives"), args[8].truthy(), args[9].isNull() ? std::string() : vm.toStr(args[9], "the folder of its imports")};
+                      vm.toStr(args[7], "the interface it gives"), args[8].truthy(), args[10].truthy(),
+                      args[9].isNull() ? std::string() : vm.toStr(args[9], "the folder of its imports")};
         std::shared_ptr<CompiledScript> made;
         std::vector<Problem> problems;
         std::string broke;
@@ -1279,7 +1296,8 @@ void registerScriptsHere(VM& vm) {
         const auto& compiled = *compiledOf(vm, args[0]);
         std::vector<std::string> names;
         for (const auto& [name, slot] : compiled.names)
-            if (name.rfind("__", 0) != 0 && name != "api") names.push_back(name);
+            if (compiled.snippy ? name.rfind("__py_", 0) == 0 : name.rfind("__", 0) != 0 && name != "api")
+                names.push_back(compiled.snippy ? name.substr(5) : name);
         std::sort(names.begin(), names.end());
         ObjList* list = newList(vm);
         TempRoot keep(vm, Value::object(list));
@@ -1352,6 +1370,13 @@ void registerScriptsHere(VM& vm) {
         asked->member = vm.toStr(args[1], "the function's name");
         asked->arguments = write(vm, run, kProgram, args[2]);
         return request(vm, kProgram, asked);
+    });
+
+    // value(running): what the script's top level's last expression gave, copied over (null where
+    // it ended with none).
+    def("value", 1, 1, [](VM& vm, int, Value* args) -> Value {
+        std::shared_ptr<ScriptRun> run = runOf(vm, args[0]);
+        return run->value == nullptr ? Value::null() : read(vm, run, kProgram, *run->value);
     });
 
     // gives(running): [true, the script's object of the interface it gives] or [false, why not].
@@ -1428,12 +1453,16 @@ void registerScriptsHere(VM& vm) {
         return Value::boolean(!host->ended);
     });
 
-    // __compileHere(source, name, directory), Program.compile's: source compiled into this
-    // program, in this VM, as one more file in `directory`, and run; what its last expression gives.
-    vm.defineGlobal("__compileHere", Value::object(vm.alloc<ObjNative>("__compileHere", 3, 3, [](VM& vm, int, Value* args) -> Value {
+    // Compiler.compile's (the Snippy plan, part 5.4): code compiled into this program, in this VM,
+    // as one more file in `directory`. __compileHere(source, name, directory, snippy): the module,
+    // with the names it declares at its top level and their global slots ([module, names, slots]);
+    // __runHere(module): it run, what its last expression gives; __callHere(slot, arguments): the
+    // function in that global called.
+    vm.defineGlobal("__compileHere", Value::object(vm.alloc<ObjNative>("__compileHere", 4, 4, [](VM& vm, int, Value* args) -> Value {
         const std::string source = vm.toStr(args[0], "the source");
         const std::string name = vm.toStr(args[1], "its name");
         std::string directory = vm.toStr(args[2], "its folder");
+        const bool snippy = args[3].truthy();
         auto* session = static_cast<CompilerSession*>(vm.liveSession);
         if (session == nullptr) session = compileProgramAgain(vm);
         // By default the folder of the program's own file: the names of that folder's files (the
@@ -1441,13 +1470,41 @@ void registerScriptsHere(VM& vm) {
         if (directory.empty()) directory = std::filesystem::path(session->mainFile()).parent_path().string();
         if (directory.empty()) directory = ".";
         int module = -1;
+        std::unordered_map<std::string, int> declared;
         try {
-            module = session->compileSource(source, name, directory, true);
+            module = session->compileSource(source, name, directory, true, snippy, &declared);
         } catch (const CompileError& e) {
             throw vm.runtimeError(Thrown::IllegalArgumentException, e.format());
         }
         vm.load(session->program);
-        return vm.runModule(module);
+        std::vector<std::pair<std::string, int>> sorted(declared.begin(), declared.end());
+        std::sort(sorted.begin(), sorted.end());
+        ObjList* names = newList(vm);
+        TempRoot keepNames(vm, Value::object(names));
+        ObjList* slots = newList(vm);
+        TempRoot keepSlots(vm, Value::object(slots));
+        for (const auto& [n, slot] : sorted) {
+            vm.listAdd(names, vm.str(n));
+            vm.listAdd(slots, Value::integer(slot));
+        }
+        ObjList* made = newList(vm);
+        TempRoot keepMade(vm, Value::object(made));
+        vm.listAdd(made, Value::integer(module));
+        vm.listAdd(made, Value::object(names));
+        vm.listAdd(made, Value::object(slots));
+        return Value::object(made);
+    })));
+    vm.defineGlobal("__runHere", Value::object(vm.alloc<ObjNative>("__runHere", 1, 1, [](VM& vm, int, Value* args) -> Value {
+        return vm.runModule(static_cast<int>(vm.toInt(args[0], "the module")));
+    })));
+    vm.defineGlobal("__callHere", Value::object(vm.alloc<ObjNative>("__callHere", 2, 2, [](VM& vm, int, Value* args) -> Value {
+        const Value function = vm.globalAt(static_cast<int>(vm.toInt(args[0], "the function's slot")));
+        TempRoot keepFunction(vm, function);
+        std::vector<Value> given;
+        if (args[1].isObjType(ObjType::List))
+            for (size_t i = 0; i < asList(args[1])->size(); i++) given.push_back(vm.listGet(asList(args[1]), i));
+        TempVector keepGiven(vm, given);
+        return vm.call(function, static_cast<int>(given.size()), given.data());
     })));
 
     vm.defineGlobal("__script", Value::object(script));

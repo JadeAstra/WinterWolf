@@ -1,0 +1,96 @@
+import Snippy.Text.*
+// Snippy run as a script, in a ScriptVM, or compiled into a program (the Snippy plan, part 5.4):
+// its top level run as __main__ without ending the process, what goes wrong a ScriptException
+// with Python's traceback as its text, and its functions called by name from WinterWolf. Values
+// cross as WinterWolf's: a tuple becomes a list, a dict a map, a set a set, each item so too;
+// None is null, and numbers, text and bools are the same on both sides.
+
+// A script's module run (pyRunScript at the end of what a script is made into): its top level,
+// then what its last expression gave, as WinterWolf's. A SystemExit ends the script, as exit()
+// does a WinterWolf script's.
+fun pyRunScript(m : PyModule) : any? {
+  pyInitRuntime()
+  pyModules.set("__main__", m)
+  pyMainFile = m.file
+  try {
+    pyImportFile(m)
+  } catch (t : Throwable) {
+    throw __pyScriptFailure(t)
+  } finally {
+    pyFlushOutput()
+  }
+  return pyToWinterWolf(m.lastValue)
+}
+
+// The script's function or class named `name` called with `args` (WinterWolf's values, made
+// Python's), and what it gives, made WinterWolf's.
+fun pyScriptCall(m : PyModule, name : string, args : List<any?>) : any? {
+  val f = m.get(name)
+  if (f === pyUnbound) { throw ScriptException("NameError: name '$name' is not defined") }
+  try {
+    val given : open List<any?> = []
+    for a in args { given.add(pyFromWinterWolf(a)) }
+    return pyToWinterWolf(pyCallV(f, given, null))
+  } catch (t : Throwable) {
+    throw __pyScriptFailure(t)
+  } finally {
+    pyFlushOutput()
+  }
+}
+
+// What a Python exception that leaves a script comes to: a ScriptException with its traceback,
+// or for SystemExit the end of the script (exit, as a WinterWolf script's).
+internal fun __pyScriptFailure(t : Throwable) : ScriptException {
+  if (t is ScriptException) { return t as ScriptException }
+  val e = pyCaught(t)
+  if (e.cls.isSubtype(pySystemExitType)) {
+    val code = e.args.items.isEmpty() ? null : e.args.items[0]
+    pyFlushOutput()
+    if (code != null and !(code is int)) { printError(pyStr(code)) }
+    exit(code == null ? 0 : code is int ? code as int : 1)
+  }
+  return ScriptException(pyFormatException(e, []).join("\n"))
+}
+
+// A Python value as WinterWolf's: tuples and lists lists, dicts maps, sets sets, each item so;
+// None null; the rest as it is.
+fun pyToWinterWolf(x : any?) : any? {
+  if (x == null or x is int or x is float or x is string or x is bool) { return x }
+  if (x is PyTuple) { return (x as PyTuple).items.map { pyToWinterWolf(it) } }
+  if (x is PyDict) {
+    val out : open Map<any?, any?> = {:}
+    for pair in pyIterable(pyCallM0(x, "items")) {
+      val kv = (pair as PyTuple).items
+      out[pyToWinterWolf(kv[0])] = pyToWinterWolf(kv[1])
+    }
+    return out
+  }
+  if (x is PySet) {
+    val out : open Set<any?> = Set<any?>()
+    for item in (x as PySet).items() { out.add(pyToWinterWolf(item)) }
+    return out
+  }
+  if (x is List) { return (x as List<any?>).map { pyToWinterWolf(it) } }
+  return x
+}
+
+// A WinterWolf value as Python's: lists Python lists, maps dicts, sets sets, each item so.
+fun pyFromWinterWolf(x : any?) : any? {
+  if (x == null or x is int or x is float or x is string or x is bool) { return x }
+  if (x is List) {
+    val out : open List<any?> = []
+    for item in x as List<any?> { out.add(pyFromWinterWolf(item)) }
+    return pyNewList(out)
+  }
+  if (x is Map) {
+    val d = pyNewDict()
+    for (k, v) in x as Map<any?, any?> { d.set(pyFromWinterWolf(k), pyFromWinterWolf(v)) }
+    return d
+  }
+  if (x is Set) {
+    val s = pyNewSet()
+    for item in x as Set<any?> { s.add(pyFromWinterWolf(item)) }
+    return s
+  }
+  return x
+}

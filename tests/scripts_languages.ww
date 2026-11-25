@@ -1,0 +1,71 @@
+// One way in for code (the Snippy plan, part 5.4, step 1): Script.compile, ScriptVM.compile and
+// Compiler.compile take the same kinds of code, WinterWolf and Snippy, and the same options; they
+// differ in the VM that runs it. Each gives a Script: its names, what its top level's last
+// expression gives (RunningScript.value), its functions called by name.
+val wwSource = "fun double(n : int) : int => n * 2\nfun greet(name : string) : string => \"hi \" + name\ndouble(20) + 2"
+val pySource = "def double(n):\n    return n * 2\n\ndef greet(name):\n    return 'hi ' + name\n\nclass Box:\n    pass\n\ndouble(20) + 2\n"
+
+val shared = ScriptVM()
+fun make(where : string, source : string, name : string, language : Language? = null) : Script throws ScriptError {
+  if (where == "Script") { return Script.compile(source, name = name, language = language) }
+  if (where == "ScriptVM") { return shared.compile(source, name = name, language = language) }
+  return Compiler.compile(source, name = name, language = language)
+}
+for where in ["Script", "ScriptVM", "Compiler"] {
+  for (source, name) in [Pair(wwSource, "lang_" + where + ".ww"), Pair(pySource, "lang_" + where + ".py")] {
+    val script = make(where, source, name)
+    val running = script.start()
+    print(where, name.endsWith(".py") ? "snippy" : "winterwolf", script.names, running.value, running.call("double", [21]), running.call("greet", ["you"]))
+  }
+  // The language given, whatever the name.
+  print(where, make(where, "'x' * 3", "plain.txt", Language.snippy).start().value)
+}
+// expect: Script winterwolf ["double", "greet"] 42 42 hi you
+// expect: Script snippy ["Box", "double", "greet"] 42 42 hi you
+// expect: Script xxx
+// expect: ScriptVM winterwolf ["double", "greet"] 42 42 hi you
+// expect: ScriptVM snippy ["Box", "double", "greet"] 42 42 hi you
+// expect: ScriptVM xxx
+// expect: Compiler winterwolf ["double", "greet"] 42 42 hi you
+// expect: Compiler snippy ["Box", "double", "greet"] 42 42 hi you
+// expect: Compiler xxx
+
+// Compiler.run: compiled, started and its value, at once; Python's values as WinterWolf's.
+print(Compiler.run("[1, 2, 3].map { it * it }"), Compiler.run("[x * x for x in range(4)]", name = "squares.py"))   // expect: [1, 4, 9] [0, 1, 4, 9]
+print(Compiler.run("{'a': (1, 2), 'b': {3}, 'c': None}", language = Language.snippy))   // expect: {"a": [1, 2], "b": {3}, "c": null}
+print(Script.compile("def total(m):\n    return sum(m.values()) + len(m)\n", name = "maps.py").start().call("total", [{"a": 1, "b": 2}]))   // expect: 5
+
+// What goes wrong: a SyntaxError where it is, a raise with Python's traceback, in each place.
+try { Script.compile("def f(:\n  pass\n", name = "bad.py") } catch (e : ScriptError) { print(e.problems[0].line, e.problems[0].message) }
+// expect: 1 SyntaxError: invalid syntax
+for where in ["Script", "ScriptVM", "Compiler"] {
+  val running = make(where, "def boom(x):\n    return 1 // x\n", "boom_" + where + ".py").start()
+  try { running.call("boom", [0]) } catch (e : ScriptException) { print(e.message!!.replace("\n", " | ")) }
+}
+// expect: boom_Script.py: Traceback (most recent call last): |   File "boom_Script.py", line 2, in boom | ZeroDivisionError: division by zero
+// expect: boom_ScriptVM.py: Traceback (most recent call last): |   File "boom_ScriptVM.py", line 2, in boom | ZeroDivisionError: division by zero
+// expect: boom_Compiler.py: Traceback (most recent call last): |   File "boom_Compiler.py", line 2, in boom | ZeroDivisionError: division by zero
+try { Script.compile("raise ValueError('at the top')\n", name = "top.py").start() } catch (e : ScriptException) { print(e.message!!.split("\n").last()) }
+// expect: ValueError: at the top
+try { Script.compile("print(1)\n", name = "few.py").start().call("missing") } catch (e : ScriptException) { print(e.message) }
+// expect: few.py: the script has no function named 'missing'
+
+// A Snippy script's output, to the program's function; its limits; its sandbox.
+val lines : open List<string> = []
+Script.compile("print('one')\nprint('two', end='')\nprint(' three')\n", name = "talk.py").start(output = { lines.add(it) })
+print(lines)   // expect: ["one", "two three"]
+val spinning = Script.compile("def spin():\n    while True:\n        pass\n", name = "spin.py").start(limits = Limits(steps = 10_000))   // its top level, Snippy's runtime starting, takes a few thousand
+try { spinning.call("spin") } catch (e : ScriptLimitException) { print("stopped by its limit") }   // expect: stopped by its limit
+try { Script.compile("open('notes.txt')\n", name = "reach.py").start() } catch (e : ScriptException) { print(e.message!!.split("\n").last()) }
+// expect: PermissionError: [Errno 1] Operation not permitted: 'notes.txt'
+
+// What only Script and ScriptVM do: sandbox. Code compiled into the program runs trusted, with
+// no limits; each asked of it an IllegalArgumentException naming them.
+try { Compiler.compile("1", trusted = false) } catch (e : IllegalArgumentException) { print(e.message) }
+// expect: code compiled into the program runs in its own VM, trusted: compile a sandboxed one with Script.compile or a ScriptVM
+try { Compiler.compile("1").start(limits = Limits(steps = 10)) } catch (e : IllegalArgumentException) { print(e.message) }
+// expect: code.ww runs in the program's own VM, which takes no limits: give limits to Script.compile or a ScriptVM
+val once = Compiler.compile("2 + 2", name = "once.ww")
+print(once.start().value)   // expect: 4
+try { once.start() } catch (e : IllegalStateException) { print(e.message) }   // expect: once.ww has been started already: compile it again for another
+shared.stop()

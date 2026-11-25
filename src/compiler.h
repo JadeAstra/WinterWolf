@@ -21,7 +21,11 @@ class Checker;
 // A name declared at the top level of a file.
 // Snippy files (.py, .snippy), made into WinterWolf source as they are read (snippy.cpp).
 bool isSnippyPath(const std::string& path);
-std::string translateSnippy(const std::string& path, const std::string& name, const std::string& source, bool main);
+// `script`: made to run as a script's or compiled code's (the Snippy plan, part 5.4): its top level run
+// without ending the process, its last expression kept as what it gives, a function for each of
+// its top-level defs and classes (__py_name) that the program calls by name.
+std::string translateSnippy(const std::string& path, const std::string& name, const std::string& source, bool main,
+                            bool script = false);
 // The files of Snippy's translator (lib/Snippy, its Text and Translator folders): what a Snippy
 // file is made into depends on them, as on the file itself.
 std::vector<std::string> snippyTranslatorFiles();
@@ -168,9 +172,11 @@ public:
     std::string preludeImage();
 
     // Compiles source text as a new module. In shell mode a trailing expression becomes the
-    // module's result.
+    // module's result. With `snippy`, the source is Snippy's, made into WinterWolf's first, as a
+    // script's (translateSnippy). `names`, where given, gets the global slot of each name the
+    // module declares at its top level.
     int compileSource(const std::string& source, const std::string& name, const std::string& baseDirectory,
-                      bool shell = false);
+                      bool shell = false, bool snippy = false, std::unordered_map<std::string, int>* names = nullptr);
 
     // A script given to Script.compile as a program runs (scripting plan, part 1): source text
     // made the program's entry module, with names of its own as a worker's script has, its
@@ -186,7 +192,8 @@ public:
     int compileScript(const std::string& source, const std::string& name, const std::string& baseDirectory,
                       std::unordered_map<std::string, int>& names, const std::string& contractSource,
                       const std::string& contractName, const std::string& api, const std::string& gives,
-                      std::vector<int>& modules, std::unordered_map<std::string, int>* contractSlots = nullptr);
+                      std::vector<int>& modules, std::unordered_map<std::string, int>* contractSlots = nullptr,
+                      bool snippy = false);
 
     // A file named as a script's contract (Script.compile(..., api = Door#)): checked to be one
     // (it imports nothing and holds only declarations), and its proxies compiled into this program
@@ -208,6 +215,7 @@ public:
 private:
     std::unordered_map<std::string, ScriptContract> contracts_;
     int scriptsCompiled_ = 0;  // compileScript's, for keys of their own
+    bool lastValue_ = false;   // the unit compiled now gives its last expression, as the shell's does
     friend class ModuleCompiler;
 
     VM& vm_;

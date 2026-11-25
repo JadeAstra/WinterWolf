@@ -62,6 +62,15 @@
 // is a ScriptLimitException in the program, and the script goes on for the next:
 //
 //   val running = script.start(api = game, limits = Limits(time = 2.milliseconds, memory = 32 * 1024 * 1024))
+//
+// A script may be written in Snippy, a Python-like language, as well (the Snippy plan, part 5.4):
+// language = Language.snippy, or a name ending in .py or .snippy. Its defs and classes are what
+// the program calls by name, its last expression what the run gives (RunningScript.value), and
+// what it raises a ScriptException with its traceback. Script.compile, ScriptVM.compile and
+// Compiler.compile take the same kinds of code and the same options; they differ in the VM that
+// runs it.
+//   val script = Script.compile("def double(n):\n    return n * 2\n", name = "double.py")
+//   print(script.start().call("double", [21]))   // 42
 class Script {
   internal val handle : any
   // The name it was compiled under, which its errors and stack traces give.
@@ -71,12 +80,18 @@ class Script {
   // The interface it gives, where it was compiled with gives = ...
   val gives : Class?
 
-  internal fun init(handle : any, name : string, api : Class?, gives : Class?) {
+  // Compiled into the program itself (Compiler.compile): its module, names and their slots.
+  internal val here : List<any?>?
+
+  internal fun init(handle : any, name : string, api : Class?, gives : Class?, here : List<any?>? = null) {
     this.handle = handle
     this.name = name
     this.api = api
     this.gives = gives
+    this.here = here
   }
+  // Compiled into the program, it has been started (it runs once).
+  internal var started = false
 
   static {
     // `source` compiled, as a file named `name` in `folder` (by default where the program
@@ -90,19 +105,22 @@ class Script {
     // input, the program's arguments and environment), each a SecurityException, only its api;
     // and it imports only files under `folder` (none where no folder is given) and the libraries
     // ww carries. A trusted one reaches what any program does.
+    // `language` is the source's: by default Snippy's for a name ending in .py or .snippy,
+    // WinterWolf's otherwise.
     fun compile(source : string, name : string = "script.ww", folder : FilePath? = null, api : Class? = null,
-                gives : Class? = null, trusted : bool = false) : Script throws ScriptError =>
-      __scriptCompile(null, source, name, folder, api, gives, trusted)
+                gives : Class? = null, trusted : bool = false, language : Language? = null) : Script throws ScriptError =>
+      __scriptCompile(null, source, name, folder, api, gives, trusted, language)
 
     // The file read and compiled, its imports looked for from its folder, as compile does; a
     // ScriptError where it does not compile, an IOException where it cannot be read.
-    fun load(path : FilePath, api : Class? = null, gives : Class? = null, trusted : bool = false) : Script throws IOException | ScriptError =>
-      compile(path.readText(), path.name, path.absolute.parent ?: FilePath("."), api, gives, trusted)
+    fun load(path : FilePath, api : Class? = null, gives : Class? = null, trusted : bool = false,
+             language : Language? = null) : Script throws IOException | ScriptError =>
+      compile(path.readText(), path.name, path.absolute.parent ?: FilePath("."), api, gives, trusted, language)
   }
 
   // What it declares at its top level, its functions among them, sorted.
   val names : List<string>
-    get() => __script.names(handle) as List<string>
+    get() => here != null ? __hereNames(here!!) : __script.names(handle) as List<string>
 
   // Starts it: a VM of its own, on a thread of its own, runs its top level, and waits for
   // calls. `api` is what the script's `api` stands for: an object of the interface it was
@@ -110,10 +128,14 @@ class Script {
   // throws. `output` gets each line it prints (on the program's event loop); with none, a safe
   // one's go nowhere and a trusted one's to the program's own output. `limits` are what it may
   // take, its top level a call as any (one compiled in a ScriptVM has the ScriptVM's).
+  // Compiled into the program (Compiler.compile), it runs in the program's own VM, on this thread,
+  // once: trusted, with no limits, its output the program's (each refused where given, naming
+  // Script and ScriptVM, which sandbox).
   fun start(api : any? = null, output : ((string) -> unit)? = null, limits : Limits? = null) : RunningScript {
     if (this.api != null and api == null) {
       throw IllegalArgumentException("$name was compiled with api = ${this.api!!.name}#: start it with an object of ${this.api!!.name}")
     }
+    if (here != null) { return __startHere(this, output, limits) }
     val started = __script.start(handle, api, output, limits?.forScript())
     if (started is List<any?>) { throw __scriptFailed(name, started as List<any?>) }
     return RunningScript(started, this)
@@ -128,17 +150,26 @@ class RunningScript {
   internal val handle : any
   // The script it runs.
   val script : Script
+  // Run in the program's own VM (Compiler.compile): what its top level gave.
+  internal val hereValue : any?
 
-  internal fun init(handle : any, script : Script) {
+  internal fun init(handle : any, script : Script, hereValue : any? = null) {
     this.handle = handle
     this.script = script
+    this.hereValue = hereValue
   }
+
+  // What its top level's last expression gave, copied over as a call's answer is (null where it
+  // ends with none, or with a statement).
+  val value : any?
+    get() => script.here != null ? hereValue : __script.value(handle)
 
   // Calls the function the script declares under `function`, with `arguments` copied over, and
   // gives what it returns, copied back. The program waits until it answers. A ScriptException
   // where the script throws (with what it threw, and where), has no such function, or has ended;
   // a ScriptLimitException where it ran past its limits.
   fun call(function : string, arguments : List<any?> = []) : any? {
+    if (script.here != null) { return __callHereNamed(script, function, arguments) }
     val answer = __script.call(handle, function, arguments) as List<any?>
     if (!(answer[0] as bool)) { throw __scriptFailed(script.name, answer) }
     return answer[1]
@@ -147,7 +178,7 @@ class RunningScript {
   // Stops the script, whatever it is doing (at its next call or loop round), and waits until
   // it has ended. A call after that is a ScriptException.
   fun stop() {
-    __script.stop(handle)
+    if (script.here == null) { __script.stop(handle) }
   }
 
   // The object of the interface the script gives (compiled with gives = DoorScript#), made of its
@@ -161,7 +192,7 @@ class RunningScript {
 
   // True until it ends: stopped, or ended by itself (its top level called exit).
   val isRunning : bool
-    get() => __script.isRunning(handle) as bool
+    get() => script.here != null or __script.isRunning(handle) as bool
 
   // As "RunningScript(door.ww)".
   override fun toString() : string => "RunningScript(${script.name})"
@@ -193,11 +224,12 @@ class ScriptVM {
   // `source` compiled into this VM, as Script.compile compiles one of its own; it starts here,
   // once (compile it again for another run).
   fun compile(source : string, name : string = "script.ww", folder : FilePath? = null, api : Class? = null,
-              gives : Class? = null) : Script throws ScriptError => __scriptCompile(handle, source, name, folder, api, gives, false)
+              gives : Class? = null, language : Language? = null) : Script throws ScriptError =>
+    __scriptCompile(handle, source, name, folder, api, gives, false, language)
 
   // The file read and compiled into this VM, as Script.load does.
-  fun load(path : FilePath, api : Class? = null, gives : Class? = null) : Script throws IOException | ScriptError =>
-    compile(path.readText(), path.name, path.absolute.parent ?: FilePath("."), api, gives)
+  fun load(path : FilePath, api : Class? = null, gives : Class? = null, language : Language? = null) : Script throws IOException | ScriptError =>
+    compile(path.readText(), path.name, path.absolute.parent ?: FilePath("."), api, gives, language)
 
   // Stops it, and every script in it, whatever it is doing, and waits until it has ended.
   fun stop() {
@@ -283,7 +315,7 @@ fun __scriptGet(handle : any, member : string) : any? {
 // What a failed answer ([false, what went wrong, whether a limit failed it]) throws: a
 // ScriptLimitException or a ScriptException, its text after `name` where there is one.
 fun __scriptFailed(name : string?, answer : List<any?>) : ScriptException {
-  val text = name == null ? __scriptFailure(answer[1] as string) : "$name: ${answer[1] as string}"
+  val text = name == null ? __scriptFailure(answer[1] as string) : "$name: ${__scriptFailure(answer[1] as string)}"
   return answer.size > 2 and answer[2] as bool ? ScriptLimitException(text) : ScriptException(text)
 }
 
@@ -298,7 +330,7 @@ fun __scriptFailure(text : string) : string => text.startsWith("ScriptException:
 // compiler put it there), and the script compiled, in the ScriptVM `vm` or, where it is null, as
 // a program of its own.
 fun __scriptCompile(vm : any?, source : string, name : string, folder : FilePath?, api : Class?, gives : Class?,
-                    trusted : bool) : Script throws ScriptError {
+                    trusted : bool, language : Language? = null) : Script throws ScriptError {
   var contract : Pair<string, string>? = null
   for (named in [api, gives]) {
     if (named == null) { continue }
@@ -309,7 +341,7 @@ fun __scriptCompile(vm : any?, source : string, name : string, folder : FilePath
     contract = found
   }
   val made = __script.compile(vm, source, name, (folder ?: FilePath(".")).absolute.toString(), contract?.first ?: "", contract?.second ?: "",
-                              api?.name ?: "", gives?.name ?: "", !trusted, folder?.absolute?.toString())
+                              api?.name ?: "", gives?.name ?: "", !trusted, folder?.absolute?.toString(), __isSnippy(language, name))
   if (made is List) {
     val problems = (made as List<List<any>>).map {
       ScriptProblem(it[0] as string, it[1] as int, it[2] as int, it[3] as string)
@@ -344,10 +376,80 @@ fun __scriptCompile(vm : any?, source : string, name : string, folder : FilePath
 // compiled from and keeps all of its code; its first compile compiles it again from those, not
 // from the disk (once, taking about as long as compiling it did), so it works where they are not.
 object Compiler {
-  // `source` compiled into the program, as the file `name` in `folder`, and run: what its last
-  // expression gives (null where it ends with none). An IllegalArgumentException with the
-  // compiler's errors, each with its line and column, where it does not compile; an
-  // IllegalStateException in a program built without its sources (by a ww before 0.9.5050).
-  fun compile(source : string, name : string = "code.ww", folder : FilePath? = null) : any? =>
-    __compileHere(source, name, folder?.text ?: "")
+  // `source` compiled into the program, as the file `name` in `folder`: a Script, which start()
+  // runs here, on this thread, once (RunningScript.value what its last expression gave; call() its
+  // functions by name). The same options as Script.compile and ScriptVM.compile take: `language`
+  // as theirs; `trusted` and limits (at start) are what Script and ScriptVM sandbox with, and the
+  // program's own VM runs only trusted code with no limits, so trusted = false is an
+  // IllegalArgumentException. `api` and `gives` come with the Snippy plan's part 5.4, step 2. An
+  // IllegalArgumentException with the compiler's errors, each with its line and column, where it
+  // does not compile; an IllegalStateException in a program built without its sources (by a ww
+  // before 0.9.5050).
+  fun compile(source : string, name : string = "code.ww", folder : FilePath? = null, api : Class? = null,
+              gives : Class? = null, trusted : bool = true, language : Language? = null) : Script {
+    if (!trusted) { throw IllegalArgumentException("code compiled into the program runs in its own VM, trusted: compile a sandboxed one with Script.compile or a ScriptVM") }
+    if (api != null or gives != null) { throw UnsupportedOperationException("api and gives for code compiled into the program come with the Snippy plan's part 5.4, step 2") }
+    val made = __compileHere(source, name, folder?.text ?: "", __isSnippy(language, name)) as List<any?>
+    return Script(made[0] as any, name, null, null, made)
+  }
+
+  // Compiled, started and run at once: what its last expression gives (compile(...).start().value).
+  fun run(source : string, name : string = "code.ww", folder : FilePath? = null, language : Language? = null) : any? =>
+    compile(source, name, folder, language = language).start().value
+}
+
+// ---- Languages ----
+
+// The language a script's or compiled code's source is written in (the Snippy plan, part 5.4).
+enum Language {
+  // WinterWolf's own.
+  winterwolf,
+  // Snippy's, a Python-like language: made into WinterWolf's as it is compiled.
+  snippy
+}
+
+// Whether `language`, or where none is given the name's ending (.py, .snippy), is Snippy's.
+internal fun __isSnippy(language : Language?, name : string) : bool =>
+  language != null ? language == Language.snippy : name.endsWith(".py") or name.endsWith(".snippy")
+
+// What code compiled into the program declares at its top level: a Snippy one's defs and classes
+// (its __py_ functions), a WinterWolf one's names but those starting with __, sorted.
+internal fun __hereNames(made : List<any?>) : List<string> {
+  val names = made[1] as List<string>
+  val snippy = names.any { it.startsWith("__py_") }
+  return snippy ? names.filter { it.startsWith("__py_") }.map { it[5..] } : names.filter { !it.startsWith("__") }
+}
+
+// Code compiled into the program started: run here, once, trusted and with no limits.
+internal fun __startHere(script : Script, output : ((string) -> unit)?, limits : Limits?) : RunningScript {
+  if (limits != null) { throw IllegalArgumentException("${script.name} runs in the program's own VM, which takes no limits: give limits to Script.compile or a ScriptVM") }
+  if (output != null) { throw IllegalArgumentException("${script.name} runs in the program's own VM, whose output is the program's: give output to Script.compile or a ScriptVM") }
+  if (script.started) { throw IllegalStateException("${script.name} has been started already: compile it again for another") }
+  script.started = true
+  val made = script.here!!
+  try {
+    return RunningScript(made, script, __runHere(made[0] as int))
+  } catch (e : ScriptException) {
+    throw __hereFailed(script, e)
+  }
+}
+
+// A Snippy failure in code compiled into the program, named as Script's and ScriptVM's are; a
+// WinterWolf one is the code's own exception, as anything the program runs throws.
+internal fun __hereFailed(script : Script, e : ScriptException) : ScriptException =>
+  (e.message ?: "").startsWith(script.name + ": ") ? e : ScriptException("${script.name}: ${e.message ?: ""}")
+
+// A function of code compiled into the program called by its name (a Snippy one's __py_name).
+internal fun __callHereNamed(script : Script, function : string, arguments : List<any?>) : any? {
+  val made = script.here!!
+  val names = made[1] as List<string>
+  val slots = made[2] as List<int>
+  val snippy = names.contains("__py_" + function)
+  val at = names.indexOf(snippy ? "__py_" + function : function)
+  if (at < 0 or function.startsWith("__")) { throw ScriptException("${script.name}: the code has no function named '$function'") }
+  try {
+    return __callHere(slots[at], arguments)
+  } catch (e : ScriptException) {
+    throw __hereFailed(script, e)
+  }
 }
