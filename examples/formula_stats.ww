@@ -1,0 +1,92 @@
+// A game's stat table: the heroes' numbers worked out by formulas, as a designer keeps them in a
+// spreadsheet, and read by the game's own code.
+//
+//   ww examples/formula_stats.ww
+//
+// The designer tunes a number (a hero's level, the boss's armour) and every stat that reads it is
+// worked out again, and only those. The game adds a function of its own, DAMAGE, with its entry
+// in the reference for the designer's help. tests/formula_example_stats.ww runs this file.
+import Formula.*
+
+val book = Workbook()
+
+// The game's own function: what a hit does after armour, never less than 1.
+book.functions.add(FormulaFunctionInfo("damage", "Game", "DAMAGE(attack, armour)", "A hit's damage after armour, never under 1.",
+                                       example = "DAMAGE(40, 0.25) → 30")) { args ->
+  Math.max(1.0, args[0].number * (1.0 - args[1].number))
+}
+
+// The boss, on a sheet of its own, and names for its numbers.
+val boss = book.sheet("Boss")
+boss["A1"] = "Armour"
+boss["B1"] = 0.3
+boss["A2"] = "Health"
+boss["B2"] = 5000
+boss["A3"] = "Difficulty"
+boss["B3"] = 1
+book.setName("armour", "Boss.B1")
+book.setName("bossHealth", "Boss.B2 * Boss.B3")
+
+// The heroes: what the designer types, a row each. Columns E and H to J are formulas.
+val heroes = book.sheet("Heroes")
+val headings = ["Hero", "Level", "Base HP", "HP/level", "HP", "Attack", "Hits/s", "Damage", "DPS", "Seconds"]
+for (i in 0..<headings.size) { heroes.set(i, 0, headings[i]) }
+val typed = [["Knight", 5, 120, 18, 32, 1.0],
+             ["Ranger", 5, 80, 11, 21, 2.2],
+             ["Mage", 4, 60, 8, 55, 0.8]]
+for (i in 0..<typed.size) {
+  val r = i + 2   // the row as a formula names it
+  val t = typed[i]
+  heroes["A$r"] = t[0]
+  heroes["B$r"] = t[1]
+  heroes["C$r"] = t[2]
+  heroes["D$r"] = t[3]
+  heroes["E$r"] = "=C$r + D$r * (B$r - 1)"
+  heroes["F$r"] = t[4]
+  heroes["G$r"] = t[5]
+  heroes["H$r"] = "=DAMAGE(F$r, armour)"
+  heroes["I$r"] = "=ROUND(H$r * G$r, 1)"
+  heroes["J$r"] = "=ROUND(bossHealth / I$r, 1)"
+}
+// A summary under the table: who wins quickest, and whether the heroes are near each other.
+heroes["A6"] = "Quickest"
+heroes["B6"] = "=INDEX(A2:A4, MATCH(MIN(J2:J4), J2:J4, 0))"
+heroes["A7"] = "Balance"
+heroes["B7"] = "=IF(MAX(J2:J4) / MIN(J2:J4) > 1.5, \"retune\", \"fair\")"
+
+// The table as the designer sees it.
+fun show() {
+  for (row in 0..<4) {
+    val cells = (0..<headings.size).map { column -> heroes.value(column, row).toString() }
+    print(cells.map { it.padEnd(9) }.join("").trimEnd())
+  }
+  print("Quickest: ${heroes.value("B6")}, balance: ${heroes.value("B7")}")
+}
+show()
+
+// The game reads its numbers from the book: a FormulaValue's number, text or truth.
+val knightHealth = heroes.value("E2").number.toInt()
+print("The knight starts with $knightHealth HP")
+
+// The designer levels the mage up: only what reads B4 is worked out again (E4, and the
+// summary reads nothing of it), not the knight's or the ranger's rows.
+val before = book.formulasWorkedOut
+heroes["B4"] = 7
+print("Mage at level 7: ${heroes.value("E4")} HP")
+print("Formulas worked out again: ${book.formulasWorkedOut - before}")
+
+// A harder boss: every Seconds cell reads bossHealth, so the three of them and the summary follow.
+boss["B3"] = 1.5
+show()
+
+// A mistake in a formula is a value, as a spreadsheet shows it, with what went wrong.
+heroes["H3"] = "=DAMAGE(F3, armor)"
+val wrong = heroes.value("H3")
+print("${wrong}: ${(wrong as ErrorValue).detail}")
+print("The ranger's seconds: ${heroes.value("J3")}")
+heroes["H3"] = "=DAMAGE(F3, armour)"
+print("Fixed: ${heroes.value("J3")}")
+
+// The game's function in the reference, beside the library's.
+val info = book.functions.info("damage")!!
+print("${info.signature}: ${info.summary} (${info.category}; ${info.example})")

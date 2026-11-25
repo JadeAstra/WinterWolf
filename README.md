@@ -86,6 +86,10 @@ keyword and the whole standard library, is made that way:
 ww doc src/std/*.ww --template docs/language-template.html -o docs/language.html
 ```
 
+The guide to `import Formula`, [docs/formula.html](docs/formula.html), is made the same way from
+docs/formula-template.html (the command is at its top), and its function reference,
+[docs/formula-functions.html](docs/formula-functions.html), by `ww tools/formula/functions.ww`.
+
 `ww build` bundles the file and everything it imports into one `.wwc`, which runs without
 the sources. Exit codes: 0 success, 65 compile error, 66 file not found, 70 uncaught runtime
 error, or whatever the script passes to `exit()`.

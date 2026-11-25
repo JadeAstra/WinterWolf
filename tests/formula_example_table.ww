@@ -1,0 +1,86 @@
+// needs windows: it paints on the graphics card
+// The formula plan's second example (part 6): examples/formula_table_view.ww, a Jade table whose
+// Total column and totals are formulas of a Workbook, driven as a user would: cells edited by a
+// double click, typing and Enter, and what the table then shows read from what it draws.
+import Jade.*
+import "../examples/formula_table_view.ww".*
+
+// In a window that is never shown, which takes input as a real one does (Jade.windowOpener).
+Jade.windowOpener = HiddenWindowOpener()
+val list = PriceList([["Coffee beans", 12.5, 2], ["Milk", 1.2, 6], ["Mugs", 7.95, 4]], tax = 0.2)
+val component = list.component
+val window = Window(component, "Prices", 520, 260)
+window.show()
+val host = window.handle as WindowHost
+val none = Modifiers.none
+
+// What the table and the totals show, row by row, as drawn.
+fun shown() : string {
+  val texts = component.record(520, 260).filter { it is DrawOp.Text }.map { it as DrawOp.Text }
+  val lines : open Map<int, open List<string>> = {:}
+  for (t in texts.sortedWith { a, b -> a.y != b.y ? a.y.toInt() - b.y.toInt() : a.x.toInt() - b.x.toInt() }) {
+    lines.getOrPut(t.y.toInt()) { [] }.add(t.text)
+  }
+  return lines.values.map { it.join(" | ") }.join("\n")
+}
+
+// A cell edited as a user does: a double click on it, its text typed over, Enter.
+val columnX = [20, 95, 130, 185]
+fun edit(row : int, column : int, text : string) {
+  host.frame()
+  val x = columnX[column]
+  val y = 40 + 20 * row
+  host.send(RawInput.PointerDown(x, y, PointerButton.left, none))
+  host.send(RawInput.PointerUp(x, y, PointerButton.left, none))
+  host.send(RawInput.PointerDown(x, y, PointerButton.left, none, clicks = 2))
+  host.send(RawInput.PointerUp(x, y, PointerButton.left, none))
+  host.send(RawInput.Text(text))
+  host.send(RawInput.KeyDown(KeyCode.enter, none))
+  host.send(RawInput.KeyUp(KeyCode.enter, none))
+}
+
+print(shown())
+// expect: Item | Price | Quantity | Total
+// expect: Coffee beans | 12.50 | 2 | 25.00
+// expect: Milk | 1.20 | 6 | 7.20
+// expect: Mugs | 7.95 | 4 | 31.80
+// expect: Subtotal 64.00    With tax 76.80
+
+// More milk: its Total and the totals follow; nothing else is worked out again.
+val before = list.book.formulasWorkedOut
+edit(1, 2, "10")
+print(shown())
+// expect: Item | Price | Quantity | Total
+// expect: Coffee beans | 12.50 | 2 | 25.00
+// expect: Milk | 1.20 | 10 | 12.00
+// expect: Mugs | 7.95 | 4 | 31.80
+// expect: Subtotal 68.80    With tax 82.56
+print("worked out again:", list.book.formulasWorkedOut - before, list.sheet.source("D2"))
+// expect: worked out again: 1 =B2 * C2
+
+// A computed cell is the book's: an edit there is put back.
+edit(0, 3, "99")
+print(shown().split("\n")[1])
+// expect: Coffee beans | 12.50 | 2 | 25.00
+
+// A price that is no number: its Total shows the error, and so do the totals, as a spreadsheet's.
+edit(2, 1, "cheap")
+print(shown().split("\n").drop(3).join("\n"))
+// expect: Mugs | cheap | 4 | #VALUE!
+// expect: Subtotal #VALUE!    With tax #VALUE!
+edit(2, 1, "8")
+print(shown().split("\n").drop(3).join("\n"))
+// expect: Mugs | 8.00 | 4 | 32.00
+// expect: Subtotal 69.00    With tax 82.80
+
+// An item added at the end: its Total is a formula as the others', and SUM(D:D) reaches it.
+list.add("Sugar", 2.25, 2)
+print(shown().split("\n").drop(4).join("\n"))
+// expect: Sugar | 2.25 | 2 | 4.50
+// expect: Subtotal 73.50    With tax 88.20
+
+// A different tax: the name changes, and every formula reading it follows.
+list.book.setName("tax", "0.1")
+list.edit(0, 3, "")
+print(shown().split("\n").last())
+// expect: Subtotal 73.50    With tax 80.85
