@@ -219,6 +219,15 @@ public:
     };
     const ScriptContract& useContract(const std::string& file, const std::string& fromFile, const Node& at);
 
+    // The host's hooks for a script's or compiled code (the Snippy plan, part 5.4, step 4), set
+    // before compileScript or compileHere: `providedSources` the files it may import by name in
+    // place of the disk (name with its ending -> text, as if in its own folder); `hostModules`
+    // the names `import name` gives the host's object of (__hostModule); `statementHook` a call
+    // of __statementHere(file, line) before each statement of the code's own unit.
+    std::unordered_map<std::string, std::string> providedSources;
+    std::unordered_set<std::string> hostModules;
+    bool statementHook = false;
+
     // For a safe script (the scripting plan, part 3): what it imports only from under these
     // folders (its own, where it was given one) and the libraries ww carries.
     bool importsLimited = false;
@@ -229,6 +238,7 @@ private:
     std::unordered_map<std::string, ScriptContract> contracts_;
     int scriptsCompiled_ = 0;  // compileScript's, for keys of their own
     bool lastValue_ = false;   // the unit compiled now gives its last expression, as the shell's does
+    bool hookingUnit_ = false; // the unit compiled now calls __statementHere before each statement
     friend class ModuleCompiler;
 
     VM& vm_;

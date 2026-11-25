@@ -551,7 +551,32 @@ bool carriedFolder(const std::string& path) {
 }
 }  // namespace
 
+// The files a script's host gave it (CompilerSession::providedSources, the Snippy plan's part 5.4,
+// step 4): set while it compiles, on the thread compiling it; found by name in its folder.
+namespace {
+thread_local const std::unordered_map<std::string, std::string>* provided = nullptr;
+thread_local std::string providedFolder;
+// A folder as one form of it: normal, with no separator at its end ("/a/b/." and "/a/b" alike).
+fs::path folderForm(fs::path p) {
+    p = p.lexically_normal();
+    if (!p.empty() && !p.has_filename() && p.has_parent_path() && p != p.root_path()) p = p.parent_path();
+    return p;
+}
+const std::string* providedFile(const fs::path& path) {
+    if (provided == nullptr || provided->empty()) return nullptr;
+    if (folderForm(path.parent_path()) != folderForm(fs::path(providedFolder))) return nullptr;
+    auto found = provided->find(path.filename().string());
+    return found == provided->end() ? nullptr : &found->second;
+}
+}  // namespace
+
+std::string providedNames();  // for Snippy's translator: the names of the files the host gave
+
 bool readFile(const std::string& path, std::string& out) {
+    if (const std::string* given = providedFile(fs::path(path))) {
+        out = *given;
+        return true;
+    }
     if (const std::string* text = carriedFile(path)) {
         out = *text;
     } else if (!readWholeFile(fs::path(path), out)) {
@@ -939,6 +964,7 @@ public:
             if ((shell || session_.lastValue_) && i + 1 == statements.size() && stmt.kind == StmtKind::Expr &&
                 static_cast<const ExprStmt&>(stmt).expr->kind != ExprKind::IncDec &&
                 static_cast<const ExprStmt&>(stmt).expr->kind != ExprKind::Assign) {
+                statementHook(stmt);
                 compileExpr(*static_cast<const ExprStmt&>(stmt).expr);
                 emit(Op::Return);
             } else {
@@ -1298,6 +1324,9 @@ private:
         if (session_.checker == nullptr || inlineDepth_ >= 48 || notInlined_ == &e) return false;
         Checker::InlineCall info;
         if (!session_.checker->inlineCall(e, info)) return false;
+        // Code with the host's statement hook runs statement by statement, as written: no body is
+        // put in place by itself (one written inline still is).
+        if (session_.hookingUnit_ && info.automatic) return false;
         const MemberExpr* member = e.callee->kind == ExprKind::Member ? static_cast<const MemberExpr*>(e.callee.get()) : nullptr;
         if (member != nullptr && importedMember(*member->object, member->name, *member) != nullptr) member = nullptr;
         // A static member has no object: `Class.f()` names its class, which there is nothing to work out of (G34).
@@ -4022,8 +4051,26 @@ private:
     // it ends: by then every call given one has returned.
     void compileStmt(const Stmt& stmt) {
         const int temps = fs_->placeTemps;
+        statementHook(stmt);
         compileStmtItself(stmt);
         fs_->placeTemps = temps;
+    }
+
+    // The host's hook before a statement (part 5.4, step 4): __statementHere(file, line), the
+    // function of the code's own hooks unit.
+    void statementHook(const Stmt& stmt) {
+        if (!session_.hookingUnit_ || stmt.kind == StmtKind::Function || stmt.kind == StmtKind::Class || stmt.kind == StmtKind::Import ||
+            stmt.kind == StmtKind::Block || stmt.kind == StmtKind::TypeAlias || stmt.kind == StmtKind::Extend)
+            return;
+        line_ = stmt.line;
+        auto own = ns_->names.find("__statementHere");
+        if (own == ns_->names.end() || own->second.slot < 0) throw error(stmt, "the statement hook's function is missing");
+        emit(Op::GetGlobal, own->second.slot);
+        emit(Op::Const, stringConstant(file_));
+        emit(Op::Const, intConstant(stmt.line));
+        emit(Op::Call);
+        emitByte(2);
+        emit(Op::Pop);
     }
 
     void compileStmtItself(const Stmt& stmt) {
@@ -8476,6 +8523,10 @@ static const Listing* listingFor(const fs::path& path) {
 }
 
 static fs::path canonicalPath(const fs::path& path, std::error_code& ec) {
+    if (providedFile(path) != nullptr) {
+        ec.clear();
+        return path.lexically_normal();  // a file the host gave: its name in the script's folder
+    }
     if (carried != nullptr && path.is_absolute() && (carriedFile(path.string()) != nullptr || carriedFolder(path.string()))) {
         ec.clear();
         return path.lexically_normal();  // a key already
@@ -8504,6 +8555,7 @@ static fs::path canonicalPath(const fs::path& path, std::error_code& ec) {
 }
 
 static int pathKind(const fs::path& path) {
+    if (providedFile(path) != nullptr) return 1;
     if (carried != nullptr && path.is_absolute()) {
         if (carriedFile(path.string()) != nullptr) return 1;
         if (carriedFolder(path.string())) return 2;
@@ -9492,7 +9544,7 @@ std::vector<StmtPtr>* CompilerSession::parseFile(const std::string& key, const s
     // Snippy is made into WinterWolf first; its units are kept by what it was made into, so
     // that a new translator never puts back units of an old one's.
     if (isSnippyPath(path)) {
-        source = translateSnippy(path, name, source, key == mainKey_);
+        source = translateSnippy(path, name, source, key == mainKey_, false, providedNames());
         // What it was made into depends on the translator too: its files count as read, so that a
         // program kept in the cache is made again when the translator has changed.
         if (!snippyTranslatorRead_) {
@@ -9518,7 +9570,7 @@ std::vector<StmtPtr>* CompilerSession::parseFile(const std::string& key, const s
 // itself: a script called Shapes.ww that says `import Shapes` means the library, so the
 // importing file is passed over.
 bool CompilerSession::importAllowed(const std::string& found) const {
-    if (!importsLimited) return true;
+    if (!importsLimited || providedFile(fs::path(found)) != nullptr) return true;
     std::error_code ec;
     const fs::path file = canonicalPath(fs::path(found), ec);
     auto under = [&](const std::string& root) {
@@ -9999,6 +10051,68 @@ const CompilerSession::ScriptContract& CompilerSession::useContract(const std::s
     return contract;
 }
 
+// The files a script's host gave it, readable while it compiles on this thread (providedFile).
+struct UsingProvided {
+    const std::unordered_map<std::string, std::string>* before;
+    std::string folderBefore;
+    UsingProvided(const std::unordered_map<std::string, std::string>& sources, const std::string& folder)
+        : before(provided), folderBefore(providedFolder) {
+        provided = &sources;
+        providedFolder = folder;
+        forgetPaths();
+    }
+    ~UsingProvided() {
+        provided = before;
+        providedFolder = folderBefore;
+        forgetPaths();
+    }
+};
+
+// The first unit of a script's or compiled code's own names where the host gave it modules or a
+// statement hook (part 5.4, step 4): each its own, read as it starts, so that scripts sharing a
+// ScriptVM keep theirs. `given` is the std function that reads them (scripts' or compiled code's).
+std::string hooksUnit(const std::string& modulesGiven, const std::string& hookGiven) {
+    return "internal val __hostModulesOf : Map<string, any?> = " + modulesGiven + "()\n"
+           "internal val __statementHookOf : ((string, int) -> bool)? = " + hookGiven + "()\n"
+           "internal fun __statementHere(file : string, line : int) {\n"
+           "  val hook = __statementHookOf\n"
+           "  if (hook != null and !hook!!(file, line)) { throw ScriptStoppedException(\"stopped at $file:$line\") }\n"
+           "}\n";
+}
+
+// The translator's words for a Snippy script's host modules and hook ("m:name", "h:on").
+std::string snippyHooks(const std::unordered_set<std::string>& modules, bool hook) {
+    std::string out;
+    for (const std::string& m : modules) out += (out.empty() ? "" : ";") + std::string("m:") + m;
+    if (hook) out += std::string(out.empty() ? "" : ";") + "h:on";
+    return out;
+}
+
+// For Snippy's translator: the names of the files the host gave, "s:name" each.
+std::string providedNames() {
+    std::string out;
+    if (provided == nullptr) return out;
+    for (const auto& [file, text] : *provided) out += (out.empty() ? "" : ";") + std::string("s:") + file;
+    return out;
+}
+
+// `import name` of a host's module (CompilerSession::hostModules), in a script's own unit: the
+// object itself under that name (or its alias), `any`, read where the code starts.
+void rewriteHostImports(std::vector<StmtPtr>& statements, const std::unordered_set<std::string>& hostModules, const std::string& unitName) {
+    if (hostModules.empty()) return;
+    for (StmtPtr& st : statements) {
+        if (st->kind != StmtKind::Import) continue;
+        const auto& imp = static_cast<const ImportStmt&>(*st);
+        if (hostModules.count(imp.path) == 0) continue;
+        if (imp.all) throw CompileError(unitName, imp.line, imp.col, "the host's module " + imp.path + " is imported by its name: import " + imp.path);
+        const std::string as = imp.alias.empty() ? imp.path : imp.alias;
+        std::vector<StmtPtr> made = parseSource("private val " + as + " : any = __hostModulesOf[\"" + imp.path + "\"] as any", unitName);
+        made[0]->line = imp.line;
+        made[0]->col = imp.col;
+        st = std::move(made[0]);
+    }
+}
+
 int CompilerSession::compileScript(const std::string& source, const std::string& name, const std::string& baseDirectory,
                                    std::unordered_map<std::string, int>& names) {
     std::vector<int> modules;
@@ -10011,6 +10125,7 @@ int CompilerSession::compileScript(const std::string& source, const std::string&
                                    std::vector<int>& modules, std::unordered_map<std::string, int>* contractSlots,
                                    bool snippy) {
     forgetPaths();
+    UsingProvided providing(providedSources, baseDirectory);
     // What the script imports (a library, a folder of its own) is put back from the units ww keeps
     // compiled where nothing it was made from has changed, and kept so where compiled here: a
     // library is compiled once, for every script and every program that imports it (D145).
@@ -10031,6 +10146,7 @@ int CompilerSession::compileScript(const std::string& source, const std::string&
         noteModule(index, unitKey);
         sources_.push_back(std::make_unique<std::vector<StmtPtr>>(parseSource(text, unitName)));
         std::vector<StmtPtr>& statements = *sources_.back();
+        if (unitKey == key && !snippy) rewriteHostImports(statements, hostModules, unitName);
         gather(unitKey, unitName, baseDirectory, statements, ns.get(), false);
         if (unitKey == key) planReuse();
         check();
@@ -10052,23 +10168,31 @@ int CompilerSession::compileScript(const std::string& source, const std::string&
             if (!api.empty()) given += "internal val api : " + api + " = __scriptApi() as " + api + "\n";
             unit(given, contractName + " (proxies)", "<script proxies>" + contractName + suffix);
         }
+        if (!hostModules.empty() || statementHook)
+            unit(hooksUnit("__scriptModulesGiven", "__scriptHookGiven"), name + " (the host's)", "<script hooks>" + name + suffix);
         // What the contract and its proxies declared is not the script's own.
         for (const auto& [n, global] : ns->names) contractNames.insert(n);
         // Snippy's source made into WinterWolf's first, seeing its api and its contract's classes
         // as globals; the script's own unit gives its last expression (RunningScript.value).
-        std::string exposed;
-        if (snippy)
+        std::string exposed = providedNames();
+        if (snippy) {
             for (const std::string& n : contractNames)
                 if (n.rfind("__", 0) != 0) exposed += (exposed.empty() ? "" : ";") + std::string(n == "api" ? "v:" : "c:") + n;
+            const std::string hooks = snippyHooks(hostModules, statementHook);
+            if (!hooks.empty()) exposed += (exposed.empty() ? "" : ";") + hooks;
+        }
         const std::string text = snippy ? translateSnippy(name, name, source, false, true, exposed) : source;
         lastValue_ = true;
+        hookingUnit_ = statementHook && !snippy;
         try {
             entry = unit(text, name, key);
         } catch (...) {
             lastValue_ = false;
+            hookingUnit_ = false;
             throw;
         }
         lastValue_ = false;
+        hookingUnit_ = false;
         if (contract != nullptr && !gives.empty()) {
             // Each member it gives, written in the script: a name missing is told as such, before the
             // object that calls them is checked against the interface.
@@ -10104,6 +10228,7 @@ int CompilerSession::compileHere(const std::string& source, const std::string& n
                                  const std::string& api, const std::string& gives, std::vector<int>& modules, bool snippy) {
     UsingCarried using_(carried_);
     forgetPaths();
+    UsingProvided providing(providedSources, baseDirectory);
     // Names of its own, however many compiles of the name the program makes.
     const std::string suffix = "#" + std::to_string(++scriptsCompiled_);
     const std::string key = "<here>" + name + suffix;
@@ -10133,6 +10258,7 @@ int CompilerSession::compileHere(const std::string& source, const std::string& n
             std::vector<StmtPtr> imported = parseSource(importContract, unitName);
             for (size_t i = 0; i < imported.size(); i++) statements.insert(statements.begin() + static_cast<long>(i), std::move(imported[i]));
         }
+        if (unitKey == key && !snippy) rewriteHostImports(statements, hostModules, unitName);
         gather(unitKey, unitName, baseDirectory, statements, ns.get(), false);
         check();
         program.modules[static_cast<size_t>(index)] = compileStatements(statements, unitName, baseDirectory, unitKey, false, ns.get());
@@ -10145,23 +10271,32 @@ int CompilerSession::compileHere(const std::string& source, const std::string& n
     try {
         if (contract != nullptr && !api.empty())
             unit(importContract + "internal val api : " + api + " = __hereApi() as " + api + "\n", name + " (api)", "<here api>" + name + suffix, false);
+        if (!hostModules.empty() || statementHook)
+            unit(hooksUnit("__hereModulesGiven", "__hereHookGiven"), name + " (the host's)", "<here hooks>" + name + suffix, false);
         // A Snippy one sees its api and the contract's classes as globals.
-        std::string exposed;
+        std::string exposed = providedNames();
         if (snippy && contract != nullptr) {
-            if (!api.empty()) exposed = "v:api";
+            if (!api.empty()) exposed += std::string(exposed.empty() ? "" : ";") + "v:api";
             if (const std::vector<StmtPtr>* declared = statementsOf(contract->file))
                 for (const StmtPtr& st : *declared)
                     if (st->kind == StmtKind::Class) exposed += (exposed.empty() ? "" : ";") + std::string("c:") + static_cast<const ClassStmt&>(*st).name;
         }
+        if (snippy) {
+            const std::string hooks = snippyHooks(hostModules, statementHook);
+            if (!hooks.empty()) exposed += (exposed.empty() ? "" : ";") + hooks;
+        }
         const std::string text = snippy ? translateSnippy(name, name, source, false, true, exposed) : source;
         lastValue_ = true;
+        hookingUnit_ = statementHook && !snippy;
         try {
             entry = unit(text, name, key, true);
         } catch (...) {
             lastValue_ = false;
+            hookingUnit_ = false;
             throw;
         }
         lastValue_ = false;
+        hookingUnit_ = false;
         if (contract != nullptr && !gives.empty()) {
             const std::vector<StmtPtr>* declared = statementsOf(contract->file);
             if (declared == nullptr) throw CompileError(name, 1, 1, "the contract " + contractName + " cannot be read again");

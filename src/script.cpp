@@ -131,6 +131,8 @@ struct ScriptRun {
     bool limited = false;  // its top level failed by a limit
     std::shared_ptr<Message> api;  // the program's object for the script's `api`
     std::shared_ptr<Message> value;  // what its top level's last expression gave (RunningScript.value)
+    std::shared_ptr<Message> modules;  // the host's modules, by name (part 5.4, step 4)
+    std::shared_ptr<Message> hook;     // the host's statement hook
 };
 
 // A handle: what one side's object or function stands for on the other side.
@@ -1115,8 +1117,26 @@ struct CompileArgs {
     std::string source, name, directory, contractName, contractSource, api, gives;
     bool safe = true;
     bool snippy = false;     // the source is Snippy's (Script.compile(..., language = Language.snippy))
+    // The host's hooks (part 5.4, step 4): files it may import by name, its modules' names, and
+    // whether a statement hook is called.
+    std::unordered_map<std::string, std::string> sources;
+    std::unordered_set<std::string> modules;
+    bool hook = false;
     std::string importRoot;  // a safe one's imports only from under it (and the libraries ww carries)
 };
+
+// The host's files and modules' names given to a compile (part 5.4, step 4): a map of names
+// to source text, and a list of names, read into the compiler's own.
+void hostOptions(VM& vm, Value sources, Value modules, std::unordered_map<std::string, std::string>& files,
+                 std::unordered_set<std::string>& names) {
+    if (sources.isObjType(ObjType::List)) {
+        ObjList* pairs = asList(sources);
+        for (size_t i = 0; i + 1 < pairs->size(); i += 2)
+            files[vm.toStr(vm.listGet(pairs, i), "a source's name")] = vm.toStr(vm.listGet(pairs, i + 1), "a source");
+    }
+    if (modules.isObjType(ObjType::List))
+        for (size_t i = 0; i < asList(modules)->size(); i++) names.insert(vm.toStr(vm.listGet(asList(modules), i), "a module's name"));
+}
 
 // Compiles a script into a program of its own, on a thread of its own with a VM of its own (a
 // VM keeps things for its thread): its image, or what is wrong with it.
@@ -1140,6 +1160,9 @@ void compileAlone(const CompileArgs& a, std::shared_ptr<CompiledScript>& made, s
             compiled->safe = a.safe;
             session.importsLimited = a.safe;
             if (!a.importRoot.empty()) session.importRoots = {a.importRoot};
+            session.providedSources = a.sources;
+            session.hostModules = a.modules;
+            session.statementHook = a.hook;
             compiled->snippy = a.snippy;
             compiled->entry = session.compileScript(a.source, a.name, a.directory, compiled->names, a.contractSource, a.contractName, a.api, a.gives,
                                                     compiled->modules, &compiled->contractSlots, a.snippy);
@@ -1193,9 +1216,23 @@ void compileShared(VM& vm, const std::shared_ptr<ScriptHost>& host, const std::s
             session->importsLimited = host->safe;
             session->importRoots.clear();
             if (!a.importRoot.empty()) session->importRoots.push_back(a.importRoot);
+            // The host's hooks, this script's alone: a ScriptVM's compiler keeps going.
+            session->providedSources = a.sources;
+            session->hostModules = a.modules;
+            session->statementHook = a.hook;
             compiled->snippy = a.snippy;
-            compiled->entry = session->compileScript(a.source, a.name, a.directory, compiled->names, a.contractSource, a.contractName, a.api, a.gives,
-                                                     compiled->modules, &compiled->contractSlots, a.snippy);
+            try {
+                compiled->entry = session->compileScript(a.source, a.name, a.directory, compiled->names, a.contractSource, a.contractName, a.api, a.gives,
+                                                         compiled->modules, &compiled->contractSlots, a.snippy);
+            } catch (...) {
+                session->providedSources.clear();
+                session->hostModules.clear();
+                session->statementHook = false;
+                throw;
+            }
+            session->providedSources.clear();
+            session->hostModules.clear();
+            session->statementHook = false;
             vm.load(session->program);
             if (std::getenv("WW_TIMES") != nullptr)
                 std::fprintf(stderr, "ww: script %s compiled in its ScriptVM in %.1f ms\n", a.name.c_str(),
@@ -1311,11 +1348,13 @@ void registerScriptsHere(VM& vm) {
     // where it is null, as a program of its own, safe as `safe` says), or a list of what is wrong
     // with it. A safe one imports only from under `importRoot` and the libraries ww carries. This
     // thread lets the program's other threads go on meanwhile.
-    def("compile", 11, 11, [](VM& vm, int, Value* args) -> Value {
+    def("compile", 14, 14, [](VM& vm, int, Value* args) -> Value {
         CompileArgs a{vm.toStr(args[1], "the script's source"), vm.toStr(args[2], "the script's name"), vm.toStr(args[3], "the script's folder"),
                       vm.toStr(args[4], "the contract's name"), vm.toStr(args[5], "the contract"), vm.toStr(args[6], "the api's interface"),
-                      vm.toStr(args[7], "the interface it gives"), args[8].truthy(), args[10].truthy(),
-                      args[9].isNull() ? std::string() : vm.toStr(args[9], "the folder of its imports")};
+                      vm.toStr(args[7], "the interface it gives"), args[8].truthy(), args[10].truthy()};
+        a.importRoot = args[9].isNull() ? std::string() : vm.toStr(args[9], "the folder of its imports");
+        hostOptions(vm, args[11], args[12], a.sources, a.modules);
+        a.hook = args[13].truthy();
         std::shared_ptr<CompiledScript> made;
         std::vector<Problem> problems;
         std::string broke;
@@ -1373,7 +1412,7 @@ void registerScriptsHere(VM& vm) {
     // script's `api` stands for, if anything. A script of its own gets a VM of its own (with
     // `output` the program's function for what it prints, and `limits` what it may take, if
     // any); one compiled in a ScriptVM starts there, once, with the ScriptVM's.
-    def("start", 4, 4, [](VM& vm, int, Value* args) -> Value {
+    def("start", 6, 6, [](VM& vm, int, Value* args) -> Value {
         std::shared_ptr<const CompiledScript> compiled = compiledOf(vm, args[0]);
         auto run = std::make_shared<ScriptRun>();
         run->compiled = compiled;
@@ -1389,6 +1428,8 @@ void registerScriptsHere(VM& vm) {
             }
             run->host = host;
             if (!args[1].isNull()) run->api = write(vm, run, kProgram, args[1]);
+            if (!args[4].isNull()) run->modules = write(vm, run, kProgram, args[4]);
+            if (!args[5].isNull()) run->hook = write(vm, run, kProgram, args[5]);
             VM* there = nullptr;
             {
                 std::lock_guard<std::mutex> hold(host->mutex);
@@ -1403,6 +1444,8 @@ void registerScriptsHere(VM& vm) {
             host->output = keepOutput(vm, args[2], host.get());
             run->host = host;
             if (!args[1].isNull()) run->api = write(vm, run, kProgram, args[1]);
+            if (!args[4].isNull()) run->modules = write(vm, run, kProgram, args[4]);
+            if (!args[5].isNull()) run->hook = write(vm, run, kProgram, args[5]);
             vm.scriptStarted();
             std::thread(ownMain, host, run, vm.currentHostShared(), &vm).detach();
         }
@@ -1470,6 +1513,19 @@ void registerScriptsHere(VM& vm) {
         return read(vm, run, kScript, *run->api);
     });
 
+    // modules() and hook(), in a script: what its host gave it at start, read as its top level runs
+    // (its hooks unit): the modules by name, the hook; null for none.
+    def("modules", 0, 0, [](VM& vm, int, Value*) -> Value {
+        std::shared_ptr<ScriptRun> run = runStarting(vm);
+        if (run == nullptr || run->modules == nullptr) return Value::null();
+        return read(vm, run, kScript, *run->modules);
+    });
+    def("hook", 0, 0, [](VM& vm, int, Value*) -> Value {
+        std::shared_ptr<ScriptRun> run = runStarting(vm);
+        if (run == nullptr || run->hook == nullptr) return Value::null();
+        return read(vm, run, kScript, *run->hook);
+    });
+
     // Stops a script, whatever it is doing, and waits until it has ended. In a ScriptVM, the
     // script alone ends (no more calls, its handles let go), the VM going on for the others.
     def("stop", 1, 1, [](VM& vm, int, Value* args) -> Value {
@@ -1523,7 +1579,7 @@ void registerScriptsHere(VM& vm) {
     // expression gave; __globalHere(slot): a global's value (its __scriptGives); __callHere(slot,
     // arguments): the function in that global called; __hereOutput(function or null): what this VM
     // prints sent to the function, each line a call, until __hereOutput(null) puts it back.
-    vm.defineGlobal("__compileHere", Value::object(vm.alloc<ObjNative>("__compileHere", 7, 7, [](VM& vm, int, Value* args) -> Value {
+    vm.defineGlobal("__compileHere", Value::object(vm.alloc<ObjNative>("__compileHere", 10, 10, [](VM& vm, int, Value* args) -> Value {
         const std::string source = vm.toStr(args[0], "the source");
         const std::string name = vm.toStr(args[1], "its name");
         std::string directory = vm.toStr(args[2], "its folder");
@@ -1539,11 +1595,23 @@ void registerScriptsHere(VM& vm) {
         int module = -1;
         std::unordered_map<std::string, int> declared;
         std::vector<int> modules;
+        hostOptions(vm, args[7], args[8], session->providedSources, session->hostModules);
+        session->statementHook = args[9].truthy();
+        auto forget = [&] {
+            session->providedSources.clear();
+            session->hostModules.clear();
+            session->statementHook = false;
+        };
         try {
             module = session->compileHere(source, name, directory, declared, contract, api, gives, modules, snippy);
         } catch (const CompileError& e) {
+            forget();
             throw vm.runtimeError(Thrown::IllegalArgumentException, e.format());
+        } catch (...) {
+            forget();
+            throw;
         }
+        forget();
         vm.load(session->program);
         std::vector<std::pair<std::string, int>> sorted(declared.begin(), declared.end());
         std::sort(sorted.begin(), sorted.end());

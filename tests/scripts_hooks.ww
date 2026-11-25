@@ -1,0 +1,61 @@
+// The host's hooks (the Snippy plan, part 5.4, step 4), in each of the three places and in both
+// languages: `sources`, files the code imports by name in place of the disk (a block importing
+// another); `modules`, what `import name` gives, the host's object; `onStatement`, called before
+// each statement of the code itself, stopping it by giving false (no except of a script's takes
+// that), the program's ScriptException naming where.
+class Table(val name : string) {
+  fun lookup(cell : string) : int => cell.size * 10
+}
+val shared = ScriptVM()
+fun make(where : string, source : string, name : string, sources : Map<string, string>? = null, modules : Map<string, any?>? = null,
+         onStatement : ((string, int) -> bool)? = null) : Script throws ScriptError {
+  if (where == "Script") { return Script.compile(source, name = name, sources = sources, modules = modules, onStatement = onStatement) }
+  if (where == "ScriptVM") { return shared.compile(source, name = name, sources = sources, modules = modules, onStatement = onStatement) }
+  return Compiler.compile(source, name = name, sources = sources, modules = modules, onStatement = onStatement)
+}
+val blocks = {"util.ww": "fun helper(n : int) : int => n + 1", "block2.py": "import block3\ndef twice(n):\n    return block3.inc(n) * 2\n",
+              "block3.py": "def inc(n):\n    return n + 1\n"}
+for where in ["Script", "ScriptVM", "Compiler"] {
+  print(where, "sources", make(where, "import \"util.ww\".*\nhelper(20)", where + "_s.ww", sources = blocks).start().value,
+        make(where, "import block2\nblock2.twice(4)\n", where + "_s.py", sources = blocks).start().value)
+  val mods : Map<string, any?> = {"table": {"size": 3, "double": { n : int -> n * 2 }}}
+  print(where, "modules", make(where, "import table\n(table as Map<string, any?>)[\"size\"]", where + "_m.ww", modules = mods).start().value,
+        make(where, "import table\ntable.size + table.double(5)\n", where + "_m.py", modules = mods).start().value)
+  for (source, name) in [Pair("var x = 0\nx += 1\nx += 2\nx += 3\nx", where + "_h.ww"),
+                         Pair("x = 0\ntry:\n    x += 1\n    x += 2\nexcept Exception:\n    pass\nx += 3\nx\n", where + "_h.py")] {
+    val lines : open List<int> = []
+    try {
+      print(where, "hook", make(where, source, name, onStatement = { f, l -> lines.add(l); lines.size < 3 }).start().value)
+    } catch (e : ScriptException) {
+      print(where, "hook", e.message!!.split("\n")[0], lines)
+    }
+  }
+}
+// expect: Script sources 21 10
+// expect: Script modules 3 13
+// expect: Script hook Script_h.ww: stopped at Script_h.ww:3 [1, 2, 3]
+// expect: Script hook Script_h.py: stopped at Script_h.py:3 [1, 2, 3]
+// expect: ScriptVM sources 21 10
+// expect: ScriptVM modules 3 13
+// expect: ScriptVM hook ScriptVM_h.ww: stopped at ScriptVM_h.ww:3 [1, 2, 3]
+// expect: ScriptVM hook ScriptVM_h.py: stopped at ScriptVM_h.py:3 [1, 2, 3]
+// expect: Compiler sources 21 10
+// expect: Compiler modules 3 13
+// expect: Compiler hook Compiler_h.ww: stopped at Compiler_h.ww:3 [1, 2, 3]
+// expect: Compiler hook Compiler_h.py: stopped at Compiler_h.py:3 [1, 2, 3]
+
+// A host module that is an object, in the program's own VM: callMember in WinterWolf, its members
+// in Snippy.
+print("object", Compiler.run("import table\ncallMember(table, \"lookup\", \"A12\")", modules = {"table": Table("t")}),
+      Compiler.compile("import table\ntable.lookup('B2') + len(table.name)\n", name = "obj.py", modules = {"table": Table("tbl")}).start().value)
+// expect: object 30 23
+
+// A hook that lets everything through sees each statement once, in order, inside functions too.
+val seen : open List<int> = []
+print(Compiler.run("fun f(n : int) : int {\n  val m = n + 1\n  return m * 2\n}\nf(3)", name = "seen.ww", onStatement = { f, l -> seen.add(l); true }), seen)
+// expect: 8 [5, 2, 3]
+// A host module imported with .* is refused; a source of the host's is no file of the disk.
+try { Compiler.compile("import table.*\n1", name = "star.ww", modules = {"table": 1}) } catch (e : IllegalArgumentException) { print(e.message!!.split("error: ")[1]) }
+// expect: the host's module table is imported by its name: import table
+print(FilePath("util.ww").exists())   // expect: false
+shared.stop()

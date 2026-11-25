@@ -14,7 +14,9 @@ import Snippy.Text.*
 // and for each def and class at its top level a WinterWolf function __py_name the program calls
 // it by. A SyntaxError comes back as "\u{1}line\u{1}column\u{1}SyntaxError: what".
 // `exposed`, for a script: the WinterWolf names it sees as its module's globals, ";"-separated,
-// each "v:name" (a value: its api) or "c:name" (a class of its contract, called to make one).
+// each "v:name" (a value: its api) or "c:name" (a class of its contract, called to make one); and
+// the host's hooks (part 5.4, step 4): "s:file" a file it may import by name, "m:name" a module
+// the host made, "h:on" its statement hook, called before each statement.
 fun pyTranslate(source : string, path : string, main : bool, script : bool = false, exposed : string = "") : string {
   val file = FilePath(path).name
   try {
@@ -132,6 +134,10 @@ class PyTranslator(val tree : PyModule, val scopes : PyScopes, val path : string
   private val stem = file.contains(".") ? file[..<file.lastIndexOf(".")] : file
   private val moduleVal = "pyModule_" + pyMangle(stem)
   private val moduleName = main or script ? "__main__" : stem
+  // The host's hooks (part 5.4, step 4): the files it gave, its modules, its statement hook.
+  private val provided : Set<string> = exposed.split(";").filter { it.startsWith("s:") }.map { it[2..] }.toSet()
+  private val hostModules : List<string> = exposed.split(";").filter { it.startsWith("m:") }.map { it[2..] }
+  private val hooked : bool = exposed.split(";").contains("h:on")
   // A script's last statement, where it is an expression: what the script gives (RunningScript.value).
   private val lastTop : PyStmt? = script and tree.body.isNotEmpty() ? tree.body[tree.body.size - 1] : null
   // Every name the module holds as a global: those it binds, and those a function says are global.
@@ -154,7 +160,7 @@ class PyTranslator(val tree : PyModule, val scopes : PyScopes, val path : string
     // A script's api and its contract's classes (part 5.4, step 3): globals from the start.
     val given : open List<Pair<string, bool>> = []
     for item in exposed.split(";") {
-      if (item.size < 3 or item[1] != ':') { continue }
+      if (item.size < 3 or item[1] != ':' or (item[0] != 'v' and item[0] != 'c')) { continue }
       given.add(Pair(item[2..], item[0] == 'c'))
       m.bound.add(item[2..])
     }
@@ -177,6 +183,8 @@ class PyTranslator(val tree : PyModule, val scopes : PyScopes, val path : string
       emit(isClass ? "g_${pyMangle(name)} = pyWwClass(${name}#)" : "g_${pyMangle(name)} = ${name}")
       cx.sure.add(name)
     }
+    // The host's modules, importable by their names.
+    for name in hostModules { emit("pyHostModule(${wwString(name)}, __hostModulesOf[${wwString(name)}])") }
     cx.sure.addAll(["__name__", "__file__", "__doc__"])
     if (tree.body.isNotEmpty() and tree.body[0] is PyExprStmt and (tree.body[0] as PyExprStmt).value is PyConstant and
         ((tree.body[0] as PyExprStmt).value as PyConstant).value is string) {
@@ -330,6 +338,8 @@ class PyTranslator(val tree : PyModule, val scopes : PyScopes, val path : string
   }
 
   private fun stmt(s : PyStmt) {
+    // The host's hook before each statement (part 5.4, step 4).
+    if (hooked) { emit("__statementHere(${wwString(file)}, ${s.line})") }
     when (s) {
       is PyExprStmt -> {
         val v = s.value
@@ -1158,6 +1168,10 @@ class PyTranslator(val tree : PyModule, val scopes : PyScopes, val path : string
   // The Snippy file `dotted` names beside this one, if there is one: its path, as WinterWolf's
   // import writes it.
   private fun moduleFile(dotted : string, level : int) : string? {
+    // A file the host gave (part 5.4, step 4), as if in the script's own folder.
+    if (level == 0 and !dotted.contains(".")) {
+      for ext in [".py", ".snippy"] { if (provided.contains(dotted + ext)) { return dotted + ext } }
+    }
     var dir = FilePath(path).parent
     if (dir == null) { return null }
     var d = dir!!
