@@ -12,13 +12,14 @@
 #include <algorithm>
 #include <cstddef>
 
+#include "../value.h"  // Value's size, which the assembler uses with native code or without
+
 #if WW_NATIVE
 #include <atomic>
 #include <deque>
 #include <mutex>
 
 #include "../bytecode.h"
-#include "../value.h"
 #include "layout.h"
 
 namespace ww::native {

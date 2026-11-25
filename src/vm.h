@@ -810,7 +810,7 @@ public:
         timeLimitMillis_ = 0;
     }
     // Whether the limit has passed, where the AssertionError may be thrown; then throws it.
-    bool timeLimitDue() const { return timeLimitPassed_.load(std::memory_order_relaxed) && keyCalls_ == 0; }
+    bool timeLimitDue() const { return timeLimitPassed_.load(std::memory_order_acquire) && keyCalls_ == 0; }
     void throwIfTimeLimitPassed() {
         if (timeLimitDue()) safePoint();
     }

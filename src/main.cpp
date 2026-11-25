@@ -21,18 +21,30 @@ LONG WINAPI writeCrashStack(EXCEPTION_POINTERS* info) {
     std::fprintf(stderr, "ww: crashed: exception %08lX at %p (thread %lu), the calls it was in:\n", info->ExceptionRecord->ExceptionCode,
                  info->ExceptionRecord->ExceptionAddress, GetCurrentThreadId());
     CONTEXT context = *info->ContextRecord;
-    for (int i = 0; i < 48 && context.Rip != 0; i++) {
-        std::fprintf(stderr, "  %p\n", reinterpret_cast<void*>(context.Rip));
+#if defined(_M_ARM64) || defined(__aarch64__)
+    DWORD64& pc = context.Pc;
+#else
+    DWORD64& pc = context.Rip;
+#endif
+    for (int i = 0; i < 48 && pc != 0; i++) {
+        std::fprintf(stderr, "  %p\n", reinterpret_cast<void*>(pc));
         DWORD64 imageBase = 0;
-        PRUNTIME_FUNCTION function = RtlLookupFunctionEntry(context.Rip, &imageBase, nullptr);
+        PRUNTIME_FUNCTION function = RtlLookupFunctionEntry(pc, &imageBase, nullptr);
         if (function == nullptr) {
-            context.Rip = *reinterpret_cast<DWORD64*>(context.Rsp);
+            // A function with no unwind information (a leaf, or code ww made): its return
+            // address on top of the stack on x86-64, in the link register on ARM64.
+#if defined(_M_ARM64) || defined(__aarch64__)
+            if (pc == context.Lr) break;
+            pc = context.Lr;
+#else
+            pc = *reinterpret_cast<DWORD64*>(context.Rsp);
             context.Rsp += 8;
+#endif
             continue;
         }
         void* handlerData = nullptr;
         DWORD64 establisher = 0;
-        RtlVirtualUnwind(UNW_FLAG_NHANDLER, imageBase, context.Rip, function, &context, &handlerData, &establisher, nullptr);
+        RtlVirtualUnwind(UNW_FLAG_NHANDLER, imageBase, pc, function, &context, &handlerData, &establisher, nullptr);
     }
     std::fflush(stderr);
     return EXCEPTION_CONTINUE_SEARCH;

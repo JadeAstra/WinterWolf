@@ -313,7 +313,9 @@ void VM::safePoint() {
     }
     if (stopRequested_.load(std::memory_order_relaxed)) throw WorkerStop{};
     if (stepsLeft_ >= 0 && --stepsLeft_ < 0) limitPassed("the call ran past its limit of " + std::to_string(stepsGiven_) + " steps");
-    if (timeLimitPassed_.load(std::memory_order_relaxed) && keyCalls_ == 0) {
+    // Acquire: limitPassed() sets limitHit_ (and the time) before this flag, and on ARM a relaxed
+    // read here could see the flag and not them (emitter plan part 1).
+    if (timeLimitPassed_.load(std::memory_order_acquire) && keyCalls_ == 0) {
         // A script's limit: thrown here and at every safe point after, till its call ends.
         if (limitHit_.load(std::memory_order_relaxed)) {
             WwThrow thrown{Value::null()};

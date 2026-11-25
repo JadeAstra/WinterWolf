@@ -126,43 +126,55 @@ print(talk(plain, options(suites = ["TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256"], 
 // expect: tls12 TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256 secp384r1 alpn=null resumed=false peer=2: echo hello | server: tls12 TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256 secp384r1 alpn=null resumed=false peer=0
 
 // ---- ALPN, client certificates, resumption ----
+// From here the suite is ww's own choice: AES-GCM first where the processor has AES instructions
+// (x86-64's, which ww uses), ChaCha20-Poly1305 first where it has not (ARM64 so far: emitter
+// plan part 1). The lines say what a machine with them takes; on one without, its ChaCha20 is
+// written as that, after a check that it was what that machine chose.
+val aesFirst = CryptoEngine.instructions.contains("aes")
+fun chosen(said : string) : string =>
+  aesFirst ? said : said.replace("TLS_CHACHA20_POLY1305_SHA256", "TLS_AES_128_GCM_SHA256")
+                        .replace("TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256", "TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256")
 val alpnServer = TlsServerOptions(ec, alpn = ["h2", "http/1.1"])
-print(talk(alpnServer, options(alpn = ["http/1.1", "h2"])).substringBefore(":"))
-print(talk(alpnServer, options(alpn = ["http/1.1"], maximum = TlsVersion.tls12)).substringBefore(":"))
-print(talk(alpnServer, options()).substringBefore(":"))
+print(talk(alpnServer, options()).contains(aesFirst ? "TLS_AES_128_GCM_SHA256" : "TLS_CHACHA20_POLY1305_SHA256"))   // expect: true
+print(chosen(talk(alpnServer, options(alpn = ["http/1.1", "h2"])).substringBefore(":")))
+print(chosen(talk(alpnServer, options(alpn = ["http/1.1"], maximum = TlsVersion.tls12)).substringBefore(":")))
+print(chosen(talk(alpnServer, options()).substringBefore(":")))
 // expect: tls13 TLS_AES_128_GCM_SHA256 x25519 alpn=h2 resumed=false peer=2
 // expect: tls12 TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256 x25519 alpn=http/1.1 resumed=false peer=2
 // expect: tls13 TLS_AES_128_GCM_SHA256 x25519 alpn=null resumed=false peer=2
 val required = TlsServerOptions(ec, clientAuthentication = TlsClientAuthentication.required, clientTrust = roots)
 val requested = TlsServerOptions(ec, clientAuthentication = TlsClientAuthentication.requested, clientTrust = roots)
-print(talk(required, options(identity = client)).substringAfter("| "))
-print(talk(required, options(identity = client, maximum = TlsVersion.tls12)).substringAfter("| "))
-print(talk(requested, options()).substringAfter("| "))
+print(chosen(talk(required, options(identity = client)).substringAfter("| ")))
+print(chosen(talk(required, options(identity = client, maximum = TlsVersion.tls12)).substringAfter("| ")))
+print(chosen(talk(requested, options()).substringAfter("| ")))
 // expect: server: tls13 TLS_AES_128_GCM_SHA256 x25519 alpn=null resumed=false peer=2
 // expect: server: tls12 TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256 x25519 alpn=null resumed=false peer=2
 // expect: server: tls13 TLS_AES_128_GCM_SHA256 x25519 alpn=null resumed=false peer=0
 val cache = TlsSessionCache()
-for (i in 0..<3) { print(talk(plain, options(sessions = cache)).substringBefore(":")) }
+for (i in 0..<3) { print(chosen(talk(plain, options(sessions = cache)).substringBefore(":"))) }
 // Another server's tickets are not this one's: a whole handshake again.
-print(talk(TlsServerOptions(ec), options(sessions = cache)).substringBefore(":"))
+print(chosen(talk(TlsServerOptions(ec), options(sessions = cache)).substringBefore(":")))
 // expect: tls13 TLS_AES_128_GCM_SHA256 x25519 alpn=null resumed=false peer=2
 // expect: tls13 TLS_AES_128_GCM_SHA256 x25519 alpn=null resumed=true peer=2
 // expect: tls13 TLS_AES_128_GCM_SHA256 x25519 alpn=null resumed=true peer=2
 // expect: tls13 TLS_AES_128_GCM_SHA256 x25519 alpn=null resumed=false peer=2
 
 // ---- KeyUpdate, a megabyte, lines ----
-print(talk(plain, options()) { tls ->
+print(chosen(talk(plain, options()) { tls ->
   tls.updateKeys()
   tls.writer.println("update")
   val first = tls.reader.readLine()
   tls.writer.println("after both")
   "$first ${tls.reader.readLine()}"
-}.substringAfter(": "))
+}.substringAfter(": ")))
 // expect: updated then: after both | server: tls13 TLS_AES_128_GCM_SHA256 x25519 alpn=null resumed=false peer=0
+// The data made before the connection: made inside it, a byte at a time, it kept the server
+// waiting about 10 s under GC stress alone, and past its 20 s under the suite's load.
+val bigData = Bytes(bigSize)
+for (i in 0..<bigData.size) { bigData[i] = (i * 7 + i / 1000).toByteWrapped() }
 for (max in [TlsVersion.tls13, TlsVersion.tls12]) {
   print(talk(plain, options(maximum = max)) { tls ->
-    val data = Bytes(bigSize)
-    for (i in 0..<data.size) { data[i] = (i * 7 + i / 1000).toByteWrapped() }
+    val data = bigData
     tls.writer.println("big")
     tls.writer.write(data)
     val hash = tls.reader.readLine()

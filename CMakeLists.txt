@@ -3,7 +3,7 @@ cmake_minimum_required(VERSION 3.20)
 # M3.5 is 0.3.5, M4 is 0.4.0, M5 is 0.5.0, M6 is 0.6.0, M6.5 is 0.6.5, M6.6 is 0.6.6, M6.6.2 is
 # 0.6.6.2, M6.7 is 0.6.7, M7 is 0.7.0, M8 is 0.8.0, M9.5 (native code, docs/native-plan.html) is 0.9.5.
 # Between milestones each minor build counts up after it (the user, 2026-11-17): 0.9.5001, 0.9.5002...
-project(WinterWolf VERSION 0.9.5096 LANGUAGES CXX)
+project(WinterWolf VERSION 0.9.5097 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -241,8 +241,10 @@ endif()
 
 # The instruction loop (VM::run) runs as fast whatever is linked before it: with Clang, the
 # benchmarks' build, every jump target in vm.cpp starts on 32 bytes (and VM::run on 64, in
-# vm.cpp). Without this, code growing elsewhere moved numeric by 14% (G42).
-if(CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
+# vm.cpp). Without this, code growing elsewhere moved numeric by 14% (G42). On x86-64 only: it
+# was measured there, and on ARM64 Windows Clang 19 cannot then work out a function's length for
+# its unwind information (a crash of the compiler's back end, emitter plan part 1).
+if(CMAKE_CXX_COMPILER_ID STREQUAL "Clang" AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(AMD64|x86_64)$")
   set_source_files_properties(src/vm.cpp PROPERTIES COMPILE_OPTIONS "-mllvm;-align-all-nofallthru-blocks=5")
 endif()
 add_executable(ww src/main.cpp $<TARGET_OBJECTS:ww_core> $<TARGET_OBJECTS:ww_window> $<TARGET_OBJECTS:ww_compiler>)
@@ -267,6 +269,19 @@ if(WIN32)
   # delay-loads OpenGL (only ww does, below).
   target_link_libraries(ww_proof PRIVATE delayimp)
 endif()
+
+# Floats give the same bits on every machine (emitter plan, "the same answers"): no multiply and
+# add fused into one step anywhere in ww's C++, not in fmath.cpp alone. Clang fuses them by
+# default where the processor has the instruction, ARM64 always (x86-64's baseline has none):
+# under QEMU, Grid.convolve's sum gave 3.6666666666666665 where x86 gives 3.666666666666667
+# (emitter plan part 1).
+foreach(part ww ww_core ww_window ww_compiler ww_proof ww_proof_plain)
+  if(CMAKE_CXX_COMPILER_ID STREQUAL "Clang" AND CMAKE_CXX_SIMULATE_ID STREQUAL "MSVC")
+    target_compile_options(${part} PRIVATE /clang:-ffp-contract=off)
+  elseif(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(${part} PRIVATE -ffp-contract=off)
+  endif()
+endforeach()
 
 # No copy of lib/ is put next to the executable (it was until 2026-11-18): ww carries lib/
 # inside itself, and a lib folder beside it would be used in its place, so the suite would not

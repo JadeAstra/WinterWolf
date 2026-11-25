@@ -52,6 +52,10 @@ engine reads, and `ww build --exe` are Windows's only so far, and the tests of t
 so in a line `// windows only: <why>` and are passed over. macOS has the same code as Linux
 but has not been tried.
 
+ARM64 builds too, with no native code yet (its programs run in the VM): for aarch64 Linux,
+built on x86-64 Linux with Clang and run under QEMU (`cmake/aarch64-linux.cmake` says how);
+for Windows on ARM, with clang-cl and `--target=arm64-pc-windows-msvc`.
+
 ## Usage
 
 ```
