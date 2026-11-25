@@ -88,7 +88,7 @@ td.num, th.num { text-align: right; white-space: nowrap; font-variant-numeric: t
 <body>
 <main>
 <h1>Plan: native code written by ww itself, for x86-64 and ARM64</h1>
-<p class="lede">Written 2026-11-19 at the user's word ("write the plan for after we're done with image io, before we continue M9.5", then "maybe it would be better to do the emitter before image io?"). Why: games made with the engine are to run fast on ARM computers too ("people on arm computers who buy any game made with our engine will not be able to play what they paid for if it runs too slow for them"), where ww has no native code now; and on x86-64, native code made by ww's own instructions rather than copied from Clang's stencils has more registers and less waste. The questions at the end answered 2026-11-19 (the user: "go with the recommendations"): before the image parts, part 1 first.</p>
+<p class="lede">Written 2026-11-19 at the user's word ("write the plan for after we're done with image io, before we continue M9.5", then "maybe it would be better to do the emitter before image io?"). Why: games made with the engine are to run fast on ARM computers too ("people on arm computers who buy any game made with our engine will not be able to play what they paid for if it runs too slow for them"), where ww has no native code now; and on x86-64, native code made by ww's own instructions rather than copied from Clang's stencils has more registers and less waste. The questions at the end answered 2026-11-19 (the user: "go with the recommendations"): before the image parts, part 1 first. Parts 6 to 8 (calls, classes and objects) added 2026-11-25 at the user's word ("add 3-5 to the emitter plan"); their questions, 7 and 8, wait for the user.</p>
 
 <nav>
 <h2>Contents</h2>
@@ -96,6 +96,7 @@ td.num, th.num { text-align: right; white-space: nowrap; font-variant-numeric: t
 <li><a href="#ep-now">Where native code stands</a></li>
 <li><a href="#ep-why">Why an emitter</a></li>
 <li><a href="#ep-design">The design</a></li>
+<li><a href="#ep-objects">Calls, classes and objects (parts 6 to 8)</a></li>
 <li><a href="#ep-parts">The parts, each with its gate</a></li>
 <li><a href="#ep-checks">How it is checked</a></li>
 <li><a href="#ep-outside">What it leaves to other plans</a></li>
@@ -144,6 +145,39 @@ td.num, th.num { text-align: right; white-space: nowrap; font-variant-numeric: t
 <li><strong>Code memory:</strong> written, then made runnable (Windows <code>VirtualProtect</code>, Linux <code>mprotect</code>); on ARM the instruction cache cleared after writing; on Apple Silicon memory mapped <code>MAP_JIT</code>, writing switched on and off per thread (<code>pthread_jit_write_protect_np</code>).</li>
 </ul>
 
+
+<h2 id="ep-objects">Calls, classes and objects (parts 6 to 8)</h2>
+<p>Added 2026-11-25 at the user's word ("add 3-5 to the emitter plan"), after asking why the Kotlin toww is 45 to 90 times as fast as toww in ww, and whether the emitter would compare. Parts 1 to 5 make the code ww already makes better, and put it on ARM. They do little for a program whose hot path is calls, chains of fields and small objects: toww (an x86 emulator, each guest instruction an interface call among 172 classes, flags set through methods, objects made and dropped), and in a smaller way Jade's widget trees, Snippy's runtime and JSON's trees. For toww, native code gives nothing today: its counted loop ran 567,000 guest instructions a second with the VM alone and 580,000 with native code (the objects plan, 2026-11-20; 600,000 since the method cache, 0.9.5053), against about 10 million for the Kotlin on the JVM.</p>
+<p>What the JVM's optimizing compiler (HotSpot's C2) does that ww does not:</p>
+<ul>
+<li><strong>Calls stay in compiled code.</strong> A call from compiled code to compiled code is a machine call; ww's region leaves at every call for the VM, and a call from native code costs about 17 ns where the VM's own costs 7 (the objects plan's part 3).</li>
+<li><strong>It inlines by the classes it has seen.</strong> Each call counts the classes that reach it; the compiled code puts their bodies in place behind a check of the class, and makes the code again if another class comes. ww puts a body in place only where one class can ever be there (the objects plan's part 2.1), so toww's <code>op.execute(this)</code> is a call every time (12 ns).</li>
+<li><strong>Objects that never leave a method are never made.</strong> Their fields live in registers (escape analysis). In ww every object is made (18 to 28 ns, about 97 for one that is kept a while).</li>
+</ul>
+<p>Parts 6 to 8 do these three, on the emitter, for both encoders. They take in the native-calls plan (<a href="native-calls-plan.html">native-calls-plan.html</a>, whose spike failed its gate with stencils on 2026-11-15: the C++ between the regions cost more than the VM's own call) and the objects plan's part 5 (native code across calls) and part 2.2 (methods put in place by the class each call met). An estimate, not a measurement: with parts 6 and 7, toww's counted loop within 3 to 5 times the Kotlin's; part 8 and toward the JVM after that. The JVM's compiler is the work of decades; this aims at its three largest gains for such code, not at all of it.</p>
+
+<h3>Part 6: calls from native code to native code</h3>
+<ul>
+<li>The native-calls plan's design and its eight decisions (2026-11-15) hold: where the callee's whole-function region is made and the call is one the VM would make at once, the caller's code pushes the callee's frame, writes the arguments into its slots and enters its code; the callee's return goes back to the caller's code; anything the quick way does not cover leaves for the VM as now; a callee that leaves makes its caller leave too; native levels limited so the machine stack never runs out before the VM's frames.</li>
+<li>What the emitter changes: the call is an emitted <code>call</code> to the callee's code, with no C++ between. The convention between regions is ww's own: which registers a callee keeps and which a caller saves, chosen so that a call saves only what is alive across it. The callee's context is the caller's, its own spilled values on the machine stack.</li>
+<li>Methods as well as functions: the object's class compared with the one the region was made for (the method cache's class number).</li>
+</ul>
+
+<h3>Part 7: methods put in place by the classes seen</h3>
+<ul>
+<li>Each method call keeps what reached it: up to four classes and their counts, beside its method cache (<code>R_INVOKE</code>'s word).</li>
+<li>Where one to four classes make almost all the calls, the region puts each one's body in place behind a check of the class, larger bodies than today's small ones, within a budget per region. Inside a body put in place, the object's class is known: its fields are read at their places, with no check.</li>
+<li>A class the region has not seen leaves for the VM (a miss, as a wrong guess does now). After a number of misses the region is made again with the classes now seen.</li>
+<li>Where many classes reach a call (toww's 172), nothing is put in place: the call finds the method by the class's number in a table, and makes part 6's call to its native code, a few instructions in place of 12 ns.</li>
+</ul>
+
+<h3>Part 8: objects that never leave</h3>
+<ul>
+<li>In a region, with the bodies parts 6 and 7 put in place, an object made there that is never stored in a field, a list or a global, never given to a call not put in place, never returned and never captured is not made: its fields are values in registers or slots.</li>
+<li>At any way out to the VM (a miss, an island, a loop's flag) where the object would be seen, it is made then, from those values, before the VM goes on (as the JVM does). A setting that leaves at every way out checks this, as check-live checks slots.</li>
+<li>Value types (Point, Color) are already kept in place; this is for objects of classes: a Pair, a data class given back from a method put in place, an iterator, toww's small decoded values.</li>
+</ul>
+
 <h2 id="ep-parts">The parts, each with its gate</h2>
 <div class="table"><table>
 <tr><th>Part</th><th>What</th><th>Gate</th></tr>
@@ -152,9 +186,12 @@ td.num, th.num { text-align: right; white-space: nowrap; font-variant-numeric: t
 <tr><td class="part">3. The stencils gone</td><td>Every hot step emitted; the large steps and the templates as calls to C++; <code>stencils.cpp</code>'s stencil forms, <code>tools/stencils</code> and the table deleted; native code in MSVC and GCC builds and on Linux. The conventions still the stencils': eleven registers, the flag in i9, floats as halves.</td><td>The suite, every setting, on Windows (Clang and MSVC builds) and on Linux (WSL, the Fedora VM); no kernel slower; ww.exe smaller.</td></tr>
 <tr><td class="part">4. Its registers and flags</td><td>With no stencil left in any region, the conventions changed at once: 13 whole number registers (14 tried); comparisons on the processor's flags; floats in whole XMM registers.</td><td>Faster: the kernels' tight loops by a fifth at least, LZW no slower; nothing slower.</td></tr>
 <tr><td class="part">5. The ARM64 encoder</td><td>The AArch64 encoder and its test; the steps for it; code memory as ARM wants it.</td><td>The suite, every setting, under QEMU on aarch64 Linux with native code; then timed on an ARM computer (question 6): its loops as much faster than its VM as x86's are.</td></tr>
+<tr><td class="part">6. Calls from native code to native code</td><td>A call from a region to a function's or a method's own region made by the emitted code, as above: the frame pushed, the code entered, the return back; ww's own convention between regions; the slow ways as the native-calls plan decided.</td><td>The native-calls plan's gate: mix16 called a million times in 13 ms or less (21.2 now), fib(25) no slower (2.56 ms); the objects plan's: a method with a whole function's region called from native code at 8 ns or less over its body (calls2.ww's method row, 22.7 ns, at 13 or less); nothing slower; toww measured.</td></tr>
+<tr><td class="part">7. Methods put in place by the classes seen</td><td>The classes each call met, kept; their bodies put in place behind class checks where up to four make almost all calls, fields then read at their places; misses, and regions made again; where many classes reach a call, part 6's call through the class's table.</td><td>A call through an interface met by two to four classes at 2 ns or less in native code; one met by a hundred at part 6's cost; tests of misses and regions made again (a class first seen late, classes changing in turn); nothing slower; toww measured.</td></tr>
+<tr><td class="part">8. Objects that never leave</td><td>Objects a region makes and nothing keeps, held as their fields' values; made at a way out that would see them.</td><td>A loop making and reading a small object (two or three fields) at 2 ns or less a round (about 20 now); the setting that leaves at every way out passing the suite; nothing slower; toww measured.</td></tr>
 </table></div>
 <p>Why the stencils go before the conventions change (2026-11-19, the user: "yes, fix the order"): while a region has stencils and emitted steps side by side, the emitted steps keep the stencils' conventions, as a stencil sees only the eleven registers <code>preserve_none</code> passes and finds its answers in i9; so more registers and the flags come only once no stencil is left, the large steps calls to C++ first. Side by side holds through parts 2 and 3, where the steps are moved a group at a time; part 4 is one change, with nothing mixed.</p>
-<p>Each part finished, tested, committed (a version a build) and reported before the next, on the user's word. Then the speed plan's image parts (PNG, WebP; question 1), their new steps written for the emitter only.</p>
+<p>Each part finished, tested, committed (a version a build) and reported before the next, on the user's word. Then the speed plan's image parts (PNG, WebP; question 1), their new steps written for the emitter only; parts 6 to 8 before or after them, as question 7 decides.</p>
 
 <h2 id="ep-checks">How it is checked</h2>
 <ul>
@@ -233,6 +270,27 @@ td.num, th.num { text-align: right; white-space: nowrap; font-variant-numeric: t
 </ul>
 <p><em>Recommended:</em> decided at part 5; until then QEMU checks what is correct. Each is an account or a purchase of the user's.</p>
 <div class="verdict decided"><span class="label">Decided</span><span class="note">2026-11-19, the user ("go with the recommendations"): the ARM computer for timings chosen when part 5 comes; QEMU until then.</span></div>
+</section>
+
+<section class="decision">
+<h3><span class="code">7</span>Where parts 6 to 8 go</h3>
+<ul>
+<li><strong>After part 5, before the image parts:</strong> ARM first, as decided; then calls, classes and objects, each step written once for both encoders; PNG and WebP after.</li>
+<li><strong>After the image parts:</strong> PNG and WebP sooner; parts 6 to 8 later.</li>
+<li><strong>Between parts 4 and 5:</strong> toww and programs of objects quicker sooner on x86-64; part 5 then writes every step of parts 6 to 8 again for ARM.</li>
+</ul>
+<p><em>Recommended:</em> after part 5, before the image parts. Parts 6 to 8 speed up every program of objects (Jade, Snippy's runtime, JSON, toww), where the image parts speed up two file formats; and after part 5 each new step is written for both encoders at once.</p>
+<div class="verdict"><span class="label">Decision</span><span class="blank"></span></div>
+</section>
+
+<section class="decision">
+<h3><span class="code">8</span>Part 8 inside a region only, or across calls too?</h3>
+<ul>
+<li><strong>Inside a region only:</strong> an object given to a call that is not put in place counts as leaving. Simple to check, and with part 7's bodies in place it covers most short-lived objects.</li>
+<li><strong>Across calls too:</strong> a callee that only reads its argument's fields lets the object stay unmade (as C2 does with what it inlines, and more). Much more to work out and to check.</li>
+</ul>
+<p><em>Recommended:</em> inside a region only; across calls measured afterwards, if what is left of toww's time says so.</p>
+<div class="verdict"><span class="label">Decision</span><span class="blank"></span></div>
 </section>
 </main>
 </body>
