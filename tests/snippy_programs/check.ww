@@ -36,8 +36,8 @@ fun summary(code : int, error : string) : string {
 // With `built` (the Snippy plan, part 5.4, step 5), each program is made a program of its own,
 // `ww build --exe <file>`, into a folder of the test's own that is gone after it, and that program
 // is run in the programs' folder in ww's place: what it gives checked the same way. Under GC stress
-// a built check runs a third of its programs (i % 3 == 0), quick or not: each is compiled once by
-// the build and once more as it runs, and the build is the compile `ww <file>` stresses already.
+// a built check runs a third of its programs (i % 3 == 0), quick or not, and builds them without
+// the stress (below), which only the built program runs with.
 fun checkSnippyPrograms(folderName : string, childVariable : string, title : string, part : int, parts : int, least : int,
                         built : bool = false) {
   if (Program.environment[childVariable] != null) { return }
@@ -59,11 +59,21 @@ fun checkSnippyPrograms(folderName : string, childVariable : string, title : str
   val programs = every.indices.filter { (it / 3) % parts == part and (!(quick or (built and gcStress)) or it % 3 == 0) }.map { every[it] }
                      .filter { !gcStress or !it.readText().contains("\n# gc stress: leave out") }
   val asChild = {childVariable: "1"}
+  // A build is the compile `ww <file>` runs, which the checks by ww stress already: under GC stress
+  // it is made without, the built program run with it (2026-11-25: snippy_built_lib.ww took 408 s
+  // of its 600 alone, past them under the suite's load).
+  val buildEnvironment : Map<string, string?> = {childVariable: "1", "WW_GC_STRESS": null}
   val differ : open List<string> = []
   // The files a program leaves (mod_io.py's *.tmp), gone before and after each, so that each run
   // starts as CPython's did (tools/snippy/expect.sh deletes them the same way).
+  // A file a program has just let go of may still be held a moment (a scanner reading what was
+  // just written; on Windows the image of a program that has just ended): what cannot go yet is
+  // left, no fault of the program's (2026-11-25, snippy_built.ww under the suite's load).
+  fun gone(f : FilePath) {
+    try { f.deleteIfExists() } catch (e : IOException) { }
+  }
   fun clean() {
-    for f in folder.list() { if (f.name.endsWith(".tmp")) { f.deleteIfExists() } }
+    for f in folder.list() { if (f.name.endsWith(".tmp")) { gone(f) } }
   }
   val exes = built ? FilePath.createTempDirectory("snippy-built") : null
   for p in programs {
@@ -71,7 +81,7 @@ fun checkSnippyPrograms(folderName : string, childVariable : string, title : str
     var command = [ww, p.name]
     if (exes != null) {
       val exe = exes!!.resolve(p.nameWithoutExtension + ".exe").text
-      val made = Process.run([ww, "build", "--exe", p.name, "-o", exe], directory = folder, environment = asChild)
+      val made = Process.run([ww, "build", "--exe", p.name, "-o", exe], directory = folder, environment = buildEnvironment)
       if (made.exitCode != 0) {
         differ.add("${p.name}: not built: ${made.output} ${made.error}".replace("\r\n", " / ").replace("\n", " / "))
         continue
@@ -80,7 +90,7 @@ fun checkSnippyPrograms(folderName : string, childVariable : string, title : str
     }
     val run = Process.run(command, directory = folder, environment = asChild)
     clean()
-    if (exes != null) { exes!!.resolve(p.nameWithoutExtension + ".exe").deleteIfExists() }
+    if (exes != null) { gone(exes!!.resolve(p.nameWithoutExtension + ".exe")) }
     val output = run.output.replace("\r\n", "\n")
     val expected = folder.resolve(p.name + ".out").readText()
     val err = summary(run.exitCode, run.error)
@@ -91,7 +101,11 @@ fun checkSnippyPrograms(folderName : string, childVariable : string, title : str
       differ.add("${p.name}: output from ${at}: ${output[at..<Math.min(output.size, at + 60)]} | ${expected[at..<Math.min(expected.size, at + 60)]}; errors: ${err.replace("\n", " / ")} | ${expectedErr.replace("\n", " / ")}")
     }
   }
-  if (exes != null) { exes!!.deleteRecursively() }
+  // The folder of built programs gone at the end, given a few seconds for what is still held.
+  if (exes != null) {
+    val started = Instant.now()
+    while (!exes!!.deleteRecursively() and Instant.now() - started < 5.seconds) { }
+  }
   if (differ.isEmpty()) { print("$title: all as CPython's") } else {
     print("$title: ${differ.size} of ${programs.size} differ")
     for d in differ { print("  " + d) }

@@ -54,6 +54,7 @@ namespace {
 
 struct ScriptHost;
 struct HostKeeper;
+struct RunHold;
 
 // A script compiled: what a start runs. For one with a VM of its own, its program's image,
 // which the start reads into that VM; for one compiled in a ScriptVM, its modules are that VM's
@@ -134,6 +135,7 @@ struct ScriptRun {
     std::string valueRefused;        // why that value could not be copied over (asked for, it says so)
     std::shared_ptr<Message> modules;  // the host's modules, by name (part 5.4, step 4)
     std::shared_ptr<Message> hook;     // the host's statement hook
+    std::weak_ptr<RunHold> hold;       // what keeps it going for the program (RunHold)
 };
 
 // A handle: what one side's object or function stands for on the other side.
@@ -141,6 +143,7 @@ struct Handle {
     std::weak_ptr<ScriptRun> run;
     Side owner;
     int64_t id;
+    std::shared_ptr<RunHold> hold;  // the program's handle of one of the script's objects keeps it going
 };
 
 // The script a host's VM is starting, for its `api` (__script.api), read as its top level runs.
@@ -210,7 +213,7 @@ T* resourceOf(VM& vm, Value v, const char* kind, const char* what) {
 std::shared_ptr<const CompiledScript>& compiledOf(VM& vm, Value v) {
     return *resourceOf<std::shared_ptr<const CompiledScript>>(vm, v, "script", "a compiled script");
 }
-std::shared_ptr<ScriptRun>& runOf(VM& vm, Value v) { return *resourceOf<std::shared_ptr<ScriptRun>>(vm, v, "running script", "a running script"); }
+std::shared_ptr<ScriptRun>& runOf(VM& vm, Value v);  // below RunningResource
 
 // What keeps a ScriptVM going: held by the program's ScriptVM, by each script compiled in it and
 // so by each started there. As the last of them goes, nothing can give it a script or call one
@@ -240,19 +243,35 @@ HostKeeper::~HostKeeper() { stopHost(*host); }
 // A ScriptVM the program no longer reaches: let go of, stopped once no script of it is held either.
 void releaseHost(int64_t id) { delete reinterpret_cast<std::shared_ptr<HostKeeper>*>(id); }
 
-// A running script the program no longer reaches: stopped, as nothing can call it any more;
-// in a ScriptVM, it alone, which ends it there (the VM going on for the others).
-void releaseRun(int64_t id) {
-    auto* run = reinterpret_cast<std::shared_ptr<ScriptRun>*>(id);
-    ScriptHost& host = *(*run)->host;
-    if (host.shared) {
-        std::lock_guard<std::mutex> hold(host.mutex);
-        (*run)->ended = true;
-    } else {
-        stopHost(host);
+// What keeps a run going for the program: its RunningScript, and each handle the program holds
+// of one of the script's objects (what it gives, a function it handed over). Once the program
+// reaches none of them, nothing can call the script any more: it is stopped; in a ScriptVM, it
+// alone, which ends it there (the VM going on for the others). Until 2026-11-25 the
+// RunningScript alone kept it: `start().gives` kept, the RunningScript let go of, and the next
+// collection ended the script under the object it gave (tests/scripts_snippy_edge.ww under GC
+// stress). stop() still ends it at once.
+struct RunHold {
+    std::shared_ptr<ScriptRun> run;
+    ~RunHold() {
+        if (run == nullptr || run->host == nullptr) return;  // never started
+        ScriptHost& host = *run->host;
+        if (host.shared) {
+            std::lock_guard<std::mutex> hold(host.mutex);
+            run->ended = true;
+        } else {
+            stopHost(host);
+        }
     }
-    delete run;
-}
+};
+
+// What a RunningScript holds: its run, and its share of keeping it going.
+struct RunningResource {
+    std::shared_ptr<ScriptRun> run;
+    std::shared_ptr<RunHold> hold;
+};
+
+void releaseRun(int64_t id) { delete reinterpret_cast<RunningResource*>(id); }
+std::shared_ptr<ScriptRun>& runOf(VM& vm, Value v) { return resourceOf<RunningResource>(vm, v, "running script", "a running script")->run; }
 
 // The handles a side has given in a run, let go of as the run ends there.
 void forgetHandles(VM& vm, const ScriptRun* run) {
@@ -335,7 +354,7 @@ struct Ways final : HandleWays {
             if (found == vm.scriptHandles.end()) throw vm.runtimeError(Thrown::IllegalStateException, "a handle came back for something no longer held");
             return found->second.value;
         }
-        auto* handle = new Handle{run, me == kProgram ? kScript : kProgram, id};
+        auto* handle = new Handle{run, me == kProgram ? kScript : kProgram, id, me == kProgram ? run->hold.lock() : nullptr};
         const Value resource = Value::object(vm.alloc<ObjResource>("script handle", reinterpret_cast<int64_t>(handle), &releaseHandle));
         TempRoot keep(vm, resource);
         if (function) {
@@ -1427,6 +1446,10 @@ void registerScriptsHere(VM& vm) {
         std::shared_ptr<const CompiledScript> compiled = compiledOf(vm, args[0]);
         auto run = std::make_shared<ScriptRun>();
         run->compiled = compiled;
+        // Made first: what its top level hands the program while it starts keeps it going too.
+        auto keeping = std::make_shared<RunHold>();
+        keeping->run = run;
+        run->hold = keeping;
         std::shared_ptr<ScriptHost> host;
         if (compiled->image.empty()) {
             if (!args[3].isNull())
@@ -1473,7 +1496,7 @@ void registerScriptsHere(VM& vm) {
             forgetHandles(vm, run.get());
             return failurePair(vm, failure, limited);
         }
-        auto* kept = new std::shared_ptr<ScriptRun>(run);
+        auto* kept = new RunningResource{run, keeping};
         return Value::object(vm.alloc<ObjResource>("running script", reinterpret_cast<int64_t>(kept), &releaseRun));
     });
 
