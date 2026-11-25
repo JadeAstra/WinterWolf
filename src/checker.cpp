@@ -8583,13 +8583,16 @@ struct Checker::Impl {
     // A call of it on another receiver, `n.next.last()` in fun Node.last(), or `other.size()` in
     // a method nothing overrides (8.4c): a loop too, which puts the receiver where `this` was.
     std::unordered_map<const CallExpr*, FuncInfo*> selfCallsOn;
-    // Script.compile and Script.load, ScriptVM.compile and ScriptVM.load, the standard library's
-    // (the scripting plan): calls the compiler gives the contract of the interfaces they name.
+    // Script.compile and Script.load, ScriptVM.compile and ScriptVM.load, Compiler.compile, the
+    // standard library's (the scripting plan): calls the compiler gives the contract of the
+    // interfaces they name.
     std::unordered_set<const CallExpr*> scriptCompileCalls;
     void noteScriptCompile(const FuncInfo* f, const CallExpr& c) {
         if (f == nullptr || f->owner == nullptr || f->unit == nullptr || !f->unit->prelude) return;
         const std::string& owner = f->owner->name;
-        if ((owner == "Script" || owner == "ScriptVM") && (f->name == "compile" || f->name == "load")) scriptCompileCalls.insert(&c);
+        // Compiler.compile too (the Snippy plan, part 5.4: the same options in all three places).
+        if (((owner == "Script" || owner == "ScriptVM") && (f->name == "compile" || f->name == "load")) || (owner == "Compiler" && f->name == "compile"))
+            scriptCompileCalls.insert(&c);
     }
 
     void noteSelfCall(FuncInfo* f, const CallExpr& c) {

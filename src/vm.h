@@ -928,6 +928,10 @@ public:
 
     // Runs a module's top-level code and returns its result. Throws WwThrow or WwExit.
     Value runModule(int index);
+    // The same from code already running (Compiler.compile's start, the Snippy plan's part 5.4):
+    // a call, so that what it throws reaches the caller's handlers, where runModule, a program's
+    // top level, gives up the whole stack.
+    Value runModuleNested(int index);
     // Calls a function of the standard library's by its name, with no arguments, once the
     // library is loaded: what a worker the library starts runs (Worker("std:__name")). An
     // IllegalStateException where it has no such function.

@@ -24,8 +24,9 @@ bool isSnippyPath(const std::string& path);
 // `script`: made to run as a script's or compiled code's (the Snippy plan, part 5.4): its top level run
 // without ending the process, its last expression kept as what it gives, a function for each of
 // its top-level defs and classes (__py_name) that the program calls by name.
+// `exposed`: for a script, the WinterWolf names it sees as globals ("v:api;c:RoomType").
 std::string translateSnippy(const std::string& path, const std::string& name, const std::string& source, bool main,
-                            bool script = false);
+                            bool script = false, const std::string& exposed = "");
 // The files of Snippy's translator (lib/Snippy, its Text and Translator folders): what a Snippy
 // file is made into depends on them, as on the file itself.
 std::vector<std::string> snippyTranslatorFiles();

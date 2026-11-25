@@ -9899,7 +9899,7 @@ std::string contractProxies(const std::vector<StmtPtr>& statements) {
 // in the contract (a hook a script may leave out) is the script's where it declares one of that
 // name (`declared`), and the contract's own otherwise.
 std::string contractGives(const std::vector<StmtPtr>& statements, const std::string& gives, std::string& why,
-                          const std::function<bool(const std::string&)>& declared) {
+                          const std::function<bool(const std::string&)>& declared, bool snippy) {
     const auto interfaces = contractInterfaces(statements);
     auto found = interfaces.find(gives);
     if (found == interfaces.end()) {
@@ -9915,6 +9915,9 @@ std::string contractGives(const std::vector<StmtPtr>& statements, const std::str
     std::unordered_set<const ClassStmt*> seen;
     abstractMembers(*found->second, interfaces, methods, properties, why, seen);
     std::string helpers, object = "internal val __scriptGives : " + gives + " = object : " + gives + " {\n";
+    // A Snippy script's (part 5.4, step 3): its functions are __py_name, what they give cast to the
+    // member's type, and each checked as it loads to take as many arguments (pyScriptCheckGives).
+    std::string checkNames, checkCounts;
     int n = 0;
     for (const FunctionDecl* m : methods) {
         if (!m->isAbstract && !declared(m->name)) continue;
@@ -9922,9 +9925,24 @@ std::string contractGives(const std::vector<StmtPtr>& statements, const std::str
         const bool unit = !m->returnType.present() || m->returnType.name == "unit";
         const std::string tps = m->typeParams.empty() ? std::string() : typeParamsSource(m->typeParams, true) + " ";
         const std::string result = unit ? std::string() : " : " + typeSource(m->returnType);
-        helpers += "internal fun " + tps + helper + parametersSource(*m) + result + " => " + m->name + "(" + argumentsSource(*m) + ")\n";
+        if (snippy) {
+            const std::string call = "__py_" + m->name + "(" + argumentsSource(*m) + ")";
+            helpers += "internal fun " + tps + helper + parametersSource(*m) + result +
+                       (unit ? " { " + call + " }\n" : " => " + call + " as " + typeSource(m->returnType) + "\n");
+            checkNames += std::string(checkNames.empty() ? "" : ", ") + "\"" + m->name + "\"";
+            checkCounts += std::string(checkCounts.empty() ? "" : ", ") + std::to_string(m->params.size());
+        } else {
+            helpers += "internal fun " + tps + helper + parametersSource(*m) + result + " => " + m->name + "(" + argumentsSource(*m) + ")\n";
+        }
         object += "  override fun " + tps + m->name + parametersSource(*m) + result + " => " + helper + "(" + argumentsSource(*m) + ")\n";
     }
+    if (snippy && !properties.empty()) {
+        why = "a Snippy script cannot give " + gives + ", which has a property (" + properties[0]->name + ")";
+        return "";
+    }
+    if (snippy)
+        return "import Snippy.Runtime.*\n" + helpers + object + "}\npyScriptCheckGives(__pymodule(), \"" + gives + "\", [" + checkNames +
+               "], [" + checkCounts + "])\n";
     for (const VarStmt* p : properties) {
         const std::string helper = "__scriptGives" + std::to_string(n++) + "_" + p->name;
         helpers += "internal fun " + helper + "() : " + typeSource(p->type) + " => " + p->name + "\n";
@@ -10036,9 +10054,13 @@ int CompilerSession::compileScript(const std::string& source, const std::string&
         }
         // What the contract and its proxies declared is not the script's own.
         for (const auto& [n, global] : ns->names) contractNames.insert(n);
-        // Snippy's source made into WinterWolf's first; the script's own unit gives its last
-        // expression (RunningScript.value).
-        const std::string text = snippy ? translateSnippy(name, name, source, false, true) : source;
+        // Snippy's source made into WinterWolf's first, seeing its api and its contract's classes
+        // as globals; the script's own unit gives its last expression (RunningScript.value).
+        std::string exposed;
+        if (snippy)
+            for (const std::string& n : contractNames)
+                if (n.rfind("__", 0) != 0) exposed += (exposed.empty() ? "" : ";") + std::string(n == "api" ? "v:" : "c:") + n;
+        const std::string text = snippy ? translateSnippy(name, name, source, false, true, exposed) : source;
         lastValue_ = true;
         try {
             entry = unit(text, name, key);
@@ -10050,14 +10072,15 @@ int CompilerSession::compileScript(const std::string& source, const std::string&
         if (contract != nullptr && !gives.empty()) {
             // Each member it gives, written in the script: a name missing is told as such, before the
             // object that calls them is checked against the interface.
+            const std::string prefix = snippy ? "__py_" : "";
             for (const std::string& member : contractGivesNames(*contract, gives))
-                if (auto found = ns->names.find(member); found == ns->names.end() || !found->second.declared)
+                if (auto found = ns->names.find(prefix + member); found == ns->names.end() || !found->second.declared)
                     throw CompileError(name, 1, 1, "the script gives " + gives + ", whose " + member + " it does not declare");
             std::string why;
             const std::string glue = contractGives(*contract, gives, why, [&](const std::string& member) {
-                auto known = ns->names.find(member);
+                auto known = ns->names.find(prefix + member);
                 return known != ns->names.end() && known->second.declared && contractNames.count(member) == 0;
-            });
+            }, snippy);
             if (!why.empty()) throw CompileError(name, 1, 1, why);
             unit(glue, name + " (as " + gives + ")", "<script gives>" + name + suffix);
         }
@@ -10122,7 +10145,15 @@ int CompilerSession::compileHere(const std::string& source, const std::string& n
     try {
         if (contract != nullptr && !api.empty())
             unit(importContract + "internal val api : " + api + " = __hereApi() as " + api + "\n", name + " (api)", "<here api>" + name + suffix, false);
-        const std::string text = snippy ? translateSnippy(name, name, source, false, true) : source;
+        // A Snippy one sees its api and the contract's classes as globals.
+        std::string exposed;
+        if (snippy && contract != nullptr) {
+            if (!api.empty()) exposed = "v:api";
+            if (const std::vector<StmtPtr>* declared = statementsOf(contract->file))
+                for (const StmtPtr& st : *declared)
+                    if (st->kind == StmtKind::Class) exposed += (exposed.empty() ? "" : ";") + std::string("c:") + static_cast<const ClassStmt&>(*st).name;
+        }
+        const std::string text = snippy ? translateSnippy(name, name, source, false, true, exposed) : source;
         lastValue_ = true;
         try {
             entry = unit(text, name, key, true);
@@ -10134,14 +10165,15 @@ int CompilerSession::compileHere(const std::string& source, const std::string& n
         if (contract != nullptr && !gives.empty()) {
             const std::vector<StmtPtr>* declared = statementsOf(contract->file);
             if (declared == nullptr) throw CompileError(name, 1, 1, "the contract " + contractName + " cannot be read again");
+            const std::string prefix = snippy ? "__py_" : "";
             for (const std::string& member : contractGivesNames(*declared, gives))
-                if (auto found = ns->names.find(member); found == ns->names.end() || !found->second.declared)
+                if (auto found = ns->names.find(prefix + member); found == ns->names.end() || !found->second.declared)
                     throw CompileError(name, 1, 1, "the code gives " + gives + ", whose " + member + " it does not declare");
             std::string why;
             const std::string glue = contractGives(*declared, gives, why, [&](const std::string& member) {
-                auto known = ns->names.find(member);
+                auto known = ns->names.find(prefix + member);
                 return known != ns->names.end() && known->second.declared && member != "api";
-            });
+            }, snippy);
             if (!why.empty()) throw CompileError(name, 1, 1, why);
             unit(importContract + glue, name + " (as " + gives + ")", "<here gives>" + name + suffix, false);
         }

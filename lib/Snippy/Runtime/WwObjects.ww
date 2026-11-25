@@ -1,0 +1,177 @@
+import Snippy.Text.*
+// WinterWolf's objects reached from Snippy (the Snippy plan, part 5.4, step 3): a script's api, a
+// contract's data, what the program gives it. An attribute Python does not have is looked for in
+// the object's class: a method comes back as a callable (Python's arguments made WinterWolf's, by
+// position or by the parameters' names, a whole number given where a float is asked taken as one;
+// what it gives made Python's), a field as its value. A WinterWolf class Python is given
+// (pyWwClass) is called to make an object, by position or by name, defaults for what is left out.
+
+// What a WinterWolf member threw, as Python raises it: the exception Snippy makes of it.
+internal fun __pyWwFailed(e : InvocationTargetException) : PyError {
+  val cause = e.cause ?: e
+  if (cause is PyError) { return cause as PyError }
+  return PyError(pyCaught(cause))
+}
+
+// Whether `o` is a WinterWolf object Python has no type of its own for.
+fun pyIsForeign(o : any?) : bool {
+  if (o == null or o is PyIdentified or o is string or o is int or o is float or o is bool or o is Bytes or o is BigInt or o is Complex) { return false }
+  if (o is List or o is Map or o is Set) { return false }
+  return __pyForeignTypes[o#.name] === pyTypeOf(o)
+}
+
+// The attribute `name` of a WinterWolf object, or pyUnbound.
+fun pyWwAttr(o : any?, name : string) : any? {
+  if (!pyIsForeign(o)) { return pyUnbound }
+  val cls = o#
+  val forms = cls.methods.filter { it.name == name }
+  if (forms.isNotEmpty()) {
+    return PyBuiltin(name, { args, kw -> __pyWwCallMethod(o, cls.name, name, forms, args, kw) })
+  }
+  val field = cls.field(name)
+  if (field != null) {
+    try {
+      return pyFromWinterWolf(field!!.get(o))
+    } catch (e : InvocationTargetException) {
+      throw __pyWwFailed(e)
+    }
+  }
+  return pyUnbound
+}
+
+// A field of a WinterWolf object set from Python: true where it has one that may be set.
+fun pyWwSetAttr(o : any?, name : string, value : any?) : bool {
+  if (!pyIsForeign(o)) { return false }
+  val field = o#.field(name)
+  if (field == null or !field!!.isMutable) { return false }
+  try {
+    field!!.set(o, __pyWwArgument(field!!.type, value))
+  } catch (e : InvocationTargetException) {
+    throw __pyWwFailed(e)
+  }
+  return true
+}
+
+// The arguments of a call, by position, then those given by name in their places.
+internal fun __pyWwArguments(what : string, parameters : List<Parameter>, args : List<any?>, kw : List<string>?) : List<any?> {
+  val npos = kw == null ? args.size : args.size - kw!!.size
+  val out : open List<any?> = []
+  for i in 0..<npos {
+    if (i >= parameters.size) { throw pyTypeError("$what() takes ${parameters.size} positional arguments but $npos were given") }
+    out.add(__pyWwArgument(parameters[i].type, args[i]))
+  }
+  if (kw != null) {
+    // By name: each in its place, none past a place left empty.
+    val named : open Map<string, any?> = {:}
+    for (i, k) in kw!!.withIndex() { named[k] = args[npos + i] }
+    for name in named.keys {
+      if (!parameters.any { it.name == name }) { throw pyTypeError("$what() got an unexpected keyword argument '$name'") }
+    }
+    var i = npos
+    while (i < parameters.size and parameters[i].name in named.keys) {
+      out.add(__pyWwArgument(parameters[i].type, named[parameters[i].name]))
+      i++
+    }
+    if (out.size - npos < named.size) { throw pyTypeError("$what() takes its arguments in order: give those before ${named.keys.first()} too") }
+  }
+  return out
+}
+
+// A Python value as the WinterWolf value a parameter of `type` takes.
+internal fun __pyWwArgument(type : Class, value : any?) : any? {
+  if (type.name == "float" and value is int) { return (value as int).toFloat() }
+  if (value is PyCallable and !(value is PyType) and type.name.startsWith("(")) { return __pyWwFunction(value, __pyWwArity(type.name)) }
+  return pyToWinterWolf(value)
+}
+
+// A Python callable given where WinterWolf takes a function: one of as many parameters as the
+// function's type has, each argument made Python's, what it gives made WinterWolf's.
+internal fun __pyWwFunction(f : any?, arity : int) : any {
+  return when (arity) {
+    0 -> ({ -> __pyWwBack(f, []) })
+    1 -> ({ a : any? -> __pyWwBack(f, [a]) })
+    2 -> ({ a : any?, b : any? -> __pyWwBack(f, [a, b]) })
+    3 -> ({ a : any?, b : any?, c : any? -> __pyWwBack(f, [a, b, c]) })
+    else -> ({ a : any?, b : any?, c : any?, d : any? -> __pyWwBack(f, [a, b, c, d]) })
+  }
+}
+
+internal fun __pyWwBack(f : any?, args : List<any?>) : any? {
+  val given : open List<any?> = []
+  for a in args { given.add(pyFromWinterWolf(a)) }
+  return pyToWinterWolf(pyCallV(f, given, null))
+}
+
+// How many parameters the function type named `name` ("(int, string) -> unit") has.
+internal fun __pyWwArity(name : string) : int {
+  var depth = 0
+  var count = 0
+  var any = false
+  for c in name {
+    if (c == '(' or c == '<' or c == '[') {
+      depth += 1
+      continue
+    }
+    if (c == ')' or c == '>' or c == ']') {
+      depth -= 1
+      if (depth == 0) { break }
+      continue
+    }
+    if (depth == 1 and c == ',') { count += 1 }
+    if (depth >= 1 and c != ' ') { any = true }
+  }
+  return any ? count + 1 : 0
+}
+
+internal fun __pyWwCallMethod(o : any?, owner : string, name : string, forms : List<Method>, args : List<any?>, kw : List<string>?) : any? {
+  val n = args.size
+  var chosen : Method? = null
+  for m in forms {
+    val required = m.parameters.count { !it.isOptional }
+    if (n >= required and n <= m.parameters.size) {
+      chosen = m
+      break
+    }
+  }
+  if (chosen == null) { chosen = forms[0] }
+  val given = __pyWwArguments("$owner.$name", chosen!!.parameters, args, kw)
+  try {
+    return pyFromWinterWolf(chosen!!.call(o, *given))
+  } catch (e : InvocationTargetException) {
+    throw __pyWwFailed(e)
+  } catch (e : IllegalArgumentException) {
+    throw pyTypeError(e.message ?: "$owner.$name(): wrong arguments")
+  }
+}
+
+// A WinterWolf class as Python callable: calling it makes an object of it.
+fun pyWwClass(cls : Class) : PyBuiltin {
+  return PyBuiltin(cls.name, { args, kw ->
+    val n = kw == null ? args.size : args.size - kw!!.size
+    var made : any? = null
+    var done = false
+    for c in cls.constructors {
+      if (n > c.parameters.size) { continue }
+      val byName : open Map<string, any?> = {:}
+      for i in 0..<n { byName[c.parameters[i].name] = __pyWwArgument(c.parameters[i].type, args[i]) }
+      if (kw != null) {
+        for (i, k) in kw!!.withIndex() {
+          val p = c.parameters.firstOrNull { it.name == k }
+          if (p == null) { throw pyTypeError("${cls.name}() got an unexpected keyword argument '$k'") }
+          byName[k] = __pyWwArgument(p!!.type, args[n + i])
+        }
+      }
+      try {
+        made = c.callBy(byName)
+        done = true
+        break
+      } catch (e : InvocationTargetException) {
+        throw __pyWwFailed(e)
+      } catch (e : IllegalArgumentException) {
+        throw pyTypeError(e.message ?: "${cls.name}(): wrong arguments")
+      }
+    }
+    if (!done) { throw pyTypeError("${cls.name}() takes no ${n} positional arguments") }
+    pyFromWinterWolf(made)
+  })
+}

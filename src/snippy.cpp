@@ -95,17 +95,18 @@ bool isSnippyPath(const std::string& path) {
 // whose module is __main__ and runs as the program starts; `script` for a script's or compiled
 // code's (compiler.h). A SyntaxError is a CompileError.
 std::string translateSnippy(const std::string& path, const std::string& name, const std::string& source, bool main,
-                            bool script) {
+                            bool script, const std::string& exposed) {
     std::lock_guard<std::mutex> one(translating);
     Translator& t = translator();
     if (!t.failure.empty()) throw CompileError(name, 1, 1, t.failure);
     VM& vm = *t.vm;
-    Value args[4] = {vm.str(source), vm.str(path), Value::boolean(main), Value::boolean(script)};
+    Value args[5] = {vm.str(source), vm.str(path), Value::boolean(main), Value::boolean(script), vm.str(exposed)};
     TempRoot keepSource(vm, args[0]);
     TempRoot keepPath(vm, args[1]);
+    TempRoot keepExposed(vm, args[4]);
     std::string made;
     try {
-        const Value out = vm.call(t.translate, 4, args);
+        const Value out = vm.call(t.translate, 5, args);
         made = asString(out)->utf8();
     } catch (WwThrow& thrown) {
         std::string text;

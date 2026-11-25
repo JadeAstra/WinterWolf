@@ -1159,6 +1159,15 @@ Value VM::runModule(int index) {
     return execute(program_->modules[static_cast<size_t>(index)]);
 }
 
+Value VM::runModuleNested(int index) {
+    if (index == 0) return Value::null();
+    loaded_[static_cast<size_t>(index)] = true;
+    const FunctionProto* proto = program_->modules[static_cast<size_t>(index)];
+    ObjClosure* closure = alloc<ObjClosure>(proto, proto->upvalues.size());
+    TempRoot keep(*this, Value::object(closure));
+    return call(Value::object(closure), 0, nullptr);
+}
+
 Value VM::execute(const FunctionProto* proto) {
     try {
         ObjClosure* closure = alloc<ObjClosure>(proto, proto->upvalues.size());

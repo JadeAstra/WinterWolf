@@ -1,0 +1,114 @@
+// The edge between Snippy and WinterWolf (the Snippy plan, part 5.4, step 3): a Snippy mod beside a
+// WinterWolf one in each of the three places, given the game as its api, making the contract's
+// data, giving ModHooks; WinterWolf's values made Python's and back; a Snippy gives checked as it
+// loads; WinterWolf importing a Snippy module.
+import scripts.mods_contract.*
+import "edge/helper.py" as helper
+import Snippy.Runtime.*
+
+class Ship(val kind : string, var x : float, var y : float)
+
+class Game : ModApi {
+  val rooms : open Map<string, RoomType> = {:}
+  val ships : open List<Ship> = []
+  val owned : open Map<int, int> = {:}
+  val logged : open List<string> = []
+  override fun registerRoomType(id : string, room : RoomType) { rooms[id] = room }
+  override fun spawnShip(kind : string, x : float, y : float) : int {
+    ships.add(Ship(kind, x, y))
+    return ships.size - 1
+  }
+  override fun giveShip(player : int, ship : int) : bool {
+    owned[player] = ship
+    return true
+  }
+  override fun playerShip(player : int) : int? => owned[player]
+  override fun shipsOfType(kind : string) : List<int> => (0 ..< ships.size).filter { ships[it].kind == kind }
+  override fun placeShip(ship : int, x : float, y : float) {
+    ships[ship].x = x
+    ships[ship].y = y
+  }
+  override fun log(text : string) { logged.add(text) }
+}
+
+val core = """
+api.registerRoomType("cockpit", RoomType("Cockpit", "#2a9d78", helm = true))
+api.registerRoomType("hall", RoomType("Hall", "#6b7480"))
+
+fun onStart() {
+  api.spawnShip("frigate", 30.0, 0.0)
+  api.log("a derelict frigate drifts nearby")
+}
+
+fun onPlayerJoin(player : int) {
+  val ship = api.spawnShip("skiff", -30.0, (player - 1) * 16.0)
+  api.giveShip(player, ship)
+  api.log("player " + player + " launched in a skiff")
+}
+"""
+
+// The Earthlings mod, written in Snippy: its cockpit replaces the core's.
+val earthlings = """
+api.registerRoomType("cockpit", RoomType("Bridge", "#3355aa", helm=True))
+
+def onPlayerJoin(player):
+    skiff = api.playerShip(player)
+    frigates = api.shipsOfType("frigate")
+    if skiff is None or not frigates:
+        return
+    api.placeShip(skiff, 25, 0)
+    api.log(f"player {player} starts beside the frigate")
+
+def onBoard(player, ship):
+    api.log(f"player {player} boarded ship {ship}, of {len(api.shipsOfType('skiff'))} skiffs")
+
+def describe():
+    return "Earthlings"
+"""
+
+val shared = ScriptVM()
+fun make(where : string, source : string, name : string) : Script throws ScriptError {
+  if (where == "Script") { return Script.compile(source, name = name, api = ModApi#, gives = ModHooks#) }
+  if (where == "ScriptVM") { return shared.compile(source, name = name, api = ModApi#, gives = ModHooks#) }
+  return Compiler.compile(source, name = name, api = ModApi#, gives = ModHooks#)
+}
+for where in ["Script", "ScriptVM", "Compiler"] {
+  val game = Game()
+  val mods : open List<ModHooks> = []
+  for (name, source) in [Pair("core.ww", core), Pair("earthlings.py", earthlings)] {
+    mods.add(make(where, source, where + "_" + name).start(api = game).gives as ModHooks)
+  }
+  for (mod in mods) { mod.onStart() }
+  for (mod in mods) { mod.onPlayerJoin(1) }
+  for (mod in mods) { mod.onBoard(1, 0) }
+  print(where, game.rooms["cockpit"], game.logged)
+  print(where, game.ships.map { it.kind + " " + it.x + " " + it.y }, mods.map { it.describe() })
+}
+// expect: Script RoomType(name="Bridge", color="#3355aa", helm=true) ["a derelict frigate drifts nearby", "player 1 launched in a skiff", "player 1 starts beside the frigate", "player 1 boarded ship 0, of 1 skiffs"]
+// expect: Script ["frigate 30.0 0.0", "skiff 25.0 0.0"] ["a mod", "Earthlings"]
+// expect: ScriptVM RoomType(name="Bridge", color="#3355aa", helm=true) ["a derelict frigate drifts nearby", "player 1 launched in a skiff", "player 1 starts beside the frigate", "player 1 boarded ship 0, of 1 skiffs"]
+// expect: ScriptVM ["frigate 30.0 0.0", "skiff 25.0 0.0"] ["a mod", "Earthlings"]
+// expect: Compiler RoomType(name="Bridge", color="#3355aa", helm=true) ["a derelict frigate drifts nearby", "player 1 launched in a skiff", "player 1 starts beside the frigate", "player 1 boarded ship 0, of 1 skiffs"]
+// expect: Compiler ["frigate 30.0 0.0", "skiff 25.0 0.0"] ["a mod", "Earthlings"]
+
+// A Snippy gives checked as it loads: a hook taking other than the interface's arguments.
+for where in ["Script", "Compiler"] {
+  try {
+    make(where, "def onBoard(player):\n    pass\n", where + "_short.py").start(api = Game())
+  } catch (e : ScriptException) {
+    print(e.message!!.split("\n")[0])
+  }
+}
+// expect: Script_short.py: the script gives ModHooks, whose onBoard takes 2 arguments; the script's takes 1
+// expect: Compiler_short.py: the script gives ModHooks, whose onBoard takes 2 arguments; the script's takes 1
+// A WinterWolf object's member it does not have: Python's AttributeError.
+try { Compiler.compile("api.fly()\n", name = "nofly.py", api = ModApi#).start(api = Game()) } catch (e : ScriptException) { print(e.message!!.split("\n").last()) }
+// expect: AttributeError: 'Game' object has no attribute 'fly'
+
+// WinterWolf importing a Snippy module: its functions and classes by their names, values made
+// WinterWolf's both ways, its objects reached by snippyCall and snippyGet.
+print(helper.double(21), helper.double("ab"), helper.summary({"b": 2, "a": 1}))   // expect: 42 abab [["a", 1], ["b", 2]]
+val counter = helper.Counter(10)
+print(snippyCall(counter, "bump"), snippyCall(counter, "bump", [5]), snippyGet(counter, "n"))   // expect: 11 16 16
+try { helper.fails("k") } catch (e : ScriptException) { print(e.message!!.split("\n").last()) }   // expect: KeyError: 'k'
+shared.stop()

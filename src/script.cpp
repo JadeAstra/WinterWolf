@@ -1573,7 +1573,7 @@ void registerScriptsHere(VM& vm) {
         ObjList* order = asList(args[0]);
         for (size_t i = 0; i < order->size(); i++) {
             const int module = static_cast<int>(vm.toInt(vm.listGet(order, i), "a module"));
-            const Value made = vm.runModule(module);
+            const Value made = vm.runModuleNested(module);
             if (module == own) given = made;
         }
         return given;

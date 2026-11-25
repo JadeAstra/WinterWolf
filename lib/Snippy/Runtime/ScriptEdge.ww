@@ -94,3 +94,60 @@ fun pyFromWinterWolf(x : any?) : any? {
   }
   return x
 }
+
+// A function or class of a Snippy module WinterWolf imported, called by its name (what the
+// translator makes for an imported module): the runtime started and the module run first, the
+// first time.
+fun pyModuleCall(m : PyModule, name : string, args : List<any?>) : any? {
+  pyInitRuntime()
+  try {
+    pyImportFile(m)
+  } catch (t : Throwable) {
+    throw __pyScriptFailure(t)
+  }
+  return pyScriptCall(m, name, args)
+}
+
+// A Snippy script that gives an interface, checked as it loads (after its top level): each of
+// `names` a function of its module taking as many arguments as `counts` says the interface's
+// member does.
+fun pyScriptCheckGives(m : PyModule, gives : string, names : List<string>, counts : List<int>) {
+  for (i, name) in names.withIndex() {
+    val f = m.get(name)
+    val n = counts[i]
+    if (f === pyUnbound or !pyTruth(pyCallable(f))) {
+      throw ScriptException("the script gives $gives, whose $name it does not declare as a function")
+    }
+    if (f is PyFunction) {
+      val spec = (f as PyFunction).spec
+      val least = spec.positional - ((f as PyFunction).defaults?.size ?: 0)
+      if (n < least or (n > spec.positional and !spec.hasVarargs)) {
+        val takes = least == spec.positional ? "$least" : "$least to ${spec.positional}"
+        throw ScriptException("the script gives $gives, whose $name takes $n argument${n == 1 ? "" : "s"}; the script's takes $takes")
+      }
+    }
+  }
+}
+
+// A Snippy object's method called from WinterWolf, by its name: WinterWolf's arguments made
+// Python's, what it gives made WinterWolf's; what it raises a ScriptException with its traceback.
+//   val c = helper.Counter()          // helper: import "helper.py" as helper
+//   snippyCall(c, "bump")             // 1
+fun snippyCall(o : any?, method : string, args : List<any?> = []) : any? {
+  try {
+    val given : open List<any?> = []
+    for a in args { given.add(pyFromWinterWolf(a)) }
+    return pyToWinterWolf(pyCallV(pyGetAttr(o, method), given, null))
+  } catch (t : Throwable) {
+    throw __pyScriptFailure(t)
+  }
+}
+
+// A Snippy object's attribute, read from WinterWolf, made WinterWolf's.
+fun snippyGet(o : any?, name : string) : any? {
+  try {
+    return pyToWinterWolf(pyGetAttr(o, name))
+  } catch (t : Throwable) {
+    throw __pyScriptFailure(t)
+  }
+}

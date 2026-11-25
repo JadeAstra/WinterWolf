@@ -13,7 +13,9 @@ import Snippy.Text.*
 // __main__ without ending the process (pyRunScript), its last expression kept as what it gives,
 // and for each def and class at its top level a WinterWolf function __py_name the program calls
 // it by. A SyntaxError comes back as "\u{1}line\u{1}column\u{1}SyntaxError: what".
-fun pyTranslate(source : string, path : string, main : bool, script : bool = false) : string {
+// `exposed`, for a script: the WinterWolf names it sees as its module's globals, ";"-separated,
+// each "v:name" (a value: its api) or "c:name" (a class of its contract, called to make one).
+fun pyTranslate(source : string, path : string, main : bool, script : bool = false, exposed : string = "") : string {
   val file = FilePath(path).name
   try {
     val tree = pyParse(source, file)
@@ -21,7 +23,7 @@ fun pyTranslate(source : string, path : string, main : bool, script : bool = fal
     scopes.analyze(tree)
     val problem = scopes.problem
     if (problem != null) { throw problem!! }
-    return PyTranslator(tree, scopes, path, main, script).run()
+    return PyTranslator(tree, scopes, path, main, script, exposed).run()
   } catch (e : PySyntaxError) {
     return "\u{1}${e.line}\u{1}${e.col + 1}\u{1}${e.kind}: ${e.description}"
   }
@@ -112,7 +114,8 @@ internal class __PyCtx(val scope : PyScope, val parent : __PyCtx?) {
   var annHits : string? = null
 }
 
-class PyTranslator(val tree : PyModule, val scopes : PyScopes, val path : string, val main : bool, val script : bool = false) {
+class PyTranslator(val tree : PyModule, val scopes : PyScopes, val path : string, val main : bool, val script : bool = false,
+                   val exposed : string = "") {
   private val out = StringBuilder()
   private var line = 1
   private var sep = false
@@ -148,6 +151,13 @@ class PyTranslator(val tree : PyModule, val scopes : PyScopes, val path : string
   fun run() : string {
     val m = scopes.module
     for name in ["__name__", "__file__", "__doc__"] { m.bound.add(name) }
+    // A script's api and its contract's classes (part 5.4, step 3): globals from the start.
+    val given : open List<Pair<string, bool>> = []
+    for item in exposed.split(";") {
+      if (item.size < 3 or item[1] != ':') { continue }
+      given.add(Pair(item[2..], item[0] == 'c'))
+      m.bound.add(item[2..])
+    }
     // The module's annotations: its __annotate__, or under `from __future__ import annotations`
     // its __annotations__; and __conditional_annotations__, the set of those run, for at module
     // level every annotation counts only once run (as CPython has it: a module may be asked for
@@ -163,6 +173,10 @@ class PyTranslator(val tree : PyModule, val scopes : PyScopes, val path : string
     cx = __PyCtx(m, null)
     out.append("private fun f0__module_() {")
     emit("g___name__ = ${moduleVal}.name; g___file__ = ${moduleVal}.file; g___doc__ = null")
+    for (name, isClass) in given {
+      emit(isClass ? "g_${pyMangle(name)} = pyWwClass(${name}#)" : "g_${pyMangle(name)} = ${name}")
+      cx.sure.add(name)
+    }
     cx.sure.addAll(["__name__", "__file__", "__doc__"])
     if (tree.body.isNotEmpty() and tree.body[0] is PyExprStmt and (tree.body[0] as PyExprStmt).value is PyConstant and
         ((tree.body[0] as PyExprStmt).value as PyConstant).value is string) {
@@ -207,7 +221,16 @@ class PyTranslator(val tree : PyModule, val scopes : PyScopes, val path : string
         if (named == null or !__pyPlainName(named!!)) { continue }
         sb.append("; fun __py_${named!!}(vararg args : any?) : any? => pyScriptCall($moduleVal, ${wwString(named!!)}, args)")
       }
+      sb.append("; fun __pymodule() : PyModule => $moduleVal")
       sb.append("; pyRunScript($moduleVal)")
+    } else if (!main) {
+      // Imported by WinterWolf (part 5.4, step 3): its defs and classes, each a function of
+      // WinterWolf's by the same name, the module run on the first call.
+      for st in tree.body {
+        val named = st is PyFunctionDef ? (st as PyFunctionDef).name : st is PyClassDef ? (st as PyClassDef).name : null
+        if (named == null or !__pyPlainName(named!!) or !__pyWwVisible(named!!) or imports.values.contains(named!!)) { continue }
+        sb.append("; fun ${named!!}(vararg args : any?) : any? => pyModuleCall($moduleVal, ${wwString(named!!)}, args)")
+      }
     }
     out.append(sb.toString())
     val first = StringBuilder()
@@ -1644,6 +1667,22 @@ class PyTranslator(val tree : PyModule, val scopes : PyScopes, val path : string
 }
 
 // `s` as a WinterWolf string literal.
+// A Python name WinterWolf code may call an imported module's function by: none of WinterWolf's
+// words, and none of the names what a module is made into declares itself.
+internal val __pyWwWords : Set<string> = setOf("val", "var", "fun", "class", "this", "super", "return", "if", "else", "while", "for",
+  "in", "break", "continue", "true", "false", "null", "try", "catch", "throw", "import", "is", "and", "or", "when", "as", "object",
+  "interface", "enum", "data", "value", "open", "override", "abstract", "private", "internal", "static", "init", "it", "op",
+  "framesOf", "vararg", "suspend", "external", "const", "lazy", "inline", "tail", "accepts", "default", "throws")
+internal fun __pyWwVisible(name : string) : bool {
+  if (name in __pyWwWords or name.startsWith("__") or name.startsWith("g_") or name.startsWith("pyModule_")) { return false }
+  if (name.size > 2 and name.startsWith("py") and name[2] >= 'A' and name[2] <= 'Z') { return false }
+  // c12, f3_name, cb4: the translator's own.
+  var i = 0
+  while (i < name.size and name[i] >= 'a' and name[i] <= 'z') { i += 1 }
+  if (i > 0 and i < name.size and name[i] >= '0' and name[i] <= '9') { return false }
+  return true
+}
+
 // A Python name WinterWolf can write after __py_ as it is: letters, digits and _ of ASCII.
 internal fun __pyPlainName(name : string) : bool {
   for c in name { if (!((c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or (c >= '0' and c <= '9') or c == '_')) { return false } }
