@@ -1,0 +1,171 @@
+import Snippy.Text.*
+// fnmatch and glob (the Snippy plan, part 5.3, step 6), over std's Glob: the patterns made into
+// regular expressions as CPython's fnmatch.translate and glob.translate make them, the same text,
+// and the paths found as glob.glob finds them.
+
+// ---- fnmatch ----
+
+// A pattern's Glob for names, made once: a str pattern's own, a bytes pattern's as latin-1 text
+// (CPython's _compile_pattern), kept for the next call with it as lru_cache keeps them.
+internal val __pyFnmatchCache : open Map<string, Glob> = {:}
+
+internal fun __pyLatin1(b : Bytes) : string {
+  var s = ""
+  for i in 0..<b.size { s += b[i].toInt().char.toString() }
+  return s
+}
+
+internal fun __pyFnmatchGlob(pat : any?) : Glob {
+  val text = pat is Bytes ? __pyLatin1(pat as Bytes) : pat is string ? pat as string : null
+  if (text == null) { throw pyTypeError("object of type '${pyTypeName(pat)}' has no len()") }
+  val key = (pat is Bytes ? "b" : "s") + text!!
+  val known = __pyFnmatchCache[key]
+  if (known != null) { return known!! }
+  if (__pyFnmatchCache.size >= 4096) { __pyFnmatchCache.clear() }
+  val made = Glob(text!!, nameOnly = true)
+  __pyFnmatchCache[key] = made
+  return made
+}
+
+// fnmatchcase: `name` matched by `pat`, as re's match takes them (str with str, bytes with bytes).
+fun pyFnmatchCase(name : any?, pat : any?) : bool {
+  val glob = __pyFnmatchGlob(pat)
+  if (name is string) {
+    if (pat is Bytes) { throw pyTypeError("cannot use a bytes pattern on a string-like object") }
+    return glob.matches(name as string)
+  }
+  if (name is Bytes) {
+    if (pat is string) { throw pyTypeError("cannot use a string pattern on a bytes-like object") }
+    return glob.matches(__pyLatin1(name as Bytes))
+  }
+  throw pyTypeError("expected string or bytes-like object, got '${pyTypeName(name)}'")
+}
+
+internal fun __pyNormcase(x : any?) : any? => pyCallM1(__pyOsImport(__pyOsWindows() ? "ntpath" : "posixpath"), "normcase", x)
+
+fun pyFnmatchModule() : PyModule {
+  val v : open Map<string, any?> = {:}
+  v["__all__"] = pyNewList(["filter", "filterfalse", "fnmatch", "fnmatchcase", "translate"])
+  v["fnmatch"] = __pyB("fnmatch") { a ->
+    a.only(["name", "pat"])
+    val name = a.pos.size > 0 ? a.pos[0] : a.get("name", null)
+    val pat = a.pos.size > 1 ? a.pos[1] : a.get("pat", null)
+    pyFnmatchCase(__pyNormcase(name), __pyNormcase(pat))
+  }
+  v["fnmatchcase"] = __pyB("fnmatchcase") { a ->
+    a.only(["name", "pat"])
+    pyFnmatchCase(a.pos.size > 0 ? a.pos[0] : a.get("name", null), a.pos.size > 1 ? a.pos[1] : a.get("pat", null))
+  }
+  fun filtering(fname : string, keep : bool) {
+    v[fname] = __pyB(fname) { a ->
+      a.only(["names", "pat"])
+      val names = a.pos.size > 0 ? a.pos[0] : a.get("names", null)
+      val pat = __pyNormcase(a.pos.size > 1 ? a.pos[1] : a.get("pat", null))
+      val out : open List<any?> = []
+      val it = pyIter(names)
+      while (true) {
+        val name = pyNext(it)
+        if (name === pyEnd) { break }
+        val n = __pyOsWindows() ? __pyNormcase(name) : name
+        if (pyFnmatchCase(n, pat) == keep) { out.add(name) }
+      }
+      pyNewList(out)
+    }
+  }
+  filtering("filter", true)
+  filtering("filterfalse", false)
+  v["translate"] = __pyB("translate") { a ->
+    a.only(["pat"])
+    val pat = a.pos.size > 0 ? a.pos[0] : a.get("pat", null)
+    if (!(pat is string)) { throw pyTypeError("object of type '${pyTypeName(pat)}' has no len()") }
+    Glob.translateName(pat as string)
+  }
+  return pyNativeModule("fnmatch", v)
+}
+
+// ---- glob ----
+
+// The paths glob.iglob gives, one at a time as they are found; bytes where the pattern was.
+class PyGlobIter(val found : Iterator<string>, val isBytes : bool) : PyIterator() {
+  override fun pyType() : PyType => __pyIterType("generator")
+  override fun next() : any? {
+    if (!found.hasNext()) { return pyEnd }
+    val s = found.next()
+    return isBytes ? pyEncode(s, "utf-8", "surrogateescape") : s
+  }
+}
+
+internal fun __pyGlobIter(a : PyArgs, fname : string) : PyGlobIter {
+  if (a.pos.size > 1) { throw pyTypeError("$fname() takes 1 positional argument but ${a.pos.size} were given") }
+  a.only(["pathname", "root_dir", "dir_fd", "recursive", "include_hidden"])
+  val pathname = a.pos.size > 0 ? a.pos[0] : a.get("pathname", pyUnbound)
+  if (pathname === pyUnbound) { throw pyTypeError("$fname() missing 1 required positional argument: 'pathname'") }
+  if (!(pathname is string or pathname is Bytes)) { throw pyTypeError("'${pyTypeName(pathname)}' object is not subscriptable") }
+  val isBytes = pathname is Bytes
+  val text = isBytes ? pyDecodeUtf8(pathname as Bytes, "surrogateescape") : pathname as string
+  val rootArg = a.get("root_dir", null)
+  var root : string? = null
+  if (rootArg != null) {
+    val r = pyFsPathValue(rootArg)
+    root = r is Bytes ? pyDecodeUtf8(r as Bytes, "surrogateescape") : r as string
+  }
+  // A directory's file descriptor: ww's os has none, so none is good, and glob gives nothing,
+  // as CPython does where the descriptor is bad.
+  if (a.get("dir_fd", null) != null) { return PyGlobIter(listOf<string>().asSequence().iterator(), isBytes) }
+  val found = Glob.find(text, root, pyTruth(a.get("recursive", false)), pyTruth(a.get("include_hidden", false)))
+  return PyGlobIter(found.iterator(), isBytes)
+}
+
+fun pyGlobModule() : PyModule {
+  val v : open Map<string, any?> = {:}
+  v["__all__"] = pyNewList(["glob", "iglob", "escape", "translate"])
+  v["glob"] = __pyB("glob") { a ->
+    val it = __pyGlobIter(a, "glob")
+    val out : open List<any?> = []
+    while (true) {
+      val x = it.next()
+      if (x === pyEnd) { break }
+      out.add(x)
+    }
+    pyNewList(out)
+  }
+  v["iglob"] = __pyB("iglob") { a -> __pyGlobIter(a, "iglob") }
+  v["escape"] = __pyB("escape") { a ->
+    a.only(["pathname"])
+    val p = a.pos.size > 0 ? a.pos[0] : a.get("pathname", null)
+    if (p is Bytes) {
+      pyEncode(Glob.escape(pyDecodeUtf8(p as Bytes, "surrogateescape")), "utf-8", "surrogateescape")
+    } else {
+      if (!(p is string)) { throw pyTypeError("expected str, bytes or os.PathLike object, not ${pyTypeName(p)}") }
+      Glob.escape(p as string)
+    }
+  }
+  v["has_magic"] = __pyB("has_magic") { a ->
+    val s = a.pos.size > 0 ? a.pos[0] : a.get("s", null)
+    if (s is Bytes) { Glob.hasWildcards(__pyLatin1(s as Bytes)) }
+    else if (s is string) { Glob.hasWildcards(s as string) }
+    else { throw pyTypeError("expected string or bytes-like object, got '${pyTypeName(s)}'") }
+  }
+  v["translate"] = __pyB("translate") { a ->
+    if (a.pos.size > 1) { throw pyTypeError("translate() takes 1 positional argument but ${a.pos.size} were given") }
+    a.only(["pat", "recursive", "include_hidden", "seps"])
+    val pat = a.pos.size > 0 ? a.pos[0] : a.get("pat", null)
+    if (!(pat is string)) { throw pyTypeError("expected string or bytes-like object, got '${pyTypeName(pat)}'") }
+    val sepsArg = a.get("seps", null)
+    var seps : string? = null
+    if (pyTruth(sepsArg)) {
+      var joined = ""
+      val it = pyIter(sepsArg)
+      while (true) {
+        val s = pyNext(it)
+        if (s === pyEnd) { break }
+        joined += pyStr(s)
+      }
+      seps = joined
+    }
+    Glob.translate(pat as string, pyTruth(a.get("recursive", false)), pyTruth(a.get("include_hidden", false)), seps)
+  }
+  v["magic_check"] = __pyReCompile("([*?[])", 0)
+  v["magic_check_bytes"] = __pyReCompile(pyEncode("([*?[])", "latin-1", "strict"), 0)
+  return pyNativeModule("glob", v)
+}

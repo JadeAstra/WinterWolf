@@ -1,0 +1,65 @@
+// Glob (5.3 step 6): the shell's wildcards for paths and names, as Python's glob, fnmatch and
+// pathlib have them. The expect lines are CPython 3.14's (fnmatch.translate, glob.translate,
+// glob.glob, Path.glob), its paths written with / here on every system.
+
+// What a pattern is made into: the same text as CPython's.
+print(Glob.translateName("*.py"), Glob.translateName("a*b*c"), Glob.translateName("[!a-c]?"))
+// expect: (?s:.*\.py)\z (?s:a(?>.*?b).*c)\z (?s:[^a-c].)\z
+print(Glob.translateName("[z-a]"), Glob.translateName("[a--b]"), Glob.translateName("[a&&b]"), Glob.translateName("["))
+// expect: (?s:(?!))\z (?s:[b])\z (?s:[a\&\&b])\z (?s:\[)\z
+print(Glob.translate("src/**/*.py", separators = "/"))   // expect: (?s:src/(?!\.)[^/]*/(?!\.)[^/]*\.py)\z
+print(Glob.translate("src/**/*.py", true, false, "/"))   // expect: (?s:src/(?:[^/.][^/]*/)*(?!\.)[^/]*\.py)\z
+print(Glob.translate("**/x", true, true, "\\/"))         // expect: (?s:(?:.+[\\/])?x)\z
+
+// Matching a whole path, or a name.
+val py = Glob("**/*.py", PathSyntax.posix)
+print(py.matches("a/b/c.py"), py.matches("c.py"), py.matches("a/b/c.pyc"), py.matches(".x/y.py"))   // expect: true true false true
+val visible = Glob("**/*.py", PathSyntax.posix, includeHidden = false)
+print(visible.matches("a/b/c.py"), visible.matches(".x/y.py"), visible.matches("a/.y.py"))   // expect: true false false
+print(Glob("*.PY", PathSyntax.windows).matches("A.py"), Glob("*.PY", PathSyntax.posix).matches("A.py"), Glob("*.PY", caseSensitive = false).matches("A.py"))
+// expect: true false true
+print(Glob("a/*", PathSyntax.windows).matches("a\\b"), Glob("a/*", PathSyntax.posix).matches("a\\b"), Glob("a/*", PathSyntax.posix).matches("a/b/c"))
+// expect: true false false
+print(Glob("*", nameOnly = true).matches("a/b"), Glob("x[*]y", nameOnly = true).matches("x*y"), Glob("x[*]y", nameOnly = true).matches("xzy"))
+// expect: true true false
+print(Glob("*.ww").pattern, Glob("*.ww"), Glob.hasWildcards("a[b"), Glob.hasWildcards("ab"), Glob.escape("a*b?[c]", PathSyntax.posix))
+// expect: *.ww Glob(*.ww) true false a[*]b[?][[]c]
+
+// Looking for paths: a tree of files.
+val top = FilePath.createTempDirectory("glob")
+for f in ["a.py", "b.txt", ".hidden.py", "sub/x.py", "sub/y.txt", "sub/.h/z.py", "sub/deep/w.py", "e[1].txt", "sub/deep/more/v.py"] {
+  val p = FilePath(top, f)
+  if (!p.parent!!.exists()) { p.parent!!.mkdir() }
+  p.writeText("")
+}
+fun shown(paths : Sequence<string>) : string => "[" + paths.toList().map { it.replace("\\", "/") }.sorted().join(", ") + "]"
+
+// Glob.find: Python's glob.glob, from `root`.
+val root = top.text
+print(shown(Glob.find("*", root)))                          // expect: [a.py, b.txt, e[1].txt, sub]
+print(shown(Glob.find("*", root, includeHidden = true)))    // expect: [.hidden.py, a.py, b.txt, e[1].txt, sub]
+print(shown(Glob.find("**/*.py", root)))                    // expect: [sub/x.py]
+print(shown(Glob.find("**/*.py", root, recursive = true)))  // expect: [a.py, sub/deep/more/v.py, sub/deep/w.py, sub/x.py]
+print(shown(Glob.find("**", root, recursive = true)))       // expect: [a.py, b.txt, e[1].txt, sub, sub/deep, sub/deep/more, sub/deep/more/v.py, sub/deep/w.py, sub/x.py, sub/y.txt]
+print(shown(Glob.find("*/", root)), shown(Glob.find("sub/.h/*", root)), shown(Glob.find("e[[]1].txt", root)), shown(Glob.find("nothere", root)))
+// expect: [sub/] [sub/.h/z.py] [e[1].txt] []
+print(shown(Glob.find("su?/*.txt", root)), shown(Glob.find("sub", root)), shown(Glob.find(".*", root)))   // expect: [sub/y.txt] [sub] [.hidden.py]
+
+// Glob.under and FilePath.glob: Python's Path.glob, hidden names as any other.
+print(shown(Glob.under(root, "*.py").map { it[root.size + 1..] }))   // expect: [.hidden.py, a.py]
+val here = Program.currentDirectory
+Program.changeDirectory(top)
+print(shown(Glob.under(".", "**/*.py")))   // expect: [.hidden.py, a.py, sub/.h/z.py, sub/deep/more/v.py, sub/deep/w.py, sub/x.py]
+print(shown(Glob.under(".", "**")))        // expect: [., .hidden.py, a.py, b.txt, e[1].txt, sub, sub/.h, sub/.h/z.py, sub/deep, sub/deep/more, sub/deep/more/v.py, sub/deep/w.py, sub/x.py, sub/y.txt]
+print(shown(Glob.under(".", "**/")))       // expect: [., sub, sub/.h, sub/deep, sub/deep/more]
+print(shown(Glob.under(".", "sub/**/*.py")), shown(Glob.under(".", "sub/deep/*/v.py")))   // expect: [sub/.h/z.py, sub/deep/more/v.py, sub/deep/w.py, sub/x.py] [sub/deep/more/v.py]
+print(shown(Glob.under("sub", "*.PY", caseSensitive = false)), shown(Glob.under("sub", "?.py")), shown(Glob.under(".", "sub/")))   // expect: [sub/x.py] [sub/x.py] [sub]
+print(shown(FilePath("sub").glob("**/*.txt").map { it.text }))   // expect: [sub/y.txt]
+for bad in ["/x", "", "."] {
+  try { Glob.under(".", bad).toList() } catch (e : UnsupportedOperationException) { print("unsupported:", e.message) } catch (e : IllegalArgumentException) { print("illegal:", e.message) }
+}
+// expect: unsupported: a pattern to look for below a directory is relative, not '/x'
+// expect: illegal: a pattern with nothing to look for: ''
+// expect: illegal: a pattern with nothing to look for: '.'
+Program.changeDirectory(here)
+print(top.deleteRecursively())   // expect: true

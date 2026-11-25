@@ -1,0 +1,1005 @@
+import Snippy.Text.*
+import Web.*
+// pathlib (the Snippy plan, part 5.3, step 6), in WinterWolf: CPython 3.14's PurePath,
+// PurePosixPath, PureWindowsPath, Path, PosixPath and WindowsPath, Python classes a program can
+// subclass, keeping what CPython keeps (_raw_paths, _drv, _root, _tail_cached, _str). The rules
+// of paths are std's PathSyntax, glob is std's Glob.under, and what touches the disk goes through
+// Snippy's os, as CPython's goes through its own: the same errors, the same file names in them.
+
+// ---- The parts of a path ----
+
+internal fun __plWindows(self : any?) : bool => pyGetAttrOr(pyGetAttr(self, "parser"), "__name__", "") == "ntpath"
+internal fun __plSyntax(self : any?) : PathSyntax => __plWindows(self) ? PathSyntax.windows : PathSyntax.posix
+internal fun __plOs() : any? => __pyOsImport("os")
+internal fun __plOsPath() : any? => __pyOsImport(__pyOsWindows() ? "ntpath" : "posixpath")
+internal fun __plIsPure(x : any?) : bool => pyIsInstance(x, __plPurePathType)
+
+// PurePath._parse_path: the drive, the root and the names, `.` and empty ones left out.
+internal fun __plParse(syntax : PathSyntax, given : string) : PyTuple {
+  if (given.isEmpty()) { return PyTuple(["", "", pyNewList([])]) }
+  val sep = syntax.separator
+  val path = syntax.isWindows ? given.replace("/", sep) : given
+  val r = syntax.splitRoot(path)
+  var root = r.root
+  if (root.isEmpty() and r.drive.startsWith(sep) and !r.drive.endsWith(sep)) {
+    val parts = r.drive.split(sep)
+    // //server/share, and //?/UNC/server/share: a root, as an absolute path has.
+    if ((parts.size == 4 and !"?.".contains(parts[2])) or parts.size == 6) { root = sep }
+  }
+  val tail : open List<any?> = []
+  for x in r.rest.split(sep) { if (x.isNotEmpty() and x != ".") { tail.add(x) } }
+  return PyTuple([r.drive, root, pyNewList(tail)])
+}
+
+internal fun __plRawPath(self : any?) : string {
+  val raw = pyGetAttr(self, "_raw_paths") as List<any?>
+  if (raw.size == 1) { return raw[0] as string }
+  if (raw.isEmpty()) { return "" }
+  val rest = raw[1..].map { it as string }
+  return __plSyntax(self).join(raw[0] as string, *rest)
+}
+
+internal fun __plEnsure(self : any?) {
+  if (pyGetAttrOr(self, "_tail_cached", pyUnbound) !== pyUnbound) { return }
+  val t = __plParse(__plSyntax(self), __plRawPath(self))
+  pySetAttr(self, "_drv", t.items[0])
+  pySetAttr(self, "_root", t.items[1])
+  pySetAttr(self, "_tail_cached", t.items[2])
+}
+internal fun __plDrive(self : any?) : string {
+  __plEnsure(self)
+  return pyGetAttr(self, "_drv") as string
+}
+internal fun __plRoot(self : any?) : string {
+  __plEnsure(self)
+  return pyGetAttr(self, "_root") as string
+}
+internal fun __plTail(self : any?) : List<any?> {
+  __plEnsure(self)
+  return pyGetAttr(self, "_tail_cached") as List<any?>
+}
+
+// _format_parsed_parts: a name that would read as a drive (c:x) gets ./ in front of it.
+internal fun __plFormat(syntax : PathSyntax, drv : string, root : string, tail : List<any?>) : string {
+  val sep = syntax.separator
+  val names = tail.map { it as string }
+  if (drv.isNotEmpty() or root.isNotEmpty()) { return drv + root + names.join(sep) }
+  if (names.isNotEmpty() and syntax.splitRoot(names[0]).drive.isNotEmpty()) { return "." + sep + names.join(sep) }
+  return names.join(sep)
+}
+
+fun pyPathStr(self : any?) : string {
+  val known = pyGetAttrOr(self, "_str", pyUnbound)
+  if (known !== pyUnbound) { return known as string }
+  val s = __plFormat(__plSyntax(self), __plDrive(self), __plRoot(self), __plTail(self))
+  val made = s.isEmpty() ? "." : s
+  pySetAttr(self, "_str", made)
+  return made
+}
+
+internal fun __plWithSegments(self : any?, args : List<any?>) : any? => pyCallV(pyGetAttr(self, "with_segments"), args, null)
+
+// `/`: the paths joined, or NotImplemented where one is not a path (a TypeError).
+internal fun __plJoinOrNot(self : any?, args : List<any?>) : any? {
+  try {
+    return __plWithSegments(self, args)
+  } catch (e : PyError) {
+    if (e.exc.cls.isSubtype(pyTypeErrorType)) { return pyNotImplemented }
+    throw e
+  }
+}
+
+internal fun __plFromString(self : any?, s : string) : any? {
+  val p = __plWithSegments(self, [s])
+  pySetAttr(p, "_str", s.isEmpty() ? "." : s)
+  return p
+}
+
+internal fun __plFromParts(self : any?, drv : string, root : string, tail : List<any?>) : any? {
+  val p = __plFromString(self, __plFormat(__plSyntax(self), drv, root, tail))
+  pySetAttr(p, "_drv", drv)
+  pySetAttr(p, "_root", root)
+  pySetAttr(p, "_tail_cached", pyNewList(tail.toOpenList()))
+  return p
+}
+
+internal fun __plNormcase(self : any?) : string {
+  val known = pyGetAttrOr(self, "_str_normcase_cached", pyUnbound)
+  if (known !== pyUnbound) { return known as string }
+  val s = __plWindows(self) ? pyPathStr(self).lower() : pyPathStr(self)
+  pySetAttr(self, "_str_normcase_cached", s)
+  return s
+}
+
+internal fun __plSame(a : any?, b : any?) : bool =>
+  __plIsPure(b) and __plNormcase(a) == __plNormcase(b) and __plWindows(a) == __plWindows(b)
+
+// The names of a path's parents, each a path: parents[0] its parent, on to its anchor.
+internal fun __plParentAt(self : any?, i : int) : any? {
+  val tail = __plTail(self)
+  return __plFromParts(self, __plDrive(self), __plRoot(self), tail[0..<tail.size - i - 1])
+}
+
+internal fun __plInParents(self : any?, other : any?) : bool {
+  val n = __plTail(self).size
+  for i in 0..<n { if (__plSame(__plParentAt(self, i), other)) { return true } }
+  return false
+}
+
+internal fun __plAsPath(self : any?, other : any?) : any? =>
+  pyGetAttrOr(other, "with_segments", pyUnbound) !== pyUnbound ? other : __plWithSegments(self, [other])
+
+// A part of a path, or a path, as text: str, or what __fspath__ gives.
+internal fun __plArgText(x : any?) : string {
+  if (x is string) { return x as string }
+  if (__plIsPure(x)) { return pyPathStr(x) }
+  val v = pyFsPathValue(x)
+  if (v is string) { return v as string }
+  throw pyTypeError("argument should be a str or an os.PathLike object where __fspath__ returns a str, not ${pyRepr(pyTypeName(v))}")
+}
+
+internal fun __plCompare(self : any?, other : any?, test : (int) -> bool) : any? {
+  if (!__plIsPure(other) or __plWindows(self) != __plWindows(other)) { return pyNotImplemented }
+  val sep = __plSyntax(self).separator
+  val a = __plNormcase(self).split(sep)
+  val b = __plNormcase(other).split(sep)
+  var i = 0
+  while (i < a.size and i < b.size) {
+    if (a[i] != b[i]) { return test(a[i] < b[i] ? -1 : 1) }
+    i++
+  }
+  return test(a.size - b.size)
+}
+
+// ---- PurePath ----
+
+internal val __plSlots = ["_raw_paths", "_drv", "_root", "_tail_cached", "_str", "_str_normcase_cached", "_parts_normcase_cached", "_hash"]
+
+internal fun __plProperty(name : string, get : (any?) -> any?) : PyProperty => PyProperty(PyBuiltin(name, { args, kw -> get(args[0]) }), null, null, null)
+
+internal lazy val __plUnsupportedType : PyType = pyLibClass("UnsupportedOperation", "pathlib", [pyNotImplementedErrorType], __plMembers([], "__doc__", "An exception that is raised when an unsupported operation is attempted."))
+
+internal lazy val __plPurePathType : PyType = __plMakePurePath()
+
+internal fun __plMakePurePath() : PyType {
+  val m : open Map<string, any?> = {:}
+  m["__slots__"] = PyTuple(__plSlots)
+  m["parser"] = __plOsPath()
+  m["__new__"] = PyStaticMethod(PyBuiltin("__new__", { args, kw ->
+    var cls = args[0] as PyType
+    if (cls === __plPurePathType) { cls = __pyOsWindows() ? __plPureWindowsPathType : __plPurePosixPathType }
+    pyMakeInstance(cls, [], null)
+  }))
+  m["__init__"] = pyLibMethod("PurePath", "__init__") { self, a ->
+    val paths : open List<any?> = []
+    for arg in a.pos {
+      if (__plIsPure(arg)) {
+        if (__plWindows(arg) != __plWindows(self)) { paths.add(pyPathStr(arg).replace(__plSyntax(arg).separator, "/")) }
+        else { paths.addAll(pyGetAttr(arg, "_raw_paths") as List<any?>) }
+      } else {
+        var path : any? = arg
+        if (!(arg is string)) {
+          try {
+            path = pyFsPathValue(arg)
+          } catch (e : PyError) {
+            if (!e.exc.cls.isSubtype(pyTypeErrorType)) { throw e }
+          }
+        }
+        if (!(path is string)) {
+          throw pyTypeError("argument should be a str or an os.PathLike object where __fspath__ returns a str, not ${pyRepr(pyTypeName(path))}")
+        }
+        paths.add(path)
+      }
+    }
+    pySetAttr(self, "_raw_paths", pyNewList(paths))
+    null
+  }
+  m["with_segments"] = pyLibMethod("PurePath", "with_segments") { self, a -> pyCallV(pyTypeOf(self), a.pos, null) }
+  m["joinpath"] = pyLibMethod("PurePath", "joinpath") { self, a ->
+    val args : open List<any?> = [self]
+    args.addAll(a.pos)
+    __plWithSegments(self, args)
+  }
+  m["__truediv__"] = pyLibMethod("PurePath", "__truediv__") { self, a ->
+    __plJoinOrNot(self, [self, a.pos[0]])
+  }
+  m["__rtruediv__"] = pyLibMethod("PurePath", "__rtruediv__") { self, a ->
+    __plJoinOrNot(self, [a.pos[0], self])
+  }
+  m["__reduce__"] = pyLibMethod("PurePath", "__reduce__") { self, a -> PyTuple([pyTypeOf(self), PyTuple(pyGetAttr(self, "_raw_paths") as List<any?>)]) }
+  m["__repr__"] = pyLibMethod("PurePath", "__repr__") { self, a -> "${pyTypeOf(self).name}(${pyRepr(__plAsPosix(self))})" }
+  m["__fspath__"] = pyLibMethod("PurePath", "__fspath__") { self, a -> pyPathStr(self) }
+  m["__str__"] = pyLibMethod("PurePath", "__str__") { self, a -> pyPathStr(self) }
+  m["__bytes__"] = pyLibMethod("PurePath", "__bytes__") { self, a -> pyEncode(pyPathStr(self), "utf-8", "surrogateescape") }
+  m["__hash__"] = pyLibMethod("PurePath", "__hash__") { self, a ->
+    val known = pyGetAttrOr(self, "_hash", pyUnbound)
+    if (known !== pyUnbound) { known } else {
+      val h = pyHash(__plNormcase(self))
+      pySetAttr(self, "_hash", h)
+      h
+    }
+  }
+  m["__eq__"] = pyLibMethod("PurePath", "__eq__") { self, a -> __plIsPure(a.pos[0]) ? __plSame(self, a.pos[0]) : pyNotImplemented }
+  m["__lt__"] = pyLibMethod("PurePath", "__lt__") { self, a -> __plCompare(self, a.pos[0], { it < 0 }) }
+  m["__le__"] = pyLibMethod("PurePath", "__le__") { self, a -> __plCompare(self, a.pos[0], { it <= 0 }) }
+  m["__gt__"] = pyLibMethod("PurePath", "__gt__") { self, a -> __plCompare(self, a.pos[0], { it > 0 }) }
+  m["__ge__"] = pyLibMethod("PurePath", "__ge__") { self, a -> __plCompare(self, a.pos[0], { it >= 0 }) }
+  m["as_posix"] = pyLibMethod("PurePath", "as_posix") { self, a -> __plAsPosix(self) }
+  m["drive"] = __plProperty("drive") { __plDrive(it) }
+  m["root"] = __plProperty("root") { __plRoot(it) }
+  m["_tail"] = __plProperty("_tail") { __plTail(it) }
+  m["_raw_path"] = __plProperty("_raw_path") { __plRawPath(it) }
+  m["anchor"] = __plProperty("anchor") { __plDrive(it) + __plRoot(it) }
+  m["parts"] = __plProperty("parts") { self ->
+    val anchor = __plDrive(self) + __plRoot(self)
+    val items : open List<any?> = []
+    if (anchor.isNotEmpty()) { items.add(anchor) }
+    items.addAll(__plTail(self))
+    PyTuple(items)
+  }
+  m["parent"] = __plProperty("parent") { self -> __plTail(self).isEmpty() ? self : __plParentAt(self, 0) }
+  m["parents"] = __plProperty("parents") { self ->
+    val p = pyMakeInstance(__plParentsType, [], null)
+    pySetAttr(p, "_path", self)
+    pySetAttr(p, "_drv", __plDrive(self))
+    pySetAttr(p, "_root", __plRoot(self))
+    pySetAttr(p, "_tail", __plTail(self))
+    p
+  }
+  m["name"] = __plProperty("name") { __plName(it) }
+  m["stem"] = __plProperty("stem") { __plStem(it) }
+  m["suffix"] = __plProperty("suffix") { __plSuffix(it) }
+  m["suffixes"] = __plProperty("suffixes") { self ->
+    val name = __plLstripDots(__plName(self))
+    val pieces = name.split(".")
+    val out : open List<any?> = []
+    for x in pieces[1..] { out.add("." + x) }
+    pyNewList(out)
+  }
+  m["with_name"] = pyLibMethod("PurePath", "with_name") { self, a -> __plWithName(self, a.pos.size > 0 ? a.pos[0] : a.get("name", null)) }
+  m["with_stem"] = pyLibMethod("PurePath", "with_stem") { self, a ->
+    val stem = (a.pos.size > 0 ? a.pos[0] : a.get("stem", null))
+    val suffix = __plSuffix(self)
+    if (suffix.isEmpty()) { __plWithName(self, stem) }
+    else if (!pyTruth(stem)) { throw pyValueError("${pyRepr(self)} has a non-empty suffix") }
+    else { __plWithName(self, pyStr(stem) + suffix) }
+  }
+  m["with_suffix"] = pyLibMethod("PurePath", "with_suffix") { self, a ->
+    val suffix = a.pos.size > 0 ? a.pos[0] : a.get("suffix", null)
+    val stem = __plStem(self)
+    if (stem.isEmpty()) { throw pyValueError("${pyRepr(self)} has an empty name") }
+    if (!(suffix is string)) { throw pyAttributeError("'${pyTypeName(suffix)}' object has no attribute 'startswith'", suffix, "startswith") }
+    if ((suffix as string).isNotEmpty() and !(suffix as string).startsWith(".")) { throw pyValueError("Invalid suffix ${pyRepr(suffix)}") }
+    __plWithName(self, stem + (suffix as string))
+  }
+  m["relative_to"] = pyLibMethod("PurePath", "relative_to") { self, a ->
+    a.only(["other", "walk_up"])
+    val other = __plAsPath(self, a.pos.size > 0 ? a.pos[0] : a.get("other", null))
+    val walkUp = pyTruth(a.get("walk_up", false))
+    val chain : open List<any?> = [other]
+    for i in 0..<__plTail(other).size { chain.add(__plParentAt(other, i)) }
+    var found : any? = null
+    var step = 0
+    for path in chain {
+      if (__plSame(path, self) or __plInParents(self, path)) {
+        found = path
+        break
+      }
+      if (!walkUp) { throw pyValueError("${pyRepr(pyPathStr(self))} is not in the subpath of ${pyRepr(pyPathStr(other))}") }
+      if (__plName(path) == "..") { throw pyValueError("'..' segment in ${pyRepr(pyPathStr(other))} cannot be walked") }
+      step++
+    }
+    if (found == null) { throw pyValueError("${pyRepr(pyPathStr(self))} and ${pyRepr(pyPathStr(other))} have different anchors") }
+    val parts : open List<any?> = []
+    for i in 0..<step { parts.add("..") }
+    val tail = __plTail(self)
+    parts.addAll(tail[__plTail(found).size..])
+    __plFromParts(self, "", "", parts)
+  }
+  m["is_relative_to"] = pyLibMethod("PurePath", "is_relative_to") { self, a ->
+    val other = __plAsPath(self, a.pos.size > 0 ? a.pos[0] : a.get("other", null))
+    __plSame(other, self) or __plInParents(self, other)
+  }
+  m["is_absolute"] = pyLibMethod("PurePath", "is_absolute") { self, a -> __plIsAbsolute(self) }
+  m["is_reserved"] = pyLibMethod("PurePath", "is_reserved") { self, a ->
+    __plWindows(self) ? pyTruth(pyCallM1(__pyOsImport("ntpath"), "isreserved", self)) : false
+  }
+  m["as_uri"] = pyLibMethod("PurePath", "as_uri") { self, a ->
+    if (!__plIsAbsolute(self)) { throw pyValueError("relative path can't be expressed as a file URI") }
+    val drive = __plDrive(self)
+    if (drive.size == 2 and drive[1] == ':') { "file:///" + drive + UrlEncoding.encode(__plAsPosix(self)[2..], "/") }
+    else if (drive.isNotEmpty()) { "file:" + UrlEncoding.encode(__plAsPosix(self), "/") }
+    else { "file://" + UrlEncoding.encode(pyPathStr(self), "/") }
+  }
+  m["full_match"] = pyLibMethod("PurePath", "full_match") { self, a ->
+    a.only(["pattern", "case_sensitive"])
+    val pattern = __plAsPath(self, a.pos.size > 0 ? a.pos[0] : a.get("pattern", null))
+    val cs = a.get("case_sensitive", null)
+    val path = pyTruth(pyGetAttr(self, "parts")) ? pyPathStr(self) : ""
+    val pat = pyTruth(pyGetAttr(pattern, "parts")) ? pyPathStr(pattern) : ""
+    Glob(pat, __plSyntax(self), cs == null ? !__plWindows(self) : pyTruth(cs), true, true).matches(path)
+  }
+  m["match"] = pyLibMethod("PurePath", "match") { self, a ->
+    a.only(["path_pattern", "case_sensitive"])
+    val pattern = __plAsPath(self, a.pos.size > 0 ? a.pos[0] : a.get("path_pattern", null))
+    val cs = a.get("case_sensitive", null)
+    val sensitive = cs == null ? !__plWindows(self) : pyTruth(cs)
+    val pathParts = (pyGetAttr(self, "parts") as PyTuple).items.reversed()
+    val patternParts = (pyGetAttr(pattern, "parts") as PyTuple).items.reversed()
+    if (patternParts.isEmpty()) { throw pyValueError("empty pattern") }
+    if (pathParts.size < patternParts.size) { false }
+    else if (pathParts.size > patternParts.size and (__plDrive(pattern) + __plRoot(pattern)).isNotEmpty()) { false }
+    else {
+      var all = true
+      for i in 0..<patternParts.size {
+        if (!Glob(patternParts[i] as string, __plSyntax(self), sensitive, false, true).matches(pathParts[i] as string)) {
+          all = false
+          break
+        }
+      }
+      all
+    }
+  }
+  return pyLibClass("PurePath", "pathlib", [], m)
+}
+
+internal fun __plLstripDots(s : string) : string {
+  var i = 0
+  while (i < s.size and s[i] == '.') { i++ }
+  return s[i..]
+}
+
+internal fun __plName(self : any?) : string {
+  val t = __plTail(self)
+  return t.isEmpty() ? "" : t[t.size - 1] as string
+}
+internal fun __plAsPosix(self : any?) : string => pyPathStr(self).replace(__plSyntax(self).separator, "/")
+
+internal fun __plStem(self : any?) : string {
+  val name = __plName(self)
+  val i = name.lastIndexOf(".")
+  if (i != -1) {
+    val stem = name[0..<i]
+    if (__plLstripDots(stem).isNotEmpty()) { return stem }
+  }
+  return name
+}
+
+internal fun __plSuffix(self : any?) : string {
+  val name = __plLstripDots(__plName(self))
+  val i = name.lastIndexOf(".")
+  return i != -1 ? name[i..] : ""
+}
+
+internal fun __plWithName(self : any?, given : any?) : any? {
+  val syntax = __plSyntax(self)
+  if (!(given is string)) { throw pyTypeError("argument of type '${pyTypeName(given)}' is not a container or iterable") }
+  val name = given as string
+  if (name.isEmpty() or name.contains(syntax.separator) or (syntax.altSeparator != null and name.contains(syntax.altSeparator!!)) or name == ".") {
+    throw pyValueError("Invalid name ${pyRepr(name)}")
+  }
+  val tail = __plTail(self).toOpenList()
+  if (tail.isEmpty()) { throw pyValueError("${pyRepr(self)} has an empty name") }
+  tail[tail.size - 1] = name
+  return __plFromParts(self, __plDrive(self), __plRoot(self), tail)
+}
+
+internal fun __plIsAbsolute(self : any?) : bool {
+  if (!__plWindows(self)) {
+    for p in pyGetAttr(self, "_raw_paths") as List<any?> { if ((p as string).startsWith("/")) { return true } }
+    return false
+  }
+  return PathSyntax.windows.isAbsolute(pyPathStr(self))
+}
+
+// _PathParents: a path's parents as a sequence.
+internal lazy val __plParentsType : PyType = __plMakeParents()
+
+internal fun __plMakeParents() : PyType {
+  val m : open Map<string, any?> = {:}
+  m["__slots__"] = PyTuple(["_path", "_drv", "_root", "_tail"])
+  m["__len__"] = pyLibMethod("_PathParents", "__len__") { self, a -> (pyGetAttr(self, "_tail") as List<any?>).size }
+  m["__getitem__"] = pyLibMethod("_PathParents", "__getitem__") { self, a ->
+    val path = pyGetAttr(self, "_path")
+    val n = (pyGetAttr(self, "_tail") as List<any?>).size
+    val idx = a.pos[0]
+    if (idx is PySlice) {
+      val r = pySliceIndices(idx as PySlice, n)
+      val out : open List<any?> = []
+      var i = r[0]
+      while ((r[2] > 0 and i < r[1]) or (r[2] < 0 and i > r[1])) {
+        out.add(__plParentAt(path, i))
+        i += r[2]
+      }
+      PyTuple(out)
+    } else {
+      var i = pyIndex(idx)
+      if (i >= n or i < -n) { throw PyError(pyNewException(pyIndexErrorType, [idx])) }
+      if (i < 0) { i += n }
+      __plParentAt(path, i)
+    }
+  }
+  m["__repr__"] = pyLibMethod("_PathParents", "__repr__") { self, a -> "<${pyTypeOf(pyGetAttr(self, "_path")).name}.parents>" }
+  return pyLibClass("_PathParents", "pathlib", [pyCollectionsAbc("Sequence")], m)
+}
+
+internal fun __plMembers(slots : List<string>, key : string, value : any?) : Map<string, any?> {
+  val m : open Map<string, any?> = {:}
+  m["__slots__"] = PyTuple(slots)
+  m[key] = value
+  return m
+}
+internal lazy val __plPurePosixPathType : PyType = pyLibClass("PurePosixPath", "pathlib", [__plPurePathType], __plMembers([], "parser", __pyOsImport("posixpath")))
+internal lazy val __plPureWindowsPathType : PyType = pyLibClass("PureWindowsPath", "pathlib", [__plPurePathType], __plMembers([], "parser", __pyOsImport("ntpath")))
+
+// ---- Path ----
+
+internal fun __plCallOs(name : string, args : List<any?>, kwnames : List<string>? = null) : any? => pyCallV(pyGetAttr(__plOs(), name), args, kwnames)
+internal fun __plCallOsPath(name : string, x : any?) : any? => pyCallM1(__plOsPath(), name, x)
+
+internal fun __plIsOSError(e : PyError) : bool => e.exc.cls.isSubtype(pyOSErrorType) or e.exc.cls.isSubtype(pyValueErrorType)
+
+internal fun __plMode(self : any?, follow : bool) : int? {
+  try {
+    return pyIndex(pyGetAttr(__plCallOs("stat", [self, follow], ["follow_symlinks"]), "st_mode"))
+  } catch (e : PyError) {
+    if (__plIsOSError(e)) { return null }
+    throw e
+  }
+}
+
+internal fun __plArg(a : PyArgs, i : int, name : string, otherwise : any?) : any? => a.pos.size > i ? a.pos[i] : a.get(name, otherwise)
+
+internal fun __plKind(self : any?, kind : int) : bool {
+  val mode = __plMode(self, false)
+  return mode != null and (mode!! & 0o170000) == kind
+}
+
+internal fun __plFollow(a : PyArgs, at : int = -1) : bool => pyTruth(at >= 0 and a.pos.size > at ? a.pos[at] : a.get("follow_symlinks", true))
+
+// What a path's `info` holds: its stat results, asked once and kept (_PosixPathInfo).
+internal lazy val __plInfoType : PyType = __plMakeInfo()
+
+internal fun __plInfoStat(self : any?, follow : bool) : any? {
+  val key = follow ? "_stat_result" : "_lstat_result"
+  val known = pyGetAttrOr(self, key, pyUnbound)
+  if (known !== pyUnbound and known != null) { return known }
+  try {
+    val st = __plCallOs(follow ? "stat" : "lstat", [pyGetAttr(self, "_path")])
+    pySetAttr(self, key, st)
+    return st
+  } catch (e : PyError) {
+    if (!__plIsOSError(e)) { throw e }
+    pySetAttr(self, key, null)
+    return null
+  }
+}
+
+internal fun __plInfoKind(self : any?, follow : bool, kind : int) : bool {
+  val st = __plInfoStat(self, follow)
+  if (st == null) { return false }
+  return kind == 0 or (pyIndex(pyGetAttr(st, "st_mode")) & 0o170000) == kind
+}
+
+internal fun __plMakeInfo() : PyType {
+  val m : open Map<string, any?> = {:}
+  m["__slots__"] = PyTuple(["_path", "_stat_result", "_lstat_result"])
+  m["__init__"] = pyLibMethod("PathInfo", "__init__") { self, a ->
+    pySetAttr(self, "_path", pyStr(a.pos[0]))
+    null
+  }
+  m["__repr__"] = pyLibMethod("PathInfo", "__repr__") { self, a -> "<${__pyOsWindows() ? "WindowsPath" : "PosixPath"}.info>" }
+  m["exists"] = pyLibMethod("PathInfo", "exists") { self, a -> __plInfoKind(self, __plFollow(a), 0) }
+  m["is_dir"] = pyLibMethod("PathInfo", "is_dir") { self, a -> __plInfoKind(self, __plFollow(a), 0o40000) }
+  m["is_file"] = pyLibMethod("PathInfo", "is_file") { self, a -> __plInfoKind(self, __plFollow(a), 0o100000) }
+  m["is_symlink"] = pyLibMethod("PathInfo", "is_symlink") { self, a -> __plInfoKind(self, false, 0o120000) }
+  m["_stat"] = pyLibMethod("PathInfo", "_stat") { self, a ->
+    val st = __plInfoStat(self, __plFollow(a))
+    if (st == null and !pyTruth(a.get("ignore_errors", false))) { __plCallOs(__plFollow(a) ? "stat" : "lstat", [pyGetAttr(self, "_path")]) } else { st }
+  }
+  m["_file_id"] = pyLibMethod("PathInfo", "_file_id") { self, a ->
+    val st = __plCallOs(__plFollow(a) ? "stat" : "lstat", [pyGetAttr(self, "_path")])
+    PyTuple([pyGetAttr(st, "st_dev"), pyGetAttr(st, "st_ino")])
+  }
+  return pyLibClass(__pyOsWindows() ? "_WindowsPathInfo" : "_PosixPathInfo", "pathlib._os", [], m)
+}
+
+internal fun __plInfo(self : any?) : any? {
+  val known = pyGetAttrOr(self, "_info", pyUnbound)
+  if (known !== pyUnbound) { return known }
+  val info = pyCall1(__plInfoType, self)
+  pySetAttr(self, "_info", info)
+  return info
+}
+
+// The paths an iterator gives, made as it goes: `make` each one.
+class PyPlIter(val source : Iterator<any?>, val make : (any?) -> any?, val typeName : string) : PyIterator() {
+  override fun pyType() : PyType => __pyIterType(typeName)
+  override fun next() : any? => source.hasNext() ? make(source.next()) : pyEnd
+}
+
+// os.walk with pathlib's symbolic links: a link to a directory is among the files, unless
+// links are followed (os._walk_symlinks_as_files). Top down, the directories the caller leaves
+// in each list are gone into, after it has had them.
+class PyPlWalk(val owner : any?, top : string, val topDown : bool, val onError : any?, val follow : bool, val dot : bool) : PyIterator() {
+  val stack : open List<any?> = [top]
+  override fun pyType() : PyType => __pyIterType("generator")
+  override fun next() : any? {
+    val syntax = PathSyntax.system
+    while (stack.isNotEmpty()) {
+      val item = stack.removeLast()
+      if (item is PyTuple) { return item }
+      if (item is Pair) {
+        // Top down: into the directories still listed.
+        val p = item as Pair<string, List<any?>>
+        var k = p.second.size - 1
+        while (k >= 0) {
+          val newPath = syntax.join(p.first, pyStr(p.second[k]))
+          if (follow or !FilePath(newPath).isSymbolicLink()) { stack.add(newPath) }
+          k--
+        }
+        continue
+      }
+      val top = item as string
+      val dirs = pyNewList([])
+      val files = pyNewList([])
+      val walkDirs : open List<string> = []
+      var entries : List<DirEntry>? = null
+      try {
+        entries = FilePath(top).entries()
+      } catch (e : Throwable) {
+        if (onError != null) { pyCall1(onError, pyOsFailed(e, top).exc) }
+        continue
+      }
+      for e in entries!! {
+        val isDir = follow ? (e.isDirectory or (e.isSymbolicLink and e.path.isDirectory())) : e.isDirectory
+        if (isDir) { dirs.add(e.name) } else { files.add(e.name) }
+        if (!topDown and isDir and (follow or !e.isSymbolicLink)) { walkDirs.add(syntax.join(top, e.name)) }
+      }
+      val shown = __plFromString(owner, dot ? (top.size >= 2 ? top[2..] : "") : top)
+      if (topDown) {
+        stack.add(Pair(top, dirs))
+        return PyTuple([shown, dirs, files])
+      }
+      stack.add(PyTuple([shown, dirs, files]))
+      var k = walkDirs.size - 1
+      while (k >= 0) {
+        stack.add(walkDirs[k])
+        k--
+      }
+    }
+    return pyEnd
+  }
+}
+
+internal fun __plOpen(self : any?, mode : string, encoding : any? = null, errors : any? = null, newline : any? = null) : any? =>
+  pyCallV(pyGetAttr(__pyOsImport("io"), "open"), [self, mode, -1, encoding, errors, newline], null)
+
+internal fun __plWithFile(f : any?, body : (any?) -> any?) : any? {
+  try {
+    return body(f)
+  } finally {
+    pyCallM0(f, "close")
+  }
+}
+
+internal fun __plUnsupported(self : any?, what : string) : PyError =>
+  PyError(pyNewException(__plUnsupportedType, ["${pyTypeOf(self).name}.$what() is unsupported on this system"]))
+
+internal fun __plOSErrorEinval(message : string, source : any?, target : any?) : PyError =>
+  pyOSError(pyOSErrorType, 22, message, pyPathStr(source), pyPathStr(target))
+
+// Copied, as Path.copy copies: a directory with all in it, a link as a link where not
+// followed, and with `keep` its times and permissions.
+internal fun __plCopyFrom(target : any?, source : any?, follow : bool, keep : bool) {
+  val info = __plInfo(source)
+  if (!follow and pyTruth(pyCallM0(info, "is_symlink"))) {
+    val link = pyCallM0(source, "readlink")
+    __plCallOs("symlink", [pyPathStr(link), target, __pyOsWindows() and pyTruth(pyCallM0(info, "is_dir"))])
+    if (keep) { __plCopyInfo(source, target, false) }
+  } else if (pyTruth(pyCallM0(info, "is_dir"))) {
+    val children : open List<any?> = []
+    val it = pyCallM0(source, "iterdir")
+    while (true) {
+      val c = pyNext(it)
+      if (c === pyEnd) { break }
+      children.add(c)
+    }
+    __plCallOs("mkdir", [target])
+    for child in children { __plCopyFrom(pyCallM1(target, "joinpath", pyGetAttr(child, "name")), child, follow, keep) }
+    if (keep) { __plCopyInfo(source, target, true) }
+  } else {
+    __plEnsureDifferent(source, target)
+    val data = __plWithFile(__plOpen(source, "rb"), { pyCallM0(it, "read") })
+    __plWithFile(__plOpen(target, "wb"), { pyCallM1(it, "write", data) })
+    if (keep) { __plCopyInfo(source, target, true) }
+  }
+}
+
+internal fun __plCopyInfo(source : any?, target : any?, follow : bool) {
+  val st = __plCallOs(follow ? "stat" : "lstat", [source])
+  if (follow or !PathSyntax.system.isWindows) {
+    try {
+      __plCallOs("utime", [target, PyTuple([pyGetAttr(st, "st_atime_ns"), pyGetAttr(st, "st_mtime_ns")]), follow], ["ns", "follow_symlinks"])
+    } catch (e : PyError) {
+      if (follow) { throw e }
+    }
+  }
+  if (follow) { __plCallOs("chmod", [target, pyIndex(pyGetAttr(st, "st_mode")) & 0o7777]) }
+}
+
+internal fun __plEnsureDifferent(source : any?, target : any?) {
+  try {
+    val a = pyCallM0(__plInfo(source), "_file_id")
+    val b = pyCallM0(__plInfo(target), "_file_id")
+    if (!pyTruth(pyEq(a, b))) { return }
+  } catch (e : PyError) {
+    if (__plIsOSError(e)) { return }
+    throw e
+  }
+  throw __plOSErrorEinval("Source and target are the same file", source, target)
+}
+
+internal fun __plEnsureDistinct(source : any?, target : any?) {
+  if (__plSame(source, target)) { throw __plOSErrorEinval("Source and target are the same path", source, target) }
+  if (__plInParents(target, source)) { throw __plOSErrorEinval("Source path is a parent of target path", source, target) }
+}
+
+internal fun __plDelete(self : any?) {
+  if (pyTruth(pyCallM0(self, "is_symlink")) or pyTruth(pyCallM0(self, "is_junction"))) {
+    __plCallOs("unlink", [self])
+  } else if (pyTruth(pyCallM0(self, "is_dir"))) {
+    FilePath(pyPathStr(self)).deleteRecursively()
+  } else {
+    __plCallOs("unlink", [self])
+  }
+}
+
+// urllib.request.pathname2url, with the scheme.
+internal fun __plPathToUrl(path0 : string) : string {
+  val windows = __pyOsWindows()
+  val path = windows ? path0.replace("\\", "/") : path0
+  val r = PathSyntax.system.splitRoot(path)
+  var drive = r.drive
+  var root = r.root
+  if (drive.isNotEmpty()) {
+    if (drive.startsWith("//?/")) {
+      drive = drive[4..]
+      if (drive.size >= 4 and drive[0..<4].upper() == "UNC/") { drive = "//" + drive[4..] }
+    }
+    if (drive.size == 2 and drive[1] == ':') { drive = "///" + drive }
+    drive = UrlEncoding.encode(drive, "/:")
+  } else if (root.isNotEmpty()) {
+    root = "//" + root
+  }
+  return "file:" + drive + root + UrlEncoding.encode(r.rest, "/")
+}
+
+// urllib.request.url2pathname, the scheme required.
+internal fun __plUrlToPath(uri : string) : string {
+  var rest = uri
+  val colon = uri.indexOf(":")
+  if (colon < 0 or uri[0..<colon].lower() != "file") { throw pyValueError("URL is missing a 'file:' scheme") }
+  rest = uri[colon + 1..]
+  val hash = rest.indexOf("#")
+  if (hash >= 0) { rest = rest[0..<hash] }
+  val q = rest.indexOf("?")
+  if (q >= 0) { rest = rest[0..<q] }
+  var authority = ""
+  if (rest.startsWith("//")) {
+    val end = rest.indexOf("/", 2)
+    authority = end < 0 ? rest[2..] : rest[2..<end]
+    rest = end < 0 ? "" : rest[end..]
+  }
+  val local = authority.isEmpty() or authority.lower() == "localhost"
+  if (__pyOsWindows()) {
+    if (authority.size >= 2 and authority[1] == ':') { rest = authority + rest }
+    else if (!local) { rest = "//" + authority + rest }
+    else if (rest.startsWith("///")) { rest = rest[1..] }
+    else {
+      if (rest.startsWith("/") and rest.size > 2 and (rest[2] == ':' or rest[2] == '|')) { rest = rest[1..] }
+      if (rest.size > 1 and rest[1] == '|') { rest = rest[0..<1] + ":" + rest[2..] }
+    }
+    rest = rest.replace("/", "\\")
+  } else if (!local) {
+    throw pyValueError("file:// scheme is supported only on localhost")
+  }
+  return UrlEncoding.decode(rest)
+}
+
+internal lazy val __plPathType : PyType = __plMakePath()
+
+internal fun __plMakePath() : PyType {
+  val m : open Map<string, any?> = {:}
+  m["__slots__"] = PyTuple(["_info"])
+  m["__new__"] = PyStaticMethod(PyBuiltin("__new__", { args, kw ->
+    var cls = args[0] as PyType
+    if (cls === __plPathType) { cls = __pyOsWindows() ? __plWindowsPathType : __plPosixPathType }
+    pyMakeInstance(cls, [], null)
+  }))
+  m["info"] = __plProperty("info") { __plInfo(it) }
+  m["stat"] = pyLibMethod("Path", "stat") { self, a ->
+    a.only(["follow_symlinks"])
+    __plCallOs("stat", [self, __plFollow(a)], ["follow_symlinks"])
+  }
+  m["lstat"] = pyLibMethod("Path", "lstat") { self, a -> __plCallOs("lstat", [self]) }
+  m["exists"] = pyLibMethod("Path", "exists") { self, a ->
+    a.only(["follow_symlinks"])
+    __plFollow(a) ? __plCallOsPath("exists", self) : __plCallOsPath("lexists", self)
+  }
+  m["is_dir"] = pyLibMethod("Path", "is_dir") { self, a ->
+    a.only(["follow_symlinks"])
+    if (__plFollow(a)) { __plCallOsPath("isdir", self) } else { __plKind(self, 0o40000) }
+  }
+  m["is_file"] = pyLibMethod("Path", "is_file") { self, a ->
+    a.only(["follow_symlinks"])
+    if (__plFollow(a)) { __plCallOsPath("isfile", self) } else { __plKind(self, 0o100000) }
+  }
+  m["is_mount"] = pyLibMethod("Path", "is_mount") { self, a -> __plCallOsPath("ismount", self) }
+  m["is_symlink"] = pyLibMethod("Path", "is_symlink") { self, a -> __plCallOsPath("islink", self) }
+  m["is_junction"] = pyLibMethod("Path", "is_junction") { self, a -> __plCallOsPath("isjunction", self) }
+  for p in [Pair("is_block_device", 0o60000), Pair("is_char_device", 0o20000), Pair("is_fifo", 0o10000), Pair("is_socket", 0o140000)] {
+    val kind = p.second
+    m[p.first] = pyLibMethod("Path", p.first) { self, a ->
+      val mode = __plMode(self, true)
+      mode != null and (mode!! & 0o170000) == kind
+    }
+  }
+  m["samefile"] = pyLibMethod("Path", "samefile") { self, a ->
+    val other = a.pos.size > 0 ? a.pos[0] : a.get("other_path", null)
+    val st = pyCallM0(self, "stat")
+    val ot = pyGetAttrOr(other, "stat", pyUnbound) !== pyUnbound ? pyCallM0(other, "stat") : pyCallM0(__plWithSegments(self, [other]), "stat")
+    pyTruth(pyEq(pyGetAttr(st, "st_ino"), pyGetAttr(ot, "st_ino"))) and pyTruth(pyEq(pyGetAttr(st, "st_dev"), pyGetAttr(ot, "st_dev")))
+  }
+  m["open"] = pyLibMethod("Path", "open") { self, a ->
+    a.only(["mode", "buffering", "encoding", "errors", "newline"])
+    pyCallV(pyGetAttr(__pyOsImport("io"), "open"), [self, __plArg(a, 0, "mode", "r"), __plArg(a, 1, "buffering", -1), __plArg(a, 2, "encoding", null), __plArg(a, 3, "errors", null), __plArg(a, 4, "newline", null)], null)
+  }
+  m["read_bytes"] = pyLibMethod("Path", "read_bytes") { self, a -> __plWithFile(__plOpen(self, "rb"), { pyCallM0(it, "read") }) }
+  m["read_text"] = pyLibMethod("Path", "read_text") { self, a ->
+    a.only(["encoding", "errors", "newline"])
+    __plWithFile(__plOpen(self, "r", __plArg(a, 0, "encoding", null), __plArg(a, 1, "errors", null), __plArg(a, 2, "newline", null)), { pyCallM0(it, "read") })
+  }
+  m["write_bytes"] = pyLibMethod("Path", "write_bytes") { self, a ->
+    val data = a.pos.size > 0 ? a.pos[0] : a.get("data", null)
+    if (!(data is Bytes) and !pyIsInstance(data, pyByteArrayType) and !pyIsInstance(data, pyMemoryViewType)) {
+      throw pyTypeError("memoryview: a bytes-like object is required, not '${pyTypeName(data)}'")
+    }
+    __plWithFile(__plOpen(self, "wb"), { pyCallM1(it, "write", data) })
+  }
+  m["write_text"] = pyLibMethod("Path", "write_text") { self, a ->
+    a.only(["data", "encoding", "errors", "newline"])
+    val data = __plArg(a, 0, "data", null)
+    if (!(data is string)) { throw pyTypeError("data must be str, not ${pyTypeName(data)}") }
+    __plWithFile(__plOpen(self, "w", __plArg(a, 1, "encoding", null), __plArg(a, 2, "errors", null), __plArg(a, 3, "newline", null)), { pyCallM1(it, "write", data) })
+  }
+  m["iterdir"] = pyLibMethod("Path", "iterdir") { self, a ->
+    val root = pyPathStr(self)
+    var names : List<string> = listOf<string>()
+    try {
+      names = FilePath(root).list().map { it.name }
+    } catch (e : Throwable) {
+      throw pyOsFailed(e, root)
+    }
+    val syntax = PathSyntax.system
+    PyPlIter(names.map { it as any? }.asSequence().iterator(), { n -> __plFromString(self, root == "." ? n as string : syntax.join(root, n as string)) }, "generator")
+  }
+  m["glob"] = pyLibMethod("Path", "glob") { self, a ->
+    a.only(["pattern", "case_sensitive", "recurse_symlinks"])
+    __plGlob(self, a.pos.size > 0 ? a.pos[0] : a.get("pattern", null), a.get("case_sensitive", null), pyTruth(a.get("recurse_symlinks", false)))
+  }
+  m["rglob"] = pyLibMethod("Path", "rglob") { self, a ->
+    a.only(["pattern", "case_sensitive", "recurse_symlinks"])
+    val pattern = pyCallM2(pyGetAttr(self, "parser"), "join", "**", a.pos.size > 0 ? a.pos[0] : a.get("pattern", null))
+    __plGlob(self, pattern, a.get("case_sensitive", null), pyTruth(a.get("recurse_symlinks", false)))
+  }
+  m["walk"] = pyLibMethod("Path", "walk") { self, a ->
+    a.only(["top_down", "on_error", "follow_symlinks"])
+    val root = pyPathStr(self)
+    PyPlWalk(self, root, pyTruth(__plArg(a, 0, "top_down", true)), __plArg(a, 1, "on_error", null), pyTruth(__plArg(a, 2, "follow_symlinks", false)), root == ".")
+  }
+  m["absolute"] = pyLibMethod("Path", "absolute") { self, a -> __plAbsolute(self) }
+  m["cwd"] = pyLibClassMethod("Path", "cwd") { cls, a ->
+    val cwd = Program.currentDirectory.text
+    val p = pyCall1(cls, cwd)
+    pySetAttr(p, "_str", cwd)
+    p
+  }
+  m["resolve"] = pyLibMethod("Path", "resolve") { self, a ->
+    a.only(["strict"])
+    val strict = a.pos.size > 0 ? a.pos[0] : a.get("strict", false)
+    __plWithSegments(self, [pyCallV(pyGetAttr(__plOsPath(), "realpath"), [self, strict], ["strict"])])
+  }
+  m["owner"] = pyLibMethod("Path", "owner") { self, a -> throw __plUnsupported(self, "owner") }
+  m["group"] = pyLibMethod("Path", "group") { self, a -> throw __plUnsupported(self, "group") }
+  m["readlink"] = pyLibMethod("Path", "readlink") { self, a -> __plWithSegments(self, [__plCallOs("readlink", [self])]) }
+  m["touch"] = pyLibMethod("Path", "touch") { self, a ->
+    a.only(["mode", "exist_ok"])
+    val existOk = pyTruth(a.pos.size > 1 ? a.pos[1] : a.get("exist_ok", true))
+    var done = false
+    if (existOk) {
+      try {
+        __plCallOs("utime", [self, null])
+        done = true
+      } catch (e : PyError) {
+        if (!e.exc.cls.isSubtype(pyOSErrorType)) { throw e }
+      }
+    }
+    if (!done) { pyCallM0(__plOpen(self, existOk ? "a" : "x"), "close") }
+    null
+  }
+  m["mkdir"] = pyLibMethod("Path", "mkdir") { self, a ->
+    a.only(["mode", "parents", "exist_ok"])
+    __plMkdir(self, __plArg(a, 0, "mode", 0o777), pyTruth(__plArg(a, 1, "parents", false)), pyTruth(__plArg(a, 2, "exist_ok", false)))
+    null
+  }
+  m["chmod"] = pyLibMethod("Path", "chmod") { self, a ->
+    a.only(["mode", "follow_symlinks"])
+    __plCallOs("chmod", [self, a.pos.size > 0 ? a.pos[0] : a.get("mode", null), __plFollow(a)], ["follow_symlinks"])
+  }
+  m["lchmod"] = pyLibMethod("Path", "lchmod") { self, a -> __plCallOs("chmod", [self, a.pos[0], false], ["follow_symlinks"]) }
+  m["unlink"] = pyLibMethod("Path", "unlink") { self, a ->
+    a.only(["missing_ok"])
+    try {
+      __plCallOs("unlink", [self])
+    } catch (e : PyError) {
+      if (!(e.exc.cls.isSubtype(pyFileNotFoundErrorType) and pyTruth(a.pos.size > 0 ? a.pos[0] : a.get("missing_ok", false)))) { throw e }
+    }
+    null
+  }
+  m["rmdir"] = pyLibMethod("Path", "rmdir") { self, a -> __plCallOs("rmdir", [self]) }
+  m["_delete"] = pyLibMethod("Path", "_delete") { self, a ->
+    __plDelete(self)
+    null
+  }
+  for name in ["rename", "replace"] {
+    m[name] = pyLibMethod("Path", name) { self, a ->
+      val target = a.pos.size > 0 ? a.pos[0] : a.get("target", null)
+      __plCallOs(name, [self, target])
+      __plAsPath(self, target)
+    }
+  }
+  m["copy"] = pyLibMethod("Path", "copy") { self, a ->
+    a.only(["target", "follow_symlinks", "preserve_metadata"])
+    __plCopy(self, a.pos.size > 0 ? a.pos[0] : a.get("target", null), pyTruth(a.get("follow_symlinks", true)), pyTruth(a.get("preserve_metadata", false)))
+  }
+  m["copy_into"] = pyLibMethod("Path", "copy_into") { self, a ->
+    a.only(["target_dir", "follow_symlinks", "preserve_metadata"])
+    __plCopy(self, __plInto(self, a.pos.size > 0 ? a.pos[0] : a.get("target_dir", null)), pyTruth(a.get("follow_symlinks", true)), pyTruth(a.get("preserve_metadata", false)))
+  }
+  m["move"] = pyLibMethod("Path", "move") { self, a -> __plMove(self, a.pos.size > 0 ? a.pos[0] : a.get("target", null)) }
+  m["move_into"] = pyLibMethod("Path", "move_into") { self, a -> __plMove(self, __plInto(self, a.pos.size > 0 ? a.pos[0] : a.get("target_dir", null))) }
+  m["symlink_to"] = pyLibMethod("Path", "symlink_to") { self, a ->
+    a.only(["target", "target_is_directory"])
+    __plCallOs("symlink", [a.pos.size > 0 ? a.pos[0] : a.get("target", null), self, pyTruth(a.pos.size > 1 ? a.pos[1] : a.get("target_is_directory", false))])
+  }
+  m["hardlink_to"] = pyLibMethod("Path", "hardlink_to") { self, a -> __plCallOs("link", [a.pos.size > 0 ? a.pos[0] : a.get("target", null), self]) }
+  m["expanduser"] = pyLibMethod("Path", "expanduser") { self, a ->
+    val tail = __plTail(self)
+    if ((__plDrive(self) + __plRoot(self)).isEmpty() and tail.isNotEmpty() and (tail[0] as string).startsWith("~")) {
+      val home = __plCallOsPath("expanduser", tail[0]) as string
+      if (home.startsWith("~")) { throw pyRuntimeError("Could not determine home directory.") }
+      val t = __plParse(__plSyntax(self), home)
+      val joined : open List<any?> = (t.items[2] as List<any?>).toOpenList()
+      joined.addAll(tail[1..])
+      __plFromParts(self, t.items[0] as string, t.items[1] as string, joined)
+    } else {
+      self
+    }
+  }
+  m["home"] = pyLibClassMethod("Path", "home") { cls, a ->
+    val home = __plCallOsPath("expanduser", "~") as string
+    if (home == "~") { throw pyRuntimeError("Could not determine home directory.") }
+    pyCall1(cls, home)
+  }
+  m["as_uri"] = pyLibMethod("Path", "as_uri") { self, a ->
+    if (!__plIsAbsolute(self)) { throw pyValueError("relative paths can't be expressed as file URIs") }
+    __plPathToUrl(pyPathStr(self))
+  }
+  m["from_uri"] = pyLibClassMethod("Path", "from_uri") { cls, a ->
+    val uri = a.pos.size > 0 ? a.pos[0] : a.get("uri", null)
+    val p = pyCall1(cls, __plUrlToPath(pyStr(uri)))
+    if (!__plIsAbsolute(p)) { throw pyValueError("URI is not absolute: ${pyRepr(uri)}") }
+    p
+  }
+  return pyLibClass("Path", "pathlib", [__plPurePathType], m)
+}
+
+internal fun __plGlob(self : any?, given : any?, cs : any?, follow : bool) : any? {
+  val pattern = __plArgText(given)
+  val root = pyPathStr(self)
+  var found : Sequence<string>? = null
+  try {
+    found = Glob.under(root, pattern, __plSyntax(self), cs == null ? null : pyTruth(cs), follow)
+  } catch (e : UnsupportedOperationException) {
+    throw PyError(pyNewException(pyNotImplementedErrorType, ["Non-relative patterns are unsupported"]))
+  } catch (e : IllegalArgumentException) {
+    throw pyValueError("Unacceptable pattern: ${pyRepr(pattern)}")
+  }
+  return PyPlIter(found!!.iterator(), { s -> __plFromString(self, s as string) }, "map")
+}
+
+internal fun __plAbsolute(self : any?) : any? {
+  if (__plIsAbsolute(self)) { return self }
+  val syntax = PathSyntax.system
+  val cwdText = Program.currentDirectory.text
+  val root = __plRoot(self)
+  val drive = __plDrive(self)
+  val tail = __plTail(self)
+  if (root.isNotEmpty()) { return __plFromParts(self, syntax.splitRoot(cwdText).drive, root, tail) }
+  val cwd = drive.isNotEmpty() ? __plCallOsPath("abspath", drive) as string : cwdText
+  if (tail.isEmpty()) { return __plFromString(self, cwd) }
+  val r = syntax.splitRoot(cwd)
+  if (r.rest.isEmpty()) { return __plFromParts(self, r.drive, r.root, tail) }
+  val t : open List<any?> = []
+  for x in r.rest.split(__plSyntax(self).separator) { t.add(x) }
+  t.addAll(tail)
+  return __plFromParts(self, r.drive, r.root, t)
+}
+
+internal fun __plMkdir(self : any?, mode : any?, parents : bool, existOk : bool) {
+  try {
+    __plCallOs("mkdir", [self, mode])
+  } catch (e : PyError) {
+    if (e.exc.cls.isSubtype(pyFileNotFoundErrorType)) {
+      if (!parents or __plSame(pyGetAttr(self, "parent"), self)) { throw e }
+      __plMkdir(pyGetAttr(self, "parent"), 0o777, true, true)
+      __plMkdir(self, mode, false, existOk)
+      return
+    }
+    if (!e.exc.cls.isSubtype(pyOSErrorType)) { throw e }
+    if (!existOk or !pyTruth(pyCallM0(self, "is_dir"))) { throw e }
+  }
+}
+
+internal fun __plInto(self : any?, targetDir : any?) : any? {
+  val name = __plName(self)
+  if (name.isEmpty()) { throw pyValueError("${pyRepr(self)} has an empty name") }
+  if (pyGetAttrOr(targetDir, "with_segments", pyUnbound) !== pyUnbound) { return pyCallM1(targetDir, "__truediv__", name) }
+  return __plWithSegments(self, [targetDir, name])
+}
+
+internal fun __plCopy(self : any?, given : any?, follow : bool, keep : bool) : any? {
+  val target = __plAsPath(self, given)
+  __plEnsureDistinct(self, target)
+  __plCopyFrom(target, self, follow, keep)
+  return pyCallV(pyGetAttr(target, "joinpath"), [], null)
+}
+
+internal fun __plMove(self : any?, given : any?) : any? {
+  val target = __plWithSegments(self, [given])
+  __plEnsureDifferent(self, target)
+  try {
+    __plCallOs("replace", [self, target])
+    return pyCallV(pyGetAttr(target, "joinpath"), [], null)
+  } catch (e : PyError) {
+    if (pyGetAttrOr(e.exc, "errno", null) != 18) { throw e }
+  }
+  val copied = __plCopy(self, target, false, true)
+  __plDelete(self)
+  return copied
+}
+
+internal fun __plWrongSystem(name : string, onWindows : bool) : PyStaticMethod => PyStaticMethod(PyBuiltin("__new__", { args, kw ->
+  val cls = args[0] as PyType
+  if (__pyOsWindows() != onWindows) { throw PyError(pyNewException(__plUnsupportedType, ["cannot instantiate ${pyRepr(cls.name)} on your system"])) }
+  pyMakeInstance(cls, [], null)
+}))
+
+internal lazy val __plPosixPathType : PyType = pyLibClass("PosixPath", "pathlib", [__plPathType, __plPurePosixPathType], __plMembers([], "__new__", __plWrongSystem("PosixPath", false)))
+internal lazy val __plWindowsPathType : PyType = pyLibClass("WindowsPath", "pathlib", [__plPathType, __plPureWindowsPathType], __plMembers([], "__new__", __plWrongSystem("WindowsPath", true)))
+
+fun pyPathlibModule() : PyModule {
+  val v : open Map<string, any?> = {:}
+  v["__all__"] = pyNewList(["UnsupportedOperation", "PurePath", "PurePosixPath", "PureWindowsPath", "Path", "PosixPath", "WindowsPath"])
+  v["UnsupportedOperation"] = __plUnsupportedType
+  v["PurePath"] = __plPurePathType
+  v["PurePosixPath"] = __plPurePosixPathType
+  v["PureWindowsPath"] = __plPureWindowsPathType
+  v["Path"] = __plPathType
+  v["PosixPath"] = __plPosixPathType
+  v["WindowsPath"] = __plWindowsPathType
+  // os.PathLike.register(PurePath), as CPython has it.
+  pyCallM1(pyGetAttr(__plOs(), "PathLike"), "register", __plPurePathType)
+  return pyNativeModule("pathlib", v)
+}

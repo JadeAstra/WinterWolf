@@ -1,0 +1,519 @@
+// ---- Shell patterns: Glob (5.3 step 6) ----
+
+// A pattern of the shell's wildcards, for a path or for a name, matched as Python's glob, fnmatch
+// and pathlib match them, the same on every system:
+//
+//   *        any characters within one part of a path (for a name: any characters at all)
+//   ?        one character, not a separator
+//   [abc]    one of them; [a-z] one in a range; [!abc] one that is none of them
+//   **       a whole part of a path: any number of parts, where `recursive`
+//
+// There is no escape character: [*] stands for a star, [?] for a question mark, [[] for a bracket
+// (Glob.escape writes them so). A Glob is made into a Regex once (its `regex`, in Snippy's
+// syntax, the text Python's glob.translate and fnmatch.translate give), so one made once and used
+// for many paths costs little.
+//   Glob("src/**/*.ww").matches("src/std/glob.ww")    // true
+//   Glob("*.TXT", caseSensitive = false).matches("a.txt")   // true
+//   Glob("*.ww", nameOnly = true).matches("glob.ww")  // true
+//   for p in FilePath("src").glob("**/*.ww") { print(p) }
+class Glob {
+  // The pattern as it was given.
+  val pattern : string
+  // Whether letters must be in the same case to match.
+  val caseSensitive : bool
+  // What it was made into.
+  val regex : Regex
+
+  // A pattern for a whole path, by `syntax`'s separators (both / and \ for Windows'). Letters
+  // match in their own case alone, unless `caseSensitive` is false; by default as the system of
+  // `syntax` has it, POSIX's in case and Windows' in either. With `recursive`, ** as a whole part
+  // stands for any number of parts (none too); without, it is * twice. Without `includeHidden`,
+  // a wildcard does not match a name that starts with a dot, as a shell has it: `*` matches
+  // `notes` but not `.git`. With `nameOnly`, the pattern is for a name alone, as Python's fnmatch
+  // takes one: `*` and `?` match a separator too, and nothing is hidden (`syntax`, `recursive`
+  // and `includeHidden` are not used, and case counts unless `caseSensitive` is false).
+  fun init(pattern : string, syntax : PathSyntax = PathSyntax.system, caseSensitive : bool? = null,
+           recursive : bool = true, includeHidden : bool = true, nameOnly : bool = false) {
+    this.pattern = pattern
+    this.caseSensitive = caseSensitive ?: (nameOnly or !syntax.isWindows)
+    val text = nameOnly ? Glob.translateName(pattern) : Glob.translate(pattern, recursive, includeHidden, __globSeparators(syntax))
+    this.regex = Regex(this.caseSensitive ? text : "(?i)" + text, RegexOption.snippy)
+  }
+
+  // Whether the whole of `path` matches.
+  fun matches(path : string | FilePath) : bool => regex.matches(path is FilePath ? path.text : path as string)
+
+  // Whether `path` from `index` to its end matches.
+  fun matchesFrom(path : string, index : int) : bool => regex.matchesAt(path, index)
+
+  // Glob(pattern), as print shows it.
+  fun toString() : string => "Glob(${pattern})"
+
+  static {
+    // Python's fnmatch.translate: the regular expression, in Snippy's syntax (RegexOption.snippy),
+    // that a name matches where it matches `pattern`, `*` and `?` matching any character.
+    //   Glob.translateName("*.ww")   // (?s:.*\.ww)\z
+    fun translateName(pattern : string) : string {
+      val made = __globTranslate(pattern, "*", ".")
+      return __globJoin(made.first, made.second)
+    }
+
+    // Python's glob.translate: the regular expression, in Snippy's syntax, that a path matches
+    // where it matches `pattern`, its parts split by any of `separators` (by default the
+    // system's, / and \ on Windows). `recursive` and `includeHidden` as for Glob().
+    //   Glob.translate("src/*.ww", separators = "/")   // (?s:src/(?!\.)[^/]*\.ww)\z
+    fun translate(pattern : string, recursive : bool = false, includeHidden : bool = false, separators : string? = null) : string {
+      val seps = separators == null or separators!!.isEmpty() ? __globSeparators(PathSyntax.system) : separators!!
+      var escaped = ""
+      for c in seps { escaped += __globEscape(c) }
+      val anySep = seps.size > 1 ? "[${escaped}]" : escaped
+      val notSep = "[^${escaped}]"
+      var oneLast = ""
+      var anySegments = ""
+      var anyLast = ""
+      if (includeHidden) {
+        oneLast = notSep + "+"
+        anySegments = "(?:.+${anySep})?"
+        anyLast = ".*"
+      } else {
+        oneLast = "[^${escaped}.]${notSep}*"
+        anySegments = "(?:${oneLast}${anySep})*"
+        anyLast = "${anySegments}(?:${oneLast})?"
+      }
+      val one = oneLast + anySep
+      val parts : open List<string> = []
+      var start = 0
+      for i in 0..<pattern.size {
+        if (seps.contains(pattern[i])) {
+          parts.add(pattern[start..<i])
+          start = i + 1
+        }
+      }
+      parts.add(pattern[start..])
+      val last = parts.size - 1
+      var out = ""
+      for idx in 0..<parts.size {
+        val part = parts[idx]
+        if (part == "*") {
+          out += idx < last ? one : oneLast
+        } else if (recursive and part == "**") {
+          if (idx < last) {
+            if (parts[idx + 1] != "**") { out += anySegments }
+          } else {
+            out += anyLast
+          }
+        } else {
+          if (part.isNotEmpty()) {
+            if (!includeHidden and (part[0] == '*' or part[0] == '?')) { out += "(?!\\.)" }
+            for piece in __globTranslate(part, notSep + "*", notSep).first { out += piece }
+          }
+          if (idx < last) { out += anySep }
+        }
+      }
+      return "(?s:${out})\\z"
+    }
+
+    // Whether `text` has a wildcard in it: *, ? or [.
+    fun hasWildcards(text : string) : bool => text.contains('*') or text.contains('?') or text.contains('[')
+
+    // `path` with each wildcard in brackets, so that as a pattern it stands for itself alone:
+    // a*b becomes a[*]b. The drive is left as it is (Python's glob.escape).
+    fun escape(path : string, syntax : PathSyntax = PathSyntax.system) : string {
+      val drive = syntax.isWindows ? syntax.splitRoot(path).drive : ""
+      var out = drive
+      for c in path[drive.size..] { out += (c == '*' or c == '?' or c == '[') ? "[${c}]" : c.toString() }
+      return out
+    }
+
+    // Python's glob.iglob: the paths that `pattern` names, as a shell names them, each as
+    // `pattern` writes it (a relative pattern gives relative paths). Without `includeHidden`, a
+    // wildcard does not match a name starting with a dot unless the pattern's part does too; with
+    // `recursive`, ** as a whole part is any number of directories. A relative pattern is taken
+    // from `root` (by default the current directory). In the order the system lists each
+    // directory; a directory that cannot be read is passed over. Names are matched in case on
+    // POSIX and in either case on Windows.
+    //   Glob.find("src/**/*.ww", recursive = true).toList()
+    fun find(pattern : string, root : string? = null, recursive : bool = false, includeHidden : bool = false) : Sequence<string> {
+      val from = root ?: ""
+      return sequence {
+        var first = true
+        for s in (sequence { __globFind(pattern, from, recursive, false, includeHidden) }) {
+          // An empty pattern, or one starting with **, gives an empty path first: left out.
+          if (first and s.isEmpty() and (pattern.isEmpty() or (recursive and pattern[0..<Math.min(2, pattern.size)] == "**"))) {
+            first = false
+            continue
+          }
+          first = false
+          yield(s)
+        }
+      }
+    }
+
+    // Python's pathlib Path.glob: what is below `directory` that the relative `pattern` names,
+    // each `directory` joined to what matched, by `syntax`'s rules (a directory of "." gives
+    // paths without it). Every part of the pattern is matched against names in the directory
+    // (`*`, `?`, `[...]`, and ** for any number of directories, the directory itself too); a part
+    // without wildcards is looked up, not listed, unless `caseSensitive` is given. A pattern that
+    // ends in a separator gives directories alone. Symbolic links to directories are not gone
+    // through by **, unless `followLinks`. Hidden names are matched as any other. In the order the
+    // system lists each directory. A pattern with a root or a drive is an
+    // UnsupportedOperationException; one with nothing in it (`""`, `.`) an
+    // IllegalArgumentException.
+    //   Glob.under("src", "std/*.ww").toList()
+    fun under(directory : string, pattern : string, syntax : PathSyntax = PathSyntax.system, caseSensitive : bool? = null,
+              followLinks : bool = false) : Sequence<string> {
+      val head = syntax.splitRoot(pattern)
+      if (head.drive.isNotEmpty() or head.root.isNotEmpty()) {
+        throw UnsupportedOperationException("a pattern to look for below a directory is relative, not '${pattern}'")
+      }
+      val sep = syntax.separator
+      val rest = syntax.isWindows ? head.rest.replace("/", sep) : head.rest
+      val parts : open List<string> = rest.split(sep).filter { it.isNotEmpty() and it != "." }.toOpenList()
+      if (parts.isEmpty()) { throw IllegalArgumentException("a pattern with nothing to look for: '${pattern}'") }
+      if (rest.endsWith(sep)) { parts.add("") }
+      val search = __GlobSearch(syntax, caseSensitive ?: !syntax.isWindows, caseSensitive != null, followLinks)
+      val step = search.build(parts, 0)
+      val anchorSize = syntax.splitRoot(directory).drive.size + syntax.splitRoot(directory).root.size
+      val lastPart = parts[parts.size - 1]
+      val top = syntax.join(directory, "")
+      return sequence {
+        for found in search.select(step, top, false) {
+          var p = found
+          if (directory == ".") { p = p[2..] }
+          if (lastPart == "") {
+            if (p.isNotEmpty()) { p = p[0..<p.size - 1] }
+          } else if (lastPart == "**" and p.size > anchorSize and p.endsWith(sep)) {
+            p = p[0..<p.size - 1]
+          }
+          yield(p.isEmpty() ? "." : p)
+        }
+      }
+    }
+  }
+}
+
+// The separators of `syntax`'s paths, for Glob.translate.
+internal fun __globSeparators(syntax : PathSyntax) : string => syntax.isWindows ? "\\/" : "/"
+
+// Python's re.escape for one character.
+internal val __globSpecial = "()[]{}?*+-|^$\\.&~# \t\n\r\u{B}\u{C}"
+internal fun __globEscape(c : char) : string => __globSpecial.contains(c) ? "\\" + c.toString() : c.toString()
+
+// fnmatch._translate: the pattern's pieces as regular expressions, `star` for *, `question` for
+// ?, and where each * is among them.
+internal fun __globTranslate(pattern : string, star : string, question : string) : Pair<List<string>, List<int>> {
+  val res : open List<string> = []
+  val stars : open List<int> = []
+  var i = 0
+  val n = pattern.size
+  while (i < n) {
+    val c = pattern[i]
+    i++
+    if (c == '*') {
+      stars.add(res.size)
+      res.add(star)
+      while (i < n and pattern[i] == '*') { i++ }
+    } else if (c == '?') {
+      res.add(question)
+    } else if (c == '[') {
+      var j = i
+      if (j < n and pattern[j] == '!') { j++ }
+      if (j < n and pattern[j] == ']') { j++ }
+      while (j < n and pattern[j] != ']') { j++ }
+      if (j >= n) {
+        res.add("\\[")
+        continue
+      }
+      var stuff = pattern[i..<j]
+      if (!stuff.contains('-')) {
+        stuff = stuff.replace("\\", "\\\\")
+      } else {
+        val chunks : open List<string> = []
+        var k = pattern[i] == '!' ? i + 2 : i + 1
+        while (true) {
+          k = k < j ? pattern.indexOf("-", k) : -1
+          if (k < 0 or k >= j) { break }
+          chunks.add(pattern[i..<k])
+          i = k + 1
+          k = k + 3
+        }
+        val chunk = pattern[i..<j]
+        if (chunk.isNotEmpty()) {
+          chunks.add(chunk)
+        } else {
+          chunks[chunks.size - 1] = chunks[chunks.size - 1] + "-"
+        }
+        // Ranges that are empty (z-a) are left out: they are errors in a regular expression.
+        var at = chunks.size - 1
+        while (at > 0) {
+          val before = chunks[at - 1]
+          if (before[before.size - 1] > chunks[at][0]) {
+            chunks[at - 1] = before[0..<before.size - 1] + chunks[at][1..]
+            chunks.removeAt(at)
+          }
+          at--
+        }
+        stuff = chunks.map { it.replace("\\", "\\\\").replace("-", "\\-") }.join("-")
+      }
+      i = j + 1
+      if (stuff.isEmpty()) {
+        res.add("(?!)")   // an empty set: never matches
+      } else if (stuff == "!") {
+        res.add(".")      // a set of nothing left out: any character
+      } else {
+        var set = ""
+        for ch in stuff { set += (ch == '&' or ch == '~' or ch == '|') ? "\\" + ch.toString() : ch.toString() }
+        if (set[0] == '!') {
+          set = "^" + set[1..]
+        } else if (set[0] == '^' or set[0] == '[') {
+          set = "\\" + set
+        }
+        res.add("[${set}]")
+      }
+    } else {
+      res.add(__globEscape(c))
+    }
+  }
+  return Pair(res, stars)
+}
+
+// fnmatch._join_translated_parts: the pieces joined, each * between two fixed pieces matching as
+// little as it can, without going back (an atomic group).
+internal fun __globJoin(parts : List<string>, stars : List<int>) : string {
+  if (stars.isEmpty()) { return "(?s:${parts.join("")})\\z" }
+  var out = parts[0..<stars[0]].join("")
+  var i = stars[0] + 1
+  for s in 1..<stars.size {
+    val j = stars[s]
+    out += "(?>.*?" + parts[i..<j].join("") + ")"
+    i = j + 1
+  }
+  out += ".*" + parts[i..].join("")
+  return "(?s:${out})\\z"
+}
+
+// ---- Glob.find: Python's glob.iglob ----
+
+internal fun __globJoinPath(a : string, b : string) : string {
+  if (a.isEmpty() or b.isEmpty()) { return a.isEmpty() ? b : a }
+  return PathSyntax.system.join(a, b)
+}
+
+internal fun __globExistsHere(path : string) : bool {
+  try {
+    FilePath(path).info(false)
+    return true
+  } catch (e : IOException) {
+    return false
+  }
+}
+
+internal fun __globIsDirectory(path : string) : bool => path.isNotEmpty() and FilePath(path).isDirectory()
+
+// The names in `directory` ("" for the current one), directories alone with `directoriesOnly`;
+// none where it cannot be read.
+internal fun __globNames(directory : string, directoriesOnly : bool) : List<string> {
+  try {
+    val names : open List<string> = []
+    for e in FilePath(directory.isEmpty() ? "." : directory).entries() {
+      if (!directoriesOnly or e.isDirectory or (e.isSymbolicLink and e.path.isDirectory())) { names.add(e.name) }
+    }
+    return names
+  } catch (e : IOException) {
+    return listOf<string>()
+  }
+}
+
+internal fun __globHidden(name : string) : bool => name.isNotEmpty() and name[0] == '.'
+
+// fnmatch.filter: the names that match `pattern`, both in the system's case (Windows': lower
+// case, \ for /).
+internal fun __globFilter(names : List<string>, pattern : string) : List<string> {
+  val syntax = PathSyntax.system
+  val glob = Glob(syntax.normalizeCase(pattern), nameOnly = true)
+  return names.filter { glob.matches(syntax.normalizeCase(it)) }
+}
+
+suspend fun SequenceScope<string>.__globFind(pattern : string, root : string, recursive : bool, directoriesOnly : bool, includeHidden : bool) {
+  val syntax = PathSyntax.system
+  val split = syntax.split(pattern)
+  val dirname = split.first
+  val basename = split.second
+  if (!Glob.hasWildcards(pattern)) {
+    if (basename.isNotEmpty()) {
+      if (__globExistsHere(__globJoinPath(root, pattern))) { yield(pattern) }
+    } else if (__globIsDirectory(__globJoinPath(root, dirname))) {
+      yield(pattern)   // a pattern ending in a separator: a directory alone
+    }
+    return
+  }
+  if (dirname.isEmpty()) {
+    if (recursive and basename == "**") {
+      __globRecursive(root, basename, directoriesOnly, includeHidden)
+    } else {
+      yieldAll(__globMatching(root, basename, directoriesOnly, includeHidden))
+    }
+    return
+  }
+  // split() gives a drive or a share back whole as the directory: not gone into again.
+  var dirs : List<string> = listOf(dirname)
+  if (dirname != pattern and Glob.hasWildcards(dirname)) {
+    dirs = sequence { __globFind(dirname, root, recursive, true, includeHidden) }.toList()
+  }
+  for d in dirs {
+    val here = __globJoinPath(root, d)
+    if (!Glob.hasWildcards(basename)) {
+      val found = basename.isNotEmpty() ? __globExistsHere(__globJoinPath(here, basename)) : __globIsDirectory(here)
+      if (found) { yield(syntax.join(d, basename)) }
+    } else if (recursive and basename == "**") {
+      for name in (sequence { __globRecursive(here, basename, directoriesOnly, includeHidden) }) { yield(syntax.join(d, name)) }
+    } else {
+      for name in __globMatching(here, basename, directoriesOnly, includeHidden) { yield(syntax.join(d, name)) }
+    }
+  }
+}
+
+internal fun __globMatching(directory : string, pattern : string, directoriesOnly : bool, includeHidden : bool) : List<string> {
+  var names = __globNames(directory, directoriesOnly)
+  if (!(includeHidden or __globHidden(pattern))) { names = names.filter { !__globHidden(it) } }
+  return __globFilter(names, pattern)
+}
+
+suspend fun SequenceScope<string>.__globRecursive(directory : string, pattern : string, directoriesOnly : bool, includeHidden : bool) {
+  if (directory.isEmpty() or __globIsDirectory(directory)) { yield("") }
+  __globBelow(directory, directoriesOnly, includeHidden)
+}
+
+suspend fun SequenceScope<string>.__globBelow(directory : string, directoriesOnly : bool, includeHidden : bool) {
+  for x in __globNames(directory, directoriesOnly) {
+    if (includeHidden or !__globHidden(x)) {
+      yield(x)
+      val path = directory.isEmpty() ? x : __globJoinPath(directory, x)
+      for y in (sequence { __globBelow(path, directoriesOnly, includeHidden) }) { yield(__globJoinPath(x, y)) }
+    }
+  }
+}
+
+// ---- Glob.under: pathlib's search ----
+
+// One step of a search: what to do with the path so far, and the step after it.
+internal class __GlobStep(val kind : int, val text : string, val glob : Glob?, val directoriesOnly : bool, val next : __GlobStep?)
+
+internal val __GLOB_EXISTS = 0
+internal val __GLOB_ADD = 1          // special parts and literal ones: the text added
+internal val __GLOB_LITERAL = 2
+internal val __GLOB_WILDCARD = 3
+internal val __GLOB_RECURSIVE = 4
+
+// glob._GlobberBase with _StringGlobber's paths: the steps made from the pattern's parts, then
+// gone through.
+internal class __GlobSearch(val syntax : PathSyntax, val caseSensitive : bool, val pedantic : bool, val followLinks : bool) {
+  val sep : string get() => syntax.separator
+
+  fun compile(part : string) : Glob => Glob(part, syntax, caseSensitive, true, true)
+
+  fun special(part : string) : bool => part == "" or part == "." or part == ".."
+
+  fun build(parts : List<string>, from : int) : __GlobStep {
+    if (from >= parts.size) { return __GlobStep(__GLOB_EXISTS, "", null, false, null) }
+    var part = parts[from]
+    var at = from + 1
+    if (part == "**") {
+      while (at < parts.size and parts[at] == "**") { at++ }
+      // Parts after ** that are not special are matched with it, as one pattern, where links are
+      // followed; otherwise each is a step of its own.
+      if (followLinks) {
+        while (at < parts.size and !special(parts[at])) {
+          part += sep + parts[at]
+          at++
+        }
+      }
+      val glob = part == "**" ? null : compile(part)
+      return __GlobStep(__GLOB_RECURSIVE, part, glob, at < parts.size, build(parts, at))
+    }
+    if (special(part)) {
+      if (at < parts.size) { part += sep }
+      return __GlobStep(__GLOB_ADD, part, null, false, build(parts, at))
+    }
+    if (!pedantic and !Glob.hasWildcards(part)) {
+      while (at < parts.size and !Glob.hasWildcards(parts[at])) {
+        part += sep + parts[at]
+        at++
+      }
+      if (at < parts.size) { part += sep }
+      return __GlobStep(__GLOB_LITERAL, part, null, false, build(parts, at))
+    }
+    val glob = part == "*" ? null : compile(part)
+    return __GlobStep(__GLOB_WILDCARD, part, glob, at < parts.size, at < parts.size ? build(parts, at) : null)
+  }
+
+  fun select(step : __GlobStep, path : string, exists : bool) : Sequence<string> {
+    val search = this
+    return sequence { __globSelect(search, step, path, exists) }
+  }
+
+  fun isDirectory(e : DirEntry, path : string, follow : bool) : bool =>
+    e.isDirectory or (follow and e.isSymbolicLink and FilePath(path).isDirectory())
+
+  fun entries(path : string) : List<DirEntry>? {
+    try {
+      return FilePath(path).entries()
+    } catch (e : IOException) {
+      return null
+    }
+  }
+}
+
+// The search's steps gone through from `path` (_GlobberBase's selectors), each path found given.
+suspend fun SequenceScope<string>.__globSelect(search : __GlobSearch, step : __GlobStep, path : string, exists : bool) {
+  when (step.kind) {
+    __GLOB_EXISTS -> {
+      if (exists or __globExistsHere(path)) { yield(path) }
+    }
+    __GLOB_ADD -> __globSelect(search, step.next!!, path + step.text, exists)
+    __GLOB_LITERAL -> __globSelect(search, step.next!!, path + step.text, false)
+    __GLOB_WILDCARD -> {
+      val found = search.entries(path)
+      if (found != null) {
+        for e in found!! {
+          val name = e.name
+          if (step.glob == null or step.glob!!.matches(name)) {
+            val entryPath = search.syntax.join(path, name)
+            if (step.directoriesOnly) {
+              if (!search.isDirectory(e, entryPath, true)) { continue }
+              __globSelect(search, step.next!!, entryPath + search.sep, true)
+            } else {
+              yield(entryPath)
+            }
+          }
+        }
+      }
+    }
+    else -> {
+      val matchAt = path.size
+      if (step.glob == null or step.glob!!.matchesFrom(path, matchAt)) { __globSelect(search, step.next!!, path, exists) }
+      val stack : open List<string> = [path]
+      while (stack.isNotEmpty()) {
+        val dir = stack.removeAt(stack.size - 1)
+        val found = search.entries(dir)
+        if (found == null) { continue }
+        for e in found!! {
+          var entryPath = search.syntax.join(dir, e.name)
+          val isDir = search.isDirectory(e, entryPath, search.followLinks)
+          if (isDir or !step.directoriesOnly) {
+            val matched = step.glob == null or step.glob!!.matchesFrom(entryPath, matchAt)
+            if (step.directoriesOnly) { entryPath += search.sep }
+            if (matched) {
+              if (step.directoriesOnly) {
+                __globSelect(search, step.next!!, entryPath, true)
+              } else {
+                yield(entryPath)
+              }
+            }
+            if (isDir) { stack.add(entryPath) }
+          }
+        }
+      }
+    }
+  }
+}

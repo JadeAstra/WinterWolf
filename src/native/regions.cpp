@@ -478,9 +478,14 @@ struct Region {
         if (jumpedTo_.size() != ins.size()) {
             jumpedTo_.assign(ins.size(), false);
             for (const Ins& x : ins) {
-                const int t = targetOperand(x.op);
-                if (t <= 0) continue;
-                if (auto to = index.find(static_cast<uint32_t>(i32(x, t - 1))); to != index.end()) jumpedTo_[static_cast<size_t>(to->second)] = true;
+                // A stack instruction's target; the run code's jumps' in their operands, as
+                // functionHeadOf finds them (2026-11-24: R_JUMP_LT_I_SS's was missed, and a number
+                // was not written to its slot where it met a value there).
+                int at = targetOperand(x.op) - 1;
+                if (x.op == Op::RJumpIfFalse) at = 2;
+                else if ((x.op >= Op::RJumpLtSS && x.op <= Op::RJumpEqSK) || (x.op >= Op::RJumpLtISS && x.op <= Op::RJumpEqFSK)) at = 3;
+                if (at < 0) continue;
+                if (auto to = index.find(static_cast<uint32_t>(i32(x, at))); to != index.end()) jumpedTo_[static_cast<size_t>(to->second)] = true;
             }
         }
         return i >= 0 && static_cast<size_t>(i) < jumpedTo_.size() && jumpedTo_[static_cast<size_t>(i)];
@@ -3554,6 +3559,35 @@ struct Region {
                 in[i] = State{};
                 results[i] = Result{};
             }
+        // A slot as entered, unchecked, meeting a number the region made in a register (2026-11-24:
+        // pathlib's glob, `part` a string as entered one way and `part + sep` guessed an int the
+        // other, then read as that int, its register as loaded where the region was entered: a
+        // string's bits). Where a way in holds the two together, it checks the slot (loads); here,
+        // past the way in, nothing would. The number written to its slot where the two meet
+        // (memorySlots), and read there checked; where it is already, the VM does it.
+        for (size_t t = 0; t < n; t++) {
+            if (given[t].size() < 2) continue;
+            std::set<int> entered, numbers;
+            for (const auto& [from, g] : given[t]) {
+                for (const auto& [slot, k] : g.kinds) {
+                    const uint16_t w = static_cast<uint16_t>(k.bits & ~kEntry);
+                    if (from >= 0 && (k.bits & kEntry) && w == 0) entered.insert(slot);
+                    if (w == kInt || w == kFloat || w == kByte || (w != 0 && (w & ~(kWholes | kFloat | kCopyF)) == 0)) numbers.insert(slot);
+                }
+                // A slot the giver does not list is as entered.
+                for (const auto& [other, h] : given[t])
+                    for (const auto& [slot, k] : h.kinds)
+                        if (from >= 0 && g.kind(slot).bits == kEntry) entered.insert(slot);
+            }
+            const int top = in[t].top;
+            for (int slot : entered) {
+                if (!numbers.count(slot) || slot >= top) continue;   // above the top: nothing there
+                if (!memorySlots.count(slot)) wantMemory.insert(slot);
+                std::string kinds;
+                for (const auto& [from, g] : given[t]) kinds += " " + std::to_string(from) + ":" + std::to_string(g.kind(slot).bits);
+                refuse("slot " + std::to_string(slot) + " as entered meeting a number at " + std::to_string(t) + " (" + kinds + ")" + (memorySlots.count(slot) ? " spilled" : "") + (jumpedTo(static_cast<int>(t)) ? " jumped" : ""));
+            }
+        }
     }
 
     void analyse(int headTop) {
