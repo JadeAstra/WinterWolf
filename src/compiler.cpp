@@ -10076,6 +10076,85 @@ int CompilerSession::compileScript(const std::string& source, const std::string&
     return entry;
 }
 
+int CompilerSession::compileHere(const std::string& source, const std::string& name, const std::string& baseDirectory,
+                                 std::unordered_map<std::string, int>& names, const std::string& contractName,
+                                 const std::string& api, const std::string& gives, std::vector<int>& modules, bool snippy) {
+    UsingCarried using_(carried_);
+    forgetPaths();
+    // Names of its own, however many compiles of the name the program makes.
+    const std::string suffix = "#" + std::to_string(++scriptsCompiled_);
+    const std::string key = "<here>" + name + suffix;
+    std::unique_ptr<Namespace>& ns = namespaces_[key];
+    ns = std::make_unique<Namespace>();
+    ns->directory = baseDirectory;
+    ns->library = "<program>";
+    // The program's contract, by the name Script's api = Door# gives it: imported where it is,
+    // never compiled again, so that its interfaces are the program's own.
+    const ScriptContract* contract = nullptr;
+    if (!contractName.empty()) {
+        for (const auto& [file, known] : contracts_)
+            if (known.name == contractName) contract = &known;
+        if (contract == nullptr) throw CompileError(name, 1, 1, contractName + " is not a contract this program names (api = Door#)");
+    }
+    const std::string importContract = contract == nullptr ? std::string() : "import \"" + fs::path(contract->file).generic_string() + "\".*\n";
+    // One unit of its names: what it is given, then the code (seeing the contract's names, as a
+    // script does), then what makes it give its interface.
+    auto unit = [&](const std::string& text, const std::string& unitName, const std::string& unitKey, bool seesContract) {
+        const int index = static_cast<int>(program.modules.size());
+        program.modules.push_back(nullptr);
+        modules_[unitKey] = index;
+        noteModule(index, unitKey);
+        sources_.push_back(std::make_unique<std::vector<StmtPtr>>(parseSource(text, unitName)));
+        std::vector<StmtPtr>& statements = *sources_.back();
+        if (seesContract && !importContract.empty()) {
+            std::vector<StmtPtr> imported = parseSource(importContract, unitName);
+            for (size_t i = 0; i < imported.size(); i++) statements.insert(statements.begin() + static_cast<long>(i), std::move(imported[i]));
+        }
+        gather(unitKey, unitName, baseDirectory, statements, ns.get(), false);
+        check();
+        program.modules[static_cast<size_t>(index)] = compileStatements(statements, unitName, baseDirectory, unitKey, false, ns.get());
+        checkConstAssignments();
+        globalAssignments_.clear();
+        modules.push_back(index);
+        return index;
+    };
+    int entry = -1;
+    try {
+        if (contract != nullptr && !api.empty())
+            unit(importContract + "internal val api : " + api + " = __hereApi() as " + api + "\n", name + " (api)", "<here api>" + name + suffix, false);
+        const std::string text = snippy ? translateSnippy(name, name, source, false, true) : source;
+        lastValue_ = true;
+        try {
+            entry = unit(text, name, key, true);
+        } catch (...) {
+            lastValue_ = false;
+            throw;
+        }
+        lastValue_ = false;
+        if (contract != nullptr && !gives.empty()) {
+            const std::vector<StmtPtr>* declared = statementsOf(contract->file);
+            if (declared == nullptr) throw CompileError(name, 1, 1, "the contract " + contractName + " cannot be read again");
+            for (const std::string& member : contractGivesNames(*declared, gives))
+                if (auto found = ns->names.find(member); found == ns->names.end() || !found->second.declared)
+                    throw CompileError(name, 1, 1, "the code gives " + gives + ", whose " + member + " it does not declare");
+            std::string why;
+            const std::string glue = contractGives(*declared, gives, why, [&](const std::string& member) {
+                auto known = ns->names.find(member);
+                return known != ns->names.end() && known->second.declared && member != "api";
+            });
+            if (!why.empty()) throw CompileError(name, 1, 1, why);
+            unit(importContract + glue, name + " (as " + gives + ")", "<here gives>" + name + suffix, false);
+        }
+    } catch (...) {
+        lastValue_ = false;
+        globalAssignments_.clear();
+        throw;
+    }
+    for (const auto& [n, global] : ns->names)
+        if (global.declared) names[n] = global.slot;
+    return entry;
+}
+
 // The script named in `Worker("physics.ww")`, looked for next to the file that names it.
 // It becomes a module of the program that only a worker runs, so that a program built into
 // an executable carries its workers with it. Its names are its own: the rest of the program

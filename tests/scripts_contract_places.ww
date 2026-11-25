@@ -1,0 +1,73 @@
+// A contract in each of the three places (the Snippy plan, part 5.4, step 2): Script.compile,
+// ScriptVM.compile and Compiler.compile take api and gives alike; Script and ScriptVM pass the
+// program's objects as handles, Compiler.compile the objects themselves. Two mods compiled into the
+// program give the same interface, each with names of its own.
+import "scripts/mods_contract.ww".*
+
+class Game : ModApi {
+  val events : open List<string> = []
+  var ships = 0
+  override fun registerRoomType(id : string, room : RoomType) { events.add("room $id ${room.name}") }
+  override fun spawnShip(kind : string, x : float, y : float) : int {
+    ships += 1
+    events.add("ship $kind")
+    return ships
+  }
+  override fun giveShip(player : int, ship : int) : bool => true
+  override fun playerShip(player : int) : int? => null
+  override fun shipsOfType(kind : string) : List<int> => []
+  override fun placeShip(ship : int, x : float, y : float) {}
+  override fun log(text : string) { events.add(text) }
+}
+
+val modSource = "fun onStart() { api.registerRoomType(\"bridge\", RoomType(\"Bridge\", \"blue\", true)) }\n" +
+  "fun onPlayerJoin(player : int) {\n  print(\"welcome \" + player)\n  api.log(\"joined \" + player + \" on \" + api.spawnShip(\"skiff\", 0.0, 0.0))\n}\n" +
+  "fun describe() : string => \"a test mod\"\napi"
+
+val vmPrinted : open List<string> = []
+val shared = ScriptVM(output = { vmPrinted.add(it) })   // a ScriptVM's output is its scripts'
+fun make(where : string, name : string) : Script throws ScriptError {
+  if (where == "Script") { return Script.compile(modSource, name = name, api = ModApi#, gives = ModHooks#) }
+  if (where == "ScriptVM") { return shared.compile(modSource, name = name, api = ModApi#, gives = ModHooks#) }
+  return Compiler.compile(modSource, name = name, api = ModApi#, gives = ModHooks#)
+}
+for where in ["Script", "ScriptVM", "Compiler"] {
+  val game = Game()
+  val printed : open List<string> = []
+  // Two mods from one source: the same names in each.
+  for name in ["first.ww", "second.ww"] {
+    val running = make(where, where + "_" + name).start(api = game, output = where == "ScriptVM" ? null : { printed.add(it) })
+    val hooks = running.gives as ModHooks
+    hooks.onStart()
+    running.call("onPlayerJoin", [7])
+    print(where, name, running.value === game, hooks.describe(), running.script.names)
+  }
+  print(where, game.events, where == "ScriptVM" ? vmPrinted.toString() : printed.toString())
+}
+// expect: Script first.ww true a test mod ["describe", "onPlayerJoin", "onStart"]
+// expect: Script second.ww true a test mod ["describe", "onPlayerJoin", "onStart"]
+// expect: Script ["room bridge Bridge", "ship skiff", "joined 7 on 1", "room bridge Bridge", "ship skiff", "joined 7 on 2"] ["welcome 7", "welcome 7"]
+// expect: ScriptVM first.ww true a test mod ["describe", "onPlayerJoin", "onStart"]
+// expect: ScriptVM second.ww true a test mod ["describe", "onPlayerJoin", "onStart"]
+// expect: ScriptVM ["room bridge Bridge", "ship skiff", "joined 7 on 1", "room bridge Bridge", "ship skiff", "joined 7 on 2"] ["welcome 7", "welcome 7"]
+// expect: Compiler first.ww true a test mod ["describe", "onPlayerJoin", "onStart"]
+// expect: Compiler second.ww true a test mod ["describe", "onPlayerJoin", "onStart"]
+// expect: Compiler ["room bridge Bridge", "ship skiff", "joined 7 on 1", "room bridge Bridge", "ship skiff", "joined 7 on 2"] ["welcome 7", "welcome 7"]
+
+// What one does not declare, the contract's body gives (a hook left out).
+val partial = Compiler.compile("fun onStart() { api.log(\"started\") }", name = "partial.ww", api = ModApi#, gives = ModHooks#)
+val partialGame = Game()
+val partialHooks = partial.start(api = partialGame).gives as ModHooks
+partialHooks.onStart()
+partialHooks.onPlayerJoin(1)
+print(partialGame.events, partialHooks.describe())   // expect: ["started"] a mod
+
+// A compile with no gives gives nothing; started without its api, refused.
+try { Compiler.compile("1", name = "nothing.ww").start().gives } catch (e : ScriptException) { print(e.message) }
+// expect: nothing.ww: the code was compiled with no gives = ...: it gives no object
+try { Compiler.compile("api", name = "needs.ww", api = ModApi#).start() } catch (e : IllegalArgumentException) { print(e.message) }
+// expect: needs.ww was compiled with api = ModApi#: start it with an object of ModApi
+// A Snippy script's api and gives: step 3.
+try { Compiler.compile("api", name = "later.py", api = ModApi#) } catch (e : UnsupportedOperationException) { print(e.message) }
+// expect: a Snippy script's api and gives come with the Snippy plan's part 5.4, step 3
+shared.stop()

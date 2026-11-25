@@ -195,6 +195,18 @@ public:
                       std::vector<int>& modules, std::unordered_map<std::string, int>* contractSlots = nullptr,
                       bool snippy = false);
 
+    // Code compiled into this program as it runs (Compiler.compile, the Snippy plan's part 5.4):
+    // with names of its own, as a script's, its imports looked for from `baseDirectory`, so that
+    // importing the program's files gives the program's own classes. With `contractName`, a
+    // contract this program named (api = Door#), not compiled again: the program's interfaces
+    // themselves, imported, `api` the program's object (__hereApi), and with `gives` its functions
+    // made an object of that interface (__scriptGives). `modules` gets each module to run, in
+    // order; `names` the global slot of each name it declares. The code's own module gives its last
+    // expression. With `snippy`, the source is Snippy's.
+    int compileHere(const std::string& source, const std::string& name, const std::string& baseDirectory,
+                    std::unordered_map<std::string, int>& names, const std::string& contractName, const std::string& api,
+                    const std::string& gives, std::vector<int>& modules, bool snippy);
+
     // A file named as a script's contract (Script.compile(..., api = Door#)): checked to be one
     // (it imports nothing and holds only declarations), and its proxies compiled into this program
     // as a module of their own, which the call runs first.

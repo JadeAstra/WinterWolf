@@ -777,6 +777,69 @@ void makeSafe(VM& vm) {
     for (const char* name : {"__arguments", "__environment", "__setEnvironment", "__processId", "__hostName"}) refuseGlobal(vm, name, refuseProgram);
 }
 
+// Code compiled into the program (Compiler.compile) given an output: what this VM prints, while
+// it starts or is called through its Script, each line a call of the program's function, on this
+// thread; a line not ended is sent as the stream is flushed. One redirect at a time for each VM,
+// the one before kept and put back (one compile's code may call another's).
+class HereOut final : public std::streambuf {
+public:
+    HereOut(VM& vm, Value function) : vm_(vm), function_(function) {}
+
+protected:
+    int overflow(int c) override {
+        if (c == EOF) return 0;
+        if (c == '\n') send();
+        else line_ += static_cast<char>(c);
+        return c;
+    }
+    std::streamsize xsputn(const char* text, std::streamsize n) override {
+        for (std::streamsize i = 0; i < n; i++) overflow(static_cast<unsigned char>(text[i]));
+        return n;
+    }
+    int sync() override {
+        if (!line_.empty()) send();
+        return 0;
+    }
+
+private:
+    void send() {
+        Value line = vm_.str(line_);
+        line_.clear();
+        TempRoot keep(vm_, line);
+        vm_.call(function_, 1, &line);
+    }
+    VM& vm_;
+    Value function_;  // kept alive by the program's Script, which holds it
+    std::string line_;
+};
+
+struct HereRedirect {
+    std::unique_ptr<HereOut> buffer;
+    std::unique_ptr<std::ostream> stream;
+    std::ostream* before = nullptr;
+};
+std::mutex hereMutex;
+std::unordered_map<const VM*, std::vector<HereRedirect>> hereRedirects;
+
+void hereOutput(VM& vm, Value function) {
+    std::lock_guard<std::mutex> hold(hereMutex);
+    std::vector<HereRedirect>& stack = hereRedirects[&vm];
+    if (function.isNull()) {
+        if (stack.empty()) return;
+        stack.back().stream->flush();
+        vm.output = stack.back().before;
+        stack.pop_back();
+        return;
+    }
+    HereRedirect r;
+    r.buffer = std::make_unique<HereOut>(vm, function);
+    r.stream = std::make_unique<std::ostream>(r.buffer.get());
+    r.before = vm.output;
+    vm.output->flush();
+    vm.output = r.stream.get();
+    stack.push_back(std::move(r));
+}
+
 // Where a script's print goes when the program gave a function for it: each line a call of that
 // function, asked of the program as the script's api calls are, so that it comes in its place
 // among them (served at once by a program waiting on the script, else on its event loop); a line
@@ -1454,25 +1517,30 @@ void registerScriptsHere(VM& vm) {
     });
 
     // Compiler.compile's (the Snippy plan, part 5.4): code compiled into this program, in this VM,
-    // as one more file in `directory`. __compileHere(source, name, directory, snippy): the module,
-    // with the names it declares at its top level and their global slots ([module, names, slots]);
-    // __runHere(module): it run, what its last expression gives; __callHere(slot, arguments): the
-    // function in that global called.
-    vm.defineGlobal("__compileHere", Value::object(vm.alloc<ObjNative>("__compileHere", 4, 4, [](VM& vm, int, Value* args) -> Value {
+    // with names of its own (CompilerSession::compileHere). __compileHere(source, name, directory,
+    // snippy, contract, api, gives): [its own module, the names it declares, their global slots,
+    // the modules to run in order]; __runHere(modules, own): each run, what its own module's last
+    // expression gave; __globalHere(slot): a global's value (its __scriptGives); __callHere(slot,
+    // arguments): the function in that global called; __hereOutput(function or null): what this VM
+    // prints sent to the function, each line a call, until __hereOutput(null) puts it back.
+    vm.defineGlobal("__compileHere", Value::object(vm.alloc<ObjNative>("__compileHere", 7, 7, [](VM& vm, int, Value* args) -> Value {
         const std::string source = vm.toStr(args[0], "the source");
         const std::string name = vm.toStr(args[1], "its name");
         std::string directory = vm.toStr(args[2], "its folder");
         const bool snippy = args[3].truthy();
+        const std::string contract = vm.toStr(args[4], "its contract");
+        const std::string api = vm.toStr(args[5], "the api's interface");
+        const std::string gives = vm.toStr(args[6], "the interface it gives");
         auto* session = static_cast<CompilerSession*>(vm.liveSession);
         if (session == nullptr) session = compileProgramAgain(vm);
-        // By default the folder of the program's own file: the names of that folder's files (the
-        // program's main file among them) are its own, as for another file there.
+        // By default the folder of the program's own file, which its imports are looked for from.
         if (directory.empty()) directory = std::filesystem::path(session->mainFile()).parent_path().string();
         if (directory.empty()) directory = ".";
         int module = -1;
         std::unordered_map<std::string, int> declared;
+        std::vector<int> modules;
         try {
-            module = session->compileSource(source, name, directory, true, snippy, &declared);
+            module = session->compileHere(source, name, directory, declared, contract, api, gives, modules, snippy);
         } catch (const CompileError& e) {
             throw vm.runtimeError(Thrown::IllegalArgumentException, e.format());
         }
@@ -1487,15 +1555,31 @@ void registerScriptsHere(VM& vm) {
             vm.listAdd(names, vm.str(n));
             vm.listAdd(slots, Value::integer(slot));
         }
+        ObjList* order = newList(vm);
+        TempRoot keepOrder(vm, Value::object(order));
+        for (int m : modules) vm.listAdd(order, Value::integer(m));
         ObjList* made = newList(vm);
         TempRoot keepMade(vm, Value::object(made));
         vm.listAdd(made, Value::integer(module));
         vm.listAdd(made, Value::object(names));
         vm.listAdd(made, Value::object(slots));
+        vm.listAdd(made, Value::object(order));
         return Value::object(made);
     })));
-    vm.defineGlobal("__runHere", Value::object(vm.alloc<ObjNative>("__runHere", 1, 1, [](VM& vm, int, Value* args) -> Value {
-        return vm.runModule(static_cast<int>(vm.toInt(args[0], "the module")));
+    vm.defineGlobal("__runHere", Value::object(vm.alloc<ObjNative>("__runHere", 2, 2, [](VM& vm, int, Value* args) -> Value {
+        if (!args[0].isObjType(ObjType::List)) throw vm.runtimeError(Thrown::IllegalArgumentException, "not the modules");
+        const int own = static_cast<int>(vm.toInt(args[1], "its own module"));
+        Value given = Value::null();
+        ObjList* order = asList(args[0]);
+        for (size_t i = 0; i < order->size(); i++) {
+            const int module = static_cast<int>(vm.toInt(vm.listGet(order, i), "a module"));
+            const Value made = vm.runModule(module);
+            if (module == own) given = made;
+        }
+        return given;
+    })));
+    vm.defineGlobal("__globalHere", Value::object(vm.alloc<ObjNative>("__globalHere", 1, 1, [](VM& vm, int, Value* args) -> Value {
+        return vm.globalAt(static_cast<int>(vm.toInt(args[0], "the global's slot")));
     })));
     vm.defineGlobal("__callHere", Value::object(vm.alloc<ObjNative>("__callHere", 2, 2, [](VM& vm, int, Value* args) -> Value {
         const Value function = vm.globalAt(static_cast<int>(vm.toInt(args[0], "the function's slot")));
@@ -1505,6 +1589,10 @@ void registerScriptsHere(VM& vm) {
             for (size_t i = 0; i < asList(args[1])->size(); i++) given.push_back(vm.listGet(asList(args[1]), i));
         TempVector keepGiven(vm, given);
         return vm.call(function, static_cast<int>(given.size()), given.data());
+    })));
+    vm.defineGlobal("__hereOutput", Value::object(vm.alloc<ObjNative>("__hereOutput", 1, 1, [](VM& vm, int, Value* args) -> Value {
+        hereOutput(vm, args[0]);
+        return Value::null();
     })));
 
     vm.defineGlobal("__script", Value::object(script));

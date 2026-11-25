@@ -129,13 +129,15 @@ class Script {
   // one's go nowhere and a trusted one's to the program's own output. `limits` are what it may
   // take, its top level a call as any (one compiled in a ScriptVM has the ScriptVM's).
   // Compiled into the program (Compiler.compile), it runs in the program's own VM, on this thread,
-  // once: trusted, with no limits, its output the program's (each refused where given, naming
-  // Script and ScriptVM, which sandbox).
+  // once: trusted and with no limits (limits refused, naming Script and ScriptVM, which sandbox);
+  // `api` the program's object itself, and `output` what it prints as it starts and in each call
+  // through call() (what objects it gave print when the program calls them directly is the
+  // program's own output).
   fun start(api : any? = null, output : ((string) -> unit)? = null, limits : Limits? = null) : RunningScript {
     if (this.api != null and api == null) {
       throw IllegalArgumentException("$name was compiled with api = ${this.api!!.name}#: start it with an object of ${this.api!!.name}")
     }
-    if (here != null) { return __startHere(this, output, limits) }
+    if (here != null) { return __startHere(this, api, output, limits) }
     val started = __script.start(handle, api, output, limits?.forScript())
     if (started is List<any?>) { throw __scriptFailed(name, started as List<any?>) }
     return RunningScript(started, this)
@@ -150,13 +152,16 @@ class RunningScript {
   internal val handle : any
   // The script it runs.
   val script : Script
-  // Run in the program's own VM (Compiler.compile): what its top level gave.
+  // Run in the program's own VM (Compiler.compile): what its top level gave, and where what it
+  // prints in a call goes.
   internal val hereValue : any?
+  internal val hereOutput : ((string) -> unit)?
 
-  internal fun init(handle : any, script : Script, hereValue : any? = null) {
+  internal fun init(handle : any, script : Script, hereValue : any? = null, hereOutput : ((string) -> unit)? = null) {
     this.handle = handle
     this.script = script
     this.hereValue = hereValue
+    this.hereOutput = hereOutput
   }
 
   // What its top level's last expression gave, copied over as a call's answer is (null where it
@@ -169,7 +174,7 @@ class RunningScript {
   // where the script throws (with what it threw, and where), has no such function, or has ended;
   // a ScriptLimitException where it ran past its limits.
   fun call(function : string, arguments : List<any?> = []) : any? {
-    if (script.here != null) { return __callHereNamed(script, function, arguments) }
+    if (script.here != null) { return __callHereNamed(script, function, arguments, hereOutput) }
     val answer = __script.call(handle, function, arguments) as List<any?>
     if (!(answer[0] as bool)) { throw __scriptFailed(script.name, answer) }
     return answer[1]
@@ -185,6 +190,7 @@ class RunningScript {
   // own top-level functions: its calls run in the script. A ScriptException where it gives none.
   val gives : any?
     get() {
+      if (script.here != null) { return __givesHere(script) }
       val answer = __script.gives(handle) as List<any?>
       if (!(answer[0] as bool)) { throw __scriptFailed(script.name, answer) }
       return answer[1]
@@ -331,6 +337,7 @@ fun __scriptFailure(text : string) : string => text.startsWith("ScriptException:
 // a program of its own.
 fun __scriptCompile(vm : any?, source : string, name : string, folder : FilePath?, api : Class?, gives : Class?,
                     trusted : bool, language : Language? = null) : Script throws ScriptError {
+  __snippyContractNotYet(language, name, api, gives)
   var contract : Pair<string, string>? = null
   for (named in [api, gives]) {
     if (named == null) { continue }
@@ -354,43 +361,54 @@ fun __scriptCompile(vm : any?, source : string, name : string, folder : FilePath
 // ---- Code compiled into the program itself ----
 // Source compiled while the program runs into the program itself (asked 2026-11-21, for an
 // emulator that translates the code it runs into WinterWolf): in the program's own VM, on the
-// calling thread, trusted, with nothing copied. Unlike a Script, it is the program's own code:
-// its imports are the program's files and their classes, the same ones, and the names of the
-// program's main file are its own, so what it makes is an object like any (a class of the
-// program's extended, an interface of the program's implemented, a function) and runs as fast
-// as the program's own code.
+// calling thread, trusted, with nothing copied. Unlike a Script in a VM of its own, it is the
+// program's own code: importing the program's files gives the program's own classes, so what it
+// makes is an object like any (a class of the program's extended, an interface of the program's
+// implemented, a function) and runs as fast as the program's own code.
 //
 //   // shape.ww, imported by the program
 //   interface Shape { fun area() : float }
 //
-//   val made = Compiler.compile("import \"shape.ww\".*\nobject : Shape { override fun area() : float => 2.5 }") as Shape
+//   val made = Compiler.run("import \"shape.ww\".*\nobject : Shape { override fun area() : float => 2.5 }") as Shape
 //   print(made.area())   // 2.5
 //
-// Each compile is one more file in `folder` (by default the folder of the program's own file),
-// which its imports are looked for from: the names of that folder's files are its own, as for any
-// file there, and what it declares at its top level joins them (a name the program already
-// declares cannot be declared again). The compile needs the compiler's view of the program. Run
-// from its source (ww program.ww), the program is compiled from it each time it starts (the units
-// ww kept are put back, so that is quick), never read back whole from what ww kept, and that view
-// is kept. Built (ww build, to a bytecode file or an executable), it carries the sources it was
-// compiled from and keeps all of its code; its first compile compiles it again from those, not
-// from the disk (once, taking about as long as compiling it did), so it works where they are not.
+// Each compile has names of its own, as each script in a ScriptVM has (the user, 2026-11-25), its
+// imports looked for from `folder` (by default the folder of the program's own file): it names
+// what it uses by importing it, and what it declares clashes with nothing, so two compiles may
+// declare the same names (two mods each giving ModHooks). The compile needs the compiler's view
+// of the program. Run from its source (ww program.ww), the program is compiled from it each time
+// it starts (the units ww kept are put back, so that is quick), never read back whole from what
+// ww kept, and that view is kept. Built (ww build, to a bytecode file or an executable), it carries
+// the sources it was compiled from and keeps all of its code; its first compile compiles it again
+// from those, not from the disk (once, taking about as long as compiling it did), so it works
+// where they are not.
 object Compiler {
   // `source` compiled into the program, as the file `name` in `folder`: a Script, which start()
   // runs here, on this thread, once (RunningScript.value what its last expression gave; call() its
-  // functions by name). The same options as Script.compile and ScriptVM.compile take: `language`
-  // as theirs; `trusted` and limits (at start) are what Script and ScriptVM sandbox with, and the
-  // program's own VM runs only trusted code with no limits, so trusted = false is an
-  // IllegalArgumentException. `api` and `gives` come with the Snippy plan's part 5.4, step 2. An
-  // IllegalArgumentException with the compiler's errors, each with its line and column, where it
-  // does not compile; an IllegalStateException in a program built without its sources (by a ww
-  // before 0.9.5050).
+  // functions by name). The same options as Script.compile and ScriptVM.compile take, the same
+  // contract: with `api`, an interface of a contract the program names (api = DoorApi#), the code
+  // has `api`, the program's object given at start itself (no copy, no proxy), and sees the
+  // contract's declarations; with `gives`, its top-level functions are made an object of that
+  // interface (RunningScript.gives), called directly. `trusted` and limits (at start) are what
+  // Script and ScriptVM sandbox with; the program's own VM runs only trusted code with no limits, so
+  // trusted = false is an IllegalArgumentException. An IllegalArgumentException with the
+  // compiler's errors, each with its line and column, where it does not compile; an
+  // IllegalStateException in a program built without its sources (by a ww before 0.9.5050).
   fun compile(source : string, name : string = "code.ww", folder : FilePath? = null, api : Class? = null,
               gives : Class? = null, trusted : bool = true, language : Language? = null) : Script {
     if (!trusted) { throw IllegalArgumentException("code compiled into the program runs in its own VM, trusted: compile a sandboxed one with Script.compile or a ScriptVM") }
-    if (api != null or gives != null) { throw UnsupportedOperationException("api and gives for code compiled into the program come with the Snippy plan's part 5.4, step 2") }
-    val made = __compileHere(source, name, folder?.text ?: "", __isSnippy(language, name)) as List<any?>
-    return Script(made[0] as any, name, null, null, made)
+    __snippyContractNotYet(language, name, api, gives)
+    var contract = ""
+    for (named in [api, gives]) {
+      if (named == null) { continue }
+      val found = __scriptContracts[named!!.name]
+      if (found == null) {
+        throw IllegalArgumentException("${named!!.name} is not an interface of a script's contract: name it in the call itself, api = ${named!!.name}#")
+      }
+      contract = found!!.first
+    }
+    val made = __compileHere(source, name, folder?.text ?: "", __isSnippy(language, name), contract, api?.name ?: "", gives?.name ?: "") as List<any?>
+    return Script(made[0] as any, name, api, gives, made)
   }
 
   // Compiled, started and run at once: what its last expression gives (compile(...).start().value).
@@ -412,25 +430,44 @@ enum Language {
 internal fun __isSnippy(language : Language?, name : string) : bool =>
   language != null ? language == Language.snippy : name.endsWith(".py") or name.endsWith(".snippy")
 
+// A Snippy script given an api or giving an interface: the edge between the languages, the
+// Snippy plan's part 5.4, step 3.
+internal fun __snippyContractNotYet(language : Language?, name : string, api : Class?, gives : Class?) {
+  if (__isSnippy(language, name) and (api != null or gives != null)) {
+    throw UnsupportedOperationException("a Snippy script's api and gives come with the Snippy plan's part 5.4, step 3")
+  }
+}
+
 // What code compiled into the program declares at its top level: a Snippy one's defs and classes
-// (its __py_ functions), a WinterWolf one's names but those starting with __, sorted.
+// (its __py_ functions), a WinterWolf one's names but its api and those starting with __, sorted.
 internal fun __hereNames(made : List<any?>) : List<string> {
   val names = made[1] as List<string>
   val snippy = names.any { it.startsWith("__py_") }
-  return snippy ? names.filter { it.startsWith("__py_") }.map { it[5..] } : names.filter { !it.startsWith("__") }
+  return snippy ? names.filter { it.startsWith("__py_") }.map { it[5..] } : names.filter { !it.startsWith("__") and it != "api" }
 }
 
-// Code compiled into the program started: run here, once, trusted and with no limits.
-internal fun __startHere(script : Script, output : ((string) -> unit)?, limits : Limits?) : RunningScript {
+// The program's object a compile's `api` stands for, as its code starts (one start at a time on
+// a thread; one inside another keeps the outer's).
+internal var __hereApiNow : any? = null
+fun __hereApi() : any => __hereApiNow!!
+
+// Code compiled into the program started: run here, once, trusted and with no limits; `api` the
+// program's object, `output` what it prints as it starts.
+internal fun __startHere(script : Script, api : any?, output : ((string) -> unit)?, limits : Limits?) : RunningScript {
   if (limits != null) { throw IllegalArgumentException("${script.name} runs in the program's own VM, which takes no limits: give limits to Script.compile or a ScriptVM") }
-  if (output != null) { throw IllegalArgumentException("${script.name} runs in the program's own VM, whose output is the program's: give output to Script.compile or a ScriptVM") }
   if (script.started) { throw IllegalStateException("${script.name} has been started already: compile it again for another") }
   script.started = true
   val made = script.here!!
+  val before = __hereApiNow
+  __hereApiNow = api
+  if (output != null) { __hereOutput(output) }
   try {
-    return RunningScript(made, script, __runHere(made[0] as int))
+    return RunningScript(made, script, __runHere(made[3], made[0] as int), output)
   } catch (e : ScriptException) {
     throw __hereFailed(script, e)
+  } finally {
+    if (output != null) { __hereOutput(null) }
+    __hereApiNow = before
   }
 }
 
@@ -439,17 +476,29 @@ internal fun __startHere(script : Script, output : ((string) -> unit)?, limits :
 internal fun __hereFailed(script : Script, e : ScriptException) : ScriptException =>
   (e.message ?: "").startsWith(script.name + ": ") ? e : ScriptException("${script.name}: ${e.message ?: ""}")
 
-// A function of code compiled into the program called by its name (a Snippy one's __py_name).
-internal fun __callHereNamed(script : Script, function : string, arguments : List<any?>) : any? {
+// A function of code compiled into the program called by its name (a Snippy one's __py_name),
+// what it prints to `output` where there is one.
+internal fun __callHereNamed(script : Script, function : string, arguments : List<any?>, output : ((string) -> unit)?) : any? {
   val made = script.here!!
   val names = made[1] as List<string>
   val slots = made[2] as List<int>
   val snippy = names.contains("__py_" + function)
   val at = names.indexOf(snippy ? "__py_" + function : function)
-  if (at < 0 or function.startsWith("__")) { throw ScriptException("${script.name}: the code has no function named '$function'") }
+  if (at < 0 or function.startsWith("__") or function == "api") { throw ScriptException("${script.name}: the code has no function named '$function'") }
+  if (output != null) { __hereOutput(output) }
   try {
     return __callHere(slots[at], arguments)
   } catch (e : ScriptException) {
     throw __hereFailed(script, e)
+  } finally {
+    if (output != null) { __hereOutput(null) }
   }
+}
+
+// The object code compiled into the program gives (gives = ...), made of its own functions.
+internal fun __givesHere(script : Script) : any? {
+  val made = script.here!!
+  val at = (made[1] as List<string>).indexOf("__scriptGives")
+  if (at < 0) { throw ScriptException("${script.name}: the code was compiled with no gives = ...: it gives no object") }
+  return __globalHere((made[2] as List<int>)[at])
 }
