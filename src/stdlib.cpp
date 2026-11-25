@@ -1703,7 +1703,11 @@ void registerFiles(VM& vm) {
     def("setPermissions", 3, 3, [](VM& vm, int, Value* args) -> Value {
         const std::string& path = vm.toStr(args[0], "file path");
         const int64_t bits = vm.toInt(args[1], "permissions");
-        if (bits < 0 || bits > 07777) throw vm.runtimeError(Thrown::IllegalArgumentException, "permissions are bits of 0xFFF, not " + std::to_string(bits));
+        if (bits < 0 || bits > 07777) {
+            char octal[32];
+            std::snprintf(octal, sizeof octal, "%s0o%llo", bits < 0 ? "-" : "", static_cast<unsigned long long>(bits < 0 ? -bits : bits));
+            throw vm.runtimeError(Thrown::IllegalArgumentException, std::string("permissions are bits of 0o7777, not ") + octal);
+        }
         if (const std::error_code ec = vm.currentHost().setPermissions(path, static_cast<int>(bits), args[2].truthy())) throw pathError(vm, "change the permissions of", path, ec);
         return Value::null();
     });

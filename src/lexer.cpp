@@ -346,9 +346,10 @@ void Lexer::scanToken() {
 void Lexer::number(size_t start, int line, int col) {
     auto invalid = [&]() { return CompileError(file_, line, col, "invalid number literal"); };
 
-    if (src_[pos_] == '0' && pos_ + 1 < end_ &&
-        (src_[pos_ + 1] == 'x' || src_[pos_ + 1] == 'X' || src_[pos_ + 1] == 'b' || src_[pos_ + 1] == 'B')) {
-        int base = (src_[pos_ + 1] == 'x' || src_[pos_ + 1] == 'X') ? 16 : 2;
+    // 0x hexadecimal, 0o octal, 0b binary; underscores between digits as anywhere.
+    const char mark = pos_ + 1 < end_ ? src_[pos_ + 1] : 0;
+    if (src_[pos_] == '0' && (mark == 'x' || mark == 'X' || mark == 'o' || mark == 'O' || mark == 'b' || mark == 'B')) {
+        const int base = (mark == 'x' || mark == 'X') ? 16 : (mark == 'o' || mark == 'O') ? 8 : 2;
         pos_ += 2;
         std::string digits;
         while (pos_ < end_ && isIdentPart(src_[pos_])) {
@@ -357,6 +358,10 @@ void Lexer::number(size_t start, int line, int col) {
         }
         uint64_t value = 0;
         auto res = std::from_chars(digits.data(), digits.data() + digits.size(), value, base);
+        if (res.ec == std::errc::result_out_of_range) throw CompileError(file_, line, col, "integer literal is too large");
+        if (!digits.empty() && res.ptr != digits.data() + digits.size() && isDigit(*res.ptr))
+            throw CompileError(file_, line, col, std::string("invalid digit '") + *res.ptr + "' in " +
+                                                     (base == 8 ? "an octal" : "a binary") + " number");
         if (digits.empty() || res.ec != std::errc() || res.ptr != digits.data() + digits.size()) throw invalid();
         add(TokenType::Int, start, line, col).intValue = static_cast<int64_t>(value);
         return;
@@ -401,6 +406,9 @@ void Lexer::number(size_t start, int line, int col) {
         if (res.ec == std::errc::invalid_argument) throw invalid();
         add(TokenType::Float, start, line, col).floatValue = value;
     } else {
+        // 0755 is not 755 in C, Java or Python 2, and an error in Python 3: octal is written 0o755.
+        if (text.size() > 1 && text[0] == '0')
+            throw CompileError(file_, line, col, "a whole number does not start with 0: octal is written 0o" + text.substr(1));
         int64_t value = 0;
         auto res = std::from_chars(text.data(), text.data() + text.size(), value);
         if (res.ec == std::errc::result_out_of_range)
