@@ -34,9 +34,15 @@ constexpr uintmax_t kMostBytes = 500ull * 1024 * 1024;
 
 // The entries to be written, and the thread that writes them, one after another; made the
 // first time it is needed (M6.5 part 5: nothing of the compiler runs as a built program starts).
+// One still writing as the process ends is waited for: a thread left joinable ends the process
+// with 0xC0000409 (a built Snippy program that compiled itself again for exec, its translator
+// compiled into a fresh cache, 2026-11-26).
 struct Writing {
     std::thread writer;
     std::vector<std::function<void()>> jobs;
+    ~Writing() {
+        if (writer.joinable()) writer.join();
+    }
 };
 Writing& writing() {
     static Writing made;

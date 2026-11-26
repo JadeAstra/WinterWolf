@@ -8773,6 +8773,12 @@ void CompilerSession::compileAgain(const Program& from) {
     libraryPaths = from.compiledLibraries;
     reusingUnits_ = false;
     carried_ = made;
+    // A Snippy file among them is translated again, by a translator read from ww's libraries.
+    for (const Program::Source& source : from.compiledFrom)
+        if (isSnippyPath(source.key)) {
+            loadSnippyTranslator();
+            break;
+        }
     UsingCarried using_(carried_);
     compileFile(from.compiledMain);
 }
@@ -10284,12 +10290,16 @@ int CompilerSession::compileHere(const std::string& source, const std::string& n
         if (snippy) {
             const std::string hooks = snippyHooks(hostModules, statementHook);
             if (!hooks.empty()) exposed += (exposed.empty() ? "" : ";") + hooks;
+            if (!snippyCodeMode.empty()) exposed += (exposed.empty() ? "" : ";") + std::string("x:") + snippyCodeMode;
         }
+        // Code a Snippy program compiles (exec, eval, compile) is named as written, its unit's
+        // source marked as Snippy's for tracebacks ("<string>" + "\x01.py": Runtime/Exc.ww).
+        const std::string unitName = snippy && !snippyCodeMode.empty() ? name + "\x01.py" : name;
         const std::string text = snippy ? translateSnippy(name, name, source, false, true, exposed) : source;
         lastValue_ = true;
         hookingUnit_ = statementHook && !snippy;
         try {
-            entry = unit(text, name, key, true);
+            entry = unit(text, unitName, key, true);
         } catch (...) {
             lastValue_ = false;
             hookingUnit_ = false;

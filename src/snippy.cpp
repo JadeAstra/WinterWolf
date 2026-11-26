@@ -86,6 +86,11 @@ std::vector<std::string> snippyTranslatorFiles() {
     return files;
 }
 
+void loadSnippyTranslator() {
+    std::lock_guard<std::mutex> one(translating);
+    (void)translator();
+}
+
 bool isSnippyPath(const std::string& path) {
     const std::string ext = std::filesystem::path(path).extension().string();
     return ext == ".py" || ext == ".snippy";

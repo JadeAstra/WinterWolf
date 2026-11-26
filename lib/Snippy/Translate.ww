@@ -16,11 +16,29 @@ import Snippy.Text.*
 // `exposed`, for a script: the WinterWolf names it sees as its module's globals, ";"-separated,
 // each "v:name" (a value: its api) or "c:name" (a class of its contract, called to make one); and
 // the host's hooks (part 5.4, step 4): "s:file" a file it may import by name, "m:name" a module
-// the host made, "h:on" its statement hook, called before each statement.
+// the host made, "h:on" its statement hook, called before each statement. "x:mode" for code a
+// running program compiles (exec, eval, compile; part 5.5), mode "exec", "eval" or "single": made
+// into a function of the namespaces it runs in (Runtime/Exec.ww).
 fun pyTranslate(source : string, path : string, main : bool, script : bool = false, exposed : string = "") : string {
   val file = FilePath(path).name
   try {
     val tree = pyParse(source, file)
+    val mode = __pyCodeMode(exposed)
+    if (mode == "eval" and (tree.body.size != 1 or !(tree.body[0] is PyExprStmt))) {
+      val at = tree.body.isEmpty() ? null : tree.body[0]
+      var col = at == null ? 0 : at!!.col
+      // An assignment's '=', where CPython points.
+      if (at is PyAssign) {
+        val lines = source.split("\n")
+        val t = (at as PyAssign).targets[0]
+        val eq = t.endLine == at!!.line and at!!.line <= lines.size ? lines[at!!.line - 1].indexOf("=", t.endCol) : -1
+        if (eq >= 0) { col = eq }
+      }
+      throw PySyntaxError("invalid syntax", file, at == null ? 1 : at!!.line, col)
+    }
+    if (mode == "single" and tree.body.size > 1) {
+      throw PySyntaxError("multiple statements found while compiling a single statement", file, tree.body[0].line, tree.body[0].col)
+    }
     val scopes = PyScopes(file)
     scopes.analyze(tree)
     val problem = scopes.problem
@@ -52,6 +70,16 @@ internal val __pyBuiltinNames : Set<string> = setOf(
   "Warning", "UserWarning", "DeprecationWarning", "PendingDeprecationWarning", "SyntaxWarning", "RuntimeWarning",
   "FutureWarning", "ImportWarning", "UnicodeWarning", "BytesWarning", "ResourceWarning", "EncodingWarning",
   "PythonFinalizationError", "_IncompleteInputError")
+
+// The builtins that look at where they are called, which code compiled as a program runs still
+// takes as builtins where it binds no such name (part 5.5).
+internal val __pyFrameBuiltins : Set<string> = setOf("super", "locals", "globals", "dir", "vars", "exec", "eval")
+
+// The mode of code a running program compiles (exposed's "x:mode"), else null.
+internal fun __pyCodeMode(exposed : string) : string? {
+  for item in exposed.split(";") { if (item.startsWith("x:")) { return item[2..] } }
+  return null
+}
 
 // Builtins called with positional arguments alone, each a function of the runtime's of its own:
 // the name, then the fewest and most arguments it is called so with.
@@ -138,14 +166,20 @@ class PyTranslator(val tree : PyModule, val scopes : PyScopes, val path : string
   private val provided : Set<string> = exposed.split(";").filter { it.startsWith("s:") }.map { it[2..] }.toSet()
   private val hostModules : List<string> = exposed.split(";").filter { it.startsWith("m:") }.map { it[2..] }
   private val hooked : bool = exposed.split(";").contains("h:on")
+  // Code a running program compiles (part 5.5): "exec", "eval" or "single", else null. Its names
+  // at the top are those of the namespaces it is run in, exL (its locals) and exG (its globals),
+  // reached by name; its functions' and classes' globals are exG's.
+  private val codeMode : string? = __pyCodeMode(exposed)
   // A script's last statement, where it is an expression: what the script gives (RunningScript.value).
-  private val lastTop : PyStmt? = script and tree.body.isNotEmpty() ? tree.body[tree.body.size - 1] : null
+  private val lastTop : PyStmt? = script and codeMode == null and tree.body.isNotEmpty() ? tree.body[tree.body.size - 1] : null
   // Every name the module holds as a global: those it binds, and those a function says are global.
   private val globalNames : open Set<string> = Set<string>()
   private lateinit var cx : __PyCtx
   // While an annotation is made into code: the variable of the lambda that makes annotations that
   // holds what a name not found becomes (annotationlib's FORWARDREF format), else null.
   private var annFr : string? = null
+  // Whether it imports doctest, which compiles its examples as it runs.
+  private var importsDoctest = false
   // PEP 695: the type parameters in view where what is translated is worked out in their scope (a
   // def's annotations, a class's bases, a type alias's value), innermost last.
   private val typeOverride : open List<Map<string, string>> = []
@@ -155,6 +189,7 @@ class PyTranslator(val tree : PyModule, val scopes : PyScopes, val path : string
   }
 
   fun run() : string {
+    if (codeMode != null) { return runCode() }
     val m = scopes.module
     for name in ["__name__", "__file__", "__doc__"] { m.bound.add(name) }
     // A script's api and its contract's classes (part 5.4, step 3): globals from the start.
@@ -246,12 +281,63 @@ class PyTranslator(val tree : PyModule, val scopes : PyScopes, val path : string
     for (found, alias) in imports { first.append("import ${wwString(found)} as $alias; ") }
     for name in names { first.append("private var g_${pyMangle(name)} : any? = pyUnbound; ") }
     for p in prologue { first.append(p + "; ") }
+    // A file that compiles code as it runs (exec, eval, compile, doctest; part 5.5) names WinterWolf's
+    // Compiler, so that ww keeps the compiler's view of the program for it, run or built.
+    if (compilesCode()) { first.append("pyDiscard(Compiler); ") }
     if (frameNames.isNotEmpty()) {
       val parts = frameNames.map { "${it.first}, ${it.second}, ${wwString(it.third)}" }.join(", ")
       first.append("private val framesOf = pyFrameNames(${wwString(file)}, [$parts]); ")
     }
     return first.toString() + out.toString() + "\n"
   }
+
+  // Code a running program compiles (part 5.5): a function of its namespaces, the unit's last
+  // expression, { exG, exL -> ... }: what an eval's expression gives, else null.
+  private fun runCode() : string {
+    val m = scopes.module
+    globalNames.addAll(m.bound)
+    for s in scopes.byNode.values { globalNames.addAll(s.globals) }
+    cx = __PyCtx(m, null)
+    out.append("private fun f0__module_(exG : any?, exL : any?) : any? {")
+    if (codeMode == "eval") {
+      val st = tree.body[0] as PyExprStmt
+      goTo(st.line)
+      emit("return ${ex(st.value)}")
+    } else {
+      body(tree.body)
+      emit("return null")
+    }
+    out.append(" }; ({ exG : any?, exL : any? -> f0__module_(exG, exL) })")
+    val first = StringBuilder()
+    first.append("import Snippy.Runtime.*; ")
+    for (found, alias) in imports { first.append("import ${wwString(found)} as $alias; ") }
+    for p in prologue { first.append(p + "; ") }
+    if (frameNames.isNotEmpty()) {
+      val parts = frameNames.map { "${it.first}, ${it.second}, ${wwString(it.third)}" }.join(", ")
+      first.append("private val framesOf = pyFrameNames(${wwString(file)}, [$parts]); ")
+    }
+    return first.toString() + out.toString() + "\n"
+  }
+
+  // Where a name is read in such code: at its top (a comprehension there inlined, as CPython
+  // makes it since 3.12, a generator expression not), whose names are exL's then exG's.
+  private fun atCodeTop() : bool {
+    var s = cx.scope
+    while (s.kind == PyScopeKind.Comprehension and !s.isGenExp and s.parent != null) { s = s.parent!! }
+    return s.kind == PyScopeKind.Module
+  }
+
+  // Whether the file names exec, eval or compile, or imports doctest (part 5.5).
+  private fun compilesCode() : bool {
+    if (importsDoctest) { return true }
+    for sc in [scopes.module] + scopes.byNode.values.toList() {
+      if ("exec" in sc.used or "eval" in sc.used or "compile" in sc.used) { return true }
+    }
+    return false
+  }
+
+  // The module's name in what is made at run time: such code's, its globals' __name__.
+  private fun moduleNameText() : string => codeMode != null ? "pyExName(exG)" : wwString(moduleName)
 
   // ---- Writing ----
 
@@ -343,6 +429,11 @@ class PyTranslator(val tree : PyModule, val scopes : PyScopes, val path : string
     when (s) {
       is PyExprStmt -> {
         val v = s.value
+        // An interactive statement's expressions shown (compile's "single", part 5.5).
+        if (codeMode == "single" and cx.scope.kind == PyScopeKind.Module) {
+          emit("pyDisplay(${ex(v)})")
+          return
+        }
         if (lastTop != null and s === lastTop) {
           emit("${moduleVal}.lastValue = ${ex(v)}")
           return
@@ -431,7 +522,10 @@ class PyTranslator(val tree : PyModule, val scopes : PyScopes, val path : string
 
   // ---- Names ----
 
-  private fun isBuiltin(name : string) : bool => name in __pyBuiltinNames and !(name in globalNames)
+  // In code compiled as a program runs, any name may be its namespaces': only those builtins that
+  // look at where they are called (super, locals...) are taken as builtins.
+  private fun isBuiltin(name : string) : bool =>
+    name in __pyBuiltinNames and !(name in globalNames) and (codeMode == null or name in __pyFrameBuiltins)
 
   private fun builtinValue(name : string) : string => hoist("b:" + name) { "pyBuiltin(${wwString(name)})" }
 
@@ -462,6 +556,7 @@ class PyTranslator(val tree : PyModule, val scopes : PyScopes, val path : string
   }
 
   private fun globalLoad(name : string) : string {
+    if (codeMode != null) { return atCodeTop() ? "pyExL(exL, exG, ${wwString(name)})" : "pyExG(exG, ${wwString(name)})" }
     if (name in globalNames) {
       val g = "g_" + pyMangle(name)
       if (cx.scope.kind == PyScopeKind.Module and name in cx.sure) { return g }
@@ -482,6 +577,7 @@ class PyTranslator(val tree : PyModule, val scopes : PyScopes, val path : string
       }
       PyRefKind.Free -> "${r.ww} = $value"
       PyRefKind.Global -> {
+        if (codeMode != null) { return "pyExS(${cx.scope.kind == PyScopeKind.Module ? "exL" : "exG"}, ${wwString(name)}, $value)" }
         if (cx.scope.kind == PyScopeKind.Module) { cx.sure.add(name) }
         "g_${pyMangle(name)} = $value"
       }
@@ -497,6 +593,7 @@ class PyTranslator(val tree : PyModule, val scopes : PyScopes, val path : string
         "${r.ww} = pyDelL(${r.ww}, ${wwString(name)})"
       }
       PyRefKind.Global -> {
+        if (codeMode != null) { return "pyExD(${cx.scope.kind == PyScopeKind.Module ? "exL" : "exG"}, ${wwString(name)})" }
         if (cx.scope.kind == PyScopeKind.Module) { cx.sure.remove(name) }
         "g_${pyMangle(name)} = pyDelG(g_${pyMangle(name)}, ${wwString(name)})"
       }
@@ -718,7 +815,8 @@ class PyTranslator(val tree : PyModule, val scopes : PyScopes, val path : string
     val r = cx.scope.resolve(name)
     return when (r.kind) {
       PyRefKind.Local, PyRefKind.Free -> "${r.ww} = pyUnbound"
-      PyRefKind.Global -> "g_${pyMangle(name)} = pyUnbound"
+      PyRefKind.Global -> codeMode != null ? "pyExDQ(${cx.scope.kind == PyScopeKind.Module ? "exL" : "exG"}, ${wwString(name)})"
+                                          : "g_${pyMangle(name)} = pyUnbound"
       PyRefKind.ClassName -> "pyNsDelQuiet(${cx.ns}, ${wwString(name)})"
     }
   }
@@ -890,6 +988,7 @@ class PyTranslator(val tree : PyModule, val scopes : PyScopes, val path : string
       cx = outer
       close()
       var made = "pyDef${many ? "N" : ps.size.toString()}($ww, $sp, $dflt)"
+      if (codeMode != null) { made = "pyExDef(exG, $made)" }
       if (annotate != null) { made = "pyAnnotate($made, $annotate)" }
       if (tpVars.isNotEmpty()) { made = "pyTypeParamsOf($made, $tpList)" }
       if (doc != null) { made = "pyDoc($made, ${wwString(doc!!)})" }
@@ -908,6 +1007,7 @@ class PyTranslator(val tree : PyModule, val scopes : PyScopes, val path : string
     if (doc != null) { head += "pyDoc("; tail = ", ${wwString(doc!!)})" + tail }
     if (annotate != null) { head += "pyAnnotate("; tail = ", $annotate)" + tail }
     if (tpVars.isNotEmpty()) { head += "pyTypeParamsOf("; tail = ", $tpList)" + tail }
+    if (codeMode != null) { head += "pyExDef(exG, "; tail = ")" + tail }
     head += "pyDef${many ? "N" : ps.size.toString()}($label@ { "
     if (ps.isNotEmpty() or many) { head += paramText(f, ps, many) + " ->" }
     emit(head)
@@ -982,7 +1082,7 @@ class PyTranslator(val tree : PyModule, val scopes : PyScopes, val path : string
       val boundText = bound == null ? "null" : "{ -> ${ex(bound!!)} }"
       val isTuple = bound != null and bound is PyTuple
       val dfltText = dflt == null ? "null" : "{ -> ${ex(dflt!!)} }"
-      emit("val ${map[name]!!} = pyTypeParam($kind, ${wwString(name)}, ${wwString(moduleName)}, $boundText, $isTuple, $dfltText)")
+      emit("val ${map[name]!!} = pyTypeParam($kind, ${wwString(name)}, ${moduleNameText()}, $boundText, $isTuple, $dfltText)")
     }
     return vars
   }
@@ -997,7 +1097,7 @@ class PyTranslator(val tree : PyModule, val scopes : PyScopes, val path : string
     val vars = typeParamsStart(s.typeParams, null)
     val value = ex(s.value)
     typeParamsEnd(vars)
-    emit(store(name, "pyTypeAlias(${wwString(name)}, ${wwString(moduleName)}, [${vars.join(", ")}], { -> $value })"))
+    emit(store(name, "pyTypeAlias(${wwString(name)}, ${moduleNameText()}, [${vars.join(", ")}], { -> $value })"))
   }
 
   // An annotation's text: as ast.unparse writes it, a string's own text where it is one (as the
@@ -1119,7 +1219,7 @@ class PyTranslator(val tree : PyModule, val scopes : PyScopes, val path : string
     var tail = whole[(cut + 1)..]
     for d in decorators { head += "pyCall1($d, "; tail = ")" + tail }
     if (c.needsClassCell) { head += "pyCellSet(k_${c.id}, "; tail = ")" + tail }
-    head += "pyMakeClass(${wwString(s.name)}, ${wwString(c.qualname)}, ${wwString(moduleName)}, $bases, [$kwNames], pyNewList([$kwValues]), cb$id@ { $ns : PyDict ->"
+    head += "pyMakeClass(${wwString(s.name)}, ${wwString(c.qualname)}, ${moduleNameText()}, $bases, [$kwNames], pyNewList([$kwValues]), cb$id@ { $ns : PyDict ->"
     emit(head)
     sep = false
     val outer = cx
@@ -1148,7 +1248,7 @@ class PyTranslator(val tree : PyModule, val scopes : PyScopes, val path : string
     }
     body(s.body)
     if (anns.isNotEmpty() and !futureAnnotations) {
-      emit("pyNsSet($ns, \"__annotate_func__\", pyAnnotateFn(${wwString(c.qualname + ".__annotate__")}, ${wwString(moduleName)}, ${scopeAnnSource(anns, inner.annHits)}))")
+      emit("pyNsSet($ns, \"__annotate_func__\", pyAnnotateFn(${wwString(c.qualname + ".__annotate__")}, ${moduleNameText()}, ${scopeAnnSource(anns, inner.annHits)}))")
     }
     cx = outer
     out.append(" })" + tail)
@@ -1192,6 +1292,7 @@ class PyTranslator(val tree : PyModule, val scopes : PyScopes, val path : string
   }
 
   private fun moduleRef(dotted : string, level : int) : string {
+    if (level == 0 and (dotted == "doctest" or dotted.startsWith("doctest."))) { importsDoctest = true }
     val found = moduleFile(dotted, level)
     if (found != null) {
       var alias = imports[found!!]
@@ -1203,7 +1304,7 @@ class PyTranslator(val tree : PyModule, val scopes : PyScopes, val path : string
       val stemOf = name.contains(".") ? name[..<name.lastIndexOf(".")] : name
       return "pyImportFile(${alias}.pyModule_${pyMangle(stemOf)})"
     }
-    return "pyImport(${wwString(dotted)}, $level, $moduleVal)"
+    return "pyImport(${wwString(dotted)}, $level, ${codeMode != null ? "pyNoModule" : moduleVal})"
   }
 
   private fun importName(a : PyAlias) {
@@ -1222,7 +1323,7 @@ class PyTranslator(val tree : PyModule, val scopes : PyScopes, val path : string
     val id = next()
     emit("val m$id = ${moduleRef(s.module ?: "", s.level)}")
     for a in s.names {
-      if (a.name == "*") { emit("pyImportStar(m$id, $moduleVal)") }
+      if (a.name == "*") { emit(codeMode != null ? "pyExImportStar(m$id, exL)" : "pyImportStar(m$id, $moduleVal)") }
       else { emit(store(a.asname ?: a.name, "pyImportFrom(m$id, ${wwString(a.name)})")) }
     }
   }
@@ -1446,6 +1547,7 @@ class PyTranslator(val tree : PyModule, val scopes : PyScopes, val path : string
     while (s.kind == PyScopeKind.Comprehension or s.isGenExp) { s = s.parent!! }
     if (s === cx.scope) { return store(name, value) }
     val r = cx.scope.resolve(name)
+    if (r.kind == PyRefKind.Global and codeMode != null) { return "pyExS(${s.kind == PyScopeKind.Module ? "exL" : "exG"}, ${wwString(name)}, $value)" }
     return r.kind == PyRefKind.Global ? "g_${pyMangle(name)} = $value" : "${s.wwName(name)} = $value"
   }
 
@@ -1509,7 +1611,7 @@ class PyTranslator(val tree : PyModule, val scopes : PyScopes, val path : string
   // body or a comprehension, a new dict.
   private fun localsCall() : string {
     val s = cx.scope
-    if (s.kind == PyScopeKind.Module) { return "pyGlobalsOf($moduleVal)" }
+    if (s.kind == PyScopeKind.Module) { return codeMode != null ? "pyExDict(exL)" : "pyGlobalsOf($moduleVal)" }
     if (s.kind == PyScopeKind.Class and cx.ns != null) { return cx.ns!! }
     if (s.kind != PyScopeKind.Function) { return "pyNewDict()" }
     val names : open List<string> = []
@@ -1532,7 +1634,12 @@ class PyTranslator(val tree : PyModule, val scopes : PyScopes, val path : string
       }
       if (name == "locals" and c.args.isEmpty()) { return localsCall() }
       if (name == "dir" and c.args.isEmpty() and c.keywords.isEmpty()) { return "pyDirOfLocals(${localsCall()})" }
-      if (name == "globals" and c.args.isEmpty()) { return "pyGlobalsOf($moduleVal)" }
+      if (name == "globals" and c.args.isEmpty()) { return codeMode != null ? "pyExDict(exG)" : "pyGlobalsOf($moduleVal)" }
+      // exec and eval: where no namespaces are given, the caller's (part 5.5).
+      if (name == "exec" or name == "eval") {
+        val here = cx.scope.kind == PyScopeKind.Module ? (codeMode != null ? "exL" : moduleVal) : localsCall()
+        return callOf(c, "pyExecHere(${codeMode != null ? "exG" : moduleVal}, $here, ${wwString(name)})")
+      }
       val direct = __pyDirectCalls[name]
       if (plain and direct != null and c.args.size >= direct!!.second and c.args.size <= direct!!.third) {
         val tail = name == "range" or name == "int" or name == "next" or name == "getattr" or name == "sum" or name == "enumerate" or
@@ -1552,7 +1659,12 @@ class PyTranslator(val tree : PyModule, val scopes : PyScopes, val path : string
       val rest = c.args.map { ", " + ex(it) }.join("")
       return "pyCallM${c.args.size}(${ex(a.value)}, ${wwString(a.attr)}$rest)"
     }
-    val fn = ex(f)
+    return callOf(c, ex(f))
+  }
+
+  // A call of `fn`, already made into code, with c's arguments.
+  private fun callOf(c : PyCall, fn : string) : string {
+    val plain = c.keywords.isEmpty() and c.args.none { it is PyStarred }
     if (plain and c.args.size <= 4) {
       val rest = c.args.map { ", " + ex(it) }.join("")
       return "pyCall${c.args.size}($fn$rest)"
@@ -1596,7 +1708,8 @@ class PyTranslator(val tree : PyModule, val scopes : PyScopes, val path : string
     sb.append(" }")
     cx = outer
     var text = sb.toString()
-    return "pyDef${many ? "N" : ps.size.toString()}($text, $sp, $dflt)"
+    val made = "pyDef${many ? "N" : ps.size.toString()}($text, $sp, $dflt)"
+    return codeMode != null ? "pyExDef(exG, $made)" : made
   }
 
   // [elt for ...], {elt for ...}, {k: v for ...}: worked out in place, its names its own.

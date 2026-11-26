@@ -1,0 +1,298 @@
+// exec, eval and compile (the Snippy plan, part 5.5): code a running program compiles, made by
+// the translator (lib/Snippy/Translate.ww, mode "exec", "eval" or "single") into a function of the
+// namespaces it runs in, { exG, exL -> ... }, and compiled into the program by ww's compiler as
+// Compiler.compile's code is: it runs at the speed of any Snippy code. Its names at its top are
+// exL's, then exG's, then the builtins'; its functions' and classes' are exG's, as CPython has it.
+// A namespace is a dict, the module itself (exec where none is given, at a module's top) or, for
+// the locals, any mapping.
+
+// The module code compiled here imports from, which has no package of its own.
+val pyNoModule : PyModule = pyNativeModule("<exec>", {:})
+
+// What compile() made of a text before, by its mode, name and text: a loop that runs the same
+// text compiles it once.
+internal val __pyCompiled : open Map<string, PyCode> = {:}
+
+// ---- Namespaces ----
+
+// `name` in a namespace, or pyUnbound.
+internal fun __pyNsGet(ns : any?, name : string) : any? {
+  if (ns is PyModule) { return (ns as PyModule).get(name) }
+  if (ns is PyDict) {
+    val d = ns as PyDict
+    // A dict globals() gave: its module's names as they are now first.
+    val m = d.moduleOf
+    if (m != null) {
+      val v = m!!.get(name)
+      if (v !== pyUnbound) { return v }
+    }
+    return d.get(name, pyUnbound)
+  }
+  if (ns == null) { return pyUnbound }
+  try {
+    return pyGetItem(ns, name)
+  } catch (e : PyError) {
+    if (e.exc.cls.isSubtype(pyKeyErrorType)) { return pyUnbound }
+    throw e
+  }
+}
+
+// A name read at the code's top: its locals', its globals', a builtin.
+fun pyExL(l : any?, g : any?, name : string) : any? {
+  val v = __pyNsGet(l, name)
+  if (v !== pyUnbound) { return v }
+  if (l !== g) { return pyExG(g, name) }
+  val b = __pyBuiltinTable()[name, default = pyUnbound]
+  if (b !== pyUnbound) { return b }
+  throw pyNameError(name)
+}
+
+// A name read in its functions and classes: its globals', a builtin.
+fun pyExG(g : any?, name : string) : any? {
+  val v = __pyNsGet(g, name)
+  if (v !== pyUnbound) { return v }
+  val b = __pyBuiltinTable()[name, default = pyUnbound]
+  if (b !== pyUnbound) { return b }
+  throw pyNameError(name)
+}
+
+// `name` bound in a namespace.
+fun pyExS(ns : any?, name : string, v : any?) {
+  if (ns is PyModule) { (ns as PyModule).set(name, v); return }
+  if (ns is PyDict) {
+    (ns as PyDict).set(name, v)   // and its module's, where globals() made it
+    return
+  }
+  pySetItem(ns, name, v)
+}
+
+// del name: a NameError where it is not bound.
+fun pyExD(ns : any?, name : string) {
+  if (!__pyNsDelete(ns, name)) { throw pyNameError(name) }
+}
+
+// An except's name gone at its end, bound or not.
+fun pyExDQ(ns : any?, name : string) {
+  __pyNsDelete(ns, name)
+}
+
+internal fun __pyNsDelete(ns : any?, name : string) : bool {
+  if (ns is PyModule) { return (ns as PyModule).delete(name) }
+  if (ns is PyDict) {
+    val d = ns as PyDict
+    val inModule = d.moduleOf != null and d.moduleOf!!.get(name) !== pyUnbound
+    return d.remove(name) or inModule
+  }
+  try {
+    pyDelItem(ns, name)
+    return true
+  } catch (e : PyError) {
+    if (e.exc.cls.isSubtype(pyKeyErrorType)) { return false }
+    throw e
+  }
+}
+
+// globals() and locals() in such code: the namespace, a module's as a dict of its names.
+fun pyExDict(ns : any?) : any? => ns is PyModule ? pyGlobalsOf(ns as PyModule) : ns
+
+// The module name what it makes is of: its globals' __name__ (a class's "builtins" without one).
+fun pyExName(g : any?) : string {
+  val v = __pyNsGet(g, "__name__")
+  return v is string ? v as string : "builtins"
+}
+
+// A function made in such code: of the module its globals name.
+fun pyExDef(g : any?, f : any?) : any? {
+  if (f is PyFunction) {
+    val v = __pyNsGet(g, "__name__")
+    (f as PyFunction).module = v === pyUnbound ? null : v
+  }
+  return f
+}
+
+// from m import * in such code.
+fun pyExImportStar(m : any?, into : any?) {
+  if (m is PyModule) {
+    val mod = m as PyModule
+    val all = mod.get("__all__")
+    val names = all !== pyUnbound ? pyIterable(all).map { it as string } : mod.bound().filter { !it.startsWith("_") }
+    for n in names { pyExS(into, n, mod.get(n)) }
+  }
+}
+
+// An expression statement of compile's "single" mode: sys.displayhook's to show.
+fun pyDisplay(v : any?) {
+  pyCall1(pyGetAttr(pyImport("sys", 0, pyNoModule), "displayhook"), v)
+}
+
+// sys.displayhook as CPython's: a value other than None written as its repr, and kept as
+// builtins._.
+fun pyDisplayHook(v : any?) : any? {
+  if (v == null) { return null }
+  val b = __pyBuiltinTable()
+  b["_"] = null
+  val text = pyRepr(v) + "\n"
+  if (pyStdout == null) { write(text) } else { pyCallM1(pyStdout, "write", text) }
+  b["_"] = v
+  return null
+}
+
+// ---- compile, exec, eval ----
+
+// What compile(), exec() and eval() compile: `text` as `mode`'s code, named `filename`.
+fun pyCompileText(text : string, filename : string, mode : string) : PyCode {
+  if (text.contains('\u{0}')) { throw pyError(pySyntaxErrorType, "source code string cannot contain null bytes") }
+  val key = mode + "\u{0}" + filename + "\u{0}" + text
+  val had = __pyCompiled[key]
+  if (had != null) { return had!! }
+  var made : List<any?> = []
+  try {
+    made = __compileHere(text, filename, "", true, "", "", "", null, null, false, mode) as List<any?>
+  } catch (e : IllegalArgumentException) {
+    throw __pyCompileFailed(e.message ?: "", filename, text, mode)
+  } catch (e : IllegalStateException) {
+    // A Script's or ScriptVM's code (no compiler kept for it), or a program none of whose files
+    // names them (getattr(builtins, "exec")): ww kept no compiler for it (Translate.ww, compilesCode).
+    throw pyError(pyRuntimeErrorType, "exec(), eval() and compile() need ww's compiler, which this code has none of: a program " +
+                                      "keeps it where one of its files names exec, eval or compile; a Script's or ScriptVM's code has none")
+  }
+  val run = __runHere(made[3], made[0] as int) as (any?, any?) -> any?
+  val code = PyCode(PySpec("<module>", "<module>", "", [], 0, 0, 0, false, false, 1, 0), run, filename, mode)
+  __pyCompiled[key] = code
+  return code
+}
+
+// The compiler's "file:line:col: error: SyntaxError: what" as Python's SyntaxError, else a
+// SystemError with what it said (the translator made code that does not compile).
+internal fun __pyCompileFailed(message : string, filename : string, text : string, mode : string) : PyError {
+  var rest = message.startsWith(filename + ":") ? message[(filename.size + 1)..] : message
+  val first = rest.indexOf(":")
+  val second = first < 0 ? -1 : rest.indexOf(":", first + 1)
+  val marker = ": error: "
+  val at = rest.indexOf(marker)
+  if (first > 0 and second > first and at == second) {
+    val line = rest[..<first].toIntOrNull() ?: 1
+    val col = rest[(first + 1)..<second].toIntOrNull() ?: 1
+    val said = rest[(at + marker.size)..]
+    val colon = said.indexOf(": ")
+    val kind = colon < 0 ? "" : said[..<colon]
+    val t = kind == "SyntaxError" ? pySyntaxErrorType : kind == "IndentationError" ? pyIndentationErrorType :
+            kind == "TabError" ? pyTabErrorType : null
+    if (t != null) {
+      val what = said[(colon + 2)..]
+      val lines = text.split("\n")
+      val lineText = line >= 1 and line <= lines.size ? lines[line - 1] + (mode != "eval" or line < lines.size ? "\n" : "") : null
+      return PyError(pySyntaxErrorOf(t!!, what, filename, line, col, lineText))
+    }
+  }
+  return pyError(pySystemErrorType, "the code could not be compiled: " + message)
+}
+
+// A SyntaxError as CPython makes one: its message and (filename, lineno, offset, text, end_lineno,
+// end_offset).
+fun pySyntaxErrorOf(t : PyType, what : string, filename : string, line : int, col : int, text : string?) : PyExc {
+  return pyNewException(t, [what, PyTuple([filename, line, col, text, line, col])])
+}
+
+// What a SyntaxError says of where it is (filename, lineno...), from its arguments, or null.
+internal fun __pySyntaxWhere(e : PyExc, i : int) : any? {
+  val items = e.args.items
+  if (items.size != 2 or !(items[1] is PyTuple)) { return null }
+  val where = (items[1] as PyTuple).items
+  return i < where.size ? where[i] : null
+}
+
+// compile(source, filename, mode, flags=0, dont_inherit=False, optimize=-1).
+internal fun __pyCompileB(a : PyArgs) : any? {
+  a.only(["source", "filename", "mode", "flags", "dont_inherit", "optimize", "_feature_version"])
+  val names = ["source", "filename", "mode", "flags", "dont_inherit", "optimize"]
+  if (a.pos.size > 6) { throw pyTypeError("compile() takes at most 6 positional arguments (${a.pos.size} given)") }
+  val v : open List<any?> = []
+  for (i, n) in names.withIndex() {
+    if (i < a.pos.size) {
+      if (a.has(n)) { throw pyTypeError("argument for compile() given by name ('$n') and position (${i + 1})") }
+      v.add(a.pos[i])
+    } else { v.add(a.get(n, pyUnbound)) }
+  }
+  for i in 0..<3 {
+    if (v[i] === pyUnbound) { throw pyTypeError("compile() missing required argument '${names[i]}' (pos ${i + 1})") }
+  }
+  val mode = v[2]
+  if (!(mode is string)) { throw pyTypeError("compile() argument 'mode' must be str, not ${pyTypeName(mode)}") }
+  if (mode != "exec" and mode != "eval" and mode != "single") {
+    throw pyValueError("compile() mode must be 'exec', 'eval' or 'single'")
+  }
+  val flags = v[3] === pyUnbound ? 0 : v[3]
+  if ((pyIndex(flags) as int) & 1024 != 0) { throw pyError(pyNotImplementedErrorType, "compile() to an AST (ast.PyCF_ONLY_AST) is not in Snippy") }
+  val filename = pyFsPath(v[1])
+  return pyCompileText(__pySourceText(v[0], "compile"), filename, mode as string)
+}
+
+// A filename as text: a str, bytes or os.PathLike.
+internal fun pyFsPath(f : any?) : string {
+  if (f is string) { return f as string }
+  if (f is Bytes) { return pyDecode(f as Bytes, "utf-8", "strict") as string }
+  val p = pyGetAttrOr(f, "__fspath__", pyUnbound)
+  if (p !== pyUnbound) {
+    val s = pyCall0(p)
+    if (s is string) { return s as string }
+    if (s is Bytes) { return pyDecode(s as Bytes, "utf-8", "strict") as string }
+  }
+  throw pyTypeError("expected str, bytes or os.PathLike object, not ${pyTypeName(f)}")
+}
+
+// The text of a source given as str or bytes.
+internal fun __pySourceText(s : any?, fname : string) : string {
+  if (s is string) { return s as string }
+  if (s is Bytes) { return pyDecode(s as Bytes, "utf-8", "strict") as string }
+  if (fname == "compile") { throw pyTypeError("compile() arg 1 must be a string, bytes or AST object") }
+  throw pyTypeError("$fname() arg 1 must be a string, bytes or code object")
+}
+
+// exec(source, globals=None, locals=None, *, closure=None) and eval(source, globals=None,
+// locals=None): `hereG` and `hereL` the caller's namespaces, where the translator knew them.
+internal fun __pyExecB(a : PyArgs, hereG : any?, hereL : any?, isEval : bool) : any? {
+  val fname = isEval ? "eval" : "exec"
+  if (a.pos.isEmpty()) { throw pyTypeError("$fname() takes at least 1 positional argument (0 given)") }
+  if (a.pos.size > 3) { throw pyTypeError(isEval ? "eval() takes at most 3 arguments (${a.pos.size} given)" : "exec() takes at most 3 positional arguments (${a.pos.size} given)") }
+  a.only(isEval ? ["globals", "locals"] : ["globals", "locals", "closure"])
+  if (a.pos.size > 1 and a.has("globals")) { throw pyTypeError("argument for $fname() given by name ('globals') and position (2)") }
+  if (a.pos.size > 2 and a.has("locals")) { throw pyTypeError("argument for $fname() given by name ('locals') and position (3)") }
+  val source = a.pos[0]
+  var g = a.pos.size > 1 ? a.pos[1] : a.get("globals", null)
+  var l = a.pos.size > 2 ? a.pos[2] : a.get("locals", null)
+  if (g != null and !(g is PyDict)) {
+    throw pyTypeError(isEval ? (l == null ? "globals must be a dict" : "globals must be a real dict; try eval(expr, {}, mapping)")
+                             : "exec() globals must be a dict, not ${pyTypeName(g)}")
+  }
+  if (l != null and !(l is PyDict) and pyGetAttrOr(l, "__getitem__", pyUnbound) === pyUnbound) {
+    throw pyTypeError(isEval ? "locals must be a mapping" : "locals must be a mapping or None, not ${pyTypeName(l)}")
+  }
+  if (g == null) {
+    g = hereG ?: pyModules.get("__main__", null)
+    if (l == null) { l = hereG == null ? g : hereL }
+  } else if (l == null) {
+    l = g
+  }
+  if (a.get("closure", null) != null and !(source is PyCode)) { throw pyTypeError("closure can only be used when source is a code object") }
+  var code : PyCode? = null
+  if (source is PyCode and (source as PyCode).run != null) {
+    code = source as PyCode
+  } else {
+    var text = __pySourceText(source, fname)
+    // eval leaves out blanks before the expression, as CPython's does.
+    if (isEval) {
+      var i = 0
+      while (i < text.size and (text[i] == ' ' or text[i] == '\t')) { i += 1 }
+      text = text[i..]
+    }
+    code = pyCompileText(text, "<string>", fname)
+  }
+  if (g is PyDict and !(g as PyDict).has("__builtins__")) { (g as PyDict).set("__builtins__", pyImport("builtins", 0, pyNoModule)) }
+  val made = code!!.run!!(g, l)
+  return isEval ? made : null
+}
+
+// exec or eval as called where the translator knows the caller's namespaces.
+fun pyExecHere(g : any?, l : any?, kind : string) : any? =>
+  kind == "eval" ? __pyB("eval") { a -> __pyExecB(a, g, l, true) } : __pyB("exec") { a -> __pyExecB(a, g, l, false) }

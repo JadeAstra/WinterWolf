@@ -203,9 +203,20 @@ internal fun __pyExcAttr(e : PyExc, name : string) : any? {
     "code" -> e.cls.isSubtype(pySystemExitType) ? (e.args.items.isEmpty() ? null : e.args.items.size == 1 ? e.args.items[0] : e.args) : pyUnbound
     "errno" -> e.cls.isSubtype(pyOSErrorType) ? (e.args.items.size >= 2 ? e.args.items[0] : null) : pyUnbound
     "strerror" -> e.cls.isSubtype(pyOSErrorType) ? (e.args.items.size >= 2 ? e.args.items[1] : null) : pyUnbound
-    "filename" -> e.cls.isSubtype(pyOSErrorType) ? e.dict!!.get("filename", null) : pyUnbound
+    "filename" -> e.cls.isSubtype(pyOSErrorType) ? e.dict!!.get("filename", null) :
+                  e.cls.isSubtype(pySyntaxErrorType) ? e.dict!!.get("filename", __pySyntaxWhere(e, 0)) : pyUnbound
     "filename2" -> e.cls.isSubtype(pyOSErrorType) ? e.dict!!.get("filename2", null) : pyUnbound
     "msg" -> e.cls.isSubtype(pySyntaxErrorType) ? (e.args.items.isEmpty() ? null : e.args.items[0]) : pyUnbound
+    "lineno", "offset", "text", "end_lineno", "end_offset" -> {
+      if (!e.cls.isSubtype(pySyntaxErrorType)) { pyUnbound } else {
+        val d = e.dict!!.get(name, pyUnbound)
+        if (d !== pyUnbound) { d } else {
+          val where = e.args.items.size == 2 and e.args.items[1] is PyTuple ? (e.args.items[1] as PyTuple).items : []
+          val i = ["lineno", "offset", "text", "end_lineno", "end_offset"].indexOf(name) + 1
+          i < where.size ? where[i] : null
+        }
+      }
+    }
     "exceptions" -> e.cls.isSubtype(pyBaseExceptionGroupType) ? (e.args.items.size >= 2 ? PyTuple(pyIterable(e.args.items[1])) : pyEmptyTuple) : pyUnbound
     "message" -> e.cls.isSubtype(pyBaseExceptionGroupType) ? (e.args.items.isEmpty() ? null : e.args.items[0]) : pyUnbound
     else -> pyUnbound
@@ -433,7 +444,7 @@ internal fun __pyBuiltinAttrOrUnbound(o : any?, name : string) : any? {
         "co_posonlyargcount" -> return c.spec.posonly
         "co_kwonlyargcount" -> return c.spec.kwonly
         "co_varnames" -> return PyTuple(c.spec.params)
-        "co_filename" -> return pyMainFile
+        "co_filename" -> return c.filename ?: pyMainFile
         else -> {}
       }
     }
@@ -482,8 +493,10 @@ internal fun __pyCopyProperty(p : PyProperty, fget : any?, fset : any?, fdel : a
   return made
 }
 
-// A function's code, as far as scripts look at it.
-class PyCode(val spec : PySpec) : PyIdentified()
+// A function's code, as far as scripts look at it; or what compile() made (part 5.5): `run` its
+// code, called with its globals and locals, `filename` and `mode` as compile() was given them.
+class PyCode(val spec : PySpec, val run : ((any?, any?) -> any?)? = null, val filename : string? = null,
+             val mode : string = "") : PyIdentified()
 
 // ---- setattr and delattr ----
 

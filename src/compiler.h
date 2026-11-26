@@ -30,6 +30,9 @@ std::string translateSnippy(const std::string& path, const std::string& name, co
 // The files of Snippy's translator (lib/Snippy, its Text and Translator folders): what a Snippy
 // file is made into depends on them, as on the file itself.
 std::vector<std::string> snippyTranslatorFiles();
+// Snippy's translator loaded now, if it is not yet: before a program is compiled again from the
+// sources it carries (Compiler.compile, exec), whose reads see only those, not the translator's.
+void loadSnippyTranslator();
 
 struct GlobalName {
     enum Visibility : uint8_t { Public, Internal, Private };
@@ -227,6 +230,10 @@ public:
     std::unordered_map<std::string, std::string> providedSources;
     std::unordered_set<std::string> hostModules;
     bool statementHook = false;
+    // Set before compileHere for code a Snippy program compiles as it runs (exec, eval, compile;
+    // the Snippy plan, part 5.5): "exec", "eval" or "single", made by the translator into a
+    // function of the namespaces it runs in (Runtime/Exec.ww); empty otherwise.
+    std::string snippyCodeMode;
 
     // For a safe script (the scripting plan, part 3): what it imports only from under these
     // folders (its own, where it was given one) and the libraries ww carries.

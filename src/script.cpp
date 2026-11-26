@@ -748,6 +748,7 @@ WW_REFUSE(refuseNesting, "makes no sandboxes and runs no scripts of its own")
 WW_REFUSE(refuseFonts, "reads no fonts of the system's: Fonts.load(bytes) takes those it is given")
 WW_REFUSE(refuseInput, "reads no standard input")
 WW_REFUSE(refuseProgram, "sees nothing of the program's arguments, environment or machine")
+WW_REFUSE(refuseCompile, "compiles no code as it runs")
 #undef WW_REFUSE
 
 // A native that refuses, standing in for `original`: of its name, its arguments' counts and
@@ -796,6 +797,7 @@ void makeSafe(VM& vm) {
     refuseIn(vm, "__script", refuseNesting, {"vm", "compile", "start"});  // its own api and handles go on
     refuseIn(vm, "__text", refuseFonts, {"families", "hasFamily", "typefaces", "countIn", "load", "find", "fallback"});
     refuseGlobal(vm, "input", refuseInput);
+    refuseGlobal(vm, "__compileHere", refuseCompile);  // Snippy's exec, eval and compile (part 5.5)
     for (const char* name : {"__arguments", "__environment", "__setEnvironment", "__processId", "__hostName"}) refuseGlobal(vm, name, refuseProgram);
 }
 
@@ -1610,12 +1612,14 @@ void registerScriptsHere(VM& vm) {
 
     // Compiler.compile's (the Snippy plan, part 5.4): code compiled into this program, in this VM,
     // with names of its own (CompilerSession::compileHere). __compileHere(source, name, directory,
-    // snippy, contract, api, gives): [its own module, the names it declares, their global slots,
-    // the modules to run in order]; __runHere(modules, own): each run, what its own module's last
-    // expression gave; __globalHere(slot): a global's value (its __scriptGives); __callHere(slot,
+    // snippy, contract, api, gives, sources, modules, hooked, mode): [its own module, the names it
+    // declares, their global slots, the modules to run in order], `mode` for code a Snippy program
+    // compiles (exec, eval, compile: "exec", "eval" or "single"; part 5.5), else null;
+    // __runHere(modules, own): each run, what its own module's last expression gave;
+    // __globalHere(slot): a global's value (its __scriptGives); __callHere(slot,
     // arguments): the function in that global called; __hereOutput(function or null): what this VM
     // prints sent to the function, each line a call, until __hereOutput(null) puts it back.
-    vm.defineGlobal("__compileHere", Value::object(vm.alloc<ObjNative>("__compileHere", 10, 10, [](VM& vm, int, Value* args) -> Value {
+    vm.defineGlobal("__compileHere", Value::object(vm.alloc<ObjNative>("__compileHere", 11, 11, [](VM& vm, int, Value* args) -> Value {
         const std::string source = vm.toStr(args[0], "the source");
         const std::string name = vm.toStr(args[1], "its name");
         std::string directory = vm.toStr(args[2], "its folder");
@@ -1633,10 +1637,12 @@ void registerScriptsHere(VM& vm) {
         std::vector<int> modules;
         hostOptions(vm, args[7], args[8], session->providedSources, session->hostModules);
         session->statementHook = args[9].truthy();
+        session->snippyCodeMode = args[10].isNull() ? std::string() : vm.toStr(args[10], "the Snippy code's mode");
         auto forget = [&] {
             session->providedSources.clear();
             session->hostModules.clear();
             session->statementHook = false;
+            session->snippyCodeMode.clear();
         };
         try {
             module = session->compileHere(source, name, directory, declared, contract, api, gives, modules, snippy);

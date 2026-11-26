@@ -36,13 +36,21 @@ internal fun __pyWriteError(text : string) {
 
 // print(a, b, ...) with no keywords.
 fun pyPrint(args : List<any?>) : any? {
-  val text = args.size == 1 ? pyStr(args[0]) : args.map { pyStr(it) }.join(" ")
-  if (pyStdout == null) {
-    print(text)
-  } else {
-    pyCallM1(pyStdout, "write", text + "\n")
+  if (pyStdout != null) {
+    __pyPrintTo(pyStdout, args, " ", "\n")
+    return null
   }
+  print(args.size == 1 ? pyStr(args[0]) : args.map { pyStr(it) }.join(" "))
   return null
+}
+
+// print() to a file object: each part written by itself, as CPython writes them.
+internal fun __pyPrintTo(target : any?, args : List<any?>, sep : string, end : string) {
+  for (i, a) in args.withIndex() {
+    if (i > 0) { pyCallM1(target, "write", sep) }
+    pyCallM1(target, "write", pyStr(a))
+  }
+  pyCallM1(target, "write", end)
 }
 
 internal fun __pyPrintFull(args : List<any?>, kw : Map<string, any?>) : any? {
@@ -51,8 +59,13 @@ internal fun __pyPrintFull(args : List<any?>, kw : Map<string, any?>) : any? {
   val file = kw["file", default = null]
   if (sep != null and !(sep is string)) { throw pyTypeError("sep must be None or a string, not ${pyTypeName(sep)}") }
   if (end != null and !(end is string)) { throw pyTypeError("end must be None or a string, not ${pyTypeName(end)}") }
-  val text = args.map { pyStr(it) }.join(sep == null ? " " : sep as string) + (end == null ? "\n" : end as string)
   val target = file ?: pyStdout
+  if (target != null and !(target is PyStdStream)) {
+    __pyPrintTo(target, args, sep == null ? " " : sep as string, end == null ? "\n" : end as string)
+    if (pyTruth(kw["flush", default = false])) { pyCallM0(target, "flush") }
+    return null
+  }
+  val text = args.map { pyStr(it) }.join(sep == null ? " " : sep as string) + (end == null ? "\n" : end as string)
   if (target == null) {
     write(text)
   } else if (target === pyStderr and pyStderr is PyStdStream) {
@@ -845,9 +858,10 @@ internal fun __pyMakeBuiltins() : open Map<string, any?> {
     if (!pyTruth(pyHasAttr(a[0], "__anext__"))) { throw pyTypeError("'${pyTypeName(a[0])}' object is not an async iterator") }
     pyCallM0(a[0], "__anext__")
   }
-  b["eval"] = __pyB("eval") { a -> throw pyError(pyNotImplementedErrorType, "eval() is not available in Snippy") }
-  b["exec"] = __pyB("exec") { a -> throw pyError(pyNotImplementedErrorType, "exec() is not available in Snippy") }
-  b["compile"] = __pyB("compile") { a -> throw pyError(pyNotImplementedErrorType, "compile() is not available in Snippy") }
+  // Called where the translator does not see the call (exec = f; f(...)): __main__'s namespace (Exec.ww).
+  b["eval"] = __pyB("eval") { a -> __pyExecB(a, null, null, true) }
+  b["exec"] = __pyB("exec") { a -> __pyExecB(a, null, null, false) }
+  b["compile"] = __pyB("compile") { a -> __pyCompileB(a) }
   return b
 }
 

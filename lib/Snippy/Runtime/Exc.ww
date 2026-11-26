@@ -208,6 +208,16 @@ fun pyExcStr(e : PyExc) : string {
     return name == null ? base : base + ": " + pyRepr(name)
   }
   if (e.cls.isSubtype(pyKeyErrorType) and args.size == 1) { return pyRepr(args[0]) }
+  // A SyntaxError with where it is: "invalid syntax (<string>, line 1)", the file's last name.
+  if (e.cls.isSubtype(pySyntaxErrorType) and args.size == 2 and args[1] is PyTuple) {
+    val msg = pyStr(args[0])
+    val file = __pySyntaxWhere(e, 0)
+    val line = __pySyntaxWhere(e, 1)
+    if (file is string and line is int) { return "$msg (${__pyFileName(file as string)}, line $line)" }
+    if (file is string) { return "$msg (${__pyFileName(file as string)})" }
+    if (line is int) { return "$msg (line $line)" }
+    return msg
+  }
   if (args.isEmpty()) { return "" }
   if (args.size == 1) { return pyStr(args[0]) }
   return pyRepr(e.args)
@@ -287,8 +297,11 @@ fun pyTracebackLines(frames : List<string>) : List<string> {
     val where = f[(open + 2)..<(f.size - 1)]
     val colon = where.lastIndexOf(":")
     if (colon < 0) { continue }
-    val file = where[..<colon]
+    var file = where[..<colon]
     if (!(file.endsWith(".py") or file.endsWith(".snippy"))) { continue }
+    // Code compiled as the program runs (exec, eval: part 5.5), named as compile() was given it.
+    val compiled = file.endsWith("\u{1}.py")
+    if (compiled) { file = file[..<(file.size - 4)] }
     val line = where[(colon + 1)..].toIntOrNull() ?: 0
     if (f[3..<open] == "<script>" or f[3..<open].startsWith("__py_")) { continue }   // a script's own call by name (part 5.4)
     var path = file
@@ -298,7 +311,7 @@ fun pyTracebackLines(frames : List<string>) : List<string> {
     val wwName = f[3..<open]
     val shown = wwName == "<lambda>" ? pyLambdaName(file, line) : pyFrameName(wwName)
     out.add("  File \"$path\", line $line, in $shown")
-    val text = __pySourceLine(file, line)
+    val text = compiled ? null : __pySourceLine(file, line)
     if (text != null and text!!.isNotEmpty()) { out.add("    " + text!!) }
   }
   return out
