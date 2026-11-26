@@ -397,6 +397,9 @@ void registerGlobals(VM& vm) {
     vm.defineNative("input", 0, 1, [](VM& vm, int argc, Value* args) -> Value {
         if (argc > 0) *vm.output << vm.stringify(args[0]);
         vm.output->flush();
+        // A sandbox's standard input is empty (the sandbox plan, part 2): its program reads the
+        // end of it, never the real program's.
+        if (vm.currentHost().isSandbox()) return Value::null();
         std::string line;
         bool got;
         {
@@ -474,7 +477,10 @@ void registerGlobals(VM& vm) {
     vm.defineNative("__callThrowing", 1, 1, [](VM& vm, int, Value* args) -> Value { return vm.call(args[0], 0, nullptr); });
     // `extend Button { var tag : string? = null }` (D157): the class, the field's name, and what
     // makes its starting value. A second extend giving the same name keeps the first.
-    vm.defineNative("__addExtendField", 3, 3, [](VM&, int, Value* args) -> Value {
+    vm.defineNative("__addExtendField", 3, 3, [](VM& vm, int, Value* args) -> Value {
+        // Checked: a program may call it itself, with anything (the sandbox plan, part 2).
+        if (!args[0].isObjType(ObjType::Class) || !args[1].isObjType(ObjType::String))
+            throw vm.runtimeError(Thrown::IllegalArgumentException, "__addExtendField takes a class and a field's name");
         ObjClass* cls = asClass(args[0]);
         ObjString* name = asString(args[1]);
         if (cls->extendFields.find(name) == nullptr) cls->extendFields.set(name, args[2]);
@@ -594,7 +600,8 @@ void registerGlobals(VM& vm) {
 #endif
     });
 
-    vm.defineNative("exit", 0, 1, [](VM& vm, int argc, Value* args) -> Value {
+    // exit (builtins.ww) where it is not in a sandbox: refused in one (the sandbox plan, part 2).
+    vm.defineNative("__exit", 0, 1, [](VM& vm, int argc, Value* args) -> Value {
         throw WwExit{argc > 0 ? static_cast<int>(vm.toInt(args[0], "exit code")) : 0};
     });
 
@@ -1588,7 +1595,7 @@ void registerBuiltins(VM& vm) {
     // Given an item of a list of values where it is, `add` copies it in at once (M6.6 part 5).
     vm.markTakesPlaces(BuiltinType::List, {"add"});
     vm.markMutating(BuiltinType::Bytes, {"fill", "mapInPlace", "copyFrom", "putInt16", "putUint16", "putInt32", "putUint32", "putFloat32"});
-    for (const char* global : {"__thread", "__loop", "__io", "__file", "__worker", "input", "exit"})
+    for (const char* global : {"__thread", "__loop", "__io", "__file", "__worker", "input", "__exit"})
         vm.markNotParallel(global);
     vm.markNotParallel("__task", {"arity"});      // how many parameters a function has: map.forEach asks
 }

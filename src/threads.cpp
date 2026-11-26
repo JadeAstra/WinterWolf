@@ -486,6 +486,7 @@ void VM::threadMain(ThreadState* me) {
             // Program.onUncaughtError where the program set one, run on this thread as it ends;
             // otherwise reported, and the program's exit code is 70.
             try {
+                HostScope in(*this, uncaughtHandlerHost);
                 call(uncaughtHandler, 1, &thrown.value);
             } catch (WwThrow& again) {
                 uncaughtReported = true;
@@ -766,6 +767,7 @@ void VM::wakeLoop() {
 
 void VM::post(Value task) {
     loopTasks_.push_back(task);
+    loopTaskHosts_.push_back(currentHostShared());
     wakeLoop();
 }
 
@@ -785,6 +787,7 @@ int64_t VM::addTimer(Value task, int64_t delayMs, int64_t periodMs) {
     timer.due = Clock::now() + std::chrono::milliseconds(delayMs < 0 ? 0 : delayMs);
     timer.periodMs = periodMs;
     timer.task = task;
+    timer.host = currentHostShared();
     // Set in a sandbox: due by its clock (M6.6.2).
     if (std::shared_ptr<Host> current = currentHostShared(); current->isSandbox()) {
         timer.sandboxDue = static_cast<SandboxHost&>(*current).now() + std::max<int64_t>(delayMs, 0) * 1000000;
@@ -821,8 +824,10 @@ bool VM::runSandboxTimer() {
         box.advanceTo(timers_[next].sandboxDue);
     }
     TempRoot task(*this, timers_[next].task);
+    std::shared_ptr<Host> host = timers_[next].host;
     if (timers_[next].periodMs > 0) timers_[next].sandboxDue += timers_[next].periodMs * 1000000;
     else timers_.erase(timers_.begin() + static_cast<std::ptrdiff_t>(next));
+    HostScope in(*this, std::move(host));
     call(task.get(), 0, nullptr);
     return true;
 }
@@ -860,6 +865,9 @@ void VM::runEventLoop(bool wait, int64_t budgetMs, Value until) {
         if (!loopTasks_.empty()) {
             TempRoot task(*this, loopTasks_.front());
             loopTasks_.pop_front();
+            std::shared_ptr<Host> host = std::move(loopTaskHosts_.front());
+            loopTaskHosts_.pop_front();
+            HostScope in(*this, std::move(host));
             call(task.get(), 0, nullptr);
             continue;
         }
@@ -873,8 +881,10 @@ void VM::runEventLoop(bool wait, int64_t budgetMs, Value until) {
         const Clock::time_point due = haveTimer ? timers_[next].due : Clock::time_point();
         if (haveTimer && due <= Clock::now()) {
             TempRoot task(*this, timers_[next].task);
+            std::shared_ptr<Host> host = timers_[next].host;
             if (timers_[next].periodMs > 0) timers_[next].due = Clock::now() + std::chrono::milliseconds(timers_[next].periodMs);
             else timers_.erase(timers_.begin() + static_cast<std::ptrdiff_t>(next));
+            HostScope in(*this, std::move(host));
             call(task.get(), 0, nullptr);
             continue;
         }
@@ -1143,12 +1153,14 @@ void registerThreads(VM& vm) {
     define(vm, thread, "unasked", 3, 3, [](VM& vm, int, Value* args) -> Value {
         if (args[0].isObj()) vm.unaskedFailures[args[0].as.obj] = args[1];
         vm.unaskedDeliver = args[2];
+        vm.unaskedDeliverHost = vm.currentHostShared();
         return Value::null();
     });
     // Program.onUncaughtError set: what takes the error that ends a thread (and a job's, through
     // __unaskedFailed).
     define(vm, thread, "uncaughtHandler", 1, 1, [](VM& vm, int, Value* args) -> Value {
         vm.uncaughtHandler = args[0];
+        vm.uncaughtHandlerHost = vm.currentHostShared();
         return Value::null();
     });
     // Something asked for the job's error: it is not reported.

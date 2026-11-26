@@ -475,6 +475,9 @@ std::shared_ptr<Tree> makeTree(int64_t memory, int64_t processes) {
 struct Stream {
     enum class Kind { File, Pipe, Socket, Listener, Process, Datagram };
     Kind kind;
+    // The sandbox it was opened in, empty for the real system's code: code in a sandbox finds
+    // only its own sandbox's streams by number (the sandbox plan, part 2).
+    std::weak_ptr<Host> owner;
     HANDLE handle = INVALID_HANDLE_VALUE;
     SOCKET socket = INVALID_SOCKET;
     // A Unix domain socket's file (2026-11-19), the one it connected to or listens on; a
@@ -699,6 +702,9 @@ std::string systemMessage(int code) {
 struct Stream {
     enum class Kind { File, Pipe, Socket, Listener, Process, Datagram };
     Kind kind;
+    // The sandbox it was opened in, empty for the real system's code: code in a sandbox finds
+    // only its own sandbox's streams by number (the sandbox plan, part 2).
+    std::weak_ptr<Host> owner;
     int fd = -1;
     // A Unix domain socket's file (2026-11-19), the one it connected to or listens on; a
     // listener that made the file removes it as it is closed.
@@ -877,25 +883,34 @@ int64_t nextStream = 1;
 constexpr int64_t kStandardOutput = -1;
 constexpr int64_t kStandardError = -2;
 
-int64_t keep(std::shared_ptr<Stream> stream) {
+// A stream kept by number, as the sandbox the code running now is in has it (the sandbox plan,
+// part 2): the numbers are one count for the whole process, so code in a sandbox could name
+// another's, or the real system's.
+int64_t keep(VM& vm, std::shared_ptr<Stream> stream) {
+    std::shared_ptr<Host> here = vm.currentHostShared();
+    if (here->isSandbox()) stream->owner = here;
     std::lock_guard<std::mutex> hold(streamsMutex);
     const int64_t id = nextStream++;
     streams.emplace(id, std::move(stream));
     return id;
 }
 
-// The stream of that number, or null; with `take`, it is taken out of the table as well.
-std::shared_ptr<Stream> findStream(Value v, bool take = false) {
+// The stream of that number, or null; with `take`, it is taken out of the table as well. Code
+// in a sandbox finds only the streams opened in that sandbox; the real system's code (a test,
+// driving its sandboxes) finds every one.
+std::shared_ptr<Stream> findStream(VM& vm, Value v, bool take = false) {
+    Host& here = vm.currentHost();
     std::lock_guard<std::mutex> hold(streamsMutex);
     const auto found = v.isInt() ? streams.find(v.as.i) : streams.end();
     if (found == streams.end()) return nullptr;
+    if (here.isSandbox() && found->second->owner.lock().get() != &here) return nullptr;
     std::shared_ptr<Stream> stream = found->second;
     if (take) streams.erase(found);
     return stream;
 }
 
 std::shared_ptr<Stream> streamOf(VM& vm, Value v) {
-    std::shared_ptr<Stream> stream = findStream(v);
+    std::shared_ptr<Stream> stream = findStream(vm, v);
     if (stream == nullptr) throw ioError(vm, "the stream is closed");
     return stream;
 }
@@ -2439,7 +2454,7 @@ void registerIo(VM& vm) {
                            },
                            [out](VM& vm) -> Value {
                                if (!out->error.empty()) throw ioError(vm, *out);
-                               return Value::integer(keep(out->made));
+                               return Value::integer(keep(vm, out->made));
                            });
     });
 
@@ -2457,7 +2472,7 @@ void registerIo(VM& vm) {
         return vm.blocking([=] { openRandom(path, mode == "rw", *out); },
                            [out](VM& vm) -> Value {
                                if (!out->error.empty()) throw ioError(vm, *out);
-                               return Value::integer(keep(out->made));
+                               return Value::integer(keep(vm, out->made));
                            });
     });
 
@@ -2724,15 +2739,15 @@ void registerIo(VM& vm) {
     });
 
     def("close", 1, 1, [](VM& vm, int, Value* args) -> Value {
-        std::shared_ptr<Stream> s = findStream(args[0], true);
+        std::shared_ptr<Stream> s = findStream(vm, args[0], true);
         if (s == nullptr) return Value::null();
         // Closing may have to wait for a thread that is reading it to notice.
         return vm.blocking([s] { s->close(); }, [](VM&) -> Value { return Value::null(); });
     });
 
-    def("isOpen", 1, 1, [](VM&, int, Value* args) -> Value {
+    def("isOpen", 1, 1, [](VM& vm, int, Value* args) -> Value {
         if (args[0].isInt() && (args[0].as.i == kStandardOutput || args[0].as.i == kStandardError)) return Value::boolean(true);
-        const std::shared_ptr<Stream> s = findStream(args[0]);
+        const std::shared_ptr<Stream> s = findStream(vm, args[0]);
         return Value::boolean(s != nullptr && !s->closed.load());
     });
 
@@ -2772,7 +2787,7 @@ void registerIo(VM& vm) {
 
         ObjList* result = newList(vm);
         TempRoot keepResult(vm, Value::object(result));
-        for (const std::shared_ptr<Stream>& stream : made) result->values().push_back(stream == nullptr ? Value::null() : Value::integer(keep(stream)));
+        for (const std::shared_ptr<Stream>& stream : made) result->values().push_back(stream == nullptr ? Value::null() : Value::integer(keep(vm, stream)));
         return Value::object(result);
     });
 
@@ -2870,8 +2885,8 @@ void registerIo(VM& vm) {
             });
     });
 
-    def("processAlive", 1, 1, [](VM&, int, Value* args) -> Value {
-        const std::shared_ptr<Stream> s = findStream(args[0]);
+    def("processAlive", 1, 1, [](VM& vm, int, Value* args) -> Value {
+        const std::shared_ptr<Stream> s = findStream(vm, args[0]);
         if (s == nullptr || s->exited.load() || s->closed.load()) return Value::boolean(false);
         return Value::boolean(!waitProcess(*s, 0));
     });
@@ -2886,7 +2901,7 @@ void registerIo(VM& vm) {
     // The limit a program started with limits went past, and was ended for: "memory",
     // "processes", or null.
     def("processPast", 1, 1, [](VM& vm, int, Value* args) -> Value {
-        auto s = findStream(args[0]);
+        auto s = findStream(vm, args[0]);
         if (s == nullptr || s->tree == nullptr) return Value::null();
         s->tree->settle();
         const int past = s->tree->past.load();
@@ -2908,7 +2923,7 @@ void registerIo(VM& vm) {
         reading->channel = std::make_shared<PipeEnd>(buffer, true);
         auto writing = std::make_shared<Stream>(Stream::Kind::Pipe);
         writing->channel = std::make_shared<PipeEnd>(buffer, false);
-        return Value::object(newList(vm, {Value::integer(keep(reading)), Value::integer(keep(writing))}));
+        return Value::object(newList(vm, {Value::integer(keep(vm, reading)), Value::integer(keep(vm, writing))}));
     });
     // A program of the sandbox's, as a Process stream: its end told by sandboxEnded.
     def("sandboxProcess", 0, 0, [](VM& vm, int, Value*) -> Value {
@@ -2918,7 +2933,7 @@ void registerIo(VM& vm) {
         made->simulated = std::make_shared<SimulatedProcess>();
         made->simulated->pid = nextPid++;
         made->simulated->host = vm.currentHostShared();
-        return Value::integer(keep(made));
+        return Value::integer(keep(vm, made));
     });
     // One of the program's own ends of its pipes, closed when it is killed.
     def("sandboxOwn", 2, 2, [](VM& vm, int, Value* args) -> Value {
@@ -2976,7 +2991,7 @@ void registerIo(VM& vm) {
         return vm.blocking([=] { connectTo(host, port, timeout, *out); },
                            [out](VM& vm) -> Value {
                                if (!out->error.empty()) throw ioError(vm, *out);
-                               return Value::integer(keep(out->made));
+                               return Value::integer(keep(vm, out->made));
                            });
     });
 
@@ -2988,14 +3003,14 @@ void registerIo(VM& vm) {
         const int64_t port = vm.toInt(args[0], "port");
         const std::string address = argc > 1 && !args[1].isNull() ? vm.toStr(args[1], "address") : std::string();
         const int backlog = argc > 2 && !args[2].isNull() ? static_cast<int>(vm.toInt(args[2], "backlog")) : 50;
-        return Value::integer(keep(listenOn(vm, port, address, backlog)));
+        return Value::integer(keep(vm, listenOn(vm, port, address, backlog)));
     });
 
     // Waits for a connection and gives it.
     def("accept", 1, 1, [](VM& vm, int, Value* args) -> Value {
         // Closed before this thread got here, it is gone from the table: said as a socket closed
         // while it waited is, whichever came first (io_streams.ww, under load).
-        auto s = findStream(args[0]);
+        auto s = findStream(vm, args[0]);
         if (s == nullptr) throw ioError(vm, "the socket is closed");
         auto out = std::make_shared<Outcome>();
         return vm.blocking([=] {
@@ -3013,7 +3028,7 @@ void registerIo(VM& vm) {
                            },
                            [out](VM& vm) -> Value {
                                if (!out->error.empty()) throw ioError(vm, *out);
-                               return Value::integer(keep(out->made));
+                               return Value::integer(keep(vm, out->made));
                            });
     });
 
@@ -3028,7 +3043,7 @@ void registerIo(VM& vm) {
         return vm.blocking([=] { connectUnix(path, timeout, *out); },
                            [out](VM& vm) -> Value {
                                if (!out->error.empty()) throw ioError(vm, *out);
-                               return Value::integer(keep(out->made));
+                               return Value::integer(keep(vm, out->made));
                            });
     });
 
@@ -3039,7 +3054,7 @@ void registerIo(VM& vm) {
         startNetworking(vm);
         const std::string path = vm.toStr(args[0], "path");
         const int backlog = argc > 1 && !args[1].isNull() ? static_cast<int>(vm.toInt(args[1], "backlog")) : 50;
-        return Value::integer(keep(listenUnix(vm, path, backlog)));
+        return Value::integer(keep(vm, listenUnix(vm, path, backlog)));
     });
 
     // The file of a Unix domain socket, or of one that listens; null for any other.
@@ -3127,7 +3142,7 @@ void registerIo(VM& vm) {
         const int64_t port = vm.toInt(args[0], "port");
         if (port < 0 || port > 65535) throw vm.runtimeError(Thrown::IllegalArgumentException, "a port is from 0 to 65535, not " + std::to_string(port));
         const std::string address = argc > 1 && !args[1].isNull() ? vm.toStr(args[1], "address") : std::string();
-        return Value::integer(keep(openDatagram(vm, port, address)));
+        return Value::integer(keep(vm, openDatagram(vm, port, address)));
     });
 
     // sendDatagram(handle, bytes, offset, count, address, port): `count` of the bytes from
@@ -3155,7 +3170,7 @@ void registerIo(VM& vm) {
     // receiveDatagram(handle, max): waits for a datagram; [its bytes (up to `max`), the address
     // it came from, its port]. A SocketTimeoutException past the socket's readTimeout.
     def("receiveDatagram", 2, 2, [](VM& vm, int, Value* args) -> Value {
-        auto s = findStream(args[0]);
+        auto s = findStream(vm, args[0]);
         if (s == nullptr) throw ioError(vm, "the socket is closed");
         if (s->kind != Stream::Kind::Datagram) throw vm.runtimeError(Thrown::IllegalArgumentException, "not a datagram socket");
         const int64_t max = vm.toInt(args[1], "size");
@@ -3242,7 +3257,7 @@ void registerIo(VM& vm) {
         ours->channel = std::make_shared<SocketEnd>(link, 0, host, port, local);
         auto theirs = std::make_shared<Stream>(Stream::Kind::Socket);
         theirs->channel = std::make_shared<SocketEnd>(link, 1, kSandboxOwnAddress, local, port);
-        return Value::object(newList(vm, {Value::integer(keep(ours)), Value::integer(keep(theirs))}));
+        return Value::object(newList(vm, {Value::integer(keep(vm, ours)), Value::integer(keep(vm, theirs))}));
     });
     // A port a program listens on in a sandbox: a Listener stream; with `path`, a Unix domain
     // socket's at that file of the sandbox's (sandbox plan, part 1).
@@ -3255,7 +3270,7 @@ void registerIo(VM& vm) {
             made->listener->path = vm.toStr(args[1], "path");
             made->unixPath = made->listener->path;
         }
-        return Value::integer(keep(made));
+        return Value::integer(keep(vm, made));
     });
     // A connection made to a port the program listens on: the end of what connects; the other is
     // the next accept()'s. `to` is the address the connecting end names its far side by, `from`
@@ -3283,7 +3298,7 @@ void registerIo(VM& vm) {
             l.waiting.push_back(served);
             l.changed.notify_all();
         }
-        return Value::integer(keep(ours));
+        return Value::integer(keep(vm, ours));
     });
     // A datagram socket at `port` of a sandbox (sandbox plan, part 1); `address` as the program
     // gave it, null for every one.
@@ -3294,12 +3309,12 @@ void registerIo(VM& vm) {
         made->datagrams->port = static_cast<int>(vm.toInt(args[0], "port"));
         made->datagrams->address = args[1].isNull() ? std::string() : vm.toStr(args[1], "address");
         made->datagrams->host = vm.currentHostShared();
-        return Value::integer(keep(made));
+        return Value::integer(keep(vm, made));
     });
     // A datagram arrives at a sandbox's datagram socket: `count` of the bytes from `offset`, from
     // `from`:`fromPort`. False where the socket is closed (the datagram is lost, as UDP's are).
     def("sandboxDatagramPut", 6, 6, [](VM& vm, int, Value* args) -> Value {
-        const auto s = findStream(args[0]);
+        const auto s = findStream(vm, args[0]);
         if (s == nullptr || s->datagrams == nullptr) return Value::boolean(false);
         if (!args[1].isObjType(ObjType::Bytes)) throw vm.runtimeError(Thrown::ClassCastException, "a datagram is Bytes, not " + vm.typeName(args[1]));
         const ObjBytes* bytes = asBytes(args[1]);

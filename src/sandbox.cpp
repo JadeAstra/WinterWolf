@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cctype>
+#include <cstring>
 #include <chrono>
 #include <functional>
 #include <map>
@@ -696,7 +697,64 @@ std::shared_ptr<SandboxHost> sandboxOf(VM& vm, Value handle) {
     throw vm.runtimeError(Thrown::IllegalArgumentException, "not a sandbox");
 }
 
+// What each native function is in a sandbox (the sandbox plan, part 2), sorted by name.
+const SandboxEntry kNativeTable[] = {
+#include "sandbox_natives.inc"
+};
+
+const char* className(SandboxClass kind) {
+    switch (kind) {
+        case SandboxClass::Harmless: return "harmless";
+        case SandboxClass::Inside: return "inside";
+        case SandboxClass::Tells: return "tells";
+        case SandboxClass::Refused: return "refused";
+    }
+    return "";
+}
+
+// [name, class, words] added to `into`; class and words null where `entry` is.
+void nativeRow(VM& vm, ObjList* into, const std::string& name, const SandboxEntry* entry) {
+    ObjList* line = newList(vm);
+    TempRoot keepLine(vm, Value::object(line));
+    line->values().push_back(vm.str(name));
+    line->values().push_back(entry == nullptr ? Value::null() : vm.str(className(entry->kind)));
+    line->values().push_back(entry == nullptr ? Value::null() : vm.str(entry->words));
+    into->values().push_back(Value::object(line));
+}
+
 }  // namespace
+
+const SandboxEntry* sandboxEntryOf(const std::string& name) {
+    const SandboxEntry* const end = std::end(kNativeTable);
+    const SandboxEntry* found = std::lower_bound(std::begin(kNativeTable), end, name,
+                                                 [](const SandboxEntry& e, const std::string& n) { return std::strcmp(e.name, n.c_str()) < 0; });
+    return found != end && name == found->name ? found : nullptr;
+}
+
+WwThrow VM::refusedInSandbox(const ObjNative* native) {
+    if (native->sandbox == nullptr)
+        return runtimeError(Thrown::UnsupportedOperationException, "a sandbox does not call " + native->name +
+                                                                       ", which src/sandbox_natives.inc does not class: it may reach past the sandbox");
+    return runtimeError(Thrown::UnsupportedOperationException, std::string("a sandbox does not ") + native->sandbox->words + ": it reaches past the sandbox");
+}
+
+std::vector<const ObjNative*> VM::everyNative() const {
+    std::vector<const ObjNative*> found;
+    std::vector<const Obj*> seen;
+    auto add = [&](Value v) {
+        if (!v.isObjType(ObjType::Native) || std::find(seen.begin(), seen.end(), v.as.obj) != seen.end()) return;
+        seen.push_back(v.as.obj);
+        found.push_back(asNative(v));
+    };
+    for (const auto& [name, value] : builtins_) {
+        add(value);
+        if (!value.isObjType(ObjType::Class)) continue;
+        const Table& members = asClass(value)->statics;
+        for (uint32_t i = 0; i < members.capacity(); i++)
+            if (members.entries()[i].key != nullptr) add(members.entries()[i].value);
+    }
+    return found;
+}
 
 void registerSandbox(VM& vm) {
     ObjClass* box = vm.alloc<ObjClass>(vm.intern("Sandbox"));
@@ -712,18 +770,28 @@ void registerSandbox(VM& vm) {
         std::shared_ptr<SandboxHost> made = makeSandbox(args[0].truthy(), vm.toInt(args[1], "disk size"));
         if (argc > 5 && !args[5].isNull()) made->hostName = vm.toStr(args[5], "host name");
         made->random.seed(static_cast<uint64_t>(vm.toInt(args[3], "seed")));
+        // Made in a sandbox (the sandbox plan, part 2), what it copies in is of that sandbox's
+        // files, and its fonts are that sandbox's: nothing of the system is reached from there.
+        Host& here = vm.currentHost();
+        SandboxHost* const within = here.isSandbox() ? static_cast<SandboxHost*>(&here) : nullptr;
+        if (within != nullptr) {
+            made->madeIn = within->id;
+            made->fontsFrom = within->fontsFrom;
+        }
         if (!args[2].isNull()) {
             const std::string from = vm.toStr(args[2], "directory");
-            if (!realHost().isDirectory(from)) throw vm.runtimeError(Thrown::IllegalArgumentException, "cannot copy '" + from + "' into a sandbox: it is no directory");
+            if (!here.isDirectory(from)) throw vm.runtimeError(Thrown::IllegalArgumentException, "cannot copy '" + from + "' into a sandbox: it is no directory");
             std::string name = from;
             while (name.size() > 1 && (name.back() == '/' || name.back() == '\\')) name.pop_back();
             const size_t slash = name.find_last_of("/\\");
             if (slash != std::string::npos) name = name.substr(slash + 1);
-            if (const std::error_code ec = made->copyIn(realHost(), from, name))
+            if (const std::error_code ec = made->copyIn(here, from, name))
                 throw vm.runtimeError(Thrown::IllegalArgumentException, "cannot copy '" + from + "' into a sandbox: " + ec.message());
         }
         if (!args[4].isNull()) {
             const std::string fonts = vm.toStr(args[4], "directory");
+            if (within != nullptr)
+                throw vm.runtimeError(Thrown::IllegalArgumentException, "cannot take fonts from '" + fonts + "': a sandbox made in a sandbox has the fonts of the one it is made in");
             if (!realHost().isDirectory(fonts)) throw vm.runtimeError(Thrown::IllegalArgumentException, "cannot take fonts from '" + fonts + "': it is no directory");
             made->fontsFrom = realHost().absolute(fonts);
         }
@@ -735,13 +803,27 @@ void registerSandbox(VM& vm) {
         }
         return Value::object(vm.alloc<ObjResource>("sandbox", made->id, &forget));
     });
-    // The code running now reaches the sandbox, until leave.
+    // The code running now reaches the sandbox, until leave is given the key enter gives (the
+    // sandbox plan, part 2): one the code in the sandbox has not got, so that it cannot leave it.
+    // Code in a sandbox enters only a sandbox made in that one.
     def("enter", 1, 1, [](VM& vm, int, Value* args) -> Value {
-        vm.enterHost(sandboxOf(vm, args[0]));
-        return Value::null();
+        std::shared_ptr<SandboxHost> entered = sandboxOf(vm, args[0]);
+        Host& here = vm.currentHost();
+        if (here.isSandbox() && entered->madeIn != static_cast<SandboxHost&>(here).id)
+            throw vm.runtimeError(Thrown::IllegalStateException, "a sandbox enters only a sandbox made in it");
+        static std::random_device device;
+        static std::mutex deviceMutex;
+        int64_t key = 0;
+        {
+            std::lock_guard<std::mutex> hold(deviceMutex);
+            while (key == 0) key = static_cast<int64_t>((static_cast<uint64_t>(device()) << 32) ^ device());
+        }
+        vm.enterHost(std::move(entered), key);
+        return Value::integer(key);
     });
-    def("leave", 0, 0, [](VM& vm, int, Value*) -> Value {
-        vm.leaveHost();
+    def("leave", 1, 1, [](VM& vm, int, Value* args) -> Value {
+        if (!args[0].isInt() || args[0].as.i == 0 || !vm.leaveHost(args[0].as.i))
+            throw vm.runtimeError(Thrown::IllegalStateException, "only the code that entered a sandbox leaves it");
         return Value::null();
     });
     def("id", 1, 1, [](VM& vm, int, Value* args) -> Value { return Value::integer(sandboxOf(vm, args[0])->id); });
@@ -784,6 +866,22 @@ void registerSandbox(VM& vm) {
             pair->values().push_back(vm.str(path));
             list->values().push_back(Value::object(pair));
         }
+        return Value::object(list);
+    });
+
+    // What each native is in a sandbox (the sandbox plan, part 2; tests/sandbox_natives.ww):
+    // natives(), [name, class, words] for every native the program can name, its class null where
+    // the table has none; table(), [name, class, words] for each line of the table, in its order.
+    def("natives", 0, 0, [](VM& vm, int, Value*) -> Value {
+        ObjList* list = newList(vm);
+        TempRoot keep(vm, Value::object(list));
+        for (const ObjNative* native : vm.everyNative()) nativeRow(vm, list, native->name, native->sandbox);
+        return Value::object(list);
+    });
+    def("table", 0, 0, [](VM& vm, int, Value*) -> Value {
+        ObjList* list = newList(vm);
+        TempRoot keep(vm, Value::object(list));
+        for (const SandboxEntry& entry : kNativeTable) nativeRow(vm, list, entry.name, &entry);
         return Value::object(list);
     });
 

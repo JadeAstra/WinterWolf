@@ -28,6 +28,9 @@ struct WorkerLink {
     bool daemon = false;
     bool ended = false;
     std::string path;                // of its script, as the program wrote it
+    // The host the parent started it under, which the parent's onMessage and onError run with
+    // (the sandbox plan, part 2).
+    std::shared_ptr<Host> parentHost;
 };
 
 // ---- Frozen data shared between workers (D97) ----
@@ -725,6 +728,7 @@ void workerMain(std::shared_ptr<WorkerLink> link, std::shared_ptr<const std::str
             if (handler != nullptr && !handler->isNull()) {
                 Value text = vm.str(failure);
                 TempRoot keepText(vm, text);
+                VM::HostScope in(vm, link->parentHost);
                 vm.call(*handler, 1, &text);
             } else {
                 vm.output->flush();
@@ -773,6 +777,7 @@ void registerWorkers(VM& vm) {
         link->id = vm.nextWorkerId++;
         link->daemon = args[2].truthy();
         link->path = library ? "std:" + spec.substr(1) : spec.substr(second + 1);
+        link->parentHost = vm.currentHostShared();
         vm.workerLinks[link->id] = link;
         vm.workerObjects[link->id] = args[1];
         vm.workerStarted();
@@ -844,6 +849,7 @@ void registerWorkers(VM& vm) {
             if (object == vm.workerObjects.end()) return;
             const std::string& data = message->data;
             Reader in{data.data(), data.data() + data.size()};
+            VM::HostScope under(vm, link->parentHost);
             callField(vm, object->second, "onMessage", decode(vm, in));
         });
         return Value::null();

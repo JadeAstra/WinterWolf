@@ -915,8 +915,15 @@ void registerTensor(VM& vm) {
             walk(m.shape, {m.strides}, {m.offset}, [&](const int64_t* at) { n += readI(m, at[0]) != 0; });
             return Value::integer(n);
         }
+        // Checked: a program may call it itself, with a list of its own (the sandbox plan, part 2):
+        // a packed list of the tensor's kind, with room for every item the mask takes.
+        if (!args[8].isObjType(ObjType::List) || asList(args[8])->pack == nullptr || asList(args[8])->pack->width != a.pack->width)
+            throw vm.runtimeError(Thrown::IllegalArgumentException, "masked gives its items into a packed list of the tensor's kind");
         ObjList* out = asList(args[8]);
         PackedItems& p = *out->pack;
+        size_t taken = 0;
+        walk(m.shape, {m.strides}, {m.offset}, [&](const int64_t* at) { taken += readI(m, at[0]) != 0; });
+        if (p.block.size() < taken * p.width) throw vm.runtimeError(Thrown::IllegalArgumentException, "masked's list has no room for the items the mask takes");
         size_t k = 0;
         walk(a.shape, {a.strides, m.strides}, {a.offset, m.offset}, [&](const int64_t* at) {
             if (readI(m, at[1]) == 0) return;

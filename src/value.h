@@ -975,6 +975,17 @@ struct ObjForms final : ObjClosure {
 using NativeFn = Value (*)(VM& vm, int argc, Value* args);
 using NativeMethodFn = Value (*)(VM& vm, Value self, int argc, Value* args);
 
+// What a native function is in a sandbox (the sandbox plan, part 2): src/sandbox_natives.inc says
+// it of each, by name, and why.
+enum class SandboxClass : uint8_t { Harmless, Inside, Tells, Refused };
+struct SandboxEntry {
+    const char* name;
+    SandboxClass kind;
+    const char* words;
+};
+// The table's line for the native of that name; null for one not in it (sandbox.cpp).
+const SandboxEntry* sandboxEntryOf(const std::string& name);
+
 // maxArgs of -1 means variadic.
 struct ObjNative final : Obj {
     const std::string name;
@@ -983,11 +994,16 @@ struct ObjNative final : Obj {
     // False for a function that waits, or works on something there is one of for the whole
     // program: it is not called from a parallel section.
     bool parallelSafe = true;
+    // What it is in a sandbox, from the table; null where the table has no line for it.
+    const SandboxEntry* const sandbox;
+    // Refused where it is called in a sandbox (VM::callValue): classed so, or not classed.
+    const bool refusedInSandbox;
     // What its parameters are called, from its declaration (src/std/builtins.ww), for a
     // call that names them; empty for one that takes none by name.
     std::vector<std::string> params;
     ObjNative(std::string n, int min, int max, NativeFn f)
-        : Obj(ObjType::Native), name(std::move(n)), minArgs(min), maxArgs(max), fn(f) {}
+        : Obj(ObjType::Native), name(std::move(n)), minArgs(min), maxArgs(max), fn(f), sandbox(sandboxEntryOf(name)),
+          refusedInSandbox(sandbox == nullptr || sandbox->kind == SandboxClass::Refused) {}
 };
 
 struct NativeMethod {

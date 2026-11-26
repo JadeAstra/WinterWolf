@@ -393,6 +393,9 @@ void registerJade(VM& vm) {
     // Whether there is anything to draw with here; if not, why.
     def("problem", 0, 0, [](VM& vm, int, Value*) -> Value {
         if (!vm.onLoopThread()) return vm.str("windows and drawing belong to the main thread");
+        // A sandbox has no screen yet (the sandbox plan, part 5): no display, as on a machine with
+        // none, so that Jade draws as it does there.
+        if (vm.currentHost().isSandbox()) return vm.str("a sandbox has no screen yet");
         std::string error;
         if (state().renderer == nullptr) state().renderer = Renderer::get(error);
         return state().renderer != nullptr ? Value::null() : vm.str(error);

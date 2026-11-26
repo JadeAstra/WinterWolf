@@ -870,7 +870,14 @@ AtomicCell atomicCell(VM& vm, const Value& v) {
     if (!v.isObjType(ObjType::List) || asList(v)->packed() || asList(v)->size() != 2)
         throw vm.runtimeError(Thrown::InternalError, "an Atomic's cell is a list of two items");
     std::vector<Value>& items = asList(v)->values();
-    return {&items[0], static_cast<AtomicMode>(items[1].as.i)};
+    // Checked: a program may call these itself, with a list of its own (the sandbox plan, part 2).
+    // A cell kept as bits holds a value of that kind, so that its bits are never written into
+    // anything else.
+    const bool known = items[1].isInt() && items[1].as.i >= 0 && items[1].as.i <= 2;
+    const AtomicMode mode = known ? static_cast<AtomicMode>(items[1].as.i) : AtomicMode::Locked;
+    if (!known || (mode == AtomicMode::Int && !items[0].isInt()) || (mode == AtomicMode::Float && !items[0].isFloat()))
+        throw vm.runtimeError(Thrown::InternalError, "an Atomic's cell is a list of two items");
+    return {&items[0], mode};
 }
 
 // What a core of a parallel section may store where every core reads it: a value that cannot
@@ -1040,12 +1047,16 @@ ViewParts viewOf(VM& vm, const Value& v) {
         !parts.view->readText(vm.intern("lent"), lent) || !list.isObjType(ObjType::List))
         throw vm.runtimeError(Thrown::InternalError, "a ListView is needed");
     parts.list = asList(list);
+    // Checked: a program may call these itself, with an object of its own (the sandbox plan,
+    // part 2): a start and a size that are whole numbers, not below 0, inside the list.
+    if (!start.isInt() || !size.isInt() || start.as.i < 0 || size.as.i < 0)
+        throw vm.runtimeError(Thrown::InternalError, "a ListView is needed");
     parts.start = static_cast<size_t>(start.as.i);
     parts.size = static_cast<size_t>(size.as.i);
     parts.lent = lent.truthy();
     Value ended;
     parts.ended = parts.view->readText(vm.intern("ended"), ended) && ended.truthy();
-    if (parts.start + parts.size > parts.list->size())
+    if (parts.start > parts.list->size() || parts.size > parts.list->size() - parts.start)
         throw vm.runtimeError(Thrown::ConcurrentModificationException, "the list a view is of has become shorter than the view");
     return parts;
 }
@@ -1084,8 +1095,11 @@ constexpr size_t kSharedParts = 16;
 std::mutex& sharedLock(const Obj* map) { return atomicLocks[(reinterpret_cast<uintptr_t>(map) >> 4) & 63]; }
 
 std::vector<Value>& sharedParts(VM& vm, const Value& v) {
-    if (!v.isObjType(ObjType::List) || asList(v)->values().size() != kSharedParts)
+    if (!v.isObjType(ObjType::List) || asList(v)->packed() || asList(v)->values().size() != kSharedParts)
         throw vm.runtimeError(Thrown::InternalError, "a SharedMap's entries are its parts");
+    // Checked: a program may call these itself, with a list of its own (the sandbox plan, part 2).
+    for (const Value& part : asList(v)->values())
+        if (!part.isObjType(ObjType::Map)) throw vm.runtimeError(Thrown::InternalError, "a SharedMap's entries are its parts");
     return asList(v)->values();
 }
 
@@ -1155,6 +1169,9 @@ void registerShared(VM& vm, ObjClass* parallel) {
             const size_t mid = std::min(static_cast<size_t>(vm.toInt(args[1], "the middle")), items.size());
             std::inplace_merge(items.begin(), items.begin() + static_cast<std::ptrdiff_t>(mid), items.end(), less);
         }
+        // An item's compareTo may have made the list shorter meanwhile.
+        if (parts.start + parts.size > parts.list->size())
+            throw vm.runtimeError(Thrown::ConcurrentModificationException, "the list a view is of has become shorter than the view");
         for (size_t i = 0; i < parts.size; i++) vm.listSet(parts.list, parts.start + i, items[i]);
         return Value::null();
     });

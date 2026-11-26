@@ -188,6 +188,10 @@ inline void setCoef(uint8_t* c, int i, int v) {
     std::memcpy(c + i * 2, &s, 2);
 }
 
+// The most blocks or units across or down a scan takes: far more than any picture has, few enough
+// that no size it is multiplied into overflows.
+constexpr int64_t kScanMost = int64_t(1) << 20;
+
 // One block of a scan; false for bits that are no code.
 bool scanBlock(ScanComponent& c, JpegBits& b, int64_t bx, int64_t by, bool progressive, int first, int last, int high, int low, int& eobrun) {
     uint8_t* blk = c.coefs + (by * c.blocksW + bx) * 128;
@@ -462,6 +466,11 @@ void registerBits(VM& vm) {
                 sc.v = vm.toInt(vm.listGet(c, 3), "v");
                 sc.usedW = vm.toInt(vm.listGet(c, 4), "usedW");
                 sc.usedH = vm.toInt(vm.listGet(c, 5), "usedH");
+                // Checked: a program may call it itself, with numbers of its own (the sandbox plan,
+                // part 2): sizes that cannot overflow, and blocks inside the coefficients.
+                if (sc.h < 1 || sc.h > 4 || sc.v < 1 || sc.v > 4 || sc.blocksW < 1 || sc.blocksW > kScanMost || sc.usedW < 0 || sc.usedW > sc.blocksW ||
+                    sc.usedH < 0 || sc.usedH > kScanMost)
+                    throw vm.runtimeError(Thrown::IllegalArgumentException, "a component's sizes are out of range");
                 const Value dc = vm.listGet(c, 6), ac = vm.listGet(c, 7);
                 sc.dc = dc.isNull() ? nullptr : &huffmanOf(vm, dc);
                 sc.ac = ac.isNull() ? nullptr : &huffmanOf(vm, ac);
@@ -473,6 +482,16 @@ void registerBits(VM& vm) {
             const bool progressive = args[6].truthy();
             const int first = static_cast<int>(vm.toInt(args[7], "first")), last = static_cast<int>(vm.toInt(args[8], "last"));
             const int high = static_cast<int>(vm.toInt(args[9], "high")), low = static_cast<int>(vm.toInt(args[10], "low"));
+            if (at < 0 || static_cast<size_t>(at) > data.size() || mcusX < 0 || mcusX > kScanMost || mcusY < 0 || mcusY > kScanMost || first < 0 || last > 63 ||
+                first > last || high < 0 || high > 13 || low < 0 || low > 13)
+                throw vm.runtimeError(Thrown::IllegalArgumentException, "a scan's numbers are out of range");
+            // Every block the scan reaches is inside its component's coefficients.
+            for (size_t i = 0; i < comps.size(); i++) {
+                const ScanComponent& c = comps[i];
+                const int64_t rows = static_cast<int64_t>(asBytes(vm.listGet(asList(vm.listGet(list, i)), 0))->data.size() / static_cast<size_t>(c.blocksW * 128));
+                const bool fits = comps.size() == 1 ? c.usedH <= rows : (mcusX * c.h <= c.blocksW && mcusY * c.v <= rows);
+                if (!fits) throw vm.runtimeError(Thrown::IllegalArgumentException, "a component's coefficients are fewer than its blocks");
+            }
             for (const ScanComponent& c : comps) {
                 if ((!progressive || (first == 0 && high == 0)) && c.dc == nullptr) return vm.str("a scan uses a DC table not given");
                 if ((!progressive || first > 0) && c.ac == nullptr) return vm.str("a scan uses an AC table not given");
@@ -522,23 +541,42 @@ void registerBits(VM& vm) {
             };
             std::vector<Comp> comps(list->size());
             const int64_t mcusX = vm.toInt(args[1], "mcusX"), mcusY = vm.toInt(args[2], "mcusY");
+            // Checked: a program may call it itself, with values of its own (the sandbox plan,
+            // part 2): lists, Bytes and numbers of the kinds and in the ranges it takes.
+            if (mcusX < 0 || mcusX > kScanMost || mcusY < 0 || mcusY > kScanMost)
+                throw vm.runtimeError(Thrown::IllegalArgumentException, "a scan's numbers are out of range");
             for (size_t i = 0; i < list->size(); i++) {
-                ObjList* c = asList(vm.listGet(list, i));
+                const Value cv = vm.listGet(list, i);
+                if (!cv.isObjType(ObjType::List) || asList(cv)->size() != 8) throw vm.runtimeError(Thrown::IllegalArgumentException, "a scan's component is a list of 8");
+                ObjList* c = asList(cv);
                 Comp& k = comps[i];
                 const Value coefs = vm.listGet(c, 0);
+                if (!coefs.isObjType(ObjType::Bytes)) throw vm.runtimeError(Thrown::IllegalArgumentException, "a component's coefficients are Bytes");
                 k.coefs = asBytes(coefs)->data.data();
                 k.blocksW = vm.toInt(vm.listGet(c, 1), "blocksW");
                 k.h = vm.toInt(vm.listGet(c, 2), "h");
                 k.v = vm.toInt(vm.listGet(c, 3), "v");
+                if (k.h < 1 || k.h > 4 || k.v < 1 || k.v > 4 || k.blocksW < 1 || k.blocksW > kScanMost || mcusX * k.h > k.blocksW)
+                    throw vm.runtimeError(Thrown::IllegalArgumentException, "a component's sizes are out of range");
                 if (asBytes(coefs)->data.size() < static_cast<size_t>(k.blocksW * mcusY * k.v * 128)) throw vm.runtimeError(Thrown::IllegalArgumentException, "a component's coefficients are fewer than its blocks");
+                // A code is at most 16 bits, and fits its length.
                 auto table = [&](int index, std::array<uint32_t, 256>& into) {
-                    ObjList* t = asList(vm.listGet(c, static_cast<size_t>(index)));
-                    for (size_t s = 0; s < 256; s++) into[s] = static_cast<uint32_t>(vm.listGet(t, s).as.i);
+                    const Value tv = vm.listGet(c, static_cast<size_t>(index));
+                    if (!tv.isObjType(ObjType::List) || asList(tv)->size() != 256) throw vm.runtimeError(Thrown::IllegalArgumentException, "a component's code table is a list of 256");
+                    ObjList* t = asList(tv);
+                    for (size_t s = 0; s < 256; s++) {
+                        const int64_t n = vm.toInt(vm.listGet(t, s), "a code");
+                        if (n < 0 || n > 0xFFFF) throw vm.runtimeError(Thrown::IllegalArgumentException, "a code table's item is out of range");
+                        into[s] = static_cast<uint32_t>(n);
+                    }
                 };
                 table(4, k.dcCode);
                 table(5, k.dcLength);
                 table(6, k.acCode);
                 table(7, k.acLength);
+                for (size_t s = 0; s < 256; s++)
+                    if (k.dcLength[s] > 16 || k.acLength[s] > 16 || (k.dcCode[s] >> k.dcLength[s]) != 0 || (k.acCode[s] >> k.acLength[s]) != 0)
+                        throw vm.runtimeError(Thrown::IllegalArgumentException, "a code is longer than 16 bits, or than its length");
             }
             // The bits go 64 at a time through `acc`, out 32 at a time, an FF followed by 00; the
             // output kept 512 bytes ahead of a block, more than a block can take.

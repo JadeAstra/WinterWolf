@@ -292,6 +292,7 @@ void VM::deliverUnasked(bool atEnd) {
     TempVector keep(*this, pending);
     for (Value error : pending) {
         try {
+            HostScope in(*this, unaskedDeliverHost);
             call(unaskedDeliver, 1, &error);
         } catch (WwThrow& thrown) {
             uncaughtReported = true;
@@ -1161,6 +1162,10 @@ Value VM::runModule(int index) {
 
 Value VM::runModuleNested(int index) {
     if (index == 0) return Value::null();
+    // Checked: __runHere takes the number from the program, which may call it itself (the
+    // sandbox plan, part 2).
+    if (index < 0 || static_cast<size_t>(index) >= program_->modules.size() || static_cast<size_t>(index) >= loaded_.size())
+        throw runtimeError(Thrown::IllegalArgumentException, "no module " + std::to_string(index));
     loaded_[static_cast<size_t>(index)] = true;
     const FunctionProto* proto = program_->modules[static_cast<size_t>(index)];
     ObjClosure* closure = alloc<ObjClosure>(proto, proto->upvalues.size());
@@ -2454,6 +2459,10 @@ bool VM::callValue(Value callee, int argc, bool packed) {
             case ObjType::Native: {
                 ObjNative* native = asNative(callee);
                 checkArity(native->name, native->minArgs, native->maxArgs, argc);
+                // What reaches past any sandbox is refused in one (the sandbox plan, part 2): the
+                // one place a native is called, so a program that names it itself is refused too.
+                if (native->refusedInSandbox && currentHost().isSandbox()) [[unlikely]]
+                    throw refusedInSandbox(native);
                 if (pendingEnums_ > 0) rejectPendingNames(sp_ - argc, argc);
                 if (coreId_ != 0) {
                     if (!native->parallelSafe)

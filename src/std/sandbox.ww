@@ -70,6 +70,8 @@ class Sandbox {
         program(running)
         code = running.exitCode
       } catch (e : __ProgramKilled) {
+      } catch (e : SandboxExit) {
+        code = e.code
       } catch (e) {
         try { running.error.write("$e\n") } catch (unwritten : IOException) {}
       } finally {
@@ -101,17 +103,27 @@ class Sandbox {
                        fontsFrom : FilePath? = null, hostName : string = "sandbox", block : Sandbox.() -> T) : T {
       val box = Sandbox(__sandbox.make(paths == PathStyle.windows, diskSize ?: -1, copyFrom?.text, seed, fontsFrom?.text, hostName), paths)
       __Sandboxes.add(box)
-      __sandbox.enter(box.handle)
+      // The key that leaves it, which the code in it cannot name (the sandbox plan, part 2).
+      val key = __sandbox.enter(box.handle)
       try {
         return box.block()
       } finally {
-        __sandbox.leave()
+        __sandbox.leave(key)
         __Sandboxes.remove(box)
       }
     }
 
     // The sandbox the code running now is in; null on the real system.
     val current : Sandbox? get() => __Sandboxes.current()
+
+    // What each native function of ww is in a sandbox (the sandbox plan, part 2), as
+    // [name, class, why]: "harmless", "inside" (what it reaches, the sandbox keeps), "tells" (of
+    // the real machine) or "refused" (where it is called in a sandbox); class null for one ww's
+    // table has no line for, which is refused there too: each native the program's ww has.
+    fun natives() : List<List<string?>> => __sandbox.natives()
+    // Each line of ww's table of what native functions are in a sandbox (src/sandbox_natives.inc),
+    // as [name, class, why], by name: those of parts a built program leaves out as well.
+    fun nativeTable() : List<List<string?>> => __sandbox.table()
   }
 }
 
@@ -512,6 +524,11 @@ class SandboxProcess {
 // bare catch in the program does not keep it going.
 class __ProgramKilled : Error("the program was killed")
 
+// What exit(code) throws in a sandbox (the sandbox plan, part 2), where it ends only the code
+// running there: the Sandbox.run, or the sandbox's program (Programs.add), which ends with `code`.
+// An Error, so that a bare catch does not keep the program going.
+class SandboxExit(val code : int) : Error("the program exited with code $code")
+
 // One stream of a sandbox's program, as __redirect writes it: [the program's end, this program's
 // end where it is a pipe]. Nowhere is a pipe nobody reads or writes; "inherit" is nowhere too.
 fun __programStream(how : string, input : bool) : List<any?> throws IOException {
@@ -562,11 +579,13 @@ external object __sandbox {
   fun make(windowsPaths : bool, diskSize : int, copyFrom : string?, seed : int, fontsFrom : string?, hostName : string? = null) : any
   fun hostName(sandbox : any) : string
   fun advance(sandbox : any, nanoseconds : int)
-  fun enter(sandbox : any)
-  fun leave()
+  fun enter(sandbox : any) : int
+  fun leave(key : int)
   fun id(sandbox : any) : int
   fun fault(sandbox : any, operation : string, path : string) : string?
   fun currentId() : int?
   fun addFault(sandbox : any, operation : string, path : string, after : int, error : string)
   fun changes(sandbox : any) : List<List<string>>
+  fun natives() : List<List<string?>>
+  fun table() : List<List<string?>>
 }

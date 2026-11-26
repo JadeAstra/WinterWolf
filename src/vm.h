@@ -121,6 +121,9 @@ struct Context {
     // entered with Sandbox.run; null for the VM's own. The ones it had before each Sandbox.run.
     std::shared_ptr<Host> host;
     std::vector<std::shared_ptr<Host>> hostsBefore;
+    // The key each was entered with, which leaving it takes (the sandbox plan, part 2); 0 for
+    // what the C++ enters.
+    std::vector<int64_t> hostKeys;
 
     Context(size_t stackSize, int frameLimit, bool grows = false);
     ~Context();
@@ -1204,6 +1207,9 @@ public:
     Value numeric(uint8_t which, const Value* args);
     WwThrow overflowError(Op op, int64_t a, int64_t b);
     void markNotParallel(const std::string& global, std::initializer_list<const char*> except = {});
+    // Every native function the program can name: the built-in ones, and those of the built-in
+    // objects (__io, __file, ...), each once (sandbox.cpp; tests/sandbox_natives.ww).
+    std::vector<const ObjNative*> everyNative() const;
 
     // Runs `function` on every item of `source` (a list, a range, anything a loop takes), the
     // items dealt out to the cores. With `keep`, gives the list of what it returned, in order.
@@ -1244,6 +1250,7 @@ public:
     std::unordered_map<Obj*, Value> unaskedFailures;
     std::vector<Value> freedFailures;  // their jobs collected, to be reported on the event loop
     Value unaskedDeliver = Value::null();
+    std::shared_ptr<Host> unaskedDeliverHost;  // the host it was given under (the sandbox plan, part 2)
     // Where the error of a thread { }'s job was thrown, kept for its report while nothing has
     // asked for it, by the error.
     std::unordered_map<Obj*, std::vector<std::string>> failureTraces;
@@ -1254,14 +1261,41 @@ public:
     Host& currentHost() { return context_ != nullptr && context_->host ? *context_->host : *host; }
     std::shared_ptr<Host> currentHostShared() { return context_ != nullptr && context_->host ? context_->host : host; }
     // Sandbox.run: the code running now reaches `entered` until leaveHost.
-    void enterHost(std::shared_ptr<Host> entered) {
+    // Code left to be called later (a task posted, a timer, a handler, a worker's messages) runs
+    // with the host it was given under, whatever the code that calls it is in (the sandbox plan,
+    // part 2): a sandbox's code that runs after Sandbox.run has ended is still in its sandbox.
+    class HostScope {
+    public:
+        HostScope(VM& vm, std::shared_ptr<Host> host) : context_(vm.context_) {
+            if (context_ == nullptr || host == nullptr) return;
+            before_ = std::move(context_->host);
+            context_->host = std::move(host);
+            set_ = true;
+        }
+        ~HostScope() {
+            if (set_) context_->host = std::move(before_);
+        }
+        HostScope(const HostScope&) = delete;
+        HostScope& operator=(const HostScope&) = delete;
+
+    private:
+        Context* context_;
+        std::shared_ptr<Host> before_;
+        bool set_ = false;
+    };
+    // `key` is what leaving it takes: 0 for the C++'s own, a secret for Sandbox.run's.
+    void enterHost(std::shared_ptr<Host> entered, int64_t key = 0) {
         context_->hostsBefore.push_back(context_->host);
+        context_->hostKeys.push_back(key);
         context_->host = std::move(entered);
     }
-    void leaveHost() {
-        if (context_->hostsBefore.empty()) return;
+    // False, leaving nothing, where `key` is not the one the host entered last was entered with.
+    bool leaveHost(int64_t key = 0) {
+        if (context_->hostsBefore.empty() || context_->hostKeys.back() != key) return false;
         context_->host = std::move(context_->hostsBefore.back());
         context_->hostsBefore.pop_back();
+        context_->hostKeys.pop_back();
+        return true;
     }
     // A new thread's or task's: the host of the code that starts it, if it is not the VM's own.
     void inheritHost(Context& made) {
@@ -1270,6 +1304,7 @@ public:
     // Program.onUncaughtError, as the program set it: what takes the error that ends a thread,
     // or a job's nothing asked for; null while there is none.
     Value uncaughtHandler = Value::null();
+    std::shared_ptr<Host> uncaughtHandlerHost;  // the host it was given under (the sandbox plan, part 2)
     // An error nobody caught was reported, in a thread or a job, with no handler to take it: the
     // program's exit code is then 70, however the rest of it ends.
     bool uncaughtReported = false;
@@ -1424,9 +1459,12 @@ private:
         // One set in a sandbox (M6.6.2): due by its clock, in its nanoseconds, not by `due`.
         std::shared_ptr<Host> sandbox;
         int64_t sandboxDue = 0;
+        // The host it was set under, which its task runs with (the sandbox plan, part 2).
+        std::shared_ptr<Host> host;
     };
     bool runSandboxTimer();
     std::deque<Value> loopTasks_;
+    std::deque<std::shared_ptr<Host>> loopTaskHosts_;  // each task's, as it was posted
     std::vector<Timer> timers_;
     int64_t nextTimerId_ = 1;
     int pendingJobs_ = 0;
@@ -1477,6 +1515,8 @@ private:
     void refreshFromRoot();
     void adoptObjects(VM& core);
     WwThrow otherCores(const Obj* obj) const;
+    // A native refused in a sandbox, as its table line says (sandbox.cpp).
+    WwThrow refusedInSandbox(const ObjNative* native);
     WwThrow notOwned(const Obj* obj) const;
     WwThrow notOwned(const std::string& what) const;
     void guardNative(const Value* args, int argc) const {

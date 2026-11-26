@@ -42,6 +42,9 @@ public:
     virtual std::string faultMessage(const std::string& operation, const std::string& path) = 0;
 
     int64_t id = 0;  // the number the program's Sandbox knows it by
+    // The sandbox it was made in, 0 for none: code in a sandbox enters only those made in it
+    // (the sandbox plan, part 2).
+    int64_t madeIn = 0;
 
     // Its clock (step 3), in nanoseconds since it was made: moved by the program's waits (a
     // sleep, a timer's delay) and by Sandbox.advance, never by real time. Its wall clock starts

@@ -120,6 +120,10 @@ struct ScriptHost {
     std::unique_ptr<std::ostream> outputStream;
     Limits limits;
     int calls = 0;  // the program's calls being served now, one inside another (the script's thread's)
+    // The host the program made it under, which the program's side of each call from its scripts
+    // runs with (its api, its function for their print), wherever the program serves it (the
+    // sandbox plan, part 2).
+    std::shared_ptr<Host> programHost;
 };
 
 // A script started, in a host.
@@ -534,6 +538,7 @@ void serve(VM& vm, Side me, const std::shared_ptr<Request>& request) {
     bool limited = false;
     std::optional<CallLimits> limits;
     if (me == kScript) limits.emplace(vm, *run->host);
+    VM::HostScope under(vm, me == kProgram && run->host != nullptr ? run->host->programHost : nullptr);
     try {
         const Value arguments = request->arguments != nullptr ? read(vm, run, me, *request->arguments) : Value::null();
         TempRoot keepArguments(vm, arguments);
@@ -807,7 +812,9 @@ void makeSafe(VM& vm) {
 // the one before kept and put back (one compile's code may call another's).
 class HereOut final : public std::streambuf {
 public:
-    HereOut(VM& vm, Value function) : vm_(vm), function_(function) {}
+    // The function runs with the host it was given under (the sandbox plan, part 2): what the
+    // whole VM prints goes to it while it is given, from any code.
+    HereOut(VM& vm, Value function) : vm_(vm), function_(function), host_(vm.currentHostShared()) {}
 
 protected:
     int overflow(int c) override {
@@ -830,10 +837,12 @@ private:
         Value line = vm_.str(line_);
         line_.clear();
         TempRoot keep(vm_, line);
+        VM::HostScope in(vm_, host_);
         vm_.call(function_, 1, &line);
     }
     VM& vm_;
     Value function_;  // kept alive by the program's Script, which holds it
+    std::shared_ptr<Host> host_;
     std::string line_;
 };
 
@@ -1155,6 +1164,9 @@ struct CompileArgs {
     std::unordered_set<std::string> modules;
     bool hook = false;
     std::string importRoot;  // a safe one's imports only from under it (and the libraries ww carries)
+    // Compiled in a sandbox (the sandbox plan, part 2): its imports only the libraries ww carries
+    // and the sources it was given, as the compiler reads the real system's files.
+    bool inSandbox = false;
 };
 
 // The host's files and modules' names given to a compile (part 5.4, step 4): a map of names
@@ -1190,8 +1202,8 @@ void compileAlone(const CompileArgs& a, std::shared_ptr<CompiledScript>& made, s
             compiled->name = a.name;
             compiled->gives = !a.gives.empty();
             compiled->safe = a.safe;
-            session.importsLimited = a.safe;
-            if (!a.importRoot.empty()) session.importRoots = {a.importRoot};
+            session.importsLimited = a.safe || a.inSandbox;
+            if (!a.importRoot.empty() && !a.inSandbox) session.importRoots = {a.importRoot};
             session.providedSources = a.sources;
             session.hostModules = a.modules;
             session.statementHook = a.hook;
@@ -1245,9 +1257,10 @@ void compileShared(VM& vm, const std::shared_ptr<ScriptHost>& host, const std::s
             compiled->name = a.name;
             compiled->gives = !a.gives.empty();
             compiled->safe = host->safe;  // a ScriptVM's scripts are as it is
-            session->importsLimited = host->safe;
+            const bool inSandbox = a.inSandbox || (host->programHost != nullptr && host->programHost->isSandbox());
+            session->importsLimited = host->safe || inSandbox;
             session->importRoots.clear();
-            if (!a.importRoot.empty()) session->importRoots.push_back(a.importRoot);
+            if (!a.importRoot.empty() && !inSandbox) session->importRoots.push_back(a.importRoot);
             // The host's hooks, this script's alone: a ScriptVM's compiler keeps going.
             session->providedSources = a.sources;
             session->hostModules = a.modules;
@@ -1361,6 +1374,7 @@ void registerScriptsHere(VM& vm) {
         host->limits = limitsOf(vm, args[2]);
         host->output = keepOutput(vm, args[1], host.get());
         host->sides[kProgram] = &vm;
+        host->programHost = vm.currentHostShared();
         vm.scriptStarted();
         std::thread(sharedMain, host, vm.currentHostShared(), &vm).detach();
         if (!waitUp(vm, host)) {
@@ -1385,6 +1399,7 @@ void registerScriptsHere(VM& vm) {
                       vm.toStr(args[4], "the contract's name"), vm.toStr(args[5], "the contract"), vm.toStr(args[6], "the api's interface"),
                       vm.toStr(args[7], "the interface it gives"), args[8].truthy(), args[10].truthy()};
         a.importRoot = args[9].isNull() ? std::string() : vm.toStr(args[9], "the folder of its imports");
+        a.inSandbox = vm.currentHost().isSandbox();
         hostOptions(vm, args[11], args[12], a.sources, a.modules);
         a.hook = args[13].truthy();
         std::shared_ptr<CompiledScript> made;
@@ -1477,6 +1492,7 @@ void registerScriptsHere(VM& vm) {
             host = std::make_shared<ScriptHost>();
             host->limits = limitsOf(vm, args[3]);
             host->sides[kProgram] = &vm;
+            host->programHost = vm.currentHostShared();
             host->output = keepOutput(vm, args[2], host.get());
             run->host = host;
             if (!args[1].isNull()) run->api = write(vm, run, kProgram, args[1]);
@@ -1638,11 +1654,21 @@ void registerScriptsHere(VM& vm) {
         hostOptions(vm, args[7], args[8], session->providedSources, session->hostModules);
         session->statementHook = args[9].truthy();
         session->snippyCodeMode = args[10].isNull() ? std::string() : vm.toStr(args[10], "the Snippy code's mode");
+        // Compiled in a sandbox (the sandbox plan, part 2): its imports only the libraries ww
+        // carries and the sources it was given, as the compiler reads the real system's files.
+        const bool wasLimited = session->importsLimited;
+        const std::vector<std::string> wasRoots = session->importRoots;
+        if (vm.currentHost().isSandbox()) {
+            session->importsLimited = true;
+            session->importRoots.clear();
+        }
         auto forget = [&] {
             session->providedSources.clear();
             session->hostModules.clear();
             session->statementHook = false;
             session->snippyCodeMode.clear();
+            session->importsLimited = wasLimited;
+            session->importRoots = wasRoots;
         };
         try {
             module = session->compileHere(source, name, directory, declared, contract, api, gives, modules, snippy);

@@ -1,0 +1,64 @@
+// What each native function is in a sandbox (the sandbox plan, part 2): every one ww has is
+// classed in src/sandbox_natives.inc, and this fails on one that is not, so that a native added
+// later cannot reach past a sandbox unseen. What is refused is refused where it is called; what
+// a sandbox's code leaves to be called later runs in it; its program cannot take the real one's
+// streams by their numbers, end the real program, or read its input.
+import Jade
+
+// Every native classed; each line of the table a native's, in the order its look-up needs.
+val natives = Sandbox.natives()
+print(natives.filter { it[1] == null }.map { it[0] })              // expect: []
+val names = natives.map { it[0]!! }.toSet()
+val table = Sandbox.nativeTable()
+// A program built of this (ww build) leaves out the compiler's natives, as it compiles nothing.
+val compiler = ["__callHere", "__compileHere", "__globalHere", "__hereOutput", "__runHere"]
+fun leftOut(name : string) : bool => !("script.vm" in names) and (name.startsWith("script.") or name in compiler)
+print(table.filter { !(it[0]!! in names) and !leftOut(it[0]!!) }.map { it[0] })   // expect: []
+print(table.indices.all { it == 0 or table[it - 1][0]!! < table[it][0]!! })   // expect: true
+print(table.any { it[1] == "refused" } and table.any { it[1] == "inside" } and table.any { it[1] == "tells" } and table.any { it[1] == "harmless" })   // expect: true
+
+// A file of the real system's, open outside the sandbox. A Reader takes a stream by its number:
+// outside, some number reaches it.
+val outside = FilePath.createTempDirectory("ww-natives")
+outside.resolve("real.txt").writeText("real\n")
+val real = outside.resolve("real.txt").reader()
+fun reached() : int => (1..<2000).count { n ->
+  try {
+    Reader(n).readLine()
+    true
+  } catch (e : IOException) {
+    false
+  }
+}
+print(reached() >= 1)                                              // expect: true
+
+Sandbox.run {
+  // The real program's streams are not found by their numbers.
+  print(reached())                                                 // expect: 0
+  print(FilePath(outside.text).exists())                           // expect: false
+
+  // Refused where it is called; a display it has not.
+  try { Jade.Native.describe() } catch (e : UnsupportedOperationException) { print(e.message) }   // expect: a sandbox does not reach a display: it reaches past the sandbox
+  print(Jade.Native.problem(), Jade.Native.isAvailable)                      // expect: a sandbox has no screen yet false
+
+  // A sandbox made in it copies in its files, not the system's, and has its fonts.
+  try { Sandbox.run(copyFrom = outside) { } } catch (e : IllegalArgumentException) { print(e.message!!.endsWith("it is no directory")) }   // expect: true
+  try { Sandbox.run(fontsFrom = outside) { } } catch (e : IllegalArgumentException) { print(e.message!!.endsWith("has the fonts of the one it is made in")) }   // expect: true
+
+  // exit ends what runs in the sandbox; its standard input is empty.
+  try { exit(3) } catch (e : SandboxExit) { print(e.code, e.message) }   // expect: 3 the program exited with code 3
+  print(input())                                                   // expect: null
+  processes.add("quits") { p -> exit(7) }
+  print(Process.run(["quits"]).exitCode)                           // expect: 7
+
+  // A task and a timer it leaves run in it, after Sandbox.run has ended (below).
+  EventLoop.post { print("posted", Sandbox.current != null, FilePath(outside.text).exists()) }
+  EventLoop.after(1.seconds) { print("timer", Sandbox.current != null, FilePath(outside.text).exists()) }
+}
+print("left", Sandbox.current == null, FilePath(outside.text).exists())   // expect: left true true
+real.close()
+// The folder gone, by a timer of the real program's, after the sandbox's task and timer.
+EventLoop.after(100.milliseconds) { print("cleaned", outside.deleteRecursively()) }
+// expect: posted false false
+// expect: timer false false
+// expect: cleaned true

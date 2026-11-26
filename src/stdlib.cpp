@@ -1372,12 +1372,12 @@ void registerGlobals(VM& vm) {
 
     // The character a Unicode name or alias names (Unicode 16.0, ASCII letters in either case), null
     // where none does; the characters a named sequence stands for, null where it is not one.
-    vm.defineNative("charNamed", 1, 1, [](VM&, int, Value* args) -> Value {
-        const int64_t c = unicode::codeNamed(asString(args[0])->utf8(), true);
+    vm.defineNative("charNamed", 1, 1, [](VM& vm, int, Value* args) -> Value {
+        const int64_t c = unicode::codeNamed(vm.toStr(args[0], "name"), true);
         return c < 0 ? Value::null() : Value::character(static_cast<uint32_t>(c));
     });
     vm.defineNative("unicodeNamedSequence", 1, 1, [](VM& vm, int, Value* args) -> Value {
-        const std::vector<uint32_t> codes = unicode::namedSequence(asString(args[0])->utf8());
+        const std::vector<uint32_t> codes = unicode::namedSequence(vm.toStr(args[0], "name"));
         if (codes.empty()) return Value::null();
         std::string text;
         for (uint32_t c : codes) appendUtf8(text, c);
