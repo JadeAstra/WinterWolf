@@ -1,0 +1,255 @@
+// The x86-64 encoder (emitter plan part 2, docs/emitter-plan.html): the instructions native code
+// writes itself, as their bytes, where a step's stencil was copied before. Plain C++, of no
+// compiler's: what it writes is checked, form by form, against the bytes an assembler made once
+// (x64_forms.h, written by tools/emitter/forms.ww; ww --native-check).
+//
+// An encoder writes one step's code, or a region's, as pieces: bytes, then a jump that may go to
+// a label of its own, or to one the region places (a step, a way out). Where such a jump lands is
+// known only as the region is laid out, and so is whether it reaches in 8 bits; the region's
+// assembler (native.cpp) lays the pieces out and gives each jump its size.
+//
+// What is known only as the program runs (a counter's word, a class, a C++ function of ww's)
+// reaches the encoder as a named reference, never as a bare number (the plan's rule): the encoder
+// records it with what it names, and the region's last step decides how it is reached (made as
+// the program runs, its number written into the instruction).
+#pragma once
+
+#include <cstdint>
+#include <cstring>
+#include <string>
+#include <vector>
+
+namespace ww::native::x64 {
+
+enum Reg : uint8_t { rax, rcx, rdx, rbx, rsp, rbp, rsi, rdi, r8, r9, r10, r11, r12, r13, r14, r15, noReg = 0xFF };
+struct Xmm {
+    uint8_t n;
+};
+constexpr Xmm xmm(int n) { return Xmm{static_cast<uint8_t>(n)}; }
+
+// The processor's conditions, in its own order (a condition's opposite is it with bit 0 turned).
+enum Cond : uint8_t { O, NO, B, AE, E, NE, BE, A, S, NS, P, NP, L, GE, LE, G, Always = 0xFF };
+constexpr Cond opposite(Cond c) { return static_cast<Cond>(c ^ 1); }
+
+// A place in memory: base + index * scale + disp; or, with rip set, a constant of the region's
+// (16 bytes, kept after its code, read relative to the instruction).
+struct Mem {
+    Reg base = noReg;
+    Reg index = noReg;
+    uint8_t scale = 1;
+    int32_t disp = 0;
+};
+constexpr Mem at(Reg base, int32_t disp = 0) { return Mem{base, noReg, 1, disp}; }
+constexpr Mem at(Reg base, Reg index, uint8_t scale, int32_t disp = 0) { return Mem{base, index, scale, disp}; }
+
+// What a named reference names: kinds of thing known only as the program runs. `value` is what
+// it is in this run (an address, made as the program runs); `what` the name it is shown by.
+enum class RefKind : uint8_t {
+    Counter,      // a word a step counts in (WW_PROFILE_NATIVE's, a region's counts)
+    RegionRounds  // a region made first's times round (registers-plan.html part B)
+};
+struct Ref {
+    RefKind kind;
+    uint64_t value;
+};
+std::string refName(const Ref& r);
+
+// The encoder against the bytes an assembler made of each form (x64_forms.h): what is wrong, or "".
+std::string checkForms();
+size_t formCount();
+
+// Where a jump goes: a label of the encoder's own, the step after this one, a label the region
+// places (a step's instruction, a way out), or this step's way out.
+struct Target {
+    enum Kind : uint8_t { Local, Next, Region, Exit } kind;
+    int label;
+};
+constexpr Target local(int label) { return Target{Target::Local, label}; }
+constexpr Target next() { return Target{Target::Next, -1}; }
+constexpr Target region(int label) { return Target{Target::Region, label}; }
+constexpr Target exit() { return Target{Target::Exit, -1}; }
+
+// A run of bytes with no jump in it, then (where `cond` is set) a jump; a label of the encoder's
+// own placed at its start, where `label` is not -1.
+struct Piece {
+    std::vector<uint8_t> code;
+    // A constant of 16 bytes the code reads relative to itself: the 32 bits at `at`, the
+    // instruction's bytes after them `after`.
+    struct Constant {
+        uint32_t at;
+        uint8_t after;
+        uint8_t data[16];
+    };
+    std::vector<Constant> constants;
+    // A named reference's 64 bits at `at`.
+    struct Use {
+        uint32_t at;
+        Ref ref;
+    };
+    std::vector<Use> refs;
+    int label = -1;
+    Cond cond = Always;
+    bool jumps = false;
+    Target target{Target::Next, -1};
+};
+
+class Encoder {
+public:
+    Encoder() { pieces_.emplace_back(); }
+
+    // ---- What was written ----
+    const std::vector<Piece>& pieces() const { return pieces_; }
+    // The bytes alone, every jump written in 32 bits to a target 0 bytes on, and labels of the
+    // encoder's own resolved (the test of the forms; a step's code is laid out by the region).
+    std::vector<uint8_t> flat() const;
+    int label() { return nextLabel_++; }
+    void bind(int label);
+    int labels() const { return nextLabel_; }
+
+    // ---- Moves ----
+    void mov(Reg d, Reg s);                    // mov r64, r64
+    void mov32(Reg d, Reg s);                  // mov r32, r32 (the upper half cleared)
+    void movImm(Reg d, int64_t v);             // the shortest of the three below (none clears flags)
+    void movImm32(Reg d, int32_t v);           // mov r64, imm32 (sign-extended)
+    void movImmU32(Reg d, uint32_t v);         // mov r32, imm32 (zero-extended)
+    void movImm64(Reg d, int64_t v);           // movabs r64, imm64
+    void movRef(Reg d, const Ref& r);          // movabs r64, a named reference
+    void load(Reg d, const Mem& m);            // mov r64, [m]
+    void load32(Reg d, const Mem& m);          // mov r32, [m]
+    void loadByte(Reg d, const Mem& m);        // movzx r32, byte [m]
+    void loadSByte(Reg d, const Mem& m);       // movsx r64, byte [m]
+    void loadWord16(Reg d, const Mem& m);      // movzx r32, word [m]
+    void loadSWord16(Reg d, const Mem& m);     // movsx r64, word [m]
+    void loadSDword(Reg d, const Mem& m);      // movsxd r64, dword [m]
+    void store(const Mem& m, Reg s);           // mov [m], r64
+    void store32(const Mem& m, Reg s);         // mov [m], r32
+    void store16(const Mem& m, Reg s);         // mov [m], r16
+    void storeByte(const Mem& m, Reg s);       // mov [m], r8
+    void storeImm32(const Mem& m, int32_t v);  // mov qword [m], imm32
+    // A value (16 bytes, in an XMM register) stored into an object, a list or a map: every such
+    // store a step writes comes here, the place a collector of young objects puts its write
+    // barrier (emitter plan part 2). A frame's slot is no object's: its stores are plain.
+    void storeValueInto(const Mem& m, Xmm value);
+    void storeByteImm(const Mem& m, uint8_t v);  // mov byte [m], imm8
+    void lea(Reg d, const Mem& m);
+    void movzxByte(Reg d, Reg s);              // movzx r32, r8
+    void cmov(Cond c, Reg d, Reg s);
+    void set(Cond c, Reg d);                   // setcc r8
+
+    // ---- Whole numbers ----
+    // ALU operations on two registers, a register and an immediate, a register and memory.
+    enum Alu : uint8_t { Add = 0, Or = 1, Adc = 2, Sbb = 3, And = 4, Sub = 5, Xor = 6, Cmp = 7 };
+    void alu(Alu op, Reg d, Reg s);              // op r64, r64
+    void alu32(Alu op, Reg d, Reg s);            // op r32, r32
+    void aluImm(Alu op, Reg d, int32_t v);       // op r64, imm8 / imm32
+    void aluLoad(Alu op, Reg d, const Mem& m);   // op r64, [m]
+    void aluStore(Alu op, const Mem& m, Reg s);  // op [m], r64
+    void aluMemImm(Alu op, const Mem& m, int32_t v);  // op qword [m], imm8 / imm32
+    void cmpByteImm(const Mem& m, uint8_t v);    // cmp byte [m], imm8
+    void test(Reg a, Reg b);                     // test r64, r64
+    void test32(Reg a, Reg b);                   // test r32, r32
+    void testByte(Reg a, Reg b);                 // test r8, r8
+    void testImm(Reg a, int32_t v);              // test r64, imm32
+    void testByteMemImm(const Mem& m, uint8_t v);  // test byte [m], imm8
+    void imul(Reg d, Reg s);                     // imul r64, r64
+    void imulImm(Reg d, Reg s, int32_t v);       // imul r64, r64, imm8 / imm32
+    void neg(Reg d);
+    void notReg(Reg d);
+    void inc(Reg d);
+    void dec(Reg d);
+    void incMem(const Mem& m);                   // inc qword [m]
+    void cqo();
+    void idiv(Reg s);
+    void div(Reg s);
+    enum Shift : uint8_t { Rol = 0, Ror = 1, Shl = 4, Shr = 5, Sar = 7 };
+    void shiftCl(Shift op, Reg d);               // op r64, cl
+    void shiftImm(Shift op, Reg d, uint8_t n);   // op r64, n (D1 for 1)
+    void bswap(Reg d);
+    void popcnt(Reg d, Reg s);
+    void lzcnt(Reg d, Reg s);
+    void tzcnt(Reg d, Reg s);
+
+    // ---- Floats (SSE2) ----
+    void movsd(Xmm d, Xmm s);                    // the low half moved, the high one kept
+    void movapd(Xmm d, Xmm s);
+    void loadsd(Xmm d, const Mem& m);            // movsd xmm, [m] (the high half cleared)
+    void storesd(const Mem& m, Xmm s);
+    void movlpdLoad(Xmm d, const Mem& m);        // movlpd xmm, [m]: the low half, the high kept
+    void movhpdLoad(Xmm d, const Mem& m);        // movhpd xmm, [m]: the high half, the low kept
+    void movhpdStore(const Mem& m, Xmm s);       // movhpd [m], xmm
+    void loadupd(Xmm d, const Mem& m);           // movdqu xmm, [m]
+    void storeupd(const Mem& m, Xmm s);          // movdqu [m], xmm
+    void loadapd(Xmm d, const Mem& m);           // movdqa xmm, [m]
+    void movqToXmm(Xmm d, Reg s);                // movq xmm, r64
+    void movqFromXmm(Reg d, Xmm s);              // movq r64, xmm
+    enum Sse : uint8_t { Sqrt = 0x51, AddF = 0x58, MulF = 0x59, SubF = 0x5C, MinF = 0x5D, DivF = 0x5E, MaxF = 0x5F };
+    void sd(Sse op, Xmm d, Xmm s);               // op sd xmm, xmm
+    void sdLoad(Sse op, Xmm d, const Mem& m);    // op sd xmm, [m]
+    void pd(Sse op, Xmm d, Xmm s);               // op pd xmm, xmm
+    void ucomisd(Xmm a, Xmm b);
+    void ucomisdLoad(Xmm a, const Mem& m);
+    void cvtsi2sd(Xmm d, Reg s);                 // cvtsi2sd xmm, r64
+    void cvttsd2si(Reg d, Xmm s);                // cvttsd2si r64, xmm
+    void cvtsd2ss(Xmm d, Xmm s);
+    void cvtss2sd(Xmm d, Xmm s);
+    void xorpd(Xmm d, Xmm s);
+    void andpd(Xmm d, Xmm s);
+    void andpdLoad(Xmm d, const Mem& m);
+    void xorpdLoad(Xmm d, const Mem& m);
+    void unpcklpd(Xmm d, Xmm s);                 // d = {d.low, s.low}
+    void unpckhpd(Xmm d, Xmm s);                 // d = {d.high, s.high}
+    void punpcklqdq(Xmm d, Xmm s);
+    void movhlps(Xmm d, Xmm s);                  // d.low = s.high
+    void movlhps(Xmm d, Xmm s);                  // d.high = s.low
+    void shufpd(Xmm d, Xmm s, uint8_t imm);
+    void pxor(Xmm d, Xmm s);
+    void cmpsd(Xmm d, Xmm s, uint8_t pred);      // cmpsd xmm, xmm, pred (0 eq, 1 lt, 2 le, 4 neq, ...)
+    void roundsd(Xmm d, Xmm s, uint8_t mode);    // SSE4.1: only where the processor has it
+
+    // ---- Constants kept after the code (16 bytes, read relative to the instruction) ----
+    // The address operand of a constant: written by the instruction functions given `k`.
+    void loadupdK(Xmm d, const uint8_t (&data)[16]);  // movdqu xmm, [rip + constant]
+    void loadapdK(Xmm d, const uint8_t (&data)[16]);  // movdqa xmm, [rip + constant]
+    void loadsdK(Xmm d, double v);                    // movsd xmm, [rip + constant]
+    void sdK(Sse op, Xmm d, double v);                // op sd xmm, [rip + constant]
+    void ucomisdK(Xmm a, double v);
+    void loadK(Reg d, int64_t v);                     // mov r64, [rip + constant]
+
+    // ---- Jumps and calls ----
+    void jump(const Target& t);                       // jmp, its size decided as the region is laid out
+    void jump(Cond c, const Target& t);               // jcc
+    void ret();
+    void callReg(Reg r);                              // call r64
+    void push(Reg r);
+    void pop(Reg r);
+    void nop(int bytes);                              // the fewest no-ops that fill `bytes`
+    void ud2();
+
+    // Raw bytes (the forms' test, and the steps' rarest instructions).
+    void bytes(std::initializer_list<uint8_t> b) {
+        for (uint8_t x : b) byte(x);
+    }
+
+private:
+    std::vector<Piece> pieces_;
+    int nextLabel_ = 0;
+
+    std::vector<uint8_t>& code() { return pieces_.back().code; }
+    void byte(uint8_t b) { code().push_back(b); }
+    void dword(uint32_t v) {
+        for (int i = 0; i < 4; i++) byte(static_cast<uint8_t>(v >> (8 * i)));
+    }
+    void qword(uint64_t v) {
+        for (int i = 0; i < 8; i++) byte(static_cast<uint8_t>(v >> (8 * i)));
+    }
+    // REX: W, the reg field's register, the memory's index and base (or the rm register); `byteReg`
+    // where an 8-bit register of 4 to 7 is named (spl, bpl, sil, dil need a REX).
+    void rex(bool w, uint8_t reg, uint8_t index, uint8_t base, bool byteReg = false);
+    void rr(uint8_t opPrefix, bool w, std::initializer_list<uint8_t> op, uint8_t reg, uint8_t rm, bool byteRegs = false);
+    void rm(uint8_t opPrefix, bool w, std::initializer_list<uint8_t> op, uint8_t reg, const Mem& m, uint8_t immBytes = 0, bool byteReg = false);
+    void modrmMem(uint8_t reg, const Mem& m);
+    // An instruction whose memory operand is a constant: its rel32 left to fill.
+    void ripConstant(uint8_t opPrefix, bool w, std::initializer_list<uint8_t> op, uint8_t reg, const uint8_t* data, uint8_t immBytes = 0);
+};
+
+}  // namespace ww::native::x64

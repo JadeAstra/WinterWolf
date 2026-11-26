@@ -23,6 +23,7 @@
 
 #include "bytecode.h"
 #include "host.h"
+#include "native/native.h"
 #include "value.h"
 
 namespace ww {
@@ -1446,6 +1447,9 @@ private:
     // pieces (D96): each reads, besides its own and what is shared, what `readable_` holds,
     // the numbers of the pieces that started its section.
     uint8_t coreId_ = 0;
+    // Marked inside as this VM goes into native code (nativeEnter), so that code retired is given
+    // back only once it has come out (emitter plan part 2, native/code.cpp).
+    native::CodeReader codeReader_;
     // Above 0 while this core makes something shared (makeShared): what the pieces of a section
     // it starts make is shared when they end, not its own.
     uint32_t makingShared_ = 0;
@@ -1507,6 +1511,9 @@ public:
     }
 private:
     std::atomic<bool> sampleDue_{false};
+    // The region native code was in as a sample was asked for (it leaves at once for it): the sample
+    // names it (ww --profile, emitter plan part 2).
+    const void* sampledRegion_ = nullptr;
     void takeSample();
 
     // Worker threads for work that blocks (see blocking()).

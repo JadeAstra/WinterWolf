@@ -4,15 +4,20 @@
 #include "native.h"
 
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <stdexcept>
+#include <memory>
+#include <optional>
+#include <thread>
 #include <unordered_map>
 
 #include <algorithm>
 #include <cstddef>
 
 #include "../value.h"  // Value's size, which the assembler uses with native code or without
+#include "x64.h"
 
 #if WW_NATIVE
 #include <atomic>
@@ -257,38 +262,6 @@ void setEnabled(bool on) { regionsOn = on; }
 
 namespace {
 
-// ---- Code memory ----
-
-// Memory for machine code: taken from the system as the program's data is, written while it may
-// not run, and made runnable, and no longer writable, before it runs. A region has pages of its
-// own, so that none is written while another region in it may be running on another core.
-uint8_t* writableCode(size_t bytes) {
-#if WW_NATIVE && defined(_WIN32)
-    return static_cast<uint8_t*>(VirtualAlloc(nullptr, bytes, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
-#elif WW_NATIVE
-    void* at = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    return at == MAP_FAILED ? nullptr : static_cast<uint8_t*>(at);
-#else
-    (void)bytes;
-    return nullptr;
-#endif
-}
-bool makeRunnable(uint8_t* code, size_t bytes) {
-#if WW_NATIVE && defined(_WIN32)
-    DWORD old;
-    if (!VirtualProtect(code, bytes, PAGE_EXECUTE_READ, &old)) return false;
-    FlushInstructionCache(GetCurrentProcess(), code, bytes);
-    return true;
-#elif WW_NATIVE
-    if (mprotect(code, bytes, PROT_READ | PROT_EXEC) != 0) return false;
-    __builtin___clear_cache(reinterpret_cast<char*>(code), reinterpret_cast<char*>(code + bytes));
-    return true;
-#else
-    (void)code, (void)bytes;
-    return false;
-#endif
-}
-
 // ---- Shaping a stencil where it is copied ----
 
 struct Piece {
@@ -347,15 +320,58 @@ Piece shaped(const StencilCode& s, bool nextFollows) {
 
 // ---- Putting a region together ----
 
-Step& Assembler::add(std::string_view stencilName) {
-    const StencilCode* code = stencil(stencilName);
-    if (code == nullptr) throw std::runtime_error("native code: no stencil " + std::string(stencilName));
-    steps_.push_back(Step{});
-    steps_.back().code = code;
+namespace {
+bool emitOn = [] {
+    const char* asked = std::getenv("WW_EMIT");
+    return asked == nullptr || std::string(asked) != "0";
+}();
+bool listing = [] {
+    const char* asked = std::getenv("WW_NATIVE_LIST");
+    return asked != nullptr && *asked != 0 && std::string(asked) != "0";
+}();
+}  // namespace
+
+bool emitting() { return emitOn; }
+
+Step& Assembler::add(std::string_view stencilName, Make make) {
+    Step st;
+    const bool emit = make == Make::Emitted || (make == Make::Usual && emitOn);
+    if (!emit || !emittedStep(stencilName, st)) {
+        if (make == Make::Emitted) throw std::runtime_error("native code: no emitted step " + std::string(stencilName));
+        st = Step{};
+        st.code = stencil(stencilName);
+        if (st.code == nullptr) throw std::runtime_error("native code: no stencil " + std::string(stencilName));
+    }
+    steps_.push_back(st);
+    names_.emplace_back(stencilName);
     return steps_.back();
 }
 
 void Assembler::at(int label) { labels_.emplace_back(label, steps_.size()); }
+
+namespace {
+
+// A run of a region's code with no jump of the encoder's in it, then (where `jumps`) a jump whose
+// size is settled as the region is laid out: a stencil's copy, or a piece of an emitted step.
+struct Chunk {
+    std::vector<uint8_t> code;
+    std::vector<Hole> holes;  // a stencil's gaps
+    std::vector<x64::Piece::Constant> constants;
+    std::vector<x64::Piece::Use> refs;
+    bool jumps = false;
+    x64::Cond cond = x64::Always;
+    size_t target = 0;  // the chunk jumped to
+    bool wide = false;  // its jump 32 bits (it does not reach in 8)
+    size_t start = 0;
+    size_t pad = 0;     // no-ops before it (a loop's head on 32 bytes)
+};
+size_t jumpBytes(const Chunk& c, size_t self) {
+    if (!c.jumps) return 0;
+    if (c.cond == x64::Always && c.target == self + 1) return 0;  // to what follows: no jump at all
+    return !c.wide ? 2 : c.cond == x64::Always ? 5 : 6;
+}
+
+}  // namespace
 
 void* Assembler::finish(const std::vector<Step>& exitSteps, size_t* bytes) {
     std::vector<Step> all = steps_;
@@ -371,44 +387,123 @@ void* Assembler::finish(const std::vector<Step>& exitSteps, size_t* bytes) {
     // and caches its instructions by aligned blocks). The bytes before are no-ops, run once
     // each time the loop is come to from before.
     std::vector<bool> loopHead(all.size() + 1, false);
-    if (const StencilCode* const back = stencil("loopback"))
-        for (const Step& st : all)
-            if (st.code == back && st.jump >= 0) loopHead[labelled(st.jump)] = true;
-    std::vector<Piece> pieces;
-    std::vector<size_t> start(all.size() + 1);
-    std::vector<std::pair<size_t, size_t>> padding;  // where no-ops go, and how many bytes
-    size_t at = 0, words = 0, constants = 0;
+    const StencilCode* const back = stencil("loopback");
     for (size_t i = 0; i < all.size(); i++) {
+        const bool isBack = i < names_.size() ? names_[i] == "loopback" : (back != nullptr && all[i].code == back);
+        if (isBack && all[i].jump >= 0) loopHead[labelled(all[i].jump)] = true;
+    }
+    // Each step as chunks: a stencil's copy, shaped as it goes in; an emitted step's pieces. A
+    // jump's target is a step, or a piece of its own step, settled once every step has its chunks.
+    std::vector<Chunk> chunks;
+    std::vector<size_t> first(all.size() + 1);
+    struct Pending {
+        size_t chunk;
+        size_t step;
+        size_t localBase;
+        std::vector<int> localPiece;  // each local label's piece
+        x64::Target target;
+    };
+    std::vector<Pending> pending;
+    const EmitPlace place{contextSlot};
+    for (size_t i = 0; i < all.size(); i++) {
+        first[i] = chunks.size();
         // The last step of the code and of the way out goes on to nothing after it.
         const bool nextFollows = i + 1 < all.size() && i + 1 != exitAt;
-        pieces.push_back(shaped(*all[i].code, nextFollows));
-        if (loopHead[i] && (at & 31) != 0) {
-            const size_t aligned = (at + 31) & ~size_t{31};
-            padding.emplace_back(at, aligned - at);
-            at = aligned;
+        const Step& st = all[i];
+        if (st.emit == nullptr) {
+            Piece p = shaped(*st.code, nextFollows);
+            Chunk& c = chunks.emplace_back();
+            c.code = std::move(p.code);
+            c.holes = std::move(p.holes);
+            continue;
         }
-        start[i] = at;
-        at += pieces.back().code.size();
-        for (const Hole& h : pieces.back().holes) {
+        x64::Encoder e;
+        const bool through = st.emit(e, st, place);
+        const std::vector<x64::Piece>& pieces = e.pieces();
+        const size_t base = chunks.size();
+        std::vector<int> localPiece(static_cast<size_t>(e.labels()), -1);
+        for (size_t k = 0; k < pieces.size(); k++)
+            if (pieces[k].label >= 0) localPiece[static_cast<size_t>(pieces[k].label)] = static_cast<int>(k);
+        for (size_t k = 0; k < pieces.size(); k++) {
+            const x64::Piece& p = pieces[k];
+            Chunk& c = chunks.emplace_back();
+            c.code = p.code;
+            c.constants = p.constants;
+            c.refs = p.refs;
+            if (p.jumps) {
+                c.jumps = true;
+                c.cond = p.cond;
+                pending.push_back(Pending{chunks.size() - 1, i, base, localPiece, p.target});
+            }
+        }
+        // Going on to the next step where it does not follow.
+        if (through && !nextFollows) {
+            chunks.emplace_back().jumps = true;
+            pending.push_back(Pending{chunks.size() - 1, i, base, {}, x64::next()});
+        }
+    }
+    first[all.size()] = chunks.size();
+    for (const Pending& p : pending) {
+        const Step& st = all[p.step];
+        size_t to = 0;
+        switch (p.target.kind) {
+            case x64::Target::Local: {
+                const int piece = p.localPiece.at(static_cast<size_t>(p.target.label));
+                if (piece < 0) throw std::runtime_error("native code: an emitted step's jump to a label it never placed");
+                to = p.localBase + static_cast<size_t>(piece);
+                break;
+            }
+            case x64::Target::Next: to = first[p.step + 1]; break;
+            case x64::Target::Region: to = first[labelled(st.jump)]; break;
+            case x64::Target::Exit: to = first[st.exit >= 0 ? labelled(st.exit) : exitAt]; break;
+        }
+        chunks[p.chunk].target = to;
+    }
+    // Laid out: every jump of the encoder's 8 bits at first, made 32 where it does not reach, and
+    // laid out again until none grows (a jump only grows, so this ends).
+    std::vector<bool> headChunk(chunks.size() + 1, false);
+    for (size_t i = 0; i < all.size(); i++)
+        if (loopHead[i]) headChunk[first[i]] = true;
+    size_t at = 0;
+    for (;;) {
+        at = 0;
+        for (size_t k = 0; k < chunks.size(); k++) {
+            Chunk& c = chunks[k];
+            c.pad = headChunk[k] && (at & 31) != 0 ? ((at + 31) & ~size_t{31}) - at : 0;
+            at += c.pad;
+            c.start = at;
+            at += c.code.size() + jumpBytes(c, k);
+        }
+        bool grew = false;
+        for (size_t k = 0; k < chunks.size(); k++) {
+            Chunk& c = chunks[k];
+            if (!c.jumps || c.wide || jumpBytes(c, k) == 0) continue;
+            const size_t to = c.target < chunks.size() ? chunks[c.target].start : at;
+            const int64_t d = static_cast<int64_t>(to) - static_cast<int64_t>(c.start + c.code.size() + 2);
+            if (d < -128 || d > 127) c.wide = true, grew = true;
+        }
+        if (!grew) break;
+    }
+    auto stepStart = [&](size_t i) { return first[i] < chunks.size() ? chunks[first[i]].start : at; };
+    size_t words = 0, constants = 0;
+    for (const Chunk& c : chunks) {
+        constants += c.constants.size();
+        for (const Hole& h : c.holes) {
             if (h.kind == HoleData) constants++;
             else if (h.kind >= HoleFloat && h.kind != HoleSlotAt && h.kind != HoleSlot2At && h.kind != HoleContextAt && h.kind != HoleListAt) words++;
         }
     }
-    start[all.size()] = at;
-    // After the code, the stencils' constants, 16 bytes each and on 16 (as SSE reads a mask),
-    // then the gaps' words.
+    // After the code, the constants, 16 bytes each and on 16 (as SSE reads a mask), then the
+    // stencils' gaps' words.
     const size_t codeSize = (at + 15) & ~size_t{15};
     const size_t total = codeSize + constants * 16 + words * 8;
-    uint8_t* mem = writableCode(total);
+    // Into the batch open on this thread (regions made together share pages), or one of its own,
+    // made runnable as it closes (below, or as the open one does, before anything is published).
+    std::optional<CodeBatch> own;
+    CodeBatch* const batch = CodeBatch::open() != nullptr ? CodeBatch::open() : &own.emplace();
+    uint8_t* mem = batch->take(total, name);
     if (mem == nullptr) return nullptr;
     std::memset(mem, 0xCC, total);
-    for (const auto& [from, n] : padding) {
-        // The fewest no-ops: 8-byte ones (nopl 0(%rax,%rax,1)), then 1-byte ones.
-        static const uint8_t long8[8] = {0x0F, 0x1F, 0x84, 0x00, 0x00, 0x00, 0x00, 0x00};
-        size_t k = 0;
-        for (; k + 8 <= n; k += 8) std::memcpy(mem + from + k, long8, 8);
-        for (; k < n; k++) mem[from + k] = 0x90;
-    }
     size_t constant = codeSize;
     size_t word = codeSize + constants * 16;
     auto rel32 = [&](size_t place, uint32_t after, size_t target) {
@@ -416,16 +511,49 @@ void* Assembler::finish(const std::vector<Step>& exitSteps, size_t* bytes) {
         const int32_t v = static_cast<int32_t>(d);
         std::memcpy(mem + place, &v, 4);
     };
-    for (size_t i = 0; i < all.size(); i++) {
+    // Which step each chunk is of, for a stencil's gaps.
+    std::vector<size_t> stepOf(chunks.size());
+    for (size_t i = 0; i < all.size(); i++)
+        for (size_t k = first[i]; k < first[i + 1]; k++) stepOf[k] = i;
+    for (size_t k = 0; k < chunks.size(); k++) {
+        const Chunk& c = chunks[k];
+        if (c.pad > 0) {
+            x64::Encoder fill;
+            fill.nop(static_cast<int>(c.pad));
+            const std::vector<uint8_t> nops = fill.flat();
+            std::memcpy(mem + c.start - c.pad, nops.data(), nops.size());
+        }
+        std::memcpy(mem + c.start, c.code.data(), c.code.size());
+        for (const x64::Piece::Constant& kc : c.constants) {
+            std::memcpy(mem + constant, kc.data, 16);
+            rel32(c.start + kc.at, kc.after, constant);
+            constant += 16;
+        }
+        // A named reference made as the program runs: its number, written into the instruction.
+        for (const x64::Piece::Use& u : c.refs) std::memcpy(mem + c.start + u.at, &u.ref.value, 8);
+        if (jumpBytes(c, k) > 0) {
+            const size_t place = c.start + c.code.size();
+            const size_t to = c.target < chunks.size() ? chunks[c.target].start : at;
+            if (!c.wide) {
+                mem[place] = c.cond == x64::Always ? 0xEB : static_cast<uint8_t>(0x70 | c.cond);
+                mem[place + 1] = static_cast<uint8_t>(static_cast<int8_t>(static_cast<int64_t>(to) - static_cast<int64_t>(place + 2)));
+            } else if (c.cond == x64::Always) {
+                mem[place] = 0xE9;
+                rel32(place + 1, 0, to);
+            } else {
+                mem[place] = 0x0F, mem[place + 1] = static_cast<uint8_t>(0x80 | c.cond);
+                rel32(place + 2, 0, to);
+            }
+        }
+        if (c.holes.empty()) continue;
+        const size_t i = stepOf[k];
         const Step& st = all[i];
-        const Piece& p = pieces[i];
-        std::memcpy(mem + start[i], p.code.data(), p.code.size());
-        for (const Hole& hole : p.holes) {
-            const size_t place = start[i] + hole.offset;
+        for (const Hole& hole : c.holes) {
+            const size_t place = c.start + hole.offset;
             switch (hole.kind) {
-                case HoleNext: rel32(place, hole.after, start[i + 1]); break;
-                case HoleJump: rel32(place, hole.after, start[labelled(st.jump)]); break;
-                case HoleExit: rel32(place, hole.after, st.exit >= 0 ? start[labelled(st.exit)] : start[exitAt]); break;
+                case HoleNext: rel32(place, hole.after, stepStart(i + 1)); break;
+                case HoleJump: rel32(place, hole.after, stepStart(labelled(st.jump))); break;
+                case HoleExit: rel32(place, hole.after, stepStart(st.exit >= 0 ? labelled(st.exit) : exitAt)); break;
                 case HoleSlotAt:
                 case HoleSlot2At: {
                     // The slot's own place, built into the instruction: its offset in the frame.
@@ -471,13 +599,37 @@ void* Assembler::finish(const std::vector<Step>& exitSteps, size_t* bytes) {
             }
         }
     }
-    if (!makeRunnable(mem, total)) return nullptr;
+    // The listing (WW_NATIVE_LIST=1): each step, what it was made as, and the bytes it became.
+    if (listing) {
+        std::string out = "native region " + (name.empty() ? std::string("(unnamed)") : name) + ": " + std::to_string(at) + " bytes of code, " +
+                          std::to_string(total) + " in all\n";
+        char text[64];
+        for (size_t i = 0; i < all.size(); i++) {
+            for (const auto& [l, step] : labels_)
+                if (step == i) out += "  L" + std::to_string(l) + ":\n";
+            const size_t from = stepStart(i), to = stepStart(i + 1);
+            std::snprintf(text, sizeof text, "  %5zu  %-8s ", from, all[i].emit != nullptr ? "emitted" : "stencil");
+            out += text;
+            out += i < names_.size() ? names_[i] : std::string("(way out)");
+            if (all[i].jump >= 0) out += " -> L" + std::to_string(all[i].jump);
+            if (all[i].exit >= 0) out += " out L" + std::to_string(all[i].exit);
+            out += "\n        ";
+            for (size_t b = from; b < to; b++) {
+                std::snprintf(text, sizeof text, "%02x", mem[b]);
+                out += text;
+                out += (b - from) % 32 == 31 && b + 1 < to ? "\n        " : " ";
+            }
+            out += "\n";
+        }
+        std::fputs(out.c_str(), stderr);
+    }
+    if (own) own->close();
     if (bytes != nullptr) *bytes = total;
     code_ = mem;
     starts_.clear();
     for (const auto& [label, step] : labels_) {
         if (starts_.size() <= static_cast<size_t>(label)) starts_.resize(static_cast<size_t>(label) + 1, SIZE_MAX);
-        starts_[static_cast<size_t>(label)] = start[step];
+        starts_[static_cast<size_t>(label)] = stepStart(step);
     }
     return mem;
 }
@@ -624,9 +776,320 @@ int64_t mandelbrotInC(int64_t size, int64_t limit) {
     return inside;
 }
 
+// ---- Emitted steps against their stencils (emitter plan part 2) ----
+
+size_t emittedCompared = 0;  // the cases the last check ran
+
+// A region of one step between loads and stores of every register: the whole number registers from
+// slots kIntIn on, the floats (low halves whole, then high halves) from kFloatIn on; the step, made
+// as asked; then every register stored, from kIntOut and kFloatOut on, and the region gives back 0
+// going on after the step, 1 where it jumped, 2 where it left (its way out), or what it gave.
+constexpr int64_t kStepContextSlot = 96;
+constexpr int64_t kIntIn = 1, kFloatIn = 12, kIntOut = 30, kFloatOut = 41, kStepSlot = 60, kStepSlot2 = 61, kStepSlots = 96;
+
+void* stepRegion(Assembler& a, const std::string& name, Assembler::Make make, int64_t ki, int64_t ret, int64_t slot, size_t* bytes) {
+    using M = Assembler::Make;
+    a.contextSlot = kStepContextSlot;
+    const int jumped = a.label(), left = a.label();
+    for (int k = 0; k < 11; k++) a.add("loadi_" + std::to_string(k), M::Stencil).slot = kIntIn + k;
+    for (int k = 0; k < 8; k++) a.add("loadf_" + std::to_string(16 + k), M::Stencil).slot = kFloatIn + k;
+    for (int k = 8; k < 16; k++) a.add("loadf_" + std::to_string(k), M::Stencil).slot = kFloatIn + k;
+    auto stores = [&](int64_t gave) {
+        for (int k = 0; k < 11; k++) a.add("storei_" + std::to_string(k), M::Stencil).slot = kIntOut + k;
+        for (int k = 0; k < 16; k++) a.add("storef_" + std::to_string(k), M::Stencil).slot = kFloatOut + k;
+        a.add("ret", M::Stencil).ret = gave;
+    };
+    Step& s = a.add(name, make);
+    s.ki = ki;
+    s.slot = slot;
+    s.slot2 = kStepSlot2;
+    s.jump = jumped;
+    s.exit = left;
+    s.ret = ret;
+    stores(0);
+    a.at(jumped);
+    stores(1);
+    a.at(left);
+    stores(2);
+    return a.finish({}, bytes);
+}
+
+// What a run left: what it gave, the frame's slots (kind and payload), its homes and the words a
+// counting step counts in.
+struct StepOutcome {
+    int64_t gave = 0;
+    std::vector<std::pair<uint8_t, uint64_t>> slots;
+    uint64_t homes[kRegionHomes] = {};
+    uint64_t words[2] = {};
+};
+volatile uint8_t stepFlag = 0;
+
+StepOutcome runStep(void* code, const std::vector<Value>& frame, uint64_t* words, bool flag) {
+    std::vector<Value> slots = frame;
+    RegionContext& c = contextAt(slots.data(), kStepContextSlot);
+    c = RegionContext{&stepFlag, 0, nullptr, {}, {}, nullptr, {}, {}, {}, nullptr, unitTable(), nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr};
+    for (int k = 0; k < kRegionHomes; k++) c.homes[k] = 0x1111111111111111ull * static_cast<uint64_t>(k % 15 + 1);
+    stepFlag = flag ? 1 : 0;
+    StepOutcome out;
+    out.gave = runRegion(code, slots.data());
+    stepFlag = 0;
+    for (int64_t s = 0; s < kStepSlots; s++) out.slots.emplace_back(static_cast<uint8_t>(slots[static_cast<size_t>(s)].kind), static_cast<uint64_t>(slots[static_cast<size_t>(s)].as.i));
+    std::memcpy(out.homes, contextAt(slots.data(), kStepContextSlot).homes, sizeof out.homes);
+    std::memcpy(out.words, words, sizeof out.words);
+    return out;
+}
+
+bool sameOutcome(const StepOutcome& x, const StepOutcome& y) {
+    return x.gave == y.gave && x.slots == y.slots && std::memcmp(x.homes, y.homes, sizeof x.homes) == 0 && std::memcmp(x.words, y.words, sizeof x.words) == 0;
+}
+
+// Every emitted family, for every choice of its registers, beside its stencil: the same inputs
+// (whole numbers at their edges, constants that do and do not fit an instruction, each kind of
+// value in the step's slots, the VM's flag clear and set), the same outcome.
+std::string checkEmittedSteps(size_t* compared) {
+    static const int64_t ints[] = {0, 1, -1, 2, 7, 63, 64, 255, 256, INT64_MAX, INT64_MIN, 1234567, -7, 0x7FFFFFFF, 0x80000000ll, -0x80000000ll, 1000};
+    constexpr size_t nInts = std::size(ints);
+    static const int64_t constants[] = {0, 1, -1, 5, 127, 128, -129, 0x7FFFFFFF, -0x80000000ll, 0x80000000ll, 0x100000000ll, INT64_MAX, INT64_MIN, 1000};
+    static const int64_t divisors[] = {3, -5, 1, 7, 0x100000000ll, INT64_MIN, 2};
+    static const int64_t shifts[] = {0, 1, 31, 32, 63};
+    static const char* const withK[] = {"setik", "addwik", "addik", "addikr", "subik", "subikr", "mulik", "mulikr", "divik", "modik", "andik", "orik",
+                                        "xorik", "shlik", "shrik", "ushrik", "waddik", "wsubik", "wmulik", "jnltik", "jnleik", "jngtik", "jngeik", "jneqik",
+                                        "jeqik", "ltik", "leik", "gtik", "geik", "eqik", "homesi", "homeli"};
+    // What the step's slots hold, in turn: each kind a step reads.
+    std::vector<std::pair<Value, Value>> slotKinds = {{Value::integer(5), Value::integer(-9)},  {Value::byte(200), Value::number(2.5)},
+                                                       {Value::number(-0.0), Value::boolean(true)}, {Value::boolean(false), Value()},
+                                                       {Value::boolean(true), Value::byte(3)},   {Value(), Value::integer(INT64_MIN)}};
+    size_t cases = 0;
+    for (const std::string_view familyView : emittedFamilies()) {
+        const std::string family(familyView);
+        const int nRegs = emittedRegisters(family);
+        bool usesK = false;
+        for (const char* k : withK) usesK = usesK || family == k;
+        const bool divides = family == "divi" || family == "modi";
+        const bool counts = family == "count" || family == "loopbackc" || family == "loopbackn";
+        std::vector<int64_t> ks{0};
+        if (family == "divik" || family == "modik") ks.assign(std::begin(divisors), std::end(divisors));
+        else if (family == "shlik" || family == "shrik" || family == "ushrik") ks.assign(std::begin(shifts), std::end(shifts));
+        else if (family == "homesi" || family == "homeli") ks = {0, 5, 31};
+        else if (usesK) ks.assign(std::begin(constants), std::end(constants));
+        int combos = 1;
+        for (int r = 0; r < nRegs; r++) combos *= 11;
+        // Every choice of registers made both ways, the family's regions in one batch (as the
+        // builder's), run once it is closed, and all retired after (their blocks given back).
+        struct Case {
+            std::string name;
+            int combo;
+            int regs[3];
+            int64_t k;
+            void* emitted;
+            void* copied;
+            std::unique_ptr<uint64_t[]> words;  // the counting steps': two each way
+        };
+        std::vector<Case> made;
+        {
+            CodeBatch batch;
+            for (int combo = 0; combo < combos; combo++) {
+                std::string name = family;
+                int regs[3] = {};
+                for (int r = 0, rest = combo; r < nRegs; r++, rest /= 11) {
+                    regs[r] = rest % 11;
+                    name += "_" + std::to_string(regs[r]);
+                }
+                // Each constant with the first choice of registers; a constant to each other choice in turn.
+                const std::vector<int64_t> theseKs = combo == 0 ? ks : std::vector<int64_t>{ks[static_cast<size_t>(combo) % ks.size()]};
+                for (const int64_t k : theseKs) {
+                    // homesi and homeli take their cell from ww_slot (the constant here), the counting
+                    // steps their words' address from ww_ki.
+                    Case c{name, combo, {regs[0], regs[1], regs[2]}, k, nullptr, nullptr, std::make_unique<uint64_t[]>(4)};
+                    const bool homes = family == "homesi" || family == "homeli";
+                    const int64_t kiE = counts ? static_cast<int64_t>(reinterpret_cast<intptr_t>(&c.words[0])) : k;
+                    const int64_t kiC = counts ? static_cast<int64_t>(reinterpret_cast<intptr_t>(&c.words[2])) : k;
+                    Assembler emitted, copied;
+                    c.emitted = stepRegion(emitted, name, Assembler::Make::Emitted, kiE, 7, homes ? k : kStepSlot, nullptr);
+                    c.copied = stepRegion(copied, name, Assembler::Make::Stencil, kiC, 7, homes ? k : kStepSlot, nullptr);
+                    if (c.emitted == nullptr || c.copied == nullptr) return "no code memory";
+                    made.push_back(std::move(c));
+                }
+            }
+        }
+        struct Retired {
+            std::vector<Case>& made;
+            ~Retired() {
+                for (const Case& c : made) retireCode(c.emitted), retireCode(c.copied);
+            }
+        } retired{made};
+        for (const Case& c : made) {
+            const int combo = c.combo;
+            const int* const regs = c.regs;
+            const std::string& name = c.name;
+            const int64_t k = c.k;
+            uint64_t* const wordsE = &c.words[0];
+            uint64_t* const wordsC = &c.words[2];
+            for (int input = 0; input < 6; input++) {
+                std::vector<Value> frame(static_cast<size_t>(kStepContextSlot + kNativeContextSlots));
+                for (int r = 0; r < 11; r++)
+                    frame[static_cast<size_t>(kIntIn + r)] = Value::integer(ints[(static_cast<size_t>(input) * 5 + static_cast<size_t>(r) * 3 + static_cast<size_t>(combo)) % nInts]);
+                // Two registers the same where the input says, so that comparisons see equal ones.
+                if (input == 3 && nRegs >= 2) frame[static_cast<size_t>(kIntIn + regs[1])] = frame[static_cast<size_t>(kIntIn + regs[0])];
+                if (divides) {
+                    Value& d = frame[static_cast<size_t>(kIntIn + regs[1])];
+                    if (d.as.i == 0 || d.as.i == -1) d = Value::integer(7);
+                }
+                for (int f = 0; f < 16; f++) frame[static_cast<size_t>(kFloatIn + f)] = Value::number(static_cast<double>(input * 16 + f) * 0.5 - 3.0);
+                const auto& [s1, s2] = slotKinds[static_cast<size_t>(input) % slotKinds.size()];
+                frame[kStepSlot] = s1;
+                frame[kStepSlot2] = s2;
+                for (const bool flag : {false, true}) {
+                    if (flag && input != 0) continue;
+                    wordsE[0] = wordsC[0] = 999;
+                    wordsE[1] = wordsC[1] = static_cast<uint64_t>(input & 1);
+                    const StepOutcome e = runStep(c.emitted, frame, wordsE, flag);
+                    const StepOutcome s = runStep(c.copied, frame, wordsC, flag);
+                    cases++;
+                    if (!sameOutcome(e, s)) {
+                        std::string why = name + " (K " + std::to_string(k) + ", input " + std::to_string(input) + (flag ? ", the flag set" : "") +
+                                          "): emitted gave " + std::to_string(e.gave) + ", its stencil " + std::to_string(s.gave);
+                        for (size_t n = 0; n < e.slots.size(); n++)
+                            if (e.slots[n] != s.slots[n]) {
+                                why += "; slot " + std::to_string(n) + " " + std::to_string(e.slots[n].first) + ":" + std::to_string(static_cast<int64_t>(e.slots[n].second)) +
+                                       " against " + std::to_string(s.slots[n].first) + ":" + std::to_string(static_cast<int64_t>(s.slots[n].second));
+                                break;
+                            }
+                        return why;
+                    }
+                }
+            }
+        }
+    }
+    if (compared != nullptr) *compared = cases;
+    return "";
+}
+
+// ---- Code memory: kept while a thread may be in it, given back after (emitter plan part 2) ----
+
+// A region that counts to `rounds` and gives back `gives`.
+void* countingRegion(int64_t rounds, int64_t gives) {
+    Assembler a;
+    a.contextSlot = kCheckContextSlot;
+    const int loop = a.label(), done = a.label();
+    a.add("setik_0").ki = 0;
+    a.add("setik_1").ki = rounds;
+    a.at(loop);
+    a.add("jngtii_1_0").jump = done;
+    a.add("inci_0");
+    a.add("loopback").jump = loop;
+    a.at(done);
+    a.add("ret").ret = gives;
+    return a.finish(exitGiving(-1));
+}
+
+// A C++ function a step calls (mkbox's ctx->makeBox) that throws: caught by its guard before the
+// region's code, which leaves as it does where the box could not be made (emitter plan part 2).
+void* throwingBox(void*, const void*) { throw std::runtime_error("a box that could not be made"); }
+
+std::string checkThrowCaught() {
+    static const uint64_t notAClass = 0;
+    const int64_t cls = static_cast<int64_t>(reinterpret_cast<intptr_t>(&notAClass));
+    Assembler a;
+    a.contextSlot = kCheckContextSlot;
+    Step& box = a.add("mkbox");
+    box.slot = 1, box.slot2 = 2, box.ki = cls;
+    a.add("ret").ret = 0;
+    void* const code = a.finish(exitGiving(-1));
+    if (code == nullptr) return "no code memory";
+    std::vector<Value> slots(32 + kNativeContextSlots);
+    slots[1].kind = ValueKind::Obj;
+    slots[1].as.obj = reinterpret_cast<Obj*>(const_cast<uint64_t*>(&notAClass));
+    RegionContext& c = contextAt(slots.data(), kCheckContextSlot);
+    c = RegionContext{&checkFlag, 0, nullptr, {}, {}, nullptr, {}, {}, {}, nullptr, unitTable(), nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr};
+    c.makeBox = &Guarded<&throwingBox, nullptr>::call;
+    const int64_t gave = runRegion(code, slots.data());
+    retireCode(code);
+    return gave == -1 ? "" : "a region whose C++ call threw gave " + std::to_string(gave) + ", not its way out";
+}
+
+std::string checkCodeMemory() {
+    {
+        // One reader inside as its region is retired: kept, and still runs; out, given back.
+        CodeReader reader;
+        void* const code = countingRegion(100, 5);
+        if (code == nullptr) return "no code memory";
+        // What walks the stack knows it (its unwind information registered as it could run).
+        if (!unwindKnown(static_cast<uint8_t*>(code) + 4)) return "a region's unwind information was not registered";
+        const CodeStats before = codeStats();
+        reader.enter();
+        retireCode(code);
+        const CodeStats held = codeStats();
+        std::vector<Value> slots(32 + kNativeContextSlots);
+        if (held.waiting != before.waiting + 1 || held.freed != before.freed) return "code retired with a thread inside was not kept";
+        if (run(code, slots.data()) != 5) return "code kept for a thread inside did not run";
+        reader.leave();
+        reclaimCode();
+        const CodeStats after = codeStats();
+        if (after.waiting != before.waiting || after.freed != before.freed + 1) return "code retired was not given back once its thread came out";
+    }
+    {
+        // A region made again many times while other threads run it: each answer one a region
+        // gave, the old ones given back, never while a thread may be in them.
+        constexpr int kThreads = 4, kRemakes = 300;
+        std::atomic<void*> published{countingRegion(2000, 0)};
+        std::atomic<bool> stop{false};
+        std::atomic<int> wrong{0};
+        std::atomic<uint64_t> runs{0};
+        const CodeStats before = codeStats();
+        std::vector<std::thread> threads;
+        for (int t = 0; t < kThreads; t++)
+            threads.emplace_back([&] {
+                CodeReader reader;
+                std::vector<Value> slots(32 + kNativeContextSlots);
+                while (!stop.load(std::memory_order_relaxed)) {
+                    reader.enter();
+                    void* const code = published.load(std::memory_order_acquire);
+                    const int64_t gave = run(code, slots.data());
+                    reader.leave();
+                    if (gave < 0 || gave > kRemakes) wrong++;
+                    runs++;
+                }
+            });
+        for (int k = 1; k <= kRemakes; k++) {
+            void* made;
+            {
+                // Two regions in one batch, sharing a block, the second never published.
+                CodeBatch batch;
+                made = countingRegion(2000, k);
+                void* const other = countingRegion(10, -7);
+                if (made == nullptr || other == nullptr) {
+                    stop = true;
+                    for (std::thread& t : threads) t.join();
+                    return "no code memory";
+                }
+                batch.close();
+                retireCode(other);
+            }
+            void* const old = published.exchange(made, std::memory_order_acq_rel);
+            retireCode(old);
+        }
+        stop = true;
+        for (std::thread& t : threads) t.join();
+        retireCode(published.load());
+        reclaimCode();
+        const CodeStats after = codeStats();
+        if (wrong.load() != 0) return std::to_string(wrong.load()) + " runs of a region made again gave what no region gave";
+        if (after.freed - before.freed != kRemakes + 1 || after.waiting != before.waiting)
+            return "of " + std::to_string(kRemakes + 1) + " blocks retired, " + std::to_string(after.freed - before.freed) + " given back, " +
+                   std::to_string(after.waiting) + " waiting";
+        if (runs.load() == 0) return "no thread ran a region made again";
+    }
+    return "";
+}
+
 }  // namespace
 
+size_t emittedChecked() { return emittedCompared; }
+
 std::string check() {
+    // The encoder, form by form (emitter plan part 2).
+    if (std::string wrong = x64::checkForms(); !wrong.empty()) return "the x86-64 encoder: " + wrong;
     if (stencilCount() == 0) return "no stencils";
     for (uint32_t i = 1; i < kStencilTotal; i++)
         if (!(std::string_view(stencilAt(i - 1)->name) < std::string_view(stencilAt(i)->name))) return "the stencils are not in name order";
@@ -713,10 +1176,16 @@ std::string check() {
         const int64_t gave = run(code, slots.data());
         if (gave != -1 || slots[3].as.i != INT64_MAX || slots[2].as.i != 0) return "an overflow did not leave as it should";
     }
+    // Every emitted step beside its stencil (emitter plan part 2).
+    if (std::string wrong = checkEmittedSteps(&emittedCompared); !wrong.empty()) return "an emitted step against its stencil: " + wrong;
+    // Code memory kept while a thread may be in it, given back after.
+    if (std::string wrong = checkCodeMemory(); !wrong.empty()) return "code memory: " + wrong;
+    if (std::string wrong = checkThrowCaught(); !wrong.empty()) return wrong;
     return "";
 }
 #else
 std::string check() { return available() ? "" : ""; }
+size_t emittedChecked() { return 0; }
 #endif
 
 }  // namespace ww::native

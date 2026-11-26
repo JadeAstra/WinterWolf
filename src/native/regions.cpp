@@ -8342,6 +8342,8 @@ std::vector<std::pair<uint32_t, void*>> make(Region& r, std::vector<std::string>
     Assembler a;
     // Where the VM keeps the region's context as it runs (none: the region refused as it is finished).
     a.contextSlot = r.f.nativeContextSlot > 0 ? r.f.nativeContextSlot : -1;
+    // Its name (the listing's, and the profilers'): the function, and the instruction it starts at.
+    a.name = r.f.name + "@" + std::to_string(r.ins[0].at);
     std::vector<int> labels(r.ins.size());
     for (int& l : labels) l = a.label();
     // With a profile, each step counted as it runs (a `count` step before it).

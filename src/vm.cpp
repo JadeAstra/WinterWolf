@@ -1888,6 +1888,13 @@ void VM::takeSample() {
             name += ":" + std::to_string(p->runLines.front());
         calls.push_back(profile::Call{std::move(name), p->source, at});
     }
+    // Asked for in native code (the region left at once for it): the region named, as perf's map
+    // names it (its function, and where it starts).
+    if (sampledRegion_ != nullptr && !calls.empty()) {
+        const std::string region = native::regionNameAt(sampledRegion_);
+        if (!region.empty()) calls.front().name += " [native: " + region + "]";
+    }
+    sampledRegion_ = nullptr;
     profile::record(calls, thread_ != nullptr ? thread_->name : std::string());
 }
 
@@ -7379,6 +7386,17 @@ void writeRunWord(VM* by, const VM* asker, FunctionProto& f, uint32_t at, const 
 // The instruction's own function, as its word holds it with no native code.
 TailFn ownOf(const uint8_t* run, uint32_t at) { return TailTable::get()[static_cast<size_t>(opAt(run + at + kThreaded))]; }
 
+// The function's list of regions replaced (`publish`), and the regions of the old one not in the
+// new one (their ways in share `misses`) retired after: their code given back once no VM can be in
+// it (emitter plan part 2, native/code.cpp).
+template <class Publish>
+void retireDropped(const std::vector<FunctionProto::NativeRegion>* old, const std::vector<FunctionProto::NativeRegion>& now, Publish publish) {
+    publish();
+    if (old == nullptr) return;
+    for (const FunctionProto::NativeRegion& r : *old)
+        if (r.first && std::none_of(now.begin(), now.end(), [&](const FunctionProto::NativeRegion& k) { return k.misses == r.misses; }))
+            native::retireCode(r.code);
+}
 // A loop's regions published (under nativeStates): the function's list replaced whole (less
 // those dropped: one made again has the same ways in, found first otherwise), its head its own
 // instruction, each way in the VM's way into its region.
@@ -7388,7 +7406,7 @@ void publishLoop(VM* by, const VM* asker, FunctionProto& f, size_t which, const 
         for (const FunctionProto::NativeRegion& r : *now)
             if (*r.misses < kNativeMissLimit) list->push_back(r);
     list->insert(list->end(), made.begin(), made.end());
-    f.regionsNow.store(list.get(), std::memory_order_release);
+    retireDropped(f.regionsNow.load(std::memory_order_relaxed), *list, [&] { f.regionsNow.store(list.get(), std::memory_order_release); });
     f.regionLists.push_back(std::move(list));
     const uint32_t head = f.nativeHeads[which];
     writeRunWord(by, asker, f, head, ownOf(f.run.data(), head));
@@ -7405,7 +7423,7 @@ void publishFunction(VM* by, const VM* asker, FunctionProto& f, const std::vecto
         for (const FunctionProto::NativeRegion& r : *now)
             if (*r.misses < kNativeMissLimit) list->push_back(r);
     list->insert(list->end(), made.begin(), made.end());
-    f.regionsNow.store(list.get(), std::memory_order_release);
+    retireDropped(f.regionsNow.load(std::memory_order_relaxed), *list, [&] { f.regionsNow.store(list.get(), std::memory_order_release); });
     f.regionLists.push_back(std::move(list));
     const TailFn enter = TailTable::nativeEntry();
     for (const FunctionProto::NativeRegion& r : made) writeRunWord(by, asker, f, r.head, enter);
@@ -7437,19 +7455,21 @@ void publishCounted(VM* by, const VM* asker, FunctionProto& f, RegionCounts* cou
             else if (*r.misses < kNativeMissLimit) list->push_back(r);
         }
     list->insert(list->end(), made.begin(), made.end());
-    f.regionsNow.store(list.get(), std::memory_order_release);
+    retireDropped(f.regionsNow.load(std::memory_order_relaxed), *list, [&] { f.regionsNow.store(list.get(), std::memory_order_release); });
     f.regionLists.push_back(std::move(list));
     for (uint32_t at : old) writeRunWord(by, asker, f, at, ownOf(f.run.data(), at));
     const TailFn enter = TailTable::nativeEntry();
     for (const FunctionProto::NativeRegion& r : made) writeRunWord(by, asker, f, r.head, enter);
     counted->runs[counted->at.size() + 1] = 0;  // (where it runs on, it leaves at its next time round)
 }
-void makeAndPublish(Build& b) {
+// A build's regions made (into the code batch open, the builder's), and published once they can run.
+std::vector<FunctionProto::NativeRegion> makeBuild(Build& b) {
     std::vector<FunctionProto::NativeRegion> made;
-    {
-        std::lock_guard<std::mutex> making(nativeMaking);
-        if (makeNativeRegions != nullptr && native::enabled()) makeNativeRegions(*b.f, *b.seen, b.head, made);
-    }
+    std::lock_guard<std::mutex> making(nativeMaking);
+    if (makeNativeRegions != nullptr && native::enabled()) makeNativeRegions(*b.f, *b.seen, b.head, made);
+    return made;
+}
+void publishBuild(Build& b, const std::vector<FunctionProto::NativeRegion>& made) {
     std::lock_guard<std::mutex> hold(nativeStates);
     if (b.counted != nullptr) publishCounted(nullptr, b.asker, *b.f, b.counted, made);
     else if (b.which == kWholeFunction) publishFunction(nullptr, b.asker, *b.f, made);
@@ -7480,7 +7500,7 @@ public:
         std::unique_lock<std::mutex> hold(lock_);
         finished_.wait(hold, [&] {
             if (stopping_) return true;
-            if (current_ != nullptr && current_->asker == asker) return false;
+            if (std::any_of(current_.begin(), current_.end(), [&](const std::shared_ptr<Build>& b) { return b->asker == asker; })) return false;
             return std::none_of(queue_.begin(), queue_.end(), [&](const std::shared_ptr<Build>& b) { return b->asker == asker; });
         });
     }
@@ -7489,11 +7509,11 @@ public:
     void roots(const VM* asker, Mark mark) {
         std::lock_guard<std::mutex> hold(lock_);
         auto each = [&](const std::shared_ptr<Build>& b) {
-            if (b != nullptr && b->asker == asker)
+            if (b != nullptr && b->asker == asker && b->seen != nullptr)
                 for (const Value& v : b->seen->roots) mark(v);
         };
         for (const auto& b : queue_) each(b);
-        each(current_);
+        for (const auto& b : current_) each(b);
     }
     // The builds `asker` asked for dropped, the one under way finished (a VM ending).
     // A loop's build dropped is asked for again by the next core to start the loop (its head
@@ -7510,7 +7530,7 @@ public:
                 } else {
                     ++it;
                 }
-            finished_.wait(hold, [&] { return current_ == nullptr || current_->asker != asker; });
+            finished_.wait(hold, [&] { return std::none_of(current_.begin(), current_.end(), [&](const std::shared_ptr<Build>& b) { return b->asker == asker; }); });
         }
         std::lock_guard<std::mutex> states(nativeStates);
         const TailFn first = TailTable::nativeFirstEntry();
@@ -7528,10 +7548,10 @@ public:
         std::unordered_set<const FunctionProto*> mine;
         {
             std::unique_lock<std::mutex> hold(lock_);
-            if (!queue_.empty() || current_ != nullptr) {
+            if (!queue_.empty() || !current_.empty()) {
                 for (const auto& p : owned) mine.insert(p.get());
                 std::erase_if(queue_, [&](const std::shared_ptr<Build>& b) { return mine.count(b->f) != 0; });
-                finished_.wait(hold, [&] { return current_ == nullptr || mine.count(current_->f) == 0; });
+                finished_.wait(hold, [&] { return std::none_of(current_.begin(), current_.end(), [&](const std::shared_ptr<Build>& b) { return mine.count(b->f) != 0; }); });
             }
         }
         // And their words waiting to be written (writeRunWord).
@@ -7546,7 +7566,7 @@ public:
         stopping_ = true;
         queue_.clear();
         finished_.notify_all();
-        finished_.wait(hold, [&] { return current_ == nullptr; });
+        finished_.wait(hold, [&] { return current_.empty(); });
     }
     static Builder& builder() {
         static Builder* const one = new Builder;
@@ -7554,25 +7574,38 @@ public:
     }
 
 private:
+    // The builds waiting taken at once (at most kBatch), their regions made in one batch of code
+    // memory (sharing its pages, emitter plan part 2), all made runnable as it closes, then each
+    // published.
+    static constexpr size_t kBatch = 16;
     void work() {
         std::unique_lock<std::mutex> hold(lock_);
         for (;;) {
             more_.wait(hold, [&] { return !queue_.empty(); });
-            current_ = queue_.front();
-            queue_.pop_front();
+            while (!queue_.empty() && current_.size() < kBatch) {
+                current_.push_back(queue_.front());
+                queue_.pop_front();
+            }
             hold.unlock();
-            makeAndPublish(*current_);
+            std::vector<std::vector<FunctionProto::NativeRegion>> made(current_.size());
+            {
+                native::CodeBatch batch;
+                for (size_t k = 0; k < current_.size(); k++) made[k] = makeBuild(*current_[k]);
+            }
+            for (size_t k = 0; k < current_.size(); k++) publishBuild(*current_[k], made[k]);
             hold.lock();
-            current_->done = true;
-            current_->seen.reset();
-            current_ = nullptr;
+            for (const auto& b : current_) {
+                b->done = true;
+                b->seen.reset();
+            }
+            current_.clear();
             finished_.notify_all();
         }
     }
     std::mutex lock_;
     std::condition_variable more_, finished_;
     std::deque<std::shared_ptr<Build>> queue_;
-    std::shared_ptr<Build> current_;
+    std::vector<std::shared_ptr<Build>> current_;  // the builds under way, made in one batch
     bool started_ = false;
     bool stopping_ = false;
 };
@@ -7614,6 +7647,7 @@ void VM::makeRegionsFor(FunctionProto& f, uint32_t head, size_t which, std::uniq
         std::vector<FunctionProto::NativeRegion> made;
         {
             std::lock_guard<std::mutex> making(nativeMaking);
+            native::CodeBatch batch;  // (its regions sharing pages, runnable before they are published)
             makeNativeRegions(f, *b->seen, head, made);
         }
         if (which == kWholeFunction) publishFunction(this, this, f, made);
@@ -7665,6 +7699,7 @@ bool VM::remakeCounted(FunctionProto& f, const FunctionProto::NativeRegion& regi
         std::vector<FunctionProto::NativeRegion> made;
         {
             std::lock_guard<std::mutex> making(nativeMaking);
+            native::CodeBatch batch;
             makeNativeRegions(f, *b->seen, head, made);
         }
         publishCounted(this, this, f, counted, made);
@@ -7906,6 +7941,9 @@ WW_TAIL_FN int VM::nativeReturn(WW_TAIL_PARAMS) {
 WW_TAIL_FN int VM::nativeEnter(WW_TAIL_PARAMS) {
     const uint32_t head = static_cast<uint32_t>(ip - code) - static_cast<uint32_t>(kThreaded + kOpBytes);
     const FunctionProto::NativeRegion* region = nullptr;
+    // Inside native code from before the regions are looked up till the VM goes on: code retired
+    // meanwhile is kept till this VM is out (native/code.cpp).
+    codeReader_.enter();
     const std::vector<FunctionProto::NativeRegion>* regions = frame->closure->proto->regionsNow.load(std::memory_order_acquire);
     if (regions != nullptr)
         for (const FunctionProto::NativeRegion& r : *regions)
@@ -7936,10 +7974,10 @@ WW_TAIL_FN int VM::nativeEnter(WW_TAIL_PARAMS) {
         context.upvalues = frame->closure->upvalues.data();
         context.units = native::unitTable();
         context.vm = this;
-        context.makeBox = &VM::boxForRegion;
-        context.makeRoom = &VM::roomForRegion;
-        context.findKey = &VM::findForRegion;
-        context.setKey = &VM::setForRegion;
+        context.makeBox = &native::Guarded<&VM::boxForRegion, nullptr>::call;
+        context.makeRoom = &native::Guarded<&VM::roomForRegion, false>::call;
+        context.findKey = &native::Guarded<&VM::findForRegion, -1>::call;
+        context.setKey = &native::Guarded<&VM::setForRegion, -1>::call;
         context.places = nullptr;
         context.keys = reinterpret_cast<const uint64_t*>(&tableKeysChanged);
         if ((frame->closure->proto->typeArgs & kHasPlaces) != 0 && context_->places != nullptr && (framePlacesEnd(frame - frames_) & ~PlaceArena::kNone) != 0)
@@ -7952,6 +7990,7 @@ WW_TAIL_FN int VM::nativeEnter(WW_TAIL_PARAMS) {
             std::memset(context.heldAt, 0, sizeof context.heldAt);
         }
         const int64_t out = native::runRegion(region->code, base);
+        if (sampleDue_.load(std::memory_order_relaxed)) sampledRegion_ = region->code;  // (ww --profile names the region)
         // WW_TRACE_EXITS=n: the first n ways in and out (at least 30).
         static const int traceExits = std::getenv("WW_TRACE_EXITS") == nullptr ? 0 : std::max(std::atoi(std::getenv("WW_TRACE_EXITS")), 30);
         static int traced = 0;
@@ -8014,6 +8053,7 @@ WW_TAIL_FN int VM::nativeEnter(WW_TAIL_PARAMS) {
         region = other;
         at = next;
     }
+    codeReader_.leave();
     if (region == nullptr) ip = code + head;
     // The VM does the instruction the region left at: its own function, never this one again,
     // where the instruction is another way into the region.

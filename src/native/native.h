@@ -5,6 +5,7 @@
 // is the VM's (registers.cpp and vm.cpp, from step 3 on).
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 #include <cstring>
 #include <string>
@@ -48,10 +49,24 @@ bool available();
 size_t stencilCount();
 const StencilCode* stencil(std::string_view name);  // null where there is none of that name (the table is in name order)
 
-// A region being put together: steps, each a stencil with what fills its gaps, and labels
-// jumps go to. Finished, it is machine code in code memory, run as `RegionFn`.
+// A region being put together: steps, each a stencil with what fills its gaps, or written by the
+// encoder (emitter plan part 2: the steps of steps_x64.cpp), and labels jumps go to. Finished, it
+// is machine code in code memory, run as `RegionFn`.
+namespace x64 {
+class Encoder;
+}
+struct Step;
+// What an emitted step is given besides itself: where the region keeps its context.
+struct EmitPlace {
+    int64_t contextSlot;
+};
+// An emitted step's instructions written; whether what follows them is ever reached (not after a
+// jump of its own, or a return).
+using StepEmitter = bool (*)(x64::Encoder&, const Step&, const EmitPlace&);
 struct Step {
     const StencilCode* code = nullptr;
+    StepEmitter emit = nullptr;  // where set, the step is written by it, not copied from `code`
+    uint8_t regs[3] = {};        // an emitted step's whole number registers, as its name gave them
     double kf = 0;
     int64_t ki = 0;
     int64_t slot = 0;
@@ -60,11 +75,23 @@ struct Step {
     int jump = -1;  // a label
     int exit = -1;  // the label of this step's own way out, or -1 for the region's
 };
+// The step named made an emitted one where steps_x64.cpp writes it (its emitter and registers set
+// in `st`); false where it is still its stencil.
+bool emittedStep(std::string_view name, Step& st);
+// The families of steps that are emitted, and how many registers each one's name gives (-1: none
+// of that name).
+std::vector<std::string_view> emittedFamilies();
+int emittedRegisters(std::string_view family);
+// Whether steps are emitted where they can be (WW_EMIT=0 says not: every step its stencil).
+bool emitting();
 
 class Assembler {
 public:
-    // The step of the stencil named; an InternalError (std::runtime_error) where there is none.
-    Step& add(std::string_view stencilName);
+    // How a step is made: emitted where it can be (as `emitting()` says), always its stencil, or
+    // always emitted (the check of one against the other).
+    enum class Make : uint8_t { Usual, Stencil, Emitted };
+    // The step named; an InternalError (std::runtime_error) where there is no such step.
+    Step& add(std::string_view stencilName, Make make = Make::Usual);
     int label() { return nextLabel_++; }
     void at(int label);
     // The region's machine code, the way out being steps given by `exitSteps` (written after the
@@ -75,9 +102,14 @@ public:
     // The frame's slot the region's context is kept in as it runs (FunctionProto::
     // nativeContextSlot), which every ww_ctxat gap is filled with the offset of.
     int64_t contextSlot = -1;
+    // What the region is (its function and loop), for the listing (WW_NATIVE_LIST) and profilers.
+    std::string name;
+    // The steps' names, as added (the listing's).
+    const std::vector<std::string>& names() const { return names_; }
 
 private:
     std::vector<Step> steps_;
+    std::vector<std::string> names_;
     std::vector<std::pair<int, size_t>> labels_;
     int nextLabel_ = 0;
     uint8_t* code_ = nullptr;
@@ -123,7 +155,7 @@ struct RegionContext {
     // region (2026-11-15, stencils.cpp's mkbox): the box, its bytes zero; null where a collection
     // is due, where the region leaves the making to the VM.
     void* vm;
-    void* (*makeBox)(void* vm, const void* cls);
+    void* (*makeBox)(void* vm, const void* cls) noexcept;
     // The running frame's first place (VM::placeOf(frame, 0)), where a value of a value type is
     // made for a variable (stencils.cpp's mkplace; place k is k strides down); null where the
     // frame has none.
@@ -134,14 +166,31 @@ struct RegionContext {
     // The VM's way of making room in a packed list a region adds to (2026-11-16, stencils.cpp's
     // push steps): false where a collection is due or the list is not packed, where the region
     // leaves the add to the VM.
-    bool (*makeRoom)(void* vm, const void* list);
+    bool (*makeRoom)(void* vm, const void* list) noexcept;
     // The VM's way of looking a key up in a map or a set for a region (2026-11-16, sets-maps-plan
     // part 1, stencils.cpp's mapget and has steps): 1 found (a map's value copied to `out`), 0 not,
     // -1 where the VM looks it up instead.
-    int (*findKey)(const void* table, const void* key, void* out);
+    int (*findKey)(const void* table, const void* key, void* out) noexcept;
     // And of setting a map's key or adding to a set (part 2, mapset and setadd): 1 done (a set:
     // added), 0 a set that had it, -1 where the VM does it instead.
-    int (*setKey)(void* vm, const void* table, const void* key, const void* value);
+    int (*setKey)(void* vm, const void* table, const void* key, const void* value) noexcept;
+};
+// Every C++ function a region calls (the context's above): whatever it throws caught here, before
+// the region's code, and answered `failed` (the region leaves, and the VM does the work again,
+// throwing where it throws). No C++ exception goes through native code (emitter plan part 2: no
+// unwind information makes that safe), and the context's pointers, noexcept, take no function
+// that is not guarded so. Guarded<&f, failed>::call.
+template <auto F, auto failed>
+struct Guarded;
+template <typename R, typename... A, R (*F)(A...), auto failed>
+struct Guarded<F, failed> {
+    static R call(A... a) noexcept {
+        try {
+            return F(a...);
+        } catch (...) {
+            return static_cast<R>(failed);
+        }
+    }
 };
 // The 256 numbers a region's `units` points at, made once.
 const double* unitTable();
@@ -167,6 +216,62 @@ inline int64_t runRegion(void* code, void* slots) {
     return reinterpret_cast<RegionFn>(code)(slots, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, z, z, z, z, z, z, z, z);
 }
 
+// ---- Code memory (emitter plan part 2: kept, freed and shown; code.cpp) ----
+
+// A thread that runs native code (each VM): marked inside as it goes in, before it looks a region
+// up, and outside as it comes out. Plain stores: the thread retiring code makes every processor's
+// stores seen before it reads the marks (code.cpp).
+struct CodeReader {
+    std::atomic<uint32_t> inside{0};
+    std::atomic<uint64_t> entries{0};
+    CodeReader();
+    ~CodeReader();
+    CodeReader(const CodeReader&) = delete;
+    CodeReader& operator=(const CodeReader&) = delete;
+    void enter() {
+        entries.store(entries.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
+        inside.store(1, std::memory_order_relaxed);
+        std::atomic_signal_fence(std::memory_order_seq_cst);
+    }
+    void leave() {
+        std::atomic_signal_fence(std::memory_order_seq_cst);
+        inside.store(0, std::memory_order_release);
+    }
+};
+// Regions finished while a batch is open on this thread share pages (the builder's builds taken
+// at once): written into its blocks, and made runnable as it closes, before any is published. A
+// region finished with no batch open has one of its own.
+class CodeBatch {
+public:
+    CodeBatch();
+    ~CodeBatch();
+    void close();
+    // Room for a region of `bytes`, writable till the batch closes (null where none could be had).
+    uint8_t* take(size_t bytes, const std::string& name = {});
+    static CodeBatch* open();  // this thread's, or null
+
+private:
+    uint8_t* take(size_t bytes, const std::string& name, void* block, size_t start);
+    CodeBatch* outer_;
+    std::vector<void*> blocks_;
+};
+// A region's code (its first way in), taken out of every list: its pages given back once every
+// region sharing them is retired and no thread can be in any.
+void retireCode(const void* region);
+// Blocks retired and waiting given back where no thread can be in them now.
+void reclaimCode();
+struct CodeStats {
+    size_t blocks;   // holding regions, or waiting
+    size_t waiting;  // retired, a thread maybe in them yet
+    size_t freed;    // given back
+    size_t bytes;    // the pages blocks hold
+};
+CodeStats codeStats();
+// Whether what walks the stack knows the code at `pc` (its unwind information registered).
+bool unwindKnown(const void* pc);
+// The name of the region whose code is at `code` (its function and where it starts), or "" (ww --profile).
+std::string regionNameAt(const void* code);
+
 // Whether regions are made (ww --interpret, or WW_NATIVE=0, says not).
 bool enabled();
 void setEnabled(bool on);
@@ -174,5 +279,7 @@ void setEnabled(bool on);
 // The build's check (ww --native-check): every stencil shaped as the copier shapes it, and
 // regions put together and run, their answers beside C++'s; what is wrong, or "".
 std::string check();
+// How many cases the last check ran of emitted steps beside their stencils.
+size_t emittedChecked();
 
 }  // namespace ww::native

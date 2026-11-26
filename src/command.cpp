@@ -25,6 +25,7 @@
 #include "vm.h"
 #include "profile.h"
 #include "native/native.h"
+#include "native/x64.h"
 
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
@@ -1626,7 +1627,8 @@ int dispatch(const std::vector<std::string>& given) {
             std::cerr << "ww: native code: " << wrong << "\n";
             return 1;
         }
-        std::cout << "ww: native code: " << ww::native::stencilCount() << " stencils, checked\n";
+        std::cout << "ww: native code: " << ww::native::stencilCount() << " stencils, " << ww::native::x64::formCount()
+                  << " instruction forms, " << ww::native::emittedChecked() << " runs of emitted steps beside their stencils, checked\n";
         return 0;
     }
 
