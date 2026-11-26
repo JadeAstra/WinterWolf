@@ -257,10 +257,7 @@ internal val __pySourceLines : open Map<string, List<string>> = {:}
 internal fun __pySourceLine(file : string, line : int) : string? {
   var lines = __pySourceLines[file]
   if (lines == null) {
-    var path : string? = null
-    for m in pyModules.valueList() {
-      if (m is PyModule and __pyFileName((m as PyModule).file) == file) { path = (m as PyModule).file }
-    }
+    val path = pyKnownFiles[file]
     lines = []
     try {
       if (path != null) { lines = FilePath(path!!).readText().split("\n") }
@@ -269,6 +266,17 @@ internal fun __pySourceLine(file : string, line : int) : string? {
   }
   val all = lines!!
   return line >= 1 and line <= all.size ? all[line - 1].trim() : null
+}
+
+// The source of code compiled as the program runs, by the name it was compiled under, where
+// something keeps it for tracebacks to show (doctest its examples', as CPython's linecache).
+val pyCompiledSources : open Map<string, string> = {:}
+
+internal fun __pyCompiledLine(file : string, line : int) : string? {
+  val text = pyCompiledSources[file]
+  if (text == null) { return null }
+  val lines = text!!.split("\n")
+  return line >= 1 and line <= lines.size ? lines[line - 1].trim() : null
 }
 
 // The name of a Snippy function a WinterWolf one was made from: f12_name for name.
@@ -304,14 +312,14 @@ fun pyTracebackLines(frames : List<string>) : List<string> {
     if (compiled) { file = file[..<(file.size - 4)] }
     val line = where[(colon + 1)..].toIntOrNull() ?: 0
     if (f[3..<open] == "<script>" or f[3..<open].startsWith("__py_")) { continue }   // a script's own call by name (part 5.4)
-    var path = file
-    for m in pyModules.valueList() {
-      if (m is PyModule and __pyFileName((m as PyModule).file) == file) { path = (m as PyModule).file }
-    }
+    val path = pyKnownFiles[file] ?: file
     val wwName = f[3..<open]
+    // The function a compiled unit is run through ({ exG, exL -> f0__module_(exG, exL) }) is not
+    // a frame of the code's own: its top level is.
+    if (compiled and wwName == "<lambda>" and i > 0 and frames[i - 1].startsWith("at f0__module_ (" + where[..<colon] + ":")) { continue }
     val shown = wwName == "<lambda>" ? pyLambdaName(file, line) : pyFrameName(wwName)
     out.add("  File \"$path\", line $line, in $shown")
-    val text = compiled ? null : __pySourceLine(file, line)
+    val text = compiled ? __pyCompiledLine(file, line) : __pySourceLine(file, line)
     if (text != null and text!!.isNotEmpty()) { out.add("    " + text!!) }
   }
   return out
@@ -344,24 +352,34 @@ fun pyExcFrames(e : PyExc) : List<string> {
   return all[..<keep]
 }
 
-// The traceback of `e` as Python writes it, what caused it first.
-fun pyFormatException(e : PyExc, seen : open List<PyExc>) : List<string> {
+// The frames of `frames` (innermost first) from code compiled as `file` in: what doctest shows
+// of an example's traceback; none where it never ran there.
+internal fun __pyFramesWithin(frames : List<string>, file : string) : List<string> {
+  val marked = "(" + file + "\u{1}.py:"
+  var last = -1
+  for (i, f) in frames.withIndex() { if (f.contains(marked)) { last = i } }
+  return last < 0 ? [] : frames[..last]
+}
+
+// The traceback of `e` as Python writes it, what caused it first; with `within`, its frames from
+// the code compiled under that name in.
+fun pyFormatException(e : PyExc, seen : open List<PyExc>, within : string? = null) : List<string> {
   val out : open List<string> = []
   seen.add(e)
   val cause = e.cause
   val context = e.context
   if (cause is PyExc and !seen.any { it === cause }) {
-    out.addAll(pyFormatException(cause as PyExc, seen))
+    out.addAll(pyFormatException(cause as PyExc, seen, within))
     out.add("")
     out.add("The above exception was the direct cause of the following exception:")
     out.add("")
   } else if (context is PyExc and !e.suppressContext and !seen.any { it === context }) {
-    out.addAll(pyFormatException(context as PyExc, seen))
+    out.addAll(pyFormatException(context as PyExc, seen, within))
     out.add("")
     out.add("During handling of the above exception, another exception occurred:")
     out.add("")
   }
-  val frames = pyTracebackLines(pyExcFrames(e))
+  val frames = pyTracebackLines(within == null ? pyExcFrames(e) : __pyFramesWithin(pyExcFrames(e), within!!))
   if (frames.isNotEmpty()) {
     out.add("Traceback (most recent call last):")
     out.addAll(frames)

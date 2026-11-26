@@ -1,0 +1,1197 @@
+import Snippy.Text.*
+// doctest (the Snippy plan, part 5.5), in WinterWolf, after CPython 3.14's doctest.py: the
+// examples in docstrings found, parsed, run with exec in a copy of their module's names, what
+// they print caught through sys.stdout, compared with what the docstring wants as CPython's
+// OutputChecker compares, and reported in CPython's words. Its classes are Python classes
+// (pyLibClass), so that a program may subclass them: the runner reports through its own
+// report_* methods, compares through its checker's check_output, and parses through its
+// parser's methods, as CPython's do.
+// Not here: the unittest classes (DocTestSuite, DocFileSuite: there is no unittest module), the
+// debugger (pdb), and the diffs REPORT_UDIFF, REPORT_CDIFF and REPORT_NDIFF ask for (there is
+// no difflib): a failure is listed as Expected and Got under them.
+
+// ---- Option flags ----
+
+internal val __dtDontAcceptTrueFor1 = 1
+internal val __dtDontAcceptBlankline = 2
+internal val __dtNormalizeWhitespace = 4
+internal val __dtEllipsis = 8
+internal val __dtSkip = 16
+internal val __dtIgnoreExceptionDetail = 32
+internal val __dtReportUdiff = 64
+internal val __dtReportCdiff = 128
+internal val __dtReportNdiff = 256
+internal val __dtReportOnlyFirstFailure = 512
+internal val __dtFailFast = 1024
+
+internal val __dtFlagNames = ["DONT_ACCEPT_TRUE_FOR_1", "DONT_ACCEPT_BLANKLINE", "NORMALIZE_WHITESPACE", "ELLIPSIS", "SKIP",
+  "IGNORE_EXCEPTION_DETAIL", "REPORT_UDIFF", "REPORT_CDIFF", "REPORT_NDIFF", "REPORT_ONLY_FIRST_FAILURE", "FAIL_FAST"]
+
+// OPTIONFLAGS_BY_NAME: the flags above, and any register_optionflag adds.
+internal lazy val __dtFlagsByName : PyDict = __dtMakeFlags()
+internal fun __dtMakeFlags() : PyDict {
+  val d = PyDict()
+  for (i, n) in __dtFlagNames.withIndex() { d.set(n, 1 << i) }
+  return d
+}
+
+internal val __dtBlanklineMarker = "<BLANKLINE>"
+internal val __dtEllipsisMarker = "..."
+internal val __dtDivider = "**********************************************************************"
+
+// The module, once made: testmod and testfile keep their runner as its `master`.
+internal var __dtModuleMade : PyModule? = null
+
+// ---- Patterns (CPython's, without the comments VERBOSE allowed them) ----
+
+internal lazy val __dtExampleRe : PyRePattern = __pyReCompile(
+  "(?P<source>(?:^(?P<indent>[ ]*)>>>.*)(?:\\n[ ]*\\.\\.\\..*)*)\\n?(?P<want>(?:(?![ ]*\$)(?![ ]*>>>).+\$\\n?)*)", 8)
+internal lazy val __dtExceptionRe : PyRePattern = __pyReCompile(
+  "^(?P<hdr>Traceback \\((?:most recent call last|innermost last)\\):)\\s*\$(?P<stack>.*?)^(?P<msg>\\w+.*)", 24)
+internal lazy val __dtBlankOrCommentRe : PyRePattern = __pyReCompile("^[ ]*(#.*)?\$", 0)
+internal lazy val __dtOptionRe : PyRePattern = __pyReCompile("#\\s*doctest:\\s*([^\\n'\"]*)\$", 8)
+internal lazy val __dtIndentRe : PyRePattern = __pyReCompile("^([ ]*)(?=\\S)", 8)
+internal lazy val __dtWantSpacesRe : PyRePattern = __pyReCompile(" *\$", 0)
+internal lazy val __dtBlanklineRe : PyRePattern = __pyReCompile("(?m)^<BLANKLINE>\\s*?\$", 0)
+internal lazy val __dtSpaceLineRe : PyRePattern = __pyReCompile("(?m)^[^\\S\\n]+\$", 0)
+internal lazy val __dtGotBlankRe : PyRePattern = __pyReCompile("(?m)^[ ]*(?=\\n)", 0)
+internal lazy val __dtDocLineRe : PyRePattern = __pyReCompile("(^|.*:)\\s*\\w*(\"|')", 0)
+
+internal fun __dtMatch(p : any?, s : string) : any? => pyCallMethodV(p, "match", [s], null)
+internal fun __dtGroup(m : any?, g : any?) : any? => pyCallMethodV(m, "group", [g], null)
+internal fun __dtSub(p : any?, repl : string, s : string) : string => pyCallMethodV(p, "sub", [repl, s], null) as string
+
+// ---- Small helpers ----
+
+internal fun __dtA(o : any?, name : string) : any? => pyGetAttr(o, name)
+internal fun __dtSet(o : any?, name : string, v : any?) { pySetAttr(o, name, v) }
+internal fun __dtCall(o : any?, name : string, args : List<any?>) : any? => pyCallV(pyGetAttr(o, name), args, null)
+
+// A call's arguments by `names`: by position, then by keyword, else the default (from
+// `required` on; the first `required` must be given).
+internal fun __dtArgs(a : PyArgs, fname : string, names : List<string>, required : int, defaults : List<any?>) : List<any?> {
+  for k in a.kw.keys {
+    if (!(k in names)) { throw pyTypeError("$fname() got an unexpected keyword argument '$k'") }
+  }
+  if (a.pos.size > names.size) {
+    throw pyTypeError(required == names.size ? "$fname() takes ${names.size} positional argument${names.size == 1 ? "" : "s"} but ${a.pos.size} were given"
+                                             : "$fname() takes from $required to ${names.size} positional arguments but ${a.pos.size} were given")
+  }
+  val out : open List<any?> = []
+  val missing : open List<string> = []
+  for (i, n) in names.withIndex() {
+    if (i < a.pos.size) {
+      if (a.has(n)) { throw pyTypeError("$fname() got multiple values for argument '$n'") }
+      out.add(a.pos[i])
+    } else if (a.has(n)) {
+      out.add(a.get(n, null))
+    } else if (i < required) {
+      missing.add("'$n'")
+      out.add(null)
+    } else {
+      out.add(defaults[i - required])
+    }
+  }
+  if (missing.isNotEmpty()) {
+    val listed = missing.size == 1 ? missing[0] : missing.size == 2 ? "${missing[0]} and ${missing[1]}"
+                 : missing[..<(missing.size - 1)].join(", ") + ", and " + missing[missing.size - 1]
+    throw pyTypeError("$fname() missing ${missing.size} required positional argument${missing.size == 1 ? "" : "s"}: $listed")
+  }
+  return out
+}
+
+internal fun __dtInt(x : any?) : int => x == null ? 0 : x is bool ? ((x as bool) ? 1 : 0) : pyIndex(x)
+
+internal fun __dtCount(s : string, c : char, from : int, to : int) : int {
+  var n = 0
+  for i in from..<to { if (s[i] == c) { n += 1 } }
+  return n
+}
+
+// _indent: `indent` spaces before each line that is not empty.
+internal fun __dtIndent(s : string, indent : int = 4) : string {
+  val pad = " ".repeat(indent)
+  return s.split("\n").map { it.isEmpty() ? it : pad + it }.join("\n")
+}
+
+// What print() writes, to sys.stdout as it is now.
+internal fun __dtPrint(text : string) { pyPrint([text]) }
+
+internal fun __dtSys() : any? => pyImport("sys", 0, pyNoModule)
+
+// _n_items: "1 item", "3 items".
+internal fun __dtItems(n : int) : string => "$n item${n == 1 ? "" : "s"}"
+
+internal fun __dtPad3(n : int) : string => n.toString().padStart(3, ' ')
+
+// ---- _ellipsis_match, _strip_exception_details, _toAscii ----
+
+internal fun __dtEllipsisMatch(want : string, got : string) : bool {
+  if (!want.contains(__dtEllipsisMarker)) { return want == got }
+  val ws : open List<string> = want.split(__dtEllipsisMarker).toOpenList()
+  var startpos = 0
+  var endpos = got.size
+  var w = ws[0]
+  if (w.isNotEmpty()) {
+    if (got.startsWith(w)) {
+      startpos = w.size
+      ws.removeAt(0)
+    } else {
+      return false
+    }
+  }
+  w = ws[ws.size - 1]
+  if (w.isNotEmpty()) {
+    if (got.endsWith(w)) {
+      endpos -= w.size
+      ws.removeAt(ws.size - 1)
+    } else {
+      return false
+    }
+  }
+  if (startpos > endpos) { return false }
+  for piece in ws {
+    val i = got[..<endpos].indexOf(piece, startpos)
+    if (i < 0) { return false }
+    startpos = i + piece.size
+  }
+  return true
+}
+
+internal fun __dtStripDetails(msg : string) : string {
+  var start = 0
+  var end = msg.size
+  var i = msg.indexOf("\n")
+  if (i >= 0) { end = i }
+  i = msg[..<end].indexOf(":")
+  if (i >= 0) { end = i }
+  i = msg[..<end].lastIndexOf(".")
+  if (i >= 0) { start = i + 1 }
+  return msg[start..<end]
+}
+
+internal fun __dtToAscii(s : string) : string {
+  var plain = true
+  for c in s { if (pyOrd(c) > 127) { plain = false; break } }
+  if (plain) { return s }
+  val sb = StringBuilder()
+  for c in s {
+    val n = pyOrd(c)
+    if (n <= 127) {
+      sb.append(c)
+    } else if (n <= 0xFF) {
+      sb.append("\\x" + n.toString(16).padStart(2, '0'))
+    } else if (n <= 0xFFFF) {
+      sb.append("\\u" + n.toString(16).padStart(4, '0'))
+    } else {
+      sb.append("\\U" + n.toString(16).padStart(8, '0'))
+    }
+  }
+  return sb.toString()
+}
+
+// ---- Exceptions as traceback writes them ----
+
+// traceback.format_exception_only's text, as doctest compares it: the last line, and the notes;
+// a SyntaxError's from its message's line on.
+internal fun __dtExceptionOnly(e : PyExc) : string {
+  val sb = StringBuilder()
+  if (e.cls.isSubtype(pySyntaxErrorType)) {
+    var name = e.cls.qualname
+    if (e.cls.module != "__main__" and e.cls.module != "builtins") { name = e.cls.module + "." + name }
+    val args = e.args.items
+    val msg = args.isEmpty() or args[0] == null ? "<no detail available>" : pyStr(args[0])
+    sb.append(name + ": " + msg + "\n")
+  } else {
+    sb.append(pyExcLine(e) + "\n")
+  }
+  val notes = pyGetAttrOr(e, "__notes__", null)
+  if (notes != null) {
+    if (notes is open List<any?>) {
+      for n in notes as open List<any?> { sb.append((n is string ? n as string : pyStr(n)) + "\n") }
+    } else {
+      sb.append("<__notes__ (" + pyTypeName(notes) + ") is not a list>\n")   // CPython's words
+    }
+  }
+  return sb.toString()
+}
+
+// _exception_traceback: the traceback from the example's own line in.
+internal fun __dtTraceback(e : PyExc, filename : string) : string {
+  return pyFormatException(e, [], filename).join("\n") + "\n"
+}
+
+// ---- Example and DocTest ----
+
+internal lazy val __dtExampleType : PyType = pyLibClass("Example", "doctest", [pyObjectType], {
+  "__init__": pyLibMethod("Example", "__init__") { self, a ->
+    val v = __dtArgs(a, "Example.__init__", ["source", "want", "exc_msg", "lineno", "indent", "options"], 2, [null, 0, 0, null])
+    var source = v[0] as string
+    var want = v[1] as string
+    var excMsg = v[2]
+    if (!source.endsWith("\n")) { source += "\n" }
+    if (want.isNotEmpty() and !want.endsWith("\n")) { want += "\n" }
+    if (excMsg != null and !(excMsg as string).endsWith("\n")) { excMsg = (excMsg as string) + "\n" }
+    __dtSet(self, "source", source)
+    __dtSet(self, "want", want)
+    __dtSet(self, "lineno", v[3])
+    __dtSet(self, "indent", v[4])
+    __dtSet(self, "options", v[5] ?: PyDict())
+    __dtSet(self, "exc_msg", excMsg)
+    null
+  },
+  "__eq__": pyLibMethod("Example", "__eq__") { self, a ->
+    val other = a.pos[0]
+    if (pyTypeOf(self) !== pyTypeOf(other)) { pyNotImplemented } else {
+      ["source", "want", "lineno", "indent", "options", "exc_msg"].all { pyEqB(__dtA(self, it), __dtA(other, it)) }
+    }
+  },
+  "__hash__": pyLibMethod("Example", "__hash__") { self, a ->
+    pyHash(PyTuple(["source", "want", "lineno", "indent", "exc_msg"].map { __dtA(self, it) }.toOpenList()))
+  }
+})
+
+internal lazy val __dtDocTestType : PyType = pyLibClass("DocTest", "doctest", [pyObjectType], {
+  "__init__": pyLibMethod("DocTest", "__init__") { self, a ->
+    val v = __dtArgs(a, "DocTest.__init__", ["examples", "globs", "name", "filename", "lineno", "docstring"], 6, [])
+    if (v[0] is string) { throw pyAssertFailed("DocTest no longer accepts str; use DocTestParser instead") }
+    __dtSet(self, "examples", v[0])
+    __dtSet(self, "docstring", v[5])
+    __dtSet(self, "globs", __dtCall(v[1], "copy", []))
+    __dtSet(self, "name", v[2])
+    __dtSet(self, "filename", v[3])
+    __dtSet(self, "lineno", v[4])
+    null
+  },
+  "__repr__": pyLibMethod("DocTest", "__repr__") { self, a ->
+    val n = pyIterable(__dtA(self, "examples")).size
+    val examples = n == 0 ? "no examples" : n == 1 ? "1 example" : "$n examples"
+    "<${pyStr(__dtA(pyTypeOf(self), "__name__"))} ${pyStr(__dtA(self, "name"))} from ${pyStr(__dtA(self, "filename"))}:${pyStr(__dtA(self, "lineno"))} ($examples)>"
+  },
+  "__eq__": pyLibMethod("DocTest", "__eq__") { self, a ->
+    val other = a.pos[0]
+    if (pyTypeOf(self) !== pyTypeOf(other)) { pyNotImplemented } else {
+      ["examples", "docstring", "globs", "name", "filename", "lineno"].all { pyEqB(__dtA(self, it), __dtA(other, it)) }
+    }
+  },
+  "__hash__": pyLibMethod("DocTest", "__hash__") { self, a ->
+    pyHash(PyTuple(["docstring", "name", "filename", "lineno"].map { __dtA(self, it) }.toOpenList()))
+  },
+  "__lt__": pyLibMethod("DocTest", "__lt__") { self, a ->
+    val other = a.pos[0]
+    if (!pyIsInstance(other, __dtDocTestType)) { pyNotImplemented } else { pyLtB(__dtSortKey(self), __dtSortKey(other)) }
+  }
+})
+
+internal fun __dtSortKey(t : any?) : any? {
+  val lineno = __dtA(t, "lineno")
+  return PyTuple([__dtA(t, "name"), __dtA(t, "filename"), lineno ?: -1, pyId(t)])
+}
+
+// ---- DocTestParser ----
+
+internal lazy val __dtParserType : PyType = pyLibClass("DocTestParser", "doctest", [pyObjectType], {
+  "_EXAMPLE_RE": __dtExampleRe,
+  "_EXCEPTION_RE": __dtExceptionRe,
+  "_IS_BLANK_OR_COMMENT": pyGetAttr(__dtBlankOrCommentRe, "match"),
+  "_OPTION_DIRECTIVE_RE": __dtOptionRe,
+  "_INDENT_RE": __dtIndentRe,
+  "parse": pyLibMethod("DocTestParser", "parse") { self, a ->
+    val v = __dtArgs(a, "DocTestParser.parse", ["string", "name"], 1, ["<string>"])
+    __dtParse(self, v[0] as string, v[1])
+  },
+  "get_doctest": pyLibMethod("DocTestParser", "get_doctest") { self, a ->
+    val v = __dtArgs(a, "DocTestParser.get_doctest", ["string", "globs", "name", "filename", "lineno"], 5, [])
+    pyCallV(__dtDocTestType, [__dtCall(self, "get_examples", [v[0], v[2]]), v[1], v[2], v[3], v[4], v[0]], null)
+  },
+  "get_examples": pyLibMethod("DocTestParser", "get_examples") { self, a ->
+    val v = __dtArgs(a, "DocTestParser.get_examples", ["string", "name"], 1, ["<string>"])
+    val out : open List<any?> = []
+    for x in pyIterable(__dtCall(self, "parse", [v[0], v[1]])) { if (pyIsInstance(x, __dtExampleType)) { out.add(x) } }
+    pyNewList(out)
+  },
+  "_parse_example": pyLibMethod("DocTestParser", "_parse_example") { self, a ->
+    __dtParseExample(self, a.pos[0], a.pos[1], __dtInt(a.pos[2]))
+  },
+  "_find_options": pyLibMethod("DocTestParser", "_find_options") { self, a ->
+    __dtFindOptions(a.pos[0] as string, a.pos[1], __dtInt(a.pos[2]))
+  },
+  "_min_indent": pyLibMethod("DocTestParser", "_min_indent") { self, a -> __dtMinIndent(a.pos[0] as string) },
+  "_check_prompt_blank": pyLibMethod("DocTestParser", "_check_prompt_blank") { self, a ->
+    __dtCheckPromptBlank(pyIterable(a.pos[0]).map { it as string }, __dtInt(a.pos[1]), a.pos[2], __dtInt(a.pos[3]))
+    null
+  },
+  "_check_prefix": pyLibMethod("DocTestParser", "_check_prefix") { self, a ->
+    __dtCheckPrefix(pyIterable(a.pos[0]).map { it as string }, a.pos[1] as string, a.pos[2], __dtInt(a.pos[3]))
+    null
+  }
+})
+
+internal fun __dtIsBlankOrComment(s : string) : bool => __dtMatch(__dtBlankOrCommentRe, s) != null
+
+internal fun __dtParse(self : any?, string0 : string, name : any?) : any? {
+  var string = pyCallM0(string0, "expandtabs") as string
+  val minIndent = __dtMinIndent(string)
+  if (minIndent > 0) {
+    string = string.split("\n").map { it.size > minIndent ? it[minIndent..] : "" }.join("\n")
+  }
+  val output : open List<any?> = []
+  var charno = 0
+  var lineno = 0
+  for m in pyIterable(pyCallMethodV(__dtExampleRe, "finditer", [string], null)) {
+    val start = __dtInt(__dtCall(m, "start", []))
+    val end = __dtInt(__dtCall(m, "end", []))
+    output.add(string[charno..<start])
+    lineno += __dtCount(string, '\n', charno, start)
+    val parts = pyIterable(__dtCall(self, "_parse_example", [m, name, lineno]))
+    val source = parts[0] as string
+    if (!__dtIsBlankOrComment(source)) {
+      output.add(pyCallV(__dtExampleType, [source, parts[2], parts[3], lineno, minIndent + (__dtGroup(m, "indent") as string).size, parts[1]],
+                         ["lineno", "indent", "options"]))
+    }
+    lineno += __dtCount(string, '\n', start, end)
+    charno = end
+  }
+  output.add(string[charno..])
+  return pyNewList(output)
+}
+
+internal fun __dtParseExample(self : any?, m : any?, name : any?, lineno : int) : any? {
+  val indent = (__dtGroup(m, "indent") as string).size
+  val sourceLines = (__dtGroup(m, "source") as string).split("\n")
+  __dtCall(self, "_check_prompt_blank", [pyNewList(sourceLines.map { it as any? }.toOpenList()), indent, name, lineno])
+  __dtCall(self, "_check_prefix", [pyNewList(sourceLines[1..].map { it as any? }.toOpenList()), " ".repeat(indent) + ".", name, lineno])
+  val source = sourceLines.map { it.size > indent + 4 ? it[(indent + 4)..] : "" }.join("\n")
+  val wantLines : open List<string> = (__dtGroup(m, "want") as string).split("\n").toOpenList()
+  if (wantLines.size > 1 and __dtMatch(__dtWantSpacesRe, wantLines[wantLines.size - 1]) != null) { wantLines.removeAt(wantLines.size - 1) }
+  __dtCall(self, "_check_prefix", [pyNewList(wantLines.map { it as any? }.toOpenList()), " ".repeat(indent), name, lineno + sourceLines.size])
+  val want = wantLines.map { it.size > indent ? it[indent..] : "" }.join("\n")
+  val em = __dtMatch(__dtExceptionRe, want)
+  val excMsg = em == null ? null : __dtGroup(em, "msg")
+  val options = __dtCall(self, "_find_options", [source, name, lineno])
+  return PyTuple([source, options, want, excMsg])
+}
+
+internal fun __dtFindOptions(source : string, name : any?, lineno : int) : any? {
+  val options = PyDict()
+  for m in pyIterable(pyCallMethodV(__dtOptionRe, "finditer", [source], null)) {
+    val text = (__dtGroup(m, 1) as string).replace(",", " ")
+    for option in (text.split(" ").filter { it.isNotEmpty() }) {
+      val flag = option.size > 0 ? __dtFlagsByName.get(option[1..], null) : null
+      if (!(option[0] == '+' or option[0] == '-') or flag == null) {
+        throw pyValueError("line ${lineno + 1} of the doctest for ${pyStr(name)} has an invalid option: ${pyRepr(option)}")
+      }
+      options.set(flag, option[0] == '+')
+    }
+  }
+  if (options.count > 0 and __dtIsBlankOrComment(source)) {
+    throw pyValueError("line $lineno of the doctest for ${pyStr(name)} has an option directive on a line with no example: ${pyRepr(source)}")
+  }
+  return options
+}
+
+internal fun __dtMinIndent(s : string) : int {
+  var least = -1
+  for x in pyIterable(pyCallMethodV(__dtIndentRe, "findall", [s], null)) {
+    val n = (x as string).size
+    if (least < 0 or n < least) { least = n }
+  }
+  return least < 0 ? 0 : least
+}
+
+internal fun __dtCheckPromptBlank(lines : List<string>, indent : int, name : any?, lineno : int) {
+  for (i, line) in lines.withIndex() {
+    if (line.size >= indent + 4 and line[indent + 3] != ' ') {
+      throw pyValueError("line ${lineno + i + 1} of the docstring for ${pyStr(name)} lacks blank after ${line[indent..<(indent + 3)]}: ${pyRepr(line)}")
+    }
+  }
+}
+
+internal fun __dtCheckPrefix(lines : List<string>, prefix : string, name : any?, lineno : int) {
+  for (i, line) in lines.withIndex() {
+    if (line.isNotEmpty() and !line.startsWith(prefix)) {
+      throw pyValueError("line ${lineno + i + 1} of the docstring for ${pyStr(name)} has inconsistent leading whitespace: ${pyRepr(line)}")
+    }
+  }
+}
+
+// ---- What inspect would say ----
+
+internal fun __dtIsClass(x : any?) : bool => x is PyType
+// isinstance(x, property): a namedtuple's field is none.
+internal fun __dtIsProperty(x : any?) : bool => x is PyProperty and (x as PyProperty).tupleIndex < 0
+internal fun __dtIsModule(x : any?) : bool => x is PyModule
+
+// inspect.ismethoddescriptor: not a class, function or method, of a type with __get__ and no __set__.
+internal fun __dtIsMethodDescriptor(x : any?) : bool {
+  if (x is PyType or x is PyFunction or x is PyMethod or x is PyModule or x == null) { return false }
+  if (x is PyMethodDescriptor or x is PyClassMethod or x is PyStaticMethod) { return true }
+  val t = pyTypeOf(x)
+  return pyGetAttrOr(t, "__get__", pyUnbound) !== pyUnbound and pyGetAttrOr(t, "__set__", pyUnbound) === pyUnbound
+}
+
+internal fun __dtIsRoutine(x : any?) : bool => x is PyFunction or x is PyBuiltin or x is PyMethod or __dtIsMethodDescriptor(x)
+
+// inspect.unwrap: __wrapped__ followed to its end.
+internal fun __dtUnwrap(x0 : any?) : any? {
+  var x = x0
+  val seen : open List<any?> = [x]
+  while (true) {
+    if (x is PyType) { return x }
+    val w = pyGetAttrOr(x, "__wrapped__", pyUnbound)
+    if (w === pyUnbound) { return x }
+    if (seen.any { it === w } or seen.size > 1000) { throw pyValueError("wrapper loop when unwrapping ${pyRepr(x0)}") }
+    seen.add(w)
+    x = w
+  }
+}
+
+// inspect.getmodule: the module the object's __module__ names, if it is imported.
+internal fun __dtGetModule(x : any?) : any? {
+  if (x is PyModule) { return x }
+  val name = pyGetAttrOr(x, "__module__", null)
+  if (name is string) {
+    val m = pyModules.get(name, null)
+    if (m is PyModule) { return m }
+  }
+  return null
+}
+
+internal fun __dtModuleName(m : any?) : any? => pyGetAttrOr(m, "__name__", null)
+
+internal fun __dtFromModule(module : any?, x : any?) : bool {
+  if (module == null) { return true }
+  val gm = __dtGetModule(x)
+  if (gm != null) { return module === gm }
+  if (x is PyFunction) { return pyEqB((x as PyFunction).module, __dtModuleName(module)) }
+  if (__dtIsMethodDescriptor(x)) {
+    val oc = pyGetAttrOr(x, "__objclass__", pyUnbound)
+    if (oc !== pyUnbound) { return pyEqB(__dtModuleName(module), pyGetAttrOr(oc, "__module__", null)) }
+    val mod = pyGetAttrOr(x, "__module__", pyUnbound)
+    if (mod !== pyUnbound) { return pyEqB(__dtModuleName(module), mod) }
+    return true
+  }
+  if (x is PyType) { return pyEqB(__dtModuleName(module), pyGetAttrOr(x, "__module__", null)) }
+  if (__dtIsProperty(x)) { return true }
+  val mod = pyGetAttrOr(x, "__module__", pyUnbound)
+  if (mod !== pyUnbound) { return pyEqB(__dtModuleName(module), mod) }
+  throw pyValueError("object must be a class or function")
+}
+
+// The lines of the file `x` was read from (inspect.getsourcefile, then linecache), or null.
+internal fun __dtSourceLines(x : any?, module : any?) : open List<any?>? {
+  var file : any? = null
+  if (x is PyModule) {
+    file = pyGetAttrOr(x, "__file__", null)
+  } else if (x is PyFunction or x is PyType or x is PyMethod or x is PyProperty or x is PyClassMethod or x is PyStaticMethod) {
+    val m = __dtGetModule(__dtUnwrap(x))
+    file = m == null ? null : pyGetAttrOr(m, "__file__", null)
+  }
+  if (!(file is string) or (file as string).isEmpty() or (file as string).startsWith("<")) { return null }
+  try {
+    val text = FilePath(file as string).readText()
+    val lines = pyCallM1(text, "splitlines", true)
+    return pyIterable(lines).toOpenList()
+  } catch (t : Throwable) {
+    return null
+  }
+}
+
+// ---- DocTestFinder ----
+
+internal lazy val __dtFinderType : PyType = pyLibClass("DocTestFinder", "doctest", [pyObjectType], {
+  "__init__": pyLibMethod("DocTestFinder", "__init__") { self, a ->
+    val v = __dtArgs(a, "DocTestFinder.__init__", ["verbose", "parser", "recurse", "exclude_empty"], 0, [false, null, true, true])
+    __dtSet(self, "_parser", v[1] ?: pyCall0(__dtParserType))
+    __dtSet(self, "_verbose", v[0])
+    __dtSet(self, "_recurse", v[2])
+    __dtSet(self, "_exclude_empty", v[3])
+    null
+  },
+  "find": pyLibMethod("DocTestFinder", "find") { self, a ->
+    val v = __dtArgs(a, "DocTestFinder.find", ["obj", "name", "module", "globs", "extraglobs"], 1, [null, null, null, null])
+    __dtFind(self, v[0], v[1], v[2], v[3], v[4])
+  },
+  "_from_module": pyLibMethod("DocTestFinder", "_from_module") { self, a -> __dtFromModule(a.pos[0], a.pos[1]) },
+  "_is_routine": pyLibMethod("DocTestFinder", "_is_routine") { self, a -> __dtIsRoutine(__dtUnwrapQuiet(a.pos[0])) },
+  "_find": pyLibMethod("DocTestFinder", "_find") { self, a ->
+    __dtFindIn(self, a.pos[0], a.pos[1], a.pos[2] as string, a.pos[3], a.pos[4], a.pos[5], a.pos[6])
+    null
+  },
+  "_get_test": pyLibMethod("DocTestFinder", "_get_test") { self, a -> __dtGetTest(self, a.pos[0], a.pos[1], a.pos[2], a.pos[3], a.pos[4]) },
+  "_find_lineno": pyLibMethod("DocTestFinder", "_find_lineno") { self, a -> __dtFindLineno(a.pos[0], a.pos[1]) }
+})
+
+internal fun __dtUnwrapQuiet(x : any?) : any? {
+  try {
+    return __dtUnwrap(x)
+  } catch (e : PyError) {
+    if (e.exc.cls.isSubtype(pyValueErrorType)) { return x }
+    throw e
+  }
+}
+
+internal fun __dtFind(self : any?, obj : any?, name0 : any?, module0 : any?, globs0 : any?, extraglobs : any?) : any? {
+  var name = name0
+  if (name == null) {
+    name = pyGetAttrOr(obj, "__name__", null)
+    if (name == null) {
+      throw pyValueError("DocTestFinder.find: name must be given when obj.__name__ doesn't exist: ${pyRepr(pyTypeOf(obj))}")
+    }
+  }
+  var module = module0
+  if (module0 is bool and !(module0 as bool)) {
+    module = null
+  } else if (module0 == null) {
+    module = __dtGetModule(obj)
+  }
+  val sourceLines = __dtSourceLines(obj, module)
+  var globs : any? = null
+  if (globs0 == null) {
+    globs = module == null ? PyDict() : __dtCall(pyGetAttr(module, "__dict__"), "copy", [])
+  } else {
+    globs = __dtCall(globs0, "copy", [])
+  }
+  if (extraglobs != null) { __dtCall(globs, "update", [extraglobs]) }
+  if (!pyTruth(pyCallM1(globs, "__contains__", "__name__"))) { pySetItem(globs, "__name__", "__main__") }
+  val tests = pyNewList([])
+  __dtCall(self, "_find", [tests, obj, name, module, sourceLines == null ? null : pyNewList(sourceLines!!), globs, PyDict()])
+  val sorted = pySortedBy(tests, { t -> __dtSortKey(t) }, false)
+  return pyNewList(sorted)
+}
+
+internal fun __dtItemsOf(o : any?) : List<Pair<any?, any?>> {
+  val out : open List<Pair<any?, any?>> = []
+  if (o is PyModule) {
+    val m = o as PyModule
+    for n in m.bound() { out.add(Pair(n, m.get(n))) }
+  } else if (o is PyType) {
+    for (k, v) in (o as PyType).dict { out.add(Pair(k, v)) }
+  } else if (o is PyDict) {
+    val d = o as PyDict
+    for k in d.keyList() { out.add(Pair(k, d.get(k, null))) }
+  } else {
+    for item in pyIterable(pyCallM0(o, "items")) {
+      val pair = pyIterable(item)
+      out.add(Pair(pair[0], pair[1]))
+    }
+  }
+  return out
+}
+
+internal fun __dtFindIn(self : any?, tests : any?, obj : any?, name : string, module : any?, sourceLines : any?, globs : any?, seen : any?) {
+  if (pyTruth(__dtA(self, "_verbose"))) { __dtPrint("Finding tests in $name") }
+  val id = pyId(obj)
+  val seenDict = seen as PyDict
+  if (seenDict.has(id)) { return }
+  seenDict.set(id, 1)
+  val test = __dtCall(self, "_get_test", [obj, name, module, globs, sourceLines])
+  if (test != null) { pyCallM1(tests, "append", test) }
+  val recurse = pyTruth(__dtA(self, "_recurse"))
+  if (obj is PyModule and recurse) {
+    for (k, v) in __dtItemsOf(obj) {
+      val valname = "$name.${pyStr(k)}"
+      if ((pyTruth(__dtCall(self, "_is_routine", [v])) or __dtIsClass(v)) and pyTruth(__dtCall(self, "_from_module", [module, v]))) {
+        __dtCall(self, "_find", [tests, v, valname, module, sourceLines, globs, seen])
+      }
+    }
+    val table = pyGetAttrOr(obj, "__test__", null)
+    if (table != null) {
+      for (k, v) in __dtItemsOf(table) {
+        if (!(k is string)) { throw pyValueError("DocTestFinder.find: __test__ keys must be strings: ${pyRepr(pyTypeOf(k))}") }
+        if (!(__dtIsRoutine(v) or __dtIsClass(v) or __dtIsModule(v) or v is string)) {
+          throw pyValueError("DocTestFinder.find: __test__ values must be strings, functions, methods, classes, or modules: ${pyRepr(pyTypeOf(v))}")
+        }
+        __dtCall(self, "_find", [tests, v, "$name.__test__.${k as string}", module, sourceLines, globs, seen])
+      }
+    }
+  }
+  if (obj is PyType and recurse) {
+    for (k, v0) in __dtItemsOf(obj) {
+      var v = v0
+      if (v is PyStaticMethod) { v = (v as PyStaticMethod).function }
+      if (v is PyClassMethod) { v = (v as PyClassMethod).function }
+      if ((__dtIsRoutine(v) or __dtIsClass(v) or __dtIsProperty(v)) and pyTruth(__dtCall(self, "_from_module", [module, v]))) {
+        __dtCall(self, "_find", [tests, v, "$name.${pyStr(k)}", module, sourceLines, globs, seen])
+      }
+    }
+  }
+}
+
+internal fun __dtGetTest(self : any?, obj : any?, name : any?, module : any?, globs : any?, sourceLines : any?) : any? {
+  var docstring = ""
+  if (obj is string) {
+    docstring = obj as string
+  } else {
+    try {
+      val d = pyGetAttr(obj, "__doc__")
+      docstring = d == null ? "" : d is string ? d as string : pyStr(d)
+    } catch (e : PyError) {
+      if (!(e.exc.cls.isSubtype(pyTypeErrorType) or e.exc.cls.isSubtype(pyAttributeErrorType))) { throw e }
+      docstring = ""
+    }
+  }
+  val lineno = __dtCall(self, "_find_lineno", [obj, sourceLines])
+  if (pyTruth(__dtA(self, "_exclude_empty")) and docstring.isEmpty()) { return null }
+  var filename : any? = null
+  if (module != null) {
+    filename = pyGetAttrOr(module, "__file__", null)
+    if (!pyTruth(filename)) { filename = __dtModuleName(module) }
+    if (filename is string and (filename as string).endsWith(".pyc")) { filename = (filename as string)[..<((filename as string).size - 1)] }
+  }
+  return __dtCall(__dtA(self, "_parser"), "get_doctest", [docstring, globs, name, filename, lineno])
+}
+
+internal fun __dtFindLineno(obj0 : any?, sourceLines : any?) : any? {
+  var obj = obj0
+  var lineno : int? = null
+  val docstring = pyGetAttrOr(obj, "__doc__", null)
+  if (obj is PyModule and docstring != null) { lineno = 0 }
+  if (obj is PyType and docstring != null) {
+    if (sourceLines == null) { return null }
+    val nameText = pyGetAttrOr(obj, "__name__", "-")
+    val pattern = __pyReCompile("^\\s*class\\s*" + (pyCallV(pyGetAttr(pyImport("re", 0, pyNoModule), "escape"), [nameText], null) as string) + "\\b", 0)
+    for (i, line) in pyIterable(sourceLines).withIndex() {
+      if (__dtMatch(pattern, line as string) != null) { lineno = i; break }
+    }
+  }
+  if (obj is PyMethod) { obj = (obj as PyMethod).function }
+  if (__dtIsProperty(obj)) { obj = (obj as PyProperty).fget }
+  if (pyIsInstance(obj, __pyCachedPropertyType)) { obj = pyGetAttr(obj, "func") }
+  if (__dtIsRoutine(obj) and pyTruth(pyGetAttrOr(obj, "__doc__", null))) {
+    obj = __dtUnwrap(obj)
+    val code = pyGetAttrOr(obj, "__code__", pyUnbound)
+    if (code === pyUnbound or code == null) { return null }
+    obj = code
+  }
+  if (obj is PyCode) { lineno = __dtInt(pyGetAttr(obj, "co_firstlineno")) - 1 }
+  if (lineno != null) {
+    if (sourceLines == null) { return lineno!! + 1 }
+    val lines = pyIterable(sourceLines)
+    var i = lineno!!
+    while (i < lines.size) {
+      if (__dtMatch(__dtDocLineRe, lines[i] as string) != null) { return i }
+      i += 1
+    }
+  }
+  return null
+}
+
+// ---- OutputChecker ----
+
+internal lazy val __dtCheckerType : PyType = pyLibClass("OutputChecker", "doctest", [pyObjectType], {
+  "_toAscii": pyLibMethod("OutputChecker", "_toAscii") { self, a -> __dtToAscii(a.pos[0] as string) },
+  "check_output": pyLibMethod("OutputChecker", "check_output") { self, a ->
+    val v = __dtArgs(a, "OutputChecker.check_output", ["want", "got", "optionflags"], 3, [])
+    __dtCheckOutput(v[0] as string, v[1] as string, __dtInt(v[2]))
+  },
+  "_do_a_fancy_diff": pyLibMethod("OutputChecker", "_do_a_fancy_diff") { self, a -> false },
+  "output_difference": pyLibMethod("OutputChecker", "output_difference") { self, a ->
+    val v = __dtArgs(a, "OutputChecker.output_difference", ["example", "got", "optionflags"], 3, [])
+    __dtOutputDifference(__dtA(v[0], "want") as string, v[1] as string, __dtInt(v[2]))
+  }
+})
+
+internal fun __dtCheckOutput(want0 : string, got0 : string, flags : int) : bool {
+  var got = __dtToAscii(got0)
+  var want = __dtToAscii(want0)
+  if (got == want) { return true }
+  if (flags & __dtDontAcceptTrueFor1 == 0) {
+    if (got == "True\n" and want == "1\n") { return true }
+    if (got == "False\n" and want == "0\n") { return true }
+  }
+  if (flags & __dtDontAcceptBlankline == 0) {
+    want = __dtSub(__dtBlanklineRe, "", want)
+    got = __dtSub(__dtSpaceLineRe, "", got)
+    if (got == want) { return true }
+  }
+  if (flags & __dtNormalizeWhitespace != 0) {
+    got = __dtWords(got)
+    want = __dtWords(want)
+    if (got == want) { return true }
+  }
+  if (flags & __dtEllipsis != 0) {
+    if (__dtEllipsisMatch(want, got)) { return true }
+  }
+  return false
+}
+
+// ' '.join(s.split())
+internal fun __dtWords(s : string) : string => pyIterable(pyCallM0(s, "split")).map { it as string }.join(" ")
+
+internal fun __dtOutputDifference(want : string, got0 : string, flags : int) : string {
+  var got = got0
+  if (flags & __dtDontAcceptBlankline == 0) { got = __dtSub(__dtGotBlankRe, __dtBlanklineMarker, got) }
+  if (want.isNotEmpty() and got.isNotEmpty()) { return "Expected:\n${__dtIndent(want)}Got:\n${__dtIndent(got)}" }
+  if (want.isNotEmpty()) { return "Expected:\n${__dtIndent(want)}Got nothing\n" }
+  if (got.isNotEmpty()) { return "Expected nothing\nGot:\n${__dtIndent(got)}" }
+  return "Expected nothing\nGot nothing\n"
+}
+
+// ---- TestResults ----
+
+internal lazy val __dtResultsBase : PyType = pyNamedTuple(PyArgs(["TestResults", "failed attempted", "doctest"], ["module"], "namedtuple()"))
+internal lazy val __dtResultsType : PyType = pyLibClass("TestResults", "doctest", [__dtResultsBase], {
+  "__new__": PyStaticMethod(PyBuiltin("__new__", { args, kw ->
+    val a = PyArgs(args, kw, "TestResults.__new__()")
+    a.only(["skipped"])
+    if (a.pos.size != 3) {
+      throw pyTypeError(a.pos.size < 3 ? "TestResults.__new__() missing ${3 - a.pos.size} required positional argument${a.pos.size == 2 ? "" : "s"}"
+                                       : "TestResults.__new__() takes 3 positional arguments but ${a.pos.size} were given")
+    }
+    val r = pyCallV(pyGetAttr(__dtResultsBase, "__new__"), [a.pos[0], a.pos[1], a.pos[2]], null)
+    pySetAttr(r, "skipped", a.get("skipped", 0))
+    r
+  })),
+  "__repr__": pyLibMethod("TestResults", "__repr__") { self, a ->
+    val skipped = pyGetAttrOr(self, "skipped", 0)
+    if (pyTruth(skipped)) {
+      "TestResults(failed=${pyStr(__dtA(self, "failed"))}, attempted=${pyStr(__dtA(self, "attempted"))}, skipped=${pyStr(skipped)})"
+    } else {
+      pyCallV(pyGetAttr(__dtResultsBase, "__repr__"), [self], null)
+    }
+  }
+})
+
+internal fun __dtResults(failed : any?, attempted : any?, skipped : any?) : any? =>
+  pyCallV(__dtResultsType, [failed, attempted, skipped], ["skipped"])
+
+// ---- DocTestRunner ----
+
+internal lazy val __dtRunnerType : PyType = pyLibClass("DocTestRunner", "doctest", [pyObjectType], {
+  "DIVIDER": __dtDivider,
+  "__init__": pyLibMethod("DocTestRunner", "__init__") { self, a ->
+    val v = __dtArgs(a, "DocTestRunner.__init__", ["checker", "verbose", "optionflags"], 0, [null, null, 0])
+    __dtSet(self, "_checker", pyTruth(v[0]) ? v[0] : pyCall0(__dtCheckerType))
+    var verbose = v[1]
+    if (verbose == null) { verbose = pyIterable(pyGetAttr(__dtSys(), "argv")).any { it is string and (it as string) == "-v" } }
+    __dtSet(self, "_verbose", verbose)
+    __dtSet(self, "optionflags", v[2])
+    __dtSet(self, "original_optionflags", v[2])
+    __dtSet(self, "tries", 0)
+    __dtSet(self, "failures", 0)
+    __dtSet(self, "skips", 0)
+    __dtSet(self, "_stats", PyDict())
+    __dtSet(self, "_fakeout", pyCall0(__pyStringIOType))
+    null
+  },
+  "report_start": pyLibMethod("DocTestRunner", "report_start") { self, a ->
+    if (pyTruth(__dtA(self, "_verbose"))) {
+      val example = a.pos[2]
+      val want = __dtA(example, "want") as string
+      val source = __dtIndent(__dtA(example, "source") as string)
+      pyCall1(a.pos[0], want.isNotEmpty() ? "Trying:\n" + source + "Expecting:\n" + __dtIndent(want) : "Trying:\n" + source + "Expecting nothing\n")
+    }
+    null
+  },
+  "report_success": pyLibMethod("DocTestRunner", "report_success") { self, a ->
+    if (pyTruth(__dtA(self, "_verbose"))) { pyCall1(a.pos[0], "ok\n") }
+    null
+  },
+  "report_failure": pyLibMethod("DocTestRunner", "report_failure") { self, a ->
+    val out = a.pos[0]
+    pyCall1(out, (__dtCall(self, "_failure_header", [a.pos[1], a.pos[2]]) as string) +
+                 (__dtCall(__dtA(self, "_checker"), "output_difference", [a.pos[2], a.pos[3], __dtA(self, "optionflags")]) as string))
+    null
+  },
+  "report_unexpected_exception": pyLibMethod("DocTestRunner", "report_unexpected_exception") { self, a ->
+    val info = pyIterable(a.pos[3])
+    val e = pyExceptionOf(info[1])
+    pyCall1(a.pos[0], (__dtCall(self, "_failure_header", [a.pos[1], a.pos[2]]) as string) + "Exception raised:\n" +
+                      __dtIndent(__dtTraceback(e, __dtExampleFile(a.pos[1], a.pos[2]))))
+    null
+  },
+  "_failure_header": pyLibMethod("DocTestRunner", "_failure_header") { self, a -> __dtFailureHeader(a.pos[0], a.pos[1]) },
+  "run": pyLibMethod("DocTestRunner", "run") { self, a ->
+    val v = __dtArgs(a, "DocTestRunner.run", ["test", "compileflags", "out", "clear_globs"], 1, [null, null, true])
+    __dtRun(self, v[0], v[2], pyTruth(v[3]))
+  },
+  "summarize": pyLibMethod("DocTestRunner", "summarize") { self, a ->
+    val v = __dtArgs(a, "DocTestRunner.summarize", ["verbose"], 0, [null])
+    __dtSummarize(self, v[0])
+  },
+  "merge": pyLibMethod("DocTestRunner", "merge") { self, a ->
+    val d = __dtA(self, "_stats") as PyDict
+    for (name, value) in __dtItemsOf(__dtA(a.pos[0], "_stats")) {
+      var x = pyIterable(value)
+      if (d.has(name)) {
+        val y = pyIterable(d.get(name, null))
+        x = [pyAdd(x[0], y[0]), pyAdd(x[1], y[1]), pyAdd(x[2], y[2])]
+      }
+      d.set(name, PyTuple(x.toOpenList()))
+    }
+    null
+  }
+})
+
+// The name an example is compiled under: "<doctest name[3]>".
+internal fun __dtExampleFile(test : any?, example : any?) : string {
+  val examples = pyIterable(__dtA(test, "examples"))
+  var n = 0
+  for (i, x) in examples.withIndex() { if (x === example) { n = i } }
+  return "<doctest ${pyStr(__dtA(test, "name"))}[$n]>"
+}
+
+internal fun __dtFailureHeader(test : any?, example : any?) : string {
+  val out : open List<string> = [__dtDivider]
+  val filename = __dtA(test, "filename")
+  if (pyTruth(filename)) {
+    val tl = __dtA(test, "lineno")
+    val el = __dtA(example, "lineno")
+    val lineno = tl != null and el != null ? pyStr(pyAdd(pyAdd(tl, el), 1)) : "?"
+    out.add("File \"${pyStr(filename)}\", line $lineno, in ${pyStr(__dtA(test, "name"))}")
+  } else {
+    out.add("Line ${pyStr(pyAdd(__dtA(example, "lineno"), 1))}, in ${pyStr(__dtA(test, "name"))}")
+  }
+  out.add("Failed example:")
+  out.add(__dtIndent(__dtA(example, "source") as string))
+  return out.join("\n")
+}
+
+internal fun __dtFakeValue(fake : any?) : string {
+  var s = pyCallM0(fake, "getvalue") as string
+  if (s.isNotEmpty() and !s.endsWith("\n")) { s += "\n" }
+  return s
+}
+
+internal fun __dtRun(self : any?, test : any?, out0 : any?, clearGlobs : bool) : any? {
+  __dtSet(self, "test", test)
+  val sys = __dtSys()
+  val saveStdout = pyGetAttr(sys, "stdout")
+  val out = out0 ?: pyGetAttr(saveStdout, "write")
+  val fake = __dtA(self, "_fakeout")
+  pySetAttr(sys, "stdout", fake)
+  val saveDisplayhook = pyGetAttr(sys, "displayhook")
+  pySetAttr(sys, "displayhook", pyGetAttr(sys, "__displayhook__"))
+  try {
+    return __dtRunExamples(self, test, out)
+  } finally {
+    pySetAttr(sys, "stdout", saveStdout)
+    pySetAttr(sys, "displayhook", saveDisplayhook)
+    if (clearGlobs) {
+      __dtCall(__dtA(test, "globs"), "clear", [])
+      __pyBuiltinTable()["_"] = null
+    }
+  }
+}
+
+internal fun __dtRunExamples(self : any?, test : any?, out : any?) : any? {
+  var failures = 0
+  var attempted = 0
+  var skips = 0
+  val original = __dtInt(__dtA(self, "optionflags"))
+  val checker = __dtA(self, "_checker")
+  val fake = __dtA(self, "_fakeout")
+  val globs = __dtA(test, "globs")
+  val name = pyStr(__dtA(test, "name"))
+  for (examplenum, example) in pyIterable(__dtA(test, "examples")).withIndex() {
+    attempted += 1
+    val quiet = __dtInt(__dtA(self, "optionflags")) & __dtReportOnlyFirstFailure != 0 and failures > 0
+    var flags = original
+    val options = __dtA(example, "options")
+    if (pyTruth(options)) {
+      for (flag, on) in __dtItemsOf(options) {
+        if (pyTruth(on)) { flags = flags | __dtInt(flag) } else { flags = flags & ~__dtInt(flag) }
+      }
+    }
+    __dtSet(self, "optionflags", flags)
+    if (flags & __dtSkip != 0) {
+      skips += 1
+      continue
+    }
+    if (!quiet) { __dtCall(self, "report_start", [out, test, example]) }
+    val filename = "<doctest $name[$examplenum]>"
+    val source = __dtA(example, "source") as string
+    var caught : PyExc? = null
+    pyCompiledSources[filename] = source
+    try {
+      try {
+        val code = pyCompileText(source, filename, "single")
+        __pyExecB(PyArgs([code, globs], null, "exec()"), null, null, false)
+      } catch (t : Throwable) {
+        val e = pyCaught(t)
+        if (e.cls.isSubtype(pyKeyboardInterruptType)) { throw t }
+        caught = e
+      }
+      var got = __dtFakeValue(fake)
+      pyCallM1(fake, "seek", 0)
+      pyCallM0(fake, "truncate")
+      // 0 success, 1 failure, 2 an exception not expected
+      var outcome = 1
+      val want = __dtA(example, "want") as string
+      if (caught == null) {
+        if (pyTruth(__dtCall(checker, "check_output", [want, got, flags]))) { outcome = 0 }
+      } else {
+        val e = caught!!
+        val excMsg = __dtExceptionOnly(e)
+        if (!quiet) { got += __dtTraceback(e, filename) }
+        val expected = __dtA(example, "exc_msg")
+        if (expected == null) {
+          outcome = 2
+        } else if (pyTruth(__dtCall(checker, "check_output", [expected, excMsg, flags]))) {
+          outcome = 0
+        } else if (flags & __dtIgnoreExceptionDetail != 0) {
+          if (pyTruth(__dtCall(checker, "check_output", [__dtStripDetails(expected as string), __dtStripDetails(excMsg), flags]))) { outcome = 0 }
+        }
+      }
+      if (outcome == 0) {
+        if (!quiet) { __dtCall(self, "report_success", [out, test, example, got]) }
+      } else if (outcome == 1) {
+        if (!quiet) { __dtCall(self, "report_failure", [out, test, example, got]) }
+        failures += 1
+      } else {
+        if (!quiet) {
+          val e = caught!!
+          __dtCall(self, "report_unexpected_exception", [out, test, example, PyTuple([e.cls, e, pyGetAttrOr(e, "__traceback__", null)])])
+        }
+        failures += 1
+      }
+    } finally {
+      pyCompiledSources.remove(filename)
+    }
+    if (failures > 0 and flags & __dtFailFast != 0) { break }
+  }
+  __dtSet(self, "optionflags", original)
+  val stats = __dtA(self, "_stats") as PyDict
+  val key = __dtA(test, "name")
+  var f2 = 0
+  var t2 = 0
+  var s2 = 0
+  if (stats.has(key)) {
+    val old = pyIterable(stats.get(key, null))
+    f2 = __dtInt(old[0])
+    t2 = __dtInt(old[1])
+    s2 = __dtInt(old[2])
+  }
+  stats.set(key, PyTuple([failures + f2, attempted + t2, skips + s2]))
+  __dtSet(self, "failures", pyAdd(__dtA(self, "failures"), failures))
+  __dtSet(self, "tries", pyAdd(__dtA(self, "tries"), attempted))
+  __dtSet(self, "skips", pyAdd(__dtA(self, "skips"), skips))
+  return __dtResults(failures, attempted, skips)
+}
+
+internal fun __dtSummarize(self : any?, verbose0 : any?) : any? {
+  val verbose = pyTruth(verbose0 ?: __dtA(self, "_verbose"))
+  val notests : open List<string> = []
+  val passed : open List<Pair<string, int>> = []
+  val failed : open List<Pair<string, List<int>>> = []
+  var totalTries = 0
+  var totalFailures = 0
+  var totalSkips = 0
+  val stats = __dtItemsOf(__dtA(self, "_stats"))
+  for (k, v) in stats {
+    val name = pyStr(k)
+    val x = pyIterable(v)
+    val failures = __dtInt(x[0])
+    val tries = __dtInt(x[1])
+    val skips = __dtInt(x[2])
+    totalTries += tries
+    totalFailures += failures
+    totalSkips += skips
+    if (tries == 0) {
+      notests.add(name)
+    } else if (failures == 0) {
+      passed.add(Pair(name, tries))
+    } else {
+      failed.add(Pair(name, [failures, tries, skips]))
+    }
+  }
+  if (verbose) {
+    if (notests.isNotEmpty()) {
+      __dtPrint("${__dtItems(notests.size)} had no tests:")
+      for name in (notests.sortedWith { x, y -> x.compareTo(y) }) { __dtPrint("    $name") }
+    }
+    if (passed.isNotEmpty()) {
+      __dtPrint("${__dtItems(passed.size)} passed all tests:")
+      for p in (passed.sortedWith { x, y -> x.first != y.first ? x.first.compareTo(y.first) : x.second - y.second }) {
+        __dtPrint(" ${__dtPad3(p.second)} test${p.second == 1 ? "" : "s"} in ${p.first}")
+      }
+    }
+  }
+  if (failed.isNotEmpty()) {
+    __dtPrint(__dtDivider)
+    __dtPrint("${__dtItems(failed.size)} had failures:")
+    for p in (failed.sortedWith { x, y -> x.first.compareTo(y.first) }) {
+      __dtPrint(" ${__dtPad3(p.second[0])} of ${__dtPad3(p.second[1])} in ${p.first}")
+    }
+  }
+  if (verbose) {
+    __dtPrint("$totalTries test${totalTries == 1 ? "" : "s"} in ${__dtItems(stats.size)}.")
+    __dtPrint("${totalTries - totalFailures} passed${totalFailures != 0 ? " and $totalFailures failed" : ""}.")
+  }
+  if (totalFailures != 0) {
+    var msg = "***Test Failed*** $totalFailures failure${totalFailures == 1 ? "" : "s"}"
+    if (totalSkips != 0) { msg = "$msg and $totalSkips skipped test${totalSkips == 1 ? "" : "s"}" }
+    __dtPrint("$msg.")
+  } else if (verbose) {
+    __dtPrint("Test passed.")
+  }
+  return __dtResults(totalFailures, totalTries, totalSkips)
+}
+
+// ---- DebugRunner and its exceptions ----
+
+internal lazy val __dtFailureType : PyType = pyLibClass("DocTestFailure", "doctest", [pyExceptionType], {
+  "__init__": pyLibMethod("DocTestFailure", "__init__") { self, a ->
+    __dtSet(self, "test", a.pos[0])
+    __dtSet(self, "example", a.pos[1])
+    __dtSet(self, "got", a.pos[2])
+    null
+  },
+  "__str__": pyLibMethod("DocTestFailure", "__str__") { self, a -> pyStr(__dtA(self, "test")) }
+})
+
+internal lazy val __dtUnexpectedType : PyType = pyLibClass("UnexpectedException", "doctest", [pyExceptionType], {
+  "__init__": pyLibMethod("UnexpectedException", "__init__") { self, a ->
+    __dtSet(self, "test", a.pos[0])
+    __dtSet(self, "example", a.pos[1])
+    __dtSet(self, "exc_info", a.pos[2])
+    null
+  },
+  "__str__": pyLibMethod("UnexpectedException", "__str__") { self, a -> pyStr(__dtA(self, "test")) }
+})
+
+internal lazy val __dtDebugRunnerType : PyType = pyLibClass("DebugRunner", "doctest", [__dtRunnerType], {
+  "run": pyLibMethod("DebugRunner", "run") { self, a ->
+    val v = __dtArgs(a, "DebugRunner.run", ["test", "compileflags", "out", "clear_globs"], 1, [null, null, true])
+    val r = __dtRun(self, v[0], v[2], false)
+    if (pyTruth(v[3])) { __dtCall(__dtA(v[0], "globs"), "clear", []) }
+    r
+  },
+  "report_unexpected_exception": pyLibMethod("DebugRunner", "report_unexpected_exception") { self, a ->
+    throw pyRaise(pyCallV(__dtUnexpectedType, [a.pos[1], a.pos[2], a.pos[3]], null))
+  },
+  "report_failure": pyLibMethod("DebugRunner", "report_failure") { self, a ->
+    throw pyRaise(pyCallV(__dtFailureType, [a.pos[1], a.pos[2], a.pos[3]], null))
+  }
+})
+
+// ---- The functions ----
+
+internal fun __dtKeepMaster(runner : any?) {
+  val m = __dtModuleMade
+  if (m == null) { return }
+  val master = m!!.get("master")
+  if (master == null or master === pyUnbound) { m!!.set("master", runner) } else { __dtCall(master, "merge", [runner]) }
+}
+
+internal fun __dtRunner(verbose : any?, optionflags : any?, raiseOnError : any?) : any? =>
+  pyCallV(pyTruth(raiseOnError) ? __dtDebugRunnerType : __dtRunnerType, [verbose, optionflags], ["verbose", "optionflags"])
+
+internal fun __dtTestmod(a : PyArgs) : any? {
+  val v = __dtArgs(a, "testmod", ["m", "name", "globs", "verbose", "report", "optionflags", "extraglobs", "raise_on_error", "exclude_empty"], 0,
+                   [null, null, null, null, true, 0, null, false, false])
+  var m = v[0]
+  if (m == null) { m = pyModules.get("__main__", null) }
+  if (!(m is PyModule)) { throw pyTypeError("testmod: module required; ${pyRepr(m)}") }
+  val name = v[1] ?: __dtModuleName(m)
+  val finder = pyCallV(__dtFinderType, [v[8]], ["exclude_empty"])
+  val runner = __dtRunner(v[3], v[5], v[7])
+  for test in pyIterable(pyCallV(pyGetAttr(finder, "find"), [m, name, v[2], v[6]], ["globs", "extraglobs"])) {
+    __dtCall(runner, "run", [test])
+  }
+  if (pyTruth(v[4])) { __dtCall(runner, "summarize", []) }
+  __dtKeepMaster(runner)
+  return __dtResults(__dtA(runner, "failures"), __dtA(runner, "tries"), __dtA(runner, "skips"))
+}
+
+// The directory a module's file is in, as os.path.split gives it.
+internal fun __dtDirOf(path : string) : string {
+  var i = path.size
+  while (i > 0 and path[i - 1] != '/' and !(PathSyntax.system.isWindows and path[i - 1] == '\\')) { i -= 1 }
+  if (i == 0) { return "" }
+  var j = i
+  while (j > 1 and (path[j - 1] == '/' or (PathSyntax.system.isWindows and path[j - 1] == '\\'))) { j -= 1 }
+  return path[..<j]
+}
+
+internal fun __dtTestfile(a : PyArgs) : any? {
+  val v = __dtArgs(a, "testfile", ["filename", "module_relative", "name", "package", "globs", "verbose", "report", "optionflags",
+                                   "extraglobs", "raise_on_error", "parser", "encoding"], 1,
+                   [true, null, null, null, null, true, 0, null, false, null, null])
+  val moduleRelative = pyTruth(v[1])
+  var package = v[3]
+  if (pyTruth(package) and !moduleRelative) { throw pyValueError("Package may only be specified for module-relative paths.") }
+  var filename = v[0] as string
+  if (moduleRelative) {
+    if (package is string) { package = pyImport(package as string, 0, pyNoModule) }
+    if (package == null) { package = pyModules.get("__main__", null) }
+    if (!(package is PyModule)) { throw pyTypeError("Expected a module, string, or None") }
+    if (filename.startsWith("/")) { throw pyValueError("Module-relative files may not have absolute paths") }
+    val sep = PathSyntax.system.isWindows ? "\\" : "/"
+    val testPath = filename.split("/").join(sep)
+    val file = pyGetAttrOr(package, "__file__", null)
+    if (!(file is string)) {
+      throw pyValueError("Can't resolve paths relative to the module ${pyRepr(__dtModuleName(package))} (it has no __file__)")
+    }
+    val base = __dtDirOf(file as string)
+    filename = base.isEmpty() ? testPath : (base.endsWith(sep) or base.endsWith("/") ? base + testPath : base + sep + testPath)
+  }
+  val encoding = v[11] ?: "utf-8"
+  val f = pyCallV(__pyBuiltinTable()["open"], [filename, encoding], ["encoding"])
+  var text = ""
+  try {
+    text = pyCallM0(f, "read") as string
+  } finally {
+    pyCallM0(f, "close")
+  }
+  var name = v[2]
+  if (name == null) {
+    var i = filename.size
+    while (i > 0 and filename[i - 1] != '/' and !(PathSyntax.system.isWindows and filename[i - 1] == '\\')) { i -= 1 }
+    name = filename[i..]
+  }
+  val globs = v[4] == null ? PyDict() : __dtCall(v[4], "copy", [])
+  if (v[8] != null) { __dtCall(globs, "update", [v[8]]) }
+  if (!pyTruth(pyCallM1(globs, "__contains__", "__name__"))) { pySetItem(globs, "__name__", "__main__") }
+  val runner = __dtRunner(v[5], v[7], v[9])
+  val parser = v[10] ?: pyCall0(__dtParserType)
+  val test = __dtCall(parser, "get_doctest", [text, globs, name, filename, 0])
+  __dtCall(runner, "run", [test])
+  if (pyTruth(v[6])) { __dtCall(runner, "summarize", []) }
+  __dtKeepMaster(runner)
+  return __dtResults(__dtA(runner, "failures"), __dtA(runner, "tries"), __dtA(runner, "skips"))
+}
+
+internal fun __dtRunDocstringExamples(a : PyArgs) : any? {
+  val v = __dtArgs(a, "run_docstring_examples", ["f", "globs", "verbose", "name", "compileflags", "optionflags"], 2,
+                   [false, "NoName", null, 0])
+  val finder = pyCallV(__dtFinderType, [v[2], false], ["verbose", "recurse"])
+  val runner = pyCallV(__dtRunnerType, [v[2], v[5]], ["verbose", "optionflags"])
+  for test in pyIterable(pyCallV(pyGetAttr(finder, "find"), [v[0], v[3], v[1]], ["globs"])) {
+    pyCallV(pyGetAttr(runner, "run"), [test, v[4]], ["compileflags"])
+  }
+  return null
+}
+
+fun pyDoctestModule() : PyModule {
+  val m : open Map<string, any?> = {:}
+  m["OPTIONFLAGS_BY_NAME"] = __dtFlagsByName
+  for (i, n) in __dtFlagNames.withIndex() { m[n] = 1 << i }
+  m["COMPARISON_FLAGS"] = 63
+  m["REPORTING_FLAGS"] = 1984
+  m["BLANKLINE_MARKER"] = __dtBlanklineMarker
+  m["ELLIPSIS_MARKER"] = __dtEllipsisMarker
+  m["register_optionflag"] = __pyB("register_optionflag") { a ->
+    val name = a.pos[0]
+    if (!__dtFlagsByName.has(name)) { __dtFlagsByName.set(name, 1 << __dtFlagsByName.count) }
+    __dtFlagsByName.get(name, null)
+  }
+  m["Example"] = __dtExampleType
+  m["DocTest"] = __dtDocTestType
+  m["DocTestParser"] = __dtParserType
+  m["DocTestFinder"] = __dtFinderType
+  m["DocTestRunner"] = __dtRunnerType
+  m["OutputChecker"] = __dtCheckerType
+  m["DebugRunner"] = __dtDebugRunnerType
+  m["DocTestFailure"] = __dtFailureType
+  m["UnexpectedException"] = __dtUnexpectedType
+  m["TestResults"] = __dtResultsType
+  m["master"] = null
+  m["testmod"] = __pyB("testmod") { a -> __dtTestmod(a) }
+  m["testfile"] = __pyB("testfile") { a -> __dtTestfile(a) }
+  m["run_docstring_examples"] = __pyB("run_docstring_examples") { a -> __dtRunDocstringExamples(a) }
+  val made = pyNativeModule("doctest", m)
+  __dtModuleMade = made
+  return made
+}
