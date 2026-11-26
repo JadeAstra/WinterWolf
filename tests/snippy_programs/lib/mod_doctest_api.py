@@ -184,3 +184,4 @@ got = []
 print(doctest.DocTestRunner(verbose=False).run(parser.get_doctest(NOTES, {}, "NOTES", None, 0), out=got.append), got)
 print(doctest.master is not None, type(doctest.master).__name__)
 print(doctest.TestResults(1, 2), doctest.TestResults(1, 2, skipped=3), doctest.TestResults(0, 5).attempted)
+# gc stress, built: leave out (each doctest example is compiled as it runs, uncached; built and run under GC stress it took the built check past its limit in the suite)

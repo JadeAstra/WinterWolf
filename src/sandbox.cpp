@@ -707,9 +707,10 @@ void registerSandbox(VM& vm) {
     // make(windowsPaths, diskSize, copyFrom, seed): a new sandbox, its files empty but for its
     // temporary directory, or with a directory of the real system copied in; diskSize -1 for no
     // limit; its randomness from `seed`.
-    // make(windowsPaths, diskSize, copyFrom, seed, fontsFrom)
-    def("make", 5, 5, [](VM& vm, int, Value* args) -> Value {
+    // make(windowsPaths, diskSize, copyFrom, seed, fontsFrom, hostName)
+    def("make", 5, 6, [](VM& vm, int argc, Value* args) -> Value {
         std::shared_ptr<SandboxHost> made = makeSandbox(args[0].truthy(), vm.toInt(args[1], "disk size"));
+        if (argc > 5 && !args[5].isNull()) made->hostName = vm.toStr(args[5], "host name");
         made->random.seed(static_cast<uint64_t>(vm.toInt(args[3], "seed")));
         if (!args[2].isNull()) {
             const std::string from = vm.toStr(args[2], "directory");
@@ -755,6 +756,8 @@ void registerSandbox(VM& vm) {
         return Value::null();
     });
     // The number of the sandbox the code running now is in; null on the real system.
+    // Its computer's name on its network (sandbox plan, part 1).
+    def("hostName", 1, 1, [](VM& vm, int, Value* args) -> Value { return vm.str(sandboxOf(vm, args[0])->hostName); });
     def("currentId", 0, 0, [](VM& vm, int, Value*) -> Value {
         Host& here = vm.currentHost();
         return here.isSandbox() ? Value::integer(static_cast<SandboxHost&>(here).id) : Value::null();

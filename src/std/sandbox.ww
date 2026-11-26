@@ -14,8 +14,11 @@
 // it too. Its clock moves only when the program waits, a sleep or a timer's delay taking no real
 // time, and its randomness starts from a fixed seed, so that a test runs the same every time.
 // A program started in it is one the sandbox was given (processes.add), run on a thread of its
-// own; a connection is to one of its hosts (network.host), and a ServerSocket listens on a port of
-// its own (network.connect). Its installed fonts are the system's, which nothing can change, or
+// own. Its network is its own (the sandbox plan, part 1): a ServerSocket listens on a port of its
+// own, which the program reaches by localhost, 127.0.0.1, ::1 or the sandbox's host name, and the
+// test by network.connect; a connection elsewhere is to one of its hosts (network.host); datagram
+// sockets send to its own and to the datagram hosts the test wrote (network.datagrams); Dns finds
+// those names; a Unix domain socket is at one of its files. Nothing reaches the real network. Its installed fonts are the system's, which nothing can change, or
 // those of a folder it was given (fontsFrom), so that text measures the same on every machine;
 // it has a clipboard of its own. A wait for another thread with a time limit still takes real
 // time.
@@ -41,10 +44,10 @@ class Sandbox {
   internal fun init(handle : any, paths : PathStyle) {
     this.handle = handle
     this.paths = paths
-    this.faults = Faults(handle)
+    this.network = Network(handle, __sandbox.hostName(handle))
+    this.faults = Faults(handle, network)
     this.files = SandboxFiles(handle)
     this.processes = Programs()
-    this.network = Network(handle)
   }
 
   // Process(...) and Process.run in it: the program of that name it was given, on a thread of
@@ -92,10 +95,11 @@ class Sandbox {
     // did). `diskSize` is the most its files may hold together, in bytes; past it a write fails
     // as on a full disk. A copyFrom that cannot be copied is an IllegalArgumentException.
     // Its randomness starts from `seed`. With `fontsFrom`, a directory of the real system, its
-    // installed fonts are the font files there (.ttf, .otf, .ttc) and no others.
+    // installed fonts are the font files there (.ttf, .otf, .ttc) and no others. `hostName` is its
+    // computer's name on its network (Program.hostName), which reaches the program itself.
     inline fun <T> run(paths : PathStyle = PathStyle.linux, copyFrom : FilePath? = null, diskSize : int? = null, seed : int = 1,
-                       fontsFrom : FilePath? = null, block : Sandbox.() -> T) : T {
-      val box = Sandbox(__sandbox.make(paths == PathStyle.windows, diskSize ?: -1, copyFrom?.text, seed, fontsFrom?.text), paths)
+                       fontsFrom : FilePath? = null, hostName : string = "sandbox", block : Sandbox.() -> T) : T {
+      val box = Sandbox(__sandbox.make(paths == PathStyle.windows, diskSize ?: -1, copyFrom?.text, seed, fontsFrom?.text, hostName), paths)
       __Sandboxes.add(box)
       __sandbox.enter(box.handle)
       try {
@@ -112,9 +116,13 @@ class Sandbox {
 }
 
 // What fails in a sandbox: each fault added, from then on, each time what it names is done.
-class Faults(private val handle : any) {
+class Faults(private val handle : any, private val network : Network) {
   // Makes `fault` happen from now on, each time what it names is done.
   fun add(fault : Fault) {
+    if (fault.operation == "datagrams") {
+      network.dropDatagrams(fault.path, fault.after)
+      return
+    }
     __sandbox.addFault(handle, fault.operation, fault.path, fault.after, fault.error)
   }
 }
@@ -144,37 +152,136 @@ data Fault(val operation : string, val path : string, val after : int, val error
     fun any(path : FilePath | string, error : string = "the device is not ready") : Fault => Fault("any", "$path", 0, error)
     // Connecting to the host fails.
     fun connect(host : string, error : string = "the connection timed out") : Fault => Fault("connect", host, 0, error)
+    // Looking the name up fails (Dns.lookup, and a connection by the name).
+    fun lookup(host : string, error : string = "the name server did not answer") : Fault => Fault("lookup", host, 0, error)
+    // The datagrams sent to the host are lost: every one, or every `every`th (2: the second,
+    // the fourth...), counted from when the fault is added.
+    fun datagrams(host : string, every : int = 1) : Fault {
+      if (every < 1) { throw IllegalArgumentException("every is 1 or more, not $every") }
+      return Fault("datagrams", host, every, "lost")
+    }
   }
 }
 
-// A sandbox's network: the hosts its code may connect to, each a far side written in WinterWolf, and
-// the ports its ServerSockets listen on.
-class Network(private val handle : any) {
+// A sandbox's network (M6.6.2 step 5; the sandbox plan, part 1): the program's own computer, its
+// host name and localhost, at 127.0.0.1, ::1 and 192.0.2.1; the hosts the test wrote, each a far
+// side in WinterWolf, at 192.0.2.2 and on in the order they were first named; and the test itself,
+// connecting in or sending, at 198.51.100.1. All of them are of TEST-NET, which no network routes.
+class Network(private val handle : any, internal val hostName : string) {
   internal val hosts : open Map<string, (Peer) -> unit throws Exception> = {:}
+  private val lock = Lock()
   private val ports : open Map<int, any> = {:}
   private var nextPort = 40000
+  private val datagramPorts : open Map<int, any> = {:}
+  private var nextDatagramPort = 40000
+  private val datagramHosts : open Map<string, (SentDatagram) -> unit throws Exception> = {:}
+  private val unixPaths : open Map<string, any> = {:}
+  // Each host's address, by its name without case, and back; the program's own computer apart.
+  private val addressOf : open Map<string, string> = {:}
+  private val nameOf : open Map<string, string> = {:}
+  private var nextAddress = 2
+  // Datagrams lost on purpose (Fault.datagrams): every how many, and how many sent so far, by host.
+  private val dropEvery : open Map<string, int> = {:}
+  private val sentTo : open Map<string, int> = {:}
 
   // Connecting to `name`:`port` in the sandbox runs `peer` on a thread of its own, as the far side
   // of the connection: what it reads is what the code sends, and what it writes the code reads.
   fun host(name : string, port : int, peer : (Peer) -> unit throws Exception) {
-    hosts["$name:$port"] = peer
+    lock.useKey {
+      hosts["$name:$port"] = peer
+      known(name)
+    }
+  }
+
+  // A datagram sent to `name`:`port` in the sandbox is given to `answer` as it is sent, on the
+  // sending thread, which may reply to it (SentDatagram.reply): so that what a program sends and
+  // what comes back are the same every run.
+  fun datagrams(name : string, port : int, answer : (SentDatagram) -> unit throws Exception) {
+    lock.useKey {
+      datagramHosts["${name.lower()}:$port"] = answer
+      known(name)
+    }
   }
 
   // Connects to a port a ServerSocket in the sandbox listens on, as another computer would.
   fun connect(port : int) : Socket throws IOException {
-    val listening = ports[port]
+    val listening = lock.useKey { ports[port] }
     if (listening == null or !__io.isOpen(listening)) { throw IOException("cannot connect to port $port: the connection was refused") }
-    return Socket().adopt(__io.sandboxDial(listening))
+    return Socket().adopt(__io.sandboxDial(listening, __ownAddress, __testAddress))
+  }
+
+  // Sends `data` as one datagram to `port` of the program's own, as another computer would, from
+  // `fromPort` of the test's address; lost where no datagram socket of the program's is there.
+  fun send(data : Bytes, port : int, fromPort : int = 50000) {
+    val to = lock.useKey { datagramPorts[port] }
+    if (to != null) { __io.sandboxDatagramPut(to, data, 0, data.size, __testAddress, fromPort) }
+  }
+
+  // The address `name` has in the sandbox, given to it the first time it is named.
+  private fun known(name : string) {
+    val key = name.lower()
+    if (key == "localhost" or key == hostName.lower() or addressOf[key] != null) { return }
+    val address = "192.0.2.$nextAddress"
+    nextAddress += 1
+    addressOf[key] = address
+    nameOf[address] = name
+  }
+
+  // Whether `host` is the program's own computer: its names, or an address of its own.
+  internal fun isSelf(host : string) : bool {
+    val key = host.lower()
+    if (key == "localhost" or key == hostName.lower()) { return true }
+    val literal = IpAddress.parse(host)
+    return literal != null and (literal!!.isLoopback or "$literal" == __ownAddress)
+  }
+
+  // The name a host was given by, where `host` is its address; `host` otherwise.
+  private fun hostNamed(host : string) : string {
+    val literal = IpAddress.parse(host)
+    if (literal == null) { return host }
+    return lock.useKey { nameOf["$literal"] } ?: host
+  }
+
+  // Dns.lookup in the sandbox: the program's own names, and its hosts'.
+  internal fun lookup(name : string) : List<string> throws UnknownHostException {
+    val refused = __sandbox.fault(handle, "lookup", name)
+    if (refused != null) { throw UnknownHostException("cannot look up '$name': $refused") }
+    val key = name.lower()
+    if (key == "localhost") { return ["127.0.0.1", "::1"] }
+    if (key == hostName.lower()) { return [__ownAddress] }
+    val address = lock.useKey { addressOf[key] }
+    if (address == null) { throw UnknownHostException("cannot find host '$name'") }
+    return [address!!]
+  }
+
+  // Dns.reverse in the sandbox.
+  internal fun reverse(address : string) : string? {
+    val literal = IpAddress.parse(address)
+    if (literal == null) { return null }
+    if (literal!!.isLoopback) { return "localhost" }
+    if ("$literal" == __ownAddress) { return hostName }
+    return lock.useKey { nameOf["$literal"] }
   }
 
   // Socket.connect in the sandbox.
-  internal fun connectTo(host : string, port : int) : any throws IOException {
-    val refused = __sandbox.fault(handle, "connect", host)
-    if (refused != null) { throw IOException("cannot connect to $host:$port: $refused") }
-    val peer = hosts["$host:$port"]
+  internal fun connectTo(given : string, port : int) : any throws IOException {
+    val refused = __sandbox.fault(handle, "connect", given)
+    if (refused != null) { throw IOException("cannot connect to $given:$port: $refused") }
+    // To itself: a ServerSocket of the program's own (the sandbox plan, part 1).
+    if (isSelf(given)) {
+      val listening = lock.useKey { ports[port] }
+      if (listening == null or !__io.isOpen(listening)) { throw IOException("cannot connect to $given:$port: the connection was refused") }
+      val literal = IpAddress.parse(given)
+      val to = literal != null ? "$literal" : given.lower() == "localhost" ? "127.0.0.1" : __ownAddress
+      return __io.sandboxDial(listening, to, to)
+    }
+    val looked = __sandbox.fault(handle, "lookup", given)
+    if (looked != null and IpAddress.parse(given) == null) { throw IOException("cannot look up '$given': $looked") }
+    val host = hostNamed(given)
+    val peer = lock.useKey { hosts["$host:$port"] }
     if (peer == null) {
-      if (hosts.keys.any { it.startsWith("$host:") }) { throw IOException("cannot connect to $host:$port: the connection was refused") }
-      throw IOException("cannot find host '$host'")
+      if (lock.useKey { hosts.keys.any { it.startsWith("$host:") } }) { throw IOException("cannot connect to $given:$port: the connection was refused") }
+      throw IOException("cannot find host '$given'")
     }
     val ends = __io.sandboxSocketPair(host, port)
     val far = Peer(Socket().adopt(ends[1]), ends[1])
@@ -191,15 +298,131 @@ class Network(private val handle : any) {
   }
 
   // A ServerSocket in the sandbox: a port of its own, 0 for the next free one.
-  internal fun listen(port : int) : any {
-    var chosen = port
-    if (chosen == 0) {
-      chosen = nextPort
-      nextPort += 1
+  internal fun listen(port : int) : any throws IOException {
+    return lock.useKey {
+      var chosen = port
+      if (chosen == 0) {
+        while (ports[nextPort] != null and __io.isOpen(ports[nextPort]!!)) { nextPort += 1 }
+        chosen = nextPort
+        nextPort += 1
+      }
+      val had = ports[chosen]
+      if (had != null and __io.isOpen(had!!)) { throw IOException("cannot listen on port $chosen: the address is already in use") }
+      val listening = __io.sandboxListen(chosen)
+      ports[chosen] = listening
+      listening
     }
-    val listening = __io.sandboxListen(chosen)
-    ports[chosen] = listening
-    return listening
+  }
+
+  // A DatagramSocket in the sandbox: a port of its own, 0 for the next free one; at an address of
+  // the program's own computer, or every one.
+  internal fun openDatagram(port : int, bindAddress : string?) : any throws IOException {
+    if (port < 0 or port > 65535) { throw IllegalArgumentException("a port is from 0 to 65535, not $port") }
+    if (bindAddress != null) {
+      val literal = IpAddress.parse(bindAddress!!)
+      if (literal == null) { throw IOException("'$bindAddress' is not an address for a datagram socket") }
+      if (!(literal!!.isAny or isSelf(bindAddress!!))) {
+        throw IOException("cannot open a datagram socket at port $port: '$bindAddress' is not an address of this computer")
+      }
+    }
+    return lock.useKey {
+      var chosen = port
+      if (chosen == 0) {
+        while (datagramPorts[nextDatagramPort] != null and __io.isOpen(datagramPorts[nextDatagramPort]!!)) { nextDatagramPort += 1 }
+        chosen = nextDatagramPort
+        nextDatagramPort += 1
+      }
+      val had = datagramPorts[chosen]
+      if (had != null and __io.isOpen(had!!)) { throw IOException("cannot open a datagram socket at port $chosen: the address is already in use") }
+      val made = __io.sandboxDatagramOpen(chosen, bindAddress)
+      datagramPorts[chosen] = made
+      made
+    }
+  }
+
+  // DatagramSocket.send in the sandbox: to a datagram socket of the program's own, or to one of the
+  // test's datagram hosts, which answers at once; lost where nothing is there, as UDP's are.
+  internal fun sendDatagram(from : any, fromPort : int, data : Bytes, offset : int, size : int, to : SocketAddress) throws IOException {
+    if (offset < 0 or size < 0 or offset > data.size or size > data.size - offset) {
+      throw IndexOutOfBoundsException("$size bytes from $offset do not fit in bytes of size ${data.size}")
+    }
+    if (size > 65507) { throw IOException("cannot send a datagram of $size bytes: the most one carries is 65507") }
+    val address = "${to.address}"
+    if (isSelf(address)) {
+      val target = lock.useKey { datagramPorts[to.port] }
+      if (target != null) { __io.sandboxDatagramPut(target, data, offset, size, to.address.isLoopback ? address : __ownAddress, fromPort) }
+      return
+    }
+    val host = hostNamed(address)
+    if (dropped(host)) { return }
+    val answer = lock.useKey { datagramHosts["${host.lower()}:${to.port}"] }
+    if (answer == null) { return }
+    val sent = SentDatagram(data.copyInto(Bytes(size), 0, offset, offset + size), SocketAddress(IpAddress(__ownAddress), fromPort), from, SocketAddress(to.address, to.port))
+    try {
+      answer(sent)
+    } catch (e : __ProgramKilled) {
+    } catch (e) {
+    }
+  }
+
+  // Whether this datagram to `host` is one Fault.datagrams loses.
+  private fun dropped(host : string) : bool {
+    return lock.useKey {
+      val key = host.lower()
+      val every = dropEvery[key]
+      if (every == null) {
+        false
+      } else {
+        val n = (sentTo[key] ?: 0) + 1
+        sentTo[key] = n
+        n % every!! == 0
+      }
+    }
+  }
+
+  internal fun dropDatagrams(host : string, every : int) {
+    lock.useKey {
+      dropEvery[host.lower()] = every
+      sentTo[host.lower()] = 0
+    }
+  }
+
+  // A ServerSocket at a Unix domain socket's file in the sandbox: the file is made, as the system
+  // makes it, and goes as the socket is closed.
+  internal fun listenUnix(path : FilePath) : any throws IOException {
+    val key = path.absolute.text
+    return lock.useKey {
+      val had = unixPaths[key]
+      if (had != null and __io.isOpen(had!!)) { throw IOException("cannot listen at ${path.text}: the address is already in use") }
+      path.deleteIfExists()
+      path.writeBytes(Bytes(0))
+      val listening = __io.sandboxListen(0, key)
+      unixPaths[key] = listening
+      listening
+    }
+  }
+
+  // A connection to a Unix domain socket's file in the sandbox.
+  internal fun connectUnix(path : FilePath) : any throws IOException {
+    val listening = lock.useKey { unixPaths[path.absolute.text] }
+    if (listening == null or !__io.isOpen(listening)) {
+      throw IOException("cannot connect to ${path.text}: " + (path.exists() ? "the connection was refused" : "no such file"))
+    }
+    return __io.sandboxDial(listening, null, null)
+  }
+}
+
+// The address of the program's own computer on a sandbox's network, and of the test.
+internal val __ownAddress = "192.0.2.1"
+internal val __testAddress = "198.51.100.1"
+
+// A datagram sent to one of a sandbox's datagram hosts, as the host's lambda sees it: its bytes,
+// where it came from, and a way to answer it.
+class SentDatagram(val data : Bytes, val from : SocketAddress, private val sender : any, private val at : SocketAddress) {
+  // Sends `bytes` back to where it came from, from the host's address and port.
+  fun reply(bytes : Bytes) throws IOException {
+    if (bytes.size > 65507) { throw IOException("cannot send a datagram of ${bytes.size} bytes: the most one carries is 65507") }
+    __io.sandboxDatagramPut(sender, bytes, 0, bytes.size, "${at.address}", at.port)
   }
 }
 
@@ -336,7 +559,8 @@ object __Sandboxes {
 
 // What Sandbox is built on (sandbox.cpp), declared with its types and what it throws.
 external object __sandbox {
-  fun make(windowsPaths : bool, diskSize : int, copyFrom : string?, seed : int, fontsFrom : string?) : any
+  fun make(windowsPaths : bool, diskSize : int, copyFrom : string?, seed : int, fontsFrom : string?, hostName : string? = null) : any
+  fun hostName(sandbox : any) : string
   fun advance(sandbox : any, nanoseconds : int)
   fun enter(sandbox : any)
   fun leave()

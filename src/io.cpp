@@ -279,6 +279,10 @@ private:
     int64_t timeout_ = 0;
 };
 
+// The address a sandbox's program has on its network, as its peers see it (sandbox plan, part 1):
+// 192.0.2.1, of TEST-NET-1, which no network routes; its hosts are 192.0.2.2 and on.
+const char* const kSandboxOwnAddress = "192.0.2.1";
+
 // A port a program listens on in a sandbox: the connections made to it, waiting for accept.
 struct SandboxListener {
     std::mutex mutex;
@@ -286,6 +290,27 @@ struct SandboxListener {
     std::deque<std::shared_ptr<Stream>> waiting;
     bool closed = false;
     int port = 0;
+    std::string path;  // a Unix domain socket's, at the sandbox's file (sandbox plan, part 1)
+};
+
+// A datagram socket in a sandbox (sandbox plan, part 1): what was sent to its port, each datagram
+// whole with where it came from, waiting to be received. What is sent in a sandbox arrives as it
+// is sent (sandbox.ww routes it), so a receive with a time limit and nothing waiting is up at once,
+// by the sandbox's clock, as a read of a connection whose far side waits for ever is.
+struct SandboxDatagrams {
+    struct Datagram {
+        std::string data;
+        std::string from;
+        int fromPort = 0;
+    };
+    std::mutex mutex;
+    std::condition_variable changed;
+    std::deque<Datagram> waiting;
+    bool closed = false;
+    int port = 0;
+    std::string address;         // the address it was made at, "" for every one
+    int64_t timeoutMs = 0;       // receive's time limit, 0 for none
+    std::shared_ptr<Host> host;  // whose clock that limit moves on
 };
 
 // A program of a sandbox's: a WinterWolf thread running what the test declared, its end told here.
@@ -488,6 +513,8 @@ struct Stream {
     std::shared_ptr<SimulatedProcess> simulated;
     // A sandbox's port a program listens on, for a Listener (step 5).
     std::shared_ptr<SandboxListener> listener;
+    // A sandbox's datagram socket, for a Datagram stream (sandbox plan, part 1).
+    std::shared_ptr<SandboxDatagrams> datagrams;
 
     explicit Stream(Kind k) : kind(k) {}
 
@@ -508,6 +535,12 @@ struct Stream {
             std::lock_guard<std::mutex> hold(listener->mutex);
             listener->closed = true;
             listener->changed.notify_all();
+            return;
+        }
+        if (datagrams != nullptr) {
+            std::lock_guard<std::mutex> hold(datagrams->mutex);
+            datagrams->closed = true;
+            datagrams->changed.notify_all();
             return;
         }
         if (isSocket()) {
@@ -702,6 +735,8 @@ struct Stream {
     std::shared_ptr<SimulatedProcess> simulated;
     // A sandbox's port a program listens on, for a Listener (step 5).
     std::shared_ptr<SandboxListener> listener;
+    // A sandbox's datagram socket, for a Datagram stream (sandbox plan, part 1).
+    std::shared_ptr<SandboxDatagrams> datagrams;
 
     explicit Stream(Kind k) : kind(k) {}
 
@@ -723,6 +758,12 @@ struct Stream {
             std::lock_guard<std::mutex> hold(listener->mutex);
             listener->closed = true;
             listener->changed.notify_all();
+            return;
+        }
+        if (datagrams != nullptr) {
+            std::lock_guard<std::mutex> hold(datagrams->mutex);
+            datagrams->closed = true;
+            datagrams->changed.notify_all();
             return;
         }
         if (fd < 0) return;
@@ -3025,6 +3066,13 @@ void registerIo(VM& vm) {
             list->values().push_back(Value::null());
             return Value::object(list);
         }
+        if (s->datagrams != nullptr) {
+            list->values().push_back(Value::integer(s->datagrams->port));
+            list->values().push_back(Value::null());
+            list->values().push_back(Value::null());
+            list->values().push_back(vm.str(s->datagrams->address.empty() ? std::string("::") : s->datagrams->address));
+            return Value::object(list);
+        }
         int port = 0;
         list->values().push_back(localPort(*s, port) ? Value::integer(port) : Value::null());
         std::string host;
@@ -3087,6 +3135,7 @@ void registerIo(VM& vm) {
     def("sendDatagram", 6, 6, [](VM& vm, int, Value* args) -> Value {
         auto s = streamOf(vm, args[0]);
         if (s->kind != Stream::Kind::Datagram) throw vm.runtimeError(Thrown::IllegalArgumentException, "not a datagram socket");
+        if (s->datagrams != nullptr) throw vm.runtimeError(Thrown::IllegalStateException, "a sandbox's datagram is sent through the sandbox");
         if (!args[1].isObjType(ObjType::Bytes)) throw vm.runtimeError(Thrown::ClassCastException, "a datagram is Bytes, not " + vm.typeName(args[1]));
         const ObjBytes* bytes = asBytes(args[1]);
         const int64_t offset = vm.toInt(args[2], "offset");
@@ -3112,6 +3161,38 @@ void registerIo(VM& vm) {
         const int64_t max = vm.toInt(args[1], "size");
         if (max < 0 || max > 65535) throw vm.runtimeError(Thrown::IllegalArgumentException, "a datagram holds from 0 to 65535 bytes, not " + std::to_string(max));
         auto out = std::make_shared<Outcome>();
+        if (s->datagrams != nullptr) {
+            // A sandbox's (sandbox plan, part 1): the next one sent to it; none waiting and a time
+            // limit set, the limit is up at once and the sandbox's clock moves on by it.
+            std::shared_ptr<SandboxDatagrams> d = s->datagrams;
+            return vm.blocking([=] {
+                                   std::unique_lock<std::mutex> hold(d->mutex);
+                                   if (d->waiting.empty() && !d->closed && d->timeoutMs > 0) {
+                                       if (d->host != nullptr && d->host->isSandbox()) static_cast<SandboxHost&>(*d->host).advance(d->timeoutMs * 1000000);
+                                       out->error = "the read timed out";
+                                       out->timedOut = true;
+                                       return;
+                                   }
+                                   d->changed.wait(hold, [&] { return !d->waiting.empty() || d->closed; });
+                                   if (d->closed) {
+                                       out->error = "the socket is closed";
+                                       return;
+                                   }
+                                   SandboxDatagrams::Datagram got = std::move(d->waiting.front());
+                                   d->waiting.pop_front();
+                                   out->data = got.data.substr(0, static_cast<size_t>(max));
+                                   out->address = got.from;
+                                   out->number = got.fromPort;
+                               },
+                               [out](VM& vm) -> Value {
+                                   if (!out->error.empty()) throw ioError(vm, *out);
+                                   const Value data = bytesValue(vm, out->data);
+                                   TempRoot keepData(vm, data);
+                                   const Value from = vm.str(out->address);
+                                   TempRoot keepFrom(vm, from);
+                                   return Value::object(newList(vm, {data, from, Value::integer(out->number)}));
+                               });
+        }
         return vm.blocking([=] { receiveDatagram(*s, static_cast<size_t>(max), *out); },
                            [out](VM& vm) -> Value {
                                if (!out->error.empty()) throw ioError(vm, *out);
@@ -3127,6 +3208,11 @@ void registerIo(VM& vm) {
     def("socketTimeout", 2, 2, [](VM& vm, int, Value* args) -> Value {
         const auto s = streamOf(vm, args[0]);
         const int64_t limit = std::max<int64_t>(vm.toInt(args[1], "time limit"), 0);
+        if (s->datagrams != nullptr) {
+            std::lock_guard<std::mutex> hold(s->datagrams->mutex);
+            s->datagrams->timeoutMs = limit;
+            return Value::null();
+        }
         if (s->channel != nullptr) s->channel->setReadTimeout(limit);
         else setReadTimeout(*s, limit);
         return Value::null();
@@ -3142,7 +3228,8 @@ void registerIo(VM& vm) {
 
     // ---- A sandbox's network (M6.6.2 step 5); only in one ----
 
-    // A connection to `host`:`port` in a sandbox: [this program's end, the far side's end].
+    // A connection to `host`:`port` in a sandbox: [this program's end, the far side's end]. The far
+    // side sees the program at the sandbox's own address (sandbox plan, part 1).
     def("sandboxSocketPair", 2, 2, [](VM& vm, int, Value* args) -> Value {
         if (!vm.currentHost().isSandbox()) throw vm.runtimeError(Thrown::IllegalStateException, "a sandbox's connection is made in a sandbox");
         static std::atomic<int> nextPort{50000};
@@ -3154,20 +3241,27 @@ void registerIo(VM& vm) {
         auto ours = std::make_shared<Stream>(Stream::Kind::Socket);
         ours->channel = std::make_shared<SocketEnd>(link, 0, host, port, local);
         auto theirs = std::make_shared<Stream>(Stream::Kind::Socket);
-        theirs->channel = std::make_shared<SocketEnd>(link, 1, "10.0.0.2", local, port);
+        theirs->channel = std::make_shared<SocketEnd>(link, 1, kSandboxOwnAddress, local, port);
         return Value::object(newList(vm, {Value::integer(keep(ours)), Value::integer(keep(theirs))}));
     });
-    // A port a program listens on in a sandbox: a Listener stream.
-    def("sandboxListen", 1, 1, [](VM& vm, int, Value* args) -> Value {
+    // A port a program listens on in a sandbox: a Listener stream; with `path`, a Unix domain
+    // socket's at that file of the sandbox's (sandbox plan, part 1).
+    def("sandboxListen", 1, 2, [](VM& vm, int argc, Value* args) -> Value {
         if (!vm.currentHost().isSandbox()) throw vm.runtimeError(Thrown::IllegalStateException, "a sandbox's port is made in a sandbox");
         auto made = std::make_shared<Stream>(Stream::Kind::Listener);
         made->listener = std::make_shared<SandboxListener>();
         made->listener->port = static_cast<int>(vm.toInt(args[0], "port"));
+        if (argc > 1 && !args[1].isNull()) {
+            made->listener->path = vm.toStr(args[1], "path");
+            made->unixPath = made->listener->path;
+        }
         return Value::integer(keep(made));
     });
     // A connection made to a port the program listens on: the end of what connects; the other is
-    // the next accept()'s.
-    def("sandboxDial", 1, 1, [](VM& vm, int, Value* args) -> Value {
+    // the next accept()'s. `to` is the address the connecting end names its far side by, `from`
+    // the address the accepted end sees it come from: the program's own (127.0.0.1) where it
+    // connects to itself, the test's machine where network.connect does (sandbox plan, part 1).
+    def("sandboxDial", 1, 3, [](VM& vm, int argc, Value* args) -> Value {
         const auto listening = streamOf(vm, args[0]);
         if (listening->listener == nullptr) throw vm.runtimeError(Thrown::IllegalArgumentException, "not a sandbox's port");
         SandboxListener& l = *listening->listener;
@@ -3175,10 +3269,14 @@ void registerIo(VM& vm) {
         link->host = vm.currentHostShared();
         static std::atomic<int> nextPort{60000};
         const int from = nextPort++;
+        const std::string toAddress = argc > 1 && !args[1].isNull() ? vm.toStr(args[1], "address") : std::string("127.0.0.1");
+        const std::string fromAddress = argc > 2 && !args[2].isNull() ? vm.toStr(args[2], "address") : std::string("127.0.0.1");
         auto ours = std::make_shared<Stream>(Stream::Kind::Socket);
-        ours->channel = std::make_shared<SocketEnd>(link, 0, "127.0.0.1", l.port, from);
+        ours->channel = std::make_shared<SocketEnd>(link, 0, toAddress, l.port, from);
+        ours->unixPath = l.path;
         auto served = std::make_shared<Stream>(Stream::Kind::Socket);
-        served->channel = std::make_shared<SocketEnd>(link, 1, "10.0.0.2", from, l.port);
+        served->channel = std::make_shared<SocketEnd>(link, 1, fromAddress, from, l.port);
+        served->unixPath = l.path;
         {
             std::lock_guard<std::mutex> hold(l.mutex);
             if (l.closed) throw vm.errorOf("IOException", "cannot connect to port " + std::to_string(l.port) + ": the connection was refused");
@@ -3186,6 +3284,40 @@ void registerIo(VM& vm) {
             l.changed.notify_all();
         }
         return Value::integer(keep(ours));
+    });
+    // A datagram socket at `port` of a sandbox (sandbox plan, part 1); `address` as the program
+    // gave it, null for every one.
+    def("sandboxDatagramOpen", 2, 2, [](VM& vm, int, Value* args) -> Value {
+        if (!vm.currentHost().isSandbox()) throw vm.runtimeError(Thrown::IllegalStateException, "a sandbox's datagram socket is made in a sandbox");
+        auto made = std::make_shared<Stream>(Stream::Kind::Datagram);
+        made->datagrams = std::make_shared<SandboxDatagrams>();
+        made->datagrams->port = static_cast<int>(vm.toInt(args[0], "port"));
+        made->datagrams->address = args[1].isNull() ? std::string() : vm.toStr(args[1], "address");
+        made->datagrams->host = vm.currentHostShared();
+        return Value::integer(keep(made));
+    });
+    // A datagram arrives at a sandbox's datagram socket: `count` of the bytes from `offset`, from
+    // `from`:`fromPort`. False where the socket is closed (the datagram is lost, as UDP's are).
+    def("sandboxDatagramPut", 6, 6, [](VM& vm, int, Value* args) -> Value {
+        const auto s = findStream(args[0]);
+        if (s == nullptr || s->datagrams == nullptr) return Value::boolean(false);
+        if (!args[1].isObjType(ObjType::Bytes)) throw vm.runtimeError(Thrown::ClassCastException, "a datagram is Bytes, not " + vm.typeName(args[1]));
+        const ObjBytes* bytes = asBytes(args[1]);
+        const int64_t offset = vm.toInt(args[2], "offset");
+        const int64_t count = vm.toInt(args[3], "count");
+        const int64_t size = static_cast<int64_t>(bytes->data.size());
+        if (offset < 0 || count < 0 || offset > size || count > size - offset)
+            throw vm.runtimeError(Thrown::IndexOutOfBoundsException, std::to_string(count) + " bytes from " + std::to_string(offset) + " do not fit in bytes of size " + std::to_string(size));
+        SandboxDatagrams& d = *s->datagrams;
+        std::lock_guard<std::mutex> hold(d.mutex);
+        if (d.closed) return Value::boolean(false);
+        SandboxDatagrams::Datagram got;
+        got.data.assign(reinterpret_cast<const char*>(bytes->data.data()) + offset, static_cast<size_t>(count));
+        got.from = vm.toStr(args[4], "address");
+        got.fromPort = static_cast<int>(vm.toInt(args[5], "port"));
+        d.waiting.push_back(std::move(got));
+        d.changed.notify_all();
+        return Value::boolean(true);
     });
     // The connection is reset: what either end does with it next fails.
     def("sandboxReset", 1, 1, [](VM& vm, int, Value* args) -> Value {

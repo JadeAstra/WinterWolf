@@ -475,10 +475,12 @@ class Socket : AutoCloseable {
   fun connect(to : SocketAddress, timeout : Duration? = null) : Socket throws IOException => connect("${to.address}", to.port, timeout)
 
   // To the Unix domain socket whose file is `path` (2026-11-19); with a time limit, gives up
-  // when it runs out. Not in a sandbox, which reaches no socket but its own (an IOException).
+  // when it runs out. In a sandbox, a socket of its own at that file (the sandbox plan, part 1).
   fun connect(path : FilePath, timeout : Duration? = null) : Socket throws IOException {
     if (handle != null) { throw IOException("the socket is already connected") }
-    adopt(__io.connectUnix(path.text, timeout?.waitMilliseconds))
+    // In a sandbox, a socket of its own at that file (the sandbox plan, part 1).
+    val box = Sandbox.current
+    adopt(box == null ? __io.connectUnix(path.text, timeout?.waitMilliseconds) : box.network.connectUnix(path))
     return this
   }
 
@@ -575,12 +577,20 @@ class ServerSocket : AutoCloseable {
   fun init(port : int | FilePath = 0, backlog : int = 50, bindAddress : (string | IpAddress)? = null) throws IOException {
     if (port is FilePath) {
       if (bindAddress != null) { throw IllegalArgumentException("a Unix domain socket listens at its file, with no address to bind") }
-      // Not in a sandbox, which reaches no socket but its own (an IOException).
-      this.handle = __io.listenUnix((port as FilePath).text, backlog)
+      // In a sandbox, at the sandbox's file (the sandbox plan, part 1).
+      val inBox = Sandbox.current
+      this.handle = inBox == null ? __io.listenUnix((port as FilePath).text, backlog) : inBox.network.listenUnix(port as FilePath)
       return
     }
-    // In a sandbox, a port of its own, which its network.connect reaches (M6.6.2).
+    // In a sandbox, a port of its own, which the program reaches by localhost and its
+    // network.connect by its number (M6.6.2; the sandbox plan, part 1).
     val box = Sandbox.current
+    if (box != null and bindAddress != null) {
+      val text = "$bindAddress"
+      val literal = IpAddress.parse(text)
+      if (literal == null) { throw IOException("'$text' is not an address to listen on") }
+      if (!(literal!!.isAny or box.network.isSelf(text))) { throw IOException("cannot listen on port $port: '$text' is not an address of this computer") }
+    }
     this.handle = box == null ? __io.listen(port as int, bindAddress == null ? null : "$bindAddress", backlog) : box.network.listen(port as int)
   }
 
@@ -602,9 +612,14 @@ class ServerSocket : AutoCloseable {
   // Waits for a connection and gives it.
   fun accept() : Socket throws IOException => Socket().adopt(__io.accept(handle))
 
-  // Stops listening. A thread waiting in accept() gets an IOException.
+  // Stops listening. A thread waiting in accept() gets an IOException. A Unix domain socket's
+  // file goes with it (in a sandbox, the sandbox's; the system removes its own).
   override fun close() {
+    val file = Sandbox.current != null and __io.isOpen(handle) ? __io.socketPath(handle) : null
     __io.close(handle)
+    if (file != null) {
+      try { FilePath(file!!).deleteIfExists() } catch (e : IOException) {}
+    }
   }
 }
 
@@ -627,8 +642,10 @@ external object __io {
   fun sandboxEnded(process : any, code : int)
   fun sandboxHang(process : any)
   fun sandboxSocketPair(host : string, port : int) : List<any>
-  fun sandboxListen(port : int) : any
-  fun sandboxDial(listener : any) : any throws IOException
+  fun sandboxListen(port : int, path : string? = null) : any
+  fun sandboxDial(listener : any, to : string? = null, from : string? = null) : any throws IOException
+  fun sandboxDatagramOpen(port : int, address : string?) : any
+  fun sandboxDatagramPut(handle : any, data : Bytes, offset : int, count : int, from : string, fromPort : int) : bool
   fun sandboxReset(socket : any)
   fun sandboxSocketHang(socket : any)
   fun open(path : string, mode : string) : any throws IOException

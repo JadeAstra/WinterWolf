@@ -576,9 +576,10 @@ void registerGlobals(VM& vm) {
         return Value::integer(static_cast<int64_t>(getpid()));
 #endif
     });
-    // The computer's name on the network (Program.hostName); "sandbox" in a sandbox.
+    // The computer's name on the network (Program.hostName); in a sandbox, the one it was made
+    // with, "sandbox" unless given (sandbox plan, part 1).
     vm.defineNative("__hostName", 0, 0, [](VM& vm, int, Value*) -> Value {
-        if (vm.currentHost().isSandbox()) return vm.str("sandbox");
+        if (Host& host = vm.currentHost(); host.isSandbox()) return vm.str(static_cast<SandboxHost&>(host).hostName);
 #ifdef _WIN32
         wchar_t name[256];
         DWORD size = 256;

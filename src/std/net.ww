@@ -160,20 +160,24 @@ data SocketAddress(val address : IpAddress, val port : int) {
 //   print(Dns.reverse(IpAddress.loopback))          // this machine's name is Program.hostName
 //
 // Records of DNS's own (MX, TXT and the rest) are not the resolver's to give: a program that
-// needs them speaks DNS over a DatagramSocket. Not in a sandbox, whose network has no names to
-// look up (an IOException).
+// needs them speaks DNS over a DatagramSocket. In a sandbox, its names: the program's own and the
+// hosts the test wrote (the sandbox plan, part 1).
 object Dns {
   // The addresses `host` is at, each once; an address written as text is its own answer. An
   // UnknownHostException, an IOException, where the name is not found.
   fun lookup(host : string) : List<IpAddress> throws UnknownHostException {
     val literal = IpAddress.parse(host)
     if (literal != null) { return [literal!!] }
-    return __io.lookup(host).map { IpAddress(it) }
+    val box = Sandbox.current
+    return (box == null ? __io.lookup(host) : box.network.lookup(host)).map { IpAddress(it) }
   }
   // The address the system prefers of those `host` is at; an UnknownHostException where none.
   fun lookupFirst(host : string) : IpAddress throws UnknownHostException => lookup(host)[0]
   // The name the address has, as the resolver gives it; null where it has none.
-  fun reverse(address : IpAddress) : string? => __io.reverseLookup("$address")
+  fun reverse(address : IpAddress) : string? {
+    val box = Sandbox.current
+    return box == null ? __io.reverseLookup("$address") : box.network.reverse("$address")
+  }
 }
 
 // A UDP socket: datagrams sent and received whole, each on its own, with no connection (Java's
@@ -189,20 +193,32 @@ object Dns {
 //
 // Port 0 lets the system pick a free one (see localPort). With no address it takes datagrams
 // at every address of this machine, IPv4 and IPv6; IpAddress.loopback keeps it to programs on
-// this machine. receive() waits on the thread it runs on, as a socket's read does. Not in a
-// sandbox, whose network has TCP alone (an IOException).
+// this machine. receive() waits on the thread it runs on, as a socket's read does. In a sandbox,
+// a port of its sandbox's network (the sandbox plan, part 1): what is sent to its own computer
+// arrives as it is sent, and a datagram host the test wrote answers before send returns, so a
+// receive with a readTimeout and nothing waiting is up at once, by the sandbox's clock.
 class DatagramSocket : AutoCloseable {
   private val handle : any
   private var readLimit : Duration? = null
+  private val box : Sandbox?
 
   fun init(port : int = 0, bindAddress : (string | IpAddress)? = null) throws IOException {
-    this.handle = __io.openDatagram(port, bindAddress == null ? null : "$bindAddress")
+    this.box = Sandbox.current
+    val inBox = box
+    this.handle = inBox == null ? __io.openDatagram(port, bindAddress == null ? null : "$bindAddress")
+                                : inBox.network.openDatagram(port, bindAddress == null ? null : "$bindAddress")
   }
 
   // Sends `size` of the bytes from `offset` as one datagram to `to`. It does not wait for it
   // to arrive, nor say whether it did. An IOException where the system will not send it (too
   // large, say: 65,507 bytes is the most IPv4 carries).
   fun send(data : Bytes, to : SocketAddress, offset : int = 0, size : int = data.size - offset) throws IOException {
+    val inBox = box
+    if (inBox != null) {
+      if (!__io.isOpen(handle)) { throw IOException("the socket is closed") }
+      inBox.network.sendDatagram(handle, localPort, data, offset, size, to)
+      return
+    }
     __io.sendDatagram(handle, data, offset, size, "${to.address}", to.port)
   }
 

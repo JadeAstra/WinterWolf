@@ -1,6 +1,9 @@
-// A sandbox's network (M6.6.2 step 5): a connection is to one of its hosts, a far side written in
-// WinterWolf on a thread of its own; a ServerSocket listens on a port of its own; nothing reaches the
-// network.
+// A sandbox's network (M6.6.2 step 5; the sandbox plan, part 1): a connection is to one of its
+// hosts, a far side written in WinterWolf on a thread of its own, or to the program itself; a
+// ServerSocket listens on a port of its own; datagrams go to the program's own sockets and to
+// datagram hosts the test wrote; names are the sandbox's; a Unix domain socket is at one of its
+// files; nothing reaches the network (the system's own calls refuse a sandbox's code, should any
+// path lead there).
 Sandbox.run {
   network.host("example.test", 80) { peer ->
     val request = peer.reader.readLine()
@@ -65,4 +68,91 @@ Sandbox.run {
   val port = server.localPort
   server.close()
   try { network.connect(port) } catch (e : IOException) { print(e.message) }   // expect: cannot connect to port 40000: the connection was refused
+}
+
+// The program connects to itself, by every name and address its computer has (the sandbox plan,
+// part 1), and says where it is from: 127.0.0.1, ::1, or its own address by its own name.
+Sandbox.run(hostName = "box1") {
+  print(Program.hostName)                                     // expect: box1
+  val server = ServerSocket(0)
+  val serving = thread {
+    for i in 0..<4 {
+      server.accept().use { c -> c.writer.write("hi ${c.reader.readLine()} from ${c.remoteAddress}\n") }
+    }
+  }
+  for host in ["localhost", "127.0.0.1", "::1", "box1"] {
+    Socket(host, server.localPort).use { s ->
+      s.writer.write("$host\n")
+      print(s.reader.readLine(), s.remoteAddress, s.port)
+    }
+  }
+  // expect: hi localhost from 127.0.0.1 127.0.0.1 40000
+  // expect: hi 127.0.0.1 from 127.0.0.1 127.0.0.1 40000
+  // expect: hi ::1 from ::1 ::1 40000
+  // expect: hi box1 from 192.0.2.1 192.0.2.1 40000
+  serving.get()
+  try { Socket("localhost", 1) } catch (e : IOException) { print(e.message) }   // expect: cannot connect to localhost:1: the connection was refused
+  try { ServerSocket(server.localPort) } catch (e : IOException) { print(e.message) }   // expect: cannot listen on port 40000: the address is already in use
+  try { ServerSocket(0, bindAddress = "203.0.113.9") } catch (e : IOException) { print(e.message) }   // expect: cannot listen on port 0: '203.0.113.9' is not an address of this computer
+  ServerSocket(0, bindAddress = IpAddress.loopback).use { print(it.localPort) }   // expect: 40001
+  server.close()
+
+  // Names: its own, and its hosts', in the order made, both ways.
+  network.host("example.test", 80) { peer -> peer.send("ok\n"); peer.socket.close() }
+  network.datagrams("dns.test", 53) { d -> d.reply("answer to ${d.data.decodeToString()} from ${d.from.address}".toBytes()) }
+  print(Dns.lookup("localhost"), Dns.lookup("box1"), Dns.lookup("example.test"), Dns.lookup("DNS.test"))   // expect: [127.0.0.1, ::1] [192.0.2.1] [192.0.2.2] [192.0.2.3]
+  print(Dns.reverse(IpAddress("192.0.2.2")), Dns.reverse(IpAddress.loopback), Dns.reverse(IpAddress("192.0.2.1")), Dns.reverse(IpAddress("192.0.2.99")))   // expect: example.test localhost box1 null
+  try { Dns.lookup("nowhere.test") } catch (e : UnknownHostException) { print(e.message) }   // expect: cannot find host 'nowhere.test'
+  Socket("${Dns.lookupFirst("example.test")}", 80).use { s -> print(s.reader.readLine()) }   // expect: ok
+
+  // Datagrams: to itself, to a datagram host, from the test; a time limit by the sandbox's clock;
+  // every second one lost.
+  DatagramSocket(0, IpAddress.loopback).use { a ->
+    DatagramSocket().use { b ->
+      print(a.localPort, b.localPort, a.localAddress, b.localAddress)   // expect: 40000 40001 127.0.0.1 ::
+      a.send("ping".toBytes(), SocketAddress(IpAddress.loopback, b.localPort))
+      val got = b.receive()
+      print(got.data.decodeToString(), got.from)              // expect: ping 127.0.0.1:40000
+      b.send("pong!".toBytes(), got.from, offset = 1, size = 3)
+      print(a.receive().data.decodeToString())                // expect: ong
+      a.send("query".toBytes(), SocketAddress(Dns.lookupFirst("dns.test"), 53))
+      val answer = a.receive(maxSize = 9)
+      print(answer.data.decodeToString(), answer.from)        // expect: answer to 192.0.2.3:53
+      a.readTimeout = 2.seconds
+      val start = clock()
+      try { a.receive() } catch (e : SocketTimeoutException) { print(e.message, clock() - start) }   // expect: the read timed out 2.0
+      network.send("from the test".toBytes(), b.localPort)
+      val t = b.receive()
+      print(t.data.decodeToString(), t.from)                  // expect: from the test 198.51.100.1:50000
+      a.send("nobody".toBytes(), SocketAddress(IpAddress.loopback, 9))   // lost: no socket there
+      faults.add(Fault.datagrams("dns.test", every = 2))
+      for i in 0..<4 {
+        a.send("q$i".toBytes(), SocketAddress(IpAddress("192.0.2.3"), 53))
+        try { print(a.receive().data.decodeToString()) } catch (e : SocketTimeoutException) { print("lost q$i") }
+      }
+      // expect: answer to q0 from 192.0.2.1
+      // expect: lost q1
+      // expect: answer to q2 from 192.0.2.1
+      // expect: lost q3
+      try { a.send(Bytes(65508), SocketAddress(IpAddress.loopback, b.localPort)) } catch (e : IOException) { print(e.message) }   // expect: cannot send a datagram of 65508 bytes: the most one carries is 65507
+      try { DatagramSocket(b.localPort) } catch (e : IOException) { print(e.message) }   // expect: cannot open a datagram socket at port 40001: the address is already in use
+    }
+  }
+  try { DatagramSocket(0, IpAddress("8.8.8.8")) } catch (e : IOException) { print(e.message) }   // expect: cannot open a datagram socket at port 0: '8.8.8.8' is not an address of this computer
+
+  // A Unix domain socket at a file of the sandbox's, made as it listens and gone as it closes.
+  FilePath("/run").mkdir()
+  val unix = ServerSocket(FilePath("/run/app.sock"))
+  print(FilePath("/run/app.sock").exists(), unix.path)        // expect: true /run/app.sock
+  val answering = thread { unix.accept().use { c -> c.writer.write("unix ${c.reader.readLine()}\n") } }
+  Socket(FilePath("/run/app.sock")).use { s -> s.writer.write("hello\n"); print(s.reader.readLine()) }   // expect: unix hello
+  answering.get()
+  unix.close()
+  print(FilePath("/run/app.sock").exists())                   // expect: false
+  try { Socket(FilePath("/run/app.sock")) } catch (e : IOException) { print(e.message) }   // expect: cannot connect to /run/app.sock: no such file
+
+  // A lookup that fails.
+  faults.add(Fault.lookup("example.test"))
+  try { Dns.lookup("example.test") } catch (e : IOException) { print(e.message) }   // expect: cannot look up 'example.test': the name server did not answer
+  try { Socket("example.test", 80) } catch (e : IOException) { print(e.message) }   // expect: cannot look up 'example.test': the name server did not answer
 }
