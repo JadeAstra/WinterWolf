@@ -14,9 +14,12 @@ if not defined VSROOT (
   exit /b 1
 )
 
-rem vcvars looks for vswhere on PATH.
+rem vcvars looks for vswhere on PATH. The newest MSVC toolset installed is named: vcvars
+rem otherwise takes the one Visual Studio names as v143's default, which can be an older one
+rem (14.38 here, beside 14.44, which alone has the ARM64 libraries).
 set "PATH=%PATH%;%ProgramFiles(x86)%\Microsoft Visual Studio\Installer"
-call "%VSROOT%\VC\Auxiliary\Build\vcvars64.bat" >nul || exit /b 1
+for /f %%v in ('dir /b /ad /o-n "%VSROOT%\VC\Tools\MSVC"') do if not defined VCVER set "VCVER=%%v"
+call "%VSROOT%\VC\Auxiliary\Build\vcvarsall.bat" x64 -vcvars_ver=%VCVER% >nul || exit /b 1
 
 cmake -S "%~dp0." -B "%~dp0build" -G Ninja -DCMAKE_BUILD_TYPE=Release || exit /b 1
 cmake --build "%~dp0build" || exit /b 1
