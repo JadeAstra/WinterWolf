@@ -54,7 +54,9 @@ but has not been tried.
 
 ARM64 builds too, with no native code yet (its programs run in the VM): for aarch64 Linux,
 built on x86-64 Linux with Clang and run under QEMU (`cmake/aarch64-linux.cmake` says how);
-for Windows on ARM, with clang-cl and `--target=arm64-pc-windows-msvc`.
+for Windows on ARM, with clang-cl and `--target=arm64-pc-windows-msvc` (Visual Studio's ARM64
+C++ build tools needed; the build skips the steps that run the new ww, which an x64 machine
+cannot).
 
 ## Usage
 

@@ -3,7 +3,7 @@ cmake_minimum_required(VERSION 3.20)
 # M3.5 is 0.3.5, M4 is 0.4.0, M5 is 0.5.0, M6 is 0.6.0, M6.5 is 0.6.5, M6.6 is 0.6.6, M6.6.2 is
 # 0.6.6.2, M6.7 is 0.6.7, M7 is 0.7.0, M8 is 0.8.0, M9.5 (native code, docs/native-plan.html) is 0.9.5.
 # Between milestones each minor build counts up after it (the user, 2026-11-17): 0.9.5001, 0.9.5002...
-project(WinterWolf VERSION 0.9.5098 LANGUAGES CXX)
+project(WinterWolf VERSION 0.9.5099 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -311,23 +311,33 @@ else()
   endforeach()
 endif()
 
+# A ww built for another processor with nothing here to run it (Windows on ARM built on
+# x64; an emulator, as cmake/aarch64-linux.cmake names, runs it) cannot run its own checks:
+# the section check and attaching the standard library are left out.
+set(ww_runs_here ON)
+if(CMAKE_CROSSCOMPILING AND NOT CMAKE_CROSSCOMPILING_EMULATOR)
+  set(ww_runs_here OFF)
+endif()
+
 # The check of what a built program leaves out (D161): nothing of it runs as the program starts,
 # and every function the proofs need is in ww.exe in a section a built program keeps.
 if(MSVC)
   foreach(linked ww ww_proof ww_proof_plain)
     target_link_options(${linked} PRIVATE "/MAP:$<TARGET_FILE_DIR:${linked}>/${linked}.map")
   endforeach()
-  add_custom_target(ww_check_sections ALL
-    COMMAND $<TARGET_FILE:ww> --check-sections "$<TARGET_FILE_DIR:ww>/ww.map"
-            "$<TARGET_FILE_DIR:ww_proof>/ww_proof.map" "$<TARGET_FILE_DIR:ww_proof_plain>/ww_proof_plain.map"
-    DEPENDS ww ww_proof ww_proof_plain
-    COMMENT "Checking what a built program leaves out"
-    VERBATIM)
+  if(ww_runs_here)
+    add_custom_target(ww_check_sections ALL
+      COMMAND $<TARGET_FILE:ww> --check-sections "$<TARGET_FILE_DIR:ww>/ww.map"
+              "$<TARGET_FILE_DIR:ww_proof>/ww_proof.map" "$<TARGET_FILE_DIR:ww_proof_plain>/ww_proof_plain.map"
+      DEPENDS ww ww_proof ww_proof_plain
+      COMMENT "Checking what a built program leaves out"
+      VERBATIM)
+  endif()
 endif()
 
 # The standard library, compiled once as the build's last step and attached to ww.exe, so
 # that no script compiles it or checks it again (D145). Off, ww compiles it at each start.
-option(WW_ATTACH_PRELUDE "Attach the compiled standard library to ww.exe" ON)
+option(WW_ATTACH_PRELUDE "Attach the compiled standard library to ww.exe" ${ww_runs_here})
 if(WW_ATTACH_PRELUDE)
   add_custom_command(TARGET ww POST_BUILD
     COMMAND $<TARGET_FILE:ww> --attach-prelude $<TARGET_FILE_DIR:ww>/ww-attached.exe
