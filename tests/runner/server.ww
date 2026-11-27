@@ -186,13 +186,14 @@ fun trimStore() {
 }
 
 // The runner's arguments as the client gave them, but those the server sets itself.
-fun runnerArguments(asked : List<string>, live : FilePath, ww : FilePath) : List<string> {
-  val out : open List<string> = ["tests/runner/run.ww", "--console", "--ww", ww.text, "--live", live.text, "--memory", "$memory"]
+fun runnerArguments(asked : List<string>, live : FilePath, events : FilePath, ww : FilePath) : List<string> {
+  val out : open List<string> = ["tests/runner/run.ww", "--console", "--ww", ww.text, "--live", live.text, "--events", events.text, "--memory", "$memory"]
   var wanted = parallel
   var j = 0
   while (j < asked.size) {
     val a = asked[j]
-    val takesValue = a in ["--parallel", "--ww", "--tests", "--report", "--live", "--close-after", "--snapshot", "--memory"]
+    val takesValue = a in ["--parallel", "--ww", "--tests", "--report", "--live", "--close-after", "--snapshot", "--memory", "--events",
+                           "--remote", "--pair", "--address", "--name", "--state"]
     if (a == "--parallel" and j + 1 < asked.size) { wanted = Math.min(parallel, asked[j + 1].toIntOrNull() ?: parallel) }
     if (takesValue) {
       j += 2
@@ -308,12 +309,14 @@ suspend fun run(wire : Wire, who : string, asked : Map<string, any?>) throws IOE
     if (PathSyntax.system === PathSyntax.posix) { ww!!.setPermissions(0o755) }
     val live = FilePath(folder, "live.txt")
     live.writeText("")
+    val events = FilePath(folder, "events.txt")
+    events.writeText("")
     // The runner as a program of its own, none of this server's stress settings passed on.
     val environment : open Map<string, string?> = {:}
     for (k in Program.environment.names) {
       if (k.upper().startsWith("WW_")) { environment[k] = null }
     }
-    val process = Process([ww!!.text] + runnerArguments(arguments, live, ww!!), directory = folder, environment = environment)
+    val process = Process([ww!!.text] + runnerArguments(arguments, live, events, ww!!), directory = folder, environment = environment)
     val output = StringBuilder()
     val errors = StringBuilder()
     val reading = thread { output.append(process.output.readText()) }
@@ -329,17 +332,26 @@ suspend fun run(wire : Wire, who : string, asked : Map<string, any?>) throws IOE
       } catch (e : IOException) { }
       if (!stopped.exchange(true)) { process.kill() }
     }
-    // The live file's lines, sent as they come.
-    var sent = 0
-    fun sendLive() {
-      val text = live.readText()
-      var end = text.lastIndexOf("\n")
-      if (end + 1 <= sent) { return }
-      for (line in text[sent..<end + 1].split("\n")) {
+    // The live file's lines and the checks' states, sent as they come.
+    var sentLive = 0
+    var sentEvents = 0
+    fun forward(file : FilePath, from : int, key : string) : int throws IOException {
+      val text = file.readText()
+      val end = text.lastIndexOf("\n")
+      if (end + 1 <= from) { return from }
+      for (line in text[from..<end + 1].split("\n")) {
         val l = line.endsWith("\r") ? line.dropLast(1) : line
-        if (l.isNotEmpty()) { wire.sendJson({"live": l}) }
+        if (l.isNotEmpty()) {
+          val message : open Map<string, any?> = {:}
+          message[key] = l
+          wire.sendJson(message)
+        }
       }
-      sent = end + 1
+      return end + 1
+    }
+    fun sendLive() {
+      sentEvents = forward(events, sentEvents, "event")
+      sentLive = forward(live, sentLive, "live")
     }
     var code : int? = null
     while (code == null) {

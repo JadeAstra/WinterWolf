@@ -41,6 +41,20 @@
 //   --memory <GB>         the most a check and what it starts may hold (8)
 //   --no-hold             not the machine's one test run at a time: for a run a test of the runner
 //                         starts within another (tests/remote_server.ww)
+//   --events <file>       (console) each check's state as it changes, a line of JSON each: what a
+//                         server sends back of a run (the remote test plan)
+//
+// On another computer (the remote test plan, docs/remote-test-plan.html), a test server running
+// there (tests/runner/server.ww):
+//   --pair <code> --address <host>[:<port>] --name <name>
+//                         pairs with the server, by the code it shows, as <name>, and ends; on
+//                         --pair-port <n> where the server pairs on another than the next port
+//   --remote <name>       the run on the server paired as <name>: the ww tested and the folders
+//                         the runner reads sent there (only what it has not kept), each check shown
+//                         here as it goes there; --report and --live as for a run here. It does not
+//                         take this machine's one test run at a time, which it does not load.
+//   --state <dir>         where this computer keeps its key and the servers it is paired with
+//                         (%LOCALAPPDATA%\WinterWolf\remote-client unless given)
 //
 // The console prints each failure, `FAIL <name> [<way>]` and what was wrong, then
 // `<n> passed, <m> failed`, and exits with 1 where anything failed.
@@ -71,6 +85,14 @@ var full = false
 var live : FilePath? = null
 var memory = 8
 var hold = true
+var noHoldAsked = false
+var events : FilePath? = null
+var remoteName : string? = null
+var pairCode : string? = null
+var address = ""
+var pairName = ""
+var pairPortGiven = 0   // 0: the port after the server's
+var clientState = stateFolder("remote-client")
 var bad = ""
 
 val arguments = Program.arguments
@@ -103,7 +125,17 @@ while (i < arguments.size) {
     "--live" -> { live = FilePath(value); i += 1 }
     "--close-after" -> { closeAfter = value.toIntOrNull() ?: -2; i += 1 }
     "--memory" -> { memory = value.toIntOrNull() ?: 0; i += 1 }
-    "--no-hold" -> hold = false
+    "--no-hold" -> {
+      hold = false
+      noHoldAsked = true
+    }
+    "--events" -> { events = FilePath(value); i += 1 }
+    "--remote" -> { remoteName = value; i += 1 }
+    "--pair" -> { pairCode = value; i += 1 }
+    "--address" -> { address = value; i += 1 }
+    "--name" -> { pairName = value; i += 1 }
+    "--pair-port" -> { pairPortGiven = value.toIntOrNull() ?: -1; i += 1 }
+    "--state" -> { clientState = FilePath(value); i += 1 }
     else -> bad = "'$a' is not an option"
   }
   i += 1
@@ -115,6 +147,46 @@ if (memory < 1) { bad = "--memory takes a number of gigabytes from 1" }
 if (!ww.exists()) { bad = "no ww at $ww" }
 if (tests == null or !tests!!.isDirectory()) { bad = "no tests at ${tests ?: "?"}: give --tests" }
 if (bad != "") { exit(usage(bad)) }
+
+// This computer's key, made the first time it is asked for.
+fun clientKeys() : Keys => Keys(FilePath(clientState, "key"), "ww test runner ${Program.hostName}")
+
+// Pairing with a server, and nothing else.
+if (pairCode != null) {
+  if (address == "" or pairName == "") { exit(usage("--pair takes --address <host>[:<port>] and --name <a name for the server>")) }
+  var host = address
+  var port = remotePort
+  val colon = address.lastIndexOf(":")
+  if (colon > 0 and !address.endsWith("]") and address.indexOf(":") == colon) {
+    host = address[..<colon]
+    port = address[colon + 1..].toIntOrNull() ?: -1
+  }
+  if (port < 1 or port > 65534) { exit(usage("--address takes a host, and a port from 1 if given: not '$address'")) }
+  try {
+    val theirs = pair(pairCode!!, host, pairPortGiven > 0 ? pairPortGiven : port + 1, port, pairName, clientKeys(), clientState)
+    print("paired with $theirs, as $pairName, at $host:$port")
+    exit(0)
+  } catch (e : IOException) {
+    exit(usage("cannot pair: ${e.message}"))
+  }
+}
+
+// The server the run goes to, where it is not here.
+var target : RemoteTarget? = null
+if (remoteName != null) {
+  var servers : Map<string, RemoteServer> = {:}
+  try { servers = pairedServers(clientState) } catch (e : IOException) { exit(usage("cannot read the servers paired with: ${e.message}")) }
+  val server = servers[remoteName!!]
+  if (server == null) {
+    exit(usage("no server is paired as '$remoteName'" + (servers.isEmpty() ? ": pair with one first (--pair)" : " (paired: ${servers.keys.toList().sorted().join(", ")})")))
+  }
+  try {
+    target = RemoteTarget(server!!, clientKeys(), tests!!.absolute.parent!!)
+  } catch (e : IOException) {
+    exit(usage("this computer's key cannot be read or made: ${e.message}"))
+  }
+  hold = false   // the run loads the other computer, not this one
+}
 
 // One test run at a time on this machine (2026-11-20, after two full suites at once ran it out of
 // memory): a run holds a port on 127.0.0.1 for as long as it lives, which the system lets go of
@@ -145,14 +217,29 @@ fun options(s : Setting, w : List<Way>?) : Options {
   o.keep = keep
   o.full = full
   o.live = live
+  o.remote = target
+  o.noHold = noHoldAsked
   return o
+}
+
+// Each check's state as it changes, a line of JSON in the --events file (the remote test plan):
+// what a server sends back for the window and the report of the computer that asked for the run.
+val eventsLock = Lock()
+fun tellEvent(item : Item) {
+  val file = events
+  if (file == null) { return }
+  val line = Json.write({"name": item.name, "status": item.status.name, "results": item.results, "running": item.running.toList(),
+                         "seconds": item.seconds, "note": item.note, "measured": item.measured})
+  eventsLock.useKey {
+    try { file!!.appendText(line + "\n") } catch (e : IOException) { }
+  }
 }
 
 // The suite on the console with one setting: true where everything passed.
 suspend fun onConsole(s : Setting, w : List<Way>?) : bool {
   val suite = Suite(options(s, w))
   val chosen = only == null ? suite.items : suite.items.filter { it.name in only!! }
-  suite.run(chosen) { }
+  suite.run(chosen) { item -> tellEvent(item) }
   val (text, ok) = reportOf(chosen)
   print(text)
   if (suite.kept != null) { print("kept: ${suite.kept}") }

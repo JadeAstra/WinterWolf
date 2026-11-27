@@ -19,6 +19,11 @@
 // whole, the standard library and import Formula described (`ww doc --missing`), the pages made from
 // the libraries current (tools/formula/functions.ww --check), `ww build --icon`, and the
 // start-up budgets of D145, timed last, alone.
+//
+// Or on another computer (the remote test plan, part 3): with Options.remote, the checks chosen
+// run on a server paired with (server.ww), each check's state sent back as it changes and set on
+// the same check here, so that what shows it, and the report, are as for a run here.
+import "remote".*
 
 // The ways a test file is run: from source, again from the program the first run kept, again
 // from the units it kept, compiled to a bytecode file, and built into a program of its own.
@@ -89,6 +94,10 @@ class Options {
   // rounds, shallower, shorter), every case still run once (2026-11-19: of the six faults GC stress
   // had found, none needed a test's repeats; each showed in the first pass of the case that found it).
   var full = false
+  // Not the machine's one test run at a time (--no-hold), told to a server's runner too.
+  var noHold = false
+  // Where the checks run: here (null), or on a server paired with (--remote).
+  var remote : RemoteTarget? = null
 
   fun init(ww : FilePath, tests : FilePath) {
     this.ww = ww
@@ -204,6 +213,11 @@ class Suite(val options : Options) {
   // Call it from a thread of its own where the caller has other work, a window say.
   suspend fun run(chosen : List<Item>, onChange : (Item) -> unit) throws IOException | ExecutionException {
     stopping = false
+    val target = options.remote
+    if (target != null) {
+      runThere(target!!, chosen, onChange)
+      return
+    }
     val dir = FilePath.createTempDirectory("ww-tests")
     scratch = dir
     for (item in chosen) {
@@ -250,6 +264,67 @@ class Suite(val options : Options) {
     tell("END $setting: ${chosen.count { it.status == Status.passed }} passed, $failedNow failed")
     scratch = null
     if (options.keep) { kept = dir } else { dir.deleteRecursively() }
+  }
+
+  // The checks run on the server `target` names (the remote test plan, part 3): the ww tested and
+  // the folders the runner reads sent there (only what it has not kept), the runner there run with
+  // this run's options, each check's state as it changes there set on the check of that name here,
+  // and the live file's lines added to this one's. Stopped, the run there is stopped.
+  private fun runThere(target : RemoteTarget, chosen : List<Item>, onChange : (Item) -> unit) {
+    for (item in chosen) {
+      item.status = Status.waiting
+      item.results.clear()
+      item.running.clear()
+      item.note = ""
+      item.measured = ""
+      item.seconds = 0.0
+      onChange(item)
+    }
+    val byName : open Map<string, Item> = {:}
+    for (item in chosen) { byName[item.name] = item }
+    val arguments : open List<string> = ["--setting", settingName(options.setting), "--ways", options.ways.map { it.name }.join(","),
+                                         "--parallel", "${options.parallel}"]
+    if (options.timeLimit > 0) { arguments.addAll(["--time-limit", "${options.timeLimit}"]) }
+    if (options.full) { arguments.add("--full") }
+    if (options.noHold) { arguments.add("--no-hold") }
+    if (chosen.size < items.size) { arguments.addAll(["--only", chosen.map { it.name }.join(",")]) }
+    try {
+      val result = remoteRun(target.server, target.keys, runFiles(options.ww, target.root), arguments, { m ->
+        if (m["live"] != null) { tell(m["live"] as string) }
+        if (m["queued"] != null) { tell("QUEUED on ${target.server.name}: ${m["queued"]} before this run") }
+        val event = m["event"]
+        if (event != null) {
+          val e = readJson(event as string) as Map<string, any?>
+          val item = byName[e["name"] as string]
+          if (item != null) {
+            val status = Status.entries.firstOrNull { it.name == e["status"] } ?: Status.waiting
+            if (status == Status.running and item!!.status != Status.running) { item!!.started = clock() }
+            item!!.status = status
+            item!!.results.clear()
+            for ((k, v) in e["results"] as Map<string, any?>) { item!!.results[k] = v as string }
+            item!!.running.clear()
+            for (r in e["running"] as List<any?>) { item!!.running.add(r as string) }
+            item!!.seconds = (e["seconds"] as Number).toFloat()
+            item!!.note = e["note"] as string
+            item!!.measured = e["measured"] as string
+            onChange(item!!)
+          }
+        }
+      }, { -> stopping })
+      // Checks the runner there never reached (stopped, or it failed before them) stay as they were.
+      if (result.exitCode != 0 and result.exitCode != 1) {
+        tell("the run on ${target.server.name} ended with exit code ${result.exitCode}: ${result.report.trim().lines().take(3).join(" | ")}")
+      }
+    } catch (e : IOException) {
+      tell("the run on ${target.server.name} failed: ${e.message}")
+      for (item in chosen) {
+        if (item.status == Status.waiting or item.status == Status.running) {
+          item.status = Status.failed
+          item.results["remote"] = "the run on ${target.server.name} failed: ${e.message}"
+          onChange(item)
+        }
+      }
+    }
   }
 
   // A line added to options.live, where there is one, at once; the checks' threads take turns.
