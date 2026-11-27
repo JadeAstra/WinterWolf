@@ -2720,8 +2720,18 @@ void registerIo(VM& vm) {
             });
     });
 
+    // flush(handle): what was written to the program's own output or errors, which go through a
+    // buffer of the process's (print's, and Program.output's in turn with it), handed to the system
+    // now (the remote test plan, part 2: a server's lines read through a pipe as it writes them).
+    // Any other stream has no buffer of its own: nothing to do.
+    def("flush", 1, 1, [](VM& vm, int, Value* args) -> Value {
+        if (args[0].isInt() && args[0].as.i == kStandardOutput) vm.output->flush();
+        if (args[0].isInt() && args[0].as.i == kStandardError) vm.errorOutput->flush();
+        return Value::null();
+    });
+
     // Text (in the character set, D127) or bytes. Returns when all of it has been handed to
-    // the system.
+    // the system; the program's own output, to the process's buffer (flush).
     def("write", 2, 3, [](VM& vm, int argc, Value* args) -> Value {
         // The program's own output or errors (Program.output, Program.errors): written here, in
         // turn with what print and printError write, to the same place.

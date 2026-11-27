@@ -38,6 +38,9 @@
 //                         (`ALONE ...`): to be watched while the run goes on
 //   --snapshot <png>      (window) a test of the window: hidden, it runs the checks, saves a
 //                         picture of itself and ends
+//   --memory <GB>         the most a check and what it starts may hold (8)
+//   --no-hold             not the machine's one test run at a time: for a run a test of the runner
+//                         starts within another (tests/remote_server.ww)
 //
 // The console prints each failure, `FAIL <name> [<way>]` and what was wrong, then
 // `<n> passed, <m> failed`, and exits with 1 where anything failed.
@@ -66,6 +69,8 @@ var closeAfter = 10
 var keep = false
 var full = false
 var live : FilePath? = null
+var memory = 8
+var hold = true
 var bad = ""
 
 val arguments = Program.arguments
@@ -97,6 +102,8 @@ while (i < arguments.size) {
     "--report" -> { report = FilePath(value); i += 1 }
     "--live" -> { live = FilePath(value); i += 1 }
     "--close-after" -> { closeAfter = value.toIntOrNull() ?: -2; i += 1 }
+    "--memory" -> { memory = value.toIntOrNull() ?: 0; i += 1 }
+    "--no-hold" -> hold = false
     else -> bad = "'$a' is not an option"
   }
   i += 1
@@ -104,6 +111,7 @@ while (i < arguments.size) {
 if (parallel < 1) { bad = "--parallel takes a number from 1" }
 if (closeAfter < -1) { bad = "--close-after takes a number of seconds, or -1" }
 if (timeLimit < 0) { bad = "--time-limit takes a number of seconds" }
+if (memory < 1) { bad = "--memory takes a number of gigabytes from 1" }
 if (!ww.exists()) { bad = "no ww at $ww" }
 if (tests == null or !tests!!.isDirectory()) { bad = "no tests at ${tests ?: "?"}: give --tests" }
 if (bad != "") { exit(usage(bad)) }
@@ -114,16 +122,19 @@ if (bad != "") { exit(usage(bad)) }
 const runnerPort = 47533
 val whoseRun = FilePath(Program.environment["TEMP"] ?: Program.environment["TMPDIR"] ?: "/tmp", "ww-test-run.txt")
 var heldPort : ServerSocket? = null
-try {
-  heldPort = ServerSocket(runnerPort, bindAddress = IpAddress.loopback)
-} catch (e : IOException) {
-  var who = "another test run"
-  try { who = whoseRun.readText().trim() } catch (e2 : IOException) { }
-  exit(usage("$who is going on this machine, and one test run goes at a time: wait for it to end"))
+if (hold) {
+  try {
+    heldPort = ServerSocket(runnerPort, bindAddress = IpAddress.loopback)
+  } catch (e : IOException) {
+    var who = "another test run"
+    try { who = whoseRun.readText().trim() } catch (e2 : IOException) { }
+    exit(usage("$who is going on this machine, and one test run goes at a time: wait for it to end"))
+  }
+  try {
+    whoseRun.writeText("a test run of process ${Program.processId} (ww tests/runner/run.ww ${arguments.join(" ")})\n")
+  } catch (e : IOException) { }
 }
-try {
-  whoseRun.writeText("a test run of process ${Program.processId} (ww tests/runner/run.ww ${arguments.join(" ")})\n")
-} catch (e : IOException) { }
+Suite.checkLimits = ProcessLimits(memory = memory * 1024 * 1024 * 1024, processes = 64)
 
 fun options(s : Setting, w : List<Way>?) : Options {
   val o = Options(ww.absolute, tests!!.absolute)

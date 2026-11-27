@@ -1,0 +1,296 @@
+// Tests on another computer (the remote test plan, docs/remote-test-plan.html): what both ends use,
+// the runner here (the client) and the server there (server.ww). The two are paired once, by a
+// code the server shows and the user gives here: each end makes a key and a certificate of its own
+// (Certificate.selfSigned), and they swap certificates, each proving with the code (an HMAC) that
+// it is the one the user meant. From then on every connection is TLS 1.3, each end pinned to the
+// other's certificate (TrustStore.pinned), and nothing else is let in.
+//
+// A run: the client sends the list of the files it needs (the ww tested and the folders the runner
+// reads), each with its SHA-256; the server asks for those it has not kept; it makes the run's
+// folder of them and runs the runner there, sending each line of its live file as it comes and the
+// report when it ends. The client may ask it to stop.
+import Crypto.*
+
+// Where a server listens, TLS; it pairs on the next port, while a pairing code is out.
+const remotePort = 47540
+// The most one message may hold: a file goes in pieces of a megabyte.
+const mostMessage = 64 * 1024 * 1024
+const filePiece = 1024 * 1024
+
+// ---- Messages ----
+
+// JSON text read as what it holds; an IOException where it is not JSON (what the other end sent,
+// or a file of this end's, gone wrong).
+fun readJson(text : string) : any? throws IOException {
+  try {
+    return Json.read(text)
+  } catch (e : JsonParseException) {
+    throw IOException("not JSON: ${e.message}")
+  }
+}
+
+// What goes between the two: messages, each 4 bytes of its length (big-endian) then its bytes, a
+// JSON object or a piece of a file. Sent from any thread, one message at a time.
+class Wire(private val channel : ByteChannel) {
+  private val sending = Lock()
+  private var held = Bytes(0)
+  private var heldAt = 0
+
+  fun send(data : Bytes) throws IOException {
+    val head = Bytes(4)
+    head.putInt32(0, data.size, true)
+    sending.useKey {
+      channel.send(head)
+      if (data.size > 0) { channel.send(data) }
+    }
+  }
+  fun sendJson(message : Map<string, any?>) throws IOException { send(Json.write(message).toBytes()) }
+
+  // The next message's bytes; null where the other side has closed between messages.
+  fun receive() : Bytes? throws IOException {
+    val head = take(4)
+    if (head == null) { return null }
+    val size = head!!.int32(0, true)
+    if (size < 0 or size > mostMessage) { throw IOException("a message of $size bytes is not one of ours") }
+    val body = take(size)
+    if (body == null) { throw IOException("the connection ended within a message") }
+    return body!!
+  }
+  // The next message as a JSON object; null where the other side has closed.
+  fun receiveJson() : Map<string, any?>? throws IOException {
+    val b = receive()
+    if (b == null) { return null }
+    val read = readJson(b!!.decodeToString())
+    if (!(read is Map<string, any?>)) { throw IOException("a message that is not a JSON object") }
+    return read as Map<string, any?>
+  }
+
+  // `count` bytes; null where the channel ends before the first of them.
+  private fun take(count : int) : Bytes? throws IOException {
+    val out = Bytes(count)
+    var got = 0
+    while (got < count) {
+      if (heldAt >= held.size) {
+        val more = channel.receive(65536)
+        if (more == null) {
+          if (got == 0) { return null }
+          throw IOException("the connection ended within a message")
+        }
+        held = more!!
+        heldAt = 0
+      }
+      val n = Math.min(count - got, held.size - heldAt)
+      out.copyFrom(held, heldAt, 1, got, 1, n)
+      got += n
+      heldAt += n
+    }
+    return out
+  }
+}
+
+// ---- Keys, and where each end keeps them ----
+
+// Where an end keeps what is its own: %LOCALAPPDATA%\WinterWolf\<kind> on Windows,
+// ~/.local/share/WinterWolf/<kind> elsewhere.
+fun stateFolder(kind : string) : FilePath {
+  val local = Program.environment["LOCALAPPDATA"]
+  val base = local != null ? FilePath(local!!) : FilePath(FilePath.home, ".local/share")
+  return FilePath(base, "WinterWolf/$kind")
+}
+
+// An end's key and its certificate, made the first time in `folder` (key.der, PKCS#8, readable by
+// its owner alone where the system has that; certificate.pem).
+class Keys {
+  val key : Ed25519PrivateKey
+  val certificate : Certificate
+  val identity : TlsIdentity
+
+  fun init(folder : FilePath, name : string) throws IOException {
+    folder.mkdir()
+    val keyFile = FilePath(folder, "key.der")
+    val certificateFile = FilePath(folder, "certificate.pem")
+    if (keyFile.exists() and certificateFile.exists()) {
+      key = PrivateKeys.fromDer(keyFile.readBytes()) as Ed25519PrivateKey
+      certificate = Certificate.fromPem(certificateFile.readText())
+    } else {
+      key = Ed25519PrivateKey.generate()
+      certificate = Certificate.selfSigned(key, name)
+      keyFile.writeBytes(PrivateKeys.toDer(key))
+      if (PathSyntax.system === PathSyntax.posix) { keyFile.setPermissions(0o600) }
+      certificateFile.writeText(certificate.toPem())
+    }
+    identity = TlsIdentity(key, [certificate])
+  }
+}
+
+// ---- Pairing ----
+
+// A pairing code: 20 letters and digits (100 bits), in fives, none of I, L, O and U, which are
+// read for others.
+const pairingLetters = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
+fun newPairingCode() : string {
+  val parts : open List<string> = []
+  for (p in 0..<4) {
+    val part = StringBuilder()
+    for (i in 0..<5) { part.append(pairingLetters[SecureRandom.randomInt(0, pairingLetters.size - 1)]) }
+    parts.add(part.toString())
+  }
+  return parts.join("-")
+}
+// A code as typed: upper case, without the dashes and spaces.
+fun plainCode(code : string) : string => code.upper().filter { it != '-' and it != ' ' }
+
+// What proves an end knows the code: an HMAC of `what` with it.
+fun pairingProof(code : string, what : Bytes) : Bytes => Hmac.mac(Sha256(), plainCode(code).toBytes(), what)
+// Whether `proof` is that, compared in constant time.
+fun provedBy(code : string, what : Bytes, proof : Bytes) : bool => Hmac(Sha256(), plainCode(code).toBytes()).update(what).verify(proof)
+
+// A server paired with: its name, where it is, its certificate.
+data RemoteServer(val name : string, val address : string, val port : int, val certificate : Certificate)
+
+// The servers this end is paired with, by the names given at pairing (servers.json in `folder`).
+fun pairedServers(folder : FilePath) : Map<string, RemoteServer> throws IOException {
+  val file = FilePath(folder, "servers.json")
+  val found : open Map<string, RemoteServer> = {:}
+  if (!file.exists()) { return found }
+  val all = readJson(file.readText()) as Map<string, any?>
+  for ((name, v) in all) {
+    val s = v as Map<string, any?>
+    found[name] = RemoteServer(name, s["address"] as string, s["port"] as int, Certificate.fromPem(s["certificate"] as string))
+  }
+  return found
+}
+fun keepServer(folder : FilePath, server : RemoteServer) throws IOException {
+  val file = FilePath(folder, "servers.json")
+  val all : open Map<string, any?> = {:}
+  if (file.exists()) {
+    for ((k, v) in readJson(file.readText()) as Map<string, any?>) { all[k] = v }
+  }
+  all[server.name] = {"address": server.address, "port": server.port, "certificate": server.certificate.toPem()}
+  file.writeText(Json.write(all, indent = 2))
+}
+
+// Pairs this end (its `keys`) with the server at `address`, whose pairing port is `pairPort`,
+// by the code it shows, keeping it as `name`, reached later at `port`. The server's name as it
+// gives it. An IOException where the server refuses, or what it sends is not proved by the code.
+fun pair(code : string, address : string, pairPort : int, port : int, name : string, keys : Keys, folder : FilePath) : string throws IOException {
+  val mine = keys.certificate.der
+  val socket = Socket()
+  socket.readTimeout = 30.seconds
+  socket.connect(address, pairPort, 10.seconds)
+  try {
+    socket.writer.println(Json.write({"pair": 1, "name": keys.certificate.subject.commonName ?: "", "certificate": Base64.encode(mine),
+                                      "proof": pairingProof(code, "client".toBytes() + mine).toHex()}))
+    socket.writer.flush()
+    val line = socket.reader.readLine()
+    if (line == null) { throw IOException("the server closed the pairing without an answer") }
+    val answer = readJson(line!!) as Map<string, any?>
+    if (answer["refused"] != null) { throw IOException("the server refused the pairing: ${answer["refused"]}") }
+    val theirs = Base64.decode(answer["certificate"] as string)
+    val proof = (answer["proof"] as string).hexToBytes()
+    if (!provedBy(code, "server".toBytes() + theirs + mine, proof)) {
+      throw IOException("the server's answer is not proved by the code: not the server meant")
+    }
+    val certificate = Certificate(theirs)
+    keepServer(folder, RemoteServer(name, address, port, certificate))
+    return certificate.subject.commonName ?: name
+  } finally {
+    socket.close()
+  }
+}
+
+// ---- A run, from the client ----
+
+// Connects to a server paired with, over TLS, each end pinned to the other.
+fun connectTo(server : RemoteServer, keys : Keys) : TlsSocket throws IOException =>
+  TlsSocket.connect(server.address, server.port, TlsClientOptions(trust = TrustStore.pinned([server.certificate]), identity = keys.identity,
+                                                                   sessions = null, minimumVersion = TlsVersion.tls13),
+                    timeout = 15.seconds)
+
+// A file a run needs: where it goes in the run's folder ("tests/a.ww", with /), and where it is here.
+data RunFile(val path : string, val file : FilePath)
+
+// What the runner of a checkout reads, as RunFiles: the ww tested (as "ww.exe" or "ww"), and every
+// file in the folders the runner reads beside tests (examples, src/std, lib, tools, docs), but for
+// files that runs leave (*.tmp).
+fun runFiles(ww : FilePath, root : FilePath) : List<RunFile> {
+  val found : open List<RunFile> = [RunFile(ww.name.endsWith(".exe") ? "ww.exe" : "ww", ww)]
+  for (folder in ["tests", "examples", "src/std", "lib", "tools", "docs"]) {
+    val top = FilePath(root, folder)
+    if (!top.isDirectory()) { continue }
+    for (f in top.walk()) {
+      if (f.isFile() and !f.name.endsWith(".tmp")) {
+        found.add(RunFile(folder + "/" + f.relativeTo(top).text.replace("\\", "/"), f))
+      }
+    }
+  }
+  return found
+}
+
+// What a run gave: its report (what the runner printed), its exit code, how many files were sent
+// and how many bytes.
+data RunResult(val report : string, val exitCode : int, val filesSent : int, val bytesSent : int)
+
+// Runs the runner on `server` with `files` and the runner's `arguments`, each message the server
+// sends as the run goes given to `heard` ({"live": line}, {"queued": n}, {"started": true}). `stop`
+// is looked at as the run goes: true, the server is asked to stop the run.
+fun runThere(server : RemoteServer, keys : Keys, files : List<RunFile>, arguments : List<string>, heard : (Map<string, any?>) -> unit,
+             stop : () -> bool = { -> false }) : RunResult throws IOException {
+  val tls = connectTo(server, keys)
+  val wire = Wire(tls)
+  try {
+    val hashes : open Map<string, RunFile> = {:}
+    val manifest : open List<any?> = []
+    for (f in files) {
+      val data = f.file.readBytes()
+      val hash = Sha256.hash(data).toHex()
+      hashes[hash] = f
+      manifest.add({"path": f.path, "hash": hash, "size": data.size})
+    }
+    wire.sendJson({"run": manifest, "arguments": arguments})
+    val need = wire.receiveJson()
+    if (need == null or need!!["need"] == null) { throw IOException("the server did not say what it needs: ${need}") }
+    var filesSent = 0
+    var bytesSent = 0
+    for (h in need!!["need"] as List<any?>) {
+      val f = hashes[h as string]
+      if (f == null) { throw IOException("the server asked for a file not in the run") }
+      val data = f!!.file.readBytes()
+      wire.sendJson({"file": h, "size": data.size})
+      var at = 0
+      while (at < data.size) {
+        val n = Math.min(filePiece, data.size - at)
+        wire.send(data[at..<at + n])
+        at += n
+      }
+      filesSent++
+      bytesSent += data.size
+    }
+    // Asked to stop: told to the server, which ends the run and says so.
+    val stopping = Atomic(false)
+    val watcher = thread(daemon = true) {
+      while (!stopping.get()) {
+        if (stop()) {
+          try { wire.sendJson({"stop": true}) } catch (e : IOException) { }
+          stopping.set(true)
+        }
+        Thread.sleep(200.milliseconds)
+      }
+    }
+    try {
+      while (true) {
+        val m = wire.receiveJson()
+        if (m == null) { throw IOException("the server closed the connection before the run ended") }
+        if (m!!["done"] != null) {
+          return RunResult(m!!["report"] as string, m!!["exit"] as int, filesSent, bytesSent)
+        }
+        if (m!!["failed"] != null) { throw IOException("the server could not run it: ${m!!["failed"]}") }
+        heard(m!!)
+      }
+    } finally {
+      stopping.set(true)
+    }
+  } finally {
+    tls.close()
+  }
+}

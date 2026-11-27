@@ -1,0 +1,107 @@
+// The test server (the remote test plan, part 2) and a client of it, both on this computer: the
+// server a program of its own (tests/runner/server.ww), paired with by the code it shows (a wrong
+// code refused), sent a small checkout of a runner and its tests, which it runs there; sent again,
+// nothing travels; one file changed, that file alone; a check that fails is reported; a run asked
+// to stop is ended; a client not paired is refused.
+// from source only: it starts tests/runner/server.ww, next to this file
+import "runner/remote".*
+
+val ww = Process.currentCommand()[0]
+val tests = FilePath(Process.currentCommand()[1]).absolute.parent!!
+val dir = FilePath.createTempDirectory("ww-remote")
+
+// The server, its state in a folder of its own, on ports any.
+val server = Process([ww, FilePath(tests, "runner/server.ww").text, "--state", FilePath(dir, "server").text, "--port", "0", "--pair-port", "0"],
+                     directory = dir, limits = ProcessLimits(processes = 64))   // ended with this test, however it ends
+fun after(line : string, mark : string, until : string) : string {
+  val from = line.indexOf(mark) + mark.size
+  val to = line.indexOf(until, from)
+  return line[from..<(to < 0 ? line.size : to)]
+}
+var port = 0
+var pairPort = 0
+var code = ""
+while (code == "") {
+  val line = server.output.readLine()
+  if (line == null) { break }
+  if (line!!.contains("listening on port ")) { port = after(line!!, "listening on port ", " ").toInt() }
+  if (line!!.contains("pairing code: ")) {
+    code = after(line!!, "pairing code: ", " ")
+    pairPort = after(line!!, "(on port ", ",").toInt()
+  }
+}
+// What it says from then on, kept, so that its output never fills.
+val said : open List<string> = []
+val lock = Lock()
+thread(daemon = true) {
+  while (true) {
+    val line = server.output.readLine()
+    if (line == null) { break }
+    lock.useKey { said.add(line!!) }
+  }
+}
+// A server that did not start says why.
+if (code == "") { print(server.error.readText()) }
+print(port > 0, pairPort > 0, code.size)                       // expect: true true 23
+
+// Paired with, by its code; a wrong one refused first.
+val clientState = FilePath(dir, "client")
+val keys = Keys(FilePath(clientState, "key"), "ww test runner")
+try { pair("00000-00000-00000-00000", "127.0.0.1", pairPort, port, "here", keys, clientState) } catch (e : IOException) { print(e.message) }
+// expect: the server refused the pairing: not the code
+print(pair(code.lower(), "127.0.0.1", pairPort, port, "here", keys, clientState).startsWith("ww test server"))   // expect: true
+val there = pairedServers(clientState)["here"]!!
+print(there.address, there.port == port)                       // expect: 127.0.0.1 true
+// The code is for one computer: its port is closed now.
+try { pair(code, "127.0.0.1", pairPort, port, "again", keys, clientState) } catch (e : IOException) { print("pairing over") }   // expect: pairing over
+
+// A small checkout: the runner, a check that passes, one that fails, one that takes long. (Their
+// lines of what they print are written in two pieces, so that this file is not read as having them.)
+val expects = "// exp" + "ect: "
+val repo = FilePath(dir, "repo")
+FilePath(repo, "tests/runner").mkdir()
+for (name in ["engine.ww", "run.ww", "window.ww"]) { FilePath(tests, "runner/$name").copyTo(FilePath(repo, "tests/runner/$name")) }
+FilePath(repo, "tests/hello.ww").writeText("print(\"hello from there\")   ${expects}hello from there\n")
+FilePath(repo, "tests/wrong.ww").writeText("print(1 + 1)   ${expects}3\n")
+FilePath(repo, "tests/slow.ww").writeText("Thread.sleep(60.seconds)\nprint(\"done\")   ${expects}done\n")
+fun files() : List<RunFile> => runFiles(FilePath(ww), repo)
+val heard : open List<string> = []
+fun runOf(only : string, stop : () -> bool = { -> false }) : RunResult {
+  heard.clear()
+  return runThere(there, keys, files(), ["--only", only, "--no-hold", "--ways", "script"], { m ->
+    if (m["live"] != null) { heard.add(m["live"] as string) }
+    if (m["started"] != null) { heard.add("started") }
+  }, stop)
+}
+
+val first = runOf("hello.ww")
+print(first.exitCode, first.filesSent == files().size, first.report.trim().lines().last())   // expect: 0 true 1 passed, 0 failed
+print(heard.first(), heard.any { it.startsWith("END plain: 1 passed") })   // expect: started true
+// Again: nothing travels.
+val second = runOf("hello.ww")
+print(second.exitCode, second.filesSent, second.bytesSent)     // expect: 0 0 0
+// One file changed: that one alone.
+FilePath(repo, "tests/hello.ww").writeText("print(\"hello again\")   ${expects}hello again\n")
+val third = runOf("hello.ww")
+print(third.exitCode, third.filesSent, third.report.trim().lines().last())   // expect: 0 1 1 passed, 0 failed
+// A check that fails: its FAIL line live and in the report.
+val wrong = runOf("wrong.ww")
+print(wrong.exitCode, heard.any { it.startsWith("FAIL plain wrong.ww") }, wrong.report.contains("FAIL"), wrong.report.trim().lines().last())
+// expect: 1 true true 0 passed, 1 failed
+// A run asked to stop as soon as it starts: ended there, well before its minute.
+val begun = clock()
+val stopped = runOf("slow.ww") { -> "started" in heard }
+print(stopped.exitCode != 0, clock() - begun < 40.0)           // expect: true true
+
+// A client the server is not paired with.
+val stranger = Keys(FilePath(dir, "stranger"), "a stranger")
+try {
+  runThere(there, stranger, files(), ["--only", "hello.ww"], { m -> })
+} catch (e : IOException) {
+  print("refused")                                            // expect: refused
+}
+
+server.kill()
+server.waitFor()
+print(lock.useKey { said.any { it.contains("paired with ww test runner") } })   // expect: true
+dir.deleteRecursively()

@@ -313,6 +313,7 @@
 {"io.connectUnix", SandboxClass::Refused, "connect through the system's Unix domain sockets"},
 {"io.currentPid", SandboxClass::Inside, "1 in a sandbox (part 4)"},
 {"io.fileSize", SandboxClass::Inside, "the sandbox's own streams only: a RandomAccessFile on its files"},
+{"io.flush", SandboxClass::Harmless, "the program's own output, handed on"},
 {"io.isOpen", SandboxClass::Inside, "the sandbox's own streams only"},
 {"io.listen", SandboxClass::Refused, "listen on the system's network"},
 {"io.listenUnix", SandboxClass::Refused, "listen on the system's Unix domain sockets"},
