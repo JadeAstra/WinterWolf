@@ -1102,7 +1102,7 @@ CASE(SetIndex) {
             uint8_t* at = pack->block.data() + i * pack->width;
             if (pack->store == ListStore::Bools) *at = value.as.b ? 1 : 0;
             else std::memcpy(at, &value.as.i, 8);
-            if (pack->nullable) pack->nulls[i / 64] &= ~(uint64_t{1} << (i % 64));
+            if (pack->nullable) setNullBit(*pack, i, false);
             sp_[-3] = value;
             sp_ -= 2;
             DONE();
@@ -1111,7 +1111,7 @@ CASE(SetIndex) {
             smallClassOf(value) == pack->itemClass) {
             // A value kept in the value itself (a Color) put into a list of its type: its bytes copied.
             std::memcpy(pack->block.data() + i * pack->width, smallBytes(value), pack->itemClass->layout.load(std::memory_order_relaxed)->size);
-            if (pack->nullable) pack->nulls[i / 64] &= ~(uint64_t{1} << (i % 64));
+            if (pack->nullable) setNullBit(*pack, i, false);
             sp_[-3] = value;
             sp_ -= 2;
             DONE();

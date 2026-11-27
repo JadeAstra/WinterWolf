@@ -1,47 +1,51 @@
-// The register stencils of native code (M9.5, docs/native-plan.html): each a small function
-// compiled by Clang when ww.exe is built, never called as itself, but read out of the object
-// file by tools/stencils and copied, end to end, into a region's machine code as it runs.
+// Every step of native code in C++ (emitter plan part 3, docs/emitter-plan.html): ordinary
+// functions any compiler builds, which a region calls where a step is large (a map's key, a field
+// read with all its checks, a list looked at once, a loop template) and which are what an emitted
+// step is checked against (ww --native-check). Made from the stencils these steps were once
+// (M9.5's src/native/stencils.cpp), their bodies kept: each reads and writes the region's
+// registers where the emitted code before the call laid them (RegionContext::regs) and gives back
+// where the region goes on: 0 the next step, 1 the step's jump, 2 its way out.
 //
-// Every stencil has the same parameters: the frame's slots, then the region's registers, ints i0
-// to i10 and floats f0 to f15, which `preserve_none` keeps in the processor's registers (all
-// twelve of the processor's it gives for ints; for floats all eight XMM registers it gives, two
-// floats to each since 2026-11-14: see f0 below). A stencil does one thing to them and goes on to
-// the next with `musttail`, which Clang makes a plain jump; a register it does not touch is passed
-// through as it is. The region's context (the VM's flag, a collection or another thread waiting;
-// the core of a parallel section it runs on and the object lent to it; what it looks at once) is
-// read from the frame (contextOf, 2026-11-19: it took a register before). i9 is where a comparison
-// puts its answer, which the jumps and `and` after it read: a register like the others where no
-// answer is wanted (regions.cpp gives out i0 to i10, the flag's value always i9).
-//
-// Its gaps are references to the names below, filled in when it is copied:
-//   ww_next, ww_jump, ww_exit   where it goes on: the stencil after it, a jump's target,
-//                                     the way out to the VM this step has
-//   ww_kf, ww_ki                  a float or an int constant
-//   ww_slot, ww_slot2             slots of the frame
-//   ww_slotat, ww_slot2at         those slots' offsets in the frame, built into the instruction
-//                                     itself (a 32-bit value, not a word after the code)
-//   ww_ret                          what the region gives back: where the VM goes on
-// Each is reached through a word placed after the region's code (a 32-bit offset from the
-// instruction), so that no stencil needs an absolute address.
-//
-// A stencil's name says what it does and to which registers: addf_4_4_5 is f4 = f4 + f5 (and
-// addf_20_4_5 the same, the register written whole). The
-// jumps are named as the VM's typed jumps work, jumping where the comparison does NOT hold
+// A step's name says what it does and to which registers: addf_4_4_5 is f4 = f4 + f5, and
+// addf_20_4_5 the same with f4 written whole. Its function is its family's, the registers named by
+// level (A, B, C: the order the macros below nest in), each a whole number register (0 to 10), a
+// float register (0 to 15: f0 to f7 the low halves of xmm0 to xmm7, f8 to f15 their high halves),
+// or a float written whole (0 to 23: f16 to f23 are f0 to f7, the high half left as it was).
+// The jumps are named as the VM's typed jumps work, jumping where the comparison does NOT hold
 // (jnlt: not less; with a NaN every float comparison fails, so they jump), and the comparisons
-// put their answer in i9. A stencil that reads an object (a list's item, say) does what the VM
+// put their answer in i9. A step that reads an object (a list's item, say) does what the VM
 // does at once where it can, and leaves for the VM, which does the rest as it always does,
 // where it cannot: what it reads of an object is in layout.h.
 
+#include <algorithm>
+#include <atomic>
+#include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
-#include <emmintrin.h>
+#include <string>
+#include <string_view>
+#include <vector>
 
+#include "native.h"
 #include "layout.h"
 
-#define INLINE static inline __attribute__((always_inline))
+#if WW_NATIVE
+#include <emmintrin.h>
+#if defined(_MSC_VER)
+#include <intrin.h>
+#endif
 
+#if defined(_MSC_VER) && !defined(__clang__)
+#define WW_ALWAYS_INLINE __forceinline
+#else
+#define WW_ALWAYS_INLINE __attribute__((always_inline))
+#endif
+#define INLINE static inline
+
+namespace ww::native {
 namespace {
-using namespace ww::native::layout;
+using namespace layout;
 struct Slot {  // a frame's slot, as the VM keeps it: a kind and an 8-byte payload
     uint8_t kind;
     uint8_t pad[7];
@@ -52,7 +56,7 @@ struct Slot {  // a frame's slot, as the VM keeps it: a kind and an 8-byte paylo
     };
 };
 static_assert(sizeof(Slot) == kValueSize, "a slot is a value");
-struct Ctx {  // native.h's RegionContext
+struct Ctx {  // native.h's RegionContext, its words typed as the steps read them
     const volatile uint8_t* attention;
     uint64_t core;
     const void* band;
@@ -65,13 +69,140 @@ struct Ctx {  // native.h's RegionContext
     const uint8_t* const* upvalues;
     const double* units;
     void* vm;
-    void* (*makeBox)(void* vm, const void* cls);
+    void* (*makeBox)(void* vm, const void* cls) noexcept;
     uint8_t* places;
     const uint64_t* keys;
-    bool (*makeRoom)(void* vm, const void* list);
-    int (*findKey)(const void* table, const void* key, void* out);
-    int (*setKey)(void* vm, const void* table, const void* key, const void* value);
+    bool (*makeRoom)(void* vm, const void* list) noexcept;
+    int (*findKey)(const void* table, const void* key, void* out) noexcept;
+    int (*setKey)(void* vm, const void* table, const void* key, const void* value) noexcept;
+    StepRegisters regs;
 };
+static_assert(sizeof(Ctx) == sizeof(RegionContext) && offsetof(Ctx, t) == offsetof(RegionContext, t) &&
+                  offsetof(Ctx, globals) == offsetof(RegionContext, globals) && offsetof(Ctx, upvalues) == offsetof(RegionContext, upvalues) &&
+                  offsetof(Ctx, setKey) == offsetof(RegionContext, setKey) && offsetof(Ctx, regs) == offsetof(RegionContext, regs),
+              "steps.cpp's Ctx is native.h's RegionContext");
+
+// The frame a step runs on: its slots, its own constants, and the registers as the region left
+// them. A step's helpers take it as `base`, as the stencils took the frame.
+struct Frame {
+    Slot* s;
+    const StepArgs* g;
+    StepRegisters* r;
+    Slot& operator[](int64_t k) const { return s[k]; }
+    operator Slot*() const { return s; }
+};
+INLINE Ctx* contextOf(Frame base) { return reinterpret_cast<Ctx*>(reinterpret_cast<uint8_t*>(base.s) + base.g->context); }
+#define ctx (contextOf(base))
+
+// Float register n's place among the registers laid out (f0 to f7 the low halves of xmm0 to xmm7,
+// f8 to f15 the high ones, f16 to f23 the low halves again, written whole).
+INLINE double& floatAt(StepRegisters* r, int n) { return r->f[n < 8 ? 2 * n : n < 16 ? 2 * (n - 8) + 1 : 2 * (n - 16)]; }
+#define iRIA (base.r->i[base.g->reg[0]])
+#define iRIB (base.r->i[base.g->reg[1]])
+#define iRIC (base.r->i[base.g->reg[2]])
+#define fRFA (floatAt(base.r, base.g->reg[0]))
+#define fRWA (floatAt(base.r, base.g->reg[0]))
+#define fRFB (floatAt(base.r, base.g->reg[1]))
+#define fRFC (floatAt(base.r, base.g->reg[2]))
+#define i9 (base.r->i[9])
+#define ww_ki (base.g->ki)
+#define ww_kf (base.g->kf)
+#define ww_slot (base.g->slot)
+#define ww_slot2 (base.g->slot2)
+#define ww_ret (base.g->ret)
+
+// The registers by level, for the families: each family is one function (its registers chosen as
+// it runs), its name made with the level's name where a stencil's had a register's number.
+#define F_A(M, ...) M(RFA, __VA_ARGS__)
+#define F_W(M, ...) M(RWA, __VA_ARGS__)
+#define F_B(M, ...) M(RFB, __VA_ARGS__)
+#define F_C(M, ...) M(RFC, __VA_ARGS__)
+#define I_A(M, ...) M(RIA, __VA_ARGS__)
+#define I_B(M, ...) M(RIB, __VA_ARGS__)
+#define I_C(M, ...) M(RIC, __VA_ARGS__)
+
+// The steps, each registered under its family's name made so (addf_RWA_RFB_RFC): a function, and
+// whatever it throws caught (the region leaves; the VM does the step again and throws where it
+// throws).
+struct Registered {
+    Registered(const char* name, StepCall call);
+};
+template <int64_t (*F)(Frame)>
+int64_t called(void* slots, const StepArgs* g) noexcept {
+    try {
+        Frame f{static_cast<Slot*>(slots), g, nullptr};
+        f.r = &contextOf(f)->regs;
+        return F(f);
+    } catch (...) {
+        return 2;
+    }
+}
+#define STENCIL(name)                                                         \
+    int64_t st_##name(Frame base);                                            \
+    const Registered reg_##name{#name, &called<&st_##name>};                  \
+    int64_t st_##name(Frame base)
+#define NEXT return 0
+#define JUMP return 1
+#define EXIT return 2
+
+// Whole number arithmetic that says whether it overflowed, as the VM's checks have it.
+INLINE bool addOverflow(int64_t a, int64_t b, int64_t* out) {
+#if defined(_MSC_VER) && !defined(__clang__)
+    const uint64_t r = static_cast<uint64_t>(a) + static_cast<uint64_t>(b);
+    *out = static_cast<int64_t>(r);
+    return ((a ^ *out) & (b ^ *out)) < 0;
+#else
+    return __builtin_add_overflow(a, b, out);
+#endif
+}
+INLINE bool subOverflow(int64_t a, int64_t b, int64_t* out) {
+#if defined(_MSC_VER) && !defined(__clang__)
+    const uint64_t r = static_cast<uint64_t>(a) - static_cast<uint64_t>(b);
+    *out = static_cast<int64_t>(r);
+    return ((a ^ b) & (a ^ *out)) < 0;
+#else
+    return __builtin_sub_overflow(a, b, out);
+#endif
+}
+INLINE bool mulOverflow(int64_t a, int64_t b, int64_t* out) {
+#if defined(_MSC_VER) && !defined(__clang__)
+    int64_t high;
+    *out = _mul128(a, b, &high);
+    return high != (*out >> 63);
+#else
+    return __builtin_mul_overflow(a, b, out);
+#endif
+}
+INLINE uint64_t bitsOf(double d) {
+    uint64_t b;
+    std::memcpy(&b, &d, 8);
+    return b;
+}
+INLINE int leadingZeros(uint64_t v) {
+#if defined(_MSC_VER) && !defined(__clang__)
+    unsigned long at;
+    return _BitScanReverse64(&at, v) ? 63 - static_cast<int>(at) : 64;
+#else
+    return __builtin_clzll(v);
+#endif
+}
+INLINE int trailingZeros(uint64_t v) {
+#if defined(_MSC_VER) && !defined(__clang__)
+    unsigned long at;
+    return _BitScanForward64(&at, v) ? static_cast<int>(at) : 64;
+#else
+    return __builtin_ctzll(v);
+#endif
+}
+// n bytes copied forward, a byte at a time as far as anything reading them can tell (where the
+// two overlap, o past x, what was copied is copied again, as a loop of the items would).
+INLINE void forwardCopy(uint8_t* o, const uint8_t* x, uint64_t n) {
+#if defined(_MSC_VER)
+    __movsb(o, x, n);
+#else
+    __asm__ volatile("rep movsb" : "+D"(o), "+S"(x), "+c"(n) : : "memory");
+#endif
+}
 
 // What the VM's fast ways ask of an object: a list or bytes it may read (owned by the core it
 // runs on, or by none, and not the object lent to the section), or change (owned by its core).
@@ -79,31 +210,16 @@ INLINE const uint8_t* objectIn(const Slot& s, uint8_t type) {
     if (s.kind != kKindObj || s.p[kObjType] != type) return nullptr;
     return s.p;
 }
-// The context's words a stencil reads most, read straight from the frame, the word's place built
-// in (no register held for the context's address: in a stencil with many values alive, one more
-// held had Clang keep them all on the stack about its work, 2026-11-19).
-INLINE const volatile uint8_t* ctxAttention(Slot* base) {
-    const volatile uint8_t* v;
-    __asm__("movq ww_ctxat(%1), %0" : "=r"(v) : "r"(base));
-    return v;
-}
-INLINE uint64_t ctxCore(Slot* base) {
-    uint64_t v;
-    __asm__("movq ww_ctxat+8(%1), %0" : "=r"(v) : "r"(base));
-    return v;
-}
-INLINE const void* ctxBand(Slot* base) {
-    const void* v;
-    __asm__("movq ww_ctxat+16(%1), %0" : "=r"(v) : "r"(base));
-    return v;
-}
-INLINE bool mayRead(const uint8_t* o, Slot* base) {
+INLINE const volatile uint8_t* ctxAttention(Frame base) { return ctx->attention; }
+INLINE uint64_t ctxCore(Frame base) { return ctx->core; }
+INLINE const void* ctxBand(Frame base) { return ctx->band; }
+INLINE bool mayRead(const uint8_t* o, Frame base) {
     return o != ctxBand(base) && (o[kObjCore] == ctxCore(base) || o[kObjCore] == 0);
 }
 template <typename T>
 INLINE T word(const uint8_t* at) {
     T v;
-    __builtin_memcpy(&v, at, sizeof v);
+    std::memcpy(&v, at, sizeof v);
     return v;
 }
 // A packed list's block of items of the kind `store`, none of them null, or null.
@@ -112,177 +228,21 @@ INLINE const uint8_t* packOf(const uint8_t* list, uint8_t store) {
     if (pack == nullptr || pack[kPackStore] != store || pack[kPackNullable] != 0) return nullptr;
     return pack;
 }
-// A float register written whole (f16 to f23): its value in the low half, the high one left as
-// the instruction that made it leaves it.
-struct Whole {
-    __m128d& v;
-    __attribute__((always_inline)) operator double() const { return v[0]; }
-    __attribute__((always_inline)) Whole& operator=(double x) {
-        const __m128d one = _mm_set_sd(x);
-        v = __builtin_shufflevector(one, one, 0, -1);
-        return *this;
-    }
-};
-// The frame's slot ww_slot (ww_slot2): its offset built into the instruction (the gaps
-// ww_slotat, ww_slot2at, filled with the slot's offset itself; 2026-11-14). Before, the slot's
-// number was read from a word placed after the code and shifted before the slot could be: three
-// instructions, two reads of memory one after the other, for what is now one (a load, a store)
-// or one before the reads of it (an address).
-INLINE Slot* slotAt(Slot* base) {
-    Slot* s;
-    __asm__("leaq ww_slotat(%1), %0" : "=r"(s) : "r"(base));
-    return s;
-}
-INLINE Slot* slot2At(Slot* base) {
-    Slot* s;
-    __asm__("leaq ww_slot2at(%1), %0" : "=r"(s) : "r"(base));
-    return s;
-}
-// The region's context (2026-11-19): not passed in a register, which went to the region's own
-// values, but laid in the frame by the VM as it goes in, past the function's own slots
-// (FunctionProto::nativeContextSlot): its address the frame's and an offset built into the
-// instruction (the gap ww_ctxat), no load. A stencil names it `ctx`, as it did the parameter.
-INLINE struct Ctx* contextOf(Slot* base) {
-    struct Ctx* c;
-    __asm__("leaq ww_ctxat(%1), %0" : "=r"(c) : "r"(base));
-    return c;
-}
-// The context's four words for the list ww_slot looks at once (ctx->lists + 4 * ww_slot), their
-// place in the frame built in whole (the gap ww_listat): one instruction, where the list's number
-// was read from a word after the code, shifted, and added to the context's address.
-INLINE uint64_t* heldList(Slot* base) {
-    uint64_t* h;
-    __asm__("leaq ww_listat(%1), %0" : "=r"(h) : "r"(base));
-    return h;
-}
-// Slot ww_slot (ww_slot2) written whole, in one store (see storeSlot), the store's place built in.
-INLINE void storeSlotAt(Slot* base, uint8_t kind, uint64_t bits) {
-    const __m128i v = _mm_set_epi64x(static_cast<int64_t>(bits), kind);
-    __asm__ volatile("movdqu %1, ww_slotat(%0)" : : "r"(base), "x"(v) : "memory");
-}
-INLINE void storeSlot2At(Slot* base, uint8_t kind, uint64_t bits) {
-    const __m128i v = _mm_set_epi64x(static_cast<int64_t>(bits), kind);
-    __asm__ volatile("movdqu %1, ww_slot2at(%0)" : : "r"(base), "x"(v) : "memory");
-}
+// The frame's slot ww_slot (ww_slot2).
+INLINE Slot* slotAt(Frame base) { return base.s + base.g->slot; }
+INLINE Slot* slot2At(Frame base) { return base.s + base.g->slot2; }
+// The context's four words for the list ww_slot looks at once (ctx->lists + 4 * ww_slot).
+INLINE uint64_t* heldList(Frame base) { return ctx->lists + 4 * base.g->slot; }
+// A slot written whole, in one store: what reads it whole after (the VM's copies of a value) is
+// given it at once, where stores of its parts had the read wait for them all to reach memory.
 INLINE void storeSlot(Slot* base, int64_t slot, uint8_t kind, uint64_t bits) {
-    // One store of the whole slot (2026-11-13): what reads it whole after (the VM's copies of a
-    // value) is given it at once, where four stores of its parts had the read wait for them all
-    // to reach memory.
     _mm_storeu_si128(reinterpret_cast<__m128i*>(&base[slot]), _mm_set_epi64x(static_cast<int64_t>(bits), kind));
 }
+INLINE void storeSlotAt(Frame base, uint8_t kind, uint64_t bits) { storeSlot(base.s, base.g->slot, kind, bits); }
+INLINE void storeSlot2At(Frame base, uint8_t kind, uint64_t bits) { storeSlot(base.s, base.g->slot2, kind, bits); }
 }  // namespace
 
-#define PARAMS                                                                                                         \
-    Slot *base, int64_t i0, int64_t i1, int64_t i2, int64_t i3, int64_t i4, int64_t i5, int64_t i6, int64_t i7,  \
-        int64_t i8, int64_t i9, int64_t i10, __m128d v0, __m128d v1, __m128d v2, __m128d v3, __m128d v4,            \
-        __m128d v5, __m128d v6, __m128d v7
-#define ARGS base, i0, i1, i2, i3, i4, i5, i6, i7, i8, i9, i10, v0, v1, v2, v3, v4, v5, v6, v7
-#define ctx (contextOf(base))
-// The sixteen float registers: two to each of the processor's eight XMM registers preserve_none
-// passes, f0 to f7 their low halves, f8 to f15 their high ones. A write to one half keeps the
-// other, and so waits for whatever last wrote the register; f16 to f23 are f0 to f7 written whole
-// (the high half left as it falls), which regions.cpp gives a stencil where f8 to f15 holds
-// nothing wanted after it.
-#define f0 v0[0]
-#define f1 v1[0]
-#define f2 v2[0]
-#define f3 v3[0]
-#define f4 v4[0]
-#define f5 v5[0]
-#define f6 v6[0]
-#define f7 v7[0]
-#define f8 v0[1]
-#define f9 v1[1]
-#define f10 v2[1]
-#define f11 v3[1]
-#define f12 v4[1]
-#define f13 v5[1]
-#define f14 v6[1]
-#define f15 v7[1]
-#define f16 (Whole{v0})
-#define f17 (Whole{v1})
-#define f18 (Whole{v2})
-#define f19 (Whole{v3})
-#define f20 (Whole{v4})
-#define f21 (Whole{v5})
-#define f22 (Whole{v6})
-#define f23 (Whole{v7})
-// Each float register's XMM register, and an 8-byte load into it: movlps into a low half,
-// movhps into a high one (the other half kept), movsd whole (f16 to f23).
-#define FVEC_0 v0
-#define FVEC_1 v1
-#define FVEC_2 v2
-#define FVEC_3 v3
-#define FVEC_4 v4
-#define FVEC_5 v5
-#define FVEC_6 v6
-#define FVEC_7 v7
-#define FVEC_8 v0
-#define FVEC_9 v1
-#define FVEC_10 v2
-#define FVEC_11 v3
-#define FVEC_12 v4
-#define FVEC_13 v5
-#define FVEC_14 v6
-#define FVEC_15 v7
-#define FVEC_16 v0
-#define FVEC_17 v1
-#define FVEC_18 v2
-#define FVEC_19 v3
-#define FVEC_20 v4
-#define FVEC_21 v5
-#define FVEC_22 v6
-#define FVEC_23 v7
-#define FLOADOP_0 "movlps"
-#define FLOADOP_1 "movlps"
-#define FLOADOP_2 "movlps"
-#define FLOADOP_3 "movlps"
-#define FLOADOP_4 "movlps"
-#define FLOADOP_5 "movlps"
-#define FLOADOP_6 "movlps"
-#define FLOADOP_7 "movlps"
-#define FLOADOP_8 "movhps"
-#define FLOADOP_9 "movhps"
-#define FLOADOP_10 "movhps"
-#define FLOADOP_11 "movhps"
-#define FLOADOP_12 "movhps"
-#define FLOADOP_13 "movhps"
-#define FLOADOP_14 "movhps"
-#define FLOADOP_15 "movhps"
-#define FLOADOP_16 "movsd"
-#define FLOADOP_17 "movsd"
-#define FLOADOP_18 "movsd"
-#define FLOADOP_19 "movsd"
-#define FLOADOP_20 "movsd"
-#define FLOADOP_21 "movsd"
-#define FLOADOP_22 "movsd"
-#define FLOADOP_23 "movsd"
-#define WW_STENCIL extern "C" __attribute__((preserve_none)) int64_t
-
-WW_STENCIL ww_next(PARAMS);
-WW_STENCIL ww_jump(PARAMS);
-WW_STENCIL ww_exit(PARAMS);
-extern "C" const double ww_kf;
-extern "C" const int64_t ww_ki;
-extern "C" const int64_t ww_slot;
-extern "C" const int64_t ww_slot2;
-extern "C" const int64_t ww_ret;
-
-#define STENCIL(name) WW_STENCIL st_##name(PARAMS)
-#define NEXT [[clang::musttail]] return ww_next(ARGS)
-#define JUMP [[clang::musttail]] return ww_jump(ARGS)
-#define EXIT [[clang::musttail]] return ww_exit(ARGS)
-
-// Each register of a kind, for the variants: three levels, as a macro may not use itself.
-#define F_A(M, ...) M(0, __VA_ARGS__) M(1, __VA_ARGS__) M(2, __VA_ARGS__) M(3, __VA_ARGS__) M(4, __VA_ARGS__) M(5, __VA_ARGS__) M(6, __VA_ARGS__) M(7, __VA_ARGS__) M(8, __VA_ARGS__) M(9, __VA_ARGS__) M(10, __VA_ARGS__) M(11, __VA_ARGS__) M(12, __VA_ARGS__) M(13, __VA_ARGS__) M(14, __VA_ARGS__) M(15, __VA_ARGS__)
-#define F_B(M, ...) M(0, __VA_ARGS__) M(1, __VA_ARGS__) M(2, __VA_ARGS__) M(3, __VA_ARGS__) M(4, __VA_ARGS__) M(5, __VA_ARGS__) M(6, __VA_ARGS__) M(7, __VA_ARGS__) M(8, __VA_ARGS__) M(9, __VA_ARGS__) M(10, __VA_ARGS__) M(11, __VA_ARGS__) M(12, __VA_ARGS__) M(13, __VA_ARGS__) M(14, __VA_ARGS__) M(15, __VA_ARGS__)
-// The float registers a stencil writes: each of the sixteen, and f0 to f7 written whole.
-#define F_W(M, ...) F_A(M, __VA_ARGS__) M(16, __VA_ARGS__) M(17, __VA_ARGS__) M(18, __VA_ARGS__) M(19, __VA_ARGS__) M(20, __VA_ARGS__) M(21, __VA_ARGS__) M(22, __VA_ARGS__) M(23, __VA_ARGS__)
-#define F_C(M, ...) M(0, __VA_ARGS__) M(1, __VA_ARGS__) M(2, __VA_ARGS__) M(3, __VA_ARGS__) M(4, __VA_ARGS__) M(5, __VA_ARGS__) M(6, __VA_ARGS__) M(7, __VA_ARGS__) M(8, __VA_ARGS__) M(9, __VA_ARGS__) M(10, __VA_ARGS__) M(11, __VA_ARGS__) M(12, __VA_ARGS__) M(13, __VA_ARGS__) M(14, __VA_ARGS__) M(15, __VA_ARGS__)
-#define I_A(M, ...) M(0, __VA_ARGS__) M(1, __VA_ARGS__) M(2, __VA_ARGS__) M(3, __VA_ARGS__) M(4, __VA_ARGS__) M(5, __VA_ARGS__) M(6, __VA_ARGS__) M(7, __VA_ARGS__) M(8, __VA_ARGS__) M(9, __VA_ARGS__) M(10, __VA_ARGS__)
-#define I_B(M, ...) M(0, __VA_ARGS__) M(1, __VA_ARGS__) M(2, __VA_ARGS__) M(3, __VA_ARGS__) M(4, __VA_ARGS__) M(5, __VA_ARGS__) M(6, __VA_ARGS__) M(7, __VA_ARGS__) M(8, __VA_ARGS__) M(9, __VA_ARGS__) M(10, __VA_ARGS__)
-#define I_C(M, ...) M(0, __VA_ARGS__) M(1, __VA_ARGS__) M(2, __VA_ARGS__) M(3, __VA_ARGS__) M(4, __VA_ARGS__) M(5, __VA_ARGS__) M(6, __VA_ARGS__) M(7, __VA_ARGS__) M(8, __VA_ARGS__) M(9, __VA_ARGS__) M(10, __VA_ARGS__)
-
+namespace {
 // The range a float may have to be made an int, as the VM's toInt, floor, ceil and round ask.
 #define FITS_INT(x) ((x) > -9.2e18 && (x) < 9.2e18)
 
@@ -311,7 +271,7 @@ F_W(FBINK_A, divf, /)
 #define FUN_B(b, a)                                                             \
     STENCIL(movf_##a##_##b) { f##a = f##b; NEXT; }                              \
     STENCIL(negf_##a##_##b) { f##a = -f##b; NEXT; }                             \
-    STENCIL(absf_##a##_##b) { f##a = __builtin_fabs(f##b); NEXT; }              \
+    STENCIL(absf_##a##_##b) { f##a = std::fabs(f##b); NEXT; }              \
     STENCIL(sqrtf_##a##_##b) { f##a = _mm_cvtsd_f64(_mm_sqrt_sd(_mm_setzero_pd(), _mm_set_sd(f##b))); NEXT; } \
     STENCIL(minf_##a##_##b) { if (f##b < f##a) f##a = f##b; NEXT; }             \
     STENCIL(maxf_##a##_##b) { if (f##b > f##a) f##a = f##b; NEXT; }
@@ -327,16 +287,14 @@ F_W(FSETK, x)
 // compiler drops a clearing it sees no use for.)
 #define CVT_B(b, a)                                                             \
     STENCIL(cvtif_##a##_##b) {                                                  \
-        double d_;                                                              \
-        __asm__("xorps %0, %0\n\tcvtsi2sdq %1, %0" : "=&x"(d_) : "r"(i##b));    \
-        f##a = d_;                                                              \
+        f##a = static_cast<double>(i##b);  \
         NEXT;                                                                   \
     }
 #define CVT_A(a, ...) I_B(CVT_B, a)
 F_W(CVT_A, x)
 #define TOINT_B(b, a)                                                           \
     STENCIL(cvtfi_##a##_##b) {                                                  \
-        if (!FITS_INT(f##b)) EXIT;                                              \
+        if (!(f##b > -9223372036854775808.0 && f##b < 9223372036854775808.0)) EXIT; \
         i##a = static_cast<int64_t>(f##b);                                      \
         NEXT;                                                                   \
     }                                                                           \
@@ -429,9 +387,9 @@ I_A(IMOV_A, x)
     }
 #define IBIN_B(b, a, name, builtin) I_C(IBIN_C, a, b, name, builtin)
 #define IBIN_A(a, name, builtin) I_B(IBIN_B, a, name, builtin)
-I_A(IBIN_A, addi, __builtin_add_overflow)
-I_A(IBIN_A, subi, __builtin_sub_overflow)
-I_A(IBIN_A, muli, __builtin_mul_overflow)
+I_A(IBIN_A, addi, addOverflow)
+I_A(IBIN_A, subi, subOverflow)
+I_A(IBIN_A, muli, mulOverflow)
 // ia = ib op K, ia = K op ib
 #define IBINK_B(b, a, name, builtin)                                            \
     STENCIL(name##k_##a##_##b) {                                                \
@@ -447,15 +405,15 @@ I_A(IBIN_A, muli, __builtin_mul_overflow)
         NEXT;                                                                   \
     }
 #define IBINK_A(a, name, builtin) I_B(IBINK_B, a, name, builtin)
-I_A(IBINK_A, addi, __builtin_add_overflow)
-I_A(IBINK_A, subi, __builtin_sub_overflow)
-I_A(IBINK_A, muli, __builtin_mul_overflow)
+I_A(IBINK_A, addi, addOverflow)
+I_A(IBINK_A, subi, subOverflow)
+I_A(IBINK_A, muli, mulOverflow)
 
 // ia = ia + 1, the commonest: an increment, with no constant to read.
 #define IINC(a, ...)                                                            \
     STENCIL(inci_##a) {                                                         \
         int64_t z;                                                              \
-        if (__builtin_add_overflow(i##a, int64_t{1}, &z)) EXIT;                 \
+        if (addOverflow(i##a, int64_t{1}, &z)) EXIT;                 \
         i##a = z;                                                               \
         NEXT;                                                                   \
     }
@@ -629,7 +587,7 @@ STENCIL(isnull) {
 // map, or a set), by the VM's way (ctx->findKey, which runs no WinterWolf code): 1 found (a map's
 // value copied to `out`, where given), 0 not, -1 the VM's (anything else, a key of another
 // kind, a stored key that may have an == of its own).
-INLINE int findKey(Slot* base, const Slot& key, Slot* out) {
+INLINE int findKey(Frame base, const Slot& key, Slot* out) {
     const Slot& table = (*slotAt(base));
     if (table.kind != kKindObj || table.p[kObjType] != static_cast<uint8_t>(ww_ret)) return -1;
     return ctx->findKey(table.p, &key, out);
@@ -639,7 +597,7 @@ INLINE int findKey(Slot* base, const Slot& key, Slot* out) {
 // lookup does, an int's hash its own bits (keyHash). 1 found (`value` its entry's value), 0 not,
 // -1 where the step cannot say: no such table, or a stored key met with the same hash that may be
 // equal to an int another way (a float, an object), where the VM's way decides (findKey).
-INLINE int probeInt(const Slot& table, int64_t key, const uint8_t*& value) {
+INLINE int probeInt(Frame base, const Slot& table, int64_t key, const uint8_t*& value) {
     if (table.kind != kKindObj) return -1;
     const uint8_t* const o = table.p;
     if (o[kObjType] != static_cast<uint8_t>(ww_ret)) return -1;
@@ -686,7 +644,7 @@ INLINE bool sameUnits(const uint8_t* a, const uint8_t* b) {
 // same where it holds the same characters (its hash worked out here where it is not yet). -1 where
 // the step cannot say: a stored key met with the same hash that may be equal to a string another
 // way (a char, a value, an object of a class).
-INLINE int probeString(const Slot& table, const uint8_t* key, const uint8_t*& value) {
+INLINE int probeString(Frame base, const Slot& table, const uint8_t* key, const uint8_t*& value) {
     if (table.kind != kKindObj) return -1;
     const uint8_t* const o = table.p;
     if (o[kObjType] != static_cast<uint8_t>(ww_ret)) return -1;
@@ -706,7 +664,7 @@ INLINE int probeString(const Slot& table, const uint8_t* key, const uint8_t*& va
             h = (h ^ c) * 16777619u;
         }
         known = (uint64_t{1} << 32) | h;
-        __builtin_memcpy(const_cast<uint8_t*>(key) + kStringHash, &known, 8);
+        std::memcpy(const_cast<uint8_t*>(key) + kStringHash, &known, 8);
     }
     const uint32_t hash = static_cast<uint32_t>((static_cast<uint64_t>(static_cast<uint32_t>(known)) * 0x9E3779B97F4A7C15ULL) >> 32);
     const uint32_t* const slots = word<const uint32_t*>(m + kTableSlots);
@@ -735,9 +693,9 @@ INLINE int probeString(const Slot& table, const uint8_t* key, const uint8_t*& va
 }
 // A key in a slot probed in the step where it is an int or a string (probeInt, probeString);
 // -1 for any other.
-INLINE int probeKey(const Slot& table, const Slot& key, const uint8_t*& value) {
-    if (key.kind == kKindInt) return probeInt(table, key.i, value);
-    if (key.kind == kKindObj && key.p[kObjType] == kTypeString) return probeString(table, key.p, value);
+INLINE int probeKey(Frame base, const Slot& table, const Slot& key, const uint8_t*& value) {
+    if (key.kind == kKindInt) return probeInt(base, table, key.i, value);
+    if (key.kind == kKindObj && key.p[kObjType] == kTypeString) return probeString(base, table, key.p, value);
     return -1;
 }
 // Slot ww_slot2 = the map's value for the key (null where it has none): int register c
@@ -746,9 +704,9 @@ INLINE int probeKey(const Slot& table, const Slot& key, const uint8_t*& value) {
 #define MAPGETI(c, ...)                                                         \
     STENCIL(mapgeti_##c) {                                                      \
         const uint8_t* value;                                                   \
-        int r = probeInt((*slotAt(base)), i##c, value);                         \
+        int r = probeInt(base, (*slotAt(base)), i##c, value);                         \
         if (r == 1) {                                                           \
-            __builtin_memcpy(&(*slot2At(base)), value, sizeof(Slot));           \
+            std::memcpy(&(*slot2At(base)), value, sizeof(Slot));           \
             NEXT;                                                               \
         }                                                                       \
         if (r < 0) {                                                            \
@@ -763,10 +721,10 @@ INLINE int probeKey(const Slot& table, const Slot& key, const uint8_t*& value) {
     }
 I_A(MAPGETI, x)
 // The key probed in the step where it is an int or a string (probeKey), else by the VM's way.
-INLINE int lookUp(Slot* base, const Slot& key, Slot* out) {
+INLINE int lookUp(Frame base, const Slot& key, Slot* out) {
     const uint8_t* value;
-    const int r = probeKey((*slotAt(base)), key, value);
-    if (r == 1 && out != nullptr) __builtin_memcpy(out, value, sizeof(Slot));
+    const int r = probeKey(base, (*slotAt(base)), key, value);
+    if (r == 1 && out != nullptr) std::memcpy(out, value, sizeof(Slot));
     if (r >= 0) return r;
     return findKey(base, key, out);
 }
@@ -787,7 +745,7 @@ STENCIL(mapgetk) {
 #define HASI(c, ...)                                                            \
     STENCIL(hasi_##c) {                                                         \
         const uint8_t* value;                                                   \
-        int r = probeInt((*slotAt(base)), i##c, value);                         \
+        int r = probeInt(base, (*slotAt(base)), i##c, value);                         \
         if (r < 0) {                                                            \
             Slot key;                                                           \
             storeSlot(&key, 0, kKindInt, static_cast<uint64_t>(i##c));          \
@@ -820,8 +778,8 @@ STENCIL(mapset) {
     const Slot& value = (*slot2At(base));
     if (value.kind != kKindRef) {
         const uint8_t* at;
-        if (probeKey(table, key, at) == 1 && table.p[kObjCore] == ctxCore(base) && table.p[kObjFrozen] == 0) {
-            __builtin_memcpy(const_cast<uint8_t*>(at), &value, sizeof(Slot));
+        if (probeKey(base, table, key, at) == 1 && table.p[kObjCore] == ctxCore(base) && table.p[kObjFrozen] == 0) {
+            std::memcpy(const_cast<uint8_t*>(at), &value, sizeof(Slot));
             NEXT;
         }
     }
@@ -842,7 +800,7 @@ STENCIL(setadd) {
 // The table a for over a set goes through (its own, or the map's where it is a view of a map's
 // keys), with the iterator in slot ww_slot; null for anything else (a view of a map's entries or
 // values, which the VM makes; a map itself, whose items are entries; part 3).
-INLINE const uint8_t* iteratedTable(Slot* base, uint8_t*& it, bool pairs) {
+INLINE const uint8_t* iteratedTable(Frame base, uint8_t*& it, bool pairs) {
     const Slot& s = (*slotAt(base));
     if (s.kind != kKindObj || s.p[kObjType] != kTypeIterator) return nullptr;
     const Slot& source = *reinterpret_cast<const Slot*>(s.p + kIterSource);
@@ -865,11 +823,11 @@ INLINE const uint8_t* nextEntry(const uint8_t* m, uint8_t* it, bool& changed) {
     uint64_t index = word<uint64_t>(it + kIterIndex);
     while (index < count && first[index * kEntrySize + kEntryLive] == 0) index++;
     if (index >= count) {
-        __builtin_memcpy(it + kIterIndex, &index, 8);
+        std::memcpy(it + kIterIndex, &index, 8);
         return nullptr;
     }
     const uint64_t next = index + 1;
-    __builtin_memcpy(it + kIterIndex, &next, 8);
+    std::memcpy(it + kIterIndex, &next, 8);
     return first + index * kEntrySize;
 }
 // A for over a set, or a map's keys (part 3): the next key to slot ww_slot2; to the jump's target
@@ -882,7 +840,7 @@ STENCIL(iterkey) {
     const uint8_t* const e = nextEntry(m, it, changed);
     if (changed) EXIT;
     if (e == nullptr) JUMP;
-    __builtin_memcpy(&(*slot2At(base)), e, sizeof(Slot));
+    std::memcpy(&(*slot2At(base)), e, sizeof(Slot));
     NEXT;
 }
 // A for over a map's keys and values (`for ((k, v) in map)`, IterNextPair; part 3): the next key to
@@ -895,8 +853,8 @@ STENCIL(iterpair) {
     const uint8_t* const e = nextEntry(m, it, changed);
     if (changed) EXIT;
     if (e == nullptr) JUMP;
-    __builtin_memcpy(&(*slot2At(base)), e, sizeof(Slot));
-    __builtin_memcpy(&base[ww_ki], e + kEntryValue, sizeof(Slot));
+    std::memcpy(&(*slot2At(base)), e, sizeof(Slot));
+    std::memcpy(&base[ww_ki], e + kEntryValue, sizeof(Slot));
     NEXT;
 }
 // The flag register false: whether a number the region holds in a register is null (2026-11-16).
@@ -955,21 +913,21 @@ INLINE const uint8_t* wholesPack(const uint8_t* list, uint8_t& narrow) {
 INLINE int64_t narrowRead(const uint8_t* block, uint64_t narrow, uint64_t index) {
     if (narrow == kNarrowUint16) {
         uint16_t v;
-        __builtin_memcpy(&v, block + index * 2, 2);
+        std::memcpy(&v, block + index * 2, 2);
         return v;
     }
     if (narrow == kNarrowInt16) {
         int16_t v;
-        __builtin_memcpy(&v, block + index * 2, 2);
+        std::memcpy(&v, block + index * 2, 2);
         return v;
     }
     if (narrow == kNarrowInt32) {
         int32_t v;
-        __builtin_memcpy(&v, block + index * 4, 4);
+        std::memcpy(&v, block + index * 4, 4);
         return v;
     }
     uint32_t v;
-    __builtin_memcpy(&v, block + index * 4, 4);
+    std::memcpy(&v, block + index * 4, 4);
     return v;
 }
 // An int set into such a list: false where it does not fit (the VM's, which says so).
@@ -977,16 +935,16 @@ INLINE bool narrowWrite(uint8_t* block, uint64_t narrow, uint64_t index, int64_t
     if (narrow == kNarrowUint16 || narrow == kNarrowInt16) {
         if (narrow == kNarrowUint16 ? static_cast<uint64_t>(v) > 65535 : (v < -32768 || v > 32767)) return false;
         const uint16_t w = static_cast<uint16_t>(v);
-        __builtin_memcpy(block + index * 2, &w, 2);
+        std::memcpy(block + index * 2, &w, 2);
         return true;
     }
     if (narrow == kNarrowInt32 ? (v < -2147483648LL || v > 2147483647) : static_cast<uint64_t>(v) > 4294967295ULL) return false;
     const uint32_t w = static_cast<uint32_t>(v);
-    __builtin_memcpy(block + index * 4, &w, 4);
+    std::memcpy(block + index * 4, &w, 4);
     return true;
 }
 // Such a list's block, to change item `index`: its core's own, not frozen, the item in range.
-INLINE uint8_t* wholesToChange(const Slot& s, int64_t index, Slot* base, uint8_t& narrow) {
+INLINE uint8_t* wholesToChange(const Slot& s, int64_t index, Frame base, uint8_t& narrow) {
     if (s.kind != kKindObj) return nullptr;
     const uint8_t* o = s.p;
     if (o[kObjType] != kTypeList || o[kObjCore] != ctxCore(base) || o[kObjFrozen] != 0) return nullptr;
@@ -994,7 +952,7 @@ INLINE uint8_t* wholesToChange(const Slot& s, int64_t index, Slot* base, uint8_t
     if (pack == nullptr || static_cast<uint64_t>(index) >= word<uint64_t>(pack + kPackCount)) return nullptr;
     return word<uint8_t*>(pack + kPackBlock);
 }
-INLINE bool wholeItem(const Slot& s, int64_t index, Slot* base, int64_t& out) {
+INLINE bool wholeItem(const Slot& s, int64_t index, Frame base, int64_t& out) {
     if (s.kind != kKindObj) return false;
     const uint8_t* o = s.p;
     if (!mayRead(o, base)) return false;
@@ -1051,7 +1009,7 @@ INLINE bool plainStore(const uint8_t* pack) {
     const uint8_t store = pack[kPackStore];
     return store == kStoreInts || store == kStoreFloats || store == kStoreBools;
 }
-INLINE uint8_t* listToChange(const Slot& s, int64_t index, uint8_t store, Slot* base) {
+INLINE uint8_t* listToChange(const Slot& s, int64_t index, uint8_t store, Frame base) {
     if (s.kind != kKindObj) return nullptr;
     const uint8_t* o = s.p;
     if (o[kObjType] != kTypeList || o[kObjCore] != ctxCore(base) || o[kObjFrozen] != 0) return nullptr;
@@ -1078,14 +1036,14 @@ INLINE uint8_t* listToChange(const Slot& s, int64_t index, uint8_t store, Slot* 
         word<uint64_t*>(pack + kPackNulls)[index / 64] |= uint64_t{1} << (index % 64); \
         uint8_t* const at = word<uint8_t*>(pack + kPackBlock);                  \
         if (pack[kPackStore] == kStoreBools) at[index] = 0;                     \
-        else __builtin_memset(at + index * 8, 0, 8);                            \
+        else std::memset(at + index * 8, 0, 8);                            \
         NEXT;                                                                   \
     }
 I_A(SETNULLAT, x)
 // A List<bool>'s item (2026-11-15: a Mask's pixels, a flood's marks): a packed list of bools, a
 // byte each (0 or 1), none null, the item in range; to read (its core's or none's) or to change
 // (its core's own, not frozen). Null where not: the VM's.
-INLINE uint8_t* boolItem(const Slot& s, int64_t index, Slot* base, bool change) {
+INLINE uint8_t* boolItem(const Slot& s, int64_t index, Frame base, bool change) {
     if (s.kind != kKindObj) return nullptr;
     const uint8_t* o = s.p;
     if (o[kObjType] != kTypeList) return nullptr;
@@ -1121,7 +1079,7 @@ INLINE uint8_t* boolItem(const Slot& s, int64_t index, Slot* base, bool change) 
         NEXT;                                                                   \
     }
 I_A(IDXBOOL, x)
-INLINE uint8_t* byteToChange(const Slot& s, int64_t index, Slot* base) {
+INLINE uint8_t* byteToChange(const Slot& s, int64_t index, Frame base) {
     if (s.kind != kKindObj) return nullptr;
     const uint8_t* o = s.p;
     if (o[kObjType] == kTypeList) {
@@ -1141,7 +1099,7 @@ INLINE uint8_t* byteToChange(const Slot& s, int64_t index, Slot* base) {
     STENCIL(setf_##v##_##c) {                                                   \
         uint8_t* at = listToChange((*slotAt(base)), i##c, kStoreFloats, base);   \
         if (at == nullptr) EXIT;                                                \
-        { const double d_ = f##v; __builtin_memcpy(at, &d_, 8); }                                              \
+        { const double d_ = f##v; std::memcpy(at, &d_, 8); }                                              \
         NEXT;                                                                   \
     }
 #define SETF_A(v, ...) I_B(SETF_B, v)
@@ -1163,7 +1121,7 @@ F_A(SETF_A, x)
             if (block == nullptr || !narrowWrite(block, narrow, static_cast<uint64_t>(i##c), i##v)) EXIT; \
             NEXT;                                                               \
         }                                                                       \
-        __builtin_memcpy(at, &i##v, 8);                                              \
+        std::memcpy(at, &i##v, 8);                                              \
         NEXT;                                                                   \
     }                                                                           \
     STENCIL(setwb_##v##_##c) {                                                  \
@@ -1177,7 +1135,7 @@ F_A(SETF_A, x)
                 if (block == nullptr || !narrowWrite(block, narrow, static_cast<uint64_t>(i##c), i##v)) EXIT; \
                 NEXT;                                                           \
             }                                                                   \
-            __builtin_memcpy(item, &i##v, 8);                                   \
+            std::memcpy(item, &i##v, 8);                                   \
             NEXT;                                                               \
         }                                                                       \
         *at = static_cast<uint8_t>(i##v);                                       \
@@ -1190,7 +1148,7 @@ I_A(SETW_A, x)
 // it is (`items[i].x`, M9.5 B1): the list's items of the class ww_ki, none null, the item in
 // range, the field ww_slot2 bytes into it; a byte (idxpb), an int (idxpi) or a float (idxpf).
 // Anything else the VM's.
-INLINE const uint8_t* itemField(const Slot& s, int64_t index, Slot* base) {
+INLINE const uint8_t* itemField(const Slot& s, int64_t index, Frame base) {
     if (s.kind != kKindObj) return nullptr;
     const uint8_t* o = s.p;
     if (o[kObjType] != kTypeList || !mayRead(o, base)) return nullptr;
@@ -1231,17 +1189,14 @@ F_W(IDXPF_A, x)
 // where a load of part of one 16-byte store waits for the store to reach the cache.
 INLINE void putValue(Slot* at, uint64_t head, uint64_t payload) {
     uint8_t* const p = reinterpret_cast<uint8_t*>(at);
-    __builtin_memcpy(p, &head, 8);
-    __asm__ volatile("" ::: "memory");
-    __builtin_memcpy(p + 8, &payload, 8);
+    std::memcpy(p, &head, 8);
+    std::atomic_signal_fence(std::memory_order_seq_cst);
+    std::memcpy(p + 8, &payload, 8);
 }
 // A 16-byte value the compiler may not take for a constant: made in a register where it is used.
 // A constant would be read from the stencil's data (`pand (%rip)`), which a copied stencil does
 // not keep on a 16-byte boundary, as an SSE instruction's memory operand must be.
-INLINE __m128i made128(__m128i v) {
-    __asm__("" : "+x"(v));
-    return v;
-}
+INLINE __m128i made128(__m128i v) { return v; }
 // n bytes moved forward from x to o (a loop template's items moved at once). Where it is more
 // than the caches would keep (1 MB on) and the two do not overlap, the stores go past the cache
 // (non-temporal), 64 bytes at a time: the place written is not read into the cache first, a
@@ -1251,7 +1206,8 @@ INLINE void moveBytes(uint8_t* o, const uint8_t* x, uint64_t n) {
     if (n >= (1u << 20) && (o + n <= x || x + n <= o)) {
         uint64_t head = (64 - (reinterpret_cast<uintptr_t>(o) & 63)) & 63;
         n -= head;
-        __asm__ volatile("rep movsb" : "+D"(o), "+S"(x), "+c"(head) : : "memory");
+        forwardCopy(o, x, head);
+        o += head, x += head;
         for (; n >= 64; n -= 64, o += 64, x += 64) {
             const __m128i a = _mm_loadu_si128(reinterpret_cast<const __m128i*>(x));
             const __m128i b = _mm_loadu_si128(reinterpret_cast<const __m128i*>(x + 16));
@@ -1264,9 +1220,9 @@ INLINE void moveBytes(uint8_t* o, const uint8_t* x, uint64_t n) {
         }
         _mm_sfence();
     }
-    __asm__ volatile("rep movsb" : "+D"(o), "+S"(x), "+c"(n) : : "memory");
+    forwardCopy(o, x, n);
 }
-INLINE const uint8_t* itemsList(const Slot& s, Slot* base) {
+INLINE const uint8_t* itemsList(const Slot& s, Frame base) {
     if (s.kind != kKindObj) return nullptr;
     const uint8_t* o = s.p;
     if (o[kObjType] != kTypeList || !mayRead(o, base)) return nullptr;
@@ -1321,7 +1277,7 @@ I_A(IDXSM, x)
 STENCIL(getg) {
     const Slot* g = reinterpret_cast<const Slot*>(ctx->globals) + ww_ki;
     if (g->kind == kKindUndefined) EXIT;
-    __builtin_memcpy(&(*slot2At(base)), g, sizeof(Slot));
+    std::memcpy(&(*slot2At(base)), g, sizeof(Slot));
     NEXT;
 }
 // Making a value of a value type kept in the value itself, from its header's byte fields (B3:
@@ -1373,9 +1329,9 @@ STENCIL(mkplace) {
     if (f.kind != kKindObj || reinterpret_cast<int64_t>(f.p) != ww_ki || ctx->places == nullptr) EXIT;
     uint8_t* const place = ctx->places - ww_ret * kPlaceStride;
     const int64_t cls = ww_ki;
-    __builtin_memcpy(place + kPlaceClass, &cls, 8);
-    __builtin_memset(place + kPlaceType, 0, 8);
-    __builtin_memset(place + kPlaceData, 0, kPlaceBytes);
+    std::memcpy(place + kPlaceClass, &cls, 8);
+    std::memset(place + kPlaceType, 0, 8);
+    std::memset(place + kPlaceData, 0, kPlaceBytes);
     putValue(&(*slot2At(base)), kKindRef, reinterpret_cast<uint64_t>(place));
     NEXT;
 }
@@ -1388,8 +1344,8 @@ STENCIL(setplace) {
     uint8_t* const to = ctx->places - ww_ret * kPlaceStride;
     const uint8_t* const from = (*slot2At(base)).p;
     if (from != to) {
-        __builtin_memcpy(to + kPlaceClass, from + kPlaceClass, 16);
-        __builtin_memcpy(to + kPlaceData, from + kPlaceData, kPlaceBytes);
+        std::memcpy(to + kPlaceClass, from + kPlaceClass, 16);
+        std::memcpy(to + kPlaceData, from + kPlaceData, kPlaceBytes);
     }
     putValue(&(*slotAt(base)), kKindRef, reinterpret_cast<uint64_t>(to));
     NEXT;
@@ -1405,7 +1361,7 @@ STENCIL(setplaceref) {
     const uint64_t head = word<uint64_t>(reinterpret_cast<const uint8_t*>(&v));
     const uint8_t kind = static_cast<uint8_t>(head & 0xFF);
     if (kind == kKindNull || kind == kKindSmall || (kind == kKindRef && ctx->places == nullptr)) {
-        __builtin_memcpy(&(*slotAt(base)), &v, sizeof(Slot));
+        std::memcpy(&(*slotAt(base)), &v, sizeof(Slot));
         NEXT;
     }
     if ((head & 0xFFFFFFFF) != kKindRef) EXIT;
@@ -1422,7 +1378,7 @@ STENCIL(setplaceref) {
     const uint8_t* const from = word<const uint8_t*>(pack + kPackBlock) + index * width;
     for (uint32_t k = 0; k < width; k++) to[kPlaceData + k] = from[k];
     const int64_t cls = word<int64_t>(pack + kPackItemClass);
-    __builtin_memcpy(to + kPlaceClass, &cls, 8);
+    std::memcpy(to + kPlaceClass, &cls, 8);
     // Its type, as refType gives it: what the list was made to hold, where that is of the items' class.
     uint64_t type = 0;
     if (const uint8_t* const made = word<const uint8_t*>(o + kListType)) {
@@ -1433,7 +1389,7 @@ STENCIL(setplaceref) {
             if (word<int64_t>(arg + kTypeInfoCls) == cls) type = reinterpret_cast<uint64_t>(arg);
         }
     }
-    __builtin_memcpy(to + kPlaceType, &type, 8);
+    std::memcpy(to + kPlaceType, &type, 8);
     putValue(&(*slotAt(base)), kKindRef, reinterpret_cast<uint64_t>(to));
     NEXT;
 }
@@ -1442,7 +1398,7 @@ STENCIL(setplaceref) {
 #define BOXI(a, ...)                                                            \
     STENCIL(boxi_##a) {                                                         \
         uint8_t* const at = const_cast<uint8_t*>((*slotAt(base)).p) + kValueData + ww_ki; \
-        __builtin_memcpy(at, &i##a, 8);                                         \
+        std::memcpy(at, &i##a, 8);                                         \
         NEXT;                                                                   \
     }                                                                           \
     STENCIL(boxb_##a) {                                                         \
@@ -1454,7 +1410,7 @@ I_A(BOXI, x)
 #define BOXF(a, ...)                                                            \
     STENCIL(boxf_##a) {                                                         \
         uint8_t* const at = const_cast<uint8_t*>((*slotAt(base)).p) + kValueData + ww_ki; \
-        { const double d_ = f##a; __builtin_memcpy(at, &d_, 8); }               \
+        { const double d_ = f##a; std::memcpy(at, &d_, 8); }               \
         NEXT;                                                                   \
     }
 F_A(BOXF, x)
@@ -1515,7 +1471,7 @@ INLINE bool nullWordAt(const uint8_t* pack, uint64_t index) {
 // the bit of, where the bit's word is there; never a template, which writes many.)
 // (full: set where the list is one to add to but has no room, its block's or its bits': the VM's
 // add makes it, which a step takes as no miss.)
-INLINE uint8_t* roomToAdd(const Slot& s, Slot* base, uint8_t store, uint8_t*& pack, bool nullsToo = false, bool* full = nullptr) {
+INLINE uint8_t* roomToAdd(const Slot& s, Frame base, uint8_t store, uint8_t*& pack, bool nullsToo = false, bool* full = nullptr) {
     if (s.kind != kKindObj) return nullptr;
     const uint8_t* o = s.p;
     if (o[kObjType] != kTypeList || o[kObjCore] != ctxCore(base) || o[kObjFrozen] != 0 || o == ctxBand(base)) return nullptr;
@@ -1535,7 +1491,7 @@ INLINE uint8_t* roomToAdd(const Slot& s, Slot* base, uint8_t store, uint8_t*& pa
 // no room and the step may have room made (ww_ret: the region keeps no list's block address,
 // 2026-11-16), made by the VM (ctx->makeRoom: twice the items, at least 8), and looked for again.
 // Without it each add to a list made afresh, as it grows, left for the VM's.
-INLINE uint8_t* roomMade(const Slot& s, Slot* base, uint8_t store, uint8_t*& pack, bool& full) {
+INLINE uint8_t* roomMade(const Slot& s, Frame base, uint8_t store, uint8_t*& pack, bool& full) {
     uint8_t* at = roomToAdd(s, base, store, pack, true, &full);
     if (at == nullptr && full && ww_ret != 0 && ctx->makeRoom(ctx->vm, s.p)) {
         full = false;
@@ -1546,12 +1502,12 @@ INLINE uint8_t* roomMade(const Slot& s, Slot* base, uint8_t store, uint8_t*& pac
 INLINE void added(uint8_t* pack) {
     const uint32_t width = word<uint32_t>(pack + kPackWidth);
     uint8_t* const end = word<uint8_t*>(pack + kPackBlock + 8) + width;
-    __builtin_memcpy(pack + kPackBlock + 8, &end, 8);
+    std::memcpy(pack + kPackBlock + 8, &end, 8);
     const uint64_t index = word<uint64_t>(pack + kPackCount);
     // Where items may be null (roomToAdd found the bit's word): this one is not.
     if (pack[kPackNullable] != 0) word<uint64_t*>(pack + kPackNulls)[index / 64] &= ~(uint64_t{1} << (index % 64));
     const uint64_t count = index + 1;
-    __builtin_memcpy(pack + kPackCount, &count, 8);
+    std::memcpy(pack + kPackCount, &count, 8);
 }
 // A value of a value type kept in the value itself, made of its header's bytes (ia: as mksm
 // packs them), added at the end of the list in slot ww_slot (ADD_NEW, `out.add(Color(g, g, g,
@@ -1600,7 +1556,7 @@ I_A(ADDSM, x)
             if (full) JUMP; /* no room: the VM's add makes it (no miss) */      \
             EXIT;                                                               \
         }                                                                       \
-        __builtin_memcpy(at, &i##a, 8);                                         \
+        std::memcpy(at, &i##a, 8);                                         \
         added(pack);                                                            \
         storeSlot2At(base, kKindBool, 1);                                       \
         NEXT;                                                                   \
@@ -1611,7 +1567,7 @@ I_A(ADDSM, x)
         uint8_t* at = roomMade((*slotAt(base)), base, kStoreInts, pack, full); \
         if (full) JUMP;                                                         \
         if (at != nullptr) {                                                    \
-            __builtin_memcpy(at, &i##a, 8);                                     \
+            std::memcpy(at, &i##a, 8);                                     \
         } else {                                                                \
             at = roomMade((*slotAt(base)), base, kStoreNarrow, pack, full); \
             if (at == nullptr) {                                                \
@@ -1635,7 +1591,7 @@ I_A(ADDLI, x)
             if (full) JUMP; /* no room: the VM's add makes it (no miss) */      \
             EXIT;                                                               \
         }                                                                       \
-        { const double d_ = f##a; __builtin_memcpy(at, &d_, 8); }               \
+        { const double d_ = f##a; std::memcpy(at, &d_, 8); }               \
         added(pack);                                                            \
         storeSlot2At(base, kKindBool, 1);                                       \
         NEXT;                                                                   \
@@ -1644,7 +1600,7 @@ F_A(ADDLF, x)
 // A value of the class ww_ki in a box, or in a frame's place a Ref (none deep) is to (2026-11-15:
 // made by mkbox or mkplace, `val r = Rect(...)`): its bytes; null for anything else. `head` is
 // the slot's first word.
-INLINE const uint8_t* boxedBytes(const Slot& s, uint64_t head) {
+INLINE const uint8_t* boxedBytes(Frame base, const Slot& s, uint64_t head) {
     const uint8_t* o = s.p;
     if ((head & 0xFF) == kKindObj) return o[kObjType] == kTypeValue && word<int64_t>(o + kPlaceClass) == ww_ki ? o + kValueData : nullptr;
     if (head != kKindRef || o[kObjType] != kTypePlaces || word<int64_t>(o + kPlaceClass) != ww_ki) return nullptr;
@@ -1674,12 +1630,12 @@ STENCIL(pushv) {
     if (v.kind == kKindNull) {
         if (pack[kPackNullable] == 0) EXIT;
         if (store == kStoreBools) *at = 0;
-        else __builtin_memset(at, 0, 8);
+        else std::memset(at, 0, 8);
         null = true;
     } else if (store == kStoreInts && (v.kind == kKindInt || v.kind == kKindByte)) {
-        __builtin_memcpy(at, &v.i, 8);
+        std::memcpy(at, &v.i, 8);
     } else if (store == kStoreFloats && v.kind == kKindFloat) {
-        __builtin_memcpy(at, &v.d, 8);
+        std::memcpy(at, &v.d, 8);
     } else if (store == kStoreBools && v.kind == kKindBool) {
         *at = static_cast<uint8_t>(v.i) != 0;
     } else {
@@ -1722,7 +1678,7 @@ STENCIL(pushsm) {
     if ((head & 0xFF) == kKindSmall) {
         if ((head >> 32) != what >> 40) EXIT;
         bits = static_cast<uint64_t>(v.i);
-    } else if (const uint8_t* const boxed = boxedBytes(v, head)) {
+    } else if (const uint8_t* const boxed = boxedBytes(base, v, head)) {
         // One in a box or a frame's place (2026-11-16: `out.add(Color(...))` to a List<Color?>,
         // made in a place by mkplace): its bytes.
         for (uint32_t k = 0; k < width; k++) bits |= static_cast<uint64_t>(boxed[k]) << (8 * k);
@@ -1779,7 +1735,7 @@ STENCIL(ownsm) {
 // R_GET_UPVALUE reads it (2026-11-13: a loop in a lambda reading a variable around it).
 STENCIL(getuv) {
     const uint8_t* cell = ctx->upvalues[ww_ki];
-    __builtin_memcpy(&(*slot2At(base)), word<const Slot*>(cell + kUpvalueLocation), sizeof(Slot));
+    std::memcpy(&(*slot2At(base)), word<const Slot*>(cell + kUpvalueLocation), sizeof(Slot));
     NEXT;
 }
 // The flag register = whether slot ww_slot holds an object of exactly the class global ww_ki
@@ -1806,7 +1762,7 @@ STENCIL(keepl) {
 // numbered (ww_slot2 >> 32), or a Ref, none deep, to an item of a list of the class ww_ki's
 // items, or one in a box or a place (boxedBytes); the field (ww_slot2 & 0xFFFFFFFF) bytes into
 // it. Anything else the VM's.
-INLINE const uint8_t* valueField(const Slot& s, Slot* base) {
+INLINE const uint8_t* valueField(const Slot& s, Frame base) {
     // Its kind, how deep, where in the item and the index or type number, in one word.
     const uint64_t head = word<uint64_t>(reinterpret_cast<const uint8_t*>(&s));
     const uint32_t offset = static_cast<uint32_t>(ww_slot2);
@@ -1814,7 +1770,7 @@ INLINE const uint8_t* valueField(const Slot& s, Slot* base) {
         if ((head >> 32) != static_cast<uint64_t>(ww_slot2) >> 32) return nullptr;
         return reinterpret_cast<const uint8_t*>(&s.i) + offset;
     }
-    if (const uint8_t* const boxed = boxedBytes(s, head)) return boxed + offset;
+    if (const uint8_t* const boxed = boxedBytes(base, s, head)) return boxed + offset;
     if ((head & 0xFFFFFFFF) != kKindRef) return nullptr;  // a Ref none deep, at its item's start
     const uint8_t* o = s.p;
     if (o[kObjType] != kTypeList || !mayRead(o, base)) return nullptr;
@@ -1828,10 +1784,10 @@ INLINE const uint8_t* valueField(const Slot& s, Slot* base) {
 // a value type whose == is its bytes', regions.cpp's bytesCompared): each a Small value of the
 // type numbered (ww_kf's bits >> 32), or a Ref, none deep, to an item of a list of the class
 // ww_ki's items; (ww_kf's bits & 0xFF) bytes. Anything else the VM's.
-INLINE const uint8_t* valueBytes(const Slot& s, Slot* base, uint64_t id) {
+INLINE const uint8_t* valueBytes(const Slot& s, Frame base, uint64_t id) {
     const uint64_t head = word<uint64_t>(reinterpret_cast<const uint8_t*>(&s));
     if ((head & 0xFF) == kKindSmall) return (head >> 32) == id ? reinterpret_cast<const uint8_t*>(&s.i) : nullptr;
-    if (const uint8_t* const boxed = boxedBytes(s, head)) return boxed;
+    if (const uint8_t* const boxed = boxedBytes(base, s, head)) return boxed;
     if ((head & 0xFFFFFFFF) != kKindRef) return nullptr;
     const uint8_t* o = s.p;
     if (o[kObjType] != kTypeList || !mayRead(o, base)) return nullptr;
@@ -1895,7 +1851,7 @@ F_W(VALPF, x)
 // stands for).
 #define ILOAD(a, ...)                                                           \
     STENCIL(loadi_##a) {                                                        \
-        __asm__("movq ww_slotat+8(%1), %0" : "=r"(i##a) : "r"(base) : "memory"); \
+        i##a = (*slotAt(base)).i; \
         NEXT;                                                                   \
     }                                                                           \
     STENCIL(storei_##a) {                                                       \
@@ -1915,12 +1871,12 @@ F_W(VALPF, x)
 I_A(ILOAD, x)
 #define FLOAD(a, ...)                                                           \
     STENCIL(loadf_##a) {                                                        \
-        __asm__(FLOADOP_##a " ww_slotat+8(%1), %0" : "+x"(FVEC_##a) : "r"(base) : "memory"); \
+        f##a = (*slotAt(base)).d; \
         NEXT;                                                                   \
     }                                                                           \
     STENCIL(storef_##a) {                                                       \
         uint64_t bits;                                                          \
-        { const double d_ = f##a; __builtin_memcpy(&bits, &d_, 8); }                                           \
+        { const double d_ = f##a; std::memcpy(&bits, &d_, 8); }                                           \
         storeSlotAt(base, kKindFloat, bits);                           \
         NEXT;                                                                   \
     }
@@ -1943,7 +1899,7 @@ STENCIL(poisonslot) {
     NEXT;
 }
 STENCIL(copyslot) {
-    __builtin_memcpy(&(*slotAt(base)), &(*slot2At(base)), sizeof(Slot));
+    std::memcpy(&(*slotAt(base)), &(*slot2At(base)), sizeof(Slot));
     NEXT;
 }
 
@@ -1956,7 +1912,10 @@ STENCIL(count) {
 }
 // A jump; a look at the VM's flag; a loop's end (the flag looked at, then back to its start);
 // the region's end, giving where the VM goes on.
-STENCIL(jump) { JUMP; }
+STENCIL(jump) {
+    (void)base;
+    JUMP;
+}
 STENCIL(safepoint) {
     if (*ctxAttention(base) != 0) EXIT;
     NEXT;
@@ -1986,7 +1945,6 @@ STENCIL(loopbackn) {
     if (*ctxAttention(base) != 0) EXIT;
     JUMP;
 }
-STENCIL(ret) { return ww_ret; }
 
 // A slot the region has not written, checked to hold what an untyped instruction is taken to
 // read in it: a whole number, or a float. Where it does not, the VM does the instruction.
@@ -2067,7 +2025,7 @@ STENCIL(chkbyk) {
 // address: the place's cache, which the VM fills) says it is, its layout the one the cache
 // saw; read where the object's core may read it (or change it, `change`: its own core's).
 // Null where not: the VM's.
-INLINE uint8_t* fieldAt(const Slot& s, Slot* base, bool change, uint64_t& seen) {
+INLINE uint8_t* fieldAt(const Slot& s, Frame base, bool change, uint64_t& seen) {
     if (s.kind != kKindObj || s.p[kObjType] != kTypeInstance) return nullptr;
     seen = *reinterpret_cast<const volatile uint64_t*>(ww_ki);
     if (static_cast<uint32_t>(seen >> 32) != word<uint32_t>(s.p + kInstShape)) return nullptr;
@@ -2083,13 +2041,13 @@ INLINE bool numberField(const uint8_t* at, uint64_t seen, uint8_t kind, uint64_t
         if (at[0] != kind) return false;
         at += 8;
     }
-    __builtin_memcpy(&bits, at, 8);
+    std::memcpy(&bits, at, 8);
     return true;
 }
 // A number written to a field, as the VM's SetProp does at once: kept as its payload alone (its
 // kind the field's, the field not one set only once and set already), or as a value of a field
 // declared with no type or that number's type; anything else the VM's.
-INLINE bool setNumberField(const Slot& s, Slot* base, uint8_t kind, uint8_t typeId, uint64_t bits) {
+INLINE bool setNumberField(const Slot& s, Frame base, uint8_t kind, uint8_t typeId, uint64_t bits) {
     uint64_t seen;
     uint8_t* at = fieldAt(s, base, true, seen);
     if (at == nullptr) return false;
@@ -2099,7 +2057,7 @@ INLINE bool setNumberField(const Slot& s, Slot* base, uint8_t kind, uint8_t type
         uint8_t* data = const_cast<uint8_t*>(s.p) + kInstData;
         const bool hasOne = (seen & 0x20) != 0 && (data[bit / 8] >> (bit % 8) & 1) != 0;
         if ((seen & 0x40) != 0 && hasOne) return false;
-        __builtin_memcpy(at, &bits, 8);
+        std::memcpy(at, &bits, 8);
         if ((seen & 0x20) != 0) data[bit / 8] |= static_cast<uint8_t>(1u << (bit % 8));
         return true;
     }
@@ -2107,10 +2065,10 @@ INLINE bool setNumberField(const Slot& s, Slot* base, uint8_t kind, uint8_t type
     const uint8_t type = static_cast<uint8_t>(seen >> 8);
     if (type != 0 && type != typeId) return false;
     Slot v;
-    __builtin_memset(&v, 0, sizeof v);
+    std::memset(&v, 0, sizeof v);
     v.kind = kind;
-    __builtin_memcpy(&v.i, &bits, 8);
-    __builtin_memcpy(at, &v, sizeof v);
+    std::memcpy(&v.i, &bits, 8);
+    std::memcpy(at, &v, sizeof v);
     return true;
 }
 #define GETPF(a, ...)                                                           \
@@ -2118,12 +2076,12 @@ INLINE bool setNumberField(const Slot& s, Slot* base, uint8_t kind, uint8_t type
         uint64_t seen, bits;                                                    \
         const uint8_t* at = fieldAt((*slotAt(base)), base, false, seen);         \
         if (at == nullptr || !numberField(at, seen, kKindFloat, bits)) EXIT;    \
-        { double d_; __builtin_memcpy(&d_, &bits, 8); f##a = d_; }                                           \
+        { double d_; std::memcpy(&d_, &bits, 8); f##a = d_; }                                           \
         NEXT;                                                                   \
     }                                                                           \
     STENCIL(setpf_##a) {                                                        \
         uint64_t bits;                                                          \
-        { const double d_ = f##a; __builtin_memcpy(&bits, &d_, 8); }                                           \
+        { const double d_ = f##a; std::memcpy(&bits, &d_, 8); }                                           \
         if (!setNumberField((*slotAt(base)), base, kKindFloat, kTypeIdFloat, bits)) EXIT; \
         NEXT;                                                                   \
     }
@@ -2143,7 +2101,7 @@ F_W(GETPF, x)
 I_A(GETPI, x)
 // ia = the size of the list or bytes in slot ww_slot, as `size` gives it (a while loop's
 // `i < items.size`); anything else the VM's.
-INLINE bool sizeOf(const Slot& s, Slot* base, int64_t& out) {
+INLINE bool sizeOf(const Slot& s, Frame base, int64_t& out) {
     if (s.kind != kKindObj) return false;
     const uint8_t* o = s.p;
     if (o[kObjType] == kTypeString) {  // its characters (2026-11-16): a string never changes, whoever holds it
@@ -2180,12 +2138,12 @@ STENCIL(getpv) {
     if (at == nullptr) EXIT;
     if ((seen & 0x80) != 0) {
         uint64_t bits;
-        __builtin_memcpy(&bits, at, 8);
+        std::memcpy(&bits, at, 8);
         storeSlot2At(base, static_cast<uint8_t>(seen & 3), bits);
         NEXT;
     }
     if (at[0] == kKindRef || at[0] == kKindUndefined) EXIT;
-    __builtin_memcpy(&(*slot2At(base)), at, sizeof(Slot));
+    std::memcpy(&(*slot2At(base)), at, sizeof(Slot));
     NEXT;
 }
 
@@ -2214,7 +2172,7 @@ INLINE void plainItem(Slot* to, const uint8_t* pack, uint64_t index) {
 // Slot ww_slot2 = item ic (or item K) of the list in slot ww_slot, as a value: of a list kept as
 // values, a copy; of packed ints, floats or bools, any of them null, the item or null
 // (2026-11-16: `val n = ints[i]` of a List<int?>). The item in range; anything else the VM's.
-INLINE bool valueItem(Slot* base, int64_t index) {
+INLINE bool valueItem(Frame base, int64_t index) {
     const Slot& s = (*slotAt(base));
     if (s.kind != kKindObj || s.p[kObjType] != kTypeList || !mayRead(s.p, base)) return false;
     const uint8_t* const list = s.p;
@@ -2226,7 +2184,7 @@ INLINE bool valueItem(Slot* base, int64_t index) {
     const Slot* first = word<const Slot*>(list + kListItems);
     const Slot* last = word<const Slot*>(list + kListItems + 8);
     if (static_cast<uint64_t>(index) >= static_cast<uint64_t>(last - first)) return false;
-    __builtin_memcpy(&(*slot2At(base)), first + index, sizeof(Slot));
+    std::memcpy(&(*slot2At(base)), first + index, sizeof(Slot));
     return true;
 }
 #define IDXV(c, ...)                                                            \
@@ -2275,7 +2233,7 @@ STENCIL(iterv) {
                 putValue(&(*slot2At(base)), kKindSmall | static_cast<uint64_t>(id) << 32, bits);
             }
             const uint64_t next = index + 1;
-            __builtin_memcpy(it + kIterIndex, &next, 8);
+            std::memcpy(it + kIterIndex, &next, 8);
             NEXT;
         }
         // Packed ints, floats or bools, any of them null (2026-11-16: a for over a List<int?>).
@@ -2284,21 +2242,21 @@ STENCIL(iterv) {
         if (index >= word<uint64_t>(pack + kPackCount)) JUMP;
         plainItem(&(*slot2At(base)), pack, index);
         const uint64_t next = index + 1;
-        __builtin_memcpy(it + kIterIndex, &next, 8);
+        std::memcpy(it + kIterIndex, &next, 8);
         NEXT;
     }
     const Slot* first = word<const Slot*>(list + kListItems);
     const Slot* last = word<const Slot*>(list + kListItems + 8);
     const uint64_t index = word<uint64_t>(it + kIterIndex);
     if (index >= static_cast<uint64_t>(last - first)) JUMP;
-    __builtin_memcpy(&(*slot2At(base)), first + index, sizeof(Slot));
+    std::memcpy(&(*slot2At(base)), first + index, sizeof(Slot));
     const uint64_t next = index + 1;
-    __builtin_memcpy(it + kIterIndex, &next, 8);
+    std::memcpy(it + kIterIndex, &next, 8);
     NEXT;
 }
 // The next item of a packed list of floats (ints), none null, into fa (ia), where the list is
 // not the one lent to a parallel section's core.
-INLINE const uint8_t* packedIterator(const Slot& s, uint8_t store, Slot* base, uint8_t*& it) {
+INLINE const uint8_t* packedIterator(const Slot& s, uint8_t store, Frame base, uint8_t*& it) {
     const uint8_t* list;
     it = listIterator(s, list);
     if (it == nullptr || list == ctxBand(base)) return nullptr;
@@ -2313,7 +2271,7 @@ INLINE const uint8_t* packedIterator(const Slot& s, uint8_t store, Slot* base, u
         if (index >= word<uint64_t>(pack + kPackCount)) JUMP;                   \
         f##a = word<double>(word<const uint8_t*>(pack + kPackBlock) + index * 8); \
         const uint64_t next = index + 1;                                        \
-        __builtin_memcpy(it + kIterIndex, &next, 8);                                 \
+        std::memcpy(it + kIterIndex, &next, 8);                                 \
         NEXT;                                                                   \
     }
 F_W(ITERF, x)
@@ -2326,7 +2284,7 @@ F_W(ITERF, x)
         if (index >= word<uint64_t>(pack + kPackCount)) JUMP;                   \
         i##a = word<int64_t>(word<const uint8_t*>(pack + kPackBlock) + index * 8); \
         const uint64_t next = index + 1;                                        \
-        __builtin_memcpy(it + kIterIndex, &next, 8);                                 \
+        std::memcpy(it + kIterIndex, &next, 8);                                 \
         NEXT;                                                                   \
     }
 I_A(ITERI, x)
@@ -2344,12 +2302,12 @@ STENCIL(iterref) {
         // A list whose items may be null (2026-11-16): null, as the VM's IterNextRef gives it.
         storeSlot(&(*slot2At(base)), 0, kKindNull, 0);
         const uint64_t next = index + 1;
-        __builtin_memcpy(it + kIterIndex, &next, 8);
+        std::memcpy(it + kIterIndex, &next, 8);
         NEXT;
     }
     putValue(&(*slot2At(base)), kKindRef | index << 32, reinterpret_cast<uint64_t>(list));
     const uint64_t next = index + 1;
-    __builtin_memcpy(it + kIterIndex, &next, 8);
+    std::memcpy(it + kIterIndex, &next, 8);
     NEXT;
 }
 // The next item of a list of the class ww_ki's items kept in the value itself (a Color), none
@@ -2369,7 +2327,7 @@ STENCIL(itersm) {
     for (uint32_t k = 0; k < (what & 0xFF); k++) bits |= static_cast<uint64_t>(from[k]) << (8 * k);
     putValue(&base[(what >> 8) & 0xFFFFFF], kKindSmall | (what >> 32) << 32, bits);
     const uint64_t next = index + 1;
-    __builtin_memcpy(it + kIterIndex, &next, 8);
+    std::memcpy(it + kIterIndex, &next, 8);
     NEXT;
 }
 
@@ -2395,7 +2353,7 @@ STENCIL(setfalse) {
 // changed (0 where the object may not be, or is not what the region reads as), and what they are
 // (1 ints, 2 floats, 3 bytes: a Bytes, or a List<byte>, whose items are kept as a Bytes keeps
 // them, 2026-11-13). slot: the object; ww_ki: k.
-INLINE void lookAt(const Slot& s, Slot* base, int64_t k, bool floats) {
+INLINE void lookAt(const Slot& s, Frame base, int64_t k, bool floats) {
     uint64_t* h = ctx->lists + 4 * k;
     h[0] = h[1] = h[2] = h[3] = 0;
     if (s.kind != kKindObj) return;
@@ -2539,7 +2497,7 @@ INLINE bool heldNarrowToChange(const uint64_t* h, uint64_t index, uint64_t which
 template <class T>
 INLINE int64_t heldItem(const uint64_t* h, uint64_t index) {
     T v;
-    __builtin_memcpy(&v, reinterpret_cast<const uint8_t*>(h[0]) + index * sizeof(T), sizeof(T));
+    std::memcpy(&v, reinterpret_cast<const uint8_t*>(h[0]) + index * sizeof(T), sizeof(T));
     return v;
 }
 // An int set as such an item: false where it does not fit (the VM's, which says so).
@@ -2547,7 +2505,7 @@ template <class T>
 INLINE bool setHeldItem(const uint64_t* h, uint64_t index, int64_t v) {
     const T t = static_cast<T>(v);
     if (static_cast<int64_t>(t) != v) return false;
-    __builtin_memcpy(reinterpret_cast<uint8_t*>(h[0]) + index * sizeof(T), &t, sizeof(T));
+    std::memcpy(reinterpret_cast<uint8_t*>(h[0]) + index * sizeof(T), &t, sizeof(T));
     return true;
 }
 #define HIDXN_KIND(c, a, n, which, T)                                           \
@@ -2597,7 +2555,7 @@ I_A(HIDXNK, x)
 // copied out or set as the bytes they are); anything else leaves all four 0, and every step
 // through them leaves for the VM. How many changed: 0 for the object lent to a parallel section,
 // whose parts are the VM's to check. ww_slot: the list; ww_slot2 & 0xFF: k.
-INLINE void lookAtItems(const Slot& s, Slot* base) {
+INLINE void lookAtItems(const Slot& s, Frame base) {
     uint64_t* h = ctx->lists + 4 * (static_cast<uint64_t>(ww_slot2) & 0xFF);
     h[0] = h[1] = h[2] = h[3] = 0;
     if (s.kind == kKindObj && s.p[kObjType] == kTypeList) {
@@ -2619,8 +2577,8 @@ INLINE void lookAtItems(const Slot& s, Slot* base) {
 // writes): as getpv reads it, into the context's held words 2k and 2k+1 (k: ww_slot2), from the
 // object in slot ww_slot (lookp) or held as ww_slot (lookph), where the place's cache at
 // ww_ki says. One it cannot read so is held as Undefined, and each read of it is the VM's.
-INLINE const Slot& heldSlot(Slot* base, int64_t k) { return reinterpret_cast<const Slot*>(ctx->held)[k]; }
-INLINE void lookAtField(const Slot& s, Slot* base) {
+INLINE const Slot& heldSlot(Frame base, int64_t k) { return reinterpret_cast<const Slot*>(ctx->held)[k]; }
+INLINE void lookAtField(const Slot& s, Frame base) {
     Slot* const held = reinterpret_cast<Slot*>(ctx->held);
     storeSlot(held, ww_slot2, kKindUndefined, 0);
     uint64_t seen;
@@ -2628,12 +2586,12 @@ INLINE void lookAtField(const Slot& s, Slot* base) {
     if (at == nullptr) return;
     if ((seen & 0x80) != 0) {
         uint64_t bits;
-        __builtin_memcpy(&bits, at, 8);
+        std::memcpy(&bits, at, 8);
         storeSlot(held, ww_slot2, static_cast<uint8_t>(seen & 3), bits);
         return;
     }
     if (at[0] == kKindRef || at[0] == kKindUndefined) return;
-    __builtin_memcpy(&held[ww_slot2], at, sizeof(Slot));
+    std::memcpy(&held[ww_slot2], at, sizeof(Slot));
 }
 STENCIL(lookp) {
     lookAtField((*slotAt(base)), base);
@@ -2650,7 +2608,7 @@ STENCIL(lookph) {
 // of no type or that number's, not one set only once), and its address in heldAt[k] (bit 0: kept
 // as its payload alone). One that may not is held as Undefined, and each read and write of it is
 // the VM's.
-INLINE void lookAtFieldToChange(const Slot& s, Slot* base) {
+INLINE void lookAtFieldToChange(const Slot& s, Frame base) {
     Slot* const held = reinterpret_cast<Slot*>(ctx->held);
     storeSlot(held, ww_slot2, kKindUndefined, 0);
     ctx->heldAt[ww_slot2] = 0;
@@ -2661,7 +2619,7 @@ INLINE void lookAtFieldToChange(const Slot& s, Slot* base) {
         const uint8_t kind = static_cast<uint8_t>(seen & 3);
         if ((seen & 0x60) != 0 || (kind != kKindInt && kind != kKindFloat)) return;
         uint64_t bits;
-        __builtin_memcpy(&bits, at, 8);
+        std::memcpy(&bits, at, 8);
         storeSlot(held, ww_slot2, kind, bits);
         ctx->heldAt[ww_slot2] = reinterpret_cast<uint64_t>(at) | 1;
         return;
@@ -2675,7 +2633,7 @@ INLINE void lookAtFieldToChange(const Slot& s, Slot* base) {
     } else {
         return;
     }
-    __builtin_memcpy(&held[ww_slot2], at, sizeof(Slot));
+    std::memcpy(&held[ww_slot2], at, sizeof(Slot));
     ctx->heldAt[ww_slot2] = reinterpret_cast<uint64_t>(at);
 }
 STENCIL(lookpw) {
@@ -2692,8 +2650,8 @@ STENCIL(putp) {
     const uint64_t at = ctx->heldAt[ww_slot];
     if (at != 0) {
         const Slot& h = heldSlot(base, ww_slot);
-        if ((at & 1) != 0) __builtin_memcpy(reinterpret_cast<uint8_t*>(at & ~uint64_t{1}), &h.i, 8);
-        else __builtin_memcpy(reinterpret_cast<uint8_t*>(at), &h, sizeof(Slot));
+        if ((at & 1) != 0) std::memcpy(reinterpret_cast<uint8_t*>(at & ~uint64_t{1}), &h.i, 8);
+        else std::memcpy(reinterpret_cast<uint8_t*>(at), &h, sizeof(Slot));
     }
     NEXT;
 }
@@ -2734,7 +2692,7 @@ F_W(HGETPF, x)
 STENCIL(hgetpv) {
     const Slot& h = heldSlot(base, ww_slot);
     if (h.kind == kKindUndefined) EXIT;
-    __builtin_memcpy(&(*slot2At(base)), &h, sizeof(Slot));
+    std::memcpy(&(*slot2At(base)), &h, sizeof(Slot));
     NEXT;
 }
 // Lists a field looked at once holds (held as ww_slot), looked at as a slot's are.
@@ -2832,7 +2790,7 @@ I_A(HIREF, x)
 // `id`): a Small one; a Ref, none deep, to an item of a list of that class's items, none with a
 // type of its own (2026-11-16: `grid[x, y] = c`, c given as `colors[100]`); or one in a frame's
 // place or in a box of that class, with no type of its own. False for anything else.
-INLINE bool valueBits(const Slot& v, int64_t cls, uint64_t id, uint64_t size, Slot* base, uint64_t& bits) {
+INLINE bool valueBits(const Slot& v, int64_t cls, uint64_t id, uint64_t size, Frame base, uint64_t& bits) {
     const uint64_t head = word<uint64_t>(reinterpret_cast<const uint8_t*>(&v));
     if ((head & 0xFF) == kKindSmall) {
         if ((head >> 32) != id) return false;
@@ -2904,7 +2862,7 @@ I_A(HIDXSM, x)
 // ia (or fa) = a field of the value in slot ww_slot, as valp: a Small value of the type numbered
 // (ww_slot2 >> 32), or a Ref, none deep, to an item of the list looked at once as k (ww_ki);
 // the field (ww_slot2 & 0xFFFF) bytes into an item ((ww_slot2 >> 16) & 0xFFFF) bytes wide.
-INLINE const uint8_t* lookedField(const Slot& s, Slot* base) {
+INLINE const uint8_t* lookedField(const Slot& s, Frame base) {
     const uint64_t head = word<uint64_t>(reinterpret_cast<const uint8_t*>(&s));
     const uint64_t what = static_cast<uint64_t>(ww_slot2);
     if ((head & 0xFF) == kKindSmall) {
@@ -2972,7 +2930,7 @@ enum : uint64_t {
 
 INLINE double bitsF(uint64_t b) {
     double d;
-    __builtin_memcpy(&d, &b, 8);
+    std::memcpy(&d, &b, 8);
     return d;
 }
 // A list looked at once: its items as doubles, int64s or bytes; its count read and changed.
@@ -3007,10 +2965,10 @@ INLINE bool storeWhole(const Items& out, int64_t j, int64_t v) {
     }
     return true;
 }
-INLINE int64_t wholeMap(Slot* base, int64_t v, bool& fine) {
+INLINE int64_t wholeMap(Frame base, int64_t v, bool& fine) {
     const uint64_t* t = ctx->t;
     int64_t r;
-    if (__builtin_mul_overflow(v, static_cast<int64_t>(t[7]), &r) || __builtin_add_overflow(r, static_cast<int64_t>(t[8]), &r)) {
+    if (mulOverflow(v, static_cast<int64_t>(t[7]), &r) || addOverflow(r, static_cast<int64_t>(t[8]), &r)) {
         fine = false;
         return 0;
     }
@@ -3023,7 +2981,7 @@ INLINE int64_t wholeMap(Slot* base, int64_t v, bool& fine) {
     return r;
 }
 
-INLINE Items itemsOf(Slot* base, int which) {
+INLINE Items itemsOf(Frame base, int which) {
     const int64_t k = static_cast<int64_t>(ctx->t[4 + which]);
     return Items{k < 0 || k >= 6 ? nullptr : ctx->lists + 4 * k};
 }
@@ -3039,12 +2997,12 @@ INLINE bool small(uint64_t w) { return static_cast<int64_t>(w) > -(1 << 20) && s
 // A template's operand (2026-11-13): words d and v, d's low byte its kind: 0 the constant v, 1
 // the counter plus v, 2 v itself (a register stored there by the steps before), 3 the int field
 // held as v, 4 the bool field held as v (1 or 0); for 2 and 3, d's bits from 16 a constant added.
-INLINE bool operand(Slot* base, uint64_t d, uint64_t v, int64_t counter, int64_t& out) {
+INLINE bool operand(Frame base, uint64_t d, uint64_t v, int64_t counter, int64_t& out) {
     const int64_t plus = static_cast<int64_t>(d) >> 16;
     switch (d & 0xFF) {
         case 0: out = static_cast<int64_t>(v); return true;
-        case 1: return !__builtin_add_overflow(counter, static_cast<int64_t>(v), &out);
-        case 2: return !__builtin_add_overflow(static_cast<int64_t>(v), plus, &out);
+        case 1: return !addOverflow(counter, static_cast<int64_t>(v), &out);
+        case 2: return !addOverflow(static_cast<int64_t>(v), plus, &out);
         case 3:
         case 4: {
             if (v >= 16) return false;
@@ -3055,7 +3013,7 @@ INLINE bool operand(Slot* base, uint64_t d, uint64_t v, int64_t counter, int64_t
                 return true;
             }
             if (h.kind != kKindInt) return false;
-            return !__builtin_add_overflow(h.i, plus, &out);
+            return !addOverflow(h.i, plus, &out);
         }
         default: return false;
     }
@@ -3065,7 +3023,7 @@ INLINE bool operand(Slot* base, uint64_t d, uint64_t v, int64_t counter, int64_t
 // with an operand, 2 its max, 3 a constant added), the operand (or the constant). Worked out for
 // `rounds` times round from `first` at once: a min of the counter plus a constant takes the
 // first, a max the last, the rest the same each time; an add the constant times the rounds.
-INLINE bool heldUpdates(Slot* base, int64_t first, int64_t rounds, bool apply) {
+INLINE bool heldUpdates(Frame base, int64_t first, int64_t rounds, bool apply) {
     const uint64_t* t = ctx->t;
     if (t[70] > 6) return false;
     Slot* held = reinterpret_cast<Slot*>(ctx->held);
@@ -3076,7 +3034,7 @@ INLINE bool heldUpdates(Slot* base, int64_t first, int64_t rounds, bool apply) {
         int64_t v = held[k].i;
         if (w[1] == 3) {
             int64_t by;
-            if (__builtin_mul_overflow(static_cast<int64_t>(w[3]), rounds, &by) || __builtin_add_overflow(v, by, &v)) return false;
+            if (mulOverflow(static_cast<int64_t>(w[3]), rounds, &by) || addOverflow(v, by, &v)) return false;
         } else if (w[1] == 1 || w[1] == 2) {
             int64_t o;
             const int64_t at = w[1] == 1 ? first : first + rounds - 1;  // the counter rising: the least first, the most last
@@ -3091,7 +3049,7 @@ INLINE bool heldUpdates(Slot* base, int64_t first, int64_t rounds, bool apply) {
 }
 // Where items of a list looked at once start: base from words 50 to 54 (0 none, 1 an operand, 2
 // one times another, each two words), plus the counter.
-INLINE bool itemBase(Slot* base, int64_t& at, int w = 50) {
+INLINE bool itemBase(Frame base, int64_t& at, int w = 50) {
     const uint64_t* t = ctx->t;
     at = 0;
     if (t[w] == 0) return true;
@@ -3099,7 +3057,7 @@ INLINE bool itemBase(Slot* base, int64_t& at, int w = 50) {
     if (!operand(base, t[w + 1], t[w + 2], 0, at)) return false;
     if (t[w] == 2) {
         int64_t by;
-        if (!operand(base, t[w + 3], t[w + 4], 0, by) || __builtin_mul_overflow(at, by, &at)) return false;
+        if (!operand(base, t[w + 3], t[w + 4], 0, by) || mulOverflow(at, by, &at)) return false;
     }
     return true;
 }
@@ -3107,7 +3065,7 @@ INLINE bool itemBase(Slot* base, int64_t& at, int w = 50) {
 // each five words from 17: its comparison, then its operands). A guard is the condition of a
 // way to a throw or a return; each side of it the counter plus a constant or the same each time
 // round, so that where it holds at neither end it holds nowhere between.
-INLINE bool guardsHold(Slot* base, int64_t first, int64_t last) {
+INLINE bool guardsHold(Frame base, int64_t first, int64_t last) {
     const uint64_t* t = ctx->t;
     if (t[16] > 12) return false;
     for (uint64_t g = 0; g < t[16]; g++) {
@@ -3140,10 +3098,10 @@ struct MixEnd {
     int32_t shift = 0, divisor = 1;
     bool divideFirst = false, quick = false;
     uint64_t magic = 0;
-    __attribute__((always_inline)) int32_t divide(int32_t x) const {
+    WW_ALWAYS_INLINE int32_t divide(int32_t x) const {
         return quick ? static_cast<int32_t>((static_cast<uint64_t>(static_cast<uint32_t>(x)) * magic) >> 32) : x / divisor;
     }
-    __attribute__((always_inline)) int32_t operator()(int32_t v) const {
+    WW_ALWAYS_INLINE int32_t operator()(int32_t v) const {
         if (divisor == 1) return v >> shift;
         return divideFirst ? divide(v) >> shift : divide(v >> shift);
     }
@@ -3165,27 +3123,27 @@ struct FloatMix {
     bool hasC = false;
     uint64_t at[4] = {};
     double w[4] = {}, c = 0, lo = 0, hi = 0;
-    __attribute__((always_inline)) bool read(const uint64_t* q, uint64_t width) {
+    WW_ALWAYS_INLINE bool read(const uint64_t* q, uint64_t width) {
         n = static_cast<int>(q[0] & 0xFF);
         hasC = ((q[0] >> 8) & 1) != 0;
         if (n < 1 || n > 4) return false;
         for (int k = 0; k < n; k++) {
             at[k] = q[1 + k];
             w[k] = bitsF(q[5 + k]);
-            if (at[k] >= width || !__builtin_isfinite(w[k])) return false;
+            if (at[k] >= width || !std::isfinite(w[k])) return false;
         }
         c = bitsF(q[9]), lo = bitsF(q[10]), hi = bitsF(q[11]);
         // Every sum finite, and anything between lo and hi a byte once cut: then min and max in
         // either order, and the check of the byte, are as the steps have them.
-        return __builtin_isfinite(c) && lo > -1.0 && hi < 256.0 && lo <= hi;
+        return std::isfinite(c) && lo > -1.0 && hi < 256.0 && lo <= hi;
     }
-    __attribute__((always_inline)) uint8_t held(double s) const {
+    WW_ALWAYS_INLINE uint8_t held(double s) const {
 #pragma clang fp contract(off)
         s = s + c;  // 0 where there is none: s + 0 is s but for -0, which is cut to 0 as well
         const double m = s > lo ? s : lo;
         return static_cast<uint8_t>(static_cast<int64_t>(m < hi ? m : hi));
     }
-    __attribute__((always_inline)) uint8_t operator()(const uint8_t* p) const {
+    WW_ALWAYS_INLINE uint8_t operator()(const uint8_t* p) const {
 #pragma clang fp contract(off)
         double s = w[0] * static_cast<double>(p[at[0]]);
         for (int k = 1; k < n; k++) {
@@ -3194,7 +3152,7 @@ struct FloatMix {
         }
         return held(s);
     }
-    __attribute__((always_inline)) uint8_t of3(const uint8_t* p) const {
+    WW_ALWAYS_INLINE uint8_t of3(const uint8_t* p) const {
 #pragma clang fp contract(off)
         const double t0 = w[0] * static_cast<double>(p[at[0]]), t1 = w[1] * static_cast<double>(p[at[1]]), t2 = w[2] * static_cast<double>(p[at[2]]);
         double s = t0 + t1;
@@ -3203,7 +3161,7 @@ struct FloatMix {
     }
 };
 
-INLINE void runLoop(Slot* base) {
+INLINE void runLoop(Frame base) {
     uint64_t* t = ctx->t;
     // A variable the loop reads and never writes, checked as its steps check it each time round
     // (14: its slot, or all ones; 15: 1 a float, 2 an int, 3 an int or a byte).
@@ -3329,7 +3287,7 @@ INLINE void runLoop(Slot* base) {
             double acc = bitsF(t[3]);
             const double* x = a.floats();
             for (int64_t j = next; j < end; j++) acc += x[j];
-            __builtin_memcpy(&t[3], &acc, 8);
+            std::memcpy(&t[3], &acc, 8);
             break;
         }
         case kLoopWCopy: {
@@ -3369,7 +3327,7 @@ INLINE void runLoop(Slot* base) {
             // last of them one that may be read.
             const int64_t stride = t[7] == 0 ? 1 : static_cast<int64_t>(t[7]), offset = static_cast<int64_t>(t[8]);
             int64_t last;
-            if (stride < 1 || offset < 0 || __builtin_mul_overflow(end - 1, stride, &last) || __builtin_add_overflow(last, offset, &last)) return;
+            if (stride < 1 || offset < 0 || mulOverflow(end - 1, stride, &last) || addOverflow(last, offset, &last)) return;
             if (!a.ok() || (a.kind() != 1 && a.kind() != 3) || static_cast<uint64_t>(last) >= a.h[1]) return;
             int64_t acc = static_cast<int64_t>(t[3]);
             if (a.kind() == 3) {
@@ -3388,7 +3346,7 @@ INLINE void runLoop(Slot* base) {
                     // wrapped round, and the steps went on from there).
                     for (int64_t j = next; j < end; j++) {
                         int64_t s;
-                        if (__builtin_add_overflow(acc, static_cast<int64_t>(x[j * stride]), &s)) {
+                        if (addOverflow(acc, static_cast<int64_t>(x[j * stride]), &s)) {
                             done = j - next;
                             break;
                         }
@@ -3399,7 +3357,7 @@ INLINE void runLoop(Slot* base) {
                 const int64_t* x = a.ints() + offset;
                 for (int64_t j = next; j < end; j++) {
                     int64_t s;
-                    if (__builtin_add_overflow(acc, x[j * stride], &s)) {
+                    if (addOverflow(acc, x[j * stride], &s)) {
                         done = j - next;
                         break;
                     }
@@ -3517,7 +3475,7 @@ INLINE void runLoop(Slot* base) {
             // that list's own base plus the counter (2026-11-15: words 56 to 60).
             int64_t outAt = 0, oFirst, oLast;
             if (!itemBase(base, at)) return;
-            if (__builtin_add_overflow(at, next, &first) || __builtin_add_overflow(at, end - 1, &last) || first < 0 || static_cast<uint64_t>(last) >= a.h[1])
+            if (addOverflow(at, next, &first) || addOverflow(at, end - 1, &last) || first < 0 || static_cast<uint64_t>(last) >= a.h[1])
                 return;
             const uint8_t* x = reinterpret_cast<const uint8_t*>(a.h[0]) + static_cast<uint64_t>(first) * rw;
             uint8_t* o;
@@ -3530,7 +3488,7 @@ INLINE void runLoop(Slot* base) {
             } else {
                 if (!into) outAt = at;
                 else if (!itemBase(base, outAt, 56)) return;
-                if (__builtin_add_overflow(outAt, next, &oFirst) || __builtin_add_overflow(outAt, end - 1, &oLast) || oFirst < 0 ||
+                if (addOverflow(outAt, next, &oFirst) || addOverflow(outAt, end - 1, &oLast) || oFirst < 0 ||
                     static_cast<uint64_t>(oLast) >= out.h[2])
                     return;
                 if (into && a.h[0] == out.h[0]) return;  // another list: not the same one
@@ -3601,7 +3559,7 @@ INLINE void runLoop(Slot* base) {
                         const __m128i zero = _mm_setzero_si128(), ones = made128(_mm_cmpeq_epi32(zero, zero));
                         const __m128i low = _mm_srli_epi32(ones, 24), top = _mm_slli_epi32(ones, 24);
 #define HELD_TWO(s) _mm_cvttpd_epi32(_mm_min_pd(_mm_max_pd(_mm_add_pd((s), vadd), vlo), vhi))
-                        auto bits = [](double d) { return __builtin_bit_cast(uint64_t, d); };
+                        auto bits = [](double d) { return bitsOf(d); };
                         if (bits(a0) == bits(b0) && bits(b0) == bits(c0) && bits(a1) == bits(b1) && bits(b1) == bits(c1) && bits(a2) == bits(b2) &&
                             bits(b2) == bits(c2)) {
                             // The three the same sum (a greyscale): worked out once, four pixels at a
@@ -3649,7 +3607,7 @@ INLINE void runLoop(Slot* base) {
                         s0 = s0 + u0, s1 = s1 + u1, s2 = s2 + u2;
                         const uint32_t v = static_cast<uint32_t>(held(s0)) | static_cast<uint32_t>(held(s1)) << 8 | static_cast<uint32_t>(held(s2)) << 16 |
                                            static_cast<uint32_t>(keep) << 24;
-                        __builtin_memcpy(d, &v, 4);
+                        std::memcpy(d, &v, 4);
                     }
                     break;
                 }
@@ -3769,8 +3727,8 @@ INLINE void runLoop(Slot* base) {
             int64_t to = 0, from = 0, toFirst, toLast, fromFirst, fromLast;
             if (t[50] == 1 && !operand(base, t[51], t[52], 0, to)) return;
             if (t[63] == 1 && !operand(base, t[64], t[65], 0, from)) return;
-            if (__builtin_add_overflow(to, next, &toFirst) || __builtin_add_overflow(to, end - 1, &toLast) || __builtin_add_overflow(from, next, &fromFirst) ||
-                __builtin_add_overflow(from, end - 1, &fromLast) || toFirst < 0 || fromFirst < 0 || static_cast<uint64_t>(toLast) >= out.h[2] ||
+            if (addOverflow(to, next, &toFirst) || addOverflow(to, end - 1, &toLast) || addOverflow(from, next, &fromFirst) ||
+                addOverflow(from, end - 1, &fromLast) || toFirst < 0 || fromFirst < 0 || static_cast<uint64_t>(toLast) >= out.h[2] ||
                 static_cast<uint64_t>(fromLast) >= a.h[1])
                 return;
             const uint64_t width = t[55], read = t[56], stored = t[57];
@@ -3806,7 +3764,7 @@ INLINE void runLoop(Slot* base) {
             if (!a.ok()) return;
             int64_t from = 0, fromFirst, fromLast;
             if (t[63] == 1 && !operand(base, t[64], t[65], 0, from)) return;
-            if (__builtin_add_overflow(from, next, &fromFirst) || __builtin_add_overflow(from, end - 1, &fromLast) || fromFirst < 0 ||
+            if (addOverflow(from, next, &fromFirst) || addOverflow(from, end - 1, &fromLast) || fromFirst < 0 ||
                 static_cast<uint64_t>(fromLast) >= a.h[1])
                 return;
             const uint8_t* fromList = reinterpret_cast<const uint8_t*>(a.h[3]);
@@ -3829,9 +3787,9 @@ INLINE void runLoop(Slot* base) {
             uint64_t n = static_cast<uint64_t>(done) * width;
             moveBytes(o, x, n);
             uint8_t* const newEnd = at + static_cast<uint64_t>(done) * width;
-            __builtin_memcpy(pack + kPackBlock + 8, &newEnd, 8);
+            std::memcpy(pack + kPackBlock + 8, &newEnd, 8);
             const uint64_t count = word<uint64_t>(pack + kPackCount) + static_cast<uint64_t>(done);
-            __builtin_memcpy(pack + kPackCount, &count, 8);
+            std::memcpy(pack + kPackCount, &count, 8);
             storeSlot(base, static_cast<int64_t>(t[57]), kKindBool, 1);
             break;
         }
@@ -3851,7 +3809,7 @@ INLINE void runLoop(Slot* base) {
             const uint64_t n = t[128], width = t[129], nt = t[130];
             if (n == 0 || n > 8 || width == 0 || width > 0xFFFF || nt > 4) return;
             int64_t at = 0, first, last;
-            if (!itemBase(base, at) || __builtin_add_overflow(at, next, &first) || __builtin_add_overflow(at, end - 1, &last) || first < 0 ||
+            if (!itemBase(base, at) || addOverflow(at, next, &first) || addOverflow(at, end - 1, &last) || first < 0 ||
                 static_cast<uint64_t>(last) >= a.h[1])
                 return;
             uint64_t toff[4] = {0, 0, 0, 0}, tshr[4] = {0, 0, 0, 0}, tshl[4] = {0, 0, 0, 0};
@@ -3887,7 +3845,7 @@ INLINE void runLoop(Slot* base) {
                 most = now > most ? now : most, least = now < least ? now : least;
             }
             int64_t reachAll;
-            if (__builtin_mul_overflow(step, left, &reachAll) || __builtin_add_overflow(most, reachAll, &most) || __builtin_sub_overflow(least, reachAll, &least)) return;
+            if (mulOverflow(step, left, &reachAll) || addOverflow(most, reachAll, &most) || subOverflow(least, reachAll, &least)) return;
             const uint8_t* x = a.bytes() + static_cast<uint64_t>(first) * width;
             if (n == 4 && nt == 0 && skipOp == 0 && kind[0] == 0 && kind[1] == 0 && kind[2] == 0 && kind[3] == 0 && v[0] == 1 && v[1] == 1 && v[2] == 1 &&
                 v[3] == 1) {
@@ -3934,7 +3892,7 @@ INLINE void runLoop(Slot* base) {
                             int64_t* q = counts + K[0];
                             for (int64_t j = 0; j < left; j++, p += 4) {
                                 uint32_t c;
-                                __builtin_memcpy(&c, p, 4);
+                                std::memcpy(&c, p, 4);
                                 if (static_cast<int64_t>(c >> 24) < below) continue;
                                 const uint32_t r = c & 255, g = (c >> 8) & 255, b = (c >> 16) & 255;
                                 int64_t* bin = q + ((r >> 3) << 12 | (g >> 3) << 7 | (b >> 3) << 2);
@@ -4041,8 +3999,8 @@ INLINE void runLoop(Slot* base) {
             if (op != op) return;
             int64_t sb = 0, db = 0, sFirst, sLast, dFirst, dLast;
             if (!itemBase(base, sb) || !itemBase(base, db, 56)) return;
-            if (__builtin_add_overflow(sb, next, &sFirst) || __builtin_add_overflow(sb, end - 1, &sLast) || __builtin_add_overflow(db, next, &dFirst) ||
-                __builtin_add_overflow(db, end - 1, &dLast) || sFirst < 0 || dFirst < 0 || static_cast<uint64_t>(sLast) >= a.h[1] ||
+            if (addOverflow(sb, next, &sFirst) || addOverflow(sb, end - 1, &sLast) || addOverflow(db, next, &dFirst) ||
+                addOverflow(db, end - 1, &dLast) || sFirst < 0 || dFirst < 0 || static_cast<uint64_t>(sLast) >= a.h[1] ||
                 static_cast<uint64_t>(dLast) >= out.h[1] || static_cast<uint64_t>(dLast) >= out.h[2])
                 return;
             const uint8_t* sp = a.bytes() + static_cast<uint64_t>(sFirst) * 4;
@@ -4089,8 +4047,8 @@ INLINE void runLoop(Slot* base) {
             // Every place held to the picture is in it.
             if (w < 1 || h < 1 || w > (int64_t{1} << 31) || h > (int64_t{1} << 31) || static_cast<uint64_t>(w * h) > b.h[1]) return;
             int64_t xFirst, xLast, yFirst, yLast, oFirst, oLast;
-            if (__builtin_add_overflow(xb, next, &xFirst) || __builtin_add_overflow(xb, end - 1, &xLast) || __builtin_add_overflow(yb, next, &yFirst) ||
-                __builtin_add_overflow(yb, end - 1, &yLast) || __builtin_add_overflow(ob, next, &oFirst) || __builtin_add_overflow(ob, end - 1, &oLast) ||
+            if (addOverflow(xb, next, &xFirst) || addOverflow(xb, end - 1, &xLast) || addOverflow(yb, next, &yFirst) ||
+                addOverflow(yb, end - 1, &yLast) || addOverflow(ob, next, &oFirst) || addOverflow(ob, end - 1, &oLast) ||
                 xFirst < 0 || yFirst < 0 || oFirst < 0 || static_cast<uint64_t>(xLast) >= a.h[1] || static_cast<uint64_t>(yLast) >= a.h[1] ||
                 static_cast<uint64_t>(oLast) >= out.h[1] || static_cast<uint64_t>(oLast) >= out.h[2])
                 return;
@@ -4174,7 +4132,7 @@ INLINE void runLoop(Slot* base) {
                 for (; j + 4 <= left; j += 4, p += 16) {
                     const int same = _mm_movemask_ps(_mm_castsi128_ps(_mm_cmpeq_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(p)), wv)));
                     if (same != 0xF) {
-                        done = j + __builtin_ctz(~same & 0xF);
+                        done = j + trailingZeros(static_cast<uint64_t>(~same & 0xF));
                         found = true;
                         break;
                     }
@@ -4184,7 +4142,7 @@ INLINE void runLoop(Slot* base) {
                 for (; j + 4 <= left; j += 4, p -= 16) {
                     const int same = _mm_movemask_ps(_mm_castsi128_ps(_mm_cmpeq_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(p - 12)), wv)));
                     if (same != 0xF) {
-                        done = j + 3 - (31 - __builtin_clz(static_cast<unsigned>(~same & 0xF)));
+                        done = j + 3 - (63 - leadingZeros(static_cast<uint64_t>(~same & 0xF)));
                         found = true;
                         break;
                     }
@@ -4193,7 +4151,7 @@ INLINE void runLoop(Slot* base) {
             if (found) break;
             for (; j < left; j++, p += 4 * dir) {
                 uint32_t c;
-                __builtin_memcpy(&c, p, 4);
+                std::memcpy(&c, p, 4);
                 if (c != w32) {
                     done = j;
                     break;
@@ -4288,7 +4246,7 @@ INLINE void runLoop(Slot* base) {
                     break;
                 }
                 uint32_t px;
-                __builtin_memcpy(&px, items + static_cast<uint64_t>(from + c) * 4, 4);
+                std::memcpy(&px, items + static_cast<uint64_t>(from + c) * 4, 4);
                 const __m128i v = _mm_unpacklo_epi16(_mm_unpacklo_epi8(_mm_cvtsi32_si128(static_cast<int>(px)), none), none);
                 const double m = units[px >> 24];
                 const __m128d wt = _mm_set1_pd(w[j]);
@@ -4421,7 +4379,7 @@ INLINE void runLoop(Slot* base) {
                 const __m128i none = _mm_setzero_si128();
                 for (int64_t j = 0; j < left; j++, p += 4, f += 4) {
                     uint32_t c;
-                    __builtin_memcpy(&c, p, 4);
+                    std::memcpy(&c, p, 4);
                     const __m128i v = _mm_unpacklo_epi16(_mm_unpacklo_epi8(_mm_cvtsi32_si128(static_cast<int>(c)), none), none);
                     const double m = units[c >> 24];
                     _mm_storeu_pd(f, _mm_mul_pd(_mm_cvtepi32_pd(v), _mm_set1_pd(m)));
@@ -4490,8 +4448,8 @@ INLINE void runLoop(Slot* base) {
             int64_t ob = 0, ab = 0, oFirst, oLast, aFirst, aLast;
             if (t[50] == 1 && !operand(base, t[51], t[52], 0, ob)) return;
             if (t[63] == 1 && !operand(base, t[64], t[65], 0, ab)) return;
-            if (__builtin_add_overflow(ob, next, &oFirst) || __builtin_add_overflow(ob, end - 1, &oLast) || __builtin_add_overflow(ab, next, &aFirst) ||
-                __builtin_add_overflow(ab, end - 1, &aLast) || oFirst < 0 || aFirst < 0 || static_cast<uint64_t>(oLast) >= out.h[2] ||
+            if (addOverflow(ob, next, &oFirst) || addOverflow(ob, end - 1, &oLast) || addOverflow(ab, next, &aFirst) ||
+                addOverflow(ab, end - 1, &aLast) || oFirst < 0 || aFirst < 0 || static_cast<uint64_t>(oLast) >= out.h[2] ||
                 static_cast<uint64_t>(oLast) >= out.h[1] || static_cast<uint64_t>(aLast) >= a.h[1])
                 return;
             double* o = out.floats() + oFirst;
@@ -4528,8 +4486,8 @@ INLINE void runLoop(Slot* base) {
             int64_t atA = 0, atB = 0, firstA, lastA, firstB, lastB;
             if (t[50] == 1 && !operand(base, t[51], t[52], 0, atA)) return;
             if (t[63] == 1 && !operand(base, t[64], t[65], 0, atB)) return;
-            if (__builtin_add_overflow(atA, next, &firstA) || __builtin_add_overflow(atA, end - 1, &lastA) || __builtin_add_overflow(atB, next, &firstB) ||
-                __builtin_add_overflow(atB, end - 1, &lastB) || firstA < 0 || firstB < 0 || static_cast<uint64_t>(lastA) >= a.h[1] ||
+            if (addOverflow(atA, next, &firstA) || addOverflow(atA, end - 1, &lastA) || addOverflow(atB, next, &firstB) ||
+                addOverflow(atB, end - 1, &lastB) || firstA < 0 || firstB < 0 || static_cast<uint64_t>(lastA) >= a.h[1] ||
                 static_cast<uint64_t>(lastB) >= b.h[1])
                 return;
             const uint8_t* packA = packOf(reinterpret_cast<const uint8_t*>(a.h[3]), kStoreItems);
@@ -4564,7 +4522,7 @@ INLINE void runLoop(Slot* base) {
             // in the high half, how many of its bytes in bits 24 to 31).
             if (!out.ok()) return;
             int64_t at, first, last;
-            if (!itemBase(base, at) || __builtin_add_overflow(at, next, &first) || __builtin_add_overflow(at, end - 1, &last) || first < 0 ||
+            if (!itemBase(base, at) || addOverflow(at, next, &first) || addOverflow(at, end - 1, &last) || first < 0 ||
                 static_cast<uint64_t>(last) >= out.h[2])
                 return;
             const Slot* from = t[56] == 1 ? &base[t[57]] : t[56] == 2 ? word<const Slot*>(ctx->upvalues[t[57]] + kUpvalueLocation) : nullptr;
@@ -4589,7 +4547,7 @@ INLINE void runLoop(Slot* base) {
             uint8_t* o = reinterpret_cast<uint8_t*>(out.h[0]) + static_cast<uint64_t>(first) * width;
             if (width == 4 && size == 4) {
                 const uint32_t v = static_cast<uint32_t>(bits);
-                for (int64_t j = 0; j < left; j++) __builtin_memcpy(o + j * 4, &v, 4);
+                for (int64_t j = 0; j < left; j++) std::memcpy(o + j * 4, &v, 4);
             } else {
                 for (int64_t j = 0; j < left; j++)
                     for (uint64_t k = 0; k < size; k++) o[static_cast<uint64_t>(j) * width + k] = static_cast<uint8_t>(bits >> (8 * k));
@@ -4623,7 +4581,7 @@ INLINE void runLoop(Slot* base) {
             int64_t at;
             if (!itemBase(base, at)) return;
             int64_t first, last;
-            if (__builtin_add_overflow(at, next, &first) || __builtin_add_overflow(at, end - 1, &last) || first < 0 || static_cast<uint64_t>(last) >= a.h[1]) return;
+            if (addOverflow(at, next, &first) || addOverflow(at, end - 1, &last) || first < 0 || static_cast<uint64_t>(last) >= a.h[1]) return;
             const uint64_t width = t[55] >> 32, offset = (t[55] >> 8) & 0xFFFFFF, size = t[55] & 0xFF;
             if (width == 0 || offset + size > width) return;
             const uint8_t* x = reinterpret_cast<const uint8_t*>(a.h[0]) + static_cast<uint64_t>(first) * width + offset;
@@ -4654,7 +4612,7 @@ INLINE void runLoop(Slot* base) {
                         int64_t item = 0;
                         for (uint64_t k = 0; k < fields; k++) item += p[static_cast<uint64_t>(j) * width + at[k]];
                         int64_t s;
-                        if (__builtin_add_overflow(acc, item, &s)) {
+                        if (addOverflow(acc, item, &s)) {
                             done = j;
                             break;
                         }
@@ -4673,7 +4631,7 @@ INLINE void runLoop(Slot* base) {
                 } else {
                     for (int64_t j = 0; j < left; j++) {
                         int64_t s;
-                        if (__builtin_add_overflow(acc, static_cast<int64_t>(x[static_cast<uint64_t>(j) * width]), &s)) {
+                        if (addOverflow(acc, static_cast<int64_t>(x[static_cast<uint64_t>(j) * width]), &s)) {
                             done = j;
                             break;
                         }
@@ -4683,7 +4641,7 @@ INLINE void runLoop(Slot* base) {
             } else if (size == 8) {
                 for (int64_t j = 0; j < left; j++) {
                     int64_t s;
-                    if (__builtin_add_overflow(acc, word<int64_t>(x + static_cast<uint64_t>(j) * width), &s)) {
+                    if (addOverflow(acc, word<int64_t>(x + static_cast<uint64_t>(j) * width), &s)) {
                         done = j;
                         break;
                     }
@@ -4727,7 +4685,7 @@ INLINE void runLoop(Slot* base) {
             mixEnd.divideFirst = t[62] != 0;
             if (mixEnd.divisor < 1) return;
             int64_t rows;
-            if (__builtin_mul_overflow(end, K, &rows) || static_cast<uint64_t>(rows) > a.h[1] || static_cast<uint64_t>(rows) > out.h[2]) return;
+            if (mulOverflow(end, K, &rows) || static_cast<uint64_t>(rows) > a.h[1] || static_cast<uint64_t>(rows) > out.h[2]) return;
             if (a.h[0] != out.h[0]) {  // two lists: none of one in the other
                 const uint64_t a0 = a.h[0], o0 = out.h[0];
                 if (a0 < o0 + static_cast<uint64_t>(rows) && o0 < a0 + static_cast<uint64_t>(rows)) return;
@@ -4818,9 +4776,9 @@ INLINE void runLoop(Slot* base) {
     if (addPack != nullptr && done > 0) {
         const uint64_t width = t[100] >> 32;
         uint8_t* const newEnd = addAt + static_cast<uint64_t>(done) * width;
-        __builtin_memcpy(addPack + kPackBlock + 8, &newEnd, 8);
+        std::memcpy(addPack + kPackBlock + 8, &newEnd, 8);
         const uint64_t items = word<uint64_t>(addPack + kPackCount) + static_cast<uint64_t>(done);
-        __builtin_memcpy(addPack + kPackCount, &items, 8);
+        std::memcpy(addPack + kPackCount, &items, 8);
         if (static_cast<int64_t>(t[241]) >= 0) storeSlot(base, static_cast<int64_t>(t[241]), kKindBool, 1);
     }
     if (t[70] != 0 && done > 0) heldUpdates(base, next, done, true);
@@ -4828,7 +4786,7 @@ INLINE void runLoop(Slot* base) {
     t[2] = static_cast<uint64_t>(left - done);
     if (iterator != nullptr) {
         const uint64_t at = static_cast<uint64_t>(next + done);
-        __builtin_memcpy(iterator + kIterIndex, &at, 8);
+        std::memcpy(iterator + kIterIndex, &at, 8);
     }
 }
 #undef reads
@@ -4870,11 +4828,11 @@ STENCIL(ctxsloti) {
 I_A(CTXI, x)
 #define CTXF(a, ...)                                                            \
     STENCIL(ctxsf_##a) {                                                        \
-        { const double d_ = f##a; __builtin_memcpy(&ctx->t[ww_slot], &d_, 8); }                              \
+        { const double d_ = f##a; std::memcpy(&ctx->t[ww_slot], &d_, 8); }                              \
         NEXT;                                                                   \
     }                                                                           \
     STENCIL(ctxlf_##a) {                                                        \
-        { double d_; __builtin_memcpy(&d_, &ctx->t[ww_slot], 8); f##a = d_; }                              \
+        { double d_; std::memcpy(&d_, &ctx->t[ww_slot], 8); f##a = d_; }                              \
         NEXT;                                                                   \
     }
 F_W(CTXF, x)
@@ -4892,11 +4850,99 @@ F_W(CTXF, x)
 I_A(HOMEI, x)
 #define HOMEF(a, ...)                                                           \
     STENCIL(homesf_##a) {                                                       \
-        { const double d_ = f##a; __builtin_memcpy(&ctx->homes[ww_slot], &d_, 8); }                          \
+        { const double d_ = f##a; std::memcpy(&ctx->homes[ww_slot], &d_, 8); }                          \
         NEXT;                                                                   \
     }                                                                           \
     STENCIL(homelf_##a) {                                                       \
-        { double d_; __builtin_memcpy(&d_, &ctx->homes[ww_slot], 8); f##a = d_; }                          \
+        { double d_; std::memcpy(&d_, &ctx->homes[ww_slot], 8); f##a = d_; }                          \
         NEXT;                                                                   \
     }
 F_W(HOMEF, x)
+
+// ---- The families, found by name ----
+
+std::vector<CalledFamily>& families() {
+    static std::vector<CalledFamily> made;
+    return made;
+}
+std::vector<std::string>& familyNames() {
+    static std::vector<std::string> made;
+    return made;
+}
+
+// A step registered as its family's name and the levels its registers are named by
+// (addf_RWA_RFB_RFC): each a kind (I a whole number register, F a float's, W a float written
+// whole) and a level (A, B, C).
+Registered::Registered(const char* name, StepCall call) {
+    const std::string_view n(name);
+    const size_t cut = n.find("_R");
+    CalledFamily f{};
+    f.call = call;
+    std::string_view rest = cut == std::string_view::npos ? std::string_view() : n.substr(cut);
+    while (!rest.empty()) {
+        // "_R" then the kind and the level.
+        if (rest.size() < 4 || rest[0] != '_' || rest[1] != 'R' || f.count == 3) {
+            f.call = nullptr;  // (a name the macros did not make: never found)
+            break;
+        }
+        f.kind[f.count] = rest[2] == 'I' ? 'i' : rest[2] == 'F' ? 'f' : 'w';
+        f.level[f.count] = static_cast<uint8_t>(rest[3] - 'A');
+        f.count++;
+        rest = rest.substr(4);
+    }
+    familyNames().emplace_back(n.substr(0, cut));
+    families().push_back(f);
+}
+
+std::vector<size_t> familyOrder() {
+    std::vector<size_t> order(families().size());
+    for (size_t i = 0; i < order.size(); i++) order[i] = i;
+    std::sort(order.begin(), order.end(), [](size_t a, size_t b) { return familyNames()[a] < familyNames()[b]; });
+    return order;
+}
+const std::vector<size_t>& sortedFamilies() {
+    static const std::vector<size_t> order = familyOrder();
+    return order;
+}
+
+}  // namespace
+
+const CalledFamily* calledFamily(std::string_view family) {
+    const std::vector<size_t>& order = sortedFamilies();
+    size_t lo = 0, hi = order.size();
+    while (lo < hi) {
+        const size_t mid = (lo + hi) / 2;
+        if (familyNames()[order[mid]] < family) lo = mid + 1;
+        else hi = mid;
+    }
+    if (lo == order.size() || familyNames()[order[lo]] != family) return nullptr;
+    const CalledFamily& f = families()[order[lo]];
+    return f.call != nullptr ? &f : nullptr;
+}
+
+std::vector<std::string_view> calledFamilies() {
+    std::vector<std::string_view> out;
+    for (const size_t i : sortedFamilies()) out.emplace_back(familyNames()[i]);
+    return out;
+}
+
+std::string checkCalledFamilies() {
+    const std::vector<size_t>& order = sortedFamilies();
+    for (size_t k = 0; k < order.size(); k++) {
+        if (families()[order[k]].call == nullptr) return "a step registered under a name no family makes: " + familyNames()[order[k]];
+        if (k > 0 && familyNames()[order[k]] == familyNames()[order[k - 1]]) return "two steps of the family " + familyNames()[order[k]];
+    }
+    return "";
+}
+
+}  // namespace ww::native
+
+#else
+
+namespace ww::native {
+const CalledFamily* calledFamily(std::string_view) { return nullptr; }
+std::vector<std::string_view> calledFamilies() { return {}; }
+std::string checkCalledFamilies() { return ""; }
+}  // namespace ww::native
+
+#endif

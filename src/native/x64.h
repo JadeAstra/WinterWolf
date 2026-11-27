@@ -46,7 +46,9 @@ constexpr Mem at(Reg base, Reg index, uint8_t scale, int32_t disp = 0) { return 
 // it is in this run (an address, made as the program runs); `what` the name it is shown by.
 enum class RefKind : uint8_t {
     Counter,      // a word a step counts in (WW_PROFILE_NATIVE's, a region's counts)
-    RegionRounds  // a region made first's times round (registers-plan.html part B)
+    RegionRounds, // a region made first's times round (registers-plan.html part B)
+    Function,     // a C++ function of ww's a step calls (steps.cpp)
+    Cache         // a field's cache word, which the VM fills (a GET_PROP's place)
 };
 struct Ref {
     RefKind kind;
@@ -73,12 +75,12 @@ constexpr Target exit() { return Target{Target::Exit, -1}; }
 // own placed at its start, where `label` is not -1.
 struct Piece {
     std::vector<uint8_t> code;
-    // A constant of 16 bytes the code reads relative to itself: the 32 bits at `at`, the
+    // A constant of 16 bytes (or more) the code reads relative to itself: the 32 bits at `at`, the
     // instruction's bytes after them `after`.
     struct Constant {
         uint32_t at;
         uint8_t after;
-        uint8_t data[16];
+        std::vector<uint8_t> data;  // 16 bytes, or a multiple of 16 (a called step's constants)
     };
     std::vector<Constant> constants;
     // A named reference's 64 bits at `at`.
@@ -214,6 +216,9 @@ public:
     void sdK(Sse op, Xmm d, double v);                // op sd xmm, [rip + constant]
     void ucomisdK(Xmm a, double v);
     void loadK(Reg d, int64_t v);                     // mov r64, [rip + constant]
+    void andpdK(Xmm d, const uint8_t (&data)[16]);  // andpd xmm, [rip + constant]
+    void xorpdK(Xmm d, const uint8_t (&data)[16]);  // xorpd xmm, [rip + constant]
+    void leaK(Reg d, const void* data, size_t bytes);   // lea r64, [rip + constant] (bytes a multiple of 16)
 
     // ---- Jumps and calls ----
     void jump(const Target& t);                       // jmp, its size decided as the region is laid out

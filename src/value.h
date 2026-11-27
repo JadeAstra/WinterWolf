@@ -837,6 +837,20 @@ inline void coverNulls(PackedItems& p, size_t items) {
     if (p.nulls.size() < words) p.nulls.resize(words, 0);
 }
 
+// Item `i`'s null bit set (or cleared) in one atomic step where it changes (o-null-bits, emitter plan
+// part 3): cores writing items of one list through the VM (views from splitAt, parallelSort's
+// pieces) may share a word of the bits. Native code's steps write the word plainly, each core
+// inside its own words (parallelChunks and parallelRows cut such a list at whole words, as
+// runParallel does).
+inline void setNullBit(PackedItems& p, size_t i, bool null) {
+    std::atomic_ref<uint64_t> word(p.nulls[i / 64]);
+    const uint64_t bit = uint64_t{1} << (i % 64);
+    const bool now = (word.load(std::memory_order_relaxed) & bit) != 0;
+    if (now == null) return;
+    if (null) word.fetch_or(bit, std::memory_order_relaxed);
+    else word.fetch_and(~bit, std::memory_order_relaxed);
+}
+
 // Item `i` of a packed list of ints, floats, bools or narrow items (anything but a value type's
 // Items), as VM::packedGet gives it: what a for over such a list is given each time (G69).
 inline Value packedPlain(const PackedItems& p, size_t i) {

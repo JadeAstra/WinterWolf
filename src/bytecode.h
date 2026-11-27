@@ -1022,7 +1022,7 @@ void loadBody(FunctionProto& f);
 // out of native code writes back (slotsLive, registers.cpp, 2026-11-19).
 // The slots a function's regions' context takes in its frame (FunctionProto::nativeContextSlot):
 // native.cpp checks native::RegionContext fits.
-constexpr int kNativeContextSlots = 200;
+constexpr int kNativeContextSlots = 208;
 
 struct StackSteps {
     std::vector<uint16_t> pops, pushes;

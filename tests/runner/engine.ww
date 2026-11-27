@@ -221,7 +221,7 @@ class Suite(val options : Options) {
     tell("START $setting: ${chosen.size} checks")
     val pool = ThreadPool(Math.max(1, options.parallel), daemon = true)
     val jobs = chosen.filter { it.kind != Kind.budgets }.map { item -> pool.submit {
-      runItem(item, FilePath(dir, safeName(item.name)), onChange)
+      runAndClear(item, FilePath(dir, safeName(item.name)), onChange)
       if (item.status == Status.failed) { tell("FAIL $setting ${item.name} [${item.failed.join(", ")}]: ${firstFailure(item)}") }
     } }
     for (job in jobs) { job.get() }
@@ -232,7 +232,7 @@ class Suite(val options : Options) {
         val before = item.failed
         // What it said the first time, kept: a failure that goes away alone may still be a fault.
         val said = before.map { "[$it] ${item.results[it]}" }.join("; ")
-        runItem(item, FilePath(dir, safeName(item.name) + "-alone"), onChange)
+        runAndClear(item, FilePath(dir, safeName(item.name) + "-alone"), onChange)
         if (item.status == Status.passed) {
           item.note = "passed only when run alone: [${before.join(", ")}], having said the first time: $said"
           onChange(item)
@@ -243,7 +243,7 @@ class Suite(val options : Options) {
       }
     }
     for (item in timed) {
-      runItem(item, FilePath(dir, safeName(item.name)), onChange)
+      runAndClear(item, FilePath(dir, safeName(item.name)), onChange)
       if (item.status == Status.failed) { tell("FAIL $setting ${item.name} [${item.failed.join(", ")}]: ${firstFailure(item)}") }
     }
     val failedNow = chosen.count { it.status == Status.failed }
@@ -278,6 +278,16 @@ class Suite(val options : Options) {
   }
 
   private fun safeName(name : string) : string => Regex("[^A-Za-z0-9._-]").replace(name, "_")
+
+  // runItem, then the item's folder deleted unless --keep: a check's compiled program and caches
+  // come to 7 to 17 MB, and kept to the end of a setting they filled a 4.9 GB /tmp on Linux.
+  private fun runAndClear(item : Item, dir : FilePath, onChange : (Item) -> unit) {
+    try {
+      runItem(item, dir, onChange)
+    } finally {
+      if (!options.keep) { try { dir.deleteRecursively() } catch (e : IOException) { } }
+    }
+  }
 
   private fun runItem(item : Item, dir : FilePath, onChange : (Item) -> unit) {
     if (stopping) { return }

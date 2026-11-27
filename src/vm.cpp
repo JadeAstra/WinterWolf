@@ -3761,11 +3761,7 @@ bool VM::valuesSame(const ObjValue* a, const ObjValue* b, int depth) {
 
 namespace {
 bool nullAt(const ObjList* list, size_t i) { return (list->pack->nulls[i / 64] >> (i % 64) & 1) != 0; }
-void setNullAt(ObjList* list, size_t i, bool null) {
-    const uint64_t bit = uint64_t{1} << (i % 64);
-    if (null) list->pack->nulls[i / 64] |= bit;
-    else list->pack->nulls[i / 64] &= ~bit;
-}
+void setNullAt(ObjList* list, size_t i, bool null) { setNullBit(*list->pack, i, null); }
 }  // namespace
 
 // How a list made to hold `item` keeps its items, and how wide each is.

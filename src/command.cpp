@@ -1611,8 +1611,8 @@ int dispatch(const std::vector<std::string>& given) {
     }
 
     if (command == "--native-check" && args.size() == 1) {
-        // The build's check of native code (M9.5): the stencils this ww.exe carries, shaped and
-        // put together into regions that are run, their answers beside C++'s.
+        // The build's check of native code (M9.5, the emitter plan): the encoder's forms, every
+        // emitted step beside its C++, and regions put together and run, their answers beside C++'s.
         if (!ww::native::available()) {
             std::cout << "ww: no native code in this build\n";
             return 0;
@@ -1627,8 +1627,8 @@ int dispatch(const std::vector<std::string>& given) {
             std::cerr << "ww: native code: " << wrong << "\n";
             return 1;
         }
-        std::cout << "ww: native code: " << ww::native::stencilCount() << " stencils, " << ww::native::x64::formCount()
-                  << " instruction forms, " << ww::native::emittedChecked() << " runs of emitted steps beside their stencils, checked\n";
+        std::cout << "ww: native code: " << ww::native::x64::formCount() << " instruction forms, " << ww::native::emittedChecked()
+                  << " runs of emitted steps beside their C++, checked\n";
         return 0;
     }
 

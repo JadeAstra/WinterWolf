@@ -1,11 +1,12 @@
-// What the stencils (src/native/stencils.cpp) read of the VM's objects, as byte offsets: the
-// stencils are compiled on their own, without the VM's headers, so they are told here. Each
+// What native code's steps (steps.cpp, steps_x64.cpp) read of the VM's objects, as byte offsets,
+// kept apart from the VM's headers (the steps were once compiled on their own, as stencils). Each
 // number is checked against the VM's own structures when ww.exe is built (native.cpp, by
 // static_assert; and std::vector's layout by `ww --native-check`), so a change to an object
 // stops the build rather than reading the wrong bytes.
 #pragma once
 
 #include <cstdint>
+#include <cstring>
 
 namespace ww::native::layout {
 
@@ -35,11 +36,11 @@ constexpr int kStringUnits = 40, kStringHash = 72, kStringWidth = 25;
 inline const uint8_t* stringUnits(const uint8_t* s) {
 #if defined(_MSC_VER)
     uint64_t room;
-    __builtin_memcpy(&room, s + 24, 8);
+    std::memcpy(&room, s + 24, 8);
     if (room < 16) return s;
 #endif
     const uint8_t* p;
-    __builtin_memcpy(&p, s, 8);
+    std::memcpy(&p, s, 8);
     return p;
 }
 // A type (ObjTypeInfo): its class, and its arguments (a std::vector, its first one's address first).

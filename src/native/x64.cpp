@@ -9,7 +9,7 @@ namespace ww::native::x64 {
 
 std::string refName(const Ref& r) {
     char text[64];
-    const char* kind = r.kind == RefKind::Counter ? "counter" : "region rounds";
+    const char* kind = r.kind == RefKind::Counter ? "counter" : r.kind == RefKind::RegionRounds ? "region rounds" : r.kind == RefKind::Function ? "function" : "cache";
     std::snprintf(text, sizeof text, "%s %llx", kind, static_cast<unsigned long long>(r.value));
     return text;
 }
@@ -105,8 +105,7 @@ void Encoder::ripConstant(uint8_t opPrefix, bool w, std::initializer_list<uint8_
     rex(w, reg, 0, 0);
     for (uint8_t b : op) byte(b);
     byte(static_cast<uint8_t>((reg & 7) << 3 | 5));
-    Piece::Constant k{static_cast<uint32_t>(code().size()), immBytes, {}};
-    std::memcpy(k.data, data, 16);
+    Piece::Constant k{static_cast<uint32_t>(code().size()), immBytes, std::vector<uint8_t>(data, data + 16)};
     pieces_.back().constants.push_back(k);
     dword(0);
 }
@@ -289,6 +288,8 @@ void Encoder::xorpd(Xmm d, Xmm s) { rr(0x66, false, {0x0F, 0x57}, d.n, s.n); }
 void Encoder::andpd(Xmm d, Xmm s) { rr(0x66, false, {0x0F, 0x54}, d.n, s.n); }
 void Encoder::andpdLoad(Xmm d, const Mem& m) { rm(0x66, false, {0x0F, 0x54}, d.n, m); }
 void Encoder::xorpdLoad(Xmm d, const Mem& m) { rm(0x66, false, {0x0F, 0x57}, d.n, m); }
+void Encoder::andpdK(Xmm d, const uint8_t (&data)[16]) { ripConstant(0x66, false, {0x0F, 0x54}, d.n, data); }
+void Encoder::xorpdK(Xmm d, const uint8_t (&data)[16]) { ripConstant(0x66, false, {0x0F, 0x57}, d.n, data); }
 void Encoder::unpcklpd(Xmm d, Xmm s) { rr(0x66, false, {0x0F, 0x14}, d.n, s.n); }
 void Encoder::unpckhpd(Xmm d, Xmm s) { rr(0x66, false, {0x0F, 0x15}, d.n, s.n); }
 void Encoder::punpcklqdq(Xmm d, Xmm s) { rr(0x66, false, {0x0F, 0x6C}, d.n, s.n); }
@@ -337,6 +338,13 @@ void Encoder::loadK(Reg d, int64_t v) {
     uint8_t k[16] = {};
     std::memcpy(k, &v, 8);
     ripConstant(0, true, {0x8B}, d, k);
+}
+void Encoder::leaK(Reg d, const void* data, size_t bytes) {
+    if (bytes == 0 || bytes % 16 != 0) throw std::runtime_error("x64: a constant not a multiple of 16 bytes");
+    const uint8_t zero[16] = {};
+    ripConstant(0, true, {0x8D}, d, zero);
+    const uint8_t* const from = static_cast<const uint8_t*>(data);
+    pieces_.back().constants.back().data.assign(from, from + bytes);
 }
 
 // ---- Jumps and calls ----

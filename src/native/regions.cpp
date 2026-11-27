@@ -21,6 +21,7 @@
 // written, from each way in, says what that way in loads.
 
 #include <algorithm>
+#include <bit>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -7219,7 +7220,7 @@ struct Region {
     std::set<Reg> denseSet(const std::vector<uint64_t>& bits) const {
         std::set<Reg> out;
         for (size_t w = 0; w < bits.size(); w++)
-            for (uint64_t b = bits[w]; b != 0; b &= b - 1) out.emplace_hint(out.end(), denseRegs[w * 64 + static_cast<size_t>(__builtin_ctzll(b))]);
+            for (uint64_t b = bits[w]; b != 0; b &= b - 1) out.emplace_hint(out.end(), denseRegs[w * 64 + static_cast<size_t>(std::countr_zero(b))]);
         return out;
     }
 
@@ -7328,7 +7329,7 @@ struct Region {
         auto together = [&](const std::vector<uint64_t>& live) {
             for (size_t w = 0; w < words; w++)
                 for (uint64_t b = live[w]; b != 0; b &= b - 1) {
-                    const size_t a = w * 64 + static_cast<size_t>(__builtin_ctzll(b));
+                    const size_t a = w * 64 + static_cast<size_t>(std::countr_zero(b));
                     put(noted, a);
                     meetAll(denseRegs[a], live);
                 }
@@ -7421,14 +7422,14 @@ struct Region {
         // met, each with those it meets.
         for (size_t a = 0; a < n; a++)
             for (size_t w = 0; w < words; w++)
-                for (uint64_t b = rows[a][w]; b != 0; b &= b - 1) put(rows[w * 64 + static_cast<size_t>(__builtin_ctzll(b))], a);
+                for (uint64_t b = rows[a][w]; b != 0; b &= b - 1) put(rows[w * 64 + static_cast<size_t>(std::countr_zero(b))], a);
         for (size_t a = 0; a < n; a++) {
             bool any = has(noted, a) != 0;
             for (size_t w = 0; w < words && !any; w++) any = rows[a][w] != 0;
             if (!any) continue;
             std::set<Reg>& s = clash.emplace_hint(clash.end(), denseRegs[a], std::set<Reg>{})->second;
             for (size_t w = 0; w < words; w++)
-                for (uint64_t b = rows[a][w]; b != 0; b &= b - 1) s.emplace_hint(s.end(), denseRegs[w * 64 + static_cast<size_t>(__builtin_ctzll(b))]);
+                for (uint64_t b = rows[a][w]; b != 0; b &= b - 1) s.emplace_hint(s.end(), denseRegs[w * 64 + static_cast<size_t>(std::countr_zero(b))]);
         }
         // The order (Chaitin's, as Briggs has it): one clashing with fewer than there are
         // registers set aside, those it meets then clashing with one fewer, and again; where
@@ -7475,7 +7476,7 @@ struct Region {
                 order.push_back(denseRegs[r]);
                 for (size_t w = 0; w < words; w++)
                     for (uint64_t b = rows[r][w]; b != 0; b &= b - 1) {
-                        const size_t o = w * 64 + static_cast<size_t>(__builtin_ctzll(b));
+                        const size_t o = w * 64 + static_cast<size_t>(std::countr_zero(b));
                         if (isLeft[o]) degree[o]--;
                     }
             }

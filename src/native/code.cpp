@@ -19,8 +19,10 @@
 // it the region starts).
 
 #include "native.h"
+#include "x64.h"
 
 #include <algorithm>
+#include <stdexcept>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -445,6 +447,219 @@ std::string regionNameAt(const void* code) {
     for (const Block::Placed& p : b->placed)
         if (at >= p.start && at < p.end) return p.name;
     return {};
+}
+
+}  // namespace ww::native
+
+// ---- The way in (emitter plan part 3) ----
+//
+// A region is run by a function of ww's own, written once by the encoder as native code starts:
+// a function as the platform's C++ calls one (no compiler's convention of its own), which keeps
+// the registers the platform's caller expects kept (Windows x64: rbx, rbp, rdi, rsi, r12 to r15,
+// xmm6 to xmm15; System V: rbx, rbp, r12 to r15), lays the frame's slots in r12, clears the
+// region's registers (i0 to i10, xmm0 to xmm7) and calls the region's code, whose return gives
+// where the VM goes on. Its unwind information is its own: each push and the room it takes.
+namespace ww::native {
+
+namespace {
+
+using EntryFn = int64_t (*)(void* code, void* slots);
+// The way in, and the way a region calls a step's C++: a function of its own (the thunk) that
+// region code calls with the C++ function in rax, which makes the room the platform's call wants
+// (Windows x64: 32 bytes above the return; the stack on 16 at the call either way) and calls it.
+// So the region's own code never moves the stack: at every instruction its return address is on
+// top, as its unwind information says, and what walks the stack from inside the C++ finds the
+// thunk, the region and the way in, each by its own information.
+struct Entry {
+    EntryFn in = nullptr;
+    const void* thunk = nullptr;
+};
+
+#if WW_NATIVE
+constexpr size_t kEntryAt = 256;  // its code, in its page: its unwind information before
+constexpr size_t kThunkUnwindAt = 208;  // (Windows: the thunk's unwind information)
+Entry makeEntry() {
+    using namespace x64;
+    Encoder e;
+    auto here = [&] { return e.flat().size(); };
+#if defined(_WIN32)
+    const Reg kept[] = {rbp, rbx, rdi, rsi, r12, r13, r14, r15};
+    const Reg codeArg = rcx, slotsArg = rdx;
+    constexpr int32_t room = 168;  // xmm6 to xmm15, and 8 more to put the stack on 16 at the call
+#else
+    const Reg kept[] = {rbp, rbx, r12, r13, r14, r15};
+    const Reg codeArg = rdi, slotsArg = rsi;
+    constexpr int32_t room = 8;
+#endif
+    std::vector<size_t> pushedAt;
+    for (const Reg r : kept) {
+        e.push(r);
+        pushedAt.push_back(here());
+    }
+    e.aluImm(Encoder::Sub, rsp, room);
+    const size_t roomAt = here();
+#if defined(_WIN32)
+    std::vector<size_t> savedAt;
+    for (int k = 6; k < 16; k++) {
+        e.storeupd(at(rsp, (k - 6) * 16), xmm(k));
+        savedAt.push_back(here());
+    }
+#endif
+    const size_t prolog = here();
+    e.mov(r10, codeArg);
+    e.mov(r12, slotsArg);
+    for (const Reg r : {r13, r14, r15, rdi, rsi, rdx, rcx, r8, r9, r11, rax}) e.alu32(Encoder::Xor, r, r);
+    for (int k = 0; k < 8; k++) e.pxor(xmm(k), xmm(k));
+    e.callReg(r10);
+#if defined(_WIN32)
+    for (int k = 6; k < 16; k++) e.loadupd(xmm(k), at(rsp, (k - 6) * 16));
+#endif
+    e.aluImm(Encoder::Add, rsp, room);
+    for (size_t i = std::size(kept); i-- > 0;) e.pop(kept[i]);
+    e.ret();
+    const std::vector<uint8_t> code = e.flat();
+    Encoder t;
+#if defined(_WIN32)
+    t.aluImm(Encoder::Sub, rsp, 32);
+    const size_t thunkProlog = t.flat().size();
+    t.callReg(rax);
+    t.aluImm(Encoder::Add, rsp, 32);
+#else
+    t.callReg(rax);
+#endif
+    t.ret();
+    const std::vector<uint8_t> thunk = t.flat();
+    const size_t thunkAt = (kEntryAt + code.size() + 15) / 16 * 16;
+
+    // Its page: the unwind information first (Windows), the code from kEntryAt on, the thunk after.
+    uint8_t* const page = reserve(kPage);
+    if (page == nullptr || !commit(page, kPage) || thunkAt + thunk.size() > kPage) return {};
+    std::memcpy(page + kEntryAt, code.data(), code.size());
+    std::memcpy(page + thunkAt, thunk.data(), thunk.size());
+#if defined(_WIN32)
+    // UNWIND_INFO: version 1, the prolog's size, its codes last first: each xmm saved, the room
+    // (ALLOC_LARGE, its size / 8 in the next slot), each push.
+    std::vector<uint16_t> codes;
+    auto op = [](size_t offset, uint8_t operation, uint8_t info) {
+        return static_cast<uint16_t>(static_cast<uint8_t>(offset) | (operation | info << 4) << 8);
+    };
+    for (size_t k = savedAt.size(); k-- > 0;) {
+        codes.push_back(op(savedAt[k], 8, static_cast<uint8_t>(6 + k)));  // UWOP_SAVE_XMM128
+        codes.push_back(static_cast<uint16_t>(k));                          // at rsp + 16 k
+    }
+    codes.push_back(op(roomAt, 1, 0));  // UWOP_ALLOC_LARGE
+    codes.push_back(static_cast<uint16_t>(room / 8));
+    for (size_t k = std::size(kept); k-- > 0;) codes.push_back(op(pushedAt[k], 0, static_cast<uint8_t>(kept[k])));  // UWOP_PUSH_NONVOL
+    const size_t used = codes.size();
+    if (codes.size() % 2 != 0) codes.push_back(0);
+    if (kUnwindAt + 4 + codes.size() * 2 > kThunkUnwindAt) return {};
+    uint8_t* const info = page + kUnwindAt;
+    info[0] = 1;
+    info[1] = static_cast<uint8_t>(prolog);
+    info[2] = static_cast<uint8_t>(used);
+    info[3] = 0;
+    std::memcpy(info + 4, codes.data(), codes.size() * 2);
+    // The thunk's: its 32 bytes (ALLOC_SMALL, (32 - 8) / 8).
+    uint8_t* const thunkInfo = page + kThunkUnwindAt;
+    thunkInfo[0] = 1;
+    thunkInfo[1] = static_cast<uint8_t>(thunkProlog);
+    thunkInfo[2] = 1;
+    thunkInfo[3] = 0;
+    const uint16_t alloc = op(thunkProlog, 2, 3);
+    std::memcpy(thunkInfo + 4, &alloc, 2);
+    static RUNTIME_FUNCTION functions[2]{};
+    functions[0].BeginAddress = static_cast<DWORD>(kEntryAt);
+    functions[0].EndAddress = static_cast<DWORD>(kEntryAt + code.size());
+    functions[0].UnwindData = static_cast<DWORD>(kUnwindAt);
+    functions[1].BeginAddress = static_cast<DWORD>(thunkAt);
+    functions[1].EndAddress = static_cast<DWORD>(thunkAt + thunk.size());
+    functions[1].UnwindData = static_cast<DWORD>(kThunkUnwindAt);
+    if (!runnable(page, kPage)) return {};
+    if (RtlAddFunctionTable(functions, 2, reinterpret_cast<DWORD64>(page)) == FALSE) return {};
+#else
+    if (!runnable(page, kPage)) return {};
+    // A CIE as the regions' (the frame address rsp + 8, the return address at it - 8), and an FDE:
+    // after each push the frame address 8 further and the register at it - 8 (n + 1); after the
+    // room, further still.
+    static std::vector<uint8_t> out;
+    out.assign(4, 0);
+    for (uint8_t x : {uint8_t{0}, uint8_t{0}, uint8_t{0}, uint8_t{0}, uint8_t{1}, uint8_t{'z'}, uint8_t{'R'}, uint8_t{0}}) out.push_back(x);
+    uleb(out, 1);
+    out.push_back(0x78);  // -8
+    uleb(out, 16);
+    uleb(out, 1);
+    out.push_back(0x00);
+    out.push_back(0x0C), out.push_back(7), out.push_back(8);
+    out.push_back(0x90), out.push_back(1);
+    while ((out.size() % 8) != 0) out.push_back(0);
+    word32(out, 0, static_cast<uint32_t>(out.size() - 4));
+    const size_t fde = out.size();
+    out.resize(fde + 8);
+    word32(out, fde + 4, static_cast<uint32_t>(fde + 4));
+    word64(out, reinterpret_cast<uint64_t>(page + kEntryAt));
+    word64(out, code.size());
+    uleb(out, 0);
+    auto dwarf = [](Reg r) -> uint8_t {
+        switch (r) {
+            case rbx: return 3;
+            case rbp: return 6;
+            default: return static_cast<uint8_t>(r);  // r12 to r15 are 12 to 15
+        }
+    };
+    size_t last = 0;
+    auto advance = [&](size_t to) {
+        const size_t d = to - last;
+        if (d < 64) out.push_back(static_cast<uint8_t>(0x40 | d));
+        else out.push_back(0x02), out.push_back(static_cast<uint8_t>(d));
+        last = to;
+    };
+    for (size_t k = 0; k < std::size(kept); k++) {
+        advance(pushedAt[k]);
+        out.push_back(0x0E), uleb(out, 8 * (k + 2));                  // DW_CFA_def_cfa_offset
+        out.push_back(static_cast<uint8_t>(0x80 | dwarf(kept[k]))), uleb(out, k + 2);  // DW_CFA_offset
+    }
+    advance(roomAt);
+    out.push_back(0x0E), uleb(out, 8 * (std::size(kept) + 1) + room);
+    while ((out.size() % 8) != 0) out.push_back(0);
+    word32(out, fde, static_cast<uint32_t>(out.size() - fde - 4));
+    // The thunk's: the CIE's rule throughout (it calls with its return on top).
+    const size_t fde2 = out.size();
+    out.resize(fde2 + 8);
+    word32(out, fde2 + 4, static_cast<uint32_t>(fde2 + 4));
+    word64(out, reinterpret_cast<uint64_t>(page + thunkAt));
+    word64(out, thunk.size());
+    uleb(out, 0);
+    while ((out.size() % 8) != 0) out.push_back(0);
+    word32(out, fde2, static_cast<uint32_t>(out.size() - fde2 - 4));
+    out.resize(out.size() + 4, 0);
+    __register_frame(out.data());
+#endif
+    return Entry{reinterpret_cast<EntryFn>(page + kEntryAt), page + thunkAt};
+}
+const Entry& entry() {
+    static const Entry made = makeEntry();
+    if (made.in == nullptr) throw std::runtime_error("native code: no memory for the way into regions");
+    return made;
+}
+#endif
+
+}  // namespace
+
+const void* callThunk() {
+#if WW_NATIVE
+    return entry().thunk;
+#else
+    return nullptr;
+#endif
+}
+
+int64_t runRegion(void* code, void* slots) {
+#if WW_NATIVE
+    return entry().in(code, slots);
+#else
+    (void)code, (void)slots;
+    throw std::runtime_error("native code: none in this build");
+#endif
 }
 
 }  // namespace ww::native

@@ -25,6 +25,7 @@
 // nothing is collected.
 
 #include <algorithm>
+#include <numeric>
 #include <atomic>
 #include <bitset>
 #include <cstdlib>
@@ -731,6 +732,11 @@ void VM::runParallelChunks(Value buffer, Value function, size_t align) {
     section.function = function;
     section.buffer = buffer.as.obj;
     if (align == 0) align = 1;
+    // A list that may hold null cut at whole words of its null bits too (o-null-bits, emitter plan
+    // part 3), as runParallel cuts one: native code sets an item's bit with a plain read and write
+    // of its word, which no two pieces then share. A grid's rows kept whole as well: the least
+    // multiple of both.
+    if (!bytes && asList(buffer)->packed() && asList(buffer)->pack->nullable) align = std::lcm(align, size_t{64});
     cut(section, size, std::max<size_t>(1, std::min(static_cast<size_t>(parallelCores()), size / align)), align);
     runSection(section);
 }

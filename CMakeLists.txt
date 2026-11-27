@@ -3,7 +3,7 @@ cmake_minimum_required(VERSION 3.20)
 # M3.5 is 0.3.5, M4 is 0.4.0, M5 is 0.5.0, M6 is 0.6.0, M6.5 is 0.6.5, M6.6 is 0.6.6, M6.6.2 is
 # 0.6.6.2, M6.7 is 0.6.7, M7 is 0.7.0, M8 is 0.8.0, M9.5 (native code, docs/native-plan.html) is 0.9.5.
 # Between milestones each minor build counts up after it (the user, 2026-11-17): 0.9.5001, 0.9.5002...
-project(WinterWolf VERSION 0.9.5105 LANGUAGES CXX)
+project(WinterWolf VERSION 0.9.5106 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -193,42 +193,17 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
   endif()
 endif()
 
-# Native code (M9.5, docs/native-plan.html): the register stencils compiled by Clang into an
-# object file of their own, read by tools/stencils into a table that ww.exe carries, and checked
-# by ww itself as the build's step. With Clang on x64 Windows (clang-cl, COFF) and on x86-64
-# Linux (ELF); elsewhere ww is built without native code (native.cpp then has no stencils).
-target_sources(ww_core PRIVATE src/native/native.cpp src/native/regions.cpp src/native/x64.cpp src/native/steps_x64.cpp src/native/code.cpp)
+# Native code (M9.5, docs/native-plan.html; the emitter plan, docs/emitter-plan.html): machine
+# code made as a program runs, each step written by the encoder (src/native/steps_x64.cpp) or a
+# call of its function in C++ (src/native/steps.cpp), plain C++ any compiler builds. On x86-64
+# Windows and Linux; elsewhere ww is built without native code. Checked by ww itself as the
+# build's step.
+target_sources(ww_core PRIVATE src/native/native.cpp src/native/regions.cpp src/native/x64.cpp src/native/steps_x64.cpp src/native/steps.cpp src/native/code.cpp)
 set(WW_NATIVE_HERE OFF)
-if(CMAKE_CXX_COMPILER_ID STREQUAL "Clang" AND CMAKE_SIZEOF_VOID_P EQUAL 8 AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(AMD64|x86_64)$" AND
-   (WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Linux"))
+if(CMAKE_SIZEOF_VOID_P EQUAL 8 AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(AMD64|x86_64)$" AND (WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Linux"))
   set(WW_NATIVE_HERE ON)
 endif()
 if(WW_NATIVE_HERE)
-  add_library(ww_stencils OBJECT src/native/stencils.cpp)
-  # Each stencil in a section of its own, and nothing in them a copied stencil could not carry
-  # (no library function called: no builtins, which keeps Clang from making a loop a call of
-  # memcpy; no table of where a switch goes, which would be data of its own; on Linux no code
-  # reached through a table either, and nothing for unwinding or stack checks; and never a
-  # sanitizer's checks, in a build that has them, which would call its library).
-  if(WIN32)
-    target_compile_options(ww_stencils PRIVATE /O2 /GS- /Gy /Zl /Oi- /clang:-fno-jump-tables /clang:-fno-sanitize=all)
-  else()
-    target_compile_options(ww_stencils PRIVATE -O2 -fno-pic -fno-pie -ffunction-sections -fno-builtin -fno-jump-tables
-                           -fno-stack-protector -fno-asynchronous-unwind-tables -fno-unwind-tables -fno-exceptions -fcf-protection=none
-                           -fno-sanitize=all)
-    set_target_properties(ww_stencils PROPERTIES POSITION_INDEPENDENT_CODE OFF)
-  endif()
-  add_executable(ww_stencil_tool tools/stencils/stencils.cpp)
-  set(WW_STENCIL_TABLE "${CMAKE_BINARY_DIR}/native/stencils.h")
-  add_custom_command(
-    OUTPUT "${WW_STENCIL_TABLE}"
-    COMMAND ${CMAKE_COMMAND} -E make_directory "${CMAKE_BINARY_DIR}/native"
-    COMMAND ww_stencil_tool "$<TARGET_OBJECTS:ww_stencils>" "${WW_STENCIL_TABLE}"
-    DEPENDS ww_stencils ww_stencil_tool "$<TARGET_OBJECTS:ww_stencils>"
-    COMMENT "Reading the native code's stencils"
-    VERBATIM)
-  target_sources(ww_core PRIVATE "${WW_STENCIL_TABLE}")
-  target_include_directories(ww_core PRIVATE "${CMAKE_BINARY_DIR}/native")
   target_compile_definitions(ww_core PRIVATE WW_NATIVE=1)
   add_custom_target(ww_check_native ALL
     COMMAND $<TARGET_FILE:ww> --native-check

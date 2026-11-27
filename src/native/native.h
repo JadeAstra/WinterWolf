@@ -1,8 +1,7 @@
-// Native code (M9.5, docs/native-plan.html): machine code made as a program runs, from the
-// register stencils that tools/stencils read out of Clang's object file of src/native/stencils.cpp
-// when ww.exe was built. This part knows the stencils and puts them together: a region's steps
-// copied end to end into code memory, their gaps filled in. What a region is made of, and when,
-// is the VM's (registers.cpp and vm.cpp, from step 3 on).
+// Native code (M9.5, docs/native-plan.html; the emitter plan, docs/emitter-plan.html): machine code
+// made as a program runs. Each step of a region is written by the encoder (steps_x64.cpp) or is a
+// call of its function in C++ (steps.cpp), and this part puts them together into code memory.
+// What a region is made of, and when, is the VM's (regions.cpp and vm.cpp).
 #pragma once
 
 #include <atomic>
@@ -14,44 +13,13 @@
 
 namespace ww::native {
 
-// What fills a stencil's gap (src/native/stencils.cpp names them ww_next and so on).
-// HoleSlotAt and HoleSlot2At (ww_slotat, ww_slot2at, 2026-11-14) are the byte offset of the
-// frame's slot ww_slot (ww_slot2) itself, built into the instruction that reads or writes it;
-// HoleContextAt (ww_ctxat, 2026-11-19) so too: the offset of the region's context (from the
-// Assembler's contextSlot), which the VM lays in the frame as the region runs; and HoleListAt
-// (ww_listat) that of the context's words for the list ww_slot looks at once (lookAt). Every
-// other gap is the distance to what fills it (a word placed after the code, or code).
-enum HoleKind : uint8_t {
-    HoleNext, HoleJump, HoleExit, HoleFloat, HoleInt, HoleSlot, HoleRet, HoleAttention, HoleSlot2, HoleData, HoleSlotAt, HoleSlot2At,
-    HoleContextAt, HoleListAt
-};
-// A gap: where its 32 bits are in the stencil, and how many bytes of the instruction follow them
-// (what its offset is counted from: REL32_1 to REL32_5); for HoleSlotAt and HoleSlot2At, what is
-// added to the slot's offset instead (8: its payload).
-struct Hole {
-    uint32_t offset;
-    HoleKind kind;
-    uint32_t after;
-    uint8_t size;  // HoleData: a constant of the stencil's own, placed beside the code
-    uint8_t data[16];
-};
-struct StencilCode {
-    const char* name;
-    const uint8_t* code;
-    uint32_t size;
-    const Hole* holes;
-    uint32_t holeCount;
-};
-
-// Whether this ww.exe has stencils: built with clang-cl on Windows (elsewhere, until the tool
-// reads ELF, ww runs without native code).
+// Whether this ww.exe makes native code: built for x86-64, Windows or Linux.
 bool available();
-size_t stencilCount();
-const StencilCode* stencil(std::string_view name);  // null where there is none of that name (the table is in name order)
 
-// A region being put together: steps, each a stencil with what fills its gaps, or written by the
-// encoder (emitter plan part 2: the steps of steps_x64.cpp), and labels jumps go to. Finished, it
-// is machine code in code memory, run as `RegionFn`.
+// A region being put together: steps, each written by the encoder (steps_x64.cpp) or a call of
+// its C++ (steps.cpp), and labels jumps go to. Finished, it is machine code in code memory, run
+// by runRegion.
+
 namespace x64 {
 class Encoder;
 }
@@ -63,10 +31,54 @@ struct EmitPlace {
 // An emitted step's instructions written; whether what follows them is ever reached (not after a
 // jump of its own, or a return).
 using StepEmitter = bool (*)(x64::Encoder&, const Step&, const EmitPlace&);
+
+// ---- Steps in C++ (emitter plan part 3: steps.cpp) ----
+
+// A region's registers as the code before a step's call lays them in its context, and reads them
+// back after: the whole number registers i0 to i10, then xmm0 to xmm7, each its low half (f0 to
+// f7) then its high one (f8 to f15).
+struct StepRegisters {
+    int64_t i[11];
+    int64_t pad;
+    double f[16];
+};
+// A called step's own constants, kept after the region's code: what its name and the region gave
+// it, its registers by level (A, B, C, as steps.cpp names them), and where the frame keeps the
+// region's context (bytes from the frame's first slot).
+struct StepArgs {
+    int64_t ki;
+    double kf;
+    int64_t slot;
+    int64_t slot2;
+    int64_t ret;
+    int64_t context;
+    uint8_t reg[3];
+    uint8_t pad[13];
+};
+static_assert(sizeof(StepArgs) == 64, "a called step's constants are four of the region's 16-byte constants");
+// A step's C++ function, called with the frame's slots and its constants: where the region goes on,
+// 0 the next step, 1 the step's jump, 2 its way out.
+using StepCall = int64_t (*)(void* slots, const StepArgs* args) noexcept;
+// A family of steps in C++: its function, and its registers in the order its name gives them, each
+// of a kind ('i' a whole number register, 0 to 10; 'f' a float's, 0 to 15; 'w' a float written
+// whole or a half, 0 to 23) and a level (0 to 2, A to C).
+struct CalledFamily {
+    StepCall call;
+    uint8_t count;
+    char kind[3];
+    uint8_t level[3];
+};
+const CalledFamily* calledFamily(std::string_view family);  // null where no family is so named
+std::vector<std::string_view> calledFamilies();               // in name order
+std::string checkCalledFamilies();                            // every name made as the macros make them, none twice
+
 struct Step {
-    const StencilCode* code = nullptr;
     StepEmitter emit = nullptr;  // where set, the step is written by it, not copied from `code`
-    uint8_t regs[3] = {};        // an emitted step's whole number registers, as its name gave them
+    StepCall call = nullptr;     // its C++ function (steps.cpp): what an emitted step calls where it
+                                 // does not do the step itself, or (callOnly) all it does
+    bool callOnly = false;
+    uint8_t regs[3] = {};        // its registers, in the order its name gives them
+    uint8_t levels[3] = {};      // and by level (A, B, C), as its C++ function takes them
     double kf = 0;
     int64_t ki = 0;
     int64_t slot = 0;
@@ -75,23 +87,25 @@ struct Step {
     int jump = -1;  // a label
     int exit = -1;  // the label of this step's own way out, or -1 for the region's
 };
-// The step named made an emitted one where steps_x64.cpp writes it (its emitter and registers set
-// in `st`); false where it is still its stencil.
-bool emittedStep(std::string_view name, Step& st);
+// The step named made an emitted one where steps_x64.cpp writes it, or a call of its C++ function
+// (steps.cpp) where it does not (its emitter, function and registers set in `st`); only the call
+// where `calledOnly`. False where there is no such step.
+bool emittedStep(std::string_view name, Step& st, bool calledOnly = false);
 // The families of steps that are emitted, and how many registers each one's name gives (-1: none
 // of that name).
 std::vector<std::string_view> emittedFamilies();
 int emittedRegisters(std::string_view family);
-// Whether steps are emitted where they can be (WW_EMIT=0 says not: every step its stencil).
+// Whether steps are emitted where they can be (WW_EMIT=0 says not: every step a call of its C++,
+// as the check takes them, which finds whether an emitted step is at fault).
 bool emitting();
 
 class Assembler {
 public:
-    // How a step is made: emitted where it can be (as `emitting()` says), always its stencil, or
-    // always emitted (the check of one against the other).
-    enum class Make : uint8_t { Usual, Stencil, Emitted };
+    // How a step is made: emitted where it can be, a call of its C++ function where not (as
+    // `emitting()` says); always emitted, or always a call (the check of one against the other).
+    enum class Make : uint8_t { Usual, Emitted, Called };
     // The step named; an InternalError (std::runtime_error) where there is no such step.
-    Step& add(std::string_view stencilName, Make make = Make::Usual);
+    Step& add(std::string_view stepName, Make make = Make::Usual);
     int label() { return nextLabel_++; }
     void at(int label);
     // The region's machine code, the way out being steps given by `exitSteps` (written after the
@@ -123,22 +137,22 @@ constexpr int kRegionFields = 16;
 // thread waiting), and for its reads and writes of objects, the core of a parallel section it
 // runs on (0 outside one) and the object lent to that core, which only the VM reads. Laid in
 // the frame itself, past the function's slots (FunctionProto::nativeContextSlot, 2026-11-19: a
-// register held its address before), where the stencils find its words at offsets built in.
+// register held its address before), where the steps find its words at offsets built in.
 constexpr int kRegionHomes = 32;
 struct RegionContext {
     const volatile uint8_t* attention;
     uint64_t core;
     const void* band;
-    // The lists a region looks at once as it starts (src/native/stencils.cpp, lookAt): for each,
+    // The lists a region looks at once as it starts (steps.cpp, lookAt): for each,
     // its items' address, how many may be read, how many changed, and what they are.
     uint64_t lists[kRegionLists * 4];
-    // A loop template's words (stencils.cpp, runLoop): its shape, counter, lists and parameters;
+    // A loop template's words (steps.cpp, runLoop): its shape, counter, lists and parameters;
     // from 16, the guards it checks first and what it reads items at (2026-11-13); from 128, the
     // float mixes of kLoopWMixItems; from 192, guards past the sixth (2026-11-15).
     uint64_t t[256];
     // The VM's globals, as a region reads one (B3: the class called to make a value).
     const void* globals;
-    // The fields a region looks at once as it starts (stencils.cpp, lookp): each a value, two words;
+    // The fields a region looks at once as it starts (steps.cpp, lookp): each a value, two words;
     // and of those it writes (lookpw), where each is written back as it leaves (0: nowhere).
     uint64_t held[kRegionFields * 2];
     uint64_t heldAt[kRegionFields];
@@ -152,28 +166,31 @@ struct RegionContext {
     // divide a byte by 255 (2026-11-15): the same number, read, not worked out each time.
     const double* units;
     // The VM the region runs on, and its way of making a value of a value type in a box for a
-    // region (2026-11-15, stencils.cpp's mkbox): the box, its bytes zero; null where a collection
+    // region (2026-11-15, steps.cpp's mkbox): the box, its bytes zero; null where a collection
     // is due, where the region leaves the making to the VM.
     void* vm;
     void* (*makeBox)(void* vm, const void* cls) noexcept;
     // The running frame's first place (VM::placeOf(frame, 0)), where a value of a value type is
-    // made for a variable (stencils.cpp's mkplace; place k is k strides down); null where the
+    // made for a variable (steps.cpp's mkplace; place k is k strides down); null where the
     // frame has none.
     uint8_t* places;
     // How many times a key has gone into or out of any Table (value.h's tableKeysChanged): a
     // bare name found to be no member as the region was made is none while it is unchanged.
     const uint64_t* keys;
-    // The VM's way of making room in a packed list a region adds to (2026-11-16, stencils.cpp's
+    // The VM's way of making room in a packed list a region adds to (2026-11-16, steps.cpp's
     // push steps): false where a collection is due or the list is not packed, where the region
     // leaves the add to the VM.
     bool (*makeRoom)(void* vm, const void* list) noexcept;
     // The VM's way of looking a key up in a map or a set for a region (2026-11-16, sets-maps-plan
-    // part 1, stencils.cpp's mapget and has steps): 1 found (a map's value copied to `out`), 0 not,
+    // part 1, steps.cpp's mapget and has steps): 1 found (a map's value copied to `out`), 0 not,
     // -1 where the VM looks it up instead.
     int (*findKey)(const void* table, const void* key, void* out) noexcept;
     // And of setting a map's key or adding to a set (part 2, mapset and setadd): 1 done (a set:
     // added), 0 a set that had it, -1 where the VM does it instead.
     int (*setKey)(void* vm, const void* table, const void* key, const void* value) noexcept;
+    // The region's registers about a step done in C++ (steps.cpp): laid here before its call, read
+    // back after.
+    StepRegisters regs;
 };
 // Every C++ function a region calls (the context's above): whatever it throws caught here, before
 // the region's code, and answered `failed` (the region leaves, and the VM does the work again,
@@ -195,25 +212,18 @@ struct Guarded<F, failed> {
 // The 256 numbers a region's `units` points at, made once.
 const double* unitTable();
 
-// A region's machine code, run: the frame's slots, its context, then the registers (all 0 as it
-// starts). It gives back where the VM goes on: the instruction, and the stack's top above it.
-#if defined(__clang__)
-#define WW_REGION_CALL __attribute__((preserve_none))
-#else
-#define WW_REGION_CALL
-#endif
-using Lanes = double __attribute__((vector_size(16)));  // two float registers (stencils.cpp)
-using RegionFn = int64_t(WW_REGION_CALL *)(void* slots, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t,
-                                                          int64_t, int64_t, int64_t, Lanes, Lanes, Lanes, Lanes, Lanes, Lanes, Lanes, Lanes);
+// A region's machine code, run (code.cpp's way in: the platform's kept registers kept, the frame's
+// slots in r12, the region's registers all 0 as it starts). It gives back where the VM goes on:
+// the instruction, and the stack's top above it.
+int64_t runRegion(void* code, void* slots);
+// What a region calls a step's C++ through (code.cpp): the function in rax, the arguments as the
+// platform passes them; the room its call wants made there, not by the region.
+const void* callThunk();
 // Its context is the frame's own, past the function's slots (FunctionProto::nativeContextSlot),
-// laid there by the caller (contextAt): the stencils find it at an offset from the frame built
+// laid there by the caller (contextAt): the steps find it at an offset from the frame built
 // into them (2026-11-19: a register held its address before).
 inline RegionContext& contextAt(void* slots, int64_t contextSlot) {
     return *reinterpret_cast<RegionContext*>(static_cast<uint8_t*>(slots) + contextSlot * 16);
-}
-inline int64_t runRegion(void* code, void* slots) {
-    const Lanes z{0, 0};
-    return reinterpret_cast<RegionFn>(code)(slots, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, z, z, z, z, z, z, z, z);
 }
 
 // ---- Code memory (emitter plan part 2: kept, freed and shown; code.cpp) ----
@@ -276,10 +286,10 @@ std::string regionNameAt(const void* code);
 bool enabled();
 void setEnabled(bool on);
 
-// The build's check (ww --native-check): every stencil shaped as the copier shapes it, and
-// regions put together and run, their answers beside C++'s; what is wrong, or "".
+// The build's check (ww --native-check): the encoder's forms, every emitted step beside its C++,
+// and regions put together and run, their answers beside C++'s; what is wrong, or "".
 std::string check();
-// How many cases the last check ran of emitted steps beside their stencils.
+// How many cases the last check ran of emitted steps beside their C++.
 size_t emittedChecked();
 
 }  // namespace ww::native
