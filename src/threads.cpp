@@ -875,7 +875,12 @@ void VM::runEventLoop(bool wait, int64_t budgetMs, Value until) {
         }
         bool working = false;  // a thread that is not a daemon keeps the program going
         for (const ThreadState* thread : threads_) working = working || (thread != &mainThread_ && !thread->daemon);
-        if (!haveTimer && !sandboxTimer && pendingJobs_ == 0 && !working) return;
+        // With nothing left to keep the program going, the loop is done: but not one run until
+        // something holds (a job's get() on the main thread), which a daemon's message or task may
+        // still bring about, delivered through this loop. Returning, it left get() blocked with
+        // the loop no longer running to deliver it (2026-11-27, a daemon worker's reply under ww
+        // test, found in toww). It waits as for anything else.
+        if (until.isNull() && !haveTimer && !sandboxTimer && pendingJobs_ == 0 && !working) return;
         const bool waitsForTime = haveTimer || sandboxTimer;
 
         ThreadState* me = thread_;
