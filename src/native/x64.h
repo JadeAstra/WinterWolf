@@ -93,6 +93,8 @@ struct Piece {
     Cond cond = Always;
     bool jumps = false;
     Target target{Target::Next, -1};
+    // Code seldom run (part 4): laid after the region's other code, out of the way of what runs.
+    bool cold = false;
 };
 
 class Encoder {
@@ -107,6 +109,10 @@ public:
     int label() { return nextLabel_++; }
     void bind(int label);
     int labels() const { return nextLabel_; }
+    // What follows is seldom run (an overflow undone, say), laid out of the way after the region's
+    // code: reached only by jumps, each of its pieces ending in a jump of its own. The code before
+    // it ends in a jump too (to next(): nothing, where the next step follows).
+    void cold();
 
     // ---- Moves ----
     void mov(Reg d, Reg s);                    // mov r64, r64
@@ -238,6 +244,7 @@ public:
 private:
     std::vector<Piece> pieces_;
     int nextLabel_ = 0;
+    bool cold_ = false;  // what is written now is cold()
 
     std::vector<uint8_t>& code() { return pieces_.back().code; }
     void byte(uint8_t b) { code().push_back(b); }

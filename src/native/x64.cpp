@@ -27,6 +27,17 @@ void Encoder::bind(int label) {
     }
     pieces_.emplace_back();
     pieces_.back().label = label;
+    pieces_.back().cold = cold_;
+}
+void Encoder::cold() {
+    cold_ = true;
+    Piece& p = pieces_.back();
+    if (p.code.empty() && !p.jumps && p.label == -1) {
+        p.cold = true;
+        return;
+    }
+    pieces_.emplace_back();
+    pieces_.back().cold = true;
 }
 
 std::vector<uint8_t> Encoder::flat() const {
@@ -356,6 +367,7 @@ void Encoder::jump(Cond c, const Target& t) {
     p.cond = c;
     p.target = t;
     pieces_.emplace_back();
+    pieces_.back().cold = cold_;
 }
 void Encoder::ret() { byte(0xC3); }
 void Encoder::callReg(Reg r) { rr(0, false, {0xFF}, 2, r); }

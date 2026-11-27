@@ -387,9 +387,10 @@ constexpr int kScratchF = -1, kScratchI = -2;
 // and the jumps after it read it, is always i9: a value of its own (kFlagSlot), which every step that
 // writes or reads it names (Region::markFlag), given i9 before the rest are given registers, so
 // that a value alive where an answer is wanted is given another, and any value i9 elsewhere.
-constexpr int kIntRegisters = 11, kFlagRegister = 9, kFlagSlot = -3;
-// The float registers given out (stencils.cpp): f0 to f15, two to each XMM register.
-constexpr int kFloatRegisters = 16;
+constexpr int kIntRegisters = kIntRegisterCount, kFlagRegister = 9, kFlagSlot = -3;
+// The float registers given out: each a whole XMM register (emitter plan part 4; two to each
+// before, the halves).
+constexpr int kFloatRegisters = kFloatRegisterCount;
 constexpr int kAnyNumber = 2;  // an operand's class: an int or a float, read as a float
 
 // A stencil to be copied: its name's stem and the registers that make the rest of its name,
@@ -406,7 +407,10 @@ struct LOp {
     int jumpExit = -1;   // or a way out (an index into the instruction's exits)
     int exit = -1;       // where it leaves for the VM when it cannot do what it does (an exit's index)
     const ObjString* field = nullptr;  // the field a getp or setp step reads or writes, where its name is known
-    bool whole = false;  // its float register, a low half, written whole (Region::markWhole)
+    // A loop step's (Region::rotateLoops): its jump goes past the first step of the instruction it
+    // names, that instruction's test, which reads only (so jumpTo, the instruction, is what its
+    // liveness and registers are found by).
+    bool pastTest = false;
 };
 
 // A way out: where the VM goes on, and the state there, which says what is written back.
@@ -7086,6 +7090,224 @@ struct Region {
             c.ops.clear();
         }
     }
+    // The comparisons of `a && b` and `a || b` (emitter plan part 4): a jump on the flag to an
+    // instruction that only jumps on the flag again knows what it will find there (0 where jfalse
+    // jumped, 1 where jtrue did), so it goes where that one would: on past it, or to its target.
+    // Before the values are renamed, which then sees the jumps as they are.
+    void threadFlagJumps() {
+        const size_t n = ins.size();
+        auto onlyAJump = [&](int t) -> const LOp* {
+            if (t < 0 || static_cast<size_t>(t) >= n || !in[static_cast<size_t>(t)].known) return nullptr;
+            const Result& r = results[static_cast<size_t>(t)];
+            if (r.island || r.ops.size() != 1 || !r.exits.empty() || r.fallExit >= 0 || !r.fallsThrough) return nullptr;
+            const LOp& l = r.ops[0];
+            if ((l.stem != "jfalse" && l.stem != "jtrue") || l.exit >= 0 || l.jumpExit >= 0 || l.jumpTo < 0) return nullptr;
+            return &l;
+        };
+        for (size_t i = 0; i < n; i++) {
+            if (!in[i].known) continue;
+            for (LOp& l : results[i].ops) {
+                if ((l.stem != "jfalse" && l.stem != "jtrue") || l.jumpTo < 0 || l.jumpExit >= 0) continue;
+                const bool flag = l.stem == "jtrue";  // what the flag is where it jumps
+                for (int hops = 0; hops < 8; hops++) {
+                    const LOp* next = onlyAJump(l.jumpTo);
+                    if (next == nullptr) break;
+                    const int to = (next->stem == "jtrue") == flag ? next->jumpTo : l.jumpTo + 1;
+                    if (to == l.jumpTo || static_cast<size_t>(to) >= n || !in[static_cast<size_t>(to)].known) break;
+                    l.jumpTo = to;
+                }
+            }
+        }
+    }
+    // A comparison and the jump on its answer just after it made one step on the processor's
+    // flags (emitter plan part 4): ltik then jfalse is jnltik (jump where `<` does not hold), ltik
+    // then jtrue is jngeik. Where nothing comes in at the jump and the answer, the flag, is
+    // wanted on neither of the jump's ways. After findLive; true where any was made one (the
+    // liveness then to be found again).
+    bool fuseFlagJumps() {
+        const size_t n = ins.size();
+        if (n < 2) return false;
+        std::vector<char> comesIn(n, 0);
+        for (size_t i = 0; i < n; i++) {
+            if (!in[i].known) continue;
+            for (const LOp& l : results[i].ops)
+                if (l.jumpTo >= 0 && static_cast<size_t>(l.jumpTo) < n) comesIn[static_cast<size_t>(l.jumpTo)] = 1;
+            for (const int r : results[i].resumes)
+                if (r >= 0 && static_cast<size_t>(r) < n) comesIn[static_cast<size_t>(r)] = 1;
+            for (const ExitPoint& e : results[i].exits)
+                if (e.toEntry >= 0 && static_cast<size_t>(e.toEntry) < n) comesIn[static_cast<size_t>(e.toEntry)] = 1;
+        }
+        for (const std::set<int>* s : {&entries, &resumed})
+            for (const int e : *s)
+                if (e >= 0 && static_cast<size_t>(e) < n) comesIn[static_cast<size_t>(e)] = 1;
+        // Where it does not hold (jfalse after it), and where it does (jtrue): a comparison of
+        // floats with a NaN holds for none, and jumps where it does not.
+        static const std::map<std::string, std::string> fails = {{"ltii", "jnltii"}, {"leii", "jnleii"}, {"gtii", "jngtii"}, {"geii", "jngeii"}, {"eqii", "jneqii"},
+                                                                 {"ltik", "jnltik"}, {"leik", "jnleik"}, {"gtik", "jngtik"}, {"geik", "jngeik"}, {"eqik", "jneqik"},
+                                                                 {"ltff", "jnltff"}, {"leff", "jnleff"}, {"gtff", "jngtff"}, {"geff", "jngeff"}, {"eqff", "jneqff"},
+                                                                 {"ltfk", "jnltfk"}, {"lefk", "jnlefk"}, {"gtfk", "jngtfk"}, {"gefk", "jngefk"}, {"eqfk", "jneqfk"}};
+        static const std::map<std::string, std::string> holds = {{"ltii", "jngeii"}, {"leii", "jngtii"}, {"gtii", "jnleii"}, {"geii", "jnltii"}, {"eqii", "jeqii"},
+                                                                 {"ltik", "jngeik"}, {"leik", "jngtik"}, {"gtik", "jnleik"}, {"geik", "jnltik"}, {"eqik", "jeqik"},
+                                                                 {"gtfk", "jgtfk"}, {"lefk", "jlefk"}};
+        const Reg flag{kFlagSlot, CI};
+        bool changed = false;
+        for (size_t i = 0; i + 1 < n; i++) {
+            if (!in[i].known || !in[i + 1].known || comesIn[i + 1]) continue;
+            Result& a = results[i];
+            Result& b = results[i + 1];
+            if (a.island || b.island || a.ops.empty() || !a.fallsThrough || a.fallExit >= 0 || !b.fallsThrough || b.fallExit >= 0 || !b.exits.empty()) continue;
+            if (b.ops.size() != 1 || (b.ops[0].stem != "jfalse" && b.ops[0].stem != "jtrue")) continue;
+            const LOp& jump = b.ops[0];
+            if (jump.exit >= 0 || jump.jumpExit >= 0 || jump.jumpTo < 0) continue;
+            LOp& compare = a.ops.back();
+            if (compare.exit >= 0 || compare.jumpTo >= 0 || compare.jumpExit >= 0) continue;
+            const auto& names = jump.stem == "jfalse" ? fails : holds;
+            const auto made = names.find(compare.stem);
+            if (made == names.end()) continue;
+            if (i + 2 >= n || liveIn(static_cast<size_t>(jump.jumpTo)).count(flag) || liveIn(i + 2).count(flag)) continue;
+            compare.stem = made->second;
+            compare.jumpTo = jump.jumpTo;
+            compare.defs.erase(std::remove(compare.defs.begin(), compare.defs.end(), flag), compare.defs.end());
+            b.ops.clear();
+            changed = true;
+        }
+        return changed;
+    }
+    // A loop whose head first tests whether to go on (jngtik to just past the loop's end) has that
+    // test at its end too (part 4): the loopback, back to the head and its test each time round,
+    // made a loop step (loopgtik) that tests at the end and goes back past the head's test, into
+    // the rest of the loop, where it goes on, on past the end where not: one jump each time round
+    // where there were two. The head keeps its test for the way in. Not in a region made first,
+    // whose counts are at each instruction's start. True where any was.
+    bool rotateLoops() {
+        static const std::map<std::string, std::string> goesOn = {
+            {"jngtik", "loopgtik"}, {"jnltik", "loopltik"}, {"jngeik", "loopgeik"}, {"jnleik", "loopleik"}, {"jneqik", "loopeqik"}, {"jeqik", "loopneik"},
+            {"jngtii", "loopgtii"}, {"jnltii", "loopltii"}, {"jngeii", "loopgeii"}, {"jnleii", "loopleii"}, {"jneqii", "loopeqii"}, {"jeqii", "loopneii"}};
+        if (counting) return false;
+        const size_t n = ins.size();
+        bool changed = false;
+        for (size_t i = 0; i < n; i++) {
+            if (!in[i].known) continue;
+            Result& r = results[i];
+            if (r.island || r.ops.empty() || r.fallExit >= 0) continue;
+            LOp& back = r.ops.back();
+            if (back.stem != "loopback" || back.jumpTo < 0 || back.jumpExit >= 0) continue;
+            const size_t h = static_cast<size_t>(back.jumpTo);
+            if (h >= i || !in[h].known) continue;
+            const Result& head = results[h];
+            if (head.island || head.ops.empty() || (head.ops.size() == 1 && (head.fallExit >= 0 || !head.fallsThrough))) continue;
+            const LOp& test = head.ops[0];
+            const auto made = goesOn.find(test.stem);
+            if (made == goesOn.end() || test.exit >= 0 || !test.defs.empty()) continue;
+            // Where the loop ends: past its end, the next instruction the region has (those between,
+            // which it never reaches, have no code); or out of the region, the head's way out, the
+            // same values in the same registers here.
+            LOp on;  // (a jump to what follows the loop step: nothing, once laid out, for the first)
+            on.stem = "jump";
+            if (test.jumpExit >= 0) {
+                r.exits.push_back(head.exits[static_cast<size_t>(test.jumpExit)]);
+                on.jumpExit = static_cast<int>(r.exits.size()) - 1;
+            } else {
+                size_t past = i + 1;
+                while (past < n && !in[past].known) past++;
+                if (past >= n || test.jumpTo != static_cast<int>(past)) continue;
+                on.jumpTo = static_cast<int>(past);
+            }
+            LOp loop;
+            loop.stem = made->second;
+            loop.named = test.named;
+            loop.uses = test.uses;
+            loop.ki = test.ki;
+            loop.jumpTo = static_cast<int>(h);
+            loop.pastTest = true;
+            loop.exit = back.exit;
+            back = loop;
+            r.ops.push_back(on);
+            changed = true;
+        }
+        return changed;
+    }
+    // A whole number constant made a float (part 4: `40 + t * 200`, the 40 an int, so setik then
+    // cvtif each time round) is the float itself (setfk), along each straight run of instructions
+    // from where nothing else comes in. True where any was (the liveness then to be found again).
+    bool foldConstants() {
+        const size_t n = ins.size();
+        std::vector<char> comesIn(n, 0);
+        for (size_t i = 0; i < n; i++) {
+            if (!in[i].known) continue;
+            for (const LOp& l : results[i].ops)
+                if (l.jumpTo >= 0 && static_cast<size_t>(l.jumpTo) < n) comesIn[static_cast<size_t>(l.jumpTo)] = 1;
+            for (const int r : results[i].resumes)
+                if (r >= 0 && static_cast<size_t>(r) < n) comesIn[static_cast<size_t>(r)] = 1;
+            for (const ExitPoint& e : results[i].exits)
+                if (e.toEntry >= 0 && static_cast<size_t>(e.toEntry) < n) comesIn[static_cast<size_t>(e.toEntry)] = 1;
+        }
+        for (const std::set<int>* s : {&entries, &resumed})
+            for (const int e : *s)
+                if (e >= 0 && static_cast<size_t>(e) < n) comesIn[static_cast<size_t>(e)] = 1;
+        bool changed = false;
+        std::map<Reg, int64_t> known;  // whole number values set to a constant, and not since changed
+        for (size_t i = 0; i < n; i++) {
+            if (!in[i].known || comesIn[i] || (i > 0 && (!in[i - 1].known || !results[i - 1].fallsThrough || results[i - 1].island))) known.clear();
+            if (!in[i].known) continue;
+            if (results[i].island) {
+                known.clear();
+                continue;
+            }
+            for (LOp& l : results[i].ops) {
+                if (l.stem == "cvtif" && l.named.size() == 2) {
+                    auto k = known.find(l.named[1]);
+                    if (k != known.end()) {
+                        const Reg to = l.named[0];
+                        LOp made;
+                        made.stem = "setfk";
+                        made.named = {to};
+                        made.defs = {to};
+                        made.kf = static_cast<double>(k->second);
+                        made.exit = l.exit;
+                        l = made;
+                        changed = true;
+                    }
+                }
+                for (const Reg& d : l.defs) known.erase(d);
+                if (l.stem == "setik" && l.named.size() == 1) known[l.named[0]] = l.ki;
+            }
+        }
+        return changed;
+    }
+    // A setik or setfk whose answer nothing wants after it left out (after foldConstants, and
+    // findLive again): backwards through each instruction's steps, as findLive goes, what is
+    // wanted after each. True where any was.
+    bool dropUnwantedConstants() {
+        const size_t n = ins.size();
+        bool changed = false;
+        for (size_t i = 0; i < n; i++) {
+            if (!in[i].known) continue;
+            Result& r = results[i];
+            std::set<Reg> live;
+            if (r.fallExit >= 0) addUses(live, r.exits[static_cast<size_t>(r.fallExit)]);
+            else if (r.fallsThrough && i + 1 < n) live = liveIn(i + 1);
+            std::vector<bool> drop(r.ops.size(), false);
+            for (size_t k = r.ops.size(); k-- > 0;) {
+                LOp& l = r.ops[k];
+                if (l.jumpTo >= 0) live.insert(liveIn(static_cast<size_t>(l.jumpTo)).begin(), liveIn(static_cast<size_t>(l.jumpTo)).end());
+                if (l.jumpExit >= 0) addUses(live, r.exits[static_cast<size_t>(l.jumpExit)]);
+                if ((l.stem == "setik" || l.stem == "setfk") && l.named.size() == 1 && l.exit < 0 && !live.count(l.named[0])) {
+                    drop[k] = true;
+                    changed = true;
+                    continue;
+                }
+                for (const Reg& d : l.defs) live.erase(d);
+                if (l.exit >= 0) addUses(live, r.exits[static_cast<size_t>(l.exit)]);
+                live.insert(l.uses.begin(), l.uses.end());
+            }
+            size_t w = 0;
+            for (size_t k = 0; k < r.ops.size(); k++)
+                if (!drop[k]) r.ops[w++] = std::move(r.ops[k]);
+            r.ops.resize(w);
+        }
+        return changed;
+    }
     void renameValues() {
         std::vector<bool> joined(ins.size(), false);
         if (!joined.empty()) joined[0] = true;
@@ -7381,6 +7603,13 @@ struct Region {
                     moves[l->named[0]].insert(l->named[1]);
                     moves[l->named[1]].insert(l->named[0]);
                 }
+                // A step that writes its answer before it may leave (native::writesBeforeLeaving):
+                // the answer meets what its way out reads too, which so keeps its register.
+                std::vector<uint64_t> leaving;
+                if (l->exit >= 0 && writesBeforeLeaving(l->stem)) {
+                    leaving = live;
+                    orIn(leaving, exitBits[static_cast<size_t>(l->exit)]);
+                }
                 for (const Reg& d : l->defs) {
                     note(d);
                     if (isMove) {
@@ -7390,7 +7619,7 @@ struct Region {
                         others[s / 64] &= ~(uint64_t{1} << (s % 64));
                         meetAll(d, others);
                     } else {
-                        meetAll(d, live);
+                        meetAll(d, leaving.empty() ? live : leaving);
                     }
                 }
                 for (const Reg& d : l->defs) {
@@ -7436,9 +7665,8 @@ struct Region {
         // none is, the one clashing most set aside all the same, in hope. Registers given the
         // other way round, each the lowest none of those it meets has: one set aside with fewer
         // clashes than registers always finds one, and the hoped-for often do.
-        // How often each value is read or written: a float's high half (f8 to f15) costs a
-        // shuffle to read and to write, and makes its low half's writes wait (markWhole), so the
-        // floats used least are the ones given high halves.
+        // How often each value is read or written: of those that may wait, the one used least is
+        // set aside first.
         // (Over findLive's numbering, in arrays, 2026-11-17: the same picks, in the same order of
         // values, as the maps and sets they were in, which made each pick a walk of map lookups.)
         std::vector<int> traffic(n, 0);
@@ -7460,8 +7688,7 @@ struct Region {
             for (size_t k : left) isLeft[k] = 1;
             while (!left.empty()) {
                 // Of those clashing with fewer than there are registers, the one used least: set
-                // aside first, it is given its register last, a high half where the low ones
-                // are gone.
+                // aside first, it is given its register last.
                 size_t pick = left.size();
                 for (size_t j = 0; j < left.size(); j++) {
                     const size_t k = left[j];
@@ -7498,23 +7725,6 @@ struct Region {
             for (const Reg& m : moves[r]) {
                 auto g = regs.find(m);
                 if (got < 0 && g != regs.end() && !taken[static_cast<size_t>(g->second)]) got = g->second;
-            }
-            if (r.cls == CF && got < 0) {
-                // A low half whose high half nothing it meets has (its writes whole); then any low
-                // half; then the high half whose low half's values are used least.
-                for (int k = 0; k < 8 && got < 0; k++)
-                    if (!taken[static_cast<size_t>(k)] && !taken[static_cast<size_t>(k + 8)]) got = k;
-                for (int k = 0; k < 8 && got < 0; k++)
-                    if (!taken[static_cast<size_t>(k)]) got = k;
-                if (got < 0) {
-                    std::vector<int> low(8, 0);
-                    for (const Reg& o : clash[r]) {
-                        auto g = regs.find(o);
-                        if (g != regs.end() && g->second < 8) low[static_cast<size_t>(g->second)] += traffic[idx(o)];
-                    }
-                    for (int k = 8; k < limit; k++)
-                        if (!taken[static_cast<size_t>(k)] && (got < 0 || low[static_cast<size_t>(k - 8)] < low[static_cast<size_t>(got - 8)])) got = k;
-                }
             }
             for (int k = 0; k < limit && got < 0; k++)
                 if (!taken[static_cast<size_t>(k)]) got = k;
@@ -8087,49 +8297,8 @@ struct Region {
     std::set<Reg> housed, madeBySpill;  // kept in cells; the registers spilling made to load and store
     std::string name(const LOp& l) const {
         std::string s = l.stem;
-        for (size_t k = 0; k < l.named.size(); k++) s += "_" + std::to_string(regs.at(l.named[k]) + (k == 0 && l.whole ? 16 : 0));
+        for (size_t k = 0; k < l.named.size(); k++) s += "_" + std::to_string(regs.at(l.named[k]));
         return s;
-    }
-
-    // Two float registers share each of the processor's XMM registers (stencils.cpp): f0 to f7
-    // the low halves, f8 to f15 the high ones. A write to a half keeps the other, and so waits
-    // for whatever last wrote the register, though the two values have nothing to do with each
-    // other. A step writing a low half whose high half holds nothing wanted after it writes the
-    // register whole instead (its stencil's f16 to f23): as quick as with a register to itself.
-    void markWhole() {
-        static const std::set<std::string> writers = {
-            "addf", "subf", "mulf", "divf", "addfk", "subfk", "mulfk", "divfk", "addfkr", "subfkr", "mulfkr", "divfkr",
-            "movf", "negf", "absf", "sqrtf", "minf", "maxf", "setfk", "cvtif", "idxf", "idxfk", "idxpf", "valpf",
-            "loadf", "numf", "getpf", "iterf", "hidxf", "hidxfk", "hgetpf", "hidxpf", "hvalpf", "ctxlf", "homelf"};
-        findLive();
-        auto highWanted = [&](const std::set<Reg>& live, int low) {
-            for (const Reg& x : live) {
-                if (x.cls != CF) continue;
-                auto g = regs.find(x);
-                if (g != regs.end() && g->second == low + 8) return true;
-            }
-            return false;
-        };
-        for (size_t i = 0; i < ins.size(); i++) {
-            if (!in[i].known) continue;
-            Result& r = results[i];
-            // Backwards through its steps, as findLive goes: what is wanted after each.
-            std::set<Reg> live;
-            if (r.fallExit >= 0) addUses(live, r.exits[static_cast<size_t>(r.fallExit)]);
-            else if (r.fallsThrough && i + 1 < ins.size()) live = liveIn(i + 1);
-            for (auto l = r.ops.rbegin(); l != r.ops.rend(); ++l) {
-                if (l->jumpTo >= 0) live.insert(liveIn(static_cast<size_t>(l->jumpTo)).begin(), liveIn(static_cast<size_t>(l->jumpTo)).end());
-                if (l->jumpExit >= 0) addUses(live, r.exits[static_cast<size_t>(l->jumpExit)]);
-                if (!l->named.empty() && l->named[0].cls == CF && writers.count(l->stem) &&
-                    std::find(l->defs.begin(), l->defs.end(), l->named[0]) != l->defs.end()) {
-                    const int k = regs.at(l->named[0]);
-                    l->whole = k < 8 && !highWanted(live, k);
-                }
-                for (const Reg& d : l->defs) live.erase(d);
-                if (l->exit >= 0) addUses(live, r.exits[static_cast<size_t>(l->exit)]);
-                live.insert(l->uses.begin(), l->uses.end());
-            }
-        }
     }
 
     // How much the region does itself, beside what it leaves to the VM each time round: where it
@@ -8232,16 +8401,12 @@ void loads(Assembler& a, const Region& r, int entry, std::vector<std::string>* n
         c.slot = reg.slot;
         c.exit = leave;
     }
-    // The low halves of the float registers loaded whole (Region::markWhole), before the high
-    // halves are loaded into them.
-    for (int high = 0; high < 2; high++)
-        for (const Reg& reg : r.liveAt(entry)) {
-            const int k = r.regs.at(reg);
-            if ((reg.cls == CF && k >= 8) != (high == 1)) continue;
-            const std::string n = reg.cls == CI ? "loadi_" + std::to_string(k) : "loadf_" + std::to_string(k < 8 ? k + 16 : k);
-            if (names != nullptr) names->push_back(n);
-            a.add(n).slot = reg.slot;
-        }
+    for (const Reg& reg : r.liveAt(entry)) {
+        const int k = r.regs.at(reg);
+        const std::string n = (reg.cls == CI ? "loadi_" : "loadf_") + std::to_string(k);
+        if (names != nullptr) names->push_back(n);
+        a.add(n).slot = reg.slot;
+    }
 }
 
 // ---- A profile of the steps native code runs (WW_PROFILE_NATIVE, 2026-11-15) ----
@@ -8339,7 +8504,6 @@ StepProfile* newStepProfile(const Region& r) {
 
 // The region's code, and each way in: (the instruction, its address in the code).
 std::vector<std::pair<uint32_t, void*>> make(Region& r, std::vector<std::string>* names) {
-    r.markWhole();
     Assembler a;
     // Where the VM keeps the region's context as it runs (none: the region refused as it is finished).
     a.contextSlot = r.f.nativeContextSlot > 0 ? r.f.nativeContextSlot : -1;
@@ -8397,6 +8561,12 @@ std::vector<std::pair<uint32_t, void*>> make(Region& r, std::vector<std::string>
         st.slot = l.slot;
         st.slot2 = l.slot2;  // (ctxslot's slot: a loop template's word read from a slot)
     }
+    // Each loop head a loop step goes back past the test of (Region::rotateLoops): a label after it.
+    std::map<int, int> pastTests;
+    for (size_t i = 0; i < r.ins.size(); i++)
+        if (r.in[i].known)
+            for (const LOp& l : r.results[i].ops)
+                if (l.pastTest && !pastTests.count(l.jumpTo)) pastTests[l.jumpTo] = a.label();
     for (size_t i = 0; i < r.ins.size(); i++) {
         a.at(labels[i]);
         if (!r.in[i].known) continue;
@@ -8411,7 +8581,10 @@ std::vector<std::pair<uint32_t, void*>> make(Region& r, std::vector<std::string>
             exitLabels.push_back(a.label());
             if (static_cast<int>(e) != res.fallExit) outs.push_back(Out{exitLabels.back(), &res.exits[e]});
         }
-        for (const LOp& l : res.ops) {
+        for (size_t k = 0; k < res.ops.size(); k++) {
+            const LOp& l = res.ops[k];
+            // Past a loop's head's test, where its end goes back to (Region::rotateLoops).
+            if (k == 1 && pastTests.count(static_cast<int>(i))) a.at(pastTests.at(static_cast<int>(i)));
             // A move to the register it is in: nothing.
             if ((l.stem == "movi" || l.stem == "movf") && l.named.size() == 2 && r.regs.at(l.named[0]) == r.regs.at(l.named[1])) continue;
             // (The region's own loop's end, back to its first instruction: loopbackc; an inner one's, loopbackn.)
@@ -8424,10 +8597,11 @@ std::vector<std::pair<uint32_t, void*>> make(Region& r, std::vector<std::string>
             st.ret = l.ret;
             // (A dump shows the slot each value kept in memory is loaded from and stored to.)
             if (names != nullptr && (l.stem == "loadi" || l.stem == "storei" || l.stem == "loadf" || l.stem == "storef")) names->back() += "@" + std::to_string(l.slot);
-            if (l.jumpTo >= 0) st.jump = labels[static_cast<size_t>(l.jumpTo)];
+            if (l.jumpTo >= 0) st.jump = l.pastTest ? pastTests.at(l.jumpTo) : labels[static_cast<size_t>(l.jumpTo)];
             if (l.jumpExit >= 0) st.jump = exitLabels[static_cast<size_t>(l.jumpExit)];
             if (l.exit >= 0) st.exit = exitLabels[static_cast<size_t>(l.exit)];
         }
+        if (res.ops.size() == 1 && pastTests.count(static_cast<int>(i))) a.at(pastTests.at(static_cast<int>(i)));
         // Going on to an instruction the VM comes back in at: written back and loaded, here.
         if (res.fallExit >= 0) {
             const ExitPoint& e = res.exits[static_cast<size_t>(res.fallExit)];
@@ -8822,8 +8996,15 @@ void makeRegionsTimed(FunctionProto& f, const NativeSeen& seen, uint32_t head, s
             if (r.twoItemsAtOnce()) r.findLive();
             r.jumpsOnNot();
             r.markFlag();
+            r.threadFlagJumps();
             r.renameValues();
             r.findLive();
+            if (r.fuseFlagJumps()) r.findLive();
+            if (r.rotateLoops()) r.findLive();
+            if (r.foldConstants()) {
+                r.findLive();
+                if (r.dropUnwantedConstants()) r.findLive();
+            }
             lap(2);
             // (Each part timed for WW_TIME_NATIVE: colouring, spilling, liveness again, the code made.)
             auto part = [&](int k, auto&& work) {

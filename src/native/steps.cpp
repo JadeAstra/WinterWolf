@@ -6,11 +6,10 @@
 // registers where the emitted code before the call laid them (RegionContext::regs) and gives back
 // where the region goes on: 0 the next step, 1 the step's jump, 2 its way out.
 //
-// A step's name says what it does and to which registers: addf_4_4_5 is f4 = f4 + f5, and
-// addf_20_4_5 the same with f4 written whole. Its function is its family's, the registers named by
-// level (A, B, C: the order the macros below nest in), each a whole number register (0 to 10), a
-// float register (0 to 15: f0 to f7 the low halves of xmm0 to xmm7, f8 to f15 their high halves),
-// or a float written whole (0 to 23: f16 to f23 are f0 to f7, the high half left as it was).
+// A step's name says what it does and to which registers: addf_4_4_5 is f4 = f4 + f5. Its function
+// is its family's, the registers named by level (A, B, C: the order the macros below nest in), each
+// a whole number register or a float register (native.h's counts; since part 4 each float a whole
+// XMM register of its own: the halves and the low halves written whole, f16 to f23, are gone).
 // The jumps are named as the VM's typed jumps work, jumping where the comparison does NOT hold
 // (jnlt: not less; with a NaN every float comparison fails, so they jump), and the comparisons
 // put their answer in i9. A step that reads an object (a list's item, say) does what the VM
@@ -94,9 +93,8 @@ struct Frame {
 INLINE Ctx* contextOf(Frame base) { return reinterpret_cast<Ctx*>(reinterpret_cast<uint8_t*>(base.s) + base.g->context); }
 #define ctx (contextOf(base))
 
-// Float register n's place among the registers laid out (f0 to f7 the low halves of xmm0 to xmm7,
-// f8 to f15 the high ones, f16 to f23 the low halves again, written whole).
-INLINE double& floatAt(StepRegisters* r, int n) { return r->f[n < 8 ? 2 * n : n < 16 ? 2 * (n - 8) + 1 : 2 * (n - 16)]; }
+// Float register n's place among the registers laid out: its own (part 4: each a whole XMM register).
+INLINE double& floatAt(StepRegisters* r, int n) { return r->f[n]; }
 #define iRIA (base.r->i[base.g->reg[0]])
 #define iRIB (base.r->i[base.g->reg[1]])
 #define iRIC (base.r->i[base.g->reg[2]])
@@ -543,6 +541,27 @@ I_A(IJN_A, x)
     STENCIL(jneqik_##a) { if (!(i##a == ww_ki)) JUMP; NEXT; }                 \
     STENCIL(jeqik_##a) { if (i##a == ww_ki) JUMP; NEXT; }
 I_A(IJNK, x)
+
+// A loop's end with its test (emitter plan part 4: the test at its head moved to its end, where
+// the loop goes on): out for the VM where its flag is set, as loopback; then back to the loop's
+// body where `ia op ib` (`ia op K`) holds, on past the loop where it does not.
+#define ILOOP_B(b, a)                                                                           \
+    STENCIL(loopltii_##a##_##b) { if (*ctxAttention(base) != 0) EXIT; if (i##a < i##b) JUMP; NEXT; }  \
+    STENCIL(loopleii_##a##_##b) { if (*ctxAttention(base) != 0) EXIT; if (i##a <= i##b) JUMP; NEXT; } \
+    STENCIL(loopgtii_##a##_##b) { if (*ctxAttention(base) != 0) EXIT; if (i##a > i##b) JUMP; NEXT; }  \
+    STENCIL(loopgeii_##a##_##b) { if (*ctxAttention(base) != 0) EXIT; if (i##a >= i##b) JUMP; NEXT; } \
+    STENCIL(loopeqii_##a##_##b) { if (*ctxAttention(base) != 0) EXIT; if (i##a == i##b) JUMP; NEXT; } \
+    STENCIL(loopneii_##a##_##b) { if (*ctxAttention(base) != 0) EXIT; if (i##a != i##b) JUMP; NEXT; }
+#define ILOOP_A(a, ...) I_B(ILOOP_B, a)
+I_A(ILOOP_A, x)
+#define ILOOPK(a, ...)                                                                    \
+    STENCIL(loopltik_##a) { if (*ctxAttention(base) != 0) EXIT; if (i##a < ww_ki) JUMP; NEXT; }  \
+    STENCIL(loopleik_##a) { if (*ctxAttention(base) != 0) EXIT; if (i##a <= ww_ki) JUMP; NEXT; } \
+    STENCIL(loopgtik_##a) { if (*ctxAttention(base) != 0) EXIT; if (i##a > ww_ki) JUMP; NEXT; }  \
+    STENCIL(loopgeik_##a) { if (*ctxAttention(base) != 0) EXIT; if (i##a >= ww_ki) JUMP; NEXT; } \
+    STENCIL(loopeqik_##a) { if (*ctxAttention(base) != 0) EXIT; if (i##a == ww_ki) JUMP; NEXT; } \
+    STENCIL(loopneik_##a) { if (*ctxAttention(base) != 0) EXIT; if (i##a != ww_ki) JUMP; NEXT; }
+I_A(ILOOPK, x)
 
 // The VM's typed comparisons of ints, their answer in i9.
 #define ICMP_B(b, a)                                                            \

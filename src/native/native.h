@@ -34,13 +34,17 @@ using StepEmitter = bool (*)(x64::Encoder&, const Step&, const EmitPlace&);
 
 // ---- Steps in C++ (emitter plan part 3: steps.cpp) ----
 
+// The registers a region gives out (emitter plan part 4): whole numbers i0 to i11, floats f0 to
+// f11, each float a whole XMM register of its own.
+constexpr int kIntRegisterCount = 12;
+constexpr int kFloatRegisterCount = 12;
 // A region's registers as the code before a step's call lays them in its context, and reads them
-// back after: the whole number registers i0 to i10, then xmm0 to xmm7, each its low half (f0 to
-// f7) then its high one (f8 to f15).
+// back after: the whole number registers, then the floats.
 struct StepRegisters {
-    int64_t i[11];
-    int64_t pad;
-    double f[16];
+    int64_t i[kIntRegisterCount];
+    int64_t pad[16 - kIntRegisterCount];
+    double f[kFloatRegisterCount];
+    double fpad[16 - kFloatRegisterCount];
 };
 // A called step's own constants, kept after the region's code: what its name and the region gave
 // it, its registers by level (A, B, C, as steps.cpp names them), and where the frame keeps the
@@ -60,8 +64,8 @@ static_assert(sizeof(StepArgs) == 64, "a called step's constants are four of the
 // 0 the next step, 1 the step's jump, 2 its way out.
 using StepCall = int64_t (*)(void* slots, const StepArgs* args) noexcept;
 // A family of steps in C++: its function, and its registers in the order its name gives them, each
-// of a kind ('i' a whole number register, 0 to 10; 'f' a float's, 0 to 15; 'w' a float written
-// whole or a half, 0 to 23) and a level (0 to 2, A to C).
+// of a kind ('i' a whole number register; 'f' a float's; 'w' a float the step writes, a float's
+// register as 'f' is since part 4) and a level (0 to 2, A to C).
 struct CalledFamily {
     StepCall call;
     uint8_t count;
@@ -95,6 +99,11 @@ bool emittedStep(std::string_view name, Step& st, bool calledOnly = false);
 // of that name).
 std::vector<std::string_view> emittedFamilies();
 int emittedRegisters(std::string_view family);
+// The families whose emitted steps write their first register before they may leave for the VM,
+// where it is none of their operands' (part 4: mulik as imul into it, then the overflow's jump):
+// the region gives that register to nothing the way out reads (regions.cpp), and the check does
+// not compare it where the step left.
+bool writesBeforeLeaving(std::string_view family);
 // Whether steps are emitted where they can be (WW_EMIT=0 says not: every step a call of its C++,
 // as the check takes them, which finds whether an emitted step is at fault).
 bool emitting();
@@ -281,6 +290,25 @@ CodeStats codeStats();
 bool unwindKnown(const void* pc);
 // The name of the region whose code is at `code` (its function and where it starts), or "" (ww --profile).
 std::string regionNameAt(const void* code);
+
+// What the processor has that emitted steps may use (emitter plan part 4), asked once: each step
+// that would gain by one asks, and has a form every x86-64 has where it is missing. WW_CPU=baseline
+// gives none of it, each step its plainest form.
+struct Processor {
+    bool sse41 = false;  // roundsd: floor and ceil in one instruction
+    bool operator==(const Processor&) const = default;
+};
+const Processor& processor();
+// How many times processor() has been asked (the check: which families depend on it).
+uint64_t processorAsked();
+// The check's: steps emitted as `p` has it until the guard goes (no regions being made meanwhile).
+struct ProcessorAs {
+    explicit ProcessorAs(const Processor& p);
+    ~ProcessorAs();
+    ProcessorAs(const ProcessorAs&) = delete;
+    ProcessorAs& operator=(const ProcessorAs&) = delete;
+    Processor saved;
+};
 
 // Whether regions are made (ww --interpret, or WW_NATIVE=0, says not).
 bool enabled();

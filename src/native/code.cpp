@@ -457,8 +457,9 @@ std::string regionNameAt(const void* code) {
 // a function as the platform's C++ calls one (no compiler's convention of its own), which keeps
 // the registers the platform's caller expects kept (Windows x64: rbx, rbp, rdi, rsi, r12 to r15,
 // xmm6 to xmm15; System V: rbx, rbp, r12 to r15), lays the frame's slots in r12, clears the
-// region's registers (i0 to i10, xmm0 to xmm7) and calls the region's code, whose return gives
-// where the VM goes on. Its unwind information is its own: each push and the room it takes.
+// region's registers (i0 to i11, the floats' XMM registers) and calls the region's code, whose
+// return gives where the VM goes on. Its unwind information is its own: each push and the room it
+// takes.
 namespace ww::native {
 
 namespace {
@@ -508,8 +509,8 @@ Entry makeEntry() {
     const size_t prolog = here();
     e.mov(r10, codeArg);
     e.mov(r12, slotsArg);
-    for (const Reg r : {r13, r14, r15, rdi, rsi, rdx, rcx, r8, r9, r11, rax}) e.alu32(Encoder::Xor, r, r);
-    for (int k = 0; k < 8; k++) e.pxor(xmm(k), xmm(k));
+    for (const Reg r : {r13, r14, r15, rdi, rsi, rdx, rcx, r8, r9, r11, rax, rbx}) e.alu32(Encoder::Xor, r, r);
+    for (int k = 0; k < kFloatRegisterCount; k++) e.pxor(xmm(k), xmm(k));
     e.callReg(r10);
 #if defined(_WIN32)
     for (int k = 6; k < 16; k++) e.loadupd(xmm(k), at(rsp, (k - 6) * 16));

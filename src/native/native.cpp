@@ -11,6 +11,7 @@
 #include <stdexcept>
 #include <memory>
 #include <optional>
+#include <set>
 #include <thread>
 #include <unordered_map>
 
@@ -35,7 +36,9 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#include <intrin.h>
 #elif WW_NATIVE
+#include <cpuid.h>
 #include <dlfcn.h>
 #include <execinfo.h>
 #include <sys/mman.h>
@@ -127,6 +130,39 @@ bool regionsOn = [] {
 
 bool enabled() { return regionsOn && available(); }
 
+namespace {
+// What this processor has past x86-64's least (SSE2), as cpuid says (as src/crypto/common.cpp
+// asks it); WW_CPU=baseline says to use none of it.
+Processor detectProcessor() {
+    Processor found;
+    const char* asked = std::getenv("WW_CPU");
+    if (asked != nullptr && std::string(asked) == "baseline") return found;
+#if WW_NATIVE && defined(_MSC_VER)
+    int regs[4];
+    __cpuid(regs, 1);
+    found.sse41 = (static_cast<unsigned>(regs[2]) >> 19) & 1;
+#elif WW_NATIVE
+    unsigned a = 0, b = 0, c = 0, d = 0;
+    __cpuid(1, a, b, c, d);
+    found.sse41 = (c >> 19) & 1;
+#endif
+    return found;
+}
+Processor& currentProcessor() {
+    static Processor p = detectProcessor();
+    return p;
+}
+std::atomic<uint64_t> processorAskedCount{0};
+}  // namespace
+
+const Processor& processor() {
+    processorAskedCount.fetch_add(1, std::memory_order_relaxed);
+    return currentProcessor();
+}
+uint64_t processorAsked() { return processorAskedCount.load(std::memory_order_relaxed); }
+ProcessorAs::ProcessorAs(const Processor& p) : saved(currentProcessor()) { currentProcessor() = p; }
+ProcessorAs::~ProcessorAs() { currentProcessor() = saved; }
+
 const double* unitTable() {
     static const double* const made = [] {
         double* t = new double[256];  // never freed: regions read it for as long as the program runs
@@ -182,7 +218,8 @@ struct Chunk {
     size_t target = 0;  // the chunk jumped to
     bool wide = false;  // its jump 32 bits (it does not reach in 8)
     size_t start = 0;
-    size_t pad = 0;     // no-ops before it (a loop's head on 32 bytes)
+    size_t pad = 0;     // no-ops before it (a loop's head on 64 bytes)
+    bool cold = false;  // laid after the rest (x64::Encoder::cold)
 };
 size_t jumpBytes(const Chunk& c, size_t self) {
     if (!c.jumps) return 0;
@@ -201,13 +238,14 @@ void* Assembler::finish(const std::vector<Step>& exitSteps, size_t* bytes) {
             if (l == label) return step;
         throw std::runtime_error("native code: a jump to a label never placed");
     };
-    // Where a loop goes back to starts on 32 bytes, as compilers place a loop: the time a loop
+    // Where a loop goes back to starts on 64 bytes (part 4: on 32, lineEnds took 10% longer as the
+    // code before its loop grew), as compilers place a loop: the time a loop
     // takes then does not change with the length of the code before it (the processor fetches
     // and caches its instructions by aligned blocks). The bytes before are no-ops, run once
     // each time the loop is come to from before.
     std::vector<bool> loopHead(all.size() + 1, false);
     for (size_t i = 0; i < names_.size(); i++)
-        if (names_[i] == "loopback" && all[i].jump >= 0) loopHead[labelled(all[i].jump)] = true;
+        if (names_[i].rfind("loop", 0) == 0 && all[i].jump >= 0) loopHead[labelled(all[i].jump)] = true;  // (loopback, loopgtik...)
     // Each step as chunks, its pieces. A jump's target is a step, or a piece of its own step,
     // settled once every step has its chunks.
     std::vector<Chunk> chunks;
@@ -240,6 +278,7 @@ void* Assembler::finish(const std::vector<Step>& exitSteps, size_t* bytes) {
             c.code = p.code;
             c.constants = p.constants;
             c.refs = p.refs;
+            c.cold = p.cold;
             if (p.jumps) {
                 c.jumps = true;
                 c.cond = p.cond;
@@ -269,6 +308,35 @@ void* Assembler::finish(const std::vector<Step>& exitSteps, size_t* bytes) {
         }
         chunks[p.chunk].target = to;
     }
+    // The cold chunks (x64::Encoder::cold) moved after the rest, in their order, out of the way of
+    // the code that runs: the jumps' targets and each step's first chunk renumbered. A jump to
+    // what then follows it costs nothing (jumpBytes), so a step's code before its cold part, which
+    // ends in a jump to the next step, goes straight on.
+    {
+        std::vector<size_t> order;
+        for (size_t k = 0; k < chunks.size(); k++)
+            if (!chunks[k].cold) order.push_back(k);
+        if (order.size() < chunks.size()) {
+            for (size_t k = 0; k < chunks.size(); k++) {
+                if (!chunks[k].cold) continue;
+                if (!chunks[k].code.empty() && !(chunks[k].jumps && chunks[k].cond == x64::Always))
+                    throw std::runtime_error("native code: cold code that does not end in a jump");
+                order.push_back(k);
+            }
+            for (size_t i = 0; i < all.size(); i++)
+                if (first[i] < chunks.size() && chunks[first[i]].cold) throw std::runtime_error("native code: a step that starts cold");
+            std::vector<size_t> to(chunks.size() + 1);
+            for (size_t n = 0; n < order.size(); n++) to[order[n]] = n;
+            to[chunks.size()] = chunks.size();
+            std::vector<Chunk> laid;
+            laid.reserve(chunks.size());
+            for (const size_t k : order) laid.push_back(std::move(chunks[k]));
+            chunks = std::move(laid);
+            for (Chunk& c : chunks)
+                if (c.jumps) c.target = to[c.target];
+            for (size_t& f : first) f = to[f];
+        }
+    }
     // Laid out: every jump of the encoder's 8 bits at first, made 32 where it does not reach, and
     // laid out again until none grows (a jump only grows, so this ends).
     std::vector<bool> headChunk(chunks.size() + 1, false);
@@ -279,7 +347,7 @@ void* Assembler::finish(const std::vector<Step>& exitSteps, size_t* bytes) {
         at = 0;
         for (size_t k = 0; k < chunks.size(); k++) {
             Chunk& c = chunks[k];
-            c.pad = headChunk[k] && (at & 31) != 0 ? ((at + 31) & ~size_t{31}) - at : 0;
+            c.pad = headChunk[k] && (at & 63) != 0 ? ((at + 63) & ~size_t{63}) - at : 0;
             at += c.pad;
             c.start = at;
             at += c.code.size() + jumpBytes(c, k);
@@ -527,23 +595,25 @@ int64_t mandelbrotInC(int64_t size, int64_t limit) {
 size_t emittedCompared = 0;  // the cases the last check ran
 
 // A region of one step between loads and stores of every register: the whole number registers from
-// slots kIntIn on, the floats (low halves whole, then high halves) from kFloatIn on; the step, made
+// slots kIntIn on, the floats from kFloatIn on; the step, made
 // as asked; then every register stored, from kIntOut and kFloatOut on, and the region gives back 0
 // going on after the step, 1 where it jumped, 2 where it left (its way out), or what it gave.
 constexpr int64_t kStepContextSlot = 96;
-constexpr int64_t kIntIn = 1, kFloatIn = 12, kIntOut = 30, kFloatOut = 41, kStepSlot = 60, kStepSlot2 = 61, kStepSlots = 96;
+constexpr int64_t kIntIn = 1, kFloatIn = 15, kIntOut = 30, kFloatOut = 44, kStepSlot = 60, kStepSlot2 = 61, kStepSlots = 96;
+static_assert(kIntIn + kIntRegisterCount <= kFloatIn && kFloatIn + kFloatRegisterCount <= kIntOut && kIntOut + kIntRegisterCount <= kFloatOut &&
+                  kFloatOut + kFloatRegisterCount <= kStepSlot,
+              "the check's registers each have a slot of their own");
 
 void* stepRegion(Assembler& a, const std::string& name, Assembler::Make make, int64_t ki, int64_t ret, int64_t slot, size_t* bytes, double kf = 0,
                  int64_t slot2 = kStepSlot2) {
     using M = Assembler::Make;
     a.contextSlot = kStepContextSlot;
     const int jumped = a.label(), left = a.label();
-    for (int k = 0; k < 11; k++) a.add("loadi_" + std::to_string(k), M::Emitted).slot = kIntIn + k;
-    for (int k = 0; k < 8; k++) a.add("loadf_" + std::to_string(16 + k), M::Emitted).slot = kFloatIn + k;
-    for (int k = 8; k < 16; k++) a.add("loadf_" + std::to_string(k), M::Emitted).slot = kFloatIn + k;
+    for (int k = 0; k < kIntRegisterCount; k++) a.add("loadi_" + std::to_string(k), M::Emitted).slot = kIntIn + k;
+    for (int k = 0; k < kFloatRegisterCount; k++) a.add("loadf_" + std::to_string(k), M::Emitted).slot = kFloatIn + k;
     auto stores = [&](int64_t gave) {
-        for (int k = 0; k < 11; k++) a.add("storei_" + std::to_string(k), M::Emitted).slot = kIntOut + k;
-        for (int k = 0; k < 16; k++) a.add("storef_" + std::to_string(k), M::Emitted).slot = kFloatOut + k;
+        for (int k = 0; k < kIntRegisterCount; k++) a.add("storei_" + std::to_string(k), M::Emitted).slot = kIntOut + k;
+        for (int k = 0; k < kFloatRegisterCount; k++) a.add("storef_" + std::to_string(k), M::Emitted).slot = kFloatOut + k;
         a.add("ret", M::Emitted).ret = gave;
     };
     Step& s = a.add(name, make);
@@ -763,142 +833,157 @@ std::string checkEmittedSteps(size_t* compared) {
                                         -1.5, 1e-310, 3.0, -3.7, 1e18, 4.0, -0.5, 0.5, 9.199999999999999e18, -9223372036854775808.0, 9223372036854774784.0};
     static const char* const withK[] = {"setik", "addwik", "addik", "addikr", "subik", "subikr", "mulik", "mulikr", "divik", "modik", "andik", "orik",
                                         "xorik", "shlik", "shrik", "ushrik", "waddik", "wsubik", "wmulik", "jnltik", "jnleik", "jngtik", "jngeik", "jneqik",
-                                        "jeqik", "ltik", "leik", "gtik", "geik", "eqik", "homesi", "homeli"};
+                                        "jeqik", "ltik", "leik", "gtik", "geik", "eqik", "homesi", "homeli", "loopltik", "loopleik",
+                                        "loopgtik", "loopgeik", "loopeqik", "loopneik"};
     const std::vector<std::pair<Value, Value>> slotKinds = stepSlotKinds();
     size_t cases = 0;
-    for (const std::string_view familyView : emittedFamilies()) {
-        if (familyView == "ret") continue;  // (no C++: it gives where the VM goes on; every region checks it)
-        const std::string family(familyView);
-        const int nRegs = emittedRegisters(family);
-        if (std::getenv("WW_CHECK_TRACE") != nullptr) std::fprintf(stderr, "emitted %s\n", family.c_str());
-        static const CalledFamily none{};
-        const CalledFamily& kinds = calledFamily(family) != nullptr ? *calledFamily(family) : none;
-        auto range = [&](int r) { return kinds.kind[r] == 'i' ? 11 : kinds.kind[r] == 'f' ? 16 : 24; };
-        // A float constant (fk, setfk): each of these in turn.
-        const bool floatK = family.find("fk") != std::string::npos;
-        bool usesK = false;
-        for (const char* k : withK) usesK = usesK || family == k;
-        const bool divides = family == "divi" || family == "modi";
-        const bool counts = family == "count" || family == "loopbackc" || family == "loopbackn";
-        std::vector<int64_t> ks{0};
-        if (family == "divik" || family == "modik") ks.assign(std::begin(divisors), std::end(divisors));
-        else if (family == "shlik" || family == "shrik" || family == "ushrik") ks.assign(std::begin(shifts), std::end(shifts));
-        else if (family.rfind("home", 0) == 0) ks = {0, 5, 31};
-        else if (usesK) ks.assign(std::begin(constants), std::end(constants));
-        else if (floatK) ks = {0, 1, 2, 3, 4, 5, 6, 7};
-        else if (family == "hidxwk" || family.rfind("hidxnk", 0) == 0) ks = {0, 3, 7, 8, -1, 0x100000000ll};
-        else if (fieldFamily(family) || family.rfind("valp", 0) == 0 || family.rfind("hvalp", 0) == 0 || family.rfind("hidxp", 0) == 0) ks = {0, 1, 2, 3, 4};
-        int combos = 1;
-        for (int r = 0; r < nRegs; r++) combos *= range(r);
-        // Every choice of registers made both ways, the family's regions in one batch (as the
-        // builder's), run once it is closed, and all retired after (their blocks given back).
-        struct Case {
-            std::string name;
-            int combo;
-            int regs[3];
-            int64_t k;
-            void* emitted;
-            void* copied;
-            std::unique_ptr<uint64_t[]> words;  // the counting steps': two each way
-        };
-        std::vector<Case> made;
-        {
-            CodeBatch batch;
-            for (int combo = 0; combo < combos; combo++) {
-                std::string name = family;
-                int regs[3] = {};
-                for (int r = 0, rest = combo; r < nRegs; r++, rest /= range(r)) {
-                    regs[r] = rest % range(r);
-                    name += "_" + std::to_string(regs[r]);
-                }
-                // Each constant with the first choice of registers; a constant to each other choice in turn.
-                const std::vector<int64_t> theseKs = combo == 0 ? ks : std::vector<int64_t>{ks[static_cast<size_t>(combo) % ks.size()]};
-                for (const int64_t k : theseKs) {
-                    // homesi and homeli take their cell from ww_slot (the constant here), the counting
-                    // steps their words' address from ww_ki.
-                    Case c{name, combo, {regs[0], regs[1], regs[2]}, k, nullptr, nullptr, std::make_unique<uint64_t[]>(4)};
-                    const bool homes = family.rfind("home", 0) == 0;
-                    const double kf = floatKs[static_cast<size_t>(k) % std::size(floatKs)];
-                    const int64_t kiE = counts ? static_cast<int64_t>(reinterpret_cast<intptr_t>(&c.words[0])) : k;
-                    const int64_t kiC = counts ? static_cast<int64_t>(reinterpret_cast<intptr_t>(&c.words[2])) : k;
-                    Assembler emitted, copied;
-                    const bool held = family.rfind("hidx", 0) == 0 || family.rfind("hset", 0) == 0 || family.rfind("hgetp", 0) == 0 || family == "hiref";
-                    const int64_t slot = homes ? k : held ? 2 : kStepSlot;
-                    const bool field = fieldFamily(family);
-                    const int64_t kiField = static_cast<int64_t>(reinterpret_cast<intptr_t>(&cacheWords[static_cast<size_t>(k) % 5]));
-                    const int64_t slot2 = family.rfind("valp", 0) == 0 || family.rfind("hvalp", 0) == 0 ? (int64_t{7} << 32 | (k % 4) * 2)
-                                          : family.rfind("hidxp", 0) == 0               ? (int64_t{6} << 32 | (k % 4) * 2)
-                                                                                         : kStepSlot2;
-                    c.emitted = stepRegion(emitted, name, Assembler::Make::Emitted, field ? kiField : kiE, 7, slot, nullptr, kf, slot2);
-                    c.copied = stepRegion(copied, name, Assembler::Make::Called, field ? kiField : kiC, 7, slot, nullptr, kf, slot2);
-                    if (c.emitted == nullptr || c.copied == nullptr) return "no code memory";
-                    made.push_back(std::move(c));
-                }
-            }
-        }
-        struct Retired {
-            std::vector<Case>& made;
-            ~Retired() {
-                for (const Case& c : made) retireCode(c.emitted), retireCode(c.copied);
-            }
-        } retired{made};
-        for (const Case& c : made) {
-            const int combo = c.combo;
-            const int* const regs = c.regs;
-            const std::string& name = c.name;
-            const int64_t k = c.k;
-            uint64_t* const wordsE = &c.words[0];
-            uint64_t* const wordsC = &c.words[2];
-            for (int input = 0; input < static_cast<int>(slotKinds.size()); input++) {
-                std::vector<Value> frame(static_cast<size_t>(kStepContextSlot + kNativeContextSlots));
-                for (int r = 0; r < 11; r++)
-                    frame[static_cast<size_t>(kIntIn + r)] = Value::integer(ints[(static_cast<size_t>(input) * 5 + static_cast<size_t>(r) * 3 + static_cast<size_t>(combo)) % nInts]);
-                // Two registers the same where the input says, so that comparisons see equal ones.
-                if (input == 3 && nRegs >= 2) frame[static_cast<size_t>(kIntIn + regs[1])] = frame[static_cast<size_t>(kIntIn + regs[0])];
-                if (divides) {
-                    Value& d = frame[static_cast<size_t>(kIntIn + regs[1])];
-                    if (d.as.i == 0 || d.as.i == -1) d = Value::integer(7);
-                }
-                for (int f = 0; f < 16; f++)
-                    frame[static_cast<size_t>(kFloatIn + f)] =
-                        Value::number(input >= 4 ? floatEdges[(static_cast<size_t>(input - 4) * 16 + static_cast<size_t>(f) + static_cast<size_t>(combo)) % std::size(floatEdges)]
-                                                 : static_cast<double>(input * 16 + f) * 0.5 - 3.0);
-                // Two float registers the same, likewise.
-                auto floatSlot = [](int n) { return static_cast<size_t>(kFloatIn + (n >= 16 ? n - 16 : n)); };
-                if (input == 3 && nRegs >= 2 && kinds.kind[0] != 'i' && kinds.kind[1] != 'i') frame[floatSlot(regs[1])] = frame[floatSlot(regs[0])];
-                const auto& [s1, s2] = slotKinds[static_cast<size_t>(input) % slotKinds.size()];
-                frame[kStepSlot] = s1;
-                frame[kStepSlot2] = s2;
-                // A box's fields set: what the steps before made, an object of zeros.
-                if (family == "boxi" || family == "boxb" || family == "boxf") {
-                    frame[kStepSlot].kind = ValueKind::Obj;
-                    frame[kStepSlot].as.obj = reinterpret_cast<Obj*>(zeroBox);
-                }
-                for (const bool flag : {false, true}) {
-                    if (flag && input != 0) continue;
-                    wordsE[0] = wordsC[0] = 999;
-                    wordsE[1] = wordsC[1] = static_cast<uint64_t>(input & 1);
-                    heldShape = input + combo;
-                    StepOutcome e = runStep(c.emitted, frame, wordsE, flag);
-                    StepOutcome s = runStep(c.copied, frame, wordsC, flag);
-                    // The high half of a float register written whole: as it falls, not compared.
-                    for (int r = 0; r < nRegs; r++)
-                        if (kinds.kind[r] == 'w' && regs[r] >= 16)
-                            e.slots[static_cast<size_t>(kFloatOut + 8 + regs[r] - 16)] = s.slots[static_cast<size_t>(kFloatOut + 8 + regs[r] - 16)] = {};
-                    cases++;
-                    if (!sameOutcome(e, s)) {
-                        std::string why = name + " (K " + std::to_string(k) + ", input " + std::to_string(input) + (flag ? ", the flag set" : "") +
-                                          "): emitted gave " + std::to_string(e.gave) + ", its C++ " + std::to_string(s.gave);
-                        for (size_t n = 0; n < e.slots.size(); n++)
-                            if (e.slots[n] != s.slots[n]) {
-                                why += "; slot " + std::to_string(n) + " " + std::to_string(e.slots[n].first) + ":" + std::to_string(static_cast<int64_t>(e.slots[n].second)) +
-                                       " against " + std::to_string(s.slots[n].first) + ":" + std::to_string(static_cast<int64_t>(s.slots[n].second));
-                                break;
-                            }
-                        return why;
+    // Each family as this processor has it, then again as WW_CPU=baseline has it where its emitted
+    // code asked what the processor has (part 4): every form checked on this machine.
+    std::set<std::string> asking;
+    const Processor found = processor();
+    for (int pass = 0; pass < 2; pass++) {
+        if (pass == 1 && (asking.empty() || found == Processor{})) break;
+        const ProcessorAs as(pass == 0 ? found : Processor{});
+        for (const std::string_view familyView : emittedFamilies()) {
+            if (familyView == "ret") continue;  // (no C++: it gives where the VM goes on; every region checks it)
+            const std::string family(familyView);
+            if (pass == 1 && !asking.count(family)) continue;
+            const uint64_t askedBefore = processorAsked();
+            const int nRegs = emittedRegisters(family);
+            if (std::getenv("WW_CHECK_TRACE") != nullptr) std::fprintf(stderr, "emitted %s\n", family.c_str());
+            static const CalledFamily none{};
+            const CalledFamily& kinds = calledFamily(family) != nullptr ? *calledFamily(family) : none;
+            auto range = [&](int r) { return kinds.kind[r] == 'i' ? kIntRegisterCount : kFloatRegisterCount; };
+            // A float constant (fk, setfk): each of these in turn.
+            const bool floatK = family.find("fk") != std::string::npos;
+            bool usesK = false;
+            for (const char* k : withK) usesK = usesK || family == k;
+            const bool divides = family == "divi" || family == "modi";
+            const bool counts = family == "count" || family == "loopbackc" || family == "loopbackn";
+            std::vector<int64_t> ks{0};
+            if (family == "divik" || family == "modik") ks.assign(std::begin(divisors), std::end(divisors));
+            else if (family == "shlik" || family == "shrik" || family == "ushrik") ks.assign(std::begin(shifts), std::end(shifts));
+            else if (family.rfind("home", 0) == 0) ks = {0, 5, 31};
+            else if (usesK) ks.assign(std::begin(constants), std::end(constants));
+            else if (floatK) ks = {0, 1, 2, 3, 4, 5, 6, 7};
+            else if (family == "hidxwk" || family.rfind("hidxnk", 0) == 0) ks = {0, 3, 7, 8, -1, 0x100000000ll};
+            else if (fieldFamily(family) || family.rfind("valp", 0) == 0 || family.rfind("hvalp", 0) == 0 || family.rfind("hidxp", 0) == 0) ks = {0, 1, 2, 3, 4};
+            int combos = 1;
+            for (int r = 0; r < nRegs; r++) combos *= range(r);
+            // Every choice of registers made both ways, the family's regions in one batch (as the
+            // builder's), run once it is closed, and all retired after (their blocks given back).
+            struct Case {
+                std::string name;
+                int combo;
+                int regs[3];
+                int64_t k;
+                void* emitted;
+                void* copied;
+                std::unique_ptr<uint64_t[]> words;  // the counting steps': two each way
+            };
+            std::vector<Case> made;
+            {
+                CodeBatch batch;
+                for (int combo = 0; combo < combos; combo++) {
+                    std::string name = family;
+                    int regs[3] = {};
+                    for (int r = 0, rest = combo; r < nRegs; r++, rest /= range(r)) {
+                        regs[r] = rest % range(r);
+                        name += "_" + std::to_string(regs[r]);
+                    }
+                    // Each constant with the first choice of registers; a constant to each other choice in turn.
+                    const std::vector<int64_t> theseKs = combo == 0 ? ks : std::vector<int64_t>{ks[static_cast<size_t>(combo) % ks.size()]};
+                    for (const int64_t k : theseKs) {
+                        // homesi and homeli take their cell from ww_slot (the constant here), the counting
+                        // steps their words' address from ww_ki.
+                        Case c{name, combo, {regs[0], regs[1], regs[2]}, k, nullptr, nullptr, std::make_unique<uint64_t[]>(4)};
+                        const bool homes = family.rfind("home", 0) == 0;
+                        const double kf = floatKs[static_cast<size_t>(k) % std::size(floatKs)];
+                        const int64_t kiE = counts ? static_cast<int64_t>(reinterpret_cast<intptr_t>(&c.words[0])) : k;
+                        const int64_t kiC = counts ? static_cast<int64_t>(reinterpret_cast<intptr_t>(&c.words[2])) : k;
+                        Assembler emitted, copied;
+                        const bool held = family.rfind("hidx", 0) == 0 || family.rfind("hset", 0) == 0 || family.rfind("hgetp", 0) == 0 || family == "hiref";
+                        const int64_t slot = homes ? k : held ? 2 : kStepSlot;
+                        const bool field = fieldFamily(family);
+                        const int64_t kiField = static_cast<int64_t>(reinterpret_cast<intptr_t>(&cacheWords[static_cast<size_t>(k) % 5]));
+                        const int64_t slot2 = family.rfind("valp", 0) == 0 || family.rfind("hvalp", 0) == 0 ? (int64_t{7} << 32 | (k % 4) * 2)
+                                              : family.rfind("hidxp", 0) == 0               ? (int64_t{6} << 32 | (k % 4) * 2)
+                                                                                             : kStepSlot2;
+                        c.emitted = stepRegion(emitted, name, Assembler::Make::Emitted, field ? kiField : kiE, 7, slot, nullptr, kf, slot2);
+                        c.copied = stepRegion(copied, name, Assembler::Make::Called, field ? kiField : kiC, 7, slot, nullptr, kf, slot2);
+                        if (c.emitted == nullptr || c.copied == nullptr) return "no code memory";
+                        made.push_back(std::move(c));
                     }
                 }
             }
+            struct Retired {
+                std::vector<Case>& made;
+                ~Retired() {
+                    for (const Case& c : made) retireCode(c.emitted), retireCode(c.copied);
+                }
+            } retired{made};
+            for (const Case& c : made) {
+                const int combo = c.combo;
+                const int* const regs = c.regs;
+                const std::string& name = c.name;
+                const int64_t k = c.k;
+                uint64_t* const wordsE = &c.words[0];
+                uint64_t* const wordsC = &c.words[2];
+                for (int input = 0; input < static_cast<int>(slotKinds.size()); input++) {
+                    std::vector<Value> frame(static_cast<size_t>(kStepContextSlot + kNativeContextSlots));
+                    for (int r = 0; r < kIntRegisterCount; r++)
+                        frame[static_cast<size_t>(kIntIn + r)] = Value::integer(ints[(static_cast<size_t>(input) * 5 + static_cast<size_t>(r) * 3 + static_cast<size_t>(combo)) % nInts]);
+                    // Two registers the same where the input says, so that comparisons see equal ones.
+                    if (input == 3 && nRegs >= 2) frame[static_cast<size_t>(kIntIn + regs[1])] = frame[static_cast<size_t>(kIntIn + regs[0])];
+                    if (divides) {
+                        Value& d = frame[static_cast<size_t>(kIntIn + regs[1])];
+                        if (d.as.i == 0 || d.as.i == -1) d = Value::integer(7);
+                    }
+                    for (int f = 0; f < kFloatRegisterCount; f++)
+                        frame[static_cast<size_t>(kFloatIn + f)] =
+                            Value::number(input >= 4 ? floatEdges[(static_cast<size_t>(input - 4) * 16 + static_cast<size_t>(f) + static_cast<size_t>(combo)) % std::size(floatEdges)]
+                                                     : static_cast<double>(input * 16 + f) * 0.5 - 3.0);
+                    // Two float registers the same, likewise.
+                    auto floatSlot = [](int n) { return static_cast<size_t>(kFloatIn + n); };
+                    if (input == 3 && nRegs >= 2 && kinds.kind[0] != 'i' && kinds.kind[1] != 'i') frame[floatSlot(regs[1])] = frame[floatSlot(regs[0])];
+                    const auto& [s1, s2] = slotKinds[static_cast<size_t>(input) % slotKinds.size()];
+                    frame[kStepSlot] = s1;
+                    frame[kStepSlot2] = s2;
+                    // A box's fields set: what the steps before made, an object of zeros.
+                    if (family == "boxi" || family == "boxb" || family == "boxf") {
+                        frame[kStepSlot].kind = ValueKind::Obj;
+                        frame[kStepSlot].as.obj = reinterpret_cast<Obj*>(zeroBox);
+                    }
+                    for (const bool flag : {false, true}) {
+                        if (flag && input != 0) continue;
+                        wordsE[0] = wordsC[0] = 999;
+                        wordsE[1] = wordsC[1] = static_cast<uint64_t>(input & 1);
+                        heldShape = input + combo;
+                        StepOutcome e = runStep(c.emitted, frame, wordsE, flag);
+                        StepOutcome s = runStep(c.copied, frame, wordsC, flag);
+                        // A step that writes its answer before it leaves, into a register none of its
+                        // operands has: that register as it falls where both left (the region gives
+                        // it to nothing the way out reads). In an operand's register it is compared.
+                        bool apart = writesBeforeLeaving(family) && nRegs > 0 && kinds.kind[0] == 'i';
+                        for (int r = 1; r < nRegs; r++) apart = apart && !(kinds.kind[r] == 'i' && regs[r] == regs[0]);
+                        if (e.gave == 2 && s.gave == 2 && apart)
+                            e.slots[static_cast<size_t>(kIntOut + regs[0])] = s.slots[static_cast<size_t>(kIntOut + regs[0])] = {};
+                        cases++;
+                        if (!sameOutcome(e, s)) {
+                            std::string why = name + " (K " + std::to_string(k) + ", input " + std::to_string(input) + (flag ? ", the flag set" : "") + (pass == 1 ? ", WW_CPU=baseline" : "") +
+                                              "): emitted gave " + std::to_string(e.gave) + ", its C++ " + std::to_string(s.gave);
+                            for (size_t n = 0; n < e.slots.size(); n++)
+                                if (e.slots[n] != s.slots[n]) {
+                                    why += "; slot " + std::to_string(n) + " " + std::to_string(e.slots[n].first) + ":" + std::to_string(static_cast<int64_t>(e.slots[n].second)) +
+                                           " against " + std::to_string(s.slots[n].first) + ":" + std::to_string(static_cast<int64_t>(s.slots[n].second));
+                                    break;
+                                }
+                            return why;
+                        }
+                    }
+                }
+            }
+            if (pass == 0 && processorAsked() != askedBefore) asking.insert(family);
         }
     }
     if (compared != nullptr) *compared = cases;
@@ -1132,7 +1217,7 @@ std::string check() {
         static const char* const ops[] = {"lt", "le", "gt", "ge", "eq"};
         static const double values[] = {1.25, 2.5, 3.75};
         std::vector<Value> out(32 + kNativeContextSlots);
-        for (int r = 0; r < 16; r++) {
+        for (int r = 0; r < kFloatRegisterCount; r++) {
             Assembler a;
             a.contextSlot = kCheckContextSlot;
             int s = 0;

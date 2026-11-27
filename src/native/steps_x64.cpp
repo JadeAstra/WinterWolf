@@ -1,11 +1,10 @@
 // The steps native code writes itself on x86-64 (emitter plan parts 2 and 3): each a function
 // writing a step's instructions, or its commonest case and a call of the step's C++ (steps.cpp)
-// for the rest; a step not here is a call of its C++ alone. The conventions the stencils had
-// (until part 4): the frame in r12; i0 to i10 in r13, r14, r15, rdi, rsi, rdx, rcx, r8, r9, r11,
-// rax; a comparison's answer in i9; floats f0 to f7 the low halves of xmm0 to xmm7, f8 to f15
-// their high halves, f16 to f23 the low halves written whole; r10, rbx and xmm8 to xmm15 free for a
-// step's own work. A step leaves every register it does not write as it found it, and the flags
-// are nobody's between steps.
+// for the rest; a step not here is a call of its C++ alone. The conventions (emitter plan part 4):
+// the frame in r12; i0 to i11 in r13, r14, r15, rdi, rsi, rdx, rcx, r8, r9, r11, rax, rbx; a
+// comparison's answer in i9; floats f0 to f11 in xmm0 to xmm11, each whole; r10, rbp and xmm12 to
+// xmm15 free for a step's own work. A step leaves every register it does not write as it found it,
+// and the flags are nobody's between steps.
 //
 // Each step does what its C++ does, to the bit: the check (ww --native-check) runs every one beside
 // its C++, for every choice of registers, and compares all the registers, slots and objects after.
@@ -29,9 +28,9 @@ using namespace x64;
 namespace Lay = layout;
 
 constexpr Reg kBase = r12;
-constexpr Reg kInts[11] = {r13, r14, r15, rdi, rsi, rdx, rcx, r8, r9, r11, rax};
+constexpr Reg kInts[kIntRegisterCount] = {r13, r14, r15, rdi, rsi, rdx, rcx, r8, r9, r11, rax, rbx};
 constexpr Reg kFlag = r11;  // i9
-constexpr Reg kScratch = r10, kScratch2 = rbx;
+constexpr Reg kScratch = r10, kScratch2 = rbp;
 
 Reg I(const Step& st, int k) { return kInts[st.regs[k]]; }
 
@@ -169,41 +168,97 @@ STEP(movi) {
 STEP(addwi) { (void)p; e.alu(Enc::Add, I(st, 0), I(st, 1)); return true; }
 STEP(addwik) { (void)p; aluK(e, Enc::Add, I(st, 0), st.ki); return true; }
 
-// Checked: worked out in r10, left for the VM on an overflow before the register changes.
+// a op= v (add or sub) in a's own register, checked: on an overflow, undone out of the way (cold),
+// so that the VM finds a as it was, and left for it. Exact: the wrapped answer less (more) v is a.
+void inPlaceChecked(Encoder& e, Enc::Alu op, Reg a, Reg v) {
+    const int undo = e.label();
+    e.alu(op, a, v);
+    e.jump(O, local(undo));
+    e.jump(next());
+    e.cold();
+    e.bind(undo);
+    e.alu(op == Enc::Add ? Enc::Sub : Enc::Add, a, v);
+    e.jump(exit());
+}
+void inPlaceCheckedK(Encoder& e, Enc::Alu op, Reg a, int32_t k) {
+    const int undo = e.label();
+    e.aluImm(op, a, k);
+    e.jump(O, local(undo));
+    e.jump(next());
+    e.cold();
+    e.bind(undo);
+    e.aluImm(op == Enc::Add ? Enc::Sub : Enc::Add, a, k);
+    e.jump(exit());
+}
+
+// The checked steps (part 4). Where the answer's register is none of the operands', the answer is
+// written there and then the overflow leaves for the VM (writesBeforeLeaving: the region gives
+// that register to nothing the way out reads). Where it is an operand's, that is the value the way
+// out writes back for the VM to do the step again: an add or a sub undone out of the way, else
+// the answer worked out in r10 and moved there only once it has not overflowed.
 template <Enc::Alu op>
 bool checked3(Encoder& e, const Step& st) {
-    e.mov(kScratch, I(st, 1));
-    e.alu(op, kScratch, I(st, 2));
+    const Reg a = I(st, 0), b = I(st, 1), c = I(st, 2);
+    if (a != b && a != c) {
+        e.mov(a, b);
+        e.alu(op, a, c);
+        e.jump(O, exit());
+        return true;
+    }
+    if (a == b && a != c) {
+        inPlaceChecked(e, op, a, c);
+        return false;
+    }
+    if (op == Enc::Add && a == c && a != b) {  // a = b + a
+        inPlaceChecked(e, op, a, b);
+        return false;
+    }
+    e.mov(kScratch, b);
+    e.alu(op, kScratch, c);
     e.jump(O, exit());
-    e.mov(I(st, 0), kScratch);
+    e.mov(a, kScratch);
     return true;
 }
 STEP(addi) { (void)p; return checked3<Enc::Add>(e, st); }
 STEP(subi) { (void)p; return checked3<Enc::Sub>(e, st); }
 STEP(muli) {
     (void)p;
-    e.mov(kScratch, I(st, 1));
-    e.imul(kScratch, I(st, 2));
+    const Reg a = I(st, 0), b = I(st, 1), c = I(st, 2);
+    if (a != b && a != c) {
+        e.mov(a, b);
+        e.imul(a, c);
+        e.jump(O, exit());
+        return true;
+    }
+    e.mov(kScratch, b);
+    e.imul(kScratch, c);
     e.jump(O, exit());
-    e.mov(I(st, 0), kScratch);
+    e.mov(a, kScratch);
     return true;
 }
 template <Enc::Alu op>
 bool checkedK(Encoder& e, const Step& st, bool reversed) {
+    const Reg a = I(st, 0), b = I(st, 1);
+    if (!(reversed && op == Enc::Sub) && fits32(st.ki)) {
+        if (a == b) {
+            inPlaceCheckedK(e, op, a, static_cast<int32_t>(st.ki));
+            return false;
+        }
+        e.mov(a, b);
+        e.aluImm(op, a, static_cast<int32_t>(st.ki));
+        e.jump(O, exit());
+        return true;
+    }
     if (reversed && op == Enc::Sub) {
         e.movImm(kScratch, st.ki);
-        e.alu(Enc::Sub, kScratch, I(st, 1));
+        e.alu(Enc::Sub, kScratch, b);
     } else {
-        e.mov(kScratch, I(st, 1));
-        if (fits32(st.ki)) {
-            e.aluImm(op, kScratch, static_cast<int32_t>(st.ki));
-        } else {
-            e.movImm(kScratch2, st.ki);
-            e.alu(op, kScratch, kScratch2);
-        }
+        e.mov(kScratch, b);
+        e.movImm(kScratch2, st.ki);
+        e.alu(op, kScratch, kScratch2);
     }
     e.jump(O, exit());
-    e.mov(I(st, 0), kScratch);
+    e.mov(a, kScratch);
     return true;
 }
 STEP(addik) { (void)p; return checkedK<Enc::Add>(e, st, false); }
@@ -212,24 +267,27 @@ STEP(subik) { (void)p; return checkedK<Enc::Sub>(e, st, false); }
 STEP(subikr) { (void)p; return checkedK<Enc::Sub>(e, st, true); }
 STEP(mulik) {
     (void)p;
+    const Reg a = I(st, 0), b = I(st, 1);
+    if (a != b && fits32(st.ki)) {
+        e.imulImm(a, b, static_cast<int32_t>(st.ki));
+        e.jump(O, exit());
+        return true;
+    }
     if (fits32(st.ki)) {
-        e.imulImm(kScratch, I(st, 1), static_cast<int32_t>(st.ki));
+        e.imulImm(kScratch, b, static_cast<int32_t>(st.ki));
     } else {
         e.movImm(kScratch, st.ki);
-        e.imul(kScratch, I(st, 1));
+        e.imul(kScratch, b);
     }
     e.jump(O, exit());
-    e.mov(I(st, 0), kScratch);
+    e.mov(a, kScratch);
     return true;
 }
 STEP(mulikr) { return mulik(e, st, p); }
 STEP(inci) {
     (void)p;
-    e.mov(kScratch, I(st, 0));
-    e.aluImm(Enc::Add, kScratch, 1);
-    e.jump(O, exit());
-    e.mov(I(st, 0), kScratch);
-    return true;
+    inPlaceCheckedK(e, Enc::Add, I(st, 0), 1);
+    return false;
 }
 
 STEP(divi) { (void)p; divide(e, I(st, 0), I(st, 1), false, 0, false); return true; }
@@ -379,6 +437,34 @@ STEP(jngtik) { (void)p; return jumpIK<LE>(e, st); }
 STEP(jngeik) { (void)p; return jumpIK<L>(e, st); }
 STEP(jneqik) { (void)p; return jumpIK<NE>(e, st); }
 STEP(jeqik) { (void)p; return jumpIK<E>(e, st); }
+// A loop's end with its test (part 4): out where the VM's flag is set, then back into the loop
+// where the comparison holds, on past it where not (the test the loop's head made, at its end).
+template <Cond c>
+bool loopII(Encoder& e, const Step& st, const EmitPlace& p) {
+    attention(e, p);
+    e.alu(Enc::Cmp, I(st, 0), I(st, 1));
+    e.jump(c, region(st.jump));
+    return true;
+}
+template <Cond c>
+bool loopIK(Encoder& e, const Step& st, const EmitPlace& p) {
+    attention(e, p);
+    cmpK(e, I(st, 0), st.ki);
+    e.jump(c, region(st.jump));
+    return true;
+}
+STEP(loopltii) { return loopII<L>(e, st, p); }
+STEP(loopleii) { return loopII<LE>(e, st, p); }
+STEP(loopgtii) { return loopII<G>(e, st, p); }
+STEP(loopgeii) { return loopII<GE>(e, st, p); }
+STEP(loopeqii) { return loopII<E>(e, st, p); }
+STEP(loopneii) { return loopII<NE>(e, st, p); }
+STEP(loopltik) { return loopIK<L>(e, st, p); }
+STEP(loopleik) { return loopIK<LE>(e, st, p); }
+STEP(loopgtik) { return loopIK<G>(e, st, p); }
+STEP(loopgeik) { return loopIK<GE>(e, st, p); }
+STEP(loopeqik) { return loopIK<E>(e, st, p); }
+STEP(loopneik) { return loopIK<NE>(e, st, p); }
 
 template <Cond c>
 bool compareII(Encoder& e, const Step& st) {
@@ -495,6 +581,20 @@ bool kindIs(Encoder& e, const Step& st, uint8_t kind) {
 STEP(chkf) { (void)p; return kindIs(e, st, Lay::kKindFloat); }
 STEP(chkint) { (void)p; return kindIs(e, st, Lay::kKindInt); }
 STEP(chkbyk) { (void)p; return kindIs(e, st, Lay::kKindByte); }
+// The object a whole number was read from checked to be no bytes (the number an int, not a byte):
+// out where the slot holds bytes, on where it holds anything else (part 4: a call before, the
+// registers laid out and read back about it, in the LZW loop each time round).
+STEP(chklist) {
+    (void)p;
+    const int done = e.label();
+    e.cmpByteImm(slotAt(st.slot), Lay::kKindObj);
+    e.jump(NE, local(done));
+    e.load(kScratch, slotAt(st.slot, 8));
+    e.cmpByteImm(at(kScratch, Lay::kObjType), Lay::kTypeBytes);
+    e.jump(E, exit());
+    e.bind(done);
+    return true;
+}
 STEP(homesi) {
     e.store(contextAt(p, offsetof(RegionContext, homes) + static_cast<size_t>(st.slot) * 8), I(st, 0));
     return true;
@@ -556,125 +656,66 @@ STEP(ret) {
     return false;
 }
 
-// ---- Floats (part 3) ----
+// ---- Floats (part 3; whole registers since part 4) ----
 
-// Float register n: f0 to f7 the low halves of xmm0 to xmm7, f8 to f15 their high halves, f16 to
-// f23 the low halves again, written whole (the high half left as the instruction leaves it).
-enum class Half : uint8_t { Low, High, Whole };
-struct FloatReg {
-    Xmm x;
-    Half half;
-};
-FloatReg floatReg(int n) {
-    if (n < 8) return {xmm(n), Half::Low};
-    if (n < 16) return {xmm(n - 8), Half::High};
-    return {xmm(n - 16), Half::Whole};
-}
+// Float register n: the whole XMM register n (f0 to f11 in xmm0 to xmm11; xmm12 to xmm15 a step's
+// own). A step that writes one writes it whole, so nothing waits on what it held before.
+Xmm fx(int n) { return xmm(n); }
 int Fn(const Step& st, int k) { return st.regs[k]; }
-// Float register n's value in the low half of an XMM register: its own where it is a low half,
-// else `scratch` given the high half.
-Xmm readF(Encoder& e, int n, Xmm scratch) {
-    const FloatReg r = floatReg(n);
-    if (r.half != Half::High) return r.x;
-    e.movhlps(scratch, r.x);
-    return scratch;
-}
-// The low half of `v` written to float register n: into its half, the other kept; or whole.
+Xmm F(const Step& st, int k) { return fx(st.regs[k]); }
+// `v` copied to float register n, where it is not there already.
 void writeF(Encoder& e, int n, Xmm v) {
-    const FloatReg r = floatReg(n);
-    if (r.half == Half::High) e.movlhps(r.x, v);
-    else if (v.n == r.x.n) return;
-    else if (r.half == Half::Low) e.movsd(r.x, v);
-    else e.movapd(r.x, v);
+    if (v.n != n) e.movapd(fx(n), v);
 }
-// Float register n from memory (8 bytes), and to memory.
-void loadF(Encoder& e, int n, const Mem& m) {
-    const FloatReg r = floatReg(n);
-    if (r.half == Half::Low) e.movlpdLoad(r.x, m);
-    else if (r.half == Half::High) e.movhpdLoad(r.x, m);
-    else e.loadsd(r.x, m);
-}
-void storeF(Encoder& e, const Mem& m, int n) {
-    const FloatReg r = floatReg(n);
-    if (r.half == Half::High) e.movhpdStore(m, r.x);
-    else e.storesd(m, r.x);
-}
+// Float register n from memory (8 bytes: movsd, the rest of the register cleared), and to memory.
+void loadF(Encoder& e, int n, const Mem& m) { e.loadsd(fx(n), m); }
+void storeF(Encoder& e, const Mem& m, int n) { e.storesd(m, fx(n)); }
 // A float's slot written whole: its kind and its bits, in one store.
 void storeFloatSlot(Encoder& e, const Mem& m, int n) {
     uint8_t k[16] = {};
     k[0] = Lay::kKindFloat;
-    const Xmm v = readF(e, n, xmm(15));
     e.loadapdK(xmm(14), k);
-    e.unpcklpd(xmm(14), v);
+    e.unpcklpd(xmm(14), fx(n));
     e.storeupd(m, xmm(14));
 }
 
-// Where float register n's value is, read as an operand: its own XMM register's low half (a low
-// half, or one written whole), or none (a high half, which must be moved out first).
-int lowIn(int n) { return floatReg(n).half == Half::High ? -1 : floatReg(n).x.n; }
 bool commutes(Enc::Sse op) { return op == Enc::AddF || op == Enc::MulF; }
 
-// a = b op c. Into a's own register where that does not lose what is wanted: a low half keeps its
-// high one (op and movsd write the low half only), a register written whole may lose it; else
-// worked out in xmm15 and moved there.
+// a = b op c: in a's own register, b moved there first where it is not, or (c being there) worked
+// out in xmm15 and moved.
 bool floatOp(Encoder& e, Enc::Sse op, int a, int b, int c) {
-    const Xmm vc = readF(e, c, xmm(14));
-    const FloatReg ra = floatReg(a);
-    if (ra.half != Half::High) {
-        const int x = ra.x.n;
-        if (lowIn(b) == x) {  // b is in a's register already
-            e.sd(op, ra.x, vc);
-            return true;
-        }
-        if (vc.n == x && commutes(op)) {  // c is: b op c = c op b
-            const Xmm vb = readF(e, b, xmm(15));
-            e.sd(op, ra.x, vb);
-            return true;
-        }
-        if (vc.n != x) {  // a's register free to take b first
-            const Xmm vb = readF(e, b, xmm(15));
-            if (ra.half == Half::Whole) e.movapd(ra.x, vb);
-            else e.movsd(ra.x, vb);
-            e.sd(op, ra.x, vc);
-            return true;
-        }
+    const Xmm ra = fx(a), vb = fx(b), vc = fx(c);
+    if (b == a) {
+        e.sd(op, ra, vc);
+    } else if (c == a && commutes(op)) {  // b op c = c op b
+        e.sd(op, ra, vb);
+    } else if (c != a) {
+        e.movapd(ra, vb);
+        e.sd(op, ra, vc);
+    } else {
+        e.movapd(xmm(15), vb);
+        e.sd(op, xmm(15), vc);
+        e.movapd(ra, xmm(15));
     }
-    const Xmm vb = readF(e, b, xmm(15));
-    if (vb.n != 15) e.movapd(xmm(15), vb);
-    e.sd(op, xmm(15), vc);
-    writeF(e, a, xmm(15));
     return true;
 }
 template <Enc::Sse op>
 bool floatBin(Encoder& e, const Step& st) { return floatOp(e, op, Fn(st, 0), Fn(st, 1), Fn(st, 2)); }
-// a = b op K: in a's register where it is not a high half.
+// a = b op K.
 template <Enc::Sse op>
 bool floatBinK(Encoder& e, const Step& st) {
-    const int a = Fn(st, 0);
-    const FloatReg ra = floatReg(a);
-    const Xmm vb = readF(e, Fn(st, 1), xmm(15));
-    if (ra.half != Half::High) {
-        if (vb.n != ra.x.n) {
-            if (ra.half == Half::Whole) e.movapd(ra.x, vb);
-            else e.movsd(ra.x, vb);
-        }
-        e.sdK(op, ra.x, st.kf);
-        return true;
-    }
-    if (vb.n != 15) e.movapd(xmm(15), vb);
-    e.sdK(op, xmm(15), st.kf);
-    writeF(e, a, xmm(15));
+    writeF(e, Fn(st, 0), F(st, 1));
+    e.sdK(op, F(st, 0), st.kf);
     return true;
 }
-// a = K op b: into a's register where it is written whole and b is not there.
+// a = K op b: in a's register where b is not there, else in xmm15 and moved.
 template <Enc::Sse op>
 bool floatBinKr(Encoder& e, const Step& st) {
     const int a = Fn(st, 0);
-    const FloatReg ra = floatReg(a);
-    const Xmm vb = readF(e, Fn(st, 1), xmm(14));
-    if (ra.half == Half::Whole && vb.n != ra.x.n) {
-        e.loadsdK(ra.x, st.kf);
-        e.sd(op, ra.x, vb);
+    const Xmm vb = F(st, 1);
+    if (Fn(st, 1) != a) {
+        e.loadsdK(fx(a), st.kf);
+        e.sd(op, fx(a), vb);
         return true;
     }
     e.loadsdK(xmm(15), st.kf);
@@ -697,66 +738,32 @@ STEP(divfkr) { (void)p; return floatBinKr<Enc::DivF>(e, st); }
 
 STEP(movf) {
     (void)p;
-    const Xmm vb = readF(e, Fn(st, 1), xmm(15));
-    writeF(e, Fn(st, 0), vb);
+    writeF(e, Fn(st, 0), F(st, 1));
     return true;
 }
 constexpr uint8_t kSignBit[16] = {0, 0, 0, 0, 0, 0, 0, 0x80, 0, 0, 0, 0, 0, 0, 0, 0x80};
 constexpr uint8_t kAllButSign[16] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x7F, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x7F};
-// a = b with its sign bit changed (cleared): in a's register where it is written whole (both
-// halves changed, the high one as it falls), else in xmm15 and moved.
+// a = b with its sign bit changed (cleared), in a's register.
 bool signOp(Encoder& e, const Step& st, bool abs) {
-    const FloatReg ra = floatReg(Fn(st, 0));
-    if (ra.half == Half::Whole) {
-        const Xmm vb = readF(e, Fn(st, 1), xmm(15));
-        if (vb.n != ra.x.n) e.movapd(ra.x, vb);
-        if (abs) e.andpdK(ra.x, kAllButSign);
-        else e.xorpdK(ra.x, kSignBit);
-        return true;
-    }
-    return false;
-}
-STEP(negf) {
-    (void)p;
-    if (signOp(e, st, false)) return true;
-    const Xmm vb = readF(e, Fn(st, 1), xmm(15));
-    if (vb.n != 15) e.movapd(xmm(15), vb);
-    e.xorpdK(xmm(15), kSignBit);
-    writeF(e, Fn(st, 0), xmm(15));
+    writeF(e, Fn(st, 0), F(st, 1));
+    if (abs) e.andpdK(F(st, 0), kAllButSign);
+    else e.xorpdK(F(st, 0), kSignBit);
     return true;
 }
-STEP(absf) {
-    (void)p;
-    if (signOp(e, st, true)) return true;
-    const Xmm vb = readF(e, Fn(st, 1), xmm(15));
-    if (vb.n != 15) e.movapd(xmm(15), vb);
-    e.andpdK(xmm(15), kAllButSign);
-    writeF(e, Fn(st, 0), xmm(15));
-    return true;
-}
+STEP(negf) { (void)p; return signOp(e, st, false); }
+STEP(absf) { (void)p; return signOp(e, st, true); }
 STEP(sqrtf) {
     (void)p;
-    const FloatReg ra = floatReg(Fn(st, 0));
-    if (ra.half == Half::Whole) {  // (into a's register, the high half as it falls)
-        const Xmm vb = readF(e, Fn(st, 1), xmm(15));
-        if (vb.n != ra.x.n) e.movapd(ra.x, vb);
-        e.sd(Enc::Sqrt, ra.x, ra.x);
-        return true;
-    }
-    const Xmm vb = readF(e, Fn(st, 1), xmm(14));
-    e.xorpd(xmm(15), xmm(15));
-    e.sd(Enc::Sqrt, xmm(15), vb);
-    writeF(e, Fn(st, 0), xmm(15));
+    writeF(e, Fn(st, 0), F(st, 1));
+    e.sd(Enc::Sqrt, F(st, 0), F(st, 0));
     return true;
 }
 // fa = fb where fb is less (more) than fa, else fa: minsd's (maxsd's) answer with fb first, which
 // gives its second where they are equal or either is NaN.
 template <Enc::Sse op>
 bool floatPick(Encoder& e, const Step& st) {
-    const Xmm va = readF(e, Fn(st, 0), xmm(14));
-    const Xmm vb = readF(e, Fn(st, 1), xmm(15));
-    if (vb.n != 15) e.movapd(xmm(15), vb);
-    e.sd(op, xmm(15), va);
+    e.movapd(xmm(15), F(st, 1));
+    e.sd(op, xmm(15), F(st, 0));
     writeF(e, Fn(st, 0), xmm(15));
     return true;
 }
@@ -764,33 +771,23 @@ STEP(minf) { (void)p; return floatPick<Enc::MinF>(e, st); }
 STEP(maxf) { (void)p; return floatPick<Enc::MaxF>(e, st); }
 STEP(setfk) {
     (void)p;
-    if (floatReg(Fn(st, 0)).half == Half::Whole) {
-        e.loadsdK(floatReg(Fn(st, 0)).x, st.kf);
-        return true;
-    }
-    e.loadsdK(xmm(15), st.kf);
-    writeF(e, Fn(st, 0), xmm(15));
+    e.loadsdK(F(st, 0), st.kf);
     return true;
 }
-// fa = ib (cvtsi2sd into a register cleared first: it keeps the high half, and would wait on it).
+// fa = ib (cvtsi2sd into a register cleared first: it keeps the rest of the register, and would
+// wait on it).
 STEP(cvtif) {
     (void)p;
-    if (floatReg(Fn(st, 0)).half == Half::Whole) {
-        const Xmm x = floatReg(Fn(st, 0)).x;
-        e.xorpd(x, x);
-        e.cvtsi2sd(x, I(st, 1));
-        return true;
-    }
-    e.xorpd(xmm(15), xmm(15));
-    e.cvtsi2sd(xmm(15), I(st, 1));
-    writeF(e, Fn(st, 0), xmm(15));
+    const Xmm x = F(st, 0);
+    e.xorpd(x, x);
+    e.cvtsi2sd(x, I(st, 1));
     return true;
 }
 // ia = fb made an int as the VM's toInt, floor, ceil and round: fb inside the range a float may
 // have (FITS_INT: more than -9.2e18 and less than 9.2e18, not NaN), else the VM's.
 Xmm fitsInt(Encoder& e, int b) {
     // (One comparison: |fb| less than 9.2e18, which NaN is not.)
-    const Xmm vb = readF(e, b, xmm(15));
+    const Xmm vb = fx(b);
     e.loadapdK(xmm(14), kAllButSign);
     e.andpd(xmm(14), vb);
     e.loadsdK(xmm(13), 9.2e18);
@@ -803,17 +800,21 @@ Xmm fitsInt(Encoder& e, int b) {
 // converts the rest as this does (floatToInt), so the step takes all below 2^63, not FITS_INT.
 STEP(cvtfi) {
     (void)p;
-    const Xmm vb = readF(e, Fn(st, 1), xmm(15));
-    e.cvttsd2si(kScratch, vb);
-    e.aluImm(Enc::Cmp, kScratch, 1);
+    e.cvttsd2si(I(st, 0), F(st, 1));  // (into its register before leaving: writesBeforeLeaving)
+    e.aluImm(Enc::Cmp, I(st, 0), 1);
     e.jump(O, exit());
-    e.mov(I(st, 0), kScratch);
     return true;
 }
-// The whole part t, then t less 1 where t is more than fb (floor), more 1 where less (ceil).
+// With SSE4.1, fb rounded down (up) by roundsd, then converted, which is exact; else the whole
+// part t, then t less 1 where t is more than fb (floor), more 1 where less (ceil).
 bool floatToInt(Encoder& e, const Step& st, bool floor) {
     const Xmm vb = fitsInt(e, Fn(st, 1));
     const Reg a = I(st, 0);
+    if (processor().sse41) {
+        e.roundsd(xmm(14), vb, floor ? 0x9 : 0xA);  // (down or up, the inexact exception kept quiet)
+        e.cvttsd2si(a, xmm(14));
+        return true;
+    }
     e.cvttsd2si(a, vb);
     e.xorpd(xmm(14), xmm(14));
     e.cvtsi2sd(xmm(14), a);
@@ -886,13 +887,13 @@ void floatFlag(Encoder& e, FCmp c, const std::function<Cond()>& compare) {
 }
 template <FCmp c>
 bool flagFF(Encoder& e, const Step& st) {
-    const Xmm va = readF(e, Fn(st, 0), xmm(15)), vb = readF(e, Fn(st, 1), xmm(14));
+    const Xmm va = F(st, 0), vb = F(st, 1);
     floatFlag(e, c, [&] { return compareFloats(e, c, va, vb); });
     return true;
 }
 template <FCmp c>
 bool flagFK(Encoder& e, const Step& st) {
-    const Xmm va = readF(e, Fn(st, 0), xmm(15));
+    const Xmm va = F(st, 0);
     floatFlag(e, c, [&] { return compareFloatK(e, c, va, st.kf); });
     return true;
 }
@@ -924,13 +925,13 @@ void jumpOnFloats(Encoder& e, FCmp c, Cond cond, bool holds, int label) {
 }
 template <FCmp c>
 bool jumpNotFF(Encoder& e, const Step& st) {
-    const Xmm va = readF(e, Fn(st, 0), xmm(15)), vb = readF(e, Fn(st, 1), xmm(14));
+    const Xmm va = F(st, 0), vb = F(st, 1);
     jumpOnFloats(e, c, compareFloats(e, c, va, vb), false, st.jump);
     return true;
 }
 template <FCmp c, bool holds>
 bool jumpFK(Encoder& e, const Step& st) {
-    const Xmm va = readF(e, Fn(st, 0), xmm(15));
+    const Xmm va = F(st, 0);
     jumpOnFloats(e, c, compareFloatK(e, c, va, st.kf), holds, st.jump);
     return true;
 }
@@ -1049,15 +1050,11 @@ Mem itemAt(Encoder& e, Reg from, const Index& ix, int width) {
     return at(from, kScratch2, static_cast<uint8_t>(width));
 }
 
+// The context's words read where they are (part 4: no lea of their place first, an instruction
+// more on each read for shorter displacements).
 bool heldFloat(Encoder& e, const Step& st, const EmitPlace& p, const Index& ix, bool set) {
-    if (!ix.isK || (ix.k >= 0 && ix.k <= INT32_MAX)) {
-        e.lea(kScratch, heldWord(p, st, 0));
-        indexUnder(e, at(kScratch, set ? 16 : 8), ix);
-        e.load(kScratch, at(kScratch));
-    } else {
-        indexUnder(e, heldWord(p, st, set ? 2 : 1), ix);
-        e.load(kScratch, heldWord(p, st, 0));
-    }
+    indexUnder(e, heldWord(p, st, set ? 2 : 1), ix);
+    e.load(kScratch, heldWord(p, st, 0));
     const Mem m = itemAt(e, kScratch, ix, 8);
     if (set) storeF(e, m, Fn(st, 0));
     else loadF(e, Fn(st, 0), m);
@@ -1069,18 +1066,9 @@ STEP(hsetf) { return heldFloat(e, st, p, byReg(I(st, 1)), true); }
 // ia = the item: a byte where word 3 is 3 (bytes), an int otherwise.
 bool heldWhole(Encoder& e, const Step& st, const EmitPlace& p, const Index& ix) {
     const int bytes = e.label(), done = e.label();
-    if (!ix.isK || (ix.k >= 0 && ix.k <= INT32_MAX)) {
-        // The words through r10 (short displacements), the kind compared before the items' address
-        // is loaded over it.
-        e.lea(kScratch, heldWord(p, st, 0));
-        indexUnder(e, at(kScratch, 8), ix);
-        e.aluMemImm(Enc::Cmp, at(kScratch, 24), 3);
-        e.load(kScratch, at(kScratch));
-    } else {
-        indexUnder(e, heldWord(p, st, 1), ix);
-        e.load(kScratch, heldWord(p, st, 0));
-        e.aluMemImm(Enc::Cmp, heldWord(p, st, 3), 3);
-    }
+    indexUnder(e, heldWord(p, st, 1), ix);
+    e.load(kScratch, heldWord(p, st, 0));
+    e.aluMemImm(Enc::Cmp, heldWord(p, st, 3), 3);
     e.jump(E, local(bytes));
     e.load(I(st, 0), itemAt(e, kScratch, ix, 8));
     e.jump(local(done));
@@ -1913,16 +1901,43 @@ STEP(hvalpf) { return lookedField<Width::F8>(e, st, p); }
 
 // ---- A step done in C++ (part 3: steps.cpp) ----
 
-// Every register laid in the context, the step's function called with the frame and its constants
-// (kept after the region's code), every register read back, then on where the function says: 1
-// to the step's jump, 2 out, else the next step. The arguments as the platform passes them (Windows
-// x64: rcx and rdx; System V: rdi and rsi), the call through code.cpp's thunk (callThunk), which
-// makes the room the call wants: the region never moves the stack. r12, the frame, both platforms
-// keep; everything else is read back.
+// Whether the platform's calls keep int register r, and float register n (its XMM register), as
+// they were (Windows x64: rbx, rbp, rdi, rsi, r12 to r15, xmm6 to xmm15; System V: rbx, rbp, r12 to
+// r15, no XMM register).
+bool keptByCalls(Reg r) {
+#if defined(_WIN32)
+    return r == rbx || r == rbp || r == rdi || r == rsi || r >= r12;
+#else
+    return r == rbx || r == rbp || r >= r12;
+#endif
+}
+bool keptByCallsF(int n) {
+#if defined(_WIN32)
+    return n >= 6;
+#else
+    (void)n;
+    return false;
+#endif
+}
+
+// The registers laid in the context that the step's function reads or may change: those its name
+// gives (its operands and answers: each of the three taken as an int's and a float's, which costs a
+// store and a load where it is not) and those the platform's calls do not keep, i9 among them (part
+// 4: every register before, 24 stores and 24 loads about a call, which cost the LZW loop 5%); the
+// step's function called with the frame and its constants (kept after the region's code); those
+// registers read back; then on where the function says: 1 to the step's jump, 2 out, else the next
+// step. The arguments as the platform passes them (Windows x64: rcx and rdx; System V: rdi and
+// rsi), the call through code.cpp's thunk (callThunk), which makes the room the call wants: the
+// region never moves the stack. r12, the frame, both platforms keep.
 void callStep(Encoder& e, const Step& st, const EmitPlace& p) {
     const size_t regs = offsetof(RegionContext, regs);
-    for (int k = 0; k < 11; k++) e.store(contextAt(p, regs + offsetof(StepRegisters, i) + 8 * static_cast<size_t>(k)), kInts[k]);
-    for (int k = 0; k < 8; k++) e.storeupd(contextAt(p, regs + offsetof(StepRegisters, f) + 16 * static_cast<size_t>(k)), xmm(k));
+    auto named = [&](int k) { return st.regs[0] == k || st.regs[1] == k || st.regs[2] == k; };
+    auto layI = [&](int k) { return named(k) || !keptByCalls(kInts[k]); };
+    auto layF = [&](int k) { return named(k) || !keptByCallsF(k); };
+    for (int k = 0; k < kIntRegisterCount; k++)
+        if (layI(k)) e.store(contextAt(p, regs + offsetof(StepRegisters, i) + 8 * static_cast<size_t>(k)), kInts[k]);
+    for (int k = 0; k < kFloatRegisterCount; k++)
+        if (layF(k)) e.storesd(contextAt(p, regs + offsetof(StepRegisters, f) + 8 * static_cast<size_t>(k)), fx(k));
     StepArgs a{};
     a.ki = st.ki;
     a.kf = st.kf;
@@ -1942,8 +1957,10 @@ void callStep(Encoder& e, const Step& st, const EmitPlace& p) {
     e.movRef(kScratch, Ref{RefKind::Function, static_cast<uint64_t>(reinterpret_cast<uintptr_t>(callThunk()))});
     e.callReg(kScratch);
     e.mov(kScratch, rax);
-    for (int k = 0; k < 11; k++) e.load(kInts[k], contextAt(p, regs + offsetof(StepRegisters, i) + 8 * static_cast<size_t>(k)));
-    for (int k = 0; k < 8; k++) e.loadupd(xmm(k), contextAt(p, regs + offsetof(StepRegisters, f) + 16 * static_cast<size_t>(k)));
+    for (int k = 0; k < kIntRegisterCount; k++)
+        if (layI(k)) e.load(kInts[k], contextAt(p, regs + offsetof(StepRegisters, i) + 8 * static_cast<size_t>(k)));
+    for (int k = 0; k < kFloatRegisterCount; k++)
+        if (layF(k)) e.loadsd(fx(k), contextAt(p, regs + offsetof(StepRegisters, f) + 8 * static_cast<size_t>(k)));
     if (st.jump >= 0) {
         e.aluImm(Enc::Cmp, kScratch, 1);
         e.jump(E, region(st.jump));
@@ -1970,7 +1987,7 @@ constexpr Family kFamilies[] = {
     {"absf", absf}, {"absi", absi}, {"addf", addf}, {"addfk", addfk}, {"addfkr", addfkr}, {"addi", addi},
     {"addik", addik}, {"addikr", addikr}, {"addwi", addwi}, {"addwik", addwik}, {"andi", andi}, {"andik", andik},
     {"boxb", boxb}, {"boxf", boxf}, {"boxi", boxi}, {"ceili", ceili}, {"chkbyk", chkbyk}, {"chkbyte", chkbyte},
-    {"chkdivi", chkdivi}, {"chkf", chkf}, {"chki", chki}, {"chkint", chkint}, {"chkshift", chkshift},
+    {"chkdivi", chkdivi}, {"chkf", chkf}, {"chki", chki}, {"chkint", chkint}, {"chklist", chklist}, {"chkshift", chkshift},
     {"clsflag", clsflag}, {"copyslot", copyslot}, {"count", count}, {"ctxk", ctxk}, {"ctxlf", ctxlf}, {"ctxli", ctxli},
     {"ctxsf", ctxsf}, {"ctxsi", ctxsi}, {"cvtfi", cvtfi}, {"cvtif", cvtif}, {"deci", deci}, {"divf", divf},
     {"divfk", divfk}, {"divfkr", divfkr}, {"divi", divi}, {"divik", divik}, {"eqff", eqff}, {"eqfk", eqfk},
@@ -1994,7 +2011,11 @@ constexpr Family kFamilies[] = {
     {"jnleik", jnleik}, {"jnltff", jnltff}, {"jnltfk", jnltfk}, {"jnltii", jnltii}, {"jnltik", jnltik},
     {"jtrue", jtrue}, {"jump", jump}, {"keepl", keepl}, {"leff", leff}, {"lefk", lefk}, {"leii", leii}, {"leik", leik},
     {"loadf", loadf}, {"loadflag", loadflag}, {"loadi", loadi}, {"lookf", lookf}, {"lookw", lookw},
-    {"loopback", loopback}, {"loopbackc", loopbackc}, {"loopbackn", loopbackn}, {"ltff", ltff}, {"ltfk", ltfk},
+    {"loopback", loopback}, {"loopbackc", loopbackc}, {"loopbackn", loopbackn}, {"loopeqii", loopeqii}, {"loopeqik", loopeqik},
+    {"loopgeii", loopgeii}, {"loopgeik", loopgeik}, {"loopgtii", loopgtii}, {"loopgtik", loopgtik},
+    {"loopleii", loopleii},
+    {"loopleik", loopleik}, {"loopltii", loopltii}, {"loopltik", loopltik}, {"loopneii", loopneii}, {"loopneik", loopneik},
+    {"ltff", ltff}, {"ltfk", ltfk},
     {"ltii", ltii}, {"ltik", ltik}, {"maxf", maxf}, {"maxi", maxi}, {"minf", minf}, {"mini", mini}, {"modi", modi},
     {"modik", modik}, {"movf", movf}, {"movi", movi}, {"mulf", mulf}, {"mulfk", mulfk}, {"mulfkr", mulfkr},
     {"muli", muli}, {"mulik", mulik}, {"mulikr", mulikr}, {"negf", negf}, {"negi", negi}, {"noflag", noflag},
@@ -2027,7 +2048,7 @@ bool calledStep(std::string_view family, std::string_view registers, Step& st) {
         k++;
         int v = 0, digits = 0;
         while (k < registers.size() && registers[k] >= '0' && registers[k] <= '9' && digits < 3) v = v * 10 + (registers[k++] - '0'), digits++;
-        const int most = f->kind[n] == 'i' ? 10 : f->kind[n] == 'f' ? 15 : 23;
+        const int most = (f->kind[n] == 'i' ? kIntRegisterCount : kFloatRegisterCount) - 1;
         if (digits == 0 || v > most) return false;
         regs[n] = static_cast<uint8_t>(v);
         levels[f->level[n]] = static_cast<uint8_t>(v);
@@ -2077,7 +2098,7 @@ bool emittedStep(std::string_view name, Step& st, bool calledOnly) {
         k++;
         int v = 0, digits = 0;
         while (k < name.size() && name[k] >= '0' && name[k] <= '9' && digits < 3) v = v * 10 + (name[k++] - '0'), digits++;
-        const int most = kinds->kind[n] == 'i' ? 10 : kinds->kind[n] == 'f' ? 15 : 23;
+        const int most = (kinds->kind[n] == 'i' ? kIntRegisterCount : kFloatRegisterCount) - 1;
         if (digits == 0 || v > most) return false;
         regs[n] = static_cast<uint8_t>(v);
         st.levels[kinds->level[n]] = static_cast<uint8_t>(v);
@@ -2094,6 +2115,12 @@ std::vector<std::string_view> emittedFamilies() {
     std::vector<std::string_view> out;
     for (const Family& f : kFamilies) out.emplace_back(f.name);
     return out;
+}
+bool writesBeforeLeaving(std::string_view family) {
+    static constexpr std::string_view kWriters[] = {"addi", "subi", "muli", "addik", "addikr", "subik", "subikr", "mulik", "mulikr", "cvtfi"};
+    for (const std::string_view w : kWriters)
+        if (w == family) return true;
+    return false;
 }
 int emittedRegisters(std::string_view family) {
     const CalledFamily* f = calledFamily(family);
