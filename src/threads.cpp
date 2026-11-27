@@ -550,20 +550,6 @@ ThreadState* VM::findThread(int64_t id) const {
 
 namespace {
 
-// How long is left of a time limit; negative for no limit.
-struct Deadline {
-    bool limited;
-    Clock::time_point at;
-    explicit Deadline(int64_t timeoutMs)
-        : limited(timeoutMs >= 0), at(Clock::now() + std::chrono::milliseconds(timeoutMs < 0 ? 0 : timeoutMs)) {}
-    bool passed() const { return limited && Clock::now() >= at; }
-    int64_t left() const {
-        if (!limited) return -1;
-        const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(at - Clock::now()).count();
-        return ms < 1 ? 1 : ms;
-    }
-};
-
 void removeFrom(std::vector<ThreadState*>& list, ThreadState* thread) {
     list.erase(std::remove(list.begin(), list.end(), thread), list.end());
 }
@@ -572,7 +558,9 @@ void removeFrom(std::vector<ThreadState*>& list, ThreadState* thread) {
 
 bool VM::joinThread(int64_t id, int64_t timeoutMs) {
     ThreadState* me = thread_;
-    const Deadline deadline(timeoutMs);
+    // By the clock of the code that waits: in a sandbox, its own (the sandbox plan, part 4).
+    std::shared_ptr<Host> host = currentHostShared();
+    const HostDeadline deadline(*host, timeoutMs);
     for (;;) {
         ThreadState* target = findThread(id);
         if (target == nullptr) return true;
@@ -678,11 +666,9 @@ int VM::monitorWait(Value lock, int64_t timeoutMs) {
     monitor.waiting.push_back(me);
 
     int status = 0;
-    const Deadline deadline(timeoutMs);
-    // In a sandbox, whose clock moves only when the program waits: where the wait would end by it.
-    Host& here = currentHost();
-    SandboxHost* box = here.isSandbox() ? static_cast<SandboxHost*>(&here) : nullptr;
-    const int64_t boxDeadline = box != nullptr && timeoutMs >= 0 ? box->now() + timeoutMs * 1000000 : -1;
+    // By the clock of the code that waits: in a sandbox, its own (the sandbox plan, part 4).
+    std::shared_ptr<Host> host = currentHostShared();
+    const HostDeadline deadline(*host, timeoutMs);
     for (;;) {
         if (me->notified) break;
         if (me->interrupted.exchange(false)) {
@@ -700,10 +686,6 @@ int VM::monitorWait(Value lock, int64_t timeoutMs) {
         park(deadline.left());
     }
     removeFrom(monitor.waiting, me);
-    // A wait that ran out has let its time pass in a sandbox as well, as a sleep does: otherwise a
-    // thread waiting for a time on the sandbox's clock (a pool's timed jobs) would wait for ever,
-    // the clock never reaching it while nothing sleeps.
-    if (status == 1 && boxDeadline >= 0) box->advanceTo(boxDeadline);
 
     // Take the lock back before going on, as it was held. (A thread that was notified is
     // already listed as entering: see monitorNotify.)
@@ -803,26 +785,16 @@ void VM::cancelTimer(int64_t id) {
     wakeLoop();
 }
 
-// The next of the sandboxes' timers (M6.6.2), if one is due by its sandbox's clock, or if nothing
-// else is ready: no task, no timer of the system's due. The clock then jumps to it, as no real
-// time need pass for a sandbox's wait. Work in progress is not waited for: a task set aside on
-// the timer is some, and what a sandbox reads and writes takes no time to speak of. Whether one
-// ran.
+// The next of the sandboxes' timers (M6.6.2) that is due by its sandbox's clock, which ticks as
+// the real one does and jumps with Sandbox.advance (the sandbox plan, part 4). Whether one ran.
 bool VM::runSandboxTimer() {
     size_t next = timers_.size();
-    for (size_t i = 0; i < timers_.size(); i++)
-        if (timers_[i].sandbox != nullptr && (next == timers_.size() || timers_[i].sandboxDue < timers_[next].sandboxDue)) next = i;
-    if (next == timers_.size()) return false;
-    SandboxHost& box = static_cast<SandboxHost&>(*timers_[next].sandbox);
-    if (box.now() < timers_[next].sandboxDue) {
-        {
-            std::lock_guard<std::mutex> hold(loopMutex_);
-            if (!nativeTasks_.empty()) return false;
-        }
-        for (const Timer& timer : timers_)
-            if (timer.sandbox == nullptr && timer.due <= Clock::now()) return false;
-        box.advanceTo(timers_[next].sandboxDue);
+    for (size_t i = 0; i < timers_.size(); i++) {
+        if (timers_[i].sandbox == nullptr) continue;
+        const int64_t left = timers_[i].sandboxDue - static_cast<SandboxHost&>(*timers_[i].sandbox).now();
+        if (left <= 0 && (next == timers_.size() || timers_[i].sandboxDue < timers_[next].sandboxDue)) next = i;
     }
+    if (next == timers_.size()) return false;
     TempRoot task(*this, timers_[next].task);
     std::shared_ptr<Host> host = timers_[next].host;
     if (timers_[next].periodMs > 0) timers_[next].sandboxDue += timers_[next].periodMs * 1000000;
@@ -890,16 +862,28 @@ void VM::runEventLoop(bool wait, int64_t budgetMs, Value until) {
         }
 
         if (!wait) return;
+        // A sandbox's timer not yet due: looked at again when it would be by its clock, and at
+        // least every HostDeadline::kLookMs, so that a Sandbox.advance is seen.
+        bool sandboxTimer = false;
+        Clock::time_point wake = haveTimer ? due : Clock::time_point::max();
+        for (const Timer& timer : timers_) {
+            if (timer.sandbox == nullptr) continue;
+            sandboxTimer = true;
+            const int64_t left = std::max<int64_t>(timer.sandboxDue - static_cast<SandboxHost&>(*timer.sandbox).now(), 0);
+            const Clock::time_point at = Clock::now() + std::chrono::nanoseconds(std::min<int64_t>(left, HostDeadline::kLookMs * 1000000));
+            if (at < wake) wake = at;
+        }
         bool working = false;  // a thread that is not a daemon keeps the program going
         for (const ThreadState* thread : threads_) working = working || (thread != &mainThread_ && !thread->daemon);
-        if (!haveTimer && pendingJobs_ == 0 && !working) return;
+        if (!haveTimer && !sandboxTimer && pendingJobs_ == 0 && !working) return;
+        const bool waitsForTime = haveTimer || sandboxTimer;
 
         ThreadState* me = thread_;
         if (loopWait != nullptr) {
             // With windows, the wait is for the window system: an event ends it, and so does
             // onLoopWake, which whoever gives the loop work calls.
             int64_t millis = -1;
-            if (haveTimer) millis = std::max<int64_t>(0, std::chrono::duration_cast<std::chrono::milliseconds>(due - Clock::now()).count() + 1);
+            if (waitsForTime) millis = std::max<int64_t>(0, std::chrono::duration_cast<std::chrono::milliseconds>(wake - Clock::now()).count() + 1);
             bool waiting = true;
             {
                 std::lock_guard<std::mutex> hold(loopMutex_);
@@ -917,7 +901,7 @@ void VM::runEventLoop(bool wait, int64_t budgetMs, Value until) {
         {
             std::unique_lock<std::mutex> hold(loopMutex_);
             auto woken = [&] { return loopWake_; };
-            if (haveTimer) loopCv_.wait_until(hold, due, woken);
+            if (waitsForTime) loopCv_.wait_until(hold, wake, woken);
             else loopCv_.wait(hold, woken);
             loopWake_ = false;
         }
@@ -1200,17 +1184,10 @@ void registerThreads(VM& vm) {
     // False if the thread was interrupted before the time was up.
     define(vm, thread, "sleep", 1, 1, [](VM& vm, int argc, Value* args) -> Value {
         ThreadState* me = vm.currentThread();
-        // In a sandbox, its clock moves on and no real time passes; the other threads have a turn
-        // (M6.6.2).
-        if (Host& host = vm.currentHost(); host.isSandbox()) {
-            if (me->interrupted.exchange(false)) return Value::boolean(false);
-            static_cast<SandboxHost&>(host).advance(std::max<int64_t>(timeLimit(vm, argc, args, 0), 0) * 1000000);
-            vm.releaseLock();
-            std::this_thread::yield();
-            vm.acquireLock(me);
-            return Value::boolean(true);
-        }
-        const Deadline deadline(timeLimit(vm, argc, args, 0));
+        // By the clock of the code that sleeps: in a sandbox, its own, which ticks as the real one
+        // does and which Sandbox.advance moves on (the sandbox plan, part 4).
+        std::shared_ptr<Host> host = vm.currentHostShared();
+        const HostDeadline deadline(*host, std::max<int64_t>(timeLimit(vm, argc, args, 0), 0));
         for (;;) {
             if (me->interrupted.exchange(false)) return Value::boolean(false);
             if (deadline.passed()) return Value::boolean(true);

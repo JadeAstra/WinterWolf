@@ -417,16 +417,20 @@ void registerGlobals(VM& vm) {
 
 
 
-    // In a sandbox, its own clock, which moves only when the program waits (M6.6.2).
+    // In a sandbox, its own clock, from 0 when it was made (M6.6.2; part 4: it ticks as the real
+    // one does, and Sandbox.advance moves it on).
     vm.defineNative("clock", 0, 0, [](VM& vm, int, Value*) -> Value {
         if (Host& host = vm.currentHost(); host.isSandbox()) return Value::number(static_cast<double>(static_cast<SandboxHost&>(host).now()) / 1e9);
         auto now = std::chrono::steady_clock::now().time_since_epoch();
         return Value::number(std::chrono::duration<double>(now).count());
     });
     // What the system's clock says, in nanoseconds since the start of 1970 (Instant.now, G54); in
-    // a sandbox, its own, from 2000-01-01.
+    // a sandbox, its own, from the time it was made with (2000-01-01 unless given).
     vm.defineNative("__epochNanoseconds", 0, 0, [](VM& vm, int, Value*) -> Value {
-        if (Host& host = vm.currentHost(); host.isSandbox()) return Value::integer(SandboxHost::kWallStart + static_cast<SandboxHost&>(host).now());
+        if (Host& host = vm.currentHost(); host.isSandbox()) {
+            SandboxHost& box = static_cast<SandboxHost&>(host);
+            return Value::integer(box.wallStart + box.now());
+        }
         const auto now = std::chrono::system_clock::now().time_since_epoch();
         return Value::integer(std::chrono::duration_cast<std::chrono::nanoseconds>(now).count());
     });
@@ -492,7 +496,9 @@ void registerGlobals(VM& vm) {
     vm.defineNative("__stackHere", 0, 0, [](VM& vm, int, Value*) -> Value { return vm.stackHere(); });
     // The calls under way in Snippy files, for Snippy's tracebacks (VM::snippyFrames).
     vm.defineNative("__snippyFrames", 0, 0, [](VM& vm, int, Value*) -> Value { return vm.snippyFrames(); });
+    // In a sandbox, the name it was given ("program" unless given; the sandbox plan, part 4).
     vm.defineNative("__programName", 0, 0, [](VM& vm, int, Value*) -> Value {
+        if (Host& host = vm.currentHost(); host.isSandbox()) return vm.str(static_cast<SandboxHost&>(host).programName);
         return vm.str(vm.mainFileName());
     });
 
@@ -511,9 +517,11 @@ void registerGlobals(VM& vm) {
         return Value::integer(static_cast<int64_t>(keptItemBytes()));
     });
 
+    // In a sandbox, those it was given (none unless given; the sandbox plan, part 4).
     vm.defineNative("__arguments", 0, 0, [](VM& vm, int, Value*) -> Value {
         std::vector<Value> items;
-        for (const std::string& arg : vm.scriptArgs) items.push_back(vm.str(arg));
+        Host& host = vm.currentHost();
+        for (const std::string& arg : host.isSandbox() ? static_cast<SandboxHost&>(host).arguments : vm.scriptArgs) items.push_back(vm.str(arg));
         return Value::object(newList(vm, std::move(items)));
     });
 

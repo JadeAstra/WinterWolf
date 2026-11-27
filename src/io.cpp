@@ -183,14 +183,13 @@ private:
 
 // A connection in a sandbox (step 5): what each end writes, kept for the other until read.
 // Either may reset it; an end may wait for ever, so that a read of the other's with a time limit
-// is up at once, by the sandbox's clock.
+// runs out, by the sandbox's clock (the sandbox plan, part 4).
 struct SocketLink {
     std::mutex mutex;
     std::condition_variable changed;
     std::string forEnd[2];         // what is waiting to be read by end 0 and by end 1
     bool doneWriting[2] = {false, false};
     bool gone[2] = {false, false};  // closed entirely
-    bool hanging[2] = {false, false};
     bool reset = false;
     std::shared_ptr<Host> host;
 };
@@ -203,9 +202,15 @@ public:
         SocketLink& l = *link_;
         const int other = 1 - side_;
         std::unique_lock<std::mutex> hold(l.mutex);
-        l.changed.wait(hold, [&] {
-            return !l.forEnd[side_].empty() || l.doneWriting[other] || l.gone[other] || l.reset || l.gone[side_] || (l.hanging[other] && timeout_ > 0);
-        });
+        auto ready = [&] { return !l.forEnd[side_].empty() || l.doneWriting[other] || l.gone[other] || l.reset || l.gone[side_]; };
+        if (timeout_ > 0) {
+            // The time limit, by the sandbox's clock, which ticks as the real one does and which
+            // Sandbox.advance moves on (the sandbox plan, part 4).
+            const HostDeadline deadline(l.host != nullptr ? *l.host : realHost(), timeout_);
+            while (!ready() && !deadline.passed()) l.changed.wait_for(hold, std::chrono::milliseconds(deadline.left()));
+        } else {
+            l.changed.wait(hold, ready);
+        }
         if (l.gone[side_]) {
             error = "the socket is closed";
             return -1;
@@ -223,8 +228,7 @@ public:
             return -1;
         }
         if (l.doneWriting[other] || l.gone[other]) return 0;
-        // The other side waits for ever: the time limit is up, the clock moved on by it.
-        if (l.host != nullptr && l.host->isSandbox()) static_cast<SandboxHost&>(*l.host).advance(timeout_ * 1000000);
+        // Nothing came in the time.
         timedOut = true;
         error = "the read timed out";
         return -1;
@@ -264,8 +268,6 @@ public:
     // This end waits for ever: until the connection is closed or reset.
     void hang() {
         std::unique_lock<std::mutex> hold(link_->mutex);
-        link_->hanging[side_] = true;
-        link_->changed.notify_all();
         link_->changed.wait(hold, [&] { return link_->reset || link_->gone[0] || link_->gone[1]; });
     }
 
@@ -319,27 +321,24 @@ struct SimulatedProcess {
     std::condition_variable changed;
     bool ended = false;
     int code = 0;
-    bool hanging = false;  // it waits for ever (SandboxProcess.waitForever): a time limit on it is up at once
     int64_t pid = 0;
-    std::shared_ptr<Host> host;                          // whose clock such a time limit moves on
+    std::shared_ptr<Host> host;                          // whose clock a time limit on it is by
     std::vector<std::shared_ptr<Channel>> programEnds;  // its own ends of the pipes, closed when it is killed
 };
 
-// Waits for it to end, `limit` ms at most (-1 for none): whether it did. A limit on one that waits
-// for ever moves its sandbox's clock on by the limit, and is up at once.
+// Waits for it to end, `limit` ms at most (-1 for none), by its sandbox's clock (the sandbox plan,
+// part 4): whether it did.
 bool waitSimulated(SimulatedProcess& p, int64_t limit, int& code) {
     std::unique_lock<std::mutex> hold(p.mutex);
+    const HostDeadline deadline(p.host != nullptr ? *p.host : realHost(), limit);
     for (;;) {
         if (p.ended) {
             code = p.code;
             return true;
         }
-        if (limit == 0) return false;
-        if (p.hanging && limit > 0) {
-            if (p.host != nullptr && p.host->isSandbox()) static_cast<SandboxHost&>(*p.host).advance(limit * 1000000);
-            return false;
-        }
-        p.changed.wait(hold);
+        if (limit == 0 || deadline.passed()) return false;
+        if (deadline.limited()) p.changed.wait_for(hold, std::chrono::milliseconds(deadline.left()));
+        else p.changed.wait(hold);
     }
 }
 
@@ -2984,25 +2983,25 @@ void registerIo(VM& vm) {
         const auto process = streamOf(vm, args[0]);
         auto sim = process->simulated;
         if (sim == nullptr) return Value::null();
-        {
-            std::lock_guard<std::mutex> hold(sim->mutex);
-            sim->hanging = true;
-            sim->changed.notify_all();
-        }
         return vm.blocking([sim] {
             std::unique_lock<std::mutex> hold(sim->mutex);
             sim->changed.wait(hold, [&] { return sim->ended; });
         }, [](VM&) -> Value { return Value::null(); });
     });
 
-    def("currentPid", 0, 0, [](VM&, int, Value*) -> Value { return Value::integer(currentProcessId()); });
+    // 1 in a sandbox, as Program.processId (the sandbox plan, part 4).
+    def("currentPid", 0, 0, [](VM& vm, int, Value*) -> Value { return Value::integer(vm.currentHost().isSandbox() ? 1 : currentProcessId()); });
 
     // What started this program: the path of its executable and, when ww is running a
-    // script, the script. Starting that list again starts this program again.
+    // script, the script. Starting that list again starts this program again. In a sandbox,
+    // ["ww", its program's name] (the sandbox plan, part 4).
     def("selfCommand", 0, 0, [](VM& vm, int, Value*) -> Value {
         ObjList* list = newList(vm);
         TempRoot keepList(vm, Value::object(list));
-        for (const std::string& part : selfCommand) list->values().push_back(vm.str(part));
+        Host& host = vm.currentHost();
+        const std::vector<std::string> told =
+            host.isSandbox() ? std::vector<std::string>{"ww", static_cast<SandboxHost&>(host).programName} : selfCommand;
+        for (const std::string& part : told) list->values().push_back(vm.str(part));
         return Value::object(list);
     });
 
@@ -3205,18 +3204,22 @@ void registerIo(VM& vm) {
         if (max < 0 || max > 65535) throw vm.runtimeError(Thrown::IllegalArgumentException, "a datagram holds from 0 to 65535 bytes, not " + std::to_string(max));
         auto out = std::make_shared<Outcome>();
         if (s->datagrams != nullptr) {
-            // A sandbox's (sandbox plan, part 1): the next one sent to it; none waiting and a time
-            // limit set, the limit is up at once and the sandbox's clock moves on by it.
+            // A sandbox's (sandbox plan, part 1): the next one sent to it, waited for as long as
+            // the time limit, by the sandbox's clock (part 4).
             std::shared_ptr<SandboxDatagrams> d = s->datagrams;
             return vm.blocking([=] {
                                    std::unique_lock<std::mutex> hold(d->mutex);
-                                   if (d->waiting.empty() && !d->closed && d->timeoutMs > 0) {
-                                       if (d->host != nullptr && d->host->isSandbox()) static_cast<SandboxHost&>(*d->host).advance(d->timeoutMs * 1000000);
-                                       out->error = "the read timed out";
-                                       out->timedOut = true;
-                                       return;
+                                   auto ready = [&] { return !d->waiting.empty() || d->closed; };
+                                   if (d->timeoutMs > 0) {
+                                       const HostDeadline deadline(d->host != nullptr ? *d->host : realHost(), d->timeoutMs);
+                                       while (!ready() && !deadline.passed()) d->changed.wait_for(hold, std::chrono::milliseconds(deadline.left()));
+                                       if (!ready()) {
+                                           out->error = "the read timed out";
+                                           out->timedOut = true;
+                                           return;
+                                       }
                                    }
-                                   d->changed.wait(hold, [&] { return !d->waiting.empty() || d->closed; });
+                                   d->changed.wait(hold, ready);
                                    if (d->closed) {
                                        out->error = "the socket is closed";
                                        return;

@@ -1,0 +1,55 @@
+// What a sandbox tells its program of the machine (the sandbox plan, part 4): the same on every
+// one. Its cores, the program's arguments, name, command and process id are the sandbox's;
+// secure random numbers, RSA keys and salts come from its seeded generator; its trusted roots are
+// those in its files; a font's path is only its file name. Nothing of the real machine shows.
+import Crypto.*
+import Jade
+
+val realArguments = Program.arguments
+val realName = Program.name
+
+Sandbox.run {
+  print(availableProcessors(), Program.arguments, Program.name, Process.currentCommand(), Process.currentPid(), Program.processId)
+  // expect: 4 [] program ["ww", "program"] 1 1
+}
+Sandbox.run(cores = 2, arguments = ["--fast", "in.txt"], programName = "bank") {
+  print(availableProcessors(), Program.arguments, Program.name, Process.currentCommand())
+  // expect: 2 ["--fast", "in.txt"] bank ["ww", "bank"]
+}
+try { Sandbox.run(cores = 0) { } } catch (e : IllegalArgumentException) { print(e.message) }
+// expect: a sandbox has from 1 to 4096 cores, not 0
+
+// Outside, the real ones still.
+print(Program.arguments == realArguments, Program.name == realName, availableProcessors() >= 1, Process.currentPid() != 1)
+// expect: true true true true
+
+// Secure random numbers from the sandbox's seed: the same each run, others for another seed.
+fun secure(seed : int) : string => Sandbox.run(seed = seed) { "${SecureRandom.randomInt(0, 1000000000)} ${SecureRandom.random()} ${SecureRandom.bytes(8)}" }
+print(secure(1) == secure(1), secure(1) == secure(2))         // expect: true false
+fun rsa(seed : int) : Bytes => Sandbox.run(seed = seed) { RsaPrivateKey.generate(1024).publicKey.modulus }
+print(rsa(5) == rsa(5), rsa(5) == rsa(6))                     // expect: true false
+// Outside, the system's: two draws differ.
+print(SecureRandom.bytes(16) != SecureRandom.bytes(16))       // expect: true
+
+// The clock Jade reads is the sandbox's: an advance moves it.
+Sandbox.run {
+  val before = Jade.Native.nanoTime()
+  advance(1.hours)
+  print(Jade.Native.nanoTime() - before >= 3600 * 1000000000)   // expect: true
+}
+
+// Its trusted roots are those in its files: none unless the test writes them.
+Sandbox.run {
+  try { TrustStore.system() } catch (e : CertificateException) { print(e.message) }
+  // expect: no store of trusted roots found on this system
+}
+
+// A font's path is only its file name in a sandbox.
+val face = Fonts.typefaces().firstOrNull()
+if (face != null) {
+  val inside = Sandbox.run { Fonts.typefaces().first { it.fullName == face!!.fullName }.path }
+  print(!inside.contains("/") and !inside.contains("\\"), face!!.path.endsWith(inside))
+} else {
+  print(true, true)
+}
+// expect: true true

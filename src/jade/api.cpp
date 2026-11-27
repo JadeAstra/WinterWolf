@@ -419,8 +419,10 @@ void registerJade(VM& vm) {
         state().hasDispatcher = true;
         return Value::null();
     });
-    // A clock that only goes forwards, in nanoseconds.
-    def("nanos", 0, 0, [](VM&, int, Value*) -> Value {
+    // A clock that only goes forwards, in nanoseconds; in a sandbox, its own (the sandbox plan,
+    // part 4).
+    def("nanos", 0, 0, [](VM& vm, int, Value*) -> Value {
+        if (Host& host = vm.currentHost(); host.isSandbox()) return Value::integer(static_cast<SandboxHost&>(host).now());
         return Value::integer(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
     });
     def("doubleClickTime", 0, 0, [](VM& vm, int, Value*) -> Value { return Value::integer(need(vm).platform().doubleClickTime()); });

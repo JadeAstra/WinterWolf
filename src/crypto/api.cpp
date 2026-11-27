@@ -457,7 +457,12 @@ void registerCrypto(VM& vm) {
         };
         auto work = std::make_shared<Work>();
         if (bits < 0 || e < 0) throw vm.runtimeError(Thrown::IllegalArgumentException, "an RSA key's bits and exponent are positive");
-        return vm.blocking([work, bits, e] { work->done = rsaGenerate(static_cast<size_t>(bits), static_cast<uint64_t>(e), work->key, work->why); },
+        // In a sandbox, from its seeded generator (the sandbox plan, part 4).
+        std::shared_ptr<Host> host = vm.currentHostShared();
+        return vm.blocking([work, bits, e, host] {
+                               SecureRandomFrom from(*host);
+                               work->done = rsaGenerate(static_cast<size_t>(bits), static_cast<uint64_t>(e), work->key, work->why);
+                           },
                            [work](VM& vm) -> Value {
                                if (!work->done) throw vm.runtimeError(Thrown::IllegalArgumentException, work->why);
                                const RsaKey& k = work->key;
@@ -486,6 +491,7 @@ void registerCrypto(VM& vm) {
         if (saltLen < 0) throw vm.runtimeError(Thrown::IllegalArgumentException, "a salt is 0 bytes or more");
         std::vector<uint8_t> signature;
         std::string why;
+        SecureRandomFrom from(vm.currentHost());  // a PSS salt, in a sandbox from its seeded generator (part 4)
         const bool done = rsaSign(key, kind, m.data, m.size, pss, static_cast<size_t>(saltLen), mgf, signature, why);
         for (auto* part : parts) wipe(part->data(), part->size());
         if (!done) throw vm.runtimeError(Thrown::IllegalArgumentException, why);
@@ -518,8 +524,10 @@ void registerCrypto(VM& vm) {
 
     // systemRoots(): the certificates the system trusts as roots, as DER; on Windows from its
     // store of roots (what the "Trusted Root Certification Authorities" show), elsewhere null:
-    // lib/Crypto reads Linux's files itself.
+    // lib/Crypto reads Linux's files itself. Null in a sandbox, which lib/Crypto then reads the
+    // same files of (the sandbox plan, part 4): its roots are those its test wrote there.
     def("systemRoots", 0, 0, [](VM& vm, int, Value*) -> Value {
+        if (vm.currentHost().isSandbox()) return Value::null();
 #ifdef _WIN32
         HCERTSTORE store = CertOpenSystemStoreW(0, L"ROOT");
         if (store == nullptr) throw vm.errorOf("IOException", "cannot open the system's store of root certificates");

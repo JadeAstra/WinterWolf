@@ -206,4 +206,19 @@ bool rsaVerify(const std::vector<uint8_t>& n, const std::vector<uint8_t>& e, Has
                const std::vector<uint8_t>& signature, bool pss, size_t saltLen, HashKind mgfKind);
 
 }  // namespace crypto
+// Secure random numbers on this thread drawn from a sandbox's seeded generator while one of these
+// lives, where `host` is a sandbox's (the sandbox plan, part 4): the same keys, salts and nonces
+// each run, as Math.random's are, and not secure there. random.cpp.
+class Host;
+class SecureRandomFrom {
+public:
+    explicit SecureRandomFrom(Host& host);
+    ~SecureRandomFrom();
+    SecureRandomFrom(const SecureRandomFrom&) = delete;
+    SecureRandomFrom& operator=(const SecureRandomFrom&) = delete;
+
+private:
+    void* was_;
+};
+
 }  // namespace ww

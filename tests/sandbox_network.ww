@@ -37,11 +37,19 @@ Sandbox.run {
     }
   }
 
-  // One that never answers: a read with a time limit is up at once, by the sandbox's clock.
+  // One that never answers: a read with a time limit runs out by the sandbox's clock, which
+  // ticks as the real one does (the sandbox plan, part 4), and which an advance moves on.
   Socket("silent.test", 80).use { socket ->
-    socket.readTimeout = 30.seconds
+    socket.readTimeout = 200.milliseconds
     val start = clock()
-    try { socket.reader.readLine() } catch (e : SocketTimeoutException) { print(e.message, clock() - start) }   // expect: the read timed out 30.0
+    try { socket.reader.readLine() } catch (e : SocketTimeoutException) { print(e.message, clock() - start >= 0.2) }   // expect: the read timed out true
+    socket.readTimeout = 30.seconds
+    val later = clock()
+    thread {
+      Thread.sleep(50.milliseconds)
+      advance(30.seconds)
+    }
+    try { socket.reader.readLine() } catch (e : SocketTimeoutException) { print(e.message, clock() - later >= 30.0) }   // expect: the read timed out true
   }
 
   // A host that is not there, a port that is not open, a connection that a fault stops.
@@ -118,9 +126,9 @@ Sandbox.run(hostName = "box1") {
       a.send("query".toBytes(), SocketAddress(Dns.lookupFirst("dns.test"), 53))
       val answer = a.receive(maxSize = 9)
       print(answer.data.decodeToString(), answer.from)        // expect: answer to 192.0.2.3:53
-      a.readTimeout = 2.seconds
+      a.readTimeout = 200.milliseconds
       val start = clock()
-      try { a.receive() } catch (e : SocketTimeoutException) { print(e.message, clock() - start) }   // expect: the read timed out 2.0
+      try { a.receive() } catch (e : SocketTimeoutException) { print(e.message, clock() - start >= 0.2) }   // expect: the read timed out true
       network.send("from the test".toBytes(), b.localPort)
       val t = b.receive()
       print(t.data.decodeToString(), t.from)                  // expect: from the test 198.51.100.1:50000

@@ -1221,6 +1221,22 @@ void registerSandbox(VM& vm) {
         sandboxOf(vm, args[0])->advance(vm.toInt(args[1], "nanoseconds"));
         return Value::null();
     });
+    // machine(sandbox, cores, arguments, program name, wall start): what it tells its program of
+    // the machine (the sandbox plan, part 4), set as it is made.
+    def("machine", 5, 5, [](VM& vm, int, Value* args) -> Value {
+        std::shared_ptr<SandboxHost> box = sandboxOf(vm, args[0]);
+        const int64_t cores = vm.toInt(args[1], "cores");
+        if (cores < 1 || cores > 4096) throw vm.runtimeError(Thrown::IllegalArgumentException, "a sandbox has from 1 to 4096 cores, not " + std::to_string(cores));
+        if (!args[2].isObjType(ObjType::List)) throw vm.runtimeError(Thrown::ClassCastException, "a sandbox's arguments are a List<string>, not " + vm.typeName(args[2]));
+        std::vector<std::string> arguments;
+        ObjList* list = asList(args[2]);
+        for (size_t i = 0; i < list->size(); i++) arguments.push_back(vm.toStr(vm.listGet(list, i), "argument"));
+        box->cores = cores;
+        box->arguments = std::move(arguments);
+        box->programName = vm.toStr(args[3], "program name");
+        box->wallStart = vm.toInt(args[4], "start time");
+        return Value::null();
+    });
     // The number of the sandbox the code running now is in; null on the real system.
     // Its computer's name on its network (sandbox plan, part 1).
     def("hostName", 1, 1, [](VM& vm, int, Value* args) -> Value { return vm.str(sandboxOf(vm, args[0])->hostName); });

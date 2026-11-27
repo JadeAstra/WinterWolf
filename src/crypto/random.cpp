@@ -2,7 +2,8 @@
 // from the system, which keeps a generator seeded from the machine's own sources of chance:
 // BCryptGenRandom on Windows, getrandom on Linux (which waits, once, at start-up, until the
 // system's generator has been seeded). Nothing is kept here, so there is nothing to seed, share
-// between threads or copy into a worker.
+// between threads or copy into a worker. In a sandbox they come from its seeded generator
+// instead (the sandbox plan, part 4: SecureRandomFrom), so that a test runs the same each time.
 
 #ifdef _WIN32
 #define NOMINMAX
@@ -20,13 +21,38 @@
 #include <string>
 
 #include "../builtins.h"
+#include "../sandbox.h"
 #include "../vm.h"
+#include "crypto.h"
 
 namespace ww {
 
-// Fills `size` bytes at `out` from the system's secure generator; false where it fails, which
-// it does not on a working system.
+namespace {
+
+// The sandbox whose generator this thread draws from, while a SecureRandomFrom lives.
+thread_local SandboxHost* drawingFrom = nullptr;
+
+}  // namespace
+
+SecureRandomFrom::SecureRandomFrom(Host& host) : was_(drawingFrom) {
+    if (host.isSandbox()) drawingFrom = static_cast<SandboxHost*>(&host);
+}
+SecureRandomFrom::~SecureRandomFrom() { drawingFrom = static_cast<SandboxHost*>(was_); }
+
+// Fills `size` bytes at `out` from the system's secure generator (in a sandbox, its own seeded
+// one); false where it fails, which it does not on a working system.
 bool secureRandomFill(uint8_t* out, size_t size) {
+    if (SandboxHost* box = drawingFrom) {
+        std::lock_guard<std::mutex> hold(box->randomMutex);
+        while (size > 0) {
+            const uint64_t draw = box->random();
+            const size_t take = size < 8 ? size : 8;
+            std::memcpy(out, &draw, take);
+            out += take;
+            size -= take;
+        }
+        return true;
+    }
 #ifdef _WIN32
     while (size > 0) {
         const ULONG part = static_cast<ULONG>(size > 0x40000000 ? 0x40000000 : size);
@@ -52,6 +78,7 @@ bool secureRandomFill(uint8_t* out, size_t size) {
 namespace {
 
 uint64_t random64(VM& vm) {
+    SecureRandomFrom from(vm.currentHost());
     uint64_t value = 0;
     if (!secureRandomFill(reinterpret_cast<uint8_t*>(&value), sizeof(value)))
         throw vm.runtimeError(Thrown::IllegalStateException, "the system's secure random numbers are not available");
@@ -76,6 +103,7 @@ void registerSecureRandom(VM& vm) {
         const int64_t size = static_cast<int64_t>(bytes->data.size());
         if (offset < 0 || count < 0 || offset > size || count > size - offset)
             throw vm.runtimeError(Thrown::IndexOutOfBoundsException, std::to_string(count) + " bytes from " + std::to_string(offset) + " do not fit in bytes of size " + std::to_string(size));
+        SecureRandomFrom from(vm.currentHost());
         if (count > 0 && !secureRandomFill(bytes->data.data() + offset, static_cast<size_t>(count)))
             throw vm.runtimeError(Thrown::IllegalStateException, "the system's secure random numbers are not available");
         return args[0];

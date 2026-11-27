@@ -530,7 +530,14 @@ void registerText(VM& vm) {
         ObjList* list = newList(vm);
         TempRoot keep(vm, Value::object(list));
         auto& out = list->values();
-        out.push_back(vm.str(face->path()));
+        // In a sandbox, only the file's name: where the machine keeps its fonts is not told (the
+        // sandbox plan, part 4).
+        std::string path = face->path();
+        if (vm.currentHost().isSandbox()) {
+            const size_t slash = path.find_last_of("/\\");
+            if (slash != std::string::npos) path = path.substr(slash + 1);
+        }
+        out.push_back(vm.str(path));
         out.push_back(Value::integer(face->index()));
         out.push_back(vm.str(face->family()));
         out.push_back(vm.str(face->style()));

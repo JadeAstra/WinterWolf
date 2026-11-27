@@ -12,19 +12,23 @@
 //
 // Its files are read and written whole, as streams, or at a position (RandomAccessFile), and may
 // have symbolic and hard links (the sandbox plan, part 3); an open file stays that file wherever
-// it is moved, and is kept, deleted, until it is closed. What the code in it starts, threads, tasks, workers and the
-// cores of a parallel section, is in it too. Its clock moves only when the program waits, a
-// sleep or a timer's delay taking no real time, and its randomness starts from a fixed seed, so
-// that a test runs the same every time. A program started in it is one the sandbox was given
-// (processes.add), run on a thread of its own. Its network is its own (the sandbox plan, part
-// 1): a ServerSocket listens on a port of its own, which the program reaches by localhost,
-// 127.0.0.1, ::1 or the sandbox's host name, and the test by network.connect; a connection
-// elsewhere is to one of its hosts (network.host); datagram sockets send to its own and to the
-// datagram hosts the test wrote (network.datagrams); Dns finds those names; a Unix domain socket
-// is at one of its files. Nothing reaches the real network. Its installed fonts are the
-// system's, which nothing can change, or those of a folder it was given (fontsFrom), so that
-// text measures the same on every machine; it has a clipboard of its own. A wait for another
-// thread with a time limit still takes real time.
+// it is moved, and is kept, deleted, until it is closed. What the code in it starts, threads,
+// tasks, workers and the cores of a parallel section, is in it too. Its clock ticks as the real
+// one does, from the time it was made with (2000-01-01 unless given), and advance moves it on at
+// once: a sleep, a timer's delay and a wait with a time limit take their time by it, and those
+// due by an advance end. Its randomness, secure random numbers too, starts from a fixed seed,
+// so that a test runs the same every time. What it tells of the machine (the sandbox plan, part
+// 4) is the same on every one: its cores, and the program's arguments, name, command and
+// process id. A program started in it is one the sandbox was given (processes.add), run on a
+// thread of its own. Its network is its own (the sandbox plan, part 1): a ServerSocket listens on
+// a port of its own, which the program reaches by localhost, 127.0.0.1, ::1 or the sandbox's
+// host name, and the test by network.connect; a connection elsewhere is to one of its hosts
+// (network.host); datagram sockets send to its own and to the datagram hosts the test wrote
+// (network.datagrams); Dns finds those names; a Unix domain socket is at one of its files.
+// Nothing reaches the real network. Its trusted roots are those in its files. Its installed fonts
+// are the system's, which nothing can change (a face's path only its file name), or those of a
+// folder it was given (fontsFrom), so that text measures the same on every machine; it has a
+// clipboard of its own.
 
 // How a sandbox's paths are written, whatever the machine: Linux's, /data/a.txt, or Windows',
 // C:\data\a.txt, names compared without case.
@@ -87,8 +91,8 @@ class Sandbox {
     return [process, toProgram[1], fromProgram[1], fromErrors[1]]
   }
 
-  // Its clock moved on by `time`, as if that much had passed: the timers due by then run when
-  // the event loop next looks.
+  // Its clock moved on by `time`, as if that much had passed: the sleeps, the waits with a time
+  // limit and the timers due by then end or run as they would have.
   fun advance(time : Duration) {
     __sandbox.advance(handle, time.inNanoseconds)
   }
@@ -99,12 +103,20 @@ class Sandbox {
     // at its root under the directory's name (a dry run: files.changes() says what the block
     // did). `diskSize` is the most its files may hold together, in bytes; past it a write fails
     // as on a full disk. A copyFrom that cannot be copied is an IllegalArgumentException.
-    // Its randomness starts from `seed`. With `fontsFrom`, a directory of the real system, its
-    // installed fonts are the font files there (.ttf, .otf, .ttc) and no others. `hostName` is its
-    // computer's name on its network (Program.hostName), which reaches the program itself.
+    // Its randomness starts from `seed`, Math.random's and SecureRandom's both, with RSA keys and
+    // salts. With `fontsFrom`, a directory of the real system, its installed fonts are the font
+    // files there (.ttf, .otf, .ttc) and no others. `hostName` is its computer's name on its
+    // network (Program.hostName), which reaches the program itself. What it tells of its machine
+    // (the sandbox plan, part 4) is the same on every one: `cores` (availableProcessors(); its
+    // parallel sections still run on the real ones), the program's `arguments` and `programName`
+    // (Program.arguments, Program.name; its command is ["ww", programName], its process id 1),
+    // and its clock, which ticks as the real one does from `startTime`.
     inline fun <T> run(paths : PathStyle = PathStyle.linux, copyFrom : FilePath? = null, diskSize : int? = null, seed : int = 1,
-                       fontsFrom : FilePath? = null, hostName : string = "sandbox", block : Sandbox.() -> T) : T {
+                       fontsFrom : FilePath? = null, hostName : string = "sandbox", cores : int = 4, arguments : List<string> = [],
+                       programName : string = "program", startTime : Instant = Instant.fromEpochSeconds(946684800),
+                       block : Sandbox.() -> T) : T {
       val box = Sandbox(__sandbox.make(paths == PathStyle.windows, diskSize ?: -1, copyFrom?.text, seed, fontsFrom?.text, hostName), paths)
+      __sandbox.machine(box.handle, cores, arguments, programName, startTime.epochSeconds * 1000000000 + startTime.nanosecondOfSecond)
       __Sandboxes.add(box)
       // The key that leaves it, which the code in it cannot name (the sandbox plan, part 2).
       val key = __sandbox.enter(box.handle)
@@ -121,8 +133,9 @@ class Sandbox {
 
     // What each native function of ww is in a sandbox (the sandbox plan, part 2), as
     // [name, class, why]: "harmless", "inside" (what it reaches, the sandbox keeps), "tells" (of
-    // the real machine) or "refused" (where it is called in a sandbox); class null for one ww's
-    // table has no line for, which is refused there too: each native the program's ww has.
+    // the real machine; none since part 4) or "refused" (where it is called in a sandbox); class
+    // null for one ww's table has no line for, which is refused there too: each native the
+    // program's ww has.
     fun natives() : List<List<string?>> => __sandbox.natives()
     // Each line of ww's table of what native functions are in a sandbox (src/sandbox_natives.inc),
     // as [name, class, why], by name: those of parts a built program leaves out as well.
@@ -478,7 +491,8 @@ class Peer {
   }
 
   // Waits for ever, as a far side that stopped answering, until the connection is closed: a read
-  // of the code's with a readTimeout is up at once, by the sandbox's clock.
+  // of the code's with a readTimeout runs out, by the sandbox's clock (Sandbox.advance makes it
+  // run out at once).
   fun waitForever() : nothing {
     __io.sandboxSocketHang(handle)
     throw __ProgramKilled()
@@ -523,7 +537,8 @@ class SandboxProcess {
   }
 
   // Waits for ever, as a program that hangs, until it is killed: a time limit on it, Process.run's
-  // timeout or waitFor's, is up at once by the sandbox's clock.
+  // timeout or waitFor's, runs out by the sandbox's clock (Sandbox.advance makes it run out at
+  // once).
   fun waitForever() : nothing {
     __io.sandboxHang(handle)
     throw __ProgramKilled()
@@ -589,6 +604,7 @@ external object __sandbox {
   fun make(windowsPaths : bool, diskSize : int, copyFrom : string?, seed : int, fontsFrom : string?, hostName : string? = null) : any
   fun hostName(sandbox : any) : string
   fun advance(sandbox : any, nanoseconds : int)
+  fun machine(sandbox : any, cores : int, arguments : List<string>, programName : string, wallStart : int)
   fun enter(sandbox : any) : int
   fun leave(key : int)
   fun id(sandbox : any) : int

@@ -1,41 +1,64 @@
-// A sandbox's clock (M6.6.2 step 3): it moves only when the program waits, a sleep or a timer's
-// delay taking no real time, and its randomness starts from a fixed seed.
+// A sandbox's clock (M6.6.2 step 3; the sandbox plan, part 4): it ticks as the real one does, from
+// the time the sandbox was made with (2000-01-01 unless given), and advance moves it on at once. A
+// sleep, a timer's delay and a wait with a time limit take their time by it, so that an advance
+// ends those due by then. Its randomness starts from a fixed seed.
 val wall = clock()
 
 Sandbox.run {
-  print(clock(), Instant.now())                               // expect: 0.0 2000-01-01T00:00:00Z
-  Thread.sleep(5.minutes)
-  print(clock(), Instant.now())                               // expect: 300.0 2000-01-01T00:05:00Z
-  advance(1.seconds)
-  print(clock())                                              // expect: 301.0
+  print(clock() < 1.0, Instant.now().epochSeconds)            // expect: true 946684800
+  Thread.sleep(100.milliseconds)
+  print(clock() >= 0.1)                                       // expect: true
+  val before = clock()
+  advance(5.minutes)
+  print(clock() - before >= 300.0, Instant.now().epochSeconds >= 946685100)   // expect: true true
 }
 
-// A timer's delay, in a task on the event loop: the clock jumps to it when nothing else is ready.
-val heard = Job<bool>()  // given once the loop has run what hears of the task, below
+// Made with a time of its own.
+Sandbox.run(startTime = Instant.fromEpochSeconds(2000000000)) {
+  print(Instant.now().epochSeconds - 2000000000 < 5)           // expect: true
+}
+
+// The sleeps of two threads go by side by side, as they would outside.
 Sandbox.run {
   val start = clock()
+  val a = thread { Thread.sleep(1.seconds) }
+  val b = thread { Thread.sleep(1.seconds) }
+  a.get()
+  b.get()
+  val took = clock() - start
+  print(took >= 1.0, took < 1.9)                              // expect: true true
+}
+
+// An advance ends a sleep, a timer's delay, a join and a wait with a time limit due by then.
+Sandbox.run {
+  val start = clock()
+  val sleeper = thread {
+    Thread.sleep(1.hours)
+    clock() - start
+  }
   val later = task {
     delay(2.hours)
     clock() - start
   }
-  val every = EventLoop.every(10.minutes) { }
-  later.then { seconds ->
-    print("two hours on:", seconds)                           // when the loop next runs: below
-    every.cancel()
-    heard.complete(true)
-  }
-}
-
-// What a thread started in it does takes its clock too. The main thread runs the event loop
-// while get() waits (M6.7), so the task above finishes meanwhile. The thread waits for that
-// too: its hour of sleep takes no real time, and it could otherwise end before get() waits, and
-// the task be heard of only as the program ends.
-Sandbox.run {
+  val long = Thread(task = { Thread.sleep(10.hours) })
+  long.isDaemon = true
+  long.start()
+  Thread.sleep(50.milliseconds)
+  // A join and a get with a short time limit run out in their time.
+  val joined = clock()
+  print(long.join(200.milliseconds), clock() - joined >= 0.2)  // expect: false true
+  val never = Job<int>()
+  val asked = clock()
+  try { never.get(200.milliseconds) } catch (e : TimeoutException) { print("ran out", clock() - asked >= 0.2) }   // expect: ran out true
+  // Long ones end when the clock is moved past them.
   thread {
-    Thread.sleep(1.hours)
-    heard.get()
-  }.get()                                                     // expect: two hours on: 7200.0
-  print(clock())                                              // expect: 3600.0
+    Thread.sleep(50.milliseconds)
+    advance(3.hours)
+  }
+  try { never.get(3.hours) } catch (e : TimeoutException) { print("ran out", clock() - start >= 3.0 * 3600) }   // expect: ran out true
+  print(sleeper.get() >= 3600.0, later.get() >= 7200.0)       // expect: true true
+  advance(10.hours)
+  print(long.join(1.hours))                                   // expect: true
 }
 
 // The same seed gives the same numbers; another gives others.
@@ -47,5 +70,6 @@ val seeded = Sandbox.run {
 }
 print(seeded == Sandbox.run(seed = 42) { Math.random() })     // expect: true
 
-// Hours of sleeps in seconds of real time, even under the sanitizer on a busy machine.
+// Hours on the sandboxes' clocks in a few seconds of real time, even under the sanitizer on a
+// busy machine.
 print(clock() - wall < 30.0)                                  // expect: true

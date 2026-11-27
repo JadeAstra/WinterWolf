@@ -34,6 +34,7 @@
 #include <mutex>
 #include <thread>
 
+#include "sandbox.h"
 #include "builtins.h"
 #include "fmath.h"
 #include "vm.h"
@@ -1312,7 +1313,12 @@ void registerParallel(VM& vm) {
     // added by `each` (D93), in order.
     def("gather", 3, 3, [](VM& vm, int, Value* args) -> Value { return vm.runParallelGather(args[0], args[1], args[2]); });
 
-    def("cores", 0, 0, [](VM& vm, int, Value*) -> Value { return Value::integer(vm.parallelCores()); });
+    // In a sandbox, its number (4 unless given; the sandbox plan, part 4): the same on every
+    // machine. Its parallel sections still run on the machine's.
+    def("cores", 0, 0, [](VM& vm, int, Value*) -> Value {
+        if (Host& host = vm.currentHost(); host.isSandbox()) return Value::integer(static_cast<SandboxHost&>(host).cores);
+        return Value::integer(vm.parallelCores());
+    });
     registerShared(vm, parallel);
 
     vm.defineGlobal("__parallel", Value::object(parallel));
