@@ -487,7 +487,69 @@ class Certificate {
         throw CertificateException("not PEM: ${e.message}")
       }
     }
+
+    // A certificate for `key`, signed by itself (the remote test plan, part 1): issued to and by
+    // the common name `name`, for that name as a DNS name too, good from a day before now for
+    // `days` days, for TLS servers and clients both. What a pair of programs that trust each
+    // other's certificates (TrustStore.pinned) show each other; no CA would take it. An Ed25519,
+    // P-256, P-384 or RSA key (signed with SHA-256, P-384's with SHA-384); an
+    // IllegalArgumentException for another, an empty name, or days not 1 or more (a
+    // CertificateException only where what it made cannot be read back, which it can).
+    //   val key = Ed25519PrivateKey.generate()
+    //   val mine = Certificate.selfSigned(key, "build-box")
+    fun selfSigned(key : PrivateKey, name : string, days : int = 3650) : Certificate throws CertificateException {
+      if (name.isEmpty()) { throw IllegalArgumentException("a certificate's name is not empty") }
+      if (days < 1) { throw IllegalArgumentException("a certificate is good for 1 day or more, not $days") }
+      val algorithm = DerWriter()
+      when (key) {
+        is Ed25519PrivateKey -> algorithm.sequence { it.oid("1.3.101.112") }
+        is P256PrivateKey -> algorithm.sequence { it.oid("1.2.840.10045.4.3.2") }
+        is P384PrivateKey -> algorithm.sequence { it.oid("1.2.840.10045.4.3.3") }
+        is RsaPrivateKey -> algorithm.sequence { a -> a.oid("1.2.840.113549.1.1.11").nul() }
+        else -> throw IllegalArgumentException("a self-signed certificate is made for an Ed25519, P-256, P-384 or RSA key")
+      }
+      val algorithmDer = algorithm.toBytes()
+      // A positive serial number of 16 random bytes, never zero.
+      val serial = SecureRandom.bytes(16)
+      serial[0] = ((serial[0].toInt() & 0x7F) | 0x01).toByte()
+      val dn = DerWriter().sequence { n -> n.set { rdn -> rdn.sequence { a -> a.oid("2.5.4.3").utf8(name) } } }.toBytes()
+      val now = Instant.fromEpochSeconds(Instant.now().epochSeconds)
+      val from = now - 1.days
+      val until = now + days.days
+      val tbs = DerWriter().sequence { t ->
+        t.explicit(0) { it.integer(2) }
+        t.integer(serial)
+        t.raw(algorithmDer)
+        t.raw(dn)
+        t.sequence { v -> __writeTime(v, from); __writeTime(v, until) }
+        t.raw(dn)
+        t.raw(PublicKeys.toDer(__publicOf(key)))
+        t.explicit(3) { x -> x.sequence { all ->
+          // Not a CA; a key that signs (digitalSignature, critical); for servers and clients; its name.
+          all.sequence { e -> e.oid("2.5.29.19").octetString(DerWriter().sequence { }.toBytes()) }
+          all.sequence { e -> e.oid("2.5.29.15").boolean(true).octetString(DerWriter().value(DerTag.bitString, Bytes([7, 0x80])).toBytes()) }
+          all.sequence { e -> e.oid("2.5.29.37").octetString(DerWriter().sequence { u -> u.oid(ExtendedKeyUsage.serverAuth).oid(ExtendedKeyUsage.clientAuth) }.toBytes()) }
+          all.sequence { e -> e.oid("2.5.29.17").octetString(DerWriter().sequence { s -> s.value(0x82, name.toBytes()) }.toBytes()) }
+        } }
+      }.toBytes()
+      val signature = when (key) {
+        is Ed25519PrivateKey -> key.sign(tbs)
+        is P256PrivateKey -> key.sign(tbs, Sha256(), EcdsaFormat.der)
+        is P384PrivateKey -> key.sign(tbs, Sha384(), EcdsaFormat.der)
+        else -> (key as RsaPrivateKey).sign(tbs, Sha256(), RsaPadding.pkcs1)
+      }
+      return Certificate(DerWriter().sequence { c -> c.raw(tbs).raw(algorithmDer).bitString(signature) }.toBytes())
+    }
   }
+}
+
+// A time as X.509 writes it: UTCTime before 2050 ("YYMMDDHHMMSSZ"), GeneralizedTime from then
+// ("YYYYMMDDHHMMSSZ"), to the second.
+fun __writeTime(w : DerWriter, at : Instant) {
+  val text = Instant.fromEpochSeconds(at.epochSeconds).toString()   // 2026-11-27T10:15:00Z
+  val digits = text.filter { it.isDigit() }                            // 20261127101500
+  val year = digits[0..<4].toInt()
+  if (year < 2050) { w.value(DerTag.utcTime, (digits[2..] + "Z").toBytes()) } else { w.value(DerTag.generalizedTime, (digits + "Z").toBytes()) }
 }
 
 // ---- Trust ----
@@ -499,6 +561,8 @@ class TrustStore {
   private val bySubject : Map<DistinguishedName, List<Certificate>>
   // Whether Windows is asked for a root it has not yet fetched (the system's store on Windows).
   internal var asksWindows = false
+  // Whether it trusts its certificates themselves, not as roots (pinned).
+  internal var isPinned = false
 
   fun init(roots : List<Certificate>) {
     this.roots = roots
@@ -530,6 +594,16 @@ class TrustStore {
     }
     // The roots in PEM text.
     fun fromPem(text : string) : TrustStore throws CertificateException => TrustStore(Certificate.allFromPem(text))
+    // A store that trusts these certificates themselves and nothing they would chain to (the
+    // remote test plan, part 1): what two programs that met once and kept each other's
+    // certificates (Certificate.selfSigned) check each other by. A chain is good where its first
+    // certificate is one of them, good at the time; no path, host or purpose is asked of it, as no
+    // CA vouches for it. TLS still proves the far end holds that certificate's key.
+    fun pinned(certificates : List<Certificate>) : TrustStore {
+      val store = TrustStore(certificates)
+      store.isPinned = true
+      return store
+    }
   }
 
   // Checks `chain` (the leaf first, then any certificates that may help, in any order) up to one
@@ -540,6 +614,12 @@ class TrustStore {
              purpose : string = ExtendedKeyUsage.serverAuth, maxDepth : int = 8) : List<Certificate> throws CertificateException {
     if (chain.isEmpty()) { throw CertificateException("no certificate to check") }
     val leaf = chain[0]
+    if (isPinned) {
+      if (!roots.contains(leaf)) { throw CertificateException("the certificate ${leaf.subject} is not one paired here") }
+      if (leaf.problem != null) { throw CertificateException("the certificate ${leaf.subject}: ${leaf.problem!!}") }
+      if (!leaf.isValidAt(at)) { throw CertificateException("the certificate ${leaf.subject}: ${__datesProblem(leaf, at)}") }
+      return [leaf]
+    }
     val leafTrouble = __leafProblem(leaf, host, at, purpose)
     if (leafTrouble != null) { throw CertificateException("the certificate ${leaf.subject}: ${leafTrouble!!}") }
     val search = __PathSearch(bySubject, __bySubject(chain.drop(1)), at, purpose, maxDepth)

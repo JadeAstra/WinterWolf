@@ -1,0 +1,75 @@
+// Certificates a program makes for itself, and TLS between two that trust each other's (the remote
+// test plan, part 1): Certificate.selfSigned for each kind of key, and TrustStore.pinned, which
+// trusts exactly the certificates it was given, a server's and a client's both. Anyone else is
+// refused, at either end.
+import Crypto.*
+
+// Each kind of key: issued to and by its name, for that name, signed by itself, read back whole.
+for key in [Ed25519PrivateKey.generate() as PrivateKey, P256PrivateKey.generate(), P384PrivateKey.generate(), RsaPrivateKey.generate(2048)] {
+  val c = Certificate.selfSigned(key, "box.test", days = 30)
+  print(c.subject.commonName, c.issuer == c.subject, c.isSignedBy(c), c.dnsNames, c.matchesHost("box.test"), c.isCa,
+        c.extendedKeyUsage == [ExtendedKeyUsage.serverAuth, ExtendedKeyUsage.clientAuth], c.isValidAt(Instant.now()),
+        c.isValidAt(Instant.now() + 31.days), Certificate.fromPem(c.toPem()) == c)
+}
+// expect: box.test true true ["box.test"] true false true true false true
+// expect: box.test true true ["box.test"] true false true true false true
+// expect: box.test true true ["box.test"] true false true true false true
+// expect: box.test true true ["box.test"] true false true true false true
+for bad in [{ -> Certificate.selfSigned(Ed25519PrivateKey.generate(), "") }, { -> Certificate.selfSigned(Ed25519PrivateKey.generate(), "x", days = 0) },
+            { -> Certificate.selfSigned(X25519PrivateKey.generate(), "x") }] {
+  try { bad() } catch (e : IllegalArgumentException) { print(e.message) }
+}
+// expect: a certificate's name is not empty
+// expect: a certificate is good for 1 day or more, not 0
+// expect: a self-signed certificate is made for an Ed25519, P-256, P-384 or RSA key
+
+// A pinned store trusts its certificates themselves: no path, host or purpose; others not.
+val serverKey = Ed25519PrivateKey.generate()
+val server = Certificate.selfSigned(serverKey, "server")
+val clientKey = Ed25519PrivateKey.generate()
+val client = Certificate.selfSigned(clientKey, "client")
+val strangerKey = Ed25519PrivateKey.generate()
+val stranger = Certificate.selfSigned(strangerKey, "server")
+print(TrustStore.pinned([server]).verify([server], host = "elsewhere").size)   // expect: 1
+try { TrustStore.pinned([server]).verify([stranger]) } catch (e : CertificateException) { print(e.message) }   // expect: the certificate CN=server is not one paired here
+try { TrustStore.pinned([server]).verify([server], at = Instant.now() + 3651.days) } catch (e : CertificateException) { print(e.message!!.contains("expired")) }   // expect: true
+// A store of roots does not take one as its own CA.
+try { TrustStore([server]).verify([server]) } catch (e : CertificateException) { print("not a root's") }   // expect: not a root's
+
+// TLS on this computer, each end pinned to the other.
+val listener = ServerSocket(0, bindAddress = "127.0.0.1")
+fun serve(identity : TlsIdentity, trusted : Certificate) {
+  thread {
+    val s = listener.accept()
+    try {
+      val tls = TlsSocket.server(s, TlsServerOptions(identity, clientAuthentication = TlsClientAuthentication.required,
+                                                     clientTrust = TrustStore.pinned([trusted])))
+      tls.writer.println("hello ${tls.reader.readLine()}")
+      tls.close()
+    } catch (e : IOException) {
+      s.close()
+    }
+  }
+}
+fun call(identity : TlsIdentity, trusted : Certificate) : string {
+  try {
+    val tls = TlsSocket.connect("127.0.0.1", listener.localPort, TlsClientOptions(trust = TrustStore.pinned([trusted]), identity = identity))
+    tls.writer.println("client")
+    val got = tls.reader.readLine() ?: "nothing"
+    tls.close()
+    return got
+  } catch (e : IOException) {
+    return "refused"
+  }
+}
+val serverIdentity = TlsIdentity(serverKey, [server])
+val clientIdentity = TlsIdentity(clientKey, [client])
+serve(serverIdentity, client)
+print(call(clientIdentity, server))                            // expect: hello client
+// A client the server was not paired with.
+serve(serverIdentity, client)
+print(call(TlsIdentity(strangerKey, [stranger]), server))      // expect: refused
+// A server the client was not paired with, though its name is the same.
+serve(TlsIdentity(strangerKey, [stranger]), client)
+print(call(clientIdentity, server))                            // expect: refused
+listener.close()
