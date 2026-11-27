@@ -1,9 +1,11 @@
 // JadeUI's jadelib-io tests (ByteDiffTest, ByteSourceTest, HugeFileEngineTest, LineIndexTest),
 // carried over with their names (M9/M10 part one, step 1): writeByteDiff, InMemoryByteSource,
-// PagedFile and LineIndex. On the real host: a sandbox has no RandomAccessFile yet. Two read a
-// private field or a method's flags through reflection in Kotlin; here the first reads the index's
-// public checkpointCount, and the second tests what the flags were for, reads from several threads
-// with the cache forgotten among them, and the line index is read while its worker builds it.
+// PagedFile and LineIndex. Each in a sandbox of its own, on its files, as on the real disk (the
+// sandbox plan, part 3, whose gate they are; tests/random_access_file.ww reads and writes both).
+// Two read a private field or a method's flags through reflection in Kotlin; here the first reads
+// the index's public checkpointCount, and the second tests what the flags were for, reads from
+// several threads with the cache forgotten among them, and the line index is read while its
+// worker builds it.
 
 val made : open List<FilePath> = []
 fun file(bytes : List<int>) : FilePath {
@@ -34,15 +36,22 @@ fun lines(count : int) : FilePath {
   for (f in made) { f.deleteIfExists() }
 }
 
+// Where they run: a sandbox, whose files the real disk never sees.
+@Test fun eachRunsInASandbox() {
+  val f = file([1, 2, 3])
+  assertTrue(Sandbox.current != null)
+  assertEquals(["made ${f.text}"], Sandbox.current!!.files.changes().map { "${it.kind} ${it.path}" }.filter { it.endsWith(".bin") })
+}
+
 // ---- ByteDiffTest: saving a hex edit in place ----
 
-@Test @RealHost fun eachChangedOffsetIsOverwrittenAndCounted() {
+@Test fun eachChangedOffsetIsOverwrittenAndCounted() {
   val f = file([1, 2, 3, 4])
   assertEquals(2, writeByteDiff(f, [0 to 9, 2 to 8]))
   assertEquals(Bytes([9, 2, 8, 4]), f.readBytes(), "only those two bytes moved")
 }
 
-@Test @RealHost fun anOffsetOutsideTheFileIsSkippedAndMissingFromTheCount() {
+@Test fun anOffsetOutsideTheFileIsSkippedAndMissingFromTheCount() {
   val f = file([1, 2, 3])
   assertEquals(1, writeByteDiff(f, [0 to 9, 99 to 7]), "one applied, one dropped")
   assertEquals(Bytes([9, 2, 3]), f.readBytes())
@@ -50,25 +59,25 @@ fun lines(count : int) : FilePath {
   assertEquals(Bytes([9, 2, 3]), f.readBytes(), "and wrote nothing")
 }
 
-@Test @RealHost fun anEmptyDiffAppliesNothingAndSaysSo() {
+@Test fun anEmptyDiffAppliesNothingAndSaysSo() {
   val f = file([1, 2, 3])
   assertEquals(0, writeByteDiff(f, []))
   assertEquals(Bytes([1, 2, 3]), f.readBytes())
 }
 
-@Test @RealHost fun theFileLengthNeverChanges() {
+@Test fun theFileLengthNeverChanges() {
   val f = file([1, 2, 3, 4, 5])
   writeByteDiff(f, [4 to 9, 500 to 9])
   assertEquals(5, f.size())
 }
 
-@Test @RealHost fun onlyTheLowByteOfAValueIsWritten() {
+@Test fun onlyTheLowByteOfAValueIsWritten() {
   val f = file([0, 0])
   writeByteDiff(f, [0 to 0x1FF])
   assertEquals(255, f.readBytes()[0].toInt())
 }
 
-@Test @RealHost fun theOutcomeDoesNotDependOnTheOrderOfTheDiff() {
+@Test fun theOutcomeDoesNotDependOnTheOrderOfTheDiff() {
   val forward = file([0, 0, 0, 0])
   val shuffled = file([0, 0, 0, 0])
   writeByteDiff(forward, [0 to 1, 1 to 2, 3 to 4])
@@ -76,7 +85,7 @@ fun lines(count : int) : FilePath {
   assertEquals(forward.readBytes(), shuffled.readBytes())
 }
 
-@Test @RealHost fun aRepeatedOffsetEndsAtTheLastValueGiven() {
+@Test fun aRepeatedOffsetEndsAtTheLastValueGiven() {
   val f = file([0])
   assertEquals(2, writeByteDiff(f, [0 to 1, 0 to 7]), "both were applied")
   assertEquals(7, f.readBytes()[0].toInt())
@@ -104,7 +113,7 @@ fun lines(count : int) : FilePath {
   assertEquals(Bytes([1, 255, 3]), src.toByteArray())
 }
 
-@Test @RealHost fun pagedFileReadsAcrossPageBoundaries() {
+@Test fun pagedFileReadsAcrossPageBoundaries() {
   // 200,000 bytes: more than a 64 KiB page, so reads span several.
   val n = 200000
   val data = Bytes(n)
@@ -124,7 +133,7 @@ fun lines(count : int) : FilePath {
 
 // ---- HugeFileEngineTest: the huge-file engine's guarantees ----
 
-@Test @RealHost fun invalidateDropsTheCacheAfterTheFileChanges() {
+@Test fun invalidateDropsTheCacheAfterTheFileChanges() {
   val data = Bytes(200000)
   for (i in 0 ..< data.size) { data[i] = (i % 251).toByte() }
   val f = temp(data)
@@ -139,7 +148,7 @@ fun lines(count : int) : FilePath {
 
 // Readers on several threads (the view and the indexer), the cache forgotten among them, read
 // every byte right: what Kotlin's @Synchronized was for, and the PagedFile's lock is.
-@Test @RealHost suspend fun readsFromSeveralThreadsAreSynchronizedAndCorrect() {
+@Test suspend fun readsFromSeveralThreadsAreSynchronizedAndCorrect() {
   val data = Bytes(3000000)
   for (i in 0 ..< data.size) { data[i] = (i % 253).toByte() }
   val f = temp(data)
@@ -161,7 +170,7 @@ fun lines(count : int) : FilePath {
   p.close()
 }
 
-@Test @RealHost fun aCheckpointIsKeptOnlyEvery4096Lines() {
+@Test fun aCheckpointIsKeptOnlyEvery4096Lines() {
   for (case in [10 to 1, 4096 to 2, 3 * 4096 + 7 to 4]) {
     val idx = LineIndex(lines(case.first))
     idx.build()
@@ -170,7 +179,7 @@ fun lines(count : int) : FilePath {
 }
 
 // While the worker is still reading the file, the lines indexed so far are counted and found.
-@Test @RealHost suspend fun theIndexCanBeReadWhileItIsStillBeingBuilt() {
+@Test suspend fun theIndexCanBeReadWhileItIsStillBeingBuilt() {
   val f = lines(400000)          // several megabytes: several messages from the worker
   val src = PagedFile(f)
   val idx = LineIndex(f)
@@ -200,7 +209,7 @@ fun lines(count : int) : FilePath {
 
 // ---- LineIndexTest: lines counted, and found from an offset and back ----
 
-@Test @RealHost fun countsLinesWithAndWithoutTrailingNewline() {
+@Test fun countsLinesWithAndWithoutTrailingNewline() {
   val withNl = LineIndex(text("a\nb\nc\n"))
   withNl.build()
   assertEquals(3, withNl.lineCount)          // a last line end: no empty line after it
@@ -215,7 +224,7 @@ fun lines(count : int) : FilePath {
   assertEquals(1, empty.lineCount)           // an empty file is one empty line
 }
 
-@Test @RealHost fun locatesLineOffsetsAcrossACheckpoint() {
+@Test fun locatesLineOffsetsAcrossACheckpoint() {
   // Lines of 10 bytes ("%09d\n"), so line n starts at n * 10; 10,000 of them pass the
   // checkpoint at 4096, so the kept starts are used.
   val count = 10000
@@ -235,7 +244,7 @@ fun lines(count : int) : FilePath {
   }
 }
 
-@Test @RealHost fun lookingUpBeforeBuildIsAnsweredRatherThanThrown() {
+@Test fun lookingUpBeforeBuildIsAnsweredRatherThanThrown() {
   val f = text("alpha\nbeta\ngamma\n")
   val idx = LineIndex(f)
   val src = InMemoryByteSource(f.readBytes())
@@ -243,7 +252,7 @@ fun lines(count : int) : FilePath {
   assertEquals(0, idx.lineAtOffset(0, src), "and offset 0 is on line 0")
 }
 
-@Test @RealHost fun anUnbuiltIndexStillScansToTheCorrectLine() {
+@Test fun anUnbuiltIndexStillScansToTheCorrectLine() {
   val f = text("alpha\nbeta\ngamma\n")
   val idx = LineIndex(f)
   val src = InMemoryByteSource(f.readBytes())
@@ -252,7 +261,7 @@ fun lines(count : int) : FilePath {
   assertEquals(1, idx.lineAtOffset(7, src), "an offset inside beta reads as line 1")
 }
 
-@Test @RealHost fun aLineBeyondTheFileStopsAtTheEnd() {
+@Test fun aLineBeyondTheFileStopsAtTheEnd() {
   val f = text("one\ntwo\n")
   val idx = LineIndex(f)
   idx.build()
@@ -260,7 +269,7 @@ fun lines(count : int) : FilePath {
   assertEquals(f.size(), idx.lineStartOffset(999, src))
 }
 
-@Test @RealHost fun rebuildingReplacesTheIndexRatherThanAppendingToIt() {
+@Test fun rebuildingReplacesTheIndexRatherThanAppendingToIt() {
   val built = StringBuilder()
   for (i in 0 ..< 9000) { built.append("line$i\n") }
   val f = text(built.toString())
@@ -276,6 +285,7 @@ fun lines(count : int) : FilePath {
   }
 }
 
+// expect:   ok    eachRunsInASandbox
 // expect:   ok    eachChangedOffsetIsOverwrittenAndCounted
 // expect:   ok    anOffsetOutsideTheFileIsSkippedAndMissingFromTheCount
 // expect:   ok    anEmptyDiffAppliesNothingAndSaysSo
@@ -296,4 +306,4 @@ fun lines(count : int) : FilePath {
 // expect:   ok    anUnbuiltIndexStillScansToTheCorrectLine
 // expect:   ok    aLineBeyondTheFileStopsAtTheEnd
 // expect:   ok    rebuildingReplacesTheIndexRatherThanAppendingToIt
-// expect: 20 tests: 20 passed, 0 failed
+// expect: 21 tests: 21 passed, 0 failed

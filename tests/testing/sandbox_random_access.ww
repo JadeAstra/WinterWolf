@@ -1,12 +1,116 @@
-// A RandomAccessFile in a test's sandbox: refused, not opened on the real disk, as what a sandbox
-// has no form of yet is (M6.6.2). A sandbox's files are read and written whole or as streams.
+// A RandomAccessFile in a test's sandbox (the sandbox plan, part 3): on its files, read and written
+// at a position as on the real disk, never opened there; an open one is the file, wherever it is
+// moved, kept until it is closed; and the faults that make a disk's rare failures happen to one.
 
-@Test fun refusedInASandbox() {
-  FilePath("/data.bin").writeBytes(Bytes([1, 2, 3]))
-  val e = assertFailsWith<IOException> { RandomAccessFile("/data.bin") }
-  assertEquals("a RandomAccessFile is not available in a sandbox yet", e.message)
-  assertEquals(Bytes([1, 2, 3]), FilePath("/data.bin").readBytes())
+@Test fun readAndWrittenAtAPosition() {
+  FilePath("/data.bin").writeBytes(Bytes([1, 2, 3, 4, 5]))
+  RandomAccessFile("/data.bin").use { f ->
+    assertEquals(5, f.size())
+    assertEquals(Bytes([2, 3, 4]), f.readAt(1, 3))
+    assertEquals(Bytes([4, 5]), f.readAt(3, 10))
+    assertEquals(Bytes([]), f.readAt(9, 4))
+    assertFalse(f.writable)
+    val page = Bytes(4)
+    assertEquals(2, f.readAt(3, page, offset = 1))
+    assertEquals(Bytes([0, 4, 5, 0]), page)
+    assertFailsWith<IOException> { f.writeAt(0, Bytes([9])) }
+  }
+  RandomAccessFile("/data.bin", "rw").use { f ->
+    f.writeAt(1, Bytes([20]))
+    f.writeAt(7, Bytes([7, 8, 9]), offset = 1, count = 2)
+    f.sync()
+    assertEquals(9, f.size())
+    f.setSize(8)
+    f.writeAt(20, Bytes([]))
+    assertEquals(8, f.size())
+  }
+  assertEquals(Bytes([1, 20, 3, 4, 5, 0, 0, 8]), FilePath("/data.bin").readBytes())
+  assertEquals(["made /data.bin"], Sandbox.current!!.files.changes().map { "${it.kind} ${it.path}" })
 }
 
-// expect:   ok    refusedInASandbox
-// expect: 1 test: 1 passed, 0 failed
+@Test fun madeToWriteNotToRead() {
+  RandomAccessFile("/made.bin", "rw").use { it.writeAt(2, Bytes([7])) }
+  assertEquals(Bytes([0, 0, 7]), FilePath("/made.bin").readBytes())
+  assertFailsWith<NoSuchFileException> { RandomAccessFile("/missing.bin") }
+  assertFailsWith<NoSuchFileException> { RandomAccessFile("/nowhere/a.bin", "rw") }
+  FilePath("/dir").mkdir()
+  assertFailsWith<IsDirectoryException> { RandomAccessFile("/dir") }
+  FilePath("/locked.bin").writeBytes(Bytes([1]))
+  FilePath("/locked.bin").setWritable(false)
+  assertFailsWith<AccessDeniedException> { RandomAccessFile("/locked.bin", "rw") }
+  RandomAccessFile("/locked.bin").use { assertEquals(Bytes([1]), it.readAt(0, 1)) }
+}
+
+// As the system's handle: moved, it is still the one read and written; deleted, it is kept
+// until it is closed, and is in no directory.
+@Test fun anOpenFileIsTheFile() {
+  FilePath("/a.bin").writeBytes(Bytes([1, 2]))
+  val f = RandomAccessFile("/a.bin", "rw")
+  FilePath("/a.bin").moveTo(FilePath("/b.bin"))
+  f.writeAt(2, Bytes([3]))
+  assertEquals(Bytes([1, 2, 3]), FilePath("/b.bin").readBytes())
+  FilePath("/b.bin").delete()
+  f.writeAt(3, Bytes([4]))
+  assertEquals(Bytes([1, 2, 3, 4]), f.readAt(0, 10))
+  f.close()
+  assertFalse(FilePath("/b.bin").exists())
+  assertEquals([], FilePath("/").list().map { it.name }.filter { it.endsWith(".bin") })
+}
+
+@Test fun throughALink() {
+  FilePath("/real.bin").writeBytes(Bytes([5, 6]))
+  FilePath("/link.bin").createSymbolicLink("real.bin")
+  RandomAccessFile("/link.bin", "rw").use { it.writeAt(0, Bytes([50])) }
+  assertEquals(Bytes([50, 6]), FilePath("/real.bin").readBytes())
+  // A link to nothing: writing makes what it leads to, as the system's open does.
+  FilePath("/ahead.bin").createSymbolicLink("/later.bin")
+  RandomAccessFile("/ahead.bin", "rw").use { it.writeAt(0, Bytes([1])) }
+  assertEquals(Bytes([1]), FilePath("/later.bin").readBytes())
+  assertTrue(FilePath("/ahead.bin").isSymbolicLink())
+}
+
+// A read fault lets the bytes before its `after` be read and fails a read reaching past them; a
+// write fault writes those before it and fails then, and a setSize past it.
+@Test fun faultsAtAPosition() {
+  FilePath("/f.bin").writeBytes(Bytes([1, 2, 3, 4, 5, 6]))
+  val sandbox = Sandbox.current!!
+  sandbox.faults.add(Fault.read("/f.bin", after = 4, error = "bad sector"))
+  sandbox.faults.add(Fault.write("/f.bin", after = 3, error = "the device is not ready"))
+  sandbox.faults.add(Fault.sync("/f.bin", error = "the disk went away"))
+  RandomAccessFile("/f.bin", "rw").use { f ->
+    assertEquals(Bytes([1, 2, 3, 4]), f.readAt(0, 4))
+    assertEquals("cannot read: bad sector", assertFailsWith<IOException> { f.readAt(2, 3) }.message)
+    assertEquals(Bytes([]), f.readAt(6, 3))
+    f.writeAt(0, Bytes([10, 20]))
+    assertEquals("cannot write: the device is not ready", assertFailsWith<IOException> { f.writeAt(1, Bytes([7, 8, 9])) }.message)
+    assertEquals("cannot sync: the disk went away", assertFailsWith<IOException> { f.sync() }.message)
+    f.setSize(2)
+    assertEquals("cannot set the size: the device is not ready", assertFailsWith<IOException> { f.setSize(5) }.message)
+  }
+  sandbox.faults.add(Fault.open("/g.bin"))
+  assertEquals("cannot open file '/g.bin': access is denied", assertFailsWith<IOException> { RandomAccessFile("/g.bin", "rw") }.message)
+  assertEquals(Bytes([10, 7]), FilePath("/f.bin").readBytes()[0 ..< 2])
+}
+
+// Its files hold no more than the sandbox's disk.
+@Test fun aFullDisk() {
+  Sandbox.run(diskSize = 10) {
+    RandomAccessFile("/f.bin", "rw").use { f ->
+      f.writeAt(0, Bytes(8))
+      f.writeAt(2, Bytes(8))
+      assertEquals(10, f.size())
+      assertFailsWith<IOException> { f.writeAt(10, Bytes([1])) }
+      assertFailsWith<IOException> { f.setSize(11) }
+      f.setSize(4)
+      f.writeAt(4, Bytes(6))
+    }
+  }
+}
+
+// expect:   ok    readAndWrittenAtAPosition
+// expect:   ok    madeToWriteNotToRead
+// expect:   ok    anOpenFileIsTheFile
+// expect:   ok    throughALink
+// expect:   ok    faultsAtAPosition
+// expect:   ok    aFullDisk
+// expect: 6 tests: 6 passed, 0 failed

@@ -54,39 +54,78 @@ FaultCategory& faults() {
 
 std::error_code errc(std::errc e) { return std::make_error_code(e); }
 
+struct Node;
+
+// A name in a directory: as it was written (the key it is kept by may differ in case), and what
+// it names. A file given more names by hard links is named in more than one place (part 3).
+struct Child {
+    std::string name;
+    std::shared_ptr<Node> node;
+};
+
 struct Node {
     bool directory = false;
-    std::string name;  // as it was written; the key it is kept by may differ in case
+    // A symbolic link (the sandbox plan, part 3): what it holds, as it was written, and whether it
+    // was made as one to a directory, as Windows marks it. It has no bytes or names of its own.
+    bool link = false;
+    bool linkToDirectory = false;
+    std::string target;
     std::string data;
     int64_t modified = 0;
     bool writable = true;
-    std::map<std::string, std::unique_ptr<Node>> children;
+    uint64_t links = 1;  // how many names a file has: more than one after hard links
+    std::map<std::string, Child> children;
 };
+
+// The most links followed for one path, as Linux's; past it the path is a loop.
+constexpr int kMostLinks = 40;
+// The most bytes one file of a sandbox holds, kept in memory as it is: a write or a size past it
+// fails as a file too large does.
+constexpr uint64_t kMostFileBytes = uint64_t{1} << 31;
 
 class VirtualHost;
 
-// A file of the sandbox, opened as a stream: read from where it was read to, or written at its
-// end. The file is looked up by its path at each step, as the system's would be by its handle.
+// A file of the sandbox, opened: as a stream, read from where it was read to or written at its
+// end; or at a position, a RandomAccessFile's (part 3). It holds the file itself, as the system's
+// handle does: moved, it is still the one read and written; deleted, it is kept until it is
+// closed. The faults it meets are those of the path it was opened by.
 class FileChannel final : public Channel {
 public:
-    FileChannel(std::shared_ptr<VirtualHost> host, std::string path, bool reading) : host_(std::move(host)), path_(std::move(path)), reading_(reading) {}
+    enum class Mode { Read, Write, Positions, PositionsWritten };
+    FileChannel(std::shared_ptr<VirtualHost> host, std::shared_ptr<Node> node, std::string path, Mode mode)
+        : host_(std::move(host)), node_(std::move(node)), path_(std::move(path)), mode_(mode) {}
     int read(char* out, size_t max, std::string& error, bool& timedOut) override;
     bool write(const char* data, size_t size, std::string& error) override;
     void close() override { closed_ = true; }
+    int64_t readAt(int64_t position, char* out, size_t count, std::string& error) override;
+    bool writeAt(int64_t position, const char* data, size_t count, std::string& error) override;
+    int64_t size(std::string& error) override;
+    bool setSize(int64_t size, std::string& error) override;
+    bool sync(std::string& error) override;
 
 private:
+    bool open(std::string& error) const {
+        if (closed_.load()) error = "the file is closed";
+        return !closed_.load();
+    }
+    bool positions(std::string& error) const {
+        if (mode_ == Mode::Positions || mode_ == Mode::PositionsWritten) return true;
+        error = "the stream is not a file opened at a position";
+        return false;
+    }
     std::shared_ptr<VirtualHost> host_;
+    std::shared_ptr<Node> node_;
     std::string path_;
-    bool reading_;
-    size_t position_ = 0;  // read so far; for writing, written so far
-    bool closed_ = false;
+    Mode mode_;
+    size_t position_ = 0;  // a stream's: read so far; for writing, written so far
+    std::atomic<bool> closed_{false};
 };
 
 class VirtualHost final : public SandboxHost, public std::enable_shared_from_this<VirtualHost> {
 public:
     VirtualHost(bool windows, int64_t diskSize) : windows_(windows), diskSize_(diskSize) {
-        root_.directory = true;
-        root_.modified = nowNanoseconds();
+        root_->directory = true;
+        root_->modified = nowNanoseconds();
         std::error_code ec;
         makeDirectory(windows_ ? "C:\\Temp" : "/tmp", true, ec);
     }
@@ -100,25 +139,37 @@ public:
         for (char& c : key) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
         return key;
     }
-    // The names from the root to what a path names, `.` and `..` worked out, from the current
-    // directory (the root) where the path does not start at one. False for one on another drive.
-    bool split(const std::string& text, std::vector<std::string>& names) const {
+    // The names a path is written with, `.` and empty ones left out but `..` kept, and whether it
+    // starts at the root. False for one on a drive other than the sandbox's one, C:.
+    bool pieces(const std::string& text, std::vector<std::string>& names, bool& rooted) const {
         std::string_view path = text;
+        rooted = false;
         if (windows_ && path.size() >= 2 && path[1] == ':') {
-            if (std::tolower(static_cast<unsigned char>(path[0])) != 'c') return false;  // the one drive, C:
+            if (std::tolower(static_cast<unsigned char>(path[0])) != 'c') return false;
             path.remove_prefix(2);
+            rooted = true;  // the current directory is the root
         }
+        if (!path.empty() && isSeparator(path[0])) rooted = true;
         size_t at = 0;
         while (at <= path.size()) {
             size_t end = at;
             while (end < path.size() && !isSeparator(path[end])) end++;
             const std::string_view name = path.substr(at, end - at);
-            if (name == "..") {
-                if (!names.empty()) names.pop_back();
-            } else if (!name.empty() && name != ".") {
-                names.emplace_back(name);
-            }
+            if (!name.empty() && name != ".") names.emplace_back(name);
             at = end + 1;
+        }
+        return true;
+    }
+    // The names from the root to what a path names as it is written, `.` and `..` worked out, from
+    // the current directory (the root) where it does not start at one; links not followed. False
+    // for one on another drive.
+    bool split(const std::string& text, std::vector<std::string>& names) const {
+        std::vector<std::string> written;
+        bool rooted = false;
+        if (!pieces(text, written, rooted)) return false;
+        for (std::string& name : written) {
+            if (name != "..") names.push_back(std::move(name));
+            else if (!names.empty()) names.pop_back();
         }
         return true;
     }
@@ -138,24 +189,90 @@ public:
 
     // ---- The tree; with the lock held ----
 
+    // The names from the root to where a path leads (part 3): each symbolic link on the way
+    // followed, from the directory it is in where what it holds does not start at a root, and `..`
+    // gone back over after it, as the system does; the last name followed too where `followLast`.
+    // What is not there is left as it is written. False, with `ec`, for a path on another drive or
+    // one with more than kMostLinks links in a row.
+    bool resolve(const std::string& path, bool followLast, std::vector<std::string>& names, std::error_code& ec) {
+        std::vector<std::string> pending;  // the names still to go, the next last
+        bool rooted = false;
+        if (!pieces(path, pending, rooted)) {
+            ec = errc(std::errc::no_such_file_or_directory);
+            return false;
+        }
+        std::reverse(pending.begin(), pending.end());
+        names.clear();
+        std::vector<Node*> at{root_.get()};  // what each name leads to; null where nothing is
+        int followed = 0;
+        while (!pending.empty()) {
+            std::string name = std::move(pending.back());
+            pending.pop_back();
+            if (name == "..") {
+                if (!names.empty()) {
+                    names.pop_back();
+                    at.pop_back();
+                }
+                continue;
+            }
+            Node* parent = at.back();
+            Node* node = nullptr;
+            if (parent != nullptr && parent->directory) {
+                auto child = parent->children.find(keyOf(name));
+                if (child != parent->children.end()) node = child->second.node.get();
+            }
+            if (node == nullptr || !node->link || (pending.empty() && !followLast)) {
+                names.push_back(std::move(name));
+                at.push_back(node);
+                continue;
+            }
+            if (++followed > kMostLinks) {
+                ec = errc(std::errc::too_many_symbolic_link_levels);
+                return false;
+            }
+            std::vector<std::string> inner;
+            bool innerRooted = false;
+            if (!pieces(node->target, inner, innerRooted)) {
+                ec = errc(std::errc::no_such_file_or_directory);
+                return false;
+            }
+            if (innerRooted) {
+                names.clear();
+                at.resize(1);
+            }
+            pending.insert(pending.end(), inner.rbegin(), inner.rend());
+        }
+        return true;
+    }
     Node* find(const std::vector<std::string>& names) {
-        Node* node = &root_;
+        Node* node = root_.get();
         for (const std::string& name : names) {
             if (!node->directory) return nullptr;
             auto child = node->children.find(keyOf(name));
             if (child == node->children.end()) return nullptr;
-            node = child->second.get();
+            node = child->second.node.get();
         }
         return node;
     }
-    Node* find(const std::string& path) {
+    // What a path leads to, its links followed (the last too unless `followLast` is false); null
+    // where nothing is.
+    Node* find(const std::string& path, bool followLast = true) {
         std::vector<std::string> names;
-        return split(path, names) ? find(names) : nullptr;
+        std::error_code ec;
+        return resolve(path, followLast, names, ec) ? find(names) : nullptr;
     }
-    // The directory the last name is in, and that name; null where the directory is not one.
-    Node* parentOf(const std::string& path, std::string& last, std::error_code& ec) {
-        std::vector<std::string> names;
-        if (!split(path, names) || names.empty()) {
+    // As find, held: what an open file keeps.
+    std::shared_ptr<Node> held(const std::vector<std::string>& names) {
+        if (names.empty()) return root_;
+        Node* parent = find(std::vector<std::string>(names.begin(), names.end() - 1));
+        if (parent == nullptr || !parent->directory) return nullptr;
+        auto child = parent->children.find(keyOf(names.back()));
+        return child == parent->children.end() ? nullptr : child->second.node;
+    }
+    // The directory the last name is in, and that name, from the names a path leads to; null,
+    // with `ec`, where the directory is not one.
+    Node* parentOf(std::vector<std::string> names, std::string& last, std::error_code& ec) {
+        if (names.empty()) {
             ec = errc(std::errc::invalid_argument);
             return nullptr;
         }
@@ -166,18 +283,61 @@ public:
         else if (!parent->directory) ec = errc(std::errc::not_a_directory);
         return ec ? nullptr : parent;
     }
-    uint64_t used(const Node& node) const {
+    // From a path: the last name itself where it is a link, unless `followLast`.
+    Node* parentOf(const std::string& path, std::string& last, std::error_code& ec, bool followLast = false) {
+        std::vector<std::string> names;
+        if (!resolve(path, followLast, names, ec)) return nullptr;
+        return parentOf(std::move(names), last, ec);
+    }
+    // A file at `names`, empty, made where nothing is; what is there where something is.
+    std::shared_ptr<Node> fileAt(const std::vector<std::string>& names, std::error_code& ec) {
+        std::string last;
+        Node* parent = parentOf(names, last, ec);
+        if (parent == nullptr) return nullptr;
+        Child& slot = parent->children[keyOf(last)];
+        if (slot.node == nullptr) {
+            slot.name = last;
+            slot.node = std::make_shared<Node>();
+            slot.node->modified = nowNanoseconds();
+        }
+        return slot.node;
+    }
+    // A file's bytes counted once however many names it has.
+    uint64_t used(const Node& node, std::unordered_map<const Node*, bool>& seen) const {
+        if (!seen.emplace(&node, true).second) return 0;
         uint64_t total = node.data.size();
-        for (const auto& [key, child] : node.children) total += used(*child);
+        for (const auto& [key, child] : node.children) total += used(*child.node, seen);
         return total;
     }
-    bool roomFor(int64_t more) const { return diskSize_ < 0 || static_cast<int64_t>(used(root_)) + more <= diskSize_; }
+    bool roomFor(int64_t more) const {
+        if (diskSize_ < 0) return true;
+        std::unordered_map<const Node*, bool> seen;
+        return static_cast<int64_t>(used(*root_, seen)) + more <= diskSize_;
+    }
+    // A name gone from its directory: a file has one name fewer; a directory, and what was in it,
+    // are gone. How many names were removed.
+    static uint64_t unnamed(Node& node) {
+        uint64_t count = 1;
+        if (!node.directory && node.links > 0) node.links--;
+        for (auto& [key, child] : node.children) count += unnamed(*child.node);
+        return count;
+    }
 
-    // The fault for an operation on a path, if any.
-    const SandboxFault* faultFor(const std::string& operation, const std::string& path) const {
+    // The fault for an operation on a path, if any: matched against the path as written and
+    // against where its links lead.
+    const SandboxFault* faultFor(const std::string& operation, const std::string& path) {
+        if (faults_.empty()) return nullptr;
         const std::string written = normal(path);
-        for (const SandboxFault& fault : faults_)
-            if ((fault.operation == operation || fault.operation == "any") && (fault.path == "*" || normal(fault.path) == written)) return &fault;
+        std::string leads;
+        std::vector<std::string> names;
+        std::error_code ec;
+        if (resolve(path, true, names, ec)) leads = display(names);
+        for (const SandboxFault& fault : faults_) {
+            if (fault.operation != operation && fault.operation != "any") continue;
+            if (fault.path == "*") return &fault;
+            const std::string named = normal(fault.path);
+            if (named == written || named == leads) return &fault;
+        }
         return nullptr;
     }
     std::error_code faultError(const SandboxFault& fault) { return faults().make(fault.error); }
@@ -187,7 +347,10 @@ public:
     std::error_code readWhole(const std::string& path, std::string& data) override {
         std::lock_guard<std::mutex> hold(mutex_);
         if (const SandboxFault* fault = faultFor("open", path)) return faultError(*fault);
-        Node* node = find(path);
+        std::vector<std::string> names;
+        std::error_code ec;
+        if (!resolve(path, true, names, ec)) return ec;
+        Node* node = find(names);
         if (node == nullptr) return errc(std::errc::no_such_file_or_directory);
         if (node->directory) return errc(std::errc::is_a_directory);
         if (const SandboxFault* fault = faultFor("read", path); fault != nullptr && static_cast<int64_t>(node->data.size()) > fault->after)
@@ -197,30 +360,35 @@ public:
     }
     std::error_code writeWhole(const std::string& path, const std::string& data, bool append) override {
         std::lock_guard<std::mutex> hold(mutex_);
-        std::string last;
-        std::error_code ec;
+        return writeHeld(path, data, append);
+    }
+    // writeWhole, with the lock held: through a link to what it leads to, made where it is not.
+    std::error_code writeHeld(const std::string& path, const std::string& data, bool append) {
         if (const SandboxFault* fault = faultFor("open", path)) return faultError(*fault);
-        Node* parent = parentOf(path, last, ec);
+        std::vector<std::string> names;
+        std::error_code ec;
+        if (!resolve(path, true, names, ec)) return ec;
+        std::string last;
+        Node* parent = parentOf(names, last, ec);
         if (parent == nullptr) return ec;
         auto existing = parent->children.find(keyOf(last));
-        if (existing != parent->children.end() && existing->second->directory) return errc(std::errc::is_a_directory);
-        if (existing != parent->children.end() && !existing->second->writable) return errc(std::errc::permission_denied);
-        const size_t current = existing != parent->children.end() ? existing->second->data.size() : 0;
+        Node* there = existing != parent->children.end() ? existing->second.node.get() : nullptr;
+        if (there != nullptr && there->directory) return errc(std::errc::is_a_directory);
+        if (there != nullptr && !there->writable) return errc(std::errc::permission_denied);
+        const size_t current = there != nullptr ? there->data.size() : 0;
         const size_t before = append ? current : 0;
         size_t take = data.size();
         const SandboxFault* failing = faultFor("write", path);
         if (failing != nullptr && static_cast<int64_t>(data.size()) > failing->after) take = static_cast<size_t>(std::max<int64_t>(failing->after, 0));
         else failing = nullptr;
+        if (before + take > kMostFileBytes) return errc(std::errc::file_too_large);
         // Room for it is judged before anything is made, so that nothing is left half made.
         if (!roomFor(static_cast<int64_t>(before + take) - static_cast<int64_t>(current))) return errc(std::errc::no_space_on_device);
-        auto& slot = parent->children[keyOf(last)];
-        if (slot == nullptr) {
-            slot = std::make_unique<Node>();
-            slot->name = last;
-        }
-        if (!append) slot->data.clear();
-        slot->data.append(data, 0, take);
-        slot->modified = nowNanoseconds();
+        std::shared_ptr<Node> file = fileAt(names, ec);
+        if (file == nullptr) return ec;
+        if (!append) file->data.clear();
+        file->data.append(data, 0, take);
+        file->modified = nowNanoseconds();
         return failing != nullptr ? faultError(*failing) : std::error_code();
     }
 
@@ -231,14 +399,18 @@ public:
     bool isFile(const std::string& path) override {
         std::lock_guard<std::mutex> hold(mutex_);
         Node* node = find(path);
-        return node != nullptr && !node->directory;
+        return node != nullptr && !node->directory && !node->link;
     }
     bool isDirectory(const std::string& path) override {
         std::lock_guard<std::mutex> hold(mutex_);
         Node* node = find(path);
         return node != nullptr && node->directory;
     }
-    bool isSymbolicLink(const std::string&) override { return false; }  // a sandbox has none
+    bool isSymbolicLink(const std::string& path) override {
+        std::lock_guard<std::mutex> hold(mutex_);
+        Node* node = find(path, false);
+        return node != nullptr && node->link;
+    }
     std::optional<uint64_t> size(const std::string& path) override {
         std::lock_guard<std::mutex> hold(mutex_);
         Node* node = find(path);
@@ -259,6 +431,7 @@ public:
         return {};
     }
 
+    // A link itself is removed, not what it leads to.
     bool remove(const std::string& path, std::error_code& ec) override {
         std::lock_guard<std::mutex> hold(mutex_);
         if (const SandboxFault* fault = faultFor("delete", path)) {
@@ -273,10 +446,11 @@ public:
         }
         auto child = parent->children.find(keyOf(last));
         if (child == parent->children.end()) return false;
-        if (child->second->directory && !child->second->children.empty()) {
+        if (child->second.node->directory && !child->second.node->children.empty()) {
             ec = errc(std::errc::directory_not_empty);
             return false;
         }
+        unnamed(*child->second.node);
         parent->children.erase(child);
         return true;
     }
@@ -294,13 +468,8 @@ public:
         }
         auto child = parent->children.find(keyOf(last));
         if (child == parent->children.end()) return 0;
-        const uint64_t count = counted(*child->second);
+        const uint64_t count = unnamed(*child->second.node);
         parent->children.erase(child);
-        return count;
-    }
-    static uint64_t counted(const Node& node) {
-        uint64_t count = 1;
-        for (const auto& [key, child] : node.children) count += counted(*child);
         return count;
     }
     void makeDirectory(const std::string& path, bool parents, std::error_code& ec) override {
@@ -310,88 +479,93 @@ public:
             return;
         }
         std::vector<std::string> names;
-        if (!split(path, names)) {
-            ec = errc(std::errc::invalid_argument);
-            return;
-        }
-        Node* node = &root_;
+        if (!resolve(path, false, names, ec)) return;
+        Node* node = root_.get();
         for (size_t i = 0; i < names.size(); i++) {
             if (!node->directory) {
                 ec = errc(std::errc::not_a_directory);
                 return;
             }
-            auto& slot = node->children[keyOf(names[i])];
-            if (slot == nullptr) {
+            auto found = node->children.find(keyOf(names[i]));
+            if (found == node->children.end()) {
                 if (!parents && i + 1 < names.size()) {
-                    node->children.erase(keyOf(names[i]));
                     ec = errc(std::errc::no_such_file_or_directory);
                     return;
                 }
-                slot = std::make_unique<Node>();
-                slot->directory = true;
-                slot->name = names[i];
-                slot->modified = nowNanoseconds();
-            } else if (i + 1 == names.size() && !slot->directory) {
-                ec = errc(std::errc::file_exists);
+                Child& slot = node->children[keyOf(names[i])];
+                slot.name = names[i];
+                slot.node = std::make_shared<Node>();
+                slot.node->directory = true;
+                slot.node->modified = nowNanoseconds();
+                node = slot.node.get();
+                continue;
+            }
+            Node* there = found->second.node.get();
+            if (i + 1 == names.size() && !there->directory) {
+                // A link to a directory is one to make directories in, as the system's is.
+                Node* leads = there->link && parents ? find(path) : nullptr;
+                if (leads == nullptr || !leads->directory) ec = errc(std::errc::file_exists);
                 return;
             }
-            node = slot.get();
+            node = there;
         }
     }
+    // A link itself is moved, not what it leads to.
     std::error_code move(const std::string& from, const std::string& to) override {
         std::lock_guard<std::mutex> hold(mutex_);
         if (const SandboxFault* fault = faultFor("move", from)) return faultError(*fault);
         std::vector<std::string> source, target;
-        if (!split(from, source) || !split(to, target) || source.empty() || target.empty()) return errc(std::errc::invalid_argument);
+        std::error_code ec;
+        if (!resolve(from, false, source, ec) || !resolve(to, false, target, ec)) return ec;
+        if (source.empty() || target.empty()) return errc(std::errc::invalid_argument);
         if (target.size() > source.size() && std::equal(source.begin(), source.end(), target.begin(),
                                                         [&](const std::string& a, const std::string& b) { return keyOf(a) == keyOf(b); }))
             return errc(std::errc::invalid_argument);  // into itself
         std::string fromLast, toLast;
-        std::error_code ec;
-        Node* fromParent = parentOf(from, fromLast, ec);
+        Node* fromParent = parentOf(source, fromLast, ec);
         if (fromParent == nullptr) return ec;
         auto moving = fromParent->children.find(keyOf(fromLast));
         if (moving == fromParent->children.end()) return errc(std::errc::no_such_file_or_directory);
-        Node* toParent = parentOf(to, toLast, ec);
+        Node* toParent = parentOf(target, toLast, ec);
         if (toParent == nullptr) return ec;
         auto there = toParent->children.find(keyOf(toLast));
-        if (there != toParent->children.end() && there->second.get() != moving->second.get()) {
-            if (there->second->directory && (!moving->second->directory || !there->second->children.empty()))
-                return errc(there->second->children.empty() ? std::errc::is_a_directory : std::errc::directory_not_empty);
-            if (!there->second->directory && moving->second->directory) return errc(std::errc::not_a_directory);
+        const Node* mover = moving->second.node.get();
+        if (there != toParent->children.end() && there->second.node.get() != mover) {
+            const Node* replaced = there->second.node.get();
+            if (replaced->directory && (!mover->directory || !replaced->children.empty()))
+                return errc(replaced->children.empty() ? std::errc::is_a_directory : std::errc::directory_not_empty);
+            if (!replaced->directory && mover->directory) return errc(std::errc::not_a_directory);
+            unnamed(*there->second.node);
         }
-        std::unique_ptr<Node> node = std::move(moving->second);
+        std::shared_ptr<Node> node = std::move(moving->second.node);
         fromParent->children.erase(moving);
-        node->name = toLast;
-        toParent->children[keyOf(toLast)] = std::move(node);
+        toParent->children[keyOf(toLast)] = Child{toLast, std::move(node)};
         return {};
     }
+    // What a link leads to is copied, as the system copies.
     bool copy(const std::string& from, const std::string& to, bool overwrite, std::error_code& ec) override {
-        std::string data;
-        {
-            std::lock_guard<std::mutex> hold(mutex_);
-            if (const SandboxFault* fault = faultFor("copy", from)) {
-                ec = faultError(*fault);
-                return false;
-            }
-            Node* source = find(from);
-            if (source == nullptr) {
-                ec = errc(std::errc::no_such_file_or_directory);
-                return false;
-            }
-            if (source->directory) {
-                ec = errc(std::errc::is_a_directory);
-                return false;
-            }
-            Node* target = find(to);
-            if (target != nullptr && target->directory) {
-                ec = errc(std::errc::is_a_directory);
-                return false;
-            }
-            if (target != nullptr && !overwrite) return false;
-            data = source->data;
+        std::lock_guard<std::mutex> hold(mutex_);
+        if (const SandboxFault* fault = faultFor("copy", from)) {
+            ec = faultError(*fault);
+            return false;
         }
-        ec = writeWhole(to, data, false);
+        Node* source = find(from);
+        if (source == nullptr) {
+            ec = errc(std::errc::no_such_file_or_directory);
+            return false;
+        }
+        if (source->directory) {
+            ec = errc(std::errc::is_a_directory);
+            return false;
+        }
+        Node* target = find(to);
+        if (target != nullptr && target->directory) {
+            ec = errc(std::errc::is_a_directory);
+            return false;
+        }
+        if ((target != nullptr || find(to, false) != nullptr) && !overwrite) return false;
+        const std::string data = source->data;
+        ec = writeHeld(to, data, false);
         return !ec;
     }
     std::error_code list(const std::string& path, std::vector<std::string>& names) override {
@@ -402,12 +576,12 @@ public:
         const SandboxFault* fault = faultFor("list", path);
         for (const auto& [key, child] : node->children) {
             if (fault != nullptr && static_cast<int64_t>(names.size()) >= fault->after) return faultError(*fault);
-            names.push_back(child->name);
+            names.push_back(child.name);
         }
         if (fault != nullptr) return faultError(*fault);  // fewer names than it lets through: it fails at the end
         return {};
     }
-    // As list, with what each is: the sandbox has files and directories, no links.
+    // As list, with what each is: a file, a directory, or a link, whatever it leads to.
     std::error_code entries(const std::string& path, std::vector<Entry>& found) override {
         std::lock_guard<std::mutex> hold(mutex_);
         Node* node = find(path);
@@ -416,12 +590,14 @@ public:
         const SandboxFault* fault = faultFor("list", path);
         for (const auto& [key, child] : node->children) {
             if (fault != nullptr && static_cast<int64_t>(found.size()) >= fault->after) return faultError(*fault);
+            const Node& item = *child.node;
             Entry made;
-            made.name = child->name;
-            made.directory = child->directory;
-            made.file = !child->directory;
-            made.size = child->directory ? 0 : child->data.size();
-            made.modified = child->modified;
+            made.name = child.name;
+            made.link = item.link;
+            made.directory = item.directory;
+            made.file = !item.directory && !item.link;
+            made.size = made.file ? item.data.size() : 0;
+            made.modified = item.modified;
             found.push_back(std::move(made));
         }
         if (fault != nullptr) return faultError(*fault);
@@ -430,9 +606,17 @@ public:
     std::string canonical(const std::string& path, std::error_code& ec) override {
         std::lock_guard<std::mutex> hold(mutex_);
         std::vector<std::string> names;
-        if (!split(path, names) || find(names) == nullptr) {
+        if (!resolve(path, true, names, ec)) return path;
+        if (find(names) == nullptr) {
             ec = errc(std::errc::no_such_file_or_directory);
             return path;
+        }
+        // Each name as it was made, not as it was written, as the system gives it.
+        Node* node = root_.get();
+        for (std::string& name : names) {
+            const Child& child = node->children.at(keyOf(name));
+            name = child.name;
+            node = child.node.get();
         }
         return display(names);
     }
@@ -451,28 +635,75 @@ public:
         node->writable = writable;
         return {};
     }
-    // What a sandbox keeps of a file: what it is, its size, whether it may be written, and one
-    // time, which stands for all of them; it has no links, owners or devices.
-    std::error_code info(const std::string& path, bool, Info& out) override {
+    // What a sandbox keeps of a file: what it is, its size, whether it may be written, its names,
+    // and one time, which stands for all of them; it has no owners or devices. A link's size is
+    // that of what it holds, as the system's.
+    std::error_code info(const std::string& path, bool followLinks, Info& out) override {
         std::lock_guard<std::mutex> hold(mutex_);
-        Node* node = find(path);
+        std::vector<std::string> names;
+        std::error_code ec;
+        if (!resolve(path, followLinks, names, ec)) return ec;
+        Node* node = find(names);
         if (node == nullptr) return errc(std::errc::no_such_file_or_directory);
-        out.kind = node->directory ? 1 : 0;
-        out.size = node->directory ? 0 : node->data.size();
-        out.permissions = node->directory ? 0755 : node->writable ? 0644 : 0444;
+        out.kind = node->link ? 2 : node->directory ? 1 : 0;
+        out.size = node->link ? node->target.size() : node->directory ? 0 : node->data.size();
+        out.permissions = node->link ? 0777 : node->directory ? 0755 : node->writable ? 0644 : 0444;
         out.modified = out.accessed = node->modified;
         out.changed = node->modified;
         out.fileId = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(node) >> 4);
+        out.links = node->directory ? 1 : node->links;
         return {};
     }
-    std::error_code setPermissions(const std::string& path, int permissions, bool) override {
-        return setWritable(path, (permissions & 0200) != 0);
-    }
-    std::error_code setTimes(const std::string& path, std::optional<int64_t>, std::optional<int64_t> modified, bool) override {
+    std::error_code setPermissions(const std::string& path, int permissions, bool followLinks) override {
         std::lock_guard<std::mutex> hold(mutex_);
-        Node* node = find(path);
+        Node* node = find(path, followLinks);
+        if (node == nullptr) return errc(std::errc::no_such_file_or_directory);
+        if (!node->link) node->writable = (permissions & 0200) != 0;
+        return {};
+    }
+    std::error_code setTimes(const std::string& path, std::optional<int64_t>, std::optional<int64_t> modified, bool followLinks) override {
+        std::lock_guard<std::mutex> hold(mutex_);
+        Node* node = find(path, followLinks);
         if (node == nullptr) return errc(std::errc::no_such_file_or_directory);
         if (modified) node->modified = *modified;
+        return {};
+    }
+    // A symbolic link holds what it was given, which need not be there; a hard link is another
+    // name for the file at `target` (a link there itself, not what it leads to, as the system's).
+    std::error_code makeLink(const std::string& link, const std::string& target, bool symbolic, bool directory) override {
+        std::lock_guard<std::mutex> hold(mutex_);
+        if (const SandboxFault* fault = faultFor("link", link)) return faultError(*fault);
+        std::string last;
+        std::error_code ec;
+        Node* parent = parentOf(link, last, ec);
+        if (parent == nullptr) return ec;
+        if (parent->children.count(keyOf(last)) != 0) return errc(std::errc::file_exists);
+        std::shared_ptr<Node> named;
+        if (symbolic) {
+            if (target.empty()) return errc(std::errc::no_such_file_or_directory);
+            named = std::make_shared<Node>();
+            named->link = true;
+            named->linkToDirectory = directory;
+            named->target = target;
+            named->modified = nowNanoseconds();
+        } else {
+            std::vector<std::string> names;
+            if (!resolve(target, false, names, ec)) return ec;
+            named = held(names);
+            if (named == nullptr) return errc(std::errc::no_such_file_or_directory);
+            if (named->directory) return errc(std::errc::operation_not_permitted);
+            named->links++;
+        }
+        parent->children[keyOf(last)] = Child{last, std::move(named)};
+        return {};
+    }
+    std::error_code readLink(const std::string& path, std::string& target) override {
+        std::lock_guard<std::mutex> hold(mutex_);
+        if (const SandboxFault* fault = faultFor("link", path)) return faultError(*fault);
+        Node* node = find(path, false);
+        if (node == nullptr) return errc(std::errc::no_such_file_or_directory);
+        if (!node->link) return errc(std::errc::invalid_argument);
+        target = node->target;
         return {};
     }
     std::optional<std::string> createTemp(const std::string& prefix, const std::string& suffix, bool directory, std::string& base,
@@ -493,80 +724,198 @@ public:
     }
     bool windowsPaths() const override { return windows_; }
 
-    // ---- Streams ----
+    // ---- Streams, and files at a position ----
 
     std::shared_ptr<Channel> openFile(const std::string& path, const std::string& mode, std::string& error) override {
         const bool reading = mode == "r";
-        {
-            std::lock_guard<std::mutex> hold(mutex_);
-            if (const SandboxFault* fault = faultFor("open", path)) {
-                error = "cannot open '" + path + "': " + fault->error;
-                return nullptr;
-            }
-            Node* node = find(path);
-            if (reading && (node == nullptr || node->directory)) {
-                error = "cannot open '" + path + "': " + errc(node == nullptr ? std::errc::no_such_file_or_directory : std::errc::is_a_directory).message();
-                return nullptr;
-            }
+        std::lock_guard<std::mutex> hold(mutex_);
+        if (const SandboxFault* fault = faultFor("open", path)) {
+            error = "cannot open '" + path + "': " + fault->error;
+            return nullptr;
+        }
+        std::vector<std::string> names;
+        std::error_code ec;
+        std::shared_ptr<Node> node;
+        if (resolve(path, true, names, ec)) node = held(names);
+        if (reading && (ec || node == nullptr || node->directory)) {
+            if (!ec) ec = errc(node == nullptr ? std::errc::no_such_file_or_directory : std::errc::is_a_directory);
+            error = "cannot open '" + path + "': " + ec.message();
+            return nullptr;
         }
         if (!reading) {
             // Made, or emptied for "w", as the system's open does.
-            std::string none;
-            const bool fresh = mode == "w" || !exists(path);
-            if (const std::error_code ec = fresh ? writeWhole(path, none, false) : std::error_code()) {
-                error = "cannot open '" + path + "' to write: " + ec.message();
+            if (!ec && (mode == "w" || node == nullptr)) ec = writeHeld(path, std::string(), false);
+            if (!ec) node = held(names);
+            if (!ec && node != nullptr && node->directory) ec = errc(std::errc::is_a_directory);
+            if (!ec && node != nullptr && !node->writable) ec = errc(std::errc::permission_denied);
+            if (ec || node == nullptr) {
+                error = "cannot open '" + path + "' to write: " + (ec ? ec : errc(std::errc::no_such_file_or_directory)).message();
                 return nullptr;
             }
         }
-        return std::make_shared<FileChannel>(shared_from_this(), path, reading);
+        return std::make_shared<FileChannel>(shared_from_this(), std::move(node), path, reading ? FileChannel::Mode::Read : FileChannel::Mode::Write);
     }
 
-    // For a FileChannel: up to `max` bytes from `position`, as the file is now.
-    int readAt(const std::string& path, size_t& position, char* out, size_t max, std::string& error) {
+    // A file to read and write at a position (part 3): to read, the file must be there; to write
+    // too, it is made where it is not. The words and the error are those of the system's.
+    std::shared_ptr<Channel> openRandom(const std::string& path, bool writable, std::string& error, std::error_code& why) override {
         std::lock_guard<std::mutex> hold(mutex_);
-        Node* node = find(path);
-        if (node == nullptr || node->directory) {
-            error = "cannot read '" + path + "': it is gone";
-            return -1;
+        const std::string failed = std::string(writable ? "cannot open file '" : "cannot read file '") + path + "': ";
+        if (const SandboxFault* fault = faultFor("open", path)) {
+            error = failed + fault->error;
+            return nullptr;
         }
-        size_t limit = node->data.size();
+        std::vector<std::string> names;
+        std::shared_ptr<Node> node;
+        if (resolve(path, true, names, why)) {
+            node = held(names);
+            if (node == nullptr && writable) {
+                // Made, through a link to nothing too, as the system's open makes it.
+                node = fileAt(names, why);
+            } else if (node == nullptr) {
+                why = errc(std::errc::no_such_file_or_directory);
+            } else if (node->directory) {
+                why = errc(std::errc::is_a_directory);
+                node = nullptr;
+            } else if (writable && !node->writable) {
+                why = errc(std::errc::permission_denied);
+                node = nullptr;
+            }
+        }
+        if (node == nullptr) {
+            if (!why) why = errc(std::errc::no_such_file_or_directory);
+            error = failed + why.message();
+            return nullptr;
+        }
+        return std::make_shared<FileChannel>(shared_from_this(), std::move(node), path,
+                                             writable ? FileChannel::Mode::PositionsWritten : FileChannel::Mode::Positions);
+    }
+
+    // For a FileChannel's stream: up to `max` bytes from `position`, as the file is now.
+    int readFrom(Node& node, const std::string& path, size_t& position, char* out, size_t max, std::string& error) {
+        std::lock_guard<std::mutex> hold(mutex_);
+        size_t limit = node.data.size();
         const SandboxFault* fault = faultFor("read", path);
         if (fault != nullptr) limit = std::min<size_t>(limit, static_cast<size_t>(std::max<int64_t>(fault->after, 0)));
         if (position >= limit) {
-            if (fault != nullptr && node->data.size() > limit) {
+            if (fault != nullptr && node.data.size() > limit) {
                 error = "cannot read '" + path + "': " + fault->error;
                 return -1;
             }
             return 0;
         }
         const size_t count = std::min(max, limit - position);
-        std::copy_n(node->data.data() + position, count, out);
+        std::copy_n(node.data.data() + position, count, out);
         position += count;
         return static_cast<int>(count);
     }
-    // For a FileChannel: bytes added at the end, `written` so far through it.
-    bool writeAt(const std::string& path, size_t& written, const char* data, size_t size, std::string& error) {
+    // For a FileChannel's stream: bytes added at the end, `written` so far through it.
+    bool addTo(Node& node, const std::string& path, size_t& written, const char* data, size_t size, std::string& error) {
         std::lock_guard<std::mutex> hold(mutex_);
-        Node* node = find(path);
-        if (node == nullptr || node->directory) {
-            error = "cannot write '" + path + "': it is gone";
-            return false;
-        }
         size_t take = size;
         const SandboxFault* fault = faultFor("write", path);
         if (fault != nullptr) {
             const size_t room = written >= static_cast<size_t>(std::max<int64_t>(fault->after, 0)) ? 0 : static_cast<size_t>(fault->after) - written;
             take = std::min(take, room);
         }
+        if (node.data.size() + take > kMostFileBytes) {
+            error = "cannot write '" + path + "': " + errc(std::errc::file_too_large).message();
+            return false;
+        }
         if (!roomFor(static_cast<int64_t>(take))) {
             error = "cannot write '" + path + "': " + errc(std::errc::no_space_on_device).message();
             return false;
         }
-        node->data.append(data, take);
-        node->modified = nowNanoseconds();
+        node.data.append(data, take);
+        node.modified = nowNanoseconds();
         written += take;
         if (take < size) {
             error = "cannot write '" + path + "': " + fault->error;
+            return false;
+        }
+        return true;
+    }
+    // For a FileChannel at a position: up to `count` bytes from `position`, fewer at the end. A
+    // read fault lets the bytes before its `after` be read, and fails a read that reaches past
+    // them where the file goes on.
+    int64_t readAtPosition(Node& node, const std::string& path, int64_t position, char* out, size_t count, std::string& error) {
+        std::lock_guard<std::mutex> hold(mutex_);
+        const uint64_t size = node.data.size();
+        const uint64_t from = static_cast<uint64_t>(position);
+        if (const SandboxFault* fault = faultFor("read", path)) {
+            const uint64_t limit = static_cast<uint64_t>(std::max<int64_t>(fault->after, 0));
+            if (size > limit && from + count > limit && from < size) {
+                error = "cannot read: " + fault->error;
+                return -1;
+            }
+        }
+        if (from >= size) return 0;
+        const size_t got = static_cast<size_t>(std::min<uint64_t>(count, size - from));
+        std::copy_n(node.data.data() + from, got, out);
+        return static_cast<int64_t>(got);
+    }
+    // For a FileChannel at a position: written there, the file grown with zeros up to it where it
+    // is past the end. A write fault lets the bytes before its `after` be written, and fails then.
+    bool writeAtPosition(Node& node, const std::string& path, int64_t position, const char* data, size_t count, std::string& error) {
+        std::lock_guard<std::mutex> hold(mutex_);
+        const uint64_t from = static_cast<uint64_t>(position);
+        size_t take = count;
+        const SandboxFault* fault = faultFor("write", path);
+        if (fault != nullptr) {
+            const uint64_t limit = static_cast<uint64_t>(std::max<int64_t>(fault->after, 0));
+            take = from >= limit ? 0 : static_cast<size_t>(std::min<uint64_t>(count, limit - from));
+            if (take == count) fault = nullptr;
+        }
+        if (take > 0) {
+            const uint64_t end = from + take;
+            if (end > kMostFileBytes) {
+                error = "cannot write: " + errc(std::errc::file_too_large).message();
+                return false;
+            }
+            const uint64_t size = node.data.size();
+            if (end > size && !roomFor(static_cast<int64_t>(end - size))) {
+                error = "cannot write: " + errc(std::errc::no_space_on_device).message();
+                return false;
+            }
+            if (end > size) node.data.resize(static_cast<size_t>(end), '\0');
+            std::copy_n(data, take, node.data.data() + from);
+            node.modified = nowNanoseconds();
+        }
+        if (fault != nullptr) {
+            error = "cannot write: " + fault->error;
+            return false;
+        }
+        return true;
+    }
+    int64_t sizeOf(const Node& node) {
+        std::lock_guard<std::mutex> hold(mutex_);
+        return static_cast<int64_t>(node.data.size());
+    }
+    // Cut, or grown with zeros; growing past a write fault's `after` fails, as writing there does.
+    bool resize(Node& node, const std::string& path, int64_t size, std::string& error) {
+        std::lock_guard<std::mutex> hold(mutex_);
+        const uint64_t wanted = static_cast<uint64_t>(size);
+        const uint64_t current = node.data.size();
+        if (wanted > current) {
+            const SandboxFault* fault = faultFor("write", path);
+            if (fault != nullptr && wanted > static_cast<uint64_t>(std::max<int64_t>(fault->after, 0))) {
+                error = "cannot set the size: " + fault->error;
+                return false;
+            }
+            if (wanted > kMostFileBytes || !roomFor(static_cast<int64_t>(wanted - current))) {
+                error = "cannot set the size: " + errc(wanted > kMostFileBytes ? std::errc::file_too_large : std::errc::no_space_on_device).message();
+                return false;
+            }
+        }
+        node.data.resize(static_cast<size_t>(wanted), '\0');
+        node.modified = nowNanoseconds();
+        return true;
+    }
+    // On the sandbox's disk at once, as it is in memory; a sync fault fails it.
+    bool synced(const std::string& path, std::string& error) {
+        std::lock_guard<std::mutex> hold(mutex_);
+        if (const SandboxFault* fault = faultFor("sync", path)) {
+            error = "cannot sync: " + fault->error;
             return false;
         }
         return true;
@@ -584,20 +933,22 @@ public:
         return fault != nullptr ? fault->error : std::string();
     }
 
-    // Everything as it is now: each path with whether it is a directory, and a file's contents.
+    // Everything as it is now: each path with whether it is a directory, and a file's contents (a
+    // link's, what it holds, marked as a link's).
     std::map<std::string, std::pair<bool, std::string>> snapshot() {
         std::lock_guard<std::mutex> hold(mutex_);
         std::map<std::string, std::pair<bool, std::string>> all;
         std::vector<std::string> names;
         std::function<void(const Node&)> walk = [&](const Node& node) {
             for (const auto& [key, child] : node.children) {
-                names.push_back(child->name);
-                all[display(names)] = {child->directory, child->directory ? std::string() : child->data};
-                if (child->directory) walk(*child);
+                const Node& item = *child.node;
+                names.push_back(child.name);
+                all[display(names)] = {item.directory, item.directory ? std::string() : item.link ? std::string("\x01link\x01") + item.target : item.data};
+                if (item.directory) walk(item);
                 names.pop_back();
             }
         };
-        walk(root_);
+        walk(*root_);
         return all;
     }
     void keepStart() override { start_ = snapshot(); }
@@ -639,7 +990,7 @@ public:
 
 private:
     std::mutex mutex_;
-    Node root_;
+    std::shared_ptr<Node> root_ = std::make_shared<Node>();
     bool windows_;
     int64_t diskSize_;  // the most its files may hold together, in bytes; -1 for no limit
     std::vector<SandboxFault> faults_;
@@ -648,27 +999,60 @@ private:
 };
 
 int FileChannel::read(char* out, size_t max, std::string& error, bool&) {
-    if (closed_) {
+    if (closed_.load()) {
         error = "the stream is closed";
         return -1;
     }
-    if (!reading_) {
+    if (mode_ != Mode::Read) {
         error = "the stream is not open for reading";
         return -1;
     }
-    return host_->readAt(path_, position_, out, max, error);
+    return host_->readFrom(*node_, path_, position_, out, max, error);
 }
 
 bool FileChannel::write(const char* data, size_t size, std::string& error) {
-    if (closed_) {
+    if (closed_.load()) {
         error = "the stream is closed";
         return false;
     }
-    if (reading_) {
+    if (mode_ != Mode::Write) {
         error = "the stream is not open for writing";
         return false;
     }
-    return host_->writeAt(path_, position_, data, size, error);
+    return host_->addTo(*node_, path_, position_, data, size, error);
+}
+
+int64_t FileChannel::readAt(int64_t position, char* out, size_t count, std::string& error) {
+    if (!open(error) || !positions(error)) return -1;
+    return host_->readAtPosition(*node_, path_, position, out, count, error);
+}
+
+bool FileChannel::writeAt(int64_t position, const char* data, size_t count, std::string& error) {
+    if (!open(error) || !positions(error)) return false;
+    if (mode_ != Mode::PositionsWritten) {
+        error = "cannot write: the file was opened only to read";
+        return false;
+    }
+    return host_->writeAtPosition(*node_, path_, position, data, count, error);
+}
+
+int64_t FileChannel::size(std::string& error) {
+    if (!open(error) || !positions(error)) return -1;
+    return host_->sizeOf(*node_);
+}
+
+bool FileChannel::setSize(int64_t size, std::string& error) {
+    if (!open(error) || !positions(error)) return false;
+    if (mode_ != Mode::PositionsWritten) {
+        error = "cannot set the size: the file was opened only to read";
+        return false;
+    }
+    return host_->resize(*node_, path_, size, error);
+}
+
+bool FileChannel::sync(std::string& error) {
+    if (!open(error) || !positions(error)) return false;
+    return host_->synced(path_, error);
 }
 
 }  // namespace

@@ -91,3 +91,4 @@ del l[-2:]
 l[1:3] = []
 del l[::3]
 print(l)
+# gc stress: leave out (a year's calendars as text and as an HTML page, with calendar, enum, json, cmath and time loaded: about 1000 times its plain time under GC stress, 170 to 250 s, against about 200 times for mod_math, which took lib part 3 and the built check past their limits in the suite; the collector is checked by the rest)

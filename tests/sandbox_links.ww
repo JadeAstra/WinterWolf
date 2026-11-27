@@ -1,0 +1,125 @@
+// Symbolic and hard links in a sandbox's files (the sandbox plan, part 3), as the system has them:
+// a symbolic link holds a path as written, followed from its own directory, a link on the way
+// and `..` after it gone through as the system goes; what is done to a path goes through its
+// links, but deleting, moving or listing a link is the link's own. A hard link is another name of
+// one file. Faults make making and reading one fail. Nothing reaches the real disk.
+
+fun checkLinks() {
+  FilePath("/d/e").mkdir()
+  FilePath("/d/a.txt").writeText("hello")
+
+  // Followed from the directory the link is in, from the root, and into a directory.
+  FilePath("/d/rel").createSymbolicLink("a.txt")
+  FilePath("/abs").createSymbolicLink("/d/a.txt")
+  FilePath("/dl").createSymbolicLink("/d", directory = true)
+  FilePath("/d/e/up").createSymbolicLink("../a.txt")
+  print(FilePath("/d/rel").readText(), FilePath("/abs").readText(), FilePath("/dl/a.txt").readText(), FilePath("/d/e/up").readText())
+  print(FilePath("/d/rel").isSymbolicLink(), FilePath("/d/rel").isFile(), FilePath("/dl").isDirectory(), FilePath("/d/a.txt").isSymbolicLink())
+  print(FilePath("/d/e/up").linkTarget(), FilePath("/dl/e/up").canonical(), FilePath("/dl/rel").canonical())
+  // `..` after a link goes back from where it led, not from where it was written.
+  FilePath("/x").mkdir()
+  FilePath("/x/in").createSymbolicLink("/d/e", directory = true)
+  print(FilePath("/x/in/../a.txt").readText())
+
+  // What it is, followed or not; the link's own size is that of what it holds.
+  val link = FilePath("/abs").info(followLinks = false)
+  print(link.isSymbolicLink, link.isFile, link.size, FilePath("/abs").info().isFile, FilePath("/abs").info().size)
+  print(FilePath("/abs").info().isSameFile(FilePath("/d/a.txt").info()))
+
+  // Written through: the file it leads to, and one made where it leads to nothing.
+  FilePath("/abs").writeText("changed")
+  print(FilePath("/d/a.txt").readText())
+  FilePath("/ahead").createSymbolicLink("/d/later.txt")
+  print(FilePath("/ahead").exists(), FilePath("/ahead").isSymbolicLink())
+  FilePath("/ahead").writeText("now")
+  print(FilePath("/d/later.txt").readText(), FilePath("/ahead").exists())
+  FilePath("/dl/via.txt").writeText("in d")
+  print(FilePath("/d/via.txt").readText())
+
+  // Listed as a link, whatever it leads to; a walk does not go through one.
+  val seen = FilePath("/").entries().filter { it.isSymbolicLink }.map { it.name }.sorted()
+  print(seen)
+  print(FilePath("/").walk().map { it.text }.filter { it.startsWith("/dl/") }.toList())
+  print(FilePath("/d").glob("**/*.txt", followLinks = true).map { it.text }.toList().sorted())
+
+  // Deleting and moving a link are the link's own; deleting all below goes through none.
+  FilePath("/abs").moveTo(FilePath("/x/moved"))
+  print(FilePath("/x/moved").readText(), FilePath("/abs").exists(), FilePath("/d/a.txt").exists())
+  FilePath("/x/moved").delete()
+  print(FilePath("/x/moved").isSymbolicLink(), FilePath("/d/a.txt").readText())
+  print(FilePath("/x").deleteRecursively(), FilePath("/d/e").isDirectory())
+
+  // A link to nothing, and links in a loop.
+  FilePath("/gone").createSymbolicLink("/nothing")
+  print(FilePath("/gone").exists(), FilePath("/gone").isSymbolicLink(), FilePath("/gone").linkTarget())
+  try { FilePath("/gone").readText() } catch (e : NoSuchFileException) { print("nothing there") }
+  FilePath("/loop1").createSymbolicLink("/loop2")
+  FilePath("/loop2").createSymbolicLink("/loop1")
+  try { FilePath("/loop1").readText() } catch (e : FileSystemException) { print("a loop:", e.message!!.contains("symbolic link")) }
+  try { FilePath("/d/a.txt").linkTarget() } catch (e : FileSystemException) { print("not a link") }
+  try { FilePath("/gone").createSymbolicLink("/d") } catch (e : FileAlreadyExistsException) { print("already there") }
+
+  // A hard link: another name of the one file.
+  FilePath("/d/b.txt").createLink(FilePath("/d/a.txt"))
+  FilePath("/d/b.txt").appendText("!")
+  print(FilePath("/d/a.txt").readText(), FilePath("/d/a.txt").info().linkCount, FilePath("/d/a.txt").info().isSameFile(FilePath("/d/b.txt").info()))
+  FilePath("/d/a.txt").delete()
+  print(FilePath("/d/b.txt").readText(), FilePath("/d/b.txt").info().linkCount)
+  try { FilePath("/d2").createLink(FilePath("/d")) } catch (e : AccessDeniedException) { print("no hard link to a directory") }
+
+  // Faults: making a link there, and reading it.
+  val faults = Sandbox.current!!.faults
+  faults.add(Fault.link("/f1", error = "the link cannot be made"))
+  try { FilePath("/f1").createSymbolicLink("/d") } catch (e : IOException) { print(e.message!!.endsWith("the link cannot be made")) }
+  FilePath("/f2").createSymbolicLink("/d/b.txt")
+  faults.add(Fault.link("/f2"))
+  try { FilePath("/f2").linkTarget() } catch (e : IOException) { print("refused") }
+  // A fault on a file meets it through a link.
+  faults.add(Fault.read("/d/b.txt", error = "bad sector"))
+  try { FilePath("/f2").readText() } catch (e : IOException) { print(e.message!!.endsWith("bad sector")) }
+}
+
+Sandbox.run { checkLinks() }
+// expect: hello hello hello hello
+// expect: true true true false
+// expect: ../a.txt /d/a.txt /d/a.txt
+// expect: hello
+// expect: true false 8 true 5
+// expect: true
+// expect: changed
+// expect: false true
+// expect: now true
+// expect: in d
+// expect: ["abs", "ahead", "dl"]
+// expect: []
+// expect: ["/d/a.txt", "/d/later.txt", "/d/via.txt"]
+// expect: changed false true
+// expect: false changed
+// expect: true true
+// expect: false true /nothing
+// expect: nothing there
+// expect: a loop: true
+// expect: not a link
+// expect: already there
+// expect: changed! 2 true
+// expect: changed! 1
+// expect: no hard link to a directory
+// expect: true
+// expect: refused
+// expect: true
+
+// Windows' paths: either slash, names without case, the one drive.
+Sandbox.run(paths = PathStyle.windows) {
+  FilePath("C:\\Data").mkdir()
+  FilePath("C:\\Data\\A.txt").writeText("win")
+  FilePath("C:\\link").createSymbolicLink("Data\\a.TXT")
+  FilePath("C:\\dir").createSymbolicLink("C:/data", directory = true)
+  print(FilePath("c:\\LINK").readText(), FilePath("C:\\dir\\a.txt").readText(), FilePath("C:\\dir\\A.txt").canonical())
+  FilePath("C:\\other").createSymbolicLink("D:\\elsewhere")
+  print(FilePath("C:\\other").exists(), FilePath("C:\\other").linkTarget())
+}
+// expect: win win C:\Data\A.txt
+// expect: false D:\elsewhere
+
+// Nothing of it on the real disk.
+print(FilePath("/dl").isSymbolicLink(), FilePath("/loop1").isSymbolicLink())   // expect: false false

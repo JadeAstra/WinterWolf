@@ -23,6 +23,30 @@ public:
     // 0 for as long as it takes.
     virtual void shutdownOutput() {}
     virtual void setReadTimeout(int64_t) {}
+    // A file's opened at a position (a RandomAccessFile; the sandbox plan, part 3): up to `count`
+    // bytes from `position`, fewer at the end, or -1 with `error`; written there, the file grown
+    // where it goes past the end; its size; made that size; on its disk. Another channel has none
+    // of these.
+    virtual int64_t readAt(int64_t, char*, size_t, std::string& error) {
+        error = "not a file read at a position";
+        return -1;
+    }
+    virtual bool writeAt(int64_t, const char*, size_t, std::string& error) {
+        error = "not a file written at a position";
+        return false;
+    }
+    virtual int64_t size(std::string& error) {
+        error = "not a file read at a position";
+        return -1;
+    }
+    virtual bool setSize(int64_t, std::string& error) {
+        error = "not a file written at a position";
+        return false;
+    }
+    virtual bool sync(std::string& error) {
+        error = "not a file written at a position";
+        return false;
+    }
 };
 
 // What a program reaches outside itself (M6.6.2): files now; streams, processes, the network,
@@ -118,8 +142,9 @@ public:
     virtual std::error_code setPermissions(const std::string&, int, bool) { return unsupported(); }
     // When it was last read and written, each in nanoseconds since 1970, either left as it is.
     virtual std::error_code setTimes(const std::string&, std::optional<int64_t>, std::optional<int64_t>, bool) { return unsupported(); }
-    // A link at `link`: symbolic, holding `target` as written (`directory` for Windows, which marks
-    // a link to a directory), or hard, another name for the file at `target`.
+    // A link at `link` (`symbolic`, then `directory`): symbolic, holding `target` as written
+    // (`directory` for Windows, which marks a link to a directory), or hard, another name for the
+    // file at `target`.
     virtual std::error_code makeLink(const std::string&, const std::string&, bool, bool) { return unsupported(); }
     // What a symbolic link holds, as it was written.
     virtual std::error_code readLink(const std::string&, std::string&) { return unsupported(); }
@@ -132,6 +157,10 @@ public:
     // A file opened as a stream ("r", "w" or "a"): a sandbox's channel to it, or null with
     // `error` where it cannot be. The real host gives none, and the stream is the system's.
     virtual std::shared_ptr<Channel> openFile(const std::string&, const std::string&, std::string&) { return nullptr; }
+    // A file opened at a position (part 3): to read, or to read and write (`writable`, made where it
+    // is not there): a sandbox's channel to it, or null with `error`, and in `why` what kind of
+    // failure it is. The real host gives none, and the file is the system's.
+    virtual std::shared_ptr<Channel> openRandom(const std::string&, bool, std::string&, std::error_code&) { return nullptr; }
 
     // Whether it is a sandbox's: what it has no form of yet is refused there, never done on the
     // system.

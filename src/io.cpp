@@ -2411,6 +2411,20 @@ void receiveDatagram(Stream& s, size_t max, Outcome& out) {
     }
 }
 
+// A file at a position, the system's, or a sandbox's through its channel (the sandbox plan,
+// part 3).
+int64_t readPositioned(Stream& s, int64_t position, char* into, size_t count, std::string& error) {
+    return s.channel != nullptr ? s.channel->readAt(position, into, count, error) : readAtPosition(s, position, into, count, error);
+}
+bool writePositioned(Stream& s, int64_t position, const char* data, size_t count, std::string& error) {
+    return s.channel != nullptr ? s.channel->writeAt(position, data, count, error) : writeAtPosition(s, position, data, count, error);
+}
+int64_t sizePositioned(Stream& s, std::string& error) { return s.channel != nullptr ? s.channel->size(error) : sizeOfOpen(s, error); }
+bool resizePositioned(Stream& s, int64_t size, std::string& error) {
+    return s.channel != nullptr ? s.channel->setSize(size, error) : resizeOpen(s, size, error);
+}
+bool syncPositioned(Stream& s, std::string& error) { return s.channel != nullptr ? s.channel->sync(error) : syncOpen(s, error); }
+
 std::vector<std::string> selfCommand;
 
 }  // namespace
@@ -2461,15 +2475,29 @@ void registerIo(VM& vm) {
     // ---- A file at a position (RandomAccessFile, M9/M10) ----
 
     // openRandom(path, mode): "r" to read, "rw" to read and write, the file made if it is not
-    // there. Not in a sandbox yet: its files are streams.
+    // there. In a sandbox, one of its files (the sandbox plan, part 3).
     def("openRandom", 2, 2, [](VM& vm, int, Value* args) -> Value {
         const std::string path = vm.toStr(args[0], "file path");
         const std::string mode = vm.toStr(args[1], "mode");
         if (mode != "r" && mode != "rw")
             throw vm.runtimeError(Thrown::IllegalArgumentException, "a RandomAccessFile is opened \"r\" to read or \"rw\" to read and write, not \"" + mode + "\"");
-        refuseInSandbox(vm, "a RandomAccessFile");
         auto out = std::make_shared<Outcome>();
-        return vm.blocking([=] { openRandom(path, mode == "rw", *out); },
+        std::shared_ptr<Host> host = vm.currentHostShared();
+        return vm.blocking([=] {
+                               if (!host->isSandbox()) {
+                                   openRandom(path, mode == "rw", *out);
+                                   return;
+                               }
+                               std::shared_ptr<Channel> channel = host->openRandom(path, mode == "rw", out->error, out->why);
+                               if (channel == nullptr) {
+                                   // A host with no files at a position says nothing: refused, never null.
+                                   if (out->error.empty()) out->error = "a RandomAccessFile is not available in this sandbox";
+                                   out->path = path;
+                                   return;
+                               }
+                               out->made = std::make_shared<Stream>(Stream::Kind::File);
+                               out->made->channel = std::move(channel);
+                           },
                            [out](VM& vm) -> Value {
                                if (!out->error.empty()) throw ioError(vm, *out);
                                return Value::integer(keep(vm, out->made));
@@ -2488,7 +2516,7 @@ void registerIo(VM& vm) {
         return vm.blocking(
             [=] {
                 out->data.resize(static_cast<size_t>(count));
-                const int64_t got = readAtPosition(*s, position, out->data.data(), out->data.size(), out->error);
+                const int64_t got = readPositioned(*s, position, out->data.data(), out->data.size(), out->error);
                 out->data.resize(got < 0 ? 0 : static_cast<size_t>(got));
             },
             [out](VM& vm) -> Value {
@@ -2515,7 +2543,7 @@ void registerIo(VM& vm) {
         return vm.blocking(
             [=] {
                 out->buffer = scratchBuffers().take(static_cast<size_t>(count));
-                const int64_t got = readAtPosition(*s, position, reinterpret_cast<char*>(out->buffer.data()), static_cast<size_t>(count), out->error);
+                const int64_t got = readPositioned(*s, position, reinterpret_cast<char*>(out->buffer.data()), static_cast<size_t>(count), out->error);
                 out->got = got < 0 ? 0 : got;
             },
             [out, into, offset](VM& vm) -> Value {
@@ -2545,7 +2573,7 @@ void registerIo(VM& vm) {
         auto out = std::make_shared<Outcome>();
         // A copy, taken here: the program may change the bytes while the write is made.
         out->data.assign(reinterpret_cast<const char*>(data.data()) + offset, static_cast<size_t>(count));
-        return vm.blocking([=] { writeAtPosition(*s, position, out->data.data(), out->data.size(), out->error); },
+        return vm.blocking([=] { writePositioned(*s, position, out->data.data(), out->data.size(), out->error); },
                            [out](VM& vm) -> Value {
                                if (!out->error.empty()) throw ioError(vm, *out);
                                return Value::null();
@@ -2556,7 +2584,7 @@ void registerIo(VM& vm) {
     def("fileSize", 1, 1, [](VM& vm, int, Value* args) -> Value {
         auto s = streamOf(vm, args[0]);
         auto out = std::make_shared<Outcome>();
-        return vm.blocking([=] { out->number = sizeOfOpen(*s, out->error); },
+        return vm.blocking([=] { out->number = sizePositioned(*s, out->error); },
                            [out](VM& vm) -> Value {
                                if (!out->error.empty()) throw ioError(vm, *out);
                                return Value::integer(out->number);
@@ -2569,7 +2597,7 @@ void registerIo(VM& vm) {
         const int64_t size = vm.toInt(args[1], "size");
         if (size < 0) throw vm.runtimeError(Thrown::IllegalArgumentException, "a file's size is 0 or more, not " + std::to_string(size));
         auto out = std::make_shared<Outcome>();
-        return vm.blocking([=] { resizeOpen(*s, size, out->error); },
+        return vm.blocking([=] { resizePositioned(*s, size, out->error); },
                            [out](VM& vm) -> Value {
                                if (!out->error.empty()) throw ioError(vm, *out);
                                return Value::null();
@@ -2580,7 +2608,7 @@ void registerIo(VM& vm) {
     def("sync", 1, 1, [](VM& vm, int, Value* args) -> Value {
         auto s = streamOf(vm, args[0]);
         auto out = std::make_shared<Outcome>();
-        return vm.blocking([=] { syncOpen(*s, out->error); },
+        return vm.blocking([=] { syncPositioned(*s, out->error); },
                            [out](VM& vm) -> Value {
                                if (!out->error.empty()) throw ioError(vm, *out);
                                return Value::null();
