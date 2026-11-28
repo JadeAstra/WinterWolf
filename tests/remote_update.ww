@@ -1,0 +1,75 @@
+// A test server built into a program of its own takes updates (the remote test plan, part 4): a
+// runner whose server code differs from the one it was built of sends it a build of its own; the
+// server puts that in its place, starts it and ends, the new one taking over; the run goes on. A
+// second run finds it up to date and sends nothing.
+// windows only: a server built into a program, which replaces itself, is Windows' (Linux's runs from its source)
+// from source only: it builds the runner's server next to this file
+import "runner/remote".*
+
+val ww = Process.currentCommand()[0]
+val tests = FilePath(Process.currentCommand()[1]).absolute.parent!!
+val dir = FilePath.createTempDirectory("ww-remote-update")
+
+// A checkout of the runner, server included, and a check.
+val expects = "// exp" + "ect: "
+val repo = FilePath(dir, "repo")
+FilePath(repo, "tests/runner").mkdir()
+for (name in ["engine.ww", "run.ww", "window.ww", "remote.ww", "server.ww"]) { FilePath(tests, "runner/$name").copyTo(FilePath(repo, "tests/runner/$name")) }
+FilePath(repo, "tests/hello.ww").writeText("print(\"hello\")   ${expects}hello\n")
+val runner = FilePath(repo, "tests/runner/run.ww").text
+
+// The server, built into a program, on ports free now; ended within 10 minutes whatever happens.
+val exe = FilePath(dir, "srv/ww-test-server.exe")
+exe.parent!!.mkdir()
+buildServer(ServerBuild(FilePath(ww), repo), exe)
+val probe = ServerSocket(0, bindAddress = "127.0.0.1")
+val port = probe.localPort
+probe.close()
+val probe2 = ServerSocket(0, bindAddress = "127.0.0.1")
+val pairPort = probe2.localPort
+probe2.close()
+val server = Process([exe.text, "--console", "--local", "--state", FilePath(dir, "server").text, "--port", "$port", "--pair-port", "$pairPort", "--lifetime", "600"],
+                     directory = dir)
+var code = ""
+while (code == "") {
+  val line = server.output.readLine()
+  if (line == null) { break }
+  if (line!!.contains("pairing code: ")) {
+    val from = line!!.indexOf("pairing code: ") + 14
+    code = line!![from..<line!!.indexOf(" ", from)]
+  }
+}
+if (code == "") { print(server.error.readText()) }
+thread(daemon = true) {
+  while (server.output.readLine() != null) { }
+}
+val state = FilePath(dir, "client")
+val paired = Process.run([ww, runner, "--pair", code, "--address", "127.0.0.1:$port", "--pair-port", "$pairPort", "--name", "built",
+                          "--state", state.text], directory = dir)
+print(paired.exitCode)   // expect: 0
+
+// Two runs: the first updates it (built by hand, it has no fingerprint), the second does not.
+fun runOnce() : List<string> {
+  val live = FilePath(dir, "live.txt")
+  live.deleteIfExists()
+  val run = Process.run([ww, runner, "--console", "--remote", "built", "--state", state.text, "--live", live.text, "--ways", "script",
+                         "--only", "hello.ww", "--no-hold"], directory = dir)
+  return [run.output.trim().lines().last()] + live.readLines().map { it.split(" ")[0] }
+}
+print(runOnce())   // expect: ["1 passed, 0 failed", "UPDATED", "START", "END"]
+print(runOnce())   // expect: ["1 passed, 0 failed", "START", "END"]
+print(FilePath(dir, "srv/ww-test-server.old.exe").exists(), FilePath(dir, "srv/ww-test-server.fingerprint").exists())   // expect: true true
+
+// Ended, as asked by the client paired with it.
+quitServer(pairedServers(state)["built"]!!, Keys(FilePath(state, "key"), "ww test runner"))
+// It ends soon after it answers, how soon the computer's: looked for again until it is gone, 20 seconds at most.
+var gone = false
+val asked = clock()
+while (!gone and clock() - asked < 20.0) {
+  try {
+    connectTo(pairedServers(state)["built"]!!, Keys(FilePath(state, "key"), "ww test runner")).close()
+    Thread.sleep(200.milliseconds)
+  } catch (e : IOException) { gone = true }
+}
+print(gone ? "ended" : "still there")   // expect: ended
+dir.deleteRecursively()

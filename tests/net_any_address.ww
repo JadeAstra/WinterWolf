@@ -1,0 +1,39 @@
+// Sockets that listen on all of this computer's addresses, IPv4 and IPv6 both (networking plan,
+// part 1), apart from net.ww: Windows' firewall asks the user about a program that listens beyond
+// 127.0.0.1, once for each place a program is at, and a check built into a program is at a new
+// place each run. Run by ww itself, it asks once. Everything talks to this machine alone.
+// from source only: built into a program, each run would have the firewall ask the user again
+
+// ---- Datagrams over IPv6, and a socket taking both ----
+DatagramSocket(0, IpAddress.loopback6).use { six ->
+  DatagramSocket().use { both ->                     // no address: IPv4 and IPv6
+    print(both.localAddress)                                             // expect: ::
+    both.send("over six".toBytes(), SocketAddress(IpAddress.loopback6, six.localPort))
+    val got = six.receive()
+    print(got.data.decodeToString(), got.from.address, got.from.port == both.localPort)   // expect: over six ::1 true
+    six.send("back".toBytes(), got.from)
+    print(both.receive().data.decodeToString())                          // expect: back
+    // IPv4 into the socket of both kinds: the sender is given as IPv4.
+    DatagramSocket(0, IpAddress.loopback).use { four ->
+      four.send("over four".toBytes(), SocketAddress(IpAddress.loopback, both.localPort))
+      val came = both.receive()
+      print(came.data.decodeToString(), came.from.address, came.from.address.isIpv4)   // expect: over four 127.0.0.1 true
+      both.send("answer".toBytes(), came.from)
+      print(four.receive().data.decodeToString())                        // expect: answer
+    }
+  }
+}
+
+// ---- TCP over IPv6, and listening on both ----
+val listener = ServerSocket(0)                        // no address: IPv4 and IPv6
+val answering = thread {
+  for (i in 0..<2) {
+    listener.accept().use { c ->
+      c.writer.println("hello ${c.remoteAddress}")
+    }
+  }
+}
+Socket(SocketAddress(IpAddress.loopback6, listener.localPort)).use { print(it.reader.readLine(), it.remoteAddress) }   // expect: hello ::1 ::1
+Socket("127.0.0.1", listener.localPort).use { print(it.reader.readLine()) }   // expect: hello 127.0.0.1
+answering.get()
+listener.close()

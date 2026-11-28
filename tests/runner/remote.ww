@@ -95,7 +95,9 @@ class Wire(private val channel : ByteChannel) {
 fun stateFolder(kind : string) : FilePath {
   val local = Program.environment["LOCALAPPDATA"]
   val base = local != null ? FilePath(local!!) : FilePath(FilePath.home, ".local/share")
-  return FilePath(base, "WinterWolf/$kind")
+  // A name at a time: one of two joined by / would be written so on Windows, a path Explorer
+  // does not take (it opened the user's Documents for one, 2026-11-27).
+  return FilePath(FilePath(base, "WinterWolf"), kind)
 }
 
 // An end's key and its certificate, made the first time in `folder` (key.der, PKCS#8, readable by
@@ -229,6 +231,127 @@ fun runFiles(ww : FilePath, root : FilePath) : List<RunFile> {
     }
   }
   return found
+}
+
+// ---- Updates (part 4) ----
+
+// What a client builds a server of: the ww to build it with, and the checkout whose
+// tests/runner/server.ww and remote.ww it is.
+data ServerBuild(val ww : FilePath, val root : FilePath)
+
+// The fingerprint of the server that build would make: its code and the ww it is built with.
+fun serverFingerprint(build : ServerBuild) : string throws IOException | TimeoutException {
+  val version = Process.run([build.ww.text, "--version"]).output.lines().firstOrNull() ?: ""
+  val code = FilePath(build.root, "tests/runner/server.ww").readBytes() + FilePath(build.root, "tests/runner/remote.ww").readBytes()
+  return Sha256.hash(code + version.toBytes()).toHex()
+}
+
+// The server built, a program of its own with no console, into `out`.
+fun buildServer(build : ServerBuild, out : FilePath) throws IOException | TimeoutException {
+  val made = Process.run([build.ww.text, "build", FilePath(build.root, "tests/runner/server.ww").text, "--windowed", "-o", out.text])
+  if (made.exitCode != 0) { throw IOException("the server could not be built: ${made.error.trim()} ${made.output.trim()}") }
+}
+
+// Where `server` is a built program on Windows whose code is not the code here, it is sent a new
+// build of it, which it puts in its own place and starts; this waits until that one answers, 60 s
+// at most. Whether it was updated; heard told ({"updated": its name}).
+suspend fun updateIfOld(server : RemoteServer, keys : Keys, build : ServerBuild, heard : (Map<string, any?>) -> unit) : bool throws IOException | TimeoutException {
+  if (FilePath.separator != "\\") { return false }   // a build here is a Windows program
+  val tls = connectTo(server, keys)
+  try {
+    val wire = Wire(tls)
+    wire.sendJson({"hello": 1})
+    val hello = wire.receiveJson()
+    // A server older than updates answers that hello is not something asked of it; one run from
+    // its source takes none. Only then is the code here looked at, which a checkout sent may not
+    // hold (a test's, of the runner alone).
+    if (hello == null or hello!!["hello"] == null or hello!!["kind"] != "windows-program") { return false }
+    val fingerprint = serverFingerprint(build)
+    if (hello!!["fingerprint"] == fingerprint) { return false }
+    val made = FilePath.createTempDirectory("ww-server-build")
+    try {
+      val exe = FilePath(made, "ww-test-server.exe")
+      buildServer(build, exe)
+      val data = exe.readBytes()
+      wire.sendJson({"update": Sha256.hash(data).toHex(), "size": data.size, "fingerprint": fingerprint})
+      var at = 0
+      while (at < data.size) {
+        val n = Math.min(filePiece, data.size - at)
+        wire.send(data[at..<at + n])
+        at += n
+      }
+      val answer = wire.receiveJson()
+      if (answer == null or answer!!["updating"] == null) { throw IOException("the server did not take its update: $answer") }
+    } finally {
+      made.deleteRecursively()
+    }
+  } finally {
+    tls.close()
+  }
+  // The new one, once it answers.
+  val until = clock() + 60.0
+  while (true) {
+    try {
+      connectTo(server, keys).close()
+      heard({"updated": server.name})
+      return true
+    } catch (e : IOException) {
+      if (clock() >= until) { throw IOException("the server did not answer within 60 s of its update: ${e.message}") }
+      Thread.sleep(1.seconds)
+    }
+  }
+}
+
+// ---- Files sent between the computers (the user, 2026-11-27: "add an option to the test server to
+// let me send files to the client pc (from there to here and also in reverse)") ----
+
+// The folder a server puts the files it is sent in: Downloads\WinterWolf in this user's home.
+fun receivedFolder() : FilePath => FilePath(FilePath(FilePath.home, "Downloads"), "WinterWolf")
+
+// Sends `files` to `server`, read a megabyte at a time, into its received folder: the paths it put
+// them at there. An IOException where one cannot be read or the server does not take them.
+fun sendFiles(server : RemoteServer, keys : Keys, files : List<FilePath>) : List<string> throws IOException {
+  // Each one opened first, so that one that cannot be read (a minidump in C:\Windows, the user's
+  // first, 2026-11-27) is said before anything is sent.
+  for (f in files) {
+    if (!f.isFile()) { throw IOException("not a file: $f") }
+    RandomAccessFile(f).use { r -> if (r.size() > 0) { r.readAt(0, 1) } }
+  }
+  val tls = connectTo(server, keys)
+  try {
+    val wire = Wire(tls)
+    val list : open List<any?> = []
+    for (f in files) { list.add({"name": f.name, "size": f.size()}) }
+    wire.sendJson({"files": list})
+    for (f in files) {
+      RandomAccessFile(f).use { r ->
+        val size = r.size()
+        var at = 0
+        while (at < size) {
+          val piece = r.readAt(at, Math.min(filePiece, size - at))
+          wire.send(piece)
+          at += piece.size
+        }
+      }
+    }
+    val answer = wire.receiveJson()
+    if (answer == null or answer!!["received"] == null) { throw IOException("the server did not take the files: ${answer?.get("failed") ?: "no answer"}") }
+    return (answer!!["received"] as List<any?>).map { it as string }
+  } finally {
+    tls.close()
+  }
+}
+
+// Asks the server to end (a test's, which an update started where the test cannot end it).
+fun quitServer(server : RemoteServer, keys : Keys) throws IOException {
+  val tls = connectTo(server, keys)
+  try {
+    val wire = Wire(tls)
+    wire.sendJson({"quit": true})
+    wire.receiveJson()
+  } finally {
+    tls.close()
+  }
 }
 
 // What a run gave: its report (what the runner printed), its exit code, how many files were sent

@@ -41,8 +41,9 @@
 //   --memory <GB>         the most a check and what it starts may hold (8)
 //   --no-hold             not the machine's one test run at a time: for a run a test of the runner
 //                         starts within another (tests/remote_server.ww)
-//   --events <file>       (console) each check's state as it changes, a line of JSON each: what a
-//                         server sends back of a run (the remote test plan)
+//   --events <file>       each check's state as it changes, a line of JSON each: what a server
+//                         sends back of a run (the remote test plan)
+//   --gc-parallel <n>     at most so many at once under GC stress, whose checks take more memory
 //
 // On another computer (the remote test plan, docs/remote-test-plan.html), a test server running
 // there (tests/runner/server.ww):
@@ -53,6 +54,8 @@
 //                         the runner reads sent there (only what it has not kept), each check shown
 //                         here as it goes there; --report and --live as for a run here. It does not
 //                         take this machine's one test run at a time, which it does not load.
+//   --send <name> <file>...  sends the files to the server paired as <name>, into its
+//                         Downloads\WinterWolf, and ends
 //   --state <dir>         where this computer keeps its key and the servers it is paired with
 //                         (%LOCALAPPDATA%\WinterWolf\remote-client unless given)
 //
@@ -84,6 +87,7 @@ var keep = false
 var full = false
 var live : FilePath? = null
 var memory = 8
+var gcParallel = 0
 var hold = true
 var noHoldAsked = false
 var events : FilePath? = null
@@ -91,7 +95,9 @@ var remoteName : string? = null
 var pairCode : string? = null
 var address = ""
 var pairName = ""
-var pairPortGiven = 0   // 0: the port after the server's
+var pairPortGiven = 0
+var sendTo : string? = null
+val sending : open List<FilePath> = []   // 0: the port after the server's
 var clientState = stateFolder("remote-client")
 var bad = ""
 
@@ -125,6 +131,7 @@ while (i < arguments.size) {
     "--live" -> { live = FilePath(value); i += 1 }
     "--close-after" -> { closeAfter = value.toIntOrNull() ?: -2; i += 1 }
     "--memory" -> { memory = value.toIntOrNull() ?: 0; i += 1 }
+    "--gc-parallel" -> { gcParallel = value.toIntOrNull() ?: -1; i += 1 }
     "--no-hold" -> {
       hold = false
       noHoldAsked = true
@@ -136,6 +143,12 @@ while (i < arguments.size) {
     "--name" -> { pairName = value; i += 1 }
     "--pair-port" -> { pairPortGiven = value.toIntOrNull() ?: -1; i += 1 }
     "--state" -> { clientState = FilePath(value); i += 1 }
+    "--send" -> {
+      sendTo = value
+      // Everything after the name is a file to send.
+      for (f in arguments.drop(i + 2)) { sending.add(FilePath(f)) }
+      i = arguments.size
+    }
     else -> bad = "'$a' is not an option"
   }
   i += 1
@@ -144,6 +157,7 @@ if (parallel < 1) { bad = "--parallel takes a number from 1" }
 if (closeAfter < -1) { bad = "--close-after takes a number of seconds, or -1" }
 if (timeLimit < 0) { bad = "--time-limit takes a number of seconds" }
 if (memory < 1) { bad = "--memory takes a number of gigabytes from 1" }
+if (gcParallel < 0) { bad = "--gc-parallel takes a number from 1" }
 if (!ww.exists()) { bad = "no ww at $ww" }
 if (tests == null or !tests!!.isDirectory()) { bad = "no tests at ${tests ?: "?"}: give --tests" }
 if (bad != "") { exit(usage(bad)) }
@@ -168,6 +182,19 @@ if (pairCode != null) {
     exit(0)
   } catch (e : IOException) {
     exit(usage("cannot pair: ${e.message}"))
+  }
+}
+
+// Files sent, and nothing else.
+if (sendTo != null) {
+  if (sending.isEmpty()) { exit(usage("--send takes the name of a server paired with, then the files to send")) }
+  try {
+    val server = pairedServers(clientState)[sendTo!!]
+    if (server == null) { exit(usage("no server is paired as '$sendTo'")) }
+    for (placed in sendFiles(server!!, clientKeys(), sending)) { print("sent: $placed") }
+    exit(0)
+  } catch (e : IOException) {
+    exit(usage("cannot send: ${e.message}"))
   }
 }
 
@@ -211,7 +238,8 @@ Suite.checkLimits = ProcessLimits(memory = memory * 1024 * 1024 * 1024, processe
 fun options(s : Setting, w : List<Way>?) : Options {
   val o = Options(ww.absolute, tests!!.absolute)
   if (w != null) { o.ways = w.filter { it in o.ways } }
-  o.parallel = parallel
+  o.parallel = s == Setting.gcStress and gcParallel > 0 ? Math.min(parallel, gcParallel) : parallel
+  o.gcParallel = gcParallel
   o.setting = s
   o.timeLimit = timeLimit
   o.keep = keep
@@ -219,27 +247,15 @@ fun options(s : Setting, w : List<Way>?) : Options {
   o.live = live
   o.remote = target
   o.noHold = noHoldAsked
+  o.events = events
   return o
-}
-
-// Each check's state as it changes, a line of JSON in the --events file (the remote test plan):
-// what a server sends back for the window and the report of the computer that asked for the run.
-val eventsLock = Lock()
-fun tellEvent(item : Item) {
-  val file = events
-  if (file == null) { return }
-  val line = Json.write({"name": item.name, "status": item.status.name, "results": item.results, "running": item.running.toList(),
-                         "seconds": item.seconds, "note": item.note, "measured": item.measured})
-  eventsLock.useKey {
-    try { file!!.appendText(line + "\n") } catch (e : IOException) { }
-  }
 }
 
 // The suite on the console with one setting: true where everything passed.
 suspend fun onConsole(s : Setting, w : List<Way>?) : bool {
   val suite = Suite(options(s, w))
   val chosen = only == null ? suite.items : suite.items.filter { it.name in only!! }
-  suite.run(chosen) { item -> tellEvent(item) }
+  suite.run(chosen) { }
   val (text, ok) = reportOf(chosen)
   print(text)
   if (suite.kept != null) { print("kept: ${suite.kept}") }

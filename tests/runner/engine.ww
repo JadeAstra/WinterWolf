@@ -82,6 +82,9 @@ class Options {
   var tests : FilePath
   var ways : List<Way> = onWindows ? Way.entries : Way.entries.filter { it != Way.program }
   var parallel = 1
+  // At most so many under GC stress, whose checks take more memory (--gc-parallel; the remote
+  // test plan's server on a computer of 16 GB, question 5). 0: as many as `parallel`.
+  var gcParallel = 0
   var setting = Setting.plain
   var timeLimit = 0   // seconds a run of ww may take; 0: as the setting and the build say
   var keep = false    // the folder the checks ran in left, to be looked into (its path in `kept`)
@@ -96,6 +99,9 @@ class Options {
   var full = false
   // Not the machine's one test run at a time (--no-hold), told to a server's runner too.
   var noHold = false
+  // Each check's state as it changes, a line of JSON each (--events): what a server sends back of
+  // a run, from the window or the console (the remote test plan). Null: none.
+  var events : FilePath? = null
   // Where the checks run: here (null), or on a server paired with (--remote).
   var remote : RemoteTarget? = null
 
@@ -213,6 +219,14 @@ class Suite(val options : Options) {
   // Call it from a thread of its own where the caller has other work, a window say.
   suspend fun run(chosen : List<Item>, onChange : (Item) -> unit) throws IOException | ExecutionException {
     stopping = false
+    val told = options.events
+    if (told != null) {
+      val shown = onChange
+      onChange = { item ->
+        tellEvent(told!!, item)
+        shown(item)
+      }
+    }
     val target = options.remote
     if (target != null) {
       runThere(target!!, chosen, onChange)
@@ -270,7 +284,7 @@ class Suite(val options : Options) {
   // the folders the runner reads sent there (only what it has not kept), the runner there run with
   // this run's options, each check's state as it changes there set on the check of that name here,
   // and the live file's lines added to this one's. Stopped, the run there is stopped.
-  private fun runThere(target : RemoteTarget, chosen : List<Item>, onChange : (Item) -> unit) {
+  private suspend fun runThere(target : RemoteTarget, chosen : List<Item>, onChange : (Item) -> unit) {
     for (item in chosen) {
       item.status = Status.waiting
       item.results.clear()
@@ -289,6 +303,15 @@ class Suite(val options : Options) {
     if (options.noHold) { arguments.add("--no-hold") }
     if (chosen.size < items.size) { arguments.addAll(["--only", chosen.map { it.name }.join(",")]) }
     try {
+      // The server brought up to the code here first, built with the ww running this runner; one
+      // that cannot be is said, and the run goes on as the server is.
+      try {
+        updateIfOld(target.server, target.keys, ServerBuild(FilePath(Process.currentCommand()[0]), target.root)) { m ->
+          tell("UPDATED the server on ${target.server.name} to the code here")
+        }
+      } catch (e : Exception) {
+        tell("the server on ${target.server.name} not brought up to date: ${e.message}")
+      }
       val result = remoteRun(target.server, target.keys, runFiles(options.ww, target.root), arguments, { m ->
         if (m["live"] != null) { tell(m["live"] as string) }
         if (m["queued"] != null) { tell("QUEUED on ${target.server.name}: ${m["queued"]} before this run") }
@@ -311,11 +334,23 @@ class Suite(val options : Options) {
           }
         }
       }, { -> stopping })
-      // Checks the runner there never reached (stopped, or it failed before them) stay as they were.
+      // The runner there ended otherwise than with its checks run (1 is a check failed): each it
+      // did not reach fails with what it said, unless the run was stopped here, when they stay
+      // as they were, as a run here stopped leaves them.
       if (result.exitCode != 0 and result.exitCode != 1) {
-        tell("the run on ${target.server.name} ended with exit code ${result.exitCode}: ${result.report.trim().lines().take(3).join(" | ")}")
+        val said = result.report.trim().lines().take(3).join(" | ")
+        tell("the run on ${target.server.name} ended with exit code ${result.exitCode}: $said")
+        if (!stopping) {
+          for (item in chosen) {
+            if (item.status == Status.waiting or item.status == Status.running) {
+              item.status = Status.failed
+              item.results["remote"] = "the runner on ${target.server.name} ended with exit code ${result.exitCode}: $said"
+              onChange(item)
+            }
+          }
+        }
       }
-    } catch (e : IOException) {
+    } catch (e : Exception) {
       tell("the run on ${target.server.name} failed: ${e.message}")
       for (item in chosen) {
         if (item.status == Status.waiting or item.status == Status.running) {
@@ -324,6 +359,15 @@ class Suite(val options : Options) {
           onChange(item)
         }
       }
+    }
+  }
+
+  // A check's state as it is now, a line of JSON added to `file`; the checks' threads take turns.
+  private fun tellEvent(file : FilePath, item : Item) {
+    val line = Json.write({"name": item.name, "status": item.status.name, "results": item.results, "running": item.running.toList(),
+                           "seconds": item.seconds, "note": item.note, "measured": item.measured})
+    lock.useKey {
+      try { file.appendText(line + "\n") } catch (e : IOException) { }
     }
   }
 

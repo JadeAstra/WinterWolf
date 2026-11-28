@@ -7,6 +7,18 @@
 //                                         or with --pair, a pairing code, good for 10 minutes and one
 //                                         computer, taken on the next port
 //
+// In a window where one can open (part 4): where it listens, whom it is paired with, the run going
+// and the last, what it did, a pairing code at a button, and whether it starts at sign-in. Built
+// into a program of its own, the one file the other computer needs:
+//
+//   ww build tests/runner/server.ww --windowed -o ww-test-server.exe
+//
+// Built so, it takes its updates from the runners paired with it (the user, 2026-11-27: "can we
+// give it the ability to receive updates so I don't have to copy over exes?"): a runner whose
+// server code differs from the one this was built of sends it a new build; this one puts it in
+// its own place (renaming itself, which Windows lets a running program be), starts it, and ends
+// once the new one listens, or puts itself back where the new one does not.
+//
 // Options:
 //   --state <dir>     where it keeps its key, those paired with it and the files it was sent
 //                     (%LOCALAPPDATA%\WinterWolf\remote-server, ~/.local/share/... elsewhere)
@@ -15,11 +27,25 @@
 //   --pair            a new pairing code now, as well as those it has
 //   --parallel <n>    the most checks a run has at once (12)
 //   --memory <GB>     the most a check may hold (3)
+//   --gc-parallel <n> the most checks at once under GC stress, whose checks take more (8)
 //   --keep-store <GB> the files kept past a run, the oldest let go of past it (4)
+//   --console         no window: what it does printed
+//   --local           listens on 127.0.0.1 alone, for clients on this computer (a test's server:
+//                     Windows' firewall asks nothing of a program that listens there)
+//   --minimized       its window a button on the taskbar from the start (as it starts at sign-in)
+//   --client-state <dir> where it keeps its key as a client of other computers' servers, and
+//                     those servers (%LOCALAPPDATA%\WinterWolf\remote-client, as run.ww's)
+//   --received <dir>  where the files it is sent go (Downloads\WinterWolf)
+//   --lifetime <s>    ends after so many seconds (a test's server, which an update may start
+//                     again where the test cannot end it)
+//   --install         started at sign-in from now on, minimized, with the options given here (on
+//                     Windows the user's Run key, HKCU\...\CurrentVersion\Run; elsewhere an entry in
+//                     ~/.config/autostart), and ends; --uninstall takes that away
 //
-// It ends when it is ended (Ctrl+C, or its process killed).
+// It ends when it is ended (its window closed, Ctrl+C, or its process killed).
 import "remote".*
 import Crypto.*
+import Jade.*
 
 fun usage(why : string) : int {
   try { Program.errors.println("server.ww: $why") } catch (e : IOException) { }
@@ -32,7 +58,19 @@ var pairPort = -1
 var pairAsked = false
 var parallel = 12
 var memory = 3
+var gcParallel = 8
 var keepStore = 4
+var consoleOnly = false
+var minimized = false
+var install = false
+var uninstall = false
+var lifetime = 0
+var local = false
+var clientState = stateFolder("remote-client")
+var received = receivedFolder()
+// The options given, but those that are not the server's own settings: what an installed start
+// is given again.
+val kept : open List<string> = []
 var bad = ""
 val arguments = Program.arguments
 var i = 0
@@ -40,23 +78,97 @@ while (i < arguments.size) {
   val a = arguments[i]
   val value = i + 1 < arguments.size ? arguments[i + 1] : ""
   when (a) {
-    "--state" -> { state = FilePath(value); i += 1 }
+    "--state" -> { state = FilePath(value).absolute; i += 1 }
     "--port" -> { port = value.toIntOrNull() ?: -1; i += 1 }
     "--pair-port" -> { pairPort = value.toIntOrNull() ?: -2; i += 1 }
     "--pair" -> pairAsked = true
     "--parallel" -> { parallel = value.toIntOrNull() ?: 0; i += 1 }
     "--memory" -> { memory = value.toIntOrNull() ?: 0; i += 1 }
+    "--gc-parallel" -> { gcParallel = value.toIntOrNull() ?: 0; i += 1 }
     "--keep-store" -> { keepStore = value.toIntOrNull() ?: 0; i += 1 }
+    "--console" -> consoleOnly = true
+    "--local" -> local = true
+    "--minimized" -> minimized = true
+    "--install" -> install = true
+    "--lifetime" -> { lifetime = value.toIntOrNull() ?: -1; i += 1 }
+    "--client-state" -> { clientState = FilePath(value).absolute; i += 1 }
+    "--received" -> { received = FilePath(value).absolute; i += 1 }
+    "--uninstall" -> uninstall = true
     else -> bad = "'$a' is not an option"
   }
+  if (a in ["--state", "--port", "--parallel", "--memory", "--keep-store", "--gc-parallel", "--client-state", "--received"]) { kept.addAll([a, value]) }
   i += 1
 }
 if (port < 0 or port > 65535) { bad = "--port takes a port, or 0" }
 if (pairPort < -1 or pairPort > 65535) { bad = "--pair-port takes a port, or 0" }
 if (parallel < 1) { bad = "--parallel takes a number from 1" }
 if (memory < 1) { bad = "--memory takes a number of gigabytes from 1" }
+if (gcParallel < 1) { bad = "--gc-parallel takes a number from 1" }
 if (keepStore < 1) { bad = "--keep-store takes a number of gigabytes from 1" }
+if (lifetime < 0) { bad = "--lifetime takes a number of seconds" }
 if (bad != "") { exit(usage(bad)) }
+
+// ---- Starting at sign-in (part 4) ----
+
+val onWindows = FilePath.separator == "\\"
+val runKey = "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run"
+const startName = "WinterWolf test server"
+val autostart = FilePath(FilePath.home, ".config/autostart/ww-test-server.desktop")
+
+// How this server is started again: itself (a program built of it, or ww and this file), with
+// the options it was given, minimized.
+fun startCommand() : List<string> => Process.currentCommand() + kept + ["--minimized"]
+fun quoted(parts : List<string>) : string => parts.map { it.contains(" ") ? "\"$it\"" : it }.join(" ")
+
+// Whether it starts at sign-in now.
+fun startsAtSignIn() : bool {
+  if (!onWindows) { return autostart.exists() }
+  try {
+    return Process.run(["reg", "query", runKey, "/v", startName]).exitCode == 0
+  } catch (e : Exception) {
+    return false
+  }
+}
+// Makes it start at sign-in, or no longer: what went wrong, or null.
+fun setStartsAtSignIn(on : bool) : string? {
+  try {
+    if (!onWindows) {
+      if (on) {
+        autostart.parent!!.mkdir()
+        autostart.writeText("[Desktop Entry]\nType=Application\nName=$startName\nExec=${quoted(startCommand())}\nX-GNOME-Autostart-enabled=true\n")
+      } else {
+        autostart.deleteIfExists()
+      }
+      return null
+    }
+    val done = on ? Process.run(["reg", "add", runKey, "/v", startName, "/t", "REG_SZ", "/d", quoted(startCommand()), "/f"])
+                  : Process.run(["reg", "delete", runKey, "/v", startName, "/f"])
+    return done.exitCode == 0 ? null : (done.error.trim().isEmpty() ? done.output.trim() : done.error.trim())
+  } catch (e : Exception) {
+    return e.message
+  }
+}
+if (install or uninstall) {
+  val failed = setStartsAtSignIn(install)
+  if (failed != null) { exit(usage("cannot ${install ? "start it" : "stop it starting"} at sign-in: $failed")) }
+  print(install ? "it starts at sign-in now: ${quoted(startCommand())}" : "it no longer starts at sign-in")
+  exit(0)
+}
+
+// A window, where one can open and it is not asked for the console.
+val windowed = !consoleOnly and (onWindows or Program.environment["WAYLAND_DISPLAY"] != null)
+// An error nobody caught is written down, never shown in a box of its own: a box would wait for
+// someone to close it, at a computer nobody may be at.
+Program.onUncaughtError = { e ->
+  try {
+    Program.output.println("an error nobody caught: $e")
+    Program.output.flush()
+  } catch (e2 : IOException) { }
+}
+// What the window shows of what it does, told from any thread (null without one).
+var onSaid : ((string) -> unit)? = null
+var onCode : ((string?) -> unit)? = null
+var onStatus : ((string) -> unit)? = null
 
 val keys = Keys(FilePath(state, "key"), "ww test server ${Program.hostName}")
 val store = FilePath(state, "store")
@@ -68,10 +180,12 @@ val log = Lock()
 // which would otherwise get it only when the buffer fills or the server ends.
 fun say(text : string) {
   log.useKey {
+    val line = "${Instant.now().toString()[0..<19].replace("T", " ")}  $text"
     try {
-      Program.output.println("${Instant.now().toString()[0..<19].replace("T", " ")}  $text")
+      Program.output.println(line)
       Program.output.flush()
     } catch (e : IOException) { }
+    onSaid?.invoke(line)
   }
 }
 
@@ -103,15 +217,20 @@ fun nameOf(certificate : Certificate) : string {
   return found == null ? "a computer paired" : found!!.name
 }
 
-// A pairing code out, taken on `listener`: for 10 minutes, one computer, three wrong tries.
+// A pairing code out, taken on `listener`: for 10 minutes, one computer, three wrong tries. One
+// at a time.
+val pairingOut = Atomic(false)
 fun offerPairing(listener : ServerSocket) {
   val code = newPairingCode()
+  pairingOut.set(true)
   say("pairing code: $code (on port ${listener.localPort}, for 10 minutes and one computer)")
+  onCode?.invoke(code)
   val done = Atomic(false)
   thread(daemon = true) {
     Thread.sleep(10.minutes)
     if (!done.get()) {
       say("the pairing code has run out")
+      done.set(true)
       listener.close()
     }
   }
@@ -147,6 +266,7 @@ fun offerPairing(listener : ServerSocket) {
         s!!.writer.flush()
         say("paired with $name, from ${s!!.remoteAddress}")
         done.set(true)
+        onStatus?.invoke("")
       } catch (e : Exception) {
         if (done.get()) { break }
         if (listener.isClosed) { break }
@@ -156,6 +276,8 @@ fun offerPairing(listener : ServerSocket) {
       }
     }
     try { listener.close() } catch (e : IOException) { }
+    pairingOut.set(false)
+    onCode?.invoke(null)
   }
 }
 
@@ -163,6 +285,8 @@ fun offerPairing(listener : ServerSocket) {
 
 val slot = Lock()
 var running = false
+// The runner's window of the last run, left open with what it gave (where the server has one).
+var lastWindow : Process? = null
 var waiting = 0
 
 // A path as a run gives it: relative, with /, no part . or .. or empty, nothing a system would
@@ -186,13 +310,18 @@ fun trimStore() {
 }
 
 // The runner's arguments as the client gave them, but those the server sets itself.
-fun runnerArguments(asked : List<string>, live : FilePath, events : FilePath, ww : FilePath) : List<string> {
-  val out : open List<string> = ["tests/runner/run.ww", "--console", "--ww", ww.text, "--live", live.text, "--events", events.text, "--memory", "$memory"]
+// In its window, where the server has one (the user, 2026-11-27: "show the runner's window there
+// too"), left open when the run ends with what it gave, until the next; the report written to
+// `report`. On the console otherwise.
+fun runnerArguments(asked : List<string>, live : FilePath, events : FilePath, report : FilePath, ww : FilePath) : List<string> {
+  val out : open List<string> = ["tests/runner/run.ww", "--ww", ww.text, "--live", live.text, "--events", events.text, "--memory", "$memory",
+                                 "--gc-parallel", "$gcParallel"]
+  out.addAll(windowed ? ["--run", "--report", report.text, "--close-after", "-1"] : ["--console"])
   var wanted = parallel
   var j = 0
   while (j < asked.size) {
     val a = asked[j]
-    val takesValue = a in ["--parallel", "--ww", "--tests", "--report", "--live", "--close-after", "--snapshot", "--memory", "--events",
+    val takesValue = a in ["--parallel", "--ww", "--tests", "--report", "--live", "--close-after", "--snapshot", "--memory", "--events", "--gc-parallel",
                            "--remote", "--pair", "--address", "--name", "--state"]
     if (a == "--parallel" and j + 1 < asked.size) { wanted = Math.min(parallel, asked[j + 1].toIntOrNull() ?: parallel) }
     if (takesValue) {
@@ -208,23 +337,42 @@ fun runnerArguments(asked : List<string>, live : FilePath, events : FilePath, ww
 }
 
 suspend fun serve(socket : Socket) {
+  // Where it came from, asked first: once the socket is closed it cannot say (2026-11-27, the
+  // AMD computer: a handshake that failed asked a closed socket, and the error stopped the server).
+  var from = "an address not known"
+  try { from = "${socket.remoteAddress}" } catch (e : IOException) { }
   var tls : TlsSocket? = null
   try {
     tls = TlsSocket.server(socket, TlsServerOptions(keys.identity, clientAuthentication = TlsClientAuthentication.required,
                                                     clientTrust = TrustStore.pinned(paired().map { it.certificate }),
                                                     tickets = false, minimumVersion = TlsVersion.tls13))
-  } catch (e : IOException) {
-    say("refused ${socket.remoteAddress}: ${e.message}")
+  } catch (e : Exception) {
+    say("refused $from: ${e.message}")
     try { socket.close() } catch (e2 : IOException) { }
     return
   }
   val who = nameOf(tls!!.peerCertificates[0])
   val wire = Wire(tls!!)
   try {
-    val asked = wire.receiveJson()
+    var asked = wire.receiveJson()
     if (asked == null) { return }
+    // What it is, for a client that may update it: a program built of the server's code, on
+    // Windows, takes updates; one run from its source does not.
+    if (asked!!["hello"] != null) {
+      wire.sendJson({"hello": 1, "kind": updatable ? "windows-program" : "source", "fingerprint": ownFingerprint()})
+      asked = wire.receiveJson()
+      if (asked == null) { return }
+    }
     if (asked!!["run"] != null) {
       run(wire, who, asked!!)
+    } else if (asked!!["update"] != null and updatable) {
+      update(wire, who, asked!!)
+    } else if (asked!!["files"] != null) {
+      receiveFiles(wire, who, asked!!)
+    } else if (asked!!["quit"] != null) {
+      say("$who: asked to end")
+      wire.sendJson({"quitting": true})
+      exit(0)
     } else {
       wire.sendJson({"failed": "not something asked of this server"})
     }
@@ -276,6 +424,7 @@ suspend fun run(wire : Wire, who : string, asked : Map<string, any?>) throws IOE
     part.moveTo(FilePath(store, h), overwrite = true)
   }
   say("$who: a run of ${entries.size} files, ${missing.size} new: ${arguments.join(" ")}")
+  onStatus?.invoke("Running for $who: ${arguments.join(" ")}")
 
   // Its turn.
   slot.useKey {
@@ -289,6 +438,13 @@ suspend fun run(wire : Wire, who : string, asked : Map<string, any?>) throws IOE
   }
   try {
     wire.sendJson({"started": true})
+    // The last run's window, left open with what it gave, closed: the folder is the new run's.
+    val last = lastWindow
+    if (last != null) {
+      last!!.kill()
+      last!!.waitFor()
+      lastWindow = null
+    }
     val folder = FilePath(runs, "current")
     folder.deleteRecursively()
     folder.mkdir()
@@ -316,7 +472,11 @@ suspend fun run(wire : Wire, who : string, asked : Map<string, any?>) throws IOE
     for (k in Program.environment.names) {
       if (k.upper().startsWith("WW_")) { environment[k] = null }
     }
-    val process = Process([ww!!.text] + runnerArguments(arguments, live, events, ww!!), directory = folder, environment = environment)
+    val report = FilePath(folder, "report.txt")
+    // Ended with the server, however it ends (a tree started with limits is).
+    val process = Process([ww!!.text] + runnerArguments(arguments, live, events, report, ww!!), directory = folder, environment = environment,
+                          limits = ProcessLimits(processes = 2000))
+    if (windowed) { lastWindow = process }
     val output = StringBuilder()
     val errors = StringBuilder()
     val reading = thread { output.append(process.output.readText()) }
@@ -353,38 +513,415 @@ suspend fun run(wire : Wire, who : string, asked : Map<string, any?>) throws IOE
       sentEvents = forward(events, sentEvents, "event")
       sentLive = forward(live, sentLive, "live")
     }
+    // Until it ends, or (in its window, which stays open) its report is written.
     var code : int? = null
-    while (code == null) {
+    while (code == null and !(windowed and report.exists())) {
       code = process.waitFor(200.milliseconds)
       try { sendLive() } catch (e : IOException) { }
     }
-    reading.get()
-    readingErrors.get()
     try { sendLive() } catch (e : IOException) { }
     val wasStopped = stopped.exchange(true)
-    val report = output.toString() + (errors.isEmpty() ? "" : "\n" + errors.toString())
+    var said = ""
+    if (windowed and report.exists()) {
+      // What the window's run gave; its exit code as the console's would be: 1 where a check failed.
+      said = report.readText()
+      val failed = Regex("(\\d+) passed, (\\d+) failed").findAll(said).any { it.groupValues[2] != "0" }
+      code = failed ? 1 : 0
+    } else {
+      reading.get()
+      readingErrors.get()
+      said = output.toString() + (errors.isEmpty() ? "" : "\n" + errors.toString())
+      if (windowed and !wasStopped) {
+        // Its window closed before the run ended: no report, the checks it did not reach not run.
+        code = code == 0 ? 3 : code
+        said = "the runner's window on this computer was closed before the run ended\n" + said
+      }
+    }
     say("$who: the run ended, exit code $code${wasStopped ? " (stopped)" : ""}")
-    wire.sendJson({"done": true, "exit": code!!, "report": report})
+    onStatus?.invoke("Last run, for $who: exit code $code${wasStopped ? " (stopped)" : ""}, ${Instant.now().toString()[11..<16]} UTC")
+    wire.sendJson({"done": true, "exit": code!!, "report": said})
   } finally {
     slot.useKey { running = false }
     try { trimStore() } catch (e : Exception) { say("the store not trimmed: ${e.message}") }
   }
 }
 
+// ---- Files sent to it ----
+
+// What it was sent, told to the window (null without one).
+var onReceived : ((List<string>) -> unit)? = null
+
+// A name for a file sent, in `folder`: its own, or with (2), (3)... before its extension where one
+// is there already. Only the name of what was sent is taken, never a path in it.
+fun freeName(folder : FilePath, sent : string) : FilePath {
+  val name = FilePath(sent.replace("\\", "/")).name
+  val plain = name.isEmpty() or name == "." or name == ".." ? "file" : name
+  var candidate = FilePath(folder, plain)
+  var n = 2
+  while (candidate.exists()) {
+    val dot = plain.lastIndexOf(".")
+    candidate = FilePath(folder, dot > 0 ? "${plain[..<dot]} ($n)${plain[dot..]}" : "$plain ($n)")
+    n++
+  }
+  return candidate
+}
+
+// The files a paired computer sends, each written a piece at a time into the received folder.
+fun receiveFiles(wire : Wire, who : string, asked : Map<string, any?>) throws IOException {
+  val folder = received
+  folder.mkdir()
+  val placed : open List<string> = []
+  for (e in asked["files"] as List<any?>) {
+    val m = e as Map<string, any?>
+    val size = m["size"] as int
+    val target = freeName(folder, m["name"] as string)
+    // A file not sent whole is not left behind, empty or in part (the user's first minidump sent
+    // left one of 0 bytes, 2026-11-27).
+    try {
+      RandomAccessFile(target, "rw").use { w ->
+        var got = 0
+        while (got < size) {
+          val piece = wire.receive()
+          if (piece == null) { throw IOException("the connection ended within ${target.name}") }
+          w.writeAt(got, piece!!)
+          got += piece!!.size
+        }
+      }
+    } catch (e : Exception) {
+      try { target.deleteIfExists() } catch (e2 : IOException) { }
+      throw e
+    }
+    placed.add(target.text)
+  }
+  say("$who sent ${placed.size == 1 ? "a file" : "${placed.size} files"}: ${placed.map { FilePath(it).name }.join(", ")}, in $folder")
+  onReceived?.invoke(placed)
+  wire.sendJson({"received": placed})
+}
+
+// ---- Updates (part 4) ----
+
+// Whether it takes updates: a program built of server.ww, on Windows (run as ww and its source,
+// the client's code is the code it runs already).
+val updatable = onWindows and Process.currentCommand().size == 1
+val me = FilePath(Process.currentCommand()[0]).absolute
+val fingerprintFile = FilePath(me.parent!!, me.nameWithoutExtension + ".fingerprint")
+// The fingerprint of the code it was built of, as the runner that sent it said (none for one
+// copied by hand).
+fun ownFingerprint() : string {
+  try { return fingerprintFile.exists() ? fingerprintFile.readText().trim() : "" } catch (e : IOException) { return "" }
+}
+
+// A new build of itself, taken and put in its place, once no run is going.
+suspend fun update(wire : Wire, who : string, asked : Map<string, any?>) throws IOException {
+  val hash = asked["update"] as string
+  val size = asked["size"] as int
+  val pieces : open List<Bytes> = []
+  var got = 0
+  while (got < size) {
+    val piece = wire.receive()
+    if (piece == null) { throw IOException("the connection ended within the update") }
+    pieces.add(piece!!)
+    got += piece!!.size
+  }
+  val data = Bytes(got)
+  var at = 0
+  for (p in pieces) {
+    data.copyFrom(p, 0, 1, at, 1, p.size)
+    at += p.size
+  }
+  if (Sha256.hash(data).toHex() != hash) { throw IOException("an update whose bytes are not its hash") }
+  val fresh = FilePath(me.parent!!, me.nameWithoutExtension + ".new.exe")
+  fresh.writeBytes(data)
+  slot.useKey {
+    waitUntil { !running }
+    running = true   // no run starts now
+  }
+  say("$who: an update, ${data.size} bytes: starting it")
+  wire.sendJson({"updating": true})
+  restartAs(fresh, asked["fingerprint"] as string)
+}
+
+// Puts `fresh` in this program's place and starts it, with the options this one was given; ends
+// once it listens. Where it does not within 30 s, this one is put back and started again.
+suspend fun restartAs(fresh : FilePath, fingerprint : string) {
+  val old = FilePath(me.parent!!, me.nameWithoutExtension + ".old.exe")
+  try { old.deleteIfExists() } catch (e : IOException) { }
+  // Kept going while it waits: with its listener closed, nothing else may (on the console, where
+  // no window does; 2026-11-27, it ended before the new one was seen, the fingerprint unwritten).
+  thread { Thread.sleep(45.seconds) }
+  val before = ownFingerprint()
+  try {
+    listener.close()
+    me.moveTo(old, overwrite = true)
+    fresh.moveTo(me)
+    // What the new one was built of, written before it starts: it answers with it at once.
+    fingerprintFile.writeText(fingerprint + "\n")
+    val started = Process([me.text] + Program.arguments, output = Stream.discard, error = Stream.discard)
+    val until = clock() + 30.0
+    while (clock() < until) {
+      try {
+        val probe = Socket()
+        probe.connect("127.0.0.1", port, 2.seconds)
+        probe.close()
+        say("the new server listens: this one ends")
+        exit(0)
+      } catch (e : IOException) {
+        Thread.sleep(500.milliseconds)
+      }
+    }
+    say("the new server did not listen within 30 s: this one put back")
+    started.kill()
+    me.deleteIfExists()
+    old.moveTo(me)
+    fingerprintFile.writeText(before + "\n")
+    Process([me.text] + Program.arguments, output = Stream.discard, error = Stream.discard)
+    exit(0)
+  } catch (e : IOException) {
+    say("the update could not be put in place: ${e.message}")
+    exit(1)
+  }
+}
+
 // ---- Listening ----
 
-val listener = ServerSocket(port)
+// Its port, tried again for 10 s: where it was just let go of (an update), the system may not
+// give it at once.
+suspend fun listen() : ServerSocket {
+  val until = clock() + 10.0
+  while (true) {
+    try {
+      return local ? ServerSocket(port, bindAddress = "127.0.0.1") : ServerSocket(port)
+    } catch (e : IOException) {
+      if (clock() >= until) { throw e }
+      Thread.sleep(250.milliseconds)
+    }
+  }
+}
+val listener = listen()
+if (lifetime > 0) {
+  thread(daemon = true) {
+    Thread.sleep(lifetime.seconds)
+    say("its lifetime is over: it ends")
+    exit(0)
+  }
+}
+var addresses : List<string> = []
+try { addresses = Dns.lookup(Program.hostName).filter { !it.isLoopback and it.isIpv4 }.map { "$it" } } catch (e : IOException) { }
+// A pairing code out now, where none is.
+fun pairNow() {
+  if (pairingOut.get()) { return }
+  try {
+    val at = pairPort == -1 ? listener.localPort + 1 : pairPort
+    offerPairing(local ? ServerSocket(at, bindAddress = "127.0.0.1") : ServerSocket(at))
+  } catch (e : IOException) {
+    say("cannot take pairings: ${e.message}")
+  }
+}
+// Connections taken on a thread of their own; the window, where there is one, keeps the program
+// going, and closing it ends it.
+thread(daemon = windowed) {
+  while (!listener.isClosed) {
+    try {
+      val s = listener.accept()
+      thread(daemon = true) { serve(s) }
+    } catch (e : Exception) {
+      if (!listener.isClosed) { say("a connection not taken: ${e.message}") }
+    }
+  }
+}
+
+if (windowed) {
+  // ---- The window (part 4) ----
+  val where = Label("Listening on port ${listener.localPort}" + (addresses.isEmpty() ? "" : ", at ${addresses.join(", ")}") + " (${Program.hostName})")
+  val pairedWith = Label("")
+  val status = Label("No run yet")
+  val codeText = Label("")
+  val logModel = SharedTextModel("")
+  val logArea = TextArea(logModel)
+  logArea.readOnly = true
+  logArea.wrap = true
+  val said : open List<string> = []
+  val signIn = CheckBox("Start at sign-in, minimized", startsAtSignIn())
+  // Sending files to another computer's server, which this one is paired with as a client.
+  fun clientKeys() : Keys => Keys(FilePath(clientState, "key"), "ww test server ${Program.hostName} as a client")
+  // Those paired with, but never this computer's own server (paired with by mistake, as the user
+  // did on 2026-11-27 with the address and code this window shows).
+  fun isOwn(server : RemoteServer) : bool => server.certificate.der == keys.certificate.der
+  fun targets() : List<string> {
+    try {
+      return pairedServers(clientState).values.filter { !isOwn(it) }.map { it.name }.toList().sorted()
+    } catch (e : Exception) {
+      say("cannot read the servers paired with, in $clientState: ${e.message}")
+      return []
+    }
+  }
+  val sendTo = ComboBox(targets(), 0)
+  val sendLabel = Label("")
+  fun showTargets() {
+    val now = targets()
+    sendTo.items = now
+    if ((sendTo.selected < 0 or sendTo.selected >= now.size) and now.isNotEmpty()) { sendTo.show(0) }
+    sendLabel.text = now.isEmpty() ? "To send files from this computer, pair it below with the other computer's server." : "Send to:"
+  }
+  showTargets()
+  fun send(files : List<FilePath>) {
+    val names = targets()
+    if (names.isEmpty()) {
+      say("no computer to send files to: pair with its server first (none kept in ${FilePath(clientState, "servers.json")})")
+      return
+    }
+    if (sendTo.selected < 0 or sendTo.selected >= names.size) {
+      showTargets()
+      if (sendTo.selected < 0 or sendTo.selected >= names.size) {
+        say("choose the computer to send to under Send to (${names.join(", ")})")
+        return
+      }
+    }
+    val name = names[sendTo.selected]
+    say("sending ${files.map { it.name }.join(", ")} to $name…")
+    thread(daemon = true) {
+      try {
+        val server = pairedServers(clientState)[name]!!
+        val placed = sendFiles(server, clientKeys(), files)
+        say("sent to $name: ${placed.join(", ")}")
+      } catch (e : Exception) {
+        say("cannot send to $name: ${e.message}")
+      }
+    }
+  }
+  val pairAddress = SharedTextModel("")
+  val pairCode = SharedTextModel("")
+  val pairName = SharedTextModel("")
+  fun pairWithServer() {
+    val address = pairAddress.text.trim()
+    val code = pairCode.text.trim()
+    val name = pairName.text.trim()
+    if (address == "" or code == "" or name == "") {
+      say("to pair with a server: its address (host or host:port), the code its window shows, and a name for it")
+      return
+    }
+    thread(daemon = true) {
+      try {
+        var host = address
+        var at = remotePort
+        val colon = address.lastIndexOf(":")
+        if (colon > 0) {
+          host = address[..<colon]
+          at = address[colon + 1..].toIntOrNull() ?: remotePort
+        }
+        val own = host.lower() in ["127.0.0.1", "::1", "localhost", Program.hostName.lower()] + addresses
+        if (own and at == listener.localPort) {
+          say("$address is this computer's own server: give the other computer's address and the code its server window shows")
+          return@thread
+        }
+        val theirs = pair(code, host, at + 1, at, name, clientKeys(), clientState)
+        if (isOwn(pairedServers(clientState)[name]!!)) {
+          say("$address is this computer's own server: give the other computer's address and the code its server window shows")
+          return@thread
+        }
+        say("paired with $theirs as $name, at $host:$at: files can be sent to it (kept in ${FilePath(clientState, "servers.json")})")
+        EventLoop.post {
+          pairCode.setText("")
+          showTargets()
+        }
+      } catch (e : Exception) {
+        say("cannot pair with $address: ${e.message}")
+      }
+    }
+  }
+  fun showPaired() {
+    var names : List<string> = []
+    try { names = paired().map { it.name } } catch (e : IOException) { }
+    pairedWith.text = names.isEmpty() ? "Paired with no computer yet: pair one to send it runs" : "Paired with ${names.join(", ")}"
+  }
+  showPaired()
+  signIn.onChange = { on ->
+    val failed = setStartsAtSignIn(on)
+    if (failed != null) {
+      say("cannot change starting at sign-in: $failed")
+      signIn.checked = startsAtSignIn()
+    } else {
+      say(on ? "it starts at sign-in now" : "it no longer starts at sign-in")
+    }
+  }
+  onSaid = { line ->
+    EventLoop.post {
+      said.add(line)
+      if (said.size > 300) { said.removeFirst() }
+      logModel.setText(said.join("\n"))
+    }
+  }
+  onCode = { code ->
+    EventLoop.post {
+      codeText.text = code == null ? "" : "Pairing code: $code   (on the other computer: run.ww --pair $code --address ${addresses.firstOrNull() ?: Program.hostName} --name <a name>)"
+    }
+  }
+  onReceived = { placed -> say("received files are in ${received}") }
+  onStatus = { text ->
+    EventLoop.post {
+      if (text != "") { status.text = text }
+      showPaired()
+    }
+  }
+  val ui = grid {
+    insets = Insets(10, 10, 10, 10)
+    hgap = 8
+    vgap = 8
+    row { cell(Component(where), colSpan = 2, fill = Fill.horizontal, weightX = 1.0) }
+    row { cell(Component(pairedWith), colSpan = 2, fill = Fill.horizontal, weightX = 1.0) }
+    row { cell(Component(status), colSpan = 2, fill = Fill.horizontal, weightX = 1.0) }
+    row {
+      cell(button("Pair a computer") { pairNow() })
+      cell(Component(codeText), fill = Fill.horizontal, weightX = 1.0)
+    }
+    row { cell(scroll(Component(logArea)), colSpan = 2, fill = Fill.both, weightX = 1.0, weightY = 1.0) }
+    row {
+      cell(grid {
+        hgap = 8
+        row {
+          cell(Component(sendLabel))
+          cell(Component(sendTo).preferredSize(Size(160, 26)))
+          cell(button("Send a file…") {
+            Jade.fileDialog.open("A file to send", []) { path -> if (path != null) { send([FilePath(path!!)]) } }
+          })
+          cell(label("or drop files on this window"))
+          cell(label(""), weightX = 1.0)
+          cell(button("Open received files") {
+            try {
+              received.mkdir()
+              Process(onWindows ? ["explorer", received.text] : ["xdg-open", received.text], output = Stream.discard, error = Stream.discard)
+            } catch (e : IOException) { say("cannot open ${received}: ${e.message}") }
+          })
+        }
+      }, colSpan = 2, fill = Fill.horizontal, weightX = 1.0)
+    }
+    row {
+      cell(grid {
+        hgap = 8
+        row {
+          cell(label("Pair with another computer's server:"))
+          cell(label("its address"))
+          cell(Component(TextField(pairAddress)).preferredSize(Size(150, 26)))
+          cell(label("the code it shows"))
+          cell(Component(TextField(pairCode)).preferredSize(Size(210, 26)))
+          cell(label("name"))
+          cell(Component(TextField(pairName)).preferredSize(Size(90, 26)))
+          cell(button("Pair") { pairWithServer() })
+        }
+      }, colSpan = 2, fill = Fill.horizontal, weightX = 1.0)
+    }
+    row { cell(Component(signIn), colSpan = 2) }
+  }
+  val window = Window(ui, title = "WinterWolf test server", initialWidth = 900, initialHeight = 560,
+                      onFilesDropped = { files -> send(files.filter { it.isFile() }) })
+  window.show()
+  if (minimized) { window.minimize() }
+}
+
 say("ww test server, listening on port ${listener.localPort}")
-try {
-  val addresses = Dns.lookup(Program.hostName).filter { !it.isLoopback }.map { "$it" }
-  if (addresses.isNotEmpty()) { say("this computer: ${Program.hostName}, ${addresses.join(", ")}") }
-} catch (e : IOException) { }
+if (addresses.isNotEmpty()) { say("this computer: ${Program.hostName}, ${addresses.join(", ")}") }
 if (paired().isEmpty() or pairAsked) {
-  offerPairing(ServerSocket(pairPort == -1 ? listener.localPort + 1 : pairPort))
+  pairNow()
 } else {
   say("paired with ${paired().map { it.name }.join(", ")}")
-}
-while (true) {
-  val s = listener.accept()
-  thread(daemon = true) { serve(s) }
 }

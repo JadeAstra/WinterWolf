@@ -2,7 +2,8 @@
 // server a program of its own (tests/runner/server.ww), paired with by the code it shows (a wrong
 // code refused), sent a small checkout of a runner and its tests, which it runs there; sent again,
 // nothing travels; one file changed, that file alone; a check that fails is reported; a run asked
-// to stop is ended; a client not paired is refused.
+// to stop is ended; a client not paired is refused. Files sent to it land in its received folder,
+// whole, a second of the same name beside the first.
 // from source only: it starts tests/runner/server.ww, next to this file
 import "runner/remote".*
 
@@ -11,7 +12,9 @@ val tests = FilePath(Process.currentCommand()[1]).absolute.parent!!
 val dir = FilePath.createTempDirectory("ww-remote")
 
 // The server, its state in a folder of its own, on ports any.
-val server = Process([ww, FilePath(tests, "runner/server.ww").text, "--state", FilePath(dir, "server").text, "--port", "0", "--pair-port", "0"],
+val received = FilePath(dir, "received")
+val server = Process([ww, FilePath(tests, "runner/server.ww").text, "--state", FilePath(dir, "server").text, "--port", "0", "--pair-port", "0", "--console", "--local",
+                      "--received", received.text],
                      directory = dir, limits = ProcessLimits(processes = 64))   // ended with this test, however it ends
 fun after(line : string, mark : string, until : string) : string {
   val from = line.indexOf(mark) + mark.size
@@ -100,6 +103,21 @@ try {
 } catch (e : IOException) {
   print("refused")                                            // expect: refused
 }
+
+// Files sent: two of one name and one of more than a piece (a megabyte).
+val outbox = FilePath(dir, "outbox")
+FilePath(outbox, "b").mkdir()
+FilePath(outbox, "note.txt").writeText("first")
+FilePath(outbox, "b/note.txt").writeText("second")
+val big = Bytes(1_500_000)
+for (i in 0..<big.size) { big[i] = (i * 31 % 251).toByte() }
+FilePath(outbox, "big.bin").writeBytes(big)
+val placed = sendFiles(there, keys, [FilePath(outbox, "note.txt"), FilePath(outbox, "b/note.txt"), FilePath(outbox, "big.bin")])
+print(placed.map { FilePath(it).name })                         // expect: ["note.txt", "note (2).txt", "big.bin"]
+print(FilePath(received, "note.txt").readText(), FilePath(received, "note (2).txt").readText(), FilePath(received, "big.bin").readBytes() == big)
+// expect: first second true
+try { sendFiles(there, stranger, [FilePath(outbox, "note.txt")]) } catch (e : IOException) { print("refused") }   // expect: refused
+print(received.list().size)                                    // expect: 3
 
 server.kill()
 server.waitFor()
