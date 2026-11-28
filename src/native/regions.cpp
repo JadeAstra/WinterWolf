@@ -42,6 +42,7 @@
 #include "../bytecode.h"
 #include "../value.h"
 #include "native.h"
+#include "ssa.h"
 
 namespace ww::native {
 
@@ -8358,6 +8359,129 @@ struct Region {
         }
         return out;
     }
+    // Whether every step the region may run writes nothing but the frame's slots, the region's
+    // context and registers (WW_SSA=compare runs such a region by both tiers from the same frame):
+    // arithmetic, comparisons and jumps, slots and cells loaded and stored, lists, fields and
+    // globals read. A step not named here (a list set, a field set, an iterator moved on, a box
+    // made, a loop template, a call of C++ that may do more) makes it not one.
+    bool frameOnly() const {
+        static const std::set<std::string> reads = {
+            "setik", "deci", "movi", "addwi", "addwik", "addi", "subi", "muli", "addik", "addikr", "subik", "subikr", "mulik", "mulikr", "inci", "divi", "modi",
+            "divik", "modik", "andi", "ori", "xori", "waddi", "wsubi", "wmuli", "shli", "shri", "ushri", "negi", "mini", "maxi", "andik", "orik", "xorik",
+            "waddik", "wsubik", "wmulik", "shlik", "shrik", "ushrik", "ushr32", "chkdivi", "chkshift", "chkbyte", "absi", "rcntae", "rcntai", "rcntde", "rcntdi",
+            "jgeii", "jneii", "jnltii", "jnleii", "jngtii", "jngeii", "jneqii", "jeqii", "jnltik", "jnleik", "jngtik", "jngeik", "jneqik", "jeqik",
+            "loopltii", "loopleii", "loopgtii", "loopgeii", "loopeqii", "loopneii", "loopltik", "loopleik", "loopgtik", "loopgeik", "loopeqik", "loopneik",
+            "ltii", "leii", "gtii", "geii", "eqii", "ltik", "leik", "gtik", "geik", "eqik", "jfalse", "jtrue", "notflag", "noflag", "isnull", "loadflag",
+            "loadi", "storei", "storeby", "storeb", "nullslot", "poisonslot", "copyslot", "chki", "chkf", "chkint", "chkbyk", "chklist", "homesi", "homeli",
+            "jump", "safepoint", "loopback", "ret", "addf", "subf", "mulf", "divf", "addfk", "subfk", "mulfk", "divfk", "addfkr", "subfkr", "mulfkr", "divfkr",
+            "movf", "negf", "absf", "sqrtf", "minf", "maxf", "setfk", "cvtif", "cvtfi", "floori", "ceili", "roundi", "ltff", "leff", "gtff", "geff", "eqff",
+            "ltfk", "lefk", "gtfk", "gefk", "eqfk", "jnltff", "jnleff", "jngtff", "jngeff", "jneqff", "jnltfk", "jnlefk", "jngtfk", "jngefk", "jneqfk", "jgtfk",
+            "jlefk", "loadf", "storef", "homesf", "homelf", "ctxsf", "ctxlf", "ctxsi", "ctxli", "numf", "hidxf", "hidxfk", "hidxw", "hidxwk", "hidxbool",
+            "hidxn16s", "hidxn16u", "hidxn32s", "hidxn32u", "hidxnk16s", "hidxnk16u", "hidxnk32s", "hidxnk32u", "ctxk", "storew", "idxf", "idxfk", "idxw",
+            "idxwk", "sizew", "getpi", "getpf", "notnull", "getg", "clsflag", "hgetpi", "hgetpf", "lookw", "lookf", "hidxpb", "hidxpi", "hidxpf",
+            "hidxp2i", "hidxp2w", "hidxp2h", "setnull", "settrue", "setfalse"};
+        auto pure = [&](const LOp& l) { return reads.count(l.stem) != 0; };
+        for (const LOp& l : prologue)
+            if (!pure(l)) return false;
+        for (const LOp& l : headOps)
+            if (!pure(l)) return false;
+        for (size_t i = 0; i < ins.size(); i++) {
+            if (!in[i].known) continue;
+            for (const LOp& l : results[i].ops)
+                if (!pure(l)) return false;
+            for (const ExitPoint& e : results[i].exits)
+                for (const LOp& l : e.stores)
+                    if (!pure(l)) return false;
+        }
+        return true;
+    }
+
+    // ---- The region as the SSA tier takes it (emitter plan part S, ssa.h) ----
+
+    // The step a way in checks a slot with before it loads `reg` from it ("" none), as loads()
+    // below; "?" where the slot is of two kinds there (the first tier refuses such a region). The
+    // VM's way in (`fromVm`), or the region's own way back in, its stores just made.
+    static std::string loadCheck(const State& st, const Reg& reg, bool fromVm) {
+        const K k = st.kind(reg.slot);
+        const uint16_t w = static_cast<uint16_t>(k.bits & ~kEntry);
+        if (w == 0 || (!fromVm && !(k.bits & kEntry))) return "";
+        const char* check = reg.cls == CF ? (w == kFloat ? "chkf" : nullptr)
+                            : w == kInt   ? "chkint"
+                            : w == kByte  ? "chkbyk"
+                            : (w & ~kWholes) == 0 ? "chki"
+                                                  : nullptr;
+        return check != nullptr ? check : (k.bits & kEntry) ? "?" : "";
+    }
+    static ssa::Reg ssaReg(const Reg& r) { return ssa::Reg{r.slot, static_cast<uint8_t>(r.cls == CF ? ssa::Float : ssa::Int)}; }
+    static ssa::Step ssaStep(const LOp& l) {
+        ssa::Step s;
+        s.stem = l.stem;
+        for (const Reg& r : l.named) s.named.push_back(ssaReg(r));
+        for (const Reg& r : l.uses) s.uses.push_back(ssaReg(r));
+        for (const Reg& r : l.defs) s.defs.push_back(ssaReg(r));
+        s.ki = l.ki;
+        s.kf = l.kf;
+        s.slot = l.slot;
+        s.slot2 = l.slot2;
+        s.ret = l.ret;
+        s.jumpTo = l.jumpTo;
+        s.jumpExit = l.jumpExit;
+        s.exit = l.exit;
+        s.pastTest = l.pastTest;
+        return s;
+    }
+    // The region with its steps final, before its registers are given (makeRegionsTimed).
+    ssa::Region forSsa() const {
+        ssa::Region out;
+        out.name = f.name + "@" + std::to_string(ins.empty() ? 0 : ins[0].at);
+        out.contextSlot = f.nativeContextSlot > 0 ? f.nativeContextSlot : -1;
+        std::set<int> ways(entries.begin(), entries.end());
+        ways.insert(0);
+        for (size_t i = 0; i < ins.size(); i++) {
+            ssa::Instruction x;
+            x.at = ins[i].at;
+            x.known = in[i].known;
+            out.perRound.push_back(perRound(i));
+            if (x.known) {
+                const Result& res = results[i];
+                for (const LOp& l : res.ops) x.steps.push_back(ssaStep(l));
+                for (const ExitPoint& e : res.exits) {
+                    ssa::Exit ex;
+                    ex.at = e.at;
+                    ex.top = e.state.top;
+                    ex.miss = e.miss;
+                    ex.toEntry = e.toEntry;
+                    for (const LOp& l : e.stores) ex.stores.push_back(ssaStep(l));
+                    if (e.toEntry >= 0) ways.insert(e.toEntry);
+                    x.exits.push_back(std::move(ex));
+                }
+                x.fallsThrough = res.fallsThrough;
+                x.fallExit = res.fallExit;
+            }
+            out.ins.push_back(std::move(x));
+        }
+        for (const LOp& l : prologue) out.prologue.push_back(ssaStep(l));
+        out.relookAtWays = relookAtWays;
+        for (const LOp& l : headOps) out.headOps.push_back(ssaStep(l));
+        for (int e : ways) {
+            if (e < 0 || static_cast<size_t>(e) >= ins.size()) continue;
+            ssa::Entry en;
+            en.ins = e;
+            en.at = ins[static_cast<size_t>(e)].at;
+            en.top = in[static_cast<size_t>(e)].top;
+            if (in[static_cast<size_t>(e)].known)
+                for (const Reg& reg : liveAt(e))
+                    en.loads.push_back(ssa::Load{ssaReg(reg), loadCheck(in[static_cast<size_t>(e)], reg, true), loadCheck(in[static_cast<size_t>(e)], reg, false)});
+            en.way = e == 0 || entries.count(e) > 0;
+            out.entries.push_back(std::move(en));
+        }
+        out.intRegisters = kIntRegisters;
+        out.floatRegisters = kFloatRegisters;
+        out.flagRegister = kFlagRegister;
+        out.flagSlot = kFlagSlot;
+        return out;
+    }
+
     static bool isCall(Op op) {
         switch (op) {
             case Op::Call:
@@ -8381,20 +8505,25 @@ struct Region {
 // ---- Making the machine code ----
 
 // What a way in loads: each register it reads before writing, from its slot. Where the region
-// takes a slot as entered to hold what it made there on another way (an int, a float, a byte),
-// the slot is checked to hold that first, and the region leaves at once where it does not (to
-// `leave`): what it made may rest on a guess, which says nothing of what it is entered with.
-void loads(Assembler& a, const Region& r, int entry, std::vector<std::string>* names, int leave) {
+// takes a slot to hold what it made there (an int, a float, a byte), the slot is checked to hold
+// that first, and the region leaves at once where it does not (to `leave`): what it made may rest
+// on a guess, which says nothing of what it is entered with. Also where the region alone made it
+// so (2026-11-28, found by tools/fuzz/fuzz.ww): the VM takes a way in wherever it comes to it, not
+// only from the island before it; where the region left at a guess that missed, the VM went its
+// own way (an int divided where the region had divided floats) and may come to the way in with
+// another kind in the slot.
+void loads(Assembler& a, const Region& r, int entry, std::vector<std::string>* names, int leave, bool fromVm = true) {
     const State& st = r.in[static_cast<size_t>(entry)];
     for (const Reg& reg : r.liveAt(entry)) {
         const K k = st.kind(reg.slot);
         const uint16_t w = static_cast<uint16_t>(k.bits & ~kEntry);
-        if (!(k.bits & kEntry) || w == 0) continue;
+        if (w == 0) continue;
         const char* check = reg.cls == CF ? (w == kFloat ? "chkf" : nullptr)
                             : w == kInt   ? "chkint"
                             : w == kByte  ? "chkbyk"
                             : (w & ~kWholes) == 0 ? "chki"
                                                   : nullptr;
+        if (!(k.bits & kEntry) && (check == nullptr || !fromVm)) continue;  // (two kinds the region made, or its own way back in: unchecked)
         if (check == nullptr) throw std::runtime_error("a slot of two kinds at a way in");
         if (names != nullptr) names->push_back(check);
         Step& c = a.add(check);
@@ -8610,7 +8739,7 @@ std::vector<std::pair<uint32_t, void*>> make(Region& r, std::vector<std::string>
                 st.slot = l.slot;
                 st.slot2 = l.slot2;
             }
-            loads(a, r, e.toEntry, names, leaveAt(e.toEntry));
+            loads(a, r, e.toEntry, names, leaveAt(e.toEntry), false);
         }
     }
     doing = -1;
@@ -8627,7 +8756,7 @@ std::vector<std::pair<uint32_t, void*>> make(Region& r, std::vector<std::string>
             st.slot2 = l.slot2;
         }
         if (o.exit->toEntry >= 0) {
-            loads(a, r, o.exit->toEntry, names, leaveAt(o.exit->toEntry));
+            loads(a, r, o.exit->toEntry, names, leaveAt(o.exit->toEntry), false);
             add("jump").jump = labels[static_cast<size_t>(o.exit->toEntry)];
         } else {
             if (names != nullptr) names->push_back("[to " + std::to_string(o.exit->at) + " top " + std::to_string(o.exit->state.top) + "]");
@@ -8836,7 +8965,7 @@ int functionHeadOf(const FunctionProto& f, const std::vector<Ins>& all, const st
 double phaseTimes[4] = {};  // each phase's time, for WW_TIME_NATIVE
 // Of the registers' phase: colouring, spilling, liveness found again; then the code made; and how
 // many spills (2026-11-17).
-double registerTimes[4] = {};
+double registerTimes[5] = {};  // (and the SSA tier's regions made, 4)
 long spillCount = 0;
 long refusals = 0;
 double seenTime = 0;  // taking what the program holds (takeSeen), on the core running it
@@ -8850,6 +8979,7 @@ struct NativeTimes {
             std::fprintf(stderr, "  hints %.1f, analysis %.1f, liveness %.1f, registers %.1f ms; %ld refused; setup %.1f ms\n", phaseTimes[0] * 1000, phaseTimes[1] * 1000, phaseTimes[2] * 1000, phaseTimes[3] * 1000, refusals, setupTime * 1000);
             std::fprintf(stderr, "  of registers: colouring %.1f, spilling %.1f, liveness again %.1f ms (%ld spills); the code made %.1f ms\n", registerTimes[0] * 1000,
                          registerTimes[1] * 1000, registerTimes[2] * 1000, spillCount, registerTimes[3] * 1000);
+            if (registerTimes[4] > 0) std::fprintf(stderr, "  the SSA tier's regions made: %.1f ms\n", registerTimes[4] * 1000);
         }
         if (std::getenv("WW_TIME_NATIVE") != nullptr) std::fprintf(stderr, "  what the program held, taken: %.2f ms, %ld objects\n", seenTime * 1000, seenObjects);
         if (std::getenv("WW_TIME_NATIVE") != nullptr) std::fprintf(stderr, "native code: %ld functions, %.1f ms making regions\n", functions, seconds * 1000);
@@ -9013,28 +9143,55 @@ void makeRegionsTimed(FunctionProto& f, const NativeSeen& seen, uint32_t head, s
                 registerTimes[k] += std::chrono::duration<double>(std::chrono::steady_clock::now() - s0).count();
                 return result;
             };
-            // (Colouring, spilling and liveness again timed together, as part 0, for WW_TIME_NATIVE.)
-            const bool given = part(0, [&] {
-                return r.allocate([&] {
-                    spillCount++;
-                    if (dumping) {
-                        std::fprintf(stderr, "== %s: kept in their slots:", f.name.c_str());
-                        for (const Reg& s : r.spilled) std::fprintf(stderr, " %d%s", s.slot, s.cls == CF ? "f" : "");
-                        std::fprintf(stderr, "; in registers on the hot path only:");
-                        for (const Reg& s : r.splitValues)
-                            if (!r.spilled.count(s)) std::fprintf(stderr, " %d%s", s.slot, s.cls == CF ? "f" : "");
-                        std::fprintf(stderr, "\n");
-                    }
-                });
-            });
-            if (!given) refuse("more values at once than registers, and none can be kept in its slot");
-            lap(3);
+            // The SSA tier (emitter plan part S): given the region as it now is, where WW_SSA asks.
+            // Made by it (a region that does not count what it runs), it is the one gone into, and
+            // the first tier's is made too, kept behind it (WW_SSA=on): past its misses' limit, the
+            // VM goes into that one (VM::nativeEnter). WW_SSA=only: the SSA tier's alone.
             std::vector<std::string> names;
-            const auto ways = part(3, [&] { return make(r, dumping ? &names : nullptr); });
+            std::vector<std::pair<uint32_t, void*>> ways, behind;
+            const bool bySsa = (ssa::mode() == ssa::Mode::On || ssa::mode() == ssa::Mode::Only || ssa::mode() == ssa::Mode::Compare) && !r.counting;
+            const bool writesFrameOnly = r.frameOnly();
+            if (bySsa) ways = part(4, [&] { return ssa::make(r.forSsa(), dumping, dumping ? &names : nullptr); });
+            else if (ssa::mode() != ssa::Mode::Off) ssa::take(r.forSsa(), dumping);
+            auto firstTier = [&] {
+                // (Colouring, spilling and liveness again timed together, as part 0, for WW_TIME_NATIVE.)
+                const bool given = part(0, [&] {
+                    return r.allocate([&] {
+                        spillCount++;
+                        if (dumping) {
+                            std::fprintf(stderr, "== %s: kept in their slots:", f.name.c_str());
+                            for (const Reg& s : r.spilled) std::fprintf(stderr, " %d%s", s.slot, s.cls == CF ? "f" : "");
+                            std::fprintf(stderr, "; in registers on the hot path only:");
+                            for (const Reg& s : r.splitValues)
+                                if (!r.spilled.count(s)) std::fprintf(stderr, " %d%s", s.slot, s.cls == CF ? "f" : "");
+                            std::fprintf(stderr, "\n");
+                        }
+                    });
+                });
+                if (!given) refuse("more values at once than registers, and none can be kept in its slot");
+                lap(3);
+                std::vector<std::string>* listed = dumping && ways.empty() ? &names : nullptr;
+                if (listed != nullptr) names.clear();
+                return part(3, [&] { return make(r, listed); });
+            };
+            if (ways.empty()) {
+                ways = firstTier();
+            } else if (ssa::mode() == ssa::Mode::On || ssa::mode() == ssa::Mode::Compare) {
+                try {
+                    behind = firstTier();
+                } catch (const std::exception&) {  // (the first tier's refused: the SSA tier's alone)
+                }
+            }
             if (ways.empty()) break;
             uint32_t* misses = new uint32_t(0);  // kept as the region's code is, for as long as the program runs
+            // (Its own: the VM goes into it once the SSA tier's are past their limit.)
+            uint32_t* missesBehind = behind.empty() ? nullptr : new uint32_t(0);
             for (size_t w = 0; w < ways.size(); w++)
-                out.push_back(FunctionProto::NativeRegion{ways[w].first, ways[w].second, misses, w == 0, !r.prologue.empty(), r.counts});
+                out.push_back(FunctionProto::NativeRegion{ways[w].first, ways[w].second, misses, w == 0, !r.prologue.empty(), r.counts, writesFrameOnly, missesBehind});
+            if (!behind.empty()) {
+                for (size_t w = 0; w < behind.size(); w++)
+                    out.push_back(FunctionProto::NativeRegion{behind[w].first, behind[w].second, missesBehind, w == 0, !r.prologue.empty(), r.counts, writesFrameOnly});
+            }
             made.push_back(c);
             if (dumping) {
                 int islands = 0;

@@ -878,6 +878,12 @@ struct FunctionProto {
         // instructions ran, by where it starts in `run`, and its times round (`runs[at.size()]`); shared
         // by its ways in. Null for one made again from them, or a whole function's.
         struct RegionCounts* counts = nullptr;
+        // Whether it writes nothing but the frame's slots and its context (no object, no list, no call of
+        // C++ that could): WW_SSA=compare runs such a region by both tiers from the same frame.
+        bool frameOnly = false;
+        // WW_SSA=compare: for one the SSA tier made, the misses of the first tier's made with it from the same
+        // code (its twin, run beside it), so that no other region at the same head is taken for it.
+        uint32_t* twin = nullptr;
     };
     // The regions made so far as published: a list never changed once published, replaced whole
     // as a loop's regions are added (under VM::nativeFirst's lock), so that a core reading it as

@@ -1,0 +1,147 @@
+// The SSA tier (emitter plan part S, docs/emitter-plan.html): a region made again as a graph of
+// blocks whose values each have one definition, from what the first tier (regions.cpp) made of it.
+//
+// The first tier reads the run code, follows what each slot holds, and turns each instruction into
+// steps, each naming the values it reads and writes as registers of its own (a slot's value as an
+// int or a float); then it gives those registers the processor's, and lays the steps out. This tier
+// takes the region as the first tier has it just before its registers are given: the steps final,
+// the ways in and out and what each way out writes back known. It makes of them a graph, gives its
+// values registers its own way, and lays them out with the same steps (both encoders).
+//
+// Its input is a plain description of the region (Region below), which regions.cpp fills, so that
+// nothing here depends on how the first tier works things out.
+#pragma once
+
+#include <cstdint>
+#include <memory>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace ww::native::ssa {
+
+// A register of the first tier's: a slot's value (slots below 0 are the first tier's own: an
+// instruction's scratch, the flag, values it renamed), as an int (or a byte) or a float.
+enum Cls : uint8_t { Int = 0, Float = 1 };
+struct Reg {
+    int slot = 0;
+    uint8_t cls = Int;
+    bool operator<(const Reg& o) const { return slot != o.slot ? slot < o.slot : cls < o.cls; }
+    bool operator==(const Reg& o) const { return slot == o.slot && cls == o.cls; }
+};
+
+// A step, as the first tier made it: its family's stem, the registers its name gives (`named`, in
+// order), what it reads and writes, and what fills the rest of it. A jump goes to an instruction of
+// the region (`jumpTo`; past that instruction's first step where `pastTest`) or to one of its own
+// instruction's ways out (`jumpExit`); `exit` is the way out it takes where it cannot do its part.
+struct Step {
+    std::string stem;
+    std::vector<Reg> named, uses, defs;
+    int64_t ki = 0;
+    double kf = 0;
+    int64_t slot = 0, slot2 = 0, ret = 0;
+    int jumpTo = -1;
+    int jumpExit = -1;
+    int exit = -1;
+    bool pastTest = false;
+};
+
+// A way out: where the VM goes on (the instruction and the stack's top there), whether it is a
+// miss (a quick way that could not), and what it writes back (steps reading the registers that
+// hold each slot's value). Or, where `toEntry` is an instruction of the region, a way to it the VM
+// would come back in at: written back, then what that instruction reads loaded, then on.
+struct Exit {
+    uint32_t at = 0;
+    int top = 0;
+    bool miss = false;
+    std::vector<Step> stores;
+    int toEntry = -1;
+};
+
+// An instruction of the region: its steps, its ways out (by index), whether its last step goes on
+// to the next instruction, and where that is by a way out (`fallExit`: written back, then loaded).
+// `known`: reached from a way in (the rest have no code).
+struct Instruction {
+    uint32_t at = 0;
+    bool known = false;
+    std::vector<Step> steps;
+    std::vector<Exit> exits;
+    bool fallsThrough = true;
+    int fallExit = -1;
+};
+
+// What a way in loads: each register it reads before writing, from its slot, checked first to hold
+// what the region takes it to (`check`, a step on the slot; "" none), where the region leaves at
+// once, back to the VM at the instruction (`at`, with the stack's top `top`), where it does not.
+struct Load {
+    Reg reg;
+    std::string check;
+    // Where the region comes back in itself, its stores just made (a way out of its own on to this way in):
+    // the check only where it takes the slot as entered (what it wrote there it knows).
+    std::string within;
+};
+struct Entry {
+    int ins = 0;
+    uint32_t at = 0;
+    int top = 0;
+    std::vector<Load> loads;
+    bool way = true;  // one the VM goes in by (not only a way back in that a way out of the region takes)
+};
+
+struct Region {
+    std::string name;          // its function and where it starts (the listing's, the profilers')
+    int64_t contextSlot = -1;  // where the frame keeps the region's context
+    std::vector<Instruction> ins;
+    // The steps before anything else at the first way in, on slots alone (lists and fields looked
+    // at once); at every other way in too where `relookAtWays`.
+    std::vector<Step> prologue;
+    bool relookAtWays = false;
+    // Steps after the first way in's loads, before its first instruction (a loop template's).
+    std::vector<Step> headOps;
+    // The ways in: the first (instruction 0) first; and one for every instruction a way out comes
+    // back in at (Exit::toEntry), whether the VM comes in there or not.
+    std::vector<Entry> entries;
+    // How often each instruction ran a time round, as the region made first counted; -1 not counted.
+    std::vector<double> perRound;
+    // The registers there are: whole numbers and floats; the flag's register, and the first tier's
+    // register for the flag (its slot), whose values are always in that register.
+    int intRegisters = 0, floatRegisters = 0;
+    int flagRegister = 0, flagSlot = 0;
+};
+
+// The graph made of a region (ssa.cpp), checked, and listed.
+struct Graph;
+struct GraphDeleter {
+    void operator()(Graph* g) const;
+};
+using GraphPtr = std::unique_ptr<Graph, GraphDeleter>;
+// The graph of `r`, or null where it cannot be made (why, in `why`).
+GraphPtr build(const Region& r, std::string& why);
+// What is wrong with a graph: every use defined on every way to it, every way out with its frame
+// state, each block's edges both ways; "" where nothing is.
+std::string check(const Graph& g);
+// The graph as text (WW_DUMP_SSA).
+std::string list(const Graph& g);
+// How many blocks, values and phis it has (the tally WW_SSA_STATS reports).
+struct Size {
+    size_t blocks = 0, values = 0, phis = 0, states = 0;
+};
+Size sizeOf(const Graph& g);
+
+// What WW_SSA asks for: two tiers, the default (`on`, below); the first tier alone (`0` or `off`); the graph made of every region the first
+// tier makes, checked and dropped (`graph`); and its registers given and its code laid out with
+// them, checked and dropped (`registers`); or every region it makes but those that count (made first)
+// made by the SSA tier too, where it can, and gone into first, the first tier's kept behind it (`on`);
+// or by the SSA tier alone (`only`); or by both, compared as they run (`compare`, VM::nativeEnter).
+// WW_SSA_CHECK=1: its graph, registers and code checked as they are made (always where compared).
+enum class Mode : uint8_t { Off, Graph, Registers, On, Only, Compare };
+Mode mode();
+// Each region the first tier makes, given to the SSA tier as `mode()` says (regions.cpp, before its
+// registers are given): its graph made and checked. A graph found wrong is said on stderr, with
+// the region's name, and so is every refusal where WW_SSA_STATS is set.
+void take(const Region& r, bool dumping);
+// The region made by the SSA tier (WW_SSA=on): each way in the VM goes in by (the first first), with
+// its address in the code; none where the tier refuses it (the first tier then makes it).
+std::vector<std::pair<uint32_t, void*>> make(const Region& r, bool dumping, std::vector<std::string>* names);
+
+}  // namespace ww::native::ssa

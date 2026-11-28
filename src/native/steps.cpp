@@ -4888,6 +4888,11 @@ I_A(HOMEI, x)
         NEXT;                                                                   \
     }
 F_W(HOMEF, x)
+// Cell ww_slot = cell ww_slot2: the SSA tier's move from one cell to another (ssa_code.cpp).
+STENCIL(homecopy) {
+    ctx->homes[ww_slot] = ctx->homes[ww_slot2];
+    NEXT;
+}
 
 // ---- The families, found by name ----
 

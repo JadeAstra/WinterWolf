@@ -1,0 +1,216 @@
+// Random typed WinterWolf programs for differential fuzzing (emitter plan part S, step S.5), and
+// each run by the VM alone, by native code's first tier, by the SSA tier alone and by both
+// compared (WW_SSA=compare), their output and errors compared. The suite holds what someone
+// thought to write; these are what no one did: loops of whole number and float arithmetic at their
+// edges (the largest ints, overflow, division by zero and by -1, shifts by their widths, NaN and the
+// infinities), wrapping arithmetic, lists read and set, an object's fields, branches, loops within
+// loops, functions called often enough to be made native code as a whole. A seed makes the same
+// program everywhere. Used by tools/fuzz/fuzz.ww (for hours) and tests/native_ssa_fuzz.ww (a few).
+
+// ---- Random numbers: xorshift64*, its own, so that a seed makes the same program everywhere ----
+
+class Dice(seed : int) {
+  var state = seed == 0 ? 88172645463325252 : seed &* 2685821657736338717 &+ 1442695040888963407
+  fun next() : int {
+    state = state ^ (state >>> 12)
+    state = state ^ (state << 25)
+    state = state ^ (state >>> 27)
+    return (state &* 2685821657736338717) >>> 1
+  }
+  fun below(n : int) : int => next() % n
+  fun chance(percent : int) : bool => below(100) < percent
+  fun <T> pick(items : List<T>) : T => items[below(items.size)]
+}
+
+// ---- A program ----
+
+val intLiterals = ["0", "1", "2", "3", "7", "-1", "-5", "100", "255", "1000", "123456", "2147483647", "-2147483648", "4611686018427387903",
+                   "9223372036854775807", "(-9223372036854775807 - 1)", "65536", "-65537"]
+val floatLiterals = ["0.0", "1.0", "-1.5", "0.1", "1e10", "-0.0", "3.25", "1e300", "-2.5e-8", "0.5"]
+
+class Maker(val dice : Dice) {
+  var depth = 0
+  // Variables a function has: its parameters a, b, x; its own i0 to i3 and f0 to f2; the loop's k
+  // (and m, inside an inner loop).
+  var innerLoop = false
+
+  fun intLeaf() : string {
+    val choice = dice.below(10)
+    if (choice < 3) { return dice.chance(70) ? dice.pick(["0", "1", "2", "3", "7", "-1", "-5", "100", "255"]) : dice.pick(intLiterals) }
+    if (choice < 7) {
+      val names = innerLoop ? ["i0", "i1", "i2", "i3", "a", "b", "k", "m"] : ["i0", "i1", "i2", "i3", "a", "b", "k"]
+      return dice.pick(names)
+    }
+    if (choice == 7) { return "xs[(${intExpr()}) & 7]" }
+    if (choice == 8) { return "c.n" }
+    return "xs.size"
+  }
+  fun floatLeaf() : string {
+    val choice = dice.below(9)
+    if (choice < 3) { return dice.pick(floatLiterals) }
+    if (choice < 6) { return dice.pick(["f0", "f1", "f2", "x"]) }
+    if (choice == 6) { return "ys[(${intExpr()}) & 7]" }
+    if (choice == 7) { return "c.t" }
+    return "(${intExpr()} * 1.0)"
+  }
+  fun intExpr() : string {
+    if (depth > 3 or dice.chance(35)) { return intLeaf() }
+    depth += 1
+    val l = intExpr()
+    val r = intExpr()
+    val choice = dice.below(16)
+    val made = choice < 4 ? "($l ${dice.pick(["+", "-", "*", "&", "|", "^"])} $r)"
+      : choice < 8 ? "($l ${dice.pick(["&+", "&-", "&*", "&", "|", "^"])} $r)"
+      : choice == 8 ? "($l / (($r) | 1))"
+      : choice == 9 ? "($l % (($r) | 1))"
+      : choice == 10 ? "($l ${dice.pick(["/", "%"])} $r)"
+      : choice == 11 ? "($l ${dice.pick(["<<", ">>", ">>>"])} (($r) & 63))"
+      : choice == 12 ? "Math.${dice.pick(["min", "max"])}($l, $r)"
+      : choice == 13 ? "Math.abs($l)"
+      : choice == 14 ? "(-($l))"
+      : "(${floatExpr()}).toInt()"
+    depth -= 1
+    return made
+  }
+  fun floatExpr() : string {
+    if (depth > 3 or dice.chance(35)) { return floatLeaf() }
+    depth += 1
+    val l = floatExpr()
+    val r = floatExpr()
+    val choice = dice.below(10)
+    val made = choice < 5 ? "($l ${dice.pick(["+", "-", "*", "/"])} $r)"
+      : choice == 5 ? "Math.sqrt(Math.abs($l))"
+      : choice == 6 ? "Math.${dice.pick(["min", "max"])}($l, $r)"
+      : choice == 7 ? "Math.abs($l)"
+      : choice == 8 ? "(-($l))"
+      : "(Math.floor($l) * 1.0)"
+    depth -= 1
+    return made
+  }
+  fun boolExpr() : string {
+    val choice = dice.below(8)
+    if (choice < 3) { return "(${intExpr()} ${dice.pick(["<", "<=", ">", ">=", "==", "!="])} ${intExpr()})" }
+    if (choice < 5) { return "(${floatExpr()} ${dice.pick(["<", "<=", ">", ">=", "==", "!="])} ${floatExpr()})" }
+    if (choice == 5) { return "(${boolSimple()} and ${boolSimple()})" }
+    if (choice == 6) { return "(${boolSimple()} or ${boolSimple()})" }
+    return "((${intExpr()}) & 1 == 0)"
+  }
+  fun boolSimple() : string => "(${intLeaf()} ${dice.pick(["<", ">", "==", "!="])} ${intLeaf()})"
+
+  fun statement(indent : string, room : int) : string {
+    val choice = dice.below(room > 0 ? 14 : 12)
+    val iv = dice.pick(["i0", "i1", "i2", "i3"])
+    val fv = dice.pick(["f0", "f1", "f2"])
+    return choice < 3 ? "$indent$iv = ${intExpr()}\n"
+      : choice < 5 ? "$indent$iv ${dice.pick(["+=", "-="])} ${intExpr()}\n"
+      : choice < 7 ? "$indent$fv = ${floatExpr()}\n"
+      : choice == 7 ? "$indent$fv += ${floatExpr()}\n"
+      : choice == 8 ? "${indent}xs[(${intExpr()}) & 7] = ${intExpr()}\n"
+      : choice == 9 ? "${indent}ys[(${intExpr()}) & 7] = ${floatExpr()}\n"
+      : choice == 10 ? "${indent}c.${dice.pick(["n = " + intExpr(), "t = " + floatExpr(), "n += 1", "t += 0.5"])}\n"
+      : choice == 11 ? "${indent}$iv = $iv &+ 1\n"
+      : choice == 12 ? ifStatement(indent, room - 1)
+      : innerLoopStatement(indent, room - 1)
+  }
+  fun block(indent : string, room : int, least : int) : string {
+    var out = ""
+    for (s in 0..<(least + dice.below(4))) { out += statement(indent, room) }
+    return out
+  }
+  fun ifStatement(indent : string, room : int) : string {
+    var out = "${indent}if (${boolExpr()}) {\n" + block(indent + "  ", room, 1) + "$indent}"
+    if (dice.chance(50)) { out += " else {\n" + block(indent + "  ", room, 1) + "$indent}" }
+    return out + "\n"
+  }
+  fun innerLoopStatement(indent : string, room : int) : string {
+    if (innerLoop) { return ifStatement(indent, room) }
+    innerLoop = true
+    val out = "${indent}for (m in 0..<${2 + dice.below(5)}) {\n" + block(indent + "  ", room, 1) + "$indent}\n"
+    innerLoop = false
+    return out
+  }
+
+  fun function(name : string) : string {
+    val rounds = dice.pick([1, 2, 500, 1500, 3000])
+    var out = "fun $name(a : int, b : int, x : float, xs : open List<int>, ys : open List<float>, c : C) : string {\n"
+    out += "  var i0 = a\n  var i1 = b\n  var i2 = ${dice.pick(intLiterals)}\n  var i3 = 0\n"
+    out += "  var f0 = x\n  var f1 = ${dice.pick(floatLiterals)}\n  var f2 = 2.0\n"
+    out += dice.chance(30) ? "  var k = 0\n  while (k < $rounds) {\n" + block("    ", 2, 2) + "    k += 1\n  }\n"
+                           : "  for (k in 0..<$rounds) {\n" + block("    ", 2, 2) + "  }\n"
+    out += "  return \"\$i0 \$i1 \$i2 \$i3 \$f0 \$f1 \$f2 \${c.n} \${c.t} \$xs \$ys\"\n}\n"
+    return out
+  }
+
+  fun program() : string {
+    var out = "// made by tests/fuzz/maker.ww\nclass C {\n  var n = 0\n  var t = 0.0\n}\n"
+    out += "fun run(name : string, block : () -> string) {\n  try { print(name, block()) } catch (e : Exception) { print(name, e#.name) }\n}\n"
+    val functions = 1 + dice.below(3)
+    for (f in 0..<functions) { out += function("f$f") }
+    val calls = dice.pick([1, 3, 70])
+    out += "for (r in 0..<$calls) {\n"
+    for (f in 0..<functions) {
+      out += "  run(\"f$f \$r\") { f$f(r ${dice.pick(["+", "-", "*"])} ${dice.pick(intLiterals)}, ${dice.pick(intLiterals)}, ${dice.pick(floatLiterals)}, List(8) { it * ${dice.pick(["3", "-7", "1000"])} }.toOpenList(), List(8) { it * ${dice.pick(floatLiterals)} }.toOpenList(), C()) }\n"
+    }
+    return out + "}\n"
+  }
+}
+
+// ---- Each program run four ways ----
+
+class Way(val name : string, val first : List<string>, val environment : Map<string, string?>)
+val ways = [
+  Way("the VM alone", ["--interpret"], {"WW_SSA": "0"}),
+  Way("the first tier", [], {"WW_SSA": "0", "WW_NATIVE_BACKGROUND": "wait"}),
+  Way("the SSA tier", [], {"WW_SSA": "only", "WW_NATIVE_BACKGROUND": "wait"}),
+  Way("both compared", [], {"WW_SSA": "compare", "WW_NATIVE_BACKGROUND": "wait"})]
+
+// What a fuzzing run found: how many programs it tried, and each one that differed (its seed, and
+// which ways), kept in `keep` where given.
+class Fuzzed(val tried : int, val differed : List<string>)
+// Programs from `firstSeed` on, `count` of them (or for `minutes`, where more than 0), each run by
+// `ww` the four ways in a folder of its own. `show`: each program and what each way gave, printed.
+fun fuzz(ww : string, firstSeed : int, count : int, minutes : int = 0, keep : FilePath? = null, show : bool = false,
+         environment : Map<string, string?> = {:}) : Fuzzed {
+  val place = FilePath.createTempDirectory("fuzz")
+  val started = Instant.now()
+  var tried = 0
+  val differed : open List<string> = []
+  var seed = firstSeed
+  while ((minutes > 0 and Instant.now() - started < (minutes * 60).seconds) or (minutes == 0 and tried < count)) {
+    val text = Maker(Dice(seed)).program()
+    val file = FilePath(place, "case.ww")
+    file.writeText(text)
+    var outputs : open List<string> = []
+    for (w in ways) {
+      val asked : open Map<string, string?> = {:}
+      for ((k, v) in environment) { asked[k] = v }
+      for ((k, v) in w.environment) { asked[k] = v }
+      val run = Process.run([ww] + w.first + [file.text], directory = place, environment = asked)
+      outputs.add("exit ${run.exitCode}\n${run.output.replace("\r\n", "\n")}--- errors\n${run.error.replace("\r\n", "\n")}")
+    }
+    // (A program that does not compile is the maker's fault: said, not counted.)
+    if (outputs[0].startsWith("exit 65")) {
+      print("seed $seed does not compile: ${outputs[0].split("\n").filter { it.contains("error") }.take(2).join(" / ")}")
+      seed += 1
+      continue
+    }
+    if (show) {
+      print(text)
+      for (k in 0..<ways.size) { print("== ${ways[k].name}: ${outputs[k]}") }
+    }
+    if (outputs.any { it != outputs[0] }) {
+      val which = (1..<ways.size).filter { outputs[it] != outputs[0] }.map { ways[it].name }.join(", ")
+      differed.add("seed $seed: $which")
+      print("seed $seed differs: $which")  // (as found: a long run says each at once)
+      if (keep != null) {
+        if (!keep!!.exists()) { keep!!.mkdir() }
+        FilePath(keep!!, "fuzz-$seed.ww").writeText(text)
+        for (k in 0..<ways.size) { FilePath(keep!!, "fuzz-$seed.${k}.txt").writeText("${ways[k].name}:\n${outputs[k]}") }
+      }
+    }
+    tried += 1
+    seed += 1
+  }
+  place.deleteRecursively()
+  return Fuzzed(tried, differed)
+}

@@ -1648,6 +1648,8 @@ private:
     std::unique_ptr<NativeSeen> seenForRegions(const FunctionProto& f, const Value* base, const Value* top);
     void makeRegionsFor(FunctionProto& f, uint32_t head, size_t which, std::unique_lock<std::mutex>& states, const Value* base, const Value* top);
     bool remakeCounted(FunctionProto& f, const FunctionProto::NativeRegion& region, const Value* base, const Value* top);
+    // A region's code run on the frame at `base` from way in `at` (WW_SSA=compare: by both tiers, compared).
+    int64_t runRegions(const FunctionProto& f, const FunctionProto::NativeRegion& region, const std::vector<FunctionProto::NativeRegion>& regions, uint32_t at, Value* base, int64_t contextSlot);
     const Value* slowB_ = nullptr;
     const Value* slowC_ = nullptr;
 #endif

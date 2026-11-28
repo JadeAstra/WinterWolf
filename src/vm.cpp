@@ -7940,6 +7940,107 @@ WW_TAIL_FN int VM::nativeReturn(WW_TAIL_PARAMS) {
     [[clang::musttail]] return (this->*to_)(WW_TAIL_ARGS);
 }
 
+// A region's code run on the frame (VM::nativeEnter). WW_SSA=compare (emitter plan part S, step S.5):
+// where the first tier's region is behind the SSA tier's at this way in, both run. One that writes
+// nothing but the frame's slots (NativeRegion::frameOnly) by both from the same frame: the first
+// tier's first, the frame and context put back as they were, then the SSA tier's; where the two
+// leave for different places, or with a slot the VM may read there different, it is said and the
+// program stopped. Any other region by each in turn, so that both are run by the same program.
+int64_t VM::runRegions(const FunctionProto& f, const FunctionProto::NativeRegion& region, const std::vector<FunctionProto::NativeRegion>& regions, uint32_t at, Value* base,
+                       int64_t contextSlot) {
+    static const bool comparing = [] {
+        const char* asked = std::getenv("WW_SSA");
+        return asked != nullptr && std::string(asked) == "compare";
+    }();
+    if (!comparing) return native::runRegion(region.code, base);
+    const FunctionProto::NativeRegion* twin = nullptr;
+    for (const FunctionProto::NativeRegion& r : regions)
+        if (&r != &region && r.head == at && region.twin != nullptr && r.misses == region.twin && *r.misses < kNativeMissLimit) {
+            twin = &r;
+            break;
+        }
+    if (twin == nullptr) return native::runRegion(region.code, base);
+    // (WW_SSA_STATS: how many ran by both, compared, and in turn, said as the program ends.)
+    static std::atomic<uint64_t> compared{0}, inTurn{0}, stopped{0};
+    static const bool told = [] {
+        if (std::getenv("WW_SSA_STATS") != nullptr)
+            std::atexit([] {
+                // (A file's name, not 1: added to its end, as ssa.cpp's tally is.)
+                const char* asked = std::getenv("WW_SSA_STATS");
+                const bool toFile = std::string(asked) != "1";
+                std::FILE* to = toFile ? std::fopen(asked, "a") : stderr;
+                if (to == nullptr) return;
+                std::fprintf(to, "ssa: %llu runs by both tiers compared, %llu by each in turn, %llu not compared (the VM asked native code to stop)\n",
+                             static_cast<unsigned long long>(compared.load()), static_cast<unsigned long long>(inTurn.load()), static_cast<unsigned long long>(stopped.load()));
+                if (toFile) std::fclose(to);
+            });
+        return true;
+    }();
+    (void)told;
+    if (!region.frameOnly || !twin->frameOnly) {
+        thread_local uint64_t turn = 0;
+        inTurn.fetch_add(1, std::memory_order_relaxed);
+        return native::runRegion((turn++ & 1) != 0 ? twin->code : region.code, base);
+    }
+    compared.fetch_add(1, std::memory_order_relaxed);
+    const size_t bytes = static_cast<size_t>(contextSlot) * sizeof(Value);
+    native::RegionContext& context = native::contextAt(base, contextSlot);
+    std::vector<uint8_t> before(bytes), contextBefore(sizeof context), firstSlots(bytes);
+    std::memcpy(before.data(), base, bytes);
+    std::memcpy(contextBefore.data(), &context, sizeof context);
+    const bool stopAsked = attention_.load(std::memory_order_relaxed);
+    const int64_t first = native::runRegion(twin->code, base);
+    const bool stopAskedFirst = attention_.load(std::memory_order_relaxed);
+    std::memcpy(firstSlots.data(), base, bytes);
+    std::memcpy(base, before.data(), bytes);
+    std::memcpy(&context, contextBefore.data(), sizeof context);
+    const int64_t out = native::runRegion(region.code, base);
+    std::string wrong;
+    // (Where the VM asked native code to stop, at a safe point or a loop's end, before or as either ran (a time
+    // limit, a collection, a thread waiting), where each stopped is a matter of time: not compared.)
+    if (stopAsked || stopAskedFirst || attention_.load(std::memory_order_relaxed)) {
+        stopped.fetch_add(1, std::memory_order_relaxed);
+        return out;
+    }
+    if (out != first) {
+        wrong = "the first tier left at " + std::to_string(static_cast<uint32_t>(first)) + " top " + std::to_string((static_cast<uint64_t>(first) >> 32) & 0xFFFF) +
+                ", the SSA tier at " + std::to_string(static_cast<uint32_t>(out)) + " top " + std::to_string((static_cast<uint64_t>(out) >> 32) & 0xFFFF);
+    } else {
+        const int top = static_cast<int>((static_cast<uint64_t>(out) >> 32) & 0xFFFF);
+        const uint32_t to = static_cast<uint32_t>(out);
+        for (int s = 0; s < top && s < contextSlot && wrong.empty(); s++) {
+            if (!f.slotLiveAt(to, s)) continue;
+            const uint8_t* a = firstSlots.data() + static_cast<size_t>(s) * sizeof(Value);
+            const uint8_t* b = reinterpret_cast<const uint8_t*>(base) + static_cast<size_t>(s) * sizeof(Value);
+            // (Two NaNs the same float, whatever their bits: no program sees a NaN's bits, each made the
+            // one quiet NaN wherever bits come out, fmath::canonicalBits; and which of two NaNs a step
+            // gives depends on the order of its operands, which the tiers may lay out differently.)
+            auto nan = [](const uint8_t* v) {
+                uint64_t bits;
+                std::memcpy(&bits, v + 8, 8);
+                return v[0] == static_cast<uint8_t>(ValueKind::Float) && (bits & 0x7FF0000000000000ull) == 0x7FF0000000000000ull &&
+                       (bits & 0x000FFFFFFFFFFFFFull) != 0;
+            };
+            if (nan(a) && nan(b)) continue;
+            if (a[0] != b[0] || std::memcmp(a + 8, b + 8, 8) != 0) {
+                uint64_t pa, pb;
+                std::memcpy(&pa, a + 8, 8);
+                std::memcpy(&pb, b + 8, 8);
+                char text[160];
+                std::snprintf(text, sizeof text, "slot %d: the first tier's kind %d payload %llx, the SSA tier's kind %d payload %llx (leaving at %u)", s, a[0],
+                              static_cast<unsigned long long>(pa), b[0], static_cast<unsigned long long>(pb), to);
+                wrong = text;
+            }
+        }
+    }
+    if (!wrong.empty()) {
+        std::fprintf(stderr, "ww: WW_SSA=compare: the two tiers differ in %s, gone in at %u: %s\n", f.name.c_str(), at, wrong.c_str());
+        std::fflush(stderr);
+        std::abort();
+    }
+    return out;
+}
+
 // Into a native code region (M9.5): its machine code run on this frame's slots from the
 // instruction here, one of its ways in, and on where it gives back, with the stack's top it
 // gives. `ip` is just past the instruction's opcode, where the instruction before put it.
@@ -7994,7 +8095,7 @@ WW_TAIL_FN int VM::nativeEnter(WW_TAIL_PARAMS) {
             }
             std::memset(context.heldAt, 0, sizeof context.heldAt);
         }
-        const int64_t out = native::runRegion(region->code, base);
+        const int64_t out = runRegions(*frame->closure->proto, *region, *regions, at, base, contextSlot);
         if (sampleDue_.load(std::memory_order_relaxed)) sampledRegion_ = region->code;  // (ww --profile names the region)
         // WW_TRACE_EXITS=n: the first n ways in and out (at least 30).
         static const int traceExits = std::getenv("WW_TRACE_EXITS") == nullptr ? 0 : std::max(std::atoi(std::getenv("WW_TRACE_EXITS")), 30);
@@ -8009,7 +8110,19 @@ WW_TAIL_FN int VM::nativeEnter(WW_TAIL_PARAMS) {
         // A quick way that could not: past a limit, the region's ways in are the VM's own
         // instructions again (as writeRunWord writes them).
         const bool missed = ((static_cast<uint64_t>(out) >> 48) & 1) != 0;
-        if (missed && ++*region->misses == kNativeMissLimit) {
+        // Where another region of each of its ways in is behind it (the first tier's, behind the SSA
+        // tier's: emitter plan part S), the VM goes into that one from now on, as it looks them up:
+        // nothing else changes.
+        auto behind = [&] {
+            for (const FunctionProto::NativeRegion& r : *regions) {
+                if (r.misses != region->misses) continue;
+                bool other = false;
+                for (const FunctionProto::NativeRegion& o : *regions) other = other || (o.head == r.head && o.misses != region->misses && *o.misses < kNativeMissLimit);
+                if (!other) return false;
+            }
+            return true;
+        };
+        if (missed && ++*region->misses == kNativeMissLimit && !behind()) {
             std::lock_guard<std::mutex> states(nativeStates);
             FunctionProto& fp = *const_cast<FunctionProto*>(frame->closure->proto);
             for (const FunctionProto::NativeRegion& r : *regions)

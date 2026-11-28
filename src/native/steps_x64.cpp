@@ -603,6 +603,12 @@ STEP(homeli) {
     e.load(I(st, 0), contextAt(p, offsetof(RegionContext, homes) + static_cast<size_t>(st.slot) * 8));
     return true;
 }
+// Cell ww_slot = cell ww_slot2 (the SSA tier's move from one cell to another), through xmm14 as copyslot.
+STEP(homecopy) {
+    e.loadsd(xmm(14), contextAt(p, offsetof(RegionContext, homes) + static_cast<size_t>(st.slot2) * 8));
+    e.storesd(contextAt(p, offsetof(RegionContext, homes) + static_cast<size_t>(st.slot) * 8), xmm(14));
+    return true;
+}
 
 // ---- Going on ----
 
@@ -1997,8 +2003,8 @@ constexpr Family kFamilies[] = {
     {"hidxf", hidxf}, {"hidxfk", hidxfk}, {"hidxn16s", hidxn16s}, {"hidxn16u", hidxn16u}, {"hidxn32s", hidxn32s},
     {"hidxn32u", hidxn32u}, {"hidxnk16s", hidxnk16s}, {"hidxnk16u", hidxnk16u}, {"hidxnk32s", hidxnk32s},
     {"hidxnk32u", hidxnk32u}, {"hidxp2h", hidxp2h}, {"hidxp2i", hidxp2i}, {"hidxp2w", hidxp2w}, {"hidxpb", hidxpb},
-    {"hidxpf", hidxpf}, {"hidxpi", hidxpi}, {"hidxw", hidxw}, {"hidxwk", hidxwk}, {"hiref", hiref}, {"homelf", homelf},
-    {"homeli", homeli}, {"homesf", homesf}, {"homesi", homesi}, {"hsetbool", hsetbool}, {"hsetf", hsetf},
+    {"hidxpf", hidxpf}, {"hidxpi", hidxpi}, {"hidxw", hidxw}, {"hidxwk", hidxwk}, {"hiref", hiref}, {"homecopy", homecopy},
+    {"homelf", homelf}, {"homeli", homeli}, {"homesf", homesf}, {"homesi", homesi}, {"hsetbool", hsetbool}, {"hsetf", hsetf},
     {"hsetnb16s", hsetnb16s}, {"hsetnb16u", hsetnb16u}, {"hsetnb32s", hsetnb32s}, {"hsetnb32u", hsetnb32u},
     {"hsetni16s", hsetni16s}, {"hsetni16u", hsetni16u}, {"hsetni32s", hsetni32s}, {"hsetni32u", hsetni32u},
     {"hsetwb", hsetwb}, {"hsetwi", hsetwi}, {"hvalpb", hvalpb}, {"hvalpf", hvalpf}, {"hvalph", hvalph},
