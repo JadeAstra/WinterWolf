@@ -806,6 +806,8 @@ class Suite(val options : Options) {
       for (f in folders) {
         if (text.contains("import ${f.name}") or text.contains("\"${f.name}")) { copyTree(f, FilePath(folder, f.name)) }
       }
+      // The runner's own code too, for the tests that import it (the remote tests: remote.ww).
+      if (text.contains("import \"runner/")) { copyTree(FilePath(t, "runner"), FilePath(folder, "runner")) }
       for (e in examples) {
         if (e != sources[k] and text.contains("import \"${e.nameWithoutExtension}\"")) { e.copyTo(FilePath(folder, e.name), overwrite = true) }
       }
@@ -815,9 +817,10 @@ class Suite(val options : Options) {
     val main = FilePath(program, "main.ww")
     val cache = FilePath(dir, "cache")
     // Parts that do not go together (two tests' extensions of the same name, say) left out, as
-    // the checker names them, until the rest compiles.
+    // the checker names them, until the rest compiles. As many rounds as it takes: the checker can
+    // name one a round (a module not found, say), and 8 rounds once fell short (2026-11-28).
     val dropped : open List<string> = []
-    for (round in 0 ..< 8) {
+    while (true) {
       main.writeText(parts.map { "import $it" }.join("\n") + "\nprint(\"ready\")\n")
       val checked = ww(item, ["check", main.text], dir, cache)
       if (checked.code == 0) { break }
@@ -828,10 +831,10 @@ class Suite(val options : Options) {
         val inFile = Regex("^([^:\\\\/]+\\.ww):\\d+:\\d+: error").find(line)
         if (inFile != null) {
           val p = partOf[inFile.groupValues[1]]
-          if (p != null) { bad.add(p) }
+          if (p != null and p in parts) { bad.add(p) }
         }
       }
-      if (bad.isEmpty()) { break }
+      if (bad.isEmpty()) { break }     // nothing more to leave out: the timing says what is wrong
       for (p in bad) {
         parts.remove(p)
         dropped.add(p)
