@@ -17,7 +17,10 @@
 // give it the ability to receive updates so I don't have to copy over exes?"): a runner whose
 // server code differs from the one this was built of sends it a new build; this one puts it in
 // its own place (renaming itself, which Windows lets a running program be), starts it, and ends
-// once the new one listens, or puts itself back where the new one does not.
+// once the new one listens, or puts itself back where the new one does not. Run from its source
+// with its ww, server.ww and remote.ww in one folder of their own (as on the Fedora VM, part 5:
+// ~/.local/share/WinterWolf/remote-server/program), it takes its updates the same way: the runner
+// sends the three, and it puts them in their places and starts itself again from them.
 //
 // Options:
 //   --state <dir>     where it keeps its key, those paired with it and the files it was sent
@@ -156,7 +159,7 @@ if (install or uninstall) {
 }
 
 // A window, where one can open and it is not asked for the console.
-val windowed = !consoleOnly and (onWindows or Program.environment["WAYLAND_DISPLAY"] != null)
+val windowed = !consoleOnly and (onWindows or (Program.environment["WAYLAND_DISPLAY"] ?: "") != "")
 // An error nobody caught is written down, never shown in a box of its own: a box would wait for
 // someone to close it, at a computer nobody may be at.
 Program.onUncaughtError = { e ->
@@ -367,12 +370,15 @@ suspend fun serve(socket : Socket) {
     // What it is, for a client that may update it: a program built of the server's code, on
     // Windows, takes updates; one run from its source does not.
     if (asked!!["hello"] != null) {
-      wire.sendJson({"hello": 1, "kind": updatable ? "windows-program" : "source", "fingerprint": ownFingerprint()})
+      wire.sendJson({"hello": 1, "kind": updatable ? "windows-program" : (sourceUpdatable ? "source-updatable" : "source"),
+                     "fingerprint": updatable ? ownFingerprint() : sourceFingerprintHere, "system": thisSystem})
       asked = wire.receiveJson()
       if (asked == null) { return }
     }
     if (asked!!["run"] != null) {
       run(wire, who, asked!!)
+    } else if (asked!!["update"] == "source" and sourceUpdatable) {
+      updateSource(wire, who, asked!!)
     } else if (asked!!["update"] != null and updatable) {
       update(wire, who, asked!!)
     } else if (asked!!["files"] != null) {
@@ -474,6 +480,12 @@ suspend fun run(wire : Wire, who : string, asked : Map<string, any?>) throws IOE
     }
     if (ww == null) {
       wire.sendJson({"failed": "no ww in the run"})
+      return
+    }
+    // A ww that cannot run here said so, not run (the Fedora VM sent this computer's ww.exe).
+    val sentFor = programSystem(ww!!)
+    if (sentFor != thisSystem) {
+      wire.sendJson({"failed": "the ww sent is a program for ${sentFor}, and this server runs on ${thisSystem}: give the runner --ww, a ww built for ${thisSystem}"})
       return
     }
     if (PathSyntax.system === PathSyntax.posix) { ww!!.setPermissions(0o755) }
@@ -618,6 +630,13 @@ fun receiveFiles(wire : Wire, who : string, asked : Map<string, any?>) throws IO
 // the client's code is the code it runs already).
 val updatable = onWindows and Process.currentCommand().size == 1
 val me = FilePath(Process.currentCommand()[0]).absolute
+// Run from its source: whether it takes updates, its ww, server.ww and remote.ww in one folder
+// (the program folder the Linux setup makes), and the fingerprint of those three.
+val sourceFolder : FilePath? = Process.currentCommand().size == 2 ? FilePath(Process.currentCommand()[1]).absolute.parent : null
+val sourceUpdatable = sourceFolder != null and me.parent == sourceFolder and FilePath(sourceFolder!!, "remote.ww").exists()
+fun sourceFiles() : List<FilePath> => [me, FilePath(Process.currentCommand()[1]).absolute, FilePath(sourceFolder!!, "remote.ww")]
+val sourceFingerprintHere = sourceUpdatable ? sourceFingerprint(sourceFiles()[1], sourceFiles()[2], me) : ""
+val thisSystem = onWindows ? "windows" : "linux"
 val fingerprintFile = FilePath(me.parent!!, me.nameWithoutExtension + ".fingerprint")
 // The fingerprint of the code it was built of, as the runner that sent it said (none for one
 // copied by hand).
@@ -655,25 +674,73 @@ suspend fun update(wire : Wire, who : string, asked : Map<string, any?>) throws 
   closeLastWindow()
   say("$who: an update, ${data.size} bytes: starting it")
   wire.sendJson({"updating": true})
-  restartAs(fresh, asked["fingerprint"] as string)
+  restartAs([Swap(me, fresh, FilePath(me.parent!!, me.nameWithoutExtension + ".old.exe"))], asked["fingerprint"] as string)
 }
 
-// Puts `fresh` in this program's place and starts it, with the options this one was given; ends
-// once it listens. Where it does not within 30 s, this one is put back and started again.
-suspend fun restartAs(fresh : FilePath, fingerprint : string) {
-  val old = FilePath(me.parent!!, me.nameWithoutExtension + ".old.exe")
-  try { old.deleteIfExists() } catch (e : IOException) { }
+// A new ww, server.ww and remote.ww, for one run from its source: taken, each checked against its
+// hash, put beside its own as .new, and in their places once no run is going.
+suspend fun updateSource(wire : Wire, who : string, asked : Map<string, any?>) throws IOException {
+  val swaps : open List<Swap> = []
+  var total = 0
+  for (f in asked["files"] as List<any?>) {
+    val m = f as Map<string, any?>
+    val name = m["name"] as string
+    val target = name == "ww" ? me : sourceFiles().firstOrNull { it.name == name }   // its ww, whatever its name (ww.exe)
+    if (target == null) { throw IOException("an update of a file not its own: $name") }
+    val fresh = FilePath(target!!.parent!!, name + ".new")
+    val size = m["size"] as int
+    val sum = Sha256()
+    fresh.deleteIfExists()
+    RandomAccessFile(fresh, "rw").use { out ->
+      var got = 0
+      while (got < size) {
+        val piece = wire.receive()
+        if (piece == null) { throw IOException("the connection ended within the update") }
+        out.writeAt(got, piece!!)
+        sum.update(piece!!)
+        got += piece!!.size
+      }
+    }
+    if (sum.digest().toHex() != m["hash"]) {
+      fresh.deleteIfExists()
+      throw IOException("an update whose bytes are not its hash: $name")
+    }
+    if (target!! == me) { fresh.setPermissions(0o755) }
+    swaps.add(Swap(target!!, fresh, FilePath(target!!.parent!!, name + ".old")))
+    total += size
+  }
+  slot.useKey {
+    waitUntil { !running }
+    running = true   // no run starts now
+  }
+  closeLastWindow()
+  say("$who: an update of its source, ${total} bytes: starting it")
+  wire.sendJson({"updating": true})
+  restartAs(swaps, null)
+}
+
+// A file put in place of another, the other kept as `old` until the new one is seen to work.
+data Swap(val target : FilePath, val fresh : FilePath, val old : FilePath)
+
+// Puts each new file in place of its own and starts this server again, as it was started, with
+// the options this one was given; ends once the new one listens. Where it does not within 30 s,
+// the old ones are put back and started again. `fingerprint`: what a built one was built of.
+suspend fun restartAs(swaps : List<Swap>, fingerprint : string?) {
+  for (s in swaps) { try { s.old.deleteIfExists() } catch (e : IOException) { } }
   // Kept going while it waits: with its listener closed, nothing else may (on the console, where
   // no window does; 2026-11-27, it ended before the new one was seen, the fingerprint unwritten).
   thread { Thread.sleep(45.seconds) }
   val before = ownFingerprint()
+  val command = Process.currentCommand().map { FilePath(it).absolute.text } + Program.arguments
   try {
     listener.close()
-    me.moveTo(old, overwrite = true)
-    fresh.moveTo(me)
+    for (s in swaps) {
+      s.target.moveTo(s.old, overwrite = true)
+      s.fresh.moveTo(s.target)
+    }
     // What the new one was built of, written before it starts: it answers with it at once.
-    fingerprintFile.writeText(fingerprint + "\n")
-    val started = Process([me.text] + Program.arguments, output = Stream.discard, error = Stream.discard)
+    if (fingerprint != null) { fingerprintFile.writeText(fingerprint!! + "\n") }
+    val started = Process(command, output = Stream.discard, error = Stream.discard)
     val until = clock() + 30.0
     while (clock() < until) {
       try {
@@ -688,10 +755,12 @@ suspend fun restartAs(fresh : FilePath, fingerprint : string) {
     }
     say("the new server did not listen within 30 s: this one put back")
     started.kill()
-    me.deleteIfExists()
-    old.moveTo(me)
-    fingerprintFile.writeText(before + "\n")
-    Process([me.text] + Program.arguments, output = Stream.discard, error = Stream.discard)
+    for (s in swaps) {
+      s.target.deleteIfExists()
+      s.old.moveTo(s.target)
+    }
+    if (fingerprint != null) { fingerprintFile.writeText(before + "\n") }
+    Process(command, output = Stream.discard, error = Stream.discard)
     exit(0)
   } catch (e : IOException) {
     say("the update could not be put in place: ${e.message}")

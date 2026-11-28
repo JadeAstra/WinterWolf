@@ -242,13 +242,29 @@ fun runFiles(ww : FilePath, root : FilePath) : List<RunFile> {
 
 // What a client builds a server of: the ww to build it with, and the checkout whose
 // tests/runner/server.ww and remote.ww it is.
-data ServerBuild(val ww : FilePath, val root : FilePath)
+// `tested`: the ww the run sends, which a server run from its source is sent as its own.
+data ServerBuild(val ww : FilePath, val root : FilePath, val tested : FilePath)
 
 // The fingerprint of the server that build would make: its code and the ww it is built with.
 fun serverFingerprint(build : ServerBuild) : string throws IOException | TimeoutException {
   val version = Process.run([build.ww.text, "--version"]).output.lines().firstOrNull() ?: ""
   val code = FilePath(build.root, "tests/runner/server.ww").readBytes() + FilePath(build.root, "tests/runner/remote.ww").readBytes()
   return Sha256.hash(code + version.toBytes()).toHex()
+}
+
+// The fingerprint of a server run from its source: its server.ww, remote.ww and the ww it runs on.
+fun sourceFingerprint(server : FilePath, remote : FilePath, ww : FilePath) : string throws IOException =>
+  Sha256.hash(server.readBytes() + remote.readBytes() + Sha256.hash(ww.readBytes()).toHex().toBytes()).toHex()
+
+// What system a ww is a program for, by its first bytes: "windows", "linux", or "unknown".
+fun programSystem(file : FilePath) : string {
+  try {
+    var head = ""
+    RandomAccessFile(file).use { r -> head = r.readAt(0, 4).toHex() }
+    if (head.startsWith("4d5a")) { return "windows" }
+    if (head == "7f454c46") { return "linux" }
+  } catch (e : IOException) { }
+  return "unknown"
 }
 
 // The server built, a program of its own with no console, into `out`.
@@ -258,10 +274,11 @@ fun buildServer(build : ServerBuild, out : FilePath) throws IOException | Timeou
 }
 
 // Where `server` is a built program on Windows whose code is not the code here, it is sent a new
-// build of it, which it puts in its own place and starts; this waits until that one answers, 60 s
-// at most. Whether it was updated; heard told ({"updated": its name}).
+// build of it, which it puts in its own place and starts; where it runs from its source in a
+// folder of its own (Linux), whose server.ww, remote.ww or ww is not the code here and the ww
+// tested, it is sent those three. This waits until the new one answers, 60 s at most. Whether it
+// was updated; heard told ({"updated": its name}).
 suspend fun updateIfOld(server : RemoteServer, keys : Keys, build : ServerBuild, heard : (Map<string, any?>) -> unit) : bool throws IOException | TimeoutException {
-  if (FilePath.separator != "\\") { return false }   // a build here is a Windows program
   val tls = connectTo(server, keys)
   try {
     val wire = Wire(tls)
@@ -270,25 +287,52 @@ suspend fun updateIfOld(server : RemoteServer, keys : Keys, build : ServerBuild,
     // A server older than updates answers that hello is not something asked of it; one run from
     // its source takes none. Only then is the code here looked at, which a checkout sent may not
     // hold (a test's, of the runner alone).
-    if (hello == null or hello!!["hello"] == null or hello!!["kind"] != "windows-program") { return false }
-    val fingerprint = serverFingerprint(build)
-    if (hello!!["fingerprint"] == fingerprint) { return false }
-    val made = FilePath.createTempDirectory("ww-server-build")
-    try {
-      val exe = FilePath(made, "ww-test-server.exe")
-      buildServer(build, exe)
-      val data = exe.readBytes()
-      wire.sendJson({"update": Sha256.hash(data).toHex(), "size": data.size, "fingerprint": fingerprint})
-      var at = 0
-      while (at < data.size) {
-        val n = Math.min(filePiece, data.size - at)
-        wire.send(data[at..<at + n])
-        at += n
+    if (hello == null or hello!!["hello"] == null) { return false }
+    if (hello!!["kind"] == "source-updatable") {
+      // A ww that is not for its system is not sent as its own: the run is refused there, saying so.
+      if (programSystem(build.tested) != hello!!["system"]) { return false }
+      val files = [FilePath(build.root, "tests/runner/server.ww"), FilePath(build.root, "tests/runner/remote.ww"), build.tested]
+      val fingerprint = sourceFingerprint(files[0], files[1], files[2])
+      if (hello!!["fingerprint"] == fingerprint) { return false }
+      // Each by the name it has there: the ww under the server's own (its ww), the others as they are.
+      val names = ["server.ww", "remote.ww", "ww"]
+      val list : open List<Map<string, any?>> = []
+      for (i in 0..<3) { list.add({"name": names[i], "size": files[i].size(), "hash": Sha256.hash(files[i].readBytes()).toHex()}) }
+      wire.sendJson({"update": "source", "files": list, "fingerprint": fingerprint})
+      for (f in files) {
+        RandomAccessFile(f).use { r ->
+          val size = r.size()
+          var at = 0
+          while (at < size) {
+            val n = Math.min(filePiece, size - at)
+            wire.send(r.readAt(at, n))
+            at += n
+          }
+        }
       }
       val answer = wire.receiveJson()
       if (answer == null or answer!!["updating"] == null) { throw IOException("the server did not take its update: $answer") }
-    } finally {
-      made.deleteRecursively()
+    } else {
+      if (hello!!["kind"] != "windows-program" or FilePath.separator != "\\") { return false }   // a build here is a Windows program
+      val fingerprint = serverFingerprint(build)
+      if (hello!!["fingerprint"] == fingerprint) { return false }
+      val made = FilePath.createTempDirectory("ww-server-build")
+      try {
+        val exe = FilePath(made, "ww-test-server.exe")
+        buildServer(build, exe)
+        val data = exe.readBytes()
+        wire.sendJson({"update": Sha256.hash(data).toHex(), "size": data.size, "fingerprint": fingerprint})
+        var at = 0
+        while (at < data.size) {
+          val n = Math.min(filePiece, data.size - at)
+          wire.send(data[at..<at + n])
+          at += n
+        }
+        val answer = wire.receiveJson()
+        if (answer == null or answer!!["updating"] == null) { throw IOException("the server did not take its update: $answer") }
+      } finally {
+        made.deleteRecursively()
+      }
     }
   } finally {
     tls.close()

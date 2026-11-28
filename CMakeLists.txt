@@ -3,7 +3,7 @@ cmake_minimum_required(VERSION 3.20)
 # M3.5 is 0.3.5, M4 is 0.4.0, M5 is 0.5.0, M6 is 0.6.0, M6.5 is 0.6.5, M6.6 is 0.6.6, M6.6.2 is
 # 0.6.6.2, M6.7 is 0.6.7, M7 is 0.7.0, M8 is 0.8.0, M9.5 (native code, docs/native-plan.html) is 0.9.5.
 # Between milestones each minor build counts up after it (the user, 2026-11-17): 0.9.5001, 0.9.5002...
-project(WinterWolf VERSION 0.9.5122 LANGUAGES CXX)
+project(WinterWolf VERSION 0.9.5124 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -268,6 +268,16 @@ foreach(part ww ww_core ww_window ww_compiler ww_proof ww_proof_plain)
     target_compile_options(${part} PRIVATE -ffp-contract=off)
   endif()
 endforeach()
+
+# No math function sets errno for ww (nothing in it reads errno after a sum): with it, glibc 2.43
+# gave sqrtf a version of its own for how it sets errno, and a ww built on 2.43 would not start
+# on an older one; without it ww asks for glibc 2.38 at most and runs on Fedora 43 (2.42) as it
+# is (the remote test plan, part 5; tools/linux/glibc-needs.sh checks it).
+if(NOT WIN32 AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+  foreach(part ww ww_core ww_window ww_compiler ww_proof ww_proof_plain)
+    target_compile_options(${part} PRIVATE -fno-math-errno)
+  endforeach()
+endif()
 
 # No copy of lib/ is put next to the executable (it was until 2026-11-18): ww carries lib/
 # inside itself, and a lib folder beside it would be used in its place, so the suite would not
