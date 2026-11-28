@@ -16,6 +16,17 @@ val ed = identity("ed25519")
 val client = identity("client")
 val listener = ServerSocket(0, bindAddress = "127.0.0.1")
 val port = listener.localPort
+// A connection to the listener. Where none can be made (no port left to connect from, 2026-11-28:
+// four runs at once on one computer used up its ports), the listener is closed, so that the thread
+// waiting in accept() for it ends, and the test ends saying why: it waited for ever before.
+fun connect() : Socket throws IOException {
+  try {
+    return Socket("127.0.0.1", port)
+  } catch (e : IOException) {
+    listener.close()
+    throw IllegalStateException("cannot connect to the test's own listener: ${e.message}")
+  }
+}
 // Quick (WW_TEST_QUICK=1, under GC stress): 64 KB each way in place of a megabyte, 30 hellos
 // changed in place of 300.
 val quick = Program.environment["WW_TEST_QUICK"] == "1"
@@ -68,7 +79,7 @@ suspend fun talk(server : TlsServerOptions, options : TlsClientOptions, name : s
   }
   var said = ""
   try {
-    val socket = Socket("127.0.0.1", port)
+    val socket = connect()
     socket.readTimeout = 20.seconds
     val tls = TlsSocket.client(socket, name, options)
     said = work == null ? sayHello(tls) : work!!(tls)
@@ -229,7 +240,7 @@ val fake = thread {
   s.close()
 }
 try {
-  val s = Socket("127.0.0.1", port)
+  val s = connect()
   s.readTimeout = 20.seconds
   TlsSocket.client(s, "server.test", options())
 } catch (e : TlsException) {
@@ -245,7 +256,7 @@ val cut = thread {
   tls.writer.println("then nothing")
   s.close()
 }
-val cutClient = TlsSocket.client(Socket("127.0.0.1", port), "server.test", options())
+val cutClient = TlsSocket.client(connect(), "server.test", options())
 print(cutClient.reader.readLine(), cutClient.reader.readLine(), cutClient.closedCleanly)
 cutClient.close()
 cut.get()
@@ -258,7 +269,7 @@ val captured = thread {
   s.close()
   hello!!
 }
-try { TlsSocket.client(Socket("127.0.0.1", port), "server.test", options()) } catch (e : IOException) { }
+try { TlsSocket.client(connect(), "server.test", options()) } catch (e : IOException) { }
 val hello = captured.get()
 Math.seed(5)
 val rounds = quick ? 30 : 300
@@ -290,7 +301,7 @@ for (round in 0..<rounds) {
       "io: ${e.message}"
     }
   }
-  val raw = Socket("127.0.0.1", port)
+  val raw = connect()
   raw.writer.write(sent)
   raw.shutdownOutput()
   try { raw.reader.readBytes() } catch (e : IOException) { }

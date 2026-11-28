@@ -82,6 +82,10 @@ class Options {
   var tests : FilePath
   var ways : List<Way> = onWindows ? Way.entries : Way.entries.filter { it != Way.program }
   var parallel = 1
+  // Whether --parallel was given: a run on a server sends it only then, the server's own count
+  // (12, 8 under GC stress) taken otherwise (2026-11-28: always sent, the 1 of a run here not
+  // given it made every remote run since part 3 one check at a time).
+  var parallelGiven = false
   // At most so many under GC stress, whose checks take more memory (--gc-parallel; the remote
   // test plan's server on a computer of 16 GB, question 5). 0: as many as `parallel`.
   var gcParallel = 0
@@ -296,8 +300,8 @@ class Suite(val options : Options) {
     }
     val byName : open Map<string, Item> = {:}
     for (item in chosen) { byName[item.name] = item }
-    val arguments : open List<string> = ["--setting", settingName(options.setting), "--ways", options.ways.map { it.name }.join(","),
-                                         "--parallel", "${options.parallel}"]
+    val arguments : open List<string> = ["--setting", settingName(options.setting), "--ways", options.ways.map { it.name }.join(",")]
+    if (options.parallelGiven) { arguments.addAll(["--parallel", "${options.parallel}"]) }
     if (options.timeLimit > 0) { arguments.addAll(["--time-limit", "${options.timeLimit}"]) }
     if (options.full) { arguments.add("--full") }
     if (options.noHold) { arguments.add("--no-hold") }
@@ -527,7 +531,11 @@ class Suite(val options : Options) {
     for (i in 0 ..< Math.max(expected.size, actual.size)) {
       val want = i < expected.size ? expected[i].trimEnd() : "<no more output>"
       val got = i < actual.size ? actual[i].trimEnd() : "<no more output>"
-      if (want != got) { return "output line ${i + 1}:\n      expected: $want\n      actual:   $got" }
+      if (want != got) {
+        // Stopped short, how it ended too (2026-11-28: a run that stopped part way said nothing more).
+        val how = i >= actual.size ? "\n      exit code ${run.code}" + (run.error.trim() == "" ? ", nothing on stderr" : ", stderr: ${run.error.trim()}") : ""
+        return "output line ${i + 1}:\n      expected: $want\n      actual:   $got$how"
+      }
     }
     if (run.code != exitCode) { return "exit code ${run.code}, expected $exitCode\n      stderr: ${run.error.trim()}" }
     if (errorText != "" and !run.error.contains(errorText)) { return "stderr does not contain: $errorText\n      stderr: ${run.error.trim()}" }
