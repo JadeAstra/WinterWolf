@@ -19,6 +19,7 @@
 // it the region starts).
 
 #include "native.h"
+#include "arm64.h"
 #include "x64.h"
 
 #include <algorithm>
@@ -51,7 +52,16 @@ namespace {
 
 // ---- The system's memory ----
 
-constexpr size_t kPage = 4096;
+// A page of the system's: 4 KB, or on ARM64 Linux maybe 16 or 64 (emitter plan part 5).
+size_t systemPage() {
+#if WW_NATIVE && !defined(_WIN32)
+    const long p = sysconf(_SC_PAGESIZE);
+    return p >= 4096 && (p & (p - 1)) == 0 ? static_cast<size_t>(p) : 4096;
+#else
+    return 4096;
+#endif
+}
+const size_t kPage = systemPage();
 constexpr size_t kBlockReserve = 256 * 1024;
 constexpr size_t kBlockHead = 64;  // a block's first bytes: its unwind information (Windows)
 constexpr size_t kUnwindAt = 16;
@@ -118,6 +128,35 @@ bool barrierEverywhere() {
 #endif
 }
 
+// ARM64 (emitter plan part 5): code just made runnable seen by every core before any runs it. Its
+// words reach every core's instruction cache as runnable() made them right (ic ivau reaches them
+// all), but a core may hold what it fetched before in its pipeline: membarrier's SYNC_CORE has each
+// thread of the process run a context-synchronizing event (as isb) before it goes on. Where the
+// system has none (an older kernel, or QEMU's user mode), the way in runs isb itself before every
+// region, which every region is run through (runRegion): coresSynced() says which.
+#if WW_NATIVE && WW_ARM64 && !defined(_WIN32)
+bool coresSyncedNow() {
+#ifdef MEMBARRIER_CMD_PRIVATE_EXPEDITED_SYNC_CORE
+    static const bool registered = syscall(__NR_membarrier, MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED_SYNC_CORE, 0, 0) == 0;
+    return registered;
+#else
+    return false;
+#endif
+}
+bool coresSynced() {
+    static const bool can = coresSyncedNow();
+    return can;
+}
+void syncCores() {
+#ifdef MEMBARRIER_CMD_PRIVATE_EXPEDITED_SYNC_CORE
+    if (coresSynced()) syscall(__NR_membarrier, MEMBARRIER_CMD_PRIVATE_EXPEDITED_SYNC_CORE, 0, 0);
+#endif
+}
+#else
+void syncCores() {}
+[[maybe_unused]] bool coresSynced() { return false; }
+#endif
+
 // ---- Blocks ----
 
 struct Block {
@@ -179,6 +218,35 @@ void word32(std::vector<uint8_t>& out, size_t at, uint32_t v) {
 void word64(std::vector<uint8_t>& out, uint64_t v) {
     for (int i = 0; i < 8; i++) out.push_back(static_cast<uint8_t>(v >> (8 * i)));
 }
+// The CIE every region's FDE points back to (`out` begun with it): augmentation "zR", FDEs'
+// addresses absolute. x86-64: code alignment 1, data alignment -8, the return address column 16
+// (rip); the frame address rsp + 8, the return address at it - 8. ARM64 (part 5): code alignment
+// 4, the return address column 30 (lr); a region never moves sp, and the way in keeps where it
+// goes back to at sp + kWayBackAt: the frame address sp, lr at it + kWayBackAt.
+void regionCie(std::vector<uint8_t>& out) {
+    out.assign(4, 0);
+    for (uint8_t x : {uint8_t{0}, uint8_t{0}, uint8_t{0}, uint8_t{0}, uint8_t{1}, uint8_t{'z'}, uint8_t{'R'}, uint8_t{0}}) out.push_back(x);
+#if WW_ARM64
+    uleb(out, 4);
+    out.push_back(0x78);  // -8
+    uleb(out, 30);
+    uleb(out, 1);
+    out.push_back(0x00);                                      // DW_EH_PE_absptr
+    out.push_back(0x0C), out.push_back(31), out.push_back(0);  // DW_CFA_def_cfa sp, 0
+    static_assert(kWayBackAt % 8 == 0 && kWayBackAt / 8 < 64, "the way back's place, one byte of sleb128");
+    out.push_back(0x11), out.push_back(30), out.push_back(static_cast<uint8_t>(-(kWayBackAt / 8) & 0x7F));  // DW_CFA_offset_extended_sf lr
+#else
+    uleb(out, 1);
+    out.push_back(0x78);  // -8
+    uleb(out, 16);
+    uleb(out, 1);
+    out.push_back(0x00);  // DW_EH_PE_absptr
+    out.push_back(0x0C), out.push_back(7), out.push_back(8);  // DW_CFA_def_cfa rsp, 8
+    out.push_back(0x90), out.push_back(1);                     // DW_CFA_offset rip, cfa - 8
+#endif
+    while ((out.size() % 8) != 0) out.push_back(0);
+    word32(out, 0, static_cast<uint32_t>(out.size() - 4));
+}
 #endif
 
 // Under codeLock, as the block is made runnable: its regions shown to what walks the stack, each a
@@ -196,20 +264,7 @@ void registerUnwind(Block* b) {
     b->registered = RtlAddFunctionTable(b->table.data(), static_cast<DWORD>(b->table.size()), reinterpret_cast<DWORD64>(b->base)) != FALSE;
 #elif WW_NATIVE
     std::vector<uint8_t>& out = b->frames;
-    // The CIE: augmentation "zR", code alignment 1, data alignment -8, the return address column
-    // 16 (rip), FDEs' addresses absolute; the frame address rsp + 8, the return address at it - 8.
-    out.assign(4, 0);
-    word32(out, 0, 0);
-    for (uint8_t x : {uint8_t{0}, uint8_t{0}, uint8_t{0}, uint8_t{0}, uint8_t{1}, uint8_t{'z'}, uint8_t{'R'}, uint8_t{0}}) out.push_back(x);
-    uleb(out, 1);
-    out.push_back(0x78);  // -8
-    uleb(out, 16);
-    uleb(out, 1);
-    out.push_back(0x00);  // DW_EH_PE_absptr
-    out.push_back(0x0C), out.push_back(7), out.push_back(8);  // DW_CFA_def_cfa rsp, 8
-    out.push_back(0x90), out.push_back(1);                     // DW_CFA_offset rip, cfa - 8
-    while ((out.size() % 8) != 0) out.push_back(0);
-    word32(out, 0, static_cast<uint32_t>(out.size() - 4));
+    regionCie(out);
     for (const Block::Placed& p : b->placed) {
         const size_t at = out.size();
         out.resize(at + 8);
@@ -334,6 +389,7 @@ void CodeBatch::close() {
         registerUnwind(b);
         tellPerf(b);
     }
+    if (!blocks_.empty()) syncCores();
     blocks_.clear();
     reclaimLocked();
 }
@@ -343,7 +399,7 @@ uint8_t* CodeBatch::take(size_t bytes, const std::string& name) {
     const size_t start = b == nullptr ? 0 : (b->used + 63) & ~size_t{63};
     if (b == nullptr || start + bytes > b->reserved) {
         b = new Block;
-        b->reserved = std::max(kBlockReserve, (kBlockHead + bytes + kPage - 1) & ~(kPage - 1));
+        b->reserved = std::max((kBlockReserve + kPage - 1) & ~(kPage - 1), (kBlockHead + bytes + kPage - 1) & ~(kPage - 1));
         b->base = reserve(b->reserved);
         if (b->base == nullptr || !commit(b->base, kPage)) {
             if (b->base != nullptr) giveBack(b->base, b->reserved);
@@ -479,6 +535,109 @@ struct Entry {
 #if WW_NATIVE
 constexpr size_t kEntryAt = 256;  // its code, in its page: its unwind information before
 constexpr size_t kThunkUnwindAt = 208;  // (Windows: the thunk's unwind information)
+#if WW_ARM64
+// ARM64 (emitter plan part 5), as AAPCS64 calls a function: a frame record (x29, x30) and the
+// registers the caller expects kept (x19 to x28, d8 to d15) saved; the frame's slots in x28; the
+// region's registers cleared; where the region goes back to (after the jump) kept at sp +
+// kWayBackAt, which its ret reads, a call of C++ inside it having changed lr; then a jump into
+// the region. No thunk: a region calls a step's C++ itself, sp on 16 throughout. Its unwind
+// information (Linux: an FDE) follows each save; the frame address x29 + 176 after the frame record.
+constexpr int32_t kEntryFrame = 176;
+static_assert(kWayBackAt + 8 <= kEntryFrame && kWayBackAt >= 160, "the way back's place, past what the way in saves");
+Entry makeEntry() {
+    using namespace arm64;
+    Encoder e;
+    auto here = [&] { return e.flat().size(); };
+    e.storePairPre(sp, -kEntryFrame, fp, lr);
+    const size_t framed = here();
+    e.movSp(fp, sp);
+    const size_t fpSet = here();
+    const Reg kept[] = {x19, x20, x21, x22, x23, x24, x25, x26, x27, x28};
+    std::vector<size_t> savedAt;
+    for (int k = 0; k < 5; k++) {
+        e.storePair(at(sp, 16 + 16 * k), kept[2 * k], kept[2 * k + 1]);
+        savedAt.push_back(here());
+    }
+    for (int k = 0; k < 4; k++) {
+        e.storePairD(at(sp, 96 + 16 * k), v(8 + 2 * k), v(9 + 2 * k));
+        savedAt.push_back(here());
+    }
+    e.mov(x16, x0);
+    e.mov(x28, x1);
+    for (const Reg r : {x19, x20, x21, x22, x23, x24, x25, x26, x27, x0, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14}) e.movz(r, 0, 0);
+    for (int k = 0; k < 28; k++) e.zeroV(v(k));
+    if (!coresSynced()) e.isb();
+    e.adr(lr, 12);  // back, after the store and the jump
+    e.store(at(sp, kWayBackAt), lr);
+    e.br(x16);
+    for (int k = 3; k >= 0; k--) e.loadPairD(v(8 + 2 * k), v(9 + 2 * k), at(sp, 96 + 16 * k));
+    for (int k = 4; k >= 0; k--) e.loadPair(kept[2 * k], kept[2 * k + 1], at(sp, 16 + 16 * k));
+    e.loadPairPost(fp, lr, sp, kEntryFrame);
+    e.ret();
+    const std::vector<uint8_t> code = e.flat();
+
+    uint8_t* const page = reserve(kPage);
+    if (page == nullptr || !commit(page, kPage) || kEntryAt + code.size() > kPage) return {};
+    std::memcpy(page + kEntryAt, code.data(), code.size());
+    if (!runnable(page, kPage)) return {};
+#if !defined(_WIN32)
+    // A CIE (code alignment 4, data alignment -8, the return address column 30; the frame address
+    // sp as the way in starts), and an FDE: after the frame record, the frame address sp + 176 and
+    // x29 and x30 at its start; after x29 is set, the frame address x29 + 176; each saved register
+    // at its place. (DWARF numbers: x0 to x30 are 0 to 30, d0 to d31 64 to 95.)
+    static std::vector<uint8_t> out;
+    out.assign(4, 0);
+    for (uint8_t x : {uint8_t{0}, uint8_t{0}, uint8_t{0}, uint8_t{0}, uint8_t{1}, uint8_t{'z'}, uint8_t{'R'}, uint8_t{0}}) out.push_back(x);
+    uleb(out, 4);
+    out.push_back(0x78);  // -8
+    uleb(out, 30);
+    uleb(out, 1);
+    out.push_back(0x00);
+    out.push_back(0x0C), out.push_back(31), out.push_back(0);  // DW_CFA_def_cfa sp, 0
+    while ((out.size() % 8) != 0) out.push_back(0);
+    word32(out, 0, static_cast<uint32_t>(out.size() - 4));
+    const size_t fde = out.size();
+    out.resize(fde + 8);
+    word32(out, fde + 4, static_cast<uint32_t>(fde + 4));
+    word64(out, reinterpret_cast<uint64_t>(page + kEntryAt));
+    word64(out, code.size());
+    uleb(out, 0);
+    size_t last = 0;
+    auto advance = [&](size_t to) {
+        const size_t d = (to - last) / 4;
+        if (d < 64) out.push_back(static_cast<uint8_t>(0x40 | d));
+        else out.push_back(0x02), out.push_back(static_cast<uint8_t>(d));
+        last = to;
+    };
+    auto savedReg = [&](unsigned reg, int32_t at) {  // DW_CFA_offset reg, cfa - (176 - at)
+        out.push_back(static_cast<uint8_t>(0x80 | reg));
+        uleb(out, static_cast<uint64_t>((kEntryFrame - at) / 8));
+    };
+    advance(framed);
+    out.push_back(0x0E), uleb(out, kEntryFrame);  // DW_CFA_def_cfa_offset 176
+    savedReg(29, 0);
+    savedReg(30, 8);
+    advance(fpSet);
+    out.push_back(0x0D), uleb(out, 29);  // DW_CFA_def_cfa_register x29
+    for (int k = 0; k < 5; k++) {
+        advance(savedAt[static_cast<size_t>(k)]);
+        savedReg(19 + 2 * static_cast<unsigned>(k), 16 + 16 * k);
+        savedReg(20 + 2 * static_cast<unsigned>(k), 24 + 16 * k);
+    }
+    for (int k = 0; k < 4; k++) {
+        advance(savedAt[static_cast<size_t>(5 + k)]);
+        // (d8 to d15 are 72 to 79: past 63, DW_CFA_offset_extended.)
+        out.push_back(0x05), uleb(out, 72 + 2 * static_cast<unsigned>(k)), uleb(out, static_cast<uint64_t>((kEntryFrame - (96 + 16 * k)) / 8));
+        out.push_back(0x05), uleb(out, 73 + 2 * static_cast<unsigned>(k)), uleb(out, static_cast<uint64_t>((kEntryFrame - (104 + 16 * k)) / 8));
+    }
+    while ((out.size() % 8) != 0) out.push_back(0);
+    word32(out, fde, static_cast<uint32_t>(out.size() - fde - 4));
+    out.resize(out.size() + 4, 0);
+    __register_frame(out.data());
+#endif
+    return Entry{reinterpret_cast<EntryFn>(page + kEntryAt), nullptr};
+}
+#else
 Entry makeEntry() {
     using namespace x64;
     Encoder e;
@@ -637,6 +796,7 @@ Entry makeEntry() {
 #endif
     return Entry{reinterpret_cast<EntryFn>(page + kEntryAt), page + thunkAt};
 }
+#endif  // WW_ARM64
 const Entry& entry() {
     static const Entry made = makeEntry();
     if (made.in == nullptr) throw std::runtime_error("native code: no memory for the way into regions");

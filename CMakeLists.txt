@@ -3,7 +3,7 @@ cmake_minimum_required(VERSION 3.20)
 # M3.5 is 0.3.5, M4 is 0.4.0, M5 is 0.5.0, M6 is 0.6.0, M6.5 is 0.6.5, M6.6 is 0.6.6, M6.6.2 is
 # 0.6.6.2, M6.7 is 0.6.7, M7 is 0.7.0, M8 is 0.8.0, M9.5 (native code, docs/native-plan.html) is 0.9.5.
 # Between milestones each minor build counts up after it (the user, 2026-11-17): 0.9.5001, 0.9.5002...
-project(WinterWolf VERSION 0.9.5116 LANGUAGES CXX)
+project(WinterWolf VERSION 0.9.5117 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -194,22 +194,33 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
 endif()
 
 # Native code (M9.5, docs/native-plan.html; the emitter plan, docs/emitter-plan.html): machine
-# code made as a program runs, each step written by the encoder (src/native/steps_x64.cpp) or a
-# call of its function in C++ (src/native/steps.cpp), plain C++ any compiler builds. On x86-64
-# Windows and Linux; elsewhere ww is built without native code. Checked by ww itself as the
-# build's step.
-target_sources(ww_core PRIVATE src/native/native.cpp src/native/regions.cpp src/native/x64.cpp src/native/steps_x64.cpp src/native/steps.cpp src/native/code.cpp)
+# code made as a program runs, each step written by the encoder of the processor ww is built for
+# (src/native/steps_x64.cpp, src/native/steps_arm64.cpp) or a call of its function in C++
+# (src/native/steps.cpp), plain C++ any compiler builds. On x86-64 Windows and Linux, and ARM64
+# Linux (part 5); elsewhere ww is built without native code. Checked by ww itself as the build's
+# step. Both encoders are built everywhere: the check tests each one's forms.
+target_sources(ww_core PRIVATE src/native/native.cpp src/native/regions.cpp src/native/x64.cpp src/native/arm64.cpp src/native/steps.cpp src/native/code.cpp)
 set(WW_NATIVE_HERE OFF)
-if(CMAKE_SIZEOF_VOID_P EQUAL 8 AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(AMD64|x86_64)$" AND (WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Linux"))
-  set(WW_NATIVE_HERE ON)
+if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64|ARM64)$")
+  target_sources(ww_core PRIVATE src/native/steps_arm64.cpp)
+  if(CMAKE_SIZEOF_VOID_P EQUAL 8 AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    set(WW_NATIVE_HERE ON)
+  endif()
+else()
+  target_sources(ww_core PRIVATE src/native/steps_x64.cpp)
+  if(CMAKE_SIZEOF_VOID_P EQUAL 8 AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(AMD64|x86_64)$" AND (WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Linux"))
+    set(WW_NATIVE_HERE ON)
+  endif()
 endif()
 if(WW_NATIVE_HERE)
   target_compile_definitions(ww_core PRIVATE WW_NATIVE=1)
-  add_custom_target(ww_check_native ALL
-    COMMAND $<TARGET_FILE:ww> --native-check
-    DEPENDS ww
-    COMMENT "Checking the native code"
-    VERBATIM)
+  if(NOT (CMAKE_CROSSCOMPILING AND NOT CMAKE_CROSSCOMPILING_EMULATOR))  # (as ww_runs_here, below)
+    add_custom_target(ww_check_native ALL
+      COMMAND $<TARGET_FILE:ww> --native-check
+      DEPENDS ww
+      COMMENT "Checking the native code"
+      VERBATIM)
+  endif()
 else()
   target_compile_definitions(ww_core PRIVATE WW_NATIVE=0)
 endif()

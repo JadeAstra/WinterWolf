@@ -1,0 +1,305 @@
+// Makes src/native/arm64_forms.h: each instruction form the AArch64 encoder writes (src/native/
+// arm64.h), with registers in each place and the memory operands' shapes, and the words an
+// assembler makes of it. ww --native-check has the encoder write each and compares the words, on
+// any processor (the encoder only writes bytes); so nothing of LLVM is needed to build or test ww,
+// only to make this file again (emitter plan part 5). From the repository's top, with Clang and
+// llvm-objdump (Visual Studio's LLVM, say):
+//
+//   ww tools/emitter/forms_arm64.ww [clang] [llvm-objdump]
+//
+// Each form is assembled in a section of its own, so that its words are that section's.
+
+val llvm = "C:/Program Files/Microsoft Visual Studio/2022/Community/VC/Tools/Llvm/x64/bin"
+val clang = Program.arguments.size > 0 ? Program.arguments[0] : "$llvm/clang.exe"
+val objdump = Program.arguments.size > 1 ? Program.arguments[1] : "$llvm/llvm-objdump.exe"
+
+// Register 31: the zero register, or the stack pointer where the instruction takes it so.
+fun x(r : int) : string => r == 31 ? "xzr" : "x$r"
+fun xs(r : int) : string => r == 31 ? "sp" : "x$r"
+fun w(r : int) : string => r == 31 ? "wzr" : "w$r"
+fun d(r : int) : string => "d$r"
+val conds = ["eq", "ne", "hs", "lo", "mi", "pl", "vs", "vc", "hi", "ls", "ge", "lt", "gt", "le"]
+// arm64.h's Alu, Shift, Fop and Funary, by number.
+val aluNames = ["add", "adds", "sub", "subs", "and", "ands", "orr", "eor", "bic", "orn"]
+val shiftNames = ["lsl", "lsr", "asr", "ror"]
+val fopNames = ["fmul", "fdiv", "fadd", "fsub", "fmax", "fmin", "fmaxnm", "fminnm"]
+val funaryNames = ["fabs", "fneg", "fsqrt", "frintn", "frintp", "frintm", "frintz", "frinta"]
+
+class MemShape(val base : int, val index : int, val shift : int, val disp : int)
+fun memText(m : MemShape) : string {
+  if (m.index >= 0) { return m.shift == 0 ? "[${xs(m.base)}, ${x(m.index)}]" : "[${xs(m.base)}, ${x(m.index)}, lsl #${m.shift}]" }
+  return m.disp == 0 ? "[${xs(m.base)}]" : "[${xs(m.base)}, #${m.disp}]"
+}
+// The shapes for a load or store of `size` bytes: every base (sp too) at a scaled displacement,
+// the largest, unscaled ones (negative, unaligned), and an index with and without its shift.
+fun shapes(size : int, many : bool) : List<MemShape> {
+  val out : open List<MemShape> = []
+  val log = size == 1 ? 0 : size == 2 ? 1 : size == 4 ? 2 : size == 8 ? 3 : 4
+  if (many) { for (b in 0..31) { out.add(MemShape(b, -1, 0, size * 3)) } }
+  out.add(MemShape(28, -1, 0, 0))
+  out.add(MemShape(5, -1, 0, size * 4095))
+  out.add(MemShape(7, -1, 0, -256))
+  out.add(MemShape(31, -1, 0, 255))
+  out.add(MemShape(9, -1, 0, -8))
+  if (size > 1) { out.add(MemShape(13, -1, 0, 1)) }
+  out.add(MemShape(3, 17, 0, 0))
+  out.add(MemShape(31, 30, 0, 0))
+  out.add(MemShape(22, 4, log, 0))
+  return out
+}
+
+// A row: the form (arm64_forms.h's Form), its operation or condition, its registers, its memory,
+// its immediate; and the lines written for the assembler.
+class Row(val form : string, val op : int, val a : int, val b : int, val c : int, val mem : MemShape?, val imm : int, val text : string)
+val rows : open List<Row> = []
+fun row(form : string, op : int, a : int, b : int, c : int, mem : MemShape?, imm : int, text : string) { rows.add(Row(form, op, a, b, c, mem, imm, text)) }
+
+// Each register in each of three places, the others fixed.
+fun triples() : List<List<int>> {
+  val out : open List<List<int>> = []
+  for (r in 0..31) { out.add([r, 1, 2]) }
+  for (r in 0..31) { out.add([3, r, 5]) }
+  for (r in 0..31) { out.add([6, 7, r]) }
+  return out
+}
+val few = [[0, 1, 2], [30, 29, 28], [17, 31, 4], [9, 12, 31]]
+
+// ---- Moves ----
+for (t in triples()) {
+  if (t[0] != 31 and t[1] != 31) {
+    row("Mov", 0, t[0], t[1], 0, null, 0, "mov ${x(t[0])}, ${x(t[1])}")
+    row("Mov32", 0, t[0], t[1], 0, null, 0, "mov ${w(t[0])}, ${w(t[1])}")
+  }
+  row("MovSp", 0, t[0], t[1], 0, null, 0, "add ${xs(t[0])}, ${xs(t[1])}, #0")
+  row("Madd", 0, t[0], t[1], t[2], null, 0, "madd ${x(t[0])}, ${x(t[1])}, ${x(t[2])}, x11")
+  row("Msub", 0, t[0], t[1], t[2], null, 0, "msub ${x(t[0])}, ${x(t[1])}, ${x(t[2])}, x11")
+  row("Smulh", 0, t[0], t[1], t[2], null, 0, "smulh ${x(t[0])}, ${x(t[1])}, ${x(t[2])}")
+  row("Umulh", 0, t[0], t[1], t[2], null, 0, "umulh ${x(t[0])}, ${x(t[1])}, ${x(t[2])}")
+  row("Sdiv", 0, t[0], t[1], t[2], null, 0, "sdiv ${x(t[0])}, ${x(t[1])}, ${x(t[2])}")
+  row("Udiv", 0, t[0], t[1], t[2], null, 0, "udiv ${x(t[0])}, ${x(t[1])}, ${x(t[2])}")
+  row("Alu", 0, t[0], t[1], t[2], null, 0, "add ${x(t[0])}, ${x(t[1])}, ${x(t[2])}")
+  row("Csel", 0, t[0], t[1], t[2], null, 0, "csel ${x(t[0])}, ${x(t[1])}, ${x(t[2])}, eq")
+  row("Clz", 0, t[0], t[1], 0, null, 0, "clz ${x(t[0])}, ${x(t[1])}")
+  row("Fop", 2, t[0], t[1], t[2], null, 0, "fadd ${d(t[0])}, ${d(t[1])}, ${d(t[2])}")
+  row("Fmov", 0, t[0], t[1], 0, null, 0, "fmov ${d(t[0])}, ${d(t[1])}")
+  row("FmovToX", 0, t[0], t[1], 0, null, 0, "fmov ${x(t[0])}, ${d(t[1])}")
+  row("FmovFromX", 0, t[0], t[1], 0, null, 0, "fmov ${d(t[0])}, ${x(t[1])}")
+  row("Fcsel", 12, t[0], t[1], t[2], null, 0, "fcsel ${d(t[0])}, ${d(t[1])}, ${d(t[2])}, gt")
+  row("Scvtf", 0, t[0], t[1], 0, null, 0, "scvtf ${d(t[0])}, ${x(t[1])}")
+  row("Fcvtzs", 0, t[0], t[1], 0, null, 0, "fcvtzs ${x(t[0])}, ${d(t[1])}")
+  row("MovV", 0, t[0], t[1], 0, null, 0, "mov v${t[0]}.16b, v${t[1]}.16b")
+}
+for (r in 0..30) {
+  row("Movz", 0, r, 0, 0, null, 0x1234, "movz ${x(r)}, #0x1234")
+  row("Movn", 0, r, 0, 0, null, 0x18001, "movn ${x(r)}, #0x8001, lsl #16")
+  row("Movk", 0, r, 0, 0, null, 0x3BEEF, "movk ${x(r)}, #0xbeef, lsl #48")
+  row("MovRef", 0, r, 0, 0, null, 0x0123456789ABCDEF, "movz ${x(r)}, #0xcdef\n  movk ${x(r)}, #0x89ab, lsl #16\n  movk ${x(r)}, #0x4567, lsl #32\n  movk ${x(r)}, #0x123, lsl #48")
+  row("Adr", 0, r, 0, 0, null, 0, "adr ${x(r)}, .")
+  row("LoadK", 0, r, 0, 0, null, 0, "ldr ${x(r)}, .")
+  row("LoadDK", 0, r, 0, 0, null, 0, "ldr ${d(r)}, .")
+  row("LoadQK", 0, r, 0, 0, null, 0, "ldr q$r, .")
+  row("AdrK", 0, r, 0, 0, null, 0, "adr ${x(r)}, .")
+  row("Br", 0, r, 0, 0, null, 0, "br ${x(r)}")
+  row("Blr", 0, r, 0, 0, null, 0, "blr ${x(r)}")
+  row("Ret", 0, r, 0, 0, null, 0, "ret ${x(r)}")
+  row("Cbz", 0, r, 0, 0, null, 0, "cbz ${x(r)}, .")
+  row("Cbnz", 0, r, 0, 0, null, 0, "cbnz ${x(r)}, .")
+  row("Cbz32", 0, r, 0, 0, null, 0, "cbz ${w(r)}, .")
+  row("Cbnz32", 0, r, 0, 0, null, 0, "cbnz ${w(r)}, .")
+  row("FmovImm", 0, r, 0, 0, null, 0x70, "fmov ${d(r)}, #1.0")
+  row("ZeroV", 0, r, 0, 0, null, 0, "movi v$r.2d, #0")
+  row("FcmpZero", 0, r, 0, 0, null, 0, "fcmp ${d(r)}, #0.0")
+  row("InsX", 0, r, 7, 0, null, 1, "mov v$r.d[1], x7")
+  row("InsX", 0, 4, r, 0, null, 0, "mov v4.d[0], ${x(r)}")
+  row("UmovX", 0, r, 7, 0, null, 1, "mov ${x(r)}, v7.d[1]")
+  row("UmovX", 0, 4, r, 0, null, 0, "mov x4, v$r.d[0]")
+  row("InsV", 0, r, 7, 0, null, 1, "mov v$r.d[1], v7.d[0]")
+  row("InsV", 0, 4, r, 1, null, 0, "mov v4.d[0], v$r.d[1]")
+  row("Cnt8", 0, r, 9, 0, null, 0, "cnt v$r.8b, v9.8b")
+  row("Addv8", 0, 9, r, 0, null, 0, "addv b9, v$r.8b")
+  row("Fcmp", 0, r, 9, 0, null, 0, "fcmp ${d(r)}, d9")
+  row("Fcmp", 0, 9, r, 0, null, 0, "fcmp d9, ${d(r)}")
+  row("FcvtSD", 0, r, 9, 0, null, 0, "fcvt s$r, d9")
+  row("FcvtDS", 0, r, 9, 0, null, 0, "fcvt d$r, s9")
+  row("Fcvtms", 0, r, 9, 0, null, 0, "fcvtms ${x(r)}, d9")
+  row("Fcvtps", 0, r, 9, 0, null, 0, "fcvtps ${x(r)}, d9")
+  for (bit in [0, 5, 31, 32, 63]) {
+    row("Tbz", 0, r, 0, 0, null, bit, "tbz ${bit < 32 ? w(r) : x(r)}, #$bit, .")
+    row("Tbnz", 0, r, 0, 0, null, bit, "tbnz ${bit < 32 ? w(r) : x(r)}, #$bit, .")
+  }
+}
+for (hw in 0..3) {
+  row("Movz", 0, 5, 0, 0, null, 0xFFFF + 0x10000 * hw, "movz x5, #0xffff, lsl #${16 * hw}")
+  row("Movn", 0, 5, 0, 0, null, 0x12 + 0x10000 * hw, "movn x5, #0x12, lsl #${16 * hw}")
+  row("Movk", 0, 5, 0, 0, null, 0x7 + 0x10000 * hw, "movk x5, #0x7, lsl #${16 * hw}")
+}
+val fmovImms = [0x40, 0xE0, 0x10, 0x7F, 0x00]
+val fmovTexts = ["0.125", "-0.5", "4.0", "1.9375", "2.0"]
+for (k in 0..<fmovImms.size) { row("FmovImm", 0, 3, 0, 0, null, fmovImms[k], "fmov d3, #${fmovTexts[k]}") }
+
+// ---- Whole numbers ----
+for (op in 0..9) {
+  for (t in few) {
+    row("Alu", op, t[0], t[1], t[2], null, 0, "${aluNames[op]} ${x(t[0])}, ${x(t[1])}, ${x(t[2])}")
+    row("Alu32", op, t[0], t[1], t[2], null, 0, "${aluNames[op]} ${w(t[0])}, ${w(t[1])}, ${w(t[2])}")
+  }
+  for (s in 0..3) {
+    if (s == 3 and op < 4) { continue }
+    // (imm packs the shift and its amount: shift + 4 * amount.)
+    row("Alu", op, 4, 5, 6, null, s + 4 * 7, "${aluNames[op]} x4, x5, x6, ${shiftNames[s]} #7")
+    row("Alu", op, 4, 5, 6, null, s + 4 * 63, "${aluNames[op]} x4, x5, x6, ${shiftNames[s]} #63")
+    row("Alu32", op, 4, 5, 6, null, s + 4 * 31, "${aluNames[op]} w4, w5, w6, ${shiftNames[s]} #31")
+  }
+}
+for (op in 0..3) {
+  for (t in [[0, 1], [31, 31], [3, 31], [31, 9], [30, 28]]) {
+    // add and sub take sp as either register; adds and subs only as the one read.
+    val dest = op % 2 == 1 ? x(t[0]) : xs(t[0])
+    row("AddImm", op, t[0], t[1], 0, null, 5, "${aluNames[op]} $dest, ${xs(t[1])}, #5")
+    row("AddImm", op, t[0], t[1], 0, null, 4095, "${aluNames[op]} $dest, ${xs(t[1])}, #4095")
+    row("AddImm", op, t[0], t[1], 0, null, 0x7FF000, "${aluNames[op]} $dest, ${xs(t[1])}, #2047, lsl #12")
+  }
+}
+val logicOps = [4, 6, 7, 5]
+val logicNames = ["and", "orr", "eor", "ands"]
+val logicValues = [0xFF, -281470681808896, 0x5555555555555555, -16, 1, -0x7FFFFFFFFFFFFFFF - 1, 0x7FFFFFFFFFFFFFFF, 0x0F0F0F0F0F0F0F0F, 0x3FFC, 0xFFFFFFFF]
+val logicTexts = ["0xff", "0xffff0000ffff0000", "0x5555555555555555", "0xfffffffffffffff0", "0x1", "0x8000000000000000", "0x7fffffffffffffff", "0x0f0f0f0f0f0f0f0f", "0x3ffc", "0xffffffff"]
+val logic32Values = [0xFF, 0xFFFF0000, 0x55555555, 0x7FFFFFFF, 0x80000001]
+for (k in 0..<logicOps.size) {
+  val op = logicOps[k]
+  val name = logicNames[k]
+  // and, orr and eor write sp as register 31; ands the zero register.
+  for (n in 0..<logicValues.size) { row("LogicImm", op, 3, 9, 0, null, logicValues[n], "$name x3, x9, #${logicTexts[n]}") }
+  for (v in logic32Values) { row("LogicImm32", op, 3, 9, 0, null, v, "$name w3, w9, #$v") }
+  row("LogicImm", op, 31, 9, 0, null, 0xFF, "$name ${op == 5 ? "xzr" : "sp"}, x9, #255")
+}
+for (s in 0..3) {
+  for (t in few) { row("ShiftBy", s, t[0], t[1], t[2], null, 0, "${shiftNames[s]} ${x(t[0])}, ${x(t[1])}, ${x(t[2])}") }
+  for (n in [1, 7, 32, 63]) { row("ShiftImm", s, 8, 21, 0, null, n, "${shiftNames[s]} x8, x21, #$n") }
+}
+row("ShiftImm", 0, 8, 21, 0, null, 0, "lsl x8, x21, #0")
+for (p in [[3, 7], [0, 63], [63, 0], [12, 40]]) {
+  row("Ubfm", 0, 2, 19, 0, null, p[0] * 64 + p[1], "ubfm x2, x19, #${p[0]}, #${p[1]}")
+  row("Sbfm", 0, 2, 19, 0, null, p[0] * 64 + p[1], "sbfm x2, x19, #${p[0]}, #${p[1]}")
+}
+for (p in [[0, 7], [0, 15], [5, 31], [31, 0]]) { row("Ubfm32", 0, 2, 19, 0, null, p[0] * 64 + p[1], "ubfm w2, w19, #${p[0]}, #${p[1]}") }
+for (c in 0..13) {
+  row("Csel", c, 4, 5, 6, null, 0, "csel x4, x5, x6, ${conds[c]}")
+  row("Csinc", c, 4, 5, 31, null, 0, "csinc x4, x5, xzr, ${conds[c]}")
+  row("Csinv", c, 4, 31, 6, null, 0, "csinv x4, xzr, x6, ${conds[c]}")
+  row("Csneg", c, 4, 5, 6, null, 0, "csneg x4, x5, x6, ${conds[c]}")
+  row("Fcsel", c, 4, 5, 6, null, 0, "fcsel d4, d5, d6, ${conds[c]}")
+  row("BCond", c, 0, 0, 0, null, 0, "b.${conds[c]} .")
+}
+for (t in few) {
+  row("Rbit", 0, t[0], t[1], 0, null, 0, "rbit ${x(t[0])}, ${x(t[1])}")
+  row("Rev", 0, t[0], t[1], 0, null, 0, "rev ${x(t[0])}, ${x(t[1])}")
+}
+
+// ---- Memory ----
+class Access(val form : string, val size : int, val reg : (int) -> string, val text : string, val many : bool)
+val accesses = [
+  Access("Load", 8, { r -> x(r) }, "ldr", true), Access("Load32", 4, { r -> w(r) }, "ldr", false),
+  Access("LoadByte", 1, { r -> w(r) }, "ldrb", false), Access("LoadSByte", 1, { r -> x(r) }, "ldrsb", false),
+  Access("LoadHalf", 2, { r -> w(r) }, "ldrh", false), Access("LoadSHalf", 2, { r -> x(r) }, "ldrsh", false),
+  Access("LoadSWord", 4, { r -> x(r) }, "ldrsw", false), Access("Store", 8, { r -> x(r) }, "str", true),
+  Access("Store32", 4, { r -> w(r) }, "str", false), Access("Store16", 2, { r -> w(r) }, "strh", false),
+  Access("StoreByte", 1, { r -> w(r) }, "strb", false), Access("LoadD", 8, { r -> "d$r" }, "ldr", false),
+  Access("StoreD", 8, { r -> "d$r" }, "str", false), Access("LoadS", 4, { r -> "s$r" }, "ldr", false),
+  Access("StoreS", 4, { r -> "s$r" }, "str", false), Access("LoadQ", 16, { r -> "q$r" }, "ldr", true),
+  Access("StoreQ", 16, { r -> "q$r" }, "str", false)
+]
+for (a in accesses) {
+  for (r in 0..31) { row(a.form, 0, r, 0, 0, MemShape(14, -1, 0, a.size * 2), 0, "${a.text} ${a.reg(r)}, ${memText(MemShape(14, -1, 0, a.size * 2))}") }
+  for (m in shapes(a.size, a.many)) { row(a.form, 0, 11, 0, 0, m, 0, "${a.text} ${a.reg(11)}, ${memText(m)}") }
+}
+for (m in [MemShape(2, -1, 0, 16), MemShape(31, -1, 0, -512), MemShape(28, -1, 0, 504), MemShape(9, -1, 0, 0)]) {
+  for (p in [[0, 1], [29, 30], [19, 31]]) {
+    row("LoadPair", 0, p[0], p[1], 0, m, 0, "ldp ${x(p[0])}, ${x(p[1])}, ${memText(m)}")
+    row("StorePair", 0, p[0], p[1], 0, m, 0, "stp ${x(p[0])}, ${x(p[1])}, ${memText(m)}")
+    row("LoadPairD", 0, p[0], p[1] % 31, 0, m, 0, "ldp d${p[0]}, d${p[1] % 31}, ${memText(m)}")
+    row("StorePairD", 0, p[0], p[1] % 31, 0, m, 0, "stp d${p[0]}, d${p[1] % 31}, ${memText(m)}")
+  }
+}
+row("StorePairPre", 0, 29, 30, 0, MemShape(31, -1, 0, -176), 0, "stp x29, x30, [sp, #-176]!")
+row("StorePairPre", 0, 19, 20, 0, MemShape(31, -1, 0, -16), 0, "stp x19, x20, [sp, #-16]!")
+row("LoadPairPost", 0, 29, 30, 0, MemShape(31, -1, 0, 176), 0, "ldp x29, x30, [sp], #176")
+row("LoadPairPost", 0, 3, 4, 0, MemShape(8, -1, 0, 16), 0, "ldp x3, x4, [x8], #16")
+
+// ---- Floats ----
+for (op in 0..7) { for (t in few) { row("Fop", op, t[0], t[1], t[2], null, 0, "${fopNames[op]} ${d(t[0])}, ${d(t[1])}, ${d(t[2])}") } }
+for (op in 0..7) { for (t in few) { row("Funary", op, t[0], t[1], 0, null, 0, "${funaryNames[op]} ${d(t[0])}, ${d(t[1])}") } }
+
+// ---- Jumps and the rest ----
+row("B", 0, 0, 0, 0, null, 0, "b .")
+row("Nop", 0, 0, 0, 0, null, 0, "nop")
+row("Isb", 0, 0, 0, 0, null, 0, "isb")
+row("DmbIsh", 0, 0, 0, 0, null, 0, "dmb ish")
+row("Brk", 0, 0, 0, 0, null, 0, "brk #0")
+row("Brk", 0, 0, 0, 0, null, 0xF000, "brk #0xf000")
+row("Udf", 0, 0, 0, 0, null, 0, "udf #0")
+
+// ---- Assembled, and read back ----
+val work = FilePath.createTempDirectory("ww-arm64-forms")
+
+val source = StringBuilder()
+for ((i, r) in rows.withIndex()) {
+  source.append(".section .text.f$i,\"ax\",@progbits\n")
+  source.append("  ${r.text}\n")
+}
+work.resolve("forms.s").writeText(source.toString())
+val assembled = Process.run([clang, "--target=aarch64-linux-gnu", "-c", work.resolve("forms.s").toString(), "-o", work.resolve("forms.o").toString()])
+if (assembled.exitCode != 0) {
+  print(assembled.error)
+  exit(1)
+}
+val dump = Process.run([objdump, "-s", work.resolve("forms.o").toString()])
+if (dump.exitCode != 0) {
+  print(dump.error)
+  exit(1)
+}
+// "Contents of section .text.f12:" then lines " 0000 1f2003d5   . ..": the hex between the offset
+// and the two spaces before the characters.
+val bytesOf : open Map<int, string> = {:}
+var current = -1
+for (line in dump.output.lines()) {
+  if (line.startsWith("Contents of section .text.f")) {
+    current = line["Contents of section .text.f".size..<(line.size - 1)].toInt()
+    bytesOf[current] = ""
+    continue
+  }
+  if (current < 0 or !line.startsWith(" ")) {
+    current = line.startsWith("Contents of section") ? -1 : current
+    continue
+  }
+  val hex = line[6..<Math.min(line.size, 6 + 36)].replace(" ", "")
+  bytesOf[current] = (bytesOf[current] ?: "") + hex
+}
+
+val out = StringBuilder()
+out.append("// Made by tools/emitter/forms_arm64.ww from what Clang's assembler made of each form: do not\n")
+out.append("// edit. Each row: the form, its operation or condition, its registers, its memory (base, index,\n")
+out.append("// shift, displacement; base 255 for none), its immediate, and its bytes. ${rows.size} forms.\n")
+out.append("#pragma once\n\n#include <cstdint>\n\nnamespace ww::native::arm64::forms {\n\n")
+val formNames : open List<string> = []
+for (r in rows) { if (!formNames.contains(r.form)) { formNames.add(r.form) } }
+out.append("enum class Form : uint8_t { ${formNames.join(", ")} };\n")
+out.append("struct Row {\n  Form form;\n  uint8_t op, a, b, c, base, index, shift;\n  int32_t disp;\n  int64_t imm;\n  uint8_t size;\n  uint8_t bytes[16];\n};\n")
+out.append("inline constexpr Row kRows[] = {\n")
+for ((i, r) in rows.withIndex()) {
+  val hex = bytesOf[i] ?: ""
+  if (hex.isEmpty() or hex.size > 32 or hex.size % 8 != 0) {
+    print("form $i (${r.text}): no bytes, or not whole words: '$hex'")
+    exit(1)
+  }
+  val bytes : open List<string> = []
+  for (k in 0..<(hex.size / 2)) { bytes.add("0x${hex[(2 * k)..<(2 * k + 2)]}") }
+  val m = r.mem
+  val memPart = m == null ? "255, 255, 0, 0" : "${m.base}, ${m.index < 0 ? 255 : m.index}, ${m.shift}, ${m.disp}"
+  // (The smallest int written as C++ can read it.)
+  val immText = r.imm == -0x7FFFFFFFFFFFFFFF - 1 ? "-0x7FFFFFFFFFFFFFFF - 1" : "${r.imm}"
+  out.append("    {Form::${r.form}, ${r.op}, ${r.a}, ${r.b}, ${r.c}, $memPart, $immText, ${bytes.size}, {${bytes.join(", ")}}},  // ${r.text.replace("\n  ", "; ")}\n")
+}
+out.append("};\n\n}  // namespace ww::native::arm64::forms\n")
+FilePath("src/native/arm64_forms.h").writeText(out.toString())
+print("${rows.size} forms written to src/native/arm64_forms.h")

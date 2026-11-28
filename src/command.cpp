@@ -25,6 +25,7 @@
 #include "vm.h"
 #include "profile.h"
 #include "native/native.h"
+#include "native/arm64.h"
 #include "native/x64.h"
 
 #ifdef _WIN32
@@ -1627,7 +1628,7 @@ int dispatch(const std::vector<std::string>& given) {
             std::cerr << "ww: native code: " << wrong << "\n";
             return 1;
         }
-        std::cout << "ww: native code: " << ww::native::x64::formCount() << " instruction forms, " << ww::native::emittedChecked()
+        std::cout << "ww: native code: " << ww::native::x64::formCount() << " x86-64 and " << ww::native::arm64::formCount() << " ARM64 instruction forms, " << ww::native::emittedChecked()
                   << " runs of emitted steps beside their C++, checked\n";
         return 0;
     }

@@ -19,6 +19,8 @@
 #include <string>
 #include <vector>
 
+#include "encoding.h"
+
 namespace ww::native::x64 {
 
 enum Reg : uint8_t { rax, rcx, rdx, rbx, rsp, rbp, rsi, rdi, r8, r9, r10, r11, r12, r13, r14, r15, noReg = 0xFF };
@@ -42,34 +44,19 @@ struct Mem {
 constexpr Mem at(Reg base, int32_t disp = 0) { return Mem{base, noReg, 1, disp}; }
 constexpr Mem at(Reg base, Reg index, uint8_t scale, int32_t disp = 0) { return Mem{base, index, scale, disp}; }
 
-// What a named reference names: kinds of thing known only as the program runs. `value` is what
-// it is in this run (an address, made as the program runs); `what` the name it is shown by.
-enum class RefKind : uint8_t {
-    Counter,      // a word a step counts in (WW_PROFILE_NATIVE's, a region's counts)
-    RegionRounds, // a region made first's times round (registers-plan.html part B)
-    Function,     // a C++ function of ww's a step calls (steps.cpp)
-    Cache         // a field's cache word, which the VM fills (a GET_PROP's place)
-};
-struct Ref {
-    RefKind kind;
-    uint64_t value;
-};
-std::string refName(const Ref& r);
+// The named references and jumps' targets, as both encoders have them (encoding.h).
+using native::Ref;
+using native::RefKind;
+using native::refName;
+using native::Target;
+using native::local;
+using native::next;
+using native::region;
+using native::exit;
 
 // The encoder against the bytes an assembler made of each form (x64_forms.h): what is wrong, or "".
 std::string checkForms();
 size_t formCount();
-
-// Where a jump goes: a label of the encoder's own, the step after this one, a label the region
-// places (a step's instruction, a way out), or this step's way out.
-struct Target {
-    enum Kind : uint8_t { Local, Next, Region, Exit } kind;
-    int label;
-};
-constexpr Target local(int label) { return Target{Target::Local, label}; }
-constexpr Target next() { return Target{Target::Next, -1}; }
-constexpr Target region(int label) { return Target{Target::Region, label}; }
-constexpr Target exit() { return Target{Target::Exit, -1}; }
 
 // A run of bytes with no jump in it, then (where `cond` is set) a jump; a label of the encoder's
 // own placed at its start, where `label` is not -1.
@@ -96,6 +83,29 @@ struct Piece {
     // Code seldom run (part 4): laid after the region's other code, out of the way of what runs.
     bool cold = false;
 };
+
+// A piece's jump, as the region's assembler lays it out (native.cpp, as arm64.h's): its condition,
+// whether it goes always, its bytes short (8 bits) or wide (32), and whether the short form at
+// `from` reaches `to`.
+struct Jump {
+    Cond cond = Always;
+};
+inline Jump jumpOf(const Piece& p) { return Jump{p.cond}; }
+inline bool always(const Jump& j) { return j.cond == Always; }
+inline size_t jumpBytes(const Jump& j, bool wide) { return !wide ? 2 : j.cond == Always ? 5 : 6; }
+inline bool reaches(const Jump&, size_t from, size_t to) {
+    const int64_t d = static_cast<int64_t>(to) - static_cast<int64_t>(from + 2);
+    return d >= -128 && d <= 127;
+}
+void writeJump(uint8_t* mem, size_t place, const Jump& j, bool wide, size_t to);
+// A constant's place written into the instruction that reads it (the piece's at `piece`).
+void writeConstant(uint8_t* mem, size_t piece, const Piece::Constant& c, size_t constantAt);
+// A named reference's number written into its instruction.
+inline void writeRef(uint8_t* mem, size_t at, uint64_t value) { std::memcpy(mem + at, &value, 8); }
+// No-ops filling `bytes`.
+void fill(uint8_t* mem, size_t bytes);
+// What fills the room no code is in: int3.
+constexpr uint8_t kFillByte = 0xCC;
 
 class Encoder {
 public:

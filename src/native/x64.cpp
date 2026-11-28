@@ -7,17 +7,38 @@
 
 namespace ww::native::x64 {
 
-std::string refName(const Ref& r) {
-    char text[64];
-    const char* kind = r.kind == RefKind::Counter ? "counter" : r.kind == RefKind::RegionRounds ? "region rounds" : r.kind == RefKind::Function ? "function" : "cache";
-    std::snprintf(text, sizeof text, "%s %llx", kind, static_cast<unsigned long long>(r.value));
-    return text;
-}
-
 namespace {
 bool fits8(int64_t v) { return v >= -128 && v <= 127; }
 bool byteNeedsRex(uint8_t r) { return r >= 4 && r <= 7; }  // spl, bpl, sil, dil
 }  // namespace
+
+void writeJump(uint8_t* mem, size_t place, const Jump& j, bool wide, size_t to) {
+    auto rel32 = [&](size_t at) {
+        const int32_t v = static_cast<int32_t>(static_cast<int64_t>(to) - static_cast<int64_t>(at + 4));
+        std::memcpy(mem + at, &v, 4);
+    };
+    if (!wide) {
+        mem[place] = j.cond == Always ? 0xEB : static_cast<uint8_t>(0x70 | j.cond);
+        mem[place + 1] = static_cast<uint8_t>(static_cast<int8_t>(static_cast<int64_t>(to) - static_cast<int64_t>(place + 2)));
+    } else if (j.cond == Always) {
+        mem[place] = 0xE9;
+        rel32(place + 1);
+    } else {
+        mem[place] = 0x0F, mem[place + 1] = static_cast<uint8_t>(0x80 | j.cond);
+        rel32(place + 2);
+    }
+}
+void writeConstant(uint8_t* mem, size_t piece, const Piece::Constant& c, size_t constantAt) {
+    const size_t place = piece + c.at;
+    const int32_t v = static_cast<int32_t>(static_cast<int64_t>(constantAt) - static_cast<int64_t>(place + 4 + c.after));
+    std::memcpy(mem + place, &v, 4);
+}
+void fill(uint8_t* mem, size_t bytes) {
+    Encoder e;
+    e.nop(static_cast<int>(bytes));
+    const std::vector<uint8_t> nops = e.flat();
+    std::memcpy(mem, nops.data(), nops.size());
+}
 
 void Encoder::bind(int label) {
     Piece& p = pieces_.back();

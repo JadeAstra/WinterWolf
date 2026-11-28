@@ -20,6 +20,7 @@
 
 #include "../value.h"  // Value's size, which the assembler uses with native code or without
 #include "x64.h"
+#include "arm64.h"
 
 #if WW_NATIVE
 #include <atomic>
@@ -38,13 +39,23 @@
 #include <windows.h>
 #include <intrin.h>
 #elif WW_NATIVE
+#if !WW_ARM64
 #include <cpuid.h>
+#endif
 #include <dlfcn.h>
 #include <execinfo.h>
 #include <sys/mman.h>
 #endif
 
 namespace ww::native {
+
+// The encoder whose code this processor runs (native.h's Encoder), as the assembler lays its
+// pieces out.
+#if WW_ARM64
+namespace isa = arm64;
+#else
+namespace isa = x64;
+#endif
 
 #if WW_NATIVE
 // A slot's kind as the steps write it: the VM's.
@@ -137,7 +148,9 @@ Processor detectProcessor() {
     Processor found;
     const char* asked = std::getenv("WW_CPU");
     if (asked != nullptr && std::string(asked) == "baseline") return found;
-#if WW_NATIVE && defined(_MSC_VER)
+#if WW_NATIVE && WW_ARM64
+    // (ARM64: nothing past ARMv8.0 asked yet; emitter plan part 5.)
+#elif WW_NATIVE && defined(_MSC_VER)
     int regs[4];
     __cpuid(regs, 1);
     found.sse41 = (static_cast<unsigned>(regs[2]) >> 19) & 1;
@@ -211,10 +224,10 @@ namespace {
 // size is settled as the region is laid out: a piece of a step.
 struct Chunk {
     std::vector<uint8_t> code;
-    std::vector<x64::Piece::Constant> constants;
-    std::vector<x64::Piece::Use> refs;
+    std::vector<isa::Piece::Constant> constants;
+    std::vector<isa::Piece::Use> refs;
     bool jumps = false;
-    x64::Cond cond = x64::Always;
+    isa::Jump jump;
     size_t target = 0;  // the chunk jumped to
     bool wide = false;  // its jump 32 bits (it does not reach in 8)
     size_t start = 0;
@@ -223,8 +236,8 @@ struct Chunk {
 };
 size_t jumpBytes(const Chunk& c, size_t self) {
     if (!c.jumps) return 0;
-    if (c.cond == x64::Always && c.target == self + 1) return 0;  // to what follows: no jump at all
-    return !c.wide ? 2 : c.cond == x64::Always ? 5 : 6;
+    if (isa::always(c.jump) && c.target == self + 1) return 0;  // to what follows: no jump at all
+    return isa::jumpBytes(c.jump, c.wide);
 }
 
 }  // namespace
@@ -255,7 +268,7 @@ void* Assembler::finish(const std::vector<Step>& exitSteps, size_t* bytes) {
         size_t step;
         size_t localBase;
         std::vector<int> localPiece;  // each local label's piece
-        x64::Target target;
+        Target target;
     };
     std::vector<Pending> pending;
     const EmitPlace place{contextSlot};
@@ -265,15 +278,15 @@ void* Assembler::finish(const std::vector<Step>& exitSteps, size_t* bytes) {
         const bool nextFollows = i + 1 < all.size() && i + 1 != exitAt;
         const Step& st = all[i];
         if (st.emit == nullptr) throw std::runtime_error("native code: a step with no way of being written");
-        x64::Encoder e;
+        Encoder e;
         const bool through = st.emit(e, st, place);
-        const std::vector<x64::Piece>& pieces = e.pieces();
+        const std::vector<isa::Piece>& pieces = e.pieces();
         const size_t base = chunks.size();
         std::vector<int> localPiece(static_cast<size_t>(e.labels()), -1);
         for (size_t k = 0; k < pieces.size(); k++)
             if (pieces[k].label >= 0) localPiece[static_cast<size_t>(pieces[k].label)] = static_cast<int>(k);
         for (size_t k = 0; k < pieces.size(); k++) {
-            const x64::Piece& p = pieces[k];
+            const isa::Piece& p = pieces[k];
             Chunk& c = chunks.emplace_back();
             c.code = p.code;
             c.constants = p.constants;
@@ -281,14 +294,14 @@ void* Assembler::finish(const std::vector<Step>& exitSteps, size_t* bytes) {
             c.cold = p.cold;
             if (p.jumps) {
                 c.jumps = true;
-                c.cond = p.cond;
+                c.jump = isa::jumpOf(p);
                 pending.push_back(Pending{chunks.size() - 1, i, base, localPiece, p.target});
             }
         }
         // Going on to the next step where it does not follow.
         if (through && !nextFollows) {
             chunks.emplace_back().jumps = true;
-            pending.push_back(Pending{chunks.size() - 1, i, base, {}, x64::next()});
+            pending.push_back(Pending{chunks.size() - 1, i, base, {}, next()});
         }
     }
     first[all.size()] = chunks.size();
@@ -296,15 +309,15 @@ void* Assembler::finish(const std::vector<Step>& exitSteps, size_t* bytes) {
         const Step& st = all[p.step];
         size_t to = 0;
         switch (p.target.kind) {
-            case x64::Target::Local: {
+            case Target::Local: {
                 const int piece = p.localPiece.at(static_cast<size_t>(p.target.label));
                 if (piece < 0) throw std::runtime_error("native code: an emitted step's jump to a label it never placed");
                 to = p.localBase + static_cast<size_t>(piece);
                 break;
             }
-            case x64::Target::Next: to = first[p.step + 1]; break;
-            case x64::Target::Region: to = first[labelled(st.jump)]; break;
-            case x64::Target::Exit: to = first[st.exit >= 0 ? labelled(st.exit) : exitAt]; break;
+            case Target::Next: to = first[p.step + 1]; break;
+            case Target::Region: to = first[labelled(st.jump)]; break;
+            case Target::Exit: to = first[st.exit >= 0 ? labelled(st.exit) : exitAt]; break;
         }
         chunks[p.chunk].target = to;
     }
@@ -319,7 +332,7 @@ void* Assembler::finish(const std::vector<Step>& exitSteps, size_t* bytes) {
         if (order.size() < chunks.size()) {
             for (size_t k = 0; k < chunks.size(); k++) {
                 if (!chunks[k].cold) continue;
-                if (!chunks[k].code.empty() && !(chunks[k].jumps && chunks[k].cond == x64::Always))
+                if (!chunks[k].code.empty() && !(chunks[k].jumps && isa::always(chunks[k].jump)))
                     throw std::runtime_error("native code: cold code that does not end in a jump");
                 order.push_back(k);
             }
@@ -357,15 +370,14 @@ void* Assembler::finish(const std::vector<Step>& exitSteps, size_t* bytes) {
             Chunk& c = chunks[k];
             if (!c.jumps || c.wide || jumpBytes(c, k) == 0) continue;
             const size_t to = c.target < chunks.size() ? chunks[c.target].start : at;
-            const int64_t d = static_cast<int64_t>(to) - static_cast<int64_t>(c.start + c.code.size() + 2);
-            if (d < -128 || d > 127) c.wide = true, grew = true;
+            if (!isa::reaches(c.jump, c.start + c.code.size(), to)) c.wide = true, grew = true;
         }
         if (!grew) break;
     }
     auto stepStart = [&](size_t i) { return first[i] < chunks.size() ? chunks[first[i]].start : at; };
     size_t constants = 0;
     for (const Chunk& c : chunks)
-        for (const x64::Piece::Constant& kc : c.constants) constants += kc.data.size() / 16;
+        for (const isa::Piece::Constant& kc : c.constants) constants += (kc.data.size() + 15) / 16;
     // After the code, the constants, each on 16 (as SSE reads a mask; a called step's are 64 bytes).
     const size_t codeSize = (at + 15) & ~size_t{15};
     const size_t total = codeSize + constants * 16;
@@ -375,42 +387,23 @@ void* Assembler::finish(const std::vector<Step>& exitSteps, size_t* bytes) {
     CodeBatch* const batch = CodeBatch::open() != nullptr ? CodeBatch::open() : &own.emplace();
     uint8_t* mem = batch->take(total, name);
     if (mem == nullptr) return nullptr;
-    std::memset(mem, 0xCC, total);
+    std::memset(mem, isa::kFillByte, total);
     size_t constant = codeSize;
-    auto rel32 = [&](size_t place, uint32_t after, size_t target) {
-        const int64_t d = static_cast<int64_t>(target) - static_cast<int64_t>(place + 4 + after);
-        const int32_t v = static_cast<int32_t>(d);
-        std::memcpy(mem + place, &v, 4);
-    };
     for (size_t k = 0; k < chunks.size(); k++) {
         const Chunk& c = chunks[k];
-        if (c.pad > 0) {
-            x64::Encoder fill;
-            fill.nop(static_cast<int>(c.pad));
-            const std::vector<uint8_t> nops = fill.flat();
-            std::memcpy(mem + c.start - c.pad, nops.data(), nops.size());
-        }
+        if (c.pad > 0) isa::fill(mem + c.start - c.pad, c.pad);
         std::memcpy(mem + c.start, c.code.data(), c.code.size());
-        for (const x64::Piece::Constant& kc : c.constants) {
+        for (const isa::Piece::Constant& kc : c.constants) {
             std::memcpy(mem + constant, kc.data.data(), kc.data.size());
-            rel32(c.start + kc.at, kc.after, constant);
-            constant += kc.data.size();
+            isa::writeConstant(mem, c.start, kc, constant);
+            constant += (kc.data.size() + 15) & ~size_t{15};
         }
         // A named reference made as the program runs: its number, written into the instruction.
-        for (const x64::Piece::Use& u : c.refs) std::memcpy(mem + c.start + u.at, &u.ref.value, 8);
+        for (const isa::Piece::Use& u : c.refs) isa::writeRef(mem, c.start + u.at, u.ref.value);
         if (jumpBytes(c, k) > 0) {
             const size_t place = c.start + c.code.size();
             const size_t to = c.target < chunks.size() ? chunks[c.target].start : at;
-            if (!c.wide) {
-                mem[place] = c.cond == x64::Always ? 0xEB : static_cast<uint8_t>(0x70 | c.cond);
-                mem[place + 1] = static_cast<uint8_t>(static_cast<int8_t>(static_cast<int64_t>(to) - static_cast<int64_t>(place + 2)));
-            } else if (c.cond == x64::Always) {
-                mem[place] = 0xE9;
-                rel32(place + 1, 0, to);
-            } else {
-                mem[place] = 0x0F, mem[place + 1] = static_cast<uint8_t>(0x80 | c.cond);
-                rel32(place + 2, 0, to);
-            }
+            isa::writeJump(mem, place, c.jump, c.wide, to);
         }
     }
     // The listing (WW_NATIVE_LIST=1): each step, what it was made as, and the bytes it became.
@@ -598,8 +591,13 @@ size_t emittedCompared = 0;  // the cases the last check ran
 // slots kIntIn on, the floats from kFloatIn on; the step, made
 // as asked; then every register stored, from kIntOut and kFloatOut on, and the region gives back 0
 // going on after the step, 1 where it jumped, 2 where it left (its way out), or what it gave.
+#if WW_ARM64
+constexpr int64_t kStepContextSlot = 150;
+constexpr int64_t kIntIn = 1, kFloatIn = 27, kIntOut = 57, kFloatOut = 83, kStepSlot = 113, kStepSlot2 = 114, kStepSlots = 150;
+#else
 constexpr int64_t kStepContextSlot = 96;
 constexpr int64_t kIntIn = 1, kFloatIn = 15, kIntOut = 30, kFloatOut = 44, kStepSlot = 60, kStepSlot2 = 61, kStepSlots = 96;
+#endif
 static_assert(kIntIn + kIntRegisterCount <= kFloatIn && kFloatIn + kFloatRegisterCount <= kIntOut && kIntOut + kIntRegisterCount <= kFloatOut &&
                   kFloatOut + kFloatRegisterCount <= kStepSlot,
               "the check's registers each have a slot of their own");
@@ -870,6 +868,23 @@ std::string checkEmittedSteps(size_t* compared) {
             else if (fieldFamily(family) || family.rfind("valp", 0) == 0 || family.rfind("hvalp", 0) == 0 || family.rfind("hidxp", 0) == 0) ks = {0, 1, 2, 3, 4};
             int combos = 1;
             for (int r = 0; r < nRegs; r++) combos *= range(r);
+            // Every choice of registers where there are few (x86-64's twelve: 1,728 at most). Where
+            // there are more (ARM64's 24 and 28: 21,952), each register in each place, beside other
+            // registers and beside itself in the other places, and a spread of the rest: what a
+            // choice tests is a register's place in an instruction, and two places named the same.
+            std::vector<int> choices;
+            auto choice = [&](int a, int b, int c) { return a % range(0) + range(0) * (b % range(1) + range(1) * (c % range(2))); };
+            if (combos <= 2000 || nRegs != 3) {
+                for (int c = 0; c < combos; c++) choices.push_back(c);
+            } else {
+                std::set<int> pick;
+                for (int v = 0; v < 32; v++) {
+                    pick.insert(choice(v, v + 1, v + 2)), pick.insert(choice(v + 3, v, v + 1)), pick.insert(choice(v + 5, v + 2, v));
+                    pick.insert(choice(v, v, v)), pick.insert(choice(v, v, v + 5)), pick.insert(choice(v, v + 7, v)), pick.insert(choice(v + 3, v, v));
+                }
+                for (int k = 0; k < 256; k++) pick.insert(static_cast<int>((static_cast<int64_t>(k) * 7919 + 13) % combos));
+                choices.assign(pick.begin(), pick.end());
+            }
             // Every choice of registers made both ways, the family's regions in one batch (as the
             // builder's), run once it is closed, and all retired after (their blocks given back).
             struct Case {
@@ -884,10 +899,10 @@ std::string checkEmittedSteps(size_t* compared) {
             std::vector<Case> made;
             {
                 CodeBatch batch;
-                for (int combo = 0; combo < combos; combo++) {
+                for (const int combo : choices) {
                     std::string name = family;
                     int regs[3] = {};
-                    for (int r = 0, rest = combo; r < nRegs; r++, rest /= range(r)) {
+                    for (int r = 0, rest = combo; r < nRegs; rest /= range(r), r++) {
                         regs[r] = rest % range(r);
                         name += "_" + std::to_string(regs[r]);
                     }
@@ -1094,7 +1109,8 @@ std::string checkStackWalk() {
     retireCode(code);
     const uint8_t* const thunk = static_cast<const uint8_t*>(callThunk());
     const uint8_t* const region = static_cast<const uint8_t*>(code);
-    int inThunk = -1, inRegion = -1, beyond = -1;
+    // (ARM64 has no thunk: the region calls the C++ itself.)
+    int inThunk = thunk == nullptr ? 0 : -1, inRegion = -1, beyond = -1;
     for (int i = 0; i < walkedCount; i++) {
         const uint8_t* const pc = static_cast<const uint8_t*>(walkedFrames[i]);
         if (inThunk < 0 && pc > thunk && pc <= thunk + 16) inThunk = i;
@@ -1190,6 +1206,7 @@ size_t emittedChecked() { return emittedCompared; }
 std::string check() {
     // The encoder, form by form (emitter plan part 2).
     if (std::string wrong = x64::checkForms(); !wrong.empty()) return "the x86-64 encoder: " + wrong;
+    if (std::string wrong = arm64::checkForms(); !wrong.empty()) return "the ARM64 encoder: " + wrong;
     // Every step's family found by its name, each once (steps.cpp).
     if (std::string wrong = checkCalledFamilies(); !wrong.empty()) return "the steps in C++: " + wrong;
     if (!vectorAsRead()) return "std::vector is not laid out as layout.h reads it";

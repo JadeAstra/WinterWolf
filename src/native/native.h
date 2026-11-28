@@ -20,9 +20,22 @@ bool available();
 // its C++ (steps.cpp), and labels jumps go to. Finished, it is machine code in code memory, run
 // by runRegion.
 
+// The encoder of the processor ww is built for (emitter plan part 5): x64.h's, or on ARM64
+// arm64.h's. Both are built everywhere (the check tests each one's forms); a region is written
+// by the one of the processor it runs on.
+#if defined(__aarch64__) || defined(_M_ARM64)
+#define WW_ARM64 1
+namespace arm64 {
+class Encoder;
+}
+using Encoder = arm64::Encoder;
+#else
+#define WW_ARM64 0
 namespace x64 {
 class Encoder;
 }
+using Encoder = x64::Encoder;
+#endif
 struct Step;
 // What an emitted step is given besides itself: where the region keeps its context.
 struct EmitPlace {
@@ -30,21 +43,28 @@ struct EmitPlace {
 };
 // An emitted step's instructions written; whether what follows them is ever reached (not after a
 // jump of its own, or a return).
-using StepEmitter = bool (*)(x64::Encoder&, const Step&, const EmitPlace&);
+using StepEmitter = bool (*)(Encoder&, const Step&, const EmitPlace&);
 
 // ---- Steps in C++ (emitter plan part 3: steps.cpp) ----
 
-// The registers a region gives out (emitter plan part 4): whole numbers i0 to i11, floats f0 to
-// f11, each float a whole XMM register of its own.
+// The registers a region gives out. x86-64 (emitter plan part 4): whole numbers i0 to i11, floats
+// f0 to f11, each float a whole XMM register of its own. ARM64 (part 5): i0 to i23, f0 to f27.
+#if WW_ARM64
+constexpr int kIntRegisterCount = 24;
+constexpr int kFloatRegisterCount = 28;
+constexpr int kRegisterRoom = 32;
+#else
 constexpr int kIntRegisterCount = 12;
 constexpr int kFloatRegisterCount = 12;
+constexpr int kRegisterRoom = 16;
+#endif
 // A region's registers as the code before a step's call lays them in its context, and reads them
 // back after: the whole number registers, then the floats.
 struct StepRegisters {
     int64_t i[kIntRegisterCount];
-    int64_t pad[16 - kIntRegisterCount];
+    int64_t pad[kRegisterRoom - kIntRegisterCount];
     double f[kFloatRegisterCount];
-    double fpad[16 - kFloatRegisterCount];
+    double fpad[kRegisterRoom - kFloatRegisterCount];
 };
 // A called step's own constants, kept after the region's code: what its name and the region gave
 // it, its registers by level (A, B, C, as steps.cpp names them), and where the frame keeps the
@@ -226,8 +246,12 @@ const double* unitTable();
 // the instruction, and the stack's top above it.
 int64_t runRegion(void* code, void* slots);
 // What a region calls a step's C++ through (code.cpp): the function in rax, the arguments as the
-// platform passes them; the room its call wants made there, not by the region.
+// platform passes them; the room its call wants made there, not by the region. ARM64 has none (a
+// region calls a step's C++ itself, the stack as the call wants it already): null.
 const void* callThunk();
+// ARM64 (emitter plan part 5): where the way in keeps the address a region's return goes back to,
+// in bytes above sp (a region never moves sp, and a call of C++ changes lr): ret loads it there.
+constexpr int32_t kWayBackAt = 160;
 // Its context is the frame's own, past the function's slots (FunctionProto::nativeContextSlot),
 // laid there by the caller (contextAt): the steps find it at an offset from the frame built
 // into them (2026-11-19: a register held its address before).

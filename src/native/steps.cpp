@@ -30,7 +30,11 @@
 #include "layout.h"
 
 #if WW_NATIVE
+#if WW_ARM64
+#include "sse_portable.h"  // (the loop templates' SSE2, lane by lane: emitter plan part 5)
+#else
 #include <emmintrin.h>
+#endif
 #if defined(_MSC_VER)
 #include <intrin.h>
 #endif
@@ -195,7 +199,14 @@ INLINE int trailingZeros(uint64_t v) {
 // n bytes copied forward, a byte at a time as far as anything reading them can tell (where the
 // two overlap, o past x, what was copied is copied again, as a loop of the items would).
 INLINE void forwardCopy(uint8_t* o, const uint8_t* x, uint64_t n) {
-#if defined(_MSC_VER)
+#if WW_ARM64
+    // (A byte at a time: where o is past x by less than n, each byte read is one written before.)
+    if (o >= x + n || o + n <= x || o <= x) {
+        std::memmove(o, x, n);
+        return;
+    }
+    for (uint64_t k = 0; k < n; k++) o[k] = x[k];
+#elif defined(_MSC_VER)
     __movsb(o, x, n);
 #else
     __asm__ volatile("rep movsb" : "+D"(o), "+S"(x), "+c"(n) : : "memory");
