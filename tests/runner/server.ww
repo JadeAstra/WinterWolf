@@ -287,6 +287,14 @@ val slot = Lock()
 var running = false
 // The runner's window of the last run, left open with what it gave (where the server has one).
 var lastWindow : Process? = null
+fun closeLastWindow() {
+  val last = lastWindow
+  if (last != null) {
+    last!!.kill()
+    last!!.waitFor()
+    lastWindow = null
+  }
+}
 var waiting = 0
 
 // A path as a run gives it: relative, with /, no part . or .. or empty, nothing a system would
@@ -372,6 +380,9 @@ suspend fun serve(socket : Socket) {
     } else if (asked!!["quit"] != null) {
       say("$who: asked to end")
       wire.sendJson({"quitting": true})
+      // Its answer seen through before it ends (2026-11-28, the AMD computer under GC stress: the
+      // client had the answer's length and not the answer, the program gone first).
+      try { tls!!.close() } catch (e : IOException) { }
       exit(0)
     } else {
       wire.sendJson({"failed": "not something asked of this server"})
@@ -442,14 +453,14 @@ suspend fun run(wire : Wire, who : string, asked : Map<string, any?>) throws IOE
   try {
     wire.sendJson({"started": true})
     // The last run's window, left open with what it gave, closed: the folder is the new run's.
-    val last = lastWindow
-    if (last != null) {
-      last!!.kill()
-      last!!.waitFor()
-      lastWindow = null
-    }
+    closeLastWindow()
     val folder = FilePath(runs, "current")
-    folder.deleteRecursively()
+    try {
+      folder.deleteRecursively()
+    } catch (e : IOException) {
+      throw IOException("the last run's folder ($folder) cannot be cleared, something still has a file of it open: ${e.message}")
+    }
+    if (folder.exists()) { throw IOException("the last run's folder ($folder) cannot be cleared, something still has a file of it open") }
     folder.mkdir()
     var ww : FilePath? = null
     for (e in entries) {
@@ -639,6 +650,9 @@ suspend fun update(wire : Wire, who : string, asked : Map<string, any?>) throws 
     waitUntil { !running }
     running = true   // no run starts now
   }
+  // The last run's window closed first: the new server does not know it, and it holds the run
+  // folder's ww (2026-11-28: each first run after an update failed, its folder not to be cleared).
+  closeLastWindow()
   say("$who: an update, ${data.size} bytes: starting it")
   wire.sendJson({"updating": true})
   restartAs(fresh, asked["fingerprint"] as string)
