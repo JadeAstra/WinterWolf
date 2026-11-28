@@ -18,13 +18,28 @@ val listener = ServerSocket(0, bindAddress = "127.0.0.1")
 val port = listener.localPort
 // A connection to the listener. Where none can be made (no port left to connect from, 2026-11-28:
 // four runs at once on one computer used up its ports), the listener is closed, so that the thread
-// waiting in accept() for it ends, and the test ends saying why: it waited for ever before.
+// waiting in accept() for it ends, and the test ends saying why: it waited for ever before. On
+// Windows, with the TCP connections there were then, by state (o-tls-connect: on the AMD computer
+// a connection to it sometimes timed out, under thread-stress, why not yet known).
+var connects = 0
 fun connect() : Socket throws IOException {
+  connects++
+  val from = clock()
   try {
     return Socket("127.0.0.1", port)
   } catch (e : IOException) {
+    val took = ((clock() - from) * 1000).toInt()
+    var table = ""
+    if (PathSyntax.system === PathSyntax.windows) {
+      try { table = Process.run(["netstat", "-an", "-p", "tcp"]).output } catch (t : Exception) { }
+    }
+    val rows = table.lines().map { it.trim().split(" ").filter { w -> w != "" } }.filter { it.size == 4 and it[0] == "TCP" }
+    fun states(of : List<List<string>>) : string =>
+      of.map { it[3] }.distinct().sorted().map { st -> "$st ${of.count { it[3] == st }}" }.join(" ")
+    val here = "127.0.0.1:$port"
+    val seen = table == "" ? "" : "; then: all ${states(rows)}; from the listener's port ${states(rows.filter { it[1] == here })}; to it ${states(rows.filter { it[2] == here })}"
     listener.close()
-    throw IllegalStateException("cannot connect to the test's own listener: ${e.message}")
+    throw IllegalStateException("cannot connect to the test's own listener (connection $connects, after $took ms): ${e.message}$seen")
   }
 }
 // Quick (WW_TEST_QUICK=1, under GC stress): 64 KB each way in place of a megabyte, 30 hellos
