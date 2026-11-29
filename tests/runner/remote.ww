@@ -181,6 +181,14 @@ fun keepServer(folder : FilePath, server : RemoteServer) throws IOException {
 // by the code it shows, keeping it as `name`, reached later at `port`. The server's name as it
 // gives it. An IOException where the server refuses, or what it sends is not proved by the code.
 fun pair(code : string, address : string, pairPort : int, port : int, name : string, keys : Keys, folder : FilePath) : string throws IOException {
+  // A code that cannot be one said here, not tried: each wrong try there is one of its three
+  // (2026-11-28: a letter left off, typed from the VM's window).
+  val plain = plainCode(code)
+  val strange = plain.filter { it !in pairingLetters }
+  if (plain.size != 20 or strange.isNotEmpty()) {
+    throw IOException("a pairing code is 20 letters and digits in fives, none of I, L, O and U: '$code' has ${plain.size}" +
+                      (strange.isEmpty() ? "" : ", and $strange is not one of them"))
+  }
   val mine = keys.certificate.der
   val socket = Socket()
   socket.readTimeout = 30.seconds
@@ -276,9 +284,11 @@ fun buildServer(build : ServerBuild, out : FilePath) throws IOException | Timeou
 // Where `server` is a built program on Windows whose code is not the code here, it is sent a new
 // build of it, which it puts in its own place and starts; where it runs from its source in a
 // folder of its own (Linux), whose server.ww, remote.ww or ww is not the code here and the ww
-// tested, it is sent those three. This waits until the new one answers, 60 s at most. Whether it
-// was updated; heard told ({"updated": its name}).
+// tested, it is sent those three. This waits until the new one answers with the fingerprint sent,
+// 180 s at most (one that answers with another put its old code back). Whether it was updated;
+// heard told ({"updated": its name}).
 suspend fun updateIfOld(server : RemoteServer, keys : Keys, build : ServerBuild, heard : (Map<string, any?>) -> unit) : bool throws IOException | TimeoutException {
+  var sent = ""   // the fingerprint of what was sent
   val tls = connectTo(server, keys)
   try {
     val wire = Wire(tls)
@@ -294,6 +304,7 @@ suspend fun updateIfOld(server : RemoteServer, keys : Keys, build : ServerBuild,
       val files = [FilePath(build.root, "tests/runner/server.ww"), FilePath(build.root, "tests/runner/remote.ww"), build.tested]
       val fingerprint = sourceFingerprint(files[0], files[1], files[2])
       if (hello!!["fingerprint"] == fingerprint) { return false }
+      sent = fingerprint
       // Each by the name it has there: the ww under the server's own (its ww), the others as they are.
       val names = ["server.ww", "remote.ww", "ww"]
       val list : open List<Map<string, any?>> = []
@@ -316,6 +327,7 @@ suspend fun updateIfOld(server : RemoteServer, keys : Keys, build : ServerBuild,
       if (hello!!["kind"] != "windows-program" or FilePath.separator != "\\") { return false }   // a build here is a Windows program
       val fingerprint = serverFingerprint(build)
       if (hello!!["fingerprint"] == fingerprint) { return false }
+      sent = fingerprint
       val made = FilePath.createTempDirectory("ww-server-build")
       try {
         val exe = FilePath(made, "ww-test-server.exe")
@@ -337,17 +349,31 @@ suspend fun updateIfOld(server : RemoteServer, keys : Keys, build : ServerBuild,
   } finally {
     tls.close()
   }
-  // The new one, once it answers.
-  val until = clock() + 60.0
+  // The new one, once it answers with what was sent: not merely a server answering (2026-11-28,
+  // the Fedora VM: the new one answered, was put back as the old one's time ran out, and the run
+  // that went on was refused).
+  val until = clock() + 180.0
+  var last = "it did not answer"
   while (true) {
     try {
-      connectTo(server, keys).close()
-      heard({"updated": server.name})
-      return true
+      val again = connectTo(server, keys)
+      try {
+        val wire = Wire(again)
+        wire.sendJson({"hello": 1})
+        val now = wire.receiveJson()
+        if (now != null and now!!["fingerprint"] == sent) {
+          heard({"updated": server.name})
+          return true
+        }
+        last = "it answers with its old code: the new one did not start in time, and it put the old one back"
+      } finally {
+        again.close()
+      }
     } catch (e : IOException) {
-      if (clock() >= until) { throw IOException("the server did not answer within 60 s of its update: ${e.message}") }
-      Thread.sleep(1.seconds)
+      last = "it did not answer: ${e.message}"
     }
+    if (clock() >= until) { throw IOException("the server did not take its update within 180 s: $last") }
+    Thread.sleep(1.seconds)
   }
 }
 

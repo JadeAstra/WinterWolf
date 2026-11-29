@@ -28,9 +28,9 @@
 //   --port <n>        where it listens (47540); 0 for any, said on its first line
 //   --pair-port <n>   where it pairs (the next one); 0 for any
 //   --pair            a new pairing code now, as well as those it has
-//   --parallel <n>    the most checks a run has at once (12)
+//   --parallel <n>    the most checks a run has at once (12, or as many as it has processors where fewer)
 //   --memory <GB>     the most a check may hold (3)
-//   --gc-parallel <n> the most checks at once under GC stress, whose checks take more (8)
+//   --gc-parallel <n> the most checks at once under GC stress, whose checks take more (8, or its processors)
 //   --keep-store <GB> the files kept past a run, the oldest let go of past it (4)
 //   --console         no window: what it does printed
 //   --local           listens on 127.0.0.1 alone, for clients on this computer (a test's server:
@@ -59,9 +59,10 @@ var state = stateFolder("remote-server")
 var port = remotePort
 var pairPort = -1
 var pairAsked = false
-var parallel = 12
+// As many as it has processors where that is fewer (the Fedora VM has 4, 2026-11-28).
+var parallel = Math.min(12, availableProcessors())
 var memory = 3
-var gcParallel = 8
+var gcParallel = Math.min(8, availableProcessors())
 var keepStore = 4
 var consoleOnly = false
 var minimized = false
@@ -729,7 +730,7 @@ suspend fun restartAs(swaps : List<Swap>, fingerprint : string?) {
   for (s in swaps) { try { s.old.deleteIfExists() } catch (e : IOException) { } }
   // Kept going while it waits: with its listener closed, nothing else may (on the console, where
   // no window does; 2026-11-27, it ended before the new one was seen, the fingerprint unwritten).
-  thread { Thread.sleep(45.seconds) }
+  thread { Thread.sleep(135.seconds) }
   val before = ownFingerprint()
   val command = Process.currentCommand().map { FilePath(it).absolute.text } + Program.arguments
   try {
@@ -741,19 +742,30 @@ suspend fun restartAs(swaps : List<Swap>, fingerprint : string?) {
     // What the new one was built of, written before it starts: it answers with it at once.
     if (fingerprint != null) { fingerprintFile.writeText(fingerprint!! + "\n") }
     val started = Process(command, output = Stream.discard, error = Stream.discard)
-    val until = clock() + 30.0
-    while (clock() < until) {
+    // 120 s: one run from its source compiles itself first, which under load took some 30 s (the
+    // Fedora VM, 2026-11-28: it listened as the 30 s it had ran out, a client heard it, and it was
+    // put back under the client). Looked for once more as the time runs out.
+    val until = clock() + 120.0
+    fun listens() : bool {
       try {
         val probe = Socket()
         probe.connect("127.0.0.1", port, 2.seconds)
         probe.close()
-        say("the new server listens: this one ends")
-        exit(0)
+        return true
       } catch (e : IOException) {
-        Thread.sleep(500.milliseconds)
+        return false
       }
     }
-    say("the new server did not listen within 30 s: this one put back")
+    var up = false
+    while (!up and clock() < until) {
+      up = listens()
+      if (!up) { Thread.sleep(500.milliseconds) }
+    }
+    if (up or listens()) {
+      say("the new server listens: this one ends")
+      exit(0)
+    }
+    say("the new server did not listen within 120 s: this one put back")
     started.kill()
     for (s in swaps) {
       s.target.deleteIfExists()

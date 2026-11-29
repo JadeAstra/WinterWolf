@@ -201,7 +201,7 @@ void deliver(int id, const RawEvent& e) {
             dispatch(id, "pointerMove", unit(e.x), unit(e.y), e.buttons, e.modifiers, e.dx / scale, e.dy / scale);
             break;
         case RawEvent::PointerDown:
-            dispatch(id, "pointerDown", unit(e.x), unit(e.y), e.button, e.modifiers);
+            dispatch(id, "pointerDown", unit(e.x), unit(e.y), e.button, e.modifiers, e.clicks);
             break;
         case RawEvent::PointerUp:
             dispatch(id, "pointerUp", unit(e.x), unit(e.y), e.button, e.modifiers);
@@ -344,6 +344,7 @@ RawEvent syntheticEvent(VM& vm, Window& window, const std::string& kind, Value* 
     } else if (kind == "pointerDown" || kind == "pointerUp") {
         e.kind = kind == "pointerDown" ? RawEvent::PointerDown : RawEvent::PointerUp;
         e.button = vm.toInt32(args[2], "button");
+        if (kind == "pointerDown") e.clicks = static_cast<int>(vm.toNumber(args[4], "clicks"));
     } else if (kind == "pointerLeave") {
         e.kind = RawEvent::PointerLeave;
     } else if (kind == "wheel") {

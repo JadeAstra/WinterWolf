@@ -76,6 +76,9 @@ struct RawEvent {
     std::string text;
     std::vector<std::string> files;
     int state = 0;
+    // PointerDown: the count a made-up press says it is (a test's double click, 2); the system's
+    // say 0, and the toolkit counts them by time.
+    int clicks = 0;
 };
 
 // A window's state as the system says it (RawEvent::State, PlatformWindow::frameState).
