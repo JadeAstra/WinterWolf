@@ -1,0 +1,899 @@
+// decimal, as CPython 3.14's (its C _decimal, whose messages and context it gives), on std's
+// Decimal and DecimalContext: Decimal (from str, int, float, tuple, Decimal; every method and
+// operator, the comparisons with int, float and Fraction, hashes alike with them, format),
+// Context (prec, rounding, Emin, Emax, capitals, clamp, flags and traps as signal dicts, every
+// method), DefaultContext, BasicContext, ExtendedContext, getcontext, setcontext, localcontext,
+// IEEEContext, DecimalTuple, the signals and conditions, raised with the list of what was trapped
+// as CPython's are ("[<class 'decimal.DivisionByZero'>]").
+// A Decimal is a Python object holding std's Decimal; a Context one holding a DecimalContext.
+
+internal fun __dcMod(name : string) : any? => pyImport(name, 0, pyNoModule)
+
+// ---- Signals and conditions ----
+
+internal lazy val __dcExceptionType : PyType = pyLibClass("DecimalException", "decimal", [pyArithmeticErrorType], {:})
+internal lazy val __dcClampedType : PyType = pyLibClass("Clamped", "decimal", [__dcExceptionType], {:})
+internal lazy val __dcInvalidType : PyType = pyLibClass("InvalidOperation", "decimal", [__dcExceptionType], {:})
+internal lazy val __dcConversionType : PyType = pyLibClass("ConversionSyntax", "decimal", [__dcInvalidType], {:})
+internal lazy val __dcByZeroType : PyType = pyLibClass("DivisionByZero", "decimal", [__dcExceptionType, pyZeroDivisionErrorType], {:})
+internal lazy val __dcImpossibleType : PyType = pyLibClass("DivisionImpossible", "decimal", [__dcInvalidType], {:})
+internal lazy val __dcUndefinedType : PyType = pyLibClass("DivisionUndefined", "decimal", [__dcInvalidType, pyZeroDivisionErrorType], {:})
+internal lazy val __dcInexactType : PyType = pyLibClass("Inexact", "decimal", [__dcExceptionType], {:})
+internal lazy val __dcInvalidContextType : PyType = pyLibClass("InvalidContext", "decimal", [__dcInvalidType], {:})
+internal lazy val __dcRoundedType : PyType = pyLibClass("Rounded", "decimal", [__dcExceptionType], {:})
+internal lazy val __dcSubnormalType : PyType = pyLibClass("Subnormal", "decimal", [__dcExceptionType], {:})
+internal lazy val __dcOverflowType : PyType = pyLibClass("Overflow", "decimal", [__dcInexactType, __dcRoundedType], {:})
+internal lazy val __dcUnderflowType : PyType = pyLibClass("Underflow", "decimal", [__dcInexactType, __dcRoundedType, __dcSubnormalType], {:})
+internal lazy val __dcFloatOpType : PyType = pyLibClass("FloatOperation", "decimal", [__dcExceptionType, pyTypeErrorType], {:})
+
+internal fun __dcSignalClass(s : DecimalSignal) : PyType => when (s) {
+  DecimalSignal.invalidOperation -> __dcInvalidType
+  DecimalSignal.floatOperation -> __dcFloatOpType
+  DecimalSignal.divisionByZero -> __dcByZeroType
+  DecimalSignal.overflow -> __dcOverflowType
+  DecimalSignal.underflow -> __dcUnderflowType
+  DecimalSignal.subnormal -> __dcSubnormalType
+  DecimalSignal.inexact -> __dcInexactType
+  DecimalSignal.rounded -> __dcRoundedType
+  else -> __dcClampedType
+}
+
+internal fun __dcConditionClass(c : DecimalCondition) : PyType => when (c) {
+  DecimalCondition.conversionSyntax -> __dcConversionType
+  DecimalCondition.divisionImpossible -> __dcImpossibleType
+  DecimalCondition.divisionUndefined -> __dcUndefinedType
+  DecimalCondition.invalidContext -> __dcInvalidContextType
+  else -> __dcSignalClass(c.signal())
+}
+
+// The signals in a signal dict's order.
+internal val __dcSignalOrder : List<DecimalSignal> = [DecimalSignal.invalidOperation, DecimalSignal.floatOperation, DecimalSignal.divisionByZero,
+  DecimalSignal.overflow, DecimalSignal.underflow, DecimalSignal.subnormal, DecimalSignal.inexact, DecimalSignal.rounded, DecimalSignal.clamped]
+internal val __dcInvalidConditions : List<DecimalCondition> = [DecimalCondition.conversionSyntax, DecimalCondition.divisionImpossible,
+  DecimalCondition.divisionUndefined, DecimalCondition.invalidContext, DecimalCondition.invalidOperation]
+
+internal fun __dcSignalOf(key : any?) : DecimalSignal? {
+  for s in __dcSignalOrder { if (key === __dcSignalClass(s)) { return s } }
+  return null
+}
+
+internal val __dcSignalsMessage = "valid values for signals are:\n  [InvalidOperation, FloatOperation, DivisionByZero,\n   Overflow, Underflow, Subnormal, Inexact, Rounded,\n   Clamped]"
+
+internal fun __dcRaise(e : DecimalException) : PyError =>
+  pyRaise(pyCall1(__dcSignalClass(e.signal), pyNewList(e.conditions.map { __dcConditionClass(it) as any? }.toOpenList())))
+
+// `body` run, a DecimalException raised as the Python signal CPython raises.
+internal fun <T> __dcDo(body : () -> T) : T {
+  try {
+    return body()
+  } catch (e : DecimalException) {
+    throw __dcRaise(e)
+  }
+}
+
+// ---- Rounding names ----
+
+internal val __dcRoundingNames : List<string> = ["ROUND_UP", "ROUND_DOWN", "ROUND_CEILING", "ROUND_FLOOR", "ROUND_HALF_UP", "ROUND_HALF_DOWN", "ROUND_HALF_EVEN", "ROUND_05UP"]
+internal val __dcRoundings : List<DecimalRounding> = [DecimalRounding.up, DecimalRounding.down, DecimalRounding.ceiling, DecimalRounding.floor,
+  DecimalRounding.halfUp, DecimalRounding.halfDown, DecimalRounding.halfEven, DecimalRounding.zeroFiveUp]
+internal fun __dcRoundingName(r : DecimalRounding) : string => __dcRoundingNames[__dcRoundings.indexOf(r)]
+internal fun __dcRounding(x : any?) : DecimalRounding {
+  if (x is string) {
+    val i = __dcRoundingNames.indexOf(x as string)
+    if (i >= 0) { return __dcRoundings[i] }
+  }
+  throw pyTypeError("valid values for rounding are:\n  [ROUND_CEILING, ROUND_FLOOR, ROUND_UP, ROUND_DOWN,\n   ROUND_HALF_UP, ROUND_HALF_DOWN, ROUND_HALF_EVEN,\n   ROUND_05UP]")
+}
+
+// ---- Decimal objects ----
+
+internal fun __dcIs(x : any?) : bool => x is PyObject and (x as PyObject).value is Decimal
+internal fun __dcD(x : any?) : Decimal => (x as PyObject).value as Decimal
+internal fun __dcMake(d : Decimal, cls : any? = null) : any? {
+  val o = PyObject((cls ?: __dcDecimalType) as PyType)
+  o.value = d
+  return o
+}
+
+internal fun __dcOfInt(x : any?) : Decimal {
+  if (x is bool) { return Decimal.of((x as bool) ? 1 : 0) }
+  if (x is int) { return Decimal.of(x as int) }
+  return Decimal.of(pyBig(pyIndexValue(x)))
+}
+
+// _convert_other: a Decimal or an int as a Decimal; else null, or a TypeError with `raise`.
+internal fun __dcOther(x : any?, raise : bool) : Decimal? {
+  if (__dcIs(x)) { return __dcD(x) }
+  if (pyIsInt(x)) { return __dcOfInt(x) }
+  if (raise) { throw pyTypeError("conversion from ${pyTypeName(x)} to Decimal is not supported") }
+  return null
+}
+
+internal fun __dcPyInt(b : BigInt) : any? => pyNorm(b)
+
+// ---- Contexts ----
+
+internal fun __dcIsContext(x : any?) : bool => x is PyObject and (x as PyObject).value is DecimalContext
+internal fun __dcCtx(x : any?) : DecimalContext => (x as PyObject).value as DecimalContext
+
+internal var __dcCurrentContext : any? = null
+internal fun __dcCurrent() : any? {
+  if (__dcCurrentContext == null) {
+    val c = __dcCtx(__dcDefaultTemplate).copy()
+    c.clearFlags()
+    __dcCurrentContext = __dcMakeContext(c)
+  }
+  return __dcCurrentContext
+}
+internal fun __dcContextOf(x : any?) : DecimalContext {
+  if (x == null) { return __dcCtx(__dcCurrent()) }
+  if (!__dcIsContext(x)) { throw pyTypeError("optional argument must be a context") }
+  return __dcCtx(x)
+}
+
+internal fun __dcMakeContext(c : DecimalContext, cls : any? = null) : any? {
+  val o = PyObject((cls ?: __dcContextType) as PyType)
+  o.value = c
+  return o
+}
+
+internal fun __dcCheckInt(x : any?) : BigInt {
+  if (!pyIsInt(x) or x is bool) { throw pyTypeError("an integer is required") }
+  return pyBig(pyIndexValue(x))
+}
+
+internal val __dcMaxPrec : BigInt = BigInt.parse("999999999999999999")
+
+internal fun __dcSetPrec(c : DecimalContext, v : any?) {
+  val n = __dcCheckInt(v)
+  if (n < BigInt.of(1) or n > __dcMaxPrec) { throw pyValueError("valid range for prec is [1, MAX_PREC]") }
+  c.precision = n.toInt()
+}
+internal fun __dcSetEmin(c : DecimalContext, v : any?) {
+  val n = __dcCheckInt(v)
+  if (n > BigInt.of(0) or n < -__dcMaxPrec) { throw pyValueError("valid range for Emin is [MIN_EMIN, 0]") }
+  c.eMin = n.toInt()
+}
+internal fun __dcSetEmax(c : DecimalContext, v : any?) {
+  val n = __dcCheckInt(v)
+  if (n < BigInt.of(0) or n > __dcMaxPrec) { throw pyValueError("valid range for Emax is [0, MAX_EMAX]") }
+  c.eMax = n.toInt()
+}
+internal fun __dcSetZeroOne(v : any?, name : string) : bool {
+  val n = __dcCheckInt(v)
+  if (!(n == BigInt.of(0) or n == BigInt.of(1))) { throw pyValueError("valid values for $name are 0 or 1") }
+  return n == BigInt.of(1)
+}
+
+// A list of signals, or a dict of them, as flags or traps.
+internal fun __dcSetSignals(c : DecimalContext, v : any?, flags : bool) {
+  if (v is List<any?> or v is PyTuple) {
+    val signals : open List<DecimalSignal> = []
+    for item in pyIterable(v) {
+      val s = __dcSignalOf(item)
+      if (s == null) { throw pyKeyError(__dcSignalsMessage) }
+      signals.add(s!!)
+    }
+    __dcAssignSignals(c, signals, flags)
+    return
+  }
+  if (!(v is PyDict) and !__dcIsSignalDict(v)) { throw pyTypeError("argument must be a signal dict") }
+  val keys = pyIterable(v)
+  val signals : open List<DecimalSignal> = []
+  var count = 0
+  for k in keys {
+    val s = __dcSignalOf(k)
+    if (s == null) { throw pyKeyError("invalid signal dict") }
+    count += 1
+    if (pyTruth(pyGetItem(v, k))) { signals.add(s!!) }
+  }
+  if (count != 9) { throw pyKeyError("invalid signal dict") }
+  __dcAssignSignals(c, signals, flags)
+}
+
+internal fun __dcAssignSignals(c : DecimalContext, signals : List<DecimalSignal>, flags : bool) {
+  if (flags) {
+    c.flags.clear()
+    for s in signals { __dcSetFlag(c, s, true) }
+  } else {
+    c.traps.clear()
+    for s in signals { c.traps.add(s) }
+  }
+}
+
+internal fun __dcSetFlag(c : DecimalContext, s : DecimalSignal, on : bool) {
+  val conditions = s == DecimalSignal.invalidOperation ? __dcInvalidConditions : [__dcConditionOfSignal(s)]
+  for k in conditions { if (on) { c.flags.add(k) } else { c.flags.remove(k) } }
+}
+
+internal fun __dcConditionOfSignal(s : DecimalSignal) : DecimalCondition => when (s) {
+  DecimalSignal.floatOperation -> DecimalCondition.floatOperation
+  DecimalSignal.divisionByZero -> DecimalCondition.divisionByZero
+  DecimalSignal.overflow -> DecimalCondition.overflow
+  DecimalSignal.underflow -> DecimalCondition.underflow
+  DecimalSignal.subnormal -> DecimalCondition.subnormal
+  DecimalSignal.inexact -> DecimalCondition.inexact
+  DecimalSignal.rounded -> DecimalCondition.rounded
+  DecimalSignal.clamped -> DecimalCondition.clamped
+  else -> DecimalCondition.invalidOperation
+}
+
+// The flags or traps as Context's repr lists them: in libmpdec's order of conditions, the
+// invalid operations once, where the first of them is.
+internal fun __dcListed(c : DecimalContext, flags : bool) : string {
+  val names : open List<string> = []
+  var invalidDone = false
+  val order = [DecimalCondition.clamped, DecimalCondition.conversionSyntax, DecimalCondition.divisionByZero, DecimalCondition.divisionImpossible,
+               DecimalCondition.divisionUndefined, DecimalCondition.inexact, DecimalCondition.invalidContext, DecimalCondition.invalidOperation,
+               DecimalCondition.floatOperation, DecimalCondition.overflow, DecimalCondition.rounded, DecimalCondition.subnormal, DecimalCondition.underflow]
+  for k in order {
+    val on = flags ? k in c.flags : k.signal() in c.traps
+    if (!on) { continue }
+    if (k.signal() == DecimalSignal.invalidOperation) {
+      if (invalidDone) { continue }
+      invalidDone = true
+    }
+    names.add(__dcSignalClass(k.signal()).name)
+  }
+  return "[" + names.join(", ") + "]"
+}
+
+internal fun __dcContextRepr(c : DecimalContext) : string =>
+  "Context(prec=${c.precision}, rounding=${__dcRoundingName(c.rounding)}, Emin=${c.eMin}, Emax=${c.eMax}, capitals=${c.capitals ? 1 : 0}, " +
+  "clamp=${c.clamp ? 1 : 0}, flags=${__dcListed(c, true)}, traps=${__dcListed(c, false)})"
+
+internal fun __dcProperty(name : string, get : (DecimalContext) -> any?, set : (DecimalContext, any?) -> unit) : PyProperty =>
+  PyProperty(PyBuiltin(name, { args, kw -> get(__dcCtx(args[0])) }), PyBuiltin(name, { args, kw ->
+    set(__dcCtx(args[0]), args[1])
+    null
+  }), null, null)
+
+// ---- Signal dicts ----
+
+internal fun __dcIsSignalDict(x : any?) : bool => x is PyObject and (x as PyObject).value is __DcSignals
+internal class __DcSignals(val context : DecimalContext, val flags : bool) {
+  fun get(s : DecimalSignal) : bool => flags ? context.flagged(s) : s in context.traps
+  fun set(s : DecimalSignal, on : bool) {
+    if (flags) {
+      __dcSetFlag(context, s, on)
+    } else if (on) {
+      context.traps.add(s)
+    } else {
+      context.traps.remove(s)
+    }
+  }
+}
+internal fun __dcSignals(x : any?) : __DcSignals => (x as PyObject).value as __DcSignals
+internal fun __dcSignalKey(k : any?) : DecimalSignal {
+  val s = __dcSignalOf(k)
+  if (s == null) { throw pyKeyError(__dcSignalsMessage) }
+  return s!!
+}
+internal fun __dcMakeSignals(c : DecimalContext, flags : bool) : any? {
+  val o = PyObject(__dcSignalDictType)
+  o.value = __DcSignals(c, flags)
+  return o
+}
+
+internal lazy val __dcSignalDictType : PyType = pyLibClass("SignalDict", "decimal", [pyGetAttr(__dcMod("collections.abc"), "MutableMapping") as PyType], {
+  "__getitem__": pyLibMethod("SignalDict", "__getitem__") { self, a -> __dcSignals(self).get(__dcSignalKey(a.pos[0])) },
+  "__setitem__": pyLibMethod("SignalDict", "__setitem__") { self, a ->
+    __dcSignals(self).set(__dcSignalKey(a.pos[0]), pyTruth(a.pos[1]))
+    null
+  },
+  "__delitem__": pyLibMethod("SignalDict", "__delitem__") { self, a -> throw pyValueError("signal keys cannot be deleted") },
+  "__iter__": pyLibMethod("SignalDict", "__iter__") { self, a -> pyIter(pyNewList(__dcSignalOrder.map { __dcSignalClass(it) as any? }.toOpenList())) },
+  "__len__": pyLibMethod("SignalDict", "__len__") { self, a -> 9 },
+  "__contains__": pyLibMethod("SignalDict", "__contains__") { self, a -> __dcSignalOf(a.pos[0]) != null },
+  "keys": pyLibMethod("SignalDict", "keys") { self, a -> pyNewList(__dcSignalOrder.map { __dcSignalClass(it) as any? }.toOpenList()) },
+  "values": pyLibMethod("SignalDict", "values") { self, a -> pyNewList(__dcSignalOrder.map { __dcSignals(self).get(it) as any? }.toOpenList()) },
+  "items": pyLibMethod("SignalDict", "items") { self, a ->
+    pyNewList(__dcSignalOrder.map { PyTuple([__dcSignalClass(it), __dcSignals(self).get(it)]) as any? }.toOpenList())
+  },
+  "copy": pyLibMethod("SignalDict", "copy") { self, a ->
+    val d = PyDict()
+    for s in __dcSignalOrder { d.set(__dcSignalClass(s), __dcSignals(self).get(s)) }
+    d
+  },
+  "__repr__": pyLibMethod("SignalDict", "__repr__") { self, a ->
+    "{" + __dcSignalOrder.map { "${pyRepr(__dcSignalClass(it))}:${__dcSignals(self).get(it) ? "True" : "False"}" }.join(", ") + "}"
+  },
+})
+
+// ---- Context ----
+
+internal fun __dcContextInit(c : DecimalContext, v : List<any?>) {
+  if (v[0] != null) { __dcSetPrec(c, v[0]) }
+  if (v[1] != null) { c.rounding = __dcRounding(v[1]) }
+  if (v[2] != null) { __dcSetEmin(c, v[2]) }
+  if (v[3] != null) { __dcSetEmax(c, v[3]) }
+  if (v[4] != null) { c.capitals = __dcSetZeroOne(v[4], "capitals") }
+  if (v[5] != null) { c.clamp = __dcSetZeroOne(v[5], "clamp") }
+  if (v[6] != null) { __dcSetSignals(c, v[6], true) }
+  if (v[7] != null) { __dcSetSignals(c, v[7], false) }
+}
+
+internal val __dcContextNames = ["prec", "rounding", "Emin", "Emax", "capitals", "clamp", "flags", "traps"]
+
+// A method of Context taking Decimals (ints too), run in it.
+internal fun __dcCm(name : string, count : int, body : (DecimalContext, List<Decimal>) -> any?) : PyBuiltin => pyLibMethod("Context", name) { self, a ->
+  if (a.pos.size != count) { throw pyTypeError("Context.$name() takes exactly $count argument${count == 1 ? "" : "s"} (${a.pos.size} given)") }
+  val c = __dcCtx(self)
+  val args = a.pos.map { __dcOther(it, true)!! }
+  __dcDo { body(c, args) }
+}
+
+internal fun __dcContextMembers() : open Map<string, any?> {
+  val m : open Map<string, any?> = {:}
+  m["__new__"] = PyStaticMethod(PyBuiltin("__new__", { args, kw ->
+    val c = __dcDefaultTemplateMade ? __dcCtx(__dcDefaultTemplate).copy() : DecimalContext()
+    __dcMakeContext(c, args[0])
+  }))
+  m["__init__"] = pyLibMethod("Context", "__init__") { self, a ->
+    __dcContextInit(__dcCtx(self), __apArgs(a, "Context", __dcContextNames, 0, [null, null, null, null, null, null, null, null]))
+    null
+  }
+  m["prec"] = __dcProperty("prec", { c -> c.precision }) { c, v -> __dcSetPrec(c, v) }
+  m["rounding"] = __dcProperty("rounding", { c -> __dcRoundingName(c.rounding) }) { c, v -> c.rounding = __dcRounding(v) }
+  m["Emin"] = __dcProperty("Emin", { c -> c.eMin }) { c, v -> __dcSetEmin(c, v) }
+  m["Emax"] = __dcProperty("Emax", { c -> c.eMax }) { c, v -> __dcSetEmax(c, v) }
+  m["capitals"] = __dcProperty("capitals", { c -> c.capitals ? 1 : 0 }) { c, v -> c.capitals = __dcSetZeroOne(v, "capitals") }
+  m["clamp"] = __dcProperty("clamp", { c -> c.clamp ? 1 : 0 }) { c, v -> c.clamp = __dcSetZeroOne(v, "clamp") }
+  m["flags"] = __dcProperty("flags", { c -> __dcMakeSignals(c, true) }) { c, v -> __dcSetSignals(c, v, true) }
+  m["traps"] = __dcProperty("traps", { c -> __dcMakeSignals(c, false) }) { c, v -> __dcSetSignals(c, v, false) }
+  m["__delattr__"] = pyLibMethod("Context", "__delattr__") { self, a -> throw pyAttributeError("context attributes cannot be deleted", self, pyStr(a.pos[0])) }
+  m["__repr__"] = pyLibMethod("Context", "__repr__") { self, a -> __dcContextRepr(__dcCtx(self)) }
+  m["__hash__"] = null
+  m["Etiny"] = pyLibMethod("Context", "Etiny") { self, a -> __dcCtx(self).eTiny }
+  m["Etop"] = pyLibMethod("Context", "Etop") { self, a -> __dcCtx(self).eTop }
+  m["radix"] = pyLibMethod("Context", "radix") { self, a -> __dcMake(Decimal.of(10)) }
+  m["clear_flags"] = pyLibMethod("Context", "clear_flags") { self, a -> __dcCtx(self).clearFlags(); null }
+  m["clear_traps"] = pyLibMethod("Context", "clear_traps") { self, a -> __dcCtx(self).clearTraps(); null }
+  m["copy"] = pyLibMethod("Context", "copy") { self, a -> __dcMakeContext(__dcCtx(self).copy(), pyTypeOf(self)) }
+  m["__copy__"] = m["copy"]
+  m["__reduce__"] = pyLibMethod("Context", "__reduce__") { self, a ->
+    val c = __dcCtx(self)
+    val flags = pyNewList(__dcSignalOrder.filter { c.flagged(it) }.map { __dcSignalClass(it) as any? }.toOpenList())
+    val traps = pyNewList(__dcSignalOrder.filter { it in c.traps }.map { __dcSignalClass(it) as any? }.toOpenList())
+    PyTuple([pyTypeOf(self), PyTuple([c.precision, __dcRoundingName(c.rounding), c.eMin, c.eMax, c.capitals ? 1 : 0, c.clamp ? 1 : 0, flags, traps])])
+  }
+  m["create_decimal"] = pyLibMethod("Context", "create_decimal") { self, a ->
+    val num = a.pos.isNotEmpty() ? a.pos[0] : a.get("num", "0")
+    val c = __dcCtx(self)
+    __dcDo {
+      if (num is string and ((num as string) != (num as string).trim() or (num as string).contains("_"))) {
+        c.signal(DecimalCondition.conversionSyntax)
+        __dcMake(Decimal.nan())
+      } else {
+        val d = __dcFrom(num, self)
+        if (d.isNaN and d.coefficient.size > c.precision - (c.clamp ? 1 : 0)) {
+          c.signal(DecimalCondition.conversionSyntax)
+          __dcMake(Decimal.nan())
+        } else {
+          __dcMake(d.applyContext(c))
+        }
+      }
+    }
+  }
+  m["create_decimal_from_float"] = pyLibMethod("Context", "create_decimal_from_float") { self, a ->
+    val f = a.pos[0]
+    val d = f is float ? Decimal.ofFloat(f as float) : __dcOther(f, true)!!
+    __dcDo { __dcMake(d.applyContext(__dcCtx(self))) }
+  }
+  m["_apply"] = pyLibMethod("Context", "_apply") { self, a ->
+    val c = __dcCtx(self)
+    __dcDo { __dcOther(a.pos[0], true)!!.applyContext(c).toString(c.capitals) }
+  }
+  m["abs"] = __dcCm("abs", 1) { c, x -> __dcMake(x[0].abs(c)) }
+  m["add"] = __dcCm("add", 2) { c, x -> __dcMake(x[0].add(x[1], c)) }
+  m["canonical"] = pyLibMethod("Context", "canonical") { self, a ->
+    if (!__dcIs(a.pos[0])) { throw pyTypeError("argument must be a Decimal") }
+    a.pos[0]
+  }
+  m["compare"] = __dcCm("compare", 2) { c, x -> __dcMake(x[0].compare(x[1], c)) }
+  m["compare_signal"] = __dcCm("compare_signal", 2) { c, x -> __dcMake(x[0].compareSignal(x[1], c)) }
+  m["compare_total"] = __dcCm("compare_total", 2) { c, x -> __dcMake(x[0].compareTotal(x[1])) }
+  m["compare_total_mag"] = __dcCm("compare_total_mag", 2) { c, x -> __dcMake(x[0].compareTotalMagnitude(x[1])) }
+  m["copy_abs"] = __dcCm("copy_abs", 1) { c, x -> __dcMake(x[0].copyAbs()) }
+  m["copy_decimal"] = __dcCm("copy_decimal", 1) { c, x -> __dcMake(x[0]) }
+  m["copy_negate"] = __dcCm("copy_negate", 1) { c, x -> __dcMake(x[0].copyNegate()) }
+  m["copy_sign"] = __dcCm("copy_sign", 2) { c, x -> __dcMake(x[0].copySign(x[1])) }
+  m["divide"] = __dcCm("divide", 2) { c, x -> __dcMake(x[0].divide(x[1], c)) }
+  m["divide_int"] = __dcCm("divide_int", 2) { c, x -> __dcMake(x[0].divideInteger(x[1], c)) }
+  m["divmod"] = __dcCm("divmod", 2) { c, x ->
+    val qr = x[0].divRem(x[1], c)
+    PyTuple([__dcMake(qr.first), __dcMake(qr.second)])
+  }
+  m["exp"] = __dcCm("exp", 1) { c, x -> __dcMake(x[0].exp(c)) }
+  m["fma"] = __dcCm("fma", 3) { c, x -> __dcMake(x[0].fma(x[1], x[2], c)) }
+  m["is_canonical"] = pyLibMethod("Context", "is_canonical") { self, a ->
+    if (!__dcIs(a.pos[0])) { throw pyTypeError("argument must be a Decimal") }
+    true
+  }
+  m["is_finite"] = __dcCm("is_finite", 1) { c, x -> x[0].isFinite }
+  m["is_infinite"] = __dcCm("is_infinite", 1) { c, x -> x[0].isInfinite }
+  m["is_nan"] = __dcCm("is_nan", 1) { c, x -> x[0].isNaN }
+  m["is_normal"] = __dcCm("is_normal", 1) { c, x -> x[0].isNormal(c) }
+  m["is_qnan"] = __dcCm("is_qnan", 1) { c, x -> x[0].isQuietNaN }
+  m["is_signed"] = __dcCm("is_signed", 1) { c, x -> x[0].isSigned }
+  m["is_snan"] = __dcCm("is_snan", 1) { c, x -> x[0].isSignallingNaN }
+  m["is_subnormal"] = __dcCm("is_subnormal", 1) { c, x -> x[0].isSubnormal(c) }
+  m["is_zero"] = __dcCm("is_zero", 1) { c, x -> x[0].isZero }
+  m["ln"] = __dcCm("ln", 1) { c, x -> __dcMake(x[0].ln(c)) }
+  m["log10"] = __dcCm("log10", 1) { c, x -> __dcMake(x[0].log10(c)) }
+  m["logb"] = __dcCm("logb", 1) { c, x -> __dcMake(x[0].logb(c)) }
+  m["logical_and"] = __dcCm("logical_and", 2) { c, x -> __dcMake(x[0].logicalAnd(x[1], c)) }
+  m["logical_invert"] = __dcCm("logical_invert", 1) { c, x -> __dcMake(x[0].logicalInvert(c)) }
+  m["logical_or"] = __dcCm("logical_or", 2) { c, x -> __dcMake(x[0].logicalOr(x[1], c)) }
+  m["logical_xor"] = __dcCm("logical_xor", 2) { c, x -> __dcMake(x[0].logicalXor(x[1], c)) }
+  m["max"] = __dcCm("max", 2) { c, x -> __dcMake(x[0].max(x[1], c)) }
+  m["max_mag"] = __dcCm("max_mag", 2) { c, x -> __dcMake(x[0].maxMagnitude(x[1], c)) }
+  m["min"] = __dcCm("min", 2) { c, x -> __dcMake(x[0].min(x[1], c)) }
+  m["min_mag"] = __dcCm("min_mag", 2) { c, x -> __dcMake(x[0].minMagnitude(x[1], c)) }
+  m["minus"] = __dcCm("minus", 1) { c, x -> __dcMake(x[0].negate(c)) }
+  m["multiply"] = __dcCm("multiply", 2) { c, x -> __dcMake(x[0].multiply(x[1], c)) }
+  m["next_minus"] = __dcCm("next_minus", 1) { c, x -> __dcMake(x[0].nextMinus(c)) }
+  m["next_plus"] = __dcCm("next_plus", 1) { c, x -> __dcMake(x[0].nextPlus(c)) }
+  m["next_toward"] = __dcCm("next_toward", 2) { c, x -> __dcMake(x[0].nextToward(x[1], c)) }
+  m["normalize"] = __dcCm("normalize", 1) { c, x -> __dcMake(x[0].normalize(c)) }
+  m["number_class"] = __dcCm("number_class", 1) { c, x -> x[0].numberClass(c) }
+  m["plus"] = __dcCm("plus", 1) { c, x -> __dcMake(x[0].plus(c)) }
+  m["power"] = pyLibMethod("Context", "power") { self, a ->
+    val v = __apArgs(a, "Context.power", ["a", "b", "modulo"], 2, [null])
+    val c = __dcCtx(self)
+    val x = __dcOther(v[0], true)!!
+    val y = __dcOther(v[1], true)!!
+    __dcDo { __dcMake(v[2] == null ? x.pow(y, c) : x.powMod(y, __dcOther(v[2], true)!!, c)) }
+  }
+  m["quantize"] = __dcCm("quantize", 2) { c, x -> __dcMake(x[0].quantize(x[1], null, c)) }
+  m["remainder"] = __dcCm("remainder", 2) { c, x -> __dcMake(x[0].remainder(x[1], c)) }
+  m["remainder_near"] = __dcCm("remainder_near", 2) { c, x -> __dcMake(x[0].remainderNear(x[1], c)) }
+  m["rotate"] = __dcCm("rotate", 2) { c, x -> __dcMake(x[0].rotate(x[1], c)) }
+  m["same_quantum"] = __dcCm("same_quantum", 2) { c, x -> x[0].sameQuantum(x[1]) }
+  m["scaleb"] = __dcCm("scaleb", 2) { c, x -> __dcMake(x[0].scaleB(x[1], c)) }
+  m["shift"] = __dcCm("shift", 2) { c, x -> __dcMake(x[0].shift(x[1], c)) }
+  m["sqrt"] = __dcCm("sqrt", 1) { c, x -> __dcMake(x[0].sqrt(c)) }
+  m["subtract"] = __dcCm("subtract", 2) { c, x -> __dcMake(x[0].subtract(x[1], c)) }
+  m["to_eng_string"] = __dcCm("to_eng_string", 1) { c, x -> x[0].toEngineeringString(c.capitals) }
+  m["to_sci_string"] = __dcCm("to_sci_string", 1) { c, x -> x[0].toString(c.capitals) }
+  m["to_integral_exact"] = __dcCm("to_integral_exact", 1) { c, x -> __dcMake(x[0].toIntegralExact(null, c)) }
+  m["to_integral_value"] = __dcCm("to_integral_value", 1) { c, x -> __dcMake(x[0].toIntegralValue(null, c)) }
+  m["to_integral"] = m["to_integral_value"]
+  return m
+}
+
+internal lazy val __dcContextType : PyType = pyLibClass("Context", "decimal", [pyObjectType], __dcContextMembers()).also { it.cName = "decimal.Context" }
+
+internal var __dcDefaultTemplateMade = false
+internal lazy val __dcDefaultTemplate : any? = __dcMakeTemplate(DecimalContext())
+internal lazy val __dcBasicTemplate : any? = __dcMakeTemplate(DecimalContext.basic())
+internal lazy val __dcExtendedTemplate : any? = __dcMakeTemplate(DecimalContext.extended())
+internal fun __dcMakeTemplate(c : DecimalContext) : any? {
+  val made = __dcMakeContext(c)
+  __dcDefaultTemplateMade = true
+  return made
+}
+
+internal lazy val __dcContextManagerType : PyType = pyLibClass("ContextManager", "decimal", [pyObjectType], {
+  "__enter__": pyLibMethod("ContextManager", "__enter__") { self, a ->
+    pySetAttr(self, "saved_context", __dcCurrent())
+    val c = pyGetAttr(self, "new_context")
+    __dcCurrentContext = c
+    c
+  },
+  "__exit__": pyLibMethod("ContextManager", "__exit__") { self, a ->
+    __dcCurrentContext = pyGetAttr(self, "saved_context")
+    null
+  },
+})
+
+// ---- Making a Decimal ----
+
+internal fun __dcFromTuple(v : any?) : Decimal {
+  val items = pyIterable(v)
+  if (items.size != 3) { throw pyValueError("argument must be a sequence of length 3") }
+  val sign = items[0]
+  if (!(pyIsInt(sign) and !(sign is bool)) or !(pyTruth(pyEq(sign, 0)) or pyTruth(pyEq(sign, 1)))) {
+    throw pyValueError("sign must be an integer with the value 0 or 1")
+  }
+  val s = pyIndex(sign)
+  val exp = items[2]
+  if (exp is string) {
+    val e = exp as string
+    if (e == "F") { return Decimal.infinity(s) }
+    if (e != "n" and e != "N") { throw pyValueError("string argument in the third position must be 'F', 'n' or 'N'") }
+  } else if (!pyIsInt(exp)) {
+    throw pyValueError("exponent must be an integer")
+  }
+  if (!(items[1] is PyTuple) and !(items[1] is List<any?>)) { throw pyValueError("coefficient must be a tuple of digits") }
+  val sb = StringBuilder()
+  for digit in pyIterable(items[1]) {
+    if (!pyIsInt(digit) or digit is bool or !(pyIndex(digit) >= 0 and pyIndex(digit) <= 9)) { throw pyValueError("coefficient must be a tuple of digits") }
+    sb.append(pyIndex(digit).toString())
+  }
+  val digits = sb.toString()
+  if (exp is string) { return Decimal.nan(s, digits, (exp as string) == "N") }
+  return Decimal.of(s, digits.isEmpty() ? "0" : digits, pyIndex(exp))
+}
+
+// Decimal(value, context): exact; a str that is no number the condition conversionSyntax; a float
+// the condition floatOperation (and its exact value).
+internal fun __dcFrom(value : any?, context : any?) : Decimal {
+  if (value is string) { return __dcDo { Decimal.parse(value as string, __dcContextOf(context)) } }
+  if (pyIsInt(value)) { return __dcOfInt(value) }
+  if (__dcIs(value)) { return __dcD(value) }
+  if (value is PyTuple or value is List<any?>) { return __dcFromTuple(value) }
+  if (value is float) {
+    __dcDo { __dcContextOf(context).signal(DecimalCondition.floatOperation) }
+    return Decimal.ofFloat(value as float)
+  }
+  throw pyTypeError("conversion from ${pyTypeName(value)} to Decimal is not supported")
+}
+
+// ---- Comparing (_convert_for_comparison) ----
+
+internal fun __dcFraction() : any? => pyGetAttr(__dcMod("fractions"), "Fraction")
+
+// The two to compare, or null for NotImplemented: a Fraction compared as this times its
+// denominator against its numerator; a float, with the condition floatOperation (only noted for ==).
+internal fun __dcForComparison(self : Decimal, other : any?, equality : bool) : Pair<Decimal, Decimal>? {
+  if (__dcIs(other)) { return Pair(self, __dcD(other)) }
+  if (pyIsInt(other)) { return Pair(self, __dcOfInt(other)) }
+  if (pyIsInstanceB(other, __dcFraction())) {
+    val num = pyGetAttr(other, "numerator")
+    val den = pyBig(pyIndexValue(pyGetAttr(other, "denominator")))
+    val scaled = self.isFinite ? Decimal.of(self.signBit, (BigInt.parse(self.coefficient) * den).toString(), self.exponentValue) : self
+    return Pair(scaled, __dcOfInt(num))
+  }
+  var o = other
+  if (equality and pyTypeName(o) == "complex") {
+    if (pyToFloat(pyGetAttr(o, "imag")) == 0.0) { o = pyGetAttr(o, "real") }
+  }
+  if (o is float) {
+    val c = __dcCtx(__dcCurrent())
+    if (equality) {
+      c.flags.add(DecimalCondition.floatOperation)
+    } else {
+      __dcDo { c.signal(DecimalCondition.floatOperation) }
+    }
+    return Pair(self, Decimal.ofFloat(o as float))
+  }
+  return null
+}
+
+internal fun __dcOrder(self : any?, other : any?, test : (int) -> bool) : any? {
+  val p = __dcForComparison(__dcD(self), other, false)
+  if (p == null) { return pyNotImplemented }
+  val c = __dcCtx(__dcCurrent())
+  val r = __dcDo { p!!.first.compareOrdered(p!!.second, c) }
+  return r == null ? false : test(r!!)
+}
+
+// ---- Decimal's methods ----
+
+internal fun __dcArgs(a : PyArgs, name : string, names : List<string>, required : int, defaults : List<any?>) : List<any?> =>
+  __apArgs(a, "Decimal.$name", names, required, defaults)
+
+// A method of one Decimal and a context: `body` given this and the context.
+internal fun __dcU(name : string, body : (Decimal, DecimalContext) -> any?) : PyBuiltin => pyLibMethod("Decimal", name) { self, a ->
+  val v = __dcArgs(a, name, ["context"], 0, [null])
+  val c = __dcContextOf(v[0])
+  __dcDo { body(__dcD(self), c) }
+}
+
+// A method of this, another (an int too) and a context.
+internal fun __dcB(name : string, body : (Decimal, Decimal, DecimalContext) -> any?) : PyBuiltin => pyLibMethod("Decimal", name) { self, a ->
+  val v = __dcArgs(a, name, ["other", "context"], 1, [null])
+  val other = __dcOther(v[0], true)!!
+  val c = __dcContextOf(v[1])
+  __dcDo { body(__dcD(self), other, c) }
+}
+
+// An operator: NotImplemented where the other is no Decimal or int.
+internal fun __dcOp(name : string, reflected : bool, body : (Decimal, Decimal, DecimalContext) -> any?) : PyBuiltin => pyLibMethod("Decimal", name) { self, a ->
+  val other = __dcOther(a.pos[0], false)
+  if (other == null) { return@pyLibMethod pyNotImplemented }
+  val c = __dcCtx(__dcCurrent())
+  __dcDo { reflected ? body(other!!, __dcD(self), c) : body(__dcD(self), other!!, c) }
+}
+
+internal fun __dcRoundingArg(x : any?, c : DecimalContext) : DecimalRounding? => x == null ? null : __dcRounding(x)
+
+internal fun __dcToInt(d : Decimal) : any? {
+  if (d.isNaN) { throw pyValueError("cannot convert NaN to integer") }
+  if (d.isInfinite) { throw pyOverflowError("cannot convert Infinity to integer") }
+  return __dcPyInt(d.toBigInt())
+}
+
+internal fun __dcHash(d : Decimal, self : any?) : any? {
+  if (d.isSignallingNaN) { throw pyTypeError("Cannot hash a signaling NaN value") }
+  if (d.isQuietNaN) { return (self as PyIdentified).identity() >>> 4 }
+  return d.hashCode()
+}
+
+internal fun __dcDecimalMembers() : open Map<string, any?> {
+  val m : open Map<string, any?> = {:}
+  m["__slots__"] = PyTuple([])
+  m["__new__"] = PyStaticMethod(PyBuiltin("__new__", { args, kw ->
+    val a = PyArgs(args[1..], kw, "Decimal()")
+    val v = __apArgs(a, "Decimal", ["value", "context"], 0, ["0", null])
+    __dcMake(__dcFrom(v[0], v[1]), args[0])
+  }))
+  m["from_float"] = pyLibClassMethod("Decimal", "from_float") { cls, a ->
+    val f = a.pos[0]
+    if (!(f is float) and !pyIsInt(f)) { throw pyTypeError("argument must be int or float") }
+    val d = f is float ? Decimal.ofFloat(f as float) : __dcOfInt(f)
+    cls === __dcDecimalType ? __dcMake(d) : pyCall1(cls, __dcMake(d))
+  }
+  m["from_number"] = pyLibClassMethod("Decimal", "from_number") { cls, a ->
+    val n = a.pos[0]
+    if (!(pyIsInt(n) or n is float or __dcIs(n))) { throw pyTypeError("conversion from ${pyTypeName(n)} to Decimal is not supported") }
+    val d = n is float ? Decimal.ofFloat(n as float) : __dcOther(n, true)!!
+    cls === __dcDecimalType ? __dcMake(d) : pyCall1(cls, __dcMake(d))
+  }
+  m["real"] = PyProperty(PyBuiltin("real", { args, kw -> args[0] }), null, null, null)
+  m["imag"] = PyProperty(PyBuiltin("imag", { args, kw -> __dcMake(Decimal.of(0)) }), null, null, null)
+  m["__repr__"] = pyLibMethod("Decimal", "__repr__") { self, a -> "Decimal('${__dcD(self).toString(__dcCtx(__dcCurrent()).capitals)}')" }
+  m["__str__"] = pyLibMethod("Decimal", "__str__") { self, a -> __dcD(self).toString(__dcCtx(__dcCurrent()).capitals) }
+  m["to_eng_string"] = pyLibMethod("Decimal", "to_eng_string") { self, a ->
+    val v = __dcArgs(a, "to_eng_string", ["context"], 0, [null])
+    __dcD(self).toEngineeringString(__dcContextOf(v[0]).capitals)
+  }
+  m["__format__"] = pyLibMethod("Decimal", "__format__") { self, a ->
+    val spec = a.pos.isNotEmpty() ? a.pos[0] : ""
+    if (a.pos.size > 1 and a.pos[1] != null and !(a.pos[1] is PyDict)) { throw pyTypeError("optional argument must be a dict") }
+    if (!(spec is string)) { throw pyTypeError("format arg must be str") }
+    try {
+      __dcD(self).format(spec as string, __dcCtx(__dcCurrent()))
+    } catch (e : IllegalArgumentException) {
+      throw pyValueError("invalid format string")
+    }
+  }
+  m["__bool__"] = pyLibMethod("Decimal", "__bool__") { self, a -> !__dcD(self).isZero }
+  m["__hash__"] = pyLibMethod("Decimal", "__hash__") { self, a -> __dcHash(__dcD(self), self) }
+  m["__eq__"] = pyLibMethod("Decimal", "__eq__") { self, a ->
+    val p = __dcForComparison(__dcD(self), a.pos[0], true)
+    if (p == null) { return@pyLibMethod pyNotImplemented }
+    val c = __dcCtx(__dcCurrent())
+    __dcDo { p!!.first.equalsIn(p!!.second, c) }
+  }
+  m["__ne__"] = pyLibMethod("Decimal", "__ne__") { self, a ->
+    val p = __dcForComparison(__dcD(self), a.pos[0], true)
+    if (p == null) { return@pyLibMethod pyNotImplemented }
+    val c = __dcCtx(__dcCurrent())
+    __dcDo { !p!!.first.equalsIn(p!!.second, c) }
+  }
+  m["__lt__"] = pyLibMethod("Decimal", "__lt__") { self, a -> __dcOrder(self, a.pos[0]) { it < 0 } }
+  m["__le__"] = pyLibMethod("Decimal", "__le__") { self, a -> __dcOrder(self, a.pos[0]) { it <= 0 } }
+  m["__gt__"] = pyLibMethod("Decimal", "__gt__") { self, a -> __dcOrder(self, a.pos[0]) { it > 0 } }
+  m["__ge__"] = pyLibMethod("Decimal", "__ge__") { self, a -> __dcOrder(self, a.pos[0]) { it >= 0 } }
+  m["__add__"] = __dcOp("__add__", false) { x, y, c -> __dcMake(x.add(y, c)) }
+  m["__radd__"] = __dcOp("__radd__", true) { x, y, c -> __dcMake(x.add(y, c)) }
+  m["__sub__"] = __dcOp("__sub__", false) { x, y, c -> __dcMake(x.subtract(y, c)) }
+  m["__rsub__"] = __dcOp("__rsub__", true) { x, y, c -> __dcMake(x.subtract(y, c)) }
+  m["__mul__"] = __dcOp("__mul__", false) { x, y, c -> __dcMake(x.multiply(y, c)) }
+  m["__rmul__"] = __dcOp("__rmul__", true) { x, y, c -> __dcMake(x.multiply(y, c)) }
+  m["__truediv__"] = __dcOp("__truediv__", false) { x, y, c -> __dcMake(x.divide(y, c)) }
+  m["__rtruediv__"] = __dcOp("__rtruediv__", true) { x, y, c -> __dcMake(x.divide(y, c)) }
+  m["__floordiv__"] = __dcOp("__floordiv__", false) { x, y, c -> __dcMake(x.divideInteger(y, c)) }
+  m["__rfloordiv__"] = __dcOp("__rfloordiv__", true) { x, y, c -> __dcMake(x.divideInteger(y, c)) }
+  m["__mod__"] = __dcOp("__mod__", false) { x, y, c -> __dcMake(x.remainder(y, c)) }
+  m["__rmod__"] = __dcOp("__rmod__", true) { x, y, c -> __dcMake(x.remainder(y, c)) }
+  m["__divmod__"] = __dcOp("__divmod__", false) { x, y, c ->
+    val qr = x.divRem(y, c)
+    PyTuple([__dcMake(qr.first), __dcMake(qr.second)])
+  }
+  m["__rdivmod__"] = __dcOp("__rdivmod__", true) { x, y, c ->
+    val qr = x.divRem(y, c)
+    PyTuple([__dcMake(qr.first), __dcMake(qr.second)])
+  }
+  m["__pow__"] = pyLibMethod("Decimal", "__pow__") { self, a ->
+    val other = __dcOther(a.pos[0], false)
+    if (other == null) { return@pyLibMethod pyNotImplemented }
+    val modulo = a.pos.size > 1 ? a.pos[1] : a.get("modulo", null)
+    val c = __dcCtx(__dcCurrent())
+    if (modulo == null) { return@pyLibMethod __dcDo { __dcMake(__dcD(self).pow(other!!, c)) } }
+    val mod = __dcOther(modulo, false)
+    if (mod == null) { return@pyLibMethod pyNotImplemented }
+    __dcDo { __dcMake(__dcD(self).powMod(other!!, mod!!, c)) }
+  }
+  m["__rpow__"] = pyLibMethod("Decimal", "__rpow__") { self, a ->
+    val other = __dcOther(a.pos[0], false)
+    if (other == null) { return@pyLibMethod pyNotImplemented }
+    val c = __dcCtx(__dcCurrent())
+    __dcDo { __dcMake(other!!.pow(__dcD(self), c)) }
+  }
+  m["__neg__"] = pyLibMethod("Decimal", "__neg__") { self, a -> __dcDo { __dcMake(__dcD(self).negate(__dcCtx(__dcCurrent()))) } }
+  m["__pos__"] = pyLibMethod("Decimal", "__pos__") { self, a -> __dcDo { __dcMake(__dcD(self).plus(__dcCtx(__dcCurrent()))) } }
+  m["__abs__"] = pyLibMethod("Decimal", "__abs__") { self, a -> __dcDo { __dcMake(__dcD(self).abs(__dcCtx(__dcCurrent()))) } }
+  m["__int__"] = pyLibMethod("Decimal", "__int__") { self, a -> __dcToInt(__dcD(self)) }
+  m["__trunc__"] = m["__int__"]
+  m["__float__"] = pyLibMethod("Decimal", "__float__") { self, a ->
+    val d = __dcD(self)
+    if (d.isSignallingNaN) { throw pyValueError("cannot convert signaling NaN to float") }
+    d.toFloat()
+  }
+  m["__complex__"] = pyLibMethod("Decimal", "__complex__") { self, a -> pyCall1(pyBuiltin("complex"), __dcD(self).toFloat()) }
+  m["__round__"] = pyLibMethod("Decimal", "__round__") { self, a ->
+    val d = __dcD(self)
+    val n = a.pos.isNotEmpty() ? a.pos[0] : null
+    if (n != null) {
+      if (!pyIsInt(n)) { throw pyTypeError("optional arg must be an integer") }
+      val c = __dcCtx(__dcCurrent())
+      return@pyLibMethod __dcDo { __dcMake(d.quantize(Decimal.of(0, "1", -pyIndex(n)), null, c)) }
+    }
+    if (d.isNaN) { throw pyValueError("cannot convert NaN to integer") }
+    if (d.isInfinite) { throw pyOverflowError("cannot convert Infinity to integer") }
+    __dcPyInt(d.rescale(0, DecimalRounding.halfEven).toBigInt())
+  }
+  m["__floor__"] = pyLibMethod("Decimal", "__floor__") { self, a ->
+    val d = __dcD(self)
+    if (d.isNaN) { throw pyValueError("cannot convert NaN to integer") }
+    if (d.isInfinite) { throw pyOverflowError("cannot convert Infinity to integer") }
+    __dcPyInt(d.rescale(0, DecimalRounding.floor).toBigInt())
+  }
+  m["__ceil__"] = pyLibMethod("Decimal", "__ceil__") { self, a ->
+    val d = __dcD(self)
+    if (d.isNaN) { throw pyValueError("cannot convert NaN to integer") }
+    if (d.isInfinite) { throw pyOverflowError("cannot convert Infinity to integer") }
+    __dcPyInt(d.rescale(0, DecimalRounding.ceiling).toBigInt())
+  }
+  m["__reduce__"] = pyLibMethod("Decimal", "__reduce__") { self, a -> PyTuple([pyTypeOf(self), PyTuple([__dcD(self).toString(true)])]) }
+  m["__copy__"] = pyLibMethod("Decimal", "__copy__") { self, a -> self }
+  m["__deepcopy__"] = pyLibMethod("Decimal", "__deepcopy__") { self, a -> self }
+  m["as_tuple"] = pyLibMethod("Decimal", "as_tuple") { self, a ->
+    val d = __dcD(self)
+    val digits = PyTuple(d.coefficient.toList().map { (it.code - 48) as any? })
+    val exp : any? = d.isInfinite ? "F" : d.isQuietNaN ? "n" : d.isSignallingNaN ? "N" : d.exponentValue
+    pyCallV(__dcTupleType, [d.signBit, d.isInfinite ? PyTuple([0]) : digits, exp], null)
+  }
+  m["as_integer_ratio"] = pyLibMethod("Decimal", "as_integer_ratio") { self, a ->
+    val d = __dcD(self)
+    if (d.isNaN) { throw pyValueError("cannot convert NaN to integer ratio") }
+    if (d.isInfinite) { throw pyOverflowError("cannot convert Infinity to integer ratio") }
+    val r = d.integerRatio()
+    PyTuple([__dcPyInt(r.first), __dcPyInt(r.second)])
+  }
+  m["adjusted"] = pyLibMethod("Decimal", "adjusted") { self, a -> __dcD(self).adjusted }
+  m["canonical"] = pyLibMethod("Decimal", "canonical") { self, a -> self }
+  m["is_canonical"] = pyLibMethod("Decimal", "is_canonical") { self, a -> true }
+  m["conjugate"] = pyLibMethod("Decimal", "conjugate") { self, a -> self }
+  m["radix"] = pyLibMethod("Decimal", "radix") { self, a -> __dcMake(Decimal.of(10)) }
+  m["copy_abs"] = pyLibMethod("Decimal", "copy_abs") { self, a -> __dcMake(__dcD(self).copyAbs()) }
+  m["copy_negate"] = pyLibMethod("Decimal", "copy_negate") { self, a -> __dcMake(__dcD(self).copyNegate()) }
+  m["copy_sign"] = __dcB("copy_sign") { x, y, c -> __dcMake(x.copySign(y)) }
+  m["is_finite"] = pyLibMethod("Decimal", "is_finite") { self, a -> __dcD(self).isFinite }
+  m["is_infinite"] = pyLibMethod("Decimal", "is_infinite") { self, a -> __dcD(self).isInfinite }
+  m["is_nan"] = pyLibMethod("Decimal", "is_nan") { self, a -> __dcD(self).isNaN }
+  m["is_qnan"] = pyLibMethod("Decimal", "is_qnan") { self, a -> __dcD(self).isQuietNaN }
+  m["is_snan"] = pyLibMethod("Decimal", "is_snan") { self, a -> __dcD(self).isSignallingNaN }
+  m["is_signed"] = pyLibMethod("Decimal", "is_signed") { self, a -> __dcD(self).isSigned }
+  m["is_zero"] = pyLibMethod("Decimal", "is_zero") { self, a -> __dcD(self).isZero }
+  m["is_normal"] = __dcU("is_normal") { d, c -> d.isNormal(c) }
+  m["is_subnormal"] = __dcU("is_subnormal") { d, c -> d.isSubnormal(c) }
+  m["number_class"] = __dcU("number_class") { d, c -> d.numberClass(c) }
+  m["exp"] = __dcU("exp") { d, c -> __dcMake(d.exp(c)) }
+  m["ln"] = __dcU("ln") { d, c -> __dcMake(d.ln(c)) }
+  m["log10"] = __dcU("log10") { d, c -> __dcMake(d.log10(c)) }
+  m["logb"] = __dcU("logb") { d, c -> __dcMake(d.logb(c)) }
+  m["sqrt"] = __dcU("sqrt") { d, c -> __dcMake(d.sqrt(c)) }
+  m["normalize"] = __dcU("normalize") { d, c -> __dcMake(d.normalize(c)) }
+  m["next_plus"] = __dcU("next_plus") { d, c -> __dcMake(d.nextPlus(c)) }
+  m["next_minus"] = __dcU("next_minus") { d, c -> __dcMake(d.nextMinus(c)) }
+  m["logical_invert"] = __dcU("logical_invert") { d, c -> __dcMake(d.logicalInvert(c)) }
+  m["compare"] = __dcB("compare") { x, y, c -> __dcMake(x.compare(y, c)) }
+  m["compare_signal"] = __dcB("compare_signal") { x, y, c -> __dcMake(x.compareSignal(y, c)) }
+  m["compare_total"] = __dcB("compare_total") { x, y, c -> __dcMake(x.compareTotal(y)) }
+  m["compare_total_mag"] = __dcB("compare_total_mag") { x, y, c -> __dcMake(x.compareTotalMagnitude(y)) }
+  m["max"] = __dcB("max") { x, y, c -> __dcMake(x.max(y, c)) }
+  m["min"] = __dcB("min") { x, y, c -> __dcMake(x.min(y, c)) }
+  m["max_mag"] = __dcB("max_mag") { x, y, c -> __dcMake(x.maxMagnitude(y, c)) }
+  m["min_mag"] = __dcB("min_mag") { x, y, c -> __dcMake(x.minMagnitude(y, c)) }
+  m["next_toward"] = __dcB("next_toward") { x, y, c -> __dcMake(x.nextToward(y, c)) }
+  m["remainder_near"] = __dcB("remainder_near") { x, y, c -> __dcMake(x.remainderNear(y, c)) }
+  m["rotate"] = __dcB("rotate") { x, y, c -> __dcMake(x.rotate(y, c)) }
+  m["shift"] = __dcB("shift") { x, y, c -> __dcMake(x.shift(y, c)) }
+  m["scaleb"] = __dcB("scaleb") { x, y, c -> __dcMake(x.scaleB(y, c)) }
+  m["same_quantum"] = __dcB("same_quantum") { x, y, c -> x.sameQuantum(y) }
+  m["logical_and"] = __dcB("logical_and") { x, y, c -> __dcMake(x.logicalAnd(y, c)) }
+  m["logical_or"] = __dcB("logical_or") { x, y, c -> __dcMake(x.logicalOr(y, c)) }
+  m["logical_xor"] = __dcB("logical_xor") { x, y, c -> __dcMake(x.logicalXor(y, c)) }
+  m["fma"] = pyLibMethod("Decimal", "fma") { self, a ->
+    val v = __dcArgs(a, "fma", ["other", "third", "context"], 2, [null])
+    val y = __dcOther(v[0], true)!!
+    val z = __dcOther(v[1], true)!!
+    val c = __dcContextOf(v[2])
+    __dcDo { __dcMake(__dcD(self).fma(y, z, c)) }
+  }
+  m["quantize"] = pyLibMethod("Decimal", "quantize") { self, a ->
+    val v = __dcArgs(a, "quantize", ["exp", "rounding", "context"], 1, [null, null])
+    val e = __dcOther(v[0], true)!!
+    val c = __dcContextOf(v[2])
+    val r = __dcRoundingArg(v[1], c)
+    __dcDo { __dcMake(__dcD(self).quantize(e, r, c)) }
+  }
+  for (name, exact) in [Pair("to_integral", false), Pair("to_integral_value", false), Pair("to_integral_exact", true)] {
+    m[name] = pyLibMethod("Decimal", name) { self, a ->
+      val v = __dcArgs(a, name, ["rounding", "context"], 0, [null, null])
+      val c = __dcContextOf(v[1])
+      val r = __dcRoundingArg(v[0], c)
+      __dcDo { __dcMake(exact ? __dcD(self).toIntegralExact(r, c) : __dcD(self).toIntegralValue(r, c)) }
+    }
+  }
+  return m
+}
+
+internal lazy val __dcDecimalType : PyType = pyLibClass("Decimal", "decimal", [pyObjectType], __dcDecimalMembers()).also { it.cName = "decimal.Decimal" }
+
+internal lazy val __dcTupleType : any? = pyCallV(pyGetAttr(__dcMod("collections"), "namedtuple"), ["DecimalTuple", "sign digits exponent", "decimal"], ["module"])
+
+// ---- The module ----
+
+fun pyDecimalModule() : PyModule {
+  val m : open Map<string, any?> = {:}
+  m["__version__"] = "1.70"
+  m["__libmpdec_version__"] = "2.5.1"
+  m["Decimal"] = __dcDecimalType
+  m["Context"] = __dcContextType
+  m["DecimalTuple"] = __dcTupleType
+  m["DecimalException"] = __dcExceptionType
+  m["Clamped"] = __dcClampedType
+  m["InvalidOperation"] = __dcInvalidType
+  m["ConversionSyntax"] = __dcConversionType
+  m["DivisionByZero"] = __dcByZeroType
+  m["DivisionImpossible"] = __dcImpossibleType
+  m["DivisionUndefined"] = __dcUndefinedType
+  m["Inexact"] = __dcInexactType
+  m["InvalidContext"] = __dcInvalidContextType
+  m["Rounded"] = __dcRoundedType
+  m["Subnormal"] = __dcSubnormalType
+  m["Overflow"] = __dcOverflowType
+  m["Underflow"] = __dcUnderflowType
+  m["FloatOperation"] = __dcFloatOpType
+  for (i, name) in __dcRoundingNames.withIndex() { m[name] = name }
+  m["MAX_PREC"] = __dcPyInt(__dcMaxPrec)
+  m["MAX_EMAX"] = __dcPyInt(__dcMaxPrec)
+  m["MIN_EMIN"] = __dcPyInt(-__dcMaxPrec)
+  m["MIN_ETINY"] = __dcPyInt(BigInt.parse("-1999999999999999997"))
+  m["IEEE_CONTEXT_MAX_BITS"] = 512
+  m["HAVE_THREADS"] = true
+  m["HAVE_CONTEXTVAR"] = true
+  m["DefaultContext"] = __dcDefaultTemplate
+  m["BasicContext"] = __dcBasicTemplate
+  m["ExtendedContext"] = __dcExtendedTemplate
+  m["getcontext"] = __pyB("getcontext") { a -> __dcCurrent() }
+  m["setcontext"] = __pyB("setcontext") { a ->
+    var c = a.pos[0]
+    if (!__dcIsContext(c)) { throw pyTypeError("argument must be a context") }
+    if (c === __dcDefaultTemplate or c === __dcBasicTemplate or c === __dcExtendedTemplate) {
+      val copy = __dcCtx(c).copy()
+      copy.clearFlags()
+      c = __dcMakeContext(copy)
+    }
+    __dcCurrentContext = c
+    null
+  }
+  m["localcontext"] = __pyB("localcontext") { a ->
+    if (a.pos.size > 1) { throw pyTypeError("localcontext() takes at most 1 positional argument (${a.pos.size} given)") }
+    val ctx = a.pos.isNotEmpty() ? a.pos[0] : a.get("ctx", null)
+    for k in a.kw.keys {
+      if (k != "ctx" and !(k in __dcContextNames)) { throw pyTypeError("this function got an unexpected keyword argument '$k'") }
+    }
+    val base = ctx == null ? __dcCurrent() : ctx
+    if (!__dcIsContext(base)) { throw pyTypeError("optional argument must be a context") }
+    val made = __dcCtx(base).copy()
+    val v = __dcContextNames.map { a.get(it, null) }
+    __dcContextInit(made, v)
+    val cm = pyCall0(__dcContextManagerType)
+    pySetAttr(cm, "new_context", __dcMakeContext(made))
+    cm
+  }
+  m["IEEEContext"] = __pyB("IEEEContext") { a ->
+    val bits = pyIndex(a.pos[0])
+    if (bits <= 0 or bits > 512 or bits % 32 != 0) { throw pyValueError("argument must be a multiple of 32, with a maximum of 512") }
+    val emax = 3 * (1 << (bits / 16 + 3))
+    val none : Set<DecimalSignal> = Set()
+    __dcMakeContext(DecimalContext(9 * (bits / 32) - 2, DecimalRounding.halfEven, 1 - emax, emax, true, true, none))
+  }
+  return pyNativeModule("decimal", m)
+}

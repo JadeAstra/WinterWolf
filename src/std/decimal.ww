@@ -1,0 +1,2217 @@
+// ---- Decimal numbers: Decimal, DecimalContext (2026-11-28) ----
+// A Decimal is a number in base ten, held exactly as it was written or as an operation made it:
+// a sign, digits and an exponent (1.50 is 150 times 10 to the -2, and keeps its last zero), or
+// an infinity, or a NaN (quiet or signalling, with digits of its own). Its arithmetic follows the
+// General Decimal Arithmetic specification, as Python's decimal module (and Snippy's, which is
+// this) does: each operation rounds to a DecimalContext's precision by its rounding, and notes
+// what happened (inexact, rounded, overflow...) in the context's flags; a condition whose signal
+// the context traps ends the operation with a DecimalException.
+//
+//   val price = Decimal.parse("19.99")
+//   print(price * 3, Decimal.of(1) / Decimal.of(3))          // 59.97 0.3333333333333333333333333333
+//   print(Decimal.parse("2.675").quantize(Decimal.parse("0.01")))   // 2.68 (2.675 is exact here)
+//   val c = DecimalContext(precision = 5)
+//   print(Decimal.of(2).sqrt(c), c.flags)                     // 1.4142 {inexact, rounded}
+//
+// DecimalContext.current is the context an operation given none uses.
+
+// How a result with more digits than the precision is cut back: up away from zero, down toward
+// it, ceiling toward +infinity, floor toward -infinity, the half kinds to the nearer and at the
+// half up, down or to the even digit, and zeroFiveUp up only where the last digit kept is 0 or 5.
+enum DecimalRounding { up, down, ceiling, floor, halfUp, halfDown, halfEven, zeroFiveUp }
+
+// What a context may trap: each condition belongs to one of these.
+enum DecimalSignal { invalidOperation, floatOperation, divisionByZero, overflow, underflow, subnormal, inexact, rounded, clamped }
+
+// What an operation may note in a context's flags (the specification's conditions); the five
+// kinds of invalid operation are all the signal invalidOperation.
+enum DecimalCondition { clamped, conversionSyntax, divisionByZero, divisionImpossible, divisionUndefined, inexact, invalidContext, invalidOperation,
+                        floatOperation, overflow, rounded, subnormal, underflow }
+
+// What an operation ended with: the first trapped `signal` (in DecimalSignal's order) of what it
+// raised, and every trapped condition it raised (the invalid kinds first).
+class DecimalException(val signal : DecimalSignal, val conditions : List<DecimalCondition>) : ArithmeticException("decimal: " + conditions.map { it.toString() }.join(", "))
+
+// The signal a condition belongs to.
+fun DecimalCondition.signal() : DecimalSignal => when (this) {
+  DecimalCondition.clamped -> DecimalSignal.clamped
+  DecimalCondition.divisionByZero -> DecimalSignal.divisionByZero
+  DecimalCondition.inexact -> DecimalSignal.inexact
+  DecimalCondition.floatOperation -> DecimalSignal.floatOperation
+  DecimalCondition.overflow -> DecimalSignal.overflow
+  DecimalCondition.rounded -> DecimalSignal.rounded
+  DecimalCondition.subnormal -> DecimalSignal.subnormal
+  DecimalCondition.underflow -> DecimalSignal.underflow
+  else -> DecimalSignal.invalidOperation
+}
+
+internal val __decConditions : List<DecimalCondition> = [DecimalCondition.clamped, DecimalCondition.conversionSyntax, DecimalCondition.divisionByZero,
+  DecimalCondition.divisionImpossible, DecimalCondition.divisionUndefined, DecimalCondition.inexact, DecimalCondition.invalidContext,
+  DecimalCondition.invalidOperation, DecimalCondition.floatOperation, DecimalCondition.overflow, DecimalCondition.rounded, DecimalCondition.subnormal,
+  DecimalCondition.underflow]
+internal val __decSignals : List<DecimalSignal> = [DecimalSignal.invalidOperation, DecimalSignal.floatOperation, DecimalSignal.divisionByZero,
+  DecimalSignal.overflow, DecimalSignal.underflow, DecimalSignal.subnormal, DecimalSignal.inexact, DecimalSignal.rounded, DecimalSignal.clamped]
+internal val __decInvalidOrder : List<DecimalCondition> = [DecimalCondition.invalidOperation, DecimalCondition.conversionSyntax,
+  DecimalCondition.divisionImpossible, DecimalCondition.divisionUndefined, DecimalCondition.invalidContext]
+
+// The precision, rounding, exponents' range and the rest that decimal operations work by, and
+// what they noted (flags) and what ends them (traps).
+class DecimalContext {
+  // Digits a result keeps, 1 and more.
+  var precision : int = 0
+  // How a result is cut back to them.
+  var rounding : DecimalRounding
+  // The least and greatest adjusted exponent of a normal result.
+  var eMin : int = 0
+  // (eMax: the greatest.)
+  var eMax : int = 0
+  // Whether an exponent is written with E (else e).
+  var capitals : bool = false
+  // Whether exponents are kept at eTop and below (IEEE 754's way).
+  var clamp : bool = false
+  // What operations raised since the flags were cleared.
+  val flags : open Set<DecimalCondition>
+  // The signals that end an operation with a DecimalException.
+  val traps : open Set<DecimalSignal>
+
+  // A context of these; by default Python's DefaultContext: 28 digits, halfEven, exponents to
+  // ±999999, invalidOperation, divisionByZero and overflow trapped.
+  fun init(precision : int = 28, rounding : DecimalRounding = DecimalRounding.halfEven, eMin : int = -999999, eMax : int = 999999,
+           capitals : bool = true, clamp : bool = false, traps : Set<DecimalSignal>? = null, flags : Set<DecimalCondition>? = null) {
+    if (precision < 1) { throw IllegalArgumentException("a decimal context's precision is at least 1, not $precision") }
+    if (eMin > 0) { throw IllegalArgumentException("a decimal context's eMin is at most 0, not $eMin") }
+    if (eMax < 0) { throw IllegalArgumentException("a decimal context's eMax is at least 0, not $eMax") }
+    this.precision = precision
+    this.rounding = rounding
+    this.eMin = eMin
+    this.eMax = eMax
+    this.capitals = capitals
+    this.clamp = clamp
+    val t : open Set<DecimalSignal> = Set()
+    if (traps == null) {
+      t.add(DecimalSignal.invalidOperation)
+      t.add(DecimalSignal.divisionByZero)
+      t.add(DecimalSignal.overflow)
+    } else {
+      for s in traps!! { t.add(s) }
+    }
+    this.traps = t
+    val f : open Set<DecimalCondition> = Set()
+    if (flags != null) { for c in flags!! { f.add(c) } }
+    this.flags = f
+  }
+
+  // The least exponent a subnormal result may have: eMin - precision + 1.
+  val eTiny : int
+    get() => eMin - precision + 1
+  // The greatest exponent a result may have where clamp is set: eMax - precision + 1.
+  val eTop : int
+    get() => eMax - precision + 1
+
+  // A context of the same settings, flags and traps, its own from now on.
+  fun copy() : DecimalContext => DecimalContext(precision, rounding, eMin, eMax, capitals, clamp, traps, flags)
+  // No flags, or no traps.
+  fun clearFlags() { flags.clear() }
+  // No traps: nothing ends an operation.
+  fun clearTraps() { traps.clear() }
+  // Whether a condition of `signal` has been noted.
+  fun flagged(signal : DecimalSignal) : bool => flags.any { it.signal() == signal }
+  // Notes `condition`, as an operation does: a DecimalException where its signal is trapped.
+  fun signal(condition : DecimalCondition) {
+    val r = __decRun(this)
+    r.raise(condition)
+    __decDone(r, 0)
+  }
+
+  // "DecimalContext(precision=28, rounding=halfEven, ...)".
+  fun toString() : string => "DecimalContext(precision=$precision, rounding=$rounding, eMin=$eMin, eMax=$eMax, capitals=$capitals, clamp=$clamp, " +
+                              "flags=${__decConditions.filter { it in flags }}, traps=${__decSignals.filter { it in traps }})"
+
+  static {
+    // The context of operations given none (Python's getcontext()).
+    var current : DecimalContext = DecimalContext()
+    // Python's BasicContext (9 digits, halfUp, five signals trapped) and ExtendedContext
+    // (9 digits, halfEven, nothing trapped), each a new one.
+    fun basic() : DecimalContext => DecimalContext(9, DecimalRounding.halfUp, traps = setOf(DecimalSignal.clamped, DecimalSignal.invalidOperation,
+                                                   DecimalSignal.divisionByZero, DecimalSignal.overflow, DecimalSignal.underflow))
+    // Python's ExtendedContext.
+    fun extended() : DecimalContext {
+      val none : Set<DecimalSignal> = Set()
+      return DecimalContext(9, DecimalRounding.halfEven, traps = none)
+    }
+  }
+}
+
+// One operation's work: the context's settings (some operations change their rounding or
+// precision as they go), what it raised, and whether that is noted at all.
+internal class __DecRun(val context : DecimalContext?, var prec : int, var rounding : DecimalRounding, var eMin : int, var eMax : int,
+                        var clamp : bool, val status : __DecStatus, var ignored : bool = false) {
+  val eTiny : int
+    get() => eMin - prec + 1
+  val eTop : int
+    get() => eMax - prec + 1
+
+  // A run of these settings and its own status, which nothing reads unless asked.
+  fun copy() : __DecRun => __DecRun(null, prec, rounding, eMin, eMax, clamp, __DecStatus(), ignored)
+  // A run of the same status with another rounding.
+  fun withRounding(r : DecimalRounding) : __DecRun => __DecRun(context, prec, r, eMin, eMax, clamp, status, ignored)
+
+  // A condition raised: noted unless ignored; what the specification gives in its place.
+  fun raise(c : DecimalCondition, sign : int = 0, nan : Decimal? = null) : Decimal? {
+    if (!ignored) { status.add(c) }
+    return when (c) {
+      DecimalCondition.invalidOperation -> nan != null ? __decFixNan(Decimal(nan!!.sign, nan!!.digits, 0, 2), this) : __decNaN
+      DecimalCondition.conversionSyntax, DecimalCondition.divisionImpossible, DecimalCondition.divisionUndefined, DecimalCondition.invalidContext -> __decNaN
+      DecimalCondition.divisionByZero -> sign == 0 ? __decInf : __decNegInf
+      DecimalCondition.overflow -> __decOverflowResult(this, sign)
+      else -> null
+    }
+  }
+
+  fun raised(c : DecimalCondition) : Decimal => raise(c)!!
+}
+
+internal class __DecStatus {
+  var made : open Set<DecimalCondition>? = null
+  val conditions : Set<DecimalCondition>
+    get() => made ?: __decNoConditions
+  fun add(c : DecimalCondition) {
+    if (made == null) { made = Set() }
+    made!!.add(c)
+  }
+  fun has(c : DecimalCondition) : bool => made != null and c in made!!
+}
+internal val __decNoConditions : Set<DecimalCondition> = Set()
+
+internal fun __decRun(context : DecimalContext) : __DecRun =>
+  __DecRun(context, context.precision, context.rounding, context.eMin, context.eMax, context.clamp, __DecStatus())
+
+// The end of an operation: what it raised noted in the context's flags; a DecimalException where
+// the context traps any of it.
+internal fun <T> __decDone(run : __DecRun, result : T) : T {
+  val context = run.context!!
+  val raised = run.status.conditions
+  if (raised.isEmpty()) { return result }
+  for c in raised { context.flags.add(c) }
+  var first : DecimalSignal? = null
+  for s in __decSignals {
+    if (s in context.traps and raised.any { it.signal() == s }) {
+      first = s
+      break
+    }
+  }
+  if (first == null) { return result }
+  val trapped : open List<DecimalCondition> = []
+  if (DecimalSignal.invalidOperation in context.traps) { for c in __decInvalidOrder { if (c in raised) { trapped.add(c) } } }
+  for c in [DecimalCondition.floatOperation, DecimalCondition.divisionByZero, DecimalCondition.overflow, DecimalCondition.underflow,
+            DecimalCondition.subnormal, DecimalCondition.inexact, DecimalCondition.rounded, DecimalCondition.clamped] {
+    if (c in raised and c.signal() in context.traps) { trapped.add(c) }
+  }
+  throw DecimalException(first!!, trapped)
+}
+
+internal fun __decOverflowResult(run : __DecRun, sign : int) : Decimal {
+  val r = run.rounding
+  if (r == DecimalRounding.halfUp or r == DecimalRounding.halfEven or r == DecimalRounding.halfDown or r == DecimalRounding.up) {
+    return sign == 0 ? __decInf : __decNegInf
+  }
+  if (sign == 0) {
+    if (r == DecimalRounding.ceiling) { return __decInf }
+    return Decimal(0, "9".repeat(run.prec), run.eMax - run.prec + 1, 0)
+  }
+  if (r == DecimalRounding.floor) { return __decNegInf }
+  return Decimal(1, "9".repeat(run.prec), run.eMax - run.prec + 1, 0)
+}
+
+// A number in base ten, exact, with the exponent it was written or made with.
+class Decimal {
+  // 0 for +, 1 for -.
+  internal val sign : int
+  // The coefficient's digits ("0" for zero; a NaN's diagnostic digits, maybe none).
+  internal val digits : string
+  // The exponent of a finite number.
+  internal val exponent : int
+  // 0 finite, 1 infinity, 2 quiet NaN, 3 signalling NaN.
+  internal val kind : int
+
+  internal fun init(sign : int, digits : string, exponent : int, kind : int) {
+    this.sign = sign
+    this.digits = digits
+    this.exponent = exponent
+    this.kind = kind
+  }
+
+  static {
+    // The number `n`, exponent 0.
+    fun of(n : int) : Decimal => n < 0 ? Decimal(1, BigInt.of(n).abs().toString(), 0, 0) : Decimal(0, n.toString(), 0, 0)
+    // The number `n`, exponent 0.
+    fun of(n : BigInt) : Decimal => Decimal(n.signum < 0 ? 1 : 0, n.abs().toString(), 0, 0)
+    // The sign (0 or 1), the coefficient's digits and the exponent; an infinity or NaN by
+    // `special` ("F", "n" or "N", the exponent then not used).
+    fun of(sign : int, digits : string, exponent : int) : Decimal {
+      if (sign != 0 and sign != 1) { throw IllegalArgumentException("a decimal's sign is 0 or 1, not $sign") }
+      if (digits.any { it < '0' or it > '9' }) { throw IllegalArgumentException("a decimal's digits are 0 to 9: $digits") }
+      var d = digits
+      while (d.size > 1 and d[0] == '0') { d = d[1..] }
+      return Decimal(sign, d.isEmpty() ? "0" : d, exponent, 0)
+    }
+    // An infinity (sign 0 or 1), or a NaN (quiet, or signalling) with these diagnostic digits.
+    fun infinity(sign : int = 0) : Decimal => Decimal(sign, "0", 0, 1)
+    // A quiet NaN, or a signalling one, with these diagnostic digits.
+    fun nan(sign : int = 0, digits : string = "", signalling : bool = false) : Decimal {
+      var d = digits
+      while (d.isNotEmpty() and d[0] == '0') { d = d[1..] }
+      return Decimal(sign, d, 0, signalling ? 3 : 2)
+    }
+    // The float `x` exactly (0.1 is 0.1000000000000000055511151231257827021181583404541015625).
+    fun ofFloat(x : float) : Decimal => __decFromFloat(x)
+    // The number `text` writes ("1.5", "-2e10", ".5", "Infinity", "NaN12", "sNaN"; spaces around it
+    // and underscores between digits allowed, case not counted), exact; a NaN and the condition
+    // conversionSyntax in `context` for anything else.
+    fun parse(text : string, context : DecimalContext = DecimalContext.current) : Decimal {
+      val made = __decParse(text.trim().replace("_", ""))
+      if (made != null) { return made!! }
+      val run = __decRun(context)
+      return __decDone(run, run.raised(DecimalCondition.conversionSyntax))
+    }
+    // The number `text` writes, or null.
+    fun parseOrNull(text : string) : Decimal? => __decParse(text.trim().replace("_", ""))
+  }
+
+  // ---- What it is ----
+
+  // Whether it is a NaN, quiet or signalling.
+  val isNaN : bool
+    get() => kind >= 2
+  // Whether it is a quiet NaN.
+  val isQuietNaN : bool
+    get() => kind == 2
+  // Whether it is a signalling NaN.
+  val isSignallingNaN : bool
+    get() => kind == 3
+  // Whether it is an infinity, of either sign.
+  val isInfinite : bool
+    get() => kind == 1
+  // Whether it is a number: neither an infinity nor a NaN.
+  val isFinite : bool
+    get() => kind == 0
+  // Whether it is a zero, of either sign.
+  val isZero : bool
+    get() => kind == 0 and digits == "0"
+  // Whether its sign is minus (-0 too).
+  val isSigned : bool
+    get() => sign == 1
+  // Whether it is a normal (finite, not zero, not subnormal) number in `context`.
+  fun isNormal(context : DecimalContext = DecimalContext.current) : bool => kind == 0 and !isZero and context.eMin <= adjusted
+  // Whether it is subnormal in `context`.
+  fun isSubnormal(context : DecimalContext = DecimalContext.current) : bool => kind == 0 and !isZero and adjusted < context.eMin
+  // The exponent of its first digit: 1.5E+3's is 3. 0 for an infinity or NaN.
+  val adjusted : int
+    get() => kind == 0 ? exponent + digits.size - 1 : 0
+  // Its sign, 0 or 1.
+  val signBit : int
+    get() => sign
+  // The coefficient's digits ("0" for zero, a NaN's own).
+  val coefficient : string
+    get() => digits
+  // The exponent of a finite number (0 for the others).
+  val exponentValue : int
+    get() => kind == 0 ? exponent : 0
+  // "+Normal", "-Zero", "+Subnormal", "+Infinity", "NaN", "sNaN"... in `context`.
+  fun numberClass(context : DecimalContext = DecimalContext.current) : string {
+    if (kind == 3) { return "sNaN" }
+    if (kind == 2) { return "NaN" }
+    val s = sign == 1 ? "-" : "+"
+    if (kind == 1) { return s + "Infinity" }
+    if (isZero) { return s + "Zero" }
+    if (isSubnormal(context)) { return s + "Subnormal" }
+    return s + "Normal"
+  }
+
+  // ---- As text ----
+
+  // As the specification's to-scientific-string writes it: 1.5, 1.23E+5, 0.000012, -Infinity, NaN.
+  fun toString() : string => __decToString(this, false, DecimalContext.current.capitals)
+  // As toString() writes it, with E or e as `capitals` says.
+  fun toString(capitals : bool) : string => __decToString(this, false, capitals)
+  // With an exponent a multiple of 3 (12.3E+9).
+  fun toEngineeringString(capitals : bool = DecimalContext.current.capitals) : string => __decToString(this, true, capitals)
+  // As a format specification lays it out (Python's format mini-language for decimals: fill and
+  // align, sign, z, #, 0, width, , or _, .precision, and e E f F g G %; none given, g or G as
+  // `context` writes capitals).
+  fun format(spec : string, context : DecimalContext = DecimalContext.current) : string => __decFormat(this, spec, context)
+
+  // ---- As other numbers ----
+
+  // Its whole part, cut toward zero. An ArithmeticException for an infinity or NaN.
+  fun toBigInt() : BigInt {
+    if (kind >= 2) { throw ArithmeticException("cannot convert NaN to integer") }
+    if (kind == 1) { throw ArithmeticException("cannot convert infinity to integer") }
+    val n = exponent >= 0 ? (digits + "0".repeat(exponent)).toBigInt() : (digits.size + exponent > 0 ? digits[..<(digits.size + exponent)].toBigInt() : BigInt.of(0))
+    return sign == 1 ? -n : n
+  }
+  // Its whole part as an int; an ArithmeticException where it does not fit.
+  fun toInt() : int => toBigInt().toInt()
+  // The nearest float.
+  fun toFloat() : float {
+    if (kind >= 2) { return Math.floatFromBits(sign == 1 ? -2251799813685248 : 9221120237041090560) }
+    return __decToString(this, false, true).toFloat()
+  }
+  // The fraction it is, in lowest terms, the denominator positive: 1.25 is 5/4.
+  fun integerRatio() : Pair<BigInt, BigInt> {
+    if (kind >= 2) { throw ArithmeticException("cannot convert NaN to integer ratio") }
+    if (kind == 1) { throw ArithmeticException("cannot convert Infinity to integer ratio") }
+    if (isZero) { return Pair(BigInt.of(0), BigInt.of(1)) }
+    var n = digits.toBigInt()
+    var d : BigInt = BigInt.of(0)
+    if (exponent >= 0) {
+      n = n * BigInt.of(10).pow(exponent)
+      d = BigInt.of(1)
+    } else {
+      var d5 = -exponent
+      while (d5 > 0 and (n % 5).isZero) {
+        n = n / 5
+        d5 -= 1
+      }
+      var d2 = -exponent
+      var shift2 = 0
+      while (shift2 < d2 and !n.testBit(shift2)) { shift2 += 1 }
+      if (shift2 > 0) {
+        n = n >> shift2
+        d2 -= shift2
+      }
+      d = BigInt.of(5).pow(d5) << d2
+    }
+    return Pair(sign == 1 ? -n : n, d)
+  }
+
+  // ---- Arithmetic, in a context ----
+
+  // this + other, rounded to the context.
+  fun add(other : Decimal, context : DecimalContext = DecimalContext.current) : Decimal { val r = __decRun(context); return __decDone(r, __decAdd(this, other, r)) }
+  // this - other.
+  fun subtract(other : Decimal, context : DecimalContext = DecimalContext.current) : Decimal { val r = __decRun(context); return __decDone(r, __decSub(this, other, r)) }
+  // this * other.
+  fun multiply(other : Decimal, context : DecimalContext = DecimalContext.current) : Decimal { val r = __decRun(context); return __decDone(r, __decMul(this, other, r)) }
+  // this / other, rounded to the context.
+  fun divide(other : Decimal, context : DecimalContext = DecimalContext.current) : Decimal { val r = __decRun(context); return __decDone(r, __decDiv(this, other, r)) }
+  // The quotient cut toward zero (Python's //), and the remainder of that (%, its sign this one's).
+  fun divideInteger(other : Decimal, context : DecimalContext = DecimalContext.current) : Decimal { val r = __decRun(context); return __decDone(r, __decFloorDiv(this, other, r)) }
+  // What is left of this after divideInteger (Python's %): its sign this one's.
+  fun remainder(other : Decimal, context : DecimalContext = DecimalContext.current) : Decimal { val r = __decRun(context); return __decDone(r, __decMod(this, other, r)) }
+  // divideInteger and remainder together (Python's divmod).
+  fun divRem(other : Decimal, context : DecimalContext = DecimalContext.current) : Pair<Decimal, Decimal> { val r = __decRun(context); return __decDone(r, __decDivmod(this, other, r)) }
+  // The remainder of the quotient rounded to the nearest whole number (to the even at a half).
+  fun remainderNear(other : Decimal, context : DecimalContext = DecimalContext.current) : Decimal { val r = __decRun(context); return __decDone(r, __decRemainderNear(this, other, r)) }
+  // This to the power `other`; with `modulo`, the whole-number power taken modulo it, exactly.
+  fun pow(other : Decimal, context : DecimalContext = DecimalContext.current) : Decimal { val r = __decRun(context); return __decDone(r, __decPow(this, other, r)) }
+  // (this ** other) % modulo, exactly, for whole numbers.
+  fun powMod(other : Decimal, modulo : Decimal, context : DecimalContext = DecimalContext.current) : Decimal { val r = __decRun(context); return __decDone(r, __decPowMod(this, other, modulo, r)) }
+  // this * other + third, rounded once.
+  fun fma(other : Decimal, third : Decimal, context : DecimalContext = DecimalContext.current) : Decimal { val r = __decRun(context); return __decDone(r, __decFma(this, other, third, r)) }
+  // -this, rounded to the context.
+  fun negate(context : DecimalContext = DecimalContext.current) : Decimal { val r = __decRun(context); return __decDone(r, __decNeg(this, r)) }
+  // This rounded to the context (Python's unary +).
+  fun plus(context : DecimalContext = DecimalContext.current) : Decimal { val r = __decRun(context); return __decDone(r, __decPos(this, r)) }
+  // The magnitude, rounded to the context.
+  fun abs(context : DecimalContext = DecimalContext.current) : Decimal { val r = __decRun(context); return __decDone(r, __decAbs(this, r)) }
+  // The square root, correctly rounded (halfEven).
+  fun sqrt(context : DecimalContext = DecimalContext.current) : Decimal { val r = __decRun(context); return __decDone(r, __decSqrt(this, r)) }
+  // e to this power, the natural logarithm, the logarithm in base ten: correctly rounded.
+  fun exp(context : DecimalContext = DecimalContext.current) : Decimal { val r = __decRun(context); return __decDone(r, __decExp(this, r)) }
+  // The natural logarithm, correctly rounded.
+  fun ln(context : DecimalContext = DecimalContext.current) : Decimal { val r = __decRun(context); return __decDone(r, __decLn(this, r)) }
+  // The logarithm in base ten, correctly rounded.
+  fun log10(context : DecimalContext = DecimalContext.current) : Decimal { val r = __decRun(context); return __decDone(r, __decLog10(this, r)) }
+  // The adjusted exponent as a Decimal (logb(0) is -Infinity, divisionByZero).
+  fun logb(context : DecimalContext = DecimalContext.current) : Decimal { val r = __decRun(context); return __decDone(r, __decLogb(this, r)) }
+  // This with the exponent of `exp`, rounded by `rounding` (the context's where null).
+  fun quantize(exp : Decimal, rounding : DecimalRounding? = null, context : DecimalContext = DecimalContext.current) : Decimal {
+    val r = __decRun(context)
+    return __decDone(r, __decQuantize(this, exp, rounding ?: context.rounding, r))
+  }
+  // This rounded to the context, its trailing zeros taken off (1.20 is 1.2, 1200 is 1.2E+3).
+  fun normalize(context : DecimalContext = DecimalContext.current) : Decimal { val r = __decRun(context); return __decDone(r, __decNormalize(this, r)) }
+  // A whole number, rounded by `rounding`; exact notes inexact and rounded, value notes nothing.
+  fun toIntegralValue(rounding : DecimalRounding? = null, context : DecimalContext = DecimalContext.current) : Decimal {
+    val r = __decRun(context)
+    return __decDone(r, __decToIntegralValue(this, rounding ?: context.rounding, r))
+  }
+  // A whole number, rounded by `rounding`, noting inexact and rounded where it changed.
+  fun toIntegralExact(rounding : DecimalRounding? = null, context : DecimalContext = DecimalContext.current) : Decimal {
+    val r = __decRun(context)
+    return __decDone(r, __decToIntegralExact(this, rounding ?: context.rounding, r))
+  }
+  // The greater and the lesser by value (a NaN losing to a number), or by magnitude.
+  fun max(other : Decimal, context : DecimalContext = DecimalContext.current) : Decimal { val r = __decRun(context); return __decDone(r, __decMaxMin(this, other, r, true, false)) }
+  // The lesser by value.
+  fun min(other : Decimal, context : DecimalContext = DecimalContext.current) : Decimal { val r = __decRun(context); return __decDone(r, __decMaxMin(this, other, r, false, false)) }
+  // The greater by magnitude.
+  fun maxMagnitude(other : Decimal, context : DecimalContext = DecimalContext.current) : Decimal { val r = __decRun(context); return __decDone(r, __decMaxMin(this, other, r, true, true)) }
+  // The lesser by magnitude.
+  fun minMagnitude(other : Decimal, context : DecimalContext = DecimalContext.current) : Decimal { val r = __decRun(context); return __decDone(r, __decMaxMin(this, other, r, false, true)) }
+  // -1, 0 or 1 as a Decimal (NaN for a NaN); compareSignal notes invalidOperation for any NaN.
+  fun compare(other : Decimal, context : DecimalContext = DecimalContext.current) : Decimal { val r = __decRun(context); return __decDone(r, __decCompare(this, other, r)) }
+  // As compare, but any NaN notes invalidOperation.
+  fun compareSignal(other : Decimal, context : DecimalContext = DecimalContext.current) : Decimal {
+    val r = __decRun(context)
+    val nan = __decCompareCheckNans(this, other, r)
+    return __decDone(r, nan ?: __decCompare(this, other, r))
+  }
+  // The total order of the specification (-0 < 0, 1.0 < 1, NaNs at the ends), as -1, 0 or 1.
+  fun compareTotal(other : Decimal) : Decimal => __decCompareTotal(this, other)
+  // The total order of the two's magnitudes.
+  fun compareTotalMagnitude(other : Decimal) : Decimal => __decCompareTotal(copyAbs(), other.copyAbs())
+  // These change only the sign, never round and never raise anything.
+  fun copyAbs() : Decimal => Decimal(0, digits, exponent, kind)
+  // This with the other sign.
+  fun copyNegate() : Decimal => Decimal(1 - sign, digits, exponent, kind)
+  // This with `other`'s sign.
+  fun copySign(other : Decimal) : Decimal => Decimal(other.sign, digits, exponent, kind)
+  // Whether the two have the same exponent (or are both infinite, or both NaNs).
+  fun sameQuantum(other : Decimal) : bool => kind != 0 or other.kind != 0 ? (isNaN and other.isNaN) or (isInfinite and other.isInfinite) : exponent == other.exponent
+  // The exponent moved by a whole number; the digits rotated or shifted by one, at the precision.
+  fun scaleB(other : Decimal, context : DecimalContext = DecimalContext.current) : Decimal { val r = __decRun(context); return __decDone(r, __decScaleb(this, other, r)) }
+  // The digits rotated by a whole number of places, at the precision.
+  fun rotate(other : Decimal, context : DecimalContext = DecimalContext.current) : Decimal { val r = __decRun(context); return __decDone(r, __decRotateShift(this, other, r, true)) }
+  // The digits shifted by a whole number of places, at the precision.
+  fun shift(other : Decimal, context : DecimalContext = DecimalContext.current) : Decimal { val r = __decRun(context); return __decDone(r, __decRotateShift(this, other, r, false)) }
+  // The next number up, down, or toward `other`, at the context's precision.
+  fun nextPlus(context : DecimalContext = DecimalContext.current) : Decimal { val r = __decRun(context); return __decDone(r, __decNextPlus(this, r)) }
+  // The greatest number below this at the context's precision.
+  fun nextMinus(context : DecimalContext = DecimalContext.current) : Decimal { val r = __decRun(context); return __decDone(r, __decNextMinus(this, r)) }
+  // The next number from this toward `other`.
+  fun nextToward(other : Decimal, context : DecimalContext = DecimalContext.current) : Decimal { val r = __decRun(context); return __decDone(r, __decNextToward(this, other, r)) }
+  // Digit by digit, for numbers of only 0s and 1s with exponent 0 and sign +.
+  fun logicalAnd(other : Decimal, context : DecimalContext = DecimalContext.current) : Decimal { val r = __decRun(context); return __decDone(r, __decLogical(this, other, r, 0)) }
+  // Digit by digit, or.
+  fun logicalOr(other : Decimal, context : DecimalContext = DecimalContext.current) : Decimal { val r = __decRun(context); return __decDone(r, __decLogical(this, other, r, 1)) }
+  // Digit by digit, exclusive or.
+  fun logicalXor(other : Decimal, context : DecimalContext = DecimalContext.current) : Decimal { val r = __decRun(context); return __decDone(r, __decLogical(this, other, r, 2)) }
+  // Each digit inverted, at the precision.
+  fun logicalInvert(context : DecimalContext = DecimalContext.current) : Decimal {
+    val r = __decRun(context)
+    return __decDone(r, __decLogical(this, Decimal(0, "1".repeat(context.precision), 0, 0), r, 2))
+  }
+  // This fitted to the context as it is (rounded to its precision, its exponent kept in range, a
+  // NaN's digits cut): what reading a number into a context does (Python's create_decimal).
+  // Unlike plus, a -0 stays -0.
+  fun applyContext(context : DecimalContext = DecimalContext.current) : Decimal { val r = __decRun(context); return __decDone(r, __decFix(this, r)) }
+  // This rounded to `places` significant digits, or to the exponent `exp`, by `rounding`, with no
+  // context (what format and round() do).
+  fun roundTo(places : int, rounding : DecimalRounding) : Decimal => __decRound(this, places, rounding)
+  // This with exponent `exp`, rounded by `rounding`, with no context.
+  fun rescale(exp : int, rounding : DecimalRounding) : Decimal => __decRescale(this, exp, rounding)
+
+  // The operators, in DecimalContext.current.
+  op +(other : Decimal) : Decimal => add(other)
+  // this - other in DecimalContext.current.
+  op -(other : Decimal) : Decimal => subtract(other)
+  // this * other in DecimalContext.current.
+  op *(other : Decimal) : Decimal => multiply(other)
+  // this / other in DecimalContext.current.
+  op /(other : Decimal) : Decimal => divide(other)
+  // The remainder (Python's %) in DecimalContext.current.
+  op %(other : Decimal) : Decimal => remainder(other)
+  // -this in DecimalContext.current.
+  op -() : Decimal => negate()
+  // this + other, the int as a Decimal.
+  op +(other : int) : Decimal => add(Decimal.of(other))
+  // this - other, the int as a Decimal.
+  op -(other : int) : Decimal => subtract(Decimal.of(other))
+  // this * other, the int as a Decimal.
+  op *(other : int) : Decimal => multiply(Decimal.of(other))
+  // this / other, the int as a Decimal.
+  op /(other : int) : Decimal => divide(Decimal.of(other))
+
+  // By value: NaN equal to nothing (itself neither), 1.0 == 1, -0 == 0.
+  op ==(other : any?) : bool {
+    if (!(other is Decimal)) { return other is int and !isNaN and __decCmp(this, Decimal.of(other as int)) == 0 }
+    val o = other as Decimal
+    if (isNaN or o.isNaN) { return false }
+    return __decCmp(this, o) == 0
+  }
+  // -1, 0 or 1 by value; an ArithmeticException for a NaN, as a comparison of one has no answer.
+  fun compareTo(other : Decimal) : int {
+    if (isNaN or other.isNaN) { throw ArithmeticException("a NaN has no order") }
+    return __decCmp(this, other)
+  }
+  // -1, 0 or 1 by value, as Python's < and the others compare in `context`: null where either is
+  // a NaN, which notes invalidOperation (a DecimalException where that is trapped).
+  fun compareOrdered(other : Decimal, context : DecimalContext = DecimalContext.current) : int? {
+    val r = __decRun(context)
+    if (__decCompareCheckNans(this, other, r) != null) {
+      val none : int? = null
+      return __decDone(r, none)
+    }
+    return __decCmp(this, other)
+  }
+  // Whether the two are equal by value, as Python's == compares in `context`: a signalling NaN
+  // notes invalidOperation; a quiet NaN is equal to nothing.
+  fun equalsIn(other : Decimal, context : DecimalContext = DecimalContext.current) : bool {
+    val r = __decRun(context)
+    if (__decCheckNans(this, other, r) != null) { return __decDone(r, false) }
+    return __decCmp(this, other) == 0
+  }
+  // By value; an ArithmeticException for a NaN.
+  op <(other : Decimal) : bool => compareTo(other) < 0
+  // By value; an ArithmeticException for a NaN.
+  op <=(other : Decimal) : bool => compareTo(other) <= 0
+  // By value; an ArithmeticException for a NaN.
+  op >(other : Decimal) : bool => compareTo(other) > 0
+  // By value; an ArithmeticException for a NaN.
+  op >=(other : Decimal) : bool => compareTo(other) >= 0
+  // Equal Decimals hash alike (1.0 and 1 too), as Python's numbers do (and as an int does, where
+  // it is a whole number of an int's size).
+  fun hashCode() : int => __decHash(this)
+}
+
+internal val __decNaN = Decimal(0, "", 0, 2)
+internal val __decInf = Decimal(0, "0", 0, 1)
+internal val __decNegInf = Decimal(1, "0", 0, 1)
+internal val __decZero = Decimal(0, "0", 0, 0)
+internal val __decOne = Decimal(0, "1", 0, 0)
+internal val __decNegOne = Decimal(1, "1", 0, 0)
+internal fun __decSignedInf(sign : int) : Decimal => sign == 0 ? __decInf : __decNegInf
+internal fun __decTriple(sign : int, digits : string, exp : int) : Decimal => Decimal(sign, digits, exp, 0)
+internal fun __decBig(s : string) : BigInt => s.size <= 18 ? BigInt.of(s.toInt()) : s.toBigInt()
+// 10 to the n, those up to 10**400 kept once made.
+internal fun __dec10(n : int) : BigInt {
+  if (n > 400) { return BigInt.of(10).pow(n) }
+  val tens = __decTens
+  while (tens.size <= n) { tens.add(tens[tens.size - 1] * 10) }
+  return tens[n]
+}
+internal lazy val __decTens : open List<BigInt> = [BigInt.of(1)]
+internal val __decIntTens : List<int> = [1, 10, 100, 1000, 10000, 100000, 1000000, 10000000, 100000000, 1000000000, 10000000000, 100000000000,
+  1000000000000, 10000000000000, 100000000000000, 1000000000000000, 10000000000000000, 100000000000000000, 1000000000000000000]
+
+// ---- Reading and writing ----
+
+internal fun __decParse(s : string) : Decimal? {
+  var i = 0
+  var sign = 0
+  if (i < s.size and (s[i] == '+' or s[i] == '-')) {
+    sign = s[i] == '-' ? 1 : 0
+    i += 1
+  }
+  val rest = s[i..].lower()
+  if (rest == "inf" or rest == "infinity") { return Decimal(sign, "0", 0, 1) }
+  if (rest.startsWith("nan") or rest.startsWith("snan")) {
+    val signalling = rest.startsWith("s")
+    val diag = rest[(signalling ? 4 : 3)..]
+    if (diag.any { it < '0' or it > '9' }) { return null }
+    var d = diag
+    while (d.isNotEmpty() and d[0] == '0') { d = d[1..] }
+    return Decimal(sign, d, 0, signalling ? 3 : 2)
+  }
+  var intPart = ""
+  while (i < s.size and s[i] >= '0' and s[i] <= '9') {
+    intPart += s[i].toString()
+    i += 1
+  }
+  var frac = ""
+  var hasDot = false
+  if (i < s.size and s[i] == '.') {
+    hasDot = true
+    i += 1
+    while (i < s.size and s[i] >= '0' and s[i] <= '9') {
+      frac += s[i].toString()
+      i += 1
+    }
+  }
+  if (intPart.isEmpty() and frac.isEmpty()) { return null }
+  var exp = 0
+  if (i < s.size and (s[i] == 'e' or s[i] == 'E')) {
+    i += 1
+    var expSign = 1
+    if (i < s.size and (s[i] == '+' or s[i] == '-')) {
+      expSign = s[i] == '-' ? -1 : 1
+      i += 1
+    }
+    val start = i
+    while (i < s.size and s[i] >= '0' and s[i] <= '9') { i += 1 }
+    if (i == start) { return null }
+    val text = s[start..<i]
+    val n = text.toBigInt()
+    if (n > BigInt.of(4000000000000000000)) { exp = expSign * 4000000000000000000 } else { exp = expSign * n.toInt() }
+  }
+  if (i != s.size) { return null }
+  var digits = intPart + frac
+  var k = 0
+  while (k < digits.size - 1 and digits[k] == '0') { k += 1 }
+  digits = digits[k..]
+  if (digits.isEmpty()) { digits = "0" }
+  return Decimal(sign, digits, exp - frac.size, 0)
+}
+
+// The float exactly: its bits' mantissa times a power of two, as a number of base ten (a NaN
+// is the quiet NaN, of sign +, as Python's from_float gives it).
+internal fun __decFromFloat(x : float) : Decimal {
+  if (x.isNaN()) { return Decimal(0, "", 0, 2) }
+  val bits = x.toBits()
+  val sign = bits < 0 ? 1 : 0
+  val e = (bits >> 52) & 0x7FF
+  val m = bits & 0xFFFFFFFFFFFFF
+  if (e == 0x7FF) { return Decimal(sign, "0", 0, 1) }
+  if (e == 0 and m == 0) { return Decimal(sign, "0", 0, 0) }
+  var n = BigInt.of(e == 0 ? m : m + 0x10000000000000)
+  var k = e == 0 ? -1074 : e - 1075
+  while (k < 0 and !n.testBit(0)) {
+    n = n >> 1
+    k += 1
+  }
+  if (k >= 0) { return Decimal(sign, (n << k).toString(), 0, 0) }
+  return Decimal(sign, (n * BigInt.of(5).pow(-k)).toString(), k, 0)
+}
+
+internal fun __decToString(d : Decimal, eng : bool, capitals : bool) : string {
+  val sign = d.sign == 1 ? "-" : ""
+  if (d.kind == 1) { return sign + "Infinity" }
+  if (d.kind == 2) { return sign + "NaN" + d.digits }
+  if (d.kind == 3) { return sign + "sNaN" + d.digits }
+  val leftdigits = d.exponent + d.digits.size
+  var dotplace : int = 0
+  if (d.exponent <= 0 and leftdigits > -6) {
+    dotplace = leftdigits
+  } else if (!eng) {
+    dotplace = 1
+  } else if (d.digits == "0") {
+    dotplace = (leftdigits + 1).mod(3) - 1
+  } else {
+    dotplace = (leftdigits - 1).mod(3) + 1
+  }
+  var intpart : string = ""
+  var fracpart : string = ""
+  if (dotplace <= 0) {
+    intpart = "0"
+    fracpart = "." + "0".repeat(-dotplace) + d.digits
+  } else if (dotplace >= d.digits.size) {
+    intpart = d.digits + "0".repeat(dotplace - d.digits.size)
+    fracpart = ""
+  } else {
+    intpart = d.digits[..<dotplace]
+    fracpart = "." + d.digits[dotplace..]
+  }
+  var exp = ""
+  if (leftdigits != dotplace) {
+    val e = leftdigits - dotplace
+    exp = (capitals ? "E" : "e") + (e >= 0 ? "+" : "") + e.toString()
+  }
+  return sign + intpart + fracpart + exp
+}
+
+// ---- Rounding (_fix, _rescale, the rounding functions) ----
+
+internal fun __decAllZeros(s : string, from : int) : bool {
+  for i in from ..< s.size { if (s[i] != '0') { return false } }
+  return true
+}
+internal fun __decExactHalf(s : string, from : int) : bool {
+  if (from >= s.size or s[from] != '5') { return false }
+  return __decAllZeros(s, from + 1)
+}
+
+// 1 where cutting `d`'s digits to `prec` must round up, 0 where what is cut is all zeros, -1
+// where it rounds down.
+internal fun __decRoundingChange(d : Decimal, prec : int, rounding : DecimalRounding) : int {
+  val s = d.digits
+  fun down() : int => __decAllZeros(s, prec) ? 0 : -1
+  fun halfUp() : int => prec < s.size and "56789".contains(s[prec]) ? 1 : (__decAllZeros(s, prec) ? 0 : -1)
+  return when (rounding) {
+    DecimalRounding.down -> down()
+    DecimalRounding.up -> -down()
+    DecimalRounding.halfUp -> halfUp()
+    DecimalRounding.halfDown -> __decExactHalf(s, prec) ? -1 : halfUp()
+    DecimalRounding.halfEven -> __decExactHalf(s, prec) and (prec == 0 or "02468".contains(s[prec - 1])) ? -1 : halfUp()
+    DecimalRounding.ceiling -> d.sign == 1 ? down() : -down()
+    DecimalRounding.floor -> d.sign == 0 ? down() : -down()
+    else -> prec > 0 and !"05".contains(s[prec - 1]) ? down() : -down()
+  }
+}
+
+// The digits `s` plus one, carried by hand.
+internal fun __decAddOne(s : string) : string {
+  if (s.size <= 17) { return (s.toInt() + 1).toString() }
+  var i = s.size - 1
+  while (i >= 0 and s[i] == '9') { i -= 1 }
+  if (i < 0) { return "1" + "0".repeat(s.size) }
+  return s[..<i] + (s[i].code + 1).char.toString() + "0".repeat(s.size - 1 - i)
+}
+
+internal fun __decFixNan(d : Decimal, run : __DecRun) : Decimal {
+  val payload = d.digits
+  val most = run.prec - (run.clamp ? 1 : 0)
+  if (payload.size > most) {
+    var p = payload[(payload.size - most)..]
+    while (p.isNotEmpty() and p[0] == '0') { p = p[1..] }
+    return Decimal(d.sign, p, d.exponent, d.kind)
+  }
+  return d
+}
+
+internal fun __decFix(selfIn : Decimal, run : __DecRun) : Decimal {
+  var self = selfIn
+  if (self.kind != 0) { return self.kind >= 2 ? __decFixNan(self, run) : self }
+  val eTiny = run.eTiny
+  val eTop = run.eTop
+  if (self.isZero) {
+    val expMax = run.clamp ? eTop : run.eMax
+    val newExp = Math.min(Math.max(self.exponent, eTiny), expMax)
+    if (newExp != self.exponent) {
+      run.raise(DecimalCondition.clamped)
+      return __decTriple(self.sign, "0", newExp)
+    }
+    return self
+  }
+  var expMin = self.digits.size + self.exponent - run.prec
+  if (expMin > eTop) {
+    val ans = run.raise(DecimalCondition.overflow, self.sign)!!
+    run.raise(DecimalCondition.inexact)
+    run.raise(DecimalCondition.rounded)
+    return ans
+  }
+  val subnormal = expMin < eTiny
+  if (subnormal) { expMin = eTiny }
+  if (self.exponent < expMin) {
+    var digits = self.digits.size + self.exponent - expMin
+    if (digits < 0) {
+      self = __decTriple(self.sign, "1", expMin - 1)
+      digits = 0
+    }
+    val changed = __decRoundingChange(self, digits, run.rounding)
+    var coeff = digits > 0 ? self.digits[..<digits] : "0"
+    if (coeff.isEmpty()) { coeff = "0" }
+    if (changed > 0) {
+      coeff = __decAddOne(coeff)
+      if (coeff.size > run.prec) {
+        coeff = coeff[..<(coeff.size - 1)]
+        expMin += 1
+      }
+    }
+    var ans : Decimal = __decZero
+    if (expMin > eTop) {
+      ans = run.raise(DecimalCondition.overflow, self.sign)!!
+    } else {
+      ans = __decTriple(self.sign, coeff, expMin)
+    }
+    if (changed != 0 and subnormal) { run.raise(DecimalCondition.underflow) }
+    if (subnormal) { run.raise(DecimalCondition.subnormal) }
+    if (changed != 0) { run.raise(DecimalCondition.inexact) }
+    run.raise(DecimalCondition.rounded)
+    if (ans.isZero) { run.raise(DecimalCondition.clamped) }
+    return ans
+  }
+  if (subnormal) { run.raise(DecimalCondition.subnormal) }
+  if (run.clamp and self.exponent > eTop) {
+    run.raise(DecimalCondition.clamped)
+    return __decTriple(self.sign, self.digits + "0".repeat(self.exponent - eTop), eTop)
+  }
+  return self
+}
+
+internal fun __decRescale(selfIn : Decimal, exp : int, rounding : DecimalRounding) : Decimal {
+  var self = selfIn
+  if (self.kind != 0) { return self }
+  if (self.isZero) { return __decTriple(self.sign, "0", exp) }
+  if (self.exponent >= exp) { return __decTriple(self.sign, self.digits + "0".repeat(self.exponent - exp), exp) }
+  var digits = self.digits.size + self.exponent - exp
+  if (digits < 0) {
+    self = __decTriple(self.sign, "1", exp - 1)
+    digits = 0
+  }
+  val changed = __decRoundingChange(self, digits, rounding)
+  var coeff = digits > 0 ? self.digits[..<digits] : "0"
+  if (changed == 1) { coeff = __decAddOne(coeff) }
+  return __decTriple(self.sign, coeff, exp)
+}
+
+internal fun __decRound(self : Decimal, places : int, rounding : DecimalRounding) : Decimal {
+  if (places <= 0) { throw IllegalArgumentException("argument should be at least 1 in _round") }
+  if (self.kind != 0 or self.isZero) { return self }
+  var ans = __decRescale(self, self.adjusted + 1 - places, rounding)
+  if (ans.adjusted != self.adjusted) { ans = __decRescale(ans, ans.adjusted + 1 - places, rounding) }
+  return ans
+}
+
+// ---- Comparing ----
+
+internal fun __decCheckNans(self : Decimal, other : Decimal?, run : __DecRun) : Decimal? {
+  val a = self.kind >= 2 ? self.kind - 1 : 0
+  val b = other != null and other!!.kind >= 2 ? other!!.kind - 1 : 0
+  if (a != 0 or b != 0) {
+    if (a == 2) { return run.raise(DecimalCondition.invalidOperation, 0, self) }
+    if (b == 2) { return run.raise(DecimalCondition.invalidOperation, 0, other) }
+    if (a != 0) { return __decFixNan(self, run) }
+    return __decFixNan(other!!, run)
+  }
+  return null
+}
+
+internal fun __decCompareCheckNans(self : Decimal, other : Decimal, run : __DecRun) : Decimal? {
+  if (self.kind != 0 or other.kind != 0) {
+    if (self.kind == 3) { return run.raise(DecimalCondition.invalidOperation, 0, self) }
+    if (other.kind == 3) { return run.raise(DecimalCondition.invalidOperation, 0, other) }
+    if (self.kind == 2) { return run.raise(DecimalCondition.invalidOperation, 0, self) }
+    if (other.kind == 2) { return run.raise(DecimalCondition.invalidOperation, 0, other) }
+  }
+  return null
+}
+
+internal fun __decInfinity(d : Decimal) : int => d.kind == 1 ? (d.sign == 1 ? -1 : 1) : 0
+
+internal fun __decCmp(self : Decimal, other : Decimal) : int {
+  if (self.kind != 0 or other.kind != 0) {
+    val a = __decInfinity(self)
+    val b = __decInfinity(other)
+    return a == b ? 0 : (a < b ? -1 : 1)
+  }
+  val pm = self.sign == 0 ? 1 : -1
+  if (self.isZero) {
+    if (other.isZero) { return 0 }
+    return other.sign == 0 ? -1 : 1
+  }
+  if (other.isZero) { return pm }
+  if (other.sign < self.sign) { return -1 }
+  if (self.sign < other.sign) { return 1 }
+  val sa = self.adjusted
+  val oa = other.adjusted
+  if (sa == oa) {
+    val sp = self.digits + "0".repeat(Math.max(0, self.exponent - other.exponent))
+    val op = other.digits + "0".repeat(Math.max(0, other.exponent - self.exponent))
+    if (sp == op) { return 0 }
+    return sp.compareTo(op) < 0 ? -pm : pm
+  }
+  return sa > oa ? pm : -pm
+}
+
+internal fun __decCompare(self : Decimal, other : Decimal, run : __DecRun) : Decimal {
+  if (self.kind != 0 or other.kind != 0) {
+    val ans = __decCheckNans(self, other, run)
+    if (ans != null) { return ans!! }
+  }
+  return Decimal.of(__decCmp(self, other))
+}
+
+internal fun __decCompareTotal(self : Decimal, other : Decimal) : Decimal {
+  if (self.sign == 1 and other.sign == 0) { return __decNegOne }
+  if (self.sign == 0 and other.sign == 1) { return __decOne }
+  val sign = self.sign
+  val sn = self.kind >= 2 ? self.kind - 1 : 0
+  val on = other.kind >= 2 ? other.kind - 1 : 0
+  if (sn != 0 or on != 0) {
+    if (sn == on) {
+      val c = self.digits.size != other.digits.size ? (self.digits.size < other.digits.size ? -1 : 1) : self.digits.compareTo(other.digits)
+      if (c < 0) { return sign == 1 ? __decOne : __decNegOne }
+      if (c > 0) { return sign == 1 ? __decNegOne : __decOne }
+      return __decZero
+    }
+    if (sign == 1) {
+      if (sn == 1) { return __decNegOne }
+      if (on == 1) { return __decOne }
+      if (sn == 2) { return __decNegOne }
+      if (on == 2) { return __decOne }
+    } else {
+      if (sn == 1) { return __decOne }
+      if (on == 1) { return __decNegOne }
+      if (sn == 2) { return __decOne }
+      if (on == 2) { return __decNegOne }
+    }
+  }
+  val c = __decCmp(self, other)
+  if (c < 0) { return __decNegOne }
+  if (c > 0) { return __decOne }
+  if (self.exponent < other.exponent) { return sign == 1 ? __decOne : __decNegOne }
+  if (self.exponent > other.exponent) { return sign == 1 ? __decNegOne : __decOne }
+  return __decZero
+}
+
+internal fun __decMaxMin(self : Decimal, other : Decimal, run : __DecRun, isMax : bool, mag : bool) : Decimal {
+  if (self.kind != 0 or other.kind != 0) {
+    val sn = self.kind >= 2 ? self.kind - 1 : 0
+    val on = other.kind >= 2 ? other.kind - 1 : 0
+    if (sn != 0 or on != 0) {
+      if (on == 1 and sn == 0) { return __decFix(self, run) }
+      if (sn == 1 and on == 0) { return __decFix(other, run) }
+      return __decCheckNans(self, other, run)!!
+    }
+  }
+  var c = mag ? __decCmp(self.copyAbs(), other.copyAbs()) : __decCmp(self, other)
+  if (c == 0) { c = __decCmp(__decCompareTotal(self, other), __decZero) }
+  val ans = isMax ? (c == -1 ? other : self) : (c == -1 ? self : other)
+  return __decFix(ans, run)
+}
+
+// ---- Arithmetic ----
+
+internal class __DecWork(var sign : int, var int : BigInt, var exp : int, var len : int)
+internal fun __decWork(d : Decimal) : __DecWork => __DecWork(d.sign, __decBig(d.digits), d.exponent, d.digits.size)
+
+internal fun __decNormalizeOps(op1 : __DecWork, op2 : __DecWork, prec : int) {
+  val tmp = op1.exp < op2.exp ? op2 : op1
+  val other = op1.exp < op2.exp ? op1 : op2
+  val tmpLen = tmp.len
+  val otherLen = other.len
+  val exp = tmp.exp + Math.min(-1, tmpLen - prec - 2)
+  if (otherLen + other.exp - 1 < exp) {
+    other.int = BigInt.of(1)
+    other.exp = exp
+  }
+  tmp.int = tmp.int * __dec10(tmp.exp - other.exp)
+  tmp.exp = other.exp
+}
+
+internal fun __decAdd(self : Decimal, other : Decimal, run : __DecRun) : Decimal {
+  if (self.kind != 0 or other.kind != 0) {
+    val ans = __decCheckNans(self, other, run)
+    if (ans != null) { return ans!! }
+    if (self.kind == 1) {
+      if (self.sign != other.sign and other.kind == 1) { return run.raised(DecimalCondition.invalidOperation) }
+      return self
+    }
+    if (other.kind == 1) { return other }
+  }
+  var exp = Math.min(self.exponent, other.exponent)
+  val negativeZero = run.rounding == DecimalRounding.floor and self.sign != other.sign ? 1 : 0
+  if (self.isZero and other.isZero) {
+    var sign = Math.min(self.sign, other.sign)
+    if (negativeZero == 1) { sign = 1 }
+    return __decFix(__decTriple(sign, "0", exp), run)
+  }
+  if (self.isZero) {
+    exp = Math.max(exp, other.exponent - run.prec - 1)
+    return __decFix(__decRescale(other, exp, run.rounding), run)
+  }
+  if (other.isZero) {
+    exp = Math.max(exp, self.exponent - run.prec - 1)
+    return __decFix(__decRescale(self, exp, run.rounding), run)
+  }
+  // Small enough for ints, and the smaller not cut to 1 by _normalize: added as ints.
+  val tmpD = self.exponent < other.exponent ? other : self
+  val othD = self.exponent < other.exponent ? self : other
+  val cut = othD.digits.size + othD.exponent - 1 < tmpD.exponent + Math.min(-1, tmpD.digits.size - run.prec - 2)
+  val gap = tmpD.exponent - othD.exponent
+  if (!cut and tmpD.digits.size + gap <= 18 and othD.digits.size <= 18) {
+    val t = tmpD.digits.toInt() * __decIntTens[gap]
+    val o = othD.digits.toInt()
+    val total = (tmpD.sign == 1 ? -t : t) + (othD.sign == 1 ? -o : o)
+    if (total == 0 and self.sign != other.sign) { return __decFix(__decTriple(negativeZero, "0", exp), run) }
+    return __decFix(__decTriple(total < 0 ? 1 : 0, Math.abs(total).toString(), othD.exponent), run)
+  }
+  var op1 = __decWork(self)
+  var op2 = __decWork(other)
+  __decNormalizeOps(op1, op2, run.prec)
+  var resultSign = 0
+  if (op1.sign != op2.sign) {
+    if (op1.int == op2.int) { return __decFix(__decTriple(negativeZero, "0", exp), run) }
+    if (op1.int < op2.int) {
+      val t = op1
+      op1 = op2
+      op2 = t
+    }
+    if (op1.sign == 1) {
+      resultSign = 1
+      val t = op1.sign
+      op1.sign = op2.sign
+      op2.sign = t
+    } else {
+      resultSign = 0
+    }
+  } else if (op1.sign == 1) {
+    resultSign = 1
+    op1.sign = 0
+    op2.sign = 0
+  }
+  val value = op2.sign == 0 ? op1.int + op2.int : op1.int - op2.int
+  return __decFix(__decTriple(resultSign, value.toString(), op1.exp), run)
+}
+
+internal fun __decSub(self : Decimal, other : Decimal, run : __DecRun) : Decimal {
+  if (self.kind != 0 or other.kind != 0) {
+    val ans = __decCheckNans(self, other, run)
+    if (ans != null) { return ans!! }
+  }
+  return __decAdd(self, other.copyNegate(), run)
+}
+
+internal fun __decMul(self : Decimal, other : Decimal, run : __DecRun) : Decimal {
+  val resultSign = self.sign ^ other.sign
+  if (self.kind != 0 or other.kind != 0) {
+    val ans = __decCheckNans(self, other, run)
+    if (ans != null) { return ans!! }
+    if (self.kind == 1) {
+      if (other.isZero) { return run.raised(DecimalCondition.invalidOperation) }
+      return __decSignedInf(resultSign)
+    }
+    if (other.kind == 1) {
+      if (self.isZero) { return run.raised(DecimalCondition.invalidOperation) }
+      return __decSignedInf(resultSign)
+    }
+  }
+  val resultExp = self.exponent + other.exponent
+  if (self.isZero or other.isZero) { return __decFix(__decTriple(resultSign, "0", resultExp), run) }
+  if (self.digits == "1") { return __decFix(__decTriple(resultSign, other.digits, resultExp), run) }
+  if (other.digits == "1") { return __decFix(__decTriple(resultSign, self.digits, resultExp), run) }
+  if (self.digits.size + other.digits.size <= 18) { return __decFix(__decTriple(resultSign, (self.digits.toInt() * other.digits.toInt()).toString(), resultExp), run) }
+  return __decFix(__decTriple(resultSign, (__decBig(self.digits) * __decBig(other.digits)).toString(), resultExp), run)
+}
+
+internal fun __decDiv(self : Decimal, other : Decimal, run : __DecRun) : Decimal {
+  val sign = self.sign ^ other.sign
+  if (self.kind != 0 or other.kind != 0) {
+    val ans = __decCheckNans(self, other, run)
+    if (ans != null) { return ans!! }
+    if (self.kind == 1 and other.kind == 1) { return run.raised(DecimalCondition.invalidOperation) }
+    if (self.kind == 1) { return __decSignedInf(sign) }
+    if (other.kind == 1) {
+      run.raise(DecimalCondition.clamped)
+      return __decTriple(sign, "0", run.eTiny)
+    }
+  }
+  if (other.isZero) {
+    if (self.isZero) { return run.raised(DecimalCondition.divisionUndefined) }
+    return run.raise(DecimalCondition.divisionByZero, sign)!!
+  }
+  var exp : int = 0
+  var coeff : BigInt = BigInt.of(0)
+  if (self.isZero) {
+    exp = self.exponent - other.exponent
+    coeff = BigInt.of(0)
+  } else {
+    val shift = other.digits.size - self.digits.size + run.prec + 1
+    exp = self.exponent - other.exponent - shift
+    val a = __decBig(self.digits)
+    val b = __decBig(other.digits)
+    val qr = shift >= 0 ? (a * __dec10(shift)).divRem(b) : a.divRem(b * __dec10(-shift))
+    coeff = qr.first
+    if (!qr.second.isZero) {
+      if ((coeff % 5).isZero) { coeff = coeff + 1 }
+    } else {
+      // Exact: the trailing zeros taken off, down to the ideal exponent.
+      val ideal = self.exponent - other.exponent
+      var text = coeff.toString()
+      var zeros = 0
+      while (zeros < text.size - 1 and exp + zeros < ideal and text[text.size - 1 - zeros] == '0') { zeros += 1 }
+      if (zeros > 0) { text = text[..<(text.size - zeros)] }
+      return __decFix(__decTriple(sign, text, exp + zeros), run)
+    }
+  }
+  return __decFix(__decTriple(sign, coeff.toString(), exp), run)
+}
+
+// _divide: the integer quotient and the remainder, or the condition divisionImpossible.
+internal fun __decDivide(self : Decimal, other : Decimal, run : __DecRun) : Pair<Decimal, Decimal> {
+  val sign = self.sign ^ other.sign
+  val ideal = other.kind == 1 ? self.exponent : Math.min(self.exponent, other.exponent)
+  val expdiff = self.adjusted - other.adjusted
+  if (self.isZero or other.kind == 1 or expdiff <= -2) { return Pair(__decTriple(sign, "0", 0), __decRescale(self, ideal, run.rounding)) }
+  if (expdiff <= run.prec) {
+    var a = __decBig(self.digits)
+    var b = __decBig(other.digits)
+    if (self.exponent >= other.exponent) { a = a * __dec10(self.exponent - other.exponent) } else { b = b * __dec10(other.exponent - self.exponent) }
+    val qr = a.divRem(b)
+    if (qr.first < __dec10(run.prec)) { return Pair(__decTriple(sign, qr.first.toString(), 0), __decTriple(self.sign, qr.second.toString(), ideal)) }
+  }
+  val ans = run.raised(DecimalCondition.divisionImpossible)
+  return Pair(ans, ans)
+}
+
+internal fun __decDivmod(self : Decimal, other : Decimal, run : __DecRun) : Pair<Decimal, Decimal> {
+  val nan = __decCheckNans(self, other, run)
+  if (nan != null) { return Pair(nan!!, nan!!) }
+  val sign = self.sign ^ other.sign
+  if (self.kind == 1) {
+    if (other.kind == 1) {
+      val ans = run.raised(DecimalCondition.invalidOperation)
+      return Pair(ans, ans)
+    }
+    return Pair(__decSignedInf(sign), run.raised(DecimalCondition.invalidOperation))
+  }
+  if (other.isZero) {
+    if (self.isZero) {
+      val ans = run.raised(DecimalCondition.divisionUndefined)
+      return Pair(ans, ans)
+    }
+    return Pair(run.raise(DecimalCondition.divisionByZero, sign)!!, run.raised(DecimalCondition.invalidOperation))
+  }
+  val qr = __decDivide(self, other, run)
+  return Pair(qr.first, __decFix(qr.second, run))
+}
+
+internal fun __decMod(self : Decimal, other : Decimal, run : __DecRun) : Decimal {
+  val nan = __decCheckNans(self, other, run)
+  if (nan != null) { return nan!! }
+  if (self.kind == 1) { return run.raised(DecimalCondition.invalidOperation) }
+  if (other.isZero) { return self.isZero ? run.raised(DecimalCondition.divisionUndefined) : run.raised(DecimalCondition.invalidOperation) }
+  return __decFix(__decDivide(self, other, run).second, run)
+}
+
+internal fun __decFloorDiv(self : Decimal, other : Decimal, run : __DecRun) : Decimal {
+  val nan = __decCheckNans(self, other, run)
+  if (nan != null) { return nan!! }
+  if (self.kind == 1) {
+    if (other.kind == 1) { return run.raised(DecimalCondition.invalidOperation) }
+    return __decSignedInf(self.sign ^ other.sign)
+  }
+  if (other.isZero) {
+    if (!self.isZero) { return run.raise(DecimalCondition.divisionByZero, self.sign ^ other.sign)!! }
+    return run.raised(DecimalCondition.divisionUndefined)
+  }
+  return __decDivide(self, other, run).first
+}
+
+internal fun __decRemainderNear(self : Decimal, other : Decimal, run : __DecRun) : Decimal {
+  val nan = __decCheckNans(self, other, run)
+  if (nan != null) { return nan!! }
+  if (self.kind == 1) { return run.raised(DecimalCondition.invalidOperation) }
+  if (other.isZero) { return self.isZero ? run.raised(DecimalCondition.divisionUndefined) : run.raised(DecimalCondition.invalidOperation) }
+  if (other.kind == 1) { return __decFix(self, run) }
+  val ideal = Math.min(self.exponent, other.exponent)
+  if (self.isZero) { return __decFix(__decTriple(self.sign, "0", ideal), run) }
+  val expdiff = self.adjusted - other.adjusted
+  if (expdiff >= run.prec + 1) { return run.raised(DecimalCondition.divisionImpossible) }
+  if (expdiff <= -2) { return __decFix(__decRescale(self, ideal, run.rounding), run) }
+  var a = __decBig(self.digits)
+  var b = __decBig(other.digits)
+  if (self.exponent >= other.exponent) { a = a * __dec10(self.exponent - other.exponent) } else { b = b * __dec10(other.exponent - self.exponent) }
+  val qr = a.divRem(b)
+  var q = qr.first
+  var r = qr.second
+  if (r * 2 + (q.testBit(0) ? 1 : 0) > b) {
+    r = r - b
+    q = q + 1
+  }
+  if (q >= __dec10(run.prec)) { return run.raised(DecimalCondition.divisionImpossible) }
+  var sign = self.sign
+  if (r.signum < 0) {
+    sign = 1 - sign
+    r = -r
+  }
+  return __decFix(__decTriple(sign, r.toString(), ideal), run)
+}
+
+internal fun __decNeg(self : Decimal, run : __DecRun) : Decimal {
+  if (self.kind != 0) {
+    val ans = __decCheckNans(self, null, run)
+    if (ans != null) { return ans!! }
+  }
+  val ans = self.isZero and run.rounding != DecimalRounding.floor ? self.copyAbs() : self.copyNegate()
+  return __decFix(ans, run)
+}
+
+internal fun __decPos(self : Decimal, run : __DecRun) : Decimal {
+  if (self.kind != 0) {
+    val ans = __decCheckNans(self, null, run)
+    if (ans != null) { return ans!! }
+  }
+  val ans = self.isZero and run.rounding != DecimalRounding.floor ? self.copyAbs() : self
+  return __decFix(ans, run)
+}
+
+internal fun __decAbs(self : Decimal, run : __DecRun) : Decimal {
+  if (self.kind != 0) {
+    val ans = __decCheckNans(self, null, run)
+    if (ans != null) { return ans!! }
+  }
+  return self.sign == 1 ? __decNeg(self, run) : __decPos(self, run)
+}
+
+internal fun __decFma(self : Decimal, other : Decimal, third : Decimal, run : __DecRun) : Decimal {
+  var product : Decimal = __decZero
+  if (self.kind != 0 or other.kind != 0) {
+    if (self.kind == 3) { return run.raise(DecimalCondition.invalidOperation, 0, self)!! }
+    if (other.kind == 3) { return run.raise(DecimalCondition.invalidOperation, 0, other)!! }
+    if (self.kind == 2) {
+      product = self
+    } else if (other.kind == 2) {
+      product = other
+    } else if (self.kind == 1) {
+      if (other.isZero) { return run.raised(DecimalCondition.invalidOperation) }
+      product = __decSignedInf(self.sign ^ other.sign)
+    } else {
+      if (self.isZero) { return run.raised(DecimalCondition.invalidOperation) }
+      product = __decSignedInf(self.sign ^ other.sign)
+    }
+  } else {
+    product = __decTriple(self.sign ^ other.sign, (__decBig(self.digits) * __decBig(other.digits)).toString(), self.exponent + other.exponent)
+  }
+  return __decAdd(product, third, run)
+}
+
+internal fun __decIsInteger(d : Decimal) : bool {
+  if (d.kind != 0) { return false }
+  if (d.exponent >= 0) { return true }
+  return d.digits.size + d.exponent <= 0 ? d.digits == "0" : __decAllZeros(d.digits, d.digits.size + d.exponent)
+}
+
+internal fun __decIsEven(d : Decimal) : bool {
+  if (d.isZero or d.exponent > 0) { return true }
+  val i = d.digits.size - 1 + d.exponent
+  return i < 0 ? true : "02468".contains(d.digits[i])
+}
+
+internal fun __decToIntegralValue(self : Decimal, rounding : DecimalRounding, run : __DecRun) : Decimal {
+  if (self.kind != 0) {
+    val ans = __decCheckNans(self, null, run)
+    if (ans != null) { return ans!! }
+    return self
+  }
+  if (self.exponent >= 0) { return self }
+  return __decRescale(self, 0, rounding)
+}
+
+internal fun __decToIntegralExact(self : Decimal, rounding : DecimalRounding, run : __DecRun) : Decimal {
+  if (self.kind != 0) {
+    val ans = __decCheckNans(self, null, run)
+    if (ans != null) { return ans!! }
+    return self
+  }
+  if (self.exponent >= 0) { return self }
+  if (self.isZero) { return __decTriple(self.sign, "0", 0) }
+  val ans = __decRescale(self, 0, rounding)
+  if (__decCmp(ans, self) != 0) { run.raise(DecimalCondition.inexact) }
+  run.raise(DecimalCondition.rounded)
+  return ans
+}
+
+internal fun __decQuantize(self : Decimal, exp : Decimal, rounding : DecimalRounding, run : __DecRun) : Decimal {
+  if (self.kind != 0 or exp.kind != 0) {
+    val ans = __decCheckNans(self, exp, run)
+    if (ans != null) { return ans!! }
+    if (exp.kind == 1 or self.kind == 1) {
+      if (exp.kind == 1 and self.kind == 1) { return self }
+      return run.raised(DecimalCondition.invalidOperation)
+    }
+  }
+  if (!(run.eTiny <= exp.exponent and exp.exponent <= run.eMax)) { return run.raised(DecimalCondition.invalidOperation) }
+  if (self.isZero) { return __decFix(__decTriple(self.sign, "0", exp.exponent), run) }
+  if (self.adjusted > run.eMax) { return run.raised(DecimalCondition.invalidOperation) }
+  if (self.adjusted - exp.exponent + 1 > run.prec) { return run.raised(DecimalCondition.invalidOperation) }
+  var ans = __decRescale(self, exp.exponent, rounding)
+  if (ans.adjusted > run.eMax) { return run.raised(DecimalCondition.invalidOperation) }
+  if (ans.digits.size > run.prec) { return run.raised(DecimalCondition.invalidOperation) }
+  if (!ans.isZero and ans.adjusted < run.eMin) { run.raise(DecimalCondition.subnormal) }
+  if (ans.exponent > self.exponent) {
+    if (__decCmp(ans, self) != 0) { run.raise(DecimalCondition.inexact) }
+    run.raise(DecimalCondition.rounded)
+  }
+  return __decFix(ans, run)
+}
+
+internal fun __decNormalize(self : Decimal, run : __DecRun) : Decimal {
+  if (self.kind != 0) {
+    val ans = __decCheckNans(self, null, run)
+    if (ans != null) { return ans!! }
+  }
+  val dup = __decFix(self, run)
+  if (dup.kind == 1) { return dup }
+  if (dup.isZero) { return __decTriple(dup.sign, "0", 0) }
+  val expMax = run.clamp ? run.eTop : run.eMax
+  var end = dup.digits.size
+  var exp = dup.exponent
+  while (dup.digits[end - 1] == '0' and exp < expMax) {
+    exp += 1
+    end -= 1
+  }
+  return __decTriple(dup.sign, dup.digits[..<end], exp)
+}
+
+internal fun __decSqrt(self : Decimal, run : __DecRun) : Decimal {
+  if (self.kind != 0) {
+    val ans = __decCheckNans(self, null, run)
+    if (ans != null) { return ans!! }
+    if (self.kind == 1 and self.sign == 0) { return self }
+  }
+  if (self.isZero) { return __decFix(__decTriple(self.sign, "0", (self.exponent).floorDiv(2)), run) }
+  if (self.sign == 1) { return run.raised(DecimalCondition.invalidOperation) }
+  val prec = run.prec + 1
+  var e = self.exponent >> 1
+  var c : BigInt = BigInt.of(0)
+  var l : int = 0
+  if ((self.exponent & 1) != 0) {
+    c = __decBig(self.digits) * 10
+    l = (self.digits.size >> 1) + 1
+  } else {
+    c = __decBig(self.digits)
+    l = (self.digits.size + 1) >> 1
+  }
+  val shift = prec - l
+  var exact : bool = false
+  if (shift >= 0) {
+    c = c * BigInt.of(100).pow(shift)
+    exact = true
+  } else {
+    val qr = c.divRem(BigInt.of(100).pow(-shift))
+    c = qr.first
+    exact = qr.second.isZero
+  }
+  e -= shift
+  var n = __dec10(prec)
+  while (true) {
+    val q = c / n
+    if (n <= q) { break }
+    n = (n + q) >> 1
+  }
+  exact = exact and n * n == c
+  if (exact) {
+    if (shift >= 0) { n = n / __dec10(shift) } else { n = n * __dec10(-shift) }
+    e += shift
+  } else if ((n % 5).isZero) {
+    n = n + 1
+  }
+  return __decFix(__decTriple(0, n.toString(), e), run.withRounding(DecimalRounding.halfEven))
+}
+
+internal fun __decLogb(self : Decimal, run : __DecRun) : Decimal {
+  val ans = __decCheckNans(self, null, run)
+  if (ans != null) { return ans!! }
+  if (self.kind == 1) { return __decInf }
+  if (self.isZero) { return run.raise(DecimalCondition.divisionByZero, 1)!! }
+  return __decFix(Decimal.of(self.adjusted), run)
+}
+
+internal fun __decIsLogical(d : Decimal) : bool => d.kind == 0 and d.sign == 0 and d.exponent == 0 and d.digits.all { it == '0' or it == '1' }
+
+internal fun __decLogical(self : Decimal, other : Decimal, run : __DecRun, op : int) : Decimal {
+  if (!__decIsLogical(self) or !__decIsLogical(other)) { return run.raised(DecimalCondition.invalidOperation) }
+  fun fill(s : string) : string => s.size < run.prec ? "0".repeat(run.prec - s.size) + s : s[(s.size - run.prec)..]
+  val a = fill(self.digits)
+  val b = fill(other.digits)
+  val sb = StringBuilder()
+  for i in 0 ..< a.size {
+    val x = a[i] == '1'
+    val y = b[i] == '1'
+    val bit = op == 0 ? (x and y) : op == 1 ? (x or y) : (x != y)
+    sb.append(bit ? '1' : '0')
+  }
+  var r = sb.toString()
+  while (r.size > 1 and r[0] == '0') { r = r[1..] }
+  return __decTriple(0, r.isEmpty() ? "0" : r, 0)
+}
+
+internal fun __decScaleb(self : Decimal, other : Decimal, run : __DecRun) : Decimal {
+  val nan = __decCheckNans(self, other, run)
+  if (nan != null) { return nan!! }
+  if (other.exponent != 0 or other.kind != 0) { return run.raised(DecimalCondition.invalidOperation) }
+  val limit = BigInt.of(2) * (BigInt.of(run.eMax) + run.prec)
+  val n = other.toBigInt()
+  if (n < -limit or n > limit) { return run.raised(DecimalCondition.invalidOperation) }
+  if (self.kind == 1) { return self }
+  return __decFix(__decTriple(self.sign, self.digits, self.exponent + n.toInt()), run)
+}
+
+internal fun __decRotateShift(self : Decimal, other : Decimal, run : __DecRun, rotate : bool) : Decimal {
+  val nan = __decCheckNans(self, other, run)
+  if (nan != null) { return nan!! }
+  if (other.exponent != 0 or other.kind != 0) { return run.raised(DecimalCondition.invalidOperation) }
+  val n = other.toBigInt()
+  if (n < -run.prec or n > run.prec) { return run.raised(DecimalCondition.invalidOperation) }
+  if (self.kind == 1) { return self }
+  val by = n.toInt()
+  var dig = self.digits
+  val topad = run.prec - dig.size
+  if (topad > 0) { dig = "0".repeat(topad) + dig } else if (topad < 0) { dig = dig[(-topad)..] }
+  var made : string = ""
+  if (rotate) {
+    val k = (by).mod(dig.size)
+    made = dig[k..] + dig[..<k]
+  } else if (by < 0) {
+    made = dig.size + by > 0 ? dig[..<(dig.size + by)] : ""
+  } else {
+    val s = dig + "0".repeat(by)
+    made = s[(s.size - run.prec)..]
+  }
+  while (made.size > 1 and made[0] == '0') { made = made[1..] }
+  return __decTriple(self.sign, made.isEmpty() ? "0" : made, self.exponent)
+}
+
+internal fun __decNextMinus(self : Decimal, run : __DecRun) : Decimal {
+  val ans = __decCheckNans(self, null, run)
+  if (ans != null) { return ans!! }
+  if (__decInfinity(self) == -1) { return __decNegInf }
+  if (__decInfinity(self) == 1) { return __decTriple(0, "9".repeat(run.prec), run.eTop) }
+  val c = run.copy()
+  c.rounding = DecimalRounding.floor
+  c.ignored = true
+  val fixed = __decFix(self, c)
+  if (__decCmp(fixed, self) != 0) { return fixed }
+  return __decSub(self, __decTriple(0, "1", c.eTiny - 1), c)
+}
+
+internal fun __decNextPlus(self : Decimal, run : __DecRun) : Decimal {
+  val ans = __decCheckNans(self, null, run)
+  if (ans != null) { return ans!! }
+  if (__decInfinity(self) == 1) { return __decInf }
+  if (__decInfinity(self) == -1) { return __decTriple(1, "9".repeat(run.prec), run.eTop) }
+  val c = run.copy()
+  c.rounding = DecimalRounding.ceiling
+  c.ignored = true
+  val fixed = __decFix(self, c)
+  if (__decCmp(fixed, self) != 0) { return fixed }
+  return __decAdd(self, __decTriple(0, "1", c.eTiny - 1), c)
+}
+
+internal fun __decNextToward(self : Decimal, other : Decimal, run : __DecRun) : Decimal {
+  val nan = __decCheckNans(self, other, run)
+  if (nan != null) { return nan!! }
+  val comparison = __decCmp(self, other)
+  if (comparison == 0) { return self.copySign(other) }
+  val ans = comparison == -1 ? __decNextPlus(self, run) : __decNextMinus(self, run)
+  if (ans.kind == 1) {
+    run.raise(DecimalCondition.overflow, ans.sign)
+    run.raise(DecimalCondition.inexact)
+    run.raise(DecimalCondition.rounded)
+  } else if (ans.adjusted < run.eMin) {
+    run.raise(DecimalCondition.underflow)
+    run.raise(DecimalCondition.subnormal)
+    run.raise(DecimalCondition.inexact)
+    run.raise(DecimalCondition.rounded)
+    if (ans.isZero) { run.raise(DecimalCondition.clamped) }
+  }
+  return ans
+}
+
+// ---- Powers ----
+
+internal fun __decPowMod(self : Decimal, other : Decimal, modulo : Decimal, run : __DecRun) : Decimal {
+  val a = self.kind >= 2 ? self.kind - 1 : 0
+  val b = other.kind >= 2 ? other.kind - 1 : 0
+  val m = modulo.kind >= 2 ? modulo.kind - 1 : 0
+  if (a != 0 or b != 0 or m != 0) {
+    if (a == 2) { return run.raise(DecimalCondition.invalidOperation, 0, self)!! }
+    if (b == 2) { return run.raise(DecimalCondition.invalidOperation, 0, other)!! }
+    if (m == 2) { return run.raise(DecimalCondition.invalidOperation, 0, modulo)!! }
+    if (a != 0) { return __decFixNan(self, run) }
+    if (b != 0) { return __decFixNan(other, run) }
+    return __decFixNan(modulo, run)
+  }
+  if (!(__decIsInteger(self) and __decIsInteger(other) and __decIsInteger(modulo))) { return run.raised(DecimalCondition.invalidOperation) }
+  if (other.sign == 1 and !other.isZero) { return run.raised(DecimalCondition.invalidOperation) }
+  if (modulo.isZero) { return run.raised(DecimalCondition.invalidOperation) }
+  if (modulo.adjusted >= run.prec) { return run.raised(DecimalCondition.invalidOperation) }
+  if (other.isZero and self.isZero) { return run.raised(DecimalCondition.invalidOperation) }
+  val sign = __decIsEven(other) ? 0 : self.sign
+  val mod = modulo.toBigInt().abs()
+  val baseD = __decToIntegralValue(self, run.rounding, run)
+  val expD = __decToIntegralValue(other, run.rounding, run)
+  var base = (__decBig(baseD.digits) % mod) * BigInt.of(10).modPow(BigInt.of(baseD.exponent), mod) % mod
+  for i in 0 ..< expD.exponent { base = base.modPow(BigInt.of(10), mod) }
+  base = base.modPow(__decBig(expD.digits), mod)
+  return __decTriple(sign, base.toString(), 0)
+}
+
+internal fun __decLshiftExact(n : BigInt, e : int) : BigInt? {
+  if (n.isZero) { return BigInt.of(0) }
+  if (e >= 0) { return n * __dec10(e) }
+  val s = n.abs().toString()
+  var zeros = 0
+  while (zeros < s.size and s[s.size - 1 - zeros] == '0') { zeros += 1 }
+  return zeros < -e ? null : n / __dec10(-e)
+}
+
+internal fun __decLog10Lb(c : BigInt) : int {
+  val s = c.toString()
+  val correction = when (s[0]) {
+    '1' -> 100
+    '2' -> 70
+    '3' -> 53
+    '4' -> 40
+    '5' -> 31
+    '6' -> 23
+    '7' -> 16
+    '8' -> 10
+    else -> 5
+  }
+  return 100 * s.size - correction
+}
+
+// _power_exact: the power where it is exact in `p` digits, else null.
+internal fun __decPowerExact(self : Decimal, other : Decimal, p : int) : Decimal? {
+  var xc = __decBig(self.digits)
+  var xe = self.exponent
+  while ((xc % 10).isZero) {
+    xc = xc / 10
+    xe += 1
+  }
+  var yc = __decBig(other.digits)
+  var ye = other.exponent
+  while ((yc % 10).isZero) {
+    yc = yc / 10
+    ye += 1
+  }
+  if (xc == BigInt.of(1)) {
+    var xeb = BigInt.of(xe) * yc
+    while ((xeb % 10).isZero and !xeb.isZero) {
+      xeb = xeb / 10
+      ye += 1
+    }
+    if (ye < 0) { return null }
+    var exponent = xeb * __dec10(ye)
+    if (other.sign == 1) { exponent = -exponent }
+    var zeros = BigInt.of(0)
+    if (__decIsInteger(other) and other.sign == 0) {
+      val ideal = BigInt.of(self.exponent) * other.toBigInt()
+      zeros = exponent - ideal
+      if (zeros > BigInt.of(p - 1)) { zeros = BigInt.of(p - 1) }
+    }
+    return __decTriple(0, "1" + "0".repeat(zeros.toInt()), (exponent - zeros).toInt())
+  }
+  if (other.sign == 1) {
+    val last = (xc % 10).toInt()
+    var e : int = 0
+    if (last == 2 or last == 4 or last == 6 or last == 8) {
+      if ((xc & -xc) != xc) { return null }
+      e = xc.bitLength - 1
+      val emax = p * 93 / 65
+      if (ye >= emax.toString().size) { return null }
+      val eb = __decLshiftExact(BigInt.of(e) * yc, ye)
+      val xeb = __decLshiftExact(BigInt.of(xe) * yc, ye)
+      if (eb == null or xeb == null) { return null }
+      if (eb!! > BigInt.of(emax)) { return null }
+      e = eb!!.toInt()
+      xe = xeb!!.toInt()
+      xc = BigInt.of(5).pow(e)
+    } else if (last == 5) {
+      e = xc.bitLength * 28 / 65
+      val qr = BigInt.of(5).pow(e).divRem(xc)
+      if (!qr.second.isZero) { return null }
+      xc = qr.first
+      while ((xc % 5).isZero) {
+        xc = xc / 5
+        e -= 1
+      }
+      val emax = p * 10 / 3
+      if (ye >= emax.toString().size) { return null }
+      val eb = __decLshiftExact(BigInt.of(e) * yc, ye)
+      val xeb = __decLshiftExact(BigInt.of(xe) * yc, ye)
+      if (eb == null or xeb == null) { return null }
+      if (eb!! > BigInt.of(emax)) { return null }
+      e = eb!!.toInt()
+      xe = xeb!!.toInt()
+      xc = BigInt.of(2).pow(e)
+    } else {
+      return null
+    }
+    val strxc = xc.toString()
+    if (strxc.size > p) { return null }
+    return __decTriple(0, strxc, -e - xe)
+  }
+  var m : BigInt = BigInt.of(0)
+  var n : BigInt = BigInt.of(0)
+  var xcBits = xc.bitLength
+  if (ye >= 0) {
+    m = yc * __dec10(ye)
+    n = BigInt.of(1)
+  } else {
+    if (xe != 0 and (yc * BigInt.of(xe)).abs().toString().size <= -ye) { return null }
+    if ((yc.abs() * BigInt.of(xcBits)).toString().size <= -ye) { return null }
+    m = yc
+    n = __dec10(-ye)
+    while ((m % 2).isZero and (n % 2).isZero) {
+      m = m / 2
+      n = n / 2
+    }
+    while ((m % 5).isZero and (n % 5).isZero) {
+      m = m / 5
+      n = n / 5
+    }
+  }
+  if (n > BigInt.of(1)) {
+    if (BigInt.of(xcBits) <= n) { return null }
+    val qr = BigInt.of(xe).floorDiv(n)
+    val rem = BigInt.of(xe).floorMod(n)
+    if (!rem.isZero) { return null }
+    xe = qr.toInt()
+    val nn = n.toInt()
+    var a = BigInt.of(1) << (-(-xc.bitLength).floorDiv(nn))
+    var q : BigInt = BigInt.of(0)
+    var r : BigInt = BigInt.of(0)
+    while (true) {
+      val qr2 = xc.divRem(a.pow(nn - 1))
+      q = qr2.first
+      r = qr2.second
+      if (a <= q) { break }
+      a = (a * (nn - 1) + q) / nn
+    }
+    if (!(a == q and r.isZero)) { return null }
+    xc = a
+  }
+  if (xc > BigInt.of(1) and m > BigInt.of(p * 100 / __decLog10Lb(xc))) { return null }
+  val mm = m.toInt()
+  xc = xc.pow(mm)
+  xe = xe * mm
+  val strXc = xc.toString()
+  if (strXc.size > p) { return null }
+  var zeros = 0
+  if (__decIsInteger(other) and other.sign == 0) {
+    val ideal = BigInt.of(self.exponent) * other.toBigInt()
+    var z = BigInt.of(xe) - ideal
+    if (z > BigInt.of(p - strXc.size)) { z = BigInt.of(p - strXc.size) }
+    zeros = z.toInt()
+  }
+  return __decTriple(0, strXc + "0".repeat(Math.max(0, zeros)), xe - zeros)
+}
+
+internal fun __decLog10ExpBound(self : Decimal) : int {
+  val adj = self.exponent + self.digits.size - 1
+  if (adj >= 1) { return adj.toString().size - 1 }
+  if (adj <= -2) { return (-1 - adj).toString().size - 1 }
+  val c = __decBig(self.digits)
+  val e = self.exponent
+  if (adj == 0) {
+    val num = (c - __dec10(-e)).toString()
+    val den = (c * 231).toString()
+    return num.size - den.size - (num.compareTo(den) < 0 ? 1 : 0) + 2
+  }
+  val num = (__dec10(-e) - c).toString()
+  return num.size + e - (num.compareTo("231") < 0 ? 1 : 0) - 1
+}
+
+internal fun __decLnExpBound(self : Decimal) : int {
+  val adj = self.exponent + self.digits.size - 1
+  if (adj >= 1) { return (adj * 23 / 10).toString().size - 1 }
+  if (adj <= -2) { return ((-1 - adj) * 23 / 10).toString().size - 1 }
+  val c = __decBig(self.digits)
+  val e = self.exponent
+  if (adj == 0) {
+    val num = (c - __dec10(-e)).toString()
+    val den = c.toString()
+    return num.size - den.size - (num.compareTo(den) < 0 ? 1 : 0)
+  }
+  return e + (__dec10(-e) - c).toString().size - 1
+}
+
+internal fun __decPow(selfIn : Decimal, other : Decimal, run : __DecRun) : Decimal {
+  var self = selfIn
+  val nan = __decCheckNans(self, other, run)
+  if (nan != null) { return nan!! }
+  if (other.isZero) {
+    if (self.isZero) { return run.raised(DecimalCondition.invalidOperation) }
+    return __decOne
+  }
+  var resultSign = 0
+  if (self.sign == 1) {
+    if (__decIsInteger(other)) {
+      if (!__decIsEven(other)) { resultSign = 1 }
+    } else if (!self.isZero) {
+      return run.raised(DecimalCondition.invalidOperation)
+    }
+    self = self.copyNegate()
+  }
+  if (self.isZero) { return other.sign == 0 ? __decTriple(resultSign, "0", 0) : __decSignedInf(resultSign) }
+  if (self.kind == 1) { return other.sign == 0 ? __decSignedInf(resultSign) : __decTriple(resultSign, "0", 0) }
+  if (self.kind == 0 and __decCmp(self, __decOne) == 0) {
+    var exp : int = 0
+    if (__decIsInteger(other)) {
+      var multiplier : int = 0
+      if (other.sign == 1) {
+        multiplier = 0
+      } else if (__decCmp(other, Decimal.of(run.prec)) > 0) {
+        multiplier = run.prec
+      } else {
+        multiplier = other.toInt()
+      }
+      exp = self.exponent * multiplier
+      if (exp < 1 - run.prec) {
+        exp = 1 - run.prec
+        run.raise(DecimalCondition.rounded)
+      }
+    } else {
+      run.raise(DecimalCondition.inexact)
+      run.raise(DecimalCondition.rounded)
+      exp = 1 - run.prec
+    }
+    return __decTriple(resultSign, "1" + "0".repeat(-exp), exp)
+  }
+  val selfAdj = self.adjusted
+  if (other.kind == 1) {
+    if ((other.sign == 0) == (selfAdj < 0)) { return __decTriple(resultSign, "0", 0) }
+    return __decSignedInf(resultSign)
+  }
+  var ans : Decimal? = null
+  var exact = false
+  val bound = __decLog10ExpBound(self) + other.adjusted
+  if ((selfAdj >= 0) == (other.sign == 0)) {
+    if (bound >= run.eMax.toString().size) { ans = __decTriple(resultSign, "1", run.eMax + 1) }
+  } else {
+    if (bound >= (-run.eTiny).toString().size) { ans = __decTriple(resultSign, "1", run.eTiny - 1) }
+  }
+  if (ans == null) {
+    ans = __decPowerExact(self, other, run.prec + 1)
+    if (ans != null) {
+      if (resultSign == 1) { ans = __decTriple(1, ans!!.digits, ans!!.exponent) }
+      exact = true
+    }
+  }
+  if (ans == null) {
+    val p = run.prec
+    val xc = __decBig(self.digits)
+    val xe = self.exponent
+    var yc = __decBig(other.digits)
+    val ye = other.exponent
+    if (other.sign == 1) { yc = -yc }
+    var extra = 3
+    var coeff : BigInt = BigInt.of(0)
+    var exp : int = 0
+    while (true) {
+      val made = __decDpower(xc, xe, yc, ye, p + extra)
+      coeff = made.first
+      exp = made.second
+      if (!(coeff % (__dec10(coeff.toString().size - p - 1) * 5)).isZero) { break }
+      extra += 3
+    }
+    ans = __decTriple(resultSign, coeff.toString(), exp)
+  }
+  var a = ans!!
+  if (exact and !__decIsInteger(other)) {
+    if (a.digits.size <= run.prec) {
+      val expdiff = run.prec + 1 - a.digits.size
+      a = __decTriple(a.sign, a.digits + "0".repeat(expdiff), a.exponent - expdiff)
+    }
+    val nc = run.copy()
+    nc.ignored = false
+    a = __decFix(a, nc)
+    nc.raise(DecimalCondition.inexact)
+    if (nc.status.has(DecimalCondition.subnormal)) { nc.raise(DecimalCondition.underflow) }
+    if (nc.status.has(DecimalCondition.overflow)) { run.raise(DecimalCondition.overflow, a.sign) }
+    for c in [DecimalCondition.underflow, DecimalCondition.subnormal, DecimalCondition.inexact, DecimalCondition.rounded, DecimalCondition.clamped] {
+      if (nc.status.has(c)) { run.raise(c) }
+    }
+    return a
+  }
+  return __decFix(a, run)
+}
+
+// ---- The logarithms and exp (_ilog, _dlog, _dlog10, _iexp, _dexp, _dpower) ----
+
+internal fun __decDivNearest(a : BigInt, b : BigInt) : BigInt {
+  val q = a.floorDiv(b)
+  val r = a.floorMod(b)
+  return r * 2 + (q.testBit(0) ? 1 : 0) > b ? q + 1 : q
+}
+
+internal fun __decRshiftNearest(x : BigInt, shift : int) : BigInt {
+  val b = BigInt.of(1) << shift
+  val q = x >> shift
+  return (x & (b - 1)) * 2 + (q.testBit(0) ? 1 : 0) > b ? q + 1 : q
+}
+
+internal fun __decSqrtNearest(n : BigInt, aIn : BigInt) : BigInt {
+  var a = aIn
+  var b = BigInt.of(0)
+  while (a != b) {
+    b = a
+    a = (a - (-n).floorDiv(a)) >> 1
+  }
+  return a
+}
+
+internal fun __decIlog(x : BigInt, mm : BigInt, l : int = 8) : BigInt {
+  var y = x - mm
+  var r = 0
+  while ((r <= l and (y.abs() << (l - r)) >= mm) or (r > l and (y.abs() >> (r - l)) >= mm)) {
+    y = __decDivNearest((mm * y) << 1, mm + __decSqrtNearest(mm * (mm + __decRshiftNearest(y, r)), mm))
+    r += 1
+  }
+  val t = -(-10 * mm.toString().size).floorDiv(3 * l)
+  val yshift = __decRshiftNearest(y, r)
+  var w = __decDivNearest(mm, BigInt.of(t))
+  var k = t - 1
+  while (k > 0) {
+    w = __decDivNearest(mm, BigInt.of(k)) - __decDivNearest(yshift * w, mm)
+    k -= 1
+  }
+  return __decDivNearest(w * y, mm)
+}
+
+internal var __decLog10Digits = "23025850929940456840179914546843642076011014886"
+
+internal fun __decLog10Of(p : int) : BigInt {
+  if (p < 0) { throw IllegalArgumentException("p should be nonnegative") }
+  if (p >= __decLog10Digits.size) {
+    var extra = 3
+    var digits = ""
+    while (true) {
+      val mm = __dec10(p + extra + 2)
+      digits = __decDivNearest(__decIlog(mm * 10, mm), BigInt.of(100)).toString()
+      if (digits[(digits.size - extra)..] != "0".repeat(extra)) { break }
+      extra += 3
+    }
+    var d = digits
+    while (d.isNotEmpty() and d[d.size - 1] == '0') { d = d[..<(d.size - 1)] }
+    __decLog10Digits = d[..<(d.size - 1)]
+  }
+  return __decLog10Digits[..<(p + 1)].toBigInt()
+}
+
+internal fun __decDlog10(cIn : BigInt, e : int, pIn : int) : BigInt {
+  var c = cIn
+  val p = pIn + 2
+  val l = c.toString().size
+  val f = e + l - (e + l >= 1 ? 1 : 0)
+  var logD : BigInt = BigInt.of(0)
+  var logTenPower : BigInt = BigInt.of(0)
+  if (p > 0) {
+    val mm = __dec10(p)
+    val k = e + p - f
+    if (k >= 0) { c = c * __dec10(k) } else { c = __decDivNearest(c, __dec10(-k)) }
+    logD = __decIlog(c, mm)
+    val log10 = __decLog10Of(p)
+    logD = __decDivNearest(logD * mm, log10)
+    logTenPower = BigInt.of(f) * mm
+  } else {
+    logD = BigInt.of(0)
+    logTenPower = __decDivNearest(BigInt.of(f), __dec10(-p))
+  }
+  return __decDivNearest(logTenPower + logD, BigInt.of(100))
+}
+
+internal fun __decDlog(cIn : BigInt, e : int, pIn : int) : BigInt {
+  var c = cIn
+  val p = pIn + 2
+  val l = c.toString().size
+  val f = e + l - (e + l >= 1 ? 1 : 0)
+  var logD : BigInt = BigInt.of(0)
+  if (p > 0) {
+    val k = e + p - f
+    if (k >= 0) { c = c * __dec10(k) } else { c = __decDivNearest(c, __dec10(-k)) }
+    logD = __decIlog(c, __dec10(p))
+  } else {
+    logD = BigInt.of(0)
+  }
+  var fLogTen = BigInt.of(0)
+  if (f != 0) {
+    val extra = Math.abs(f).toString().size - 1
+    if (p + extra >= 0) { fLogTen = __decDivNearest(BigInt.of(f) * __decLog10Of(p + extra), __dec10(extra)) }
+  }
+  return __decDivNearest(fLogTen + logD, BigInt.of(100))
+}
+
+internal fun __decIexp(x : BigInt, mm : BigInt, l : int = 8) : BigInt {
+  val r = ((x << l).floorDiv(mm)).bitLength
+  val t = -(-10 * mm.toString().size).floorDiv(3 * l)
+  var y = __decDivNearest(x, BigInt.of(t))
+  var mshift = mm << r
+  var i = t - 1
+  while (i > 0) {
+    y = __decDivNearest(x * (mshift + y), mshift * i)
+    i -= 1
+  }
+  var k = r - 1
+  while (k >= 0) {
+    mshift = mm << (k + 2)
+    y = __decDivNearest(y * (y + mshift), mshift)
+    k -= 1
+  }
+  return mm + y
+}
+
+internal fun __decDexp(c : BigInt, e : int, pIn : int) : Pair<BigInt, int> {
+  val p = pIn + 2
+  val extra = Math.max(0, e + c.abs().toString().size - 1)
+  val q = p + extra
+  val shift = e + q
+  val cshift = shift >= 0 ? c * __dec10(shift) : c.floorDiv(__dec10(-shift))
+  val log10 = __decLog10Of(q)
+  val quot = cshift.floorDiv(log10)
+  var rem = cshift.floorMod(log10)
+  rem = __decDivNearest(rem, __dec10(extra))
+  return Pair(__decDivNearest(__decIexp(rem, __dec10(p)), BigInt.of(1000)), quot.toInt() - p + 3)
+}
+
+internal fun __decDpower(xc : BigInt, xe : int, yc : BigInt, ye : int, p : int) : Pair<BigInt, int> {
+  val b = yc.abs().toString().size + ye
+  val lxc = __decDlog(xc, xe, p + b + 1)
+  val shift = ye - b
+  val pc = shift >= 0 ? lxc * yc * __dec10(shift) : __decDivNearest(lxc * yc, __dec10(-shift))
+  if (pc.isZero) {
+    if ((xc.toString().size + xe >= 1) == (yc.signum > 0)) { return Pair(__dec10(p - 1) + 1, 1 - p) }
+    return Pair(__dec10(p) - 1, -p)
+  }
+  val made = __decDexp(pc, -(p + 1), p + 1)
+  return Pair(__decDivNearest(made.first, BigInt.of(10)), made.second + 1)
+}
+
+internal fun __decExp(self : Decimal, run : __DecRun) : Decimal {
+  val nan = __decCheckNans(self, null, run)
+  if (nan != null) { return nan!! }
+  if (__decInfinity(self) == -1) { return __decZero }
+  if (self.isZero) { return __decOne }
+  if (__decInfinity(self) == 1) { return self }
+  val p = run.prec
+  val adj = self.adjusted
+  var ans : Decimal = __decZero
+  if (self.sign == 0 and adj > ((BigInt.of(run.eMax) + 1) * 3).toString().size) {
+    ans = __decTriple(0, "1", run.eMax + 1)
+  } else if (self.sign == 1 and adj > ((BigInt.of(-run.eTiny) + 1) * 3).toString().size) {
+    ans = __decTriple(0, "1", run.eTiny - 1)
+  } else if (self.sign == 0 and adj < -p) {
+    ans = __decTriple(0, "1" + "0".repeat(p - 1) + "1", -p)
+  } else if (self.sign == 1 and adj < -p - 1) {
+    ans = __decTriple(0, "9".repeat(p + 1), -p - 1)
+  } else {
+    var c = __decBig(self.digits)
+    val e = self.exponent
+    if (self.sign == 1) { c = -c }
+    var extra = 3
+    var coeff : BigInt = BigInt.of(0)
+    var exp : int = 0
+    while (true) {
+      val made = __decDexp(c, e, p + extra)
+      coeff = made.first
+      exp = made.second
+      if (!(coeff % (__dec10(coeff.toString().size - p - 1) * 5)).isZero) { break }
+      extra += 3
+    }
+    ans = __decTriple(0, coeff.toString(), exp)
+  }
+  return __decFix(ans, run.withRounding(DecimalRounding.halfEven))
+}
+
+internal fun __decLn(self : Decimal, run : __DecRun) : Decimal {
+  val nan = __decCheckNans(self, null, run)
+  if (nan != null) { return nan!! }
+  if (self.isZero) { return __decNegInf }
+  if (__decInfinity(self) == 1) { return __decInf }
+  if (self.kind == 0 and __decCmp(self, __decOne) == 0) { return __decZero }
+  if (self.sign == 1) { return run.raised(DecimalCondition.invalidOperation) }
+  val c = __decBig(self.digits)
+  val e = self.exponent
+  val p = run.prec
+  var places = p - __decLnExpBound(self) + 2
+  var coeff : BigInt = BigInt.of(0)
+  while (true) {
+    coeff = __decDlog(c, e, places)
+    if (!(coeff % (__dec10(coeff.abs().toString().size - p - 1) * 5)).isZero) { break }
+    places += 3
+  }
+  val ans = __decTriple(coeff.signum < 0 ? 1 : 0, coeff.abs().toString(), -places)
+  return __decFix(ans, run.withRounding(DecimalRounding.halfEven))
+}
+
+internal fun __decLog10(self : Decimal, run : __DecRun) : Decimal {
+  val nan = __decCheckNans(self, null, run)
+  if (nan != null) { return nan!! }
+  if (self.isZero) { return __decNegInf }
+  if (__decInfinity(self) == 1) { return __decInf }
+  if (self.sign == 1) { return run.raised(DecimalCondition.invalidOperation) }
+  var ans : Decimal = __decZero
+  if (self.digits[0] == '1' and __decAllZeros(self.digits, 1)) {
+    ans = Decimal.of(self.exponent + self.digits.size - 1)
+  } else {
+    val c = __decBig(self.digits)
+    val e = self.exponent
+    val p = run.prec
+    var places = p - __decLog10ExpBound(self) + 2
+    var coeff : BigInt = BigInt.of(0)
+    while (true) {
+      coeff = __decDlog10(c, e, places)
+      if (!(coeff % (__dec10(coeff.abs().toString().size - p - 1) * 5)).isZero) { break }
+      places += 3
+    }
+    ans = __decTriple(coeff.signum < 0 ? 1 : 0, coeff.abs().toString(), -places)
+  }
+  return __decFix(ans, run.withRounding(DecimalRounding.halfEven))
+}
+
+// ---- Hashing (Python's numeric hash: modulo 2**61 - 1) ----
+
+internal lazy val __decHashModulus : BigInt = (BigInt.of(1) << 61) - 1
+internal lazy val __decHash10Inv : BigInt = BigInt.of(10).modPow(__decHashModulus - 2, __decHashModulus)
+
+internal fun __decHash(d : Decimal) : int {
+  if (d.kind == 3) { throw ArithmeticException("Cannot hash a signaling NaN value") }
+  if (d.kind == 2) { return 0 }
+  if (d.kind == 1) { return d.sign == 1 ? -314159 : 314159 }
+  val expHash = d.exponent >= 0 ? BigInt.of(10).modPow(BigInt.of(d.exponent), __decHashModulus) : __decHash10Inv.modPow(BigInt.of(-d.exponent), __decHashModulus)
+  val h = (__decBig(d.digits) * expHash % __decHashModulus).toInt()
+  val ans = d.sign == 1 and h != 0 ? -h : h
+  return ans == -1 ? -2 : ans
+}
+
+// ---- Format (Python's mini-language for Decimal) ----
+
+internal class __DecSpec {
+  var fill = " "
+  var align = ">"
+  var sign = "-"
+  var noNeg0 = false
+  var alt = false
+  var zeropad = false
+  var minimumWidth = 0
+  var thousandsSep = ""
+  var precision : int? = null
+  var fracSep = ""
+  var type : string? = null
+}
+
+internal fun __decParseSpec(spec : string) : __DecSpec? {
+  val s = __DecSpec()
+  var i = 0
+  fun at(k : int) : char? => k < spec.size ? spec[k] : null
+  if (spec.size >= 2 and "<>=^".contains(spec[1])) {
+    s.fill = spec[0].toString()
+    s.align = spec[1].toString()
+    i = 2
+  } else if (spec.isNotEmpty() and "<>=^".contains(spec[0])) {
+    s.align = spec[0].toString()
+    i = 1
+  }
+  val alignGiven = i > 0
+  val fillGiven = i == 2
+  if (at(i) != null and "+- ".contains(at(i)!!)) {
+    s.sign = at(i)!!.toString()
+    i += 1
+  }
+  if (at(i) == 'z') {
+    s.noNeg0 = true
+    i += 1
+  }
+  if (at(i) == '#') {
+    s.alt = true
+    i += 1
+  }
+  if (at(i) == '0') {
+    s.zeropad = true
+    i += 1
+  }
+  val wStart = i
+  while (at(i) != null and at(i)!! >= '0' and at(i)!! <= '9') { i += 1 }
+  if (i > wStart) { s.minimumWidth = spec[wStart..<i].toInt() }
+  if (at(i) == ',' or at(i) == '_') {
+    s.thousandsSep = at(i)!!.toString()
+    i += 1
+  }
+  if (at(i) == '.') {
+    val n = at(i + 1)
+    if (n == null or !((n!! >= '0' and n!! <= '9') or n == ',' or n == '_')) { return null }
+    i += 1
+    val pStart = i
+    while (at(i) != null and at(i)!! >= '0' and at(i)!! <= '9') { i += 1 }
+    if (i > pStart) { s.precision = spec[pStart..<i].toInt() }
+    if (at(i) == ',' or at(i) == '_') {
+      s.fracSep = at(i)!!.toString()
+      i += 1
+    }
+  }
+  if (at(i) != null and "eEfFgGn%".contains(at(i)!!)) {
+    s.type = at(i)!!.toString()
+    i += 1
+  }
+  if (i != spec.size) { return null }
+  if (s.zeropad) {
+    if (fillGiven) { return null }
+    if (alignGiven) { return null }
+  }
+  if (s.zeropad and !alignGiven) {
+    s.fill = "0"
+    s.align = "="
+  }
+  if (s.precision == 0 and (s.type == null or "gGn".contains(s.type!!))) { s.precision = 1 }
+  if (s.type == "n") { s.type = "g" }
+  return s
+}
+
+internal fun __decFormatAlign(sign : string, body : string, spec : __DecSpec) : string {
+  val padding = spec.fill.repeat(Math.max(0, spec.minimumWidth - sign.size - body.size))
+  return when (spec.align) {
+    "<" -> sign + body + padding
+    ">" -> padding + sign + body
+    "=" -> sign + padding + body
+    else -> padding[..<(padding.size / 2)] + sign + body + padding[(padding.size / 2)..]
+  }
+}
+
+internal fun __decThousands(digitsIn : string, spec : __DecSpec, minWidthIn : int) : string {
+  var digits = digitsIn
+  var minWidth = minWidthIn
+  val sep = spec.thousandsSep
+  if (sep.isEmpty()) {
+    val l = Math.max(Math.max(digits.size, minWidth), 1)
+    return "0".repeat(l - digits.size) + digits
+  }
+  val groups : open List<string> = []
+  while (true) {
+    val l = Math.min(Math.max(Math.max(digits.size, minWidth), 1), 3)
+    groups.add("0".repeat(Math.max(0, l - digits.size)) + (digits.size >= l ? digits[(digits.size - l)..] : digits))
+    digits = digits.size >= l ? digits[..<(digits.size - l)] : ""
+    minWidth -= l
+    if (digits.isEmpty() and minWidth <= 0) { break }
+    minWidth -= sep.size
+  }
+  return groups.reversed().join(sep)
+}
+
+internal fun __decFormatNumber(negative : bool, intpart : string, fracIn : string, exp : int, spec : __DecSpec) : string {
+  val sign = negative ? "-" : (spec.sign == "+" or spec.sign == " " ? spec.sign : "")
+  var fracpart = fracIn
+  if (fracpart.isNotEmpty() and spec.fracSep.isNotEmpty()) {
+    val parts : open List<string> = []
+    var p = 0
+    while (p < fracpart.size) {
+      parts.add(fracpart[p..<Math.min(p + 3, fracpart.size)])
+      p += 3
+    }
+    fracpart = parts.join(spec.fracSep)
+  }
+  if (fracpart.isNotEmpty() or spec.alt) { fracpart = "." + fracpart }
+  val type = spec.type!!
+  if (exp != 0 or type == "e" or type == "E") {
+    val echar = type == "E" or type == "G" ? "E" : "e"
+    fracpart += echar + (exp >= 0 ? "+" : "") + exp.toString()
+  }
+  if (type == "%") { fracpart += "%" }
+  val minWidth = spec.zeropad ? spec.minimumWidth - fracpart.size - sign.size : 0
+  return __decFormatAlign(sign, __decThousands(intpart, spec, minWidth) + fracpart, spec)
+}
+
+internal fun __decFormat(selfIn : Decimal, specText : string, context : DecimalContext) : string {
+  var self = selfIn
+  val spec = __decParseSpec(specText)
+  if (spec == null) { throw IllegalArgumentException("invalid format string") }
+  val s = spec!!
+  if (self.kind != 0) {
+    val sign = self.sign == 1 ? "-" : (s.sign == "+" or s.sign == " " ? s.sign : "")
+    var body = __decToString(self.copyAbs(), false, context.capitals)
+    if (s.type == "%") { body += "%" }
+    return __decFormatAlign(sign, body, s)
+  }
+  if (s.type == null) { s.type = context.capitals ? "G" : "g" }
+  val type = s.type!!
+  if (type == "%") { self = __decTriple(self.sign, self.digits, self.exponent + 2) }
+  val rounding = context.rounding
+  val precision = s.precision
+  if (precision != null) {
+    if (type == "e" or type == "E") {
+      self = __decRound(self, precision!! + 1, rounding)
+    } else if (type == "f" or type == "F" or type == "%") {
+      self = __decRescale(self, -precision!!, rounding)
+    } else if ((type == "g" or type == "G") and self.digits.size > precision!!) {
+      self = __decRound(self, precision!!, rounding)
+    }
+  }
+  if (self.isZero and self.exponent > 0 and (type == "f" or type == "F" or type == "%")) { self = __decRescale(self, 0, rounding) }
+  val adjustedSign = self.isZero and s.noNeg0 and self.sign == 1 ? 0 : self.sign
+  val leftdigits = self.exponent + self.digits.size
+  var dotplace : int = 0
+  if (type == "e" or type == "E") {
+    dotplace = self.isZero and precision != null ? 1 - precision!! : 1
+  } else if (type == "f" or type == "F" or type == "%") {
+    dotplace = leftdigits
+  } else {
+    dotplace = self.exponent <= 0 and leftdigits > -6 ? leftdigits : 1
+  }
+  var intpart : string = ""
+  var fracpart : string = ""
+  if (dotplace < 0) {
+    intpart = "0"
+    fracpart = "0".repeat(-dotplace) + self.digits
+  } else if (dotplace > self.digits.size) {
+    intpart = self.digits + "0".repeat(dotplace - self.digits.size)
+    fracpart = ""
+  } else {
+    intpart = dotplace > 0 ? self.digits[..<dotplace] : "0"
+    fracpart = self.digits[dotplace..]
+  }
+  return __decFormatNumber(adjustedSign == 1, intpart, fracpart, leftdigits - dotplace, s)
+}
