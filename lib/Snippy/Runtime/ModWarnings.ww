@@ -1,0 +1,402 @@
+// warnings, as CPython 3.14's _py_warnings.py: warn (the caller's file and line, stacklevel frames
+// up, its module's __warningregistry__), warn_explicit, the filters (filterwarnings, simplefilter,
+// resetwarnings, CPython's defaults, the actions error, ignore, always, all, default, module and
+// once), showwarning and formatwarning (replaceable, as in CPython), WarningMessage, catch_warnings
+// (the filters copied and put back, warnings recorded). The state is the module's own attributes
+// (filters, defaultaction, onceregistry, showwarning, _showwarnmsg_impl), as CPython's is where no
+// context variable is used (its default), so that a program that reads or replaces them does so.
+// The frames are Snippy's (__snippyFrames), the Python code's only.
+// Not here: deprecated (the decorator), skip_file_prefixes's skipping (taken, and the stacklevel at
+// least 2 as CPython's, but every frame counted), and tracemalloc's source lines.
+
+internal var __pyWarningsMade : PyModule? = null
+internal fun __pyWm() : PyModule => __pyWarningsMade ?: pyImport("warnings", 0, pyNoModule) as PyModule
+internal var __pyWarnVersion = 1
+// The registry of a warning with no frame of its own (stacklevel past the stack), sys's in CPython.
+internal val __pyWarnSysRegistry = PyDict()
+
+// The Python frames calling, innermost first: their file (as the frame names it) and line.
+internal fun __pyWarnFrames() : List<Pair<string, int>> {
+  val out : open List<Pair<string, int>> = []
+  for f in __snippyFrames() {
+    val open = f.lastIndexOf(" (")
+    if (!f.startsWith("at ") or open < 0 or !f.endsWith(")")) { continue }
+    val name = f[3..<open]
+    if (name == "<script>" or name.startsWith("__py_")) { continue }
+    val where = f[(open + 2)..<(f.size - 1)]
+    val colon = where.lastIndexOf(":")
+    if (colon < 0) { continue }
+    val file = where[..<colon]
+    if (!(file.endsWith(".py") or file.endsWith(".snippy"))) { continue }
+    out.add(Pair(file, where[(colon + 1)..].toIntOrNull() ?: 0))
+  }
+  return out
+}
+
+// The module whose file `file` is, or null.
+internal fun __pyWarnModuleOf(file : string) : PyModule? {
+  for k in pyModules.keyList() {
+    val m = pyModules.get(k, null)
+    if (m is PyModule) {
+      val path = (m as PyModule).file
+      if (path.isNotEmpty() and (path == file or path.endsWith("/" + file) or path.endsWith("\\" + file))) { return m as PyModule }
+    }
+  }
+  return null
+}
+
+// Line `lineno` of the file `filename`, as linecache gives it, or null.
+internal fun __pyWarnLine(filename : string, lineno : int) : string? {
+  for k in pyKnownFiles.keys {
+    if (k == filename or pyKnownFiles[k] == filename) { return __pySourceLine(k, lineno) }
+  }
+  try {
+    val lines = FilePath(filename).readText().split("\n")
+    return lineno >= 1 and lineno <= lines.size ? lines[lineno - 1] : null
+  } catch (e : Throwable) {
+    return null
+  }
+}
+
+// A filter's message or module: None matches all, a str (as the defaults hold) by being equal, a
+// pattern by its match, as CPython's C _warnings has it.
+internal fun __pyWarnMatches(f : any?, what : any?) : bool => f == null or (f is string ? pyEqB(f, what) : pyTruth(pyCallM1(f, "match", what)))
+
+internal fun __pyWarnIsCategory(c : any?) : bool => c is PyType and (c as PyType).isSubtype(pyWarningType)
+
+// A filter as filterwarnings and simplefilter add it: put first (any equal one taken out) or last
+// (where there is no equal one already).
+internal fun __pyWarnAddFilter(item : PyTuple, append : bool) {
+  val filters = pyGetAttr(__pyWm(), "filters")
+  if (!append) {
+    try { pyCallM1(filters, "remove", item) } catch (e : PyError) { if (!e.exc.cls.isSubtype(pyValueErrorType)) { throw e } }
+    pyCallM2(filters, "insert", 0, item)
+  } else if (!pyTruth(pyContains(filters, item))) {
+    pyCallM1(filters, "append", item)
+  }
+  __pyWarnVersion += 1
+}
+
+internal fun __pyWarnAction(action : any?) {
+  if (!(action is string) or !((action as string) in ["error", "ignore", "always", "all", "default", "module", "once"])) {
+    throw pyValueError("invalid action: ${pyRepr(action)}")
+  }
+}
+
+internal fun __pyWarnLineno(lineno : any?) {
+  if (!pyIsInt(lineno)) { throw pyTypeError("lineno must be an int") }
+  if (pyLtB(lineno, 0)) { throw pyValueError("lineno must be an int >= 0") }
+}
+
+// What a warning becomes once its filters let it be shown: a WarningMessage, to showwarning where
+// a program put its own there, else to _showwarnmsg_impl.
+internal fun __pyWarnShow(msg : any?) {
+  val wm = __pyWm()
+  val sw = pyGetAttr(wm, "showwarning")
+  if (sw !== __pyWarnShowwarningOrig) {
+    if (!pyTruth(pyCallable(sw))) { throw pyTypeError("warnings.showwarning() must be set to a function or method") }
+    pyCallV(sw, [pyGetAttr(msg, "message"), pyGetAttr(msg, "category"), pyGetAttr(msg, "filename"), pyGetAttr(msg, "lineno"),
+                 pyGetAttr(msg, "file"), pyGetAttr(msg, "line")], null)
+    return
+  }
+  pyCall1(pyGetAttr(wm, "_showwarnmsg_impl"), msg)
+}
+
+internal fun __pyWarnFormat(msg : any?) : any? {
+  val fw = pyGetAttr(__pyWm(), "formatwarning")
+  if (fw !== __pyWarnFormatwarningOrig) {
+    return pyCallV(fw, [pyGetAttr(msg, "message"), pyGetAttr(msg, "category"), pyGetAttr(msg, "filename"), pyGetAttr(msg, "lineno"),
+                        pyGetAttr(msg, "line")], null)
+  }
+  return __pyWarnFormatImpl(msg)
+}
+
+// "file:line: Category: message", then the line, stripped, indented two.
+internal fun __pyWarnFormatImpl(msg : any?) : string {
+  val category = pyGetAttr(pyGetAttr(msg, "category"), "__name__") as string
+  val sb = StringBuilder()
+  sb.append("${pyStr(pyGetAttr(msg, "filename"))}:${pyStr(pyGetAttr(msg, "lineno"))}: $category: ${pyStr(pyGetAttr(msg, "message"))}\n")
+  var line = pyGetAttr(msg, "line")
+  if (line == null) {
+    val fn = pyGetAttr(msg, "filename")
+    val ln = pyGetAttr(msg, "lineno")
+    line = fn is string and pyIsInt(ln) ? __pyWarnLine(fn as string, pyIndex(ln)) : null
+  }
+  if (line != null and pyTruth(line)) { sb.append("  ${(line as string).trim()}\n") }
+  return sb.toString()
+}
+
+internal fun __pyWarnShowImpl(msg : any?) {
+  var file = pyGetAttr(msg, "file")
+  if (file == null) {
+    file = pyGetAttr(pyImport("sys", 0, pyNoModule), "stderr")
+    if (file == null) { return }
+  }
+  val text = __pyWarnFormat(msg)
+  try {
+    pyCallM1(file, "write", text)
+  } catch (e : PyError) {
+    if (!e.exc.cls.isSubtype(pyOSErrorType)) { throw e }
+  }
+}
+
+internal fun __pyWarnMessage(message : any?, category : any?, filename : any?, lineno : any?, file : any?, line : any?, source : any?) : any? =>
+  pyCallV(__pyWarningMessageType, [message, category, filename, lineno, file, line, source], null)
+
+// warn_explicit, as CPython's: the warning's text and category, its key (text, category, line);
+// the registry's "version" checked against the filters'; the first filter that matches, else
+// defaultaction; then what its action says.
+internal fun __pyWarnExplicit(messageIn : any?, categoryIn : any?, filename : any?, linenoIn : any?, moduleIn : any?, registryIn : any?, source : any?) {
+  val lineno = pyCall1(pyIntType, linenoIn)
+  var module = moduleIn
+  if (module == null) {
+    var m = pyTruth(filename) ? filename as string : "<unknown>"
+    if (m.size >= 3 and m[(m.size - 3)..].lower() == ".py") { m = m[..<(m.size - 3)] }
+    module = m
+  }
+  var message = messageIn
+  var category = categoryIn
+  var text : any? = null
+  if (pyIsInstanceB(messageIn, pyWarningType)) {
+    text = pyStr(messageIn)
+    category = pyTypeOf(messageIn)
+  } else {
+    text = messageIn
+    message = pyCall1(category, messageIn)
+  }
+  val key = PyTuple([text, category, lineno])
+  val registry = registryIn ?: PyDict()
+  if (!pyEqB(pyCallM2(registry, "get", "version", 0), __pyWarnVersion)) {
+    pyCallM0(registry, "clear")
+    pySetItem(registry, "version", __pyWarnVersion)
+  }
+  if (pyTruth(pyCallM1(registry, "get", key))) { return }
+  val wm = __pyWm()
+  var action : any? = pyGetAttr(wm, "defaultaction")
+  var matched : any? = null
+  for item in pyIterable(pyGetAttr(wm, "filters")) {
+    val parts = pyIterable(item)   // (action, message, category, module, lineno)
+    val msg = parts[1]
+    val cat = parts[2]
+    val mod = parts[3]
+    val ln = parts[4]
+    if (__pyWarnMatches(msg, text) and pyTruth(pyCall2(pyBuiltin("issubclass"), category, cat)) and
+        __pyWarnMatches(mod, module) and (pyEqB(ln, 0) or pyEqB(lineno, ln))) {
+      action = parts[0]
+      matched = item
+      break
+    }
+  }
+  if (pyEqB(action, "ignore")) { return }
+  if (pyEqB(action, "error")) { pyRaiseNow(message) }
+  if (pyEqB(action, "once")) {
+    pySetItem(registry, key, 1)
+    val onceKey = PyTuple([text, category])
+    val once = pyGetAttr(wm, "onceregistry")
+    if (pyTruth(pyCallM1(once, "get", onceKey))) { return }
+    pySetItem(once, onceKey, 1)
+  } else if (pyEqB(action, "always") or pyEqB(action, "all")) {
+  } else if (pyEqB(action, "module")) {
+    pySetItem(registry, key, 1)
+    val altKey = PyTuple([text, category, 0])
+    if (pyTruth(pyCallM1(registry, "get", altKey))) { return }
+    pySetItem(registry, altKey, 1)
+  } else if (pyEqB(action, "default")) {
+    pySetItem(registry, key, 1)
+  } else {
+    throw pyError(pyRuntimeErrorType, "Unrecognized action (${pyRepr(action)}) in warnings.filters:\n ${pyStr(matched)}")
+  }
+  __pyWarnShow(__pyWarnMessage(message, category, filename, lineno, null, null, source))
+}
+
+internal lazy val __pyWarnShowwarningOrig : PyBuiltin = __pyB("showwarning") { a ->
+  val names = ["message", "category", "filename", "lineno", "file", "line"]
+  a.only(names)
+  fun arg(i : int) : any? => i < a.pos.size ? a.pos[i] : a.get(names[i], null)
+  pyCall1(pyGetAttr(__pyWm(), "_showwarnmsg_impl"), __pyWarnMessage(arg(0), arg(1), arg(2), arg(3), arg(4), arg(5), null))
+  null
+}
+
+internal lazy val __pyWarnFormatwarningOrig : PyBuiltin = __pyB("formatwarning") { a ->
+  val names = ["message", "category", "filename", "lineno", "line"]
+  a.only(names)
+  fun arg(i : int) : any? => i < a.pos.size ? a.pos[i] : a.get(names[i], null)
+  __pyWarnFormatImpl(__pyWarnMessage(arg(0), arg(1), arg(2), arg(3), null, arg(4), null))
+}
+
+internal lazy val __pyWarningMessageType : PyType = pyLibClass("WarningMessage", "warnings", [pyObjectType], {
+  "_WARNING_DETAILS": PyTuple(["message", "category", "filename", "lineno", "file", "line", "source"]),
+  "__init__": pyLibMethod("WarningMessage", "__init__") { self, a ->
+    val names = ["message", "category", "filename", "lineno", "file", "line", "source"]
+    a.only(names)
+    for (i, name) in names.withIndex() { pySetAttr(self, name, i < a.pos.size ? a.pos[i] : a.get(name, null)) }
+    val category = pyGetAttr(self, "category")
+    pySetAttr(self, "_category_name", pyTruth(category) ? pyGetAttr(category, "__name__") : null)
+    null
+  },
+  "__str__": pyLibMethod("WarningMessage", "__str__") { self, a ->
+    "{message : ${pyRepr(pyGetAttr(self, "message"))}, category : ${pyRepr(pyGetAttr(self, "_category_name"))}, filename : ${pyRepr(pyGetAttr(self, "filename"))}, lineno : ${pyStr(pyGetAttr(self, "lineno"))}, line : ${pyRepr(pyGetAttr(self, "line"))}}"
+  },
+  "__repr__": pyLibMethod("WarningMessage", "__repr__") { self, a ->
+    "<${pyGetAttr(pyTypeOf(self), "__qualname__")} ${pyStr(self)}>"
+  },
+})
+
+internal lazy val __pyCatchWarningsType : PyType = pyLibClass("catch_warnings", "warnings", [pyObjectType], {
+  "__init__": pyLibMethod("catch_warnings", "__init__") { self, a ->
+    if (a.pos.isNotEmpty()) { throw pyTypeError("catch_warnings.__init__() takes 1 positional argument but ${a.pos.size + 1} were given") }
+    a.only(["record", "module", "action", "category", "lineno", "append"])
+    pySetAttr(self, "_record", a.get("record", false))
+    val module = a.get("module", null)
+    pySetAttr(self, "_module", module == null ? __pyWm() : module)
+    pySetAttr(self, "_entered", false)
+    val action = a.get("action", null)
+    pySetAttr(self, "_filter", action == null ? null : PyTuple([action, a.get("category", pyWarningType), a.get("lineno", 0), a.get("append", false)]))
+    null
+  },
+  "__repr__": pyLibMethod("catch_warnings", "__repr__") { self, a ->
+    val args : open List<string> = []
+    if (pyTruth(pyGetAttr(self, "_record"))) { args.add("record=True") }
+    if (pyGetAttr(self, "_module") !== __pyWm()) { args.add("module=${pyRepr(pyGetAttr(self, "_module"))}") }
+    "${pyGetAttr(pyTypeOf(self), "__name__")}(${args.join(", ")})"
+  },
+  "__enter__": pyLibMethod("catch_warnings", "__enter__") { self, a ->
+    if (pyTruth(pyGetAttr(self, "_entered"))) { throw pyError(pyRuntimeErrorType, "Cannot enter ${pyRepr(self)} twice") }
+    pySetAttr(self, "_entered", true)
+    val module = pyGetAttr(self, "_module")
+    val filters = pyGetAttr(module, "filters")
+    pySetAttr(self, "_filters", filters)
+    pySetAttr(module, "filters", pyGetItem(filters, PySlice(null, null, null)))
+    pySetAttr(self, "_showwarnmsg_impl", pyGetAttr(module, "_showwarnmsg_impl"))
+    pySetAttr(self, "_showwarning", pyGetAttr(module, "showwarning"))
+    __pyWarnVersion += 1
+    var log : any? = null
+    if (pyTruth(pyGetAttr(self, "_record"))) {
+      log = pyNewList([])
+      pySetAttr(module, "_showwarnmsg_impl", pyGetAttr(log, "append"))
+      pySetAttr(module, "showwarning", __pyWarnShowwarningOrig)
+    }
+    val filter = pyGetAttr(self, "_filter")
+    if (filter != null) { pyCallV(pyGetAttr(module, "simplefilter"), (filter as PyTuple).items, null) }
+    log
+  },
+  "__exit__": pyLibMethod("catch_warnings", "__exit__") { self, a ->
+    if (!pyTruth(pyGetAttr(self, "_entered"))) { throw pyError(pyRuntimeErrorType, "Cannot exit ${pyRepr(self)} without entering first") }
+    val module = pyGetAttr(self, "_module")
+    pySetAttr(module, "filters", pyGetAttr(self, "_filters"))
+    pySetAttr(module, "_showwarnmsg_impl", pyGetAttr(self, "_showwarnmsg_impl"))
+    pySetAttr(module, "showwarning", pyGetAttr(self, "_showwarning"))
+    __pyWarnVersion += 1
+    null
+  },
+})
+
+fun pyWarningsModule() : PyModule {
+  val m : open Map<string, any?> = {:}
+  m["filters"] = pyNewList([PyTuple(["default", null, pyDeprecationWarningType, "__main__", 0]),
+                            PyTuple(["ignore", null, pyDeprecationWarningType, null, 0]),
+                            PyTuple(["ignore", null, pyPendingDeprecationWarningType, null, 0]),
+                            PyTuple(["ignore", null, pyImportWarningType, null, 0]),
+                            PyTuple(["ignore", null, pyResourceWarningType, null, 0])])
+  m["defaultaction"] = "default"
+  m["onceregistry"] = PyDict()
+  m["WarningMessage"] = __pyWarningMessageType
+  m["catch_warnings"] = __pyCatchWarningsType
+  m["showwarning"] = __pyWarnShowwarningOrig
+  m["formatwarning"] = __pyWarnFormatwarningOrig
+  m["_showwarnmsg_impl"] = __pyB("_showwarnmsg_impl") { a -> __pyWarnShowImpl(a.pos[0]); null }
+  m["_showwarnmsg"] = __pyB("_showwarnmsg") { a -> __pyWarnShow(a.pos[0]); null }
+  m["_formatwarnmsg"] = __pyB("_formatwarnmsg") { a -> __pyWarnFormat(a.pos[0]) }
+  m["_filters_mutated"] = __pyB("_filters_mutated") { a -> __pyWarnVersion += 1; null }
+  // warn(message, category=None, stacklevel=1, source=None, *, skip_file_prefixes=())
+  m["warn"] = __pyB("warn") { a ->
+    val names = ["message", "category", "stacklevel", "source"]
+    a.only(names + ["skip_file_prefixes"])
+    if (a.pos.size > 4) { throw pyTypeError("warn() takes at most 4 positional arguments (${a.pos.size} given)") }
+    fun arg(i : int, otherwise : any?) : any? => i < a.pos.size ? a.pos[i] : a.get(names[i], otherwise)
+    val message = arg(0, pyUnbound)
+    if (message === pyUnbound) { throw pyTypeError("warn() missing required argument 'message' (pos 1)") }
+    var category = arg(1, null)
+    if (pyIsInstanceB(message, pyWarningType)) { category = pyTypeOf(message) }
+    if (category == null) { category = pyUserWarningType }
+    if (!__pyWarnIsCategory(category)) { throw pyTypeError("category must be a Warning subclass, not '${pyTypeName(category)}'") }
+    val skip = a.get("skip_file_prefixes", PyTuple([]))
+    if (!(skip is PyTuple)) { throw pyTypeError("warn() argument 'skip_file_prefixes' must be tuple, not ${pyTypeName(skip)}") }
+    var stacklevel = pyIndex(arg(2, 1))
+    if ((skip as PyTuple).items.isNotEmpty() and stacklevel < 2) { stacklevel = 2 }
+    val frames = __pyWarnFrames()
+    var filename : any? = "<sys>"
+    var lineno : any? = 0
+    var module : any? = "sys"
+    var registry : any? = null
+    val at = stacklevel <= 1 ? 0 : stacklevel - 1
+    if (at < frames.size) {
+      filename = pyKnownFiles[frames[at].first] ?: frames[at].first
+      lineno = frames[at].second
+      val owner = __pyWarnModuleOf(frames[at].first)
+      val globals = owner == null ? null : pyGlobalsOf(owner!!)
+      module = globals == null ? "<string>" : pyCallM2(globals, "get", "__name__", "<string>")
+      if (globals != null) { registry = pyCallM2(globals, "setdefault", "__warningregistry__", PyDict()) }
+    } else {
+      registry = __pyWarnSysRegistry
+    }
+    __pyWarnExplicit(message, category, filename, lineno, module, registry, arg(3, null))
+    null
+  }
+  // warn_explicit(message, category, filename, lineno, module=None, registry=None, module_globals=None, source=None)
+  m["warn_explicit"] = __pyB("warn_explicit") { a ->
+    val names = ["message", "category", "filename", "lineno", "module", "registry", "module_globals", "source"]
+    a.only(names)
+    fun arg(i : int) : any? => i < a.pos.size ? a.pos[i] : a.get(names[i], i < 4 ? pyUnbound : null)
+    for i in 0..<4 {
+      if (arg(i) === pyUnbound) { throw pyTypeError("warn_explicit() missing required argument '${names[i]}' (pos ${i + 1})") }
+    }
+    __pyWarnExplicit(arg(0), arg(1), arg(2), arg(3), arg(4), arg(5), arg(7))
+    null
+  }
+  // filterwarnings(action, message="", category=Warning, module="", lineno=0, append=False)
+  m["filterwarnings"] = __pyB("filterwarnings") { a ->
+    val names = ["action", "message", "category", "module", "lineno", "append"]
+    a.only(names)
+    fun arg(i : int, otherwise : any?) : any? => i < a.pos.size ? a.pos[i] : a.get(names[i], otherwise)
+    val action = arg(0, pyUnbound)
+    if (action === pyUnbound) { throw pyTypeError("filterwarnings() missing 1 required positional argument: 'action'") }
+    __pyWarnAction(action)
+    val message = arg(1, "")
+    val category = arg(2, pyWarningType)
+    val module = arg(3, "")
+    val lineno = arg(4, 0)
+    if (!(message is string)) { throw pyTypeError("message must be a string") }
+    if (!__pyWarnIsCategory(category)) { throw pyTypeError("category must be a Warning subclass") }
+    if (!(module is string)) { throw pyTypeError("module must be a string") }
+    __pyWarnLineno(lineno)
+    val re = pyImport("re", 0, pyNoModule)
+    val msgRe = (message as string).isEmpty() ? null : pyCall2(pyGetAttr(re, "compile"), message, pyGetAttr(re, "I"))
+    val modRe = (module as string).isEmpty() ? null : pyCall1(pyGetAttr(re, "compile"), module)
+    __pyWarnAddFilter(PyTuple([action, msgRe, category, modRe, lineno]), pyTruth(arg(5, false)))
+    null
+  }
+  // simplefilter(action, category=Warning, lineno=0, append=False)
+  m["simplefilter"] = __pyB("simplefilter") { a ->
+    val names = ["action", "category", "lineno", "append"]
+    a.only(names)
+    fun arg(i : int, otherwise : any?) : any? => i < a.pos.size ? a.pos[i] : a.get(names[i], otherwise)
+    val action = arg(0, pyUnbound)
+    if (action === pyUnbound) { throw pyTypeError("simplefilter() missing 1 required positional argument: 'action'") }
+    __pyWarnAction(action)
+    val lineno = arg(2, 0)
+    __pyWarnLineno(lineno)
+    __pyWarnAddFilter(PyTuple([action, null, arg(1, pyWarningType), null, lineno]), pyTruth(arg(3, false)))
+    null
+  }
+  m["resetwarnings"] = __pyB("resetwarnings") { a ->
+    pyCallM0(pyGetAttr(__pyWm(), "filters"), "clear")
+    __pyWarnVersion += 1
+    null
+  }
+  m["__all__"] = pyNewList(["warn", "warn_explicit", "showwarning", "formatwarning", "filterwarnings", "simplefilter",
+                            "resetwarnings", "catch_warnings"])
+  val made = pyNativeModule("warnings", m)
+  __pyWarningsMade = made
+  return made
+}

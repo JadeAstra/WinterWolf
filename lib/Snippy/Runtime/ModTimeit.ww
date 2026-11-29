@@ -1,0 +1,152 @@
+// timeit, as CPython 3.14's timeit.py: Timer builds the same function as text from its template
+// (setup indented 4, the statement 8, a callable one called as _setup() or _stmt()), checks that
+// setup and statement compile outside a function, compiles it under "<timeit-src>" and runs it
+// with exec in timeit's own names (or the globals given), as CPython's does; timeit, repeat and
+// autorange time it with time.perf_counter. Timer is a Python class, so a program may subclass it.
+// Not here: main() (python -m timeit), and turning the collector off while it times (ww's runs as
+// it runs).
+
+internal const __pyTimeitSrcName = "<timeit-src>"
+internal const __pyTimeitTemplate = "\ndef inner(_it, _timer{init}):\n    {setup}\n    _t0 = _timer()\n    for _i in _it:\n        {stmt}\n        pass\n    _t1 = _timer()\n    return _t1 - _t0\n"
+
+internal var __pyTimeitMade : PyModule? = null
+internal fun __pyTimeitGlobals() : any? => pyGlobalsOf(__pyTimeitMade!!)
+internal fun __pyTimeitDefaultTimer() : any? => pyGetAttr(pyImport("time", 0, pyNoModule), "perf_counter")
+
+internal fun __pyReindent(src : string, indent : int) : string => src.replace("\n", "\n" + " ".repeat(indent))
+
+// Timer's arguments, by position or name: stmt, setup, timer, globals.
+internal fun __pyTimerArgs(a : PyArgs, offset : int) : List<any?> {
+  val names = ["stmt", "setup", "timer", "globals"]
+  a.only(names)
+  val out : open List<any?> = []
+  for (i, name) in names.withIndex() {
+    out.add(i < a.pos.size - offset ? a.pos[i + offset] : a.get(name, pyUnbound))
+  }
+  return out
+}
+
+internal fun __pyTimerInit(self : any?, stmtIn : any?, setupIn : any?, timer : any?, globals : any?) {
+  pySetAttr(self, "timer", timer)
+  val localNs = PyDict()
+  val globalNs = globals == null ? __pyTimeitGlobals() : globals
+  var init = ""
+  var setup = ""
+  var stmtPrefix = ""
+  if (setupIn is string) {
+    pyCompileText(setupIn as string, __pyTimeitSrcName, "exec")
+    stmtPrefix = (setupIn as string) + "\n"
+    setup = __pyReindent(setupIn as string, 4)
+  } else if (pyTruth(pyCallable(setupIn))) {
+    localNs.set("_setup", setupIn)
+    init += ", _setup=_setup"
+    setup = "_setup()"
+  } else {
+    throw pyValueError("setup is neither a string nor callable")
+  }
+  var stmt = ""
+  if (stmtIn is string) {
+    pyCompileText(stmtPrefix + (stmtIn as string), __pyTimeitSrcName, "exec")
+    stmt = __pyReindent(stmtIn as string, 8)
+  } else if (pyTruth(pyCallable(stmtIn))) {
+    localNs.set("_stmt", stmtIn)
+    init += ", _stmt=_stmt"
+    stmt = "_stmt()"
+  } else {
+    throw pyValueError("stmt is neither a string nor callable")
+  }
+  val src = __pyTimeitTemplate.replace("{stmt}", stmt).replace("{setup}", setup).replace("{init}", init)
+  pySetAttr(self, "src", src)
+  val code = pyCompileText(src, __pyTimeitSrcName, "exec")
+  pyCallV(pyBuiltin("exec"), [code, globalNs, localNs], null)
+  pySetAttr(self, "inner", localNs.get("inner", null))
+}
+
+internal lazy val __pyTimerType : PyType = pyLibClass("Timer", "timeit", [pyObjectType], {
+  "__init__": pyLibMethod("Timer", "__init__") { self, a ->
+    if (a.pos.size > 4) { throw pyTypeError("Timer.__init__() takes from 1 to 5 positional arguments but ${a.pos.size + 1} were given") }
+    val args = __pyTimerArgs(a, 0)
+    __pyTimerInit(self, args[0] === pyUnbound ? "pass" : args[0], args[1] === pyUnbound ? "pass" : args[1],
+                  args[2] === pyUnbound ? __pyTimeitDefaultTimer() : args[2], args[3] === pyUnbound ? null : args[3])
+    null
+  },
+  // The statement run `number` times (a million where none is given): the seconds it took.
+  "timeit": pyLibMethod("Timer", "timeit") { self, a ->
+    a.only(["number"])
+    val number = a.pos.isNotEmpty() ? a.pos[0] : a.get("number", 1000000)
+    val it = pyCall2(pyGetAttr(pyImport("itertools", 0, pyNoModule), "repeat"), null, number)
+    pyCall2(pyGetAttr(self, "inner"), it, pyGetAttr(self, "timer"))
+  },
+  // timeit() `repeat` times (5 where none is given): the list of their times.
+  "repeat": pyLibMethod("Timer", "repeat") { self, a ->
+    a.only(["repeat", "number"])
+    val times = pyIndex(a.pos.isNotEmpty() ? a.pos[0] : a.get("repeat", 5))
+    val number = a.pos.size > 1 ? a.pos[1] : a.get("number", 1000000)
+    val r : open List<any?> = []
+    for i in 0..<times { r.add(pyCallM1(self, "timeit", number)) }
+    r
+  },
+  // timeit() with 1, 2, 5, 10, 20, 50... until it takes 0.2 s: (number, time taken); each trial
+  // told to `callback` where there is one.
+  "autorange": pyLibMethod("Timer", "autorange") { self, a ->
+    a.only(["callback"])
+    val callback = a.pos.isNotEmpty() ? a.pos[0] : a.get("callback", null)
+    var i = 1
+    var result : any? = null
+    while (result == null) {
+      for j in [1, 2, 5] {
+        val number = i * j
+        val taken = pyCallM1(self, "timeit", number)
+        if (pyTruth(callback)) { pyCall2(callback, number, taken) }
+        if (pyGeB(taken, 0.2)) {
+          result = PyTuple([number, taken])
+          break
+        }
+      }
+      i *= 10
+    }
+    result
+  },
+  // The exception being handled, its traceback written to `file` (sys.stderr where none is given).
+  "print_exc": pyLibMethod("Timer", "print_exc") { self, a ->
+    a.only(["file"])
+    val file = a.pos.isNotEmpty() ? a.pos[0] : a.get("file", null)
+    val e = pyCurrentException()
+    if (e != null) {
+      val text = pyFormatException(e as PyExc, []).join("\n") + "\n"
+      pyCallM1(file == null ? pyGetAttr(pyImport("sys", 0, pyNoModule), "stderr") : file, "write", text)
+    }
+    null
+  },
+})
+
+fun pyTimeitModule() : PyModule {
+  val m : open Map<string, any?> = {:}
+  m["Timer"] = __pyTimerType
+  m["default_number"] = 1000000
+  m["default_repeat"] = 5
+  m["default_timer"] = __pyTimeitDefaultTimer()
+  m["dummy_src_name"] = __pyTimeitSrcName
+  m["template"] = __pyTimeitTemplate
+  m["reindent"] = __pyB("reindent") { a -> __pyReindent(a.pos[0] as string, pyIndex(a.pos[1])) }
+  // timeit(stmt="pass", setup="pass", timer=default_timer, number=default_number, globals=None)
+  m["timeit"] = __pyB("timeit") { a ->
+    val names = ["stmt", "setup", "timer", "number", "globals"]
+    a.only(names)
+    fun arg(i : int, otherwise : any?) : any? => i < a.pos.size ? a.pos[i] : a.get(names[i], otherwise)
+    val t = pyCallV(__pyTimerType, [arg(0, "pass"), arg(1, "pass"), arg(2, __pyTimeitDefaultTimer()), arg(4, null)], null)
+    pyCallM1(t, "timeit", arg(3, 1000000))
+  }
+  // repeat(stmt="pass", setup="pass", timer=default_timer, repeat=default_repeat, number=default_number, globals=None)
+  m["repeat"] = __pyB("repeat") { a ->
+    val names = ["stmt", "setup", "timer", "repeat", "number", "globals"]
+    a.only(names)
+    fun arg(i : int, otherwise : any?) : any? => i < a.pos.size ? a.pos[i] : a.get(names[i], otherwise)
+    val t = pyCallV(__pyTimerType, [arg(0, "pass"), arg(1, "pass"), arg(2, __pyTimeitDefaultTimer()), arg(5, null)], null)
+    pyCallM2(t, "repeat", arg(3, 5), arg(4, 1000000))
+  }
+  m["__all__"] = pyNewList(["Timer", "timeit", "repeat", "default_timer"])
+  val made = pyNativeModule("timeit", m)
+  __pyTimeitMade = made
+  return made
+}

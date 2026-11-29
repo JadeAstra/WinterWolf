@@ -1,0 +1,176 @@
+// queue, as CPython 3.14's queue.py: Queue (its items a collections.deque), LifoQueue (a list) and
+// PriorityQueue (a list kept a heap by heapq, WinterWolf's list heap), each a Python class whose
+// items are kept by its _init, _qsize, _put and _get, as CPython's are, so that a subclass may keep
+// them otherwise; SimpleQueue; Empty, Full and ShutDown. task_done, join, shutdown and maxsize as
+// CPython's.
+// Snippy has no threads (no threading module), so nothing else can put or take while a queue
+// waits: a wait with a timeout waits that long and then raises Empty or Full, as CPython's would
+// with no other thread; a wait with none, which in CPython would wait for ever, is a RuntimeError
+// that says so. No mutex or conditions are kept (no threading to make them of).
+
+internal lazy val __pyQmodEmptyType : PyType = __pyExc("Empty", pyExceptionType).also { it.module = "_queue" }
+internal lazy val __pyQmodFullType : PyType = __pyExc("Full", pyExceptionType).also { it.module = "queue" }
+internal lazy val __pyQmodShutDownType : PyType = __pyExc("ShutDown", pyExceptionType).also { it.module = "queue" }
+
+internal fun __pyQmodRaise(t : PyType) : PyError {
+  val e = pyNewException(t, [])
+  val err = PyError(e)
+  e.thrown = err
+  return err
+}
+
+internal fun __pyQmodForever(what : string) : PyError =>
+  pyError(pyRuntimeErrorType, "$what would wait for ever: Snippy has no threads, so nothing else can ${what.startsWith("put") ? "take an item" : "put one"}")
+
+internal fun __pyQmodSize(self : any?) : int => pyIndex(pyCallM0(self, "_qsize"))
+
+// put's and get's waiting where the queue is full or empty: no other thread can change that.
+internal fun __pyQmodWait(timeout : any?, what : string, full : PyType) {
+  if (timeout == null) { throw __pyQmodForever(what) }
+  if (pyLtB(timeout, 0)) { throw pyValueError("'timeout' must be a non-negative number") }
+  val seconds = pyToFloat(timeout)
+  if (seconds > 0.0) { __thread.sleep(Math.round(seconds * 1000.0)) }
+  throw __pyQmodRaise(full)
+}
+
+internal fun __pyQmodBlockArgs(a : PyArgs, first : int) : List<any?> {
+  a.only(["item", "block", "timeout"])
+  val block = a.pos.size > first ? a.pos[first] : a.get("block", true)
+  val timeout = a.pos.size > first + 1 ? a.pos[first + 1] : a.get("timeout", null)
+  return [block, timeout]
+}
+
+internal fun __pyQmodAlias() : PyClassMethod =>
+  PyClassMethod(PyBuiltin("__class_getitem__", { args, kw -> PyGenericAlias(args[0], args[1]) }))
+
+internal lazy val __pyQmodType : PyType = pyLibClass("Queue", "queue", [pyObjectType], {
+  "__init__": pyLibMethod("Queue", "__init__") { self, a ->
+    a.only(["maxsize"])
+    val maxsize = a.pos.isNotEmpty() ? a.pos[0] : a.get("maxsize", 0)
+    pySetAttr(self, "maxsize", maxsize)
+    pyCallM1(self, "_init", maxsize)
+    pySetAttr(self, "unfinished_tasks", 0)
+    pySetAttr(self, "is_shutdown", false)
+    null
+  },
+  "task_done": pyLibMethod("Queue", "task_done") { self, a ->
+    val unfinished = pyIndex(pyGetAttr(self, "unfinished_tasks")) - 1
+    if (unfinished < 0) { throw pyValueError("task_done() called too many times") }
+    pySetAttr(self, "unfinished_tasks", unfinished)
+    null
+  },
+  "join": pyLibMethod("Queue", "join") { self, a ->
+    if (pyTruth(pyGetAttr(self, "unfinished_tasks"))) { throw __pyQmodForever("join()") }
+    null
+  },
+  "qsize": pyLibMethod("Queue", "qsize") { self, a -> pyCallM0(self, "_qsize") },
+  "empty": pyLibMethod("Queue", "empty") { self, a -> !pyTruth(pyCallM0(self, "_qsize")) },
+  "full": pyLibMethod("Queue", "full") { self, a ->
+    val maxsize = pyGetAttr(self, "maxsize")
+    pyLtB(0, maxsize) and pyLeB(maxsize, pyCallM0(self, "_qsize"))
+  },
+  "put": pyLibMethod("Queue", "put") { self, a ->
+    if (a.pos.isEmpty() and !a.has("item")) { throw pyTypeError("Queue.put() missing 1 required positional argument: 'item'") }
+    val item = a.pos.isNotEmpty() ? a.pos[0] : a.get("item", null)
+    val bt = __pyQmodBlockArgs(a, 1)
+    if (pyTruth(pyGetAttr(self, "is_shutdown"))) { throw __pyQmodRaise(__pyQmodShutDownType) }
+    val maxsize = pyGetAttr(self, "maxsize")
+    if (pyLtB(0, maxsize) and !pyLtB(__pyQmodSize(self), maxsize)) {
+      if (!pyTruth(bt[0])) { throw __pyQmodRaise(__pyQmodFullType) }
+      __pyQmodWait(bt[1], "put()", __pyQmodFullType)
+    }
+    pyCallM1(self, "_put", item)
+    pySetAttr(self, "unfinished_tasks", pyAdd(pyGetAttr(self, "unfinished_tasks"), 1))
+    null
+  },
+  "get": pyLibMethod("Queue", "get") { self, a ->
+    val bt = __pyQmodBlockArgs(a, 0)
+    if (pyTruth(pyGetAttr(self, "is_shutdown")) and __pyQmodSize(self) == 0) { throw __pyQmodRaise(__pyQmodShutDownType) }
+    if (__pyQmodSize(self) == 0) {
+      if (!pyTruth(bt[0])) { throw __pyQmodRaise(__pyQmodEmptyType) }
+      __pyQmodWait(bt[1], "get()", __pyQmodEmptyType)
+    }
+    pyCallM0(self, "_get")
+  },
+  "put_nowait": pyLibMethod("Queue", "put_nowait") { self, a -> pyCallKw(pyGetAttr(self, "put"), [a.pos[0], false], ["block"]) },
+  "get_nowait": pyLibMethod("Queue", "get_nowait") { self, a -> pyCallKw(pyGetAttr(self, "get"), [false], ["block"]) },
+  "shutdown": pyLibMethod("Queue", "shutdown") { self, a ->
+    a.only(["immediate"])
+    val immediate = pyTruth(a.pos.isNotEmpty() ? a.pos[0] : a.get("immediate", false))
+    pySetAttr(self, "is_shutdown", true)
+    if (immediate) {
+      while (__pyQmodSize(self) > 0) {
+        pyCallM0(self, "_get")
+        if (pyLtB(0, pyGetAttr(self, "unfinished_tasks"))) { pySetAttr(self, "unfinished_tasks", pySub(pyGetAttr(self, "unfinished_tasks"), 1)) }
+      }
+    }
+    null
+  },
+  "_init": pyLibMethod("Queue", "_init") { self, a -> pySetAttr(self, "queue", PyDeque(-1)); null },
+  "_qsize": pyLibMethod("Queue", "_qsize") { self, a -> pyLength(pyGetAttr(self, "queue")) },
+  "_put": pyLibMethod("Queue", "_put") { self, a -> pyCallM1(pyGetAttr(self, "queue"), "append", a.pos[0]) },
+  "_get": pyLibMethod("Queue", "_get") { self, a -> pyCallM0(pyGetAttr(self, "queue"), "popleft") },
+  "__class_getitem__": __pyQmodAlias(),
+})
+
+internal lazy val __pyQmodPriorityType : PyType = pyLibClass("PriorityQueue", "queue", [__pyQmodType], {
+  "_init": pyLibMethod("PriorityQueue", "_init") { self, a -> pySetAttr(self, "queue", pyNewList([])); null },
+  "_qsize": pyLibMethod("PriorityQueue", "_qsize") { self, a -> pyLength(pyGetAttr(self, "queue")) },
+  "_put": pyLibMethod("PriorityQueue", "_put") { self, a ->
+    __pyHeapList(pyGetAttr(self, "queue"), "heappush", false).heapPush(a.pos[0], __pyHeapLess)
+    null
+  },
+  "_get": pyLibMethod("PriorityQueue", "_get") { self, a -> __pyHeapPop(__pyHeapList(pyGetAttr(self, "queue"), "heappop", true), __pyHeapLess) },
+})
+
+internal lazy val __pyQmodLifoType : PyType = pyLibClass("LifoQueue", "queue", [__pyQmodType], {
+  "_init": pyLibMethod("LifoQueue", "_init") { self, a -> pySetAttr(self, "queue", pyNewList([])); null },
+  "_qsize": pyLibMethod("LifoQueue", "_qsize") { self, a -> pyLength(pyGetAttr(self, "queue")) },
+  "_put": pyLibMethod("LifoQueue", "_put") { self, a -> pyCallM1(pyGetAttr(self, "queue"), "append", a.pos[0]) },
+  "_get": pyLibMethod("LifoQueue", "_get") { self, a -> pyCallM0(pyGetAttr(self, "queue"), "pop") },
+})
+
+// SimpleQueue: unbounded, first in first out, no task counting (CPython's _queue.SimpleQueue).
+internal lazy val __pyQmodSimpleType : PyType = pyLibClass("SimpleQueue", "_queue", [pyObjectType], {
+  "__init__": pyLibMethod("SimpleQueue", "__init__") { self, a ->
+    if (a.pos.isNotEmpty() or a.kw.isNotEmpty()) { throw pyTypeError("SimpleQueue() takes no arguments") }
+    pySetAttr(self, "_items", PyDeque(-1))
+    null
+  },
+  "put": pyLibMethod("SimpleQueue", "put") { self, a ->
+    a.only(["item", "block", "timeout"])
+    pyCallM1(pyGetAttr(self, "_items"), "append", a.pos.isNotEmpty() ? a.pos[0] : a.get("item", null))
+    null
+  },
+  "put_nowait": pyLibMethod("SimpleQueue", "put_nowait") { self, a -> pyCallM1(pyGetAttr(self, "_items"), "append", a.pos[0]); null },
+  "get": pyLibMethod("SimpleQueue", "get") { self, a ->
+    val bt = __pyQmodBlockArgs(a, 0)
+    val items = pyGetAttr(self, "_items")
+    if (pyLength(items) == 0) {
+      if (!pyTruth(bt[0])) { throw __pyQmodRaise(__pyQmodEmptyType) }
+      __pyQmodWait(bt[1], "get()", __pyQmodEmptyType)
+    }
+    pyCallM0(items, "popleft")
+  },
+  "get_nowait": pyLibMethod("SimpleQueue", "get_nowait") { self, a ->
+    val items = pyGetAttr(self, "_items")
+    if (pyLength(items) == 0) { throw __pyQmodRaise(__pyQmodEmptyType) }
+    pyCallM0(items, "popleft")
+  },
+  "empty": pyLibMethod("SimpleQueue", "empty") { self, a -> pyLength(pyGetAttr(self, "_items")) == 0 },
+  "qsize": pyLibMethod("SimpleQueue", "qsize") { self, a -> pyLength(pyGetAttr(self, "_items")) },
+  "__class_getitem__": __pyQmodAlias(),
+})
+
+fun pyQueueModule() : PyModule {
+  val m : open Map<string, any?> = {:}
+  m["Empty"] = __pyQmodEmptyType
+  m["Full"] = __pyQmodFullType
+  m["ShutDown"] = __pyQmodShutDownType
+  m["Queue"] = __pyQmodType
+  m["PriorityQueue"] = __pyQmodPriorityType
+  m["LifoQueue"] = __pyQmodLifoType
+  m["SimpleQueue"] = __pyQmodSimpleType
+  m["__all__"] = pyNewList(["Empty", "Full", "ShutDown", "Queue", "PriorityQueue", "LifoQueue", "SimpleQueue"])
+  return pyNativeModule("queue", m)
+}
