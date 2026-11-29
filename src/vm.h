@@ -1672,6 +1672,12 @@ private:
     bool remakeCounted(FunctionProto& f, const FunctionProto::NativeRegion& region, const Value* base, const Value* top);
     // A region's code run on the frame at `base` from way in `at` (WW_SSA=compare: by both tiers, compared).
     int64_t runRegions(const FunctionProto& f, const FunctionProto::NativeRegion& region, const std::vector<FunctionProto::NativeRegion>& regions, uint32_t at, Value* base, int64_t contextSlot);
+    // Calls from native code to native code (emitter plan part 6): the frames callees left in, kept by
+    // the ncall step (native::NativeLeft, kNativeCallLevels + 1 of them, three words each), and how
+    // many; pushLeftFrames pushes them, the outermost first, and the VM goes on in the innermost.
+    std::unique_ptr<uint64_t[]> nativeLeft_;
+    uint64_t nativeLeftCount_ = 0;
+    void pushLeftFrames(CallFrame*& frame, Value*& base, const uint8_t*& code, const Value*& consts, std::atomic<uint64_t>*& caches, const uint8_t*& ip, Value*& sp);
     const Value* slowB_ = nullptr;
     const Value* slowC_ = nullptr;
 #endif

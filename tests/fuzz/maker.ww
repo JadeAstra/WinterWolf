@@ -28,13 +28,22 @@ val intLiterals = ["0", "1", "2", "3", "7", "-1", "-5", "100", "255", "1000", "1
                    "9223372036854775807", "(-9223372036854775807 - 1)", "65536", "-65537"]
 val floatLiterals = ["0.0", "1.0", "-1.5", "0.1", "1e10", "-0.0", "3.25", "1e300", "-2.5e-8", "0.5"]
 
-class Maker(val dice : Dice) {
+class Maker(val dice : Dice, val calls : bool = false) {
   var depth = 0
+  // With calls (emitter plan part 6): two helpers each program has, an int's and a float's, too large
+  // to be put in place, called from inside its functions' loops (not from inside the helpers).
+  var inHelper = false
   // Variables a function has: its parameters a, b, x; its own i0 to i3 and f0 to f2; the loop's k
   // (and m, inside an inner loop).
   var innerLoop = false
 
   fun intLeaf() : string {
+    if (calls and !inHelper and depth < 3 and dice.chance(12)) {
+      depth += 1
+      val made = "h0(${intExpr()}, ${intExpr()})"
+      depth -= 1
+      return made
+    }
     val choice = dice.below(10)
     if (choice < 3) { return dice.chance(70) ? dice.pick(["0", "1", "2", "3", "7", "-1", "-5", "100", "255"]) : dice.pick(intLiterals) }
     if (choice < 7) {
@@ -46,6 +55,12 @@ class Maker(val dice : Dice) {
     return "xs.size"
   }
   fun floatLeaf() : string {
+    if (calls and !inHelper and depth < 3 and dice.chance(8)) {
+      depth += 1
+      val made = "h1(${floatExpr()}, ${intExpr()})"
+      depth -= 1
+      return made
+    }
     val choice = dice.below(9)
     if (choice < 3) { return dice.pick(floatLiterals) }
     if (choice < 6) { return dice.pick(["f0", "f1", "f2", "x"]) }
@@ -141,13 +156,31 @@ class Maker(val dice : Dice) {
     return out
   }
 
+  // The helpers (with calls): eight steps or more each, wrapping whole number work and float work, now
+  // and then a division by b less a constant (a division by zero, where b is that).
+  fun helpers() : string {
+    var out = "fun h0(a : int, b : int) : int {\n  var x = a ^ b\n"
+    for (s in 0..<(8 + dice.below(4))) {
+      out += "  x = x ${dice.pick(["&+", "&-", "&*", "^", "&", "|"])} ${dice.pick(["a", "b", "(x >>> 3)", "(b << 2)", "17", "12345", "255"])}\n"
+    }
+    if (dice.chance(30)) { out += "  x = x / (b - ${dice.pick(["0", "3", "7", "100"])})\n" }
+    out += "  return x\n}\n"
+    out += "fun h1(y : float, n : int) : float {\n  var z = y * 0.5\n"
+    for (s in 0..<(8 + dice.below(4))) {
+      out += "  z = z ${dice.pick(["+", "-", "*"])} ${dice.pick(["y", "0.5", "1.25", "(n * 1.0)", "-2.5"])}\n"
+    }
+    out += "  return z\n}\n"
+    return out
+  }
+
   fun program() : string {
     var out = "// made by tests/fuzz/maker.ww\nclass C {\n  var n = 0\n  var t = 0.0\n}\n"
     out += "fun run(name : string, block : () -> string) {\n  try { print(name, block()) } catch (e : Exception) { print(name, e#.name) }\n}\n"
+    if (calls) { out += helpers() }
     val functions = 1 + dice.below(3)
     for (f in 0..<functions) { out += function("f$f") }
-    val calls = dice.pick([1, 3, 70])
-    out += "for (r in 0..<$calls) {\n"
+    val times = dice.pick([1, 3, 70])
+    out += "for (r in 0..<$times) {\n"
     for (f in 0..<functions) {
       out += "  run(\"f$f \$r\") { f$f(r ${dice.pick(["+", "-", "*"])} ${dice.pick(intLiterals)}, ${dice.pick(intLiterals)}, ${dice.pick(floatLiterals)}, List(8) { it * ${dice.pick(["3", "-7", "1000"])} }.toOpenList(), List(8) { it * ${dice.pick(floatLiterals)} }.toOpenList(), C()) }\n"
     }
@@ -170,14 +203,14 @@ class Fuzzed(val tried : int, val differed : List<string>)
 // Programs from `firstSeed` on, `count` of them (or for `minutes`, where more than 0), each run by
 // `ww` the four ways in a folder of its own. `show`: each program and what each way gave, printed.
 fun fuzz(ww : string, firstSeed : int, count : int, minutes : int = 0, keep : FilePath? = null, show : bool = false,
-         environment : Map<string, string?> = {:}) : Fuzzed {
+         environment : Map<string, string?> = {:}, calls : bool = false) : Fuzzed {
   val place = FilePath.createTempDirectory("fuzz")
   val started = Instant.now()
   var tried = 0
   val differed : open List<string> = []
   var seed = firstSeed
   while ((minutes > 0 and Instant.now() - started < (minutes * 60).seconds) or (minutes == 0 and tried < count)) {
-    val text = Maker(Dice(seed)).program()
+    val text = Maker(Dice(seed), calls).program()
     val file = FilePath(place, "case.ww")
     file.writeText(text)
     var outputs : open List<string> = []

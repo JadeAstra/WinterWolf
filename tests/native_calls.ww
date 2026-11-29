@@ -1,0 +1,223 @@
+// Calls from native code to native code (emitter plan part 6): a loop's region calling a function's
+// whole region itself, with no VM frame pushed, each answer the VM's. A callee that leaves for the
+// VM (a string made, a print, a guess that misses, an error) makes its caller leave too, and the VM
+// goes on in the callee with its frame as the VM's call would have pushed it: what it prints, the
+// error and its stack trace, a handler in the caller catching it, all as without native code.
+// Recursion deeper than native calls nest (256) goes on in the VM. (Each callee too large to be
+// put in place, as the compiler puts small ones.)
+
+fun mix(a : int, b : int) : int {
+  var x = a ^ b
+  x = x &* 31 &+ 7
+  x = x ^ (x >>> 3)
+  x = x &+ (b << 2)
+  x = x ^ (a &* 17)
+  x = x &- (x >> 5)
+  x = x ^ 12345
+  x = x &+ a
+  return x & 1048575
+}
+fun mixAll(n : int) : int {
+  var t = 0
+  for (i in 0..<n) { t = mix(i, t) }
+  return t
+}
+for (round in 0..<3) { print("mixed", mixAll(50000)) }
+// expect: mixed 523661
+// expect: mixed 523661
+// expect: mixed 523661
+
+// Three levels, all native, the innermost a float's.
+fun scaled(x : float, k : float) : float {
+  var y = x * k
+  y = y + 0.5
+  y = y * 0.25
+  y = y - 1.0
+  y = y * 1.125
+  y = y + k
+  y = y * 0.875
+  y = y - 0.0625
+  return y * 0.5
+}
+fun middle(a : int, f : float) : float {
+  var s = f * 0.5
+  s = scaled(s, 1.5)
+  s = s + a
+  s = s * 0.75
+  s = s - 2.0
+  s = s * 1.25
+  s = s + 0.125
+  s = s * 0.5
+  return s
+}
+fun outer(n : int) : float {
+  var total = 0.0
+  for (i in 0..<n) { total = total * 0.5 + middle(i, total) }
+  return total
+}
+for (round in 0..<2) { print("outer", outer(5000)) }
+// expect: outer 5126.812779342657
+// expect: outer 5126.812779342657
+
+// A callee that leaves for the VM part of the time (a string made and printed, every 20000th time):
+// what it prints in its order, the loop going on after.
+fun noisy(i : int, t : int) : int {
+  var x = (i ^ t) &* 7
+  x = x & 65535
+  x = x ^ (x >>> 3)
+  x = x &+ (t << 2)
+  x = x ^ (i &* 17)
+  x = x & 65535
+  if (i % 20000 == 19999) { print("noisy at ${i}: ${x}") }
+  return x &+ 1
+}
+fun noisyAll(n : int) : int {
+  var t = 0
+  for (i in 0..<n) { t = noisy(i, t) }
+  return t
+}
+print("noisy", noisyAll(100000))
+// expect: noisy at 19999: 2145
+// expect: noisy at 39999: 14294
+// expect: noisy at 59999: 34842
+// expect: noisy at 79999: 51793
+// expect: noisy at 99999: 14764
+// expect: noisy 14765
+
+// An error thrown in a callee, three levels down, after many calls made natively: its message,
+// its stack trace, a handler in the caller of the loop catching it.
+fun divided(a : int, b : int) : int {
+  var x = a &* 3
+  x = x &+ b
+  x = x ^ (x >>> 3)
+  x = x &+ (b << 2)
+  x = x ^ (a &* 17)
+  x = x & 1048575
+  return x / (b - 9000)
+}
+fun step(a : int, b : int) : int {
+  var y = a &+ 1
+  y = y ^ b
+  y = y &* 5
+  y = y ^ (y >>> 2)
+  y = y & 1048575
+  y = y &+ divided(y, b)
+  return y & 1048575
+}
+fun stepAll(n : int) : int {
+  var t = 0
+  for (i in 0..<n) { t = t &+ step(i, i) }
+  return t
+}
+try {
+  print("stepped", stepAll(20000))
+} catch (e : ArithmeticException) {
+  print("caught", e.message)
+  print(e.stackTrace.take(4))
+}
+// expect: caught division by zero
+// expect: ["at divided (native_calls.ww:96)", "at step (native_calls.ww:104)", "at stepAll (native_calls.ww:109)", "at <script> (native_calls.ww:113)"]
+
+// Recursion past the native levels: the deeper calls the VM's, the answer the same.
+fun depth(n : int, acc : int) : int {
+  var a = acc &+ n
+  a = a ^ (n &* 3)
+  a = a & 1048575
+  a = a &+ (n >>> 1)
+  a = a ^ 255
+  if (n == 0) { return a }
+  return depth(n - 1, a)
+}
+fun depths(times : int) : int {
+  var t = 0
+  for (i in 0..<times) { t = t &+ depth(600, i) }
+  return t
+}
+print("depth", depths(400))
+// expect: depth 108597496
+
+// A method of an object's class, called natively; then an object of a subclass that overrides it
+// at the same call (another class: the VM's call), then the first again.
+class Stepper(var salt : int) {
+  fun next(a : int, b : int) : int {
+    var x = a ^ b
+    x = x &* 31 &+ salt
+    x = x ^ (x >>> 3)
+    x = x &+ (b << 2)
+    x = x ^ (a &* 17)
+    x = x & 1048575
+    return x
+  }
+}
+class Skipper(salt : int) : Stepper(salt) {
+  override fun next(a : int, b : int) : int {
+    var x = a &+ b
+    x = x &* 7 &+ salt
+    x = x ^ (x >>> 5)
+    x = x &- (b >> 1)
+    x = x & 1048575
+    return x
+  }
+}
+fun stepped(s : Stepper, n : int) : int {
+  var t = 0
+  for (i in 0..<n) { t = s.next(i, t) }
+  return t
+}
+val plain = Stepper(9)
+val skipping = Skipper(9)
+print("methods", stepped(plain, 50000), stepped(skipping, 50000), stepped(plain, 50000))
+// expect: methods 424474 701611 424474
+
+// A caller whose frame is large (forty variables): the callee's frame past its context more than
+// 4095 bytes on, past what an ARM64 add holds in itself (2026-11-29, found by fuzzing under QEMU:
+// the frame's register made twice what it should be).
+fun wideMix(n : int, a : int) : string {
+  var q1 = a + 1
+  var q2 = a + 2
+  var q3 = a + 3
+  var q4 = a + 4
+  var q5 = a + 5
+  var q6 = a + 6
+  var q7 = a + 7
+  var q8 = a + 8
+  var q9 = a + 9
+  var q10 = a + 10
+  var q11 = a + 11
+  var q12 = a + 12
+  var q13 = a + 13
+  var q14 = a + 14
+  var q15 = a + 15
+  var q16 = a + 16
+  var q17 = a + 17
+  var q18 = a + 18
+  var q19 = a + 19
+  var q20 = a + 20
+  var q21 = a + 21
+  var q22 = a + 22
+  var q23 = a + 23
+  var q24 = a + 24
+  var q25 = a + 25
+  var q26 = a + 26
+  var q27 = a + 27
+  var q28 = a + 28
+  var q29 = a + 29
+  var q30 = a + 30
+  var q31 = a + 31
+  var q32 = a + 32
+  var q33 = a + 33
+  var q34 = a + 34
+  var q35 = a + 35
+  var q36 = a + 36
+  var q37 = a + 37
+  var q38 = a + 38
+  var q39 = a + 39
+  var q40 = a + 40
+  var t = 0
+  for (i in 0..<n) { t = mix(i, t) }
+  return "$t $q1 $q2 $q3 $q4 $q5 $q6 $q7 $q8 $q9 $q10 $q11 $q12 $q13 $q14 $q15 $q16 $q17 $q18 $q19 $q20 $q21 $q22 $q23 $q24 $q25 $q26 $q27 $q28 $q29 $q30 $q31 $q32 $q33 $q34 $q35 $q36 $q37 $q38 $q39 $q40"
+}
+for (round in 0..<3) { print("wide", wideMix(50000, round)[0..<20]) }
+// expect: wide 523661 1 2 3 4 5 6 7
+// expect: wide 523661 2 3 4 5 6 7 8
+// expect: wide 523661 3 4 5 6 7 8 9

@@ -69,8 +69,13 @@ void addressOf(Encoder& e, Reg d, Reg base, int64_t off) {
     }
     if (e.addImm(Encoder::Add, d, base, off)) return;
     if (off < 0 && e.addImm(Encoder::Sub, d, base, -off)) return;
-    e.movImm(d, off);
-    e.alu(Encoder::Add, d, base, d);
+    // (Through kAddr where `d` is `base`: the base itself moved, as a native call moves x28 past its
+    // caller's context, more than 4095 bytes on where the caller's frame is large; 2026-11-29, found
+    // by tools/fuzz/fuzz.ww --calls under QEMU, x28 made twice the offset.)
+    const Reg t = d == base ? kAddr : d;
+    if (t == base) throw std::runtime_error("native code: an address made from kAddr into itself");
+    e.movImm(t, off);
+    e.alu(Encoder::Add, d, base, t);
 }
 int64_t slotOffset(int64_t slot, int part = 0) {
     if (slot < 0) throw std::runtime_error("native code: a slot before the frame");
@@ -621,6 +626,157 @@ STEP(homeli) {
 STEP(homecopy) {
     e.loadD(kF2, ctxAt(e, p, offsetof(RegionContext, homes) + static_cast<size_t>(st.slot2) * 8));
     e.storeD(ctxAt(e, p, offsetof(RegionContext, homes) + static_cast<size_t>(st.slot) * 8), kF2);
+    return true;
+}
+// A call from native code to native code (emitter plan part 6), as steps_x64.cpp's ncall: the same
+// checks, the function (or the object, of the class the region saw) and the arguments put in the
+// callee's frame past the caller's context, the callee's context's words set, its code entered with
+// its frame's slots in x28. A region goes back to where sp + kWayBackAt says (the way in keeps it
+// there; a call of C++ inside changes lr): the callee is given room of its own below the caller's
+// (sp less kCallRoom), where it goes back to after the call kept at its sp + kWayBackAt, and it
+// gives where the VM goes on in x0. Its return, its leaving and the call that cannot be made as
+// x86-64's. (Every register a region gives values is free here, in a way out's piece after its
+// stores; x15 to x17 are the places' and the constants' own, as everywhere.)
+constexpr int32_t kCallRoom = 176;
+static_assert(kCallRoom % 16 == 0 && kWayBackAt + 8 <= kCallRoom, "a callee's room: on 16, its way back in it");
+STEP(ncall) {
+    const CallInfo& c = *reinterpret_cast<const CallInfo*>(static_cast<intptr_t>(st.ki));
+    const int slow = e.label(), left = e.label(), missed = e.label(), none = e.label();
+    const int64_t to = c.calleeAt;
+    auto ctx = [&](size_t offset) { return ctxAt(e, p, offset); };
+    auto callee = [&](size_t offset) { return slotAt(e, to + c.calleeContext, static_cast<int>(offset), 8); };
+    // The function the region saw; or for a method, the object an instance of the class the region
+    // saw, shared or this core's. Then the callee's code.
+    kindOf(e, x1, c.f);
+    cmpK(e, x1, Lay::kKindObj);
+    e.jump(NE, local(missed));
+    e.load(x2, slotAt(e, c.f, 8, 8));
+    if (c.cls == nullptr) {
+        e.movImm(x1, static_cast<int64_t>(reinterpret_cast<intptr_t>(c.closure)));
+        e.cmp(x1, x2);
+        e.jump(NE, local(missed));
+    } else {
+        const int shared = e.label();
+        e.loadByte(x1, at(x2, Lay::kObjType));
+        cmpK(e, x1, Lay::kTypeInstance);
+        e.jump(NE, local(missed));
+        e.loadByte(x1, at(x2, Lay::kObjCore));
+        e.cbz(x1, local(shared));
+        e.load(x3, ctx(offsetof(RegionContext, core)));
+        e.cmp(x1, x3);
+        e.jump(NE, local(slow));
+        e.bind(shared);
+        e.load(x1, at(x2, Lay::kInstClass));
+        e.movImm(x3, static_cast<int64_t>(reinterpret_cast<intptr_t>(c.cls)));
+        e.cmp(x1, x3);
+        e.jump(NE, local(missed));
+    }
+    e.movImm(x9, static_cast<int64_t>(reinterpret_cast<intptr_t>(c.code)));
+    e.load(x9, at(x9));
+    e.cbz(x9, local(none));
+    // Each argument in a slot of the kind its parameter's check takes.
+    for (int k = 0; k < c.argc; k++)
+        if (c.kinds[k] != 0) {
+            kindOf(e, x1, c.x[k]);
+            cmpK(e, x1, c.kinds[k]);
+            e.jump(NE, local(slow));
+        }
+    // Native levels left, room for the callee's frame and context, nothing asked (the poll).
+    e.load(x10, ctx(offsetof(RegionContext, callsLeft)));
+    cmpK(e, x10, 0);
+    e.jump(LE, local(slow));
+    addressOf(e, x3, kBase, slotOffset(to + c.calleeEnd));
+    e.load(x4, ctx(offsetof(RegionContext, stackEnd)));
+    e.cmp(x3, x4);
+    e.jump(HI, local(slow));
+    e.load(x3, ctx(offsetof(RegionContext, attention)));
+    e.loadByte(x3, at(x3));
+    e.cbnz(x3, local(slow), true);
+    // The function and the arguments, each copied whole (R_CALL_PUT).
+    e.loadQ(kF2, slotAt(e, c.f, 0, 16));
+    e.storeQ(slotAt(e, to, 0, 16), kF2);
+    for (int k = 1; k <= c.argc; k++) {
+        const int xk = c.x[k - 1];
+        if ((c.flags & (1 << (k - 1))) != 0) {
+            e.movImm(x3, static_cast<int64_t>(reinterpret_cast<intptr_t>(static_cast<const uint8_t*>(c.constants) + static_cast<size_t>(xk) * Lay::kValueSize)));
+            e.loadQ(kF2, at(x3));
+        } else {
+            e.loadQ(kF2, slotAt(e, xk, 0, 16));
+        }
+        e.storeQ(slotAt(e, to + k, 0, 16), kF2);
+    }
+    // The callee's context: what every frame shares, the caller's; its own captured variables, no
+    // places, one level fewer left.
+    for (const size_t word : {offsetof(RegionContext, attention), offsetof(RegionContext, core), offsetof(RegionContext, band), offsetof(RegionContext, globals),
+                              offsetof(RegionContext, units), offsetof(RegionContext, vm), offsetof(RegionContext, makeBox), offsetof(RegionContext, keys),
+                              offsetof(RegionContext, makeRoom), offsetof(RegionContext, findKey), offsetof(RegionContext, setKey),
+                              offsetof(RegionContext, stackEnd), offsetof(RegionContext, left), offsetof(RegionContext, leftCount)}) {
+        e.load(x3, ctx(word));
+        e.store(callee(word), x3);
+    }
+    e.movImm(x3, static_cast<int64_t>(reinterpret_cast<intptr_t>(c.upvalues)));
+    e.store(callee(offsetof(RegionContext, upvalues)), x3);
+    e.store(callee(offsetof(RegionContext, places)), zr);
+    addK(e, x10, x10, -1);
+    e.store(callee(offsetof(RegionContext, callsLeft)), x10);
+    // Counted (how often a callee leaves is weighed against it: VM::pushLeftFrames).
+    e.movImm(x3, static_cast<int64_t>(reinterpret_cast<intptr_t>(c.made)));
+    e.load(x4, at(x3));
+    addK(e, x4, x4, 1);
+    e.store(at(x3), x4);
+    // Called: its frame's slots in x28, its room below, where it goes back to (just past the br) kept there.
+    addressOf(e, kBase, kBase, slotOffset(to));
+    e.addImm(Enc::Sub, sp, sp, kCallRoom);
+    e.adr(x3, 12);
+    e.store(at(sp, kWayBackAt), x3);
+    e.br(x9);
+    e.addImm(Enc::Add, sp, sp, kCallRoom);
+    addressOf(e, kBase, kBase, -slotOffset(to));
+    // Its return: its result (on top of its frame, not a Ref) where the VM's RETURN puts it (slot S)
+    // and the call after it (slot A).
+    e.tbz(x0, kOutReturns, local(left));
+    e.ubfm(x1, x0, 32, 47);
+    e.shiftImm(Enc::Lsl, x1, x1, 4);
+    addressOf(e, x2, kBase, slotOffset(to) - Lay::kValueSize);
+    e.alu(Enc::Add, x2, x2, x1);
+    e.loadByte(x1, at(x2));
+    cmpK(e, x1, Lay::kKindRef);
+    e.jump(EQ, local(left));
+    e.loadQ(kF2, at(x2));
+    e.storeQ(slotAt(e, c.s, 0, 16), kF2);
+    if (c.a != c.s) e.storeQ(slotAt(e, c.a, 0, 16), kF2);
+    e.jump(region(st.jump));
+    // It left for the VM: its frame kept (S in its way out's top byte), and this region leaves too.
+    e.bind(left);
+    e.load(x1, ctx(offsetof(RegionContext, leftCount)));
+    e.load(x2, at(x1));
+    e.movImm(x3, static_cast<int64_t>(sizeof(NativeLeft)));
+    e.mul(x4, x2, x3);
+    e.load(x5, ctx(offsetof(RegionContext, left)));
+    e.alu(Enc::Add, x4, x4, x5);
+    e.movImm(x3, static_cast<int64_t>(reinterpret_cast<intptr_t>(c.closure)));
+    e.store(at(x4, static_cast<int32_t>(offsetof(NativeLeft, closure))), x3);
+    addressOf(e, x3, kBase, slotOffset(to));
+    e.store(at(x4, static_cast<int32_t>(offsetof(NativeLeft, base))), x3);
+    e.movImm(x3, static_cast<int64_t>(static_cast<uint64_t>(c.s) << kOutCallSlot));
+    e.alu(Enc::Orr, x3, x3, x0);
+    e.store(at(x4, static_cast<int32_t>(offsetof(NativeLeft, out))), x3);
+    addK(e, x2, x2, 1);
+    e.store(at(x1), x2);
+    e.movImm(x0, static_cast<int64_t>(c.left));
+    e.load(lr, at(sp, kWayBackAt));
+    e.ret();
+    // No code for the callee: a miss where it was taken away for good, the VM's call where not made yet.
+    e.bind(none);
+    e.movImm(x3, static_cast<int64_t>(reinterpret_cast<intptr_t>(c.dropped)));
+    e.loadByte(x3, at(x3));
+    e.cbz(x3, local(slow));
+    // Another function or class than the region saw, or its callee dropped: the VM makes the call, a miss.
+    e.bind(missed);
+    e.movImm(x0, static_cast<int64_t>(c.missed));
+    e.load(lr, at(sp, kWayBackAt));
+    e.ret();
+    e.bind(slow);
     return true;
 }
 
@@ -1917,7 +2073,7 @@ constexpr Family kFamilies[] = {
     {"loopneii", loopneii}, {"loopneik", loopneik}, {"ltff", ltff}, {"ltfk", ltfk}, {"ltii", ltii}, {"ltik", ltik},
     {"maxf", maxf}, {"maxi", maxi}, {"minf", minf}, {"mini", mini}, {"modi", modi}, {"modik", modik},
     {"movf", movf}, {"movi", movi}, {"mulf", mulf}, {"mulfk", mulfk}, {"mulfkr", mulfkr}, {"muli", muli},
-    {"mulik", mulik}, {"mulikr", mulikr}, {"negf", negf}, {"negi", negi}, {"noflag", noflag}, {"notflag", notflag},
+    {"mulik", mulik}, {"mulikr", mulikr}, {"ncall", ncall}, {"negf", negf}, {"negi", negi}, {"noflag", noflag}, {"notflag", notflag},
     {"notnull", notnull}, {"nullslot", nullslot}, {"numf", numf}, {"ori", ori}, {"orik", orik}, {"packb", packb},
     {"poisonslot", poisonslot}, {"pushf", pushf}, {"pushi", pushi}, {"rcntae", rcntae}, {"rcntai", rcntai}, {"rcntde", rcntde},
     {"rcntdi", rcntdi}, {"ret", ret}, {"roundi", roundi}, {"safepoint", safepoint}, {"setf", setf}, {"setfalse", setfalse},

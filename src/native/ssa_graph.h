@@ -100,7 +100,7 @@ inline int locIndex(int loc) { return isCell(loc) ? loc - kCellLoc : loc & 63; }
 // a value from one place to another, a slot loaded at a way in (checked first, `Check`), one of a
 // way out's stores, a jump, a return to the VM.
 struct MOp {
-    enum class Kind : uint8_t { Step, Move, SlotLoad, Check, FrameStore, Jump, Ret } kind = Kind::Step;
+    enum class Kind : uint8_t { Step, Move, SlotLoad, Check, FrameStore, Jump, Ret, Call } kind = Kind::Step;
     int node = -1;              // Step, SlotLoad, Check: the graph's node
     int state = -1, store = -1;  // FrameStore: the frame state, and which of its way out's stores
     std::vector<int> regs;       // Step, FrameStore: the registers its name gives, in order
@@ -109,6 +109,10 @@ struct MOp {
     int exit = -1;               // Step (where it cannot do its part), Check: a label
     bool goesOn = true;          // Step: whether it may go on to what follows
     int64_t ret = 0;             // Ret: where the VM goes on, its top, whether it is a miss
+    // Call (emitter plan part 6): the call the region makes itself (native::CallInfo), in a way out's piece
+    // after its stores; on to `jump` (the way in after the call) where the callee returns, and on to
+    // what follows (its Ret, the VM making the call) where the call cannot be made.
+    const void* call = nullptr;
     // What the check of the code follows: a Step's reads and writes (a place and the value there:
     // its name's registers, and the flag), a Move's value moved (and the value it is there, a
     // phi's, where the two differ), a SlotLoad's value.

@@ -69,6 +69,7 @@ int32_t i32(const Ins& i, int k) {
 // An instruction the region leaves to the VM.
 struct Island {};
 [[noreturn]] void island() { throw Island{}; }
+bool nativeCallsOn();  // (below: whether the SSA tier makes calls itself, part 6)
 
 // An instruction that ends the function (a return, or a throw), where a region leaves for the VM
 // for good: what is left of the function is the VM's.
@@ -451,6 +452,7 @@ struct Region {
     std::unordered_map<uint32_t, int> index;   // where an instruction starts -> its place in `ins`
     std::unordered_map<uint32_t, int> tops;    // the VM's top where each run instruction starts (-1: not known)
     std::map<int, uint16_t> hints;             // what each slot is read and written as by the typed instructions
+    std::map<int, uint16_t> directHints;       // the same, by the typed instructions alone (not across moves)
     // Slots a field holding a list is read into in the loop, and what that list holds where the
     // region is made (-2: fields of two kinds into one slot): a guess, checked as the frame's.
     mutable std::map<int, int> fieldLists;
@@ -503,6 +505,12 @@ struct Region {
     std::set<int> outside;
     std::set<int> seeds;
     bool function = false;  // a whole function's region
+    // The calls the SSA tier may make itself (emitter plan part 6), by instruction: planCall's.
+    std::map<int, native::CallInfo*> calls;
+    // And those likely to be, where nothing is known of the callee yet (planCall): weighed as calls are.
+    std::set<int> likelyCalls;
+    std::map<int, int> topsAfterCalls;  // the top just after each such call, by the instruction after it
+    std::map<int, uint16_t> callResults;  // and the kind of its result there (its callee's return type), where known
     // Registers plan part B (2026-11-17): a loop's region made first counts what it runs (each
     // instruction, and its times round: `counts`, made with its code); one made again from those
     // counts (NativeSeen::runs) chooses what to keep in memory by how often each value is used.
@@ -689,6 +697,112 @@ struct Region {
     // The class an RCall at `i` makes a value of from its header alone, as the VM's RCall does at
     // once, where slot `callee` holds it as the region is made: kept in the value itself, every
     // field of its header a byte; nothing of a type given right before. Null for anything else.
+    // A call the SSA tier may make itself (emitter plan part 6), where the RCall or RInvoke at `i` is
+    // the VM's otherwise: of the function slot F holds as the region is made (compared with what is
+    // there at each call), or the method the class of the object in slot R has (that class compared),
+    // whose whole region a call may enter past its prologue (FunctionProto::nativeCallable), each
+    // argument of a kind its checks may take (the step checks each in its slot), nothing kept for the
+    // call from the instructions before (a type, a place or a destination given). Kept in `calls`,
+    // for forSsa; the first tier leaves for the VM there as before.
+    // The kind a function's result is of, by the type its returns are checked to be (0: not known).
+    static uint16_t returnedKind(const FunctionProto& p) {
+        return p.nativeReturnType == kTypeInt ? kInt : p.nativeReturnType == kTypeFloat ? kFloat : p.nativeReturnType == kTypeBool ? kBool : 0;
+    }
+    bool planning(int i) {
+        calls.erase(i);  // (decided afresh each time the analysis comes here: by what it knows now)
+        likelyCalls.erase(i);
+        callResults.erase(i);
+        return nativeCallsOn();
+    }
+    void planCall(const State& s, const Ins& x, int i) {
+        if (!planning(i)) return;
+        const Value* v = knownValue(s, u8(x, 1));
+        if (v == nullptr || !v->isObjType(ObjType::Closure)) return;
+        planFor(s, x, i, asClosure(*v), nullptr, 18, 14);
+    }
+    void planInvoke(const State& s, const Ins& x, int i, const Value& name) {
+        if (!planning(i)) return;
+        const Value* v = knownValue(s, u8(x, 1));
+        if (v == nullptr || !v->isObjType(ObjType::Instance) || !name.isObjType(ObjType::String)) return;
+        const ObjClass* const cls = asInstance(*v)->cls;
+        const ObjString* const method = asString(name);
+        // (A name open to this code, as the VM's RInvoke finds it: InvokeOwn's, or one not restricted.)
+        if ((method->restricted & 1) != 0 && (u8(x, 5) & 16) == 0) return;
+        const Value* found = cls->methods.find(method);
+        if (found == nullptr || !found->isObjType(ObjType::Closure)) return;
+        planFor(s, x, i, asClosure(*found), cls, 22, 18);
+    }
+    // `size`: the instruction's operands (where the VM goes on after it); `resumeAt`: its resume's.
+    void planFor(const State& s, const Ins& x, int i, ObjClosure* closure, const ObjClass* cls, int size, int resumeAt) {
+        if (f.nativeContextSlot <= 0) return;
+        const int argc = u8(x, 4), flags = u8(x, 5) & 15;
+        FunctionProto& p = *const_cast<FunctionProto*>(closure->proto);
+        if (p.nativeCallDropped != 0) return;  // (no callee's any more: the VM's call, as before part 6)
+        // A function not yet run (its run code not made: a loop's region made first, as the loop starts,
+        // before its first call), or this region the one made first (it counts, the first tier's, which
+        // leaves at each call): the call likely one a region made again will make itself. Weighed as the
+        // region's work, and come back in after; no call made here.
+        if (counting || (p.run.empty() && argc == p.arity)) {
+            if (argc == p.arity && (p.run.empty() || p.nativeCallable)) {
+                likelyCalls.insert(i);
+                topsAfterCalls[i + 1] = u8(x, 2);
+                if (const uint16_t k = returnedKind(p); k != 0) callResults[i] = k;
+            }
+            return;
+        }
+        if (!p.nativeCallable || argc != p.arity || p.nativeContextSlot <= 0) return;
+        for (int back = 1; back <= 2 && i - back >= 0; back++) {
+            const Op before = ins[static_cast<size_t>(i - back)].op;
+            if (before == Op::WithTypes || before == Op::WithDestinationAt || before == Op::WithFrameDestination || before == Op::WithPlace ||
+                before == Op::WithRefResult)
+                return;
+        }
+        // Each parameter's check, made by the step on its argument in its slot (as CHECK_LOCAL's quick
+        // way would, the call the VM's where it fails); a constant's here.
+        uint8_t kinds[4] = {};
+        for (const auto& [slot, type] : p.nativeParamChecks) {
+            if (slot < 1 || slot > argc) return;
+            const int k = slot - 1, xk = u8(x, 6 + k);
+            const uint8_t kind = static_cast<uint8_t>(type == kTypeInt ? ValueKind::Int : type == kTypeFloat ? ValueKind::Float : ValueKind::Bool);
+            if ((flags & (1 << k)) != 0) {
+                const Value& cv = constant(xk);
+                if (static_cast<uint8_t>(cv.kind) != kind) return;
+            } else {
+                // (Known to be another kind: never made, rather than always missed.)
+                const uint16_t bits = static_cast<uint16_t>(s.kind(xk).bits & ~kEntry);
+                if (bits != 0 && bits != (type == kTypeInt ? kInt : type == kTypeFloat ? kFloat : kBool)) return;
+                kinds[k] = kind;
+            }
+        }
+        // (Made in the analysis, for worthIt, and again in the lowering, by what each knows; kept as long as
+        // the region's code is, as its steps' constants are, a few made in the analysis besides.)
+        native::CallInfo* const call = new native::CallInfo;
+        call->closure = closure;
+        call->cls = cls;
+        call->code = &p.nativeCallCode;
+        call->made = &p.nativeCallsMade;
+        call->dropped = &p.nativeCallDropped;
+        call->missed = static_cast<uint64_t>(x.at) | (static_cast<uint64_t>(s.top) << 32) | (uint64_t{1} << 48);
+        call->upvalues = closure->upvalues.data();
+        call->f = u8(x, 1), call->s = u8(x, 3), call->a = u8(x, 0), call->argc = argc;
+        call->flags = static_cast<uint8_t>(flags);
+        for (int k = 0; k < argc; k++) call->x[k] = static_cast<uint8_t>(u8(x, 6 + k));
+        for (int k = 0; k < argc; k++) call->kinds[k] = kinds[k];
+        call->constants = f.constants.data();
+        call->calleeAt = f.nativeContextSlot + kNativeContextSlots;
+        call->calleeContext = p.nativeContextSlot;
+        call->calleeEnd = p.nativeContextSlot + kNativeContextSlots;
+        // Where the VM goes on in the caller once the callee has returned (R_CALL_RETURN): the
+        // instruction after, its result left in slot S (A being S); else the call's slow way just
+        // after it, which puts it in A and comes back.
+        const uint32_t resume = call->a == call->s ? static_cast<uint32_t>(x.o - f.run.data()) + static_cast<uint32_t>(size) : static_cast<uint32_t>(i32(x, resumeAt));
+        call->left = static_cast<uint64_t>(resume) | (static_cast<uint64_t>(u8(x, 2)) << 32) | (uint64_t{1} << native::kOutLeft);
+        static const bool traceCalls = std::getenv("WW_TRACE_CALLS") != nullptr;
+        if (traceCalls) std::fprintf(stderr, "call planned: %s at %u calls %s\n", f.name.c_str(), x.at, p.name.c_str());
+        topsAfterCalls[i + 1] = u8(x, 2);  // (T: the result at S, below it, whatever A is)
+        if (const uint16_t k = returnedKind(p); k != 0) callResults[i] = k;
+        calls[i] = call;
+    }
     const ObjClass* madeValue(const State& s, int callee, int argc, int i) const {
         const Value* v = knownValue(s, callee);
         if (v == nullptr || !v->isObjType(ObjType::Class)) return nullptr;
@@ -1009,7 +1123,11 @@ struct Region {
     }
     int topAt(int i) const {
         auto t = tops.find(ins[static_cast<size_t>(i)].at);
-        return t == tops.end() ? -1 : t->second;
+        if (t != tops.end() && t->second >= 0) return t->second;
+        // After a call the SSA tier makes itself, or likely will (part 6), where the translator gave the
+        // instruction none: the call's own (its result left at S, the top just past it).
+        auto after = topsAfterCalls.find(i);
+        return after == topsAfterCalls.end() ? -1 : after->second;
     }
 
     // What each slot is read and written as by the typed instructions anywhere in the loop, and
@@ -1032,6 +1150,7 @@ struct Region {
                 if (t.form == 0) note(u8(x, 1), kind);
             }
         }
+        directHints = hints;
         for (bool changed = true; changed;) {
             changed = false;
             for (const Ins& x : ins) {
@@ -1602,7 +1721,8 @@ struct Region {
             out.ops.back().jumpExit = 0;
             // A return or a throw, or on the straight way to one (the exception made, B2): the VM
             // goes on from here and never comes back into the loop.
-            if (endsFunction(x.op) || endingAt(i)) {
+            // (Not a call the SSA tier makes itself, part 6: there the region goes on after it.)
+            if ((endsFunction(x.op) || endingAt(i)) && calls.count(i) == 0 && likelyCalls.count(i) == 0) {
                 out.ends = true;
                 return out;
             }
@@ -2195,7 +2315,10 @@ struct Region {
                     // read as its field's kind (checked where the region only guesses it), the
                     // box made (mkbox: the VM's where a collection is due) or the place made
                     // ready (mkplace), then each field written into it.
-                    if (boxed == nullptr) island();
+                    if (boxed == nullptr) {
+                        planCall(s, x, c.i);
+                        island();
+                    }
                     makeValue(c, boxed, place, a, callee, argc, [&](int k) { return std::pair<int, bool>(u8(x, 6 + k), (flags & (1 << k)) != 0); });
                     s.top = u8(x, 2);
                     c.fall(s);
@@ -2258,7 +2381,10 @@ struct Region {
                     c.fall(s);
                     return;
                 }
-                if (argc != 1 || !name.isObjType(ObjType::String) || asString(name)->utf8() != "add") island();
+                if (argc != 1 || !name.isObjType(ObjType::String) || asString(name)->utf8() != "add") {
+                    planInvoke(s, x, c.i, name);  // (a method the SSA tier may call itself: part 6)
+                    island();
+                }
                 const int list = c.objectSlot(u8(x, 1));
                 if (frameMapOrSet(s, list) || frameMapOrSet(s, pushedLocal(c.i, list))) {
                     // A set's add by the VM's way (sets-maps-plan parts 0 and 2, setadd): whether
@@ -3638,7 +3764,30 @@ struct Region {
                     if (e <= 0 || e >= static_cast<int>(ins.size()) || topAt(e) < 0 || outside.count(e)) continue;
                     if (in[static_cast<size_t>(e)].known && results[static_cast<size_t>(e)].island) continue;
                     more.insert(e);
-                    join(nextComeBack[e], afterIsland(in[i], static_cast<int>(i), topAt(e)));
+                    State back = afterIsland(in[i], static_cast<int>(i), topAt(e));
+                    // After a call the SSA tier makes itself, or likely will (part 6): its result (slot S)
+                    // taken as of the kind its callee returns, or where that is not known yet (a region
+                    // made first, before the callee has run), the one the typed instructions read it as;
+                    // as entered, so checked where it is loaded (the VM's there where it is not).
+                    // And each other slot the region knew nothing of there (a copy is known only as memory
+                    // holds it after an island) taken as the typed instructions themselves read it, as
+                    // entered: not across moves, which spread one variable's kind to the slot it shares
+                    // with another (2026-11-29, found by tools/fuzz/fuzz.ww --calls: a list's slot copied
+                    // to a temporary an int was held in elsewhere, guessed an int).
+                    if (e == static_cast<int>(i) + 1 && (calls.count(static_cast<int>(i)) != 0 || likelyCalls.count(static_cast<int>(i)) != 0)) {
+                        auto guess = [&](const std::map<int, uint16_t>& from, int slot) -> uint16_t {
+                            auto h = from.find(slot);
+                            if (h == from.end() || ((h->second & kInt) != 0) == ((h->second & kFloat) != 0)) return 0;
+                            return (h->second & kInt) != 0 ? kInt : kFloat;
+                        };
+                        const int result = u8(ins[i], 3);
+                        uint16_t kind = callResults.count(static_cast<int>(i)) != 0 ? callResults.at(static_cast<int>(i)) : guess(hints, result);
+                        if (kind != 0) back.kinds[result] = K{static_cast<uint16_t>(kEntry | kind)};
+                        for (int slot = 0; slot < back.top; slot++)
+                            if (slot != result && back.kind(slot).bits == kEntry)
+                                if (const uint16_t g = guess(directHints, slot); g != 0) back.kinds[slot] = K{static_cast<uint16_t>(kEntry | g)};
+                    }
+                    join(nextComeBack[e], back);
                 }
             }
             for (const auto& [e, st] : comeBack) join(nextComeBack[e], st);
@@ -8315,6 +8464,12 @@ struct Region {
         const std::vector<bool> otherClass = behindClassChecks();
         for (size_t i = 0; i < ins.size(); i++) {
             if (!in[i].known) continue;
+            if (results[i].island && (calls.count(static_cast<int>(i)) != 0 || likelyCalls.count(static_cast<int>(i)) != 0)) {
+                // A call the SSA tier makes itself (emitter plan part 6): its callee's region runs it in
+                // native code, the region's own work, not the VM's (counted as a few steps).
+                work += 4;
+                continue;
+            }
             if (results[i].island) {
                 // On a way out of the loop by return or throw: not its work. In a function's region
                 // (2026-11-15), a call where it leaves for good on the way to its return (the rest the
@@ -8381,6 +8536,7 @@ struct Region {
             "idxwk", "sizew", "getpi", "getpf", "notnull", "getg", "clsflag", "hgetpi", "hgetpf", "lookw", "lookf", "hidxpb", "hidxpi", "hidxpf",
             "hidxp2i", "hidxp2w", "hidxp2h", "setnull", "settrue", "setfalse"};
         auto pure = [&](const LOp& l) { return reads.count(l.stem) != 0; };
+        if (!calls.empty()) return false;  // (a call the SSA tier makes itself runs another function: part 6)
         for (const LOp& l : prologue)
             if (!pure(l)) return false;
         for (const LOp& l : headOps)
@@ -8431,6 +8587,21 @@ struct Region {
         return s;
     }
     // The region with its steps final, before its registers are given (makeRegionsTimed).
+    // Whether way out `e` of a whole function's region is a return the VM's quick RETURN could make
+    // (emitter plan part 6): at its RETURN, its result on top; or at the CHECK_RETURN before one,
+    // the result of a kind the check takes as the region knows it, so that the check changes
+    // nothing. A call from native code takes it as the callee's return.
+    bool returnsHere(const ExitPoint& e) const {
+        if (!function || e.state.top < 1) return false;
+        auto at = index.find(e.at);
+        if (at == index.end()) return false;
+        const Ins& x = ins[static_cast<size_t>(at->second)];
+        if (x.op == Op::Return) return true;
+        if (x.op != Op::CheckReturn) return false;
+        const uint16_t bits = e.state.kind(e.state.top - 1).bits;
+        const uint8_t type = u8(x, 0);
+        return (type == kTypeInt && bits == kInt) || (type == kTypeFloat && bits == kFloat) || (type == kTypeBool && bits == kBool);
+    }
     ssa::Region forSsa() const {
         ssa::Region out;
         out.name = f.name + "@" + std::to_string(ins.empty() ? 0 : ins[0].at);
@@ -8451,12 +8622,19 @@ struct Region {
                     ex.top = e.state.top;
                     ex.miss = e.miss;
                     ex.toEntry = e.toEntry;
+                    ex.returns = !e.miss && e.toEntry < 0 && returnsHere(e);
                     for (const LOp& l : e.stores) ex.stores.push_back(ssaStep(l));
                     if (e.toEntry >= 0) ways.insert(e.toEntry);
                     x.exits.push_back(std::move(ex));
                 }
                 x.fallsThrough = res.fallsThrough;
                 x.fallExit = res.fallExit;
+                if (auto call = calls.find(static_cast<int>(i)); call != calls.end() && res.island && !res.exits.empty() && i + 1 < ins.size() &&
+                    in[i + 1].known) {
+                    x.call = call->second;
+                    x.resumeIns = static_cast<int>(i) + 1;
+                    ways.insert(x.resumeIns);
+                }
             }
             out.ins.push_back(std::move(x));
         }
@@ -8530,6 +8708,29 @@ void loads(Assembler& a, const Region& r, int entry, std::vector<std::string>* n
         c.slot = reg.slot;
         c.exit = leave;
     }
+    // A slot the region reads as a number from memory (its value kept in its slot, or on the side
+    // of a split that keeps it there), as entered with a kind: checked here as a live register is,
+    // its reads loading it unchecked (2026-11-29, found by tools/fuzz/fuzz.ww --calls: a kind
+    // guessed where the VM comes back in after a call, a list's slot copied as an int).
+    std::set<int> seen;
+    for (const Reg& reg : r.liveAt(entry)) seen.insert(reg.slot);
+    for (const Result& res : r.results)
+        for (const LOp& l : res.ops) {
+            if ((l.stem != "loadi" && l.stem != "loadf") || l.slot < 0 || l.slot >= st.top || !seen.insert(l.slot).second) continue;
+            const K k = st.kind(l.slot);
+            const uint16_t w = static_cast<uint16_t>(k.bits & ~kEntry);
+            if (w == 0 || !(k.bits & kEntry)) continue;
+            const char* check = l.stem == "loadf" ? (w == kFloat ? "chkf" : nullptr)
+                                : w == kInt     ? "chkint"
+                                : w == kByte    ? "chkbyk"
+                                : (w & ~kWholes) == 0 ? "chki"
+                                                      : nullptr;
+            if (check == nullptr) throw std::runtime_error("a slot of two kinds at a way in");
+            if (names != nullptr) names->push_back(check);
+            Step& c = a.add(check);
+            c.slot = l.slot;
+            c.exit = leave;
+        }
     for (const Reg& reg : r.liveAt(entry)) {
         const int k = r.regs.at(reg);
         const std::string n = (reg.cls == CI ? "loadi_" : "loadf_") + std::to_string(k);
@@ -8872,6 +9073,15 @@ bool mayDo(Op op) {
     }
 }
 // The same of an instruction: a call the region makes itself (`list.add(x)`, 2026-11-15) too.
+// Whether the SSA tier makes calls itself (emitter plan part 6): where it is on; WW_NATIVE_CALLS=0 says not
+// (the calls the VM's, as before part 6).
+bool nativeCallsOn() {
+    static const bool off = [] {
+        const char* asked = std::getenv("WW_NATIVE_CALLS");
+        return asked != nullptr && std::string(asked) == "0";
+    }();
+    return !off && (ssa::mode() == ssa::Mode::On || ssa::mode() == ssa::Mode::Only || ssa::mode() == ssa::Mode::Compare);
+}
 bool mayDo(const FunctionProto& f, const Ins& x) {
     if (x.op == Op::RInvoke && u8(x, 4) == 1 && u16(x, 10) < f.constants.size()) {
         const Value& name = f.constants[u16(x, 10)];
@@ -8880,6 +9090,10 @@ bool mayDo(const FunctionProto& f, const Ins& x) {
     }
     return mayDo(x.op);
 }
+// And as a loop's instructions are weighed before its region is made: a method's call too, which the SSA
+// tier may make itself (emitter plan part 6), as a function's. (Not where a function's whole region is
+// to start: there a method's call made a start of many short functions' regions, toww 7% slower.)
+bool mayDoInLoop(const FunctionProto& f, const Ins& x) { return mayDo(f, x) || (x.op == Op::RInvoke && nativeCallsOn()); }
 
 // The loops of a function's run code: each Loop jumping back, with where it jumps.
 struct Candidate {
@@ -9055,7 +9269,7 @@ void makeRegionsTimed(FunctionProto& f, const NativeSeen& seen, uint32_t head, s
             for (int i = c.first; i <= c.last; i++) {
                 bool inLoop = false;
                 for (const auto& [from, to] : leftOut) inLoop = inLoop || (i >= from && i <= to);
-                const bool may = mayDo(f, all[static_cast<size_t>(i)]);
+                const bool may = function ? mayDo(f, all[static_cast<size_t>(i)]) : mayDoInLoop(f, all[static_cast<size_t>(i)]);
                 if (inLoop || (ending[static_cast<size_t>(i - c.first)] && !(function && may))) continue;
                 (may ? can : cannot)++;
             }
@@ -9153,6 +9367,7 @@ void makeRegionsTimed(FunctionProto& f, const NativeSeen& seen, uint32_t head, s
             const bool writesFrameOnly = r.frameOnly();
             if (bySsa) ways = part(4, [&] { return ssa::make(r.forSsa(), dumping, dumping ? &names : nullptr); });
             else if (ssa::mode() != ssa::Mode::Off) ssa::take(r.forSsa(), dumping);
+            const bool madeBySsa = !ways.empty();  // (else the first tier's, below)
             auto firstTier = [&] {
                 // (Colouring, spilling and liveness again timed together, as part 0, for WW_TIME_NATIVE.)
                 const bool given = part(0, [&] {
@@ -9187,7 +9402,7 @@ void makeRegionsTimed(FunctionProto& f, const NativeSeen& seen, uint32_t head, s
             // (Its own: the VM goes into it once the SSA tier's are past their limit.)
             uint32_t* missesBehind = behind.empty() ? nullptr : new uint32_t(0);
             for (size_t w = 0; w < ways.size(); w++)
-                out.push_back(FunctionProto::NativeRegion{ways[w].first, ways[w].second, misses, w == 0, !r.prologue.empty(), r.counts, writesFrameOnly, missesBehind});
+                out.push_back(FunctionProto::NativeRegion{ways[w].first, ways[w].second, misses, w == 0, !r.prologue.empty(), r.counts, writesFrameOnly, missesBehind, madeBySsa});
             if (!behind.empty()) {
                 for (size_t w = 0; w < behind.size(); w++)
                     out.push_back(FunctionProto::NativeRegion{behind[w].first, behind[w].second, missesBehind, w == 0, !r.prologue.empty(), r.counts, writesFrameOnly});
@@ -9264,6 +9479,42 @@ bool findLoops(FunctionProto& f) {
                 if (all[static_cast<size_t>(i)].op == Op::Return || all[static_cast<size_t>(i)].op == Op::ReturnInit)
                     f.nativeReturns.push_back(all[static_cast<size_t>(i)].at);
             if (f.nativeReturns.empty()) f.nativeCallHead = UINT32_MAX;
+        }
+        // Whether a call from native code may enter its whole region past its prologue itself
+        // (emitter plan part 6): every argument given (no default to fill in), no type arguments,
+        // and before its head nothing but checks of its parameters (of a type CHECK_LOCAL tells
+        // quickly, which the caller proves its arguments pass, so that skipping it changes
+        // nothing) and ENTER_PLACES of no places.
+        if (f.nativeCallHead != UINT32_MAX && f.typeArgs == 0 && f.quickArity == f.arity && f.quickFewest == f.arity && f.arity <= 4 &&
+            f.varargIndex < 0) {
+            bool plain = true;
+            std::vector<std::pair<uint16_t, uint8_t>> checks;
+            for (int i = 0; i < fh && plain; i++) {
+                const Ins& x = all[static_cast<size_t>(i)];
+                if (x.op == Op::EnterPlaces && x.o[0] == 0) continue;
+                const uint8_t type = x.op == Op::CheckLocal ? x.o[4] : 0;
+                if (x.op == Op::CheckLocal && (type == kTypeInt || type == kTypeFloat || type == kTypeBool)) {
+                    checks.emplace_back(u16(x, 0), type);
+                    continue;
+                }
+                plain = false;
+            }
+            if (plain) {
+                f.nativeCallable = true;
+                f.nativeParamChecks = std::move(checks);
+                // The type its returns are checked to be, where each RETURN has a CHECK_RETURN of one type
+                // just before it (int, float or bool).
+                uint8_t returned = 0;
+                bool same = true;
+                for (int i = fh; i <= last && same; i++) {
+                    if (all[static_cast<size_t>(i)].op != Op::Return) continue;
+                    const Ins* before = i > 0 ? &all[static_cast<size_t>(i) - 1] : nullptr;
+                    const uint8_t type = before != nullptr && before->op == Op::CheckReturn ? before->o[0] : 0;
+                    if ((type != kTypeInt && type != kTypeFloat && type != kTypeBool) || (returned != 0 && type != returned)) same = false;
+                    returned = type;
+                }
+                if (same) f.nativeReturnType = returned;
+            }
         }
     }
     for (size_t at = 0; at < f.run.size();) {

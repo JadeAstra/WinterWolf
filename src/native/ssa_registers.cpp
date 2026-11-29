@@ -1108,10 +1108,30 @@ private:
         Piece pc;
         pc.label = label;
         frameStores(st, at, pc.ops);
-        const Exit& e = *g_.states[static_cast<size_t>(st)].exit;
+        const FrameState& fs = g_.states[static_cast<size_t>(st)];
+        const Exit& e = *fs.exit;
+        // A call the region makes itself (emitter plan part 6): where the instruction's first way out
+        // would leave for the VM to make it, written back, the call made here, on into the way in
+        // after the call where the callee returns; the way out as before where it cannot be made.
+        if (fs.ins >= 0 && fs.exitIndex == 0 && r_.ins[static_cast<size_t>(fs.ins)].call != nullptr) {
+            const Instruction& x = r_.ins[static_cast<size_t>(fs.ins)];
+            int after = -1;
+            for (size_t b = 0; b < g_.blocks.size() && after < 0; b++)
+                if (g_.blocks[b].kind == BlockKind::Entry && g_.blocks[b].entry >= 0 &&
+                    r_.entries[static_cast<size_t>(g_.blocks[b].entry)].ins == x.resumeIns && blockLabel_[b] >= 0)
+                    after = blockLabel_[b];
+            if (after >= 0) {
+                MOp call;
+                call.kind = MOp::Kind::Call;
+                call.call = x.call;
+                call.jump = after;
+                pc.ops.push_back(call);
+            }
+        }
         MOp ret;
         ret.kind = MOp::Kind::Ret;
-        ret.ret = static_cast<int64_t>(e.at) | (static_cast<int64_t>(e.top) << 32) | (e.miss ? (int64_t{1} << 48) : 0);
+        ret.ret = static_cast<int64_t>(e.at) | (static_cast<int64_t>(e.top) << 32) | (e.miss ? (int64_t{1} << 48) : 0) |
+                  (e.returns ? (int64_t{1} << native::kOutReturns) : 0);
         pc.ops.push_back(ret);
         outOfLine_.push_back(std::move(pc));
         return label;
@@ -1485,6 +1505,12 @@ std::string verify(const Graph& g, const Code& c) {
                     w = meet(m.jump, st);
                     goesOn = false;
                     break;
+                case MOp::Kind::Call:
+                    // (The callee may change every register: on into the way in after the call, which loads what
+                    // it reads, or on to the way out the VM makes the call by, which reads only memory.)
+                    std::fill(st.begin(), st.end(), -1);
+                    w = meet(m.jump, st);
+                    break;
                 case MOp::Kind::Ret: goesOn = false; break;
             }
             if (!w.empty()) return w;
@@ -1530,6 +1556,7 @@ std::string listCode(const Graph& g, const Code& c) {
                     break;
                 }
                 case MOp::Kind::Jump: out += "jump L" + std::to_string(m.jump); break;
+                case MOp::Kind::Call: out += "call, on to L" + std::to_string(m.jump) + " where it returns"; break;
                 case MOp::Kind::Ret: out += "ret " + std::to_string(m.ret & 0xFFFFFFFF) + " top " + std::to_string((m.ret >> 32) & 0xFFFF) + ((m.ret >> 48) & 1 ? " (miss)" : ""); break;
             }
             out += "\n";

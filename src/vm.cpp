@@ -7404,6 +7404,27 @@ TailFn ownOf(const uint8_t* run, uint32_t at) { return TailTable::get()[static_c
 // The function's list of regions replaced (`publish`), and the regions of the old one not in the
 // new one (their ways in share `misses`) retired after: their code given back once no VM can be in
 // it (emitter plan part 2, native/code.cpp).
+// Where a call from native code enters the function itself (emitter plan part 6): its whole region
+// the SSA tier made, its start's code, where its prologue is no more than a caller proves
+// (FunctionProto::nativeCallable) and it looks at nothing once; none where that is not in `now`
+// (dropped, its code to be given back).
+void publishCallCode(FunctionProto& f, const std::vector<FunctionProto::NativeRegion>& now) {
+    void* code = nullptr;
+    uint32_t* misses = nullptr;
+    if (f.nativeCallable && f.nativeCallHead != UINT32_MAX && f.nativeCallDropped == 0)
+        for (const FunctionProto::NativeRegion& r : now)
+            if (r.ssa && r.first && !r.looks && r.head == f.nativeCallHead && *r.misses < kNativeMissLimit) {
+                code = r.code;
+                misses = r.misses;
+            }
+    if (code != nullptr) f.nativeCallMisses = misses;
+    if (std::getenv("WW_TRACE_CALLS") != nullptr) {
+        std::fprintf(stderr, "publish %s: callable %d head %u code %p; regions:", f.name.c_str(), f.nativeCallable ? 1 : 0, f.nativeCallHead, code);
+        for (const FunctionProto::NativeRegion& r : now) std::fprintf(stderr, " [head %u ssa %d first %d looks %d]", r.head, r.ssa ? 1 : 0, r.first ? 1 : 0, r.looks ? 1 : 0);
+        std::fprintf(stderr, "\n");
+    }
+    std::atomic_ref<void*>(f.nativeCallCode).store(code, std::memory_order_release);
+}
 template <class Publish>
 void retireDropped(const std::vector<FunctionProto::NativeRegion>* old, const std::vector<FunctionProto::NativeRegion>& now, Publish publish) {
     publish();
@@ -7421,6 +7442,7 @@ void publishLoop(VM* by, const VM* asker, FunctionProto& f, size_t which, const 
         for (const FunctionProto::NativeRegion& r : *now)
             if (*r.misses < kNativeMissLimit) list->push_back(r);
     list->insert(list->end(), made.begin(), made.end());
+    publishCallCode(f, *list);
     retireDropped(f.regionsNow.load(std::memory_order_relaxed), *list, [&] { f.regionsNow.store(list.get(), std::memory_order_release); });
     f.regionLists.push_back(std::move(list));
     const uint32_t head = f.nativeHeads[which];
@@ -7438,6 +7460,7 @@ void publishFunction(VM* by, const VM* asker, FunctionProto& f, const std::vecto
         for (const FunctionProto::NativeRegion& r : *now)
             if (*r.misses < kNativeMissLimit) list->push_back(r);
     list->insert(list->end(), made.begin(), made.end());
+    publishCallCode(f, *list);
     retireDropped(f.regionsNow.load(std::memory_order_relaxed), *list, [&] { f.regionsNow.store(list.get(), std::memory_order_release); });
     f.regionLists.push_back(std::move(list));
     const TailFn enter = TailTable::nativeEntry();
@@ -7470,6 +7493,7 @@ void publishCounted(VM* by, const VM* asker, FunctionProto& f, RegionCounts* cou
             else if (*r.misses < kNativeMissLimit) list->push_back(r);
         }
     list->insert(list->end(), made.begin(), made.end());
+    publishCallCode(f, *list);
     retireDropped(f.regionsNow.load(std::memory_order_relaxed), *list, [&] { f.regionsNow.store(list.get(), std::memory_order_release); });
     f.regionLists.push_back(std::move(list));
     for (uint32_t at : old) writeRunWord(by, asker, f, at, ownOf(f.run.data(), at));
@@ -8012,7 +8036,9 @@ int64_t VM::runRegions(const FunctionProto& f, const FunctionProto::NativeRegion
         stopped.fetch_add(1, std::memory_order_relaxed);
         return out;
     }
-    if (out != first) {
+    // (A callee's return marked in its way out, part 6: the SSA tier's mark alone, the first tier's code has none.)
+    const int64_t marked = int64_t{1} << native::kOutReturns;
+    if ((out & ~marked) != (first & ~marked)) {
         wrong = "the first tier left at " + std::to_string(static_cast<uint32_t>(first)) + " top " + std::to_string((static_cast<uint64_t>(first) >> 32) & 0xFFFF) +
                 ", the SSA tier at " + std::to_string(static_cast<uint32_t>(out)) + " top " + std::to_string((static_cast<uint64_t>(out) >> 32) & 0xFFFF);
     } else {
@@ -8049,6 +8075,62 @@ int64_t VM::runRegions(const FunctionProto& f, const FunctionProto::NativeRegion
         std::abort();
     }
     return out;
+}
+
+// Left from under calls a region made itself (emitter plan part 6): each callee's frame as the VM's
+// quick call would have pushed it, from what the ncall steps kept (nativeLeft_, the innermost first),
+// pushed the outermost first; each moved to where the VM's call puts it, slot S of its caller's
+// (the call's S, in its way out's top byte: in native code each is past its caller's context), its
+// slots up to its top (the innermost's where it left; each other's its call's, the callee's frame
+// moved after it); each but the innermost to go on where it called the next (its call's resume
+// place), the innermost where it left (its way out's instruction and top). The region the VM went
+// into is the frame running till then: it goes on, once its callee has returned, where `ip` says
+// (its call's resume place). Then the innermost is the frame running. A callee that left at a miss
+// counts it, as nativeEnter counts a region's, and past the limit its code is no callee's.
+static_assert(sizeof(native::NativeLeft) == 3 * sizeof(uint64_t), "a frame left: three words");
+void VM::pushLeftFrames(CallFrame*& frame, Value*& base, const uint8_t*& code, const Value*& consts, std::atomic<uint64_t>*& caches, const uint8_t*& ip,
+                        Value*& sp) {
+    frame->ip = ip;
+    const native::NativeLeft* const left = reinterpret_cast<const native::NativeLeft*>(nativeLeft_.get());
+    const uint64_t count = std::exchange(nativeLeftCount_, 0);
+    static const bool traced = std::getenv("WW_TRACE_CALLS") != nullptr;
+    if (traced)
+        std::fprintf(stderr, "left from under %llu native call(s), innermost %s\n", static_cast<unsigned long long>(count),
+                     count > 0 ? static_cast<const ObjClosure*>(left[0].closure)->proto->name.c_str() : "-");
+    Value* caller = base;
+    for (uint64_t k = count; k-- > 0;) {
+        ObjClosure* const closure = static_cast<ObjClosure*>(const_cast<void*>(left[k].closure));
+        const uint64_t out = left[k].out;
+        Value* const at = caller + (out >> native::kOutCallSlot);
+        std::memmove(static_cast<void*>(at), left[k].base, ((out >> 32) & 0xFFFF) * sizeof(Value));
+        CallFrame& next = frames_[static_cast<size_t>(frameCount_++)];
+        next.dropResult = 0;
+        next.repeats = 0;
+        next.closure = closure;
+        next.ip = closure->proto->run.data() + static_cast<uint32_t>(out);
+        next.base = at;
+        caller = at;
+    }
+    const native::NativeLeft& in = left[0];
+    frame = &frames_[static_cast<size_t>(frameCount_ - 1)];
+    FunctionProto* const proto = const_cast<FunctionProto*>(frame->closure->proto);
+    base = frame->base;
+    code = proto->run.data();
+    ADDRESS_CODE(proto);
+    consts = proto->constants.data();
+    caches = proto->caches.get();
+    ip = code + static_cast<uint32_t>(in.out);
+    sp = base + ((in.out >> 32) & 0xFFFF);
+    if (((in.out >> 48) & 1) != 0 && proto->nativeCallMisses != nullptr && ++*proto->nativeCallMisses >= kNativeMissLimit) {
+        proto->nativeCallCode = nullptr;
+        proto->nativeCallDropped = 1;
+    }
+    // A callee that leaves on more than one call in eight: no callee's from now on (the VM's call costs less
+    // than leaving from under native code each time: toww's SystemBus.writeChanged left on every one).
+    if (++proto->nativeCallsLeft > 64 && proto->nativeCallsLeft * 8 > proto->nativeCallsMade) {
+        proto->nativeCallCode = nullptr;
+        proto->nativeCallDropped = 1;
+    }
 }
 
 // Into a native code region (M9.5): its machine code run on this frame's slots from the
@@ -8096,6 +8178,13 @@ WW_TAIL_FN int VM::nativeEnter(WW_TAIL_PARAMS) {
         context.setKey = &native::Guarded<&VM::setForRegion, -1>::call;
         context.places = nullptr;
         context.keys = reinterpret_cast<const uint64_t*>(&tableKeysChanged);
+        // Calls the region makes itself (emitter plan part 6): no deeper than kNativeCallLevels, nor
+        // than the VM's frames left, which a callee that leaves needs one each of; within the stack.
+        if (nativeLeft_ == nullptr) nativeLeft_ = std::make_unique<uint64_t[]>((native::kNativeCallLevels + 1) * 3);
+        context.callsLeft = std::min<int64_t>(native::kNativeCallLevels, static_cast<int64_t>(std::min(frameLimit_, maxFrames_)) - frameCount_ - 1);
+        context.stackEnd = stackEnd_;
+        context.left = reinterpret_cast<native::NativeLeft*>(nativeLeft_.get());
+        context.leftCount = &nativeLeftCount_;
         if ((frame->closure->proto->typeArgs & kHasPlaces) != 0 && context_->places != nullptr && (framePlacesEnd(frame - frames_) & ~PlaceArena::kNone) != 0)
             if (ObjPlace* const first = placeOf(frame, 0)) context.places = reinterpret_cast<uint8_t*>(first);
         if (region->looks) {
@@ -8117,6 +8206,12 @@ WW_TAIL_FN int VM::nativeEnter(WW_TAIL_PARAMS) {
         }
         sp = base + ((static_cast<uint64_t>(out) >> 32) & 0xFFFF);
         ip = code + static_cast<uint32_t>(out);
+        // Left from under calls it made itself (emitter plan part 6): the frames the VM is to have for
+        // them pushed, and the VM goes on in the innermost, where it left.
+        if (((static_cast<uint64_t>(out) >> native::kOutLeft) & 1) != 0) {
+            pushLeftFrames(frame, base, code, consts, caches, ip, sp);
+            break;
+        }
         // A quick way that could not: past a limit, the region's ways in are the VM's own
         // instructions again (as writeRunWord writes them).
         const bool missed = ((static_cast<uint64_t>(out) >> 48) & 1) != 0;

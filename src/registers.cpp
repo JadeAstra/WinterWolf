@@ -1320,6 +1320,14 @@ void threadCode(FunctionProto& f, size_t opBytes) {
     f.nativeCalls = 0;
     f.nativeCallsAgain = false;
     f.nativeReturns.clear();
+    f.nativeCallCode = nullptr;
+    f.nativeCallMisses = nullptr;
+    f.nativeCallable = false;
+    f.nativeParamChecks.clear();
+    f.nativeReturnType = 0;
+    f.nativeCallsMade = 0;
+    f.nativeCallsLeft = 0;
+    f.nativeCallDropped = 0;
     bool loops = false;
     if (opBytes == kOpBytes && !f.runTops.empty()) {
         // Each where an instruction starts; one inside an instruction (a comparison the jump

@@ -56,6 +56,9 @@ struct Exit {
     bool miss = false;
     std::vector<Step> stores;
     int toEntry = -1;
+    // A whole function's return the VM's quick RETURN could make, its result on top (and checked to be of
+    // the type the function returns): a call from native code takes it as the callee's return (part 6).
+    bool returns = false;
 };
 
 // An instruction of the region: its steps, its ways out (by index), whether its last step goes on
@@ -68,6 +71,11 @@ struct Instruction {
     std::vector<Exit> exits;
     bool fallsThrough = true;
     int fallExit = -1;
+    // A call the region makes itself where its first way out (what the VM reads written back) would
+    // leave for the VM to make it (emitter plan part 6): its description (native::CallInfo), and the
+    // instruction the caller goes on at once the callee has returned, a way in.
+    const void* call = nullptr;
+    int resumeIns = -1;
 };
 
 // What a way in loads: each register it reads before writing, from its slot, checked first to hold

@@ -168,6 +168,16 @@ constexpr int kRegionFields = 16;
 // the frame itself, past the function's slots (FunctionProto::nativeContextSlot, 2026-11-19: a
 // register held its address before), where the steps find its words at offsets built in.
 constexpr int kRegionHomes = 32;
+// A frame a call from native code to native code left in (emitter plan part 6): where a callee left
+// for the VM, its caller leaves too, and each keeps here the frame the VM is to have for the one it
+// called (its function, its first slot, and its way out: where it goes on, the stack's top there,
+// whether it missed), for VM::nativeEnter to push, the outermost first.
+struct NativeLeft {
+    const void* closure;
+    void* base;
+    uint64_t out;
+};
+constexpr int kNativeCallLevels = 256;  // how deep calls from native code nest, on any thread
 struct RegionContext {
     const volatile uint8_t* attention;
     uint64_t core;
@@ -217,10 +227,41 @@ struct RegionContext {
     // And of setting a map's key or adding to a set (part 2, mapset and setadd): 1 done (a set:
     // added), 0 a set that had it, -1 where the VM does it instead.
     int (*setKey)(void* vm, const void* table, const void* key, const void* value) noexcept;
+    // Calls from native code to native code (emitter plan part 6, the ncall step): how many more may
+    // nest from here (from kNativeCallLevels, and never past the VM's frames left); the VM's stack's
+    // end, past which no callee's frame and context go; and where a callee that leaves for the VM
+    // keeps its frame (the VM's list, and how many it holds).
+    int64_t callsLeft;
+    const void* stackEnd;
+    NativeLeft* left;
+    uint64_t* leftCount;
     // The region's registers about a step done in C++ (steps.cpp): laid here before its call, read
     // back after.
     StepRegisters regs;
 };
+// A call a region makes itself (emitter plan part 6): regions.cpp makes it at an RCall of a
+// function the region saw, steps_x64.cpp's ncall writes it. Kept as long as the region's code is.
+struct CallInfo {
+    const void* closure = nullptr;        // the function seen in slot `f` as the region was made
+    const void* cls = nullptr;            // a method's: the class the object in slot `f` is to be of (null: a function's)
+    void* const* code = nullptr;          // its slot in the table (FunctionProto::nativeCallCode)
+    uint64_t* made = nullptr;             // and how many calls native code made of it (FunctionProto::nativeCallsMade)
+    const uint8_t* dropped = nullptr;     // and whether it was taken out of its slot for good (FunctionProto::nativeCallDropped)
+    uint64_t missed = 0;                  // the call's way out where it found another function or class, or its callee dropped: a miss
+    const void* upvalues = nullptr;       // its captured variables' cells
+    int f = 0, s = 0, a = 0, argc = 0;    // the call's slots: the function, where its frame starts, its result
+    uint8_t flags = 0;                    // bit k - 1: argument k a constant
+    uint8_t x[4] = {};                    // each argument's slot, or its constant's number
+    uint8_t kinds[4] = {};                // the kind each argument in a slot must be (its parameter's check), 0 for any
+    const void* constants = nullptr;      // the caller's constants, where an argument is one
+    int64_t calleeAt = 0;                 // the callee's frame in native code, in the caller's slots: past its context
+    int64_t calleeContext = 0;            // the callee's context, in slots from its frame's first
+    int64_t calleeEnd = 0;                // the slots its frame takes, its context with them
+    uint64_t left = 0;                    // the caller's way out where its callee left (bit 52 set)
+};
+constexpr int kOutReturns = 51;  // a way out's bit: a callee's return, its result on top (part 6)
+constexpr int kOutLeft = 52;     // a way out's bit: left under callees, their frames in the VM's list
+constexpr int kOutCallSlot = 56; // and in a frame left (NativeLeft::out), from this bit, the slot S of the call it was called by
 // Every C++ function a region calls (the context's above): whatever it throws caught here, before
 // the region's code, and answered `failed` (the region leaves, and the VM does the work again,
 // throwing where it throws). No C++ exception goes through native code (emitter plan part 2: no

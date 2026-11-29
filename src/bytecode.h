@@ -859,6 +859,25 @@ struct FunctionProto {
     // Whether its region has been made again, once, after it was dropped past its misses' limit
     // (2026-11-16, VM::nativeEnter): made at the next return, from the frame there.
     bool nativeCallsAgain = false;
+    // Where a call from native code enters the function's whole region itself (emitter plan part 6): the
+    // SSA tier's region's head, published once it is made (null where there is none, or it was
+    // dropped), read by each ncall; that region's misses; and whether its prologue is no more than
+    // checks of its parameters a caller can prove (each check's slot and type), every argument given.
+    void* nativeCallCode = nullptr;
+    uint32_t* nativeCallMisses = nullptr;
+    bool nativeCallable = false;
+    std::vector<std::pair<uint16_t, uint8_t>> nativeParamChecks;
+    // And the type each of its returns is checked to be (CHECK_RETURN: int, float or bool), the same at
+    // every one; 0 where not: a call's result taken as of that kind after it, checked where it is loaded.
+    uint8_t nativeReturnType = 0;
+    // How many calls native code has made to it, and how many of those it left for the VM in (counted by the
+    // ncall step and VM::pushLeftFrames): where it leaves on more than one in eight, its code is no callee's
+    // (a call of it the VM's again, which costs less than leaving from under native code each time).
+    uint64_t nativeCallsMade = 0;
+    uint64_t nativeCallsLeft = 0;
+    // Whether its code was taken out of its slot for good (it left too often, or missed past the limit): a
+    // caller's region counts a call that finds it so as a miss, and no region made after plans one.
+    uint8_t nativeCallDropped = 0;
     std::vector<uint32_t> nativeReturns;
     struct NativeRegion {
         uint32_t head;
@@ -884,6 +903,8 @@ struct FunctionProto {
         // WW_SSA=compare: for one the SSA tier made, the misses of the first tier's made with it from the same
         // code (its twin, run beside it), so that no other region at the same head is taken for it.
         uint32_t* twin = nullptr;
+        // Made by the SSA tier (part S): the only kind a call from native code enters (part 6).
+        bool ssa = false;
     };
     // The regions made so far as published: a list never changed once published, replaced whole
     // as a loop's regions are added (under VM::nativeFirst's lock), so that a core reading it as

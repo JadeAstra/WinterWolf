@@ -89,6 +89,12 @@ std::vector<std::pair<uint32_t, void*>> emit(const Graph& g, const Code& c, std:
                 }
                 case MOp::Kind::Jump: add("jump").jump = label.at(m.jump); break;
                 case MOp::Kind::Ret: add("ret").ret = m.ret; break;
+                case MOp::Kind::Call: {
+                    native::Step& st = add("ncall");
+                    st.ki = static_cast<int64_t>(reinterpret_cast<intptr_t>(m.call));
+                    st.jump = label.at(m.jump);
+                    break;
+                }
             }
         }
     }

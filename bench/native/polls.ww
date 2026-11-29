@@ -1,0 +1,53 @@
+// The polls (emitter plan part 6's gate): a collection asked for while another thread runs a long
+// loop of calls made by native code, which makes nothing, comes within a millisecond. Each call from
+// native code looks at the VM's flag, as each loop's end does, and leaves for the VM where it is set.
+// Each collection timed while the other thread waits, then while it runs the calls: how much longer
+// the second takes is how long the collection waited for that thread (the best of 20 each, and the
+// worst of the waits).
+fun mix16(a : int, b : int) : int {
+  var x = a ^ b
+  x = x &* 31 &+ 7
+  x = x ^ (x >>> 3)
+  x = x &+ (b << 2)
+  x = x ^ (a &* 17)
+  x = x &- (x >> 5)
+  x = x ^ 12345
+  x = x &+ a
+  return x & 1048575
+}
+fun spin(n : int) : int {
+  var t = 0
+  for (i in 0..<n) { t = mix16(i, t) }
+  return t
+}
+suspend fun collections() : List<float> {
+  val times : open List<float> = []
+  for (k in 0..<20) {
+    val asked = clock()
+    Program.collectGarbage()
+    times.add((clock() - asked) * 1000)
+    Thread.sleep(10.milliseconds)
+  }
+  return times
+}
+var running = false
+var stop = false
+val worker = thread {
+  var total = 0
+  while (!stop) {
+    if (running) { total = total &+ spin(2000000) } else { Thread.sleep(1.milliseconds) }
+  }
+  total
+}
+spin(3000000)  // (the loop and its calls made native first)
+val alone = collections()
+running = true
+Thread.sleep(300.milliseconds)
+val beside = collections()
+stop = true
+worker.get()
+val quickest = alone.reduce { a, b -> Math.min(a, b) }
+val waits = beside.map { it - quickest }
+val worst = waits.reduce { a, b -> Math.max(a, b) }
+print("a collection alone, best ms:", Math.round(quickest * 1000) / 1000.0, "; the longest wait for the calling thread, ms:", Math.round(worst * 1000) / 1000.0,
+      worst < 1.0 ? "(within 1 ms)" : "(OVER 1 ms)")

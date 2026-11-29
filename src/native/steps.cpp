@@ -78,6 +78,10 @@ struct Ctx {  // native.h's RegionContext, its words typed as the steps read the
     bool (*makeRoom)(void* vm, const void* list) noexcept;
     int (*findKey)(const void* table, const void* key, void* out) noexcept;
     int (*setKey)(void* vm, const void* table, const void* key, const void* value) noexcept;
+    int64_t callsLeft;
+    const void* stackEnd;
+    NativeLeft* left;
+    uint64_t* leftCount;
     StepRegisters regs;
 };
 static_assert(sizeof(Ctx) == sizeof(RegionContext) && offsetof(Ctx, t) == offsetof(RegionContext, t) &&

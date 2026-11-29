@@ -844,6 +844,7 @@ std::string checkEmittedSteps(size_t* compared) {
         const ProcessorAs as(pass == 0 ? found : Processor{});
         for (const std::string_view familyView : emittedFamilies()) {
             if (familyView == "ret") continue;  // (no C++: it gives where the VM goes on; every region checks it)
+            if (familyView == "ncall") continue;  // (no C++: it calls another region; tests/native_calls.ww checks it)
             const std::string family(familyView);
             if (pass == 1 && !asking.count(family)) continue;
             const uint64_t askedBefore = processorAsked();
