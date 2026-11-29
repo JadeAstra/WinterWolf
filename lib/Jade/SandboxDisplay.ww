@@ -107,6 +107,162 @@ class SandboxDisplay {
   internal fun closed(window : SandboxWindow) {
     refocus(window)
     stack.remove(window)
+    forget(window)
+  }
+
+  // ---- The test's hands (step 5.2) ----
+  // What a person does at a screen, done by a test: the pointer and its buttons and wheel, in the
+  // screen's pixels, go to the window showing at that place (or, while a button is held, to the
+  // one it was pressed on), in that window's layout units; keys and text go to the window with
+  // the keyboard. Each is handed to the window inside the sandbox as the system's events are,
+  // and the window's double clicks are counted by the sandbox's clock (Sandbox.advance moves it).
+
+  // Where the pointer is, in the screen's pixels.
+  var pointer = Point(0, 0)
+    private set
+  private var under : SandboxWindow? = null       // the window the pointer is over, told so
+  private var grabbed : SandboxWindow? = null     // the window a held button was pressed on
+  private var held = 0                            // the buttons held, a bit for each by its ordinal
+
+  // The window showing at (x, y) of the screen, the one in front where they overlap; null where
+  // none is.
+  fun windowAt(x : int, y : int) : SandboxWindow? => stack.lastOrNull { it.visible and it.contains(x, y) }
+
+  // The pointer moved to (x, y): the window under it told, and the one it left.
+  fun moveTo(x : int, y : int, mods : Modifiers = Modifiers.none) {
+    val dx = x - pointer.x
+    val dy = y - pointer.y
+    pointer = Point(x, y)
+    val to = grabbed ?: windowAt(x, y)
+    val from = under
+    if (from != null and from !== to and from!!.isOpen) { from!!.handle(RawInput.Hover(false)) }
+    under = to
+    if (to != null) {
+      to!!.handle(RawInput.PointerMove(to!!.unitX(x), to!!.unitY(y), dx / to!!.scale, dy / to!!.scale, heldButtons(), mods))
+    }
+  }
+
+  // A button pressed where the pointer is. A press on a window brings it to the front and gives
+  // it the keyboard, as a desktop does; one on no window takes the keyboard from all. `clicks`:
+  // the press's count where the test means one (2 for the second press of a double click);
+  // otherwise the window counts them by time.
+  fun press(button : PointerButton = PointerButton.left, mods : Modifiers = Modifiers.none, clicks : int = 1) {
+    val x = pointer.x
+    val y = pointer.y
+    val on = grabbed ?: windowAt(x, y)
+    if (held == 0) {
+      if (on == null) { focus(null) } else { on!!.toFront() }
+      grabbed = on
+    }
+    held = held | (1 << button.ordinal)
+    if (on != null) { on!!.handle(RawInput.PointerDown(on!!.unitX(x), on!!.unitY(y), button, mods, clicks)) }
+  }
+
+  // A button let go where the pointer is: the window it was pressed on is told, wherever the
+  // pointer now is; then the window under the pointer is the one told of it.
+  fun release(button : PointerButton = PointerButton.left, mods : Modifiers = Modifiers.none) {
+    val x = pointer.x
+    val y = pointer.y
+    val on = grabbed ?: windowAt(x, y)
+    held = held & ~(1 << button.ordinal)
+    if (on != null and on!!.isOpen) { on!!.handle(RawInput.PointerUp(on!!.unitX(x), on!!.unitY(y), button, mods)) }
+    if (held == 0) {
+      grabbed = null
+      if (windowAt(x, y) !== under) { moveTo(x, y, mods) }
+    }
+  }
+
+  // The pointer moved to (x, y) and the button clicked there `count` times, each press saying its
+  // count (2 for a double click).
+  fun click(x : int, y : int, button : PointerButton = PointerButton.left, count : int = 1, mods : Modifiers = Modifiers.none) {
+    moveTo(x, y, mods)
+    for (n in 1..count) {
+      press(button, mods, n)
+      release(button, mods)
+    }
+  }
+  fun doubleClick(x : int, y : int, button : PointerButton = PointerButton.left, mods : Modifiers = Modifiers.none) {
+    click(x, y, button, 2, mods)
+  }
+
+  // A press at one place, the pointer moved to another in `steps` moves, and let go there.
+  fun drag(fromX : int, fromY : int, toX : int, toY : int, steps : int = 8, button : PointerButton = PointerButton.left,
+           mods : Modifiers = Modifiers.none) {
+    moveTo(fromX, fromY, mods)
+    press(button, mods)
+    val n = Math.max(1, steps)
+    for (i in 1..n) {
+      moveTo(fromX + (toX - fromX) * i / n, fromY + (toY - fromY) * i / n, mods)
+    }
+    release(button, mods)
+  }
+
+  // The wheel turned where the pointer is: one click is 1.0, up and to the left positive.
+  fun wheel(dx : Number, dy : Number, mods : Modifiers = Modifiers.none) {
+    val on = grabbed ?: windowAt(pointer.x, pointer.y)
+    if (on != null) { on!!.handle(RawInput.Wheel(on!!.unitX(pointer.x), on!!.unitY(pointer.y), dx, dy, mods)) }
+  }
+
+  // A key pressed, and let go, in the window with the keyboard. `letter`: what it types in the
+  // layout, in upper case ("A"), for shortcuts; what it types goes as type() sends it.
+  fun keyDown(key : KeyCode, mods : Modifiers = Modifiers.none, letter : string? = null, repeat : bool = false) {
+    focused?.handle(RawInput.KeyDown(key, mods, repeat, letter))
+  }
+  fun keyUp(key : KeyCode, mods : Modifiers = Modifiers.none, letter : string? = null) {
+    focused?.handle(RawInput.KeyUp(key, mods, letter))
+  }
+  fun key(key : KeyCode, mods : Modifiers = Modifiers.none, letter : string? = null) {
+    keyDown(key, mods, letter)
+    keyUp(key, mods, letter)
+  }
+
+  // Text typed into the window with the keyboard, as the system gives it after the layout.
+  fun type(text : string) {
+    focused?.handle(RawInput.Text(text))
+  }
+
+  // The window asked to close, as its close button does: the program decides.
+  fun close(window : SandboxWindow) {
+    if (window.isOpen) { window.deliver("close", 0, 0, 0, 0, 0.0, 0.0, null) }
+  }
+
+  // Files of the sandbox's dropped at (x, y) of the screen, on the window showing there.
+  fun drop(paths : List<string>, x : int, y : int) {
+    moveTo(x, y)
+    val on = windowAt(x, y)
+    if (on != null) { on!!.deliver("filesDropped", on!!.unitX(x), on!!.unitY(y), 0, 0, 0.0, 0.0, paths) }
+  }
+
+  // The whole screen as it now is: the windows showing, each as it is drawn, on the desktop's
+  // colour, the one in front over the others.
+  fun picture() : Image {
+    val image = Image(width, height, background)
+    val onto = image.canvas()
+    for (window in stack) {
+      if (window.visible) { onto.draw(window.snapshot(), window.x, window.y) }
+    }
+    return image
+  }
+
+  // The desktop's colour where no window is.
+  val background : Color
+    get() => screen.dark ? Color(0x241F31) : Color(0xDEDDDA)
+
+  private fun heldButtons() : Set<PointerButton> {
+    val set = setOf()
+    for (button in PointerButton.entries) {
+      if (held & (1 << button.ordinal) != 0) { set.add(button) }
+    }
+    return set
+  }
+
+  // A window gone: the pointer is no longer over it or held on it.
+  internal fun forget(window : SandboxWindow) {
+    if (under === window) { under = null }
+    if (grabbed === window) {
+      grabbed = null
+      held = 0
+    }
   }
 
   override fun toString() : string => "SandboxDisplay($width x $height, ${windows.size} window${windows.size == 1 ? "" : "s"})"
@@ -186,8 +342,26 @@ class SandboxWindow {
   val focused : bool
     get() => display.focused === this
 
-  // Its picture as it now is, whether or not it is showing.
-  fun snapshot() : Image => surface.toImage()
+  // Its picture as it now is, whether or not it is showing: what the program has still to draw
+  // drawn first, inside the sandbox.
+  fun snapshot() : Image {
+    val n = native
+    val s = surface
+    return display.sandbox.inside {
+      val frame = n.onFrameWanted
+      if (frame != null) { frame() }
+      s.toImage()
+    }
+  }
+
+  // Whether (x, y) of the screen is on it, and the place in its layout units it is.
+  fun contains(x : int, y : int) : bool => x >= this.x and y >= this.y and x < this.x + deviceWidth and y < this.y + deviceHeight
+  fun unitX(x : int) : int => Math.floor((x - this.x) / scale).toInt()
+  fun unitY(y : int) : int => Math.floor((y - this.y) / scale).toInt()
+  // The place on the screen of (ux, uy) of its layout units: where a test points to reach it.
+  fun screenPoint(ux : Number, uy : Number) : Point => Point(x + Math.floor(ux * scale).toInt(), y + Math.floor(uy * scale).toInt())
+  // The middle of `bounds` (a widget's, in its layout units) on the screen.
+  fun screenPoint(bounds : Rect) : Point => screenPoint(bounds.x + bounds.width / 2, bounds.y + bounds.height / 2)
 
   override fun toString() : string => "SandboxWindow($title, $width x $height at $x, $y${visible ? "" : ", hidden"})"
 
@@ -259,6 +433,11 @@ class SandboxWindow {
 
   // What the native layer would report: an event handed to the window's NativeWindow inside the
   // sandbox, from wherever it was sent.
+  internal fun handle(event : RawInput) {
+    if (!isOpen) { return }
+    native.send(event)
+  }
+
   internal fun deliver(kind : string, x : int, y : int, n1 : int, n2 : int, f1 : float, f2 : float, extra : any?) {
     if (!isOpen) { return }
     val n = native
