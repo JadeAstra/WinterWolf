@@ -108,6 +108,10 @@ class Sandbox {
     }
   }
 
+  // Its computer's name on its network (Sandbox.run's hostName; Program.hostName in it).
+  val hostName : string
+    get() => network.hostName
+
   // Its clock moved on by `time`, as if that much had passed: the sleeps, the waits with a time
   // limit and the timers due by then end or run as they would have.
   fun advance(time : Duration) {
@@ -137,6 +141,7 @@ class Sandbox {
       val box = Sandbox(__sandbox.make(paths == PathStyle.windows, diskSize ?: -1, copyFrom?.text, seed, fontsFrom?.text, hostName), paths, screen)
       __sandbox.machine(box.handle, cores, arguments, programName, startTime.epochSeconds * 1000000000 + startTime.nanosecondOfSecond)
       __Sandboxes.add(box)
+      __Sandboxes.made(box)
       // The key that leaves it, which the code in it cannot name (the sandbox plan, part 2).
       val key = __sandbox.enter(box.handle)
       try {
@@ -144,11 +149,20 @@ class Sandbox {
       } finally {
         __sandbox.leave(key)
         __Sandboxes.remove(box)
+        __Sandboxes.ended(box)
       }
     }
 
     // The sandbox the code running now is in; null on the real system.
     val current : Sandbox? get() => __Sandboxes.current()
+
+    // Tells `made` of each sandbox Sandbox.run makes from now on, before its block runs, and
+    // `ended` of it once the block has: both outside the sandbox. How a toolkit keeps what it
+    // shows of the sandboxes (Jade's desktop of them, the sandbox plan, part 5). Code in a sandbox
+    // cannot watch: a SecurityException.
+    fun watch(made : (Sandbox) -> unit, ended : (Sandbox) -> unit = { box -> }) {
+      __Sandboxes.watch(made, ended)
+    }
 
     // What each native function of ww is in a sandbox (the sandbox plan, part 2), as
     // [name, class, why]: "harmless", "inside" (what it reaches, the sandbox keeps), "tells" (of
@@ -628,6 +642,25 @@ object __Sandboxes {
     val id = __sandbox.currentId()
     if (id == null) { return null }
     return lock.useKey { held[id] }
+  }
+
+  // Those told of the sandboxes made and ended (Sandbox.watch), told outside them.
+  private val madeWatchers : open List<(Sandbox) -> unit> = []
+  private val endedWatchers : open List<(Sandbox) -> unit> = []
+  fun watch(made : (Sandbox) -> unit, ended : (Sandbox) -> unit) {
+    if (__sandbox.currentId() != null) { throw SecurityException("a sandbox does not watch the sandboxes being made") }
+    lock.useKey {
+      madeWatchers.add(made)
+      endedWatchers.add(ended)
+    }
+  }
+  fun made(box : Sandbox) {
+    if (__sandbox.currentId() != null) { return }
+    for (watcher in lock.useKey { madeWatchers.toList() }) { watcher(box) }
+  }
+  fun ended(box : Sandbox) {
+    if (__sandbox.currentId() != null) { return }
+    for (watcher in lock.useKey { endedWatchers.toList() }) { watcher(box) }
   }
 }
 

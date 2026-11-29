@@ -1,0 +1,76 @@
+// needs windows: it draws on the graphics card
+// The sandboxes' desktop (the sandbox plan, part 5, step 5.3): one window of the program's own
+// with a tab for each sandbox that has windows, named by its host, showing that sandbox's screen;
+// a click in a tab reaches that sandbox's window. Here the desktop's window is made but never
+// shown (showsWindow = false), as the test runner leaves the desktop out (WW_SANDBOX_DESKTOP=0).
+import Jade.*
+
+SandboxDesktop.enabled = true
+SandboxDesktop.showsWindow = false
+
+var clicked = ""
+val buttons : open Map<string, Component> = {:}
+fun open(name : string) : Window {
+  val go = button("Go $name") { clicked = name }
+  buttons[name] = go
+  val window = Window(grid {
+    insets = Insets(10, 10, 10, 10)
+    row { cell(go) }
+  }, name, 200, 60, exitOnClose = false)
+  window.show()
+  return window
+}
+
+// Before any sandbox has a window there is no desktop window.
+Sandbox.run(hostName = "quiet") { }
+print(SandboxDesktop.window, SandboxDesktop.tabs)   // expect: null []
+
+var first : Window? = null
+var second : Window? = null
+Sandbox.run(hostName = "alpha", screen = SandboxScreen(Size(640, 400))) { first = open("A") }
+Sandbox.run(hostName = "beta", screen = SandboxScreen(Size(640, 400))) { second = open("B") }
+val shot = SandboxDesktop.snapshot()
+print(SandboxDesktop.tabs.map { it.sandbox.hostName }, SandboxDesktop.chosenTab?.sandbox?.hostName, SandboxDesktop.window?.title, SandboxDesktop.window?.isVisible)   // expect: ["alpha", "beta"] alpha Sandboxes false
+
+// The chosen sandbox's screen, its window where it is on it, drawn pixel for pixel.
+val alpha = SandboxDesktop.chosenTab!!
+val a = alpha.windows[0]
+val scale = SandboxDesktop.window!!.scale
+val corner = SandboxDesktop.windowPoint(a.x, a.y)
+val shown = shot.crop(Math.round(corner.x * scale).toInt(), Math.round(corner.y * scale).toInt(), a.deviceWidth, a.deviceHeight)
+print(shown.pixels == a.snapshot().pixels)   // expect: true
+
+// A click in the tab reaches the sandbox's window, inside it.
+fun clickAt(x : int, y : int) {
+  SandboxDesktop.send(RawInput.PointerMove(x, y, 0, 0, setOf(), Modifiers.none))
+  SandboxDesktop.send(RawInput.PointerDown(x, y, PointerButton.left, Modifiers.none))
+  SandboxDesktop.send(RawInput.PointerUp(x, y, PointerButton.left, Modifiers.none))
+}
+val onA = a.screenPoint(buttons["A"]!!.bounds)
+val atA = SandboxDesktop.windowPoint(onA.x, onA.y)
+clickAt(atA.x, atA.y)
+print(clicked)   // expect: A
+
+// The other tab chosen by a click on it; a click there reaches the other sandbox's window.
+clickAt(SandboxDesktop.tabEnds[0] + 5, 10)
+print(SandboxDesktop.chosenTab?.sandbox?.hostName)   // expect: beta
+val beta = SandboxDesktop.chosenTab!!
+val b = beta.windows[0]
+val onB = b.screenPoint(buttons["B"]!!.bounds)
+val atB = SandboxDesktop.windowPoint(onB.x, onB.y)
+clickAt(atB.x, atB.y)
+print(clicked)   // expect: B
+
+// A sandbox whose windows have all closed has no tab; the desktop lets it go.
+first!!.close()
+SandboxDesktop.snapshot()
+print(SandboxDesktop.tabs.map { it.sandbox.hostName }, SandboxDesktop.chosenTab?.sandbox?.hostName)   // expect: ["beta"] beta
+second!!.close()
+SandboxDesktop.snapshot()
+print(SandboxDesktop.tabs)   // expect: []
+
+// Code in a sandbox neither changes the desktop nor watches the sandboxes made.
+Sandbox.run {
+  try { SandboxDesktop.enabled = false } catch (e : SecurityException) { print(e.message) }   // expect: a sandbox does not change the sandboxes' desktop
+  try { Sandbox.watch({ box -> }) } catch (e : SecurityException) { print(e.message) }   // expect: a sandbox does not watch the sandboxes being made
+}

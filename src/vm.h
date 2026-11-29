@@ -1110,6 +1110,11 @@ public:
     void post(Value task);
     int64_t addTimer(Value task, int64_t delayMs, int64_t periodMs);
     void cancelTimer(int64_t id);
+    // A bell (the sandbox plan, part 5): a job kept with the host it was made under, which a
+    // ring posts to the loop to run under that host, from whatever host rings it.
+    int64_t addBell(Value job);
+    void ringBell(int64_t id);
+    void closeBell(int64_t id);
     // Something to do on the loop thread, handed over by a thread that does not hold the
     // lock (a worker finishing a read, say). `pendingJobs` counts work that will post one.
     void postNative(std::function<void(VM&)> work);
@@ -1467,6 +1472,12 @@ private:
     std::deque<std::shared_ptr<Host>> loopTaskHosts_;  // each task's, as it was posted
     std::vector<Timer> timers_;
     int64_t nextTimerId_ = 1;
+    struct Bell {
+        Value job;
+        std::shared_ptr<Host> host;
+    };
+    std::unordered_map<int64_t, Bell> bells_;
+    int64_t nextBellId_ = 1;
     int pendingJobs_ = 0;
     std::mutex loopMutex_;
     std::condition_variable loopCv_;

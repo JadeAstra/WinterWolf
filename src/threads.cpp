@@ -780,6 +780,26 @@ int64_t VM::addTimer(Value task, int64_t delayMs, int64_t periodMs) {
     return timer.id;
 }
 
+int64_t VM::addBell(Value job) {
+    const int64_t id = nextBellId_++;
+    bells_[id] = Bell{job, currentHostShared()};
+    return id;
+}
+
+// The bell's job posted, to run with the host the bell was made under: a ring is no more than a
+// knock, so code in a sandbox that rings another's bell runs nothing of its own there.
+void VM::ringBell(int64_t id) {
+    auto found = bells_.find(id);
+    if (found == bells_.end()) return;
+    loopTasks_.push_back(found->second.job);
+    loopTaskHosts_.push_back(found->second.host);
+    wakeLoop();
+}
+
+void VM::closeBell(int64_t id) {
+    bells_.erase(id);
+}
+
 void VM::cancelTimer(int64_t id) {
     timers_.erase(std::remove_if(timers_.begin(), timers_.end(), [&](const Timer& timer) { return timer.id == id; }), timers_.end());
     wakeLoop();
@@ -1274,6 +1294,16 @@ void registerThreads(VM& vm) {
     define(vm, loop, "timer", 2, 3, [](VM& vm, int argc, Value* args) -> Value {
         const int64_t period = argc > 2 && !args[2].isNull() ? std::max<int64_t>(timeLimit(vm, argc, args, 2), 1) : 0;
         return Value::integer(vm.addTimer(args[1], timeLimit(vm, argc, args, 0), period));
+    });
+    // A bell: `job`, kept with the host it is made under; ring posts it to run under that host.
+    define(vm, loop, "bell", 1, 1, [](VM& vm, int, Value* args) -> Value { return Value::integer(vm.addBell(args[0])); });
+    define(vm, loop, "ring", 1, 1, [](VM& vm, int, Value* args) -> Value {
+        vm.ringBell(vm.toInt(args[0], "bell"));
+        return Value::null();
+    });
+    define(vm, loop, "closeBell", 1, 1, [](VM& vm, int, Value* args) -> Value {
+        vm.closeBell(vm.toInt(args[0], "bell"));
+        return Value::null();
     });
     define(vm, loop, "cancel", 1, 1, [](VM& vm, int, Value* args) -> Value {
         vm.cancelTimer(vm.toInt(args[0], "timer"));

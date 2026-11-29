@@ -560,9 +560,11 @@ void registerJade(VM& vm) {
         return Value::integer(id);
     });
 
-    def("windowShow", 1, 1, [](VM& vm, int, Value* args) -> Value {
+    // windowShow(window, keepsProgram = true): with false, a window that does not keep the program
+    // going (the sandboxes' desktop, the sandbox plan, part 5).
+    def("windowShow", 1, 2, [](VM& vm, int argc, Value* args) -> Value {
         Window& window = windowOf(vm, args[0]);
-        if (!window.holdsLoop) {
+        if (!window.holdsLoop && (argc < 2 || args[1].truthy())) {
             window.holdsLoop = true;
             vm.jobStarted();
         }

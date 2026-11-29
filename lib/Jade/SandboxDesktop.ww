@@ -1,0 +1,237 @@
+// The sandboxes' desktop (the sandbox plan, part 5, step 5.3): one real window of the program's
+// own, made minimized when a sandbox first opens a window, with a tab for each sandbox that has
+// windows, named by its host; the tab shows that sandbox's screen as it now is, kept up to date,
+// and a person who opens it may use the sandbox's windows with the real pointer and keys, which
+// go in as the test's hands send them (SandboxDisplay). Closing it hides it; it never keeps the
+// program going. Nothing in it reaches a sandbox's program but the input a person gives.
+//
+// It is left out where there is no display, and with WW_SANDBOX_DESKTOP=0 (the test runner sets
+// it, so that a run opens no windows), or SandboxDesktop.enabled = false. Everything it does runs
+// outside the sandboxes: Sandbox.watch tells it of each sandbox made, and a sandbox's display
+// rings its Bell when what it shows changes.
+
+private const barHeight = 28
+
+object SandboxDesktop {
+  // The sandboxes made since it started watching, whose screens it shows once they have windows.
+  private val known : open List<SandboxDisplay> = []
+  private var bell : Bell? = null
+  private var watching = false
+  private var on : bool? = null
+  private var native : NativeWindow? = null
+  private var chosen = 0
+  private var tabEdges : open List<int> = []
+  // Where the chosen sandbox's screen is drawn in the window, and at what size: its pixels to the
+  // window's units.
+  private var screenX = 0.0
+  private var screenY = 0.0
+  private var fit = 1.0
+
+  // Whether sandboxes' screens are shown here: unless WW_SANDBOX_DESKTOP=0 or there is no display.
+  // Set it outside the sandboxes before the first is made (a test sets it to have one); code in a
+  // sandbox cannot.
+  var enabled : bool
+    get() {
+      val set = on
+      if (set != null) { return set!! }
+      return Program.environment["WW_SANDBOX_DESKTOP"] != "0" and Native.isAvailable
+    }
+    set(value) {
+      if (Sandbox.current != null) { throw SecurityException("a sandbox does not change the sandboxes' desktop") }
+      on = value
+    }
+  // False for a desktop window that is made but never shown (a test's, which looks at its picture).
+  var showsWindow = true
+    set(value) {
+      if (Sandbox.current != null) { throw SecurityException("a sandbox does not change the sandboxes' desktop") }
+      field = value
+    }
+
+  // Starts telling the desktop of the sandboxes made from now on; Jade does at its start, where it
+  // starts outside a sandbox.
+  internal fun watch() {
+    if (watching or Sandbox.current != null) { return }
+    watching = true
+    Sandbox.watch({ box -> made(box) }, { box -> ended(box) })
+  }
+
+  private fun made(box : Sandbox) {
+    if (!enabled) { return }
+    if (bell == null) { bell = Bell { update() } }
+    val display = SandboxDisplay.of(box)
+    display.bell = bell
+    known.add(display)
+  }
+
+  private fun ended(box : Sandbox) {
+    val display = box.screen.contents
+    if (display is SandboxDisplay) {
+      display.ended = true
+      bell?.ring()
+    }
+  }
+
+  // The window, or null before a sandbox has opened one.
+  val window : NativeWindow?
+    get() => native
+  // The sandboxes it shows, a tab each, by their host names.
+  val tabs : List<SandboxDisplay>
+    get() => known.filter { !it.allWindows.isEmpty() }
+  // Where each tab ends in the window, left to right, in its units.
+  val tabEnds : List<int>
+    get() => tabEdges
+  // The tab showing.
+  val chosenTab : SandboxDisplay?
+    get() {
+      val all = tabs
+      return all.isEmpty() ? null : all[Math.min(chosen, all.size - 1)]
+    }
+  fun choose(display : SandboxDisplay) {
+    val at = tabs.indexOf(display)
+    if (at >= 0) {
+      chosen = at
+      paint()
+    }
+  }
+
+  // Its picture as it now is, brought up to date first: an IllegalStateException before a
+  // sandbox has opened a window.
+  fun snapshot() : Image {
+    update()
+    val w = native
+    if (w == null) { throw IllegalStateException("no sandbox has opened a window") }
+    return w!!.snapshot()
+  }
+
+  // What changed in a sandbox: the window made (minimized) if a sandbox has windows now, the
+  // sandboxes gone with no windows left let go of, and the picture drawn again.
+  private fun update() {
+    for (gone in known.filter { it.ended and it.allWindows.isEmpty() }) { known.remove(gone) }
+    if (native == null) {
+      if (tabs.isEmpty()) { return }
+      val made = NativeWindow("Sandboxes", 960, 640, true)
+      native = made
+      made.onInput = { event -> input(event) }
+      made.onResize = { w, h -> paint() }
+      made.onCloseRequest = { made.hide() }
+      if (showsWindow) {
+        made.show(keepsProgram = false)
+        made.minimize()
+      }
+    }
+    paint()
+  }
+
+  private fun paint() {
+    val w = native
+    if (w == null) { return }
+    val canvas = w!!.canvas()
+    val width = w!!.width
+    val height = w!!.height
+    canvas.color = Color(0xEBEBED)
+    canvas.fillRect(0, 0, width, barHeight)
+    canvas.color = Color(0xC0BFBC)
+    canvas.fillRect(0, barHeight - 1, width, 1)
+    val all = tabs
+    if (chosen >= all.size) { chosen = Math.max(0, all.size - 1) }
+    tabEdges = []
+    var x = 0
+    for (i in all.indices) {
+      val display = all[i]
+      val label = "${display.sandbox.hostName} (${display.windows.size})"
+      val tw = canvas.measure(label).width.toInt() + 24
+      if (i == chosen) {
+        canvas.color = Color(0xFFFFFF)
+        canvas.fillRect(x, 0, tw, barHeight - 1)
+      }
+      canvas.color = Color(0x2E3436)
+      canvas.drawString(label, x + 12, 18)
+      canvas.color = Color(0xC0BFBC)
+      canvas.fillRect(x + tw, 4, 1, barHeight - 8)
+      x += tw + 1
+      tabEdges.add(x)
+    }
+    canvas.color = Color(0x77767B)
+    canvas.fillRect(0, barHeight, width, height - barHeight)
+    val shown = chosenTab
+    if (shown != null) {
+      val s = shown!!
+      // The screen at its own pixels where it fits, made smaller where it does not.
+      val scale = w!!.scale
+      val roomW = width.toFloat()
+      val roomH = (height - barHeight).toFloat()
+      val unitsW = s.width / scale
+      val unitsH = s.height / scale
+      fit = Math.min(1.0, Math.min(roomW / unitsW, roomH / unitsH)) / scale
+      // On whole pixels of the window, so that the screen's are drawn one for one.
+      screenX = Math.floor(Math.max(0.0, (roomW - s.width * fit) / 2) * scale) / scale
+      screenY = barHeight + Math.floor(Math.max(0.0, (roomH - s.height * fit) / 2) * scale) / scale
+      canvas.color = s.background
+      canvas.fillRect(screenX, screenY, s.width * fit, s.height * fit)
+      for (window in s.stack) {
+        if (!window.visible) { continue }
+        window.drawPending()
+        canvas.draw(window.surface, screenX + window.x * fit, screenY + window.y * fit, window.deviceWidth * fit, window.deviceHeight * fit)
+      }
+    }
+    w!!.present()
+  }
+
+  // What a person does in the window: a tab chosen, or the input handed to the sandbox's screen
+  // at the place on it.
+  private fun input(event : RawInput) {
+    val s = chosenTab
+    when (event) {
+      is RawInput.PointerDown -> {
+        if (event.y < barHeight) {
+          var at = -1
+          for (i in tabEdges.indices) {
+            if (at < 0 and event.x < tabEdges[i]) { at = i }
+          }
+          if (at >= 0) {
+            chosen = at
+            paint()
+          }
+          return
+        }
+        if (s != null) {
+          s!!.moveTo(onScreenX(event.x), onScreenY(event.y), event.mods)
+          s!!.press(event.button, event.mods, event.clicks)
+        }
+      }
+      is RawInput.PointerUp -> {
+        if (s != null) {
+          s!!.moveTo(onScreenX(event.x), onScreenY(event.y), event.mods)
+          s!!.release(event.button, event.mods)
+        }
+      }
+      is RawInput.PointerMove -> {
+        if (s != null and event.y >= barHeight) { s!!.moveTo(onScreenX(event.x), onScreenY(event.y), event.mods) }
+      }
+      is RawInput.Wheel -> {
+        if (s != null) {
+          s!!.moveTo(onScreenX(event.x), onScreenY(event.y), event.mods)
+          s!!.wheel(event.dx, event.dy, event.mods)
+        }
+      }
+      is RawInput.KeyDown -> s?.keyDown(event.key, event.mods, event.letter, event.repeat)
+      is RawInput.KeyUp -> s?.keyUp(event.key, event.mods, event.letter)
+      is RawInput.Text -> s?.type(event.text)
+      else -> {}
+    }
+  }
+
+  private fun onScreenX(x : int) : int => Math.floor((x - screenX) / fit).toInt()
+  private fun onScreenY(y : int) : int => Math.floor((y - screenY) / fit).toInt()
+
+  // An event as the system sends it, to the window: for tests.
+  fun send(event : RawInput) {
+    native?.send(event)
+  }
+  // Where (x, y) of the chosen sandbox's screen is in the window, in its units: where a test
+  // points to reach it.
+  fun windowPoint(x : int, y : int) : Point => Point(Math.ceil(screenX + x * fit).toInt(), Math.ceil(screenY + y * fit).toInt())
+}
+
+// Jade watches for sandboxes from its start, outside them.
+internal val sandboxDesktopWatching = SandboxDesktop.watch()
