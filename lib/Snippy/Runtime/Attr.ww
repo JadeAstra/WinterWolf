@@ -225,8 +225,19 @@ internal fun __pyExcAttr(e : PyExc, name : string) : any? {
   }
 }
 
-// A traceback object: what it was made from, enough for tb_lineno and traceback's functions.
-class PyTraceback(val exc : PyExc) : PyIdentified()
+// A traceback object: one frame of an exception's traceback, the outermost (where it was caught)
+// first, tb_next the next one in; what traceback's functions read.
+class PyTraceback(val exc : PyExc, val at : int = 0) : PyIdentified() {
+  private var kept : List<PyFrameEntry>? = null
+  // The exception's frames, outermost first.
+  val entries : List<PyFrameEntry>
+    get() {
+      if (kept == null) { kept = pyTracebackEntries(pyExcFrames(exc)) }
+      return kept!!
+    }
+  val entry : PyFrameEntry?
+    get() => at < entries.size ? entries[at] : null
+}
 
 internal fun __pyTypeGetAttr(t : PyType, name : string) : any? {
   if (name.startsWith("__")) {
@@ -441,12 +452,16 @@ internal fun __pyBuiltinAttrOrUnbound(o : any?, name : string) : any? {
     is PyTraceback -> {
       val e = (o as PyTraceback).exc
       when (name) {
-        "tb_lineno" -> {
-          val lines = pyTracebackLines(pyExcFrames(e))
-          return 0
+        "tb_lineno" -> return (o as PyTraceback).entry?.line ?: 0
+        "tb_lasti" -> return -1
+        "tb_next" -> {
+          val tb = o as PyTraceback
+          return tb.at + 1 < tb.entries.size ? PyTraceback(e, tb.at + 1) : null
         }
-        "tb_next" -> return null
-        "tb_frame" -> return null
+        "tb_frame" -> {
+          val entry = (o as PyTraceback).entry
+          return entry == null ? null : pyTracebackFrame(entry!!)
+        }
         else -> {}
       }
     }

@@ -1,0 +1,313 @@
+// traceback, as CPython 3.14's writes them, from the tracebacks Snippy keeps (pyExcFrames,
+// pyTracebackEntries): format_exc, print_exc, format_exception, print_exception,
+// format_exception_only, format_tb, print_tb, extract_tb, walk_tb, extract_stack, format_stack,
+// print_stack, format_list, print_list, FrameSummary, StackSummary, TracebackException. A frame
+// here has its function's name, file and line, and empty globals and locals. Not here: the
+// carets CPython 3.13 on puts under part of a line (~~~^^^), and the boxes an exception group's
+// traceback is drawn in.
+
+internal fun __tbSys() : any? => pyImport("sys", 0, pyNoModule)
+
+// ---- Frames and their summaries ----
+
+// A frame as a traceback's tb_frame gives it: its code's name and file, its line.
+internal lazy val __tbCodeType : PyType = pyLibClass("code", "traceback", [pyObjectType], {:})
+internal lazy val __tbFrameType : PyType = pyLibClass("frame", "traceback", [pyObjectType], {
+  "__repr__": pyLibMethod("frame", "__repr__") { self, a ->
+    val code = pyGetAttr(self, "f_code")
+    "<frame at 0x0, file ${pyRepr(pyGetAttr(code, "co_filename"))}, line ${pyStr(pyGetAttr(self, "f_lineno"))}, code ${pyStr(pyGetAttr(code, "co_name"))}>"
+  },
+})
+fun pyTracebackFrame(entry : PyFrameEntry) : any? {
+  val code = pyCall0(__tbCodeType)
+  pySetAttr(code, "co_name", entry.name)
+  pySetAttr(code, "co_qualname", entry.name)
+  pySetAttr(code, "co_filename", entry.path)
+  val f = pyCall0(__tbFrameType)
+  pySetAttr(f, "f_code", code)
+  pySetAttr(f, "f_lineno", entry.line)
+  pySetAttr(f, "f_globals", PyDict())
+  pySetAttr(f, "f_locals", PyDict())
+  pySetAttr(f, "f_back", null)
+  return f
+}
+
+// One frame of a summary: filename, lineno, name and line, read as a 4-tuple too.
+internal lazy val __tbFrameSummaryType : PyType = pyLibClass("FrameSummary", "traceback", [pyObjectType], {
+  "__init__": pyLibMethod("FrameSummary", "__init__") { self, a ->
+    val v = __apArgs(a, "FrameSummary", ["filename", "lineno", "name", "lookup_line", "locals", "line", "end_lineno", "colno", "end_colno"],
+                     3, [true, null, null, null, null, null])
+    pySetAttr(self, "filename", v[0])
+    pySetAttr(self, "lineno", v[1])
+    pySetAttr(self, "name", v[2])
+    pySetAttr(self, "_line", v[5])
+    pySetAttr(self, "locals", v[4])
+    pySetAttr(self, "end_lineno", v[6] ?: v[1])
+    pySetAttr(self, "colno", v[7])
+    pySetAttr(self, "end_colno", v[8])
+    null
+  },
+  "line": PyProperty(PyBuiltin("line", { args, kw -> pyGetAttrOr(args[0], "_line", null) ?: "" }), null, null, null),
+  "__iter__": pyLibMethod("FrameSummary", "__iter__") { self, a ->
+    pyIter(PyTuple([pyGetAttr(self, "filename"), pyGetAttr(self, "lineno"), pyGetAttr(self, "name"), pyGetAttr(self, "line")]))
+  },
+  "__getitem__": pyLibMethod("FrameSummary", "__getitem__") { self, a ->
+    pyGetItem(PyTuple([pyGetAttr(self, "filename"), pyGetAttr(self, "lineno"), pyGetAttr(self, "name"), pyGetAttr(self, "line")]), a.pos[0])
+  },
+  "__len__": pyLibMethod("FrameSummary", "__len__") { self, a -> 4 },
+  "__eq__": pyLibMethod("FrameSummary", "__eq__") { self, a ->
+    val other = a.pos[0]
+    if (pyIsInstance(other, __tbFrameSummaryType)) {
+      pyEq(PyTuple([pyGetAttr(self, "filename"), pyGetAttr(self, "lineno"), pyGetAttr(self, "name"), pyGetAttr(self, "line")]),
+           PyTuple([pyGetAttr(other, "filename"), pyGetAttr(other, "lineno"), pyGetAttr(other, "name"), pyGetAttr(other, "line")]))
+    } else if (other is PyTuple) {
+      pyEq(PyTuple([pyGetAttr(self, "filename"), pyGetAttr(self, "lineno"), pyGetAttr(self, "name"), pyGetAttr(self, "line")]), other)
+    } else {
+      pyNotImplemented
+    }
+  },
+  "__repr__": pyLibMethod("FrameSummary", "__repr__") { self, a ->
+    "<FrameSummary file ${pyStr(pyGetAttr(self, "filename"))}, line ${pyStr(pyGetAttr(self, "lineno"))} in ${pyStr(pyGetAttr(self, "name"))}>"
+  },
+})
+// A frame of a summary as a traceback writes it: two lines, or one where there is no text.
+internal fun __tbFormatFrame(f : any?) : string {
+  val sb = StringBuilder()
+  sb.append("  File \"${pyStr(pyGetItem(f, 0))}\", line ${pyStr(pyGetItem(f, 1))}, in ${pyStr(pyGetItem(f, 2))}\n")
+  val line = pyGetItem(f, 3)
+  if (line != null and pyStr(line).trim().isNotEmpty()) { sb.append("    ${pyStr(line).trim()}\n") }
+  if (pyIsInstance(f, __tbFrameSummaryType)) {
+    val locals = pyGetAttrOr(f, "locals", null)
+    if (locals is PyDict) {
+      for k in (locals as PyDict).keyList() {
+        sb.append("    ${pyStr(k)} = ${pyStr((locals as PyDict).get(k, null))}\n")
+      }
+    }
+  }
+  return sb.toString()
+}
+
+// A list of FrameSummary, from extract_tb and extract_stack, which format() writes.
+internal lazy val __tbStackSummaryType : PyType = pyLibClass("StackSummary", "traceback", [pyListType], {
+  "format": pyLibMethod("StackSummary", "format") { self, a -> pyNewList(pyIterable(self).map { __tbFormatFrame(it) as any? }.toOpenList()) },
+  "from_list": pyLibClassMethod("StackSummary", "from_list") { cls, a ->
+    val made = pyCall0(cls)
+    for f in pyIterable(a.pos[0]) {
+      val item = pyIsInstance(f, __tbFrameSummaryType) ? f : pyCallV(__tbFrameSummaryType, [pyGetItem(f, 0), pyGetItem(f, 1), pyGetItem(f, 2), pyGetItem(f, 3)], ["line"])
+      pyCallM1(made, "append", item)
+    }
+    made
+  },
+})
+internal fun __tbStack(entries : List<PyFrameEntry>, limit : any?) : any? {
+  var chosen = entries
+  if (limit != null) {
+    val n = pyIndex(limit)
+    chosen = n >= 0 ? entries[..<Math.min(n, entries.size)] : entries[Math.max(0, entries.size + n)..]
+  }
+  val made = pyCall0(__tbStackSummaryType)
+  for e in chosen { pyCallM1(made, "append", pyCallV(__tbFrameSummaryType, [e.path, e.line, e.name, e.text ?: ""], ["line"])) }
+  return made
+}
+
+// The frames of `tb`, a traceback, from it inwards.
+internal fun __tbEntries(tb : any?) : List<PyFrameEntry> {
+  if (tb == null) { return [] }
+  if (!(tb is PyTraceback)) { throw pyTypeError("'${pyTypeName(tb)}' object is not a traceback") }
+  val t = tb as PyTraceback
+  return t.entries[Math.min(t.at, t.entries.size)..]
+}
+
+// The frames of the code running now, outermost first, the one that asks last.
+internal fun __tbHere() : List<PyFrameEntry> => pyTracebackEntries(__snippyFrames())
+
+// ---- Exceptions ----
+
+// The exception a call names: format_exception(exc) or the older (type, value, tb).
+internal fun __tbExc(a : PyArgs, first : string) : PyExc? {
+  val given = a.pos.isNotEmpty() ? a.pos[0] : a.get(first, null)
+  val value = a.pos.size > 1 ? a.pos[1] : a.get("value", pyUnbound)
+  val e = value !== pyUnbound ? value : given
+  if (e == null) { return null }
+  if (e is PyExc) { return e as PyExc }
+  if (e is PyType and (e as PyType).isSubtype(pyBaseExceptionType)) { return pyExceptionOf(e) }
+  throw pyTypeError("Exception expected for value, ${pyTypeName(e)} found")
+}
+
+// What format_exception gives: the traceback's parts, each ending in a line end, the causes and
+// contexts first unless `chain` is false.
+internal fun __tbFormat(e : PyExc?, limit : any?, chain : bool) : open List<any?> {
+  val out : open List<any?> = []
+  if (e == null) {
+    out.add("NoneType: None\n")
+    return out
+  }
+  __tbFormatInto(e!!, limit, chain, [], out)
+  return out
+}
+internal fun __tbFormatInto(e : PyExc, limit : any?, chain : bool, seen : open List<PyExc>, out : open List<any?>) {
+  seen.add(e)
+  if (chain) {
+    val cause = e.cause
+    val context = e.context
+    if (cause is PyExc and !seen.any { it === cause }) {
+      __tbFormatInto(cause as PyExc, limit, chain, seen, out)
+      out.add("\nThe above exception was the direct cause of the following exception:\n\n")
+    } else if (context is PyExc and !e.suppressContext and !seen.any { it === context }) {
+      __tbFormatInto(context as PyExc, limit, chain, seen, out)
+      out.add("\nDuring handling of the above exception, another exception occurred:\n\n")
+    }
+  }
+  val frames = pyIterable(__tbStack(pyTracebackEntries(pyExcFrames(e)), limit))
+  if (frames.isNotEmpty()) {
+    out.add("Traceback (most recent call last):\n")
+    for f in frames { out.add(__tbFormatFrame(f)) }
+  }
+  out.addAll(__tbOnly(e))
+}
+// The exception's own lines: "Type: message" and its notes.
+internal fun __tbOnly(e : PyExc) : open List<any?> {
+  val out : open List<any?> = []
+  for line in __dtExceptionOnly(e).split("\n") {
+    if (line.isNotEmpty()) { out.add(line + "\n") }
+  }
+  return out
+}
+
+internal fun __tbWrite(file : any?, text : string) {
+  pyCallM1(file == null ? pyGetAttr(__tbSys(), "stderr") : file, "write", text)
+}
+internal fun __tbJoin(parts : List<any?>) : string {
+  val sb = StringBuilder()
+  for p in parts { sb.append(pyStr(p)) }
+  return sb.toString()
+}
+
+// ---- TracebackException ----
+
+internal lazy val __tbExceptionType : PyType = pyLibClass("TracebackException", "traceback", [pyObjectType], {
+  "__init__": pyLibMethod("TracebackException", "__init__") { self, a ->
+    val v = __apArgs(a, "TracebackException", ["exc_type", "exc_value", "exc_traceback", "limit", "lookup_lines", "capture_locals", "compact",
+                                                "max_group_width", "max_group_depth", "save_exc_type"], 3,
+                     [null, true, false, false, 15, 10, true])
+    val e = v[1]
+    pySetAttr(self, "_exc", e)
+    pySetAttr(self, "_limit", v[3])
+    pySetAttr(self, "exc_type", v[0])
+    pySetAttr(self, "exc_type_str", v[0] == null ? null : pyStr(pyGetAttr(v[0], "__qualname__")))
+    pySetAttr(self, "stack", e is PyExc ? __tbStack(pyTracebackEntries(pyExcFrames(e as PyExc)), v[3]) : pyCall0(__tbStackSummaryType))
+    pySetAttr(self, "__notes__", e is PyExc ? pyGetAttrOr(e, "__notes__", null) : null)
+    val cause = e is PyExc ? (e as PyExc).cause : null
+    val context = e is PyExc ? (e as PyExc).context : null
+    pySetAttr(self, "__cause__", cause is PyExc ? pyCallV(pyTypeOf(self), [pyTypeOf(cause), cause, null], null) : null)
+    pySetAttr(self, "__context__", context is PyExc ? pyCallV(pyTypeOf(self), [pyTypeOf(context), context, null], null) : null)
+    pySetAttr(self, "__suppress_context__", e is PyExc ? (e as PyExc).suppressContext : false)
+    null
+  },
+  "from_exception": pyLibClassMethod("TracebackException", "from_exception") { cls, a ->
+    val e = a.pos[0]
+    val names : open List<string> = []
+    val values : open List<any?> = [pyTypeOf(e), e, pyGetAttrOr(e, "__traceback__", null)]
+    for (k, v) in a.kw {
+      names.add(k)
+      values.add(v)
+    }
+    pyCallV(cls, values, names.isEmpty() ? null : names)
+  },
+  "format": pyLibMethod("TracebackException", "format") { self, a ->
+    a.only(["chain", "_ctx"])
+    val chain = pyTruth(a.get("chain", true))
+    val e = pyGetAttr(self, "_exc")
+    pyIter(pyNewList(__tbFormat(e is PyExc ? e as PyExc : null, pyGetAttr(self, "_limit"), chain)))
+  },
+  "format_exception_only": pyLibMethod("TracebackException", "format_exception_only") { self, a ->
+    val e = pyGetAttr(self, "_exc")
+    pyIter(pyNewList(e is PyExc ? __tbOnly(e as PyExc) : __tbNone()))
+  },
+  "print": pyLibMethod("TracebackException", "print") { self, a ->
+    a.only(["file", "chain"])
+    val e = pyGetAttr(self, "_exc")
+    __tbWrite(a.get("file", null), __tbJoin(__tbFormat(e is PyExc ? e as PyExc : null, pyGetAttr(self, "_limit"), pyTruth(a.get("chain", true)))))
+    null
+  },
+  "__str__": pyLibMethod("TracebackException", "__str__") { self, a ->
+    val e = pyGetAttr(self, "_exc")
+    e == null ? "None" : pyStr(e)
+  },
+  "__eq__": pyLibMethod("TracebackException", "__eq__") { self, a ->
+    val other = a.pos[0]
+    pyIsInstance(other, __tbExceptionType) ? pyGetAttr(self, "_exc") === pyGetAttr(other, "_exc") : pyNotImplemented
+  },
+})
+
+// ---- the module ----
+
+internal fun __tbArg(a : PyArgs, i : int, name : string, otherwise : any?) : any? => i < a.pos.size ? a.pos[i] : a.get(name, otherwise)
+
+fun pyTracebackModule() : PyModule {
+  val m : open Map<string, any?> = {:}
+  m["FrameSummary"] = __tbFrameSummaryType
+  m["StackSummary"] = __tbStackSummaryType
+  m["TracebackException"] = __tbExceptionType
+  // format_exception(exc, /, value=, tb=, limit=None, chain=True): the traceback's parts.
+  m["format_exception"] = __pyB("format_exception") { a ->
+    pyNewList(__tbFormat(__tbExc(a, "exc"), a.get("limit", a.pos.size > 3 ? a.pos[3] : null), pyTruth(a.get("chain", a.pos.size > 4 ? a.pos[4] : true))))
+  }
+  m["format_exception_only"] = __pyB("format_exception_only") { a ->
+    val e = __tbExc(a, "exc")
+    pyNewList(e == null ? __tbNone() : __tbOnly(e!!))
+  }
+  // print_exception(exc, /, value=, tb=, limit=None, file=None, chain=True)
+  m["print_exception"] = __pyB("print_exception") { a ->
+    val text = __tbJoin(__tbFormat(__tbExc(a, "exc"), a.get("limit", a.pos.size > 3 ? a.pos[3] : null), pyTruth(a.get("chain", a.pos.size > 5 ? a.pos[5] : true))))
+    __tbWrite(a.get("file", a.pos.size > 4 ? a.pos[4] : null), text)
+    null
+  }
+  // The exception being handled, as format_exception writes it, as one text.
+  m["format_exc"] = __pyB("format_exc") { a ->
+    val e = pyCurrentException()
+    __tbJoin(__tbFormat(e is PyExc ? e as PyExc : null, __tbArg(a, 0, "limit", null), pyTruth(__tbArg(a, 1, "chain", true))))
+  }
+  m["print_exc"] = __pyB("print_exc") { a ->
+    val e = pyCurrentException()
+    __tbWrite(__tbArg(a, 1, "file", null), __tbJoin(__tbFormat(e is PyExc ? e as PyExc : null, __tbArg(a, 0, "limit", null), pyTruth(__tbArg(a, 2, "chain", true)))))
+    null
+  }
+  m["print_last"] = __pyB("print_last") { a ->
+    val e = pyGetAttrOr(__tbSys(), "last_exc", null)
+    if (e == null) { throw pyValueError("no last exception") }
+    __tbWrite(__tbArg(a, 1, "file", null), __tbJoin(__tbFormat(e as PyExc, __tbArg(a, 0, "limit", null), pyTruth(__tbArg(a, 2, "chain", true)))))
+    null
+  }
+  m["extract_tb"] = __pyB("extract_tb") { a -> __tbStack(__tbEntries(__tbArg(a, 0, "tb", null)), __tbArg(a, 1, "limit", null)) }
+  m["format_tb"] = __pyB("format_tb") { a -> pyCallM0(__tbStack(__tbEntries(__tbArg(a, 0, "tb", null)), __tbArg(a, 1, "limit", null)), "format") }
+  m["print_tb"] = __pyB("print_tb") { a ->
+    val parts = pyIterable(pyCallM0(__tbStack(__tbEntries(__tbArg(a, 0, "tb", null)), __tbArg(a, 1, "limit", null)), "format"))
+    __tbWrite(__tbArg(a, 2, "file", null), __tbJoin(parts))
+    null
+  }
+  // walk_tb(tb): (frame, line) for each frame, from tb inwards.
+  m["walk_tb"] = __pyB("walk_tb") { a ->
+    pyIter(pyNewList(__tbEntries(__tbArg(a, 0, "tb", null)).map { PyTuple([pyTracebackFrame(it), it.line]) as any? }.toOpenList()))
+  }
+  m["extract_stack"] = __pyB("extract_stack") { a -> __tbStack(__tbHere(), __tbArg(a, 1, "limit", null)) }
+  m["format_stack"] = __pyB("format_stack") { a -> pyCallM0(__tbStack(__tbHere(), __tbArg(a, 1, "limit", null)), "format") }
+  m["print_stack"] = __pyB("print_stack") { a ->
+    __tbWrite(__tbArg(a, 2, "file", null), __tbJoin(pyIterable(pyCallM0(__tbStack(__tbHere(), __tbArg(a, 1, "limit", null)), "format"))))
+    null
+  }
+  m["format_list"] = __pyB("format_list") { a -> pyCallM0(pyCallM1(__tbStackSummaryType, "from_list", a.pos[0]), "format") }
+  m["print_list"] = __pyB("print_list") { a ->
+    __tbWrite(__tbArg(a, 1, "file", null), __tbJoin(pyIterable(pyCallM0(pyCallM1(__tbStackSummaryType, "from_list", a.pos[0]), "format"))))
+    null
+  }
+  m["clear_frames"] = __pyB("clear_frames") { a -> null }
+  return pyNativeModule("traceback", m)
+}
+
+// What format_exception_only gives with no exception.
+internal fun __tbNone() : open List<any?> {
+  val out : open List<any?> = []
+  out.add("NoneType: None\n")
+  return out
+}

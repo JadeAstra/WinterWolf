@@ -182,6 +182,7 @@ fun pyInitRuntime() {
   __pyExcStrBuiltin.owner = "BaseException"
   pyBaseExceptionType.dict["__str__"] = __pyExcStrBuiltin
   fill(pyBaseExceptionType, ["__repr__", "with_traceback", "add_note", "__reduce__", "__setstate__"])
+  fill(pyBaseExceptionGroupType, ["split", "subgroup", "derive"])
   pyTypeChanged()
 }
 
@@ -1251,8 +1252,72 @@ internal fun __pyExcMethod(e : PyExc, name : string, a : PyArgs) : any? {
       e.args = PyTuple(a.pos)
       null
     }
+    "split" -> {
+      if (!e.cls.isSubtype(pyBaseExceptionGroupType)) { __pyCommonMethod(e, name, a) } else { __pyGroupSplit(e, a.pos[0]) }
+    }
+    "subgroup" -> {
+      if (!e.cls.isSubtype(pyBaseExceptionGroupType)) { __pyCommonMethod(e, name, a) } else { pyGetItem(__pyGroupSplit(e, a.pos[0]), 0) }
+    }
+    "derive" -> {
+      if (!e.cls.isSubtype(pyBaseExceptionGroupType)) { __pyCommonMethod(e, name, a) } else { __pyGroupDerive(e, pyIterable(a.pos[0])) }
+    }
     else -> __pyCommonMethod(e, name, a)
   }
+}
+
+// ---- Exception groups: split, subgroup, derive ----
+
+// A group of `excs` with the message of `e`, made by its derive (BaseExceptionGroup's own makes
+// an ExceptionGroup where they are all Exceptions, as the class's constructor does).
+internal fun __pyGroupDerive(e : PyExc, excs : List<any?>) : any? {
+  val message = e.args.items.isEmpty() ? "" : e.args.items[0]
+  val all = excs.all { it is PyExc and (it as PyExc).cls.isSubtype(pyExceptionType) }
+  return pyCallV(all ? pyExceptionGroupType : pyBaseExceptionGroupType, [message, pyNewList(excs.toOpenList())], null)
+}
+
+// Whether `x` (an exception) is what `condition` asks for: of a type or of one of a tuple of
+// types, or one the function gives true for.
+internal fun __pyGroupMatches(x : any?, condition : any?) : bool {
+  if (condition is PyType or condition is PyTuple) { return pyIsInstance(x, condition) }
+  if (pyTruth(pyCallable(condition))) { return pyTruth(pyCall1(condition, x)) }
+  throw pyTypeError("expected an exception type, a tuple of exception types, or a callable (other than a class)")
+}
+
+// The group as two: what matches `condition` and the rest, each None where empty, each keeping
+// the group's nesting, its cause, context, traceback and notes; called by its own derive, so that
+// a subclass's split makes its own kind.
+internal fun __pyGroupSplit(e : PyExc, condition : any?) : PyTuple {
+  if (__pyGroupMatches(e, condition)) { return PyTuple([e, null]) }
+  val matched : open List<any?> = []
+  val rest : open List<any?> = []
+  val excs = e.args.items.size >= 2 ? pyIterable(e.args.items[1]) : []
+  for x in excs {
+    if (x is PyExc and (x as PyExc).cls.isSubtype(pyBaseExceptionGroupType)) {
+      val parts = pyCallM1(x, "split", condition) as PyTuple
+      if (parts.items[0] != null) { matched.add(parts.items[0]) }
+      if (parts.items[1] != null) { rest.add(parts.items[1]) }
+    } else if (__pyGroupMatches(x, condition)) {
+      matched.add(x)
+    } else {
+      rest.add(x)
+    }
+  }
+  fun made(excs : List<any?>) : any? {
+    if (excs.isEmpty()) { return null }
+    val g = pyCallM1(e, "derive", pyNewList(excs.toOpenList()))
+    if (g is PyExc) {
+      val d = g as PyExc
+      d.cause = e.cause
+      d.context = e.context
+      d.suppressContext = e.suppressContext
+      d.frames = e.frames
+      d.thrown = e.thrown
+      val notes = e.dict!!.get("__notes__", pyUnbound)
+      if (notes !== pyUnbound) { d.dict!!.set("__notes__", notes) }
+    }
+    return g
+  }
+  return PyTuple([made(matched), made(rest)])
 }
 
 // ---- bytes ----

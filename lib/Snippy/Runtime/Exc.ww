@@ -208,6 +208,11 @@ fun pyExcStr(e : PyExc) : string {
     return name == null ? base : base + ": " + pyRepr(name)
   }
   if (e.cls.isSubtype(pyKeyErrorType) and args.size == 1) { return pyRepr(args[0]) }
+  // An exception group: "message (2 sub-exceptions)".
+  if (e.cls.isSubtype(pyBaseExceptionGroupType) and args.size == 2) {
+    val n = pyIterable(args[1]).size
+    return "${pyStr(args[0])} ($n sub-exception${n == 1 ? "" : "s"})"
+  }
   // A SyntaxError with where it is: "invalid syntax (<string>, line 1)", the file's last name.
   if (e.cls.isSubtype(pySyntaxErrorType) and args.size == 2 and args[1] is PyTuple) {
     val msg = pyStr(args[0])
@@ -293,10 +298,25 @@ fun pyFrameName(ww : string) : string {
   }
 }
 
+// One frame of a traceback: its file as a traceback names it, the line, the function's name, and
+// the line's text (null where it cannot be read).
+class PyFrameEntry(val path : string, val line : int, val name : string, val text : string?)
+
 // The frames of the Snippy files among `frames` (WinterWolf's, innermost first), outermost first,
 // each as a traceback writes it.
 fun pyTracebackLines(frames : List<string>) : List<string> {
   val out : open List<string> = []
+  for entry in pyTracebackEntries(frames) {
+    out.add("  File \"${entry.path}\", line ${entry.line}, in ${entry.name}")
+    val text = entry.text
+    if (text != null and text!!.isNotEmpty()) { out.add("    " + text!!) }
+  }
+  return out
+}
+
+// The same frames, each as a PyFrameEntry (traceback's FrameSummary, a traceback's tb_lineno).
+fun pyTracebackEntries(frames : List<string>) : List<PyFrameEntry> {
+  val out : open List<PyFrameEntry> = []
   for i in (frames.size - 1) downTo 0 {
     val f = frames[i]
     // "at name (file:line)"
@@ -318,9 +338,8 @@ fun pyTracebackLines(frames : List<string>) : List<string> {
     // a frame of the code's own: its top level is.
     if (compiled and wwName == "<lambda>" and i > 0 and frames[i - 1].startsWith("at f0__module_ (" + where[..<colon] + ":")) { continue }
     val shown = wwName == "<lambda>" ? pyLambdaName(file, line) : pyFrameName(wwName)
-    out.add("  File \"$path\", line $line, in $shown")
     val text = compiled ? __pyCompiledLine(file, line) : __pySourceLine(file, line)
-    if (text != null and text!!.isNotEmpty()) { out.add("    " + text!!) }
+    out.add(PyFrameEntry(path, line, shown, text))
   }
   return out
 }
@@ -385,6 +404,10 @@ fun pyFormatException(e : PyExc, seen : open List<PyExc>, within : string? = nul
     out.addAll(frames)
   }
   out.add(pyExcLine(e))
+  val notes = e.dict == null ? pyUnbound : e.dict!!.get("__notes__", pyUnbound)
+  if (notes is open List<any?>) {
+    for n in notes as open List<any?> { out.add(n is string ? n as string : pyStr(n)) }
+  }
   return out
 }
 

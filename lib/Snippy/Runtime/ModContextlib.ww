@@ -1,0 +1,401 @@
+// contextlib, as CPython 3.14's does it: contextmanager (a generator made a context manager,
+// usable as a decorator too), suppress, closing, nullcontext, redirect_stdout and redirect_stderr,
+// chdir, ExitStack, AbstractContextManager and ContextDecorator, each a Python class a program may
+// subclass. Not here: the async ones (asynccontextmanager, AsyncExitStack, aclosing).
+
+internal fun __clSys() : any? => pyImport("sys", 0, pyNoModule)
+internal fun __clSet(o : any?, name : string, v : any?) {
+  pySetAttr(o, name, v)
+}
+// What a Python call threw, thrown again from inside a lambda.
+internal fun __clAgain(t : Throwable, e : PyExc) : PyError {
+  if (t is PyError) { return t as PyError }
+  val err = PyError(e)
+  e.thrown = err
+  return err
+}
+internal fun __clKw(a : PyArgs) : PyDict {
+  val d = PyDict()
+  for (k, v) in a.kw { d.set(k, v) }
+  return d
+}
+internal fun __clCall(f : any?, args : any?, kwds : any?) : any? => pyCallEx(f, pyIterable(args), [null, kwds])
+
+// ---- AbstractContextManager, ContextDecorator ----
+
+internal lazy val __clAbstractType : PyType = pyLibClass("AbstractContextManager", "contextlib", [pyObjectType], {
+  "__doc__": "An abstract base class for context managers.",
+  "__enter__": pyLibMethod("AbstractContextManager", "__enter__") { self, a -> self },
+  "__exit__": pyLibMethod("AbstractContextManager", "__exit__") { self, a -> null },
+  "__class_getitem__": PyClassMethod(PyBuiltin("__class_getitem__", { args, kw -> PyGenericAlias(args[0], args[1]) })),
+})
+
+internal lazy val __clDecoratorType : PyType = pyLibClass("ContextDecorator", "contextlib", [pyObjectType], {
+  "__doc__": "A base class or mixin that enables context managers to work as decorators.",
+  // The context manager to use for each call: itself, unless a subclass makes a new one.
+  "_recreate_cm": pyLibMethod("ContextDecorator", "_recreate_cm") { self, a -> self },
+  // `func` wrapped so that each call runs inside the context manager.
+  "__call__": pyLibMethod("ContextDecorator", "__call__") { self, a ->
+    val func = a.pos[0]
+    val inner = __clWrapper(func) { args ->
+      val cm = pyCallM0(self, "_recreate_cm")
+      __clWith(cm) { __clCall(func, PyTuple(args.pos), __clKw(args)) }
+    }
+    inner
+  },
+})
+
+// `body` run inside the context manager `cm`, as a with statement runs it.
+internal fun __clWith(cm : any?, body : () -> any?) : any? {
+  val t = pyTypeOf(cm)
+  val enter = pyGetAttrOr(t, "__enter__", pyUnbound)
+  val exit = pyGetAttrOr(t, "__exit__", pyUnbound)
+  if (enter === pyUnbound or exit === pyUnbound) {
+    throw pyTypeError("'${pyTypeName(cm)}' object does not support the context manager protocol")
+  }
+  pyCall1(enter, cm)
+  var result : any? = null
+  try {
+    result = body()
+  } catch (t2 : Throwable) {
+    val e = pyCaught(t2)
+    pyHandling(e)
+    var swallowed = false
+    try {
+      swallowed = pyTruth(pyCallV(exit, [cm, e.cls, e, pyGetAttrOr(e, "__traceback__", null)], null))
+    } finally {
+      pyHandled()
+    }
+    if (!swallowed) { throw __clAgain(t2, e) }
+    return null
+  }
+  pyCallV(exit, [cm, null, null, null], null)
+  return result
+}
+
+// A function standing for `wrapped` (functools.wraps'd), which runs `code` with each call's
+// arguments, and is a method where it is put in a class.
+internal lazy val __clWrapperType : PyType = pyLibClass("function", "contextlib", [pyObjectType], {
+  "__call__": pyLibMethod("function", "__call__") { self, a -> ((self as PyObject).value as (PyArgs) -> any?)(a) },
+  "__get__": pyLibMethod("function", "__get__") { self, a -> a.pos[0] == null ? self : PyMethod(self, a.pos[0]) },
+  "__repr__": pyLibMethod("function", "__repr__") { self, a -> "<function ${pyStr(pyGetAttrOr(self, "__qualname__", "?"))}>" },
+})
+internal fun __clWrapper(wrapped : any?, code : (PyArgs) -> any?) : any? {
+  val f = pyCall0(__clWrapperType)
+  (f as PyObject).value = code
+  __pyUpdateWrapper(f, wrapped)
+  return f
+}
+
+// ---- contextmanager ----
+
+internal lazy val __clGeneratorType : PyType = pyLibClass("_GeneratorContextManager", "contextlib", [__clAbstractType, __clDecoratorType], {
+  "__doc__": "Helper for @contextmanager decorator.",
+  "__init__": pyLibMethod("_GeneratorContextManager", "__init__") { self, a ->
+    val func = a.pos[0]
+    val args = a.pos[1]
+    val kwds = a.pos[2]
+    __clSet(self, "gen", __clCall(func, args, kwds))
+    __clSet(self, "func", func)
+    __clSet(self, "args", args)
+    __clSet(self, "kwds", kwds)
+    var doc = pyGetAttrOr(func, "__doc__", null)
+    if (doc == null) { doc = pyGetAttrOr(pyTypeOf(self), "__doc__", null) }
+    __clSet(self, "__doc__", doc)
+    null
+  },
+  // A new one for each call of a function it decorates: a generator runs once.
+  "_recreate_cm": pyLibMethod("_GeneratorContextManager", "_recreate_cm") { self, a ->
+    pyCallV(pyTypeOf(self), [pyGetAttr(self, "func"), pyGetAttr(self, "args"), pyGetAttr(self, "kwds")], null)
+  },
+  "__enter__": pyLibMethod("_GeneratorContextManager", "__enter__") { self, a ->
+    try {
+      pyCallM0(pyGetAttr(self, "gen"), "__next__")
+    } catch (t : Throwable) {
+      val e = pyCaught(t)
+      if (!e.cls.isSubtype(pyStopIterationType)) { throw __clAgain(t, e) }
+      throw pyRaiseFrom(pyNewException(pyRuntimeErrorType, ["generator didn't yield"]), null)
+    }
+  },
+  "__exit__": pyLibMethod("_GeneratorContextManager", "__exit__") { self, a ->
+    val typ = a.pos[0]
+    var value = a.pos[1]
+    val gen = pyGetAttr(self, "gen")
+    if (typ == null) {
+      try {
+        pyCallM0(gen, "__next__")
+      } catch (t : Throwable) {
+        val e = pyCaught(t)
+        if (!e.cls.isSubtype(pyStopIterationType)) { throw __clAgain(t, e) }
+        return@pyLibMethod false
+      }
+      // The generator went on past its one yield.
+      try {
+        throw pyRuntimeError("generator didn't stop")
+      } finally {
+        pyCallM0(gen, "close")
+      }
+    }
+    if (value == null) { value = pyCall0(typ) }
+    try {
+      pyCallM1(gen, "throw", value)
+    } catch (t : Throwable) {
+      val exc = pyCaught(t)
+      // The generator ended: the exception was dealt with there unless it is the one it ended with.
+      if (exc.cls.isSubtype(pyStopIterationType)) { return@pyLibMethod exc !== value }
+      if (exc.cls.isSubtype(pyRuntimeErrorType)) {
+        // Raised again as it was given, or a StopIteration raised in the generator, made a
+        // RuntimeError there.
+        if (exc === value) { return@pyLibMethod false }
+        if (value is PyExc and (value as PyExc).cls.isSubtype(pyStopIterationType) and exc.cause === value) { return@pyLibMethod false }
+        throw __clAgain(t, exc)
+      }
+      // The same exception raised again, not a new one: let it go on as it was.
+      if (exc !== value) { throw __clAgain(t, exc) }
+      return@pyLibMethod false
+    }
+    try {
+      throw pyRuntimeError("generator didn't stop after throw()")
+    } finally {
+      pyCallM0(gen, "close")
+    }
+  },
+})
+
+// ---- suppress, closing, nullcontext, redirect_*, chdir ----
+
+internal lazy val __clSuppressType : PyType = pyLibClass("suppress", "contextlib", [__clAbstractType], {
+  "__doc__": "Context manager to suppress specified exceptions",
+  "__init__": pyLibMethod("suppress", "__init__") { self, a ->
+    __clSet(self, "_exceptions", PyTuple(a.pos))
+    null
+  },
+  "__enter__": pyLibMethod("suppress", "__enter__") { self, a -> null },
+  "__exit__": pyLibMethod("suppress", "__exit__") { self, a ->
+    val exctype = a.pos[0]
+    val excinst = a.pos[1]
+    if (exctype == null) { return@pyLibMethod false }
+    val wanted = pyGetAttr(self, "_exceptions")
+    if (pyIsSubclass(exctype, wanted)) { return@pyLibMethod true }
+    // A group: the matching ones suppressed, the rest raised.
+    if (pyIsSubclass(exctype, pyBaseExceptionGroupType)) {
+      val parts = pyCallM1(excinst, "split", wanted)
+      val rest = pyGetItem(parts, 1)
+      if (rest == null) { return@pyLibMethod true }
+      throw pyRaise(rest)
+    }
+    false
+  },
+})
+
+internal lazy val __clClosingType : PyType = pyLibClass("closing", "contextlib", [__clAbstractType], {
+  "__doc__": "Context to automatically close something at the end of a block.",
+  "__init__": pyLibMethod("closing", "__init__") { self, a ->
+    __clSet(self, "thing", a.pos[0])
+    null
+  },
+  "__enter__": pyLibMethod("closing", "__enter__") { self, a -> pyGetAttr(self, "thing") },
+  "__exit__": pyLibMethod("closing", "__exit__") { self, a ->
+    pyCallM0(pyGetAttr(self, "thing"), "close")
+    null
+  },
+})
+
+internal lazy val __clNullType : PyType = pyLibClass("nullcontext", "contextlib", [__clAbstractType], {
+  "__doc__": "Context manager that does no additional processing.",
+  "__init__": pyLibMethod("nullcontext", "__init__") { self, a ->
+    a.only(["enter_result"])
+    __clSet(self, "enter_result", a.pos.isNotEmpty() ? a.pos[0] : a.get("enter_result", null))
+    null
+  },
+  "__enter__": pyLibMethod("nullcontext", "__enter__") { self, a -> pyGetAttr(self, "enter_result") },
+  "__exit__": pyLibMethod("nullcontext", "__exit__") { self, a -> null },
+})
+
+// redirect_stdout and redirect_stderr: sys's stream of that name set to the target while inside,
+// and set back after (entered again, each time back to what it was).
+internal fun __clRedirectType(name : string, stream : string) : PyType => pyLibClass(name, "contextlib", [__clAbstractType], {
+  "_stream": stream,
+  "__init__": pyLibMethod(name, "__init__") { self, a ->
+    __clSet(self, "_new_target", a.pos[0])
+    __clSet(self, "_old_targets", [])
+    null
+  },
+  "__enter__": pyLibMethod(name, "__enter__") { self, a ->
+    val sys = __clSys()
+    (pyGetAttr(self, "_old_targets") as open List<any?>).add(pyGetAttr(sys, stream))
+    val target = pyGetAttr(self, "_new_target")
+    pySetAttr(sys, stream, target)
+    target
+  },
+  "__exit__": pyLibMethod(name, "__exit__") { self, a ->
+    val old = pyGetAttr(self, "_old_targets") as open List<any?>
+    pySetAttr(__clSys(), stream, old.removeLast())
+    null
+  },
+})
+internal lazy val __clStdoutType : PyType = __clRedirectType("redirect_stdout", "stdout")
+internal lazy val __clStderrType : PyType = __clRedirectType("redirect_stderr", "stderr")
+
+internal lazy val __clChdirType : PyType = pyLibClass("chdir", "contextlib", [__clAbstractType], {
+  "__doc__": "Non thread-safe context manager to change the current working directory.",
+  "__init__": pyLibMethod("chdir", "__init__") { self, a ->
+    __clSet(self, "path", a.pos[0])
+    __clSet(self, "_old_cwd", [])
+    null
+  },
+  "__enter__": pyLibMethod("chdir", "__enter__") { self, a ->
+    val os = pyImport("os", 0, pyNoModule)
+    (pyGetAttr(self, "_old_cwd") as open List<any?>).add(pyCallM0(os, "getcwd"))
+    pyCallM1(os, "chdir", pyGetAttr(self, "path"))
+    null
+  },
+  "__exit__": pyLibMethod("chdir", "__exit__") { self, a ->
+    val old = pyGetAttr(self, "_old_cwd") as open List<any?>
+    pyCallM1(pyImport("os", 0, pyNoModule), "chdir", old.removeLast())
+    null
+  },
+})
+
+// ---- ExitStack ----
+
+// The callbacks to run as the stack is left, the last pushed first: each [exit function].
+internal fun __clCallbacks(self : any?) : open List<any?> => pyGetAttr(self, "_exit_callbacks") as open List<any?>
+
+// `cm`'s __exit__, bound to it, pushed.
+internal fun __clPushCmExit(self : any?, cm : any?, exit : any?) {
+  val bound = __clWrapper(exit) { args -> pyCallV(exit, [cm] + args.pos, null) }
+  __clSet(bound, "__self__", cm)
+  __clCallbacks(self).add(bound)
+}
+
+internal lazy val __clExitStackType : PyType = pyLibClass("ExitStack", "contextlib", [__clAbstractType], {
+  "__doc__": "Context manager for dynamic management of a stack of exit callbacks.",
+  "__init__": pyLibMethod("ExitStack", "__init__") { self, a ->
+    __clSet(self, "_exit_callbacks", [])
+    null
+  },
+  // A new stack with this one's callbacks, this one left with none.
+  "pop_all": pyLibMethod("ExitStack", "pop_all") { self, a ->
+    val made = pyCall0(pyTypeOf(self))
+    __clSet(made, "_exit_callbacks", __clCallbacks(self))
+    __clSet(self, "_exit_callbacks", [])
+    made
+  },
+  // An exit callback, or a context manager's __exit__ (one not entered).
+  "push": pyLibMethod("ExitStack", "push") { self, a ->
+    val exit = a.pos[0]
+    val method = pyGetAttrOr(pyTypeOf(exit), "__exit__", pyUnbound)
+    if (method === pyUnbound) {
+      __clCallbacks(self).add(exit)
+    } else {
+      __clPushCmExit(self, exit, method)
+    }
+    exit
+  },
+  // `cm` entered, its __exit__ pushed: what __enter__ gave.
+  "enter_context": pyLibMethod("ExitStack", "enter_context") { self, a ->
+    val cm = a.pos[0]
+    val cls = pyTypeOf(cm)
+    val enter = pyGetAttrOr(cls, "__enter__", pyUnbound)
+    val exit = pyGetAttrOr(cls, "__exit__", pyUnbound)
+    if (enter === pyUnbound or exit === pyUnbound) {
+      throw pyRaiseFrom(pyNewException(pyTypeErrorType, ["'${pyStr(pyGetAttr(cls, "__module__"))}.${pyStr(pyGetAttr(cls, "__qualname__"))}' object does not support the context manager protocol"]), null)
+    }
+    val result = pyCall1(enter, cm)
+    __clPushCmExit(self, cm, exit)
+    result
+  },
+  // callback(*args, **kwds) to be called as the stack is left: the callback.
+  "callback": pyLibMethod("ExitStack", "callback") { self, a ->
+    val callback = a.pos[0]
+    val args = PyTuple(a.pos[1..])
+    val kwds = __clKw(a)
+    val wrapper = __clWrapper(callback) { given ->
+      __clCall(callback, args, kwds)
+      null
+    }
+    __clSet(wrapper, "__wrapped__", callback)
+    __clCallbacks(self).add(wrapper)
+    callback
+  },
+  "close": pyLibMethod("ExitStack", "close") { self, a ->
+    pyCallV(pyGetAttr(self, "__exit__"), [null, null, null], null)
+    null
+  },
+  "__enter__": pyLibMethod("ExitStack", "__enter__") { self, a -> self },
+  // Each callback called, the last pushed first, with the exception being dealt with (none, the
+  // one the block raised, or one a callback raised, which takes its place): a callback that gives
+  // true suppresses it. What is left at the end is raised, its context the one it replaced.
+  "__exit__": pyLibMethod("ExitStack", "__exit__") { self, a ->
+    var exc : any? = a.pos.size > 1 ? a.pos[1] : null
+    val received = exc != null
+    val frameExc = pyCurrentException()
+    fun fixContext(newExc : PyExc, oldExc : any?) {
+      var at = newExc
+      while (true) {
+        val context = at.context
+        if (context == null or context === oldExc) { return }
+        if (context === frameExc) { break }
+        at = context as PyExc
+      }
+      at.context = oldExc
+    }
+    var suppressed = false
+    var pending = false
+    var pendingThrown : Throwable? = null
+    val callbacks = __clCallbacks(self)
+    while (callbacks.isNotEmpty()) {
+      val cb = callbacks.removeLast()
+      try {
+        val details : List<any?> = exc == null ? [null, null, null] : [pyTypeOf(exc), exc, pyGetAttrOr(exc, "__traceback__", null)]
+        if (exc != null) { pyHandling(exc as PyExc) }
+        var said = false
+        try {
+          said = pyTruth(pyCallV(cb, details, null))
+        } finally {
+          if (exc != null) { pyHandled() }
+        }
+        if (said) {
+          suppressed = true
+          pending = false
+          exc = null
+        }
+      } catch (t : Throwable) {
+        val newExc = pyCaught(t)
+        fixContext(newExc, exc)
+        pending = true
+        pendingThrown = t
+        exc = newExc
+      }
+    }
+    if (pending) {
+      val e = exc as PyExc
+      throw __clAgain(pendingThrown!!, e)
+    }
+    received and suppressed
+  },
+})
+
+// ---- the module ----
+
+fun pyContextlibModule() : PyModule {
+  val m : open Map<string, any?> = {:}
+  m["AbstractContextManager"] = __clAbstractType
+  m["ContextDecorator"] = __clDecoratorType
+  m["_GeneratorContextManager"] = __clGeneratorType
+  m["suppress"] = __clSuppressType
+  m["closing"] = __clClosingType
+  m["nullcontext"] = __clNullType
+  m["redirect_stdout"] = __clStdoutType
+  m["redirect_stderr"] = __clStderrType
+  m["chdir"] = __clChdirType
+  m["ExitStack"] = __clExitStackType
+  // contextmanager(func): func, a generator function that yields once, made a function that gives
+  // a context manager: the code before the yield runs as it is entered, after as it is left.
+  m["contextmanager"] = __pyB("contextmanager") { a ->
+    val func = a.pos[0]
+    __clWrapper(func) { args -> pyCallV(__clGeneratorType, [func, PyTuple(args.pos), __clKw(args)], null) }
+  }
+  return pyNativeModule("contextlib", m)
+}
