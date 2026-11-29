@@ -459,8 +459,76 @@ class BigInt {
 
 // Into a BigInt.
 fun int.toBigInt() : BigInt => BigInt.of(this)
+// The greatest common divisor of the two, never negative; 0 where both are 0. An
+// ArithmeticException where it is 2^63, which an int cannot hold (the least int with 0 or itself):
+// BigInt.gcd has it.
+//   12.gcd(-18)   // 6
+fun int.gcd(other : int) : int {
+  var a = this
+  var b = other
+  while (b != 0) {
+    val t = a % b
+    a = b
+    b = t
+  }
+  if (a == -9223372036854775807 - 1) { throw ArithmeticException("the greatest common divisor is 2^63, past an int") }
+  return a < 0 ? -a : a
+}
 // The whole number the float is, cut toward zero; an ArithmeticException for an infinity or NaN.
 fun float.toBigInt() : BigInt => BigInt.of(this)
+// The float rounded to `digits` places after the point (before it, where negative), half to
+// even, as the float's exact binary value is: Python's round(x, digits). NaN, the infinities and
+// zero are themselves; an ArithmeticException where the result is too large for a float.
+//   2.675.roundTo(2)    // 2.67: 2.675 is 2.67499999999999982236431605997495353221893310546875
+//   0.125.roundTo(2)    // 0.12, half to even
+//   1234.5.roundTo(-2)  // 1200.0
+// Most take a float multiplication, a check and a division: the exact way (BigInt) only where
+// the scaled value lies too close to a half to tell from it.
+fun float.roundTo(digits : int) : float {
+  if (this.isNaN() or this.isInfinite() or this == 0.0) { return this }
+  if (digits > 330) { return this }
+  if (digits < -330) { return this < 0.0 ? -0.0 : 0.0 }
+  val a = Math.abs(this)
+  if (digits >= -22 and digits <= 22) {
+    val p = __tenTo(Math.abs(digits))
+    val y = digits >= 0 ? a * p : a / p
+    // y is within half an ulp of the exact |x| * 10^digits: where its part after the point is
+    // further than an ulp from a half, the exact value rounds the same way.
+    if (y < 4503599627370496.0) {
+      val whole = Math.floor(y)
+      val part = y - whole
+      if (Math.abs(part - 0.5) > 2.0 * y.ulp) {
+        val q = part > 0.5 ? whole + 1.0 : whole
+        val r = digits >= 0 ? q / p : q * p
+        if (r.isInfinite()) { throw ArithmeticException("rounded value too large to represent") }
+        return this < 0.0 ? -r : r
+      }
+    }
+  }
+  // The exact way: |x| = m * 2^e, round(m * 2^e * 10^digits) half to even, then read back.
+  val bits = a.toBits()
+  val exp = ((bits >>> 52) & 0x7FF).toInt()
+  var m = bits & 0xFFFFFFFFFFFFF
+  var e = -1074
+  if (exp != 0) {
+    m = m | (1 << 52)
+    e = exp - 1075
+  }
+  var num = BigInt.of(m)
+  var den = BigInt.of(1)
+  if (e >= 0) { num = num << e } else { den = den << (-e) }
+  if (digits >= 0) { num = num * BigInt.of(10).pow(digits) } else { den = den * BigInt.of(10).pow(-digits) }
+  val qr = num.divRem(den)
+  var q = qr.first
+  val c = (qr.second * BigInt.of(2)).compareTo(den)
+  if (c > 0 or (c == 0 and q.testBit(0))) { q = q + BigInt.of(1) }
+  val r = "${q}e${-digits}".toFloat()
+  if (r.isInfinite()) { throw ArithmeticException("rounded value too large to represent") }
+  return this < 0.0 ? -r : r
+}
+private val __powersOfTen : List<float> = (0..22).map { "1e$it".toFloat() }
+private fun __tenTo(n : int) : float => __powersOfTen[n]
+
 // The number the text writes in base `radix`; a NumberFormatException for anything else.
 fun string.toBigInt(radix : int = 10) : BigInt => BigInt.parse(this, radix)
 // The number the text writes in base `radix`, null for anything else.

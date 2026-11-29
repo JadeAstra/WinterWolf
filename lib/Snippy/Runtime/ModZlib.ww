@@ -1,0 +1,145 @@
+// zlib, over WinterWolf's own deflate, inflate, CRC-32 and Adler-32 (std bits.ww: Bytes.deflate,
+// Bytes.inflate, Bytes.crc32, Bytes.adler32, Gzip): crc32, adler32, compress, decompress,
+// compressobj and decompressobj, the error class and the constants. The checksums and what
+// decompress gives are CPython's; what compress gives is valid zlib data that any inflater reads,
+// but not byte for byte what zlib's own deflater writes (another deflater).
+
+internal lazy val __zlErrorType : PyType = __pyExc("error", pyExceptionType).also { it.module = "zlib" }
+
+internal fun __zlError(message : string) : PyError => pyError(__zlErrorType, message)
+
+internal fun __zlLevel(x : any?) : int {
+  val level = pyIndex(x)
+  if (level == -1) { return 6 }
+  if (level < 0 or level > 9) { throw __zlError("Bad compression level") }
+  return level
+}
+
+// wbits as zlib reads it: 9..15 zlib's header, -9..-15 none (raw), 25..31 gzip's, 40..47 either.
+internal fun __zlCompress(data : Bytes, level : int, wbits : int) : Bytes {
+  if (wbits >= 9 and wbits <= 15) { return data.deflate(level) }
+  if (wbits <= -9 and wbits >= -15) { return data.deflate(level, true) }
+  if (wbits >= 25 and wbits <= 31) { return Gzip.compress(data, level) }
+  throw pyValueError("Invalid initialization option")
+}
+internal fun __zlDecompress(data : Bytes, wbits : int) : Bytes {
+  try {
+    if ((wbits >= 8 and wbits <= 15) or wbits == 0) { return data.inflate() }
+    if (wbits <= -8 and wbits >= -15) { return data.inflate(true) }
+    if (wbits >= 24 and wbits <= 31) { return Gzip.decompress(data) }
+    if (wbits >= 40 and wbits <= 47) {
+      return data.size >= 2 and data[0].toInt() == 0x1f and data[1].toInt() == 0x8b ? Gzip.decompress(data) : data.inflate()
+    }
+  } catch (e : DataFormatException) {
+    throw __zlError("Error -3 while decompressing data: ${e.message}")
+  }
+  throw pyValueError("Invalid initialization option")
+}
+
+// compressobj: what it is given kept, compressed as one when it is flushed.
+internal lazy val __zlCompressType : PyType = pyLibClass("Compress", "zlib", [pyObjectType], {
+  "compress": pyLibMethod("Compress", "compress") { self, a ->
+    (pyGetAttr(self, "_parts") as open List<any?>).add(__pyNeedBytes(a.pos[0]))
+    Bytes(0)
+  },
+  "flush": pyLibMethod("Compress", "flush") { self, a ->
+    val parts = pyGetAttr(self, "_parts") as open List<any?>
+    if (parts.isEmpty() and pyTruth(pyGetAttr(self, "_done"))) { return@pyLibMethod Bytes(0) }
+    var total = 0
+    for p in parts { total += (p as Bytes).size }
+    val all = Bytes(total)
+    var at = 0
+    for p in parts {
+      val b = p as Bytes
+      all.copyFrom(b, 0, 1, at, 1, b.size)
+      at += b.size
+    }
+    parts.clear()
+    pySetAttr(self, "_done", true)
+    __zlCompress(all, pyGetAttr(self, "_level") as int, pyGetAttr(self, "_wbits") as int)
+  },
+})
+
+// decompressobj: what it is given kept until it holds the whole stream, then given out.
+internal lazy val __zlDecompressType : PyType = pyLibClass("Decompress", "zlib", [pyObjectType], {
+  "decompress": pyLibMethod("Decompress", "decompress") { self, a ->
+    val kept = pyGetAttr(self, "_kept") as Bytes
+    val more = __pyNeedBytes(a.pos[0])
+    val all = Bytes(kept.size + more.size)
+    all.copyFrom(kept, 0, 1, 0, 1, kept.size)
+    all.copyFrom(more, 0, 1, kept.size, 1, more.size)
+    pySetAttr(self, "_kept", all)
+    try {
+      val out = __zlDecompress(all, pyGetAttr(self, "_wbits") as int)
+      pySetAttr(self, "_kept", Bytes(0))
+      pySetAttr(self, "eof", true)
+      out
+    } catch (e : PyError) {
+      Bytes(0)                         // not whole yet
+    }
+  },
+  "flush": pyLibMethod("Decompress", "flush") { self, a -> Bytes(0) },
+})
+
+fun pyZlibModule() : PyModule {
+  val m : open Map<string, any?> = {:}
+  m["error"] = __zlErrorType
+  m["MAX_WBITS"] = 15
+  m["DEFLATED"] = 8
+  m["DEF_MEM_LEVEL"] = 8
+  m["DEF_BUF_SIZE"] = 16384
+  m["Z_NO_COMPRESSION"] = 0
+  m["Z_BEST_SPEED"] = 1
+  m["Z_BEST_COMPRESSION"] = 9
+  m["Z_DEFAULT_COMPRESSION"] = -1
+  m["Z_DEFAULT_STRATEGY"] = 0
+  m["Z_FILTERED"] = 1
+  m["Z_HUFFMAN_ONLY"] = 2
+  m["Z_RLE"] = 3
+  m["Z_FIXED"] = 4
+  m["Z_NO_FLUSH"] = 0
+  m["Z_SYNC_FLUSH"] = 2
+  m["Z_FULL_FLUSH"] = 3
+  m["Z_FINISH"] = 4
+  m["ZLIB_VERSION"] = "1.3.1"
+  m["ZLIB_RUNTIME_VERSION"] = "1.3.1"
+  // crc32(data, value=0) and adler32(data, value=1): carried on from `value`, as unsigned 32 bits.
+  m["crc32"] = __pyB("crc32") { a ->
+    val start = a.pos.size > 1 ? pyIndex(a.pos[1]) : 0
+    __pyNeedBytes(a.pos[0]).crc32(start & 0xFFFFFFFF) & 0xFFFFFFFF
+  }
+  m["adler32"] = __pyB("adler32") { a ->
+    val start = a.pos.size > 1 ? pyIndex(a.pos[1]) : 1
+    __pyNeedBytes(a.pos[0]).adler32(start & 0xFFFFFFFF) & 0xFFFFFFFF
+  }
+  // compress(data, /, level=-1, wbits=15)
+  m["compress"] = __pyB("compress") { a ->
+    val level = a.pos.size > 1 ? a.pos[1] : a.get("level", -1)
+    val wbits = a.pos.size > 2 ? a.pos[2] : a.get("wbits", 15)
+    __zlCompress(__pyNeedBytes(a.pos[0]), __zlLevel(level), pyIndex(wbits))
+  }
+  // decompress(data, /, wbits=15, bufsize=16384)
+  m["decompress"] = __pyB("decompress") { a ->
+    val wbits = a.pos.size > 1 ? a.pos[1] : a.get("wbits", 15)
+    __zlDecompress(__pyNeedBytes(a.pos[0]), pyIndex(wbits))
+  }
+  // compressobj(level=-1, method=DEFLATED, wbits=15, ...)
+  m["compressobj"] = __pyB("compressobj") { a ->
+    val made = pyCall0(__zlCompressType)
+    pySetAttr(made, "_level", __zlLevel(a.pos.isNotEmpty() ? a.pos[0] : a.get("level", -1)))
+    pySetAttr(made, "_wbits", pyIndex(a.pos.size > 2 ? a.pos[2] : a.get("wbits", 15)))
+    pySetAttr(made, "_parts", pyNewList([]))
+    pySetAttr(made, "_done", false)
+    made
+  }
+  m["decompressobj"] = __pyB("decompressobj") { a ->
+    val made = pyCall0(__zlDecompressType)
+    pySetAttr(made, "_wbits", pyIndex(a.pos.isNotEmpty() ? a.pos[0] : a.get("wbits", 15)))
+    pySetAttr(made, "_kept", Bytes(0))
+    pySetAttr(made, "eof", false)
+    pySetAttr(made, "unused_data", Bytes(0))
+    pySetAttr(made, "unconsumed_tail", Bytes(0))
+    made
+  }
+  return pyNativeModule("zlib", m)
+}

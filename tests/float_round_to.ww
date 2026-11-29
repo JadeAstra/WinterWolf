@@ -1,0 +1,51 @@
+// float.roundTo(digits) (std): rounded to so many places, half to even, as the float's exact
+// binary value is (Python's round(x, digits)). Its quick way (a multiplication, a check, a
+// division) checked against the exact way (BigInt) on floats of every size, with every count of
+// places from -25 to 25, ties and their neighbours among them.
+
+// The exact way: |x| = m * 2^e, round(m * 2^e * 10^d) half to even, read back as text.
+fun exact(x : float, d : int) : float {
+  if (x.isNaN() or x.isInfinite() or x == 0.0) { return x }
+  val a = Math.abs(x)
+  val bits = a.toBits()
+  val exp = ((bits >>> 52) & 0x7FF).toInt()
+  var m = bits & 0xFFFFFFFFFFFFF
+  var e = -1074
+  if (exp != 0) {
+    m = m | (1 << 52)
+    e = exp - 1075
+  }
+  var num = BigInt.of(m)
+  var den = BigInt.of(1)
+  if (e >= 0) { num = num << e } else { den = den << (-e) }
+  if (d >= 0) { num = num * BigInt.of(10).pow(d) } else { den = den * BigInt.of(10).pow(-d) }
+  val qr = num.divRem(den)
+  var q = qr.first
+  val c = (qr.second * BigInt.of(2)).compareTo(den)
+  if (c > 0 or (c == 0 and q.testBit(0))) { q = q + BigInt.of(1) }
+  val r = "${q}e${-d}".toFloat()
+  return x < 0.0 ? -r : r
+}
+
+print(2.675.roundTo(2), 0.125.roundTo(2), 0.375.roundTo(2), 1234.5.roundTo(-2), 2.5.roundTo(0), 3.5.roundTo(0), (-0.004).roundTo(2))
+// expect: 2.67 0.12 0.38 1200.0 2.0 4.0 -0.0
+print(1e300.roundTo(-301), 5e-324.roundTo(330), 0.1.roundTo(400), (1.0 / 0.0).roundTo(3))   // expect: 0.0 5e-324 0.1 inf
+try { 1.7976931348623157e308.roundTo(-308) } catch (e : ArithmeticException) { print(e.message) }   // expect: rounded value too large to represent
+
+// At random, with a fixed seed: floats of every size, and each place count.
+Math.seed(20261129)
+var checked = 0
+val wrong : open List<string> = []
+for (i in 0..<60000) {
+  // A float from 1e-30 to 1e30, or a tie: k / 2^j, or a decimal written with few digits.
+  val kind = i % 3
+  val x : float = kind == 0 ? Math.pow(10.0, Math.random() * 60 - 30) * (Math.random() < 0.5 ? 1.0 : -1.0)
+        : kind == 1 ? Math.randomInt(1, 99999).toFloat() / Math.pow(2.0, Math.randomInt(1, 19).toFloat())
+        : "${Math.randomInt(0, 99999)}e-${Math.randomInt(0, 11)}".toFloat()
+  val d = Math.randomInt(-25, 25)
+  val fast = x.roundTo(d)
+  val sure = exact(x, d)
+  if (fast.toBits() != sure.toBits()) { wrong.add("$x to $d: $fast, not $sure") }
+  checked += 1
+}
+print(checked, wrong.take(5))   // expect: 60000 []

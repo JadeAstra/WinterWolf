@@ -67,3 +67,75 @@ modules Snippy has, take no input and read no files, by topic, at random with a 
 | demo_beer.py | cpython Tools/demo/beer.py |
 | demo_queens.py | cpython Tools/demo/queens.py |
 | demo_vector.py | cpython Tools/demo/vector.py |
+
+## The second batch (2026-11-29)
+
+60 more from TheAlgorithms/Python at the same commit (30507bbe41397065728167fb09aa820f9fce8dc7), picked
+the same way among the 577 that now qualify (Snippy had gained timeit, heapq, pprint, hashlib,
+unittest, argparse, difflib, decimal, traceback and contextlib): only modules Snippy has, no input(),
+no files, 40 to 200 lines, a `__main__` part; by topic (the top folder) in turn, at random with the
+seed 20261129; each run twice by CPython 3.14 and kept where it ended with 0 and printed the same
+both times. Unchanged, under the MIT licence (LICENSE-TheAlgorithms.md).
+
+| Program | From |
+|---|---|
+| boolean_algebra_nor_gate.py | TheAlgorithms/Python boolean_algebra/nor_gate.py |
+| data_compression_run_length_encoding.py | TheAlgorithms/Python data_compression/run_length_encoding.py |
+| data_structures_binary_tree_merge_two_binary_trees.py | TheAlgorithms/Python data_structures/binary_tree/merge_two_binary_trees.py |
+| dynamic_programming_smith_waterman.py | TheAlgorithms/Python dynamic_programming/smith_waterman.py |
+| fractals_sierpinski_carpet.py | TheAlgorithms/Python fractals/sierpinski_carpet.py |
+| graphics_vector3_for_2d_rendering.py | TheAlgorithms/Python graphics/vector3_for_2d_rendering.py |
+| hashes_crc32.py | TheAlgorithms/Python hashes/crc32.py |
+| machine_learning_apriori_algorithm.py | TheAlgorithms/Python machine_learning/apriori_algorithm.py |
+| project_euler_problem_074.py | TheAlgorithms/Python project_euler/problem_074/sol1.py |
+| quantum_shor_algorithm.py | TheAlgorithms/Python quantum/shor_algorithm.py |
+| scheduling_non_preemptive_shortest_job_first.py | TheAlgorithms/Python scheduling/non_preemptive_shortest_job_first.py |
+| blockchain_simple_proof_of_work.py | TheAlgorithms/Python blockchain/simple_proof_of_work.py |
+| cellular_automata_elementary_cellular_automaton.py | TheAlgorithms/Python cellular_automata/elementary_cellular_automaton.py |
+| data_compression_coordinate_compression.py | TheAlgorithms/Python data_compression/coordinate_compression.py |
+| data_structures_stacks_postfix_to_infix_conversion.py | TheAlgorithms/Python data_structures/stacks/postfix_to_infix_conversion.py |
+| financial_exponential_moving_average.py | TheAlgorithms/Python financial/exponential_moving_average.py |
+| greedy_methods_fractional_cover_problem.py | TheAlgorithms/Python greedy_methods/fractional_cover_problem.py |
+| machine_learning_dbscan.py | TheAlgorithms/Python machine_learning/dbscan.py |
+| maths_pi_generator.py | TheAlgorithms/Python maths/pi_generator.py |
+| matrix_largest_square_area_in_matrix.py | TheAlgorithms/Python matrix/largest_square_area_in_matrix.py |
+| project_euler_problem_180.py | TheAlgorithms/Python project_euler/problem_180/sol1.py |
+| scheduling_first_come_first_served.py | TheAlgorithms/Python scheduling/first_come_first_served.py |
+| ciphers_fractionated_morse_cipher.py | TheAlgorithms/Python ciphers/fractionated_morse_cipher.py |
+| financial_sharpe_ratio.py | TheAlgorithms/Python financial/sharpe_ratio.py |
+| graphs_check_bipatrite.py | TheAlgorithms/Python graphs/check_bipatrite.py |
+| machine_learning_self_organizing_map.py | TheAlgorithms/Python machine_learning/self_organizing_map.py |
+| networking_flow_ford_fulkerson.py | TheAlgorithms/Python networking_flow/ford_fulkerson.py |
+| physics_kinetic_energy.py | TheAlgorithms/Python physics/kinetic_energy.py |
+| project_euler_problem_085.py | TheAlgorithms/Python project_euler/problem_085/sol1.py |
+| scheduling_round_robin.py | TheAlgorithms/Python scheduling/round_robin.py |
+| boolean_algebra_karnaugh_map_simplification.py | TheAlgorithms/Python boolean_algebra/karnaugh_map_simplification.py |
+| data_structures_binary_tree_diameter_of_binary_tree.py | TheAlgorithms/Python data_structures/binary_tree/diameter_of_binary_tree.py |
+| graphs_g_topological_sort.py | TheAlgorithms/Python graphs/g_topological_sort.py |
+| machine_learning_rmsprop.py | TheAlgorithms/Python machine_learning/rmsprop.py |
+| maths_shoelace_area.py | TheAlgorithms/Python maths/shoelace_area.py |
+| networking_flow_minimum_cut.py | TheAlgorithms/Python networking_flow/minimum_cut.py |
+| other_gauss_easter.py | TheAlgorithms/Python other/gauss_easter.py |
+| project_euler_problem_686.py | TheAlgorithms/Python project_euler/problem_686/sol1.py |
+| scheduling_job_sequence_with_deadline.py | TheAlgorithms/Python scheduling/job_sequence_with_deadline.py |
+| backtracking_sudoku.py | TheAlgorithms/Python backtracking/sudoku.py |
+| divide_and_conquer_inversions.py | TheAlgorithms/Python divide_and_conquer/inversions.py |
+| maths_chudnovsky_algorithm.py | TheAlgorithms/Python maths/chudnovsky_algorithm.py |
+| matrix_rotate_matrix.py | TheAlgorithms/Python matrix/rotate_matrix.py |
+| other_activity_selection.py | TheAlgorithms/Python other/activity_selection.py |
+| project_euler_problem_065.py | TheAlgorithms/Python project_euler/problem_065/sol1.py |
+| strings_autocomplete_using_trie.py | TheAlgorithms/Python strings/autocomplete_using_trie.py |
+| backtracking_crossword_puzzle_solver.py | TheAlgorithms/Python backtracking/crossword_puzzle_solver.py |
+| data_structures_linked_list_merge_two_lists.py | TheAlgorithms/Python data_structures/linked_list/merge_two_lists.py |
+| greedy_methods_best_time_to_buy_and_sell_stock.py | TheAlgorithms/Python greedy_methods/best_time_to_buy_and_sell_stock.py |
+| project_euler_problem_053.py | TheAlgorithms/Python project_euler/problem_053/sol1.py |
+| sorts_flash_sort.py | TheAlgorithms/Python sorts/flash_sort.py |
+| strings_naive_string_search.py | TheAlgorithms/Python strings/naive_string_search.py |
+| backtracking_minimax.py | TheAlgorithms/Python backtracking/minimax.py |
+| ciphers_mixed_keyword_cypher.py | TheAlgorithms/Python ciphers/mixed_keyword_cypher.py |
+| divide_and_conquer_closest_pair_of_points.py | TheAlgorithms/Python divide_and_conquer/closest_pair_of_points.py |
+| dynamic_programming_trapped_water.py | TheAlgorithms/Python dynamic_programming/trapped_water.py |
+| graphs_greedy_best_first.py | TheAlgorithms/Python graphs/greedy_best_first.py |
+| maths_decimal_isolate.py | TheAlgorithms/Python maths/decimal_isolate.py |
+| matrix_nth_fibonacci_using_matrix_exponentiation.py | TheAlgorithms/Python matrix/nth_fibonacci_using_matrix_exponentiation.py |
+| project_euler_problem_117.py | TheAlgorithms/Python project_euler/problem_117/sol1.py |
