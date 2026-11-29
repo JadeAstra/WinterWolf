@@ -1117,6 +1117,12 @@ void VM::runFiber(ObjFiber* fiber, bool ok, Value value) {
             }
             run(0);
         }
+        // run() left by a setAside: the task waits, its call's result to come.
+        if (suspendPending_) {
+            suspendPending_ = false;
+            leave(FiberState::Suspended);
+            return;
+        }
         leave(FiberState::Done);
     } catch (const FiberSuspend&) {
         leave(FiberState::Suspended);
@@ -1373,7 +1379,7 @@ void registerThreads(VM& vm) {
             throw vm.runtimeError(Thrown::IllegalStateException, "the sequence cannot give a value here: its block is inside a built-in function that is calling "
                                   "back into the program (a sort, or a property being read); yield outside it");
         fiber->waitingAt = 0;
-        vm.suspendFiber();
+        return vm.setAside();
     });
     // Takes a generator up again, up to its next yield or its end.
     define(vm, task, "next", 1, 1, [](VM& vm, int, Value* args) -> Value {
@@ -1421,7 +1427,7 @@ void registerThreads(VM& vm) {
             throw vm.runtimeError(Thrown::IllegalStateException, "the task cannot be set aside here: it is inside a built-in function that is calling back into the "
                                   "program (a sort, or a property being read); wait outside it");
         fiber->waitingAt = fiber->waitToken;
-        vm.suspendFiber();
+        return vm.setAside();
     });
     // Gives the answer to a wait: `ok` and a value, or not ok and what to throw there.
     define(vm, task, "resume", 4, 4, [](VM& vm, int, Value* args) -> Value {

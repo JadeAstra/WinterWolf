@@ -1378,6 +1378,17 @@ public:
     bool canSetAside() const { return nativeDepth_ == 0 && nativeBase_ != nullptr; }
     // Sets the running task aside: does not return. The task goes on when runFiber is called.
     [[noreturn]] void suspendFiber();
+    // The same from a built-in function the program called itself (a generator's yield, a task's
+    // wait), without a C++ exception, which cost about 2 us a time: it gives what the built-in
+    // returns, Undefined, as tailCallOn does, and the interpreter, loading the frame after the
+    // call, finds suspendPending_ and leaves run(), which runFiber takes as the task set aside.
+    Value setAside() {
+        context_->fiber->pendingSlot = nativeBase_;
+        suspendPending_ = true;
+        return Value::undefined();
+    }
+    // A task has been set aside (setAside) and run() is on its way out.
+    bool suspendPending_ = false;
 
     // Runs `work`, which blocks and must not touch the VM, and gives what `finish` makes of
     // it. In a task on the loop thread the task is set aside while a worker thread does the

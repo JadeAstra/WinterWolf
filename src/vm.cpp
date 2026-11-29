@@ -6340,6 +6340,16 @@ void VM::run(int baseFrame) {
         caches = frame->closure->proto->caches.get();        \
     } while (0)
 
+// After a call that may have reached a built-in function (callValue, invoke, callNamed,
+// callSpread): the frame to go on in, or, where the built-in set the task aside (setAside: a
+// generator's yield, a task's wait), out of run(). Not on a return or a quick call, which never
+// reach one, so that they pay nothing for it.
+#define LOAD_CALLED()                                        \
+    do {                                                     \
+        if (suspendPending_) [[unlikely]] EXIT_RUN();        \
+        LOAD_FRAME();                                        \
+    } while (0)
+
 // Must precede anything that can push a frame or re-enter the VM, so the frame can be
 // resumed and shows the right line in a stack trace.
 #define SAVE_IP() (frame->ip = ip)

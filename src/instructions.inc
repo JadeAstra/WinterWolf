@@ -181,10 +181,10 @@ CASE(InvokeImplicit) {
         if (callee.isLazy()) callee = globalOrLazy(index);
         if (callee.kind == ValueKind::Undefined) throw undefinedName(frame, base, name, index);
         sp_[-argc - 1] = callee;
-        if (callValue(callee, argc)) LOAD_FRAME();
+        if (callValue(callee, argc)) LOAD_CALLED();
     } else {
         sp_[-argc - 1] = receiver;
-        if (invoke(name, argc)) LOAD_FRAME();
+        if (invoke(name, argc)) LOAD_CALLED();
     }
     DONE();
 }
@@ -1562,7 +1562,7 @@ COLD(Call) {
     int argc = READ_U8();
     GC_SAFE_POINT();
     SAVE_IP();
-    if (callValue(sp_[-argc - 1], argc)) LOAD_FRAME();
+    if (callValue(sp_[-argc - 1], argc)) LOAD_CALLED();
     DONE();
 }
 }
@@ -1572,7 +1572,7 @@ CASE(CallNamed) {
     int named = READ_U8();
     GC_SAFE_POINT();
     SAVE_IP();
-    if (callNamed(positional, named)) LOAD_FRAME();
+    if (callNamed(positional, named)) LOAD_CALLED();
     DONE();
 }
 }
@@ -1596,7 +1596,7 @@ CASE(CallSpread) {
     int named = READ_U8();
     GC_SAFE_POINT();
     SAVE_IP();
-    if (callSpread(named)) LOAD_FRAME();
+    if (callSpread(named)) LOAD_CALLED();
     DONE();
 }
 }
@@ -1661,7 +1661,7 @@ COLD(InvokeOwn) {
         *sp_++ = result;
         DONE();
     }
-    if (invoke(name, argc)) LOAD_FRAME();
+    if (invoke(name, argc)) LOAD_CALLED();
     DONE();
 }
 }
@@ -1672,7 +1672,7 @@ CASES(InvokeOwnTrailing, InvokeTrailing) {
     GC_SAFE_POINT();
     SAVE_IP();
     CHECK_ACCESS(sp_[-argc - 1], 1, false, opAt(ip - 3 - kOpBytes) != Op::InvokeOwnTrailing);
-    if (invoke(name, argc, true)) LOAD_FRAME();
+    if (invoke(name, argc, true)) LOAD_CALLED();
     DONE();
 }
 }
@@ -1850,7 +1850,7 @@ CASE(CallOn) {
         // Only a function written in WinterWolf runs on an object: any other is given the arguments alone.
         for (int i = 0; i < argc; i++) at[1 + i] = at[2 + i];
         sp_--;
-        if (callValue(callee, argc)) LOAD_FRAME();
+        if (callValue(callee, argc)) LOAD_CALLED();
         DONE();
     }
     for (int i = 0; i <= argc; i++) at[i] = at[1 + i];
