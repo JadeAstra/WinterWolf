@@ -1,0 +1,75 @@
+// bisect, as CPython 3.14's C module _bisect: bisect_left, bisect_right (bisect), insort_left and
+// insort_right (insort), with lo, hi and key. A list is searched by WinterWolf's insertionIndex
+// (std list.ww), given Python's <; any other sequence (a tuple, a str, an object with __len__ and
+// __getitem__) by the same binary search through its items. As CPython's, an item is compared
+// only by < (a[mid] < x before, x < a[mid] after), insort keys x itself and puts it in with
+// list.insert, or the object's own insert where it is not exactly a list.
+
+// The arguments as _bisect takes them: a, x, lo=0, hi=None, *, key=None; lo an index of at least
+// 0, hi None (or -1) for len(a).
+class PyBisectArgs(val a : any?, val x : any?, val lo : int, val hi : int, val key : any?)
+
+internal fun __pyBisectArgs(args : PyArgs, name : string) : PyBisectArgs {
+  val names = ["a", "x", "lo", "hi"]
+  if (args.pos.size + args.kw.size > 5) { throw pyTypeError("$name() takes at most 5 arguments (${args.pos.size + args.kw.size} given)") }
+  if (args.pos.size > 4) { throw pyTypeError("$name() takes at most 4 positional arguments (${args.pos.size} given)") }
+  for k in args.kw.keys {
+    if (!(k in names) and k != "key") { throw pyTypeError("$name() got an unexpected keyword argument '$k'") }
+    val at = names.indexOf(k)
+    if (at >= 0 and at < args.pos.size) { throw pyTypeError("argument for $name() given by name ('$k') and position (${at + 1})") }
+  }
+  fun arg(i : int) : any? => i < args.pos.size ? args.pos[i] : args.get(names[i], pyUnbound)
+  val a = arg(0)
+  if (a === pyUnbound) { throw pyTypeError("$name() missing required argument 'a' (pos 1)") }
+  val x = arg(1)
+  if (x === pyUnbound) { throw pyTypeError("$name() missing required argument 'x' (pos 2)") }
+  val loArg = arg(2)
+  val lo = loArg === pyUnbound ? 0 : pyIndex(loArg)
+  val hiArg = arg(3)
+  val hi = hiArg === pyUnbound or hiArg == null ? -1 : pyIndex(hiArg)
+  return PyBisectArgs(a, x, lo, hi, args.get("key", null))
+}
+
+// Where `x` (a key already where there is a key) goes in b.a between b.lo and b.hi: before its
+// equals (`after` false) or after them.
+internal fun __pyBisect(b : PyBisectArgs, x : any?, after : bool) : int {
+  if (b.lo < 0) { throw pyValueError("lo must be non-negative") }
+  val a = b.a
+  val hi = b.hi == -1 ? pyLength(a) : b.hi
+  if (a is open List<any?> and hi <= (a as List<any?>).size) {
+    val l = a as List<any?>
+    return b.key == null ? l.insertionIndex(x, __pyHeapLess, after, b.lo, hi)
+                         : l.insertionIndexBy(x, { item -> pyCall1(b.key, item) }, __pyHeapLess, after, b.lo, hi)
+  }
+  var lo = b.lo
+  var top = hi
+  while (lo < top) {
+    val mid = (lo + top) / 2
+    var item = pyGetItem(a, mid)
+    if (b.key != null) { item = pyCall1(b.key, item) }
+    val goesRight = after ? !pyLtB(x, item) : pyLtB(item, x)
+    if (goesRight) { lo = mid + 1 } else { top = mid }
+  }
+  return lo
+}
+
+internal fun __pyInsort(b : PyBisectArgs, after : bool) : any? {
+  val at = __pyBisect(b, b.key == null ? b.x : pyCall1(b.key, b.x), after)
+  if (b.a is open List<any?>) {
+    (b.a as open List<any?>).add(at, b.x)
+  } else {
+    pyCallM2(b.a, "insert", at, b.x)
+  }
+  return null
+}
+
+fun pyBisectModule() : PyModule {
+  val m : open Map<string, any?> = {:}
+  m["bisect_left"] = __pyB("bisect_left") { a -> val b = __pyBisectArgs(a, "bisect_left"); __pyBisect(b, b.x, false) }
+  m["bisect_right"] = __pyB("bisect_right") { a -> val b = __pyBisectArgs(a, "bisect_right"); __pyBisect(b, b.x, true) }
+  m["insort_left"] = __pyB("insort_left") { a -> __pyInsort(__pyBisectArgs(a, "insort_left"), false) }
+  m["insort_right"] = __pyB("insort_right") { a -> __pyInsort(__pyBisectArgs(a, "insort_right"), true) }
+  m["bisect"] = m["bisect_right"]
+  m["insort"] = m["insort_right"]
+  return pyNativeModule("bisect", m)
+}

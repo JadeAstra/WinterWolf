@@ -1,0 +1,177 @@
+// heapq, as CPython 3.14's: the heap functions its C module _heapq has (the max ones new in
+// 3.14) are WinterWolf's list heap (heapPush and the rest, std list.ww), given Python's < (the
+// max ones the other way round), which compares as CPython's does, one comparison at a time in
+// the same order; nsmallest, nlargest and merge as heapq.py has them, step for step, ties and all.
+
+// Python's <, as the order a heap of Python values keeps: the least first.
+internal val __pyHeapLess : (any?, any?) -> int = { a, b -> pyLtB(a, b) ? -1 : 1 }
+// The other way round, for the max heaps: the greatest first (a before b where b < a).
+internal val __pyHeapMore : (any?, any?) -> int = { a, b -> pyLtB(b, a) ? -1 : 1 }
+
+// The list a heap function is given: a list, or an object of a subclass of list (its list).
+internal fun __pyHeapList(x : any?, fn : string, one : bool) : open List<any?> {
+  if (x is open List<any?>) { return x as open List<any?> }
+  if (x is PyObject and (x as PyObject).value is open List<any?>) { return (x as PyObject).value as open List<any?> }
+  throw pyTypeError(one ? "$fn() argument must be list, not ${pyTypeName(x)}" : "$fn() argument 1 must be list, not ${pyTypeName(x)}")
+}
+
+// One of _heapq's functions of the heap alone (heappop, heapify and their max ones).
+internal fun __pyHeapOne(name : string, code : (open List<any?>) -> any?) : PyBuiltin => __pyB(name) { a ->
+  if (a.kw.isNotEmpty()) { throw pyTypeError("_heapq.$name() takes no keyword arguments") }
+  if (a.pos.size != 1) { throw pyTypeError("_heapq.$name() takes exactly one argument (${a.pos.size} given)") }
+  code(__pyHeapList(a.pos[0], name, true))
+}
+
+// One of _heapq's functions of the heap and an item (heappush, heapreplace, heappushpop and theirs).
+internal fun __pyHeapTwo(name : string, code : (open List<any?>, any?) -> any?) : PyBuiltin => __pyB(name) { a ->
+  if (a.kw.isNotEmpty()) { throw pyTypeError("_heapq.$name() takes no keyword arguments") }
+  if (a.pos.size != 2) { throw pyTypeError("$name expected 2 arguments, got ${a.pos.size}") }
+  code(__pyHeapList(a.pos[0], name, false), a.pos[1])
+}
+
+// The least item off a heap, as heappop: IndexError on an empty one, in CPython's words.
+internal fun __pyHeapPop(h : open List<any?>, order : (any?, any?) -> int) : any? {
+  if (h.isEmpty()) { throw pyIndexError("index out of range") }
+  return h.heapPop(order)
+}
+internal fun __pyHeapReplace(h : open List<any?>, item : any?, order : (any?, any?) -> int) : any? {
+  if (h.isEmpty()) { throw pyIndexError("index out of range") }
+  return h.heapReplace(item, order)
+}
+
+// nsmallest and nlargest, as heapq.py: n of 1 is min or max; n at least the length, sorted;
+// otherwise a heap of n (the other way round), each item with its order so that equal ones keep
+// theirs, and with its key where there is one.
+internal fun __pyNBest(a : PyArgs, largest : bool) : any? {
+  val name = largest ? "nlargest" : "nsmallest"
+  a.only(["n", "iterable", "key"])
+  val n = a.pos.isNotEmpty() ? a.pos[0] : a.get("n", pyUnbound)
+  val iterable = a.pos.size > 1 ? a.pos[1] : a.get("iterable", pyUnbound)
+  if (a.pos.size > 3) { throw pyTypeError("$name() takes from 2 to 3 positional arguments but ${a.pos.size} were given") }
+  if (n === pyUnbound and iterable === pyUnbound) { throw pyTypeError("$name() missing 2 required positional arguments: 'n' and 'iterable'") }
+  if (n === pyUnbound) { throw pyTypeError("$name() missing 1 required positional argument: 'n'") }
+  if (iterable === pyUnbound) { throw pyTypeError("$name() missing 1 required positional argument: 'iterable'") }
+  val key = a.pos.size > 2 ? a.pos[2] : a.get("key", null)
+  if (pyEqB(n, 1)) {
+    val sentinel = PyObject(pyObjectType)
+    val result = pyCallKw(pyBuiltin(largest ? "max" : "min"), [pyIter(iterable), sentinel, key], ["default", "key"])
+    return result === sentinel ? pyNewList([]) : pyNewList([result])
+  }
+  var size = -1
+  try {
+    size = pyLength(iterable)
+  } catch (e : PyError) {
+    if (!e.exc.cls.isSubtype(pyTypeErrorType) and !e.exc.cls.isSubtype(pyAttributeErrorType)) { throw e }
+  }
+  if (size >= 0 and pyGeB(n, size)) {
+    val all = pyCallKw(pyBuiltin("sorted"), [iterable, key, largest], ["key", "reverse"])
+    return pyGetItem(all, PySlice(null, n, null))
+  }
+  val count = pyIndex(n)
+  val it = pyIter(iterable)
+  // The first n, numbered 0, 1, 2... (nsmallest) or 0, -1, -2... (nlargest), as heapq.py's zip.
+  val result : open List<any?> = []
+  var i = 0
+  while (i < count) {
+    val elem = pyNext(it)
+    if (elem === pyEnd) { break }
+    val order = largest ? -i : i
+    result.add(key == null ? PyTuple([elem, order]) : PyTuple([pyCall1(key, elem), order, elem]))
+    i += 1
+  }
+  if (result.isEmpty()) { return result }
+  // nsmallest keeps a max heap of them (its greatest at the top, the first to go), nlargest a min heap.
+  val keep = largest ? __pyHeapLess : __pyHeapMore
+  result.heapify(keep)
+  var top = (result[0] as PyTuple).items[0]
+  var order = largest ? -count : count
+  while (true) {
+    val elem = pyNext(it)
+    if (elem === pyEnd) { break }
+    val k = key == null ? elem : pyCall1(key, elem)
+    if (largest ? pyLtB(top, k) : pyLtB(k, top)) {
+      result.heapReplace(key == null ? PyTuple([elem, order]) : PyTuple([k, order, elem]), keep)
+      top = (result[0] as PyTuple).items[0]
+      order += largest ? -1 : 1
+    }
+  }
+  pySortList(result, null, largest)
+  return pyNewList(result.map { (it as PyTuple).items[key == null ? 0 : 2] })
+}
+
+// merge(*iterables, key=None, reverse=False), as heapq.py's generator: a heap of each iterator's
+// next item, the least (or greatest) given each time and its iterator's next put in its place; the
+// last iterator left given from to its end.
+class PyHeapMerge(iterables : List<any?>, val key : any?, val reverse : bool) : PyIterator() {
+  // Each entry, a Python list as heapq.py's: [item, order, iterator] or [key, order, item, iterator].
+  val heap : open List<any?> = []
+  var advance = false
+  var tail : any? = null
+  val keep : (any?, any?) -> int = reverse ? __pyHeapMore : __pyHeapLess
+  init {
+    val direction = reverse ? -1 : 1
+    var order = 0
+    for iterable in iterables {
+      val it = pyIter(iterable)
+      val first = pyNext(it)
+      if (first !== pyEnd) {
+        heap.add(pyNewList(key == null ? [first, order * direction, it] : [pyCall1(key, first), order * direction, first, it]))
+      }
+      order += 1
+    }
+    heap.heapify(keep)
+  }
+  override fun pyType() : PyType => pyGeneratorType
+  override fun next() : any? {
+    if (tail != null) { return pyNext(tail) }
+    if (advance) {
+      advance = false
+      val s = heap[0] as open List<any?>
+      val v = pyNext(s[s.size - 1])
+      if (v === pyEnd) {
+        heap.heapPop(keep)
+      } else {
+        if (key == null) {
+          s[0] = v
+        } else {
+          s[0] = pyCall1(key, v)
+          s[2] = v
+        }
+        heap.heapReplace(s, keep)
+      }
+    }
+    if (heap.isEmpty()) { return pyEnd }
+    val s = heap[0] as List<any?>
+    val value = s[key == null ? 0 : 2]
+    if (heap.size > 1) {
+      advance = true
+    } else {
+      heap.clear()
+      tail = s[s.size - 1]
+    }
+    return value
+  }
+}
+
+fun pyHeapqModule() : PyModule {
+  val m : open Map<string, any?> = {:}
+  m["heappush"] = __pyHeapTwo("heappush") { h, item -> h.heapPush(item, __pyHeapLess); null }
+  m["heappop"] = __pyHeapOne("heappop") { h -> __pyHeapPop(h, __pyHeapLess) }
+  m["heapify"] = __pyHeapOne("heapify") { h -> h.heapify(__pyHeapLess); null }
+  m["heapreplace"] = __pyHeapTwo("heapreplace") { h, item -> __pyHeapReplace(h, item, __pyHeapLess) }
+  m["heappushpop"] = __pyHeapTwo("heappushpop") { h, item -> h.heapPushPop(item, __pyHeapLess) }
+  m["heappush_max"] = __pyHeapTwo("heappush_max") { h, item -> h.heapPush(item, __pyHeapMore); null }
+  m["heappop_max"] = __pyHeapOne("heappop_max") { h -> __pyHeapPop(h, __pyHeapMore) }
+  m["heapify_max"] = __pyHeapOne("heapify_max") { h -> h.heapify(__pyHeapMore); null }
+  m["heapreplace_max"] = __pyHeapTwo("heapreplace_max") { h, item -> __pyHeapReplace(h, item, __pyHeapMore) }
+  m["heappushpop_max"] = __pyHeapTwo("heappushpop_max") { h, item -> h.heapPushPop(item, __pyHeapMore) }
+  m["nsmallest"] = __pyB("nsmallest") { a -> __pyNBest(a, false) }
+  m["nlargest"] = __pyB("nlargest") { a -> __pyNBest(a, true) }
+  m["merge"] = __pyB("merge") { a ->
+    a.only(["key", "reverse"])
+    PyHeapMerge(a.pos, a.get("key", null), pyTruth(a.get("reverse", false)))
+  }
+  m["__all__"] = pyNewList(["heappush", "heappop", "heapify", "heapreplace", "heappushpop", "heappush_max", "heappop_max",
+                            "heapify_max", "heapreplace_max", "heappushpop_max", "nlargest", "nsmallest", "merge"])
+  return pyNativeModule("heapq", m)
+}
