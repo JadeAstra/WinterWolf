@@ -1,0 +1,2525 @@
+// unittest, as CPython 3.14's unittest package: TestCase (every assert, its messages and diffs
+// by difflib and pprint, longMessage, maxDiff, type equality functions; setUp, tearDown, the
+// class's and module's fixtures, cleanups, subTest, skips and expected failures; assertRaises,
+// assertWarns and assertLogs as calls and as with), FunctionTestCase, SkipTest, the skip
+// decorators, TestSuite and BaseTestSuite (class and module fixtures and their failures),
+// TestLoader (names, prefixes, patterns, sorting, modules, names and dotted names; the
+// defaultTestLoader), TestResult (failfast, buffer, durations), TextTestResult and
+// TextTestRunner (each verbosity, colours from _colorize's theme), TestProgram and main (its
+// arguments by argparse, its exit codes), the signals functions, addModuleCleanup,
+// enterModuleContext, doModuleCleanups. Every class a Python class and every method called
+// through the object, so that a program's own result, runner, loader or case is used.
+// A traceback shows the frames from the test's code on, as CPython's does once it has taken out
+// unittest's own (Snippy draws no carets under its lines). Not here: discover (and so
+// `python -m unittest discover`), IsolatedAsyncioTestCase, unittest.mock, Ctrl-C handling
+// (installHandler does nothing), tracebacks' locals (--locals).
+
+internal fun __utMod(name : string) : any? => pyImport(name, 0, pyNoModule)
+internal fun __utSys() : any? => __utMod("sys")
+internal fun __utOr(o : any?, name : string, otherwise : any?) : any? => pyGetAttrOr(o, name, otherwise)
+internal fun __utSet(o : any?, name : string, v : any?) { pySetAttr(o, name, v) }
+internal fun __utCall(o : any?, name : string, args : List<any?>, kwnames : List<string>? = null) : any? => pyCallV(pyGetAttr(o, name), args, kwnames)
+internal fun __utWarn(message : string, category : PyType, stacklevel : int) {
+  pyCallV(pyGetAttr(__utMod("warnings"), "warn"), [message, category, stacklevel], null)
+}
+internal fun __utPrint(x : any?) { pyCall1(pyBuiltin("print"), x) }
+internal fun __utIsSubclass(a : any?, b : any?) : bool => pyTruth(pyCall2(pyBuiltin("issubclass"), a, b))
+internal fun __utIsInstance(a : any?, b : any?) : bool => pyTruth(pyCall2(pyBuiltin("isinstance"), a, b))
+internal fun __utNow() : any? => pyCallM0(__utMod("time"), "perf_counter")
+internal fun __utKw(a : PyArgs) : PyDict => __apKw(a)
+
+// The exception `t` as Python's, its traceback from where it was raised to the test's code (the
+// frames that called the runner left out, as CPython leaves out unittest's own).
+internal fun __utCaught(t : Throwable) : PyExc {
+  val e = pyCaught(t)
+  e.caughtDepth = __pyDepthHere() + 1
+  return e
+}
+// `t` again as an error no lambda need declare: itself where it is Python's, else `e` raised.
+internal fun __utAgain(t : Throwable, e : PyExc) : PyError {
+  if (t is PyError) { return t as PyError }
+  val err = PyError(e)
+  e.thrown = err
+  return err
+}
+internal fun __utExcInfo(e : PyExc) : PyTuple => PyTuple([e.cls, e, pyGetAttrOr(e, "__traceback__", null)])
+
+// `cm` entered, `body` run, `cm` left with what `body` raised; raised again unless __exit__ took it.
+internal fun __utWith(cm : any?, body : () -> unit) : any? {
+  val entered = pyCallM0(cm, "__enter__")
+  try {
+    body()
+  } catch (t : Throwable) {
+    val e = pyCaught(t)
+    if (!pyTruth(pyCallV(pyGetAttr(cm, "__exit__"), [e.cls, e, pyGetAttrOr(e, "__traceback__", null)], null))) { throw __utAgain(t, e) }
+    return entered
+  }
+  pyCallV(pyGetAttr(cm, "__exit__"), [null, null, null], null)
+  return entered
+}
+
+// ---- util ----
+
+internal fun __utSafeRepr(obj : any?, short : bool = false) : string {
+  var result = ""
+  try {
+    result = pyRepr(obj)
+  } catch (e : PyError) {
+    if (!e.exc.cls.isSubtype(pyExceptionType)) { throw e }
+    result = pyStr(pyCallV(pyGetAttr(pyObjectType, "__repr__"), [obj], null))
+  }
+  if (!short or result.size < 80) { return result }
+  return result[..<80] + " [truncated]..."
+}
+
+internal fun __utShorten(s : string, prefixlen : int, suffixlen : int) : string {
+  val skip = s.size - prefixlen - suffixlen
+  if (skip > 12) { return s[..<prefixlen] + "[$skip chars]" + s[(s.size - suffixlen)..] }
+  return s
+}
+
+// _common_shorten_repr: the reprs, shortened alike where the longest is over 80.
+internal fun __utShortenRepr(args : List<any?>) : PyTuple {
+  val reprs = args.map { __utSafeRepr(it) }
+  var maxlen = 0
+  for r in reprs { maxlen = Math.max(maxlen, r.size) }
+  if (maxlen <= 80) { return PyTuple(reprs.map { it as any? }) }
+  var prefixlen = reprs[0].size
+  for r in reprs {
+    var i = 0
+    while (i < prefixlen and i < r.size and r[i] == reprs[0][i]) { i += 1 }
+    prefixlen = i
+  }
+  val prefix = reprs[0][..<prefixlen]
+  val commonLen = 80 - (maxlen - prefixlen + 5 + 12)
+  if (commonLen > 5) {
+    val p = __utShorten(prefix, 5, commonLen)
+    return PyTuple(reprs.map { (p + it[prefixlen..]) as any? })
+  }
+  val p = __utShorten(prefix, 5, 5)
+  return PyTuple(reprs.map { (p + __utShorten(it[prefixlen..], 41, 5)) as any? })
+}
+
+internal fun __utStrclass(cls : any?) : string => "${pyStr(pyGetAttr(cls, "__module__"))}.${pyStr(pyGetAttr(cls, "__qualname__"))}"
+
+internal lazy val __utMismatchType : any? = pyCallV(pyGetAttr(__utMod("collections"), "namedtuple"), ["Mismatch", "actual expected value", "unittest.util"], ["module"])
+
+internal fun __utCountDiffAllPurpose(actual : any?, expected : any?) : open List<any?> {
+  val missing = __utSentinel
+  val s : open List<any?> = pyIterable(actual).toOpenList()
+  val t : open List<any?> = pyIterable(expected).toOpenList()
+  val result : open List<any?> = []
+  for (i, elem) in s.withIndex() {
+    if (elem === missing) { continue }
+    var cntS = 0
+    var cntT = 0
+    for j in i ..< s.size {
+      if (s[j] !== missing and pyTruth(pyEq(s[j], elem))) {
+        cntS += 1
+        s[j] = missing
+      }
+    }
+    for j in 0 ..< t.size {
+      if (t[j] !== missing and pyTruth(pyEq(t[j], elem))) {
+        cntT += 1
+        t[j] = missing
+      }
+    }
+    if (cntS != cntT) { result.add(pyCallV(__utMismatchType, [cntS, cntT, elem], null)) }
+  }
+  for (i, elem) in t.withIndex() {
+    if (elem === missing) { continue }
+    var cntT = 0
+    for j in i ..< t.size {
+      if (t[j] !== missing and pyTruth(pyEq(t[j], elem))) {
+        cntT += 1
+        t[j] = missing
+      }
+    }
+    result.add(pyCallV(__utMismatchType, [0, cntT, elem], null))
+  }
+  return result
+}
+
+internal fun __utCountDiffHashable(actual : any?, expected : any?) : open List<any?> {
+  val counter = pyGetAttr(__utMod("collections"), "Counter")
+  val s = pyCall1(counter, actual)
+  val t = pyCall1(counter, expected)
+  val result : open List<any?> = []
+  for item in pyIterable(pyCallM0(s, "items")) {
+    val p = pyIterable(item)
+    val cntT = pyCallM2(t, "get", p[0], 0)
+    if (pyTruth(pyNe(p[1], cntT))) { result.add(pyCallV(__utMismatchType, [p[1], cntT, p[0]], null)) }
+  }
+  for item in pyIterable(pyCallM0(t, "items")) {
+    val p = pyIterable(item)
+    if (!pyContains(s, p[0])) { result.add(pyCallV(__utMismatchType, [0, p[1], p[0]], null)) }
+  }
+  return result
+}
+
+internal val __utThreeWayCmp : PyBuiltin = __pyB("three_way_cmp") { a -> pySub(pyGt(a.pos[0], a.pos[1]), pyLt(a.pos[0], a.pos[1])) }
+
+// ---- Colours ----
+
+internal lazy val __utThemeType : PyType = pyLibClass("Unittest", "_colorize", [pyObjectType], {:})
+internal fun __utTheme() : any? {
+  val color = __apCanColorize()
+  val t = pyCall0(__utThemeType)
+  for (n, code) in [Pair("passed", "\u{1B}[32m"), Pair("warn", "\u{1B}[33m"), Pair("fail", "\u{1B}[31m"), Pair("fail_info", "\u{1B}[1;31m"),
+                    Pair("reset", "\u{1B}[0m")] {
+    __utSet(t, n, color ? code : "")
+  }
+  return t
+}
+internal fun __utT(theme : any?, name : string) : string => pyStr(pyGetAttr(theme, name))
+
+// ---- Exceptions ----
+
+internal lazy val __utSkipTestType : PyType = pyLibClass("SkipTest", "unittest.case", [pyExceptionType], {:})
+internal lazy val __utShouldStopType : PyType = pyLibClass("_ShouldStop", "unittest.case", [pyExceptionType], {:})
+internal lazy val __utUnexpectedSuccessType : PyType = pyLibClass("_UnexpectedSuccess", "unittest.case", [pyExceptionType], {:})
+internal lazy val __utSentinel : any? = pyCall0(pyObjectType)
+
+// ---- The outcome of a test's parts (_Outcome) ----
+
+internal fun __utAddSkip(result : any?, test : any?, reason : any?) {
+  val addSkip = pyGetAttrOr(result, "addSkip", null)
+  if (addSkip != null) {
+    pyCall2(addSkip, test, reason)
+  } else {
+    __utWarn("TestResult has no addSkip method, skips not reported", pyRuntimeWarningType, 2)
+    pyCallM1(result, "addSuccess", test)
+  }
+}
+
+internal fun __utAddError(result : any?, test : any?, info : PyTuple?) {
+  if (result == null or info == null) { return }
+  if (__utIsSubclass(info!!.items[0], pyGetAttr(test, "failureException"))) {
+    pyCallM2(result, "addFailure", test, info)
+  } else {
+    pyCallM2(result, "addError", test, info)
+  }
+}
+
+internal class __UtOutcome(val result : any?) {
+  var expectingFailure = false
+  val supportsSubtests : bool = pyTruth(pyHasAttr(result, "addSubTest"))
+  var success = true
+  var expectedFailure : PyTuple? = null
+
+  // What happened to a part of the test (testPartExecutor): an exception other than
+  // KeyboardInterrupt is a skip, a stop, an expected failure, or a failure or error reported.
+  fun handled(testCase : any?, subTest : bool, e : PyExc?) {
+    if (e == null) {
+      if (subTest and success) { pyCallV(pyGetAttr(result, "addSubTest"), [pyGetAttr(testCase, "test_case"), testCase, null], null) }
+      return
+    }
+    val c = e!!.cls
+    if (c.isSubtype(__utSkipTestType)) {
+      success = false
+      __utAddSkip(result, testCase, pyStr(e))
+    } else if (c.isSubtype(__utShouldStopType)) {
+    } else {
+      val info = __utExcInfo(e!!)
+      if (expectingFailure) {
+        expectedFailure = info
+      } else {
+        success = false
+        if (subTest) {
+          pyCallV(pyGetAttr(result, "addSubTest"), [pyGetAttr(testCase, "test_case"), testCase, info], null)
+        } else {
+          __utAddError(result, testCase, info)
+        }
+      }
+    }
+  }
+
+  fun part(testCase : any?, body : () -> unit) {
+    val old = success
+    success = true
+    try {
+      body()
+      handled(testCase, false, null)
+    } catch (t : Throwable) {
+      val e = __utCaught(t)
+      if (e.cls.isSubtype(pyKeyboardInterruptType)) {
+        success = success and old
+        throw __utAgain(t, e)
+      }
+      handled(testCase, false, e)
+    }
+    success = success and old
+  }
+}
+
+internal fun __utOutcomeOf(self : any?) : __UtOutcome? {
+  val o = pyGetAttrOr(self, "_outcome", null)
+  return o is __UtOutcome ? o as __UtOutcome : null
+}
+
+// ---- Skips ----
+
+internal fun __utSkipDecorator(reason : any?) : PyBuiltin => __pyB("decorator") { a ->
+  var item = a.pos[0]
+  if (!(item is PyType)) {
+    val spec = PySpec("skip_wrapper", "skip.<locals>.decorator.<locals>.skip_wrapper", "unittest.case", ["args", "kwargs"], 0, 0, 0, true, true, 0, 0)
+    val wrapper = PyFunction2({ args, kwargs -> throw pyRaise(pyCall1(__utSkipTestType, reason)) }, spec, null, null)
+    item = pyCall1(pyCallM1(__utMod("functools"), "wraps", item), wrapper)
+  }
+  __utSet(item, "__unittest_skip__", true)
+  __utSet(item, "__unittest_skip_why__", reason)
+  item
+}
+
+internal val __utIdentity : PyBuiltin = __pyB("_id") { a -> a.pos[0] }
+
+// ---- Contexts: assertRaises, assertWarns, assertLogs ----
+
+internal fun __utRaiseFailure(self : any?, standard : string) : PyError {
+  val case = pyGetAttr(self, "test_case")
+  val msg = pyCallM2(case, "_formatMessage", pyGetAttrOr(self, "msg", null), standard)
+  return pyRaise(pyCall1(pyGetAttr(case, "failureException"), msg))
+}
+
+internal fun __utIsSubtype(expected : any?, base : PyType) : bool {
+  if (expected is PyTuple) { return (expected as PyTuple).items.all { __utIsSubtype(it, base) } }
+  return expected is PyType and (expected as PyType).isSubtype(base)
+}
+
+internal fun __utExpectedName(expected : any?) : string {
+  val n = pyGetAttrOr(expected, "__name__", pyUnbound)
+  return n === pyUnbound ? pyStr(expected) : pyStr(n)
+}
+
+internal fun __utContextInit(self : any?, expected : any?, testCase : any?, regex : any?) {
+  __utSet(self, "test_case", testCase)
+  __utSet(self, "expected", expected)
+  __utSet(self, "expected_regex", regex == null ? null : pyCallM1(__utMod("re"), "compile", regex))
+  __utSet(self, "obj_name", null)
+  __utSet(self, "msg", null)
+}
+
+// _AssertRaisesBaseContext.handle: the context itself where nothing is given to call, else the
+// call made within it.
+internal fun __utHandle(self : any?, name : string, args : List<any?>, kwargs : PyDict) : any? {
+  val base = pyGetAttr(self, "_base_type") as PyType
+  if (!__utIsSubtype(pyGetAttr(self, "expected"), base)) {
+    throw pyTypeError("$name() arg 1 must be ${pyStr(pyGetAttr(self, "_base_type_str"))}")
+  }
+  if (args.isEmpty()) {
+    __utSet(self, "msg", kwargs.get("msg", null))
+    kwargs.remove("msg")
+    if (kwargs.count > 0) { throw pyTypeError("${pyRepr(kwargs.keyList()[0])} is an invalid keyword argument for this function") }
+    return self
+  }
+  val callable = args[0]
+  val n = pyGetAttrOr(callable, "__name__", pyUnbound)
+  __utSet(self, "obj_name", n === pyUnbound ? pyStr(callable) : n)
+  __utWith(self) { pyCallEx(callable, args[1..], [null, kwargs]) }
+  return null
+}
+
+internal lazy val __utBaseContextType : PyType = pyLibClass("_BaseTestCaseContext", "unittest.case", [pyObjectType], {
+  "__init__": pyLibMethod("_BaseTestCaseContext", "__init__") { self, a -> __utSet(self, "test_case", a.pos[0]); null },
+  "_raiseFailure": pyLibMethod("_BaseTestCaseContext", "_raiseFailure") { self, a -> throw __utRaiseFailure(self, pyStr(a.pos[0])) },
+})
+
+internal lazy val __utRaisesBaseType : PyType = pyLibClass("_AssertRaisesBaseContext", "unittest.case", [__utBaseContextType], {
+  "__init__": pyLibMethod("_AssertRaisesBaseContext", "__init__") { self, a ->
+    val v = __apArgs(a, "_AssertRaisesBaseContext.__init__", ["expected", "test_case", "expected_regex"], 2, [null])
+    __utContextInit(self, v[0], v[1], v[2])
+    null
+  },
+  "handle": pyLibMethod("_AssertRaisesBaseContext", "handle") { self, a ->
+    __utHandle(self, pyStr(a.pos[0]), pyIterable(a.pos[1]), (a.pos[2] as PyDict).copy())
+  },
+})
+
+internal lazy val __utRaisesType : PyType = pyLibClass("_AssertRaisesContext", "unittest.case", [__utRaisesBaseType], {
+  "_base_type": pyBaseExceptionType,
+  "_base_type_str": "an exception type or tuple of exception types",
+  "__enter__": pyLibMethod("_AssertRaisesContext", "__enter__") { self, a -> self },
+  "__exit__": pyLibMethod("_AssertRaisesContext", "__exit__") { self, a ->
+    val excType = a.pos[0]
+    val excValue = a.pos[1]
+    val expected = pyGetAttr(self, "expected")
+    if (excType == null) {
+      val name = __utExpectedName(expected)
+      val obj = pyGetAttr(self, "obj_name")
+      throw __utRaiseFailure(self, pyTruth(obj) ? "$name not raised by ${pyStr(obj)}" : "$name not raised")
+    }
+    if (!__utIsSubclass(excType, expected)) { return@pyLibMethod false }
+    __utSet(self, "exception", pyCallM1(excValue, "with_traceback", null))
+    val regex = pyGetAttr(self, "expected_regex")
+    if (regex == null) { return@pyLibMethod true }
+    if (pyCallM1(regex, "search", pyStr(excValue)) == null) {
+      throw __utRaiseFailure(self, "\"${pyStr(pyGetAttr(regex, "pattern"))}\" does not match \"${pyStr(excValue)}\"")
+    }
+    true
+  },
+  "__class_getitem__": PyClassMethod(PyBuiltin("__class_getitem__", { args, kw -> PyGenericAlias(args[0], args[1]) })),
+})
+
+internal fun __utWarnsEnter(self : any?) : any? {
+  val modules = pyGetAttr(__utSys(), "modules")
+  for v in pyIterable(pyCallM0(modules, "values")) {
+    if (pyTruth(pyGetAttrOr(v, "__warningregistry__", null))) { __utSet(v, "__warningregistry__", PyDict()) }
+  }
+  val warnings = __utMod("warnings")
+  val manager = pyCallV(pyGetAttr(warnings, "catch_warnings"), [true], ["record"])
+  __utSet(self, "warnings_manager", manager)
+  __utSet(self, "warnings", pyCallM0(manager, "__enter__"))
+  pyCallM2(warnings, "simplefilter", "always", pyGetAttr(self, "expected"))
+  return self
+}
+
+internal lazy val __utWarnsType : PyType = pyLibClass("_AssertWarnsContext", "unittest.case", [__utRaisesBaseType], {
+  "_base_type": pyWarningType,
+  "_base_type_str": "a warning type or tuple of warning types",
+  "__enter__": pyLibMethod("_AssertWarnsContext", "__enter__") { self, a -> __utWarnsEnter(self) },
+  "__exit__": pyLibMethod("_AssertWarnsContext", "__exit__") { self, a ->
+    pyCallV(pyGetAttr(pyGetAttr(self, "warnings_manager"), "__exit__"), [a.pos[0], a.pos[1], a.pos[2]], null)
+    if (a.pos[0] != null) { return@pyLibMethod null }
+    val expected = pyGetAttr(self, "expected")
+    val name = __utExpectedName(expected)
+    val regex = pyGetAttr(self, "expected_regex")
+    var firstMatching : any? = null
+    for m in pyIterable(pyGetAttr(self, "warnings")) {
+      val w = pyGetAttr(m, "message")
+      if (!__utIsInstance(w, expected)) { continue }
+      if (firstMatching == null) { firstMatching = w }
+      if (regex != null and pyCallM1(regex, "search", pyStr(w)) == null) { continue }
+      __utSet(self, "warning", w)
+      __utSet(self, "filename", pyGetAttr(m, "filename"))
+      __utSet(self, "lineno", pyGetAttr(m, "lineno"))
+      return@pyLibMethod null
+    }
+    if (firstMatching != null) {
+      throw __utRaiseFailure(self, "\"${pyStr(pyGetAttr(regex, "pattern"))}\" does not match \"${pyStr(firstMatching)}\"")
+    }
+    val obj = pyGetAttr(self, "obj_name")
+    throw __utRaiseFailure(self, pyTruth(obj) ? "$name not triggered by ${pyStr(obj)}" : "$name not triggered")
+  },
+})
+
+internal lazy val __utNotWarnsType : PyType = pyLibClass("_AssertNotWarnsContext", "unittest.case", [__utWarnsType], {
+  "__exit__": pyLibMethod("_AssertNotWarnsContext", "__exit__") { self, a ->
+    pyCallV(pyGetAttr(pyGetAttr(self, "warnings_manager"), "__exit__"), [a.pos[0], a.pos[1], a.pos[2]], null)
+    if (a.pos[0] != null) { return@pyLibMethod null }
+    val expected = pyGetAttr(self, "expected")
+    for m in pyIterable(pyGetAttr(self, "warnings")) {
+      if (__utIsInstance(pyGetAttr(m, "message"), expected)) { throw __utRaiseFailure(self, "${__utExpectedName(expected)} triggered") }
+    }
+    null
+  },
+})
+
+internal lazy val __utWatcherType : any? = pyCallV(pyGetAttr(__utMod("collections"), "namedtuple"), ["_LoggingWatcher", pyNewList(["records", "output"]), "unittest._log"],
+                                                   ["module"])
+
+internal lazy val __utCapturingType : PyType = pyLibClass("_CapturingHandler", "unittest._log", [pyGetAttr(__utMod("logging"), "Handler") as PyType], {
+  "__init__": pyLibMethod("_CapturingHandler", "__init__") { self, a ->
+    pyCallV(pyGetAttr(pyGetAttr(__utMod("logging"), "Handler"), "__init__"), [self], null)
+    __utSet(self, "watcher", pyCallV(__utWatcherType, [pyNewList([]), pyNewList([])], null))
+    null
+  },
+  "flush": pyLibMethod("_CapturingHandler", "flush") { self, a -> null },
+  "emit": pyLibMethod("_CapturingHandler", "emit") { self, a ->
+    val watcher = pyGetAttr(self, "watcher")
+    pyCallM1(pyGetAttr(watcher, "records"), "append", a.pos[0])
+    pyCallM1(pyGetAttr(watcher, "output"), "append", pyCallM1(self, "format", a.pos[0]))
+    null
+  },
+})
+
+internal lazy val __utLogsType : PyType = pyLibClass("_AssertLogsContext", "unittest._log", [__utBaseContextType], {
+  "LOGGING_FORMAT": "%(levelname)s:%(name)s:%(message)s",
+  "__init__": pyLibMethod("_AssertLogsContext", "__init__") { self, a ->
+    val v = __apArgs(a, "_AssertLogsContext.__init__", ["test_case", "logger_name", "level", "no_logs"], 4, [])
+    __utSet(self, "test_case", v[0])
+    __utSet(self, "logger_name", v[1])
+    val logging = __utMod("logging")
+    __utSet(self, "level", pyTruth(v[2]) ? pyCallM2(pyGetAttr(logging, "_nameToLevel"), "get", v[2], v[2]) : pyGetAttr(logging, "INFO"))
+    __utSet(self, "msg", null)
+    __utSet(self, "no_logs", v[3])
+    null
+  },
+  "__enter__": pyLibMethod("_AssertLogsContext", "__enter__") { self, a ->
+    val logging = __utMod("logging")
+    val name = pyGetAttr(self, "logger_name")
+    val logger = __utIsInstance(name, pyGetAttr(logging, "Logger")) ? name : pyCallM1(logging, "getLogger", name)
+    __utSet(self, "logger", logger)
+    val formatter = pyCall1(pyGetAttr(logging, "Formatter"), pyGetAttr(self, "LOGGING_FORMAT"))
+    val handler = pyCall0(__utCapturingType)
+    pyCallM1(handler, "setLevel", pyGetAttr(self, "level"))
+    pyCallM1(handler, "setFormatter", formatter)
+    __utSet(self, "watcher", pyGetAttr(handler, "watcher"))
+    __utSet(self, "old_handlers", pyNewList(pyIterable(pyGetAttr(logger, "handlers")).toOpenList()))
+    __utSet(self, "old_level", pyGetAttr(logger, "level"))
+    __utSet(self, "old_propagate", pyGetAttr(logger, "propagate"))
+    __utSet(logger, "handlers", pyNewList([handler]))
+    pyCallM1(logger, "setLevel", pyGetAttr(self, "level"))
+    __utSet(logger, "propagate", false)
+    pyTruth(pyGetAttr(self, "no_logs")) ? null : pyGetAttr(handler, "watcher")
+  },
+  "__exit__": pyLibMethod("_AssertLogsContext", "__exit__") { self, a ->
+    val logger = pyGetAttr(self, "logger")
+    __utSet(logger, "handlers", pyGetAttr(self, "old_handlers"))
+    __utSet(logger, "propagate", pyGetAttr(self, "old_propagate"))
+    pyCallM1(logger, "setLevel", pyGetAttr(self, "old_level"))
+    if (a.pos[0] != null) { return@pyLibMethod false }
+    val watcher = pyGetAttr(self, "watcher")
+    val records = pyLength(pyGetAttr(watcher, "records"))
+    if (pyTruth(pyGetAttr(self, "no_logs"))) {
+      if (records > 0) { throw __utRaiseFailure(self, "Unexpected logs found: ${pyRepr(pyGetAttr(watcher, "output"))}") }
+    } else if (records == 0) {
+      val level = pyCallM1(__utMod("logging"), "getLevelName", pyGetAttr(self, "level"))
+      throw __utRaiseFailure(self, "no logs of level ${pyStr(level)} or higher triggered on ${pyStr(pyGetAttr(logger, "name"))}")
+    }
+    null
+  },
+})
+
+// ---- TestCase ----
+
+internal fun __utFailWith(self : any?, msg : any?, standard : string) : PyError {
+  pyCallM1(self, "fail", pyCallM2(self, "_formatMessage", msg, standard))
+  return pyRaise(pyCall1(pyGetAttr(self, "failureException"), standard))
+}
+internal fun __utRaiseWith(self : any?, msg : any?, standard : string) : PyError =>
+  pyRaise(pyCall1(pyGetAttr(self, "failureException"), pyCallM2(self, "_formatMessage", msg, standard)))
+
+// A method of TestCase given its arguments bound to `params`.
+internal fun __utM(name : string, params : List<string>, required : int, defaults : List<any?>, body : (any?, List<any?>) -> any?) : PyBuiltin =>
+  pyLibMethod("TestCase", name) { self, a -> body(self, __apArgs(a, "TestCase.$name", params, required, defaults)) }
+
+internal fun __utCaseInit(self : any?, methodName : any?) {
+  __utSet(self, "_testMethodName", methodName)
+  __utSet(self, "_outcome", null)
+  __utSet(self, "_testMethodDoc", "No test")
+  val method = pyGetAttrOr(self, pyStr(methodName), pyUnbound)
+  if (method === pyUnbound) {
+    if (pyStr(methodName) != "runTest") { throw pyValueError("no such test method in ${pyStr(pyTypeOf(self))}: ${pyStr(methodName)}") }
+  } else {
+    __utSet(self, "_testMethodDoc", pyGetAttrOr(method, "__doc__", null))
+  }
+  __utSet(self, "_cleanups", pyNewList([]))
+  __utSet(self, "_subtest", null)
+  __utSet(self, "_type_equality_funcs", PyDict())
+  for (t, f) in [Pair(pyDictType, "assertDictEqual"), Pair(pyListType, "assertListEqual"), Pair(pyTupleType, "assertTupleEqual"),
+                 Pair(pySetType, "assertSetEqual"), Pair(pyFrozenSetType, "assertSetEqual"), Pair(pyStrType, "assertMultiLineEqual")] {
+    pyCallM2(self, "addTypeEqualityFunc", t, f)
+  }
+}
+
+internal fun __utEnterContext(cm : any?, addCleanup : any?) : any? {
+  val cls = pyTypeOf(cm)
+  val enter = pyGetAttrOr(cls, "__enter__", pyUnbound)
+  val exit = pyGetAttrOr(cls, "__exit__", pyUnbound)
+  if (enter === pyUnbound or exit === pyUnbound) {
+    var msg = "'${pyStr(pyGetAttr(cls, "__module__"))}.${pyStr(pyGetAttr(cls, "__qualname__"))}' object does not support the context manager protocol"
+    if (pyGetAttrOr(cls, "__aenter__", pyUnbound) !== pyUnbound and pyGetAttrOr(cls, "__aexit__", pyUnbound) !== pyUnbound) {
+      msg += " but it supports the asynchronous context manager protocol. Did you mean to use enterAsyncContext()?"
+    }
+    throw pyTypeError(msg)
+  }
+  val result = pyCall1(enter, cm)
+  pyCallV(addCleanup, [exit, cm, null, null, null], null)
+  return result
+}
+
+internal fun __utCallSaved(entry : any?) {
+  val p = pyIterable(entry)
+  pyCallEx(p[0], pyIterable(p[1]), [null, p[2]])
+}
+
+internal fun __utRunCase(self : any?, resultIn : any?) : any? {
+  var result = resultIn
+  var stopTestRun : any? = null
+  if (result == null) {
+    result = pyCallM0(self, "defaultTestResult")
+    val start = pyGetAttrOr(result, "startTestRun", null)
+    stopTestRun = pyGetAttrOr(result, "stopTestRun", null)
+    if (start != null) { pyCall0(start) }
+  }
+  pyCallM1(result, "startTest", self)
+  try {
+    val method = pyGetAttr(self, pyStr(pyGetAttr(self, "_testMethodName")))
+    val cls = pyTypeOf(self)
+    if (pyTruth(pyGetAttrOr(cls, "__unittest_skip__", false)) or pyTruth(pyGetAttrOr(method, "__unittest_skip__", false))) {
+      var why = pyGetAttrOr(cls, "__unittest_skip_why__", "")
+      if (!pyTruth(why)) { why = pyGetAttrOr(method, "__unittest_skip_why__", "") }
+      __utAddSkip(result, self, why)
+      return result
+    }
+    val expecting = pyTruth(pyGetAttrOr(self, "__unittest_expecting_failure__", false)) or pyTruth(pyGetAttrOr(method, "__unittest_expecting_failure__", false))
+    val outcome = __UtOutcome(result)
+    val start = __utNow()
+    try {
+      __utSet(self, "_outcome", outcome)
+      outcome.part(self) { pyCallM0(self, "_callSetUp") }
+      if (outcome.success) {
+        outcome.expectingFailure = expecting
+        outcome.part(self) { pyCallM1(self, "_callTestMethod", method) }
+        outcome.expectingFailure = false
+        outcome.part(self) { pyCallM0(self, "_callTearDown") }
+      }
+      pyCallM0(self, "doCleanups")
+      pyCallM2(self, "_addDuration", result, pySub(__utNow(), start))
+      if (outcome.success) {
+        if (expecting) {
+          if (outcome.expectedFailure != null) {
+            pyCallM2(self, "_addExpectedFailure", result, outcome.expectedFailure)
+          } else {
+            pyCallM1(self, "_addUnexpectedSuccess", result)
+          }
+        } else {
+          pyCallM1(result, "addSuccess", self)
+        }
+      }
+      return result
+    } finally {
+      outcome.expectedFailure = null
+      __utSet(self, "_outcome", null)
+    }
+  } finally {
+    pyCallM1(result, "stopTest", self)
+    if (stopTestRun != null) { pyCall0(stopTestRun) }
+  }
+}
+
+internal fun __utDoCleanups(self : any?) : bool {
+  val outcome = __utOutcomeOf(self) ?: __UtOutcome(null)
+  val cleanups = pyGetAttr(self, "_cleanups")
+  while (pyTruth(cleanups)) {
+    val entry = pyIterable(pyCallM0(cleanups, "pop"))
+    outcome.part(self) { pyCallEx(pyGetAttr(self, "_callCleanup"), [entry[0]] + pyIterable(entry[1]), [null, entry[2]]) }
+  }
+  return outcome.success
+}
+
+// assertSequenceEqual.
+internal fun __utSequenceEqual(self : any?, seq1 : any?, seq2 : any?, msg : any?, seqType : any?) {
+  var typeName = "sequence"
+  if (seqType != null) {
+    typeName = pyStr(pyGetAttr(seqType, "__name__"))
+    if (!__utIsInstance(seq1, seqType)) { throw pyRaise(pyCall1(pyGetAttr(self, "failureException"), "First sequence is not a $typeName: ${__utSafeRepr(seq1)}")) }
+    if (!__utIsInstance(seq2, seqType)) { throw pyRaise(pyCall1(pyGetAttr(self, "failureException"), "Second sequence is not a $typeName: ${__utSafeRepr(seq2)}")) }
+  }
+  fun lengthOf(x : any?) : int? {
+    try {
+      return pyLength(x)
+    } catch (e : PyError) {
+      if (e.exc.cls.isSubtype(pyTypeErrorType) or e.exc.cls.isSubtype(pyNotImplementedErrorType)) { return null }
+      throw e
+    }
+  }
+  fun itemOf(x : any?, i : int) : Pair<bool, any?> {
+    try {
+      return Pair(true, pyGetItem(x, i))
+    } catch (e : PyError) {
+      val c = e.exc.cls
+      if (c.isSubtype(pyTypeErrorType) or c.isSubtype(pyIndexErrorType) or c.isSubtype(pyNotImplementedErrorType)) { return Pair(false, null) }
+      throw e
+    }
+  }
+  var differing : string? = null
+  val len1 = lengthOf(seq1)
+  var len2 : int? = null
+  if (len1 == null) { differing = "First $typeName has no length.    Non-sequence?" }
+  if (differing == null) {
+    len2 = lengthOf(seq2)
+    if (len2 == null) { differing = "Second $typeName has no length.    Non-sequence?" }
+  }
+  if (differing == null) {
+    if (pyTruth(pyEq(seq1, seq2))) { return }
+    val n1 = len1!!
+    val n2 = len2!!
+    val shown = __utShortenRepr([seq1, seq2])
+    var text = "${typeName[..<1].upper()}${typeName[1..].lower()}s differ: ${pyStr(shown.items[0])} != ${pyStr(shown.items[1])}\n"
+    var broke = false
+    for i in 0 ..< Math.min(n1, n2) {
+      val a = itemOf(seq1, i)
+      if (!a.first) {
+        text += "\nUnable to index element $i of first $typeName\n"
+        broke = true
+        break
+      }
+      val b = itemOf(seq2, i)
+      if (!b.first) {
+        text += "\nUnable to index element $i of second $typeName\n"
+        broke = true
+        break
+      }
+      if (pyTruth(pyNe(a.second, b.second))) {
+        val items = __utShortenRepr([a.second, b.second])
+        text += "\nFirst differing element $i:\n${pyStr(items.items[0])}\n${pyStr(items.items[1])}\n"
+        broke = true
+        break
+      }
+    }
+    if (!broke and n1 == n2 and seqType == null and pyTypeOf(seq1) !== pyTypeOf(seq2)) { return }
+    if (n1 > n2) {
+      text += "\nFirst $typeName contains ${n1 - n2} additional elements.\n"
+      val x = itemOf(seq1, n2)
+      text += x.first ? "First extra element $n2:\n${__utSafeRepr(x.second)}\n" : "Unable to index element $n2 of first $typeName\n"
+    } else if (n1 < n2) {
+      text += "\nSecond $typeName contains ${n2 - n1} additional elements.\n"
+      val x = itemOf(seq2, n1)
+      text += x.first ? "First extra element $n1:\n${__utSafeRepr(x.second)}\n" : "Unable to index element $n1 of second $typeName\n"
+    }
+    differing = text
+  }
+  val diff = "\n" + __utNdiffLines(__utPformatLines(seq1), __utPformatLines(seq2)).join("\n")
+  val standard = pyStr(pyCallM2(self, "_truncateMessage", differing, diff))
+  pyCallM1(self, "fail", pyCallM2(self, "_formatMessage", msg, standard))
+}
+
+internal fun __utPformatLines(x : any?) : List<any?> => pyIterable(pyCallM0(pyCallM1(__utMod("pprint"), "pformat", x), "splitlines"))
+internal fun __utNdiffLines(a : List<any?>, b : List<any?>) : List<string> =>
+  pyIterable(pyCallM2(__utMod("difflib"), "ndiff", pyNewList(a.toOpenList()), pyNewList(b.toOpenList()))).map { pyStr(it) }
+
+internal fun __utTailTypeCheck(self : any?, s : any?, tailsIn : any?, msg : any?) {
+  val tails = tailsIn is PyTuple ? (tailsIn as PyTuple).items : [tailsIn]
+  for tail in tails {
+    if (tail is string) {
+      if (!(s is string)) { throw __utFailWith(self, msg, "Expected str, not ${pyTypeName(s)}") }
+    } else if (__utIsInstance(tail, PyTuple([pyBytesType, pyByteArrayType]))) {
+      if (!__utIsInstance(s, PyTuple([pyBytesType, pyByteArrayType]))) { throw __utFailWith(self, msg, "Expected bytes, not ${pyTypeName(s)}") }
+    }
+  }
+}
+
+// assertStartsWith and the three like it: whether `s` starts (ends) with `tail`, its type
+// checked as CPython checks it where the call fails.
+internal fun __utTail(self : any?, s : any?, tail : any?, msg : any?, method : string) : bool {
+  try {
+    return pyTruth(pyCallM1(s, method, tail))
+  } catch (e : PyError) {
+    if (e.exc.cls.isSubtype(pyAttributeErrorType) or e.exc.cls.isSubtype(pyTypeErrorType)) {
+      __utTailTypeCheck(self, s, tail, msg)
+    }
+    throw e
+  }
+}
+
+internal fun __utNotTail(self : any?, s : any?, tailIn : any?, msg : any?, method : string, verb : string) {
+  if (!__utTail(self, s, tailIn, msg, method)) { return }
+  var tail = tailIn
+  if (tail is PyTuple) {
+    for x in (tail as PyTuple).items {
+      if (pyTruth(pyCallM1(s, method, x))) {
+        tail = x
+        break
+      }
+    }
+  }
+  throw __utFailWith(self, msg, "${__utSafeRepr(s, true)} $verb ${__utSafeRepr(tail)}")
+}
+
+internal fun __utAlmost(self : any?, v : List<any?>, not : bool) {
+  val first = v[0]
+  val second = v[1]
+  val places = v[2]
+  val msg = v[3]
+  val delta = v[4]
+  if (!not and pyTruth(pyEq(first, second))) { return }
+  if (delta != null and places != null) { throw pyTypeError("specify delta or places not both") }
+  val diff = pyCall1(pyBuiltin("abs"), pySub(first, second))
+  var standard = ""
+  if (delta != null) {
+    if (!not) {
+      if (pyTruth(pyLe(diff, delta))) { return }
+      standard = "${__utSafeRepr(first)} != ${__utSafeRepr(second)} within ${__utSafeRepr(delta)} delta (${__utSafeRepr(diff)} difference)"
+    } else {
+      if (!pyTruth(pyEq(first, second)) and pyTruth(pyGt(diff, delta))) { return }
+      standard = "${__utSafeRepr(first)} == ${__utSafeRepr(second)} within ${__utSafeRepr(delta)} delta (${__utSafeRepr(diff)} difference)"
+    }
+  } else {
+    val p = places ?: 7
+    val rounded = pyCall2(pyBuiltin("round"), diff, p)
+    if (!not) {
+      if (pyTruth(pyEq(rounded, 0))) { return }
+      standard = "${__utSafeRepr(first)} != ${__utSafeRepr(second)} within ${pyRepr(p)} places (${__utSafeRepr(diff)} difference)"
+    } else {
+      if (!pyTruth(pyEq(first, second)) and pyTruth(pyNe(rounded, 0))) { return }
+      standard = "${__utSafeRepr(first)} == ${__utSafeRepr(second)} within ${pyRepr(p)} places"
+    }
+  }
+  throw __utRaiseWith(self, msg, standard)
+}
+
+internal fun __utCompare(name : string, words : string, test : (any?, any?) -> any?) : PyBuiltin =>
+  __utM(name, ["a", "b", "msg"], 2, [null]) { self, v ->
+    if (!pyTruth(test(v[0], v[1]))) { throw __utFailWith(self, v[2], "${__utSafeRepr(v[0])} $words ${__utSafeRepr(v[1])}") }
+    null
+  }
+
+internal fun __utHasAttrMessage(obj : any?, name : any?, words : string) : string {
+  if (obj is PyModule) { return "module ${pyRepr(pyGetAttr(obj, "__name__"))} $words ${pyRepr(name)}" }
+  if (obj is PyType) { return "type object ${pyRepr(pyGetAttr(obj, "__name__"))} $words ${pyRepr(name)}" }
+  return "${pyRepr(pyTypeName(obj))} object $words ${pyRepr(name)}"
+}
+
+internal fun __utCaseMembers() : open Map<string, any?> {
+  val m : open Map<string, any?> = {:}
+  m["failureException"] = pyAssertionErrorType
+  m["longMessage"] = true
+  m["maxDiff"] = 640
+  m["_diffThreshold"] = 65536
+  m["__init_subclass__"] = pyLibClassMethod("TestCase", "__init_subclass__") { cls, a ->
+    __utSet(cls, "_classSetupFailed", false)
+    __utSet(cls, "_class_cleanups", pyNewList([]))
+    null
+  }
+  m["__init__"] = pyLibMethod("TestCase", "__init__") { self, a ->
+    __utCaseInit(self, __apArgs(a, "TestCase.__init__", ["methodName"], 0, ["runTest"])[0])
+    null
+  }
+  m["addTypeEqualityFunc"] = __utM("addTypeEqualityFunc", ["typeobj", "function"], 2, []) { self, v ->
+    pySetItem(pyGetAttr(self, "_type_equality_funcs"), v[0], v[1])
+    null
+  }
+  m["addCleanup"] = pyLibMethod("TestCase", "addCleanup") { self, a ->
+    if (a.pos.isEmpty()) { throw pyTypeError("TestCase.addCleanup() missing 1 required positional argument: 'function'") }
+    pyCallM1(pyGetAttr(self, "_cleanups"), "append", PyTuple([a.pos[0], PyTuple(a.pos[1..]), __utKw(a)]))
+    null
+  }
+  m["enterContext"] = __utM("enterContext", ["cm"], 1, []) { self, v -> __utEnterContext(v[0], pyGetAttr(self, "addCleanup")) }
+  m["addClassCleanup"] = pyLibClassMethod("TestCase", "addClassCleanup") { cls, a ->
+    if (a.pos.isEmpty()) { throw pyTypeError("TestCase.addClassCleanup() missing 1 required positional argument: 'function'") }
+    pyCallM1(pyGetAttr(cls, "_class_cleanups"), "append", PyTuple([a.pos[0], PyTuple(a.pos[1..]), __utKw(a)]))
+    null
+  }
+  m["enterClassContext"] = pyLibClassMethod("TestCase", "enterClassContext") { cls, a -> __utEnterContext(a.pos[0], pyGetAttr(cls, "addClassCleanup")) }
+  m["setUp"] = pyLibMethod("TestCase", "setUp") { self, a -> null }
+  m["tearDown"] = pyLibMethod("TestCase", "tearDown") { self, a -> null }
+  m["setUpClass"] = pyLibClassMethod("TestCase", "setUpClass") { cls, a -> null }
+  m["tearDownClass"] = pyLibClassMethod("TestCase", "tearDownClass") { cls, a -> null }
+  m["countTestCases"] = pyLibMethod("TestCase", "countTestCases") { self, a -> 1 }
+  m["defaultTestResult"] = pyLibMethod("TestCase", "defaultTestResult") { self, a -> pyCall0(__utResultType) }
+  m["shortDescription"] = pyLibMethod("TestCase", "shortDescription") { self, a ->
+    val doc = pyGetAttr(self, "_testMethodDoc")
+    pyTruth(doc) ? pyCallM0(pyIterable(pyCallM1(pyCallM0(doc, "strip"), "split", "\n"))[0], "strip") : null
+  }
+  m["id"] = pyLibMethod("TestCase", "id") { self, a -> "${__utStrclass(pyTypeOf(self))}.${pyStr(pyGetAttr(self, "_testMethodName"))}" }
+  m["__eq__"] = pyLibMethod("TestCase", "__eq__") { self, a ->
+    val other = a.pos[0]
+    if (pyTypeOf(self) !== pyTypeOf(other)) { return@pyLibMethod pyNotImplemented }
+    pyEq(pyGetAttr(self, "_testMethodName"), pyGetAttr(other, "_testMethodName"))
+  }
+  m["__hash__"] = pyLibMethod("TestCase", "__hash__") { self, a -> pyHash(PyTuple([pyTypeOf(self), pyGetAttr(self, "_testMethodName")])) }
+  m["__str__"] = pyLibMethod("TestCase", "__str__") { self, a ->
+    val name = pyStr(pyGetAttr(self, "_testMethodName"))
+    "$name (${__utStrclass(pyTypeOf(self))}.$name)"
+  }
+  m["__repr__"] = pyLibMethod("TestCase", "__repr__") { self, a -> "<${__utStrclass(pyTypeOf(self))} testMethod=${pyStr(pyGetAttr(self, "_testMethodName"))}>" }
+  m["subTest"] = pyLibMethod("TestCase", "subTest") { self, a ->
+    if (a.pos.size > 1) { throw pyTypeError("TestCase.subTest() takes from 1 to 2 positional arguments but ${a.pos.size + 1} were given") }
+    val kw = __utKw(a)
+    var msg = __utSentinel
+    if (a.pos.isNotEmpty()) {
+      msg = a.pos[0]
+    } else if (kw.has("msg")) {
+      msg = kw.get("msg", null)
+      kw.remove("msg")
+    }
+    val cm = pyCall0(__utSubTestContextType)
+    __utSet(cm, "_case", self)
+    __utSet(cm, "_msg", msg)
+    __utSet(cm, "_params", kw)
+    cm
+  }
+  m["_addExpectedFailure"] = __utM("_addExpectedFailure", ["result", "exc_info"], 2, []) { self, v ->
+    val add = pyGetAttrOr(v[0], "addExpectedFailure", pyUnbound)
+    if (add === pyUnbound) {
+      __utWarn("TestResult has no addExpectedFailure method, reporting as passes", pyRuntimeWarningType, 1)
+      pyCallM1(v[0], "addSuccess", self)
+    } else {
+      pyCall2(add, self, v[1])
+    }
+    null
+  }
+  m["_addUnexpectedSuccess"] = __utM("_addUnexpectedSuccess", ["result"], 1, []) { self, v ->
+    val add = pyGetAttrOr(v[0], "addUnexpectedSuccess", pyUnbound)
+    if (add === pyUnbound) {
+      __utWarn("TestResult has no addUnexpectedSuccess method, reporting as failure", pyRuntimeWarningType, 1)
+      val e = pyNewException(__utUnexpectedSuccessType, [])
+      pyCallM2(v[0], "addFailure", self, __utExcInfo(e))
+    } else {
+      pyCall1(add, self)
+    }
+    null
+  }
+  m["_addDuration"] = __utM("_addDuration", ["result", "elapsed"], 2, []) { self, v ->
+    val add = pyGetAttrOr(v[0], "addDuration", pyUnbound)
+    if (add === pyUnbound) { __utWarn("TestResult has no addDuration method", pyRuntimeWarningType, 1) } else { pyCall2(add, self, v[1]) }
+    null
+  }
+  m["_callSetUp"] = pyLibMethod("TestCase", "_callSetUp") { self, a -> pyCallM0(self, "setUp"); null }
+  m["_callTestMethod"] = __utM("_callTestMethod", ["method"], 1, []) { self, v ->
+    val result = pyCall0(v[0])
+    if (result != null) {
+      var msg = "It is deprecated to return a value that is not None from a test case (${pyStr(v[0])} returned ${pyRepr(pyTypeName(result))})"
+      if (pyTypeName(result) == "coroutine") { msg += ". Maybe you forgot to use IsolatedAsyncioTestCase as the base class?" }
+      __utWarn(msg, pyDeprecationWarningType, 3)
+    }
+    null
+  }
+  m["_callTearDown"] = pyLibMethod("TestCase", "_callTearDown") { self, a -> pyCallM0(self, "tearDown"); null }
+  m["_callCleanup"] = pyLibMethod("TestCase", "_callCleanup") { self, a ->
+    pyCallEx(a.pos[0], a.pos[1..], [null, __utKw(a)])
+    null
+  }
+  m["run"] = __utM("run", ["result"], 0, [null]) { self, v -> __utRunCase(self, v[0]) }
+  m["doCleanups"] = pyLibMethod("TestCase", "doCleanups") { self, a -> __utDoCleanups(self) }
+  m["doClassCleanups"] = pyLibClassMethod("TestCase", "doClassCleanups") { cls, a ->
+    val exceptions = pyNewList([])
+    __utSet(cls, "tearDown_exceptions", exceptions)
+    val cleanups = pyGetAttr(cls, "_class_cleanups")
+    while (pyTruth(cleanups)) {
+      val entry = pyCallM0(cleanups, "pop")
+      try {
+        __utCallSaved(entry)
+      } catch (t : Throwable) {
+        val e = __utCaught(t)
+        if (!e.cls.isSubtype(pyExceptionType)) { throw __utAgain(t, e) }
+        exceptions.add(__utExcInfo(e))
+      }
+    }
+    null
+  }
+  m["__call__"] = pyLibMethod("TestCase", "__call__") { self, a -> pyCallEx(pyGetAttr(self, "run"), a.pos, [null, __utKw(a)]) }
+  m["debug"] = pyLibMethod("TestCase", "debug") { self, a ->
+    val method = pyGetAttr(self, pyStr(pyGetAttr(self, "_testMethodName")))
+    val cls = pyTypeOf(self)
+    if (pyTruth(pyGetAttrOr(cls, "__unittest_skip__", false)) or pyTruth(pyGetAttrOr(method, "__unittest_skip__", false))) {
+      var why = pyGetAttrOr(cls, "__unittest_skip_why__", "")
+      if (!pyTruth(why)) { why = pyGetAttrOr(method, "__unittest_skip_why__", "") }
+      throw pyRaise(pyCall1(__utSkipTestType, why))
+    }
+    pyCallM0(self, "_callSetUp")
+    pyCallM1(self, "_callTestMethod", method)
+    pyCallM0(self, "_callTearDown")
+    val cleanups = pyGetAttr(self, "_cleanups")
+    while (pyTruth(cleanups)) {
+      val entry = pyIterable(pyCallM0(cleanups, "pop"))
+      pyCallEx(pyGetAttr(self, "_callCleanup"), [entry[0]] + pyIterable(entry[1]), [null, entry[2]])
+    }
+    null
+  }
+  m["skipTest"] = __utM("skipTest", ["reason"], 1, []) { self, v -> throw pyRaise(pyCall1(__utSkipTestType, v[0])) }
+  m["fail"] = __utM("fail", ["msg"], 0, [null]) { self, v -> throw pyRaise(pyCall1(pyGetAttr(self, "failureException"), v[0])) }
+  m["assertFalse"] = __utM("assertFalse", ["expr", "msg"], 1, [null]) { self, v ->
+    if (pyTruth(v[0])) { throw __utRaiseWith(self, v[1], "${__utSafeRepr(v[0])} is not false") }
+    null
+  }
+  m["assertTrue"] = __utM("assertTrue", ["expr", "msg"], 1, [null]) { self, v ->
+    if (!pyTruth(v[0])) { throw __utRaiseWith(self, v[1], "${__utSafeRepr(v[0])} is not true") }
+    null
+  }
+  m["_formatMessage"] = __utM("_formatMessage", ["msg", "standardMsg"], 2, []) { self, v ->
+    if (!pyTruth(pyGetAttr(self, "longMessage"))) {
+      pyTruth(v[0]) ? v[0] : v[1]
+    } else if (v[0] == null) {
+      v[1]
+    } else {
+      pyMod("%s : %s", PyTuple([v[1], v[0]]))
+    }
+  }
+  m["assertRaises"] = pyLibMethod("TestCase", "assertRaises") { self, a ->
+    if (a.pos.isEmpty()) { throw pyTypeError("TestCase.assertRaises() missing 1 required positional argument: 'expected_exception'") }
+    val context = pyCall2(__utRaisesType, a.pos[0], self)
+    __utHandle(context, "assertRaises", a.pos[1..], __utKw(a))
+  }
+  m["assertWarns"] = pyLibMethod("TestCase", "assertWarns") { self, a ->
+    if (a.pos.isEmpty()) { throw pyTypeError("TestCase.assertWarns() missing 1 required positional argument: 'expected_warning'") }
+    __utHandle(pyCall2(__utWarnsType, a.pos[0], self), "assertWarns", a.pos[1..], __utKw(a))
+  }
+  m["_assertNotWarns"] = pyLibMethod("TestCase", "_assertNotWarns") { self, a ->
+    __utHandle(pyCall2(__utNotWarnsType, a.pos[0], self), "_assertNotWarns", a.pos[1..], __utKw(a))
+  }
+  m["assertLogs"] = __utM("assertLogs", ["logger", "level"], 0, [null, null]) { self, v ->
+    pyCallV(__utLogsType, [self, v[0], v[1], false], ["no_logs"])
+  }
+  m["assertNoLogs"] = __utM("assertNoLogs", ["logger", "level"], 0, [null, null]) { self, v ->
+    pyCallV(__utLogsType, [self, v[0], v[1], true], ["no_logs"])
+  }
+  m["_getAssertEqualityFunc"] = __utM("_getAssertEqualityFunc", ["first", "second"], 2, []) { self, v ->
+    if (pyTypeOf(v[0]) === pyTypeOf(v[1])) {
+      var asserter = pyCallM2(pyGetAttr(self, "_type_equality_funcs"), "get", pyTypeOf(v[0]), null)
+      if (asserter != null) {
+        if (asserter is string) { asserter = pyGetAttr(self, asserter as string) }
+        return@__utM asserter
+      }
+    }
+    pyGetAttr(self, "_baseAssertEqual")
+  }
+  m["_baseAssertEqual"] = __utM("_baseAssertEqual", ["first", "second", "msg"], 2, [null]) { self, v ->
+    if (!pyTruth(pyEq(v[0], v[1]))) {
+      val shown = __utShortenRepr([v[0], v[1]])
+      throw __utRaiseWith(self, v[2], "${pyStr(shown.items[0])} != ${pyStr(shown.items[1])}")
+    }
+    null
+  }
+  m["assertEqual"] = __utM("assertEqual", ["first", "second", "msg"], 2, [null]) { self, v ->
+    pyCallV(pyCallM2(self, "_getAssertEqualityFunc", v[0], v[1]), [v[0], v[1], v[2]], ["msg"])
+    null
+  }
+  m["assertNotEqual"] = __utM("assertNotEqual", ["first", "second", "msg"], 2, [null]) { self, v ->
+    if (!pyTruth(pyNe(v[0], v[1]))) { throw __utRaiseWith(self, v[2], "${__utSafeRepr(v[0])} == ${__utSafeRepr(v[1])}") }
+    null
+  }
+  m["assertAlmostEqual"] = __utM("assertAlmostEqual", ["first", "second", "places", "msg", "delta"], 2, [null, null, null]) { self, v ->
+    __utAlmost(self, v, false)
+    null
+  }
+  m["assertNotAlmostEqual"] = __utM("assertNotAlmostEqual", ["first", "second", "places", "msg", "delta"], 2, [null, null, null]) { self, v ->
+    __utAlmost(self, v, true)
+    null
+  }
+  m["assertSequenceEqual"] = __utM("assertSequenceEqual", ["seq1", "seq2", "msg", "seq_type"], 2, [null, null]) { self, v ->
+    __utSequenceEqual(self, v[0], v[1], v[2], v[3])
+    null
+  }
+  m["_truncateMessage"] = __utM("_truncateMessage", ["message", "diff"], 2, []) { self, v ->
+    val most = pyGetAttr(self, "maxDiff")
+    if (most == null or pyLength(v[1]) <= pyIndex(most)) { pyAdd(v[0], v[1]) } else {
+      pyAdd(v[0], "\nDiff is ${pyLength(v[1])} characters long. Set self.maxDiff to None to see it.")
+    }
+  }
+  m["assertListEqual"] = __utM("assertListEqual", ["list1", "list2", "msg"], 2, [null]) { self, v ->
+    pyCallV(pyGetAttr(self, "assertSequenceEqual"), [v[0], v[1], v[2], pyListType], ["seq_type"])
+    null
+  }
+  m["assertTupleEqual"] = __utM("assertTupleEqual", ["tuple1", "tuple2", "msg"], 2, [null]) { self, v ->
+    pyCallV(pyGetAttr(self, "assertSequenceEqual"), [v[0], v[1], v[2], pyTupleType], ["seq_type"])
+    null
+  }
+  m["assertSetEqual"] = __utM("assertSetEqual", ["set1", "set2", "msg"], 2, [null]) { self, v ->
+    fun difference(x : any?, y : any?, which : string) : any? {
+      try {
+        return pyCallM1(x, "difference", y)
+      } catch (e : PyError) {
+        if (e.exc.cls.isSubtype(pyTypeErrorType)) { throw __utFailWith(self, null, "invalid type when attempting set difference: ${pyStr(e.exc)}") }
+        if (e.exc.cls.isSubtype(pyAttributeErrorType)) { throw __utFailWith(self, null, "$which argument does not support set difference: ${pyStr(e.exc)}") }
+        throw e
+      }
+    }
+    val d1 = difference(v[0], v[1], "first")
+    val d2 = difference(v[1], v[0], "second")
+    if (!(pyTruth(d1) or pyTruth(d2))) { return@__utM null }
+    val lines : open List<string> = []
+    if (pyTruth(d1)) {
+      lines.add("Items in the first set but not the second:")
+      for item in pyIterable(d1) { lines.add(pyRepr(item)) }
+    }
+    if (pyTruth(d2)) {
+      lines.add("Items in the second set but not the first:")
+      for item in pyIterable(d2) { lines.add(pyRepr(item)) }
+    }
+    throw __utFailWith(self, v[2], lines.join("\n"))
+  }
+  m["assertIn"] = __utM("assertIn", ["member", "container", "msg"], 2, [null]) { self, v ->
+    if (!pyContains(v[1], v[0])) { throw __utFailWith(self, v[2], "${__utSafeRepr(v[0])} not found in ${__utSafeRepr(v[1])}") }
+    null
+  }
+  m["assertNotIn"] = __utM("assertNotIn", ["member", "container", "msg"], 2, [null]) { self, v ->
+    if (pyContains(v[1], v[0])) { throw __utFailWith(self, v[2], "${__utSafeRepr(v[0])} unexpectedly found in ${__utSafeRepr(v[1])}") }
+    null
+  }
+  m["assertIs"] = __utM("assertIs", ["expr1", "expr2", "msg"], 2, [null]) { self, v ->
+    if (!pyTruth(pyIs(v[0], v[1]))) { throw __utFailWith(self, v[2], "${__utSafeRepr(v[0])} is not ${__utSafeRepr(v[1])}") }
+    null
+  }
+  m["assertIsNot"] = __utM("assertIsNot", ["expr1", "expr2", "msg"], 2, [null]) { self, v ->
+    if (pyTruth(pyIs(v[0], v[1]))) { throw __utFailWith(self, v[2], "unexpectedly identical: ${__utSafeRepr(v[0])}") }
+    null
+  }
+  m["assertDictEqual"] = __utM("assertDictEqual", ["d1", "d2", "msg"], 2, [null]) { self, v ->
+    pyCallV(pyGetAttr(self, "assertIsInstance"), [v[0], pyDictType, "First argument is not a dictionary"], null)
+    pyCallV(pyGetAttr(self, "assertIsInstance"), [v[1], pyDictType, "Second argument is not a dictionary"], null)
+    if (pyTruth(pyNe(v[0], v[1]))) {
+      val shown = __utShortenRepr([v[0], v[1]])
+      val standard = "${pyStr(shown.items[0])} != ${pyStr(shown.items[1])}"
+      val diff = "\n" + __utNdiffLines(__utPformatLines(v[0]), __utPformatLines(v[1])).join("\n")
+      throw __utFailWith(self, v[2], pyStr(pyCallM2(self, "_truncateMessage", standard, diff)))
+    }
+    null
+  }
+  m["assertCountEqual"] = __utM("assertCountEqual", ["first", "second", "msg"], 2, [null]) { self, v ->
+    val firstSeq = pyNewList(pyIterable(v[0]).toOpenList())
+    val secondSeq = pyNewList(pyIterable(v[1]).toOpenList())
+    var differences : List<any?> = []
+    val counter = pyGetAttr(__utMod("collections"), "Counter")
+    var counted = true
+    var a : any? = null
+    var b : any? = null
+    try {
+      a = pyCall1(counter, firstSeq)
+      b = pyCall1(counter, secondSeq)
+    } catch (e : PyError) {
+      if (!e.exc.cls.isSubtype(pyTypeErrorType)) { throw e }
+      counted = false
+    }
+    if (counted) {
+      if (pyTruth(pyEq(a, b))) { return@__utM null }
+      differences = __utCountDiffHashable(firstSeq, secondSeq)
+    } else {
+      differences = __utCountDiffAllPurpose(firstSeq, secondSeq)
+    }
+    if (differences.isNotEmpty()) {
+      val lines = differences.map { pyStr(pyMod("First has %d, Second has %d:  %r", it)) }
+      val standard = pyStr(pyCallM2(self, "_truncateMessage", "Element counts were not equal:\n", lines.join("\n")))
+      throw __utFailWith(self, v[2], standard)
+    }
+    null
+  }
+  m["assertMultiLineEqual"] = __utM("assertMultiLineEqual", ["first", "second", "msg"], 2, [null]) { self, v ->
+    pyCallV(pyGetAttr(self, "assertIsInstance"), [v[0], pyStrType, "First argument is not a string"], null)
+    pyCallV(pyGetAttr(self, "assertIsInstance"), [v[1], pyStrType, "Second argument is not a string"], null)
+    val first = v[0] as string
+    val second = v[1] as string
+    if (first != second) {
+      val threshold = pyIndex(pyGetAttr(self, "_diffThreshold"))
+      if (first.size > threshold or second.size > threshold) { pyCallV(pyGetAttr(self, "_baseAssertEqual"), [first, second, v[2]], null) }
+      var a = first
+      var b = second
+      if (first.isNotEmpty() and second.isNotEmpty()) {
+        if (!first.endsWith("\n") or !second.endsWith("\n")) {
+          a += "\n"
+          b += "\n"
+        }
+      } else if (second.isNotEmpty() and !second.endsWith("\n")) {
+        b += "\n"
+      } else if (first.isNotEmpty() and !first.endsWith("\n")) {
+        a += "\n"
+      }
+      val aLines = pyIterable(pyCallV(pyGetAttr(a, "splitlines"), [true], ["keepends"]))
+      val bLines = pyIterable(pyCallV(pyGetAttr(b, "splitlines"), [true], ["keepends"]))
+      val shown = __utShortenRepr([first, second])
+      val standard = "${pyStr(shown.items[0])} != ${pyStr(shown.items[1])}"
+      val diff = "\n" + __utNdiffLines(aLines, bLines).join("")
+      throw __utFailWith(self, v[2], pyStr(pyCallM2(self, "_truncateMessage", standard, diff)))
+    }
+    null
+  }
+  m["assertLess"] = __utCompare("assertLess", "not less than", { x, y -> pyLt(x, y) })
+  m["assertLessEqual"] = __utCompare("assertLessEqual", "not less than or equal to", { x, y -> pyLe(x, y) })
+  m["assertGreater"] = __utCompare("assertGreater", "not greater than", { x, y -> pyGt(x, y) })
+  m["assertGreaterEqual"] = __utCompare("assertGreaterEqual", "not greater than or equal to", { x, y -> pyGe(x, y) })
+  m["assertIsNone"] = __utM("assertIsNone", ["obj", "msg"], 1, [null]) { self, v ->
+    if (v[0] != null) { throw __utFailWith(self, v[1], "${__utSafeRepr(v[0])} is not None") }
+    null
+  }
+  m["assertIsNotNone"] = __utM("assertIsNotNone", ["obj", "msg"], 1, [null]) { self, v ->
+    if (v[0] == null) { throw __utFailWith(self, v[1], "unexpectedly None") }
+    null
+  }
+  m["assertIsInstance"] = __utM("assertIsInstance", ["obj", "cls", "msg"], 2, [null]) { self, v ->
+    if (!__utIsInstance(v[0], v[1])) {
+      val any = v[1] is PyTuple ? "any of " : ""
+      throw __utFailWith(self, v[2], "${__utSafeRepr(v[0])} is not an instance of $any${pyRepr(v[1])}")
+    }
+    null
+  }
+  m["assertNotIsInstance"] = __utM("assertNotIsInstance", ["obj", "cls", "msg"], 2, [null]) { self, v ->
+    if (__utIsInstance(v[0], v[1])) {
+      var cls = v[1]
+      if (cls is PyTuple) {
+        for x in (cls as PyTuple).items {
+          if (__utIsInstance(v[0], x)) {
+            cls = x
+            break
+          }
+        }
+      }
+      throw __utFailWith(self, v[2], "${__utSafeRepr(v[0])} is an instance of ${pyRepr(cls)}")
+    }
+    null
+  }
+  m["assertIsSubclass"] = __utM("assertIsSubclass", ["cls", "superclass", "msg"], 2, [null]) { self, v ->
+    try {
+      if (__utIsSubclass(v[0], v[1])) { return@__utM null }
+    } catch (e : PyError) {
+      if (e.exc.cls.isSubtype(pyTypeErrorType) and !(v[0] is PyType)) { throw __utFailWith(self, v[2], "${pyRepr(v[0])} is not a class") }
+      throw e
+    }
+    val any = v[1] is PyTuple ? "any of " : ""
+    throw __utFailWith(self, v[2], "${pyRepr(v[0])} is not a subclass of $any${pyRepr(v[1])}")
+  }
+  m["assertNotIsSubclass"] = __utM("assertNotIsSubclass", ["cls", "superclass", "msg"], 2, [null]) { self, v ->
+    try {
+      if (!__utIsSubclass(v[0], v[1])) { return@__utM null }
+    } catch (e : PyError) {
+      if (e.exc.cls.isSubtype(pyTypeErrorType) and !(v[0] is PyType)) { throw __utFailWith(self, v[2], "${pyRepr(v[0])} is not a class") }
+      throw e
+    }
+    var sup = v[1]
+    if (sup is PyTuple) {
+      for x in (sup as PyTuple).items {
+        if (__utIsSubclass(v[0], x)) {
+          sup = x
+          break
+        }
+      }
+    }
+    throw __utFailWith(self, v[2], "${pyRepr(v[0])} is a subclass of ${pyRepr(sup)}")
+  }
+  m["assertHasAttr"] = __utM("assertHasAttr", ["obj", "name", "msg"], 2, [null]) { self, v ->
+    if (!pyTruth(pyHasAttr(v[0], v[1]))) { throw __utFailWith(self, v[2], __utHasAttrMessage(v[0], v[1], "has no attribute")) }
+    null
+  }
+  m["assertNotHasAttr"] = __utM("assertNotHasAttr", ["obj", "name", "msg"], 2, [null]) { self, v ->
+    if (pyTruth(pyHasAttr(v[0], v[1]))) { throw __utFailWith(self, v[2], __utHasAttrMessage(v[0], v[1], "has unexpected attribute")) }
+    null
+  }
+  m["assertRaisesRegex"] = pyLibMethod("TestCase", "assertRaisesRegex") { self, a ->
+    if (a.pos.size < 2) { throw pyTypeError("TestCase.assertRaisesRegex() missing required positional arguments") }
+    __utHandle(pyCall3(__utRaisesType, a.pos[0], self, a.pos[1]), "assertRaisesRegex", a.pos[2..], __utKw(a))
+  }
+  m["assertWarnsRegex"] = pyLibMethod("TestCase", "assertWarnsRegex") { self, a ->
+    if (a.pos.size < 2) { throw pyTypeError("TestCase.assertWarnsRegex() missing required positional arguments") }
+    __utHandle(pyCall3(__utWarnsType, a.pos[0], self, a.pos[1]), "assertWarnsRegex", a.pos[2..], __utKw(a))
+  }
+  m["assertRegex"] = __utM("assertRegex", ["text", "expected_regex", "msg"], 2, [null]) { self, v ->
+    var regex = v[1]
+    if (regex is string or regex is Bytes) {
+      if (!pyTruth(regex)) { throw pyRaise(pyCall1(pyAssertionErrorType, "expected_regex must not be empty.")) }
+      regex = pyCallM1(__utMod("re"), "compile", regex)
+    }
+    if (pyCallM1(regex, "search", v[0]) == null) {
+      throw __utRaiseWith(self, v[2], "Regex didn't match: ${pyRepr(pyGetAttr(regex, "pattern"))} not found in ${pyRepr(v[0])}")
+    }
+    null
+  }
+  m["assertNotRegex"] = __utM("assertNotRegex", ["text", "unexpected_regex", "msg"], 2, [null]) { self, v ->
+    var regex = v[1]
+    if (regex is string or regex is Bytes) { regex = pyCallM1(__utMod("re"), "compile", regex) }
+    val match = pyCallM1(regex, "search", v[0])
+    if (match != null) {
+      val part = pyGetItem(v[0], PySlice(pyCallM0(match, "start"), pyCallM0(match, "end"), null))
+      throw __utRaiseWith(self, v[2], "Regex matched: ${pyRepr(part)} matches ${pyRepr(pyGetAttr(regex, "pattern"))} in ${pyRepr(v[0])}")
+    }
+    null
+  }
+  m["_tail_type_check"] = __utM("_tail_type_check", ["s", "tails", "msg"], 3, []) { self, v -> __utTailTypeCheck(self, v[0], v[1], v[2]); null }
+  m["assertStartsWith"] = __utM("assertStartsWith", ["s", "prefix", "msg"], 2, [null]) { self, v ->
+    if (__utTail(self, v[0], v[1], v[2], "startswith")) { return@__utM null }
+    val any = v[1] is PyTuple ? "any of " : ""
+    throw __utFailWith(self, v[2], "${__utSafeRepr(v[0], true)} doesn't start with $any${__utSafeRepr(v[1])}")
+  }
+  m["assertNotStartsWith"] = __utM("assertNotStartsWith", ["s", "prefix", "msg"], 2, [null]) { self, v ->
+    __utNotTail(self, v[0], v[1], v[2], "startswith", "starts with")
+    null
+  }
+  m["assertEndsWith"] = __utM("assertEndsWith", ["s", "suffix", "msg"], 2, [null]) { self, v ->
+    if (__utTail(self, v[0], v[1], v[2], "endswith")) { return@__utM null }
+    val any = v[1] is PyTuple ? "any of " : ""
+    throw __utFailWith(self, v[2], "${__utSafeRepr(v[0], true)} doesn't end with $any${__utSafeRepr(v[1])}")
+  }
+  m["assertNotEndsWith"] = __utM("assertNotEndsWith", ["s", "suffix", "msg"], 2, [null]) { self, v ->
+    __utNotTail(self, v[0], v[1], v[2], "endswith", "ends with")
+    null
+  }
+  return m
+}
+
+internal lazy val __utCaseType : PyType = pyLibClass("TestCase", "unittest.case", [pyObjectType], __utCaseMembers())
+
+// subTest's context: the part of the test inside it reported as a subtest of its own.
+internal lazy val __utSubTestContextType : PyType = pyLibClass("_SubTestContext", "unittest.case", [pyObjectType], {
+  "__enter__": pyLibMethod("_SubTestContext", "__enter__") { self, a ->
+    val case = pyGetAttr(self, "_case")
+    val outcome = __utOutcomeOf(case)
+    __utSet(self, "_active", false)
+    if (outcome == null or !outcome!!.supportsSubtests) { return@pyLibMethod null }
+    val parent = pyGetAttr(case, "_subtest")
+    __utSet(self, "_parent", parent)
+    val params = parent == null ? pyCall1(pyGetAttr(__utMod("collections"), "ChainMap"), pyGetAttr(self, "_params"))
+                                : pyCallM1(pyGetAttr(parent, "params"), "new_child", pyGetAttr(self, "_params"))
+    __utSet(case, "_subtest", pyCall3(__utSubTestType, case, pyGetAttr(self, "_msg"), params))
+    __utSet(self, "_old", outcome!!.success)
+    outcome!!.success = true
+    __utSet(self, "_active", true)
+    null
+  },
+  "__exit__": pyLibMethod("_SubTestContext", "__exit__") { self, a ->
+    if (!pyTruth(pyGetAttr(self, "_active"))) { return@pyLibMethod false }
+    val case = pyGetAttr(self, "_case")
+    val outcome = __utOutcomeOf(case)!!
+    val old = pyTruth(pyGetAttr(self, "_old"))
+    val sub = pyGetAttr(case, "_subtest")
+    try {
+      val e = a.pos[1]
+      if (e is PyExc and (e as PyExc).cls.isSubtype(pyKeyboardInterruptType)) {
+        outcome.success = outcome.success and old
+        return@pyLibMethod false
+      }
+      outcome.handled(sub, true, e is PyExc ? e as PyExc : null)
+      outcome.success = outcome.success and old
+      val result = outcome.result
+      if (!outcome.success) {
+        if (result != null and pyTruth(pyGetAttrOr(result, "failfast", false))) { throw pyRaise(pyCall0(__utShouldStopType)) }
+      } else if (outcome.expectedFailure != null) {
+        throw pyRaise(pyCall0(__utShouldStopType))
+      }
+    } finally {
+      __utSet(case, "_subtest", pyGetAttr(self, "_parent"))
+    }
+    true
+  },
+})
+
+internal lazy val __utFunctionCaseType : PyType = pyLibClass("FunctionTestCase", "unittest.case", [__utCaseType], {
+  "__init__": pyLibMethod("FunctionTestCase", "__init__") { self, a ->
+    val v = __apArgs(a, "FunctionTestCase.__init__", ["testFunc", "setUp", "tearDown", "description"], 1, [null, null, null])
+    __utCaseInit(self, "runTest")
+    __utSet(self, "_setUpFunc", v[1])
+    __utSet(self, "_tearDownFunc", v[2])
+    __utSet(self, "_testFunc", v[0])
+    __utSet(self, "_description", v[3])
+    null
+  },
+  "setUp": pyLibMethod("FunctionTestCase", "setUp") { self, a ->
+    val f = pyGetAttr(self, "_setUpFunc")
+    if (f != null) { pyCall0(f) }
+    null
+  },
+  "tearDown": pyLibMethod("FunctionTestCase", "tearDown") { self, a ->
+    val f = pyGetAttr(self, "_tearDownFunc")
+    if (f != null) { pyCall0(f) }
+    null
+  },
+  "runTest": pyLibMethod("FunctionTestCase", "runTest") { self, a -> pyCall0(pyGetAttr(self, "_testFunc")); null },
+  "id": pyLibMethod("FunctionTestCase", "id") { self, a -> pyGetAttr(pyGetAttr(self, "_testFunc"), "__name__") },
+  "__eq__": pyLibMethod("FunctionTestCase", "__eq__") { self, a ->
+    val other = a.pos[0]
+    if (!__utIsInstance(other, pyTypeOf(self))) { return@pyLibMethod pyNotImplemented }
+    ["_setUpFunc", "_tearDownFunc", "_testFunc", "_description"].all { pyTruth(pyEq(pyGetAttr(self, it), pyGetAttr(other, it))) }
+  },
+  "__hash__": pyLibMethod("FunctionTestCase", "__hash__") { self, a ->
+    pyHash(PyTuple([pyTypeOf(self), pyGetAttr(self, "_setUpFunc"), pyGetAttr(self, "_tearDownFunc"), pyGetAttr(self, "_testFunc"), pyGetAttr(self, "_description")]))
+  },
+  "__str__": pyLibMethod("FunctionTestCase", "__str__") { self, a ->
+    "${__utStrclass(pyTypeOf(self))} (${pyStr(pyGetAttr(pyGetAttr(self, "_testFunc"), "__name__"))})"
+  },
+  "__repr__": pyLibMethod("FunctionTestCase", "__repr__") { self, a -> "<${__utStrclass(pyTypeOf(self))} tec=${pyStr(pyGetAttr(self, "_testFunc"))}>" },
+  "shortDescription": pyLibMethod("FunctionTestCase", "shortDescription") { self, a ->
+    val d = pyGetAttr(self, "_description")
+    if (d != null) { return@pyLibMethod d }
+    val doc = pyGetAttrOr(pyGetAttr(self, "_testFunc"), "__doc__", null)
+    if (!pyTruth(doc)) { return@pyLibMethod null }
+    val first = pyCallM0(pyIterable(pyCallM1(doc, "split", "\n"))[0], "strip")
+    pyTruth(first) ? first : null
+  },
+})
+
+internal lazy val __utSubTestType : PyType = pyLibClass("_SubTest", "unittest.case", [__utCaseType], {
+  "__init__": pyLibMethod("_SubTest", "__init__") { self, a ->
+    val v = __apArgs(a, "_SubTest.__init__", ["test_case", "message", "params"], 3, [])
+    __utCaseInit(self, "runTest")
+    __utSet(self, "_message", v[1])
+    __utSet(self, "test_case", v[0])
+    __utSet(self, "params", v[2])
+    __utSet(self, "failureException", pyGetAttr(v[0], "failureException"))
+    null
+  },
+  "runTest": pyLibMethod("_SubTest", "runTest") { self, a -> throw pyError(pyNotImplementedErrorType, "subtests cannot be run directly") },
+  "_subDescription": pyLibMethod("_SubTest", "_subDescription") { self, a -> __utSubDescription(self) },
+  "id": pyLibMethod("_SubTest", "id") { self, a -> "${pyStr(pyCallM0(pyGetAttr(self, "test_case"), "id"))} ${__utSubDescription(self)}" },
+  "shortDescription": pyLibMethod("_SubTest", "shortDescription") { self, a -> pyCallM0(pyGetAttr(self, "test_case"), "shortDescription") },
+  "__str__": pyLibMethod("_SubTest", "__str__") { self, a -> "${pyStr(pyGetAttr(self, "test_case"))} ${__utSubDescription(self)}" },
+})
+
+internal fun __utSubDescription(self : any?) : string {
+  val parts : open List<string> = []
+  val message = pyGetAttr(self, "_message")
+  if (message !== __utSentinel) { parts.add("[" + pyStr(pyCall1(pyBuiltin("format"), message)) + "]") }
+  val params = pyGetAttr(self, "params")
+  if (pyTruth(params)) {
+    val seen : open List<any?> = []
+    val items : open List<string> = []
+    for mapping in pyIterable(pyGetAttr(params, "maps")) {
+      for k in pyIterable(mapping) {
+        if (seen.any { pyTruth(pyEq(it, k)) }) { continue }
+        seen.add(k)
+        items.add("${pyStr(pyCall1(pyBuiltin("format"), k))}=${pyRepr(pyGetItem(params, k))}")
+      }
+    }
+    parts.add("(" + items.join(", ") + ")")
+  }
+  return parts.isEmpty() ? "(<subtest>)" : parts.join(" ")
+}
+
+// ---- Module cleanups ----
+
+internal val __utModuleCleanups : open List<any?> = []
+
+internal fun __utDoModuleCleanups() {
+  val exceptions : open List<PyError> = []
+  while (__utModuleCleanups.isNotEmpty()) {
+    val entry = __utModuleCleanups.removeAt(__utModuleCleanups.size - 1)
+    try {
+      __utCallSaved(entry)
+    } catch (t : Throwable) {
+      val e = pyCaught(t)
+      if (!e.cls.isSubtype(pyExceptionType)) { throw __utAgain(t, e) }
+      exceptions.add(__utAgain(t, e))
+    }
+  }
+  if (exceptions.isNotEmpty()) { throw exceptions[0] }
+}
+
+internal val __utAddModuleCleanup : PyBuiltin = __pyB("addModuleCleanup") { a ->
+  if (a.pos.isEmpty()) { throw pyTypeError("addModuleCleanup() missing 1 required positional argument: 'function'") }
+  __utModuleCleanups.add(PyTuple([a.pos[0], PyTuple(a.pos[1..]), __utKw(a)]))
+  null
+}
+
+// ---- Suites ----
+
+internal fun __utIsNotSuite(test : any?) : bool {
+  try {
+    pyIter(test)
+  } catch (e : PyError) {
+    if (e.exc.cls.isSubtype(pyTypeErrorType)) { return true }
+    throw e
+  }
+  return false
+}
+
+internal fun __utCallIfExists(parent : any?, attr : string) {
+  val f = pyGetAttrOr(parent, attr, null)
+  if (f != null) { pyCall0(f) }
+}
+
+internal fun __utAddLevelException(self : any?, result : any?, exc : PyExc, errorName : string, info : any?) {
+  val error = pyCall1(__utErrorHolderType, errorName)
+  val addSkip = pyGetAttrOr(result, "addSkip", null)
+  if (addSkip != null and exc.cls.isSubtype(__utSkipTestType)) {
+    pyCall2(addSkip, error, pyStr(exc))
+  } else if (!pyTruth(info)) {
+    pyCallM2(result, "addError", error, __utExcInfo(exc))
+  } else {
+    pyCallM2(result, "addError", error, info)
+  }
+}
+
+internal fun __utLevelException(self : any?, result : any?, exc : PyExc, method : string, parent : string, info : any? = null) {
+  pyCallV(pyGetAttr(self, "_addClassOrModuleLevelException"), [result, exc, "$method ($parent)", info], null)
+}
+
+internal fun __utIsDebug(result : any?) : bool => __utIsInstance(result, __utDebugResultType)
+
+// The fixture `call` run: an exception of the kind Exception reported by `report` (raised again
+// for a debug run), anything else raised.
+internal fun __utFixture(result : any?, call : () -> unit, report : (PyExc) -> unit) : bool {
+  try {
+    call()
+  } catch (t : Throwable) {
+    val e = __utCaught(t)
+    if (!e.cls.isSubtype(pyExceptionType) or __utIsDebug(result)) { throw __utAgain(t, e) }
+    report(e)
+    return false
+  }
+  return true
+}
+
+internal fun __utHandleClassSetUp(self : any?, test : any?, result : any?) {
+  val previous = pyGetAttrOr(result, "_previousTestClass", null)
+  val current = pyTypeOf(test)
+  if (pyTruth(pyEq(current, previous))) { return }
+  if (pyTruth(pyGetAttr(result, "_moduleSetUpFailed"))) { return }
+  if (pyTruth(pyGetAttrOr(current, "__unittest_skip__", false))) { return }
+  var failed = false
+  __utSet(current, "_classSetupFailed", false)
+  val setUpClass = pyGetAttrOr(current, "setUpClass", null)
+  val doClassCleanups = pyGetAttrOr(current, "doClassCleanups", null)
+  if (setUpClass == null) { return }
+  __utCallIfExists(result, "_setupStdout")
+  try {
+    val className = __utStrclass(current)
+    __utFixture(result, { pyCall0(setUpClass) }) { e ->
+      failed = true
+      __utSet(current, "_classSetupFailed", true)
+      __utLevelException(self, result, e, "setUpClass", className)
+    }
+    if (failed and doClassCleanups != null) {
+      pyCall0(doClassCleanups)
+      for info in pyIterable(pyGetAttr(current, "tearDown_exceptions")) {
+        __utLevelException(self, result, pyIterable(info)[1] as PyExc, "setUpClass", className, info)
+      }
+    }
+  } finally {
+    __utCallIfExists(result, "_restoreStdout")
+  }
+}
+
+internal fun __utPreviousModule(result : any?) : any? {
+  val previous = pyGetAttrOr(result, "_previousTestClass", null)
+  return previous == null ? null : pyGetAttr(previous, "__module__")
+}
+
+internal fun __utModuleNamed(name : any?) : any? => pyCallM2(pyGetAttr(__utSys(), "modules"), "get", name, null)
+
+internal fun __utHandleModuleFixture(self : any?, test : any?, result : any?) {
+  val previous = __utPreviousModule(result)
+  val current = pyGetAttr(pyTypeOf(test), "__module__")
+  if (pyTruth(pyEq(current, previous))) { return }
+  pyCallM1(self, "_handleModuleTearDown", result)
+  __utSet(result, "_moduleSetUpFailed", false)
+  val module = __utModuleNamed(current)
+  if (module == null) { return }
+  val setUpModule = pyGetAttrOr(module, "setUpModule", null)
+  if (setUpModule == null) { return }
+  __utCallIfExists(result, "_setupStdout")
+  try {
+    __utFixture(result, { pyCall0(setUpModule) }) { e ->
+      __utSet(result, "_moduleSetUpFailed", true)
+      __utLevelException(self, result, e, "setUpModule", pyStr(current))
+    }
+    if (pyTruth(pyGetAttr(result, "_moduleSetUpFailed"))) {
+      __utFixture(result, { __utDoModuleCleanups() }) { e -> __utLevelException(self, result, e, "setUpModule", pyStr(current)) }
+    }
+  } finally {
+    __utCallIfExists(result, "_restoreStdout")
+  }
+}
+
+internal fun __utHandleModuleTearDown(self : any?, result : any?) {
+  val previous = __utPreviousModule(result)
+  if (previous == null) { return }
+  if (pyTruth(pyGetAttr(result, "_moduleSetUpFailed"))) { return }
+  val module = __utModuleNamed(previous)
+  if (module == null) { return }
+  __utCallIfExists(result, "_setupStdout")
+  try {
+    val tearDownModule = pyGetAttrOr(module, "tearDownModule", null)
+    if (tearDownModule != null) {
+      __utFixture(result, { pyCall0(tearDownModule) }) { e -> __utLevelException(self, result, e, "tearDownModule", pyStr(previous)) }
+    }
+    __utFixture(result, { __utDoModuleCleanups() }) { e -> __utLevelException(self, result, e, "tearDownModule", pyStr(previous)) }
+  } finally {
+    __utCallIfExists(result, "_restoreStdout")
+  }
+}
+
+internal fun __utTearDownPreviousClass(self : any?, test : any?, result : any?) {
+  val previous = pyGetAttrOr(result, "_previousTestClass", null)
+  val current = test == null ? null : pyTypeOf(test)
+  if (pyTruth(pyEq(current, previous)) or previous == null) { return }
+  if (pyTruth(pyGetAttrOr(previous, "_classSetupFailed", false))) { return }
+  if (pyTruth(pyGetAttrOr(result, "_moduleSetUpFailed", false))) { return }
+  if (pyTruth(pyGetAttrOr(previous, "__unittest_skip__", false))) { return }
+  val tearDownClass = pyGetAttrOr(previous, "tearDownClass", null)
+  val doClassCleanups = pyGetAttrOr(previous, "doClassCleanups", null)
+  if (tearDownClass == null and doClassCleanups == null) { return }
+  __utCallIfExists(result, "_setupStdout")
+  try {
+    val className = __utStrclass(previous)
+    if (tearDownClass != null) {
+      __utFixture(result, { pyCall0(tearDownClass) }) { e -> __utLevelException(self, result, e, "tearDownClass", className) }
+    }
+    if (doClassCleanups != null) {
+      pyCall0(doClassCleanups)
+      for info in pyIterable(pyGetAttr(previous, "tearDown_exceptions")) {
+        if (__utIsDebug(result)) { throw pyRaise(pyIterable(info)[1]) }
+        __utLevelException(self, result, pyIterable(info)[1] as PyExc, "tearDownClass", className, info)
+      }
+    }
+  } finally {
+    __utCallIfExists(result, "_restoreStdout")
+  }
+}
+
+internal fun __utRemoveTestAt(self : any?, index : int) {
+  val tests = pyGetAttr(self, "_tests")
+  val test = pyGetItem(tests, index)
+  if (pyTruth(pyHasAttr(test, "countTestCases"))) {
+    __utSet(self, "_removed_tests", pyAdd(pyGetAttr(self, "_removed_tests"), pyCallM0(test, "countTestCases")))
+  }
+  pySetItem(tests, index, null)
+}
+
+internal lazy val __utBaseSuiteType : PyType = pyLibClass("BaseTestSuite", "unittest.suite", [pyObjectType], {
+  "_cleanup": true,
+  "__init__": pyLibMethod("BaseTestSuite", "__init__") { self, a ->
+    val tests = __apArgs(a, "BaseTestSuite.__init__", ["tests"], 0, [PyTuple([])])[0]
+    __utSet(self, "_tests", pyNewList([]))
+    __utSet(self, "_removed_tests", 0)
+    pyCallM1(self, "addTests", tests)
+    null
+  },
+  "__repr__": pyLibMethod("BaseTestSuite", "__repr__") { self, a ->
+    "<${__utStrclass(pyTypeOf(self))} tests=${pyRepr(pyNewList(pyIterable(self).toOpenList()))}>"
+  },
+  "__eq__": pyLibMethod("BaseTestSuite", "__eq__") { self, a ->
+    val other = a.pos[0]
+    if (!__utIsInstance(other, pyTypeOf(self))) { return@pyLibMethod pyNotImplemented }
+    pyEq(pyNewList(pyIterable(self).toOpenList()), pyNewList(pyIterable(other).toOpenList()))
+  },
+  "__iter__": pyLibMethod("BaseTestSuite", "__iter__") { self, a -> pyIter(pyGetAttr(self, "_tests")) },
+  "countTestCases": pyLibMethod("BaseTestSuite", "countTestCases") { self, a ->
+    var cases = pyGetAttr(self, "_removed_tests")
+    for test in pyIterable(self) {
+      if (pyTruth(test)) { cases = pyAdd(cases, pyCallM0(test, "countTestCases")) }
+    }
+    cases
+  },
+  "addTest": pyLibMethod("BaseTestSuite", "addTest") { self, a ->
+    val test = a.pos[0]
+    if (!pyTruth(pyCallable(test))) { throw pyTypeError("${pyRepr(test)} is not callable") }
+    if (test is PyType and (__utIsSubclass(test, PyTuple([__utCaseType, __utSuiteType])))) {
+      throw pyTypeError("TestCases and TestSuites must be instantiated before passing them to addTest()")
+    }
+    pyCallM1(pyGetAttr(self, "_tests"), "append", test)
+    null
+  },
+  "addTests": pyLibMethod("BaseTestSuite", "addTests") { self, a ->
+    val tests = a.pos[0]
+    if (tests is string) { throw pyTypeError("tests must be an iterable of tests, not a string") }
+    for test in pyIterable(tests) { pyCallM1(self, "addTest", test) }
+    null
+  },
+  "run": pyLibMethod("BaseTestSuite", "run") { self, a ->
+    val result = a.pos[0]
+    for (index, test) in pyIterable(self).withIndex() {
+      if (pyTruth(pyGetAttr(result, "shouldStop"))) { break }
+      pyCall1(test, result)
+      if (pyTruth(pyGetAttr(self, "_cleanup"))) { pyCallM1(self, "_removeTestAtIndex", index) }
+    }
+    result
+  },
+  "_removeTestAtIndex": pyLibMethod("BaseTestSuite", "_removeTestAtIndex") { self, a -> __utRemoveTestAt(self, pyIndex(a.pos[0])); null },
+  "__call__": pyLibMethod("BaseTestSuite", "__call__") { self, a -> pyCallEx(pyGetAttr(self, "run"), a.pos, [null, __utKw(a)]) },
+  "debug": pyLibMethod("BaseTestSuite", "debug") { self, a ->
+    for test in pyIterable(self) { pyCallM0(test, "debug") }
+    null
+  },
+})
+
+internal fun __utSuiteRun(self : any?, result : any?, debug : bool) : any? {
+  var topLevel = false
+  if (pyGetAttrOr(result, "_testRunEntered", false) == false) {
+    __utSet(result, "_testRunEntered", true)
+    topLevel = true
+  }
+  for (index, test) in pyIterable(self).withIndex() {
+    if (pyTruth(pyGetAttr(result, "shouldStop"))) { break }
+    if (__utIsNotSuite(test)) {
+      pyCallM2(self, "_tearDownPreviousClass", test, result)
+      pyCallM2(self, "_handleModuleFixture", test, result)
+      pyCallM2(self, "_handleClassSetUp", test, result)
+      __utSet(result, "_previousTestClass", pyTypeOf(test))
+      if (pyTruth(pyGetAttrOr(pyTypeOf(test), "_classSetupFailed", false)) or pyTruth(pyGetAttrOr(result, "_moduleSetUpFailed", false))) { continue }
+    }
+    if (!debug) { pyCall1(test, result) } else { pyCallM0(test, "debug") }
+    if (pyTruth(pyGetAttr(self, "_cleanup"))) { pyCallM1(self, "_removeTestAtIndex", index) }
+  }
+  if (topLevel) {
+    pyCallM2(self, "_tearDownPreviousClass", null, result)
+    pyCallM1(self, "_handleModuleTearDown", result)
+    __utSet(result, "_testRunEntered", false)
+  }
+  return result
+}
+
+internal lazy val __utSuiteType : PyType = pyLibClass("TestSuite", "unittest.suite", [__utBaseSuiteType], {
+  "run": pyLibMethod("TestSuite", "run") { self, a ->
+    val v = __apArgs(a, "TestSuite.run", ["result", "debug"], 1, [false])
+    __utSuiteRun(self, v[0], pyTruth(v[1]))
+  },
+  "debug": pyLibMethod("TestSuite", "debug") { self, a -> __utSuiteRun(self, pyCall0(__utDebugResultType), true); null },
+  "_handleClassSetUp": pyLibMethod("TestSuite", "_handleClassSetUp") { self, a -> __utHandleClassSetUp(self, a.pos[0], a.pos[1]); null },
+  "_get_previous_module": pyLibMethod("TestSuite", "_get_previous_module") { self, a -> __utPreviousModule(a.pos[0]) },
+  "_handleModuleFixture": pyLibMethod("TestSuite", "_handleModuleFixture") { self, a -> __utHandleModuleFixture(self, a.pos[0], a.pos[1]); null },
+  "_createClassOrModuleLevelException": pyLibMethod("TestSuite", "_createClassOrModuleLevelException") { self, a ->
+    val v = __apArgs(a, "TestSuite._createClassOrModuleLevelException", ["result", "exc", "method_name", "parent", "info"], 4, [null])
+    pyCallV(pyGetAttr(self, "_addClassOrModuleLevelException"), [v[0], v[1], "${pyStr(v[2])} (${pyStr(v[3])})", v[4]], null)
+    null
+  },
+  "_addClassOrModuleLevelException": pyLibMethod("TestSuite", "_addClassOrModuleLevelException") { self, a ->
+    val v = __apArgs(a, "TestSuite._addClassOrModuleLevelException", ["result", "exception", "errorName", "info"], 3, [null])
+    __utAddLevelException(self, v[0], v[1] as PyExc, pyStr(v[2]), v[3])
+    null
+  },
+  "_handleModuleTearDown": pyLibMethod("TestSuite", "_handleModuleTearDown") { self, a -> __utHandleModuleTearDown(self, a.pos[0]); null },
+  "_tearDownPreviousClass": pyLibMethod("TestSuite", "_tearDownPreviousClass") { self, a -> __utTearDownPreviousClass(self, a.pos[0], a.pos[1]); null },
+})
+
+internal lazy val __utErrorHolderType : PyType = pyLibClass("_ErrorHolder", "unittest.suite", [pyObjectType], {
+  "failureException": null,
+  "__init__": pyLibMethod("_ErrorHolder", "__init__") { self, a -> __utSet(self, "description", a.pos[0]); null },
+  "id": pyLibMethod("_ErrorHolder", "id") { self, a -> pyGetAttr(self, "description") },
+  "shortDescription": pyLibMethod("_ErrorHolder", "shortDescription") { self, a -> null },
+  "__repr__": pyLibMethod("_ErrorHolder", "__repr__") { self, a -> "<ErrorHolder description=${pyRepr(pyGetAttr(self, "description"))}>" },
+  "__str__": pyLibMethod("_ErrorHolder", "__str__") { self, a -> pyCallM0(self, "id") },
+  "run": pyLibMethod("_ErrorHolder", "run") { self, a -> null },
+  "__call__": pyLibMethod("_ErrorHolder", "__call__") { self, a -> pyCallM1(self, "run", a.pos[0]) },
+  "countTestCases": pyLibMethod("_ErrorHolder", "countTestCases") { self, a -> 0 },
+})
+
+internal lazy val __utDebugResultType : PyType = pyLibClass("_DebugResult", "unittest.suite", [pyObjectType], {
+  "_previousTestClass": null,
+  "_moduleSetUpFailed": false,
+  "shouldStop": false,
+})
+
+// ---- The loader ----
+
+internal fun __utIsTestCaseClass(obj : any?) : bool =>
+  obj is PyType and (obj as PyType).isSubtype(__utCaseType) and obj !== __utCaseType and obj !== __utFunctionCaseType
+
+internal lazy val __utFailedTestType : PyType = pyLibClass("_FailedTest", "unittest.loader", [__utCaseType], {
+  "_testMethodName": null,
+  "__init__": pyLibMethod("_FailedTest", "__init__") { self, a ->
+    __utSet(self, "_exception", a.pos[1])
+    __utCaseInit(self, a.pos[0])
+    null
+  },
+  "__getattr__": pyLibMethod("_FailedTest", "__getattr__") { self, a ->
+    val name = a.pos[0]
+    if (pyTruth(pyNe(name, pyGetAttr(self, "_testMethodName")))) {
+      throw pyAttributeError("'super' object has no attribute '__getattr__'", self, "__getattr__")
+    }
+    val exception = pyGetAttr(self, "_exception")
+    __pyB("testFailure") { b -> throw pyRaise(exception) }
+  },
+})
+
+internal fun __utFailedTest(self : any?, name : any?, exception : any?, message : string) : any? {
+  pyCallM1(pyGetAttr(self, "errors"), "append", message)
+  return pyCall1(pyGetAttr(self, "suiteClass"), PyTuple([pyCall2(__utFailedTestType, name, exception)]))
+}
+
+internal fun __utFormatExc(e : PyExc) : string => pyFormatException(e, []).join("\n") + "\n"
+
+internal fun __utTestCaseNames(self : any?, cls : any?) : any? {
+  val prefix = pyStr(pyGetAttr(self, "testMethodPrefix"))
+  val patterns = pyGetAttr(self, "testNamePatterns")
+  val names : open List<any?> = []
+  for n in pyIterable(pyDir(cls)) {
+    val name = pyStr(n)
+    if (!name.startsWith(prefix)) { continue }
+    if (!pyTruth(pyCallable(pyGetAttr(cls, name)))) { continue }
+    if (patterns != null) {
+      val full = "${pyStr(pyGetAttr(cls, "__module__"))}.${pyStr(pyGetAttr(cls, "__qualname__"))}.$name"
+      val fnmatch = __utMod("fnmatch")
+      if (!pyIterable(patterns).any { pyTruth(pyCallM2(fnmatch, "fnmatchcase", full, it)) }) { continue }
+    }
+    names.add(name)
+  }
+  val list = pyNewList(names)
+  val sorter = pyGetAttr(self, "sortTestMethodsUsing")
+  if (pyTruth(sorter)) { pyCallV(pyGetAttr(list, "sort"), [pyCallM1(__utMod("functools"), "cmp_to_key", sorter)], ["key"]) }
+  return list
+}
+
+internal fun __utLoadFromTestCase(self : any?, cls : any?) : any? {
+  if (__utIsSubclass(cls, __utSuiteType)) {
+    throw pyTypeError("Test cases should not be derived from TestSuite. Maybe you meant to derive from TestCase?")
+  }
+  var names : List<any?> = []
+  if (cls !== __utCaseType and cls !== __utFunctionCaseType) {
+    names = pyIterable(pyCallM1(self, "getTestCaseNames", cls))
+    if (names.isEmpty() and pyTruth(pyHasAttr(cls, "runTest"))) { names = ["runTest"] }
+  }
+  return pyCall1(pyGetAttr(self, "suiteClass"), pyNewList(names.map { pyCall1(cls, it) }.toOpenList()))
+}
+
+internal fun __utLoadFromModule(self : any?, module : any?, pattern : any?) : any? {
+  val tests : open List<any?> = []
+  for name in pyIterable(pyDir(module)) {
+    val obj = pyGetAttr(module, pyStr(name))
+    if (__utIsTestCaseClass(obj)) { tests.add(pyCallM1(self, "loadTestsFromTestCase", obj)) }
+  }
+  val loadTests = pyGetAttrOr(module, "load_tests", null)
+  val suite = pyCall1(pyGetAttr(self, "suiteClass"), pyNewList(tests))
+  if (loadTests != null) {
+    try {
+      return pyCallV(loadTests, [self, suite, pattern], null)
+    } catch (t : Throwable) {
+      val e = __utCaught(t)
+      if (!e.cls.isSubtype(pyExceptionType)) { throw __utAgain(t, e) }
+      return __utFailedTest(self, pyGetAttr(module, "__name__"), e, "Failed to call load_tests:\n${__utFormatExc(e)}")
+    }
+  }
+  return suite
+}
+
+internal fun __utLoadFromName(self : any?, name : string, moduleIn : any?) : any? {
+  var parts : List<string> = name.split(".")
+  var module = moduleIn
+  var errorCase : any? = null
+  var errorMessage : string? = null
+  if (module == null) {
+    val copy : open List<string> = parts.toOpenList()
+    while (copy.isNotEmpty()) {
+      try {
+        module = pyImport(copy.join("."), 0, pyNoModule)
+        break
+      } catch (t : Throwable) {
+        val e = __utCaught(t)
+        if (!e.cls.isSubtype(pyImportErrorType)) { throw __utAgain(t, e) }
+        val next = copy.removeAt(copy.size - 1)
+        val message = "Failed to import test module: $next\n${__utFormatExc(e)}"
+        errorCase = pyCall1(pyGetAttr(self, "suiteClass"), PyTuple([pyCall2(__utFailedTestType, next, pyCall1(pyImportErrorType, message))]))
+        errorMessage = message
+        if (copy.isEmpty()) {
+          pyCallM1(pyGetAttr(self, "errors"), "append", message)
+          return errorCase
+        }
+      }
+    }
+    parts = parts[1..]
+  }
+  var obj = module
+  var parent : any? = null
+  for part in parts {
+    val next = pyGetAttrOr(obj, part, pyUnbound)
+    if (next === pyUnbound) {
+      if (pyGetAttrOr(obj, "__path__", null) != null and errorCase != null) {
+        pyCallM1(pyGetAttr(self, "errors"), "append", errorMessage)
+        return errorCase
+      }
+      var e : PyExc? = null
+      try {
+        pyGetAttr(obj, part)
+      } catch (t : Throwable) {
+        e = __utCaught(t)
+      }
+      return __utFailedTest(self, part, e, "Failed to access attribute:\n${__utFormatExc(e!!)}")
+    }
+    parent = obj
+    obj = next
+  }
+  if (obj is PyModule) { return pyCallM1(self, "loadTestsFromModule", obj) }
+  if (__utIsTestCaseClass(obj)) { return pyCallM1(self, "loadTestsFromTestCase", obj) }
+  val functionType = pyGetAttr(__utMod("types"), "FunctionType")
+  if (__utIsInstance(obj, functionType) and parent is PyType and (parent as PyType).isSubtype(__utCaseType)) {
+    val method = parts[parts.size - 1]
+    val inst = pyCall1(parent, method)
+    if (!__utIsInstance(pyGetAttr(inst, method), functionType)) { return pyCall1(pyGetAttr(self, "suiteClass"), pyNewList([inst])) }
+  } else if (__utIsInstance(obj, __utSuiteType)) {
+    return obj
+  }
+  if (pyTruth(pyCallable(obj))) {
+    val test = pyCall0(obj)
+    if (__utIsInstance(test, __utSuiteType)) { return test }
+    if (__utIsInstance(test, __utCaseType)) { return pyCall1(pyGetAttr(self, "suiteClass"), pyNewList([test])) }
+    throw pyTypeError("calling ${pyStr(obj)} returned ${pyStr(test)}, not a test")
+  }
+  throw pyTypeError("don't know how to make test from: ${pyStr(obj)}")
+}
+
+internal lazy val __utLoaderType : PyType = pyLibClass("TestLoader", "unittest.loader", [pyObjectType], {
+  "testMethodPrefix": "test",
+  "sortTestMethodsUsing": PyStaticMethod(__utThreeWayCmp),
+  "testNamePatterns": null,
+  "suiteClass": __utSuiteType,
+  "_top_level_dir": null,
+  "__init__": pyLibMethod("TestLoader", "__init__") { self, a ->
+    __utSet(self, "errors", pyNewList([]))
+    __utSet(self, "_loading_packages", pyNewSet())
+    null
+  },
+  "loadTestsFromTestCase": pyLibMethod("TestLoader", "loadTestsFromTestCase") { self, a -> __utLoadFromTestCase(self, a.pos[0]) },
+  "loadTestsFromModule": pyLibMethod("TestLoader", "loadTestsFromModule") { self, a ->
+    if (a.pos.size != 1) { throw pyTypeError("TestLoader.loadTestsFromModule() takes 2 positional arguments but ${a.pos.size + 1} were given") }
+    a.only(["pattern"])
+    __utLoadFromModule(self, a.pos[0], a.get("pattern", null))
+  },
+  "loadTestsFromName": pyLibMethod("TestLoader", "loadTestsFromName") { self, a ->
+    val v = __apArgs(a, "TestLoader.loadTestsFromName", ["name", "module"], 1, [null])
+    __utLoadFromName(self, pyStr(v[0]), v[1])
+  },
+  "loadTestsFromNames": pyLibMethod("TestLoader", "loadTestsFromNames") { self, a ->
+    val v = __apArgs(a, "TestLoader.loadTestsFromNames", ["names", "module"], 1, [null])
+    val suites = pyIterable(v[0]).map { pyCallM2(self, "loadTestsFromName", it, v[1]) }
+    pyCall1(pyGetAttr(self, "suiteClass"), pyNewList(suites.toOpenList()))
+  },
+  "getTestCaseNames": pyLibMethod("TestLoader", "getTestCaseNames") { self, a -> __utTestCaseNames(self, a.pos[0]) },
+  "discover": pyLibMethod("TestLoader", "discover") { self, a ->
+    throw pyError(pyNotImplementedErrorType, "unittest's discover is not in Snippy: load the tests by name or from a module")
+  },
+})
+
+// ---- Results ----
+
+internal fun __utFailfast(self : any?) {
+  if (pyTruth(pyGetAttrOr(self, "failfast", false))) { pyCallM0(self, "stop") }
+}
+
+internal fun __utExcInfoToString(self : any?, err : any?, test : any?) : string {
+  val value = pyIterable(err)[1]
+  val lines : open List<string> = []
+  lines.add(value is PyExc ? __utFormatExc(value as PyExc) : pyStr(value) + "\n")
+  if (pyTruth(pyGetAttr(self, "buffer"))) {
+    val sys = __utSys()
+    var output = pyStr(pyCallM0(pyGetAttr(sys, "stdout"), "getvalue"))
+    var error = pyStr(pyCallM0(pyGetAttr(sys, "stderr"), "getvalue"))
+    if (output.isNotEmpty()) {
+      if (!output.endsWith("\n")) { output += "\n" }
+      lines.add("\nStdout:\n$output")
+    }
+    if (error.isNotEmpty()) {
+      if (!error.endsWith("\n")) { error += "\n" }
+      lines.add("\nStderr:\n$error")
+    }
+  }
+  return lines.join("")
+}
+
+internal fun __utSetupStdout(self : any?) {
+  if (!pyTruth(pyGetAttr(self, "buffer"))) { return }
+  if (pyGetAttr(self, "_stderr_buffer") == null) {
+    val io = __utMod("io")
+    __utSet(self, "_stderr_buffer", pyCall0(pyGetAttr(io, "StringIO")))
+    __utSet(self, "_stdout_buffer", pyCall0(pyGetAttr(io, "StringIO")))
+  }
+  val sys = __utSys()
+  __utSet(sys, "stdout", pyGetAttr(self, "_stdout_buffer"))
+  __utSet(sys, "stderr", pyGetAttr(self, "_stderr_buffer"))
+}
+
+internal fun __utRestoreStdout(self : any?) {
+  if (!pyTruth(pyGetAttr(self, "buffer"))) { return }
+  val sys = __utSys()
+  if (pyTruth(pyGetAttr(self, "_mirrorOutput"))) {
+    var output = pyStr(pyCallM0(pyGetAttr(sys, "stdout"), "getvalue"))
+    var error = pyStr(pyCallM0(pyGetAttr(sys, "stderr"), "getvalue"))
+    if (output.isNotEmpty()) {
+      if (!output.endsWith("\n")) { output += "\n" }
+      pyCallM1(pyGetAttr(self, "_original_stdout"), "write", "\nStdout:\n$output")
+    }
+    if (error.isNotEmpty()) {
+      if (!error.endsWith("\n")) { error += "\n" }
+      pyCallM1(pyGetAttr(self, "_original_stderr"), "write", "\nStderr:\n$error")
+    }
+  }
+  __utSet(sys, "stdout", pyGetAttr(self, "_original_stdout"))
+  __utSet(sys, "stderr", pyGetAttr(self, "_original_stderr"))
+  for b in ["_stdout_buffer", "_stderr_buffer"] {
+    val buffer = pyGetAttr(self, b)
+    pyCallM1(buffer, "seek", 0)
+    pyCallM0(buffer, "truncate")
+  }
+}
+
+internal lazy val __utResultType : PyType = pyLibClass("TestResult", "unittest.result", [pyObjectType], {
+  "_previousTestClass": null,
+  "_testRunEntered": false,
+  "_moduleSetUpFailed": false,
+  "__init__": pyLibMethod("TestResult", "__init__") { self, a ->
+    __apArgs(a, "TestResult.__init__", ["stream", "descriptions", "verbosity"], 0, [null, null, null])
+    __utSet(self, "failfast", false)
+    for name in ["failures", "errors", "skipped", "expectedFailures", "unexpectedSuccesses", "collectedDurations"] { __utSet(self, name, pyNewList([])) }
+    __utSet(self, "testsRun", 0)
+    __utSet(self, "shouldStop", false)
+    __utSet(self, "buffer", false)
+    __utSet(self, "tb_locals", false)
+    __utSet(self, "_stdout_buffer", null)
+    __utSet(self, "_stderr_buffer", null)
+    val sys = __utSys()
+    __utSet(self, "_original_stdout", pyGetAttr(sys, "stdout"))
+    __utSet(self, "_original_stderr", pyGetAttr(sys, "stderr"))
+    __utSet(self, "_mirrorOutput", false)
+    null
+  },
+  "printErrors": pyLibMethod("TestResult", "printErrors") { self, a -> null },
+  "startTest": pyLibMethod("TestResult", "startTest") { self, a ->
+    __utSet(self, "testsRun", pyAdd(pyGetAttr(self, "testsRun"), 1))
+    __utSet(self, "_mirrorOutput", false)
+    pyCallM0(self, "_setupStdout")
+    null
+  },
+  "_setupStdout": pyLibMethod("TestResult", "_setupStdout") { self, a -> __utSetupStdout(self); null },
+  "startTestRun": pyLibMethod("TestResult", "startTestRun") { self, a -> null },
+  "stopTest": pyLibMethod("TestResult", "stopTest") { self, a ->
+    pyCallM0(self, "_restoreStdout")
+    __utSet(self, "_mirrorOutput", false)
+    null
+  },
+  "_restoreStdout": pyLibMethod("TestResult", "_restoreStdout") { self, a -> __utRestoreStdout(self); null },
+  "stopTestRun": pyLibMethod("TestResult", "stopTestRun") { self, a -> null },
+  "addError": pyLibMethod("TestResult", "addError") { self, a ->
+    __utFailfast(self)
+    pyCallM1(pyGetAttr(self, "errors"), "append", PyTuple([a.pos[0], pyCallM2(self, "_exc_info_to_string", a.pos[1], a.pos[0])]))
+    __utSet(self, "_mirrorOutput", true)
+    null
+  },
+  "addFailure": pyLibMethod("TestResult", "addFailure") { self, a ->
+    __utFailfast(self)
+    pyCallM1(pyGetAttr(self, "failures"), "append", PyTuple([a.pos[0], pyCallM2(self, "_exc_info_to_string", a.pos[1], a.pos[0])]))
+    __utSet(self, "_mirrorOutput", true)
+    null
+  },
+  "addSubTest": pyLibMethod("TestResult", "addSubTest") { self, a ->
+    val test = a.pos[0]
+    val subtest = a.pos[1]
+    val err = a.pos[2]
+    if (err != null) {
+      if (pyTruth(pyGetAttrOr(self, "failfast", false))) { pyCallM0(self, "stop") }
+      val errors = __utIsSubclass(pyIterable(err)[0], pyGetAttr(test, "failureException")) ? pyGetAttr(self, "failures") : pyGetAttr(self, "errors")
+      pyCallM1(errors, "append", PyTuple([subtest, pyCallM2(self, "_exc_info_to_string", err, test)]))
+      __utSet(self, "_mirrorOutput", true)
+    }
+    null
+  },
+  "addSuccess": pyLibMethod("TestResult", "addSuccess") { self, a -> null },
+  "addSkip": pyLibMethod("TestResult", "addSkip") { self, a ->
+    pyCallM1(pyGetAttr(self, "skipped"), "append", PyTuple([a.pos[0], a.pos[1]]))
+    null
+  },
+  "addExpectedFailure": pyLibMethod("TestResult", "addExpectedFailure") { self, a ->
+    pyCallM1(pyGetAttr(self, "expectedFailures"), "append", PyTuple([a.pos[0], pyCallM2(self, "_exc_info_to_string", a.pos[1], a.pos[0])]))
+    null
+  },
+  "addUnexpectedSuccess": pyLibMethod("TestResult", "addUnexpectedSuccess") { self, a ->
+    __utFailfast(self)
+    pyCallM1(pyGetAttr(self, "unexpectedSuccesses"), "append", a.pos[0])
+    null
+  },
+  "addDuration": pyLibMethod("TestResult", "addDuration") { self, a ->
+    if (pyTruth(pyHasAttr(self, "collectedDurations"))) {
+      pyCallM1(pyGetAttr(self, "collectedDurations"), "append", PyTuple([pyStr(a.pos[0]), a.pos[1]]))
+    }
+    null
+  },
+  "wasSuccessful": pyLibMethod("TestResult", "wasSuccessful") { self, a ->
+    pyLength(pyGetAttr(self, "failures")) == 0 and pyLength(pyGetAttr(self, "errors")) == 0 and
+      (!pyTruth(pyHasAttr(self, "unexpectedSuccesses")) or pyLength(pyGetAttr(self, "unexpectedSuccesses")) == 0)
+  },
+  "stop": pyLibMethod("TestResult", "stop") { self, a -> __utSet(self, "shouldStop", true); null },
+  "_exc_info_to_string": pyLibMethod("TestResult", "_exc_info_to_string") { self, a -> __utExcInfoToString(self, a.pos[0], a.pos[1]) },
+  "__repr__": pyLibMethod("TestResult", "__repr__") { self, a ->
+    "<${__utStrclass(pyTypeOf(self))} run=${pyIndex(pyGetAttr(self, "testsRun"))} errors=${pyLength(pyGetAttr(self, "errors"))} failures=${pyLength(pyGetAttr(self, "failures"))}>"
+  },
+})
+
+// ---- The text runner ----
+
+internal lazy val __utWritelnType : PyType = pyLibClass("_WritelnDecorator", "unittest.runner", [pyObjectType], {
+  "__init__": pyLibMethod("_WritelnDecorator", "__init__") { self, a -> __utSet(self, "stream", a.pos[0]); null },
+  "__getattr__": pyLibMethod("_WritelnDecorator", "__getattr__") { self, a ->
+    val attr = pyStr(a.pos[0])
+    if (attr == "stream" or attr == "__getstate__") { throw pyAttributeError(attr, self, attr) }
+    pyGetAttr(pyGetAttr(self, "stream"), attr)
+  },
+  "writeln": pyLibMethod("_WritelnDecorator", "writeln") { self, a ->
+    val arg = a.pos.isNotEmpty() ? a.pos[0] : a.get("arg", null)
+    if (pyTruth(arg)) { pyCallM1(self, "write", arg) }
+    pyCallM1(self, "write", "\n")
+    null
+  },
+})
+
+internal fun __utStream(self : any?) : any? => pyGetAttr(self, "stream")
+internal fun __utW(self : any?, text : string) { pyCallM1(__utStream(self), "write", text) }
+internal fun __utWln(self : any?, text : string? = null) {
+  if (text == null) { pyCallM0(__utStream(self), "writeln") } else { pyCallM1(__utStream(self), "writeln", text) }
+}
+internal fun __utFlush(self : any?) { pyCallM0(__utStream(self), "flush") }
+
+internal fun __utDescription(self : any?, test : any?) : string {
+  val doc = pyCallM0(test, "shortDescription")
+  if (pyTruth(pyGetAttr(self, "descriptions")) and pyTruth(doc)) { return pyStr(test) + "\n" + pyStr(doc) }
+  return pyStr(test)
+}
+
+internal fun __utWriteStatus(self : any?, test : any?, status : string) {
+  val isSubtest = __utIsInstance(test, __utSubTestType)
+  if (isSubtest or pyTruth(pyGetAttr(self, "_newline"))) {
+    if (!pyTruth(pyGetAttr(self, "_newline"))) { __utWln(self) }
+    if (isSubtest) { __utW(self, "  ") }
+    __utW(self, pyStr(pyCallM1(self, "getDescription", test)))
+    __utW(self, " ... ")
+  }
+  __utWln(self, status)
+  __utFlush(self)
+  __utSet(self, "_newline", true)
+}
+
+// The status a TextTestResult shows: a word in full (verbosity 2 and more), a letter (1).
+internal fun __utShow(self : any?, test : any?, color : string, word : string, letter : string, status : bool = true) {
+  val t = pyGetAttr(self, "_theme")
+  val reset = __utT(t, "reset")
+  if (pyTruth(pyGetAttr(self, "showAll"))) {
+    if (status) { __utWriteStatus(self, test, "${__utT(t, color)}$word$reset") } else {
+      __utWln(self, "${__utT(t, color)}$word$reset")
+      __utFlush(self)
+    }
+  } else if (pyTruth(pyGetAttr(self, "dots"))) {
+    __utW(self, "${__utT(t, color)}$letter$reset")
+    __utFlush(self)
+  }
+}
+
+internal fun __utSuper(self : any?, cls : PyType, name : string, args : List<any?>) : any? => pyCallV(pyGetAttr(PySuper(cls, self), name), args, null)
+
+internal lazy val __utTextResultType : PyType = pyLibClass("TextTestResult", "unittest.runner", [__utResultType], {
+  "separator1": "=".repeat(70),
+  "separator2": "-".repeat(70),
+  "__init__": pyLibMethod("TextTestResult", "__init__") { self, a ->
+    val v = __apArgs(a, "TextTestResult.__init__", ["stream", "descriptions", "verbosity", "durations"], 3, [null], 3)
+    __utSuper(self, __utTextResultType, "__init__", [v[0], v[1], v[2]])
+    __utSet(self, "stream", v[0])
+    __utSet(self, "showAll", pyGt(v[2], 1))
+    __utSet(self, "dots", pyEq(v[2], 1))
+    __utSet(self, "descriptions", v[1])
+    __utSet(self, "_theme", __utTheme())
+    __utSet(self, "_newline", true)
+    __utSet(self, "durations", v[3])
+    null
+  },
+  "getDescription": pyLibMethod("TextTestResult", "getDescription") { self, a -> __utDescription(self, a.pos[0]) },
+  "startTest": pyLibMethod("TextTestResult", "startTest") { self, a ->
+    __utSuper(self, __utTextResultType, "startTest", [a.pos[0]])
+    if (pyTruth(pyGetAttr(self, "showAll"))) {
+      __utW(self, pyStr(pyCallM1(self, "getDescription", a.pos[0])))
+      __utW(self, " ... ")
+      __utFlush(self)
+      __utSet(self, "_newline", false)
+    }
+    null
+  },
+  "_write_status": pyLibMethod("TextTestResult", "_write_status") { self, a -> __utWriteStatus(self, a.pos[0], pyStr(a.pos[1])); null },
+  "addSubTest": pyLibMethod("TextTestResult", "addSubTest") { self, a ->
+    val err = a.pos[2]
+    if (err != null) {
+      val fail = __utIsSubclass(pyIterable(err)[0], pyGetAttr(a.pos[1], "failureException"))
+      __utShow(self, a.pos[1], "fail", fail ? "FAIL" : "ERROR", fail ? "F" : "E")
+    }
+    __utSuper(self, __utTextResultType, "addSubTest", [a.pos[0], a.pos[1], a.pos[2]])
+    null
+  },
+  "addSuccess": pyLibMethod("TextTestResult", "addSuccess") { self, a ->
+    __utSuper(self, __utTextResultType, "addSuccess", [a.pos[0]])
+    __utShow(self, a.pos[0], "passed", "ok", ".")
+    null
+  },
+  "addError": pyLibMethod("TextTestResult", "addError") { self, a ->
+    __utSuper(self, __utTextResultType, "addError", [a.pos[0], a.pos[1]])
+    __utShow(self, a.pos[0], "fail", "ERROR", "E")
+    null
+  },
+  "addFailure": pyLibMethod("TextTestResult", "addFailure") { self, a ->
+    __utSuper(self, __utTextResultType, "addFailure", [a.pos[0], a.pos[1]])
+    __utShow(self, a.pos[0], "fail", "FAIL", "F")
+    null
+  },
+  "addSkip": pyLibMethod("TextTestResult", "addSkip") { self, a ->
+    __utSuper(self, __utTextResultType, "addSkip", [a.pos[0], a.pos[1]])
+    val t = pyGetAttr(self, "_theme")
+    if (pyTruth(pyGetAttr(self, "showAll"))) {
+      __utWriteStatus(self, a.pos[0], "${__utT(t, "warn")}skipped${__utT(t, "reset")} ${pyRepr(a.pos[1])}")
+    } else {
+      __utShow(self, a.pos[0], "warn", "skipped", "s")
+    }
+    null
+  },
+  "addExpectedFailure": pyLibMethod("TextTestResult", "addExpectedFailure") { self, a ->
+    __utSuper(self, __utTextResultType, "addExpectedFailure", [a.pos[0], a.pos[1]])
+    __utShow(self, a.pos[0], "warn", "expected failure", "x", false)
+    null
+  },
+  "addUnexpectedSuccess": pyLibMethod("TextTestResult", "addUnexpectedSuccess") { self, a ->
+    __utSuper(self, __utTextResultType, "addUnexpectedSuccess", [a.pos[0]])
+    __utShow(self, a.pos[0], "fail", "unexpected success", "u", false)
+    null
+  },
+  "printErrors": pyLibMethod("TextTestResult", "printErrors") { self, a ->
+    val t = pyGetAttr(self, "_theme")
+    val fail = __utT(t, "fail")
+    val reset = __utT(t, "reset")
+    if (pyTruth(pyGetAttr(self, "dots")) or pyTruth(pyGetAttr(self, "showAll"))) {
+      __utWln(self)
+      __utFlush(self)
+    }
+    pyCallM2(self, "printErrorList", "${fail}ERROR$reset", pyGetAttr(self, "errors"))
+    pyCallM2(self, "printErrorList", "${fail}FAIL$reset", pyGetAttr(self, "failures"))
+    val unexpected = pyGetAttrOr(self, "unexpectedSuccesses", PyTuple([]))
+    if (pyTruth(unexpected)) {
+      __utWln(self, pyStr(pyGetAttr(self, "separator1")))
+      for test in pyIterable(unexpected) {
+        __utWln(self, "${fail}UNEXPECTED SUCCESS${__utT(t, "fail_info")}: ${pyStr(pyCallM1(self, "getDescription", test))}$reset")
+      }
+      __utFlush(self)
+    }
+    null
+  },
+  "printErrorList": pyLibMethod("TextTestResult", "printErrorList") { self, a ->
+    val t = pyGetAttr(self, "_theme")
+    for entry in pyIterable(a.pos[1]) {
+      val p = pyIterable(entry)
+      __utWln(self, pyStr(pyGetAttr(self, "separator1")))
+      __utWln(self, "${pyStr(a.pos[0])}${__utT(t, "fail_info")}: ${pyStr(pyCallM1(self, "getDescription", p[0]))}${__utT(t, "reset")}")
+      __utWln(self, pyStr(pyGetAttr(self, "separator2")))
+      __utWln(self, pyStr(p[1]))
+      __utFlush(self)
+    }
+    null
+  },
+})
+
+internal fun __utPrintDurations(self : any?, result : any?) {
+  val collected = pyGetAttr(result, "collectedDurations")
+  if (!pyTruth(collected)) { return }
+  var ls = pyIterable(pyCallV(pyBuiltin("sorted"), [collected, __pyB("<lambda>") { a -> pyIterable(a.pos[0])[1] }, true], ["key", "reverse"]))
+  val durations = pyIndex(pyGetAttr(self, "durations"))
+  if (durations > 0) { ls = ls[..<Math.min(durations, ls.size)] }
+  __utWln(self, "Slowest test durations")
+  if (pyTruth(pyHasAttr(result, "separator2"))) { __utWln(self, pyStr(pyGetAttr(result, "separator2"))) }
+  var hidden = false
+  for entry in ls {
+    val p = pyIterable(entry)
+    if (pyIndex(pyGetAttr(self, "verbosity")) < 2 and pyTruth(pyLt(p[1], 0.001))) {
+      hidden = true
+      continue
+    }
+    __utWln(self, pyStr(pyMod("%-10s %s", PyTuple([pyMod("%.3fs", p[1]), p[0]]))))
+  }
+  if (hidden) { __utWln(self, "\n(durations < 0.001s were hidden; use -v to show these durations)") } else { __utWln(self, "") }
+}
+
+internal fun __utRunnerRun(self : any?, test : any?) : any? {
+  val result = pyCallM0(self, "_makeResult")
+  pyCall1(__utRegisterResult, result)
+  __utSet(result, "failfast", pyGetAttr(self, "failfast"))
+  __utSet(result, "buffer", pyGetAttr(self, "buffer"))
+  __utSet(result, "tb_locals", pyGetAttr(self, "tb_locals"))
+  val warnings = __utMod("warnings")
+  var start : any? = null
+  var stop : any? = null
+  __utWith(pyCallM0(warnings, "catch_warnings")) {
+    if (pyTruth(pyGetAttr(self, "warnings"))) { pyCallM1(warnings, "simplefilter", pyGetAttr(self, "warnings")) }
+    start = __utNow()
+    val startTestRun = pyGetAttrOr(result, "startTestRun", null)
+    if (startTestRun != null) { pyCall0(startTestRun) }
+    try {
+      pyCall1(test, result)
+    } finally {
+      val stopTestRun = pyGetAttrOr(result, "stopTestRun", null)
+      if (stopTestRun != null) { pyCall0(stopTestRun) }
+    }
+    stop = __utNow()
+  }
+  val taken = pySub(stop, start)
+  pyCallM0(result, "printErrors")
+  if (pyGetAttr(self, "durations") != null) { __utPrintDurations(self, result) }
+  if (pyTruth(pyHasAttr(result, "separator2"))) { __utWln(self, pyStr(pyGetAttr(result, "separator2"))) }
+  val run = pyIndex(pyGetAttr(result, "testsRun"))
+  __utWln(self, pyStr(pyMod("Ran %d test%s in %.3fs", PyTuple([run, run != 1 ? "s" : "", taken]))))
+  __utWln(self)
+  var expectedFails = 0
+  var unexpectedSuccesses = 0
+  var skipped = 0
+  try {
+    expectedFails = pyLength(pyGetAttr(result, "expectedFailures"))
+    unexpectedSuccesses = pyLength(pyGetAttr(result, "unexpectedSuccesses"))
+    skipped = pyLength(pyGetAttr(result, "skipped"))
+  } catch (e : PyError) {
+    if (!e.exc.cls.isSubtype(pyAttributeErrorType)) { throw e }
+    expectedFails = 0
+    unexpectedSuccesses = 0
+    skipped = 0
+  }
+  val infos : open List<string> = []
+  val t = __utTheme()
+  val reset = __utT(t, "reset")
+  if (!pyTruth(pyCallM0(result, "wasSuccessful"))) {
+    __utW(self, "${__utT(t, "fail_info")}FAILED$reset")
+    val failed = pyLength(pyGetAttr(result, "failures"))
+    val errored = pyLength(pyGetAttr(result, "errors"))
+    if (failed > 0) { infos.add("${__utT(t, "fail_info")}failures=$failed$reset") }
+    if (errored > 0) { infos.add("${__utT(t, "fail_info")}errors=$errored$reset") }
+  } else if (run == 0 and skipped == 0) {
+    __utW(self, "${__utT(t, "warn")}NO TESTS RAN$reset")
+  } else {
+    __utW(self, "${__utT(t, "passed")}OK$reset")
+  }
+  if (skipped > 0) { infos.add("${__utT(t, "warn")}skipped=$skipped$reset") }
+  if (expectedFails > 0) { infos.add("${__utT(t, "warn")}expected failures=$expectedFails$reset") }
+  if (unexpectedSuccesses > 0) { infos.add("${__utT(t, "fail")}unexpected successes=$unexpectedSuccesses$reset") }
+  if (infos.isNotEmpty()) { __utWln(self, " (${infos.join(", ")})") } else { __utW(self, "\n") }
+  __utFlush(self)
+  return result
+}
+
+internal lazy val __utRunnerType : PyType = pyLibClass("TextTestRunner", "unittest.runner", [pyObjectType], {
+  "resultclass": __utTextResultType,
+  "__init__": pyLibMethod("TextTestRunner", "__init__") { self, a ->
+    val v = __apArgs(a, "TextTestRunner.__init__", ["stream", "descriptions", "verbosity", "failfast", "buffer", "resultclass", "warnings", "tb_locals", "durations"],
+                     0, [null, true, 1, false, false, null, null, false, null], 7)
+    val stream = v[0] ?: pyGetAttr(__utSys(), "stderr")
+    __utSet(self, "stream", pyCall1(__utWritelnType, stream))
+    __utSet(self, "descriptions", v[1])
+    __utSet(self, "verbosity", v[2])
+    __utSet(self, "failfast", v[3])
+    __utSet(self, "buffer", v[4])
+    __utSet(self, "tb_locals", v[7])
+    __utSet(self, "durations", v[8])
+    __utSet(self, "warnings", v[6])
+    if (v[5] != null) { __utSet(self, "resultclass", v[5]) }
+    null
+  },
+  "_makeResult": pyLibMethod("TextTestRunner", "_makeResult") { self, a ->
+    val cls = pyGetAttr(self, "resultclass")
+    val args = [pyGetAttr(self, "stream"), pyGetAttr(self, "descriptions"), pyGetAttr(self, "verbosity")]
+    try {
+      pyCallV(cls, args + [pyGetAttr(self, "durations")], ["durations"])
+    } catch (e : PyError) {
+      if (!e.exc.cls.isSubtype(pyTypeErrorType)) { throw e }
+      pyCallV(cls, args, null)
+    }
+  },
+  "_printDurations": pyLibMethod("TextTestRunner", "_printDurations") { self, a -> __utPrintDurations(self, a.pos[0]); null },
+  "run": pyLibMethod("TextTestRunner", "run") { self, a -> __utRunnerRun(self, a.pos[0]) },
+})
+
+// ---- Signals ----
+
+internal val __utResults : open List<any?> = []
+internal val __utRegisterResult : PyBuiltin = __pyB("registerResult") { a ->
+  __utResults.add(a.pos[0])
+  null
+}
+
+// ---- main ----
+
+internal fun __utConvertName(name : any?) : any? {
+  val os = __utMod("os")
+  val path = pyGetAttr(os, "path")
+  if (name is string and pyTruth(pyCallM1(path, "isfile", name)) and (name as string).lower().endsWith(".py")) {
+    var n = name as string
+    if (pyTruth(pyCallM1(path, "isabs", n))) {
+      val rel = pyStr(pyCallM2(path, "relpath", n, pyCallM0(os, "getcwd")))
+      if (pyTruth(pyCallM1(path, "isabs", rel)) or rel.startsWith(pyStr(pyGetAttr(os, "pardir")))) { return n }
+      n = rel
+    }
+    val normal = pyStr(pyCallM1(path, "normpath", n))
+    return normal[..<(normal.size - 3)].replace("\\", ".").replace("/", ".")
+  }
+  return name
+}
+
+internal val __utSelectPattern : PyBuiltin = __pyB("_convert_select_pattern") { a ->
+  val p = pyStr(a.pos[0])
+  p.contains("*") ? p : "*$p*"
+}
+
+internal fun __utProgramParsers(self : any?) {
+  val argparse = __utMod("argparse")
+  val parent = pyCallV(pyGetAttr(argparse, "ArgumentParser"), [false], ["add_help"])
+  fun add(args : List<any?>, names : List<string>) { pyCallV(pyGetAttr(parent, "add_argument"), args, names) }
+  add(["-v", "--verbose", "verbosity", "store_const", 2, "Verbose output"], ["dest", "action", "const", "help"])
+  add(["-q", "--quiet", "verbosity", "store_const", 0, "Quiet output"], ["dest", "action", "const", "help"])
+  add(["--locals", "tb_locals", "store_true", "Show local variables in tracebacks"], ["dest", "action", "help"])
+  add(["--durations", "durations", pyIntType, null, "N", "Show the N slowest test cases (N=0 for all)"], ["dest", "type", "default", "metavar", "help"])
+  if (pyGetAttr(self, "failfast") == null) {
+    add(["-f", "--failfast", "failfast", "store_true", "Stop on first fail or error"], ["dest", "action", "help"])
+    __utSet(self, "failfast", false)
+  }
+  if (pyGetAttr(self, "catchbreak") == null) {
+    add(["-c", "--catch", "catchbreak", "store_true", "Catch Ctrl-C and display results so far"], ["dest", "action", "help"])
+    __utSet(self, "catchbreak", false)
+  }
+  if (pyGetAttr(self, "buffer") == null) {
+    add(["-b", "--buffer", "buffer", "store_true", "Buffer stdout and stderr during tests"], ["dest", "action", "help"])
+    __utSet(self, "buffer", false)
+  }
+  if (pyGetAttr(self, "testNamePatterns") == null) {
+    add(["-k", "testNamePatterns", "append", __utSelectPattern, "Only run tests which match the given substring"], ["dest", "action", "type", "help"])
+    __utSet(self, "testNamePatterns", pyNewList([]))
+  }
+  val main = pyCallV(pyGetAttr(argparse, "ArgumentParser"), [pyNewList([parent]), true], ["parents", "color"])
+  __utSet(main, "prog", pyGetAttr(self, "progName"))
+  __utSet(main, "print_help", pyGetAttr(self, "_print_help"))
+  pyCallV(pyGetAttr(main, "add_argument"), ["tests", "*", "a list of any number of test modules, classes and test methods."], ["nargs", "help"])
+  __utSet(self, "_main_parser", main)
+  __utSet(self, "_discovery_parser", null)
+}
+
+internal val __utModuleExamples = "Examples:\n  %(prog)s                           - run default set of tests\n  %(prog)s MyTestSuite               - run suite 'MyTestSuite'\n" +
+                                  "  %(prog)s MyTestCase.testSomething  - run MyTestCase.testSomething\n  %(prog)s MyTestCase                - run all 'test*' test methods\n" +
+                                  "                                       in MyTestCase\n"
+
+internal fun __utProgramInit(self : any?, a : PyArgs) {
+  val v = __apArgs(a, "TestProgram.__init__", ["module", "defaultTest", "argv", "testRunner", "testLoader", "exit", "verbosity", "failfast", "catchbreak", "buffer",
+                                                "warnings", "tb_locals", "durations"],
+                   0, ["__main__", null, null, null, __utDefaultLoader, true, 1, null, null, null, null, false, null], 11)
+  val module = v[0]
+  if (module is string) {
+    val parts = (module as string).split(".")
+    var m = pyImport(parts[0], 0, pyNoModule)
+    for part in parts[1..] { m = pyGetAttr(m, part) }
+    __utSet(self, "module", m)
+  } else {
+    __utSet(self, "module", module)
+  }
+  val sys = __utSys()
+  val argv = v[2] ?: pyGetAttr(sys, "argv")
+  __utSet(self, "exit", v[5])
+  __utSet(self, "failfast", v[7])
+  __utSet(self, "catchbreak", v[8])
+  __utSet(self, "verbosity", v[6])
+  __utSet(self, "buffer", v[9])
+  __utSet(self, "tb_locals", v[11])
+  __utSet(self, "durations", v[12])
+  __utSet(self, "warnings", v[10] == null and !pyTruth(pyGetAttrOr(sys, "warnoptions", pyNewList([]))) ? "default" : v[10])
+  __utSet(self, "defaultTest", v[1])
+  __utSet(self, "testRunner", v[3])
+  __utSet(self, "testLoader", v[4])
+  __utSet(self, "progName", pyCallM1(pyGetAttr(__utMod("os"), "path"), "basename", pyGetItem(argv, 0)))
+  pyCallM1(self, "parseArgs", argv)
+  pyCallM0(self, "runTests")
+}
+
+internal fun __utParseArgs(self : any?, argv : any?) {
+  pyCallM0(self, "_initArgParsers")
+  val rest = pyGetItem(argv, PySlice(1, null, null))
+  if (pyGetAttr(self, "module") == null) {
+    throw pyError(pyNotImplementedErrorType, "unittest's discover is not in Snippy: give main() the module to run the tests of")
+  }
+  pyCallM2(pyGetAttr(self, "_main_parser"), "parse_args", rest, self)
+  val tests = pyGetAttr(self, "tests")
+  val defaultTest = pyGetAttr(self, "defaultTest")
+  if (pyTruth(tests)) {
+    __utSet(self, "testNames", pyNewList(pyIterable(tests).map { __utConvertName(it) }.toOpenList()))
+  } else if (defaultTest == null) {
+    __utSet(self, "testNames", null)
+  } else if (defaultTest is string) {
+    __utSet(self, "testNames", PyTuple([defaultTest]))
+  } else {
+    __utSet(self, "testNames", pyNewList(pyIterable(defaultTest).toOpenList()))
+  }
+  pyCallM0(self, "createTests")
+}
+
+internal fun __utRunTests(self : any?) {
+  if (pyTruth(pyGetAttr(self, "catchbreak"))) { pyCall0(__utInstallHandler) }
+  if (pyGetAttr(self, "testRunner") == null) { __utSet(self, "testRunner", __utRunnerType) }
+  val given = pyGetAttr(self, "testRunner")
+  var runner : any? = given
+  if (given is PyType) {
+    val names = ["verbosity", "failfast", "buffer", "warnings"]
+    val values = names.map { pyGetAttr(self, it) }
+    try {
+      try {
+        runner = pyCallV(given, values + [pyGetAttr(self, "tb_locals"), pyGetAttr(self, "durations")], names + ["tb_locals", "durations"])
+      } catch (e : PyError) {
+        if (!e.exc.cls.isSubtype(pyTypeErrorType)) { throw e }
+        runner = pyCallV(given, values, names)
+      }
+    } catch (e : PyError) {
+      if (!e.exc.cls.isSubtype(pyTypeErrorType)) { throw e }
+      runner = pyCall0(given)
+    }
+  }
+  val result = pyCallM1(runner, "run", pyGetAttr(self, "test"))
+  __utSet(self, "result", result)
+  if (pyTruth(pyGetAttr(self, "exit"))) {
+    val exit = pyGetAttr(__utSys(), "exit")
+    if (!pyTruth(pyCallM0(result, "wasSuccessful"))) {
+      pyCall1(exit, 1)
+    } else if (pyIndex(pyGetAttr(result, "testsRun")) == 0 and pyLength(pyGetAttr(result, "skipped")) == 0) {
+      pyCall1(exit, 5)
+    } else {
+      pyCall1(exit, 0)
+    }
+  }
+}
+
+internal lazy val __utProgramType : PyType = pyLibClass("TestProgram", "unittest.main", [pyObjectType], {
+  "module": null,
+  "verbosity": 1,
+  "failfast": null,
+  "catchbreak": null,
+  "buffer": null,
+  "progName": null,
+  "warnings": null,
+  "testNamePatterns": null,
+  "_discovery_parser": null,
+  "__init__": pyLibMethod("TestProgram", "__init__") { self, a -> __utProgramInit(self, a); null },
+  "_print_help": pyLibMethod("TestProgram", "_print_help") { self, a ->
+    __utPrint(pyCallM0(pyGetAttr(self, "_main_parser"), "format_help"))
+    val d = PyDict()
+    d.set("prog", pyGetAttr(self, "progName"))
+    __utPrint(pyMod(__utModuleExamples, d))
+    null
+  },
+  "parseArgs": pyLibMethod("TestProgram", "parseArgs") { self, a -> __utParseArgs(self, a.pos[0]); null },
+  "createTests": pyLibMethod("TestProgram", "createTests") { self, a ->
+    val v = __apArgs(a, "TestProgram.createTests", ["from_discovery", "Loader"], 0, [false, null])
+    if (pyTruth(v[0])) { throw pyError(pyNotImplementedErrorType, "unittest's discover is not in Snippy") }
+    val loader = pyGetAttr(self, "testLoader")
+    val patterns = pyGetAttr(self, "testNamePatterns")
+    if (pyTruth(patterns)) { __utSet(loader, "testNamePatterns", patterns) }
+    val names = pyGetAttr(self, "testNames")
+    if (names == null) {
+      __utSet(self, "test", pyCallM1(loader, "loadTestsFromModule", pyGetAttr(self, "module")))
+    } else {
+      __utSet(self, "test", pyCallM2(loader, "loadTestsFromNames", names, pyGetAttr(self, "module")))
+    }
+    null
+  },
+  "_initArgParsers": pyLibMethod("TestProgram", "_initArgParsers") { self, a -> __utProgramParsers(self); null },
+  "runTests": pyLibMethod("TestProgram", "runTests") { self, a -> __utRunTests(self); null },
+})
+
+internal lazy val __utDefaultLoader : any? = pyCall0(__utLoaderType)
+
+internal val __utInstallHandler : PyBuiltin = __pyB("installHandler") { a -> null }
+
+// ---- The module ----
+
+fun pyUnittestModule() : PyModule {
+  val m : open Map<string, any?> = {:}
+  m["__all__"] = pyNewList(["TestResult", "TestCase", "IsolatedAsyncioTestCase", "TestSuite", "TextTestRunner", "TestLoader", "FunctionTestCase", "main",
+                            "defaultTestLoader", "SkipTest", "skip", "skipIf", "skipUnless", "expectedFailure", "TextTestResult", "installHandler",
+                            "registerResult", "removeResult", "removeHandler", "addModuleCleanup", "doModuleCleanups", "enterModuleContext"])
+  m["__unittest"] = true
+  m["TestResult"] = __utResultType
+  m["TestCase"] = __utCaseType
+  m["FunctionTestCase"] = __utFunctionCaseType
+  m["SkipTest"] = __utSkipTestType
+  m["BaseTestSuite"] = __utBaseSuiteType
+  m["TestSuite"] = __utSuiteType
+  m["TestLoader"] = __utLoaderType
+  m["defaultTestLoader"] = __utDefaultLoader
+  m["TestProgram"] = __utProgramType
+  m["main"] = __utProgramType
+  m["TextTestRunner"] = __utRunnerType
+  m["TextTestResult"] = __utTextResultType
+  m["skip"] = __pyB("skip") { a ->
+    val reason = a.pos[0]
+    if (__utIsInstance(reason, pyGetAttr(__utMod("types"), "FunctionType"))) {
+      pyCall1(__utSkipDecorator(""), reason)
+    } else {
+      __utSkipDecorator(reason)
+    }
+  }
+  m["skipIf"] = __pyB("skipIf") { a -> pyTruth(a.pos[0]) ? __utSkipDecorator(a.pos[1]) : __utIdentity }
+  m["skipUnless"] = __pyB("skipUnless") { a -> !pyTruth(a.pos[0]) ? __utSkipDecorator(a.pos[1]) : __utIdentity }
+  m["expectedFailure"] = __pyB("expectedFailure") { a ->
+    __utSet(a.pos[0], "__unittest_expecting_failure__", true)
+    a.pos[0]
+  }
+  m["addModuleCleanup"] = __utAddModuleCleanup
+  m["enterModuleContext"] = __pyB("enterModuleContext") { a -> __utEnterContext(a.pos[0], __utAddModuleCleanup) }
+  m["doModuleCleanups"] = __pyB("doModuleCleanups") { a -> __utDoModuleCleanups(); null }
+  m["installHandler"] = __utInstallHandler
+  m["registerResult"] = __utRegisterResult
+  m["removeResult"] = __pyB("removeResult") { a ->
+    val i = __utResults.indexOfFirst { it === a.pos[0] }
+    if (i >= 0) { __utResults.removeAt(i) }
+    i >= 0
+  }
+  m["removeHandler"] = __pyB("removeHandler") { a ->
+    val method = a.pos.isNotEmpty() ? a.pos[0] : a.get("method", null)
+    method
+  }
+  return pyNativeModule("unittest", m)
+}

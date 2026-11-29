@@ -387,6 +387,14 @@ void registerGlobals(VM& vm) {
         return Value::null();
     });
 
+    // As write, to standard error, sent at once; what print and write wrote before goes out first.
+    vm.defineNative("writeError", 0, -1, [](VM& vm, int argc, Value* args) -> Value {
+        vm.output->flush();
+        for (int i = 0; i < argc; i++) *vm.errorOutput << vm.stringify(args[i]);
+        vm.errorOutput->flush();
+        return Value::null();
+    });
+
     // Sends on whatever print and write have gathered. Output to a file or to another program
     // is otherwise sent in pieces, and at the latest when the program ends.
     vm.defineNative("flush", 0, 0, [](VM& vm, int, Value*) -> Value {
