@@ -1,0 +1,118 @@
+// needs windows: it draws on the graphics card
+// A sandbox's screen (the sandbox plan, part 5, step 5.1): a program's windows in a sandbox are
+// made on the sandbox's own screen, never on the real desktop; shown, stacked, focused, resized
+// and closed there; their pictures drawn on the graphics card as the same window's are outside
+// a sandbox; their events reaching the program inside the sandbox; the screen's settings (size,
+// scale, dark, accent, double-click time) what the program reads.
+import Jade.*
+
+var pressed = 0
+fun content() : Component => grid {
+  insets = Insets(10, 10, 10, 10)
+  row { cell(button("OK") { pressed += 1 }.withId("ok")) }
+}
+
+// The same window outside a sandbox, never shown, for its picture.
+Jade.windowOpener = HiddenWindowOpener()
+val outside = Window(content(), "Same", 200, 80)
+outside.show()
+val outsideShot = (outside.handle as WindowHost).snapshot()
+outside.close()
+
+Jade.windowOpener = NativeWindowOpener()
+Sandbox.run(screen = SandboxScreen(Size(800, 600), dark = false, doubleClickTime = 300)) {
+  val display = SandboxDisplay.of(this)
+  print(display, display.width, display.height, display.scale, Native.doubleClickTime, Native.screenScale, Jade.systemDark)   // expect: SandboxDisplay(800 x 600, 0 windows) 800 600 1.0 300 1.0 false
+  print(Native.problem())   // expect: null
+
+  // A window: made on the sandbox's screen, in front and with the keyboard once shown.
+  val window = Window(content(), "Same", 200, 80, exitOnClose = false)
+  window.show()
+  val host = window.handle as WindowHost
+  val made = display.windows[0]
+  print(display.windows.map { it.title }, made.visible, made.focused, made.width, made.height, made.id < 0, host.native.sandboxWindow === made)   // expect: ["Same"] true true 200 80 true true
+
+  // Its picture: what the same window outside a sandbox draws, pixel for pixel.
+  val shot = host.snapshot()
+  print(shot, shot.pixels == outsideShot.pixels)   // expect: Image(200 x 80) true
+
+  // A click on the button reaches the program, inside the sandbox.
+  val ok = window.root.find("ok")!!
+  val cx = ok.bounds.x + ok.bounds.width / 2
+  val cy = ok.bounds.y + ok.bounds.height / 2
+  host.send(RawInput.PointerMove(cx, cy, 0, 0, setOf(), Modifiers.none))
+  host.send(RawInput.PointerDown(cx, cy, PointerButton.left, Modifiers.none))
+  host.send(RawInput.PointerUp(cx, cy, PointerButton.left, Modifiers.none))
+  print(pressed)   // expect: 1
+
+  // A second window goes in front and takes the keyboard; closing it gives the keyboard back.
+  val second = Window(content(), "Second", 150, 60, exitOnClose = false)
+  second.show()
+  print(display.windows.map { it.title }, display.focusedWindow?.title, made.focused)   // expect: ["Second", "Same"] Second false
+  second.close()
+  print(display.windows.map { it.title }, display.focusedWindow?.title, display.allWindows.size)   // expect: ["Same"] Same 1
+
+  // Resized by the program: the picture made again at the new size, the program told.
+  host.native.setSize(300, 120)
+  print(made.width, made.height, made.deviceWidth, host.snapshot())   // expect: 300 120 300 Image(300 x 120)
+
+  window.close()
+  print(display.windows.size, made.isOpen)   // expect: 0 false
+}
+
+// A screen of another scale: windows draw that many of its pixels to the unit.
+Sandbox.run(screen = SandboxScreen(Size(800, 600), scale = 2)) {
+  val window = Window(content(), "Dense", 100, 50, exitOnClose = false)
+  window.show()
+  val made = SandboxDisplay.of(this).windows[0]
+  print(made.scale, made.width, made.deviceWidth, (window.handle as WindowHost).snapshot())   // expect: 2.0 100 200 Image(200 x 100)
+  window.close()
+}
+
+// What a person does with a window goes the same inside a sandbox as outside: the keyboard moved
+// with Tab, text typed, a button clicked, and the window's picture after each.
+fun scenario() : List<any?> {
+  val log : open List<any?> = []
+  val model = SharedTextModel("")
+  var clicks = 0
+  val root = grid {
+    insets = Insets(10, 10, 10, 10)
+    hgap = 10
+    row { cell(textField(model).withId("field")); cell(button("Go") { clicks += 1 }.withId("go")) }
+  }
+  val window = Window(root, "Form", 260, 60, exitOnClose = false)
+  window.show()
+  val host = window.handle as WindowHost
+  log.add(host.snapshot().pixels)
+  host.send(RawInput.KeyDown(KeyCode.tab, Modifiers.none, false, null))
+  host.send(RawInput.KeyUp(KeyCode.tab, Modifiers.none, null))
+  host.send(RawInput.Text("hello"))
+  log.add(model.text)
+  log.add(host.snapshot().pixels)
+  val go = window.root.find("go")!!
+  val gx = go.bounds.x + go.bounds.width / 2
+  val gy = go.bounds.y + go.bounds.height / 2
+  host.send(RawInput.PointerDown(gx, gy, PointerButton.left, Modifiers.none))
+  host.send(RawInput.PointerUp(gx, gy, PointerButton.left, Modifiers.none))
+  log.add(clicks)
+  log.add(host.snapshot().pixels)
+  window.close()
+  return log
+}
+Jade.windowOpener = HiddenWindowOpener()
+val outsideRun = scenario()
+val insideRun = Sandbox.run { scenario() }
+print(outsideRun[1], outsideRun[3], insideRun[1], insideRun[3], insideRun == outsideRun)   // expect: hello 1 hello 1 true
+Jade.windowOpener = NativeWindowOpener()
+print(Sandbox.run { scenario() } == outsideRun)   // expect: true
+
+// Code in a sandbox reaches only the pictures made in it.
+val mine = Surface(4, 4)
+Sandbox.run {
+  try {
+    NativeCanvas(mine.handle, 4, 4, 1, 0, 0, 0, 0, 4, 4).fillRect(0, 0, 4, 4)
+    print("drew on another's picture")
+  } catch (e : SecurityException) {
+    print("SecurityException:", e.message)   // expect: SecurityException: a sandbox draws only on the pictures made in it
+  }
+}

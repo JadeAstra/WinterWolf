@@ -40,11 +40,17 @@ object Native {
 
   // How long two presses may be apart, in milliseconds, and still be a double click.
   val doubleClickTime : int
-    get() => __jade.doubleClickTime()
+    get() {
+      val display = SandboxDisplay.current()
+      return display != null ? display!!.screen.doubleClickTime : __jade.doubleClickTime()
+    }
 
-  // How many of the main screen's pixels make a layout unit.
+  // How many of the main screen's pixels make a layout unit (in a sandbox, its screen's).
   val screenScale : float
-    get() => __jade.screenScale()
+    get() {
+      val display = SandboxDisplay.current()
+      return display != null ? display!!.scale : __jade.screenScale()
+    }
 
   // The text on the clipboard ("" if it holds none).
   var clipboardText : string
@@ -295,7 +301,9 @@ class NativeCanvas : Canvas {
 
 // A window of the system's, with nothing in it but what the program draws. It keeps its
 // picture: the program draws on it when something changes and calls present(), and the
-// window shows that picture again by itself whenever the system asks.
+// window shows that picture again by itself whenever the system asks. In a sandbox it is a
+// window of the sandbox's screen instead (SandboxDisplay, the sandbox plan, part 5), and every
+// call below goes there.
 //
 // What happens to it arrives through the functions the program sets:
 //
@@ -321,31 +329,42 @@ class NativeWindow {
   var onScaleChanged : ((float) -> unit)? = null
   var onCloseRequest : (() -> unit)? = null
   var onFilesDropped : ((List<string>, int, int) -> unit)? = null
+  // In a sandbox, the window of its screen this is; null for the system's.
+  val sandboxWindow : SandboxWindow?
 
   // The size is of what can be drawn on. `owner` is a window this one belongs to and stays
   // in front of. `scale` is for tests: it stands in for the screen's.
   fun init(title : string = "", width : int = 900, height : int = 640, resizable : bool = true, dialog : bool = false, owner : NativeWindow? = null,
            scale : Number? = null) {
-    __jade.setDispatcher(jadeDispatch)
     this.currentTitle = "$title"
     this.canResize = resizable
     this.isDialog = dialog
-    this.id = __jade.windowCreate(currentTitle, width, height, resizable, dialog, owner == null ? 0 : owner.id, scale ?: 0)
+    val display = SandboxDisplay.current()
+    if (display != null) {
+      val made = display!!.open(this, currentTitle, width, height, resizable, dialog, owner?.sandboxWindow, scale)
+      this.sandboxWindow = made
+      this.id = made.id
+    } else {
+      __jade.setDispatcher(jadeDispatch)
+      this.sandboxWindow = null
+      this.id = __jade.windowCreate(currentTitle, width, height, resizable, dialog, owner == null ? 0 : owner.id, scale ?: 0)
+    }
     jadeWindows[id] = this
   }
 
   val isOpen : bool
-    get() => __jade.windowIsOpen(id)
+    get() => sandboxWindow != null ? sandboxWindow!!.isOpen : __jade.windowIsOpen(id)
   val isVisible : bool
-    get() => isOpen and __jade.windowState(id)[0]
+    get() => sandboxWindow != null ? sandboxWindow!!.visible : isOpen and __jade.windowState(id)[0]
   val isFocused : bool
-    get() => isOpen and __jade.windowState(id)[1]
+    get() => sandboxWindow != null ? sandboxWindow!!.focused : isOpen and __jade.windowState(id)[1]
 
   var title : string
     get() => currentTitle
     set(text) {
       currentTitle = "$text"
-      __jade.windowTitle(id, currentTitle)
+      val sw = sandboxWindow
+      if (sw != null) { sw!!.title = currentTitle } else { __jade.windowTitle(id, currentTitle) }
       frame?.paint(true)
     }
   fun setTitle(text : string) {
@@ -354,44 +373,60 @@ class NativeWindow {
 
   // The size of what can be drawn on, and the screen's pixels to the unit.
   val width : int
-    get() => __jade.windowInfo(id)[0]
+    get() => sandboxWindow != null ? sandboxWindow!!.width : __jade.windowInfo(id)[0]
   val height : int
-    get() => __jade.windowInfo(id)[1]
+    get() => sandboxWindow != null ? sandboxWindow!!.height : __jade.windowInfo(id)[1]
   val deviceWidth : int
-    get() => __jade.windowInfo(id)[2]
+    get() => sandboxWindow != null ? sandboxWindow!!.deviceWidth : __jade.windowInfo(id)[2]
   val deviceHeight : int
-    get() => __jade.windowInfo(id)[3]
+    get() => sandboxWindow != null ? sandboxWindow!!.deviceHeight : __jade.windowInfo(id)[3]
   val scale : float
-    get() => __jade.windowInfo(id)[4]
+    get() => sandboxWindow != null ? sandboxWindow!!.scale : __jade.windowInfo(id)[4]
   val size : Size
     get() => Size(width, height)
   fun setSize(width : int, height : int) {
-    __jade.windowSetSize(id, width, height)
+    val sw = sandboxWindow
+    if (sw != null) { sw!!.setSize(width, height) } else { __jade.windowSetSize(id, width, height) }
   }
 
   // Where its outer corner is on the screen, in the screen's own pixels.
   val position : Point
     get() {
+      val sw = sandboxWindow
+      if (sw != null) { return Point(sw!!.x, sw!!.y) }
       val at = __jade.windowPosition(id)
       return Point(at[0], at[1])
     }
   fun setPosition(x : int, y : int) {
-    __jade.windowSetPosition(id, x, y)
+    val sw = sandboxWindow
+    if (sw != null) {
+      sw!!.x = x
+      sw!!.y = y
+    } else {
+      __jade.windowSetPosition(id, x, y)
+    }
   }
 
   // The least and the most it can be made by dragging; 0 for no limit.
   fun setLimits(minWidth : int = 0, minHeight : int = 0, maxWidth : int = 0, maxHeight : int = 0) {
-    __jade.windowLimits(id, minWidth, minHeight, maxWidth, maxHeight)
+    val sw = sandboxWindow
+    if (sw != null) { sw!!.setLimits(minWidth, minHeight, maxWidth, maxHeight) } else { __jade.windowLimits(id, minWidth, minHeight, maxWidth, maxHeight) }
   }
   var resizable : bool
     get() => canResize
     set(value) {
       canResize = value
-      __jade.windowResizable(id, value)
+      val sw = sandboxWindow
+      if (sw != null) { sw!!.resizable = value } else { __jade.windowResizable(id, value) }
     }
 
   fun show() {
     Palette.followSystem(true)
+    val sw = sandboxWindow
+    if (sw != null) {
+      sw!!.show()
+      return
+    }
     if (frame == null and __jade.windowClientFrame(id)) { frame = WindowFrame(this, isDialog, canResize) }
     if (themeHook == null) {
       val hook = { -> __jade.windowDarkFrame(id, Palette.dark) }
@@ -402,7 +437,8 @@ class NativeWindow {
     __jade.windowShow(id)
   }
   fun hide() {
-    __jade.windowHide(id)
+    val sw = sandboxWindow
+    if (sw != null) { sw!!.hide() } else { __jade.windowHide(id) }
   }
   // Closes it for good. A program whose last showing window is closed, with nothing else
   // going on, ends.
@@ -412,7 +448,8 @@ class NativeWindow {
     val hook = themeHook
     if (hook != null) { Palette.removeThemeHook(hook) }
     themeHook = null
-    __jade.windowClose(id)
+    val sw = sandboxWindow
+    if (sw != null) { sw!!.close() } else { __jade.windowClose(id) }
     jadeWindows.remove(id)
   }
   // The user asked for it to close (its close button, the system's): onCloseRequest says what
@@ -422,21 +459,25 @@ class NativeWindow {
     if (handler != null) { handler() } else { close() }
   }
   fun toFront() {
-    __jade.windowToFront(id)
+    val sw = sandboxWindow
+    if (sw != null) { sw!!.toFront() } else { __jade.windowToFront(id) }
   }
   // Gives the window to another owner, or to none: it stays in front of its owner, and goes when
   // its owner goes.
   fun setOwner(owner : NativeWindow?) {
-    __jade.windowOwner(id, owner == null ? 0 : owner.id)
+    val sw = sandboxWindow
+    if (sw != null) { sw!!.owner = owner?.sandboxWindow } else { __jade.windowOwner(id, owner == null ? 0 : owner.id) }
   }
   // Flashes its place in the task bar.
   fun requestAttention() {
-    __jade.windowAttention(id)
+    val sw = sandboxWindow
+    if (sw != null) { sw!!.requestAttention() } else { __jade.windowAttention(id) }
   }
 
   // The picture for its title bar and the task bar.
   fun setIcon(image : Image) {
-    __jade.windowIcon(id, image.pixels, image.width, image.height)
+    val sw = sandboxWindow
+    if (sw != null) { sw!!.icon = image } else { __jade.windowIcon(id, image.pixels, image.width, image.height) }
   }
 
   var cursor : CursorKind
@@ -444,7 +485,8 @@ class NativeWindow {
     set(kind : CursorKind) {
       if (kind != currentCursor) {
         currentCursor = kind
-        __jade.windowCursor(id, kind.ordinal)
+        val sw = sandboxWindow
+        if (sw != null) { sw!!.cursor = kind.ordinal } else { __jade.windowCursor(id, kind.ordinal) }
       }
     }
   var cursorMode : CursorMode
@@ -452,23 +494,34 @@ class NativeWindow {
     set(mode : CursorMode) {
       if (mode != currentCursorMode) {
         currentCursorMode = mode
-        __jade.windowPointerMode(id, mode.ordinal)
+        val sw = sandboxWindow
+        if (sw != null) { sw!!.pointerMode = mode.ordinal } else { __jade.windowPointerMode(id, mode.ordinal) }
       }
     }
 
   // Something to draw on the window's picture with. Nothing shows until present().
   fun canvas() : NativeCanvas {
+    val sw = sandboxWindow
+    if (sw != null) { return sw!!.surface.canvasAt(sw!!.width, sw!!.height, sw!!.scale) }
     val info = __jade.windowInfo(id)
     return NativeCanvas(info[5], info[0], info[1], info[4], 0, 0, 0, 0, info[2], info[3])
   }
 
   // Shows what has been drawn.
   fun present() {
-    __jade.windowPresent(id)
+    val sw = sandboxWindow
+    if (sw != null) {
+      Native.flush()
+      sw!!.present()
+    } else {
+      __jade.windowPresent(id)
+    }
   }
 
   // The window's picture as it now is, whether or not the window is showing.
   fun snapshot() : Image {
+    val sw = sandboxWindow
+    if (sw != null) { return sw!!.snapshot() }
     val info = __jade.windowInfo(id)
     return Image.of(info[2] as int, info[3] as int, __jade.surfaceRead(info[5]))
   }
@@ -476,33 +529,46 @@ class NativeWindow {
   // An event made up, which then goes the way a real one does: for tests.
   fun send(event : any) {
     when (event) {
-      is RawInput.PointerMove -> __jade.windowSend(id, "pointerMove", event.x, event.y, NativeWindow.buttonBits(event.buttons), event.mods.bits, 0.0, 0.0, null)
-      is RawInput.PointerDown -> __jade.windowSend(id, "pointerDown", event.x, event.y, event.button.ordinal, event.mods.bits, event.clicks.toFloat(), 0.0, null)
-      is RawInput.PointerUp -> __jade.windowSend(id, "pointerUp", event.x, event.y, event.button.ordinal, event.mods.bits, 0.0, 0.0, null)
-      is RawInput.Wheel -> __jade.windowSend(id, "wheel", event.x, event.y, 0, event.mods.bits, event.dx.toFloat(), event.dy.toFloat(), null)
-      is RawInput.KeyDown -> __jade.windowSend(id, "keyDown", event.letter == null ? 0 : event.letter[0].code, 0, event.repeat ? 1 : 0, event.mods.bits, 0.0, 0.0, event.key.name)
-      is RawInput.KeyUp -> __jade.windowSend(id, "keyUp", event.letter == null ? 0 : event.letter[0].code, 0, 0, event.mods.bits, 0.0, 0.0, event.key.name)
-      is RawInput.Text -> __jade.windowSend(id, "text", 0, 0, 0, 0, 0.0, 0.0, event.text)
-      is RawInput.Focus -> __jade.windowSend(id, "focus", 0, 0, event.focused ? 1 : 0, 0, 0.0, 0.0, null)
+      is RawInput.PointerMove -> sendRaw("pointerMove", event.x, event.y, NativeWindow.buttonBits(event.buttons), event.mods.bits, 0.0, 0.0, null)
+      is RawInput.PointerDown -> sendRaw("pointerDown", event.x, event.y, event.button.ordinal, event.mods.bits, event.clicks.toFloat(), 0.0, null)
+      is RawInput.PointerUp -> sendRaw("pointerUp", event.x, event.y, event.button.ordinal, event.mods.bits, 0.0, 0.0, null)
+      is RawInput.Wheel -> sendRaw("wheel", event.x, event.y, 0, event.mods.bits, event.dx.toFloat(), event.dy.toFloat(), null)
+      is RawInput.KeyDown -> sendRaw("keyDown", event.letter == null ? 0 : event.letter[0].code, 0, event.repeat ? 1 : 0, event.mods.bits, 0.0, 0.0, event.key.name)
+      is RawInput.KeyUp -> sendRaw("keyUp", event.letter == null ? 0 : event.letter[0].code, 0, 0, event.mods.bits, 0.0, 0.0, event.key.name)
+      is RawInput.Text -> sendRaw("text", 0, 0, 0, 0, 0.0, 0.0, event.text)
+      is RawInput.Focus -> sendRaw("focus", 0, 0, event.focused ? 1 : 0, 0, 0.0, 0.0, null)
       is RawInput.Hover -> {
-        if (event.inside) { inside = true; input(event) } else { __jade.windowSend(id, "pointerLeave", 0, 0, 0, 0, 0.0, 0.0, null) }
+        if (event.inside) { inside = true; input(event) } else { sendRaw("pointerLeave", 0, 0, 0, 0, 0.0, 0.0, null) }
       }
       else -> { throw IllegalArgumentException("not an event a window can be sent: $event") }
     }
   }
   // The same for what is not a RawInput.
   fun sendCloseRequest() {
-    __jade.windowSend(id, "close", 0, 0, 0, 0, 0.0, 0.0, null)
+    sendRaw("close", 0, 0, 0, 0, 0.0, 0.0, null)
   }
   fun sendFilesDropped(paths : List<string>, x : int, y : int) {
-    __jade.windowSend(id, "filesDropped", x, y, 0, 0, 0.0, 0.0, paths)
+    sendRaw("filesDropped", x, y, 0, 0, 0.0, 0.0, paths)
   }
 
   // For tests: a message put in the window's queue as the system puts them, which arrives
   // when the event loop next looks, not from inside this call. "moveBegan" and "moveEnded"
   // are what the system says around a drag of the title bar; "close" is a close request.
   fun postForTest(what : string) {
+    val sw = sandboxWindow
+    if (sw != null) {
+      // Handled when the event loop next looks, as the system's queue is.
+      if (what == "close") { EventLoop.post { sw!!.deliver("close", 0, 0, 0, 0, 0.0, 0.0, null) } }
+      return
+    }
     __jade.windowPost(id, what)
+  }
+
+  // An event made up, by its native layer's name and numbers: to the system's window, or to the
+  // sandbox's straight away, as windowSend hands it on at once.
+  private fun sendRaw(kind : string, x : int, y : int, n1 : int, n2 : int, f1 : float, f2 : float, extra : any?) {
+    val sw = sandboxWindow
+    if (sw != null) { sw!!.deliver(kind, x, y, n1, n2, f1, f2, extra) } else { __jade.windowSend(id, kind, x, y, n1, n2, f1, f2, extra) }
   }
 
   static {

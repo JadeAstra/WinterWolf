@@ -1,0 +1,267 @@
+// A sandbox's screen as Jade keeps it (the sandbox plan, part 5): the windows a program in a
+// sandbox opens are made here, on the sandbox's own screen (Sandbox.screen: its size, scale and
+// desktop settings), and never on the real desktop. A window here is all a NativeWindow is to the
+// toolkit above it: it is shown, hidden, moved, resized, stacked, given the keyboard and closed;
+// its picture is a Surface on the graphics card, drawn as any window's picture is, which nothing
+// shows on the real screen; its events are those the test (or a person, through the sandboxes'
+// desktop) sends it, delivered inside the sandbox as the system's are.
+//
+//   Sandbox.run(screen = SandboxScreen(Size(800, 600))) {
+//     val window = Window(button("OK") { pressed = true }, "Hello")
+//     window.show()
+//     val display = SandboxDisplay.of(this)
+//     display.windows[0].title         // "Hello"
+//   }
+
+class SandboxDisplay {
+  // The sandbox it is the screen of.
+  val sandbox : Sandbox
+  // Its size, scale and desktop settings.
+  val screen : SandboxScreen
+  // The windows made on it and not closed, the one at the bottom first.
+  internal val stack : open List<SandboxWindow> = []
+  internal var focused : SandboxWindow? = null
+  private var made = 0
+
+  internal fun init(sandbox : Sandbox) {
+    this.sandbox = sandbox
+    this.screen = sandbox.screen
+  }
+
+  static {
+    // The screen of the sandbox the code running now is in; null on the real system.
+    fun current() : SandboxDisplay? {
+      val box = Sandbox.current
+      if (box == null) { return null }
+      return SandboxDisplay.of(box!!)
+    }
+    // The screen of `sandbox`, made the first time it is asked for.
+    fun of(sandbox : Sandbox) : SandboxDisplay {
+      val kept = sandbox.screen.contents
+      if (kept is SandboxDisplay) { return kept }
+      val display = SandboxDisplay(sandbox)
+      sandbox.screen.contents = display
+      return display
+    }
+  }
+
+  // Its width and height in its own pixels.
+  val width : int
+    get() => screen.size.width
+  val height : int
+    get() => screen.size.height
+  // How many of its pixels make a layout unit.
+  val scale : float
+    get() => screen.scale.toFloat()
+
+  // The windows showing on it, the one in front first.
+  val windows : List<SandboxWindow>
+    get() => stack.filter { it.visible }.reversed()
+  // Every window made on it and not closed, shown or not, the one in front first.
+  val allWindows : List<SandboxWindow>
+    get() => stack.reversed()
+  // The window that has the keyboard; null where none has.
+  val focusedWindow : SandboxWindow?
+    get() => focused
+
+  // The first window showing whose title is `title`; null where none is.
+  fun window(title : string) : SandboxWindow? => windows.firstOrNull { it.title == title }
+
+  // ---- What NativeWindow asks of it ----
+
+  internal fun open(native : NativeWindow, title : string, width : int, height : int, resizable : bool, dialog : bool, owner : SandboxWindow?,
+                    scale : Number?) : SandboxWindow {
+    made += 1
+    // Placed as a desktop places new windows: a little further down and right each time.
+    val step = (made - 1) % 10
+    val window = SandboxWindow(this, native, -made, title, width, height, resizable, dialog, owner, (scale ?: screen.scale).toFloat(),
+                               64 + 32 * step, 48 + 32 * step)
+    stack.add(window)
+    return window
+  }
+
+  // `window` put in front of the others.
+  internal fun raise(window : SandboxWindow) {
+    stack.remove(window)
+    stack.add(window)
+  }
+
+  // The keyboard given to `window` (null: to none): the one that had it told it has lost it,
+  // and `window` that it has it, as the system tells them.
+  internal fun focus(window : SandboxWindow?) {
+    val before = focused
+    if (before === window) { return }
+    focused = window
+    if (before != null and before!!.isOpen) { before!!.deliver("focus", 0, 0, 0, 0, 0.0, 0.0, null) }
+    if (window != null) { window!!.deliver("focus", 0, 0, 1, 0, 0.0, 0.0, null) }
+  }
+
+  // The keyboard to the window in front, where `gone` had it.
+  internal fun refocus(gone : SandboxWindow) {
+    if (focused !== gone) { return }
+    focused = null
+    val next = stack.lastOrNull { it.visible and it !== gone }
+    if (next != null) { focus(next) }
+  }
+
+  internal fun closed(window : SandboxWindow) {
+    refocus(window)
+    stack.remove(window)
+  }
+
+  override fun toString() : string => "SandboxDisplay($width x $height, ${windows.size} window${windows.size == 1 ? "" : "s"})"
+}
+
+// A window on a sandbox's screen: what the system's window is to a NativeWindow outside one.
+class SandboxWindow {
+  val display : SandboxDisplay
+  internal val native : NativeWindow
+  // Its number, which NativeWindow knows it by: below 0, unlike the system's.
+  val id : int
+  var title : string
+    internal set
+  // Its size in layout units, its scale, and its size in the screen's pixels.
+  var width : int
+    private set
+  var height : int
+    private set
+  val scale : float
+  var deviceWidth : int
+    private set
+  var deviceHeight : int
+    private set
+  // Its outer corner on the screen, in the screen's pixels.
+  var x : int
+    internal set
+  var y : int
+    internal set
+  var visible = false
+    private set
+  var isOpen = true
+    private set
+  var resizable : bool
+    internal set
+  val dialog : bool
+  var owner : SandboxWindow?
+    internal set
+  // The pointer's shape over it and how the pointer is held, as the program last set them.
+  var cursor = 0
+    internal set
+  var pointerMode = 0
+    internal set
+  var icon : Image? = null
+    internal set
+  // Times its picture was presented, and times it asked for attention.
+  var presents = 0
+    private set
+  var attentionAsked = 0
+    private set
+  internal var minWidth = 0
+  internal var minHeight = 0
+  internal var maxWidth = 0
+  internal var maxHeight = 0
+  // Its picture, on the graphics card, the window's size in the screen's pixels.
+  internal var surface : Surface
+
+  internal fun init(display : SandboxDisplay, native : NativeWindow, id : int, title : string, width : int, height : int, resizable : bool, dialog : bool,
+                    owner : SandboxWindow?, scale : float, x : int, y : int) {
+    this.display = display
+    this.native = native
+    this.id = id
+    this.title = title
+    this.scale = scale
+    this.resizable = resizable
+    this.dialog = dialog
+    this.owner = owner
+    this.x = x
+    this.y = y
+    this.deviceWidth = Math.max(1, Math.round(width * scale).toInt())
+    this.deviceHeight = Math.max(1, Math.round(height * scale).toInt())
+    this.width = Math.floor(deviceWidth / scale).toInt()
+    this.height = Math.floor(deviceHeight / scale).toInt()
+    this.surface = Surface(this.width, this.height, scale)
+  }
+
+  // Whether it has the keyboard.
+  val focused : bool
+    get() => display.focused === this
+
+  // Its picture as it now is, whether or not it is showing.
+  fun snapshot() : Image => surface.toImage()
+
+  override fun toString() : string => "SandboxWindow($title, $width x $height at $x, $y${visible ? "" : ", hidden"})"
+
+  // ---- What the program does to it, through its NativeWindow ----
+
+  internal fun show() {
+    if (!isOpen) { return }
+    visible = true
+    display.raise(this)
+    display.focus(this)
+  }
+
+  internal fun hide() {
+    if (!visible) { return }
+    visible = false
+    display.refocus(this)
+  }
+
+  internal fun close() {
+    if (!isOpen) { return }
+    visible = false
+    isOpen = false
+    display.closed(this)
+    surface.dispose()
+  }
+
+  internal fun toFront() {
+    if (!isOpen) { return }
+    display.raise(this)
+    if (visible) { display.focus(this) }
+  }
+
+  internal fun requestAttention() {
+    attentionAsked += 1
+  }
+
+  internal fun present() {
+    presents += 1
+  }
+
+  // A new size of what can be drawn on, in layout units, within its limits: the picture made
+  // again at that size (clear), and the program told, as the system tells it.
+  internal fun setSize(w : int, h : int) {
+    var units = Math.max(1, w)
+    var tall = Math.max(1, h)
+    if (minWidth > 0) { units = Math.max(units, minWidth) }
+    if (minHeight > 0) { tall = Math.max(tall, minHeight) }
+    if (maxWidth > 0) { units = Math.min(units, maxWidth) }
+    if (maxHeight > 0) { tall = Math.min(tall, maxHeight) }
+    val dw = Math.max(1, Math.round(units * scale).toInt())
+    val dh = Math.max(1, Math.round(tall * scale).toInt())
+    if (dw == deviceWidth and dh == deviceHeight) { return }
+    deviceWidth = dw
+    deviceHeight = dh
+    width = Math.floor(dw / scale).toInt()
+    height = Math.floor(dh / scale).toInt()
+    val old = surface
+    surface = Surface(width, height, scale)
+    old.dispose()
+    deliver("resize", width, height, dw, dh, scale, 0.0, null)
+  }
+
+  internal fun setLimits(minW : int, minH : int, maxW : int, maxH : int) {
+    minWidth = minW
+    minHeight = minH
+    maxWidth = maxW
+    maxHeight = maxH
+  }
+
+  // What the native layer would report: an event handed to the window's NativeWindow inside the
+  // sandbox, from wherever it was sent.
+  internal fun deliver(kind : string, x : int, y : int, n1 : int, n2 : int, f1 : float, f2 : float, extra : any?) {
+    if (!isOpen) { return }
+    val n = native
+    display.sandbox.inside { n.deliver(kind, x, y, n1, n2, f1, f2, extra) }
+  }
+}

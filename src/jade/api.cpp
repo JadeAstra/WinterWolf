@@ -50,6 +50,10 @@ struct State {
     Renderer* renderer = nullptr;
     std::map<int, Window> windows;
     int nextWindow = 1;
+    // Whose each picture made by surfaceCreate or imageCard is (the sandbox plan, part 5): the
+    // number of the sandbox it was made in, 0 for the program itself, -1 for an image's copy on
+    // the card, which any code may draw from. A window's own pictures are in none.
+    std::map<int, int64_t> owners;
 
     bool hasDispatcher = false;
     size_t dispatcherPin = 0;
@@ -120,14 +124,28 @@ void release(VM& vm, Window& window) {
     vm.jobFinished();
 }
 
-// A surface is given as the value surfaceCreate made, or as a window's own by its number.
-int surfaceOf(VM& vm, Value v) {
-    if (v.isObjType(ObjType::Resource)) return static_cast<int>(static_cast<const ObjResource*>(v.as.obj)->id);
-    return vm.toInt32(v, "surface");
+// The sandbox whose code is running, by its number; 0 for the program itself.
+int64_t hostNumber(VM& vm) {
+    Host& host = vm.currentHost();
+    return host.isSandbox() ? static_cast<SandboxHost&>(host).id : 0;
 }
 
-jade::Surface& surfaceNeeded(VM& vm, Renderer& r, Value v) {
-    jade::Surface* s = r.surface(surfaceOf(vm, v));
+// A surface is given as the value surfaceCreate made, or as a window's own by its number. Code in
+// a sandbox reaches only the pictures made in it, and draws from an image's copy on the card
+// (`write` false) but never on it; the program itself reaches every picture.
+int surfaceOf(VM& vm, Value v, bool write = true) {
+    const int id = v.isObjType(ObjType::Resource) ? static_cast<int>(static_cast<const ObjResource*>(v.as.obj)->id) : vm.toInt32(v, "surface");
+    const int64_t here = hostNumber(vm);
+    if (here != 0) {
+        auto found = state().owners.find(id);
+        const int64_t owner = found == state().owners.end() ? 0 : found->second;
+        if (owner != here && !(owner == -1 && !write)) throw vm.runtimeError(Thrown::SecurityException, "a sandbox draws only on the pictures made in it");
+    }
+    return id;
+}
+
+jade::Surface& surfaceNeeded(VM& vm, Renderer& r, Value v, bool write = true) {
+    jade::Surface* s = r.surface(surfaceOf(vm, v, write));
     if (s == nullptr) throw vm.runtimeError(Thrown::IllegalStateException, "the picture has been disposed of");
     return *s;
 }
@@ -394,9 +412,8 @@ void registerJade(VM& vm) {
     // Whether there is anything to draw with here; if not, why.
     def("problem", 0, 0, [](VM& vm, int, Value*) -> Value {
         if (!vm.onLoopThread()) return vm.str("windows and drawing belong to the main thread");
-        // A sandbox has no screen yet (the sandbox plan, part 5): no display, as on a machine with
-        // none, so that Jade draws as it does there.
-        if (vm.currentHost().isSandbox()) return vm.str("a sandbox has no screen yet");
+        // A sandbox draws on the graphics card as the program does (the sandbox plan, part 5,
+        // question 12), its windows on a screen of its own that Jade keeps.
         std::string error;
         if (state().renderer == nullptr) state().renderer = Renderer::get(error);
         return state().renderer != nullptr ? Value::null() : vm.str(error);
@@ -750,15 +767,18 @@ void registerJade(VM& vm) {
         // What it takes on the card counts towards the next collection, which is what lets
         // go of the surfaces a program has stopped using.
         vm.account(static_cast<size_t>(w) * static_cast<size_t>(h) * 4);
+        state().owners[id] = hostNumber(vm);
         return Value::object(vm.alloc<ObjResource>("surface", id, &Renderer::releaseLater));
     });
     def("surfaceLargestSide", 0, 0, [](VM& vm, int, Value*) -> Value { return Value::integer(need(vm).maxSurfaceSize()); });
     def("surfaceDispose", 1, 1, [](VM& vm, int, Value* args) -> Value {
-        need(vm).destroySurface(surfaceOf(vm, args[0]));
+        const int id = surfaceOf(vm, args[0]);
+        need(vm).destroySurface(id);
+        state().owners.erase(id);
         return Value::null();
     });
     def("surfaceSize", 1, 1, [](VM& vm, int, Value* args) -> Value {
-        jade::Surface& s = surfaceNeeded(vm, need(vm), args[0]);
+        jade::Surface& s = surfaceNeeded(vm, need(vm), args[0], false);
         return pairOf(vm, {Value::integer(s.width), Value::integer(s.height)});
     });
     // cushions(width, height, background, tiles, paints): a treemap's cushions (van Wijk and van de
@@ -850,9 +870,9 @@ void registerJade(VM& vm) {
     // The pixels: red, green, blue, alpha, four bytes each, top row first.
     def("surfaceRead", 1, 1, [](VM& vm, int, Value* args) -> Value {
         Renderer& r = need(vm);
-        surfaceNeeded(vm, r, args[0]);
+        surfaceNeeded(vm, r, args[0], false);
         ObjBytes* made = vm.alloc<ObjBytes>();
-        r.read(surfaceOf(vm, args[0]), made->data);
+        r.read(surfaceOf(vm, args[0], false), made->data);
         vm.account(made->data.size());
         return Value::object(made);
     });
@@ -881,13 +901,14 @@ void registerJade(VM& vm) {
             if (id == 0) throw vm.runtimeError(Thrown::IllegalStateException, "the graphics card cannot hold a picture of " + std::to_string(w) + " by " + std::to_string(h));
             vm.account(static_cast<size_t>(w) * static_cast<size_t>(h) * 4);
             card = Value::object(vm.alloc<ObjResource>("surface", id, &Renderer::releaseLater));
+            state().owners[id] = -1;
             TempRoot keep(vm, card);
             setField("card", card);
-            r.upload(surfaceOf(vm, card), rgba);
+            r.upload(surfaceOf(vm, card, false), rgba);
         } else if (field(image, "cardAt").as.i != changes) {
             const int64_t l = std::clamp<int64_t>(field(image, "changedLeft").as.i, 0, w), t = std::clamp<int64_t>(field(image, "changedTop").as.i, 0, h);
             const int64_t rt = std::clamp<int64_t>(field(image, "changedRight").as.i, 0, w), b = std::clamp<int64_t>(field(image, "changedBottom").as.i, 0, h);
-            if (rt > l && b > t) r.uploadPart(surfaceOf(vm, card), rgba, static_cast<int>(w), static_cast<int>(l), static_cast<int>(t), static_cast<int>(rt - l), static_cast<int>(b - t));
+            if (rt > l && b > t) r.uploadPart(surfaceOf(vm, card, false), rgba, static_cast<int>(w), static_cast<int>(l), static_cast<int>(t), static_cast<int>(rt - l), static_cast<int>(b - t));
         }
         setField("cardAt", Value::integer(changes));
         // Nothing changed since this copy: empty, as Image keeps it (the largest left and top, the
@@ -1117,9 +1138,9 @@ void registerJade(VM& vm) {
     // blit(surface, x, y, alpha): another surface as it is, pixel for pixel, its corner at (x, y).
     def("blit", 4, 4, [](VM& vm, int, Value* args) -> Value {
         Renderer& r = need(vm);
-        jade::Surface& s = surfaceNeeded(vm, r, args[0]);
+        jade::Surface& s = surfaceNeeded(vm, r, args[0], false);
         const float left = static_cast<float>(dx(num(vm, args[1]))), top = static_cast<float>(dy(num(vm, args[2])));
-        r.image(surfaceOf(vm, args[0]), 0, 0, static_cast<float>(s.width), static_cast<float>(s.height), left, top, left + static_cast<float>(s.width),
+        r.image(surfaceOf(vm, args[0], false), 0, 0, static_cast<float>(s.width), static_cast<float>(s.height), left, top, left + static_cast<float>(s.width),
                 top + static_cast<float>(s.height), static_cast<float>(num(vm, args[3])));
         return Value::null();
     });
@@ -1127,10 +1148,10 @@ void registerJade(VM& vm) {
     // (in its own pixels) scaled into a rectangle.
     def("image", 10, 10, [](VM& vm, int, Value* args) -> Value {
         Renderer& r = need(vm);
-        surfaceNeeded(vm, r, args[0]);
+        surfaceNeeded(vm, r, args[0], false);
         const float sx = static_cast<float>(num(vm, args[1])), sy = static_cast<float>(num(vm, args[2]));
         const double x = num(vm, args[5]), y = num(vm, args[6]);
-        r.image(surfaceOf(vm, args[0]), sx, sy, sx + static_cast<float>(num(vm, args[3])), sy + static_cast<float>(num(vm, args[4])),
+        r.image(surfaceOf(vm, args[0], false), sx, sy, sx + static_cast<float>(num(vm, args[3])), sy + static_cast<float>(num(vm, args[4])),
                 static_cast<float>(dx(x)), static_cast<float>(dy(y)), static_cast<float>(dx(x + num(vm, args[7]))), static_cast<float>(dy(y + num(vm, args[8]))),
                 static_cast<float>(num(vm, args[9])));
         return Value::null();
