@@ -57,7 +57,8 @@ bool equal(const uint8_t* a, const uint8_t* b, size_t n);
 
 // ---- Hashes ----
 
-enum class HashKind : int { Sha256 = 1, Sha384 = 2, Sha512 = 3, Sha3_224 = 4, Sha3_256 = 5, Sha3_384 = 6, Sha3_512 = 7, Shake128 = 8, Shake256 = 9, Sha224 = 10, Sha512_256 = 11 };
+enum class HashKind : int { Sha256 = 1, Sha384 = 2, Sha512 = 3, Sha3_224 = 4, Sha3_256 = 5, Sha3_384 = 6, Sha3_512 = 7, Shake128 = 8, Shake256 = 9, Sha224 = 10, Sha512_256 = 11,
+                            Md5 = 12, Sha1 = 13 };  // the last two broken for security: legacy.cpp
 
 class Hash {
 public:
@@ -81,6 +82,8 @@ public:
 
 // A new hash of the kind, or null for a number that is none; `shakeSize` is a SHAKE's digest size.
 std::unique_ptr<Hash> newHash(HashKind kind, size_t shakeSize = 0);
+// MD5 and SHA-1 (legacy.cpp); null for another kind.
+std::unique_ptr<Hash> newLegacyHash(HashKind kind);
 // SHA-1 of a whole message, for what X.509 names with it (key identifiers, fingerprints); never for
 // signatures.
 void sha1(uint8_t out[20], const uint8_t* data, size_t size);

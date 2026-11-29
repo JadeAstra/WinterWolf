@@ -291,6 +291,8 @@ std::unique_ptr<Hash> newHash(HashKind kind, size_t shakeSize) {
         case HashKind::Sha3_512:
         case HashKind::Shake128:
         case HashKind::Shake256: return newSha3(kind, shakeSize);
+        case HashKind::Md5:
+        case HashKind::Sha1: return newLegacyHash(kind);
     }
     return nullptr;
 }

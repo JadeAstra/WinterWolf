@@ -82,7 +82,7 @@ Value newBytes(VM& vm, const uint8_t* data, size_t size) {
 
 HashKind kindOf(VM& vm, const Value& v) {
     const int64_t k = vm.toInt(v, "hash");
-    if (k < 1 || k > 11) throw vm.runtimeError(Thrown::IllegalArgumentException, "no hash numbered " + std::to_string(k));
+    if (k < 1 || k > 13) throw vm.runtimeError(Thrown::IllegalArgumentException, "no hash numbered " + std::to_string(k));
     return static_cast<HashKind>(k);
 }
 

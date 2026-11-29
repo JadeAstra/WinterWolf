@@ -1,0 +1,162 @@
+import Crypto.*
+// hashlib, as CPython 3.14's over OpenSSL: md5, sha1, sha224, sha256, sha384, sha512, sha3_224 to
+// sha3_512, shake_128 and shake_256, each WinterWolf's Crypto hash (Md5 and Sha1 there for this:
+// broken for security, kept for what names them); new() by name (any case, OpenSSL's sha-256 and
+// sha3-256 too); hash objects of _hashlib's types HASH and HASHXOF, whose digest() leaves them as
+// they were (it works on a copy: Crypto's starts again); file_digest; pbkdf2_hmac over Crypto's.
+// Not here: blake2b and blake2s (Crypto has no BLAKE2), scrypt.
+
+internal val __pyHashNames = ["md5", "sha1", "sha224", "sha256", "sha384", "sha512", "sha3_224", "sha3_256", "sha3_384", "sha3_512",
+                              "shake_128", "shake_256"]
+
+// A Crypto hash by its hashlib name, or null.
+internal fun __pyHashMake(name : string) : Hash? => when (name) {
+  "md5" -> Md5()
+  "sha1" -> Sha1()
+  "sha224" -> Sha224()
+  "sha256" -> Sha256()
+  "sha384" -> Sha384()
+  "sha512" -> Sha512()
+  "sha3_224" -> Sha3(224)
+  "sha3_256" -> Sha3(256)
+  "sha3_384" -> Sha3(384)
+  "sha3_512" -> Sha3(512)
+  "shake_128" -> Shake(128)
+  "shake_256" -> Shake(256)
+  else -> null
+}
+
+// A name as new() takes it: any case, OpenSSL's spellings (sha-256, sha3-256, sha-1) as well.
+// Python's own names (sha3_256, shake_128) are taken only as written; OpenSSL's in any case.
+internal fun __pyHashName(given : string) : string {
+  if (given in __pyHashNames) { return given }
+  val low = given.lower()
+  if (low in ["md5", "sha1", "sha224", "sha256", "sha384", "sha512"]) { return low }
+  val sha3 = Regex("^sha3-(224|256|384|512)$").find(low)
+  if (sha3 != null) { return "sha3_" + sha3.groupValues[1] }
+  val sha = Regex("^sha-(1|224|256|384|512)$").find(low)
+  if (sha != null) { return "sha" + sha.groupValues[1] }
+  val shake = Regex("^shake(128|256)$").find(low)
+  if (shake != null) { return "shake_" + shake.groupValues[1] }
+  return given   // none: new() says it is not one
+}
+
+// The data a hash takes in: bytes-like, never a str.
+internal fun __pyHashData(x : any?) : Bytes {
+  if (x is string) { throw pyTypeError("Strings must be encoded before hashing") }
+  val b = pyBytesLike(x)
+  if (b == null) { throw pyTypeError("object supporting the buffer API required") }
+  return b!!
+}
+
+internal lazy val __pyHashType : PyType = pyNativeType("HASH", "_hashlib", ["update", "digest", "hexdigest", "copy", "__repr__"], null)
+internal lazy val __pyHashXofType : PyType = pyNativeType("HASHXOF", "_hashlib", ["update", "digest", "hexdigest", "copy", "__repr__"], null)
+
+// A hash object: a Crypto hash at work, and its hashlib name.
+class PyHashObject(val hash : Hash, val name : string) : PyNative() {
+  val xof : bool = name.startsWith("shake")
+  override fun pyType() : PyType => xof ? __pyHashXofType : __pyHashType
+  override fun attr(name : string) : any? => when (name) {
+    "name" -> this.name
+    "digest_size" -> xof ? 0 : hash.size
+    "block_size" -> hash.blockSize
+    else -> pyUnbound
+  }
+  // The digest of what it has taken in, it left as it was: of a copy.
+  fun digestBytes(a : PyArgs, fn : string) : Bytes {
+    if (!xof) {
+      if (a.pos.isNotEmpty() or a.kw.isNotEmpty()) { throw pyTypeError("HASH.$fn() takes no arguments (${a.pos.size + a.kw.size} given)") }
+      return hash.copy().digest()
+    }
+    a.only(["length"])
+    val given = a.pos.isNotEmpty() ? a.pos[0] : a.get("length", pyUnbound)
+    if (given === pyUnbound) { throw pyTypeError("$fn() missing required argument 'length' (pos 1)") }
+    val length = pyIndex(given)
+    if (length < 0) { throw pyError(pyMemoryErrorType, "") }
+    return (hash.copy() as Shake).read(length)
+  }
+  override fun call(name : string, a : PyArgs) : any? {
+    return when (name) {
+      "update" -> {
+        if (a.pos.size != 1) { throw pyTypeError("HASH.update() takes exactly one argument (${a.pos.size} given)") }
+        hash.update(__pyHashData(a.pos[0]))
+        null
+      }
+      "digest" -> digestBytes(a, "digest")
+      "hexdigest" -> digestBytes(a, "hexdigest").toHex()
+      "copy" -> PyHashObject(hash.copy(), this.name)
+      "__repr__" -> "<${this.name} _hashlib.${xof ? "HASHXOF" : "HASH"} object @ ${pyHexId(this)}>"
+      else -> throw pyAttributeError("'${pyType().name}' object has no attribute '$name'", this, name)
+    }
+  }
+}
+
+// One constructor: md5(data=b'', *, usedforsecurity=True, string=None).
+internal fun __pyHashConstructor(name : string) : PyBuiltin => __pyB("openssl_$name") { a ->
+  a.only(["data", "usedforsecurity", "string"])
+  if (a.pos.size > 1) { throw pyTypeError("openssl_$name() takes at most 1 positional argument (${a.pos.size} given)") }
+  if (a.pos.isNotEmpty() and a.has("data")) { throw pyTypeError("argument for openssl_$name() given by name ('data') and position (1)") }
+  val made = PyHashObject(__pyHashMake(name)!!, name)
+  var data = a.pos.isNotEmpty() ? a.pos[0] : a.get("data", null)
+  if (data == null) { data = a.get("string", null) }
+  if (data != null) { made.hash.update(__pyHashData(data)) }
+  made
+}
+
+fun pyHashlibModule() : PyModule {
+  val m : open Map<string, any?> = {:}
+  for name in __pyHashNames { m[name] = __pyHashConstructor(name) }
+  m["new"] = __pyB("new") { a ->
+    a.only(["name", "data", "usedforsecurity", "string"])
+    val given = a.pos.isNotEmpty() ? a.pos[0] : a.get("name", pyUnbound)
+    if (given === pyUnbound) { throw pyTypeError("__hash_new() missing 1 required positional argument: 'name'") }
+    if (!(given is string)) { throw pyTypeError("new() argument 'name' must be str, not ${pyTypeName(given)}") }
+    val name = __pyHashName(given as string)
+    val made = __pyHashMake(name)
+    if (made == null) { throw pyValueError("unsupported hash type $given") }
+    val obj = PyHashObject(made!!, name)
+    var data = a.pos.size > 1 ? a.pos[1] : a.get("data", null)
+    if (data == null) { data = a.get("string", null) }
+    if (data != null) { obj.hash.update(__pyHashData(data)) }
+    obj
+  }
+  m["algorithms_guaranteed"] = pySetOfList(__pyHashNames.map { it as any? })
+  m["algorithms_available"] = pySetOfList(__pyHashNames.map { it as any? })
+  // file_digest(fileobj, digest, /): a file read to its end (readinto or read) into a hash, made by
+  // name or by a constructor.
+  m["file_digest"] = __pyB("file_digest") { a ->
+    if (a.pos.size != 2) { throw pyTypeError("file_digest() takes 2 positional arguments but ${a.pos.size} were given") }
+    val digest = a.pos[1]
+    val h = digest is string ? pyCall1(pyGetAttr(__pyHashlibMade!!, "new"), digest) : pyCall0(digest)
+    val f = a.pos[0]
+    while (true) {
+      val chunk = pyCallM1(f, "read", 262144)
+      if (!pyTruth(chunk)) { break }
+      pyCallM1(h, "update", chunk)
+    }
+    h
+  }
+  // pbkdf2_hmac(hash_name, password, salt, iterations, dklen=None)
+  m["pbkdf2_hmac"] = __pyB("pbkdf2_hmac") { a ->
+    val names = ["hash_name", "password", "salt", "iterations", "dklen"]
+    a.only(names)
+    fun arg(i : int) : any? => i < a.pos.size ? a.pos[i] : a.get(names[i], i == 4 ? null : pyUnbound)
+    for i in 0..<4 {
+      if (arg(i) === pyUnbound) { throw pyTypeError("pbkdf2_hmac() missing required argument '${names[i]}' (pos ${i + 1})") }
+    }
+    val name = __pyHashName(arg(0) as string)
+    val proto = __pyHashMake(name)
+    if (proto == null or name.startsWith("shake")) { throw pyValueError("unsupported hash type ${arg(0)}") }
+    val iterations = pyIndex(arg(3))
+    if (iterations < 1) { throw pyValueError("iteration value must be greater than 0.") }
+    val dklen = arg(4) == null ? proto!!.size : pyIndex(arg(4))
+    if (dklen < 1) { throw pyValueError("key length must be greater than 0.") }
+    Pbkdf2.derive(proto!!, __pyNeedBytes(arg(1)), __pyNeedBytes(arg(2)), iterations, dklen)
+  }
+  m["__all__"] = pyNewList((__pyHashNames + ["new", "algorithms_guaranteed", "algorithms_available", "file_digest", "pbkdf2_hmac"]).map { it as any? }.toOpenList())
+  val made = pyNativeModule("hashlib", m)
+  __pyHashlibMade = made
+  return made
+}
+
+internal var __pyHashlibMade : PyModule? = null
