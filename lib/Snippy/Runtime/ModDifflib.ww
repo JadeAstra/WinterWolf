@@ -1,0 +1,281 @@
+// difflib, as CPython 3.14's, on std's SequenceMatcher and Diff: SequenceMatcher (any hashable
+// items, a junk function, autojunk; find_longest_match, get_matching_blocks, get_opcodes,
+// get_grouped_opcodes, the three ratios; a, b, isjunk, autojunk, b2j, bjunk and bpopular kept on
+// it), Match, get_close_matches, Differ and ndiff, unified_diff, context_diff, restore,
+// IS_LINE_JUNK and IS_CHARACTER_JUNK.
+// Items are given to std's matcher as numbers: a character as its code, anything else by its
+// place in a dict of those seen (the second sequence's first, so that the junk function sees
+// the second's items, as CPython's __chain_b gives them), so equal by Python's == and hash.
+// The diffs are made whole when called, not item by item as CPython's generators make them;
+// a subclass's own find_longest_match or _dump is not used by the others. Not here: HtmlDiff,
+// diff_bytes.
+
+internal fun __dlMod(name : string) : any? => pyImport(name, 0, pyNoModule)
+
+internal lazy val __dlMatchType : any? = pyCallV(pyGetAttr(__dlMod("collections"), "namedtuple"), ["Match", "a b size", "difflib"], ["module"])
+
+internal fun __dlMatch(m : DiffMatch) : any? => pyCallV(__dlMatchType, [m.a, m.b, m.size], null)
+internal fun __dlOpcode(c : DiffOpcode) : any? => PyTuple([c.tagName, c.aFrom, c.aTo, c.bFrom, c.bTo])
+
+// The items of both sequences as numbers, and what each number stands for.
+internal class __DlItems {
+  val seen = PyDict()
+  val items : open List<any?> = []
+  fun idOf(x : any?) : int {
+    if (x is string and (x as string).size == 1) { return (x as string)[0].code }
+    val known = seen.get(x, pyUnbound)
+    if (known !== pyUnbound) { return known as int }
+    items.add(x)
+    val id = -items.size
+    seen.set(x, id)
+    return id
+  }
+  fun itemOf(id : int) : any? => id >= 0 ? id.char.toString() : items[-id - 1]
+  fun ids(seq : any?) : List<int> {
+    if (seq is string) { return (seq as string).toList().map { it.code } }
+    return pyIterable(seq).map { idOf(it) }
+  }
+}
+
+internal class __DlState(val self : any?) {
+  var items = __DlItems()
+  var aIds : List<int> = []
+  var bIds : List<int> = []
+  var matcher : SequenceMatcher<int>? = null
+
+  fun junk() : ((int) -> bool)? {
+    val f = pyGetAttr(self, "isjunk")
+    if (!pyTruth(f)) { return null }
+    return { id -> pyTruth(pyCall1(f, items.itemOf(id))) }
+  }
+
+  fun made() : SequenceMatcher<int> {
+    if (matcher == null) { matcher = SequenceMatcher<int>(aIds, bIds, junk(), pyTruth(pyGetAttr(self, "autojunk"))) }
+    return matcher!!
+  }
+
+  fun setA(a : any?) {
+    aIds = items.ids(a)
+    if (matcher != null) { matcher!!.setA(aIds) }
+  }
+
+  // __chain_b: the items made again, the second sequence's first; its map, junk and popular
+  // items kept on the object as CPython keeps them.
+  fun setB(b : any?) {
+    items = __DlItems()
+    bIds = items.ids(b)
+    val a = pyGetAttr(self, "a")
+    aIds = a == null ? [] : items.ids(a)
+    matcher = null
+    val m = made()
+    val b2j = PyDict()
+    for (id, at) in m.positions { b2j.set(items.itemOf(id), pyNewList(at.map { it as any? }.toOpenList())) }
+    pySetAttr(self, "b2j", b2j)
+    val junk = pyNewSet()
+    for id in m.junk { pyCallM1(junk, "add", items.itemOf(id)) }
+    pySetAttr(self, "bjunk", junk)
+    val popular = pyNewSet()
+    for id in m.popular { pyCallM1(popular, "add", items.itemOf(id)) }
+    pySetAttr(self, "bpopular", popular)
+  }
+}
+
+internal fun __dlState(self : any?) : __DlState {
+  val s = pyGetAttrOr(self, "_SequenceMatcher__ww", null)
+  if (s is __DlState) { return s as __DlState }
+  val made = __DlState(self)
+  pySetAttr(self, "_SequenceMatcher__ww", made)
+  return made
+}
+
+internal fun __dlArgs(a : PyArgs, fname : string, names : List<string>, required : int, defaults : List<any?>) : List<any?> =>
+  __apArgs(a, fname, names, required, defaults)
+
+internal lazy val __dlMatcherType : PyType = pyLibClass("SequenceMatcher", "difflib", [pyObjectType], {
+  "__init__": pyLibMethod("SequenceMatcher", "__init__") { self, a ->
+    val v = __dlArgs(a, "SequenceMatcher.__init__", ["isjunk", "a", "b", "autojunk"], 0, [null, "", "", true])
+    pySetAttr(self, "isjunk", v[0])
+    pySetAttr(self, "a", null)
+    pySetAttr(self, "b", null)
+    pySetAttr(self, "autojunk", v[3])
+    pyCallM2(self, "set_seqs", v[1], v[2])
+    null
+  },
+  "set_seqs": pyLibMethod("SequenceMatcher", "set_seqs") { self, a ->
+    val v = __dlArgs(a, "SequenceMatcher.set_seqs", ["a", "b"], 2, [])
+    pyCallM1(self, "set_seq1", v[0])
+    pyCallM1(self, "set_seq2", v[1])
+    null
+  },
+  "set_seq1": pyLibMethod("SequenceMatcher", "set_seq1") { self, a ->
+    val seq = __dlArgs(a, "SequenceMatcher.set_seq1", ["a"], 1, [])[0]
+    if (seq === pyGetAttr(self, "a") and seq != null) { return@pyLibMethod null }
+    pySetAttr(self, "a", seq)
+    pySetAttr(self, "matching_blocks", null)
+    pySetAttr(self, "opcodes", null)
+    __dlState(self).setA(seq)
+    null
+  },
+  "set_seq2": pyLibMethod("SequenceMatcher", "set_seq2") { self, a ->
+    val seq = __dlArgs(a, "SequenceMatcher.set_seq2", ["b"], 1, [])[0]
+    if (seq === pyGetAttr(self, "b") and seq != null) { return@pyLibMethod null }
+    pySetAttr(self, "b", seq)
+    pySetAttr(self, "matching_blocks", null)
+    pySetAttr(self, "opcodes", null)
+    pySetAttr(self, "fullbcount", null)
+    __dlState(self).setB(seq)
+    null
+  },
+  "find_longest_match": pyLibMethod("SequenceMatcher", "find_longest_match") { self, a ->
+    val v = __dlArgs(a, "SequenceMatcher.find_longest_match", ["alo", "ahi", "blo", "bhi"], 0, [0, null, 0, null])
+    val m = __dlState(self).made()
+    __dlMatch(m.longestMatch(pyIndex(v[0]), v[1] == null ? m.a.size : pyIndex(v[1]), pyIndex(v[2]), v[3] == null ? m.b.size : pyIndex(v[3])))
+  },
+  "get_matching_blocks": pyLibMethod("SequenceMatcher", "get_matching_blocks") { self, a ->
+    val known = pyGetAttr(self, "matching_blocks")
+    if (known != null) { return@pyLibMethod known }
+    val blocks = pyNewList(__dlState(self).made().matchingBlocks().map { __dlMatch(it) }.toOpenList())
+    pySetAttr(self, "matching_blocks", blocks)
+    blocks
+  },
+  "get_opcodes": pyLibMethod("SequenceMatcher", "get_opcodes") { self, a ->
+    val known = pyGetAttr(self, "opcodes")
+    if (known != null) { return@pyLibMethod known }
+    val codes = pyNewList(__dlState(self).made().opcodes().map { __dlOpcode(it) }.toOpenList())
+    pySetAttr(self, "opcodes", codes)
+    codes
+  },
+  "get_grouped_opcodes": pyLibMethod("SequenceMatcher", "get_grouped_opcodes") { self, a ->
+    val n = pyIndex(__dlArgs(a, "SequenceMatcher.get_grouped_opcodes", ["n"], 0, [3])[0])
+    val groups = __dlState(self).made().groupedOpcodes(n).map { g -> pyNewList(g.map { __dlOpcode(it) }.toOpenList()) as any? }
+    pyIter(pyNewList(groups.toOpenList()))
+  },
+  "ratio": pyLibMethod("SequenceMatcher", "ratio") { self, a -> __dlState(self).made().ratio() },
+  "quick_ratio": pyLibMethod("SequenceMatcher", "quick_ratio") { self, a -> __dlState(self).made().quickRatio() },
+  "real_quick_ratio": pyLibMethod("SequenceMatcher", "real_quick_ratio") { self, a -> __dlState(self).made().realQuickRatio() },
+  "__class_getitem__": PyClassMethod(PyBuiltin("__class_getitem__", { args, kw -> PyGenericAlias(args[0], args[1]) })),
+})
+
+// get_close_matches: the matcher made once with `word` second, each possibility first in turn.
+internal fun __dlCloseMatches(word : any?, possibilities : any?, n : any?, cutoff : any?) : any? {
+  if (!pyTruth(pyGt(n, 0))) { throw pyValueError("n must be > 0: ${pyRepr(n)}") }
+  if (!(pyTruth(pyLe(0.0, cutoff)) and pyTruth(pyLe(cutoff, 1.0)))) { throw pyValueError("cutoff must be in [0.0, 1.0]: ${pyRepr(cutoff)}") }
+  val items = __DlItems()
+  val m = SequenceMatcher<int>([], items.ids(word))
+  val c = pyToFloat(cutoff)
+  val result : open List<any?> = []
+  for x in pyIterable(possibilities) {
+    m.setA(items.ids(x))
+    if (m.realQuickRatio() >= c and m.quickRatio() >= c and m.ratio() >= c) { result.add(PyTuple([m.ratio(), x])) }
+  }
+  val best = pyIterable(pyCallM2(__dlMod("heapq"), "nlargest", n, pyNewList(result)))
+  return pyNewList(best.map { (it as PyTuple).items[1] }.toOpenList())
+}
+
+internal fun __dlStrings(seq : any?, what : string) : List<string> {
+  val out : open List<string> = []
+  for x in pyIterable(seq) {
+    if (!(x is string)) { throw pyTypeError("$what must be str, not ${pyTypeName(x)} (${pyRepr(x)})") }
+    out.add(x as string)
+  }
+  return out
+}
+
+internal val __dlLineJunk : PyBuiltin = __pyB("IS_LINE_JUNK") { a ->
+  val v = __apArgs(a, "IS_LINE_JUNK", ["line", "pat"], 1, [null])
+  if (v[1] == null) { pyContains("#", pyCallM0(v[0], "strip")) } else { pyCall1(v[1], v[0]) != null }
+}
+internal val __dlCharJunk : PyBuiltin = __pyB("IS_CHARACTER_JUNK") { a ->
+  val v = __apArgs(a, "IS_CHARACTER_JUNK", ["ch", "ws"], 1, [" \t"])
+  pyContains(v[1], v[0])
+}
+
+internal fun __dlLinePredicate(f : any?) : ((string) -> bool)? {
+  if (f == null) { return null }
+  if (f === __dlLineJunk) { return { s -> Diff.isLineJunk(s) } }
+  return { s -> pyTruth(pyCall1(f, s)) }
+}
+internal fun __dlCharPredicate(f : any?) : ((char) -> bool)? {
+  if (f == null) { return null }
+  if (f === __dlCharJunk) { return { c -> Diff.isCharacterJunk(c) } }
+  return { c -> pyTruth(pyCall1(f, c.toString())) }
+}
+
+internal fun __dlCompare(a : any?, b : any?, lineJunk : any?, charJunk : any?) : any? {
+  val lines = Diff.lines(__dlStrings(a, "lines to compare"), __dlStrings(b, "lines to compare"), __dlLinePredicate(lineJunk), __dlCharPredicate(charJunk))
+  return pyIter(pyNewList(lines.map { it as any? }.toOpenList()))
+}
+
+internal lazy val __dlDifferType : PyType = pyLibClass("Differ", "difflib", [pyObjectType], {
+  "__init__": pyLibMethod("Differ", "__init__") { self, a ->
+    val v = __dlArgs(a, "Differ.__init__", ["linejunk", "charjunk"], 0, [null, null])
+    pySetAttr(self, "linejunk", v[0])
+    pySetAttr(self, "charjunk", v[1])
+    null
+  },
+  "compare": pyLibMethod("Differ", "compare") { self, a ->
+    val v = __dlArgs(a, "Differ.compare", ["a", "b"], 2, [])
+    __dlCompare(v[0], v[1], pyGetAttr(self, "linejunk"), pyGetAttr(self, "charjunk"))
+  },
+})
+
+// _check_types, as unified_diff and context_diff check what they are given.
+internal fun __dlCheckTypes(a : any?, b : any?, args : List<any?>) {
+  for seq in [a, b] {
+    if (pyTruth(seq)) {
+      val first = pyGetItem(seq, 0)
+      if (!(first is string)) { throw pyTypeError("lines to compare must be str, not ${pyTypeName(first)} (${pyRepr(first)})") }
+    }
+  }
+  for seq in [a, b] {
+    if (seq is string) { throw pyTypeError("input must be a sequence of strings, not str") }
+  }
+  for arg in args {
+    if (!(arg is string)) { throw pyTypeError("all arguments must be str, not: ${pyRepr(arg)}") }
+  }
+}
+
+internal fun __dlFileDiff(name : string, a : PyArgs, unified : bool) : any? {
+  val v = __dlArgs(a, name, ["a", "b", "fromfile", "tofile", "fromfiledate", "tofiledate", "n", "lineterm"], 2, ["", "", "", "", 3, "\n"])
+  __dlCheckTypes(v[0], v[1], [v[2], v[3], v[4], v[5], v[7]])
+  val x = __dlStrings(v[0], "lines to compare")
+  val y = __dlStrings(v[1], "lines to compare")
+  val n = pyIndex(v[6])
+  val lines = unified ? Diff.unified(x, y, v[2] as string, v[3] as string, v[4] as string, v[5] as string, n, v[7] as string)
+                      : Diff.context(x, y, v[2] as string, v[3] as string, v[4] as string, v[5] as string, n, v[7] as string)
+  return pyIter(pyNewList(lines.map { it as any? }.toOpenList()))
+}
+
+fun pyDifflibModule() : PyModule {
+  val m : open Map<string, any?> = {:}
+  m["__all__"] = pyNewList(["get_close_matches", "ndiff", "restore", "SequenceMatcher", "Differ", "IS_CHARACTER_JUNK", "IS_LINE_JUNK",
+                            "context_diff", "unified_diff", "diff_bytes", "HtmlDiff", "Match"])
+  m["Match"] = __dlMatchType
+  m["SequenceMatcher"] = __dlMatcherType
+  m["Differ"] = __dlDifferType
+  m["IS_LINE_JUNK"] = __dlLineJunk
+  m["IS_CHARACTER_JUNK"] = __dlCharJunk
+  m["get_close_matches"] = __pyB("get_close_matches") { a ->
+    val v = __apArgs(a, "get_close_matches", ["word", "possibilities", "n", "cutoff"], 2, [3, 0.6])
+    __dlCloseMatches(v[0], v[1], v[2], v[3])
+  }
+  m["ndiff"] = __pyB("ndiff") { a ->
+    val v = __apArgs(a, "ndiff", ["a", "b", "linejunk", "charjunk"], 2, [null, __dlCharJunk])
+    __dlCompare(v[0], v[1], v[2], v[3])
+  }
+  m["unified_diff"] = __pyB("unified_diff") { a -> __dlFileDiff("unified_diff", a, true) }
+  m["context_diff"] = __pyB("context_diff") { a -> __dlFileDiff("context_diff", a, false) }
+  m["restore"] = __pyB("restore") { a ->
+    val v = __apArgs(a, "restore", ["delta", "which"], 2, [])
+    val which = pyCall1(pyBuiltin("int"), v[1])
+    val tag = pyTruth(pyEq(which, 1)) ? "- " : pyTruth(pyEq(which, 2)) ? "+ " : null
+    if (tag == null) { throw pyValueError("unknown delta choice (must be 1 or 2): ${pyRepr(v[1])}") }
+    val out : open List<any?> = []
+    for line in pyIterable(v[0]) {
+      val head = pyGetItem(line, PySlice(null, 2, null))
+      if (pyTruth(pyEq(head, "  ")) or pyTruth(pyEq(head, tag))) { out.add(pyGetItem(line, PySlice(2, null, null))) }
+    }
+    pyIter(pyNewList(out))
+  }
+  return pyNativeModule("difflib", m)
+}

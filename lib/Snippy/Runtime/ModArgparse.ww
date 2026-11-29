@@ -1,0 +1,2163 @@
+// argparse, as CPython 3.14's argparse.py: ArgumentParser (prog, usage, description, epilog,
+// parents, formatter_class, prefix_chars, fromfile_prefix_chars, argument_default,
+// conflict_handler, add_help, allow_abbrev, exit_on_error, suggest_on_error, color), its actions
+// (store, store_const, store_true, store_false, append, append_const, extend, count, help,
+// version, parsers, BooleanOptionalAction, a program's own), every nargs, types, choices,
+// defaults, argument groups and mutually exclusive groups, subcommands, conflicts resolved, the
+// parse (short options run together, abbreviations, negative numbers, "--", intermixed), the help
+// formatters (HelpFormatter and its four kinds), Namespace, FileType, ArgumentError and
+// ArgumentTypeError. Every class a Python class, and a parser's, a formatter's and an action's
+// methods called through the object, so that a program's own (an Action's __call__, a parser's
+// error, a formatter's _split_lines) are used as in CPython.
+// The width of the help is COLUMNS less 2, else 78: Snippy's sys.stdout is never a terminal, as
+// CPython's is not when its output goes to a file. Colours as _colorize gives them, where
+// PYTHON_COLORS or FORCE_COLOR asks for them.
+
+internal val __apSup = "==SUPPRESS=="
+internal fun __apIsSup(x : any?) : bool => x is string and (x as string) == __apSup
+internal fun __apMod(name : string) : any? => pyImport(name, 0, pyNoModule)
+internal fun __apSys() : any? => __apMod("sys")
+internal fun __apA(o : any?, name : string) : any? => pyGetAttr(o, name)
+internal fun __apSet(o : any?, name : string, v : any?) { pySetAttr(o, name, v) }
+internal fun __apCall(o : any?, name : string, args : List<any?>) : any? => pyCallV(pyGetAttr(o, name), args, null)
+internal fun __apNone(x : any?) : bool => x == null
+internal fun __apIn(list : List<any?>, x : any?) : bool => list.any { it === x }
+internal fun __apNargsIs(n : any?, s : string) : bool => n is string and (n as string) == s
+internal fun __apIsZero(n : any?) : bool => n != null and pyTruth(pyEq(n, 0))
+internal fun __apList(x : any?) : open List<any?> => x as open List<any?>
+internal fun __apStrs(x : any?) : List<string> => pyIterable(x).map { pyStr(it) }
+
+// A function's arguments bound to its parameters as CPython binds them: `names` in order, the
+// first `required` needed, the rest from `defaults`, at most `positional` of them given by place.
+internal fun __apArgs(a : PyArgs, fname : string, names : List<string>, required : int, defaults : List<any?>, positional : int = -1) : List<any?> {
+  val most = positional < 0 ? names.size : positional
+  for k in a.kw.keys {
+    if (!(k in names)) { throw pyTypeError("$fname() got an unexpected keyword argument '$k'" + pyDidYouMean(names, k)) }
+  }
+  if (a.pos.size > most) {
+    val given = a.pos.size + 1
+    throw pyTypeError(required == most ? "$fname() takes ${most + 1} positional argument${most == 0 ? "" : "s"} but $given were given"
+                                       : "$fname() takes from ${required + 1} to ${most + 1} positional arguments but $given were given")
+  }
+  val out : open List<any?> = []
+  val missing : open List<string> = []
+  for (i, n) in names.withIndex() {
+    if (i < a.pos.size) {
+      if (a.has(n)) { throw pyTypeError("$fname() got multiple values for argument '$n'") }
+      out.add(a.pos[i])
+    } else if (a.has(n)) {
+      out.add(a.get(n, null))
+    } else if (i < required) {
+      missing.add("'$n'")
+      out.add(null)
+    } else {
+      out.add(defaults[i - required])
+    }
+  }
+  if (missing.isNotEmpty()) {
+    val listed = missing.size == 1 ? missing[0] : missing.size == 2 ? "${missing[0]} and ${missing[1]}"
+                 : missing[..<(missing.size - 1)].join(", ") + ", and " + missing[missing.size - 1]
+    throw pyTypeError("$fname() missing ${missing.size} required positional argument${missing.size == 1 ? "" : "s"}: $listed")
+  }
+  return out
+}
+
+// The call's keywords as a dict, in their order.
+internal fun __apKw(a : PyArgs) : PyDict {
+  val d = PyDict()
+  for (k, v) in a.kw { d.set(k, v) }
+  return d
+}
+
+internal fun __apArgumentError(argument : any?, message : string) : PyError => pyRaise(pyCall2(__apArgumentErrorType, argument, message))
+
+internal fun __apIsArgumentError(e : PyError) : bool => e.exc.cls.isSubtype(__apArgumentErrorType)
+
+// ---- Colours ----
+
+internal val __apThemeNames = ["usage", "prog", "prog_extra", "heading", "summary_long_option", "summary_short_option", "summary_label",
+                               "summary_action", "long_option", "short_option", "label", "action", "reset"]
+internal val __apThemeCodes = ["\u{1B}[1;34m", "\u{1B}[1;35m", "\u{1B}[35m", "\u{1B}[1;34m", "\u{1B}[36m", "\u{1B}[32m", "\u{1B}[33m",
+                               "\u{1B}[32m", "\u{1B}[1;36m", "\u{1B}[1;32m", "\u{1B}[1;33m", "\u{1B}[1;32m", "\u{1B}[0m"]
+
+internal lazy val __apThemeType : PyType = pyLibClass("Argparse", "_colorize", [pyObjectType], {:})
+
+internal fun __apTheme(color : bool) : any? {
+  val t = pyCall0(__apThemeType)
+  for (i, n) in __apThemeNames.withIndex() { __apSet(t, n, color ? __apThemeCodes[i] : "") }
+  return t
+}
+
+internal fun __apEnv(name : string) : any? => pyCallM2(pyGetAttr(__apMod("os"), "environ"), "get", name, null)
+
+// _colorize.can_colorize, for sys.stdout (never a terminal in Snippy).
+internal fun __apCanColorize() : bool {
+  val colors = __apEnv("PYTHON_COLORS")
+  if (colors == "0") { return false }
+  if (colors == "1") { return true }
+  if (pyTruth(__apEnv("NO_COLOR"))) { return false }
+  if (pyTruth(__apEnv("FORCE_COLOR"))) { return true }
+  return false
+}
+
+internal val __apDecolor : PyBuiltin = __pyB("decolor") { a ->
+  var text = pyStr(a.pos[0])
+  for code in __apThemeCodes { text = text.replace(code, "") }
+  text
+}
+internal val __apIdentity : PyBuiltin = __pyB("_identity") { a -> a.pos[0] }
+
+// shutil.get_terminal_size().columns: COLUMNS where it is a number above 0, else 80.
+internal fun __apColumns() : int {
+  val c = __apEnv("COLUMNS")
+  if (c is string) {
+    try {
+      val n = pyIndex(pyCall1(pyBuiltin("int"), c))
+      if (n > 0) { return n }
+    } catch (e : PyError) {
+      if (!e.exc.cls.isSubtype(pyValueErrorType)) { throw e }
+    }
+  }
+  return 80
+}
+
+// ---- _AttributeHolder ----
+
+internal fun __apHolderRepr(self : any?) : string {
+  val parts : open List<string> = []
+  val star = PyDict()
+  for arg in pyIterable(pyCallM0(self, "_get_args")) { parts.add(pyRepr(arg)) }
+  for item in pyIterable(pyCallM0(self, "_get_kwargs")) {
+    val pair = pyIterable(item)
+    val name = pair[0]
+    if (pyTruth(pyCallM0(name, "isidentifier"))) { parts.add("${pyStr(name)}=${pyRepr(pair[1])}") } else { star.set(name, pair[1]) }
+  }
+  if (star.count > 0) { parts.add("**" + pyRepr(star)) }
+  return "${pyTypeOf(self).name}(${parts.join(", ")})"
+}
+
+internal fun __apDictItems(self : any?) : any? {
+  val d = pyGetAttr(self, "__dict__") as PyDict
+  val out : open List<any?> = []
+  for (i, k) in d.keyList().withIndex() { out.add(PyTuple([k, pyGetItem(d, k)])) }
+  return pyNewList(out)
+}
+
+internal fun __apNamedItems(self : any?, names : List<string>) : any? => pyNewList(names.map { PyTuple([it, pyGetAttr(self, it)]) as any? }.toOpenList())
+
+internal lazy val __apHolderType : PyType = pyLibClass("_AttributeHolder", "argparse", [pyObjectType], {
+  "__repr__": pyLibMethod("_AttributeHolder", "__repr__") { self, a -> __apHolderRepr(self) },
+  "_get_kwargs": pyLibMethod("_AttributeHolder", "_get_kwargs") { self, a -> __apDictItems(self) },
+  "_get_args": pyLibMethod("_AttributeHolder", "_get_args") { self, a -> pyNewList([]) },
+})
+
+// ---- Exceptions ----
+
+// _get_action_name: how an error names an argument.
+internal fun __apActionName(argument : any?) : any? {
+  if (argument == null) { return null }
+  val options = pyGetAttr(argument, "option_strings")
+  if (pyTruth(options)) { return __apStrs(options).join("/") }
+  val metavar = pyGetAttr(argument, "metavar")
+  if (metavar != null and !__apIsSup(metavar)) {
+    if (!(metavar is PyTuple)) { return metavar }
+    val nargs = pyGetAttr(argument, "nargs")
+    val items = (metavar as PyTuple).items
+    if (__apNargsIs(nargs, "*") and items.size == 2) { return pyMod("%s[, %s]", metavar) }
+    if (__apNargsIs(nargs, "+")) { return pyMod("%s[, %s]", metavar) }
+    return items.map { pyStr(it) }.join(", ")
+  }
+  val dest = pyGetAttr(argument, "dest")
+  if (dest != null and !__apIsSup(dest)) { return dest }
+  val choices = pyGetAttr(argument, "choices")
+  if (pyTruth(choices)) { return "{" + __apStrs(choices).join(",") + "}" }
+  return null
+}
+
+internal lazy val __apArgumentErrorType : PyType = pyLibClass("ArgumentError", "argparse", [pyExceptionType], {
+  "__init__": pyLibMethod("ArgumentError", "__init__") { self, a ->
+    val v = __apArgs(a, "ArgumentError.__init__", ["argument", "message"], 2, [])
+    __apSet(self, "argument_name", __apActionName(v[0]))
+    __apSet(self, "message", v[1])
+    null
+  },
+  "__str__": pyLibMethod("ArgumentError", "__str__") { self, a ->
+    val name = pyGetAttr(self, "argument_name")
+    val message = pyStr(pyGetAttr(self, "message"))
+    name == null ? message : "argument ${pyStr(name)}: $message"
+  },
+})
+
+internal lazy val __apArgumentTypeErrorType : PyType = pyLibClass("ArgumentTypeError", "argparse", [pyExceptionType], {:})
+
+// ---- Actions ----
+
+internal val __apActionFields = ["option_strings", "dest", "nargs", "const", "default", "type", "choices", "required", "help", "metavar", "deprecated"]
+
+internal fun __apActionInit(self : any?, optionStrings : any?, dest : any?, nargs : any?, const : any?, default : any?, type : any?, choices : any?,
+                            required : any?, help : any?, metavar : any?, deprecated : any?) {
+  __apSet(self, "option_strings", optionStrings)
+  __apSet(self, "dest", dest)
+  __apSet(self, "nargs", nargs)
+  __apSet(self, "const", const)
+  __apSet(self, "default", default)
+  __apSet(self, "type", type)
+  __apSet(self, "choices", choices)
+  __apSet(self, "required", required)
+  __apSet(self, "help", help)
+  __apSet(self, "metavar", metavar)
+  __apSet(self, "deprecated", deprecated)
+}
+
+// An action's __init__ taking all of Action's parameters (Action, _StoreAction, _AppendAction).
+internal fun __apFullInit(owner : string, check : (any?, any?) -> unit) : PyBuiltin => pyLibMethod(owner, "__init__") { self, a ->
+  val v = __apArgs(a, "$owner.__init__", __apActionFields, 2, [null, null, null, null, null, false, null, null, false])
+  check(v[2], v[3])
+  __apActionInit(self, v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], v[8], v[9], v[10])
+  null
+}
+
+internal fun __apNeedsArgs(kind : string, advice : string) : (any?, any?) -> unit => { nargs, const ->
+  if (__apIsZero(nargs)) { throw pyValueError("nargs for $kind actions must be != 0; $advice") }
+  if (const != null and !__apNargsIs(nargs, "?")) { throw pyValueError("nargs must be '?' to supply const") }
+}
+
+internal fun __apCopyItems(items : any?) : any? {
+  if (items == null) { return pyNewList([]) }
+  if (pyTypeOf(items) === pyListType) { return pyNewList(__apList(items).toOpenList()) }
+  return pyCallM1(__apMod("copy"), "copy", items)
+}
+
+internal fun __apCallArgs(a : PyArgs, owner : string) : List<any?> =>
+  __apArgs(a, "$owner.__call__", ["parser", "namespace", "values", "option_string"], 3, [null])
+
+internal lazy val __apActionType : PyType = pyLibClass("Action", "argparse", [__apHolderType], {
+  "__init__": __apFullInit("Action") { n, c -> },
+  "_get_kwargs": pyLibMethod("Action", "_get_kwargs") { self, a -> __apNamedItems(self, __apActionFields) },
+  "format_usage": pyLibMethod("Action", "format_usage") { self, a -> pyGetItem(pyGetAttr(self, "option_strings"), 0) },
+  "__call__": pyLibMethod("Action", "__call__") { self, a -> throw pyError(pyNotImplementedErrorType, ".__call__() not defined") },
+})
+
+internal lazy val __apBooleanOptionalType : PyType = pyLibClass("BooleanOptionalAction", "argparse", [__apActionType], {
+  "__init__": pyLibMethod("BooleanOptionalAction", "__init__") { self, a ->
+    val v = __apArgs(a, "BooleanOptionalAction.__init__", ["option_strings", "dest", "default", "required", "help", "deprecated"], 2, [null, false, null, false])
+    val strings : open List<any?> = []
+    for s in pyIterable(v[0]) {
+      strings.add(s)
+      val text = pyStr(s)
+      if (text.startsWith("--")) {
+        if (text.startsWith("--no-")) { throw pyValueError("invalid option name ${pyRepr(s)} for BooleanOptionalAction") }
+        strings.add("--no-" + text[2..])
+      }
+    }
+    __apActionInit(self, pyNewList(strings), v[1], 0, null, v[2], null, null, v[3], v[4], null, v[5])
+    null
+  },
+  "__call__": pyLibMethod("BooleanOptionalAction", "__call__") { self, a ->
+    val v = __apCallArgs(a, "BooleanOptionalAction")
+    if (pyContains(pyGetAttr(self, "option_strings"), v[3])) {
+      __apSet(v[1], pyStr(pyGetAttr(self, "dest")), !pyStr(v[3]).startsWith("--no-"))
+    }
+    null
+  },
+  "format_usage": pyLibMethod("BooleanOptionalAction", "format_usage") { self, a -> __apStrs(pyGetAttr(self, "option_strings")).join(" | ") },
+})
+
+internal lazy val __apStoreType : PyType = pyLibClass("_StoreAction", "argparse", [__apActionType], {
+  "__init__": __apFullInit("_StoreAction", __apNeedsArgs("store", "if you have nothing to store, actions such as store true or store const may be more appropriate")),
+  "__call__": pyLibMethod("_StoreAction", "__call__") { self, a ->
+    val v = __apCallArgs(a, "_StoreAction")
+    __apSet(v[1], pyStr(pyGetAttr(self, "dest")), v[2])
+    null
+  },
+})
+
+internal val __apConstNames = ["option_strings", "dest", "const", "default", "required", "help", "metavar", "deprecated"]
+
+internal lazy val __apStoreConstType : PyType = pyLibClass("_StoreConstAction", "argparse", [__apActionType], {
+  "__init__": pyLibMethod("_StoreConstAction", "__init__") { self, a ->
+    val v = __apArgs(a, "_StoreConstAction.__init__", __apConstNames, 2, [null, null, false, null, null, false])
+    __apActionInit(self, v[0], v[1], 0, v[2], v[3], null, null, v[4], v[5], null, v[7])
+    null
+  },
+  "__call__": pyLibMethod("_StoreConstAction", "__call__") { self, a ->
+    val v = __apCallArgs(a, "_StoreConstAction")
+    __apSet(v[1], pyStr(pyGetAttr(self, "dest")), pyGetAttr(self, "const"))
+    null
+  },
+})
+
+internal fun __apStoreBool(owner : string, value : bool) : PyBuiltin => pyLibMethod(owner, "__init__") { self, a ->
+  val v = __apArgs(a, "$owner.__init__", ["option_strings", "dest", "default", "required", "help", "deprecated"], 2, [!value, false, null, false])
+  __apActionInit(self, v[0], v[1], 0, value, v[2], null, null, v[3], v[4], null, v[5])
+  null
+}
+
+internal lazy val __apStoreTrueType : PyType = pyLibClass("_StoreTrueAction", "argparse", [__apStoreConstType], {
+  "__init__": __apStoreBool("_StoreTrueAction", true),
+})
+internal lazy val __apStoreFalseType : PyType = pyLibClass("_StoreFalseAction", "argparse", [__apStoreConstType], {
+  "__init__": __apStoreBool("_StoreFalseAction", false),
+})
+
+internal fun __apAppendTo(self : any?, namespace : any?, value : any?, extend : bool) {
+  val dest = pyStr(pyGetAttr(self, "dest"))
+  val items = __apCopyItems(pyGetAttrOr(namespace, dest, null))
+  if (extend) { pyCallM1(items, "extend", value) } else { pyCallM1(items, "append", value) }
+  __apSet(namespace, dest, items)
+}
+
+internal lazy val __apAppendType : PyType = pyLibClass("_AppendAction", "argparse", [__apActionType], {
+  "__init__": __apFullInit("_AppendAction", __apNeedsArgs("append", "if arg strings are not supplying the value to append, the append const action may be more appropriate")),
+  "__call__": pyLibMethod("_AppendAction", "__call__") { self, a ->
+    val v = __apCallArgs(a, "_AppendAction")
+    __apAppendTo(self, v[1], v[2], false)
+    null
+  },
+})
+
+internal lazy val __apAppendConstType : PyType = pyLibClass("_AppendConstAction", "argparse", [__apActionType], {
+  "__init__": pyLibMethod("_AppendConstAction", "__init__") { self, a ->
+    val v = __apArgs(a, "_AppendConstAction.__init__", __apConstNames, 2, [null, null, false, null, null, false])
+    __apActionInit(self, v[0], v[1], 0, v[2], v[3], null, null, v[4], v[5], v[6], v[7])
+    null
+  },
+  "__call__": pyLibMethod("_AppendConstAction", "__call__") { self, a ->
+    val v = __apCallArgs(a, "_AppendConstAction")
+    __apAppendTo(self, v[1], pyGetAttr(self, "const"), false)
+    null
+  },
+})
+
+internal lazy val __apExtendType : PyType = pyLibClass("_ExtendAction", "argparse", [__apAppendType], {
+  "__call__": pyLibMethod("_ExtendAction", "__call__") { self, a ->
+    val v = __apCallArgs(a, "_ExtendAction")
+    __apAppendTo(self, v[1], v[2], true)
+    null
+  },
+})
+
+internal lazy val __apCountType : PyType = pyLibClass("_CountAction", "argparse", [__apActionType], {
+  "__init__": pyLibMethod("_CountAction", "__init__") { self, a ->
+    val v = __apArgs(a, "_CountAction.__init__", ["option_strings", "dest", "default", "required", "help", "deprecated"], 2, [null, false, null, false])
+    __apActionInit(self, v[0], v[1], 0, null, v[2], null, null, v[3], v[4], null, v[5])
+    null
+  },
+  "__call__": pyLibMethod("_CountAction", "__call__") { self, a ->
+    val v = __apCallArgs(a, "_CountAction")
+    val dest = pyStr(pyGetAttr(self, "dest"))
+    val count = pyGetAttrOr(v[1], dest, null)
+    __apSet(v[1], dest, pyAdd(count ?: 0, 1))
+    null
+  },
+})
+
+internal lazy val __apHelpType : PyType = pyLibClass("_HelpAction", "argparse", [__apActionType], {
+  "__init__": pyLibMethod("_HelpAction", "__init__") { self, a ->
+    val v = __apArgs(a, "_HelpAction.__init__", ["option_strings", "dest", "default", "help", "deprecated"], 1, [__apSup, __apSup, null, false])
+    __apActionInit(self, v[0], v[1], 0, null, v[2], null, null, false, v[3], null, v[4])
+    null
+  },
+  "__call__": pyLibMethod("_HelpAction", "__call__") { self, a ->
+    val v = __apCallArgs(a, "_HelpAction")
+    pyCallM0(v[0], "print_help")
+    pyCallM0(v[0], "exit")
+    null
+  },
+})
+
+internal lazy val __apVersionType : PyType = pyLibClass("_VersionAction", "argparse", [__apActionType], {
+  "__init__": pyLibMethod("_VersionAction", "__init__") { self, a ->
+    val v = __apArgs(a, "_VersionAction.__init__", ["option_strings", "version", "dest", "default", "help", "deprecated"], 1, [null, __apSup, __apSup, null, false])
+    val help = v[4] ?: "show program's version number and exit"
+    __apActionInit(self, v[0], v[2], 0, null, v[3], null, null, false, help, null, false)
+    __apSet(self, "version", v[1])
+    null
+  },
+  "__call__": pyLibMethod("_VersionAction", "__call__") { self, a ->
+    val v = __apCallArgs(a, "_VersionAction")
+    val parser = v[0]
+    val version = pyGetAttr(self, "version") ?: pyGetAttr(parser, "version")
+    val formatter = pyCallM0(parser, "_get_formatter")
+    pyCallM1(formatter, "add_text", version)
+    pyCallM2(parser, "_print_message", pyCallM0(formatter, "format_help"), pyGetAttr(__apSys(), "stdout"))
+    pyCallM0(parser, "exit")
+    null
+  },
+})
+
+internal lazy val __apChoicesPseudoType : PyType = pyLibClass("_ChoicesPseudoAction", "argparse", [__apActionType], {
+  "__init__": pyLibMethod("_ChoicesPseudoAction", "__init__") { self, a ->
+    val v = __apArgs(a, "_ChoicesPseudoAction.__init__", ["name", "aliases", "help"], 3, [])
+    var metavar = pyStr(v[0])
+    if (pyTruth(v[1])) { metavar += " (" + __apStrs(v[1]).join(", ") + ")" }
+    __apActionInit(self, pyNewList([]), v[0], null, null, null, null, null, false, v[2], metavar, false)
+    null
+  },
+})
+
+internal lazy val __apSubParsersType : PyType = pyLibClass("_SubParsersAction", "argparse", [__apActionType], {
+  "_ChoicesPseudoAction": __apChoicesPseudoType,
+  "__init__": pyLibMethod("_SubParsersAction", "__init__") { self, a ->
+    val v = __apArgs(a, "_SubParsersAction.__init__", ["option_strings", "prog", "parser_class", "dest", "required", "help", "metavar"], 3,
+                     [__apSup, false, null, null])
+    __apSet(self, "_prog_prefix", v[1])
+    __apSet(self, "_parser_class", v[2])
+    val map = PyDict()
+    __apSet(self, "_name_parser_map", map)
+    __apSet(self, "_choices_actions", pyNewList([]))
+    __apSet(self, "_deprecated", pyNewSet())
+    __apSet(self, "_color", true)
+    __apActionInit(self, v[0], v[3], "A...", null, null, null, map, v[4], v[5], v[6], false)
+    null
+  },
+  "add_parser": pyLibMethod("_SubParsersAction", "add_parser") { self, a ->
+    if (a.pos.size != 1) {
+      throw pyTypeError(a.pos.isEmpty() ? "_SubParsersAction.add_parser() missing 1 required positional argument: 'name'"
+                                        : "_SubParsersAction.add_parser() takes 2 positional arguments but ${a.pos.size + 1} were given")
+    }
+    val name = a.pos[0]
+    val kwargs = __apKw(a)
+    val deprecated = kwargs.get("deprecated", false)
+    kwargs.remove("deprecated")
+    if (kwargs.get("prog", null) == null) { kwargs.set("prog", "${pyStr(pyGetAttr(self, "_prog_prefix"))} ${pyStr(name)}") }
+    if (kwargs.get("color", null) == null) { kwargs.set("color", pyGetAttr(self, "_color")) }
+    val aliases = kwargs.get("aliases", PyTuple([]))
+    kwargs.remove("aliases")
+    val map = pyGetAttr(self, "_name_parser_map") as PyDict
+    if (map.has(name)) { throw pyValueError("conflicting subparser: ${pyStr(name)}") }
+    for alias in pyIterable(aliases) {
+      if (map.has(alias)) { throw pyValueError("conflicting subparser alias: ${pyStr(alias)}") }
+    }
+    var choice : any? = null
+    if (kwargs.has("help")) {
+      val help = kwargs.get("help", null)
+      kwargs.remove("help")
+      choice = pyCallV(pyGetAttr(self, "_ChoicesPseudoAction"), [name, aliases, help], null)
+      pyCallM1(pyGetAttr(self, "_choices_actions"), "append", choice)
+    }
+    val parser = pyCallEx(pyGetAttr(self, "_parser_class"), [], [null, kwargs])
+    if (choice != null) { pyCallM1(parser, "_check_help", choice) }
+    map.set(name, parser)
+    for alias in pyIterable(aliases) { map.set(alias, parser) }
+    if (pyTruth(deprecated)) {
+      val dep = pyGetAttr(self, "_deprecated")
+      pyCallM1(dep, "add", name)
+      pyCallM1(dep, "update", aliases)
+    }
+    parser
+  },
+  "_get_subactions": pyLibMethod("_SubParsersAction", "_get_subactions") { self, a -> pyGetAttr(self, "_choices_actions") },
+  "__call__": pyLibMethod("_SubParsersAction", "__call__") { self, a ->
+    val v = __apCallArgs(a, "_SubParsersAction")
+    val parser = v[0]
+    val namespace = v[1]
+    val values = pyIterable(v[2])
+    val parserName = values[0]
+    val argStrings = pyNewList(values[1..].toOpenList())
+    val dest = pyGetAttr(self, "dest")
+    if (!__apIsSup(dest)) { __apSet(namespace, pyStr(dest), parserName) }
+    val map = pyGetAttr(self, "_name_parser_map") as PyDict
+    if (!map.has(parserName)) {
+      throw __apArgumentError(self, "unknown parser ${pyRepr(parserName)} (choices: ${__apStrs(map).join(", ")})")
+    }
+    val subparser = map.get(parserName, null)
+    if (pyContains(pyGetAttr(self, "_deprecated"), parserName)) {
+      pyCallM1(parser, "_warning", "command '${pyStr(parserName)}' is deprecated")
+    }
+    val result = pyIterable(pyCallM2(subparser, "parse_known_args", argStrings, null))
+    val sub = pyGetAttr(result[0], "__dict__") as PyDict
+    for k in sub.keyList() { __apSet(namespace, pyStr(k), pyGetItem(sub, k)) }
+    val rest = result[1]
+    if (pyTruth(rest)) {
+      if (!pyTruth(pyHasAttr(namespace, "_unrecognized_args"))) { __apSet(namespace, "_unrecognized_args", pyNewList([])) }
+      pyCallM1(pyGetAttr(namespace, "_unrecognized_args"), "extend", rest)
+    }
+    null
+  },
+})
+
+// ---- FileType ----
+
+internal lazy val __apFileTypeType : PyType = pyLibClass("FileType", "argparse", [pyObjectType], {
+  "__init__": pyLibMethod("FileType", "__init__") { self, a ->
+    val v = __apArgs(a, "FileType.__init__", ["mode", "bufsize", "encoding", "errors"], 0, ["r", -1, null, null])
+    pyCallV(pyGetAttr(__apMod("warnings"), "warn"), ["FileType is deprecated. Simply open files after parsing arguments.", pyPendingDeprecationWarningType, 2],
+            ["category", "stacklevel"])
+    __apSet(self, "_mode", v[0])
+    __apSet(self, "_bufsize", v[1])
+    __apSet(self, "_encoding", v[2])
+    __apSet(self, "_errors", v[3])
+    null
+  },
+  "__call__": pyLibMethod("FileType", "__call__") { self, a ->
+    val s = a.pos[0]
+    val mode = pyStr(pyGetAttr(self, "_mode"))
+    val sys = __apSys()
+    if (s is string and (s as string) == "-") {
+      if (mode.contains("r")) {
+        val stdin = pyGetAttr(sys, "stdin")
+        return@pyLibMethod mode.contains("b") ? pyGetAttr(stdin, "buffer") : stdin
+      }
+      if (mode.contains("w") or mode.contains("a") or mode.contains("x")) {
+        val stdout = pyGetAttr(sys, "stdout")
+        return@pyLibMethod mode.contains("b") ? pyGetAttr(stdout, "buffer") : stdout
+      }
+      throw pyValueError("argument \"-\" with mode ${pyRepr(mode)}")
+    }
+    try {
+      pyCallV(pyBuiltin("open"), [s, mode, pyGetAttr(self, "_bufsize"), pyGetAttr(self, "_encoding"), pyGetAttr(self, "_errors")], null)
+    } catch (e : PyError) {
+      if (!e.exc.cls.isSubtype(pyOSErrorType)) { throw e }
+      throw pyRaise(pyCall1(__apArgumentTypeErrorType, "can't open '${pyStr(s)}': ${pyStr(e.exc)}"))
+    }
+  },
+  "__repr__": pyLibMethod("FileType", "__repr__") { self, a ->
+    val parts : open List<string> = []
+    for x in [pyGetAttr(self, "_mode"), pyGetAttr(self, "_bufsize")] {
+      if (!pyTruth(pyEq(x, -1))) { parts.add(pyRepr(x)) }
+    }
+    for (k, x) in [Pair("encoding", pyGetAttr(self, "_encoding")), Pair("errors", pyGetAttr(self, "_errors"))] {
+      if (x != null) { parts.add("$k=${pyRepr(x)}") }
+    }
+    "${pyTypeOf(self).name}(${parts.join(", ")})"
+  },
+})
+
+// ---- Namespace ----
+
+internal lazy val __apNamespaceType : PyType = pyLibClass("Namespace", "argparse", [__apHolderType], {
+  "__init__": pyLibMethod("Namespace", "__init__") { self, a ->
+    if (a.pos.isNotEmpty()) { throw pyTypeError("Namespace.__init__() takes 1 positional argument but ${a.pos.size + 1} were given") }
+    for (k, v) in a.kw { __apSet(self, k, v) }
+    null
+  },
+  "__eq__": pyLibMethod("Namespace", "__eq__") { self, a ->
+    val other = a.pos[0]
+    if (!pyIsInstanceB(other, __apNamespaceType)) { return@pyLibMethod pyNotImplemented }
+    pyEq(pyGetAttr(self, "__dict__"), pyGetAttr(other, "__dict__"))
+  },
+  "__contains__": pyLibMethod("Namespace", "__contains__") { self, a -> pyContains(pyGetAttr(self, "__dict__"), a.pos[0]) },
+  "__hash__": null,
+})
+
+// ---- The containers of actions ----
+
+internal fun __apContainerInit(self : any?, description : any?, prefixChars : any?, argumentDefault : any?, conflictHandler : any?) {
+  __apSet(self, "description", description)
+  __apSet(self, "argument_default", argumentDefault)
+  __apSet(self, "prefix_chars", prefixChars)
+  __apSet(self, "conflict_handler", conflictHandler)
+  __apSet(self, "_registries", PyDict())
+  for (name, cls) in [Pair(null, __apStoreType), Pair("store", __apStoreType), Pair("store_const", __apStoreConstType),
+                      Pair("store_true", __apStoreTrueType), Pair("store_false", __apStoreFalseType), Pair("append", __apAppendType),
+                      Pair("append_const", __apAppendConstType), Pair("count", __apCountType), Pair("help", __apHelpType),
+                      Pair("version", __apVersionType), Pair("parsers", __apSubParsersType), Pair("extend", __apExtendType)] {
+    __apRegister(self, "action", name, cls)
+  }
+  pyCallM0(self, "_get_handler")
+  __apSet(self, "_actions", pyNewList([]))
+  __apSet(self, "_option_string_actions", PyDict())
+  __apSet(self, "_action_groups", pyNewList([]))
+  __apSet(self, "_mutually_exclusive_groups", pyNewList([]))
+  __apSet(self, "_defaults", PyDict())
+  __apSet(self, "_negative_number_matcher", pyCallM1(__apMod("re"), "compile", "-\\.?\\d"))
+  __apSet(self, "_has_negative_number_optionals", pyNewList([]))
+}
+
+internal fun __apRegister(self : any?, registry : any?, value : any?, obj : any?) {
+  val registries = pyGetAttr(self, "_registries") as PyDict
+  if (!registries.has(registry)) { registries.set(registry, PyDict()) }
+  pySetItem(registries.get(registry, null), value, obj)
+}
+
+internal fun __apRegistryGet(self : any?, registry : any?, value : any?, otherwise : any?) : any? =>
+  pyCallM2(pyGetItem(pyGetAttr(self, "_registries"), registry), "get", value, otherwise)
+
+internal fun __apActions(self : any?) : open List<any?> => __apList(pyGetAttr(self, "_actions"))
+
+// _get_positional_kwargs(dest, **kwargs).
+internal fun __apPositionalKwargs(dest : any?, kwargs : PyDict) : PyDict {
+  if (kwargs.has("required")) { throw pyTypeError("'required' is an invalid argument for positionals") }
+  val nargs = kwargs.get("nargs", null)
+  if (__apIsZero(nargs)) { throw pyValueError("nargs for positionals must be != 0") }
+  val out = kwargs.copy()
+  if (!(nargs is string and ((nargs as string) == "?" or nargs == "*" or nargs == "..." or nargs == __apSup))) { out.set("required", true) }
+  out.set("dest", dest)
+  out.set("option_strings", pyNewList([]))
+  return out
+}
+
+// _get_optional_kwargs(*args, **kwargs).
+internal fun __apOptionalKwargs(self : any?, args : List<any?>, kwargs : PyDict) : PyDict {
+  val chars = pyStr(pyGetAttr(self, "prefix_chars"))
+  val strings : open List<any?> = []
+  val long : open List<string> = []
+  for s in args {
+    val text = s as string
+    if (text.isEmpty() or !chars.contains(text[0])) {
+      if (text.isEmpty()) { throw pyIndexError("string index out of range") }
+      throw pyValueError("invalid option string ${pyRepr(s)}: must start with a character ${pyRepr(chars)}")
+    }
+    strings.add(s)
+    if (text.size > 1 and chars.contains(text[1])) { long.add(text) }
+  }
+  val out = kwargs.copy()
+  var dest = out.get("dest", null)
+  out.remove("dest")
+  if (dest == null) {
+    val first = long.isNotEmpty() ? long[0] : strings[0] as string
+    var d = first
+    while (d.isNotEmpty() and chars.contains(d[0])) { d = d[1..] }
+    if (d.isEmpty()) { throw pyTypeError("dest= is required for options like ${pyRepr(args[args.size - 1])}") }
+    dest = d.replace("-", "_")
+  }
+  out.set("dest", dest)
+  out.set("option_strings", pyNewList(strings))
+  return out
+}
+
+internal fun __apAddArgument(self : any?, a : PyArgs) : any? {
+  val chars = pyStr(pyGetAttr(self, "prefix_chars"))
+  val args = a.pos
+  var kwargs = __apKw(a)
+  if (args.isEmpty() or (args.size == 1 and !chars.contains(pyStr(pyGetItem(args[0], 0))))) {
+    if (args.isNotEmpty() and kwargs.has("dest")) { throw pyTypeError("dest supplied twice for positional argument, did you mean metavar?") }
+    if (args.isEmpty()) {
+      val dest = kwargs.get("dest", pyUnbound)
+      if (dest === pyUnbound) { throw pyTypeError("_ActionsContainer._get_positional_kwargs() missing 1 required positional argument: 'dest'") }
+      kwargs.remove("dest")
+      kwargs = __apPositionalKwargs(dest, kwargs)
+    } else {
+      kwargs = __apPositionalKwargs(args[0], kwargs)
+    }
+  } else {
+    kwargs = __apOptionalKwargs(self, args, kwargs)
+  }
+  if (!kwargs.has("default")) {
+    val dest = kwargs.get("dest", null)
+    val defaults = pyGetAttr(self, "_defaults")
+    if (pyContains(defaults, dest)) {
+      kwargs.set("default", pyGetItem(defaults, dest))
+    } else if (pyGetAttr(self, "argument_default") != null) {
+      kwargs.set("default", pyGetAttr(self, "argument_default"))
+    }
+  }
+  val actionName = kwargs.get("action", null)
+  val actionClass = __apPopActionClass(self, kwargs, null)
+  if (!pyTruth(pyCallable(actionClass))) { throw pyValueError("unknown action ${pyRepr(actionClass)}") }
+  val action = pyCallEx(actionClass, [], [null, kwargs])
+  if (!pyTruth(pyGetAttr(action, "option_strings")) and __apIsZero(pyGetAttr(action, "nargs"))) {
+    throw pyValueError("action ${pyRepr(actionName)} is not valid for positional arguments")
+  }
+  val typeFunc = __apRegistryGet(self, "type", pyGetAttr(action, "type"), pyGetAttr(action, "type"))
+  if (!pyTruth(pyCallable(typeFunc))) { throw pyTypeError("${pyRepr(typeFunc)} is not callable") }
+  if (typeFunc === __apFileTypeType) { throw pyTypeError("${pyRepr(typeFunc)} is a FileType class object, instance of it must be passed") }
+  if (pyTruth(pyHasAttr(self, "_get_validation_formatter"))) {
+    val formatter = pyCallM0(self, "_get_validation_formatter")
+    try {
+      pyCallM2(formatter, "_format_args", action, null)
+    } catch (e : PyError) {
+      if (!e.exc.cls.isSubtype(pyTypeErrorType)) { throw e }
+      throw pyValueError("length of metavar tuple does not match nargs")
+    }
+  }
+  pyCallM1(self, "_check_help", action)
+  return pyCallM1(self, "_add_action", action)
+}
+
+internal fun __apPopActionClass(self : any?, kwargs : PyDict, otherwise : any?) : any? {
+  val action = kwargs.get("action", otherwise)
+  kwargs.remove("action")
+  return __apRegistryGet(self, "action", action, action)
+}
+
+// _ActionsContainer._add_action.
+internal fun __apContainerAdd(self : any?, action : any?) : any? {
+  pyCallM1(self, "_check_conflict", action)
+  pyCallM1(pyGetAttr(self, "_actions"), "append", action)
+  __apSet(action, "container", self)
+  val map = pyGetAttr(self, "_option_string_actions")
+  for s in pyIterable(pyGetAttr(action, "option_strings")) { pySetItem(map, s, action) }
+  val matcher = pyGetAttr(self, "_negative_number_matcher")
+  for s in pyIterable(pyGetAttr(action, "option_strings")) {
+    if (pyCallM1(matcher, "match", s) != null) {
+      val has = pyGetAttr(self, "_has_negative_number_optionals")
+      if (!pyTruth(has)) { pyCallM1(has, "append", true) }
+    }
+  }
+  return action
+}
+
+internal fun __apCheckConflict(self : any?, action : any?) {
+  val map = pyGetAttr(self, "_option_string_actions") as PyDict
+  val conflicts : open List<any?> = []
+  for s in pyIterable(pyGetAttr(action, "option_strings")) {
+    if (map.has(s)) { conflicts.add(PyTuple([s, map.get(s, null)])) }
+  }
+  if (conflicts.isNotEmpty()) { pyCall2(pyCallM0(self, "_get_handler"), action, pyNewList(conflicts)) }
+}
+
+internal fun __apAddContainerActions(self : any?, container : any?) {
+  val titles = PyDict()
+  for group in pyIterable(pyGetAttr(self, "_action_groups")) {
+    val title = pyGetAttr(group, "title")
+    if (titles.has(title)) { throw pyValueError("cannot merge actions - two groups are named ${pyRepr(title)}") }
+    titles.set(title, group)
+  }
+  val groupKeys : open List<any?> = []
+  val groupValues : open List<any?> = []
+  fun put(action : any?, group : any?) {
+    for (i, k) in groupKeys.withIndex() {
+      if (k === action) { groupValues[i] = group; return }
+    }
+    groupKeys.add(action)
+    groupValues.add(group)
+  }
+  for group in pyIterable(pyGetAttr(container, "_action_groups")) {
+    val title = pyGetAttr(group, "title")
+    if (!titles.has(title)) {
+      titles.set(title, pyCallV(pyGetAttr(self, "add_argument_group"), [title, pyGetAttr(group, "description"), pyGetAttr(group, "conflict_handler")],
+                                ["title", "description", "conflict_handler"]))
+    }
+    for action in pyIterable(pyGetAttr(group, "_group_actions")) { put(action, titles.get(title, null)) }
+  }
+  for group in pyIterable(pyGetAttr(container, "_mutually_exclusive_groups")) {
+    val inner = pyGetAttr(group, "_container")
+    val cont = inner === container ? self : titles.get(pyGetAttr(inner, "title"), null)
+    val mutex = pyCallV(pyGetAttr(cont, "add_mutually_exclusive_group"), [pyGetAttr(group, "required")], ["required"])
+    for action in pyIterable(pyGetAttr(group, "_group_actions")) { put(action, mutex) }
+  }
+  for action in pyIterable(pyGetAttr(container, "_actions")) {
+    var target = self
+    for (i, k) in groupKeys.withIndex() {
+      if (k === action) { target = groupValues[i] }
+    }
+    pyCallM1(target, "_add_action", action)
+  }
+}
+
+internal fun __apCheckHelp(self : any?, action : any?) {
+  if (pyTruth(pyGetAttr(action, "help")) and pyTruth(pyHasAttr(self, "_get_validation_formatter"))) {
+    val formatter = pyCallM0(self, "_get_validation_formatter")
+    try {
+      pyCallM1(formatter, "_expand_help", action)
+    } catch (e : PyError) {
+      val c = e.exc.cls
+      if (!(c.isSubtype(pyValueErrorType) or c.isSubtype(pyTypeErrorType) or c.isSubtype(pyKeyErrorType))) { throw e }
+      throw pyValueError("badly formed help string")
+    }
+  }
+}
+
+internal fun __apContainerMembers(owner : string) : open Map<string, any?> {
+  val m : open Map<string, any?> = {:}
+  m["register"] = pyLibMethod(owner, "register") { self, a ->
+    val v = __apArgs(a, "_ActionsContainer.register", ["registry_name", "value", "object"], 3, [])
+    __apRegister(self, v[0], v[1], v[2])
+    null
+  }
+  m["_registry_get"] = pyLibMethod(owner, "_registry_get") { self, a ->
+    val v = __apArgs(a, "_ActionsContainer._registry_get", ["registry_name", "value", "default"], 2, [null])
+    __apRegistryGet(self, v[0], v[1], v[2])
+  }
+  m["set_defaults"] = pyLibMethod(owner, "set_defaults") { self, a ->
+    if (a.pos.isNotEmpty()) { throw pyTypeError("_ActionsContainer.set_defaults() takes 1 positional argument but ${a.pos.size + 1} were given") }
+    val defaults = pyGetAttr(self, "_defaults")
+    for (k, v) in a.kw { pySetItem(defaults, k, v) }
+    for action in pyIterable(pyGetAttr(self, "_actions")) {
+      val dest = pyGetAttr(action, "dest")
+      if (dest is string and a.has(dest as string)) { __apSet(action, "default", a.get(dest as string, null)) }
+    }
+    null
+  }
+  m["get_default"] = pyLibMethod(owner, "get_default") { self, a ->
+    val dest = __apArgs(a, "_ActionsContainer.get_default", ["dest"], 1, [])[0]
+    for action in pyIterable(pyGetAttr(self, "_actions")) {
+      if (pyTruth(pyEq(pyGetAttr(action, "dest"), dest)) and pyGetAttr(action, "default") != null) { return@pyLibMethod pyGetAttr(action, "default") }
+    }
+    pyCallM2(pyGetAttr(self, "_defaults"), "get", dest, null)
+  }
+  m["add_argument"] = pyLibMethod(owner, "add_argument") { self, a -> __apAddArgument(self, a) }
+  m["add_argument_group"] = pyLibMethod(owner, "add_argument_group") { self, a ->
+    val group = pyCallV(__apArgumentGroupType, [self] + a.pos + a.kw.values.toList(), a.kw.isEmpty() ? null : a.kw.keys.toList())
+    pyCallM1(pyGetAttr(self, "_action_groups"), "append", group)
+    group
+  }
+  m["add_mutually_exclusive_group"] = pyLibMethod(owner, "add_mutually_exclusive_group") { self, a ->
+    if (a.pos.isNotEmpty()) { throw pyTypeError("_ActionsContainer.add_mutually_exclusive_group() takes 1 positional argument but ${a.pos.size + 1} were given") }
+    val group = pyCallV(__apMutexGroupType, [self] + a.kw.values.toList(), a.kw.isEmpty() ? null : a.kw.keys.toList())
+    pyCallM1(pyGetAttr(self, "_mutually_exclusive_groups"), "append", group)
+    group
+  }
+  m["_add_action"] = pyLibMethod(owner, "_add_action") { self, a -> __apContainerAdd(self, a.pos[0]) }
+  m["_remove_action"] = pyLibMethod(owner, "_remove_action") { self, a -> pyCallM1(pyGetAttr(self, "_actions"), "remove", a.pos[0]); null }
+  m["_add_container_actions"] = pyLibMethod(owner, "_add_container_actions") { self, a -> __apAddContainerActions(self, a.pos[0]); null }
+  m["_get_positional_kwargs"] = pyLibMethod(owner, "_get_positional_kwargs") { self, a ->
+    val rest = __apKw(a)
+    __apPositionalKwargs(a.pos[0], rest)
+  }
+  m["_get_optional_kwargs"] = pyLibMethod(owner, "_get_optional_kwargs") { self, a -> __apOptionalKwargs(self, a.pos, __apKw(a)) }
+  m["_pop_action_class"] = pyLibMethod(owner, "_pop_action_class") { self, a ->
+    __apPopActionClass(self, a.pos[0] as PyDict, a.pos.size > 1 ? a.pos[1] : a.get("default", null))
+  }
+  m["_get_handler"] = pyLibMethod(owner, "_get_handler") { self, a ->
+    val handler = pyGetAttrOr(self, "_handle_conflict_${pyStr(pyGetAttr(self, "conflict_handler"))}", pyUnbound)
+    if (handler === pyUnbound) { throw pyValueError("invalid conflict_resolution value: ${pyRepr(pyGetAttr(self, "conflict_handler"))}") }
+    handler
+  }
+  m["_check_conflict"] = pyLibMethod(owner, "_check_conflict") { self, a -> __apCheckConflict(self, a.pos[0]); null }
+  m["_handle_conflict_error"] = pyLibMethod(owner, "_handle_conflict_error") { self, a ->
+    val conflicting = pyIterable(a.pos[1])
+    val message = conflicting.size == 1 ? "conflicting option string: %s" : "conflicting option strings: %s"
+    val strings = conflicting.map { pyStr(pyIterable(it)[0]) }.join(", ")
+    throw __apArgumentError(a.pos[0], pyStr(pyMod(message, strings)))
+  }
+  m["_handle_conflict_resolve"] = pyLibMethod(owner, "_handle_conflict_resolve") { self, a ->
+    for pair in pyIterable(a.pos[1]) {
+      val p = pyIterable(pair)
+      val s = p[0]
+      val action = p[1]
+      pyCallM1(pyGetAttr(action, "option_strings"), "remove", s)
+      pyCallM2(pyGetAttr(self, "_option_string_actions"), "pop", s, null)
+      if (!pyTruth(pyGetAttr(action, "option_strings"))) { pyCallM1(pyGetAttr(action, "container"), "_remove_action", action) }
+    }
+    null
+  }
+  m["_check_help"] = pyLibMethod(owner, "_check_help") { self, a -> __apCheckHelp(self, a.pos[0]); null }
+  return m
+}
+
+internal lazy val __apContainerType : PyType = pyLibClass("_ActionsContainer", "argparse", [pyObjectType], __apContainerMembers("_ActionsContainer").also {
+  it["__init__"] = pyLibMethod("_ActionsContainer", "__init__") { self, a ->
+    val v = __apArgs(a, "_ActionsContainer.__init__", ["description", "prefix_chars", "argument_default", "conflict_handler"], 4, [])
+    __apContainerInit(self, v[0], v[1], v[2], v[3])
+    null
+  }
+})
+
+internal lazy val __apArgumentGroupType : PyType = pyLibClass("_ArgumentGroup", "argparse", [__apContainerType], {
+  "__init__": pyLibMethod("_ArgumentGroup", "__init__") { self, a ->
+    if (a.pos.isEmpty() and !a.has("container")) { throw pyTypeError("_ArgumentGroup.__init__() missing 1 required positional argument: 'container'") }
+    val container = a.pos.isNotEmpty() ? a.pos[0] : a.get("container", null)
+    val title = a.pos.size > 1 ? a.pos[1] : a.get("title", null)
+    val description = a.pos.size > 2 ? a.pos[2] : a.get("description", null)
+    if (a.pos.size > 3) { throw pyTypeError("_ArgumentGroup.__init__() takes from 2 to 4 positional arguments but ${a.pos.size + 1} were given") }
+    val kwargs = __apKw(a)
+    for k in ["container", "title", "description"] { kwargs.remove(k) }
+    if (kwargs.has("prefix_chars")) {
+      pyCallV(pyGetAttr(__apMod("warnings"), "warn"),
+              ["The use of the undocumented 'prefix_chars' parameter in ArgumentParser.add_argument_group() is deprecated.", pyDeprecationWarningType, 3],
+              ["stacklevel"])
+    }
+    for (k, attr) in [Pair("conflict_handler", "conflict_handler"), Pair("prefix_chars", "prefix_chars"), Pair("argument_default", "argument_default")] {
+      if (!kwargs.has(k)) { kwargs.set(k, pyGetAttr(container, attr)) }
+    }
+    for k in kwargs.keyList() {
+      if (!(pyStr(k) in ["conflict_handler", "prefix_chars", "argument_default"])) {
+        throw pyTypeError("_ActionsContainer.__init__() got an unexpected keyword argument '${pyStr(k)}'")
+      }
+    }
+    __apContainerInit(self, description, kwargs.get("prefix_chars", null), kwargs.get("argument_default", null), kwargs.get("conflict_handler", null))
+    __apSet(self, "title", title)
+    __apSet(self, "_group_actions", pyNewList([]))
+    for name in ["_registries", "_actions", "_option_string_actions", "_defaults", "_has_negative_number_optionals", "_mutually_exclusive_groups"] {
+      __apSet(self, name, pyGetAttr(container, name))
+    }
+    null
+  },
+  "_add_action": pyLibMethod("_ArgumentGroup", "_add_action") { self, a ->
+    val action = __apContainerAdd(self, a.pos[0])
+    pyCallM1(pyGetAttr(self, "_group_actions"), "append", action)
+    action
+  },
+  "_remove_action": pyLibMethod("_ArgumentGroup", "_remove_action") { self, a ->
+    pyCallM1(pyGetAttr(self, "_actions"), "remove", a.pos[0])
+    pyCallM1(pyGetAttr(self, "_group_actions"), "remove", a.pos[0])
+    null
+  },
+  "add_argument_group": pyLibMethod("_ArgumentGroup", "add_argument_group") { self, a -> throw pyValueError("argument groups cannot be nested") },
+})
+
+internal lazy val __apMutexGroupType : PyType = pyLibClass("_MutuallyExclusiveGroup", "argparse", [__apArgumentGroupType], {
+  "__init__": pyLibMethod("_MutuallyExclusiveGroup", "__init__") { self, a ->
+    val v = __apArgs(a, "_MutuallyExclusiveGroup.__init__", ["container", "required"], 1, [false])
+    pyCallV(pyGetAttr(__apArgumentGroupType, "__init__"), [self, v[0]], null)
+    __apSet(self, "required", v[1])
+    __apSet(self, "_container", v[0])
+    null
+  },
+  "_add_action": pyLibMethod("_MutuallyExclusiveGroup", "_add_action") { self, a ->
+    if (pyTruth(pyGetAttr(a.pos[0], "required"))) { throw pyValueError("mutually exclusive arguments must be optional") }
+    val action = pyCallM1(pyGetAttr(self, "_container"), "_add_action", a.pos[0])
+    pyCallM1(pyGetAttr(self, "_group_actions"), "append", action)
+    action
+  },
+  "_remove_action": pyLibMethod("_MutuallyExclusiveGroup", "_remove_action") { self, a ->
+    pyCallM1(pyGetAttr(self, "_container"), "_remove_action", a.pos[0])
+    pyCallM1(pyGetAttr(self, "_group_actions"), "remove", a.pos[0])
+    null
+  },
+  "add_mutually_exclusive_group": pyLibMethod("_MutuallyExclusiveGroup", "add_mutually_exclusive_group") { self, a ->
+    throw pyValueError("mutually exclusive groups cannot be nested")
+  },
+})
+
+// ---- The help formatters ----
+
+internal fun __apIndent(self : any?, by : int) {
+  __apSet(self, "_current_indent", pyAdd(pyGetAttr(self, "_current_indent"), by * pyIndex(pyGetAttr(self, "_indent_increment"))))
+  __apSet(self, "_level", pyAdd(pyGetAttr(self, "_level"), by))
+}
+
+internal fun __apCurrentIndent(self : any?) : int => pyIndex(pyGetAttr(self, "_current_indent"))
+internal fun __apDecolorOf(self : any?, s : any?) : string => pyStr(pyCall1(pyGetAttr(self, "_decolor"), s))
+internal fun __apT(self : any?, name : string) : string => pyStr(pyGetAttr(pyGetAttr(self, "_theme"), name))
+internal fun __apSpaces(n : int) : string => " ".repeat(Math.max(0, n))
+
+internal lazy val __apSectionType : PyType = pyLibClass("_Section", "argparse", [pyObjectType], {
+  "__init__": pyLibMethod("_Section", "__init__") { self, a ->
+    val v = __apArgs(a, "_Section.__init__", ["formatter", "parent", "heading"], 2, [null])
+    __apSet(self, "formatter", v[0])
+    __apSet(self, "parent", v[1])
+    __apSet(self, "heading", v[2])
+    __apSet(self, "items", pyNewList([]))
+    null
+  },
+  "format_help": pyLibMethod("_Section", "format_help") { self, a ->
+    val formatter = pyGetAttr(self, "formatter")
+    val hasParent = pyGetAttr(self, "parent") != null
+    if (hasParent) { pyCallM0(formatter, "_indent") }
+    val parts : open List<any?> = []
+    for item in pyIterable(pyGetAttr(self, "items")) {
+      val p = pyIterable(item)
+      parts.add(pyCallV(p[0], pyIterable(p[1]), null))
+    }
+    val itemHelp = pyCallM1(formatter, "_join_parts", pyNewList(parts))
+    if (hasParent) { pyCallM0(formatter, "_dedent") }
+    if (!pyTruth(itemHelp)) { return@pyLibMethod "" }
+    val heading = pyGetAttr(self, "heading")
+    var headingText = ""
+    if (!__apIsSup(heading) and heading != null) {
+      headingText = __apSpaces(__apCurrentIndent(formatter)) + __apT(formatter, "heading") + pyStr(heading) + ":" + __apT(formatter, "reset") + "\n"
+    }
+    pyCallM1(formatter, "_join_parts", pyNewList(["\n", headingText, itemHelp, "\n"]))
+  },
+})
+
+internal fun __apFormatterInit(self : any?, prog : any?, indentIncrement : any?, maxHelpPosition : any?, widthIn : any?, color : any?) {
+  val width = widthIn ?: (__apColumns() - 2)
+  pyCallM1(self, "_set_color", color)
+  __apSet(self, "_prog", prog)
+  __apSet(self, "_indent_increment", indentIncrement)
+  __apSet(self, "_max_help_position", pyCallV(pyBuiltin("min"), [maxHelpPosition, pyCallV(pyBuiltin("max"), [pySub(width, 20), pyMul(indentIncrement, 2)], null)], null))
+  __apSet(self, "_width", width)
+  __apSet(self, "_current_indent", 0)
+  __apSet(self, "_level", 0)
+  __apSet(self, "_action_max_length", 0)
+  val root = pyCallV(pyGetAttr(self, "_Section"), [self, null], null)
+  __apSet(self, "_root_section", root)
+  __apSet(self, "_current_section", root)
+  val re = __apMod("re")
+  __apSet(self, "_whitespace_matcher", pyCallM2(re, "compile", "\\s+", pyGetAttr(re, "ASCII")))
+  __apSet(self, "_long_break_matcher", pyCallM1(re, "compile", "\\n\\n\\n+"))
+}
+
+internal fun __apAddItem(self : any?, func : any?, args : List<any?>) {
+  pyCallM1(pyGetAttr(pyGetAttr(self, "_current_section"), "items"), "append", PyTuple([func, pyNewList(args.toOpenList())]))
+}
+
+// The subactions of an action (a subcommand's choices), one level in, each given to `body`.
+internal fun __apSubactions(self : any?, action : any?, body : (any?) -> unit) {
+  val get = pyGetAttrOr(action, "_get_subactions", pyUnbound)
+  if (get === pyUnbound) { return }
+  pyCallM0(self, "_indent")
+  for sub in pyIterable(pyCall0(get)) { body(sub) }
+  pyCallM0(self, "_dedent")
+}
+
+internal fun __apJoinParts(parts : any?) : string {
+  val sb = StringBuilder()
+  for p in pyIterable(parts) {
+    if (pyTruth(p) and !__apIsSup(p)) { sb.append(pyStr(p)) }
+  }
+  return sb.toString()
+}
+
+// _metavar_formatter's result: the metavar, the choices, or the default.
+internal fun __apMetavar(action : any?, defaultMetavar : any?) : any? {
+  val metavar = pyGetAttr(action, "metavar")
+  if (metavar != null) { return metavar }
+  val choices = pyGetAttr(action, "choices")
+  if (choices != null) { return "{" + __apStrs(choices).join(",") + "}" }
+  return defaultMetavar
+}
+
+internal fun __apMetavarTuple(result : any?, size : int) : PyTuple {
+  if (result is PyTuple) { return result as PyTuple }
+  val items : open List<any?> = []
+  for i in 0..<size { items.add(result) }
+  return PyTuple(items)
+}
+
+internal fun __apFormatArgs(action : any?, defaultMetavar : any?) : string {
+  val result = __apMetavar(action, defaultMetavar)
+  val nargs = pyGetAttr(action, "nargs")
+  if (nargs == null) { return pyStr(pyMod("%s", __apMetavarTuple(result, 1))) }
+  if (__apNargsIs(nargs, "?")) { return pyStr(pyMod("[%s]", __apMetavarTuple(result, 1))) }
+  if (__apNargsIs(nargs, "*")) {
+    val metavar = __apMetavarTuple(result, 1)
+    return pyStr(pyMod(metavar.items.size == 2 ? "[%s [%s ...]]" : "[%s ...]", metavar))
+  }
+  if (__apNargsIs(nargs, "+")) { return pyStr(pyMod("%s [%s ...]", __apMetavarTuple(result, 2))) }
+  if (__apNargsIs(nargs, "...")) { return "..." }
+  if (__apNargsIs(nargs, "A...")) { return pyStr(pyMod("%s ...", __apMetavarTuple(result, 1))) }
+  if (__apIsSup(nargs)) { return "" }
+  if (!pyIsInt(nargs)) { throw pyValueError("invalid nargs value") }
+  val n = pyIndex(nargs)
+  val formats : open List<string> = []
+  for i in 0..<n { formats.add("%s") }
+  return pyStr(pyMod(formats.join(" "), __apMetavarTuple(result, n)))
+}
+
+internal fun __apInvocation(self : any?, action : any?) : string {
+  val options = pyIterable(pyGetAttr(action, "option_strings"))
+  if (options.isEmpty()) {
+    val default = pyCallM1(self, "_get_default_metavar_for_positional", action)
+    val metavar = __apMetavarTuple(__apMetavar(action, default), 1)
+    return __apT(self, "action") + metavar.items.map { pyStr(it) }.join(" ") + __apT(self, "reset")
+  }
+  val colored = options.map { s ->
+    val text = pyStr(s)
+    (text.size > 2 ? __apT(self, "long_option") : __apT(self, "short_option")) + text + __apT(self, "reset")
+  }
+  if (__apIsZero(pyGetAttr(action, "nargs"))) { return colored.join(", ") }
+  val default = pyCallM1(self, "_get_default_metavar_for_optional", action)
+  val args = __apT(self, "label") + pyStr(pyCallM2(self, "_format_args", action, default)) + __apT(self, "reset")
+  return colored.join(", ") + " " + args
+}
+
+internal fun __apExpandHelp(self : any?, action : any?) : any? {
+  val helpString = pyCallM1(self, "_get_help_string", action)
+  if (!pyContains(helpString, "%")) { return helpString }
+  val params = (pyGetAttr(action, "__dict__") as PyDict).copy()
+  params.set("prog", pyGetAttr(self, "_prog"))
+  for name in params.keyList() {
+    val value = params.get(name, null)
+    if (__apIsSup(value)) {
+      params.remove(name)
+    } else if (pyTruth(pyHasAttr(value, "__name__"))) {
+      params.set(name, pyGetAttr(value, "__name__"))
+    }
+  }
+  val choices = params.get("choices", null)
+  if (choices != null) { params.set("choices", __apStrs(choices).join(", ")) }
+  return pyMod(helpString, params)
+}
+
+internal fun __apFormatAction(self : any?, action : any?) : string {
+  val helpPosition = Math.min(pyIndex(pyGetAttr(self, "_action_max_length")) + 2, pyIndex(pyGetAttr(self, "_max_help_position")))
+  val helpWidth = Math.max(pyIndex(pyGetAttr(self, "_width")) - helpPosition, 11)
+  val indent = __apCurrentIndent(self)
+  val actionWidth = helpPosition - indent - 2
+  var header = pyStr(pyCallM1(self, "_format_action_invocation", action))
+  val plain = __apDecolorOf(self, header)
+  var indentFirst = 0
+  val help = pyGetAttr(action, "help")
+  if (!pyTruth(help)) {
+    header = __apSpaces(indent) + header + "\n"
+  } else if (plain.size <= actionWidth) {
+    val colored = header
+    header = (__apSpaces(indent) + plain.padEnd(actionWidth) + "  ").replace(plain, colored)
+    indentFirst = 0
+  } else {
+    header = __apSpaces(indent) + header + "\n"
+    indentFirst = helpPosition
+  }
+  val parts : open List<any?> = [header]
+  if (pyTruth(help) and pyTruth(pyCallM0(help, "strip"))) {
+    val text = pyCallM1(self, "_expand_help", action)
+    if (pyTruth(text)) {
+      val lines = pyIterable(pyCallM2(self, "_split_lines", text, helpWidth))
+      parts.add(__apSpaces(indentFirst) + pyStr(lines[0]) + "\n")
+      for line in lines[1..] { parts.add(__apSpaces(helpPosition) + pyStr(line) + "\n") }
+    }
+  } else if (!header.endsWith("\n")) {
+    parts.add("\n")
+  }
+  __apSubactions(self, action) { sub -> parts.add(pyCallM1(self, "_format_action", sub)) }
+  return pyStr(pyCallM1(self, "_join_parts", pyNewList(parts)))
+}
+
+// _get_actions_usage_parts: the usage's parts (options, then positionals, groups bracketed) and
+// where the positionals start.
+internal fun __apUsageParts(self : any?, actionsIn : any?, groups : any?) : Pair<open List<string>, int> {
+  val actions = pyIterable(actionsIn).filter { !__apIsSup(pyGetAttr(it, "help")) }
+  val keys : open List<any?> = actions.toOpenList()
+  val values : open List<any?> = actions.map { null as any? }.toOpenList()
+  fun find(x : any?) : int {
+    for (i, k) in keys.withIndex() { if (k === x) { return i } }
+    return -1
+  }
+  fun pop(x : any?) : any? {
+    val i = find(x)
+    if (i < 0) { return null }
+    val v = values[i]
+    keys.removeAt(i)
+    values.removeAt(i)
+    return v
+  }
+  for group in pyIterable(groups) {
+    for action in pyIterable(pyGetAttr(group, "_group_actions")) {
+      val i = find(action)
+      if (i >= 0) { values[i] = group }
+    }
+  }
+  val positionals : open List<Pair<any?, List<any?>>> = []
+  for action in actions {
+    if (!pyTruth(pyGetAttr(action, "option_strings"))) {
+      val group = pop(action)
+      if (pyTruth(group)) {
+        val members : open List<any?> = []
+        for a2 in pyIterable(pyGetAttr(group, "_group_actions")) {
+          if (pyTruth(pyGetAttr(a2, "option_strings")) and pyTruth(pop(a2))) { members.add(a2) }
+        }
+        members.add(action)
+        positionals.add(Pair(pyGetAttr(group, "required"), members))
+      } else {
+        positionals.add(Pair(null, [action]))
+      }
+    }
+  }
+  val optionals : open List<Pair<any?, List<any?>>> = []
+  for action in actions {
+    if (pyTruth(pyGetAttr(action, "option_strings")) and find(action) >= 0) {
+      val group = pop(action)
+      if (pyTruth(group)) {
+        val members : open List<any?> = [action]
+        for a2 in pyIterable(pyGetAttr(group, "_group_actions")) {
+          if (pyTruth(pyGetAttr(a2, "option_strings")) and pyTruth(pop(a2))) { members.add(a2) }
+        }
+        optionals.add(Pair(pyGetAttr(group, "required"), members))
+      } else {
+        optionals.add(Pair(null, [action]))
+      }
+    }
+  }
+  val parts : open List<string> = []
+  var posStart = -1
+  val all = optionals + positionals
+  for (i, entry) in all.withIndex() {
+    val required = entry.first
+    val group = entry.second
+    val start = parts.size
+    if (i == optionals.size) { posStart = start }
+    val inGroup = group.size > 1
+    for action in group {
+      var part = ""
+      if (!pyTruth(pyGetAttr(action, "option_strings"))) {
+        val default = pyCallM1(self, "_get_default_metavar_for_positional", action)
+        part = pyStr(pyCallM2(self, "_format_args", action, default))
+        if (inGroup and part.isNotEmpty() and part[0] == '[' and part[part.size - 1] == ']') { part = part[1..<(part.size - 1)] }
+        part = __apT(self, "summary_action") + part + __apT(self, "reset")
+      } else {
+        val first = pyStr(pyGetItem(pyGetAttr(action, "option_strings"), 0))
+        val color = first.size > 2 ? __apT(self, "summary_long_option") : __apT(self, "summary_short_option")
+        if (__apIsZero(pyGetAttr(action, "nargs"))) {
+          part = color + pyStr(pyCallM0(action, "format_usage")) + __apT(self, "reset")
+        } else {
+          val default = pyCallM1(self, "_get_default_metavar_for_optional", action)
+          val args = pyStr(pyCallM2(self, "_format_args", action, default))
+          part = "$color$first ${__apT(self, "summary_label")}$args${__apT(self, "reset")}"
+        }
+        if (!(pyTruth(pyGetAttr(action, "required")) or pyTruth(required) or inGroup)) { part = "[$part]" }
+      }
+      parts.add(part)
+    }
+    if (inGroup) {
+      parts[start] = (pyTruth(required) ? "(" : "[") + parts[start]
+      for j in start..<(parts.size - 1) { parts[j] = parts[j] + " |" }
+      parts[parts.size - 1] = parts[parts.size - 1] + (pyTruth(required) ? ")" : "]")
+    }
+  }
+  if (posStart < 0) { posStart = parts.size }
+  return Pair(parts, posStart)
+}
+
+internal fun __apFormatUsage(self : any?, usageIn : any?, actions : any?, groups : any?, prefixIn : any?) : string {
+  val prefix = prefixIn == null ? "usage: " : pyStr(prefixIn)
+  val progName = pyStr(pyGetAttr(self, "_prog"))
+  var usage = ""
+  if (usageIn != null) {
+    val d = PyDict()
+    d.set("prog", __apT(self, "prog") + progName + __apT(self, "reset") + __apT(self, "prog_extra"))
+    usage = __apT(self, "prog_extra") + pyStr(pyMod(usageIn, d)) + __apT(self, "reset")
+  } else if (!pyTruth(actions)) {
+    usage = __apT(self, "prog") + progName + __apT(self, "reset")
+  } else {
+    val prog = progName
+    val made = __apUsageParts(self, actions, groups)
+    val parts = made.first
+    val posStart = made.second
+    usage = ([prog] + parts).filter { it.isNotEmpty() }.join(" ")
+    val textWidth = pyIndex(pyGetAttr(self, "_width")) - __apCurrentIndent(self)
+    if (prefix.size + __apDecolorOf(self, usage).size > textWidth) {
+      val optParts = parts[..<posStart]
+      val posParts = parts[posStart..]
+      fun getLines(ps : List<string>, indent : string, pre : string?) : open List<string> {
+        val lines : open List<string> = []
+        val line : open List<string> = []
+        val indentLength = indent.size
+        var lineLen = pre != null ? pre!!.size - 1 : indentLength - 1
+        for part in ps {
+          val partLen = __apDecolorOf(self, part).size
+          if (lineLen + 1 + partLen > textWidth and line.isNotEmpty()) {
+            lines.add(indent + line.join(" "))
+            line.clear()
+            lineLen = indentLength - 1
+          }
+          line.add(part)
+          lineLen += partLen + 1
+        }
+        if (line.isNotEmpty()) { lines.add(indent + line.join(" ")) }
+        if (pre != null) { lines[0] = lines[0][indentLength..] }
+        return lines
+      }
+      val progLen = __apDecolorOf(self, prog).size
+      var lines : open List<string> = []
+      if ((prefix.size + progLen).toFloat() <= 0.75 * textWidth.toFloat()) {
+        val indent = __apSpaces(prefix.size + progLen + 1)
+        if (optParts.isNotEmpty()) {
+          lines = getLines([prog] + optParts, indent, prefix)
+          lines.addAll(getLines(posParts, indent, null))
+        } else if (posParts.isNotEmpty()) {
+          lines = getLines([prog] + posParts, indent, prefix)
+        } else {
+          lines = [prog]
+        }
+      } else {
+        val indent = __apSpaces(prefix.size)
+        lines = getLines(optParts + posParts, indent, null)
+        if (lines.size > 1) {
+          lines = []
+          lines.addAll(getLines(optParts, indent, null))
+          lines.addAll(getLines(posParts, indent, null))
+        }
+        lines = ([prog] + lines).toOpenList()
+      }
+      usage = lines.join("\n")
+    }
+    if (usage.startsWith(prog)) { usage = usage[prog.size..] }
+    usage = __apT(self, "prog") + prog + __apT(self, "reset") + usage
+  }
+  return __apT(self, "usage") + prefix + __apT(self, "reset") + usage + "\n\n"
+}
+
+internal fun __apFormatText(self : any?, textIn : any?) : any? {
+  var text = textIn
+  if (pyContains(text, "%(prog)")) {
+    val d = PyDict()
+    d.set("prog", pyGetAttr(self, "_prog"))
+    text = pyMod(text, d)
+  }
+  val width = Math.max(pyIndex(pyGetAttr(self, "_width")) - __apCurrentIndent(self), 11)
+  val indent = __apSpaces(__apCurrentIndent(self))
+  return pyAdd(pyCallV(pyGetAttr(self, "_fill_text"), [text, width, indent], null), "\n\n")
+}
+
+internal fun __apSquash(self : any?, text : any?) : any? => pyCallM0(pyCallM2(pyGetAttr(self, "_whitespace_matcher"), "sub", " ", text), "strip")
+
+internal lazy val __apFormatterType : PyType = pyLibClass("HelpFormatter", "argparse", [pyObjectType], {
+  "_Section": __apSectionType,
+  "__init__": pyLibMethod("HelpFormatter", "__init__") { self, a ->
+    val v = __apArgs(a, "HelpFormatter.__init__", ["prog", "indent_increment", "max_help_position", "width", "color"], 1, [2, 24, null, true])
+    __apFormatterInit(self, v[0], v[1], v[2], v[3], v[4])
+    null
+  },
+  "_set_color": pyLibMethod("HelpFormatter", "_set_color") { self, a ->
+    val color = pyTruth(a.pos[0]) and __apCanColorize()
+    __apSet(self, "_theme", __apTheme(color))
+    __apSet(self, "_decolor", color ? __apDecolor : __apIdentity)
+    null
+  },
+  "_indent": pyLibMethod("HelpFormatter", "_indent") { self, a -> __apIndent(self, 1); null },
+  "_dedent": pyLibMethod("HelpFormatter", "_dedent") { self, a ->
+    __apIndent(self, -1)
+    if (__apCurrentIndent(self) < 0) { throw pyError(pyAssertionErrorType, "Indent decreased below 0.") }
+    null
+  },
+  "_add_item": pyLibMethod("HelpFormatter", "_add_item") { self, a -> __apAddItem(self, a.pos[0], pyIterable(a.pos[1])); null },
+  "start_section": pyLibMethod("HelpFormatter", "start_section") { self, a ->
+    pyCallM0(self, "_indent")
+    val section = pyCallV(pyGetAttr(self, "_Section"), [self, pyGetAttr(self, "_current_section"), a.pos[0]], null)
+    __apAddItem(self, pyGetAttr(section, "format_help"), [])
+    __apSet(self, "_current_section", section)
+    null
+  },
+  "end_section": pyLibMethod("HelpFormatter", "end_section") { self, a ->
+    __apSet(self, "_current_section", pyGetAttr(pyGetAttr(self, "_current_section"), "parent"))
+    pyCallM0(self, "_dedent")
+    null
+  },
+  "add_text": pyLibMethod("HelpFormatter", "add_text") { self, a ->
+    val text = a.pos[0]
+    if (!__apIsSup(text) and text != null) { __apAddItem(self, pyGetAttr(self, "_format_text"), [text]) }
+    null
+  },
+  "add_usage": pyLibMethod("HelpFormatter", "add_usage") { self, a ->
+    val v = __apArgs(a, "HelpFormatter.add_usage", ["usage", "actions", "groups", "prefix"], 3, [null])
+    if (!__apIsSup(v[0])) { __apAddItem(self, pyGetAttr(self, "_format_usage"), v) }
+    null
+  },
+  "add_argument": pyLibMethod("HelpFormatter", "add_argument") { self, a ->
+    val action = a.pos[0]
+    if (!__apIsSup(pyGetAttr(action, "help"))) {
+      fun length(x : any?) : int => __apDecolorOf(self, pyCallM1(self, "_format_action_invocation", x)).size + __apCurrentIndent(self)
+      var most = length(action)
+      __apSubactions(self, action) { sub -> most = Math.max(most, length(sub)) }
+      __apSet(self, "_action_max_length", Math.max(pyIndex(pyGetAttr(self, "_action_max_length")), most))
+      __apAddItem(self, pyGetAttr(self, "_format_action"), [action])
+    }
+    null
+  },
+  "add_arguments": pyLibMethod("HelpFormatter", "add_arguments") { self, a ->
+    for action in pyIterable(a.pos[0]) { pyCallM1(self, "add_argument", action) }
+    null
+  },
+  "format_help": pyLibMethod("HelpFormatter", "format_help") { self, a ->
+    var help = pyCallM0(pyGetAttr(self, "_root_section"), "format_help")
+    if (pyTruth(help)) {
+      help = pyCallM2(pyGetAttr(self, "_long_break_matcher"), "sub", "\n\n", help)
+      help = pyAdd(pyCallM1(help, "strip", "\n"), "\n")
+    }
+    help
+  },
+  "_join_parts": pyLibMethod("HelpFormatter", "_join_parts") { self, a -> __apJoinParts(a.pos[0]) },
+  "_format_usage": pyLibMethod("HelpFormatter", "_format_usage") { self, a -> __apFormatUsage(self, a.pos[0], a.pos[1], a.pos[2], a.pos[3]) },
+  "_is_long_option": pyLibMethod("HelpFormatter", "_is_long_option") { self, a -> pyLength(a.pos[0]) > 2 },
+  "_get_actions_usage_parts": pyLibMethod("HelpFormatter", "_get_actions_usage_parts") { self, a ->
+    val made = __apUsageParts(self, a.pos[0], a.pos[1])
+    PyTuple([pyNewList(made.first.map { it as any? }.toOpenList()), made.second])
+  },
+  "_format_text": pyLibMethod("HelpFormatter", "_format_text") { self, a -> __apFormatText(self, a.pos[0]) },
+  "_format_action": pyLibMethod("HelpFormatter", "_format_action") { self, a -> __apFormatAction(self, a.pos[0]) },
+  "_format_action_invocation": pyLibMethod("HelpFormatter", "_format_action_invocation") { self, a -> __apInvocation(self, a.pos[0]) },
+  "_metavar_formatter": pyLibMethod("HelpFormatter", "_metavar_formatter") { self, a ->
+    val result = __apMetavar(a.pos[0], a.pos[1])
+    __pyB("format") { b -> __apMetavarTuple(result, pyIndex(b.pos[0])) }
+  },
+  "_format_args": pyLibMethod("HelpFormatter", "_format_args") { self, a -> __apFormatArgs(a.pos[0], a.pos[1]) },
+  "_expand_help": pyLibMethod("HelpFormatter", "_expand_help") { self, a -> __apExpandHelp(self, a.pos[0]) },
+  "_iter_indented_subactions": pyLibMethod("HelpFormatter", "_iter_indented_subactions") { self, a ->
+    val out : open List<any?> = []
+    __apSubactions(self, a.pos[0]) { sub -> out.add(sub) }
+    pyIter(pyNewList(out))
+  },
+  "_split_lines": pyLibMethod("HelpFormatter", "_split_lines") { self, a ->
+    pyCallM2(__apMod("textwrap"), "wrap", __apSquash(self, a.pos[0]), a.pos[1])
+  },
+  "_fill_text": pyLibMethod("HelpFormatter", "_fill_text") { self, a ->
+    pyCallV(pyGetAttr(__apMod("textwrap"), "fill"), [__apSquash(self, a.pos[0]), a.pos[1], a.pos[2], a.pos[2]], ["initial_indent", "subsequent_indent"])
+  },
+  "_get_help_string": pyLibMethod("HelpFormatter", "_get_help_string") { self, a -> pyGetAttr(a.pos[0], "help") },
+  "_get_default_metavar_for_optional": pyLibMethod("HelpFormatter", "_get_default_metavar_for_optional") { self, a ->
+    pyCallM0(pyGetAttr(a.pos[0], "dest"), "upper")
+  },
+  "_get_default_metavar_for_positional": pyLibMethod("HelpFormatter", "_get_default_metavar_for_positional") { self, a -> pyGetAttr(a.pos[0], "dest") },
+})
+
+internal lazy val __apRawDescriptionType : PyType = pyLibClass("RawDescriptionHelpFormatter", "argparse", [__apFormatterType], {
+  "_fill_text": pyLibMethod("RawDescriptionHelpFormatter", "_fill_text") { self, a ->
+    val indent = pyStr(a.pos[2])
+    val sb = StringBuilder()
+    for line in pyIterable(pyCallV(pyGetAttr(a.pos[0], "splitlines"), [true], ["keepends"])) { sb.append(indent).append(pyStr(line)) }
+    sb.toString()
+  },
+})
+
+internal lazy val __apRawTextType : PyType = pyLibClass("RawTextHelpFormatter", "argparse", [__apRawDescriptionType], {
+  "_split_lines": pyLibMethod("RawTextHelpFormatter", "_split_lines") { self, a -> pyCallM0(a.pos[0], "splitlines") },
+})
+
+internal lazy val __apDefaultsType : PyType = pyLibClass("ArgumentDefaultsHelpFormatter", "argparse", [__apFormatterType], {
+  "_get_help_string": pyLibMethod("ArgumentDefaultsHelpFormatter", "_get_help_string") { self, a ->
+    val action = a.pos[0]
+    var help : any? = pyGetAttr(action, "help") ?: ""
+    if (!pyContains(help, "%(default)") and !__apIsSup(pyGetAttr(action, "default")) and !pyTruth(pyGetAttr(action, "required"))) {
+      val nargs = pyGetAttr(action, "nargs")
+      if (pyTruth(pyGetAttr(action, "option_strings")) or __apNargsIs(nargs, "?") or __apNargsIs(nargs, "*")) { help = pyAdd(help, " (default: %(default)s)") }
+    }
+    help
+  },
+})
+
+internal lazy val __apMetavarTypeType : PyType = pyLibClass("MetavarTypeHelpFormatter", "argparse", [__apFormatterType], {
+  "_get_default_metavar_for_optional": pyLibMethod("MetavarTypeHelpFormatter", "_get_default_metavar_for_optional") { self, a ->
+    pyGetAttr(pyGetAttr(a.pos[0], "type"), "__name__")
+  },
+  "_get_default_metavar_for_positional": pyLibMethod("MetavarTypeHelpFormatter", "_get_default_metavar_for_positional") { self, a ->
+    pyGetAttr(pyGetAttr(a.pos[0], "type"), "__name__")
+  },
+})
+
+// ---- The parser ----
+
+internal fun __apProgName(prog : any?) : any? {
+  if (prog != null) { return prog }
+  val argv0 = pyGetItem(pyGetAttr(__apSys(), "argv"), 0)
+  return pyCallM1(__apMod("os.path"), "basename", argv0)
+}
+
+internal val __apParserNames = ["prog", "usage", "description", "epilog", "parents", "formatter_class", "prefix_chars", "fromfile_prefix_chars",
+                                "argument_default", "conflict_handler", "add_help", "allow_abbrev", "exit_on_error", "suggest_on_error", "color"]
+
+internal fun __apParserInit(self : any?, a : PyArgs) {
+  val v = __apArgs(a, "ArgumentParser.__init__", __apParserNames, 0,
+                   [null, null, null, null, pyNewList([]), __apFormatterType, "-", null, null, "error", true, true, true, false, true], 13)
+  __apContainerInit(self, v[2], v[6], v[8], v[9])
+  __apSet(self, "prog", __apProgName(v[0]))
+  __apSet(self, "usage", v[1])
+  __apSet(self, "epilog", v[3])
+  __apSet(self, "formatter_class", v[5])
+  __apSet(self, "fromfile_prefix_chars", v[7])
+  __apSet(self, "add_help", v[10])
+  __apSet(self, "allow_abbrev", v[11])
+  __apSet(self, "exit_on_error", v[12])
+  __apSet(self, "suggest_on_error", v[13])
+  __apSet(self, "color", v[14])
+  __apSet(self, "_cached_formatter", null)
+  __apSet(self, "_positionals", pyCallM1(self, "add_argument_group", "positional arguments"))
+  __apSet(self, "_optionals", pyCallM1(self, "add_argument_group", "options"))
+  __apSet(self, "_subparsers", null)
+  pyCallV(pyGetAttr(self, "register"), ["type", null, __apIdentity], null)
+  val chars = pyStr(v[6])
+  val prefix = chars.contains("-") ? "-" : chars[..<1]
+  if (pyTruth(v[10])) {
+    pyCallV(pyGetAttr(self, "add_argument"), [prefix + "h", prefix + prefix + "help", "help", __apSup, "show this help message and exit"],
+            ["action", "default", "help"])
+  }
+  for parent in pyIterable(v[4]) {
+    if (!pyIsInstanceB(parent, __apParserType)) { throw pyTypeError("parents must be a list of ArgumentParser") }
+    pyCallM1(self, "_add_container_actions", parent)
+    pyCallM1(pyGetAttr(self, "_defaults"), "update", pyGetAttr(parent, "_defaults"))
+  }
+}
+
+internal fun __apPositionalActions(self : any?) : open List<any?> => __apActions(self).filter { !pyTruth(pyGetAttr(it, "option_strings")) }.toOpenList()
+
+internal fun __apAddSubparsers(self : any?, a : PyArgs) : any? {
+  if (a.pos.isNotEmpty()) { throw pyTypeError("ArgumentParser.add_subparsers() takes 1 positional argument but ${a.pos.size + 1} were given") }
+  if (pyGetAttr(self, "_subparsers") != null) { throw pyValueError("cannot have multiple subparser arguments") }
+  val kwargs = __apKw(a)
+  if (!kwargs.has("parser_class")) { kwargs.set("parser_class", pyTypeOf(self)) }
+  if (kwargs.has("title") or kwargs.has("description")) {
+    val title = kwargs.get("title", "subcommands")
+    val description = kwargs.get("description", null)
+    kwargs.remove("title")
+    kwargs.remove("description")
+    __apSet(self, "_subparsers", pyCallM2(self, "add_argument_group", title, description))
+  } else {
+    __apSet(self, "_subparsers", pyGetAttr(self, "_positionals"))
+  }
+  if (kwargs.get("prog", null) == null) {
+    val formatter = pyCallV(pyGetAttr(self, "formatter_class"), [pyGetAttr(self, "prog")], ["prog"])
+    pyCallM1(formatter, "_set_color", false)
+    pyCallV(pyGetAttr(formatter, "add_usage"), [null, pyNewList(__apPositionalActions(self)), pyGetAttr(self, "_mutually_exclusive_groups"), ""], null)
+    kwargs.set("prog", pyCallM0(pyCallM0(formatter, "format_help"), "strip"))
+  }
+  val cls = __apPopActionClass(self, kwargs, "parsers")
+  kwargs.set("option_strings", pyNewList([]))
+  val action = pyCallEx(cls, [], [null, kwargs])
+  __apSet(action, "_color", pyGetAttr(self, "color"))
+  pyCallM1(self, "_check_help", action)
+  pyCallM1(pyGetAttr(self, "_subparsers"), "_add_action", action)
+  return action
+}
+
+internal fun __apRegex(pattern : string) : Regex {
+  val known = __apRegexes[pattern]
+  if (known != null) { return known!! }
+  val r = Regex(pattern)
+  __apRegexes[pattern] = r
+  return r
+}
+internal val __apRegexes : open Map<string, Regex> = {:}
+
+// _get_nargs_pattern.
+internal fun __apNargsPattern(action : any?) : string {
+  val nargs = pyGetAttr(action, "nargs")
+  val option = pyTruth(pyGetAttr(action, "option_strings"))
+  if (nargs == null) { return option ? "([A])" : "(-*A-*)" }
+  if (__apNargsIs(nargs, "?")) { return option ? "(A?)" : "(-*A?-*)" }
+  if (__apNargsIs(nargs, "*")) { return option ? "(A*)" : "(-*[A-]*)" }
+  if (__apNargsIs(nargs, "+")) { return option ? "(A+)" : "(-*A[A-]*)" }
+  if (__apNargsIs(nargs, "...")) { return option ? "([AO]*)" : "(.*)" }
+  if (__apNargsIs(nargs, "A...")) { return option ? "(A[AO]*)" : "(-*A[-AO]*)" }
+  if (__apIsSup(nargs)) { return option ? "()" : "(-*)" }
+  val n = pyStr(pyMod("%d", nargs))
+  return option ? "([AO]{$n})" : "((?:-*A){$n}-*)"
+}
+
+// _match_argument: how many of the strings ahead an option's action takes.
+internal fun __apMatchArgument(action : any?, pattern : string) : int {
+  val spans = __apRegex(__apNargsPattern(action)).spansAt(pattern, 0)
+  if (spans == null) {
+    val nargs = pyGetAttr(action, "nargs")
+    val msg = nargs == null ? "expected one argument" : __apNargsIs(nargs, "?") ? "expected at most one argument"
+              : __apNargsIs(nargs, "+") ? "expected at least one argument"
+              : pyStr(pyMod(pyTruth(pyEq(nargs, 1)) ? "expected %s argument" : "expected %s arguments", nargs))
+    throw __apArgumentError(action, msg)
+  }
+  return spans!![3] - spans!![2]
+}
+
+// _match_arguments_partial: how many strings each of the positionals takes, as many of them as can.
+internal fun __apMatchPartial(actions : List<any?>, pattern : string) : List<int> {
+  var i = actions.size
+  while (i > 0) {
+    val joined = actions[..<i].map { __apNargsPattern(it) }.join("")
+    val spans = __apRegex(joined).spansAt(pattern, 0)
+    if (spans != null) {
+      val result : open List<int> = []
+      var g = 1
+      while (g * 2 + 1 < spans!!.size) {
+        result.add(spans!![g * 2 + 1] - spans!![g * 2])
+        g += 1
+      }
+      val end = spans!![1]
+      if (end < pattern.size and pattern[end] == 'O') {
+        while (result.isNotEmpty() and result[result.size - 1] == 0) { result.removeAt(result.size - 1) }
+      }
+      return result
+    }
+    i -= 1
+  }
+  return []
+}
+
+internal fun __apPartition(s : string, sep : string) : Triple<string, string?, string?> {
+  val at = s.indexOf(sep)
+  if (at < 0) { return Triple(s, null, null) }
+  return Triple(s[..<at], sep, s[(at + sep.size)..])
+}
+
+internal fun __apTuple(action : any?, option : any?, sep : any?, explicit : any?) : PyTuple => PyTuple([action, option, sep, explicit])
+
+// _get_option_tuples: the options a string may be short for.
+internal fun __apOptionTuples(self : any?, optionString : string) : List<PyTuple> {
+  val result : open List<PyTuple> = []
+  val chars = pyStr(pyGetAttr(self, "prefix_chars"))
+  val map = pyGetAttr(self, "_option_string_actions") as PyDict
+  val abbrev = pyTruth(pyGetAttr(self, "allow_abbrev"))
+  if (chars.contains(optionString[0]) and chars.contains(optionString[1])) {
+    if (abbrev) {
+      val p = __apPartition(optionString, "=")
+      for s in map.keyList() {
+        if (pyStr(s).startsWith(p.first)) { result.add(__apTuple(map.get(s, null), s, p.second, p.third)) }
+      }
+    }
+  } else if (chars.contains(optionString[0]) and !chars.contains(optionString[1])) {
+    val p = __apPartition(optionString, "=")
+    val shortPrefix = optionString[..<2]
+    val shortExplicit = optionString[2..]
+    for s in map.keyList() {
+      val text = pyStr(s)
+      if (text == shortPrefix) {
+        result.add(__apTuple(map.get(s, null), s, "", shortExplicit))
+      } else if (abbrev and text.startsWith(p.first)) {
+        result.add(__apTuple(map.get(s, null), s, p.second, p.third))
+      }
+    }
+  } else {
+    throw __apArgumentError(null, "unexpected option string: $optionString")
+  }
+  return result
+}
+
+// _parse_optional: null where the string is no option, else what it may be.
+internal fun __apParseOptional(self : any?, argString : string) : List<PyTuple>? {
+  if (argString.isEmpty()) { return null }
+  val chars = pyStr(pyGetAttr(self, "prefix_chars"))
+  if (!chars.contains(argString[0])) { return null }
+  val map = pyGetAttr(self, "_option_string_actions") as PyDict
+  if (map.has(argString)) { return [__apTuple(map.get(argString, null), argString, null, null)] }
+  if (argString.size == 1) { return null }
+  val p = __apPartition(argString, "=")
+  if (p.second != null and map.has(p.first)) { return [__apTuple(map.get(p.first, null), p.first, p.second, p.third)] }
+  val tuples = __apOptionTuples(self, argString)
+  if (tuples.isNotEmpty()) { return tuples }
+  if (pyCallM1(pyGetAttr(self, "_negative_number_matcher"), "match", argString) != null) {
+    if (!pyTruth(pyGetAttr(self, "_has_negative_number_optionals"))) { return null }
+  }
+  if (argString.contains(" ")) { return null }
+  return [__apTuple(null, argString, null, null)]
+}
+
+internal fun __apGetValue(self : any?, action : any?, argString : any?) : any? {
+  val type = pyGetAttr(action, "type")
+  val typeFunc = __apRegistryGet(self, "type", type, type)
+  if (!pyTruth(pyCallable(typeFunc))) { throw pyTypeError("${pyRepr(typeFunc)} is not callable") }
+  try {
+    return pyCall1(typeFunc, argString)
+  } catch (e : PyError) {
+    val c = e.exc.cls
+    if (c.isSubtype(__apArgumentTypeErrorType)) { throw __apArgumentError(action, pyStr(e.exc)) }
+    if (c.isSubtype(pyTypeErrorType) or c.isSubtype(pyValueErrorType)) {
+      val name = pyGetAttrOr(type, "__name__", pyUnbound)
+      val shown = name === pyUnbound ? pyRepr(type) : pyStr(name)
+      throw __apArgumentError(action, "invalid $shown value: ${pyRepr(argString)}")
+    }
+    throw e
+  }
+}
+
+internal fun __apCheckValue(self : any?, action : any?, value : any?) {
+  val choices = pyGetAttr(action, "choices")
+  if (choices == null) { return }
+  val inside = choices is string ? (choices as string).toList().any { pyTruth(pyEq(it.toString(), value)) } : pyContains(choices, value)
+  if (inside) { return }
+  val shown = __apStrs(choices).join(", ")
+  if (pyTruth(pyGetAttr(self, "suggest_on_error")) and value is string) {
+    val options = pyIterable(choices)
+    if (options.all { it is string }) {
+      val suggestions = pyIterable(pyCallV(pyGetAttr(__apMod("difflib"), "get_close_matches"), [value, choices, 1], null))
+      if (suggestions.isNotEmpty()) {
+        throw __apArgumentError(action, "invalid choice: ${pyRepr(value)}, maybe you meant ${pyRepr(suggestions[0])}? (choose from $shown)")
+      }
+    }
+  }
+  throw __apArgumentError(action, "invalid choice: ${pyRepr(pyStr(value))} (choose from $shown)")
+}
+
+internal fun __apGetValues(self : any?, action : any?, argStrings : List<any?>) : any? {
+  val nargs = pyGetAttr(action, "nargs")
+  val options = pyTruth(pyGetAttr(action, "option_strings"))
+  if (argStrings.isEmpty() and __apNargsIs(nargs, "?")) {
+    var value = options ? pyGetAttr(action, "const") : pyGetAttr(action, "default")
+    if (value is string and !__apIsSup(value)) { value = pyCallM2(self, "_get_value", action, value) }
+    return value
+  }
+  if (argStrings.isEmpty() and __apNargsIs(nargs, "*") and !options) {
+    val default = pyGetAttr(action, "default")
+    return default ?: pyNewList([])
+  }
+  if (argStrings.size == 1 and (nargs == null or __apNargsIs(nargs, "?"))) {
+    val value = pyCallM2(self, "_get_value", action, argStrings[0])
+    pyCallM2(self, "_check_value", action, value)
+    return value
+  }
+  if (__apNargsIs(nargs, "...")) { return pyNewList(argStrings.map { pyCallM2(self, "_get_value", action, it) }.toOpenList()) }
+  if (__apNargsIs(nargs, "A...")) {
+    val value = pyNewList(argStrings.map { pyCallM2(self, "_get_value", action, it) }.toOpenList())
+    pyCallM2(self, "_check_value", action, value[0])
+    return value
+  }
+  if (__apIsSup(nargs)) { return __apSup }
+  val value = pyNewList(argStrings.map { pyCallM2(self, "_get_value", action, it) }.toOpenList())
+  for v in value { pyCallM2(self, "_check_value", action, v) }
+  return value
+}
+
+internal fun __apReadArgsFromFiles(self : any?, argStrings : List<any?>) : open List<any?> {
+  val out : open List<any?> = []
+  val chars = pyStr(pyGetAttr(self, "fromfile_prefix_chars"))
+  for s in argStrings {
+    val text = pyStr(s)
+    if (text.isEmpty() or !chars.contains(text[0])) {
+      out.add(s)
+      continue
+    }
+    try {
+      val f = pyCallV(pyBuiltin("open"), [text[1..], "utf-8", "surrogateescape"], ["encoding", "errors"])
+      val content = pyCallM0(f, "read")
+      pyCallM0(f, "close")
+      val read : open List<any?> = []
+      for line in pyIterable(pyCallM0(content, "splitlines")) {
+        for arg in pyIterable(pyCallM1(self, "convert_arg_line_to_args", line)) { read.add(arg) }
+      }
+      out.addAll(__apReadArgsFromFiles(self, read))
+    } catch (e : PyError) {
+      if (!e.exc.cls.isSubtype(pyOSErrorType)) { throw e }
+      throw __apArgumentError(null, pyStr(e.exc))
+    }
+  }
+  return out
+}
+
+// One parse (_parse_known_args): the strings, their pattern (O an option, A an argument, - the
+// "--"), and what has been seen.
+internal class __ApParse(val parser : any?, val namespace : any?, var strings : open List<any?>, val intermixed : bool) {
+  var pattern = ""
+  val optionAt : open Map<int, List<PyTuple>> = {:}
+  val conflictKeys : open List<any?> = []
+  val conflictValues : open List<open List<any?>> = []
+  val seen : open List<any?> = []
+  val seenNonDefault : open List<any?> = []
+  val warned : open List<string> = []
+  val extras : open List<any?> = []
+  val extrasPattern : open List<string> = []
+  var positionals : open List<any?> = []
+
+  fun warn(message : string) { pyCallM1(parser, "_warning", message) }
+
+  fun conflictsOf(action : any?) : List<any?> {
+    for (i, k) in conflictKeys.withIndex() { if (k === action) { return conflictValues[i] } }
+    return []
+  }
+
+  fun takeAction(action : any?, args : List<any?>, optionString : any?) {
+    seen.add(action)
+    val values = pyCallM2(parser, "_get_values", action, pyNewList(args.toOpenList()))
+    if (pyTruth(pyGetAttr(action, "option_strings")) or args.isNotEmpty()) {
+      seenNonDefault.add(action)
+      for other in conflictsOf(action) {
+        if (__apIn(seenNonDefault, other)) {
+          throw __apArgumentError(action, "not allowed with argument ${pyStr(__apActionName(other))}")
+        }
+      }
+    }
+    if (!__apIsSup(values)) { pyCallV(action, [parser, namespace, values, optionString], null) }
+  }
+
+  fun consumeOptional(startIndex : int) : int {
+    val tuples = optionAt[startIndex]!!
+    if (tuples.size > 1) {
+      val options = tuples.map { pyStr(it.items[1]) }.join(", ")
+      throw __apArgumentError(null, "ambiguous option: ${pyStr(strings[startIndex])} could match $options")
+    }
+    var action = tuples[0].items[0]
+    var optionString = pyStr(tuples[0].items[1])
+    var sep = tuples[0].items[2]
+    var explicit = tuples[0].items[3]
+    val actionTuples : open List<Triple<any?, List<any?>, string>> = []
+    var stop = 0
+    while (true) {
+      if (action == null) {
+        extras.add(strings[startIndex])
+        extrasPattern.add("O")
+        return startIndex + 1
+      }
+      if (explicit != null) {
+        val count = __apMatchArgument(action, "A")
+        val chars = pyStr(pyGetAttr(parser, "prefix_chars"))
+        val explicitText = pyStr(explicit)
+        if (count == 0 and !chars.contains(optionString[1]) and explicitText != "") {
+          if (pyTruth(sep) or chars.contains(explicitText[0])) {
+            throw __apArgumentError(action, "ignored explicit argument ${pyRepr(explicit)}")
+          }
+          actionTuples.add(Triple(action, [], optionString))
+          val c = optionString[..<1]
+          optionString = c + explicitText[..<1]
+          val map = pyGetAttr(parser, "_option_string_actions") as PyDict
+          if (map.has(optionString)) {
+            action = map.get(optionString, null)
+            val rest = explicitText[1..]
+            if (rest.isEmpty()) {
+              sep = null
+              explicit = null
+            } else if (rest[0] == '=') {
+              sep = "="
+              explicit = rest[1..]
+            } else {
+              sep = ""
+              explicit = rest
+            }
+          } else {
+            extras.add(c + explicitText)
+            extrasPattern.add("O")
+            stop = startIndex + 1
+            break
+          }
+        } else if (count == 1) {
+          stop = startIndex + 1
+          actionTuples.add(Triple(action, [explicit], optionString))
+          break
+        } else {
+          throw __apArgumentError(action, "ignored explicit argument ${pyRepr(explicit)}")
+        }
+      } else {
+        val start = startIndex + 1
+        val count = __apMatchArgument(action, pattern[start..])
+        stop = start + count
+        actionTuples.add(Triple(action, strings[start..<stop], optionString))
+        break
+      }
+    }
+    for t in actionTuples {
+      if (pyTruth(pyGetAttr(t.first, "deprecated")) and !(t.third in warned)) {
+        warn("option '${t.third}' is deprecated")
+        warned.add(t.third)
+      }
+      takeAction(t.first, t.second, t.third)
+    }
+    return stop
+  }
+
+  fun consumePositionals(startIn : int) : int {
+    var startIndex = startIn
+    val counts = __apMatchPartial(positionals, pattern[startIndex..])
+    for (i, count) in counts.withIndex() {
+      val action = positionals[i]
+      val args : open List<any?> = strings[startIndex..<(startIndex + count)].toOpenList()
+      val nargs = pyGetAttr(action, "nargs")
+      if (__apNargsIs(nargs, "A...")) {
+        if (pattern[startIndex] == '-') { __apRemoveDashes(args) }
+      } else if (!__apNargsIs(nargs, "...")) {
+        if (pattern[startIndex..<(startIndex + count)].contains("-")) { __apRemoveDashes(args) }
+      }
+      startIndex += count
+      val dest = pyStr(pyGetAttr(action, "dest"))
+      if (args.isNotEmpty() and pyTruth(pyGetAttr(action, "deprecated")) and !(dest in warned)) {
+        warn("argument '$dest' is deprecated")
+        warned.add(dest)
+      }
+      takeAction(action, args, null)
+    }
+    positionals = positionals[counts.size..].toOpenList()
+    return startIndex
+  }
+
+  fun run() : PyTuple {
+    if (pyGetAttr(parser, "fromfile_prefix_chars") != null) { strings = __apReadArgsFromFiles(parser, strings) }
+    for group in pyIterable(pyGetAttr(parser, "_mutually_exclusive_groups")) {
+      val actions = pyIterable(pyGetAttr(group, "_group_actions"))
+      for (i, a) in actions.withIndex() {
+        var at = -1
+        for (j, k) in conflictKeys.withIndex() { if (k === a) { at = j } }
+        if (at < 0) {
+          conflictKeys.add(a)
+          conflictValues.add([])
+          at = conflictKeys.size - 1
+        }
+        conflictValues[at].addAll(actions[..<i])
+        conflictValues[at].addAll(actions[(i + 1)..])
+      }
+    }
+    val sb = StringBuilder()
+    var i = 0
+    while (i < strings.size) {
+      val s = pyStr(strings[i])
+      if (s == "--") {
+        sb.append("-")
+        i += 1
+        while (i < strings.size) {
+          sb.append("A")
+          i += 1
+        }
+        break
+      }
+      val tuples = __apParseOptional(parser, s)
+      if (tuples == null) {
+        sb.append("A")
+      } else {
+        optionAt[i] = tuples!!
+        sb.append("O")
+      }
+      i += 1
+    }
+    pattern = sb.toString()
+    positionals = __apPositionalActions(parser)
+    var startIndex = 0
+    var maxOption = -1
+    for k in optionAt.keys { maxOption = Math.max(maxOption, k) }
+    while (startIndex <= maxOption) {
+      var next = startIndex
+      while (next <= maxOption) {
+        if (next in optionAt.keys) { break }
+        next += 1
+      }
+      if (!intermixed and startIndex != next) {
+        val end = consumePositionals(startIndex)
+        if (end > startIndex) {
+          startIndex = end
+          continue
+        }
+        startIndex = end
+      }
+      if (!(startIndex in optionAt.keys)) {
+        extras.addAll(strings[startIndex..<next])
+        for c in pattern[startIndex..<next].toList() { extrasPattern.add(c.toString()) }
+        startIndex = next
+      }
+      startIndex = consumeOptional(startIndex)
+    }
+    var rest : open List<any?> = []
+    if (!intermixed) {
+      val stop = consumePositionals(startIndex)
+      extras.addAll(strings[stop..])
+      rest = extras
+    } else {
+      extras.addAll(strings[startIndex..])
+      for c in pattern[startIndex..].toList() { extrasPattern.add(c.toString()) }
+      val marks = extrasPattern.join("")
+      val kept : open List<any?> = []
+      for (j, s) in extras.withIndex() { if (marks[j] != 'O') { kept.add(s) } }
+      strings = kept
+      pattern = marks.replace("O", "")
+      var stop = consumePositionals(0)
+      val left : open List<any?> = []
+      for (j, s) in extras.withIndex() {
+        if (stop > 0 and marks[j] != 'O') {
+          stop -= 1
+          continue
+        }
+        left.add(s)
+      }
+      rest = left
+    }
+    val required : open List<string> = []
+    for action in __apActions(parser) {
+      if (__apIn(seen, action)) { continue }
+      if (pyTruth(pyGetAttr(action, "required"))) {
+        required.add(pyStr(__apActionName(action)))
+      } else {
+        val default = pyGetAttr(action, "default")
+        val dest = pyStr(pyGetAttr(action, "dest"))
+        if (default is string and pyTruth(pyHasAttr(namespace, dest)) and pyGetAttr(namespace, dest) is string
+            and (pyGetAttr(namespace, dest) as string) == (default as string)) {
+          __apSet(namespace, dest, pyCallM2(parser, "_get_value", action, default))
+        }
+      }
+    }
+    if (required.isNotEmpty()) { throw __apArgumentError(null, "the following arguments are required: ${required.join(", ")}") }
+    for group in pyIterable(pyGetAttr(parser, "_mutually_exclusive_groups")) {
+      if (!pyTruth(pyGetAttr(group, "required"))) { continue }
+      val actions = pyIterable(pyGetAttr(group, "_group_actions"))
+      if (actions.any { __apIn(seenNonDefault, it) }) { continue }
+      val names = actions.filter { !__apIsSup(pyGetAttr(it, "help")) }.map { pyStr(__apActionName(it)) }
+      throw __apArgumentError(null, "one of the arguments ${names.join(" ")} is required")
+    }
+    return PyTuple([namespace, pyNewList(rest)])
+  }
+}
+
+internal fun __apRemoveDashes(args : open List<any?>) {
+  for (i, s) in args.withIndex() {
+    if (s is string and (s as string) == "--") {
+      args.removeAt(i)
+      return
+    }
+  }
+  throw pyValueError("list.remove(x): x not in list")
+}
+
+internal fun __apParseKnown(self : any?, argsIn : any?, namespaceIn : any?, intermixed : bool) : any? {
+  val args : open List<any?> = argsIn == null ? pyIterable(pyGetAttr(__apSys(), "argv"))[1..].toOpenList() : pyIterable(argsIn).toOpenList()
+  val namespace = namespaceIn ?: pyCall0(__apNamespaceType)
+  for action in __apActions(self) {
+    val dest = pyGetAttr(action, "dest")
+    if (!__apIsSup(dest) and !pyTruth(pyHasAttr(namespace, dest))) {
+      val default = pyGetAttr(action, "default")
+      if (!__apIsSup(default)) { __apSet(namespace, pyStr(dest), default) }
+    }
+  }
+  val defaults = pyGetAttr(self, "_defaults") as PyDict
+  for dest in defaults.keyList() {
+    if (!pyTruth(pyHasAttr(namespace, dest))) { __apSet(namespace, pyStr(dest), defaults.get(dest, null)) }
+  }
+  var result = PyTuple([])
+  if (pyTruth(pyGetAttr(self, "exit_on_error"))) {
+    try {
+      result = __ApParse(self, namespace, args, intermixed).run()
+    } catch (e : PyError) {
+      if (!__apIsArgumentError(e)) { throw e }
+      pyCallM1(self, "error", pyStr(e.exc))
+      throw e
+    }
+  } else {
+    result = __ApParse(self, namespace, args, intermixed).run()
+  }
+  val ns = result.items[0]
+  val rest = result.items[1]
+  if (pyTruth(pyHasAttr(ns, "_unrecognized_args"))) {
+    pyCallM1(rest, "extend", pyGetAttr(ns, "_unrecognized_args"))
+    pyDelAttr(ns, "_unrecognized_args")
+  }
+  return PyTuple([ns, rest])
+}
+
+internal fun __apParseArgs(self : any?, a : PyArgs, intermixed : bool) : any? {
+  val v = __apArgs(a, intermixed ? "ArgumentParser.parse_intermixed_args" : "ArgumentParser.parse_args", ["args", "namespace"], 0, [null, null])
+  val result = pyIterable(pyCallM2(self, intermixed ? "parse_known_intermixed_args" : "parse_known_args", v[0], v[1]))
+  val argv = result[1]
+  if (pyTruth(argv)) {
+    val msg = "unrecognized arguments: " + __apStrs(argv).join(" ")
+    if (pyTruth(pyGetAttr(self, "exit_on_error"))) {
+      pyCallM1(self, "error", msg)
+    } else {
+      throw __apArgumentError(null, msg)
+    }
+  }
+  return result[0]
+}
+
+internal fun __apFormatterOf(self : any?) : any? {
+  val formatter = pyCallV(pyGetAttr(self, "formatter_class"), [pyGetAttr(self, "prog")], ["prog"])
+  pyCallM1(formatter, "_set_color", pyGetAttr(self, "color"))
+  return formatter
+}
+
+internal fun __apPrint(self : any?, message : any?, fileIn : any?) {
+  if (!pyTruth(message)) { return }
+  val file = pyTruth(fileIn) ? fileIn : pyGetAttr(__apSys(), "stderr")
+  try {
+    pyCallM1(file, "write", message)
+  } catch (e : PyError) {
+    if (!(e.exc.cls.isSubtype(pyAttributeErrorType) or e.exc.cls.isSubtype(pyOSErrorType))) { throw e }
+  }
+}
+
+internal lazy val __apParserType : PyType = pyLibClass("ArgumentParser", "argparse", [__apHolderType, __apContainerType], {
+  "__init__": pyLibMethod("ArgumentParser", "__init__") { self, a -> __apParserInit(self, a); null },
+  "_get_kwargs": pyLibMethod("ArgumentParser", "_get_kwargs") { self, a ->
+    __apNamedItems(self, ["prog", "usage", "description", "formatter_class", "conflict_handler", "add_help"])
+  },
+  "add_subparsers": pyLibMethod("ArgumentParser", "add_subparsers") { self, a -> __apAddSubparsers(self, a) },
+  "_add_action": pyLibMethod("ArgumentParser", "_add_action") { self, a ->
+    val action = a.pos[0]
+    pyCallM1(pyGetAttr(self, pyTruth(pyGetAttr(action, "option_strings")) ? "_optionals" : "_positionals"), "_add_action", action)
+    action
+  },
+  "_get_optional_actions": pyLibMethod("ArgumentParser", "_get_optional_actions") { self, a ->
+    pyNewList(__apActions(self).filter { pyTruth(pyGetAttr(it, "option_strings")) }.toOpenList())
+  },
+  "_get_positional_actions": pyLibMethod("ArgumentParser", "_get_positional_actions") { self, a -> pyNewList(__apPositionalActions(self)) },
+  "parse_args": pyLibMethod("ArgumentParser", "parse_args") { self, a -> __apParseArgs(self, a, false) },
+  "parse_known_args": pyLibMethod("ArgumentParser", "parse_known_args") { self, a ->
+    val v = __apArgs(a, "ArgumentParser.parse_known_args", ["args", "namespace"], 0, [null, null])
+    __apParseKnown(self, v[0], v[1], false)
+  },
+  "parse_intermixed_args": pyLibMethod("ArgumentParser", "parse_intermixed_args") { self, a -> __apParseArgs(self, a, true) },
+  "parse_known_intermixed_args": pyLibMethod("ArgumentParser", "parse_known_intermixed_args") { self, a ->
+    val v = __apArgs(a, "ArgumentParser.parse_known_intermixed_args", ["args", "namespace"], 0, [null, null])
+    for action in __apPositionalActions(self) {
+      val nargs = pyGetAttr(action, "nargs")
+      if (__apNargsIs(nargs, "A...") or __apNargsIs(nargs, "...")) {
+        throw pyTypeError("parse_intermixed_args: positional arg with nargs=${pyStr(nargs)}")
+      }
+    }
+    __apParseKnown(self, v[0], v[1], true)
+  },
+  "_parse_known_args": pyLibMethod("ArgumentParser", "_parse_known_args") { self, a ->
+    __ApParse(self, a.pos[1], pyIterable(a.pos[0]).toOpenList(), pyTruth(a.pos[2])).run()
+  },
+  "_read_args_from_files": pyLibMethod("ArgumentParser", "_read_args_from_files") { self, a -> pyNewList(__apReadArgsFromFiles(self, pyIterable(a.pos[0]))) },
+  "convert_arg_line_to_args": pyLibMethod("ArgumentParser", "convert_arg_line_to_args") { self, a -> pyNewList([a.pos[0]]) },
+  "_match_argument": pyLibMethod("ArgumentParser", "_match_argument") { self, a -> __apMatchArgument(a.pos[0], pyStr(a.pos[1])) },
+  "_match_arguments_partial": pyLibMethod("ArgumentParser", "_match_arguments_partial") { self, a ->
+    pyNewList(__apMatchPartial(pyIterable(a.pos[0]), pyStr(a.pos[1])).map { it as any? }.toOpenList())
+  },
+  "_parse_optional": pyLibMethod("ArgumentParser", "_parse_optional") { self, a ->
+    val r = __apParseOptional(self, pyStr(a.pos[0]))
+    r == null ? null : pyNewList(r!!.map { it as any? }.toOpenList())
+  },
+  "_get_option_tuples": pyLibMethod("ArgumentParser", "_get_option_tuples") { self, a ->
+    pyNewList(__apOptionTuples(self, pyStr(a.pos[0])).map { it as any? }.toOpenList())
+  },
+  "_get_nargs_pattern": pyLibMethod("ArgumentParser", "_get_nargs_pattern") { self, a -> __apNargsPattern(a.pos[0]) },
+  "_get_values": pyLibMethod("ArgumentParser", "_get_values") { self, a -> __apGetValues(self, a.pos[0], pyIterable(a.pos[1])) },
+  "_get_value": pyLibMethod("ArgumentParser", "_get_value") { self, a -> __apGetValue(self, a.pos[0], a.pos[1]) },
+  "_check_value": pyLibMethod("ArgumentParser", "_check_value") { self, a -> __apCheckValue(self, a.pos[0], a.pos[1]); null },
+  "format_usage": pyLibMethod("ArgumentParser", "format_usage") { self, a ->
+    val formatter = pyCallM0(self, "_get_formatter")
+    pyCallV(pyGetAttr(formatter, "add_usage"), [pyGetAttr(self, "usage"), pyGetAttr(self, "_actions"), pyGetAttr(self, "_mutually_exclusive_groups")], null)
+    pyCallM0(formatter, "format_help")
+  },
+  "format_help": pyLibMethod("ArgumentParser", "format_help") { self, a ->
+    val formatter = pyCallM0(self, "_get_formatter")
+    pyCallV(pyGetAttr(formatter, "add_usage"), [pyGetAttr(self, "usage"), pyGetAttr(self, "_actions"), pyGetAttr(self, "_mutually_exclusive_groups")], null)
+    pyCallM1(formatter, "add_text", pyGetAttr(self, "description"))
+    for group in pyIterable(pyGetAttr(self, "_action_groups")) {
+      pyCallM1(formatter, "start_section", pyGetAttr(group, "title"))
+      pyCallM1(formatter, "add_text", pyGetAttr(group, "description"))
+      pyCallM1(formatter, "add_arguments", pyGetAttr(group, "_group_actions"))
+      pyCallM0(formatter, "end_section")
+    }
+    pyCallM1(formatter, "add_text", pyGetAttr(self, "epilog"))
+    pyCallM0(formatter, "format_help")
+  },
+  "_get_formatter": pyLibMethod("ArgumentParser", "_get_formatter") { self, a -> __apFormatterOf(self) },
+  "_get_validation_formatter": pyLibMethod("ArgumentParser", "_get_validation_formatter") { self, a ->
+    if (pyGetAttr(self, "_cached_formatter") == null) { __apSet(self, "_cached_formatter", pyCallM0(self, "_get_formatter")) }
+    pyGetAttr(self, "_cached_formatter")
+  },
+  "print_usage": pyLibMethod("ArgumentParser", "print_usage") { self, a ->
+    val file = __apArgs(a, "ArgumentParser.print_usage", ["file"], 0, [null])[0] ?: pyGetAttr(__apSys(), "stdout")
+    pyCallM2(self, "_print_message", pyCallM0(self, "format_usage"), file)
+    null
+  },
+  "print_help": pyLibMethod("ArgumentParser", "print_help") { self, a ->
+    val file = __apArgs(a, "ArgumentParser.print_help", ["file"], 0, [null])[0] ?: pyGetAttr(__apSys(), "stdout")
+    pyCallM2(self, "_print_message", pyCallM0(self, "format_help"), file)
+    null
+  },
+  "_print_message": pyLibMethod("ArgumentParser", "_print_message") { self, a ->
+    val v = __apArgs(a, "ArgumentParser._print_message", ["message", "file"], 1, [null])
+    __apPrint(self, v[0], v[1])
+    null
+  },
+  "exit": pyLibMethod("ArgumentParser", "exit") { self, a ->
+    val v = __apArgs(a, "ArgumentParser.exit", ["status", "message"], 0, [0, null])
+    if (pyTruth(v[1])) { pyCallM2(self, "_print_message", v[1], pyGetAttr(__apSys(), "stderr")) }
+    pyCall1(pyGetAttr(__apSys(), "exit"), v[0])
+    null
+  },
+  "error": pyLibMethod("ArgumentParser", "error") { self, a ->
+    val message = __apArgs(a, "ArgumentParser.error", ["message"], 1, [])[0]
+    pyCallM1(self, "print_usage", pyGetAttr(__apSys(), "stderr"))
+    pyCallM2(self, "exit", 2, "${pyStr(pyGetAttr(self, "prog"))}: error: ${pyStr(message)}\n")
+    null
+  },
+  "_warning": pyLibMethod("ArgumentParser", "_warning") { self, a ->
+    pyCallM2(self, "_print_message", "${pyStr(pyGetAttr(self, "prog"))}: warning: ${pyStr(a.pos[0])}\n", pyGetAttr(__apSys(), "stderr"))
+    null
+  },
+})
+
+// ---- The module ----
+
+fun pyArgparseModule() : PyModule {
+  val m : open Map<string, any?> = {:}
+  m["__version__"] = "1.1"
+  m["SUPPRESS"] = __apSup
+  m["OPTIONAL"] = "?"
+  m["ZERO_OR_MORE"] = "*"
+  m["ONE_OR_MORE"] = "+"
+  m["PARSER"] = "A..."
+  m["REMAINDER"] = "..."
+  m["_UNRECOGNIZED_ARGS_ATTR"] = "_unrecognized_args"
+  m["_AttributeHolder"] = __apHolderType
+  m["HelpFormatter"] = __apFormatterType
+  m["RawDescriptionHelpFormatter"] = __apRawDescriptionType
+  m["RawTextHelpFormatter"] = __apRawTextType
+  m["ArgumentDefaultsHelpFormatter"] = __apDefaultsType
+  m["MetavarTypeHelpFormatter"] = __apMetavarTypeType
+  m["ArgumentError"] = __apArgumentErrorType
+  m["ArgumentTypeError"] = __apArgumentTypeErrorType
+  m["Action"] = __apActionType
+  m["BooleanOptionalAction"] = __apBooleanOptionalType
+  m["_StoreAction"] = __apStoreType
+  m["_StoreConstAction"] = __apStoreConstType
+  m["_StoreTrueAction"] = __apStoreTrueType
+  m["_StoreFalseAction"] = __apStoreFalseType
+  m["_AppendAction"] = __apAppendType
+  m["_AppendConstAction"] = __apAppendConstType
+  m["_CountAction"] = __apCountType
+  m["_HelpAction"] = __apHelpType
+  m["_VersionAction"] = __apVersionType
+  m["_SubParsersAction"] = __apSubParsersType
+  m["_ExtendAction"] = __apExtendType
+  m["FileType"] = __apFileTypeType
+  m["Namespace"] = __apNamespaceType
+  m["_ActionsContainer"] = __apContainerType
+  m["_ArgumentGroup"] = __apArgumentGroupType
+  m["_MutuallyExclusiveGroup"] = __apMutexGroupType
+  m["ArgumentParser"] = __apParserType
+  m["_get_action_name"] = __pyB("_get_action_name") { a -> __apActionName(a.pos[0]) }
+  m["_copy_items"] = __pyB("_copy_items") { a -> __apCopyItems(a.pos[0]) }
+  m["_identity"] = __apIdentity
+  m["__all__"] = pyNewList(["ArgumentParser", "ArgumentError", "ArgumentTypeError", "BooleanOptionalAction", "FileType", "HelpFormatter",
+                            "ArgumentDefaultsHelpFormatter", "RawDescriptionHelpFormatter", "RawTextHelpFormatter", "MetavarTypeHelpFormatter",
+                            "Namespace", "Action", "ONE_OR_MORE", "OPTIONAL", "PARSER", "REMAINDER", "SUPPRESS", "ZERO_OR_MORE"])
+  return pyNativeModule("argparse", m)
+}
