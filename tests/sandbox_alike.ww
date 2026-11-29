@@ -1,0 +1,108 @@
+// needs windows: it draws on the graphics card
+// The gate of the sandbox plan's part 5 (step 5.4): a window of many kinds of widget opened,
+// drawn and clicked in a sandbox draws, on this machine, the pixels the same window draws
+// outside one, after each step: as the window opens, a check box clicked, a slider dragged, a
+// button pressed, a table's row chosen, a text field clicked and typed into; at scale 1 and 2.
+// Outside, the steps are sent to a window of the test's (HiddenWindowOpener); inside, the test's
+// hands do them on the sandbox's screen, in its pixels.
+import Jade.*
+
+class Seen(val ticks : int, val level : float, val presses : int, val row : int?, val text : string) {
+  // Which row a click 40 units into the table chooses depends on the machine's fonts: only that one was.
+  override fun toString() : string => "$ticks ${Math.round(level * 10) / 10.0} $presses ${row != null} $text"
+}
+
+fun steps(inSandbox : bool, scale : Number) : List<any?> {
+  var ticks = 0
+  var level = 0.0
+  var presses = 0
+  var chosen : int? = null
+  val model = SharedTextModel("")
+  val check = checkBox("Remember") { on -> ticks += 1 }
+  val bar = slider(0.2) { v -> level = v }
+  val go = button("Go") { presses += 1 }
+  val list = table(["Name", "Size"], [["alpha", "1"], ["beta", "22"], ["gamma", "333"]], onSelect = { r -> chosen = r })
+  val field = textField(model)
+  val root = grid {
+    insets = Insets(10, 10, 10, 10)
+    hgap = 10
+    vgap = 8
+    row { cell(label("Settings")); cell(check) }
+    row { cell(bar); cell(progressBar(0.6)) }
+    row { cell(go); cell(field) }
+    row { cell(list) }
+    row { cell(barChart([3.0, 5.0, 2.0], ["a", "b", "c"])); cell(comboBox(["one", "two"], 1)) }
+  }
+  val window = Window(root, "Alike", 420, 380, exitOnClose = false)
+  window.show()
+  val host = window.handle as WindowHost
+  val shots : open List<any?> = []
+  val display = inSandbox ? SandboxDisplay.current() : null
+  val made = display?.windows?.get(0)
+
+  fun at(c : Component, dx : int = 0) : Point {
+    val b = c.bounds
+    return Point(b.x + b.width / 2 + dx, b.y + b.height / 2)
+  }
+  fun click(p : Point) {
+    if (made != null) {
+      val s = made!!.screenPoint(p.x, p.y)
+      display!!.click(s.x, s.y)
+    } else {
+      host.send(RawInput.PointerMove(p.x, p.y, 0, 0, setOf(), Modifiers.none))
+      host.send(RawInput.PointerDown(p.x, p.y, PointerButton.left, Modifiers.none))
+      host.send(RawInput.PointerUp(p.x, p.y, PointerButton.left, Modifiers.none))
+    }
+  }
+  fun drag(from : Point, to : Point) {
+    if (made != null) {
+      val a = made!!.screenPoint(from.x, from.y)
+      val b = made!!.screenPoint(to.x, to.y)
+      display!!.drag(a.x, a.y, b.x, b.y, 4)
+    } else {
+      host.send(RawInput.PointerMove(from.x, from.y, 0, 0, setOf(), Modifiers.none))
+      host.send(RawInput.PointerDown(from.x, from.y, PointerButton.left, Modifiers.none))
+      for (i in 1..4) {
+        val x = from.x + (to.x - from.x) * i / 4
+        host.send(RawInput.PointerMove(x, from.y, 0, 0, setOf(PointerButton.left), Modifiers.none))
+      }
+      host.send(RawInput.PointerUp(to.x, to.y, PointerButton.left, Modifiers.none))
+    }
+  }
+  fun shot() {
+    shots.add(host.snapshot().pixels)
+  }
+
+  shot()
+  click(at(check))
+  shot()
+  drag(at(bar), at(bar, 40))
+  shot()
+  click(at(go))
+  shot()
+  click(Point(list.bounds.x + 20, list.bounds.y + 40))
+  shot()
+  click(at(field))
+  if (made != null) { display!!.type("same here") } else { host.send(RawInput.Text("same here")) }
+  shot()
+  shots.add(Seen(ticks, level, presses, chosen, model.text))
+  window.close()
+  return shots
+}
+
+// The same look for both: Jade's palette is one for the program and its sandboxes, and a
+// window shown in a sandbox would otherwise have it follow the sandbox's screen (light, its accent)
+// while the test's window outside follows nothing.
+Palette.dark = false
+Palette.customAccent = Color(0x3584E4)
+
+for (scale in [1, 2]) {
+  Jade.windowOpener = HiddenWindowOpener(scale)
+  val outside = steps(false, scale)
+  Jade.windowOpener = NativeWindowOpener()
+  val inside = Sandbox.run(screen = SandboxScreen(Size(900, 900), scale = scale)) { steps(true, scale) }
+  // Each step changed the picture, and the sandbox's is the same after each.
+  print(scale, outside.last(), inside.last(), (1..<6).all { outside[it] != outside[it - 1] }, (0..<6).map { inside[it] == outside[it] })
+}
+// expect: 1 1 0.8 1 true same here 1 0.8 1 true same here true [true, true, true, true, true, true]
+// expect: 2 1 0.8 1 true same here 1 0.8 1 true same here true [true, true, true, true, true, true]
