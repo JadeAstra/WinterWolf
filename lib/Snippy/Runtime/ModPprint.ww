@@ -1,0 +1,631 @@
+// pprint, as CPython 3.14's pprint.py, step for step: an object's repr where it fits the width
+// left, else laid out by its kind (dict, list, tuple, set and frozenset, str and bytes split into
+// pieces, bytearray, mappingproxy, SimpleNamespace, dataclasses, OrderedDict, defaultdict, Counter,
+// ChainMap, deque, UserDict, UserList, UserString), each kind chosen as CPython's _dispatch chooses
+// it, by the __repr__ its class has (a subclass with a __repr__ of its own is shown by that);
+// dicts' keys and sets' items sorted with _safe_key's order; recursion and depth as CPython marks
+// them; PrettyPrinter a Python class whose format() a subclass may replace.
+
+// The settings of one PrettyPrinter at work, and what it found (self._readable, self._recursive).
+class PyPPrinter(val self : any?, val depth : any?, val indentPer : int, val width : int, val compact : bool, val sortDicts : any?,
+                 val underscore : any?, val ownFormat : bool) {
+  var readable = true
+  var recursive = false
+}
+
+internal fun __ppOf(self : any?) : PyPPrinter {
+  val own = pyTypeOf(self).lookup("format")
+  return PyPPrinter(self, pyGetAttr(self, "_depth"), pyIndex(pyGetAttr(self, "_indent_per_level")), pyIndex(pyGetAttr(self, "_width")),
+                    pyTruth(pyGetAttr(self, "_compact")), pyGetAttr(self, "_sort_dicts"), pyGetAttr(self, "_underscore_numbers"),
+                    own !== __ppFormatMethod)
+}
+// What it found, kept on the printer as CPython's keeps it.
+internal fun __ppDone(p : PyPPrinter) {
+  if (!p.readable) { pySetAttr(p.self, "_readable", false) }
+  if (p.recursive) { pySetAttr(p.self, "_recursive", true) }
+}
+
+// The kinds CPython's _dispatch (and _safe_repr) tells apart, each by the class whose __repr__ it is.
+internal fun __ppKinds() : List<Pair<PyType, string>> => [
+  Pair(__pyOrderedDictType, "ordered"), Pair(__pyDefaultDictType, "defaultdict"), Pair(__pyCounterType, "counter"),
+  Pair(__pyChainMapType, "chainmap"), Pair(__pyDequeType, "deque"), Pair(__pyUserDictType, "userdict"),
+  Pair(__pyUserListType, "userlist"), Pair(__pyUserStringType, "userstring"), Pair(__pySimpleNamespaceType, "namespace"),
+  Pair(__pyMappingProxyType, "mappingproxy"), Pair(pyDictType, "dict"), Pair(pyListType, "list"), Pair(pyTupleType, "tuple"),
+  Pair(pySetType, "set"), Pair(pyFrozenSetType, "set"), Pair(pyStrType, "str"), Pair(pyBytesType, "bytes"),
+  Pair(pyByteArrayType, "bytearray"), Pair(pyIntType, "int")]
+
+// The kind of `obj` by its class's __repr__: the first of the kinds its class's MRO comes to before
+// a class with a __repr__ of its own; null where its __repr__ is another's.
+internal fun __ppKind(obj : any?) : string? {
+  val t = pyTypeOf(obj)
+  val mro = t.mro.isEmpty() ? [t] : t.mro
+  val kinds = __ppKinds()
+  for c in mro {
+    for k in kinds { if (c === k.first) { return k.second } }
+    if ("__repr__" in c.dict.keys) { return null }
+  }
+  return null
+}
+
+// CPython's _builtin_scalars: str, bytes, bytearray, float, complex, bool, NoneType (exactly).
+internal fun __ppScalar(obj : any?) : bool {
+  val t = pyTypeOf(obj)
+  return t === pyStrType or t === pyBytesType or t === pyByteArrayType or t === pyFloatType or t === pyComplexType or
+         t === pyBoolType or obj == null
+}
+
+// The objects being laid out, the outermost first (CPython's context, a dict of their ids): found by
+// identity, as Snippy's lists have no id of their own (o-snippy-55).
+internal fun __ppIn(context : List<any?>, obj : any?) : bool {
+  for c in context { if (c === obj) { return true } }
+  return false
+}
+// A context given to format() from outside: ours as it is, anything else (a dict, as CPython's
+// callers give) an empty one.
+internal fun __ppContextOf(c : any?) : open List<any?> => c is open List<any?> ? c as open List<any?> : []
+
+internal fun __ppRecursion(obj : any?) : string {
+  var id = "0"
+  try { id = pyStr(pyId(obj)) } catch (e : Throwable) { }
+  return "<Recursion on ${pyTypeOf(obj).name} with id=$id>"
+}
+
+// _safe_key's <: the items' own, else their types' names then their ids.
+internal fun __ppSafeLess(a : any?, b : any?) : bool {
+  try {
+    return pyLtB(a, b)
+  } catch (e : PyError) {
+    if (!e.exc.cls.isSubtype(pyTypeErrorType)) { throw e }
+    val ta = pyStr(pyTypeOf(a))
+    val tb = pyStr(pyTypeOf(b))
+    if (ta != tb) { return pyLtB(ta, tb) }
+    return pyLtB(pyId(a), pyId(b))
+  }
+}
+// sorted(items, key=_safe_key), or of (key, value) pairs by their keys (_safe_tuple).
+internal fun __ppSorted(items : List<any?>, byFirst : bool) : List<any?> {
+  val keys = byFirst ? items.map { pyIterable(it)[0] } : items.toList()
+  val order : open List<int> = items.indices.toOpenList()
+  order.sort { i, j -> __ppSafeLess(keys[i], keys[j]) ? -1 : 0 }
+  return order.map { items[it] }
+}
+
+internal fun __ppItems(obj : any?) : List<any?> => pyIterable(pyCallM0(obj, "items"))
+
+// self.format(...): the printer's own _safe_repr, or the subclass's format.
+internal fun __ppFormatThrough(p : PyPPrinter, obj : any?, context : open List<any?>, maxlevels : any?, level : int) : Triple<string, bool, bool> {
+  if (!p.ownFormat) { return __ppSafeRepr(p, obj, context, maxlevels, level) }
+  val r = pyIterable(pyCallV(pyGetAttr(p.self, "format"), [obj, context, maxlevels, level], null))
+  return Triple(r[0] as string, pyTruth(r[1]), pyTruth(r[2]))
+}
+
+internal fun __ppRepr(p : PyPPrinter, obj : any?, context : open List<any?>, level : int) : string {
+  val r = __ppFormatThrough(p, obj, context.toOpenList(), p.depth, level)
+  if (!r.second) { p.readable = false }
+  if (r.third) { p.recursive = true }
+  return r.first
+}
+
+internal fun __ppSafeRepr(p : PyPPrinter, obj : any?, context : open List<any?>, maxlevels : any?, levelIn : int) : Triple<string, bool, bool> {
+  if (__ppScalar(obj)) { return Triple(pyRepr(obj), true, false) }
+  val kind = __ppKind(obj)
+  if (kind == "int") {
+    return Triple(pyTruth(p.underscore) ? pyCall2(pyBuiltin("format"), obj, "_d") as string : pyRepr(obj), true, false)
+  }
+  val deep = pyTruth(maxlevels) and pyGeB(levelIn, maxlevels)
+  if (kind == "dict") {
+    if (!pyTruth(obj)) { return Triple("{}", true, false) }
+    if (deep) { return Triple("{...}", false, __ppIn(context, obj)) }
+    if (__ppIn(context, obj)) { return Triple(__ppRecursion(obj), false, true) }
+    context.add(obj)
+    var readable = true
+    var recursive = false
+    val parts : open List<string> = []
+    val level = levelIn + 1
+    val items = pyTruth(p.sortDicts) ? __ppSorted(__ppItems(obj), true) : __ppItems(obj)
+    for kv in items {
+      val pair = pyIterable(kv)
+      val k = __ppFormatThrough(p, pair[0], context, maxlevels, level)
+      val v = __ppFormatThrough(p, pair[1], context, maxlevels, level)
+      parts.add("${k.first}: ${v.first}")
+      readable = readable and k.second and v.second
+      if (k.third or v.third) { recursive = true }
+    }
+    context.removeLast()
+    return Triple("{" + parts.join(", ") + "}", readable, recursive)
+  }
+  if (kind == "list" or kind == "tuple") {
+    val size = pyLength(obj)
+    var open = "["
+    var close = "]"
+    if (kind == "list") {
+      if (size == 0) { return Triple("[]", true, false) }
+    } else if (size == 1) {
+      open = "("
+      close = ",)"
+    } else {
+      if (size == 0) { return Triple("()", true, false) }
+      open = "("
+      close = ")"
+    }
+    if (deep) { return Triple(open + "..." + close, false, __ppIn(context, obj)) }
+    if (__ppIn(context, obj)) { return Triple(__ppRecursion(obj), false, true) }
+    context.add(obj)
+    var readable = true
+    var recursive = false
+    val parts : open List<string> = []
+    for o in pyIterable(obj) {
+      val r = __ppFormatThrough(p, o, context, maxlevels, levelIn + 1)
+      parts.add(r.first)
+      if (!r.second) { readable = false }
+      if (r.third) { recursive = true }
+    }
+    context.removeLast()
+    return Triple(open + parts.join(", ") + close, readable, recursive)
+  }
+  val rep = pyRepr(obj)
+  return Triple(rep, rep.isNotEmpty() and !rep.startsWith("<"), false)
+}
+
+// A dataclass whose __repr__ is the one dataclass() made, and which keeps it (repr=True).
+internal fun __ppIsDataclassShown(obj : any?) : bool {
+  if (obj is PyType) { return false }
+  val t = pyTypeOf(obj)
+  val params = pyGetAttrOr(t, "__dataclass_params__", null)
+  if (params == null or !pyTruth(pyGetAttr(params, "repr"))) { return false }
+  val r = t.lookup("__repr__")
+  return pyDataclassMadeReprs.any { it === r }
+}
+
+internal fun __ppFormat(p : PyPPrinter, obj : any?, sb : StringBuilder, indent : int, allowance : int, context : open List<any?>, level : int) {
+  if (__ppIn(context, obj)) {
+    sb.append(__ppRecursion(obj))
+    p.recursive = true
+    p.readable = false
+    return
+  }
+  val rep = __ppRepr(p, obj, context, level)
+  val maxWidth = p.width - indent - allowance
+  if (rep.size > maxWidth) {
+    val kind = __ppKind(obj)
+    if (kind != null and kind != "int") {
+      context.add(obj)
+      __ppDispatch(p, kind!!, obj, sb, indent, allowance, context, level + 1)
+      context.removeLast()
+      return
+    }
+    if (__ppIsDataclassShown(obj)) {
+      context.add(obj)
+      val name = pyTypeOf(obj).name
+      val fields = pyIterable(pyCall1(pyGetAttr(pyImport("dataclasses", 0, pyNoModule), "fields"), obj))
+      val items : open List<any?> = []
+      for f in fields {
+        if (pyTruth(pyGetAttr(f, "repr"))) {
+          val n = pyGetAttr(f, "name") as string
+          items.add(PyTuple([n, pyGetAttr(obj, n)]))
+        }
+      }
+      sb.append(name + "(")
+      __ppNamespaceItems(p, items, sb, indent + name.size + 1, allowance, context, level + 1)
+      sb.append(")")
+      context.removeLast()
+      return
+    }
+  }
+  sb.append(rep)
+}
+
+internal fun __ppDispatch(p : PyPPrinter, kind : string, obj : any?, sb : StringBuilder, indent : int, allowance : int, context : open List<any?>, level : int) {
+  when (kind) {
+    "dict" -> __ppDict(p, obj, sb, indent, allowance, context, level)
+    "ordered" -> {
+      if (pyLength(obj) == 0) {
+        sb.append(pyRepr(obj))
+      } else {
+        val name = pyTypeOf(obj).name
+        sb.append(name + "(")
+        __ppFormat(p, pyNewList(__ppItems(obj).toOpenList()), sb, indent + name.size + 1, allowance + 1, context, level)
+        sb.append(")")
+      }
+    }
+    "list" -> {
+      sb.append("[")
+      __ppItemsOf(p, pyIterable(obj), sb, indent, allowance + 1, context, level)
+      sb.append("]")
+    }
+    "tuple" -> {
+      sb.append("(")
+      val end = pyLength(obj) == 1 ? ",)" : ")"
+      __ppItemsOf(p, pyIterable(obj), sb, indent, allowance + end.size, context, level)
+      sb.append(end)
+    }
+    "set" -> {
+      if (pyLength(obj) == 0) {
+        sb.append(pyRepr(obj))
+      } else {
+        val t = pyTypeOf(obj)
+        var end = "}"
+        var at = indent
+        if (t === pySetType) {
+          sb.append("{")
+        } else {
+          sb.append(t.name + "({")
+          end = "})"
+          at += t.name.size + 1
+        }
+        __ppItemsOf(p, __ppSorted(pyIterable(obj), false), sb, at, allowance + end.size, context, level)
+        sb.append(end)
+      }
+    }
+    "str" -> __ppStr(p, pyStr(obj), sb, indent, allowance, level)
+    "bytes" -> __ppBytes(p, obj, sb, indent, allowance, level)
+    "bytearray" -> {
+      sb.append("bytearray(")
+      __ppBytes(p, pyCall1(pyBytesType, obj), sb, indent + 10, allowance + 1, level + 1)
+      sb.append(")")
+    }
+    "mappingproxy" -> {
+      sb.append("mappingproxy(")
+      __ppFormat(p, pyCallM0(obj, "copy"), sb, indent + 13, allowance + 1, context, level)
+      sb.append(")")
+    }
+    "namespace" -> {
+      val name = pyTypeOf(obj) === __pySimpleNamespaceType ? "namespace" : pyTypeOf(obj).name
+      sb.append(name + "(")
+      __ppNamespaceItems(p, __ppItems(pyGetAttr(obj, "__dict__")), sb, indent + name.size + 1, allowance, context, level)
+      sb.append(")")
+    }
+    "defaultdict" -> {
+      if (pyLength(obj) == 0) {
+        sb.append(pyRepr(obj))
+      } else {
+        val rdf = __ppRepr(p, pyGetAttr(obj, "default_factory"), context, level)
+        val name = pyTypeOf(obj).name
+        val at = indent + name.size + 1
+        sb.append("$name($rdf,\n${" ".repeat(at)}")
+        __ppDict(p, obj, sb, at, allowance + 1, context, level)
+        sb.append(")")
+      }
+    }
+    "counter" -> {
+      if (pyLength(obj) == 0) {
+        sb.append(pyRepr(obj))
+      } else {
+        val name = pyTypeOf(obj).name
+        sb.append(name + "({")
+        if (p.indentPer > 1) { sb.append(" ".repeat(p.indentPer - 1)) }
+        __ppDictItems(p, pyIterable(pyCallM0(obj, "most_common")), sb, indent + name.size + 1, allowance + 2, context, level)
+        sb.append("})")
+      }
+    }
+    "chainmap" -> {
+      val maps = pyIterable(pyGetAttr(obj, "maps"))
+      if (maps.isEmpty()) {
+        sb.append(pyRepr(obj))
+      } else {
+        val name = pyTypeOf(obj).name
+        sb.append(name + "(")
+        val at = indent + name.size + 1
+        for (i, m) in maps.withIndex() {
+          if (i == maps.size - 1) {
+            __ppFormat(p, m, sb, at, allowance + 1, context, level)
+            sb.append(")")
+          } else {
+            __ppFormat(p, m, sb, at, 1, context, level)
+            sb.append(",\n" + " ".repeat(at))
+          }
+        }
+      }
+    }
+    "deque" -> {
+      if (pyLength(obj) == 0) {
+        sb.append(pyRepr(obj))
+      } else {
+        val name = pyTypeOf(obj).name
+        sb.append(name + "(")
+        val at = indent + name.size + 1
+        sb.append("[")
+        val maxlen = pyGetAttr(obj, "maxlen")
+        if (maxlen == null) {
+          __ppItemsOf(p, pyIterable(obj), sb, at, allowance + 2, context, level)
+          sb.append("])")
+        } else {
+          __ppItemsOf(p, pyIterable(obj), sb, at, 2, context, level)
+          val rml = __ppRepr(p, maxlen, context, level)
+          sb.append("],\n${" ".repeat(at)}maxlen=$rml)")
+        }
+      }
+    }
+    "userdict", "userlist", "userstring" -> __ppFormat(p, pyGetAttr(obj, "data"), sb, indent, allowance, context, level - 1)
+  }
+}
+
+internal fun __ppDict(p : PyPPrinter, obj : any?, sb : StringBuilder, indent : int, allowance : int, context : open List<any?>, level : int) {
+  sb.append("{")
+  if (p.indentPer > 1) { sb.append(" ".repeat(p.indentPer - 1)) }
+  if (pyLength(obj) > 0) {
+    val items = pyTruth(p.sortDicts) ? __ppSorted(__ppItems(obj), true) : __ppItems(obj)
+    __ppDictItems(p, items, sb, indent, allowance + 1, context, level)
+  }
+  sb.append("}")
+}
+
+internal fun __ppDictItems(p : PyPPrinter, items : List<any?>, sb : StringBuilder, indentIn : int, allowance : int, context : open List<any?>, level : int) {
+  val indent = indentIn + p.indentPer
+  val delimnl = ",\n" + " ".repeat(indent)
+  for (i, kv) in items.withIndex() {
+    val last = i == items.size - 1
+    val pair = pyIterable(kv)
+    val rep = __ppRepr(p, pair[0], context, level)
+    sb.append(rep)
+    sb.append(": ")
+    __ppFormat(p, pair[1], sb, indent + rep.size + 2, last ? allowance : 1, context, level)
+    if (!last) { sb.append(delimnl) }
+  }
+}
+
+internal fun __ppNamespaceItems(p : PyPPrinter, items : List<any?>, sb : StringBuilder, indent : int, allowance : int, context : open List<any?>, level : int) {
+  val delimnl = ",\n" + " ".repeat(indent)
+  for (i, kv) in items.withIndex() {
+    val last = i == items.size - 1
+    val pair = pyIterable(kv)
+    val key = pyStr(pair[0])
+    sb.append(key)
+    sb.append("=")
+    if (__ppIn(context, pair[1])) {
+      sb.append("...")
+    } else {
+      __ppFormat(p, pair[1], sb, indent + key.size + 1, last ? allowance : 1, context, level)
+    }
+    if (!last) { sb.append(delimnl) }
+  }
+}
+
+internal fun __ppItemsOf(p : PyPPrinter, items : List<any?>, sb : StringBuilder, indentIn : int, allowance : int, context : open List<any?>, level : int) {
+  val indent = indentIn + p.indentPer
+  if (p.indentPer > 1) { sb.append(" ".repeat(p.indentPer - 1)) }
+  val delimnl = ",\n" + " ".repeat(indent)
+  var delim = ""
+  var width = p.width - indent + 1
+  var maxWidth = width
+  if (items.isEmpty()) { return }
+  for (i, ent) in items.withIndex() {
+    val last = i == items.size - 1
+    if (last) {
+      maxWidth -= allowance
+      width -= allowance
+    }
+    if (p.compact) {
+      val rep = __ppRepr(p, ent, context, level)
+      val w = rep.size + 2
+      if (width < w) {
+        width = maxWidth
+        if (delim.isNotEmpty()) { delim = delimnl }
+      }
+      if (width >= w) {
+        width -= w
+        sb.append(delim)
+        delim = ", "
+        sb.append(rep)
+        continue
+      }
+    }
+    sb.append(delim)
+    delim = delimnl
+    __ppFormat(p, ent, sb, indent, last ? allowance : 1, context, level)
+  }
+}
+
+// A str too long for its place: its lines, each split at its words where it is too long, each piece
+// its own repr, in brackets at the top level.
+internal fun __ppStr(p : PyPPrinter, text : string, sb : StringBuilder, indentIn : int, allowanceIn : int, level : int) {
+  if (text.isEmpty()) {
+    sb.append(pyRepr(text))
+    return
+  }
+  var indent = indentIn
+  var allowance = allowanceIn
+  val chunks : open List<string> = []
+  val lines = pyIterable(pyCallM1(text, "splitlines", true))
+  if (level == 1) {
+    indent += 1
+    allowance += 1
+  }
+  val maxWidth = p.width - indent
+  var maxWidth1 = maxWidth
+  var rep = ""
+  val re = pyImport("re", 0, pyNoModule)
+  for (i, lineAny) in lines.withIndex() {
+    val line = lineAny as string
+    rep = pyRepr(line)
+    if (i == lines.size - 1) { maxWidth1 -= allowance }
+    if (rep.size <= maxWidth1) {
+      chunks.add(rep)
+    } else {
+      val parts = pyIterable(pyCall2(pyGetAttr(re, "findall"), "\\S*\\s*", line)).toOpenList()
+      parts.removeLast()
+      var maxWidth2 = maxWidth
+      var current = ""
+      for (j, partAny) in parts.withIndex() {
+        val part = partAny as string
+        val candidate = current + part
+        if (j == parts.size - 1 and i == lines.size - 1) { maxWidth2 -= allowance }
+        if (pyRepr(candidate).size > maxWidth2) {
+          if (current.isNotEmpty()) { chunks.add(pyRepr(current)) }
+          current = part
+        } else {
+          current = candidate
+        }
+      }
+      if (current.isNotEmpty()) { chunks.add(pyRepr(current)) }
+    }
+  }
+  if (chunks.size == 1) {
+    sb.append(rep)
+    return
+  }
+  if (level == 1) { sb.append("(") }
+  for (i, c) in chunks.withIndex() {
+    if (i > 0) { sb.append("\n" + " ".repeat(indent)) }
+    sb.append(c)
+  }
+  if (level == 1) { sb.append(")") }
+}
+
+// bytes too long for their place: pieces of 4 bytes joined while they fit, each its own repr.
+internal fun __ppBytes(p : PyPPrinter, obj : any?, sb : StringBuilder, indentIn : int, allowanceIn : int, level : int) {
+  if (pyLength(obj) <= 4) {
+    sb.append(pyRepr(obj))
+    return
+  }
+  var indent = indentIn
+  var allowance = allowanceIn
+  val parens = level == 1
+  if (parens) {
+    indent += 1
+    allowance += 1
+    sb.append("(")
+  }
+  var delim = ""
+  val b = obj as Bytes
+  var width = p.width - indent
+  var current = Bytes(0)
+  val last = b.size / 4 * 4
+  val pieces : open List<string> = []
+  var i = 0
+  while (i < b.size) {
+    val part = b[i..<Math.min(i + 4, b.size)]
+    val candidate = current + part
+    if (i == last) { width -= allowance }
+    if (pyRepr(candidate).size > width) {
+      if (current.size > 0) { pieces.add(pyRepr(current)) }
+      current = part
+    } else {
+      current = candidate
+    }
+    i += 4
+  }
+  if (current.size > 0) { pieces.add(pyRepr(current)) }
+  for piece in pieces {
+    sb.append(delim)
+    sb.append(piece)
+    if (delim.isEmpty()) { delim = "\n" + " ".repeat(indent) }
+  }
+  if (parens) { sb.append(")") }
+}
+
+internal fun __ppPformat(self : any?, obj : any?) : string {
+  val p = __ppOf(self)
+  val sb = StringBuilder()
+  __ppFormat(p, obj, sb, 0, 0, [], 0)
+  __ppDone(p)
+  return sb.toString()
+}
+
+internal lazy val __ppFormatMethod : PyBuiltin = pyLibMethod("PrettyPrinter", "format") { self, a ->
+  val r = __ppSafeRepr(__ppOf(self), a.pos[0], __ppContextOf(a.pos[1]), a.pos[2], pyIndex(a.pos[3]))
+  PyTuple([r.first, r.second, r.third])
+}
+
+internal lazy val __ppPrinterType : PyType = pyLibClass("PrettyPrinter", "pprint", [pyObjectType], {
+  // PrettyPrinter(indent=1, width=80, depth=None, stream=None, *, compact=False, sort_dicts=True, underscore_numbers=False)
+  "__init__": pyLibMethod("PrettyPrinter", "__init__") { self, a ->
+    val names = ["indent", "width", "depth", "stream"]
+    a.only(names + ["compact", "sort_dicts", "underscore_numbers"])
+    if (a.pos.size > 4) { throw pyTypeError("PrettyPrinter.__init__() takes from 1 to 5 positional arguments but ${a.pos.size + 1} were given") }
+    fun arg(i : int, otherwise : any?) : any? => i < a.pos.size ? a.pos[i] : a.get(names[i], otherwise)
+    val indent = pyCall1(pyIntType, arg(0, 1))
+    val width = pyCall1(pyIntType, arg(1, 80))
+    val depth = arg(2, null)
+    if (pyLtB(indent, 0)) { throw pyValueError("indent must be >= 0") }
+    if (depth != null and pyLeB(depth, 0)) { throw pyValueError("depth must be > 0") }
+    if (!pyTruth(width)) { throw pyValueError("width must be != 0") }
+    pySetAttr(self, "_depth", depth)
+    pySetAttr(self, "_indent_per_level", indent)
+    pySetAttr(self, "_width", width)
+    val stream = arg(3, null)
+    pySetAttr(self, "_stream", stream != null ? stream : pyGetAttr(pyImport("sys", 0, pyNoModule), "stdout"))
+    pySetAttr(self, "_compact", pyTruth(a.get("compact", false)))
+    pySetAttr(self, "_sort_dicts", a.get("sort_dicts", true))
+    pySetAttr(self, "_underscore_numbers", a.get("underscore_numbers", false))
+    null
+  },
+  "pprint": pyLibMethod("PrettyPrinter", "pprint") { self, a ->
+    val stream = pyGetAttr(self, "_stream")
+    if (stream != null) {
+      pyCallM1(stream, "write", __ppPformat(self, a.pos[0]))
+      pyCallM1(stream, "write", "\n")
+    }
+    null
+  },
+  "pformat": pyLibMethod("PrettyPrinter", "pformat") { self, a -> __ppPformat(self, a.pos[0]) },
+  "isrecursive": pyLibMethod("PrettyPrinter", "isrecursive") { self, a ->
+    __ppFormatThrough(__ppOf(self), a.pos[0], [], 0, 0).third
+  },
+  "isreadable": pyLibMethod("PrettyPrinter", "isreadable") { self, a ->
+    val r = __ppFormatThrough(__ppOf(self), a.pos[0], [], 0, 0)
+    r.second and !r.third
+  },
+  "format": __ppFormatMethod,
+  "_safe_repr": pyLibMethod("PrettyPrinter", "_safe_repr") { self, a ->
+    val r = __ppSafeRepr(__ppOf(self), a.pos[0], __ppContextOf(a.pos[1]), a.pos[2], pyIndex(a.pos[3]))
+    PyTuple([r.first, r.second, r.third])
+  },
+})
+
+// The module's functions' settings: by position after the object (pprint's stream first), or by name.
+internal fun __ppMake(a : PyArgs, names : List<string>, extra : Map<string, any?>) : any? {
+  val kw : open List<string> = []
+  val values : open List<any?> = []
+  for (i, name) in names.withIndex() {
+    if (i + 1 < a.pos.size) {
+      values.add(a.pos[i + 1])
+      kw.add(name)
+    }
+  }
+  for (k, v) in a.kw {
+    if (k != "object") {
+      values.add(v)
+      kw.add(k)
+    }
+  }
+  for (k, v) in extra {
+    if (!(k in kw)) {
+      values.add(v)
+      kw.add(k)
+    }
+  }
+  return pyCallV(__ppPrinterType, values, kw)
+}
+
+internal fun __ppObject(a : PyArgs, fn : string) : any? {
+  if (a.pos.isNotEmpty()) { return a.pos[0] }
+  if (a.has("object")) { return a.get("object", null) }
+  throw pyTypeError("$fn() missing 1 required positional argument: 'object'")
+}
+
+fun pyPprintModule() : PyModule {
+  val m : open Map<string, any?> = {:}
+  m["PrettyPrinter"] = __ppPrinterType
+  m["pprint"] = __pyB("pprint") { a ->
+    a.only(["object", "stream", "indent", "width", "depth", "compact", "sort_dicts", "underscore_numbers"])
+    val obj = __ppObject(a, "pprint")
+    pyCallM1(__ppMake(a, ["stream", "indent", "width", "depth"], {:}), "pprint", obj)
+    null
+  }
+  m["pformat"] = __pyB("pformat") { a ->
+    a.only(["object", "indent", "width", "depth", "compact", "sort_dicts", "underscore_numbers"])
+    val obj = __ppObject(a, "pformat")
+    pyCallM1(__ppMake(a, ["indent", "width", "depth"], {:}), "pformat", obj)
+  }
+  m["pp"] = __pyB("pp") { a ->
+    val obj = __ppObject(a, "pp")
+    pyCallM1(__ppMake(a, ["stream", "indent", "width", "depth"], {"sort_dicts": false}), "pprint", obj)
+    null
+  }
+  m["saferepr"] = __pyB("saferepr") { a -> __ppSafeRepr(__ppOf(pyCall0(__ppPrinterType)), __ppObject(a, "saferepr"), [], null, 0).first }
+  m["isreadable"] = __pyB("isreadable") { a -> __ppSafeRepr(__ppOf(pyCall0(__ppPrinterType)), __ppObject(a, "isreadable"), [], null, 0).second }
+  m["isrecursive"] = __pyB("isrecursive") { a -> __ppSafeRepr(__ppOf(pyCall0(__ppPrinterType)), __ppObject(a, "isrecursive"), [], null, 0).third }
+  m["__all__"] = pyNewList(["pprint", "pformat", "isreadable", "isrecursive", "saferepr", "PrettyPrinter", "pp"])
+  return pyNativeModule("pprint", m)
+}
