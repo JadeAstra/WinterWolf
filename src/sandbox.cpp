@@ -1240,6 +1240,15 @@ void registerSandbox(VM& vm) {
     // The number of the sandbox the code running now is in; null on the real system.
     // Its computer's name on its network (sandbox plan, part 1).
     def("hostName", 1, 1, [](VM& vm, int, Value* args) -> Value { return vm.str(sandboxOf(vm, args[0])->hostName); });
+    // Whether anything but its handle holds the sandbox: a task or timer of its own waiting, a task
+    // set aside, a thread or code running in it. Once its Sandbox.run has returned and nothing
+    // does, Sandbox.current need no longer find it.
+    def("busy", 1, 1, [](VM& vm, int, Value* args) -> Value {
+        if (!args[0].isObjType(ObjType::Resource)) throw vm.runtimeError(Thrown::IllegalArgumentException, "not a sandbox");
+        std::lock_guard<std::mutex> hold(registryMutex);
+        auto found = registry.find(static_cast<ObjResource*>(args[0].as.obj)->id);
+        return Value::boolean(found != registry.end() && found->second.use_count() > 1);
+    });
     def("currentId", 0, 0, [](VM& vm, int, Value*) -> Value {
         Host& here = vm.currentHost();
         return here.isSandbox() ? Value::integer(static_cast<SandboxHost&>(here).id) : Value::null();

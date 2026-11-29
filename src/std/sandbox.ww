@@ -101,10 +101,14 @@ class Sandbox {
   fun <T> inside(block : () -> T) : T {
     if (Sandbox.current === this) { return block() }
     val key = __sandbox.enter(handle)
+    // Found by Sandbox.current in it, its Sandbox.run returned or not; let go of again once
+    // nothing holds it.
+    val held = __Sandboxes.hold(this)
     try {
       return block()
     } finally {
       __sandbox.leave(key)
+      if (held) { __Sandboxes.release(this) }
     }
   }
 
@@ -148,7 +152,7 @@ class Sandbox {
         return box.block()
       } finally {
         __sandbox.leave(key)
-        __Sandboxes.remove(box)
+        __Sandboxes.release(box)
         __Sandboxes.ended(box)
       }
     }
@@ -631,12 +635,51 @@ fun __changeKind(name : string) : ChangeKind => name == "made" ? ChangeKind.made
 object __Sandboxes {
   private val lock = Lock()
   private val held : open Map<int, Sandbox> = {:}
+  // Those whose Sandbox.run has returned, found by Sandbox.current while their code still runs
+  // (a timer, a task, a window's event), let go of once nothing holds them.
+  private val done : open Set<int> = setOf()
 
   fun add(box : Sandbox) {
-    lock.useKey { held[__sandbox.id(box.handle)] = box }
+    lock.useKey {
+      letGo()
+      held[__sandbox.id(box.handle)] = box
+    }
   }
   fun remove(box : Sandbox) {
-    lock.useKey { held.remove(__sandbox.id(box.handle)) }
+    lock.useKey {
+      val id = __sandbox.id(box.handle)
+      held.remove(id)
+      done.remove(id)
+    }
+  }
+  // Its Sandbox.run has returned: found while anything still holds it.
+  fun release(box : Sandbox) {
+    lock.useKey {
+      done.add(__sandbox.id(box.handle))
+      letGo()
+    }
+  }
+  // Found again, where it had been let go of (Sandbox.inside): whether it had been.
+  fun hold(box : Sandbox) : bool {
+    return lock.useKey {
+      val id = __sandbox.id(box.handle)
+      if (held[id] != null) {
+        false
+      } else {
+        held[id] = box
+        done.add(id)
+        true
+      }
+    }
+  }
+  private fun letGo() {
+    for (id in done.toList()) {
+      val box = held[id]
+      if (box == null or !__sandbox.busy(box!!.handle)) {
+        held.remove(id)
+        done.remove(id)
+      }
+    }
   }
   fun current() : Sandbox? {
     val id = __sandbox.currentId()
@@ -674,6 +717,7 @@ external object __sandbox {
   fun leave(key : int)
   fun id(sandbox : any) : int
   fun fault(sandbox : any, operation : string, path : string) : string?
+  fun busy(sandbox : any) : bool
   fun currentId() : int?
   fun addFault(sandbox : any, operation : string, path : string, after : int, error : string)
   fun changes(sandbox : any) : List<List<string>>

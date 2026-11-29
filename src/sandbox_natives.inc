@@ -144,6 +144,7 @@
 {"Regex.split", SandboxClass::Harmless, ""},
 {"Sandbox.addFault", SandboxClass::Harmless, ""},
 {"Sandbox.advance", SandboxClass::Harmless, ""},
+{"Sandbox.busy", SandboxClass::Harmless, ""},
 {"Sandbox.changes", SandboxClass::Harmless, ""},
 {"Sandbox.currentId", SandboxClass::Harmless, ""},
 {"Sandbox.enter", SandboxClass::Inside, "only a sandbox made inside the one it is called in"},

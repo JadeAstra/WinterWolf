@@ -272,6 +272,8 @@ class WindowHost : WindowHandle {
   private var lastX = 0
   private var lastY = 0
   private val clicks : ClickCounter
+  // What Jade keeps where the window was made: the program's, or its sandbox's.
+  private val home : JadeHere
   private var currentCursor : CursorKind = CursorKind.default
 
   private val repaintHook : () -> unit
@@ -284,6 +286,7 @@ class WindowHost : WindowHandle {
     this.hidden = hidden
     this.tree = wrapped(window.root)
     this.clicks = hidden ? ClickCounter() : ClickCounter(Native.doubleClickTime * 1000000)
+    this.home = Jade.here()
 
     var width = window.initialWidth
     var height = window.initialHeight
@@ -332,8 +335,18 @@ class WindowHost : WindowHandle {
   }
 
   // Connects the window to the toolkit and the system, draws its first frame and shows it.
+  // Runs `block` where the window was made: in its sandbox, for a sandbox's window, wherever it
+  // is called from (a test's hands, the sandboxes' desktop).
+  private fun atHome(block : () -> unit) {
+    val sw = native.sandboxWindow
+    if (sw == null) { block() } else { sw!!.display.sandbox.inside(block) }
+  }
+
   fun start() {
-    openHosts.add(this)
+    atHome { startHere() }
+  }
+  private fun startHere() {
+    home.openHosts.add(this)
     Jade.onRepaintNeeded(repaintHook)
     Jade.onLayoutNeeded(layoutHook)
     Jade.onFrameNeeded(frameHook)
@@ -372,8 +385,11 @@ class WindowHost : WindowHandle {
 
   // What the window in front owns of the toolkit's shared things.
   private fun takeGlobals() {
+    atHome { takeGlobalsHere() }
+  }
+  private fun takeGlobalsHere() {
     Jade.scheduler = { delay, task -> EventLoop.after(delay, task) }
-    frontWindowHost = this
+    home.frontWindowHost = this
     Jade.frontWindow = window
     if (!hidden and !(Jade.clipboard is SystemClipboard)) { Jade.clipboard = SystemClipboard() }
     // The system's file dialogs, unless the program has given its own.
@@ -419,7 +435,7 @@ class WindowHost : WindowHandle {
   }
   override fun rootChanged(root : Component) {
     tree = wrapped(root)
-    if (frontWindowHost === this) { screen.serveOverlays() }
+    if (home.frontWindowHost === this) { screen.serveOverlays() }
     captured = null
     rightCaptured = null
     lastHovered = null
@@ -430,14 +446,17 @@ class WindowHost : WindowHandle {
     requestRepaint()
   }
   override fun close() {
+    atHome { closeHere() }
+  }
+  private fun closeHere() {
     if (disposed) { return }
     disposed = true
-    openHosts.remove(this)
+    home.openHosts.remove(this)
     // The windows this one owns pass to its owner, or to none, before the system would destroy
     // them with it.
     val up = window.owner
     val upHost = up?.handle
-    for (h in openHosts.toList()) {
+    for (h in home.openHosts.toList()) {
       if (h.window.owner === window) {
         h.window.owner = up
         h.native.setOwner(upHost is WindowHost ? upHost.native : null)
@@ -453,14 +472,14 @@ class WindowHost : WindowHandle {
     native.close()
     window.closed()
     // The window in front was this one: its owner is again, or none.
-    if (frontWindowHost === this) {
+    if (home.frontWindowHost === this) {
       val back = window.owner?.handle
       if (back is WindowHost and !back.disposed) {
         back.takeGlobals()
         // The keyboard goes back to the owner, as it came from there.
         if (!back.hidden) { back.native.toFront() }
       } else {
-        frontWindowHost = null
+        home.frontWindowHost = null
         Jade.frontWindow = null
       }
     }
@@ -489,6 +508,9 @@ class WindowHost : WindowHandle {
   // Draws what needs drawing, if anything does, and shows it. A test calls this to have
   // the window's picture up to date before it looks at it.
   fun frame() {
+    atHome { frameHere() }
+  }
+  private fun frameHere() {
     if (disposed or !native.isOpen) { return }
     val now = Native.nanoTime()
     if (advance(now)) { loop.markDirty() }
@@ -525,6 +547,9 @@ class WindowHost : WindowHandle {
   // caret blinks (or shows, solid, if it has moved), a tip whose time has come shows. A test of a
   // hidden window calls it with times of its own; on the screen the window's timer does.
   fun tick(now : int) {
+    atHome { tickHere(now) }
+  }
+  private fun tickHere(now : int) {
     if (disposed) { return }
     if (advance(now)) {
       loop.markDirty()
@@ -657,6 +682,9 @@ class WindowHost : WindowHandle {
   // ---- Raw input, turned into what widgets are told ----
 
   private fun onInput(event : RawInput) {
+    atHome { inputHere(event) }
+  }
+  private fun inputHere(event : RawInput) {
     if (disposed) { return }
     useScale(native.scale)
     when (event) {
@@ -1090,10 +1118,6 @@ class WindowHost : WindowHandle {
   }
 }
 
-// The window that last came to the front: the one that takes the program's popups and tips.
-private var frontWindowHost : WindowHost? = null
-// The windows open, in the order they opened.
-private val openHosts : open List<WindowHost> = []
 
 private const caretBlinkNs = 500000000      // the caret shows and hides each half second
 private const tooltipDelayNs = 600000000    // a tip shows once the pointer has rested this long
@@ -1148,7 +1172,7 @@ class SystemFileDialog : FileDialog {
   private fun ask(kind : int, title : string, filters : List<FileFilter>, name : string?, onResult : (string?) -> unit) {
     val dir = startDir
     val start : string? = dir != null and FilePath(dir).isDirectory() ? dir : null
-    val window : int? = frontWindowHost?.native?.id
+    val window : int? = Jade.here().frontWindowHost?.native?.id
     val specs = filters.map { [it.description, it.extensions.join(";")] }
     thread {
       var chosen : string? = null

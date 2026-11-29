@@ -26,6 +26,11 @@ object SandboxDesktop {
   private var screenX = 0.0
   private var screenY = 0.0
   private var fit = 1.0
+  // A window's title bar being dragged: the window, where the press was and where the window was,
+  // in the screen's pixels.
+  private var dragging : SandboxWindow? = null
+  private var dragAt = Point(0, 0)
+  private var dragFrom = Point(0, 0)
 
   // Whether sandboxes' screens are shown here: unless WW_SANDBOX_DESKTOP=0 or there is no display.
   // Set it outside the sandboxes before the first is made (a test sets it to have one); code in a
@@ -168,10 +173,25 @@ object SandboxDesktop {
       screenY = barHeight + Math.floor(Math.max(0.0, (roomH - s.height * fit) / 2) * scale) / scale
       canvas.color = s.background
       canvas.fillRect(screenX, screenY, s.width * fit, s.height * fit)
+      val bar = titleHeight(s)
       for (window in s.stack) {
         if (!window.visible) { continue }
         window.drawPending()
-        canvas.draw(window.surface, screenX + window.x * fit, screenY + window.y * fit, window.deviceWidth * fit, window.deviceHeight * fit)
+        // Its title bar, which the desktop draws: its title, and a box that asks it to close.
+        val bx = screenX + window.x * fit
+        val by = screenY + (window.y - bar) * fit
+        val bw = window.deviceWidth * fit
+        val bh = bar * fit
+        canvas.color = window.focused ? Color(0xDEDDDA) : Color(0xF6F5F4)
+        canvas.fillRect(bx, by, bw, bh)
+        canvas.color = Color(0xC0BFBC)
+        canvas.fillRect(bx, by + bh - 1, bw, 1)
+        canvas.color = window.focused ? Color(0x2E3436) : Color(0x77767B)
+        canvas.drawString(window.title, bx + 8, by + bh / 2 + 5)
+        canvas.drawString("×", bx + bw - bh / 2 - 4, by + bh / 2 + 5)
+        canvas.draw(window.surface, bx, screenY + window.y * fit, bw, window.deviceHeight * fit)
+        canvas.color = Color(0x9A9996)
+        canvas.drawRect(bx - 1, by - 1, bw + 1, bh + window.deviceHeight * fit + 1)
       }
     }
     w!!.present()
@@ -195,17 +215,44 @@ object SandboxDesktop {
           return
         }
         if (s != null) {
-          s!!.moveTo(onScreenX(event.x), onScreenY(event.y), event.mods)
+          val sx = onScreenX(event.x)
+          val sy = onScreenY(event.y)
+          val on = barAt(s!!, sx, sy)
+          if (on != null) {
+            val w = on!!
+            if (sx >= w.x + w.deviceWidth - titleHeight(s!!)) {
+              s!!.close(w)                   // the close box: the program decides
+            } else {
+              w.toFront()
+              dragging = w
+              dragAt = Point(sx, sy)
+              dragFrom = Point(w.x, w.y)
+            }
+            paint()
+            return
+          }
+          s!!.moveTo(sx, sy, event.mods)
           s!!.press(event.button, event.mods, event.clicks)
         }
       }
       is RawInput.PointerUp -> {
+        if (dragging != null) {
+          dragging = null
+          return
+        }
         if (s != null) {
           s!!.moveTo(onScreenX(event.x), onScreenY(event.y), event.mods)
           s!!.release(event.button, event.mods)
         }
       }
       is RawInput.PointerMove -> {
+        val w = dragging
+        if (w != null) {
+          w!!.x = dragFrom.x + onScreenX(event.x) - dragAt.x
+          w!!.y = dragFrom.y + onScreenY(event.y) - dragAt.y
+          paint()
+          return
+        }
         if (s != null and event.y >= barHeight) { s!!.moveTo(onScreenX(event.x), onScreenY(event.y), event.mods) }
       }
       is RawInput.Wheel -> {
@@ -219,6 +266,20 @@ object SandboxDesktop {
       is RawInput.Text -> s?.type(event.text)
       else -> {}
     }
+  }
+
+  // How tall the title bars it draws over a screen's windows are, in that screen's pixels.
+  private fun titleHeight(s : SandboxDisplay) : int => Math.round(26 * s.scale).toInt()
+
+  // The window whose title bar is at (x, y) of the screen, where no window in front covers it.
+  private fun barAt(s : SandboxDisplay, x : int, y : int) : SandboxWindow? {
+    val bar = titleHeight(s)
+    for (window in s.stack.reversed()) {
+      if (!window.visible) { continue }
+      if (window.contains(x, y)) { return null }
+      if (x >= window.x and x < window.x + window.deviceWidth and y >= window.y - bar and y < window.y) { return window }
+    }
+    return null
   }
 
   private fun onScreenX(x : int) : int => Math.floor((x - screenX) / fit).toInt()
