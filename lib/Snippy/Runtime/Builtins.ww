@@ -78,19 +78,30 @@ class PyStdStream(val isError : bool) : PyIdentified()
 
 // ---- Arguments of builtins ----
 
-// Positional and keyword arguments taken apart, for a builtin with keywords.
-class PyArgs(val args : List<any?>, kwnames : List<string>?, val fname : string) {
-  var pos : List<any?> = []
-  val kw : open Map<string, any?> = {:}
+// The keywords of a call that gave none: one map for all of them, which nothing changes.
+internal val __pyNoKeywords : open Map<string, any?> = {:}
+
+// Positional and keyword arguments taken apart, for a builtin with keywords. A call with no
+// keywords (most) makes nothing more: its arguments are its positional ones, its keywords none.
+class PyArgs(val args : List<any?>, kwnames : List<string>?, private val called : string, private val method : bool = false) {
+  // The name its messages give: a method's name with "()" made only when a message is.
+  val fname : string get() => method ? called + "()" : called
+  var pos : List<any?> = args
+  var kw : open Map<string, any?> = __pyNoKeywords
   init {
-    val n = kwnames == null ? 0 : kwnames!!.size
-    pos = args[..<(args.size - n)]
-    for i in 0..<n { kw[kwnames!![i]] = args[args.size - n + i] }
+    if (kwnames != null and kwnames!!.size > 0) {
+      val n = kwnames!!.size
+      pos = args[..<(args.size - n)]
+      val named : open Map<string, any?> = {:}
+      for i in 0..<n { named[kwnames!![i]] = args[args.size - n + i] }
+      kw = named
+    }
   }
   fun has(name : string) : bool => name in kw.keys
   fun get(name : string, otherwise : any?) : any? => kw[name, default = otherwise]
   // Only these keywords.
   fun only(names : List<string>) {
+    if (kw.isEmpty()) { return }
     for k in kw.keys {
       if (!(k in names)) { throw pyTypeError("$fname got an unexpected keyword argument '$k'" + pyDidYouMean(names, k)) }
     }
@@ -174,7 +185,8 @@ internal fun __pyLevenshtein(a0 : string, b0 : string, most : int) : int {
 }
 
 internal fun __pyB(name : string, code : (PyArgs) -> any?) : PyBuiltin {
-  return PyBuiltin(name, { args, kw -> code(PyArgs(args, kw, name + "()")) })
+  val called = name + "()"   // its name in errors, made once
+  return PyBuiltin(name, { args, kw -> code(PyArgs(args, kw, called)) })
 }
 
 // ---- Numbers from text ----
@@ -406,6 +418,13 @@ fun pySum2(x : any?, start : any?) : any? {
   if (start is string) { throw pyTypeError("sum() can't sum strings [use ''.join(seq) instead]") }
   if (start is Bytes) { throw pyTypeError("sum() can't sum bytes [use b''.join(seq) instead]") }
   if (start is PyByteArray) { throw pyTypeError("sum() can't sum bytearray [use b''.join(seq) instead]") }
+  // A list or tuple of ints and floats, read in place with no iterator; anything else in it, and
+  // it is summed again the long way below, nothing having been seen to happen (2026-11-29:
+  // sum of three ints 500 ns, 27 in CPython).
+  if ((x is open List<any?> or x is PyTuple) and (start is int or start is bool)) {
+    val plain = __pySumPlain(x is PyTuple ? (x as PyTuple).items : x as List<any?>, start)
+    if (plain !== pyUnbound) { return plain }
+  }
   val it = pyIter(x)
   var result : any? = start
   if (result is int or result is bool) {
@@ -451,6 +470,72 @@ fun pySum2(x : any?, start : any?) : any? {
     result = pyAdd(result, item)
   }
   return result
+}
+
+// sum(items, start) as pySum2 works it out, where each item is an int, a bool or a float; else
+// pyUnbound. Nothing it does can be seen: no program code runs in it.
+internal fun __pySumPlain(items : List<any?>, start : any?) : any? {
+  var i = start is bool ? ((start as bool) ? 1 : 0) : start as int
+  var k = 0
+  val n = items.size
+  while (k < n) {
+    val item = items[k]
+    if (item is int or item is bool) {
+      val b = item is bool ? ((item as bool) ? 1 : 0) : item as int
+      val r = i &+ b
+      if (((i ^ r) & (b ^ r)) >= 0) {
+        i = r
+        k += 1
+        continue
+      }
+      return pyUnbound
+    }
+    if (item is float) { break }
+    return pyUnbound
+  }
+  if (k == n) { return i }
+  // A float met: from here as pySum2's float part, which starts from int + that float.
+  var f = pyToFloat(i) + (items[k] as float)
+  var c = 0.0
+  k += 1
+  while (k < n) {
+    val item = items[k]
+    if (!(item is float or item is int or item is bool)) { return pyUnbound }
+    val v = pyToFloat(item)
+    val t = f + v
+    if (Math.abs(f) >= Math.abs(v)) { c += (f - t) + v } else { c += (v - t) + f }
+    f = t
+    k += 1
+  }
+  if (c != 0.0 and !c.isNaN() and !c.isInfinite()) { f += c }
+  return f
+}
+
+// max(...) and min(...) with positional arguments alone (Translate's direct calls): two, at once;
+// a list or tuple, read in place; else as the builtin works them out.
+fun pyMaxV(args : List<any?>) : any? => __pyMinMaxPos(args, true)
+fun pyMinV(args : List<any?>) : any? => __pyMinMaxPos(args, false)
+internal fun __pyMinMaxPos(args : List<any?>, isMax : bool) : any? {
+  if (args.size == 2) {
+    val x = args[0]
+    val y = args[1]
+    return (isMax ? pyGtB(y, x) : pyLtB(y, x)) ? y : x
+  }
+  if (args.size == 1 and (args[0] is open List<any?> or args[0] is PyTuple)) {
+    val items = args[0] is PyTuple ? (args[0] as PyTuple).items : args[0] as List<any?>
+    if (items.isEmpty()) { throw pyValueError("${isMax ? "max" : "min"}() iterable argument is empty") }
+    // As a list's iterator reads it: its size asked again after each comparison, which may
+    // change it.
+    var best = items[0]
+    var i = 1
+    while (i < items.size) {
+      val v = items[i]
+      if (isMax ? pyGtB(v, best) : pyLtB(v, best)) { best = v }
+      i += 1
+    }
+    return best
+  }
+  return __pyMinMax(PyArgs(args, null, isMax ? "max()" : "min()"), isMax)
 }
 
 fun pyEnumerate1(x : any?) : any? => pyEnumerate2(x, 0)
@@ -629,9 +714,16 @@ fun pySortList(items : open List<any?>, key : any?, reverse : bool) {
 
 // min() and max(): of an iterable or of the arguments, with key and default.
 internal fun __pyMinMax(a : PyArgs, isMax : bool) : any? {
+  // Two given and no keywords (min(a, b), the most common): the later one where it is strictly
+  // greater (or less), as the loop below would find.
+  if (a.pos.size == 2 and a.kw.isEmpty()) {
+    val x = a.pos[0]
+    val y = a.pos[1]
+    return (isMax ? pyGtB(y, x) : pyLtB(y, x)) ? y : x
+  }
   val name = isMax ? "max" : "min"
   a.only(["key", "default"])
-  val key = a.get("key", null)
+  val key = a.kw.isEmpty() ? null : a.get("key", null)
   var items : List<any?> = []
   if (a.pos.size == 1) {
     items = pyIterable(a.pos[0])

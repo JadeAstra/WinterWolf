@@ -530,6 +530,9 @@ class PyGenerator(val spec : PySpec, val kind : int, val body : suspend (PyGener
   var result : any? = null
   // What yield from is going through, for gi_yieldfrom and throw.
   var delegate : any? = null
+  // A generator expression's step (pyGenExpStep): its next item, or pyEnd; run where it is
+  // asked, with no task.
+  var step : (() -> any?)? = null
 
   override fun next() : any? => resume(null)
   override fun pyType() : PyType => kind == 1 ? pyCoroutineType : kind == 2 ? pyAsyncGeneratorType : pyGeneratorType
@@ -544,13 +547,43 @@ class PyGenerator(val spec : PySpec, val kind : int, val body : suspend (PyGener
     transfer = value
     state = 2
     val saved = __pyHandling.size
+    if (step != null) {
+      // throw() and close(): raised where it is set aside, which ends it (it catches nothing).
+      val thrown = throwIn
+      if (thrown != null) {
+        throwIn = null
+        state = 3
+        step = null
+        throw pyThrowable(thrown!!)
+      }
+      var r : any? = null
+      try {
+        r = step!!()
+      } catch (t : Throwable) {
+        state = 3
+        step = null
+        while (__pyHandling.size > saved) { __pyHandling.removeLast() }
+        // Raised on the stack that asked: its traceback has that stack already.
+        __pyGeneratorStopped(t, kind)
+        throw t
+      }
+      if (r === pyEnd) {
+        state = 3
+        step = null
+        return pyEnd
+      }
+      state = 1
+      return r
+    }
+    var ended = false
     try {
       if (fiber == null) {
         val me = this
         val run : suspend () -> unit = { me.result = me.body(me) }
         fiber = __task.generate(run)
+        ended = __task.finished(fiber) as bool
       } else {
-        __task.next(fiber)
+        ended = __task.next(fiber) == true   // whether it ended, said by the one call
       }
     } catch (t : Throwable) {
       state = 3
@@ -561,16 +594,10 @@ class PyGenerator(val spec : PySpec, val kind : int, val body : suspend (PyGener
         if (e.outerFrames == null) { e.outerFrames = [] }
         e.outerFrames!!.addAll(__snippyFrames())
       }
-      if (t is PyError and (t as PyError).exc.cls.isSubtype(pyStopIterationType)) {
-        val err = pyRuntimeError(kind == 1 ? "coroutine raised StopIteration" : "generator raised StopIteration")
-        err.exc.cause = (t as PyError).exc
-        err.exc.context = (t as PyError).exc
-        err.exc.suppressContext = true
-        throw err
-      }
+      __pyGeneratorStopped(t, kind)
       throw t
     }
-    if (__task.finished(fiber) as bool) {
+    if (ended) {
       state = 3
       return pyEnd
     }
@@ -615,6 +642,17 @@ class PyGenerator(val spec : PySpec, val kind : int, val body : suspend (PyGener
   fun kindName() : string => kind == 1 ? "coroutine" : kind == 2 ? "async generator" : "generator"
 }
 
+// A StopIteration out of a generator's body is a RuntimeError where it is resumed (PEP 479).
+internal fun __pyGeneratorStopped(t : Throwable, kind : int) {
+  if (t is PyError and (t as PyError).exc.cls.isSubtype(pyStopIterationType)) {
+    val err = pyRuntimeError(kind == 1 ? "coroutine raised StopIteration" : "generator raised StopIteration")
+    err.exc.cause = (t as PyError).exc
+    err.exc.context = (t as PyError).exc
+    err.exc.suppressContext = true
+    throw err
+  }
+}
+
 fun pyGenerator(spec : PySpec, body : suspend (PyGenerator) -> any?) : any? => PyGenerator(spec, 0, body)
 fun pyCoroutine(spec : PySpec, body : suspend (PyGenerator) -> any?) : any? => PyGenerator(spec, 1, body)
 fun pyAsyncGenerator(spec : PySpec, body : suspend (PyGenerator) -> any?) : any? => PyGenerator(spec, 2, body)
@@ -622,6 +660,15 @@ fun pyAsyncGenerator(spec : PySpec, body : suspend (PyGenerator) -> any?) : any?
 // A generator expression: its body given the iterator of its first for.
 fun pyGenExp(spec : PySpec, first : any?, body : suspend (PyGenerator, any?) -> any?) : any? {
   return PyGenerator(spec, 0, { g -> body(g, first) })
+}
+
+// A generator expression made as a step (Translate's genExpStep): `make` given its first for's
+// iterator gives the step.
+internal val __pyNoGeneratorBody : suspend (PyGenerator) -> any? = { g -> null }
+fun pyGenExpStep(spec : PySpec, first : any?, make : (any?) -> (() -> any?)) : any? {
+  val g = PyGenerator(spec, 0, __pyNoGeneratorBody)
+  g.step = make(first)
+  return g
 }
 
 // yield v: gives v out; what is sent in, or the exception thrown in, when it goes on.

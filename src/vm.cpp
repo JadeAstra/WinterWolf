@@ -8506,9 +8506,11 @@ const uint8_t* VM::typeInstruction(Op op, const uint8_t* ip, CallFrame* frame) {
             const Value* operand = sp_ - count;
             // The same types as the last time here: the same type, with no look-up in the table
             // of types, which a core takes a lock for (G3). Only types are keys: they are never
-            // freed, where a class may be and its address taken again.
+            // freed, where a class may be and its address taken again. A type with nothing taken
+            // from the stack (x is open List<any?>) is kept by its place alone (2026-11-29: each
+            // such `is` made its key and looked it up, 64 ns where `is PyObject` takes 8).
             MadeTypeCache* kept = nullptr;
-            if (count >= 1 && count <= MadeTypeCache::kMost) {
+            if (count >= 0 && count <= MadeTypeCache::kMost) {
                 bool types = true;
                 for (int k = 0; k < count; k++) types = types && operand[k].isObjType(ObjType::TypeInfo);
                 if (types) {

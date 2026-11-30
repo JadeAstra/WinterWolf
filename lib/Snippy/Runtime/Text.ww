@@ -574,7 +574,56 @@ internal fun __pyFormatComplex(c : Complex, spec : string) : string {
 // ---- % formatting ----
 
 // (`forBytes`: bytes % args, part 5.3: %s and %b take bytes-like values, %r is %a, %c a byte.)
+// The common formats at once: %s, %d, %i and %% alone (no key, flags, width or precision), each
+// given a str or an int, the arguments one value or a tuple of as many as asked for; null for any
+// other, which the full way below takes (and whose errors it gives).
+internal fun __pyPercentQuick(fmt : string, args0 : any?) : string? {
+  if (args0 is PyObject or args0 is PyDict) { return null }
+  val items : List<any?>? = args0 is PyTuple ? (args0 as PyTuple).items : null
+  val sb = StringBuilder()
+  val n = fmt.size
+  var ai = 0
+  var i = 0
+  while (i < n) {
+    val next = fmt.indexOf('%', i)
+    if (next < 0) {
+      sb.append(fmt[i..<n])
+      break
+    }
+    if (next > i) { sb.append(fmt[i..<next]) }
+    if (next + 1 >= n) { return null }
+    val type = fmt[next + 1]
+    i = next + 2
+    if (type == '%') {
+      sb.append('%')
+      continue
+    }
+    var arg : any? = null
+    if (items == null) {
+      if (ai > 0) { return null }
+      arg = args0
+    } else {
+      if (ai >= items!!.size) { return null }
+      arg = items!![ai]
+    }
+    ai += 1
+    if (type == 's') {
+      if (arg is string) { sb.append(arg as string) } else if (arg is int) { sb.append((arg as int).toString()) } else { return null }
+    } else if (type == 'd' or type == 'i') {
+      if (arg is int) { sb.append((arg as int).toString()) } else { return null }
+    } else {
+      return null
+    }
+  }
+  if (items == null ? ai != 1 : ai != items!!.size) { return null }
+  return sb.toString()
+}
+
 fun pyPercentFormat(fmt : string, args0 : any?, forBytes : bool = false) : string {
+  if (!forBytes) {
+    val quick = __pyPercentQuick(fmt, args0)
+    if (quick != null) { return quick!! }
+  }
   val sb = StringBuilder()
   val isTuple = args0 is PyTuple
   val args = isTuple ? (args0 as PyTuple).items : [args0]
@@ -590,8 +639,11 @@ fun pyPercentFormat(fmt : string, args0 : any?, forBytes : bool = false) : strin
   while (i < fmt.size) {
     val c = fmt[i]
     if (c != '%') {
-      sb.append(c)
-      i += 1
+      // The text up to the next %, as it is, at once.
+      val next = fmt.indexOf('%', i)
+      val end = next < 0 ? fmt.size : next
+      sb.append(fmt[i..<end])
+      i = end
       continue
     }
     i += 1
@@ -679,12 +731,11 @@ fun pyPercentFormat(fmt : string, args0 : any?, forBytes : bool = false) : strin
       'd', 'i', 'u' -> {
         if (!pyIsNumber(arg) and !(arg is PyObject)) { throw pyTypeError("%$type format: a real number is required, not ${pyTypeName(arg)}") }
         val n = arg is float ? pyIntOf1(arg) : pyIndexOrInt(arg)
-        text = __pyPercentInt(pyBig(n), 10, flags, precision, false)
+        text = __pyPercentAny(n, 10, flags, precision, false)
       }
       'x', 'X', 'o' -> {
         if (!pyIsInt(arg) and !(arg is PyObject)) { throw pyTypeError("%$type format: an integer is required, not ${pyTypeName(arg)}") }
-        val n = pyBig(pyIndexValue(arg))
-        text = __pyPercentInt(n, type == 'o' ? 8 : 16, flags, precision, type == 'X')
+        text = __pyPercentAny(pyIndexValue(arg), type == 'o' ? 8 : 16, flags, precision, type == 'X')
       }
       'e', 'E', 'f', 'F', 'g', 'G' -> {
         if (!pyIsNumber(arg) and !(arg is PyObject)) { throw pyTypeError("must be real number, not ${pyTypeName(arg)}") }
@@ -729,6 +780,25 @@ fun pyPercentFormat(fmt : string, args0 : any?, forBytes : bool = false) : strin
 internal fun pyIndexOrInt(x : any?) : any? {
   if (pyIsInt(x)) { return pyIndexValue(x) }
   return pyIntOf1(x)
+}
+
+// An int's digits for %d, %x or %o: an int that fits written as it is, without a BigInt (which
+// made "k%d" % i take 4 us).
+internal fun __pyPercentAny(n : any?, base : int, flags : string, precision : int, upper : bool) : string {
+  if (n is int and (n as int) != -9223372036854775807 - 1) {
+    val v = n as int
+    var digits = (v < 0 ? -v : v).toString(base)
+    if (upper) { digits = digits.upper() }
+    if (precision > digits.size) { digits = "0".repeat(precision - digits.size) + digits }
+    if (flags.isNotEmpty() and flags.contains("#")) {
+      if (base == 16) { digits = (upper ? "0X" : "0x") + digits }
+      if (base == 8) { digits = "0o" + digits }
+    }
+    if (v < 0) { return "-" + digits }
+    if (flags.isEmpty()) { return digits }
+    return (flags.contains("+") ? "+" : flags.contains(" ") ? " " : "") + digits
+  }
+  return __pyPercentInt(pyBig(n), base, flags, precision, upper)
 }
 
 internal fun __pyPercentInt(n : BigInt, base : int, flags : string, precision : int, upper : bool) : string {

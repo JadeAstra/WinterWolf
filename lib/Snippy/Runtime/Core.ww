@@ -97,6 +97,11 @@ class PyType(var name : string, var qualname : string, var module : string) : Py
   var slots : Set<string>? = null
   // Its own constructor, for a builtin type.
   var construct : ((PyType, List<any?>, List<string>?) -> any?)? = null
+  // For a builtin type whose values cannot be given attributes of their own (str, list, dict...):
+  // by a method's name, how many positional arguments a call of it goes straight to the method
+  // with (__pyQuickMethod); null for another type.
+  var quick : open Map<string, int>? = null
+  var quickKind = 0  // 0 not worked out yet, 1 a type of those, 2 another
   // What a lookup found, kept until a class changes.
   private val found : open Map<string, any?> = {:}
   private var foundEpoch = -1
@@ -314,6 +319,10 @@ fun pyBind(f : PyFunction, args : List<any?>, kwnames : List<string>?) : List<an
   val nkw = kwnames == null ? 0 : kwnames!!.size
   val npos = args.size - nkw
   if (nkw == 0 and sp.simple and f.direct(npos)) { return f.filled(args) }
+  if (sp.simple and nkw > 0) {
+    val quick = __pyBindKeywords(f, args, kwnames!!, npos)
+    if (quick != null) { return quick!! }
+  }
   val total = sp.params.size
   val slots : open List<any?> = []
   for i in 0..<total { slots.add(pyUnbound) }
@@ -402,6 +411,52 @@ fun pyBind(f : PyFunction, args : List<any?>, kwnames : List<string>?) : List<an
     throw pyTypeError("$fname missing ${missing.size} required keyword-only argument${missing.size == 1 ? "" : "s"}: ${pyNameList(missing)}")
   }
   if (sp.hasKwargs) { slots[total - 1] = extra }
+  return slots
+}
+
+// Keyword arguments to a function of positional parameters only, each naming one not yet given
+// and none missing after the defaults: its parameters' values, at once (2026-11-29: 3 us the
+// long way for seven, which makes each message's name and three lists); null for anything else,
+// which pyBind then works through for its message.
+internal fun __pyBindKeywords(f : PyFunction, args : List<any?>, kwnames : List<string>, npos : int) : List<any?>? {
+  val sp = f.spec
+  val total = sp.positional
+  if (npos > total) { return null }
+  val params = sp.params
+  val slots : open List<any?> = []
+  for i in 0..<npos { slots.add(args[i]) }
+  for i in npos..<total { slots.add(pyUnbound) }
+  var j = 0
+  val nkw = kwnames.size
+  while (j < nkw) {
+    val k = kwnames[j]
+    // Most calls name them in order: the place after the last one first.
+    var at = npos + j < total and params[npos + j] == k ? npos + j : -1
+    if (at < 0) {
+      var i = sp.posonly
+      while (i < total) {
+        if (params[i] == k) {
+          at = i
+          break
+        }
+        i += 1
+      }
+    }
+    if (at < sp.posonly or slots[at] !== pyUnbound) { return null }
+    slots[at] = args[npos + j]
+    j += 1
+  }
+  if (npos + nkw < total) {
+    val d = f.defaults
+    val ndef = d == null ? 0 : d!!.size
+    for i in 0..<total {
+      if (slots[i] === pyUnbound) {
+        val di = i - (total - ndef)
+        if (di < 0) { return null }
+        slots[i] = d!![di]
+      }
+    }
+  }
   return slots
 }
 

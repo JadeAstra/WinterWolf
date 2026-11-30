@@ -682,6 +682,9 @@ public:
 
     // Tells the collector about memory owned by an object beyond its own size.
     void account(size_t bytes) { bytesAllocated_ += bytes; }
+    // That memory given back before the object goes (a generator's stack, at its end): never
+    // below nothing, as a collection between the two counts afresh.
+    void unaccount(size_t bytes) { bytesAllocated_ = bytesAllocated_ > bytes ? bytesAllocated_ - bytes : 0; }
     // A collection now, asked for by the program (Program.collectGarbage): none inside a key's
     // == or hashCode, nor on a core of a parallel section, where a safe point would not collect
     // either. It waits first for the native code it asked the builder for (made on another core

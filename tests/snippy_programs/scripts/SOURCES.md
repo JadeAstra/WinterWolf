@@ -3,7 +3,8 @@
 Part 5.5 of the Snippy plan (docs/snippy-plan.html): real scripts, unchanged, each checked against
 what CPython 3.14 gives (tools/snippy/expect.sh). Picked 2026-11-26 from those that import only
 modules Snippy has, take no input and read no files, by topic, at random with a fixed seed
-(40 to 200 lines each).
+(40 to 200 lines each). A second 60 added 2026-11-29 the same way, and a third the same day
+(another seed, 58 kept: two left out, one reading a data file, one printing its own path).
 
 - From TheAlgorithms/Python (https://github.com/TheAlgorithms/Python), commit 30507bbe41397065728167fb09aa820f9fce8dc7 2026-11-11,
   under the MIT licence: LICENSE-TheAlgorithms.md. Each named after its path there, "/" made "_".
@@ -139,3 +140,61 @@ both times. Unchanged, under the MIT licence (LICENSE-TheAlgorithms.md).
 | maths_decimal_isolate.py | TheAlgorithms/Python maths/decimal_isolate.py |
 | matrix_nth_fibonacci_using_matrix_exponentiation.py | TheAlgorithms/Python matrix/nth_fibonacci_using_matrix_exponentiation.py |
 | project_euler_problem_117.py | TheAlgorithms/Python project_euler/problem_117/sol1.py |
+| project_euler_problem_138.py | TheAlgorithms/Python project_euler/problem_138/sol1.py |
+| conversions_octal_to_hexadecimal.py | TheAlgorithms/Python conversions/octal_to_hexadecimal.py |
+| data_structures_heap_max_heap.py | TheAlgorithms/Python data_structures/heap/max_heap.py |
+| graphs_depth_first_search_2.py | TheAlgorithms/Python graphs/depth_first_search_2.py |
+| physics_newtons_second_law_of_motion.py | TheAlgorithms/Python physics/newtons_second_law_of_motion.py |
+| project_euler_problem_009.py | TheAlgorithms/Python project_euler/problem_009/sol1.py |
+| strings_is_valid_email_address.py | TheAlgorithms/Python strings/is_valid_email_address.py |
+| data_structures_binary_tree_inorder_tree_traversal_2022.py | TheAlgorithms/Python data_structures/binary_tree/inorder_tree_traversal_2022.py |
+| project_euler_problem_043.py | TheAlgorithms/Python project_euler/problem_043/sol1.py |
+| conversions_time_conversions.py | TheAlgorithms/Python conversions/time_conversions.py |
+| dynamic_programming_knapsack.py | TheAlgorithms/Python dynamic_programming/knapsack.py |
+| greedy_methods_smallest_range.py | TheAlgorithms/Python greedy_methods/smallest_range.py |
+| maths_modular_division.py | TheAlgorithms/Python maths/modular_division.py |
+| project_euler_problem_006.py | TheAlgorithms/Python project_euler/problem_006/sol1.py |
+| sorts_topological_sort.py | TheAlgorithms/Python sorts/topological_sort.py |
+| data_structures_binary_tree_binary_tree_maximum_path_sum.py | TheAlgorithms/Python data_structures/binary_tree/binary_tree_maximum_path_sum.py |
+| dynamic_programming_bitmask.py | TheAlgorithms/Python dynamic_programming/bitmask.py |
+| project_euler_problem_095.py | TheAlgorithms/Python project_euler/problem_095/sol1.py |
+| sorts_pigeonhole_sort.py | TheAlgorithms/Python sorts/pigeonhole_sort.py |
+| strings_credit_card_validator.py | TheAlgorithms/Python strings/credit_card_validator.py |
+| backtracking_n_queens_math.py | TheAlgorithms/Python backtracking/n_queens_math.py |
+| bit_manipulation_index_of_rightmost_set_bit.py | TheAlgorithms/Python bit_manipulation/index_of_rightmost_set_bit.py |
+| project_euler_problem_002.py | TheAlgorithms/Python project_euler/problem_002/sol1.py |
+| backtracking_generate_parentheses_iterative.py | TheAlgorithms/Python backtracking/generate_parentheses_iterative.py |
+| ciphers_vernam_cipher.py | TheAlgorithms/Python ciphers/vernam_cipher.py |
+| financial_simple_moving_average.py | TheAlgorithms/Python financial/simple_moving_average.py |
+| project_euler_problem_113.py | TheAlgorithms/Python project_euler/problem_113/sol1.py |
+| sorts_tree_sort.py | TheAlgorithms/Python sorts/tree_sort.py |
+| strings_rabin_karp.py | TheAlgorithms/Python strings/rabin_karp.py |
+| backtracking_all_subsequences.py | TheAlgorithms/Python backtracking/all_subsequences.py |
+| graphs_dijkstra.py | TheAlgorithms/Python graphs/dijkstra.py |
+| matrix_max_area_of_island.py | TheAlgorithms/Python matrix/max_area_of_island.py |
+| project_euler_problem_028.py | TheAlgorithms/Python project_euler/problem_028/sol1.py |
+| strings_edit_distance.py | TheAlgorithms/Python strings/edit_distance.py |
+| dynamic_programming_floyd_warshall.py | TheAlgorithms/Python dynamic_programming/floyd_warshall.py |
+| graphs_breadth_first_search_shortest_path_2.py | TheAlgorithms/Python graphs/breadth_first_search_shortest_path_2.py |
+| maths_polynomial_evaluation.py | TheAlgorithms/Python maths/polynomial_evaluation.py |
+| project_euler_problem_030.py | TheAlgorithms/Python project_euler/problem_030/sol1.py |
+| ciphers_beaufort_cipher.py | TheAlgorithms/Python ciphers/beaufort_cipher.py |
+| project_euler_problem_051.py | TheAlgorithms/Python project_euler/problem_051/sol1.py |
+| strings_jaro_winkler.py | TheAlgorithms/Python strings/jaro_winkler.py |
+| project_euler_problem_004.py | TheAlgorithms/Python project_euler/problem_004/sol1.py |
+| sorts_odd_even_transposition_single_threaded.py | TheAlgorithms/Python sorts/odd_even_transposition_single_threaded.py |
+| project_euler_problem_075.py | TheAlgorithms/Python project_euler/problem_075/sol1.py |
+| bit_manipulation_swap_all_odd_and_even_bits.py | TheAlgorithms/Python bit_manipulation/swap_all_odd_and_even_bits.py |
+| data_structures_binary_tree_persistent_segment_tree.py | TheAlgorithms/Python data_structures/binary_tree/persistent_segment_tree.py |
+| graphs_greedy_min_vertex_cover.py | TheAlgorithms/Python graphs/greedy_min_vertex_cover.py |
+| physics_hubble_parameter.py | TheAlgorithms/Python physics/hubble_parameter.py |
+| project_euler_problem_174.py | TheAlgorithms/Python project_euler/problem_174/sol1.py |
+| sorts_tim_sort.py | TheAlgorithms/Python sorts/tim_sort.py |
+| strings_wildcard_pattern_matching.py | TheAlgorithms/Python strings/wildcard_pattern_matching.py |
+| ciphers_permutation_cipher.py | TheAlgorithms/Python ciphers/permutation_cipher.py |
+| dynamic_programming_narcissistic_number.py | TheAlgorithms/Python dynamic_programming/narcissistic_number.py |
+| graphs_dijkstra_alternate.py | TheAlgorithms/Python graphs/dijkstra_alternate.py |
+| maths_find_min.py | TheAlgorithms/Python maths/find_min.py |
+| project_euler_problem_037.py | TheAlgorithms/Python project_euler/problem_037/sol1.py |
+| data_structures_linked_list_reverse_k_group.py | TheAlgorithms/Python data_structures/linked_list/reverse_k_group.py |
+| dynamic_programming_combination_sum_iv.py | TheAlgorithms/Python dynamic_programming/combination_sum_iv.py |

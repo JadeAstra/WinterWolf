@@ -710,6 +710,25 @@ fun pyCallM0(o : any?, name : string) : any? {
     }
     return pyCall0(pyGetAttr(o, name))
   }
+  // The methods programs call most, of a builtin value, at once: what the long way's method does
+  // (Methods.ww), with none of its look-ups (2026-11-29: d.keys() 870 ns, 20 in CPython). An
+  // empty list's pop and anything else go on to it, and to its messages.
+  if (o is string) {
+    if (name == "upper") { return (o as string).upper() }
+    if (name == "lower") { return (o as string).lower() }
+    if (name == "split") { return pySplitWhitespace(o as string, -1) }
+  } else if (o is PyDict) {
+    if (name == "items") { return PyDictView(o as PyDict, 2) }
+    if (name == "keys") { return PyDictView(o as PyDict, 0) }
+    if (name == "values") { return PyDictView(o as PyDict, 1) }
+    if (name == "copy") { return (o as PyDict).copy() }
+  } else if (o is open List<any?>) {
+    if (name == "pop" and (o as open List<any?>).isNotEmpty()) { return (o as open List<any?>).removeLast() }
+    if (name == "copy") { return (o as open List<any?>).toOpenList() }
+  } else if (o is PySet) {
+    if (name == "copy") { return (o as PySet).frozen ? o : (o as PySet).copy(false) }
+    if (name == "pop" and !(o as PySet).frozen) { return (o as PySet).pop() }
+  }
   if (o is PyModule or o is PyType or o is PySuper) { return pyCall0(pyGetAttr(o, name)) }
   return pyCallMethodV(o, name, [], null)
 }
@@ -726,6 +745,29 @@ fun pyCallM1(o : any?, name : string, a : any?) : any? {
     (o as open List<any?>).add(a)
     return null
   }
+  // set.add and dict.get, at once: the calls algorithms make most (each 2 us the long way); and
+  // others as pyCallM0 has them.
+  if (o is PySet and !(o as PySet).frozen) {
+    if (name == "add") {
+      (o as PySet).add(a)
+      return null
+    }
+    if (name == "discard") {
+      (o as PySet).discard(a)
+      return null
+    }
+    if (name == "remove") {
+      if (!(o as PySet).discard(a)) { throw pyKeyError(a) }
+      return null
+    }
+  }
+  if (o is PyDict and name == "get") { return (o as PyDict).get(a, null) }
+  if (o is string) {
+    if (name == "join") { return __pyStrJoin(o as string, a) }
+    if (name == "startswith" and a is string) { return (o as string).startsWith(a as string) }
+    if (name == "endswith" and a is string) { return (o as string).endsWith(a as string) }
+  }
+  if (o is open List<any?> and name == "count") { return (o as open List<any?>).count { pyEqB(it, a) } }
   if (o is PyModule or o is PyType or o is PySuper) { return pyCall1(pyGetAttr(o, name), a) }
   return pyCallMethodV(o, name, [a], null)
 }
@@ -739,6 +781,7 @@ fun pyCallM2(o : any?, name : string, a : any?, b : any?) : any? {
     return pyCall2(pyGetAttr(o, name), a, b)
   }
   if (o is PyModule or o is PyType or o is PySuper) { return pyCall2(pyGetAttr(o, name), a, b) }
+  if (o is PyDict and name == "get") { return (o as PyDict).get(a, b) }
   return pyCallMethodV(o, name, [a, b], null)
 }
 

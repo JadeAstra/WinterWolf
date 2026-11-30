@@ -190,15 +190,23 @@ fun pyInitRuntime() {
 
 // The number of positional arguments each builtin type's method takes, by "type.method"
 // (Arity.ww, made from CPython): what it says where a call gives fewer or more.
-internal var __pyArity : open Map<string, List<any>>? = null
-internal fun __pyCheckArity(self : any?, name : string, n : int) {
+internal var __pyArity : open Map<string, open Map<string, List<any>>>? = null
+internal fun __pyCheckArity(self : any?, name : string, n : int, onlyMake : bool = false) {
+  // By the type's name, then the method's: no text made for each call.
   if (__pyArity == null) {
-    val m : open Map<string, List<any>> = {:}
-    for r in __pyArityRows() { m["${r[0]}.${r[1]}"] = r }
+    val m : open Map<string, open Map<string, List<any>>> = {:}
+    for r in __pyArityRows() {
+      val t = r[0] as string
+      if (m[t] == null) { m[t] = {:} }
+      m[t]!![r[1] as string] = r
+    }
     __pyArity = m
   }
+  if (onlyMake) { return }
   val t = self is bool ? "int" : pyTypeName(self)
-  val row = __pyArity!!["$t.$name"]
+  val ofType = __pyArity!![t]
+  if (ofType == null) { return }
+  val row = ofType!![name]
   if (row == null) { return }
   val low = row!![2] as int
   val high = row!![3] as int
@@ -206,7 +214,44 @@ internal fun __pyCheckArity(self : any?, name : string, n : int) {
   if (high >= 0 and n > high and (row!![5] as string).isNotEmpty()) { throw pyTypeError((row!![5] as string).replace("{n}", "$n")) }
 }
 
+// Whether a call of the builtin value `self`'s method `name` with `n` positional arguments (none
+// by keyword) goes straight to the method: `self` a str, list, dict, set, tuple, int, float or
+// bytes, which no program can give attributes of its own, nor its type other methods; the name
+// one of its type's methods; `n` as many as the method takes. Worked out once for each type and
+// name (2026-11-29: the lookup, its arity's look-up and the type's name took 500 of a call's
+// 850 ns). Anything else goes the long way, to its message.
+internal fun __pyQuickMethod(self : any?, name : string, n : int) : bool {
+  if (self is PyObject) { return false }
+  val t = pyTypeOf(self)
+  if (t.quickKind == 0) {
+    val kinds = t === pyStrType or t === pyListType or t === pyDictType or t === pySetType or t === pyFrozenSetType or
+                t === pyTupleType or t === pyIntType or t === pyFloatType or t === pyBytesType or t === pyByteArrayType
+    t.quickKind = kinds ? 1 : 2
+    if (kinds) { t.quick = {:} }
+  }
+  if (t.quickKind != 1) { return false }
+  val table = t.quick!!
+  var packed = table[name, default = -2]
+  if (packed == -2) {
+    packed = -1
+    if (t.lookup(name) !== pyUnbound) {
+      // As __pyCheckArity reads its row: none, any number.
+      __pyCheckArity(self, name, 0, true)
+      val ofType = __pyArity!![t.name]
+      val row = ofType == null ? null : ofType!![name]
+      val low = row == null ? 0 : row!![2] as int
+      val high = row == null ? 65535 : (row!![3] as int) < 0 ? 65535 : row!![3] as int
+      packed = (low << 16) | high
+    }
+    table[name] = packed
+  }
+  return packed >= 0 and n >= (packed >> 16) and n <= (packed & 0xFFFF)
+}
+
 fun pyCallMethodV(self : any?, name : string, args : List<any?>, kw : List<string>?) : any? {
+  if ((kw == null or kw!!.isEmpty()) and __pyQuickMethod(self, name, args.size)) {
+    return __pyBuiltinMethodCall(self, name, args, kw, PyArgs(args, kw, name, true))
+  }
   if (!(self is PyObject) and !(self is PyType) and pyTypeOf(self).lookup(name) === pyUnbound) {
     // An attribute of the value's own (a function's __annotate__, what was set on it), called.
     val own = __pyBuiltinAttrOrUnbound(self, name)
@@ -217,7 +262,11 @@ fun pyCallMethodV(self : any?, name : string, args : List<any?>, kw : List<strin
     throw pyAttributeError("'${pyTypeName(self)}' object has no attribute '$name'", self, name)
   }
   if (kw == null or kw!!.isEmpty()) { __pyCheckArity(self, name, args.size) }
-  val a = PyArgs(args, kw, name + "()")
+  return __pyBuiltinMethodCall(self, name, args, kw, PyArgs(args, kw, name, true))
+}
+
+// A builtin value's method `name` called with `args` (a, the same as a method sees them).
+internal fun __pyBuiltinMethodCall(self : any?, name : string, args : List<any?>, kw : List<string>?, a : PyArgs) : any? {
   return when (self) {
     is string -> __pyStrMethod(self as string, name, a)
     is open List<any?> -> __pyListMethod(self as open List<any?>, name, a)
@@ -492,6 +541,19 @@ internal fun __pyIsLineBreak(c : char) : bool {
   return cp == 10 or cp == 13 or cp == 11 or cp == 12 or cp == 0x1C or cp == 0x1D or cp == 0x1E or cp == 0x85 or cp == 0x2028 or cp == 0x2029
 }
 
+// s.join(x).
+internal fun __pyStrJoin(s : string, x : any?) : string {
+  val items = pyIterable(x)
+  val sb = StringBuilder()
+  for (i, x0) in items.withIndex() {
+    val item = x0 is PyObject ? pyUnwrap(x0) : x0   // a str subclass's object joins as its str
+    if (!(item is string)) { throw pyTypeError("sequence item $i: expected str instance, ${pyTypeName(x0)} found") }
+    if (i > 0) { sb.append(s) }
+    sb.append(item as string)
+  }
+  return sb.toString()
+}
+
 internal fun __pyStrMethod(s : string, name : string, a : PyArgs) : any? {
   val p = a.pos
   return when (name) {
@@ -552,17 +614,7 @@ internal fun __pyStrMethod(s : string, name : string, a : PyArgs) : any? {
       if (start < s.size) { out.add(s[start..]) }
       out
     }
-    "join" -> {
-      val items = pyIterable(p[0])
-      val sb = StringBuilder()
-      for (i, x0) in items.withIndex() {
-        val x = x0 is PyObject ? pyUnwrap(x0) : x0   // a str subclass's object joins as its str
-        if (!(x is string)) { throw pyTypeError("sequence item $i: expected str instance, ${pyTypeName(x0)} found") }
-        if (i > 0) { sb.append(s) }
-        sb.append(x as string)
-      }
-      sb.toString()
-    }
+    "join" -> __pyStrJoin(s, p[0])
     "replace" -> {
       a.only(["count"])
       val old = __pyStrArg(p[0], "replace")

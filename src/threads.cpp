@@ -69,6 +69,8 @@ void unreserve(void* at, size_t bytes) {
 }
 
 const size_t kFrameBytes = sizeof(CallFrame) + sizeof(const ObjTypeInfo*) + sizeof(Value) + sizeof(uint32_t);
+// What a generator's stack is counted as toward the next collection, while it holds one.
+const size_t kGeneratorStackBytes = 4 * 1024;
 
 // Stacks that grow, of tasks that have finished, kept to be used again (G50): reserving and
 // letting go of one is two calls to the system each, which a program making many small tasks
@@ -1361,14 +1363,18 @@ void registerThreads(VM& vm) {
     // does. It is set aside only where it yields, and taken up again when the next value is
     // asked for.
 
-    // Starts a generator running `function`, up to its first yield or its end.
+    // Starts a generator running `function`, up to its first yield or its end. Its stack counts
+    // toward the next collection only while it holds one: a generator that ends gives the stack
+    // back at once (Context::release), and a program making a million small sequences, each
+    // run to its end, would otherwise collect every few hundred (2026-11-29: 40% of the time).
     define(vm, task, "generate", 1, 1, [](VM& vm, int, Value* args) -> Value {
         ObjFiber* fiber = vm.alloc<ObjFiber>(args[0]);
         vm.inheritHost(fiber->context);
         fiber->generator = true;
         TempRoot keep(vm, Value::object(fiber));
-        vm.account(4 * 1024);
+        vm.account(kGeneratorStackBytes);
         vm.runFiber(fiber, true, Value::null());
+        if (fiber->state == FiberState::Done) vm.unaccount(kGeneratorStackBytes);
         return Value::object(fiber);
     });
     // Sets the running generator aside, for its value to be taken.
@@ -1381,12 +1387,16 @@ void registerThreads(VM& vm) {
         fiber->waitingAt = 0;
         return vm.setAside();
     });
-    // Takes a generator up again, up to its next yield or its end.
+    // Takes a generator up again, up to its next yield or its end: whether it has ended (so that
+    // a sequence's item asks no second question, task.finished).
     define(vm, task, "next", 1, 1, [](VM& vm, int, Value* args) -> Value {
         ObjFiber* fiber = fiberArgument(vm, args[0]);
         if (!fiber->generator) throw vm.runtimeError(Thrown::IllegalStateException, "not a sequence's generator");
-        if (fiber->state != FiberState::Done) vm.runFiber(fiber, true, Value::null());
-        return Value::null();
+        if (fiber->state != FiberState::Done) {
+            vm.runFiber(fiber, true, Value::null());
+            if (fiber->state == FiberState::Done) vm.unaccount(kGeneratorStackBytes);
+        }
+        return Value::boolean(fiber->state == FiberState::Done);
     });
     define(vm, task, "finished", 1, 1, [](VM& vm, int, Value* args) -> Value {
         return Value::boolean(fiberArgument(vm, args[0])->state == FiberState::Done);

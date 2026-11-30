@@ -98,7 +98,8 @@ internal val __pyDirectCalls : Map<string, Triple<string, int, int>> = {
   "sum": Triple("pySum", 1, 2), "reversed": Triple("pyReversed", 1, 1), "enumerate": Triple("pyEnumerate", 1, 2),
   "zip": Triple("pyZip", 0, 1000), "ascii": Triple("pyAscii", 1, 1), "format": Triple("pyFormatOf", 1, 2),
   "hex": Triple("pyHexOf", 1, 1), "oct": Triple("pyOctOf", 1, 1), "bin": Triple("pyBinOf", 1, 1),
-  "round": Triple("pyRound", 1, 2), "pow": Triple("pyPowOf", 2, 3)
+  "round": Triple("pyRound", 1, 2), "pow": Triple("pyPowOf", 2, 3), "max": Triple("pyMaxV", 1, 1000),
+  "min": Triple("pyMinV", 1, 1000)
 }
 
 internal fun __pyBinOp(op : PyOperator) : string => when (op) {
@@ -1657,7 +1658,7 @@ class PyTranslator(val tree : PyModule, val scopes : PyScopes, val path : string
           // Each shape its own: pyRangeOf1, pyRangeOf2...
           return "${direct!!.first}${c.args.size}(${argText.join(", ")})"
         }
-        if (name == "print" or name == "zip") { return "${direct!!.first}(pyNewList([${argText.join(", ")}]))" }
+        if (name == "print" or name == "zip" or name == "max" or name == "min") { return "${direct!!.first}(pyNewList([${argText.join(", ")}]))" }
         return "${direct!!.first}(${argText.join(", ")})"
       }
     }
@@ -1787,10 +1788,16 @@ class PyTranslator(val tree : PyModule, val scopes : PyScopes, val path : string
     val outer = cx
     val inner = innerCtx(c)
     cx = inner
+    frameNames.add(Triple(e.line, e.endLine, "<genexpr>"))
+    // One with no async for and no await: stepped, with no task of its own (genExpStep).
+    if (e.generators.all { it.isAsync == 0 } and !__pyHasAwait(e)) {
+      val text = genExpStep(e, c, id, sp, firstIter)
+      cx = outer
+      return text
+    }
     val g = "gen$id"
     cx.gen = g
     val sb = StringBuilder()
-    frameNames.add(Triple(e.line, e.endLine, "<genexpr>"))
     sb.append("pyGenExp($sp, pyIter($firstIter), gx$id@ { $g : PyGenerator, it$id : any? -> ")
     for name in c.bound { sb.append("var ${c.wwName(name)} : any? = pyUnbound; ") }
     sb.append(loops(e.generators, 0, "it$id", id, { -> "pyYield($g, ${ex(e.elt)})" }))
@@ -1798,6 +1805,52 @@ class PyTranslator(val tree : PyModule, val scopes : PyScopes, val path : string
     cx = outer
     return sb.toString()
   }
+
+  // A generator expression as a step: a function giving its next item (or pyEnd), run on the
+  // stack of what asks, as CPython runs a generator's frame; its loops' places kept between
+  // steps (each for's iterator, and which for it is in). No task is made for it, which a
+  // million sum(... for ...) would otherwise pay 1 us each for (2026-11-29). Its frame is the
+  // step's, named <genexpr> as the task's body was.
+  private fun genExpStep(e : PyGeneratorExp, c : PyScope, id : int, sp : string, firstIter : string) : string {
+    val gens = e.generators
+    val k = gens.size
+    val sb = StringBuilder()
+    sb.append("pyGenExpStep($sp, pyIter($firstIter), gq$id@ { it$id : any? -> ")
+    for name in c.bound { sb.append("var ${c.wwName(name)} : any? = pyUnbound; ") }
+    for j in 1..<k { sb.append("var i${id}_$j : any? = null; ") }
+    if (k > 1) { sb.append("var lv$id = 0; ") }
+    sb.append("val step$id : () -> any? = gs$id@ { -> while (true) { ")
+    for j in 0..<k {
+      val g = gens[j]
+      val iter = j == 0 ? "it$id" : "i${id}_$j"
+      val n = "n${id}_$j"
+      if (k > 1) { sb.append(j == 0 ? "if (lv$id == 0) { " : j == k - 1 ? " else { " : " else if (lv$id == $j) { ") }
+      sb.append("val $n : any? = pyNext($iter); ")
+      sb.append(j == 0 ? "if ($n === pyEnd) { return@gs$id pyEnd }; " : "if ($n === pyEnd) { lv$id = ${j - 1}; continue }; ")
+      sb.append(assignText(g.target, n))
+      for test in g.ifs { sb.append("; if (!(${cond(test)})) { continue }") }
+      sb.append("; ")
+      if (j == k - 1) {
+        sb.append("return@gs$id ${ex(e.elt)}")
+      } else {
+        sb.append("i${id}_${j + 1} = pyIter(${ex(gens[j + 1].iter)}); lv$id = ${j + 1}")
+      }
+      if (k > 1) { sb.append(" }") }
+    }
+    sb.append(" }; pyEnd }; step$id })")
+    return sb.toString()
+  }
+}
+
+// Whether there is an await anywhere in `n` (a generator expression with one is asynchronous).
+internal fun __pyHasAwait(n : any?) : bool {
+  if (n is PyAwait) { return true }
+  if (n is PyNode) {
+    for f in (n as PyNode).fields() { if (__pyHasAwait(f)) { return true } }
+  } else if (n is List<any?>) {
+    for item in n as List<any?> { if (__pyHasAwait(item)) { return true } }
+  }
+  return false
 }
 
 // `s` as a WinterWolf string literal.
