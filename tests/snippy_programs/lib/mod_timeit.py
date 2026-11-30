@@ -31,7 +31,9 @@ print(len(r), all(isinstance(x, float) for x in r), len(timeit.repeat("pass", nu
 tm = timeit.Timer("y = [i for i in range(5)]")
 trials = []
 n, taken = tm.autorange(lambda number, time_taken: trials.append(number))
-print(n >= 1, taken >= 0.2, trials[:3], trials[-1] == n)
+# The first trial is one run; how many follow depends on how fast the machine is (one run may take
+# the 0.2 s itself on a loaded one under GC stress).
+print(n >= 1, taken >= 0.2, trials[0], all(t >= 1 for t in trials), trials[-1] == n)
 
 # The function it builds, as text.
 print(timeit.Timer("a = 1\nb = 2", "import os").src)

@@ -92,3 +92,4 @@ if __name__ == "__main__":
     print(r)
     print(sorted(doctest.OPTIONFLAGS_BY_NAME.items(), key=lambda kv: kv[1]))
     print(doctest.ELLIPSIS, doctest.SKIP, doctest.FAIL_FAST, doctest.COMPARISON_FLAGS, doctest.REPORTING_FLAGS)
+# gc stress: leave out (245 s by itself under GC stress, each of its examples compiled afresh as the collector runs at every step: its part past 600 s with the suite's other checks; doctest is run under GC stress by the real scripts and the other doctest programs)

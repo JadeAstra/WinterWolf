@@ -39,11 +39,19 @@
 //   --client-state <dir> where it keeps its key as a client of other computers' servers, and
 //                     those servers (%LOCALAPPDATA%\WinterWolf\remote-client, as run.ww's)
 //   --received <dir>  where the files it is sent go (Downloads\WinterWolf)
+//   --heartbeat <s>   says something to a run's client at least so often (30; a test's server)
 //   --lifetime <s>    ends after so many seconds (a test's server, which an update may start
 //                     again where the test cannot end it)
 //   --install         started at sign-in from now on, minimized, with the options given here (on
 //                     Windows the user's Run key, HKCU\...\CurrentVersion\Run; elsewhere an entry in
 //                     ~/.config/autostart), and ends; --uninstall takes that away
+//
+// What it does is kept in server.log in its state folder (the last 4 MB, and the 4 before), and
+// each of its last 50 runs in history/<id>: run.json (who asked, with what, when it started and
+// ended, its exit code, whether it was stopped or its client went), live.txt as it was sent,
+// events.txt and report.txt. A paired runner asks for them (the user, 2026-11-29: "add an api to
+// ask the server for logs of previous runs"): run.ww --logs <server> [<id> [report|live|events]
+// | server [lines]].
 //
 // It ends when it is ended (its window closed, Ctrl+C, or its process killed).
 import "remote".*
@@ -69,6 +77,8 @@ var minimized = false
 var install = false
 var uninstall = false
 var lifetime = 0
+// The longest a run goes with nothing said to its client (remote.ww: four of these, the connection lost).
+var heartbeatSeconds = 30
 var local = false
 var clientState = stateFolder("remote-client")
 var received = receivedFolder()
@@ -95,6 +105,7 @@ while (i < arguments.size) {
     "--minimized" -> minimized = true
     "--install" -> install = true
     "--lifetime" -> { lifetime = value.toIntOrNull() ?: -1; i += 1 }
+    "--heartbeat" -> { heartbeatSeconds = value.toIntOrNull() ?: 0; i += 1 }
     "--client-state" -> { clientState = FilePath(value).absolute; i += 1 }
     "--received" -> { received = FilePath(value).absolute; i += 1 }
     "--uninstall" -> uninstall = true
@@ -104,6 +115,7 @@ while (i < arguments.size) {
   i += 1
 }
 if (port < 0 or port > 65535) { bad = "--port takes a port, or 0" }
+if (heartbeatSeconds < 1) { bad = "--heartbeat takes a number of seconds from 1" }
 if (pairPort < -1 or pairPort > 65535) { bad = "--pair-port takes a port, or 0" }
 if (parallel < 1) { bad = "--parallel takes a number from 1" }
 if (memory < 1) { bad = "--memory takes a number of gigabytes from 1" }
@@ -180,6 +192,9 @@ val runs = FilePath(state, "runs")
 store.mkdir()
 runs.mkdir()
 val log = Lock()
+// What it says kept in server.log as well, the 4 MB before in server.log.1.
+val serverLog = FilePath(state, "server.log")
+const serverLogLimit = 4 * 1024 * 1024
 // A line of what it does, handed on at once (flush): a client or a test reads it through a pipe,
 // which would otherwise get it only when the buffer fills or the server ends.
 fun say(text : string) {
@@ -189,7 +204,106 @@ fun say(text : string) {
       Program.output.println(line)
       Program.output.flush()
     } catch (e : IOException) { }
+    try {
+      if (serverLog.exists() and serverLog.size() > serverLogLimit) { serverLog.moveTo(FilePath(state, "server.log.1"), overwrite = true) }
+      serverLog.appendText(line + "\n")
+    } catch (e : IOException) { }
     onSaid?.invoke(line)
+  }
+}
+
+// ---- What it keeps of its runs ----
+
+// The last runs, each in a folder of its own named by when it started (history/<id>).
+val history = FilePath(state, "history")
+history.mkdir()
+const keptRuns = 50
+var runsMade = 0
+// The runs this server has not finished with (queued or going), by id: a run kept with no end
+// and not one of these ended with the server (stopped, or the computer gone).
+val openRuns : open Set<string> = Set<string>()
+val openRunsLock = Lock()
+
+// One run as it is kept: run.json written again as it changes, its live lines added as they come.
+class RunRecord(val id : string, val folder : FilePath) {
+  val facts : open Map<string, any?> = {:}
+  private val lock = Lock()
+  fun set(key : string, value : any?) {
+    lock.useKey {
+      facts[key] = value
+      try { FilePath(folder, "run.json").writeText(Json.write(facts)) } catch (e : IOException) { }
+    }
+  }
+  fun addLive(lines : string) {
+    try { FilePath(folder, "live.txt").appendText(lines) } catch (e : IOException) { }
+  }
+  fun keep(name : string, text : string) {
+    try { FilePath(folder, name).writeText(text) } catch (e : IOException) { }
+  }
+}
+
+fun startRecord(who : string, arguments : List<string>, files : int, newFiles : int) : RunRecord {
+  runsMade++
+  val now = Instant.now().toString()
+  val id = now[0..<19].replace(":", "-") + "-" + runsMade
+  val folder = FilePath(history, id)
+  folder.mkdir()
+  val record = RunRecord(id, folder)
+  openRunsLock.useKey { openRuns.add(id) }
+  record.set("id", id)
+  record.set("client", who)
+  record.set("arguments", arguments)
+  record.set("files", files)
+  record.set("newFiles", newFiles)
+  record.set("received", now)
+  // Only the last keptRuns kept.
+  try {
+    val all = history.list().filter { it.isDirectory() }.sortedBy { it.name }
+    for (old in all.dropLast(keptRuns)) { old.deleteRecursively() }
+  } catch (e : IOException) { say("the history not trimmed: ${e.message}") }
+  return record
+}
+
+// What a paired runner asks of its logs: the runs ({"logs": "runs"}), one run's file ({"logs":
+// "run", "id", "what": report, live or events}), or the server's own log ({"logs": "server",
+// "lines": n, the last 200 where not given}).
+fun answerLogs(wire : Wire, who : string, asked : Map<string, any?>) throws IOException {
+  when (asked["logs"]) {
+    "runs" -> {
+      val list : open List<any?> = []
+      for (f in history.list().filter { it.isDirectory() }.sortedBy { it.name }.reversed()) {
+        val facts = FilePath(f, "run.json")
+        try {
+          if (facts.exists()) {
+            val m = (readJson(facts.readText()) as Map<string, any?>).toOpenMap()
+            if (openRunsLock.useKey { f.name in openRuns }) { m["running"] = true }
+            list.add(m)
+          }
+        } catch (e : IOException) { }
+      }
+      wire.sendJson({"runs": list})
+    }
+    "run" -> {
+      val id = "${asked["id"]}"
+      val what = "${asked["what"] ?: "report"}"
+      if (!(what in ["report", "live", "events", "run"]) or id.contains("/") or id.contains("\\") or id.contains("..")) {
+        wire.sendJson({"failed": "not a run's log: $id $what"})
+        return
+      }
+      val folder = FilePath(history, id)
+      if (!folder.isDirectory()) {
+        wire.sendJson({"failed": "no run $id is kept"})
+        return
+      }
+      val file = FilePath(folder, what == "run" ? "run.json" : "$what.txt")
+      wire.sendJson({"text": file.exists() ? file.readText() : ""})
+    }
+    "server" -> {
+      val lines = asked["lines"] is int ? asked["lines"] as int : 200
+      val text = log.useKey { serverLog.exists() ? serverLog.readText() : "" }
+      wire.sendJson({"text": text.lines().takeLast(Math.max(1, lines)).join("\n")})
+    }
+    else -> wire.sendJson({"failed": "logs takes runs, run or server"})
   }
 }
 
@@ -384,6 +498,8 @@ suspend fun serve(socket : Socket) {
       update(wire, who, asked!!)
     } else if (asked!!["files"] != null) {
       receiveFiles(wire, who, asked!!)
+    } else if (asked!!["logs"] != null) {
+      answerLogs(wire, who, asked!!)
     } else if (asked!!["quit"] != null) {
       say("$who: asked to end")
       wire.sendJson({"quitting": true})
@@ -446,11 +562,13 @@ suspend fun run(wire : Wire, who : string, asked : Map<string, any?>) throws IOE
   }
   say("$who: a run of ${entries.size} files, ${missing.size} new: ${arguments.join(" ")}")
   onStatus?.invoke("Running for $who: ${arguments.join(" ")}")
+  val record = startRecord(who, arguments, entries.size, missing.size)
 
   // Its turn.
   slot.useKey {
     if (running) {
       waiting++
+      record.set("queued", waiting)
       try { wire.sendJson({"queued": waiting}) } catch (e : IOException) { }
       waitUntil { !running }
       waiting--
@@ -458,7 +576,10 @@ suspend fun run(wire : Wire, who : string, asked : Map<string, any?>) throws IOE
     running = true
   }
   try {
-    wire.sendJson({"started": true})
+    record.set("started", Instant.now().toString())
+    // "beats": a word from it at least so many seconds apart while the run goes, by which the
+    // client knows a connection that died without closing (remote.ww, remoteRun).
+    wire.sendJson({"started": true, "beats": heartbeatSeconds})
     // The last run's window, left open with what it gave, closed: the folder is the new run's.
     closeLastWindow()
     val folder = FilePath(runs, "current")
@@ -511,13 +632,24 @@ suspend fun run(wire : Wire, who : string, asked : Map<string, any?>) throws IOE
     // Asked to stop, or the client gone: the run ended, all it started with it.
     val stopped = Atomic(false)
     thread(daemon = true) {
+      var why = "the client went away"
       try {
         while (true) {
           val m = wire.receiveJson()
-          if (m == null or m!!["stop"] != null) { break }
+          if (m == null) { break }
+          if (m!!["stop"] != null) {
+            why = "the client asked to stop"
+            break
+          }
         }
-      } catch (e : IOException) { }
-      if (!stopped.exchange(true)) { process.kill() }
+      } catch (e : IOException) {
+        why = "the client's connection failed: ${e.message}"
+      }
+      if (!stopped.exchange(true)) {
+        record.set("stoppedBecause", why)
+        say("$who: the run stopped: $why")
+        process.kill()
+      }
     }
     // The live file's lines and the checks' states, sent as they come.
     var sentLive = 0
@@ -526,6 +658,7 @@ suspend fun run(wire : Wire, who : string, asked : Map<string, any?>) throws IOE
       val text = file.readText()
       val end = text.lastIndexOf("\n")
       if (end + 1 <= from) { return from }
+      if (key == "live") { record.addLive(text[from..<end + 1]) }
       for (line in text[from..<end + 1].split("\n")) {
         val l = line.endsWith("\r") ? line.dropLast(1) : line
         if (l.isNotEmpty()) {
@@ -540,11 +673,23 @@ suspend fun run(wire : Wire, who : string, asked : Map<string, any?>) throws IOE
       sentEvents = forward(events, sentEvents, "event")
       sentLive = forward(live, sentLive, "live")
     }
-    // Until it ends, or (in its window, which stays open) its report is written.
+    // Until it ends, or (in its window, which stays open) its report is written; where nothing
+    // has been sent for a heartbeat's time (a check under GC stress may print nothing for ten
+    // minutes), {"running": true}.
     var code : int? = null
+    var lastWord = clock()
     while (code == null and !(windowed and report.exists())) {
       code = process.waitFor(200.milliseconds)
-      try { sendLive() } catch (e : IOException) { }
+      try {
+        val before = sentLive + sentEvents
+        sendLive()
+        if (sentLive + sentEvents != before) {
+          lastWord = clock()
+        } else if (clock() - lastWord >= heartbeatSeconds) {
+          wire.sendJson({"running": true})
+          lastWord = clock()
+        }
+      } catch (e : IOException) { }
     }
     try { sendLive() } catch (e : IOException) { }
     val wasStopped = stopped.exchange(true)
@@ -565,10 +710,16 @@ suspend fun run(wire : Wire, who : string, asked : Map<string, any?>) throws IOE
       }
     }
     say("$who: the run ended, exit code $code${wasStopped ? " (stopped)" : ""}")
+    record.set("ended", Instant.now().toString())
+    record.set("exit", code)
+    record.set("stopped", wasStopped)
+    record.keep("report.txt", said)
+    try { record.keep("events.txt", events.readText()) } catch (e : IOException) { }
     onStatus?.invoke("Last run, for $who: exit code $code${wasStopped ? " (stopped)" : ""}, ${Instant.now().toString()[11..<16]} UTC")
     wire.sendJson({"done": true, "exit": code!!, "report": said})
   } finally {
     slot.useKey { running = false }
+    openRunsLock.useKey { openRuns.remove(record.id) }
     try { trimStore() } catch (e : Exception) { say("the store not trimmed: ${e.message}") }
   }
 }

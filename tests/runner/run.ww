@@ -56,7 +56,12 @@
 //                         take this machine's one test run at a time, which it does not load.
 //   --send <name> <file>...  sends the files to the server paired as <name>, into its
 //                         Downloads\WinterWolf, and ends
-//   --state <dir>         where this computer keeps its key and the servers it is paired with
+//   --logs <name> [<id> [report|live|events|run] | server [lines]]
+//                         what the server paired as <name> keeps of its last 50 runs (each run's
+//                         id, client, start and end, exit code, and why it stopped where it did),
+//                         one run's report, live lines, events or facts, or the server's own log
+//                         (its last lines, 200 unless given), and ends
+//   --state <dir>        where this computer keeps its key and the servers it is paired with
 //                         (%LOCALAPPDATA%\WinterWolf\remote-client unless given)
 //
 // The console prints each failure, `FAIL <name> [<way>]` and what was wrong, then
@@ -98,6 +103,8 @@ var address = ""
 var pairName = ""
 var pairPortGiven = 0
 var sendTo : string? = null
+var logsOf : string? = null
+val logsAsked : open List<string> = []
 val sending : open List<FilePath> = []   // 0: the port after the server's
 var clientState = stateFolder("remote-client")
 var bad = ""
@@ -144,6 +151,12 @@ while (i < arguments.size) {
     "--name" -> { pairName = value; i += 1 }
     "--pair-port" -> { pairPortGiven = value.toIntOrNull() ?: -1; i += 1 }
     "--state" -> { clientState = FilePath(value); i += 1 }
+    "--logs" -> {
+      logsOf = value
+      // After the name: a run's id and which of its files, or "server" and how many lines.
+      for (f in arguments.drop(i + 2)) { logsAsked.add(f) }
+      i = arguments.size
+    }
     "--send" -> {
       sendTo = value
       // Everything after the name is a file to send.
@@ -183,6 +196,40 @@ if (pairCode != null) {
     exit(0)
   } catch (e : IOException) {
     exit(usage("cannot pair: ${e.message}"))
+  }
+}
+
+// A server's logs, and nothing else: its last runs; one run's report, live lines, events or facts;
+// or what the server said.
+//   run.ww --logs amd                       the runs it keeps, the last first
+//   run.ww --logs amd <id> [report|live|events|run]
+//   run.ww --logs amd server [lines]
+if (logsOf != null) {
+  try {
+    val server = pairedServers(clientState)[logsOf!!]
+    if (server == null) { exit(usage("no server is paired as '$logsOf'")) }
+    if (logsAsked.isEmpty()) {
+      val answer = serverLogs(server!!, clientKeys(), {"logs": "runs"})
+      for (r in answer["runs"] as List<any?>) {
+        val m = r as Map<string, any?>
+        // A run with no end: going or queued where the server says so, else one it lost (it was
+        // stopped, or its computer went, as the run went).
+        val ended = m["ended"] != null ? "ended ${m["ended"]}, exit ${m["exit"]}${m["stopped"] == true ? " (stopped)" : ""}"
+                  : m["running"] == true ? (m["started"] != null ? "RUNNING since ${m["started"]}" : "QUEUED")
+                  : (m["started"] != null ? "NEVER ENDED" : "never started")
+        val because = m["stoppedBecause"] != null ? " (${m["stoppedBecause"]})" : ""
+        print("${m["id"]}  ${m["client"]}  $ended$because  ${(m["arguments"] as List<any?>?)?.join(" ") ?: ""}")
+      }
+    } else if (logsAsked[0] == "server") {
+      val lines = logsAsked.size > 1 ? (logsAsked[1].toIntOrNull() ?: 200) : 200
+      print(serverLogs(server!!, clientKeys(), {"logs": "server", "lines": lines})["text"])
+    } else {
+      val what = logsAsked.size > 1 ? logsAsked[1] : "report"
+      print(serverLogs(server!!, clientKeys(), {"logs": "run", "id": logsAsked[0], "what": what})["text"])
+    }
+    exit(0)
+  } catch (e : IOException) {
+    exit(usage("cannot read its logs: ${e.message}"))
   }
 }
 

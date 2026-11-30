@@ -429,6 +429,26 @@ fun quitServer(server : RemoteServer, keys : Keys) throws IOException {
   }
 }
 
+// What a server keeps of its runs and of what it did (server.ww, answerLogs): `asked` one of
+// {"logs": "runs"}, {"logs": "run", "id", "what"} or {"logs": "server", "lines"}; its answer.
+fun serverLogs(server : RemoteServer, keys : Keys, asked : Map<string, any?>) : Map<string, any?> throws IOException {
+  val tls = connectTo(server, keys)
+  try {
+    tls.readTimeout = 60.seconds
+    val wire = Wire(tls)
+    wire.sendJson(asked)
+    val answer = wire.receiveJson()
+    if (answer == null) { throw IOException("the server closed the connection without an answer") }
+    if (answer!!["failed"] != null) {
+      val why = "${answer!!["failed"]}"
+      throw IOException(why == "not something asked of this server" ? "the server's code is older than its logs: a run on it updates it first" : why)
+    }
+    return answer!!
+  } finally {
+    tls.close()
+  }
+}
+
 // What a run gave: its report (what the runner printed), its exit code, how many files were sent
 // and how many bytes.
 data RunResult(val report : string, val exitCode : int, val filesSent : int, val bytesSent : int)
@@ -480,13 +500,29 @@ fun remoteRun(server : RemoteServer, keys : Keys, files : List<RunFile>, argumen
       }
     }
     try {
+      var quietLimit = 0
       while (true) {
-        val m = wire.receiveJson()
+        var m : Map<string, any?>? = null
+        try {
+          m = wire.receiveJson()
+        } catch (e : IOException) {
+          if (quietLimit > 0) { throw IOException("nothing from the server for ${quietLimit} s while the run went (it says something every ${quietLimit / 4} s): the connection is taken as lost (${e.message})") }
+          throw e
+        }
         if (m == null) { throw IOException("the server closed the connection before the run ended") }
         if (m!!["done"] != null) {
           return RunResult(m!!["report"] as string, m!!["exit"] as int, filesSent, bytesSent)
         }
         if (m!!["failed"] != null) { throw IOException("the server could not run it: ${m!!["failed"]}") }
+        // A server that says something at least every so often while the run goes: four times
+        // that with nothing, and the connection is lost (the other computer asleep, gone, or its
+        // network down: 2026-11-29, a client waited 3 h 48 min on a run the server no longer had).
+        // Waiting in the queue before it has no limit: another run may take hours.
+        if (m!!["started"] != null and m!!["beats"] is int) {
+          quietLimit = 4 * (m!!["beats"] as int)
+          tls.readTimeout = quietLimit.seconds
+        }
+        if (m!!["running"] != null) { continue }
         heard(m!!)
       }
     } finally {
