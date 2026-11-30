@@ -20,6 +20,60 @@ namespace ww {
 
 namespace {
 
+// A method call that missed its cache met an object of the class numbered `id` (emitter plan part
+// 7.1, FunctionProto::callClasses): noted among the call's classes, up to four, and counted; a fifth
+// marks the call as met by many, after which nothing more is noted. Two threads may note at once and
+// one's note be lost: what is kept is a guess for making regions, every word of it whole.
+#ifdef _MSC_VER
+__declspec(noinline)
+#else
+__attribute__((noinline))
+#endif
+// Of a call met by many classes (part 7.4): `id` among every class it met (CallClasses::many), placed
+// where its number hashes and on, a few places at most; set whole, as the call's other notes are.
+void noteManyClass(FunctionProto::CallClasses& c, uint16_t id) {
+    if (id == 0) return;
+    std::atomic<uint16_t>* set = c.many.load(std::memory_order_acquire);
+    if (set == nullptr) {
+        auto* made = new std::atomic<uint16_t>[FunctionProto::CallClasses::kManyClasses]();
+        if (c.many.compare_exchange_strong(set, made, std::memory_order_acq_rel)) set = made;
+        else delete[] made;
+    }
+    constexpr uint32_t mask = FunctionProto::CallClasses::kManyClasses - 1;
+    for (uint32_t k = 0, at = (static_cast<uint32_t>(id) * 2654435761u >> 7) & mask; k < 16; k++, at = (at + 1) & mask) {
+        uint16_t was = set[at].load(std::memory_order_relaxed);
+        if (was == id) return;
+        if (was == 0 && set[at].compare_exchange_strong(was, id, std::memory_order_relaxed)) return;
+        if (was == id) return;
+    }
+}
+void noteCallClass(const FunctionProto& f, uint32_t cache, uint16_t id) {
+    if (id == 0 || cache >= f.cacheCount) return;
+    FunctionProto::CallClasses* all = f.callClasses.at.load(std::memory_order_acquire);
+    if (all == nullptr) {
+        auto* made = new FunctionProto::CallClasses[f.cacheCount];
+        if (f.callClasses.at.compare_exchange_strong(all, made, std::memory_order_acq_rel)) all = made;
+        else delete[] made;
+    }
+    FunctionProto::CallClasses& c = all[cache];
+    const uint64_t ids = c.ids.load(std::memory_order_relaxed);
+    if ((ids >> 63) != 0) {
+        noteManyClass(c, id);
+        return;
+    }
+    for (int k = 0; k < 4; k++) {
+        const uint64_t at = (ids >> (16 * k)) & 0x7FFF;
+        if (at != id && at != 0) continue;
+        if (at == 0) c.ids.store(ids | (static_cast<uint64_t>(id) << (16 * k)), std::memory_order_relaxed);
+        const uint64_t counts = c.counts.load(std::memory_order_relaxed);
+        if (((counts >> (16 * k)) & 0xFFFF) != 0xFFFF) c.counts.store(counts + (uint64_t{1} << (16 * k)), std::memory_order_relaxed);
+        return;
+    }
+    c.ids.store(ids | (uint64_t{1} << 63), std::memory_order_relaxed);
+    for (int k = 0; k < 4; k++) noteManyClass(c, static_cast<uint16_t>((ids >> (16 * k)) & 0x7FFF));
+    noteManyClass(c, id);
+}
+
 // Counts a call from a built-in function back into the interpreter, and puts back the
 // record of where that built-in's own arguments are when the call returns.
 struct NativeCallGuard {
@@ -927,6 +981,7 @@ ObjString* VM::intern(std::string_view s) {
 
     ObjString* str = alloc<ObjString>(std::string(s));
     str->immortal = true;
+    unaccount(sizeof(ObjString));  // never freed: no collection counts it, so it is not counted till one (a body read at its first call makes its names then)
     interned_.emplace(std::string_view(str->utf8()), str);
     return str;
 }
@@ -948,6 +1003,7 @@ ObjString* VM::privateName(std::string_view owner, std::string_view text) {
     if (it != root.privateNames_.end()) return it->second;
     ObjString* str = root.alloc<ObjString>(std::string(text));
     str->immortal = true;
+    root.unaccount(sizeof(ObjString));  // as intern
     str->restricted |= 8;
     // The text, interned, is marked too: a name some class has a private one of (privateLike).
     root.intern(text)->restricted |= 16;
@@ -8036,8 +8092,9 @@ int64_t VM::runRegions(const FunctionProto& f, const FunctionProto::NativeRegion
         stopped.fetch_add(1, std::memory_order_relaxed);
         return out;
     }
-    // (A callee's return marked in its way out, part 6: the SSA tier's mark alone, the first tier's code has none.)
-    const int64_t marked = int64_t{1} << native::kOutReturns;
+    // (A callee's return marked in its way out, part 6, and a call's miss as another class's, part 7.3: the SSA tier's
+    // marks alone, the first tier's code has none.)
+    const int64_t marked = (int64_t{1} << native::kOutReturns) | (int64_t{1} << native::kOutClassMiss);
     if ((out & ~marked) != (first & ~marked)) {
         wrong = "the first tier left at " + std::to_string(static_cast<uint32_t>(first)) + " top " + std::to_string((static_cast<uint64_t>(first) >> 32) & 0xFFFF) +
                 ", the SSA tier at " + std::to_string(static_cast<uint32_t>(out)) + " top " + std::to_string((static_cast<uint64_t>(out) >> 32) & 0xFFFF);
@@ -8121,6 +8178,8 @@ void VM::pushLeftFrames(CallFrame*& frame, Value*& base, const uint8_t*& code, c
     caches = proto->caches.get();
     ip = code + static_cast<uint32_t>(in.out);
     sp = base + ((in.out >> 32) & 0xFFFF);
+    // (Left from a body put in place, emitter plan part 7: its code the caller's region's, which counts it.)
+    if (((in.out >> native::kOutInlined) & 1) != 0) return;
     if (((in.out >> 48) & 1) != 0 && proto->nativeCallMisses != nullptr && ++*proto->nativeCallMisses >= kNativeMissLimit) {
         proto->nativeCallCode = nullptr;
         proto->nativeCallDropped = 1;
@@ -8209,6 +8268,8 @@ WW_TAIL_FN int VM::nativeEnter(WW_TAIL_PARAMS) {
         // Left from under calls it made itself (emitter plan part 6): the frames the VM is to have for
         // them pushed, and the VM goes on in the innermost, where it left.
         if (((static_cast<uint64_t>(out) >> native::kOutLeft) & 1) != 0) {
+            // (A body put in place that missed, emitter plan part 7: the region's miss, as a guess of its own.)
+            if (((static_cast<uint64_t>(out) >> 48) & 1) != 0) ++*region->misses;
             pushLeftFrames(frame, base, code, consts, caches, ip, sp);
             break;
         }
@@ -8227,9 +8288,31 @@ WW_TAIL_FN int VM::nativeEnter(WW_TAIL_PARAMS) {
             }
             return true;
         };
-        if (missed && ++*region->misses == kNativeMissLimit && !behind()) {
+        // A miss where a method call met a class its region had not (emitter plan part 7.3): past the limit,
+        // the loop's regions made again with the classes now met, at most three times, even where the
+        // first tier's is behind (which puts no body in place and makes no call).
+        auto classesAgain = [&] {
+            if (((static_cast<uint64_t>(out) >> native::kOutClassMiss) & 1) == 0) return false;
+            const FunctionProto& fp = *frame->closure->proto;
+            // (The loop's head: its region's first way in, whichever way in this one is.)
+            for (const FunctionProto::NativeRegion& r : *regions) {
+                if (r.misses != region->misses || !r.first) continue;
+                for (size_t k = 0; k < fp.nativeHeads.size(); k++)
+                    if (fp.nativeHeads[k] == r.head && k < fp.nativeClassRemakes.size() && fp.nativeClassRemakes[k] < 3 &&
+                        (fp.nativeArrivals[k] == 2 || fp.nativeArrivals[k] == 4))
+                        return true;
+            }
+            return false;
+        };
+        if (missed && ++*region->misses == kNativeMissLimit && (!behind() || classesAgain())) {
             std::lock_guard<std::mutex> states(nativeStates);
             FunctionProto& fp = *const_cast<FunctionProto*>(frame->closure->proto);
+            const bool forClasses = ((static_cast<uint64_t>(out) >> native::kOutClassMiss) & 1) != 0;
+            // (Made again for the classes met: the first tier's behind it dropped too, else found first, its calls
+            // the VM's, and the new ones, which count what they run first, never gone into.)
+            if (forClasses)
+                for (const FunctionProto::NativeRegion& r : *regions)
+                    if (r.misses == region->misses && r.twin != nullptr) *r.twin = kNativeMissLimit;
             for (const FunctionProto::NativeRegion& r : *regions)
                 if (r.misses == region->misses) writeRunWord(this, this, fp, r.head, ownOf(code, r.head));
             // A loop's regions made again, once, from the frame the next time the loop starts
@@ -8245,11 +8328,15 @@ WW_TAIL_FN int VM::nativeEnter(WW_TAIL_PARAMS) {
                     const TailFn back = TailTable::nativeReturnEntry();
                     for (uint32_t at : fp.nativeReturns) writeRunWord(this, this, fp, at, back);
                 }
-                for (size_t k = 0; k < fp.nativeHeads.size(); k++)
-                    if (fp.nativeHeads[k] == r.head && fp.nativeArrivals[k] == 2) {
-                        fp.nativeArrivals[k] = 3;
-                        writeRunWord(this, this, fp, r.head, TailTable::nativeFirstEntry());
-                    }
+                for (size_t k = 0; k < fp.nativeHeads.size(); k++) {
+                    if (fp.nativeHeads[k] != r.head) continue;
+                    const bool again = fp.nativeArrivals[k] == 2 ||
+                                       (forClasses && fp.nativeArrivals[k] == 4 && k < fp.nativeClassRemakes.size() && fp.nativeClassRemakes[k] < 3);
+                    if (!again) continue;
+                    if (forClasses && k < fp.nativeClassRemakes.size()) fp.nativeClassRemakes[k]++;
+                    fp.nativeArrivals[k] = 3;
+                    writeRunWord(this, this, fp, r.head, TailTable::nativeFirstEntry());
+                }
             }
         }
         // Counted kCountedRounds times round (registers-plan.html part B): made again from its

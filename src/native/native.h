@@ -258,10 +258,37 @@ struct CallInfo {
     int64_t calleeContext = 0;            // the callee's context, in slots from its frame's first
     int64_t calleeEnd = 0;                // the slots its frame takes, its context with them
     uint64_t left = 0;                    // the caller's way out where its callee left (bit 52 set)
+    // Of a method call met by more than one class (part 7.3), one but the last: another class goes on to the
+    // next call of the chain, where it is no miss.
+    bool chained = false;
+    // A body put in place (part 7): its receiver and arguments read where the caller has them (it writes none),
+    // put in its frame only where it leaves (step nleft); else put there by the call's check (step inl).
+    bool paramsInPlace = false;
+    // Of a method call met by more than four (part 7.4, step ncallv): each class's method by the class's
+    // number (ObjClass::callId) at (number & tableMask), made as the region is, never changed after; a
+    // class not there (or another's place) a miss. Null for any other call.
+    const struct CallTableEntry* table = nullptr;
+    uint32_t tableMask = 0;
 };
+// A place of a call's table (CallInfo::table): what ncall's CallInfo holds of one callee.
+struct CallTableEntry {
+    uint64_t id = 0;               // the class's number; 0 for an empty place
+    const void* closure = nullptr; // its method
+    void* const* code = nullptr;   // its code's slot (FunctionProto::nativeCallCode)
+    uint64_t* made = nullptr;      // FunctionProto::nativeCallsMade
+    const uint8_t* dropped = nullptr;
+    const void* upvalues = nullptr;
+    int64_t context = 0;           // the callee's context, in slots from its frame's first
+    int64_t end = 0;               // the slots its frame takes, its context with them
+    uint8_t kinds[4] = {};         // each argument's kind its parameter's check takes, 0 for any
+    uint32_t unused = 0;
+};
+static_assert(sizeof(CallTableEntry) == 72, "a call's table's place: 72 bytes");
 constexpr int kOutReturns = 51;  // a way out's bit: a callee's return, its result on top (part 6)
 constexpr int kOutLeft = 52;     // a way out's bit: left under callees, their frames in the VM's list
 constexpr int kOutCallSlot = 56; // and in a frame left (NativeLeft::out), from this bit, the slot S of the call it was called by
+constexpr int kOutInlined = 53;  // and in a frame left, a mark: left from a body put in place (part 7), its misses the caller's region's
+constexpr int kOutClassMiss = 54; // a way out's bit: a miss where a method call met a class its region had not (part 7.3)
 // Every C++ function a region calls (the context's above): whatever it throws caught here, before
 // the region's code, and answered `failed` (the region leaves, and the VM does the work again,
 // throwing where it throws). No C++ exception goes through native code (emitter plan part 2: no

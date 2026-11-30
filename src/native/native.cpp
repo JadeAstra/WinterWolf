@@ -100,6 +100,7 @@ static_assert(offsetof(ObjMap, map) == L::kTableAt && offsetof(ObjSet, items) ==
               "layout.h: a map's or a set's table");
 static_assert(static_cast<int>(ValueKind::Char) == L::kKindChar, "layout.h: a char");
 static_assert(offsetof(ObjClass, smallId) == L::kClassSmallId && sizeof(ObjClass::smallId) == 4, "layout.h: a class's small number");
+static_assert(offsetof(ObjClass, callId) == L::kClassCallId && sizeof(ObjClass::callId) == 2, "layout.h: a class's number in calls");
 static_assert(ObjString::partAt(0) == L::kStringUnits && ObjString::partAt(1) == L::kStringHash && offsetof(ObjString, width) == L::kStringWidth && sizeof(std::string) == 32,
               "layout.h: a string's characters and hash");
 static_assert(static_cast<int>(ObjType::String) == L::kTypeString && offsetof(ObjString, length) == L::kStringLength && sizeof(ObjString::length) == 8, "layout.h: a string");
@@ -844,7 +845,7 @@ std::string checkEmittedSteps(size_t* compared) {
         const ProcessorAs as(pass == 0 ? found : Processor{});
         for (const std::string_view familyView : emittedFamilies()) {
             if (familyView == "ret") continue;  // (no C++: it gives where the VM goes on; every region checks it)
-            if (familyView == "ncall") continue;  // (no C++: it calls another region; tests/native_calls.ww checks it)
+            if (familyView == "ncall" || familyView == "ncallv" || familyView == "inl" || familyView == "nleft" || familyView == "inroom" || familyView == "jnseen" || familyView == "jninst") continue;  // (no C++: a call of another region, or its body put in place; tests/native_calls.ww and native_bodies.ww check them)
             const std::string family(familyView);
             if (pass == 1 && !asking.count(family)) continue;
             const uint64_t askedBefore = processorAsked();

@@ -642,6 +642,7 @@ static_assert(kCallRoom % 16 == 0 && kWayBackAt + 8 <= kCallRoom, "a callee's ro
 STEP(ncall) {
     const CallInfo& c = *reinterpret_cast<const CallInfo*>(static_cast<intptr_t>(st.ki));
     const int slow = e.label(), left = e.label(), missed = e.label(), none = e.label();
+    const int other = c.chained ? slow : missed;  // (another function or class: a chained call goes on to the next, 7.3)
     const int64_t to = c.calleeAt;
     auto ctx = [&](size_t offset) { return ctxAt(e, p, offset); };
     auto callee = [&](size_t offset) { return slotAt(e, to + c.calleeContext, static_cast<int>(offset), 8); };
@@ -649,17 +650,17 @@ STEP(ncall) {
     // saw, shared or this core's. Then the callee's code.
     kindOf(e, x1, c.f);
     cmpK(e, x1, Lay::kKindObj);
-    e.jump(NE, local(missed));
+    e.jump(NE, local(other));
     e.load(x2, slotAt(e, c.f, 8, 8));
     if (c.cls == nullptr) {
         e.movImm(x1, static_cast<int64_t>(reinterpret_cast<intptr_t>(c.closure)));
         e.cmp(x1, x2);
-        e.jump(NE, local(missed));
+        e.jump(NE, local(other));
     } else {
         const int shared = e.label();
         e.loadByte(x1, at(x2, Lay::kObjType));
         cmpK(e, x1, Lay::kTypeInstance);
-        e.jump(NE, local(missed));
+        e.jump(NE, local(other));
         e.loadByte(x1, at(x2, Lay::kObjCore));
         e.cbz(x1, local(shared));
         e.load(x3, ctx(offsetof(RegionContext, core)));
@@ -669,7 +670,7 @@ STEP(ncall) {
         e.load(x1, at(x2, Lay::kInstClass));
         e.movImm(x3, static_cast<int64_t>(reinterpret_cast<intptr_t>(c.cls)));
         e.cmp(x1, x3);
-        e.jump(NE, local(missed));
+        e.jump(NE, local(other));
     }
     e.movImm(x9, static_cast<int64_t>(reinterpret_cast<intptr_t>(c.code)));
     e.load(x9, at(x9));
@@ -777,6 +778,330 @@ STEP(ncall) {
     e.load(lr, at(sp, kWayBackAt));
     e.ret();
     e.bind(slow);
+    return true;
+}
+// A method call met by more than four classes (emitter plan part 7.4), as steps_x64.cpp's ncallv: the callee
+// found by the object's class's number in the call's table (x11 its place; x12 the callee's context).
+STEP(ncallv) {
+    const CallInfo& c = *reinterpret_cast<const CallInfo*>(static_cast<intptr_t>(st.ki));
+    const int slow = e.label(), left = e.label(), missed = e.label(), none = e.label(), shared = e.label();
+    const int64_t to = c.calleeAt;
+    auto ctx = [&](size_t offset) { return ctxAt(e, p, offset); };
+    auto place = [&](size_t offset) { return at(x11, static_cast<int32_t>(offset)); };
+    auto placeOf = [&] {
+        e.load(x2, slotAt(e, c.f, 8, 8));
+        e.load(x2, at(x2, Lay::kInstClass));
+        e.loadHalf(x8, at(x2, Lay::kClassCallId));
+        if (!e.logicImm(Enc::And, x11, x8, c.tableMask)) {
+            e.movImm(x3, c.tableMask);
+            e.alu(Enc::And, x11, x8, x3);
+        }
+        e.movImm(x3, static_cast<int64_t>(sizeof(CallTableEntry)));
+        e.mul(x11, x11, x3);
+        e.movImm(x3, static_cast<int64_t>(reinterpret_cast<intptr_t>(c.table)));
+        e.alu(Enc::Add, x11, x11, x3);
+    };
+    kindOf(e, x1, c.f);
+    cmpK(e, x1, Lay::kKindObj);
+    e.jump(NE, local(slow));
+    e.load(x2, slotAt(e, c.f, 8, 8));
+    e.loadByte(x1, at(x2, Lay::kObjType));
+    cmpK(e, x1, Lay::kTypeInstance);
+    e.jump(NE, local(slow));
+    e.loadByte(x1, at(x2, Lay::kObjCore));
+    e.cbz(x1, local(shared));
+    e.load(x3, ctx(offsetof(RegionContext, core)));
+    e.cmp(x1, x3);
+    e.jump(NE, local(slow));
+    e.bind(shared);
+    placeOf();
+    e.cbz(x8, local(slow));
+    e.load(x3, place(offsetof(CallTableEntry, id)));
+    e.cmp(x8, x3);
+    e.jump(NE, local(missed));
+    e.load(x9, place(offsetof(CallTableEntry, code)));
+    e.load(x9, at(x9));
+    e.cbz(x9, local(none));
+    for (int k = 0; k < c.argc; k++) {
+        if ((c.flags & (1 << k)) != 0) continue;
+        const int any = e.label();
+        e.loadByte(x3, place(offsetof(CallTableEntry, kinds) + static_cast<size_t>(k)));
+        e.cbz(x3, local(any));
+        kindOf(e, x1, c.x[k]);
+        e.cmp(x1, x3);
+        e.jump(NE, local(slow));
+        e.bind(any);
+    }
+    e.load(x10, ctx(offsetof(RegionContext, callsLeft)));
+    cmpK(e, x10, 0);
+    e.jump(LE, local(slow));
+    e.load(x3, place(offsetof(CallTableEntry, end)));
+    e.shiftImm(Enc::Lsl, x3, x3, 4);
+    addressOf(e, x4, kBase, slotOffset(to));
+    e.alu(Enc::Add, x3, x3, x4);
+    e.load(x4, ctx(offsetof(RegionContext, stackEnd)));
+    e.cmp(x3, x4);
+    e.jump(HI, local(slow));
+    e.load(x3, ctx(offsetof(RegionContext, attention)));
+    e.loadByte(x3, at(x3));
+    e.cbnz(x3, local(slow), true);
+    e.loadQ(kF2, slotAt(e, c.f, 0, 16));
+    e.storeQ(slotAt(e, to, 0, 16), kF2);
+    for (int k = 1; k <= c.argc; k++) {
+        const int xk = c.x[k - 1];
+        if ((c.flags & (1 << (k - 1))) != 0) {
+            e.movImm(x3, static_cast<int64_t>(reinterpret_cast<intptr_t>(static_cast<const uint8_t*>(c.constants) + static_cast<size_t>(xk) * Lay::kValueSize)));
+            e.loadQ(kF2, at(x3));
+        } else {
+            e.loadQ(kF2, slotAt(e, xk, 0, 16));
+        }
+        e.storeQ(slotAt(e, to + k, 0, 16), kF2);
+    }
+    e.load(x12, place(offsetof(CallTableEntry, context)));
+    e.shiftImm(Enc::Lsl, x12, x12, 4);
+    addressOf(e, x4, kBase, slotOffset(to));
+    e.alu(Enc::Add, x12, x12, x4);
+    for (const size_t word : {offsetof(RegionContext, attention), offsetof(RegionContext, core), offsetof(RegionContext, band), offsetof(RegionContext, globals),
+                              offsetof(RegionContext, units), offsetof(RegionContext, vm), offsetof(RegionContext, makeBox), offsetof(RegionContext, keys),
+                              offsetof(RegionContext, makeRoom), offsetof(RegionContext, findKey), offsetof(RegionContext, setKey),
+                              offsetof(RegionContext, stackEnd), offsetof(RegionContext, left), offsetof(RegionContext, leftCount)}) {
+        e.load(x3, ctx(word));
+        e.store(at(x12, static_cast<int32_t>(word)), x3);
+    }
+    e.load(x3, place(offsetof(CallTableEntry, upvalues)));
+    e.store(at(x12, static_cast<int32_t>(offsetof(RegionContext, upvalues))), x3);
+    e.store(at(x12, static_cast<int32_t>(offsetof(RegionContext, places))), zr);
+    addK(e, x10, x10, -1);
+    e.store(at(x12, static_cast<int32_t>(offsetof(RegionContext, callsLeft))), x10);
+    e.load(x3, place(offsetof(CallTableEntry, made)));
+    e.load(x4, at(x3));
+    addK(e, x4, x4, 1);
+    e.store(at(x3), x4);
+    addressOf(e, kBase, kBase, slotOffset(to));
+    e.addImm(Enc::Sub, sp, sp, kCallRoom);
+    e.adr(x3, 12);
+    e.store(at(sp, kWayBackAt), x3);
+    e.br(x9);
+    e.addImm(Enc::Add, sp, sp, kCallRoom);
+    addressOf(e, kBase, kBase, -slotOffset(to));
+    // Its return, as ncall's.
+    e.tbz(x0, kOutReturns, local(left));
+    e.ubfm(x1, x0, 32, 47);
+    e.shiftImm(Enc::Lsl, x1, x1, 4);
+    addressOf(e, x2, kBase, slotOffset(to) - Lay::kValueSize);
+    e.alu(Enc::Add, x2, x2, x1);
+    e.loadByte(x1, at(x2));
+    cmpK(e, x1, Lay::kKindRef);
+    e.jump(EQ, local(left));
+    e.loadQ(kF2, at(x2));
+    e.storeQ(slotAt(e, c.s, 0, 16), kF2);
+    if (c.a != c.s) e.storeQ(slotAt(e, c.a, 0, 16), kF2);
+    e.jump(region(st.jump));
+    // It left, as ncall's, its function the table's place's (found again).
+    e.bind(left);
+    placeOf();
+    e.load(x1, ctx(offsetof(RegionContext, leftCount)));
+    e.load(x2, at(x1));
+    e.movImm(x3, static_cast<int64_t>(sizeof(NativeLeft)));
+    e.mul(x4, x2, x3);
+    e.load(x5, ctx(offsetof(RegionContext, left)));
+    e.alu(Enc::Add, x4, x4, x5);
+    e.load(x3, place(offsetof(CallTableEntry, closure)));
+    e.store(at(x4, static_cast<int32_t>(offsetof(NativeLeft, closure))), x3);
+    addressOf(e, x3, kBase, slotOffset(to));
+    e.store(at(x4, static_cast<int32_t>(offsetof(NativeLeft, base))), x3);
+    e.movImm(x3, static_cast<int64_t>(static_cast<uint64_t>(c.s) << kOutCallSlot));
+    e.alu(Enc::Orr, x3, x3, x0);
+    e.store(at(x4, static_cast<int32_t>(offsetof(NativeLeft, out))), x3);
+    addK(e, x2, x2, 1);
+    e.store(at(x1), x2);
+    e.movImm(x0, static_cast<int64_t>(c.left));
+    e.load(lr, at(sp, kWayBackAt));
+    e.ret();
+    e.bind(none);
+    e.load(x3, place(offsetof(CallTableEntry, dropped)));
+    e.loadByte(x3, at(x3));
+    e.cbz(x3, local(slow));
+    e.bind(missed);
+    e.movImm(x0, static_cast<int64_t>(c.missed));
+    e.load(lr, at(sp, kWayBackAt));
+    e.ret();
+    e.bind(slow);
+    return true;
+}
+// A callee's body put in place at the call (emitter plan part 7), as steps_x64.cpp's inl: ncall's checks,
+// the function and the arguments put in the callee's frame, on into the body's way in.
+STEP(inl) {
+    const CallInfo& c = *reinterpret_cast<const CallInfo*>(static_cast<intptr_t>(st.ki));
+    const int slow = e.label(), missed = e.label();
+    const int other = c.chained ? slow : missed;  // (another function or class: a chained call goes on to the next, 7.3)
+    const int64_t to = c.calleeAt;
+    auto ctx = [&](size_t offset) { return ctxAt(e, p, offset); };
+    kindOf(e, x1, c.f);
+    cmpK(e, x1, Lay::kKindObj);
+    e.jump(NE, local(other));
+    e.load(x2, slotAt(e, c.f, 8, 8));
+    if (c.cls == nullptr) {
+        e.movImm(x1, static_cast<int64_t>(reinterpret_cast<intptr_t>(c.closure)));
+        e.cmp(x1, x2);
+        e.jump(NE, local(other));
+    } else {
+        const int shared = e.label();
+        e.loadByte(x1, at(x2, Lay::kObjType));
+        cmpK(e, x1, Lay::kTypeInstance);
+        e.jump(NE, local(other));
+        e.loadByte(x1, at(x2, Lay::kObjCore));
+        e.cbz(x1, local(shared));
+        e.load(x3, ctx(offsetof(RegionContext, core)));
+        e.cmp(x1, x3);
+        e.jump(NE, local(slow));
+        e.bind(shared);
+        e.load(x1, at(x2, Lay::kInstClass));
+        e.movImm(x3, static_cast<int64_t>(reinterpret_cast<intptr_t>(c.cls)));
+        e.cmp(x1, x3);
+        e.jump(NE, local(other));
+    }
+    e.movImm(x3, static_cast<int64_t>(reinterpret_cast<intptr_t>(c.dropped)));
+    e.loadByte(x3, at(x3));
+    e.cbnz(x3, local(missed));
+    for (int k = 0; k < c.argc; k++)
+        if (c.kinds[k] != 0) {
+            kindOf(e, x1, c.x[k]);
+            cmpK(e, x1, c.kinds[k]);
+            e.jump(NE, local(slow));
+        }
+    e.load(x10, ctx(offsetof(RegionContext, callsLeft)));
+    cmpK(e, x10, 0);
+    e.jump(LE, local(slow));
+    addressOf(e, x3, kBase, slotOffset(to + c.calleeEnd));
+    e.load(x4, ctx(offsetof(RegionContext, stackEnd)));
+    e.cmp(x3, x4);
+    e.jump(HI, local(slow));
+    if (!c.paramsInPlace) {
+        e.loadQ(kF2, slotAt(e, c.f, 0, 16));
+        e.storeQ(slotAt(e, to, 0, 16), kF2);
+    }
+    for (int k = 1; k <= c.argc; k++) {
+        const int xk = c.x[k - 1];
+        if ((c.flags & (1 << (k - 1))) != 0) {
+            e.movImm(x3, static_cast<int64_t>(reinterpret_cast<intptr_t>(static_cast<const uint8_t*>(c.constants) + static_cast<size_t>(xk) * Lay::kValueSize)));
+            e.loadQ(kF2, at(x3));
+        } else if (!c.paramsInPlace) {
+            e.loadQ(kF2, slotAt(e, xk, 0, 16));
+        } else {
+            continue;
+        }
+        e.storeQ(slotAt(e, to + k, 0, 16), kF2);
+    }
+    e.jump(region(st.jump));
+    e.bind(missed);
+    e.movImm(x0, static_cast<int64_t>(c.missed));
+    e.load(lr, at(sp, kWayBackAt));
+    e.ret();
+    e.bind(slow);
+    return true;
+}
+// A way out of a body put in place (emitter plan part 7), as steps_x64.cpp's nleft.
+STEP(nleft) {
+    const CallInfo& c = *reinterpret_cast<const CallInfo*>(static_cast<intptr_t>(st.ki));
+    auto ctx = [&](size_t offset) { return ctxAt(e, p, offset); };
+    if (c.paramsInPlace) {
+        e.loadQ(kF2, slotAt(e, c.f, 0, 16));
+        e.storeQ(slotAt(e, c.calleeAt, 0, 16), kF2);
+        for (int k = 1; k <= c.argc; k++)
+            if ((c.flags & (1 << (k - 1))) == 0) {
+                e.loadQ(kF2, slotAt(e, c.x[k - 1], 0, 16));
+                e.storeQ(slotAt(e, c.calleeAt + k, 0, 16), kF2);
+            }
+    }
+    for (int k = 1; k <= c.argc; k++)
+        if ((c.flags & (1 << (k - 1))) != 0) {
+            e.movImm(x3, static_cast<int64_t>(reinterpret_cast<intptr_t>(static_cast<const uint8_t*>(c.constants) + static_cast<size_t>(c.x[k - 1]) * Lay::kValueSize)));
+            e.loadQ(kF2, at(x3));
+            e.storeQ(slotAt(e, c.calleeAt + k, 0, 16), kF2);
+        }
+    e.load(x1, ctx(offsetof(RegionContext, leftCount)));
+    e.load(x2, at(x1));
+    e.movImm(x3, static_cast<int64_t>(sizeof(NativeLeft)));
+    e.mul(x4, x2, x3);
+    e.load(x5, ctx(offsetof(RegionContext, left)));
+    e.alu(Enc::Add, x4, x4, x5);
+    e.movImm(x3, static_cast<int64_t>(reinterpret_cast<intptr_t>(c.closure)));
+    e.store(at(x4, static_cast<int32_t>(offsetof(NativeLeft, closure))), x3);
+    addressOf(e, x3, kBase, slotOffset(c.calleeAt));
+    e.store(at(x4, static_cast<int32_t>(offsetof(NativeLeft, base))), x3);
+    const uint64_t out = static_cast<uint64_t>(st.slot2) | (uint64_t{1} << kOutInlined) | (static_cast<uint64_t>(c.s) << kOutCallSlot);
+    e.movImm(x3, static_cast<int64_t>(out));
+    e.store(at(x4, static_cast<int32_t>(offsetof(NativeLeft, out))), x3);
+    addK(e, x2, x2, 1);
+    e.store(at(x1), x2);
+    return true;
+}
+
+// Bodies put in place as the caller's code itself (emitter plan part 7.2), as steps_x64.cpp's: the
+// scratch registers alone (kAddr, kScratch, kScratch2).
+STEP(inroom) {
+    e.load(kScratch, ctxAt(e, p, offsetof(RegionContext, callsLeft)));
+    cmpK(e, kScratch, 0);
+    e.jump(LE, exit());
+    addressOf(e, kScratch, kBase, slotOffset(st.slot));
+    e.load(kScratch2, ctxAt(e, p, offsetof(RegionContext, stackEnd)));
+    e.cmp(kScratch, kScratch2);
+    e.jump(HI, exit());
+    return true;
+}
+STEP(jninst) {
+    const CallInfo& c = *reinterpret_cast<const CallInfo*>(static_cast<intptr_t>(st.ki));
+    const int shared = e.label();
+    kindOf(e, kScratch, c.f);
+    cmpK(e, kScratch, Lay::kKindObj);
+    e.jump(NE, region(st.jump));
+    e.load(kScratch, slotAt(e, c.f, 8, 8));
+    e.loadByte(kScratch2, at(kScratch, Lay::kObjType));
+    cmpK(e, kScratch2, Lay::kTypeInstance);
+    e.jump(NE, region(st.jump));
+    e.loadByte(kScratch2, at(kScratch, Lay::kObjCore));
+    e.cbz(kScratch2, local(shared));
+    e.load(kAddr, ctxAt(e, p, offsetof(RegionContext, core)));
+    e.cmp(kScratch2, kAddr);
+    e.jump(NE, region(st.jump));
+    e.bind(shared);
+    return true;
+}
+STEP(jnseen) {
+    const CallInfo& c = *reinterpret_cast<const CallInfo*>(static_cast<intptr_t>(st.ki));
+    if (st.slot2 == 1 && c.cls != nullptr) {  // (after jninst: its class alone)
+        e.load(kScratch, slotAt(e, c.f, 8, 8));
+        e.load(kScratch, at(kScratch, Lay::kInstClass));
+        e.movImm(kScratch2, static_cast<int64_t>(reinterpret_cast<intptr_t>(c.cls)));
+        e.cmp(kScratch, kScratch2);
+        e.jump(NE, region(st.jump));
+        return true;
+    }
+    kindOf(e, kScratch, c.f);
+    cmpK(e, kScratch, Lay::kKindObj);
+    e.jump(NE, region(st.jump));
+    e.load(kScratch, slotAt(e, c.f, 8, 8));
+    if (c.cls == nullptr) {
+        e.movImm(kScratch2, static_cast<int64_t>(reinterpret_cast<intptr_t>(c.closure)));
+        e.cmp(kScratch, kScratch2);
+        e.jump(NE, region(st.jump));
+        return true;
+    }
+    const int shared = e.label();
+    e.loadByte(kScratch2, at(kScratch, Lay::kObjType));
+    cmpK(e, kScratch2, Lay::kTypeInstance);
+    e.jump(NE, region(st.jump));
+    e.loadByte(kScratch2, at(kScratch, Lay::kObjCore));
+    e.cbz(kScratch2, local(shared));
+    e.load(kAddr, ctxAt(e, p, offsetof(RegionContext, core)));
+    e.cmp(kScratch2, kAddr);
+    e.jump(NE, region(st.jump));
+    e.bind(shared);
+    e.load(kScratch, at(kScratch, Lay::kInstClass));
+    e.movImm(kScratch2, static_cast<int64_t>(reinterpret_cast<intptr_t>(c.cls)));
+    e.cmp(kScratch, kScratch2);
+    e.jump(NE, region(st.jump));
     return true;
 }
 
@@ -2060,12 +2385,12 @@ constexpr Family kFamilies[] = {
     {"hsetbool", hsetbool}, {"hsetf", hsetf}, {"hsetnb16s", hsetnb16s}, {"hsetnb16u", hsetnb16u}, {"hsetnb32s", hsetnb32s}, {"hsetnb32u", hsetnb32u},
     {"hsetni16s", hsetni16s}, {"hsetni16u", hsetni16u}, {"hsetni32s", hsetni32s}, {"hsetni32u", hsetni32u}, {"hsetwb", hsetwb}, {"hsetwi", hsetwi},
     {"hvalpb", hvalpb}, {"hvalpf", hvalpf}, {"hvalph", hvalph}, {"hvalpi", hvalpi}, {"hvalpw", hvalpw}, {"idxf", idxf},
-    {"idxfk", idxfk}, {"idxw", idxw}, {"idxwk", idxwk}, {"inci", inci}, {"isnull", isnull}, {"iterf", iterf},
+    {"idxfk", idxfk}, {"idxw", idxw}, {"idxwk", idxwk}, {"inci", inci}, {"inl", inl}, {"inroom", inroom}, {"isnull", isnull}, {"iterf", iterf},
     {"iteri", iteri}, {"iterv", iterv}, {"jeqii", jeqii}, {"jeqik", jeqik}, {"jfalse", jfalse}, {"jgeii", jgeii},
     {"jgtfk", jgtfk}, {"jlefk", jlefk}, {"jneii", jneii}, {"jneqff", jneqff}, {"jneqfk", jneqfk}, {"jneqii", jneqii},
     {"jneqik", jneqik}, {"jngeff", jngeff}, {"jngefk", jngefk}, {"jngeii", jngeii}, {"jngeik", jngeik}, {"jngtff", jngtff},
-    {"jngtfk", jngtfk}, {"jngtii", jngtii}, {"jngtik", jngtik}, {"jnleff", jnleff}, {"jnlefk", jnlefk}, {"jnleii", jnleii},
-    {"jnleik", jnleik}, {"jnltff", jnltff}, {"jnltfk", jnltfk}, {"jnltii", jnltii}, {"jnltik", jnltik}, {"jtrue", jtrue},
+    {"jngtfk", jngtfk}, {"jngtii", jngtii}, {"jngtik", jngtik}, {"jninst", jninst}, {"jnleff", jnleff}, {"jnlefk", jnlefk}, {"jnleii", jnleii},
+    {"jnleik", jnleik}, {"jnltff", jnltff}, {"jnltfk", jnltfk}, {"jnltii", jnltii}, {"jnltik", jnltik}, {"jnseen", jnseen}, {"jtrue", jtrue},
     {"jump", jump}, {"keepl", keepl}, {"leff", leff}, {"lefk", lefk}, {"leii", leii}, {"leik", leik},
     {"loadf", loadf}, {"loadflag", loadflag}, {"loadi", loadi}, {"lookf", lookf}, {"lookw", lookw}, {"loopback", loopback},
     {"loopbackc", loopbackc}, {"loopbackn", loopbackn}, {"loopeqii", loopeqii}, {"loopeqik", loopeqik}, {"loopgeii", loopgeii}, {"loopgeik", loopgeik},
@@ -2073,7 +2398,7 @@ constexpr Family kFamilies[] = {
     {"loopneii", loopneii}, {"loopneik", loopneik}, {"ltff", ltff}, {"ltfk", ltfk}, {"ltii", ltii}, {"ltik", ltik},
     {"maxf", maxf}, {"maxi", maxi}, {"minf", minf}, {"mini", mini}, {"modi", modi}, {"modik", modik},
     {"movf", movf}, {"movi", movi}, {"mulf", mulf}, {"mulfk", mulfk}, {"mulfkr", mulfkr}, {"muli", muli},
-    {"mulik", mulik}, {"mulikr", mulikr}, {"ncall", ncall}, {"negf", negf}, {"negi", negi}, {"noflag", noflag}, {"notflag", notflag},
+    {"mulik", mulik}, {"mulikr", mulikr}, {"ncall", ncall}, {"ncallv", ncallv}, {"negf", negf}, {"negi", negi}, {"nleft", nleft}, {"noflag", noflag}, {"notflag", notflag},
     {"notnull", notnull}, {"nullslot", nullslot}, {"numf", numf}, {"ori", ori}, {"orik", orik}, {"packb", packb},
     {"poisonslot", poisonslot}, {"pushf", pushf}, {"pushi", pushi}, {"rcntae", rcntae}, {"rcntai", rcntai}, {"rcntde", rcntde},
     {"rcntdi", rcntdi}, {"ret", ret}, {"roundi", roundi}, {"safepoint", safepoint}, {"setf", setf}, {"setfalse", setfalse},

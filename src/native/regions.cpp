@@ -70,6 +70,9 @@ int32_t i32(const Ins& i, int k) {
 struct Island {};
 [[noreturn]] void island() { throw Island{}; }
 bool nativeCallsOn();  // (below: whether the SSA tier makes calls itself, part 6)
+bool bodiesOn();  // (below: whether it puts callees' bodies in place, part 7)
+// FunctionProto::nativeBody's lock: set as a function's whole region is made, read as its callers' are.
+std::mutex bodyLock;
 
 // An instruction that ends the function (a return, or a throw), where a region leaves for the VM
 // for good: what is left of the function is the VM's.
@@ -507,6 +510,13 @@ struct Region {
     bool function = false;  // a whole function's region
     // The calls the SSA tier may make itself (emitter plan part 6), by instruction: planCall's.
     std::map<int, native::CallInfo*> calls;
+    // And of those, the ones whose callee's body is put in place (emitter plan part 7): its whole region's
+    // description (FunctionProto::nativeBody), kept while this region is made.
+    std::map<const native::CallInfo*, std::shared_ptr<const ssa::Region>> bodies;
+    // A method call met by two to four classes (emitter plan part 7.3): the calls after the first, one
+    // for each class, in the order of how often each was met (each one but the last chained: another
+    // class goes on to the next).
+    std::map<int, std::vector<native::CallInfo*>> chains;
     // And those likely to be, where nothing is known of the callee yet (planCall): weighed as calls are.
     std::set<int> likelyCalls;
     std::map<int, int> topsAfterCalls;  // the top just after each such call, by the instruction after it
@@ -551,6 +561,13 @@ struct Region {
     // in every pass, as the VM fills the caches meanwhile (B84). 0, as an empty cache, where none.
     uint64_t cacheSeen(int cache) const {
         return seen != nullptr && cache >= 0 && static_cast<size_t>(cache) < seen->caches.size() ? seen->caches[static_cast<size_t>(cache)] : 0;
+    }
+    // The classes method call `cache` met (emitter plan part 7.1), the most often first; `many`: a fifth came.
+    const std::vector<NativeSeen::CallClass>* callClassesSeen(int cache, bool& many) const {
+        many = seen != nullptr && seen->manyClasses.count(static_cast<uint32_t>(cache)) != 0;
+        if (seen == nullptr) return nullptr;
+        auto c = seen->callClasses.find(static_cast<uint32_t>(cache));
+        return c == seen->callClasses.end() ? nullptr : &c->second;
     }
     // The frame's slot, as it was; null where it is not known.
     const Value* frameAt(int slot) const {
@@ -710,6 +727,7 @@ struct Region {
     }
     bool planning(int i) {
         calls.erase(i);  // (decided afresh each time the analysis comes here: by what it knows now)
+        chains.erase(i);
         likelyCalls.erase(i);
         callResults.erase(i);
         return nativeCallsOn();
@@ -721,23 +739,173 @@ struct Region {
         planFor(s, x, i, asClosure(*v), nullptr, 18, 14);
     }
     void planInvoke(const State& s, const Ins& x, int i, const Value& name) {
-        if (!planning(i)) return;
-        const Value* v = knownValue(s, u8(x, 1));
-        if (v == nullptr || !v->isObjType(ObjType::Instance) || !name.isObjType(ObjType::String)) return;
-        const ObjClass* const cls = asInstance(*v)->cls;
+        if (!planning(i) || !name.isObjType(ObjType::String)) return;
         const ObjString* const method = asString(name);
+        bool many = false;
+        const auto* met = callClassesSeen(u16(x, 12), many);
+        // The classes: those the call met where it kept them, the most often first (emitter plan parts
+        // 7.1 and 7.3), else that of the object in the receiver's slot as the region is made.
+        // (Met by more than four: none, the call the VM's; a guess from the frame would miss on most calls.)
+        std::vector<const ObjClass*> classes;
+        if (many) {
+        } else if (met != nullptr && !met->empty()) {
+            for (const NativeSeen::CallClass& c : *met) classes.push_back(c.cls);
+        } else if (const Value* v = knownValue(s, u8(x, 1)); v != nullptr && v->isObjType(ObjType::Instance)) {
+            classes.push_back(asInstance(*v)->cls);
+        }
+        static const bool traceCalls = std::getenv("WW_TRACE_CALLS") != nullptr;
+        if (traceCalls) {
+            std::string list;
+            if (met != nullptr)
+                for (const NativeSeen::CallClass& c : *met) list += " " + c.cls->name->utf8() + "x" + std::to_string(c.count);
+            std::fprintf(stderr, "classes at %s %u (.%s):%s%s\n", f.name.c_str(), x.at, method->utf8().c_str(), list.empty() ? " none kept" : list.c_str(),
+                         many ? " and more" : "");
+        }
         // (A name open to this code, as the VM's RInvoke finds it: InvokeOwn's, or one not restricted.)
         if ((method->restricted & 1) != 0 && (u8(x, 5) & 16) == 0) return;
-        const Value* found = cls->methods.find(method);
-        if (found == nullptr || !found->isObjType(ObjType::Closure)) return;
-        planFor(s, x, i, asClosure(*found), cls, 22, 18);
+        // Met by more than four classes (part 7.4): a call through a table of each class's method, where the
+        // region is made again from its counts (in the one made first, weighed as such a call).
+        if (many) {
+            auto all = seen != nullptr ? seen->manyClassesMet.find(u16(x, 12)) : decltype(seen->manyClassesMet.end()){};
+            if (seen == nullptr || all == seen->manyClassesMet.end()) return;
+            // (Weighed so only where some class's method has code of its own to call: where none has, a call
+            // through the table would be the VM's every time, and a loop of it as quick left to the VM; toww's
+            // VirtualMachine.runFast, 2026-11-29.)
+            if (counting) {
+                if (tableCallees(x, method, all->second, false) > 0) {
+                    likelyCalls.insert(i);
+                    topsAfterCalls[i + 1] = u8(x, 2);
+                }
+            } else {
+                planTable(s, x, i, method, all->second);
+            }
+            return;
+        }
+        // Its loop's regions made again three times for the classes their calls met (7.3): the general form for
+        // good, the classes met so far in its table (others a miss, which no longer makes it again).
+        if (!counting && !classes.empty() && classesSettled()) {
+            planTable(s, x, i, method, classes);
+            return;
+        }
+        // (No class known yet, in the region made first, before the call has run: no call weighed. Weighed as
+        // one, a loop whose call no class's code may take is made a region the VM leaves at each call: toww's
+        // VirtualMachine.runFast 9% slower, 2026-11-29.)
+        for (const ObjClass* cls : classes) {
+            const Value* found = cls->methods.find(method);
+            if (found == nullptr || !found->isObjType(ObjType::Closure)) continue;
+            planFor(s, x, i, asClosure(*found), cls, 22, 18);
+            if (likelyCalls.count(i) != 0) break;  // (weighed as a call: no more to plan)
+        }
+        // Each call in the chain but the last goes on to the next where another class came (7.3).
+        if (auto chain = chains.find(i); chain != chains.end() && !chain->second.empty()) {
+            calls.at(i)->chained = true;
+            for (size_t k = 0; k + 1 < chain->second.size(); k++) chain->second[k]->chained = true;
+        }
+    }
+    // Whether this loop's regions were made again three times for the classes their method calls met (7.3):
+    // FunctionProto::nativeClassRemakes, which the VM writes (read whole).
+    bool classesSettled() const {
+        if (function || ins.empty()) return false;
+        auto& made = const_cast<std::vector<uint8_t>&>(f.nativeClassRemakes);
+        for (size_t k = 0; k < f.nativeHeads.size() && k < made.size(); k++)
+            if (f.nativeHeads[k] == ins[0].at) return std::atomic_ref<uint8_t>(made[k]).load(std::memory_order_relaxed) >= 3;
+        return false;
+    }
+    // A method call met by more than four classes (emitter plan part 7.4): part 6's call, its callee found by
+    // the object's class's number in a table of each class the call met whose method native code may call,
+    // made here and never changed (CallInfo::table); a class not in it a miss, the region made again past the
+    // limit with the classes met by then.
+    // How many of the classes `met` have a method `method` native code could call now: callable, of the call's
+    // arguments, with code of its own published (FunctionProto::nativeCallCode).
+    // (`withCode` false: those that may have code of their own yet, callable and not taken out for good.)
+    int tableCallees(const Ins& x, const ObjString* method, const std::vector<const ObjClass*>& met, bool withCode = true) const {
+        int n = 0;
+        for (const ObjClass* cls : met) {
+            const Value* found = cls->callId != 0 ? cls->methods.find(method) : nullptr;
+            if (found == nullptr || !found->isObjType(ObjType::Closure)) continue;
+            FunctionProto& p = *const_cast<FunctionProto*>(asClosure(*found)->proto);
+            if (p.nativeCallable && p.arity == u8(x, 4) && p.nativeContextSlot > 0 && p.nativeCallDropped == 0 &&
+                (!withCode || std::atomic_ref<void*>(p.nativeCallCode).load(std::memory_order_acquire) != nullptr))
+                n++;
+        }
+        return n;
+    }
+    void planTable(const State& s, const Ins& x, int i, const ObjString* method, const std::vector<const ObjClass*>& met) {
+        if (f.nativeContextSlot <= 0 || tableCallees(x, method, met, false) == 0) return;
+        const int argc = u8(x, 4), flags = u8(x, 5) & 15;
+        for (int back = 1; back <= 2 && i - back >= 0; back++) {
+            const Op before = ins[static_cast<size_t>(i - back)].op;
+            if (before == Op::WithTypes || before == Op::WithDestinationAt || before == Op::WithFrameDestination || before == Op::WithPlace ||
+                before == Op::WithRefResult)
+                return;
+        }
+        std::vector<native::CallTableEntry> entries;
+        uint16_t returned = 0;
+        bool sameReturn = true;
+        for (const ObjClass* cls : met) {
+            const Value* found = cls->callId != 0 ? cls->methods.find(method) : nullptr;
+            if (found == nullptr || !found->isObjType(ObjType::Closure)) continue;
+            ObjClosure* const closure = asClosure(*found);
+            FunctionProto& p = *const_cast<FunctionProto*>(closure->proto);
+            if (!p.nativeCallable || p.arity != argc || p.nativeContextSlot <= 0 || p.nativeCallDropped != 0) continue;
+            native::CallTableEntry e;
+            bool fits = true;
+            for (const auto& [slot, type] : p.nativeParamChecks) {
+                if (slot < 1 || slot > argc) {
+                    fits = false;
+                    break;
+                }
+                const int k = slot - 1;
+                const uint8_t kind = static_cast<uint8_t>(type == kTypeInt ? ValueKind::Int : type == kTypeFloat ? ValueKind::Float : ValueKind::Bool);
+                if ((flags & (1 << k)) != 0 && static_cast<uint8_t>(constant(u8(x, 6 + k)).kind) != kind) fits = false;
+                e.kinds[k] = (flags & (1 << k)) != 0 ? 0 : kind;
+            }
+            if (!fits) continue;
+            e.id = cls->callId;
+            e.closure = closure;
+            e.code = &p.nativeCallCode;
+            e.made = &p.nativeCallsMade;
+            e.dropped = &p.nativeCallDropped;
+            e.upvalues = closure->upvalues.data();
+            e.context = p.nativeContextSlot;
+            e.end = p.nativeContextSlot + kNativeContextSlots;
+            const uint16_t k = returnedKind(p);
+            if (!entries.empty() && k != returned) sameReturn = false;
+            returned = k;
+            entries.push_back(e);
+        }
+        if (entries.empty()) return;
+        uint32_t size = 16;
+        while (size < 4 * entries.size() && size < 4096) size *= 2;
+        auto* table = new native::CallTableEntry[size];  // (kept as long as the region's code is, as its CallInfo)
+        for (const native::CallTableEntry& e : entries)
+            if (table[e.id & (size - 1)].id == 0) table[e.id & (size - 1)] = e;
+        native::CallInfo* const call = new native::CallInfo;
+        call->missed = static_cast<uint64_t>(x.at) | (static_cast<uint64_t>(s.top) << 32) | (uint64_t{1} << 48) | (uint64_t{1} << native::kOutClassMiss);
+        call->f = u8(x, 1), call->s = u8(x, 3), call->a = u8(x, 0), call->argc = argc;
+        call->flags = static_cast<uint8_t>(flags);
+        for (int k = 0; k < argc; k++) call->x[k] = static_cast<uint8_t>(u8(x, 6 + k));
+        call->constants = f.constants.data();
+        call->calleeAt = f.nativeContextSlot + kNativeContextSlots;
+        const uint32_t resume = call->a == call->s ? static_cast<uint32_t>(x.o - f.run.data()) + 22u : static_cast<uint32_t>(i32(x, 18));
+        call->left = static_cast<uint64_t>(resume) | (static_cast<uint64_t>(u8(x, 2)) << 32) | (uint64_t{1} << native::kOutLeft);
+        call->table = table;
+        call->tableMask = size - 1;
+        static const bool traceCalls = std::getenv("WW_TRACE_CALLS") != nullptr;
+        if (traceCalls) std::fprintf(stderr, "call planned: %s at %u through a table of %zu methods\n", f.name.c_str(), x.at, entries.size());
+        topsAfterCalls[i + 1] = u8(x, 2);
+        if (sameReturn && returned != 0) callResults[i] = returned;
+        calls[i] = call;
     }
     // `size`: the instruction's operands (where the VM goes on after it); `resumeAt`: its resume's.
     void planFor(const State& s, const Ins& x, int i, ObjClosure* closure, const ObjClass* cls, int size, int resumeAt) {
         if (f.nativeContextSlot <= 0) return;
         const int argc = u8(x, 4), flags = u8(x, 5) & 15;
         FunctionProto& p = *const_cast<FunctionProto*>(closure->proto);
-        if (p.nativeCallDropped != 0) return;  // (no callee's any more: the VM's call, as before part 6)
+        if (p.nativeCallDropped != 0) {  // (no callee's any more: the VM's call, as before part 6)
+            if (std::getenv("WW_TRACE_CALLS") != nullptr) std::fprintf(stderr, "no call planned at %s %u: %s dropped\n", f.name.c_str(), x.at, p.name.c_str());
+            return;
+        }
         // A function not yet run (its run code not made: a loop's region made first, as the loop starts,
         // before its first call), or this region the one made first (it counts, the first tier's, which
         // leaves at each call): the call likely one a region made again will make itself. Weighed as the
@@ -748,6 +916,10 @@ struct Region {
                 topsAfterCalls[i + 1] = u8(x, 2);
                 if (const uint16_t k = returnedKind(p); k != 0) callResults[i] = k;
             }
+            static const bool traceLikely = std::getenv("WW_TRACE_CALLS") != nullptr;
+            if (traceLikely)
+                std::fprintf(stderr, "likely call at %s %u of %s: %s (argc %d arity %d run %d callable %d)\n", f.name.c_str(), x.at, p.name.c_str(),
+                             likelyCalls.count(i) != 0 ? "weighed" : "not", argc, p.arity, p.run.empty() ? 0 : 1, p.nativeCallable ? 1 : 0);
             return;
         }
         if (!p.nativeCallable || argc != p.arity || p.nativeContextSlot <= 0) return;
@@ -782,7 +954,7 @@ struct Region {
         call->code = &p.nativeCallCode;
         call->made = &p.nativeCallsMade;
         call->dropped = &p.nativeCallDropped;
-        call->missed = static_cast<uint64_t>(x.at) | (static_cast<uint64_t>(s.top) << 32) | (uint64_t{1} << 48);
+        call->missed = static_cast<uint64_t>(x.at) | (static_cast<uint64_t>(s.top) << 32) | (uint64_t{1} << 48) | (uint64_t{1} << native::kOutClassMiss);
         call->upvalues = closure->upvalues.data();
         call->f = u8(x, 1), call->s = u8(x, 3), call->a = u8(x, 0), call->argc = argc;
         call->flags = static_cast<uint8_t>(flags);
@@ -801,7 +973,14 @@ struct Region {
         if (traceCalls) std::fprintf(stderr, "call planned: %s at %u calls %s\n", f.name.c_str(), x.at, p.name.c_str());
         topsAfterCalls[i + 1] = u8(x, 2);  // (T: the result at S, below it, whatever A is)
         if (const uint16_t k = returnedKind(p); k != 0) callResults[i] = k;
-        calls[i] = call;
+        if (calls.count(i) != 0) chains[i].push_back(call);  // (another class of a method call: 7.3)
+        else calls[i] = call;
+        // Its body put in place (emitter plan part 7), where the callee's whole region was taken by the
+        // SSA tier: the call's check, then the body, in place of the call.
+        if (bodiesOn()) {
+            std::lock_guard<std::mutex> hold(bodyLock);
+            if (p.nativeBody != nullptr) bodies[call] = p.nativeBody;
+        }
     }
     const ObjClass* madeValue(const State& s, int callee, int argc, int i) const {
         const Value* v = knownValue(s, callee);
@@ -8634,6 +8813,8 @@ struct Region {
                     x.call = call->second;
                     x.resumeIns = static_cast<int>(i) + 1;
                     ways.insert(x.resumeIns);
+                    if (auto chain = chains.find(static_cast<int>(i)); chain != chains.end())
+                        for (const native::CallInfo* more : chain->second) x.more.emplace_back(more, -1);
                 }
             }
             out.ins.push_back(std::move(x));
@@ -8657,6 +8838,128 @@ struct Region {
         out.floatRegisters = kFloatRegisters;
         out.flagRegister = kFlagRegister;
         out.flagSlot = kFlagSlot;
+        // The callees' bodies put in place (emitter plan part 7): each joined after the caller's
+        // instructions, its own registers numbered from its own place below the caller's.
+        int own = 0;
+        const size_t callers = out.ins.size();
+        static const bool traceCalls = std::getenv("WW_TRACE_CALLS") != nullptr;
+        static const bool flowing = [] {
+            const char* asked = std::getenv("WW_INLINE_FLOW");
+            return asked == nullptr || std::string(asked) != "0";
+        }();
+        for (size_t i = 0; i < callers; i++) {
+            if (out.ins[i].call == nullptr || out.ins[i].resumeIns < 0) continue;
+            // (Each call of the chain in turn, the first's then the others': 7.3.)
+            std::vector<const void*> chain{out.ins[i].call};
+            for (const auto& more : out.ins[i].more) chain.push_back(more.first);
+            // As the caller's code itself (7.2), where every call of the chain has a body that may be so; else
+            // each body gone into from the call's way out, after it has written the caller's frame back.
+            bool flow = flowing && !out.ins[i].exits.empty();
+            for (const void* call : chain) {
+                auto body = bodies.find(static_cast<const native::CallInfo*>(call));
+                const bool can = flow && body != bodies.end() && ssa::canFlow(out, static_cast<int>(i), *body->second, call);
+                if (flow && !can && traceCalls)
+                    std::fprintf(stderr, "body not as its code at %s %u: %s\n", f.name.c_str(), ins[i].at, body == bodies.end() ? "a class with no body" : ssa::flowRefused.c_str());
+                flow = can;
+            }
+            const ssa::Exit written = out.ins[i].exits.empty() ? ssa::Exit{} : out.ins[i].exits[0];
+            std::vector<int> starts(chain.size(), -1);
+            std::vector<ssa::Step> argChecks;
+            for (size_t k = 0; k < chain.size(); k++) {
+                const void* const call = chain[k];
+                auto body = bodies.find(static_cast<const native::CallInfo*>(call));
+                if (body == bodies.end()) continue;
+                const native::CallInfo& c = *static_cast<const native::CallInfo*>(call);
+                std::string why;
+                // (Ten million apart, past the first tier's own, which reach -1000000 less as many as it renamed: a
+                // body's -2 made -1000002 was the caller's own value, 2026-11-29, tools/fuzz/fuzz.ww --methods.)
+                own -= 10000000;
+                int at = -1;
+                const bool put = ssa::putInPlace(out, static_cast<int>(i), out.ins[i].resumeIns, *body->second, c.calleeAt, c.s, c.a, call, own, at, why,
+                                                 flow ? &written : nullptr, &argChecks);
+                if (put) starts[k] = at;
+                if (put && k == 0 && !flow) out.ins[i].inlineIns = at;
+                if (put && k > 0 && !flow) out.ins[i].more[k - 1].second = at;
+                if (traceCalls)
+                    std::fprintf(stderr, "body %s at %s %u (%s)%s%s%s\n", put ? "put in place" : "not put in place", f.name.c_str(), ins[i].at,
+                                 c.cls != nullptr ? static_cast<const ObjClass*>(c.cls)->name->utf8().c_str() : "function", put && flow ? ", as its code" : "",
+                                 put ? "" : ": ", why.c_str());
+            }
+            if (!flow) continue;
+            // The call made into steps of the caller's own: room for a callee's VM frame (else the VM's call by its
+            // way out), then each class's check in turn, on into its body; another class still, a miss.
+            int64_t room = 0;
+            for (const void* call : chain) {
+                const native::CallInfo& c = *static_cast<const native::CallInfo*>(call);
+                room = std::max(room, c.calleeAt + c.calleeEnd);
+            }
+            ssa::Exit missed = written;
+            missed.miss = true;
+            missed.classMiss = true;
+            const int checks = static_cast<int>(out.ins.size());  // (the second class's check on, an instruction each)
+            const bool methods = std::all_of(chain.begin(), chain.end(), [](const void* call) { return static_cast<const native::CallInfo*>(call)->cls != nullptr; });
+            std::vector<ssa::Instruction> more;
+            for (size_t k = 0; k < chain.size(); k++) {
+                ssa::Instruction made;
+                ssa::Instruction& x = k == 0 ? out.ins[i] : made;
+                if (k == 0) {
+                    // What the call's way out writes back, written here first: the code after the call reads the
+                    // frame as the VM's call would have left it, written back (a copy made in fact only there, a
+                    // number loaded afresh where it is read; 2026-11-29, tools/fuzz/fuzz.ww --methods: `c` pushed
+                    // for `c.n = h0(h0(..), ..)` never made, and c.n set on an int).
+                    x.steps = written.stores;
+                    ssa::Step inRoom;
+                    inRoom.stem = "inroom";
+                    inRoom.slot = room;
+                    inRoom.exit = 0;
+                    x.steps.push_back(inRoom);
+                    // (The arguments the bodies load from the caller's slots, checked as their ways in would: else the VM's call.)
+                    for (ssa::Step check : argChecks) {
+                        check.exit = 0;
+                        x.steps.push_back(check);
+                    }
+                    // (A method's: its receiver an object of a class this core may use, checked once; each class's
+                    // check then compares its class alone.)
+                    if (methods) {
+                        x.exits.push_back(missed);
+                        ssa::Step instance;
+                        instance.stem = "jninst";
+                        instance.ki = static_cast<int64_t>(reinterpret_cast<intptr_t>(chain[0]));
+                        instance.jumpExit = static_cast<int>(x.exits.size()) - 1;
+                        x.steps.push_back(instance);
+                    }
+                } else {
+                    x.at = out.ins[i].at;
+                    x.known = true;
+                }
+                ssa::Step seen;
+                seen.stem = "jnseen";
+                seen.ki = static_cast<int64_t>(reinterpret_cast<intptr_t>(chain[k]));
+                seen.slot2 = methods ? 1 : 0;
+                if (k + 1 < chain.size()) {
+                    seen.jumpTo = checks + static_cast<int>(k);
+                } else {
+                    x.exits.push_back(missed);
+                    seen.jumpExit = static_cast<int>(x.exits.size()) - 1;
+                }
+                x.steps.push_back(seen);
+                ssa::Step on;
+                on.stem = "jump";
+                on.jumpTo = starts[k];
+                x.steps.push_back(on);
+                x.fallsThrough = false;
+                if (k > 0) more.push_back(std::move(made));
+            }
+            out.ins[i].call = nullptr;
+            out.ins[i].inlineIns = -1;
+            out.ins[i].more.clear();
+            for (ssa::Instruction& x : more) {
+                out.ins.push_back(std::move(x));
+                out.perRound.push_back(-1);
+            }
+        }
+        static const char* const describing = std::getenv("WW_DUMP_DESCRIPTION");
+        if (describing != nullptr && (f.name == describing || std::strcmp(describing, "*") == 0)) std::fprintf(stderr, "%s", ssa::describe(out).c_str());
         return out;
     }
 
@@ -9082,6 +9385,14 @@ bool nativeCallsOn() {
     }();
     return !off && (ssa::mode() == ssa::Mode::On || ssa::mode() == ssa::Mode::Only || ssa::mode() == ssa::Mode::Compare);
 }
+// Bodies put in place (emitter plan part 7): with native calls, unless WW_INLINE=0.
+bool bodiesOn() {
+    static const bool off = [] {
+        const char* asked = std::getenv("WW_INLINE");
+        return asked != nullptr && std::string(asked) == "0";
+    }();
+    return !off && nativeCallsOn();
+}
 bool mayDo(const FunctionProto& f, const Ins& x) {
     if (x.op == Op::RInvoke && u8(x, 4) == 1 && u16(x, 10) < f.constants.size()) {
         const Value& name = f.constants[u16(x, 10)];
@@ -9260,6 +9571,10 @@ void makeRegionsTimed(FunctionProto& f, const NativeSeen& seen, uint32_t head, s
         }
         // At a glance, before the analysis: a loop that starts with an instruction no region does,
         // or has too many of them for what it would do itself (Region::worthIt), stays the VM's.
+        // A whole function too small to be worth a region of its own, every instruction one a region
+        // does, a call of which native code may make: no code of its own, but its region described all
+        // the same, kept for callers' regions to put its body in place (emitter plan part 7).
+        bool bodyOnly = false;
         {
             int can = 0, cannot = 0;
             const std::vector<bool> ending = endingRuns(c.last - c.first + 1, [&](int i) { return all[static_cast<size_t>(c.first + i)].op; });
@@ -9274,10 +9589,16 @@ void makeRegionsTimed(FunctionProto& f, const NativeSeen& seen, uint32_t head, s
                 (may ? can : cannot)++;
             }
             if (!mayDo(f, all[static_cast<size_t>(c.first)]) || can < (function ? 8 : 3) || cannot * 6 > can) {
-                if (dumping)
-                    std::fprintf(stderr, "== %s: no region for the loop at %u: %d of its instructions the VM's, %d a region's\n", f.name.c_str(),
-                                 all[static_cast<size_t>(c.first)].at, cannot, can);
-                continue;
+                bodyOnly = function && bodiesOn() && f.nativeCallable && cannot == 0 && can >= 1 && mayDo(f, all[static_cast<size_t>(c.first)]);
+                if (dumping && bodyOnly)
+                    std::fprintf(stderr, "== %s: no region of its own for the function at %u (%d instructions): its body described, for callers\n", f.name.c_str(),
+                                 all[static_cast<size_t>(c.first)].at, can);
+                if (!bodyOnly) {
+                    if (dumping)
+                        std::fprintf(stderr, "== %s: no region for the loop at %u: %d of its instructions the VM's, %d a region's\n", f.name.c_str(),
+                                     all[static_cast<size_t>(c.first)].at, cannot, can);
+                    continue;
+                }
             }
         }
         if (c.last - c.first > 600) {
@@ -9325,7 +9646,7 @@ void makeRegionsTimed(FunctionProto& f, const NativeSeen& seen, uint32_t head, s
             lap(0);
             r.analyse(headTop->second);
             lap(1);
-            if (!r.worthIt()) refuse("too little done between what the VM does");
+            if (!bodyOnly && !r.worthIt()) refuse("too little done between what the VM does");
             r.lookAtListsOnce();
             r.allowRoom();
             r.findLive();
@@ -9363,11 +9684,31 @@ void makeRegionsTimed(FunctionProto& f, const NativeSeen& seen, uint32_t head, s
             // VM goes into that one (VM::nativeEnter). WW_SSA=only: the SSA tier's alone.
             std::vector<std::string> names;
             std::vector<std::pair<uint32_t, void*>> ways, behind;
+            // A body described for callers alone (emitter plan part 7): kept, no code made.
+            if (bodyOnly) {
+                if (r.prologue.empty() && r.bodies.empty() && !r.counting) {
+                    auto described = std::make_shared<ssa::Region>(r.forSsa());
+                    std::lock_guard<std::mutex> hold(bodyLock);
+                    f.nativeBody = std::move(described);
+                }
+                break;
+            }
             const bool bySsa = (ssa::mode() == ssa::Mode::On || ssa::mode() == ssa::Mode::Only || ssa::mode() == ssa::Mode::Compare) && !r.counting;
             const bool writesFrameOnly = r.frameOnly();
-            if (bySsa) ways = part(4, [&] { return ssa::make(r.forSsa(), dumping, dumping ? &names : nullptr); });
-            else if (ssa::mode() != ssa::Mode::Off) ssa::take(r.forSsa(), dumping);
+            std::shared_ptr<ssa::Region> described;
+            if (bySsa) {
+                described = std::make_shared<ssa::Region>(r.forSsa());
+                ways = part(4, [&] { return ssa::make(*described, dumping, dumping ? &names : nullptr); });
+            } else if (ssa::mode() != ssa::Mode::Off) {
+                ssa::take(r.forSsa(), dumping);
+            }
             const bool madeBySsa = !ways.empty();  // (else the first tier's, below)
+            // A whole function's region that part 6's calls enter: its description kept, for callers' regions
+            // to put the body in place (emitter plan part 7); none of its own put in place in it.
+            if (madeBySsa && f.nativeCallable && ways[0].first == f.nativeCallHead && r.prologue.empty() && r.bodies.empty()) {
+                std::lock_guard<std::mutex> hold(bodyLock);
+                f.nativeBody = described;
+            }
             auto firstTier = [&] {
                 // (Colouring, spilling and liveness again timed together, as part 0, for WW_TIME_NATIVE.)
                 const bool given = part(0, [&] {
@@ -9530,6 +9871,7 @@ bool findLoops(FunctionProto& f) {
         at += kThreaded + size;
     }
     f.nativeArrivals.assign(f.nativeHeads.size(), 0);
+    f.nativeClassRemakes.assign(f.nativeHeads.size(), 0);
     return !f.nativeHeads.empty() || f.nativeCallHead != UINT32_MAX;
 }
 
@@ -9552,6 +9894,36 @@ std::unique_ptr<NativeSeen> takeSeen(const FunctionProto& f, const Value* frame,
         s.caches.resize(f.cacheCount);
         for (size_t c = 0; c < f.cacheCount; c++) s.caches[c] = f.caches[c].load(std::memory_order_relaxed);
     }
+    // The classes each method call met (emitter plan part 7.1), found by their numbers while the VM
+    // waits (a class freed takes its number out), kept as roots while the making reads them.
+    if (const FunctionProto::CallClasses* all = f.callClasses.at.load(std::memory_order_acquire); all != nullptr)
+        for (uint32_t c = 0; c < f.cacheCount; c++) {
+            const uint64_t ids = all[c].ids.load(std::memory_order_relaxed), counts = all[c].counts.load(std::memory_order_relaxed);
+            if (ids == 0) continue;
+            if ((ids >> 63) != 0) {
+                s.manyClasses.insert(c);
+                if (const std::atomic<uint16_t>* set = all[c].many.load(std::memory_order_acquire); set != nullptr) {
+                    std::vector<const ObjClass*>& met = s.manyClassesMet[c];
+                    for (uint32_t k = 0; k < FunctionProto::CallClasses::kManyClasses; k++) {
+                        const uint16_t id = set[k].load(std::memory_order_relaxed);
+                        ObjClass* const cls = id != 0 ? classesByCallId[id].load(std::memory_order_acquire) : nullptr;
+                        if (cls == nullptr) continue;
+                        met.push_back(cls);
+                        s.roots.push_back(Value::object(cls));
+                    }
+                }
+            }
+            std::vector<NativeSeen::CallClass> met;
+            for (int k = 0; k < 4; k++) {
+                const uint32_t id = static_cast<uint32_t>((ids >> (16 * k)) & 0x7FFF);
+                ObjClass* const cls = id != 0 ? classesByCallId[id].load(std::memory_order_acquire) : nullptr;
+                if (cls == nullptr) continue;
+                met.push_back(NativeSeen::CallClass{cls, static_cast<uint32_t>((counts >> (16 * k)) & 0xFFFF)});
+                s.roots.push_back(Value::object(cls));
+            }
+            std::stable_sort(met.begin(), met.end(), [](const NativeSeen::CallClass& a, const NativeSeen::CallClass& b) { return a.count > b.count; });
+            if (!met.empty()) s.callClasses[c] = std::move(met);
+        }
     // What the function's code reads: fields by name (GetProp, GetOwn: the slow ways of the R
     // instructions too), globals, bare names (GetImplicit, InvokeImplicit).
     std::vector<const ObjString*> names, bare;

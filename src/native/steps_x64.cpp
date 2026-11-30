@@ -641,6 +641,7 @@ STEP(safepoint) {
 STEP(ncall) {
     const CallInfo& c = *reinterpret_cast<const CallInfo*>(static_cast<intptr_t>(st.ki));
     const int slow = e.label(), left = e.label(), missed = e.label(), none = e.label();
+    const int other = c.chained ? slow : missed;  // (another function or class: a chained call goes on to the next, 7.3)
     const int64_t to = c.calleeAt;  // the callee's frame, in the caller's slots
     auto ctx = [&](size_t offset) { return contextAt(p, offset); };
     auto callee = [&](size_t offset) { return slotAt(to + c.calleeContext, static_cast<int>(offset)); };
@@ -648,16 +649,16 @@ STEP(ncall) {
     // saw, shared or this core's (as the VM's RInvoke takes it): a miss where not. Then the callee's
     // code: where there is none, a miss where it was taken away for good, else the VM's call.
     e.cmpByteImm(slotAt(c.f), Lay::kKindObj);
-    e.jump(NE, local(missed));
+    e.jump(NE, local(other));
     if (c.cls == nullptr) {
         e.movImm64(rcx, static_cast<int64_t>(reinterpret_cast<intptr_t>(c.closure)));
         e.aluLoad(Enc::Cmp, rcx, slotAt(c.f, 8));
-        e.jump(NE, local(missed));
+        e.jump(NE, local(other));
     } else {
         const int shared = e.label();
         e.load(r9, slotAt(c.f, 8));
         e.cmpByteImm(at(r9, Lay::kObjType), Lay::kTypeInstance);
-        e.jump(NE, local(missed));
+        e.jump(NE, local(other));
         e.loadByte(r8, at(r9, Lay::kObjCore));
         e.test(r8, r8);
         e.jump(E, local(shared));
@@ -666,7 +667,7 @@ STEP(ncall) {
         e.bind(shared);
         e.movImm64(rcx, static_cast<int64_t>(reinterpret_cast<intptr_t>(c.cls)));
         e.aluLoad(Enc::Cmp, rcx, at(r9, Lay::kInstClass));
-        e.jump(NE, local(missed));
+        e.jump(NE, local(other));
     }
     e.movImm64(rax, static_cast<int64_t>(reinterpret_cast<intptr_t>(c.code)));
     e.load(rax, at(rax));
@@ -771,6 +772,326 @@ STEP(ncall) {
     e.movImm64(rax, static_cast<int64_t>(c.missed));
     e.ret();
     e.bind(slow);
+    return true;
+}
+// A method call met by more than four classes (emitter plan part 7.4), after a call island's stores: ncall's
+// call, its callee found by the object's class's number in the call's table (CallInfo::table, a place each:
+// CallTableEntry), its code, its arguments' kinds, its frame's room and its context's place read there. An
+// object of a class not in the table (or another's place) a miss; no object of a class this core may use,
+// the VM's call. (r11: the table's place; r10: the callee's context; the rest as ncall's.)
+STEP(ncallv) {
+    const CallInfo& c = *reinterpret_cast<const CallInfo*>(static_cast<intptr_t>(st.ki));
+    const int slow = e.label(), left = e.label(), missed = e.label(), none = e.label(), shared = e.label();
+    const int64_t to = c.calleeAt;
+    auto ctx = [&](size_t offset) { return contextAt(p, offset); };
+    auto place = [&](size_t offset) { return at(r11, static_cast<int32_t>(offset)); };
+    // The place of the class of the object in slot f (r8 its number): r11.
+    auto placeOf = [&] {
+        e.load(r9, slotAt(c.f, 8));
+        e.load(r9, at(r9, Lay::kInstClass));
+        e.loadWord16(r8, at(r9, Lay::kClassCallId));
+        e.mov(r11, r8);
+        e.aluImm(Enc::And, r11, static_cast<int32_t>(c.tableMask));
+        e.imulImm(r11, r11, static_cast<int32_t>(sizeof(CallTableEntry)));
+        e.movImm64(r9, static_cast<int64_t>(reinterpret_cast<intptr_t>(c.table)));
+        e.alu(Enc::Add, r11, r9);
+    };
+    e.cmpByteImm(slotAt(c.f), Lay::kKindObj);
+    e.jump(NE, local(slow));
+    e.load(r9, slotAt(c.f, 8));
+    e.cmpByteImm(at(r9, Lay::kObjType), Lay::kTypeInstance);
+    e.jump(NE, local(slow));
+    e.loadByte(r8, at(r9, Lay::kObjCore));
+    e.test(r8, r8);
+    e.jump(E, local(shared));
+    e.aluLoad(Enc::Cmp, r8, ctx(offsetof(RegionContext, core)));
+    e.jump(NE, local(slow));
+    e.bind(shared);
+    placeOf();
+    e.test(r8, r8);
+    e.jump(E, local(slow));
+    e.aluLoad(Enc::Cmp, r8, place(offsetof(CallTableEntry, id)));
+    e.jump(NE, local(missed));
+    e.load(rax, place(offsetof(CallTableEntry, code)));
+    e.load(rax, at(rax));
+    e.test(rax, rax);
+    e.jump(E, local(none));
+    for (int k = 0; k < c.argc; k++) {
+        if ((c.flags & (1 << k)) != 0) continue;  // (a constant: its kind the table's place was made for)
+        const int any = e.label();
+        e.loadByte(r8, place(offsetof(CallTableEntry, kinds) + static_cast<size_t>(k)));
+        e.test(r8, r8);
+        e.jump(E, local(any));
+        e.loadByte(r9, slotAt(c.x[k]));
+        e.alu(Enc::Cmp, r9, r8);
+        e.jump(NE, local(slow));
+        e.bind(any);
+    }
+    e.load(rdx, ctx(offsetof(RegionContext, callsLeft)));
+    e.test(rdx, rdx);
+    e.jump(LE, local(slow));
+    e.load(r8, place(offsetof(CallTableEntry, end)));
+    e.shiftImm(Enc::Shl, r8, 4);
+    e.lea(r9, slotAt(to));
+    e.alu(Enc::Add, r8, r9);
+    e.aluLoad(Enc::Cmp, r8, ctx(offsetof(RegionContext, stackEnd)));
+    e.jump(A, local(slow));
+    e.load(r8, ctx(offsetof(RegionContext, attention)));
+    e.cmpByteImm(at(r8), 0);
+    e.jump(NE, local(slow));
+    e.loadupd(xmm(14), slotAt(c.f));
+    e.storeupd(slotAt(to), xmm(14));
+    for (int k = 1; k <= c.argc; k++) {
+        const int xk = c.x[k - 1];
+        if ((c.flags & (1 << (k - 1))) != 0) {
+            e.movImm64(r9, static_cast<int64_t>(reinterpret_cast<intptr_t>(static_cast<const uint8_t*>(c.constants) + static_cast<size_t>(xk) * Lay::kValueSize)));
+            e.loadupd(xmm(14), at(r9));
+        } else {
+            e.loadupd(xmm(14), slotAt(xk));
+        }
+        e.storeupd(slotAt(to + k), xmm(14));
+    }
+    e.load(r10, place(offsetof(CallTableEntry, context)));
+    e.shiftImm(Enc::Shl, r10, 4);
+    e.lea(r9, slotAt(to));
+    e.alu(Enc::Add, r10, r9);
+    for (const size_t word : {offsetof(RegionContext, attention), offsetof(RegionContext, core), offsetof(RegionContext, band), offsetof(RegionContext, globals),
+                              offsetof(RegionContext, units), offsetof(RegionContext, vm), offsetof(RegionContext, makeBox), offsetof(RegionContext, keys),
+                              offsetof(RegionContext, makeRoom), offsetof(RegionContext, findKey), offsetof(RegionContext, setKey),
+                              offsetof(RegionContext, stackEnd), offsetof(RegionContext, left), offsetof(RegionContext, leftCount)}) {
+        e.load(r9, ctx(word));
+        e.store(at(r10, static_cast<int32_t>(word)), r9);
+    }
+    e.load(r9, place(offsetof(CallTableEntry, upvalues)));
+    e.store(at(r10, static_cast<int32_t>(offsetof(RegionContext, upvalues))), r9);
+    e.alu32(Enc::Xor, r9, r9);
+    e.store(at(r10, static_cast<int32_t>(offsetof(RegionContext, places))), r9);
+    e.dec(rdx);
+    e.store(at(r10, static_cast<int32_t>(offsetof(RegionContext, callsLeft))), rdx);
+    e.load(r9, place(offsetof(CallTableEntry, made)));
+    e.incMem(at(r9));
+    e.lea(kBase, slotAt(to));
+    e.aluImm(Enc::Sub, rsp, 8);
+    e.callReg(rax);
+    e.aluImm(Enc::Add, rsp, 8);
+    e.lea(kBase, at(kBase, -static_cast<int32_t>(to * Lay::kValueSize)));
+    // Its return, as ncall's.
+    e.mov(rcx, rax);
+    e.shiftImm(Enc::Shr, rcx, kOutReturns);
+    e.testImm(rcx, 1);
+    e.jump(E, local(left));
+    e.mov(rcx, rax);
+    e.shiftImm(Enc::Shr, rcx, 32);
+    e.aluImm(Enc::And, rcx, 0xFFFF);
+    e.shiftImm(Enc::Shl, rcx, 4);
+    e.lea(rdx, slotAt(to));
+    e.alu(Enc::Add, rdx, rcx);
+    e.cmpByteImm(at(rdx, -Lay::kValueSize), Lay::kKindRef);
+    e.jump(E, local(left));
+    e.loadupd(xmm(14), at(rdx, -Lay::kValueSize));
+    e.storeupd(slotAt(c.s), xmm(14));
+    if (c.a != c.s) e.storeupd(slotAt(c.a), xmm(14));
+    e.jump(region(st.jump));
+    // It left, as ncall's, its function the table's place's (found again: the callee may change every register).
+    e.bind(left);
+    placeOf();
+    e.load(rcx, ctx(offsetof(RegionContext, leftCount)));
+    e.load(rdx, at(rcx));
+    e.imulImm(r8, rdx, static_cast<int32_t>(sizeof(NativeLeft)));
+    e.aluLoad(Enc::Add, r8, ctx(offsetof(RegionContext, left)));
+    e.load(r9, place(offsetof(CallTableEntry, closure)));
+    e.store(at(r8, static_cast<int32_t>(offsetof(NativeLeft, closure))), r9);
+    e.lea(r9, slotAt(to));
+    e.store(at(r8, static_cast<int32_t>(offsetof(NativeLeft, base))), r9);
+    e.movImm64(r9, static_cast<int64_t>(static_cast<uint64_t>(c.s) << kOutCallSlot));
+    e.alu(Enc::Or, r9, rax);
+    e.store(at(r8, static_cast<int32_t>(offsetof(NativeLeft, out))), r9);
+    e.inc(rdx);
+    e.store(at(rcx), rdx);
+    e.movImm64(rax, static_cast<int64_t>(c.left));
+    e.ret();
+    // No code for it: a miss where it was taken away for good, the VM's call where not made yet.
+    e.bind(none);
+    e.load(r9, place(offsetof(CallTableEntry, dropped)));
+    e.cmpByteImm(at(r9), 0);
+    e.jump(E, local(slow));
+    e.bind(missed);
+    e.movImm64(rax, static_cast<int64_t>(c.missed));
+    e.ret();
+    e.bind(slow);
+    return true;
+}
+// A callee's body put in place at the call (emitter plan part 7), after a call island's stores, as
+// ncall is: the same checks of the function or the object's class (a miss where another came), the
+// callee taken out for good (a miss: its body's guesses keep failing), each argument's kind, a VM
+// frame's room for it should it leave (native levels left, the VM's stack); the function and the
+// arguments put in the callee's frame past the caller's context, where the body reads them; then on
+// into the body's way in. Where it cannot, on to what follows: the way out by which the VM calls.
+STEP(inl) {
+    const CallInfo& c = *reinterpret_cast<const CallInfo*>(static_cast<intptr_t>(st.ki));
+    const int slow = e.label(), missed = e.label();
+    const int other = c.chained ? slow : missed;  // (another function or class: a chained call goes on to the next, 7.3)
+    const int64_t to = c.calleeAt;
+    auto ctx = [&](size_t offset) { return contextAt(p, offset); };
+    e.cmpByteImm(slotAt(c.f), Lay::kKindObj);
+    e.jump(NE, local(other));
+    if (c.cls == nullptr) {
+        e.movImm64(rcx, static_cast<int64_t>(reinterpret_cast<intptr_t>(c.closure)));
+        e.aluLoad(Enc::Cmp, rcx, slotAt(c.f, 8));
+        e.jump(NE, local(other));
+    } else {
+        const int shared = e.label();
+        e.load(r9, slotAt(c.f, 8));
+        e.cmpByteImm(at(r9, Lay::kObjType), Lay::kTypeInstance);
+        e.jump(NE, local(other));
+        e.loadByte(r8, at(r9, Lay::kObjCore));
+        e.test(r8, r8);
+        e.jump(E, local(shared));
+        e.aluLoad(Enc::Cmp, r8, ctx(offsetof(RegionContext, core)));
+        e.jump(NE, local(slow));
+        e.bind(shared);
+        e.movImm64(rcx, static_cast<int64_t>(reinterpret_cast<intptr_t>(c.cls)));
+        e.aluLoad(Enc::Cmp, rcx, at(r9, Lay::kInstClass));
+        e.jump(NE, local(other));
+    }
+    e.movImm64(r9, static_cast<int64_t>(reinterpret_cast<intptr_t>(c.dropped)));
+    e.cmpByteImm(at(r9), 0);
+    e.jump(NE, local(missed));
+    for (int k = 0; k < c.argc; k++)
+        if (c.kinds[k] != 0) {
+            e.cmpByteImm(slotAt(c.x[k]), c.kinds[k]);
+            e.jump(NE, local(slow));
+        }
+    e.load(rdx, ctx(offsetof(RegionContext, callsLeft)));
+    e.test(rdx, rdx);
+    e.jump(LE, local(slow));
+    e.lea(r8, slotAt(to + c.calleeEnd));
+    e.aluLoad(Enc::Cmp, r8, ctx(offsetof(RegionContext, stackEnd)));
+    e.jump(A, local(slow));
+    // (Where the body reads its receiver and arguments where the caller has them, only its constants.)
+    if (!c.paramsInPlace) {
+        e.loadupd(xmm(14), slotAt(c.f));
+        e.storeupd(slotAt(to), xmm(14));
+    }
+    for (int k = 1; k <= c.argc; k++) {
+        const int xk = c.x[k - 1];
+        if ((c.flags & (1 << (k - 1))) != 0) {
+            e.movImm64(r9, static_cast<int64_t>(reinterpret_cast<intptr_t>(static_cast<const uint8_t*>(c.constants) + static_cast<size_t>(xk) * Lay::kValueSize)));
+            e.loadupd(xmm(14), at(r9));
+        } else if (!c.paramsInPlace) {
+            e.loadupd(xmm(14), slotAt(xk));
+        } else {
+            continue;
+        }
+        e.storeupd(slotAt(to + k), xmm(14));
+    }
+    e.jump(region(st.jump));
+    e.bind(missed);
+    e.movImm64(rax, static_cast<int64_t>(c.missed));
+    e.ret();
+    e.bind(slow);
+    return true;
+}
+// A way out of a body put in place (emitter plan part 7), after its stores: the callee's frame kept in
+// the VM's list as part 6's callee's that leaves is (its function, its frame, where it goes on: st.slot2,
+// marked as a body's, with the call's S), for VM::pushLeftFrames; the caller's Ret follows.
+STEP(nleft) {
+    const CallInfo& c = *reinterpret_cast<const CallInfo*>(static_cast<intptr_t>(st.ki));
+    auto ctx = [&](size_t offset) { return contextAt(p, offset); };
+    // (A body that read its receiver and arguments where the caller has them: put in its frame now; and its
+    // constant arguments, which a body put in place as the caller's code itself had in registers alone.)
+    if (c.paramsInPlace) {
+        e.loadupd(xmm(14), slotAt(c.f));
+        e.storeupd(slotAt(c.calleeAt), xmm(14));
+        for (int k = 1; k <= c.argc; k++)
+            if ((c.flags & (1 << (k - 1))) == 0) {
+                e.loadupd(xmm(14), slotAt(c.x[k - 1]));
+                e.storeupd(slotAt(c.calleeAt + k), xmm(14));
+            }
+    }
+    for (int k = 1; k <= c.argc; k++)
+        if ((c.flags & (1 << (k - 1))) != 0) {
+            e.movImm64(r9, static_cast<int64_t>(reinterpret_cast<intptr_t>(static_cast<const uint8_t*>(c.constants) + static_cast<size_t>(c.x[k - 1]) * Lay::kValueSize)));
+            e.loadupd(xmm(14), at(r9));
+            e.storeupd(slotAt(c.calleeAt + k), xmm(14));
+        }
+    e.load(rcx, ctx(offsetof(RegionContext, leftCount)));
+    e.load(rdx, at(rcx));
+    e.imulImm(r8, rdx, static_cast<int32_t>(sizeof(NativeLeft)));
+    e.aluLoad(Enc::Add, r8, ctx(offsetof(RegionContext, left)));
+    e.movImm64(r9, static_cast<int64_t>(reinterpret_cast<intptr_t>(c.closure)));
+    e.store(at(r8, static_cast<int32_t>(offsetof(NativeLeft, closure))), r9);
+    e.lea(r9, slotAt(c.calleeAt));
+    e.store(at(r8, static_cast<int32_t>(offsetof(NativeLeft, base))), r9);
+    const uint64_t out = static_cast<uint64_t>(st.slot2) | (uint64_t{1} << kOutInlined) | (static_cast<uint64_t>(c.s) << kOutCallSlot);
+    e.movImm64(r9, static_cast<int64_t>(out));
+    e.store(at(r8, static_cast<int32_t>(offsetof(NativeLeft, out))), r9);
+    e.inc(rdx);
+    e.store(at(rcx), rdx);
+    return true;
+}
+// Bodies put in place as the caller's code itself (emitter plan part 7.2), where its values go on in
+// their registers: steps among the region's, using its scratch registers alone.
+// Room for the VM's frame of a callee should a body leave: native levels left, and the VM's stack past
+// the bodies' frames (their end, st.slot); where not, the way out by which the VM makes the call.
+STEP(inroom) {
+    e.aluMemImm(Enc::Cmp, contextAt(p, offsetof(RegionContext, callsLeft)), 0);
+    e.jump(LE, exit());
+    e.lea(kScratch, slotAt(st.slot));
+    e.aluLoad(Enc::Cmp, kScratch, contextAt(p, offsetof(RegionContext, stackEnd)));
+    e.jump(A, exit());
+    return true;
+}
+// On to st.jump where the call's function is not the one its region saw, or its object not of the
+// class (shared or this core's): the next class's check, or a miss.
+// On to st.jump where the method call's receiver is no object of a class this core may use (no object, no
+// instance, or another core's): each class's check after it then only compares its class (jnseen, st.slot2 1).
+STEP(jninst) {
+    const CallInfo& c = *reinterpret_cast<const CallInfo*>(static_cast<intptr_t>(st.ki));
+    const int shared = e.label();
+    e.cmpByteImm(slotAt(c.f), Lay::kKindObj);
+    e.jump(NE, region(st.jump));
+    e.load(kScratch, slotAt(c.f, 8));
+    e.cmpByteImm(at(kScratch, Lay::kObjType), Lay::kTypeInstance);
+    e.jump(NE, region(st.jump));
+    e.loadByte(kScratch2, at(kScratch, Lay::kObjCore));
+    e.test(kScratch2, kScratch2);
+    e.jump(E, local(shared));
+    e.aluLoad(Enc::Cmp, kScratch2, contextAt(p, offsetof(RegionContext, core)));
+    e.jump(NE, region(st.jump));
+    e.bind(shared);
+    return true;
+}
+STEP(jnseen) {
+    const CallInfo& c = *reinterpret_cast<const CallInfo*>(static_cast<intptr_t>(st.ki));
+    if (st.slot2 == 1 && c.cls != nullptr) {  // (after jninst: its class alone)
+        e.load(kScratch, slotAt(c.f, 8));
+        e.movImm64(kScratch2, static_cast<int64_t>(reinterpret_cast<intptr_t>(c.cls)));
+        e.aluLoad(Enc::Cmp, kScratch2, at(kScratch, Lay::kInstClass));
+        e.jump(NE, region(st.jump));
+        return true;
+    }
+    e.cmpByteImm(slotAt(c.f), Lay::kKindObj);
+    e.jump(NE, region(st.jump));
+    e.load(kScratch, slotAt(c.f, 8));
+    if (c.cls == nullptr) {
+        e.movImm64(kScratch2, static_cast<int64_t>(reinterpret_cast<intptr_t>(c.closure)));
+        e.alu(Enc::Cmp, kScratch2, kScratch);
+        e.jump(NE, region(st.jump));
+        return true;
+    }
+    const int shared = e.label();
+    e.cmpByteImm(at(kScratch, Lay::kObjType), Lay::kTypeInstance);
+    e.jump(NE, region(st.jump));
+    e.loadByte(kScratch2, at(kScratch, Lay::kObjCore));
+    e.test(kScratch2, kScratch2);
+    e.jump(E, local(shared));
+    e.aluLoad(Enc::Cmp, kScratch2, contextAt(p, offsetof(RegionContext, core)));
+    e.jump(NE, region(st.jump));
+    e.bind(shared);
+    e.movImm64(kScratch2, static_cast<int64_t>(reinterpret_cast<intptr_t>(c.cls)));
+    e.aluLoad(Enc::Cmp, kScratch2, at(kScratch, Lay::kInstClass));
+    e.jump(NE, region(st.jump));
     return true;
 }
 STEP(loopback) {
@@ -2160,12 +2481,12 @@ constexpr Family kFamilies[] = {
     {"hsetni16s", hsetni16s}, {"hsetni16u", hsetni16u}, {"hsetni32s", hsetni32s}, {"hsetni32u", hsetni32u},
     {"hsetwb", hsetwb}, {"hsetwi", hsetwi}, {"hvalpb", hvalpb}, {"hvalpf", hvalpf}, {"hvalph", hvalph},
     {"hvalpi", hvalpi}, {"hvalpw", hvalpw}, {"idxf", idxf}, {"idxfk", idxfk}, {"idxw", idxw}, {"idxwk", idxwk},
-    {"inci", inci}, {"isnull", isnull}, {"iterf", iterf}, {"iteri", iteri}, {"iterv", iterv}, {"jeqii", jeqii},
+    {"inci", inci}, {"inl", inl}, {"inroom", inroom}, {"isnull", isnull}, {"iterf", iterf}, {"iteri", iteri}, {"iterv", iterv}, {"jeqii", jeqii},
     {"jeqik", jeqik}, {"jfalse", jfalse}, {"jgeii", jgeii}, {"jgtfk", jgtfk}, {"jlefk", jlefk}, {"jneii", jneii},
     {"jneqff", jneqff}, {"jneqfk", jneqfk}, {"jneqii", jneqii}, {"jneqik", jneqik}, {"jngeff", jngeff},
     {"jngefk", jngefk}, {"jngeii", jngeii}, {"jngeik", jngeik}, {"jngtff", jngtff}, {"jngtfk", jngtfk},
-    {"jngtii", jngtii}, {"jngtik", jngtik}, {"jnleff", jnleff}, {"jnlefk", jnlefk}, {"jnleii", jnleii},
-    {"jnleik", jnleik}, {"jnltff", jnltff}, {"jnltfk", jnltfk}, {"jnltii", jnltii}, {"jnltik", jnltik},
+    {"jngtii", jngtii}, {"jngtik", jngtik}, {"jninst", jninst}, {"jnleff", jnleff}, {"jnlefk", jnlefk}, {"jnleii", jnleii},
+    {"jnleik", jnleik}, {"jnltff", jnltff}, {"jnltfk", jnltfk}, {"jnltii", jnltii}, {"jnltik", jnltik}, {"jnseen", jnseen},
     {"jtrue", jtrue}, {"jump", jump}, {"keepl", keepl}, {"leff", leff}, {"lefk", lefk}, {"leii", leii}, {"leik", leik},
     {"loadf", loadf}, {"loadflag", loadflag}, {"loadi", loadi}, {"lookf", lookf}, {"lookw", lookw},
     {"loopback", loopback}, {"loopbackc", loopbackc}, {"loopbackn", loopbackn}, {"loopeqii", loopeqii}, {"loopeqik", loopeqik},
@@ -2175,7 +2496,7 @@ constexpr Family kFamilies[] = {
     {"ltff", ltff}, {"ltfk", ltfk},
     {"ltii", ltii}, {"ltik", ltik}, {"maxf", maxf}, {"maxi", maxi}, {"minf", minf}, {"mini", mini}, {"modi", modi},
     {"modik", modik}, {"movf", movf}, {"movi", movi}, {"mulf", mulf}, {"mulfk", mulfk}, {"mulfkr", mulfkr},
-    {"muli", muli}, {"mulik", mulik}, {"mulikr", mulikr}, {"ncall", ncall}, {"negf", negf}, {"negi", negi}, {"noflag", noflag},
+    {"muli", muli}, {"mulik", mulik}, {"mulikr", mulikr}, {"ncall", ncall}, {"ncallv", ncallv}, {"negf", negf}, {"negi", negi}, {"nleft", nleft}, {"noflag", noflag},
     {"notflag", notflag}, {"notnull", notnull}, {"nullslot", nullslot}, {"numf", numf}, {"ori", ori}, {"orik", orik},
     {"packb", packb}, {"poisonslot", poisonslot}, {"pushf", pushf}, {"pushi", pushi}, {"rcntae", rcntae},
     {"rcntai", rcntai}, {"rcntde", rcntde}, {"rcntdi", rcntdi}, {"ret", ret}, {"roundi", roundi},

@@ -90,9 +90,22 @@ std::vector<std::pair<uint32_t, void*>> emit(const Graph& g, const Code& c, std:
                 case MOp::Kind::Jump: add("jump").jump = label.at(m.jump); break;
                 case MOp::Kind::Ret: add("ret").ret = m.ret; break;
                 case MOp::Kind::Call: {
-                    native::Step& st = add("ncall");
+                    // (Through a table of each class's method, part 7.4: ncallv.)
+                    native::Step& st = add(static_cast<const native::CallInfo*>(m.call)->table != nullptr ? "ncallv" : "ncall");
                     st.ki = static_cast<int64_t>(reinterpret_cast<intptr_t>(m.call));
                     st.jump = label.at(m.jump);
+                    break;
+                }
+                case MOp::Kind::Inline: {  // (emitter plan part 7)
+                    native::Step& st = add("inl");
+                    st.ki = static_cast<int64_t>(reinterpret_cast<intptr_t>(m.call));
+                    st.jump = label.at(m.jump);
+                    break;
+                }
+                case MOp::Kind::Leave: {
+                    native::Step& st = add("nleft");
+                    st.ki = static_cast<int64_t>(reinterpret_cast<intptr_t>(m.call));
+                    st.slot2 = m.ret;
                     break;
                 }
             }

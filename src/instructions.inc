@@ -2570,7 +2570,10 @@ CASE(FinishClass) {
     // Whether the class's own code may use every member its objects have:
     // then nothing has to be looked up for it (see CHECK_ACCESS).
     classFinished();
-    if (cls->callId == 0) cls->callId = ObjClass::nextCallId();  // its methods set for good (RInvoke's cache)
+    if (cls->callId == 0) {
+        cls->callId = ObjClass::nextCallId();  // its methods set for good (RInvoke's cache)
+        if (cls->callId != 0) classesByCallId[cls->callId].store(cls, std::memory_order_release);  // (emitter plan part 7.1)
+    }
     cls->accessAllOwn = cls->accessSharedOwn = true;
     for (uint32_t at = 0; at < cls->accessMarks.capacity(); at++) {
         const Table::Entry& entry = cls->accessMarks.entries()[at];
@@ -3789,6 +3792,7 @@ CASE(RInvoke) {
             if ((name->restricted & 1) == 0 || (ip[5] & 16) != 0)
                 if (const Value* method = cls->methods.find(name); method != nullptr && method->isObjType(ObjType::Closure)) {
                     ObjClosure* const closure = asClosure(*method);
+                    noteCallClass(*frame->closure->proto, FAST_U16(12), cls->callId);  // (emitter plan part 7.1)
                     const uint64_t at = reinterpret_cast<uint64_t>(closure);
                     if (cls->callId != 0 && (at >> 48) == 0)
                         caches[FAST_U16(12)].store(at | (static_cast<uint64_t>(0x8000u | cls->callId) << 48), std::memory_order_relaxed);

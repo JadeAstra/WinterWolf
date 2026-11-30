@@ -1115,26 +1115,48 @@ private:
         // after the call where the callee returns; the way out as before where it cannot be made.
         if (fs.ins >= 0 && fs.exitIndex == 0 && r_.ins[static_cast<size_t>(fs.ins)].call != nullptr) {
             const Instruction& x = r_.ins[static_cast<size_t>(fs.ins)];
-            int after = -1;
-            for (size_t b = 0; b < g_.blocks.size() && after < 0; b++)
-                if (g_.blocks[b].kind == BlockKind::Entry && g_.blocks[b].entry >= 0 &&
-                    r_.entries[static_cast<size_t>(g_.blocks[b].entry)].ins == x.resumeIns && blockLabel_[b] >= 0)
-                    after = blockLabel_[b];
-            if (after >= 0) {
+            // (Its callee's body put in place, emitter plan part 7: on into the body's way in where the call's
+            // check holds; else part 6's call. A method call met by more than one class (7.3): each class's
+            // in turn, another class going on to the next.)
+            auto entryLabel = [&](int ins) {
+                for (size_t b = 0; b < g_.blocks.size(); b++)
+                    if (g_.blocks[b].kind == BlockKind::Entry && g_.blocks[b].entry >= 0 &&
+                        r_.entries[static_cast<size_t>(g_.blocks[b].entry)].ins == ins && blockLabel_[b] >= 0)
+                        return blockLabel_[b];
+                return -1;
+            };
+            auto add = [&](const void* info, int inlineIns) {
+                const int after = entryLabel(inlineIns >= 0 ? inlineIns : x.resumeIns);
+                if (after < 0) return;
                 MOp call;
-                call.kind = MOp::Kind::Call;
-                call.call = x.call;
+                call.kind = inlineIns >= 0 ? MOp::Kind::Inline : MOp::Kind::Call;
+                call.call = info;
                 call.jump = after;
                 pc.ops.push_back(call);
-            }
+            };
+            add(x.call, x.inlineIns);
+            for (const auto& [info, inlineIns] : x.more) add(info, inlineIns);
         }
         MOp ret;
         ret.kind = MOp::Kind::Ret;
         ret.ret = static_cast<int64_t>(e.at) | (static_cast<int64_t>(e.top) << 32) | (e.miss ? (int64_t{1} << 48) : 0) |
-                  (e.returns ? (int64_t{1} << native::kOutReturns) : 0);
+                  (e.returns ? (int64_t{1} << native::kOutReturns) : 0) | (e.classMiss ? (int64_t{1} << native::kOutClassMiss) : 0);
+        if (e.leaves != nullptr) leaving(e.leaves, ret.ret, pc);
         pc.ops.push_back(ret);
         outOfLine_.push_back(std::move(pc));
         return label;
+    }
+    // A way out of a body put in place (emitter plan part 7), where it would leave to `out` in the callee:
+    // the callee's frame kept for the VM (step nleft), and the caller leaving at its call as part 6's
+    // caller does where its callee left, a miss of the caller's region's where the body's is a miss.
+    static void leaving(const void* call, int64_t& out, Piece& pc) {
+        const native::CallInfo& c = *static_cast<const native::CallInfo*>(call);
+        MOp keep;
+        keep.kind = MOp::Kind::Leave;
+        keep.call = call;
+        keep.ret = out;
+        pc.ops.push_back(keep);
+        out = static_cast<int64_t>(c.left) | (out & (int64_t{1} << 48));
     }
     int leavePiece(int entry, Code& code) {
         if (auto f = leaveLabel_.find(entry); f != leaveLabel_.end()) return f->second;
@@ -1146,6 +1168,7 @@ private:
         MOp ret;
         ret.kind = MOp::Kind::Ret;
         ret.ret = static_cast<int64_t>(en.at) | (static_cast<int64_t>(en.top) << 32) | (int64_t{1} << 48);
+        if (en.leaves != nullptr) leaving(en.leaves, ret.ret, pc);
         pc.ops.push_back(ret);
         outOfLine_.push_back(std::move(pc));
         return label;
@@ -1506,10 +1529,16 @@ std::string verify(const Graph& g, const Code& c) {
                     goesOn = false;
                     break;
                 case MOp::Kind::Call:
+                case MOp::Kind::Inline:
                     // (The callee may change every register: on into the way in after the call, which loads what
-                    // it reads, or on to the way out the VM makes the call by, which reads only memory.)
+                    // it reads, or on to the way out the VM makes the call by, which reads only memory. A body
+                    // put in place (part 7): its check uses registers of its own, then on into the body's way
+                    // in, which loads what it reads.)
                     std::fill(st.begin(), st.end(), -1);
                     w = meet(m.jump, st);
+                    break;
+                case MOp::Kind::Leave:
+                    std::fill(st.begin(), st.end(), -1);  // (in a way out's piece, before its Ret)
                     break;
                 case MOp::Kind::Ret: goesOn = false; break;
             }
@@ -1557,6 +1586,8 @@ std::string listCode(const Graph& g, const Code& c) {
                 }
                 case MOp::Kind::Jump: out += "jump L" + std::to_string(m.jump); break;
                 case MOp::Kind::Call: out += "call, on to L" + std::to_string(m.jump) + " where it returns"; break;
+                case MOp::Kind::Inline: out += "the call checked, on into its body at L" + std::to_string(m.jump); break;
+                case MOp::Kind::Leave: out += "the callee's frame kept, left at " + std::to_string(m.ret & 0xFFFFFFFF) + " top " + std::to_string((m.ret >> 32) & 0xFFFF); break;
                 case MOp::Kind::Ret: out += "ret " + std::to_string(m.ret & 0xFFFFFFFF) + " top " + std::to_string((m.ret >> 32) & 0xFFFF) + ((m.ret >> 48) & 1 ? " (miss)" : ""); break;
             }
             out += "\n";

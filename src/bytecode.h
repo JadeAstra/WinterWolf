@@ -7,11 +7,16 @@
 #include <iosfwd>
 #include <memory>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 #include "value.h"
 
 namespace ww {
+
+namespace native::ssa {
+struct Region;  // a region as the SSA tier takes it (native/ssa.h)
+}
 
 class Program;
 
@@ -849,6 +854,9 @@ struct FunctionProto {
     }
     std::vector<uint32_t> nativeHeads;
     std::vector<uint8_t> nativeArrivals;
+    // How often each loop's regions were made again because its method calls met classes they had not
+    // (emitter plan part 7.3): at most three times.
+    std::vector<uint8_t> nativeClassRemakes;
     // A whole function's region (2026-11-15): where it starts (just past its parameters'
     // prologue; UINT32_MAX for none), whose address in the code is VM::nativeCall's until the
     // function has been called often enough (nativeCalls counts); then each of its returns
@@ -878,6 +886,39 @@ struct FunctionProto {
     // Whether its code was taken out of its slot for good (it left too often, or missed past the limit): a
     // caller's region counts a call that finds it so as a miss, and no region made after plans one.
     uint8_t nativeCallDropped = 0;
+    // The classes each method call met (emitter plan part 7.1), by its cache's number (R_INVOKE's):
+    // up to four classes' numbers (ObjClass::callId, 1 to 32767), 16 bits each from bit 0, bit 63 a
+    // mark that a fifth came; and how often each was met where the cache missed, 16 bits each (at
+    // most 65535). Made at the first call that missed (noteCallClass), kept as long as the function.
+    struct CallClasses {
+        std::atomic<uint64_t> ids{0};
+        std::atomic<uint64_t> counts{0};
+        // Once a fifth class came (part 7.4): every class the call met, by number, a set of kManyClasses
+        // places (open addressing; 0 an empty place), made at the first such miss, filled at the others.
+        static constexpr uint32_t kManyClasses = 512;
+        std::atomic<std::atomic<uint16_t>*> many{nullptr};
+        CallClasses() = default;
+        CallClasses(const CallClasses&) = delete;
+        CallClasses& operator=(const CallClasses&) = delete;
+        ~CallClasses() { delete[] many.load(std::memory_order_relaxed); }
+    };
+    struct CallClassesHolder {
+        std::atomic<CallClasses*> at{nullptr};
+        CallClassesHolder() = default;
+        CallClassesHolder(const CallClassesHolder&) = delete;
+        CallClassesHolder& operator=(const CallClassesHolder&) = delete;
+        CallClassesHolder(CallClassesHolder&& o) noexcept : at(o.at.exchange(nullptr)) {}
+        CallClassesHolder& operator=(CallClassesHolder&& o) noexcept {
+            if (this != &o) delete[] at.exchange(o.at.exchange(nullptr));
+            return *this;
+        }
+        ~CallClassesHolder() { delete[] at.load(std::memory_order_relaxed); }
+    };
+    mutable CallClassesHolder callClasses;
+    // The function's whole region as the SSA tier took it (emitter plan part 7): put in place by a
+    // caller's region at a call of it. Set as that region is made (where part 6's calls may enter
+    // it), read as callers' regions are made; both under native::bodyLock (regions.cpp).
+    std::shared_ptr<const native::ssa::Region> nativeBody;
     std::vector<uint32_t> nativeReturns;
     struct NativeRegion {
         uint32_t head;
@@ -1148,6 +1189,17 @@ struct NativeSeen {
     // and the lowering then saw kept as an int, in a register alone (getpi): the add that came
     // after read the slot, never written, and t.next += ... gave what an older frame left there.
     std::vector<uint64_t> caches;
+    // The classes each method call met (FunctionProto::callClasses, emitter plan part 7.1), by its
+    // cache's number: each class (kept among the roots) and how often it was met where the cache
+    // missed, the most often first; and the calls a fifth class came to (`many`).
+    struct CallClass {
+        const ObjClass* cls = nullptr;
+        uint32_t count = 0;
+    };
+    std::unordered_map<uint32_t, std::vector<CallClass>> callClasses;
+    std::unordered_set<uint32_t> manyClasses;
+    // And for those, every class they met (FunctionProto::CallClasses::many, part 7.4), kept among the roots.
+    std::unordered_map<uint32_t, std::vector<const ObjClass*>> manyClassesMet;
 };
 // What the program holds, taken for `f`'s regions: `frame`, the call's `frameSlots` live slots;
 // the VM's globals; `noMember` asks the VM (`vm`) whether a bare name is a member of an object.

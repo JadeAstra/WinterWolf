@@ -1,0 +1,496 @@
+// A callee's body put in place at a call (emitter plan part 7, step 7.2; ssa.h's putInPlace).
+//
+// A region reaches the SSA tier as a plain description (ssa::Region); so does a function's whole
+// region, the one part 6's calls enter. Put in place, the callee's description is joined to its
+// caller's at the call, before the graph is made:
+//   - its frame where part 6's call puts the callee's, past the caller's context: each slot it names
+//     `calleeAt` on, the receiver and the arguments put there by the call's check (step inl);
+//   - its own registers (below slot 0: an instruction's scratch, values it renamed) numbers of their
+//     own, the flag's register the caller's;
+//   - its return the caller's way in after the call, its result written to slots S and A first;
+//   - every other way out, and every way in that leaves at once, leaving as part 6's callee that
+//     leaves does: what it writes back written, its frame kept for the VM (NativeLeft, step nleft),
+//     the caller leaving at its call; so that the VM goes on in the callee with its frame as its call
+//     would have pushed it, a stack trace and all.
+// The graph, the registers and the code are then the caller's, made as any region's.
+//
+// Only steps whose slots are known to be the frame's (or that name none) are taken: a step that
+// names a list looked at, a field held, the context's words or a call of its own keeps the body out.
+#include "ssa.h"
+
+#include "../value.h"
+#include "native.h"
+
+#include <algorithm>
+#include <set>
+#include <string_view>
+#include <string>
+#include <utility>
+
+namespace ww::native::ssa {
+
+namespace {
+
+// Steps that name no slot (their `slot` and `slot2` unused; a `ki` that is a constant).
+const std::set<std::string, std::less<>>& noSlots() {
+    static const std::set<std::string, std::less<>> stems = {
+        "deci",   "movi",   "addwi",  "inci",   "divi",   "modi",   "andi",   "ori",    "xori",   "waddi",  "wsubi",  "wmuli",  "shli",
+        "shri",   "ushri",  "negi",   "mini",   "maxi",   "chkdivi", "chkshift", "chkbyte", "absi", "jfalse", "jtrue",  "notflag", "noflag",
+        "jump",   "movf",   "sqrtf",  "setfk",  "cvtif",  "cvtfi",  "roundi", "setik",  "addwik", "muli",   "mulik",  "divik",  "modik",
+        "wmulik", "addi",   "subi",   "addik",  "addikr", "subik",  "subikr", "mulikr", "andik",  "orik",   "xorik",  "waddik", "wsubik",
+        "shlik",  "shrik",  "ushrik", "ushr32", "jgeii",  "jneii",  "jnltii", "jnleii", "jngtii", "jngeii", "jneqii", "jeqii",  "jnltik",
+        "jnleik", "jngtik", "jngeik", "jneqik", "jeqik",  "ltii",   "leii",   "gtii",   "geii",   "eqii",   "ltik",   "leik",   "gtik",
+        "geik",   "eqik",   "addf",   "subf",   "mulf",   "divf",   "addfk",  "subfk",  "mulfk",  "divfk",  "addfkr", "subfkr", "mulfkr",
+        "divfkr", "negf",   "absf",   "minf",   "maxf",   "floori", "ceili",  "ltff",   "leff",   "gtff",   "geff",   "eqff",   "ltfk",
+        "lefk",   "gtfk",   "gefk",   "eqfk",   "jnltff", "jnleff", "jngtff", "jngeff", "jneqff", "jnltfk", "jnlefk", "jngtfk", "jngefk",
+        "jneqfk", "jgtfk",  "jlefk"};
+    return stems;
+}
+// Steps whose `slot` (and `slot2`, where it has one) is a slot of the frame. getpi and getpf read a
+// field of the object in their slot through the address of its cache word (`ki`), the callee's own.
+const std::set<std::string, std::less<>>& frameSlots() {
+    static const std::set<std::string, std::less<>> stems = {"isnull", "loadflag", "loadi",  "storei", "storeby", "storeb", "nullslot", "poisonslot",
+                                                              "copyslot", "chki",  "chklist", "loadf",  "storef", "setnull", "notnull", "chkf",
+                                                              "chkint", "chkbyk", "getpi",  "getpf",  "settrue", "setfalse"};
+    return stems;
+}
+
+// Of those, the ones that only read their slot.
+bool readsSlotOnly(std::string_view stem) {
+    return stem == "isnull" || stem == "loadflag" || stem == "loadi" || stem == "loadf" || stem == "chki" || stem == "chklist" || stem == "chkf" ||
+           stem == "chkint" || stem == "chkbyk" || stem == "getpi" || stem == "getpf" || stem == "notnull";
+}
+
+struct Renamer {
+    int64_t calleeAt = 0;
+    int ownFrom = 0;
+    int bodyFlag = 0, callerFlag = 0;
+    std::vector<int> params;  // where the caller has each of the callee's first slots in memory (-1: in the callee's frame)
+    // And in a register: the same but where the body is put in place as the caller's code itself and the
+    // caller has an argument only in memory (the body loading it there as it starts: -1).
+    std::vector<int> regParams;
+    std::string why;
+
+    int64_t slot(int64_t s) const {
+        if (s >= 0 && static_cast<size_t>(s) < params.size() && params[static_cast<size_t>(s)] >= 0) return params[static_cast<size_t>(s)];
+        return s + calleeAt;
+    }
+    Reg reg(Reg g) const {
+        if (g.slot == bodyFlag) {
+            g.slot = callerFlag;
+        } else if (g.slot >= 0) {
+            const size_t k = static_cast<size_t>(g.slot);
+            g.slot = k < regParams.size() && regParams[k] >= 0 ? regParams[k] : static_cast<int>(g.slot + calleeAt);
+        } else {
+            g.slot = ownFrom + g.slot;
+        }
+        return g;
+    }
+    void regs(std::vector<Reg>& v) const {
+        for (Reg& g : v) g = reg(g);
+    }
+    // A step renamed; false where its stem is not one whose slots are known.
+    bool step(Step& s) {
+        const bool frame = frameSlots().count(s.stem) != 0;
+        if (!frame && noSlots().count(s.stem) == 0) {
+            why = "a step whose slots are not known: " + s.stem;
+            return false;
+        }
+        regs(s.named);
+        regs(s.uses);
+        regs(s.defs);
+        if (frame) {
+            if (s.slot >= 0) s.slot = slot(s.slot);
+            if (s.stem == "copyslot" && s.slot2 >= 0) s.slot2 = slot(s.slot2);
+        }
+        return true;
+    }
+};
+
+// Whether the body writes any of its first `n` slots (the receiver or function, and the arguments): a
+// register of one written, or a step or a way out writing one.
+bool writesParams(const Region& body, int n) {
+    auto writes = [&](const Step& s) {
+        for (const Reg& g : s.defs)
+            if (g.slot >= 0 && g.slot < n) return true;
+        return frameSlots().count(s.stem) != 0 && !readsSlotOnly(s.stem) && s.slot >= 0 && s.slot < n;
+    };
+    for (const Instruction& x : body.ins) {
+        for (const Step& s : x.steps)
+            if (writes(s)) return true;
+        for (const Exit& e : x.exits)
+            for (const Step& s : e.stores)
+                if (s.slot >= 0 && s.slot < n && !e.returns) return true;
+    }
+    return false;
+}
+
+// Whether a check of a slot's kind (`check`) holds of whatever a write-back (`written`, its stem) puts there.
+bool checkSettled(std::string_view check, std::string_view written) {
+    if (written == "storei") return check == "chki" || check == "chkint";
+    if (written == "storef") return check == "chkf";
+    if (written == "storeby") return check == "chki" || check == "chkbyk";
+    return false;
+}
+// A return's way out: not a miss, not on into a way in, the VM's quick RETURN's.
+bool isReturn(const Exit& e) { return e.returns && !e.miss && e.toEntry < 0; }
+// The step writing a return's result back (its top's slot) from a register: storei or storef; null for any other.
+const Step* resultStore(const Exit& e) {
+    for (const Step& st : e.stores)
+        if (st.slot == e.top - 1 && (st.stem == "storei" || st.stem == "storef") && !st.uses.empty()) return &st;
+    return nullptr;
+}
+
+}  // namespace
+
+// A region's description as text (WW_DUMP_DESCRIPTION, regions.cpp): each instruction's steps (their
+// registers read and written, where they jump or leave) and ways out (what each writes back), and the ways in.
+std::string describe(const Region& r) {
+    auto reg = [](const Reg& g) { return std::to_string(g.slot) + (g.cls == Float ? "f" : "i"); };
+    auto step = [&](const Step& s) {
+        std::string t = s.stem;
+        if (!s.uses.empty()) {
+            t += " <";
+            for (const Reg& g : s.uses) t += " " + reg(g);
+        }
+        if (!s.defs.empty()) {
+            t += " >";
+            for (const Reg& g : s.defs) t += " " + reg(g);
+        }
+        if (s.slot != 0 || s.slot2 != 0) t += " @" + std::to_string(s.slot) + (s.slot2 != 0 ? "," + std::to_string(s.slot2) : "");
+        if (s.jumpTo >= 0) t += " ->i" + std::to_string(s.jumpTo);
+        if (s.jumpExit >= 0) t += " ->e" + std::to_string(s.jumpExit);
+        if (s.exit >= 0) t += " !e" + std::to_string(s.exit);
+        return t;
+    };
+    std::string out = r.name + "\n";
+    for (size_t i = 0; i < r.ins.size(); i++) {
+        const Instruction& x = r.ins[i];
+        if (!x.known) continue;
+        out += "  i" + std::to_string(i) + " at " + std::to_string(x.at) + (x.fallsThrough ? "" : " (no fall)") + ":";
+        for (const Step& s : x.steps) out += " [" + step(s) + "]";
+        out += "\n";
+        for (size_t e = 0; e < x.exits.size(); e++) {
+            const Exit& ex = x.exits[e];
+            out += "    e" + std::to_string(e) + " to " + std::to_string(ex.at) + " top " + std::to_string(ex.top) + (ex.miss ? " miss" : "") +
+                   (ex.toEntry >= 0 ? " into i" + std::to_string(ex.toEntry) : "") + (ex.leaves != nullptr ? " leaves" : "") + ":";
+            for (const Step& s : ex.stores) out += " [" + step(s) + "]";
+            out += "\n";
+        }
+    }
+    for (const Entry& en : r.entries) {
+        out += "  way in i" + std::to_string(en.ins) + (en.way ? "" : " (own)") + ":";
+        for (const Load& l : en.loads) out += " " + reg(l.reg) + (l.check.empty() ? "" : "(" + l.check + ")");
+        out += "\n";
+    }
+    return out;
+}
+
+thread_local std::string flowRefused;
+bool canFlow(const Region& r, int callIns, const Region& body, const void* call) {
+    auto no = [](std::string why) {
+        flowRefused = std::move(why);
+        return false;
+    };
+    if (callIns < 0 || static_cast<size_t>(callIns) >= r.ins.size() || r.ins[static_cast<size_t>(callIns)].exits.empty()) return no("no call there");
+    const native::CallInfo& c = *static_cast<const native::CallInfo*>(call);
+    if (writesParams(body, c.argc + 1) || !body.prologue.empty() || !body.headOps.empty() || body.relookAtWays || body.entries.empty()) return no("it writes its receiver or an argument, or looks at lists or fields once");
+    // (Every step one whose slots are known, and no call of its own: putInPlace then cannot fail.)
+    auto known = [](const Step& st) { return frameSlots().count(st.stem) != 0 || noSlots().count(st.stem) != 0; };
+    for (const Instruction& x : body.ins) {
+        if (x.call != nullptr || x.inlineIns >= 0) return no("a call of its own");
+        for (const Step& st : x.steps)
+            if (!known(st)) return no("a step whose slots are not known: " + st.stem);
+        for (const Exit& e : x.exits)
+            for (const Step& st : e.stores)
+                if (!isReturn(e) && !known(st)) return no("a way out writing back what is not known: " + st.stem);
+    }
+    // Each return reached only by a jump to it, its result written back from a register.
+    for (const Instruction& x : body.ins) {
+        for (size_t e = 0; e < x.exits.size(); e++) {
+            if (!isReturn(x.exits[e])) continue;
+            if (resultStore(x.exits[e]) == nullptr || x.fallExit == static_cast<int>(e)) return no("a return not written back from a register");
+            for (const Step& st : x.steps)
+                if (st.exit == static_cast<int>(e) || (st.jumpExit == static_cast<int>(e) && st.stem != "jump")) return no("a return reached other than by a jump");
+        }
+    }
+    // The call's way out: no bool in the flag written back (the body has the flag), and no receiver or
+    // argument it writes back that the body reads in memory (a copy made only there, a number only in a register).
+    const Exit& out = r.ins[static_cast<size_t>(callIns)].exits[0];
+    std::vector<int> params(static_cast<size_t>(c.argc) + 1, -1);
+    params[0] = c.f;
+    for (int k = 1; k <= c.argc; k++)
+        if ((c.flags & (1 << (k - 1))) == 0) params[static_cast<size_t>(k)] = c.x[k - 1];
+    // (A check of a kind the call's own write-back settles, `written` its stem, is no read: put in place as the
+    // caller's code, it is left out, checkSettled.)
+    auto bodyReadsInMemory = [&](int k, std::string_view written = {}) {
+        for (const Instruction& x : body.ins)
+            for (const Step& st : x.steps)
+                if (frameSlots().count(st.stem) != 0 && (st.slot == k || (st.stem == "copyslot" && st.slot2 == k)) && !checkSettled(st.stem, written)) return true;
+        return false;
+    };
+    // A constant argument: an int or a float, its register set where the body starts, its slot not read in memory.
+    for (int k = 1; k <= c.argc; k++) {
+        if ((c.flags & (1 << (k - 1))) == 0) continue;
+        const Value& v = static_cast<const Value*>(c.constants)[c.x[k - 1]];
+        if ((!v.isFloat() && !v.isInt()) || bodyReadsInMemory(k)) return no("a constant argument neither an int nor a float, or read in memory");
+    }
+    for (const Step& st : out.stores) {
+        for (const Reg& g : st.uses)
+            if (g.slot == r.flagSlot) return no("a bool in the flag across the call");
+        for (size_t k = 0; k < params.size(); k++) {
+            if (params[k] < 0 || st.slot != params[k]) continue;
+            const bool fromRegister = (st.stem == "storei" || st.stem == "storef" || st.stem == "storeby") && !st.uses.empty();
+            if (!fromRegister || bodyReadsInMemory(static_cast<int>(k), st.stem)) return no("an argument the call writes back first, read in memory");
+        }
+    }
+    return true;
+}
+
+bool putInPlace(Region& r, int callIns, int resumeIns, const Region& body, int64_t calleeAt, int s, int a, const void* call, int ownFrom, int& at, std::string& why,
+                const Exit* flowFrom, std::vector<Step>* checks) {
+    if (callIns < 0 || static_cast<size_t>(callIns) >= r.ins.size() || resumeIns < 0 || static_cast<size_t>(resumeIns) >= r.ins.size()) {
+        why = "no call there";
+        return false;
+    }
+    if (!body.prologue.empty() || !body.headOps.empty() || body.relookAtWays) {
+        why = "the body looks at lists or fields once";
+        return false;
+    }
+    if (body.entries.empty() || body.ins.empty()) {
+        why = "no body";
+        return false;
+    }
+    Renamer rn;
+    rn.calleeAt = calleeAt;
+    rn.ownFrom = ownFrom;
+    rn.bodyFlag = body.flagSlot;
+    rn.callerFlag = r.flagSlot;
+    // The receiver (or function) and each argument in a slot: read where the caller has it, where the body
+    // writes none of them (put in the callee's frame only where it leaves); else all in its frame.
+    native::CallInfo& c = *static_cast<native::CallInfo*>(const_cast<void*>(call));
+    c.paramsInPlace = !writesParams(body, c.argc + 1);
+    if (c.paramsInPlace) {
+        rn.params.assign(static_cast<size_t>(c.argc) + 1, -1);
+        rn.params[0] = c.f;
+        for (int k = 1; k <= c.argc; k++)
+            if ((c.flags & (1 << (k - 1))) == 0) rn.params[static_cast<size_t>(k)] = c.x[k - 1];
+    }
+    // (As the caller's code itself: each argument's slot as the call's own way out writes it back, whose kind
+    // checks of it settle, and so left out: memory there holds the caller's only once a way out has written it.)
+    std::vector<std::string> written(rn.params.size());
+    if (flowFrom != nullptr)
+        for (size_t k = 0; k < rn.params.size(); k++)
+            for (const Step& st : flowFrom->stores)
+                if (rn.params[k] >= 0 && st.slot == rn.params[k]) written[k] = st.stem;
+    // An argument in a register: the caller's (one its way out writes back from a register: it has it in one at
+    // the call); any other, as the caller's code itself, loaded from the caller's slot as the body starts.
+    rn.regParams = rn.params;
+    if (flowFrom != nullptr)
+        for (size_t k = 0; k < rn.regParams.size(); k++)
+            if (written[k] != "storei" && written[k] != "storef" && written[k] != "storeby") rn.regParams[k] = -1;
+    const int offset = static_cast<int>(r.ins.size());
+    std::vector<Instruction> added;
+    added.reserve(body.ins.size());
+    for (const Instruction& x0 : body.ins) {
+        Instruction x = x0;
+        if (x.call != nullptr || x.inlineIns >= 0) {
+            why = "a call of its own";
+            return false;
+        }
+        if (flowFrom != nullptr)
+            std::erase_if(x.steps, [&](const Step& st) {
+                return st.slot >= 0 && static_cast<size_t>(st.slot) < written.size() && !written[static_cast<size_t>(st.slot)].empty() &&
+                       checkSettled(st.stem, written[static_cast<size_t>(st.slot)]);
+            });
+        for (Step& st : x.steps) {
+            if (!rn.step(st)) {
+                why = rn.why;
+                return false;
+            }
+            if (st.jumpTo >= 0) st.jumpTo += offset;
+        }
+        // Put in place as the caller's code itself (canFlow): each jump to a return, its result into the
+        // caller's registers for slots S and A and written back there; then what the caller's way in after the
+        // call takes as entered (a kind the first tier guessed there: Load::within) checked and loaded, as that
+        // way in would, the VM going on there where it is not (2026-11-29, fuzz --methods: a slot an int was held
+        // in elsewhere, guessed an int, written back over the list it held); then on to the instruction after the
+        // call, every other value of the caller's in its register (the call's own way out wrote each back first).
+        int resumeLeave = -1;
+        const Entry* resumed = nullptr;
+        for (const Entry& en : r.entries)
+            if (en.ins == resumeIns) resumed = &en;
+        if (flowFrom != nullptr && resumed != nullptr) {
+            std::vector<Step> steps;
+            for (const Step& st : x.steps) {
+                if (st.jumpExit < 0 || !isReturn(x0.exits[static_cast<size_t>(st.jumpExit)])) {
+                    steps.push_back(st);
+                    continue;
+                }
+                const Step* stored = resultStore(x0.exits[static_cast<size_t>(st.jumpExit)]);
+                const Reg result = rn.reg(stored->uses[0]);
+                std::vector<int> into{s};
+                if (a != s) into.push_back(a);
+                for (const int to : into) {
+                    Step put = *stored;
+                    put.named = {result};
+                    put.uses = {result};
+                    put.defs.clear();
+                    put.slot = to;
+                    steps.push_back(put);
+                    Step move;
+                    move.stem = result.cls == Float ? "movf" : "movi";
+                    const Reg into{to, result.cls};
+                    move.named = {into, result};
+                    move.uses = {result};
+                    move.defs = {into};
+                    steps.push_back(move);
+                }
+                for (const Load& l : resumed->loads) {
+                    if (l.within.empty()) continue;
+                    // (Not where the register is the slot's value already: the result, just put there; or one the
+                    // call's own way out wrote back from that very register, which the body has not touched.)
+                    if ((l.reg.slot == s || l.reg.slot == a) && l.reg.cls == result.cls) continue;
+                    if (std::any_of(flowFrom->stores.begin(), flowFrom->stores.end(), [&](const Step& w) {
+                            return w.slot == l.reg.slot && w.uses.size() == 1 && w.uses[0] == l.reg &&
+                                   (w.stem == "storei" || w.stem == "storef" || w.stem == "storeby");
+                        }))
+                        continue;
+                    if (resumeLeave < 0) {
+                        Exit leave;  // (the caller's, at its way in after the call: its frame written back, the result too)
+                        leave.at = resumed->at;
+                        leave.top = resumed->top;
+                        leave.miss = true;
+                        x.exits.push_back(leave);
+                        resumeLeave = static_cast<int>(x.exits.size()) - 1;
+                    }
+                    Step check;
+                    check.stem = l.within;
+                    check.slot = l.reg.slot;
+                    check.exit = resumeLeave;
+                    steps.push_back(check);
+                    Step load;
+                    load.stem = l.reg.cls == Float ? "loadf" : "loadi";
+                    load.named = {l.reg};
+                    load.defs = {l.reg};
+                    load.slot = l.reg.slot;
+                    steps.push_back(load);
+                }
+                Step on = st;
+                on.jumpExit = -1;
+                on.jumpTo = resumeIns;
+                steps.push_back(on);
+            }
+            x.steps = std::move(steps);
+        }
+        for (size_t k = 0; k < x.exits.size(); k++) {
+            Exit& e = x.exits[k];
+            if (static_cast<int>(k) == resumeLeave) continue;  // (the caller's own, made above)
+            if (e.toEntry >= 0) {
+                e.toEntry += offset;
+            } else if (e.returns && !e.miss) {
+                // Its return: the result (its top's slot) where the VM's RETURN and the call after it
+                // put it, slots S and A, then on into the caller's way in after the call.
+                const int result = e.top - 1;
+                std::vector<Step> stores;
+                for (const Step& st : e.stores)
+                    if (st.slot == result && frameSlots().count(st.stem) != 0) stores.push_back(st);
+                if (stores.size() > 1) stores.resize(1);
+                if (stores.empty()) {
+                    Step copy;
+                    copy.stem = "copyslot";
+                    copy.slot2 = result;
+                    stores.push_back(copy);
+                }
+                Step put = stores[0];
+                rn.regs(put.named);
+                rn.regs(put.uses);
+                rn.regs(put.defs);
+                if (put.stem == "copyslot") put.slot2 = rn.slot(put.slot2);
+                put.slot = s;
+                e.stores = {put};
+                if (a != s) {
+                    put.slot = a;
+                    e.stores.push_back(put);
+                }
+                e.toEntry = resumeIns;
+                e.returns = false;
+                continue;
+            }
+            for (Step& st : e.stores)
+                if (!rn.step(st)) {
+                    why = rn.why;
+                    return false;
+                }
+            if (e.toEntry < 0) {
+                e.leaves = call;
+                // (As the caller's code itself: the caller's frame written back too, as the call's way out would.)
+                if (flowFrom != nullptr) e.stores.insert(e.stores.end(), flowFrom->stores.begin(), flowFrom->stores.end());
+            }
+        }
+        // As the caller's code itself: each constant argument's register set where the body starts (its way
+        // in, which would have loaded it, gone; canFlow takes only ints and floats the body reads so).
+        if (flowFrom != nullptr && added.size() == static_cast<size_t>(body.entries[0].ins)) {
+            std::vector<Step> set;
+            for (int k = 1; k <= c.argc; k++) {
+                if ((c.flags & (1 << (k - 1))) == 0) continue;
+                const Value& v = static_cast<const Value*>(c.constants)[c.x[k - 1]];
+                Step st;
+                const Reg into{static_cast<int>(calleeAt) + k, static_cast<uint8_t>(v.isFloat() ? Float : Int)};
+                st.stem = v.isFloat() ? "setfk" : "setik";
+                if (v.isFloat()) st.kf = v.as.d;
+                else st.ki = v.as.i;
+                st.named = {into};
+                st.defs = {into};
+                set.push_back(st);
+            }
+            // And each argument the caller has only in memory, which its first way in loaded: loaded from the
+            // caller's slot, where memory holds it at the call; its check made by the call (`checks`).
+            for (const Load& l : body.entries[0].loads) {
+                const int k = l.reg.slot;
+                if (k < 1 || k > c.argc || (c.flags & (1 << (k - 1))) != 0 || rn.regParams[static_cast<size_t>(k)] >= 0) continue;
+                Step load;
+                const Reg into = rn.reg(l.reg);
+                load.stem = l.reg.cls == Float ? "loadf" : "loadi";
+                load.named = {into};
+                load.defs = {into};
+                load.slot = rn.params[static_cast<size_t>(k)];
+                set.push_back(load);
+                if (!l.check.empty() && checks != nullptr) {
+                    Step check;
+                    check.stem = l.check;
+                    check.slot = rn.params[static_cast<size_t>(k)];
+                    checks->push_back(check);
+                }
+            }
+            x.steps.insert(x.steps.begin(), set.begin(), set.end());
+        }
+        added.push_back(std::move(x));
+    }
+    std::vector<Entry> entries;
+    for (const Entry& en0 : body.entries) {
+        if (flowFrom != nullptr && &en0 == &body.entries[0]) continue;  // (gone into by a jump, the caller's values in its registers)
+        Entry en = en0;
+        en.ins += offset;
+        for (Load& l : en.loads) {
+            // (An argument's kind the call's check made sure of, as the body's first way in would: not again.)
+            const int k = l.reg.slot;
+            if (&en0 == &body.entries[0] && k >= 1 && k <= c.argc && c.kinds[k - 1] != 0) {
+                const bool isInt = c.kinds[k - 1] == static_cast<uint8_t>(ValueKind::Int), isFloat = c.kinds[k - 1] == static_cast<uint8_t>(ValueKind::Float);
+                if ((isInt && l.reg.cls == Int && (l.check == "chkint" || l.check == "chki")) || (isFloat && l.reg.cls == Float && l.check == "chkf"))
+                    l.check.clear();
+            }
+            l.reg = rn.reg(l.reg);
+        }
+        en.way = false;
+        en.leaves = call;
+        entries.push_back(std::move(en));
+    }
+    for (Instruction& x : added) r.ins.push_back(std::move(x));
+    for (size_t k = 0; k < body.ins.size(); k++) r.perRound.push_back(k < body.perRound.size() ? body.perRound[k] : -1);
+    for (Entry& en : entries) r.entries.push_back(std::move(en));
+    at = offset + body.entries[0].ins;
+    return true;
+}
+
+}  // namespace ww::native::ssa

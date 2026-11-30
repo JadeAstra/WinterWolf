@@ -1122,6 +1122,9 @@ struct ValueLayout {
 // own alive, and a class takes its number out when it goes.
 constexpr uint32_t kMaxSmallClasses = 1u << 16;
 extern std::atomic<ObjClass*> smallClasses[kMaxSmallClasses];
+// Each class by its number in method calls' caches (ObjClass::callId; emitter plan part 7.1: the classes a
+// call met, kept by number, found again as regions are made); cleared when the class is freed.
+extern std::atomic<ObjClass*> classesByCallId[32768];
 
 struct ObjClass final : Obj {
     ObjString* const name;
@@ -1266,6 +1269,7 @@ struct ObjClass final : Obj {
     }
     ~ObjClass() override {
         if (smallId != 0) smallClasses[smallId].store(nullptr, std::memory_order_release);
+        if (callId != 0) classesByCallId[callId].store(nullptr, std::memory_order_release);
     }
     std::atomic<const ValueLayout*> layout{nullptr};
     std::unique_ptr<ValueLayout> layoutOwned;

@@ -15,6 +15,7 @@
 namespace ww {
 
 std::atomic<ObjClass*> smallClasses[kMaxSmallClasses];
+std::atomic<ObjClass*> classesByCallId[32768];
 
 uint32_t newShape() {
     static std::atomic<uint32_t> next{1};

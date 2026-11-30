@@ -59,6 +59,11 @@ struct Exit {
     // A whole function's return the VM's quick RETURN could make, its result on top (and checked to be of
     // the type the function returns): a call from native code takes it as the callee's return (part 6).
     bool returns = false;
+    // In a body put in place at a call (emitter plan part 7): the call (native::CallInfo). Leaving here, the
+    // callee's frame is kept for the VM as part 6's callee's that leaves is, and the caller leaves at its call.
+    const void* leaves = nullptr;
+    // A miss where a method call met a class its region had not (part 7.3; native::kOutClassMiss).
+    bool classMiss = false;
 };
 
 // An instruction of the region: its steps, its ways out (by index), whether its last step goes on
@@ -76,6 +81,12 @@ struct Instruction {
     // instruction the caller goes on at once the callee has returned, a way in.
     const void* call = nullptr;
     int resumeIns = -1;
+    // Or its callee's body put in place (emitter plan part 7): where it starts, the way in of its first
+    // instruction (the call checked and its arguments put in its frame first, as part 6's call does).
+    int inlineIns = -1;
+    // A method call met by two to four classes (part 7.3): after `call` (chained), the calls of the other
+    // classes in turn, each with its body's way in where it is put in place (-1: part 6's call).
+    std::vector<std::pair<const void*, int>> more;
 };
 
 // What a way in loads: each register it reads before writing, from its slot, checked first to hold
@@ -94,6 +105,7 @@ struct Entry {
     int top = 0;
     std::vector<Load> loads;
     bool way = true;  // one the VM goes in by (not only a way back in that a way out of the region takes)
+    const void* leaves = nullptr;  // in a body put in place: as Exit::leaves, where a check leaves at once
 };
 
 struct Region {
@@ -151,5 +163,26 @@ void take(const Region& r, bool dumping);
 // The region made by the SSA tier (WW_SSA=on): each way in the VM goes in by (the first first), with
 // its address in the code; none where the tier refuses it (the first tier then makes it).
 std::vector<std::pair<uint32_t, void*>> make(const Region& r, bool dumping, std::vector<std::string>* names);
+
+// A callee's body put in place at a call (emitter plan part 7, ssa_inline.cpp): `body`, the callee's
+// whole-function region as the first tier described it, joined to `r` after its instructions, its
+// frame's slots `calleeAt` on (past the caller's context), its own registers given numbers of their
+// own (from `ownFrom` down); its return the caller's way in after the call (`resumeIns`), its result in
+// slots `s` and `a`; every other way out, and every check of a way in, leaving as part 6's callee
+// that leaves does (`call`, native::CallInfo). `at`: the body's way in, which the call then goes into.
+// False, `r` as it was, where the body has a step whose slots it cannot rename ("why").
+bool putInPlace(Region& r, int callIns, int resumeIns, const Region& body, int64_t calleeAt, int s, int a, const void* call, int ownFrom, int& at,
+                std::string& why, const Exit* flowFrom = nullptr, std::vector<Step>* checks = nullptr);
+// Whether a body may be put in place as part of the caller's code itself (`flowFrom` above, emitter plan part
+// 7.2): the caller's values going on in its registers through the body and back, the call's way out (`callIns`'s
+// first, which writes back the caller's frame) written back only where the body leaves, which putInPlace
+// then adds to each of the body's ways out. Not where the body writes its receiver or an argument, reads
+// one in memory that the call's way out would write first, returns other than by a jump, or a bool lives
+// in the flag across the call.
+bool canFlow(const Region& r, int callIns, const Region& body, const void* call);
+// Why canFlow last answered no.
+extern thread_local std::string flowRefused;
+// A region's description as text (WW_DUMP_DESCRIPTION).
+std::string describe(const Region& r);
 
 }  // namespace ww::native::ssa

@@ -3,7 +3,7 @@ cmake_minimum_required(VERSION 3.20)
 # M3.5 is 0.3.5, M4 is 0.4.0, M5 is 0.5.0, M6 is 0.6.0, M6.5 is 0.6.5, M6.6 is 0.6.6, M6.6.2 is
 # 0.6.6.2, M6.7 is 0.6.7, M7 is 0.7.0, M8 is 0.8.0, M9.5 (native code, docs/native-plan.html) is 0.9.5.
 # Between milestones each minor build counts up after it (the user, 2026-11-17): 0.9.5001, 0.9.5002...
-project(WinterWolf VERSION 0.9.5148 LANGUAGES CXX)
+project(WinterWolf VERSION 0.9.5149 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -200,7 +200,7 @@ endif()
 # (src/native/steps.cpp), plain C++ any compiler builds. On x86-64 Windows and Linux, and ARM64
 # Linux (part 5); elsewhere ww is built without native code. Checked by ww itself as the build's
 # step. Both encoders are built everywhere: the check tests each one's forms.
-target_sources(ww_core PRIVATE src/native/native.cpp src/native/regions.cpp src/native/ssa.cpp src/native/ssa_registers.cpp src/native/ssa_code.cpp src/native/x64.cpp src/native/arm64.cpp src/native/steps.cpp src/native/code.cpp)
+target_sources(ww_core PRIVATE src/native/native.cpp src/native/regions.cpp src/native/ssa.cpp src/native/ssa_registers.cpp src/native/ssa_code.cpp src/native/ssa_inline.cpp src/native/x64.cpp src/native/arm64.cpp src/native/steps.cpp src/native/code.cpp)
 set(WW_NATIVE_HERE OFF)
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64|ARM64)$")
   target_sources(ww_core PRIVATE src/native/steps_arm64.cpp)
