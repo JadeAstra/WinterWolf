@@ -29,3 +29,4 @@ print([tried(cmath.rect, r, t) for r, t in [(2, inf), (0, inf), (nan, inf), (inf
 print(cmath.isclose(1e300 + 1e300j, 1e300 + 1.0000000001e300j), cmath.isclose(complex(inf, 1), complex(inf, 1)), cmath.isclose(1 + 1j, 1 + 1.1j, abs_tol=0.2))
 print([abs(z) for z in [3 + 4j, complex(inf, nan), complex(nan, 2), 1e-310 + 1e-310j, 0.3 + 0.5j]])
 print(tried(abs, 1e308 + 1e308j), tried(abs, 1.7e308 + 1.7e308j), (0.3 + 0.5j) ** 1.5)
+# gc stress: leave out (402 s under GC stress, eight at once, 2026-11-29: its part with another past 600 s; cmath's functions are as plain to the collector as math's)

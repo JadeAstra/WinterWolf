@@ -383,32 +383,137 @@ internal fun __pyFramesWithin(frames : List<string>, file : string) : List<strin
 // The traceback of `e` as Python writes it, what caused it first; with `within`, its frames from
 // the code compiled under that name in.
 fun pyFormatException(e : PyExc, seen : open List<PyExc>, within : string? = null) : List<string> {
-  val out : open List<string> = []
-  seen.add(e)
-  val cause = e.cause
-  val context = e.context
-  if (cause is PyExc and !seen.any { it === cause }) {
-    out.addAll(pyFormatException(cause as PyExc, seen, within))
-    out.add("")
-    out.add("The above exception was the direct cause of the following exception:")
-    out.add("")
-  } else if (context is PyExc and !e.suppressContext and !seen.any { it === context }) {
-    out.addAll(pyFormatException(context as PyExc, seen, within))
-    out.add("")
-    out.add("During handling of the above exception, another exception occurred:")
-    out.add("")
-  }
-  val frames = pyTracebackLines(within == null ? pyExcFrames(e) : __pyFramesWithin(pyExcFrames(e), within!!))
-  if (frames.isNotEmpty()) {
-    out.add("Traceback (most recent call last):")
-    out.addAll(frames)
-  }
-  out.add(pyExcLine(e))
+  val text = pyFormatExceptionParts(e, true, { x -> pyTracebackEntries(within == null ? pyExcFrames(x) : __pyFramesWithin(pyExcFrames(x), within!!)) },
+                                    { x -> pyExcOnlyLines(x) }).join("")
+  val lines = text.split("\n")
+  return lines.isNotEmpty() and lines.last().isEmpty() ? lines.dropLast(1) : lines
+}
+
+// The exception's own lines, each without its line end: "Type: message", then its notes.
+fun pyExcOnlyLines(e : PyExc) : List<string> {
+  val out : open List<string> = [pyExcLine(e)]
   val notes = e.dict == null ? pyUnbound : e.dict!!.get("__notes__", pyUnbound)
   if (notes is open List<any?>) {
     for n in notes as open List<any?> { out.add(n is string ? n as string : pyStr(n)) }
   }
   return out
+}
+
+// Where CPython's traceback.TracebackException.format is in a format: how deep in exception
+// groups (each a box, its members drawn two further in), and whether a box is yet to be closed.
+class PyExcPrint {
+  var depth = 0
+  var needClose = false
+  val seen : open List<PyExc> = []
+  fun indent() : string => " ".repeat(2 * depth)
+  // `text` (lines, each ending in a line end) drawn at this depth: in a box, behind its margin.
+  fun emit(out : open List<string>, text : string, margin : string = "|") {
+    if (depth == 0) {
+      out.add(text)
+      return
+    }
+    val sb = StringBuilder()
+    val lead = indent() + margin + " "
+    // Every line, an empty one too (CPython's textwrap.indent, told to take all), but for the
+    // nothing after the last line end.
+    val lines = text.split("\n")
+    for li in lines.indices {
+      if (li == lines.size - 1 and lines[li].isEmpty()) { continue }
+      sb.append(lead + lines[li] + "\n")
+    }
+    out.add(sb.toString())
+  }
+}
+
+// An exception as CPython's traceback module writes it, in parts each ending in a line end (what
+// traceback.format_exception gives): what caused it first (unless `chain` is false), its frames
+// (`frames` of it, outermost first) and its own lines (`only`); an exception group drawn in its
+// boxes, each member numbered, 15 at most and 10 deep, as CPython draws them.
+fun pyFormatExceptionParts(e : PyExc, chain : bool, frames : (PyExc) -> List<PyFrameEntry>, only : (PyExc) -> List<string>,
+                           ctx : PyExcPrint = PyExcPrint()) : List<string> {
+  val out : open List<string> = []
+  // The chain, the first cause first.
+  val chained : open List<List<any?>> = []
+  var at : PyExc? = e
+  ctx.seen.add(e)
+  while (at != null) {
+    val x = at!!
+    var message : string? = null
+    var next : PyExc? = null
+    if (chain) {
+      val cause = x.cause
+      val context = x.context
+      if (cause is PyExc and !ctx.seen.any { it === cause }) {
+        message = "\nThe above exception was the direct cause of the following exception:\n\n"
+        next = cause as PyExc
+      } else if (context is PyExc and !x.suppressContext and !ctx.seen.any { it === context }) {
+        message = "\nDuring handling of the above exception, another exception occurred:\n\n"
+        next = context as PyExc
+      }
+    }
+    chained.add([message, x])
+    if (next != null) { ctx.seen.add(next!!) }
+    at = next
+  }
+  for k in (chained.size - 1) downTo 0 {
+    val message = chained[k][0]
+    val x = chained[k][1] as PyExc
+    val members = x.cls.isSubtype(pyBaseExceptionGroupType) and x.args.items.size >= 2 ? pyIterable(x.args.items[1]) : null
+    if (message != null) { ctx.emit(out, message as string) }
+    val stack = frames(x)
+    if (members == null) {
+      if (stack.isNotEmpty()) {
+        ctx.emit(out, "Traceback (most recent call last):\n")
+        for f in stack { ctx.emit(out, __pyFrameText(f)) }
+      }
+      for line in only(x) { ctx.emit(out, line + "\n") }
+    } else if (ctx.depth > 10) {
+      ctx.emit(out, "... (max_group_depth is 10)\n")
+    } else {
+      val top = ctx.depth == 0
+      if (top) { ctx.depth += 1 }
+      if (stack.isNotEmpty()) {
+        ctx.emit(out, "Exception Group Traceback (most recent call last):\n", top ? "+" : "|")
+        for f in stack { ctx.emit(out, __pyFrameText(f)) }
+      }
+      for line in only(x) { ctx.emit(out, line + "\n") }
+      val n = members!!.size <= 15 ? members!!.size : 16
+      ctx.needClose = false
+      for i in 0..<n {
+        val last = i == n - 1
+        if (last) { ctx.needClose = true }
+        val truncated = i >= 15
+        val title = truncated ? "..." : "${i + 1}"
+        out.add(ctx.indent() + (i == 0 ? "+-" : "  ") + "+---------------- $title ----------------\n")
+        ctx.depth += 1
+        if (!truncated) {
+          val member = members!![i]
+          if (member is PyExc) {
+            out.addAll(pyFormatExceptionParts(member as PyExc, chain, frames, only, ctx))
+          } else {
+            ctx.emit(out, pyStr(member) + "\n")
+          }
+        } else {
+          val remaining = members!!.size - 15
+          ctx.emit(out, "and $remaining more exception${remaining > 1 ? "s" : ""}\n")
+        }
+        if (last and ctx.needClose) {
+          out.add(ctx.indent() + "+------------------------------------\n")
+          ctx.needClose = false
+        }
+        ctx.depth -= 1
+      }
+      if (top) { ctx.depth = 0 }
+    }
+  }
+  return out
+}
+
+// A frame as a traceback writes it: two lines, or one where there is no text.
+internal fun __pyFrameText(f : PyFrameEntry) : string {
+  val text = f.text
+  val head = "  File \"${f.path}\", line ${f.line}, in ${f.name}\n"
+  return text != null and text!!.isNotEmpty() ? head + "    ${text!!}\n" : head
 }
 
 // An error nothing caught, written to standard error as Python does; the exit code it makes.

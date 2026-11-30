@@ -143,3 +143,4 @@ for p in sorted(here.rglob("*"), key=lambda p: -len(p.parts)):
 os.chdir(start)
 work.rmdir()
 print(work.exists(), "done")
+# gc stress: leave out (660 s under GC stress, eight programs at once on the AMD computer, 2026-11-29: pathlib's classes over os and fnmatch; picked for the round once the lib folder had two more programs)

@@ -141,3 +141,4 @@ c.traps[Overflow] = False
 print(D("9e9") * 100, D("1e-9") / 1000, D("1e-15") / 1000)
 c.traps[Underflow] = True
 show(lambda: D("1e-9") / D("1e9"))
+# gc stress: leave out (663 s under GC stress, eight programs at once on the AMD computer, 2026-11-29: Decimal's arithmetic in Python classes; picked for the round once the lib folder had the exception groups' and async contextlib's programs)

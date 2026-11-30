@@ -118,6 +118,9 @@ class PyScopes(val file : string) {
   var problem : PySyntaxError? = null
   // Inside an annotation (not in a lambda or comprehension in it).
   private var inAnnotation = false
+  // How many comprehensions' iterables are being read: a walrus anywhere in one (a lambda's body
+  // in it too) is an error, as in CPython's symtable.
+  private var inCompIter = 0
 
   fun make(kind : PyScopeKind, name : string, parent : PyScope?, node : PyNode?) : PyScope {
     val s = PyScope(kind, name, parent, count)
@@ -358,7 +361,9 @@ class PyScopes(val file : string) {
 
   // A comprehension or generator expression: its first iterable is worked out outside it.
   private fun comprehension(node : PyExpr, gens : List<PyComprehension>, parts : List<PyExpr>, s : PyScope, genexp : bool) {
+    inCompIter += 1
     expr(gens[0].iter, s)
+    inCompIter -= 1
     val saved = inAnnotation
     inAnnotation = false
     comprehensionInside(node, gens, parts, s, genexp)
@@ -378,7 +383,11 @@ class PyScopes(val file : string) {
       c.isGenerator = true
     }
     for (i, g) in gens.withIndex() {
-      if (i > 0) { expr(g.iter, c) }
+      if (i > 0) {
+        inCompIter += 1
+        expr(g.iter, c)
+        inCompIter -= 1
+      }
       expr(g.target, c)
       for cond in g.ifs { expr(cond, c) }
     }
@@ -398,6 +407,7 @@ class PyScopes(val file : string) {
       }
       is PyNamedExpr -> {
         if (inAnnotation) { fail("named expression cannot be used within an annotation", e) }
+        if (inCompIter > 0) { fail("assignment expression cannot be used in a comprehension iterable expression", e) }
         expr(e.value, s)
         val t = walrusScope(s, e)
         val name = (e.target as PyName).id

@@ -6,28 +6,32 @@ ww="$1"
 dir="$2"
 shift 2
 cd "$dir" || exit 1
+# A folder of its own for what each program gave, so that two checks at once (2026-11-29: a
+# second one, started while the first ran, read the first one's output) do not share files.
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
 files="$@"
 if [ -z "$files" ]; then files=$(ls *.py *.snippy | grep -v "^_"); fi
 cr=$(printf '\r')
 bad=0
 for f in $files; do
   rm -f -- *.tmp   # what a program leaves (mod_io.py's files), as expect.sh deletes them
-  "$ww" "$f" > /tmp/snippy.raw 2> /tmp/snippy.rawerr < /dev/null
+  "$ww" "$f" > $tmp/snippy.raw 2> $tmp/snippy.rawerr < /dev/null
   code=$?
   rm -f -- *.tmp
-  sed "s/$cr\$//" /tmp/snippy.raw > /tmp/snippy.out
-  sed "s/$cr\$//" /tmp/snippy.rawerr > /tmp/snippy.stderr
+  sed "s/$cr\$//" $tmp/snippy.raw > $tmp/snippy.out
+  sed "s/$cr\$//" $tmp/snippy.rawerr > $tmp/snippy.stderr
   {
     echo "$code"
-    grep -E '^  File ".*", line [0-9]+, in ' /tmp/snippy.stderr | sed -E 's/^  File ".*", line ([0-9]+), in (.*)$/line \1, in \2/'
-    tail -n 1 /tmp/snippy.stderr
-  } > /tmp/snippy.err
-  if ! cmp -s /tmp/snippy.out "$f.out" || ! cmp -s /tmp/snippy.err "$f.err"; then
+    grep -E '^  File ".*", line [0-9]+, in ' $tmp/snippy.stderr | sed -E 's/^  File ".*", line ([0-9]+), in (.*)$/line \1, in \2/'
+    tail -n 1 $tmp/snippy.stderr
+  } > $tmp/snippy.err
+  if ! cmp -s $tmp/snippy.out "$f.out" || ! cmp -s $tmp/snippy.err "$f.err"; then
     bad=$((bad + 1))
     echo "=== $f differs"
-    diff -a "$f.out" /tmp/snippy.out | head -${LINES_SHOWN:-12}
-    diff -a "$f.err" /tmp/snippy.err | head -8
-    if [ -s /tmp/snippy.stderr ] && ! cmp -s /tmp/snippy.err "$f.err"; then head -5 /tmp/snippy.stderr; fi
+    diff -a "$f.out" $tmp/snippy.out | head -${LINES_SHOWN:-12}
+    diff -a "$f.err" $tmp/snippy.err | head -8
+    if [ -s $tmp/snippy.stderr ] && ! cmp -s $tmp/snippy.err "$f.err"; then head -5 $tmp/snippy.stderr; fi
   fi
 done
 echo "$bad differ"
