@@ -41,13 +41,17 @@
 
 #ifdef _WIN32
 // The C runtime's tables of what runs as the program starts: the
-// initializers of C++ globals and of C globals. (Those of thread_local variables, run as each
-// thread starts, are not public; such a variable in those files is made on first use too.)
+// initializers of C++ globals and of C globals. Those of thread_local variables, run as each
+// thread starts, are not public: they lie between two marks of this file's own.
 extern "C" {
 using StartFunction = void(__cdecl*)();
 extern StartFunction __xc_a[], __xc_z[];
 extern StartFunction __xi_a[], __xi_z[];
 }
+#pragma section(".CRT$XDB", long, read)
+#pragma section(".CRT$XDY", long, read)
+extern "C" __declspec(allocate(".CRT$XDB")) StartFunction const wwThreadStartFirst[] = {nullptr};
+extern "C" __declspec(allocate(".CRT$XDY")) StartFunction const wwThreadStartLast[] = {nullptr};
 #endif
 
 using namespace ww;
@@ -92,9 +96,10 @@ std::string startupCodeIn(const std::vector<std::string>& names) {
         }
         return {};
     };
-    const std::pair<StartFunction*, StartFunction*> tables[] = {{__xc_a, __xc_z}, {__xi_a, __xi_z}};
+    const std::pair<const StartFunction*, const StartFunction*> tables[] = {
+        {__xc_a, __xc_z}, {__xi_a, __xi_z}, {wwThreadStartFirst, wwThreadStartLast}};
     for (const auto& table : tables) {
-        for (StartFunction* entry = table.first; entry < table.second; entry++) {
+        for (const StartFunction* entry = table.first; entry < table.second; entry++) {
             if (*entry == nullptr) continue;
             std::string section = inNamed(reinterpret_cast<const void*>(*entry));
             if (!section.empty()) {
@@ -112,11 +117,11 @@ std::string startupCodeIn(const std::vector<std::string>& names) {
 }
 
 // The build's check of the sections a built program leaves out (D161), on the link maps of
-// ww.exe, of the core and the window linked alone, and of the core alone: every function
+// ww.exe, of all but the compiler side linked alone, and of the core alone: every function
 // those need is in ww.exe in a section they keep, not one left out. A template or inline
 // function that files on both sides use is made once, from either; this catches the one made
 // on the side left out. What is wrong, or nothing.
-std::string checkMaps(const std::string& wwMap, const std::string& withWindowMap, const std::string& plainMap) {
+std::string checkMaps(const std::string& wwMap, const std::string& withPartsMap, const std::string& plainMap) {
     // A map's sections by their number, and its symbols with the number of the section each is in.
     struct Map {
         std::unordered_map<std::string, std::string> sectionNamed;  // "0003" -> ".wwc"
@@ -129,6 +134,7 @@ std::string checkMaps(const std::string& wwMap, const std::string& withWindowMap
         bool symbols = false;
         while (std::getline(file, line)) {
             if (line.find("Publics by Value") != std::string::npos) symbols = true;
+            if (line.find("Static symbols") != std::string::npos) break;  // each file's own, of any name
             std::istringstream words(line);
             std::string place, second, third;
             if (!(words >> place) || place.size() != 13 || place[4] != ':') continue;
@@ -147,8 +153,8 @@ std::string checkMaps(const std::string& wwMap, const std::string& withWindowMap
         }
         return true;
     };
-    Map ww, withWindow, plain;
-    if (!read(wwMap, ww) || !read(withWindowMap, withWindow) || !read(plainMap, plain)) return "a link map cannot be read";
+    Map ww, withParts, plain;
+    if (!read(wwMap, ww) || !read(withPartsMap, withParts) || !read(plainMap, plain)) return "a link map cannot be read";
     auto check = [&](const Map& needs, const std::vector<std::string>& leftOut, const std::vector<std::string>& allowed) -> std::string {
         for (const auto& [symbol, number] : needs.sectionOf) {
             if (std::find(allowed.begin(), allowed.end(), symbol) != allowed.end()) continue;
@@ -161,10 +167,14 @@ std::string checkMaps(const std::string& wwMap, const std::string& withWindowMap
         }
         return {};
     };
-    if (std::string wrong = check(withWindow, {".wwc", ".wws"}, {}); !wrong.empty()) return wrong;
-    // The core calls the window's two entry points only when its section is there.
-    return check(plain, {".wwc", ".wws", ".wwt"},
-                 {"?registerJade@ww@@YAXAEAVVM@1@@Z", "?registerText@ww@@YAXAEAVVM@1@@Z"});
+    // The core calls these parts' entry points only when their sections are there.
+    std::vector<std::string> entries = {"?registerTensor@ww@@YAXAEAVVM@1@@Z", "?registerWebp@ww@@YAXAEAVVM@1@@Z"};
+    for (const auto& [symbol, number] : ww.sectionOf)
+        for (const char* name : {"?name@unicode@ww@@", "?codeNamed@unicode@ww@@", "?namedSequence@unicode@ww@@"})
+            if (symbol.compare(0, std::strlen(name), name) == 0) entries.push_back(symbol);
+    entries.insert(entries.end(), {"?registerJade@ww@@YAXAEAVVM@1@@Z", "?registerText@ww@@YAXAEAVVM@1@@Z"});
+    if (std::string wrong = check(withParts, {".wwc", ".wws"}, {}); !wrong.empty()) return wrong;
+    return check(plain, {".wwc", ".wws", ".wwm", ".wwp", ".wwn", ".wwt"}, entries);
 }
 
 // Leaves the bytes of the named sections out of an executable's image (M6.5 part 5, D161):
@@ -950,6 +960,11 @@ int buildFile(const std::string& path, std::string outPath, bool asExecutable, b
     std::vector<std::string> unneeded;
     if (!scripts) unneeded = {".wwc", ".wws"};
     if (!scripts && !namesGlobal(session.program, {"__jade", "__text"})) unneeded.push_back(".wwt");
+    // Tensor's code, WebP's and the names of characters, the same way.
+    if (!scripts && !namesGlobal(session.program, {"__tensor"})) unneeded.push_back(".wwm");
+    if (!scripts && !namesGlobal(session.program, {"__webp"})) unneeded.push_back(".wwp");
+    if (!scripts && !namesGlobal(session.program, {"charNamed", "unicodeNamedSequence"}) && !usesText(session.program, "unicodeName"))
+        unneeded.push_back(".wwn");
     if (const std::string inside = startupCodeIn(unneeded); !inside.empty()) {
         std::cerr << "ww: internal error: " << inside << "\n";
         return kExitCannotWrite;
@@ -1604,7 +1619,7 @@ int dispatch(const std::vector<std::string>& given) {
     if (command == "--check-sections" && args.size() == 4) {
         // The build's check of what a built program leaves out (D161): nothing of it runs as the
         // program starts, and nothing a built program keeps is made there (the link maps).
-        std::string wrong = startupCodeIn({".wwc", ".wws", ".wwt"});
+        std::string wrong = startupCodeIn({".wwc", ".wws", ".wwm", ".wwp", ".wwn", ".wwt"});
         if (wrong.empty()) wrong = checkMaps(args[1], args[2], args[3]);
         if (wrong.empty()) return 0;
         std::cerr << "ww: " << wrong << "\n";
@@ -1620,7 +1635,11 @@ int dispatch(const std::vector<std::string>& given) {
         }
         std::string wrong;
         try {
-            wrong = ww::native::check();
+            // The encoders, form by form (emitter plan part 2; here, their tables being left out
+            // of a built program), then the rest.
+            if (std::string forms = ww::native::x64::checkForms(); !forms.empty()) wrong = "the x86-64 encoder: " + forms;
+            else if (std::string arm = ww::native::arm64::checkForms(); !arm.empty()) wrong = "the ARM64 encoder: " + arm;
+            else wrong = ww::native::check();
         } catch (const std::exception& e) {
             wrong = e.what();
         }

@@ -2520,6 +2520,12 @@ struct Reach {
         auto found = spansOf.find(slot);
         if (found != spansOf.end())
             for (const auto& span : found->second) spanWork.push_back(span);
+        auto waited = waiting.find(slot);
+        if (waited != waiting.end()) {
+            const auto spans = std::move(waited->second);
+            waiting.erase(waited);
+            for (const auto& span : spans) extension(span.first, span.second);
+        }
     }
 
     // A member name, without the signature a form of a name with several has after it
@@ -2531,7 +2537,69 @@ struct Reach {
         if (!reachedName.insert(member).second) return;
         auto found = extensionsNamed.find(member);
         if (found != extensionsNamed.end())
-            for (const auto& span : found->second) spanWork.push_back(span);
+            for (const auto& span : found->second) extension(span.first, span.second);
+    }
+
+    // An extension of a name reached. One with a parameter that only takes an object of a class
+    // (`op Number.+(tensor : Tensor<T>)`) cannot be called where no such object can be, so it waits
+    // until the class is reached: every `+` kept Tensor and, through it, images and their formats
+    // (2026-12-01: 330 KB in every built program).
+    std::set<std::pair<const FunctionProto*, size_t>> extensionsKept;
+    std::unordered_map<int, std::vector<std::pair<FunctionProto*, size_t>>> waiting;
+    std::unordered_set<int> interfaces;   // the globals of interfaces, which other classes' objects fit
+    std::unordered_set<int> madeByName;   // those of the classes the runtime makes objects of by name
+    void extension(FunctionProto* module, size_t index) {
+        for (int slot : classesNeeded(*module, module->spans[index]))
+            if (!reachedGlobal[static_cast<size_t>(slot)]) {
+                waiting[slot].emplace_back(module, index);
+                return;
+            }
+        if (extensionsKept.insert({module, index}).second) spanWork.emplace_back(module, index);
+    }
+
+    // Whether the code makes an interface, itself or in a function it makes (a class's structure may
+    // be set up in one; a class with an interface inside is taken for one too, which only keeps more).
+    static bool marksInterface(const FunctionProto& f, size_t start, size_t end) {
+        for (size_t at = start; at < end && at < f.code.size(); at += instructionSize(f.code, at)) {
+            const Op op = static_cast<Op>(f.code[at]);
+            if (op == Op::MarkInterface) return true;
+            if (!makesFunction(op)) continue;
+            const size_t index = static_cast<size_t>(f.code[at + 1] | (f.code[at + 2] << 8));
+            if (index >= f.protos.size() || f.protos[index] == nullptr) continue;
+            FunctionProto& made = *f.protos[index];
+            if (made.deferred != nullptr) loadDeferred(made);
+            if (marksInterface(made, 0, made.code.size())) return true;
+        }
+        return false;
+    }
+
+    // The classes an object of which each call of the extension must be given: its parameters'
+    // checks, which its code starts with (GetLocal, GetGlobal the class, CheckParam), of those that
+    // take no null; none an interface's, nor of a class the runtime finds by its name.
+    std::vector<int> classesNeeded(const FunctionProto& module, const DeclarationSpan& span) const {
+        std::vector<int> needed;
+        for (size_t at = span.start; at < span.end && at < module.code.size(); at += instructionSize(module.code, at)) {
+            const Op made = static_cast<Op>(module.code[at]);
+            if (!makesFunction(made)) continue;
+            const size_t index = static_cast<size_t>(module.code[at + 1] | (module.code[at + 2] << 8));
+            if (index >= module.protos.size() || module.protos[index] == nullptr) continue;
+            FunctionProto& f = *module.protos[index];
+            if (f.deferred != nullptr) loadDeferred(f);
+            for (size_t i = 0; i < f.code.size(); i += instructionSize(f.code, i)) {
+                // Only what every call does: up to the first jump.
+                const Op op = static_cast<Op>(f.code[i]);
+                if (targetOperand(op) != 0) break;
+                if (op != Op::GetGlobal) continue;
+                const size_t next = i + instructionSize(f.code, i);
+                if (next >= f.code.size() || static_cast<Op>(f.code[next]) != Op::CheckParam) continue;
+                const int slot = f.code[i + 1] | (f.code[i + 2] << 8);
+                const uint8_t type = f.code[next + 3];
+                if (type != kTypeInstance || static_cast<size_t>(slot) >= reachedGlobal.size()) continue;
+                if (interfaces.count(slot) == 0 && madeByName.count(slot) == 0 && spansOf.count(slot) != 0) needed.push_back(slot);
+            }
+            break;
+        }
+        return needed;
     }
 
     // Whether the span was reached: its global, or for an extension its name.
@@ -2539,8 +2607,7 @@ struct Reach {
         if (span.kind == DeclarationSpan::Global) return reachedGlobal[span.key] != 0;
         if (span.kind == DeclarationSpan::Reflect || span.kind == DeclarationSpan::ReflectMethods)
             return metaKept.count({&module, static_cast<size_t>(&span - module.spans.data())}) != 0;
-        return span.key < module.constants.size() && module.constants[span.key].isString() &&
-               reachedName.count(bare(asString(module.constants[span.key])->utf8())) != 0;
+        return extensionsKept.count({&module, static_cast<size_t>(&span - module.spans.data())}) != 0;
     }
 
     void function(FunctionProto* f) {
@@ -2799,6 +2866,20 @@ bool namesGlobal(const Program& program, const std::vector<std::string>& names, 
     return false;
 }
 
+bool usesText(const Program& program, const std::string& text) {
+    std::vector<const FunctionProto*> work(program.modules.begin(), program.modules.end());
+    while (!work.empty()) {
+        const FunctionProto* f = work.back();
+        work.pop_back();
+        if (f == nullptr) continue;
+        if (f->deferred != nullptr) loadDeferred(const_cast<FunctionProto&>(*f));
+        for (const FunctionProto* nested : f->protos) work.push_back(nested);
+        for (const Value& c : f->constants)
+            if (c.isString() && asString(c)->utf8() == text) return true;
+    }
+    return false;
+}
+
 LeftOut leaveOutUnreachable(Program& program, const std::vector<std::string>& globalsByName,
                             const std::vector<std::string>& membersByName) {
     Reach reach(program);
@@ -2824,6 +2905,7 @@ LeftOut leaveOutUnreachable(Program& program, const std::vector<std::string>& gl
             const DeclarationSpan& span = module->spans[i];
             if (span.kind == DeclarationSpan::Global) {
                 reach.spansOf[span.key].emplace_back(module, i);
+                if (Reach::marksInterface(*module, span.start, span.end)) reach.interfaces.insert(span.key);
                 // Any other global it defines needs it as well: the classes declared inside a
                 // class are made in its span (M7: an enum inside a class nothing used was left
                 // out with it, and the code that sets the enum up was not).
@@ -2840,6 +2922,14 @@ LeftOut leaveOutUnreachable(Program& program, const std::vector<std::string>& gl
                 reach.extensionsNamed[Reach::bare(asString(module->constants[span.key])->utf8())].emplace_back(module, i);
             }
         }
+    }
+    // What the runtime looks for by name where it is there (vm.cpp, script.cpp), besides.
+    static const std::unordered_set<std::string> foundWhereThere{"Class", "ListView", "ImageCanvas", "MapEntry", "BigInt"};
+    for (size_t slot = 0; slot < program.globalNames.size(); slot++) {
+        if (foundWhereThere.count(program.globalNames[slot]) != 0 || program.globalNames[slot].rfind("__ScriptProxy_", 0) == 0)
+            reach.madeByName.insert(static_cast<int>(slot));
+        for (const std::string& name : globalsByName)
+            if (program.globalNames[slot] == name) reach.madeByName.insert(static_cast<int>(slot));
     }
     for (size_t slot = 0; slot < program.globalNames.size(); slot++)
         for (const std::string& name : globalsByName)

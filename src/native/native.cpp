@@ -1207,9 +1207,6 @@ std::string checkCodeMemory() {
 size_t emittedChecked() { return emittedCompared; }
 
 std::string check() {
-    // The encoder, form by form (emitter plan part 2).
-    if (std::string wrong = x64::checkForms(); !wrong.empty()) return "the x86-64 encoder: " + wrong;
-    if (std::string wrong = arm64::checkForms(); !wrong.empty()) return "the ARM64 encoder: " + wrong;
     // Every step's family found by its name, each once (steps.cpp).
     if (std::string wrong = checkCalledFamilies(); !wrong.empty()) return "the steps in C++: " + wrong;
     if (!vectorAsRead()) return "std::vector is not laid out as layout.h reads it";

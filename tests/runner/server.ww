@@ -40,6 +40,7 @@
 //                     those servers (%LOCALAPPDATA%\WinterWolf\remote-client, as run.ww's)
 //   --received <dir>  where the files it is sent go (Downloads\WinterWolf)
 //   --heartbeat <s>   says something to a run's client at least so often (30; a test's server)
+//   --setup-wait <s>  waits so long in the first run's setting up (a test's server)
 //   --lifetime <s>    ends after so many seconds (a test's server, which an update may start
 //                     again where the test cannot end it)
 //   --install         started at sign-in from now on, minimized, with the options given here (on
@@ -79,6 +80,8 @@ var uninstall = false
 var lifetime = 0
 // The longest a run goes with nothing said to its client (remote.ww: four of these, the connection lost).
 var heartbeatSeconds = 30
+// A test's: how long the first run's setting up is held up (0 once it has been).
+var setupWait = 0
 var local = false
 var clientState = stateFolder("remote-client")
 var received = receivedFolder()
@@ -106,6 +109,7 @@ while (i < arguments.size) {
     "--install" -> install = true
     "--lifetime" -> { lifetime = value.toIntOrNull() ?: -1; i += 1 }
     "--heartbeat" -> { heartbeatSeconds = value.toIntOrNull() ?: 0; i += 1 }
+    "--setup-wait" -> { setupWait = value.toIntOrNull() ?: 0; i += 1 }
     "--client-state" -> { clientState = FilePath(value).absolute; i += 1 }
     "--received" -> { received = FilePath(value).absolute; i += 1 }
     "--uninstall" -> uninstall = true
@@ -237,6 +241,9 @@ class RunRecord(val id : string, val folder : FilePath) {
   fun addLive(lines : string) {
     try { FilePath(folder, "live.txt").appendText(lines) } catch (e : IOException) { }
   }
+  fun addEvents(lines : string) {
+    try { FilePath(folder, "events.txt").appendText(lines) } catch (e : IOException) { }
+  }
   fun keep(name : string, text : string) {
     try { FilePath(folder, name).writeText(text) } catch (e : IOException) { }
   }
@@ -264,6 +271,26 @@ fun startRecord(who : string, arguments : List<string>, files : int, newFiles : 
   return record
 }
 
+// How far a run is, from its events as they were kept: each check is there as waiting before the
+// first starts, then as running, and as how it ended, each time it changes.
+fun progressOf(events : string) : string {
+  val last : open Map<string, string> = {:}
+  for (line in events.split("\n")) {
+    if (line.trim().isEmpty()) { continue }
+    try {
+      val e = readJson(line) as Map<string, any?>
+      last["${e["name"]}"] = "${e["status"]}"
+    } catch (e : Exception) { }   // a line not whole yet
+  }
+  if (last.isEmpty()) { return "nothing yet" }
+  fun of(status : string) : List<string> => last.keys.filter { last[it] == status }
+  val done = of("passed").size + of("failed").size + of("skipped").size
+  val going = of("running")
+  val failed = of("failed")
+  return "$done of ${last.size} checks done, ${failed.size} failed" + (failed.isEmpty() ? "" : " (${failed.take(8).join(", ")})") +
+         (going.isEmpty() ? "" : "; running: ${going.take(8).join(", ")}${going.size > 8 ? " and ${going.size - 8} more" : ""}")
+}
+
 // What a paired runner asks of its logs: the runs ({"logs": "runs"}), one run's file ({"logs":
 // "run", "id", "what": report, live or events}), or the server's own log ({"logs": "server",
 // "lines": n, the last 200 where not given}).
@@ -276,7 +303,11 @@ fun answerLogs(wire : Wire, who : string, asked : Map<string, any?>) throws IOEx
         try {
           if (facts.exists()) {
             val m = (readJson(facts.readText()) as Map<string, any?>).toOpenMap()
-            if (openRunsLock.useKey { f.name in openRuns }) { m["running"] = true }
+            if (openRunsLock.useKey { f.name in openRuns }) {
+              m["running"] = true
+              val events = FilePath(f, "events.txt")
+              if (events.exists()) { m["progress"] = progressOf(events.readText()) }
+            }
             list.add(m)
           }
         } catch (e : IOException) { }
@@ -286,7 +317,7 @@ fun answerLogs(wire : Wire, who : string, asked : Map<string, any?>) throws IOEx
     "run" -> {
       val id = "${asked["id"]}"
       val what = "${asked["what"] ?: "report"}"
-      if (!(what in ["report", "live", "events", "run"]) or id.contains("/") or id.contains("\\") or id.contains("..")) {
+      if (!(what in ["report", "live", "events", "run", "progress"]) or id.contains("/") or id.contains("\\") or id.contains("..")) {
         wire.sendJson({"failed": "not a run's log: $id $what"})
         return
       }
@@ -295,8 +326,9 @@ fun answerLogs(wire : Wire, who : string, asked : Map<string, any?>) throws IOEx
         wire.sendJson({"failed": "no run $id is kept"})
         return
       }
-      val file = FilePath(folder, what == "run" ? "run.json" : "$what.txt")
-      wire.sendJson({"text": file.exists() ? file.readText() : ""})
+      val file = FilePath(folder, what == "run" ? "run.json" : what == "progress" ? "events.txt" : "$what.txt")
+      val text = file.exists() ? file.readText() : ""
+      wire.sendJson({"text": what == "progress" ? progressOf(text) : text})
     }
     "server" -> {
       val lines = asked["lines"] is int ? asked["lines"] as int : 200
@@ -575,11 +607,31 @@ suspend fun run(wire : Wire, who : string, asked : Map<string, any?>) throws IOE
     }
     running = true
   }
+  val beating = Atomic(true)
   try {
     record.set("started", Instant.now().toString())
     // "beats": a word from it at least so many seconds apart while the run goes, by which the
     // client knows a connection that died without closing (remote.ww, remoteRun).
     wire.sendJson({"started": true, "beats": heartbeatSeconds})
+    // From here to the run's end, where nothing has been sent for that long (a check under GC
+    // stress may print nothing for ten minutes): {"running": true}. On a thread of its own, so
+    // that the folder's setting up and the report's gathering are covered as the run is
+    // (2026-12-01: the first beat came only once the runner had started, and remote_server.ww's
+    // first run, its setting up slow under the suite's load, was given up by its client). It says
+    // that this server is there and the connection up, not that the run gets on.
+    thread(daemon = true) {
+      while (beating.get()) {
+        Thread.sleep(100.milliseconds)
+        if (beating.get() and clock() - wire.lastSent.get() >= heartbeatSeconds) {
+          try { wire.sendJson({"running": true}) } catch (e : IOException) { beating.set(false) }
+        }
+      }
+    }
+    if (setupWait > 0) {
+      val held = setupWait
+      setupWait = 0
+      Thread.sleep(held.seconds)
+    }
     // The last run's window, left open with what it gave, closed: the folder is the new run's.
     closeLastWindow()
     val folder = FilePath(runs, "current")
@@ -658,7 +710,7 @@ suspend fun run(wire : Wire, who : string, asked : Map<string, any?>) throws IOE
       val text = file.readText()
       val end = text.lastIndexOf("\n")
       if (end + 1 <= from) { return from }
-      if (key == "live") { record.addLive(text[from..<end + 1]) }
+      if (key == "live") { record.addLive(text[from..<end + 1]) } else { record.addEvents(text[from..<end + 1]) }
       for (line in text[from..<end + 1].split("\n")) {
         val l = line.endsWith("\r") ? line.dropLast(1) : line
         if (l.isNotEmpty()) {
@@ -673,23 +725,11 @@ suspend fun run(wire : Wire, who : string, asked : Map<string, any?>) throws IOE
       sentEvents = forward(events, sentEvents, "event")
       sentLive = forward(live, sentLive, "live")
     }
-    // Until it ends, or (in its window, which stays open) its report is written; where nothing
-    // has been sent for a heartbeat's time (a check under GC stress may print nothing for ten
-    // minutes), {"running": true}.
+    // Until it ends, or (in its window, which stays open) its report is written.
     var code : int? = null
-    var lastWord = clock()
     while (code == null and !(windowed and report.exists())) {
       code = process.waitFor(200.milliseconds)
-      try {
-        val before = sentLive + sentEvents
-        sendLive()
-        if (sentLive + sentEvents != before) {
-          lastWord = clock()
-        } else if (clock() - lastWord >= heartbeatSeconds) {
-          wire.sendJson({"running": true})
-          lastWord = clock()
-        }
-      } catch (e : IOException) { }
+      try { sendLive() } catch (e : IOException) { }
     }
     try { sendLive() } catch (e : IOException) { }
     val wasStopped = stopped.exchange(true)
@@ -716,8 +756,10 @@ suspend fun run(wire : Wire, who : string, asked : Map<string, any?>) throws IOE
     record.keep("report.txt", said)
     try { record.keep("events.txt", events.readText()) } catch (e : IOException) { }
     onStatus?.invoke("Last run, for $who: exit code $code${wasStopped ? " (stopped)" : ""}, ${Instant.now().toString()[11..<16]} UTC")
+    beating.set(false)
     wire.sendJson({"done": true, "exit": code!!, "report": said})
   } finally {
+    beating.set(false)
     slot.useKey { running = false }
     openRunsLock.useKey { openRuns.remove(record.id) }
     try { trimStore() } catch (e : Exception) { say("the store not trimmed: ${e.message}") }

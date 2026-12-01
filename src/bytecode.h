@@ -1332,6 +1332,10 @@ LeftOut leaveOutUnreachable(Program& program, const std::vector<std::string>& gl
 // Whether any code of the program names one of these globals.
 bool namesGlobal(const Program& program, const std::vector<std::string>& names, bool outsideStd = false);
 
+// Whether any function of the program has this text among its constants: a member's name, or a
+// string's.
+bool usesText(const Program& program, const std::string& text);
+
 // The name of the member the instruction at `at` uses (GetProp, Invoke and the like), with
 // the signature of a form after it; null for an instruction that uses none.
 const std::string* memberNameAt(const FunctionProto& f, size_t at);

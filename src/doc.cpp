@@ -18,10 +18,11 @@
 // docs/language-template.html and src/std/*.ww.
 
 #include <algorithm>
+#include <cctype>
+#include <cstring>
 #include <fstream>
 #include <iostream>
 #include <map>
-#include <regex>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -29,6 +30,8 @@
 #include "ast.h"
 #include "lexer.h"
 #include "parser.h"
+
+#include "section_compiler.h"
 
 namespace ww {
 
@@ -70,9 +73,46 @@ std::string commentText(const std::string& line) {
 // The references to WinterWolf's design records a comment carries for its maintainers, `(D35)`,
 // `(D99, D102 to D105)`, `(M6.6 part 4)`, `(L14)`, mean nothing to a reader of the reference:
 // left out of it.
+// (Read by hand: std::regex makes globals as the program starts, which nothing here may, D161.)
 std::string withoutReferences(const std::string& s) {
-    static const std::regex reference(R"(\s*\((?:[DGLMR]\d+(?:\.\d+)*(?: part \d+)?(?:,\s*|\s+to\s+|\s+and\s+|;\s*)?)+\))");
-    return std::regex_replace(s, reference, "");
+    auto space = [&](size_t at) { return at < s.size() && std::isspace(static_cast<unsigned char>(s[at])) != 0; };
+    auto digit = [&](size_t at) { return at < s.size() && s[at] >= '0' && s[at] <= '9'; };
+    auto word = [&](size_t at, const char* w) { return s.compare(at, std::strlen(w), w) == 0; };
+    // Past one reference at `at` and what joins it to the next; `at` itself where there is none.
+    auto reference = [&](size_t at) {
+        size_t p = at;
+        if (p >= s.size() || std::strchr("DGLMR", s[p]) == nullptr || !digit(p + 1)) return at;
+        for (p++; digit(p);) p++;
+        while (p < s.size() && s[p] == '.' && digit(p + 1))
+            for (p++; digit(p);) p++;
+        if (word(p, " part ") && digit(p + 6))
+            for (p += 6; digit(p);) p++;
+        size_t q = p;
+        while (space(q)) q++;
+        if (p < s.size() && (s[p] == ',' || s[p] == ';')) {
+            for (p++; space(p);) p++;
+        } else if (q > p && word(q, "to") && space(q + 2)) {
+            for (p = q + 2; space(p);) p++;
+        } else if (q > p && word(q, "and") && space(q + 3)) {
+            for (p = q + 3; space(p);) p++;
+        }
+        return p;
+    };
+    std::string out;
+    for (size_t i = 0; i < s.size();) {
+        size_t p = i;
+        while (space(p)) p++;
+        if (p < s.size() && s[p] == '(') {
+            size_t at = ++p;
+            for (size_t next = reference(at); next != at; next = reference(at)) at = next;
+            if (at != p && at < s.size() && s[at] == ')') {
+                i = at + 1;
+                continue;
+            }
+        }
+        out += s[i++];
+    }
+    return out;
 }
 
 std::string inlineText(const std::string& raw) {

@@ -20,6 +20,7 @@
 namespace ww {
 
 bool runningBundledProgram = false;
+void (*waitForCacheWriter)() = nullptr;
 std::chrono::steady_clock::time_point executableStarted;
 
 // The file this process was started from; empty if it cannot be found out.
@@ -220,7 +221,12 @@ int runBundled(const std::filesystem::path& exe, std::vector<std::string> script
 
     vm.load(program);
     setSelfCommand({exe.string()});
-    return runProgram(vm, program, program.entry);
+    const int code = runProgram(vm, program, program.entry);
+    // What it compiled as it ran (Script, Snippy's exec) is being written to the cache from the
+    // compiled code itself, so before that goes, as the other ways of running do (2026-12-01: a
+    // built program could crash here, after all its output).
+    if (waitForCacheWriter != nullptr) waitForCacheWriter();
+    return code;
 }
 
 namespace {
@@ -243,6 +249,9 @@ bool sectionPresent(const char* name) {
 }  // namespace
 
 bool windowCodePresent() { return sectionPresent(".wwt"); }
+bool tensorCodePresent() { return sectionPresent(".wwm"); }
+bool webpCodePresent() { return sectionPresent(".wwp"); }
+bool characterNamesPresent() { return sectionPresent(".wwn"); }
 
 bool compilerCodePresent() {
     // A built program without the compiler side has no ww command either; the window's proof

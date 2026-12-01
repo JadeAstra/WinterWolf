@@ -68,9 +68,18 @@ int wwCommandMain(const std::vector<std::string>& args);
 // Whether the part of this executable with Jade's window, drawing and the text engine is in
 // its file: a built program that reaches neither has it left out (M6.5 part 5).
 bool windowCodePresent();
+// Whether Tensor's code, WebP's and the names of characters are (__tensor, __webp, charNamed and
+// its like): a built program that names none of them has them left out.
+bool tensorCodePresent();
+bool webpCodePresent();
+bool characterNamesPresent();
 // Whether the compiler side (and the standard library's source) is in its file: a built
 // program keeps it only where it uses Script, which compiles as the program runs (D161).
 bool compilerCodePresent();
+// Waits for the cache's writer (cache.cpp, waitForKeeping), which the cache sets as it starts one:
+// null in a program where none was started, or which has no compiler side to start one. A built
+// program that compiles as it runs calls it before the code the writer reads is taken apart.
+extern void (*waitForCacheWriter)();
 // ww's compiler side, for scripts compiled as a program runs (script.cpp): what main sets
 // registerScripts to.
 void registerScriptsHere(VM& vm);

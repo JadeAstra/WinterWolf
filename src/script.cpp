@@ -152,7 +152,11 @@ struct Handle {
 
 // The script a host's VM is starting, for its `api` (__script.api), read as its top level runs.
 std::mutex runsMutex;
-std::unordered_map<const VM*, std::weak_ptr<ScriptRun>> starting;
+// (Made on first use, as every global here is: D161.)
+std::unordered_map<const VM*, std::weak_ptr<ScriptRun>>& starting() {
+    static std::unordered_map<const VM*, std::weak_ptr<ScriptRun>> runs;
+    return runs;
+}
 
 // One compile at a time, whatever thread asks: the compiler keeps a few things of its own for
 // the whole process (the times of its parts, the facts it learns about paths).
@@ -852,11 +856,14 @@ struct HereRedirect {
     std::ostream* before = nullptr;
 };
 std::mutex hereMutex;
-std::unordered_map<const VM*, std::vector<HereRedirect>> hereRedirects;
+std::unordered_map<const VM*, std::vector<HereRedirect>>& hereRedirects() {
+    static std::unordered_map<const VM*, std::vector<HereRedirect>> redirects;
+    return redirects;
+}
 
 void hereOutput(VM& vm, Value function) {
     std::lock_guard<std::mutex> hold(hereMutex);
-    std::vector<HereRedirect>& stack = hereRedirects[&vm];
+    std::vector<HereRedirect>& stack = hereRedirects()[&vm];
     if (function.isNull()) {
         if (stack.empty()) return;
         stack.back().stream->flush();
@@ -967,7 +974,7 @@ int64_t keepOutput(VM& vm, Value function, const ScriptHost* host) {
 std::string runTopLevel(VM& vm, const std::shared_ptr<ScriptRun>& run) {
     {
         std::lock_guard<std::mutex> hold(runsMutex);
-        starting[&vm] = run;
+        starting()[&vm] = run;
     }
     std::string failure;
     bool limited = false;
@@ -1063,7 +1070,7 @@ void ownMain(std::shared_ptr<ScriptHost> host, std::shared_ptr<ScriptRun> run, s
     hostEnded(*host, failure);
     {
         std::lock_guard<std::mutex> hold(runsMutex);
-        starting.erase(vm);
+        starting().erase(vm);
     }
     if (waiting) vm->jobFinished();
     if (!vm->threadsAlive()) {
@@ -1120,7 +1127,7 @@ void sharedMain(std::shared_ptr<ScriptHost> host, std::shared_ptr<Host> files, V
     hostEnded(*host, failure);
     {
         std::lock_guard<std::mutex> hold(runsMutex);
-        starting.erase(vm);
+        starting().erase(vm);
     }
     if (waiting) vm->jobFinished();
     if (!vm->threadsAlive()) delete vm;
@@ -1129,8 +1136,8 @@ void sharedMain(std::shared_ptr<ScriptHost> host, std::shared_ptr<Host> files, V
 
 std::shared_ptr<ScriptRun> runStarting(VM& vm) {
     std::lock_guard<std::mutex> hold(runsMutex);
-    auto found = starting.find(&vm);
-    return found == starting.end() ? nullptr : found->second.lock();
+    auto found = starting().find(&vm);
+    return found == starting().end() ? nullptr : found->second.lock();
 }
 
 // A list of the problems, each [file, line, column, message], as script.ww reads them; in the

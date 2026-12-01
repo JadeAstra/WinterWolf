@@ -1586,8 +1586,9 @@ void registerBuiltins(VM& vm) {
     registerBits(vm);
     registerPicture(vm);
     registerNumeric(vm);
-    registerTensor(vm);
-    registerWebp(vm);
+    // (As the window's below: a built program that names neither has their code left out.)
+    if (tensorCodePresent()) registerTensor(vm);
+    if (webpCodePresent()) registerWebp(vm);
     registerForeign(vm);
     registerWorkers(vm);
     registerParallel(vm);

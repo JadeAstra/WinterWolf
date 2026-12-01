@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <charconv>
 #include <cstring>
 #include <chrono>
 #include <cstdlib>
@@ -230,6 +231,7 @@ void startKeeping() {
     }
     if (writing().jobs.empty()) return;
     if (writing().writer.joinable()) writing().writer.join();
+    waitForCacheWriter = &waitForKeeping;
     writing().writer = std::thread([todo = std::move(writing().jobs)] {
         for (const auto& job : todo) job();
         const fs::path dir = cacheDirectory();
@@ -369,6 +371,24 @@ struct Source {
     std::string hash, path;
 };
 
+// The next word of a line as a number, the line failing where it is not one. (A stream's own
+// reading of a number makes a global as the program starts, which nothing here may, D161.)
+template <typename T>
+void readNumber(std::istringstream& line, T& number) {
+    std::string word;
+    if (!(line >> word)) return;
+    const char* end = word.data() + word.size();
+    if (std::from_chars(word.data(), end, number).ptr != end) line.setstate(std::ios::failbit);
+}
+
+void readTimes(std::istringstream& line, Source& s) {
+    int racy = 0;
+    readNumber(line, s.time);
+    readNumber(line, racy);
+    s.racy = racy != 0;
+    line >> s.hash;
+}
+
 // A time stamp this close to when it was taken may be shared with a change made just after,
 // within one tick of the file system's clock, so its file is told by its text each time.
 bool racy(long long time) {
@@ -406,12 +426,13 @@ bool cachedProgram(const std::string& path, std::string& bytecode) {
         fields >> kind;
         Source s;
         if (kind == "file") {
-            fields >> s.size >> s.time >> s.racy >> s.hash;
+            readNumber(fields, s.size);
+            readTimes(fields, s);
         } else if (kind == "folder") {
             s.folder = true;
-            fields >> s.time >> s.racy >> s.hash;
+            readTimes(fields, s);
         } else if (kind == "bytes") {
-            fields >> n;
+            readNumber(fields, n);
             at = static_cast<size_t>(in.tellg());
             break;
         } else {
@@ -498,7 +519,7 @@ bool keptUnit(const std::string& unit, KeptUnit& out) {
             (kind == "own" ? out.own : out.uses).push_back(std::move(f));
         } else if (kind == "bytes") {
             size_t n = 0;
-            fields >> n;
+            readNumber(fields, n);
             const auto at = static_cast<size_t>(in.tellg());
             if (at == static_cast<size_t>(-1) || at + n != text.size()) return false;
             out.image = text.substr(at, n);

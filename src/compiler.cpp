@@ -555,7 +555,10 @@ bool carriedFolder(const std::string& path) {
 // step 4): set while it compiles, on the thread compiling it; found by name in its folder.
 namespace {
 thread_local const std::unordered_map<std::string, std::string>* provided = nullptr;
-thread_local std::string providedFolder;
+std::string& providedFolder() {  // (made on first use: section_compiler.h)
+    thread_local std::string folder;
+    return folder;
+}
 // A folder as one form of it: normal, with no separator at its end ("/a/b/." and "/a/b" alike).
 fs::path folderForm(fs::path p) {
     p = p.lexically_normal();
@@ -564,7 +567,7 @@ fs::path folderForm(fs::path p) {
 }
 const std::string* providedFile(const fs::path& path) {
     if (provided == nullptr || provided->empty()) return nullptr;
-    if (folderForm(path.parent_path()) != folderForm(fs::path(providedFolder))) return nullptr;
+    if (folderForm(path.parent_path()) != folderForm(fs::path(providedFolder()))) return nullptr;
     auto found = provided->find(path.filename().string());
     return found == provided->end() ? nullptr : &found->second;
 }
@@ -957,7 +960,7 @@ public:
                     const auto& cls = static_cast<const ClassStmt&>(stmt);
                     const int start = static_cast<int>(code().size());
                     compileClass(cls, "", nullptr, ClassPart::Values);
-                    if (quietToMake(cls)) noteDeclaration(start, classGlobal(cls));
+                    if (quietToMake(cls) || file_ == "<std>") noteDeclaration(start, classGlobal(cls));
                 }
                 continue;
             }
@@ -968,7 +971,15 @@ public:
                 compileExpr(*static_cast<const ExprStmt&>(stmt).expr);
                 emit(Op::Return);
             } else {
+                // The standard library's top-level values, whose working out does nothing a program
+                // could see (they are tables, and values its own functions start from), are part of
+                // what reads them: a built program none of which is reached in leaves them out, with
+                // all that making them reaches (2026-12-01: Decimal's six kept 130 KB of Decimal in
+                // every program).
+                const int start = static_cast<int>(code().size());
                 compileStmt(stmt);
+                if (file_ == "<std>" && stmt.kind == StmtKind::Var && static_cast<const VarStmt&>(stmt).pattern.empty())
+                    noteDeclaration(start, definedIn(start));
             }
         }
     }
@@ -10062,14 +10073,14 @@ struct UsingProvided {
     const std::unordered_map<std::string, std::string>* before;
     std::string folderBefore;
     UsingProvided(const std::unordered_map<std::string, std::string>& sources, const std::string& folder)
-        : before(provided), folderBefore(providedFolder) {
+        : before(provided), folderBefore(providedFolder()) {
         provided = &sources;
-        providedFolder = folder;
+        providedFolder() = folder;
         forgetPaths();
     }
     ~UsingProvided() {
         provided = before;
-        providedFolder = folderBefore;
+        providedFolder() = folderBefore;
         forgetPaths();
     }
 };

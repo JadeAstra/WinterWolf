@@ -1,0 +1,93 @@
+# Crypto
+
+`import Crypto.*` gives a program hashes, message authentication, encryption, key agreement,
+signatures, certificates and TLS. It is carried in `ww`, with nothing to install: the arithmetic is
+C++ of ww's own, on the processor's AES and SHA instructions where it has them, and constant-time
+where a secret is in it. Every declaration is described by the comment above it in `lib/Crypto`
+(`ww lib` writes the files out).
+
+## Hashes
+
+```ww
+import Crypto.*
+
+print(Sha256.hash("hello".toBytes()).toHex())
+// prints: 2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824
+
+val h = Sha512()                        // or a piece at a time
+for (part in ["hel", "lo"]) { h.update(part.toBytes()) }
+print(h.digest().toHex().take(16))      // prints: 9b71d224bd62f378
+print(Sha3.hash("hello".toBytes(), bits = 256).size)   // prints: 32
+```
+
+`Sha224`, `Sha256`, `Sha384`, `Sha512`, `Sha3`, `Shake` (as many bytes as wanted) and `Blake2b`.
+`Md5` and `Sha1` are there for the formats that name them, and are broken: never for security.
+
+## Messages nobody else can make: HMAC
+
+```ww
+import Crypto.*
+
+val key = "a secret key".toBytes()
+val tag = Hmac.mac(Sha256(), key, "the message".toBytes())
+print(Hmac(Sha256(), key).update("the message".toBytes()).verify(tag))   // prints: true
+print(Hmac(Sha256(), key).update("another".toBytes()).verify(tag))       // prints: false
+```
+
+`verify` compares in a time that does not say how much matched; `Secrets.equal` does so for any bytes.
+
+## Keeping a message secret
+
+An AEAD cipher encrypts, and makes any change to what it encrypted found. A nonce must never be used
+twice with one key.
+
+```ww
+import Crypto.*
+
+val key = SecureRandom.bytes(32)
+val cipher = AesGcm(key)                // or ChaCha20Poly1305(key)
+val nonce = SecureRandom.bytes(12)
+val sealed = cipher.seal(nonce, "secret".toBytes())
+print(cipher.open(nonce, sealed)!!.decodeToString())   // prints: secret
+sealed[0] = (sealed[0].toInt() ^ 1).toByte()
+print(cipher.open(nonce, sealed))                      // prints: null
+```
+
+## Passwords, and keys from secrets
+
+```ww
+import Crypto.*
+
+val stored = Argon2id.encode("correct horse", iterations = 1, memory = 8192)   // what to keep
+print(Argon2id.verify(stored, "correct horse"), Argon2id.verify(stored, "wrong"))   // prints: true false
+```
+
+The defaults (3 passes over 64 MB) are the ones to use; the example asks for less to be quick.
+`Pbkdf2` is for what was stored with it, and `Hkdf` makes keys from a secret that is already random.
+
+## Agreement and signatures
+
+```ww
+import Crypto.*
+
+val mine = X25519PrivateKey.generate()
+val theirs = X25519PrivateKey.generate()
+print(Secrets.equal(mine.agree(theirs.publicKey), theirs.agree(mine.publicKey)))   // prints: true
+
+val signer = Ed25519PrivateKey.generate()
+val signature = signer.sign("a message".toBytes())
+print(signer.publicKey.verify("a message".toBytes(), signature))   // prints: true
+print(signer.publicKey.verify("changed".toBytes(), signature))     // prints: false
+```
+
+`P256PrivateKey` and `P384PrivateKey` (ECDH and ECDSA) and `RsaPrivateKey` (signatures) are the other
+kinds. `PrivateKeys` and `PublicKeys` read and write any of them as PEM or DER, with a password or
+without, and `Pkcs12` reads and writes `.p12` files.
+
+## Certificates and TLS
+
+A `Certificate` is read from PEM or DER, or made for oneself with `Certificate.selfSigned`. A
+`TrustStore` says which are trusted: the system's roots, or those given. `TlsSocket` is a TLS
+connection (1.2 and 1.3), both ends: `TlsSocket.connect` checks the server's certificate, and
+`TlsSocket.server` answers with an identity of its own. For HTTP over it, see [Web](web.md), which
+does this by itself.

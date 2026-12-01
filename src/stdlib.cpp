@@ -26,6 +26,7 @@
 #include "charset.h"
 #include "fmath.h"
 #include "host.h"
+#include "run.h"
 #include "unicode.h"
 #include "vm.h"
 
@@ -53,6 +54,13 @@ size_t offsetOfCharacter(std::string_view s, size_t index) {
         while (i < s.size() && (static_cast<unsigned char>(s[i]) & 0xC0) == 0x80) i++;
     }
     return i;
+}
+
+// The names of characters are left out of a built program that names none of what reads them
+// (command.cpp); one that comes to them all the same, by a name worked out as it runs, is told.
+void needCharacterNames(VM& vm) {
+    if (!characterNamesPresent())
+        throw vm.runtimeError(Thrown::IllegalStateException, "this program was built without the names of characters: nothing in it named char.unicodeName, charNamed or unicodeNamedSequence");
 }
 
 int compareNumbers(Value a, Value b) {
@@ -884,6 +892,7 @@ void registerCharMethods(VM& vm) {
     });
     // Its name, Unicode's Name property (Unicode 16.0): null where it has none.
     vm.defineMethod(T, "unicodeName", 0, 0, [](VM& vm, Value self, int, Value*) -> Value {
+        needCharacterNames(vm);
         std::string n = unicode::name(static_cast<uint32_t>(self.as.i));
         return n.empty() ? Value::null() : vm.str(std::move(n));
     });
@@ -1373,10 +1382,12 @@ void registerGlobals(VM& vm) {
     // The character a Unicode name or alias names (Unicode 16.0, ASCII letters in either case), null
     // where none does; the characters a named sequence stands for, null where it is not one.
     vm.defineNative("charNamed", 1, 1, [](VM& vm, int, Value* args) -> Value {
+        needCharacterNames(vm);
         const int64_t c = unicode::codeNamed(vm.toStr(args[0], "name"), true);
         return c < 0 ? Value::null() : Value::character(static_cast<uint32_t>(c));
     });
     vm.defineNative("unicodeNamedSequence", 1, 1, [](VM& vm, int, Value* args) -> Value {
+        needCharacterNames(vm);
         const std::vector<uint32_t> codes = unicode::namedSequence(vm.toStr(args[0], "name"));
         if (codes.empty()) return Value::null();
         std::string text;

@@ -14,7 +14,7 @@ val dir = FilePath.createTempDirectory("ww-remote")
 // The server, its state in a folder of its own, on ports any.
 val received = FilePath(dir, "received")
 val server = Process([ww, FilePath(tests, "runner/server.ww").text, "--state", FilePath(dir, "server").text, "--port", "0", "--pair-port", "0", "--console", "--local",
-                      "--received", received.text, "--heartbeat", "1"],
+                      "--received", received.text, "--heartbeat", "1", "--setup-wait", "6"],
                      directory = dir, limits = ProcessLimits(processes = 64))   // ended with this test, however it ends
 fun after(line : string, mark : string, until : string) : string {
   val from = line.indexOf(mark) + mark.size
@@ -79,6 +79,8 @@ fun runOf(only : string, stop : () -> bool = { -> false }) : RunResult {
   }, stop)
 }
 
+// The server holds this first run's setting up for six seconds (--setup-wait), with beats of one:
+// it is heard from all the while, or the client would give it up at four.
 val first = runOf("hello.ww")
 print(first.exitCode, first.filesSent == files().size, first.report.trim().lines().last())   // expect: 0 true 1 passed, 0 failed
 print(heard.first(), heard.any { it.startsWith("END plain: 1 passed") })   // expect: started 1 true
@@ -94,14 +96,17 @@ val wrong = runOf("wrong.ww")
 print(wrong.exitCode, heard.any { it.startsWith("FAIL plain wrong.ww") }, wrong.report.contains("FAIL"), wrong.report.trim().lines().last())
 // expect: 1 true true 0 passed, 1 failed
 // A run asked to stop as soon as it starts: ended there, well before its minute. While it goes,
-// the server's list of its runs has it first, as running.
+// the server's list of its runs has it first, as running, and says how far it is.
 val begun = clock()
 var listedRunning : any? = null
 val stopped = runOf("slow.ww") { ->
   if (listedRunning == null and heard.any { it.startsWith("started") }) {
     try {
       val runs = serverLogs(there, keys, {"logs": "runs"})["runs"] as List<any?>
-      listedRunning = (runs[0] as Map<string, any?>)["running"] ?: false
+      val first = runs[0] as Map<string, any?>
+      // Once its one check is under way: its setting up, and the runner's start, come before.
+      if (first["progress"] == "0 of 1 checks done, 0 failed; running: slow.ww") { listedRunning = first["running"] ?: false }
+      else if (clock() - begun > 30.0) { listedRunning = "${first["progress"]}" }
     } catch (e : IOException) { listedRunning = e.message }
   }
   listedRunning != null
@@ -117,6 +122,7 @@ print(runsKept.size, lastRun["stopped"], lastRun["stoppedBecause"], lastRun["end
 val wrongRun = runsKept[1] as Map<string, any?>
 val wrongReport = "${serverLogs(there, keys, {"logs": "run", "id": wrongRun["id"], "what": "report"})["text"]}"
 val wrongLive = "${serverLogs(there, keys, {"logs": "run", "id": wrongRun["id"], "what": "live"})["text"]}"
+print(serverLogs(there, keys, {"logs": "run", "id": wrongRun["id"], "what": "progress"})["text"])   // expect: 1 of 1 checks done, 1 failed (wrong.ww)
 print(wrongRun["exit"], wrongReport.contains("FAIL"), wrongLive.contains("FAIL plain wrong.ww"), (wrongRun["arguments"] as List<any?>).contains("wrong.ww"))   // expect: 1 true true true
 print("${serverLogs(there, keys, {"logs": "server", "lines": 400})["text"]}".contains("the run stopped: the client asked to stop"))   // expect: true
 try { serverLogs(there, keys, {"logs": "run", "id": "../x", "what": "report"}) } catch (e : IOException) { print(e.message) }   // expect: not a run's log: ../x report

@@ -3,7 +3,7 @@ cmake_minimum_required(VERSION 3.20)
 # M3.5 is 0.3.5, M4 is 0.4.0, M5 is 0.5.0, M6 is 0.6.0, M6.5 is 0.6.5, M6.6 is 0.6.6, M6.6.2 is
 # 0.6.6.2, M6.7 is 0.6.7, M7 is 0.7.0, M8 is 0.8.0, M9.5 (native code, docs/native-plan.html) is 0.9.5.
 # Between milestones each minor build counts up after it (the user, 2026-11-17): 0.9.5001, 0.9.5002...
-project(WinterWolf VERSION 0.9.5149 LANGUAGES CXX)
+project(WinterWolf VERSION 0.9.5150 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -65,7 +65,6 @@ add_library(ww_core OBJECT
   src/grid.cpp
   src/regex.cpp
   src/unicode.cpp
-  src/unicode_names.cpp
   src/regex_api.cpp
   src/xml_scan.cpp
   src/codec.cpp
@@ -73,8 +72,6 @@ add_library(ww_core OBJECT
   src/picture.cpp
   src/numeric.cpp
   src/fmath.cpp
-  src/tensor.cpp
-  src/webp.cpp
   src/foreign.cpp
   src/worker.cpp
   src/parallel.cpp
@@ -101,6 +98,11 @@ if(CMAKE_CXX_COMPILER_ID STREQUAL "Clang" AND CMAKE_CXX_SIMULATE_ID STREQUAL "MS
 elseif(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
   set_source_files_properties(src/fmath.cpp PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
 endif()
+# What the core calls only where it is there (run.h), each left out of a built program that names
+# nothing of it: Tensor, WebP, the names of characters.
+add_library(ww_tensor OBJECT src/tensor.cpp)
+add_library(ww_webp OBJECT src/webp.cpp)
+add_library(ww_names OBJECT src/unicode_names.cpp)
 add_library(ww_window OBJECT
   src/jade/platform_win.cpp
   src/jade/portal_linux.cpp
@@ -132,7 +134,9 @@ add_library(ww_compiler OBJECT
   src/script.cpp
   src/snippy.cpp
   src/doc.cpp
+  src/native/x64_check.cpp
 )
+set(WW_PARTS ww ww_core ww_tensor ww_webp ww_names ww_window ww_compiler ww_proof ww_proof_plain)
 # Jade's windows on Linux (docs/linux-gui-plan.html): Wayland, talked to directly, as Win32 is on
 # Windows. ww is linked with none of the system's libraries for it (wayland-client, wayland-egl,
 # EGL, xkbcommon): src/jade/platform_linux.cpp opens them as the first window is made, so ww runs
@@ -200,15 +204,16 @@ endif()
 # (src/native/steps.cpp), plain C++ any compiler builds. On x86-64 Windows and Linux, and ARM64
 # Linux (part 5); elsewhere ww is built without native code. Checked by ww itself as the build's
 # step. Both encoders are built everywhere: the check tests each one's forms.
-target_sources(ww_core PRIVATE src/native/native.cpp src/native/regions.cpp src/native/ssa.cpp src/native/ssa_registers.cpp src/native/ssa_code.cpp src/native/ssa_inline.cpp src/native/x64.cpp src/native/arm64.cpp src/native/steps.cpp src/native/code.cpp)
+target_sources(ww_core PRIVATE src/native/native.cpp src/native/regions.cpp src/native/ssa.cpp src/native/ssa_registers.cpp src/native/ssa_code.cpp src/native/ssa_inline.cpp src/native/x64.cpp src/native/steps.cpp src/native/code.cpp)
 set(WW_NATIVE_HERE OFF)
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64|ARM64)$")
-  target_sources(ww_core PRIVATE src/native/steps_arm64.cpp)
+  target_sources(ww_core PRIVATE src/native/arm64.cpp src/native/steps_arm64.cpp)
   if(CMAKE_SIZEOF_VOID_P EQUAL 8 AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
     set(WW_NATIVE_HERE ON)
   endif()
 else()
   target_sources(ww_core PRIVATE src/native/steps_x64.cpp)
+  target_sources(ww_compiler PRIVATE src/native/arm64.cpp)  # for its forms' check alone
   if(CMAKE_SIZEOF_VOID_P EQUAL 8 AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(AMD64|x86_64)$" AND (WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Linux"))
     set(WW_NATIVE_HERE ON)
   endif()
@@ -234,18 +239,68 @@ endif()
 if(CMAKE_CXX_COMPILER_ID STREQUAL "Clang" AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(AMD64|x86_64)$")
   set_source_files_properties(src/vm.cpp PROPERTIES COMPILE_OPTIONS "-mllvm;-align-all-nofallthru-blocks=5")
 endif()
-add_executable(ww src/main.cpp $<TARGET_OBJECTS:ww_core> $<TARGET_OBJECTS:ww_window> $<TARGET_OBJECTS:ww_compiler>)
+# Everything the parts make that a built program can be without goes in sections of their own,
+# which `ww build` leaves out (cmake/leave_out.cpp): their code already says so for its own
+# functions (section_compiler.h, section_window.h). On Windows with Clang, where what is built here
+# can run here; elsewhere the objects are linked as they are. The compiler side comes last in the
+# link, after the parts its templates may be shared with, and in a run of the tool of its own.
+set(WW_PART_OBJECTS)
+if(CMAKE_CXX_COMPILER_ID STREQUAL "Clang" AND CMAKE_CXX_SIMULATE_ID STREQUAL "MSVC" AND NOT CMAKE_CROSSCOMPILING)
+  add_executable(ww_leave_out cmake/leave_out.cpp)
+  set_target_properties(ww_leave_out PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/proof")
+  foreach(run "ww_tensor|.wwm;ww_webp|.wwp;ww_names|.wwn;ww_window|.wwt" "ww_compiler|.wwc")
+    set(made)
+    set(kept)
+    set(arguments)
+    set(needs)
+    foreach(entry ${run})
+      string(REPLACE "|" ";" words "${entry}")
+      list(GET words 0 part)
+      list(GET words 1 section)
+      if(arguments)
+        list(APPEND arguments --)
+      endif()
+      if(part STREQUAL "ww_compiler")
+        set(kept --kept "$<TARGET_FILE_DIR:ww_proof>/ww_proof.map")
+        list(APPEND needs ww_proof)
+      endif()
+      list(APPEND arguments ${section} "$<TARGET_OBJECTS:${part}>")
+      list(APPEND needs "$<TARGET_OBJECTS:${part}>")
+      set(number 0)
+      get_target_property(sources ${part} SOURCES)
+      foreach(source ${sources})
+        get_filename_component(name ${source} NAME)
+        list(APPEND made "${CMAKE_BINARY_DIR}/left_out/${section}-${number}-${name}${CMAKE_CXX_OUTPUT_EXTENSION}")
+        math(EXPR number "${number} + 1")
+      endforeach()
+    endforeach()
+    add_custom_command(OUTPUT ${made}
+      COMMAND ww_leave_out ${kept} "${CMAKE_BINARY_DIR}/left_out" ${arguments}
+      DEPENDS ww_leave_out ${needs}
+      COMMENT "Putting what a built program can be without in sections of its own"
+      COMMAND_EXPAND_LISTS VERBATIM)
+    set_source_files_properties(${made} PROPERTIES EXTERNAL_OBJECT ON GENERATED ON)
+    list(APPEND WW_PART_OBJECTS ${made})
+  endforeach()
+else()
+  foreach(part ww_tensor ww_webp ww_names ww_window ww_compiler)
+    list(APPEND WW_PART_OBJECTS $<TARGET_OBJECTS:${part}>)
+  endforeach()
+endif()
+# The core's objects first: what it and a part both make is the core's, which every program keeps.
+add_executable(ww src/main.cpp $<TARGET_OBJECTS:ww_core> ${WW_PART_OBJECTS})
 
 # The proof that what a built program keeps needs nothing left out of it: the core and the
 # window linked without the compiler side, and the core alone, the window's two entry points
 # (which the core calls only when the window's section is there) standing in. Either fails to
 # link if anything kept names what is left out. Neither is shipped.
-add_executable(ww_proof src/proof_main.cpp $<TARGET_OBJECTS:ww_core> $<TARGET_OBJECTS:ww_window>)
-add_executable(ww_proof_plain src/proof_main.cpp src/window_absent.cpp $<TARGET_OBJECTS:ww_core>)
+add_executable(ww_proof src/proof_main.cpp $<TARGET_OBJECTS:ww_core> $<TARGET_OBJECTS:ww_tensor> $<TARGET_OBJECTS:ww_webp>
+               $<TARGET_OBJECTS:ww_names> $<TARGET_OBJECTS:ww_window>)
+add_executable(ww_proof_plain src/proof_main.cpp src/parts_absent.cpp src/window_absent.cpp $<TARGET_OBJECTS:ww_core>)
 foreach(proof ww_proof ww_proof_plain)
   set_target_properties(${proof} PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/proof")
 endforeach()
-foreach(part ww ww_core ww_window ww_compiler ww_proof ww_proof_plain)
+foreach(part ${WW_PARTS})
   target_compile_definitions(${part} PRIVATE WW_VERSION="${PROJECT_VERSION}")
 endforeach()
 if(WIN32)
@@ -262,7 +317,7 @@ endif()
 # default where the processor has the instruction, ARM64 always (x86-64's baseline has none):
 # under QEMU, Grid.convolve's sum gave 3.6666666666666665 where x86 gives 3.666666666666667
 # (emitter plan part 1).
-foreach(part ww ww_core ww_window ww_compiler ww_proof ww_proof_plain)
+foreach(part ${WW_PARTS})
   if(CMAKE_CXX_COMPILER_ID STREQUAL "Clang" AND CMAKE_CXX_SIMULATE_ID STREQUAL "MSVC")
     target_compile_options(${part} PRIVATE /clang:-ffp-contract=off)
   elseif(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
@@ -275,7 +330,7 @@ endforeach()
 # on an older one; without it ww asks for glibc 2.38 at most and runs on Fedora 43 (2.42) as it
 # is (the remote test plan, part 5; tools/linux/glibc-needs.sh checks it).
 if(NOT WIN32 AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
-  foreach(part ww ww_core ww_window ww_compiler ww_proof ww_proof_plain)
+  foreach(part ${WW_PARTS})
     target_compile_options(${part} PRIVATE -fno-math-errno)
   endforeach()
 endif()
@@ -285,7 +340,7 @@ endif()
 # test what a lone ww.exe does.
 
 if(MSVC)
-  foreach(part ww ww_core ww_window ww_compiler ww_proof ww_proof_plain)
+  foreach(part ${WW_PARTS})
     target_compile_options(${part} PRIVATE /W4 /utf-8 /permissive-)
     target_compile_definitions(${part} PRIVATE _CRT_SECURE_NO_WARNINGS)
     # Under AddressSanitizer, the Microsoft library marks a vector's room past its end as not to
@@ -303,7 +358,7 @@ if(MSVC)
   target_link_libraries(ww PRIVATE delayimp)
   target_link_options(ww PRIVATE /DELAYLOAD:opengl32.dll /DELAYLOAD:shell32.dll /DELAYLOAD:ole32.dll)
 else()
-  foreach(part ww ww_core ww_window ww_compiler ww_proof ww_proof_plain)
+  foreach(part ${WW_PARTS})
     target_compile_options(${part} PRIVATE -Wall -Wextra)
   endforeach()
 endif()

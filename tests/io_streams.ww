@@ -13,10 +13,10 @@ if (Program.arguments.contains("echo")) {
   exit(7)
 }
 if (Program.arguments.contains("slow")) {
-  // Says something, then nothing for a while, then something more.
+  // Says something, then nothing until it is told to go on, then something more.
   print("first")
   flush()
-  Thread.sleep(150.milliseconds)
+  input()
   print("second")
   exit(0)
 }
@@ -177,14 +177,29 @@ silent.close()
 // ---- The same calls in a task ----
 // On the main thread a read would stop the event loop. In a task it sets the task aside
 // instead, and the loop goes on: the timer keeps ticking while the task waits for the line.
+// The program waits for a line before it says its second, which only the loop sends, at its fifth
+// tick: were the loop stopped by the read, neither would go on (so no clock is asked: until
+// 2026-12-01 the program waited 150 ms and more than three ticks were wanted, which the Fedora VM,
+// its clock held up while this computer was busy, did not give).
 var ticks = 0
-val ticker = EventLoop.every(5.milliseconds) { ticks += 1 }
+var waiting : Process? = null
+var told = false
+val ticker = EventLoop.every(5.milliseconds) {
+  if (waiting != null) { ticks += 1 }
+  if (ticks == 5 and !told) {
+    told = true
+    try {
+      waiting!!.input.println("go on")
+      waiting!!.input.flush()
+    } catch (e : IOException) { print("not told:", e.message) }
+  }
+}
 task {
   try {
     val slow = Process(Process.currentCommand() + ["slow"], environment = asChild)
-    val before = ticks
+    waiting = slow
     val lines = [slow.output.readLine(), slow.output.readLine(), slow.output.readLine()]
-    print(lines, "the loop went on:", ticks - before > 3, "exit code", slow.waitFor())
+    print(lines, "the loop went on:", told, "exit code", slow.waitFor())
     val note = FilePath("io-streams-task.txt")
     note.writeText("written and read in a task")
     print(note.readText(), note.deleteIfExists())

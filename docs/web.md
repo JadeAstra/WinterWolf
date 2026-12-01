@@ -1,0 +1,64 @@
+# Web
+
+`import Web.*` gives a program an HTTP/1.1 client and server, WebSockets, URLs and cookies, over TCP
+or TLS ([Crypto](crypto.md)). Every declaration is described by the comment above it in `lib/Web`.
+
+## A server and a client
+
+```ww
+import Web.*
+
+val router = HttpRouter()
+  .get("/hello/{name}") { request -> HttpResponse.text("hello ${request.pathParameter("name")}") }
+  .post("/items") { request -> HttpResponse.json({"got": request.json()}, 201) }
+val server = HttpServer(0, router).start()      // 0: any free port
+val base = "http://127.0.0.1:${server.port}"
+
+val client = HttpClient()
+print(client.get("$base/hello/wolf").text)      // prints: hello wolf
+val made = client.post("$base/items", HttpBody.json({"name": "wolf"}))
+print(made.status, made.text)                   // prints: 201 {"got": {"name": "wolf"}}
+print(client.get("$base/none").status)          // prints: 404
+client.close()
+server.stop()
+```
+
+A response of 4xx or 5xx is a response like any other; what goes wrong on the way (a host not found, a
+timeout) is an `IOException`. The client keeps connections for use again, follows redirects, decodes
+gzip, and keeps cookies where it is given a `CookieJar`. `download` writes a large body to a file as it
+comes.
+
+## What a server does
+
+A `HttpRouter` takes `get`, `post`, `put`, `delete` and `patch` (or `route`, for any method); `{name}` in
+a pattern takes one segment of the path. `files("/static", FilePath("static"))` serves a folder, and
+nothing outside it. A handler runs on a thread of the server's pool; what it throws becomes a 500, or
+an `HttpException`'s own status. Bodies are `text`, `html`, `json`, `bytes`, `redirect`, or `stream`,
+written as it is made. With `tls = TlsServerOptions(identity)` it is an HTTPS server.
+
+## WebSockets
+
+```ww
+import Web.*
+
+val router = HttpRouter().webSocket("/echo") { socket, request ->
+  for (message in socket) { socket.send("echo: ${message.text}") }
+}
+val server = HttpServer(0, router).start()
+val socket = WebSocket.connect("ws://127.0.0.1:${server.port}/echo")
+socket.send("hello")
+print(socket.receive()!!.text)          // prints: echo: hello
+socket.close()
+server.stop()
+```
+
+## URLs
+
+```ww
+import Web.*
+
+val url = Url.parse("https://example.com/search?q=wolf%20pack#top")
+print(url.host, url.queryParameter("q"), url.effectivePort)   // prints: example.com wolf pack 443
+print(url.resolve("../about"))                                // prints: https://example.com/about
+print(UrlEncoding.encode("a b/c"))                            // prints: a%20b%2Fc
+```
