@@ -51,6 +51,8 @@ class Workbook {
   internal val nameStack : open List<string> = []
   internal var nextId = 0
   internal var putOff : __FxCell? = null
+  // Where in fromTop's list a cycle begins that the pass now made came round to; -1 for none.
+  private var cycleFrom = -1
   // How many times a formula has been worked out since the book was made: an edit works out only
   // what it changed, which this shows.
   var formulasWorkedOut = 0
@@ -198,6 +200,12 @@ class Workbook {
     }
     if (c!!.value != null) { return c!!.value!! }
     if (stack.isEmpty()) { return fromTop(c!!) }
+    if (c!!.waiting >= 0 and putOff == null) {
+      // A cycle longer than the depth: it waits for the one this pass works out, which reads it.
+      for (s in stack) { s.cycle = true }
+      if (cycleFrom < 0 or c!!.waiting < cycleFrom) { cycleFrom = c!!.waiting }
+      return ErrorValue.circular()
+    }
     if (stack.size >= __fxCellsDeep) {
       // Too deep to work out here: put off, worked out first from the top (fromTop), and this
       // pass, which keeps nothing, run again after it.
@@ -208,28 +216,36 @@ class Workbook {
   }
 
   // Works `c` out with nothing below it: what is put off on the way first, each from the top, so
-  // that a chain of any length works out in a stack of a set depth. A chain put off again where
-  // it began is a cycle longer than the depth: each of it #CIRC!.
+  // that a chain of any length works out in a stack of a set depth. Each reads the one put off
+  // after it, so a pass that comes to one of them has come round a cycle (valueAt): each of them
+  // from that one on is #CIRC!.
   internal fun fromTop(c : __FxCell) : FormulaValue {
     val todo : open List<__FxCell> = [c]
-    while (true) {
-      val x = todo[todo.size - 1]
-      val v = workOut(x)
-      val d = putOff
-      if (d == null) {
-        todo.removeAt(todo.size - 1)
-        if (todo.isEmpty()) { return v }
-        continue
+    c.waiting = 0
+    try {
+      while (true) {
+        val v = workOut(todo[todo.size - 1])
+        val d = putOff
+        putOff = null
+        if (cycleFrom >= 0) {
+          for (i in cycleFrom..<todo.size) {
+            todo[i].value = ErrorValue.circular()
+            todo[i].waiting = -1
+          }
+          todo.removeRange(cycleFrom, todo.size)
+          cycleFrom = -1
+          if (todo.isEmpty()) { return c.value!! }
+        } else if (d == null) {
+          todo.removeAt(todo.size - 1).waiting = -1
+          if (todo.isEmpty()) { return v }
+        } else {
+          d!!.waiting = todo.size
+          todo.add(d!!)
+        }
       }
-      putOff = null
-      val again = todo.indexOf(d!!)
-      if (again >= 0) {
-        for (i in again..<todo.size) { todo[i].value = ErrorValue.circular() }
-        todo.removeRange(again, todo.size)
-        if (todo.isEmpty()) { return c.value!! }
-        continue
-      }
-      todo.add(d!!)
+    } finally {
+      for (x in todo) { x.waiting = -1 }
+      cycleFrom = -1
     }
   }
 
@@ -654,6 +670,7 @@ class __FxCell(val sheet : Sheet, val column : int, val row : int, val key : str
   var busy = false
   var cycle = false
   var volatile = false
+  var waiting = -1   // its place in fromTop's list, while it is there
 }
 
 // What a book's dotted references and calls reach past its sheets and names (book.resolver): the

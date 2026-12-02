@@ -1,0 +1,91 @@
+// One TLS connection read on one thread while another writes on it, at both ends at once, as the
+// remote test server does (its beats and the run's output written while it reads for a stop):
+// every byte comes through, in both versions and with both kinds of cipher. 2026-12-02: reading
+// and writing each had a lock of their own, but sealed and opened records with one buffer for
+// the record's header, so a write could change the header a read was opening a record with, and
+// the record did not open (bad_record_mac; remote_server.ww, once, under GC stress).
+import Crypto.*
+
+val dir = "data/certs/tls"
+val identity = TlsIdentity.of(Pkcs12.read(FilePath("$dir/ec.p12").readBytes(), "pw")[0])
+val roots = TrustStore.fromPem(FilePath("$dir/root.pem").readText())
+val listener = ServerSocket(0, bindAddress = "127.0.0.1")
+val quick = Program.environment["WW_TEST_QUICK"] == "1"
+val records = quick ? 1500 : 20000
+
+// What one side writes: records of 1 to 64 bytes, the same each run.
+fun piece(i : int) : Bytes {
+  val b = Bytes(1 + (i * 37) % 64)
+  for (k in 0..<b.size) { b[k] = ((i + k * 7) & 0xFF).toByteWrapped() }
+  return b
+}
+val expected = Sha256()
+var total = 0
+for (i in 0..<records) {
+  val p = piece(i)
+  expected.update(p)
+  total += p.size
+}
+val want = expected.digest().toHex()
+
+// Writes every piece on a thread of its own while this one reads all the other side writes: the
+// hash of what came, or why it stopped.
+suspend fun bothWays(tls : TlsSocket) : string {
+  val writing = thread {
+    try {
+      for (i in 0..<records) { tls.send(piece(i)) }
+      "sent"
+    } catch (e : IOException) {
+      "the writing failed: ${e.message}"
+    }
+  }
+  val got = Sha256()
+  var size = 0
+  try {
+    while (size < total) {
+      val part = tls.receive(total - size)
+      if (part == null) { break }
+      got.update(part!!)
+      size += part!!.size
+    }
+  } catch (e : IOException) {
+    return "read failed after $size bytes: ${e.message}"
+  }
+  val sent = writing.get()
+  return size == total and got.digest().toHex() == want ? "all came, $sent" : "$size of $total bytes, not the same"
+}
+
+for (version in [TlsVersion.tls13, TlsVersion.tls12]) {
+  for (suite in version == TlsVersion.tls13 ? ["TLS_AES_128_GCM_SHA256", "TLS_CHACHA20_POLY1305_SHA256"]
+                                             : ["TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256", "TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256"]) {
+    val serverSide = thread {
+      val s = listener.accept()
+      s.readTimeout = 60.seconds
+      try {
+        val tls = TlsSocket.server(s, TlsServerOptions(identity))
+        val said = bothWays(tls)
+        tls.close()
+        said
+      } catch (e : IOException) {
+        s.close()
+        "server: ${e.message}"
+      }
+    }
+    var said = ""
+    try {
+      val socket = Socket("127.0.0.1", listener.localPort)
+      socket.readTimeout = 60.seconds
+      val tls = TlsSocket.client(socket, "server.test", TlsClientOptions(trust = roots, minimumVersion = version, maximumVersion = version, cipherSuites = [suite]))
+      said = bothWays(tls)
+      tls.close()
+    } catch (e : IOException) {
+      said = "client: ${e.message}"
+    }
+    print(suite, said, "|", serverSide.get())
+  }
+}
+listener.close()
+// expect: TLS_AES_128_GCM_SHA256 all came, sent | all came, sent
+// expect: TLS_CHACHA20_POLY1305_SHA256 all came, sent | all came, sent
+// expect: TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256 all came, sent | all came, sent
+// expect: TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256 all came, sent | all came, sent

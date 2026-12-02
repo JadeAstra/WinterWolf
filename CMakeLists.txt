@@ -3,7 +3,7 @@ cmake_minimum_required(VERSION 3.20)
 # M3.5 is 0.3.5, M4 is 0.4.0, M5 is 0.5.0, M6 is 0.6.0, M6.5 is 0.6.5, M6.6 is 0.6.6, M6.6.2 is
 # 0.6.6.2, M6.7 is 0.6.7, M7 is 0.7.0, M8 is 0.8.0, M9.5 (native code, docs/native-plan.html) is 0.9.5.
 # Between milestones each minor build counts up after it (the user, 2026-11-17): 0.9.5001, 0.9.5002...
-project(WinterWolf VERSION 0.9.5150 LANGUAGES CXX)
+project(WinterWolf VERSION 0.9.5151 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -244,8 +244,11 @@ endif()
 # functions (section_compiler.h, section_window.h). On Windows with Clang, where what is built here
 # can run here; elsewhere the objects are linked as they are. The compiler side comes last in the
 # link, after the parts its templates may be shared with, and in a run of the tool of its own.
+# Not with a sanitizer, which has each file do something as the program starts.
 set(WW_PART_OBJECTS)
-if(CMAKE_CXX_COMPILER_ID STREQUAL "Clang" AND CMAKE_CXX_SIMULATE_ID STREQUAL "MSVC" AND NOT CMAKE_CROSSCOMPILING)
+string(TOUPPER "CMAKE_CXX_FLAGS_${CMAKE_BUILD_TYPE}" flags)
+string(CONCAT flags "${CMAKE_CXX_FLAGS} " "${${flags}}")
+if(CMAKE_CXX_COMPILER_ID STREQUAL "Clang" AND CMAKE_CXX_SIMULATE_ID STREQUAL "MSVC" AND NOT CMAKE_CROSSCOMPILING AND NOT flags MATCHES "fsanitize")
   add_executable(ww_leave_out cmake/leave_out.cpp)
   set_target_properties(ww_leave_out PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/proof")
   foreach(run "ww_tensor|.wwm;ww_webp|.wwp;ww_names|.wwn;ww_window|.wwt" "ww_compiler|.wwc")

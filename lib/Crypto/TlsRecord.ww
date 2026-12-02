@@ -43,8 +43,14 @@ class __TlsRecords {
   private var start = 0
   private var end = 0
   private val output = Bytes(5 + __Tls.maxPlaintext + __Tls.maxSealedExtra)
-  private val header = Bytes(5)
-  private val aad12 = Bytes(13)
+  // What a record's sealing reads besides it (its header, TLS 1.2's sequence number and the rest),
+  // one for each way: a connection may be read on one thread while another writes on it, each
+  // under a lock of its own (2026-12-02: with one, a write changed what a read was opening a
+  // record with, and the record did not open; tests/tls_both_ways.ww).
+  private val readHeader = Bytes(5)
+  private val writeHeader = Bytes(5)
+  private val readAad12 = Bytes(13)
+  private val writeAad12 = Bytes(13)
 
   var readCipher : __TlsCipher? = null
   var writeCipher : __TlsCipher? = null
@@ -123,8 +129,8 @@ class __TlsRecords {
     }
     if (tls13) {
       if (t != __Tls.applicationData) { __fault(__Tls.unexpectedMessage, "a record not sealed where it should be") }
-      header.copyFrom(input, body - 5, 1, 0, 1, 5)
-      val opened = cipher.aead.openInto(input, body, input, body, length, cipher.nonceFor(), header)
+      readHeader.copyFrom(input, body - 5, 1, 0, 1, 5)
+      val opened = cipher.aead.openInto(input, body, input, body, length, cipher.nonceFor(), readHeader)
       if (opened < 0) { __fault(__Tls.badRecordMac, "a record that does not open (changed, or sealed with another key)") }
       cipher.sequence += 1
       var last = body + opened - 1
@@ -141,14 +147,14 @@ class __TlsRecords {
     val explicit = cipher.explicitNonce ? 8 : 0
     if (length < explicit + 16) { __fault(__Tls.badRecordMac, "a sealed record too short to be one") }
     val plain = length - explicit - 16
-    __put64(aad12, 0, cipher.sequence)
-    aad12[8] = t.toByteWrapped()
-    aad12[9] = input[body - 4]
-    aad12[10] = input[body - 3]
-    aad12[11] = (plain >> 8).toByteWrapped()
-    aad12[12] = plain.toByteWrapped()
+    __put64(readAad12, 0, cipher.sequence)
+    readAad12[8] = t.toByteWrapped()
+    readAad12[9] = input[body - 4]
+    readAad12[10] = input[body - 3]
+    readAad12[11] = (plain >> 8).toByteWrapped()
+    readAad12[12] = plain.toByteWrapped()
     val nonce = explicit == 0 ? cipher.nonceFor() : cipher.nonceFor(input[body..<body + 8])
-    val opened = cipher.aead.openInto(input, body + explicit, input, body + explicit, length - explicit, nonce, aad12)
+    val opened = cipher.aead.openInto(input, body + explicit, input, body + explicit, length - explicit, nonce, readAad12)
     if (opened < 0) { __fault(__Tls.badRecordMac, "a record that does not open (changed, or sealed with another key)") }
     cipher.sequence += 1
     type = t
@@ -185,23 +191,23 @@ class __TlsRecords {
       total = n + 1 + 16
       output[3] = (total >> 8).toByteWrapped()
       output[4] = total.toByteWrapped()
-      header.copyFrom(output, 0, 1, 0, 1, 5)
-      cipher.aead.sealInto(output, 5, output, 5, n + 1, cipher.nonceFor(), header)
+      writeHeader.copyFrom(output, 0, 1, 0, 1, 5)
+      cipher.aead.sealInto(output, 5, output, 5, n + 1, cipher.nonceFor(), writeHeader)
       cipher.sequence += 1
     } else {
       output[0] = recordType.toByteWrapped()
       val explicit = cipher.explicitNonce ? 8 : 0
-      __put64(aad12, 0, cipher.sequence)
-      aad12[8] = recordType.toByteWrapped()
-      aad12[9] = output[1]
-      aad12[10] = output[2]
-      aad12[11] = (n >> 8).toByteWrapped()
-      aad12[12] = n.toByteWrapped()
+      __put64(writeAad12, 0, cipher.sequence)
+      writeAad12[8] = recordType.toByteWrapped()
+      writeAad12[9] = output[1]
+      writeAad12[10] = output[2]
+      writeAad12[11] = (n >> 8).toByteWrapped()
+      writeAad12[12] = n.toByteWrapped()
       // The explicit nonce is the sequence number: never repeated under one key.
       if (explicit > 0) { __put64(output, 5, cipher.sequence) }
       output.copyFrom(bytes, offset, 1, 5 + explicit, 1, n)
       val nonce = explicit == 0 ? cipher.nonceFor() : cipher.nonceFor(output[5..<13])
-      cipher.aead.sealInto(output, 5 + explicit, output, 5 + explicit, n, nonce, aad12)
+      cipher.aead.sealInto(output, 5 + explicit, output, 5 + explicit, n, nonce, writeAad12)
       cipher.sequence += 1
       total = explicit + n + 16
     }

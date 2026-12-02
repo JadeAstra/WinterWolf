@@ -6,7 +6,8 @@
 #
 #   wsl -e python3 tools/crypto/cases.py tests/data/crypto_cases.json
 #
-# Beside it, crypto_cases_quick.json: every tenth case of each kind, the long messages left out,
+# Beside it, crypto_cases_quick.json: every tenth case of each kind (of the hashes' 2608, every
+# fortieth) and no message past a few blocks,
 # for the quick runs under GC stress (WW_TEST_QUICK=1), where reading the whole file alone takes
 # minutes.
 import hashlib, hmac, json, random, sys
@@ -103,9 +104,10 @@ for cipher in ["aes-gcm", "chacha20-poly1305"]:
 with open(sys.argv[1], "w", encoding="utf-8", newline="\n") as f:
     json.dump(cases, f, separators=(",", ":"))
     f.write("\n")
-# Beside it, every tenth case of each kind with the long messages left out: for the quick runs
-# under GC stress (WW_TEST_QUICK=1), where reading the whole file alone takes minutes.
-quick = {k: (v if k == "pool" else [c for i, c in enumerate(v) if i % 10 == 0 and len(c.get("msg", "")) < 20000]) for k, v in cases.items()}
+# Beside it, every tenth case of each kind, of the hashes every fortieth, with no message past a few
+# blocks: for the quick runs under GC stress (WW_TEST_QUICK=1), where reading the whole file alone
+# takes minutes (2026-12-01: every tenth hash and messages of 3000 bytes took 183 s alone).
+quick = {k: (v if k == "pool" else [c for i, c in enumerate(v) if i % (40 if k == "hash" else 10) == 0 and len(c.get("msg", "")) <= 600]) for k, v in cases.items()}
 with open(sys.argv[1].replace(".json", "_quick.json"), "w", encoding="utf-8", newline="\n") as f:
     json.dump(quick, f, separators=(",", ":"))
     f.write("\n")
