@@ -429,6 +429,9 @@ struct ExitPoint {
     // Or a way to an instruction the VM comes back in at, within the region: what leaving would
     // write back, then what that instruction loads, then on to it.
     int toEntry = -1;
+    // A miss past whose limit the loop's regions are made again (native::kOutClassMiss): a class a call had not met
+    // (part 7.3), or a branch the counted rounds never took (part 9).
+    bool remakes = false;
 };
 
 // What an instruction does, from the state it starts in.
@@ -811,6 +814,23 @@ struct Region {
         for (size_t k = 0; k < f.nativeHeads.size() && k < made.size(); k++)
             if (f.nativeHeads[k] == ins[0].at) return std::atomic_ref<uint8_t>(made[k]).load(std::memory_order_relaxed) >= 3;
         return false;
+    }
+    // Whether a jump from instruction `from` to `to` is one the rounds the region made first counted never took
+    // (emitter plan part 9): `from` ran at least 16 times, `to` never. Not in a whole function's region (which counts
+    // nothing), nor where the loop's regions were made again three times for their misses (classesSettled: such a
+    // branch taken now and then, the misses no longer pay). WW_UNTAKEN=0: none is.
+    bool untaken(int from, int to) const {
+        static const bool on = [] {
+            const char* asked = std::getenv("WW_UNTAKEN");
+            return asked == nullptr || std::string(asked) != "0";
+        }();
+        if (!on || function || seen == nullptr || seen->runs.empty() || seen->rounds == 0) return false;
+        if (from < 0 || to < 0 || static_cast<size_t>(from) >= ins.size() || static_cast<size_t>(to) >= ins.size()) return false;
+        auto ran = seen->runs.find(ins[static_cast<size_t>(from)].at);
+        if (ran == seen->runs.end() || ran->second < 16) return false;
+        auto there = seen->runs.find(ins[static_cast<size_t>(to)].at);
+        if (there == seen->runs.end() || there->second != 0) return false;
+        return !classesSettled();
     }
     // A method call met by more than four classes (emitter plan part 7.4): part 6's call, its callee found by
     // the object's class's number in a table of each class the call met whose method native code may call,
@@ -1728,6 +1748,11 @@ struct Region {
             auto found = r.index.find(target);
             if (found == r.index.end() || r.outside.count(found->second)) {
                 jumping.jumpExit = exitTo(target, st);
+            } else if (r.untaken(i, found->second)) {
+                // A branch the counted rounds never took (emitter plan part 9): a miss, the code there the VM's; taken
+                // often, the regions made again, which then count it.
+                jumping.jumpExit = exitTo(target, st);
+                if (lowering) out.exits.back().miss = out.exits.back().remakes = true;
             } else if (r.resumed.count(found->second)) {
                 jumping.jumpExit = exitTo(target, st);
                 if (lowering) out.exits.back().toEntry = found->second;
@@ -1754,6 +1779,14 @@ struct Region {
         }
         void fall(const State& given) {
             const State st = spilled(i + 1, given);
+            if (!r.outside.count(i + 1) && r.untaken(i, i + 1)) {
+                // On to an instruction the counted rounds never came to this way (part 9: the other side of a
+                // branch the only one taken): a miss, as a jump never taken is.
+                op("jump").jumpExit = exitTo(r.ins[static_cast<size_t>(i) + 1].at, st);
+                if (lowering) out.exits.back().miss = out.exits.back().remakes = true;
+                out.fallsThrough = false;
+                return;
+            }
             if (r.outside.count(i + 1)) {
                 // On into a loop left out: a way out to the VM there.
                 op("jump").jumpExit = exitTo(r.ins[static_cast<size_t>(i) + 1].at, st);
@@ -9017,6 +9050,7 @@ struct Region {
                     ex.at = e.at;
                     ex.top = e.state.top;
                     ex.miss = e.miss;
+                    ex.classMiss = e.miss && e.remakes;
                     ex.toEntry = e.toEntry;
                     ex.returns = !e.miss && e.toEntry < 0 && returnsHere(e);
                     for (const LOp& l : e.stores) ex.stores.push_back(ssaStep(l));
@@ -9176,6 +9210,7 @@ struct Region {
             }
         }
         ssa::keepInRegisters(out);  // (objects that never leave: part 8)
+        ssa::cleanUp(out);  // (what one before answers: part 9.2)
         ssa::leaveNowAndThen(out);
         static const char* const describing = std::getenv("WW_DUMP_DESCRIPTION");
         if (describing != nullptr && (f.name == describing || std::strcmp(describing, "*") == 0)) std::fprintf(stderr, "%s", ssa::describe(out).c_str());
@@ -9484,7 +9519,7 @@ std::vector<std::pair<uint32_t, void*>> make(Region& r, std::vector<std::string>
         } else {
             if (names != nullptr) names->push_back("[to " + std::to_string(o.exit->at) + " top " + std::to_string(o.exit->state.top) + "]");
             add("ret").ret = static_cast<int64_t>(o.exit->at) | (static_cast<int64_t>(o.exit->state.top) << 32) |
-                             (o.exit->miss ? (int64_t{1} << 48) : 0);
+                             (o.exit->miss ? (int64_t{1} << 48) : 0) | (o.exit->miss && o.exit->remakes ? (int64_t{1} << native::kOutClassMiss) : 0);
         }
     }
     // The other ways in: what each reads loaded, then on to its instruction.

@@ -185,6 +185,12 @@ extern thread_local std::string flowRefused;
 // The objects the region makes and nothing keeps (emitter plan part 8, ssa_objects.cpp), their fields kept in
 // registers and they made only where the region leaves with the VM to see them; how many. WW_ESCAPE=0: none.
 int keepInRegisters(Region& r);
+// What a step does with the frame's slots (ssa_objects.cpp): those it reads and those it writes; false where it may
+// touch any.
+bool slotsOf(const Step& s, std::vector<int>& reads, std::vector<int>& writes);
+// Class checks and field reads that one before answers, and copies of slots nothing reads then (emitter plan
+// part 9.2, ssa_clean.cpp): how many steps left out. WW_CLEAN=0: none.
+int cleanUp(Region& r);
 // WW_NATIVE_LEAVE=n (part 8.4): the region left at each of its ways out now and then, each n-th time any is come to.
 void leaveNowAndThen(Region& r);
 // A region's description as text (WW_DUMP_DESCRIPTION).

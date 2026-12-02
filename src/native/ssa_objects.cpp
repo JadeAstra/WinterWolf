@@ -756,6 +756,13 @@ const bool isFloat = s.stem == "getpf" || s.stem == "setpf";
 
 }  // namespace
 
+bool slotsOf(const Step& s, std::vector<int>& reads, std::vector<int>& writes) {
+    Touch t = touches(s);
+    reads = std::move(t.reads);
+    writes = std::move(t.writes);
+    return t.known;
+}
+
 void leaveNowAndThen(Region& r) {
     static const int every = [] {
         const char* asked = std::getenv("WW_NATIVE_LEAVE");

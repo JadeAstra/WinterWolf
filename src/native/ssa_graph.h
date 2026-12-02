@@ -3,6 +3,7 @@
 #pragma once
 
 #include <cstdint>
+#include <deque>
 #include <string>
 #include <utility>
 #include <vector>
@@ -74,6 +75,10 @@ struct Graph {
     // Moves left out, their reads reading what was moved (ssa_registers.cpp): a value read may since
     // be of another of the first tier's registers than the one read (the check says nothing of it).
     bool copiesPropagated = false;
+    // Steps of the graph's own (part 9.3: a constant worked out), which its nodes point at as at the region's.
+    std::deque<Step> ownSteps;
+    // And ways out of its own (part 9.4: a step done before its loop leaving as the way in's checks do).
+    std::deque<Exit> ownExits;
 };
 
 // Whether block a dominates block b (both reached).
@@ -137,6 +142,10 @@ struct Code {
     int cells = 0;                 // the cells it keeps values in (the last of them for moves in a circle)
     size_t spilled = 0, moves = 0; // (WW_SSA_STATS: values kept in cells, moves made)
 };
+
+// Repeated work done once, constants worked out and steps nothing reads left out (emitter plan part 9.3,
+// ssa_clean.cpp): how many nodes left out. WW_CLEAN=0: none.
+int cleanGraph(Graph& g);
 
 // The graph's values given registers, and its code laid out with them: "" where done, or why
 // not. Copies are put into the graph where a step changes a value in place that is wanted after.

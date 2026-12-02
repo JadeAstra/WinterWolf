@@ -929,6 +929,14 @@ bool prepare(const Region& r, bool show, bool registers, bool checking, GraphPtr
             return false;
         }
     }
+    if (cleanGraph(*g) > 0 && checking) {
+        const std::string wrong = check(*g);
+        if (!wrong.empty()) {
+            tally.wrong++;
+            std::fprintf(stderr, "ssa %s: the graph cleaned up is wrong: %s\n%s", r.name.c_str(), wrong.c_str(), list(*g).c_str());
+            return false;
+        }
+    }
     if (show) std::fprintf(stderr, "%s", list(*g).c_str());
     if (!registers) return true;
     const std::string not_ = giveRegisters(*g, code, checking);
