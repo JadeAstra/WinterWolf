@@ -1045,6 +1045,9 @@ public:
     // The calls under way in Snippy files (.py, .snippy), innermost first, every one: what a
     // Snippy traceback is made of (lib/Snippy/Runtime/Exc.ww).
     Value snippyFrames();
+    // How many of those there are, the module's own (<script>) left out: what a caught exception
+    // keeps of where it was caught, with no text made (2026-12-02: a raise and its catch 4.6 us).
+    int64_t snippyDepth();
 
     std::ostream* output;
     std::ostream* errorOutput;  // printError's, and Program.errors'

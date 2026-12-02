@@ -252,6 +252,7 @@ bool windowCodePresent() { return sectionPresent(".wwt"); }
 bool tensorCodePresent() { return sectionPresent(".wwm"); }
 bool webpCodePresent() { return sectionPresent(".wwp"); }
 bool characterNamesPresent() { return sectionPresent(".wwn"); }
+bool cryptoCodePresent() { return sectionPresent(".wwy"); }
 
 bool compilerCodePresent() {
     // A built program without the compiler side has no ww command either; the window's proof

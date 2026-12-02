@@ -158,6 +158,11 @@ std::string checkMaps(const std::string& wwMap, const std::string& withPartsMap,
     auto check = [&](const Map& needs, const std::vector<std::string>& leftOut, const std::vector<std::string>& allowed) -> std::string {
         for (const auto& [symbol, number] : needs.sectionOf) {
             if (std::find(allowed.begin(), allowed.end(), symbol) != allowed.end()) continue;
+            // What the proof itself has in a section left out (the disassembler, in bytecode.cpp's
+            // own) is there, not needed.
+            if (auto own = needs.sectionNamed.find(number); own != needs.sectionNamed.end() &&
+                std::find(leftOut.begin(), leftOut.end(), own->second) != leftOut.end())
+                continue;
             auto where = ww.sectionOf.find(symbol);
             if (where == ww.sectionOf.end()) continue;
             auto name = ww.sectionNamed.find(where->second);
@@ -168,19 +173,20 @@ std::string checkMaps(const std::string& wwMap, const std::string& withPartsMap,
         return {};
     };
     // The core calls these parts' entry points only when their sections are there.
-    std::vector<std::string> entries = {"?registerTensor@ww@@YAXAEAVVM@1@@Z", "?registerWebp@ww@@YAXAEAVVM@1@@Z"};
+    std::vector<std::string> entries = {"?registerTensor@ww@@YAXAEAVVM@1@@Z", "?registerWebp@ww@@YAXAEAVVM@1@@Z", "?registerCrypto@ww@@YAXAEAVVM@1@@Z"};
     for (const auto& [symbol, number] : ww.sectionOf)
         for (const char* name : {"?name@unicode@ww@@", "?codeNamed@unicode@ww@@", "?namedSequence@unicode@ww@@"})
             if (symbol.compare(0, std::strlen(name), name) == 0) entries.push_back(symbol);
     entries.insert(entries.end(), {"?registerJade@ww@@YAXAEAVVM@1@@Z", "?registerText@ww@@YAXAEAVVM@1@@Z"});
     if (std::string wrong = check(withParts, {".wwc", ".wws"}, {}); !wrong.empty()) return wrong;
-    return check(plain, {".wwc", ".wws", ".wwm", ".wwp", ".wwn", ".wwt"}, entries);
+    return check(plain, {".wwc", ".wws", ".wwm", ".wwp", ".wwn", ".wwy", ".wwt"}, entries);
 }
 
 // Leaves the bytes of the named sections out of an executable's image (M6.5 part 5, D161):
 // each keeps its place in memory, empty, so no address moves; the sections after it in the
-// file move up, and the debug directory's places in the file with them. False if the image is
-// not one this can read.
+// file move up, and the debug directory's places in the file with them. On x86-64 the unwind
+// table's entries for their functions go too, the table's section ending sooner (2026-12-02: a
+// tenth of a built print("hi")'s 280 KB of it). False if the image is not one this can read.
 bool leaveOutSections(std::string& image, const std::vector<std::string>& names) {
 #ifdef _WIN32
     if (image.size() < sizeof(IMAGE_DOS_HEADER)) return false;
@@ -210,32 +216,75 @@ bool leaveOutSections(std::string& image, const std::vector<std::string>& names)
     std::vector<uint32_t> debugAt;  // their places in the file, kept apart while the bytes move
     for (const IMAGE_DEBUG_DIRECTORY* entry : debug) debugAt.push_back(entry->PointerToRawData);
 
-    // The sections to leave out, last in the file first, so that each cut leaves the earlier
-    // ones where they are.
-    std::vector<unsigned> cut;
+    // The sections to leave out: of each, the bytes kept from its start (none, or the unwind
+    // table's section up to its new end).
+    struct Cut {
+        unsigned section;
+        uint32_t keep;
+    };
+    std::vector<Cut> cut;
+    std::vector<char> leftOut(count, 0);
     for (unsigned i = 0; i < count; i++) {
         char name[9] = {};
         std::memcpy(name, sections[i].Name, 8);
-        if (std::find(names.begin(), names.end(), std::string(name)) != names.end() && sections[i].SizeOfRawData != 0) cut.push_back(i);
+        if (std::find(names.begin(), names.end(), std::string(name)) != names.end() && sections[i].SizeOfRawData != 0) {
+            cut.push_back({i, 0});
+            leftOut[i] = 1;
+        }
     }
-    std::sort(cut.begin(), cut.end(), [&](unsigned a, unsigned b) { return sections[a].PointerToRawData > sections[b].PointerToRawData; });
+    IMAGE_DATA_DIRECTORY& unwind = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXCEPTION];
+    if (nt->FileHeader.Machine == IMAGE_FILE_MACHINE_AMD64 && !cut.empty() && unwind.Size >= sizeof(RUNTIME_FUNCTION)) {
+        auto leftOutAt = [&](uint32_t rva) {
+            for (const Cut& c : cut) {
+                const IMAGE_SECTION_HEADER& s = sections[c.section];
+                if (rva >= s.VirtualAddress && rva < s.VirtualAddress + std::max(s.Misc.VirtualSize, s.SizeOfRawData)) return true;
+            }
+            return false;
+        };
+        for (unsigned i = 0; i < count; i++) {
+            IMAGE_SECTION_HEADER& s = sections[i];
+            if (leftOut[i] || unwind.VirtualAddress < s.VirtualAddress || unwind.VirtualAddress + unwind.Size > s.VirtualAddress + s.SizeOfRawData)
+                continue;
+            if (static_cast<size_t>(s.PointerToRawData) + s.SizeOfRawData > image.size()) return false;
+            // The entries kept in their order (each a function's start, end and unwind data; sorted
+            // by its start, as the system's search of them needs), what follows them cleared.
+            const uint32_t at = unwind.VirtualAddress - s.VirtualAddress;
+            auto* entries = reinterpret_cast<RUNTIME_FUNCTION*>(bytes + s.PointerToRawData + at);
+            const size_t n = unwind.Size / sizeof(RUNTIME_FUNCTION);
+            size_t kept = 0;
+            for (size_t e = 0; e < n; e++)
+                if (!leftOutAt(entries[e].BeginAddress)) entries[kept++] = entries[e];
+            std::memset(entries + kept, 0, (n - kept) * sizeof(RUNTIME_FUNCTION));
+            const uint32_t oldEnd = at + unwind.Size;
+            unwind.Size = static_cast<DWORD>(kept * sizeof(RUNTIME_FUNCTION));
+            // Where the table ended its section's bytes, they end with it now.
+            const uint32_t align = nt->OptionalHeader.FileAlignment;
+            const uint32_t keep = (at + unwind.Size + align - 1) / align * align;
+            if ((oldEnd + align - 1) / align * align == s.SizeOfRawData && keep < s.SizeOfRawData) cut.push_back({i, keep});
+            break;
+        }
+    }
+    // Last in the file first, so that each cut leaves the earlier ones where they are.
+    std::sort(cut.begin(), cut.end(), [&](const Cut& a, const Cut& b) {
+        return sections[a.section].PointerToRawData + a.keep > sections[b.section].PointerToRawData + b.keep;
+    });
 
     std::vector<uint32_t> placed(count);
     for (unsigned i = 0; i < count; i++) placed[i] = sections[i].PointerToRawData;
     std::vector<std::pair<uint32_t, uint32_t>> cuts;  // in the file as it was: where, and how much
-    for (unsigned i : cut) {
-        const uint32_t from = sections[i].PointerToRawData, size = sections[i].SizeOfRawData;
+    for (const Cut& c : cut) {
+        const uint32_t from = sections[c.section].PointerToRawData + c.keep, size = sections[c.section].SizeOfRawData - c.keep;
         if (static_cast<size_t>(from) + size > image.size()) return false;
         cuts.emplace_back(from, size);
         for (unsigned j = 0; j < count; j++)
             if (placed[j] > from) placed[j] -= size;
         for (uint32_t& at : debugAt)
             if (at > from) at -= size;
-        placed[i] = 0;
+        if (c.keep == 0) placed[c.section] = 0;
     }
     // The headers first, while they are where they were; then the bytes.
     for (unsigned i = 0; i < count; i++) sections[i].PointerToRawData = placed[i];
-    for (unsigned i : cut) sections[i].SizeOfRawData = 0;
+    for (const Cut& c : cut) sections[c.section].SizeOfRawData = c.keep;
     for (size_t e = 0; e < debug.size(); e++) debug[e]->PointerToRawData = debugAt[e];
     for (const auto& [from, size] : cuts) image.erase(from, size);
     return true;
@@ -960,9 +1009,10 @@ int buildFile(const std::string& path, std::string outPath, bool asExecutable, b
     std::vector<std::string> unneeded;
     if (!scripts) unneeded = {".wwc", ".wws"};
     if (!scripts && !namesGlobal(session.program, {"__jade", "__text"})) unneeded.push_back(".wwt");
-    // Tensor's code, WebP's and the names of characters, the same way.
+    // Tensor's code, WebP's, Crypto's and the names of characters, the same way.
     if (!scripts && !namesGlobal(session.program, {"__tensor"})) unneeded.push_back(".wwm");
     if (!scripts && !namesGlobal(session.program, {"__webp"})) unneeded.push_back(".wwp");
+    if (!scripts && !namesGlobal(session.program, {"__crypto"})) unneeded.push_back(".wwy");
     if (!scripts && !namesGlobal(session.program, {"charNamed", "unicodeNamedSequence"}) && !usesText(session.program, "unicodeName"))
         unneeded.push_back(".wwn");
     if (const std::string inside = startupCodeIn(unneeded); !inside.empty()) {
@@ -1619,7 +1669,7 @@ int dispatch(const std::vector<std::string>& given) {
     if (command == "--check-sections" && args.size() == 4) {
         // The build's check of what a built program leaves out (D161): nothing of it runs as the
         // program starts, and nothing a built program keeps is made there (the link maps).
-        std::string wrong = startupCodeIn({".wwc", ".wws", ".wwm", ".wwp", ".wwn", ".wwt"});
+        std::string wrong = startupCodeIn({".wwc", ".wws", ".wwm", ".wwp", ".wwn", ".wwy", ".wwt"});
         if (wrong.empty()) wrong = checkMaps(args[1], args[2], args[3]);
         if (wrong.empty()) return 0;
         std::cerr << "ww: " << wrong << "\n";

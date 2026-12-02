@@ -137,6 +137,61 @@ class PyType(var name : string, var qualname : string, var module : string) : Py
   override fun toString() : string => pyRepr(this)
 
   override fun callv(args : List<any?>, kwnames : List<string>?) : any? => pyConstruct(this, args, kwnames)
+
+  // An object made with up to three arguments of a plain class (2026-12-02): the object, its own
+  // __init__ called on it with them, no list made and nothing looked up (Types.ww, pyPlainInit).
+  override fun call0() : any? {
+    val i = pyPlainInit(this)
+    if (i === __pyPlainException) {
+      val e = PyExc(this)
+      e.args = pyEmptyTuple
+      return e
+    }
+    if (i === pyUnbound) { return pyConstruct(this, [], null) }
+    val o = PyObject(this)
+    if (i != null) { __pyInitGave((i as PyFunction).call1(o)) }
+    return o
+  }
+  override fun call1(a : any?) : any? {
+    val i = pyPlainInit(this)
+    if (i === __pyPlainException) {
+      val e = PyExc(this)
+      e.args = PyTuple([a])
+      return e
+    }
+    if (i === pyUnbound or i == null) { return pyConstruct(this, [a], null) }
+    val o = PyObject(this)
+    __pyInitGave((i as PyFunction).call2(o, a))
+    return o
+  }
+  override fun call2(a : any?, b : any?) : any? {
+    val i = pyPlainInit(this)
+    if (i === __pyPlainException) {
+      val e = PyExc(this)
+      e.args = PyTuple([a, b])
+      return e
+    }
+    if (i === pyUnbound or i == null) { return pyConstruct(this, [a, b], null) }
+    val o = PyObject(this)
+    __pyInitGave((i as PyFunction).call3(o, a, b))
+    return o
+  }
+  override fun call3(a : any?, b : any?, c : any?) : any? {
+    val i = pyPlainInit(this)
+    if (i === __pyPlainException) {
+      val e = PyExc(this)
+      e.args = PyTuple([a, b, c])
+      return e
+    }
+    if (i === pyUnbound or i == null) { return pyConstruct(this, [a, b, c], null) }
+    val o = PyObject(this)
+    __pyInitGave((i as PyFunction).call4(o, a, b, c))
+    return o
+  }
+
+  // What pyPlainInit found, until a class changes.
+  var plainInit : any? = null
+  var plainInitEpoch = -1
 }
 
 // Changed whenever a class's attributes change, which every type's lookups are kept by.
@@ -319,7 +374,7 @@ fun pyBind(f : PyFunction, args : List<any?>, kwnames : List<string>?) : List<an
   val nkw = kwnames == null ? 0 : kwnames!!.size
   val npos = args.size - nkw
   if (nkw == 0 and sp.simple and f.direct(npos)) { return f.filled(args) }
-  if (sp.simple and nkw > 0) {
+  if (!sp.hasVarargs and !sp.hasKwargs and nkw > 0) {
     val quick = __pyBindKeywords(f, args, kwnames!!, npos)
     if (quick != null) { return quick!! }
   }
@@ -414,14 +469,16 @@ fun pyBind(f : PyFunction, args : List<any?>, kwnames : List<string>?) : List<an
   return slots
 }
 
-// Keyword arguments to a function of positional parameters only, each naming one not yet given
-// and none missing after the defaults: its parameters' values, at once (2026-11-29: 3 us the
-// long way for seven, which makes each message's name and three lists); null for anything else,
-// which pyBind then works through for its message.
+// Keyword arguments to a function with no *args or **kwargs, each naming one not yet given and
+// none missing after the defaults: its parameters' values, at once (2026-11-29: 3 us the long way
+// for seven, which makes each message's name and three lists; 2026-12-02: keyword-only ones too,
+// g(i, c=3) 1.2 us, 42 times CPython's); null for anything else, which pyBind then works through
+// for its message.
 internal fun __pyBindKeywords(f : PyFunction, args : List<any?>, kwnames : List<string>, npos : int) : List<any?>? {
   val sp = f.spec
-  val total = sp.positional
-  if (npos > total) { return null }
+  val positional = sp.positional
+  val total = positional + sp.kwonly
+  if (npos > positional) { return null }
   val params = sp.params
   val slots : open List<any?> = []
   for i in 0..<npos { slots.add(args[i]) }
@@ -449,11 +506,20 @@ internal fun __pyBindKeywords(f : PyFunction, args : List<any?>, kwnames : List<
   if (npos + nkw < total) {
     val d = f.defaults
     val ndef = d == null ? 0 : d!!.size
-    for i in 0..<total {
+    for i in 0..<positional {
       if (slots[i] === pyUnbound) {
-        val di = i - (total - ndef)
+        val di = i - (positional - ndef)
         if (di < 0) { return null }
         slots[i] = d!![di]
+      }
+    }
+    for i in positional..<total {
+      if (slots[i] === pyUnbound) {
+        val kd = f.kwdefaults
+        if (kd == null) { return null }
+        val v = kd!![params[i], default = pyUnbound]
+        if (v === pyUnbound) { return null }
+        slots[i] = v
       }
     }
   }

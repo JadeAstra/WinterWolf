@@ -2042,6 +2042,31 @@ Value VM::snippyFrames() {
     return traceList(*this, trace);
 }
 
+int64_t VM::snippyDepth() {
+    auto snippy = [](const std::string& source) {
+        auto ends = [&](const char* tail) {
+            const size_t n = std::strlen(tail);
+            return source.size() >= n && source.compare(source.size() - n, n, tail) == 0;
+        };
+        return ends(".py") || ends(".snippy");
+    };
+    int64_t depth = 0;
+    for (int i = frameCount_ - 1; i >= 0; i--) {
+        const CallFrame& f = frames_[static_cast<size_t>(i)];
+        const FunctionProto* p = f.closure->proto;
+        size_t offset = static_cast<size_t>(f.ip - p->run.data());
+        if (offset > 0) offset--;
+        int at = p->runLines[offset];
+        while (at >= kInlinedLine && static_cast<size_t>(at - kInlinedLine) < p->inlined.size()) {
+            const FunctionProto::InlinedCall& call = p->inlined[static_cast<size_t>(at - kInlinedLine)];
+            if (call.name != "<script>" && snippy(call.source)) depth++;
+            at = call.callLine;
+        }
+        if (p->name != "<script>" && snippy(p->source)) depth++;
+    }
+    return depth;
+}
+
 // Transfers control to the innermost catch block, if it belongs to the run() that is asking.
 bool VM::tryHandle(Value exception, int baseFrame) {
     if (handlers_.empty()) return false;

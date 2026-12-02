@@ -49,7 +49,11 @@ unittest, warnings and zlib. Some have parts left out; a module not here is a `M
 
 ## Where it differs
 
-- It is slower than CPython for most code: calls, sets and generators by 5 to 30 times.
+- It is slower than CPython for most code: loops, calls and lists about 5 times, dicts, sets,
+  generators and strings 10 to 15, objects of classes about 30, raising an exception about 50
+  (bench/snippy/sections.py, December 2026).
+- An int of more than 4,300 digits is turned into text, where CPython refuses (its
+  `sys.int_info` says the limit all the same).
 - A traceback has no `~~~^^^` under the part of a line that failed.
 - `list.sort` gives the same order but makes other comparisons on the way.
 - `id()` of two equal lists may be the same number.

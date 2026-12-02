@@ -443,9 +443,42 @@ internal fun __pyScaledRound(x : float, scale : int) : BigInt {
   return q
 }
 
+// __pyScaledRound of a finite x where all of it fits in an int: |x| * 10**scale rounded half to
+// even, exactly, from x's bits; -1 where it does not fit (2026-12-02: f"{x:.2f}" made BigInts
+// for each digit's worth, 37% of an f-string's time).
+internal fun __pySmallScaledRound(x : float, scale : int) : int {
+  if (scale < 0 or scale > 18) { return -1 }
+  val bits = Math.abs(x).toBits()
+  val biased = (bits >> 52) & 0x7FF
+  var m = bits & 0xFFFFFFFFFFFFF
+  var e = -1074
+  if (biased != 0) {
+    m = m | (1 << 52)
+    e = biased - 1075
+  }
+  var p = 1
+  for (i in 0..<scale) { p *= 10 }
+  if (m > int.maxValue / p) { return -1 }
+  val num = m * p
+  if (e >= 0) {
+    if (e > 10 or num > (int.maxValue >> e)) { return -1 }
+    return num << e
+  }
+  val k = -e
+  // num < 2**63, so under half of 2**k: 0.
+  if (k >= 64) { return 0 }
+  if (k == 63) { return -1 }
+  val q = num >> k
+  val r = num & ((1 << k) - 1)
+  val half = 1 << (k - 1)
+  if (r > half or (r == half and (q & 1) == 1)) { return q + 1 }
+  return q
+}
+
 // |x| with `precision` digits after the point.
 fun pyFixedDigits(x : float, precision : int) : string {
-  val q = __pyScaledRound(x, precision).toString()
+  val small = __pySmallScaledRound(x, precision)
+  val q = small >= 0 ? small.toString() : __pyScaledRound(x, precision).toString()
   if (precision == 0) { return q }
   val padded = q.size <= precision ? "0".repeat(precision - q.size + 1) + q : q
   return padded[..<(padded.size - precision)] + "." + padded[(padded.size - precision)..]
@@ -536,7 +569,8 @@ internal fun __pyFormatFloat(x : float, spec : string) : string {
     }
     'g', 'G' -> body = __pyGeneral(x, p < 0 ? 6 : p, t == 'G', f.alt, false)
     'n' -> body = __pyGeneral(x, p < 0 ? 6 : p, false, f.alt, false)
-    '%' -> body = pyFixedDigits(x * 100.0, p < 0 ? 6 : p) + "%"
+    // x * 100 past the largest float is inf, as CPython has it: "inf%".
+    '%' -> body = (x * 100.0).isInfinite() ? "inf%" : pyFixedDigits(x * 100.0, p < 0 ? 6 : p) + "%"
     '\u{0}' -> {
       if (p < 0) {
         body = pyReprFloat(Math.abs(x))

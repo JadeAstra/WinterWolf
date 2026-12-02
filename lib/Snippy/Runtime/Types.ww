@@ -510,6 +510,44 @@ fun pyConstruct(cls : PyType, args : List<any?>, kwnames : List<string>?) : any?
   return pyTypeCall(cls, args, kwnames)
 }
 
+// Of a class whose objects are made the plain way (no __new__ or metaclass __call__ of its own, not
+// abstract, not from a builtin or an exception, no slots): its __init__ where that is a function
+// of the program's, null where it has none of its own; pyUnbound for any other class, which is
+// made the long way, pyTypeCall.
+fun pyPlainInit(cls : PyType) : any? {
+  if (cls.plainInitEpoch == __pyTypeEpoch) { return cls.plainInit }
+  cls.plainInitEpoch = __pyTypeEpoch
+  cls.plainInit = pyUnbound
+  val meta = cls.metaclass
+  // (A builtin with a way of its own to be made, as json's JSONDecodeError, is made that way.)
+  if (cls.slots != null or cls.abstractNames != null or (cls.builtin and cls.construct != null)) { return pyUnbound }
+  if (meta != null and meta!!.lookup("__call__") !== pyUnbound) { return pyUnbound }
+  val newF = cls.lookup("__new__")
+  if (newF !== pyUnbound and newF !== __pyObjectNew) { return pyUnbound }
+  val initF = cls.lookup("__init__")
+  // An exception class with BaseException's own __init__ (OSError's is its own): made with its
+  // arguments as its args, as pyMakeInstance and that __init__ make it.
+  if (cls.layout == 1) {
+    if (initF is PyBuiltin and (initF as PyBuiltin).owner == "BaseException" and !cls.isSubtype(pyOSErrorType)) { cls.plainInit = __pyPlainException }
+    return cls.plainInit
+  }
+  if (cls.builtin or cls.layout != 0) { return pyUnbound }
+  if (initF === pyUnbound or initF === __pyObjectInit) {
+    cls.plainInit = null
+  } else if (initF is PyFunction) {
+    cls.plainInit = initF
+  }
+  return cls.plainInit
+}
+
+// What pyPlainInit gives for an exception class made the plain way.
+internal val __pyPlainException : PyTuple = PyTuple([])
+
+// What an __init__ gave: None, or a TypeError.
+fun __pyInitGave(r : any?) {
+  if (r != null) { throw pyTypeError("__init__() should return None, not '${pyTypeName(r)}'") }
+}
+
 // type.__call__: what making an object of a class does.
 fun pyTypeCall(cls : PyType, args : List<any?>, kwnames : List<string>?) : any? {
   if (cls.builtin and cls.construct != null) { return cls.construct!!(cls, args, kwnames) }

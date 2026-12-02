@@ -34,7 +34,7 @@ Each was tried against ww 0.9.5148 (2026-12-01), unless it says otherwise.
 
 **Programs of their own (`ww build --exe`)**
 
-- They carry the runtime: 6.6 MB for a `print("hi")` and 9.3 MB for one that imports Jade, on
+- They carry the runtime: 6.2 MB for a `print("hi")` and 9.2 MB for one that imports Jade, on
   Windows; 16.5 MB for the first on Linux, which leaves out nothing of the runtime.
 - They carry no version information, and since they are unsigned Windows may ask for confirmation
   the first time one downloaded from the internet is run. The script inside is stored as bytecode,

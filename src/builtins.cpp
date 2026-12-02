@@ -504,6 +504,7 @@ void registerGlobals(VM& vm) {
     vm.defineNative("__stackHere", 0, 0, [](VM& vm, int, Value*) -> Value { return vm.stackHere(); });
     // The calls under way in Snippy files, for Snippy's tracebacks (VM::snippyFrames).
     vm.defineNative("__snippyFrames", 0, 0, [](VM& vm, int, Value*) -> Value { return vm.snippyFrames(); });
+    vm.defineNative("__snippyDepth", 0, 0, [](VM& vm, int, Value*) -> Value { return Value::integer(vm.snippyDepth()); });
     // In a sandbox, the name it was given ("program" unless given; the sandbox plan, part 4).
     vm.defineNative("__programName", 0, 0, [](VM& vm, int, Value*) -> Value {
         if (Host& host = vm.currentHost(); host.isSandbox()) return vm.str(static_cast<SandboxHost&>(host).programName);
@@ -1578,7 +1579,7 @@ void registerBuiltins(VM& vm) {
     registerThreads(vm);
     registerIo(vm);
     registerSecureRandom(vm);
-    registerCrypto(vm);
+    if (cryptoCodePresent()) registerCrypto(vm);  // (as Tensor's, below)
     registerSandbox(vm);
     registerGrid(vm);
     registerRegex(vm);

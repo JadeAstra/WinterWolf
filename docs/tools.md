@@ -112,8 +112,8 @@ run, so it can be copied to another machine as it is.
 What the program can never reach is left out of it: the functions, classes and extension
 functions of the standard library, of Jade and of the script that nothing it runs names, and
 the parts of the runtime no program needs to run (the compiler, the checker and the shell),
-and Jade's window, drawing and text engine, Tensor, WebP and the names of characters when nothing
-left in the program uses them. A `print("hi")` built is 6.6 MB, and a Jade app about 9 MB (Windows,
+and Jade's window, drawing and text engine, Tensor, WebP, Crypto and the names of characters when
+nothing left in the program uses them. A `print("hi")` built is 6.2 MB, and a Jade app about 9 MB (Windows,
 December 2026).
 
 A built program runs as its own process, named after its file: `Todo.exe` is listed as

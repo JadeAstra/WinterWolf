@@ -797,6 +797,118 @@ fun pyCallM3(o : any?, name : string, a : any?, b : any?, c : any?) : any? {
   return pyCallMethodV(o, name, [a, b, c], null)
 }
 
+// ---- What one place in a program reads, sets or calls (2026-12-02) ----
+//
+// Each `o.name`, `o.name = v` and `o.name(...)` of a program has a site of its own (Translate.ww
+// hoists it): the class it last met there, and what that class gave the name, kept until the
+// class or any other changes (__pyTypeEpoch, as PyType.lookup's own). An object of that class is
+// then served from its own dict and the class's answer, with none of the look-ups the long way
+// makes; anything else (a class with __getattribute__, __getattr__ on a miss, __setattr__,
+// properties and other descriptors, slots, exceptions, builtin bases, names of two underscores)
+// goes the long way, as before. Snippy's classes were 60 to 95 times CPython's time at this.
+class PyAttrSite(val name : string) {
+  var cls : PyType? = null
+  var epoch = -1
+  // 0 the long way; 1 nothing of the class's: the object's own, if any; 2 a function of the
+  // class's (a method), unless the object has its own of the name
+  var kind = 0
+  var found : any? = null
+}
+
+// What the site knows of `o`'s class, worked out again where it is another or has changed.
+internal fun __pySiteKind(site : PyAttrSite, cls : PyType, setting : bool) : int {
+  if (site.cls === cls and site.epoch == __pyTypeEpoch) { return site.kind }
+  site.cls = cls
+  site.epoch = __pyTypeEpoch
+  site.found = null
+  site.kind = 0
+  val name = site.name
+  if (name.startsWith("__") or cls.layout >= 2 or cls.slots != null or cls.isSubtype(pyBaseExceptionType)) { return 0 }
+  if (setting) {
+    val sa = cls.lookup("__setattr__")
+    if (sa !== pyUnbound and !(sa is PyMethodDescriptor) and !(sa is PyBuiltin)) { return 0 }
+  } else {
+    val ga = cls.lookup("__getattribute__")
+    if (ga !== pyUnbound and !(ga is PyMethodDescriptor) and !(ga is PyBuiltin)) { return 0 }
+  }
+  val ca = cls.lookup(name)
+  if (ca === pyUnbound) {
+    site.kind = 1
+  } else if (ca is PyFunction) {
+    site.kind = 2
+    site.found = ca
+  }
+  return site.kind
+}
+
+fun pyGetAttrS(o : any?, site : PyAttrSite) : any? {
+  if (o is PyObject) {
+    val ob = o as PyObject
+    val kind = __pySiteKind(site, ob.cls, false)
+    if (kind != 0) {
+      val d = ob.dict
+      if (d != null) {
+        val own = d!!.get(site.name, pyUnbound)
+        if (own !== pyUnbound) { return own }
+      }
+      if (kind == 2) { return PyMethod(site.found, o) }
+    }
+  }
+  return pyGetAttr(o, site.name)
+}
+
+fun pySetAttrS(o : any?, site : PyAttrSite, v : any?) {
+  if (o is PyObject) {
+    val ob = o as PyObject
+    val d = ob.dict
+    if (d != null and __pySiteKind(site, ob.cls, true) != 0) {
+      d!!.set(site.name, v)
+      return
+    }
+  }
+  pySetAttr(o, site.name, v)
+}
+
+// The method a site calls on `o`, or null where the call goes the long way.
+internal fun __pySiteMethod(o : PyObject, site : PyAttrSite) : PyFunction? {
+  if (__pySiteKind(site, o.cls, false) != 2) { return null }
+  val d = o.dict
+  if (d != null and d!!.get(site.name, pyUnbound) !== pyUnbound) { return null }
+  return site.found as PyFunction
+}
+
+fun pyCallM0S(o : any?, site : PyAttrSite) : any? {
+  if (o is PyObject) {
+    val f = __pySiteMethod(o as PyObject, site)
+    if (f != null) { return f!!.call1(o) }
+  }
+  return pyCallM0(o, site.name)
+}
+
+fun pyCallM1S(o : any?, site : PyAttrSite, a : any?) : any? {
+  if (o is PyObject) {
+    val f = __pySiteMethod(o as PyObject, site)
+    if (f != null) { return f!!.call2(o, a) }
+  }
+  return pyCallM1(o, site.name, a)
+}
+
+fun pyCallM2S(o : any?, site : PyAttrSite, a : any?, b : any?) : any? {
+  if (o is PyObject) {
+    val f = __pySiteMethod(o as PyObject, site)
+    if (f != null) { return f!!.call3(o, a, b) }
+  }
+  return pyCallM2(o, site.name, a, b)
+}
+
+fun pyCallM3S(o : any?, site : PyAttrSite, a : any?, b : any?, c : any?) : any? {
+  if (o is PyObject) {
+    val f = __pySiteMethod(o as PyObject, site)
+    if (f != null) { return f!!.call4(o, a, b, c) }
+  }
+  return pyCallM3(o, site.name, a, b, c)
+}
+
 // hasattr, getattr, setattr, delattr.
 fun pyHasAttr(o : any?, name : any?) : any? {
   if (!(name is string)) { throw pyTypeError("attribute name must be string, not '${pyTypeName(name)}'") }

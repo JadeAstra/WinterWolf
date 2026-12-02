@@ -69,10 +69,11 @@ int wwCommandMain(const std::vector<std::string>& args);
 // its file: a built program that reaches neither has it left out (M6.5 part 5).
 bool windowCodePresent();
 // Whether Tensor's code, WebP's and the names of characters are (__tensor, __webp, charNamed and
-// its like): a built program that names none of them has them left out.
+// its like), and Crypto's: a built program that names none of them has them left out.
 bool tensorCodePresent();
 bool webpCodePresent();
 bool characterNamesPresent();
+bool cryptoCodePresent();  // __crypto, import Crypto's primitives
 // Whether the compiler side (and the standard library's source) is in its file: a built
 // program keeps it only where it uses Script, which compiles as the program runs (D161).
 bool compilerCodePresent();

@@ -216,6 +216,7 @@
 {"__rethrow", SandboxClass::Harmless, ""},
 {"__runHere", SandboxClass::Harmless, "checks its module"},
 {"__setEnvironment", SandboxClass::Inside, "refuses itself in a sandbox: its program cannot change the environment"},
+{"__snippyDepth", SandboxClass::Harmless, "how many of the program's own calls are under way"},
 {"__snippyFrames", SandboxClass::Harmless, "the program's own source paths"},
 {"__stackHere", SandboxClass::Harmless, "the program's own source paths"},
 {"__tensor.binary", SandboxClass::Harmless, ""},

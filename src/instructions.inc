@@ -3087,8 +3087,17 @@ CASE(Throw) {
     const ObjClass* throwable = thrownClasses_[static_cast<size_t>(Thrown::Throwable)];
     if (throwable != nullptr && (classOf(value) == nullptr || !classOf(value)->isSubclassOf(throwable)))
         throw runtimeError(Thrown::ClassCastException, "only a Throwable can be thrown, not a value of type " + typeName(value));
+    const Value thrownValue = *--sp_;
+    // A handler of this run's takes it: there at once, with no C++ exception, as run()'s catch
+    // would (2026-12-02: a throw and its catch in WinterWolf 2.4 us, nearly all the C++
+    // exception's; Snippy's raise the same). Its way down to the handler is tryHandle's.
+    if (!handlers_.empty() && handlers_.back().frameIndex >= RUN_BASE) {
+        tryHandle(thrownValue, RUN_BASE);
+        LOAD_FRAME();
+        DONE();
+    }
     WwThrow thrown;
-    thrown.value = *--sp_;
+    thrown.value = thrownValue;
     throw thrown;
 }
 }

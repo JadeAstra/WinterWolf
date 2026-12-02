@@ -1303,6 +1303,12 @@ void Program::translateAll() {
 
 // ---- Disassembly ----
 
+// For `ww disassemble` alone: in the compiler side's section, which a built program is made
+// without (D161), as section_compiler.h does for a whole file.
+#if defined(_MSC_VER)
+#pragma code_seg(push, ".wwc")
+#endif
+
 namespace {
 
 std::string constantText(const Value& v) {
@@ -1500,6 +1506,10 @@ void disassembleFunction(const FunctionProto& f, const Program& program, std::os
 
 }  // namespace
 
+#if defined(_MSC_VER)
+#pragma code_seg(pop)
+#endif
+
 size_t operandBytes(Op op) {
     return op < Op::Count_ ? operandSize(kOps[static_cast<size_t>(op)].operand) : 0;
 }
@@ -1560,11 +1570,18 @@ const char* opName(Op op) {
     return i >= static_cast<size_t>(Op::MoveS) && r < sizeof(run) / sizeof(run[0]) ? run[r] : "?";
 }
 
+#if defined(_MSC_VER)
+#pragma code_seg(push, ".wwc")
+#endif
 void disassemble(const Program& program, std::ostream& out) {
     // Module 0 is the standard library, the same in every program, and is left out.
     for (size_t i = 1; i < program.modules.size(); i++)
         if (program.modules[i] != nullptr) disassembleFunction(*program.modules[i], program, out);
 }
+
+#if defined(_MSC_VER)
+#pragma code_seg(pop)
+#endif
 
 // ---- Bytecode files ----
 
