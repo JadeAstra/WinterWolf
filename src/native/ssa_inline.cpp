@@ -347,16 +347,18 @@ bool putInPlace(Region& r, int callIns, int resumeIns, const Region& body, int64
                     steps.push_back(move);
                 }
                 for (const Load& l : resumed->loads) {
-                    if (l.within.empty()) continue;
-                    // (Not where the register is the slot's value already: the result, just put there; or one the
-                    // call's own way out wrote back from that very register, which the body has not touched.)
+                    // (Every one the way in loads, checked or not: a slot written in memory alone before the call, as
+                    // copyslot writes one, has its register as it was before; 2026-12-01, tools/fuzz/fuzz.ww --objects,
+                    // `i3 = i1` in a branch before `i1 = h0(..)`, i3's old value read the next time round. Not where the
+                    // register is the slot's value already: the result, just put there; or one the call's own way out
+                    // wrote back from that very register, which the body has not touched.)
                     if ((l.reg.slot == s || l.reg.slot == a) && l.reg.cls == result.cls) continue;
                     if (std::any_of(flowFrom->stores.begin(), flowFrom->stores.end(), [&](const Step& w) {
                             return w.slot == l.reg.slot && w.uses.size() == 1 && w.uses[0] == l.reg &&
                                    (w.stem == "storei" || w.stem == "storef" || w.stem == "storeby");
                         }))
                         continue;
-                    if (resumeLeave < 0) {
+                    if (resumeLeave < 0 && !l.within.empty()) {
                         Exit leave;  // (the caller's, at its way in after the call: its frame written back, the result too)
                         leave.at = resumed->at;
                         leave.top = resumed->top;
@@ -364,11 +366,13 @@ bool putInPlace(Region& r, int callIns, int resumeIns, const Region& body, int64
                         x.exits.push_back(leave);
                         resumeLeave = static_cast<int>(x.exits.size()) - 1;
                     }
-                    Step check;
-                    check.stem = l.within;
-                    check.slot = l.reg.slot;
-                    check.exit = resumeLeave;
-                    steps.push_back(check);
+                    if (!l.within.empty()) {
+                        Step check;
+                        check.stem = l.within;
+                        check.slot = l.reg.slot;
+                        check.exit = resumeLeave;
+                        steps.push_back(check);
+                    }
                     Step load;
                     load.stem = l.reg.cls == Float ? "loadf" : "loadi";
                     load.named = {l.reg};

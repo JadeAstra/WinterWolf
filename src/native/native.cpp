@@ -1188,6 +1188,9 @@ std::string checkCodeMemory() {
             void* const old = published.exchange(made, std::memory_order_acq_rel);
             retireCode(old);
         }
+        // (A thread given its turn before they stop, up to two seconds: on a loaded machine none may have had
+        // one by now, and the check said so though nothing was wrong, 2 runs in 6 of 0.9.5150's; 2026-12-01.)
+        for (int waited = 0; runs.load() == 0 && waited < 2000; waited++) std::this_thread::sleep_for(std::chrono::milliseconds(1));
         stop = true;
         for (std::thread& t : threads) t.join();
         retireCode(published.load());
