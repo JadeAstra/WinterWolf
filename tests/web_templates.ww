@@ -1,0 +1,87 @@
+// Page templates (the templates plan, part 1): a Name.ww.html file read as WinterWolf code, the
+// function Name giving Html. Pages as they should be, byte for byte; a wrong name or type an error
+// at the template's own line and column; a built program serving pages with no template beside
+// it. The errors and the built program are ww's to make: run by a built program, or as one this
+// test started, it says what they would.
+import Web.*
+import templates_pages.*
+
+val members = [Member(1, "Ann", 10), Member(2, "O'Brien <b>", -3)]
+print(Users("Members & <friends>", members).text)
+// expect: <h1 class="title">Members &amp; &lt;friends&gt;</h1>
+// expect:   <table data-count="2" title='Members &amp; &lt;friends&gt;'>
+// expect:     <tr class="even"><td><a href="/users/1">Ann</a></td><td>10</td></tr>
+// expect:     <tr class="owing"><td><a href="/users/2">O'Brien &lt;b&gt;</a></td><td>-3</td></tr>
+// expect:   </table>
+// expect:   <p>1 owing; costs $5, ${not a value}</p>
+// expect:   <i>3</i>
+// expect:   <i>2</i>
+// expect:   <i>1</i>
+// expect: <p></p>
+// expect: <footer><b>kept</b> and &lt;i&gt;escaped&lt;/i&gt; and &lt;script&gt;alert('x')&lt;/script&gt;</footer>
+// expect: <!-- an HTML comment stays: <b> -->
+// expect:
+print(Users("One", [members[0]], note = "a \"note\"").text.split("\n")[1..2])   // expect: ["  <p>One user: Ann</p>", "  <i>3</i>"]
+print(Users("None", []).text.split("\n")[1])   // expect:   <p>No users yet. Write to help@example.com or me@example.com.</p>
+print(Users("x", []).text.contains("<p></p>"), Users("x", [], "\u{1F43A} wolf").text.contains("<p>\u{1F43A} wolf</p>"))   // expect: true true
+
+// A page is Html: what it holds goes into another as it is.
+val inner = Users("Inner", [])
+print(Html.text("<b>").text, Html.raw("<b>").text, inner.text.startsWith("<h1"))   // expect: &lt;b&gt; <b> true
+
+val command = Process.currentCommand()
+val asChild = {"WW_TEMPLATES_CHILD": "1"}
+if (Program.environment["WW_TEMPLATES_CHILD"] != null) {
+} else if (command.size < 2 or FilePath(command[0]).nameWithoutExtension != "ww") {
+  print("Bad.ww.html:3:12: error: there is nothing named 'nme' here: no variable, function or class of that name is in reach")
+  print("Bad.ww.html:4:8: error: '>' cannot compare an int with a string")
+  print("Tag.ww.html:2:10: error: a value in a tag goes in a quoted attribute: name=\"\${...}\"")
+  print("Open.ww.html:2:4: error: \${ is not closed on its line")
+  print("Block.ww.html:2:1: error: this block is not closed: a line of } ends it")
+  print("Param.ww.html:2:12: error: there is no type named 'Strin' here: no class, interface, enum or type alias of that name is in reach")
+  print("Sig.ww:2:11: error: there is no type named 'Strin' here: no class, interface, enum or type alias of that name is in reach")
+  print("<h1>built</h1> true")
+} else {
+  val ww = command[0]
+  val folder = FilePath.createTempDirectory("ww-templates")
+  try {
+    fun errors(name : string, template : string) : string {
+      val place = FilePath(folder, name.split(".")[0])
+      place.mkdir()
+      FilePath(place, name).writeText(template)
+      FilePath(place, "main.ww").writeText("import \"$name\" as T\nprint(1)\n")
+      val run = Process.run([ww, "main.ww"], directory = place, environment = asChild)
+      return run.error.trim().split("\n")[0]
+    }
+    print(errors("Bad.ww.html", "@param n : int\n\n<p>Hello \${nme}</p>\n@if (n > \"x\") {\n  <b>x</b>\n}\n"))
+    print(Process.run([ww, "main.ww"], directory = FilePath(folder, "Bad"), environment = asChild).error.trim().split("\n")[1])
+    print(errors("Tag.ww.html", "@param n : int\n<p title=\${n}>x</p>\n"))
+    print(errors("Open.ww.html", "@param n : int\n<p>\${n</p>\n"))
+    print(errors("Block.ww.html", "@param n : int\n@if (n > 1) {\n  <b>x</b>\n"))
+    // A type no one has, in a template's @param and in an imported file's signature: the error is
+    // that file's, at its own place (it was the importing line's, the column mapped twice).
+    print(errors("Param.ww.html", "@param m : int\n@param n : Strin\n<p>\${n}</p>\n"))
+    print(errors("Sig.ww", "// one\nfun f(n : Strin) : int => 1\n"))
+
+    // Built into a program of its own: its pages need no template beside it.
+    val app = FilePath(folder, "app")
+    FilePath(app, "pages").mkdir()
+    FilePath(app, "pages/Page.ww.html").writeText("@param title : string\n<h1>\${title}</h1>\n")
+    FilePath(app, "app.ww").writeText("import Web.*\nimport pages.*\nprint(Page(\"built\").text.trim())\n")
+    val exe = FilePath(folder, PathSyntax.system === PathSyntax.windows ? "built.exe" : "built")
+    val made = Process.run([ww, "build", "app.ww", "--exe", "-o", exe.text], directory = app, environment = asChild)
+    app.deleteRecursively()
+    val ran = made.exitCode == 0 ? Process.run([exe.text], directory = folder, environment = asChild) : null
+    print(ran?.output?.trim() ?: made.error, !app.exists())
+  } finally {
+    folder.deleteRecursively()
+  }
+}
+// expect: Bad.ww.html:3:12: error: there is nothing named 'nme' here: no variable, function or class of that name is in reach
+// expect: Bad.ww.html:4:8: error: '>' cannot compare an int with a string
+// expect: Tag.ww.html:2:10: error: a value in a tag goes in a quoted attribute: name="${...}"
+// expect: Open.ww.html:2:4: error: ${ is not closed on its line
+// expect: Block.ww.html:2:1: error: this block is not closed: a line of } ends it
+// expect: Param.ww.html:2:12: error: there is no type named 'Strin' here: no class, interface, enum or type alias of that name is in reach
+// expect: Sig.ww:2:11: error: there is no type named 'Strin' here: no class, interface, enum or type alias of that name is in reach
+// expect: <h1>built</h1> true

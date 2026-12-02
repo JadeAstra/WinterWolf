@@ -1,5 +1,6 @@
 #pragma once
 
+#include <map>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -68,6 +69,19 @@ struct InterpPart {
     std::string text;           // when !isExpr
     std::vector<Token> tokens;  // when isExpr; ends with Eof
 };
+
+// Where the code of a file made from another one (a page template, templates.cpp) came from: for a
+// line of it, marks of where in its columns the other's text starts (its line and column there).
+// An error at a position of that file names the other's (mapPosition): a CompileError's does as
+// it is made, and the checker's.
+struct PositionMark {
+    int col;       // in the code made
+    int line;      // where it came from
+    int fromCol;
+};
+using PositionMap = std::map<int, std::vector<PositionMark>>;
+void setPositionMap(const std::string& file, PositionMap map);
+void mapPosition(const std::string& file, int& line, int& col);
 
 struct CompileError : std::runtime_error {
     std::string file;

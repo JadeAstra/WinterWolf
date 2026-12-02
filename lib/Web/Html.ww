@@ -1,0 +1,145 @@
+// ---- HTML that is safe as markup, and pages written from templates (the templates plan, part 1) ----
+//
+//   import "pages/Users.ww.html"      // a template: Users(title, users) gives Html
+//   val page = Users("Users", db.users())
+//   print(page.text)
+//
+// A template (Name.ww.html) is HTML read as WinterWolf code: ${expr} puts a value in, escaped for
+// where it lands; @param, @import, @if, @for, @while and @{ } are WinterWolf's own (docs/web.md).
+// What it is made into writes the page with a HtmlWriter.
+
+// Text that is safe as markup: what a template gives, written into a page as it is. Html.text
+// escapes text; Html.raw trusts markup the program made itself (written as such, so that a reader
+// of the code sees it).
+value Html(val text : string) {
+  static {
+    // `text` escaped: & < > " and ' as entities.
+    fun text(text : string) : Html => Html(__htmlEscape(text, true))
+    // `markup` as it is: for HTML the program made, never what a visitor sent.
+    fun raw(markup : string) : Html => Html(markup)
+  }
+  override fun toString() : string => text
+}
+
+// What a page is written with, piece by piece (a template's code does it): markup as it is, values
+// escaped for their place. A value that is Html goes in as it is, null as nothing (the templates
+// plan, question 3), anything else as its text, escaped.
+class HtmlWriter {
+  private val out = StringBuilder()
+
+  // Markup of the template's own.
+  fun raw(markup : string) { out.append(markup) }
+
+  // A value between tags: & < and > escaped.
+  fun text(value : any?) {
+    if (value == null) { return }
+    if (value is Html) {
+      out.append((value as Html).text)
+      return
+    }
+    out.append(__htmlEscape(value is string ? value as string : value.toString(), false))
+  }
+
+  // A value in a quoted attribute: & < > " and ' escaped.
+  fun attribute(value : any?) {
+    if (value == null) { return }
+    if (value is Html) {
+      out.append((value as Html).text)
+      return
+    }
+    out.append(__htmlEscape(value is string ? value as string : value.toString(), true))
+  }
+
+  // A value at the start of a URL attribute (href, src, action...): a URL of a safe scheme (http,
+  // https, mailto, or one with none, relative), else "#unsafe"; then escaped as an attribute.
+  fun url(value : any?) {
+    if (value == null) { return }
+    val text = value is Html ? (value as Html).text : (value is string ? value as string : value.toString())
+    out.append(__htmlEscape(__safeUrl(text), true))
+  }
+
+  // A value further in a URL (in its path, after ? or #): percent-encoded, all but A-Z a-z 0-9 - . _ ~.
+  fun urlPart(value : any?) {
+    if (value == null) { return }
+    val text = value is Html ? (value as Html).text : (value is string ? value as string : value.toString())
+    out.append(UrlEncoding.encode(text))
+  }
+
+  // A value inside <script>: as JSON (Json.write), so that it is always one value, with what could
+  // end the script or start a comment in it broken.
+  fun script(value : any?) { out.append(__scriptJson(value)) }
+
+  // A value in an event attribute (onclick...): the same, escaped as an attribute.
+  fun scriptAttribute(value : any?) { out.append(__htmlEscape(__scriptJson(value), true)) }
+
+  // A value inside <style>: a CSS number or string only (anything else "unsafe").
+  fun style(value : any?) {
+    if (value == null) { return }
+    out.append(__cssValue(value))
+  }
+
+  // A value in a style attribute: the same, escaped as an attribute.
+  fun styleAttribute(value : any?) {
+    if (value == null) { return }
+    out.append(__htmlEscape(__cssValue(value), true))
+  }
+
+  // The page written.
+  fun done() : Html => Html(out.toString())
+}
+
+// `url` where its scheme is a safe one or it has none, else "#unsafe". What a browser leaves out of a
+// scheme (spaces, tabs, new lines, controls) is left out before it is looked at.
+fun __safeUrl(url : string) : string {
+  val sb = StringBuilder()
+  for (c in url) {
+    if (c == ':' or c == '/' or c == '?' or c == '#') {
+      if (c != ':') { return url }   // none before the path: a relative URL
+      val scheme = sb.toString().lower()
+      return scheme == "http" or scheme == "https" or scheme == "mailto" ? url : "#unsafe"
+    }
+    if (c.code > 32 and c.code != 127) { sb.append(c) }
+  }
+  return url
+}
+
+// `value` as JSON for a script: < > and & (only ever in its strings) as \u escapes, so that nothing
+// in it can end the script or start a comment, and an attribute holding it has none to decode; and
+// the two line ends JSON allows in a string and JavaScript once did not. Still JSON: Json.read reads
+// it back as the same value.
+fun __scriptJson(value : any?) : string {
+  val json = Json.write(value is Html ? (value as Html).text : value)
+  return json.replace("<", "\\u003c").replace(">", "\\u003e").replace("&", "\\u0026")
+             .replace("\u{2028}", "\\u2028").replace("\u{2029}", "\\u2029")
+}
+
+// `value` as CSS: a finite number as it is, a string as a CSS string with everything but letters,
+// digits and spaces as \hex escapes, anything else the word "unsafe" (as Go's templates do).
+fun __cssValue(value : any?) : string {
+  if (value is int) { return value.toString() }
+  if (value is float) { return (value as float).isFinite() ? value.toString() : "unsafe" }
+  if (!(value is string)) { return "unsafe" }
+  val sb = StringBuilder()
+  sb.append('"')
+  for (c in value as string) {
+    if (c.isLetterOrDigit() and c.code < 128 or c == ' ') { sb.append(c) }
+    else { sb.append("\\" + c.code.toString(16) + " ") }
+  }
+  sb.append('"')
+  return sb.toString()
+}
+
+// `text` with & < > (and, where `quotes`, " and ') as entities; the same string where it has none.
+// The string's own search and replace, which go through it at once (a loop over its characters
+// here took two thirds of a page's time, 2026-12-02).
+fun __htmlEscape(text : string, quotes : bool) : string {
+  var s = text
+  if (s.indexOf('&') >= 0) { s = s.replace("&", "&amp;") }
+  if (s.indexOf('<') >= 0) { s = s.replace("<", "&lt;") }
+  if (s.indexOf('>') >= 0) { s = s.replace(">", "&gt;") }
+  if (quotes) {
+    if (s.indexOf('"') >= 0) { s = s.replace("\"", "&quot;") }
+    if (s.indexOf('\'') >= 0) { s = s.replace("'", "&#39;") }
+  }
+  return s
+}

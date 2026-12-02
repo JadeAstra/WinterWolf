@@ -3,6 +3,7 @@
 #include "value.h"
 
 #include <charconv>
+#include <mutex>
 #include <unordered_map>
 
 #include "section_compiler.h"  // last: this file's own code goes in its section (D161)
@@ -33,8 +34,49 @@ bool isIdentPart(char c) { return isIdentStart(c) || isDigit(c); }
 
 }  // namespace
 
+namespace {
+std::mutex& positionMapsLock() {
+    static std::mutex m;
+    return m;
+}
+std::unordered_map<std::string, PositionMap>& positionMaps() {
+    static std::unordered_map<std::string, PositionMap> maps;
+    return maps;
+}
+}  // namespace
+
+void setPositionMap(const std::string& file, PositionMap map) {
+    std::lock_guard<std::mutex> hold(positionMapsLock());
+    if (map.empty()) positionMaps().erase(file);
+    else positionMaps()[file] = std::move(map);
+}
+
+void mapPosition(const std::string& file, int& line, int& col) {
+    std::lock_guard<std::mutex> hold(positionMapsLock());
+    if (positionMaps().empty()) return;
+    auto found = positionMaps().find(file);
+    if (found == positionMaps().end()) return;
+    auto marks = found->second.find(line);
+    if (marks == found->second.end() || marks->second.empty()) {
+        col = 1;  // the translator's own code: the line's start
+        return;
+    }
+    const PositionMark* best = nullptr;
+    for (const PositionMark& m : marks->second)
+        if (m.col <= col) best = &m;
+    if (best == nullptr) {
+        line = marks->second.front().line;
+        col = marks->second.front().fromCol;
+        return;
+    }
+    line = best->line;
+    col = best->fromCol + (col - best->col);
+}
+
 CompileError::CompileError(std::string f, int l, int c, const std::string& message, bool eof)
-    : std::runtime_error(message), file(std::move(f)), line(l), col(c), atEof(eof) {}
+    : std::runtime_error(message), file(std::move(f)), line(l), col(c), atEof(eof) {
+    mapPosition(file, line, col);
+}
 
 std::string CompileError::format() const {
     std::string text = file + ":" + std::to_string(line) + ":" + std::to_string(col) + ": error: " + what();

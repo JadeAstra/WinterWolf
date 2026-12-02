@@ -1862,9 +1862,10 @@ WwThrow VM::runtimeError(Thrown kind, const std::string& message) {
         error->setField(names.message, str(message));
         error->setField(names.cause, Value::null());
         error->setFieldText(intern("setAside"), Value::null());  // Throwable's errors set aside for it (G40)
+        error->setFieldText(intern("framesText"), Value::null());  // the text of its frames, made when read
         // Where it was made (Throwable.stackTrace): here, as an error made in WinterWolf code keeps
-        // its maker's place. Not for running out of memory, which the strings would take more of.
-        error->setFieldText(intern("frames"), kind == Thrown::OutOfMemoryError ? Value::null() : traceList(*this, captureTrace()));
+        // its maker's place, its text made if it is read (rawTrace). Not for running out of memory.
+        error->setFieldText(intern("frames"), kind == Thrown::OutOfMemoryError ? Value::null() : rawTrace(frameCount_ - 1));
         t.value = Value::object(error);
     }
     return t;
@@ -2013,7 +2014,75 @@ Value VM::stackHere() {
         if (made.isObjType(ObjType::Instance))
             while (top >= 0 && frames_[static_cast<size_t>(top)].base[0].isObj() && frames_[static_cast<size_t>(top)].base[0].as.obj == made.as.obj) top--;
     }
-    return traceList(*this, captureTraceFrom(top));
+    return rawTrace(top);
+}
+
+// The calls under way from frame `top` down, innermost first, with no text made: each as its
+// function (its address, as a number: a function lives as long as its VM, as a closure's pointer to
+// it does, and a number keeps nothing alive, where a closure would keep what it holds, a job that
+// failed among it, which must be collected while its error waits), the line it is at (or the call
+// put in place it is in, kInlinedLine on) and how many times it called itself as its last step. What a thrown error keeps of where it was made;
+// traceText makes the text if it is read (2026-12-02: a WinterWolf error made 1 us to 0.2, the
+// text of every call taking the rest).
+Value VM::rawTrace(int top) {
+    ObjList* list = newList(*this);
+    std::vector<Value>& values = list->values();
+    values.reserve(static_cast<size_t>(top + 1) * 3);
+    for (int i = top; i >= 0; i--) {
+        const CallFrame& f = frames_[static_cast<size_t>(i)];
+        const FunctionProto* p = f.closure->proto;
+        size_t offset = static_cast<size_t>(f.ip - p->run.data());
+        if (offset > 0) offset--;
+        values.push_back(Value::integer(static_cast<int64_t>(reinterpret_cast<intptr_t>(p))));
+        values.push_back(Value::integer(p->runLines[offset]));
+        values.push_back(Value::integer(static_cast<int64_t>(f.repeats)));
+    }
+    account(values.size() * sizeof(Value));
+    return Value::object(list);
+}
+
+// The text of a trace rawTrace kept: every call as an uncaught error shows it, "at f (main.ww:3)",
+// a deep stack's ten innermost and two outermost with how many were left out between
+// (captureTraceFrom's lines); or, where `snippy`, the calls in Snippy files only, every one, with
+// no count of repeats (snippyFrames' lines). Null gives no lines.
+Value VM::traceText(Value raw, bool snippy) {
+    std::vector<std::string> trace;
+    if (!raw.isObjType(ObjType::List)) return traceList(*this, trace);
+    const std::vector<Value>& values = asList(raw)->values();
+    const size_t n = values.size() / 3;
+    auto snippyFile = [](const std::string& source) {
+        auto ends = [&](const char* tail) {
+            const size_t k = std::strlen(tail);
+            return source.size() >= k && source.compare(source.size() - k, k, tail) == 0;
+        };
+        return ends(".py") || ends(".snippy");
+    };
+    for (size_t k = 0; k < n; k++) {
+        if (!snippy && n > 14 && k == 10) {
+            trace.push_back("... " + std::to_string(n - 12) + " more calls ...");
+            k = n - 2;
+        }
+        if (!values[k * 3].isInt() || values[k * 3].as.i == 0) continue;
+        const FunctionProto* p = reinterpret_cast<const FunctionProto*>(static_cast<intptr_t>(values[k * 3].as.i));
+        int at = static_cast<int>(values[k * 3 + 1].as.i);
+        const uint64_t repeats = static_cast<uint64_t>(values[k * 3 + 2].as.i);
+        // Calls put in place (FunctionProto::inlined), innermost first, as the calls they were.
+        while (at >= kInlinedLine && static_cast<size_t>(at - kInlinedLine) < p->inlined.size()) {
+            const FunctionProto::InlinedCall& call = p->inlined[static_cast<size_t>(at - kInlinedLine)];
+            if (!snippy || snippyFile(call.source)) trace.push_back("at " + call.name + " (" + call.source + ":" + std::to_string(call.line) + ")");
+            at = call.callLine;
+        }
+        if (snippy && !snippyFile(p->source)) continue;
+        std::string line = "at " + p->name + " (" + p->source + ":" + std::to_string(at) + ")";
+        if (!snippy && repeats > 0) {
+            // In place of the frames a call of itself as its last step saved (D29).
+            std::string count = std::to_string(repeats + 1);
+            for (int c = static_cast<int>(count.size()) - 3; c > 0; c -= 3) count.insert(static_cast<size_t>(c), ",");
+            line += ", " + count + " times";
+        }
+        trace.push_back(std::move(line));
+    }
+    return traceList(*this, trace);
 }
 
 Value VM::snippyFrames() {

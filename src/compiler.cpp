@@ -8595,7 +8595,7 @@ static std::string fileKeyOf(const fs::path& path) {
     return canonical.string();
 }
 
-// The .ww files directly in a folder, in name order.
+// The .ww files directly in a folder, in name order, its page templates (.ww.html) among them.
 static std::vector<fs::path> folderFiles(const std::string& folder) {
     auto known = pathFacts().folders.find(folder);
     if (known != pathFacts().folders.end()) return known->second;
@@ -8607,11 +8607,12 @@ static std::vector<fs::path> folderFiles(const std::string& folder) {
     if (listing != nullptr) {
         for (const auto& [folded, entry] : listing->entries) {
             const fs::path file = where / entry.first;
-            if (file.extension() == ".ww" && (entry.second == 1 || (entry.second == 0 && fs::is_regular_file(file, ec)))) paths.push_back(file);
+            if ((file.extension() == ".ww" || isTemplatePath(file.string())) && (entry.second == 1 || (entry.second == 0 && fs::is_regular_file(file, ec))))
+                paths.push_back(file);
         }
     } else {
         for (const fs::directory_entry& entry : fs::directory_iterator(where, ec))
-            if (entry.is_regular_file(ec) && entry.path().extension() == ".ww") paths.push_back(entry.path());
+            if (entry.is_regular_file(ec) && (entry.path().extension() == ".ww" || isTemplatePath(entry.path().string()))) paths.push_back(entry.path());
     }
     std::sort(paths.begin(), paths.end());
     pathFacts().folders.emplace(folder, paths);
@@ -8788,6 +8789,11 @@ void CompilerSession::compileAgain(const Program& from) {
     for (const Program::Source& source : from.compiledFrom)
         if (isSnippyPath(source.key)) {
             loadSnippyTranslator();
+            break;
+        }
+    for (const Program::Source& source : from.compiledFrom)
+        if (isTemplatePath(source.key)) {
+            loadTemplateTranslator();
             break;
         }
     UsingCarried using_(carried_);
@@ -9560,7 +9566,18 @@ std::vector<StmtPtr>* CompilerSession::parseFile(const std::string& key, const s
     SourceRead read{path, textHash(source)};
     // Snippy is made into WinterWolf first; its units are kept by what it was made into, so
     // that a new translator never puts back units of an old one's.
-    if (isSnippyPath(path)) {
+    if (isTemplatePath(path)) {
+        source = translateTemplate(path, name, source);
+        if (!templateTranslatorRead_) {
+            templateTranslatorRead_ = true;
+            for (const std::string& file : templateTranslatorFiles()) {
+                std::string text;
+                if (!readFile(file, text)) continue;
+                SourceRead t{file, textHash(text)};
+                if (fileStamp(file, t.size, t.time)) sourcesRead_.push_back(std::move(t));
+            }
+        }
+    } else if (isSnippyPath(path)) {
         source = translateSnippy(path, name, source, key == mainKey_, false, providedNames());
         // What it was made into depends on the translator too: its files count as read, so that a
         // program kept in the cache is made again when the translator has changed.
@@ -9711,7 +9728,7 @@ void CompilerSession::gather(const std::string& key, const std::string& name, co
 void CompilerSession::prefetch(const std::vector<std::pair<std::string, std::string>>& files) {
     std::vector<std::pair<std::string, std::string>> todo;
     for (const auto& [key, name] : files)
-        if (parsed_.count(key) == 0 && prefetched_.count(key) == 0 && !isSnippyPath(key)) {  // Snippy: one translator, in order
+        if (parsed_.count(key) == 0 && prefetched_.count(key) == 0 && !isSnippyPath(key) && !isTemplatePath(key)) {  // one translator, in order
             prefetched_[key];
             todo.emplace_back(key, name);
         }
@@ -9769,6 +9786,8 @@ void CompilerSession::reportNew(size_t before) {
         if (checker->diagnostics[i].file != "<std>") found.push_back(&checker->diagnostics[i]);
     if (found.empty()) return;
     CompileError error(found[0]->file, found[0]->line, found[0]->col, found[0]->message);
+    error.line = found[0]->line;  // the checker's place is a template's own already (report), not mapped again
+    error.col = found[0]->col;
     for (size_t i = 1; i < found.size(); i++)
         error.more.push_back(found[i]->file + ":" + std::to_string(found[i]->line) + ":" + std::to_string(found[i]->col) +
                              ": error: " + found[i]->message);

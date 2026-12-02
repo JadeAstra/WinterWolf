@@ -1,0 +1,429 @@
+// The program ww runs to make a page template (Name.ww.html) into WinterWolf (src/templates.cpp, the
+// templates plan, part 1): loaded once as a template is first compiled, and asked for each through
+// templateTranslate. A template is HTML; ${expr} puts a value in; @param, @import, @if, @for, @while
+// and @{ } are WinterWolf's own; @* *@ is a comment and @@ an @. It becomes a function named after
+// the file, giving Html, written with a HtmlWriter (lib/Web/Html.ww):
+//
+//   @param title : string              import Web.*; fun Users(title : string) : Html { val __o = HtmlWriter()
+//   <h1>${title}</h1>                  __o.raw("<h1>"); __o.text(title); __o.raw("</h1>\n"); return __o.done() }
+//
+// Each line of the template is the line of the same number in what it is made into, so an error
+// names the template's line. The columns differ: after the code comes "\u{2}" and, for each line
+// that holds an expression of the template's, "line|g,tl,tc;..." (the code's column g is the
+// template's line tl, column tc), which src/templates.cpp gives the compiler, so that an error
+// names the template's column too. A template that cannot be read gives "\u{1}line\u{1}col\u{1}why".
+//
+// Where a value lands decides how it is escaped (the plan's part 2): between tags, & < > ; in a
+// quoted attribute, the quotes too; at the start of a URL attribute (href, src...), a safe scheme or
+// "#unsafe", and further in a URL, percent-encoded; inside <script> or an on... attribute, as JSON;
+// inside <style> or a style attribute, a CSS number or string. A value in a tag outside quotes (a
+// tag's or attribute's name, an attribute with no quotes) or in an HTML comment is refused, as is
+// a tag closed that was not opened, and a component's tag (part 3).
+
+class __TemplateError(val line : int, val col : int, message : string) : RuntimeException(message)
+
+fun templateTranslate(source : string, path : string) : string {
+  try {
+    return __TemplateTranslator(source, path).translate()
+  } catch (e : __TemplateError) {
+    return "\u{1}${e.line}\u{1}${e.col}\u{1}${e.message}"
+  }
+}
+
+// Where a template's markup is, read character by character.
+enum __HtmlPlace { text, tag, doubleQuoted, singleQuoted, comment, raw }
+
+class __TemplateTranslator {
+  private val source : string
+  private val path : string
+  private val lines : open List<string> = []
+  private val out : open List<StringBuilder> = []
+  private val map : open List<StringBuilder> = []
+  private var place = __HtmlPlace.text
+  private var tagName = ""
+  private var closingTag = false
+  private var rawName = ""
+  private var depth = 0
+  private val blockLines : open List<int> = []
+  private var inComment = false
+  private var commentLine = 0
+  // Within a tag: where its name ends in the line, the attribute name being read, the one whose
+  // value is being read, that value's text so far, and whether the tag ends in />.
+  private var nameEnd = 0
+  private val attrBuf = StringBuilder()
+  private var attrName = ""
+  private val attrValue = StringBuilder()
+  private var selfClosing = false
+  // The elements opened and not yet closed, innermost last; those open as each block began, which
+  // each of its branches (} else ... {) starts from again; and the most left open by any way through
+  // the block (a branch, or none taken), which is what is open after it. A tag closed is refused
+  // only when no way through could have opened it.
+  private val open : open List<string> = []
+  private val openAtBlock : open List<List<string>> = []
+  private val openAfterBlock : open List<List<string>> = []
+
+  fun init(source : string, path : string) {
+    this.source = source
+    this.path = path
+    for (l in source.split("\n")) { lines.add(l.endsWith("\r") ? l[0..<l.size - 1] : l) }
+    // A template ending in a new line has no line after it.
+    if (lines.size > 1 and lines[lines.size - 1].isEmpty()) { lines.removeAt(lines.size - 1) }
+    for (i in 0..<lines.size) {
+      out.add(StringBuilder())
+      map.add(StringBuilder())
+    }
+  }
+
+  private fun fail(line : int, col : int, why : string) : nothing => throw __TemplateError(line, col, why)
+
+  // Code of the template's own, at its line and column, put in line `at` (0-based).
+  private fun code(at : int, text : string, line : int, col : int) {
+    val g = out[at].size + 1
+    if (map[at].size > 0) { map[at].append(";") }
+    map[at].append("$g,$line,$col")
+    out[at].append(text)
+  }
+
+  // The translator's own code in line `at`.
+  private fun own(at : int, text : string) { out[at].append(text) }
+
+  fun translate() : string {
+    val file = FilePath(path).name
+    if (!file.endsWith(".ww.html")) { fail(1, 1, "a template's file ends in .ww.html") }
+    val name = file[0..<file.size - 8]
+    if (name.isEmpty() or !(name[0].isLetter() or name[0] == '_') or !name.all { it.isLetterOrDigit() or it == '_' }) {
+      fail(1, 1, "a template's name is its component's, a WinterWolf name: '$name' is none")
+    }
+    // Its @import and @param lines first; then the page.
+    own(0, "import Web.*; ")
+    val params : open List<Triple<string, int, int>> = []
+    var at = 0
+    var lastDirective = -1
+    while (at < lines.size) {
+      val t = lines[at]
+      val trimmed = t.trim()
+      val indent = t.size - t.trimStart().size
+      if (trimmed.startsWith("@import ")) {
+        code(at, "import ", at + 1, indent + 1)
+        code(at, trimmed[8..].trim(), at + 1, indent + 9 + (trimmed[8..].size - trimmed[8..].trimStart().size))
+        own(at, "; ")
+        if (params.isNotEmpty()) { fail(at + 1, indent + 1, "@import comes before the first @param") }
+        lastDirective = at
+      } else if (trimmed.startsWith("@param ")) {
+        val rest = trimmed[7..]
+        params.add(Triple(rest.trim(), at + 1, indent + 8 + (rest.size - rest.trimStart().size)))
+        lastDirective = at
+      } else if (trimmed.isEmpty() or (trimmed.startsWith("@*") and trimmed.endsWith("*@") and trimmed.size >= 4)) {
+        // nothing
+      } else {
+        break
+      }
+      at += 1
+    }
+    // The function, on the line of the last @param or @import (or the first): its parameters each
+    // mapped to where they were written.
+    val header = lastDirective < 0 ? 0 : lastDirective
+    own(header, "fun $name(")
+    for ((i, p) in params.withIndex()) {
+      if (i > 0) { own(header, ", ") }
+      code(header, p.first, p.second, p.third)
+    }
+    own(header, ") : Html { val __o = HtmlWriter(); ")
+    for (li in (lastDirective + 1)..<lines.size) { body(li) }
+    if (inComment) { fail(commentLine, 1, "@* is not closed by *@") }
+    if (depth > 0) { fail(blockLines[blockLines.size - 1], 1, "this block is not closed: a line of } ends it") }
+    val last = lines.size - 1
+    own(last, "; return __o.done() }")
+    val sb = StringBuilder()
+    for (i in 0..<out.size) {
+      if (i > 0) { sb.append("\n") }
+      sb.append(out[i].toString())
+    }
+    sb.append("\u{2}")
+    for (i in 0..<map.size) {
+      if (map[i].size > 0) { sb.append("${i + 1}|${map[i]}\n") }
+    }
+    return sb.toString()
+  }
+
+  // One line of the page: a statement of the template's (@if, @for, @while, @{ }, a closing }) or
+  // markup with values in it.
+  private fun body(li : int) {
+    val t = lines[li]
+    val trimmed = t.trim()
+    val indent = t.size - t.trimStart().size
+    if (inComment) {
+      val end = t.indexOf("*@")
+      if (end < 0) { return }
+      inComment = false
+      markup(li, t, end + 2)
+      return
+    }
+    if (trimmed.startsWith("@param ") or trimmed.startsWith("@import ")) {
+      fail(li + 1, indent + 1, "@param and @import come first, before the page")
+    }
+    for (word in ["if", "for", "while"]) {
+      if (trimmed.startsWith("@" + word) and trimmed.size > word.size + 1 and (trimmed[word.size + 1] == ' ' or trimmed[word.size + 1] == '(')) {
+        if (!trimmed.endsWith("{")) { fail(li + 1, indent + 1, "@$word's block starts on its line: @$word (...) {") }
+        code(li, trimmed[1..], li + 1, indent + 2)
+        own(li, " ")
+        depth += 1
+        blockLines.add(li + 1)
+        openAtBlock.add(open.toList())
+        openAfterBlock.add(open.toList())
+        return
+      }
+    }
+    if (trimmed.startsWith("@{")) {
+      if (!trimmed.endsWith("}")) { fail(li + 1, indent + 1, "@{ ... } is on one line") }
+      code(li, trimmed[2..<trimmed.size - 1], li + 1, indent + 3)
+      own(li, "; ")
+      return
+    }
+    if (depth > 0 and place != __HtmlPlace.raw and (trimmed == "}" or trimmed.startsWith("} else"))) {
+      code(li, trimmed, li + 1, indent + 1)
+      own(li, " ")
+      val last = openAfterBlock.size - 1
+      if (open.size > openAfterBlock[last].size) { openAfterBlock[last] = open.toList() }
+      open.clear()
+      if (!trimmed.endsWith("{")) {
+        depth -= 1
+        blockLines.removeAt(blockLines.size - 1)
+        open.addAll(openAfterBlock[last])
+        openAtBlock.removeAt(last)
+        openAfterBlock.removeAt(last)
+      } else {
+        open.addAll(openAtBlock[last])
+      }
+      return
+    }
+    markup(li, t, 0)
+  }
+
+  // Markup from `from` in line `li`, its values put in, and the line's end.
+  private fun markup(li : int, t : string, from : int) {
+    val literal = StringBuilder()
+    var i = from
+    fun flush() {
+      if (literal.size > 0) {
+        own(li, "__o.raw(\"${__wwString(literal.toString())}\"); ")
+        literal.clear()
+      }
+    }
+    while (i < t.size) {
+      val c = t[i]
+      if (c == '@' and i + 1 < t.size and t[i + 1] == '@') {
+        literal.append('@')
+        i += 2
+        continue
+      }
+      if (c == '@' and i + 1 < t.size and t[i + 1] == '*') {
+        val end = t.indexOf("*@", i + 2)
+        if (end < 0) {
+          inComment = true
+          commentLine = li + 1
+          flush()
+          return
+        }
+        i = end + 2
+        continue
+      }
+      if (c == '$' and i + 1 < t.size and t[i + 1] == '{') {
+        val end = __expressionEnd(t, i + 2)
+        if (end < 0) { fail(li + 1, i + 1, "\${ is not closed on its line") }
+        val expr = t[i + 2..<end]
+        if (expr.trim().isEmpty()) { fail(li + 1, i + 1, "\${} holds no expression") }
+        val how = when (place) {
+          __HtmlPlace.text -> {
+            // Right after < or </ it would be a tag's name (x = "script" would make a script).
+            if (i >= 1 and t[i - 1] == '<' or i >= 2 and t[i - 1] == '/' and t[i - 2] == '<') {
+              fail(li + 1, i + 1, "a value in a tag goes in a quoted attribute: name=\"\${...}\"")
+            }
+            "text"
+          }
+          __HtmlPlace.doubleQuoted, __HtmlPlace.singleQuoted -> attributeWay()
+          __HtmlPlace.tag -> fail(li + 1, i + 1, "a value in a tag goes in a quoted attribute: name=\"\${...}\"")
+          __HtmlPlace.comment -> fail(li + 1, i + 1, "a value has no place in an HTML comment")
+          __HtmlPlace.raw -> rawName == "script" ? "script" : "style"
+        }
+        if (place == __HtmlPlace.doubleQuoted or place == __HtmlPlace.singleQuoted) { attrValue.append('\u{1}') }
+        flush()
+        own(li, "__o.$how(")
+        code(li, expr, li + 1, i + 3)
+        own(li, "); ")
+        i = end + 1
+        continue
+      }
+      step(li, t, i)
+      literal.append(c)
+      i += 1
+    }
+    literal.append('\n')
+    flush()
+  }
+
+  // How a value in the quoted attribute being read is written (HtmlWriter's way).
+  private fun attributeWay() : string {
+    val name = attrName
+    if (name.startsWith("on")) { return "scriptAttribute" }
+    if (name == "style") { return "styleAttribute" }
+    if (name in __urlAttributes) { return attrValue.toString().trim().isEmpty() ? "url" : "urlPart" }
+    return "attribute"
+  }
+
+  // A tag starting at `i`: its name read, and, for one that closes, the element it closes.
+  private fun tagStarts(li : int, t : string, i : int) : bool {
+    var j = i + 1
+    val closing = j < t.size and t[j] == '/'
+    if (closing) { j += 1 }
+    if (j >= t.size or !t[j].isLetter()) { return false }
+    val start = j
+    while (j < t.size and (t[j].isLetterOrDigit() or t[j] == '-' or t[j] == ':')) { j += 1 }
+    val name = t[start..<j]
+    if (name[0].isUpperCase()) { fail(li + 1, i + 1, "<$name>: components come with part 3 of the templates plan") }
+    closingTag = closing
+    tagName = name.lower()
+    nameEnd = j
+    attrBuf.clear()
+    attrName = ""
+    selfClosing = false
+    if (closing) {
+      // Up to the element it names, those left open in it (a <p> or <li> a browser closes) closed too.
+      val at = open.lastIndexOf(tagName)
+      if (at < 0) { fail(li + 1, i + 1, "</$name> closes no <$name> opened before it") }
+      while (open.size > at) { open.removeAt(open.size - 1) }
+    }
+    place = __HtmlPlace.tag
+    return true
+  }
+
+  // Where the markup is after its character `i`.
+  private fun step(li : int, t : string, i : int) {
+    val c = t[i]
+    when (place) {
+      __HtmlPlace.text -> {
+        if (c != '<') { return }
+        if (__at(t, i, "<!--")) {
+          place = __HtmlPlace.comment
+          return
+        }
+        tagStarts(li, t, i)
+      }
+      __HtmlPlace.tag -> {
+        if (i < nameEnd) { return }   // the tag's own name
+        if (c == '"' or c == '\'') {
+          if (attrBuf.size > 0) {
+            attrName = attrBuf.toString().lower()
+            attrBuf.clear()
+          }
+          attrValue.clear()
+          place = c == '"' ? __HtmlPlace.doubleQuoted : __HtmlPlace.singleQuoted
+        } else if (c == '=') {
+          attrName = attrBuf.toString().lower()
+          attrBuf.clear()
+        } else if (c == '>') {
+          if (!closingTag and !selfClosing and !(tagName in __voidElements)) { open.add(tagName) }
+          if (!closingTag and (tagName == "script" or tagName == "style")) {
+            place = __HtmlPlace.raw
+            rawName = tagName
+          } else {
+            place = __HtmlPlace.text
+          }
+        } else if (c == ' ' or c == '\t' or c == '/') {
+          if (attrBuf.size > 0) {
+            attrName = attrBuf.toString().lower()
+            attrBuf.clear()
+          }
+          selfClosing = c == '/'
+        } else {
+          attrBuf.append(c)
+          selfClosing = false
+        }
+      }
+      __HtmlPlace.doubleQuoted -> { if (c == '"') { place = __HtmlPlace.tag } else { attrValue.append(c) } }
+      __HtmlPlace.singleQuoted -> { if (c == '\'') { place = __HtmlPlace.tag } else { attrValue.append(c) } }
+      __HtmlPlace.comment -> {
+        if (c == '>' and i >= 2 and t[i - 1] == '-' and t[i - 2] == '-') { place = __HtmlPlace.text }
+      }
+      __HtmlPlace.raw -> {
+        if (c == '<' and i + 1 < t.size and t[i + 1] == '/' and t[i + 2..].lower().startsWith(rawName)) { tagStarts(li, t, i) }
+      }
+    }
+  }
+}
+
+// The attributes whose value is a URL, and the elements that have no end tag.
+val __urlAttributes : Set<string> = setOf("href", "src", "action", "formaction", "cite", "poster", "background", "data",
+                                          "manifest", "ping", "xlink:href", "codebase", "longdesc", "usemap", "icon")
+val __voidElements : Set<string> = setOf("area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta",
+                                         "param", "source", "track", "wbr", "!doctype")
+
+// Where the expression from `at` ends: the index of its closing }, or -1. Braces inside it, and
+// strings (with their own ${ }) and characters, are passed over.
+fun __expressionEnd(t : string, at : int) : int {
+  var i = at
+  var braces = 0
+  while (i < t.size) {
+    val c = t[i]
+    if (c == '"') {
+      i = __stringEnd(t, i + 1)
+      if (i < 0) { return -1 }
+      continue
+    }
+    if (c == '\'') {
+      i += 1
+      if (i < t.size and t[i] == '\\') { i += 1 }
+      i += 1
+      if (i < t.size and t[i] == '\'') { i += 1 }
+      continue
+    }
+    if (c == '{') { braces += 1 }
+    if (c == '}') {
+      if (braces == 0) { return i }
+      braces -= 1
+    }
+    i += 1
+  }
+  return -1
+}
+
+// Past the string whose text starts at `at`: the index after its closing ", or -1.
+fun __stringEnd(t : string, at : int) : int {
+  var i = at
+  while (i < t.size) {
+    val c = t[i]
+    if (c == '\\') {
+      i += 2
+      continue
+    }
+    if (c == '"') { return i + 1 }
+    if (c == '$' and i + 1 < t.size and t[i + 1] == '{') {
+      val end = __expressionEnd(t, i + 2)
+      if (end < 0) { return -1 }
+      i = end + 1
+      continue
+    }
+    i += 1
+  }
+  return -1
+}
+
+// Whether `t` holds `s` at `i`.
+fun __at(t : string, i : int, s : string) : bool => i + s.size <= t.size and t[i..<i + s.size] == s
+
+// `text` as the inside of a WinterWolf string literal.
+fun __wwString(text : string) : string {
+  val sb = StringBuilder()
+  for (c in text) {
+    when (c) {
+      '\\' -> sb.append("\\\\")
+      '"' -> sb.append("\\\"")
+      '$' -> sb.append("\\$")
+      '\n' -> sb.append("\\n")
+      '\r' -> sb.append("\\r")
+      '\t' -> sb.append("\\t")
+      else -> sb.append(c)
+    }
+  }
+  return sb.toString()
+}

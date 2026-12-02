@@ -434,7 +434,18 @@ struct Checker::Impl {
         if (silent > 0 || unit == nullptr || (unit->prelude && !reportPrelude)) return;
         auto key = std::make_tuple(unit->file, at.line, at.col, message);
         if (!seen.insert(key).second) return;
-        out->push_back(CheckDiagnostic{unit->file, at.line, at.col, message});
+        int line = at.line, col = at.col;
+        mapPosition(unit->file, line, col);  // a template's own place (lexer.h)
+        out->push_back(CheckDiagnostic{unit->file, line, col, message});
+    }
+
+    // `message` at `at` in unit `u`: a type in a declaration of another file, resolved as this one
+    // uses it, is that file's mistake, at its place.
+    void reportIn(Unit& u, const Node& at, const std::string& message) {
+        Unit* was = unit;
+        unit = &u;
+        report(at, message);
+        unit = was;
     }
 
     // ---- Describing types ----
@@ -1873,7 +1884,7 @@ struct Checker::Impl {
             else if (n == "Type") {
                 // A type as the program runs is a Class (D162): Type is the standard library's own.
                 t.kind = Type::TypeValue;
-                if (!u.prelude) report(a, "a type as the program runs is a Class: x#, int#, items.itemType (D162)");
+                if (!u.prelude) reportIn(u, a, "a type as the program runs is a Class: x#, int#, items.itemType (D162)");
             }
             else if (n == "any") t.kind = Type::Any;
             else if (n == "unit" || n == "Unit") t.kind = Type::Unit;
@@ -1892,7 +1903,7 @@ struct Checker::Impl {
                 t.args.push_back(a.args.empty() ? unknownType() : resolve(a.args[0], u));
             } else if (n == "MutableList" || n == "MutableMap" || n == "MutableSet") {
                 const std::string kind = n.substr(7);
-                report(a, n + " is written open " + kind + ": a " + kind + " that may be changed through the name it has (D32)");
+                reportIn(u, a, n + " is written open " + kind + ": a " + kind + " that may be changed through the name it has (D32)");
                 t.kind = kind == "List" ? Type::List : kind == "Map" ? Type::Map : Type::Set;
                 t.open = true;
                 for (const TypeAnnotation& arg : a.args) t.args.push_back(resolve(arg, u));
@@ -1910,9 +1921,9 @@ struct Checker::Impl {
                 for (size_t i = 0; i < k->typeParams.size(); i++)
                     t.args.push_back(i < a.args.size() ? resolve(a.args[i], u) : unknownType());
             } else {
-                if (std::string advice = removedName(n); !advice.empty()) report(a, advice);
+                if (std::string advice = removedName(n); !advice.empty()) reportIn(u, a, advice);
                 else if (builtinTypeId(n) == 0 && !u.prelude && !namesValue(u, n)) {
-                    report(a, unknownTypeName(n));
+                    reportIn(u, a, unknownTypeName(n));
                     namelessAnnotations.insert(&a);  // the compiler says nothing more of it
                 }
                 return unknownType();  // a variable holding a class (`val kind = Square; x is kind`): the program finds it
@@ -1922,13 +1933,13 @@ struct Checker::Impl {
         // `open List<int>` (D32), `open List<accepts Button>` (D34).
         if (a.isOpen) {
             if ((t.kind == Type::List || t.kind == Type::Map || t.kind == Type::Set) && !t.frozen) t.open = true;
-            else if (t.known()) report(a, "only a List, a Map or a Set is open, which may be changed through the name it has (D32)");
+            else if (t.known()) reportIn(u, a, "only a List, a Map or a Set is open, which may be changed through the name it has (D32)");
         }
         for (size_t i = 0; i < a.args.size() && i < t.args.size(); i++) {
             if (!a.args[i].accepts) continue;
             const bool slot = t.kind == Type::List || t.kind == Type::Set || (t.kind == Type::Map && i == 1);
             if (t.open && slot) t.args[i].accepts = true;
-            else report(a.args[i], "accepts goes in an open list's, set's or map's items, as in open List<accepts Button>: what may be added (D34)");
+            else reportIn(u, a.args[i], "accepts goes in an open list's, set's or map's items, as in open List<accepts Button>: what may be added (D34)");
         }
         return t;
     }

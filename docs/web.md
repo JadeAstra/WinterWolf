@@ -52,6 +52,53 @@ socket.close()
 server.stop()
 ```
 
+## Page templates
+
+A file `Name.ww.html` is HTML read as WinterWolf code: the function `Name`, giving `Html`. `${expr}`
+puts a value in, escaped for where it lands (between tags, or in a quoted attribute); null puts in
+nothing, and an `Html` value goes in as it is. `@param`, `@import`, `@if`, `@for`, `@while` and
+`@{ ... }` are WinterWolf's own; `@* ... *@` is a comment, `@@` an @.
+
+```
+@* pages/Users.ww.html *@
+@param title : string
+@param users : List<string>
+<h1>${title}</h1>
+@if (users.isEmpty()) {
+  <p>No users yet.</p>
+} else {
+  <ul>
+  @for (u in users) {
+    <li class="user">${u}</li>
+  }
+  </ul>
+}
+```
+
+```ww
+import Web.*
+import pages.*          // the folder's templates, with its .ww files
+val page = Users("Users", ["Ann", "Bob"])
+HttpResponse.html(page.text)
+```
+
+Each value is escaped for where it lands, as the template is compiled:
+
+| Where | How |
+|---|---|
+| between tags, in a quoted attribute | `& < > " '` as entities |
+| the start of a URL attribute (`href`, `src`, `action`...) | only http, https, mailto or a relative URL; any other scheme becomes `#unsafe` |
+| further in a URL (`href="/users/${id}"`) | percent-encoded |
+| inside `<script>`, in an `on...` attribute | as JSON, always one value, nothing in it able to end the script |
+| inside `<style>`, in a `style` attribute | a number, or a CSS string with everything but letters and digits escaped |
+
+A value in a tag outside quotes (`<div ${x}>`, `<a href=${x}>`), in an HTML comment, and a closing
+tag with nothing open to close are compile errors.
+
+A wrong name or type is a compile error at the template's own line and column. A template is
+compiled into the program, so a built program needs none beside it. (Components and live
+components follow; docs/templates-plan.html.)
+
 ## URLs
 
 ```ww

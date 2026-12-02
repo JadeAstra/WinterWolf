@@ -1,0 +1,161 @@
+// Escaping by place (the templates plan, part 2): known attacks, each put into every place a
+// template can put a value (tests/templates_pages/Places.ww.html), and each page read back by an HTML
+// reader of this test's own, as a browser reads it. Each page has the tags and attributes the
+// template wrote and no others; each script and style value is one value; no URL has a scheme but
+// http, https or mailto; text and attribute values read back as what was put in.
+import Web.*
+import Web.Templates
+import templates_pages.*
+
+val attacks = [
+  "<script>alert(1)</script>", "\"><script>alert(1)</script>", "' onmouseover='alert(1)", "\" onfocus=\"alert(1)\" autofocus=\"",
+  "javascript:alert(1)", " JaVaScRiPt:alert(1)", "java\tscript:alert(1)", "java\u{0}script:alert(1)", "data:text/html,<script>alert(1)</script>",
+  "vbscript:msgbox(1)", "</script><script>alert(1)</script>", "</SCRIPT ><script>alert(1)</script>", "</style><script>alert(1)</script>",
+  "<!--", "-->", "<!-- <script>", "]]>", "'; alert(1); var x='", "\"); alert(1); (\"", "red; background: url(javascript:alert(1))",
+  "expression(alert(1))", "\"; } body { display: none } .x { a: \"", "</textarea><script>alert(1)</script>", "</title><script>alert(1)</script>",
+  "&lt;script&gt;", "\u{2028}\u{2029}", "\u{1F43A} wolf", "<img src=x onerror=alert(1)>", "<a href=\"x\">", "%3Cscript%3E", "\\", "\\\"",
+  "http://example.com/?a=1&b=2", "/relative/path", "mailto:x@example.com", "plain", ""]
+
+// ---- An HTML reader, as a browser tokenizes ----
+
+data Tag(val name : string, val attributes : List<Pair<string, string>>)
+
+class Page {
+  val tags : open List<Tag> = []
+  val texts : open Map<string, string> = {:}   // the raw text of each script, style, textarea and title, and each div
+  fun init(html : string) {
+    var i = 0
+    val n = html.size
+    while (i < n) {
+      if (html[i] != '<') {
+        i += 1
+        continue
+      }
+      if (i + 4 <= n and html[i..<i + 4] == "<!--") {
+        val end = html.indexOf("-->", i + 4)
+        i = end < 0 ? n : end + 3
+        continue
+      }
+      var j = i + 1
+      val closing = j < n and html[j] == '/'
+      if (closing) { j += 1 }
+      if (j >= n or !html[j].isLetter()) {
+        i += 1
+        continue
+      }
+      val start = j
+      while (j < n and !(html[j] in " \t\n\r/>")) { j += 1 }
+      val name = html[start..<j].lower()
+      val attributes : open List<Pair<string, string>> = []
+      while (j < n and html[j] != '>') {
+        if (html[j] in " \t\n\r/") {
+          j += 1
+          continue
+        }
+        val a = j
+        while (j < n and !(html[j] in " \t\n\r/>=")) { j += 1 }
+        val attribute = html[a..<j].lower()
+        var value = ""
+        if (j < n and html[j] == '=') {
+          j += 1
+          if (j < n and (html[j] == '"' or html[j] == '\'')) {
+            val q = html[j]
+            val end = html.indexOf(q, j + 1)
+            value = html[j + 1..<(end < 0 ? n : end)]
+            j = end < 0 ? n : end + 1
+          } else {
+            val v = j
+            while (j < n and !(html[j] in " \t\n\r>")) { j += 1 }
+            value = html[v..<j]
+          }
+        }
+        attributes.add(Pair(attribute, decode(value)))
+      }
+      j += 1
+      if (!closing) { tags.add(Tag(name, attributes)) }
+      if (!closing and name in ["script", "style", "textarea", "title", "div"]) {
+        // Raw text (script, style) and escapable raw text (textarea, title) end only at their own end tag.
+        val end = html.lower().indexOf("</$name", j)
+        val inside = html[j..<(end < 0 ? n : end)]
+        texts[name] = name in ["textarea", "title", "div"] ? decode(inside) : inside
+        if (name != "div") {
+          i = end < 0 ? n : end
+          continue
+        }
+      }
+      i = j
+    }
+  }
+  fun decode(s : string) : string => s.replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&#39;", "'").replace("&amp;", "&")
+  fun attribute(tag : string, name : string) : string? => tags.filter { it.name == tag }.map { t -> t.attributes.firstOrNull { it.first == name }?.second }.firstOrNull { it != null }
+  fun shape() : List<string> => tags.map { t -> t.name + "(" + t.attributes.map { it.first }.join(",") + ")" }
+}
+
+// A script value is one JSON value that reads back as what was put in.
+fun oneValue(text : string, v : string) : bool {
+  try { return Json.read(text) == v } catch (e : Exception) { return false }
+}
+
+// A CSS value is a string with nothing but letters, digits, spaces and \hex escapes, or "unsafe".
+fun cssString(text : string) : bool {
+  if (text == "unsafe") { return true }
+  if (text.size < 2 or text[0] != '"' or text[text.size - 1] != '"') { return false }
+  return text[1..<text.size - 1].all { (it.isLetterOrDigit() and it.code < 128) or it == ' ' or it == '\\' }
+}
+
+fun safeScheme(url : string) : bool {
+  val cut = url.filter { it.code > 32 and it.code != 127 }.lower()
+  val colon = cut.indexOf(':')
+  if (colon < 0 or cut[0..<colon].any { it in "/?#" }) { return true }
+  return cut[0..<colon] in ["http", "https", "mailto"]
+}
+
+val shape = Page(Places("safe").text).shape()
+var wrong : open List<string> = []
+for (a in attacks) {
+  val html = Places(a).text
+  val page = Page(html)
+  fun check(what : string, right : bool) { if (!right) { wrong.add("${Json.write(a)}: $what") } }
+  check("tags or attributes of its own", page.shape() == shape)
+  check("text", page.texts["div"] == a)
+  check("attribute", page.attribute("div", "title") == a and page.attribute("div", "data-x") == a)
+  check("textarea and title", page.texts["textarea"] == a + "" and page.texts["title"] == a)
+  for (tag in ["a", "img", "form", "button"]) {
+    for (t in page.tags.filter { it.name == tag }) {
+      for (attr in t.attributes) {
+        if (attr.first in ["href", "src", "action", "formaction"]) { check("$tag ${attr.first} ${attr.second}", safeScheme(attr.second)) }
+      }
+    }
+  }
+  check("the URL's start", page.tags.filter { it.name == "a" }[0].attributes[0].second == (safeScheme(a) ? a : "#unsafe"))
+  check("the query", page.tags.filter { it.name == "a" }[1].attributes[0].second == "/search?q=${UrlEncoding.encode(a)}&page=${UrlEncoding.encode(a)}")
+  check("the path", page.tags.filter { it.name == "a" }[2].attributes[0].second == "/users/${UrlEncoding.encode(a)}/edit")
+  val click = page.attribute("button", "onclick") ?: ""
+  check("onclick", click.startsWith("handle(") and click.endsWith(")") and oneValue(click[7..<click.size - 1], a))
+  val over = page.attribute("button", "onmouseover") ?: ""
+  check("onmouseover", over.startsWith("show(") and over.endsWith(")") and oneValue(over[5..<over.size - 1], a))
+  val style = page.attribute("span", "style") ?: ""
+  check("style attribute", style.startsWith("color: ") and style.endsWith("; width: ${a.size}px") and cssString(style[7..<style.indexOf("; width: ")]))
+  val script = page.texts["script"] ?: ""
+  val data = script.substringAfter("var data = ").substringBefore(";\n")
+  check("script", script.contains("var size = ${a.size};") and oneValue(data, a) and !script.lower().contains("</script"))
+  val css = page.texts["style"] ?: ""
+  check("style element", cssString(css.substringAfter("content: ").substringBefore("; }")) and !css.lower().contains("</style"))
+}
+print(attacks.size, "attacks,", wrong)   // expect: 37 attacks, []
+
+// What a value may not be put in, refused as the template is compiled (the translator's own errors).
+fun refused(template : string) : string {
+  val made = Web.Templates.templateTranslate(template, "T.ww.html")
+  return made.startsWith("\u{1}") ? made.split("\u{1}")[1..].join(":") : "accepted"
+}
+print(refused("<div ${"$"}{x}>\n"))               // expect: 1:6:a value in a tag goes in a quoted attribute: name="${...}"
+print(refused("<${"$"}{x}>\n"))                   // expect: 1:2:a value in a tag goes in a quoted attribute: name="${...}"
+print(refused("</${"$"}{x}>\n"))                  // expect: 1:3:a value in a tag goes in a quoted attribute: name="${...}"
+print(refused("<a href=${"$"}{x}>\n"))            // expect: 1:9:a value in a tag goes in a quoted attribute: name="${...}"
+print(refused("<!-- ${"$"}{x} -->\n"))            // expect: 1:6:a value has no place in an HTML comment
+print(refused("<div><p>x</div></p>\n"))           // expect: 1:16:</p> closes no <p> opened before it
+print(refused("<ul><li>a<li>b</ul>\n<br><img src=\"x\"/>\n"))   // expect: accepted
+print(refused("<div>\n@if (x) {\n</div>\n} else {\n<b>y</b></div>\n}\n"))   // expect: accepted
+print(refused("<div>\n@if (x) {\n</div>\n}\n</div>\n"))   // expect: accepted
+print(refused("<div>\n@for (y in x) {\n</div></div>\n}\n"))   // expect: 3:7:</div> closes no <div> opened before it

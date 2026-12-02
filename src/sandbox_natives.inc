@@ -231,6 +231,7 @@
 {"__tensor.takeBytes", SandboxClass::Harmless, ""},
 {"__tensor.unary", SandboxClass::Harmless, ""},
 {"__tensor.where", SandboxClass::Harmless, ""},
+{"__traceText", SandboxClass::Harmless, "the program's own source paths"},
 {"__typeAnnotations", SandboxClass::Harmless, ""},
 {"__typeArguments", SandboxClass::Harmless, ""},
 {"__typeClass", SandboxClass::Harmless, ""},

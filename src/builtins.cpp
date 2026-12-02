@@ -502,6 +502,8 @@ void registerGlobals(VM& vm) {
     // The program's name, by default: its own file's, without .ww (Program.name, D184).
     // Where an error is being made, for Throwable's frames (VM::stackHere).
     vm.defineNative("__stackHere", 0, 0, [](VM& vm, int, Value*) -> Value { return vm.stackHere(); });
+    // The text of such a trace when it is read: every call, or the calls in Snippy files (VM::traceText).
+    vm.defineNative("__traceText", 2, 2, [](VM& vm, int, Value* args) -> Value { return vm.traceText(args[0], args[1].truthy()); });
     // The calls under way in Snippy files, for Snippy's tracebacks (VM::snippyFrames).
     vm.defineNative("__snippyFrames", 0, 0, [](VM& vm, int, Value*) -> Value { return vm.snippyFrames(); });
     vm.defineNative("__snippyDepth", 0, 0, [](VM& vm, int, Value*) -> Value { return Value::integer(vm.snippyDepth()); });

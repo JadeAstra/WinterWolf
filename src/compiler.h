@@ -33,6 +33,12 @@ std::vector<std::string> snippyTranslatorFiles();
 // Snippy's translator loaded now, if it is not yet: before a program is compiled again from the
 // sources it carries (Compiler.compile, exec), whose reads see only those, not the translator's.
 void loadSnippyTranslator();
+// Page templates (Name.ww.html), made into WinterWolf source as they are read (templates.cpp, the
+// templates plan): the source, its columns' places in the template set for errors (lexer.h).
+bool isTemplatePath(const std::string& path);
+std::string translateTemplate(const std::string& path, const std::string& name, const std::string& source);
+std::vector<std::string> templateTranslatorFiles();
+void loadTemplateTranslator();
 
 struct GlobalName {
     enum Visibility : uint8_t { Public, Internal, Private };
@@ -269,6 +275,7 @@ private:
     std::vector<std::unique_ptr<std::vector<StmtPtr>>> sources_;
     std::vector<SourceRead> sourcesRead_;
     bool snippyTranslatorRead_ = false;  // the translator's files are among sourcesRead_
+    bool templateTranslatorRead_ = false;  // the same for the templates' translator
     std::vector<Program::Source> rawSources_;  // each file's text as read, for keepSourcesIn
     bool reusingUnits_ = true;                 // false in compileAgain
     // compileAgain's: the sources the program carries, which its later compiles read too.
