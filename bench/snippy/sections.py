@@ -1,4 +1,4 @@
-# Snippy's speed beside CPython's, kind by kind (bench/snippy/compare.ww runs it in both): each
+# Snippy's speed beside CPython's, kind by kind (bench/snippy/compare.sh runs it in both): each
 # section the same work in both, timed inside, best of three; "name ms" a line. Each takes about a
 # tenth of a second in CPython 3.14.
 import time
@@ -194,10 +194,15 @@ def tuples_unpack():
     return s
 
 
-for name, fn in [("int loop", int_loop), ("float loop", float_loop), ("calls", calls), ("keyword calls", kw_calls),
+import sys
+sections = [("int loop", int_loop), ("float loop", float_loop), ("calls", calls), ("keyword calls", kw_calls),
                  ("methods", methods), ("objects made", objects), ("attributes set", attributes), ("closures", closures),
                  ("recursion", recursion), ("lists", lists), ("comprehensions", comprehensions), ("dicts", dicts),
                  ("str dicts", str_dicts), ("sets", sets), ("generators", generators), ("strings", strings),
                  ("f-strings", fstrings), ("exceptions", exceptions), ("sorting", sorting), ("bigints", bigints),
-                 ("tuples unpacked", tuples_unpack)]:
-    timed(name, fn)
+                 ("tuples unpacked", tuples_unpack)]
+# One section by its name (each in a process of its own, as compare runs them: what native code a
+# section's functions get can depend on what ran before), or all of them, in order.
+for name, fn in sections:
+    if len(sys.argv) < 2 or sys.argv[1] == name:
+        timed(name, fn)

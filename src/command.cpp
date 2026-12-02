@@ -36,6 +36,9 @@
 #else
 #include <unistd.h>
 #endif
+#if defined(__linux__)
+#include <elf.h>
+#endif
 
 #include "section_compiler.h"  // last: this file's own code goes in its section (D161)
 
@@ -287,6 +290,29 @@ bool leaveOutSections(std::string& image, const std::vector<std::string>& names)
     for (const Cut& c : cut) sections[c.section].SizeOfRawData = c.keep;
     for (size_t e = 0; e < debug.size(); e++) debug[e]->PointerToRawData = debugAt[e];
     for (const auto& [from, size] : cuts) image.erase(from, size);
+    return true;
+#elif defined(__linux__)
+    // An ELF program (2026-12-02): what no segment loads, its symbols for whoever looks into the
+    // file (1.4 MB of a built print("hi")), from the last segment's end to the section headers'
+    // end, left out, and the headers with it (a program needs none to run). What follows them
+    // (the compiled standard library, where it is kept) stays. The named sections are not yet
+    // left out on Linux: their code is ww's .text there.
+    (void)names;
+    if (image.size() < sizeof(Elf64_Ehdr)) return false;
+    auto* header = reinterpret_cast<Elf64_Ehdr*>(image.data());
+    if (std::memcmp(header->e_ident, ELFMAG, SELFMAG) != 0 || header->e_ident[EI_CLASS] != ELFCLASS64 ||
+        header->e_phentsize != sizeof(Elf64_Phdr) || header->e_phoff + header->e_phnum * sizeof(Elf64_Phdr) > image.size())
+        return false;
+    if (header->e_shoff == 0 || header->e_shnum == 0) return true;  // none to leave out
+    const auto* segments = reinterpret_cast<const Elf64_Phdr*>(image.data() + header->e_phoff);
+    uint64_t loaded = header->e_phoff + header->e_phnum * sizeof(Elf64_Phdr);
+    for (unsigned i = 0; i < header->e_phnum; i++) loaded = std::max<uint64_t>(loaded, segments[i].p_offset + segments[i].p_filesz);
+    const uint64_t headersEnd = header->e_shoff + static_cast<uint64_t>(header->e_shnum) * header->e_shentsize;
+    if (header->e_shoff < loaded || headersEnd > image.size()) return true;  // laid out otherwise: kept as it is
+    header->e_shoff = 0;
+    header->e_shnum = 0;
+    header->e_shstrndx = SHN_UNDEF;
+    image.erase(static_cast<size_t>(loaded), static_cast<size_t>(headersEnd - loaded));
     return true;
 #else
     (void)image;

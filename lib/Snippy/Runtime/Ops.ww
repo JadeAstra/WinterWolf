@@ -570,25 +570,43 @@ fun pyUnsupported(a : any?, b : any?, op : int) : PyError {
   return pyTypeError("unsupported operand type(s) for ${__pyOpSymbols[op]}: '${pyTypeName(a)}' and '${pyTypeName(b)}'")
 }
 
+// An int and a float in +, -, * and /: the int as a float, as Python makes it (exactly where it
+// can be, else the nearest; an int of ww's size always has one), at once (2026-12-02: i * 0.5 took
+// the long way, a third of a float loop's time). Compared, an int is a float only where it is one
+// exactly: Python compares the two exactly.
+internal fun __pyExactFloat(i : int) : bool => i >= -9007199254740992 and i <= 9007199254740992
+
 fun pyAdd(a : any?, b : any?) : any? {
   if (a is int and b is int) { return __pyIntAdd(a as int, b as int) }
   if (a is float and b is float) { return (a as float) + (b as float) }
+  if (a is int and b is float) { return (a as int).toFloat() + (b as float) }
+  if (a is float and b is int) { return (a as float) + (b as int).toFloat() }
   if (a is string and b is string) { return (a as string) + (b as string) }
   return pyBinary(a, b, 0)
 }
 fun pySub(a : any?, b : any?) : any? {
   if (a is int and b is int) { return __pyIntSub(a as int, b as int) }
   if (a is float and b is float) { return (a as float) - (b as float) }
+  if (a is int and b is float) { return (a as int).toFloat() - (b as float) }
+  if (a is float and b is int) { return (a as float) - (b as int).toFloat() }
   return pyBinary(a, b, 1)
 }
 fun pyMul(a : any?, b : any?) : any? {
   if (a is int and b is int) { return __pyIntMul(a as int, b as int) }
   if (a is float and b is float) { return (a as float) * (b as float) }
+  if (a is int and b is float) { return (a as int).toFloat() * (b as float) }
+  if (a is float and b is int) { return (a as float) * (b as int).toFloat() }
   return pyBinary(a, b, 2)
 }
 fun pyMatMul(a : any?, b : any?) : any? => pyBinary(a, b, 3)
 fun pyDiv(a : any?, b : any?) : any? {
   if (a is float and b is float and (b as float) != 0.0) { return (a as float) / (b as float) }
+  if (a is int and b is float and (b as float) != 0.0) { return (a as int).toFloat() / (b as float) }
+  if (a is float and b is int and (b as int) != 0) { return (a as float) / (b as int).toFloat() }
+  // Two ints each a float exactly: their quotient rounded once, as Python's.
+  if (a is int and b is int and (b as int) != 0 and __pyExactFloat(a as int) and __pyExactFloat(b as int)) {
+    return (a as int).toFloat() / (b as int).toFloat()
+  }
   return pyBinary(a, b, 4)
 }
 fun pyFloorDiv(a : any?, b : any?) : any? {
@@ -1037,7 +1055,9 @@ internal fun __pyBuiltinCompare(a : any?, b : any?, op : int) : any? {
     }
     return pyNotImplemented
   }
-  if (c === pyNaN) { return false }
+  // Unordered (a NaN): __pyOrder gives a float only then. (Not === pyNaN: a NaN's bits differ
+  // with how it was made, 0.0 / 0.0 on x86 having the sign float("nan") has not, 2026-12-02.)
+  if (c is float) { return false }
   val n = c as int
   return when (op) {
     2 -> n < 0
@@ -1126,18 +1146,30 @@ fun pyNe(a : any?, b : any?) : any? {
 }
 fun pyLt(a : any?, b : any?) : any? {
   if (a is int and b is int) { return (a as int) < (b as int) }
+  if (a is float and b is float) { return (a as float) < (b as float) }
+  if (a is int and b is float and __pyExactFloat(a as int)) { return (a as int).toFloat() < (b as float) }
+  if (a is float and b is int and __pyExactFloat(b as int)) { return (a as float) < (b as int).toFloat() }
   return pyRichCompare(a, b, 2)
 }
 fun pyLe(a : any?, b : any?) : any? {
   if (a is int and b is int) { return (a as int) <= (b as int) }
+  if (a is float and b is float) { return (a as float) <= (b as float) }
+  if (a is int and b is float and __pyExactFloat(a as int)) { return (a as int).toFloat() <= (b as float) }
+  if (a is float and b is int and __pyExactFloat(b as int)) { return (a as float) <= (b as int).toFloat() }
   return pyRichCompare(a, b, 3)
 }
 fun pyGt(a : any?, b : any?) : any? {
   if (a is int and b is int) { return (a as int) > (b as int) }
+  if (a is float and b is float) { return (a as float) > (b as float) }
+  if (a is int and b is float and __pyExactFloat(a as int)) { return (a as int).toFloat() > (b as float) }
+  if (a is float and b is int and __pyExactFloat(b as int)) { return (a as float) > (b as int).toFloat() }
   return pyRichCompare(a, b, 4)
 }
 fun pyGe(a : any?, b : any?) : any? {
   if (a is int and b is int) { return (a as int) >= (b as int) }
+  if (a is float and b is float) { return (a as float) >= (b as float) }
+  if (a is int and b is float and __pyExactFloat(a as int)) { return (a as int).toFloat() >= (b as float) }
+  if (a is float and b is int and __pyExactFloat(b as int)) { return (a as float) >= (b as int).toFloat() }
   return pyRichCompare(a, b, 5)
 }
 fun pyLtB(a : any?, b : any?) : bool {

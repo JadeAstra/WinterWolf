@@ -21,6 +21,25 @@ fun pyId(x : any?) : any? {
   return (__hashCode(x) & 0xFFFFFFFFFF) * 16 + 0x7f0000000000
 }
 
+// ---- Ints as decimal text, and CPython's limit on it ----
+
+// sys.set_int_max_str_digits: the most digits an int may have as decimal text either way, 0 for
+// no limit (CPython 3.11's, against texts that take long to read; 4300 as there). Bases that are
+// powers of two have none.
+var pyIntMaxStrDigits = 4300
+
+// The digits of |v| in base ten, as an int's decimal text may be made.
+fun pyBigDecimalDigits(v : BigInt) : string {
+  val digits = v.abs().toString()
+  if (pyIntMaxStrDigits > 0 and digits.size > pyIntMaxStrDigits) {
+    throw pyValueError("Exceeds the limit ($pyIntMaxStrDigits digits) for integer string conversion; use sys.set_int_max_str_digits() to increase the limit")
+  }
+  return digits
+}
+
+// `v` as decimal text.
+fun pyBigDecimal(v : BigInt) : string => v.signum < 0 ? "-" + pyBigDecimalDigits(v) : pyBigDecimalDigits(v)
+
 fun pyRepr(x : any?) : string {
   return when (x) {
     null -> "None"
@@ -28,7 +47,7 @@ fun pyRepr(x : any?) : string {
     is int -> (x as int).toString()
     is string -> pyReprStr(x as string)
     is float -> pyReprFloat(x as float)
-    is BigInt -> (x as BigInt).toString()
+    is BigInt -> pyBigDecimal(x as BigInt)
     is PyObject -> __pyObjectRepr(x as PyObject)
     is List<any?> -> {
       if (__pyReprInside(x)) { return "[...]" }
@@ -380,7 +399,7 @@ internal fun __pyFormatInt(n : BigInt, original : any?, spec : string) : string 
   var digits = ""
   var prefix = ""
   when (t) {
-    '\u{0}', 'd', 'n' -> digits = mag.toString()
+    '\u{0}', 'd', 'n' -> digits = pyBigDecimalDigits(mag)
     'x' -> { digits = mag.toString(16); prefix = f.alt ? "0x" : "" }
     'X' -> { digits = mag.toString(16).upper(); prefix = f.alt ? "0X" : "" }
     'o' -> { digits = mag.toString(8); prefix = f.alt ? "0o" : "" }
@@ -836,7 +855,7 @@ internal fun __pyPercentAny(n : any?, base : int, flags : string, precision : in
 }
 
 internal fun __pyPercentInt(n : BigInt, base : int, flags : string, precision : int, upper : bool) : string {
-  var digits = n.abs().toString(base)
+  var digits = base == 10 ? pyBigDecimalDigits(n) : n.abs().toString(base)
   if (upper) { digits = digits.upper() }
   if (precision > digits.size) { digits = "0".repeat(precision - digits.size) + digits }
   if (flags.contains("#")) {

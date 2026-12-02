@@ -6,13 +6,19 @@ import Snippy.Text.*
 
 object PyDeletedT
 
+// Up to how many entries (gaps among them) a dict's str keys are looked through with no map.
+internal const __pyDictFewKeys = 8
+
 // No entries with a hash, for a lookup that finds none.
 internal val __pyNoChain : open List<int> = []
 
 class PyDict : PyIdentified() {
   val keys : open List<any?> = []
   val vals : open List<any?> = []
-  private var plain : open Map<any?, int> = {:}
+  // The plain keys' places; null while it has a few keys, each a str (as an object's attributes):
+  // those are found by looking through them (2026-12-02: a map for each object made 1.5 us of
+  // making it, and each look-up a hash and a key turned plain).
+  private var plain : open Map<any?, int>? = null
   private var hashed : open Map<int, open List<int>>? = null
   var count = 0
   // Changed by every entry added or removed, for iterators to notice.
@@ -36,11 +42,65 @@ class PyDict : PyIdentified() {
     return false
   }
 
+  // The entry of the str `k` while there is no map, or -1.
+  private fun findAmongFew(k : string) : int {
+    var i = 0
+    val n = keys.size
+    while (i < n) {
+      val stored = keys[i]
+      if (stored is string and (stored as string) == k) { return i }
+      i += 1
+    }
+    return -1
+  }
+
+  // The map of its plain keys, made from them where there was none.
+  private fun plainMap() : open Map<any?, int> {
+    val had = plain
+    if (had != null) { return had!! }
+    val made : open Map<any?, int> = {:}
+    for i in 0..<keys.size {
+      val k = keys[i]
+      // Its str keys (the others, as tuples, are in the hashed table)
+      if (k is string) { made[k] = i }
+    }
+    plain = made
+    return made
+  }
+
+  // The entry of a str key, for an attribute's place (Attr.ww): find's way for one, at once.
+  fun findStr(k : string) : int {
+    val map = plain
+    if (map == null) { return findAmongFew(k) }
+    return map!![k, default = -1]
+  }
+
+  // set's way for a str key, at once where it may be.
+  fun setStr(k : string, v : any?) {
+    if (moduleOf == null and plain == null) {
+      val i = findAmongFew(k)
+      if (i >= 0) {
+        vals[i] = v
+        return
+      }
+      if (keys.size < __pyDictFewKeys) {
+        keys.add(k)
+        vals.add(v)
+        count += 1
+        version += 1
+        return
+      }
+    }
+    set(k, v)
+  }
+
   // The entry `k` is in, or -1.
   fun find(k : any?) : int {
     val kk = pyKeyValue(k)
     if (isPlain(kk)) {
-      return plain[plainKey(kk), default = -1]
+      val map = plain
+      if (map == null) { return kk is string ? findAmongFew(kk as string) : -1 }
+      return map!![plainKey(kk), default = -1]
     }
     val h = pyKeyHash(kk, "dict key")
     val table = hashed
@@ -64,13 +124,30 @@ class PyDict : PyIdentified() {
     if (moduleOf != null and k is string) { moduleOf!!.set(k as string, v) }
     val kk = pyKeyValue(k)
     if (isPlain(kk)) {
+      if (plain == null) {
+        if (k is string) {
+          val i = findAmongFew(k as string)
+          if (i >= 0) {
+            vals[i] = v
+            return
+          }
+          if (keys.size < __pyDictFewKeys) {
+            keys.add(k)
+            vals.add(v)
+            count += 1
+            version += 1
+            return
+          }
+        }
+      }
+      val map = plainMap()
       val pk = plainKey(kk)
-      val i = plain[pk, default = -1]
+      val i = map[pk, default = -1]
       if (i >= 0) {
         vals[i] = v
         return
       }
-      plain[pk] = keys.size
+      map[pk] = keys.size
     } else {
       val h = pyKeyHash(kk, "dict key")
       var table = hashed
@@ -110,7 +187,7 @@ class PyDict : PyIdentified() {
   fun removeAt(i : int) {
     val k = pyKeyValue(keys[i])
     if (isPlain(k)) {
-      plain.remove(plainKey(k))
+      plain?.remove(plainKey(k))
     } else {
       val chain = hashed!![pyHash(k)]!!
       chain.remove(i)
@@ -135,7 +212,7 @@ class PyDict : PyIdentified() {
     }
     keys.clear()
     vals.clear()
-    plain.clear()
+    plain = null
     hashed = null
     count = 0
     for i in 0..<ks.size { set(ks[i], vs[i]) }
@@ -145,7 +222,7 @@ class PyDict : PyIdentified() {
   fun clear() {
     keys.clear()
     vals.clear()
-    plain.clear()
+    plain = null
     hashed = null
     count = 0
     version += 1
@@ -178,7 +255,7 @@ class PyDict : PyIdentified() {
       // for two keys, each put in again).
       d.keys.addAll(keys)
       d.vals.addAll(vals)
-      d.plain = plain.toOpenMap()
+      d.plain = plain?.toOpenMap()
       d.count = count
       val table = hashed
       if (table != null) {
