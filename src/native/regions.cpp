@@ -41,6 +41,7 @@
 
 #include "../bytecode.h"
 #include "../value.h"
+#include "layout.h"
 #include "native.h"
 #include "ssa.h"
 
@@ -1034,6 +1035,90 @@ struct Region {
         }
         return cls;
     }
+    // How an RCall at `i` of the class in slot `callee` makes an object where the region makes it itself
+    // (emitter plan part 8): its initializer planned (ObjClass::initPlanned), given every argument, each an int
+    // or a float kept as its payload alone, nothing kept for the call from the instructions before. Null
+    // for any other; `later` where only an object of the class has to be made first (its fields laid out).
+    const native::ObjectPlan* objectMade(const State& s, int callee, int argc, int i, bool& later) const {
+        later = false;
+        static const bool on = [] {
+            const char* asked = std::getenv("WW_OBJECTS");
+            return asked == nullptr || std::string(asked) != "0";
+        }();
+        const Value* const v = on ? knownValue(s, callee) : nullptr;
+        if (v == nullptr || !v->isObjType(ObjType::Class)) return nullptr;
+        const ObjClass* const cls = asClass(*v);
+        static const bool traced = std::getenv("WW_TRACE_OBJECTS") != nullptr;
+        if (traced)
+            std::fprintf(stderr, "making %s at %s %u:%s%s%s%s%s%s%s argc %d\n", cls->name->utf8().c_str(), f.name.c_str(), ins[static_cast<size_t>(i)].at, cls->isValue ? " a value" : "",
+                         cls->initPlanned ? " planned" : " not planned", cls->anyRequired ? " required" : "", cls->fieldInits.size() > 1 ? " inherited fields" : "",
+                         cls->fieldInits.size() == 1 && !cls->fieldsPlanned ? " fields not planned" : "", cls->fieldsLaid.load() ? "" : " not laid", cls->enumSealed ? " enum" : "", argc);
+        if (cls->isValue || !cls->initPlanned || cls->init == nullptr || cls->staticInit != nullptr || cls->isAbstract || cls->isInterface || cls->enumSealed ||
+            cls->nextEntry != nullptr || cls->init->proto->arity != argc || !(cls->fieldInits.empty() || cls->fieldsPlanned))
+            return nullptr;
+        for (int back = i - 1; back >= 0 && back >= i - 64; back--) {
+            const Op o = ins[static_cast<size_t>(back)].op;
+            if (o == Op::WithTypes || o == Op::WithDestinationAt || o == Op::WithPlace || o == Op::WithFrameDestination) return nullptr;
+            if (isCall(o)) break;
+        }
+        if (!cls->fieldsLaid.load(std::memory_order_acquire) || !cls->inlineLaid.load(std::memory_order_acquire)) {
+            later = true;
+            return nullptr;
+        }
+        if (!cls->inlineFields.empty()) return nullptr;
+        auto plan = std::make_unique<native::ObjectPlan>();
+        plan->cls = cls;
+        plan->shape = cls->shape;
+        int cells = 0;
+        auto give = [&](const ObjClass::PlannedField& planned) {
+            if (planned.field >= cls->declared.size()) return false;
+            const FieldDecl& d = cls->declared[planned.field];
+            const bool payload = d.payload != FieldDecl::NoPayload;
+            if (payload && d.tracked) plan->present.push_back(d.payloadBit);
+            const uint32_t at = static_cast<uint32_t>(sizeof(ObjInstance) + static_cast<size_t>(payload ? d.payloadOffset : 0));
+            if (planned.argument > 0) {
+                native::ObjectPlan::Argument given;
+                given.argument = planned.argument - 1;
+                given.offset = at;
+                given.isFloat = d.payload == FieldDecl::FloatPayload;
+                if (!payload) {
+                    if (d.slot < 0 || d.inlineOffset >= 0 || cells >= native::kRegionKeptMaking) return false;
+                    given.offset = static_cast<uint32_t>(sizeof(ObjInstance) + cls->payloadBytes + static_cast<size_t>(d.slot) * sizeof(Value));
+                    given.declared = &d;
+                    const uint8_t type = static_cast<uint8_t>(d.type & kTypeMask);
+                    given.quick = d.type == 0 ? 1 : type == kTypeString ? ((d.type & kTypeNullable) != 0 ? 3 : 2) : 0;
+                    given.cell = cells++;
+                } else if (d.payload != FieldDecl::IntPayload && d.payload != FieldDecl::FloatPayload) {
+                    return false;
+                }
+                plan->arguments.push_back(given);
+                return true;
+            }
+            native::ObjectPlan::Constant c;
+            c.payload = payload;
+            if (payload) {
+                if (d.payload == FieldDecl::NarrowPayload || static_cast<uint8_t>(planned.constant.kind) != d.payloadValueKind()) return false;
+                c.offset = at;
+                c.number = d.payload == FieldDecl::IntPayload || d.payload == FieldDecl::FloatPayload;
+                c.isFloat = d.payload == FieldDecl::FloatPayload;
+                const int64_t bits = planned.constant.kind == ValueKind::Bool ? (planned.constant.as.b ? 1 : 0) : planned.constant.as.i;
+                std::memcpy(c.words, &bits, 8);
+            } else {
+                // (A null where the field may be, or any constant of a field with no type.)
+                if (d.slot < 0 || d.inlineOffset >= 0 || !(d.type == 0 || (planned.constant.isNull() && (d.type & kTypeNullable) != 0))) return false;
+                c.offset = static_cast<uint32_t>(sizeof(ObjInstance) + cls->payloadBytes + static_cast<size_t>(d.slot) * sizeof(Value));
+                std::memcpy(static_cast<void*>(c.words), static_cast<const void*>(&planned.constant), sizeof(Value));
+            }
+            plan->constants.push_back(c);
+            return true;
+        };
+        if (!cls->fieldInits.empty())
+            for (const ObjClass::PlannedField& planned : cls->fieldsPlan)
+                if (!give(planned)) return nullptr;
+        for (const ObjClass::PlannedField& planned : cls->initPlan)
+            if (!give(planned)) return nullptr;
+        return plan.release();  // (kept as the region's code is, as a call's CallInfo)
+    }
     // The RCalls made in a variable's place, each with that place's number: the SetPlace after
     // one only holds what it made (Ctx::step's SetPlace).
     struct MadeInPlace {
@@ -1097,9 +1182,10 @@ struct Region {
         const ObjClass* value = nullptr;
         int from = -1;  // the instruction whose field read (getpv) put it there: one looked at once is held
         bool isNull = false;  // null itself (fact 0)
+        const ObjClass* made = nullptr;  // an object of this class the region made itself (emitter plan part 8)
         bool operator==(const Fact& o) const {
             return hasObject == o.hasObject && (!hasObject || (object.kind == o.object.kind && object.as.i == o.object.as.i)) && items == o.items &&
-                   value == o.value && from == o.from && isNull == o.isNull;
+                   value == o.value && from == o.from && isNull == o.isNull && made == o.made;
         }
     };
     static Fact nullFact() {
@@ -1143,6 +1229,9 @@ struct Region {
     }
     void noteValue(State& s, int slot, const ObjClass* cls) const {
         noteFact(s, slot, [&](Fact& f) { f.value = cls; });
+    }
+    void noteMade(State& s, int slot, const ObjClass* cls) const {
+        noteFact(s, slot, [&](Fact& f) { f.made = cls; });
     }
     void noteItems(State& s, int slot, const ObjClass* items) const {
         noteFact(s, slot, [&](Fact& f) { f.items = items; });
@@ -1940,6 +2029,93 @@ struct Region {
         check.ret = static_cast<int64_t>(tableKeysChanged.load(std::memory_order_relaxed));
         c.leaves(check);
     }
+    // The object made in slot `a` (emitter plan part 8): each argument read as its field's kind, the object
+    // made (mkobj: the VM's where a collection is due), its arguments' fields written into it.
+    template <typename Arg>
+    void makeObject(Ctx& c, const native::ObjectPlan* plan, int a, int callee, Arg arg) {
+        struct Given {
+            const native::ObjectPlan::Argument* field;
+            const Value* constant;
+            int slot;
+        };
+        std::vector<Given> values;
+        struct Part {
+            uint32_t offset;
+            bool isFloat;
+            Reg reg;
+            bool constant;
+            Value value;
+        };
+        std::vector<Part> parts;
+        for (const native::ObjectPlan::Argument& given : plan->arguments) {
+            const auto [xk, isConstant] = arg(given.argument);
+            if (given.declared != nullptr) {
+                const Value* const at = isConstant ? &constant(xk) : nullptr;
+                // (A constant checked here, by the plainest of its field's types; a slot's as the code runs.)
+                if (at != nullptr) {
+                    const FieldDecl& d = *static_cast<const FieldDecl*>(given.declared);
+                    const bool fits = d.type == 0 ? !at->isNull() || true : at->isNull() ? (d.type & kTypeNullable) != 0
+                                                                                        : (d.type & kTypeMask) == kTypeString && at->isString();
+                    if (!fits) island();
+                }
+                values.push_back(Given{&given, at, isConstant ? -1 : c.objectSlot(xk)});
+                continue;
+            }
+            if (isConstant) {
+                const Value& v = constant(xk);
+                if (given.isFloat ? !v.isFloat() : !v.isInt()) island();
+                parts.push_back(Part{given.offset, given.isFloat, Reg{}, true, v});
+            } else {
+                parts.push_back(Part{given.offset, given.isFloat, c.number(xk, given.isFloat ? CF : CI, true), false, {}});
+            }
+        }
+        c.writeMemoryLater(a);
+        if (!values.empty()) {
+            // (The class first: the fields' declarations are its.)
+            LOp& cls = c.op("objcls");
+            cls.slot = callee;
+            cls.ki = static_cast<int64_t>(reinterpret_cast<intptr_t>(plan->cls));
+            c.leaves(cls);
+            for (const Given& g : values) {
+                if (g.constant != nullptr) continue;
+                LOp& fits = c.op("fitsv");
+                fits.slot = g.slot;
+                fits.ki = static_cast<int64_t>(reinterpret_cast<intptr_t>(g.field));
+                c.leaves(fits);
+            }
+            // (Kept before the object is made: it may be made into the slot one is read from.)
+            for (const Given& g : values) {
+                LOp& keep = c.op(g.constant != nullptr ? "cellk" : "cellv");
+                keep.slot = g.field->cell;
+                if (g.constant != nullptr) keep.ret = static_cast<int64_t>(reinterpret_cast<intptr_t>(g.constant));
+                else keep.slot2 = g.slot;
+            }
+        }
+        LOp& made = c.op("mkobj");
+        made.slot = callee;
+        made.slot2 = a;
+        made.ki = static_cast<int64_t>(reinterpret_cast<intptr_t>(plan));
+        c.leaves(made);
+        c.write(a, K{kMem});
+        noteMade(c.s, a, static_cast<const ObjClass*>(plan->cls));
+        for (const Part& p : parts) {
+            Reg r = p.reg;
+            if (p.constant) {
+                r = p.isFloat ? Reg{kScratchF, CF} : Reg{kScratchI, CI};
+                if (p.isFloat) c.op("setfk", {r}, {}, {r}).kf = p.value.as.d;
+                else c.op("setik", {r}, {}, {r}).ki = p.value.as.i;
+            }
+            LOp& l = c.op(p.isFloat ? "boxf" : "boxi", {r}, {r});
+            l.slot = a;
+            l.ki = static_cast<int64_t>(p.offset) - static_cast<int64_t>(layout::kValueData);
+        }
+        for (const Given& g : values) {
+            LOp& l = c.op("boxc");
+            l.slot = a;
+            l.slot2 = g.field->cell;
+            l.ki = static_cast<int64_t>(g.field->offset) - static_cast<int64_t>(layout::kValueData);
+        }
+    }
     template <typename Arg>
     void makeValue(Ctx& c, const ObjClass* boxed, int place, int a, int callee, int argc, Arg arg) {
         State& s = c.s;
@@ -2495,6 +2671,19 @@ struct Region {
                     // box made (mkbox: the VM's where a collection is due) or the place made
                     // ready (mkplace), then each field written into it.
                     if (boxed == nullptr) {
+                        bool later = false;
+                        if (const native::ObjectPlan* const plan = objectMade(s, callee, argc, c.i, later)) {
+                            makeObject(c, plan, a, callee, [&](int k) { return std::pair<int, bool>(u8(x, 6 + k), (flags & (1 << k)) != 0); });
+                            s.top = u8(x, 2);
+                            c.fall(s);
+                            return;
+                        }
+                        // (Made by the region once one of its class has been: the region made again makes it.)
+                        if (later && planning(c.i)) {
+                            likelyCalls.insert(c.i);
+                            topsAfterCalls[c.i + 1] = u8(x, 2);
+                            island();
+                        }
                         planCall(s, x, c.i);
                         island();
                     }
@@ -2601,6 +2790,29 @@ struct Region {
                     l.slot = list;
                     l.slot2 = static_cast<int64_t>((static_cast<uint64_t>(a) << 24) | static_cast<uint64_t>(valueSlot));
                     l.jumpExit = c.exitHere();  // no room: the VM's, no miss
+                    c.leaves(l);
+                    c.write(a, K{kMem});
+                    s.top = u8(x, 2);
+                    c.fall(s);
+                    return;
+                }
+                // An object (or anything else in memory, not a number nor a value type's value) added to a list that
+                // keeps its items as values (emitter plan part 8: `kept.add(p)`): by the VM's add (pusho), the region going on.
+                if (const uint16_t w = static_cast<uint16_t>(s.kind(xk).bits & ~kEntry);
+                    !(flags & 1) && w != kInt && w != kFloat && w != kByte && w != kBool && valueClass(s, xk) == nullptr) {
+                    const int valueSlot = c.objectSlot(xk);
+                    if (a > 0xFFFF || valueSlot > 0xFFFFFF) island();
+                    const K before = s.kind(a);
+                    const bool had = s.kinds.find(a) != s.kinds.end();
+                    const int flag = s.flag;
+                    c.writeMemory(a);
+                    if (had) s.kinds[a] = before;
+                    else s.kinds.erase(a);
+                    s.flag = flag;
+                    LOp& l = c.op("pusho");
+                    l.slot = list;
+                    l.slot2 = static_cast<int64_t>((static_cast<uint64_t>(a) << 24) | static_cast<uint64_t>(valueSlot));
+                    l.jumpExit = c.exitHere();  // the VM's add, no miss
                     c.leaves(l);
                     c.write(a, K{kMem});
                     s.top = u8(x, 2);
@@ -2879,6 +3091,11 @@ struct Region {
             case Op::JumpIfNotClass: {  // u16 global, i32 target: value ->, on to the target unless of exactly that class
                 const int top = s.top;
                 LOp& l = c.op("clsflag");
+                // (An object the region made itself, of the class the global holds as the region is made: never of
+                // another, but where the global is given another class: a miss too.)
+                bool madeHere = false;
+                if (const Fact* known = factOf(s, c.objectSlot(top - 1)); known != nullptr && known->made != nullptr)
+                    if (const Value* g = globalSeen(u16(x, 0)); g != nullptr && g->isObjType(ObjType::Class) && asClass(*g) == known->made) madeHere = true;
                 l.slot = c.objectSlot(top - 1);
                 // A copy of a slot as entered (`this`, pushed for the check): that slot, the same object.
                 if (const K k = s.kind(static_cast<int>(l.slot)); k.bits == kCopy && k.src >= 0 && s.kind(k.src).bits == kEntry) l.slot = k.src;
@@ -2892,7 +3109,7 @@ struct Region {
                 // island (which would bar lists looked at once and loop templates).
                 // A miss where it is not, as a guess that fails is: past the VM's limit of them the
                 // region is left to the VM (whose own lookup of the call does as well).
-                const bool entered = s.kind(static_cast<int>(l.slot)).bits == kEntry;
+                const bool entered = s.kind(static_cast<int>(l.slot)).bits == kEntry || madeHere;
                 s = after;
                 if (entered) {
                     LOp& j = c.op("jfalse");
@@ -8958,6 +9175,8 @@ struct Region {
                 out.perRound.push_back(-1);
             }
         }
+        ssa::keepInRegisters(out);  // (objects that never leave: part 8)
+        ssa::leaveNowAndThen(out);
         static const char* const describing = std::getenv("WW_DUMP_DESCRIPTION");
         if (describing != nullptr && (f.name == describing || std::strcmp(describing, "*") == 0)) std::fprintf(stderr, "%s", ssa::describe(out).c_str());
         return out;

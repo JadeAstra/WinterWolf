@@ -7881,6 +7881,49 @@ void* VM::boxForRegion(void* vm, const void* cls) {
     return self.newValue(const_cast<ObjClass*>(static_cast<const ObjClass*>(cls)));
 }
 
+// An object of a class made for a region (emitter plan part 8), as construct makes it where the
+// initializer is planned: its constants given here, its arguments by the region.
+void* VM::objectForRegion(void* vm, const void* plan) {
+    VM& self = *static_cast<VM*>(vm);
+    const bool leaving = (reinterpret_cast<uintptr_t>(plan) & 1) != 0;  // (made where a region leaves: in any case)
+    const native::ObjectPlan& p = *reinterpret_cast<const native::ObjectPlan*>(reinterpret_cast<uintptr_t>(plan) & ~uintptr_t{1});
+    ObjClass* const cls = const_cast<ObjClass*>(static_cast<const ObjClass*>(p.cls));
+    if (cls->shape != p.shape || (!leaving && (self.pendingTypeArgs_ != nullptr || self.pendingEnums_ != 0))) return nullptr;
+    // Made where a collection is due too, the region asked to leave at its next safe point (a loop's end), where
+    // the VM collects: no way out at each object (under GC stress, where one is always due, that left the region
+    // at every making, 25% slower than the VM's own; 2026-12-01).
+    if (self.bytesAllocated_ > self.nextGC_) self.attention_ = true;
+    ObjInstance* const instance = self.newInstance(cls);
+    uint8_t* const at = reinterpret_cast<uint8_t*>(instance);
+    for (const native::ObjectPlan::Constant& c : p.constants) std::memcpy(at + c.offset, c.words, c.payload ? 8 : 16);
+    for (const uint16_t bit : p.present) instance->payloadData()[bit / 8] |= static_cast<uint8_t>(1u << (bit % 8));
+    return instance;
+}
+
+// Whether a value may be given to a field of an object a region makes, as fieldsFromPlan checks it (part 8).
+bool VM::fitsForRegion(void* vm, const void* field, const void* value) {
+    const VM& self = *static_cast<const VM*>(vm);
+    const FieldDecl& d = *static_cast<const FieldDecl*>(static_cast<const native::ObjectPlan::Argument*>(field)->declared);
+    const Value& v = *static_cast<const Value*>(value);
+    if (v.kind == ValueKind::Ref || v.kind == ValueKind::Small || v.kind == ValueKind::Undefined || v.kind == ValueKind::EnumName) return false;
+    if (d.type == 0 || (v.isNull() && (d.type & kTypeNullable) != 0)) return true;
+    if ((d.type & kTypeMask) == kTypeInstance && d.typeClass == nullptr) return false;
+    return self.matchesType(v, d.type, d.typeClass);
+}
+
+// A value added to a list for a region (emitter plan part 8, `kept.add(p)`), as the list's add does it, where the VM
+// would check nothing more before it (its own core's, not frozen: guardWrite; no enum name waiting; no section); a
+// packed list's add, which checks its item, left to the VM.
+bool VM::addForRegion(void* vm, void* list, const void* value) {
+    VM& self = *static_cast<VM*>(vm);
+    ObjList* const l = static_cast<ObjList*>(list);
+    const Value& v = *static_cast<const Value*>(value);
+    if (self.coreId_ != 0 || self.pendingEnums_ != 0 || l->core != self.coreId_ || l->frozen != 0 || l->packed()) return false;
+    if (v.kind == ValueKind::Ref || v.kind == ValueKind::Small || v.kind == ValueKind::Undefined || v.kind == ValueKind::EnumName) return false;
+    self.listAdd(l, v);
+    return true;
+}
+
 // Room made in a packed list a region adds to, which has none left (2026-11-16): twice its
 // items, at least 8, its bits for null too (listReserve, coverNulls), as the VM's add would
 // grow it; false where a collection is due (the region leaves the add to the VM, which collects
@@ -8232,6 +8275,9 @@ WW_TAIL_FN int VM::nativeEnter(WW_TAIL_PARAMS) {
         context.units = native::unitTable();
         context.vm = this;
         context.makeBox = &native::Guarded<&VM::boxForRegion, nullptr>::call;
+        context.makeObject = &native::Guarded<&VM::objectForRegion, nullptr>::call;
+        context.fitsField = &native::Guarded<&VM::fitsForRegion, false>::call;
+        context.addToList = &native::Guarded<&VM::addForRegion, false>::call;
         context.makeRoom = &native::Guarded<&VM::roomForRegion, false>::call;
         context.findKey = &native::Guarded<&VM::findForRegion, -1>::call;
         context.setKey = &native::Guarded<&VM::setForRegion, -1>::call;

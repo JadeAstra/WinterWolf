@@ -1661,6 +1661,9 @@ private:
     // A value of a value type in a box, made for a region (RegionContext::makeBox): its bytes
     // zero; null where a collection is due (the region leaves the making to the VM).
     static void* boxForRegion(void* vm, const void* cls);
+    static void* objectForRegion(void* vm, const void* plan);  // (emitter plan part 8)
+    static bool fitsForRegion(void* vm, const void* field, const void* value);
+    static bool addForRegion(void* vm, void* list, const void* value);
     static bool roomForRegion(void* vm, const void* list);
     static int findForRegion(const void* table, const void* key, void* out);
     static int setForRegion(void* vm, const void* table, const void* key, const void* value);

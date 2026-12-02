@@ -1092,9 +1092,9 @@ void loadBody(FunctionProto& f);
 // native.cpp checks native::RegionContext fits.
 // (ARM64's registers about a step done in C++ take 16 more: emitter plan part 5.)
 #if defined(__aarch64__) || defined(_M_ARM64)
-constexpr int kNativeContextSlots = 224;
+constexpr int kNativeContextSlots = 240;
 #else
-constexpr int kNativeContextSlots = 208;
+constexpr int kNativeContextSlots = 224;
 #endif
 
 struct StackSteps {

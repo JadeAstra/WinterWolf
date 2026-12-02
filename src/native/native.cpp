@@ -456,6 +456,7 @@ namespace {
 volatile uint8_t checkFlag = 0;
 // The check's regions' context: past the slots they use (each frame given 32, then its room).
 constexpr int64_t kCheckContextSlot = 31;
+static_assert(ObjectPlan::kBoxData == layout::kValueData);
 static_assert(sizeof(RegionContext) <= static_cast<size_t>(kNativeContextSlots) * 16 && alignof(RegionContext) <= 16,
               "a region's context fits the slots a frame keeps for it");
 
@@ -784,6 +785,8 @@ alignas(16) uint8_t zeroWords[64 * 16] = {};
 alignas(16) uint8_t zeroBox[256] = {};
 uint64_t zeroKeys = 0;
 void* noBox(void*, const void*) noexcept { return nullptr; }
+bool noFit(void*, const void*, const void*) noexcept { return false; }
+bool noAdd(void*, void*, const void*) noexcept { return false; }
 bool noRoom(void*, const void*) noexcept { return false; }
 int noKey(const void*, const void*, void*) noexcept { return -1; }
 int noSet(void*, const void*, const void*, const void*) noexcept { return -1; }
@@ -793,6 +796,9 @@ StepOutcome runStep(void* code, const std::vector<Value>& frame, uint64_t* words
     std::vector<Value> slots = frame;
     RegionContext& c = contextAt(slots.data(), kStepContextSlot);
     c = RegionContext{&stepFlag, 0, nullptr, {}, {}, zeroWords, {}, {}, {}, nullptr, unitTable(), nullptr, &noBox, nullptr, &zeroKeys, &noRoom, &noKey, &noSet, {}};
+    c.makeObject = &noBox;
+    c.fitsField = &noFit;
+    c.addToList = &noAdd;
     for (int k = 0; k < kRegionHomes; k++) c.homes[k] = 0x1111111111111111ull * static_cast<uint64_t>(k % 15 + 1);
     lookedAt(c);
     checkObjects().reset(heldShape);
@@ -845,7 +851,7 @@ std::string checkEmittedSteps(size_t* compared) {
         const ProcessorAs as(pass == 0 ? found : Processor{});
         for (const std::string_view familyView : emittedFamilies()) {
             if (familyView == "ret") continue;  // (no C++: it gives where the VM goes on; every region checks it)
-            if (familyView == "ncall" || familyView == "ncallv" || familyView == "inl" || familyView == "nleft" || familyView == "inroom" || familyView == "jnseen" || familyView == "jninst") continue;  // (no C++: a call of another region, or its body put in place; tests/native_calls.ww and native_bodies.ww check them)
+            if (familyView == "ncall" || familyView == "ncallv" || familyView == "inl" || familyView == "nleft" || familyView == "inroom" || familyView == "jnseen" || familyView == "jninst" || familyView == "objcls" || familyView == "clsis" || familyView == "leavenow" || familyView == "pusho" || familyView == "fitsv" || familyView == "cellv" || familyView == "cellk" || familyView == "cellc" || familyView == "vcell" || familyView == "boxc" || familyView == "slotk") continue;  // (no C++: a call of another region, or its body put in place; tests/native_calls.ww and native_bodies.ww check them)
             const std::string family(familyView);
             if (pass == 1 && !asking.count(family)) continue;
             const uint64_t askedBefore = processorAsked();

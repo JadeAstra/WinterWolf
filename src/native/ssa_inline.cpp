@@ -164,6 +164,13 @@ std::string describe(const Region& r) {
         return t;
     };
     std::string out = r.name + "\n";
+    if (!r.prologue.empty() || !r.headOps.empty()) {
+        out += "  prologue" + std::string(r.relookAtWays ? " (at every way in)" : "") + ":";
+        for (const Step& s : r.prologue) out += " [" + step(s) + "]";
+        if (!r.headOps.empty()) out += "; head:";
+        for (const Step& s : r.headOps) out += " [" + step(s) + "]";
+        out += "\n";
+    }
     for (size_t i = 0; i < r.ins.size(); i++) {
         const Instruction& x = r.ins[i];
         if (!x.known) continue;

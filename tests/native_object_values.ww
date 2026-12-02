@@ -1,0 +1,126 @@
+// Objects made in native code with fields that are no numbers (emitter plan part 8, step 8.3): strings,
+// objects, null, any; kept in registers and cells where nothing keeps them, made where something does.
+class Pair2(val a : int, val b : int)
+class Named(val name : string, val n : int)
+class Link(val next : Pair2?, val label : any)
+class Wrap(val inner : any, val depth : int)
+class Four(val a : string, val b : string?, val c : any, val d : Pair2)
+class Mixed(val on : bool, val name : string, val x : float)
+value Spot(val x : int, val y : int)
+class HasSpot(val at : any, val n : int)
+
+fun named(n : int, words : List<string>) : int {
+  var s = 0
+  for (i in 0 ..< n) { val w = words[i & 3]; val x = Named(w, i); s = (s * 3 + x.name.size + x.n) & 0xFFFFFFF }
+  return s
+}
+fun constant(n : int) : int {
+  var s = 0
+  for (i in 0 ..< n) { val x = Named("constant", i); s = (s * 3 + x.name.size + x.n) & 0xFFFFFFF }
+  return s
+}
+fun links(n : int) : string {
+  val p = Pair2(5, 6)
+  val none : Pair2? = null
+  var s = 0
+  var seen = ""
+  for (i in 0 ..< n) {
+    val l = Link(i % 3 == 0 ? none : p, "label")
+    val q = l.next
+    if (q != null) { s += q.a + q.b }
+    if (i == n - 1) { seen = "${l.next === p} ${l.label}" }
+  }
+  return "$s $seen"
+}
+// The object it is made of in the slot it is made into.
+fun wrapped(n : int) : string {
+  var w = Wrap("core", 0)
+  for (i in 0 ..< n) { w = Wrap(i % 50 == 0 ? "core" : w.inner, w.depth + 1) }
+  return "${w.inner} ${w.depth}"
+}
+fun nested(n : int) : string {
+  var last : any = "none"
+  var s = 0
+  for (i in 0 ..< n) {
+    val w = Wrap(last, i)
+    s = (s + w.depth) & 0xFFFFFF
+    last = i % 10 == 0 ? w : "leaf"
+  }
+  return "$s ${last is Wrap} ${last is string}"
+}
+fun four(n : int, names : List<string>) : string {
+  val p = Pair2(1, 2)
+  val kept : open List<Four> = []
+  var s = 0
+  for (i in 0 ..< n) {
+    val f = Four(names[i & 1], names[(i + 1) & 1], "any", p)
+    s = (s + f.a.size * 3 + (f.b?.size ?: 0) + f.d.b) & 0xFFFFFF
+    if (i % 197 == 0) { kept.add(f) }
+  }
+  return "$s ${kept.size} ${kept[3].a} ${kept[3].b} ${kept[3].c} ${kept[3].d === p} ${kept[2].a}"
+}
+// Of a type the field is not: the error, where it was.
+fun wrong(n : int) : string {
+  val values : open List<any> = ["a", "b", "c"]
+  var s = 0
+  var caught = ""
+  for (i in 0 ..< n) {
+    if (i == n - 3) { values[1] = 17 }
+    try { s += Named(values[i % 3] as string, i).n } catch (e : Exception) { caught += "${e#.name} " }
+  }
+  return "$s $caught"
+}
+fun spots(n : int) : string {
+  var s = 0
+  var last : any = 0
+  for (i in 0 ..< n) { val h = HasSpot(Spot(i, i + 1), i); s = (s + h.n) & 0xFFFFFF; last = h.at }
+  return "$s $last"
+}
+fun mixed(n : int, word : string) : string {
+  var s = 0.0
+  val kept : open List<Mixed> = []
+  for (i in 0 ..< n) { val m = Mixed(i % 2 == 0, word, i * 0.5); s += m.x + (m.on ? 1.0 : 0.0) + m.name.size; if (i % 1000 == 1) { kept.add(m) } }
+  return "$s ${kept.size} ${kept[1].on} ${kept[1].name} ${kept[1].x}"
+}
+// Kept on one path, with collections between: what it holds stays.
+fun kept(n : int, words : List<string>) : string {
+  val list : open List<Named> = []
+  for (i in 0 ..< n) {
+    val x = Named(words[i & 3] + i.toString(), i)
+    if (i % 100 == 0) { list.add(x) }
+    if (i % 1000 == 0) { Program.collectGarbage() }
+  }
+  var right = 0
+  for (k in 0 ..< list.size) { if (list[k].name == words[(k * 100) & 3] + (k * 100).toString() and list[k].n == k * 100) { right += 1 } }
+  return "${list.size} $right"
+}
+val words = ["zero", "one", "two", "three"]
+for (round in 0 ..< 2) {
+  print(named(4000, words), constant(4000))
+  print(links(4000))
+  print(wrapped(4000))
+  print(nested(4000))
+  print(four(4000, words))
+  print(wrong(4000))
+  print(spots(4000))
+  print(mixed(4000, "word"))
+  print(kept(3000, words))
+}
+// expect: 173738008 101747536
+// expect: 29326 false label
+// expect: core 4000
+// expect: 7998000 false true
+// expect: 64000 21 one zero any true zero
+// expect: 7994003 ClassCastException 
+// expect: 7998000 Spot(x=3999, y=4000)
+// expect: 4017000.0 4 false word 500.5
+// expect: 30 30
+// expect: 173738008 101747536
+// expect: 29326 false label
+// expect: core 4000
+// expect: 7998000 false true
+// expect: 64000 21 one zero any true zero
+// expect: 7994003 ClassCastException 
+// expect: 7998000 Spot(x=3999, y=4000)
+// expect: 4017000.0 4 false word 500.5
+// expect: 30 30

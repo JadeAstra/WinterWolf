@@ -168,6 +168,8 @@ constexpr int kRegionFields = 16;
 // the frame itself, past the function's slots (FunctionProto::nativeContextSlot, 2026-11-19: a
 // register held its address before), where the steps find its words at offsets built in.
 constexpr int kRegionHomes = 32;
+constexpr int kRegionKept = 16;  // values kept in a region's context (RegionContext::kept)
+constexpr int kRegionKeptMaking = 4;  // of them, those an object's making uses as it is made
 // A frame a call from native code to native code left in (emitter plan part 6): where a callee left
 // for the VM, its caller leaves too, and each keeps here the frame the VM is to have for the one it
 // called (its function, its first slot, and its way out: where it goes on, the stack's top there,
@@ -238,6 +240,51 @@ struct RegionContext {
     // The region's registers about a step done in C++ (steps.cpp): laid here before its call, read
     // back after.
     StepRegisters regs;
+    // Emitter plan part 8, last, so that what is before stays where it was (a loop 14% slower with these in the
+    // middle, 2026-12-01). The VM's way of making an object of a class for a region (steps.cpp's mkobj): what
+    // `plan` (ObjectPlan) says given, the fields its arguments give to be written by the region; null where the
+    // class is not as the region saw it, and the VM makes the call. And of checking a value may be given to a
+    // field that is no number (`field`, an ObjectPlan::Argument). And values (two words each) kept here: an
+    // object's fields that are no number, as it is made, and of one kept in registers, as long as it lives
+    // (nothing collects meanwhile).
+    void* (*makeObject)(void* vm, const void* plan) noexcept;
+    bool (*fitsField)(void* vm, const void* field, const void* value) noexcept;
+    // And of adding a value to a list that is not a packed one (steps.cpp's pusho): false where the VM's add would
+    // throw or does more (another core's, frozen; a packed list), and the VM adds it.
+    bool (*addToList)(void* vm, void* list, const void* value) noexcept;
+    uint64_t kept[kRegionKept * 2];
+};
+// An object a region makes itself (emitter plan part 8): of a class whose initializer only gives fields
+// its arguments and constants (ObjClass::initPlan, fieldsPlan), laid out as the region saw it. Kept as
+// long as the region's code is.
+struct ObjectPlan {
+    static constexpr int64_t kBoxData = 40;  // (layout::kValueData: what boxi and boxf count from)
+    const void* cls = nullptr;  // (first: step mkobj compares it)
+    uint32_t shape = 0;
+    // What the maker gives: a payload's 8 bytes or a value (two words), so many bytes from the object's
+    // start; and for each field that says whether it has a value yet, its bit of the payloads.
+    struct Constant {
+        uint32_t offset = 0;
+        bool payload = false;
+        uint64_t words[2] = {};
+        bool number = false, isFloat = false;  // an int's payload, or a float's
+    };
+    std::vector<Constant> constants;
+    std::vector<uint16_t> present;
+    // The arguments' fields, in the initializer's order: each argument's number (from 0), where it is kept
+    // (bytes from the object's start) and whether it is a float (else an int), as its payload alone.
+    struct Argument {
+        int argument = 0;
+        uint32_t offset = 0;
+        bool isFloat = false;
+        // Or kept as a value, checked as the VM would check it (its FieldDecl), through this cell.
+        const void* declared = nullptr;
+        int cell = -1;
+        // The check fitsv makes in the code itself, the rest by the VM (fitsField): 0 none; 1 any value (null, a
+        // bool, a number, an object); 2 a string; 3 a string or null.
+        uint8_t quick = 0;
+    };
+    std::vector<Argument> arguments;
 };
 // A call a region makes itself (emitter plan part 6): regions.cpp makes it at an RCall of a
 // function the region saw, steps_x64.cpp's ncall writes it. Kept as long as the region's code is.

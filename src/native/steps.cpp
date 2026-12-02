@@ -21,6 +21,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <string>
 #include <string_view>
@@ -83,10 +84,14 @@ struct Ctx {  // native.h's RegionContext, its words typed as the steps read the
     NativeLeft* left;
     uint64_t* leftCount;
     StepRegisters regs;
+    void* (*makeObject)(void* vm, const void* plan) noexcept;
+    bool (*fitsField)(void* vm, const void* field, const void* value) noexcept;
+    bool (*addToList)(void* vm, void* list, const void* value) noexcept;
+    uint64_t kept[32];
 };
 static_assert(sizeof(Ctx) == sizeof(RegionContext) && offsetof(Ctx, t) == offsetof(RegionContext, t) &&
                   offsetof(Ctx, globals) == offsetof(RegionContext, globals) && offsetof(Ctx, upvalues) == offsetof(RegionContext, upvalues) &&
-                  offsetof(Ctx, setKey) == offsetof(RegionContext, setKey) && offsetof(Ctx, regs) == offsetof(RegionContext, regs),
+                  offsetof(Ctx, setKey) == offsetof(RegionContext, setKey) && offsetof(Ctx, regs) == offsetof(RegionContext, regs) && offsetof(Ctx, kept) == offsetof(RegionContext, kept),
               "steps.cpp's Ctx is native.h's RegionContext");
 
 // The frame a step runs on: its slots, its own constants, and the registers as the region left
@@ -1343,6 +1348,44 @@ STENCIL(mkbox) {
     putValue(&(*slot2At(base)), kKindObj, reinterpret_cast<uint64_t>(box));
     NEXT;
 }
+// Making an object of a class (emitter plan part 8): where slot ww_slot holds the class of the plan ww_ki
+// (what is called), the object made by the VM (ctx->makeObject; null where a collection is due, and then
+// the VM makes the call), and slot ww_slot2 = it. The fields its arguments give are written next (boxi,
+// boxf), which nothing between reads.
+STENCIL(mkobj) {
+    const Slot& f = (*slotAt(base));
+    if (f.kind != kKindObj || f.p != *reinterpret_cast<uint8_t* const*>(ww_ki)) EXIT;
+    void* const made = ctx->makeObject(ctx->vm, reinterpret_cast<const void*>(ww_ki));
+    if (made == nullptr) EXIT;
+    putValue(&(*slot2At(base)), kKindObj, reinterpret_cast<uint64_t>(made));
+    NEXT;
+}
+// An object the region kept in registers, made where it leaves (emitter plan part 8): slot ww_slot = an
+// object of the plan ww_ki, made whether a collection is due or not (the plan's lowest bit, given to the
+// VM's maker), its fields written next. Memory that cannot be had ends the program, as nothing can be left here.
+STENCIL(mkobjat) {
+    void* const made = ctx->makeObject(ctx->vm, reinterpret_cast<const void*>(ww_ki | 1));
+    if (made == nullptr) std::abort();
+    putValue(&(*slotAt(base)), kKindObj, reinterpret_cast<uint64_t>(made));
+    NEXT;
+}
+// Slot ww_slot's value one the field ww_ki (an ObjectPlan::Argument) may be given, else the VM's.
+STENCIL(fitsv) {
+    if (!ctx->fitsField(ctx->vm, reinterpret_cast<const void*>(ww_ki), &(*slotAt(base)))) EXIT;
+    NEXT;
+}
+// The region left here now and then, each ww_ki-th time any is asked (WW_NATIVE_LEAVE, emitter plan part 8.4:
+// put before each step that may leave where it cannot do its part, so that each way out is taken).
+STENCIL(leavenow) {
+    // (Which times, scrambled: in step with a loop it would be the same way out each time round.)
+    static std::atomic<uint32_t> asked{0};
+    uint32_t h = asked.fetch_add(1, std::memory_order_relaxed) * 2654435761u;
+    h ^= h >> 15;
+    h *= 2246822519u;
+    h ^= h >> 13;
+    if (h % static_cast<uint32_t>(ww_ki) == 0) EXIT;
+    NEXT;
+}
 // The object the function runs on (slot 0) an object of the class ww_ki, or a value of it in a
 // box, and no key gone into or out of any Table since the region was made (*ctx->keys ==
 // ww_ret): a bare name found then to be no member of it is still none, and is the global
@@ -1677,6 +1720,17 @@ STENCIL(pushv) {
     }
     added(pack);
     if (null) word<uint64_t*>(pack + kPackNulls)[index / 64] |= uint64_t{1} << (index % 64);
+    storeSlot(base, static_cast<int64_t>((what >> 24) & 0xFFFF), kKindBool, 1);
+    NEXT;
+}
+// The value in slot (ww_slot2 & 0xFFFFFF) added to the list in slot ww_slot, one that keeps its items as values
+// (emitter plan part 8: `kept.add(p)`, p an object), as the VM's add (ctx->addToList); true to slot
+// (ww_slot2 >> 24 & 0xFFFF). Anything else the VM's.
+STENCIL(pusho) {
+    const Slot& s = (*slotAt(base));
+    if (s.kind != kKindObj || s.p[kObjType] != kTypeList) EXIT;
+    const uint64_t what = static_cast<uint64_t>(ww_slot2);
+    if (!ctx->addToList(ctx->vm, const_cast<uint8_t*>(s.p), &base[what & 0xFFFFFF])) JUMP;  // (the VM's add, no miss)
     storeSlot(base, static_cast<int64_t>((what >> 24) & 0xFFFF), kKindBool, 1);
     NEXT;
 }

@@ -709,7 +709,7 @@ STEP(ncall) {
     // The callee's context: what every frame shares, the caller's; its own captured variables, no
     // places, one level fewer left.
     for (const size_t word : {offsetof(RegionContext, attention), offsetof(RegionContext, core), offsetof(RegionContext, band), offsetof(RegionContext, globals),
-                              offsetof(RegionContext, units), offsetof(RegionContext, vm), offsetof(RegionContext, makeBox), offsetof(RegionContext, keys),
+                              offsetof(RegionContext, units), offsetof(RegionContext, vm), offsetof(RegionContext, makeBox), offsetof(RegionContext, makeObject), offsetof(RegionContext, fitsField), offsetof(RegionContext, keys),
                               offsetof(RegionContext, makeRoom), offsetof(RegionContext, findKey), offsetof(RegionContext, setKey),
                               offsetof(RegionContext, stackEnd), offsetof(RegionContext, left), offsetof(RegionContext, leftCount)}) {
         e.load(x3, ctx(word));
@@ -862,7 +862,7 @@ STEP(ncallv) {
     addressOf(e, x4, kBase, slotOffset(to));
     e.alu(Enc::Add, x12, x12, x4);
     for (const size_t word : {offsetof(RegionContext, attention), offsetof(RegionContext, core), offsetof(RegionContext, band), offsetof(RegionContext, globals),
-                              offsetof(RegionContext, units), offsetof(RegionContext, vm), offsetof(RegionContext, makeBox), offsetof(RegionContext, keys),
+                              offsetof(RegionContext, units), offsetof(RegionContext, vm), offsetof(RegionContext, makeBox), offsetof(RegionContext, makeObject), offsetof(RegionContext, fitsField), offsetof(RegionContext, keys),
                               offsetof(RegionContext, makeRoom), offsetof(RegionContext, findKey), offsetof(RegionContext, setKey),
                               offsetof(RegionContext, stackEnd), offsetof(RegionContext, left), offsetof(RegionContext, leftCount)}) {
         e.load(x3, ctx(word));
@@ -1700,8 +1700,20 @@ STEP(setwb) {
 }
 // ia = the size of a packed list here; any other list, bytes or a string by the C++ step.
 STEP(sizew) {
-    const int slow = e.label();
-    objectOf(e, st, Lay::kTypeList, local(slow));
+    const int slow = e.label(), list = e.label();
+    // (A string's: its length, as steps_x64.cpp's.)
+    kindOf(e, kScratch, st.slot);
+    cmpK(e, kScratch, Lay::kKindObj);
+    e.jump(NE, local(slow));
+    e.load(kScratch, slotAt(e, st.slot, 8, 8));
+    e.loadByte(kScratch2, at(kScratch, Lay::kObjType));
+    cmpK(e, kScratch2, Lay::kTypeString);
+    e.jump(NE, local(list));
+    e.load(I(st, 0), at(kScratch, Lay::kStringLength));
+    e.jump(next());
+    e.bind(list);
+    cmpK(e, kScratch2, Lay::kTypeList);
+    e.jump(NE, local(slow));
     mayRead(e, p, exit());
     e.load(kScratch, at(kScratch, Lay::kListPack));
     e.cbz(kScratch, local(slow));
@@ -1980,6 +1992,95 @@ STEP(clsflag) {
     e.load(kScratch, placeAt(e, kScratch, g + 8, 8));
     e.fmovToX(kScratch2, kF1);
     e.load(kScratch2, at(kScratch2, Lay::kInstClass));
+    e.cmp(kScratch, kScratch2);
+    e.cset(EQ, kFlag);
+    e.bind(done);
+    return true;
+}
+// Values kept in the region's context (RegionContext::kept, part 8): as steps_x64.cpp's.
+Mem keptCell(Encoder& e, const EmitPlace& p, int64_t cell) {
+    if (cell < 0 || cell >= kRegionKept) throw std::runtime_error("native code: a value kept past those a region has");
+    return ctxAt(e, p, offsetof(RegionContext, kept) + static_cast<size_t>(cell) * 16, 16);
+}
+STEP(cellv) {
+    e.loadQ(kF2, slotAt(e, st.slot2, 0, 16));
+    e.storeQ(keptCell(e, p, st.slot), kF2);
+    return true;
+}
+STEP(cellk) {
+    e.movImm(kScratch, st.ret);
+    e.loadQ(kF2, at(kScratch));
+    e.storeQ(keptCell(e, p, st.slot), kF2);
+    return true;
+}
+STEP(cellc) {
+    e.loadQ(kF2, keptCell(e, p, st.slot2));
+    e.storeQ(keptCell(e, p, st.slot), kF2);
+    return true;
+}
+STEP(vcell) {
+    e.loadQ(kF2, keptCell(e, p, st.slot2));
+    e.storeQ(slotAt(e, st.slot, 0, 16), kF2);
+    return true;
+}
+STEP(slotk) {
+    (void)p;
+    e.movImm(kScratch, st.ret);
+    e.loadQ(kF2, at(kScratch));
+    e.storeQ(slotAt(e, st.slot, 0, 16), kF2);
+    return true;
+}
+STEP(boxc) {
+    e.loadQ(kF2, keptCell(e, p, st.slot2));
+    e.load(kScratch, slotAt(e, st.slot, 8, 8));
+    e.storeQ(placeAt(e, kScratch, Lay::kValueData + st.ki, 16), kF2);
+    return true;
+}
+// Slot ww_slot's value one the field ww_ki may be given: as steps_x64.cpp's.
+STEP(fitsv) {
+    const ObjectPlan::Argument& a = *reinterpret_cast<const ObjectPlan::Argument*>(static_cast<intptr_t>(st.ki));
+    const int slow = e.label();
+    if (a.quick == 1) {
+        kindOf(e, kScratch, st.slot);
+        cmpK(e, kScratch, Lay::kKindObj);
+        e.jump(HI, local(slow));
+        e.jump(next());
+    } else if (a.quick == 2 || a.quick == 3) {
+        kindOf(e, kScratch, st.slot);
+        if (a.quick == 3) e.cbz(kScratch, next());
+        cmpK(e, kScratch, Lay::kKindObj);
+        e.jump(NE, local(slow));
+        e.load(kScratch, slotAt(e, st.slot, 8, 8));
+        e.loadByte(kScratch2, at(kScratch, Lay::kObjType));
+        cmpK(e, kScratch2, Lay::kTypeString);
+        e.jump(EQ, next());
+    }
+    e.bind(slow);
+    callStep(e, st, p);
+    return true;
+}
+// Slot ww_slot the class ww_ki (what is called to make an object the region keeps in registers: part 8).
+STEP(objcls) {
+    (void)p;
+    kindOf(e, kScratch, st.slot);
+    cmpK(e, kScratch, Lay::kKindObj);
+    e.jump(NE, exit());
+    e.load(kScratch, slotAt(e, st.slot, 8, 8));
+    e.movImm(kScratch2, st.ki);
+    e.cmp(kScratch, kScratch2);
+    e.jump(NE, exit());
+    return true;
+}
+// The flag = whether global ww_ki holds the class ww_ret (clsflag of an object kept in registers: part 8).
+STEP(clsis) {
+    const int done = e.label();
+    e.movz(kFlag, 0, 0);
+    const int64_t g = globalAt(e, st, p);
+    e.loadByte(kScratch2, placeAt(e, kScratch, g, 1));
+    e.addImm(Enc::Subs, zr, kScratch2, Lay::kKindObj);
+    e.jump(NE, local(done));
+    e.load(kScratch, placeAt(e, kScratch, g + 8, 8));
+    e.movImm(kScratch2, st.ret);
     e.cmp(kScratch, kScratch2);
     e.cset(EQ, kFlag);
     e.bind(done);
@@ -2370,12 +2471,12 @@ struct Family {
 constexpr Family kFamilies[] = {
     {"absf", absf}, {"absi", absi}, {"addf", addf}, {"addfk", addfk}, {"addfkr", addfkr}, {"addi", addi},
     {"addik", addik}, {"addikr", addikr}, {"addwi", addwi}, {"addwik", addwik}, {"andi", andi}, {"andik", andik},
-    {"boxb", boxb}, {"boxf", boxf}, {"boxi", boxi}, {"ceili", ceili}, {"chkbyk", chkbyk}, {"chkbyte", chkbyte},
+    {"boxb", boxb}, {"boxc", boxc}, {"boxf", boxf}, {"boxi", boxi}, {"ceili", ceili}, {"cellc", cellc}, {"cellk", cellk}, {"cellv", cellv}, {"chkbyk", chkbyk}, {"chkbyte", chkbyte},
     {"chkdivi", chkdivi}, {"chkf", chkf}, {"chki", chki}, {"chkint", chkint}, {"chklist", chklist}, {"chkshift", chkshift},
-    {"clsflag", clsflag}, {"copyslot", copyslot}, {"count", count}, {"ctxk", ctxk}, {"ctxlf", ctxlf}, {"ctxli", ctxli},
+    {"clsflag", clsflag}, {"clsis", clsis}, {"copyslot", copyslot}, {"count", count}, {"ctxk", ctxk}, {"ctxlf", ctxlf}, {"ctxli", ctxli},
     {"ctxsf", ctxsf}, {"ctxsi", ctxsi}, {"cvtfi", cvtfi}, {"cvtif", cvtif}, {"deci", deci}, {"divf", divf},
     {"divfk", divfk}, {"divfkr", divfkr}, {"divi", divi}, {"divik", divik}, {"eqff", eqff}, {"eqfk", eqfk},
-    {"eqii", eqii}, {"eqik", eqik}, {"floori", floori}, {"geff", geff}, {"gefk", gefk}, {"geii", geii},
+    {"eqii", eqii}, {"eqik", eqik}, {"fitsv", fitsv}, {"floori", floori}, {"geff", geff}, {"gefk", gefk}, {"geii", geii},
     {"geik", geik}, {"getg", getg}, {"getpf", getpf}, {"getpi", getpi}, {"getpv", getpv}, {"gtff", gtff},
     {"gtfk", gtfk}, {"gtii", gtii}, {"gtik", gtik}, {"hgetpf", hgetpf}, {"hgetpi", hgetpi}, {"hgetpv", hgetpv},
     {"hidxbool", hidxbool}, {"hidxf", hidxf}, {"hidxfk", hidxfk}, {"hidxn16s", hidxn16s}, {"hidxn16u", hidxn16u}, {"hidxn32s", hidxn32s},
@@ -2399,15 +2500,15 @@ constexpr Family kFamilies[] = {
     {"maxf", maxf}, {"maxi", maxi}, {"minf", minf}, {"mini", mini}, {"modi", modi}, {"modik", modik},
     {"movf", movf}, {"movi", movi}, {"mulf", mulf}, {"mulfk", mulfk}, {"mulfkr", mulfkr}, {"muli", muli},
     {"mulik", mulik}, {"mulikr", mulikr}, {"ncall", ncall}, {"ncallv", ncallv}, {"negf", negf}, {"negi", negi}, {"nleft", nleft}, {"noflag", noflag}, {"notflag", notflag},
-    {"notnull", notnull}, {"nullslot", nullslot}, {"numf", numf}, {"ori", ori}, {"orik", orik}, {"packb", packb},
+    {"notnull", notnull}, {"nullslot", nullslot}, {"numf", numf}, {"objcls", objcls}, {"ori", ori}, {"orik", orik}, {"packb", packb},
     {"poisonslot", poisonslot}, {"pushf", pushf}, {"pushi", pushi}, {"rcntae", rcntae}, {"rcntai", rcntai}, {"rcntde", rcntde},
     {"rcntdi", rcntdi}, {"ret", ret}, {"roundi", roundi}, {"safepoint", safepoint}, {"setf", setf}, {"setfalse", setfalse},
     {"setfk", setfk}, {"setik", setik}, {"setnull", setnull}, {"setpf", setpf}, {"setpi", setpi}, {"settrue", settrue},
     {"setwb", setwb}, {"setwi", setwi}, {"shli", shli}, {"shlik", shlik}, {"shri", shri}, {"shrik", shrik},
-    {"sizew", sizew}, {"sqrtf", sqrtf}, {"storeb", storeb}, {"storeby", storeby}, {"storef", storef}, {"storei", storei},
+    {"sizew", sizew}, {"slotk", slotk}, {"sqrtf", sqrtf}, {"storeb", storeb}, {"storeby", storeby}, {"storef", storef}, {"storei", storei},
     {"storew", storew}, {"subf", subf}, {"subfk", subfk}, {"subfkr", subfkr}, {"subi", subi}, {"subik", subik},
     {"subikr", subikr}, {"ushr32", ushr32}, {"ushri", ushri}, {"ushrik", ushrik}, {"valpb", valpb}, {"valpf", valpf},
-    {"valph", valph}, {"valpi", valpi}, {"valpw", valpw}, {"waddi", waddi}, {"waddik", waddik}, {"wmuli", wmuli},
+    {"valph", valph}, {"valpi", valpi}, {"valpw", valpw}, {"vcell", vcell}, {"waddi", waddi}, {"waddik", waddik}, {"wmuli", wmuli},
     {"wmulik", wmulik}, {"wsubi", wsubi}, {"wsubik", wsubik}, {"xori", xori}, {"xorik", xorik},
 };
 

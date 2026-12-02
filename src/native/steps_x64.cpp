@@ -705,7 +705,7 @@ STEP(ncall) {
     // The callee's context: what every frame shares, the caller's; its own captured variables, no
     // places, one level fewer left.
     for (const size_t word : {offsetof(RegionContext, attention), offsetof(RegionContext, core), offsetof(RegionContext, band), offsetof(RegionContext, globals),
-                              offsetof(RegionContext, units), offsetof(RegionContext, vm), offsetof(RegionContext, makeBox), offsetof(RegionContext, keys),
+                              offsetof(RegionContext, units), offsetof(RegionContext, vm), offsetof(RegionContext, makeBox), offsetof(RegionContext, makeObject), offsetof(RegionContext, fitsField), offsetof(RegionContext, keys),
                               offsetof(RegionContext, makeRoom), offsetof(RegionContext, findKey), offsetof(RegionContext, setKey),
                               offsetof(RegionContext, stackEnd), offsetof(RegionContext, left), offsetof(RegionContext, leftCount)}) {
         e.load(r9, ctx(word));
@@ -856,7 +856,7 @@ STEP(ncallv) {
     e.lea(r9, slotAt(to));
     e.alu(Enc::Add, r10, r9);
     for (const size_t word : {offsetof(RegionContext, attention), offsetof(RegionContext, core), offsetof(RegionContext, band), offsetof(RegionContext, globals),
-                              offsetof(RegionContext, units), offsetof(RegionContext, vm), offsetof(RegionContext, makeBox), offsetof(RegionContext, keys),
+                              offsetof(RegionContext, units), offsetof(RegionContext, vm), offsetof(RegionContext, makeBox), offsetof(RegionContext, makeObject), offsetof(RegionContext, fitsField), offsetof(RegionContext, keys),
                               offsetof(RegionContext, makeRoom), offsetof(RegionContext, findKey), offsetof(RegionContext, setKey),
                               offsetof(RegionContext, stackEnd), offsetof(RegionContext, left), offsetof(RegionContext, leftCount)}) {
         e.load(r9, ctx(word));
@@ -1837,8 +1837,18 @@ STEP(setwb) {
 }
 // ia = the size of a packed list here; any other list, bytes or a string by the C++ step.
 STEP(sizew) {
-    const int slow = e.label();
-    objectOf(e, st, Lay::kTypeList, local(slow));
+    const int slow = e.label(), list = e.label();
+    // (A string's: its length, which never changes, whoever holds it; 2026-12-01, a C++ call each time before.)
+    e.cmpByteImm(slotAt(st.slot), Lay::kKindObj);
+    e.jump(NE, local(slow));
+    e.load(kScratch, slotAt(st.slot, 8));
+    e.cmpByteImm(at(kScratch, Lay::kObjType), Lay::kTypeString);
+    e.jump(NE, local(list));
+    e.load(I(st, 0), at(kScratch, Lay::kStringLength));
+    e.jump(next());
+    e.bind(list);
+    e.cmpByteImm(at(kScratch, Lay::kObjType), Lay::kTypeList);
+    e.jump(NE, local(slow));
     mayRead(e, p, exit());
     e.load(kScratch, at(kScratch, Lay::kListPack));
     e.test(kScratch, kScratch);
@@ -2052,6 +2062,94 @@ STEP(clsflag) {
     e.jump(NE, local(done));
     e.load(kScratch, at(kScratch, g + 8));
     e.aluLoad(Enc::Cmp, kScratch, at(kScratch2, Lay::kInstClass));
+    e.set(E, kFlag);
+    e.bind(done);
+    return true;
+}
+// Values kept in the region's context (RegionContext::kept, part 8): cell ww_slot = slot ww_slot2 (cellv), the
+// value at the address ww_ret (cellk), cell ww_slot2 (cellc); slot ww_slot = cell ww_slot2 (vcell), the value at
+// the address ww_ret (slotk); the object in slot ww_slot, (kValueData + ww_ki) bytes into it, = cell ww_slot2 (boxc).
+Mem keptCell(const EmitPlace& p, int64_t cell) {
+    if (cell < 0 || cell >= kRegionKept) throw std::runtime_error("native code: a value kept past those a region has");
+    return contextAt(p, offsetof(RegionContext, kept) + static_cast<size_t>(cell) * 16);
+}
+STEP(cellv) {
+    e.loadupd(xmm(14), slotAt(st.slot2));
+    e.storeupd(keptCell(p, st.slot), xmm(14));
+    return true;
+}
+STEP(cellk) {
+    e.movImm64(kScratch, st.ret);
+    e.loadupd(xmm(14), at(kScratch));
+    e.storeupd(keptCell(p, st.slot), xmm(14));
+    return true;
+}
+STEP(cellc) {
+    e.loadupd(xmm(14), keptCell(p, st.slot2));
+    e.storeupd(keptCell(p, st.slot), xmm(14));
+    return true;
+}
+STEP(vcell) {
+    e.loadupd(xmm(14), keptCell(p, st.slot2));
+    e.storeupd(slotAt(st.slot), xmm(14));
+    return true;
+}
+STEP(slotk) {
+    (void)p;
+    e.movImm64(kScratch, st.ret);
+    e.loadupd(xmm(14), at(kScratch));
+    e.storeupd(slotAt(st.slot), xmm(14));
+    return true;
+}
+STEP(boxc) {
+    e.load(kScratch, slotAt(st.slot, 8));
+    e.loadupd(xmm(14), keptCell(p, st.slot2));
+    e.storeupd(at(kScratch, static_cast<int32_t>(Lay::kValueData + st.ki)), xmm(14));
+    return true;
+}
+// Slot ww_slot's value one the field ww_ki (ObjectPlan::Argument) may be given: the plainest checks here (any value,
+// a string, a string or null: ObjectPlan::Argument::quick), the rest by the VM (fitsv's C++, ctx->fitsField).
+STEP(fitsv) {
+    const ObjectPlan::Argument& a = *reinterpret_cast<const ObjectPlan::Argument*>(static_cast<intptr_t>(st.ki));
+    const int slow = e.label();
+    if (a.quick == 1) {
+        e.cmpByteImm(slotAt(st.slot), Lay::kKindObj);
+        e.jump(A, local(slow));
+        e.jump(next());
+    } else if (a.quick == 2 || a.quick == 3) {
+        if (a.quick == 3) {
+            e.cmpByteImm(slotAt(st.slot), Lay::kKindNull);
+            e.jump(E, next());
+        }
+        e.cmpByteImm(slotAt(st.slot), Lay::kKindObj);
+        e.jump(NE, local(slow));
+        e.load(kScratch, slotAt(st.slot, 8));
+        e.cmpByteImm(at(kScratch, Lay::kObjType), Lay::kTypeString);
+        e.jump(E, next());
+    }
+    e.bind(slow);
+    callStep(e, st, p);
+    return true;
+}
+// Slot ww_slot the class ww_ki (what is called to make an object the region keeps in registers: part 8).
+STEP(objcls) {
+    (void)p;
+    e.cmpByteImm(slotAt(st.slot), Lay::kKindObj);
+    e.jump(NE, exit());
+    e.movImm64(kScratch, st.ki);
+    e.aluLoad(Enc::Cmp, kScratch, slotAt(st.slot, 8));
+    e.jump(NE, exit());
+    return true;
+}
+// The flag = whether global ww_ki holds the class ww_ret (clsflag of an object kept in registers: part 8).
+STEP(clsis) {
+    const int done = e.label();
+    e.alu32(Enc::Xor, kFlag, kFlag);
+    const int32_t g = globalAt(e, st, p);
+    e.cmpByteImm(at(kScratch, g), Lay::kKindObj);
+    e.jump(NE, local(done));
+    e.movImm64(kScratch2, st.ret);
+    e.aluLoad(Enc::Cmp, kScratch2, at(kScratch, g + 8));
     e.set(E, kFlag);
     e.bind(done);
     return true;
@@ -2464,12 +2562,12 @@ struct Family {
 constexpr Family kFamilies[] = {
     {"absf", absf}, {"absi", absi}, {"addf", addf}, {"addfk", addfk}, {"addfkr", addfkr}, {"addi", addi},
     {"addik", addik}, {"addikr", addikr}, {"addwi", addwi}, {"addwik", addwik}, {"andi", andi}, {"andik", andik},
-    {"boxb", boxb}, {"boxf", boxf}, {"boxi", boxi}, {"ceili", ceili}, {"chkbyk", chkbyk}, {"chkbyte", chkbyte},
+    {"boxb", boxb}, {"boxc", boxc}, {"boxf", boxf}, {"boxi", boxi}, {"ceili", ceili}, {"cellc", cellc}, {"cellk", cellk}, {"cellv", cellv}, {"chkbyk", chkbyk}, {"chkbyte", chkbyte},
     {"chkdivi", chkdivi}, {"chkf", chkf}, {"chki", chki}, {"chkint", chkint}, {"chklist", chklist}, {"chkshift", chkshift},
-    {"clsflag", clsflag}, {"copyslot", copyslot}, {"count", count}, {"ctxk", ctxk}, {"ctxlf", ctxlf}, {"ctxli", ctxli},
+    {"clsflag", clsflag}, {"clsis", clsis}, {"copyslot", copyslot}, {"count", count}, {"ctxk", ctxk}, {"ctxlf", ctxlf}, {"ctxli", ctxli},
     {"ctxsf", ctxsf}, {"ctxsi", ctxsi}, {"cvtfi", cvtfi}, {"cvtif", cvtif}, {"deci", deci}, {"divf", divf},
     {"divfk", divfk}, {"divfkr", divfkr}, {"divi", divi}, {"divik", divik}, {"eqff", eqff}, {"eqfk", eqfk},
-    {"eqii", eqii}, {"eqik", eqik}, {"floori", floori}, {"geff", geff}, {"gefk", gefk}, {"geii", geii}, {"geik", geik},
+    {"eqii", eqii}, {"eqik", eqik}, {"fitsv", fitsv}, {"floori", floori}, {"geff", geff}, {"gefk", gefk}, {"geii", geii}, {"geik", geik},
     {"getg", getg}, {"getpf", getpf}, {"getpi", getpi}, {"getpv", getpv}, {"gtff", gtff}, {"gtfk", gtfk},
     {"gtii", gtii}, {"gtik", gtik}, {"hgetpf", hgetpf}, {"hgetpi", hgetpi}, {"hgetpv", hgetpv}, {"hidxbool", hidxbool},
     {"hidxf", hidxf}, {"hidxfk", hidxfk}, {"hidxn16s", hidxn16s}, {"hidxn16u", hidxn16u}, {"hidxn32s", hidxn32s},
@@ -2497,16 +2595,16 @@ constexpr Family kFamilies[] = {
     {"ltii", ltii}, {"ltik", ltik}, {"maxf", maxf}, {"maxi", maxi}, {"minf", minf}, {"mini", mini}, {"modi", modi},
     {"modik", modik}, {"movf", movf}, {"movi", movi}, {"mulf", mulf}, {"mulfk", mulfk}, {"mulfkr", mulfkr},
     {"muli", muli}, {"mulik", mulik}, {"mulikr", mulikr}, {"ncall", ncall}, {"ncallv", ncallv}, {"negf", negf}, {"negi", negi}, {"nleft", nleft}, {"noflag", noflag},
-    {"notflag", notflag}, {"notnull", notnull}, {"nullslot", nullslot}, {"numf", numf}, {"ori", ori}, {"orik", orik},
+    {"notflag", notflag}, {"notnull", notnull}, {"nullslot", nullslot}, {"numf", numf}, {"objcls", objcls}, {"ori", ori}, {"orik", orik},
     {"packb", packb}, {"poisonslot", poisonslot}, {"pushf", pushf}, {"pushi", pushi}, {"rcntae", rcntae},
     {"rcntai", rcntai}, {"rcntde", rcntde}, {"rcntdi", rcntdi}, {"ret", ret}, {"roundi", roundi},
     {"safepoint", safepoint}, {"setf", setf}, {"setfalse", setfalse}, {"setfk", setfk}, {"setik", setik},
     {"setnull", setnull}, {"setpf", setpf}, {"setpi", setpi}, {"settrue", settrue}, {"setwb", setwb}, {"setwi", setwi},
-    {"shli", shli}, {"shlik", shlik}, {"shri", shri}, {"shrik", shrik}, {"sizew", sizew}, {"sqrtf", sqrtf},
+    {"shli", shli}, {"shlik", shlik}, {"shri", shri}, {"shrik", shrik}, {"sizew", sizew}, {"slotk", slotk}, {"sqrtf", sqrtf},
     {"storeb", storeb}, {"storeby", storeby}, {"storef", storef}, {"storei", storei}, {"storew", storew},
     {"subf", subf}, {"subfk", subfk}, {"subfkr", subfkr}, {"subi", subi}, {"subik", subik}, {"subikr", subikr},
     {"ushr32", ushr32}, {"ushri", ushri}, {"ushrik", ushrik}, {"valpb", valpb}, {"valpf", valpf}, {"valph", valph},
-    {"valpi", valpi}, {"valpw", valpw}, {"waddi", waddi}, {"waddik", waddik}, {"wmuli", wmuli}, {"wmulik", wmulik},
+    {"valpi", valpi}, {"valpw", valpw}, {"vcell", vcell}, {"waddi", waddi}, {"waddik", waddik}, {"wmuli", wmuli}, {"wmulik", wmulik},
     {"wsubi", wsubi}, {"wsubik", wsubik}, {"xori", xori}, {"xorik", xorik},
 };
 
