@@ -16,8 +16,59 @@
 #define NOMINMAX
 #include <windows.h>
 #endif
+#if defined(__linux__)
+#include <link.h>
+
+// Where each part a built program can be without starts, and where they end (cmake/left_out.ld);
+// null in a ww linked without that script.
+extern "C" {
+extern const char __ww_part_wwt[] __attribute__((weak, visibility("hidden")));
+extern const char __ww_part_wwp[] __attribute__((weak, visibility("hidden")));
+extern const char __ww_part_wwy[] __attribute__((weak, visibility("hidden")));
+extern const char __ww_part_wwm[] __attribute__((weak, visibility("hidden")));
+extern const char __ww_part_wwn[] __attribute__((weak, visibility("hidden")));
+extern const char __ww_part_wwc[] __attribute__((weak, visibility("hidden")));
+extern const char __ww_parts_end[] __attribute__((weak, visibility("hidden")));
+}
+#endif
 
 namespace ww {
+
+#if defined(__linux__)
+const char* partStart(const std::string& name) {
+    if (name == ".wwt") return __ww_part_wwt;
+    if (name == ".wwp") return __ww_part_wwp;
+    if (name == ".wwy") return __ww_part_wwy;
+    if (name == ".wwm") return __ww_part_wwm;
+    if (name == ".wwn") return __ww_part_wwn;
+    if (name == ".wwc") return __ww_part_wwc;
+    return nullptr;
+}
+const char* partsEnd() { return __ww_parts_end; }
+
+// Whether `at` is in this program's file: the segment it is in has it among the bytes read from
+// the file, not past them (a part `ww build` cut is zeros, or nothing, there).
+bool addressInFile(const void* at) {
+    struct Asked {
+        uintptr_t at;
+        bool found = false, inFile = false;
+    } asked{reinterpret_cast<uintptr_t>(at)};
+    dl_iterate_phdr([](dl_phdr_info* info, size_t, void* data) -> int {
+        auto& a = *static_cast<Asked*>(data);
+        for (int i = 0; i < info->dlpi_phnum; i++) {
+            const ElfW(Phdr)& p = info->dlpi_phdr[i];
+            if (p.p_type != PT_LOAD) continue;
+            const uintptr_t start = info->dlpi_addr + p.p_vaddr;
+            if (a.at < start || a.at >= start + p.p_memsz) continue;
+            a.found = true;
+            a.inFile = a.at - start < p.p_filesz;
+            return 1;
+        }
+        return 0;
+    }, &asked);
+    return !asked.found || asked.inFile;
+}
+#endif
 
 bool runningBundledProgram = false;
 void (*waitForCacheWriter)() = nullptr;
@@ -241,6 +292,9 @@ bool sectionPresent(const char* name) {
     const IMAGE_SECTION_HEADER* section = IMAGE_FIRST_SECTION(nt);
     for (unsigned i = 0; i < nt->FileHeader.NumberOfSections; i++, section++)
         if (std::strncmp(reinterpret_cast<const char*>(section->Name), name, IMAGE_SIZEOF_SHORT_NAME) == 0) return section->SizeOfRawData != 0;
+#elif defined(__linux__)
+    const char* start = partStart(name);
+    if (start != nullptr) return addressInFile(start);
 #else
     (void)name;
 #endif

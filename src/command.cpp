@@ -38,6 +38,7 @@
 #endif
 #if defined(__linux__)
 #include <elf.h>
+#include <link.h>
 #endif
 
 #include "section_compiler.h"  // last: this file's own code goes in its section (D161)
@@ -55,6 +56,16 @@ extern StartFunction __xi_a[], __xi_z[];
 #pragma section(".CRT$XDY", long, read)
 extern "C" __declspec(allocate(".CRT$XDB")) StartFunction const wwThreadStartFirst[] = {nullptr};
 extern "C" __declspec(allocate(".CRT$XDY")) StartFunction const wwThreadStartLast[] = {nullptr};
+#elif defined(__linux__)
+// What runs as the program starts (GNU ld's marks of them). A thread_local is made on first use on
+// Linux: no table runs as a thread starts.
+extern "C" {
+using StartFunction = void (*)();
+extern StartFunction const __preinit_array_start[] __attribute__((weak, visibility("hidden")));
+extern StartFunction const __preinit_array_end[] __attribute__((weak, visibility("hidden")));
+extern StartFunction const __init_array_start[] __attribute__((weak, visibility("hidden")));
+extern StartFunction const __init_array_end[] __attribute__((weak, visibility("hidden")));
+}
 #endif
 
 using namespace ww;
@@ -113,11 +124,58 @@ std::string startupCodeIn(const std::vector<std::string>& names) {
             }
         }
     }
+#elif defined(__linux__)
+    // Any of the parts (cmake/left_out.ld puts them together, the compiler side's last).
+    (void)names;
+    const char* first = nullptr;
+    for (const char* name : {".wwt", ".wwp", ".wwy", ".wwm", ".wwn", ".wwc"}) {
+        const char* start = partStart(name);
+        if (start != nullptr && (first == nullptr || start < first)) first = start;
+    }
+    if (first == nullptr || partsEnd() == nullptr) return {};
+    const std::pair<const StartFunction*, const StartFunction*> tables[] = {
+        {__preinit_array_start, __preinit_array_end}, {__init_array_start, __init_array_end}};
+    for (const auto& table : tables) {
+        if (table.first == nullptr) continue;
+        for (const StartFunction* entry = table.first; entry < table.second; entry++) {
+            const char* code = reinterpret_cast<const char*>(*entry);
+            if (code < first || code >= partsEnd()) continue;
+            char at[64];
+            std::snprintf(at, sizeof at, "%p", static_cast<const void*>(code));
+            return "start-up code at " + std::string(at) + " in the parts a built program may be without" +
+                   " (a global of a file there made as the program starts: make it on first use)";
+        }
+    }
 #else
     (void)names;
 #endif
     return {};
 }
+
+#if defined(__linux__)
+// Where ww build cuts the parts (cmake/left_out.ld): they are the last of the segment of the code,
+// the compiler side's the last of them. What is wrong, or nothing.
+std::string partsPlacedRight() {
+    const char* end = partsEnd();
+    if (end == nullptr) return {};
+    if (!addressInFile(end - 1)) return "the parts a built program may be without are not where ww build looks for them";
+    std::string wrong;
+    dl_iterate_phdr([](dl_phdr_info* info, size_t, void* data) -> int {
+        auto& out = *static_cast<std::string*>(data);
+        const auto end = reinterpret_cast<uintptr_t>(partsEnd());
+        for (int i = 0; i < info->dlpi_phnum; i++) {
+            const ElfW(Phdr)& p = info->dlpi_phdr[i];
+            const uintptr_t start = info->dlpi_addr + p.p_vaddr;
+            if (p.p_type != PT_LOAD || end <= start || end > start + p.p_memsz) continue;
+            if (start + p.p_filesz != end)
+                out = "the parts a built program may be without do not end the segment of the code (cmake/left_out.ld)";
+            return 1;
+        }
+        return 0;
+    }, &wrong);
+    return wrong;
+}
+#endif
 
 // The build's check of the sections a built program leaves out (D161), on the link maps of
 // ww.exe, of all but the compiler side linked alone, and of the core alone: every function
@@ -292,19 +350,63 @@ bool leaveOutSections(std::string& image, const std::vector<std::string>& names)
     for (const auto& [from, size] : cuts) image.erase(from, size);
     return true;
 #elif defined(__linux__)
+    const std::vector<std::string>& leaving = names;
     // An ELF program (2026-12-02): what no segment loads, its symbols for whoever looks into the
     // file (1.4 MB of a built print("hi")), from the last segment's end to the section headers'
     // end, left out, and the headers with it (a program needs none to run). What follows them
     // (the compiled standard library, where it is kept) stays. The named sections are not yet
-    // left out on Linux: their code is ww's .text there.
-    (void)names;
+    // left out first, where ww was linked with cmake/left_out.ld.
     if (image.size() < sizeof(Elf64_Ehdr)) return false;
     auto* header = reinterpret_cast<Elf64_Ehdr*>(image.data());
     if (std::memcmp(header->e_ident, ELFMAG, SELFMAG) != 0 || header->e_ident[EI_CLASS] != ELFCLASS64 ||
         header->e_phentsize != sizeof(Elf64_Phdr) || header->e_phoff + header->e_phnum * sizeof(Elf64_Phdr) > image.size())
         return false;
     if (header->e_shoff == 0 || header->e_shnum == 0) return true;  // none to leave out
-    const auto* segments = reinterpret_cast<const Elf64_Phdr*>(image.data() + header->e_phoff);
+    auto* segments = reinterpret_cast<Elf64_Phdr*>(image.data() + header->e_phoff);
+    if (header->e_shentsize == sizeof(Elf64_Shdr) && header->e_shoff + header->e_shnum * sizeof(Elf64_Shdr) <= image.size() &&
+        header->e_shstrndx < header->e_shnum) {
+        // The parts (cmake/left_out.ld) end the segment of the code, in the order programs keep
+        // them: from the first that this program needs none of, as all after it, to that segment's
+        // end, as many whole pages as there are, are left out of the file. The segment keeps its
+        // place and size in memory, its end not read from the file; the segments after it move up
+        // in the file by whole pages, so that each stays at its place within a page.
+        const auto* sections = reinterpret_cast<const Elf64_Shdr*>(image.data() + header->e_shoff);
+        const Elf64_Shdr& names = sections[header->e_shstrndx];
+        struct Part {
+            uint64_t offset, end;
+            bool unneeded;
+        };
+        std::vector<Part> parts;
+        for (unsigned i = 0; i < header->e_shnum; i++) {
+            if (names.sh_offset + sections[i].sh_name >= image.size()) continue;
+            const std::string name = image.c_str() + names.sh_offset + sections[i].sh_name;
+            if (name != ".wwt" && name != ".wwp" && name != ".wwy" && name != ".wwm" && name != ".wwn" && name != ".wwc") continue;
+            const bool unneeded = std::find(leaving.begin(), leaving.end(), name) != leaving.end();
+            parts.push_back({sections[i].sh_offset, sections[i].sh_offset + sections[i].sh_size, unneeded});
+        }
+        std::sort(parts.begin(), parts.end(), [](const Part& a, const Part& b) { return a.offset < b.offset; });
+        size_t from = parts.size();
+        while (from > 0 && parts[from - 1].unneeded) from--;
+        if (from < parts.size()) {
+            const uint64_t cutAt = parts[from].offset, partsEnd = parts.back().end;
+            for (unsigned i = 0; i < header->e_phnum; i++) {
+                Elf64_Phdr& p = segments[i];
+                if (p.p_type != PT_LOAD || p.p_offset + p.p_filesz != partsEnd || cutAt < p.p_offset || p.p_align == 0) continue;
+                const uint64_t page = p.p_align;
+                const uint64_t start = (cutAt + page - 1) / page * page;  // a part starts a page; this is where
+                const uint64_t cut = partsEnd > start ? (partsEnd - start) / page * page : 0;
+                if (cut == 0) break;
+                p.p_filesz = start - p.p_offset;
+                for (unsigned j = 0; j < header->e_phnum; j++)
+                    if (j != i && segments[j].p_offset >= partsEnd) segments[j].p_offset -= cut;
+                header->e_shoff -= cut;
+                image.erase(static_cast<size_t>(start), static_cast<size_t>(cut));
+                header = reinterpret_cast<Elf64_Ehdr*>(image.data());
+                segments = reinterpret_cast<Elf64_Phdr*>(image.data() + header->e_phoff);
+                break;
+            }
+        }
+    }
     uint64_t loaded = header->e_phoff + header->e_phnum * sizeof(Elf64_Phdr);
     for (unsigned i = 0; i < header->e_phnum; i++) loaded = std::max<uint64_t>(loaded, segments[i].p_offset + segments[i].p_filesz);
     const uint64_t headersEnd = header->e_shoff + static_cast<uint64_t>(header->e_shnum) * header->e_shentsize;
@@ -1692,6 +1794,17 @@ int dispatch(const std::vector<std::string>& given) {
         return buildFile(input, output, asExecutable, windowed, icon);
     }
 
+#if defined(__linux__)
+    if (command == "--check-sections" && args.size() == 1) {
+        // On Linux (2026-12-02): nothing of the parts runs as the program starts, and they are where
+        // ww build cuts them.
+        std::string wrong = startupCodeIn({});
+        if (wrong.empty()) wrong = partsPlacedRight();
+        if (wrong.empty()) return 0;
+        std::cerr << "ww: " << wrong << "\n";
+        return 1;
+    }
+#endif
     if (command == "--check-sections" && args.size() == 4) {
         // The build's check of what a built program leaves out (D161): nothing of it runs as the
         // program starts, and nothing a built program keeps is made there (the link maps).

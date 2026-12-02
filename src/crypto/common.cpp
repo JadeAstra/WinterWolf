@@ -50,20 +50,25 @@ const Cpu& hardware() {
     return found;
 }
 
-std::atomic<bool> forcedPortable{[] {
-    const char* setting = std::getenv("WW_CRYPTO_PORTABLE");
-    return setting != nullptr && setting[0] == '1';
-}()};
+// Made on first use: Crypto's code is left out of a built program that does not use it, so nothing
+// of it may run as a program starts (D161; on Linux, where that code is cut, 2026-12-02).
+std::atomic<bool>& forcedPortable() {
+    static std::atomic<bool> forced{[] {
+        const char* setting = std::getenv("WW_CRYPTO_PORTABLE");
+        return setting != nullptr && setting[0] == '1';
+    }()};
+    return forced;
+}
 
 }  // namespace
 
 const Cpu& cpu() {
     static const Cpu none;
-    return forcedPortable.load(std::memory_order_relaxed) ? none : hardware();
+    return forcedPortable().load(std::memory_order_relaxed) ? none : hardware();
 }
 
-void setPortable(bool on) { forcedPortable.store(on); }
-bool portable() { return forcedPortable.load(); }
+void setPortable(bool on) { forcedPortable().store(on); }
+bool portable() { return forcedPortable().load(); }
 
 void wipe(void* p, size_t n) {
     volatile uint8_t* bytes = static_cast<volatile uint8_t*>(p);

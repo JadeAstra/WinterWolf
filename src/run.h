@@ -73,6 +73,14 @@ bool windowCodePresent();
 bool tensorCodePresent();
 bool webpCodePresent();
 bool characterNamesPresent();
+#if defined(__linux__)
+// Where the part of that name starts in this ww (cmake/left_out.ld; ".wwt" and the rest), and
+// where they all end; null in a ww linked without that script. Whether an address's bytes were
+// read from the program's file (not cut from it by ww build).
+const char* partStart(const std::string& name);
+const char* partsEnd();
+bool addressInFile(const void* at);
+#endif
 bool cryptoCodePresent();  // __crypto, import Crypto's primitives
 // Whether the compiler side (and the standard library's source) is in its file: a built
 // program keeps it only where it uses Script, which compiles as the program runs (D161).

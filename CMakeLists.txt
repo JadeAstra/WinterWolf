@@ -3,7 +3,7 @@ cmake_minimum_required(VERSION 3.20)
 # M3.5 is 0.3.5, M4 is 0.4.0, M5 is 0.5.0, M6 is 0.6.0, M6.5 is 0.6.5, M6.6 is 0.6.6, M6.6.2 is
 # 0.6.6.2, M6.7 is 0.6.7, M7 is 0.7.0, M8 is 0.8.0, M9.5 (native code, docs/native-plan.html) is 0.9.5.
 # Between milestones each minor build counts up after it (the user, 2026-11-17): 0.9.5001, 0.9.5002...
-project(WinterWolf VERSION 0.9.5157 LANGUAGES CXX)
+project(WinterWolf VERSION 0.9.5156 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -243,14 +243,23 @@ if(CMAKE_CXX_COMPILER_ID STREQUAL "Clang" AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(
 endif()
 # Everything the parts make that a built program can be without goes in sections of their own,
 # which `ww build` leaves out (cmake/leave_out.cpp): their code already says so for its own
-# functions (section_compiler.h, section_window.h). On Windows with Clang, where what is built here
-# can run here; elsewhere the objects are linked as they are. The compiler side comes last in the
+# functions (section_compiler.h, section_window.h). On Windows with Clang and on Linux (2026-12-02:
+# cmake/left_out.ld puts them at the end of the code's segment there), where what is built here can
+# run here; elsewhere the objects are linked as they are. The compiler side comes last in the
 # link, after the parts its templates may be shared with, and in a run of the tool of its own.
 # Not with a sanitizer, which has each file do something as the program starts.
 set(WW_PART_OBJECTS)
 string(TOUPPER "CMAKE_CXX_FLAGS_${CMAKE_BUILD_TYPE}" flags)
 string(CONCAT flags "${CMAKE_CXX_FLAGS} " "${${flags}}")
-if(CMAKE_CXX_COMPILER_ID STREQUAL "Clang" AND CMAKE_CXX_SIMULATE_ID STREQUAL "MSVC" AND NOT CMAKE_CROSSCOMPILING AND NOT flags MATCHES "fsanitize")
+set(ww_leave_out_here OFF)
+if(NOT CMAKE_CROSSCOMPILING AND NOT flags MATCHES "fsanitize")
+  if(CMAKE_CXX_COMPILER_ID STREQUAL "Clang" AND CMAKE_CXX_SIMULATE_ID STREQUAL "MSVC")
+    set(ww_leave_out_here ON)
+  elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    set(ww_leave_out_here ON)
+  endif()
+endif()
+if(ww_leave_out_here)
   add_executable(ww_leave_out cmake/leave_out.cpp)
   set_target_properties(ww_leave_out PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/proof")
   foreach(run "ww_tensor|.wwm;ww_webp|.wwp;ww_names|.wwn;ww_crypto|.wwy;ww_window|.wwt" "ww_compiler|.wwc")
@@ -265,7 +274,7 @@ if(CMAKE_CXX_COMPILER_ID STREQUAL "Clang" AND CMAKE_CXX_SIMULATE_ID STREQUAL "MS
       if(arguments)
         list(APPEND arguments --)
       endif()
-      if(part STREQUAL "ww_compiler")
+      if(part STREQUAL "ww_compiler" AND MSVC)
         set(kept --kept "$<TARGET_FILE_DIR:ww_proof>/ww_proof.map")
         list(APPEND needs ww_proof)
       endif()
@@ -294,6 +303,10 @@ else()
 endif()
 # The core's objects first: what it and a part both make is the core's, which every program keeps.
 add_executable(ww src/main.cpp $<TARGET_OBJECTS:ww_core> ${WW_PART_OBJECTS})
+if(ww_leave_out_here AND NOT MSVC)
+  target_link_options(ww PRIVATE "LINKER:-T,${CMAKE_SOURCE_DIR}/cmake/left_out.ld")
+  set_property(TARGET ww APPEND PROPERTY LINK_DEPENDS "${CMAKE_SOURCE_DIR}/cmake/left_out.ld")
+endif()
 
 # The proof that what a built program keeps needs nothing left out of it: the core and the
 # window linked without the compiler side, and the core alone, the window's two entry points
@@ -390,6 +403,14 @@ if(MSVC)
       COMMENT "Checking what a built program leaves out"
       VERBATIM)
   endif()
+elseif(ww_leave_out_here AND ww_runs_here)
+  # On Linux: nothing of the parts runs as the program starts, and they are where `ww build` cuts
+  # them (the end of the code's segment); the proofs' links say the rest.
+  add_custom_target(ww_check_sections ALL
+    COMMAND $<TARGET_FILE:ww> --check-sections
+    DEPENDS ww ww_proof ww_proof_plain
+    COMMENT "Checking what a built program leaves out"
+    VERBATIM)
 endif()
 
 # The standard library, compiled once as the build's last step and attached to ww.exe, so
