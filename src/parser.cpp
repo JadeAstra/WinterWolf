@@ -2100,6 +2100,7 @@ StmtPtr Parser::statement() {
             // import jade.chart      jade/chart: jade.chart.Name
             // import jade.*          jade's names can be written bare, too
             // import jade as ui      ui.Name
+            // import jade.{Button, Window as Frame}   these names bare, too (D190)
             // A path that is not made of plain names goes in quotes: import "../shared/util" as util
             if (check(TokenType::String)) {
                 s->path = advance().stringValue;
@@ -2137,6 +2138,27 @@ StmtPtr Parser::statement() {
                 advance();
                 advance();
                 s->all = true;
+            } else if (check(TokenType::Dot) && peekNext().type == TokenType::LBrace) {
+                advance();
+                const Token open = advance();
+                while (!check(TokenType::RBrace)) {
+                    const Token name = expect(TokenType::Identifier, "a name to pick from the import, or '}'");
+                    PickedName p;
+                    p.line = name.line;
+                    p.col = name.col;
+                    p.name = name.text;
+                    p.as = name.text;
+                    if (check(TokenType::Identifier) && peek().text == "as") {
+                        advance();
+                        p.as = expect(TokenType::Identifier, "the name to write it by after 'as'").text;
+                    }
+                    for (const PickedName& earlier : s->picked)
+                        if (earlier.as == p.as) throw error(name, "'" + p.as + "' is picked twice");
+                    s->picked.push_back(std::move(p));
+                    if (!match(TokenType::Comma)) break;
+                }
+                expect(TokenType::RBrace, "',' or '}' after a name picked");
+                if (s->picked.empty()) throw error(open, "the braces pick no names; name some, or import its names with .*");
             }
             if (check(TokenType::Identifier) && peek().text == "as" && !peek().newlineBefore) {
                 advance();

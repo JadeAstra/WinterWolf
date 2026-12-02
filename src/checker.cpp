@@ -266,6 +266,7 @@ struct ImportInfo {
     Namespace* ns = nullptr;
     const Node* at = nullptr;  // the import, for what is reported at it
     std::string path;          // as written
+    std::vector<PickedName> picked;  // `import jade.{Button}` (D190)
 };
 
 // What a top-level name of a file stands for.
@@ -1682,13 +1683,25 @@ struct Checker::Impl {
             auto f = own->second.find(name);
             if (f != own->second.end()) return &f->second;
         }
+        // A name picked is the one meant (D190); then one that .* imports bring in, if they do not
+        // bring in two of it, which a bare use cannot tell apart (D191, twoMeanings).
+        for (const ImportInfo& imp : u.imports) {
+            const std::string* declared = imp.all ? nullptr : bareInImport(false, imp.picked, name);
+            if (declared == nullptr) continue;
+            auto ns = byNamespace.find(imp.ns);
+            if (ns == byNamespace.end()) continue;
+            auto f = ns->second.find(*declared);
+            if (f != ns->second.end()) return &f->second;
+        }
+        const GlobalSym* first = nullptr;
         for (const ImportInfo& imp : u.imports) {
             if (!imp.all) continue;
             auto ns = byNamespace.find(imp.ns);
             if (ns == byNamespace.end()) continue;
             auto f = ns->second.find(name);
-            if (f != ns->second.end()) return &f->second;
+            if (f != ns->second.end() && first == nullptr) first = &f->second;
         }
+        if (first != nullptr) return twoMeaningsOf(u, name).size() < 2 ? first : nullptr;
         if (builtinNs != nullptr && builtinNs != u.ns) {
             auto b = byNamespace.find(builtinNs);
             if (b != byNamespace.end()) {
@@ -1711,13 +1724,46 @@ struct Checker::Impl {
         return k != nullptr && k->unit != nullptr && !k->unit->prelude ? k : nullptr;
     }
 
+    // The .* imports of a file that bring in a bare name, each meaning another thing, as this file
+    // may see them: with two, the bare name is an error where it is used, and only there; the
+    // import's name in front says which (D191, the user, 2026-12-02).
+    std::vector<const ImportInfo*> twoMeaningsOf(Unit& u, const std::string& name) {
+        std::vector<const ImportInfo*> by;
+        std::vector<const GlobalSym*> meant;
+        for (const ImportInfo& imp : u.imports) {
+            if (!imp.all || imp.ns == nullptr || imp.ns == u.ns) continue;
+            auto ns = byNamespace.find(imp.ns);
+            if (ns == byNamespace.end()) continue;
+            auto f = ns->second.find(name);
+            if (f == ns->second.end() || std::find(meant.begin(), meant.end(), &f->second) != meant.end()) continue;
+            if (auto d = declaredBy.find(&f->second); d != declaredBy.end()) {
+                const uint8_t v = d->second.visibility;
+                if (v == 2 || (v == 1 && (u.ns == nullptr || imp.ns->library != u.ns->library))) continue;
+            }
+            meant.push_back(&f->second);
+            by.push_back(&imp);
+        }
+        return by;
+    }
+    std::string twoMeanings(Unit& u, const std::string& name) {
+        const std::vector<const ImportInfo*> by = twoMeaningsOf(u, name);
+        if (by.size() < 2) return "";
+        std::string text = "'" + name + "' could mean ";
+        for (size_t i = 0; i < by.size(); i++)
+            text += (i == 0 ? "" : i + 1 == by.size() ? " or " : ", ") + (by[i]->alias.empty() ? by[i]->path : by[i]->alias) + "." + name;
+        return text + ": more than one import with .* brings it in, so write which (D191)";
+    }
+
     // What to say of a bare name nothing in reach declares: where it is, if somewhere it cannot be
     // reached from here.
     std::string unknownNameMessage(const std::string& name) {
+        if (std::string two = twoMeanings(*unit, name); !two.empty()) return two;
         // Imported without .*: written after the import's name.
         for (const ImportInfo& imp : unit->imports)
             if (!imp.all && !imp.alias.empty() && findIn(imp.ns, name) != nullptr)
-                return "'" + name + "' is written " + imp.alias + "." + name + " here: the import has no .*, so its names are not in reach by themselves";
+                return "'" + name + "' is written " + imp.alias + "." + name + " here: " +
+                       (imp.picked.empty() ? "the import has no .*, so its names are not in reach by themselves"
+                                           : "the import's braces do not pick it");
         // Private to another file.
         for (const auto& [file, names] : privates)
             if (file != unit->fileKey && names.count(name) != 0) {
@@ -1923,7 +1969,8 @@ struct Checker::Impl {
             } else {
                 if (std::string advice = removedName(n); !advice.empty()) reportIn(u, a, advice);
                 else if (builtinTypeId(n) == 0 && !u.prelude && !namesValue(u, n)) {
-                    reportIn(u, a, unknownTypeName(n));
+                    const std::string two = twoMeanings(u, n);
+                    reportIn(u, a, two.empty() ? unknownTypeName(n) : two);
                     namelessAnnotations.insert(&a);  // the compiler says nothing more of it
                 }
                 return unknownType();  // a variable holding a class (`val kind = Square; x is kind`): the program finds it
@@ -11142,7 +11189,11 @@ struct Checker::Impl {
             const Node* at = nullptr;
             const ImportInfo* via = nullptr;
         };
-        auto importText = [](const ImportInfo& imp) { return "import " + imp.path + (imp.all ? ".*" : ""); };
+        auto importText = [](const ImportInfo& imp) {
+            std::string braces;
+            for (const PickedName& p : imp.picked) braces += (braces.empty() ? "" : ", ") + p.name + (p.as == p.name ? "" : " as " + p.as);
+            return "import " + imp.path + (imp.all ? ".*" : braces.empty() ? "" : ".{" + braces + "}");
+        };
         auto shortFile = [](const Unit* from) {
             const size_t slash = from->file.find_last_of("/\\");
             return slash == std::string::npos ? from->file : from->file.substr(slash + 1);
@@ -11184,15 +11235,43 @@ struct Checker::Impl {
         // Bare names.
         std::unordered_map<std::string, Source> bare;
         for (const ImportInfo& imp : u.imports) {
-            if (!imp.all || imp.ns == nullptr || imp.ns == u.ns || imp.at == nullptr) continue;
+            if ((!imp.all && imp.picked.empty()) || imp.ns == nullptr || imp.at == nullptr) continue;
             auto table = byNamespace.find(imp.ns);
-            if (table == byNamespace.end()) continue;
-            for (const auto& [name, sym] : table->second) {
+            // What it brings in bare: every name of its folder this file may see after .*, or
+            // those picked, each as this file writes it (D190). A name picked must be one of them.
+            struct Brought {
+                std::string name, declared;
+                const GlobalSym* sym;
+            };
+            std::vector<Brought> brought;
+            if (imp.all) {
+                if (imp.ns == u.ns || table == byNamespace.end()) continue;
+                for (const auto& [name, sym] : table->second) brought.push_back(Brought{name, name, &sym});
+            } else {
+                for (const PickedName& p : imp.picked) {
+                    const GlobalSym* sym = nullptr;
+                    if (table != byNamespace.end())
+                        if (auto f = table->second.find(p.name); f != table->second.end()) sym = &f->second;
+                    auto by = sym == nullptr ? declaredBy.end() : declaredBy.find(sym);
+                    if (by == declaredBy.end() || !visibleFrom(by->second.visibility, imp.ns)) {
+                        report(p, imp.path + " has no '" + p.name + "' for this file to pick" +
+                                      (by != declaredBy.end() ? ": it is internal to its library" : ""));
+                        continue;
+                    }
+                    if (imp.ns != u.ns) brought.push_back(Brought{p.as, p.name, sym});
+                }
+            }
+            for (const Brought& b : brought) {
+                const std::string& name = b.name;
+                const GlobalSym& sym = *b.sym;
                 auto by = declaredBy.find(&sym);
                 if (by == declaredBy.end() || !visibleFrom(by->second.visibility, imp.ns)) continue;
                 const Source theirs{by->second.unit, by->second.at, &imp};
-                const std::string why = "a bare use could mean either; import " + imp.path + " without .* and write " +
-                                        (imp.alias.empty() ? imp.path : imp.alias) + ". in front of its names, or give one of them another name";
+                const std::string written = imp.alias.empty() ? imp.path : imp.alias;
+                const std::string why = imp.all ? "a bare use could mean either; import " + imp.path + " without .* and write " + written +
+                                                      ". in front of its names, or give one of them another name"
+                                                : "a bare use could mean either; leave it out of the braces and write " + written + "." +
+                                                      b.declared + ", or pick it by another name: {" + b.declared + " as ...}";
                 const GlobalSym* own = nullptr;
                 if (auto p = privateNames.find(name); p != privateNames.end()) own = &p->second;
                 else if (auto f = folderNames.find(name); f != folderNames.end()) own = &f->second;
@@ -11201,8 +11280,11 @@ struct Checker::Impl {
                     if (ownBy != declaredBy.end()) clash(Source{ownBy->second.unit, ownBy->second.at, nullptr}, theirs, "'" + name + "'", "name", why);
                     continue;
                 }
+                // Two .* imports of one name are told apart where it is used (D191), and a name
+                // picked is the one meant over theirs; two picked are an error at the second.
+                if (imp.all) continue;
                 auto [before, added] = bare.emplace(name, theirs);
-                if (!added && before->second.via->ns != imp.ns && before->second.at != theirs.at)
+                if (!added && before->second.at != theirs.at)
                     clash(before->second, theirs, "'" + name + "'", "name", why);
             }
         }
@@ -12427,7 +12509,7 @@ std::string Checker::summaryFacts(const std::string& fileKey) {
 }
 
 void Checker::addImport(const std::string& fileKey, const std::string& alias, bool all, Namespace* ns, const Node* at,
-                        const std::string& path) {
+                        const std::string& path, const std::vector<PickedName>& picked) {
     auto found = impl_->unitsByKey.find(fileKey);
     Unit* u;
     if (found == impl_->unitsByKey.end()) {
@@ -12440,7 +12522,7 @@ void Checker::addImport(const std::string& fileKey, const std::string& alias, bo
     } else {
         u = found->second;
     }
-    u->imports.push_back(ImportInfo{alias, all, ns, at, path});
+    u->imports.push_back(ImportInfo{alias, all, ns, at, path, picked});
 }
 
 const FunctionDecl* Checker::formRoot(const FunctionDecl& method) { return impl_->formRoot(method); }

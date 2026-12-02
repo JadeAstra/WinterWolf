@@ -108,7 +108,7 @@ public:
 
     // An `import` in a file: what it imports, and how the file reaches it.
     void addImport(const std::string& fileKey, const std::string& alias, bool all, Namespace* ns, const Node* at = nullptr,
-                   const std::string& path = "");
+                   const std::string& path = "", const std::vector<PickedName>& picked = {});
 
     // Checks what was added since the last run: what a file uses must have been added by
     // then. Diagnostics are in the order found, without repeats.

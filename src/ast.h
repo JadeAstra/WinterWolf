@@ -530,6 +530,22 @@ struct WhenExpr : Expr {
     WhenExpr() : Expr(ExprKind::When) {}
 };
 
+// A name picked by `import Shapes.{Circle, area as shapeArea}` (D190): as its folder declares
+// it, and as the file writes it (the same unless renamed with `as`); where it is written.
+struct PickedName : Node {
+    std::string name, as;
+    bool operator==(const PickedName& o) const { return name == o.name && as == o.as; }
+};
+
+// What a bare name written in a file stands for in an import's folder: itself after .*, the
+// name it was picked as (D190), or null when the import brings in no bare name of that.
+inline const std::string* bareInImport(bool all, const std::vector<PickedName>& picked, const std::string& bare) {
+    if (all) return &bare;
+    for (const PickedName& p : picked)
+        if (p.as == bare) return &p.name;
+    return nullptr;
+}
+
 struct ImportStmt : Stmt {
     std::string path;
 
@@ -539,6 +555,9 @@ struct ImportStmt : Stmt {
 
     // `import jade.*`: its names can be written bare as well.
     bool all = false;
+
+    // `import jade.{Button, Window as Frame}`: these of its names can be written bare (D190).
+    std::vector<PickedName> picked;
     ImportStmt() : Stmt(StmtKind::Import) {}
 };
 

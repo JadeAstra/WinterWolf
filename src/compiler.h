@@ -290,6 +290,7 @@ private:
         Namespace* ns;
         std::string alias, path;
         bool all;
+        std::vector<PickedName> picked;
     };
     std::vector<ShellImport> shellImports_;
     void check();
@@ -311,6 +312,8 @@ private:
     void prefetch(const std::vector<std::pair<std::string, std::string>>& files);  // key and name
     bool findImport(const std::string& path, const std::string& fromDirectory, const std::string& file,
                     std::string& found, bool& folder) const;
+    // Why an import could mean more than one thing (D189), or nothing where it means one.
+    std::string importClash(const std::string& path, const std::string& fromDirectory, const std::string& file) const;
     void gather(const std::string& key, const std::string& name, const std::string& directory,
                 const std::vector<StmtPtr>& statements, Namespace* ns, bool prelude);
     FunctionProto* compileStatements(const std::vector<StmtPtr>& statements, const std::string& name,

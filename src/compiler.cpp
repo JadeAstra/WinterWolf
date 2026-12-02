@@ -1084,6 +1084,7 @@ private:
         std::string alias;  // what its names are written after: jade.Name, or ui.Name after `as ui`
         std::string path;   // as written, for messages
         bool all;           // `import jade.*`: its names can be written bare
+        std::vector<PickedName> picked;  // `import jade.{Button}`: these can (D190)
     };
     std::vector<Import> imports_;
     const std::string homeFile_;  // the file compiled, whatever code is copied into it
@@ -1116,11 +1117,11 @@ private:
 public:
     // The shell's imports, which last from one input to the next.
     void useImports(const std::vector<CompilerSession::ShellImport>& earlier) {
-        for (const auto& i : earlier) imports_.push_back(Import{i.ns, i.alias, i.path, i.all});
+        for (const auto& i : earlier) imports_.push_back(Import{i.ns, i.alias, i.path, i.all, i.picked});
     }
     std::vector<CompilerSession::ShellImport> importsNow() const {
         std::vector<CompilerSession::ShellImport> now;
-        for (const Import& i : imports_) now.push_back({i.ns, i.alias, i.path, i.all});
+        for (const Import& i : imports_) now.push_back({i.ns, i.alias, i.path, i.all, i.picked});
         return now;
     }
 
@@ -1574,7 +1575,7 @@ private:
         body.ns = info.prelude ? session_.builtins_ : info.ns != nullptr ? info.ns : ns_;
         auto imported = session_.fileImports_.find(info.fileKey);
         if (imported != session_.fileImports_.end())
-            for (const auto& i : imported->second) body.imports.push_back(Import{i.ns, i.alias, i.path, i.all});
+            for (const auto& i : imported->second) body.imports.push_back(Import{i.ns, i.alias, i.path, i.all, i.picked});
         body.cls = frame.cls.get();
         if (receiver >= 0) {
             if (info.owner != nullptr) body.thisSlot = slotOf(receiver);
@@ -2491,16 +2492,25 @@ private:
         if (auto it = mine.find(name); it != mine.end()) return &it->second;
         if (auto it = ns_->names.find(name); it != ns_->names.end() && it->second.declared) return &it->second;
 
+        // A name picked is the one meant (D190); then one of the .* imports, if only one of them
+        // brings it in (D191). Without .* or braces an import's names are reached through its own.
+        for (const Import& import : imports_) {
+            const std::string* declared = import.all ? nullptr : bareInImport(false, import.picked, name);
+            if (declared == nullptr) continue;
+            auto it = import.ns->names.find(*declared);
+            if (it != import.ns->names.end() && visibleFrom(it->second, *import.ns)) return &it->second;
+        }
         GlobalName* found = nullptr;
         const Import* source = nullptr;
         for (const Import& import : imports_) {
-            if (!import.all) continue;  // without .* its names are only reached through its own
+            if (!import.all) continue;
             auto it = import.ns->names.find(name);
             if (it == import.ns->names.end() || !visibleFrom(it->second, *import.ns)) continue;
             if (found != nullptr && found != &it->second && quiet) return found;  // reported where the name is used
             if (found != nullptr && found != &it->second)
-                throw error(at, "'" + name + "' is declared by both " + source->path + " and " + import.path +
-                                    "; say which, as in " + (import.alias.empty() ? "x" : import.alias) + "." + name);
+                throw error(at, "'" + name + "' could mean " + (source->alias.empty() ? source->path : source->alias) + "." + name + " or " +
+                                    (import.alias.empty() ? import.path : import.alias) + "." + name +
+                                    ": more than one import with .* brings it in, so write which (D191)");
             found = &it->second;
             source = &import;
         }
@@ -2867,7 +2877,7 @@ public:
             const auto& s = static_cast<const ImportStmt&>(*stmt);
             std::vector<int> modules;
             Namespace* imported = session_.importModule(s.path, directory_, file_, s, modules);
-            imports_.push_back(Import{imported, s.alias, s.path, s.all});
+            imports_.push_back(Import{imported, s.alias, s.path, s.all, s.picked});
         }
         for (const StmtPtr& stmt : statements) {
             if (stmt->kind != StmtKind::Var) continue;
@@ -4353,7 +4363,7 @@ private:
                 }
                 // From here on this file reaches what it imported by the import's name, and with
                 // .* by bare names as well. A file of its own folder shares its names anyway.
-                if (s.alias.empty() && !s.all && imported != ns_)
+                if (s.alias.empty() && !s.all && s.picked.empty() && imported != ns_)
                     throw error(s, "'" + s.path + "' gives no name to reach its contents by; add one (import \"" + s.path +
                                        "\" as name) or import its names with .*");
                 if (!s.alias.empty()) {
@@ -4363,8 +4373,8 @@ private:
                 }
                 bool known = false;
                 for (const Import& earlier : imports_)
-                    known = known || (earlier.ns == imported && earlier.alias == s.alias && earlier.all == s.all);
-                if (!known) imports_.push_back(Import{imported, s.alias, s.path, s.all});
+                    known = known || (earlier.ns == imported && earlier.alias == s.alias && earlier.all == s.all && earlier.picked == s.picked);
+                if (!known) imports_.push_back(Import{imported, s.alias, s.path, s.all, s.picked});
                 break;
             }
 
@@ -9655,6 +9665,118 @@ bool CompilerSession::findImport(const std::string& path, const std::string& fro
     return false;
 }
 
+// Two names the same but for the case of their ASCII letters.
+static bool sameNameAnyCase(const fs::path::string_type& a, const fs::path::string_type& b) {
+    if (a.size() != b.size()) return false;
+    for (size_t i = 0; i < a.size(); i++) {
+        auto x = a[i], y = b[i];
+        if (x >= 'A' && x <= 'Z') x = static_cast<decltype(x)>(x - 'A' + 'a');
+        if (y >= 'A' && y <= 'Z') y = static_cast<decltype(y)>(y - 'A' + 'a');
+        if (x != y) return false;
+    }
+    return true;
+}
+
+// What the plain names `parts` could lead to in `place`, the case of each not looked at (a
+// folder jade is Jade, on every system): each file (as written, or with .ww added) and folder,
+// as it is named there ("jade/" for a folder) and by its canonical path; `self` passed over.
+static void namedIn(const fs::path& place, const std::vector<fs::path::string_type>& parts, const fs::path& self,
+                    std::vector<std::pair<std::string, std::string>>& out) {
+    std::vector<std::pair<fs::path, std::string>> folders{{place, ""}};
+    for (size_t i = 0; i < parts.size() && !folders.empty(); i++) {
+        const bool last = i + 1 == parts.size();
+        fs::path::string_type withExtension = parts[i];
+        withExtension += fs::path(".ww").native();
+        std::vector<std::pair<fs::path, std::string>> next;
+        for (const auto& [folder, shown] : folders) {
+            const Listing* listing = listingOf(folder);
+            if (listing == nullptr || !listing->read) continue;
+            for (const auto& [folded, entry] : listing->entries) {
+                const fs::path at = folder / entry.first;
+                const int kind = entry.second != 0 ? entry.second : pathKind(at);
+                const std::string name = shown + fs::path(entry.first).string();
+                if (kind == 2 && sameNameAnyCase(entry.first, parts[i])) {
+                    if (last) out.emplace_back(name + "/", fileKeyOf(at));
+                    else next.emplace_back(at, name + "/");
+                } else if (last && kind == 1 && (sameNameAnyCase(entry.first, parts[i]) || sameNameAnyCase(entry.first, withExtension))) {
+                    std::error_code ec;
+                    if (canonicalPath(at, ec) != self) out.emplace_back(name, fileKeyOf(at));
+                }
+            }
+        }
+        folders = std::move(next);
+    }
+}
+
+// An import means one thing (D189, the user, 2026-12-02): a file and a folder of its name side by
+// side, or one of the program's own and a library of its name, the case of their names not looked
+// at, are an error at the import, so that it never quietly means the one that happens to be found
+// first. A file is not among what it may mean itself (pages.ww's `import pages.*` is its folder,
+// as findImport has it), and a library found again in a later library folder is the same library
+// (a lib folder beside ww.exe is how ww's own is replaced). Paths in quotes that are not plain
+// names (../shared/util) are not looked at.
+std::string CompilerSession::importClash(const std::string& path, const std::string& fromDirectory, const std::string& file) const {
+    std::vector<fs::path::string_type> parts;
+    for (const fs::path& part : fs::path(path)) {
+        const std::string text = part.string();
+        if (text.empty() || text == "." || text == ".." || part.is_absolute() || part.has_root_name() || text == "/" || text == "\\") return "";
+        parts.push_back(part.native());
+    }
+    if (parts.empty()) return "";
+    std::error_code ec;
+    const fs::path self = canonicalPath(fs::path(fromDirectory) / fs::path(file), ec);
+    std::vector<std::pair<std::string, std::string>> here, library;
+    namedIn(fs::path(fromDirectory), parts, self, here);
+    for (const std::string& folder : libraryPaths) {
+        std::vector<std::pair<std::string, std::string>> found;
+        namedIn(fs::path(folder), parts, self, found);
+        if (!found.empty()) {
+            library = std::move(found);
+            break;  // the first library folder that has it: the others' are what it replaces
+        }
+    }
+    // Each thing once: the program's own folder may be in a library folder, or be one.
+    std::vector<std::string> said, keys, quoted;
+    bool libraryToo = false;
+    auto add = [&](const std::pair<std::string, std::string>& one, bool ofLibrary) {
+        if (std::find(keys.begin(), keys.end(), one.second) != keys.end()) return;
+        keys.push_back(one.second);
+        if (ofLibrary) libraryToo = true;
+        else quoted.push_back("import \"" + one.first + "\"");
+        std::string what = one.first.back() == '/' ? "the folder " + one.first : "the file " + one.first;
+        if (ofLibrary) what = "the library " + one.first.substr(0, one.first.size() - (one.first.back() == '/' ? 1 : 0));
+        said.push_back(what);
+    };
+    // In one order on every system: a folder's listing comes in its own.
+    std::sort(here.begin(), here.end(), [](const auto& a, const auto& b) {
+        std::string x = a.first, y = b.first;
+        for (char& c : x) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        for (char& c : y) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        return x < y;
+    });
+    for (const auto& one : here) add(one, false);
+    for (const auto& one : library) add(one, true);
+    if (said.size() < 2) return "";
+    // The path as written: shop.items, or in quotes where it is not plain names.
+    std::string written = path;
+    bool plain = true;
+    for (char& c : written) {
+        if (c == '/') c = '.';
+        else if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_')) plain = false;
+    }
+    std::string text = "'import " + (plain ? written : "\"" + path + "\"") + "' could mean ";
+    for (size_t i = 0; i < said.size(); i++) text += (i == 0 ? "" : i + 1 == said.size() ? " or " : ", ") + said[i];
+    // Its own of one name are told apart by a path in quotes; the library is reached only once
+    // the program's own is called otherwise.
+    if (libraryToo) {
+        text += ": an import means one thing (D189); rename yours";
+    } else {
+        text += ": an import means one thing (D189); say which in quotes: ";
+        for (size_t i = 0; i < quoted.size(); i++) text += (i == 0 ? "" : i + 1 == quoted.size() ? " or " : ", ") + quoted[i];
+    }
+    return text;
+}
+
 // Before any of a program is compiled: a file and everything it imports, each parsed once and
 // handed to the checker, which then checks them together (M6.5 part 3), so that compiling
 // can use what it worked out. A module that cannot be found is reported here; one that cannot
@@ -9682,6 +9804,7 @@ void CompilerSession::gather(const std::string& key, const std::string& name, co
         // every name it would have given was reported missing first, page after page, and the
         // cause only after them, as compiling reached the import.
         if (!findImport(s.path, directory, name, found, folder)) throw CompileError(name, s.line, s.col, "cannot find module '" + s.path + "'");
+        if (std::string clash = importClash(s.path, directory, name); !clash.empty()) throw CompileError(name, s.line, s.col, clash);
         if (!importAllowed(found))
             throw CompileError(name, s.line, s.col, "a safe script imports only files of its own folder and the libraries ww carries, not '" + s.path + "'");
         if (folder) {
@@ -9721,7 +9844,7 @@ void CompilerSession::gather(const std::string& key, const std::string& name, co
             if (std::vector<StmtPtr>* parsed = parseFile(fileKey, fileKey, canonical.filename().string()))
                 gather(fileKey, canonical.filename().string(), parent, *parsed, imported, false);
         }
-        checker->addImport(key, s.alias, s.all, imported, &s, s.path);
+        checker->addImport(key, s.alias, s.all, imported, &s, s.path, s.picked);
     }
 }
 
@@ -10140,7 +10263,7 @@ void rewriteHostImports(std::vector<StmtPtr>& statements, const std::unordered_s
         if (st->kind != StmtKind::Import) continue;
         const auto& imp = static_cast<const ImportStmt&>(*st);
         if (hostModules.count(imp.path) == 0) continue;
-        if (imp.all) throw CompileError(unitName, imp.line, imp.col, "the host's module " + imp.path + " is imported by its name: import " + imp.path);
+        if (imp.all || !imp.picked.empty()) throw CompileError(unitName, imp.line, imp.col, "the host's module " + imp.path + " is imported by its name: import " + imp.path);
         const std::string as = imp.alias.empty() ? imp.path : imp.alias;
         std::vector<StmtPtr> made = parseSource("private val " + as + " : any = __hostModulesOf[\"" + imp.path + "\"] as any", unitName);
         made[0]->line = imp.line;
@@ -10579,6 +10702,7 @@ Namespace* CompilerSession::importModule(const std::string& path, const std::str
     bool folder = false;
     if (!findImport(path, fromDirectory, file, found, folder))
         throw CompileError(file, at.line, at.col, "cannot find module '" + path + "'");
+    if (std::string clash = importClash(path, fromDirectory, file); !clash.empty()) throw CompileError(file, at.line, at.col, clash);
     if (!importAllowed(found))
         throw CompileError(file, at.line, at.col, "a safe script imports only files of its own folder and the libraries ww carries, not '" + path + "'");
     if (folder) {
