@@ -1370,11 +1370,18 @@ struct Index {
     Reg r;
     int64_t k;
     bool isK;
+    bool proven = false;  // within the list, proven before its loop (emitter plan part 10): not checked
 };
 Index byReg(Reg r) { return Index{r, 0, false}; }
 Index byK(int64_t k) { return Index{noReg, k, true}; }
+// The step's index, not checked where the step says it was proven within the list (Step::proven).
+Index checked(const Step& st, Index ix) {
+    ix.proven = st.proven;
+    return ix;
+}
 // Out where the index is not under the count in `count` (unsigned: a negative one never is).
 void indexUnderReg(Encoder& e, Reg count, const Index& ix) {
+    if (ix.proven) return;
     if (!ix.isK) {
         e.cmp(ix.r, count);
         e.jump(HS, exit());
@@ -1391,6 +1398,7 @@ void indexUnderReg(Encoder& e, Reg count, const Index& ix) {
 }
 // The same against a count in memory (read into x17).
 void indexUnder(Encoder& e, const Mem& count, const Index& ix) {
+    if (ix.proven) return;
     if (ix.isK && ix.k < 0) {
         e.jump(exit());
         return;
@@ -1415,9 +1423,9 @@ bool heldFloat(Encoder& e, const Step& st, const EmitPlace& p, const Index& ix, 
     else e.loadD(F(st, 0), m);
     return true;
 }
-STEP(hidxf) { return heldFloat(e, st, p, byReg(I(st, 1)), false); }
+STEP(hidxf) { return heldFloat(e, st, p, checked(st, byReg(I(st, 1))), false); }
 STEP(hidxfk) { return heldFloat(e, st, p, byK(st.ki), false); }
-STEP(hsetf) { return heldFloat(e, st, p, byReg(I(st, 1)), true); }
+STEP(hsetf) { return heldFloat(e, st, p, checked(st, byReg(I(st, 1))), true); }
 // ia = the item: a byte where word 3 is 3 (bytes), an int otherwise.
 bool heldWhole(Encoder& e, const Step& st, const EmitPlace& p, const Index& ix) {
     const int bytes = e.label(), done = e.label();
@@ -1433,11 +1441,29 @@ bool heldWhole(Encoder& e, const Step& st, const EmitPlace& p, const Index& ix) 
     e.bind(done);
     return true;
 }
-STEP(hidxw) { return heldWhole(e, st, p, byReg(I(st, 1))); }
+STEP(hidxw) { return heldWhole(e, st, p, checked(st, byReg(I(st, 1)))); }
 STEP(hidxwk) { return heldWhole(e, st, p, byK(st.ki)); }
+// A loop's bounds checked once before it (emitter plan part 10): ia = a held list's size, how many may be read
+// (ww_slot2 1) or changed (2); leaving unless ia >= K, or unless ia <= ib.
+STEP(hsizew) {
+    e.load(I(st, 0), heldWord(e, p, st, static_cast<int>(st.slot2)));
+    return true;
+}
+STEP(chkgek) {
+    (void)p;
+    cmpKs(e, I(st, 0), st.ki);
+    e.jump(LT, exit());
+    return true;
+}
+STEP(chkle) {
+    (void)p;
+    e.cmp(I(st, 0), I(st, 1));
+    e.jump(GT, exit());
+    return true;
+}
 // The item = ia: a byte into bytes (checked to be one where `check`), an int otherwise.
 bool heldSetWhole(Encoder& e, const Step& st, const EmitPlace& p, bool check) {
-    const Index ix = byReg(I(st, 1));
+    const Index ix = checked(st, byReg(I(st, 1)));
     const Reg a = I(st, 0);
     const int bytes = e.label(), done = e.label();
     indexUnder(e, heldWord(e, p, st, 2), ix);
@@ -1460,7 +1486,7 @@ STEP(hsetwi) { return heldSetWhole(e, st, p, true); }
 STEP(hsetwb) { return heldSetWhole(e, st, p, false); }
 // The flag = a bool item (a byte, 0 or 1); a bool item = the flag.
 STEP(hidxbool) {
-    const Index ix = byReg(I(st, 0));
+    const Index ix = checked(st, byReg(I(st, 0)));
     indexUnder(e, heldWord(e, p, st, 1), ix);
     e.load(kScratch, heldWord(e, p, st, 0));
     e.loadByte(kScratch, itemAt(e, kScratch, ix, 1));
@@ -1469,7 +1495,7 @@ STEP(hidxbool) {
     return true;
 }
 STEP(hsetbool) {
-    const Index ix = byReg(I(st, 0));
+    const Index ix = checked(st, byReg(I(st, 0)));
     indexUnder(e, heldWord(e, p, st, 2), ix);
     e.load(kScratch, heldWord(e, p, st, 0));
     e.addImm(Enc::Subs, zr, kFlag, 0);
@@ -2472,7 +2498,7 @@ constexpr Family kFamilies[] = {
     {"absf", absf}, {"absi", absi}, {"addf", addf}, {"addfk", addfk}, {"addfkr", addfkr}, {"addi", addi},
     {"addik", addik}, {"addikr", addikr}, {"addwi", addwi}, {"addwik", addwik}, {"andi", andi}, {"andik", andik},
     {"boxb", boxb}, {"boxc", boxc}, {"boxf", boxf}, {"boxi", boxi}, {"ceili", ceili}, {"cellc", cellc}, {"cellk", cellk}, {"cellv", cellv}, {"chkbyk", chkbyk}, {"chkbyte", chkbyte},
-    {"chkdivi", chkdivi}, {"chkf", chkf}, {"chki", chki}, {"chkint", chkint}, {"chklist", chklist}, {"chkshift", chkshift},
+    {"chkdivi", chkdivi}, {"chkf", chkf}, {"chkgek", chkgek}, {"chki", chki}, {"chkint", chkint}, {"chkle", chkle}, {"chklist", chklist}, {"chkshift", chkshift},
     {"clsflag", clsflag}, {"clsis", clsis}, {"copyslot", copyslot}, {"count", count}, {"ctxk", ctxk}, {"ctxlf", ctxlf}, {"ctxli", ctxli},
     {"ctxsf", ctxsf}, {"ctxsi", ctxsi}, {"cvtfi", cvtfi}, {"cvtif", cvtif}, {"deci", deci}, {"divf", divf},
     {"divfk", divfk}, {"divfkr", divfkr}, {"divi", divi}, {"divik", divik}, {"eqff", eqff}, {"eqfk", eqfk},
@@ -2484,7 +2510,7 @@ constexpr Family kFamilies[] = {
     {"hidxp2i", hidxp2i}, {"hidxp2w", hidxp2w}, {"hidxpb", hidxpb}, {"hidxpf", hidxpf}, {"hidxpi", hidxpi}, {"hidxw", hidxw},
     {"hidxwk", hidxwk}, {"hiref", hiref}, {"homecopy", homecopy}, {"homelf", homelf}, {"homeli", homeli}, {"homesf", homesf}, {"homesi", homesi},
     {"hsetbool", hsetbool}, {"hsetf", hsetf}, {"hsetnb16s", hsetnb16s}, {"hsetnb16u", hsetnb16u}, {"hsetnb32s", hsetnb32s}, {"hsetnb32u", hsetnb32u},
-    {"hsetni16s", hsetni16s}, {"hsetni16u", hsetni16u}, {"hsetni32s", hsetni32s}, {"hsetni32u", hsetni32u}, {"hsetwb", hsetwb}, {"hsetwi", hsetwi},
+    {"hsetni16s", hsetni16s}, {"hsetni16u", hsetni16u}, {"hsetni32s", hsetni32s}, {"hsetni32u", hsetni32u}, {"hsetwb", hsetwb}, {"hsetwi", hsetwi}, {"hsizew", hsizew},
     {"hvalpb", hvalpb}, {"hvalpf", hvalpf}, {"hvalph", hvalph}, {"hvalpi", hvalpi}, {"hvalpw", hvalpw}, {"idxf", idxf},
     {"idxfk", idxfk}, {"idxw", idxw}, {"idxwk", idxwk}, {"inci", inci}, {"inl", inl}, {"inroom", inroom}, {"isnull", isnull}, {"iterf", iterf},
     {"iteri", iteri}, {"iterv", iterv}, {"jeqii", jeqii}, {"jeqik", jeqik}, {"jfalse", jfalse}, {"jgeii", jgeii},

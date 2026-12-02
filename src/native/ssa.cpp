@@ -870,7 +870,7 @@ Mode mode() {
 namespace {
 // What WW_SSA_STATS tells as the program ends: the graphs made, their sizes, and why the rest were not.
 struct Tally {
-    long made = 0, refused = 0, wrong = 0, allocated = 0, unallocated = 0, wrongCode = 0, emitted = 0;
+    long made = 0, refused = 0, wrong = 0, allocated = 0, unallocated = 0, wrongCode = 0, emitted = 0, unwritten = 0;
     size_t spilled = 0, moves = 0;
     Size size;
     std::map<std::string, long> why;
@@ -885,7 +885,7 @@ struct Tally {
         std::fprintf(out, "ssa: %ld graphs made (%zu blocks, %zu values, %zu phis, %zu frame states), %ld refused, %ld wrong\n", made, size.blocks, size.values,
                      size.phis, size.states, refused, wrong);
         if (allocated + unallocated > 0)
-            std::fprintf(out, "  registers given %ld (%zu values in cells, %zu moves), refused %ld, code wrong %ld; %ld regions made\n", allocated, spilled, moves, unallocated, wrongCode, emitted);
+            std::fprintf(out, "  registers given %ld (%zu values in cells, %zu moves), refused %ld, code wrong %ld; %ld regions made, %ld not written\n", allocated, spilled, moves, unallocated, wrongCode, emitted, unwritten);
         for (const auto& [w, count] : why) std::fprintf(out, "  %ld: %s\n", count, w.c_str());
         if (toFile) std::fclose(out);
     }
@@ -990,7 +990,15 @@ std::vector<std::pair<uint32_t, void*>> make(const Region& r, bool dumping, std:
         for (const std::string& s : steps) std::fprintf(stderr, "%s ", s.c_str());
         std::fprintf(stderr, "\n");
     }
-    if (!ways.empty()) tally.emitted++;
+    if (!ways.empty()) {
+        tally.emitted++;
+    } else {
+        // (Its code not written: a step no encoder knows by the name it was given, or no code memory. The first tier's
+        // then runs, slower and with nothing said: part 10's first try named a step's registers wrong, three
+        // regions three times slower. Said where the code is checked.)
+        tally.unwritten++;
+        if (checking || show) std::fprintf(stderr, "ssa %s: its code could not be written\n", r.name.c_str());
+    }
     return ways;
 }
 

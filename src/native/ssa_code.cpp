@@ -35,6 +35,7 @@ std::vector<std::pair<uint32_t, void*>> emit(const Graph& g, const Code& c, std:
         st.slot = s.slot;
         st.slot2 = s.slot2;
         st.ret = s.ret;
+        st.proven = s.proven;
     };
     for (const Piece& pc : c.pieces) {
         a.at(label.at(pc.label));

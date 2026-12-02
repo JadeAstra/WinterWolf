@@ -492,6 +492,7 @@ public:
         int left = numberValues();
         left += dropUnread();
         left += hoist();
+        left += uncheckFitting();
         return left;
     }
 
@@ -523,11 +524,12 @@ private:
                 else before.push_back(p);
             }
             if (latches.empty() || before.size() != 1) continue;
-            int entry = before[0];
+            int entry = before[0], testsBlock = -1;
             if (g_.blocks[static_cast<size_t>(entry)].kind != BlockKind::Entry) {
                 const Block& tests = g_.blocks[static_cast<size_t>(entry)];
                 if (tests.kind != BlockKind::Code || tests.preds.size() != 1 || !writesNothing(tests)) continue;
                 entry = tests.preds[0];
+                testsBlock = before[0];
                 if (g_.blocks[static_cast<size_t>(entry)].kind != BlockKind::Entry || g_.blocks[static_cast<size_t>(entry)].succs.size() != 1) continue;
             }
             if (g_.blocks[static_cast<size_t>(entry)].succs.size() != 1) continue;
@@ -546,9 +548,331 @@ private:
             }
             if (!closed) continue;
             moved += hoistFrom(static_cast<int>(h), entry, latches, in);
+            moved += proveBounds(static_cast<int>(h), entry, testsBlock, latches, in);
         }
         return moved;
     }
+    // ---- Overflow checks where the result fits (part 10.3) ----
+
+    // The range of each whole number value where it is known without a loop's phis (a constant, a value masked by
+    // a constant, a shift right, a size, and what checked or wrapping steps with a constant make of those); a checked
+    // add, subtract or multiply by a constant whose result is then known to fit made the wrapping one, its way out
+    // dropped.
+    int uncheckFitting() {
+        static const bool on = [] {
+            const char* asked = std::getenv("WW_FITS");
+            return asked == nullptr || std::string(asked) != "0";
+        }();
+        if (!on) return 0;
+        struct Range {
+            bool known = false;
+            __int128 lo = 0, hi = 0;
+        };
+        std::vector<Range> range(g_.values.size());
+        const __int128 kMin = INT64_MIN, kMax = INT64_MAX;
+        auto of = [&](int v) -> Range { return v >= 0 && static_cast<size_t>(v) < range.size() ? range[static_cast<size_t>(v)] : Range{}; };
+        int unchecked = 0;
+        for (const int b : g_.rpo) {
+            for (const int id : g_.blocks[static_cast<size_t>(b)].nodes) {
+                Node& n = g_.nodes[static_cast<size_t>(id)];
+                if (n.kind != NodeKind::Step || n.step == nullptr || n.defs.size() != 1) continue;
+                if (static_cast<size_t>(n.defs[0]) >= range.size()) continue;
+                const std::string& s = n.step->stem;
+                const __int128 k = n.step->ki;
+                Range r;
+                const Range a = n.uses.empty() ? Range{} : of(n.uses[0]);
+                if (s == "setik") {
+                    r = Range{true, k, k};
+                } else if (s == "movi") {
+                    r = a;
+                } else if (s == "andik" && k >= 0) {
+                    r = Range{true, 0, a.known && a.lo >= 0 ? std::min(a.hi, k) : k};
+                } else if (s == "ushrik" && k > 0 && k < 64) {
+                    r = Range{true, 0, (static_cast<__int128>(1) << (64 - static_cast<int>(k))) - 1};
+                } else if ((s == "shrik") && a.known && k >= 0 && k < 64) {
+                    r = Range{true, a.lo >> static_cast<int>(k), a.hi >> static_cast<int>(k)};
+                } else if (s == "sizew" || s == "hsizew") {
+                    r = Range{true, 0, kMax};
+                } else if (a.known && (s == "addik" || s == "waddik" || s == "subik" || s == "wsubik" || s == "mulik" || s == "wmulik")) {
+                    __int128 lo, hi;
+                    if (s == "addik" || s == "waddik") {
+                        lo = a.lo + k;
+                        hi = a.hi + k;
+                    } else if (s == "subik" || s == "wsubik") {
+                        lo = a.lo - k;
+                        hi = a.hi - k;
+                    } else {
+                        // (Products of bounds of at most 2^63 by a constant of at most 2^63 fit in 127 bits.)
+                        lo = std::min(a.lo * k, a.hi * k);
+                        hi = std::max(a.lo * k, a.hi * k);
+                    }
+                    if (lo >= kMin && hi <= kMax) {
+                        r = Range{true, lo, hi};
+                        // A checked one whose result fits: the wrapping one, nothing checked.
+                        if ((s == "addik" || s == "subik" || s == "mulik") && n.exitState >= 0 && n.step->named.size() == 2) {
+                            Step w = *n.step;
+                            w.stem = "w" + s;
+                            w.exit = -1;
+                            g_.ownSteps.push_back(std::move(w));
+                            n.step = &g_.ownSteps.back();
+                            FrameState& old = g_.states[static_cast<size_t>(n.exitState)];
+                            old.uses.clear();
+                            old.node = -1;
+                            n.exitState = -1;
+                            unchecked++;
+                        }
+                    }
+                }
+                range[static_cast<size_t>(n.defs[0])] = r;
+            }
+        }
+        static const bool traced = std::getenv("WW_TRACE_CLEAN") != nullptr;
+        if (traced && unchecked > 0) std::fprintf(stderr, "clean %s: %d overflow checks left out where the result fits\n", r_.name.c_str(), unchecked);
+        return unchecked;
+    }
+
+    // ---- Bounds checked once before a loop (part 10) ----
+
+    // A step of the graph's own appended to block `b`: its values made new (registers `defs` of its step), reading
+    // `uses`; leaving, where `leaves`, as part 9.4's steps do (the frame as it came, a miss).
+    int appendStep(int b, Step s, const std::vector<int>& uses, bool leaves, int entry) {
+        g_.ownSteps.push_back(std::move(s));
+        const Step& st = g_.ownSteps.back();
+        Node n;
+        n.kind = NodeKind::Step;
+        n.block = b;
+        n.step = &st;
+        n.uses = uses;
+        const int id = static_cast<int>(g_.nodes.size());
+        for (const Reg& d : st.defs) {
+            g_.values.push_back(Value{d, id});
+            n.defs.push_back(static_cast<int>(g_.values.size()) - 1);
+        }
+        if (leaves) {
+            FrameState fs;
+            fs.exit = backExit(entry);
+            fs.node = id;
+            g_.states.push_back(std::move(fs));
+            n.exitState = static_cast<int>(g_.states.size()) - 1;
+        }
+        g_.nodes.push_back(std::move(n));
+        g_.blocks[static_cast<size_t>(b)].nodes.push_back(id);
+        return id;
+    }
+    // The way out of the graph's own back to the VM at a way in, the frame as it came (a miss).
+    std::map<int, const Exit*> backs_;
+    const Exit* backExit(int entry) {
+        auto found = backs_.find(entry);
+        if (found != backs_.end()) return found->second;
+        const Entry& way = r_.entries[static_cast<size_t>(g_.blocks[static_cast<size_t>(entry)].entry)];
+        Exit e;
+        e.at = way.at;
+        e.top = way.top;
+        e.miss = true;
+        g_.ownExits.push_back(std::move(e));
+        backs_[entry] = &g_.ownExits.back();
+        return backs_[entry];
+    }
+    int nextReg_ = -7000000;  // (registers of the pass's own, below part 9.2's)
+    Reg ownReg() { return Reg{nextReg_--, Int}; }
+    static Step made(const char* stem, std::vector<Reg> named, std::vector<Reg> uses, std::vector<Reg> defs, int64_t ki = 0, int64_t slot = 0,
+                     int64_t slot2 = 0) {
+        Step s;
+        s.stem = stem;
+        s.named = std::move(named);
+        s.uses = std::move(uses);
+        s.defs = std::move(defs);
+        s.ki = ki;
+        s.slot = slot;
+        s.slot2 = slot2;
+        return s;
+    }
+    const Node* defOf(int v) const {
+        const int d = g_.values[static_cast<size_t>(v)].def;
+        return d >= 0 ? &g_.nodes[static_cast<size_t>(d)] : nullptr;
+    }
+    bool isStep(const Node* n, const char* stem) const { return n != nullptr && n->kind == NodeKind::Step && n->step != nullptr && n->step->stem == stem; }
+
+    // A loop entered through a block of tests (`tests`, skipping it where its count is 0 or less) whose head has a
+    // count going down by one to 0 and a counter going up by one beside it: each round the counter is between its
+    // value as the loop starts and that plus the count less one. Each held list read or written by the counter plus
+    // a constant in a step that runs every round: the lowest and highest such index checked against the list once,
+    // before the loop, and those steps then checking nothing; the index's own arithmetic then unchecked.
+    int proveBounds(int head, int entry, int tests, const std::vector<int>& latches, const std::vector<char>& in) {
+        static const bool on = [] {
+            const char* asked = std::getenv("WW_BOUNDS");
+            return asked == nullptr || std::string(asked) != "0";
+        }();
+        if (!on || tests < 0 || latches.size() != 1) return 0;
+        const Block& h = g_.blocks[static_cast<size_t>(head)];
+        const int latch = latches[0];
+        int fromBefore = -1, fromLatch = -1;
+        for (size_t k = 0; k < h.preds.size(); k++) {
+            if (h.preds[k] == tests) fromBefore = static_cast<int>(k);
+            if (h.preds[k] == latch) fromLatch = static_cast<int>(k);
+        }
+        if (fromBefore < 0 || fromLatch < 0) return 0;
+        // The latch's test: on while the count's next value is above 0.
+        const std::vector<int>& lnodes = g_.blocks[static_cast<size_t>(latch)].nodes;
+        if (lnodes.empty()) return 0;
+        const Node& back = g_.nodes[static_cast<size_t>(lnodes.back())];
+        if (!isStep(&back, "loopgtik") || back.step->ki != 0 || back.uses.size() != 1) return 0;
+        // The count: a phi of the head whose value from the latch is that value, made by deci of the phi.
+        int count = -1, count0 = -1, counter = -1, counter0 = -1;
+        int step = 0;
+        for (const int id : h.nodes) {
+            const Node& p = g_.nodes[static_cast<size_t>(id)];
+            if (p.kind != NodeKind::Phi || p.defs.size() != 1 || p.uses.size() != h.preds.size()) continue;
+            const int next = p.uses[static_cast<size_t>(fromLatch)], init = p.uses[static_cast<size_t>(fromBefore)];
+            const Node* d = defOf(next);
+            if (d == nullptr || d->uses.size() != 1 || d->uses[0] != p.defs[0]) continue;
+            // (Done every round: its block on every way to the latch.)
+            if (!dominates(g_, d->block, latch) || !in[static_cast<size_t>(d->block)]) continue;
+            if (isStep(d, "deci") && next == back.uses[0]) {
+                count = p.defs[0];
+                count0 = init;
+            } else if (isStep(d, "addwik") && (d->step->ki == 1)) {
+                counter = p.defs[0];
+                counter0 = init;
+                step = 1;
+            }
+        }
+        if (count < 0 || counter < 0 || step != 1) return 0;
+        // The tests block skips the loop where the count is 0 or less.
+        bool skips = false;
+        for (const int id : g_.blocks[static_cast<size_t>(tests)].nodes) {
+            const Node& t = g_.nodes[static_cast<size_t>(id)];
+            if (isStep(&t, "jngtik") && t.step->ki == 0 && t.uses.size() == 1 && t.uses[0] == count0) skips = true;
+        }
+        if (!skips) return 0;
+        // The values read before the loop made in the way in's block or before it.
+        auto before = [&](int v) {
+            const int d = g_.values[static_cast<size_t>(v)].def;
+            if (d < 0) return false;
+            const int b = g_.nodes[static_cast<size_t>(d)].block;
+            return b == entry || dominates(g_, b, entry);
+        };
+        if (!before(count0) || !before(counter0)) return 0;
+        // The counter plus a constant: through moves and constant adds and subtracts; false where v is not one.
+        auto offsetOf = [&](int v, int64_t& c, std::vector<int>& adds) {
+            c = 0;
+            for (int depth = 0; depth < 8; depth++) {
+                if (v == counter) return true;
+                const Node* d = defOf(v);
+                if (d == nullptr || d->kind != NodeKind::Step || d->step == nullptr || d->uses.size() != 1) return false;
+                const std::string& s = d->step->stem;
+                const int64_t k = d->step->ki;
+                if (k < -(int64_t{1} << 20) || k > (int64_t{1} << 20)) return false;
+                if (s == "movi") {
+                } else if (s == "addwik") {
+                    c += k;
+                } else if (s == "addik" || s == "waddik") {
+                    c += k;
+                    if (s == "addik") adds.push_back(d->defs[0]);
+                } else if (s == "subik" || s == "wsubik") {
+                    c -= k;
+                    if (s == "subik") adds.push_back(d->defs[0]);
+                } else {
+                    return false;
+                }
+                v = d->uses[0];
+            }
+            return false;
+        };
+        // Each held list's reads and writes so: (list, word) -> the lowest and highest constant, and the steps.
+        struct Use {
+            int64_t lo = INT64_MAX, hi = INT64_MIN;
+            std::vector<int> steps;
+            std::vector<int> adds;
+        };
+        std::map<std::pair<int64_t, int>, Use> lists;
+        for (size_t b = 0; b < g_.blocks.size(); b++) {
+            if (!in[b] || g_.blocks[b].order < 0 || !dominates(g_, static_cast<int>(b), latch)) continue;
+            for (const int id : g_.blocks[b].nodes) {
+                const Node& n = g_.nodes[static_cast<size_t>(id)];
+                if (n.kind != NodeKind::Step || n.step == nullptr) continue;
+                const std::string& s = n.step->stem;
+                const bool write = s == "hsetwi" || s == "hsetwb" || s == "hsetf" || s == "hsetbool";
+                const bool read = s == "hidxw" || s == "hidxf" || s == "hidxbool";
+                if (!write && !read) continue;
+                // The index: the register its name gives first (bools) or second, among what it reads.
+                const size_t named = s == "hidxbool" || s == "hsetbool" ? 0 : 1;
+                if (n.step->named.size() <= named) continue;
+                const Reg ix = n.step->named[named];
+                int at = -1;
+                for (size_t u = 0; u < n.step->uses.size(); u++)
+                    if (n.step->uses[u] == ix) at = static_cast<int>(u);
+                if (at < 0 || static_cast<size_t>(at) >= n.uses.size()) continue;
+                int64_t c = 0;
+                std::vector<int> adds;
+                if (!offsetOf(n.uses[static_cast<size_t>(at)], c, adds)) continue;
+                Use& u = lists[{n.step->slot, write ? 2 : 1}];
+                u.lo = std::min(u.lo, c);
+                u.hi = std::max(u.hi, c);
+                u.steps.push_back(id);
+                u.adds.insert(u.adds.end(), adds.begin(), adds.end());
+            }
+        }
+        if (lists.empty()) return 0;
+        // Before the loop: the counter as it starts plus the lowest at least 0; it plus the count plus the highest (the
+        // highest index plus one) at most the list's size.
+        int proven = 0;
+        const Reg c0 = g_.values[static_cast<size_t>(count0)].reg, i0 = g_.values[static_cast<size_t>(counter0)].reg;
+        for (auto& [which, u] : lists) {
+            const Reg size = ownReg();
+            const int sizeNode = appendStep(entry, made("hsizew", {size}, {}, {size}, 0, which.first, which.second), {}, false, entry);
+            appendStep(entry, made("chkgek", {i0}, {i0}, {}, -u.lo), {counter0}, true, entry);
+            const Reg end = ownReg();
+            const int copy = appendStep(entry, made("movi", {end, i0}, {i0}, {end}), {counter0}, false, entry);
+            int top = appendStep(entry, made("addi", {end, end, c0}, {end, c0}, {end}), {g_.nodes[static_cast<size_t>(copy)].defs[0], count0}, true, entry);
+            Reg topReg = end;
+            if (u.hi != 0) {
+                const Reg plus = ownReg();
+                top = appendStep(entry, made("addik", {plus, end}, {end}, {plus}, u.hi), {g_.nodes[static_cast<size_t>(top)].defs[0]}, true, entry);
+                topReg = plus;
+            }
+            appendStep(entry, made("chkle", {topReg, size}, {topReg, size}, {}), {g_.nodes[static_cast<size_t>(top)].defs[0], g_.nodes[static_cast<size_t>(sizeNode)].defs[0]},
+                       true, entry);
+            for (const int id : u.steps) {
+                Node& n = g_.nodes[static_cast<size_t>(id)];
+                Step s = *n.step;
+                s.proven = true;
+                // (Its index its only check, but where it writes an int into bytes, hsetwi: then no way out.)
+                const bool more = s.stem == "hsetwi";
+                if (!more) s.exit = -1;
+                g_.ownSteps.push_back(std::move(s));
+                n.step = &g_.ownSteps.back();
+                if (!more && n.exitState >= 0) {
+                    FrameState& old = g_.states[static_cast<size_t>(n.exitState)];
+                    old.uses.clear();
+                    old.node = -1;
+                    n.exitState = -1;
+                }
+                proven++;
+            }
+            // The index's own adds and subtracts, within the list every round: unchecked.
+            for (const int v : u.adds) {
+                Node& n = g_.nodes[static_cast<size_t>(g_.values[static_cast<size_t>(v)].def)];
+                if (n.step->stem != "addik" && n.step->stem != "subik") continue;
+                Step s = *n.step;
+                s.stem = s.stem == "addik" ? "waddik" : "wsubik";
+                s.exit = -1;
+                g_.ownSteps.push_back(std::move(s));
+                n.step = &g_.ownSteps.back();
+                if (n.exitState >= 0) {
+                    FrameState& old = g_.states[static_cast<size_t>(n.exitState)];
+                    old.uses.clear();
+                    old.node = -1;
+                    n.exitState = -1;
+                }
+            }
+        }
+        g_.copiesPropagated = true;
+        static const bool traced = std::getenv("WW_TRACE_CLEAN") != nullptr;
+        if (traced) std::fprintf(stderr, "clean %s: %d list reads and writes checked before the loop at block %d\n", r_.name.c_str(), proven, head);
+        return proven;
+    }
+
     // Whether a block's steps write nothing in memory (its tests before a loop).
     bool writesNothing(const Block& b) const {
         for (const int id : b.nodes) {

@@ -44,6 +44,7 @@ struct Step {
     int jumpExit = -1;
     int exit = -1;
     bool pastTest = false;
+    bool proven = false;  // a held list's index proven within it (emitter plan part 10)
 };
 
 // A way out: where the VM goes on (the instruction and the stack's top there), whether it is a

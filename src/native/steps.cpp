@@ -519,6 +519,14 @@ I_A(ITWO_A, x)
         if (static_cast<uint64_t>(i##a) + 1 <= 1) EXIT;                         \
         NEXT;                                                                   \
     }                                                                           \
+    STENCIL(chkgek_##a) {                                                       \
+        if (i##a < ww_ki) EXIT;                                                 \
+        NEXT;                                                                   \
+    }                                                                           \
+    STENCIL(hsizew_##a) {                                                       \
+        i##a = static_cast<int64_t>(heldList(base)[ww_slot2]);                  \
+        NEXT;                                                                   \
+    }                                                                           \
     STENCIL(chkshift_##a) {                                                     \
         if (static_cast<uint64_t>(i##a) > 63) EXIT;                             \
         NEXT;                                                                   \
@@ -2557,6 +2565,14 @@ F_W(HIDXFK, x)
         NEXT;                                                                   \
     }
 #define HIDXW_A(a, ...) I_B(HIDXW_B, a)
+// Part 10: leaving unless ia <= ib (a loop's highest index against a list's size, before the loop).
+#define CHKLE_B(b, a)                                                           \
+    STENCIL(chkle_##a##_##b) {                                                  \
+        if (i##a > i##b) EXIT;                                                  \
+        NEXT;                                                                   \
+    }
+#define CHKLE_A(a, ...) I_B(CHKLE_B, a)
+I_A(CHKLE_A, x)
 I_A(HIDXW_A, x)
 #define HIDXWK(a, ...)                                                          \
     STENCIL(hidxwk_##a) {                                                       \

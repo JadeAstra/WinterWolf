@@ -8188,7 +8188,7 @@ int64_t VM::runRegions(const FunctionProto& f, const FunctionProto::NativeRegion
         }
     if (twin == nullptr) return native::runRegion(region.code, base);
     // (WW_SSA_STATS: how many ran by both, compared, and in turn, said as the program ends.)
-    static std::atomic<uint64_t> compared{0}, inTurn{0}, stopped{0};
+    static std::atomic<uint64_t> compared{0}, inTurn{0}, stopped{0}, atOnce{0};
     static const bool told = [] {
         if (std::getenv("WW_SSA_STATS") != nullptr)
             std::atexit([] {
@@ -8197,8 +8197,9 @@ int64_t VM::runRegions(const FunctionProto& f, const FunctionProto::NativeRegion
                 const bool toFile = std::string(asked) != "1";
                 std::FILE* to = toFile ? std::fopen(asked, "a") : stderr;
                 if (to == nullptr) return;
-                std::fprintf(to, "ssa: %llu runs by both tiers compared, %llu by each in turn, %llu not compared (the VM asked native code to stop)\n",
-                             static_cast<unsigned long long>(compared.load()), static_cast<unsigned long long>(inTurn.load()), static_cast<unsigned long long>(stopped.load()));
+                std::fprintf(to, "ssa: %llu runs by both tiers compared, %llu by each in turn, %llu not compared (the VM asked native code to stop), %llu left by the SSA tier at once\n",
+                             static_cast<unsigned long long>(compared.load()), static_cast<unsigned long long>(inTurn.load()), static_cast<unsigned long long>(stopped.load()),
+                             static_cast<unsigned long long>(atOnce.load()));
                 if (toFile) std::fclose(to);
             });
         return true;
@@ -8227,6 +8228,13 @@ int64_t VM::runRegions(const FunctionProto& f, const FunctionProto::NativeRegion
     // limit, a collection, a thread waiting), where each stopped is a matter of time: not compared.)
     if (stopAsked || stopAskedFirst || attention_.load(std::memory_order_relaxed)) {
         stopped.fetch_add(1, std::memory_order_relaxed);
+        return out;
+    }
+    // (The SSA tier left at once, where it came in, a miss, its frame as it came: a check it makes before a loop (emitter
+    // plan parts 9.4 and 10: a list's bounds, a field read) that the first tier makes in the loop, later or never. The VM goes
+    // on from there as the SSA tier asks, which is right either way: nothing to compare.)
+    if (static_cast<uint32_t>(out) == at && ((static_cast<uint64_t>(out) >> 48) & 1) != 0 && std::memcmp(base, before.data(), bytes) == 0) {
+        atOnce.fetch_add(1, std::memory_order_relaxed);
         return out;
     }
     // (A callee's return marked in its way out, part 6, and a call's miss as another class's, part 7.3: the SSA tier's

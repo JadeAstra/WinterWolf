@@ -110,6 +110,7 @@ struct Step {
     int64_t ret = 0;
     int jump = -1;  // a label
     int exit = -1;  // the label of this step's own way out, or -1 for the region's
+    bool proven = false;  // a held list's index proven within it before the loop (part 10): not checked
 };
 // The step named made an emitted one where steps_x64.cpp writes it, or a call of its C++ function
 // (steps.cpp) where it does not (its emitter, function and registers set in `st`); only the call

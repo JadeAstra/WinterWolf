@@ -1,0 +1,121 @@
+// Checks that cannot fail left out (emitter plan part 10): a loop over lists by index, its bounds checked once
+// before it and its index's arithmetic unchecked; the edges throwing as the VM throws (an index one past the end,
+// a counter near the largest int, a list changed in the loop, a bound broken in the first round). Each answer the
+// VM's alone (the runner's interpret setting runs it so).
+class Box(var count : int, val step : int)
+
+fun byIndex(xs : List<int>, b : Box) : int {
+  var s = 0
+  for (i in 0 ..< xs.size) { s = (s + xs[i] * b.step + i) & 0xFFFFFFF }
+  return s
+}
+fun neighbours(xs : List<int>, b : Box) : int {
+  var s = 0
+  for (i in 1 ..< xs.size - 1) { s = (s + xs[i - 1] + xs[i + 1] - xs[i] * b.step) & 0xFFFFFFF }
+  return s
+}
+// A loop that reads one past the end in its last round: thrown there, the sum so far kept.
+fun pastEnd(xs : List<int>, n : int, b : Box) : string {
+  var s = 0
+  try {
+    for (i in 0 ..< n) { s = (s + xs[i + 1] * b.step) & 0xFFFFFF }
+  } catch (e : IndexOutOfBoundsException) {
+    return "past the end after $s"
+  }
+  return "$s"
+}
+// Reads below 0 in the first round.
+fun below(xs : List<int>, from : int, b : Box) : string {
+  var s = 0
+  try {
+    for (i in from ..< xs.size) { s = (s + xs[i - 2] + b.step) & 0xFFFFFF }
+  } catch (e : IndexOutOfBoundsException) {
+    return "below 0 at once"
+  }
+  return "$s"
+}
+// Two lists of different sizes by one index: the shorter one's end.
+fun twoSizes(xs : List<int>, ys : List<int>, b : Box) : string {
+  var s = 0
+  try {
+    for (i in 0 ..< xs.size) { s = (s + xs[i] * ys[i] + b.step) & 0xFFFFFF }
+  } catch (e : IndexOutOfBoundsException) {
+    return "shorter list's end after $s"
+  }
+  return "$s"
+}
+// Written by index: floats and bools too.
+fun written(fs : open List<float>, flags : open List<bool>, b : Box) : float {
+  for (i in 0 ..< fs.size) {
+    fs[i] = fs[i] * 0.5 + b.step
+    flags[i] = !flags[i]
+  }
+  var t = 0.0
+  for (i in 0 ..< fs.size) { if (flags[i]) { t += fs[i] } }
+  return t
+}
+// A list changed in the loop (not one looked at once): its size and items read each time.
+fun changed(xs : open List<int>, b : Box) : int {
+  var s = 0
+  for (i in 0 ..< 300) {
+    if (i < xs.size) { s = (s + xs[i] + b.step) & 0xFFFFFF }
+    if (i % 4 == 0) { xs.add(i) }
+  }
+  return s
+}
+// A counter near the largest int: the end of the range itself fits, the index past it does not.
+fun nearMax(xs : List<int>, b : Box) : string {
+  var s = 0
+  val top = 9223372036854775807
+  try {
+    for (i in top - 3 .. top) { s = (s + xs[(i - (top - 3)).toInt()] + b.step) & 0xFFFFFF }
+  } catch (e : IndexOutOfBoundsException) {
+    return "out of bounds"
+  }
+  return "$s"
+}
+// An empty list, and loops inside loops.
+fun nested(rows : List<List<int>>, b : Box) : int {
+  var s = 0
+  for (r in 0 ..< rows.size) {
+    val row = rows[r]
+    for (c in 0 ..< row.size) { s = (s + row[c] * b.step + c) & 0xFFFFFF }
+  }
+  return s
+}
+
+val box = Box(0, 3)
+val xs = List(1000) { (it * 7) % 1000 }
+val short = List(600) { it % 13 }
+var a = 0
+for (r in 0 ..< 40) { a += byIndex(xs, box) + neighbours(xs, box) }
+print("by index $a")
+var p = ""
+for (r in 0 ..< 40) { p = pastEnd(xs, 999, box) }
+print("$p; ${pastEnd(xs, 1000, box)}")
+var q = ""
+for (r in 0 ..< 40) { q = below(xs, 2, box) }
+print("$q; ${below(xs, 1, box)}")
+var t = ""
+for (r in 0 ..< 40) { t = twoSizes(short, xs, box) }
+print("$t; ${twoSizes(xs, short, box)}")
+var w = 0.0
+for (r in 0 ..< 40) { w += written(List(500) { it * 1.0 }.toOpenList(), List(500) { it % 3 == 0 }.toOpenList(), box) }
+print("written $w")
+var g = 0
+for (r in 0 ..< 20) { g += changed(List(5) { it }.toOpenList(), box) }
+print("changed $g")
+print("near the largest int ${nearMax(xs, box)} ${nearMax(List(3) { it }, box)}")
+var n = 0
+val rows = List(30) { r -> List(r * 7 % 11) { it + r } }
+for (r in 0 ..< 40) { n += nested(rows, box) + byIndex(List(0) { 0 }, box) }
+print("nested $n")
+
+// expect: by index 10797397960
+// expect: 1498500; past the end after 1498500
+// expect: 500515; below 0 at once
+// expect: 1785723; shorter list's end after 1785723
+// expect: written 1703300.0
+// expect: changed 700
+// expect: near the largest int 54 out of bounds
+// expect: nested 345800
