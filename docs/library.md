@@ -280,7 +280,12 @@ heights[10, 20] += 0.5
 val part = heights[10..19, 0..<10]                   // a new grid of 10 by 10
 heights[0..<10, 0..<10] = part.map { it * 2 }        // written into a part
 val names = Grid<string>(3, 3, fill = "-")           // a grid of objects is given a fill
+val tiles = Grid<Tile>(8, 8) { x, y -> Tile(x, y) }  // or each cell made from where it is
 ```
+
+`fill` is one value, put in every cell. `generate` (the lambda after the call, or
+`generate = { x, y -> ... }`) is called once a cell, row by row, with the cell's column and
+row: a new object in each cell. A grid is given one or the other.
 
 | | |
 | --- | --- |
