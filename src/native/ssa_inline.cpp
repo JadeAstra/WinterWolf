@@ -47,11 +47,12 @@ const std::set<std::string, std::less<>>& noSlots() {
     return stems;
 }
 // Steps whose `slot` (and `slot2`, where it has one) is a slot of the frame. getpi and getpf read a
-// field of the object in their slot through the address of its cache word (`ki`), the callee's own.
+// field of the object in their slot through the address of its cache word (`ki`), the callee's own. getpv copies
+// one of any kind into its slot2, a slot of the frame too.
 const std::set<std::string, std::less<>>& frameSlots() {
     static const std::set<std::string, std::less<>> stems = {"isnull", "loadflag", "loadi",  "storei", "storeby", "storeb", "nullslot", "poisonslot",
                                                               "copyslot", "chki",  "chklist", "loadf",  "storef", "setnull", "notnull", "chkf",
-                                                              "chkint", "chkbyk", "getpi",  "getpf",  "settrue", "setfalse"};
+                                                              "chkint", "chkbyk", "getpi",  "getpf",  "settrue", "setfalse", "getpv"};
     return stems;
 }
 
@@ -101,7 +102,7 @@ struct Renamer {
         regs(s.defs);
         if (frame) {
             if (s.slot >= 0) s.slot = slot(s.slot);
-            if (s.stem == "copyslot" && s.slot2 >= 0) s.slot2 = slot(s.slot2);
+            if ((s.stem == "copyslot" || s.stem == "getpv") && s.slot2 >= 0) s.slot2 = slot(s.slot2);
         }
         return true;
     }
@@ -113,6 +114,7 @@ bool writesParams(const Region& body, int n) {
     auto writes = [&](const Step& s) {
         for (const Reg& g : s.defs)
             if (g.slot >= 0 && g.slot < n) return true;
+        if (s.stem == "getpv") return s.slot2 >= 0 && s.slot2 < n;  // (a field read into slot2: 2026-12-03, a getter's `op.code`)
         return frameSlots().count(s.stem) != 0 && !readsSlotOnly(s.stem) && s.slot >= 0 && s.slot < n;
     };
     for (const Instruction& x : body.ins) {

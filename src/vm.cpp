@@ -8613,6 +8613,14 @@ WW_TAIL_FN int VM::nativeEnter(WW_TAIL_PARAMS) {
             traced++;
             std::fprintf(stderr, "region %s: in at %u, out at %u%s\n", frame->closure->proto->name.c_str(), at, static_cast<uint32_t>(out),
                          ((static_cast<uint64_t>(out) >> 48) & 1) != 0 ? " (could not)" : "");
+            // WW_TRACE_MISSCLS=slot: at a class miss, what that slot holds (2026-12-03: a getter call that met a class it had planned).
+            static const char* const missSlot = std::getenv("WW_TRACE_MISSCLS");
+            if (((static_cast<uint64_t>(out) >> native::kOutClassMiss) & 1) != 0 && missSlot != nullptr) {
+                const int slot = std::atoi(missSlot);
+                const Value& v = base[slot];
+                std::fprintf(stderr, "  class miss: slot %d %s %s\n", slot, v.isObjType(ObjType::Instance) ? "instance" : v.isNull() ? "null" : "other",
+                             v.isObjType(ObjType::Instance) ? asInstance(v)->cls->name->utf8().c_str() : "");
+            }
         }
         sp = base + ((static_cast<uint64_t>(out) >> 32) & 0xFFFF);
         ip = code + static_cast<uint32_t>(out);

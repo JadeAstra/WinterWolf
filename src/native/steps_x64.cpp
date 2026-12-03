@@ -889,7 +889,8 @@ STEP(safepoint) {
 STEP(ncall) {
     const CallInfo& c = *reinterpret_cast<const CallInfo*>(static_cast<intptr_t>(st.ki));
     const int slow = e.label(), left = e.label(), missed = e.label(), none = e.label();
-    const int other = c.chained ? slow : missed;  // (another function or class: a chained call goes on to the next, 7.3)
+    const int next = e.label();  // (the next class's call in a chain: 7.3)
+    const int other = c.chained ? next : missed;  // (another function or class: a chained call goes on to the next, 7.3)
     const int64_t to = c.calleeAt;  // the callee's frame, in the caller's slots
     auto ctx = [&](size_t offset) { return contextAt(p, offset); };
     auto callee = [&](size_t offset) { return slotAt(to + c.calleeContext, static_cast<int>(offset)); };
@@ -1018,6 +1019,9 @@ STEP(ncall) {
     e.movImm64(rax, static_cast<int64_t>(c.missed));
     e.ret();
     e.bind(slow);
+    // (In a chain, where this class's call cannot be made here, the VM's call: past the others' checks, which would miss.)
+    if (c.chained && st.exit >= 0) e.jump(exit());
+    e.bind(next);
     return true;
 }
 // A method call met by more than four classes (emitter plan part 7.4), after a call island's stores: ncall's
@@ -1174,7 +1178,8 @@ STEP(ncallv) {
 STEP(inl) {
     const CallInfo& c = *reinterpret_cast<const CallInfo*>(static_cast<intptr_t>(st.ki));
     const int slow = e.label(), missed = e.label();
-    const int other = c.chained ? slow : missed;  // (another function or class: a chained call goes on to the next, 7.3)
+    const int next = e.label();  // (the next class's call in a chain: 7.3)
+    const int other = c.chained ? next : missed;  // (another function or class: a chained call goes on to the next, 7.3)
     const int64_t to = c.calleeAt;
     auto ctx = [&](size_t offset) { return contextAt(p, offset); };
     e.cmpByteImm(slotAt(c.f), Lay::kKindObj);
@@ -1235,6 +1240,9 @@ STEP(inl) {
     e.movImm64(rax, static_cast<int64_t>(c.missed));
     e.ret();
     e.bind(slow);
+    // (In a chain, where this class's call cannot be made here, the VM's call: past the others' checks, which would miss.)
+    if (c.chained && st.exit >= 0) e.jump(exit());
+    e.bind(next);
     return true;
 }
 // A way out of a body put in place (emitter plan part 7), after its stores: the callee's frame kept in

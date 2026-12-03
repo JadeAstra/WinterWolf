@@ -1949,6 +1949,30 @@ STENCIL(fitst) {
     if (!ctx->shared->fitsType(ctx->vm, &v, ww_ki, cls.p)) EXIT;
     NEXT;
 }
+// IS_TYPE of a class (2026-12-03, toww's `when (op) { is CallNearOp, ... }`): the flag = slot ww_slot's value is an object of
+// the class slot ww_slot2 holds, or of one that class fits (RegionShared::fitsType, the VM's matchesType); null as the
+// type ww_ki takes it (kTypeNullable 0x80); a value of no class not of it where the class is ww_ret. Anything else (no
+// class above it, another kind of object, which a built-in value may fit, G30) the VM's.
+STENCIL(istyp) {
+    const Slot& v = *slotAt(base);
+    const Slot& cls = *slot2At(base);
+    if (cls.kind != kKindObj || cls.p[kObjType] != 7) EXIT;  // (ObjType::Class)
+    if (v.kind == kKindNull) {
+        i9 = (ww_ki & 0x80) != 0;
+        NEXT;
+    }
+    // (A value of no class (a number, a string), where the class is the one the region saw, no interface (ww_ret): not
+    // of it, as matchesType finds, a built-in value fitting an interface alone, G30.)
+    const bool plain = v.kind == kKindBool || v.kind == kKindInt || v.kind == kKindFloat || v.kind == kKindChar || v.kind == kKindByte ||
+                       (v.kind == kKindObj && v.p[kObjType] != kTypeInstance && v.p[kObjType] != kTypeValue);
+    if (plain && ww_ret != 0 && reinterpret_cast<int64_t>(cls.p) == ww_ret) {
+        i9 = 0;
+        NEXT;
+    }
+    if (v.kind != kKindObj || v.p[kObjType] != kTypeInstance) EXIT;
+    i9 = word<const uint8_t*>(v.p + kInstClass) == cls.p || ctx->shared->fitsType(ctx->vm, &v, ww_ki, cls.p);
+    NEXT;
+}
 // TRY_BEGIN in a loop's region (2026-12-03): the VM's catch block pushed (RegionShared::tryBegin), its stack's top
 // ww_slot slots past the frame's start, its code at ww_ki in the run code; the VM's where the VM's top frame is not this.
 STENCIL(trybeg) {

@@ -95,12 +95,14 @@ std::vector<std::pair<uint32_t, void*>> emit(const Graph& g, const Code& c, std:
                     native::Step& st = add(static_cast<const native::CallInfo*>(m.call)->table != nullptr ? "ncallv" : "ncall");
                     st.ki = static_cast<int64_t>(reinterpret_cast<intptr_t>(m.call));
                     st.jump = label.at(m.jump);
+                    if (m.exit >= 0) st.exit = label.at(m.exit);  // (a chain's VM call, past the other classes' checks)
                     break;
                 }
                 case MOp::Kind::Inline: {  // (emitter plan part 7)
                     native::Step& st = add("inl");
                     st.ki = static_cast<int64_t>(reinterpret_cast<intptr_t>(m.call));
                     st.jump = label.at(m.jump);
+                    if (m.exit >= 0) st.exit = label.at(m.exit);
                     break;
                 }
                 case MOp::Kind::Leave: {

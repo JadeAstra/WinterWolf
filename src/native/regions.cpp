@@ -1106,6 +1106,70 @@ struct Region {
             if (p.nativeBody != nullptr) bodies[call] = p.nativeBody;
         }
     }
+    // A property read whose object's class has a getter of that name (2026-12-03, toww's `op.kind` and `flags.value`,
+    // called by the VM each time, each a way out of the caller's native code): a call of the getter planned as a
+    // method's of no arguments is (part 6), R_GET_PROP's A, B, T and S as R_INVOKE's A, F, T and S, its result left in
+    // S, which must be A: a getter that leaves for the VM returns there, and the VM goes on just after (its slow way
+    // would call the getter again).
+    void planGetter(const State& s, const Ins& x, int i, const ObjClass* cls, const ObjString* name) {
+        static const bool on = [] {  // (WW_NATIVE_GETTERS=0: none)
+            const char* asked = std::getenv("WW_NATIVE_GETTERS");
+            return asked == nullptr || std::string(asked) != "0";
+        }();
+        if (!on || cls == nullptr || name == nullptr || f.nativeContextSlot <= 0 || u8(x, 0) != u8(x, 3)) return;
+        // (A name some class keeps from some code (restricted, `kind` private in another class): open here where the
+        // class itself keeps nothing of a name hashed alike, as the VM's CHECK_ACCESS finds; the call made for this class
+        // alone. Else the VM's, which may refuse.)
+        if ((name->restricted & 1) != 0 && ((cls->accessBits >> (name->hash() & 63)) & 1) != 0) return;
+        const Value* found = cls->getters.find(name);
+        if (found == nullptr || !found->isObjType(ObjType::Closure)) return;
+        ObjClosure* const closure = asClosure(*found);
+        FunctionProto& p = *const_cast<FunctionProto*>(closure->proto);
+        static const bool traceCalls = std::getenv("WW_TRACE_CALLS") != nullptr;
+        if (p.nativeCallDropped != 0 || p.arity != 0) return;
+        if (counting || p.run.empty()) {
+            if (p.run.empty() || p.nativeCallable) {
+                likelyCalls.insert(i);
+                topsAfterCalls[i + 1] = u8(x, 2);
+                if (const uint16_t k = returnedKind(p); k != 0) callResults[i] = k;
+            }
+            if (traceCalls) std::fprintf(stderr, "likely getter call at %s %u of %s: %s\n", f.name.c_str(), x.at, p.name.c_str(), likelyCalls.count(i) != 0 ? "weighed" : "not");
+            return;
+        }
+        if (!p.nativeCallable || p.nativeContextSlot <= 0 || !p.nativeParamChecks.empty() || !p.nativeClassParams.empty()) return;
+        native::CallInfo* const call = new native::CallInfo;
+        call->closure = closure;
+        call->cls = cls;
+        call->code = &p.nativeCallCode;
+        call->made = &p.nativeCallsMade;
+        call->dropped = &p.nativeCallDropped;
+        call->missed = static_cast<uint64_t>(x.at) | (static_cast<uint64_t>(s.top) << 32) | (uint64_t{1} << 48) | (uint64_t{1} << native::kOutClassMiss);
+        call->upvalues = closure->upvalues.data();
+        call->f = u8(x, 1), call->s = u8(x, 3), call->a = u8(x, 0), call->argc = 0;
+        call->flags = 0;
+        call->constants = f.constants.data();
+        call->calleeAt = f.nativeContextSlot + kNativeContextSlots;
+        call->calleeContext = p.nativeContextSlot;
+        call->calleeEnd = p.nativeContextSlot + kNativeContextSlots;
+        // (R_GET_PROP: A, B, T, S, its cache, its slow way: ten bytes; on just after it.)
+        call->left = static_cast<uint64_t>(static_cast<uint32_t>(x.o - f.run.data()) + 10u) | (static_cast<uint64_t>(u8(x, 2)) << 32) |
+                     (uint64_t{1} << native::kOutLeft);
+        if (traceCalls) std::fprintf(stderr, "getter call planned: %s at %u calls %s of %s%s\n", f.name.c_str(), x.at, p.name.c_str(), cls->name->utf8().c_str(), calls.count(i) != 0 ? " (chained)" : "");
+        topsAfterCalls[i + 1] = u8(x, 2);
+        // (Of each class the same kind, or none known: callResults.)
+        if (const uint16_t k = returnedKind(p); k != 0 && (calls.count(i) == 0 || callResults.count(i) != 0)) {
+            if (calls.count(i) != 0 && callResults.at(i) != k) callResults.erase(i);
+            else callResults[i] = k;
+        } else {
+            callResults.erase(i);
+        }
+        if (calls.count(i) != 0) chains[i].push_back(call);  // (another class's getter: 7.3)
+        else calls[i] = call;
+        if (bodiesOn()) {
+            std::lock_guard<std::mutex> hold(bodyLock);
+            if (p.nativeBody != nullptr) bodies[call] = p.nativeBody;
+        }
+    }
     const ObjClass* madeValue(const State& s, int callee, int argc, int i) const {
         const Value* v = knownValue(s, callee);
         if (v == nullptr || !v->isObjType(ObjType::Class)) return nullptr;
@@ -3542,6 +3606,32 @@ struct Region {
                 c.fall(s);
                 return;
             }
+            case Op::IsType: {  // u8 type: value class -> bool
+                // `x is C` of a class (2026-12-03, toww's `when (op) { is CallNearOp, ... }` in Instruction.kind, whose 8 IS_TYPEs
+                // kept the getter from native code, every caller's call of it the VM's): the flag = the value is an object of the
+                // class in the slot above it, or of a class that class fits (RegionShared::fitsType, as the VM's matchesType);
+                // null as the type takes it. Anything else (a number, a type not a class) the VM's.
+                const int top = s.top;
+                const uint8_t type = u8(x, 0);
+                if ((type & kTypeMask) != kTypeInstance) island();
+                if ((s.kind(top - 2).bits & (kInt | kFloat | kByte | kBool)) != 0) island();
+                LOp& l = c.op("istyp");
+                l.slot = c.objectSlot(top - 2);
+                l.slot2 = c.objectSlot(top - 1);
+                l.ki = type;
+                // (The class the global holds as the region is made, where no interface: a number or a string not of it.)
+                if (const Value* cv = knownValue(s, top - 1); cv != nullptr && cv->isObjType(ObjType::Class) && !asClass(*cv)->isInterface)
+                    l.ret = static_cast<int64_t>(reinterpret_cast<intptr_t>(cv->as.obj));
+                l.ki = type;
+                // (Its way out no miss: an object of no class, a string in a list of `any`, is the VM's each time, no guess
+                // that failed; as a miss, the region was dropped.)
+                l.exit = c.exitHere();
+                s.flag = -1;  // the flag register holds the answer, no slot's bool
+                c.write(top - 2, K{kBool});
+                s.top = top - 1;
+                c.fall(s);
+                return;
+            }
             case Op::TryBegin:  // i32 its catch block
             case Op::TryEnd: {
                 // In a loop's region (2026-12-03, toww's runFast: `try { op.isCurrent(...) } catch`, which left its loop
@@ -3868,10 +3958,31 @@ struct Region {
                 // first use): not a field a step could read, but a miss each time; where the place's cache never saw a
                 // field and the VM called a getter there (2, kSeenGetter in vm.cpp), or the object's class, as the
                 // region is made, has a getter of that name.
-                if (cacheSeen(u16(x, 4)) == 2) island();
+                // (The getter called in native code where the object's class, as the region is made, has it: planGetter.)
+                auto getterCall = [&]() {
+                    // (Its classes: those the place met, up to four, the most often first (the VM notes them as a
+                    // method call's), each's getter chained to the next's as a method call's (7.3); else the object's
+                    // in the frame as the region is made.)
+                    bool many = false;
+                    const auto* met = callClassesSeen(u16(x, 4), many);
+                    if (many || !planning(c.i)) {
+                    } else if (met != nullptr && !met->empty()) {
+                        for (const NativeSeen::CallClass& k : *met)
+                            if (k.cls->hasAccessors) planGetter(s, x, c.i, k.cls, slowName(i32(x, 6)));
+                    } else if (const Value* v = knownValue(s, obj); v != nullptr && v->isObjType(ObjType::Instance)) {
+                        if (const ObjClass* k = asInstance(*v)->cls; k->hasAccessors) planGetter(s, x, c.i, k, slowName(i32(x, 6)));
+                    }
+                    if (auto chain = chains.find(c.i); chain != chains.end() && !chain->second.empty()) {
+                        calls.at(c.i)->chained = true;
+                        for (size_t k = 0; k + 1 < chain->second.size(); k++) chain->second[k]->chained = true;
+                    }
+                    afterCall(x, c.i);
+                    island();
+                };
+                if (cacheSeen(u16(x, 4)) == 2) getterCall();
                 if (cacheSeen(u16(x, 4)) == 0)
                     if (const Value* v = knownValue(s, obj); v != nullptr && v->isObjType(ObjType::Instance))
-                        if (const ObjClass* k = asInstance(*v)->cls; k->hasAccessors && k->getters.find(slowName(i32(x, 6))) != nullptr) island();
+                        if (const ObjClass* k = asInstance(*v)->cls; k->hasAccessors && k->getters.find(slowName(i32(x, 6))) != nullptr) getterCall();
                 int cls = useClass(c.i, a, u8(x, 2));
                 if (cls < 0) {
                     // What the place's cache saw, where the VM has read the field before (the
@@ -8321,7 +8432,7 @@ struct Region {
     // its life is found as any value's is, and what is alive beside it is given another register.
     void markFlag() {
         static const std::set<std::string> writers = {"isnull", "hasi", "hasv", "hask", "setadd", "noflag", "loadflag", "idxbool",
-                                                      "hidxbool", "clsflag", "eqsm", "notflag", "cmpstr", "cmpstrk", "sameobj", "isent"};
+                                                      "hidxbool", "clsflag", "eqsm", "notflag", "cmpstr", "cmpstrk", "sameobj", "isent", "istyp"};
         static const std::set<std::string> readers = {"jfalse", "jtrue", "notflag", "setbool", "hsetbool", "storeb"};
         const Reg flag{kFlagSlot, CI};
         auto mark = [&](LOp& l) {
@@ -9641,7 +9752,11 @@ struct Region {
         if (show) std::fprintf(stderr, "worth %s at %u: work %d islands %d, calls it ends at %d\n", f.name.c_str(), ins[0].at, work, islands, endingCalls);
         // At least four steps of its own for each such call (fib 3: slower; Canvas.fillTurned 6
         // and Image.of 4: quicker, by 8% and 5% of fillTurned and drawPicture).
-        return work >= 3 && work >= ratio * islands && work >= 4 * endingCalls;
+        // A function a call from native code may enter (2026-12-03, toww's maybeLogModeSwitch: four steps, a log line
+        // written on a branch seldom taken): with no region, each such call is a way out of its caller's native code
+        // and back in; with one, only a call that takes the VM's branch is. Two steps of its own for each.
+        const int asked = function && f.nativeCallable ? 2 : ratio;
+        return work >= 3 && work >= asked * islands && work >= 4 * endingCalls;
     }
     // The instructions run only where a small method's object is of another class: from where a
     // JUMP_IF_NOT_CLASS jumps to, the call made as before, up to where the JUMP over them (the end
@@ -10319,6 +10434,7 @@ bool mayDo(Op op) {
         case Op::CheckType:
         case Op::CheckReturn:
         case Op::Identical:
+        case Op::IsType:
         case Op::RGetUpvalue:
         case Op::JumpIfNotClass:
         case Op::RGetGlobal:

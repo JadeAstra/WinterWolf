@@ -660,6 +660,10 @@ COLD(GetOwn) {
                 // saw a field but called a getter, a read a region leaves to the VM.
                 if (caches != nullptr && caches[cache].load(std::memory_order_relaxed) == 0)
                     caches[cache].store(kSeenGetter, std::memory_order_relaxed);
+                // And the object's class among the classes the place met, as a method call's (emitter plan part
+                // 7.1): the getter a region calls in native code (2026-12-03, regions.cpp planGetter).
+                if (caches != nullptr && caches[cache].load(std::memory_order_relaxed) == kSeenGetter)
+                    noteCallClass(*frame->closure->proto, cache, instance->cls->callId);
                 SAVE_IP();
                 callClosure(asClosure(*getter), 0);
                 LOAD_FRAME();

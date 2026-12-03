@@ -1110,6 +1110,7 @@ private:
         frameStores(st, at, pc.ops);
         const FrameState& fs = g_.states[static_cast<size_t>(st)];
         const Exit& e = *fs.exit;
+        int vmCall = -1;
         // A call the region makes itself (emitter plan part 6): where the instruction's first way out
         // would leave for the VM to make it, written back, the call made here, on into the way in
         // after the call where the callee returns; the way out as before where it cannot be made.
@@ -1132,10 +1133,20 @@ private:
                 call.kind = inlineIns >= 0 ? MOp::Kind::Inline : MOp::Kind::Call;
                 call.call = info;
                 call.jump = after;
+                call.exit = vmCall;
                 pc.ops.push_back(call);
             };
+            // (In a chain, the VM's call where a class's check holds but its call cannot be made here (no code yet,
+            // no room, a poll): the Ret's piece, past the other classes' checks, which would miss: 2026-12-03,
+            // toww's `op.kind` of a Normal, its getter no code, missed at Branch's check till the region dropped.)
+            if (!x.more.empty()) vmCall = code.labels++;
             add(x.call, x.inlineIns);
             for (const auto& [info, inlineIns] : x.more) add(info, inlineIns);
+        }
+        if (vmCall >= 0) {
+            outOfLine_.push_back(std::move(pc));
+            pc = Piece{};
+            pc.label = vmCall;
         }
         MOp ret;
         ret.kind = MOp::Kind::Ret;
@@ -1536,6 +1547,7 @@ std::string verify(const Graph& g, const Code& c) {
                     // in, which loads what it reads.)
                     std::fill(st.begin(), st.end(), -1);
                     w = meet(m.jump, st);
+                    if (w.empty() && m.exit >= 0) w = meet(m.exit, st);  // (a chain's VM call: its Ret's piece)
                     break;
                 case MOp::Kind::Leave:
                     std::fill(st.begin(), st.end(), -1);  // (in a way out's piece, before its Ret)

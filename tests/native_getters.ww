@@ -1,0 +1,80 @@
+// Getters called from native code (2026-12-03): a property with a getter of its own, read in a loop's native code, has
+// its getter called there, of each class the place met in turn (a chain); a getter with no native code of its own is
+// the VM's call, not a miss of the loop's region; `x is C` of a class in native code: a subclass's object, an
+// interface, null, and an object of no class at all.
+interface Tagged { fun tag() : int }
+abstract class Op(val code : int)
+class Call(code : int) : Op(code)
+abstract class Jumpy(code : int) : Op(code), Tagged {
+  override fun tag() : int => 7
+}
+class Near(code : int) : Jumpy(code)
+class Far(code : int) : Jumpy(code)
+
+abstract class Ins {
+  abstract val op : Op
+  var kindBits = -1
+  // Worked out on first use: its `is` checks native code's too.
+  val kind : int
+    get() {
+      var k = kindBits
+      if k < 0 {
+        k = when (op) {
+          is Call -> 1
+          is Near, is Far -> 2
+          else -> 0
+        }
+        kindBits = k
+      }
+      return k
+    }
+  val wide : bool
+    get() => op.code > 100
+  // One the VM calls (a string made): no native code of its own.
+  val label : int
+    get() => "op ${op.code}".size
+}
+class Normal(override val op : Op) : Ins()
+class Branch(override val op : Op, val far : bool) : Ins()
+
+val all : open List<Ins> = []
+for i in 0..<64 {
+  all.add(i % 3 == 0 ? Branch(i % 2 == 0 ? Near(i * 5) : Far(i * 7), i % 2 == 1) : Normal(Call(i * 3)))
+}
+fun run(list : open List<Ins>) : int {
+  var sum = 0
+  for round in 0..<5000 {
+    val at = round % 64
+    val x = list[at]
+    var mix = round
+    mix = (mix * 31 + 1) % 1009
+    mix = (mix * 31 + 2) % 1009
+    mix = (mix * 31 + 3) % 1009
+    mix = (mix * 31 + 4) % 1009
+    sum += x.kind * 1000 + (x.wide ? 100 : 0) + mix % 7
+    if round % 16 == 0 { sum += x.label }
+  }
+  return sum
+}
+var sum = 0
+for pass in 0..<40 {
+  sum += run(all)
+  // New objects, their kind not worked out yet.
+  val at = pass * 13 % 64
+  all[at] = pass % 2 == 0 ? Normal(Call(pass * 7 % 301)) : Branch(Far(pass * 11 % 301), true)
+}
+
+fun count(xs : List<any?>) : int {
+  var c = 0
+  for x in xs {
+    if x is Tagged { c += 1000 }
+    if x is Jumpy { c += 100 }
+    if x is Op { c += 10 }
+    if x is Call { c += 1 }
+  }
+  return c
+}
+val mixed : List<any?> = [Call(1), Near(2), null, Far(3), "text", 4, Call(5)]
+var counted = 0
+for k in 0..<20000 { counted += count(mixed) }
+print(sum, counted)   // expect: 289551140 44840000

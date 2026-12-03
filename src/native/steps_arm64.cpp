@@ -743,7 +743,8 @@ void argClasses(Encoder& e, const CallInfo& c, int slow) {
 STEP(ncall) {
     const CallInfo& c = *reinterpret_cast<const CallInfo*>(static_cast<intptr_t>(st.ki));
     const int slow = e.label(), left = e.label(), missed = e.label(), none = e.label();
-    const int other = c.chained ? slow : missed;  // (another function or class: a chained call goes on to the next, 7.3)
+    const int next = e.label();  // (the next class's call in a chain: 7.3)
+    const int other = c.chained ? next : missed;  // (another function or class: a chained call goes on to the next, 7.3)
     const int64_t to = c.calleeAt;
     auto ctx = [&](size_t offset) { return ctxAt(e, p, offset); };
     auto callee = [&](size_t offset) { return slotAt(e, to + c.calleeContext, static_cast<int>(offset), 8); };
@@ -877,6 +878,9 @@ STEP(ncall) {
     e.load(lr, at(sp, kWayBackAt));
     e.ret();
     e.bind(slow);
+    // (In a chain, where this class's call cannot be made here, the VM's call: past the others' checks, which would miss.)
+    if (c.chained && st.exit >= 0) e.jump(exit());
+    e.bind(next);
     return true;
 }
 // A method call met by more than four classes (emitter plan part 7.4), as steps_x64.cpp's ncallv: the callee
@@ -1031,7 +1035,8 @@ STEP(ncallv) {
 STEP(inl) {
     const CallInfo& c = *reinterpret_cast<const CallInfo*>(static_cast<intptr_t>(st.ki));
     const int slow = e.label(), missed = e.label();
-    const int other = c.chained ? slow : missed;  // (another function or class: a chained call goes on to the next, 7.3)
+    const int next = e.label();  // (the next class's call in a chain: 7.3)
+    const int other = c.chained ? next : missed;  // (another function or class: a chained call goes on to the next, 7.3)
     const int64_t to = c.calleeAt;
     auto ctx = [&](size_t offset) { return ctxAt(e, p, offset); };
     kindOf(e, x1, c.f);
@@ -1097,6 +1102,9 @@ STEP(inl) {
     e.load(lr, at(sp, kWayBackAt));
     e.ret();
     e.bind(slow);
+    // (In a chain, where this class's call cannot be made here, the VM's call: past the others' checks, which would miss.)
+    if (c.chained && st.exit >= 0) e.jump(exit());
+    e.bind(next);
     return true;
 }
 // A way out of a body put in place (emitter plan part 7), as steps_x64.cpp's nleft.
