@@ -4140,10 +4140,7 @@ private:
             beginScope();
             aliasLocal("it", slotOf(held));
             aliasLocal("this", slotOf(held));
-            const bool wasWhere = whereScope_;
-            whereScope_ = true;
             compileExpr(*condition);
-            whereScope_ = wasWhere;
             endScopeKeepingValue();
             enterScope(caller);
             return;
@@ -8304,7 +8301,6 @@ private:
     // checker's globalPastReceiver): compiled as one, not looked for on the object as it runs.
     bool globalPastReceiver(const Node& at) const { return session_.checker != nullptr && session_.checker->globalPastReceiver(at); }
     bool typeName_ = false;  // emitGet reading a type's name (emitTypeName)
-    bool whereScope_ = false;  // compiling a type's condition in place (emitWhereMet)
 
     void compileNamedCall(const CallExpr& e) {
         int toEnd = -1;

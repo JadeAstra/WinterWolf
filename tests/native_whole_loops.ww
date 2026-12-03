@@ -1,0 +1,67 @@
+// A function's region with a short loop kept in it (2026-12-03): a callee whose work is a loop of a few rounds,
+// called from a loop's native code, no longer leaves for the VM at its loop each call; a return out of the loop,
+// a call inside it (its callee's code made later), a bool written out as the answer, and a callee that leaves.
+class Memory(val size : int) {
+  val ram = Bytes(size)
+  var paging = false
+  var reads = 0
+
+  fun readByte(addr : int) : int {
+    reads++
+    if addr >= size { return 0 }
+    return ram[addr]
+  }
+
+  // Its loop: a return inside it, a call inside the other.
+  private fun physMatches(addr : int, bytes : Bytes) : bool {
+    val n = bytes.size
+    if addr + n <= size {
+      for i in 0..<n { if ram[addr + i] != bytes[i] { return false } }
+      return true
+    }
+    for i in 0..<n { if readByte(addr + i) != bytes[i] { return false } }
+    return true
+  }
+
+  fun matches(addr : int, bytes : Bytes) : bool {
+    if !paging { return physMatches(addr, bytes) }
+    for i in 0..<bytes.size { if readByte(addr + i) != bytes[i] { return false } }
+    return true
+  }
+
+  // A sum of a few items, its answer an int.
+  fun sum(from : int, count : int) : int {
+    var total = 0
+    for i in 0..<count { total += ram[(from + i) % size] }
+    return total
+  }
+
+  // One that leaves: an item out of range thrown inside its loop.
+  fun strict(from : int, count : int) : int {
+    var total = 0
+    for i in 0..<count { total += ram[from + i] }
+    return total
+  }
+}
+
+val m = Memory(64)
+for i in 0..<64 { m.ram[i] = (i * 7 % 256).toByte() }
+val near = Bytes(3)
+near[0] = (21).toByte()
+near[1] = (28).toByte()
+near[2] = (35).toByte()
+var found = 0
+var sums = 0
+var caught = 0
+var log = ""
+for round in 0..<20000 {
+  val at = round % 70
+  if m.matches(at, near) { found += at + 1 }
+  sums += m.sum(at, 4)
+  if round % 1000 == 999 {
+    m.paging = !m.paging
+    try { sums += m.strict(62, 4) } catch (e : Exception) { caught++ }
+  }
+}
+log += "$found $sums $caught ${m.reads > 0}"
+print(log)   // expect: 1144 8421072 20 true

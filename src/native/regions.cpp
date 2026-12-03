@@ -526,6 +526,9 @@ struct Region {
     std::set<int> outside;
     std::set<int> seeds;
     bool function = false;  // a whole function's region
+    // A short inner loop kept in a whole function's region (2026-12-03) that the VM does some of: its start and
+    // its Loop, by instruction, for the region to be made again with it left out.
+    std::pair<int, int> vmLoop{-1, -1};
     // The calls the SSA tier may make itself (emitter plan part 6), by instruction: planCall's.
     std::map<int, native::CallInfo*> calls;
     // And of those, the ones whose callee's body is put in place (emitter plan part 7): its whole region's
@@ -3503,6 +3506,18 @@ struct Region {
                         c.fall(s);
                         return;
                     }
+                    // A bool as memory holds it, or as entered (a call's result, taken as of the kind its callee
+                    // returns: 2026-12-03, toww's matches returning physMatches'): checked as it is loaded into the
+                    // flag (the VM's where it is not one), as a jump on it does.
+                    if (type == kTypeBool && (bits & (kEntry | kMem)) != 0 && (bits & ~(kEntry | kMem | kBool)) == 0) {
+                        LOp& l = c.op("loadflag");
+                        l.slot = top - 1;
+                        c.leaves(l);
+                        s.flag = top - 1;
+                        s.kinds[top - 1] = memorySlots.count(top - 1) ? K{kMem} : K{kBool};
+                        c.fall(s);
+                        return;
+                    }
                     // A byte (an item of a Bytes, 2026-12-03: toww's physReadByte, `return ram[addr]`) returned as an
                     // int: made one, as the VM's check does (widenedByte); the same whole number in its register.
                     if (type == kTypeInt && (bits & (kByte | kWhole)) != 0 && (bits & ~(kByte | kWhole | kInt)) == 0) {
@@ -4826,7 +4841,9 @@ struct Region {
                     if (e == static_cast<int>(i) + 1 && (calls.count(static_cast<int>(i)) != 0 || likelyCalls.count(static_cast<int>(i)) != 0)) {
                         const int result = u8(ins[i], 3);
                         uint16_t kind = callResults.count(static_cast<int>(i)) != 0 ? callResults.at(static_cast<int>(i)) : readNext(e, result);
-                        if (kind != 0) back.kinds[result] = K{static_cast<uint16_t>(kEntry | kind)};
+                        // (A bool left as entered: read into the flag, and checked, where it is used; a way in holds no
+                        // bool in the flag, which a way out would then find in neither, 2026-12-03, toww's matches.)
+                        if (kind != 0 && kind != kBool) back.kinds[result] = K{static_cast<uint16_t>(kEntry | kind)};
                         for (int slot = 0; slot < back.top; slot++)
                             if (slot != result && back.kind(slot).bits == kEntry)
                                 if (const uint16_t g = readNext(e, slot); g != 0) back.kinds[slot] = K{static_cast<uint16_t>(kEntry | g)};
@@ -4857,7 +4874,11 @@ struct Region {
             const auto t = index.find(static_cast<uint32_t>(i32(ins[j], 0)));
             if (t == index.end() || t->second <= 0) continue;
             for (size_t k = static_cast<size_t>(t->second); k <= j; k++)
-                if (in[k].known && results[k].island && !results[k].ends) refuse("the VM's work inside an inner loop, which has a region of its own");
+                if (in[k].known && results[k].island && !results[k].ends &&
+                    !(function && (calls.count(static_cast<int>(k)) != 0 || likelyCalls.count(static_cast<int>(k)) != 0))) {
+                    vmLoop = {t->second, static_cast<int>(j)};
+                    refuse("the VM's work inside an inner loop, which has a region of its own");
+                }
         }
         // No way in at an island: the VM runs it as it comes to it. (Its ways there within the
         // region, made as to a way in, still write back and load: so it may stay one.)
@@ -5538,7 +5559,7 @@ struct Region {
     }
 
     void lookAtListsOnce() {
-        // A whole function's region, its loops left out: each of its reads made once a call, so
+        // A whole function's region, its loops left out (or gone round a few times each call): each of its reads made once a call, so
         // looking first only adds the prologue and the context set to nothing each time it is
         // entered (2026-11-16: Canvas.layering, drawPicture 6% slower where its null tests made
         // it look).
@@ -10521,10 +10542,46 @@ void makeRegionsTimed(FunctionProto& f, const NativeSeen& seen, uint32_t head, s
         auto h = index.find(head);
         const int last = lastOwn(f, index);
         if (h == index.end() || last <= h->second) return;
+        // A short loop with none inside it, every instruction one a loop's region does, kept in (2026-12-03,
+        // WW_WHOLE_LOOPS=0: none): left out, a callee whose work is such a loop (toww's physMatches, comparing a
+        // few bytes) left for the VM at it on every call, its caller's native code with it. Where the VM does some of
+        // it after all (a call whose callee has no code yet), the region is made again with it left out.
+        static const bool keepShort = [] {
+            const char* asked = std::getenv("WW_WHOLE_LOOPS");
+            return asked == nullptr || std::string(asked) != "0";
+        }();
         for (const Candidate& l : loops) {
             bool inner = false;
             for (const auto& [from, to] : leftOut) inner = inner || (l.first >= from && l.last <= to);
-            if (!inner && l.first > h->second && l.last <= last) leftOut.emplace(l.first, l.last);
+            if (inner || l.first <= h->second || l.last > last) continue;
+            bool keep = keepShort && l.last - l.first <= 40;
+            for (const Candidate& o : loops) keep = keep && !(o.first > l.first && o.last < l.last);
+            for (int i = l.first; i <= l.last && keep; i++)
+                keep = mayDoInLoop(f, all[static_cast<size_t>(i)]) || all[static_cast<size_t>(i)].op == Op::Return;  // (a return out of the loop: the call's)
+            // And only one gone round a few times each time it starts, as its own region made first counted (its
+            // times round, loopbackc's, by the times the VM went in at its head): kept in, a loop gone round often
+            // has the region's lists and fields looked at as it is entered, which a call from native code cannot
+            // (a prologue), and a long loop gains nothing (the kernels' __mulAdd, a row each, 9 times slower).
+            // One not counted (not run yet, or made again) left out.
+            if (keep) {
+                bool few = false;
+                if (const auto* now = f.regionsNow.load(std::memory_order_acquire))
+                    for (const FunctionProto::NativeRegion& r : *now)
+                        if (r.head == all[static_cast<size_t>(l.first)].at && r.first && r.counts != nullptr) {
+                            const uint64_t entered = r.counts->entries, round = r.counts->runs[r.counts->at.size()];
+                            bool counted = false;  // (more than its first instruction: a template's loop counts nothing past it)
+                            for (size_t k = 1; k < r.counts->at.size() && !counted; k++) counted = r.counts->runs[k] != 0;
+                            few = entered >= 16 && counted && round <= entered * 8;
+                            if (const char* d = std::getenv("WW_DUMP_NATIVE"); d != nullptr && f.name == d)
+                                std::fprintf(stderr, "== %s: the loop at %u gone into %llu times, round %llu: %s\n", f.name.c_str(), r.head,
+                                             static_cast<unsigned long long>(entered), static_cast<unsigned long long>(round), few ? "kept in" : "left out");
+                        }
+                keep = few;
+            }
+            if (const char* d = std::getenv("WW_DUMP_NATIVE"); d != nullptr && f.name == d)
+                std::fprintf(stderr, "== %s: the loop at %u %s the function's region\n", f.name.c_str(), all[static_cast<size_t>(l.first)].at,
+                             keep ? "kept in" : "left out of");
+            if (!keep) leftOut.emplace(l.first, l.last);
         }
         loops.assign(1, Candidate{h->second, last});
     }
@@ -10761,6 +10818,13 @@ void makeRegionsTimed(FunctionProto& f, const NativeSeen& seen, uint32_t head, s
             intLists.insert(r.wantInts.begin(), r.wantInts.end());
             memorySlots.insert(r.wantMemory.begin(), r.wantMemory.end());
             if (attempt < 7 && intLists.size() + memorySlots.size() > had) continue;
+            // A short loop kept in a whole function's region that the VM does some of: left out after all.
+            if (attempt < 7 && r.function && r.vmLoop.first >= 0 &&
+                leftOut.emplace(c.first + r.vmLoop.first, c.first + r.vmLoop.second).second) {
+                if (dumping) std::fprintf(stderr, "== %s: the loop at %u left out of the function's region: %s\n", f.name.c_str(),
+                                          all[static_cast<size_t>(c.first + r.vmLoop.first)].at, e.what());
+                continue;
+            }
             refusals++;
             if (dumping) {
                 std::fprintf(stderr, "== %s: no region for the loop at %u: %s\n", f.name.c_str(), all[static_cast<size_t>(c.first)].at, e.what());
@@ -10879,7 +10943,11 @@ bool findLoops(FunctionProto& f) {
                 for (int i = fh; i <= last && same; i++) {
                     if (all[static_cast<size_t>(i)].op != Op::Return) continue;
                     const Ins* before = i > 0 ? &all[static_cast<size_t>(i) - 1] : nullptr;
-                    const uint8_t type = before != nullptr && before->op == Op::CheckReturn ? before->o[0] : 0;
+                    // (Or a bool written out, `return false`, which the compiler does not check: 2026-12-03, toww's
+                    // physMatches, whose callers checked its answer as the VM's.)
+                    const uint8_t type = before != nullptr && before->op == Op::CheckReturn                          ? before->o[0]
+                                         : before != nullptr && (before->op == Op::True || before->op == Op::False) ? kTypeBool
+                                                                                                                   : 0;
                     if ((type != kTypeInt && type != kTypeFloat && type != kTypeBool) || (returned != 0 && type != returned)) same = false;
                     returned = type;
                 }
