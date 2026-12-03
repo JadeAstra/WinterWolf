@@ -1265,6 +1265,27 @@ void verifyFunction(FunctionProto& f, const Program& program, bool now, bool tru
 
 int stackDepthAtEnd(FunctionProto& f, const Program& program) { return analyzeStack(f, program, true); }
 
+namespace {
+// Whether stack code is best run as it is, as code run once is: it goes back nowhere (a loop,
+// or a call of itself made one), and has none of the instructions two in one (AddLocal,
+// MulConst, LtLocals, ...), which only the translator's R instructions carry out.
+bool runsAsItIs(const std::vector<uint8_t>& code) {
+    for (size_t at = 0; at < code.size(); at += instructionSize(code, at)) {
+        switch (static_cast<Op>(code[at])) {
+            case Op::Loop: case Op::TailLoop:
+            case Op::AddLocal: case Op::SubLocal: case Op::MulLocal: case Op::DivLocal: case Op::ModLocal:
+            case Op::LtLocal: case Op::LeLocal: case Op::GtLocal: case Op::GeLocal: case Op::EqLocal:
+            case Op::AddConst: case Op::SubConst: case Op::MulConst: case Op::DivConst: case Op::ModConst:
+            case Op::LtConst: case Op::LeConst: case Op::GtConst: case Op::GeConst: case Op::EqConst:
+            case Op::AddLocals: case Op::SubLocals: case Op::MulLocals: case Op::DivLocals:
+            case Op::LtLocals: case Op::LeLocals: case Op::GtLocals: case Op::GeLocals: case Op::EqLocals: return false;
+            default: break;
+        }
+    }
+    return true;
+}
+}  // namespace
+
 void translateNow(FunctionProto& f) {
     // One at a time: threads of one VM take turns, but a function read late (loadDeferred) or
     // a program of its own may be reached by more than one.
@@ -1272,11 +1293,16 @@ void translateNow(FunctionProto& f) {
     std::lock_guard<std::mutex> hold(translating);
     if (f.untranslated == nullptr) return;
     loadBody(f);
-    // The standard library's own top-level code runs once, as a program starts, and only makes
-    // its classes and functions: its stack code is run as it is, threaded, which takes a third
-    // of the time of translating its 30 KB into R instructions that would pay for themselves
-    // only in a loop.
-    const bool once = f.name == "<script>" && f.source == "<std>";
+    // A file's or a folder's top-level code runs once, as it is imported: the standard library's,
+    // and any other that can (runsAsItIs), as a folder's code set up ahead (its imports, functions
+    // and classes) can. Its stack code is run as it is, threaded, which takes a third of the
+    // time of translating it into R instructions that would pay for themselves only in a loop
+    // (Snippy's runtime's 6,500 instructions took 12 ms to translate: the Snippy speed plan).
+    // So does a class's body, which makes the class, run as it is made: translating it read the
+    // bodies of all its methods, to see which of its slots they keep (Snippy's print(1) read
+    // 1,926 functions' bodies as it started, almost all of them methods never called).
+    const bool once = (f.name == "<script>" && (f.source == "<std>" || runsAsItIs(f.code))) ||
+                      (f.name.rfind("<class ", 0) == 0 && runsAsItIs(f.code));
     std::vector<int> depths;
     StackSteps steps;
     // As verified, only the depths (and what each instruction does to the stack) are wanted
@@ -1707,7 +1733,7 @@ struct Writer {
         // reaches in full), so that it can be read by itself when first asked for. One read
         // without its body is written as it was read.
         if (f.laterBody != nullptr) {
-            str(f.laterBody->bytes);
+            str(std::string(std::string_view(*f.laterBody->image).substr(f.laterBody->at, f.laterBody->size)));
             return;
         }
         std::ostringstream apart;
@@ -1812,13 +1838,14 @@ struct Writer {
 };
 
 struct Reader {
-    const std::string& data;
+    std::string_view data;
     Program& program;
     VM& vm;
     size_t pos = 0;
     std::vector<const FileReach*> reaches{};  // as they were written
     bool defer = false;                     // a class's description left to be read when asked for
     bool lazyBodies = false;                // a function's body left to be read when asked for (loadBody)
+    std::shared_ptr<const std::string> image{};  // what `data` is in, where bodies are left to be read later
 
     [[noreturn]] void corrupt() { throw std::runtime_error("corrupt or truncated bytecode file"); }
 
@@ -1856,7 +1883,7 @@ struct Reader {
     }
     std::string str() {
         uint32_t n = count(1);
-        std::string s = data.substr(pos, n);
+        std::string s(data.substr(pos, n));
         pos += n;
         return s;
     }
@@ -1934,13 +1961,14 @@ struct Reader {
 
         // The body: kept as its bytes where it may be read later, else read now, in place.
         const uint32_t bodySize = count(1);
-        if (lazyBodies && !f->chooser) {
-            f->laterBody = std::make_unique<FunctionProto::LaterBody>(
-                FunctionProto::LaterBody{data.substr(pos, bodySize), &vm, &program, nesting});
+        if (lazyBodies && !f->chooser && image != nullptr) {
+            f->laterBody = std::make_unique<FunctionProto::LaterBody>(FunctionProto::LaterBody{
+                image, static_cast<size_t>(data.data() + pos - image->data()), bodySize, &vm, &program, nesting});
         } else {
             Reader own{data, program, vm, pos};
             own.defer = defer;
             own.lazyBodies = lazyBodies;
+            own.image = image;
             own.body(f, nesting);
             if (own.pos != pos + bodySize) corrupt();
         }
@@ -2054,7 +2082,7 @@ struct Reader {
             FunctionProto* described;
             if (defer) {
                 described = program.newProto();
-                described->deferred = std::make_unique<FunctionProto::Deferred>(FunctionProto::Deferred{data.substr(pos, size), &vm, &program});
+                described->deferred = std::make_unique<FunctionProto::Deferred>(FunctionProto::Deferred{std::string(data.substr(pos, size)), &vm, &program});
             } else {
                 Reader apart{data, program, vm, pos};
                 described = apart.proto(nesting + 1);
@@ -2079,10 +2107,11 @@ void loadBody(FunctionProto& f) {
     std::lock_guard<std::mutex> hold(loading);
     if (f.laterBody == nullptr) return;
     const std::unique_ptr<FunctionProto::LaterBody> kept = std::move(f.laterBody);
-    Reader r{kept->bytes, *kept->program, *kept->vm, 0};
+    Reader r{std::string_view(*kept->image).substr(0, kept->at + kept->size), *kept->program, *kept->vm, kept->at};
     r.lazyBodies = true;
+    r.image = kept->image;
     r.body(&f, kept->nesting);
-    if (r.pos != kept->bytes.size()) r.corrupt();
+    if (r.pos != kept->at + kept->size) r.corrupt();
     // What its header's checks left for the body, and its nested functions' headers, as a
     // program's are as it is read: theirs verified at their first calls.
     verifyBody(f, *kept->program);
@@ -2234,10 +2263,18 @@ bool looksLikeBytecode(const std::string& data) {
 }
 
 void readProgram(Program& program, VM& vm, const std::string& data, bool trusted) {
+    // Trusted, its functions' bodies are read later, from a copy of it they share.
+    if (trusted) return readProgram(program, vm, std::make_shared<const std::string>(data), true);
+    readProgram(program, vm, std::shared_ptr<const std::string>(std::shared_ptr<const std::string>(), &data), false);
+}
+
+void readProgram(Program& program, VM& vm, std::shared_ptr<const std::string> image, bool trusted) {
+    const std::string& data = *image;
     if (!looksLikeBytecode(data)) throw std::runtime_error("not a WinterWolf bytecode file");
     Reader r{data, program, vm, sizeof kMagic};
     r.defer = true;
     r.lazyBodies = trusted;  // ww's own making: each function's body read when it is first asked for
+    if (trusted) r.image = std::move(image);
 
     uint8_t version = r.u8();
     if (version != kFormatVersion)

@@ -12,12 +12,12 @@ out = []
 out.append("// Made by tools/snippy/errno_table.py from CPython 3.14 on Linux: do not edit.")
 out.append("// errno's names and their numbers, in order of number; errno.errorcode keeps the first of")
 out.append("// each number's names as CPython's does.")
-out.append("internal val __pyErrnoNames : List<string> = [" + ", ".join('"%s"' % n for n, _ in names) + "]")
-out.append("internal val __pyErrnoValues : List<int> = [" + ", ".join(str(v) for _, v in names) + "]")
+out.append("internal lazy val __pyErrnoNames : List<string> = [" + ", ".join('"%s"' % n for n, _ in names) + "]")
+out.append("internal lazy val __pyErrnoValues : List<int> = [" + ", ".join(str(v) for _, v in names) + "]")
 out.append("// errno.errorcode's name for each number.")
-out.append("internal val __pyErrorCodeNames : List<Pair<int, string>> = [" +
+out.append("internal lazy val __pyErrorCodeNames : List<Pair<int, string>> = [" +
            ", ".join('Pair(%d, "%s")' % (c, errno.errorcode[c]) for c in sorted(errno.errorcode)) + "]")
 out.append("// os.strerror(n) for n from 0 to " + str(max(codes)) + ".")
 msgs = [os.strerror(i) for i in range(max(codes) + 1)]
-out.append("internal val __pyStrerrors : List<string> = [" + ", ".join('"%s"' % m.replace("\\", "\\\\").replace('"', '\\"') for m in msgs) + "]")
+out.append("internal lazy val __pyStrerrors : List<string> = [" + ", ".join('"%s"' % m.replace("\\", "\\\\").replace('"', '\\"') for m in msgs) + "]")
 print("\n".join(out))

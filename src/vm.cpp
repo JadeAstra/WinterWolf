@@ -194,7 +194,7 @@ VM::~VM() {
     Obj* obj = objects_;
     while (obj != nullptr) {
         Obj* next = obj->next;
-        delete obj;
+        if (!leftAsTheProcessEnds || obj->type == ObjType::Resource) delete obj;
         obj = next;
     }
 }

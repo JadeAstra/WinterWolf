@@ -15,6 +15,11 @@ object PyUnboundT {
 }
 val pyUnbound : any = PyUnboundT
 
+// What a builtin type's dict is to be given when first asked for (PyType.later): a method
+// descriptor, and one only where it has none of that name.
+internal object __PyLaterT {}
+internal object __PyLaterIfNotT {}
+
 // What an iterator's next gives at its end.
 object PyEndT {
   override fun toString() : string => "<end>"
@@ -80,7 +85,19 @@ class PyType(var name : string, var qualname : string, var module : string) : Py
   var cName : string? = null
   var bases : List<PyType> = []
   var mro : List<PyType> = []
-  val dict : open Map<string, any?> = {:}
+  private val own : open Map<string, any?> = {:}
+  // What a builtin type's dict is given as the runtime starts (pyInitRuntime), kept to be given
+  // the first time its dict is asked for: most programs ask few types, and making their 500
+  // method descriptors took most of a program's start under GC stress (the Snippy speed plan,
+  // part 1). By name, in order: a method descriptor of that name (__pyLater), one only where the
+  // dict has no such name yet (__pyLaterIfNot), or a value.
+  private var waiting : open List<any?>? = null
+  private var waitingValues : open List<any?>? = null
+  val dict : open Map<string, any?>
+    get() {
+      if (waiting != null) { giveWaiting() }
+      return own
+    }
   var metaclass : PyType? = null
   // The classes made with it as a base, in the order they were made (type.__subclasses__);
   // held, not weakly as CPython holds them: WinterWolf has no weak references.
@@ -124,6 +141,44 @@ class PyType(var name : string, var qualname : string, var module : string) : Py
     }
     found[name] = result
     return result
+  }
+
+  // A method descriptor for each of `names`, given to its dict when first asked for; `ifNot`:
+  // only for a name it has none of by then. The list is kept whole: one call for them all.
+  fun later(names : List<string>, ifNot : bool = false) {
+    if (waiting == null) {
+      waiting = []
+      waitingValues = []
+    }
+    waiting!!.add(names)
+    waitingValues!!.add(ifNot ? __PyLaterIfNotT : __PyLaterT)
+  }
+
+  // `value` for `name`, after what waits already: at once where nothing does.
+  fun laterSet(name : string, value : any?) {
+    if (waiting == null) {
+      own[name] = value
+      return
+    }
+    waiting!!.add(name)
+    waitingValues!!.add(value)
+  }
+
+  private fun giveWaiting() {
+    val entries = waiting!!
+    val values = waitingValues!!
+    waiting = null
+    waitingValues = null
+    for i in 0..<entries.size {
+      val v = values[i]
+      if (v === __PyLaterT or v === __PyLaterIfNotT) {
+        for n in entries[i] as List<string> {
+          if (v === __PyLaterT or !(n in own.keys)) { own[n] = PyMethodDescriptor(this, n) }
+        }
+      } else {
+        own[entries[i] as string] = v
+      }
+    }
   }
 
   // Whether it is `other` or a class under it.

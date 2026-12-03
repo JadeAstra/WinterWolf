@@ -10,22 +10,9 @@
 #   4  numeric      c.isnumeric()                  any Numeric_Type
 #   8  id start     c.isidentifier()               XID_Start, or '_'
 #   16 id continue  ("a" + c).isidentifier()       XID_Continue
-# The table is the runs of one value: a letter for the value, then how far past the last run's
-# start this one starts, in base 32 (digits 0-9 and a-v), as tools/snippy/unicode.py writes its own.
+# The table is the runs of one value, each one number: where it starts times 32, plus the value.
+# A list literal, so nothing is decoded when it is first used (the Snippy speed plan, part 1).
 import sys
-
-LETTERS = "ABCDEFGHIJKLMNOPQRSTUVWXYZ!#%&*+"   # no $, which a WinterWolf string reads as a value
-DIGITS = "0123456789abcdefghijklmnopqrstuv"
-
-
-def base32(n):
-    if n == 0:
-        return "0"
-    out = ""
-    while n:
-        out = DIGITS[n % 32] + out
-        n //= 32
-    return out
 
 
 def classes(cp):
@@ -34,18 +21,13 @@ def classes(cp):
             (8 if c.isidentifier() else 0) | (16 if ("a" + c).isidentifier() else 0))
 
 
-text = []
+runs = []
 prev_value = None
-prev_start = 0
-runs = 0
 for cp in range(0x110000):
     v = classes(cp)
     if v != prev_value:
-        text.append(LETTERS[v] + base32(cp - prev_start))
+        runs.append(cp * 32 + v)
         prev_value = v
-        prev_start = cp
-        runs += 1
-table = "".join(text)
 
 out = sys.stdout
 out.write("// The classes of every code point that Python's str methods ask about and the general category\n")
@@ -54,9 +36,13 @@ out.write("// and XID_Continue. Unicode %s, made by tools/snippy/classes.py from
           __import__("unicodedata").unidata_version)
 out.write("// (%d.%d), asking its own methods. Do not edit. Read by pyCharClasses in Text/Repr.ww.\n\n" %
           sys.version_info[:2])
-out.write("// The %d runs, as tools/snippy/classes.py writes them.\n" % runs)
-out.write("internal val __pyClassesTable : string =\n")
-width = 96
-pieces = [table[i:i + width] for i in range(0, len(table), width)]
-for i, p in enumerate(pieces):
-    out.write('  "' + p + '"' + (" +\n" if i + 1 < len(pieces) else "\n"))
+out.write("// The %d runs, each where it starts times 32 plus its classes.\n" % len(runs))
+out.write("internal lazy val __pyClassRuns : List<int> = [\n")
+line = "  "
+for i, r in enumerate(runs):
+    item = str(r) + ("," if i + 1 < len(runs) else "")
+    if len(line) + len(item) + 1 > 100:
+        out.write(line.rstrip() + "\n")
+        line = "  "
+    line += item + " "
+out.write(line.rstrip() + "\n]\n")

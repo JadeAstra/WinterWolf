@@ -59,8 +59,10 @@ uint64_t namesHash(std::vector<std::string> names);
 uint64_t textHash(const std::string& text);
 
 // The program kept for the script at `path`, if nothing it was made from has changed since:
-// its bytecode. False when there is none, or it no longer holds.
-bool cachedProgram(const std::string& path, std::string& bytecode);
+// its bytecode. False when there is none, or it no longer holds. Files and folders in `own`, the
+// libraries this ww carries as it wrote them out (lib-<hash>), are not looked at: the entry is
+// this ww's, and so are they.
+bool cachedProgram(const std::string& path, std::string& bytecode, const std::string& own = {});
 
 // Keeps a script's program for its next run. `bytecode` makes the program's bytes; it is
 // called, and the entry written, on a thread of its own, as the program starts, so the

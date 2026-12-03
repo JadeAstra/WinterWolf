@@ -885,10 +885,11 @@ static bool timed(double& total, Work work) {
 }
 
 // A kept program, read as a bytecode file is; one that cannot be read counts as not kept.
-static bool loadKept(VM& vm, const std::string& bytecode, std::unique_ptr<Program>& owner) {
+static bool loadKept(VM& vm, std::string& bytecode, std::unique_ptr<Program>& owner) {
     auto kept = std::make_unique<Program>();
     try {
-        readProgram(*kept, vm, bytecode, true);
+        // Its functions' bodies are read from it as they are first called: moved, not copied.
+        readProgram(*kept, vm, std::make_shared<const std::string>(std::move(bytecode)), true);
     } catch (const std::exception&) {
         return false;
     }
@@ -910,7 +911,7 @@ int loadProgram(const std::string& path, VM& vm, CompilerSession*& session, Prog
             readProgram(*programOwner, vm, data);
             program = programOwner.get();
             session = nullptr;
-        } else if (std::string kept; timed(compileTimes.cacheCheck, [&] { return cachedProgram(path, kept); }) &&
+        } else if (std::string kept; timed(compileTimes.cacheCheck, [&] { return cachedProgram(path, kept, builtInLibraries()); }) &&
                                       timed(compileTimes.cacheRead, [&] { return loadKept(vm, kept, programOwner); })) {
             // Nothing it was made from has changed since it was kept: it starts at once (D145).
             program = programOwner.get();
@@ -1027,6 +1028,22 @@ int runFile(const std::string& path, std::vector<std::string> scriptArgs) {
     setSelfCommand({executablePath().string(), std::filesystem::absolute(path).string()});
     const int code = runProgram(vm, *program, program->entry);
     finishKeeping();
+    // The process ends as this returns: the program, the compiler's session and the VM's objects
+    // are left to it rather than freed a piece at a time, which took 3 to 5 ms of every run (the
+    // Snippy speed plan, part 1). Not under the address sanitizer, which would count them lost.
+    bool sanitized = false;
+#if defined(__SANITIZE_ADDRESS__)
+    sanitized = true;
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer)
+    sanitized = true;
+#endif
+#endif
+    if (!sanitized) {
+        vm.leftAsTheProcessEnds = true;
+        (void)programOwner.release();
+        (void)sessionOwner.release();
+    }
     return code;
 }
 

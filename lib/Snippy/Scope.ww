@@ -97,17 +97,17 @@ internal fun pyGlobalRef(any : PyScope, name : string) : PyRef => PyRef(PyRefKin
 // A Snippy name as a WinterWolf one: letters, digits and _ as they are, anything else as _x and
 // its code in hex and _.
 fun pyMangle(name : string) : string {
-  var plain = true
-  for c in name {
-    if (!((c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or (c >= '0' and c <= '9') or c == '_')) { plain = false }
-  }
-  if (plain) { return name }
+  // The usual plain name found so with one call, not a turn of a loop for each letter (the
+  // translator under GC stress collects at each: the Snippy speed plan, part 1).
+  if (__pyMangleNothing.matches(name)) { return name }
   val sb = StringBuilder()
   for c in name {
     if ((c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or (c >= '0' and c <= '9') or c == '_') { sb.append(c) } else { sb.append("_x" + c.code.toString(16) + "_") }
   }
   return sb.toString()
 }
+
+internal lazy val __pyMangleNothing = Regex("[A-Za-z0-9_]*")
 
 // The scopes of a module: each made as the tree is walked, kept by the node that makes it.
 class PyScopes(val file : string) {
@@ -404,6 +404,20 @@ class PyScopes(val file : string) {
           bind(e.id, s)
           if (e.ctx == PyCtx.Del) { s.deleted.add(e.id) }
         }
+      }
+      // The commonest walked as the fields below would walk them, without making the list of
+      // their fields (the translator under GC stress collects at each call: the Snippy speed
+      // plan, part 1).
+      is PyConstant -> { }
+      is PyAttribute -> expr(e.value, s)
+      is PyCall -> {
+        expr(e.func, s)
+        for a in e.args { expr(a, s) }
+        for k in e.keywords { expr(k.value, s) }
+      }
+      is PyBinOp -> {
+        expr(e.left, s)
+        expr(e.right, s)
       }
       is PyNamedExpr -> {
         if (inAnnotation) { fail("named expression cannot be used within an annotation", e) }

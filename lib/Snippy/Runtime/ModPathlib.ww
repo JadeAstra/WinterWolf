@@ -1,5 +1,4 @@
 import Snippy.Text.*
-import Web.*
 // pathlib (the Snippy plan, part 5.3, step 6), in WinterWolf: CPython 3.14's PurePath,
 // PurePosixPath, PureWindowsPath, Path, PosixPath and WindowsPath, Python classes a program can
 // subclass, keeping what CPython keeps (_raw_paths, _drv, _root, _tail_cached, _str). The rules
@@ -307,9 +306,9 @@ internal fun __plMakePurePath() : PyType {
   m["as_uri"] = pyLibMethod("PurePath", "as_uri") { self, a ->
     if (!__plIsAbsolute(self)) { throw pyValueError("relative path can't be expressed as a file URI") }
     val drive = __plDrive(self)
-    if (drive.size == 2 and drive[1] == ':') { "file:///" + drive + UrlEncoding.encode(__plAsPosix(self)[2..], "/") }
-    else if (drive.isNotEmpty()) { "file:" + UrlEncoding.encode(__plAsPosix(self), "/") }
-    else { "file://" + UrlEncoding.encode(pyPathStr(self), "/") }
+    if (drive.size == 2 and drive[1] == ':') { "file:///" + drive + __plQuote(__plAsPosix(self)[2..], "/") }
+    else if (drive.isNotEmpty()) { "file:" + __plQuote(__plAsPosix(self), "/") }
+    else { "file://" + __plQuote(pyPathStr(self), "/") }
   }
   m["full_match"] = pyLibMethod("PurePath", "full_match") { self, a ->
     a.only(["pattern", "case_sensitive"])
@@ -655,6 +654,48 @@ internal fun __plDelete(self : any?) {
   }
 }
 
+// urllib.parse.quote, as as_uri and pathname2url have it: the str's UTF-8, each byte
+// percent-encoded but letters, digits, "_.-~" and those in `safe`. Here rather than Web's
+// UrlEncoding, as importing Web made Crypto and Web as every Snippy program started (the Snippy
+// speed plan, part 1).
+internal fun __plQuote(text : string, safe : string) : string {
+  val out = StringBuilder()
+  for (b in text.toBytes().toList()) {
+    val v = b.toInt()
+    val c = v.char
+    if ((v >= 0x30 and v <= 0x39) or (v >= 0x41 and v <= 0x5A) or (v >= 0x61 and v <= 0x7A) or c == '_' or c == '.' or c == '-' or
+        c == '~' or (v < 0x80 and safe.contains(c))) {
+      out.append(c)
+    } else {
+      out.append('%').append("0123456789ABCDEF"[v >> 4]).append("0123456789ABCDEF"[v & 15])
+    }
+  }
+  return out.toString()
+}
+
+// urllib.parse.unquote, as url2pathname has it: each %XX the byte it stands for, the bytes read as
+// UTF-8; a '%' with no two hex digits after it kept as it is.
+internal fun __plUnquote(text : string) : string {
+  if (!text.contains('%')) { return text }
+  fun hex(c : int) : int => c >= 0x30 and c <= 0x39 ? c - 0x30 : c >= 0x41 and c <= 0x46 ? c - 0x37 : c >= 0x61 and c <= 0x66 ? c - 0x57 : -1
+  val bytes = text.toBytes()
+  val out = Bytes(bytes.size)
+  var n = 0
+  var i = 0
+  while (i < bytes.size) {
+    val v = bytes[i].toInt()
+    if (v == 0x25 and i + 2 < bytes.size and hex(bytes[i + 1].toInt()) >= 0 and hex(bytes[i + 2].toInt()) >= 0) {
+      out[n] = (hex(bytes[i + 1].toInt()) * 16 + hex(bytes[i + 2].toInt())).toByteWrapped()
+      i += 3
+    } else {
+      out[n] = v.toByteWrapped()
+      i += 1
+    }
+    n++
+  }
+  return out[0..<n].decodeToString()
+}
+
 // urllib.request.pathname2url, with the scheme.
 internal fun __plPathToUrl(path0 : string) : string {
   val windows = __pyOsWindows()
@@ -668,11 +709,11 @@ internal fun __plPathToUrl(path0 : string) : string {
       if (drive.size >= 4 and drive[0..<4].upper() == "UNC/") { drive = "//" + drive[4..] }
     }
     if (drive.size == 2 and drive[1] == ':') { drive = "///" + drive }
-    drive = UrlEncoding.encode(drive, "/:")
+    drive = __plQuote(drive, "/:")
   } else if (root.isNotEmpty()) {
     root = "//" + root
   }
-  return "file:" + drive + root + UrlEncoding.encode(r.rest, "/")
+  return "file:" + drive + root + __plQuote(r.rest, "/")
 }
 
 // urllib.request.url2pathname, the scheme required.
@@ -704,7 +745,7 @@ internal fun __plUrlToPath(uri : string) : string {
   } else if (!local) {
     throw pyValueError("file:// scheme is supported only on localhost")
   }
-  return UrlEncoding.decode(rest)
+  return __plUnquote(rest)
 }
 
 internal lazy val __plPathType : PyType = __plMakePath()

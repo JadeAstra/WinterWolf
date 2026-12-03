@@ -56,15 +56,14 @@ fun pyInitRuntime() {
   if (__pyInitDone) { return }
   __pyInitDone = true
   __pyConstructors()
-  fun fill(t : PyType, names : List<string>) {
-    for n in names { t.dict[n] = PyMethodDescriptor(t, n) }
-  }
+  // Each type's method descriptors and values given when its dict is first asked for (PyType.later).
+  fun fill(t : PyType, names : List<string>) { t.later(names) }
   fill(pyObjectType, __pyCommonDunders())
-  pyObjectType.dict["__init__"] = __pyObjectInit
-  pyObjectType.dict["__new__"] = __pyObjectNew
-  pyObjectType.dict["__init_subclass__"] = PyClassMethod(PyBuiltin("__init_subclass__", { a, k -> null }))
-  pyObjectType.dict["__subclasshook__"] = PyClassMethod(PyBuiltin("__subclasshook__", { a, k -> pyNotImplemented }))
-  pyObjectType.dict["__doc__"] = "The base class of the class hierarchy."
+  pyObjectType.laterSet("__init__", __pyObjectInit)
+  pyObjectType.laterSet("__new__", __pyObjectNew)
+  pyObjectType.laterSet("__init_subclass__", PyClassMethod(PyBuiltin("__init_subclass__", { a, k -> null })))
+  pyObjectType.laterSet("__subclasshook__", PyClassMethod(PyBuiltin("__subclasshook__", { a, k -> pyNotImplemented })))
+  pyObjectType.laterSet("__doc__", "The base class of the class hierarchy.")
   __pyObjectInit.owner = "object"
   for t in [pyIntType, pyFloatType, pyComplexType] { fill(t, __pyNumberDunders()) }
   // The special methods CPython's immutable builtins list as their own (int.__dict__ has
@@ -77,34 +76,34 @@ fun pyInitRuntime() {
   for t in [pyTupleType, pyFrozenSetType] { fill(t, compare) }
   fill(pyIntType, __pyIntDunders())
   fill(pyIntType, __pyIntNames())
-  pyIntType.dict["from_bytes"] = PyClassMethod(PyBuiltin("from_bytes", { a, k -> pyIntFromBytes(PyArgs(a, k, "from_bytes()")) }))
+  pyIntType.laterSet("from_bytes", PyClassMethod(PyBuiltin("from_bytes", { a, k -> pyIntFromBytes(PyArgs(a, k, "from_bytes()")) })))
   fill(pyFloatType, __pyFloatNames())
-  pyFloatType.dict["fromhex"] = PyClassMethod(PyBuiltin("fromhex", { a, k -> pyFloatFromHex(a[1] as string) }))
+  pyFloatType.laterSet("fromhex", PyClassMethod(PyBuiltin("fromhex", { a, k -> pyFloatFromHex(a[1] as string) })))
   fill(pyComplexType, ["conjugate"])
   // float.from_number(x), complex.from_number(x) (3.14): a number made one, never text.
-  pyFloatType.dict["from_number"] = PyClassMethod(PyBuiltin("from_number", { a, k ->
+  pyFloatType.laterSet("from_number", PyClassMethod(PyBuiltin("from_number", { a, k ->
     val x = a[1]
     if (x is string or x is Bytes or x is PyByteArray or x is Complex or !(pyIsNumber(x) or x is PyObject)) {
       throw pyTypeError("must be real number, not ${pyTypeName(x)}")
     }
     pyFloatOf1(x)
-  }))
-  pyComplexType.dict["from_number"] = PyClassMethod(PyBuiltin("from_number", { a, k ->
+  })))
+  pyComplexType.laterSet("from_number", PyClassMethod(PyBuiltin("from_number", { a, k ->
     val x = a[1]
     if (x is string or x is Bytes or x is PyByteArray or !(pyIsNumber(x) or x is PyObject)) {
       throw pyTypeError("complex() argument 'real' must be a real number, not ${pyTypeName(x)}")
     }
     __pyToComplex(x)
-  }))
+  })))
   fill(pyStrType, __pyStrNames())
-  pyStrType.dict["maketrans"] = PyStaticMethod(PyBuiltin("maketrans", { a, k -> pyMakeTrans(a) }))
+  pyStrType.laterSet("maketrans", PyStaticMethod(PyBuiltin("maketrans", { a, k -> pyMakeTrans(a) })))
   fill(pyListType, __pyListNames())
   fill(pyDictType, __pyDictNames())
-  pyDictType.dict["fromkeys"] = PyClassMethod(PyBuiltin("fromkeys", { a, k ->
+  pyDictType.laterSet("fromkeys", PyClassMethod(PyBuiltin("fromkeys", { a, k ->
     val d = pyCall0(a[0])
     for x in pyIterable(a[1]) { pySetItem(d, x, a.size > 2 ? a[2] : null) }
     d
-  }))
+  })))
   fill(pySetType, __pySetNames(false))
   fill(pyFrozenSetType, __pySetNames(true))
   fill(pyTupleType, __pyTupleNames())
@@ -113,21 +112,21 @@ fun pyInitRuntime() {
   fill(pyMemoryViewType, __pyMemoryViewNames())
   for t in [pyBytesType, pyByteArrayType] {
     val array = t === pyByteArrayType
-    t.dict["fromhex"] = PyClassMethod(PyBuiltin("fromhex", { a, k ->
+    t.laterSet("fromhex", PyClassMethod(PyBuiltin("fromhex", { a, k ->
       val made = pyBytesFromHex(a[1])
       array ? PyByteArray(made) : made
-    }))
-    t.dict["maketrans"] = PyStaticMethod(PyBuiltin("maketrans", { a, k -> pyBytesMakeTrans(a[0], a[1]) }))
+    })))
+    t.laterSet("maketrans", PyStaticMethod(PyBuiltin("maketrans", { a, k -> pyBytesMakeTrans(a[0], a[1]) })))
   }
-  for v in ["obj", "nbytes", "itemsize", "format", "ndim", "shape", "strides", "suboffsets", "readonly", "c_contiguous",
-            "f_contiguous", "contiguous"] { pyMemoryViewType.dict[v] = PyMethodDescriptor(pyMemoryViewType, v) }
+  fill(pyMemoryViewType, ["obj", "nbytes", "itemsize", "format", "ndim", "shape", "strides", "suboffsets", "readonly", "c_contiguous",
+                          "f_contiguous", "contiguous"])
   fill(pyRangeType, ["count", "index", "__len__", "__getitem__", "__iter__", "__contains__", "__reversed__"])
   for p in __pyCPythonSpecials() {
-    for n in p.second { if (!(n in p.first.dict.keys)) { p.first.dict[n] = PyMethodDescriptor(p.first, n) } }
+    p.first.later(p.second, ifNot = true)
   }
   // Those whose objects cannot be hashed say so as CPython's do: __hash__ None.
-  for t in [pyListType, pyDictType, pySetType, pyByteArrayType] { t.dict["__hash__"] = null }
-  for t in [pyBytesType, pyByteArrayType] { t.dict["__buffer__"] = PyMethodDescriptor(t, "__buffer__") }
+  for t in [pyListType, pyDictType, pySetType, pyByteArrayType] { t.laterSet("__hash__", null) }
+  for t in [pyBytesType, pyByteArrayType] { fill(t, ["__buffer__"]) }
   fill(pySliceType, ["indices"])
   fill(pyNoneType, ["__bool__"])
   fill(pyTextIOType, ["write", "flush", "writelines", "isatty", "fileno"])
@@ -139,8 +138,8 @@ fun pyInitRuntime() {
   fill(pyBuiltinFunctionType, ["__call__"])
   fill(pyPropertyType, ["__get__", "__set__", "__delete__", "getter", "setter", "deleter"])
   fill(pyTypeType, ["mro", "__subclasses__", "__instancecheck__", "__subclasscheck__", "__call__", "__prepare__"])
-  pyTypeType.dict["__init__"] = __pyObjectInit
-  pyTypeType.dict["__new__"] = PyStaticMethod(PyBuiltin("__new__", { a, k ->
+  pyTypeType.laterSet("__init__", __pyObjectInit)
+  pyTypeType.laterSet("__new__", PyStaticMethod(PyBuiltin("__new__", { a, k ->
     val meta = a[0] as PyType
     if (a.size == 2) { pyTypeOf(a[1]) } else {
       val bases = a[2]
@@ -148,8 +147,8 @@ fun pyInitRuntime() {
       val nPos = a.size - kwN.size
       pyNewClass(meta, a[1] as string, bases is PyTuple ? (bases as PyTuple).items : [], pyAsDict(a[3])!!, kwN, a[nPos..])
     }
-  }))
-  pyTypeType.dict["__prepare__"] = PyClassMethod(PyBuiltin("__prepare__", { a, k -> pyNewDict() }))
+  })))
+  pyTypeType.laterSet("__prepare__", PyClassMethod(PyBuiltin("__prepare__", { a, k -> pyNewDict() })))
   val excInit = PyBuiltin("__init__", { a, k ->
     val e = a[0]
     if (e is PyExc) {
@@ -159,7 +158,7 @@ fun pyInitRuntime() {
     null
   })
   excInit.owner = "BaseException"
-  pyBaseExceptionType.dict["__init__"] = excInit
+  pyBaseExceptionType.laterSet("__init__", excInit)
   // OSError's: two to five arguments are errno, strerror and the file names (5.3 step 6), as
   // its __new__ took them.
   val osInit = PyBuiltin("__init__", { a, k ->
@@ -178,9 +177,9 @@ fun pyInitRuntime() {
     null
   })
   osInit.owner = "OSError"
-  pyOSErrorType.dict["__init__"] = osInit
+  pyOSErrorType.laterSet("__init__", osInit)
   __pyExcStrBuiltin.owner = "BaseException"
-  pyBaseExceptionType.dict["__str__"] = __pyExcStrBuiltin
+  pyBaseExceptionType.laterSet("__str__", __pyExcStrBuiltin)
   fill(pyBaseExceptionType, ["__repr__", "with_traceback", "add_note", "__reduce__", "__setstate__"])
   fill(pyBaseExceptionGroupType, ["split", "subgroup", "derive"])
   pyTypeChanged()

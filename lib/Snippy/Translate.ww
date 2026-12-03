@@ -183,6 +183,9 @@ class PyTranslator(val tree : PyModule, val scopes : PyScopes, val path : string
   // Whether it imports doctest or timeit, which compile code as they run (doctest its examples,
   // timeit a statement given as a str).
   private var importsCompiling = false
+  // Whether the file imports hashlib or random, whose hashes are in Snippy.Hashing (it imports
+  // Crypto, which most programs need not make as they start: the Snippy speed plan, part 1).
+  private var importsHashing = false
   // PEP 695: the type parameters in view where what is translated is worked out in their scope (a
   // def's annotations, a class's bases, a type alias's value), innermost last.
   private val typeOverride : open List<Map<string, string>> = []
@@ -281,6 +284,7 @@ class PyTranslator(val tree : PyModule, val scopes : PyScopes, val path : string
     out.append(sb.toString())
     val first = StringBuilder()
     first.append("import Snippy.Runtime.*; ")
+    if (importsHashing or compilesCode()) { first.append("import Snippy.Hashing.*; ") }
     for (found, alias) in imports { first.append("import ${wwString(found)} as $alias; ") }
     for name in names { first.append("private var g_${pyMangle(name)} : any? = pyUnbound; ") }
     for p in prologue { first.append(p + "; ") }
@@ -313,6 +317,7 @@ class PyTranslator(val tree : PyModule, val scopes : PyScopes, val path : string
     out.append(" }; ({ exG : any?, exL : any? -> f0__module_(exG, exL) })")
     val first = StringBuilder()
     first.append("import Snippy.Runtime.*; ")
+    if (importsHashing) { first.append("import Snippy.Hashing.*; ") }
     for (found, alias) in imports { first.append("import ${wwString(found)} as $alias; ") }
     for p in prologue { first.append(p + "; ") }
     if (frameNames.isNotEmpty()) {
@@ -1303,6 +1308,7 @@ class PyTranslator(val tree : PyModule, val scopes : PyScopes, val path : string
       val dot = dotted.indexOf(".")
       val top = dot < 0 ? dotted : dotted[..<dot]
       if (top == "doctest" or top == "timeit") { importsCompiling = true }
+      if (top == "hashlib" or top == "random") { importsHashing = true }
     }
     val found = moduleFile(dotted, level)
     if (found != null) {
@@ -1880,6 +1886,9 @@ internal fun __pyPlainName(name : string) : bool {
 }
 
 fun wwString(s : string) : string {
+  // Most have nothing to escape, found so with one call, not two for each character (the
+  // translator under GC stress collects at each: the Snippy speed plan, part 1).
+  if (!__wwEscaped.containsMatchIn(s)) { return "\"" + s + "\"" }
   val sb = StringBuilder()
   sb.append('"')
   for c in s {
@@ -1899,3 +1908,7 @@ fun wwString(s : string) : string {
   sb.append('"')
   return sb.toString()
 }
+
+// What wwString escapes: \ " $, the controls (C0, DEL, C1), the line and paragraph separators and
+// the last two planes (private use).
+internal lazy val __wwEscaped = Regex("[\\\\\"\$\u{0}-\u{1F}\u{7F}-\u{9F}\u{2028}\u{2029}\u{F0000}-\u{10FFFF}]")

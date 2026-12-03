@@ -118,7 +118,10 @@ class PyLexer {
         if (!readIndentation()) { break }
         continue
       }
-      // Within a line: spaces, tabs and form feeds between tokens.
+      // Within a line: spaces, tabs and form feeds between tokens. (The usual one space without a
+      // turn of the loop, and a comment found with one call: the translator under GC stress
+      // collects at each, the Snippy speed plan, part 1.)
+      if (pos < src.size and src[pos] == ' ') { pos += 1 }
       while (pos < src.size and (src[pos] == ' ' or src[pos] == '\t' or src[pos] == '\u{c}')) { pos += 1 }
       if (pos >= src.size) {
         if (strings.size > 0) { throw error("f-string: expecting '}'") }
@@ -128,7 +131,8 @@ class PyLexer {
       }
       val c = src[pos]
       if (c == '#') {
-        while (pos < src.size and src[pos] != '\n') { pos += 1 }
+        val end = src.indexOf('\n', pos)
+        pos = end < 0 ? src.size : end
         continue
       }
       if (c == '\\') {
@@ -151,11 +155,11 @@ class PyLexer {
         atLineStart = true
         continue
       }
-      if (c.code < 0x80 and (c.isLetter() or c == '_') or c.code >= 0x80 and __pyIdentifierStart(c.code)) {
+      if (c >= 'a' and c <= 'z' or c >= 'A' and c <= 'Z' or c == '_' or c.code >= 0x80 and __pyIdentifierStart(c.code)) {
         readNameOrString()
         continue
       }
-      if (c.isDigit() and c.code < 0x80 or c == '.' and peekChar(1).code < 0x80 and peekChar(1).isDigit()) {
+      if (c >= '0' and c <= '9' or c == '.' and peekChar(1) >= '0' and peekChar(1) <= '9') {
         readNumber()
         continue
       }
@@ -242,9 +246,12 @@ class PyLexer {
 
   internal fun readNameOrString() {
     val start = pos
+    // Its ASCII run in one call, then (for a name with other letters) a character at a time.
+    val run = __pyNameRun.spansAt(src, pos)
+    if (run != null) { pos = run!![1] }
     while (pos < src.size) {
       val c = src[pos]
-      if (c.code < 0x80 and (c.isLetterOrDigit() or c == '_') or c.code >= 0x80 and __pyIdentifierPart(c.code)) {
+      if (c >= 'a' and c <= 'z' or c >= 'A' and c <= 'Z' or c >= '0' and c <= '9' or c == '_' or c.code >= 0x80 and __pyIdentifierPart(c.code)) {
         pos += 1
       } else {
         break
@@ -427,7 +434,7 @@ class PyLexer {
   internal fun checkNumberEnd(hex : bool) throws PySyntaxError {
     if (pos >= src.size) { return }
     val c = src[pos]
-    if (!(c.code < 0x80 and (c.isLetterOrDigit() or c == '_') or c.code >= 0x80 and __pyIdentifierPart(c.code))) { return }
+    if (!(c >= 'a' and c <= 'z' or c >= 'A' and c <= 'Z' or c >= '0' and c <= '9' or c == '_' or c.code >= 0x80 and __pyIdentifierPart(c.code))) { return }
     for (k in ["and", "else", "for", "if", "in", "is", "not", "or"]) {
       if (pos + k.size <= src.size and src[pos ..< pos + k.size] == k) { return }
     }
@@ -485,18 +492,29 @@ class PyLexer {
   internal fun readOperator() {
     val start = pos
     val c = src[pos]
-    val three = pos + 3 <= src.size ? src[pos ..< pos + 3] : ""
-    val two = pos + 2 <= src.size ? src[pos ..< pos + 2] : ""
-    var op = ""
-    if (three == "**=" or three == "//=" or three == ">>=" or three == "<<=" or three == "...") {
-      op = three
-    } else if (two in __pyTwoCharOps) {
-      op = two
-    } else if ("+-*/%@&|^~<>()[]{},:.;=!".contains(c)) {
-      op = c.toString()
+    val c1 = pos + 1 < src.size ? src[pos + 1] : '\u{0}'
+    val c2 = pos + 2 < src.size ? src[pos + 2] : '\u{0}'
+    // Its length from its characters, without calls: the longest of Python's operators there
+    // (**= //= >>= <<= ..., then ** // << >> <= >= == != -> += -= *= /= %= &= |= ^= @= :=,
+    // then + - * / % @ & | ^ ~ < > ( ) [ ] { } , : . ; = !).
+    var size = 0
+    if ((c == '*' or c == '/' or c == '<' or c == '>') and c1 == c) {
+      size = c2 == '=' ? 3 : 2
+    } else if (c == '.' and c1 == '.' and c2 == '.') {
+      size = 3
+    } else if (c1 == '=' and (c == '=' or c == '<' or c == '>' or c == '!' or c == '+' or c == '-' or c == '*' or c == '/' or
+                              c == '%' or c == '&' or c == '|' or c == '^' or c == '@' or c == ':')) {
+      size = 2
+    } else if (c == '-' and c1 == '>') {
+      size = 2
+    } else if (c == '(' or c == ')' or c == ',' or c == '.' or c == ':' or c == '[' or c == ']' or c == '=' or c == '{' or
+               c == '}' or c == '+' or c == '-' or c == '*' or c == '/' or c == '%' or c == '@' or c == '&' or c == '|' or
+               c == '^' or c == '~' or c == '<' or c == '>' or c == ';' or c == '!') {
+      size = 1
     } else {
       throw error(c.code < 0x80 ? "invalid syntax" : pyIsPrintable(c.code) ? "invalid character '$c' (U+" + pyHex(c.code, 4).upper() + ")" : "invalid non-printable character U+" + pyHex(c.code, 4).upper())
     }
+    val op = src[pos ..< pos + size]
     // Inside an f-string's field, ':' at the field's own depth begins its format spec, and its
     // '}' ends it; '!' (not '!=') is the conversion's.
     if (strings.size > 0) {
@@ -531,8 +549,8 @@ class PyLexer {
   }
 }
 
-internal val __pyTwoCharOps : Set<string> = setOf("**", "//", "<<", ">>", "<=", ">=", "==", "!=", "->", "+=", "-=", "*=", "/=", "%=",
-                                                    "&=", "|=", "^=", "@=", ":=")
+// A name's ASCII letters, digits and underscores, which readNameOrString takes in one call.
+internal lazy val __pyNameRun = Regex("[A-Za-z0-9_]+")
 
 // Whether `c` is a digit of the base (2, 8, 10 or 16).
 internal fun __pyDigitOf(c : char, base : int) : bool {

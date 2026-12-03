@@ -1070,7 +1070,12 @@ struct FunctionProto {
     // it was written in until something first asks for it (loadBody): a program's start reads
     // many functions it never calls, and most of reading one is its body (2026-11-09).
     struct LaterBody {
-        std::string bytes;
+        // The image it is in, shared by every function read from it, and where in it: a copy of
+        // each body took a megabyte or more of copying as a large program started (the Snippy
+        // speed plan, part 1).
+        std::shared_ptr<const std::string> image;
+        size_t at;
+        size_t size;
         VM* vm;
         Program* program;
         int nesting;
@@ -1297,6 +1302,8 @@ void writeProgram(const Program& program, std::ostream& out);
 // `trusted` as for verifyFunction: a program kept in the cache, or a worker's image, both made by
 // this ww; a bytecode file or a built program's own is checked whole as it is read.
 void readProgram(Program& program, VM& vm, const std::string& data, bool trusted = false);
+// The same for an image the functions read later may go on pointing into (a trusted one's).
+void readProgram(Program& program, VM& vm, std::shared_ptr<const std::string> data, bool trusted);
 bool looksLikeBytecode(const std::string& data);
 
 // ---- A part of a program kept by itself (D145) ----

@@ -1323,6 +1323,10 @@ public:
     // An error nobody caught was reported, in a thread or a job, with no handler to take it: the
     // program's exit code is then 70, however the rest of it ends.
     bool uncaughtReported = false;
+    // The process ends once this VM is taken apart (ww running a program): what holds something
+    // outside its memory (a Resource) is let go, but the rest of the objects are not freed one by
+    // one, which the system does at once (the Snippy speed plan, part 1).
+    bool leftAsTheProcessEnds = false;
     bool deliveryPosted = false;
     void deliverUnasked(bool atEnd);
 

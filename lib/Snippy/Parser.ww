@@ -824,7 +824,10 @@ class PyParser {
 
   internal fun conjunction() : PyExpr throws PySyntaxError {
     val t = toks[p]
-    val first = inversion()
+    // inversion() read in place where there is no 'not': a call fewer for each operand, as in
+    // binary() and factor() (the translator under GC stress collects at every call: the Snippy
+    // speed plan, part 1).
+    val first = isKw("not") ? inversion() : comparison()
     if (!isKw("and")) { return first }
     val values : open List<PyExpr> = [first]
     while (acceptKw("and")) { values.add(inversion()) }
@@ -842,7 +845,7 @@ class PyParser {
 
   internal fun comparison() : PyExpr throws PySyntaxError {
     val t = toks[p]
-    val left = bitwiseOr()
+    val left = binary(1)
     val ops : open List<PyCmpOp> = []
     val comparators : open List<PyExpr> = []
     while (true) {
@@ -878,86 +881,50 @@ class PyParser {
       }
       if (op == null) { break }
       ops.add(op!!)
-      comparators.add(bitwiseOr())
+      comparators.add(binary(1))
     }
     if (ops.size == 0) { return left }
     return at(PyCompare(left, ops, comparators), t)
   }
 
-  internal fun bitwiseOr() : PyExpr throws PySyntaxError {
-    val t = toks[p]
-    var left = bitwiseXor()
-    while (acceptOp("|")) { left = at(PyBinOp(left, PyOperator.BitOr, bitwiseXor()), t) }
-    return left
-  }
+  internal fun bitwiseOr() : PyExpr throws PySyntaxError => binary(1)
 
-  internal fun bitwiseXor() : PyExpr throws PySyntaxError {
-    val t = toks[p]
-    var left = bitwiseAnd()
-    while (acceptOp("^")) { left = at(PyBinOp(left, PyOperator.BitXor, bitwiseAnd()), t) }
-    return left
-  }
-
-  internal fun bitwiseAnd() : PyExpr throws PySyntaxError {
-    val t = toks[p]
-    var left = shiftExpr()
-    while (acceptOp("&")) { left = at(PyBinOp(left, PyOperator.BitAnd, shiftExpr()), t) }
-    return left
-  }
-
-  internal fun shiftExpr() : PyExpr throws PySyntaxError {
-    val t = toks[p]
-    var left = sum()
-    while (true) {
-      if (acceptOp("<<")) {
-        left = at(PyBinOp(left, PyOperator.LShift, sum()), t)
-      } else if (acceptOp(">>")) {
-        left = at(PyBinOp(left, PyOperator.RShift, sum()), t)
-      } else {
-        break
-      }
-    }
-    return left
-  }
-
-  internal fun sum() : PyExpr throws PySyntaxError {
-    val t = toks[p]
-    var left = term()
-    while (true) {
-      if (acceptOp("+")) {
-        left = at(PyBinOp(left, PyOperator.Add, term()), t)
-      } else if (acceptOp("-")) {
-        left = at(PyBinOp(left, PyOperator.Sub, term()), t)
-      } else {
-        break
-      }
-    }
-    return left
-  }
-
-  internal fun term() : PyExpr throws PySyntaxError {
+  // Python's binary operators from | to the multiplications, by precedence climbing: | 1, ^ 2,
+  // & 3, << and >> 4, + and - 5, * / // % @ 6, each left to right, what binds tighter than
+  // `level` read as the right operand by a call of its own. An operand with no operator after it
+  // takes one call, where a function for each level took six.
+  internal fun binary(level : int) : PyExpr throws PySyntaxError {
     val t = toks[p]
     var left = factor()
     while (true) {
+      val o = toks[p]
+      if (o.kind != PyTokenKind.Op) { break }
       var op : PyOperator? = null
-      if (isOp("*")) {
-        op = PyOperator.Mult
-      } else if (isOp("/")) {
-        op = PyOperator.Div
-      } else if (isOp("//")) {
-        op = PyOperator.FloorDiv
-      } else if (isOp("%")) {
-        op = PyOperator.Mod
-      } else if (isOp("@")) {
-        op = PyOperator.MatMult
+      var binds = 0
+      when (o.text) {
+        "|" -> { op = PyOperator.BitOr; binds = 1 }
+        "^" -> { op = PyOperator.BitXor; binds = 2 }
+        "&" -> { op = PyOperator.BitAnd; binds = 3 }
+        "<<" -> { op = PyOperator.LShift; binds = 4 }
+        ">>" -> { op = PyOperator.RShift; binds = 4 }
+        "+" -> { op = PyOperator.Add; binds = 5 }
+        "-" -> { op = PyOperator.Sub; binds = 5 }
+        "*" -> { op = PyOperator.Mult; binds = 6 }
+        "/" -> { op = PyOperator.Div; binds = 6 }
+        "//" -> { op = PyOperator.FloorDiv; binds = 6 }
+        "%" -> { op = PyOperator.Mod; binds = 6 }
+        "@" -> { op = PyOperator.MatMult; binds = 6 }
+        else -> { }
       }
-      if (op == null) { break }
+      if (op == null or binds < level) { break }
       p += 1
-      left = at(PyBinOp(left, op!!, factor()), t)
+      left = at(PyBinOp(left, op!!, binary(binds + 1)), t)
     }
     return left
   }
 
+  // A unary operator's operand, or a power: `await` and `**` read here, not by functions of
+  // their own.
   internal fun factor() : PyExpr throws PySyntaxError {
     val t = toks[p]
     var op : PyUnaryOp? = null
@@ -972,23 +939,10 @@ class PyParser {
       p += 1
       return at(PyUnaryOpExpr(op!!, factor()), t)
     }
-    return power()
-  }
-
-  internal fun power() : PyExpr throws PySyntaxError {
-    val t = toks[p]
-    val base = awaitPrimary()
+    val awaited = acceptKw("await")
+    val base : PyExpr = awaited ? at(PyAwait(primary()), t) : primary()
     if (acceptOp("**")) { return at(PyBinOp(base, PyOperator.Pow, factor()), t) }
     return base
-  }
-
-  internal fun awaitPrimary() : PyExpr throws PySyntaxError {
-    if (isKw("await")) {
-      val t = toks[p]
-      p += 1
-      return at(PyAwait(primary()), t)
-    }
-    return primary()
   }
 
   internal fun primary() : PyExpr throws PySyntaxError {

@@ -897,6 +897,15 @@ void registerCharMethods(VM& vm) {
     CHARACTER_CLASS("isCased", Cased)
     CHARACTER_CLASS("isCaseIgnorable", CaseIgnorable)
 #undef CHARACTER_CLASS
+    // Its general category, as Unicode (16.0) names it: "Lu", "Nd", "Zs" and the rest, "Cn" for
+    // one unassigned (the Snippy speed plan, part 1: Snippy's unicodedata.category reads it).
+    vm.defineMethod(T, "category", 0, 0, [](VM& vm, Value self, int, Value*) -> Value {
+        static constexpr const char* kNames[] = {"Cn", "Lu", "Ll", "Lt", "Lm", "Lo", "Mn", "Mc", "Me", "Nd",
+                                                 "Nl", "No", "Pc", "Pd", "Ps", "Pe", "Pi", "Pf", "Po", "Sm",
+                                                 "Sc", "Sk", "So", "Zs", "Zl", "Zp", "Cc", "Cf", "Cs", "Co"};
+        static_assert(sizeof kNames / sizeof kNames[0] == static_cast<size_t>(unicode::Category::Co) + 1);
+        return Value::object(vm.intern(kNames[static_cast<size_t>(unicode::category(static_cast<uint32_t>(self.as.i)))]));
+    });
     // The same letter in the other case, as Java's Character.toUpperCase and toLowerCase give it: one
     // character for one, the char itself where it has none.
     vm.defineMethod(T, "upper", 0, 0, [](VM&, Value self, int, Value*) -> Value {

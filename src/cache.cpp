@@ -41,6 +41,8 @@ constexpr uintmax_t kMostBytes = 500ull * 1024 * 1024;
 struct Writing {
     std::thread writer;
     std::vector<std::function<void()>> jobs;
+    // Something was written since the cache was last trimmed: only then can it have grown.
+    bool wrote = false;
     ~Writing() {
         if (writer.joinable()) writer.join();
     }
@@ -221,10 +223,15 @@ void startKeeping() {
     {
         std::lock_guard<std::mutex> hold(used().lock);
         if (!used().entries.empty()) {
+            // An entry marked within the hour is not marked again: looking at its time is much
+            // quicker than setting it (the Snippy speed plan, part 1).
             writing().jobs.push_back([entries = std::move(used().entries)] {
                 std::error_code ec;
                 const auto now = fs::file_time_type::clock::now();
-                for (const fs::path& e : entries) fs::last_write_time(e, now, ec);
+                for (const fs::path& e : entries) {
+                    const auto at = fs::last_write_time(e, ec);
+                    if (ec || now - at > std::chrono::hours(1)) fs::last_write_time(e, now, ec);
+                }
             });
             used().entries.clear();
         }
@@ -232,10 +239,14 @@ void startKeeping() {
     if (writing().jobs.empty()) return;
     if (writing().writer.joinable()) writing().writer.join();
     waitForCacheWriter = &waitForKeeping;
-    writing().writer = std::thread([todo = std::move(writing().jobs)] {
+    // Trimmed only after something was written, as nothing else makes the cache bigger: looking at
+    // each of its files took a millisecond or two of every run (the Snippy speed plan, part 1).
+    const bool trimming = writing().wrote;
+    writing().wrote = false;
+    writing().writer = std::thread([todo = std::move(writing().jobs), trimming] {
         for (const auto& job : todo) job();
         const fs::path dir = cacheDirectory();
-        if (!dir.empty()) trim(dir);
+        if (trimming && !dir.empty()) trim(dir);
     });
     writing().jobs.clear();
 }
@@ -409,17 +420,52 @@ bool unchanged(const Source& s) {
     return size == s.size && readAll(s.path, text) && hex(textHash(text)) == s.hash;
 }
 
-bool cachedProgram(const std::string& path, std::string& bytecode) {
+bool cachedProgram(const std::string& path, std::string& bytecode, const std::string& own) {
     const fs::path entry = entryFor(path);
     if (entry.empty()) return false;
-    std::string text;
-    if (!readAll(entry, text)) return false;
-    std::istringstream in(text);
+#ifdef _WIN32
+    std::FILE* file = _wfopen(entry.c_str(), L"rb");
+#else
+    std::FILE* file = std::fopen(entry.c_str(), "rb");
+#endif
+    if (file == nullptr) return false;
+    struct Closing {
+        std::FILE* file;
+        ~Closing() { std::fclose(file); }
+    } closing{file};
+    // Its lines first, read a piece at a time until the one that says how many bytes follow; the
+    // bytes, most of it (7 MB for a Snippy program), only once what they were made from is found
+    // unchanged, and read straight into place.
+    std::string head;
+    size_t lines = std::string::npos;  // where the bytes start, after the lines
+    for (char piece[65536];;) {
+        const size_t got = std::fread(piece, 1, sizeof piece, file);
+        const size_t from = head.size() < 8 ? 0 : head.size() - 8;
+        head.append(piece, got);
+        if (const size_t last = head.find("\nbytes ", from); last != std::string::npos) {
+            if (const size_t eol = head.find('\n', last + 1); eol != std::string::npos) {
+                lines = eol + 1;
+                break;
+            }
+        }
+        if (got < sizeof piece) return false;
+    }
+    std::istringstream in(head.substr(0, lines));
     std::string line;
     if (!std::getline(in, line) || line != kMagic) return false;
     if (!std::getline(in, line) || line != "exe " + executableStamp()) return false;
+    // The libraries this ww carries, written out by it into a folder named by their hash
+    // (builtInLibraries): as unchanged as ww.exe itself, which the line above holds the entry to.
+    // Not looked at: Snippy's runtime's 96 files took 5 ms of its start (the Snippy speed plan,
+    // part 1). Found by the folder's name, as a path may be kept in another form than the one
+    // the folder was asked for by (a packaged app's own folders, on Windows).
+    const std::string ownName = own.empty() ? std::string() : fs::path(own).filename().string();
+    auto carried = [&ownName](const std::string& at) {
+        return !ownName.empty() && (at.find("\\" + ownName + "\\") != std::string::npos || at.find("/" + ownName + "/") != std::string::npos);
+    };
     std::vector<Source> sources;
-    size_t at = 0, n = 0;
+    size_t n = 0;
+    bool counted = false;
     while (std::getline(in, line)) {
         std::istringstream fields(line);
         std::string kind;
@@ -433,15 +479,15 @@ bool cachedProgram(const std::string& path, std::string& bytecode) {
             readTimes(fields, s);
         } else if (kind == "bytes") {
             readNumber(fields, n);
-            at = static_cast<size_t>(in.tellg());
+            counted = static_cast<bool>(fields);
             break;
         } else {
             return false;
         }
         std::getline(fields >> std::ws, s.path);
-        sources.push_back(std::move(s));
+        if (!carried(s.path)) sources.push_back(std::move(s));
     }
-    if (at == 0 || at == static_cast<size_t>(-1) || at + n != text.size()) return false;
+    if (!counted) return false;
 
     // Looking at a file takes the system a while, so they are looked at a few at a time: eight
     // threads at most (measured 2026-11-19 on the start-up budgets' 850 files and folders: 14.5
@@ -459,7 +505,15 @@ bool cachedProgram(const std::string& path, std::string& bytecode) {
     for (std::thread& t : threads) t.join();
     if (!holds) return false;
 
-    bytecode = text.substr(at, n);
+    // The bytes: those read with the lines, then the rest, and nothing after them.
+    const size_t had = (std::min)(head.size() - lines, n);
+    if (head.size() - lines > n) return false;
+    bytecode.resize(n);
+    std::memcpy(bytecode.data(), head.data() + lines, had);
+    if (std::fread(bytecode.data() + had, 1, n - had, file) != n - had || std::fgetc(file) != EOF) {
+        bytecode.clear();
+        return false;
+    }
     // Used now: the last to go when the cache is trimmed.
     markUsed(entry);
     return true;
@@ -481,6 +535,7 @@ void keepProgram(const std::string& path, std::vector<SourceRead> files, std::ve
         text += bytes;
         write(entry, std::move(text));
     });
+    writing().wrote = true;
     startKeeping();
 }
 
@@ -544,6 +599,7 @@ void keepUnit(const std::string& unit, KeptUnit kept, std::function<std::string(
         text += bytes;
         write(entry, std::move(text));
     });
+    writing().wrote = true;
 }
 
 }  // namespace ww
