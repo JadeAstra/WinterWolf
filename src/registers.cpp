@@ -1324,6 +1324,7 @@ void threadCode(FunctionProto& f, size_t opBytes) {
     f.nativeCallMisses = nullptr;
     f.nativeCallable = false;
     f.nativeParamChecks.clear();
+    f.nativeClassParams.clear();
     f.nativeReturnType = 0;
     f.nativeCallsMade = 0;
     f.nativeCallsLeft = 0;

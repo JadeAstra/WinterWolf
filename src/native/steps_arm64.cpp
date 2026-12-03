@@ -580,34 +580,39 @@ STEP(sameobj) {
     e.bind(done);
     return true;
 }
-// `x == E`, E an enum's entry with no == of its own: as steps.cpp's isent.
+// `x == y` of an enum's entries, the enum with no == of its own: as steps.cpp's isent. (kFlag, the answer, holds
+// the class until then; kAddr only between places read, which may take it.)
 STEP(isent) {
     (void)p;
-    const int done = e.label();
+    const int done = e.label(), none = e.label();
     kindOf(e, kScratch, st.slot2);
     cmpK(e, kScratch, Lay::kKindObj);
     e.jump(NE, exit());
-    e.load(kScratch, slotAt(e, st.slot2, 8, 8));
-    e.movImm(kScratch2, st.ki);
-    e.cmp(kScratch, kScratch2);
+    e.load(kScratch2, slotAt(e, st.slot2, 8, 8));
+    e.loadByte(kScratch, at(kScratch2, Lay::kObjType));
+    cmpK(e, kScratch, Lay::kTypeInstance);
     e.jump(NE, exit());
-    e.movz(kFlag, 0, 0);
+    e.load(kScratch, at(kScratch2, Lay::kInstClass));
+    e.movImm(kFlag, st.ret);
+    e.cmp(kScratch, kFlag);
+    e.jump(NE, exit());
     kindOf(e, kScratch, st.slot);
     cmpK(e, kScratch, Lay::kKindNull);
-    e.jump(EQ, local(done));
+    e.jump(EQ, local(none));
     cmpK(e, kScratch, Lay::kKindObj);
     e.jump(NE, exit());
     e.load(kScratch, slotAt(e, st.slot, 8, 8));
-    e.loadByte(kScratch2, at(kScratch, Lay::kObjType));
-    cmpK(e, kScratch2, Lay::kTypeInstance);
+    e.loadByte(kAddr, at(kScratch, Lay::kObjType));
+    cmpK(e, kAddr, Lay::kTypeInstance);
     e.jump(NE, exit());
-    e.load(kScratch2, at(kScratch, Lay::kInstClass));
-    e.movImm(kAddr, st.ret);
-    e.cmp(kScratch2, kAddr);
+    e.load(kAddr, at(kScratch, Lay::kInstClass));
+    e.cmp(kAddr, kFlag);
     e.jump(NE, exit());
-    e.movImm(kScratch2, st.ki);
     e.cmp(kScratch, kScratch2);
     e.cset(EQ, kFlag);
+    e.jump(local(done));
+    e.bind(none);
+    e.movz(kFlag, 0, 0);
     e.bind(done);
     return true;
 }
@@ -710,6 +715,29 @@ STEP(homecopy) {
 // stores; x15 to x17 are the places' and the constants' own, as everywhere.)
 constexpr int32_t kCallRoom = 176;
 static_assert(kCallRoom % 16 == 0 && kWayBackAt + 8 <= kCallRoom, "a callee's room: on 16, its way back in it");
+// Each argument in a slot of the class its parameter's check asks (CallInfo::classes), as x86-64's argClasses. (x1, x3.)
+void argClasses(Encoder& e, const CallInfo& c, int slow) {
+    for (int k = 0; k < c.argc && k < 4; k++) {
+        if (c.classes[k] == nullptr) continue;
+        const int fine = e.label();
+        kindOf(e, x1, c.x[k]);
+        if ((c.nullable & (1 << k)) != 0) {
+            cmpK(e, x1, Lay::kKindNull);
+            e.jump(EQ, local(fine));
+        }
+        cmpK(e, x1, Lay::kKindObj);
+        e.jump(NE, local(slow));
+        e.load(x3, slotAt(e, c.x[k], 8, 8));
+        e.loadByte(x1, at(x3, Lay::kObjType));
+        cmpK(e, x1, Lay::kTypeInstance);
+        e.jump(NE, local(slow));
+        e.load(x1, at(x3, Lay::kInstClass));
+        e.movImm(x3, static_cast<int64_t>(reinterpret_cast<intptr_t>(c.classes[k])));
+        e.cmp(x1, x3);
+        e.jump(NE, local(slow));
+        e.bind(fine);
+    }
+}
 STEP(ncall) {
     const CallInfo& c = *reinterpret_cast<const CallInfo*>(static_cast<intptr_t>(st.ki));
     const int slow = e.label(), left = e.label(), missed = e.label(), none = e.label();
@@ -753,6 +781,7 @@ STEP(ncall) {
             cmpK(e, x1, c.kinds[k]);
             e.jump(NE, local(slow));
         }
+    argClasses(e, c, slow);
     // Native levels left, room for the callee's frame and context, nothing asked (the poll).
     e.load(x10, ctx(offsetof(RegionContext, callsLeft)));
     cmpK(e, x10, 0);
@@ -900,6 +929,7 @@ STEP(ncallv) {
         e.jump(NE, local(slow));
         e.bind(any);
     }
+    argClasses(e, c, slow);
     e.load(x10, ctx(offsetof(RegionContext, callsLeft)));
     cmpK(e, x10, 0);
     e.jump(LE, local(slow));
@@ -1035,6 +1065,7 @@ STEP(inl) {
             cmpK(e, x1, c.kinds[k]);
             e.jump(NE, local(slow));
         }
+    argClasses(e, c, slow);
     e.load(x10, ctx(offsetof(RegionContext, callsLeft)));
     cmpK(e, x10, 0);
     e.jump(LE, local(slow));

@@ -693,19 +693,20 @@ STENCIL(sameobj) {
     i9 = a.kind == b.kind && (a.kind == kKindNull || a.p == b.p);
     NEXT;
 }
-// `x == E` (2026-12-03, toww's `m == Mode.long`): E an entry (ww_ki) of an enum with no == of its own (its class
-// ww_ret), in slot ww_slot2; the flag = slot ww_slot's value is E. That null, or an object of E's class (whose == is
-// the very same object), here; E not there, or anything else, the VM's.
+// `x == y` of an enum's entries (2026-12-03, toww's `m == Mode.long`, and `mode != m` with neither known): an enum with
+// no == of its own (its class ww_ret); the flag = slot ww_slot's value is the entry in slot ww_slot2 (the very same
+// object). That in ww_slot2 an entry of that class, the other null or one too; anything else the VM's. (Before, the
+// entry in ww_slot2 was the one seen as the region was made, ww_ki: a field's entry, another in each object, missed.)
 STENCIL(isent) {
     const Slot& e = *slot2At(base);
-    if (e.kind != kKindObj || reinterpret_cast<int64_t>(e.p) != ww_ki) EXIT;
+    if (e.kind != kKindObj || e.p[kObjType] != kTypeInstance || word<int64_t>(e.p + kInstClass) != ww_ret) EXIT;
     const Slot& v = *slotAt(base);
     if (v.kind == kKindNull) {
         i9 = 0;
         NEXT;
     }
     if (v.kind != kKindObj || v.p[kObjType] != kTypeInstance || word<int64_t>(v.p + kInstClass) != ww_ret) EXIT;
-    i9 = reinterpret_cast<int64_t>(v.p) == ww_ki;
+    i9 = v.p == e.p;
     NEXT;
 }
 // ---- Maps and sets (2026-11-16, sets-maps-plan part 1) ----
@@ -2310,6 +2311,30 @@ STENCIL(setpv) {
     const Slot& v = *slot2At(base);
     if (at == nullptr || (seen & 0xFFFF) != 0 || v.kind == kKindRef || v.kind == kKindUndefined) EXIT;
     std::memcpy(at, &v, sizeof(Slot));
+    NEXT;
+}
+// A field of a class's type written whole (2026-12-03, toww's `prevOp = op`), which the VM checks each time (no
+// quick way): ww_ki the layout of the object the region saw (bits 32 up) and the field's place in it (bits 16 to
+// 31); ww_ret the field's class, bit 0 set where it may be null. Slot ww_slot's object of that layout, this core's;
+// slot ww_slot2's value null where the type allows it, else an object of that class or of one whose parent it is
+// (toww's `Instruction`, an enum class whose objects are its cases'; one further down the VM's). Anything else the
+// VM's.
+STENCIL(setpc) {
+    const Slot& o = *slotAt(base);
+    const uint64_t seen = static_cast<uint64_t>(ww_ki);
+    if (o.kind != kKindObj || o.p[kObjType] != kTypeInstance || word<uint32_t>(o.p + kInstShape) != static_cast<uint32_t>(seen >> 32) ||
+        o.p[kObjCore] != ctxCore(base))
+        EXIT;
+    const Slot& v = *slot2At(base);
+    const int64_t type = ww_ret & ~int64_t{1};
+    if (v.kind == kKindNull) {
+        if ((ww_ret & 1) == 0) EXIT;
+    } else {
+        if (v.kind != kKindObj || v.p[kObjType] != kTypeInstance) EXIT;
+        const uint8_t* const cls = word<const uint8_t*>(v.p + kInstClass);
+        if (reinterpret_cast<int64_t>(cls) != type && word<int64_t>(cls + kClassSuper) != type) EXIT;
+    }
+    std::memcpy(const_cast<uint8_t*>(o.p) + ((seen >> 16) & 0xFFFF), &v, sizeof(Slot));
     NEXT;
 }
 // ia = the size of the list or bytes in slot ww_slot, as `size` gives it (a while loop's

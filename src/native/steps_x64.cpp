@@ -157,6 +157,28 @@ using Enc = Encoder;
 // A step done by its C++ function (below): what an emitted step does where it does not do the work.
 void callStep(Encoder& e, const Step& st, const EmitPlace& p);
 
+// Each argument in a slot of the class its parameter's check asks (CallInfo::classes, CHECK_PARAM, 2026-12-03): null
+// where the type allows it, or an object of that very class; else to `slow`, the call the VM's. (r8 and r9.)
+void argClasses(Encoder& e, const CallInfo& c, int slow) {
+    for (int k = 0; k < c.argc && k < 4; k++) {
+        if (c.classes[k] == nullptr) continue;
+        const int fine = e.label();
+        if ((c.nullable & (1 << k)) != 0) {
+            e.cmpByteImm(slotAt(c.x[k]), Lay::kKindNull);
+            e.jump(E, local(fine));
+        }
+        e.cmpByteImm(slotAt(c.x[k]), Lay::kKindObj);
+        e.jump(NE, local(slow));
+        e.load(r8, slotAt(c.x[k], 8));
+        e.cmpByteImm(at(r8, Lay::kObjType), Lay::kTypeInstance);
+        e.jump(NE, local(slow));
+        e.movImm64(r9, static_cast<int64_t>(reinterpret_cast<intptr_t>(c.classes[k])));
+        e.aluLoad(Enc::Cmp, r9, at(r8, Lay::kInstClass));
+        e.jump(NE, local(slow));
+        e.bind(fine);
+    }
+}
+
 // ---- Whole numbers ----
 
 STEP(setik) { (void)p; e.movImm(I(st, 0), st.ki); return true; }
@@ -716,14 +738,17 @@ STEP(sameobj) {
     e.bind(done);
     return true;
 }
-// `x == E`, E an enum's entry with no == of its own: as steps.cpp's isent.
+// `x == y` of an enum's entries, the enum with no == of its own: as steps.cpp's isent.
 STEP(isent) {
     (void)p;
     const int done = e.label();
     e.cmpByteImm(slotAt(st.slot2), Lay::kKindObj);
     e.jump(NE, exit());
-    e.movImm64(kScratch, st.ki);
-    e.aluLoad(Enc::Cmp, kScratch, slotAt(st.slot2, 8));
+    e.load(kScratch, slotAt(st.slot2, 8));
+    e.cmpByteImm(at(kScratch, Lay::kObjType), Lay::kTypeInstance);
+    e.jump(NE, exit());
+    e.movImm64(kScratch2, st.ret);
+    e.aluLoad(Enc::Cmp, kScratch2, at(kScratch, Lay::kInstClass));
     e.jump(NE, exit());
     e.alu32(Enc::Xor, kFlag, kFlag);
     e.cmpByteImm(slotAt(st.slot), Lay::kKindNull);
@@ -733,11 +758,9 @@ STEP(isent) {
     e.load(kScratch, slotAt(st.slot, 8));
     e.cmpByteImm(at(kScratch, Lay::kObjType), Lay::kTypeInstance);
     e.jump(NE, exit());
-    e.movImm64(kScratch2, st.ret);
     e.aluLoad(Enc::Cmp, kScratch2, at(kScratch, Lay::kInstClass));
     e.jump(NE, exit());
-    e.movImm64(kScratch2, st.ki);
-    e.alu(Enc::Cmp, kScratch, kScratch2);
+    e.aluLoad(Enc::Cmp, kScratch, slotAt(st.slot2, 8));
     e.set(E, kFlag);
     e.bind(done);
     return true;
@@ -901,6 +924,7 @@ STEP(ncall) {
             e.cmpByteImm(slotAt(c.x[k]), c.kinds[k]);
             e.jump(NE, local(slow));
         }
+    argClasses(e, c, slow);
     // Native levels left, room for the callee's frame and context, nothing asked (the poll).
     e.load(rdx, ctx(offsetof(RegionContext, callsLeft)));
     e.test(rdx, rdx);
@@ -1046,6 +1070,7 @@ STEP(ncallv) {
         e.jump(NE, local(slow));
         e.bind(any);
     }
+    argClasses(e, c, slow);
     e.load(rdx, ctx(offsetof(RegionContext, callsLeft)));
     e.test(rdx, rdx);
     e.jump(LE, local(slow));
@@ -1178,6 +1203,7 @@ STEP(inl) {
             e.cmpByteImm(slotAt(c.x[k]), c.kinds[k]);
             e.jump(NE, local(slow));
         }
+    argClasses(e, c, slow);
     e.load(rdx, ctx(offsetof(RegionContext, callsLeft)));
     e.test(rdx, rdx);
     e.jump(LE, local(slow));
@@ -2565,6 +2591,39 @@ STEP(setpv) {
     e.storeupd(at(kScratch), xmm(14));
     return true;
 }
+// A field of a class's type written whole, its value's class checked (as steps.cpp's setpc): the value first, then
+// the object (r10), its layout and core.
+STEP(setpc) {
+    const int fine = e.label();
+    const uint64_t seen = static_cast<uint64_t>(st.ki);
+    if ((st.ret & 1) != 0) {
+        e.cmpByteImm(slotAt(st.slot2), Lay::kKindNull);
+        e.jump(E, local(fine));
+    }
+    e.cmpByteImm(slotAt(st.slot2), Lay::kKindObj);
+    e.jump(NE, exit());
+    e.load(kScratch, slotAt(st.slot2, 8));
+    e.cmpByteImm(at(kScratch, Lay::kObjType), Lay::kTypeInstance);
+    e.jump(NE, exit());
+    e.movImm64(kScratch2, st.ret & ~int64_t{1});
+    e.aluLoad(Enc::Cmp, kScratch2, at(kScratch, Lay::kInstClass));
+    e.jump(E, local(fine));
+    e.load(kScratch, at(kScratch, Lay::kInstClass));  // (or its parent's)
+    e.aluLoad(Enc::Cmp, kScratch2, at(kScratch, Lay::kClassSuper));
+    e.jump(NE, exit());
+    e.bind(fine);
+    objectOf(e, st, Lay::kTypeInstance, exit());
+    e.movImm64(kScratch2, static_cast<int64_t>(seen >> 32));
+    e.aluLoad(Enc::Xor, kScratch2, at(kScratch, Lay::kInstShape));
+    e.test32(kScratch2, kScratch2);
+    e.jump(NE, exit());
+    e.loadByte(kScratch2, at(kScratch, Lay::kObjCore));
+    e.aluLoad(Enc::Cmp, kScratch2, contextAt(p, offsetof(RegionContext, core)));
+    e.jump(NE, exit());
+    e.loadupd(xmm(14), slotAt(st.slot2));
+    e.storeupd(at(kScratch, static_cast<int32_t>((seen >> 16) & 0xFFFF)), xmm(14));
+    return true;
+}
 
 // A list or bytes looked at once as a region starts (lookf, lookw; steps.cpp's lookAt): the
 // context's words 4k to 4k + 3 (k the step's constant) given its items' address, how many may be
@@ -3058,7 +3117,7 @@ constexpr Family kFamilies[] = {
     {"packb", packb}, {"poisonslot", poisonslot}, {"popcnti", popcnti}, {"pushf", pushf}, {"pushi", pushi}, {"pusho", pusho}, {"rcntae", rcntae},
     {"rcntai", rcntai}, {"rcntde", rcntde}, {"rcntdi", rcntdi}, {"ret", ret}, {"roundi", roundi},
     {"safepoint", safepoint}, {"sameobj", sameobj}, {"setf", setf}, {"setfalse", setfalse}, {"setfk", setfk}, {"setik", setik},
-    {"setnull", setnull}, {"setobj", setobj}, {"setpf", setpf}, {"setpi", setpi}, {"setpv", setpv}, {"settrue", settrue}, {"setwb", setwb}, {"setwi", setwi},
+    {"setnull", setnull}, {"setobj", setobj}, {"setpc", setpc}, {"setpf", setpf}, {"setpi", setpi}, {"setpv", setpv}, {"settrue", settrue}, {"setwb", setwb}, {"setwi", setwi},
     {"shli", shli}, {"shlik", shlik}, {"shri", shri}, {"shrik", shrik}, {"sizew", sizew}, {"slotk", slotk}, {"sqrtf", sqrtf},
     {"storeb", storeb}, {"storeby", storeby}, {"storef", storef}, {"storei", storei}, {"storew", storew},
     {"subf", subf}, {"subfk", subfk}, {"subfkr", subfkr}, {"subi", subi}, {"subik", subik}, {"subikr", subikr}, {"tzcnti", tzcnti},

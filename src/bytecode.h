@@ -878,6 +878,15 @@ struct FunctionProto {
     uint32_t* nativeCallMisses = nullptr;
     bool nativeCallable = false;
     std::vector<std::pair<uint16_t, uint8_t>> nativeParamChecks;
+    // And its parameters of a class's type (CHECK_PARAM, 2026-12-03): each one's slot, type (its nullable bit
+    // with it) and the global its class is read from; a caller proves the argument null where that may be, or an
+    // object of that very class (a subclass's call the VM's).
+    struct ClassParam {
+        uint16_t slot = 0;
+        uint8_t type = 0;
+        uint16_t global = 0;
+    };
+    std::vector<ClassParam> nativeClassParams;
     // And the type each of its returns is checked to be (CHECK_RETURN: int, float or bool), the same at
     // every one; 0 where not: a call's result taken as of that kind after it, checked where it is loaded.
     uint8_t nativeReturnType = 0;

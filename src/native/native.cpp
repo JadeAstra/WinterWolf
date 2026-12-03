@@ -106,6 +106,7 @@ static_assert(ObjString::partAt(0) == L::kStringUnits && ObjString::partAt(1) ==
 static_assert(static_cast<int>(ObjType::String) == L::kTypeString && offsetof(ObjString, length) == L::kStringLength && sizeof(ObjString::length) == 8, "layout.h: a string");
 static_assert(static_cast<int>(ValueKind::Null) == L::kKindNull, "layout.h: null");
 static_assert(offsetof(ObjInstance, cls) == L::kInstClass, "layout.h: an object's class");
+static_assert(offsetof(ObjClass, super) == L::kClassSuper, "layout.h: a class's parent");
 static_assert(offsetof(ObjUpvalue, location) == L::kUpvalueLocation && sizeof(Value*) == 8, "layout.h: a captured variable's cell");
 static_assert(PlaceArena::kStride == L::kPlaceStride && ObjPlace::kBytes == L::kPlaceBytes && offsetof(ObjPlace, type) == L::kPlaceType, "layout.h: the places");
 static_assert(sizeof(ObjValue) == L::kValueData && offsetof(ObjValue, cls) == L::kPlaceClass && static_cast<int>(ObjType::Value) == L::kTypeValue, "layout.h: a value in a box");
@@ -755,7 +756,7 @@ void resetFakeObject(int shape) {
     cacheWords[4] = s | 48 << 16 | 0x80 | 0x20 | 0x40 | layout::kKindInt | 2 << 8;
 }
 bool fieldFamily(const std::string& family) {
-    return family == "getpi" || family == "getpf" || family == "getpv" || family == "setpi" || family == "setpf" || family == "lookp" || family == "lookpw";
+    return family == "getpi" || family == "getpf" || family == "getpv" || family == "setpi" || family == "setpf" || family == "setpv" || family == "lookp" || family == "lookpw";
 }
 // A value kept in the value itself (a Small value), of the type numbered 7.
 Value smallValue(uint64_t bits) {

@@ -859,6 +859,34 @@ struct Region {
         }
         return n;
     }
+    // The checks a call makes of its arguments for its callee's parameters of a class's type (CHECK_PARAM, 2026-12-03:
+    // toww's `op.isCurrent(bus, linearAddr, modeBefore)`): each the very class, null too where the type allows it.
+    // False where one can never pass (a constant of another class, a number) or the class is not known.
+    bool classChecks(const State& s, const Ins& x, const FunctionProto& p, const void* (&classes)[4], uint8_t& nullable) const {
+        const int argc = u8(x, 4), flags = u8(x, 5) & 15;
+        static const bool traceCalls = std::getenv("WW_TRACE_CALLS") != nullptr;
+        auto no = [&](const char* why, int k) {
+            if (traceCalls) std::fprintf(stderr, "no call planned at %s %u: %s's argument %d %s\n", f.name.c_str(), x.at, p.name.c_str(), k + 1, why);
+            return false;
+        };
+        for (const FunctionProto::ClassParam& c : p.nativeClassParams) {
+            if (c.slot < 1 || c.slot > argc) return no("not given", c.slot - 1);
+            const int k = c.slot - 1, xk = u8(x, 6 + k);
+            const Value* g = globalSeen(c.global);
+            if (g == nullptr || !g->isObjType(ObjType::Class)) return no("of a class not known", k);
+            const bool mayNull = (c.type & kTypeNullable) != 0;
+            if ((flags & (1 << k)) != 0) {
+                const Value& cv = constant(xk);
+                if (cv.isNull() ? !mayNull : (cv.isLazy() || !cv.isObjType(ObjType::Instance) || asInstance(cv)->cls != asClass(*g))) return no("a constant of another class", k);
+                continue;
+            }
+            if ((s.kind(xk).bits & (kInt | kFloat | kByte | kBool)) != 0) return no("may be a number", k);
+            if (classes[k] != nullptr && classes[k] != g->as.obj) return no("of two classes", k);
+            classes[k] = g->as.obj;
+            if (mayNull) nullable = static_cast<uint8_t>(nullable | (1 << k));
+        }
+        return true;
+    }
     void planTable(const State& s, const Ins& x, int i, const ObjString* method, const std::vector<const ObjClass*>& met) {
         if (f.nativeContextSlot <= 0 || tableCallees(x, method, met, false) == 0) return;
         const int argc = u8(x, 4), flags = u8(x, 5) & 15;
@@ -871,6 +899,9 @@ struct Region {
         std::vector<native::CallTableEntry> entries;
         uint16_t returned = 0;
         bool sameReturn = true;
+        const void* tableClasses[4] = {};
+        uint8_t tableNullable = 0;
+        bool tableClassesSet = false;
         for (const ObjClass* cls : met) {
             const Value* found = cls->callId != 0 ? cls->methods.find(method) : nullptr;
             if (found == nullptr || !found->isObjType(ObjType::Closure)) continue;
@@ -890,6 +921,20 @@ struct Region {
                 e.kinds[k] = (flags & (1 << k)) != 0 ? 0 : kind;
             }
             if (!fits) continue;
+            // (The classes its arguments must be of, checked at the call for all the table's callees: those of the
+            // first that has any; one asking others left out, its calls the VM's.)
+            const void* ownClasses[4] = {};
+            uint8_t ownNullable = 0;
+            if (!classChecks(s, x, p, ownClasses, ownNullable)) continue;
+            if (!p.nativeClassParams.empty()) {
+                if (!tableClassesSet) {
+                    std::copy(std::begin(ownClasses), std::end(ownClasses), std::begin(tableClasses));
+                    tableNullable = ownNullable;
+                    tableClassesSet = true;
+                } else if (!std::equal(std::begin(ownClasses), std::end(ownClasses), std::begin(tableClasses)) || ownNullable != tableNullable) {
+                    continue;
+                }
+            }
             e.id = cls->callId;
             e.closure = closure;
             e.code = &p.nativeCallCode;
@@ -914,6 +959,8 @@ struct Region {
         call->f = u8(x, 1), call->s = u8(x, 3), call->a = u8(x, 0), call->argc = argc;
         call->flags = static_cast<uint8_t>(flags);
         for (int k = 0; k < argc; k++) call->x[k] = static_cast<uint8_t>(u8(x, 6 + k));
+        std::copy(std::begin(tableClasses), std::end(tableClasses), std::begin(call->classes));
+        call->nullable = tableNullable;
         call->constants = f.constants.data();
         call->calleeAt = f.nativeContextSlot + kNativeContextSlots;
         const uint32_t resume = call->a == call->s ? static_cast<uint32_t>(x.o - f.run.data()) + 22u : static_cast<uint32_t>(i32(x, 18));
@@ -975,9 +1022,14 @@ struct Region {
                 kinds[k] = kind;
             }
         }
+        const void* classes[4] = {};
+        uint8_t nullable = 0;
+        if (!classChecks(s, x, p, classes, nullable)) return;
         // (Made in the analysis, for worthIt, and again in the lowering, by what each knows; kept as long as
         // the region's code is, as its steps' constants are, a few made in the analysis besides.)
         native::CallInfo* const call = new native::CallInfo;
+        std::copy(std::begin(classes), std::end(classes), std::begin(call->classes));
+        call->nullable = nullable;
         call->closure = closure;
         call->cls = cls;
         call->code = &p.nativeCallCode;
@@ -3815,7 +3867,45 @@ struct Region {
                     // 2026-12-03, toww's `prevOp = op`), or a narrow one (G20: an enum's entry kept as its ordinal, a
                     // narrow word, whose shape no step's check matches): the VM's.
                     const uint64_t seen = cacheSeen(u16(x, 5));
-                    if (seen == 3 || (seen >> 63) != 0) island();
+                    // One of a class's type in the object the region saw (2026-12-03, toww's `prevOp = op`), in a slot of
+                    // its own, its class known, no setter: written whole (setpc) where the value is null (as the type
+                    // allows) or an object of that class or a child of it (steps.cpp), the object of the layout seen; else the VM's.
+                    if (seen == 3) {
+                        const Value* const known = knownValue(s, obj);
+                        const ObjString* const name = slowName(i32(x, 7), true);
+                        int from = u8(x, 2);
+                        K vk = s.kind(from);
+                        if ((vk.bits & kCopies) != 0 && (vk.bits & ~kCopies) == 0 && vk.src >= 0) from = vk.src, vk = s.kind(from);
+                        const Fact* const valueFact = factOf(s, u8(x, 2));
+                        if (known == nullptr || name == nullptr || !known->isObjType(ObjType::Instance) || !(vk.bits == kEntry || inMemory(vk)) ||
+                            (valueFact != nullptr && (valueFact->made != nullptr || valueFact->value != nullptr)))
+                            island();
+                        const ObjInstance* const object = asInstance(*known);
+                        const ObjClass* const cls = object->cls;
+                        if (cls->hasAccessors && cls->setters.find(const_cast<ObjString*>(name)) != nullptr) island();
+                        const Value* const index = cls->declaredIndex.find(const_cast<ObjString*>(name));
+                        auto found = this->seen->instances.find(known->as.obj);
+                        if (index == nullptr || found == this->seen->instances.end()) island();
+                        const FieldDecl& decl = cls->declared[static_cast<size_t>(index->as.i)];
+                        const ObjClass* const type = std::atomic_ref<ObjClass* const>(decl.typeClass).load(std::memory_order_acquire);
+                        const NativeSeen::Instance& inst = found->second;
+                        const uint64_t offset = inst.slotsStart + static_cast<uint64_t>(decl.slot) * sizeof(Value);
+                        if (decl.payload != FieldDecl::NoPayload || decl.slot < 0 || decl.inlineOffset >= 0 || decl.isVal ||
+                            (decl.type & kTypeMask) != kTypeInstance || type == nullptr || type->isInterface || offset + sizeof(Value) > 0xFFFF ||
+                            offset + sizeof(Value) > inst.bytes.size())
+                            island();
+                        LOp& l = c.op("setpc");
+                        l.slot = obj;
+                        l.slot2 = from;
+                        l.ki = static_cast<int64_t>(static_cast<uint64_t>(inst.shape) << 32 | offset << 16);
+                        l.ret = static_cast<int64_t>(reinterpret_cast<intptr_t>(type)) | ((decl.type & kTypeNullable) != 0 ? 1 : 0);
+                        c.leaves(l);
+                        if (a != u8(x, 2)) copyInMemory(c, u8(x, 2), a);
+                        s.top = u8(x, 3);
+                        c.fall(s);
+                        return;
+                    }
+                    if ((seen >> 63) != 0) island();
                     // A field kept as a value with no type, no other bit in the cache's word (2026-12-03, `h.mode = m`,
                     // an enum's entry), given a value the region holds in memory, not an object it made itself nor a
                     // value of a value type: written whole (setpv), as the VM's quick way writes one.
@@ -4100,7 +4190,8 @@ struct Region {
             }
             // An entry of an enum with no == of its own on either side, as the region knows it (2026-12-03, toww's
             // `m == Mode.long`, the entry written by setobj): the other that very entry (isent), where it is null or of
-            // the entry's class; the entry checked to be there as it runs. Anything else the VM's.
+            // the entry's class; the one known checked to be an entry of that class as it runs (not that entry: a
+            // field's, toww's `mode != m` in isCurrent, is another in each object). Anything else the VM's.
             auto entryIn = [&](int slot) -> const Obj* {
                 const Fact* const known = factOf(s, slot);
                 if (known == nullptr || !known->hasObject || !known->object.isObjType(ObjType::Instance)) return nullptr;
@@ -5191,20 +5282,23 @@ struct Region {
     // At most kRegionFields of them. `heldBy`: each getpv's instruction looked at so, and where
     // its field is held.
     void lookAtFieldsOnce(std::map<int, int>& heldBy) {
-        std::vector<const ObjString*> written;
+        // (And those written whole, setpv and setpc, which no held field is put back by: none of their name held,
+        // 2026-12-03, a test's `k.prevOp` read the field as it was before the loop.)
+        std::vector<const ObjString*> written, writtenWhole;
         for (size_t i = 0; i < ins.size(); i++) {
             if (!in[i].known) continue;
             for (const LOp& l : results[i].ops)
-                if (l.stem == "setpi" || l.stem == "setpf") {
+                if (l.stem == "setpi" || l.stem == "setpf" || l.stem == "setpv" || l.stem == "setpc") {
                     if (l.field == nullptr) return;  // a field not known by its name: none looked at
-                    written.push_back(l.field);
+                    (l.stem == "setpv" || l.stem == "setpc" ? writtenWhole : written).push_back(l.field);
                 }
         }
-        auto writes = [&](const ObjString* name) {
-            for (const ObjString* w : written)
+        auto among = [](const std::vector<const ObjString*>& names, const ObjString* name) {
+            for (const ObjString* w : names)
                 if (w == name || w->utf8() == name->utf8()) return true;
             return false;
         };
+        auto writes = [&](const ObjString* name) { return among(written, name); };
         // (source, field) -> where it is held; a source >= 0 a slot, else -2 - k for held k.
         std::map<std::pair<int, std::string>, int> held;
         std::map<int, bool> asEntered;
@@ -5311,7 +5405,7 @@ struct Region {
             for (LOp& l : results[i].ops) {
                 const bool reads = l.stem == "getpi" || l.stem == "getpf" || l.stem == "getpv";
                 if (!reads && l.stem != "setpi" && l.stem != "setpf") continue;
-                if (l.field == nullptr) continue;
+                if (l.field == nullptr || among(writtenWhole, l.field)) continue;
                 if (writes(l.field)) {
                     changed[l.field->utf8()].emplace_back(&l, sourceOf(i, l));
                     continue;
@@ -10102,6 +10196,8 @@ bool mayDo(Op op) {
         case Op::Dup2:
         case Op::RNot:
         case Op::RJumpIfFalse:
+        case Op::JumpIfNull:  // (`x ?: return`, toww's isCurrent: its whole region from there, 2026-12-03)
+        case Op::JumpIfNotNull:
         case Op::And:
         case Op::Or:
         case Op::Jump:
@@ -10437,7 +10533,13 @@ void makeRegionsTimed(FunctionProto& f, const NativeSeen& seen, uint32_t head, s
             lap(0);
             r.analyse(headTop->second);
             lap(1);
-            if (!bodyOnly && !r.worthIt()) refuse("too little done between what the VM does");
+            if (!bodyOnly && !r.worthIt()) {
+                // (Dumped: what it would leave to the VM, 2026-12-03.)
+                if (dumping)
+                    for (size_t i = 0; i < r.ins.size(); i++)
+                        if (r.in[i].known && r.results[i].island) std::fprintf(stderr, "  the VM's: %s at %u\n", opName(r.ins[i].op), r.ins[i].at);
+                refuse("too little done between what the VM does");
+            }
             r.lookAtListsOnce();
             r.allowRoom();
             r.findLive();
@@ -10602,7 +10704,16 @@ bool findLoops(FunctionProto& f) {
         const bool chosen = only.empty() || only.find("," + f.name + ",") != std::string::npos;
         std::unordered_map<uint32_t, int> index;
         const std::vector<Ins> all = readRun(f, &index);
-        const int fh = wholeFunctions && chosen ? functionHeadOf(f, all, index) : -1;
+        int fh = wholeFunctions && chosen ? functionHeadOf(f, all, index) : -1;
+        // Not at a parameter's MOVE_S back after its CHECK_PARAM (GET_LOCAL p, R_GET_GLOBAL, CHECK_PARAM, MOVE_S p),
+        // which reads what the prologue left on the stack, where a call from native code leaves nothing: past it
+        // (and its SET_TOP), 2026-12-03 (toww's isCurrent).
+        if (fh >= 3 && static_cast<size_t>(fh) + 1 < all.size() && all[static_cast<size_t>(fh)].op == Op::MoveS &&
+            all[static_cast<size_t>(fh) - 1].op == Op::CheckParam && all[static_cast<size_t>(fh) - 2].op == Op::RGetGlobal &&
+            all[static_cast<size_t>(fh) - 3].op == Op::GetLocal) {
+            fh++;
+            if (static_cast<size_t>(fh) + 1 < all.size() && all[static_cast<size_t>(fh)].op == Op::SetTop) fh++;
+        }
         const int last = fh >= 0 ? lastOwn(f, index) : -1;
         if (fh >= 0 && last > fh) {
             f.nativeCallHead = all[static_cast<size_t>(fh)].at;
@@ -10616,10 +10727,19 @@ bool findLoops(FunctionProto& f) {
         // and before its head nothing but checks of its parameters (of a type CHECK_LOCAL tells
         // quickly, which the caller proves its arguments pass, so that skipping it changes
         // nothing) and ENTER_PLACES of no places.
-        if (f.nativeCallHead != UINT32_MAX && f.typeArgs == 0 && f.quickArity == f.arity && f.quickFewest == f.arity && f.arity <= 4 &&
+        // (2026-12-03, toww's runFast: a default argument's code skipped, as the caller gives them all; a parameter of
+        // a class's type, its argument's class checked by the caller.)
+        static const bool traceCalls = std::getenv("WW_TRACE_CALLS") != nullptr;
+        if (traceCalls && f.nativeCallHead == UINT32_MAX)
+            std::fprintf(stderr, "not callable: %s: no head (%d, last %d)\n", f.name.c_str(), fh, last);
+        else if (traceCalls && !(f.typeArgs == 0 && f.quickArity == f.arity && f.quickFewest <= f.arity && f.arity <= 4 && f.varargIndex < 0))
+            std::fprintf(stderr, "not callable: %s: type args %d, quick arity %d, fewest %d, arity %d, vararg %d\n", f.name.c_str(), static_cast<int>(f.typeArgs),
+                         static_cast<int>(f.quickArity), static_cast<int>(f.quickFewest), static_cast<int>(f.arity), static_cast<int>(f.varargIndex));
+        if (f.nativeCallHead != UINT32_MAX && f.typeArgs == 0 && f.quickArity == f.arity && f.quickFewest <= f.arity && f.arity <= 4 &&
             f.varargIndex < 0) {
             bool plain = true;
             std::vector<std::pair<uint16_t, uint8_t>> checks;
+            std::vector<FunctionProto::ClassParam> classes;
             for (int i = 0; i < fh && plain; i++) {
                 const Ins& x = all[static_cast<size_t>(i)];
                 if (x.op == Op::EnterPlaces && x.o[0] == 0) continue;
@@ -10628,11 +10748,37 @@ bool findLoops(FunctionProto& f) {
                     checks.emplace_back(u16(x, 0), type);
                     continue;
                 }
+                // A default argument's: its value worked out only where the argument is not given, which a call from
+                // native code always gives (on to where DEFAULT_ARG goes then).
+                if (x.op == Op::DefaultArg) {
+                    const auto to = index.find(static_cast<uint32_t>(i32(x, 2)));
+                    if (to != index.end() && to->second > i && to->second <= fh) {
+                        i = to->second - 1;
+                        continue;
+                    }
+                }
+                // A parameter of a class's type: GET_LOCAL p, its class read from a global, CHECK_PARAM, MOVE_S p back
+                // (and SET_TOP).
+                if (x.op == Op::GetLocal && i + 3 < fh) {
+                    const Ins& g = all[static_cast<size_t>(i) + 1];
+                    const Ins& c = all[static_cast<size_t>(i) + 2];
+                    const Ins& m = all[static_cast<size_t>(i) + 3];
+                    const uint8_t t = c.op == Op::CheckParam ? u8(c, 2) : 0;
+                    if (g.op == Op::RGetGlobal && c.op == Op::CheckParam && (t & kTypeMask) == kTypeInstance && m.op == Op::MoveS &&
+                        u8(m, 0) == u16(x, 0) && u8(m, 1) + 1 == u8(g, 0)) {
+                        classes.push_back(FunctionProto::ClassParam{u16(x, 0), t, u16(g, 3)});
+                        i += 3;
+                        if (i + 1 < fh && all[static_cast<size_t>(i) + 1].op == Op::SetTop) i++;
+                        continue;
+                    }
+                }
                 plain = false;
+                if (traceCalls) std::fprintf(stderr, "not callable: %s: %s at %u in its prologue (its head at %u)\n", f.name.c_str(), opName(x.op), x.at, f.nativeCallHead);
             }
             if (plain) {
                 f.nativeCallable = true;
                 f.nativeParamChecks = std::move(checks);
+                f.nativeClassParams = std::move(classes);
                 // The type its returns are checked to be, where each RETURN has a CHECK_RETURN of one type
                 // just before it (int, float or bool).
                 uint8_t returned = 0;

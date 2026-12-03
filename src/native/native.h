@@ -355,6 +355,11 @@ struct CallInfo {
     // class not there (or another's place) a miss. Null for any other call.
     const struct CallTableEntry* table = nullptr;
     uint32_t tableMask = 0;
+    // The class each argument in a slot must be of, the very class (a parameter of a class's type, CHECK_PARAM),
+    // null for any; bit k - 1 of `nullable`: argument k may be null too. Else the call the VM's. (Read as the
+    // call's code is emitted, never by native code.)
+    const void* classes[4] = {};
+    uint8_t nullable = 0;
 };
 // A place of a call's table (CallInfo::table): what ncall's CallInfo holds of one callee.
 struct CallTableEntry {
