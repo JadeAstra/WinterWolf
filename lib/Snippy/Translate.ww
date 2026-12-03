@@ -128,6 +128,29 @@ internal fun __pyCmpOp(op : PyCmpOp) : string => when (op) {
   else -> ""
 }
 
+// An operand of an operator written in place (the Snippy speed plan, part 2): its code, and what it
+// is: 1 an int constant (`num` its value), 2 a float constant, 3 a str constant, 4 a variable read
+// as it is (a local no other function sees and sure to be bound, or a val of the made code), 0
+// anything else, which is read once into a val. `floaty`: worked out with a float constant or a
+// true division, so most likely a float, whose case is then tried first.
+internal class __PyOperand(val code : string, val kind : int, val num : any?, val floaty : bool = false)
+
+// An operand as it is once read into a val: what the cases written in place see.
+internal fun __pyAsRead(o : __PyOperand) : __PyOperand => o.kind == 0 ? __PyOperand(o.code, 4, null, o.floaty) : o
+
+// Whether `e` is worked out with a float constant or a true division (x * 0.5, a / b, -2.0 * y).
+internal fun __pyFloaty(e : PyExpr) : bool {
+  if (e is PyConstant) { return (e as PyConstant).value is float }
+  if (e is PyUnaryOpExpr) { return __pyFloaty((e as PyUnaryOpExpr).operand) }
+  if (e is PyBinOp) {
+    val b = e as PyBinOp
+    return b.op == PyOperator.Div or __pyFloaty(b.left) or __pyFloaty(b.right)
+  }
+  return false
+}
+
+internal const __pyMaxInt = 9223372036854775807
+
 // What the translator knows where it is: the scope, the names sure to be bound at this point, and
 // what a return, a yield and a break turn into here.
 internal class __PyCtx(val scope : PyScope, val parent : __PyCtx?) {
@@ -347,6 +370,228 @@ class PyTranslator(val tree : PyModule, val scopes : PyScopes, val path : string
 
   // The module's name in what is made at run time: such code's, its globals' __name__.
   private fun moduleNameText() : string => codeMode != null ? "pyExName(exG)" : wwString(moduleName)
+
+  // ---- Operators written in place (the Snippy speed plan, part 2) ----
+  //
+  // An operation on ints or floats is what the runtime's call would do, without the call: each
+  // operand's type tested where it is used, an int case only within the range where it cannot
+  // overflow (Python's ints have no end), and the call for everything else, which goes on as
+  // before. Two strs are added and compared for equality the same way. A constant, or a local
+  // that no other function sees and that is sure to be bound, is read as it is: nothing can change
+  // it between its tests and its use. Anything else is read once into a val, in Python's order
+  // (and a variable read before it as well, which a walrus in it could change).
+
+  // `e` as an operand.
+  private fun operand(e : PyExpr) : __PyOperand {
+    if (e is PyConstant) {
+      val v = (e as PyConstant).value
+      if (v is int and v != -9223372036854775807 - 1) { return __PyOperand(constant(v), 1, v) }
+      if (v is float and !(v as float).isNaN() and !(v as float).isInfinite()) { return __PyOperand(constant(v), 2, v) }
+      if (v is string) { return __PyOperand(constant(v), 3, v) }
+    }
+    if (e is PyUnaryOpExpr and (e as PyUnaryOpExpr).op == PyUnaryOp.USub and (e as PyUnaryOpExpr).operand is PyConstant) {
+      val v = ((e as PyUnaryOpExpr).operand as PyConstant).value
+      if (v is int and v != 0) { return __PyOperand("(-$v)", 1, -(v as int)) }
+      if (v is float and !(v as float).isNaN() and !(v as float).isInfinite()) { return __PyOperand("(-${constant(v)})", 2, -(v as float)) }
+    }
+    if (e is PyName and annFr == null) {
+      val name = (e as PyName).id
+      if (!typeOverride.any { it[name] != null }) {
+        val r = cx.scope.resolve(name)
+        if (r.kind == PyRefKind.Local and name in cx.sure and !(name in scopes.captured(cx.scope))) { return __PyOperand(r.ww!!, 4, null) }
+      }
+    }
+    return __PyOperand(ex(e), 0, null, __pyFloaty(e))
+  }
+
+  // The code `body` makes of `a0` and `b0`, each read once: as it is where nothing is worked out
+  // between, else into a val.
+  private fun inPlace(a0 : __PyOperand, b0 : __PyOperand, body : (__PyOperand, __PyOperand) -> string) : string {
+    var a = a0
+    var b = b0
+    if (a.kind == 0 or b.kind == 0) {
+      val id = next()
+      val pre = StringBuilder()
+      if (a.kind == 0 or (a.kind == 4 and b.kind == 0)) {
+        pre.append("val a$id : any? = ${a.code}; ")
+        a = __PyOperand("a$id", 4, null, a.floaty)
+      }
+      if (b.kind == 0) {
+        pre.append("val b$id : any? = ${b.code}; ")
+        b = __PyOperand("b$id", 4, null, b.floaty)
+      }
+      return "pyDo { $pre${body(a, b)} }"
+    }
+    return "(${body(a, b)})"
+  }
+
+  // a op b (a op= b with `inplace`).
+  private fun binary(op : PyOperator, left : PyExpr, right : PyExpr, inplace : bool) : string {
+    val call = inplace ? "pyI" + __pyBinOp(op)[2..] : __pyBinOp(op)
+    val a0 = operand(left)
+    val b0 = operand(right)
+    if (op == PyOperator.Pow or op == PyOperator.MatMult or op == PyOperator.LShift or op == PyOperator.RShift or
+        (a0.kind != 0 and a0.kind != 4 and b0.kind != 0 and b0.kind != 4)) {
+      return "$call(${a0.code}, ${b0.code})"
+    }
+    // Nothing to write in place (a str and a float): the call alone.
+    if (fastBinary(op, __pyAsRead(a0), __pyAsRead(b0)) == "") { return "$call(${a0.code}, ${b0.code})" }
+    return inPlace(a0, b0) { a, b -> fastBinary(op, a, b) + "$call(${a.code}, ${b.code})" }
+  }
+
+  // The test that a variable operand is an int ("" for an int constant).
+  private fun isInt(x : __PyOperand) : string => x.kind == 4 ? "${x.code} is int" : ""
+
+  // `x` within -limit < x < limit: a test for a variable, true or false at once for a constant.
+  private fun within(x : __PyOperand, limit : int) : string? {
+    if (x.kind == 1) { return ((x.num as int) > -limit and (x.num as int) < limit) ? "" : null }
+    return "${x.code} > -$limit and ${x.code} < $limit"
+  }
+
+  private fun both(parts : List<string?>) : string? {
+    if (parts.any { it == null }) { return null }
+    return parts.filter { it != "" }.map { it!! }.join(" and ")
+  }
+
+  // The int case of a op b: its test and its value, or null where there is none.
+  private fun intCase(op : PyOperator, a : __PyOperand, b : __PyOperand) : Pair<string, string>? {
+    if ((a.kind != 1 and a.kind != 4) or (b.kind != 1 and b.kind != 4)) { return null }
+    val A = a.code
+    val B = b.code
+    val types = both([isInt(a), isInt(b)])!!
+    var range : string? = null
+    var value = ""
+    if (op == PyOperator.Add or op == PyOperator.Sub) {
+      val sign = op == PyOperator.Add ? "+" : "-"
+      value = "$A $sign $B"
+      // Where one side is a constant k, one test: a + k cannot overflow while a <= max - k.
+      val kOnRight = b.kind == 1 and a.kind == 4
+      val kOnLeft = a.kind == 1 and b.kind == 4 and op == PyOperator.Add
+      if (kOnRight or kOnLeft) {
+        val k = (kOnRight ? b.num : a.num) as int
+        val v = kOnRight ? A : B
+        val m = op == PyOperator.Add ? k : -k
+        if (m == 0) { range = "" }
+        else if (m > 0) { range = "$v <= ${__pyMaxInt - m}" }
+        else { range = "$v >= ${-__pyMaxInt - m}" }
+      } else {
+        range = both([within(a, 4611686018427387904), within(b, 4611686018427387904)])
+      }
+    } else if (op == PyOperator.Mult) {
+      value = "$A * $B"
+      if (b.kind == 1 or a.kind == 1) {
+        val k = (b.kind == 1 ? b.num : a.num) as int
+        val v = b.kind == 1 ? A : B
+        if (k == 0) { range = "" } else {
+          val limit = __pyMaxInt / (k < 0 ? -k : k)
+          range = "$v >= -$limit and $v <= $limit"
+        }
+      } else {
+        range = both([within(a, 3037000499), within(b, 3037000499)])
+      }
+    } else if (op == PyOperator.FloorDiv or op == PyOperator.Mod) {
+      value = "$A ${op == PyOperator.Mod ? "%" : "/"} $B"
+      val positive = b.kind == 1 ? ((b.num as int) > 0 ? "" : null) : "$B > 0"
+      val notNegative = a.kind == 1 ? ((a.num as int) >= 0 ? "" : null) : "$A >= 0"
+      range = both([notNegative, positive])
+    } else if (op == PyOperator.BitAnd or op == PyOperator.BitOr or op == PyOperator.BitXor) {
+      value = "$A ${op == PyOperator.BitAnd ? "&" : op == PyOperator.BitOr ? "|" : "^"} $B"
+      range = ""
+    }
+    if (range == null) { return null }
+    return Pair(both([types, range])!!, value)
+  }
+
+  // An operand as a float: a float constant, or an int constant a float holds exactly.
+  private fun asFloat(x : __PyOperand) : string? {
+    if (x.kind == 2 or x.kind == 4) { return x.code }
+    if (x.kind == 1 and (x.num as int) >= -9007199254740992 and (x.num as int) <= 9007199254740992) { return constant((x.num as int).toFloat()) }
+    return null
+  }
+
+  // The float cases of a op b: a float with a float (or an int constant), and a variable int with
+  // a float constant, the int made a float as Python makes it.
+  private fun floatCases(op : PyOperator, a : __PyOperand, b : __PyOperand, sb : StringBuilder) {
+    val sign = when (op) {
+      PyOperator.Add -> "+"
+      PyOperator.Sub -> "-"
+      PyOperator.Mult -> "*"
+      PyOperator.Div -> "/"
+      else -> ""
+    }
+    if (sign == "") { return }
+    val A = asFloat(a)
+    val B = asFloat(b)
+    if (A == null or B == null) { return }
+    val tests : open List<string> = []
+    if (a.kind == 4) { tests.add("${a.code} is float") }
+    if (b.kind == 4) { tests.add("${b.code} is float") }
+    if (op == PyOperator.Div) {
+      if (b.kind == 4) { tests.add("${b.code} != 0.0") } else if (B == "0.0" or B == "(-0.0)") { return }
+    }
+    sb.append("${tests.join(" and ")} ? $A $sign $B : ")
+    // A variable int with a float constant.
+    if (a.kind == 4 and b.kind == 2) { sb.append("${a.code} is int ? ${a.code}.toFloat() $sign $B : ") }
+    if (b.kind == 4 and a.kind == 2 and op != PyOperator.Div) { sb.append("${b.code} is int ? $A $sign ${b.code}.toFloat() : ") }
+  }
+
+  // The cases of a op b written in place, each "test ? value : ", for the call to end.
+  private fun fastBinary(op : PyOperator, a : __PyOperand, b : __PyOperand) : string {
+    val sb = StringBuilder()
+    val i = intCase(op, a, b)
+    val floatFirst = a.floaty or b.floaty
+    if (floatFirst) { floatCases(op, a, b, sb) }
+    if (i != null) { sb.append(i!!.first == "" ? "true ? ${i!!.second} : " : "${i!!.first} ? ${i!!.second} : ") }
+    if (!floatFirst) { floatCases(op, a, b, sb) }
+    if (op == PyOperator.Add and (a.kind == 4 or a.kind == 3) and (b.kind == 4 or b.kind == 3)) {
+      val tests : open List<string> = []
+      if (a.kind == 4) { tests.add("${a.code} is string") }
+      if (b.kind == 4) { tests.add("${b.code} is string") }
+      sb.append("${tests.join(" and ")} ? ${a.code} + ${b.code} : ")
+    }
+    return sb.toString()
+  }
+
+  // The cases of a comparison written in place: two ints, two floats (or a float and an int
+  // constant a float holds exactly), and for == and != two strs.
+  private fun fastCompare(op : PyCmpOp, a : __PyOperand, b : __PyOperand) : string {
+    val sign = when (op) {
+      PyCmpOp.Eq -> "=="
+      PyCmpOp.NotEq -> "!="
+      PyCmpOp.Lt -> "<"
+      PyCmpOp.LtE -> "<="
+      PyCmpOp.Gt -> ">"
+      PyCmpOp.GtE -> ">="
+      else -> ""
+    }
+    if (sign == "" or (a.kind != 0 and a.kind != 4 and b.kind != 0 and b.kind != 4)) { return "" }
+    val sb = StringBuilder()
+    if ((a.kind == 1 or a.kind == 4) and (b.kind == 1 or b.kind == 4)) {
+      val t = both([isInt(a), isInt(b)])!!
+      sb.append("$t ? ${a.code} $sign ${b.code} : ")
+    }
+    val A = asFloat(a)
+    val B = asFloat(b)
+    if (A != null and B != null and (a.kind != 1 or b.kind != 1)) {
+      val tests : open List<string> = []
+      if (a.kind == 4) { tests.add("${a.code} is float") }
+      if (b.kind == 4) { tests.add("${b.code} is float") }
+      if (tests.isNotEmpty()) { sb.append("${tests.join(" and ")} ? $A $sign $B : ") }
+    }
+    if ((op == PyCmpOp.Eq or op == PyCmpOp.NotEq) and (a.kind == 4 or a.kind == 3) and (b.kind == 4 or b.kind == 3)) {
+      val tests : open List<string> = []
+      if (a.kind == 4) { tests.add("${a.code} is string") }
+      if (b.kind == 4) { tests.add("${b.code} is string") }
+      sb.append("${tests.join(" and ")} ? ${a.code} $sign ${b.code} : ")
+    }
+    return sb.toString()
+  }
+
+  // A step of a chained comparison: both sides already in vals.
+  private fun cmpVals(op : PyCmpOp, a : string, b : string, asBool : bool) : string {
+    if (__pyCmpOp(op) == "") { return cmpOne(op, a, b, asBool) }
+    return "(" + fastCompare(op, __PyOperand(a, 4, null), __PyOperand(b, 4, null)) + cmpOne(op, a, b, asBool) + ")"
+  }
 
   // ---- Writing ----
 
@@ -652,10 +897,7 @@ class PyTranslator(val tree : PyModule, val scopes : PyScopes, val path : string
     val op = "pyI" + __pyBinOp(s.op)[2..]
     val target = s.target
     when (target) {
-      is PyName -> {
-        val now = load(target.id)
-        emit(store(target.id, "$op($now, ${ex(s.value)})"))
-      }
+      is PyName -> emit(store(target.id, binary(s.op, target, s.value, true)))
       is PyAttribute -> {
         val o = "o" + next()
         emit("val $o : any? = ${ex(target.value)}")
@@ -1461,7 +1703,12 @@ class PyTranslator(val tree : PyModule, val scopes : PyScopes, val path : string
       is PyCompare -> return compare(e, true)
       else -> {}
     }
-    return "pyTruth(${ex(e)})"
+    val o = operand(e)
+    if (o.kind == 4) {
+      val v = o.code
+      return "($v is bool ? $v : $v is int ? $v != 0 : pyTruth($v))"
+    }
+    return "pyTruth(${o.code})"
   }
 
   private fun cmpOne(op : PyCmpOp, a : string, b : string, asBool : bool) : string {
@@ -1476,9 +1723,12 @@ class PyTranslator(val tree : PyModule, val scopes : PyScopes, val path : string
 
   private fun compare(e : PyCompare, asBool : bool) : string {
     if (e.ops.size == 1) {
-      val r = cmpOne(e.ops[0], ex(e.left), ex(e.comparators[0]), asBool)
-      val isBoolOp = e.ops[0] == PyCmpOp.Is or e.ops[0] == PyCmpOp.IsNot or e.ops[0] == PyCmpOp.In or e.ops[0] == PyCmpOp.NotIn
-      return r
+      val op = e.ops[0]
+      if (__pyCmpOp(op) == "") { return cmpOne(op, ex(e.left), ex(e.comparators[0]), asBool) }
+      val a0 = operand(e.left)
+      val b0 = operand(e.comparators[0])
+      if (fastCompare(op, __pyAsRead(a0), __pyAsRead(b0)) == "") { return cmpOne(op, a0.code, b0.code, asBool) }
+      return inPlace(a0, b0) { a, b -> fastCompare(op, a, b) + cmpOne(op, a.code, b.code, asBool) }
     }
     // a < b < c: each worked out once, the rest only while each holds.
     val id = next()
@@ -1488,10 +1738,10 @@ class PyTranslator(val tree : PyModule, val scopes : PyScopes, val path : string
       val a = "c${id}_$i"
       val b = "c${id}_${i + 1}"
       val head = "val $b : any? = ${ex(e.comparators[i])}; "
-      if (i == e.ops.size - 1) { return head + cmpOne(e.ops[i], a, b, asBool) }
-      if (asBool) { return head + cmpOne(e.ops[i], a, b, true) + " and pyDo { " + step(i + 1) + " }" }
+      if (i == e.ops.size - 1) { return head + cmpVals(e.ops[i], a, b, asBool) }
+      if (asBool) { return head + cmpVals(e.ops[i], a, b, true) + " and pyDo { " + step(i + 1) + " }" }
       val r = "r${id}_$i"
-      return head + "val $r : any? = ${cmpOne(e.ops[i], a, b, false)}; if (pyTruth($r)) { ${step(i + 1)} } else { $r }"
+      return head + "val $r : any? = ${cmpVals(e.ops[i], a, b, false)}; if (pyTruth($r)) { ${step(i + 1)} } else { $r }"
     }
     sb.append(step(0))
     sb.append(" }")
@@ -1502,7 +1752,7 @@ class PyTranslator(val tree : PyModule, val scopes : PyScopes, val path : string
     return when (e) {
       is PyConstant -> constant(e.value)
       is PyName -> load(e.id)
-      is PyBinOp -> "${__pyBinOp(e.op)}(${ex(e.left)}, ${ex(e.right)})"
+      is PyBinOp -> binary(e.op, e.left, e.right, false)
       is PyUnaryOpExpr -> when (e.op) {
         PyUnaryOp.Not -> "!(${cond(e.operand)})"
         PyUnaryOp.USub -> negative(e.operand)
@@ -1575,7 +1825,12 @@ class PyTranslator(val tree : PyModule, val scopes : PyScopes, val path : string
       if (v is int and v != 0) { return "(-${v})" }
       if (v is float and !(v as float).isNaN() and !(v as float).isInfinite()) { return "(-${constant(v)})" }
     }
-    return "pyNeg(${ex(e)})"
+    val o = operand(e)
+    if (o.kind == 4) {
+      val v = o.code
+      return "($v is int and $v != -9223372036854775807 - 1 ? -$v : $v is float ? -$v : pyNeg($v))"
+    }
+    return "pyNeg(${o.code})"
   }
 
   private fun fpart(e : PyExpr) : string {

@@ -98,6 +98,7 @@ td.num, th.num { text-align: right; white-space: nowrap; font-variant-numeric: t
 <li><a href="#ss-parts">The parts, each with its gate</a></li>
 <li><a href="#ss-stress">The GC-stress tests</a></li>
 <li><a href="#ss-part1">Part 1: what was done, and what it showed</a></li>
+<li><a href="#ss-part2">Part 2: what was done, and what it showed</a></li>
 <li><a href="#ss-questions">Questions for the user</a></li>
 </ul>
 </nav>
@@ -181,6 +182,30 @@ td.num, th.num { text-align: right; white-space: nowrap; font-variant-numeric: t
 <p>(Alone: <code>WW_GC_STRESS=1 WW_TEST_QUICK=1</code>, from <code>tests/</code>, as the suite's GC-stress round runs them; on 12-02, before the last four of the changes above, which take start-up's time, not a run's. On the AMD, through the runner: 0.9.5161 231 s and 306 s for snippy_built and snippy_run_2, part 1 201 and 273.)</p>
 <p><strong>Why two are still past 150 s.</strong> The plan took start-up to be what the GC-stress tests spend. It is not: a program's start under GC stress is now about 2,200 collections (5,500 before), but each program of <code>snippy_run_2</code> then runs some 5,000 to 20,000 more, and <code>snippy_built</code> runs only built programs, whose time is all their own run. That is the work parts 2 to 4 take calls out of (operators in place, direct calls, objects by layout). A string's hash is one more (CPython's SipHash, written in WinterWolf, its bytes gathered into a list each time a str is hashed, never kept): <code>pyHashString</code> is among the runtime's busiest under GC stress, and likely much of the str dicts section's 345 ms.</p>
 <p><strong>What is left of start-up</strong> (the 8 ms, each module's top level timed): the runtime folder's (3.5 ms, of it 3.0 reading the folder's code, the headers of all its functions); the larger kept program read (about 2 ms more than hello's); the runtime's files' own top levels (<code>Types.ww</code> 0.4 ms, the rest less). The standard library's top level takes the same 7 to 8 ms in both, of it 3.4 reading its code, a cost every ww program has as it starts from the cache: reading a module's code faster (the functions' headers, their names interned, the blocks for them) would take time off hello as well, and is outstanding (o-read-modules).</p>
+
+<h2 id="ss-part2">Part 2: what was done, and what it showed</h2>
+<p><em>Built 2026-12-03.</em> Measured on this PC against 0.9.5166.</p>
+<ul>
+<li><strong>Each operator's int and float case written where it is used.</strong> <code>a + b</code> is translated to a test of the two values' kinds, the work done in place when both are ints (or floats), and the runtime's call (<code>pyAdd</code>, <code>pyIAdd</code>, <code>pyLtB</code> and the rest) for everything else: bools, big ints, strs, objects with <code>__add__</code>, and the errors. Add, subtract, multiply, true and floor division, modulo, the bit operations, the six comparisons, unary minus and truth tests (<code>if n:</code>, <code>while m:</code>); a str case for <code>+</code>, <code>==</code> and <code>!=</code>. <code>**</code>, <code>@</code> and the shifts keep their calls.</li>
+<li><strong>Python's ints never overflow, so the int case first checks it cannot.</strong> Add and subtract take both values within &plusmn;2<sup>62</sup>, or one comparison against the constant when one side is one (<code>x &lt;= MAX - k</code>); multiply within &plusmn;3,037,000,499, or <code>MAX / |k|</code> against a constant; <code>//</code> and <code>%</code> only for a value &ge; 0 over one &gt; 0 (Python floors, ww truncates; the same there). Past those, the call, which goes on into a big int. A float's <code>/</code> takes the case only for a divisor other than 0.0, so that ZeroDivisionError stays the runtime's.</li>
+<li><strong>Read in place, or once.</strong> A constant, and a local that nothing else can change (sure to be bound, not captured by an inner function or set from a comprehension by <code>:=</code>, no declared type), is tested and used where it stands, by ww's smart cast; anything else is worked out once into a value of its own inside an inline lambda (<code>pyDo</code>, which costs almost nothing), and so is a plain local read before such an operand, so that the order of evaluation stays Python's (<code>x + (x := 5)</code>). A captured local is always read once: another thread or a call may change it between the test and the use.</li>
+<li><strong>The likelier case first.</strong> An operand worked out with a float constant or a true division (<code>x * 0.999</code>, <code>a / b</code>) puts the float case before the int one.</li>
+<li><strong>What it costs.</strong> The made source is larger (one operator up to a few hundred characters), the code the VM runs still untyped: the gain is the calls not made, about 9 to 30 ns each. <code>tests/snippy_programs/run/operators_in_place.py</code> holds the edges against CPython 3.14: each case's range, mixed kinds, bools, big ints, divisions by zero, nan and -0.0, strs, objects and int subclasses with their own operators, the order operands are worked out in, captured and unbound locals; all the Snippy tests as CPython's.</li>
+</ul>
+<div class="table"><table>
+<tr><th>Section</th><th>CPython</th><th>0.9.5166</th><th>Part 2</th><th>Part 2 &divide; CPython</th></tr>
+<tr><td>int loop</td><td>33.6</td><td>160</td><td>60.8</td><td>1.8&times;</td></tr>
+<tr><td>float loop</td><td>18.9</td><td>101</td><td>33.7</td><td>1.8&times;</td></tr>
+<tr><td>recursion</td><td>2.8</td><td>25.4</td><td>17.6</td><td>6.2&times;</td></tr>
+<tr><td>comprehensions</td><td>12.7</td><td>113</td><td>84.8</td><td>6.7&times;</td></tr>
+<tr><td>dicts</td><td>14.7</td><td>153</td><td>126</td><td>8.6&times;</td></tr>
+<tr><td>str dicts</td><td>21.0</td><td>383</td><td>340</td><td>16&times;</td></tr>
+<tr><td>tuples unpacked</td><td>16.2</td><td>88.7</td><td>75.3</td><td>4.6&times;</td></tr>
+<tr><td>calls</td><td>16.9</td><td>86.6</td><td>80.4</td><td>4.8&times;</td></tr>
+<tr><td>bigints</td><td>0.63</td><td>23.1</td><td>24.0</td><td>38&times;</td></tr>
+</table></div>
+<p>(ms, best of three, each section in a process of its own; the other sections the same as 0.9.5166's or up to 8% quicker.) <strong>Gate met:</strong> the int loop 2.6 times as fast, the float loop 3.0 times. Under GC stress, alone (<code>gcm/pertest.sh</code>): <code>snippy_run_2</code> 189 s to 92, <code>snippy_built</code> 136 to 135, <code>snippy_scripts_7</code> 55 to 51; <code>snippy_lib</code> 67 to 83 and <code>snippy_built_lib</code> 65 to 73 (the builtins' tests, whose operators are mostly on objects and strs: the longer translated code read and the tests failing over to the call), all well within the 600 s limit.</p>
+<p>The made source is longer, so programs built from it might take longer to compile: on the Fedora VM <code>snippy_built</code> and <code>snippy_built_2</code> went past 120 s at four at once and passed alone, while a whole suite of another session's ran on this PC, whose processors the VM's are. On the AMD, quiet, one at a time, the two took 213 and 211 s with 0.9.5166 and 211 and 212 s with part 2: no difference. A run of the five ways is no slower; the load was the other suite's.</p>
 
 <h2 id="ss-questions">Questions for the user</h2>
 <p>Each comes with a recommendation and the reason for it.</p>

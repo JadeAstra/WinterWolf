@@ -30,6 +30,8 @@ class PyScope(val kind : PyScopeKind, val name : string, val parent : PyScope?, 
   // A function that uses super() or __class__.
   var usesClassCell = false
   var importsStar = false
+  // Its own variables a walrus in a comprehension or generator expression inside it sets.
+  val setInside : open Set<string> = Set<string>()
   // PEP 695: the type parameters of the def or class it is (def f[T]), by name, each a WinterWolf
   // variable made where the def or class is.
   val typeParams : open Map<string, string> = {:}
@@ -146,6 +148,30 @@ class PyScopes(val file : string) {
     for s in tree.body { stmt(s, module) }
     check(module)
   }
+
+  // The names of `s`'s own variables that another scope reads or sets (as a free variable of a
+  // function inside it, or by nonlocal): a WinterWolf closure shares the variable, so code of
+  // another function, on another thread too, may change it at any time. The translator reads
+  // only the others in place where an operator tests their type (the Snippy speed plan, part 2).
+  fun captured(s : PyScope) : Set<string> {
+    if (capturedBy == null) {
+      val by : open Map<PyScope, open Set<string>> = {:}
+      for t in byNode.values {
+        for name in t.used + t.nonlocals {
+          val r = t.resolve(name)
+          if (r.kind == PyRefKind.Free and r.scope != null and r.scope !== t) {
+            if (by[r.scope!!] == null) { by[r.scope!!] = Set<string>() }
+            by[r.scope!!]!!.add(name)
+          }
+        }
+      }
+      capturedBy = by
+    }
+    val found = capturedBy!![s]
+    if (s.setInside.isEmpty()) { return found ?: Set<string>() }
+    return found == null ? s.setInside : found!! + s.setInside
+  }
+  private var capturedBy : Map<PyScope, open Set<string>>? = null
 
   // The SyntaxErrors CPython's symbol table raises once a scope is whole.
   private fun check(s : PyScope) {
@@ -426,6 +452,7 @@ class PyScopes(val file : string) {
         val t = walrusScope(s, e)
         val name = (e.target as PyName).id
         bind(name, t)
+        if (t !== s) { t.setInside.add(name) }
       }
       is PyLambda -> {
         args(e.args, s)
