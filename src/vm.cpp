@@ -6337,6 +6337,12 @@ void VM::closeUpvalues(Value* last) {
 // What a GetProp place remembers where it read the size of a string, list, map or bytes: no
 // class's shape is 0, so no object, value or place of one is taken for it.
 constexpr uint64_t kSeenSize = 1;
+// What one remembers where it saw no field but called a getter of that name: a region leaves the
+// read to the VM (regions.cpp, R_GET_PROP).
+constexpr uint64_t kSeenGetter = 2;
+// And where it wrote no field quickly (one of a class's type, checked by the VM each time): a region leaves the write
+// to the VM too (regions.cpp, R_SET_PROP).
+constexpr uint64_t kSeenSlowWrite = 3;
 
 // The size of a string, list, map or bytes, read at once; else -1.
 static inline int64_t quickSize(const Value& v) {
@@ -8091,6 +8097,17 @@ bool VM::fitsForRegion(void* vm, const void* field, const void* value) {
     return self.matchesType(v, d.type, d.typeClass);
 }
 
+// A declared type's check a region's step could not make itself (CHECK_TYPE, 2026-12-03: toww's `var op :
+// Instruction?` given an object of a subclass): as the VM checks it; false for anything else the VM is to check.
+bool VM::fitsTypeForRegion(void* vm, const void* value, int64_t type, const void* cls) {
+    const VM& self = *static_cast<const VM*>(vm);
+    const Value& v = *static_cast<const Value*>(value);
+    if (v.kind == ValueKind::Ref || v.kind == ValueKind::Small || v.kind == ValueKind::Undefined || v.kind == ValueKind::EnumName) return false;
+    // (A class type's: an object of a class alone; a built-in value said to fit one, G30, the VM's.)
+    if ((type & kTypeMask) == kTypeInstance && (cls == nullptr || !v.isObjType(ObjType::Instance))) return v.isNull() && (type & kTypeNullable) != 0;
+    return self.matchesType(v, static_cast<uint8_t>(type), static_cast<const ObjClass*>(cls));
+}
+
 // A field read by a region where the place's cache saw another layout (RegionShared::fieldSeen, 2026-12-03:
 // toww's Instructions, one field read on objects of many classes): the cache made for this object's as GetProp
 // makes it for a plain field (a value in its slot, a number kept as its payload alone, not narrow), and its word;
@@ -8536,6 +8553,7 @@ WW_TAIL_FN int VM::nativeEnter(WW_TAIL_PARAMS) {
             regionShared_.addToList = &native::Guarded<&VM::addForRegion, false>::call;
             regionShared_.fitsField = &native::Guarded<&VM::fitsForRegion, false>::call;
             regionShared_.fieldSeen = &native::Guarded<&VM::fieldSeenForRegion, 0>::call;
+            regionShared_.fitsType = &native::Guarded<&VM::fitsTypeForRegion, false>::call;
             regionShared_.makeRoom = &native::Guarded<&VM::roomForRegion, false>::call;
             regionShared_.findKey = &native::Guarded<&VM::findForRegion, -1>::call;
             regionShared_.setKey = &native::Guarded<&VM::setForRegion, -1>::call;

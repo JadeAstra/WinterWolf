@@ -542,6 +542,75 @@ STEP(isnull) {
     e.cset(EQ, kFlag);
     return true;
 }
+// IDENTICAL of two objects: as steps_x64.cpp's.
+STEP(sameobj) {
+    (void)p;
+    for (const int64_t slot : {static_cast<int64_t>(st.slot), static_cast<int64_t>(st.slot2)}) {
+        const int fine = e.label();
+        kindOf(e, kScratch, slot);
+        cmpK(e, kScratch, Lay::kKindNull);
+        e.jump(EQ, local(fine));
+        cmpK(e, kScratch, Lay::kKindObj);
+        e.jump(NE, exit());
+        e.load(kScratch, slotAt(e, slot, 8, 8));
+        e.loadByte(kScratch2, at(kScratch, Lay::kObjType));
+        cmpK(e, kScratch2, Lay::kTypeString);
+        e.jump(EQ, exit());
+        cmpK(e, kScratch2, Lay::kTypeValue);
+        e.jump(EQ, exit());
+        e.bind(fine);
+    }
+    const int done = e.label(), nulls = e.label();
+    e.movz(kFlag, 0, 0);
+    kindOf(e, kScratch, st.slot);
+    cmpK(e, kScratch, Lay::kKindNull);
+    e.jump(EQ, local(nulls));
+    kindOf(e, kScratch, st.slot2);
+    cmpK(e, kScratch, Lay::kKindObj);
+    e.jump(NE, local(done));
+    e.load(kScratch, slotAt(e, st.slot, 8, 8));
+    e.load(kScratch2, slotAt(e, st.slot2, 8, 8));
+    e.cmp(kScratch, kScratch2);
+    e.cset(EQ, kFlag);
+    e.jump(local(done));
+    e.bind(nulls);
+    kindOf(e, kScratch, st.slot2);
+    cmpK(e, kScratch, Lay::kKindNull);
+    e.cset(EQ, kFlag);
+    e.bind(done);
+    return true;
+}
+// `x == E`, E an enum's entry with no == of its own: as steps.cpp's isent.
+STEP(isent) {
+    (void)p;
+    const int done = e.label();
+    kindOf(e, kScratch, st.slot2);
+    cmpK(e, kScratch, Lay::kKindObj);
+    e.jump(NE, exit());
+    e.load(kScratch, slotAt(e, st.slot2, 8, 8));
+    e.movImm(kScratch2, st.ki);
+    e.cmp(kScratch, kScratch2);
+    e.jump(NE, exit());
+    e.movz(kFlag, 0, 0);
+    kindOf(e, kScratch, st.slot);
+    cmpK(e, kScratch, Lay::kKindNull);
+    e.jump(EQ, local(done));
+    cmpK(e, kScratch, Lay::kKindObj);
+    e.jump(NE, exit());
+    e.load(kScratch, slotAt(e, st.slot, 8, 8));
+    e.loadByte(kScratch2, at(kScratch, Lay::kObjType));
+    cmpK(e, kScratch2, Lay::kTypeInstance);
+    e.jump(NE, exit());
+    e.load(kScratch2, at(kScratch, Lay::kInstClass));
+    e.movImm(kAddr, st.ret);
+    e.cmp(kScratch2, kAddr);
+    e.jump(NE, exit());
+    e.movImm(kScratch2, st.ki);
+    e.cmp(kScratch, kScratch2);
+    e.cset(EQ, kFlag);
+    e.bind(done);
+    return true;
+}
 STEP(loadflag) {
     (void)p;
     kindOf(e, kScratch, st.slot);
@@ -569,6 +638,7 @@ STEP(nullslot) {
     return true;
 }
 STEP(setnull) { return nullslot(e, st, p); }
+STEP(setobj) { (void)p; e.movImm(kScratch, st.ret); storeSlot(e, st.slot, Lay::kKindObj, kScratch); return true; }
 STEP(poisonslot) {
     (void)p;
     e.movz(kScratch2, Lay::kKindUndefined, 0);
@@ -2707,7 +2777,7 @@ constexpr Family kFamilies[] = {
     {"hsetbool", hsetbool}, {"hsetf", hsetf}, {"hsetnb16s", hsetnb16s}, {"hsetnb16u", hsetnb16u}, {"hsetnb32s", hsetnb32s}, {"hsetnb32u", hsetnb32u},
     {"hsetni16s", hsetni16s}, {"hsetni16u", hsetni16u}, {"hsetni32s", hsetni32s}, {"hsetni32u", hsetni32u}, {"hsetwb", hsetwb}, {"hsetwi", hsetwi}, {"hsizew", hsizew},
     {"hvalpb", hvalpb}, {"hvalpf", hvalpf}, {"hvalph", hvalph}, {"hvalpi", hvalpi}, {"hvalpw", hvalpw}, {"idxf", idxf},
-    {"idxfk", idxfk}, {"idxw", idxw}, {"idxwk", idxwk}, {"inci", inci}, {"inl", inl}, {"inroom", inroom}, {"isnull", isnull}, {"iterf", iterf},
+    {"idxfk", idxfk}, {"idxw", idxw}, {"idxwk", idxwk}, {"inci", inci}, {"inl", inl}, {"inroom", inroom}, {"isent", isent}, {"isnull", isnull}, {"iterf", iterf},
     {"iteri", iteri}, {"iterv", iterv}, {"jeqii", jeqii}, {"jeqik", jeqik}, {"jfalse", jfalse}, {"jgeii", jgeii},
     {"jgtfk", jgtfk}, {"jlefk", jlefk}, {"jneii", jneii}, {"jneqff", jneqff}, {"jneqfk", jneqfk}, {"jneqii", jneqii},
     {"jneqik", jneqik}, {"jngeff", jngeff}, {"jngefk", jngefk}, {"jngeii", jngeii}, {"jngeik", jngeik}, {"jngtff", jngtff},
@@ -2723,8 +2793,8 @@ constexpr Family kFamilies[] = {
     {"mulik", mulik}, {"mulikr", mulikr}, {"ncall", ncall}, {"ncallv", ncallv}, {"negf", negf}, {"negi", negi}, {"nleft", nleft}, {"noflag", noflag}, {"notflag", notflag},
     {"notnull", notnull}, {"nullslot", nullslot}, {"numf", numf}, {"objcls", objcls}, {"ori", ori}, {"orik", orik}, {"packb", packb},
     {"poisonslot", poisonslot}, {"popcnti", popcnti}, {"pushf", pushf}, {"pushi", pushi}, {"pusho", pusho}, {"rcntae", rcntae}, {"rcntai", rcntai}, {"rcntde", rcntde},
-    {"rcntdi", rcntdi}, {"ret", ret}, {"roundi", roundi}, {"safepoint", safepoint}, {"setf", setf}, {"setfalse", setfalse},
-    {"setfk", setfk}, {"setik", setik}, {"setnull", setnull}, {"setpf", setpf}, {"setpi", setpi}, {"settrue", settrue},
+    {"rcntdi", rcntdi}, {"ret", ret}, {"roundi", roundi}, {"safepoint", safepoint}, {"sameobj", sameobj}, {"setf", setf}, {"setfalse", setfalse},
+    {"setfk", setfk}, {"setik", setik}, {"setnull", setnull}, {"setobj", setobj}, {"setpf", setpf}, {"setpi", setpi}, {"settrue", settrue},
     {"setwb", setwb}, {"setwi", setwi}, {"shli", shli}, {"shlik", shlik}, {"shri", shri}, {"shrik", shrik},
     {"sizew", sizew}, {"slotk", slotk}, {"sqrtf", sqrtf}, {"storeb", storeb}, {"storeby", storeby}, {"storef", storef}, {"storei", storei},
     {"storew", storew}, {"subf", subf}, {"subfk", subfk}, {"subfkr", subfkr}, {"subi", subi}, {"subik", subik},

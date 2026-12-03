@@ -77,7 +77,9 @@ std::mutex bodyLock;
 
 // An instruction that ends the function (a return, or a throw), where a region leaves for the VM
 // for good: what is left of the function is the VM's.
-bool endsFunction(Op op) { return op == Op::Return || op == Op::ReturnInit || op == Op::CheckReturn || op == Op::Throw; }
+// (Not CHECK_RETURN, 2026-12-03: it goes on to the RETURN, or to the finally blocks before it, and a region may
+// check a result itself.)
+bool endsFunction(Op op) { return op == Op::Return || op == Op::ReturnInit || op == Op::Throw; }
 // Whether an instruction may go anywhere but on to the next.
 bool mayJump(Op op) {
     if (targetOperand(op) > 0 || op == Op::Loop) return true;
@@ -734,6 +736,13 @@ struct Region {
         likelyCalls.erase(i);
         callResults.erase(i);
         return nativeCallsOn();
+    }
+    // The top just after a call the VM makes (an island), where the translator gave the instruction after it none:
+    // the call's own (T, its result at S below it), as for one the SSA tier makes (2026-12-03: toww's runFast, whose
+    // `op.isCurrent(...)` inside a try, a method of many classes, ended its region there, its loop's second half
+    // the VM's).
+    void afterCall(const Ins& x, int i) {
+        if (!topsAfterCalls.count(i + 1)) topsAfterCalls[i + 1] = u8(x, 2);
     }
     void planCall(const State& s, const Ins& x, int i) {
         if (!planning(i)) return;
@@ -1395,6 +1404,19 @@ struct Region {
         if (const Fact* known = factOf(s, slot); known != nullptr && known->hasObject) return &known->object;
         return frameAt(slot);
     }
+    // The entry `name` of the enum `cls`, all of whose entries are made: an object its class keeps as long as the
+    // program runs, never another (declared a `val`, as an entry is, not a `static var`); else null.
+    static const Value* enumEntry(const ObjClass* cls, const ObjString* name) {
+        if (!cls->isEnum || !cls->enumSealed) return nullptr;
+        if (const Value* const at = cls->staticIndex.find(name)) {
+            if (!at->isInt() || at->as.i < 0 || static_cast<size_t>(at->as.i) >= cls->staticDeclared.size() ||
+                !cls->staticDeclared[static_cast<size_t>(at->as.i)].isVal)
+                return nullptr;
+        }
+        const Value* const v = cls->statics.find(name);
+        if (v == nullptr || v->isLazy() || !v->isObjType(ObjType::Instance) || !asInstance(*v)->cls->isSubclassOf(cls)) return nullptr;
+        return v;
+    }
 
     // The address of a place's cache (GetProp's and the like), which the stencils read as the VM
     // fills it: there as long as the run code is.
@@ -1775,9 +1797,11 @@ struct Region {
                 rest.push_back(l);
             } else if (w == kBool) {
                 if ((k.bits & kEntry) || st.flag != slot) {
-                    // Meeting the slot as entered: written to its slot where they meet (memorySlots).
-                    if ((k.bits & kEntry) && !memorySlots.count(slot)) wantMemory.insert(slot);
-                    refuse("a bool at a way out that the flag register does not hold" + std::string((k.bits & kEntry) ? " (as entered on some ways)" : ""));
+                    // Meeting the slot as entered: written to its slot where they meet (memorySlots). One the flag
+                    // register gave up for another's: written to its slot as it is made (Ctx::write).
+                    if (!memorySlots.count(slot)) wantMemory.insert(slot);
+                    refuse("a bool at a way out that the flag register does not hold" + std::string((k.bits & kEntry) ? " (as entered on some ways)" : "") + ": slot " +
+                           std::to_string(slot) + " at " + std::to_string(at));
                 }
                 l.stem = "storeb";
                 rest.push_back(l);
@@ -1998,6 +2022,13 @@ struct Region {
             s.kinds[slot] = k;
             if (k.bits == kBool) s.flag = slot;
             else if (s.flag == slot) s.flag = -1;
+            // A bool the flag register may give up before a way out needs it (memorySlots, 2026-12-03: toww's
+            // runFast, refused for a bool at a way out the flag no longer held): written to its slot at once, and
+            // read from there; the flag holds it still.
+            if (k.bits == kBool && r.memorySlots.count(slot)) {
+                op("storeb").slot = slot;
+                s.kinds[slot] = K{kMem};
+            }
         }
         // A slot about to be written in memory (an item, a field): a copy of it still wanted is
         // made a copy in fact first, in its own slot; a whole number read from the list there is
@@ -2053,7 +2084,9 @@ struct Region {
             l.slot = slot;
             leaves(l);
             s.flag = slot;
-            s.kinds[slot] = K{kBool};
+            // (One the flag register may give up before a way out needs it (memorySlots): its slot, which holds it, read
+            // as a bool from now on: kMem.)
+            s.kinds[slot] = r.memorySlots.count(slot) ? K{kMem} : K{kBool};
         }
         int64_t intConstant(int k) {
             const Value& v = r.constant(k);
@@ -2864,6 +2897,7 @@ struct Region {
                             island();
                         }
                         planCall(s, x, c.i);
+                        afterCall(x, c.i);
                         island();
                     }
                     makeValue(c, boxed, place, a, callee, argc, [&](int k) { return std::pair<int, bool>(u8(x, 6 + k), (flags & (1 << k)) != 0); });
@@ -2948,6 +2982,7 @@ struct Region {
                 }
                 if (argc != 1 || !name.isObjType(ObjType::String) || asString(name)->utf8() != "add") {
                     planInvoke(s, x, c.i, name);  // (a method the SSA tier may call itself: part 6)
+                    afterCall(x, c.i);
                     island();
                 }
                 const int list = c.objectSlot(u8(x, 1));
@@ -3149,6 +3184,24 @@ struct Region {
                 const int top = s.top;
                 const int obj = c.objectSlot(top - 1);
                 const Value& name = constant(u16(x, 0));
+                // An entry of an enum the slot holds, as the region is made (2026-12-03: toww's `CpuMode.real`, read
+                // off the class a global holds, missed each time and dropped VirtualMachine.currentMode's region): the
+                // class checked (objcls), the entry written (setobj). Its class keeps it, and it is never another.
+                if (const Value* const k = knownValue(s, obj); k != nullptr && k->isObjType(ObjType::Class) && name.isObjType(ObjType::String))
+                    if (const Value* const entry = enumEntry(asClass(*k), asString(name))) {
+                        c.writeMemoryLater(top - 1);  // the class, where the VM does the instruction again
+                        LOp& check = c.op("objcls");
+                        check.slot = obj;
+                        check.ki = static_cast<int64_t>(reinterpret_cast<intptr_t>(asClass(*k)));
+                        c.leaves(check);
+                        LOp& set = c.op("setobj");
+                        set.slot = top - 1;
+                        set.ret = static_cast<int64_t>(reinterpret_cast<intptr_t>(entry->as.obj));
+                        c.write(top - 1, K{kMem});
+                        noteFieldValue(s, top - 1, *entry);
+                        c.fall(s);
+                        return;
+                    }
                 const ObjClass* const vcls = valueClass(s, obj);
                 if (vcls == nullptr) {
                     // An object a field holds, read on through (`cells.cells`: the field of what a
@@ -3340,6 +3393,58 @@ struct Region {
                 LOp& l = c.op("notnull");
                 l.slot = c.objectSlot(top - 1);
                 c.leaves(l);
+                c.fall(s);
+                return;
+            }
+            case Op::CheckReturn:  // u8 type: value [class] -> value, the VM's throw where it does not fit
+            case Op::CheckType: {  // u16 the variable's name, u8 type: value class -> value, the VM's throw where it does not fit
+                // A class type's (2026-12-03, toww's `var op : Instruction? = ...`, which left its loop each time round,
+                // and VirtualMachine.currentMode's result, whose way out at each return dropped calls to it): checked
+                // by the step, null or an object of that class, a subclass's by the VM's check; anything else the
+                // VM's, which throws. A result an int, a float or a bool where the region knows it is: nothing to
+                // check. Other types stay the VM's.
+                const uint8_t type = x.op == Op::CheckReturn ? u8(x, 0) : u8(x, 2);
+                const int top = s.top;
+                if (x.op == Op::CheckReturn && (type & kTypeMask) != kTypeInstance) {
+                    const uint16_t bits = s.kind(top - 1).bits;
+                    if ((type == kTypeInt && bits == kInt) || (type == kTypeFloat && bits == kFloat) || (type == kTypeBool && bits == kBool)) {
+                        c.fall(s);
+                        return;
+                    }
+                }
+                if ((type & kTypeMask) != kTypeInstance) island();
+                const K k = s.kind(top - 2);
+                if ((k.bits & (kInt | kFloat | kByte | kBool)) != 0) island();  // (a number: no object of a class)
+                LOp& l = c.op("fitst");
+                l.slot = c.objectSlot(top - 2);
+                l.slot2 = c.objectSlot(top - 1);
+                l.ki = type;
+                // (The class, where known, for the SSA tier's objects kept in registers: one of that class, no check.)
+                if (const Value* cv = knownValue(s, top - 1); cv != nullptr && cv->isObjType(ObjType::Class))
+                    l.ret = static_cast<int64_t>(reinterpret_cast<intptr_t>(cv->as.obj));
+                c.leaves(l);
+                s.top = top - 1;
+                c.fall(s);
+                return;
+            }
+            case Op::Identical: {  // a b -> a === b
+                // Two objects, or null (2026-12-03, toww's `prev.succ !== op`, which left its loop each time round): the
+                // very same, or both null, in the flag (sameobj); a string, a value in its box or anything else the VM's.
+                const int top = s.top;
+                auto inSlot = [&](int slot) {
+                    K k = s.kind(slot);
+                    if ((k.bits & kCopies) != 0 && (k.bits & ~kCopies) == 0 && k.src >= 0) slot = k.src, k = s.kind(slot);
+                    return k.bits == kEntry || inMemory(k) ? slot : -1;
+                };
+                const int a = inSlot(top - 2), b = inSlot(top - 1);
+                if (a < 0 || b < 0) island();
+                LOp& l = c.op("sameobj");
+                l.slot = a;
+                l.slot2 = b;
+                c.leaves(l);
+                s.flag = -1;  // the flag register holds the answer, no slot's bool
+                c.write(top - 2, K{kBool});
+                s.top = top - 1;
                 c.fall(s);
                 return;
             }
@@ -3623,6 +3728,14 @@ struct Region {
                         return;
                     }
                 }
+                // A property with a getter of its own, which the VM calls (2026-12-03: toww's `op.kind`, worked out on
+                // first use): not a field a step could read, but a miss each time; where the place's cache never saw a
+                // field and the VM called a getter there (2, kSeenGetter in vm.cpp), or the object's class, as the
+                // region is made, has a getter of that name.
+                if (cacheSeen(u16(x, 4)) == 2) island();
+                if (cacheSeen(u16(x, 4)) == 0)
+                    if (const Value* v = knownValue(s, obj); v != nullptr && v->isObjType(ObjType::Instance))
+                        if (const ObjClass* k = asInstance(*v)->cls; k->hasAccessors && k->getters.find(slowName(i32(x, 6))) != nullptr) island();
                 int cls = useClass(c.i, a, u8(x, 2));
                 if (cls < 0) {
                     // What the place's cache saw, where the VM has read the field before (the
@@ -3698,6 +3811,32 @@ struct Region {
                         island();
                     }
                 } else {
+                    // A field the VM writes the slow way each time (3, kSeenSlowWrite in vm.cpp: one of a class's type,
+                    // 2026-12-03, toww's `prevOp = op`), or a narrow one (G20: an enum's entry kept as its ordinal, a
+                    // narrow word, whose shape no step's check matches): the VM's.
+                    const uint64_t seen = cacheSeen(u16(x, 5));
+                    if (seen == 3 || (seen >> 63) != 0) island();
+                    // A field kept as a value with no type, no other bit in the cache's word (2026-12-03, `h.mode = m`,
+                    // an enum's entry), given a value the region holds in memory, not an object it made itself nor a
+                    // value of a value type: written whole (setpv), as the VM's quick way writes one.
+                    if (seen != 0 && (seen & 0xFFFF) == 0) {
+                        const Fact* const known = factOf(s, u8(x, 2));
+                        int from = u8(x, 2);
+                        K vk = s.kind(from);
+                        if ((vk.bits & kCopies) != 0 && (vk.bits & ~kCopies) == 0 && vk.src >= 0) from = vk.src, vk = s.kind(from);
+                        if ((vk.bits == kEntry || inMemory(vk)) && (known == nullptr || (known->made == nullptr && known->value == nullptr))) {
+                            LOp& l = c.op("setpv");
+                            l.slot = obj;
+                            l.slot2 = from;
+                            l.ki = cache;
+                            l.field = slowName(i32(x, 7), true);
+                            c.leaves(l);
+                            if (a != u8(x, 2)) copyInMemory(c, u8(x, 2), a);
+                            s.top = u8(x, 3);
+                            c.fall(s);
+                            return;
+                        }
+                    }
                     // A value the region knows is no number (an object it made, `h.last = P(i, j)`; null; one
                     // of a class): the VM's (as an int, checked, it missed each round, 2026-12-02).
                     if (const Fact* f = factOf(s, u8(x, 2));
@@ -3958,6 +4097,42 @@ struct Region {
                 c.go(static_cast<uint32_t>(i32(x, 3)), after, c.op("jfalse"));
                 c.fall(after);
                 return;
+            }
+            // An entry of an enum with no == of its own on either side, as the region knows it (2026-12-03, toww's
+            // `m == Mode.long`, the entry written by setobj): the other that very entry (isent), where it is null or of
+            // the entry's class; the entry checked to be there as it runs. Anything else the VM's.
+            auto entryIn = [&](int slot) -> const Obj* {
+                const Fact* const known = factOf(s, slot);
+                if (known == nullptr || !known->hasObject || !known->object.isObjType(ObjType::Instance)) return nullptr;
+                const ObjClass* const k = asInstance(known->object)->cls;
+                if (!k->isEnum || !k->enumSealed || k->isData) return nullptr;
+                for (uint32_t e = 0; e < k->methods.capacity(); e++)
+                    if (const ObjString* key = k->methods.entries()[e].key; key != nullptr && key->utf8() == "==") return nullptr;
+                return known->object.as.obj;
+            };
+            if (t.op == '=' && from >= 0 && to >= 0) {
+                const Obj* const right = entryIn(cOp);
+                const Obj* const entry = right != nullptr ? right : entryIn(bOp);
+                if (entry != nullptr) {
+                    LOp& l = c.op("isent");
+                    l.slot = right != nullptr ? from : to;
+                    l.slot2 = right != nullptr ? to : from;
+                    l.ki = static_cast<int64_t>(reinterpret_cast<intptr_t>(entry));
+                    l.ret = static_cast<int64_t>(reinterpret_cast<intptr_t>(static_cast<const ObjInstance*>(entry)->cls));
+                    c.leaves(l);
+                    s.flag = -1;  // the flag register holds the answer, no slot's bool
+                    if (t.kind == Typed::Compare) {
+                        c.write(u8(x, 0), K{kBool});
+                        s.top = u8(x, 3);
+                        c.fall(s);
+                        return;
+                    }
+                    State after = s;
+                    after.top = u8(x, 2);
+                    c.go(static_cast<uint32_t>(i32(x, 3)), after, c.op("jfalse"));
+                    c.fall(after);
+                    return;
+                }
             }
         }
         // A string against a constant string (`w == "gamma"`, a folded "gam" + "ma" too): cmpstrk, the constant's own
@@ -7953,7 +8128,7 @@ struct Region {
     // its life is found as any value's is, and what is alive beside it is given another register.
     void markFlag() {
         static const std::set<std::string> writers = {"isnull", "hasi", "hasv", "hask", "setadd", "noflag", "loadflag", "idxbool",
-                                                      "hidxbool", "clsflag", "eqsm", "notflag", "cmpstr", "cmpstrk"};
+                                                      "hidxbool", "clsflag", "eqsm", "notflag", "cmpstr", "cmpstrk", "sameobj", "isent"};
         static const std::set<std::string> readers = {"jfalse", "jtrue", "notflag", "setbool", "hsetbool", "storeb"};
         const Reg flag{kFlagSlot, CI};
         auto mark = [&](LOp& l) {
@@ -9612,7 +9787,7 @@ void loads(Assembler& a, const Region& r, int entry, std::vector<std::string>* n
                             : (w & ~kWholes) == 0 ? "chki"
                                                   : nullptr;
         if (!(k.bits & kEntry) && (check == nullptr || !fromVm)) continue;  // (two kinds the region made, or its own way back in: unchecked)
-        if (check == nullptr) throw std::runtime_error("a slot of two kinds at a way in");
+        if (check == nullptr) throw std::runtime_error("a slot of two kinds at a way in: slot " + std::to_string(reg.slot) + " kinds " + std::to_string(k.bits));
         if (names != nullptr) names->push_back(check);
         Step& c = a.add(check);
         c.slot = reg.slot;
@@ -9630,12 +9805,15 @@ void loads(Assembler& a, const Region& r, int entry, std::vector<std::string>* n
             const K k = st.kind(l.slot);
             const uint16_t w = static_cast<uint16_t>(k.bits & ~kEntry);
             if (w == 0 || !(k.bits & kEntry)) continue;
-            const char* check = l.stem == "loadf" ? (w == kFloat ? "chkf" : nullptr)
+            // (A slot kept in memory, entered with whatever the VM left there (2026-12-03: an int after a
+            // call's island, its kind given only by the typed instruction reading it): checked for that.)
+            const char* check = l.stem == "loadf" ? (w == kFloat || w == kMem ? "chkf" : nullptr)
+                                : w == kMem     ? "chki"
                                 : w == kInt     ? "chkint"
                                 : w == kByte    ? "chkbyk"
                                 : (w & ~kWholes) == 0 ? "chki"
                                                       : nullptr;
-            if (check == nullptr) throw std::runtime_error("a slot of two kinds at a way in");
+            if (check == nullptr) throw std::runtime_error("a slot of two kinds at a way in: slot " + std::to_string(l.slot) + " kinds " + std::to_string(k.bits) + " loaded at " + std::to_string(r.ins[static_cast<size_t>(&res - r.results.data())].at));
             if (names != nullptr) names->push_back(check);
             Step& c = a.add(check);
             c.slot = l.slot;
@@ -9943,6 +10121,9 @@ bool mayDo(Op op) {
         case Op::GetPropRef:
         case Op::GetOwnRef:
         case Op::AssertNotNull:
+        case Op::CheckType:
+        case Op::CheckReturn:
+        case Op::Identical:
         case Op::RGetUpvalue:
         case Op::JumpIfNotClass:
         case Op::RGetGlobal:

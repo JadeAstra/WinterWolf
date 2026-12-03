@@ -99,6 +99,8 @@ Touch touches(const Step& s) {
         t.writes = {slot2};
     } else if (s.stem == "hgetpv") {
         t.writes = {slot2};
+    } else if (s.stem == "fitst") {  // (a value's class checked; slot2 the class, never an object made here)
+        t.reads = {slot};
     } else if (s.stem == "getg") {
         t.writes = {slot2};
     } else if (s.stem == "mkobj") {
@@ -219,6 +221,9 @@ const bool isFloat = s.stem == "getpf" || s.stem == "setpf";
                 int cell = -1;
                 const uint64_t* constant = nullptr;
                 if (fieldOf(s) == nullptr && !valueOf(s, cell, constant)) return no("a field not known: " + s.stem);
+            } else if (s.stem == "fitst") {
+                // (Its class checked, of the very class the step says, where it is known: it fits, null it is not.)
+                if (s.ret == 0 || s.ret != static_cast<int64_t>(reinterpret_cast<intptr_t>(plan->cls))) return no("its class checked against another");
             } else if (s.stem != "clsflag" && s.stem != "notnull" && s.stem != "jninst" && s.stem != "jnseen")
                 return no("a step on it: " + s.stem);
         }
@@ -696,6 +701,10 @@ const bool isFloat = s.stem == "getpf" || s.stem == "setpf";
                 s.ki = s.slot2 = 0;
                 out.push_back(s);
             }
+        } else if (s.stem == "fitst") {
+            // (A result or a variable of its class checked, 2026-12-03, colors_classes' `return Rgba(...)`: made first
+            // for the check, it was made by C++, not where it leaves, 8% slower. Nothing to check.)
+            if (s.ret != static_cast<int64_t>(reinterpret_cast<intptr_t>(plan->cls))) return no("its class checked against another");
         } else if (s.stem != "notnull" && s.stem != "jninst" && s.stem != "copyslot") {
             return no("a step on it: " + s.stem);
         }

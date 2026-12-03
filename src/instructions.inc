@@ -656,6 +656,10 @@ COLD(GetOwn) {
                         DONE();
                     }
                 }
+                // Noted for the regions (2026-12-03, toww's `op.kind`): a place whose cache never
+                // saw a field but called a getter, a read a region leaves to the VM.
+                if (caches != nullptr && caches[cache].load(std::memory_order_relaxed) == 0)
+                    caches[cache].store(kSeenGetter, std::memory_order_relaxed);
                 SAVE_IP();
                 callClosure(asClosure(*getter), 0);
                 LOAD_FRAME();
@@ -920,6 +924,9 @@ COLD(SetOwn) {
                 caches[cache].store(static_cast<uint64_t>(instance->shape) << 32 | from << 16 | 2u,
                                     std::memory_order_relaxed);  // kept inside the object (the second bit)
         }
+        // Noted for the regions (2026-12-03, toww's `prevOp = op`, a field of a class's type, checked here each
+        // time): a place that never wrote a field quickly, a write a region leaves to the VM.
+        if (caches[cache].load(std::memory_order_relaxed) == 0) caches[cache].store(kSeenSlowWrite, std::memory_order_relaxed);
     }
     sp_[-2] = value;
     sp_--;

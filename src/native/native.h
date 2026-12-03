@@ -273,6 +273,9 @@ struct RegionShared {
     // cache made for this object's as the VM's read makes it (a plain field: a value in its slot, a number kept
     // as its payload alone) and its word given; 0 where the VM is to read it (2026-12-03, toww's Instructions).
     uint64_t (*fieldSeen)(void* vm, const void* object, const void* name, void* cache) noexcept;
+    // A declared type's check (CHECK_TYPE) the step could not make itself, a subclass's object say: whether the
+    // value fits the type (TypeId with kTypeNullable) and class; false where the VM is to check it, and throw.
+    bool (*fitsType)(void* vm, const void* value, int64_t type, const void* cls) noexcept;
 };
 // The context's words every frame shares, which a call native code makes itself (part 6's ncall) copies from the
 // caller's context to the callee's: one list for both encoders and both kinds of call, so that a word added to the

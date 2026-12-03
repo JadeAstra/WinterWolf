@@ -683,6 +683,65 @@ STEP(isnull) {
     e.set(E, kFlag);
     return true;
 }
+// IDENTICAL of two objects: the flag = the very same object, or both null; a string, a value in its box, anything
+// else the VM's (as steps.cpp's sameobj).
+STEP(sameobj) {
+    (void)p;
+    for (const int64_t slot : {static_cast<int64_t>(st.slot), static_cast<int64_t>(st.slot2)}) {
+        const int fine = e.label();
+        e.cmpByteImm(slotAt(slot), Lay::kKindNull);
+        e.jump(E, local(fine));
+        e.cmpByteImm(slotAt(slot), Lay::kKindObj);
+        e.jump(NE, exit());
+        e.load(kScratch, slotAt(slot, 8));
+        e.cmpByteImm(at(kScratch, Lay::kObjType), Lay::kTypeString);
+        e.jump(E, exit());
+        e.cmpByteImm(at(kScratch, Lay::kObjType), Lay::kTypeValue);
+        e.jump(E, exit());
+        e.bind(fine);
+    }
+    const int done = e.label(), nulls = e.label();
+    e.alu32(Enc::Xor, kFlag, kFlag);
+    e.cmpByteImm(slotAt(st.slot), Lay::kKindNull);
+    e.jump(E, local(nulls));
+    e.cmpByteImm(slotAt(st.slot2), Lay::kKindObj);
+    e.jump(NE, local(done));
+    e.load(kScratch, slotAt(st.slot, 8));
+    e.aluLoad(Enc::Cmp, kScratch, slotAt(st.slot2, 8));
+    e.set(E, kFlag);
+    e.jump(local(done));
+    e.bind(nulls);
+    e.cmpByteImm(slotAt(st.slot2), Lay::kKindNull);
+    e.set(E, kFlag);
+    e.bind(done);
+    return true;
+}
+// `x == E`, E an enum's entry with no == of its own: as steps.cpp's isent.
+STEP(isent) {
+    (void)p;
+    const int done = e.label();
+    e.cmpByteImm(slotAt(st.slot2), Lay::kKindObj);
+    e.jump(NE, exit());
+    e.movImm64(kScratch, st.ki);
+    e.aluLoad(Enc::Cmp, kScratch, slotAt(st.slot2, 8));
+    e.jump(NE, exit());
+    e.alu32(Enc::Xor, kFlag, kFlag);
+    e.cmpByteImm(slotAt(st.slot), Lay::kKindNull);
+    e.jump(E, local(done));
+    e.cmpByteImm(slotAt(st.slot), Lay::kKindObj);
+    e.jump(NE, exit());
+    e.load(kScratch, slotAt(st.slot, 8));
+    e.cmpByteImm(at(kScratch, Lay::kObjType), Lay::kTypeInstance);
+    e.jump(NE, exit());
+    e.movImm64(kScratch2, st.ret);
+    e.aluLoad(Enc::Cmp, kScratch2, at(kScratch, Lay::kInstClass));
+    e.jump(NE, exit());
+    e.movImm64(kScratch2, st.ki);
+    e.alu(Enc::Cmp, kScratch, kScratch2);
+    e.set(E, kFlag);
+    e.bind(done);
+    return true;
+}
 STEP(loadflag) {
     (void)p;
     e.cmpByteImm(slotAt(st.slot), Lay::kKindBool);
@@ -2206,6 +2265,7 @@ STEP(iterv) {
 // ---- Slots set, globals, held fields, values' fields, boxes (part 3) ----
 
 STEP(setnull) { (void)p; e.pxor(xmm(14), xmm(14)); e.storeupd(slotAt(st.slot), xmm(14)); return true; }
+STEP(setobj) { (void)p; e.movImm64(kScratch, st.ret); storeSlot(e, slotAt(st.slot), Lay::kKindObj, kScratch); return true; }
 bool setBool(Encoder& e, const Step& st, int v) {
     e.movImm(kScratch, v);
     storeSlot(e, slotAt(st.slot), Lay::kKindBool, kScratch);
@@ -2491,6 +2551,20 @@ bool setNumber(Encoder& e, const Step& st, const EmitPlace& p, uint8_t kind, uin
 }
 STEP(setpi) { return setNumber(e, st, p, Lay::kKindInt, Lay::kTypeIdInt); }
 STEP(setpf) { return setNumber(e, st, p, Lay::kKindFloat, Lay::kTypeIdFloat); }
+// A value written whole to a field kept as a value with no type (as steps.cpp's setpv).
+STEP(setpv) {
+    fieldAt(e, st, p, true);
+    e.movqFromXmm(kScratch2, xmm(13));
+    e.testImm(kScratch2, 0xFFFF);
+    e.jump(NE, exit());
+    e.cmpByteImm(slotAt(st.slot2), Lay::kKindRef);
+    e.jump(E, exit());
+    e.cmpByteImm(slotAt(st.slot2), Lay::kKindUndefined);
+    e.jump(E, exit());
+    e.loadupd(xmm(14), slotAt(st.slot2));
+    e.storeupd(at(kScratch), xmm(14));
+    return true;
+}
 
 // A list or bytes looked at once as a region starts (lookf, lookw; steps.cpp's lookAt): the
 // context's words 4k to 4k + 3 (k the step's constant) given its items' address, how many may be
@@ -2964,7 +3038,7 @@ constexpr Family kFamilies[] = {
     {"hsetni16s", hsetni16s}, {"hsetni16u", hsetni16u}, {"hsetni32s", hsetni32s}, {"hsetni32u", hsetni32u},
     {"hsetwb", hsetwb}, {"hsetwi", hsetwi}, {"hsizew", hsizew}, {"hvalpb", hvalpb}, {"hvalpf", hvalpf}, {"hvalph", hvalph},
     {"hvalpi", hvalpi}, {"hvalpw", hvalpw}, {"idxf", idxf}, {"idxfk", idxfk}, {"idxw", idxw}, {"idxwk", idxwk},
-    {"inci", inci}, {"inl", inl}, {"inroom", inroom}, {"isnull", isnull}, {"iterf", iterf}, {"iteri", iteri}, {"iterv", iterv}, {"jeqii", jeqii},
+    {"inci", inci}, {"inl", inl}, {"inroom", inroom}, {"isent", isent}, {"isnull", isnull}, {"iterf", iterf}, {"iteri", iteri}, {"iterv", iterv}, {"jeqii", jeqii},
     {"jeqik", jeqik}, {"jfalse", jfalse}, {"jgeii", jgeii}, {"jgtfk", jgtfk}, {"jlefk", jlefk}, {"jneii", jneii},
     {"jneqff", jneqff}, {"jneqfk", jneqfk}, {"jneqii", jneqii}, {"jneqik", jneqik}, {"jngeff", jngeff},
     {"jngefk", jngefk}, {"jngeii", jngeii}, {"jngeik", jngeik}, {"jngtff", jngtff}, {"jngtfk", jngtfk},
@@ -2983,8 +3057,8 @@ constexpr Family kFamilies[] = {
     {"notflag", notflag}, {"notnull", notnull}, {"nullslot", nullslot}, {"numf", numf}, {"objcls", objcls}, {"ori", ori}, {"orik", orik},
     {"packb", packb}, {"poisonslot", poisonslot}, {"popcnti", popcnti}, {"pushf", pushf}, {"pushi", pushi}, {"pusho", pusho}, {"rcntae", rcntae},
     {"rcntai", rcntai}, {"rcntde", rcntde}, {"rcntdi", rcntdi}, {"ret", ret}, {"roundi", roundi},
-    {"safepoint", safepoint}, {"setf", setf}, {"setfalse", setfalse}, {"setfk", setfk}, {"setik", setik},
-    {"setnull", setnull}, {"setpf", setpf}, {"setpi", setpi}, {"settrue", settrue}, {"setwb", setwb}, {"setwi", setwi},
+    {"safepoint", safepoint}, {"sameobj", sameobj}, {"setf", setf}, {"setfalse", setfalse}, {"setfk", setfk}, {"setik", setik},
+    {"setnull", setnull}, {"setobj", setobj}, {"setpf", setpf}, {"setpi", setpi}, {"setpv", setpv}, {"settrue", settrue}, {"setwb", setwb}, {"setwi", setwi},
     {"shli", shli}, {"shlik", shlik}, {"shri", shri}, {"shrik", shrik}, {"sizew", sizew}, {"slotk", slotk}, {"sqrtf", sqrtf},
     {"storeb", storeb}, {"storeby", storeby}, {"storef", storef}, {"storei", storei}, {"storew", storew},
     {"subf", subf}, {"subfk", subfk}, {"subfkr", subfkr}, {"subi", subi}, {"subik", subik}, {"subikr", subikr}, {"tzcnti", tzcnti},

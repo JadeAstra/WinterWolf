@@ -79,6 +79,7 @@ struct Shared {  // native.h's RegionShared
     int (*textOrder)(const void* a, const void* b, int64_t op) noexcept;
     int64_t (*textHash)(const void* s) noexcept;
     uint64_t (*fieldSeen)(void* vm, const void* object, const void* name, void* cache) noexcept;
+    bool (*fitsType)(void* vm, const void* value, int64_t type, const void* cls) noexcept;
 };
 struct Ctx {  // native.h's RegionContext, its words typed as the steps read them
     const volatile uint8_t* attention;
@@ -105,7 +106,8 @@ static_assert(sizeof(Ctx) == sizeof(RegionContext) && offsetof(Ctx, t) == offset
                   offsetof(Ctx, globals) == offsetof(RegionContext, globals) && offsetof(Ctx, upvalues) == offsetof(RegionContext, upvalues) &&
                   offsetof(Ctx, leftCount) == offsetof(RegionContext, leftCount) && offsetof(Shared, fitsField) == offsetof(RegionShared, fitsField) && offsetof(Shared, units) == offsetof(RegionShared, units) && offsetof(Ctx, regs) == offsetof(RegionContext, regs) && offsetof(Ctx, kept) == offsetof(RegionContext, kept) &&
                   offsetof(Ctx, shared) == offsetof(RegionContext, shared) && sizeof(Shared) == sizeof(RegionShared) &&
-                  offsetof(Shared, textHash) == offsetof(RegionShared, textHash) && offsetof(Shared, fieldSeen) == offsetof(RegionShared, fieldSeen),
+                  offsetof(Shared, textHash) == offsetof(RegionShared, textHash) && offsetof(Shared, fieldSeen) == offsetof(RegionShared, fieldSeen) &&
+                      offsetof(Shared, fitsType) == offsetof(RegionShared, fitsType),
               "steps.cpp's Ctx is native.h's RegionContext");
 
 // The frame a step runs on: its slots, its own constants, and the registers as the region left
@@ -679,6 +681,31 @@ STENCIL(cmpstrk) {
 }
 STENCIL(isnull) {
     i9 = (*slotAt(base)).kind == kKindNull;
+    NEXT;
+}
+// IDENTICAL of two objects (2026-12-03, toww's `prev.succ !== op`): the flag = the very same object, or both null;
+// a string, a value in its box (the same by their fields) or anything but an object or null the VM's.
+STENCIL(sameobj) {
+    const Slot& a = *slotAt(base);
+    const Slot& b = *slot2At(base);
+    if (a.kind != kKindNull && (a.kind != kKindObj || a.p[kObjType] == kTypeString || a.p[kObjType] == kTypeValue)) EXIT;
+    if (b.kind != kKindNull && (b.kind != kKindObj || b.p[kObjType] == kTypeString || b.p[kObjType] == kTypeValue)) EXIT;
+    i9 = a.kind == b.kind && (a.kind == kKindNull || a.p == b.p);
+    NEXT;
+}
+// `x == E` (2026-12-03, toww's `m == Mode.long`): E an entry (ww_ki) of an enum with no == of its own (its class
+// ww_ret), in slot ww_slot2; the flag = slot ww_slot's value is E. That null, or an object of E's class (whose == is
+// the very same object), here; E not there, or anything else, the VM's.
+STENCIL(isent) {
+    const Slot& e = *slot2At(base);
+    if (e.kind != kKindObj || reinterpret_cast<int64_t>(e.p) != ww_ki) EXIT;
+    const Slot& v = *slotAt(base);
+    if (v.kind == kKindNull) {
+        i9 = 0;
+        NEXT;
+    }
+    if (v.kind != kKindObj || v.p[kObjType] != kTypeInstance || word<int64_t>(v.p + kInstClass) != ww_ret) EXIT;
+    i9 = reinterpret_cast<int64_t>(v.p) == ww_ki;
     NEXT;
 }
 // ---- Maps and sets (2026-11-16, sets-maps-plan part 1) ----
@@ -1907,6 +1934,18 @@ STENCIL(notnull) {
     if ((*slotAt(base)).kind == kKindNull) EXIT;
     NEXT;
 }
+// CHECK_TYPE of a class type (2026-12-03, toww's `var op : Instruction?`): slot ww_slot's value null where the type
+// takes it (ww_ki, a TypeId: kTypeNullable 0x80), or an object of the class slot ww_slot2 holds; else the VM's
+// check (RegionShared::fitsType: a subclass's object), and where that says no, the VM's, which throws.
+STENCIL(fitst) {
+    const Slot& v = *slotAt(base);
+    const Slot& cls = *slot2At(base);
+    if (v.kind == kKindNull && (ww_ki & 0x80) != 0) NEXT;
+    if (cls.kind != kKindObj) EXIT;
+    if (v.kind == kKindObj && v.p[kObjType] == kTypeInstance && word<const uint8_t*>(v.p + kInstClass) == cls.p) NEXT;
+    if (!ctx->shared->fitsType(ctx->vm, &v, ww_ki, cls.p)) EXIT;
+    NEXT;
+}
 // KeepLocal where slot ww_slot is in memory: nothing, unless it holds a Ref to a place of the
 // frame's, which the VM copies.
 STENCIL(keepl) {
@@ -2262,6 +2301,17 @@ F_W(GETPF, x)
         NEXT;                                                                   \
     }
 I_A(GETPI, x)
+// A value written whole to a field kept as a value with no type, no other bit in the cache's word (2026-12-03,
+// `h.mode = m`, an enum's entry), as the VM's quick SetProp writes one: slot ww_slot's object's field = slot
+// ww_slot2's value; anything else the VM's.
+STENCIL(setpv) {
+    uint64_t seen;
+    uint8_t* at = fieldAt((*slotAt(base)), base, true, seen);
+    const Slot& v = *slot2At(base);
+    if (at == nullptr || (seen & 0xFFFF) != 0 || v.kind == kKindRef || v.kind == kKindUndefined) EXIT;
+    std::memcpy(at, &v, sizeof(Slot));
+    NEXT;
+}
 // ia = the size of the list or bytes in slot ww_slot, as `size` gives it (a while loop's
 // `i < items.size`); anything else the VM's.
 INLINE bool sizeOf(const Slot& s, Frame base, int64_t& out) {
@@ -2497,6 +2547,11 @@ STENCIL(itersm) {
 // null, true or false pushed: written to slot ww_slot as the VM writes them.
 STENCIL(setnull) {
     storeSlotAt(base, 0, 0);
+    NEXT;
+}
+// Slot ww_slot = the object ww_ret, which the region knows never changes (an enum's entry, kept by its class).
+STENCIL(setobj) {
+    storeSlotAt(base, kKindObj, static_cast<uint64_t>(ww_ret));
     NEXT;
 }
 STENCIL(settrue) {

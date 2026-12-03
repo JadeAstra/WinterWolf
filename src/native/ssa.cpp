@@ -69,7 +69,27 @@ public:
         liveness();
         placePhis();
         rename();
+        forgetUnreached();
         dominatorWalk();
+    }
+
+    // A way back in's write-back is made for every edge, also from a block no way in reaches; renaming
+    // never comes to it, and its frame state's values stayed -1: the passes that go over every state
+    // (the cleaner's numbering and its count of reads, the registers' copies) read and wrote before
+    // the start of their tables with them (2026-12-03: tests/complex_python.ww's Complex./, a crash
+    // now and then in the thread making regions, the heap overwritten). Such a state reads nothing;
+    // one reached with a value not read is refused.
+    void forgetUnreached() {
+        for (FrameState& fs : g_->states) {
+            const Node& nd = g_->nodes[static_cast<size_t>(fs.node)];
+            if (nd.block < 0 || g_->blocks[static_cast<size_t>(nd.block)].order < 0) {
+                fs.uses.clear();
+                continue;
+            }
+            for (const auto& list : fs.uses)
+                for (const int u : list)
+                    if (u < 0) refuse("a way out's value never read");
+        }
     }
 
 private:

@@ -1,0 +1,156 @@
+// Objects in native code (2026-12-03): a variable's or a result's class checked (CHECK_TYPE, CHECK_RETURN: fitst),
+// `===` (sameobj), an enum's entry read off its class (objcls, setobj) and compared (isent), a field with no type
+// given an object (setpv), a getter property and a field of a class's type left to the VM, a result made and checked
+// (an object kept in registers of the very class needing no check). The answers the VM's
+// alone (the runner's interpret setting runs it so too).
+enum Mode { real, protected, long }
+enum Odd {
+  one, two
+  op ==(o : any?) : bool => true
+  fun hashCode() : int => 1
+}
+
+class Shape {
+  fun area() : int { return 1 }
+  val kind : int get() { return 7 }
+}
+class Square(val side : int) : Shape() {
+  override fun area() : int { return side * side }
+}
+class Circle(val r : int) : Shape() {
+  override fun area() : int { return 3 * r * r }
+}
+value P(val x : int, val y : int)
+
+class Holder {
+  var last : Shape? = null
+  var mode = Mode.real
+  var anything : any? = 0
+  fun modeOf(i : int) : Mode {
+    if i % 3 == 0 { return Mode.real }
+    if i % 3 == 1 { return Mode.protected }
+    return Mode.long
+  }
+  fun pick(i : int, a : Shape, b : Shape) : Shape {
+    if i % 2 == 0 { return a }
+    return b
+  }
+  fun maybe(i : int, a : Shape) : Shape? {
+    if i % 7 == 0 { return null }
+    return a
+  }
+}
+
+fun run(n : int) : string {
+  val h = Holder()
+  val shapes : List<Shape> = [Square(2), Circle(1), Shape(), Square(3)]
+  var sum = 0
+  var same = 0
+  var modes = 0
+  var kinds = 0
+  var i = 0
+  while i < n {
+    var s : Shape? = i % 5 == 4 ? null : shapes[i % 4]
+    val t : Shape? = shapes[(i + 1) % 4]
+    if s !== t { same++ }
+    if s === shapes[i % 4] { same += 2 }
+    if s != null {
+      sum += s.area()
+      kinds += s.kind
+      h.last = s
+    }
+    val m = h.modeOf(i)
+    if m === Mode.protected { modes++ }
+    if m == Mode.long { modes += 10 }
+    if Mode.real == m { modes += 100 }
+    h.mode = m
+    h.anything = i % 4 == 0 ? m : i % 4 == 1 ? "s$i" : i % 4 == 2 ? i : null
+    val p = h.pick(i, shapes[0], shapes[1])
+    if p === shapes[0] { sum++ }
+    if h.maybe(i, shapes[3]) == null { sum += 1000 }
+    val a = "x" + (i % 3)
+    val b = "x" + (i % 3)
+    if a === b { same += 100 }
+    val q1 : any = P(i % 2, 1)
+    val q2 : any = P(i % 2, 1)
+    if q1 === q2 { same += 1000 }
+    val o : Odd = i % 2 == 0 ? Odd.one : Odd.two
+    if o == Odd.one { modes += 1000 }
+    i++
+  }
+  return "$sum $same $modes $kinds ${h.last === shapes[3]} ${h.mode} ${h.anything}"
+}
+
+// The same with nothing the VM does in the loop: `===`, an enum's entries compared and kept in fields.
+fun lean(n : int, h : Holder, shapes : List<Shape>) : string {
+  var same = 0
+  var modes = 0
+  var i = 0
+  var prev : Shape? = null
+  while i < n {
+    val s : Shape? = i % 5 == 4 ? null : shapes[i % 4]
+    if s !== prev { same++ }
+    if s === shapes[0] { same += 10 }
+    prev = s
+    val m = h.modeOf(i)
+    if m == Mode.long { modes++ }
+    if Mode.protected == m { modes += 100 }
+    if m === Mode.real { modes += 10000 }
+    h.mode = m
+    h.anything = m
+    i++
+  }
+  return "$same $modes ${h.mode} ${h.anything}"
+}
+
+fun given(i : int) : any {
+  if i % 50 == 49 { return "no shape" }
+  return Square(i % 9)
+}
+fun shapeOf(x : any) : Shape {
+  return x as Shape
+}
+
+fun wrong(n : int) : string {
+  var caught = 0
+  var i = 0
+  while i < n {
+    try {
+      val s : Shape = given(i) as Shape
+      caught += s.area() % 7
+    } catch (e : ClassCastException) {
+      caught += 1000
+    }
+    try {
+      caught += shapeOf(given(i + 1)).area() % 5
+    } catch (e : ClassCastException) {
+      caught += 100000
+    }
+    i++
+  }
+  return "$caught"
+}
+
+// A result made in the function, of the class it returns or a subclass of it: checked as it leaves (CHECK_RETURN), the
+// object kept in registers until then where it is of that very class (the SSA tier's fitst on it, nothing to check).
+fun exact(i : int) : Square { return Square(i % 7) }
+fun made(i : int) : Shape {
+  if i % 3 == 0 { return Circle(i % 5) }
+  return Shape()
+}
+fun makes(n : int) : string {
+  var sum = 0
+  var i = 0
+  while i < n {
+    sum += exact(i).area() + made(i).area()
+    i++
+  }
+  return "$sum"
+}
+
+var out = ""
+for round in 0 ..< 3 {
+  out = run(20000) + " / " + wrong(2000) + " / " + lean(30000, Holder(), [Square(2), Circle(1), Shape(), Square(3)]) + " / " + makes(30000)
+}
+print(out)
+// expect: 2936000 22052000 20740027 112000 false protected null / 4047409 / 90000 101010000 long long / 589965
