@@ -4193,6 +4193,59 @@ private:
         line_ = savedLine;
     }
 
+    // `Board(...)`, Board a type's name (D192): the class it names made, the call's arguments
+    // given with what the type's conditions fix (Checker::AliasCall), the result held to them.
+    bool compileAliasCall(const CallExpr& e) {
+        const Checker::AliasCall* call = session_.checker != nullptr ? session_.checker->aliasCall(e) : nullptr;
+        if (call == nullptr) return false;
+        auto& names = call->isPrivate ? session_.privates_[call->fileKey] : call->ns->names;
+        GlobalName& cls = names[call->className];
+        if (cls.slot < 0) cls.slot = session_.newSlot(call->className);
+        line_ = e.line;
+        emit(Op::GetGlobal, cls.slot);
+        if (const FunctionDecl* form = session_.checker->secondaryConstructor(e)) emit(Op::GetProp, stringConstant(form->name));
+        const size_t trailing = e.trailingLambda ? 1 : 0;
+        const size_t positional = e.args.size() - e.namedCount - trailing;
+        for (size_t i = 0; i < positional; i++) compileArg(*e.args[i]);
+        const size_t byName = e.namedCount + call->fixed.size() + trailing;
+        if (byName == 0) {
+            int argc = static_cast<int>(positional);
+            if (const auto* defaults = session_.checker->headerDefaults(e); defaults != nullptr && argc + defaults->size() <= 0xFF) {
+                for (const Expr* d : *defaults) compileExpr(*d);
+                argc += static_cast<int>(defaults->size());
+            }
+            emitCallPrelude(e, argc + 1);
+            line_ = e.line;
+            emit(Op::Call);
+            emitByte(argc);
+        } else {
+            for (size_t i = positional; i + trailing < e.args.size(); i++) {
+                line_ = e.args[i]->line;
+                emit(Op::Const, stringConstant(e.names[i]));
+                compileArg(*e.args[i]);
+            }
+            for (const auto& [name, value] : call->fixed) {
+                emit(Op::Const, stringConstant(name));
+                compileExpr(*value);
+            }
+            if (trailing != 0) {
+                emit(Op::Const, stringConstant(e.names.back()));
+                compileArg(*e.args.back());
+            }
+            emitCallPrelude(e, -1);
+            line_ = e.line;
+            emit(Op::CallNamed);
+            emitByte(static_cast<int>(positional));
+            emitByte(static_cast<int>(byName));
+        }
+        if (!call->checks.empty()) {
+            TypeSpec type;
+            type.where = &call->checks;
+            emitWhere(type, call->aliasName + "(...)", e);
+        }
+        return true;
+    }
+
     // The conditions of the type written for the field or global variable `target` gives a value
     // (D192), in a TypeSpec that has nothing else: where = null for a local, or none.
     TypeSpec whereOfTarget(const Expr& target) const {
@@ -7582,6 +7635,7 @@ private:
                     compileExpr(*e.args[0]);  // `Action { ... }`: the lambda, as the interface (D28)
                     break;
                 }
+                if (compileAliasCall(e)) break;
                 noteScriptContract(e);
                 if (compileRangeCall(e) || compileBoundCall(e) || compileInlineCall(e) || compileCallOn(e)) break;
                 noteWorkerScript(e);

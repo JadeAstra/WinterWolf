@@ -201,6 +201,20 @@ public:
     // The written type of the field or global variable an assignment or ++ gives a value, for
     // the conditions of a `type ... where` it may name (D192). Null for a local, or none written.
     const TypeAnnotation* fieldWritten(const Expr& target) const;
+    // A call of a type's name (D192): `Board()` of `type Board = Grid<int> where width == 9 and
+    // height == 9` makes the class the type names, the global `className` (in `ns`, or the file
+    // `fileKey`'s own names when private). Its conditions' `width == 9` parts give the
+    // parameters by name that the call leaves out (`fixed`, each name with its literal), and the
+    // result is held to `checks`.
+    struct AliasCall {
+        std::string aliasName, className;
+        Namespace* ns = nullptr;
+        std::string fileKey;
+        bool isPrivate = false;
+        std::vector<std::pair<std::string, const Expr*>> fixed;
+        std::vector<WhereCheck> checks;
+    };
+    const AliasCall* aliasCall(const CallExpr& call) const;
 
     // A data class extending a data class (D65): how many of its header's fields are its
     // parent's, which it starts with; 0 for any other class.

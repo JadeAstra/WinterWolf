@@ -5765,6 +5765,144 @@ struct Checker::Impl {
     // declared type says, and public (D192: a type's condition, `where width == 9`; a `with` block's or an inline
     // extension's body, which the compiler reads as `g.width`, 2026-12-03).
     std::unordered_set<const Node*> innermostReceiverReads;
+    // Calls of a type's name (Checker::aliasCall), and the uses of the type each stands for.
+    std::unordered_map<const CallExpr*, Checker::AliasCall> aliasCalls;
+    std::unordered_map<const CallExpr*, std::unique_ptr<TypeAnnotation>> aliasCallUses;
+
+    // `Board(...)`, Board a type's name (D192): the class it names made, as `Grid<int>(...)` would
+    // be, with what its conditions fix (`width == 9`) given by name where the call gives no
+    // argument by position and does not name it. False where the type names no class that is made.
+    bool typeNameCall(const CallExpr& c, const std::string& n, Type& made) {
+        auto& stored = aliasCallUses[&c];
+        if (!stored) {
+            stored = std::make_unique<TypeAnnotation>();
+            stored->name = n;
+            stored->args = c.typeArgs;
+            stored->line = c.line;
+            stored->col = c.col;
+        }
+        const TypeAnnotation& use = *stored;
+        const Type t = withNull(resolve(use, *unit), false);
+        ClassInfo* const k = t.kind == Type::Class ? t.cls : nullptr;
+        if (k == nullptr || k->isInterface || k->isObject || k->isEnum || k->isAbstract || !k->global || k->decl == nullptr || k->unit == nullptr) {
+            if (t.known()) report(c, "'" + n + "' is a name for " + text(t) + ", which is not made by calling it");
+            for (const ExprPtr& a : c.args) expr(*a);
+            made = t;
+            return true;
+        }
+        if (c.hasSpread) {
+            report(c, "a type's name is called with its arguments written out, not with *");
+            for (const ExprPtr& a : c.args) expr(*a);
+            made = t;
+            return true;
+        }
+        Checker::AliasCall info;
+        info.aliasName = n;
+        info.className = k->decl->name;
+        info.ns = k->unit->ns;
+        info.fileKey = k->unit->fileKey;
+        info.isPrivate = k->decl->visibility == 2;
+        if (auto checks = whereUses.find(&use); checks != whereUses.end()) info.checks = checks->second;
+        const size_t trailing = c.trailingLambda ? 1 : 0;
+        const size_t positional = c.args.size() - c.namedCount - trailing;
+        if (positional == 0)
+            for (auto check = info.checks.rbegin(); check != info.checks.rend(); ++check)
+                if (const FunctionDecl* fn = check->alias->whereDecl)
+                    if (const Expr* condition = whereConditionOf(*fn)) fixedBy(*condition, k, c.names, info.fixed);
+        // The call's own arguments, lent, with the fixed ones among those given by name.
+        struct Lent {
+            std::vector<ExprPtr> exprs;
+            ~Lent() {
+                for (ExprPtr& e : exprs) e.release();
+            }
+        } lent;
+        std::vector<std::string> names;
+        for (size_t i = 0; i + trailing < c.args.size(); i++) {
+            lent.exprs.emplace_back(const_cast<Expr*>(c.args[i].get()));
+            names.push_back(c.names[i]);
+        }
+        for (const auto& [name, value] : info.fixed) {
+            lent.exprs.emplace_back(const_cast<Expr*>(value));
+            names.push_back(name);
+        }
+        if (trailing != 0) {
+            lent.exprs.emplace_back(const_cast<Expr*>(c.args.back().get()));
+            names.push_back(c.names.back());
+        }
+        const std::vector<char> spread(lent.exprs.size(), 0);
+        // Its type arguments as the type's own file has them (a class private to it among them).
+        Env given;
+        for (size_t i = 0; i < k->typeParams.size() && i < t.args.size(); i++) given[k->typeParams[i]] = t.args[i];
+        Args args{lent.exprs, names, c.trailingLambda, false, &spread};
+        made = constructorCall(k, args, {}, c, &given);
+        if (silent == 0) aliasCalls[&c] = std::move(info);
+        return true;
+    }
+
+    // The condition a `type ... where` was given, out of the function made of it:
+    // `with(it) { condition }`.
+    static const Expr* whereConditionOf(const FunctionDecl& fn) {
+        if (fn.body.size() != 1 || fn.body[0]->kind != StmtKind::Return) return nullptr;
+        const Expr* with = static_cast<const ReturnStmt&>(*fn.body[0]).value.get();
+        if (with == nullptr || with->kind != ExprKind::Call) return nullptr;
+        const auto& call = static_cast<const CallExpr&>(*with);
+        if (call.args.size() != 2 || call.args[1]->kind != ExprKind::Function) return nullptr;
+        const FunctionDecl& block = *static_cast<const FunctionExpr&>(*call.args[1]).fn;
+        if (block.body.size() != 1 || block.body[0]->kind != StmtKind::Return) return nullptr;
+        return static_cast<const ReturnStmt&>(*block.body[0]).value.get();
+    }
+
+    // The `name == literal` parts of a condition joined by `and`, each name a parameter class k
+    // is made with that the call does not name: what a call of the type's name gives for them.
+    static void fixedBy(const Expr& condition, ClassInfo* k, const std::vector<std::string>& named,
+                        std::vector<std::pair<std::string, const Expr*>>& fixed) {
+        if (condition.kind == ExprKind::Logical) {
+            const auto& l = static_cast<const LogicalExpr&>(condition);
+            if (!l.isAnd) return;
+            fixedBy(*l.left, k, named, fixed);
+            fixedBy(*l.right, k, named, fixed);
+            return;
+        }
+        if (condition.kind != ExprKind::Binary) return;
+        const auto& b = static_cast<const BinaryExpr&>(condition);
+        if (b.op != TokenType::EqEq) return;
+        auto literal = [](const Expr& e) {
+            return e.kind == ExprKind::Literal ||
+                   (e.kind == ExprKind::Unary && static_cast<const UnaryExpr&>(e).op == TokenType::Minus &&
+                    static_cast<const UnaryExpr&>(e).operand->kind == ExprKind::Literal);
+        };
+        const Expr* name = nullptr;
+        const Expr* value = nullptr;
+        if (b.left->kind == ExprKind::Name && literal(*b.right)) {
+            name = b.left.get();
+            value = b.right.get();
+        } else if (b.right->kind == ExprKind::Name && literal(*b.left)) {
+            name = b.right.get();
+            value = b.left.get();
+        } else {
+            return;
+        }
+        const std::string& param = static_cast<const NameExpr&>(*name).name;
+        if (std::find(named.begin(), named.end(), param) != named.end()) return;
+        for (const auto& f : fixed)
+            if (f.first == param) return;
+        if (takesParam(k, param)) fixed.emplace_back(param, value);
+    }
+
+    // Whether some way of making class k has a parameter `name`.
+    static bool takesParam(ClassInfo* k, const std::string& name) {
+        if (k->decl->hasHeader)
+            for (const HeaderParam& p : k->decl->header)
+                if (p.name == name) return true;
+        for (FuncInfo* f : k->inits)
+            if (f->decl != nullptr && std::find(f->decl->params.begin(), f->decl->params.end(), name) != f->decl->params.end()) return true;
+        for (const auto& [fname, fs] : k->staticMethods)
+            if (fname.rfind("<constructor ", 0) == 0)
+                for (FuncInfo* f : fs)
+                    if (f->decl != nullptr && std::find(f->decl->params.begin(), f->decl->params.end(), name) != f->decl->params.end()) return true;
+        return false;
+    }
+
     // Fields and global variables given values, with the types written for them (fieldWritten).
     std::unordered_map<const Expr*, const TypeAnnotation*> fieldWrites;
 
@@ -8516,7 +8654,10 @@ struct Checker::Impl {
 
     bool superCall = false;  // the next constructorCall is a subclass's of its superclass
 
-    Type constructorCall(ClassInfo* k, const Args& args, const std::vector<TypeAnnotation>& typeArgs, const Node& at) {
+    // `given`: the type arguments already worked out (a call of a type's name, D192), in place of
+    // `typeArgs`.
+    Type constructorCall(ClassInfo* k, const Args& args, const std::vector<TypeAnnotation>& typeArgs, const Node& at,
+                         const Env* given = nullptr) {
         const std::string what = k->name + "(...)";
         // Java's Font(name, style, size), its style a number: the style is said by name (L80).
         if (k->name == "Font" && k->unit != nullptr && k->unit->prelude && args.exprs.size() == 3 && !args.spread &&
@@ -8527,9 +8668,9 @@ struct Checker::Impl {
             return classType(k);
         }
         // Grid<Label>(w, h): a grid of objects has no zero to start its cells from (8.9f).
-        if (k->name == "Grid" && k->unit != nullptr && k->unit->prelude && typeArgs.size() == 1 && !args.spread && args.exprs.size() < 3 &&
-            std::find(args.names.begin(), args.names.end(), "fill") == args.names.end()) {
-            const Type item = resolve(typeArgs[0], *unit);
+        if (k->name == "Grid" && k->unit != nullptr && k->unit->prelude && (typeArgs.size() == 1 || (given != nullptr && given->size() == 1)) &&
+            !args.spread && args.exprs.size() < 3 && std::find(args.names.begin(), args.names.end(), "fill") == args.names.end()) {
+            const Type item = given != nullptr ? given->begin()->second : resolve(typeArgs[0], *unit);
             const bool zero = item.nullable || item.kind == Type::Int || item.kind == Type::Float || item.kind == Type::Number ||
                               item.kind == Type::Bool || item.kind == Type::Char || item.kind == Type::Byte || item.kind == Type::Any ||
                               (item.kind == Type::Class && item.cls != nullptr && item.cls->isValue) || !item.known() ||
@@ -8556,6 +8697,7 @@ struct Checker::Impl {
         superCall = false;
         Env env;
         for (size_t i = 0; i < typeArgs.size() && i < k->typeParams.size(); i++) env[k->typeParams[i]] = resolve(typeArgs[i], *unit);
+        if (given != nullptr) env = *given;
         FuncInfo* init = k->inits.size() == 1 ? k->inits[0] : (k->headerInit ? headerFunc(k) : nullptr);
         // Secondary constructors: the class's static functions made of them, chosen among with
         // the class's own forms by D56's rules.
@@ -10964,6 +11106,8 @@ struct Checker::Impl {
                     Args args{c.args, c.names, c.trailingLambda, c.hasSpread, &c.spread};
                     return constructorCall(g->cls, args, c.typeArgs, c);
                 }
+                if (g->alias != nullptr && g->cls == nullptr && g->funcs.empty() && g->var == nullptr)
+                    if (Type made; typeNameCall(c, n, made)) return made;
                 if (!g->funcs.empty()) {
                     const Type made = callFunctions(g->funcs, c, n, {}, nullptr);
                     noteMadeKeys(c, n, g->funcs[0]);
@@ -13228,6 +13372,11 @@ const TypeAnnotation* Checker::aliasExpansion(const TypeAnnotation& use) const {
 }
 
 bool Checker::readsInnermostReceiver(const Node& name) const { return impl_->innermostReceiverReads.count(&name) != 0; }
+
+const Checker::AliasCall* Checker::aliasCall(const CallExpr& call) const {
+    auto found = impl_->aliasCalls.find(&call);
+    return found == impl_->aliasCalls.end() ? nullptr : &found->second;
+}
 
 const TypeAnnotation* Checker::fieldWritten(const Expr& target) const {
     auto found = impl_->fieldWrites.find(&target);

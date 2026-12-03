@@ -242,6 +242,13 @@ Only the value is checked, when it enters: a Board whose grid is changed later i
 again, and the items of a `List<Digit>` are not checked one by one. Such a type is declared at
 the top of a file.
 
+A type's name, called, makes the class it names: `Board()` is a `Grid<int>`, and `Rows(2, 3)` of
+`type Rows = Grid<int>` is `Grid<int>(2, 3)`. Where the call gives no argument by position, a
+condition's `name == value` gives a parameter it leaves out, so `Board()` is
+`Grid<int>(width = 9, height = 9)` and `Board(fill = 7)` fills it; what is made is held to the
+conditions, as everything entering the type is. A type that names no class to make, such as
+`List<string>`, is not called.
+
 A `val` fixes the variable, not the object: a list held in a `val` can still be changed.
 
 **Read-only and open collections.** A list, map or set is read only through a name whose type
