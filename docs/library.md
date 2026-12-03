@@ -287,6 +287,25 @@ val tiles = Grid<Tile>(8, 8) { x, y -> Tile(x, y) }  // or each cell made from w
 `generate = { x, y -> ... }`) is called once a cell, row by row, with the cell's column and
 row: a new object in each cell. A grid is given one or the other.
 
+A for loop goes through the cells row by row, with or without their columns and rows:
+
+```ww
+for cell in tiles { cell.draw() }
+for (x, y) in walls.indices { if (walls[x, y]) { print("wall at $x, $y") } }
+for (x, y, height) in heights.indices { total += height * x }
+```
+
+Where the grid's type is known, these are a pair of counted loops over the grid's own cells,
+nothing made for a cell, as fast as the two `for` loops written out. `continue` goes on to the
+next cell and `break` leaves, as in any loop. A list of lists goes the same way with
+`rows.indices2D`, its rows as they are, of any length (a list's own `indices` is the range of its
+places):
+
+```ww
+val rows = [["a", "b"], [], ["c"]]
+for (x, y, item) in rows.indices2D { print("$item at $x in row $y") }   // a 0 0, b 1 0, c 0 2
+```
+
 | | |
 | --- | --- |
 | `grid[x, y]`, `grid[x, y] = v`, `get`, `set` | a cell; outside the grid an `IndexOutOfBoundsException` |
@@ -295,6 +314,8 @@ row: a new object in each cell. A grid is given one or the other.
 | `width`, `height`, `size` | `size` is a `Size` |
 | `map { }` | a grid of what each cell gives, of any type |
 | `toList()`, `toBytes()` | the cells row by row; `toBytes()` a copy of their storage, for numbers and value types |
+| `for cell in grid`, `indices` | the cells row by row; `for (x, y)` or `for (x, y, cell) in grid.indices` with their places |
+| `rows.indices2D` | on a `List<List<T>>`: `for (x, y)` or `for (x, y, item)` over its items, row by row |
 | `insertRows(at, count = 1, fill?)`, `insertColumns(...)` | a new grid with rows or columns added; or `insertRows(at, rows)` with another grid's |
 | `prependRows`, `appendRows`, `prependColumns`, `appendColumns` | the same at an edge |
 | `removeRows(at, count = 1)`, `removeColumns(...)` | a new grid without them; `at` may be `^1` |

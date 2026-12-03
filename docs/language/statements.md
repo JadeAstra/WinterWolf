@@ -188,4 +188,13 @@ rows@ for row in grid {                  // a name for the loop
     if cell == wanted { break@rows }     // out of both loops
   }
 }
+
+for (key, value) in scores { ... }       // the parts of each item: a map's entries, a data class
+for cell in tiles { ... }                // a Grid's cells, row by row
+for (x, y) in tiles.indices { ... }      // each column and row; (x, y, cell) the cell too
+for (x, y, item) in rows.indices2D { ... }   // a list of lists, its rows of any length
 ```
+
+A loop over a grid's cells, its `indices` or a list of lists' `indices2D` is one loop: `continue`
+goes on to the next cell and `break` leaves. Where the type is known it is made the pair of
+counted loops it stands for, with nothing made for a cell.

@@ -1036,6 +1036,7 @@ struct Checker::Impl {
     // the compiler, which calls hasNext() and next() as it would any methods: a task may be set
     // aside in them, as in a channel's.
     std::unordered_map<const ForInStmt*, bool> protocolLoops;  // true: through the object's iterator()
+    std::unordered_map<const ForInStmt*, int> gridLoops;  // Checker::gridLoop
     Type iterationItem(const Type& over, const ForInStmt& loop) {
         // An Iterator, or any object with hasNext() and next(), as Kotlin's convention has it.
         auto itemOf = [&](const Type& t, Type& item) {
@@ -3662,6 +3663,20 @@ struct Checker::Impl {
         return parts;
     }
 
+    // A value of a type that has no parts, taken apart (`val (a, b) = 5`, `for (x, y) in
+    // [1, 2]`): an error where it is written, as it would be an UnsupportedOperationException as
+    // the program runs. `hint` follows the message: what was likely meant.
+    void checkParts(const Type& t, const Node& at, const std::string& hint = "") {
+        if (t.nullable) return;
+        switch (t.kind) {
+            case Type::Int: case Type::Float: case Type::Number: case Type::String: case Type::Bool: case Type::Char: case Type::Byte:
+                report(at, "cannot take apart " + describe(t) + ": only a list, a data object or a value has parts" + hint);
+                break;
+            default:
+                break;
+        }
+    }
+
     // ---- Statements ----
 
     void block(const std::vector<StmtPtr>& statements) {
@@ -3823,6 +3838,17 @@ struct Checker::Impl {
                 } else if (over.known() && over.kind != Type::Null) {
                     report(*f.iterable, "a for cannot go over " + describe(over) + ", which may be null");
                 }
+                // A grid's cells, `for cell in grid` and `for (x, y[, value]) in grid.indices`, and a list of
+                // lists' items, `for (x, y[, value]) in rows.indices2D`: counted through by the compiler,
+                // nothing made for a cell (gridLoop).
+                if (silent == 0 && !over.nullable && over.kind == Type::Class && over.cls != nullptr) {
+                    auto isStd = [&](const char* name) { const Type t = stdClassType(name); return t.known() && t.cls == over.cls; };
+                    const auto* m = f.iterable->kind == ExprKind::Member ? static_cast<const MemberExpr*>(f.iterable.get()) : nullptr;
+                    const bool parts = f.pattern.size() == 2 || f.pattern.size() == 3;
+                    if (f.pattern.empty() && isStd("Grid")) gridLoops[&f] = 3;
+                    else if (parts && m != nullptr && !m->safe && m->name == "indices" && isStd("GridCells")) gridLoops[&f] = 1;
+                    else if (parts && m != nullptr && !m->safe && m->name == "indices2D" && isStd("ListCells")) gridLoops[&f] = 2;
+                }
                 // What the body may change is noted for the loop as well as for the function
                 // around (M6.6 part 4): an item is read where it is while the body runs.
                 const void* around = beginRegion(&f, Region::Loop, &f);
@@ -3836,6 +3862,10 @@ struct Checker::Impl {
                         loop.item = item;
                     }
                 } else {
+                    // `for (x, y) in grid`: a grid's cells are gone through without their places.
+                    const Type grid = stdClassType("Grid");
+                    const bool overGrid = !over.nullable && over.kind == Type::Class && grid.known() && over.cls == grid.cls;
+                    checkParts(item, f, overGrid && f.pattern.size() <= 3 ? "; a grid's cells with their columns and rows are `for (x, y, cell) in grid.indices`" : "");
                     std::vector<Type> parts = partsOf(item, f.pattern.size());
                     for (size_t i = 0; i < f.pattern.size(); i++) declareLocal(f.pattern[i], parts[i], true);
                 }
@@ -3949,6 +3979,7 @@ struct Checker::Impl {
         }
         if (v.isLazy && ctx != nullptr) ctx->noWait = wasWait;
         if (!v.pattern.empty()) {
+            checkParts(value, v);
             std::vector<Type> parts = partsOf(value, v.pattern.size());
             for (size_t i = 0; i < v.pattern.size(); i++) {
                 declareLocal(v.pattern[i], parts[i], v.isVal);
@@ -12962,6 +12993,11 @@ bool Checker::atomicField(const Expr& e, AtomicFieldOp& out) const {
     out.operand = found->second.operand;
     out.expected = found->second.expected;
     return true;
+}
+
+int Checker::gridLoop(const ForInStmt& loop) const {
+    auto found = impl_->gridLoops.find(&loop);
+    return found == impl_->gridLoops.end() ? 0 : found->second;
 }
 
 int Checker::protocolLoop(const ForInStmt& loop) const {

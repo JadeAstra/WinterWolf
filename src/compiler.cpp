@@ -4928,7 +4928,143 @@ private:
         endScope();
     }
 
+    // `for cell in grid`, `for (x, y[, value]) in grid.indices` and `for (x, y[, value]) in
+    // rows.indices2D`, where the checker knows the types (Checker::gridLoop): a loop over the rows
+    // around a loop over the row's cells, as a hand-written pair of while loops, so that it is
+    // made native code as they are. Nothing is made for a cell. It is one loop to the program:
+    // `continue` goes on to the next cell (forward, to the column's step), `break` leaves both.
+    // A grid's size is fixed, and its cells are read from its list of them (Grid.cells, row by
+    // row) at a place that moves on with the column, no bounds checked: the loop stays inside. A
+    // list of lists' size and rows are read as they are reached, and a row of none is passed over.
+    void compileGridLoop(const ForInStmt& s, int kind) {
+        const bool rows = kind == 2;
+        beginScope();
+        compileExpr(kind == 3 ? *s.iterable : *static_cast<const MemberExpr&>(*s.iterable).object);
+        line_ = s.line;
+        const int source = addLocal("(cells)", true, s, true);
+        auto local = [&](int at) { emit(Op::GetLocal, slotOf(at)); };
+        auto store = [&](int at) {
+            emit(Op::SetLocal, slotOf(at));
+            emit(Op::Pop);
+        };
+        auto step = [&](int at) {
+            local(at);
+            emit(Op::Const, intConstant(1));
+            emit(Op::Add);
+            store(at);
+        };
+        int width = -1, height = -1, row = -1, list = -1, at = -1;
+        if (!rows) {
+            local(source);
+            emit(Op::GetProp, stringConstant("width"));
+            width = addLocal("(width)", true, s, true);
+            local(source);
+            emit(Op::GetProp, stringConstant("height"));
+            height = addLocal("(height)", true, s, true);
+            // Grid.cells is internal to the standard library: this one read of it has that
+            // library's rights, as code copied in from its inline functions has (D59).
+            local(source);
+            closeRights(*fs_);
+            fs_->rightsIds = {static_cast<uint16_t>(session_.libraryNumber("<builtin>", file_, line_))};
+            fs_->rightsStart = static_cast<uint32_t>(here());
+            emit(Op::GetProp, stringConstant("cells"));
+            closeRights(*fs_);
+            noteRights();
+            list = addLocal("(list)", true, s, true);
+            emit(Op::Const, intConstant(0));
+            at = addLocal("(at)", false, s, true);
+        } else {
+            emit(Op::Null);
+            row = addLocal("(row)", false, s, true);
+        }
+        emit(Op::Const, intConstant(0));
+        const int x = addLocal("(x)", false, s, true);
+        emit(Op::Const, intConstant(0));
+        const int y = addLocal("(y)", false, s, true);
+
+        LoopState loop{fs_->loop, here(), fs_->scopeDepth, fs_->tryDepth, fs_->locals.size(), fs_->slotTop, {}};
+        loop.owner = fs_->owner;
+        loop.label = s.label;
+        loop.continueForward = true;  // to the column's step
+        fs_->loop = &loop;
+        line_ = s.line;
+        // while (y < height): the rows.
+        local(y);
+        if (rows) {
+            local(source);
+            emit(Op::GetProp, stringConstant("size"));
+        } else {
+            local(height);
+        }
+        emit(Op::Lt);
+        const int toExit = emitJump(Op::JumpIfFalse);
+        if (rows) {
+            local(source);
+            local(y);
+            emit(Op::GetIndex);
+            store(row);
+        }
+        emit(Op::Const, intConstant(0));
+        store(x);
+        // while (x < width): the row's cells.
+        const int across = here();
+        local(x);
+        if (rows) {
+            local(row);
+            emit(Op::GetProp, stringConstant("size"));
+        } else {
+            local(width);
+        }
+        emit(Op::Lt);
+        const int toRowEnd = emitJump(Op::JumpIfFalse);
+
+        // The loop's own variables, fresh each turn so that closures keep their turn's.
+        beginScope();
+        auto cell = [&]() {
+            if (rows) {
+                local(row);
+                local(x);
+                emit(Op::GetIndex);
+            } else {
+                local(list);
+                local(at);
+                emit(Op::GetIndex);
+            }
+        };
+        if (kind == 3) {
+            cell();
+            addLocal(s.variable, false, s, true);
+        } else {
+            const std::string none[3] = {"(column)", "(row number)", "(value)"};
+            for (size_t i = 0; i < s.pattern.size(); i++) {
+                if (i == 0) local(x);
+                else if (i == 1) local(y);
+                else cell();
+                addLocal(s.pattern[i] == "_" ? none[i] : s.pattern[i], false, s, true);
+            }
+        }
+        compileBlockBody(s.body->statements);
+        endScope();
+
+        for (int jump : loop.continueJumps) patchJump(jump);
+        line_ = s.line;
+        step(x);
+        if (!rows) step(at);
+        emitLoop(across);
+        patchJump(toRowEnd);
+        step(y);
+        emitLoop(loop.start);
+        patchJump(toExit);
+        for (int jump : loop.breakJumps) patchJump(jump);
+        fs_->loop = loop.enclosing;
+        endScope();
+    }
+
     void compileForIn(const ForInStmt& s) {
+        if (const int grid = session_.checker != nullptr ? session_.checker->gridLoop(s) : 0; grid != 0) {
+            compileGridLoop(s, grid);
+            return;
+        }
         if (const int protocol = session_.checker != nullptr ? session_.checker->protocolLoop(s) : 0; protocol != 0) {
             compileProtocolLoop(s, protocol == 2);
             return;

@@ -581,6 +581,12 @@ StmtPtr Parser::declaration() {
             if (peekNext().type == TokenType::Identifier && p_ + 3 < toks_.size() && toks_[p_ + 2].type == TokenType::Dot &&
                 isName(toks_[p_ + 3]) && !toks_[p_ + 2].newlineBefore)
                 return extensionProperty();
+            // `val <T> List<List<T>>.indices2D : ...`, `val Grid<int>.total : int`: type parameters,
+            // or a receiver with type arguments; no other declaration has a '<' there.
+            if (peekNext().type == TokenType::Lt ||
+                (peekNext().type == TokenType::Identifier && p_ + 2 < toks_.size() && toks_[p_ + 2].type == TokenType::Lt &&
+                 !toks_[p_ + 2].newlineBefore))
+                return extensionProperty();
             return varDeclaration(false);
         default:
             return statement();
@@ -634,14 +640,22 @@ StmtPtr Parser::extensionOperator() {
 StmtPtr Parser::extensionProperty() {
     const Token& kw = advance();
     if (kw.type == TokenType::Var) throw error(kw, "an extension property holds nothing to set: it is a val with a getter");
-    const Token& receiver = advance();
-    advance();  // the dot
-    const Token& name = expectName("the property's name");
+    // `val <T> List<List<T>>.indices2D`: type parameters first, as a generic extension function's.
+    std::vector<TypeParam> typeParams;
+    if (check(TokenType::Lt)) typeParams = typeParameters();
+    TypeParamScope typeParamsInReach(*this, typeParams);
+    const Token& receiver = expect(TokenType::Identifier, "the type the property is added to");
+    if (const char* titled = oldTypeName(receiver.text)) throw error(receiver, oldTypeMessage(receiver.text, titled));
     auto s = node<FunctionStmt>(kw);
+    // What a list or map holds: kept for the type checker, as for an extension function.
+    if (match(TokenType::Lt)) s->receiverType.args = typeArgumentsRest();
+    expect(TokenType::Dot, "'.' and the property's name");
+    const Token& name = expectName("the property's name");
     s->receiver = receiver.text;
     s->receiverType.line = receiver.line;
     s->receiverType.col = receiver.col;
     s->receiverType.name = receiver.text;
+    if (isTypeParam(s->receiver)) s->receiverType.typeParam = true;
     s->isProperty = true;
     VarStmt field;
     field.line = name.line;
@@ -655,6 +669,7 @@ StmtPtr Parser::extensionProperty() {
     s->fn = std::move(field.getter);
     s->fn->accessor = FunctionDecl::Accessor::None;
     s->fn->name = name.text;
+    s->fn->typeParams = std::move(typeParams);
     return s;
 }
 

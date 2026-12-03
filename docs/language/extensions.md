@@ -14,6 +14,20 @@ fun any.tag() => "<" + this + ">"                    // every value
 Shape("dot", 1, 1).describe()        "hi".shout()        4.isEven()        null.orEmpty()
 ```
 
+A property is added the same way, with a getter and no field: read without brackets, as a
+member property is. Either may have type parameters, written before the type, and the type may
+name what it holds:
+
+```ww
+val int.seconds : Duration
+  get() => Duration(this, 0)
+val <T> List<List<T>>.indices2D : ListCells<T>    // the standard library's, on a list of lists
+  get() => ListCells(this)
+fun <T> List<T>.middle() : T => this[size / 2]
+
+5.seconds        [[1, 2], [3]].indices2D        ["a", "b", "c"].middle()
+```
+
 Inside, `this` is the value the function was called on. The types are a class, an interface,
 an enum, or `int`, `float`, `Number`, `string`, `bool`, `List`, `Map`, `Range`, `Function`,
 `Bytes` and `any`. A member of the same name always comes first, so an extension cannot change what
