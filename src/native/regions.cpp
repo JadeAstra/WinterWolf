@@ -459,7 +459,6 @@ struct Region {
     std::unordered_map<uint32_t, int> index;   // where an instruction starts -> its place in `ins`
     std::unordered_map<uint32_t, int> tops;    // the VM's top where each run instruction starts (-1: not known)
     std::map<int, uint16_t> hints;             // what each slot is read and written as by the typed instructions
-    std::map<int, uint16_t> directHints;       // the same, by the typed instructions alone (not across moves)
     // Slots a field holding a list is read into in the loop, and what that list holds where the
     // region is made (-2: fields of two kinds into one slot): a guess, checked as the frame's.
     mutable std::map<int, int> fieldLists;
@@ -1434,6 +1433,63 @@ struct Region {
         return st;
     }
 
+    // The kind `slot` is next read as from instruction `e` on (kInt or kFloat), where on every way the first
+    // instruction to read it is a typed one reading it so (none reading it at all, 0). A way ends where
+    // the slot is written, or the stack's top is at or below it (nothing there then). Anything else
+    // reading it first, or a way out of the loop, and it is 0. (2026-12-03: one slot is many variables
+    // in turn; toww's runFast held int temporaries in slots 5-7 before `prev`, `op` and `modeBefore`,
+    // and its way in after `currentMode()`, the slots guessed ints, missed every time.)
+    uint16_t readNext(int e, int slot) const {
+        const int n = static_cast<int>(ins.size());
+        uint16_t kinds = 0;
+        std::vector<bool> seen(static_cast<size_t>(n), false);
+        std::vector<int> work{e};
+        int steps = 0;
+        while (!work.empty()) {
+            const int j = work.back();
+            work.pop_back();
+            if (j < 0 || j >= n || outside.count(j)) return 0;
+            if (seen[static_cast<size_t>(j)]) continue;
+            seen[static_cast<size_t>(j)] = true;
+            if (++steps > 4 * n + 64) return 0;
+            if (j != e)
+                if (const int top = topAt(j); top >= 0 && slot >= top) continue;
+            const Ins& x = ins[static_cast<size_t>(j)];
+            const Typed t = typed(x.op);
+            const bool run = static_cast<int>(x.op) > static_cast<int>(Op::Count_);
+            const int operands = static_cast<int>(x.next) - static_cast<int>(x.at) - static_cast<int>(kThreaded + kOpBytes);
+            bool typedRead = false;
+            if (t.kind == Typed::Arith || t.kind == Typed::Compare) typedRead = (t.form != 2 && u8(x, 1) == slot) || (t.form != 1 && u8(x, 2) == slot);
+            if (t.kind == Typed::Compare && t.form != 0) typedRead = u8(x, 1) == slot;
+            if (t.kind == Typed::Jump) typedRead = u8(x, 0) == slot || (t.form == 0 && u8(x, 1) == slot);
+            if (typedRead) {
+                kinds |= t.isFloat ? kFloat : kInt;
+                continue;
+            }
+            if (t.kind == Typed::None) {
+                // Read otherwise: a local pushed, a move's source, any other run instruction's operands.
+                if ((x.op == Op::GetLocal && u16(x, 0) == slot) || (x.op == Op::MoveS && u8(x, 1) == slot)) return 0;
+                if (run && x.op != Op::MoveS)
+                    for (int o = 1; o < 4 && o < operands; o++)
+                        if (u8(x, o) == slot) return 0;
+            }
+            // Written: the run code's result first, a local set.
+            if (run && t.kind != Typed::Jump && operands > 0 && u8(x, 0) == slot) continue;
+            if ((x.op == Op::SetLocal || x.op == Op::StoreLocal || x.op == Op::OwnLocal || x.op == Op::KeepLocal || x.op == Op::SetPlace) && u16(x, 0) == slot) continue;
+            if (endsFunction(x.op)) continue;
+            if (x.op != Op::Jump && x.op != Op::Loop) work.push_back(j + 1);
+            int at = targetOperand(x.op) - 1;
+            if (x.op == Op::RJumpIfFalse) at = 2;
+            else if ((x.op >= Op::RJumpLtSS && x.op <= Op::RJumpEqSK) || (x.op >= Op::RJumpLtISS && x.op <= Op::RJumpEqFSK)) at = 3;
+            if (at >= 0) {
+                auto to = index.find(static_cast<uint32_t>(i32(x, at)));
+                if (to == index.end()) return 0;  // on out of the loop
+                work.push_back(to->second);
+            }
+        }
+        return kinds == kInt || kinds == kFloat ? kinds : 0;
+    }
+
     const Value& constant(int k) const {
         if (k < 0 || static_cast<size_t>(k) >= f.constants.size()) refuse("a constant out of range");
         return f.constants[static_cast<size_t>(k)];
@@ -1467,7 +1523,6 @@ struct Region {
                 if (t.form == 0) note(u8(x, 1), kind);
             }
         }
-        directHints = hints;
         for (bool changed = true; changed;) {
             changed = false;
             for (const Ins& x : ins) {
@@ -1719,7 +1774,11 @@ struct Region {
                 l.stem = "storef", l.named = {Reg{slot, CF}}, l.uses = l.named;
                 rest.push_back(l);
             } else if (w == kBool) {
-                if ((k.bits & kEntry) || st.flag != slot) refuse("a bool at a way out that the flag register does not hold");
+                if ((k.bits & kEntry) || st.flag != slot) {
+                    // Meeting the slot as entered: written to its slot where they meet (memorySlots).
+                    if ((k.bits & kEntry) && !memorySlots.count(slot)) wantMemory.insert(slot);
+                    refuse("a bool at a way out that the flag register does not hold" + std::string((k.bits & kEntry) ? " (as entered on some ways)" : ""));
+                }
                 l.stem = "storeb";
                 rest.push_back(l);
             } else {
@@ -1730,7 +1789,7 @@ struct Region {
                 // cells[key]`, else `nearestOf[key]`, else an index found): every list read so.
                 if ((w & kWhole) && k.src == -2) wantAllWholeLists();
                 // A number in a register meeting a value in memory: written to its slot where they meet.
-                if ((w == (kInt | kMem) || w == (kFloat | kMem) || w == (kByte | kMem)) && !memorySlots.count(slot)) wantMemory.insert(slot);
+                if ((w == (kInt | kMem) || w == (kFloat | kMem) || w == (kByte | kMem) || w == (kBool | kMem)) && !memorySlots.count(slot)) wantMemory.insert(slot);
                 refuse("slot " + std::to_string(slot) + " of two kinds (" + std::to_string(k.bits) + ") at a way out, at " + std::to_string(at));
             }
         }
@@ -1767,7 +1826,12 @@ struct Region {
         }
         LOp& op(std::string_view stem, std::initializer_list<Reg> named = {}, std::initializer_list<Reg> uses = {},
                 std::initializer_list<Reg> defs = {}) {
-            if (!lowering) return scratch;
+            if (!lowering) {
+                // What go() looks at, the analysis and the steps alike.
+                scratch.stem = stem;
+                scratch.defs = defs;
+                return scratch;
+            }
             out.ops.push_back(LOp{});
             LOp& l = out.ops.back();
             l.stem = stem;
@@ -1776,8 +1840,32 @@ struct Region {
             l.defs = defs;
             return l;
         }
-        void go(uint32_t target, const State& st, LOp& jumping) {
+        void go(uint32_t target, const State& given, LOp& jumpingOp) {
             auto found = r.index.find(target);
+            LOp* at = &jumpingOp;
+            State st = given;
+            // A jump that may not be taken, to where a number in a register and the slot as memory holds
+            // it meet (a slot of memorySlots): the number written to its slot before the jump, as a fall
+            // and a jump do (2026-12-03: keepFew's `if (kept.size == 1000)` jumping on past the VM's
+            // `clear()`, `i` in a register one way and as entered the other). Only a jump's step alone ("j..."),
+            // its caller done with it: not a loop's jump back (its case spills before its step), nor a step that
+            // makes a number as it jumps or leaves afterwards (an iteration's).
+            if (found != r.index.end() && !jumpingOp.stem.empty() && jumpingOp.stem[0] == 'j' && spillsAt(found->second)) {
+                bool made = false;
+                for (const int slot : r.memorySlots)
+                    for (const Reg& d : jumpingOp.defs) made = made || d.slot == slot;
+                if (!made) {
+                    const bool inOps = lowering && !out.ops.empty() && at >= out.ops.data() && at < out.ops.data() + out.ops.size();
+                    const size_t where = inOps ? static_cast<size_t>(at - out.ops.data()) : 0;
+                    const size_t before = out.ops.size();
+                    st = spilled(found->second, given);
+                    if (inOps && out.ops.size() > before) {
+                        std::rotate(out.ops.begin() + static_cast<std::ptrdiff_t>(where), out.ops.begin() + static_cast<std::ptrdiff_t>(before), out.ops.end());
+                        at = &out.ops[where + (out.ops.size() - before)];
+                    }
+                }
+            }
+            LOp& jumping = *at;
             if (found == r.index.end() || r.outside.count(found->second)) {
                 jumping.jumpExit = exitTo(target, st);
             } else if (r.untaken(i, found->second)) {
@@ -1794,6 +1882,11 @@ struct Region {
                 out.edges.push_back(Edge{found->second, st});
             }
         }
+        // Whether a jump to instruction `to` goes on in the region (not out, nor to a way in), where a
+        // number of memorySlots would be written to its slot (spilled).
+        bool spillsAt(int to) {
+            return !r.memorySlots.empty() && !r.outside.count(to) && !r.untaken(i, to) && !r.resumed.count(to) && r.jumpedTo(to);
+        }
         // On the way into instruction `to`, where a jump goes too: a number the region holds in a
         // register, in a slot of memorySlots, written to its slot, which then holds it (2026-11-16).
         State spilled(int to, const State& st) {
@@ -1801,9 +1894,26 @@ struct Region {
             State t = st;
             for (const int slot : r.memorySlots) {
                 if (slot >= t.top) continue;
-                const uint16_t w = static_cast<uint16_t>(t.kind(slot).bits & ~kEntry);
-                if (w != kInt && w != kFloat && w != kByte) continue;
+                const K k = t.kind(slot);
+                const uint16_t w = static_cast<uint16_t>(k.bits & ~kEntry);
                 const Reg reg{slot, w == kFloat ? CF : CI};
+                if (w == kWhole && k.src >= 0) {
+                    // An item read from the list in slot `src`, an int or a byte as that list holds them,
+                    // written as a way out writes it (2026-12-03: the colour kernels' `c = cells[i]`).
+                    LOp& l = op("storew", {reg}, {reg});
+                    l.slot = slot;
+                    l.slot2 = k.src;
+                    t.kinds[slot] = K{kMem};
+                    continue;
+                }
+                if (w == kBool && t.flag == slot) {
+                    // A bool the flag register holds (2026-12-03: toww's runFast, Snippy's pyBind).
+                    op("storeb").slot = slot;
+                    t.kinds[slot] = K{kMem};
+                    t.flag = -1;
+                    continue;
+                }
+                if (w != kInt && w != kFloat && w != kByte) continue;
                 op(w == kInt ? "storei" : w == kFloat ? "storef" : "storeby", {reg}, {reg}).slot = slot;
                 t.kinds[slot] = K{kMem};
             }
@@ -2461,8 +2571,12 @@ struct Region {
                 return;
             }
             case Op::Loop: {
+                // An inner loop's jump back (its head an instruction of the region, not a way in): spilled
+                // as any jump (2026-12-03, __gradientTable).
+                const auto to = index.find(static_cast<uint32_t>(i32(x, 0)));
+                const State there = to != index.end() && c.spillsAt(to->second) ? c.spilled(to->second, s) : s;
                 LOp& l = c.op("loopback");
-                c.go(static_cast<uint32_t>(i32(x, 0)), s, l);
+                c.go(static_cast<uint32_t>(i32(x, 0)), there, l);
                 // The VM's flag: the VM does the loop's end, and comes back in at its start.
                 l.exit = c.exitHere();
                 c.out.fallsThrough = false;
@@ -4322,25 +4436,20 @@ struct Region {
                     State back = afterIsland(in[i], static_cast<int>(i), topAt(e));
                     // After a call the SSA tier makes itself, or likely will (part 6): its result (slot S)
                     // taken as of the kind its callee returns, or where that is not known yet (a region
-                    // made first, before the callee has run), the one the typed instructions read it as;
-                    // as entered, so checked where it is loaded (the VM's there where it is not).
+                    // made first, before the callee has run), the one the typed instructions next read it as
+                    // (readNext); as entered, so checked where it is loaded (the VM's there where it is not).
                     // And each other slot the region knew nothing of there (a copy is known only as memory
-                    // holds it after an island) taken as the typed instructions themselves read it, as
-                    // entered: not across moves, which spread one variable's kind to the slot it shares
-                    // with another (2026-11-29, found by tools/fuzz/fuzz.ww --calls: a list's slot copied
-                    // to a temporary an int was held in elsewhere, guessed an int).
+                    // holds it after an island) taken as the typed instructions next read it from here, as
+                    // entered: not across moves (2026-11-29, tools/fuzz/fuzz.ww --calls: a list's slot copied
+                    // to a temporary an int was held in elsewhere, guessed an int), nor as the slot is read
+                    // anywhere else in the loop, by another variable in it (2026-12-03, toww's runFast).
                     if (e == static_cast<int>(i) + 1 && (calls.count(static_cast<int>(i)) != 0 || likelyCalls.count(static_cast<int>(i)) != 0)) {
-                        auto guess = [&](const std::map<int, uint16_t>& from, int slot) -> uint16_t {
-                            auto h = from.find(slot);
-                            if (h == from.end() || ((h->second & kInt) != 0) == ((h->second & kFloat) != 0)) return 0;
-                            return (h->second & kInt) != 0 ? kInt : kFloat;
-                        };
                         const int result = u8(ins[i], 3);
-                        uint16_t kind = callResults.count(static_cast<int>(i)) != 0 ? callResults.at(static_cast<int>(i)) : guess(hints, result);
+                        uint16_t kind = callResults.count(static_cast<int>(i)) != 0 ? callResults.at(static_cast<int>(i)) : readNext(e, result);
                         if (kind != 0) back.kinds[result] = K{static_cast<uint16_t>(kEntry | kind)};
                         for (int slot = 0; slot < back.top; slot++)
                             if (slot != result && back.kind(slot).bits == kEntry)
-                                if (const uint16_t g = guess(directHints, slot); g != 0) back.kinds[slot] = K{static_cast<uint16_t>(kEntry | g)};
+                                if (const uint16_t g = readNext(e, slot); g != 0) back.kinds[slot] = K{static_cast<uint16_t>(kEntry | g)};
                     }
                     join(nextComeBack[e], back);
                 }
@@ -9996,9 +10105,10 @@ void makeRegionsTimed(FunctionProto& f, const NativeSeen& seen, uint32_t head, s
             continue;
         }
         // Made again where it found lists whose items must be read as ints, or slots where a number
-        // and a value meet (memorySlots): at most three times more (one of each, then one more where those uncover another).
+        // and a value meet (memorySlots): each time with something new, up to seven times more (2026-12-03: three were
+        // too few for toww's runFast, each slot written to memory uncovering the next).
         std::set<int> intLists, memorySlots;
-        for (int attempt = 0; attempt < 4; attempt++) {
+        for (int attempt = 0; attempt < 8; attempt++) {
         Region r(f);
         r.seen = &seen;
         r.tops = tops;
@@ -10167,11 +10277,10 @@ void makeRegionsTimed(FunctionProto& f, const NativeSeen& seen, uint32_t head, s
                 std::fprintf(stderr, "\n");
             }
         } catch (const std::exception& e) {
-            if (attempt < 3 && (!r.wantInts.empty() || !r.wantMemory.empty())) {
-                intLists.insert(r.wantInts.begin(), r.wantInts.end());
-                memorySlots.insert(r.wantMemory.begin(), r.wantMemory.end());
-                continue;
-            }
+            const size_t had = intLists.size() + memorySlots.size();
+            intLists.insert(r.wantInts.begin(), r.wantInts.end());
+            memorySlots.insert(r.wantMemory.begin(), r.wantMemory.end());
+            if (attempt < 7 && intLists.size() + memorySlots.size() > had) continue;
             refusals++;
             if (dumping) {
                 std::fprintf(stderr, "== %s: no region for the loop at %u: %s\n", f.name.c_str(), all[static_cast<size_t>(c.first)].at, e.what());

@@ -27,6 +27,9 @@ bool on();
 // The program's VM, made or going: the one sampled (the first made while it is on).
 void attach(VM& vm);
 void detach(VM& vm);
+// The VM about to run on this thread (VM::run, where ww --profile is on): the thread is sampled where it is from
+// now on, until the VM goes (on Linux the first thread alone).
+void runsHere(VM& vm, const std::string& thread);
 // One sample: the calls under way, innermost first, on the thread named.
 void record(const std::vector<Call>& calls, const std::string& thread);
 // Writes the report now, once (the process ending does it otherwise).

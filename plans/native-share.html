@@ -1,0 +1,189 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Native code coverage</title>
+<style>
+:root {
+  --bg: #fbfaf7; --surface: #ffffff; --ink: #1d2422; --muted: #5d6763; --line: #dfe3e0;
+  --accent: #1f5fa8; --accent-soft: #e8f0fa; --decide: #a8551f; --decide-soft: #fbefe5;
+  --code-bg: #eef1ef;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --bg: #161a19; --surface: #1d2221; --ink: #e4e9e6; --muted: #9aa5a0; --line: #2e3533;
+    --accent: #7fb2ec; --accent-soft: #1e2a38; --decide: #e7a06b; --decide-soft: #3a2a1f;
+    --code-bg: #262c2a;
+  }
+}
+:root[data-theme="dark"] {
+  --bg: #161a19; --surface: #1d2221; --ink: #e4e9e6; --muted: #9aa5a0; --line: #2e3533;
+  --accent: #7fb2ec; --accent-soft: #1e2a38; --decide: #e7a06b; --decide-soft: #3a2a1f;
+  --code-bg: #262c2a;
+}
+* { box-sizing: border-box; }
+html { scroll-behavior: smooth; }
+body {
+  margin: 0; background: var(--bg); color: var(--ink);
+  font: 16px/1.6 "Segoe UI", system-ui, -apple-system, sans-serif;
+}
+main { max-width: 880px; margin: 0 auto; padding: 40px 16px 80px; }
+h1 { font-size: 1.9rem; line-height: 1.25; margin: 0 0 8px; }
+.lede { color: var(--muted); margin: 0 0 28px; }
+h2 { font-size: 1.3rem; line-height: 1.3; margin: 32px 0 12px; }
+h3 { font-size: 1.05rem; margin: 0 0 8px; }
+p { margin: 0 0 12px; }
+ul { margin: 0 0 12px; padding-left: 22px; }
+li { margin: 4px 0; }
+a { color: var(--accent); }
+code {
+  font: 0.88em/1.4 Consolas, "Cascadia Mono", monospace; background: var(--code-bg);
+  padding: 1px 5px; border-radius: 4px;
+}
+nav {
+  background: var(--surface); border: 1px solid var(--line); border-radius: 10px;
+  padding: 16px 20px; margin: 0 0 8px;
+}
+nav h2 { font-size: 1rem; margin: 0 0 8px; color: var(--muted); }
+nav ul { list-style: none; padding: 0; margin: 0; }
+nav a { text-decoration: none; color: var(--ink); }
+nav a:hover { color: var(--accent); }
+.code { font-weight: 600; color: var(--accent); font-variant-numeric: tabular-nums; margin-right: 6px; }
+section.decision {
+  background: var(--surface); border: 1px solid var(--line); border-radius: 10px;
+  padding: 20px 24px 16px; margin: 0 0 18px;
+}
+.verdict {
+  display: flex; align-items: center; gap: 14px; background: var(--decide-soft);
+  border: 1px dashed var(--decide); border-radius: 6px; padding: 10px 14px; margin-top: 12px;
+}
+.label { font-size: 0.78rem; font-weight: 700; letter-spacing: 0.06em; text-transform: uppercase; }
+.verdict .label { color: var(--decide); white-space: nowrap; }
+.verdict .blank { flex: 1; border-bottom: 1px solid var(--decide); height: 1.2em; opacity: 0.6; }
+.verdict .note { font-size: 0.92rem; }
+.verdict.decided { border-style: solid; align-items: flex-start; }
+.verdict.decided .label { padding-top: 2px; }
+.table { overflow-x: auto; margin: 4px 0 18px; }
+table { border-collapse: collapse; width: 100%; font-size: 0.93rem; }
+th, td { text-align: left; vertical-align: top; padding: 8px 10px; border-top: 1px solid var(--line); }
+th { color: var(--muted); font-weight: 600; border-top: none; border-bottom: 2px solid var(--line); }
+td.part { white-space: nowrap; color: var(--muted); }
+td.when { min-width: 9em; }
+.note { color: var(--muted); font-size: 0.93rem; }
+@media (max-width: 600px) {
+  main { padding-top: 24px; }
+  h1 { font-size: 1.5rem; }
+  section.decision { padding: 14px 14px 10px; }
+}
+h4 { font-size: 1rem; margin: 18px 0 8px; }
+</style>
+</head>
+<body>
+<main>
+<h1>Native code coverage: where the VM still runs</h1>
+<p class="lede">The user asked (2026-12-03): "can we get 100% of the code into native?" Hot code can be; all code cannot (a program's first run of anything, code run once, and what C++ does stay where they are). The user then said "do 1 and 2": first measure what share each program spends in the VM and which instructions keep it there, then move those instructions into native code, the costliest first, each fix checked by the suite and no slower.</p>
+
+<nav><h2>On this page</h2><ul>
+<li><a href="#ns-how">How it is measured</a></li>
+<li><a href="#ns-share">Step 1: the share per program</a></li>
+<li><a href="#ns-why">Step 1: what keeps code in the VM</a></li>
+<li><a href="#ns-done">Step 2: what is done</a></li>
+<li><a href="#ns-next">Step 2: what is next</a></li>
+</ul></nav>
+
+<h2 id="ns-how">How it is measured</h2>
+<p><code>ww --profile=&lt;file&gt;</code> samples on Windows as the program runs: at each tick the clock thread stops each thread that runs ww code for a moment, reads where it is (its instruction pointer, what the VM says it is doing, the place of its innermost frame) and lets it go on. Each sample is one of seven kinds:</p>
+<div class="table"><table>
+<tr><th>Kind</th><th>What it is</th></tr>
+<tr><td>the VM's instructions</td><td>the VM running an instruction itself (the instruction found from the frame's place, by function and line)</td></tr>
+<tr><td>C++ the VM called</td><td>a library or runtime function an instruction called (making an object, a type check, a table)</td></tr>
+<tr><td>native code</td><td>a region's code (by region)</td></tr>
+<tr><td>C++ native code called</td><td>a step's C++ (by function, and by the place that called it)</td></tr>
+<tr><td>collecting</td><td>the collector</td></tr>
+<tr><td>waiting</td><td>a thread blocked (the system's wait functions)</td></tr>
+<tr><td>no program code</td><td>start-up, compiling, anything outside a program's code</td></tr>
+</table></div>
+<p>C++ functions are named from ww.pdb as the report is written (a build with <code>/Z7</code> and <code>/DEBUG</code>); without one, by address. <code>WW_PROFILE_INTERVAL=200</code> asks for 200 µs (about 0.3 ms in practice). Why a loop has no region, and which instructions a region leaves to the VM: <code>WW_DUMP_NATIVE=*</code> (or <code>Class.method</code>), with <code>WW_NATIVE_BACKGROUND=wait</code>; how often a region is entered and left: <code>WW_TRACE_EXITS=n</code>.</p>
+
+<h2 id="ns-share">Step 1: the share per program</h2>
+<p>Share of the samples in which the program ran (waiting and start-up left out), 0.9.5163:</p>
+<div class="table"><table>
+<tr><th>Program</th><th>VM's instructions</th><th>C++ the VM called</th><th>Native code</th><th>Other</th></tr>
+<tr><td>toww (the x86 emulator)</td><td>76.3%</td><td>15.7%</td><td>3.7%</td><td></td></tr>
+<tr><td>Snippy, <code>sections.py</code></td><td>33.7%</td><td>53.6%</td><td>2.1%</td><td>start-up about half of all samples</td></tr>
+<tr><td><code>crypto_speed</code></td><td></td><td>96.8% (the library's C++)</td><td></td><td></td></tr>
+<tr><td><code>colors_values</code></td><td>52%</td><td>38.6%</td><td></td><td></td></tr>
+<tr><td><code>simulation</code></td><td>41%</td><td>35%</td><td>6.7%</td><td></td></tr>
+<tr><td><code>layout_values</code></td><td>55%</td><td>39%</td><td></td><td></td></tr>
+<tr><td><code>objects.ww</code></td><td>31%</td><td>37%</td><td></td><td></td></tr>
+<tr><td><code>making.ww</code></td><td>16%</td><td>34%</td><td>15%</td><td>collecting 25%</td></tr>
+</table></div>
+<p>The kernels (<code>bench/kernels</code>) run mostly in native code, but for base64 (encode 78% the VM's), xml, the line index and its workers, and tensorImage. Of the C++ the VM calls, the most: making objects (<code>objectMemory::take</code>, <code>newInstance</code>, <code>construct</code>, <code>fieldsFromPlan</code>), copying (<code>memset</code>, <code>memcpy</code>), type checks (<code>matchesType</code>, <code>popTypeClass</code>), <code>setProperty</code>, tables (<code>Table::set</code>), and for Snippy its compiler (<code>analyzeStack</code>, <code>Translator::translate</code>).</p>
+
+<h2 id="ns-why">Step 1: what keeps code in the VM</h2>
+<p>Across every function the programs above made regions for, why a loop got none, and the instructions the regions left to the VM (counted once per function, not weighed by time; Snippy's runtime is most of them):</p>
+<div class="table"><table>
+<tr><th>No region for the loop</th><th>Loops</th></tr>
+<tr><td>too little done between what the VM does</td><td>302</td></tr>
+<tr><td>N of its instructions the VM's</td><td>137</td></tr>
+<tr><td>the VM's work inside an inner loop, which has a region of its own</td><td>41</td></tr>
+<tr><td>a slot of two kinds at a way out</td><td>37</td></tr>
+<tr><td>its body described, for callers (no region of its own)</td><td>22</td></tr>
+<tr><td>a bool at a way out that the flag register does not hold</td><td>14</td></tr>
+<tr><td>a slot as entered meeting a number, at a jump</td><td>13</td></tr>
+<tr><td>its first instruction is the VM's</td><td>13</td></tr>
+</table></div>
+<div class="table"><table>
+<tr><th>Left to the VM</th><th>Places</th><th>Left to the VM</th><th>Places</th></tr>
+<tr><td><code>R_INVOKE</code></td><td>624</td><td><code>IDENTICAL</code></td><td>49</td></tr>
+<tr><td><code>R_GET_INDEX_SS</code></td><td>286</td><td><code>R_JUMP_EQ_SK</code></td><td>47</td></tr>
+<tr><td><code>R_CALL</code></td><td>262</td><td><code>RANGE</code>, <code>POP_UNDER</code>, <code>CHECK_TYPE</code>, <code>CAST</code></td><td>43 each</td></tr>
+<tr><td><code>RETURN</code></td><td>204</td><td><code>R_SET_PROP_SS</code>, <code>AND</code></td><td>37 each</td></tr>
+<tr><td><code>CONST</code></td><td>203</td><td><code>SET_INDEX</code></td><td>36</td></tr>
+<tr><td><code>R_EQ_SK</code></td><td>145</td><td><code>MAKE_TYPE</code></td><td>34</td></tr>
+<tr><td><code>IS_TYPE</code></td><td>79</td><td><code>SWAP</code></td><td>30</td></tr>
+<tr><td><code>CHECK_RETURN</code></td><td>74</td><td></td><td></td></tr>
+</table></div>
+<p>Weighed by time (each program's hottest functions in the VM, with why):</p>
+<ul>
+<li><code>making.ww</code>'s <code>keepFew</code> (32.5% of the program), the kernels' <code>__colorFlood</code> (18.6%), toww's <code>executeOp</code>: a slot held in a register on one way and in memory on the other, meeting after a branch that may not be taken.</li>
+<li>toww's <code>runFast</code> (11.5%): a bool meeting memory, then the same as above, then too few times round to be made again; <code>afterInstruction</code> (5.1%): a bool the flag register no longer holds; <code>executeOp</code>, <code>IncDecRegOp.execute</code>, <code>SystemBus</code>: calls (<code>R_INVOKE</code>) on objects of many classes.</li>
+<li><code>b-calls</code>: <code>fib</code> (17%, a slot of two kinds at a way out), <code>applyAll</code> (23%, too little between calls).</li>
+<li><code>points_*</code>: <code>List.sortedBy</code> (49 to 60%): C++ calling a WinterWolf lambda for each comparison.</li>
+<li><code>layout_values</code>: <code>Node.sizes</code> (62%): calls and value-type places (<code>SET_PLACE</code>, <code>WITH_FRAME_DESTINATION</code>).</li>
+<li><code>colors_*</code>: <code>Rgba.blend</code> (26 to 48%): a region, but leaving at <code>CHECK_RETURN</code> or <code>WITH_FRAME_DESTINATION</code>.</li>
+<li>Snippy: start-up and its compiler; at run time its objects' fields (<code>&lt;fields&gt;</code> functions) and bodies only described for callers.</li>
+</ul>
+
+<h2 id="ns-done">Step 2: what is done</h2>
+<p>Three faults in how a region is made, each turning a loop away or making a region whose ways in always missed:</p>
+<ol>
+<li><strong>A number meeting memory after a jump that may not be taken.</strong> Where a number the region holds in a register and the slot as memory holds it meet (after the VM did an instruction on one way), the region is made again with the number written to its slot on the way there (<code>memorySlots</code>). Only a fall and a plain jump wrote it; now a conditional jump does (the stores before it), an inner loop's jump back too, and an item read from a list (<code>storew</code>) and a bool the flag register holds (<code>storeb</code>) as well as an int, float or byte. A region is made again up to seven times while each finds something new (three before).</li>
+<li><strong>A bool meeting the slot as entered at a way out</strong> is handled the same way (it was refused).</li>
+<li><strong>Guessed kinds at a way in after a call.</strong> A slot the region knows nothing of after a call was guessed from how typed instructions read that slot anywhere in the loop; one slot is several variables in turn (toww's <code>runFast</code> holds int temporaries in slots 5 to 7 before <code>prev</code>, <code>op</code> and <code>modeBefore</code>), so the way in checked objects as ints and missed every time, until the region was dropped. Now the guess is how the slot is next read from that way in, on every path (<code>Region::readNext</code>).</li>
+</ol>
+<div class="table"><table>
+<tr><th>What</th><th>0.9.5163</th><th>Now</th></tr>
+<tr><td><code>making.ww</code>, the list emptied each thousand rounds</td><td>72.0 ms</td><td>15.4 ms</td></tr>
+<tr><td>kernel <code>floodOps</code></td><td>751 ms</td><td>399 ms</td></tr>
+<tr><td>toww, 655,359 instructions</td><td>1.19 s</td><td>1.18 s</td></tr>
+<tr><td>Loops with no region: toww</td><td>109</td><td>101</td></tr>
+<tr><td>Loops with no region: kernels</td><td>57</td><td>54</td></tr>
+<tr><td>Loops with no region: Snippy's <code>sections.py</code></td><td>347</td><td>344</td></tr>
+</table></div>
+<p>Made now: <code>keepFew</code>, <code>__colorFlood</code> (537 instructions), <code>__acrossRow</code>, <code>lineFile</code>; toww's <code>runFast</code> (290 instructions), <code>EFlags.zero</code>, <code>EFlags.lazyAux</code>, <code>MathType.calculateCarry</code> and <code>calculateOverflow</code>, <code>StaticTranslator.decodeOpcodeImpl</code>, <code>evalCondition</code>, <code>carryInFor</code>; Snippy's <code>PySet.addEntry</code> and <code>PyScope.outer</code>. toww's time barely moves: see the first item below. Timed against 0.9.5163 built the same way (the best of three, alternating): every other benchmark and kernel within its spread; <code>making.ww</code>'s object kept in a field 1 to 2% slower with the same native code (the VM's or the collector's place). The profiler's note of what a thread is doing is set around <code>VM::run</code>'s body (<code>VM::runHere</code>), not in it: a guard object in it cost 3 to 6% on <code>bench/calls.ww</code>, the VM alone too.</p>
+
+<h2 id="ns-next">Step 2: what is next</h2>
+<p>Costliest first, as measured:</p>
+<ol>
+<li><strong>Fields and calls on objects of several classes.</strong> A field read checks the object's shape against the one shape the place's cache last saw; toww's <code>Instruction</code> objects are of many classes, so <code>prev.succLinear</code> and <code>op.dead</code> miss whenever the class changes, and past the miss limit <code>runFast</code>'s region is dropped (it is never made again from its counts, so the SSA tier never makes its calls). A field declared in a base class sits at the same place in every subclass: a check by the declaring class (or a cache of a few shapes) would let these through. The calls (<code>R_INVOKE</code> on <code>op.execute</code> and kin) need the same.</li>
+<li><strong>Calls in loop regions.</strong> <code>R_INVOKE</code> and <code>R_CALL</code> are islands in the first tier by design; the SSA tier makes them, but only once a region has counted 1000 times round. Regions that miss early never get there.</li>
+<li><strong>A copy written back on some ways only</strong> (toww's <code>executeOp</code>) and <strong>a copy meeting memory</strong> (Snippy's <code>pyBind</code>, <code>__pyNumberOp</code>): the next refusals uncovered.</li>
+<li><strong>Too little done between what the VM does</strong> (302 loops, most of them Snippy's runtime): these follow from the islands above.</li>
+<li><strong><code>List.sortedBy</code> with a lambda:</strong> C++ calling WinterWolf code for each comparison; a sort in WinterWolf (native code) or a native comparison would remove the round trips.</li>
+<li><strong>Snippy's own time</strong> (start-up, its compiler, untyped values): native code for untyped values is the Snippy speed plan's part 5, not taken up; on the user's word.</li>
+</ol>
+</main>
+</body>
+</html>

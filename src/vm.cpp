@@ -16,6 +16,9 @@
 #include <iostream>
 #include <new>
 #include <stdexcept>
+#ifdef _WIN32
+#include <excpt.h>  // VM::copyPlace's guard
+#endif
 
 namespace ww {
 
@@ -1959,6 +1962,69 @@ void VM::takeSample() {
     }
     sampledRegion_ = nullptr;
     profile::record(calls, thread_ != nullptr ? thread_->name : std::string());
+}
+
+namespace {
+// At most `room` - 1 bytes of `from`, ended.
+void copyText(char* to, size_t room, const std::string& from) {
+    size_t n = from.size();
+    if (n >= room) n = room - 1;
+    std::memcpy(to, from.data(), n);
+    to[n] = 0;
+}
+// VM::copyPlace's reads, with nothing to undo should one of them fault.
+bool copyPlaceFrom(const CallFrame* frames, int count, int most, VM::Place& out) {
+    if (frames == nullptr || count <= 0 || count > most) return false;
+    const CallFrame& f = frames[count - 1];
+    if (f.closure == nullptr || f.closure->proto == nullptr) return false;
+    const FunctionProto* p = f.closure->proto;
+    const uint8_t* const run = p->run.data();
+    const size_t size = p->run.size();
+    if (f.ip < run || f.ip > run + size) return false;
+    size_t offset = static_cast<size_t>(f.ip - run);
+    // The instruction holding the byte before the frame's ip (as takeSample finds its line): running one, its
+    // frame's ip is just past its opcode (NEXT); calling, just past its end; at a function's start, the first.
+    if (offset > 0) offset--;
+    out.op = static_cast<uint16_t>(kOpCount);
+    for (size_t at = 0; at + kThreaded + kOpBytes <= size;) {
+        const char* opText = nullptr;
+        const size_t next = at + kThreaded + runSize(p->run, at + kThreaded, opText);
+        if (offset < next) {
+            out.op = static_cast<uint16_t>(opAt(run + at + kThreaded));
+            break;
+        }
+        at = next;
+    }
+    if (out.op >= kOpCount) out.op = static_cast<uint16_t>(kOpCount);
+    int line = offset < p->runLines.size() ? p->runLines[offset] : 0;
+    const std::string* name = &p->name;
+    const std::string* source = &p->source;
+    if (line >= kInlinedLine && static_cast<size_t>(line - kInlinedLine) < p->inlined.size()) {
+        const FunctionProto::InlinedCall& call = p->inlined[static_cast<size_t>(line - kInlinedLine)];
+        name = &call.name;
+        source = &call.source;
+        line = call.line;
+    }
+    copyText(out.name, sizeof out.name, *name);
+    copyText(out.source, sizeof out.source, *source);
+    out.line = line;
+    const std::vector<FunctionProto::NativeRegion>* regions = p->regionsNow.load(std::memory_order_relaxed);
+    out.hasRegions = regions != nullptr && !regions->empty();
+    return true;
+}
+}  // namespace
+
+bool VM::copyPlace(Place& out) const noexcept {
+#ifdef _WIN32
+    __try {
+        return copyPlaceFrom(frames_, frameCount_, maxFrames_, out);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+#else
+    (void)out;
+    return false;  // (no other thread reads this one's frames there: the share alone)
+#endif
 }
 
 // The calls under way from frame `top` down, innermost first: a deep stack keeps its ten
@@ -6449,13 +6515,20 @@ void addressCode(const FunctionProto* proto) {
 #define ADDRESS_CODE(proto)
 #endif
 
+// The VM runs from frame `baseFrame` (runHere): what ww --profile reads of it (where_, the thread) set about it.
+void VM::run(int baseFrame) {
+    const WhereFor whereFor(*this, Where::Vm);  // (the VM's, also when native code's C++ runs it)
+    if (profile::on()) profile::runsHere(*this, thread_ != nullptr ? thread_->name : std::string());
+    runHere(baseFrame);
+}
+
 // Its start is kept on a 64-byte line in the Clang build, which the benchmarks are timed with:
 // how fast it runs depends on where its jumps fall, and code growing elsewhere in the program
 // moved it otherwise (numeric 14% slower for an unrelated change, G42).
 #if defined(__clang__)
 __attribute__((aligned(64)))
 #endif
-void VM::run(int baseFrame) {
+void VM::runHere(int baseFrame) {
     // Maps and sets on this thread call this VM for a class's own == and hashCode (D26).
     struct KeysHere {
         KeyMethods* const saved = keyMethods;
@@ -8425,7 +8498,11 @@ WW_TAIL_FN int VM::nativeEnter(WW_TAIL_PARAMS) {
             }
             std::memset(context.heldAt, 0, sizeof context.heldAt);
         }
+        // (ww --profile's samples see native code running; a VM run inside it, from C++ it called, says so itself.)
+        const uint8_t whereWas = where_.load(std::memory_order_relaxed);
+        where_.store(static_cast<uint8_t>(Where::Native), std::memory_order_relaxed);
         const int64_t out = runRegions(*frame->closure->proto, *region, *regions, at, base, contextSlot);
+        where_.store(whereWas, std::memory_order_relaxed);
         if (sampleDue_.load(std::memory_order_relaxed)) sampledRegion_ = region->code;  // (ww --profile names the region)
         // WW_TRACE_EXITS=n: the first n ways in and out (at least 30).
         static const int traceExits = std::getenv("WW_TRACE_EXITS") == nullptr ? 0 : std::max(std::atoi(std::getenv("WW_TRACE_EXITS")), 30);
@@ -9246,6 +9323,7 @@ struct CollectionTimed {
 
 void VM::collectGarbage() {
     const CollectionTimed timed;
+    const WhereFor whereFor(*this, Where::Collecting);
     liveBytes_ = 0;
     collections_++;  // what MadeType kept may name code freed now
 

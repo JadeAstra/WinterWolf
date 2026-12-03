@@ -505,6 +505,11 @@ std::string regionNameAt(const void* code) {
     return {};
 }
 
+bool inCode(const void* pc) {
+    std::lock_guard<std::mutex> hold(codeLock);
+    return blockOf(pc) != nullptr;
+}
+
 }  // namespace ww::native
 
 // ---- The way in (emitter plan part 3) ----

@@ -461,6 +461,8 @@ CodeStats codeStats();
 bool unwindKnown(const void* pc);
 // The name of the region whose code is at `code` (its function and where it starts), or "" (ww --profile).
 std::string regionNameAt(const void* code);
+// Whether `pc` is in native code's memory (ww --profile's samples taken where the program is).
+bool inCode(const void* pc);
 
 // What the processor has that emitted steps may use (emitter plan part 4), asked once: each step
 // that would gain by one asks, and has a form every x86-64 has where it is missing. WW_CPU=baseline

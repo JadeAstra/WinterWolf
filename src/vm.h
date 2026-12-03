@@ -1585,7 +1585,33 @@ public:
         sampleDue_ = true;
         attention_ = true;
     }
+    // Where this VM's thread is, for ww --profile's samples taken where the program is (read by the
+    // clock's thread at any moment): the VM's instructions (and the C++ they call), native code (and
+    // the C++ it calls), or the collector.
+    enum class Where : uint8_t { Vm, Native, Collecting };
+    Where whereNow() const { return static_cast<Where>(where_.load(std::memory_order_relaxed)); }
+    // The instruction the innermost call is at, copied with this VM's thread stopped (profile.cpp, on
+    // Windows): nothing made, no lock taken, every read guarded, so that a moment where the thread is
+    // halfway through changing its frames gives no place rather than a fault. Its texts cut short.
+    struct Place {
+        char name[96];
+        char source[160];
+        int line = 0;
+        uint16_t op = 0;
+        bool hasRegions = false;  // whether the function has native code anywhere
+    };
+    bool copyPlace(Place& out) const noexcept;
 private:
+    std::atomic<uint8_t> where_{0};
+    // Sets where this thread is for as long as it lives, then sets back what was.
+    struct WhereFor {
+        VM& vm;
+        const uint8_t was;
+        WhereFor(VM& v, Where now) : vm(v), was(v.where_.load(std::memory_order_relaxed)) { vm.where_.store(static_cast<uint8_t>(now), std::memory_order_relaxed); }
+        ~WhereFor() { vm.where_.store(was, std::memory_order_relaxed); }
+        WhereFor(const WhereFor&) = delete;
+        WhereFor& operator=(const WhereFor&) = delete;
+    };
     std::atomic<bool> sampleDue_{false};
     // The region native code was in as a sample was asked for (it leaves at once for it): the sample
     // names it (ww --profile, emitter plan part 2).
@@ -1771,6 +1797,9 @@ private:
 
     Value execute(const FunctionProto* proto);
     void run(int baseFrame);
+    // run's body: run sets what ww --profile reads (where_) around it, outside its own code, whose place and
+    // registers the VM's speed is sensitive to (2026-12-03: a guard object in it cost 3 to 6% on bench/calls.ww).
+    void runHere(int baseFrame);
     void resetState();
 
     // `packed`: the arguments are already arranged one per parameter (see callNamed).
