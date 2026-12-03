@@ -1,4 +1,4 @@
-// Snippy, a Python-like language, on WinterWolf's VM (docs/snippy-plan.html, part 5.2): a Snippy file (.py or
+// Snippy, a Python-like language, on WinterWolf's VM (plans/snippy-plan.html, part 5.2): a Snippy file (.py or
 // .snippy) is made into WinterWolf source as the compiler reads it, by the translator in
 // lib/Snippy (written in WinterWolf, run here in a VM of its own), and is compiled from there as
 // any file is: run, built, kept and imported in the same ways. Each line of what it is made into

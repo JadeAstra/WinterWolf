@@ -1,6 +1,6 @@
 # cmath as CPython 3.14 gives it: every function over awkward values (zeros of both signs,
 # infinities, NaN, values past exp's reach and past DBL_MAX / 4), its errors too; log with a base,
-# polar, rect, isclose. (W6 of docs/snippy-ww-checklist.html: Snippy's cmath is ww's Complex.)
+# polar, rect, isclose. (W6 of plans/snippy-ww-checklist.html: Snippy's cmath is ww's Complex.)
 import cmath
 import math
 

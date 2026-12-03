@@ -766,7 +766,7 @@ double hypot(double x, double y) {
 }
 
 
-// ---- More functions (docs/math-plan.html): cbrt, gamma, lnGamma, erf, erfc, fma, ieeeRemainder,
+// ---- More functions (plans/math-plan.html): cbrt, gamma, lnGamma, erf, erfc, fma, ieeeRemainder,
 // hypot of many ----
 
 namespace {

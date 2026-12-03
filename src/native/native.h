@@ -1,4 +1,4 @@
-// Native code (M9.5, docs/native-plan.html; the emitter plan, docs/emitter-plan.html): machine code
+// Native code (M9.5, plans/native-plan.html; the emitter plan, plans/emitter-plan.html): machine code
 // made as a program runs. Each step of a region is written by the encoder (steps_x64.cpp) or is a
 // call of its function in C++ (steps.cpp), and this part puts them together into code memory.
 // What a region is made of, and when, is the VM's (regions.cpp and vm.cpp).

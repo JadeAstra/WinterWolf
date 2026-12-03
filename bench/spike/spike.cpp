@@ -1,4 +1,4 @@
-// M9.5's spike (docs/native-plan.html, step 0): the machine code each level of native code would
+// M9.5's spike (plans/native-plan.html, step 0): the machine code each level of native code would
 // run for three loops, written by hand in C++ and timed beside the VM (the same loops in WinterWolf,
 // spike.ww) and plain C++. Nothing in WinterWolf uses this; it says whether the plan's targets hold.
 //

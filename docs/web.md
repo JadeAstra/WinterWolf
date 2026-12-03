@@ -97,7 +97,7 @@ tag with nothing open to close are compile errors.
 
 A wrong name or type is a compile error at the template's own line and column. A template is
 compiled into the program, so a built program needs none beside it. (Components and live
-components follow; docs/templates-plan.html.)
+components follow; plans/templates-plan.html.)
 
 ## URLs
 

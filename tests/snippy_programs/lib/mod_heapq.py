@@ -45,7 +45,7 @@ heapq.heappush(vs, V(0)); heapq.heappop(vs); heapq.heappushpop(vs, V(5)); heapq.
 print(vs, log)
 log.clear()
 # (Not the comparisons of nsmallest and nlargest: their last step is list.sort, whose comparisons
-# are its own, not heapq's; docs/outstanding.html, o-snippy-55.)
+# are its own, not heapq's; plans/outstanding.html, o-snippy-55.)
 print(heapq.nsmallest(3, [V(x) for x in [5, 3, 8, 1, 9, 2]]), heapq.nlargest(2, [V(x) for x in [5, 3, 8, 1]]))
 
 # A subclass of list is a list.

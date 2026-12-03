@@ -1,4 +1,4 @@
-// Jade's native layer on Linux: see platform.h, and docs/linux-gui-plan.html.
+// Jade's native layer on Linux: see platform.h, and plans/linux-gui-plan.html.
 //
 // Wayland, talked to directly, as platform_win.cpp talks Win32: a surface with xdg-shell's
 // toplevel role for each window, its OpenGL 3.3 context through EGL, the keyboard read with

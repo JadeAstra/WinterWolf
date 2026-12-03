@@ -1,4 +1,4 @@
-// The x86-64 encoder (emitter plan part 2, docs/emitter-plan.html): the instructions native code
+// The x86-64 encoder (emitter plan part 2, plans/emitter-plan.html): the instructions native code
 // writes itself, as their bytes, where a step's stencil was copied before. Plain C++, of no
 // compiler's: what it writes is checked, form by form, against the bytes an assembler made once
 // (x64_forms.h, written by tools/emitter/forms.ww; ww --native-check).

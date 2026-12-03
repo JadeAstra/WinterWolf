@@ -1,6 +1,6 @@
 # math and cmath (the Snippy plan, part 5.3, step 2), as CPython 3.14 gives them. One known difference
 # stepped around: math.cbrt is the nearest float in Snippy (ww's Math.cbrt), where CPython's is
-# glibc's, which is not always (cbrt(27) is 3.0000000000000004 there, 3.0 here; docs/math-plan.html,
+# glibc's, which is not always (cbrt(27) is 3.0000000000000004 there, 3.0 here; plans/math-plan.html,
 # question 3); so cbrt(1000), where they agree.
 import math
 import cmath

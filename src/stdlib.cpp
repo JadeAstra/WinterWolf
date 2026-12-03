@@ -197,7 +197,7 @@ std::string grouped(const std::string& digits) {
 
 // A fraction as format writes it (f, e and g): the number's exact binary value rounded to the
 // places asked for, a half to even, as C's printf and CPython do (D1 of
-// docs/snippy-ww-checklist.html). So "%.1f" of 0.35 is 0.3 (0.35 is 0.34999... in binary) and
+// plans/snippy-ww-checklist.html). So "%.1f" of 0.35 is 0.3 (0.35 is 0.34999... in binary) and
 // "%.0f" of 2.5 is 2. std::to_chars with a precision rounds so, the same on every system.
 // `magnitude` is not negative, and finite.
 namespace {
@@ -925,7 +925,7 @@ void registerCharMethods(VM& vm) {
     });
     // The number a digit stands for: '7' is 7, and with a radix past 10, 'f' is 15. As Java's
     // Character.digit (Kotlin's digitToInt): a decimal digit of any script ('٣' is 3), and the
-    // letters, Latin and fullwidth, past 9 (W4 of docs/snippy-ww-checklist.html).
+    // letters, Latin and fullwidth, past 9 (W4 of plans/snippy-ww-checklist.html).
     vm.defineMethod(T, "digitToInt", 0, 1, [](VM& vm, Value self, int argc, Value* args) -> Value {
         const int radix = radixOf(vm, argc, args, 0);
         const int64_t c = self.as.i;

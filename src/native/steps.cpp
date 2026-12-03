@@ -1,4 +1,4 @@
-// Every step of native code in C++ (emitter plan part 3, docs/emitter-plan.html): ordinary
+// Every step of native code in C++ (emitter plan part 3, plans/emitter-plan.html): ordinary
 // functions any compiler builds, which a region calls where a step is large (a map's key, a field
 // read with all its checks, a list looked at once, a loop template) and which are what an emitted
 // step is checked against (ww --native-check). Made from the stencils these steps were once

@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.20)
-# The version goes up with each milestone of docs/gui-plan.html: M1 is 0.1.0, M2 is 0.2.0,
+# The version goes up with each milestone of plans/gui-plan.html: M1 is 0.1.0, M2 is 0.2.0,
 # M3.5 is 0.3.5, M4 is 0.4.0, M5 is 0.5.0, M6 is 0.6.0, M6.5 is 0.6.5, M6.6 is 0.6.6, M6.6.2 is
-# 0.6.6.2, M6.7 is 0.6.7, M7 is 0.7.0, M8 is 0.8.0, M9.5 (native code, docs/native-plan.html) is 0.9.5.
+# 0.6.6.2, M6.7 is 0.6.7, M7 is 0.7.0, M8 is 0.8.0, M9.5 (native code, plans/native-plan.html) is 0.9.5.
 # Between milestones each minor build counts up after it (the user, 2026-11-17): 0.9.5001, 0.9.5002...
 project(WinterWolf VERSION 0.9.5164 LANGUAGES CXX)
 
@@ -140,7 +140,7 @@ add_library(ww_compiler OBJECT
   src/native/x64_check.cpp
 )
 set(WW_PARTS ww ww_core ww_tensor ww_webp ww_names ww_crypto ww_window ww_compiler ww_proof ww_proof_plain)
-# Jade's windows on Linux (docs/linux-gui-plan.html): Wayland, talked to directly, as Win32 is on
+# Jade's windows on Linux (plans/linux-gui-plan.html): Wayland, talked to directly, as Win32 is on
 # Windows. ww is linked with none of the system's libraries for it (wayland-client, wayland-egl,
 # EGL, xkbcommon): src/jade/platform_linux.cpp opens them as the first window is made, so ww runs
 # where they are missing. The descriptions of the protocols it speaks are made from their XML by
@@ -201,7 +201,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
   endif()
 endif()
 
-# Native code (M9.5, docs/native-plan.html; the emitter plan, docs/emitter-plan.html): machine
+# Native code (M9.5, plans/native-plan.html; the emitter plan, plans/emitter-plan.html): machine
 # code made as a program runs, each step written by the encoder of the processor ww is built for
 # (src/native/steps_x64.cpp, src/native/steps_arm64.cpp) or a call of its function in C++
 # (src/native/steps.cpp), plain C++ any compiler builds. On x86-64 Windows and Linux, and ARM64

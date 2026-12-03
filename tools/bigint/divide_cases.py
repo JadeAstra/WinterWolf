@@ -1,6 +1,6 @@
 # Makes tests/bigint_divide.ww: quotients of BigInts, and of a BigInt and a float, with the bits of
 # the float nearest each exact quotient, worked out with CPython's Fraction (A1 of
-# docs/snippy-ww-checklist.html). Run in WSL from the repository:
+# plans/snippy-ww-checklist.html). Run in WSL from the repository:
 #
 #   python3 tools/bigint/divide_cases.py
 
@@ -34,7 +34,7 @@ for _ in range(150):
     floats.append('  Triple("%d", "%s", "%s"),' % (a, hexbits(x), hexbits(exact(Fraction(a) / Fraction(x)))))
     floats.append('  Triple("%d", "%s", "%s"),' % (a, hexbits(x), hexbits(exact(Fraction(x) / Fraction(a)))) + ' // x / n')
 out = open('tests/bigint_divide.ww', 'w', newline='\n')
-out.write('''// BigInt divided to a float, rounded once (A1 of docs/snippy-ww-checklist.html): divideToFloat,
+out.write('''// BigInt divided to a float, rounded once (A1 of plans/snippy-ww-checklist.html): divideToFloat,
 // and / of a BigInt and a float either way, each the float nearest the exact quotient, its bits
 // the same as CPython's Fraction gives (exact rational arithmetic, rounded once; past the largest
 // float an infinity, where Fraction raises; a zero quotient with its sign, as CPython's int / int

@@ -1,4 +1,4 @@
-// Scripts compiled and run as a program runs (docs/scripting-plan.html, parts 1 and 2): the
+// Scripts compiled and run as a program runs (plans/scripting-plan.html, parts 1 and 2): the
 // built-in __script, which src/std/script.ww is written on.
 //
 // A script runs in a VM other than the program's, on a thread of its own, and shares nothing

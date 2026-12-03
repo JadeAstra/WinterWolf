@@ -1,6 +1,6 @@
 # Every kernel, best of $Runs, in C++ (kernels.exe, from build.bat) and in WinterWolf on each build
 # given, all kept on the fast cores (bench\fastcores.ps1): a line per kernel, its time on each,
-# for docs/M10-speed.html. A build given as `exe@NAME=VALUE` runs with that variable set (the SSA
+# for plans/M10-speed.html. A build given as `exe@NAME=VALUE` runs with that variable set (the SSA
 # tier beside the first: build\clang\ww.exe,build\clang\ww.exe@WW_SSA=on).
 #   powershell -ExecutionPolicy Bypass -File bench\kernels\time.ps1 -Ww build\clang\ww.exe[,other\ww.exe] [-Runs 3] [-Only blur,flood]
 param([string[]]$Ww = @('build\clang\ww.exe'), [int]$Runs = 3, [string]$Only = '')

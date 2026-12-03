@@ -39,7 +39,7 @@ double atanh(double x);
 double pow(double x, double y);
 double hypot(double x, double y);
 
-// docs/math-plan.html (0.9.5078): what Snippy's math computed by itself, now ww's.
+// plans/math-plan.html (0.9.5078): what Snippy's math computed by itself, now ww's.
 double cbrt(double x);                         // the nearest float; an exact cube's root exactly
 double gamma(double x);                        // CPython's Lanczos way; NaN at 0 > whole x, ±inf at ±0
 double lnGamma(double x);                      // ln |gamma(x)|; inf at 0 >= whole x

@@ -1,4 +1,4 @@
-// Page templates (docs/templates-plan.html, part 1): a template (Name.ww.html) is made into
+// Page templates (plans/templates-plan.html, part 1): a template (Name.ww.html) is made into
 // WinterWolf source as the compiler reads it, by the translator in lib/Web/Templates (written in
 // WinterWolf, run here in a VM of its own, as Snippy's is), and is compiled from there as any file
 // is: run, built, kept and imported in the same ways. Each line of what it is made into is the

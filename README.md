@@ -78,6 +78,10 @@ ww --help                   every command and option
 `docs/formula.html` is the guide to `import Formula`. GitHub shows `.html` files as text: open them
 from a copy of the repository.
 
+`docs` holds the language's documentation and reference alone. The plans the work follows, what
+is still to do (`plans/outstanding.html`) and the record of what was built and decided
+(`plans/plans-and-gaps.html`, `plans/language-choices.html`) are in [plans](plans).
+
 Programs to read and run are in [examples](examples).
 
 ## License

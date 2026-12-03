@@ -1,4 +1,4 @@
-// The AArch64 encoder (emitter plan part 5, docs/emitter-plan.html): the instructions native code
+// The AArch64 encoder (emitter plan part 5, plans/emitter-plan.html): the instructions native code
 // writes itself on ARM64, as their words, beside the x86-64 encoder (x64.h) under the same steps'
 // names. Plain C++ of no compiler's: what it writes is checked, form by form, against the words an
 // assembler made once (arm64_forms.h, written by tools/emitter/forms_arm64.ww; ww --native-check,

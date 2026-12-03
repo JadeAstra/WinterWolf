@@ -1,4 +1,4 @@
-# Checklist S1, S2, S3, S5, S6 and S7 (docs/snippy-ww-checklist.html): places where Snippy's own
+# Checklist S1, S2, S3, S5, S6 and S7 (plans/snippy-ww-checklist.html): places where Snippy's own
 # working gave other answers than CPython's.
 import math
 import random

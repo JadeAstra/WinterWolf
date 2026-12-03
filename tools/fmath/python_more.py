@@ -1,4 +1,4 @@
-# What CPython 3.14 on Linux gives for the functions docs/math-plan.html gave ww (erf, erfc, fma,
+# What CPython 3.14 on Linux gives for the functions plans/math-plan.html gave ww (erf, erfc, fma,
 # remainder, hypot and dist of many, fsum, sumprod, factorial, comb, perm, lcm), and the nearest
 # float to each cube root (worked out exactly here: glibc's cbrt is not always the nearest, and
 # ww's is), each over many inputs, folded into one number, for tests/math_more.ww. Run in WSL:

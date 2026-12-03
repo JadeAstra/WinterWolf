@@ -1,4 +1,4 @@
-// The SSA tier (emitter plan part S, docs/emitter-plan.html): a region made again as a graph of
+// The SSA tier (emitter plan part S, plans/emitter-plan.html): a region made again as a graph of
 // blocks whose values each have one definition, from what the first tier (regions.cpp) made of it.
 //
 // The first tier reads the run code, follows what each slot holds, and turns each instruction into

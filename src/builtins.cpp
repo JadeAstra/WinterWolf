@@ -121,7 +121,7 @@ int64_t randomBetween(std::mt19937_64& engine, int64_t lo, int64_t hi) {
 }  // namespace
 
 // Whitespace as Kotlin's Char.isWhitespace has it: Java's isWhitespace or isSpaceChar, so the
-// no-break spaces too, from WinterWolf's own Unicode data (W2 of docs/snippy-ww-checklist.html).
+// no-break spaces too, from WinterWolf's own Unicode data (W2 of plans/snippy-ww-checklist.html).
 bool isKotlinWhitespace(uint32_t c) { return unicode::isWhitespace(c) || unicode::isSpaceChar(c); }
 
 namespace {
@@ -223,7 +223,7 @@ int64_t floatToInt(VM& vm, double d) {
 }
 
 // The lines of the text without their line ends, as Kotlin's lines(): a line ends at "\r\n", "\n"
-// or "\r" alone (W3 of docs/snippy-ww-checklist.html); text that ends in one gives an empty last line.
+// or "\r" alone (W3 of plans/snippy-ww-checklist.html); text that ends in one gives an empty last line.
 std::vector<std::string> splitLines(const std::string& text) {
     std::vector<std::string> lines;
     size_t start = 0;
@@ -747,7 +747,7 @@ void registerMath(VM& vm) {
     // In a sandbox, its own randomness, from a fixed seed (M6.6.2). The engine is mt19937_64,
     // the same on every system; how its numbers become floats and ints is WinterWolf's own, not
     // the C++ library's distributions, which differ between libraries (W5 of
-    // docs/snippy-ww-checklist.html): a seed gives the same numbers everywhere.
+    // plans/snippy-ww-checklist.html): a seed gives the same numbers everywhere.
     def("random", 0, 0, [](VM& vm, int, Value*) -> Value {
         if (Host& host = vm.currentHost(); host.isSandbox()) {
             SandboxHost& box = static_cast<SandboxHost&>(host);
@@ -784,7 +784,7 @@ void registerMath(VM& vm) {
     def("atan2", 2, 2, [](VM& vm, int, Value* args) -> Value {
         return Value::number(fmath::atan2(vm.toNumber(args[0], "Math.atan2() argument"), vm.toNumber(args[1], "Math.atan2() argument")));
     });
-    // x × 2^e, rounded once (A2 of docs/snippy-ww-checklist.html).
+    // x × 2^e, rounded once (A2 of plans/snippy-ww-checklist.html).
     def("ldexp", 2, 2, [](VM& vm, int, Value* args) -> Value {
         return Value::number(fmath::ldexp(vm.toNumber(args[0], "Math.ldexp() number"), vm.toInt(args[1], "Math.ldexp() exponent")));
     });
@@ -805,7 +805,7 @@ void registerMath(VM& vm) {
         for (const Value& x : vm.listCopy(asList(args[0]))) v.push_back(vm.toNumber(x, "Math.hypot() coordinate"));
         return Value::number(fmath::hypot(v.data(), v.size()));
     });
-    // The distance between two points, each a list of coordinates (docs/math-plan.html).
+    // The distance between two points, each a list of coordinates (plans/math-plan.html).
     def("distance", 2, 2, [](VM& vm, int, Value* args) -> Value {
         if (!args[0].isObjType(ObjType::List) || !args[1].isObjType(ObjType::List))
             throw vm.runtimeError(Thrown::IllegalArgumentException, "Math.distance() takes two lists of coordinates");
@@ -815,7 +815,7 @@ void registerMath(VM& vm) {
         for (size_t i = 0; i < p.size(); i++) d.push_back(std::fabs(vm.toNumber(p[i], "Math.distance() coordinate") - vm.toNumber(q[i], "Math.distance() coordinate")));
         return Value::number(fmath::hypot(d.data(), d.size()));
     });
-    // docs/math-plan.html: what Snippy's math computed by itself, now ww's.
+    // plans/math-plan.html: what Snippy's math computed by itself, now ww's.
     def("cbrt", 1, 1, [](VM& vm, int, Value* args) -> Value { return Value::number(fmath::cbrt(vm.toNumber(args[0], "Math.cbrt() argument"))); });
     def("gamma", 1, 1, [](VM& vm, int, Value* args) -> Value { return Value::number(fmath::gamma(vm.toNumber(args[0], "Math.gamma() argument"))); });
     def("lnGamma", 1, 1, [](VM& vm, int, Value* args) -> Value { return Value::number(fmath::lnGamma(vm.toNumber(args[0], "Math.lnGamma() argument"))); });

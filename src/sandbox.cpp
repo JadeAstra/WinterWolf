@@ -1,6 +1,6 @@
 // A sandbox's host (M6.6.2): files kept in memory, faults that make their rare failures happen,
 // and nothing of the system reached. What `Sandbox` in the standard library (sandbox.ww) is
-// built on; see the M6.6.2 plan, in docs/plans-and-gaps.html.
+// built on; see the M6.6.2 plan, in plans/plans-and-gaps.html.
 #include "sandbox.h"
 
 #include <algorithm>

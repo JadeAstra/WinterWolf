@@ -1,4 +1,4 @@
-// Native code's regions (M9.5, docs/native-plan.html, steps 3 and 4): the loops of a function's
+// Native code's regions (M9.5, plans/native-plan.html, steps 3 and 4): the loops of a function's
 // run code made into machine code as the run code is finished. The VM goes into one at an
 // instruction whose address in the code is VM::nativeEnter's, and the region gives back where
 // the VM goes on.
@@ -9018,7 +9018,7 @@ struct Region {
 
     // How much the region does itself, beside what it leaves to the VM each time round: where it
     // would leave too often for what it does between, the VM alone is as quick. A call counts as
-    // two (2026-11-13, docs/calls-plan.html): the VM's quick call keeps everything in the frame's
+    // two (2026-11-13, plans/calls-plan.html): the VM's quick call keeps everything in the frame's
     // slots, where the region writes its registers back and loads them again around it; a loop of
     // a call by name and six steps of its own ran 35% slower as a region than in the VM alone.
     // But one as one alone: the call a small method put in place makes where its object is of

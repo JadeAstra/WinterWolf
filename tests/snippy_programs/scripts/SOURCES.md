@@ -1,6 +1,6 @@
 # Where these programs came from
 
-Part 5.5 of the Snippy plan (docs/snippy-plan.html): real scripts, unchanged, each checked against
+Part 5.5 of the Snippy plan (plans/snippy-plan.html): real scripts, unchanged, each checked against
 what CPython 3.14 gives (tools/snippy/expect.sh). Picked 2026-11-26 from those that import only
 modules Snippy has, take no input and read no files, by topic, at random with a fixed seed
 (40 to 200 lines each). A second 60 added 2026-11-29 the same way, and a third the same day

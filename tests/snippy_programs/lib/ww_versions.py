@@ -1,4 +1,4 @@
-# Snippy on ww's own versions (U1-U26 of docs/snippy-ww-checklist.html): dates, text, bytes,
+# Snippy on ww's own versions (U1-U26 of plans/snippy-ww-checklist.html): dates, text, bytes,
 # numbers, sorting, deques and ranges, each as CPython 3.14 gives them.
 import asyncio
 import cmath

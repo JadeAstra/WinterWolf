@@ -1,5 +1,5 @@
 // Native code (M9.5, the emitter plan): putting a region's steps together into machine code, and its check.
-// See native.h, and docs/native-plan.html.
+// See native.h, and plans/native-plan.html.
 
 #include "native.h"
 

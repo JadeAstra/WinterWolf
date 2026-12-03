@@ -1,4 +1,4 @@
-# calendar, and the rest of S8-S10, U3, U17 (docs/snippy-ww-checklist.html), as CPython 3.14 gives them.
+# calendar, and the rest of S8-S10, U3, U17 (plans/snippy-ww-checklist.html), as CPython 3.14 gives them.
 import calendar
 import cmath
 import json

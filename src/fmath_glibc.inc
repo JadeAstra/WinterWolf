@@ -1,4 +1,4 @@
-// glibc's exp, expm1, log1p, sinh, cosh and tanh (W6 of docs/snippy-ww-checklist.html; the user:
+// glibc's exp, expm1, log1p, sinh, cosh and tanh (W6 of plans/snippy-ww-checklist.html; the user:
 // "2b (ww should agree with itself on every system after that)"), so that ww gives the bits
 // CPython gives on Linux, and the same bits on every system and processor.
 //
