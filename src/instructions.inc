@@ -2592,6 +2592,13 @@ CASE(FinishClass) {
         if (cls->methods.find(name) != nullptr || cls->declaredIndex.find(name) != nullptr ||
             cls->getters.find(name) != nullptr)
             continue;
+        // Written override over a member private above, it is kept under that class's private
+        // name, and open here (declareAccess): then it is the one the interface asks for. One
+        // only inherited stays private, and does not count.
+        if (const ObjString* own = privateLike(cls, name)) {
+            const Value* mark = cls->accessMarks.find(own);
+            if (mark == nullptr || halfCount(halfOf(*mark, false)) == 0) continue;
+        }
         throw runtimeError(Thrown::IllegalStateException, "class " + cls->name->utf8() + " must have '" + name->utf8() + "', which " +
                            (interface->isInterface ? "interface " : "abstract class ") + interface->name->utf8() +
                            " requires");
