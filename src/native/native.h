@@ -276,6 +276,13 @@ struct RegionShared {
     // A declared type's check (CHECK_TYPE) the step could not make itself, a subclass's object say: whether the
     // value fits the type (TypeId with kTypeNullable) and class; false where the VM is to check it, and throw.
     bool (*fitsType)(void* vm, const void* value, int64_t type, const void* cls) noexcept;
+    // TRY_BEGIN and TRY_END in a loop's region (2026-12-03, toww's runFast: `try { op.isCurrent(...) } catch`): the
+    // VM's catch block pushed for the frame the region runs on (its stack's top `top` slots past `base`, its code at
+    // `target` in the function's run code), as the VM's TRY_BEGIN pushes it; and the last one taken off where it is
+    // that frame's, as TRY_END. False where the VM's top frame is not the one at `base` (a region a call native code
+    // makes itself runs with none of its own): the VM does it.
+    bool (*tryBegin)(void* vm, const void* base, int64_t top, int64_t target) noexcept;
+    bool (*tryEnd)(void* vm, const void* base) noexcept;
 };
 // The context's words every frame shares, which a call native code makes itself (part 6's ncall) copies from the
 // caller's context to the callee's: one list for both encoders and both kinds of call, so that a word added to the
@@ -360,6 +367,10 @@ struct CallInfo {
     // call's code is emitted, never by native code.)
     const void* classes[4] = {};
     uint8_t nullable = 0;
+    // For a parameter of a built-in type kept in an object (CHECK_LOCAL of a String, List, Map, Range or Bytes,
+    // 2026-12-03: toww's `bus.matches(addr, bytes)`): the ObjType its argument must be, plus one; 0 for any. Null
+    // too where `nullable` says. (Read as `classes`.)
+    uint8_t objTypes[4] = {};
 };
 // A place of a call's table (CallInfo::table): what ncall's CallInfo holds of one callee.
 struct CallTableEntry {

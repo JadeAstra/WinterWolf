@@ -718,7 +718,7 @@ static_assert(kCallRoom % 16 == 0 && kWayBackAt + 8 <= kCallRoom, "a callee's ro
 // Each argument in a slot of the class its parameter's check asks (CallInfo::classes), as x86-64's argClasses. (x1, x3.)
 void argClasses(Encoder& e, const CallInfo& c, int slow) {
     for (int k = 0; k < c.argc && k < 4; k++) {
-        if (c.classes[k] == nullptr) continue;
+        if (c.classes[k] == nullptr && c.objTypes[k] == 0) continue;
         const int fine = e.label();
         kindOf(e, x1, c.x[k]);
         if ((c.nullable & (1 << k)) != 0) {
@@ -729,12 +729,14 @@ void argClasses(Encoder& e, const CallInfo& c, int slow) {
         e.jump(NE, local(slow));
         e.load(x3, slotAt(e, c.x[k], 8, 8));
         e.loadByte(x1, at(x3, Lay::kObjType));
-        cmpK(e, x1, Lay::kTypeInstance);
+        cmpK(e, x1, c.classes[k] != nullptr ? Lay::kTypeInstance : c.objTypes[k] - 1);
         e.jump(NE, local(slow));
-        e.load(x1, at(x3, Lay::kInstClass));
-        e.movImm(x3, static_cast<int64_t>(reinterpret_cast<intptr_t>(c.classes[k])));
-        e.cmp(x1, x3);
-        e.jump(NE, local(slow));
+        if (c.classes[k] != nullptr) {
+            e.load(x1, at(x3, Lay::kInstClass));
+            e.movImm(x3, static_cast<int64_t>(reinterpret_cast<intptr_t>(c.classes[k])));
+            e.cmp(x1, x3);
+            e.jump(NE, local(slow));
+        }
         e.bind(fine);
     }
 }

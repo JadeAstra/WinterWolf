@@ -1,0 +1,115 @@
+// Callees with parameters of a built-in type kept in an object (a Bytes, a String, a List, a Map, a Range) called from
+// native code (2026-12-03, toww's `bus.matches(addr, bytes)`): the caller checks each argument's kind, null too where
+// the type allows it. A function whose first lines call another (`if !paging { return physMatches(addr, bytes) }`):
+// its whole region from there. A bool a small function put in place gives, moved down; a byte of a Bytes returned
+// as an int. The answers the VM's alone (the runner's interpret setting runs it so too).
+class Memory(val size : int) {
+  val ram = Bytes(size)
+  var paging = false
+  val mask = size - 1
+
+  private fun plain(addr : int, len : int) : bool => addr >= 0 and addr + len < size
+  fun readByte(addr : int) : int {
+    if plain(addr, 0) { return ram[addr] }
+    return 255
+  }
+  private fun physMatches(addr : int, bytes : Bytes) : bool {
+    val n = bytes.size
+    if addr + n <= size {
+      for i in 0..<n { if ram[addr + i] != bytes[i] { return false } }
+      return true
+    }
+    for i in 0..<n { if readByte((addr + i) & mask) != bytes[i] { return false } }
+    return true
+  }
+  fun matches(addr : int, bytes : Bytes) : bool {
+    if !paging { return physMatches(addr, bytes) }
+    for i in 0..<bytes.size { if readByte((addr + i) & mask) != bytes[i] { return false } }
+    return true
+  }
+  fun maybeMatches(addr : int, bytes : Bytes?) : bool {
+    val b = bytes ?: return false
+    return matches(addr, b)
+  }
+}
+
+// (Each too big for the compiler to put in place: called.)
+fun letters(s : string, k : int) : int {
+  var n = s.size * k
+  n = n * 3 + k
+  n = n ^ (n >> 2)
+  return n + (s.size == 0 ? 1 : 0)
+}
+fun firstOr(items : List<int>, k : int) : int {
+  var n = items.size * k
+  n = n * 5 + k
+  n = n ^ (n >> 3)
+  return items.size == 0 ? n : items[0] + n
+}
+fun look(m : Map<string, int>, k : int) : int {
+  var n = m.size + k
+  n = n * 7 + k
+  n = n ^ (n >> 1)
+  return n
+}
+fun span(r : Range, k : int) : int {
+  var n = r.last - r.first + k
+  n = n * 9 + k
+  n = n ^ (n >> 2)
+  return n
+}
+fun maybeText(s : string?, k : int) : int {
+  if s == null { return -k }
+  var n = s.size + k
+  n = n * 11 + k
+  n = n ^ (n >> 2)
+  return n
+}
+
+fun run(n : int) : string {
+  val mem = Memory(4096)
+  for i in 0..<4096 { mem.ram[i] = ((i * 7 + 3) & 0xFF).toByte() }
+  val patterns = [Bytes(2), Bytes(3), Bytes(1)]
+  patterns[0][0] = 3.toByte()
+  patterns[0][1] = 10.toByte()
+  patterns[1][0] = 17.toByte()
+  patterns[1][1] = 24.toByte()
+  patterns[1][2] = 31.toByte()
+  patterns[2][0] = 0.toByte()
+  val texts = ["", "ab", "abcdef"]
+  val lists = [[1, 2], [], [5]]
+  val maps = [{"a": 1}, {"b": 2}]
+  val maybePatterns : List<Bytes?> = [null, patterns[0], patterns[1], patterns[2], patterns[0]]
+  val maybeTexts : List<string?> = [null, "ab", "", "abcdef"]
+  val ranges = [0..10, 3..4]
+  var hits = 0
+  var sum = 0
+  var i = 0
+  while i < n {
+    val p = patterns[i % 3]
+    if mem.matches(i % 4100, p) { hits++ }
+    if mem.maybeMatches((i * 3) % 4096, maybePatterns[i % 5]) { hits += 10 }
+    sum += mem.readByte(i % 4200)
+    i++
+  }
+  // With paging, now and then: matches' own loop.
+  i = 0
+  while i < n / 10 {
+    mem.paging = i % 7 == 3
+    if mem.matches(i % 4100, patterns[i % 3]) { hits += 100 }
+    i++
+  }
+  mem.paging = false
+  i = 0
+  while i < n {
+    sum += letters(texts[i % 3], 3) + firstOr(lists[i % 3], 2) + look(maps[i % 2], 1) + span(ranges[i % 2], 4)
+    sum += maybeText(maybeTexts[i % 4], 5)
+    i++
+  }
+  return "$hits $sum"
+}
+
+var out = ""
+for round in 0 ..< 6 { out = run(20000) }
+print(out)
+// expect: 1411 6830315

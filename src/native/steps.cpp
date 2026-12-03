@@ -80,6 +80,8 @@ struct Shared {  // native.h's RegionShared
     int64_t (*textHash)(const void* s) noexcept;
     uint64_t (*fieldSeen)(void* vm, const void* object, const void* name, void* cache) noexcept;
     bool (*fitsType)(void* vm, const void* value, int64_t type, const void* cls) noexcept;
+    bool (*tryBegin)(void* vm, const void* base, int64_t top, int64_t target) noexcept;
+    bool (*tryEnd)(void* vm, const void* base) noexcept;
 };
 struct Ctx {  // native.h's RegionContext, its words typed as the steps read them
     const volatile uint8_t* attention;
@@ -107,7 +109,7 @@ static_assert(sizeof(Ctx) == sizeof(RegionContext) && offsetof(Ctx, t) == offset
                   offsetof(Ctx, leftCount) == offsetof(RegionContext, leftCount) && offsetof(Shared, fitsField) == offsetof(RegionShared, fitsField) && offsetof(Shared, units) == offsetof(RegionShared, units) && offsetof(Ctx, regs) == offsetof(RegionContext, regs) && offsetof(Ctx, kept) == offsetof(RegionContext, kept) &&
                   offsetof(Ctx, shared) == offsetof(RegionContext, shared) && sizeof(Shared) == sizeof(RegionShared) &&
                   offsetof(Shared, textHash) == offsetof(RegionShared, textHash) && offsetof(Shared, fieldSeen) == offsetof(RegionShared, fieldSeen) &&
-                      offsetof(Shared, fitsType) == offsetof(RegionShared, fitsType),
+                      offsetof(Shared, fitsType) == offsetof(RegionShared, fitsType) && offsetof(Shared, tryEnd) == offsetof(RegionShared, tryEnd),
               "steps.cpp's Ctx is native.h's RegionContext");
 
 // The frame a step runs on: its slots, its own constants, and the registers as the region left
@@ -1945,6 +1947,17 @@ STENCIL(fitst) {
     if (cls.kind != kKindObj) EXIT;
     if (v.kind == kKindObj && v.p[kObjType] == kTypeInstance && word<const uint8_t*>(v.p + kInstClass) == cls.p) NEXT;
     if (!ctx->shared->fitsType(ctx->vm, &v, ww_ki, cls.p)) EXIT;
+    NEXT;
+}
+// TRY_BEGIN in a loop's region (2026-12-03): the VM's catch block pushed (RegionShared::tryBegin), its stack's top
+// ww_slot slots past the frame's start, its code at ww_ki in the run code; the VM's where the VM's top frame is not this.
+STENCIL(trybeg) {
+    if (!ctx->shared->tryBegin(ctx->vm, base.s, ww_slot, ww_ki)) EXIT;
+    NEXT;
+}
+// TRY_END: the frame's last catch block taken off (RegionShared::tryEnd), as trybeg's.
+STENCIL(tryend) {
+    if (!ctx->shared->tryEnd(ctx->vm, base.s)) EXIT;
     NEXT;
 }
 // KeepLocal where slot ww_slot is in memory: nothing, unless it holds a Ref to a place of the

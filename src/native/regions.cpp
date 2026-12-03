@@ -59,6 +59,19 @@ struct Ins {
 };
 
 uint8_t u8(const Ins& i, int k) { return i.o[k]; }
+// The ObjType a parameter's declared type (CHECK_LOCAL's, its nullable bit with it) is the one value of, for a
+// built-in type kept in an object whose check is that alone (a String, List, Map, Range or Bytes); -1 for any other
+// (a frozen list, a set, a function: more than its ObjType to check).
+int objTypeOfParam(uint8_t type) {
+    switch (type & kTypeMask) {
+        case kTypeString: return static_cast<int>(ObjType::String);
+        case kTypeList: return static_cast<int>(ObjType::List);
+        case kTypeMap: return static_cast<int>(ObjType::Map);
+        case kTypeRange: return static_cast<int>(ObjType::Range);
+        case kTypeBytes: return static_cast<int>(ObjType::Bytes);
+        default: return -1;
+    }
+}
 uint16_t u16(const Ins& i, int k) { return static_cast<uint16_t>(i.o[k] | (i.o[k + 1] << 8)); }
 int32_t i32(const Ins& i, int k) {
     int32_t v;
@@ -861,8 +874,26 @@ struct Region {
     }
     // The checks a call makes of its arguments for its callee's parameters of a class's type (CHECK_PARAM, 2026-12-03:
     // toww's `op.isCurrent(bus, linearAddr, modeBefore)`): each the very class, null too where the type allows it.
-    // False where one can never pass (a constant of another class, a number) or the class is not known.
-    bool classChecks(const State& s, const Ins& x, const FunctionProto& p, const void* (&classes)[4], uint8_t& nullable) const {
+    // False where one can never pass (a constant of another class, a number) or the class is not known. A built-in
+    // type kept in an object (a Bytes, ...): its ObjType.
+    struct ArgChecks {
+        const void* classes[4] = {};
+        uint8_t objTypes[4] = {};
+        uint8_t nullable = 0;
+        bool operator==(const ArgChecks& o) const {
+            return std::equal(std::begin(classes), std::end(classes), std::begin(o.classes)) &&
+                   std::equal(std::begin(objTypes), std::end(objTypes), std::begin(o.objTypes)) && nullable == o.nullable;
+        }
+        void into(native::CallInfo& call) const {
+            std::copy(std::begin(classes), std::end(classes), std::begin(call.classes));
+            std::copy(std::begin(objTypes), std::end(objTypes), std::begin(call.objTypes));
+            call.nullable = nullable;
+        }
+    };
+    bool classChecks(const State& s, const Ins& x, const FunctionProto& p, ArgChecks& checks) const {
+        const void* (&classes)[4] = checks.classes;
+        uint8_t (&objTypes)[4] = checks.objTypes;
+        uint8_t& nullable = checks.nullable;
         const int argc = u8(x, 4), flags = u8(x, 5) & 15;
         static const bool traceCalls = std::getenv("WW_TRACE_CALLS") != nullptr;
         auto no = [&](const char* why, int k) {
@@ -872,9 +903,24 @@ struct Region {
         for (const FunctionProto::ClassParam& c : p.nativeClassParams) {
             if (c.slot < 1 || c.slot > argc) return no("not given", c.slot - 1);
             const int k = c.slot - 1, xk = u8(x, 6 + k);
+            const bool mayNull = (c.type & kTypeNullable) != 0;
+            // (A built-in type's: its ObjType.)
+            if (c.global == FunctionProto::ClassParam::kNoGlobal) {
+                const int t = objTypeOfParam(c.type);
+                if (t < 0) return no("of a type not known", k);
+                if ((flags & (1 << k)) != 0) {
+                    const Value& cv = constant(xk);
+                    if (cv.isNull() ? !mayNull : (cv.isLazy() || !cv.isObjType(static_cast<ObjType>(t)))) return no("a constant of another type", k);
+                    continue;
+                }
+                if ((s.kind(xk).bits & (kInt | kFloat | kByte | kBool)) != 0) return no("may be a number", k);
+                if (objTypes[k] != 0 && objTypes[k] != t + 1) return no("of two types", k);
+                objTypes[k] = static_cast<uint8_t>(t + 1);
+                if (mayNull) nullable = static_cast<uint8_t>(nullable | (1 << k));
+                continue;
+            }
             const Value* g = globalSeen(c.global);
             if (g == nullptr || !g->isObjType(ObjType::Class)) return no("of a class not known", k);
-            const bool mayNull = (c.type & kTypeNullable) != 0;
             if ((flags & (1 << k)) != 0) {
                 const Value& cv = constant(xk);
                 if (cv.isNull() ? !mayNull : (cv.isLazy() || !cv.isObjType(ObjType::Instance) || asInstance(cv)->cls != asClass(*g))) return no("a constant of another class", k);
@@ -899,8 +945,7 @@ struct Region {
         std::vector<native::CallTableEntry> entries;
         uint16_t returned = 0;
         bool sameReturn = true;
-        const void* tableClasses[4] = {};
-        uint8_t tableNullable = 0;
+        ArgChecks tableChecks;
         bool tableClassesSet = false;
         for (const ObjClass* cls : met) {
             const Value* found = cls->callId != 0 ? cls->methods.find(method) : nullptr;
@@ -923,15 +968,13 @@ struct Region {
             if (!fits) continue;
             // (The classes its arguments must be of, checked at the call for all the table's callees: those of the
             // first that has any; one asking others left out, its calls the VM's.)
-            const void* ownClasses[4] = {};
-            uint8_t ownNullable = 0;
-            if (!classChecks(s, x, p, ownClasses, ownNullable)) continue;
+            ArgChecks ownChecks;
+            if (!classChecks(s, x, p, ownChecks)) continue;
             if (!p.nativeClassParams.empty()) {
                 if (!tableClassesSet) {
-                    std::copy(std::begin(ownClasses), std::end(ownClasses), std::begin(tableClasses));
-                    tableNullable = ownNullable;
+                    tableChecks = ownChecks;
                     tableClassesSet = true;
-                } else if (!std::equal(std::begin(ownClasses), std::end(ownClasses), std::begin(tableClasses)) || ownNullable != tableNullable) {
+                } else if (!(ownChecks == tableChecks)) {
                     continue;
                 }
             }
@@ -959,8 +1002,7 @@ struct Region {
         call->f = u8(x, 1), call->s = u8(x, 3), call->a = u8(x, 0), call->argc = argc;
         call->flags = static_cast<uint8_t>(flags);
         for (int k = 0; k < argc; k++) call->x[k] = static_cast<uint8_t>(u8(x, 6 + k));
-        std::copy(std::begin(tableClasses), std::end(tableClasses), std::begin(call->classes));
-        call->nullable = tableNullable;
+        tableChecks.into(*call);
         call->constants = f.constants.data();
         call->calleeAt = f.nativeContextSlot + kNativeContextSlots;
         const uint32_t resume = call->a == call->s ? static_cast<uint32_t>(x.o - f.run.data()) + 22u : static_cast<uint32_t>(i32(x, 18));
@@ -1022,14 +1064,12 @@ struct Region {
                 kinds[k] = kind;
             }
         }
-        const void* classes[4] = {};
-        uint8_t nullable = 0;
-        if (!classChecks(s, x, p, classes, nullable)) return;
+        ArgChecks checks;
+        if (!classChecks(s, x, p, checks)) return;
         // (Made in the analysis, for worthIt, and again in the lowering, by what each knows; kept as long as
         // the region's code is, as its steps' constants are, a few made in the analysis besides.)
         native::CallInfo* const call = new native::CallInfo;
-        std::copy(std::begin(classes), std::end(classes), std::begin(call->classes));
-        call->nullable = nullable;
+        checks.into(*call);
         call->closure = closure;
         call->cls = cls;
         call->code = &p.nativeCallCode;
@@ -3463,6 +3503,14 @@ struct Region {
                         c.fall(s);
                         return;
                     }
+                    // A byte (an item of a Bytes, 2026-12-03: toww's physReadByte, `return ram[addr]`) returned as an
+                    // int: made one, as the VM's check does (widenedByte); the same whole number in its register.
+                    if (type == kTypeInt && (bits & (kByte | kWhole)) != 0 && (bits & ~(kByte | kWhole | kInt)) == 0) {
+                        c.read(top - 1, CI, false);
+                        c.write(top - 1, K{kInt});
+                        c.fall(s);
+                        return;
+                    }
                 }
                 if ((type & kTypeMask) != kTypeInstance) island();
                 const K k = s.kind(top - 2);
@@ -3476,6 +3524,27 @@ struct Region {
                     l.ret = static_cast<int64_t>(reinterpret_cast<intptr_t>(cv->as.obj));
                 c.leaves(l);
                 s.top = top - 1;
+                c.fall(s);
+                return;
+            }
+            case Op::TryBegin:  // i32 its catch block
+            case Op::TryEnd: {
+                // In a loop's region (2026-12-03, toww's runFast: `try { op.isCurrent(...) } catch`, which left its loop
+                // each time round): the VM's catch block pushed for the region's frame, and taken off, by the VM
+                // (RegionShared::tryBegin, tryEnd), the VM's own where its top frame is not the region's. What is thrown
+                // inside is thrown by the VM, which every way out leaves to (a call's callee too: it leaves); the catch
+                // block is the VM's. A whole function's region may run as a call native code makes, with no frame of
+                // its own, or be put in place in another function's: the VM's there.
+                if (function) island();
+                if (x.op == Op::TryBegin) {
+                    if (s.top < 0 || s.top > 0xFFFF) island();
+                    LOp& l = c.op("trybeg");
+                    l.slot = s.top;
+                    l.ki = i32(x, 0);
+                    c.leaves(l);
+                } else {
+                    c.leaves(c.op("tryend"));
+                }
                 c.fall(s);
                 return;
             }
@@ -4083,6 +4152,15 @@ struct Region {
                 c.op(cls == CF ? "movf" : "movi", {Reg{to, cls}, Reg{from, cls}}, {Reg{from, cls}}, {Reg{to, cls}});
             }
             c.write(to, k);
+            return;
+        }
+        if (k.bits == kBool && c.s.flag == from && to != from) {
+            // A bool the flag register holds (2026-12-03, toww's physReadByte: the answer of `plainRead`, put in
+            // place by the compiler, moved down at the end of its block): written to its new slot and read there;
+            // the flag holds it still for the old.
+            c.writeMemory(to);
+            c.op("storeb").slot = to;
+            c.s.flag = from;
             return;
         }
         const int cls = classOf(k);
@@ -10290,7 +10368,9 @@ bool mayDo(const FunctionProto& f, const Ins& x) {
 // And as a loop's instructions are weighed before its region is made: a method's call too, which the SSA
 // tier may make itself (emitter plan part 6), as a function's. (Not where a function's whole region is
 // to start: there a method's call made a start of many short functions' regions, toww 7% slower.)
-bool mayDoInLoop(const FunctionProto& f, const Ins& x) { return mayDo(f, x) || (x.op == Op::RInvoke && nativeCallsOn()); }
+bool mayDoInLoop(const FunctionProto& f, const Ins& x) {
+    return mayDo(f, x) || (x.op == Op::RInvoke && nativeCallsOn()) || x.op == Op::TryBegin || x.op == Op::TryEnd;
+}
 
 // The loops of a function's run code: each Loop jumping back, with where it jumps.
 struct Candidate {
@@ -10355,7 +10435,14 @@ int functionHeadOf(const FunctionProto& f, const std::vector<Ins>& all, const st
         if (all[i].op == Op::Loop)
             if (auto h = index.find(static_cast<uint32_t>(i32(all[i], 0))); h != index.end()) loopHeads.push_back(h->second);
     return functionHead(
-        static_cast<int>(all.size()), [&](int i) { return mayDo(f, all[static_cast<size_t>(i)]); },
+        // (A call of the object's own method too, which the region may make itself, where it makes calls: 2026-12-03,
+        // toww's `bus.matches`, whose `if !paging { return physMatches(addr, bytes) }` was left out, its region starting
+        // at its loop. Not another object's: `children.isEmpty()` the VM's, layout_values' Node.sizes 5% slower.)
+        static_cast<int>(all.size()),
+        [&](int i) {
+            const Ins& x = all[static_cast<size_t>(i)];
+            return mayDo(f, x) || (x.op == Op::RInvoke && u8(x, 1) == 0 && nativeCallsOn());
+        },
         [&](int i) { return endsFunction(all[static_cast<size_t>(i)].op); },
         [&](int i) -> int {
             // Where it may jump (not its slow way, which comes back): a stack instruction's
@@ -10746,6 +10833,12 @@ bool findLoops(FunctionProto& f) {
                 const uint8_t type = x.op == Op::CheckLocal ? x.o[4] : 0;
                 if (x.op == Op::CheckLocal && (type == kTypeInt || type == kTypeFloat || type == kTypeBool)) {
                     checks.emplace_back(u16(x, 0), type);
+                    continue;
+                }
+                // A parameter of a built-in type kept in an object (2026-12-03, toww's `bus.matches(addr, bytes)`):
+                // its argument's ObjType checked by the caller, as a class's (no global: kNoGlobal).
+                if (x.op == Op::CheckLocal && objTypeOfParam(type) >= 0) {
+                    classes.push_back(FunctionProto::ClassParam{u16(x, 0), type, FunctionProto::ClassParam::kNoGlobal});
                     continue;
                 }
                 // A default argument's: its value worked out only where the argument is not given, which a call from

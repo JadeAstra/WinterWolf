@@ -8108,6 +8108,26 @@ bool VM::fitsTypeForRegion(void* vm, const void* value, int64_t type, const void
     return self.matchesType(v, static_cast<uint8_t>(type), static_cast<const ObjClass*>(cls));
 }
 
+// TRY_BEGIN in a loop's region (RegionShared::tryBegin, 2026-12-03): its catch block pushed as TRY_BEGIN pushes it, for
+// the top frame where that is the region's (its slots at `base`); false where not (a call native code makes itself).
+bool VM::tryBeginForRegion(void* vm, const void* base, int64_t top, int64_t target) {
+    VM& self = *static_cast<VM*>(vm);
+    if (self.frameCount_ <= 0) return false;
+    const CallFrame& frame = self.frames_[self.frameCount_ - 1];
+    if (frame.base != base || top < 0 || target < 0) return false;
+    const FunctionProto& proto = *frame.closure->proto;
+    if (static_cast<size_t>(target) >= proto.run.size()) return false;
+    self.handlers_.push_back(Handler{self.frameCount_ - 1, frame.base + top, proto.run.data() + target});
+    return true;
+}
+// TRY_END in a loop's region (RegionShared::tryEnd): as TRY_END, where the top frame is the region's.
+bool VM::tryEndForRegion(void* vm, const void* base) {
+    VM& self = *static_cast<VM*>(vm);
+    if (self.frameCount_ <= 0 || self.frames_[self.frameCount_ - 1].base != base) return false;
+    if (!self.handlers_.empty() && self.handlers_.back().frameIndex == self.frameCount_ - 1) self.handlers_.pop_back();
+    return true;
+}
+
 // A field read by a region where the place's cache saw another layout (RegionShared::fieldSeen, 2026-12-03:
 // toww's Instructions, one field read on objects of many classes): the cache made for this object's as GetProp
 // makes it for a plain field (a value in its slot, a number kept as its payload alone, not narrow), and its word;
@@ -8554,6 +8574,8 @@ WW_TAIL_FN int VM::nativeEnter(WW_TAIL_PARAMS) {
             regionShared_.fitsField = &native::Guarded<&VM::fitsForRegion, false>::call;
             regionShared_.fieldSeen = &native::Guarded<&VM::fieldSeenForRegion, 0>::call;
             regionShared_.fitsType = &native::Guarded<&VM::fitsTypeForRegion, false>::call;
+            regionShared_.tryBegin = &native::Guarded<&VM::tryBeginForRegion, false>::call;
+            regionShared_.tryEnd = &native::Guarded<&VM::tryEndForRegion, false>::call;
             regionShared_.makeRoom = &native::Guarded<&VM::roomForRegion, false>::call;
             regionShared_.findKey = &native::Guarded<&VM::findForRegion, -1>::call;
             regionShared_.setKey = &native::Guarded<&VM::setForRegion, -1>::call;

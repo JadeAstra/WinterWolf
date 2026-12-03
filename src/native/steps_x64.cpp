@@ -158,10 +158,11 @@ using Enc = Encoder;
 void callStep(Encoder& e, const Step& st, const EmitPlace& p);
 
 // Each argument in a slot of the class its parameter's check asks (CallInfo::classes, CHECK_PARAM, 2026-12-03): null
-// where the type allows it, or an object of that very class; else to `slow`, the call the VM's. (r8 and r9.)
+// where the type allows it, or an object of that very class; or of the ObjType a built-in type's asks
+// (CallInfo::objTypes); else to `slow`, the call the VM's. (r8 and r9.)
 void argClasses(Encoder& e, const CallInfo& c, int slow) {
     for (int k = 0; k < c.argc && k < 4; k++) {
-        if (c.classes[k] == nullptr) continue;
+        if (c.classes[k] == nullptr && c.objTypes[k] == 0) continue;
         const int fine = e.label();
         if ((c.nullable & (1 << k)) != 0) {
             e.cmpByteImm(slotAt(c.x[k]), Lay::kKindNull);
@@ -170,11 +171,13 @@ void argClasses(Encoder& e, const CallInfo& c, int slow) {
         e.cmpByteImm(slotAt(c.x[k]), Lay::kKindObj);
         e.jump(NE, local(slow));
         e.load(r8, slotAt(c.x[k], 8));
-        e.cmpByteImm(at(r8, Lay::kObjType), Lay::kTypeInstance);
+        e.cmpByteImm(at(r8, Lay::kObjType), c.classes[k] != nullptr ? Lay::kTypeInstance : c.objTypes[k] - 1);
         e.jump(NE, local(slow));
-        e.movImm64(r9, static_cast<int64_t>(reinterpret_cast<intptr_t>(c.classes[k])));
-        e.aluLoad(Enc::Cmp, r9, at(r8, Lay::kInstClass));
-        e.jump(NE, local(slow));
+        if (c.classes[k] != nullptr) {
+            e.movImm64(r9, static_cast<int64_t>(reinterpret_cast<intptr_t>(c.classes[k])));
+            e.aluLoad(Enc::Cmp, r9, at(r8, Lay::kInstClass));
+            e.jump(NE, local(slow));
+        }
         e.bind(fine);
     }
 }

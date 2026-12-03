@@ -1702,6 +1702,8 @@ private:
     static bool fitsForRegion(void* vm, const void* field, const void* value);
     static uint64_t fieldSeenForRegion(void* vm, const void* object, const void* name, void* cache);
     static bool fitsTypeForRegion(void* vm, const void* value, int64_t type, const void* cls);
+    static bool tryBeginForRegion(void* vm, const void* base, int64_t top, int64_t target);
+    static bool tryEndForRegion(void* vm, const void* base);
     static bool addForRegion(void* vm, void* list, const void* value);
     static bool roomForRegion(void* vm, const void* list);
     static int findForRegion(const void* table, const void* key, void* out);

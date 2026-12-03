@@ -881,7 +881,9 @@ struct FunctionProto {
     // And its parameters of a class's type (CHECK_PARAM, 2026-12-03): each one's slot, type (its nullable bit
     // with it) and the global its class is read from; a caller proves the argument null where that may be, or an
     // object of that very class (a subclass's call the VM's).
+    // (Or of a built-in type kept in an object, a String, List, Map, Range or Bytes: its type, no global.)
     struct ClassParam {
+        static constexpr uint16_t kNoGlobal = 0xFFFF;
         uint16_t slot = 0;
         uint8_t type = 0;
         uint16_t global = 0;

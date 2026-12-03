@@ -1,0 +1,170 @@
+// try and catch inside a loop's native code (2026-12-03, toww's runFast: `try { op.isCurrent(...) } catch`): the
+// catch block pushed and taken off by the region, what is thrown inside (by a callee native code calls, by a
+// throw in the body) caught by the VM's catch block of the right frame, with what the body wrote before the throw;
+// nested, left by break and continue, with finally, in a function that calls itself. The answers the VM's alone
+// (the runner's interpret setting runs it so too).
+class Fault(message : string) : Exception(message)
+class Other(message : string) : Exception(message)
+
+class Bus(val mask : int) {
+  fun read(addr : int) : int {
+    if (addr & mask) == mask { throw Fault("at $addr") }
+    return addr * 3 + 1
+  }
+}
+
+fun check(bus : Bus, addr : int) : bool {
+  val v = bus.read(addr)
+  return (v & 3) == 1
+}
+
+// The runFast shape: a try around a call, a catch that returns.
+fun runFast(bus : Bus, limit : int) : int {
+  var n = 0
+  var i = 0
+  while i < limit {
+    var ok = false
+    try {
+      ok = check(bus, i)
+    } catch (f : Fault) {
+      return -n
+    }
+    if ok { n += i } else { n += 1 }
+    i++
+  }
+  return n
+}
+
+// Caught and gone on with; what the body wrote before the throw seen in the catch.
+fun counts(bus : Bus, limit : int) : string {
+  var good = 0
+  var bad = 0
+  var last = 0
+  var sum = 0
+  for i in 0..<limit {
+    try {
+      last = i
+      sum += bus.read(i)
+      good++
+    } catch (f : Fault) {
+      bad += last
+    }
+  }
+  return "$good $bad $sum"
+}
+
+// Nested: the inner catch takes one kind, the outer the other; a throw in the body itself.
+fun nested(limit : int) : string {
+  var inner = 0
+  var outer = 0
+  var plain = 0
+  for i in 0..<limit {
+    try {
+      try {
+        if i % 7 == 3 { throw Fault("f") }
+        if i % 11 == 5 { throw Other("o") }
+        plain += i
+      } catch (f : Fault) {
+        inner += i
+      }
+    } catch (o : Other) {
+      outer += i
+    }
+  }
+  return "$inner $outer $plain"
+}
+
+// Left by break and continue inside the try, and a throw after it: the catch block taken off as it is left.
+fun leaving(limit : int) : string {
+  var n = 0
+  var skipped = 0
+  for i in 0..<limit {
+    try {
+      if i % 5 == 0 { skipped++; continue }
+      if i == limit - 3 { break }
+      n += i
+    } catch (f : Fault) {
+      n = -1000000
+    }
+  }
+  var after = "none"
+  try {
+    throw Other("after")
+  } catch (f : Fault) {
+    after = "wrong"
+  } catch (o : Other) {
+    after = o.message ?: "?"
+  }
+  return "$n $skipped $after"
+}
+
+// With finally.
+fun withFinally(bus : Bus, limit : int) : string {
+  var fin = 0
+  var caught = 0
+  for i in 0..<limit {
+    try {
+      bus.read(i)
+    } catch (f : Fault) {
+      caught++
+    } finally {
+      fin++
+    }
+  }
+  return "$caught $fin"
+}
+
+// A function with a loop and a try that calls itself in the try: each frame's catch its own.
+fun deep(level : int, bus : Bus) : int {
+  var total = 0
+  for i in 0..<40 {
+    try {
+      if level > 0 and i % 13 == 0 { total += deep(level - 1, bus) }
+      total += bus.read(i + level)
+    } catch (f : Fault) {
+      total += 1000 * level
+    }
+  }
+  if level == 2 { throw Other("from $level") }
+  return total
+}
+
+// Not caught here: through the loop's try to the caller's.
+fun uncaught(bus : Bus) : int {
+  var n = 0
+  for i in 0..<100 {
+    try {
+      n += bus.read(i)
+    } catch (o : Other) {
+      n = -1
+    }
+  }
+  return n
+}
+
+fun run() {
+  val bus = Bus(255)
+  var a = 0
+  var b = ""
+  var c = ""
+  var d = ""
+  var e = ""
+  var g = 0
+  for r in 0..<300 {
+    a = runFast(bus, 300) + runFast(Bus(1023), 900)
+    b = counts(Bus(7), 1000)
+    c = nested(1000)
+    d = leaving(500)
+    e = withFinally(Bus(15), 400)
+  }
+  for r in 0..<30 {
+    try { g += deep(3, Bus(31)) } catch (o : Other) { g += 7 }
+  }
+  var u = 0
+  for r in 0..<200 {
+    try { u += uncaught(Bus(63)) } catch (f : Fault) { u += 1 }
+  }
+  print(a, "/", b, "/", c, "/", d, "/", e, "/", g, u)
+}
+run()
+// expect: 93220 / 875 62875 1310750 / 71500 39000 389000 / 98506 100 after / 25 400 / 210 200
