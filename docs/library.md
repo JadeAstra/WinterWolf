@@ -285,7 +285,8 @@ val tiles = Grid<Tile>(8, 8) { x, y -> Tile(x, y) }  // or each cell made from w
 
 `fill` is one value, put in every cell. `generate` (the lambda after the call, or
 `generate = { x, y -> ... }`) is called once a cell, row by row, with the cell's column and
-row: a new object in each cell. A grid is given one or the other.
+row: a new object in each cell. A grid is given one or the other. A grid already made is filled
+again the same ways, in place: `walls.fill(false)`, `tiles.generate { x, y -> Tile(x, y) }`.
 
 A for loop goes through the cells row by row, with or without their columns and rows:
 
@@ -313,6 +314,7 @@ for (x, y, item) in rows.indices2D { print("$item at $x in row $y") }   // a 0 0
 | `grid[xs, ys]`, `grid[xs, ys] = other` | a part by two ranges (`^1` counts from the end), as a new grid, or written from one |
 | `width`, `height`, `size` | `size` is a `Size` |
 | `map { }` | a grid of what each cell gives, of any type |
+| `fill(value)`, `generate { x, y -> }` | every cell set, in place: to one value, or to what the lambda gives for its column and row |
 | `toList()`, `toBytes()` | the cells row by row; `toBytes()` a copy of their storage, for numbers and value types |
 | `for cell in grid`, `indices` | the cells row by row; `for (x, y)` or `for (x, y, cell) in grid.indices` with their places |
 | `rows.indices2D` | on a `List<List<T>>`: `for (x, y)` or `for (x, y, item)` over its items, row by row |
