@@ -1,0 +1,76 @@
+// Types with conditions (D192): `type Board = Grid<int> where width == 9 and height == 9`.
+// A value is held to the conditions as it enters the type: a parameter, a result, a typed
+// variable or field, an `as`; `is` and `when` test them.
+
+type Board = Grid<int> where width == 9 and height == 9
+type Digit = int where it in 0..9
+type Short<T> = List<T> where size <= 3
+type SmallDigit = Digit where it < 5   // both conditions
+
+fun attempt(block : () -> any?) : string {
+  try { return "${block()}" } catch (e : IllegalArgumentException) { return e.message ?: "" }
+}
+
+// -- Parameters and results --
+fun solve(g : Board) : int => g.width * g.height
+fun cell(x : Digit, y : Digit) : int => x * 10 + y
+fun <T> firstOf(items : Short<T>) : T => items[0]
+fun small(d : SmallDigit) : int => d
+fun badResult() : Digit => 12
+fun maybe(g : Board?) : string => g == null ? "none" : "board"
+print(attempt { solve(Grid<int>(9, 9)) })   // expect: 81
+print(attempt { solve(Grid<int>(8, 9)) })   // expect: solve()'s g must be a Board (width == 9 and height == 9); it is a grid of 8 by 9
+print(attempt { cell(3, 4) }, "|", attempt { cell(3, 12) })   // expect: 34 | cell()'s y must be a Digit (it in 0..9); it is 12
+print(attempt { firstOf([1, 2, 3]) })   // expect: 1
+print(attempt { firstOf(["a", "b", "c", "d"]) })   // expect: firstOf()'s items must be a Short (size <= 3); it is a list of 4
+print(attempt { small(4) }, "|", attempt { small(7) }, "|", attempt { small(12) })   // expect: 4 | small()'s d must be a SmallDigit (it < 5); it is 7 | small()'s d must be a Digit (it in 0..9); it is 12
+print(attempt { badResult() })   // expect: badResult()'s result must be a Digit (it in 0..9); it is 12
+print(maybe(null))   // expect: none
+val pick = { d : Digit -> d * 2 }
+print(attempt { pick(3) }, "|", attempt { pick(30) })   // expect: 6 | the function's d must be a Digit (it in 0..9); it is 30
+
+// -- Variables --
+print(attempt { val d : Digit = 40; d })   // expect: 'd' must be a Digit (it in 0..9); it is 40
+print(attempt { var d : Digit = 4; d = 11; d })   // expect: 'd' must be a Digit (it in 0..9); it is 11
+print(attempt { var d : Digit = 9; d++; d })   // expect: 'd' must be a Digit (it in 0..9); it is 10
+var top : Digit = 2
+fun setTop(v : int) { top = v }
+print(attempt { setTop(12) }, "|", attempt { top = 11 }, "|", attempt { top = 9; top++ }, top)   // expect: 'top' must be a Digit (it in 0..9); it is 12 | 'top' must be a Digit (it in 0..9); it is 11 | 'top' must be a Digit (it in 0..9); it is 10 9
+fun shadow() : int { var top = 50; top = 60; return top }
+print(shadow())   // expect: 60
+print(attempt { val s : Short<string> = ["a very long piece of text that goes on and on and on", "b", "c", "d"]; s })   // expect: 's' must be a Short (size <= 3); it is a list of 4
+
+// -- Fields --
+class Game(val board : Board, var level : Digit) {
+  var turn : Digit = 1
+  static { var most : Digit = 9 }
+  fun next() { turn = turn + 10 }
+  fun bump() { turn += 9 }
+  fun step() { turn++ }
+  fun later() { val f = { turn = 12 }; f() }
+}
+class Bad { val start : Digit = 30 }
+fun game() : Game => Game(Grid<int>(9, 9), 1)
+print(attempt { game().turn }, "|", attempt { Game(Grid<int>(3, 3), 3) })   // expect: 1 | Game's board must be a Board (width == 9 and height == 9); it is a grid of 3 by 3
+print(attempt { Game(Grid<int>(9, 9), 10) })   // expect: Game's level must be a Digit (it in 0..9); it is 10
+print(attempt { Bad() })   // expect: 'start' must be a Digit (it in 0..9); it is 30
+print(attempt { game().next() }, "|", attempt { game().bump() }, "|", attempt { game().later() })   // expect: 'turn' must be a Digit (it in 0..9); it is 11 | 'turn' must be a Digit (it in 0..9); it is 10 | 'turn' must be a Digit (it in 0..9); it is 12
+val stepping = game()
+for (i in 0..<8) { stepping.step() }
+print(stepping.turn, attempt { stepping.step() })   // expect: 9 'turn' must be a Digit (it in 0..9); it is 10
+print(attempt { game().turn = 15 }, "|", attempt { val g = game(); g.turn = 5; g.turn }, "|", attempt { game().turn += 15 })   // expect: 'turn' must be a Digit (it in 0..9); it is 15 | 5 | 'turn' must be a Digit (it in 0..9); it is 16
+print(attempt { val g = Game(Grid<int>(9, 9), 9); g.level++ })   // expect: 'level' must be a Digit (it in 0..9); it is 10
+print(attempt { Game.most = 10 }, "|", attempt { Game.most++ }, Game.most)   // expect: 'most' must be a Digit (it in 0..9); it is 10 | 'most' must be a Digit (it in 0..9); it is 10 9
+
+// -- is, as and when --
+val loose : any = Grid<int>(9, 9)
+val tight : any = Grid<int>(2, 2)
+print(loose is Board, tight is Board, tight !is Board, 5 is Digit, 15 is Digit, null is Board?)   // expect: true false true true false true
+print((tight as? Board) == null, (loose as? Board) != null)   // expect: true true
+print(attempt { (tight as Board).width })   // expect: the value cast to Board must be a Board (width == 9 and height == 9); it is a grid of 2 by 2
+fun kind(x : any) : string => when (x) {
+  is Board -> "board"
+  is Grid<int> -> "grid"
+  else -> "other"
+}
+print(kind(loose), kind(tight), kind(5))   // expect: board grid other

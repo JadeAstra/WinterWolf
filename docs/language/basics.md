@@ -220,6 +220,28 @@ type Table<T> = Map<string, List<T>>
 type Json = int | float | string | bool | List<Json> | Map<string, Json>
 ```
 
+**Types with conditions.** `where` after a type's name gives it conditions its values must
+meet (D192). They are written as a `with` block's would be, on the value: its members by
+their names, the value itself `it`.
+
+```ww
+type Board = Grid<int> where width == 9 and height == 9
+type Digit = int where it in 0..9
+type Short<T> = List<T> where size <= 3
+type SmallDigit = Digit where it < 5        // a Digit's condition, and its own
+
+fun solve(board : Board) { ... }            // no check of its size needed in here
+```
+
+A value is held to them as it enters the type: given for a parameter, returned as a result,
+given to a typed variable or field (`=`, `+=`, `++` and the field's first value alike), or cast
+with `as`. One that does not meet them throws an IllegalArgumentException that says which:
+`solve()'s board must be a Board (width == 9 and height == 9); it is a grid of 8 by 9`. `is`,
+`as?` and `when` test them too, and null meets them (whether it may be one is the type's `?`).
+Only the value is checked, when it enters: a Board whose grid is changed later is not checked
+again, and the items of a `List<Digit>` are not checked one by one. Such a type is declared at
+the top of a file.
+
 A `val` fixes the variable, not the object: a list held in a `val` can still be changed.
 
 **Read-only and open collections.** A list, map or set is read only through a name whose type

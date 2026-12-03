@@ -45,6 +45,9 @@ enum class FunctionKind { Script, Function, Method, Initializer, StaticMethod, S
 struct TypeSpec {
     uint8_t flags = 0;
     std::string className;  // for kTypeInstance
+    // A type named with `type ... where` (D192): the conditions its values meet, checked as a
+    // value enters it (emitWhere); null for most.
+    const std::vector<WhereCheck>* where = nullptr;
 
     bool typed() const { return flags != 0; }
     uint8_t id() const { return flags & kTypeMask; }
@@ -1617,6 +1620,15 @@ private:
             else emit(Op::Null);
             addLocal(fn.params[p], true, fn, true);
         }
+        // Their conditions (D192), as the function itself checks them as it starts.
+        for (size_t p = 0; p < n && p < fn.paramTypes.size(); p++) {
+            if (bound[p]) continue;
+            const TypeSpec type = resolveType(fn.paramTypes[p]);
+            if (type.where == nullptr) continue;
+            emitGet(fn.params[p], fn);
+            emitWhere(type, fn.name + "()'s " + fn.params[p], fn.paramTypes[p]);
+            emit(Op::Pop);
+        }
         // As a function does as it starts: given an item of a list where it is, a copy of its
         // own where it may change such lists (G35); the list a vararg gathers, of the type its
         // parameter is declared with (G25).
@@ -1640,6 +1652,7 @@ private:
             const auto& ret = static_cast<const ReturnStmt&>(*fn.body[0]);
             line_ = ret.line;
             compileExpr(*ret.value);
+            inlineResultWhere(ret);
         } else {
             // An inline function's, or a small one's of a few statements (2026-11-13).
             compileInlineBody(fn.body);
@@ -1726,6 +1739,7 @@ private:
             compileExpr(value);
             copiedIndex_ = savedCopied;
             line_ = last->line;
+            inlineResultWhere(*last);
             // An item of a list read where it is, given back: a copy (G15), as compileInlineReturn
             // makes. A value made here is one already.
             if (!inPlace && !madeFresh(value)) emit(Op::OwnLocal, fs_->slotTop);
@@ -1740,11 +1754,20 @@ private:
                 emit(Op::Null);
             } else {
                 compileExpr(value);
+                inlineResultWhere(*last);
             }
         } else {
             if (last != nullptr) compileStmt(*last);
             emit(Op::Null);
         }
+    }
+
+    // The value an inline function's body gives, held to the conditions of the type it is
+    // declared to give (D192), as the function itself would hold it.
+    void inlineResultWhere(const Node& at) {
+        if (frame_ == nullptr || frame_->fn == nullptr) return;
+        const TypeSpec type = resolveType(frame_->fn->returnType);
+        emitWhere(type, frame_->fn->name + "()'s result", at);
     }
 
     // Whether an expression's value is one of its own, never an item of a list where it is: a
@@ -1770,6 +1793,7 @@ private:
         if (s.value) compileExpr(*s.value);
         else emit(Op::Null);
         line_ = s.line;
+        if (s.value) inlineResultWhere(s);
         if (inExpression) emitSettle(true);
         beginScope();
         const int result = addLocal("(inline value)", false, s, true);
@@ -3253,6 +3277,12 @@ private:
         }
 
         // A type's name, where a global has it, is that global: no object has a type as a member.
+        if (whereScope_ && !implicitSlots_.empty() && session_.checker != nullptr && session_.checker->readsInnermostReceiver(at)) {
+            // A type's condition (D192): a member of the value, as its type says, read from it.
+            emit(Op::GetLocal, implicitSlots_.back());
+            emit(Op::GetProp, stringConstant(name));
+            return;
+        }
         if (namesFromReceiver() && !globalPastReceiver(at) && !(typeName_ && findGlobal(name, at, true) != nullptr)) {
             // Not a variable of the lambda or of anything around it: a member of the object
             // the lambda runs on, if that has one by this name, and otherwise a global.
@@ -3351,6 +3381,12 @@ private:
     }
 
     TypeSpec resolveType(const TypeAnnotation& written_) {
+        TypeSpec type = resolvePlainType(written_);
+        if (session_.checker != nullptr) type.where = session_.checker->whereChecks(written_);
+        return type;
+    }
+
+    TypeSpec resolvePlainType(const TypeAnnotation& written_) {
         const TypeAnnotation& s = written(written_);
         TypeSpec type;
         // A union (D40) is checked by the checker alone: nothing of it is kept when the program runs.
@@ -4026,6 +4062,7 @@ private:
     void emitReturnCheck(uint8_t actual, const Node& at, const Expr* value = nullptr) {
         const TypeSpec& type = fs_->returnType;
         if (!type.typed()) return;
+        emitWhere(type, fs_->proto->name + "()'s result", at);
         if (actual == 0 && value != nullptr && provenFits(provenType(*value), type)) return;  // certain already
 
         if (actual == kStaticNull) {
@@ -4054,9 +4091,185 @@ private:
                                    (actual == kStaticNull ? std::string("null") : "a value of type " + typeText(actual, "")));
     }
 
+    // ---- Types with conditions (D192) ----
+
+    // The global of the function a `type ... where` was made into.
+    int whereSlot(const WhereCheck& check) {
+        auto& names = check.isPrivate ? session_.privates_[check.fileKey] : check.ns->names;
+        GlobalName& g = names[check.alias->whereFunction];
+        if (g.slot < 0) g.slot = session_.newSlot(check.alias->whereFunction);
+        return g.slot;
+    }
+
+    // The condition a `type ... where` was given, as the function made of it holds it:
+    // `with(it) { condition }`. Null where that is not what its body is.
+    static const Expr* whereCondition(const FunctionDecl& fn) {
+        if (fn.body.size() != 1 || fn.body[0]->kind != StmtKind::Return) return nullptr;
+        const Expr* with = static_cast<const ReturnStmt&>(*fn.body[0]).value.get();
+        if (with == nullptr || with->kind != ExprKind::Call) return nullptr;
+        const auto& call = static_cast<const CallExpr&>(*with);
+        if (call.args.size() != 2 || call.args[1]->kind != ExprKind::Function) return nullptr;
+        const FunctionDecl& block = *static_cast<const FunctionExpr&>(*call.args[1]).fn;
+        if (block.body.size() != 1 || block.body[0]->kind != StmtKind::Return) return nullptr;
+        return static_cast<const ReturnStmt&>(*block.body[0]).value.get();
+    }
+
+    // Whether the value held in local `held` meets one condition, pushed. Where the function
+    // made of it was checked this time, its condition is compiled here, in a scope of the type's
+    // file where `it` and `this` are the local and bare names its members, as `with` would have
+    // them: nothing copied, no call. Else the function is called.
+    void emitWhereMet(const WhereCheck& check, int held, const Node& at) {
+        const FunctionDecl* fn = check.alias->whereDecl;
+        const Expr* condition = fn != nullptr ? whereCondition(*fn) : nullptr;
+        if (condition != nullptr && session_.checker != nullptr && session_.checker->bodyChecked(*fn)) {
+            const CodeScope caller = scopeNow();
+            CodeScope scope;
+            scope.fileKey = check.fileKey;
+            scope.ns = check.ns;
+            auto imported = session_.fileImports_.find(check.fileKey);
+            if (imported != session_.fileImports_.end())
+                for (const auto& i : imported->second) scope.imports.push_back(Import{i.ns, i.alias, i.path, i.all, i.picked});
+            scope.implicitSlots.push_back(slotOf(held));
+            scope.owner = caller.owner;
+            scope.lineFixed = lineFixed_ >= 0 ? lineFixed_ : lineOf(at.line);
+            enterScope(scope);
+            beginScope();
+            aliasLocal("it", slotOf(held));
+            aliasLocal("this", slotOf(held));
+            const bool wasWhere = whereScope_;
+            whereScope_ = true;
+            compileExpr(*condition);
+            whereScope_ = wasWhere;
+            endScopeKeepingValue();
+            enterScope(caller);
+            return;
+        }
+        emit(Op::GetGlobal, whereSlot(check));
+        emit(Op::GetLocal, slotOf(held));
+        emit(Op::Call);
+        emitByte(1);
+    }
+
+    // The value on top of the stack, held to the conditions of `type` as it enters it: left
+    // as it is, or an IllegalArgumentException saying that `what` (a parameter, a variable, a
+    // result) must be of the type. Null passes: whether it may is the type's own check.
+    void emitWhere(const TypeSpec& type, const std::string& what, const Node& at) {
+        if (type.where == nullptr) return;
+        const int savedLine = line_;
+        line_ = at.line;
+        // The value on top of the stack is the scope's one local: the place it is in, where the
+        // stack holds what an expression has worked out so far (as enterValueBlock).
+        const int saved = fs_->slotTop;
+        if (const int depth = stackDepthAtEnd(*fs_->proto, session_.program); depth > 0) fs_->slotTop = depth - 1;
+        const int isNull = emitJump(Op::JumpIfNull);
+        beginScope();
+        const int held = addLocal("(checked value)", true, at, true);
+        emitWhereChecks(type, held, what, at);
+        emit(Op::GetLocal, slotOf(held));
+        endScopeKeepingValue();
+        leaveValueBlock(saved);
+        patchJump(isNull);
+        line_ = savedLine;
+    }
+
+    // As emitWhere, for the value of local `local` (a parameter), checked where it is.
+    void emitWhereAt(const TypeSpec& type, int local, const std::string& what, const Node& at) {
+        if (type.where == nullptr) return;
+        const int savedLine = line_;
+        line_ = at.line;
+        if (!type.nullable()) {
+            emitWhereChecks(type, local, what, at);  // null has failed the type's own check
+        } else {
+            emit(Op::GetLocal, slotOf(local));
+            const int isNull = emitJump(Op::JumpIfNull);
+            emit(Op::Pop);
+            emitWhereChecks(type, local, what, at);
+            const int done = emitJump(Op::Jump);
+            patchJump(isNull);
+            emit(Op::Pop);
+            patchJump(done);
+        }
+        line_ = savedLine;
+    }
+
+    // The conditions of the type written for the field or global variable `target` gives a value
+    // (D192), in a TypeSpec that has nothing else: where = null for a local, or none.
+    TypeSpec whereOfTarget(const Expr& target) const {
+        TypeSpec type;
+        if (session_.checker != nullptr)
+            if (const TypeAnnotation* written = session_.checker->fieldWritten(target)) type.where = session_.checker->whereChecks(*written);
+        return type;
+    }
+
+    // As emitWhere, for a value given to a bare name: not for a local or a variable of a function
+    // around, which emitSet holds to its type, conditions and all.
+    void emitWhereUnlessLocal(const TypeSpec& type, const NameExpr& target, const Node& at) {
+        if (type.where == nullptr) return;
+        VarInfo info;
+        if (resolveLocal(fs_, target.name, target, info) != -1 || resolveUpvalue(fs_, target.name, target, info) != -1) return;
+        emitWhere(type, "'" + target.name + "'", at);
+    }
+
+    // What an error calls the field or variable `target` names.
+    static std::string whereTargetName(const Expr& target) {
+        if (target.kind == ExprKind::Name) return "'" + static_cast<const NameExpr&>(target).name + "'";
+        if (target.kind == ExprKind::Member) return "'" + static_cast<const MemberExpr&>(target).name + "'";
+        return "the value";
+    }
+
+    // Each condition of `type` met by the value of local `held`, or the error that says so.
+    void emitWhereChecks(const TypeSpec& type, int held, const std::string& what, const Node& at) {
+        for (const WhereCheck& check : *type.where) {
+            emitWhereMet(check, held, at);
+            line_ = at.line;
+            emit(Op::Not);
+            const int met = emitJump(Op::JumpIfFalse);
+            emit(Op::GetGlobal, stdGlobal("__whereFailed", at));
+            emit(Op::GetLocal, slotOf(held));
+            emit(Op::Const, stringConstant(what));
+            emit(Op::Const, stringConstant(check.alias->name));
+            emit(Op::Const, stringConstant(check.alias->whereText));
+            emit(Op::Call);
+            emitByte(4);
+            emit(Op::Pop);
+            patchJump(met);
+        }
+    }
+
+    // The value on top of the stack replaced by whether it meets the conditions of `type`;
+    // null does.
+    void emitWhereTest(const TypeSpec& type, const Node& at) {
+        // The value on top of the stack is the scope's one local: the place it is in, where the
+        // stack holds what an expression has worked out so far (as enterValueBlock).
+        const int saved = fs_->slotTop;
+        if (const int depth = stackDepthAtEnd(*fs_->proto, session_.program); depth > 0) fs_->slotTop = depth - 1;
+        const int isNull = emitJump(Op::JumpIfNull);
+        beginScope();
+        const int held = addLocal("(checked value)", true, at, true);
+        std::vector<int> fails;
+        for (size_t i = 0; i < type.where->size(); i++) {
+            emitWhereMet((*type.where)[i], held, at);
+            if (i + 1 < type.where->size()) fails.push_back(emitJump(Op::JumpIfFalse));
+        }
+        if (!fails.empty()) {
+            const int kept = emitJump(Op::Jump);
+            for (int f : fails) patchJump(f);
+            emit(Op::False);
+            patchJump(kept);
+        }
+        endScopeKeepingValue();
+        leaveValueBlock(saved);
+        const int done = emitJump(Op::Jump);
+        patchJump(isNull);
+        emit(Op::Pop);
+        emit(Op::True);
+        patchJump(done);
+    }
+
     // Emits a check that the value on top of the stack fits `type`. Does nothing if untyped.
     void emitTypeCheck(const TypeSpec& type, const std::string& variable, const Node& at) {
         if (!type.typed()) return;
+        emitWhere(type, "'" + variable + "'", at);
         if (type.id() == kTypeInstance) emitTypeName(type.className, at);
         emit(Op::CheckType, stringConstant(variable));
         emitByte(type.flags);
@@ -4126,7 +4339,7 @@ private:
                     break;
                 }
                 TypeSpec type = resolveType(s.type);
-                bool checkAtRuntime = type.typed() && checkInitializer(s, type);
+                bool checkAtRuntime = type.typed() && (checkInitializer(s, type) || type.where != nullptr);
 
                 if (isGlobalScope() && s.isLazy) {
                     // Worked out when first read (D37): its type is the checker's to see to.
@@ -4145,6 +4358,7 @@ private:
                     if (s.init) compileExprFor(*s.init, type);
                     else emit(Op::Null);
                     line_ = s.line;
+                    emitWhere(type, "'" + s.name + "'", s.type);
                     if (type.typed()) {
                         // The VM remembers the type and enforces it on every later assignment.
                         if (type.id() == kTypeInstance) emitTypeName(type.className, s.type);
@@ -5794,8 +6008,10 @@ private:
                 continue;
             }
             if (type.id() == kTypeInstance) emitTypeThunk(type.className, f.type);
-            if (f.init) compileExprFor(*f.init, type);
-            else emit(Op::Null);
+            if (f.init) {
+                compileExprFor(*f.init, type);
+                emitWhere(type, "'" + f.name + "'", f);  // (D192)
+            } else emit(Op::Null);
             line_ = f.line;
             emit(Op::StaticField);
             emitU16(stringConstant(f.name));
@@ -5898,6 +6114,14 @@ private:
                 emit(Op::SetLocal, static_cast<int>(i + 1));
             }
             emit(Op::Pop);
+        }
+
+        // Their conditions (D192), fields' too.
+        for (size_t i = 0; i < s.header.size(); i++) {
+            const HeaderParam& param = s.header[i];
+            const TypeSpec type = resolveType(param.type);
+            if (type.where == nullptr) continue;
+            emitWhereAt(type, static_cast<int>(i + 1), s.name + "'s " + param.name, param.type);
         }
 
         line_ = s.line;
@@ -6095,8 +6319,11 @@ private:
             line_ = f.line;
             emit(Op::GetLocal, 0);
             if (f.isLazy) compileLazy(*initialValues[i], s.name + "." + f.name);
-            else if (initialValues[i] != nullptr) compileExprFor(*initialValues[i], resolveType(f.type));
-            else emit(Op::Null);
+            else if (initialValues[i] != nullptr) {
+                const TypeSpec type = resolveType(f.type);
+                compileExprFor(*initialValues[i], type);
+                emitWhere(type, "'" + f.name + "'", f);  // (D192)
+            } else emit(Op::Null);
             line_ = f.line;
             emit(Op::SetOwn, ownName(storedName(f)));
             emit(Op::Pop);
@@ -6459,6 +6686,14 @@ private:
                 emit(Op::SetLocal, static_cast<int>(i + 1));
             }
             emit(Op::Pop);
+        }
+
+        // Their conditions (D192), once each has its type.
+        for (size_t i = 0; i < decl.params.size(); i++) {
+            const TypeSpec type = state.locals[i + 1].info.type;
+            if (type.where == nullptr) continue;
+            emitWhereAt(type, static_cast<int>(i + 1), (decl.name.empty() || decl.name[0] == '<' ? std::string("the function") : decl.name + "()") + "'s " + decl.params[i],
+                        i < decl.paramTypes.size() ? static_cast<const Node&>(decl.paramTypes[i]) : static_cast<const Node&>(decl));
         }
 
         // A parameter written `(a, b)` comes apart into variables of those names.
@@ -7520,6 +7755,7 @@ private:
                 compileExpr(*e.value);
                 line_ = e.line;
                 TypeSpec type = resolveType(e.type);
+                if (type.where != nullptr) emit(Op::Dup);  // kept for the conditions (D192)
                 // `x is open List<int>`: a frozen one is not (8.2g).
                 const int frozenIsNot = refuseFrozen(e.type, false, false, e);
                 if (hasTypeArguments(e.type)) {
@@ -7535,6 +7771,16 @@ private:
                     emit(Op::True);
                 }
                 if (frozenIsNot >= 0) patchJump(frozenIsNot);
+                if (type.where != nullptr) {
+                    // Of the type, and meeting its conditions (D192).
+                    const int notOfIt = emitJump(Op::JumpIfFalse);
+                    emitWhereTest(type, e);
+                    const int done = emitJump(Op::Jump);
+                    patchJump(notOfIt);
+                    emit(Op::Pop);
+                    emit(Op::False);
+                    patchJump(done);
+                }
                 if (e.negated) emit(Op::Not);
                 break;
             }
@@ -7556,6 +7802,22 @@ private:
                     emitTypeOperand(e.safe ? Op::CastOrNull : Op::Cast, type, e.type);
                 }
                 if (frozenRefused >= 0) patchJump(frozenRefused);
+                // A type's conditions (D192): `as` holds the value to them, `as?` gives null for
+                // one that does not meet them.
+                if (type.where != nullptr && !e.safe) {
+                    emitWhere(type, "the value cast to " + e.type.name, e);
+                } else if (type.where != nullptr) {
+                    const int isNull = emitJump(Op::JumpIfNull);
+                    emit(Op::Dup);
+                    emitWhereTest(type, e);
+                    const int unmet = emitJump(Op::JumpIfFalse);
+                    const int met = emitJump(Op::Jump);
+                    patchJump(unmet);
+                    emit(Op::Pop);
+                    emit(Op::Null);
+                    patchJump(met);
+                    patchJump(isNull);
+                }
                 break;
             }
 
@@ -7934,6 +8196,16 @@ private:
                     emit(Op::Pop);
                     emit(Op::True);
                 }
+                if (type.where != nullptr) {
+                    // Of the type, and meeting its conditions (D192).
+                    const int notOfIt = emitJump(Op::JumpIfFalse);
+                    emit(Op::GetLocal, slotOf(subject));
+                    emitWhereTest(type, condition.type);
+                    const int done = emitJump(Op::Jump);
+                    patchJump(notOfIt);
+                    emit(Op::False);
+                    patchJump(done);
+                }
                 break;
             }
             case WhenCondition::Kind::In:
@@ -8028,6 +8300,7 @@ private:
     // checker's globalPastReceiver): compiled as one, not looked for on the object as it runs.
     bool globalPastReceiver(const Node& at) const { return session_.checker != nullptr && session_.checker->globalPastReceiver(at); }
     bool typeName_ = false;  // emitGet reading a type's name (emitTypeName)
+    bool whereScope_ = false;  // compiling a type's condition in place (emitWhereMet)
 
     void compileNamedCall(const CallExpr& e) {
         int toEnd = -1;
@@ -8204,6 +8477,7 @@ private:
             return;
         }
         Op change = e.increment ? Op::Add : Op::Sub;
+        const TypeSpec entering = whereOfTarget(*e.target);  // (D192)
 
         switch (e.target->kind) {
             case ExprKind::Name: {
@@ -8216,6 +8490,7 @@ private:
                     emit(Op::Const, intConstant(1));
                     line_ = e.line;
                     emit(change);
+                    emitWhere(entering, whereTargetName(*e.target), e);
                     emit(Op::SetOwn, ownName(target.name));
                     break;
                 }
@@ -8224,6 +8499,7 @@ private:
                 emit(Op::Const, intConstant(1));
                 line_ = e.line;
                 emit(change);
+                emitWhereUnlessLocal(entering, target, e);
                 emitSet(target.name, target);
                 endNullSafe(skip, 0);
                 break;
@@ -8240,6 +8516,7 @@ private:
                 const int skip = beginNullSafe(e.nullSafe);
                 emit(Op::Const, intConstant(1));
                 emit(change);
+                emitWhere(entering, whereTargetName(*e.target), e);
                 emit(ownMember(*target.object, target.name) ? Op::SetOwn : Op::SetProp, memberName(*target.object, target.name));
                 endNullSafe(skip, 1);
                 if (toEnd >= 0) patchJump(toEnd);
@@ -8388,11 +8665,13 @@ private:
         bool compound = e.op != TokenType::Eq;
         // `target .= member`: the member is asked of the value already on the stack (D156).
         const bool dotEq = e.op == TokenType::DotEq;
+        // A field or global of a type with conditions: the value held to them as it enters (D192).
+        const TypeSpec entering = whereOfTarget(*e.target);
 
         switch (e.target->kind) {
             case ExprKind::Name: {
                 const auto& target = static_cast<const NameExpr&>(*e.target);
-                if (!compound && session_.checker != nullptr && session_.checker->buildsInPlace(e)) {
+                if (!compound && entering.where == nullptr && session_.checker != nullptr && session_.checker->buildsInPlace(e)) {
                     // `bounds = Rect(...)` in a method: the field, inside the object, is where the
                     // result goes (M6.6 part 5).
                     emit(Op::GetLocal, 0);
@@ -8415,6 +8694,7 @@ private:
                         compileExprFor(*e.value, declaredTypeOf(target.name));
                         line_ = e.line;
                     }
+                    emitWhere(entering, whereTargetName(*e.target), e);
                     emit(Op::SetOwn, ownName(target.name));
                     break;
                 }
@@ -8436,6 +8716,7 @@ private:
                 }
                 line_ = e.line;
                 if (compound && !dotEq) emit(typedOp(binaryOp(e.op), e));
+                emitWhereUnlessLocal(entering, target, e);
                 emitSet(target.name, target);
                 if (session_.checker != nullptr && session_.checker->keepsPlace(e)) {
                     VarInfo info;
@@ -8459,7 +8740,7 @@ private:
                 // `object?.field = value` does nothing, and works nothing out, with no object.
                 int toEnd = target.safe ? emitJump(Op::JumpIfNull) : -1;
                 const bool own = ownMember(*target.object, target.name);
-                if (!compound && session_.checker != nullptr && session_.checker->buildsInPlace(e)) {
+                if (!compound && entering.where == nullptr && session_.checker != nullptr && session_.checker->buildsInPlace(e)) {
                     // `comp.bounds = Rect(...)`: the field, inside the object, is where the result
                     // goes (M6.6 part 5).
                     emit(Op::Dup);
@@ -8478,6 +8759,7 @@ private:
                 else compileExprFor(*e.value, declaredTypeOf(*e.target));
                 line_ = e.line;
                 if (compound && !dotEq) emit(typedOp(binaryOp(e.op), e));
+                emitWhere(entering, whereTargetName(*e.target), e);
                 emit(own ? Op::SetOwn : Op::SetProp, memberName(*target.object, target.name));
                 endNullSafe(skip, 1);
                 if (toEnd >= 0) patchJump(toEnd);

@@ -119,7 +119,19 @@ std::vector<StmtPtr> Parser::parseProgram() {
         skipSemicolons();
         if (check(TokenType::Eof)) return statements;
         statements.push_back(declaration());
+        for (StmtPtr& made : besides_) {
+            made->visibility = statements.back()->visibility;  // as the type's: private type, private check
+            statements.push_back(std::move(made));
+        }
+        besides_.clear();
     }
+}
+
+// A `type ... where` (D192) inside a block or a class: its check is a function of the file.
+void Parser::noneBesides(const Stmt& s) {
+    if (besides_.empty()) return;
+    besides_.clear();
+    throw CompileError(file_, s.line, s.col, "a type with a condition, type Name = T where ..., is declared at the top of a file", false);
 }
 
 // Parses a token stream holding exactly one expression (a string interpolation).
@@ -344,10 +356,87 @@ StmtPtr Parser::declaration() {
                 const Token& name = advance();
                 auto s = node<TypeAliasStmt>(name);
                 s->name = name.text;
+                const size_t paramsStart = p_;
                 if (check(TokenType::Lt)) s->typeParams = typeParameters();
+                const size_t paramsEnd = p_;
                 TypeParamScope typeParamsInReach(*this, s->typeParams);
                 expect(TokenType::Eq, "'=' and the type it names");
+                const size_t targetStart = p_;
                 s->target = typeExpression();
+                const size_t targetEnd = p_;
+                // `type Board = Grid<int> where width == 9 and height == 9` (D192): the values of
+                // the type that meet the condition, checked where a value enters it. The condition
+                // reads the value's members bare, or the value as `it`; it is made a function,
+                // fun __where_Board(it : Grid<int>) : bool => with(it) { width == 9 and ... }.
+                if (check(TokenType::Identifier) && peek().text == "where" &&
+                    (!peek().newlineBefore || (peekNext().type != TokenType::Eq && peekNext().type != TokenType::LParen &&
+                                               peekNext().type != TokenType::Dot && !peekNext().newlineBefore))) {
+                    const Token& where = advance();
+                    const size_t conditionStart = p_;
+                    expression();
+                    const size_t conditionEnd = p_;
+                    for (size_t i = conditionStart; i < conditionEnd; i++) {
+                        const Token& t = toks_[i];
+                        const bool tight = i == conditionStart || t.type == TokenType::RParen || t.type == TokenType::RBracket ||
+                                           t.type == TokenType::DotDot || t.type == TokenType::DotDotLt ||
+                                           toks_[i - 1].type == TokenType::DotDot || toks_[i - 1].type == TokenType::DotDotLt ||
+                                           t.type == TokenType::Comma || t.type == TokenType::Dot || t.type == TokenType::QuestionDot ||
+                                           toks_[i - 1].type == TokenType::LParen || toks_[i - 1].type == TokenType::LBracket ||
+                                           toks_[i - 1].type == TokenType::Dot || toks_[i - 1].type == TokenType::QuestionDot ||
+                                           (t.type == TokenType::LParen && toks_[i - 1].type == TokenType::Identifier);
+                        if (!tight) s->whereText += " ";
+                        s->whereText += t.text;
+                    }
+                    s->whereFunction = "__where_" + s->name;
+                    madeTokens_.push_back(std::make_unique<std::vector<Token>>());
+                    std::vector<Token>& made = *madeTokens_.back();
+                    auto add = [&](TokenType type, const char* text) {
+                        Token t;
+                        t.type = type;
+                        t.text = text;
+                        t.line = where.line;
+                        t.col = where.col;
+                        made.push_back(std::move(t));
+                    };
+                    auto copy = [&](size_t from, size_t to) {
+                        for (size_t i = from; i < to; i++) {
+                            made.push_back(toks_[i]);
+                            if (i == from) made.back().newlineBefore = false;
+                        }
+                    };
+                    add(TokenType::Fun, "fun");
+                    made.back().newlineBefore = true;
+                    copy(paramsStart, paramsEnd);
+                    add(TokenType::Identifier, "");
+                    made.back().text = s->whereFunction;
+                    add(TokenType::LParen, "(");
+                    add(TokenType::Identifier, "it");
+                    add(TokenType::Colon, ":");
+                    copy(targetStart, targetEnd);
+                    add(TokenType::RParen, ")");
+                    add(TokenType::Colon, ":");
+                    add(TokenType::Identifier, "bool");
+                    add(TokenType::Arrow, "=>");
+                    add(TokenType::Identifier, "with");
+                    add(TokenType::LParen, "(");
+                    add(TokenType::Identifier, "it");
+                    add(TokenType::RParen, ")");
+                    add(TokenType::LBrace, "{");
+                    copy(conditionStart, conditionEnd);
+                    add(TokenType::RBrace, "}");
+                    add(TokenType::Eof, "");
+                    Parser inner(made, file_);
+                    std::vector<StmtPtr> check = inner.parseProgram();
+                    if (check.size() == 1 && check[0]->kind == StmtKind::Function) {
+                        FunctionDecl& fn = *static_cast<FunctionStmt&>(*check[0]).fn;
+                        // Its body's tokens are not the file's: the condition is among the type's,
+                        // in the file's skeleton, so that a file it is put in place in is compiled
+                        // again when it changes.
+                        fn.bodyFrom = fn.bodyTo = 0;
+                        s->whereDecl = &fn;
+                    }
+                    for (StmtPtr& c : check) besides_.push_back(std::move(c));
+                }
                 return s;
             }
             // `lazy val x = ...` (D37); `lateinit` is for a class's fields (D36).
@@ -1946,6 +2035,7 @@ std::unique_ptr<BlockStmt> Parser::block() {
         skipSemicolons();
         if (check(TokenType::RBrace) || check(TokenType::Eof)) break;
         b->statements.push_back(declaration());
+        noneBesides(*b->statements.back());
     }
     expect(TokenType::RBrace, "'}'");
     return b;

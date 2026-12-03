@@ -1346,6 +1346,7 @@ struct Checker::Impl {
     // arguments written there, and the type it names written out for the compiler.
     std::unordered_map<const TypeAnnotation*, std::unique_ptr<TypeAnnotation>> aliasExpansions;
     std::unordered_set<const TypeAliasStmt*> aliasBusy;
+    std::unordered_map<const TypeAnnotation*, std::vector<WhereCheck>> whereUses;  // whereChecks (D192)
 
     Type expandAlias(const GlobalSym& g, const TypeAnnotation& a, Unit& u) {
         const TypeAliasStmt& alias = *g.alias;
@@ -1359,6 +1360,14 @@ struct Checker::Impl {
             report(a, alias.name + " takes " + std::to_string(alias.typeParams.size()) + " type argument" +
                           (alias.typeParams.size() == 1 ? "" : "s") + ", not " + std::to_string(a.args.size()));
         Type t = subst(resolve(alias.target, *g.aliasUnit), env);
+        // Its conditions (D192): those of a type it names, then its own.
+        if (whereUses.find(&a) == whereUses.end()) {
+            std::vector<WhereCheck> checks;
+            if (auto inner = whereUses.find(&alias.target); inner != whereUses.end()) checks = inner->second;
+            if (!alias.whereFunction.empty())
+                checks.push_back(WhereCheck{&alias, g.aliasUnit->ns, g.aliasUnit->fileKey, alias.visibility == 2});
+            if (!checks.empty()) whereUses[&a] = std::move(checks);
+        }
         if (aliasExpansions.find(&a) == aliasExpansions.end()) {
             auto expanded = std::make_unique<TypeAnnotation>(writtenOut(alias.target, alias, a.args, *g.aliasUnit));
             expanded->nullable = expanded->nullable || a.nullable;
@@ -5222,6 +5231,7 @@ struct Checker::Impl {
                 checkValueFieldWrite(*i.target);
                 checkClassValWrite(*i.target);
                 if (FieldInfo* p = propertyAssigned(*i.target)) noteAccessor(p, true, *i.target);
+                noteFieldWrite(*i.target);
                 const Expr* const before = assigning;
                 if (i.target->kind == ExprKind::Member) assigning = i.target.get();
                 Type t = expr(*i.target);
@@ -5669,7 +5679,10 @@ struct Checker::Impl {
         }
         if (ClassInfo* k = localClass(n.name)) return k->isObject ? classType(k) : unknownType();
         bool escape = false;
-        if (const Type* t = onReceivers(n.name, escape)) return *t;
+        if (const Type* t = onReceivers(n.name, escape)) {
+            if (receiverHitFirst && silent == 0) innermostReceiverReads.insert(&n);
+            return *t;
+        }
         if (escape) return unknownType();
         if (ctx != nullptr && ctx->cls != nullptr) {
             if (!ctx->isStatic) {
@@ -5748,7 +5761,49 @@ struct Checker::Impl {
     // A name looked for on the objects the code runs on, innermost first. Sets `escape` when
     // one of them is not known well enough to say the name is not its.
     std::unique_ptr<Type> receiverHit;
+    // Bare names read as a field or a getter of the innermost object a block runs on, as its
+    // declared type says (D192: a type's condition, `where width == 9`).
+    std::unordered_set<const Node*> innermostReceiverReads;
+    // Fields and global variables given values, with the types written for them (fieldWritten).
+    std::unordered_map<const Expr*, const TypeAnnotation*> fieldWrites;
+
+    // A field, a static field or a global variable. A name that is a local may be noted too, as
+    // the global of its name: the compiler, which knows its locals, holds only those it does not
+    // find among them to the conditions.
+    void noteFieldWrite(const Expr& target) {
+        FieldInfo* f = propertyAssigned(target);
+        if (f == nullptr && target.kind == ExprKind::Member) {
+            const auto& m = static_cast<const MemberExpr&>(target);
+            if (m.object->kind == ExprKind::Name)
+                if (ClassInfo* k = findLocal(static_cast<const NameExpr&>(*m.object).name) == nullptr ? classNamed(static_cast<const NameExpr&>(*m.object).name) : nullptr)
+                    f = staticNamed(k, m.name, false);
+        }
+        if (f == nullptr && target.kind == ExprKind::Name) {
+            const auto& n = static_cast<const NameExpr&>(target);
+            if (ctx != nullptr && ctx->cls != nullptr) f = staticNamed(ctx->cls, n.name, true);
+            if (f == nullptr)
+                if (const GlobalSym* g = findGlobal(*unit, n.name)) f = g->var;
+        }
+        if (f == nullptr) return;
+        const TypeAnnotation* written = f->decl != nullptr && f->decl->type.present() ? &f->decl->type
+                                        : f->header != nullptr && f->header->type.present() ? &f->header->type
+                                                                                            : nullptr;
+        if (written != nullptr) fieldWrites[&target] = written;
+    }
+
+    // The static field `name` of class k or a class above it; with `outer`, or of a class k is in.
+    static FieldInfo* staticNamed(ClassInfo* k, const std::string& name, bool outer) {
+        for (ClassInfo* around = k; around != nullptr; around = outer ? around->outer : nullptr)
+            for (ClassInfo* c = around; c != nullptr; c = c->superclass) {
+                auto s = c->statics.find(name);
+                if (s != c->statics.end()) return s->second;
+            }
+        return nullptr;
+    }
+    bool receiverHitFirst = false;  // onReceivers' hit was on the innermost such object
+
     const Type* onReceivers(const std::string& name, bool& escape) {
+        receiverHitFirst = true;
         for (FnCtx* c = ctx; c != nullptr; c = c->isLambda ? c->parent : nullptr) {
             if (c->isLambda && c->receiverUnknown) {
                 escape = true;
@@ -5792,6 +5847,7 @@ struct Checker::Impl {
                 escape = true;
                 return nullptr;
             }
+            receiverHitFirst = false;  // looked for on this one, which lacks it: further out
             if (!c->isLambda) break;
         }
         return nullptr;
@@ -7055,6 +7111,7 @@ struct Checker::Impl {
         checkValueFieldWrite(*a.target);
         checkClassValWrite(*a.target);
         if (FieldInfo* p = propertyAssigned(*a.target)) noteAccessor(p, true, *a.target);
+        noteFieldWrite(*a.target);
         struct Restore {
             const Node*& at;
             const Node* saved;
@@ -13161,6 +13218,23 @@ size_t Checker::inheritedDataFields(const ClassStmt& cls) {
 const TypeAnnotation* Checker::aliasExpansion(const TypeAnnotation& use) const {
     auto found = impl_->aliasExpansions.find(&use);
     return found == impl_->aliasExpansions.end() ? nullptr : found->second.get();
+}
+
+bool Checker::readsInnermostReceiver(const Node& name) const { return impl_->innermostReceiverReads.count(&name) != 0; }
+
+const TypeAnnotation* Checker::fieldWritten(const Expr& target) const {
+    auto found = impl_->fieldWrites.find(&target);
+    return found == impl_->fieldWrites.end() ? nullptr : found->second;
+}
+
+bool Checker::bodyChecked(const FunctionDecl& fn) const {
+    auto found = impl_->funcOf.find(&fn);
+    return found != impl_->funcOf.end() && found->second->unit != nullptr && !found->second->unit->skipBodies;
+}
+
+const std::vector<WhereCheck>* Checker::whereChecks(const TypeAnnotation& use) const {
+    auto found = impl_->whereUses.find(&use);
+    return found == impl_->whereUses.end() ? nullptr : &found->second;
 }
 
 const std::string* Checker::kindName(const Node& at) const {

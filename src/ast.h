@@ -605,6 +605,13 @@ struct TypeAliasStmt : Stmt {
     std::string name;
     std::vector<TypeParam> typeParams;
     TypeAnnotation target;
+    // `type Board = Grid<int> where width == 9 and height == 9` (D192): the condition as written,
+    // and the function the parser made of it, `fun __where_Board(it : Grid<int>) : bool =>
+    // with(it) { width == 9 and height == 9 }`, declared beside the type and called where a
+    // value enters it. Empty for a plain name.
+    std::string whereText;
+    std::string whereFunction;
+    const FunctionDecl* whereDecl = nullptr;
     TypeAliasStmt() : Stmt(StmtKind::TypeAlias) {}
 };
 

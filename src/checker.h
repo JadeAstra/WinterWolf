@@ -40,6 +40,16 @@ struct ConstValue {
 };
 
 // One mistake the type checker found.
+// A condition a type named with `type ... where` holds its values to (D192): the type, and where
+// the function made of its condition is a global (its folder's namespace, or its file's own
+// names for a private type).
+struct WhereCheck {
+    const TypeAliasStmt* alias = nullptr;
+    Namespace* ns = nullptr;
+    std::string fileKey;
+    bool isPrivate = false;
+};
+
 struct CheckDiagnostic {
     std::string file;
     int line = 0;
@@ -179,6 +189,17 @@ public:
     // A type written with a name `type` gave it (D41): the type it names, written out, for the
     // checks made when the program runs; null for any other.
     const TypeAnnotation* aliasExpansion(const TypeAnnotation& use) const;
+    // The conditions a value meets where it enters a type written there (D192): the type's own,
+    // after those of a type it names in turn; null for a type with none.
+    const std::vector<WhereCheck>* whereChecks(const TypeAnnotation& use) const;
+    // Whether a function's body was checked this time (its file is not one put back unchecked,
+    // D145), so that the compiler may put it in place.
+    bool bodyChecked(const FunctionDecl& fn) const;
+    // A bare name read as a field or getter of the innermost object a block runs on.
+    bool readsInnermostReceiver(const Node& name) const;
+    // The written type of the field or global variable an assignment or ++ gives a value, for
+    // the conditions of a `type ... where` it may name (D192). Null for a local, or none written.
+    const TypeAnnotation* fieldWritten(const Expr& target) const;
 
     // A data class extending a data class (D65): how many of its header's fields are its
     // parent's, which it starts with; 0 for any other class.

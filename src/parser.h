@@ -18,6 +18,11 @@ public:
 
 private:
     const std::vector<Token>& toks_;
+    // The function a `type ... where` declares beside it (D192), made from tokens of its own:
+    // parseProgram puts it after the type.
+    std::vector<StmtPtr> besides_;
+    std::vector<std::unique_ptr<std::vector<Token>>> madeTokens_;
+    void noneBesides(const Stmt& s);
     std::string file_;
     size_t p_ = 0;
     int depth_ = 0;
