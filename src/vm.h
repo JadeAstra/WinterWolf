@@ -1700,6 +1700,7 @@ private:
     static void* boxForRegion(void* vm, const void* cls);
     static void* objectForRegion(void* vm, const void* plan);  // (emitter plan part 8)
     static bool fitsForRegion(void* vm, const void* field, const void* value);
+    static uint64_t fieldSeenForRegion(void* vm, const void* object, const void* name, void* cache);
     static bool addForRegion(void* vm, void* list, const void* value);
     static bool roomForRegion(void* vm, const void* list);
     static int findForRegion(const void* table, const void* key, void* out);

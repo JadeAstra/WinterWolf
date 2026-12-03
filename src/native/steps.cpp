@@ -78,6 +78,7 @@ struct Shared {  // native.h's RegionShared
     const int32_t* pendingEnums;
     int (*textOrder)(const void* a, const void* b, int64_t op) noexcept;
     int64_t (*textHash)(const void* s) noexcept;
+    uint64_t (*fieldSeen)(void* vm, const void* object, const void* name, void* cache) noexcept;
 };
 struct Ctx {  // native.h's RegionContext, its words typed as the steps read them
     const volatile uint8_t* attention;
@@ -104,7 +105,7 @@ static_assert(sizeof(Ctx) == sizeof(RegionContext) && offsetof(Ctx, t) == offset
                   offsetof(Ctx, globals) == offsetof(RegionContext, globals) && offsetof(Ctx, upvalues) == offsetof(RegionContext, upvalues) &&
                   offsetof(Ctx, leftCount) == offsetof(RegionContext, leftCount) && offsetof(Shared, fitsField) == offsetof(RegionShared, fitsField) && offsetof(Shared, units) == offsetof(RegionShared, units) && offsetof(Ctx, regs) == offsetof(RegionContext, regs) && offsetof(Ctx, kept) == offsetof(RegionContext, kept) &&
                   offsetof(Ctx, shared) == offsetof(RegionContext, shared) && sizeof(Shared) == sizeof(RegionShared) &&
-                  offsetof(Shared, textHash) == offsetof(RegionShared, textHash),
+                  offsetof(Shared, textHash) == offsetof(RegionShared, textHash) && offsetof(Shared, fieldSeen) == offsetof(RegionShared, fieldSeen),
               "steps.cpp's Ctx is native.h's RegionContext");
 
 // The frame a step runs on: its slots, its own constants, and the registers as the region left
@@ -2183,7 +2184,14 @@ STENCIL(chkbyk) {
 INLINE uint8_t* fieldAt(const Slot& s, Frame base, bool change, uint64_t& seen) {
     if (s.kind != kKindObj || s.p[kObjType] != kTypeInstance) return nullptr;
     seen = *reinterpret_cast<const volatile uint64_t*>(ww_ki);
-    if (static_cast<uint32_t>(seen >> 32) != word<uint32_t>(s.p + kInstShape)) return nullptr;
+    if (static_cast<uint32_t>(seen >> 32) != word<uint32_t>(s.p + kInstShape)) {
+        // Another layout than the cache saw (an object of another class, a subclass): where the step knows the
+        // field's name (ww_ret), a read finds it in this one as the VM would, the cache made for it (fieldSeen). A
+        // narrow field's word (the top bit) the VM's each time.
+        if (change || ww_ret == 0 || (seen >> 63) != 0 || ctx->shared->fieldSeen == nullptr) return nullptr;
+        seen = ctx->shared->fieldSeen(ctx->vm, s.p, reinterpret_cast<const void*>(ww_ret), reinterpret_cast<void*>(ww_ki));
+        if (seen == 0 || static_cast<uint32_t>(seen >> 32) != word<uint32_t>(s.p + kInstShape)) return nullptr;
+    }
     const uint8_t core = s.p[kObjCore];
     if (change ? core != ctxCore(base) : (core != 0 && core != ctxCore(base))) return nullptr;
     return const_cast<uint8_t*>(s.p) + ((seen >> 16) & 0xFFFF);

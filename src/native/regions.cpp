@@ -3183,6 +3183,7 @@ struct Region {
                         l->slot = obj;
                         l->ki = cacheAddress(u16(x, 2));
                         l->field = name.isObjType(ObjType::String) ? asString(name) : nullptr;
+                        l->ret = static_cast<int64_t>(reinterpret_cast<intptr_t>(l->field));
                         c.leaves(*l);
                         c.write(top - 1, made);
                         if (cls < 0) noteFact(s, top - 1, [&](Fact& f) { f.from = c.i; });
@@ -3199,6 +3200,7 @@ struct Region {
                     l.slot2 = top - 1;
                     l.ki = cacheAddress(u16(x, 2));
                     l.field = name.isObjType(ObjType::String) ? asString(name) : nullptr;
+                    l.ret = static_cast<int64_t>(reinterpret_cast<intptr_t>(l.field));
                     c.leaves(l);
                     c.write(top - 1, K{kMem});
                     noteFact(s, top - 1, [&](Fact& f) { f.from = c.i; });
@@ -3656,6 +3658,7 @@ struct Region {
                 l->slot = obj;
                 l->ki = cache;
                 l->field = slowName(i32(x, 6));
+                l->ret = static_cast<int64_t>(reinterpret_cast<intptr_t>(l->field));  // (a read of another layout found by name: fieldAt)
                 // What the field was seen to hold, for the object's own facts, read before the
                 // destination is written (it may be the object's slot).
                 Value field;
@@ -4391,6 +4394,39 @@ struct Region {
         }
     }
 
+    // From way in e, on its one path (a plain jump forward followed; a test, a jump back or anything not known ends
+    // the look: more may be done), at most two steps of the region's own before it leaves for the VM: an island
+    // (not a call the SSA tier makes itself, which stays in native code) or a jump out.
+    bool littleBeforeLeaving(int e) const {
+        int work = 0;
+        size_t i = static_cast<size_t>(e);
+        for (int seen = 0; seen < 16; seen++) {
+            if (i >= ins.size() || !in[i].known) return false;
+            const Result& r = results[i];
+            if (r.island) return calls.count(static_cast<int>(i)) == 0 && likelyCalls.count(static_cast<int>(i)) == 0;
+            int to = -1;
+            for (const LOp& l : r.ops) {
+                if (l.stem == "jump" && l.jumpExit >= 0) return work <= 2;
+                if (l.jumpTo >= 0 || l.jumpExit >= 0) {
+                    if (l.stem != "jump") return false;
+                    to = l.jumpTo;
+                } else if (l.stem != "movi" && l.stem != "movf") {
+                    work++;
+                }
+            }
+            if (work > 2) return false;
+            if (to >= 0) {
+                if (to <= static_cast<int>(i)) return false;
+                i = static_cast<size_t>(to);
+            } else if (!r.fallsThrough) {
+                return false;
+            } else {
+                i++;
+            }
+        }
+        return false;
+    }
+
     void analyse(int headTop) {
         maybeNullFacts = &maybeNull;
         entries = {0};
@@ -4483,6 +4519,13 @@ struct Region {
         // region, made as to a way in, still write back and load: so it may stay one.)
         for (auto e = entries.begin(); e != entries.end();) {
             if (*e != 0 && (!in[static_cast<size_t>(*e)].known || results[static_cast<size_t>(*e)].island)) e = entries.erase(e);
+            else ++e;
+        }
+        // Nor where the region would do next to nothing before its next way out (2026-12-03: toww's runFast, a bool
+        // set before a TRY_BEGIN, a field read before a call, each guest instruction): the VM does that little itself
+        // and goes on into the region where it next comes back; a way in and out costs more than a step or two.
+        for (auto e = entries.begin(); e != entries.end();) {
+            if (*e != 0 && !seeds.count(*e) && littleBeforeLeaving(*e)) e = entries.erase(e);
             else ++e;
         }
         if (results[0].island) refuse("its first instruction is the VM's");
@@ -5020,10 +5063,74 @@ struct Region {
             look.stem = std::string(changes ? "lookpw" : "lookp") + (source >= 0 ? "" : "h");
             look.slot = source >= 0 ? source : -2 - source;
             look.ki = l.ki;  // the place's cache: where the field is in an object of its layout
+            if (!changes) look.ret = static_cast<int64_t>(reinterpret_cast<intptr_t>(l.field));  // (its name, for another layout: fieldAt)
             look.slot2 = found->second;
             prologue.push_back(look);
             return found->second;
         };
+        // Where the VM comes back into the region (relookAtWays), each way in looks at every field held again: one
+        // read fewer times than the region is come back into costs more than its reads would (2026-12-03: toww's
+        // runFast, four ways in each guest instruction, thirteen fields held, 1.05 s to 1.43). There a field is held
+        // only where that pays: read more often than the region has ways back in, or in a loop with no way out to
+        // the VM in it, or one whose object a list step in such a loop reads, or that another held field is of.
+        std::set<size_t> worth;
+        size_t ways = 0;
+        if (relookAtWays) {
+            for (size_t i = 0; i < ins.size(); i++)
+                if (in[i].known && results[i].island && !results[i].ends) ways++;
+            std::vector<bool> calm(ins.size(), false);
+            for (size_t e = 0; e < ins.size(); e++) {
+                if (!in[e].known || ins[e].op != Op::Loop || results[e].ops.empty()) continue;
+                const int h = results[e].ops.back().jumpTo;
+                if (h < 0 || static_cast<size_t>(h) >= e) continue;
+                bool none = true;
+                for (size_t i = static_cast<size_t>(h); i <= e && none; i++) none = !(in[i].known && results[i].island);
+                if (none)
+                    for (size_t i = static_cast<size_t>(h); i <= e; i++) calm[i] = true;
+            }
+            auto listStep = [](const std::string& s) {
+                return s.rfind("idx", 0) == 0 || s.rfind("push", 0) == 0 || s == "setf" || s == "setwi" || s == "setwb" || s == "setbool" ||
+                       s == "setsm" || s == "iref" || s == "iterref" || s == "placei";
+            };
+            std::set<int> listsOf;  // getpv's instructions whose value a list step in a calm loop reads
+            for (size_t i = 0; i < ins.size(); i++) {
+                if (!in[i].known || !calm[i]) continue;
+                for (const LOp& l : results[i].ops)
+                    if (listStep(l.stem))
+                        if (const Fact* known = factOf(in[i], static_cast<int>(l.slot)); known != nullptr && known->from >= 0) listsOf.insert(known->from);
+            }
+            // As the pass below holds them, each (source, field) and the instructions reading it, all held.
+            std::map<std::pair<int, std::string>, int> index;
+            std::vector<std::vector<size_t>> readers;
+            std::vector<bool> pays;
+            std::vector<int> of;  // the field held this one is of, or -1
+            for (size_t i = 0; i < ins.size(); i++) {
+                if (!in[i].known) continue;
+                for (const LOp& l : results[i].ops) {
+                    if (l.stem != "getpi" && l.stem != "getpf" && l.stem != "getpv") continue;
+                    if (l.field == nullptr || writes(l.field)) continue;
+                    const int source = sourceOf(i, l);
+                    if (source == -1) continue;
+                    const auto [at, added] = index.emplace(std::make_pair(source, l.field->utf8()), static_cast<int>(index.size()));
+                    if (added) {
+                        readers.emplace_back();
+                        pays.push_back(false);
+                        of.push_back(source <= -2 ? -2 - source : -1);
+                    }
+                    const int k = at->second;
+                    readers[static_cast<size_t>(k)].push_back(i);
+                    if (calm[i] || (l.stem == "getpv" && listsOf.count(static_cast<int>(i)))) pays[static_cast<size_t>(k)] = true;
+                    if (l.stem == "getpv") heldBy[static_cast<int>(i)] = k;
+                }
+            }
+            for (size_t k = readers.size(); k-- > 0;) {
+                if (readers[k].size() > ways) pays[k] = true;
+                if (pays[k] && of[k] >= 0) pays[static_cast<size_t>(of[k])] = true;
+            }
+            for (size_t k = 0; k < readers.size(); k++)
+                if (pays[k]) worth.insert(readers[k].begin(), readers[k].end());
+            heldBy.clear();
+        }
         for (size_t i = 0; i < ins.size(); i++) {
             if (!in[i].known) continue;
             for (LOp& l : results[i].ops) {
@@ -5034,6 +5141,7 @@ struct Region {
                     changed[l.field->utf8()].emplace_back(&l, sourceOf(i, l));
                     continue;
                 }
+                if (relookAtWays && !worth.count(i)) continue;
                 const int source = sourceOf(i, l);
                 if (source == -1) continue;
                 const int k = holding(source, l, false);
@@ -5048,7 +5156,7 @@ struct Region {
             const int source = steps[0].second;
             bool one = source != -1;
             for (const auto& [l, s] : steps) one = one && s == source;
-            if (!one) continue;
+            if (!one || (relookAtWays && steps.size() <= ways)) continue;
             const int k = holding(source, *steps[0].first, true);
             if (k < 0) continue;
             for (auto& [l, s] : steps) {
@@ -9683,6 +9791,7 @@ std::vector<std::pair<uint32_t, void*>> make(Region& r, std::vector<std::string>
         st.slot = l.slot;
         st.ki = l.ki;
         st.slot2 = l.slot2;
+        st.ret = l.ret;  // (a field's name: lookp in an object of another layout, fieldAt)
     }
     loads(a, r, 0, names, leaveAt(0));
     for (const LOp& l : r.headOps) {
@@ -9780,6 +9889,7 @@ std::vector<std::pair<uint32_t, void*>> make(Region& r, std::vector<std::string>
                 st.slot = l.slot;
                 st.ki = l.ki;
                 st.slot2 = l.slot2;
+                st.ret = l.ret;
             }
         loads(a, r, e, names, leaveAt(e));
         add("jump").jump = labels[static_cast<size_t>(e)];

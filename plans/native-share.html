@@ -89,6 +89,7 @@ h4 { font-size: 1rem; margin: 18px 0 8px; }
 <li><a href="#ns-share">Step 1: the share per program</a></li>
 <li><a href="#ns-why">Step 1: what keeps code in the VM</a></li>
 <li><a href="#ns-done">Step 2: what is done</a></li>
+<li><a href="#ns-done2">Step 2, second round: fields of several classes</a></li>
 <li><a href="#ns-next">Step 2: what is next</a></li>
 </ul></nav>
 
@@ -174,11 +175,29 @@ h4 { font-size: 1rem; margin: 18px 0 8px; }
 </table></div>
 <p>Made now: <code>keepFew</code>, <code>__colorFlood</code> (537 instructions), <code>__acrossRow</code>, <code>lineFile</code>; toww's <code>runFast</code> (290 instructions), <code>EFlags.zero</code>, <code>EFlags.lazyAux</code>, <code>MathType.calculateCarry</code> and <code>calculateOverflow</code>, <code>StaticTranslator.decodeOpcodeImpl</code>, <code>evalCondition</code>, <code>carryInFor</code>; Snippy's <code>PySet.addEntry</code> and <code>PyScope.outer</code>. toww's time barely moves: see the first item below. Timed against 0.9.5163 built the same way (the best of three, alternating): every other benchmark and kernel within its spread; <code>making.ww</code>'s object kept in a field 1 to 2% slower with the same native code (the VM's or the collector's place). The profiler's note of what a thread is doing is set around <code>VM::run</code>'s body (<code>VM::runHere</code>), not in it: a guard object in it cost 3 to 6% on <code>bench/calls.ww</code>, the VM alone too.</p>
 
+<h2 id="ns-done2">Step 2, second round (0.9.5166): fields of objects of several classes</h2>
+<p>toww's <code>runFast</code> region missed at <code>prev.succLinear</code> and <code>op.dead</code> whenever the <code>Instruction</code>'s class changed (the place's cache holds one shape), and was dropped. Mended, and what keeping it then showed:</p>
+<ol>
+<li><strong>A field read of an object of another layout</strong> (emitted <code>getpi</code>, <code>getpf</code>, <code>getpv</code>, and the C++ looks <code>lookp</code>, <code>lookph</code>) now asks the VM for that object's class's word (<code>RegionShared::fieldSeen</code>, <code>VM::fieldSeenForRegion</code>: a value in its slot, or a number kept as its payload alone, as <code>GET_PROP</code> remembers it; a narrow field, a property or a restricted name stays the VM's), keeps it in the place's cache and reads on, in native code. The field's name rides in the step's <code>ret</code>; the region's prologue copies (at its start and at each way back in) now carry it too.</li>
+<li><strong>Fields held only where that pays.</strong> Kept, the region looked at its 13 held fields again at each of its four ways back in a guest instruction, through C++ steps: 1.05 s (the VM alone) to 1.43. Where the VM comes back into a region, a field is now held only if it is read more often than the region has ways back in, or in a loop with no way out to the VM, or holds a list such a loop reads, or another held field is of it.</li>
+<li><strong>No way in where next to nothing is done before the next way out</strong> (a bool set before a <code>TRY_BEGIN</code>, a field read before a call): the VM does those few instructions and goes on into the region where it next comes back.</li>
+<li><strong>Made again from what it counted, where its loop's jump back is the VM's.</strong> A first-tier region is made again (by the SSA tier) at its own loop's end after 1000 rounds (<code>loopbackc</code>); <code>runFast</code> leaves before its loop ends, so it never was. Now the times the VM goes in at a region's loop head are counted too, and past 1000 of them, more than its own rounds and with more than its first instruction counted, it is made again there (its frame as at a loop's end). The last condition matters: a loop run by a template counts nothing past its head, and made again from that the kernels' <code>__gatherPixels</code> and <code>__mulAdd</code> missed, were dropped and were made again over and over (shrinkOps 30 to 35 ms) until it was added. <code>runFast</code>, <code>LineList.init</code> and <code>SystemBus.physMatches</code> are made again now.</li>
+<li><strong>What every region of a VM shares</strong> (16 words: functions it calls, the VM's own counters) is set once, not at each way in; toww goes into native code some fourteen times a guest instruction.</li>
+</ol>
+<div class="table"><table>
+<tr><th>What</th><th>0.9.5165</th><th>Now</th></tr>
+<tr><td>toww, 655,359 instructions (the VM alone: 1.05 to 1.09 s)</td><td>1.16 s</td><td>1.14 s</td></tr>
+<tr><td><code>bench/fields.ww</code></td><td>86.1 ms</td><td>71.8 ms</td></tr>
+<tr><td><code>making.ww</code>, made and kept in a field</td><td>56.6 ms</td><td>48.4 ms</td></tr>
+<tr><td>kernel <code>floodOps</code></td><td>388 ms</td><td>355 ms</td></tr>
+</table></div>
+<p>Timed against 0.9.5165 built the same way (the best of three, alternating); every other benchmark and kernel within its spread. toww is still slower with native code than without: it goes in and out of native code some fourteen times a guest instruction (<code>runFast</code> four, <code>physReadByte</code> two, <code>LineList.init</code>, <code>physMatches</code>, <code>readL</code> ...), and each way in and out (registers saved, slots loaded and written back) costs about what the few instructions between save. Native code wins there only once those calls stay in native code.</p>
+
 <h2 id="ns-next">Step 2: what is next</h2>
 <p>Costliest first, as measured:</p>
 <ol>
-<li><strong>Fields and calls on objects of several classes.</strong> A field read checks the object's shape against the one shape the place's cache last saw; toww's <code>Instruction</code> objects are of many classes, so <code>prev.succLinear</code> and <code>op.dead</code> miss whenever the class changes, and past the miss limit <code>runFast</code>'s region is dropped (it is never made again from its counts, so the SSA tier never makes its calls). A field declared in a base class sits at the same place in every subclass: a check by the declaring class (or a cache of a few shapes) would let these through. The calls (<code>R_INVOKE</code> on <code>op.execute</code> and kin) need the same.</li>
-<li><strong>Calls in loop regions.</strong> <code>R_INVOKE</code> and <code>R_CALL</code> are islands in the first tier by design; the SSA tier makes them, but only once a region has counted 1000 times round. Regions that miss early never get there.</li>
+<li><strong>Calls on objects of several classes, and calls in loop regions.</strong> Field reads of several classes are done (0.9.5166); the calls (<code>R_INVOKE</code> on <code>op.isCurrent</code>, <code>op.execute</code> and kin) are islands in the first tier, and the SSA tier makes a call itself only to one class's method. toww's main loop leaves for the VM at each, and each way out and in costs more than what the region does between: a call to one of a few classes made in native code (a check of the class, then that class's region), and <code>CHECK_TYPE</code> and <code>IS</code> in native code, would keep the loop in.</li>
+<li><strong>The SSA tier's regions of short loops entered often</strong> (the kernels' <code>__gatherPixels</code>, made from counts that saw only its head): slower than the first tier's; a region made from counts should check that they saw the loop's body.</li>
 <li><strong>A copy written back on some ways only</strong> (toww's <code>executeOp</code>) and <strong>a copy meeting memory</strong> (Snippy's <code>pyBind</code>, <code>__pyNumberOp</code>): the next refusals uncovered.</li>
 <li><strong>Too little done between what the VM does</strong> (302 loops, most of them Snippy's runtime): these follow from the islands above.</li>
 <li><strong><code>List.sortedBy</code> with a lambda:</strong> C++ calling WinterWolf code for each comparison; a sort in WinterWolf (native code) or a native comparison would remove the round trips.</li>

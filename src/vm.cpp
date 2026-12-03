@@ -8091,6 +8091,32 @@ bool VM::fitsForRegion(void* vm, const void* field, const void* value) {
     return self.matchesType(v, d.type, d.typeClass);
 }
 
+// A field read by a region where the place's cache saw another layout (RegionShared::fieldSeen, 2026-12-03:
+// toww's Instructions, one field read on objects of many classes): the cache made for this object's as GetProp
+// makes it for a plain field (a value in its slot, a number kept as its payload alone, not narrow), and its word;
+// 0 for anything else the VM is to do (a name some class keeps to itself, a property, a field with no value yet).
+uint64_t VM::fieldSeenForRegion(void* vm, const void* object, const void* name, void* cache) {
+    (void)vm;
+    const ObjString* const n = static_cast<const ObjString*>(name);
+    if ((n->restricted & 1) != 0) return 0;  // (CHECK_ACCESS's: the VM's)
+    const ObjInstance* const instance = static_cast<const ObjInstance*>(static_cast<const Obj*>(object));
+    uint64_t seen = 0;
+    if (const int64_t at = instance->fieldIndex(n); at >= 0) {
+        if (instance->fields()[at].kind == ValueKind::Undefined) return 0;
+        const uint64_t from = instance->slotsStart + static_cast<uint64_t>(at) * sizeof(Value);
+        if (from > 0xFFFF) return 0;
+        seen = static_cast<uint64_t>(instance->shape) << 32 | from << 16;
+    } else if (const FieldDecl* decl = instance->declOf(n);
+               decl != nullptr && decl->payload != FieldDecl::NoPayload && decl->payload != FieldDecl::NarrowPayload) {
+        seen = static_cast<uint64_t>(instance->shape) << 32 | static_cast<uint64_t>(sizeof(ObjInstance) + decl->payloadOffset) << 16 |
+               static_cast<uint64_t>(decl->payloadBit) << 8 | 0x80u | decl->payloadValueKind();
+    } else {
+        return 0;
+    }
+    static_cast<std::atomic<uint64_t>*>(cache)->store(seen, std::memory_order_relaxed);
+    return seen;
+}
+
 // A value added to a list for a region (emitter plan part 8, `kept.add(p)`), as the list's add does it, where the VM
 // would check nothing more before it (its own core's, not frozen: guardWrite; no enum name waiting; no section); a
 // packed list's add, which checks its item, left to the VM.
@@ -8446,6 +8472,38 @@ WW_TAIL_FN int VM::nativeEnter(WW_TAIL_PARAMS) {
     if (contextSlot <= 0 || stackEnd_ - base < contextSlot + kNativeContextSlots) region = nullptr;
     uint32_t at = head;
     for (int chained = 0; region != nullptr; chained++) {
+        // A region made first whose loop's jump back is mostly the VM's (2026-12-03: toww's runFast, whose loop ends
+        // past what its region does, leaves before it ends; LineList.init, SystemBus.physMatches): the times the VM
+        // goes in at its first way in, its loop's head, counted; past kCountedRounds of them, more than the times it
+        // went round itself (loopbackc's count), and where it counted what it ran (more than its first instruction),
+        // it is made again from what it counted there, its frame as at a loop's end, taken as gone round so often,
+        // and the VM goes into the new one where it was made at once. (One going round itself once or more each time
+        // it is gone into is made again at its own loop's end, as before. A loop run by a template counts nothing but
+        // its first instruction: made again from that, kernels' short loops (__gatherPixels, __mulAdd) missed where
+        // nothing was counted, were dropped, counted again and made again, over and over, slower.)
+        if (RegionCounts* const counted = region->counts; counted != nullptr && region->first && at == region->head) {
+            uint64_t* const rounds = &counted->runs[counted->at.size()];
+            auto countedMore = [&] {
+                for (size_t i = 1; i < counted->at.size(); i++)
+                    if (counted->runs[i] != 0) return true;
+                return false;
+            };
+            if (++counted->entries % native::layout::kCountedRounds == 0 && rounds[0] < counted->entries && rounds[1] == 0 && !counted->asked && countedMore()) {
+                rounds[0] = counted->entries;
+                rounds[1] = 1;  // (asked once: not again till it is made again, or that dropped)
+                if (remakeCounted(*const_cast<FunctionProto*>(frame->closure->proto), *region, base, sp)) {
+                    regions = frame->closure->proto->regionsNow.load(std::memory_order_acquire);
+                    region = nullptr;
+                    if (regions != nullptr)
+                        for (const FunctionProto::NativeRegion& r : *regions)
+                            if (r.head == at && *r.misses < kNativeMissLimit) {
+                                region = &r;
+                                break;
+                            }
+                    if (region == nullptr) break;
+                }
+            }
+        }
         // The context, its lists and held fields set to nothing only at the region's start: they
         // are made by its prologue, which no other way in runs, and read only in a region with no
         // other way in (its lists and fields looked at once where nothing of the VM's is in it but
@@ -8460,28 +8518,32 @@ WW_TAIL_FN int VM::nativeEnter(WW_TAIL_PARAMS) {
         context.band = bandObject_;
         context.globals = globals_.data();
         context.upvalues = frame->closure->upvalues.data();
-        regionShared_.units = native::unitTable();
         context.vm = this;
-        regionShared_.makeBox = &native::Guarded<&VM::boxForRegion, nullptr>::call;
-        regionShared_.makeObject = &native::Guarded<&VM::objectForRegion, nullptr>::call;
-        // (What every region of this VM shares, the pool the running thread's: one word of the context.)
+        // What every region of this VM shares: set once (2026-12-03: toww goes into native code some fourteen times
+        // a guest instruction), but the pool, the running thread's, each time: one word of the context.
+        if (regionShared_.keys == nullptr) {
+            regionShared_.units = native::unitTable();
+            regionShared_.makeBox = &native::Guarded<&VM::boxForRegion, nullptr>::call;
+            regionShared_.makeObject = &native::Guarded<&VM::objectForRegion, nullptr>::call;
+            regionShared_.objects = &objects_;
+            static_assert(sizeof(bytesAllocated_) == 8 && sizeof(nextGC_) == 8, "native code reads them as 64-bit words");
+            regionShared_.made = reinterpret_cast<uint64_t*>(&bytesAllocated_);
+            regionShared_.collectAt = reinterpret_cast<const uint64_t*>(&nextGC_);
+            static_assert(sizeof(pendingEnums_) == 4, "native code reads it as a 32-bit word");
+            regionShared_.pendingEnums = reinterpret_cast<const int32_t*>(&pendingEnums_);
+            regionShared_.textOrder = &textOrderForRegion;
+            regionShared_.textHash = &textHashForRegion;
+            regionShared_.addToList = &native::Guarded<&VM::addForRegion, false>::call;
+            regionShared_.fitsField = &native::Guarded<&VM::fitsForRegion, false>::call;
+            regionShared_.fieldSeen = &native::Guarded<&VM::fieldSeenForRegion, 0>::call;
+            regionShared_.makeRoom = &native::Guarded<&VM::roomForRegion, false>::call;
+            regionShared_.findKey = &native::Guarded<&VM::findForRegion, -1>::call;
+            regionShared_.setKey = &native::Guarded<&VM::setForRegion, -1>::call;
+            regionShared_.keys = reinterpret_cast<const uint64_t*>(&tableKeysChanged);
+        }
         regionShared_.pool = objectMemory::threadPool();
-        regionShared_.objects = &objects_;
-        static_assert(sizeof(bytesAllocated_) == 8 && sizeof(nextGC_) == 8, "native code reads them as 64-bit words");
-        regionShared_.made = reinterpret_cast<uint64_t*>(&bytesAllocated_);
-        regionShared_.collectAt = reinterpret_cast<const uint64_t*>(&nextGC_);
-        static_assert(sizeof(pendingEnums_) == 4, "native code reads it as a 32-bit word");
-        regionShared_.pendingEnums = reinterpret_cast<const int32_t*>(&pendingEnums_);
-        regionShared_.textOrder = &textOrderForRegion;
-        regionShared_.textHash = &textHashForRegion;
-        regionShared_.addToList = &native::Guarded<&VM::addForRegion, false>::call;
         context.shared = &regionShared_;
-        regionShared_.fitsField = &native::Guarded<&VM::fitsForRegion, false>::call;
-        regionShared_.makeRoom = &native::Guarded<&VM::roomForRegion, false>::call;
-        regionShared_.findKey = &native::Guarded<&VM::findForRegion, -1>::call;
-        regionShared_.setKey = &native::Guarded<&VM::setForRegion, -1>::call;
         context.places = nullptr;
-        regionShared_.keys = reinterpret_cast<const uint64_t*>(&tableKeysChanged);
         // Calls the region makes itself (emitter plan part 6): no deeper than kNativeCallLevels, nor
         // than the VM's frames left, which a callee that leaves needs one each of; within the stack.
         if (nativeLeft_ == nullptr) nativeLeft_ = std::make_unique<uint64_t[]>((native::kNativeCallLevels + 1) * 3);

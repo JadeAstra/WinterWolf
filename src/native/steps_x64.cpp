@@ -2103,8 +2103,10 @@ STEP(pushf) { return pushPacked(e, st, p, Lay::kStoreFloats); }
 
 // r10 = the place of the field the cache word at ww_ki says, in the object of a class slot ww_slot
 // holds, its layout the one the cache saw, where this core may read it; xmm13 = the cache's word.
-// Anything else the VM's.
-void fieldAt(Encoder& e, const Step& st, const EmitPlace& p, bool change = false) {
+// Anything else the VM's; an object of another layout than the cache's, to label `otherShape` where
+// one is given (a read the C++ step may answer: the VM's word for this object's class, RegionShared::
+// fieldSeen).
+void fieldAt(Encoder& e, const Step& st, const EmitPlace& p, bool change = false, int otherShape = -1) {
     const int fine = e.label();
     objectOf(e, st, Lay::kTypeInstance, exit());
     e.movRef(kScratch2, Ref{RefKind::Cache, static_cast<uint64_t>(st.ki)});
@@ -2113,7 +2115,7 @@ void fieldAt(Encoder& e, const Step& st, const EmitPlace& p, bool change = false
     e.shiftImm(Enc::Shr, kScratch2, 32);
     e.aluLoad(Enc::Xor, kScratch2, at(kScratch, Lay::kInstShape));
     e.test32(kScratch2, kScratch2);
-    e.jump(NE, exit());
+    e.jump(NE, otherShape >= 0 ? local(otherShape) : exit());
     e.loadByte(kScratch2, at(kScratch, Lay::kObjCore));
     if (!change) {  // (read: no core's, or this one's; changed: this one's)
         e.test32(kScratch2, kScratch2);
@@ -2145,16 +2147,30 @@ void numberField(Encoder& e, uint8_t kind) {
     e.aluImm(Enc::Add, kScratch, 8);
     e.bind(done);
 }
+// A read whose place saw objects of more than one class (st.ret, the field's name): one of another
+// layout than the cache's word by the C++ step, which asks the VM for its class's word (and keeps it
+// in the cache), not out of the region.
+int otherShapeOf(Encoder& e, const Step& st) { return st.ret != 0 ? e.label() : -1; }
+void readOtherShape(Encoder& e, const Step& st, const EmitPlace& p, int otherShape) {
+    if (otherShape < 0) return;
+    e.jump(next());
+    e.bind(otherShape);
+    callStep(e, st, p);
+}
 STEP(getpi) {
-    fieldAt(e, st, p);
+    const int other = otherShapeOf(e, st);
+    fieldAt(e, st, p, false, other);
     numberField(e, Lay::kKindInt);
     e.load(I(st, 0), at(kScratch));
+    readOtherShape(e, st, p, other);
     return true;
 }
 STEP(getpf) {
-    fieldAt(e, st, p);
+    const int other = otherShapeOf(e, st);
+    fieldAt(e, st, p, false, other);
     numberField(e, Lay::kKindFloat);
     loadF(e, Fn(st, 0), at(kScratch));
+    readOtherShape(e, st, p, other);
     return true;
 }
 
@@ -2417,8 +2433,8 @@ STEP(valpf) { return valueField<8, true, true>(e, st, p); }
 // Slot ww_slot2 = a field of any kind, as the VM copies it: kept as its payload alone (its kind in
 // the cache's bits 0 and 1), or as a value (not a Ref or unset: the VM's).
 STEP(getpv) {
-    const int asValue = e.label();
-    fieldAt(e, st, p);
+    const int asValue = e.label(), other = otherShapeOf(e, st);
+    fieldAt(e, st, p, false, other);
     e.movqFromXmm(kScratch2, xmm(13));
     e.testImm(kScratch2, 0x80);
     e.jump(E, local(asValue));
@@ -2435,6 +2451,7 @@ STEP(getpv) {
     e.jump(E, exit());
     e.loadupd(xmm(14), at(kScratch));
     e.storeupd(slotAt(st.slot2), xmm(14));
+    readOtherShape(e, st, p, other);
     return true;
 }
 // A number written to a field, as the VM's SetProp does at once: kept as its payload alone (its

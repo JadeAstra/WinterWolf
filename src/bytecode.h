@@ -1142,6 +1142,8 @@ struct RegionCounts {
     std::vector<uint32_t> at;
     std::unique_ptr<uint64_t[]> runs;  // and runs[at.size()]: the times round; runs[at.size() + 1]: 2 where loopbackc left for the counts, 1 once asked
     bool asked = false;
+    // The times the VM went in at its first way in, its loop's head (VM::nativeEnter, 2026-12-03).
+    uint64_t entries = 0;
 };
 
 // What the running program held as a function's regions were asked for (2026-11-17,

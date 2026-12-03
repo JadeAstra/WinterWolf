@@ -269,6 +269,10 @@ struct RegionShared {
     const int32_t* pendingEnums;
     int (*textOrder)(const void* a, const void* b, int64_t op) noexcept;
     int64_t (*textHash)(const void* s) noexcept;
+    // A field read where the place's cache saw another layout (an object of another class, a subclass): the
+    // cache made for this object's as the VM's read makes it (a plain field: a value in its slot, a number kept
+    // as its payload alone) and its word given; 0 where the VM is to read it (2026-12-03, toww's Instructions).
+    uint64_t (*fieldSeen)(void* vm, const void* object, const void* name, void* cache) noexcept;
 };
 // The context's words every frame shares, which a call native code makes itself (part 6's ncall) copies from the
 // caller's context to the callee's: one list for both encoders and both kinds of call, so that a word added to the
