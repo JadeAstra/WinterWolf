@@ -3242,6 +3242,16 @@ private:
             }
         }
 
+        // A public field or property of the innermost object the code runs on, as the checker found from its type
+        // (`with(g) { width }`, the object of a block copied in place or an inline extension's receiver): read from
+        // it, as `g.width`, not looked for as the program runs (2026-12-03: GET_IMPLICIT, which native code leaves
+        // to the VM; a callee with such a body was 20 times slower than one with `g.width`).
+        if (!implicitSlots_.empty() && session_.checker != nullptr && session_.checker->readsInnermostReceiver(at)) {
+            emit(Op::GetLocal, implicitSlots_.back());
+            emit(Op::GetProp, stringConstant(name));
+            return;
+        }
+
         const ClassSide side = classSide();
         if (side != ClassSide::None) {
             if (side == ClassSide::Instance && class_->members.count(name) != 0) {
@@ -3277,12 +3287,6 @@ private:
         }
 
         // A type's name, where a global has it, is that global: no object has a type as a member.
-        if (whereScope_ && !implicitSlots_.empty() && session_.checker != nullptr && session_.checker->readsInnermostReceiver(at)) {
-            // A type's condition (D192): a member of the value, as its type says, read from it.
-            emit(Op::GetLocal, implicitSlots_.back());
-            emit(Op::GetProp, stringConstant(name));
-            return;
-        }
         if (namesFromReceiver() && !globalPastReceiver(at) && !(typeName_ && findGlobal(name, at, true) != nullptr)) {
             // Not a variable of the lambda or of anything around it: a member of the object
             // the lambda runs on, if that has one by this name, and otherwise a global.

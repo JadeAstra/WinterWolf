@@ -195,7 +195,8 @@ public:
     // Whether a function's body was checked this time (its file is not one put back unchecked,
     // D145), so that the compiler may put it in place.
     bool bodyChecked(const FunctionDecl& fn) const;
-    // A bare name read as a field or getter of the innermost object a block runs on.
+    // A bare name read as a public field or getter of the innermost object a block runs on (a `with`
+    // block, an inline extension's body, a type's condition): the compiler reads it from that object.
     bool readsInnermostReceiver(const Node& name) const;
     // The written type of the field or global variable an assignment or ++ gives a value, for
     // the conditions of a `type ... where` it may name (D192). Null for a local, or none written.

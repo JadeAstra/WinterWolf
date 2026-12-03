@@ -5762,7 +5762,8 @@ struct Checker::Impl {
     // one of them is not known well enough to say the name is not its.
     std::unique_ptr<Type> receiverHit;
     // Bare names read as a field or a getter of the innermost object a block runs on, as its
-    // declared type says (D192: a type's condition, `where width == 9`).
+    // declared type says, and public (D192: a type's condition, `where width == 9`; a `with` block's or an inline
+    // extension's body, which the compiler reads as `g.width`, 2026-12-03).
     std::unordered_set<const Node*> innermostReceiverReads;
     // Fields and global variables given values, with the types written for them (fieldWritten).
     std::unordered_map<const Expr*, const TypeAnnotation*> fieldWrites;
@@ -5800,7 +5801,7 @@ struct Checker::Impl {
             }
         return nullptr;
     }
-    bool receiverHitFirst = false;  // onReceivers' hit was on the innermost such object
+    bool receiverHitFirst = false;  // onReceivers' hit was a public member of the innermost such object
 
     const Type* onReceivers(const std::string& name, bool& escape) {
         receiverHitFirst = true;
@@ -5826,11 +5827,17 @@ struct Checker::Impl {
                     escape = true;
                     return nullptr;
                 }
+                // (A public field or property of the innermost object: Checker::readsInnermostReceiver.)
+                const uint8_t access = m.field != nullptr  ? (m.field->decl != nullptr ? m.field->decl->access : kAccessWordNone)
+                                       : m.getter != nullptr ? (m.getter->decl != nullptr ? m.getter->decl->access : kAccessWordNone)
+                                                             : kAccessWordNone;
                 if (m.field) {
+                    if (access != kAccessWordNone) receiverHitFirst = false;
                     receiverHit = std::make_unique<Type>(subst(fieldType(m.field), m.env));
                     return receiverHit.get();
                 }
                 if (m.getter) {
+                    if (access != kAccessWordNone) receiverHitFirst = false;
                     receiverHit = std::make_unique<Type>(subst(resultOf(m.getter), m.env));
                     return receiverHit.get();
                 }
