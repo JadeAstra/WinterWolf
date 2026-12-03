@@ -155,10 +155,20 @@ Processor detectProcessor() {
     int regs[4];
     __cpuid(regs, 1);
     found.sse41 = (static_cast<unsigned>(regs[2]) >> 19) & 1;
+    found.popcnt = (static_cast<unsigned>(regs[2]) >> 23) & 1;
+    __cpuidex(regs, 7, 0);
+    found.bmi1 = (static_cast<unsigned>(regs[1]) >> 3) & 1;
+    __cpuid(regs, static_cast<int>(0x80000001u));
+    found.lzcnt = (static_cast<unsigned>(regs[2]) >> 5) & 1;
 #elif WW_NATIVE
     unsigned a = 0, b = 0, c = 0, d = 0;
     __cpuid(1, a, b, c, d);
     found.sse41 = (c >> 19) & 1;
+    found.popcnt = (c >> 23) & 1;
+    __cpuid_count(7, 0, a, b, c, d);
+    found.bmi1 = (b >> 3) & 1;
+    __cpuid(0x80000001u, a, b, c, d);
+    found.lzcnt = (c >> 5) & 1;
 #endif
     return found;
 }
@@ -457,12 +467,30 @@ volatile uint8_t checkFlag = 0;
 // The check's regions' context: past the slots they use (each frame given 32, then its room).
 constexpr int64_t kCheckContextSlot = 31;
 static_assert(ObjectPlan::kBoxData == layout::kValueData);
+static_assert(objectMemory::kLargest == static_cast<size_t>(layout::kPoolLargest) && offsetof(objectMemory::Pool, free) == layout::kPoolFree &&
+                  offsetof(objectMemory::Pool, cut) == layout::kPoolCut && offsetof(objectMemory::Pool, cutEnd) == layout::kPoolCutEnd,
+              "layout.h: a thread's pool");
 static_assert(sizeof(RegionContext) <= static_cast<size_t>(kNativeContextSlots) * 16 && alignof(RegionContext) <= 16,
               "a region's context fits the slots a frame keeps for it");
 
+// The checks' regions share nothing of a VM's but the unit table (each other pointer null: the steps that
+// read one take their slow ways).
+RegionShared noShared() {
+    RegionShared r{};
+    r.units = unitTable();
+    return r;
+}
+const RegionShared& checkShared() {
+    static const RegionShared shared = noShared();
+    return shared;
+}
+void checkContext(RegionContext& c, const RegionShared& shared) {
+    c = RegionContext{};
+    c.attention = &checkFlag;
+    c.shared = &shared;
+}
 int64_t run(void* code, Value* slots) {
-    contextAt(slots, kCheckContextSlot) =
-        RegionContext{&checkFlag, 0, nullptr, {}, {}, nullptr, {}, {}, {}, nullptr, unitTable(), nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, {}};
+    checkContext(contextAt(slots, kCheckContextSlot), checkShared());
     return runRegion(code, slots);
 }
 
@@ -795,10 +823,22 @@ volatile uint8_t stepFlag = 0;
 StepOutcome runStep(void* code, const std::vector<Value>& frame, uint64_t* words, bool flag) {
     std::vector<Value> slots = frame;
     RegionContext& c = contextAt(slots.data(), kStepContextSlot);
-    c = RegionContext{&stepFlag, 0, nullptr, {}, {}, zeroWords, {}, {}, {}, nullptr, unitTable(), nullptr, &noBox, nullptr, &zeroKeys, &noRoom, &noKey, &noSet, {}};
-    c.makeObject = &noBox;
-    c.fitsField = &noFit;
-    c.addToList = &noAdd;
+    c = RegionContext{};
+    c.attention = &stepFlag;
+    c.globals = zeroWords;
+    static const RegionShared shared = [] {
+        RegionShared r = noShared();
+        r.makeBox = &noBox;
+        r.keys = &zeroKeys;
+        r.makeRoom = &noRoom;
+        r.findKey = &noKey;
+        r.setKey = &noSet;
+        r.makeObject = &noBox;
+        r.fitsField = &noFit;
+        r.addToList = &noAdd;
+        return r;
+    }();
+    c.shared = &shared;
     for (int k = 0; k < kRegionHomes; k++) c.homes[k] = 0x1111111111111111ull * static_cast<uint64_t>(k % 15 + 1);
     lookedAt(c);
     checkObjects().reset(heldShape);
@@ -851,7 +891,7 @@ std::string checkEmittedSteps(size_t* compared) {
         const ProcessorAs as(pass == 0 ? found : Processor{});
         for (const std::string_view familyView : emittedFamilies()) {
             if (familyView == "ret") continue;  // (no C++: it gives where the VM goes on; every region checks it)
-            if (familyView == "ncall" || familyView == "ncallv" || familyView == "inl" || familyView == "nleft" || familyView == "inroom" || familyView == "jnseen" || familyView == "jninst" || familyView == "objcls" || familyView == "clsis" || familyView == "leavenow" || familyView == "pusho" || familyView == "fitsv" || familyView == "cellv" || familyView == "cellk" || familyView == "cellc" || familyView == "vcell" || familyView == "boxc" || familyView == "slotk") continue;  // (no C++: a call of another region, or its body put in place; tests/native_calls.ww and native_bodies.ww check them)
+            if (familyView == "ncall" || familyView == "ncallv" || familyView == "inl" || familyView == "nleft" || familyView == "inroom" || familyView == "jnseen" || familyView == "jninst" || familyView == "objcls" || familyView == "clsis" || familyView == "leavenow" || familyView == "pusho" || familyView == "fitsv" || familyView == "cellv" || familyView == "cellk" || familyView == "cellc" || familyView == "vcell" || familyView == "boxc" || familyView == "slotk" || familyView == "mkobjq" || familyView == "cmpstr" || familyView == "cmpstrk" || familyView == "lookv" || familyView == "hidxv" || familyView == "hashstr") continue;  // (no C++: a call of another region, or its body put in place; tests/native_calls.ww and native_bodies.ww check them)
             const std::string family(familyView);
             if (pass == 1 && !asking.count(family)) continue;
             const uint64_t askedBefore = processorAsked();
@@ -1050,9 +1090,12 @@ std::string checkThrowCaught() {
     std::vector<Value> slots(32 + kNativeContextSlots);
     slots[1].kind = ValueKind::Obj;
     slots[1].as.obj = reinterpret_cast<Obj*>(const_cast<uint64_t*>(&notAClass));
-    RegionContext& c = contextAt(slots.data(), kCheckContextSlot);
-    c = RegionContext{&checkFlag, 0, nullptr, {}, {}, nullptr, {}, {}, {}, nullptr, unitTable(), nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, {}};
-    c.makeBox = &Guarded<&throwingBox, nullptr>::call;
+    static const RegionShared shared = [] {
+        RegionShared r = noShared();
+        r.makeBox = &Guarded<&throwingBox, nullptr>::call;
+        return r;
+    }();
+    checkContext(contextAt(slots.data(), kCheckContextSlot), shared);
     const int64_t gave = runRegion(code, slots.data());
     retireCode(code);
     return gave == -1 ? "" : "a region whose C++ call threw gave " + std::to_string(gave) + ", not its way out";
@@ -1111,9 +1154,12 @@ std::string checkStackWalk() {
     std::vector<Value> slots(32 + kNativeContextSlots);
     slots[1].kind = ValueKind::Obj;
     slots[1].as.obj = reinterpret_cast<Obj*>(const_cast<uint64_t*>(&aClass));
-    RegionContext& c = contextAt(slots.data(), kCheckContextSlot);
-    c = RegionContext{&checkFlag, 0, nullptr, {}, {}, nullptr, {}, {}, {}, nullptr, unitTable(), nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, {}};
-    c.makeBox = &Guarded<&walkingBox, nullptr>::call;
+    static const RegionShared shared = [] {
+        RegionShared r = noShared();
+        r.makeBox = &Guarded<&walkingBox, nullptr>::call;
+        return r;
+    }();
+    checkContext(contextAt(slots.data(), kCheckContextSlot), shared);
     walkedCount = 0;
     runRegion(code, slots.data());
     retireCode(code);

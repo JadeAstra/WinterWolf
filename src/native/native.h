@@ -5,6 +5,7 @@
 #pragma once
 
 #include <atomic>
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <string>
@@ -181,6 +182,7 @@ struct NativeLeft {
     uint64_t out;
 };
 constexpr int kNativeCallLevels = 256;  // how deep calls from native code nest, on any thread
+struct RegionShared;
 struct RegionContext {
     const volatile uint8_t* attention;
     uint64_t core;
@@ -204,32 +206,12 @@ struct RegionContext {
     // The cells of the variables the function the region runs in captures (its closure's
     // upvalues), as a region reads one (R_GET_UPVALUE, 2026-11-13).
     const void* upvalues;
-    // Each byte's value over 255.0, a / 255.0 as a double (unitTable), for loop templates that
-    // divide a byte by 255 (2026-11-15): the same number, read, not worked out each time.
-    const double* units;
-    // The VM the region runs on, and its way of making a value of a value type in a box for a
-    // region (2026-11-15, steps.cpp's mkbox): the box, its bytes zero; null where a collection
-    // is due, where the region leaves the making to the VM.
+    // The VM the region runs on.
     void* vm;
-    void* (*makeBox)(void* vm, const void* cls) noexcept;
     // The running frame's first place (VM::placeOf(frame, 0)), where a value of a value type is
     // made for a variable (steps.cpp's mkplace; place k is k strides down); null where the
     // frame has none.
     uint8_t* places;
-    // How many times a key has gone into or out of any Table (value.h's tableKeysChanged): a
-    // bare name found to be no member as the region was made is none while it is unchanged.
-    const uint64_t* keys;
-    // The VM's way of making room in a packed list a region adds to (2026-11-16, steps.cpp's
-    // push steps): false where a collection is due or the list is not packed, where the region
-    // leaves the add to the VM.
-    bool (*makeRoom)(void* vm, const void* list) noexcept;
-    // The VM's way of looking a key up in a map or a set for a region (2026-11-16, sets-maps-plan
-    // part 1, steps.cpp's mapget and has steps): 1 found (a map's value copied to `out`), 0 not,
-    // -1 where the VM looks it up instead.
-    int (*findKey)(const void* table, const void* key, void* out) noexcept;
-    // And of setting a map's key or adding to a set (part 2, mapset and setadd): 1 done (a set:
-    // added), 0 a set that had it, -1 where the VM does it instead.
-    int (*setKey)(void* vm, const void* table, const void* key, const void* value) noexcept;
     // Calls from native code to native code (emitter plan part 6, the ncall step): how many more may
     // nest from here (from kNativeCallLevels, and never past the VM's frames left); the VM's stack's
     // end, past which no callee's frame and context go; and where a callee that leaves for the VM
@@ -241,20 +223,61 @@ struct RegionContext {
     // The region's registers about a step done in C++ (steps.cpp): laid here before its call, read
     // back after.
     StepRegisters regs;
-    // Emitter plan part 8, last, so that what is before stays where it was (a loop 14% slower with these in the
-    // middle, 2026-12-01). The VM's way of making an object of a class for a region (steps.cpp's mkobj): what
-    // `plan` (ObjectPlan) says given, the fields its arguments give to be written by the region; null where the
-    // class is not as the region saw it, and the VM makes the call. And of checking a value may be given to a
-    // field that is no number (`field`, an ObjectPlan::Argument). And values (two words each) kept here: an
-    // object's fields that are no number, as it is made, and of one kept in registers, as long as it lives
-    // (nothing collects meanwhile).
+    // Emitter plan part 8: values (two words each) kept here: an object's fields that are no number, as it is
+    // made, and of one kept in registers, as long as it lives (nothing collects meanwhile).
+    uint64_t kept[kRegionKept * 2];
+    // What every region of the VM shares that only C++ steps and part 11's read (RegionShared, the VM's own, below):
+    // one word, which a call native code makes itself copies (2026-12-02: part 11's eight words more, one by one,
+    // made a million calls 1.5 ms slower; with these here a call copies 9 words, 16 before part 11).
+    const RegionShared* shared;
+};
+// What every region of a VM reads through its context's `shared`, kept by the VM (VM::regionShared_), the pool set
+// for the thread it runs on as a region starts. Each byte's value over 255.0, a / 255.0 as a double (unitTable),
+// for loop templates that divide a byte by 255 (2026-11-15): the same number, read, not worked out each time. The
+// VM's way of making a value of a value type in a box for a region (2026-11-15, steps.cpp's mkbox): the box, its
+// bytes zero; null where a collection is due, where the region leaves the making to the VM. How many times a key
+// has gone into or out of any Table (value.h's tableKeysChanged): a bare name found to be no member as the region
+// was made is none while it is unchanged. The VM's way of making room in a packed list a region adds to
+// (2026-11-16, steps.cpp's push steps): false where a collection is due or the list is not packed, where the
+// region leaves the add to the VM. Of looking a key up in a map or a set (sets-maps-plan part 1, steps.cpp's
+// mapget and has steps): 1 found (a map's value copied to `out`), 0 not, -1 where the VM looks it up instead. Of
+// setting a map's key or adding to a set (part 2, mapset and setadd): 1 done (a set: added), 0 a set that had it,
+// -1 where the VM does it instead. Emitter plan part 8: of making an object of a class (steps.cpp's mkobj): what
+// `plan` (ObjectPlan) says given, the fields its arguments give to be written by the region; null where the class
+// is not as the region saw it, and the VM makes the call; and of checking a value may be given to a field that is
+// no number (`field`, an ObjectPlan::Argument). The VM's way of adding a value to a list that is not a packed one
+// (steps.cpp's pusho): false where the VM's add would throw or does more (another core's, frozen; a packed list),
+// and the VM adds it. Objects made in the code (emitter plan part 11): the thread's pool of blocks
+// (objectMemory::Pool, null where the system makes every object), the VM's list of its objects, the bytes it has
+// made and the count past which it collects, and whether an enum is being made (part 11.2: an add in the code only
+// where none is). Two strings compared as the VM compares them (part 11.4): 1 where `a op b` holds (op '=', 'l' <,
+// 'e' <=, 'g' >, 'G' >=); a string's hashCode() as the VM gives it (hashstr where its hash is not worked out yet).
+struct RegionShared {
+    const double* units;
+    void* (*makeBox)(void* vm, const void* cls) noexcept;
+    const uint64_t* keys;
+    bool (*makeRoom)(void* vm, const void* list) noexcept;
+    int (*findKey)(const void* table, const void* key, void* out) noexcept;
+    int (*setKey)(void* vm, const void* table, const void* key, const void* value) noexcept;
     void* (*makeObject)(void* vm, const void* plan) noexcept;
     bool (*fitsField)(void* vm, const void* field, const void* value) noexcept;
-    // And of adding a value to a list that is not a packed one (steps.cpp's pusho): false where the VM's add would
-    // throw or does more (another core's, frozen; a packed list), and the VM adds it.
     bool (*addToList)(void* vm, void* list, const void* value) noexcept;
-    uint64_t kept[kRegionKept * 2];
+    void* pool;
+    void* objects;
+    uint64_t* made;
+    const uint64_t* collectAt;
+    const int32_t* pendingEnums;
+    int (*textOrder)(const void* a, const void* b, int64_t op) noexcept;
+    int64_t (*textHash)(const void* s) noexcept;
 };
+// The context's words every frame shares, which a call native code makes itself (part 6's ncall) copies from the
+// caller's context to the callee's: one list for both encoders and both kinds of call, so that a word added to the
+// context is not left out of one (2026-12-02: part 11's were, and part 8's addToList; a called region's slow path
+// read nothing there).
+inline constexpr size_t kSharedContextWords[] = {
+    offsetof(RegionContext, attention), offsetof(RegionContext, core),       offsetof(RegionContext, band),
+    offsetof(RegionContext, globals),   offsetof(RegionContext, vm),         offsetof(RegionContext, stackEnd),
+    offsetof(RegionContext, left),      offsetof(RegionContext, leftCount),  offsetof(RegionContext, shared)};
 // An object a region makes itself (emitter plan part 8): of a class whose initializer only gives fields
 // its arguments and constants (ObjClass::initPlan, fieldsPlan), laid out as the region saw it. Kept as
 // long as the region's code is.
@@ -286,6 +309,14 @@ struct ObjectPlan {
         uint8_t quick = 0;
     };
     std::vector<Argument> arguments;
+    // Its object made in the code (emitter plan part 11, mkobjq): the words of its block as the VM's maker
+    // leaves them (the size takeSized keeps, then the object, made by the class's own constructor with the
+    // constants and their bits above), so many bytes in all (its pool's size); the bytes the VM counts for
+    // it; and where its class keeps its shape, which must still be the plan's. Empty where it is not made so.
+    std::vector<uint64_t> ready;
+    uint32_t counted = 0;
+    const uint32_t* shapeAt = nullptr;
+    uint16_t nextAt = 0, coreAt = 0;  // (where the object's own words for its list and its core are)
 };
 // A call a region makes itself (emitter plan part 6): regions.cpp makes it at an RCall of a
 // function the region saw, steps_x64.cpp's ncall writes it. Kept as long as the region's code is.
@@ -436,6 +467,7 @@ std::string regionNameAt(const void* code);
 // gives none of it, each step its plainest form.
 struct Processor {
     bool sse41 = false;  // roundsd: floor and ceil in one instruction
+    bool popcnt = false, lzcnt = false, bmi1 = false;  // an int's bit counts in one instruction (part 11.3; tzcnt is BMI1's)
     bool operator==(const Processor&) const = default;
 };
 const Processor& processor();

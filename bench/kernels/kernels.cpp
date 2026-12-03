@@ -1,3 +1,4 @@
+#include <bit>
 // M9/M10 part zero: kernels.ww's kernels in C++, the same work the same way, for comparison.
 //   build.bat, then kernels.exe [name]
 #include <algorithm>
@@ -409,13 +410,42 @@ static void gaussian() {
     printf("gaussian %lld ms (pixel %d)\n", ms(t), dst[(size_t)w * 4 * 100 + 400]);
 }
 
+// K14 (emitter plan part 11.3): an int's bit counts, 20 million times round a xorshift.
+static void bitCounts() {
+    auto t = Clock::now();
+    uint64_t x = 88172645463325252ull;
+    long long a = 0;
+    for (int i = 0; i < 20000000; i++) {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        a += std::popcount(x) + std::countl_zero(x >> (i & 63)) + std::countr_zero(x << (i & 63));
+    }
+    printf("bitCounts %lld ms (sum %lld)\n", ms(t), a);
+}
+
+// K15 (emitter plan part 11.4): strings compared, == and <, 20 million times round eight words and a key made apart.
+static void strings() {
+    const std::string words[8] = {"alpha", "beta", "gamma", "delta", "epsilon", "zeta", "eta", "theta"};
+    std::string key = "gam";
+    key += "ma";
+    auto t = Clock::now();
+    long long eq = 0, lt = 0;
+    for (int i = 0; i < 20000000; i++) {
+        const std::string& w = words[i & 7];
+        if (w == key) eq++;
+        if (w < key) lt++;
+    }
+    printf("strings %lld ms (equal %lld, less %lld)\n", ms(t), eq, lt);
+}
+
 int main(int argc, char** argv) {
     const std::string which = argc > 1 ? argv[1] : "all";
     struct Kernel { const char* name; void (*run)(); };
     const Kernel all[] = {{"lineEnds", lineEnds}, {"idct", idct}, {"huffman", huffman}, {"gradient", gradient}, {"blur", blur},
                           {"shrink", shrink}, {"flood", flood}, {"radial", radial}, {"gaussian", gaussian},
                           {"lineIndex", lineIndex}, {"lineWorker", lineWorker},
-                          {"base64Encode", base64Encode}, {"base64Decode", base64Decode}, {"xml", xml}};
+                          {"base64Encode", base64Encode}, {"base64Decode", base64Decode}, {"xml", xml}, {"bitCounts", bitCounts}, {"strings", strings}};
     for (const Kernel& k : all)
         if (which == "all" || which == k.name) k.run();
 }

@@ -8151,6 +8151,9 @@ private:
         else if (name == "byte.toInt" && argc == 0) op = NumericOp::ToInt;
         else if (name == "int.toByte" && argc == 0) op = NumericOp::ToByte;
         else if (name == "int.toByteWrapped" && argc == 0) op = NumericOp::ToByteWrapped;
+        else if (name == "int.countOneBits" && argc == 0) op = NumericOp::OneBits;
+        else if (name == "int.countLeadingZeroBits" && argc == 0) op = NumericOp::LeadingZeros;
+        else if (name == "int.countTrailingZeroBits" && argc == 0) op = NumericOp::TrailingZeros;
         else {
             onReceiver = false;
             if (name == "Math.sqrt" && argc == 1) op = NumericOp::Sqrt;

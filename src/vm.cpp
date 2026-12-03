@@ -6,6 +6,7 @@
 #include "profile.h"  // ww --profile
 
 #include <algorithm>
+#include <chrono>
 #include <array>
 #include <bit>
 #include <cstring>
@@ -7977,6 +7978,18 @@ void* VM::boxForRegion(void* vm, const void* cls) {
 
 // An object of a class made for a region (emitter plan part 8), as construct makes it where the
 // initializer is planned: its constants given here, its arguments by the region.
+// Two strings compared for a region (emitter plan part 11.4, cmpstr) as compareSlow compares them: 1 where `a op b`.
+int textOrderForRegion(const void* a, const void* b, int64_t op) noexcept {
+    if (op == '=') return sameText(static_cast<const ObjString*>(a), static_cast<const ObjString*>(b)) ? 1 : 0;
+    const int order = compareText(static_cast<const ObjString*>(a), static_cast<const ObjString*>(b));
+    return op == '=' ? order == 0 : op == 'l' ? order < 0 : op == 'e' ? order <= 0 : op == 'g' ? order > 0 : order >= 0;
+}
+
+// A string's hashCode() for a region (hashstr), as its built-in hashCode gives it.
+int64_t textHashForRegion(const void* s) noexcept {
+    return static_cast<int32_t>(static_cast<const ObjString*>(s)->hash());
+}
+
 void* VM::objectForRegion(void* vm, const void* plan) {
     VM& self = *static_cast<VM*>(vm);
     const bool leaving = (reinterpret_cast<uintptr_t>(plan) & 1) != 0;  // (made where a region leaves: in any case)
@@ -8374,17 +8387,28 @@ WW_TAIL_FN int VM::nativeEnter(WW_TAIL_PARAMS) {
         context.band = bandObject_;
         context.globals = globals_.data();
         context.upvalues = frame->closure->upvalues.data();
-        context.units = native::unitTable();
+        regionShared_.units = native::unitTable();
         context.vm = this;
-        context.makeBox = &native::Guarded<&VM::boxForRegion, nullptr>::call;
-        context.makeObject = &native::Guarded<&VM::objectForRegion, nullptr>::call;
-        context.fitsField = &native::Guarded<&VM::fitsForRegion, false>::call;
-        context.addToList = &native::Guarded<&VM::addForRegion, false>::call;
-        context.makeRoom = &native::Guarded<&VM::roomForRegion, false>::call;
-        context.findKey = &native::Guarded<&VM::findForRegion, -1>::call;
-        context.setKey = &native::Guarded<&VM::setForRegion, -1>::call;
+        regionShared_.makeBox = &native::Guarded<&VM::boxForRegion, nullptr>::call;
+        regionShared_.makeObject = &native::Guarded<&VM::objectForRegion, nullptr>::call;
+        // (What every region of this VM shares, the pool the running thread's: one word of the context.)
+        regionShared_.pool = objectMemory::threadPool();
+        regionShared_.objects = &objects_;
+        static_assert(sizeof(bytesAllocated_) == 8 && sizeof(nextGC_) == 8, "native code reads them as 64-bit words");
+        regionShared_.made = reinterpret_cast<uint64_t*>(&bytesAllocated_);
+        regionShared_.collectAt = reinterpret_cast<const uint64_t*>(&nextGC_);
+        static_assert(sizeof(pendingEnums_) == 4, "native code reads it as a 32-bit word");
+        regionShared_.pendingEnums = reinterpret_cast<const int32_t*>(&pendingEnums_);
+        regionShared_.textOrder = &textOrderForRegion;
+        regionShared_.textHash = &textHashForRegion;
+        regionShared_.addToList = &native::Guarded<&VM::addForRegion, false>::call;
+        context.shared = &regionShared_;
+        regionShared_.fitsField = &native::Guarded<&VM::fitsForRegion, false>::call;
+        regionShared_.makeRoom = &native::Guarded<&VM::roomForRegion, false>::call;
+        regionShared_.findKey = &native::Guarded<&VM::findForRegion, -1>::call;
+        regionShared_.setKey = &native::Guarded<&VM::setForRegion, -1>::call;
         context.places = nullptr;
-        context.keys = reinterpret_cast<const uint64_t*>(&tableKeysChanged);
+        regionShared_.keys = reinterpret_cast<const uint64_t*>(&tableKeysChanged);
         // Calls the region makes itself (emitter plan part 6): no deeper than kNativeCallLevels, nor
         // than the VM's frames left, which a callee that leaves needs one each of; within the stack.
         if (nativeLeft_ == nullptr) nativeLeft_ = std::make_unique<uint64_t[]>((native::kNativeCallLevels + 1) * 3);
@@ -9200,7 +9224,28 @@ void VM::stringifyInto(std::string& out, Value v, bool quote, int depth) {
 
 // ---- Garbage collector (mark and sweep) ----
 
+// WW_TIME_GC=1: the collections' count and time, said as the program ends (emitter plan part 11: what the
+// collector takes measured apart from what making objects takes).
+namespace {
+struct CollectionTimes {
+    std::atomic<uint64_t> count{0}, nanoseconds{0};
+    ~CollectionTimes() {
+        if (std::getenv("WW_TIME_GC") != nullptr && count.load() > 0)
+            std::fprintf(stderr, "collections: %llu, %.2f ms\n", static_cast<unsigned long long>(count.load()), static_cast<double>(nanoseconds.load()) / 1e6);
+    }
+} collectionTimes;
+struct CollectionTimed {
+    std::chrono::steady_clock::time_point started = std::chrono::steady_clock::now();
+    ~CollectionTimed() {
+        collectionTimes.count.fetch_add(1, std::memory_order_relaxed);
+        collectionTimes.nanoseconds.fetch_add(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - started).count()),
+                                              std::memory_order_relaxed);
+    }
+};
+}  // namespace
+
 void VM::collectGarbage() {
+    const CollectionTimed timed;
     liveBytes_ = 0;
     collections_++;  // what MadeType kept may name code freed now
 

@@ -1690,6 +1690,8 @@ private:
     // many; pushLeftFrames pushes them, the outermost first, and the VM goes on in the innermost.
     std::unique_ptr<uint64_t[]> nativeLeft_;
     uint64_t nativeLeftCount_ = 0;
+    // What every region of this VM reads through its context's `shared` (native::RegionShared; set as one starts).
+    native::RegionShared regionShared_{};
     void pushLeftFrames(CallFrame*& frame, Value*& base, const uint8_t*& code, const Value*& consts, std::atomic<uint64_t>*& caches, const uint8_t*& ip, Value*& sp);
     const Value* slowB_ = nullptr;
     const Value* slowC_ = nullptr;

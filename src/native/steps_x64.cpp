@@ -1,3 +1,4 @@
+#include <array>
 // The steps native code writes itself on x86-64 (emitter plan parts 2 and 3): each a function
 // writing a step's instructions, or its commonest case and a call of the step's C++ (steps.cpp)
 // for the rest; a step not here is a call of its C++ alone. The conventions (emitter plan part 4):
@@ -513,6 +514,168 @@ STEP(noflag) {
     e.alu32(Enc::Xor, kFlag, kFlag);
     return true;
 }
+// The first character of the string whose address is in `s`, into `d` (which may be `s`): where it is a string of
+// one-byte characters (whose order is their bytes') with at least one; else on to `other`. Its characters where
+// layout.h's stringUnits finds them (MSVC's std::string keeps up to 15 bytes in itself; the build's check says so).
+template <class T>
+void firstByte(Encoder& e, Reg s, Reg d, T other) {
+    e.cmpByteImm(at(s, Lay::kStringWidth), 1);
+    e.jump(NE, other);
+    e.aluMemImm(Enc::Cmp, at(s, Lay::kStringLength), 0);
+    e.jump(E, other);
+#if defined(_MSC_VER)
+    const int inPlace = e.label(), done = e.label();
+    e.aluMemImm(Enc::Cmp, at(s, Lay::kStringUnits + 24), 16);
+    e.jump(B, local(inPlace));
+    e.load(d, at(s, Lay::kStringUnits));
+    e.loadByte(d, at(d));
+    e.jump(local(done));
+    e.bind(inPlace);
+    e.loadByte(d, at(s, Lay::kStringUnits));
+    e.bind(done);
+#else
+    e.load(d, at(s, Lay::kStringUnits));
+    e.loadByte(d, at(d));
+#endif
+}
+// Two strings compared (emitter plan part 11.4), in the code where it can be told there: the same string on both
+// sides (equal, and as little or as much as itself); for ==, strings of different lengths, or whose hashes are both
+// known and differ (not equal). Anything else the C++ step's (the VM's comparison).
+STEP(cmpstr) {
+    const int slow = e.label(), other = e.label(), unequal = e.label();
+    e.cmpByteImm(slotAt(st.slot), Lay::kKindObj);
+    e.jump(NE, local(slow));
+    e.cmpByteImm(slotAt(st.slot2), Lay::kKindObj);
+    e.jump(NE, local(slow));
+    e.load(kScratch, slotAt(st.slot, 8));
+    e.load(kScratch2, slotAt(st.slot2, 8));
+    e.cmpByteImm(at(kScratch, Lay::kObjType), Lay::kTypeString);
+    e.jump(NE, local(slow));
+    e.cmpByteImm(at(kScratch2, Lay::kObjType), Lay::kTypeString);
+    e.jump(NE, local(slow));
+    e.alu(Enc::Cmp, kScratch, kScratch2);
+    e.jump(NE, local(other));
+    e.movImm(kFlag, st.ki == 'l' || st.ki == 'g' ? 0 : 1);
+    e.jump(next());
+    e.bind(other);
+    if (st.ki != '=') {
+        // (The order where the first characters of two strings of one-byte characters differ.)
+        firstByte(e, kScratch, kScratch, local(slow));
+        e.movqToXmm(xmm(15), kScratch);
+        firstByte(e, kScratch2, kScratch2, local(slow));
+        e.movqFromXmm(kScratch, xmm(15));
+        e.alu32(Enc::Xor, kFlag, kFlag);
+        e.alu(Enc::Cmp, kScratch, kScratch2);
+        e.jump(E, local(slow));
+        e.set(st.ki == 'l' || st.ki == 'e' ? B : A, kFlag);
+        e.jump(next());
+    } else {
+        e.load(kScratch2, at(kScratch2, Lay::kStringLength));
+        e.aluLoad(Enc::Cmp, kScratch2, at(kScratch, Lay::kStringLength));
+        e.jump(NE, local(unequal));
+        // (The same length: different first characters, not equal.)
+        const int hashes = e.label();
+        e.load(kScratch2, slotAt(st.slot2, 8));
+        firstByte(e, kScratch, kScratch, local(hashes));
+        e.movqToXmm(xmm(15), kScratch);
+        firstByte(e, kScratch2, kScratch2, local(hashes));
+        e.movqFromXmm(kScratch, xmm(15));
+        e.alu(Enc::Cmp, kScratch, kScratch2);
+        e.jump(NE, local(unequal));
+        e.bind(hashes);
+        e.load(kScratch, slotAt(st.slot, 8));
+        // (Both hashes known, and different: not equal. A string's hash word is 0 until worked out, its bit 32 set after.)
+        e.load(kScratch2, slotAt(st.slot2, 8));
+        e.load(kScratch, at(kScratch, Lay::kStringHash));
+        e.load(kScratch2, at(kScratch2, Lay::kStringHash));
+        e.test(kScratch, kScratch);
+        e.jump(E, local(slow));
+        e.test(kScratch2, kScratch2);
+        e.jump(E, local(slow));
+        e.alu(Enc::Cmp, kScratch, kScratch2);
+        e.jump(E, local(slow));
+        e.bind(unequal);
+        e.movImm(kFlag, 0);
+        e.jump(next());
+    }
+    e.bind(slow);
+    callStep(e, st, p);
+    return true;
+}
+// A string against a constant string (ww_slot2), as cmpstr: the same string, or for == another length or both hashes
+// known and different, in the code; the rest the C++ step's.
+STEP(cmpstrk) {
+    const int slow = e.label(), other = e.label(), unequal = e.label();
+    e.cmpByteImm(slotAt(st.slot), Lay::kKindObj);
+    e.jump(NE, local(slow));
+    e.load(kScratch, slotAt(st.slot, 8));
+    e.cmpByteImm(at(kScratch, Lay::kObjType), Lay::kTypeString);
+    e.jump(NE, local(slow));
+    e.movImm(kScratch2, st.slot2);
+    e.alu(Enc::Cmp, kScratch, kScratch2);
+    e.jump(NE, local(other));
+    e.movImm(kFlag, st.ki == 'l' || st.ki == 'g' ? 0 : 1);
+    e.jump(next());
+    e.bind(other);
+    const uint8_t* const k = reinterpret_cast<const uint8_t*>(static_cast<intptr_t>(st.slot2));
+    uint64_t kLength;
+    std::memcpy(&kLength, k + Lay::kStringLength, 8);
+    if (st.ki != '=' && (k[Lay::kStringWidth] != 1 || kLength == 0)) {
+        e.jump(local(slow));
+    } else if (st.ki != '=') {
+        // (The order where the first characters differ, the constant's known now.)
+        firstByte(e, kScratch, kScratch, local(slow));
+        e.alu32(Enc::Xor, kFlag, kFlag);
+        cmpK(e, kScratch, Lay::stringUnits(k + Lay::kStringUnits)[0]);
+        e.jump(E, local(slow));
+        e.set(st.ki == 'l' || st.ki == 'e' ? B : A, kFlag);
+        e.jump(next());
+    } else {
+        e.load(kScratch2, at(kScratch2, Lay::kStringLength));
+        e.aluLoad(Enc::Cmp, kScratch2, at(kScratch, Lay::kStringLength));
+        e.jump(NE, local(unequal));
+        if (k[Lay::kStringWidth] == 1 && kLength > 0) {
+            // (The same length: a first character other than the constant's, not equal.)
+            const int hashes = e.label();
+            firstByte(e, kScratch, kScratch2, local(hashes));
+            cmpK(e, kScratch2, Lay::stringUnits(k + Lay::kStringUnits)[0]);
+            e.jump(NE, local(unequal));
+            e.bind(hashes);
+        }
+        e.movImm(kScratch2, st.slot2);
+        e.load(kScratch, at(kScratch, Lay::kStringHash));
+        e.load(kScratch2, at(kScratch2, Lay::kStringHash));
+        e.test(kScratch, kScratch);
+        e.jump(E, local(slow));
+        e.test(kScratch2, kScratch2);
+        e.jump(E, local(slow));
+        e.alu(Enc::Cmp, kScratch, kScratch2);
+        e.jump(E, local(slow));
+        e.bind(unequal);
+        e.movImm(kFlag, 0);
+        e.jump(next());
+    }
+    e.bind(slow);
+    callStep(e, st, p);
+    return true;
+}
+// ia = the hashCode() of the string in slot ww_slot (part 11.4): its hash where already worked out (the word's bit 32
+// set; the hash its low 32 bits, an int as hashCode gives it); else the C++ step's (the VM's).
+STEP(hashstr) {
+    const int slow = e.label();
+    e.cmpByteImm(slotAt(st.slot), Lay::kKindObj);
+    e.jump(NE, local(slow));
+    e.load(kScratch, slotAt(st.slot, 8));
+    e.cmpByteImm(at(kScratch, Lay::kObjType), Lay::kTypeString);
+    e.jump(NE, local(slow));
+    e.aluMemImm(Enc::Cmp, at(kScratch, Lay::kStringHash), 0);
+    e.jump(E, local(slow));
+    e.loadSDword(I(st, 0), at(kScratch, Lay::kStringHash));
+    e.jump(next());
+    e.bind(slow);
+    callStep(e, st, p);
+    return true;
+}
 STEP(isnull) {
     (void)p;
     e.alu32(Enc::Xor, kFlag, kFlag);
@@ -704,10 +867,7 @@ STEP(ncall) {
     }
     // The callee's context: what every frame shares, the caller's; its own captured variables, no
     // places, one level fewer left.
-    for (const size_t word : {offsetof(RegionContext, attention), offsetof(RegionContext, core), offsetof(RegionContext, band), offsetof(RegionContext, globals),
-                              offsetof(RegionContext, units), offsetof(RegionContext, vm), offsetof(RegionContext, makeBox), offsetof(RegionContext, makeObject), offsetof(RegionContext, fitsField), offsetof(RegionContext, keys),
-                              offsetof(RegionContext, makeRoom), offsetof(RegionContext, findKey), offsetof(RegionContext, setKey),
-                              offsetof(RegionContext, stackEnd), offsetof(RegionContext, left), offsetof(RegionContext, leftCount)}) {
+    for (const size_t word : kSharedContextWords) {
         e.load(r9, ctx(word));
         e.store(callee(word), r9);
     }
@@ -855,10 +1015,7 @@ STEP(ncallv) {
     e.shiftImm(Enc::Shl, r10, 4);
     e.lea(r9, slotAt(to));
     e.alu(Enc::Add, r10, r9);
-    for (const size_t word : {offsetof(RegionContext, attention), offsetof(RegionContext, core), offsetof(RegionContext, band), offsetof(RegionContext, globals),
-                              offsetof(RegionContext, units), offsetof(RegionContext, vm), offsetof(RegionContext, makeBox), offsetof(RegionContext, makeObject), offsetof(RegionContext, fitsField), offsetof(RegionContext, keys),
-                              offsetof(RegionContext, makeRoom), offsetof(RegionContext, findKey), offsetof(RegionContext, setKey),
-                              offsetof(RegionContext, stackEnd), offsetof(RegionContext, left), offsetof(RegionContext, leftCount)}) {
+    for (const size_t word : kSharedContextWords) {
         e.load(r9, ctx(word));
         e.store(at(r10, static_cast<int32_t>(word)), r9);
     }
@@ -2393,6 +2550,23 @@ bool lookList(Encoder& e, const Step& st, const EmitPlace& p, bool floats) {
     return true;
 }
 STEP(lookw) { return lookList(e, st, p, false); }
+// A list of values looked at once (part 11): the C++ step's, once as the region starts.
+STEP(lookv) {
+    callStep(e, st, p);
+    return true;
+}
+// Slot ww_slot2 = item ic of the list of values held as ww_slot: its 16 bytes copied (the index checked against how
+// many may be read, unless proven before the loop: part 10).
+STEP(hidxv) {
+    const Index ix = checked(st, byReg(I(st, 0)));
+    indexUnder(e, heldWord(p, st, 1), ix);
+    e.load(kScratch, heldWord(p, st, 0));
+    e.mov(kScratch2, ix.r);
+    e.shiftImm(Enc::Shl, kScratch2, 4);
+    e.loadupd(xmm(14), at(kScratch, kScratch2, 1));
+    e.storeupd(slotAt(st.slot2), xmm(14));
+    return true;
+}
 STEP(lookf) { return lookList(e, st, p, true); }
 
 // ---- Lists of a value type's items looked at once (part 3) ----
@@ -2572,6 +2746,174 @@ void callStep(Encoder& e, const Step& st, const EmitPlace& p) {
         e.jump(NE, exit());
     }
 }
+// An object the region kept in registers, made where it leaves (part 8's mkobjat) in the code itself (emitter
+// plan part 11): a block of its size from the thread's pool (its list of free ones, else cut from its chunk), the
+// plan's ready object copied into it (16 bytes at a time, from the region's constants), its core, at the head of
+// the VM's list of objects, its bytes counted (past the count the VM collects at, the VM's flag set: the region
+// leaves at its next safe point, where it collects); slot ww_slot = it. The VM's maker (the C++ step) where the
+// pool has none at hand, or the class's shape is not the plan's any more.
+STEP(mkobjq) {
+    const ObjectPlan& plan = *reinterpret_cast<const ObjectPlan*>(static_cast<intptr_t>(st.ki));
+    const size_t bytes = plan.ready.size() * 8;
+    if (bytes == 0 || bytes > static_cast<size_t>(Lay::kPoolLargest) || bytes % 16 != 0 || plan.shapeAt == nullptr) {
+        callStep(e, st, p);
+        return true;
+    }
+    const int slow = e.label(), cut = e.label(), have = e.label(), counted = e.label();
+    const int32_t freeAt = static_cast<int32_t>(Lay::kPoolFree + (bytes / 16) * 8);
+    const int32_t cutAt = Lay::kPoolCut, endAt = Lay::kPoolCutEnd;
+    e.movImm(kScratch, static_cast<int64_t>(reinterpret_cast<intptr_t>(plan.shapeAt)));
+    e.load32(kScratch, at(kScratch));
+    cmpK(e, kScratch, static_cast<int64_t>(plan.shape));
+    e.jump(NE, local(slow));
+    e.load(kScratch, contextAt(p, offsetof(RegionContext, shared)));
+    e.load(kScratch, at(kScratch, static_cast<int32_t>(offsetof(RegionShared, pool))));
+    e.test(kScratch, kScratch);
+    e.jump(E, local(slow));
+    e.load(kScratch2, at(kScratch, freeAt));
+    e.test(kScratch2, kScratch2);
+    e.jump(E, local(cut));
+    e.movqToXmm(xmm(15), kScratch2);
+    e.load(kScratch2, at(kScratch2));
+    e.store(at(kScratch, freeAt), kScratch2);
+    e.movqFromXmm(kScratch2, xmm(15));
+    e.jump(local(have));
+    e.bind(cut);
+    e.load(kScratch2, at(kScratch, cutAt));
+    e.movqToXmm(xmm(15), kScratch2);
+    e.lea(kScratch2, at(kScratch2, static_cast<int32_t>(bytes)));
+    e.aluLoad(Enc::Cmp, kScratch2, at(kScratch, endAt));
+    e.jump(A, local(slow));
+    e.store(at(kScratch, cutAt), kScratch2);
+    e.movqFromXmm(kScratch2, xmm(15));
+    e.bind(have);
+    e.leaK(kScratch, plan.ready.data(), bytes);
+    for (size_t o = 0; o < bytes; o += 16) {
+        e.loadupd(xmm(14), at(kScratch, static_cast<int32_t>(o)));
+        e.storeupd(at(kScratch2, static_cast<int32_t>(o)), xmm(14));
+    }
+    e.load(kScratch, contextAt(p, offsetof(RegionContext, core)));
+    e.storeByte(at(kScratch2, 16 + plan.coreAt), kScratch);
+    e.load(kScratch, contextAt(p, offsetof(RegionContext, shared)));
+    e.load(kScratch, at(kScratch, static_cast<int32_t>(offsetof(RegionShared, objects))));
+    e.load(kScratch, at(kScratch));
+    e.store(at(kScratch2, 16 + plan.nextAt), kScratch);
+    e.lea(kScratch2, at(kScratch2, 16));
+    e.load(kScratch, contextAt(p, offsetof(RegionContext, shared)));
+    e.load(kScratch, at(kScratch, static_cast<int32_t>(offsetof(RegionShared, objects))));
+    e.store(at(kScratch), kScratch2);
+    e.load(kScratch, contextAt(p, offsetof(RegionContext, shared)));
+    e.load(kScratch, at(kScratch, static_cast<int32_t>(offsetof(RegionShared, made))));
+    e.aluMemImm(Enc::Add, at(kScratch), static_cast<int32_t>(plan.counted));
+    e.load(kScratch, at(kScratch));
+    e.movqToXmm(xmm(15), kScratch2);
+    e.load(kScratch2, contextAt(p, offsetof(RegionContext, shared)));
+    e.load(kScratch2, at(kScratch2, static_cast<int32_t>(offsetof(RegionShared, collectAt))));
+    e.aluLoad(Enc::Cmp, kScratch, at(kScratch2));
+    e.jump(BE, local(counted));
+    e.load(kScratch, contextAt(p, offsetof(RegionContext, attention)));
+    e.storeByteImm(at(kScratch), 1);
+    e.bind(counted);
+    e.movqFromXmm(kScratch2, xmm(15));
+    e.storeImm32(slotAt(st.slot), Lay::kKindObj);  // (the kind and its 7 bytes of nothing, then the object: two stores)
+    e.store(slotAt(st.slot, 8), kScratch2);
+    e.jump(next());
+    e.bind(slow);
+    callStep(e, st, p);
+    return true;
+}
+// Whether a std::vector is three words, its first item's address, its end's and its room's end, as both
+// standard libraries ww is built with keep it (part 11.2 adds to a list's values in the code where so).
+bool vectorAsWords() {
+    static const bool same = [] {
+        std::vector<std::array<uint64_t, 2>> v;
+        v.reserve(3);
+        v.push_back({});
+        uint64_t words[3];
+        std::memcpy(words, &v, sizeof words);
+        return sizeof v == sizeof words && words[0] == reinterpret_cast<uint64_t>(v.data()) && words[1] == reinterpret_cast<uint64_t>(v.data() + 1) &&
+               words[2] == reinterpret_cast<uint64_t>(v.data() + v.capacity());
+    }();
+    return same;
+}
+// An object added to a list (part 8's pusho) in the code itself (emitter plan part 11.2): the list in slot ww_slot
+// one of values (not packed), its core's outside any parallel section, not frozen, no enum being made; the value in
+// slot (ww_slot2 & 0xFFFFFF) an object of a class; the list's values with room for one more: the value copied in,
+// their end moved on, its 16 bytes counted as the VM's add counts them; true to slot (ww_slot2 >> 24 & 0xFFFF).
+// Anything else the C++ step's (the VM's add; where that will not, the VM's own, no miss: its jump).
+STEP(pusho) {
+    if (!vectorAsWords()) {
+        callStep(e, st, p);
+        return true;
+    }
+    const int64_t value = st.slot2 & 0xFFFFFF, answer = (st.slot2 >> 24) & 0xFFFF;
+    const int slow = e.label();
+    e.cmpByteImm(slotAt(st.slot), Lay::kKindObj);
+    e.jump(NE, local(slow));
+    e.load(kScratch, slotAt(st.slot, 8));
+    e.cmpByteImm(at(kScratch, Lay::kObjType), Lay::kTypeList);
+    e.jump(NE, local(slow));
+    e.aluMemImm(Enc::Cmp, at(kScratch, Lay::kListPack), 0);
+    e.jump(NE, local(slow));
+    e.cmpByteImm(at(kScratch, Lay::kObjCore), 0);
+    e.jump(NE, local(slow));
+    e.cmpByteImm(at(kScratch, Lay::kObjFrozen), 0);
+    e.jump(NE, local(slow));
+    e.aluMemImm(Enc::Cmp, contextAt(p, offsetof(RegionContext, core)), 0);
+    e.jump(NE, local(slow));
+    e.load(kScratch2, contextAt(p, offsetof(RegionContext, shared)));
+    e.load(kScratch2, at(kScratch2, static_cast<int32_t>(offsetof(RegionShared, pendingEnums))));
+    e.load32(kScratch2, at(kScratch2));
+    e.test(kScratch2, kScratch2);
+    e.jump(NE, local(slow));
+    e.cmpByteImm(slotAt(value), Lay::kKindObj);
+    e.jump(NE, local(slow));
+    e.load(kScratch2, slotAt(value, 8));
+    e.cmpByteImm(at(kScratch2, Lay::kObjType), Lay::kTypeInstance);
+    e.jump(NE, local(slow));
+    e.load(kScratch2, at(kScratch, Lay::kListItems + 8));
+    e.aluLoad(Enc::Cmp, kScratch2, at(kScratch, Lay::kListItems + 16));
+    e.jump(AE, local(slow));
+    e.loadupd(xmm(14), slotAt(value));
+    e.storeupd(at(kScratch2), xmm(14));
+    e.lea(kScratch2, at(kScratch2, 16));
+    e.store(at(kScratch, Lay::kListItems + 8), kScratch2);
+    e.load(kScratch, contextAt(p, offsetof(RegionContext, shared)));
+    e.load(kScratch, at(kScratch, static_cast<int32_t>(offsetof(RegionShared, made))));
+    e.aluMemImm(Enc::Add, at(kScratch), 16);
+    e.storeImm32(slotAt(answer), Lay::kKindBool);
+    e.storeImm32(slotAt(answer, 8), 1);
+    e.jump(next());
+    e.bind(slow);
+    callStep(e, st, p);
+    return true;
+}
+// An int's bit counts in its own register (emitter plan part 11.3): POPCNT, LZCNT, TZCNT where the processor has
+// them (asked once, as part 4 asks); the C++ step where it does not (WW_CPU=baseline).
+STEP(popcnti) {
+    if (!processor().popcnt) {
+        callStep(e, st, p);
+        return true;
+    }
+    e.popcnt(I(st, 0), I(st, 0));
+    return true;
+}
+STEP(lzcnti) {
+    if (!processor().lzcnt) {
+        callStep(e, st, p);
+        return true;
+    }
+    e.lzcnt(I(st, 0), I(st, 0));
+    return true;
+}
+STEP(tzcnti) {
+    if (!processor().bmi1) {
+        callStep(e, st, p);
+        return true;
+    }
+    e.tzcnt(I(st, 0), I(st, 0));
+    return true;
+}
 STEP(called) {
     callStep(e, st, p);
     return true;
@@ -2590,16 +2932,16 @@ constexpr Family kFamilies[] = {
     {"addik", addik}, {"addikr", addikr}, {"addwi", addwi}, {"addwik", addwik}, {"andi", andi}, {"andik", andik},
     {"boxb", boxb}, {"boxc", boxc}, {"boxf", boxf}, {"boxi", boxi}, {"ceili", ceili}, {"cellc", cellc}, {"cellk", cellk}, {"cellv", cellv}, {"chkbyk", chkbyk}, {"chkbyte", chkbyte},
     {"chkdivi", chkdivi}, {"chkf", chkf}, {"chkgek", chkgek}, {"chki", chki}, {"chkint", chkint}, {"chkle", chkle}, {"chklist", chklist}, {"chkshift", chkshift},
-    {"clsflag", clsflag}, {"clsis", clsis}, {"copyslot", copyslot}, {"count", count}, {"ctxk", ctxk}, {"ctxlf", ctxlf}, {"ctxli", ctxli},
+    {"clsflag", clsflag}, {"clsis", clsis}, {"cmpstr", cmpstr}, {"cmpstrk", cmpstrk}, {"copyslot", copyslot}, {"count", count}, {"ctxk", ctxk}, {"ctxlf", ctxlf}, {"ctxli", ctxli},
     {"ctxsf", ctxsf}, {"ctxsi", ctxsi}, {"cvtfi", cvtfi}, {"cvtif", cvtif}, {"deci", deci}, {"divf", divf},
     {"divfk", divfk}, {"divfkr", divfkr}, {"divi", divi}, {"divik", divik}, {"eqff", eqff}, {"eqfk", eqfk},
     {"eqii", eqii}, {"eqik", eqik}, {"fitsv", fitsv}, {"floori", floori}, {"geff", geff}, {"gefk", gefk}, {"geii", geii}, {"geik", geik},
     {"getg", getg}, {"getpf", getpf}, {"getpi", getpi}, {"getpv", getpv}, {"gtff", gtff}, {"gtfk", gtfk},
-    {"gtii", gtii}, {"gtik", gtik}, {"hgetpf", hgetpf}, {"hgetpi", hgetpi}, {"hgetpv", hgetpv}, {"hidxbool", hidxbool},
+    {"gtii", gtii}, {"gtik", gtik}, {"hashstr", hashstr}, {"hgetpf", hgetpf}, {"hgetpi", hgetpi}, {"hgetpv", hgetpv}, {"hidxbool", hidxbool},
     {"hidxf", hidxf}, {"hidxfk", hidxfk}, {"hidxn16s", hidxn16s}, {"hidxn16u", hidxn16u}, {"hidxn32s", hidxn32s},
     {"hidxn32u", hidxn32u}, {"hidxnk16s", hidxnk16s}, {"hidxnk16u", hidxnk16u}, {"hidxnk32s", hidxnk32s},
     {"hidxnk32u", hidxnk32u}, {"hidxp2h", hidxp2h}, {"hidxp2i", hidxp2i}, {"hidxp2w", hidxp2w}, {"hidxpb", hidxpb},
-    {"hidxpf", hidxpf}, {"hidxpi", hidxpi}, {"hidxw", hidxw}, {"hidxwk", hidxwk}, {"hiref", hiref}, {"homecopy", homecopy},
+    {"hidxpf", hidxpf}, {"hidxpi", hidxpi}, {"hidxv", hidxv}, {"hidxw", hidxw}, {"hidxwk", hidxwk}, {"hiref", hiref}, {"homecopy", homecopy},
     {"homelf", homelf}, {"homeli", homeli}, {"homesf", homesf}, {"homesi", homesi}, {"hsetbool", hsetbool}, {"hsetf", hsetf},
     {"hsetnb16s", hsetnb16s}, {"hsetnb16u", hsetnb16u}, {"hsetnb32s", hsetnb32s}, {"hsetnb32u", hsetnb32u},
     {"hsetni16s", hsetni16s}, {"hsetni16u", hsetni16u}, {"hsetni32s", hsetni32s}, {"hsetni32u", hsetni32u},
@@ -2612,23 +2954,23 @@ constexpr Family kFamilies[] = {
     {"jngtii", jngtii}, {"jngtik", jngtik}, {"jninst", jninst}, {"jnleff", jnleff}, {"jnlefk", jnlefk}, {"jnleii", jnleii},
     {"jnleik", jnleik}, {"jnltff", jnltff}, {"jnltfk", jnltfk}, {"jnltii", jnltii}, {"jnltik", jnltik}, {"jnseen", jnseen},
     {"jtrue", jtrue}, {"jump", jump}, {"keepl", keepl}, {"leff", leff}, {"lefk", lefk}, {"leii", leii}, {"leik", leik},
-    {"loadf", loadf}, {"loadflag", loadflag}, {"loadi", loadi}, {"lookf", lookf}, {"lookw", lookw},
+    {"loadf", loadf}, {"loadflag", loadflag}, {"loadi", loadi}, {"lookf", lookf}, {"lookv", lookv}, {"lookw", lookw},
     {"loopback", loopback}, {"loopbackc", loopbackc}, {"loopbackn", loopbackn}, {"loopeqii", loopeqii}, {"loopeqik", loopeqik},
     {"loopgeii", loopgeii}, {"loopgeik", loopgeik}, {"loopgtii", loopgtii}, {"loopgtik", loopgtik},
     {"loopleii", loopleii},
     {"loopleik", loopleik}, {"loopltii", loopltii}, {"loopltik", loopltik}, {"loopneii", loopneii}, {"loopneik", loopneik},
     {"ltff", ltff}, {"ltfk", ltfk},
-    {"ltii", ltii}, {"ltik", ltik}, {"maxf", maxf}, {"maxi", maxi}, {"minf", minf}, {"mini", mini}, {"modi", modi},
+    {"ltii", ltii}, {"ltik", ltik}, {"lzcnti", lzcnti}, {"maxf", maxf}, {"maxi", maxi}, {"minf", minf}, {"mini", mini}, {"mkobjq", mkobjq}, {"modi", modi},
     {"modik", modik}, {"movf", movf}, {"movi", movi}, {"mulf", mulf}, {"mulfk", mulfk}, {"mulfkr", mulfkr},
     {"muli", muli}, {"mulik", mulik}, {"mulikr", mulikr}, {"ncall", ncall}, {"ncallv", ncallv}, {"negf", negf}, {"negi", negi}, {"nleft", nleft}, {"noflag", noflag},
     {"notflag", notflag}, {"notnull", notnull}, {"nullslot", nullslot}, {"numf", numf}, {"objcls", objcls}, {"ori", ori}, {"orik", orik},
-    {"packb", packb}, {"poisonslot", poisonslot}, {"pushf", pushf}, {"pushi", pushi}, {"rcntae", rcntae},
+    {"packb", packb}, {"poisonslot", poisonslot}, {"popcnti", popcnti}, {"pushf", pushf}, {"pushi", pushi}, {"pusho", pusho}, {"rcntae", rcntae},
     {"rcntai", rcntai}, {"rcntde", rcntde}, {"rcntdi", rcntdi}, {"ret", ret}, {"roundi", roundi},
     {"safepoint", safepoint}, {"setf", setf}, {"setfalse", setfalse}, {"setfk", setfk}, {"setik", setik},
     {"setnull", setnull}, {"setpf", setpf}, {"setpi", setpi}, {"settrue", settrue}, {"setwb", setwb}, {"setwi", setwi},
     {"shli", shli}, {"shlik", shlik}, {"shri", shri}, {"shrik", shrik}, {"sizew", sizew}, {"slotk", slotk}, {"sqrtf", sqrtf},
     {"storeb", storeb}, {"storeby", storeby}, {"storef", storef}, {"storei", storei}, {"storew", storew},
-    {"subf", subf}, {"subfk", subfk}, {"subfkr", subfkr}, {"subi", subi}, {"subik", subik}, {"subikr", subikr},
+    {"subf", subf}, {"subfk", subfk}, {"subfkr", subfkr}, {"subi", subi}, {"subik", subik}, {"subikr", subikr}, {"tzcnti", tzcnti},
     {"ushr32", ushr32}, {"ushri", ushri}, {"ushrik", ushrik}, {"valpb", valpb}, {"valpf", valpf}, {"valph", valph},
     {"valpi", valpi}, {"valpw", valpw}, {"vcell", vcell}, {"waddi", waddi}, {"waddik", waddik}, {"wmuli", wmuli}, {"wmulik", wmulik},
     {"wsubi", wsubi}, {"wsubik", wsubik}, {"xori", xori}, {"xorik", xorik},

@@ -648,6 +648,9 @@ enum class NumericOp : uint8_t {
     MaxFloat,
     ToByte,         // int.toByte(): an error outside 0 to 255
     ToByteWrapped,  // int.toByteWrapped(): the low 8 bits
+    OneBits,        // int.countOneBits(), countLeadingZeroBits(), countTrailingZeroBits() (emitter plan part 11.3)
+    LeadingZeros,
+    TrailingZeros,
     Count_
 };
 inline int numericArity(uint8_t which) {
@@ -1092,9 +1095,9 @@ void loadBody(FunctionProto& f);
 // native.cpp checks native::RegionContext fits.
 // (ARM64's registers about a step done in C++ take 16 more: emitter plan part 5.)
 #if defined(__aarch64__) || defined(_M_ARM64)
-constexpr int kNativeContextSlots = 240;
+constexpr int kNativeContextSlots = 244;
 #else
-constexpr int kNativeContextSlots = 224;
+constexpr int kNativeContextSlots = 228;
 #endif
 
 struct StackSteps {

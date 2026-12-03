@@ -17,6 +17,7 @@
 // where it cannot: what it reads of an object is in layout.h.
 
 #include <algorithm>
+#include <bit>
 #include <atomic>
 #include <cmath>
 #include <cstddef>
@@ -60,6 +61,24 @@ struct Slot {  // a frame's slot, as the VM keeps it: a kind and an 8-byte paylo
     };
 };
 static_assert(sizeof(Slot) == kValueSize, "a slot is a value");
+struct Shared {  // native.h's RegionShared
+    const double* units;
+    void* (*makeBox)(void* vm, const void* cls) noexcept;
+    const uint64_t* keys;
+    bool (*makeRoom)(void* vm, const void* list) noexcept;
+    int (*findKey)(const void* table, const void* key, void* out) noexcept;
+    int (*setKey)(void* vm, const void* table, const void* key, const void* value) noexcept;
+    void* (*makeObject)(void* vm, const void* plan) noexcept;
+    bool (*fitsField)(void* vm, const void* field, const void* value) noexcept;
+    bool (*addToList)(void* vm, void* list, const void* value) noexcept;
+    void* pool;  // (part 11: objects made in the code, steps_x64.cpp's mkobjq)
+    void* objects;
+    uint64_t* made;
+    const uint64_t* collectAt;
+    const int32_t* pendingEnums;
+    int (*textOrder)(const void* a, const void* b, int64_t op) noexcept;
+    int64_t (*textHash)(const void* s) noexcept;
+};
 struct Ctx {  // native.h's RegionContext, its words typed as the steps read them
     const volatile uint8_t* attention;
     uint64_t core;
@@ -71,27 +90,21 @@ struct Ctx {  // native.h's RegionContext, its words typed as the steps read the
     uint64_t heldAt[16];
     uint64_t homes[32];
     const uint8_t* const* upvalues;
-    const double* units;
     void* vm;
-    void* (*makeBox)(void* vm, const void* cls) noexcept;
     uint8_t* places;
-    const uint64_t* keys;
-    bool (*makeRoom)(void* vm, const void* list) noexcept;
-    int (*findKey)(const void* table, const void* key, void* out) noexcept;
-    int (*setKey)(void* vm, const void* table, const void* key, const void* value) noexcept;
     int64_t callsLeft;
     const void* stackEnd;
     NativeLeft* left;
     uint64_t* leftCount;
     StepRegisters regs;
-    void* (*makeObject)(void* vm, const void* plan) noexcept;
-    bool (*fitsField)(void* vm, const void* field, const void* value) noexcept;
-    bool (*addToList)(void* vm, void* list, const void* value) noexcept;
     uint64_t kept[32];
+    const Shared* shared;
 };
 static_assert(sizeof(Ctx) == sizeof(RegionContext) && offsetof(Ctx, t) == offsetof(RegionContext, t) &&
                   offsetof(Ctx, globals) == offsetof(RegionContext, globals) && offsetof(Ctx, upvalues) == offsetof(RegionContext, upvalues) &&
-                  offsetof(Ctx, setKey) == offsetof(RegionContext, setKey) && offsetof(Ctx, regs) == offsetof(RegionContext, regs) && offsetof(Ctx, kept) == offsetof(RegionContext, kept),
+                  offsetof(Ctx, leftCount) == offsetof(RegionContext, leftCount) && offsetof(Shared, fitsField) == offsetof(RegionShared, fitsField) && offsetof(Shared, units) == offsetof(RegionShared, units) && offsetof(Ctx, regs) == offsetof(RegionContext, regs) && offsetof(Ctx, kept) == offsetof(RegionContext, kept) &&
+                  offsetof(Ctx, shared) == offsetof(RegionContext, shared) && sizeof(Shared) == sizeof(RegionShared) &&
+                  offsetof(Shared, textHash) == offsetof(RegionShared, textHash),
               "steps.cpp's Ctx is native.h's RegionContext");
 
 // The frame a step runs on: its slots, its own constants, and the registers as the region left
@@ -519,6 +532,18 @@ I_A(ITWO_A, x)
         if (static_cast<uint64_t>(i##a) + 1 <= 1) EXIT;                         \
         NEXT;                                                                   \
     }                                                                           \
+    STENCIL(popcnti_##a) {                                                      \
+        i##a = std::popcount(static_cast<uint64_t>(i##a));                      \
+        NEXT;                                                                   \
+    }                                                                           \
+    STENCIL(lzcnti_##a) {                                                       \
+        i##a = std::countl_zero(static_cast<uint64_t>(i##a));                   \
+        NEXT;                                                                   \
+    }                                                                           \
+    STENCIL(tzcnti_##a) {                                                       \
+        i##a = std::countr_zero(static_cast<uint64_t>(i##a));                   \
+        NEXT;                                                                   \
+    }                                                                           \
     STENCIL(chkgek_##a) {                                                       \
         if (i##a < ww_ki) EXIT;                                                 \
         NEXT;                                                                   \
@@ -624,6 +649,33 @@ STENCIL(jtrue) {
 }
 // A bool slot read into the flag register, leaving for the VM where it holds no bool.
 // The flag = whether slot ww_slot holds null (2026-11-16: `c != null`, == and a not).
+// Two strings compared (emitter plan part 11.4): the flag = whether slot ww_slot's string and slot ww_slot2's hold
+// `a op b` (op ww_ki: '=', 'l' <, 'e' <=, 'g' >, 'G' >=), as the VM compares them (ctx->textOrder); a slot that holds
+// no string, the VM's.
+STENCIL(cmpstr) {
+    const Slot& a = (*slotAt(base));
+    const Slot& b = (*slot2At(base));
+    if (a.kind != kKindObj || b.kind != kKindObj || a.p[kObjType] != kTypeString || b.p[kObjType] != kTypeString) EXIT;
+    i9 = ctx->shared->textOrder(a.p, b.p, ww_ki);
+    NEXT;
+}
+// ia = the hashCode() of the string in slot ww_slot (emitter plan part 11.4), as the VM gives it (ctx->textHash);
+// anything else the VM's.
+#define HASHSTR(a, ...)                                                         \
+    STENCIL(hashstr_##a) {                                                      \
+        const Slot& s = (*slotAt(base));                                        \
+        if (s.kind != kKindObj || s.p[kObjType] != kTypeString) EXIT;           \
+        i##a = ctx->shared->textHash(s.p);                                              \
+        NEXT;                                                                   \
+    }
+I_A(HASHSTR, x)
+// The same against a constant string (ww_slot2: the ObjString).
+STENCIL(cmpstrk) {
+    const Slot& a = (*slotAt(base));
+    if (a.kind != kKindObj || a.p[kObjType] != kTypeString) EXIT;
+    i9 = ctx->shared->textOrder(a.p, reinterpret_cast<const uint8_t*>(ww_slot2), ww_ki);
+    NEXT;
+}
 STENCIL(isnull) {
     i9 = (*slotAt(base)).kind == kKindNull;
     NEXT;
@@ -631,13 +683,13 @@ STENCIL(isnull) {
 // ---- Maps and sets (2026-11-16, sets-maps-plan part 1) ----
 
 // The key looked up in the map or set in slot ww_slot, which is of the kind ww_ret (ObjType: a
-// map, or a set), by the VM's way (ctx->findKey, which runs no WinterWolf code): 1 found (a map's
+// map, or a set), by the VM's way (ctx->shared->findKey, which runs no WinterWolf code): 1 found (a map's
 // value copied to `out`, where given), 0 not, -1 the VM's (anything else, a key of another
 // kind, a stored key that may have an == of its own).
 INLINE int findKey(Frame base, const Slot& key, Slot* out) {
     const Slot& table = (*slotAt(base));
     if (table.kind != kKindObj || table.p[kObjType] != static_cast<uint8_t>(ww_ret)) return -1;
-    return ctx->findKey(table.p, &key, out);
+    return ctx->shared->findKey(table.p, &key, out);
 }
 // An int key looked up in the step itself (the spike's second way, 2026-11-16): the table of the
 // map or set in slot ww_slot, of the kind ww_ret (a set no view of a map), probed as ValueMap's
@@ -817,7 +869,7 @@ STENCIL(hask) {
 }
 // The map in slot ww_slot (ww_ret: ObjType::Map) given the value in slot ww_slot2 for the key in
 // slot ww_ki (part 2: `map[k] = v`): an int or string key already there, the map this core's and not frozen,
-// the value no Ref: written in its entry here; anything else by the VM's way (ctx->setKey: a new
+// the value no Ref: written in its entry here; anything else by the VM's way (ctx->shared->setKey: a new
 // key added), or the VM's.
 STENCIL(mapset) {
     const Slot& table = (*slotAt(base));
@@ -831,7 +883,7 @@ STENCIL(mapset) {
         }
     }
     if (table.kind != kKindObj || table.p[kObjType] != static_cast<uint8_t>(ww_ret)) EXIT;
-    if (ctx->setKey(ctx->vm, table.p, &key, &value) < 0) EXIT;
+    if (ctx->shared->setKey(ctx->vm, table.p, &key, &value) < 0) EXIT;
     NEXT;
 }
 // The key in slot ww_ki added to the set in slot ww_slot (ww_ret: ObjType::Set; part 2,
@@ -839,7 +891,7 @@ STENCIL(mapset) {
 STENCIL(setadd) {
     const Slot& table = (*slotAt(base));
     if (table.kind != kKindObj || table.p[kObjType] != static_cast<uint8_t>(ww_ret)) EXIT;
-    const int r = ctx->setKey(ctx->vm, table.p, &base[ww_ki], nullptr);
+    const int r = ctx->shared->setKey(ctx->vm, table.p, &base[ww_ki], nullptr);
     if (r < 0) EXIT;
     i9 = r;
     NEXT;
@@ -1345,25 +1397,25 @@ I_A(PACKB_A, x)
 I_A(MKSM, x)
 // Making a value of a value type in a box (2026-11-15: `Rect(x, y, w, h)`, its fields ints,
 // floats or bytes, made from its header alone): where slot ww_slot holds the class ww_ki (what is
-// called), the box made by the VM (ctx->makeBox, its bytes zero; null where a collection is due,
+// called), the box made by the VM (ctx->shared->makeBox, its bytes zero; null where a collection is due,
 // and then the VM makes the call), and slot ww_slot2 = it. Its fields are written next (boxi,
 // boxf, boxb), which nothing between reads.
 STENCIL(mkbox) {
     const Slot& f = (*slotAt(base));
     if (f.kind != kKindObj || reinterpret_cast<int64_t>(f.p) != ww_ki) EXIT;
-    void* const box = ctx->makeBox(ctx->vm, reinterpret_cast<const void*>(ww_ki));
+    void* const box = ctx->shared->makeBox(ctx->vm, reinterpret_cast<const void*>(ww_ki));
     if (box == nullptr) EXIT;
     putValue(&(*slot2At(base)), kKindObj, reinterpret_cast<uint64_t>(box));
     NEXT;
 }
 // Making an object of a class (emitter plan part 8): where slot ww_slot holds the class of the plan ww_ki
-// (what is called), the object made by the VM (ctx->makeObject; null where a collection is due, and then
+// (what is called), the object made by the VM (ctx->shared->makeObject; null where a collection is due, and then
 // the VM makes the call), and slot ww_slot2 = it. The fields its arguments give are written next (boxi,
 // boxf), which nothing between reads.
 STENCIL(mkobj) {
     const Slot& f = (*slotAt(base));
     if (f.kind != kKindObj || f.p != *reinterpret_cast<uint8_t* const*>(ww_ki)) EXIT;
-    void* const made = ctx->makeObject(ctx->vm, reinterpret_cast<const void*>(ww_ki));
+    void* const made = ctx->shared->makeObject(ctx->vm, reinterpret_cast<const void*>(ww_ki));
     if (made == nullptr) EXIT;
     putValue(&(*slot2At(base)), kKindObj, reinterpret_cast<uint64_t>(made));
     NEXT;
@@ -1372,14 +1424,21 @@ STENCIL(mkobj) {
 // object of the plan ww_ki, made whether a collection is due or not (the plan's lowest bit, given to the
 // VM's maker), its fields written next. Memory that cannot be had ends the program, as nothing can be left here.
 STENCIL(mkobjat) {
-    void* const made = ctx->makeObject(ctx->vm, reinterpret_cast<const void*>(ww_ki | 1));
+    void* const made = ctx->shared->makeObject(ctx->vm, reinterpret_cast<const void*>(ww_ki | 1));
+    if (made == nullptr) std::abort();
+    putValue(&(*slotAt(base)), kKindObj, reinterpret_cast<uint64_t>(made));
+    NEXT;
+}
+// The same, made in the code where it can be (emitter plan part 11, steps_x64.cpp's mkobjq): here the VM's maker.
+STENCIL(mkobjq) {
+    void* const made = ctx->shared->makeObject(ctx->vm, reinterpret_cast<const void*>(ww_ki | 1));
     if (made == nullptr) std::abort();
     putValue(&(*slotAt(base)), kKindObj, reinterpret_cast<uint64_t>(made));
     NEXT;
 }
 // Slot ww_slot's value one the field ww_ki (an ObjectPlan::Argument) may be given, else the VM's.
 STENCIL(fitsv) {
-    if (!ctx->fitsField(ctx->vm, reinterpret_cast<const void*>(ww_ki), &(*slotAt(base)))) EXIT;
+    if (!ctx->shared->fitsField(ctx->vm, reinterpret_cast<const void*>(ww_ki), &(*slotAt(base)))) EXIT;
     NEXT;
 }
 // The region left here now and then, each ww_ki-th time any is asked (WW_NATIVE_LEAVE, emitter plan part 8.4:
@@ -1395,13 +1454,13 @@ STENCIL(leavenow) {
     NEXT;
 }
 // The object the function runs on (slot 0) an object of the class ww_ki, or a value of it in a
-// box, and no key gone into or out of any Table since the region was made (*ctx->keys ==
+// box, and no key gone into or out of any Table since the region was made (*ctx->shared->keys ==
 // ww_ret): a bare name found then to be no member of it is still none, and is the global
 // (INVOKE_IMPLICIT, 2026-11-15). Anything else the VM's.
 STENCIL(nomember) {
     const Slot& self = base[0];
     if (self.kind != kKindObj || (self.p[kObjType] != kTypeInstance && self.p[kObjType] != kTypeValue) ||
-        word<int64_t>(self.p + kInstClass) != ww_ki || *ctx->keys != static_cast<uint64_t>(ww_ret))
+        word<int64_t>(self.p + kInstClass) != ww_ki || *ctx->shared->keys != static_cast<uint64_t>(ww_ret))
         EXIT;
     NEXT;
 }
@@ -1574,11 +1633,11 @@ INLINE uint8_t* roomToAdd(const Slot& s, Frame base, uint8_t store, uint8_t*& pa
 }
 // roomToAdd for a step adding one item, a list whose items may be null too; where the list has
 // no room and the step may have room made (ww_ret: the region keeps no list's block address,
-// 2026-11-16), made by the VM (ctx->makeRoom: twice the items, at least 8), and looked for again.
+// 2026-11-16), made by the VM (ctx->shared->makeRoom: twice the items, at least 8), and looked for again.
 // Without it each add to a list made afresh, as it grows, left for the VM's.
 INLINE uint8_t* roomMade(const Slot& s, Frame base, uint8_t store, uint8_t*& pack, bool& full) {
     uint8_t* at = roomToAdd(s, base, store, pack, true, &full);
-    if (at == nullptr && full && ww_ret != 0 && ctx->makeRoom(ctx->vm, s.p)) {
+    if (at == nullptr && full && ww_ret != 0 && ctx->shared->makeRoom(ctx->vm, s.p)) {
         full = false;
         at = roomToAdd(s, base, store, pack, true, &full);
     }
@@ -1619,7 +1678,7 @@ INLINE void added(uint8_t* pack) {
            the step may (roomMade), or the VM's add (no miss) */                \
         if (static_cast<uint64_t>(word<uint8_t*>(pack + kPackBlock + 16) - end) < width || \
             (pack[kPackNullable] != 0 && !nullWordAt(pack, word<uint64_t>(pack + kPackCount)))) { \
-            if (ww_ret == 0 || !ctx->makeRoom(ctx->vm, o)) JUMP;                \
+            if (ww_ret == 0 || !ctx->shared->makeRoom(ctx->vm, o)) JUMP;                \
             end = word<uint8_t*>(pack + kPackBlock + 8);                        \
             if (static_cast<uint64_t>(word<uint8_t*>(pack + kPackBlock + 16) - end) < width || \
                 (pack[kPackNullable] != 0 && !nullWordAt(pack, word<uint64_t>(pack + kPackCount)))) \
@@ -1738,7 +1797,7 @@ STENCIL(pusho) {
     const Slot& s = (*slotAt(base));
     if (s.kind != kKindObj || s.p[kObjType] != kTypeList) EXIT;
     const uint64_t what = static_cast<uint64_t>(ww_slot2);
-    if (!ctx->addToList(ctx->vm, const_cast<uint8_t*>(s.p), &base[what & 0xFFFFFF])) JUMP;  // (the VM's add, no miss)
+    if (!ctx->shared->addToList(ctx->vm, const_cast<uint8_t*>(s.p), &base[what & 0xFFFFFF])) JUMP;  // (the VM's add, no miss)
     storeSlot(base, static_cast<int64_t>((what >> 24) & 0xFFFF), kKindBool, 1);
     NEXT;
 }
@@ -2489,6 +2548,31 @@ INLINE void lookAt(const Slot& s, Frame base, int64_t k, bool floats) {
         h[3] = 3;
     }
 }
+// A list of values looked at once (emitter plan part 11): its items' address and, where its core may read it, how many;
+// nothing to be changed through it. Anything else nothing (each read through it then the VM's).
+STENCIL(lookv) {
+    uint64_t* h = ctx->lists + 4 * ww_ki;
+    h[0] = h[1] = h[2] = h[3] = 0;
+    const Slot& s = (*slotAt(base));
+    if (s.kind != kKindObj || s.p[kObjType] != kTypeList || word<const uint8_t*>(s.p + kListPack) != nullptr) {
+        NEXT;
+    }
+    const Slot* first = word<const Slot*>(s.p + kListItems);
+    const Slot* last = word<const Slot*>(s.p + kListItems + 8);
+    h[0] = reinterpret_cast<uint64_t>(first);
+    if (mayRead(s.p, base)) h[1] = static_cast<uint64_t>(last - first);
+    h[3] = 5;
+    NEXT;
+}
+// Slot ww_slot2 = item ic of the list of values held as ww_slot (lookv): its 16 bytes copied; out of range the VM's.
+#define HIDXV(c, ...)                                                           \
+    STENCIL(hidxv_##c) {                                                        \
+        const uint64_t* h = heldList(base);                                     \
+        if (static_cast<uint64_t>(i##c) >= h[1]) EXIT;                          \
+        std::memcpy(&(*slot2At(base)), reinterpret_cast<const Slot*>(h[0]) + i##c, sizeof(Slot)); \
+        NEXT;                                                                   \
+    }
+I_A(HIDXV, x)
 STENCIL(lookf) {
     lookAt((*slotAt(base)), base, ww_ki, true);
     NEXT;
@@ -4340,7 +4424,7 @@ INLINE void runLoop(Frame base) {
             const uint64_t count = a.h[1];
             const int64_t* idx = b.ints() + iFirst;
             const double* w = reinterpret_cast<const double*>(hw[0]) + iFirst;
-            const double* units = ctx->units;
+            const double* units = ctx->shared->units;
             const __m128i none = _mm_setzero_si128();
             const bool first = t[7] == 1;  // 0.0 plus each, not the float there plus it
             for (int64_t j = 0; j < left; j++, o += 4) {
@@ -4479,7 +4563,7 @@ INLINE void runLoop(Frame base) {
                 // pixel was most of a big picture's scaling); red and green multiplied together.
                 // The pixel's four bytes widened to ints and made doubles two at a time; blue and
                 // alpha times (m, 1.0): alpha, a whole number, the same times 1.
-                const double* units = ctx->units;
+                const double* units = ctx->shared->units;
                 const __m128i none = _mm_setzero_si128();
                 for (int64_t j = 0; j < left; j++, p += 4, f += 4) {
                     uint32_t c;

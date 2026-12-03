@@ -62,7 +62,7 @@ Touch touches(const Step& s) {
 };
     static const std::set<std::string> reads = {"isnull", "loadflag", "loadi", "loadf", "chki", "chklist", "chkf", "chkint", "chkbyk",
                                                 "getpi",  "getpf",    "notnull", "clsflag", "setpi", "setpf", "boxi", "boxf", "boxc", "objcls", "fitsv", "sizew", "idxf", "idxfk", "idxw", "idxwk"};
-    static const std::set<std::string> writes = {"storei", "storeby", "storeb", "storef", "nullslot", "poisonslot", "setnull", "settrue", "setfalse", "mkobjat", "vcell", "slotk"};
+    static const std::set<std::string> writes = {"storei", "storeby", "storeb", "storef", "nullslot", "poisonslot", "setnull", "settrue", "setfalse", "mkobjat", "mkobjq", "vcell", "slotk"};
     const int slot = static_cast<int>(s.slot), slot2 = static_cast<int>(s.slot2);
     Touch t;
     if (none.count(s.stem) != 0) return t;
@@ -77,6 +77,10 @@ Touch touches(const Step& s) {
     } else if (s.stem == "copyslot") {
         t.reads = {slot2};
         t.writes = {slot};
+    } else if (s.stem == "cmpstr") {  // (two strings compared, part 11.4)
+        t.reads = {slot, slot2};
+    } else if (s.stem == "cmpstrk" || s.stem == "hashstr") {  // (a string against a constant one; a string's hash)
+        t.reads = {slot};
     } else if (s.stem == "cellv") {
         t.reads = {slot2};
     } else if (s.stem == "getpv") {
@@ -91,6 +95,8 @@ Touch touches(const Step& s) {
     } else if (s.stem == "pusho") {
         t.reads = {slot, static_cast<int>(s.slot2 & 0xFFFFFF)};
         t.writes = {static_cast<int>((s.slot2 >> 24) & 0xFFFF)};
+    } else if (s.stem == "hidxv") {  // (an item of a list of values held for the region, part 11)
+        t.writes = {slot2};
     } else if (s.stem == "hgetpv") {
         t.writes = {slot2};
     } else if (s.stem == "getg") {
@@ -480,7 +486,7 @@ const bool isFloat = s.stem == "getpf" || s.stem == "setpf";
     std::vector<Step> making(const std::vector<int>& slots) {
         std::vector<Step> out;
         Step make;
-        make.stem = "mkobjat";
+        make.stem = plan->ready.empty() ? "mkobjat" : "mkobjq";  // (made in the code where it can be: part 11)
         make.slot = slots[0];
         make.ki = static_cast<int64_t>(reinterpret_cast<intptr_t>(plan));
         out.push_back(make);

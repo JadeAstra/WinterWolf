@@ -1137,7 +1137,36 @@ struct Region {
                 if (!give(planned)) return nullptr;
         for (const ObjClass::PlannedField& planned : cls->initPlan)
             if (!give(planned)) return nullptr;
+        readyObject(*plan, cls);
         return plan.release();  // (kept as the region's code is, as a call's CallInfo)
+    }
+    // A plan's object made in the code (emitter plan part 11, mkobjq): its block as the VM's maker (newInstance,
+    // objectForRegion) leaves it, made here once by the class's own constructor outside the heap (never collected,
+    // never freed: kept as the plan is), its constants and their bits written; where its block is one of the pools'
+    // (objectMemory::kLargest). WW_QUICK_OBJECTS=0: none.
+    static void readyObject(native::ObjectPlan& plan, const ObjClass* cls) {
+        static const bool on = [] {
+            const char* asked = std::getenv("WW_QUICK_OBJECTS");
+            return asked == nullptr || std::string(asked) != "0";
+        }();
+        if (!on || cls->slotCount > 4096) return;
+        const uint32_t count = cls->slotCount, payload = cls->payloadBytes;
+        const size_t bytes = sizeof(ObjInstance) + static_cast<size_t>(count) * sizeof(Value) + payload;
+        if (bytes + 16 > objectMemory::kLargest) return;
+        std::vector<uint64_t> words(((bytes + 16 + 15) / 16) * 2, 0);
+        uint8_t* const raw = reinterpret_cast<uint8_t*>(words.data());
+        std::memcpy(raw, &bytes, sizeof bytes);  // (as takeSized keeps it, in front of the object)
+        ObjInstance* const made = ::new (raw + 16) ObjInstance(const_cast<ObjClass*>(cls), count, 0, false, 0, false, payload);
+        uint8_t* const at = reinterpret_cast<uint8_t*>(made);
+        for (const native::ObjectPlan::Constant& c : plan.constants) std::memcpy(at + c.offset, c.words, c.payload ? 8 : 16);
+        for (const uint16_t bit : plan.present) made->payloadData()[bit / 8] |= static_cast<uint8_t>(1u << (bit % 8));
+        made->next = nullptr;
+        made->core = 0;
+        plan.ready = std::move(words);
+        plan.counted = static_cast<uint32_t>(bytes);
+        plan.shapeAt = &cls->shape;
+        plan.nextAt = static_cast<uint16_t>(reinterpret_cast<uint8_t*>(&made->next) - at);
+        plan.coreAt = static_cast<uint16_t>(reinterpret_cast<uint8_t*>(&made->core) - at);
     }
     // The RCalls made in a variable's place, each with that place's number: the SetPlace after
     // one only holds what it made (Ctx::step's SetPlace).
@@ -1592,7 +1621,10 @@ struct Region {
                         case NumericOp::AbsInt:
                         case NumericOp::MinInt:
                         case NumericOp::MaxInt:
-                        case NumericOp::ToByte: return CI;
+                        case NumericOp::ToByte:
+                        case NumericOp::OneBits:
+                        case NumericOp::LeadingZeros:
+                        case NumericOp::TrailingZeros: return CI;
                         default: return -1;
                     }
                 }
@@ -2782,6 +2814,24 @@ struct Region {
                     c.fall(s);
                     return;
                 }
+                // `s.hashCode()` of a string (emitter plan part 11.4): its built-in hashCode, which every call on a string
+                // reaches before any extension, worked out here (hashstr: its hash where already worked out, else the
+                // VM's); where the slot held a string as the region was made, a miss where it holds anything else then.
+                if (argc == 0 && name.isObjType(ObjType::String) && asString(name)->utf8() == "hashCode") {
+                    const int str = c.objectSlot(u8(x, 1));
+                    const Value* seenThere = knownValue(s, str);
+                    const K k = s.kind(str);
+                    if (seenThere != nullptr && seenThere->isString() && (k.bits == kEntry || inMemory(k))) {
+                        const Reg dst{a, CI};
+                        LOp& l = c.op("hashstr", {dst}, {}, {dst});
+                        l.slot = str;
+                        c.leaves(l);
+                        c.write(a, K{static_cast<uint16_t>(kInt)});
+                        s.top = u8(x, 2);
+                        c.fall(s);
+                        return;
+                    }
+                }
                 if (argc != 1 || !name.isObjType(ObjType::String) || asString(name)->utf8() != "add") {
                     planInvoke(s, x, c.i, name);  // (a method the SSA tier may call itself: part 6)
                     island();
@@ -3531,6 +3581,12 @@ struct Region {
                         island();
                     }
                 } else {
+                    // A value the region knows is no number (an object it made, `h.last = P(i, j)`; null; one
+                    // of a class): the VM's (as an int, checked, it missed each round, 2026-12-02).
+                    if (const Fact* f = factOf(s, u8(x, 2));
+                        f != nullptr && (f->made != nullptr || f->isNull || f->value != nullptr || f->items != nullptr ||
+                                         (f->hasObject && !f->object.isInt() && !f->object.isFloat())))
+                        island();
                     // As the VM's quick way: an int or a float (as entered, checked as the region is);
                     // one the region has not typed (a parameter of an inline body, copied) as the
                     // typed instructions or the frame say, checked.
@@ -3749,6 +3805,67 @@ struct Region {
                 c.write(u8(x, 0), K{kBool});
                 s.top = u8(x, 3);
                 c.fall(s);
+                return;
+            }
+        }
+        // Two strings compared (emitter plan part 11.4): where either slot held a string as the region was made (the other one often an item read in the loop, which
+        // held nothing yet), each in memory (as entered, written there, or a copy of such), the VM's own comparison of them by a C++ step (cmpstr), its
+        // answer in the flag; a slot that holds no string then, a miss. (Before, an island each time: a loop comparing
+        // strings was slower with native code than without, 22 ms a million to the VM's 9.8.)
+        if (untypedOp && (t.kind == Typed::Compare || t.kind == Typed::Jump) && t.form == 0) {
+            auto inSlot = [&](int slot) {
+                K k = s.kind(slot);
+                if ((k.bits & kCopies) != 0 && (k.bits & ~kCopies) == 0 && k.src >= 0) slot = k.src, k = s.kind(slot);
+                return k.bits == kEntry || inMemory(k) ? slot : -1;
+            };
+            auto seenString = [&](int slot) {
+                const Value* v = knownValue(s, slot);
+                return v != nullptr && v->isString();
+            };
+            const int from = inSlot(bOp), to = inSlot(cOp);
+            if (from >= 0 && to >= 0 && (seenString(bOp) || seenString(cOp))) {  // (one seen: the other checked as it runs, a miss where it is no string)
+                LOp& l = c.op("cmpstr");
+                l.slot = from;
+                l.slot2 = to;
+                l.ki = t.op;
+                c.leaves(l);
+                s.flag = -1;  // the flag register holds the answer, no slot's bool
+                if (t.kind == Typed::Compare) {
+                    c.write(u8(x, 0), K{kBool});
+                    s.top = u8(x, 3);
+                    c.fall(s);
+                    return;
+                }
+                State after = s;
+                after.top = u8(x, 2);
+                c.go(static_cast<uint32_t>(i32(x, 3)), after, c.op("jfalse"));
+                c.fall(after);
+                return;
+            }
+        }
+        // A string against a constant string (`w == "gamma"`, a folded "gam" + "ma" too): cmpstrk, the constant's own
+        // string (kept as long as the function's constants are) its second.
+        if (untypedOp && (t.kind == Typed::Compare || t.kind == Typed::Jump) && t.form == 1 && constant(cOp).isString()) {
+            K k = s.kind(bOp);
+            int from = bOp;
+            if ((k.bits & kCopies) != 0 && (k.bits & ~kCopies) == 0 && k.src >= 0) from = k.src, k = s.kind(from);
+            if (k.bits == kEntry || inMemory(k)) {
+                LOp& l = c.op("cmpstrk");
+                l.slot = from;
+                l.slot2 = static_cast<int64_t>(reinterpret_cast<intptr_t>(constant(cOp).as.obj));
+                l.ki = t.op;
+                c.leaves(l);
+                s.flag = -1;
+                if (t.kind == Typed::Compare) {
+                    c.write(u8(x, 0), K{kBool});
+                    s.top = u8(x, 3);
+                    c.fall(s);
+                    return;
+                }
+                State after = s;
+                after.top = u8(x, 2);
+                c.go(static_cast<uint32_t>(i32(x, 3)), after, c.op("jfalse"));
+                c.fall(after);
                 return;
             }
         }
@@ -4020,6 +4137,15 @@ struct Region {
                 const Reg from = c.number(top, CF, false);
                 c.op(which == NumericOp::Sqrt ? "sqrtf" : "absf", {asF, from}, {from}, {asF});
                 c.write(top, K{kFloat});
+                break;
+            }
+            case NumericOp::OneBits:
+            case NumericOp::LeadingZeros:
+            case NumericOp::TrailingZeros: {
+                // (Part 11.3: an int's bit counts, in its own register.)
+                const Reg v = own(CI, true);
+                c.op(which == NumericOp::OneBits ? "popcnti" : which == NumericOp::LeadingZeros ? "lzcnti" : "tzcnti", {v}, {v}, {v});
+                c.write(top, K{kInt});
                 break;
             }
             case NumericOp::AbsInt: {
@@ -4913,6 +5039,14 @@ struct Region {
                     values.push_back(&l);
                     continue;
                 }
+                // (A list of values read by index, as it is: its items copied out, emitter plan part 11.4's lists of strings.)
+                if (l.stem == "idxv") {
+                    const int root = rootOf(i, static_cast<int>(l.slot));
+                    if (root == -1) continue;
+                    kindOf[root] |= 32;
+                    steps.emplace_back(&l, root);
+                    continue;
+                }
                 if (!isRead(l.stem) && !isWrite(l.stem)) continue;
                 const int root = rootOf(i, static_cast<int>(l.slot));
                 if (root == -1) continue;
@@ -4933,12 +5067,14 @@ struct Region {
         // Never written in the region: as entered everywhere (a field's, as it is held).
         std::map<int, int> index;
         for (const auto& [root, kind] : kindOf) {
-            if ((kind != 1 && kind != 2 && kind != 4 && kind != 8 && kind != 16) || (kind == 16 && root < 0) || static_cast<int>(index.size()) == kRegionLists) continue;
+            if ((kind != 1 && kind != 2 && kind != 4 && kind != 8 && kind != 16 && kind != 32) || ((kind == 16 || kind == 32) && root < 0) ||
+                static_cast<int>(index.size()) == kRegionLists)
+                continue;
             if (addedTo.count(root) != 0) continue;
             if (kind == 8 && root < 0) continue;
             // Items that may be null are read and set by their steps, which see the bits (2026-11-16):
             // looked at once, the steps through what was looked at would leave each time.
-            if (root >= 0 && frameMayHoldNull(root)) continue;
+            if (root >= 0 && kind != 32 && frameMayHoldNull(root)) continue;  // (a list of values holds a null as any value)
             const bool items = kind == 4 || kind == 8;  // not 16, a list of bools
             const ObjClass* const cls = items ? itemClass[root] : nullptr;
             const ValueLayout* const layout = cls != nullptr ? cls->layout.load(std::memory_order_acquire) : nullptr;
@@ -4947,7 +5083,7 @@ struct Region {
             const int k = static_cast<int>(index.size());
             index[root] = k;
             LOp look;
-            look.stem = kind == 1 ? "lookf" : kind == 2 ? "lookw" : kind == 4 ? "looki" : kind == 16 ? "lookbool" : "lookit";
+            look.stem = kind == 1 ? "lookf" : kind == 2 ? "lookw" : kind == 4 ? "looki" : kind == 16 ? "lookbool" : kind == 32 ? "lookv" : "lookit";
             if (root < 0) look.stem += "h";  // from a field held as -2 - root
             look.slot = root >= 0 ? root : -2 - root;
             look.ki = k;
@@ -7600,7 +7736,7 @@ struct Region {
     // its life is found as any value's is, and what is alive beside it is given another register.
     void markFlag() {
         static const std::set<std::string> writers = {"isnull", "hasi", "hasv", "hask", "setadd", "noflag", "loadflag", "idxbool",
-                                                      "hidxbool", "clsflag", "eqsm", "notflag"};
+                                                      "hidxbool", "clsflag", "eqsm", "notflag", "cmpstr", "cmpstrk"};
         static const std::set<std::string> readers = {"jfalse", "jtrue", "notflag", "setbool", "hsetbool", "storeb"};
         const Reg flag{kFlagSlot, CI};
         auto mark = [&](LOp& l) {
@@ -8955,14 +9091,14 @@ struct Region {
             "waddik", "wsubik", "wmulik", "shlik", "shrik", "ushrik", "ushr32", "chkdivi", "chkshift", "chkbyte", "absi", "rcntae", "rcntai", "rcntde", "rcntdi",
             "jgeii", "jneii", "jnltii", "jnleii", "jngtii", "jngeii", "jneqii", "jeqii", "jnltik", "jnleik", "jngtik", "jngeik", "jneqik", "jeqik",
             "loopltii", "loopleii", "loopgtii", "loopgeii", "loopeqii", "loopneii", "loopltik", "loopleik", "loopgtik", "loopgeik", "loopeqik", "loopneik",
-            "ltii", "leii", "gtii", "geii", "eqii", "ltik", "leik", "gtik", "geik", "eqik", "jfalse", "jtrue", "notflag", "noflag", "isnull", "loadflag",
+            "ltii", "leii", "gtii", "geii", "eqii", "ltik", "leik", "gtik", "geik", "eqik", "jfalse", "jtrue", "notflag", "noflag", "isnull", "cmpstr", "cmpstrk", "loadflag",
             "loadi", "storei", "storeby", "storeb", "nullslot", "poisonslot", "copyslot", "chki", "chkf", "chkint", "chkbyk", "chklist", "homesi", "homeli",
             "jump", "safepoint", "loopback", "ret", "addf", "subf", "mulf", "divf", "addfk", "subfk", "mulfk", "divfk", "addfkr", "subfkr", "mulfkr", "divfkr",
             "movf", "negf", "absf", "sqrtf", "minf", "maxf", "setfk", "cvtif", "cvtfi", "floori", "ceili", "roundi", "ltff", "leff", "gtff", "geff", "eqff",
             "ltfk", "lefk", "gtfk", "gefk", "eqfk", "jnltff", "jnleff", "jngtff", "jngeff", "jneqff", "jnltfk", "jnlefk", "jngtfk", "jngefk", "jneqfk", "jgtfk",
             "jlefk", "loadf", "storef", "homesf", "homelf", "ctxsf", "ctxlf", "ctxsi", "ctxli", "numf", "hidxf", "hidxfk", "hidxw", "hidxwk", "hidxbool",
             "hidxn16s", "hidxn16u", "hidxn32s", "hidxn32u", "hidxnk16s", "hidxnk16u", "hidxnk32s", "hidxnk32u", "ctxk", "storew", "idxf", "idxfk", "idxw",
-            "idxwk", "sizew", "getpi", "getpf", "notnull", "getg", "clsflag", "hgetpi", "hgetpf", "lookw", "lookf", "hidxpb", "hidxpi", "hidxpf",
+            "idxwk", "sizew", "getpi", "getpf", "notnull", "getg", "clsflag", "hgetpi", "hgetpf", "lookw", "lookf", "lookv", "hidxv", "hidxpb", "hidxpi", "hidxpf",
             "hidxp2i", "hidxp2w", "hidxp2h", "setnull", "settrue", "setfalse"};
         auto pure = [&](const LOp& l) { return reads.count(l.stem) != 0; };
         if (!calls.empty()) return false;  // (a call the SSA tier makes itself runs another function: part 6)

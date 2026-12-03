@@ -126,4 +126,8 @@ constexpr int kPlaceStride = 104, kPlaceBytes = 64;
 // counts (registers-plan.html part B, 2026-11-17): its back edge leaves for the VM at this count.
 constexpr uint64_t kCountedRounds = 1000;
 
+// A thread's pool of blocks (objectMemory::Pool, value.h), as part 11's mkobjq takes one: its lists of free blocks, one
+// for each 16 bytes of size up to kPoolLargest, then what is left of its chunk (from where, to where).
+constexpr int kPoolLargest = 512, kPoolFree = 0, kPoolCut = 8 * (kPoolLargest / 16 + 1), kPoolCutEnd = kPoolCut + 8;
+
 }  // namespace ww::native::layout

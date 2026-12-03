@@ -57,6 +57,22 @@ void give(void* p, size_t size) noexcept;
 // front of the object, where its delete finds it.
 void* takeSized(size_t size);
 void giveSized(void* p) noexcept;
+// A thread's blocks (emitter plan part 11: native code takes them as take does, where it makes an object
+// itself): its lists of free blocks, one for each size up to kLargest (16 bytes apart), and what is left of
+// its chunk. Never freed: when its thread ends it is handed to the next thread that wants one.
+constexpr size_t kLargest = 512;
+constexpr size_t kClasses = kLargest / 16 + 1;
+struct FreeBlock {
+    FreeBlock* next;
+};
+struct Pool {
+    FreeBlock* free[kClasses] = {};
+    uint8_t* cut = nullptr;
+    uint8_t* cutEnd = nullptr;
+    Pool* nextOrphan = nullptr;
+};
+// This thread's pool (made where it has none); null in the builds where every object is the system's (ASan).
+Pool* threadPool();
 }  // namespace objectMemory
 
 struct Obj {

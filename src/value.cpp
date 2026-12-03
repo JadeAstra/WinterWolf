@@ -973,23 +973,11 @@ namespace objectMemory {
 
 namespace {
 
-constexpr size_t kLargest = 512;           // blocks up to this many bytes come from the lists
-constexpr size_t kClasses = kLargest / 16 + 1;
 constexpr size_t kChunk = 256 * 1024;      // the memory new blocks are cut from, taken at a time
-
-struct FreeBlock {
-    FreeBlock* next;
-};
 
 // A thread's lists, and what is left of its chunk. Never freed: when its thread ends it is
 // handed to the next thread that wants one, with all that is on it. Made with malloc, as is
 // all the pool's own memory: every `new` in the program comes here, so the pool may not use one.
-struct Pool {
-    FreeBlock* free[kClasses] = {};
-    uint8_t* cut = nullptr;
-    uint8_t* cutEnd = nullptr;
-    Pool* nextOrphan = nullptr;
-};
 
 // The pools of threads that have ended, behind a lock that needs no constructor: `new` may
 // be called before any of the program's statics are made.
@@ -1038,6 +1026,14 @@ Pool& ownPool() {
 }
 
 }  // namespace
+
+Pool* threadPool() {
+#ifdef WW_OBJECT_HEAP
+    return nullptr;
+#else
+    return &ownPool();
+#endif
+}
 
 void* take(size_t size) {
 #ifdef WW_OBJECT_HEAP

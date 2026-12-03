@@ -1635,6 +1635,17 @@ Value VM::numeric(uint8_t which, const Value* args) {
                 throw runtimeError(Thrown::IllegalArgumentException, std::to_string(n) + " does not fit in a byte, which holds 0 to 255; toByteWrapped() keeps the low 8 bits");
             return Value::byte(static_cast<uint8_t>(n));
         }
+        case NumericOp::OneBits:
+        case NumericOp::LeadingZeros:
+        case NumericOp::TrailingZeros: {
+            const char* const name = which == static_cast<uint8_t>(NumericOp::OneBits) ? "countOneBits"
+                                     : which == static_cast<uint8_t>(NumericOp::LeadingZeros) ? "countLeadingZeroBits"
+                                                                                               : "countTrailingZeroBits";
+            if (!a.isInt()) throw runtimeError(Thrown::ClassCastException, std::string(name) + " is for ints, not " + typeName(a));
+            const uint64_t u = static_cast<uint64_t>(a.as.i);
+            return Value::integer(which == static_cast<uint8_t>(NumericOp::OneBits) ? std::popcount(u)
+                                  : which == static_cast<uint8_t>(NumericOp::LeadingZeros) ? std::countl_zero(u) : std::countr_zero(u));
+        }
         case NumericOp::ToInt: return a.isInt() ? a : Value::integer(floatToInt(*this, std::trunc(toNumber(a, "the number"))));
         case NumericOp::ToFloat: return Value::number(toNumber(a, "the number"));
         case NumericOp::RoundToInt:

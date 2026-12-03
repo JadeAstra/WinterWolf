@@ -45,7 +45,7 @@ struct Facts {
 // Steps that write no field of any object and change no list (beside those whose slots are not known).
 bool writesNoField(const Step& s) {
     static const std::set<std::string> writing = {"setpi", "setpf", "hsetpi", "hsetpf", "putp", "boxi", "boxf", "boxc",
-                                                  "mkobj", "mkobjat", "pusho", "rcntae", "rcntai", "rcntde", "rcntdi"};
+                                                  "mkobj", "mkobjat", "mkobjq", "pusho", "rcntae", "rcntai", "rcntde", "rcntdi"};
     return writing.count(s.stem) == 0;
 }
 // Steps that read their one slot by `slot` alone, which may read another slot holding the same value.
@@ -793,10 +793,10 @@ private:
                 if (n.kind != NodeKind::Step || n.step == nullptr) continue;
                 const std::string& s = n.step->stem;
                 const bool write = s == "hsetwi" || s == "hsetwb" || s == "hsetf" || s == "hsetbool";
-                const bool read = s == "hidxw" || s == "hidxf" || s == "hidxbool";
+                const bool read = s == "hidxw" || s == "hidxf" || s == "hidxbool" || s == "hidxv";
                 if (!write && !read) continue;
                 // The index: the register its name gives first (bools) or second, among what it reads.
-                const size_t named = s == "hidxbool" || s == "hsetbool" ? 0 : 1;
+                const size_t named = s == "hidxbool" || s == "hsetbool" || s == "hidxv" ? 0 : 1;
                 if (n.step->named.size() <= named) continue;
                 const Reg ix = n.step->named[named];
                 int at = -1;

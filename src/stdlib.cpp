@@ -11,6 +11,7 @@
 #endif
 
 #include <algorithm>
+#include <bit>
 #include <atomic>
 #include <cctype>
 #include <charconv>
@@ -446,6 +447,13 @@ void charAsText(VM& vm, Value& v) {
 void registerStringMethods(VM& vm) {
     const BuiltinType T = BuiltinType::String;
 
+    // A string's hash, as any?.hashCode() gives it (__hashCode: its key hash at 32 bits): built in, so that every
+    // call on a string reaches it before any extension, and native code may work it out itself (emitter plan part 11.4).
+    vm.defineMethod(T, "hashCode", 0, 0, [](VM&, Value self, int, Value*) -> Value {
+        const size_t one = keyHash(self);
+        return Value::integer(static_cast<int32_t>(static_cast<uint32_t>(one ^ (one >> 32))));
+    });
+
     vm.defineMethod(T, "contains", 1, 2, [](VM& vm, Value self, int argc, Value* args) -> Value {
         if (args[0].isChar() && !flag(argc, args, 1))  // a char looked for where it is, no string made of it
             return Value::boolean(asString(self)->findChar(static_cast<uint32_t>(args[0].as.i), 0) >= 0);
@@ -754,6 +762,16 @@ void registerNumberMethods(VM& vm) {
     });
     vm.defineMethod(T, "toUint32Wrapped", 0, 0, [](VM& vm, Value self, int, Value*) -> Value {
         return Value::integer(static_cast<uint32_t>(wholeOnly(vm, self, "toUint32Wrapped")));
+    });
+    // Bit counts over all 64 bits (Kotlin's names): the ones, the zeros before the highest one, after the lowest.
+    vm.defineMethod(T, "countOneBits", 0, 0, [](VM& vm, Value self, int, Value*) -> Value {
+        return Value::integer(std::popcount(static_cast<uint64_t>(wholeOnly(vm, self, "countOneBits"))));
+    });
+    vm.defineMethod(T, "countLeadingZeroBits", 0, 0, [](VM& vm, Value self, int, Value*) -> Value {
+        return Value::integer(std::countl_zero(static_cast<uint64_t>(wholeOnly(vm, self, "countLeadingZeroBits"))));
+    });
+    vm.defineMethod(T, "countTrailingZeroBits", 0, 0, [](VM& vm, Value self, int, Value*) -> Value {
+        return Value::integer(std::countr_zero(static_cast<uint64_t>(wholeOnly(vm, self, "countTrailingZeroBits"))));
     });
     // For 32-bit work ported from Kotlin (D148): the low 32 bits as a signed number, and
     // rotations of them, each giving a signed 32-bit number as Kotlin's Int does.

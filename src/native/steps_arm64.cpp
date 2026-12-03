@@ -1,3 +1,4 @@
+#include <array>
 // The steps native code writes itself on ARM64 (emitter plan part 5): each a function writing a
 // step's instructions, or its commonest case and a call of the step's C++ (steps.cpp) for the
 // rest; a step not here is a call of its C++ alone. The conventions: the frame in x28; i0 to i23
@@ -708,10 +709,7 @@ STEP(ncall) {
     }
     // The callee's context: what every frame shares, the caller's; its own captured variables, no
     // places, one level fewer left.
-    for (const size_t word : {offsetof(RegionContext, attention), offsetof(RegionContext, core), offsetof(RegionContext, band), offsetof(RegionContext, globals),
-                              offsetof(RegionContext, units), offsetof(RegionContext, vm), offsetof(RegionContext, makeBox), offsetof(RegionContext, makeObject), offsetof(RegionContext, fitsField), offsetof(RegionContext, keys),
-                              offsetof(RegionContext, makeRoom), offsetof(RegionContext, findKey), offsetof(RegionContext, setKey),
-                              offsetof(RegionContext, stackEnd), offsetof(RegionContext, left), offsetof(RegionContext, leftCount)}) {
+    for (const size_t word : kSharedContextWords) {
         e.load(x3, ctx(word));
         e.store(callee(word), x3);
     }
@@ -861,10 +859,7 @@ STEP(ncallv) {
     e.shiftImm(Enc::Lsl, x12, x12, 4);
     addressOf(e, x4, kBase, slotOffset(to));
     e.alu(Enc::Add, x12, x12, x4);
-    for (const size_t word : {offsetof(RegionContext, attention), offsetof(RegionContext, core), offsetof(RegionContext, band), offsetof(RegionContext, globals),
-                              offsetof(RegionContext, units), offsetof(RegionContext, vm), offsetof(RegionContext, makeBox), offsetof(RegionContext, makeObject), offsetof(RegionContext, fitsField), offsetof(RegionContext, keys),
-                              offsetof(RegionContext, makeRoom), offsetof(RegionContext, findKey), offsetof(RegionContext, setKey),
-                              offsetof(RegionContext, stackEnd), offsetof(RegionContext, left), offsetof(RegionContext, leftCount)}) {
+    for (const size_t word : kSharedContextWords) {
         e.load(x3, ctx(word));
         e.store(at(x12, static_cast<int32_t>(word)), x3);
     }
@@ -1445,6 +1440,206 @@ STEP(hidxw) { return heldWhole(e, st, p, checked(st, byReg(I(st, 1)))); }
 STEP(hidxwk) { return heldWhole(e, st, p, byK(st.ki)); }
 // A loop's bounds checked once before it (emitter plan part 10): ia = a held list's size, how many may be read
 // (ww_slot2 1) or changed (2); leaving unless ia >= K, or unless ia <= ib.
+// An int's bit counts in its own register (emitter plan part 11.3): CLZ, and RBIT then CLZ, ARMv8.0's own; the ones
+// counted by NEON's CNT a byte at a time and ADDV summing the eight.
+STEP(popcnti) {
+    (void)p;
+    e.fmovFromX(kF1, I(st, 0));
+    e.cnt8(kF1, kF1);
+    e.addv8(kF1, kF1);
+    e.fmovToX(I(st, 0), kF1);
+    return true;
+}
+STEP(lzcnti) {
+    (void)p;
+    e.clz(I(st, 0), I(st, 0));
+    return true;
+}
+STEP(tzcnti) {
+    (void)p;
+    e.rbit(I(st, 0), I(st, 0));
+    e.clz(I(st, 0), I(st, 0));
+    return true;
+}
+// ia = a string's hashCode() (steps_x64.cpp's hashstr): its hash where worked out, else the C++ step's.
+STEP(hashstr) {
+    const int slow = e.label();
+    kindOf(e, kScratch, st.slot);
+    e.addImm(Enc::Subs, zr, kScratch, Lay::kKindObj);
+    e.jump(NE, local(slow));
+    e.load(kScratch, slotAt(e, st.slot, 8, 8));
+    e.loadByte(kScratch2, placeAt(e, kScratch, Lay::kObjType, 1));
+    e.addImm(Enc::Subs, zr, kScratch2, Lay::kTypeString);
+    e.jump(NE, local(slow));
+    e.load(kScratch2, placeAt(e, kScratch, Lay::kStringHash, 8));
+    e.cbz(kScratch2, local(slow));
+    e.loadSWord(I(st, 0), placeAt(e, kScratch, Lay::kStringHash, 4));
+    e.jump(next());
+    e.bind(slow);
+    callStep(e, st, p);
+    return true;
+}
+// A list of values looked at once (part 11): the C++ step's.
+STEP(lookv) {
+    callStep(e, st, p);
+    return true;
+}
+// Slot ww_slot2 = item ic of the list of values held as ww_slot (steps_x64.cpp's hidxv).
+STEP(hidxv) {
+    const Index ix = checked(st, byReg(I(st, 0)));
+    indexUnder(e, heldWord(e, p, st, 1), ix);
+    e.load(kScratch, heldWord(e, p, st, 0));
+    e.loadQ(kF1, itemAt(e, kScratch, ix, 16));
+    e.storeQ(slotAt(e, st.slot2, 0, 16), kF1);
+    return true;
+}
+// Part 11.4's strings compared (steps_x64.cpp's cmpstr, cmpstrk): the C++ steps' here.
+STEP(cmpstrk) {
+    callStep(e, st, p);
+    return true;
+}
+STEP(cmpstr) {
+    callStep(e, st, p);
+    return true;
+}
+// Whether a std::vector is three words (its first item's address, its end's and its room's end), as both standard
+// libraries ww is built with keep it (part 11.2 adds to a list's values in the code where so).
+bool vectorAsWords() {
+    static const bool same = [] {
+        std::vector<std::array<uint64_t, 2>> v;
+        v.reserve(3);
+        v.push_back({});
+        uint64_t words[3];
+        std::memcpy(words, &v, sizeof words);
+        return sizeof v == sizeof words && words[0] == reinterpret_cast<uint64_t>(v.data()) && words[1] == reinterpret_cast<uint64_t>(v.data() + 1) &&
+               words[2] == reinterpret_cast<uint64_t>(v.data() + v.capacity());
+    }();
+    return same;
+}
+// An object added to a list in the code itself (emitter plan part 11.2), as steps_x64.cpp's pusho: the list in slot
+// ww_slot one of values, its core's outside any parallel section, not frozen, no enum being made; the value an object
+// of a class; room for one more: the value copied in, the end moved on, 16 bytes counted; true to the answer's slot.
+STEP(pusho) {
+    if (!vectorAsWords()) {
+        callStep(e, st, p);
+        return true;
+    }
+    const int64_t value = st.slot2 & 0xFFFFFF, answer = (st.slot2 >> 24) & 0xFFFF;
+    const int slow = e.label();
+    kindOf(e, kScratch, st.slot);
+    e.addImm(Enc::Subs, zr, kScratch, Lay::kKindObj);
+    e.jump(NE, local(slow));
+    e.load(kScratch, slotAt(e, st.slot, 8, 8));
+    e.loadByte(kScratch2, placeAt(e, kScratch, Lay::kObjType, 1));
+    e.addImm(Enc::Subs, zr, kScratch2, Lay::kTypeList);
+    e.jump(NE, local(slow));
+    e.load(kScratch2, placeAt(e, kScratch, Lay::kListPack, 8));
+    e.cbnz(kScratch2, local(slow));
+    e.loadByte(kScratch2, placeAt(e, kScratch, Lay::kObjCore, 1));
+    e.cbnz(kScratch2, local(slow));
+    e.loadByte(kScratch2, placeAt(e, kScratch, Lay::kObjFrozen, 1));
+    e.cbnz(kScratch2, local(slow));
+    e.load(kScratch2, ctxAt(e, p, offsetof(RegionContext, core)));
+    e.cbnz(kScratch2, local(slow));
+    e.load(kScratch2, ctxAt(e, p, offsetof(RegionContext, shared)));
+    e.load(kScratch2, placeAt(e, kScratch2, static_cast<int64_t>(offsetof(RegionShared, pendingEnums)), 8));
+    e.load32(kScratch2, placeAt(e, kScratch2, 0, 4));
+    e.cbnz(kScratch2, local(slow));
+    kindOf(e, kScratch2, value);
+    e.addImm(Enc::Subs, zr, kScratch2, Lay::kKindObj);
+    e.jump(NE, local(slow));
+    e.load(kScratch2, slotAt(e, value, 8, 8));
+    e.loadByte(kScratch2, placeAt(e, kScratch2, Lay::kObjType, 1));
+    e.addImm(Enc::Subs, zr, kScratch2, Lay::kTypeInstance);
+    e.jump(NE, local(slow));
+    e.load(kScratch2, placeAt(e, kScratch, Lay::kListItems + 8, 8));
+    e.load(kAddr, placeAt(e, kScratch, Lay::kListItems + 16, 8));
+    e.cmp(kScratch2, kAddr);
+    e.jump(HS, local(slow));
+    e.loadQ(kF1, slotAt(e, value, 0, 16));
+    e.storeQ(placeAt(e, kScratch2, 0, 16), kF1);
+    e.addImm(Enc::Add, kScratch2, kScratch2, 16);
+    e.store(placeAt(e, kScratch, Lay::kListItems + 8, 8), kScratch2);
+    e.load(kScratch, ctxAt(e, p, offsetof(RegionContext, shared)));
+    e.load(kScratch, placeAt(e, kScratch, static_cast<int64_t>(offsetof(RegionShared, made)), 8));
+    e.load(kScratch2, placeAt(e, kScratch, 0, 8));
+    e.addImm(Enc::Add, kScratch2, kScratch2, 16);
+    e.store(placeAt(e, kScratch, 0, 8), kScratch2);
+    e.movz(kScratch, 1, 0);
+    storeSlot(e, answer, Lay::kKindBool, kScratch);
+    e.jump(next());
+    e.bind(slow);
+    callStep(e, st, p);
+    return true;
+}
+// An object made in the code (emitter plan part 11), as steps_x64.cpp's mkobjq: a block of its size from the thread's
+// pool (its list of free ones, else cut from its chunk), the plan's ready object copied in 16 bytes at a time, its
+// core, the VM's list and count (past the collection's count, the VM's flag); slot ww_slot = it. The VM's maker where
+// the pool has none at hand, or the class's shape is not the plan's any more.
+STEP(mkobjq) {
+    const ObjectPlan& plan = *reinterpret_cast<const ObjectPlan*>(static_cast<intptr_t>(st.ki));
+    const size_t bytes = plan.ready.size() * 8;
+    if (bytes == 0 || bytes > static_cast<size_t>(Lay::kPoolLargest) || bytes % 16 != 0 || plan.shapeAt == nullptr) {
+        callStep(e, st, p);
+        return true;
+    }
+    const int slow = e.label(), cut = e.label(), have = e.label(), counted = e.label();
+    const int64_t freeAt = Lay::kPoolFree + static_cast<int64_t>(bytes / 16) * 8;
+    e.movImm(kScratch, static_cast<int64_t>(reinterpret_cast<intptr_t>(plan.shapeAt)));
+    e.load32(kScratch, placeAt(e, kScratch, 0, 4));
+    cmpK(e, kScratch, static_cast<int64_t>(plan.shape));
+    e.jump(NE, local(slow));
+    e.load(kScratch, ctxAt(e, p, offsetof(RegionContext, shared)));
+    e.load(kScratch, placeAt(e, kScratch, static_cast<int64_t>(offsetof(RegionShared, pool)), 8));
+    e.cbz(kScratch, local(slow));
+    e.load(kScratch2, placeAt(e, kScratch, freeAt, 8));
+    e.cbz(kScratch2, local(cut));
+    e.load(kAddr, placeAt(e, kScratch2, 0, 8));
+    e.store(placeAt(e, kScratch, freeAt, 8), kAddr);
+    e.jump(local(have));
+    e.bind(cut);
+    e.load(kScratch2, placeAt(e, kScratch, Lay::kPoolCut, 8));
+    e.addImm(Enc::Add, kAddr, kScratch2, static_cast<int64_t>(bytes));
+    e.fmovFromX(kF1, kScratch2);
+    e.load(kScratch2, placeAt(e, kScratch, Lay::kPoolCutEnd, 8));
+    e.cmp(kAddr, kScratch2);
+    e.jump(HI, local(slow));
+    e.store(placeAt(e, kScratch, Lay::kPoolCut, 8), kAddr);
+    e.fmovToX(kScratch2, kF1);
+    e.bind(have);
+    for (size_t o = 0; o < bytes; o += 16) {
+        e.loadQK(kF1, *reinterpret_cast<const uint8_t(*)[16]>(reinterpret_cast<const uint8_t*>(plan.ready.data()) + o));
+        e.storeQ(placeAt(e, kScratch2, static_cast<int64_t>(o), 16), kF1);
+    }
+    e.load(kScratch, ctxAt(e, p, offsetof(RegionContext, core)));
+    e.storeByte(placeAt(e, kScratch2, 16 + plan.coreAt, 1), kScratch);
+    e.load(kScratch, ctxAt(e, p, offsetof(RegionContext, shared)));
+    e.load(kScratch, placeAt(e, kScratch, static_cast<int64_t>(offsetof(RegionShared, objects)), 8));
+    e.load(kAddr, placeAt(e, kScratch, 0, 8));
+    e.store(placeAt(e, kScratch2, 16 + plan.nextAt, 8), kAddr);
+    e.addImm(Enc::Add, kScratch2, kScratch2, 16);
+    e.store(placeAt(e, kScratch, 0, 8), kScratch2);
+    e.load(kScratch, ctxAt(e, p, offsetof(RegionContext, shared)));
+    e.load(kScratch, placeAt(e, kScratch, static_cast<int64_t>(offsetof(RegionShared, made)), 8));
+    e.load(kAddr, placeAt(e, kScratch, 0, 8));
+    e.addImm(Enc::Add, kAddr, kAddr, static_cast<int64_t>(plan.counted));
+    e.store(placeAt(e, kScratch, 0, 8), kAddr);
+    e.load(kScratch, ctxAt(e, p, offsetof(RegionContext, shared)));
+    e.load(kScratch, placeAt(e, kScratch, static_cast<int64_t>(offsetof(RegionShared, collectAt)), 8));
+    e.load(kScratch, placeAt(e, kScratch, 0, 8));
+    e.cmp(kAddr, kScratch);
+    e.jump(LS, local(counted));
+    e.load(kScratch, ctxAt(e, p, offsetof(RegionContext, attention)));
+    e.movz(kAddr, 1, 0);
+    e.storeByte(placeAt(e, kScratch, 0, 1), kAddr);
+    e.bind(counted);
+    e.mov(kScratch, kScratch2);
+    storeSlot(e, st.slot, Lay::kKindObj, kScratch);
+    e.jump(next());
+    e.bind(slow);
+    callStep(e, st, p);
+    return true;
+}
 STEP(hsizew) {
     e.load(I(st, 0), heldWord(e, p, st, static_cast<int>(st.slot2)));
     return true;
@@ -2499,15 +2694,15 @@ constexpr Family kFamilies[] = {
     {"addik", addik}, {"addikr", addikr}, {"addwi", addwi}, {"addwik", addwik}, {"andi", andi}, {"andik", andik},
     {"boxb", boxb}, {"boxc", boxc}, {"boxf", boxf}, {"boxi", boxi}, {"ceili", ceili}, {"cellc", cellc}, {"cellk", cellk}, {"cellv", cellv}, {"chkbyk", chkbyk}, {"chkbyte", chkbyte},
     {"chkdivi", chkdivi}, {"chkf", chkf}, {"chkgek", chkgek}, {"chki", chki}, {"chkint", chkint}, {"chkle", chkle}, {"chklist", chklist}, {"chkshift", chkshift},
-    {"clsflag", clsflag}, {"clsis", clsis}, {"copyslot", copyslot}, {"count", count}, {"ctxk", ctxk}, {"ctxlf", ctxlf}, {"ctxli", ctxli},
+    {"clsflag", clsflag}, {"clsis", clsis}, {"cmpstr", cmpstr}, {"cmpstrk", cmpstrk}, {"copyslot", copyslot}, {"count", count}, {"ctxk", ctxk}, {"ctxlf", ctxlf}, {"ctxli", ctxli},
     {"ctxsf", ctxsf}, {"ctxsi", ctxsi}, {"cvtfi", cvtfi}, {"cvtif", cvtif}, {"deci", deci}, {"divf", divf},
     {"divfk", divfk}, {"divfkr", divfkr}, {"divi", divi}, {"divik", divik}, {"eqff", eqff}, {"eqfk", eqfk},
     {"eqii", eqii}, {"eqik", eqik}, {"fitsv", fitsv}, {"floori", floori}, {"geff", geff}, {"gefk", gefk}, {"geii", geii},
     {"geik", geik}, {"getg", getg}, {"getpf", getpf}, {"getpi", getpi}, {"getpv", getpv}, {"gtff", gtff},
-    {"gtfk", gtfk}, {"gtii", gtii}, {"gtik", gtik}, {"hgetpf", hgetpf}, {"hgetpi", hgetpi}, {"hgetpv", hgetpv},
+    {"gtfk", gtfk}, {"gtii", gtii}, {"gtik", gtik}, {"hashstr", hashstr}, {"hgetpf", hgetpf}, {"hgetpi", hgetpi}, {"hgetpv", hgetpv},
     {"hidxbool", hidxbool}, {"hidxf", hidxf}, {"hidxfk", hidxfk}, {"hidxn16s", hidxn16s}, {"hidxn16u", hidxn16u}, {"hidxn32s", hidxn32s},
     {"hidxn32u", hidxn32u}, {"hidxnk16s", hidxnk16s}, {"hidxnk16u", hidxnk16u}, {"hidxnk32s", hidxnk32s}, {"hidxnk32u", hidxnk32u}, {"hidxp2h", hidxp2h},
-    {"hidxp2i", hidxp2i}, {"hidxp2w", hidxp2w}, {"hidxpb", hidxpb}, {"hidxpf", hidxpf}, {"hidxpi", hidxpi}, {"hidxw", hidxw},
+    {"hidxp2i", hidxp2i}, {"hidxp2w", hidxp2w}, {"hidxpb", hidxpb}, {"hidxpf", hidxpf}, {"hidxpi", hidxpi}, {"hidxv", hidxv}, {"hidxw", hidxw},
     {"hidxwk", hidxwk}, {"hiref", hiref}, {"homecopy", homecopy}, {"homelf", homelf}, {"homeli", homeli}, {"homesf", homesf}, {"homesi", homesi},
     {"hsetbool", hsetbool}, {"hsetf", hsetf}, {"hsetnb16s", hsetnb16s}, {"hsetnb16u", hsetnb16u}, {"hsetnb32s", hsetnb32s}, {"hsetnb32u", hsetnb32u},
     {"hsetni16s", hsetni16s}, {"hsetni16u", hsetni16u}, {"hsetni32s", hsetni32s}, {"hsetni32u", hsetni32u}, {"hsetwb", hsetwb}, {"hsetwi", hsetwi}, {"hsizew", hsizew},
@@ -2519,21 +2714,21 @@ constexpr Family kFamilies[] = {
     {"jngtfk", jngtfk}, {"jngtii", jngtii}, {"jngtik", jngtik}, {"jninst", jninst}, {"jnleff", jnleff}, {"jnlefk", jnlefk}, {"jnleii", jnleii},
     {"jnleik", jnleik}, {"jnltff", jnltff}, {"jnltfk", jnltfk}, {"jnltii", jnltii}, {"jnltik", jnltik}, {"jnseen", jnseen}, {"jtrue", jtrue},
     {"jump", jump}, {"keepl", keepl}, {"leff", leff}, {"lefk", lefk}, {"leii", leii}, {"leik", leik},
-    {"loadf", loadf}, {"loadflag", loadflag}, {"loadi", loadi}, {"lookf", lookf}, {"lookw", lookw}, {"loopback", loopback},
+    {"loadf", loadf}, {"loadflag", loadflag}, {"loadi", loadi}, {"lookf", lookf}, {"lookv", lookv}, {"lookw", lookw}, {"loopback", loopback},
     {"loopbackc", loopbackc}, {"loopbackn", loopbackn}, {"loopeqii", loopeqii}, {"loopeqik", loopeqik}, {"loopgeii", loopgeii}, {"loopgeik", loopgeik},
     {"loopgtii", loopgtii}, {"loopgtik", loopgtik}, {"loopleii", loopleii}, {"loopleik", loopleik}, {"loopltii", loopltii}, {"loopltik", loopltik},
-    {"loopneii", loopneii}, {"loopneik", loopneik}, {"ltff", ltff}, {"ltfk", ltfk}, {"ltii", ltii}, {"ltik", ltik},
-    {"maxf", maxf}, {"maxi", maxi}, {"minf", minf}, {"mini", mini}, {"modi", modi}, {"modik", modik},
+    {"loopneii", loopneii}, {"loopneik", loopneik}, {"ltff", ltff}, {"ltfk", ltfk}, {"ltii", ltii}, {"ltik", ltik}, {"lzcnti", lzcnti},
+    {"maxf", maxf}, {"maxi", maxi}, {"minf", minf}, {"mini", mini}, {"mkobjq", mkobjq}, {"modi", modi}, {"modik", modik},
     {"movf", movf}, {"movi", movi}, {"mulf", mulf}, {"mulfk", mulfk}, {"mulfkr", mulfkr}, {"muli", muli},
     {"mulik", mulik}, {"mulikr", mulikr}, {"ncall", ncall}, {"ncallv", ncallv}, {"negf", negf}, {"negi", negi}, {"nleft", nleft}, {"noflag", noflag}, {"notflag", notflag},
     {"notnull", notnull}, {"nullslot", nullslot}, {"numf", numf}, {"objcls", objcls}, {"ori", ori}, {"orik", orik}, {"packb", packb},
-    {"poisonslot", poisonslot}, {"pushf", pushf}, {"pushi", pushi}, {"rcntae", rcntae}, {"rcntai", rcntai}, {"rcntde", rcntde},
+    {"poisonslot", poisonslot}, {"popcnti", popcnti}, {"pushf", pushf}, {"pushi", pushi}, {"pusho", pusho}, {"rcntae", rcntae}, {"rcntai", rcntai}, {"rcntde", rcntde},
     {"rcntdi", rcntdi}, {"ret", ret}, {"roundi", roundi}, {"safepoint", safepoint}, {"setf", setf}, {"setfalse", setfalse},
     {"setfk", setfk}, {"setik", setik}, {"setnull", setnull}, {"setpf", setpf}, {"setpi", setpi}, {"settrue", settrue},
     {"setwb", setwb}, {"setwi", setwi}, {"shli", shli}, {"shlik", shlik}, {"shri", shri}, {"shrik", shrik},
     {"sizew", sizew}, {"slotk", slotk}, {"sqrtf", sqrtf}, {"storeb", storeb}, {"storeby", storeby}, {"storef", storef}, {"storei", storei},
     {"storew", storew}, {"subf", subf}, {"subfk", subfk}, {"subfkr", subfkr}, {"subi", subi}, {"subik", subik},
-    {"subikr", subikr}, {"ushr32", ushr32}, {"ushri", ushri}, {"ushrik", ushrik}, {"valpb", valpb}, {"valpf", valpf},
+    {"subikr", subikr}, {"tzcnti", tzcnti}, {"ushr32", ushr32}, {"ushri", ushri}, {"ushrik", ushrik}, {"valpb", valpb}, {"valpf", valpf},
     {"valph", valph}, {"valpi", valpi}, {"valpw", valpw}, {"vcell", vcell}, {"waddi", waddi}, {"waddik", waddik}, {"wmuli", wmuli},
     {"wmulik", wmulik}, {"wsubi", wsubi}, {"wsubik", wsubik}, {"xori", xori}, {"xorik", xorik},
 };
