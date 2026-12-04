@@ -178,7 +178,8 @@ internal class __PyTyBind(val kind : int, val op : PyOperator?, val value : PyEx
 
 // Finds the typed locals of a function: `candidates` the locals nothing else sees, `rangeSign`
 // whether a for loop is counted in a WinterWolf int (0 not, 1 upwards, -1 downwards).
-internal class __PyTypedFinder(val candidates : Set<string>, val rangeSign : (PyFor) -> int) {
+// `rangeMode` how a loop over a range() not of constants types its variable (__pyTyRangeArgs).
+internal class __PyTypedFinder(val candidates : Set<string>, val rangeSign : (PyFor) -> int, val rangeMode : int = 0) {
   private val binds : open Map<string, open List<__PyTyBind>> = {:}
   // The statement of the function each first plain assignment is, and the first statement that
   // names it otherwise (reads it, or binds it another way).
@@ -249,7 +250,7 @@ internal class __PyTypedFinder(val candidates : Set<string>, val rangeSign : (Py
   }
 
   private fun bindType(name : string, b : __PyTyBind, env : Map<string, __PyTy>, look : (string) -> __PyTy?) : __PyTy {
-    if (b.kind == 2) { return __pyTyRange(b.loop!!, rangeSign(b.loop!!)) }
+    if (b.kind == 2) { return __pyTyRange(b.loop!!, rangeSign(b.loop!!), rangeMode, look) }
     var op = b.op
     var value = b.value!!
     // name = name op v is name op= v.
@@ -459,18 +460,56 @@ internal fun __pyTyLook(env : Map<string, __PyTy>, name : string) : __PyTy? {
   return t!!.kind <= 2 ? t : null
 }
 
-// The ints a range loop's variable takes: from its constant arguments, else any.
-internal fun __pyTyRange(loop : PyFor, sign : int) : __PyTy => __pyTyRangeArgs((loop.iter as PyCall).args, sign)
+// Where range()'s start and stop are typed ints within 2**62 and its step a constant within it,
+// as `ty` types them: the ints from the least of them to the greatest (nothing yet where one is
+// not known yet); null where they are not.
+internal fun __pyTyRangeEnds(args : List<PyExpr>, ty : (PyExpr) -> __PyTy?) : __PyTy? {
+  if (args.size == 3) {
+    val step = __pyTyIntConst(args[2])
+    if (step == null or !(BigInt.of(step!!) > -__pyTyHalf and BigInt.of(step!!) < __pyTyHalf)) { return null }
+  }
+  var lo : BigInt? = args.size == 1 ? __pyTyZero : null
+  var hi : BigInt? = args.size == 1 ? __pyTyZero : null
+  var unknown = false
+  for a in (args.size == 1 ? [args[0]] : [args[0], args[1]]) {
+    val t = ty(a)
+    if (t == null) { return null }
+    if (t!!.kind == 0) {
+      unknown = true
+    } else {
+      if (t!!.kind != 1 or !(t!!.lo > -__pyTyHalf and t!!.hi < __pyTyHalf)) { return null }
+      lo = lo == null or t!!.lo < lo!! ? t!!.lo : lo
+      hi = hi == null or t!!.hi > hi!! ? t!!.hi : hi
+    }
+  }
+  return unknown ? __pyTyBottom : __PyTy(1, lo!!, hi!!)
+}
+
+// The ints a range loop's variable takes: from its constant arguments, else as `mode` says.
+internal fun __pyTyRange(loop : PyFor, sign : int, mode : int = 0, look : ((string) -> __PyTy?)? = null) : __PyTy =>
+  __pyTyRangeArgs((loop.iter as PyCall).args, sign, mode, look)
 
 // The same for range()'s arguments (a comprehension's loop too).
-internal fun __pyTyRangeArgs(args : List<PyExpr>, sign : int) : __PyTy {
+// A range of constants within 2**62 gives the ints between them. Any other gives ints past what a
+// WinterWolf int holds where it is no PyRange (o-range-big): `mode` 0 the ints a PyRange gives
+// (the loop's counted copy), 1 ints far past a WinterWolf int's (to find what depends on them),
+// 2 not typed.
+internal val __pyTyRangeInts : __PyTy = __PyTy(1, -__pyTyHalf + 1, __pyTyHalf - 1)
+internal val __pyTyHuge : BigInt = BigInt.of(1) << 200
+internal fun __pyTyRangeArgs(args : List<PyExpr>, sign : int, mode : int = 0, look : ((string) -> __PyTy?)? = null) : __PyTy {
   val start = args.size == 1 ? 0 : __pyTyIntConst(args[0])
   val stop = __pyTyIntConst(args.size == 1 ? args[0] : args[1])
-  val whole = __PyTy(1, __pyTyMin, __pyTyMax)
-  if (start == null or stop == null) {
-    if (start != null and sign > 0) { return __PyTy(1, BigInt.of(start!!), __pyTyMax) }
-    return whole
+  val step = args.size == 3 ? __pyTyIntConst(args[2]) : 1
+  var fixed = start != null and stop != null and step != null
+  if (fixed) {
+    for v in [start!!, stop!!, step!!] { if (!(BigInt.of(v) > -__pyTyHalf and BigInt.of(v) < __pyTyHalf)) { fixed = false } }
   }
+  // Bounds that are typed ints within 2**62 (a constant step): the ints between them.
+  if (!fixed and look != null) {
+    val ends = __pyTyRangeEnds(args, { e : PyExpr -> __pyTyOf(e, look!!) })
+    if (ends != null) { return ends!! }
+  }
+  if (!fixed) { return mode == 0 ? __pyTyRangeInts : mode == 1 ? __PyTy(1, -__pyTyHuge, __pyTyHuge) : __pyTyTop }
   if (sign > 0) { return stop!! > start!! ? __PyTy(1, BigInt.of(start!!), BigInt.of(stop!!) - 1) : __PyTy(1, BigInt.of(start!!), BigInt.of(start!!)) }
   return stop!! < start!! ? __PyTy(1, BigInt.of(stop!!) + 1, BigInt.of(start!!)) : __PyTy(1, BigInt.of(start!!), BigInt.of(start!!))
 }

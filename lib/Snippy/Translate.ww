@@ -194,6 +194,10 @@ internal class __PyCtx(val scope : PyScope, val parent : __PyCtx?) {
   // with the constant of their first assignment, each with that statement.
   var typed : Map<string, __PyTy>? = null
   var typedInit : Map<string, PyStmt>? = null
+  // Typed variables of loops over a range() not of constants (o-range-big): a WinterWolf int in
+  // the loop's counted copy, a wide int in its iterating one (where `slow` is set).
+  var dual : Set<string> = Set<string>()
+  var slow = false
 }
 
 // A plain def in view (the Snippy speed plan, parts 3 and 10): its WinterWolf function, the variable
@@ -1125,27 +1129,49 @@ class PyTranslator(val tree : PyModule, val scopes : PyScopes, val path : string
     val before = cx.sure.toSet()
     val it = s.iter
     val stepSign = rangeSign(s)
+    val fixed = stepSign != 0 ? rangeStatic(it) : null
+    // Bounds that are typed ints within 2**62: counted at once, no range() made, as constants are.
+    val typedArgs = stepSign != 0 and fixed == null and cx.typed != null and
+                    __pyTyRangeEnds((it as PyCall).args, { e : PyExpr -> tyOf(e) }) != null
+    if (stepSign != 0 and fixed == null and !typedArgs and !cx.slow) {
+      forRangeTwice(s, id, stepSign, flag)
+      cx.sure = before.toOpenSet()
+      if (flag != null) {
+        open("if (!$flag)")
+        branch(s.orelse, before)
+        close()
+        cx.sure = before.toOpenSet()
+      }
+      return
+    }
     var typedTarget = false
-    if (stepSign != 0) {
-      // for i in range(...): counted in a WinterWolf int, as fast as a loop of its own.
-      val args = (it as PyCall).args
-      val start = args.size == 1 ? "0" : "pyIndex(${ex(args[0])})"
-      val stop = args.size == 1 ? "pyIndex(${ex(args[0])})" : "pyIndex(${ex(args[1])})"
-      val step = args.size == 3 ? "pyIndex(${ex(args[2])})" : "1"
-      emit("var i$id = $start; val e$id = $stop; val s$id = $step")
+    if (stepSign != 0 and (fixed != null or typedArgs)) {
+      // for i in range(...) of constants or typed bounds: counted in a WinterWolf int, as fast as
+      // a loop of its own.
+      if (fixed != null) {
+        emit("var i$id = ${fixed!![0]}; val e$id = ${fixed!![1]}; val s$id = ${fixed!![2]}")
+      } else {
+        val args = (it as PyCall).args
+        val first = args.size == 1 ? "0" : tyCode(args[0])
+        val last = tyCode(args.size == 1 ? args[0] : args[1])
+        emit("var i$id = $first; val e$id = $last; val s$id = ${args.size == 3 ? tyCode(args[2]) : "1"}")
+      }
       open("while (i$id ${stepSign > 0 ? "<" : ">"} e$id)")
       // A typed variable (part 6) given the WinterWolf int.
       val k = s.target is PyName ? typedKind((s.target as PyName).id) : 0
       if (k == 1 or k == 3) {
         val name = (s.target as PyName).id
-        val w = cx.scope.resolve(name).ww!!
-        // Counting down from the largest int: that int held as a wide int's own value is.
-        emit("$w = i$id; i$id += s$id${k == 3 and stepSign < 0 ? "; if ($w == 9223372036854775807) { ${wideValue(name)} = $w }" : ""}")
+        emit("${cx.scope.resolve(name).ww!!} = i$id; i$id += s$id")
         cx.sure.add(name)
         typedTarget = true
       } else {
         emit("val n$id : any? = i$id; i$id += s$id")
       }
+    } else if (stepSign != 0) {
+      // In a loop's iterating copy (forRangeTwice): range() made and iterated.
+      emit("val i$id = pyIter(${rangeCall(it)})")
+      open("while (true)")
+      emit("val n$id = pyNext(i$id); if (n$id === pyEnd) { break }")
     } else if (s.isAsync) {
       emit("val i$id = pyAIter(${ex(it)})")
       open("while (true)")
@@ -1177,6 +1203,53 @@ class PyTranslator(val tree : PyModule, val scopes : PyScopes, val path : string
       close()
       cx.sure = before.toOpenSet()
     }
+  }
+
+  // for x in range(...) of arguments not all constants (o-range-big): range() made as Python makes
+  // it, then the loop written twice. Where it is a PyRange (ints within 2**62) counted in WinterWolf
+  // ints, its variable typed where typedLocals typed it (cx.dual); else iterated, its variable then
+  // a wide int, and every loop over a range() inside this copy iterated too (cx.slow), so that
+  // nested loops make one copy more each, not twice as many.
+  private fun forRangeTwice(s : PyFor, id : int, stepSign : int, flag : string?) {
+    val name = s.target is PyName ? (s.target as PyName).id : null
+    val dual = name != null and name!! in cx.dual
+    val start = cx.sure.toSet()
+    emit("val r$id : any? = ${rangeCall(s.iter)}")
+    open("if (r$id is PyRange)")
+    emit("val q$id = r$id as PyRange; var c$id = q$id.start; val e$id = q$id.stop; val s$id = q$id.step")
+    open("while (c$id ${stepSign > 0 ? "<" : ">"} e$id)")
+    if (dual) {
+      emit("${cx.scope.resolve(name!!).ww!!} = c$id; c$id += s$id")
+      cx.sure.add(name!!)
+    } else {
+      emit("val n$id : any? = c$id; c$id += s$id")
+      assign(s.target, "n$id")
+    }
+    cx.loops.add(flag)
+    branch(s.body, cx.sure.toSet())
+    cx.loops.removeLast()
+    close()
+    closeOpen("else")
+    cx.sure = start.toOpenSet()
+    val typed = cx.typed
+    val slow = cx.slow
+    if (typed != null and cx.dual.isNotEmpty()) {
+      val m : open Map<string, __PyTy> = {:}
+      for k in typed!!.keys { m[k] = k in cx.dual ? __pyTyWide : typed!![k]!! }
+      cx.typed = m
+    }
+    cx.slow = true
+    emit("val i$id = pyIter(r$id)")
+    open("while (true)")
+    emit("val n$id = pyNext(i$id); if (n$id === pyEnd) { break }")
+    assign(s.target, "n$id")
+    cx.loops.add(flag)
+    branch(s.body, cx.sure.toSet())
+    cx.loops.removeLast()
+    close()
+    cx.typed = typed
+    cx.slow = slow
+    close()
   }
 
   // ---- try and with ----
@@ -1361,7 +1434,7 @@ class PyTranslator(val tree : PyModule, val scopes : PyScopes, val path : string
   private fun localDecl(f : PyScope, name : string) : string {
     val w = f.wwName(name)
     return when (typedKind(name)) {
-      1 -> "var $w = ${initial(name) ?: "0"}"
+      1 -> name in cx.dual ? "var $w = 0; var ${wideValue(name)} : any? = null" : "var $w = ${initial(name) ?: "0"}"
       2 -> "var $w = ${initial(name) ?: "0.0"}"
       3 -> "var $w = ${initial(name) ?: "0"}; var ${wideValue(name)} : any? = null"
       else -> "var $w : any? = pyUnbound"
@@ -1946,9 +2019,39 @@ class PyTranslator(val tree : PyModule, val scopes : PyScopes, val path : string
     }
     if (candidates.isEmpty()) { return null }
     val finder = __PyTypedFinder(candidates, { p : PyFor -> rangeSign(p) })
-    val found = finder.find(s.body)
-    cx.typedInit = finder.initials
+    var found = finder.find(s.body)
+    var initials = finder.initials
+    // A loop over a range() not of constants is written twice (forRangeTwice): counted where
+    // range() gives a PyRange, its variable then typed, iterated where it gives bigger ints, its
+    // variable then a wide int. That only where no bounded int depends on the variable (the same
+    // with the variable's ints far past a WinterWolf int's); else no such variable is typed.
+    val dynamic : open Set<string> = Set<string>()
+    dynamicRangeNames(s.body, dynamic)
+    val typedDynamic = dynamic.filter { found[it] != null }
+    if (typedDynamic.isNotEmpty()) {
+      val far = __PyTypedFinder(candidates, { p : PyFor -> rangeSign(p) }, 1).find(s.body)
+      val same = found.keys.all { n -> n in dynamic or found[n]!!.kind != 1 or (far[n] != null and far[n]!!.same(found[n]!!)) }
+      if (same) {
+        cx.dual = typedDynamic.toSet()
+      } else {
+        val untyped = __PyTypedFinder(candidates, { p : PyFor -> rangeSign(p) }, 2)
+        found = untyped.find(s.body)
+        initials = untyped.initials
+      }
+    }
+    cx.typedInit = initials
     return found.isEmpty() ? null : found
+  }
+
+  // The variables of the for loops over a range() not of constants in `x`, this function's own.
+  private fun dynamicRangeNames(x : any?, out : open Set<string>) {
+    if (x is PyFunctionDef or x is PyClassDef or x is PyLambda) { return }
+    if (x is PyFor) {
+      val f = x as PyFor
+      if (f.target is PyName and rangeSign(f) != 0 and rangeStatic(f.iter) == null) { out.add((f.target as PyName).id) }
+    }
+    if (x is PyNode) { for v in (x as PyNode).fields() { dynamicRangeNames(v, out) } }
+    if (x is List<any?>) { for v in (x as List<any?>) { dynamicRangeNames(v, out) } }
   }
 
   // What a typed local is: 0 not typed, 1 an int, 2 a float, 3 a wide int.
@@ -1991,9 +2094,14 @@ class PyTranslator(val tree : PyModule, val scopes : PyScopes, val path : string
       if (value is PyBinOp and (value as PyBinOp).left is PyName and ((value as PyBinOp).left as PyName).id == name) {
         return typedUpdate(name, (value as PyBinOp).op, (value as PyBinOp).right)
       }
-      val t = tyOf(value)!!
-      return t.hi < __pyTyMax ? "$w = ${tyCode(value)}" : "$w = ${tyCode(value)}; if ($w == 9223372036854775807) { ${wideValue(name)} = $w }"
+      val t = tyOf(value)
+      if (t == null) { return store(name, ex(value)) }
+      return t!!.hi < __pyTyMax ? "$w = ${tyCode(value)}" : "$w = ${tyCode(value)}; if ($w == 9223372036854775807) { ${wideValue(name)} = $w }"
     }
+    // A value that is not typed (one of a wide range variable, in a loop's iterating copy): as
+    // Python works it out, of the local's own kind there too (an int's or a float's kind does not
+    // depend on how large an int is, and typedLocals typed no bounded int that depends on it).
+    if (tyOf(value) == null) { return store(name, ex(value)) }
     return "$w = ${tyCode(value)}"
   }
 
@@ -2001,6 +2109,7 @@ class PyTranslator(val tree : PyModule, val scopes : PyScopes, val path : string
   // while the WinterWolf int cannot overflow, which the step's bounds tell: else as Python does,
   // from then on in the value beside it.
   private fun typedUpdate(name : string, op : PyOperator, value : PyExpr) : string {
+    if (tyOf(value) == null) { return store(name, binary(op, PyName(name, PyCtx.Load), value, true)) }
     val w = cx.scope.resolve(name).ww!!
     cx.sure.add(name)
     if (typedKind(name) != 3) { return "$w = ${tyCode(PyBinOp(PyName(name, PyCtx.Load), op, value))}" }
@@ -2011,8 +2120,26 @@ class PyTranslator(val tree : PyModule, val scopes : PyScopes, val path : string
     // In place only where the result stays below the largest int, the mark of a value beside it
     // (which the int then is, failing the test).
     val top = max - 1
+    val big = wideValue(name)
+    var step = tyCode(value)
+    var head = ""
+    if (!(value is PyConstant) and !(value is PyName) and !(value is PyUnaryOpExpr and (value as PyUnaryOpExpr).operand is PyConstant)) {
+      val id = next()
+      head = "val t$id = $step; "
+      step = "t$id"
+    }
     val tests : open List<string> = []
-    if (op == PyOperator.Add) {
+    // A step that is not one value is tested as it is where its bounds are wide (i * 2 of a range
+    // loop's i up to 2**62 would leave no room at all): w <= top - s for s above 0, w >= min - s
+    // for s below.
+    val varies = t.lo != t.hi and (t.hi - t.lo) > __pyTyHalf
+    if (op == PyOperator.Add and varies) {
+      tests.add("$w <= $top - ($step > 0 ? $step : 0)")
+      if (t.lo < __pyTyZero) { tests.add("$w >= ${__pyTyLiteral(min)} - ($step < 0 ? $step : 0)") }
+    } else if (op == PyOperator.Sub and varies) {
+      tests.add("$w <= $top + ($step < 0 ? $step : 0)")
+      if (t.hi > __pyTyZero) { tests.add("$w >= ${__pyTyLiteral(min)} + ($step > 0 ? $step : 0)") }
+    } else if (op == PyOperator.Add) {
       tests.add("$w <= ${top - (t.hi > __pyTyZero ? t.hi : __pyTyZero)}")
       if (t.lo < __pyTyZero) { tests.add("$w >= ${__pyTyLiteral(min - t.lo)}") }
     } else if (op == PyOperator.Sub) {
@@ -2026,14 +2153,6 @@ class PyTranslator(val tree : PyModule, val scopes : PyScopes, val path : string
       } else {
         tests.add("$w <= $top")
       }
-    }
-    val big = wideValue(name)
-    var step = tyCode(value)
-    var head = ""
-    if (!(value is PyConstant) and !(value is PyName) and !(value is PyUnaryOpExpr and (value as PyUnaryOpExpr).operand is PyConstant)) {
-      val id = next()
-      head = "val t$id = $step; "
-      step = "t$id"
     }
     return "${head}if (${tests.join(" and ")}) { $w $sign= $step } else { $big = pyI${__pyBinOp(op)[2..]}($w == 9223372036854775807 ? $big : $w, $step); $w = 9223372036854775807 }"
   }
@@ -2548,7 +2667,7 @@ class PyTranslator(val tree : PyModule, val scopes : PyScopes, val path : string
     inner.gen = cx.gen
     inner.selfName = cx.selfName
     cx = inner
-    inner.typed = comprehensionTyped(e, c, gens, firstSign)
+    inner.typed = comprehensionTyped(e, c, gens, firstSign, true)
     val sb = StringBuilder()
     sb.append("pyDo { ")
     for name in c.bound { sb.append(localDecl(c, name) + "; ") }
@@ -2618,7 +2737,7 @@ class PyTranslator(val tree : PyModule, val scopes : PyScopes, val path : string
   // A comprehension's variables typed as ints (part 6's typed locals; the Snippy speed plan, part
   // 11): each the variable of one of its loops over a constant range() and bound by nothing else in it, seen by no
   // scope inside it, where nothing reads the frame (locals(), exec...). Null where there are none.
-  private fun comprehensionTyped(e : PyExpr, c : PyScope, gens : List<PyComprehension>, firstSign : int) : Map<string, __PyTy>? {
+  private fun comprehensionTyped(e : PyExpr, c : PyScope, gens : List<PyComprehension>, firstSign : int, twice : bool = false) : Map<string, __PyTy>? {
     if (codeMode != null or annFr != null or __pyFrameUse(e)) { return null }
     val captured = scopes.captured(c)
     val binders : open Map<string, int> = {:}
@@ -2629,10 +2748,16 @@ class PyTranslator(val tree : PyModule, val scopes : PyScopes, val path : string
       val name = (g.target as PyName).id
       // The first iterable's range was looked at where the comprehension is; the others' here.
       val sign = j == 0 ? firstSign : rangeSignOf(g.iter)
-      if (sign == 0 or rangeStatic(g.iter) == null or binders[name] != 1 or name in captured or typeOverride.any { name in it.keys }) {
+      if (sign == 0 or (!twice and rangeStatic(g.iter) == null) or binders[name] != 1 or name in captured or typeOverride.any { name in it.keys }) {
         continue
       }
-      typed[name] = __pyTyRangeArgs((g.iter as PyCall).args, sign)
+      // Over a range() not of constants (a list, set or dict comprehension's, loops written twice:
+      // compTwice), the ints a PyRange gives, or those of typed bounds (not the first loop's, worked
+      // out outside); a wide int in the iterating copy (cx.dual).
+      val args = (g.iter as PyCall).args
+      val ends = j == 0 ? null : __pyTyRangeEnds(args, { x : PyExpr -> __pyTyOf(x, { n : string -> __pyTyLook(typed, n) }) })
+      typed[name] = rangeStatic(g.iter) != null ? __pyTyRangeArgs(args, sign) : ends ?: __pyTyRangeInts
+      if (rangeStatic(g.iter) == null) { cx.dual = cx.dual + name }
     }
     return typed.isEmpty() ? null : typed
   }
@@ -2652,10 +2777,21 @@ class PyTranslator(val tree : PyModule, val scopes : PyScopes, val path : string
     if (sign != 0) {
       val t = "${id}_$i"
       val fixed = rangeStatic(g.iter)
-      sb.append(rangeDecls(t, fixed != null))
-      sb.append(rangeSet(t, fixed, fixed != null ? null : i == 0 ? firstIter!! : rangeCall(g.iter)))
+      val args = (g.iter as PyCall).args
+      val typedArgs = fixed == null and i > 0 and cx.typed != null and __pyTyRangeEnds(args, { x : PyExpr -> tyOf(x) }) != null
+      val name = g.target is PyName ? (g.target as PyName).id : null
+      if (fixed == null and !typedArgs and name != null and name!! in cx.dual and !cx.slow) {
+        return compTwice(gens, i, t, sign, i == 0 ? firstIter!! : rangeCall(g.iter), id, inner, counted)
+      }
+      if (typedArgs) {
+        val first = args.size == 1 ? "0" : tyCode(args[0])
+        sb.append("var c$t = $first; val e$t = ${tyCode(args.size == 1 ? args[0] : args[1])}; val s$t = ${args.size == 3 ? tyCode(args[2]) : "1"}; ")
+      } else {
+        sb.append(rangeDecls(t, fixed != null))
+        sb.append(rangeSet(t, fixed, fixed != null ? null : i == 0 ? firstIter!! : rangeCall(g.iter)))
+      }
       sb.append("while (true) { ")
-      sb.append(rangeNext(t, sign, fixed != null, g.target, "break"))
+      sb.append(rangeNext(t, sign, fixed != null or typedArgs, g.target, "break"))
     } else if (g.isAsync != 0) {
       val first = firstIter ?: "pyAIter(${ex(g.iter)})"
       sb.append("val $it : any? = $first; while (true) { val $nx : any? = pyANext(${cx.gen ?: "null"}, $it); if ($nx === pyEnd) { break }; ")
@@ -2669,6 +2805,38 @@ class PyTranslator(val tree : PyModule, val scopes : PyScopes, val path : string
     val rest = loops(gens, i + 1, null, id, inner, 0, counted)
     sb.append(rest)
     sb.append(" }")
+    return sb.toString()
+  }
+
+  // A comprehension's loop over a range() not of constants whose variable is typed (cx.dual): made
+  // as Python makes it (`made`), counted where it is a PyRange, its variable the WinterWolf int;
+  // else iterated, its variable a wide int and the loops inside iterated (cx.slow), as forRangeTwice.
+  private fun compTwice(gens : List<PyComprehension>, i : int, t : string, sign : int, made : string, id : int, inner : () -> string,
+                        counted : bool) : string {
+    val g = gens[i]
+    val name = (g.target as PyName).id
+    val sb = StringBuilder()
+    sb.append("val r$t : any? = $made; if (r$t is PyRange) { val q$t = r$t as PyRange; var c$t = q$t.start; val e$t = q$t.stop; ")
+    sb.append("val s$t = q$t.step; while (c$t ${sign > 0 ? "<" : ">"} e$t) { ${cx.scope.resolve(name).ww!!} = c$t; c$t += s$t")
+    cx.sure.add(name)
+    for test in g.ifs { sb.append("; if (!(${cond(test)})) { continue }") }
+    sb.append("; ")
+    sb.append(loops(gens, i + 1, null, id, inner, 0, counted))
+    sb.append(" } } else { ")
+    val typed = cx.typed
+    val slow = cx.slow
+    val m : open Map<string, __PyTy> = {:}
+    for k in typed!!.keys { m[k] = k in cx.dual ? __pyTyWide : typed!![k]!! }
+    cx.typed = m
+    cx.slow = true
+    sb.append("val i$t = pyIter(r$t); while (true) { val n$t = pyNext(i$t); if (n$t === pyEnd) { break }; ")
+    sb.append(assignText(g.target, "n$t"))
+    for test in g.ifs { sb.append("; if (!(${cond(test)})) { continue }") }
+    sb.append("; ")
+    sb.append(loops(gens, i + 1, null, id, inner, 0, counted))
+    cx.typed = typed
+    cx.slow = slow
+    sb.append(" } }")
     return sb.toString()
   }
 
