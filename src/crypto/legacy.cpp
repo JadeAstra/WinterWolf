@@ -215,5 +215,9 @@ std::unique_ptr<Hash> newLegacyHash(HashKind kind) {
     return nullptr;
 }
 
+void sha1Compress(uint32_t state[5], const uint8_t* data, size_t blocks) {
+    for (; blocks > 0; blocks--, data += 64) sha1Block(state, data);
+}
+
 }  // namespace crypto
 }  // namespace ww

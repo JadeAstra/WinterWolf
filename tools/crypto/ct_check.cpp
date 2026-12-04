@@ -8,7 +8,7 @@
 //
 // Built against the primitives alone (no VM), with the processor's instructions and without:
 //
-//   clang++ -O2 -std=c++17 -I src tools/crypto/ct_check.cpp src/crypto/{common,sha2,sha3,mac,argon2,aes_gcm,chacha_poly,curve25519,ec,rsa,legacy,mlkem}.cpp -o ct_check
+//   clang++ -O2 -std=c++17 -I src tools/crypto/ct_check.cpp src/crypto/{common,sha2,sha3,mac,argon2,aes_gcm,tls_cbc,chacha_poly,curve25519,ec,rsa,legacy,mlkem}.cpp -o ct_check
 //   ./ct_check [runs]
 
 #include <algorithm>
@@ -135,6 +135,56 @@ int main(int argc, char** argv) {
             h->update(in[i].data(), 64);
             h->finish(out);
         }));
+        // TLS 1.2's CBC records (the projects' needs plan, part 9): opening one of 320 bytes behind
+        // its IV, for each MAC, with the padding at its shortest against a random length (and the
+        // longest), a good padding against a bad one, a bad padding against a bad MAC.
+        for (HashKind kind : {HashKind::Sha1, HashKind::Sha256, HashKind::Sha384}) {
+            const size_t macSize = kind == HashKind::Sha1 ? 20 : kind == HashKind::Sha256 ? 32 : 48;
+            const char* macName = kind == HashKind::Sha1 ? "SHA-1" : kind == HashKind::Sha256 ? "SHA-256" : "SHA-384";
+            uint8_t macKey[48];
+            randomBytes(macKey, sizeof macKey);
+            const uint8_t header[11] = {0, 0, 0, 0, 0, 0, 0, 7, 23, 3, 3};
+            const TlsCbc cbc(key, 32, kind, macKey);
+            const size_t length = 320;
+            std::vector<std::vector<uint8_t>> records(runs / 4, std::vector<uint8_t>(16 + length));
+            std::vector<uint8_t> opened(length);
+            // A record made by hand with `padding` bytes of padding, the padding or the MAC spoilt.
+            auto make = [&](size_t i, size_t padding, bool badPadding, bool badMac) {
+                uint8_t* rec = records[i].data();
+                uint8_t* body = rec + 16;
+                const size_t data = length - macSize - padding - 1;
+                randomBytes(rec, 16 + data);
+                std::unique_ptr<Hash> h = kind == HashKind::Sha1 ? newLegacyHash(kind) : newHash(kind);
+                Hmac m(*h, macKey, macSize);
+                const uint8_t prefix[13] = {0, 0, 0, 0, 0, 0, 0, 7, 23, 3, 3, uint8_t(data >> 8), uint8_t(data)};
+                m.update(prefix, 13);
+                m.update(body, data);
+                m.finish(body + data);
+                if (badMac) body[data] ^= 1;
+                for (size_t k = 0; k <= padding; k++) body[data + macSize + k] = uint8_t(padding);
+                if (badPadding) body[data + macSize] ^= 1;
+                const Aes aes(key, 32);
+                const uint8_t* chain = rec;
+                for (size_t at = 0; at < length; at += 16) {
+                    for (size_t k = 0; k < 16; k++) body[at + k] ^= chain[k];
+                    aes.encrypt(body + at, body + at);
+                    chain = body + at;
+                }
+            };
+            auto open = [&](size_t i) {
+                volatile long long got = cbc.open(header, records[i].data(), 16 + length, opened.data());
+                (void)got;
+            };
+            char name[96];
+            std::snprintf(name, sizeof name, "TLS CBC open, %s: padding 0 or 1-255", macName);
+            worst = std::max(worst, measure(named(name), runs / 4, [&](int cls, size_t i) { make(i, cls == 0 ? 0 : 1 + chance() % 255, false, false); }, open));
+            std::snprintf(name, sizeof name, "TLS CBC open, %s: padding 0 or 255", macName);
+            worst = std::max(worst, measure(named(name), runs / 4, [&](int cls, size_t i) { make(i, cls == 0 ? 0 : 255, false, false); }, open));
+            std::snprintf(name, sizeof name, "TLS CBC open, %s: padding good or bad", macName);
+            worst = std::max(worst, measure(named(name), runs / 4, [&](int cls, size_t i) { make(i, 1 + chance() % 255, cls == 1, false); }, open));
+            std::snprintf(name, sizeof name, "TLS CBC open, %s: bad padding or bad MAC", macName);
+            worst = std::max(worst, measure(named(name), runs / 4, [&](int cls, size_t i) { make(i, 1 + chance() % 255, cls == 0, cls == 1); }, open));
+        }
         if (pass == 1) continue;  // what follows has no instructions of the processor's
         // Public keys (part 3): the secret scalar or seed fixed or random.
         worst = std::max(worst, measure("X25519, the private key", runs / 8, secretKey, [&](size_t i) { x25519(out, keys[i].data(), key); }));

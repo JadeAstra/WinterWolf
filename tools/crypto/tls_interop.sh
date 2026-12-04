@@ -94,7 +94,7 @@ server_case() { # name, pattern, server options..., --, s_client options...
   [ $# -gt 0 ] && shift
   client=("$@")
   port=$((port + 1))
-  "$ww" $peer server $port "$work/ec.p12" pw "${server[@]}" >"$work/peer.log" 2>&1 &
+  "$ww" $peer server $port "${p12:-$work/ec.p12}" pw "${server[@]}" >"$work/peer.log" 2>&1 &
   local pid=$!
   wait_log "$work/peer.log" "listening on"
   local out
@@ -134,6 +134,17 @@ fi
 client_case "refused: wrong name" "REFUSED: .*not for server.example" -- --name server.example
 client_case "refused: untrusted root" "REFUSED: .*not trusted.*unknown_ca" -cert "$work/rsa.pem" -key "$work/rsa.key" -- --roots "$work/other.pem"
 client_case "refused: 1.2 suites only of CBC" "REFUSED: .*handshake_failure" -tls1_2 -cipher ECDHE-ECDSA-AES128-SHA256
+# TLS 1.2's older suites (the projects' needs plan, part 9): each with legacySuites, both kinds of
+# certificate; a modern server still gets its modern suite with them on.
+for s in ECDHE-ECDSA-AES128-SHA256 ECDHE-ECDSA-AES256-SHA384 ECDHE-ECDSA-AES128-SHA ECDHE-ECDSA-AES256-SHA; do
+  client_case "1.2 legacy $s" "tls12 TLS_ECDHE_ECDSA_WITH_AES_.*_CBC_SHA.* .*200 ok" -tls1_2 -cipher $s -- --legacy
+done
+for s in ECDHE-RSA-AES128-SHA256 ECDHE-RSA-AES256-SHA384 ECDHE-RSA-AES128-SHA ECDHE-RSA-AES256-SHA; do
+  client_case "1.2 legacy $s" "tls12 TLS_ECDHE_RSA_WITH_AES_.*_CBC_SHA.* .*200 ok" -tls1_2 -cipher $s -cert "$work/rsa.pem" -key "$work/rsa.key" -- --legacy
+done
+client_case "refused: 1.2 server without the extended master secret, legacy on" "REFUSED: .*extended master secret" -tls1_2 -cipher ECDHE-ECDSA-AES128-SHA -no_ems -- --legacy
+client_case "legacy on, a 1.3 server: 1.3" "tls13 TLS_AES_128_GCM_SHA256 .*200 ok" -- --legacy
+client_case "legacy on, a 1.2 server with GCM: GCM" "tls12 TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256 .*200 ok" -tls1_2 -- --legacy
 client_case "refused: 1.3 only against 1.2 only" "REFUSED: .*protocol_version" -tls1_2 -- --tls13
 
 echo "---- OpenSSL as the client, ww as the server ----"
@@ -158,6 +169,16 @@ if [ $pq = 1 ]; then
   server_case "1.3 a classical client" "tls13 .* x25519" -- -groups X25519
   server_case "refused: post-quantum required, a classical client" "REFUSED: the client offers no group taken here" --groups postQuantum -- -groups X25519:P-256
 fi
+for s in ECDHE-ECDSA-AES128-SHA256 ECDHE-ECDSA-AES256-SHA384 ECDHE-ECDSA-AES128-SHA ECDHE-ECDSA-AES256-SHA; do
+  server_case "1.2 legacy $s" "Cipher is $s" --legacy -- -tls1_2 -cipher $s
+done
+for s in ECDHE-RSA-AES128-SHA256 ECDHE-RSA-AES256-SHA384 ECDHE-RSA-AES128-SHA ECDHE-RSA-AES256-SHA; do
+  p12="$work/rsa.p12" server_case "1.2 legacy $s" "Cipher is $s" --legacy -- -tls1_2 -cipher $s
+done
+server_case "refused: 1.2 client without the extended master secret, legacy on" "REFUSED: .*extended master secret" --legacy -- -tls1_2 -cipher ECDHE-ECDSA-AES128-SHA -no_ems
+server_case "refused: 1.2 CBC suites, legacy off" "REFUSED: .*no TLS 1.2 suite" -- -tls1_2 -cipher ECDHE-ECDSA-AES128-SHA256
+server_case "legacy on, a client with GCM: GCM" "Cipher is ECDHE-ECDSA-AES128-GCM-SHA256" --legacy -- -tls1_2
+server_case "legacy on, a 1.3 client: 1.3" "tls13 TLS_AES_128_GCM_SHA256" --legacy
 server_case "refused: 1.2 fallback (SCSV)" "inappropriate fallback|REFUSED: .*fell back" -- -tls1_2 -fallback_scsv
 # Resumption: the session written by the first connection, offered by the second.
 port=$((port + 1))

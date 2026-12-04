@@ -1,19 +1,49 @@
 // ---- TLS records: read whole, opened and sealed in place (networking plan, part 5) ----
 
+// TLS 1.2's AES-CBC and HMAC for one direction of a connection (src/crypto/tls_cbc.cpp): `mac` 13
+// for SHA-1, 1 for SHA-256, 2 for SHA-384, `macKey` the digest's size.
+class __TlsCbc {
+  private val state : any
+
+  fun init(key : Bytes, mac : int, macKey : Bytes) {
+    this.state = __crypto.tlsCbcNew(key, mac, macKey)
+  }
+
+  // `count` bytes of `from` at `offset` sealed into `into` at `at`: the IV, then the plaintext, MAC
+  // and padding encrypted; gives the bytes written. `header` the sequence number, type and version
+  // (11 bytes). In place where `from` at `offset` is `into` 16 bytes on from `at`.
+  fun seal(header : Bytes, iv : Bytes, from : Bytes, offset : int, count : int, into : Bytes, at : int) : int =>
+    __crypto.tlsCbcSeal(state, header, iv, from, offset, count, into, at)
+  // The `count` sealed bytes of `from` at `offset` checked and decrypted into `into` at `at`: the
+  // plaintext's size, or -1 where the padding or the MAC is wrong (which, not told). In place
+  // where `into` at `at` is `from` 16 bytes on.
+  fun open(header : Bytes, from : Bytes, offset : int, count : int, into : Bytes, at : int) : int =>
+    __crypto.tlsCbcOpen(state, header, from, offset, count, into, at)
+}
+
 // One direction's protection: the cipher, its IV, and the count of records it has sealed or
-// opened (RFC 8446 5.3: the nonce is the IV with the count XORed into its end).
+// opened (RFC 8446 5.3: the nonce is the IV with the count XORed into its end). For TLS 1.2's
+// AES-CBC suites (part 9) no AEAD and no IV: `cbc` seals and opens the records whole, a random IV
+// in each (src/crypto/tls_cbc.cpp).
 class __TlsCipher {
-  val aead : Aead
+  val aead : Aead?
+  val cbc : __TlsCbc?
   private val iv : Bytes
   // TLS 1.2's AES-GCM: an explicit nonce of 8 bytes in each record (RFC 5288), the IV 4 bytes.
   val explicitNonce : bool
   var sequence = 0
   private val nonce = Bytes(12)
 
-  fun init(aead : Aead, iv : Bytes, explicitNonce : bool = false) {
+  fun init(aead : Aead?, iv : Bytes, explicitNonce : bool = false, cbc : __TlsCbc? = null) {
     this.aead = aead
     this.iv = iv
     this.explicitNonce = explicitNonce
+    this.cbc = cbc
+  }
+
+  static {
+    // A CBC suite's.
+    fun ofCbc(cbc : __TlsCbc) : __TlsCipher => __TlsCipher(null, Bytes(0), false, cbc)
   }
 
   // The nonce for the record numbered `sequence`; `explicit` the 8 bytes a TLS 1.2 AES-GCM
@@ -39,7 +69,7 @@ class __TlsCipher {
 class __TlsRecords {
   private val reader : Reader
   private val writer : Writer
-  private var input = Bytes(2 * (5 + __Tls.maxPlaintext + __Tls.maxSealedExtra))
+  private var input = Bytes(2 * (5 + __Tls.maxPlaintext + __Tls.maxCbcExtra))
   private var start = 0
   private var end = 0
   private val output = Bytes(5 + __Tls.maxPlaintext + __Tls.maxSealedExtra)
@@ -51,6 +81,9 @@ class __TlsRecords {
   private val writeHeader = Bytes(5)
   private val readAad12 = Bytes(13)
   private val writeAad12 = Bytes(13)
+  // A CBC record's sequence number, type and version (its length is added in C++).
+  private val readCbc = Bytes(11)
+  private val writeCbc = Bytes(11)
 
   var readCipher : __TlsCipher? = null
   var writeCipher : __TlsCipher? = null
@@ -115,7 +148,8 @@ class __TlsRecords {
     if (t < __Tls.changeCipherSpec or t > __Tls.applicationData) { __fault(__Tls.unexpectedMessage, "a record of type $t, which TLS has not") }
     if (major != 3) { __fault(__Tls.protocolVersion, "a record of version $major.${input[start + 2].toInt()}") }
     val cipher = readCipher
-    val limit = cipher == null or t == __Tls.changeCipherSpec ? __Tls.maxPlaintext : __Tls.maxPlaintext + __Tls.maxSealedExtra
+    val limit = cipher == null or t == __Tls.changeCipherSpec ? __Tls.maxPlaintext :
+                cipher.cbc != null ? __Tls.maxPlaintext + __Tls.maxCbcExtra : __Tls.maxPlaintext + __Tls.maxSealedExtra
     if (length > limit) { __fault(__Tls.recordOverflow, "a record of $length bytes") }
     if (!fill(5 + length)) { __fault(__Tls.decodeError, "the connection ended inside a record") }
     val body = start + 5
@@ -130,7 +164,7 @@ class __TlsRecords {
     if (tls13) {
       if (t != __Tls.applicationData) { __fault(__Tls.unexpectedMessage, "a record not sealed where it should be") }
       readHeader.copyFrom(input, body - 5, 1, 0, 1, 5)
-      val opened = cipher.aead.openInto(input, body, input, body, length, cipher.nonceFor(), readHeader)
+      val opened = cipher.aead!!.openInto(input, body, input, body, length, cipher.nonceFor(), readHeader)
       if (opened < 0) { __fault(__Tls.badRecordMac, "a record that does not open (changed, or sealed with another key)") }
       cipher.sequence += 1
       var last = body + opened - 1
@@ -140,6 +174,23 @@ class __TlsRecords {
       type = input[last].toInt()
       at = body
       size = last - body
+      return true
+    }
+    // TLS 1.2's AES-CBC: the IV, then plaintext, MAC and padding encrypted; opened in place in a
+    // time that depends on the record's size alone, a wrong padding and a wrong MAC the same.
+    val cbc = cipher.cbc
+    if (cbc != null) {
+      __put64(readCbc, 0, cipher.sequence)
+      readCbc[8] = t.toByteWrapped()
+      readCbc[9] = input[body - 4]
+      readCbc[10] = input[body - 3]
+      val opened = cbc.open(readCbc, input, body, length, input, body + 16)
+      if (opened < 0) { __fault(__Tls.badRecordMac, "a record that does not open (changed, or sealed with another key)") }
+      if (opened > __Tls.maxPlaintext) { __fault(__Tls.recordOverflow, "a record of $opened bytes inside") }
+      cipher.sequence += 1
+      type = t
+      at = body + 16
+      size = opened
       return true
     }
     // TLS 1.2: AES-GCM with its explicit nonce in front, or ChaCha20-Poly1305 with none; the
@@ -154,7 +205,7 @@ class __TlsRecords {
     readAad12[11] = (plain >> 8).toByteWrapped()
     readAad12[12] = plain.toByteWrapped()
     val nonce = explicit == 0 ? cipher.nonceFor() : cipher.nonceFor(input[body..<body + 8])
-    val opened = cipher.aead.openInto(input, body + explicit, input, body + explicit, length - explicit, nonce, readAad12)
+    val opened = cipher.aead!!.openInto(input, body + explicit, input, body + explicit, length - explicit, nonce, readAad12)
     if (opened < 0) { __fault(__Tls.badRecordMac, "a record that does not open (changed, or sealed with another key)") }
     cipher.sequence += 1
     type = t
@@ -192,7 +243,16 @@ class __TlsRecords {
       output[3] = (total >> 8).toByteWrapped()
       output[4] = total.toByteWrapped()
       writeHeader.copyFrom(output, 0, 1, 0, 1, 5)
-      cipher.aead.sealInto(output, 5, output, 5, n + 1, cipher.nonceFor(), writeHeader)
+      cipher.aead!!.sealInto(output, 5, output, 5, n + 1, cipher.nonceFor(), writeHeader)
+      cipher.sequence += 1
+    } else if (cipher.cbc != null) {
+      output[0] = recordType.toByteWrapped()
+      __put64(writeCbc, 0, cipher.sequence)
+      writeCbc[8] = recordType.toByteWrapped()
+      writeCbc[9] = output[1]
+      writeCbc[10] = output[2]
+      output.copyFrom(bytes, offset, 1, 5 + 16, 1, n)
+      total = cipher.cbc!!.seal(writeCbc, SecureRandom.bytes(16), output, 5 + 16, n, output, 5)
       cipher.sequence += 1
     } else {
       output[0] = recordType.toByteWrapped()
@@ -207,7 +267,7 @@ class __TlsRecords {
       if (explicit > 0) { __put64(output, 5, cipher.sequence) }
       output.copyFrom(bytes, offset, 1, 5 + explicit, 1, n)
       val nonce = explicit == 0 ? cipher.nonceFor() : cipher.nonceFor(output[5..<13])
-      cipher.aead.sealInto(output, 5 + explicit, output, 5 + explicit, n, nonce, writeAad12)
+      cipher.aead!!.sealInto(output, 5 + explicit, output, 5 + explicit, n, nonce, writeAad12)
       cipher.sequence += 1
       total = explicit + n + 16
     }

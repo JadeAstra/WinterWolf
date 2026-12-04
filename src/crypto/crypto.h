@@ -163,6 +163,49 @@ private:
 // AEAD, and not offered as one. Decrypting: false where the padding is wrong (a wrong password).
 bool aesCbc(const uint8_t* key, size_t keySize, const uint8_t iv[16], const uint8_t* in, size_t size, bool encrypt, std::vector<uint8_t>& out);
 
+// The hashes' compression functions alone: `blocks` blocks of 64 bytes (SHA-1, SHA-256) or 128
+// (SHA-512's, which SHA-384 shares) into the state. For TLS's CBC records, whose MAC is worked out
+// block by block in constant time (tls_cbc.cpp).
+void sha1Compress(uint32_t state[5], const uint8_t* data, size_t blocks);
+void sha256Compress(uint32_t state[8], const uint8_t* data, size_t blocks);
+void sha512Compress(uint64_t state[8], const uint8_t* data, size_t blocks);
+
+// ---- TLS 1.2's CBC records (the projects' needs plan, part 9) ----
+
+// One direction of a TLS 1.2 connection with an AES-CBC suite (RFC 5246 6.2.3.2): an HMAC over the
+// sequence number, the header and the plaintext; then plaintext, MAC and padding encrypted with
+// AES in CBC mode behind a random IV of 16 bytes. open() checks the padding and the MAC in a time
+// that depends on the record's size alone, never on what the padding says (Lucky 13: AlFardan
+// and Paterson, 2013), and a bad padding is told apart from a bad MAC nowhere.
+class TlsCbc {
+public:
+    // `key` of 16 or 32 bytes; `mac` Sha1, Sha256 or Sha384, `macKey` its digest's size.
+    TlsCbc(const uint8_t* key, size_t keySize, HashKind mac, const uint8_t* macKey);
+    ~TlsCbc();
+    TlsCbc(const TlsCbc&) = delete;
+    TlsCbc& operator=(const TlsCbc&) = delete;
+    size_t macSize() const { return macSize_; }
+    // The bytes seal() makes of `size` plaintext ones: the IV, then whole blocks.
+    size_t sealedSize(size_t size) const { return 16 + (size + macSize_ + 16) / 16 * 16; }
+    // `header` the sequence number (8 bytes), type and version (3): what the MAC reads besides the
+    // plaintext's length. Writes sealedSize(size) bytes at `out`: `iv`, then the blocks. `in` may
+    // be `out + 16` (sealed in place) or apart from `out`.
+    void seal(const uint8_t header[11], const uint8_t iv[16], const uint8_t* in, size_t size, uint8_t* out) const;
+    // `size` sealed bytes at `in` (the IV first) checked and decrypted to `out`, which may be
+    // `in + 16`: the plaintext's size, or -1 where the record is not good (its padding or its MAC
+    // wrong, alike), `out` then holding nothing to read.
+    long long open(const uint8_t header[11], const uint8_t* in, size_t size, uint8_t* out) const;
+
+private:
+    struct Mac;
+    // The HMAC of `prefix` and `data`, `m` bytes in all, as Engine::mac.
+    void macOf(const uint8_t prefix[13], const uint8_t* data, uint64_t m, size_t mMin, size_t mMax, uint8_t* out) const;
+    Aes aes_;
+    HashKind kind_;
+    size_t macSize_;
+    std::unique_ptr<Mac> mac_;
+};
+
 // ChaCha20 (RFC 8439): the keystream from block `counter` XORed over `size` bytes.
 void chacha20(const uint8_t key[32], const uint8_t nonce[12], uint32_t counter, const uint8_t* in, uint8_t* out, size_t size);
 

@@ -34,10 +34,14 @@ struct MacBox {
 struct AeadBox {
     std::unique_ptr<Aead> aead;
 };
+struct TlsCbcBox {
+    std::unique_ptr<TlsCbc> cbc;
+};
 
 void releaseHash(int64_t id) { delete reinterpret_cast<HashBox*>(id); }
 void releaseMac(int64_t id) { delete reinterpret_cast<MacBox*>(id); }
 void releaseAead(int64_t id) { delete reinterpret_cast<AeadBox*>(id); }
+void releaseTlsCbc(int64_t id) { delete reinterpret_cast<TlsCbcBox*>(id); }
 
 template <typename Box>
 Box& boxOf(VM& vm, const Value& v, const char* kind) {
@@ -356,6 +360,52 @@ void registerCrypto(VM& vm) {
             throw vm.runtimeError(Thrown::IllegalArgumentException, "opened bytes go in the same place as the sealed ones, or apart from them, not overlapping");
         const bool authentic = box.aead->open(nonce.data, nonce.size, aad.data, aad.size, in.data, textSize, in.data + textSize, out);
         return Value::integer(authentic ? static_cast<int64_t>(textSize) : -1);
+    });
+
+    // ---- TLS 1.2's CBC records (the projects' needs plan, part 9) ----
+
+    // tlsCbcNew(key, mac, macKey): one direction's AES-CBC (a key of 16 or 32 bytes) and HMAC
+    // (13 SHA-1, 1 SHA-256, 2 SHA-384; the key the digest's size).
+    def("tlsCbcNew", 3, 3, [](VM& vm, int, Value* args) -> Value {
+        const Span key = wholeOf(vm, args[0], "a key");
+        const int64_t mac = vm.toInt(args[1], "MAC");
+        const Span macKey = wholeOf(vm, args[2], "a MAC key");
+        if (key.size != 16 && key.size != 32) throw vm.runtimeError(Thrown::IllegalArgumentException, "a TLS AES-CBC key is 16 or 32 bytes, not " + std::to_string(key.size));
+        if (mac != 13 && mac != 1 && mac != 2) throw vm.runtimeError(Thrown::IllegalArgumentException, "a TLS CBC record's MAC is SHA-1, SHA-256 or SHA-384");
+        const HashKind kind = static_cast<HashKind>(mac);
+        const size_t macSize = kind == HashKind::Sha1 ? 20 : kind == HashKind::Sha256 ? 32 : 48;
+        if (macKey.size != macSize) throw vm.runtimeError(Thrown::IllegalArgumentException, "the MAC key is " + std::to_string(macSize) + " bytes, not " + std::to_string(macKey.size));
+        auto* box = new TlsCbcBox{std::make_unique<TlsCbc>(key.data, key.size, kind, macKey.data)};
+        return Value::object(vm.alloc<ObjResource>("TLS CBC cipher", reinterpret_cast<int64_t>(box), &releaseTlsCbc));
+    });
+    // tlsCbcSeal(cipher, header, iv, from, offset, count, into, at): `count` bytes sealed to `into`
+    // at `at`: the IV, then the encrypted plaintext, MAC and padding; gives the bytes written.
+    // `header` the sequence number, type and version (11 bytes). In place where `from` at `offset`
+    // is `into` 16 bytes on from `at`; otherwise not overlapping.
+    def("tlsCbcSeal", 8, 8, [](VM& vm, int, Value* args) -> Value {
+        TlsCbcBox& box = boxOf<TlsCbcBox>(vm, args[0], "TLS CBC cipher");
+        const Span header = exactly(vm, args[1], 11, "a record's header"), iv = exactly(vm, args[2], 16, "an IV");
+        const Span in = spanOf(vm, args[3], args[4], args[5], "what is sealed");
+        const size_t total = box.cbc->sealedSize(in.size);
+        uint8_t* out = destination(vm, args[6], args[7], total);
+        if (in.data != out + 16 && out < in.data + in.size && in.data < out + total)
+            throw vm.runtimeError(Thrown::IllegalArgumentException, "sealed bytes go 16 bytes on from the plain ones, or apart from them, not overlapping");
+        box.cbc->seal(header.data, iv.data, in.data, in.size, out);
+        return Value::integer(static_cast<int64_t>(total));
+    });
+    // tlsCbcOpen(cipher, header, from, offset, count, into, at): the `count` sealed bytes (the IV
+    // first) checked and decrypted to `into` at `at`; gives the plaintext's size, or -1 where the
+    // padding or the MAC is wrong (which, not told). In place where `into` at `at` is `from` 16
+    // bytes on from `offset`.
+    def("tlsCbcOpen", 7, 7, [](VM& vm, int, Value* args) -> Value {
+        TlsCbcBox& box = boxOf<TlsCbcBox>(vm, args[0], "TLS CBC cipher");
+        const Span header = exactly(vm, args[1], 11, "a record's header");
+        const Span in = spanOf(vm, args[2], args[3], args[4], "what is opened");
+        const size_t room = in.size >= 16 ? in.size - 16 : 0;
+        uint8_t* out = destination(vm, args[5], args[6], room);
+        if (out != in.data + 16 && out < in.data + in.size && in.data < out + room)
+            throw vm.runtimeError(Thrown::IllegalArgumentException, "opened bytes go 16 bytes on from the sealed ones, or apart from them, not overlapping");
+        return Value::integer(static_cast<int64_t>(box.cbc->open(header.data, in.data, in.size, out)));
     });
 
     // ---- Public keys (networking plan, part 3) ----

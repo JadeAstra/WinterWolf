@@ -278,6 +278,9 @@ private:
 
 std::unique_ptr<Hash> newSha3(HashKind kind, size_t shakeSize);  // sha3.cpp
 
+void sha256Compress(uint32_t state[8], const uint8_t* data, size_t blocks) { sha256Blocks(state, data, blocks); }
+void sha512Compress(uint64_t state[8], const uint8_t* data, size_t blocks) { sha512Blocks(state, data, blocks); }
+
 std::unique_ptr<Hash> newHash(HashKind kind, size_t shakeSize) {
     switch (kind) {
         case HashKind::Sha256: return std::make_unique<Sha256>(false);

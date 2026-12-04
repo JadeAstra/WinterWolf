@@ -1,0 +1,247 @@
+// TLS 1.2's older suites, ECDHE with AES-CBC and an HMAC, offered and taken only with legacySuites
+// (the projects' needs plan, part 9). First the records alone (src/crypto/tls_cbc.cpp, through
+// lib/Crypto's __TlsCbc, as TlsRecord.ww calls it): each sealed the same as one made by hand from RFC
+// 5246 6.2.3.2 with Crypto's Hmac and the AES-CBC private keys use; every padding length a peer may
+// send (0 to 255) opened; a record changed anywhere, with a wrong padding, a wrong MAC, the wrong
+// sequence number or too short, each refused alike. Then connections over the loopback: each suite
+// both ways with a quarter of a megabyte each way, which suite is chosen where both sides have
+// newer ones, and the options refused. tools/crypto/tls_interop.sh checks the same against OpenSSL.
+import Crypto.*
+
+// ---- The records ----
+
+// Each suite's shape: the AES key's size, the MAC's hash (13 SHA-1, 1 SHA-256, 2 SHA-384), its size.
+val shapes = [[16, 13, 20], [32, 13, 20], [16, 1, 32], [32, 2, 48]]
+fun macHash(kind : int) : Hash => kind == 13 ? Sha1() as Hash : kind == 1 ? Sha256() as Hash : Sha384() as Hash
+// The sequence number 7, application data, TLS 1.2.
+val header = "0000000000000007170303".hexToBytes()
+
+fun join(parts : List<Bytes>) : Bytes {
+  var n = 0
+  for (p in parts) { n += p.size }
+  val out = Bytes(n)
+  var at = 0
+  for (p in parts) {
+    out.copyFrom(p, 0, 1, at, 1, p.size)
+    at += p.size
+  }
+  return out
+}
+fun u16(n : int) : Bytes {
+  val b = Bytes(2)
+  b[0] = (n >> 8).toByteWrapped()
+  b[1] = n.toByteWrapped()
+  return b
+}
+fun pattern(n : int, seed : int) : Bytes {
+  val b = Bytes(n)
+  for (i in 0..<n) { b[i] = (i * 7 + seed).toByteWrapped() }
+  return b
+}
+fun macOf(shape : List<int>, macKey : Bytes, h : Bytes, plain : Bytes) : Bytes =>
+  Hmac(macHash(shape[1]), macKey).update(h).update(u16(plain.size)).update(plain).digest()
+// A record made by hand: the plaintext, its MAC and `pad` (the padding bytes, the last its length)
+// encrypted with AES-CBC behind the IV. The PKCS#7 AES-CBC adds a block of its own padding, which
+// is cut off: the blocks before it are TLS's.
+fun byHand(key : Bytes, iv : Bytes, inner : Bytes) : Bytes =>
+  join([iv, __aesCbc(key, iv, inner, true)!![0..<inner.size]])
+fun padding(n : int) : Bytes {
+  val b = Bytes(n + 1)
+  for (i in 0..n) { b[i] = n.toByteWrapped() }
+  return b
+}
+
+var sealedAlike = 0
+var openedEvery = 0
+var refused = 0
+var wrongly : open List<string> = []
+for (shape in shapes) {
+  val key = pattern(shape[0], 1)
+  val macKey = pattern(shape[2], 2)
+  val iv = pattern(16, 3)
+  val writer = __TlsCbc(key, shape[1], macKey)
+  val reader = __TlsCbc(key, shape[1], macKey)
+  val macSize = shape[2]
+  // Sealed as by hand, with the fewest padding bytes; opened again, in place.
+  for (size in [0, 1, 15, 16, 17, 100, 1000, 16384]) {
+    val plain = pattern(size, size)
+    val out = Bytes(size + 128)
+    val n = writer.seal(header, iv, plain, 0, size, out, 0)
+    val fewest = 15 - (size + macSize) % 16
+    val expected = byHand(key, iv, join([plain, macOf(shape, macKey, header, plain), padding(fewest)]))
+    if (out[0..<n] == expected) { sealedAlike++ } else { wrongly.add("sealed $shape $size") }
+    // In place, as a record is: the plaintext 16 bytes on, then sealed where it is.
+    val inPlace = Bytes(size + 128)
+    inPlace.copyFrom(plain, 0, 1, 16, 1, size)
+    writer.seal(header, iv, inPlace, 16, size, inPlace, 0)
+    if (inPlace[0..<n] != expected) { wrongly.add("sealed in place $shape $size") }
+    val opened = reader.open(header, inPlace, 0, n, inPlace, 16)
+    if (opened != size or inPlace[16..<16 + size] != plain) { wrongly.add("opened $shape $size: $opened") }
+  }
+  // Every padding a peer may send, 0 to 255 bytes, for a few sizes of plaintext.
+  for (size in [0, 5, 64, 300]) {
+    val plain = pattern(size, 9)
+    val mac = macOf(shape, macKey, header, plain)
+    for (p in 0..255) {
+      if ((size + macSize + p + 1) % 16 != 0) { continue }
+      val record = byHand(key, iv, join([plain, mac, padding(p)]))
+      val into = Bytes(record.size)
+      val opened = reader.open(header, record, 0, record.size, into, 0)
+      if (opened == size and into[0..<size] == plain) { openedEvery++ } else { wrongly.add("padding $p, $shape $size: $opened") }
+    }
+  }
+  // Refused, each the same -1: a record changed in any byte (the IV too), a padding byte wrong at
+  // each place, a padding longer than the record, a MAC of other bytes, another sequence number,
+  // records too short to be one.
+  fun refuses(record : Bytes, h : Bytes = header) {
+    val into = Bytes(Math.max(record.size, 16))
+    val opened = reader.open(h, record, 0, record.size, into, 0)
+    if (opened == -1) { refused++ } else { wrongly.add("taken: $shape ${record.size} -> $opened") }
+  }
+  val plain = pattern(20, 4)
+  val mac = macOf(shape, macKey, header, plain)
+  val p = 15 - (20 + macSize) % 16 + 16
+  val good = byHand(key, iv, join([plain, mac, padding(p)]))
+  for (i in 0..<good.size) {
+    val changed = good[0..<good.size]
+    changed[i] = (changed[i].toInt() ^ 0x40).toByteWrapped()
+    refuses(changed)
+  }
+  for (i in 0..<p) {
+    val pad = padding(p)
+    pad[i] = (p + 1).toByteWrapped()
+    refuses(byHand(key, iv, join([plain, mac, pad])))
+  }
+  val tooLong = padding(p)
+  tooLong[p] = 255.toByteWrapped()
+  refuses(byHand(key, iv, join([plain, mac, tooLong])))
+  refuses(byHand(key, iv, join([plain, macOf(shape, macKey, header, pattern(20, 5)), padding(p)])))
+  refuses(good, "0000000000000008170303".hexToBytes())
+  for (size in [0, 16, 31, 33, 47]) { refuses(good[0..<size]) }
+}
+println(sealedAlike, openedEvery, refused, wrongly)   // expect: 32 256 500 []
+
+// ---- Connections ----
+
+val dir = "data/certs/tls"
+fun identity(name : string) : TlsIdentity => TlsIdentity.of(Pkcs12.read(FilePath("$dir/$name.p12").readBytes(), "pw")[0])
+val roots = TrustStore.fromPem(FilePath("$dir/root.pem").readText())
+val ec = identity("ec")
+val rsa = identity("rsa")
+val listener = ServerSocket(0, bindAddress = "127.0.0.1")
+val port = listener.localPort
+val bigSize = Program.environment["WW_TEST_QUICK"] == "1" ? 65536 : 262144
+
+fun describe(t : TlsSocket) : string => "${t.version} ${t.cipherSuite}"
+
+// One connection: the client sends a line and bigSize bytes, the server answers with the line, the
+// bytes' hash and bigSize bytes of its own, whose hash the client gives.
+suspend fun talk(server : TlsServerOptions, options : TlsClientOptions) : string {
+  val side = thread {
+    val s = listener.accept()
+    s.readTimeout = 20.seconds
+    try {
+      val tls = TlsSocket.server(s, server)
+      val line = tls.reader.readLine()
+      val sum = Sha256()
+      var size = 0
+      while (size < bigSize) {
+        val part = tls.reader.read()
+        if (part == null) { break }
+        sum.update(part!!)
+        size += part!!.size
+      }
+      tls.writer.println("$line ${sum.digest().toHex().take(12)}")
+      tls.writer.write(pattern(bigSize, 11))
+      tls.close()
+      "server: ${describe(tls)}"
+    } catch (e : IOException) {
+      s.close()
+      "server refused: ${e.message}"
+    }
+  }
+  var said = ""
+  try {
+    val socket = Socket("127.0.0.1", port)
+    socket.readTimeout = 20.seconds
+    val tls = TlsSocket.client(socket, "server.test", options)
+    tls.writer.println("hello")
+    tls.writer.write(pattern(bigSize, 10))
+    val answer = tls.reader.readLine()
+    val sum = Sha256()
+    var size = 0
+    while (size < bigSize) {
+      val part = tls.reader.read()
+      if (part == null) { break }
+      sum.update(part!!)
+      size += part!!.size
+    }
+    said = "${describe(tls)}: $answer ${size == bigSize and sum.digest() == Sha256.hash(pattern(bigSize, 11))}"
+    tls.close()
+  } catch (e : IOException) {
+    said = "client refused: ${e.message}"
+  }
+  return "$said | ${side.get()}"
+}
+
+val sentRight = Sha256.hash(pattern(bigSize, 10)).toHex().take(12)
+fun client(suites : List<string>? = null, legacy : bool = true, maximum : TlsVersion = TlsVersion.tls13) : TlsClientOptions =>
+  TlsClientOptions(trust = roots, sessions = null, cipherSuites = suites, maximumVersion = maximum, legacySuites = legacy)
+
+// Each suite, both sides with legacySuites.
+for (s in ["TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA", "TLS_ECDHE_ECDSA_WITH_AES_256_CBC_SHA", "TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA256",
+           "TLS_ECDHE_ECDSA_WITH_AES_256_CBC_SHA384"]) {
+  println(talk(TlsServerOptions(ec, legacySuites = true), client([s], maximum = TlsVersion.tls12)).replace(sentRight, "(its hash)"))
+}
+// expect: tls12 TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA: hello (its hash) true | server: tls12 TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA
+// expect: tls12 TLS_ECDHE_ECDSA_WITH_AES_256_CBC_SHA: hello (its hash) true | server: tls12 TLS_ECDHE_ECDSA_WITH_AES_256_CBC_SHA
+// expect: tls12 TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA256: hello (its hash) true | server: tls12 TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA256
+// expect: tls12 TLS_ECDHE_ECDSA_WITH_AES_256_CBC_SHA384: hello (its hash) true | server: tls12 TLS_ECDHE_ECDSA_WITH_AES_256_CBC_SHA384
+for (s in ["TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA", "TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA", "TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA256",
+           "TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA384"]) {
+  println(talk(TlsServerOptions(rsa, legacySuites = true), client([s], maximum = TlsVersion.tls12)).replace(sentRight, "(its hash)"))
+}
+// expect: tls12 TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA: hello (its hash) true | server: tls12 TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA
+// expect: tls12 TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA: hello (its hash) true | server: tls12 TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA
+// expect: tls12 TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA256: hello (its hash) true | server: tls12 TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA256
+// expect: tls12 TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA384: hello (its hash) true | server: tls12 TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA384
+
+// With them on, a newer suite where both sides have one: TLS 1.3, or AES-GCM in TLS 1.2; the older
+// ones are only after the rest.
+println(talk(TlsServerOptions(ec, legacySuites = true), client()).replace(sentRight, "(its hash)"))
+println(talk(TlsServerOptions(ec, legacySuites = true), client(maximum = TlsVersion.tls12)).replace(sentRight, "(its hash)"))
+println(talk(TlsServerOptions(ec, legacySuites = true, maximumVersion = TlsVersion.tls12), client(legacy = false)).replace(sentRight, "(its hash)"))
+// expect: tls13 TLS_AES_128_GCM_SHA256: hello (its hash) true | server: tls13 TLS_AES_128_GCM_SHA256
+// expect: tls12 TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256: hello (its hash) true | server: tls12 TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256
+// expect: tls12 TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256: hello (its hash) true | server: tls12 TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256
+// Without them on the server, a client of CBC alone is refused; without them on the client, a
+// server of CBC alone.
+println(talk(TlsServerOptions(ec), client(["TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA"], maximum = TlsVersion.tls12)))
+println(talk(TlsServerOptions(ec, legacySuites = true, maximumVersion = TlsVersion.tls12, cipherSuites = ["TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA"]),
+                client(legacy = false)))
+// expect: client refused: the server sent handshake_failure during the handshake | server refused: the client offers no TLS 1.2 suite (ECDHE with AES-GCM or ChaCha20-Poly1305) that fits a certificate here (handshake_failure sent)
+// expect: client refused: the server sent handshake_failure during the handshake | server refused: the client offers no TLS 1.2 suite (ECDHE with AES-GCM or ChaCha20-Poly1305, or AES-CBC) that fits a certificate here (handshake_failure sent)
+listener.close()
+
+// ---- The options ----
+// An older suite by name only with legacySuites; legacySuites only with TLS 1.2 allowed.
+val badOptions : List<() -> any?> = [
+  { -> TlsClientOptions(cipherSuites = ["TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA"]) },
+  { -> TlsServerOptions(ec, cipherSuites = ["TLS_ECDHE_ECDSA_WITH_AES_256_CBC_SHA384"]) },
+  { -> TlsClientOptions(legacySuites = true, minimumVersion = TlsVersion.tls13) },
+  { -> TlsClientOptions(legacySuites = true, groups = TlsGroups.postQuantum) },
+  { -> TlsServerOptions(ec, legacySuites = true, groups = TlsGroups.cnsa2) }]
+for (bad in badOptions) {
+  try {
+    bad()
+    println("taken")
+  } catch (e : IllegalArgumentException) {
+    println(e.message)
+  }
+}
+// expect: cipher suite 'TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA' is one of TLS 1.2's older suites: it needs legacySuites = true
+// expect: cipher suite 'TLS_ECDHE_ECDSA_WITH_AES_256_CBC_SHA384' is one of TLS 1.2's older suites: it needs legacySuites = true
+// expect: legacySuites are TLS 1.2's: they need TLS 1.2 allowed (not minimumVersion TLS 1.3, nor groups that are all post-quantum)
+// expect: legacySuites are TLS 1.2's: they need TLS 1.2 allowed (not minimumVersion TLS 1.3, nor groups that are all post-quantum)
+// expect: legacySuites are TLS 1.2's: they need TLS 1.2 allowed (not minimumVersion TLS 1.3, nor groups that are all post-quantum)
+println(TlsClientOptions(legacySuites = true).legacySuites, TlsClientOptions().legacySuites)   // expect: true false

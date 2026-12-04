@@ -1,4 +1,4 @@
-// ---- TLS 1.2: ECDHE with AEAD ciphers only (networking plan, part 5) ----
+// ---- TLS 1.2: ECDHE with AEAD ciphers, and AES-CBC where asked for (networking plan, part 5) ----
 //
 // RFC 5246 with ECDHE (RFC 8422) and AES-GCM (RFC 5288) or ChaCha20-Poly1305 (RFC 7905), the
 // extended master secret required (RFC 7627, against the triple handshake), and no renegotiation
@@ -13,8 +13,30 @@ fun __suites12() : List<int> {
   return aes ? gcm + chacha : chacha + gcm
 }
 
+// TLS 1.2's older suites (the projects' needs plan, part 9), offered and taken only with the options'
+// legacySuites, after every suite above: ECDHE with AES-CBC and an HMAC (RFC 5246 6.2.3.2, RFC 5289
+// for SHA-256 and SHA-384), for mail servers configured long ago that have nothing newer.
+fun __suites12Legacy() : List<int> =>
+  [__Tls.ecdheEcdsaAes128CbcSha256, __Tls.ecdheRsaAes128CbcSha256, __Tls.ecdheEcdsaAes256CbcSha384, __Tls.ecdheRsaAes256CbcSha384,
+   __Tls.ecdheEcdsaAes128CbcSha, __Tls.ecdheRsaAes128CbcSha, __Tls.ecdheEcdsaAes256CbcSha, __Tls.ecdheRsaAes256CbcSha]
+
+// The suites of TLS 1.2 options take: the older ones after the others where legacySuites is set.
+fun __suites12For(legacy : bool) : List<int> => legacy ? __suites12() + __suites12Legacy() : __suites12()
+
+// A CBC suite's AES key size, its MAC's hash (as __crypto numbers them: 13 SHA-1, 1 SHA-256, 2
+// SHA-384) and the MAC's size; null for an AEAD suite.
+fun __cbcShape(suite : int) : List<int>? => when (suite) {
+  __Tls.ecdheEcdsaAes128CbcSha, __Tls.ecdheRsaAes128CbcSha -> [16, 13, 20]
+  __Tls.ecdheEcdsaAes256CbcSha, __Tls.ecdheRsaAes256CbcSha -> [32, 13, 20]
+  __Tls.ecdheEcdsaAes128CbcSha256, __Tls.ecdheRsaAes128CbcSha256 -> [16, 1, 32]
+  __Tls.ecdheEcdsaAes256CbcSha384, __Tls.ecdheRsaAes256CbcSha384 -> [32, 2, 48]
+  else -> null
+}
+
 fun __suiteIsRsa(suite : int) : bool =>
-  suite == __Tls.ecdheRsaAes128GcmSha256 or suite == __Tls.ecdheRsaAes256GcmSha384 or suite == __Tls.ecdheRsaChacha20Poly1305
+  suite == __Tls.ecdheRsaAes128GcmSha256 or suite == __Tls.ecdheRsaAes256GcmSha384 or suite == __Tls.ecdheRsaChacha20Poly1305 or
+  suite == __Tls.ecdheRsaAes128CbcSha or suite == __Tls.ecdheRsaAes256CbcSha or suite == __Tls.ecdheRsaAes128CbcSha256 or
+  suite == __Tls.ecdheRsaAes256CbcSha384
 
 // TLS 1.2's PRF (RFC 5246 5): P_hash with the suite's hash.
 fun __prf12(keys : __TlsKeys, secret : Bytes, label : string, seed : Bytes, size : int) : Bytes {
@@ -34,6 +56,16 @@ fun __prf12(keys : __TlsKeys, secret : Bytes, label : string, seed : Bytes, size
 
 // The two directions' protection from the master secret.
 fun __ciphers12(keys : __TlsKeys, master : Bytes, clientRandom : Bytes, serverRandom : Bytes) : List<__TlsCipher> {
+  val cbc = __cbcShape(keys.suite)
+  if (cbc != null) {
+    // The MAC keys, then the AES keys (RFC 5246 6.3); TLS 1.2's IVs are each record's own.
+    val keySize = cbc!![0]
+    val macSize = cbc!![2]
+    val block = __prf12(keys, master, "key expansion", __TlsWriter().bytes(serverRandom).bytes(clientRandom).toBytes(), 2 * macSize + 2 * keySize)
+    fun side(i : int) : __TlsCipher =>
+      __TlsCipher.ofCbc(__TlsCbc(block[2 * macSize + i * keySize..<2 * macSize + (i + 1) * keySize], cbc!![1], block[i * macSize..<(i + 1) * macSize]))
+    return [side(0), side(1)]
+  }
   val chacha = keys.suite == __Tls.ecdheEcdsaChacha20Poly1305 or keys.suite == __Tls.ecdheRsaChacha20Poly1305
   val keySize = chacha or keys.sha384 ? 32 : 16
   val ivSize = chacha ? 12 : 4
@@ -222,7 +254,7 @@ fun __server12(c : __TlsConnection, o : TlsServerOptions, hello : __ClientHello)
   var suite : int? = null
   var identity : TlsIdentity? = null
   var scheme : int? = null
-  for (s in __kept(__suites12(), o.cipherSuites) { __suiteName(it) }) {
+  for (s in __kept(__suites12For(o.legacySuites), o.cipherSuites) { __suiteName(it) }) {
     if (!hello.suites.contains(s) or suite != null) { continue }
     val name = c.serverName
     val fitting = o.identities.filter { __keyFitsSuite(__publicOf(it.key), s) and __schemeFor(it.key, schemes, false) != null }
@@ -233,7 +265,7 @@ fun __server12(c : __TlsConnection, o : TlsServerOptions, hello : __ClientHello)
       scheme = __schemeFor(id!!.key, schemes, false)
     }
   }
-  if (suite == null) { __fault(__Tls.handshakeFailure, "the client offers no TLS 1.2 suite (ECDHE with AES-GCM or ChaCha20-Poly1305) that fits a certificate here") }
+  if (suite == null) { __fault(__Tls.handshakeFailure, "the client offers no TLS 1.2 suite (ECDHE with AES-GCM or ChaCha20-Poly1305${o.legacySuites ? ", or AES-CBC" : ""}) that fits a certificate here") }
   val keys = __TlsKeys(suite!!)
   c.version = __Tls.tls12
   c.suite = suite!!
