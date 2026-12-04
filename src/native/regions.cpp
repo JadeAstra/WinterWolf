@@ -3665,7 +3665,21 @@ struct Region {
                 // ...`, which left its function's region at each, slower than the VM): the value's kind (iskind), no
                 // class above it; one the region holds in a register the VM's, as before.
                 if (const uint8_t t = type & kTypeMask; t == kTypeInt || t == kTypeFloat || t == kTypeNumber || t == kTypeString || t == kTypeBool) {
-                    if ((s.kind(top - 1).bits & (kInt | kFloat | kByte | kBool)) != 0) island();
+                    // One the region holds in a register as an int, a float or a bool and nothing else (2026-12-04,
+                    // Snippy's `s += i * 3 % 7` with `v_i` of any?, its `v_i is int` on the int just read, which left
+                    // the loop's region each time round once 0.9.5186 made it one): the answer known, written as a
+                    // bool pushed is. Two kinds, a byte: the VM's.
+                    if (const uint16_t b = s.kind(top - 1).bits; (b & (kInt | kFloat | kByte | kBool)) != 0) {
+                        int known = -1;
+                        if (b == kInt) known = t == kTypeInt || t == kTypeNumber;
+                        else if (b == kFloat) known = t == kTypeFloat || t == kTypeNumber;
+                        else if (b == kBool) known = t == kTypeBool;
+                        if (known < 0) island();
+                        c.writeMemory(top - 1);
+                        c.op(known != 0 ? "settrue" : "setfalse").slot = top - 1;
+                        c.fall(s);
+                        return;
+                    }
                     LOp& l = c.op("iskind");
                     l.slot = c.objectSlot(top - 1);
                     l.ki = type;
