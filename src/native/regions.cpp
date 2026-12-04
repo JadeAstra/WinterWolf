@@ -2475,7 +2475,7 @@ struct Region {
             if (h == r.hints.end()) {
                 // No typed instruction says (a value only shifted, say): as entered, what the
                 // frame holds now, where the region is made; checked where it is read, as a hint.
-                if (s.kind(slot).bits == kEntry) {
+                if (s.kind(slot).bits == kEntry || inMemory(s.kind(slot))) {
                     const int now = r.numberClass(slot);
                     if (now >= 0) return static_cast<Cls>(now);
                 }

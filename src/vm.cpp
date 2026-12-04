@@ -6402,8 +6402,11 @@ void VM::noteSetter(const FunctionProto& caller, uint16_t cache, std::atomic<uin
 void VM::cacheExtension(const FunctionProto& caller, const Value& receiver, const ObjString* name, uint16_t cache, std::atomic<uint64_t>* caches) {
     ObjInstance* const instance = asInstance(receiver);
     ObjClass* const cls = instance->cls;
-    // (Nothing of the class comes before it as INVOKE looks: a field, a getter, what an extend brought.)
-    if (coreId_ != 0 || instance->core != 0 || cls->callId == 0 || cls->declaredIndex.find(name) != nullptr || cls->getters.find(name) != nullptr ||
+    // (Nothing of the class comes before it as INVOKE looks: a method, a field, a getter, what an extend brought. A method
+    // of its own reaches here where the quick call gave way, a collection due or a build to take in: 2026-12-04, Grid's
+    // hashCode, any?.hashCode's after a collection was due there once, and a negative hash came back with its bits turned.)
+    if (coreId_ != 0 || instance->core != 0 || cls->callId == 0 || cls->methods.find(name) != nullptr || cls->declaredIndex.find(name) != nullptr ||
+        cls->getters.find(name) != nullptr ||
         cls->extendMethod(name) != nullptr || cls->extendGetter(name) != nullptr || cls->extendField(name) != nullptr)
         return;
     const Value* extension = findExtension(receiver, name);
