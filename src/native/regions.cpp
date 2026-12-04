@@ -767,6 +767,13 @@ struct Region {
     // the VM's).
     void afterCall(const Ins& x, int i) {
         if (!topsAfterCalls.count(i + 1)) topsAfterCalls[i + 1] = u8(x, 2);
+        // Its result as its callee returns it (int or float, as declared): the guess for an untyped step reading it after
+        // (2026-12-04: toww's EFlags.aux setter, `cur | mask` of `val cur = current()`, an island, its whole region made
+        // at a return and its frame there not holding cur; every way through it left, and it had no region). A guess,
+        // checked where it is read; none where the typed instructions say another kind.
+        if (const auto r = callResults.find(i); r != callResults.end() && (r->second == kInt || r->second == kFloat))
+            for (const int slot : {static_cast<int>(u8(x, 0)), static_cast<int>(u8(x, 3))})
+                if (const uint16_t had = hints[slot]; had == 0 || had == r->second) hints[slot] = r->second;
     }
     // A call's operands as the planning reads them: R_CALL's and R_INVOKE's (A, F, T, S, argc, flags, X1..X4, the place's
     // cache, where the VM goes on after it); or (2026-12-04) a stack-form INVOKE's, of five arguments or more, which
@@ -1839,6 +1846,27 @@ struct Region {
             case Op::KeepLocal:
             case Op::SetPlace: st.kinds.erase(u16(x, 0)); break;
             default: break;
+        }
+        // A copy of a slot as entered (GET_LOCAL's push, made in memory as the region leaves for the island), the island
+        // writing neither: still one, in memory (as copyInMemory's), so that what the slot holds is guessed as its source's
+        // (valueSeen), not as the frame's slot (2026-12-04: toww's EFlags.aux setter, setBit put in place, its `this` pushed
+        // to slot 2 before the island at `current()`; a whole function's frame, read at a return, held the result there).
+        const auto written = [&](int slot) {
+            if (slot >= low) return true;
+            if (static_cast<int>(x.op) > static_cast<int>(Op::Count_) && slot == u8(x, 0)) return true;
+            switch (x.op) {
+                case Op::SetLocal:
+                case Op::StoreLocal:
+                case Op::OwnLocal:
+                case Op::KeepLocal:
+                case Op::SetPlace: return slot == u16(x, 0);
+                default: return false;
+            }
+        };
+        for (const auto& [slot, k] : before.kinds) {
+            const int16_t root = ((k.bits & kCopies) != 0 && (k.bits & ~kCopies) == 0) || inMemory(k) ? k.src : static_cast<int16_t>(-1);
+            if (root < 0 || root == slot || written(slot) || written(root)) continue;
+            if (const K now = st.kind(slot); now.bits == kEntry && now.fact < 0) st.kinds[slot] = K{kMem, root};
         }
         st.top = top;
         return st;
@@ -4604,7 +4632,7 @@ struct Region {
                     // its own, its class known, no setter: written whole (setpc) where the value is null (as the type
                     // allows) or an object of that class or a child of it (steps.cpp), the object of the layout seen; else the VM's.
                     if (seen == 3) {
-                        const Value* const known = knownValue(s, obj);
+                        const Value* const known = valueSeen(s, obj);
                         const ObjString* const name = slowName(i32(x, 7), true);
                         int from = u8(x, 2);
                         K vk = s.kind(from);

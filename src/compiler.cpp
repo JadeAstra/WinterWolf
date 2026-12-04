@@ -7630,6 +7630,13 @@ private:
                 const auto& e = static_cast<const UnaryExpr&>(expr);
                 compileExpr(*e.operand);
                 line_ = e.line;
+                // `~x` of an int, as the checker knows it (2026-12-04): `x ^ -1`, the same bits, which the register code
+                // and native code have a form of (toww's `cur & ~mask`, else an island in each EFlags setter).
+                if (e.op == TokenType::Tilde && session_.checker != nullptr && session_.checker->numericKind(e) == 1) {
+                    emit(Op::Const, intConstant(-1));
+                    emit(Op::BitXor);
+                    break;
+                }
                 emit(e.op == TokenType::Minus ? Op::Neg : e.op == TokenType::Tilde ? Op::BitNot : e.op == TokenType::Caret ? Op::FromEnd :
                      e.op == TokenType::BangBang ? Op::AssertNotNull : Op::Not);
                 break;

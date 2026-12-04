@@ -6045,6 +6045,7 @@ struct Checker::Impl {
 
     Type unary(const UnaryExpr& u) {
         Type t = expr(*u.operand);
+        if (u.op == TokenType::Tilde && (t.unknown() || t.kind == Type::TypeParam || t.kind == Type::Class)) noteNumeric(u, unknownType(), unknownType());
         if (t.unknown() || t.kind == Type::TypeParam) return u.op == TokenType::Bang ? Type::of(Type::Bool) : (u.op == TokenType::BangBang ? withNull(t, false) : unknownType());
         switch (u.op) {
             case TokenType::Bang:
@@ -6059,6 +6060,8 @@ struct Checker::Impl {
             case TokenType::Tilde:
                 if (t.kind == Type::Class) return operatorResult(t, "unary~", u, {});
                 if (!((t.kind == Type::Int || t.kind == Type::Byte) && !t.nullable)) report(u, "'~' needs an int; this is " + describe(t));
+                // An int's (not a byte's): compiled as `x ^ -1` (2026-12-04), which has a register form.
+                noteNumeric(u, t.kind == Type::Int ? t : unknownType(), t.kind == Type::Int ? t : unknownType());
                 return Type::of(Type::Int);
             case TokenType::BangBang:
                 return withNull(t, false);
