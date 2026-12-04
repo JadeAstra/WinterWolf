@@ -1866,6 +1866,10 @@ struct Region {
         for (const auto& [slot, k] : before.kinds) {
             const int16_t root = ((k.bits & kCopies) != 0 && (k.bits & ~kCopies) == 0) || inMemory(k) ? k.src : static_cast<int16_t>(-1);
             if (root < 0 || root == slot || written(slot) || written(root)) continue;
+            // (Only a copy of a slot held in memory, as `this` is: a copy of one the region holds as a number, which it
+            // may write in a register (a loop's counter, 2026-12-04: the Snippy session's `v_i = i6`), kept so met an
+            // int where the two ways joined, a meeting refused, and the loop had no region.)
+            if (const K rk = before.kind(root); rk.bits != kEntry && !inMemory(rk)) continue;
             if (const K now = st.kind(slot); now.bits == kEntry && now.fact < 0) st.kinds[slot] = K{kMem, root};
         }
         st.top = top;
