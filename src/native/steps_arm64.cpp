@@ -754,7 +754,15 @@ STEP(ncall) {
     cmpK(e, x1, Lay::kKindObj);
     e.jump(NE, local(other));
     e.load(x2, slotAt(e, c.f, 8, 8));
-    if (c.cls == nullptr) {
+    if (c.cls == nullptr && c.byProto) {  // (any function of its prototype, its own captured cells given below)
+        e.loadByte(x1, at(x2, Lay::kObjType));
+        cmpK(e, x1, Lay::kTypeClosure);
+        e.jump(NE, local(other));
+        e.load(x1, at(x2, Lay::kClosureProto));
+        e.movImm(x3, static_cast<int64_t>(reinterpret_cast<intptr_t>(c.proto)));
+        e.cmp(x1, x3);
+        e.jump(NE, local(other));
+    } else if (c.cls == nullptr) {
         e.movImm(x1, static_cast<int64_t>(reinterpret_cast<intptr_t>(c.closure)));
         e.cmp(x1, x2);
         e.jump(NE, local(other));
@@ -815,7 +823,12 @@ STEP(ncall) {
         e.load(x3, ctx(word));
         e.store(callee(word), x3);
     }
-    e.movImm(x3, static_cast<int64_t>(reinterpret_cast<intptr_t>(c.upvalues)));
+    if (c.byProto) {  // (the closure's own, CallInfo::byProto)
+        e.load(x3, slotAt(e, c.f, 8, 8));
+        e.load(x3, at(x3, Lay::kClosureUpvalues));
+    } else {
+        e.movImm(x3, static_cast<int64_t>(reinterpret_cast<intptr_t>(c.upvalues)));
+    }
     e.store(callee(offsetof(RegionContext, upvalues)), x3);
     e.store(callee(offsetof(RegionContext, places)), zr);
     e.store(callee(offsetof(RegionContext, tries)), zr);
@@ -856,7 +869,8 @@ STEP(ncall) {
     e.mul(x4, x2, x3);
     e.load(x5, ctx(offsetof(RegionContext, left)));
     e.alu(Enc::Add, x4, x4, x5);
-    e.movImm(x3, static_cast<int64_t>(reinterpret_cast<intptr_t>(c.closure)));
+    if (c.byProto) e.load(x3, slotAt(e, c.f, 8, 8));  // (the closure called, CallInfo::byProto)
+    else e.movImm(x3, static_cast<int64_t>(reinterpret_cast<intptr_t>(c.closure)));
     e.store(at(x4, static_cast<int32_t>(offsetof(NativeLeft, closure))), x3);
     addressOf(e, x3, kBase, slotOffset(to));
     e.store(at(x4, static_cast<int32_t>(offsetof(NativeLeft, base))), x3);
@@ -1045,7 +1059,15 @@ STEP(inl) {
     cmpK(e, x1, Lay::kKindObj);
     e.jump(NE, local(other));
     e.load(x2, slotAt(e, c.f, 8, 8));
-    if (c.cls == nullptr) {
+    if (c.cls == nullptr && c.byProto) {  // (a body that captures nothing, of any function of its prototype)
+        e.loadByte(x1, at(x2, Lay::kObjType));
+        cmpK(e, x1, Lay::kTypeClosure);
+        e.jump(NE, local(other));
+        e.load(x1, at(x2, Lay::kClosureProto));
+        e.movImm(x3, static_cast<int64_t>(reinterpret_cast<intptr_t>(c.proto)));
+        e.cmp(x1, x3);
+        e.jump(NE, local(other));
+    } else if (c.cls == nullptr) {
         e.movImm(x1, static_cast<int64_t>(reinterpret_cast<intptr_t>(c.closure)));
         e.cmp(x1, x2);
         e.jump(NE, local(other));
@@ -1134,7 +1156,8 @@ STEP(nleft) {
     e.mul(x4, x2, x3);
     e.load(x5, ctx(offsetof(RegionContext, left)));
     e.alu(Enc::Add, x4, x4, x5);
-    e.movImm(x3, static_cast<int64_t>(reinterpret_cast<intptr_t>(c.closure)));
+    if (c.byProto) e.load(x3, slotAt(e, c.f, 8, 8));  // (the function called, CallInfo::byProto)
+    else e.movImm(x3, static_cast<int64_t>(reinterpret_cast<intptr_t>(c.closure)));
     e.store(at(x4, static_cast<int32_t>(offsetof(NativeLeft, closure))), x3);
     addressOf(e, x3, kBase, slotOffset(c.calleeAt));
     e.store(at(x4, static_cast<int32_t>(offsetof(NativeLeft, base))), x3);

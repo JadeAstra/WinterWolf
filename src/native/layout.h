@@ -82,6 +82,10 @@ constexpr uint8_t kStoreNarrow = 4, kNarrowByte = 1;
 constexpr uint8_t kNarrowInt16 = 3, kNarrowInt32 = 4, kNarrowUint16 = 5, kNarrowUint32 = 6, kHeldNarrow = 16;
 // A captured variable's cell (ObjUpvalue): where its value is.
 constexpr int kUpvalueLocation = 24;
+// A function (ObjClosure, ObjType::Closure): its prototype, and the cells of the variables it captures (a
+// std::vector, its first item's address first) (2026-12-04: a captured function called by its prototype, CallInfo::captured).
+constexpr uint8_t kTypeClosure = 4;
+constexpr int kClosureProto = 24, kClosureUpvalues = 32;
 constexpr int kPackNarrow = 40;
 
 // Bytes (ObjBytes): a std::vector of bytes, its first byte's address, then the end's.

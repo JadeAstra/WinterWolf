@@ -108,6 +108,9 @@ static_assert(static_cast<int>(ValueKind::Null) == L::kKindNull, "layout.h: null
 static_assert(offsetof(ObjInstance, cls) == L::kInstClass, "layout.h: an object's class");
 static_assert(offsetof(ObjClass, super) == L::kClassSuper, "layout.h: a class's parent");
 static_assert(offsetof(ObjUpvalue, location) == L::kUpvalueLocation && sizeof(Value*) == 8, "layout.h: a captured variable's cell");
+static_assert(static_cast<int>(ObjType::Closure) == L::kTypeClosure && offsetof(ObjClosure, proto) == L::kClosureProto &&
+                  offsetof(ObjClosure, upvalues) == L::kClosureUpvalues,
+              "layout.h: a function's prototype and captured cells");
 static_assert(PlaceArena::kStride == L::kPlaceStride && ObjPlace::kBytes == L::kPlaceBytes && offsetof(ObjPlace, type) == L::kPlaceType, "layout.h: the places");
 static_assert(sizeof(ObjValue) == L::kValueData && offsetof(ObjValue, cls) == L::kPlaceClass && static_cast<int>(ObjType::Value) == L::kTypeValue, "layout.h: a value in a box");
 static_assert(offsetof(ObjPlace, cls) == L::kPlaceClass && offsetof(ObjPlace, type) == L::kPlaceType && sizeof(ObjPlace) == L::kPlaceData,
@@ -523,6 +526,11 @@ bool vectorAsRead() {
     const uint8_t* block[3];
     std::memcpy(block, reinterpret_cast<const uint8_t*>(&pack) + layout::kPackBlock, sizeof block);
     if (block[0] != pack.block.data() || block[1] != pack.block.data() + 3 || block[2] != pack.block.data() + pack.block.capacity()) return false;
+    // A function's captured cells (CallInfo::byProto): their first one's address.
+    std::vector<ObjUpvalue*> cells(2);
+    const void* first;
+    std::memcpy(&first, &cells, sizeof first);
+    if (first != cells.data()) return false;
     // A list's own items, where the list keeps them (a private member, so asked of the list).
     ObjList list;
     return reinterpret_cast<const uint8_t*>(&list.values()) - reinterpret_cast<const uint8_t*>(&list) == layout::kListItems;

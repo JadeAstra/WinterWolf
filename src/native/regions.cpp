@@ -760,11 +760,18 @@ struct Region {
     void afterCall(const Ins& x, int i) {
         if (!topsAfterCalls.count(i + 1)) topsAfterCalls[i + 1] = u8(x, 2);
     }
+    bool plannedByProto = false;  // the call planCall plans is checked by its function's prototype (CallInfo::byProto)
     void planCall(const State& s, const Ins& x, int i) {
         if (!planning(i)) return;
         const Value* v = knownValue(s, u8(x, 1));
         if (v == nullptr || !v->isObjType(ObjType::Closure)) return;
+        // A function a variable of the frame held as the region was made, or one the function captures (2026-12-04):
+        // a local function, made again each time its maker runs (Snippy's `def` inside a `def`), called as any of its
+        // prototype. One a global or a field held: the very one, its body put in place where small.
+        const Fact* const known = factOf(s, u8(x, 1));
+        plannedByProto = known == nullptr || !known->hasObject || known->captured;
         planFor(s, x, i, asClosure(*v), nullptr, 18, 14);
+        plannedByProto = false;
     }
     void planInvoke(const State& s, const Ins& x, int i, const Value& name) {
         if (!planning(i) || !name.isObjType(ObjType::String)) return;
@@ -1075,6 +1082,8 @@ struct Region {
         checks.into(*call);
         call->closure = closure;
         call->cls = cls;
+        call->byProto = plannedByProto;
+        call->proto = closure->proto;
         call->code = &p.nativeCallCode;
         call->made = &p.nativeCallsMade;
         call->dropped = &p.nativeCallDropped;
@@ -1107,7 +1116,9 @@ struct Region {
     // build asked for after this one's, 2026-12-03, toww's executeOp and its getter `isFallthroughBlocked`, a body
     // alone: each call the VM's), this whole function noted as waiting, made again once its body is described.
     void bodyOf(FunctionProto& p, native::CallInfo* call) {
-        if (!bodiesOn()) return;
+        // (Of a function called as any of its prototype, CallInfo::byProto, only one that captures nothing: the body
+        // put in place reads no captured cells, which would be the very function's.)
+        if (!bodiesOn() || (call->byProto && !p.upvalues.empty())) return;
         std::lock_guard<std::mutex> hold(bodyLock);
         if (p.nativeBody != nullptr) {
             bodies[call] = p.nativeBody;
@@ -1406,9 +1417,10 @@ struct Region {
         int from = -1;  // the instruction whose field read (getpv) put it there: one looked at once is held
         bool isNull = false;  // null itself (fact 0)
         const ObjClass* made = nullptr;  // an object of this class the region made itself (emitter plan part 8)
+        bool captured = false;           // `object` what a variable the function captures held (RGetUpvalue, 2026-12-04)
         bool operator==(const Fact& o) const {
             return hasObject == o.hasObject && (!hasObject || (object.kind == o.object.kind && object.as.i == o.object.as.i)) && items == o.items &&
-                   value == o.value && from == o.from && isNull == o.isNull && made == o.made;
+                   value == o.value && from == o.from && isNull == o.isNull && made == o.made && captured == o.captured;
         }
     };
     static Fact nullFact() {
@@ -1981,9 +1993,17 @@ struct Region {
                 // Items of two lists meeting (2026-11-17, the GIF writer's nearest colours: `c =
                 // cells[key]`, else `nearestOf[key]`, else an index found): every list read so.
                 if ((w & kWhole) && k.src == -2) wantAllWholeLists();
-                // A number in a register meeting a value in memory: written to its slot where they meet.
-                if ((w == (kInt | kMem) || w == (kFloat | kMem) || w == (kByte | kMem) || w == (kBool | kMem)) && !memorySlots.count(slot)) wantMemory.insert(slot);
-                refuse("slot " + std::to_string(slot) + " of two kinds (" + std::to_string(k.bits) + ") at a way out, at " + std::to_string(at));
+                // A number in a register meeting a value in memory: written to its slot where they meet. So too an int
+                // meeting a float (2026-12-04: Snippy's `v_n is int ? v_n - 1 : v_n is float ? v_n - 1.0 : ...`, fib's
+                // argument, at its call's way out), and a copy of a slot meeting a value in memory (fib's `{ v_n }` beside
+                // its sum, at its return, of two slots or one; spilled copies each way's). (Not a copy meeting an int alone:
+                // `fun fib(n : int) : int => n < 2 ? n : ...`, whose region, so made, calls itself in native code slower
+                // than the VM, 74 ms to 28 for fib(30).)
+                if ((w == (kInt | kMem) || w == (kFloat | kMem) || w == (kByte | kMem) || w == (kBool | kMem) || (w & ~(kInt | kFloat | kMem)) == 0 ||
+                     ((w & kCopies) != 0 && (w & kMem) != 0 && (w & ~(kCopies | kInt | kFloat | kMem)) == 0)) &&
+                    !memorySlots.count(slot))
+                    wantMemory.insert(slot);
+                refuse("slot " + std::to_string(slot) + " of two kinds (" + std::to_string(k.bits) + (k.src != -1 ? ", of slot " + std::to_string(k.src) : std::string()) + (memorySlots.count(slot) ? ", written where they meet" : "") + ") at a way out, at " + std::to_string(at));
             }
         }
         first.insert(first.end(), rest.begin(), rest.end());
@@ -3556,6 +3576,16 @@ struct Region {
                 LOp& l = c.op("getuv");
                 l.slot2 = a;
                 l.ki = u16(x, 2);
+                // A function the variable held as the region was made (2026-12-04: a captured local function called
+                // in a loop, Snippy's module-level `def`s): a guess the call's check makes (CallInfo::byProto).
+                if (seen != nullptr && u16(x, 2) < seen->upvalues.size())
+                    if (const Value& held = seen->upvalues[u16(x, 2)]; held.isObjType(ObjType::Closure))
+                        noteFact(s, a, [&](Fact& known) {
+                            known = Fact{};
+                            known.hasObject = true;
+                            known.object = held;
+                            known.captured = true;
+                        });
                 s.top = u8(x, 1);
                 c.fall(s);
                 return;
@@ -9823,6 +9853,17 @@ struct Region {
             return to == index.end() ? -1 : to->second;
         };
         for (size_t k = 0; k < ins.size(); k++) {
+            // So too where a function is not the one a name held (2026-12-04, Snippy's direct calls: `g_f === k1 ?
+            // f1_f(a, b) : pyCall2(pyG(g_f, "f"), a, b)`, whose calls on the other way weighed as the loop's own
+            // left its loop to the VM), from where the jump on `===`'s answer goes.
+            if (ins[k].op == Op::RJumpIfFalse && k > 0 && ins[k - 1].op == Op::Identical) {
+                auto to = index.find(static_cast<uint32_t>(i32(ins[k], 2)));
+                const int slow = to == index.end() ? -1 : to->second;
+                if (slow <= static_cast<int>(k) + 1 || ins[static_cast<size_t>(slow) - 1].op != Op::Jump) continue;
+                const int end = targetOf(static_cast<size_t>(slow) - 1);
+                for (int i = slow; i < end; i++) out[static_cast<size_t>(i)] = true;
+                continue;
+            }
             if (ins[k].op != Op::JumpIfNotClass) continue;
             const int slow = targetOf(k);
             if (slow <= static_cast<int>(k) + 1 || ins[static_cast<size_t>(slow) - 1].op != Op::Jump) continue;
@@ -10790,10 +10831,20 @@ void makeRegionsTimed(FunctionProto& f, const NativeSeen& seen, uint32_t head, s
             }
             if (!mayDo(f, all[static_cast<size_t>(c.first)]) || can < (function ? 8 : 3) || cannot * 6 > can) {
                 bodyOnly = function && bodiesOn() && f.nativeCallable && cannot == 0 && can >= 1 && mayDo(f, all[static_cast<size_t>(c.first)]);
+                // One that reads a variable it captures (2026-12-04: `fun add(a : int) : int => a + k`, made again each
+                // time its maker runs): its body never put in place (whose captured cells would be the very function's),
+                // so a region of its own, which callers call as any function of its prototype (CallInfo::byProto).
+                bool captures = false;
+                for (int i = c.first; i <= c.last; i++) captures = captures || all[static_cast<size_t>(i)].op == Op::RGetUpvalue;
+                const bool ownAfterAll = bodyOnly && captures;
+                if (ownAfterAll) bodyOnly = false;
                 if (dumping && bodyOnly)
                     std::fprintf(stderr, "== %s: no region of its own for the function at %u (%d instructions): its body described, for callers\n", f.name.c_str(),
                                  all[static_cast<size_t>(c.first)].at, can);
-                if (!bodyOnly) {
+                if (dumping && ownAfterAll)
+                    std::fprintf(stderr, "== %s: a region of its own for the small function at %u (%d instructions): it reads what it captures\n", f.name.c_str(),
+                                 all[static_cast<size_t>(c.first)].at, can);
+                if (!bodyOnly && !ownAfterAll) {
                     if (dumping)
                         std::fprintf(stderr, "== %s: no region for the loop at %u: %d of its instructions the VM's, %d a region's\n", f.name.c_str(),
                                      all[static_cast<size_t>(c.first)].at, cannot, can);

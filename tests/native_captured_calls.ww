@@ -1,0 +1,78 @@
+// Calls of a local function from native code (2026-12-04, Snippy's module-level `def`s, captured by the functions that
+// call them, and `def`s inside `def`s, made again each time their maker runs): a function a captured variable or a
+// variable of the frame held as the region was made is called as any function of its prototype, with that function's
+// own captured cells; one of another prototype is a miss. Each closure here captures its own `k`, so the wrong
+// cells would give the wrong sums; a callee that leaves for the VM on the way (a string built) goes on there as the
+// closure called. And an argument an int or a float by the way it was made, and a result a copy of the argument or a
+// sum (fib's), kept in their slots where they meet.
+var log = ""
+
+fun makeAdder(k : int) : (int) -> int {
+  fun add(a : int) : int {
+    if a % 997 == 996 { log += "${k}." }  // (a way out to the VM in the callee)
+    return a + k
+  }
+  return add
+}
+
+// A function the caller captures: the same one each time.
+fun twice(a : int) : int => a * 2 % 1000003
+fun usesCaptured() : int {
+  fun loop(n : int) : int {
+    var s = 1
+    for i in 0..<n { s = twice(s) + i % 7 }
+    return s
+  }
+  return loop(5000)
+}
+
+// A local function, made again each time its maker runs, each capturing its own `k`.
+fun fresh(k : int) : int {
+  fun add(a : int) : int => a + k
+  var s = 0
+  for i in 0..<2000 { s = add(s) }
+  return s
+}
+
+// A captured variable that holds another function partway: of another prototype, and another of the same.
+fun switching() : int {
+  var f = makeAdder(3)
+  var s = 0
+  for i in 0..<6000 {
+    if i == 2000 { f = { a -> a - 1 } }
+    if i == 4000 { f = makeAdder(5) }
+    s = f(s)
+  }
+  return s
+}
+
+// An argument an int or a float, a result the argument itself or a sum.
+fun fib(n : any?) : any? {
+  if (n is int ? n < 2 : n is float ? n < 2.0 : false) { return n }
+  val a : any? = fib(n is int ? n - 1 : n is float ? n - 1.0 : 0)
+  val b : any? = fib(n is int ? n - 2 : n is float ? n - 2.0 : 0)
+  return a is int and b is int ? a + b : a is float and b is float ? a + b : 0
+}
+
+var t = 0
+for j in 0..<300 { t += fresh(j) }
+var u = 0
+for j in 0..<40 {
+  val add = makeAdder(j)
+  var s = 0
+  for i in 0..<3000 { s = add(s) }
+  u += s
+}
+print(usesCaptured(), t, u, switching(), log.size)   // expect: 547602 89700000 2340000 14000 332
+print(fib(22), fib(12.0), fib(3.5), fib(-2))            // expect: 17711 144.0 3.5 -2
+
+// A parameter given a function of one prototype, then of another (a miss: the region made again for it).
+fun applyAll(times : int, step : (int) -> int) : int {
+  var sum = 0
+  for i in 0..<times { sum += step(i) }
+  return sum
+}
+val p1 = applyAll(3000) { it + 1 }
+val p2 = applyAll(300000) { it * 2 % 1001 }
+val p3 = applyAll(3000) { it + 1 }
+print(p1, p2, p3)   // expect: 4501500 149940000 4501500

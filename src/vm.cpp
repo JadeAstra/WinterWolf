@@ -7891,7 +7891,22 @@ private:
 
 // What the program holds now, for `f`'s regions (on this core).
 std::unique_ptr<NativeSeen> VM::seenForRegions(const FunctionProto& f, const Value* base, const Value* top) {
-    return takeNativeSeen(f, base, static_cast<int>(top - base), globals_.data(), globals_.size(), &VM::noMemberForRegion, this);
+    auto seen = takeNativeSeen(f, base, static_cast<int>(top - base), globals_.data(), globals_.size(), &VM::noMemberForRegion, this);
+    // What the frame's closure captures (2026-12-04): a captured local function a region calls itself, as
+    // one in a slot (the call checks its prototype, CallInfo::byProto). The frame the slots are of, the newest such.
+    if (seen != nullptr)
+        for (int k = frameCount_ - 1; k >= 0 && k >= frameCount_ - 4; k--) {
+            const CallFrame& at = frames_[static_cast<size_t>(k)];
+            if (at.base != base) continue;
+            if (at.closure != nullptr && at.closure->proto == &f)
+                for (const ObjUpvalue* cell : at.closure->upvalues) {
+                    const Value v = cell != nullptr && cell->location != nullptr ? *cell->location : Value{};
+                    seen->upvalues.push_back(v);
+                    if (v.kind == ValueKind::Obj && v.as.obj != nullptr) seen->roots.push_back(v);
+                }
+            break;
+        }
+    return seen;
 }
 
 // Each build this VM asked for that is not made yet keeps what it read (collectGarbage).

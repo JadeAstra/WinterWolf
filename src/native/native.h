@@ -342,12 +342,17 @@ struct ObjectPlan {
 // function the region saw, steps_x64.cpp's ncall writes it. Kept as long as the region's code is.
 struct CallInfo {
     const void* closure = nullptr;        // the function seen in slot `f` as the region was made
+    const void* proto = nullptr;          // its prototype (checked where `byProto`)
     const void* cls = nullptr;            // a method's: the class the object in slot `f` is to be of (null: a function's)
     void* const* code = nullptr;          // its slot in the table (FunctionProto::nativeCallCode)
     uint64_t* made = nullptr;             // and how many calls native code made of it (FunctionProto::nativeCallsMade)
     const uint8_t* dropped = nullptr;     // and whether it was taken out of its slot for good (FunctionProto::nativeCallDropped)
     uint64_t missed = 0;                  // the call's way out where it found another function or class, or its callee dropped: a miss
     const void* upvalues = nullptr;       // its captured variables' cells
+    // The function seen in a variable of the caller's or one it captures (2026-12-04: a local function, made again each
+    // time its maker runs): any function of its prototype called, its own captured cells given to the callee (not
+    // `upvalues`); another prototype a miss, as another function is. A body put in place only of one that captures nothing.
+    bool byProto = false;
     int f = 0, s = 0, a = 0, argc = 0;    // the call's slots: the function, where its frame starts, its result
     uint8_t flags = 0;                    // bit k - 1: argument k a constant
     uint8_t x[4] = {};                    // each argument's slot, or its constant's number

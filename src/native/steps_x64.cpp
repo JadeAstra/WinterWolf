@@ -899,7 +899,16 @@ STEP(ncall) {
     // code: where there is none, a miss where it was taken away for good, else the VM's call.
     e.cmpByteImm(slotAt(c.f), Lay::kKindObj);
     e.jump(NE, local(other));
-    if (c.cls == nullptr) {
+    if (c.cls == nullptr && c.byProto) {
+        // (A function a captured variable held: any made of its prototype, each time its maker runs, its own
+        // captured cells given to the callee below.)
+        e.load(r9, slotAt(c.f, 8));
+        e.cmpByteImm(at(r9, Lay::kObjType), Lay::kTypeClosure);
+        e.jump(NE, local(other));
+        e.movImm64(rcx, static_cast<int64_t>(reinterpret_cast<intptr_t>(c.proto)));
+        e.aluLoad(Enc::Cmp, rcx, at(r9, Lay::kClosureProto));
+        e.jump(NE, local(other));
+    } else if (c.cls == nullptr) {
         e.movImm64(rcx, static_cast<int64_t>(reinterpret_cast<intptr_t>(c.closure)));
         e.aluLoad(Enc::Cmp, rcx, slotAt(c.f, 8));
         e.jump(NE, local(other));
@@ -958,7 +967,12 @@ STEP(ncall) {
         e.load(r9, ctx(word));
         e.store(callee(word), r9);
     }
-    e.movImm64(r9, static_cast<int64_t>(reinterpret_cast<intptr_t>(c.upvalues)));
+    if (c.byProto) {  // (the closure's own, CallInfo::byProto)
+        e.load(r9, slotAt(c.f, 8));
+        e.load(r9, at(r9, Lay::kClosureUpvalues));
+    } else {
+        e.movImm64(r9, static_cast<int64_t>(reinterpret_cast<intptr_t>(c.upvalues)));
+    }
     e.store(callee(offsetof(RegionContext, upvalues)), r9);
     e.alu32(Enc::Xor, r9, r9);
     e.store(callee(offsetof(RegionContext, places)), r9);
@@ -998,7 +1012,8 @@ STEP(ncall) {
     e.load(rdx, at(rcx));
     e.imulImm(r8, rdx, static_cast<int32_t>(sizeof(NativeLeft)));
     e.aluLoad(Enc::Add, r8, ctx(offsetof(RegionContext, left)));
-    e.movImm64(r9, static_cast<int64_t>(reinterpret_cast<intptr_t>(c.closure)));
+    if (c.byProto) e.load(r9, slotAt(c.f, 8));  // (the closure called, CallInfo::byProto)
+    else e.movImm64(r9, static_cast<int64_t>(reinterpret_cast<intptr_t>(c.closure)));
     e.store(at(r8, static_cast<int32_t>(offsetof(NativeLeft, closure))), r9);
     e.lea(r9, slotAt(to));
     e.store(at(r8, static_cast<int32_t>(offsetof(NativeLeft, base))), r9);
@@ -1186,7 +1201,15 @@ STEP(inl) {
     auto ctx = [&](size_t offset) { return contextAt(p, offset); };
     e.cmpByteImm(slotAt(c.f), Lay::kKindObj);
     e.jump(NE, local(other));
-    if (c.cls == nullptr) {
+    if (c.cls == nullptr && c.byProto) {
+        // (A body that captures nothing, of any function of its prototype: CallInfo::byProto.)
+        e.load(r9, slotAt(c.f, 8));
+        e.cmpByteImm(at(r9, Lay::kObjType), Lay::kTypeClosure);
+        e.jump(NE, local(other));
+        e.movImm64(rcx, static_cast<int64_t>(reinterpret_cast<intptr_t>(c.proto)));
+        e.aluLoad(Enc::Cmp, rcx, at(r9, Lay::kClosureProto));
+        e.jump(NE, local(other));
+    } else if (c.cls == nullptr) {
         e.movImm64(rcx, static_cast<int64_t>(reinterpret_cast<intptr_t>(c.closure)));
         e.aluLoad(Enc::Cmp, rcx, slotAt(c.f, 8));
         e.jump(NE, local(other));
@@ -1274,7 +1297,8 @@ STEP(nleft) {
     e.load(rdx, at(rcx));
     e.imulImm(r8, rdx, static_cast<int32_t>(sizeof(NativeLeft)));
     e.aluLoad(Enc::Add, r8, ctx(offsetof(RegionContext, left)));
-    e.movImm64(r9, static_cast<int64_t>(reinterpret_cast<intptr_t>(c.closure)));
+    if (c.byProto) e.load(r9, slotAt(c.f, 8));  // (the function called, CallInfo::byProto)
+    else e.movImm64(r9, static_cast<int64_t>(reinterpret_cast<intptr_t>(c.closure)));
     e.store(at(r8, static_cast<int32_t>(offsetof(NativeLeft, closure))), r9);
     e.lea(r9, slotAt(c.calleeAt));
     e.store(at(r8, static_cast<int32_t>(offsetof(NativeLeft, base))), r9);

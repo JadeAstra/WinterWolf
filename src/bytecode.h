@@ -1195,6 +1195,9 @@ struct NativeSeen {
     std::vector<Value> frame;                // the call's live slots
     std::vector<const ObjClass*> frameSmall;  // for each, a Small value's class (smallClassOf)
     std::vector<Value> globals;
+    // What each variable the frame's closure captures held (2026-12-04: a captured local function called in a
+    // loop, Snippy's module-level `def`s); empty where the frame is not found. Kept among the roots.
+    std::vector<Value> upvalues;
     std::unordered_map<const Obj*, List> lists;
     std::unordered_map<const Obj*, Value> iterated;  // an iterator's source
     std::unordered_map<const Obj*, Instance> instances;
