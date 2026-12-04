@@ -945,8 +945,11 @@ class PyTranslator(val tree : PyModule, val scopes : PyScopes, val path : string
 
   // In code compiled as a program runs, any name may be its namespaces': only those builtins that
   // look at where they are called (super, locals...) are taken as builtins.
+  // A builtin's name, where nothing here binds it: not the module (globalNames), nor this function,
+  // an enclosing one or this class body (resolve).
   private fun isBuiltin(name : string) : bool =>
-    name in __pyBuiltinNames and !(name in globalNames) and (codeMode == null or name in __pyFrameBuiltins)
+    name in __pyBuiltinNames and !(name in globalNames) and (codeMode == null or name in __pyFrameBuiltins) and
+    cx.scope.resolve(name).kind == PyRefKind.Global
 
   // A place of its own that reads, sets or calls the attribute `name` (Attr.ww, PyAttrSite).
   private fun site(name : string) : string => hoist("site:" + next()) { "PyAttrSite(${wwString(name)})" }
@@ -2061,9 +2064,11 @@ class PyTranslator(val tree : PyModule, val scopes : PyScopes, val path : string
 
   // Whether a for loop is counted in a WinterWolf int: over range() with a step of a known sign
   // (1 upwards, -1 downwards), else 0.
-  private fun rangeSign(s : PyFor) : int {
-    val it = s.iter
-    val fast = !s.isAsync and it is PyCall and (it as PyCall).func is PyName and ((it as PyCall).func as PyName).id == "range" and
+  private fun rangeSign(s : PyFor) : int => s.isAsync ? 0 : rangeSignOf(s.iter)
+
+  // That of a loop over `it`, not async: a for statement's or a comprehension's.
+  private fun rangeSignOf(it : PyExpr) : int {
+    val fast = it is PyCall and (it as PyCall).func is PyName and ((it as PyCall).func as PyName).id == "range" and
                isBuiltin("range") and !scopes.module.importsStar and (it as PyCall).keywords.isEmpty() and
                (it as PyCall).args.size >= 1 and (it as PyCall).args.size <= 3 and (it as PyCall).args.none { it is PyStarred }
     if (!fast) { return 0 }
@@ -2532,7 +2537,10 @@ class PyTranslator(val tree : PyModule, val scopes : PyScopes, val path : string
       is PyDictComp -> e.generators
       else -> []
     }
-    val firstIter = ex(gens[0].iter)
+    // The first iterable worked out where the comprehension is, as Python does; over range(), its
+    // arguments as WinterWolf ints (the Snippy speed plan, part 11).
+    val firstSign = gens[0].isAsync != 0 ? 0 : rangeSignOf(gens[0].iter)
+    val firstIter = firstSign == 0 ? ex(gens[0].iter) : rangeStatic(gens[0].iter) != null ? "" : rangeCall(gens[0].iter)
     val outer = cx
     val inner = __PyCtx(c, cx)
     inner.sure = cx.scope.kind == PyScopeKind.Class ? Set<string>() : cx.sure.toOpenSet()
@@ -2540,9 +2548,10 @@ class PyTranslator(val tree : PyModule, val scopes : PyScopes, val path : string
     inner.gen = cx.gen
     inner.selfName = cx.selfName
     cx = inner
+    inner.typed = comprehensionTyped(e, c, gens, firstSign)
     val sb = StringBuilder()
     sb.append("pyDo { ")
-    for name in c.bound { sb.append("var ${c.wwName(name)} : any? = pyUnbound; ") }
+    for name in c.bound { sb.append(localDecl(c, name) + "; ") }
     val r = "r$id"
     sb.append(when (kind) { 0 -> "val $r = pyNewList([]); "; 1 -> "val $r = pyNewSet(); "; else -> "val $r = pyNewDict(); " })
     val add = { -> when (e) {
@@ -2551,30 +2560,113 @@ class PyTranslator(val tree : PyModule, val scopes : PyScopes, val path : string
       is PyDictComp -> { val k = ex(e.key); "pyDictSet($r, $k, ${ex(e.value)})" }
       else -> ""
     } }
-    sb.append(loops(gens, 0, gens[0].isAsync != 0 ? "pyAIter($firstIter)" : "pyIter($firstIter)", id, add))
+    sb.append(loops(gens, 0, firstSign != 0 ? firstIter : gens[0].isAsync != 0 ? "pyAIter($firstIter)" : "pyIter($firstIter)", id, add,
+                    firstSign))
     sb.append("; $r }")
     cx = outer
     return sb.toString()
   }
 
-  // The loops of a comprehension, from generator `i` in, around `inner`.
-  private fun loops(gens : List<PyComprehension>, i : int, firstIter : string?, id : int, inner : () -> string) : string {
+  // A comprehension's or generator expression's loop over range() (the Snippy speed plan, part
+  // 11), at `t`: counted in WinterWolf ints, c$t the next, e$t the stop, s$t the step. Where
+  // range()'s bounds are constants within 2**62 (rangeStatic) that is all; else range() is made
+  // as Python makes it, and counted where it is a PyRange (within 2**62, so that no step passes an
+  // int), else iterated (it$t), as a range of bigger ints is.
+
+  // A range's constant start, stop and step, each within 2**62; null where they are not.
+  private fun rangeStatic(iter : PyExpr) : List<int>? {
+    val args = (iter as PyCall).args
+    val start = args.size == 1 ? 0 : __pyTyIntConst(args[0])
+    val stop = __pyTyIntConst(args.size == 1 ? args[0] : args[1])
+    val step = args.size == 3 ? __pyTyIntConst(args[2]) : 1
+    if (start == null or stop == null or step == null) { return null }
+    val limit = 4611686018427387904
+    for v in [start!!, stop!!, step!!] { if (v <= -limit or v >= limit) { return null } }
+    return [start!!, stop!!, step!!]
+  }
+
+  // range(...) made, its arguments worked out here.
+  private fun rangeCall(iter : PyExpr) : string {
+    val args = (iter as PyCall).args
+    return "pyRangeOf${args.size}(${args.map { ex(it) }.join(", ")})"
+  }
+
+  private fun rangeDecls(t : string, fixed : bool) : string =>
+    "var c$t = 0; var e$t = 0; var s$t = 0; " + (fixed ? "" : "var it$t : any? = null; ")
+
+  // The loop's state set: from the constants, or from what `made` (rangeCall's code) gives.
+  private fun rangeSet(t : string, fixed : List<int>?, made : string?) : string {
+    if (fixed != null) { return "c$t = (${fixed!![0]}); e$t = (${fixed!![1]}); s$t = (${fixed!![2]}); " }
+    return "val r$t : any? = $made; if (r$t is PyRange) { val q$t = r$t as PyRange; c$t = q$t.start; e$t = q$t.stop; s$t = q$t.step; " +
+           "it$t = null } else { it$t = pyIter(r$t) }; "
+  }
+
+  // The loop's next value given to `target` (a typed one the WinterWolf int); `ended` where there is none.
+  private fun rangeNext(t : string, sign : int, fixed : bool, target : PyExpr, ended : string) : string {
+    val more = "c$t ${sign > 0 ? "<" : ">"} e$t"
+    if (target is PyName and typedKind((target as PyName).id) == 1) {
+      val name = (target as PyName).id
+      cx.sure.add(name)
+      return "if (!($more)) { $ended }; ${cx.scope.resolve(name).ww!!} = c$t; c$t += s$t"
+    }
+    val n = "n$t"
+    if (fixed) { return "if (!($more)) { $ended }; val $n : any? = c$t; c$t += s$t; " + assignText(target, n) }
+    return "var $n : any? = null; if (it$t === null) { if (!($more)) { $ended }; $n = c$t; c$t += s$t } else { $n = pyNext(it$t); " +
+           "if ($n === pyEnd) { $ended } }; " + assignText(target, n)
+  }
+
+  // A comprehension's variables typed as ints (part 6's typed locals; the Snippy speed plan, part
+  // 11): each the variable of one of its loops over a constant range() and bound by nothing else in it, seen by no
+  // scope inside it, where nothing reads the frame (locals(), exec...). Null where there are none.
+  private fun comprehensionTyped(e : PyExpr, c : PyScope, gens : List<PyComprehension>, firstSign : int) : Map<string, __PyTy>? {
+    if (codeMode != null or annFr != null or __pyFrameUse(e)) { return null }
+    val captured = scopes.captured(c)
+    val binders : open Map<string, int> = {:}
+    for g in gens { for name in __pyTargetNames(g.target) { binders[name] = (binders[name] ?: 0) + 1 } }
+    val typed : open Map<string, __PyTy> = {:}
+    for (j, g) in gens.withIndex() {
+      if (g.isAsync != 0 or !(g.target is PyName)) { continue }
+      val name = (g.target as PyName).id
+      // The first iterable's range was looked at where the comprehension is; the others' here.
+      val sign = j == 0 ? firstSign : rangeSignOf(g.iter)
+      if (sign == 0 or rangeStatic(g.iter) == null or binders[name] != 1 or name in captured or typeOverride.any { name in it.keys }) {
+        continue
+      }
+      typed[name] = __pyTyRangeArgs((g.iter as PyCall).args, sign)
+    }
+    return typed.isEmpty() ? null : typed
+  }
+
+  // The loops of a comprehension, from generator `i` in, around `inner`. `firstIter` is the first
+  // one's iterator made; where `firstSign` is not 0, its range() made (rangeCall), or "" for a
+  // constant one. A list, set or dict comprehension (counted) counts each loop over range() in
+  // WinterWolf ints (rangeSet).
+  private fun loops(gens : List<PyComprehension>, i : int, firstIter : string?, id : int, inner : () -> string, firstSign : int = 0,
+                    counted : bool = true) : string {
     if (i == gens.size) { return inner() }
     val g = gens[i]
     val it = "i${id}_$i"
     val nx = "n${id}_$i"
     val sb = StringBuilder()
-    if (g.isAsync != 0) {
+    val sign = i == 0 ? firstSign : counted and g.isAsync == 0 ? rangeSignOf(g.iter) : 0
+    if (sign != 0) {
+      val t = "${id}_$i"
+      val fixed = rangeStatic(g.iter)
+      sb.append(rangeDecls(t, fixed != null))
+      sb.append(rangeSet(t, fixed, fixed != null ? null : i == 0 ? firstIter!! : rangeCall(g.iter)))
+      sb.append("while (true) { ")
+      sb.append(rangeNext(t, sign, fixed != null, g.target, "break"))
+    } else if (g.isAsync != 0) {
       val first = firstIter ?: "pyAIter(${ex(g.iter)})"
       sb.append("val $it : any? = $first; while (true) { val $nx : any? = pyANext(${cx.gen ?: "null"}, $it); if ($nx === pyEnd) { break }; ")
     } else {
       sb.append("val $it : any? = ${firstIter ?: "pyIter(${ex(g.iter)})"}; while (true) { val $nx : any? = pyNext($it); if ($nx === pyEnd) { break }; ")
     }
-    sb.append(assignText(g.target, nx))
+    if (sign == 0) { sb.append(assignText(g.target, nx)) }
     for test in g.ifs { sb.append("; if (!(${cond(test)})) { continue }") }
     sb.append("; ")
     // The inner parts are worked out after the target is bound.
-    val rest = loops(gens, i + 1, null, id, inner)
+    val rest = loops(gens, i + 1, null, id, inner, 0, counted)
     sb.append(rest)
     sb.append(" }")
     return sb.toString()
@@ -2583,7 +2675,10 @@ class PyTranslator(val tree : PyModule, val scopes : PyScopes, val path : string
   private fun genExp(e : PyGeneratorExp) : string {
     val c = scopes.byNode[e]!!
     val id = next()
-    val firstIter = ex(e.generators[0].iter)
+    // A stepped one's first loop over range(): its bounds worked out here, as WinterWolf ints (part 11).
+    val stepped = e.generators.all { it.isAsync == 0 } and !__pyHasAwait(e)
+    val firstSign = stepped ? rangeSignOf(e.generators[0].iter) : 0
+    val firstIter = firstSign == 0 ? ex(e.generators[0].iter) : rangeStatic(e.generators[0].iter) != null ? "" : rangeCall(e.generators[0].iter)
     val sp = hoist("genexpr:" + c.qualname + ":" + id) {
       "PySpec(\"<genexpr>\", ${wwString(c.qualname)}, ${wwString(moduleName)}, [], 0, 0, 0, false, false, ${e.line}, 1)"
     }
@@ -2592,8 +2687,8 @@ class PyTranslator(val tree : PyModule, val scopes : PyScopes, val path : string
     cx = inner
     frameNames.add(Triple(e.line, e.endLine, "<genexpr>"))
     // One with no async for and no await: stepped, with no task of its own (genExpStep).
-    if (e.generators.all { it.isAsync == 0 } and !__pyHasAwait(e)) {
-      val text = genExpStep(e, c, id, sp, firstIter)
+    if (stepped) {
+      val text = genExpStep(e, c, id, sp, firstIter, firstSign)
       cx = outer
       return text
     }
@@ -2602,7 +2697,7 @@ class PyTranslator(val tree : PyModule, val scopes : PyScopes, val path : string
     val sb = StringBuilder()
     sb.append("pyGenExp($sp, pyIter($firstIter), gx$id@ { $g : PyGenerator, it$id : any? -> ")
     for name in c.bound { sb.append("var ${c.wwName(name)} : any? = pyUnbound; ") }
-    sb.append(loops(e.generators, 0, "it$id", id, { -> "pyYield($g, ${ex(e.elt)})" }))
+    sb.append(loops(e.generators, 0, "it$id", id, { -> "pyYield($g, ${ex(e.elt)})" }, 0, false))
     sb.append("; null })")
     cx = outer
     return sb.toString()
@@ -2613,33 +2708,56 @@ class PyTranslator(val tree : PyModule, val scopes : PyScopes, val path : string
   // steps (each for's iterator, and which for it is in). No task is made for it, which a
   // million sum(... for ...) would otherwise pay 1 us each for (2026-11-29). Its frame is the
   // step's, named <genexpr> as the task's body was.
-  private fun genExpStep(e : PyGeneratorExp, c : PyScope, id : int, sp : string, firstIter : string) : string {
+  private fun genExpStep(e : PyGeneratorExp, c : PyScope, id : int, sp : string, firstIter : string, firstSign : int) : string {
     val gens = e.generators
     val k = gens.size
+    // Each loop over range() counted in WinterWolf ints kept between steps, its variable typed
+    // where comprehensionTyped finds it may be (the Snippy speed plan, part 11).
+    cx.typed = comprehensionTyped(e, c, gens, firstSign)
+    val signs : open List<int> = [firstSign]
+    for j in 1..<k { signs.add(rangeSignOf(gens[j].iter)) }
+    val fixed : open List<List<int>?> = []
+    for j in 0..<k { fixed.add(signs[j] != 0 ? rangeStatic(gens[j].iter) : null) }
     val sb = StringBuilder()
-    sb.append("pyGenExpStep($sp, pyIter($firstIter), gq$id@ { it$id : any? -> ")
-    for name in c.bound { sb.append("var ${c.wwName(name)} : any? = pyUnbound; ") }
-    for j in 1..<k { sb.append("var i${id}_$j : any? = null; ") }
+    // The first range made where the generator expression is, as Python makes it, before the steps.
+    val wrapped = firstSign != 0 and fixed[0] == null
+    if (wrapped) { sb.append("pyDo { val b$id : any? = $firstIter; ") }
+    if (firstSign != 0) {
+      sb.append("pyGenExpStep($sp, null, gq$id@ { it$id : any? -> ${rangeDecls("${id}_0", fixed[0] != null)}")
+      sb.append(rangeSet("${id}_0", fixed[0], wrapped ? "b$id" : null))
+    } else {
+      sb.append("pyGenExpStep($sp, pyIter($firstIter), gq$id@ { it$id : any? -> ")
+    }
+    for name in c.bound { sb.append(localDecl(c, name) + "; ") }
+    for j in 1..<k { sb.append(signs[j] != 0 ? rangeDecls("${id}_$j", fixed[j] != null) : "var i${id}_$j : any? = null; ") }
     if (k > 1) { sb.append("var lv$id = 0; ") }
     sb.append("val step$id : () -> any? = gs$id@ { -> while (true) { ")
     for j in 0..<k {
       val g = gens[j]
-      val iter = j == 0 ? "it$id" : "i${id}_$j"
       val n = "n${id}_$j"
       if (k > 1) { sb.append(j == 0 ? "if (lv$id == 0) { " : j == k - 1 ? " else { " : " else if (lv$id == $j) { ") }
-      sb.append("val $n : any? = pyNext($iter); ")
-      sb.append(j == 0 ? "if ($n === pyEnd) { return@gs$id pyEnd }; " : "if ($n === pyEnd) { lv$id = ${j - 1}; continue }; ")
-      sb.append(assignText(g.target, n))
+      val ended = j == 0 ? "return@gs$id pyEnd" : "lv$id = ${j - 1}; continue"
+      if (signs[j] != 0) {
+        sb.append(rangeNext("${id}_$j", signs[j], fixed[j] != null, g.target, ended))
+      } else {
+        sb.append("val $n : any? = pyNext(${j == 0 ? "it$id" : "i${id}_$j"}); ")
+        sb.append("if ($n === pyEnd) { $ended }; ")
+        sb.append(assignText(g.target, n))
+      }
       for test in g.ifs { sb.append("; if (!(${cond(test)})) { continue }") }
       sb.append("; ")
       if (j == k - 1) {
         sb.append("return@gs$id ${ex(e.elt)}")
+      } else if (signs[j + 1] != 0) {
+        val f = fixed[j + 1]
+        sb.append(rangeSet("${id}_${j + 1}", f, f != null ? null : rangeCall(gens[j + 1].iter)) + "lv$id = ${j + 1}")
       } else {
         sb.append("i${id}_${j + 1} = pyIter(${ex(gens[j + 1].iter)}); lv$id = ${j + 1}")
       }
       if (k > 1) { sb.append(" }") }
     }
     sb.append(" }; pyEnd }; step$id })")
+    if (wrapped) { sb.append(" }") }
     return sb.toString()
   }
 }

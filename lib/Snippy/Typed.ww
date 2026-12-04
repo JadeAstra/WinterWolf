@@ -427,6 +427,30 @@ internal class __PyTypedFinder(val candidates : Set<string>, val rangeSign : (Py
   }
 }
 
+// Whether `x` names what reads a frame's variables (locals(), vars(), dir(), exec, eval).
+internal fun __pyFrameUse(x : any?) : bool {
+  if (x is PyName) {
+    val id = (x as PyName).id
+    return id == "locals" or id == "vars" or id == "dir" or id == "exec" or id == "eval"
+  }
+  if (x is PyNode) { return (x as PyNode).fields().any { __pyFrameUse(it) } }
+  if (x is List<any?>) { return (x as List<any?>).any { __pyFrameUse(it) } }
+  return false
+}
+
+// The names a target binds: a name, or those of a tuple's or list's items (starred too).
+internal fun __pyTargetNames(t : PyExpr) : List<string> {
+  val out : open List<string> = []
+  when (t) {
+    is PyName -> out.add(t.id)
+    is PyTuple -> for e in t.elts { out.addAll(__pyTargetNames(e)) }
+    is PyListExpr -> for e in t.elts { out.addAll(__pyTargetNames(e)) }
+    is PyStarred -> out.addAll(__pyTargetNames(t.value))
+    else -> {}
+  }
+  return out
+}
+
 // A typed local's type as an expression sees it: an int, a float, or nothing known yet; null
 // for a wide int or anything else.
 internal fun __pyTyLook(env : Map<string, __PyTy>, name : string) : __PyTy? {
@@ -436,8 +460,10 @@ internal fun __pyTyLook(env : Map<string, __PyTy>, name : string) : __PyTy? {
 }
 
 // The ints a range loop's variable takes: from its constant arguments, else any.
-internal fun __pyTyRange(loop : PyFor, sign : int) : __PyTy {
-  val args = (loop.iter as PyCall).args
+internal fun __pyTyRange(loop : PyFor, sign : int) : __PyTy => __pyTyRangeArgs((loop.iter as PyCall).args, sign)
+
+// The same for range()'s arguments (a comprehension's loop too).
+internal fun __pyTyRangeArgs(args : List<PyExpr>, sign : int) : __PyTy {
   val start = args.size == 1 ? 0 : __pyTyIntConst(args[0])
   val stop = __pyTyIntConst(args.size == 1 ? args[0] : args[1])
   val whole = __PyTy(1, __pyTyMin, __pyTyMax)
