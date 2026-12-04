@@ -59,12 +59,22 @@ class SharedTextModel {
   internal var revision = 0
     private set
 
+  // Told when the text changes; when the caret or the selection moves; and of every change, the
+  // caret's blink too, which is what views draw again on.
   private val listeners : open List<() -> unit> = []
+  private val caretListeners : open List<() -> unit> = []
+  private val viewListeners : open List<() -> unit> = []
+  // What the listeners were last told of.
+  private var toldRevision = 0
+  private var toldCaret = 0
+  private var toldAnchor = 0
 
   fun init(text : string = "") {
     this.content = text
     this.caret = text.size
     this.anchor = text.size
+    this.toldCaret = text.size
+    this.toldAnchor = text.size
   }
 
   val text : string
@@ -78,14 +88,40 @@ class SharedTextModel {
   val hasSelection : bool
     get() => anchor != caret
 
+  // `listener` is told when the text changes: an edit, setText, undo or redo. Not when the caret
+  // or the selection moves (addCaretListener), nor when the caret blinks, a view gets or loses the
+  // keyboard or the colours change (2026-12-04: a program's onChange was called at each blink).
   fun addListener(listener : () -> unit) {
     listeners.add(listener)
   }
   fun removeListener(listener : () -> unit) {
     listeners.remove(listener)
   }
+  // `listener` is told when the caret or the selection moves (an edit that moves the caret too).
+  fun addCaretListener(listener : () -> unit) {
+    caretListeners.add(listener)
+  }
+  fun removeCaretListener(listener : () -> unit) {
+    caretListeners.remove(listener)
+  }
+  // A view's listener: told of every change, the caret's blink, the keyboard and the colours too.
+  internal fun addViewListener(listener : () -> unit) {
+    viewListeners.add(listener)
+  }
+  internal fun removeViewListener(listener : () -> unit) {
+    viewListeners.remove(listener)
+  }
   private fun changed() {
-    for (l in listeners.toList()) { l() }
+    for (l in viewListeners.toList()) { l() }
+    if (revision != toldRevision) {
+      toldRevision = revision
+      for (l in listeners.toList()) { l() }
+    }
+    if (caret != toldCaret or anchor != toldAnchor) {
+      toldCaret = caret
+      toldAnchor = anchor
+      for (l in caretListeners.toList()) { l() }
+    }
   }
   // The text itself was changed: from `start` the part up to `oldEnd` became the part up to
   // `newEnd`, all else as it was.
@@ -655,7 +691,7 @@ class TextField : Content, ContextMenuProvider, TextEditable, CursorProvider, Ov
     this.caretKeys = CaretKeys({ model.text }, FieldRow(model), { model.caret }, { offset, extend -> model.moveCaret(offset, extend) })
     seenRevision = model.revision
     seenRuns = model.styleRuns
-    model.addListener { modelChanged() }
+    model.addViewListener { modelChanged() }
   }
 
   private fun modelChanged() {
