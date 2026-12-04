@@ -1998,9 +1998,11 @@ struct Region {
                 // argument, at its call's way out), and a copy of a slot meeting a value in memory (fib's `{ v_n }` beside
                 // its sum, at its return, of two slots or one; spilled copies each way's). (Not a copy meeting an int alone:
                 // `fun fib(n : int) : int => n < 2 ? n : ...`, whose region, so made, calls itself in native code slower
-                // than the VM, 74 ms to 28 for fib(30).)
+                // than the VM, 74 ms to 28 for fib(30): its return the VM's, so each call goes in and out. In a loop's region
+                // it is, 2026-12-04: Snippy's `wo_s = pyIAdd(v_s == K ? wo_s : v_s, t)`, on a branch never taken, at the
+                // call's way out; the loop had no region, 3.0 ms to 11.4.)
                 if ((w == (kInt | kMem) || w == (kFloat | kMem) || w == (kByte | kMem) || w == (kBool | kMem) || (w & ~(kInt | kFloat | kMem)) == 0 ||
-                     ((w & kCopies) != 0 && (w & kMem) != 0 && (w & ~(kCopies | kInt | kFloat | kMem)) == 0)) &&
+                     ((w & kCopies) != 0 && ((w & kMem) != 0 || !function) && (w & ~(kCopies | kInt | kFloat | kMem)) == 0)) &&
                     !memorySlots.count(slot))
                     wantMemory.insert(slot);
                 refuse("slot " + std::to_string(slot) + " of two kinds (" + std::to_string(k.bits) + (k.src != -1 ? ", of slot " + std::to_string(k.src) : std::string()) + (memorySlots.count(slot) ? ", written where they meet" : "") + ") at a way out, at " + std::to_string(at));
@@ -4892,8 +4894,18 @@ struct Region {
             work.push_back(e);
         }
         for (long steps = 0; !work.empty(); steps++) {
-            if (steps > 40 * static_cast<long>(n) + 2000) refuse("the analysis takes too long");
+            const long limit = 40 * static_cast<long>(n) + 2000;
+            if (steps > limit + 4 * static_cast<long>(n)) refuse("the analysis takes too long");
             const int i = work.back();
+            if (steps > limit) {
+                // A bool meeting a value in memory or as entered, which the steps after it take now one way, now another,
+                // so that what reaches the loop's head never settles (2026-12-04, Snippy's typed loops: `if (!w_s and
+                // v_s <= K) { v_s += t } else { w_s = true }`, which had no region, 3.0 ms to 16): seen in the states
+                // gone through once past the limit, written to its slot where it is made (memorySlots), and the region
+                // made again.
+                for (const auto& [slot, k] : in[static_cast<size_t>(i)].kinds.items())
+                    if ((k.bits & kBool) != 0 && (k.bits & ~kBool & (kMem | kEntry)) != 0 && !memorySlots.count(slot)) wantMemory.insert(slot);
+            }
             work.pop_back();
             done[static_cast<size_t>(i)] = true;
             // No longer given anything (the island before it, say): not reached, and so giving
@@ -9815,10 +9827,28 @@ struct Region {
     // a call by name and six steps of its own ran 35% slower as a region than in the VM alone.
     // But one as one alone: the call a small method put in place makes where its object is of
     // another class (behind JUMP_IF_NOT_CLASS), which is seldom made, if ever.
+    // What the VM does is weighed by how often it runs (2026-12-04, Snippy's typed int loops: `if (v_s <= K) { v_s +=
+    // t } else { wo_s = pyIAdd(v_s, t) }`, its call on a branch never taken weighed as if made each time round, so the
+    // loop had no region: 3.0 ms to 12): the region made first, which counts, leaves out what a jump in the loop may
+    // go past (it counts how often that runs); the one made from its counts weighs each by its times a round, at most
+    // one (what never ran, nothing).
+    std::vector<bool> mayBeSkipped() const {
+        std::vector<bool> out(ins.size(), false);
+        for (size_t k = 0; k < ins.size(); k++) {
+            const int t = targetOperand(ins[k].op);
+            if (t <= 0) continue;
+            auto to = index.find(static_cast<uint32_t>(i32(ins[k], t - 1)));
+            if (to == index.end() || to->second <= static_cast<int>(k) + 1) continue;
+            for (int i = static_cast<int>(k) + 1; i < to->second; i++) out[static_cast<size_t>(i)] = true;
+        }
+        return out;
+    }
     bool worthIt() const {
-        int work = 0, islands = 0, endingCalls = 0;
+        int work = 0, endingCalls = 0;
+        double islands = 0;
         const std::vector<bool> ending = endingRuns(static_cast<int>(ins.size()), [&](int i) { return ins[static_cast<size_t>(i)].op; });
         const std::vector<bool> otherClass = behindClassChecks();
+        const std::vector<bool> skippable = counting ? mayBeSkipped() : std::vector<bool>{};
         for (size_t i = 0; i < ins.size(); i++) {
             if (!in[i].known) continue;
             if (results[i].island && (calls.count(static_cast<int>(i)) != 0 || likelyCalls.count(static_cast<int>(i)) != 0)) {
@@ -9832,7 +9862,8 @@ struct Region {
                 // (2026-11-15), a call where it leaves for good on the way to its return (the rest the
                 // VM's) is weighed apart: each time it is entered the region pays a way in and out
                 // for what it does before (fib(25), its compare and a subtraction, 2.55 ms to 3.28).
-                if (!ending[i]) islands += isCall(ins[i].op) && !otherClass[i] ? 2 : 1;
+                const double often = counting ? (skippable[i] ? 0.0 : 1.0) : perRound(i) < 0 ? 1.0 : std::min(1.0, perRound(i));
+                if (!ending[i]) islands += (isCall(ins[i].op) && !otherClass[i] ? 2 : 1) * often;
                 else if (function && isCall(ins[i].op)) endingCalls++;
                 continue;
             }
@@ -9845,7 +9876,8 @@ struct Region {
         }();
         // WW_WORTH: what each loop does itself and leaves to the VM, as weighed here.
         static const bool show = std::getenv("WW_WORTH") != nullptr;
-        if (show) std::fprintf(stderr, "worth %s at %u: work %d islands %d, calls it ends at %d\n", f.name.c_str(), ins[0].at, work, islands, endingCalls);
+        if (show) std::fprintf(stderr, "worth %s at %u: work %d islands %.2f, calls it ends at %d%s\n", f.name.c_str(), ins[0].at, work, islands, endingCalls,
+                                    counting ? " (counting)" : "");
         // At least four steps of its own for each such call (fib 3: slower; Canvas.fillTurned 6
         // and Image.of 4: quicker, by 8% and 5% of fillTurned and drawPicture).
         // A function a call from native code may enter (2026-12-03, toww's maybeLogModeSwitch: four steps, a log line

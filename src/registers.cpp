@@ -723,7 +723,11 @@ private:
                 if (!notes_) break;
                 [[fallthrough]];
             case Op::SetLocal: {
-                if (a > 255) break;
+                // (A slot the VM's top has not reached yet, its value noted (2026-12-04: `var x = 0.0` then `x = 0.0`,
+                // the first a constant not yet pushed): as the stack code has it, every value noted pushed first; moved
+                // there, the VM's top stayed below it, and the next value pushed failed the function's translation, its
+                // loops all stack code, 2.7 ms to 16.)
+                if (a > 255 || a >= top_) break;
                 beforeWrite(a);
                 const Entry value = stack_.back();
                 move(a, noted(value) ? value : Entry{Entry::Local, static_cast<uint16_t>(depth - 1)});
