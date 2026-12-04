@@ -196,6 +196,13 @@ internal class __PyCtx(val scope : PyScope, val parent : __PyCtx?) {
   var typedInit : Map<string, PyStmt>? = null
 }
 
+// A plain def in view (the Snippy speed plan, parts 3 and 10): its WinterWolf function, the variable
+// that holds the function the def made, its parameters' names in order, how many of them are
+// positional only and how many positional, and for each the variable that holds its default, made
+// when the def ran (null where it has none).
+internal class __PyDefInView(val ww : string, val made : string, val params : List<string>, val posonly : int, val positional : int,
+                             val defaults : List<string?>)
+
 class PyTranslator(val tree : PyModule, val scopes : PyScopes, val path : string, val main : bool, val script : bool = false,
                    val exposed : string = "") {
   private val out = StringBuilder()
@@ -206,11 +213,11 @@ class PyTranslator(val tree : PyModule, val scopes : PyScopes, val path : string
   private val prologue : open List<string> = []
   private val hoisted : open Map<string, string> = {:}
   // The defs in view (the Snippy speed plan, part 3): for each statement list being translated,
-  // innermost last, the plain defs it has made so far, by the variable each binds (directKey),
-  // each with its WinterWolf function, the variable that holds the function the def made, and its
-  // parameters' count. A call of the variable that gives just that many arguments by position
-  // calls the WinterWolf function itself while the variable holds what the def made.
-  private val defsInView : open List<open Map<string, Triple<string, string, int>>> = []
+  // innermost last, the plain defs it has made so far, by the variable each binds (directKey). A
+  // call of the variable whose arguments fill the def's parameters, by position and by name, the
+  // rest having defaults, calls the WinterWolf function itself while the variable holds what the
+  // def made (directCall).
+  private val defsInView : open List<open Map<string, __PyDefInView>> = []
   // The Snippy files it imports, each by the name WinterWolf's import gives it.
   private val imports : open Map<string, string> = {:}
   // The Python names of the bodies made as lambdas (class bodies, decorated functions, generator
@@ -726,45 +733,80 @@ class PyTranslator(val tree : PyModule, val scopes : PyScopes, val path : string
     else -> false
   }
 
-  // A call of `name` that calls its def's WinterWolf function itself, where a plain def of it with
-  // that many parameters is in view (the Snippy speed plan, part 3); null where none is. The
-  // variable is compared with what the def made before the arguments are worked out, as Python
-  // works out what it calls first; any other value is called as before.
+  // A call of `name` that calls its def's WinterWolf function itself, where a plain def of it is in
+  // view whose parameters the call's arguments fill, by position and by name, those not given
+  // having defaults (the Snippy speed plan, parts 3 and 10); null where none is. The variable is
+  // compared with what the def made before the arguments are worked out, as Python works out what
+  // it calls first; any other value is called as before. A default is the variable the def put it
+  // in, while no function's __defaults__ or __kwdefaults__ has been set (pyDefaultsChanged).
   private fun directCall(c : PyCall, name : string) : string? {
     if (annFr != null or typeOverride.any { name in it.keys }) { return null }
+    if (c.args.any { it is PyStarred } or c.keywords.any { it.arg == null }) { return null }
     val key = directKey(name)
     if (key == null) { return null }
-    var found : Triple<string, string, int>? = null
+    var found : __PyDefInView? = null
     var i = defsInView.size - 1
     while (i >= 0 and found == null) {
       found = defsInView[i][key!!]
       i -= 1
     }
-    if (found == null or found!!.third != c.args.size) { return null }
-    val ww = found!!.first
-    val made = found!!.second
-    val count = found!!.third
+    if (found == null) { return null }
+    val d = found!!
+    if (c.args.size > d.positional) { return null }
+    // For each parameter, the place of its argument in the call as written, or -1 where it is not
+    // given. A name not among the parameters, given twice, or positional only: as before (the error).
+    val from : open List<int> = []
+    for p in 0..<d.params.size { from.add(p < c.args.size ? p : -1) }
+    for (k, kw) in c.keywords.withIndex() {
+      val p = d.params.indexOf(kw.arg!!)
+      if (p < d.posonly or from[p] >= 0) { return null }
+      from[p] = c.args.size + k
+    }
+    var usesDefault = false
+    var inOrder = true
+    var last = -1
+    for p in 0..<d.params.size {
+      if (from[p] < 0) {
+        if (d.defaults[p] == null) { return null }
+        usesDefault = true
+      } else {
+        if (from[p] < last) { inOrder = false }
+        last = from[p]
+      }
+    }
+    val written : List<PyExpr> = c.args + c.keywords.map { it.value }
     val raw = cx.scope.resolve(name).ww!!
     val fn = ex(c.func)
-    val args = c.args.map { ex(it) }
+    val values = written.map { ex(it) }
+    val count = c.args.size
+    val site = c.keywords.isEmpty() ? "" : kwSite(c)
     val callAs = { f : string, a : List<string> ->
-      count <= 4 ? "pyCall$count($f${a.map { ", " + it }.join("")})" : "pyCallKw($f, pyNewList([${a.join(", ")}]), [])"
+      c.keywords.isEmpty() and count <= 4 ? "pyCall$count($f${a.map { ", " + it }.join("")})"
+                                          : c.keywords.isEmpty() ? "pyCallKw($f, pyNewList([${a.join(", ")}]), [])"
+                                                                 : kwCall(site, f, a)
     }
-    var size = 0
-    for a in args { size += a.size }
     // A call of the function it is in is kept from being a call of itself to ww (pyDo): ww would
     // make `return f(n + 1)` a loop (D29), and Python's recursion runs out of stack.
-    val direct = { a : List<string> -> cx.wwFun == ww ? "pyDo { $ww(${a.join(", ")}) }" : "$ww(${a.join(", ")})" }
-    if (c.args.all { repeatable(it) } and size < 400) {
-      return "($raw === $made ? ${direct(args)} : ${callAs(fn, args)})"
+    val direct = { a : List<string> ->
+      val parts : open List<string> = []
+      for p in 0..<d.params.size { parts.add(from[p] >= 0 ? a[from[p]] : d.defaults[p]!!) }
+      cx.wwFun == d.ww ? "pyDo { ${d.ww}(${parts.join(", ")}) }" : "${d.ww}(${parts.join(", ")})"
     }
+    val check = usesDefault ? "$raw === ${d.made} and !pyDefaultsChanged" : "$raw === ${d.made}"
+    var size = 0
+    for v in values { size += v.size }
+    // Arguments written in the parameters' order, that may be written twice: in place, in both ways.
+    if (inOrder and written.all { repeatable(it) } and size < 400) {
+      return "($check ? ${direct(values)} : ${callAs(fn, values)})"
+    }
+    // Else each worked out once, in the order written, after the check.
     val id = next()
-    val names : open List<string> = []
-    for k in 0..<args.size { names.add("a${k}_$id") }
+    val temps : open List<string> = []
+    for k in 0..<values.size { temps.add("a${k}_$id") }
     val sb = StringBuilder()
-    sb.append("pyDo { val d$id = $raw === $made; val f$id : any? = d$id ? null : $fn; ")
-    for (k, a) in args.withIndex() { sb.append("val ${names[k]} : any? = $a; ") }
-    sb.append("d$id ? ${direct(names)} : ${callAs("f$id", names)} }")
+    sb.append("pyDo { val d$id = $check; val f$id : any? = d$id ? null : $fn; ")
+    for (k, v) in values.withIndex() { sb.append("val ${temps[k]} : any? = $v; ") }
+    sb.append("d$id ? ${direct(temps)} : ${callAs("f$id", temps)} }")
     return sb.toString()
   }
 
@@ -1371,7 +1413,9 @@ class PyTranslator(val tree : PyModule, val scopes : PyScopes, val path : string
     val ps = paramList(s.args)
     val flags = (f.isGenerator ? 1 : 0) + (f.isCoroutine ? 2 : 0)
     val sp = spec(s.name, f, s.args, s.line, flags)
-    val dflt = defaults(s.args)
+    val keepsDefaults = decorators.isEmpty() and ps.size <= 6 and s.args.vararg == null and s.args.kwarg == null and
+                        directKey(s.name) != null
+    var dflt = keepsDefaults ? "" : defaults(s.args)
     val many = ps.size > 6
     val outer = cx
     val inner = innerCtx(f)
@@ -1385,11 +1429,38 @@ class PyTranslator(val tree : PyModule, val scopes : PyScopes, val path : string
     if (decorators.isEmpty()) {
       // A local function, named for the traceback: f12_name.
       val ww = (f.isGenerator or f.isCoroutine ? "m" : "f") + "${id}_${pyMangle(s.name)}"
-      // Called directly where it is in view (directCall), with its parameters all given by position.
-      val key = many or s.args.vararg != null or s.args.kwarg != null or s.args.kwonlyargs.isNotEmpty() ? null : directKey(s.name)
+      // Called directly where it is in view (directCall); its defaults each kept in a variable of its
+      // own, set where Python works them out, as the def runs.
+      val key = many or s.args.vararg != null or s.args.kwarg != null ? null : directKey(s.name)
+      var keptDefaults : List<string>? = null
       if (key != null) {
         emit("var k$id : any? = pyNoDef")
-        defsInView[defsInView.size - 1][key!!] = Triple(ww, "k$id", ps.size)
+        val positional = s.args.posonlyargs.size + s.args.args.size
+        val held : open List<string?> = []
+        val sets : open List<string> = []
+        for p in 0..<ps.size {
+          var dv : PyExpr? = null
+          if (p < positional) {
+            val j = p - (positional - s.args.defaults.size)
+            if (j >= 0) { dv = s.args.defaults[j] }
+          } else {
+            dv = s.args.kwDefaults[p - positional]
+          }
+          if (dv == null) { held.add(null) } else {
+            emit("var kd${id}_$p : any? = null")
+            held.add("kd${id}_$p")
+            sets.add("kd${id}_$p = ${ex(dv!!)}")
+          }
+        }
+        keptDefaults = sets
+        defsInView[defsInView.size - 1][key!!] = __PyDefInView(ww, "k$id", ps.map { it.arg }, s.args.posonlyargs.size, positional, held)
+        val pos : open List<string> = []
+        val kw : open List<string> = []
+        for p in 0..<ps.size {
+          if (held[p] == null) { continue }
+          if (p < positional) { pos.add(held[p]!!) } else { kw.add(wwString(ps[p].arg)); kw.add(held[p]!!) }
+        }
+        dflt = (pos.isEmpty() ? "null" : "pyNewList([${pos.join(", ")}])") + ", " + (kw.isEmpty() ? "null" : "pyKwDefaults([${kw.join(", ")}])")
       }
       open("fun $ww(${paramText(f, ps, many)}) : any?")
       cx = inner
@@ -1405,6 +1476,7 @@ class PyTranslator(val tree : PyModule, val scopes : PyScopes, val path : string
       if (tpVars.isNotEmpty()) { made = "pyTypeParamsOf($made, $tpList)" }
       if (doc != null) { made = "pyDoc($made, ${wwString(doc!!)})" }
       if (key != null) {
+        for set in keptDefaults!! { emit(set) }
         emit("k$id = $made")
         made = "k$id"
       }
@@ -2358,6 +2430,20 @@ class PyTranslator(val tree : PyModule, val scopes : PyScopes, val path : string
         return "${direct!!.first}(${argText.join(", ")})"
       }
     }
+    // A method called with arguments by keyword, up to four values (the Snippy speed plan, part 10).
+    if (f is PyAttribute and c.keywords.isNotEmpty() and c.args.none { it is PyStarred } and c.keywords.all { it.arg != null } and
+        c.args.size + c.keywords.size <= 4) {
+      val a = f as PyAttribute
+      val obj = ex(a.value)
+      val values : open List<string> = c.args.map { ex(it) }.toOpenList()
+      for k in c.keywords { values.add(ex(k.value)) }
+      val count = values.size
+      while (values.size < 4) { values.add("null") }
+      // The method looked up before the arguments are worked out, as Python does.
+      val id = next()
+      return "pyDo { val o$id : any? = $obj; val m$id : any? = pyKwMethod(o$id, ${site(a.attr)}); " +
+             "pyCallKwM(${kwSite(c)}, o$id, m$id, $count, ${values.join(", ")}) }"
+    }
     if (plain and f is PyAttribute and c.args.size <= 3) {
       val a = f as PyAttribute
       val rest = c.args.map { ", " + ex(it) }.join("")
@@ -2367,7 +2453,7 @@ class PyTranslator(val tree : PyModule, val scopes : PyScopes, val path : string
       if (quick != null) { return "$quick(${ex(a.value)}, ${site(a.attr)}$rest)" }
       return "pyCallM${c.args.size}I(${ex(a.value)}, ${site(a.attr)}$rest)"
     }
-    if (plain and f is PyName) {
+    if (f is PyName) {
       val direct = directCall(c, (f as PyName).id)
       if (direct != null) { return direct!! }
     }
@@ -2383,14 +2469,26 @@ class PyTranslator(val tree : PyModule, val scopes : PyScopes, val path : string
     }
     if (c.args.none { it is PyStarred } and c.keywords.all { it.arg != null }) {
       val values = c.args.map { ex(it) } + c.keywords.map { ex(it.value) }
-      val names = c.keywords.map { wwString(it.arg!!) }.join(", ")
-      return "pyCallKw($fn, pyNewList([${values.join(", ")}]), [$names])"
+      return kwCall(kwSite(c), fn, values)
     }
     val kw : open List<string> = []
     for k in c.keywords {
       if (k.arg == null) { kw.add("null"); kw.add(ex(k.value)) } else { kw.add(wwString(k.arg!!)); kw.add(ex(k.value)) }
     }
     return "pyCallEx($fn, ${args(c.args)}, pyNewList([${kw.join(", ")}]))"
+  }
+
+  // A call with arguments by keyword at the site `site`: pyCallKwQ for up to four values.
+  private fun kwCall(site : string, fn : string, values : List<string>) : string {
+    if (values.size > 4) { return "pyCallKwS($site, $fn, pyNewList([${values.join(", ")}]))" }
+    val padded : open List<string> = values.toOpenList()
+    while (padded.size < 4) { padded.add("null") }
+    return "pyCallKwQ($site, $fn, ${values.size}, ${padded.join(", ")})"
+  }
+
+  // A call site's PyKwSite (pyCallKwS), made once with the module.
+  private fun kwSite(c : PyCall) : string {
+    return hoist("kw:" + next()) { "PyKwSite([${c.keywords.map { wwString(it.arg!!) }.join(", ")}])" }
   }
 
   private fun lambda(e : PyLambda) : string {

@@ -469,6 +469,10 @@ class PySpec(val name : string, val qualname : string, val module : string, val 
   val isGenerator : bool get() => (flags & 1) != 0
 }
 
+// Set once any function's __defaults__ or __kwdefaults__ is: a def's call in view then takes its
+// defaults from the function, not the variables the def put them in (the Snippy speed plan, part 10).
+var pyDefaultsChanged = false
+
 // A Snippy function: a WinterWolf function of as many parameters as it has (the *args a tuple,
 // the **kwargs a dict, in their places), with Python's ways of calling it on top.
 abstract class PyFunction(val spec : PySpec, var defaults : List<any?>?, var kwdefaults : Map<string, any?>?) : PyCallable() {
@@ -791,6 +795,191 @@ fun pyCall4(f : any?, a : any?, b : any?, c : any?, d : any?) : any? =>
 fun pyCallV(f : any?, args : List<any?>, kwnames : List<string>?) : any? =>
   f is PyCallable ? (f as PyCallable).callv(args, kwnames) : pyCallObject(f, args, kwnames)
 fun pyCallKw(f : any?, values : List<any?>, names : List<string>) : any? => pyCallV(f, values, names)
+
+// A call site with arguments by keyword (the Snippy speed plan, part 10): how it bound the last
+// function it called, kept while the next is of the same def with the same defaults. For each
+// parameter, where its value comes from: >= 0 the argument there, -1 its default (in fill), -2
+// the bound method's self.
+class PyKwSite(val names : List<string>) {
+  var spec : PySpec? = null
+  var defaults : List<any?>? = null
+  var kwdefaults : Map<string, any?>? = null
+  var shift = 0
+  var from : List<int> = []
+  var fill : List<any?> = []
+}
+
+// A call of `f` with `values`, the last site.names.size of them by keyword: a function, or a
+// method bound to one, with the parameters bound as the site bound them last; anything else, or
+// what does not fit (Python's errors), as pyCallKw.
+fun pyCallKwS(site : PyKwSite, f : any?, values : List<any?>) : any? {
+  if (f is PyFunction) { return __pyCallKwSite(site, f as PyFunction, f, values, 0, null) }
+  if (f is PyMethod and (f as PyMethod).function is PyFunction) {
+    val m = f as PyMethod
+    return __pyCallKwSite(site, m.function as PyFunction, f, values, 1, m.self)
+  }
+  return pyCallV(f, values, site.names)
+}
+
+internal fun __pyCallKwSite(site : PyKwSite, f : PyFunction, called : any?, values : List<any?>, shift : int, self : any?) : any? {
+  if (site.spec !== f.spec or site.defaults !== f.defaults or site.kwdefaults !== f.kwdefaults or site.shift != shift) {
+    if (!__pyKwSiteLearn(site, f, values.size, shift)) { return pyCallV(called, values, site.names) }
+  }
+  val from = site.from
+  val slots : open List<any?> = []
+  for i in 0..<from.size {
+    val k = from[i]
+    slots.add(k >= 0 ? values[k] : k == -1 ? site.fill[i] : self)
+  }
+  return f.invoke(slots)
+}
+
+// pyCallKwS of up to four values, given one by one (`count` of them, the rest null), with no list
+// made for them or for the parameters: a function, a method bound to one, or a plain class whose
+// __init__ is one.
+fun pyCallKwQ(site : PyKwSite, f : any?, count : int, a0 : any?, a1 : any?, a2 : any?, a3 : any?) : any? {
+  if (f is PyFunction) {
+    val r = __pyKwRun(site, f as PyFunction, 0, null, count, a0, a1, a2, a3)
+    if (r !== pyUnbound) { return r }
+  } else if (f is PyMethod) {
+    val m = f as PyMethod
+    if (m.function is PyFunction) {
+      val r = __pyKwRun(site, m.function as PyFunction, 1, m.self, count, a0, a1, a2, a3)
+      if (r !== pyUnbound) { return r }
+    }
+  } else if (f is PyType) {
+    val cls = f as PyType
+    val i = cls.plainInitEpoch == __pyTypeEpoch ? cls.plainInit : pyPlainInit(cls)
+    if (i is PyFunction) {
+      val o = PyObject(cls)
+      val r = __pyKwRun(site, i as PyFunction, 1, o, count, a0, a1, a2, a3)
+      if (r !== pyUnbound) {
+        if (r !== null) { __pyInitGave(r) }
+        return o
+      }
+    }
+  }
+  val values : open List<any?> = []
+  if (count > 0) { values.add(a0) }
+  if (count > 1) { values.add(a1) }
+  if (count > 2) { values.add(a2) }
+  if (count > 3) { values.add(a3) }
+  return pyCallKwS(site, f, values)
+}
+
+// What o.name(...) with arguments by keyword calls, looked up before they are worked out, as
+// Python looks it up: the class's own function where the attribute site finds it (pyCallKwM calls
+// it with o as self, no bound method made); else the attribute's value, a function in a PyKwPlain
+// (a staticmethod's, or one an object holds), so that it is called as it is.
+fun pyKwMethod(o : any?, at : PyAttrSite) : any? {
+  if (o is PyObject) {
+    val f = __pySiteMethod(o as PyObject, at)
+    if (f != null) { return f }
+  }
+  val v = pyGetAttr(o, at.name)
+  return v is PyFunction ? PyKwPlain(v as PyFunction) : v
+}
+
+class PyKwPlain(val f : PyFunction)
+
+// A call of what pyKwMethod found on `o`, up to four values, the last site.names.size by keyword.
+fun pyCallKwM(site : PyKwSite, o : any?, m : any?, count : int, a0 : any?, a1 : any?, a2 : any?, a3 : any?) : any? {
+  if (m is PyFunction) {
+    val r = __pyKwRun(site, m as PyFunction, 1, o, count, a0, a1, a2, a3)
+    if (r !== pyUnbound) { return r }
+    return pyCallKwQ(site, PyMethod(m, o), count, a0, a1, a2, a3)
+  }
+  return pyCallKwQ(site, m is PyKwPlain ? (m as PyKwPlain).f : m, count, a0, a1, a2, a3)
+}
+
+// fn's code run with its parameters bound as the site binds them (`self` first where shift is 1);
+// pyUnbound where they do not fit (the call then goes the long way, for Python's error).
+internal fun __pyKwRun(site : PyKwSite, fn : PyFunction, shift : int, self : any?, count : int, a0 : any?, a1 : any?, a2 : any?,
+                       a3 : any?) : any? {
+  if (!(site.spec === fn.spec and site.defaults === fn.defaults and site.kwdefaults === fn.kwdefaults and site.shift == shift) and
+      !__pyKwSiteLearn(site, fn, count, shift)) {
+    return pyUnbound
+  }
+  val n = site.from.size
+  if (n > 6) { return pyUnbound }
+  val p0 = n > 0 ? __pyKwPick(site, 0, a0, a1, a2, a3, self) : null
+  val p1 = n > 1 ? __pyKwPick(site, 1, a0, a1, a2, a3, self) : null
+  val p2 = n > 2 ? __pyKwPick(site, 2, a0, a1, a2, a3, self) : null
+  val p3 = n > 3 ? __pyKwPick(site, 3, a0, a1, a2, a3, self) : null
+  val p4 = n > 4 ? __pyKwPick(site, 4, a0, a1, a2, a3, self) : null
+  val p5 = n > 5 ? __pyKwPick(site, 5, a0, a1, a2, a3, self) : null
+  return when (fn) {
+    is PyFunction0 -> (fn as PyFunction0).code()
+    is PyFunction1 -> (fn as PyFunction1).code(p0)
+    is PyFunction2 -> (fn as PyFunction2).code(p0, p1)
+    is PyFunction3 -> (fn as PyFunction3).code(p0, p1, p2)
+    is PyFunction4 -> (fn as PyFunction4).code(p0, p1, p2, p3)
+    is PyFunction5 -> (fn as PyFunction5).code(p0, p1, p2, p3, p4)
+    is PyFunction6 -> (fn as PyFunction6).code(p0, p1, p2, p3, p4, p5)
+    else -> pyUnbound
+  }
+}
+
+internal inline fun __pyKwPick(site : PyKwSite, i : int, a0 : any?, a1 : any?, a2 : any?, a3 : any?, self : any?) : any? {
+  val k = site.from[i]
+  return when (k) {
+    0 -> a0
+    1 -> a1
+    2 -> a2
+    3 -> a3
+    -1 -> site.fill[i]
+    else -> self
+  }
+}
+
+// How a call of `count` values (the site's names the last of them), `shift` more before them (a
+// bound method's self), binds f's parameters; false where it does not fit at once (pyBind then
+// says why, or *args and **kwargs take part).
+internal fun __pyKwSiteLearn(site : PyKwSite, f : PyFunction, count : int, shift : int) : bool {
+  val sp = f.spec
+  if (sp.hasVarargs or sp.hasKwargs) { return false }
+  val nkw = site.names.size
+  val npos = count - nkw + shift
+  val positional = sp.positional
+  val total = positional + sp.kwonly
+  if (npos > positional) { return false }
+  val from : open List<int> = []
+  val fill : open List<any?> = []
+  for i in 0..<total {
+    from.add(i < npos ? i - shift : -3)
+    fill.add(null)
+  }
+  if (shift > 0) { from[0] = -2 }
+  for (j, k) in site.names.withIndex() {
+    val at = sp.params.indexOf(k)
+    if (at < sp.posonly or at >= total or from[at] != -3) { return false }
+    from[at] = npos - shift + j
+  }
+  val d = f.defaults
+  val ndef = d == null ? 0 : d!!.size
+  for i in 0..<total {
+    if (from[i] != -3) { continue }
+    if (i < positional) {
+      val di = i - (positional - ndef)
+      if (di < 0) { return false }
+      fill[i] = d!![di]
+    } else {
+      val kd = f.kwdefaults
+      if (kd == null) { return false }
+      val v = kd!![sp.params[i], default = pyUnbound]
+      if (v === pyUnbound) { return false }
+      fill[i] = v
+    }
+    from[i] = -1
+  }
+  site.spec = sp
+  site.defaults = f.defaults
+  site.kwdefaults = f.kwdefaults
+  site.shift = shift
+  site.from = from
+  site.fill = fill
+  return true
+}
 
 // A call with *args and **kwargs among the arguments: `pos` already spread, `kw` as pairs of
 // name and value, a null name before a mapping to spread.
