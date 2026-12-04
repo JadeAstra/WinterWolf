@@ -883,6 +883,9 @@ struct FunctionProto {
     uint32_t* nativeCallMisses = nullptr;
     bool nativeCallable = false;
     std::vector<std::pair<uint16_t, uint8_t>> nativeParamChecks;
+    // Its parameters' defaults that are a constant of no object (`is8bit : bool = false`, 2026-12-04): each one's slot and
+    // value, which a call from native code giving fewer arguments puts in their place (the prologue's code for them skipped).
+    std::vector<std::pair<uint16_t, Value>> nativeDefaults;
     // And its parameters of a class's type (CHECK_PARAM, 2026-12-03): each one's slot, type (its nullable bit
     // with it) and the global its class is read from; a caller proves the argument null where that may be, or an
     // object of that very class (a subclass's call the VM's).
@@ -905,6 +908,10 @@ struct FunctionProto {
     // Whether its code was taken out of its slot for good (it left too often, or missed past the limit): a
     // caller's region counts a call that finds it so as a miss, and no region made after plans one.
     uint8_t nativeCallDropped = 0;
+    // An extension function some R_INVOKE's cache has held for an object's class (2026-12-04): its body never put in a
+    // caller's region in place of the call (a later extension of the name may come before it for that class, which
+    // drops it: VM::extensionsChange).
+    uint8_t nativeCachedExtension = 0;
     // The classes each method call met (emitter plan part 7.1), by its cache's number (R_INVOKE's):
     // up to four classes' numbers (ObjClass::callId, 1 to 32767), 16 bits each from bit 0, bit 63 a
     // mark that a fifth came; and how often each was met where the cache missed, 16 bits each (at

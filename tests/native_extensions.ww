@@ -1,0 +1,100 @@
+// Calls native code makes itself that it left to the VM before (2026-12-04, toww's main loop: `op.execute(vm)` of many
+// classes, `vm.regs.readL(ctx.is32BitOp, reg)`, `ctx.opWidth()`, `flags.aux = ...`, `PARITY[res & 0xFF]`): an extension
+// function of an object's class (a base class's, a subclass's own, one for every value), a bare member read inside one, a
+// parameter's default given by the caller, a property's setter, an item of a global List<bool>, an int field returned
+// where the function says int, and a method whose parameter is of a class's type, called through a table of many classes.
+// Also small callees whose bodies write a field or a list item, put in place (Regs.write32, Flags.note); a member of the
+// extension's receiver called bare (read32 in Regs.readL), on an object of a subclass (Wide.readL); and a global read in a
+// class's private method put in place in its getters (ODD in Flags.current).
+val ODD : List<bool> = List<bool>(256) { it % 2 == 1 }
+
+class Ctx(val wide : bool)
+class Regs {
+  val gpr : open List<int> = List<int>(8) { 0 }
+  fun read32(r : int) : int => gpr[r]
+  fun write32(r : int, v : int) { gpr[r] = v & 0xFFFFFFFF }
+}
+class Wide : Regs()
+
+fun Regs.readL(wide : bool, r : int) : int => wide ? read32(r) : read32(r) & 0xFFFF
+fun Regs.writeL(wide : bool, r : int, v : int) { if wide { write32(r, v) } else { write32(r, (read32(r) & 0xFFFF0000) | (v & 0xFFFF)) } }
+fun Wide.readL(wide : bool, r : int) : int => read32(r)
+fun Ctx.width(byte : bool = false) : int => byte ? 8 : wide ? 32 : 16
+fun <T> T.twice() : string => "$this$this"
+
+class Flags {
+  private var _value = 2
+  private var pending = 0
+  fun note(v : int) { pending = v }
+  private fun current() : int {
+    if pending == 0 { return _value }
+    return _value | (ODD[pending & 0xFF] ? 4 : 0)
+  }
+  var aux : bool
+    get() => (current() & 16) != 0
+    set(v) {
+      val cur = current()
+      pending = 0
+      _value = v ? cur | 16 : cur & ~16 & 0xFFFFFFFF
+    }
+  var value : int
+    get() => current()
+    set(v) { pending = 0; _value = v }
+}
+
+class Machine {
+  val regs = Regs()
+  val wide = Wide()
+  val flags = Flags()
+}
+
+class Op { fun execute(m : Machine) : int => 0 }
+class IncOp(val ctx : Ctx, val r : int) : Op() {
+  override fun execute(m : Machine) : int {
+    val old = m.regs.readL(ctx.wide, r)
+    val res = old + 1
+    m.regs.writeL(ctx.wide, r, res)
+    m.flags.note(res)
+    m.flags.aux = ((old ^ res) & 0x10) != 0
+    return ctx.width()
+  }
+}
+class DecOp(val ctx : Ctx, val r : int) : Op() {
+  override fun execute(m : Machine) : int {
+    val old = m.regs.readL(ctx.wide, r)
+    m.regs.writeL(ctx.wide, r, old - 1)
+    m.flags.value = m.flags.value + 1
+    return ctx.width(true)
+  }
+}
+class WideOp(val r : int) : Op() {
+  override fun execute(m : Machine) : int {
+    m.wide.write32(r, m.wide.readL(false, r) + 70000)
+    return m.flags.aux ? 1 : 2
+  }
+}
+class AddOp(val k : int) : Op() {
+  override fun execute(m : Machine) : int {
+    m.regs.write32(0, m.regs.read32(0) + k)
+    return k
+  }
+}
+class TwiceOp : Op() {
+  override fun execute(m : Machine) : int => 3.twice().size
+}
+class NopOp : Op() {
+  override fun execute(m : Machine) : int => m.flags.value & 7
+}
+
+fun run(ops : List<Op>, m : Machine, rounds : int) : int {
+  var s = 0
+  for r in 0..<rounds {
+    for op in ops { s += op.execute(m) }
+  }
+  return s
+}
+
+val m = Machine()
+val ops : List<Op> = [IncOp(Ctx(true), 1), DecOp(Ctx(false), 2), WideOp(3), AddOp(5), TwiceOp(), NopOp(), IncOp(Ctx(false), 4)]
+val s = run(ops, m, 20000)
+print("$s ${m.regs.read32(0)} ${m.regs.read32(1)} ${m.regs.read32(2)} ${m.wide.read32(3)} ${m.regs.read32(4)} ${m.flags.value} ${m.flags.aux}")   // expect: 1386250 100000 20000 45536 1400000000 20000 22 true

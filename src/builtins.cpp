@@ -495,6 +495,7 @@ void registerGlobals(VM& vm) {
             throw vm.runtimeError(Thrown::IllegalArgumentException, "__addExtendField takes a class and a field's name");
         ObjClass* cls = asClass(args[0]);
         ObjString* name = asString(args[1]);
+        vm.extensionsChange(cls, name);
         if (cls->extendFields.find(name) == nullptr) cls->extendFields.set(name, args[2]);
         return Value::null();
     });

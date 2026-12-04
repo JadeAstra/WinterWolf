@@ -3251,6 +3251,13 @@ private:
             emit(Op::GetProp, stringConstant(name));
             return;
         }
+        // The same of an extension function's own receiver (2026-12-04: toww's `fun OpContext.opWidth(...)`, whose
+        // `is32BitOp` each call left its native code).
+        if (implicitSlots_.empty() && frame_ == nullptr && fs_->isExtension && session_.checker != nullptr && session_.checker->readsInnermostReceiver(at)) {
+            emitGet("this", at);
+            emit(Op::GetProp, stringConstant(name));
+            return;
+        }
 
         const ClassSide side = classSide();
         if (side != ClassSide::None) {
@@ -3278,7 +3285,9 @@ private:
                 return;
             }
             if (emitOuterStatic(name, at)) return;
-            if (mayBeMember(side)) {
+            // A type's name a global has is that global, here as in a lambda below (2026-12-04: a
+            // parameter's class read as GET_IMPLICIT left the method not callable from native code).
+            if (mayBeMember(side) && !(typeName_ && findGlobal(name, at, true) != nullptr)) {
                 emitImplicit(Op::GetImplicit, name);
                 return;
             }
@@ -3287,7 +3296,11 @@ private:
         }
 
         // A type's name, where a global has it, is that global: no object has a type as a member.
-        if (namesFromReceiver() && !globalPastReceiver(at) && !(typeName_ && findGlobal(name, at, true) != nullptr)) {
+        // (Nor where the receiver is a closed class's own `this`, as in its methods compiled alone, mayBeMember: a
+        // member's body copied in place, 2026-12-04, toww's `PARITY[res & 0xFF]` in EFlags' private method inlined
+        // into its getters, GET_IMPLICIT, which native code leaves to the VM.)
+        if (namesFromReceiver() && !globalPastReceiver(at) && !(typeName_ && findGlobal(name, at, true) != nullptr) &&
+            !(side == ClassSide::Instance && !mayBeMember(side))) {
             // Not a variable of the lambda or of anything around it: a member of the object
             // the lambda runs on, if that has one by this name, and otherwise a global.
             const int slot = resolveGlobal(name, at)->slot;
@@ -8363,6 +8376,20 @@ private:
             return true;
         }
         if (!member && !(side == ClassSide::None ? namesFromReceiver() : mayBeMember(side))) return false;
+
+        // A public method of an extension function's own receiver, as the checker found: called on it, as
+        // `this.name(...)` (2026-12-04: toww's `read32(r)` in `fun Regs.readL`, INVOKE_IMPLICIT, which native code
+        // leaves to the VM).
+        if (implicitSlots_.empty() && frame_ == nullptr && fs_->isExtension && session_.checker != nullptr && session_.checker->callsOwnReceiver(e)) {
+            emitGet("this", callee);
+            compileArgs(e.args);
+            emitCallPrelude(e, argc + 1);
+            line_ = e.line;
+            emit(Op::Invoke, stringConstant(calledName(e, name)));
+            emitByte(argc);
+            emitExternalResult(e);
+            return true;
+        }
 
         emit(Op::Null);  // where the object, or the function, is put when the call is made
         compileArgs(e.args);

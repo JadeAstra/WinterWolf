@@ -1403,6 +1403,53 @@ const Value* VM::findExtension(Value receiver, const ObjString* name) const {
     return found == nullptr || inReach(found, name) ? found : findExtensionOf<true>(receiver, name);
 }
 
+void VM::extensionsChange(ObjClass* target, const ObjString* name) {
+    if (extensionNamesCached_.empty()) return;
+    std::vector<std::string> names;
+    if (name == nullptr) names.assign(extensionNamesCached_.begin(), extensionNamesCached_.end());
+    else if (extensionNamesCached_.count(name->utf8()) != 0) names.push_back(name->utf8());
+    if (names.empty()) return;
+    for (const std::string& n : names) extensionNamesCached_.erase(n);
+    // Every extension of those names a cache held, wherever it was added: taken from native code (its calls the VM's).
+    auto drop = [&](const Table& table) {
+        for (uint32_t i = 0; i < table.capacity(); i++) {
+            const Table::Entry& e = table.entries()[i];
+            if (e.key == nullptr || !e.value.isObjType(ObjType::Closure)) continue;
+            if (std::find(names.begin(), names.end(), e.key->utf8()) == names.end()) continue;
+            const ObjClosure* const closure = asClosure(e.value);
+            std::vector<const ObjClosure*> forms{closure};
+            if (closure->proto->chooser) forms.assign(static_cast<const ObjForms*>(closure)->forms.begin(), static_cast<const ObjForms*>(closure)->forms.end());
+            for (const ObjClosure* form : forms) {
+                FunctionProto& p = *const_cast<FunctionProto*>(form->proto);
+                if (p.nativeCachedExtension == 0) continue;
+                std::atomic_ref<void*>(p.nativeCallCode).store(nullptr, std::memory_order_release);
+                p.nativeCallDropped = 1;
+            }
+        }
+    };
+    drop(anyExtensions_);
+    std::vector<ObjClass*> below;
+    for (uint32_t id = 1; id < 32768; id++) {
+        ObjClass* const cls = classesByCallId[id].load(std::memory_order_acquire);
+        if (cls == nullptr) continue;
+        drop(cls->extensions);
+        bool under = target == nullptr;
+        for (const ObjClass* k = cls; k != nullptr && !under; k = k->super) {
+            if (k == target) under = true;
+            for (const ObjClass* i : k->interfaces) under = under || i == target;
+            for (const ObjClass* i : k->extendedTo) under = under || i == target;
+        }
+        if (under) below.push_back(cls);
+    }
+    // Their classes numbered anew: the place's cache of a call on one of their objects, which names the class's number,
+    // misses, and finds what the call finds now.
+    for (ObjClass* cls : below) {
+        classesByCallId[cls->callId].store(nullptr, std::memory_order_release);
+        cls->callId = ObjClass::nextCallId();
+        if (cls->callId != 0) classesByCallId[cls->callId].store(cls, std::memory_order_release);
+    }
+}
+
 // ---- extend of a built-in type (D33, G30) ----
 
 // The built-in type of a value with no class: its TypeId, or 0 for an object or a value of a
@@ -6343,6 +6390,33 @@ constexpr uint64_t kSeenGetter = 2;
 // And where it wrote no field quickly (one of a class's type, checked by the VM each time): a region leaves the write
 // to the VM too (regions.cpp, R_SET_PROP).
 constexpr uint64_t kSeenSlowWrite = 3;
+// And where it saw no field but called a setter of that name (2026-12-04): a region calls the setter in native code where it
+// may (regions.cpp, R_SET_PROP, planSetter), the classes the place met noted as a method call's.
+constexpr uint64_t kSeenSetter = 4;
+
+void VM::noteSetter(const FunctionProto& caller, uint16_t cache, std::atomic<uint64_t>* caches, const ObjClass* cls) {
+    if (caches[cache].load(std::memory_order_relaxed) == 0) caches[cache].store(kSeenSetter, std::memory_order_relaxed);
+    if (caches[cache].load(std::memory_order_relaxed) == kSeenSetter) noteCallClass(caller, cache, cls->callId);
+}
+
+void VM::cacheExtension(const FunctionProto& caller, const Value& receiver, const ObjString* name, uint16_t cache, std::atomic<uint64_t>* caches) {
+    ObjInstance* const instance = asInstance(receiver);
+    ObjClass* const cls = instance->cls;
+    // (Nothing of the class comes before it as INVOKE looks: a field, a getter, what an extend brought.)
+    if (coreId_ != 0 || instance->core != 0 || cls->callId == 0 || cls->declaredIndex.find(name) != nullptr || cls->getters.find(name) != nullptr ||
+        cls->extendMethod(name) != nullptr || cls->extendGetter(name) != nullptr || cls->extendField(name) != nullptr)
+        return;
+    const Value* extension = findExtension(receiver, name);
+    if (extension == nullptr || !extension->isObjType(ObjType::Closure) || asClosure(*extension)->proto->chooser) return;
+    ObjClosure* const closure = asClosure(*extension);
+    const uint64_t word = reinterpret_cast<uint64_t>(closure);
+    if ((word >> 48) != 0) return;
+    // (Its body never put in place: a later extension of the name drops it, extensionsChange.)
+    const_cast<FunctionProto*>(closure->proto)->nativeCachedExtension = 1;
+    extensionNamesCached_.insert(name->utf8());
+    noteCallClass(caller, cache, cls->callId);
+    caches[cache].store(word | (static_cast<uint64_t>(0x8000u | cls->callId) << 48), std::memory_order_relaxed);
+}
 
 // The size of a string, list, map or bytes, read at once; else -1.
 static inline int64_t quickSize(const Value& v) {
@@ -8494,8 +8568,9 @@ void VM::pushLeftFrames(CallFrame*& frame, Value*& base, const uint8_t*& code, c
     const uint64_t count = std::exchange(nativeLeftCount_, 0);
     static const bool traced = std::getenv("WW_TRACE_CALLS") != nullptr;
     if (traced)
-        std::fprintf(stderr, "left from under %llu native call(s), innermost %s\n", static_cast<unsigned long long>(count),
-                     count > 0 ? static_cast<const ObjClosure*>(left[0].closure)->proto->name.c_str() : "-");
+        std::fprintf(stderr, "left from under %llu native call(s), innermost %s at %u\n", static_cast<unsigned long long>(count),
+                     count > 0 ? static_cast<const ObjClosure*>(left[0].closure)->proto->name.c_str() : "-",
+                     count > 0 ? static_cast<unsigned>(left[0].out & 0xFFFFFFFFu) : 0u);
     Value* caller = base;
     for (uint64_t k = count; k-- > 0;) {
         ObjClosure* const closure = static_cast<ObjClosure*>(const_cast<void*>(left[k].closure));
@@ -8536,6 +8611,40 @@ void VM::pushLeftFrames(CallFrame*& frame, Value*& base, const uint8_t*& code, c
     if (((in.out >> 48) & 1) != 0 && proto->nativeCallMisses != nullptr && ++*proto->nativeCallMisses >= kNativeMissLimit) {
         proto->nativeCallCode = nullptr;
         proto->nativeCallDropped = 1;
+    }
+    // (Not where it left at a call of a function native code may call that has no code of its own yet: made from the VM's
+    // calls, which this leaving makes, after its first 64. Callers' regions are made before their callees', 2026-12-04:
+    // toww's IncDecRegOp.execute, EFlags.updateZSP and EFlags.current, each dropped after 65 leavings as their callees'
+    // code was being made.)
+    {
+        const uint8_t* const at = ip + kThreaded;
+        const Op op = opAt(at);
+        const uint8_t* const o = at + kOpBytes;
+        const FunctionProto* callee = nullptr;
+        if (op == Op::RCall && base[o[1]].isObjType(ObjType::Closure)) {
+            callee = asClosure(base[o[1]])->proto;
+        } else if (op == Op::RInvoke && base[o[1]].isObjType(ObjType::Instance)) {
+            const ObjClass* const cls = asInstance(base[o[1]])->cls;
+            const uint16_t name = static_cast<uint16_t>(o[10] | (o[11] << 8)), cache = static_cast<uint16_t>(o[12] | (o[13] << 8));
+            const Value* method = name < proto->constants.size() && proto->constants[name].isObjType(ObjType::String)
+                                      ? cls->methods.find(asString(proto->constants[name]))
+                                      : nullptr;
+            if (method != nullptr && method->isObjType(ObjType::Closure)) {
+                callee = asClosure(*method)->proto;
+            } else if (caches != nullptr && cache < proto->cacheCount && cls->callId != 0) {
+                const uint64_t word = caches[cache].load(std::memory_order_relaxed);  // (an extension function the place holds)
+                if ((word >> 48) == (0x8000u | cls->callId) && (word & 0xFFFFFFFFFFFFull) != 0)
+                    callee = reinterpret_cast<const ObjClosure*>(word & 0xFFFFFFFFFFFFull)->proto;
+            }
+        }
+        if (traced)
+            std::fprintf(stderr, "  at %s: callee %s callable %d dropped %d calls %u code %d\n", opName(op), callee != nullptr ? callee->name.c_str() : "-",
+                         callee != nullptr && callee->nativeCallable ? 1 : 0, callee != nullptr ? callee->nativeCallDropped : 0,
+                         callee != nullptr ? callee->nativeCalls : 0, callee != nullptr && callee->nativeCallCode != nullptr ? 1 : 0);
+        // (Its calls still counted for its region, nativeCalls: not yet made, nor refused, which would leave it so for good.)
+        if (callee != nullptr && callee->nativeCallable && callee->nativeCallDropped == 0 && callee->nativeCalls != UINT32_MAX &&
+            std::atomic_ref<void* const>(callee->nativeCallCode).load(std::memory_order_acquire) == nullptr)
+            return;
     }
     // A callee that leaves on more than one call in eight: no callee's from now on (the VM's call costs less
     // than leaving from under native code each time: toww's SystemBus.writeChanged left on every one).

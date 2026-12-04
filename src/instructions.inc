@@ -884,6 +884,9 @@ COLD(SetOwn) {
         // to the setter, which returns the value it was given.
         ObjClass* cls = asInstance(sp_[-2])->cls;
         if (const Value* setter = cls->setters.find(name)) {
+            // Noted for the regions (2026-12-04, toww's `flags.aux = ...`), as a getter's place is: a place whose cache
+            // never saw a field but called a setter, and the object's class among those it met.
+            if (caches != nullptr) noteSetter(*frame->closure->proto, static_cast<uint16_t>(cache), caches, cls);
             callClosure(asClosure(*setter), 1);
             LOAD_FRAME();
             DONE();
@@ -2123,6 +2126,7 @@ CASE(Extend) {
         if (std::find(cls->extendedTo.begin(), cls->extendedTo.end(), to) == cls->extendedTo.end())
             cls->extendedTo.push_back(to);
     };
+    extensionsChange(cls, nullptr);  // (what an extend brings comes before an extension a cache holds)
     fit(iface);
     for (ObjClass* above : iface->interfaces) fit(above);
     for (uint32_t i = 0; i < iface->methods.capacity(); i++) {
@@ -2146,6 +2150,7 @@ CASE(Bridge) {
         DONE();
     }
     if (!sp_[-2].isObjType(ObjType::Class)) throw runtimeError(Thrown::InternalError, "invalid extend");
+    extensionsChange(asClass(sp_[-2]), name);
     asClass(sp_[-2])->extendGetters.set(name, sp_[-1]);
     sp_--;
     DONE();
@@ -2159,6 +2164,7 @@ CASE(BridgeMethod) {
         extending_->methods.set(name, sp_[-1]);
     } else {
         if (!sp_[-2].isObjType(ObjType::Class)) throw runtimeError(Thrown::InternalError, "invalid extend");
+        extensionsChange(asClass(sp_[-2]), name);
         asClass(sp_[-2])->extendMethods.set(name, sp_[-1]);
     }
     sp_--;
@@ -2242,8 +2248,10 @@ CASE(Extension) {
         if (!target.isObjType(ObjType::Class))
             throw runtimeError(Thrown::IllegalArgumentException, "an extension function is added to a class or a built-in type, not to a value of type " +
                                typeName(target));
+        extensionsChange(asClass(target), name);
         addExtensionForm(asClass(target)->extensions, name, function);
     } else if (id == 0) {
+        extensionsChange(nullptr, name);
         addExtensionForm(anyExtensions_, name, function);
     } else {
         addExtensionForm(typeExtensions_[id], name, function);
@@ -3892,6 +3900,11 @@ COLD(RInvoke) {
             ip += 22;
             NEXT();
         }
+    } else if (receiver.isObjType(ObjType::Instance) && open && hasExtensions_) {
+        // An extension function of the object's class (`fun X86Registers.readL(...)`, 2026-12-04: toww's `vm.regs.readL(...)`
+        // the slow INVOKE's each time, and its caller's native code left there): kept in the place's cache as a method is
+        // (VM::cacheExtension), the next call quick; this one the slow INVOKE's.
+        cacheExtension(*frame->closure->proto, receiver, name, FAST_U16(12), caches);
     }
     ip = code + operandI32(ip + 14);
     NEXT();

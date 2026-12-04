@@ -198,6 +198,9 @@ public:
     // A bare name read as a public field or getter of the innermost object a block runs on (a `with`
     // block, an inline extension's body, a type's condition): the compiler reads it from that object.
     bool readsInnermostReceiver(const Node& name) const;
+    // A bare call, in an extension function (not a lambda), of a public method of the object it runs on: the
+    // compiler calls it on `this` (INVOKE), not looked for as the program runs (INVOKE_IMPLICIT).
+    bool callsOwnReceiver(const Node& call) const;
     // The written type of the field or global variable an assignment or ++ gives a value, for
     // the conditions of a `type ... where` it may name (D192). Null for a local, or none written.
     const TypeAnnotation* fieldWritten(const Expr& target) const;

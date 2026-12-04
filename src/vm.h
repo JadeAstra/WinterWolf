@@ -1877,8 +1877,21 @@ public:
     ObjTypeInfo* mapPartType(const ObjMap* map, int part);
     Value mapKeys(ObjMap* map);
     Value mapValues(ObjMap* map);
+    // An extension function or what an extend brings added to class `target` (null: for every value) under `name` (null:
+    // any), after some R_INVOKE's cache held an extension of that name for an object's class (2026-12-04): what calls
+    // found until now may not be what they find from now on. Each extension of the name a cache held taken from native
+    // code for good (FunctionProto::nativeCallDropped, which a planned call checks: a miss), and `target` and every
+    // class below it given new numbers (ObjClass::callId), so that no cache holds one of them.
+    void extensionsChange(ObjClass* target, const ObjString* name);
 
 private:
+    std::unordered_set<std::string> extensionNamesCached_;  // the names of the extensions R_INVOKE's caches held (extensionsChange)
+    // R_INVOKE's slow way on an object whose class has no member `name`: the extension it finds kept in cache `cache` of
+    // `caller` as a method is (the next call quick), where nothing of the class comes before it. Kept out of the
+    // instruction's own code, which the VM's speed is sensitive to the size of (2026-12-04).
+    void cacheExtension(const FunctionProto& caller, const Value& receiver, const ObjString* name, uint16_t cache, std::atomic<uint64_t>* caches);
+    // SET_PROP's call of a setter noted in cache `cache` (kSeenSetter) and the class among those the place met.
+    void noteSetter(const FunctionProto& caller, uint16_t cache, std::atomic<uint64_t>* caches, const ObjClass* cls);
     const Value* superMethod(Value super, Value self, const ObjString* name) const;
 
     // Extension functions on the built-in types, by TypeId; on null; and on every value.

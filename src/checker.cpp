@@ -5765,6 +5765,7 @@ struct Checker::Impl {
     // declared type says, and public (D192: a type's condition, `where width == 9`; a `with` block's or an inline
     // extension's body, which the compiler reads as `g.width`, 2026-12-03).
     std::unordered_set<const Node*> innermostReceiverReads;
+    std::unordered_set<const Node*> ownReceiverCalls;  // Checker::callsOwnReceiver
     // Calls of a type's name (Checker::aliasCall), and the uses of the type each stands for.
     std::unordered_map<const CallExpr*, Checker::AliasCall> aliasCalls;
     std::unordered_map<const CallExpr*, std::unique_ptr<TypeAnnotation>> aliasCallUses;
@@ -11049,6 +11050,13 @@ struct Checker::Impl {
                         Member mem = lookupMember(r, n, true);
                         // A private member is not what a bare name means in a block written outside its class.
                         if (mem.found() && hiddenHere(mem)) mem = Member{};
+                        // (An extension function's own receiver's, each public: Checker::callsOwnReceiver, 2026-12-04, toww's
+                        // `read32(r)` in `fun Regs.readL`, INVOKE_IMPLICIT, which native code leaves to the VM.)
+                        if (x == ctx && !x->isLambda && !mem.methods.empty() && silent == 0) {
+                            bool open = true;
+                            for (const FuncInfo* m : mem.methods) open = open && m->decl != nullptr && m->decl->access == kAccessWordNone;
+                            if (open) ownReceiverCalls.insert(&c);
+                        }
                         if (!mem.methods.empty()) return callFunctions(mem.methods, c, n, mem.env, nullptr, &mem.methodEnvs);
                         if (mem.field || mem.getter) return callValue(subst(mem.field ? fieldType(mem.field) : resultOf(mem.getter), mem.env), c, n);
                         std::vector<FuncInfo*> ext = findExtensions(r, n);
@@ -13372,6 +13380,7 @@ const TypeAnnotation* Checker::aliasExpansion(const TypeAnnotation& use) const {
 }
 
 bool Checker::readsInnermostReceiver(const Node& name) const { return impl_->innermostReceiverReads.count(&name) != 0; }
+bool Checker::callsOwnReceiver(const Node& call) const { return impl_->ownReceiverCalls.count(&call) != 0; }
 
 const Checker::AliasCall* Checker::aliasCall(const CallExpr& call) const {
     auto found = impl_->aliasCalls.find(&call);

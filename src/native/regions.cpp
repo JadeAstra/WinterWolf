@@ -665,6 +665,14 @@ struct Region {
         if (v->isObjType(ObjType::Iterator)) v = sourceOf(*v);
         return v != nullptr && (v->isObjType(ObjType::Map) || v->isObjType(ObjType::Set));
     }
+    // Whether the slot holds a List<bool> (packed, none null) as frameBools says, read where the region knows what it holds
+    // first (a global read, 2026-12-04: toww's `PARITY[res & 0xFF]`, which left EFlags.updateZSP each call).
+    bool knownBools(const State& s, int slot) const {
+        if (slot < 0) return false;
+        const Value* v = knownValue(s, slot);
+        const NativeSeen::List* l = v != nullptr ? listOf(*v) : nullptr;
+        return l != nullptr && l->packed && l->store == ListStore::Bools && !l->nullable;
+    }
     // Whether the frame's slot holds packed ints, floats or bools that may be null (setnullat).
     bool frameNullable(int slot) const {
         if (!frameValues(slot)) return false;
@@ -802,7 +810,25 @@ struct Region {
         // region is made again from its counts (in the one made first, weighed as such a call).
         if (many) {
             auto all = seen != nullptr ? seen->manyClassesMet.find(u16(x, 12)) : decltype(seen->manyClassesMet.end()){};
-            if (seen == nullptr || all == seen->manyClassesMet.end()) return;
+            if (seen == nullptr || all == seen->manyClassesMet.end()) {
+                if (traceCalls) std::fprintf(stderr, "no table at %s %u: the classes met not kept\n", f.name.c_str(), x.at);
+                return;
+            }
+            if (traceCalls) {
+                std::string why;
+                for (const ObjClass* cls : all->second) {
+                    const Value* found = cls->callId != 0 ? cls->methods.find(method) : nullptr;
+                    if (found == nullptr || !found->isObjType(ObjType::Closure)) {
+                        why += " " + cls->name->utf8() + ":none";
+                        continue;
+                    }
+                    const FunctionProto& p = *asClosure(*found)->proto;
+                    why += " " + cls->name->utf8() + ":" + (p.nativeCallable ? "" : "notcallable,") + (p.arity == u8(x, 4) ? "" : "arity,") +
+                           (p.nativeContextSlot > 0 ? "" : "nocontext,") + (p.nativeCallDropped == 0 ? "" : "dropped,") +
+                           (std::atomic_ref<void*>(const_cast<FunctionProto&>(p).nativeCallCode).load(std::memory_order_acquire) != nullptr ? "code" : "nocode");
+                }
+                std::fprintf(stderr, "table at %s %u, %zu classes:%s\n", f.name.c_str(), x.at, all->second.size(), why.c_str());
+            }
             // (Weighed so only where some class's method has code of its own to call: where none has, a call
             // through the table would be the VM's every time, and a loop of it as quick left to the VM; toww's
             // VirtualMachine.runFast, 2026-11-29.)
@@ -827,8 +853,19 @@ struct Region {
         // VirtualMachine.runFast 9% slower, 2026-11-29.)
         for (const ObjClass* cls : classes) {
             const Value* found = cls->methods.find(method);
-            if (found == nullptr || !found->isObjType(ObjType::Closure)) continue;
-            planFor(s, x, i, asClosure(*found), cls, 22, 18);
+            ObjClosure* callee = found != nullptr && found->isObjType(ObjType::Closure) ? asClosure(*found) : nullptr;
+            // (None: an extension function of the class, where the place's cache held one for it, as the VM's R_INVOKE
+            // finds it, 2026-12-04: toww's `vm.regs.readL(...)`. One a later extension comes before is dropped then.)
+            if (callee == nullptr && found == nullptr && cls->callId != 0) {
+                const uint64_t word = cacheSeen(u16(x, 12));
+                ObjClosure* const held = reinterpret_cast<ObjClosure*>(word & 0xFFFFFFFFFFFFull);
+                if ((word >> 48) == (0x8000u | cls->callId) && held != nullptr && held->proto->nativeCachedExtension != 0) callee = held;
+                if (traceCalls)
+                    std::fprintf(stderr, "extension at %s %u of %s: word %llx id %u%s\n", f.name.c_str(), x.at, cls->name->utf8().c_str(),
+                                 static_cast<unsigned long long>(word), static_cast<unsigned>(cls->callId), callee != nullptr ? " planned" : "");
+            }
+            if (callee == nullptr) continue;
+            planFor(s, x, i, callee, cls, 22, 18);
             if (likelyCalls.count(i) != 0) break;  // (weighed as a call: no more to plan)
         }
         // Each call in the chain but the last goes on to the next where another class came (7.3).
@@ -1025,6 +1062,18 @@ struct Region {
         if (sameReturn && returned != 0) callResults[i] = returned;
         calls[i] = call;
     }
+    // Whether each parameter of `p` past the `argc` given has a default of a constant (FunctionProto::nativeDefaults),
+    // and that default.
+    static bool defaultsCover(const FunctionProto& p, int argc) {
+        for (int slot = argc + 1; slot <= p.arity; slot++)
+            if (std::none_of(p.nativeDefaults.begin(), p.nativeDefaults.end(), [&](const auto& d) { return d.first == slot; })) return false;
+        return true;
+    }
+    static Value defaultOf(const FunctionProto& p, int slot) {
+        for (const auto& [at, v] : p.nativeDefaults)
+            if (at == slot) return v;
+        return Value::null();
+    }
     // `size`: the instruction's operands (where the VM goes on after it); `resumeAt`: its resume's.
     void planFor(const State& s, const Ins& x, int i, ObjClosure* closure, const ObjClass* cls, int size, int resumeAt) {
         if (f.nativeContextSlot <= 0) return;
@@ -1038,8 +1087,11 @@ struct Region {
         // before its first call), or this region the one made first (it counts, the first tier's, which
         // leaves at each call): the call likely one a region made again will make itself. Weighed as the
         // region's work, and come back in after; no call made here.
+        // (Fewer arguments than its parameters where each left out has a default of a constant, nativeDefaults: those put
+        // in their places, 2026-12-04, toww's `ctx.opWidth()`.)
+        const int n = argc < p.arity && defaultsCover(p, argc) ? p.arity : argc;
         if (counting || (p.run.empty() && argc == p.arity)) {
-            if (argc == p.arity && (p.run.empty() || p.nativeCallable)) {
+            if (n == p.arity && (p.run.empty() || p.nativeCallable)) {
                 likelyCalls.insert(i);
                 topsAfterCalls[i + 1] = u8(x, 2);
                 if (const uint16_t k = returnedKind(p); k != 0) callResults[i] = k;
@@ -1050,7 +1102,12 @@ struct Region {
                              likelyCalls.count(i) != 0 ? "weighed" : "not", argc, p.arity, p.run.empty() ? 0 : 1, p.nativeCallable ? 1 : 0);
             return;
         }
-        if (!p.nativeCallable || argc != p.arity || p.nativeContextSlot <= 0) return;
+        if (!p.nativeCallable || n != p.arity || p.nativeContextSlot <= 0) {
+            if (std::getenv("WW_TRACE_CALLS") != nullptr)
+                std::fprintf(stderr, "no call planned at %s %u: %s callable %d argc %d arity %d context %d\n", f.name.c_str(), x.at, p.name.c_str(),
+                             p.nativeCallable ? 1 : 0, argc, p.arity, p.nativeContextSlot);
+            return;
+        }
         for (int back = 1; back <= 2 && i - back >= 0; back++) {
             const Op before = ins[static_cast<size_t>(i - back)].op;
             if (before == Op::WithTypes || before == Op::WithDestinationAt || before == Op::WithFrameDestination || before == Op::WithPlace ||
@@ -1061,21 +1118,32 @@ struct Region {
         // way would, the call the VM's where it fails); a constant's here.
         uint8_t kinds[4] = {};
         for (const auto& [slot, type] : p.nativeParamChecks) {
-            if (slot < 1 || slot > argc) return;
-            const int k = slot - 1, xk = u8(x, 6 + k);
+            if (slot < 1 || slot > n) return;
+            const int k = slot - 1, xk = k < argc ? u8(x, 6 + k) : 0;
             const uint8_t kind = static_cast<uint8_t>(type == kTypeInt ? ValueKind::Int : type == kTypeFloat ? ValueKind::Float : ValueKind::Bool);
-            if ((flags & (1 << k)) != 0) {
+            if (k >= argc) {
+                if (static_cast<uint8_t>(defaultOf(p, slot).kind) != kind) return;
+            } else if ((flags & (1 << k)) != 0) {
                 const Value& cv = constant(xk);
                 if (static_cast<uint8_t>(cv.kind) != kind) return;
             } else {
                 // (Known to be another kind: never made, rather than always missed.)
-                const uint16_t bits = static_cast<uint16_t>(s.kind(xk).bits & ~kEntry);
-                if (bits != 0 && bits != (type == kTypeInt ? kInt : type == kTypeFloat ? kFloat : kBool)) return;
+                // (In memory, or a copy of a slot's, of no kind known: checked at the call as one of none known, 2026-12-04:
+                // toww's `vm.regs.readL(ctx.is32BitOp, reg)`, a field read.)
+                const uint16_t bits = static_cast<uint16_t>(s.kind(xk).bits & ~(kEntry | kMem | kCopy));
+                if (bits != 0 && bits != (type == kTypeInt ? kInt : type == kTypeFloat ? kFloat : kBool)) {
+                    if (std::getenv("WW_TRACE_CALLS") != nullptr)
+                        std::fprintf(stderr, "no call planned at %s %u: %s argument %d of kind %x\n", f.name.c_str(), x.at, p.name.c_str(), slot, bits);
+                    return;
+                }
                 kinds[k] = kind;
             }
         }
         ArgChecks checks;
-        if (!classChecks(s, x, p, checks)) return;
+        if (!classChecks(s, x, p, checks)) {
+            if (std::getenv("WW_TRACE_CALLS") != nullptr) std::fprintf(stderr, "no call planned at %s %u: %s class checks\n", f.name.c_str(), x.at, p.name.c_str());
+            return;
+        }
         // (Made in the analysis, for worthIt, and again in the lowering, by what each knows; kept as long as
         // the region's code is, as its steps' constants are, a few made in the analysis besides.)
         native::CallInfo* const call = new native::CallInfo;
@@ -1089,11 +1157,26 @@ struct Region {
         call->dropped = &p.nativeCallDropped;
         call->missed = static_cast<uint64_t>(x.at) | (static_cast<uint64_t>(s.top) << 32) | (uint64_t{1} << 48) | (uint64_t{1} << native::kOutClassMiss);
         call->upvalues = closure->upvalues.data();
-        call->f = u8(x, 1), call->s = u8(x, 3), call->a = u8(x, 0), call->argc = argc;
+        call->f = u8(x, 1), call->s = u8(x, 3), call->a = u8(x, 0), call->argc = n;
         call->flags = static_cast<uint8_t>(flags);
         for (int k = 0; k < argc; k++) call->x[k] = static_cast<uint8_t>(u8(x, 6 + k));
-        for (int k = 0; k < argc; k++) call->kinds[k] = kinds[k];
+        for (int k = 0; k < n; k++) call->kinds[k] = kinds[k];
         call->constants = f.constants.data();
+        if (n > argc) {
+            // (Its own constants, kept as long as the call is: those of the caller's it gives, then each default.)
+            auto* own = new std::vector<Value>;
+            for (int k = 0; k < argc; k++)
+                if ((flags & (1 << k)) != 0) {
+                    call->x[k] = static_cast<uint8_t>(own->size());
+                    own->push_back(constant(u8(x, 6 + k)));
+                }
+            for (int k = argc; k < n; k++) {
+                call->x[k] = static_cast<uint8_t>(own->size());
+                call->flags = static_cast<uint8_t>(call->flags | (1 << k));
+                own->push_back(defaultOf(p, k + 1));
+            }
+            call->constants = own->data();
+        }
         call->calleeAt = f.nativeContextSlot + kNativeContextSlots;
         call->calleeContext = p.nativeContextSlot;
         call->calleeEnd = p.nativeContextSlot + kNativeContextSlots;
@@ -1118,7 +1201,9 @@ struct Region {
     void bodyOf(FunctionProto& p, native::CallInfo* call) {
         // (Of a function called as any of its prototype, CallInfo::byProto, only one that captures nothing: the body
         // put in place reads no captured cells, which would be the very function's.)
-        if (!bodiesOn() || (call->byProto && !p.upvalues.empty())) return;
+        // (Nor an extension function's a place's cache held: a later extension may come before it, which drops it, and the
+        // call's check is then a miss; a body put in place would run on.)
+        if (!bodiesOn() || (call->byProto && !p.upvalues.empty()) || p.nativeCachedExtension != 0) return;
         std::lock_guard<std::mutex> hold(bodyLock);
         if (p.nativeBody != nullptr) {
             bodies[call] = p.nativeBody;
@@ -1185,6 +1270,78 @@ struct Region {
             callResults.erase(i);
         }
         if (calls.count(i) != 0) chains[i].push_back(call);  // (another class's getter: 7.3)
+        else calls[i] = call;
+        bodyOf(p, call);
+    }
+    // A property write whose object's class has a setter of that name (2026-12-04, toww's `flags.aux = ...`, called by the
+    // VM each time, a way out of the caller's native code), as planGetter's read: a call of the setter planned as a method's
+    // of one argument, R_SET_PROP_SS's B the object and C the value, its result (the setter's) left in S. Only where A and S
+    // are past the top after it (T), which nothing reads: the VM's instruction would also have put C in A.
+    void planSetter(const State& s, const Ins& x, int i, const ObjClass* cls, const ObjString* name) {
+        static const bool on = [] {  // (WW_NATIVE_SETTERS=0: none)
+            const char* asked = std::getenv("WW_NATIVE_SETTERS");
+            return asked == nullptr || std::string(asked) != "0";
+        }();
+        const int a = u8(x, 0), value = u8(x, 2), t = u8(x, 3), at = u8(x, 4);
+        if (!on || cls == nullptr || name == nullptr || f.nativeContextSlot <= 0 || x.op != Op::RSetPropSS || a < t || at < t) return;
+        if ((name->restricted & 1) != 0 && ((cls->accessBits >> (name->hash() & 63)) & 1) != 0) return;
+        const Value* found = cls->setters.find(name);
+        static const bool traceCalls = std::getenv("WW_TRACE_CALLS") != nullptr;
+        if (traceCalls)
+            std::fprintf(stderr, "setter at %s %u of %s.%s: %s\n", f.name.c_str(), x.at, cls->name->utf8().c_str(), name->utf8().c_str(),
+                         found == nullptr ? "none" : found->isObjType(ObjType::Closure) ? asClosure(*found)->proto->name.c_str() : "not a function");
+        if (found == nullptr || !found->isObjType(ObjType::Closure)) return;
+        ObjClosure* const closure = asClosure(*found);
+        FunctionProto& p = *const_cast<FunctionProto*>(closure->proto);
+        if (p.nativeCallDropped != 0 || p.arity != 1) {
+            if (traceCalls) std::fprintf(stderr, "no setter call: dropped %d arity %d\n", p.nativeCallDropped, p.arity);
+            return;
+        }
+        if (counting || p.run.empty()) {
+            if (p.run.empty() || p.nativeCallable) {
+                likelyCalls.insert(i);
+                topsAfterCalls[i + 1] = t;
+            }
+            if (traceCalls) std::fprintf(stderr, "likely setter call at %s %u of %s: %s\n", f.name.c_str(), x.at, p.name.c_str(), likelyCalls.count(i) != 0 ? "weighed" : "not");
+            return;
+        }
+        if (!p.nativeCallable || p.nativeContextSlot <= 0 || !p.nativeClassParams.empty()) {
+            if (traceCalls)
+                std::fprintf(stderr, "no setter call: callable %d context %d class params %zu\n", p.nativeCallable ? 1 : 0, p.nativeContextSlot, p.nativeClassParams.size());
+            return;
+        }
+        // (Its parameter's check, as planFor's: made by the step on the value in its slot.)
+        uint8_t kind = 0;
+        for (const auto& [slot, type] : p.nativeParamChecks) {
+            if (slot != 1) return;
+            kind = static_cast<uint8_t>(type == kTypeInt ? ValueKind::Int : type == kTypeFloat ? ValueKind::Float : ValueKind::Bool);
+            const uint16_t bits = static_cast<uint16_t>(s.kind(value).bits & ~(kEntry | kMem | kCopy));
+            if (bits != 0 && bits != (type == kTypeInt ? kInt : type == kTypeFloat ? kFloat : kBool)) return;
+        }
+        native::CallInfo* const call = new native::CallInfo;
+        call->closure = closure;
+        call->cls = cls;
+        call->proto = closure->proto;
+        call->code = &p.nativeCallCode;
+        call->made = &p.nativeCallsMade;
+        call->dropped = &p.nativeCallDropped;
+        call->missed = static_cast<uint64_t>(x.at) | (static_cast<uint64_t>(s.top) << 32) | (uint64_t{1} << 48) | (uint64_t{1} << native::kOutClassMiss);
+        call->upvalues = closure->upvalues.data();
+        call->f = u8(x, 1), call->s = at, call->a = at, call->argc = 1;
+        call->flags = 0;
+        call->x[0] = static_cast<uint8_t>(value);
+        call->kinds[0] = kind;
+        call->constants = f.constants.data();
+        call->calleeAt = f.nativeContextSlot + kNativeContextSlots;
+        call->calleeContext = p.nativeContextSlot;
+        call->calleeEnd = p.nativeContextSlot + kNativeContextSlots;
+        // (R_SET_PROP_SS: A, B, C, T, S, its cache, its slow way: eleven bytes; on just after it.)
+        call->left = static_cast<uint64_t>(static_cast<uint32_t>(x.o - f.run.data()) + 11u) | (static_cast<uint64_t>(t) << 32) |
+                     (uint64_t{1} << native::kOutLeft);
+        if (traceCalls) std::fprintf(stderr, "setter call planned: %s at %u calls %s of %s%s\n", f.name.c_str(), x.at, p.name.c_str(), cls->name->utf8().c_str(), calls.count(i) != 0 ? " (chained)" : "");
+        topsAfterCalls[i + 1] = t;
+        callResults.erase(i);
+        if (calls.count(i) != 0) chains[i].push_back(call);  // (another class's setter: 7.3)
         else calls[i] = call;
         bodyOf(p, call);
     }
@@ -2976,7 +3133,7 @@ struct Region {
                     return;
                 }
                 // A List<bool>'s item into the flag register (2026-11-15), the list checked by the step.
-                if (c.r.frameBools(list)) {
+                if (c.r.frameBools(list) || knownBools(s, list)) {
                     Reg index{};
                     if (x.op == Op::RGetIndexSK) {
                         index = Reg{kScratchI, CI};
@@ -3653,7 +3810,13 @@ struct Region {
                 // island (which would bar lists looked at once and loop templates).
                 // A miss where it is not, as a guess that fails is: past the VM's limit of them the
                 // region is left to the VM (whose own lookup of the call does as well).
-                const bool entered = s.kind(static_cast<int>(l.slot)).bits == kEntry || madeHere;
+                // (Not where the object the frame held as the region was made is of another class: a method of the class
+                // put in place, called on a subclass's object, 2026-12-04, toww's `read32(r)` in `fun Wide.readL`, every
+                // time the call; both ways then the region's.)
+                bool otherSeen = false;
+                if (const Value* held = frameAt(static_cast<int>(l.slot)); held != nullptr && held->isObjType(ObjType::Instance))
+                    if (const Value* g = globalSeen(u16(x, 0)); g != nullptr && g->isObjType(ObjType::Class) && asInstance(*held)->cls != asClass(*g)) otherSeen = true;
+                const bool entered = (s.kind(static_cast<int>(l.slot)).bits == kEntry && !otherSeen) || madeHere;
                 s = after;
                 if (entered) {
                     LOp& j = c.op("jfalse");
@@ -3730,6 +3893,17 @@ struct Region {
                     if (type == kTypeInt && (bits & (kByte | kWhole)) != 0 && (bits & ~(kByte | kWhole | kInt)) == 0) {
                         c.read(top - 1, CI, false);
                         c.write(top - 1, K{kInt});
+                        c.fall(s);
+                        return;
+                    }
+                    // An int or a float of no kind known (a field read, `return _value`, 2026-12-04: toww's EFlags.current,
+                    // whose way out at that return, from under its callers' native calls, dropped them): read as one, as a
+                    // number read is, the VM's where it is not one (which throws, or makes it one).
+                    if ((type == kTypeInt || type == kTypeFloat) && (bits & (kInt | kFloat | kBool | kByte | kWhole | kCopyI | kCopyF)) == 0) {
+                        const Cls cls = type == kTypeInt ? CI : CF;
+                        const Reg read = c.number(top - 1, cls, true), own{top - 1, cls};
+                        if (!(read == own)) c.op(type == kTypeInt ? "movi" : "movf", {own, read}, {read}, {own});
+                        c.write(top - 1, K{type == kTypeInt ? kInt : kFloat});
                         c.fall(s);
                         return;
                     }
@@ -4298,6 +4472,25 @@ struct Region {
                     // 2026-12-03, toww's `prevOp = op`), or a narrow one (G20: an enum's entry kept as its ordinal, a
                     // narrow word, whose shape no step's check matches): the VM's.
                     const uint64_t seen = cacheSeen(u16(x, 5));
+                    // A property with a setter (4, kSeenSetter in vm.cpp, 2026-12-04: toww's `flags.aux = ...`): the setter
+                    // called in native code for each class the place met (planSetter), each chained to the next as a
+                    // method call's (7.3); else the VM's.
+                    static const bool traceSets = std::getenv("WW_TRACE_CALLS") != nullptr;
+                    if (traceSets && seen != 0 && seen < 16) std::fprintf(stderr, "set at %s %u: cache %llu\n", f.name.c_str(), x.at, static_cast<unsigned long long>(seen));
+                    if (seen == 4) {
+                        bool many = false;
+                        const auto* met = callClassesSeen(u16(x, 5), many);
+                        if (traceSets) std::fprintf(stderr, "setter place at %s %u: many %d classes %zu\n", f.name.c_str(), x.at, many ? 1 : 0, met != nullptr ? met->size() : 0);
+                        if (!many && planning(c.i) && met != nullptr)
+                            for (const NativeSeen::CallClass& k : *met)
+                                if (k.cls->hasAccessors) planSetter(s, x, c.i, k.cls, slowName(i32(x, 7), true));
+                        if (auto chain = chains.find(c.i); chain != chains.end() && !chain->second.empty()) {
+                            calls.at(c.i)->chained = true;
+                            for (size_t k = 0; k + 1 < chain->second.size(); k++) chain->second[k]->chained = true;
+                        }
+                        if (!topsAfterCalls.count(c.i + 1)) topsAfterCalls[c.i + 1] = u8(x, 3);
+                        island();
+                    }
                     // One of a class's type in the object the region saw (2026-12-03, toww's `prevOp = op`), in a slot of
                     // its own, its class known, no setter: written whole (setpc) where the value is null (as the type
                     // allows) or an object of that class or a child of it (steps.cpp), the object of the layout seen; else the VM's.
@@ -11353,7 +11546,12 @@ bool findLoops(FunctionProto& f) {
             fh++;
             if (static_cast<size_t>(fh) + 1 < all.size() && all[static_cast<size_t>(fh)].op == Op::SetTop) fh++;
         }
-        const int last = fh >= 0 ? lastOwn(f, index) : -1;
+        int last = fh >= 0 ? lastOwn(f, index) : -1;
+        // (A RETURN just after it, which the translator gave no top, is its own too: no slow way is a RETURN. 2026-12-04,
+        // toww's setter EFlags.aux, `set(v) { setBit(AF, v) }`, its body put in place, which had no head.)
+        while (last >= 0 && static_cast<size_t>(last) + 1 < all.size() &&
+               (all[static_cast<size_t>(last) + 1].op == Op::Return || all[static_cast<size_t>(last) + 1].op == Op::ReturnInit))
+            last++;
         if (fh >= 0 && last > fh) {
             f.nativeCallHead = all[static_cast<size_t>(fh)].at;
             for (int i = fh; i <= last; i++)
@@ -11379,6 +11577,7 @@ bool findLoops(FunctionProto& f) {
             bool plain = true;
             std::vector<std::pair<uint16_t, uint8_t>> checks;
             std::vector<FunctionProto::ClassParam> classes;
+            std::vector<std::pair<uint16_t, Value>> defaults;
             for (int i = 0; i < fh && plain; i++) {
                 const Ins& x = all[static_cast<size_t>(i)];
                 if (x.op == Op::EnterPlaces && x.o[0] == 0) continue;
@@ -11398,6 +11597,21 @@ bool findLoops(FunctionProto& f) {
                 if (x.op == Op::DefaultArg) {
                     const auto to = index.find(static_cast<uint32_t>(i32(x, 2)));
                     if (to != index.end() && to->second > i && to->second <= fh) {
+                        // (One a constant of no object, its value put there, MOVE_S p and perhaps SET_TOP: kept for a call
+                        // giving fewer arguments.)
+                        if (to->second - i >= 3 && to->second - i <= 4) {
+                            const Ins& v = all[static_cast<size_t>(i) + 1];
+                            const Ins& m = all[static_cast<size_t>(i) + 2];
+                            Value d;
+                            bool simple = true;
+                            if (v.op == Op::False || v.op == Op::True) d = Value::boolean(v.op == Op::True);
+                            else if (v.op == Op::Null) d = Value::null();
+                            else if (v.op == Op::Const && u16(v, 0) < f.constants.size() && !f.constants[u16(v, 0)].isObj()) d = f.constants[u16(v, 0)];
+                            else simple = false;
+                            if (simple && m.op == Op::MoveS && u8(m, 0) == u16(x, 0) &&
+                                (to->second - i == 3 || all[static_cast<size_t>(i) + 3].op == Op::SetTop))
+                                defaults.emplace_back(u16(x, 0), d);
+                        }
                         i = to->second - 1;
                         continue;
                     }
@@ -11424,6 +11638,7 @@ bool findLoops(FunctionProto& f) {
                 f.nativeCallable = true;
                 f.nativeParamChecks = std::move(checks);
                 f.nativeClassParams = std::move(classes);
+                f.nativeDefaults = std::move(defaults);
                 // The type its returns are checked to be, where each RETURN has a CHECK_RETURN of one type
                 // just before it (int, float or bool).
                 uint8_t returned = 0;

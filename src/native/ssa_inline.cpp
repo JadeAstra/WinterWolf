@@ -48,19 +48,27 @@ const std::set<std::string, std::less<>>& noSlots() {
 }
 // Steps whose `slot` (and `slot2`, where it has one) is a slot of the frame. getpi and getpf read a
 // field of the object in their slot through the address of its cache word (`ki`), the callee's own. getpv copies
-// one of any kind into its slot2, a slot of the frame too.
+// one of any kind into its slot2, a slot of the frame too. setpi, setpf, setpv and setpb write a field the same way
+// (setpv and setpb the value in their slot2); idxw, idxwk, idxf, idxfk, setwi and setf read or write an item of the
+// list in their slot (2026-12-04, toww's `gpr[r]` in Regs.read32, `pending = v` in Flags.note): each only reads the frame.
 const std::set<std::string, std::less<>>& frameSlots() {
     static const std::set<std::string, std::less<>> stems = {"isnull", "loadflag", "loadi",  "storei", "storeby", "storeb", "nullslot", "poisonslot",
                                                               "copyslot", "chki",  "chklist", "loadf",  "storef", "setnull", "notnull", "chkf",
-                                                              "chkint", "chkbyk", "getpi",  "getpf",  "settrue", "setfalse", "getpv"};
+                                                              "chkint", "chkbyk", "getpi",  "getpf",  "settrue", "setfalse", "getpv",
+                                                              "setpi",  "setpf",  "setpv",  "setpb",  "idxw",    "idxwk",    "idxf",
+                                                              "idxfk",  "setwi",  "setf"};
     return stems;
 }
 
 // Of those, the ones that only read their slot.
 bool readsSlotOnly(std::string_view stem) {
     return stem == "isnull" || stem == "loadflag" || stem == "loadi" || stem == "loadf" || stem == "chki" || stem == "chklist" || stem == "chkf" ||
-           stem == "chkint" || stem == "chkbyk" || stem == "getpi" || stem == "getpf" || stem == "notnull";
+           stem == "chkint" || stem == "chkbyk" || stem == "getpi" || stem == "getpf" || stem == "notnull" || stem == "setpi" || stem == "setpf" ||
+           stem == "setpv" || stem == "setpb" || stem == "idxw" || stem == "idxwk" || stem == "idxf" || stem == "idxfk" || stem == "setwi" ||
+           stem == "setf";
 }
+// Of those, the ones that read a second slot of the frame, slot2 (getpv writes its slot2).
+bool readsSlot2(std::string_view stem) { return stem == "copyslot" || stem == "setpv" || stem == "setpb"; }
 
 struct Renamer {
     int64_t calleeAt = 0;
@@ -102,7 +110,7 @@ struct Renamer {
         regs(s.defs);
         if (frame) {
             if (s.slot >= 0) s.slot = slot(s.slot);
-            if ((s.stem == "copyslot" || s.stem == "getpv") && s.slot2 >= 0) s.slot2 = slot(s.slot2);
+            if ((readsSlot2(s.stem) || s.stem == "getpv") && s.slot2 >= 0) s.slot2 = slot(s.slot2);
         }
         return true;
     }
@@ -235,7 +243,7 @@ bool canFlow(const Region& r, int callIns, const Region& body, const void* call)
     auto bodyReadsInMemory = [&](int k, std::string_view written = {}) {
         for (const Instruction& x : body.ins)
             for (const Step& st : x.steps)
-                if (frameSlots().count(st.stem) != 0 && (st.slot == k || (st.stem == "copyslot" && st.slot2 == k)) && !checkSettled(st.stem, written)) return true;
+                if (frameSlots().count(st.stem) != 0 && (st.slot == k || (readsSlot2(st.stem) && st.slot2 == k)) && !checkSettled(st.stem, written)) return true;
         return false;
     };
     // A constant argument: an int or a float, its register set where the body starts, its slot not read in memory.
