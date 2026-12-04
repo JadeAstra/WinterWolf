@@ -101,6 +101,7 @@ td.num, th.num { text-align: right; white-space: nowrap; font-variant-numeric: t
 <li><a href="#ss-part2">Part 2: what was done, and what it showed</a></li>
 <li><a href="#ss-part3">Part 3: what was done, and what it showed</a></li>
 <li><a href="#ss-part4">Part 4: what was done, and what it showed</a></li>
+<li><a href="#ss-part6">Part 6: what was done, and what it showed</a></li>
 <li><a href="#ss-questions">Questions for the user</a></li>
 </ul>
 </nav>
@@ -250,6 +251,29 @@ td.num, th.num { text-align: right; white-space: nowrap; font-variant-numeric: t
 <li><strong>The loop around.</strong> <code>for i in range(n)</code> with <code>p.x = p.y + i</code>'s add and nothing else takes 19 of the 75 ms; the two attribute steps in place about 40 ns each in the VM. In native code, <code>o as? PyObject</code> calls C++ (PyObject has a subclass, PyExc), 12% of the methods section's samples; also shown to the emitter session.</li>
 </ul>
 <p>Left: keyword calls (19&times;) and exceptions (25&times;) are the furthest behind of the rest; part 6 (typed locals) is next in the order decided.</p>
+
+<h2 id="ss-part6">Part 6: what was done, and what it showed</h2>
+<p><em>Built 2026-12-04, 0.9.5188.</em> Measured on this PC against 0.9.5187 (build/win11, which has the emitter's fix of the int loop's regression).</p>
+<ul>
+<li><strong>Which locals.</strong> A new translator file, <code>lib/Snippy/Typed.ww</code>, finds a function's typed locals. A typed local is one of the function's own that nothing else sees: not a parameter, not global or nonlocal, never deleted, not used by a function, lambda or comprehension inside it, and the function uses no <code>locals()</code>, <code>vars()</code>, <code>dir()</code>, <code>exec</code> or <code>eval</code>. Every binding of it must be a plain <code>x = ...</code>, <code>x: T = ...</code>, <code>x op= ...</code> or the variable of a <code>for x in range(...)</code> that is counted in a WinterWolf int. It must be sure to be bound wherever it is read: either its first value comes from a plain assignment among the function's own statements, before anything else names it, or it is only ever a range loop's variable and is read only inside those loops. A local read before it is bound keeps Python's <code>UnboundLocalError</code>.</li>
+<li><strong>What they are.</strong> Each int carries the bounds of its values. A constant gives its value, a range loop with constant arguments gives its range, and <code>+ - *</code> give the exact bounds of the result. <code>%</code> by a positive constant gives 0 to c&minus;1, <code>//</code> of a value of at least 0 divides the bounds, and <code>/</code> gives a float (for two ints only within 2<sup>53</sup>, where a float holds each exactly and the quotient is Python's). An expression is typed only where its bounds stay within a WinterWolf int. The assignments are worked through until nothing changes. An int whose bounds still grow after six rounds (a sum in a loop) is <em>wide</em>, and a local given both ints and floats, or anything else, stays as before. In <code>sections.py</code>'s int loop, <code>i</code> is an int from 0 to 1,499,999 and <code>s</code> is wide; in the float loop, <code>x</code> is a float.</li>
+<li><strong>The code.</strong> An int local is a WinterWolf <code>int</code> and a float local a <code>float</code>. Typed arithmetic is written as WinterWolf's own, with no type tests and no calls: <code>x = x * 0.999 + i * 0.5</code> is <code>v_x = ((v_x * 0.999) + ((v_i).toFloat() * 0.5))</code>. A division by a value that may be zero calls the runtime only for zero, which raises Python's <code>ZeroDivisionError</code>. Comparisons of typed values, and truth tests, are WinterWolf's too, an int against a float only within 2<sup>53</sup>. Where only one side is typed, part 2's cases lose the tests for that side.</li>
+<li><strong>Wide ints.</strong> A wide int is a WinterWolf <code>int</code> with an <code>any?</code> beside it. A step (<code>s += t</code>, <code>-=</code>, <code>*=</code>) is made in place behind one comparison taken from the step's bounds (<code>v_s &lt;= 9223372036854775800</code> when adding 0 to 6), which also keeps the result below the largest int. Otherwise the step is Python's, its result goes into the value beside, and the int is set to the largest int as a mark. A value of its own that large is kept beside it as well. Reading it is <code>(v_s == max ? wo_s : v_s)</code>.</li>
+<li><code>tests/snippy_programs/run/typed_locals.py</code> holds the edges against CPython 3.14: sums past 2<sup>63</sup> by adding, subtracting and multiplying (both signs), a wide int reaching exactly the largest int and a range counting down from it, ints made floats past 53 bits, divisions by zero of each kind, <code>%</code> of negatives, int-to-float comparisons past 2<sup>53</sup>, products past 64 bits, <code>UnboundLocalError</code> before a binding and after a loop that never ran, <code>locals()</code>, a closure and a lambda over a local, and a generator.</li>
+</ul>
+<div class="table"><table>
+<tr><th>Section</th><th>CPython</th><th>ww (sections.ww)</th><th>0.9.5187</th><th>Part 6</th><th>Part 6 &divide; ww</th></tr>
+<tr><td>int loop</td><td>33.1</td><td>3.0</td><td>16.7</td><td>11.4</td><td>3.8&times;</td></tr>
+<tr><td>float loop</td><td>18.7</td><td>1.4</td><td>34.6</td><td>2.6</td><td>1.9&times;</td></tr>
+</table></div>
+<p>(ms, best of three, each section in a process of its own; the other sections the same as 0.9.5187's.) <strong>Gate met:</strong> int loop 11.4 ms against 15, float loop 2.6 against 7. Both are now faster than CPython (2.9 and 7 times). Three native-code findings were shown to the emitter session with repros (<code>xfer/typed</code>):</p>
+<ul>
+<li>A float variable given a value again before a loop (<code>var x = 0.0</code> then <code>x = 0.0</code>) makes the loop 2.7 ms &rarr; 16. The translator avoids it for now by starting a typed local with its first assignment's constant (that statement then makes no code), but any first value that is not a constant still hits it.</li>
+<li>A bool local tested and set in a loop costs about 8 ns per turn (3.0 ms &rarr; 16). That is why wide ints mark their state with the largest int rather than a flag.</li>
+<li>A call on a branch that never runs (the wide int's Python step) costs the loop's hot path 3.0 ms &rarr; 11.4. It is all that is left between Snippy's int loop and ww's.</li>
+</ul>
+<p>Found on the way and mended in the same commit: a program kept in the cache against the libraries ww.exe carries was used again after a <code>lib</code> folder was put beside ww.exe, so that folder's libraries were not used (a live-lib folder's edits were not seen). Since part 1, those carried files are not checked for changes. The cause was a kept entry that did not say where imports looked for libraries. It now does (<code>libraries</code>, the cache's magic 4), so a <code>lib</code> folder put beside ww.exe, or taken away, makes the program again.</p>
+<p>Left: part 5 (the runtime's own speed) was not decided. Keyword calls (18&times; CPython), exceptions (22&times;) and bigints (34&times;) are the furthest behind.</p>
 
 <h2 id="ss-questions">Questions for the user</h2>
 <p>Each comes with a recommendation and the reason for it.</p>

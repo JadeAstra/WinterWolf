@@ -132,11 +132,26 @@ internal fun __pyCmpOp(op : PyCmpOp) : string => when (op) {
 // is: 1 an int constant (`num` its value), 2 a float constant, 3 a str constant, 4 a variable read
 // as it is (a local no other function sees and sure to be bound, or a val of the made code), 0
 // anything else, which is read once into a val. `floaty`: worked out with a float constant or a
-// true division, so most likely a float, whose case is then tried first.
+// true division, so most likely a float, whose case is then tried first. Typed (part 6): 5 a
+// WinterWolf int read as it is (`num` its __PyTy, its bounds), 6 a WinterWolf float read as it is,
+// 7 and 8 the same worked out, read once into a val.
 internal class __PyOperand(val code : string, val kind : int, val num : any?, val floaty : bool = false)
 
 // An operand as it is once read into a val: what the cases written in place see.
-internal fun __pyAsRead(o : __PyOperand) : __PyOperand => o.kind == 0 ? __PyOperand(o.code, 4, null, o.floaty) : o
+internal fun __pyAsRead(o : __PyOperand) : __PyOperand =>
+  o.kind == 0 ? __PyOperand(o.code, 4, null, o.floaty) : o.kind == 7 or o.kind == 8 ? __PyOperand(o.code, o.kind - 2, o.num) : o
+
+// Read once into a val before it is used.
+internal fun __pyWorkedOut(o : __PyOperand) : bool => o.kind == 0 or o.kind == 7 or o.kind == 8
+
+// A constant.
+internal fun __pyConstantOperand(o : __PyOperand) : bool => o.kind >= 1 and o.kind <= 3
+
+// An int whatever its value: an int constant or a typed int.
+internal fun __pyIntOperand(o : __PyOperand) : bool => o.kind == 1 or o.kind == 5
+
+// Maybe a float.
+internal fun __pyFloatOperand(o : __PyOperand) : bool => o.kind == 2 or o.kind == 4 or o.kind == 6
 
 // Whether `e` is worked out with a float constant or a true division (x * 0.5, a / b, -2.0 * y).
 internal fun __pyFloaty(e : PyExpr) : bool {
@@ -169,6 +184,10 @@ internal class __PyCtx(val scope : PyScope, val parent : __PyCtx?) {
   // written inside a compound statement; and the set that records those of them run.
   var anns : List<Pair<PyAnnAssign, bool>>? = null
   var annHits : string? = null
+  // The function's typed locals (the Snippy speed plan, part 6; Typed.ww), and those that start
+  // with the constant of their first assignment, each with that statement.
+  var typed : Map<string, __PyTy>? = null
+  var typedInit : Map<string, PyStmt>? = null
 }
 
 class PyTranslator(val tree : PyModule, val scopes : PyScopes, val path : string, val main : bool, val script : bool = false,
@@ -391,6 +410,11 @@ class PyTranslator(val tree : PyModule, val scopes : PyScopes, val path : string
 
   // `e` as an operand.
   private fun operand(e : PyExpr) : __PyOperand {
+    val ty = tyOf(e)
+    if (ty != null and !(e is PyConstant) and !(e is PyUnaryOpExpr and (e as PyUnaryOpExpr).operand is PyConstant)) {
+      val simple = e is PyName
+      return __PyOperand(tyCode(e), (ty!!.kind == 1 ? 5 : 6) + (simple ? 0 : 2), ty)
+    }
     if (e is PyConstant) {
       val v = (e as PyConstant).value
       if (v is int and v != -9223372036854775807 - 1) { return __PyOperand(constant(v), 1, v) }
@@ -406,7 +430,7 @@ class PyTranslator(val tree : PyModule, val scopes : PyScopes, val path : string
       val name = (e as PyName).id
       if (!typeOverride.any { it[name] != null }) {
         val r = cx.scope.resolve(name)
-        if (r.kind == PyRefKind.Local and name in cx.sure and !(name in scopes.captured(cx.scope))) { return __PyOperand(r.ww!!, 4, null) }
+        if (r.kind == PyRefKind.Local and name in cx.sure and !(name in scopes.captured(cx.scope)) and typedKind(name) == 0) { return __PyOperand(r.ww!!, 4, null) }
       }
     }
     return __PyOperand(ex(e), 0, null, __pyFloaty(e))
@@ -417,14 +441,22 @@ class PyTranslator(val tree : PyModule, val scopes : PyScopes, val path : string
   private fun inPlace(a0 : __PyOperand, b0 : __PyOperand, body : (__PyOperand, __PyOperand) -> string) : string {
     var a = a0
     var b = b0
-    if (a.kind == 0 or b.kind == 0) {
+    if (__pyWorkedOut(a) or __pyWorkedOut(b)) {
       val id = next()
       val pre = StringBuilder()
-      if (a.kind == 0 or (a.kind == 4 and b.kind == 0)) {
-        pre.append("val a$id : any? = ${a.code}; ")
-        a = __PyOperand("a$id", 4, null, a.floaty)
+      if (__pyWorkedOut(a) or (a.kind == 4 and b.kind == 0)) {
+        if (a.kind == 7 or a.kind == 8) {
+          pre.append("val a$id = ${a.code}; ")
+          a = __PyOperand("a$id", a.kind - 2, a.num)
+        } else {
+          pre.append("val a$id : any? = ${a.code}; ")
+          a = __PyOperand("a$id", 4, null, a.floaty)
+        }
       }
-      if (b.kind == 0) {
+      if (b.kind == 7 or b.kind == 8) {
+        pre.append("val b$id = ${b.code}; ")
+        b = __PyOperand("b$id", b.kind - 2, b.num)
+      } else if (b.kind == 0) {
         pre.append("val b$id : any? = ${b.code}; ")
         b = __PyOperand("b$id", 4, null, b.floaty)
       }
@@ -439,7 +471,7 @@ class PyTranslator(val tree : PyModule, val scopes : PyScopes, val path : string
     val a0 = operand(left)
     val b0 = operand(right)
     if (op == PyOperator.Pow or op == PyOperator.MatMult or op == PyOperator.LShift or op == PyOperator.RShift or
-        (a0.kind != 0 and a0.kind != 4 and b0.kind != 0 and b0.kind != 4)) {
+        (__pyConstantOperand(a0) and __pyConstantOperand(b0))) {
       return "$call(${a0.code}, ${b0.code})"
     }
     // Nothing to write in place (a str and a float): the call alone.
@@ -453,6 +485,7 @@ class PyTranslator(val tree : PyModule, val scopes : PyScopes, val path : string
   // `x` within -limit < x < limit: a test for a variable, true or false at once for a constant.
   private fun within(x : __PyOperand, limit : int) : string? {
     if (x.kind == 1) { return ((x.num as int) > -limit and (x.num as int) < limit) ? "" : null }
+    if (x.kind == 5 and __pyTyWithin(x.num as __PyTy, BigInt.of(limit - 1))) { return "" }
     return "${x.code} > -$limit and ${x.code} < $limit"
   }
 
@@ -463,7 +496,7 @@ class PyTranslator(val tree : PyModule, val scopes : PyScopes, val path : string
 
   // The int case of a op b: its test and its value, or null where there is none.
   private fun intCase(op : PyOperator, a : __PyOperand, b : __PyOperand) : Pair<string, string>? {
-    if ((a.kind != 1 and a.kind != 4) or (b.kind != 1 and b.kind != 4)) { return null }
+    if ((!__pyIntOperand(a) and a.kind != 4) or (!__pyIntOperand(b) and b.kind != 4)) { return null }
     val A = a.code
     val B = b.code
     val types = both([isInt(a), isInt(b)])!!
@@ -473,8 +506,8 @@ class PyTranslator(val tree : PyModule, val scopes : PyScopes, val path : string
       val sign = op == PyOperator.Add ? "+" : "-"
       value = "$A $sign $B"
       // Where one side is a constant k, one test: a + k cannot overflow while a <= max - k.
-      val kOnRight = b.kind == 1 and a.kind == 4
-      val kOnLeft = a.kind == 1 and b.kind == 4 and op == PyOperator.Add
+      val kOnRight = b.kind == 1 and (a.kind == 4 or a.kind == 5)
+      val kOnLeft = a.kind == 1 and (b.kind == 4 or b.kind == 5) and op == PyOperator.Add
       if (kOnRight or kOnLeft) {
         val k = (kOnRight ? b.num : a.num) as int
         val v = kOnRight ? A : B
@@ -510,10 +543,13 @@ class PyTranslator(val tree : PyModule, val scopes : PyScopes, val path : string
     return Pair(both([types, range])!!, value)
   }
 
-  // An operand as a float: a float constant, or an int constant a float holds exactly.
-  private fun asFloat(x : __PyOperand) : string? {
-    if (x.kind == 2 or x.kind == 4) { return x.code }
+  // An operand as a float: a float constant, or an int constant a float holds exactly; a typed int
+  // made a float (as Python makes it, rounded where it has more than 53 bits; only where it has no
+  // more where `exact`, for a comparison).
+  private fun asFloat(x : __PyOperand, exact : bool) : string? {
+    if (x.kind == 2 or x.kind == 4 or x.kind == 6) { return x.code }
     if (x.kind == 1 and (x.num as int) >= -9007199254740992 and (x.num as int) <= 9007199254740992) { return constant((x.num as int).toFloat()) }
+    if (x.kind == 5 and (!exact or __pyTyWithin(x.num as __PyTy, __pyTy53))) { return "${x.code}.toFloat()" }
     return null
   }
 
@@ -527,20 +563,20 @@ class PyTranslator(val tree : PyModule, val scopes : PyScopes, val path : string
       PyOperator.Div -> "/"
       else -> ""
     }
-    if (sign == "") { return }
-    val A = asFloat(a)
-    val B = asFloat(b)
+    if (sign == "" or !(__pyFloatOperand(a) or __pyFloatOperand(b))) { return }
+    val A = asFloat(a, false)
+    val B = asFloat(b, false)
     if (A == null or B == null) { return }
     val tests : open List<string> = []
     if (a.kind == 4) { tests.add("${a.code} is float") }
     if (b.kind == 4) { tests.add("${b.code} is float") }
     if (op == PyOperator.Div) {
-      if (b.kind == 4) { tests.add("${b.code} != 0.0") } else if (B == "0.0" or B == "(-0.0)") { return }
+      if (b.kind == 4 or b.kind == 5 or b.kind == 6) { tests.add("$B != 0.0") } else if (B == "0.0" or B == "(-0.0)") { return }
     }
-    sb.append("${tests.join(" and ")} ? $A $sign $B : ")
+    sb.append("${tests.isEmpty() ? "true" : tests.join(" and ")} ? $A $sign $B : ")
     // A variable int with a float constant.
-    if (a.kind == 4 and b.kind == 2) { sb.append("${a.code} is int ? ${a.code}.toFloat() $sign $B : ") }
-    if (b.kind == 4 and a.kind == 2 and op != PyOperator.Div) { sb.append("${b.code} is int ? $A $sign ${b.code}.toFloat() : ") }
+    if (a.kind == 4 and (b.kind == 2 or b.kind == 6)) { sb.append("${a.code} is int ? ${a.code}.toFloat() $sign $B : ") }
+    if (b.kind == 4 and (a.kind == 2 or a.kind == 6) and op != PyOperator.Div) { sb.append("${b.code} is int ? $A $sign ${b.code}.toFloat() : ") }
   }
 
   // The cases of a op b written in place, each "test ? value : ", for the call to end.
@@ -572,15 +608,15 @@ class PyTranslator(val tree : PyModule, val scopes : PyScopes, val path : string
       PyCmpOp.GtE -> ">="
       else -> ""
     }
-    if (sign == "" or (a.kind != 0 and a.kind != 4 and b.kind != 0 and b.kind != 4)) { return "" }
+    if (sign == "" or (__pyConstantOperand(a) and __pyConstantOperand(b))) { return "" }
     val sb = StringBuilder()
-    if ((a.kind == 1 or a.kind == 4) and (b.kind == 1 or b.kind == 4)) {
+    if ((__pyIntOperand(a) or a.kind == 4) and (__pyIntOperand(b) or b.kind == 4)) {
       val t = both([isInt(a), isInt(b)])!!
-      sb.append("$t ? ${a.code} $sign ${b.code} : ")
+      sb.append("${t == "" ? "true" : t} ? ${a.code} $sign ${b.code} : ")
     }
-    val A = asFloat(a)
-    val B = asFloat(b)
-    if (A != null and B != null and (a.kind != 1 or b.kind != 1)) {
+    val A = asFloat(a, true)
+    val B = asFloat(b, true)
+    if (A != null and B != null and (__pyFloatOperand(a) or __pyFloatOperand(b))) {
       val tests : open List<string> = []
       if (a.kind == 4) { tests.add("${a.code} is float") }
       if (b.kind == 4) { tests.add("${b.code} is float") }
@@ -770,6 +806,11 @@ class PyTranslator(val tree : PyModule, val scopes : PyScopes, val path : string
         emit(ex(v))
       }
       is PyAssign -> {
+        if (s.targets.size == 1 and s.targets[0] is PyName and typedKind((s.targets[0] as PyName).id) != 0) {
+          val name = (s.targets[0] as PyName).id
+          if (cx.typedInit?.get(name) === s) { cx.sure.add(name) } else { emit(typedStore(name, s.value)) }
+          return
+        }
         val value = ex(s.value)
         if (s.targets.size == 1 and s.targets[0] is PyName) {
           assign(s.targets[0], value)
@@ -878,7 +919,8 @@ class PyTranslator(val tree : PyModule, val scopes : PyScopes, val path : string
     }
     val r = cx.scope.resolve(name)
     return when (r.kind) {
-      PyRefKind.Local -> name in cx.sure ? r.ww!! : "pyL(${r.ww}, ${wwString(name)})"
+      PyRefKind.Local -> typedKind(name) == 3 ? "(${r.ww} == 9223372036854775807 ? ${wideValue(name)} : ${r.ww})" :
+                         name in cx.sure or typedKind(name) != 0 ? r.ww!! : "pyL(${r.ww}, ${wwString(name)})"
       PyRefKind.Free -> (name in cx.freeSafe and !(name in r.scope!!.deleted)) or r.ww!!.startsWith("k_") ? r.ww!!
                          : "pyF(${r.ww}, ${wwString(name)})"
       PyRefKind.Global -> globalLoad(name)
@@ -904,7 +946,13 @@ class PyTranslator(val tree : PyModule, val scopes : PyScopes, val path : string
     return when (r.kind) {
       PyRefKind.Local -> {
         cx.sure.add(name)
-        "${r.ww} = $value"
+        // A typed local is given its values by typedStore; any other is a fault of the translator's.
+        when (typedKind(name)) {
+          1 -> "${r.ww} = $value as int"
+          2 -> "${r.ww} = $value as float"
+          3 -> "${wideValue(name)} = $value; ${r.ww} = 9223372036854775807"
+          else -> "${r.ww} = $value"
+        }
       }
       PyRefKind.Free -> "${r.ww} = $value"
       PyRefKind.Global -> {
@@ -971,7 +1019,11 @@ class PyTranslator(val tree : PyModule, val scopes : PyScopes, val path : string
     val op = "pyI" + __pyBinOp(s.op)[2..]
     val target = s.target
     when (target) {
-      is PyName -> emit(store(target.id, binary(s.op, target, s.value, true)))
+      is PyName -> if (typedKind(target.id) != 0) {
+        emit(typedUpdate(target.id, s.op, s.value))
+      } else {
+        emit(store(target.id, binary(s.op, target, s.value, true)))
+      }
       is PyAttribute -> {
         val o = "o" + next()
         emit("val $o : any? = ${ex(target.value)}")
@@ -1017,18 +1069,9 @@ class PyTranslator(val tree : PyModule, val scopes : PyScopes, val path : string
     if (flag != null) { emit("var $flag = false") }
     val before = cx.sure.toSet()
     val it = s.iter
-    val fast = !s.isAsync and it is PyCall and (it as PyCall).func is PyName and ((it as PyCall).func as PyName).id == "range" and
-               isBuiltin("range") and !scopes.module.importsStar and (it as PyCall).keywords.isEmpty() and
-               (it as PyCall).args.size >= 1 and (it as PyCall).args.size <= 3 and (it as PyCall).args.none { it is PyStarred }
-    var stepSign = 1
-    if (fast and (it as PyCall).args.size == 3) {
-      val step = (it as PyCall).args[2]
-      stepSign = 0
-      if (step is PyConstant and (step as PyConstant).value is int and (step as PyConstant).value != 0) { stepSign = 1 }
-      if (step is PyUnaryOpExpr and (step as PyUnaryOpExpr).op == PyUnaryOp.USub and (step as PyUnaryOpExpr).operand is PyConstant and
-          ((step as PyUnaryOpExpr).operand as PyConstant).value is int and ((step as PyUnaryOpExpr).operand as PyConstant).value != 0) { stepSign = -1 }
-    }
-    if (fast and stepSign != 0) {
+    val stepSign = rangeSign(s)
+    var typedTarget = false
+    if (stepSign != 0) {
       // for i in range(...): counted in a WinterWolf int, as fast as a loop of its own.
       val args = (it as PyCall).args
       val start = args.size == 1 ? "0" : "pyIndex(${ex(args[0])})"
@@ -1036,7 +1079,18 @@ class PyTranslator(val tree : PyModule, val scopes : PyScopes, val path : string
       val step = args.size == 3 ? "pyIndex(${ex(args[2])})" : "1"
       emit("var i$id = $start; val e$id = $stop; val s$id = $step")
       open("while (i$id ${stepSign > 0 ? "<" : ">"} e$id)")
-      emit("val n$id : any? = i$id; i$id += s$id")
+      // A typed variable (part 6) given the WinterWolf int.
+      val k = s.target is PyName ? typedKind((s.target as PyName).id) : 0
+      if (k == 1 or k == 3) {
+        val name = (s.target as PyName).id
+        val w = cx.scope.resolve(name).ww!!
+        // Counting down from the largest int: that int held as a wide int's own value is.
+        emit("$w = i$id; i$id += s$id${k == 3 and stepSign < 0 ? "; if ($w == 9223372036854775807) { ${wideValue(name)} = $w }" : ""}")
+        cx.sure.add(name)
+        typedTarget = true
+      } else {
+        emit("val n$id : any? = i$id; i$id += s$id")
+      }
     } else if (s.isAsync) {
       emit("val i$id = pyAIter(${ex(it)})")
       open("while (true)")
@@ -1050,7 +1104,7 @@ class PyTranslator(val tree : PyModule, val scopes : PyScopes, val path : string
       open("while (true)")
       emit("val n$id = pyNext(i$id); if (n$id === pyEnd) { break }")
     }
-    assign(s.target, "n$id")
+    if (!typedTarget) { assign(s.target, "n$id") }
     cx.loops.add(flag)
     val inside = cx.sure.toSet()
     branch(s.body, inside)
@@ -1244,7 +1298,18 @@ class PyTranslator(val tree : PyModule, val scopes : PyScopes, val path : string
     }
     for name in f.bound {
       if (name in f.params or name in f.globals or name in f.nonlocals) { continue }
-      emit("var ${f.wwName(name)} : any? = pyUnbound")
+      emit(localDecl(f, name))
+    }
+  }
+
+  // A local's variable, unbound; a typed local's (part 6) of its type.
+  private fun localDecl(f : PyScope, name : string) : string {
+    val w = f.wwName(name)
+    return when (typedKind(name)) {
+      1 -> "var $w = ${initial(name) ?: "0"}"
+      2 -> "var $w = ${initial(name) ?: "0.0"}"
+      3 -> "var $w = ${initial(name) ?: "0"}; var ${wideValue(name)} : any? = null"
+      else -> "var $w : any? = pyUnbound"
     }
   }
 
@@ -1255,6 +1320,8 @@ class PyTranslator(val tree : PyModule, val scopes : PyScopes, val path : string
   // The body of a function: statements, with what a generator or coroutine needs around them.
   // `labelled` for a lambda's body, which returns through its label and ends in its value.
   private fun functionBody(s : PyFunctionDef, f : PyScope, ps : List<PyArg>, many : bool, id : int, sp : string, label : string?) {
+    cx.typed = typedLocals(s, f)
+    if (cx.typed == null) { cx.typedInit = null }
     if (f.isGenerator or f.isCoroutine) {
       val g = "gen$id"
       val maker = f.isCoroutine ? (f.isGenerator ? "pyAsyncGenerator" : "pyCoroutine") : "pyGenerator"
@@ -1265,7 +1332,7 @@ class PyTranslator(val tree : PyModule, val scopes : PyScopes, val path : string
         for p in ps { if (p.arg in f.assignedParams) { emit("var ${f.wwName(p.arg)} : any? = ${paramName(f, p.arg)}") } }
         for name in f.bound {
           if (name in f.params or name in f.globals or name in f.nonlocals) { continue }
-          emit("var ${f.wwName(name)} : any? = pyUnbound")
+          emit(localDecl(f, name))
         }
       }
       cx.gen = g
@@ -1514,7 +1581,10 @@ class PyTranslator(val tree : PyModule, val scopes : PyScopes, val path : string
   // class body or the module the annotation is recorded as run, or under `from __future__ import
   // annotations`, its text stored in __annotations__.
   private fun annAssign(s : PyAnnAssign) {
-    if (s.value != null) {
+    if (s.value != null and s.target is PyName and typedKind((s.target as PyName).id) != 0) {
+      val name = (s.target as PyName).id
+      if (cx.typedInit?.get(name) === s) { cx.sure.add(name) } else { emit(typedStore(name, s.value!!)) }
+    } else if (s.value != null) {
       assign(s.target, ex(s.value!!))
     } else if (s.target is PyAttribute) {
       emit("pyDiscard(${ex((s.target as PyAttribute).value)})")
@@ -1779,6 +1849,150 @@ class PyTranslator(val tree : PyModule, val scopes : PyScopes, val path : string
     return "pyNewList([" + list.map { ex(it) }.join(", ") + "])"
   }
 
+  // ---- Typed locals (the Snippy speed plan, part 6; Typed.ww) ----
+
+  // The function's typed locals: those of its own that nothing else sees.
+  private fun typedLocals(s : PyFunctionDef, f : PyScope) : Map<string, __PyTy>? {
+    if (codeMode != null or f.kind != PyScopeKind.Function) { return null }
+    val captured = scopes.captured(f)
+    val candidates : open Set<string> = Set<string>()
+    for name in f.bound {
+      if (!(name in f.params or name in f.globals or name in f.nonlocals or name in f.deleted or name in captured)) { candidates.add(name) }
+    }
+    if (candidates.isEmpty()) { return null }
+    val finder = __PyTypedFinder(candidates, { p : PyFor -> rangeSign(p) })
+    val found = finder.find(s.body)
+    cx.typedInit = finder.initials
+    return found.isEmpty() ? null : found
+  }
+
+  // What a typed local is: 0 not typed, 1 an int, 2 a float, 3 a wide int.
+  private fun typedKind(name : string) : int {
+    val t = cx.typed
+    if (t == null) { return 0 }
+    val k = t!![name]
+    return k == null ? 0 : k!!.kind
+  }
+
+  // The value a wide int has once it has passed a WinterWolf int (which then holds the largest).
+  private fun wideValue(name : string) : string => "wo_" + pyMangle(name)
+
+  // The constant a typed local starts with, its first assignment's: that statement makes no
+  // code (a float variable given a value again before a loop slows the loop in native code).
+  private fun initial(name : string) : string? {
+    val st = cx.typedInit?.get(name)
+    if (st == null) { return null }
+    return tyCode(st is PyAssign ? (st as PyAssign).value : (st as PyAnnAssign).value!!)
+  }
+
+  // What `e` gives where it is typed (an int or a float of typed locals and constants), else null.
+  private fun tyOf(e : PyExpr) : __PyTy? {
+    val t = cx.typed
+    if (t == null or annFr != null) { return null }
+    val r = __pyTyOf(e, { n : string -> typeOverride.any { it[n] != null } ? null : __pyTyLook(t!!, n) })
+    return r == null or r!!.kind == 0 ? null : r
+  }
+
+  private fun tyCode(e : PyExpr) : string {
+    val t = cx.typed!!
+    return __pyTyCode(e, { n : string -> __pyTyLook(t, n) }, { n : string -> cx.scope.resolve(n).ww!! }, { v : float -> constant(v) })
+  }
+
+  // name = value, of a typed local.
+  private fun typedStore(name : string, value : PyExpr) : string {
+    val w = cx.scope.resolve(name).ww!!
+    cx.sure.add(name)
+    if (typedKind(name) == 3) {
+      if (value is PyBinOp and (value as PyBinOp).left is PyName and ((value as PyBinOp).left as PyName).id == name) {
+        return typedUpdate(name, (value as PyBinOp).op, (value as PyBinOp).right)
+      }
+      val t = tyOf(value)!!
+      return t.hi < __pyTyMax ? "$w = ${tyCode(value)}" : "$w = ${tyCode(value)}; if ($w == 9223372036854775807) { ${wideValue(name)} = $w }"
+    }
+    return "$w = ${tyCode(value)}"
+  }
+
+  // name op= value, of a typed local. A wide int is added to (taken from, multiplied) in place
+  // while the WinterWolf int cannot overflow, which the step's bounds tell: else as Python does,
+  // from then on in the value beside it.
+  private fun typedUpdate(name : string, op : PyOperator, value : PyExpr) : string {
+    val w = cx.scope.resolve(name).ww!!
+    cx.sure.add(name)
+    if (typedKind(name) != 3) { return "$w = ${tyCode(PyBinOp(PyName(name, PyCtx.Load), op, value))}" }
+    val t = tyOf(value)!!
+    val sign = op == PyOperator.Add ? "+" : op == PyOperator.Sub ? "-" : "*"
+    val max = __pyTyMax
+    val min = __pyTyMin
+    // In place only where the result stays below the largest int, the mark of a value beside it
+    // (which the int then is, failing the test).
+    val top = max - 1
+    val tests : open List<string> = []
+    if (op == PyOperator.Add) {
+      tests.add("$w <= ${top - (t.hi > __pyTyZero ? t.hi : __pyTyZero)}")
+      if (t.lo < __pyTyZero) { tests.add("$w >= ${__pyTyLiteral(min - t.lo)}") }
+    } else if (op == PyOperator.Sub) {
+      tests.add("$w <= ${top + (t.lo < __pyTyZero ? t.lo : __pyTyZero)}")
+      if (t.hi > __pyTyZero) { tests.add("$w >= ${__pyTyLiteral(min + t.hi)}") }
+    } else {
+      val m = -t.lo > t.hi ? -t.lo : t.hi
+      if (m > __pyTyZero) {
+        val limit = top / m
+        tests.add("$w >= ${__pyTyLiteral(-limit)} and $w <= $limit")
+      } else {
+        tests.add("$w <= $top")
+      }
+    }
+    val big = wideValue(name)
+    var step = tyCode(value)
+    var head = ""
+    if (!(value is PyConstant) and !(value is PyName) and !(value is PyUnaryOpExpr and (value as PyUnaryOpExpr).operand is PyConstant)) {
+      val id = next()
+      head = "val t$id = $step; "
+      step = "t$id"
+    }
+    return "${head}if (${tests.join(" and ")}) { $w $sign= $step } else { $big = pyI${__pyBinOp(op)[2..]}($w == 9223372036854775807 ? $big : $w, $step); $w = 9223372036854775807 }"
+  }
+
+  // A comparison of two typed values: WinterWolf's (an int and a float only where the int is
+  // within the 53 bits a float holds exactly, as Python compares them exactly).
+  private fun typedCompare(op : PyCmpOp, left : PyExpr, right : PyExpr) : string? {
+    val sign = when (op) {
+      PyCmpOp.Eq -> "=="
+      PyCmpOp.NotEq -> "!="
+      PyCmpOp.Lt -> "<"
+      PyCmpOp.LtE -> "<="
+      PyCmpOp.Gt -> ">"
+      PyCmpOp.GtE -> ">="
+      else -> ""
+    }
+    if (sign == "") { return null }
+    val a = tyOf(left)
+    if (a == null) { return null }
+    val b = tyOf(right)
+    if (b == null) { return null }
+    if (a!!.kind == b!!.kind) { return "(${tyCode(left)} $sign ${tyCode(right)})" }
+    if ((a!!.kind == 1 and !__pyTyWithin(a!!, __pyTy53)) or (b!!.kind == 1 and !__pyTyWithin(b!!, __pyTy53))) { return null }
+    val A = a!!.kind == 1 ? "(${tyCode(left)}).toFloat()" : tyCode(left)
+    val B = b!!.kind == 1 ? "(${tyCode(right)}).toFloat()" : tyCode(right)
+    return "($A $sign $B)"
+  }
+
+  // Whether a for loop is counted in a WinterWolf int: over range() with a step of a known sign
+  // (1 upwards, -1 downwards), else 0.
+  private fun rangeSign(s : PyFor) : int {
+    val it = s.iter
+    val fast = !s.isAsync and it is PyCall and (it as PyCall).func is PyName and ((it as PyCall).func as PyName).id == "range" and
+               isBuiltin("range") and !scopes.module.importsStar and (it as PyCall).keywords.isEmpty() and
+               (it as PyCall).args.size >= 1 and (it as PyCall).args.size <= 3 and (it as PyCall).args.none { it is PyStarred }
+    if (!fast) { return 0 }
+    if ((it as PyCall).args.size < 3) { return 1 }
+    val step = (it as PyCall).args[2]
+    if (step is PyConstant and (step as PyConstant).value is int and !((step as PyConstant).value is bool) and (step as PyConstant).value != 0) { return 1 }
+    if (step is PyUnaryOpExpr and (step as PyUnaryOpExpr).op == PyUnaryOp.USub and (step as PyUnaryOpExpr).operand is PyConstant and
+        ((step as PyUnaryOpExpr).operand as PyConstant).value is int and ((step as PyUnaryOpExpr).operand as PyConstant).value != 0) { return -1 }
+    return 0
+  }
+
   // The expression `e` as a WinterWolf bool, as Python's if and while take it.
   private fun cond(e : PyExpr) : string {
     when (e) {
@@ -1793,6 +2007,7 @@ class PyTranslator(val tree : PyModule, val scopes : PyScopes, val path : string
       val v = o.code
       return "($v is bool ? $v : $v is int ? $v != 0 : pyTruth($v))"
     }
+    if (o.kind >= 5) { return "(${o.code} != ${o.kind == 5 or o.kind == 7 ? "0" : "0.0"})" }
     return "pyTruth(${o.code})"
   }
 
@@ -1810,6 +2025,8 @@ class PyTranslator(val tree : PyModule, val scopes : PyScopes, val path : string
     if (e.ops.size == 1) {
       val op = e.ops[0]
       if (__pyCmpOp(op) == "") { return cmpOne(op, ex(e.left), ex(e.comparators[0]), asBool) }
+      val typed = typedCompare(op, e.left, e.comparators[0])
+      if (typed != null) { return typed!! }
       val a0 = operand(e.left)
       val b0 = operand(e.comparators[0])
       if (fastCompare(op, __pyAsRead(a0), __pyAsRead(b0)) == "") { return cmpOne(op, a0.code, b0.code, asBool) }
@@ -1834,6 +2051,7 @@ class PyTranslator(val tree : PyModule, val scopes : PyScopes, val path : string
   }
 
   fun ex(e : PyExpr) : string {
+    if (cx.typed != null and (e is PyBinOp or e is PyUnaryOpExpr or e is PyName) and tyOf(e) != null) { return tyCode(e) }
     return when (e) {
       is PyConstant -> constant(e.value)
       is PyName -> load(e.id)

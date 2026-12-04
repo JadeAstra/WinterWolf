@@ -29,7 +29,7 @@ namespace fs = std::filesystem;
 
 namespace {
 
-constexpr const char* kMagic = "WW-PROGRAM-CACHE 3";
+constexpr const char* kMagic = "WW-PROGRAM-CACHE 4";
 constexpr const char* kUnitMagic = "WW-UNIT-CACHE 3";
 constexpr uintmax_t kMostBytes = 500ull * 1024 * 1024;
 
@@ -420,7 +420,7 @@ bool unchanged(const Source& s) {
     return size == s.size && readAll(s.path, text) && hex(textHash(text)) == s.hash;
 }
 
-bool cachedProgram(const std::string& path, std::string& bytecode, const std::string& own) {
+bool cachedProgram(const std::string& path, std::string& bytecode, const std::string& own, const std::string& libraries) {
     const fs::path entry = entryFor(path);
     if (entry.empty()) return false;
 #ifdef _WIN32
@@ -454,6 +454,7 @@ bool cachedProgram(const std::string& path, std::string& bytecode, const std::st
     std::string line;
     if (!std::getline(in, line) || line != kMagic) return false;
     if (!std::getline(in, line) || line != "exe " + executableStamp()) return false;
+    if (!std::getline(in, line) || line != "libraries " + libraries) return false;
     // The libraries this ww carries, written out by it into a folder named by their hash
     // (builtInLibraries): as unchanged as ww.exe itself, which the line above holds the entry to.
     // Not looked at: Snippy's runtime's 96 files took 5 ms of its start (the Snippy speed plan,
@@ -520,11 +521,11 @@ bool cachedProgram(const std::string& path, std::string& bytecode, const std::st
 }
 
 void keepProgram(const std::string& path, std::vector<SourceRead> files, std::vector<FolderRead> folders,
-                 std::function<std::string()> bytecode) {
+                 std::function<std::string()> bytecode, const std::string& libraries) {
     const fs::path entry = entryFor(path);
     if (entry.empty()) return;
-    writing().jobs.push_back([entry, files = std::move(files), folders = std::move(folders), bytecode = std::move(bytecode)] {
-        std::string text = std::string(kMagic) + "\nexe " + executableStamp() + "\n";
+    writing().jobs.push_back([entry, files = std::move(files), folders = std::move(folders), bytecode = std::move(bytecode), libraries] {
+        std::string text = std::string(kMagic) + "\nexe " + executableStamp() + "\nlibraries " + libraries + "\n";
         for (const SourceRead& f : files)
             text += "file " + std::to_string(f.size) + " " + std::to_string(f.time) + " " + (racy(f.time) ? "1 " : "0 ") + hex(f.hash) +
                     " " + f.path + "\n";

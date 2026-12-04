@@ -61,15 +61,17 @@ uint64_t textHash(const std::string& text);
 // The program kept for the script at `path`, if nothing it was made from has changed since:
 // its bytecode. False when there is none, or it no longer holds. Files and folders in `own`, the
 // libraries this ww carries as it wrote them out (lib-<hash>), are not looked at: the entry is
-// this ww's, and so are they.
-bool cachedProgram(const std::string& path, std::string& bytecode, const std::string& own = {});
+// this ww's, and so are they. `libraries`: where imports look for libraries now (a lib folder
+// beside ww.exe, then those it carries), which must be where they looked when it was kept, so
+// that a lib folder put beside ww.exe takes the place of the carried ones in kept programs too.
+bool cachedProgram(const std::string& path, std::string& bytecode, const std::string& own = {}, const std::string& libraries = {});
 
 // Keeps a script's program for its next run. `bytecode` makes the program's bytes; it is
 // called, and the entry written, on a thread of its own, as the program starts, so the
 // program must not change meanwhile (a running program never changes its code).
 // finishKeeping waits for that thread before ww.exe ends.
 void keepProgram(const std::string& path, std::vector<SourceRead> files, std::vector<FolderRead> folders,
-                 std::function<std::string()> bytecode);
+                 std::function<std::string()> bytecode, const std::string& libraries = {});
 void finishKeeping();
 // waitForKeeping waits for what the writer is doing and starts nothing more: for `ww build`,
 // whose session's units are kept for no one (it leaves out what its program does not use, after

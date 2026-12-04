@@ -1,0 +1,450 @@
+// Typed locals (the Snippy speed plan, part 6): a function's local that is only ever an int or
+// only ever a float is a WinterWolf variable of that type, and the arithmetic on such locals and
+// constants is written as WinterWolf's own, with no tests and no calls, where Python's would give
+// the same: a float stays a float, and an int stays within what a WinterWolf int holds (each int
+// is known to lie between two bounds, and an operation whose result could pass them is not
+// typed). An int that may grow past them (a sum in a loop) is "wide": a WinterWolf int while it
+// fits, and from the first operation that would not fit on, the value Python's rules give, in a
+// variable beside it, the int then holding the largest int as a mark (which a value of its own
+// that large is held as too).
+//
+// A local is typed only where it is sure to be bound wherever it is read (so that no read needs
+// the unbound test): given its first value by a plain assignment among the function's own
+// statements, before anything else names it; or only ever the variable of `for ... in
+// range(...)` loops, and read only inside them. And only where nothing but the function itself
+// sees it (no closure, no del, no locals()), and where every assignment to it gives a value of
+// its type.
+
+// What a local is, or what an expression gives: kind 0 nothing known yet (a local whose
+// assignments have not been looked at), 1 an int from lo to hi, 2 a float, 3 a wide int, 4
+// anything.
+internal class __PyTy(val kind : int, val lo : BigInt, val hi : BigInt) {
+  fun same(o : __PyTy) : bool => kind == o.kind and (kind != 1 or (lo == o.lo and hi == o.hi))
+}
+
+internal val __pyTyMin : BigInt = BigInt.of(-9223372036854775807 - 1)
+internal val __pyTyMax : BigInt = BigInt.of(9223372036854775807)
+internal val __pyTyZero : BigInt = BigInt.of(0)
+// Within these an int added to or taken from a WinterWolf int cannot overflow it; within the
+// float's 53 bits an int is a float exactly.
+internal val __pyTyHalf : BigInt = BigInt.of(4611686018427387904)
+internal val __pyTy53 : BigInt = BigInt.of(9007199254740992)
+
+internal val __pyTyBottom : __PyTy = __PyTy(0, __pyTyZero, __pyTyZero)
+internal val __pyTyFloat : __PyTy = __PyTy(2, __pyTyZero, __pyTyZero)
+internal val __pyTyWide : __PyTy = __PyTy(3, __pyTyZero, __pyTyZero)
+internal val __pyTyTop : __PyTy = __PyTy(4, __pyTyZero, __pyTyZero)
+
+internal fun __pyTyInt(lo : BigInt, hi : BigInt) : __PyTy? => lo >= __pyTyMin and hi <= __pyTyMax ? __PyTy(1, lo, hi) : null
+
+// An int's code: the least int as WinterWolf has to write it.
+internal fun __pyTyLiteral(v : BigInt) : string => v == __pyTyMin ? "(-9223372036854775807 - 1)" : v < __pyTyZero ? "($v)" : v.toString()
+
+internal fun __pyTyWithin(t : __PyTy, limit : BigInt) : bool => t.kind == 1 and t.lo >= -limit and t.hi <= limit
+
+// What a local is that is given both.
+internal fun __pyTyJoin(a : __PyTy, b : __PyTy) : __PyTy {
+  if (a.kind == 0) { return b }
+  if (b.kind == 0) { return a }
+  if (a.kind == 4 or b.kind == 4) { return __pyTyTop }
+  if (a.kind == 1 and b.kind == 1) { return __PyTy(1, a.lo < b.lo ? a.lo : b.lo, a.hi > b.hi ? a.hi : b.hi) }
+  if (a.kind == 2 and b.kind == 2) { return __pyTyFloat }
+  if ((a.kind == 1 or a.kind == 3) and (b.kind == 1 or b.kind == 3)) { return __pyTyWide }
+  return __pyTyTop
+}
+
+// The int constant `e` is, or null.
+internal fun __pyTyIntConst(e : PyExpr) : int? {
+  if (e is PyConstant) {
+    val v = (e as PyConstant).value
+    if (v is int and !(v is bool)) { return v as int }
+  }
+  if (e is PyUnaryOpExpr and (e as PyUnaryOpExpr).op == PyUnaryOp.USub) {
+    val inner = __pyTyIntConst((e as PyUnaryOpExpr).operand)
+    if (inner != null and inner!! != -9223372036854775807 - 1) { return -inner!! }
+  }
+  return null
+}
+
+// What `e` gives, with `env` the typed locals (int, float or nothing known yet; null for any
+// other name): null where it is not typed.
+internal fun __pyTyOf(e : PyExpr, env : (string) -> __PyTy?) : __PyTy? {
+  if (e is PyConstant) {
+    val v = (e as PyConstant).value
+    if (v is bool) { return null }
+    if (v is int) { return __PyTy(1, BigInt.of(v as int), BigInt.of(v as int)) }
+    if (v is float and !(v as float).isNaN() and !(v as float).isInfinite()) { return __pyTyFloat }
+    return null
+  }
+  if (e is PyName) { return env((e as PyName).id) }
+  if (e is PyUnaryOpExpr) {
+    val u = e as PyUnaryOpExpr
+    if (u.op != PyUnaryOp.USub and u.op != PyUnaryOp.UAdd) { return null }
+    val t = __pyTyOf(u.operand, env)
+    if (t == null or t!!.kind != 1 or u.op == PyUnaryOp.UAdd) { return t }
+    return __pyTyInt(-t!!.hi, -t!!.lo)
+  }
+  if (e is PyBinOp) {
+    val b = e as PyBinOp
+    val l = __pyTyOf(b.left, env)
+    if (l == null) { return null }
+    val r = __pyTyOf(b.right, env)
+    if (r == null) { return null }
+    return __pyTyArith(b.op, l!!, r!!, b.right)
+  }
+  return null
+}
+
+// What a op b gives, of these types; `right` the expression b is (a constant divisor).
+internal fun __pyTyArith(op : PyOperator, a : __PyTy, b : __PyTy, right : PyExpr) : __PyTy? {
+  if (a.kind == 0 or b.kind == 0) { return __pyTyBottom }
+  if ((a.kind != 1 and a.kind != 2) or (b.kind != 1 and b.kind != 2)) { return null }
+  val ints = a.kind == 1 and b.kind == 1
+  when (op) {
+    PyOperator.Add -> return ints ? __pyTyInt(a.lo + b.lo, a.hi + b.hi) : __pyTyFloat
+    PyOperator.Sub -> return ints ? __pyTyInt(a.lo - b.hi, a.hi - b.lo) : __pyTyFloat
+    PyOperator.Mult -> {
+      if (!ints) { return __pyTyFloat }
+      val p = [a.lo * b.lo, a.lo * b.hi, a.hi * b.lo, a.hi * b.hi]
+      var lo = p[0]
+      var hi = p[0]
+      for x in p {
+        if (x < lo) { lo = x }
+        if (x > hi) { hi = x }
+      }
+      return __pyTyInt(lo, hi)
+    }
+    // An int is made a float exactly within 53 bits, where two divided give Python's quotient.
+    PyOperator.Div -> {
+      if (ints and !(__pyTyWithin(a, __pyTy53) and __pyTyWithin(b, __pyTy53))) { return null }
+      return __pyTyFloat
+    }
+    PyOperator.Mod, PyOperator.FloorDiv -> {
+      val c = __pyTyIntConst(right)
+      if (!ints or c == null or c!! <= 0 or c!! > 4611686018427387904) { return null }
+      if (op == PyOperator.Mod) { return __PyTy(1, __pyTyZero, BigInt.of(c!! - 1)) }
+      if (a.lo < __pyTyZero) { return null }
+      return __PyTy(1, a.lo / c!!, a.hi / c!!)
+    }
+    else -> return null
+  }
+}
+
+// The WinterWolf code of `e`, which __pyTyOf types: `name` the variable of a typed local, `float`
+// a float constant's code.
+internal fun __pyTyCode(e : PyExpr, env : (string) -> __PyTy?, name : (string) -> string, flt : (float) -> string) : string {
+  if (e is PyConstant) {
+    val v = (e as PyConstant).value
+    if (v is int) { return (v as int) < 0 ? "($v)" : v.toString() }
+    return flt(v as float)
+  }
+  if (e is PyName) { return name((e as PyName).id) }
+  if (e is PyUnaryOpExpr) {
+    val u = e as PyUnaryOpExpr
+    val inner = __pyTyCode(u.operand, env, name, flt)
+    return u.op == PyUnaryOp.USub ? "(-$inner)" : inner
+  }
+  val b = e as PyBinOp
+  val l = __pyTyOf(b.left, env)!!
+  val r = __pyTyOf(b.right, env)!!
+  val A = __pyTyCode(b.left, env, name, flt)
+  val B = __pyTyCode(b.right, env, name, flt)
+  val ints = l.kind == 1 and r.kind == 1
+  val Af = l.kind == 1 ? "($A).toFloat()" : A
+  val Bf = r.kind == 1 ? "($B).toFloat()" : B
+  return when (b.op) {
+    PyOperator.Add -> ints ? "($A + $B)" : "($Af + $Bf)"
+    PyOperator.Sub -> ints ? "($A - $B)" : "($Af - $Bf)"
+    PyOperator.Mult -> ints ? "($A * $B)" : "($Af * $Bf)"
+    // Python's ZeroDivisionError from the runtime's division, which gives it.
+    PyOperator.Div -> __pyTyNonZero(b.right) ? "($Af / $Bf)" : "($B != ${r.kind == 1 ? "0" : "0.0"} ? $Af / $Bf : pyDiv($A, $B) as float)"
+    PyOperator.Mod -> l.lo >= __pyTyZero ? "($A % $B)" : "(($A % $B + $B) % $B)"
+    else -> "($A / $B)"
+  }
+}
+
+// Whether `e` is a number constant other than zero.
+internal fun __pyTyNonZero(e : PyExpr) : bool {
+  var x = e
+  if (x is PyUnaryOpExpr) { x = (x as PyUnaryOpExpr).operand }
+  if (!(x is PyConstant)) { return false }
+  val v = (x as PyConstant).value
+  return (v is int and !(v is bool) and v != 0) or (v is float and v != 0.0)
+}
+
+// A binding of a local, in the order of the function's statements: `kind` 0 an assignment of
+// `value`, 1 `op=` with `value`, 2 the variable of the range loop `loop`.
+internal class __PyTyBind(val kind : int, val op : PyOperator?, val value : PyExpr?, val loop : PyFor?)
+
+// Finds the typed locals of a function: `candidates` the locals nothing else sees, `rangeSign`
+// whether a for loop is counted in a WinterWolf int (0 not, 1 upwards, -1 downwards).
+internal class __PyTypedFinder(val candidates : Set<string>, val rangeSign : (PyFor) -> int) {
+  private val binds : open Map<string, open List<__PyTyBind>> = {:}
+  // The statement of the function each first plain assignment is, and the first statement that
+  // names it otherwise (reads it, or binds it another way).
+  private val firstAssign : open Map<string, int> = {:}
+  private val firstStatement : open Map<string, PyStmt> = {:}
+  // The typed locals whose first assignment gives a constant, each with that statement: the
+  // variable starts with the constant, and the statement makes no code.
+  val initials : open Map<string, PyStmt> = {:}
+  private val firstOther : open Map<string, int> = {:}
+  // Read outside the range loops it is the variable of.
+  private val readOutside : open Set<string> = Set<string>()
+  private val bad : open Set<string> = Set<string>()
+  // The range loops the walk is inside, each with its variable.
+  private val loops : open List<string> = []
+  private var frameUse = false
+
+  fun find(body : List<PyStmt>) : Map<string, __PyTy> {
+    for (k, s) in body.withIndex() { stmt(s, k, true) }
+    // locals(), vars(), dir(), exec and eval see the variables as they are.
+    if (frameUse) { return {:} }
+    // Sure to be bound wherever read.
+    val safe : open List<string> = []
+    for name in candidates {
+      if (name in bad) { continue }
+      val list = binds[name]
+      if (list == null) { continue }
+      val first = firstAssign[name]
+      val other = firstOther[name]
+      val byAssign = first != null and (other == null or other!! > first!!)
+      val byLoops = list!!.all { it.kind == 2 } and !(name in readOutside)
+      if (byAssign or byLoops) { safe.add(name) }
+      if (byAssign) {
+        val st = firstStatement[name]!!
+        val v = st is PyAssign ? (st as PyAssign).value : (st as PyAnnAssign).value!!
+        val c = __pyTyIntConst(v)
+        val f = v is PyConstant and (v as PyConstant).value is float or
+                v is PyUnaryOpExpr and (v as PyUnaryOpExpr).op == PyUnaryOp.USub and (v as PyUnaryOpExpr).operand is PyConstant and
+                ((v as PyUnaryOpExpr).operand as PyConstant).value is float
+        if ((c != null and c!! != 9223372036854775807) or (f and __pyTyOf(v, { n : string -> null }) != null)) { initials[name] = st }
+      }
+    }
+    // What each is: from nothing known, each assignment's type joined, until none changes; an
+    // int still growing after a few rounds is wide.
+    val env : open Map<string, __PyTy> = {:}
+    for name in safe { env[name] = __pyTyBottom }
+    val look = { n : string -> __pyTyLook(env, n) }
+    var round = 0
+    while (true) {
+      var changed = false
+      for name in safe {
+        var t = __pyTyBottom
+        for b in binds[name]!! { t = __pyTyJoin(t, bindType(name, b, env, look)) }
+        if (!t.same(env[name]!!)) {
+          if (round >= 6 and t.kind == 1) { t = __pyTyWide }
+          env[name] = t
+          changed = true
+        }
+      }
+      round += 1
+      if (!changed) { break }
+      // Not settled (it should be by now): nothing typed.
+      if (round > 40) { return {:} }
+    }
+    val result : open Map<string, __PyTy> = {:}
+    for name in env.keys { if (env[name]!!.kind >= 1 and env[name]!!.kind <= 3) { result[name] = env[name]!! } }
+    for name in initials.keys.toList() { if (result[name] == null) { initials.remove(name) } }
+    return result
+  }
+
+  private fun bindType(name : string, b : __PyTyBind, env : Map<string, __PyTy>, look : (string) -> __PyTy?) : __PyTy {
+    if (b.kind == 2) { return __pyTyRange(b.loop!!, rangeSign(b.loop!!)) }
+    var op = b.op
+    var value = b.value!!
+    // name = name op v is name op= v.
+    if (b.kind == 0 and value is PyBinOp and (value as PyBinOp).left is PyName and ((value as PyBinOp).left as PyName).id == name) {
+      op = (value as PyBinOp).op
+      value = (value as PyBinOp).right
+    } else if (b.kind == 0) {
+      return __pyTyOf(value, look) ?: __pyTyTop
+    }
+    val self = env[name]!!
+    val v = __pyTyOf(value, look)
+    if (v == null) { return __pyTyTop }
+    if (self.kind == 1 or self.kind == 2 or self.kind == 0) {
+      val t = __pyTyArith(op!!, self, v!!, value)
+      if (t != null) { return t!! }
+    }
+    // An int that may pass a WinterWolf int's bounds: wide, each step tested.
+    if ((self.kind == 1 or self.kind == 3) and v!!.kind == 1 and (op == PyOperator.Add or op == PyOperator.Sub or op == PyOperator.Mult)) {
+      return __pyTyWide
+    }
+    return __pyTyTop
+  }
+
+  private fun note(map : open Map<string, int>, name : string, k : int) {
+    val had = map[name]
+    if (had == null or had!! > k) { map[name] = k }
+  }
+
+  private fun read(name : string, k : int) {
+    if (!(name in candidates)) { return }
+    note(firstOther, name, k)
+    if (!(name in loops)) { readOutside.add(name) }
+  }
+
+  private fun bind(name : string, b : __PyTyBind, k : int, plainFirst : bool) {
+    if (!(name in candidates)) { return }
+    if (binds[name] == null) { binds[name] = [] }
+    binds[name]!!.add(b)
+    if (plainFirst and firstAssign[name] == null) {
+      firstAssign[name] = k
+      firstStatement[name] = current!!
+    } else {
+      note(firstOther, name, k)
+    }
+  }
+
+  // A name bound some other way (a tuple's item, with ... as, except ... as, import, def, a
+  // walrus, a comprehension's variable): never typed.
+  private fun spoil(e : any?) {
+    if (e is PyName) {
+      bad.add((e as PyName).id)
+      return
+    }
+    if (e is PyNode) { for f in (e as PyNode).fields() { spoil(f) } }
+    if (e is List<any?>) { for x in e as List<any?> { spoil(x) } }
+  }
+
+  private var current : PyStmt? = null
+
+  private fun stmt(s : PyStmt, k : int, direct : bool) {
+    current = s
+    when (s) {
+      is PyAssign -> {
+        expr(s.value, k)
+        if (s.targets.size == 1 and s.targets[0] is PyName) {
+          bind((s.targets[0] as PyName).id, __PyTyBind(0, null, s.value, null), k, direct)
+        } else {
+          for t in s.targets { target(t, k) }
+        }
+      }
+      is PyAnnAssign -> {
+        if (s.value != null) {
+          expr(s.value!!, k)
+          if (s.target is PyName) { bind((s.target as PyName).id, __PyTyBind(0, null, s.value, null), k, direct) } else { target(s.target, k) }
+        } else if (!(s.target is PyName)) {
+          target(s.target, k)
+        }
+      }
+      is PyAugAssign -> {
+        expr(s.value, k)
+        if (s.target is PyName) {
+          val name = (s.target as PyName).id
+          read(name, k)
+          bind(name, __PyTyBind(1, s.op, s.value, null), k, false)
+        } else {
+          target(s.target, k)
+        }
+      }
+      is PyFor -> {
+        expr(s.iter, k)
+        val sign = rangeSign(s)
+        var pushed = false
+        if (sign != 0 and s.target is PyName) {
+          val name = (s.target as PyName).id
+          bind(name, __PyTyBind(2, null, null, s), k, false)
+          loops.add(name)
+          pushed = true
+        } else {
+          spoil(s.target)
+        }
+        for x in s.body { stmt(x, k, false) }
+        if (pushed) { loops.removeLast() }
+        for x in s.orelse { stmt(x, k, false) }
+      }
+      is PyWhile -> {
+        expr(s.test, k)
+        for x in s.body { stmt(x, k, false) }
+        for x in s.orelse { stmt(x, k, false) }
+      }
+      is PyIf -> {
+        expr(s.test, k)
+        for x in s.body { stmt(x, k, false) }
+        for x in s.orelse { stmt(x, k, false) }
+      }
+      is PyTry -> {
+        for x in s.body { stmt(x, k, false) }
+        for h in s.handlers {
+          if (h.type != null) { expr(h.type!!, k) }
+          if (h.name != null) { bad.add(h.name!!) }
+          for x in h.body { stmt(x, k, false) }
+        }
+        for x in s.orelse { stmt(x, k, false) }
+        for x in s.finalbody { stmt(x, k, false) }
+      }
+      is PyWith -> {
+        for item in s.items {
+          expr(item.contextExpr, k)
+          if (item.optionalVars != null) { spoil(item.optionalVars) }
+        }
+        for x in s.body { stmt(x, k, false) }
+      }
+      is PyFunctionDef -> {
+        bad.add(s.name)
+        anything(s, k)
+      }
+      is PyClassDef -> {
+        bad.add(s.name)
+        anything(s, k)
+      }
+      is PyImport -> { for a in s.names { bad.add(a.asname ?: a.name.split(".")[0]) } }
+      is PyImportFrom -> { for a in s.names { bad.add(a.asname ?: a.name) } }
+      is PyDelete -> spoil(s.targets)
+      else -> anything(s, k)
+    }
+  }
+
+  // An assignment's target that is no plain name: its parts read, its names spoiled.
+  private fun target(t : PyExpr, k : int) {
+    when (t) {
+      is PyAttribute -> expr(t.value, k)
+      is PySubscript -> {
+        expr(t.value, k)
+        expr(t.slice, k)
+      }
+      else -> spoil(t)
+    }
+  }
+
+  private fun expr(e : PyExpr, k : int) => anything(e, k)
+
+  // Each name read in `x`, and any bound there spoiled; match patterns' names spoiled.
+  private fun anything(x : any?, k : int) {
+    if (x is PyName) {
+      val n = x as PyName
+      if (n.id == "locals" or n.id == "vars" or n.id == "dir" or n.id == "exec" or n.id == "eval") { frameUse = true }
+      if (n.ctx == PyCtx.Load) { read(n.id, k) } else { bad.add(n.id) }
+      return
+    }
+    if (x is PyNamedExpr) { spoil((x as PyNamedExpr).target) }
+    if (x is PyMatchAs and (x as PyMatchAs).name != null) { bad.add((x as PyMatchAs).name!!) }
+    if (x is PyMatchStar and (x as PyMatchStar).name != null) { bad.add((x as PyMatchStar).name!!) }
+    if (x is PyMatchMapping and (x as PyMatchMapping).rest != null) { bad.add((x as PyMatchMapping).rest!!) }
+    if (x is PyNode) { for f in (x as PyNode).fields() { anything(f, k) } }
+    if (x is List<any?>) { for y in x as List<any?> { anything(y, k) } }
+  }
+}
+
+// A typed local's type as an expression sees it: an int, a float, or nothing known yet; null
+// for a wide int or anything else.
+internal fun __pyTyLook(env : Map<string, __PyTy>, name : string) : __PyTy? {
+  val t = env[name]
+  if (t == null) { return null }
+  return t!!.kind <= 2 ? t : null
+}
+
+// The ints a range loop's variable takes: from its constant arguments, else any.
+internal fun __pyTyRange(loop : PyFor, sign : int) : __PyTy {
+  val args = (loop.iter as PyCall).args
+  val start = args.size == 1 ? 0 : __pyTyIntConst(args[0])
+  val stop = __pyTyIntConst(args.size == 1 ? args[0] : args[1])
+  val whole = __PyTy(1, __pyTyMin, __pyTyMax)
+  if (start == null or stop == null) {
+    if (start != null and sign > 0) { return __PyTy(1, BigInt.of(start!!), __pyTyMax) }
+    return whole
+  }
+  if (sign > 0) { return stop!! > start!! ? __PyTy(1, BigInt.of(start!!), BigInt.of(stop!!) - 1) : __PyTy(1, BigInt.of(start!!), BigInt.of(start!!)) }
+  return stop!! < start!! ? __PyTy(1, BigInt.of(stop!!) + 1, BigInt.of(start!!)) : __PyTy(1, BigInt.of(start!!), BigInt.of(start!!))
+}

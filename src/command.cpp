@@ -792,6 +792,14 @@ std::vector<std::string> libraryPaths() {
     return paths;
 }
 
+// Where imports look for libraries, as one line, for the cache: a kept program holds while it is
+// the same (a lib folder put beside ww.exe, or taken away, makes it again).
+static std::string librariesKey() {
+    std::string key;
+    for (const std::string& p : libraryPaths()) key += (key.empty() ? "" : "|") + p;
+    return key;
+}
+
 bool stdinIsTerminal() {
 #ifdef _WIN32
     return _isatty(_fileno(stdin)) != 0;
@@ -911,7 +919,7 @@ int loadProgram(const std::string& path, VM& vm, CompilerSession*& session, Prog
             readProgram(*programOwner, vm, data);
             program = programOwner.get();
             session = nullptr;
-        } else if (std::string kept; timed(compileTimes.cacheCheck, [&] { return cachedProgram(path, kept, builtInLibraries()); }) &&
+        } else if (std::string kept; timed(compileTimes.cacheCheck, [&] { return cachedProgram(path, kept, builtInLibraries(), librariesKey()); }) &&
                                       timed(compileTimes.cacheRead, [&] { return loadKept(vm, kept, programOwner); })) {
             // Nothing it was made from has changed since it was kept: it starts at once (D145).
             program = programOwner.get();
@@ -934,7 +942,7 @@ int loadProgram(const std::string& path, VM& vm, CompilerSession*& session, Prog
                 std::ostringstream image;
                 writeProgram(*made, image);
                 return image.str();
-            });
+            }, librariesKey());
         }
     } catch (const CompileError& e) {
         std::cerr << e.format() << "\n";
