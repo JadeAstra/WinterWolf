@@ -240,7 +240,10 @@ fun __clientHandshake(c : __TlsConnection, host : string, cacheKey : string, o :
   val sni = __isIpLiteral(host) ? null : name
   c.serverName = sni
   c.sessions = o.sessions
-  c.sessionKey = cacheKey
+  // Tickets are kept per identity shown as well as per server: a session one identity proved is not
+  // resumed as another.
+  val sessionKey = o.identity == null ? cacheKey : cacheKey + " as " + o.identity!!.certificates[0].fingerprint.toHex()
+  c.sessionKey = sessionKey
   val random = SecureRandom.bytes(32)
   val sessionId = SecureRandom.bytes(32)
   val suites13 = offer13 ? __kept(__suites13(), o.cipherSuites) { __suiteName(it) } : []
@@ -250,7 +253,7 @@ fun __clientHandshake(c : __TlsConnection, host : string, cacheKey : string, o :
   c.groups = groups
   // A share of the group most wanted; another the server asks for by HelloRetryRequest.
   var shares = offer13 ? [__KeyShare(groups[0])] : []
-  val ticket = offer13 and o.sessions != null ? o.sessions!!.take(cacheKey, __nowMillis()) : null
+  val ticket = offer13 and o.sessions != null ? __ticketToOffer(o, sessionKey, host) : null
   val transcript = __Transcript()
   var cookie : Bytes? = null
   var retried = false
@@ -526,6 +529,20 @@ fun __client13(c : __TlsConnection, o : TlsClientOptions, host : string, keys : 
   c.handshakeDone = true
 }
 
+// A ticket to resume with, where the cache has one whose server chain still passes the trust
+// these options give (it was taken under other options, or has expired since): resuming skips the
+// server's certificate, so a session is resumed only where a whole handshake would be trusted.
+fun __ticketToOffer(o : TlsClientOptions, key : string, host : string) : __TlsTicket? {
+  val ticket = o.sessions!!.take(key, __nowMillis())
+  if (ticket == null) { return null }
+  try {
+    (o.trust ?: TrustStore.system()).verify(ticket!!.peerCertificates, host, o.at ?: Instant.now(), ExtendedKeyUsage.serverAuth)
+    return ticket
+  } catch (e : IOException) {
+    return null
+  }
+}
+
 // A NewSessionTicket, kept to resume with.
 fun __receiveTicket(c : __TlsConnection, body : Bytes) {
   val r = __TlsReader(body)
@@ -727,8 +744,10 @@ fun __serverHandshake(c : __TlsConnection, o : TlsServerOptions) throws IOExcept
       identities.u32()
       val binder = binders.isEmpty ? null : binders.opaque(1, 32)
       if (binder == null) { __fault(__Tls.illegalParameter, "fewer binders than identities") }
-      val state = modeList.toList().any { it.toInt() == 1 } ? __openTicket(o, identity, keys) : null
+      val opened = modeList.toList().any { it.toInt() == 1 } ? __openTicket(o, identity, keys) : null
+      val state = opened != null and __ticketClientOk(o, opened!!.chain) ? opened!!.psk : null
       if (state != null) {
+        c.peerCertificates = opened!!.chain
         val early = keys.extract(null, state!!)
         val binderKey = keys.deriveSecret(early, "res binder", keys.emptyHash)
         val expected = keys.finishedMac(binderKey, binderBase.currentWith(m.raw[0..<hello.bindersAt]))
@@ -883,7 +902,11 @@ fun __sendTicket(c : __TlsConnection, o : TlsServerOptions) throws IOException {
   val psk = keys.expandLabel(c.resumptionSecret!!, "resumption", nonce, keys.hashSize)
   val lifetime = 86400
   val ageAdd = SecureRandom.bytes(4).int32(0) & 0xFFFFFFFF
-  val state = __TlsWriter().u8(1).u16(c.suite).u32(__nowMillis() / 1000).u32(lifetime).vector(1) { it.bytes(psk) }.toBytes()
+  // The client's chain goes in too, so that a resumed session knows who it is; where it would make
+  // the ticket too long for its field, no ticket.
+  if (c.peerCertificates.sumOf { it.der.size + 3 } > 60000) { return }
+  val state = __TlsWriter().u8(2).u16(c.suite).u32(__nowMillis() / 1000).u32(lifetime).vector(1) { it.bytes(psk) }
+    .vector(3) { list -> for (p in c.peerCertificates) { list.vector(3) { it.bytes(p.der) } } }.toBytes()
   val sealNonce = SecureRandom.bytes(12)
   val ticket = __TlsWriter().bytes(sealNonce).bytes(o.ticketCipher.seal(sealNonce, state)).toBytes()
   val m = __handshakeMessage(__Tls.newSessionTicket) { w ->
@@ -895,24 +918,46 @@ fun __sendTicket(c : __TlsConnection, o : TlsServerOptions) throws IOException {
   c.sendHandshake(m)
 }
 
-// A ticket's PSK, where it is this server's, of a suite of `keys`' hash, and has not run out.
-fun __openTicket(o : TlsServerOptions, ticket : Bytes, keys : __TlsKeys) : Bytes? {
+// What a ticket holds: the session's PSK, and the client's chain (empty where it showed none).
+class __TicketState(val psk : Bytes, val chain : List<Certificate>)
+
+// Whether a ticket's client may resume under these options: its chain checked again (it may have
+// expired since), and none at all where a client is required.
+fun __ticketClientOk(o : TlsServerOptions, chain : List<Certificate>) : bool {
+  if (o.clientAuthentication == TlsClientAuthentication.none) { return chain.isEmpty() }
+  if (chain.isEmpty()) { return o.clientAuthentication != TlsClientAuthentication.required }
+  try {
+    o.clientTrust!!.verify(chain, null, Instant.now(), ExtendedKeyUsage.clientAuth)
+    return true
+  } catch (e : CertificateException) {
+    return false
+  }
+}
+
+// A ticket's PSK and client chain, where it is this server's, of a suite of `keys`' hash, and has
+// not run out.
+fun __openTicket(o : TlsServerOptions, ticket : Bytes, keys : __TlsKeys) : __TicketState? {
   if (ticket.size < 12 + 16 + 1) { return null }
   val state = o.ticketCipher.open(ticket[0..<12], ticket[12..])
   if (state == null) { return null }
   try {
     val r = __TlsReader(state!!)
-    if (r.u8() != 1) { return null }
+    if (r.u8() != 2) { return null }
     val suite = r.u16()
     val issued = r.u32()
     val lifetime = r.u32()
     val psk = r.opaque(1)
+    val list = r.vector(3)
+    val chain : open List<Certificate> = []
+    while (!list.isEmpty) { chain.add(Certificate(list.opaque(3, 1))) }
     r.done()
     if (__TlsKeys(suite).sha384 != keys.sha384) { return null }
     val now = __nowMillis() / 1000
     if (now < issued or now - issued > lifetime) { return null }
-    return psk
+    return __TicketState(psk, chain)
   } catch (f : __TlsFault) {
+    return null
+  } catch (e : CertificateException) {
     return null
   }
 }

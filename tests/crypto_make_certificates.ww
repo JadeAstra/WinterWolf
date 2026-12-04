@@ -1,0 +1,329 @@
+// A program as its own CA (the projects' needs plan, part 1): DistinguishedName.parse and of,
+// Certificate.make for roots, CAs under them and leaves, checked by TrustStore.verify; what
+// make refuses; TrustStore.none; and TLS on this computer with a chain from the program's own
+// root, a client's certificate from it too.
+import Crypto.*
+
+// ---- Names ----
+val dn = DistinguishedName.parse("CN=Example Mail CA, O=Example\\, Inc., C=NL")
+print(dn)                                                     // expect: CN=Example Mail CA, O=Example\, Inc., C=NL
+print(dn.parts.size, dn.commonName, dn.valuesOf(X509Oid.organization), dn.valuesOf(X509Oid.country))   // expect: 3 Example Mail CA ["Example, Inc."] ["NL"]
+// DER has the most general first; C is a PrintableString, the others UTF8String.
+print(DerReader(dn.der).sequence().set().sequence().also { it.oid() }.next().tag == DerTag.printableString)   // expect: true
+print(DistinguishedName.parse(dn.toString()) == dn)          // expect: true
+print(DistinguishedName.parse("cn = box.test ,o=  Example  ") == DistinguishedName.parse("CN=Box.Test, O=example"))   // expect: true
+print(DistinguishedName.parse("build box"))                  // expect: CN=build box
+print(DistinguishedName.parse("").isEmpty)                    // expect: true
+val multi = DistinguishedName.parse("OU=Mail+CN=relay, DC=example, DC=com")
+print(multi.parts.size, multi.parts[2].size, multi.valuesOf(X509Oid.domainComponent))   // expect: 3 2 ["com", "example"]
+print(DistinguishedName.parse("CN=\\23hash\\20, O=caf\\C3\\A9").valuesOf(X509Oid.commonName), DistinguishedName.parse("CN=\\23hash\\20, O=caf\\C3\\A9").valuesOf(X509Oid.organization))   // expect: ["#hash "] ["café"]
+print(DistinguishedName.parse("2.5.4.3=#0c0378797a").commonName, DistinguishedName.parse("oid.2.5.4.10=x").valuesOf(X509Oid.organization))   // expect: xyz ["x"]
+print(DistinguishedName.of([[NameAttribute(X509Oid.country, "NL")], [NameAttribute(X509Oid.commonName, "a=b")]]))   // expect: CN=a\=b, C=NL
+for bad in ["CN=x,", "XX=y", "C=Netherlands", "CN=", "CN=x, O", "CN=#zz", "serialNumber=a_b", "CN=x\\"] {
+  try { DistinguishedName.parse(bad); print("taken: $bad") } catch (e : IllegalArgumentException) { print(e.message) }
+}
+// expect: not a name: it ends with ','
+// expect: not a name: 'XX' is no attribute known here (CN, O, OU, C, L, ST, STREET, DC, UID, SN, GN, title, serialNumber, emailAddress, or an object identifier)
+// expect: not a name: a country is two letters (C=NL), not 'Netherlands'
+// expect: not a name: the value of CN is empty
+// expect: not a name: no '=' after 'O' (at 7)
+// expect: not a name: the value of CN is not DER in hex: 'z' at 0 is not a hex digit
+// expect: not a name: '_' is not in a serialNumber's characters (PrintableString)
+// expect: not a name: it ends with '\'
+
+// ---- A root, a CA under it, leaves ----
+fun check(store : TrustStore, chain : List<Certificate>, host : string? = null, at : Instant = Instant.now(),
+          purpose : string = ExtendedKeyUsage.serverAuth) : string {
+  try {
+    return store.verify(chain, host, at, purpose).map { it.subject.commonName ?: "-" }.join(" < ")
+  } catch (e : CertificateException) {
+    return "refused: ${e.message}"
+  }
+}
+for kind in ["Ed25519", "P-256", "P-384", "RSA"] {
+  fun newKey() : PrivateKey => when (kind) {
+    "Ed25519" -> Ed25519PrivateKey.generate()
+    "P-256" -> P256PrivateKey.generate()
+    "P-384" -> P384PrivateKey.generate()
+    else -> RsaPrivateKey.generate(2048)
+  }
+  val rootKey = newKey()
+  val root = Certificate.make(rootKey, "CN=Test Root, O=WinterWolf", isCa = true, validFor = 3650.days)
+  val caKey = newKey()
+  val ca = Certificate.make(caKey, "CN=Test Mail CA, O=WinterWolf", isCa = true, pathLength = 0, validFor = 1000.days,
+                            issuer = root, issuerKey = rootKey)
+  val leafKey = newKey()
+  val leaf = Certificate.make(leafKey, "CN=mail.example.test", names = ["mail.example.test", "*.mx.example.test", "192.0.2.7", "::1", "postmaster@example.test"],
+                              issuer = ca, issuerKey = caKey)
+  val store = TrustStore([root])
+  print(kind, root.isCa, root.isSelfIssued, root.isSignedBy(root), root.pathLength, root.keyUsage!!.sortedBy { it.ordinal }, root.extendedKeyUsage)
+  print(ca.isCa, ca.pathLength, ca.issuer == root.subject, ca.isSignedBy(root), ca.authorityKeyId == root.subjectKeyId, ca.subjectKeyId!!.size)
+  print(leaf.isCa, leaf.keyUsage, leaf.dnsNames, leaf.ipAddresses, leaf.namesOf(GeneralNameKind.email), leaf.isSignedBy(ca),
+        leaf.extendedKeyUsage == [ExtendedKeyUsage.serverAuth, ExtendedKeyUsage.clientAuth], Certificate.fromPem(leaf.toPem()) == leaf)
+  print(check(store, [leaf, ca], "mail.example.test"), "|", check(store, [leaf, ca], "a.mx.example.test"), "|", check(store, [leaf, ca], "192.0.2.7"))
+  print(check(store, [leaf, ca], purpose = ExtendedKeyUsage.clientAuth))
+  print(check(store, [leaf, ca], "other.example.test"))
+  print(check(store, [leaf, ca], at = Instant.now() + 400.days).contains("expired"),
+        check(TrustStore([Certificate.make(newKey(), "CN=Test Root, O=WinterWolf", isCa = true)]), [leaf, ca]).startsWith("refused: "),
+        check(store, [leaf]).startsWith("refused: "))
+}
+// expect: Ed25519 true true true null [digitalSignature, keyCertSign, crlSign] null
+// expect: true 0 true true true 20
+// expect: false {digitalSignature} ["mail.example.test", "*.mx.example.test"] [192.0.2.7, ::1] ["postmaster@example.test"] true true true
+// expect: mail.example.test < Test Mail CA < Test Root | mail.example.test < Test Mail CA < Test Root | mail.example.test < Test Mail CA < Test Root
+// expect: mail.example.test < Test Mail CA < Test Root
+// expect: refused: the certificate CN=mail.example.test: it is not for other.example.test (it is for mail.example.test, *.mx.example.test, 192.0.2.7, ::1 and 1 more)
+// expect: true true true
+// expect: P-256 true true true null [digitalSignature, keyCertSign, crlSign] null
+// expect: true 0 true true true 20
+// expect: false {digitalSignature} ["mail.example.test", "*.mx.example.test"] [192.0.2.7, ::1] ["postmaster@example.test"] true true true
+// expect: mail.example.test < Test Mail CA < Test Root | mail.example.test < Test Mail CA < Test Root | mail.example.test < Test Mail CA < Test Root
+// expect: mail.example.test < Test Mail CA < Test Root
+// expect: refused: the certificate CN=mail.example.test: it is not for other.example.test (it is for mail.example.test, *.mx.example.test, 192.0.2.7, ::1 and 1 more)
+// expect: true true true
+// expect: P-384 true true true null [digitalSignature, keyCertSign, crlSign] null
+// expect: true 0 true true true 20
+// expect: false {digitalSignature} ["mail.example.test", "*.mx.example.test"] [192.0.2.7, ::1] ["postmaster@example.test"] true true true
+// expect: mail.example.test < Test Mail CA < Test Root | mail.example.test < Test Mail CA < Test Root | mail.example.test < Test Mail CA < Test Root
+// expect: mail.example.test < Test Mail CA < Test Root
+// expect: refused: the certificate CN=mail.example.test: it is not for other.example.test (it is for mail.example.test, *.mx.example.test, 192.0.2.7, ::1 and 1 more)
+// expect: true true true
+// expect: RSA true true true null [digitalSignature, keyCertSign, crlSign] null
+// expect: true 0 true true true 20
+// expect: false {digitalSignature} ["mail.example.test", "*.mx.example.test"] [192.0.2.7, ::1] ["postmaster@example.test"] true true true
+// expect: mail.example.test < Test Mail CA < Test Root | mail.example.test < Test Mail CA < Test Root | mail.example.test < Test Mail CA < Test Root
+// expect: mail.example.test < Test Mail CA < Test Root
+// expect: refused: the certificate CN=mail.example.test: it is not for other.example.test (it is for mail.example.test, *.mx.example.test, 192.0.2.7, ::1 and 1 more)
+// expect: true true true
+
+// ---- Purposes, subjects, what make refuses ----
+val rootKey = P256PrivateKey.generate()
+val root = Certificate.make(rootKey, "CN=Own Root", isCa = true, validFor = 3650.days)
+val store = TrustStore([root])
+val serverOnlyKey = P256PrivateKey.generate()
+val serverOnly = Certificate.make(serverOnlyKey, "CN=server only", extendedKeyUsage = [ExtendedKeyUsage.serverAuth], issuer = root, issuerKey = rootKey)
+print(check(store, [serverOnly]), "|", check(store, [serverOnly], purpose = ExtendedKeyUsage.clientAuth))
+// expect: server only < Own Root | refused: the certificate CN=server only: its extended key usage does not have clientAuth
+val anyPurpose = Certificate.make(P256PrivateKey.generate(), "CN=any", extendedKeyUsage = [], issuer = root, issuerKey = rootKey)
+print(anyPurpose.extendedKeyUsage, check(store, [anyPurpose], purpose = ExtendedKeyUsage.clientAuth))   // expect: null any < Own Root
+// An empty subject: the names alone, their extension critical.
+val nameless = Certificate.make(P256PrivateKey.generate(), "", names = ["nameless.test"], issuer = root, issuerKey = rootKey)
+print(nameless.subject.isEmpty, nameless.extensions.first { it.oid == X509Oid.subjectAltName }.critical, check(store, [nameless], "nameless.test"))   // expect: true true - < Own Root
+// A certificate for a public key alone, signed by the root (the key's holder keeps the private key).
+val heldElsewhere = X25519PrivateKey.generate()
+val forPublic = Certificate.make(heldElsewhere.publicKey, "CN=agreement", issuer = root, issuerKey = rootKey, keyUsage = [KeyUsage.keyAgreement].toSet(), extendedKeyUsage = [])
+print(forPublic.keyUsage, forPublic.isSignedBy(root), forPublic.publicKeyDer == PublicKeys.toDer(heldElsewhere.publicKey))   // expect: {keyAgreement} true true
+val leafKey = P256PrivateKey.generate()
+val leaf = Certificate.make(leafKey, "CN=leaf", names = ["leaf.test"], issuer = root, issuerKey = rootKey)
+val zeroKey = P256PrivateKey.generate()
+val zero = Certificate.make(zeroKey, "CN=zero", isCa = true, pathLength = 0, issuer = root, issuerKey = rootKey, validFor = 100.days)
+for bad in [
+  { -> Certificate.make(P256PrivateKey.generate(), "CN=x", issuer = leaf, issuerKey = leafKey) },
+  { -> Certificate.make(P256PrivateKey.generate(), "CN=x", issuer = root) },
+  { -> Certificate.make(P256PrivateKey.generate(), "CN=x", issuer = root, issuerKey = leafKey) },
+  { -> Certificate.make(P256PrivateKey.generate(), "CN=x", isCa = true, issuer = zero, issuerKey = zeroKey, validFor = 10.days) },
+  { -> Certificate.make(P256PrivateKey.generate(), "CN=x", issuer = zero, issuerKey = zeroKey, validFor = 1000.days) },
+  { -> Certificate.make(P256PrivateKey.generate(), "", isCa = true) },
+  { -> Certificate.make(P256PrivateKey.generate(), "") },
+  { -> Certificate.make(P256PrivateKey.generate(), "CN=x", names = ["not a name"]) },
+  { -> Certificate.make(P256PrivateKey.generate(), "CN=x", validFor = 0.days) },
+  { -> Certificate.make(P256PrivateKey.generate(), "CN=x", pathLength = 1) },
+  { -> Certificate.make(X25519PrivateKey.generate(), "CN=x") },
+  { -> Certificate.make(heldElsewhere.publicKey, "CN=x") }] {
+  try { bad(); print("made") } catch (e : IllegalArgumentException) { print(e.message!!.replace(Regex("good until .*"), "good until ...")) }
+}
+// expect: the issuer CN=leaf is not a CA
+// expect: an issuer and its key are given together, or neither
+// expect: the issuer's key is not the issuer's certificate's (its public key differs)
+// expect: the issuer CN=zero may have no CA under it (its pathLength is 0)
+// expect: the certificate would outlive its issuer, good until ...
+// expect: a CA's subject is not empty
+// expect: a certificate with an empty subject has names
+// expect: the name 'not a name' is not a DNS name, an email address or an IP address
+// expect: a certificate is good for a time longer than none, not 0s
+// expect: a pathLength is a CA's, 0 or more
+// expect: a certificate is signed by an Ed25519, P-256, P-384 or RSA key
+// expect: a certificate for a public key alone is signed by an issuer
+// A CA under one of pathLength 0 is made by no one here, and verify refuses one made elsewhere's
+// way round: a leaf under zero is fine.
+val underZero = Certificate.make(P256PrivateKey.generate(), "CN=under zero", names = ["under.test"], issuer = zero, issuerKey = zeroKey, validFor = 50.days)
+print(check(store, [underZero, zero], "under.test"))         // expect: under zero < zero < Own Root
+
+// ---- TrustStore.none ----
+val strangerKey = Ed25519PrivateKey.generate()
+val expiredStranger = Certificate.make(strangerKey, "CN=stranger", names = ["stranger.test"], notBefore = Instant.now() - 30.days, validFor = 1.days)
+print(TrustStore.none.isNone, store.isNone, check(TrustStore.none, [expiredStranger], "elsewhere.test"))   // expect: true false stranger
+try { TrustStore.none.verify([]) } catch (e : CertificateException) { print(e.message) }   // expect: no certificate to check
+
+
+// ---- TLS on this computer ----
+val listener = ServerSocket(0, bindAddress = "127.0.0.1")
+fun serve(options : TlsServerOptions) {
+  thread {
+    val s = listener.accept()
+    try {
+      val tls = TlsSocket.server(s, options)
+      val peer = tls.peerCertificates.isEmpty() ? "no one" : tls.peerCertificates[0].subject.commonName ?: "-"
+      tls.writer.println("hello ${tls.reader.readLine()} as $peer${tls.isResumed ? ", resumed" : ""}")
+      tls.close()
+    } catch (e : IOException) {
+      s.close()
+    }
+  }
+}
+fun call(options : TlsClientOptions) : string {
+  try {
+    val tls = TlsSocket.connect("127.0.0.1", listener.localPort, options)
+    tls.writer.println("client")
+    val got = tls.reader.readLine() ?: "nothing"
+    val seen = tls.peerCertificates[0].subject.commonName
+    tls.close()
+    return "$got (saw $seen)"
+  } catch (e : IOException) {
+    return "refused"
+  }
+}
+val caKey = P256PrivateKey.generate()
+val ca = Certificate.make(caKey, "CN=Own CA", isCa = true, issuer = root, issuerKey = rootKey, validFor = 1000.days)
+val serverKey = P256PrivateKey.generate()
+val server = Certificate.make(serverKey, "CN=127.0.0.1", names = ["localhost", "127.0.0.1"], issuer = ca, issuerKey = caKey)
+val serverOptions = TlsServerOptions(TlsIdentity(serverKey, [server, ca]))
+// The chain checks up to the root, the address as the name; the ticket it leaves resumes.
+val sessions = TlsSessionCache()
+serve(serverOptions)
+print(call(TlsClientOptions(trust = store, sessions = sessions)))      // expect: hello client as no one (saw 127.0.0.1)
+serve(serverOptions)
+print(call(TlsClientOptions(trust = store, sessions = sessions)))      // expect: hello client as no one, resumed (saw 127.0.0.1)
+// Not the system's roots: refused by default.
+serve(serverOptions)
+print(call(TlsClientOptions()))                                        // expect: refused
+// TrustStore.none: an expired certificate for another name, signed by itself, still encrypted.
+val strangerOptions = TlsServerOptions(TlsIdentity(strangerKey, [expiredStranger]))
+serve(strangerOptions)
+print(call(TlsClientOptions(trust = TrustStore.none)))                 // expect: hello client as no one (saw stranger)
+serve(strangerOptions)
+print(call(TlsClientOptions(trust = store)))                           // expect: refused
+// A ticket got under TrustStore.none is not resumed where the trust asked for would refuse the
+// server: resuming skips its certificate, so the whole handshake is made, and refused.
+val noneSessions = TlsSessionCache()
+serve(serverOptions)
+print(call(TlsClientOptions(trust = TrustStore.none, sessions = noneSessions)))   // expect: hello client as no one (saw 127.0.0.1)
+serve(serverOptions)
+print(call(TlsClientOptions(trust = TrustStore([Certificate.make(P256PrivateKey.generate(), "CN=Own Root", isCa = true)]), sessions = noneSessions)))   // expect: refused
+// TrustStore.none still asks the server to prove it holds its certificate's key. In TLS 1.2 the
+// server's Certificate goes unencrypted, so one in the middle can put another's there (the
+// stranger's, whose key it has not): the server's signature on its key exchange does not fit that
+// certificate's key, and the client refuses.
+fun swapCertificate(flight : Bytes, chain : List<Certificate>) : Bytes {
+  // The server's records as they come: handshake messages taken out of the records, the
+  // Certificate (type 11) replaced, each message sent back in a record of its own.
+  var out = Bytes(0)
+  var i = 0
+  var messages = Bytes(0)
+  while (i + 5 <= flight.size) {
+    val size = flight[i + 3].toInt() * 256 + flight[i + 4].toInt()
+    messages = messages + flight[i + 5..<i + 5 + size]
+    i += 5 + size
+  }
+  var j = 0
+  while (j + 4 <= messages.size) {
+    val size = (messages[j + 1].toInt() << 16) | (messages[j + 2].toInt() << 8) | messages[j + 3].toInt()
+    var message = messages[j..<j + 4 + size]
+    if (messages[j].toInt() == 11) {
+      var list = Bytes(0)
+      for (c in chain) { list = list + Bytes([c.der.size >> 16, (c.der.size >> 8) & 0xFF, c.der.size & 0xFF]) + c.der }
+      val body = Bytes([list.size >> 16, (list.size >> 8) & 0xFF, list.size & 0xFF]) + list
+      message = Bytes([11, body.size >> 16, (body.size >> 8) & 0xFF, body.size & 0xFF]) + body
+    }
+    out = out + Bytes([22, 3, 3, message.size >> 8, message.size & 0xFF]) + message
+    j += 4 + size
+  }
+  return out
+}
+fun readRecords(r : Reader, until : int) : Bytes {
+  // Records up to and with the handshake message `until` (ServerHelloDone, 14).
+  var got = Bytes(0)
+  while (true) {
+    val part = r.read()
+    if (part == null) { return got }
+    got = got + part!!
+    // Done when the last record ends the flight: its last message is of type `until`.
+    var i = 0
+    var last = -1
+    var whole = true
+    while (i < got.size) {
+      if (i + 5 > got.size) { whole = false; break }
+      val size = got[i + 3].toInt() * 256 + got[i + 4].toInt()
+      if (i + 5 + size > got.size) { whole = false; break }
+      last = i
+      i += 5 + size
+    }
+    if (whole and last >= 0) {
+      // Each message in the last record: the type of its last one.
+      val size = got[last + 3].toInt() * 256 + got[last + 4].toInt()
+      var k = last + 5
+      var type = -1
+      while (k + 4 <= last + 5 + size) {
+        type = got[k].toInt()
+        k += 4 + ((got[k + 1].toInt() << 16) | (got[k + 2].toInt() << 8) | got[k + 3].toInt())
+      }
+      if (type == until) { return got }
+    }
+  }
+}
+val middle = ServerSocket(0, bindAddress = "127.0.0.1")
+thread {
+  val fromClient = middle.accept()
+  try {
+    val toServer = Socket("127.0.0.1", listener.localPort)
+    thread {
+      try {
+        while (true) {
+          val part = fromClient.reader.read()
+          if (part == null) { break }
+          toServer.writer.write(part!!)
+          toServer.writer.flush()
+        }
+      } catch (e : IOException) { }
+      toServer.close()
+    }
+    fromClient.writer.write(swapCertificate(readRecords(toServer.reader, 14), [expiredStranger]))
+    fromClient.writer.flush()
+    while (true) {
+      val part = toServer.reader.read()
+      if (part == null) { break }
+      fromClient.writer.write(part!!)
+      fromClient.writer.flush()
+    }
+  } catch (e : IOException) { }
+  fromClient.close()
+}
+serve(serverOptions)
+try {
+  TlsSocket.connect("127.0.0.1", middle.localPort, TlsClientOptions(trust = TrustStore.none, maximumVersion = TlsVersion.tls12))
+  print("taken")
+} catch (e : IOException) {
+  print(e.message)
+}
+// expect: the server's ServerKeyExchange signature is not good (decrypt_error sent)
+middle.close()
+// A client's certificate from the same CA, for TLS clients (the default for a leaf); resumed, the
+// server still knows who the client is.
+val clientKey = P256PrivateKey.generate()
+val client = Certificate.make(clientKey, "CN=relay.example.test", issuer = ca, issuerKey = caKey)
+val wantsClients = TlsServerOptions(TlsIdentity(serverKey, [server, ca]), clientAuthentication = TlsClientAuthentication.required, clientTrust = store)
+val clientSessions = TlsSessionCache()
+serve(wantsClients)
+print(call(TlsClientOptions(trust = store, identity = TlsIdentity(clientKey, [client, ca]), sessions = clientSessions)))   // expect: hello client as relay.example.test (saw 127.0.0.1)
+serve(wantsClients)
+print(call(TlsClientOptions(trust = store, identity = TlsIdentity(clientKey, [client, ca]), sessions = clientSessions)))   // expect: hello client as relay.example.test, resumed (saw 127.0.0.1)
+// One made for servers alone is refused as a client, and does not resume the session another
+// identity proved.
+val serverOnlyClientKey = P256PrivateKey.generate()
+val serverOnlyClient = Certificate.make(serverOnlyClientKey, "CN=server only client", extendedKeyUsage = [ExtendedKeyUsage.serverAuth], issuer = ca, issuerKey = caKey)
+serve(wantsClients)
+print(call(TlsClientOptions(trust = store, identity = TlsIdentity(serverOnlyClientKey, [serverOnlyClient, ca]), sessions = clientSessions)))   // expect: refused
+// No certificate at all, where one is required.
+serve(wantsClients)
+print(call(TlsClientOptions(trust = store, sessions = clientSessions)))   // expect: refused
+listener.close()

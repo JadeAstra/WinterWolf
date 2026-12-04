@@ -1,0 +1,51 @@
+// A throwaway PKI made by Certificate.make, for tools/crypto/make_interop.sh to check with OpenSSL:
+//
+//   ww make_pki.ww FOLDER KIND        KIND: p256 (the default), p384, ed25519 or rsa
+//
+// Writes into FOLDER, each as NAME.pem (the certificate), NAME.key (its key, PKCS #8 PEM) and
+// NAME.p12 (key and chain, password "pw"):
+//   root      a root CA
+//   ca        a CA under it (pathLength 0)
+//   server    a leaf for server.test and 127.0.0.1, for servers and clients (the default)
+//   client    a leaf for clients and servers, with no names (CN=client.test)
+//   serveronly a leaf for TLS servers alone
+//   expired   a leaf for server.test, expired yesterday
+//   stranger  a leaf for server.test, signed by itself
+// and chain.pem, the CA (what goes after a leaf).
+import Crypto.*
+
+val folder = FilePath(Program.arguments[0])
+val kind = Program.arguments.size > 1 ? Program.arguments[1] : "p256"
+fun newKey() : PrivateKey => when (kind) {
+  "p384" -> P384PrivateKey.generate()
+  "ed25519" -> Ed25519PrivateKey.generate()
+  "rsa" -> RsaPrivateKey.generate(2048)
+  else -> P256PrivateKey.generate()
+}
+fun save(name : string, key : PrivateKey, chain : List<Certificate>) {
+  folder.resolve("$name.pem").writeText(chain[0].toPem())
+  folder.resolve("$name.key").writeText(PrivateKeys.toPem(key))
+  folder.resolve("$name.p12").writeBytes(Pkcs12.write([Pkcs12Entry(key, chain)], "pw", iterations = 2048))
+}
+
+val rootKey = newKey()
+val root = Certificate.make(rootKey, "CN=Make Interop Root, O=WinterWolf, C=NL", isCa = true, validFor = 30.days)
+save("root", rootKey, [root])
+val caKey = newKey()
+val ca = Certificate.make(caKey, "CN=Make Interop CA, O=WinterWolf, C=NL", isCa = true, pathLength = 0, validFor = 20.days,
+                          issuer = root, issuerKey = rootKey)
+save("ca", caKey, [ca, root])
+folder.resolve("chain.pem").writeText(ca.toPem())
+fun leaf(name : string, subject : string, names : List<string>, purposes : List<string>? = null,
+         notBefore : Instant? = null, validFor : Duration = 10.days) {
+  val key = newKey()
+  save(name, key, [Certificate.make(key, subject, names = names, extendedKeyUsage = purposes, notBefore = notBefore,
+                                    validFor = validFor, issuer = ca, issuerKey = caKey), ca])
+}
+leaf("server", "CN=server.test", ["server.test", "127.0.0.1"])
+leaf("client", "CN=client.test", [])
+leaf("serveronly", "CN=server.test", ["server.test", "127.0.0.1"], purposes = [ExtendedKeyUsage.serverAuth])
+leaf("expired", "CN=server.test", ["server.test", "127.0.0.1"], notBefore = Instant.now() - 5.days, validFor = 4.days)
+val strangerKey = newKey()
+save("stranger", strangerKey, [Certificate.make(strangerKey, "CN=server.test", names = ["server.test", "127.0.0.1"])])
+print("made in $folder ($kind)")

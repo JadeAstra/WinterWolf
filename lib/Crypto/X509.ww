@@ -149,6 +149,32 @@ class DistinguishedName {
   // As RFC 4514 writes it, the most particular first: CN=example.com, O=Example, C=US.
   override fun toString() : string =>
     parts.reversed().map { rdn -> rdn.map { it.label + "=" + __escapeName(it.value) }.join("+") }.join(", ")
+
+  static {
+    // A name from text as RFC 4514 writes it, the most particular first, as toString gives it:
+    // "CN=mail.example.com, O=Example, C=US". The labels toString writes (CN, O, OU, C, L, ST,
+    // STREET, DC, UID, SN, GN, title, serialNumber, emailAddress), in any case, or an object
+    // identifier ("2.5.4.3=x"); "+" joins attributes of one relative name; "\" escapes a character
+    // or gives a byte in two hex digits; a value of "#" and hex is its DER as it is. Text with no
+    // "=" in it is a common name alone ("build box" is CN=build box); "" is the empty name. A
+    // country (C) and a serialNumber are written as PrintableString, a DC and an emailAddress as
+    // IA5String, the others as UTF8String. An IllegalArgumentException that says where text is not
+    // a name.
+    //   val name = DistinguishedName.parse("CN=Example Mail CA, O=Example, C=NL")
+    fun parse(text : string) : DistinguishedName => __nameOf(__parseName(text))
+    // A name from its relative names, most general first (as parts has them), each of one
+    // attribute or more; its values written as parse writes them.
+    fun of(parts : List<List<NameAttribute>>) : DistinguishedName {
+      val w = DerWriter()
+      w.sequence { all ->
+        for (rdn in parts) {
+          if (rdn.isEmpty()) { throw IllegalArgumentException("a relative name has one attribute or more") }
+          all.raw(__rdnDer(rdn.map { __nameAttributeDer(it.oid, __attributeValueDer(it.oid, it.value)) }))
+        }
+      }
+      return __nameOf(w.toBytes())
+    }
+  }
 }
 
 // What kind of name a GeneralName is (RFC 5280's choices).
@@ -495,55 +521,180 @@ class Certificate {
     // other's certificates (TrustStore.pinned) show each other; no CA would take it. An Ed25519,
     // P-256, P-384 or RSA key (signed with SHA-256, P-384's with SHA-384); an
     // IllegalArgumentException for another, an empty name, or days not 1 or more (a
-    // CertificateException only where what it made cannot be read back, which it can).
+    // CertificateException only where what it made cannot be read back, which it can). The same
+    // as Certificate.make with those choices.
     //   val key = Ed25519PrivateKey.generate()
     //   val mine = Certificate.selfSigned(key, "build-box")
     fun selfSigned(key : PrivateKey, name : string, days : int = 3650) : Certificate throws CertificateException {
       if (name.isEmpty()) { throw IllegalArgumentException("a certificate's name is not empty") }
       if (days < 1) { throw IllegalArgumentException("a certificate is good for 1 day or more, not $days") }
-      val algorithm = DerWriter()
-      when (key) {
-        is Ed25519PrivateKey -> algorithm.sequence { it.oid("1.3.101.112") }
-        is P256PrivateKey -> algorithm.sequence { it.oid("1.2.840.10045.4.3.2") }
-        is P384PrivateKey -> algorithm.sequence { it.oid("1.2.840.10045.4.3.3") }
-        is RsaPrivateKey -> algorithm.sequence { a -> a.oid("1.2.840.113549.1.1.11").nul() }
-        else -> throw IllegalArgumentException("a self-signed certificate is made for an Ed25519, P-256, P-384 or RSA key")
+      if (__signatureAlgorithmOf(key) == null) { throw IllegalArgumentException("a self-signed certificate is made for an Ed25519, P-256, P-384 or RSA key") }
+      val now = Instant.fromEpochSeconds(Instant.now().epochSeconds)
+      return make(key, DistinguishedName.of([[NameAttribute(X509Oid.commonName, name)]]),
+                  names = __validDnsName(name, true) ? [name] : [], notBefore = now - 1.days, validFor = (days + 1).days)
+    }
+
+    // A certificate for `key` (its private key, or only its public key where another signs it),
+    // to `subject`, signed by `issuerKey` as `issuer` says, or by `key` itself where no issuer is
+    // given (a root, or a certificate two programs pin). What a program needs to be its own CA:
+    // a root, CAs under it, and leaves for its servers and clients.
+    //
+    // `subject` is a DistinguishedName, or text DistinguishedName.parse reads ("CN=Example Mail
+    // CA, O=Example", or a common name alone); "" is the empty subject, which a leaf with `names`
+    // may have. `names` are the subject alternative names: an IP address ("192.0.2.7", "::1") as
+    // one, a name with "@" as an email address, anything else as a DNS name ("mail.example.com",
+    // "*.example.com"). Good from `notBefore` (an hour before now where left out, as CAs backdate
+    // for clocks a little behind) for `validFor`.
+    //
+    // A CA (`isCa`) may sign certificates and lists of revoked ones (keyCertSign, cRLSign and
+    // digitalSignature), at most `pathLength` CAs under it where given; it has no extended key
+    // usage unless given one. A leaf is for signing (digitalSignature) and, unless
+    // `extendedKeyUsage` says otherwise, for TLS servers and clients both ([] leaves the extension
+    // out: any purpose). `keyUsage` given replaces what is chosen. Every certificate has a subject
+    // key identifier (the first 160 bits of the SHA-256 of its key, as RFC 7093 has it) and an
+    // authority key identifier (its issuer's), basic constraints marked critical, and a serial
+    // number of 16 random bytes.
+    //
+    // Signed with SHA-256 by an Ed25519, P-256 or RSA key (PKCS #1 v1.5), with SHA-384 by a P-384
+    // key. An IllegalArgumentException where the issuer is not a CA, its pathLength or key usage
+    // forbid it, `issuerKey` is not its key, only one of the two is given, the certificate would
+    // outlive its issuer, the subject is empty for a CA or with no names, a name is in no form
+    // above, or `validFor` is not positive. A CertificateException only where what it made cannot
+    // be read back, which it can.
+    //   val rootKey = P256PrivateKey.generate()
+    //   val root = Certificate.make(rootKey, "CN=Example Root", isCa = true, validFor = 3650.days)
+    //   val serverKey = P256PrivateKey.generate()
+    //   val server = Certificate.make(serverKey, "CN=mail.example.com", names = ["mail.example.com", "192.0.2.7"],
+    //                                 issuer = root, issuerKey = rootKey)
+    fun make(key : PrivateKey | PublicKey, subject : string | DistinguishedName, names : List<string> = [],
+             validFor : Duration = 365.days, notBefore : Instant? = null, issuer : Certificate? = null,
+             issuerKey : PrivateKey? = null, isCa : bool = false, pathLength : int? = null,
+             keyUsage : Set<KeyUsage>? = null, extendedKeyUsage : List<string>? = null) : Certificate throws CertificateException {
+      val publicKey = key is PrivateKey ? __publicOf(key as PrivateKey) : key as PublicKey
+      val spki = PublicKeys.toDer(publicKey)
+      if ((issuer == null) != (issuerKey == null)) { throw IllegalArgumentException("an issuer and its key are given together, or neither") }
+      val signer = issuerKey ?: (key is PrivateKey ? key as PrivateKey : null)
+      if (signer == null) { throw IllegalArgumentException("a certificate for a public key alone is signed by an issuer") }
+      val algorithmDer = __signatureAlgorithmOf(signer!!)
+      if (algorithmDer == null) { throw IllegalArgumentException("a certificate is signed by an Ed25519, P-256, P-384 or RSA key") }
+      if (validFor <= 0.seconds) { throw IllegalArgumentException("a certificate is good for a time longer than none, not $validFor") }
+      if (pathLength != null and (!isCa or pathLength!! < 0)) { throw IllegalArgumentException("a pathLength is a CA's, 0 or more") }
+      val name = subject is DistinguishedName ? subject as DistinguishedName : DistinguishedName.parse(subject as string)
+      if (name.isEmpty and (isCa or names.isEmpty())) {
+        throw IllegalArgumentException(isCa ? "a CA's subject is not empty" : "a certificate with an empty subject has names")
       }
-      val algorithmDer = algorithm.toBytes()
+      val from = Instant.fromEpochSeconds((notBefore ?: Instant.now() - 1.hours).epochSeconds)
+      val until = Instant.fromEpochSeconds((from + validFor).epochSeconds)
+      val ski = __keyIdOf(spki)
+      var aki = ski
+      if (issuer != null) {
+        val by = issuer!!
+        if (PublicKeys.toDer(__publicOf(issuerKey!!)) != by.publicKeyDer) { throw IllegalArgumentException("the issuer's key is not the issuer's certificate's (its public key differs)") }
+        if (!by.isCa) { throw IllegalArgumentException("the issuer ${by.subject} is not a CA") }
+        if (by.keyUsage != null and !by.keyUsage!!.contains(KeyUsage.keyCertSign)) { throw IllegalArgumentException("the issuer ${by.subject} may not sign certificates (no keyCertSign)") }
+        if (isCa and by.pathLength != null and by.pathLength!! == 0) { throw IllegalArgumentException("the issuer ${by.subject} may have no CA under it (its pathLength is 0)") }
+        if (until > by.notAfter) { throw IllegalArgumentException("the certificate would outlive its issuer, good until ${by.notAfter}") }
+        aki = by.subjectKeyId ?: __keyIdOf(by.publicKeyDer)
+      }
+      val issuerName = issuer?.subject?.der ?: name.der
+      val usage = keyUsage ?: (isCa ? [KeyUsage.digitalSignature, KeyUsage.keyCertSign, KeyUsage.crlSign].toSet() : [KeyUsage.digitalSignature].toSet())
+      val purposes = extendedKeyUsage ?: (isCa ? [] : [ExtendedKeyUsage.serverAuth, ExtendedKeyUsage.clientAuth])
+      val altNames : open List<Bytes> = []
+      for (n in names) { altNames.add(__altNameDer(n)) }
       // A positive serial number of 16 random bytes, never zero.
       val serial = SecureRandom.bytes(16)
       serial[0] = ((serial[0].toInt() & 0x7F) | 0x01).toByte()
-      val dn = DerWriter().sequence { n -> n.set { rdn -> rdn.sequence { a -> a.oid("2.5.4.3").utf8(name) } } }.toBytes()
-      val now = Instant.fromEpochSeconds(Instant.now().epochSeconds)
-      val from = now - 1.days
-      val until = now + days.days
       val tbs = DerWriter().sequence { t ->
         t.explicit(0) { it.integer(2) }
         t.integer(serial)
-        t.raw(algorithmDer)
-        t.raw(dn)
+        t.raw(algorithmDer!!)
+        t.raw(issuerName)
         t.sequence { v -> __writeTime(v, from); __writeTime(v, until) }
-        t.raw(dn)
-        t.raw(PublicKeys.toDer(__publicOf(key)))
+        t.raw(name.der)
+        t.raw(spki)
         t.explicit(3) { x -> x.sequence { all ->
-          // Not a CA; a key that signs (digitalSignature, critical); for servers and clients; its name.
-          all.sequence { e -> e.oid("2.5.29.19").octetString(DerWriter().sequence { }.toBytes()) }
-          all.sequence { e -> e.oid("2.5.29.15").boolean(true).octetString(DerWriter().value(DerTag.bitString, Bytes([7, 0x80])).toBytes()) }
-          all.sequence { e -> e.oid("2.5.29.37").octetString(DerWriter().sequence { u -> u.oid(ExtendedKeyUsage.serverAuth).oid(ExtendedKeyUsage.clientAuth) }.toBytes()) }
-          if (__validDnsName(name, true)) {
-            all.sequence { e -> e.oid("2.5.29.17").octetString(DerWriter().sequence { s -> s.value(0x82, name.toBytes()) }.toBytes()) }
+          all.sequence { e -> e.oid(X509Oid.basicConstraints).boolean(true).octetString(DerWriter().sequence { b ->
+            if (isCa) { b.boolean(true) }
+            if (pathLength != null) { b.integer(pathLength!!) }
+          }.toBytes()) }
+          all.sequence { e -> e.oid(X509Oid.keyUsage).boolean(true).octetString(DerWriter().value(DerTag.bitString, __keyUsageBits(usage)).toBytes()) }
+          if (!purposes.isEmpty()) {
+            all.sequence { e -> e.oid(X509Oid.extendedKeyUsage).octetString(DerWriter().sequence { u -> for (p in purposes) { u.oid(p) } }.toBytes()) }
           }
+          if (!altNames.isEmpty()) {
+            all.sequence { e ->
+              e.oid(X509Oid.subjectAltName)
+              if (name.isEmpty) { e.boolean(true) }
+              e.octetString(DerWriter().sequence { s -> for (a in altNames) { s.raw(a) } }.toBytes())
+            }
+          }
+          all.sequence { e -> e.oid(X509Oid.subjectKeyId).octetString(DerWriter().octetString(ski).toBytes()) }
+          all.sequence { e -> e.oid(X509Oid.authorityKeyId).octetString(DerWriter().sequence { a -> a.value(0x80, aki) }.toBytes()) }
         } }
       }.toBytes()
-      val signature = when (key) {
-        is Ed25519PrivateKey -> key.sign(tbs)
-        is P256PrivateKey -> key.sign(tbs, Sha256(), EcdsaFormat.der)
-        is P384PrivateKey -> key.sign(tbs, Sha384(), EcdsaFormat.der)
-        else -> (key as RsaPrivateKey).sign(tbs, Sha256(), RsaPadding.pkcs1)
-      }
-      return Certificate(DerWriter().sequence { c -> c.raw(tbs).raw(algorithmDer).bitString(signature) }.toBytes())
+      return Certificate(DerWriter().sequence { c -> c.raw(tbs).raw(algorithmDer!!).bitString(__signTbs(signer!!, tbs)) }.toBytes())
     }
   }
+}
+
+// The AlgorithmIdentifier a key signs certificates with, or null for a key that does not sign.
+fun __signatureAlgorithmOf(key : PrivateKey) : Bytes? => when (key) {
+  is Ed25519PrivateKey -> DerWriter().sequence { it.oid(X509Oid.ed25519) }.toBytes()
+  is P256PrivateKey -> DerWriter().sequence { it.oid(X509Oid.ecdsaWithSha256) }.toBytes()
+  is P384PrivateKey -> DerWriter().sequence { it.oid(X509Oid.ecdsaWithSha384) }.toBytes()
+  is RsaPrivateKey -> DerWriter().sequence { a -> a.oid(X509Oid.sha256WithRsa).nul() }.toBytes()
+  else -> null
+}
+
+// A certificate's signature by `key` (one __signatureAlgorithmOf names).
+fun __signTbs(key : PrivateKey, tbs : Bytes) : Bytes => when (key) {
+  is Ed25519PrivateKey -> key.sign(tbs)
+  is P256PrivateKey -> key.sign(tbs, Sha256(), EcdsaFormat.der)
+  is P384PrivateKey -> key.sign(tbs, Sha384(), EcdsaFormat.der)
+  else -> (key as RsaPrivateKey).sign(tbs, Sha256(), RsaPadding.pkcs1)
+}
+
+// A key's identifier (RFC 7093, method 1): the first 160 bits of the SHA-256 of the
+// subjectPublicKey BIT STRING's bytes.
+fun __keyIdOf(spki : Bytes) : Bytes {
+  try {
+    val r = DerReader(spki).sequence()
+    r.next()
+    return Sha256().update(r.next().contents, 1).digest()[0..<20]
+  } catch (e : DerException) {
+    throw IllegalArgumentException("a public key whose DER cannot be read: ${e.message}")
+  }
+}
+
+// Key usage as a DER BIT STRING's contents: the unused bits' count, then the bits, the last byte
+// ending at the highest bit set (DER drops trailing zero bits).
+fun __keyUsageBits(usage : Set<KeyUsage>) : Bytes {
+  var bits = 0
+  var last = -1
+  for (u in usage) {
+    bits = bits | (1 << (15 - u.ordinal))
+    if (u.ordinal > last) { last = u.ordinal }
+  }
+  if (last < 0) { throw IllegalArgumentException("a key usage of none (leave it out instead)") }
+  val count = last / 8 + 1
+  val out = Bytes(count + 1)
+  out[0] = (count * 8 - 1 - last).toByte()
+  out[1] = ((bits >> 8) & 0xFF).toByte()
+  if (count == 2) { out[2] = (bits & 0xFF).toByte() }
+  return out
+}
+
+// A subject alternative name as a GeneralName's DER: an IP address [7], an email address [1],
+// a DNS name [2].
+fun __altNameDer(n : string) : Bytes {
+  val ip = IpAddress.parse(n)
+  if (ip != null) { return DerWriter().value(0x87, ip!!.bytes).toBytes() }
+  if (n.contains('@')) {
+    if (!__validEmail(n)) { throw IllegalArgumentException("the name '$n' is not an email address's form") }
+    return DerWriter().value(0x81, n.toBytes()).toBytes()
+  }
+  if (!__validDnsName(n, true)) { throw IllegalArgumentException("the name '$n' is not a DNS name, an email address or an IP address") }
+  return DerWriter().value(0x82, n.toBytes()).toBytes()
 }
 
 // A time as X.509 writes it: UTCTime before 2050 ("YYMMDDHHMMSSZ"), GeneralizedTime from then
@@ -566,13 +717,33 @@ class TrustStore {
   internal var asksWindows = false
   // Whether it trusts its certificates themselves, not as roots (pinned).
   internal var isPinned = false
+  // Whether it checks nothing (TrustStore.none).
+  internal var checksNothing = false
 
   fun init(roots : List<Certificate>) {
     this.roots = roots
     bySubject = __bySubject(roots)
   }
 
+  // Whether it is TrustStore.none: every chain passes, and no one is known to be who they say.
+  val isNone : bool
+    get() => checksNothing
+
   static {
+    // A store that checks nothing (the projects' needs plan, part 1): verify gives back any chain
+    // as it is (an empty one is still refused), however expired, self-signed or for another name.
+    // For encryption where no one can be authenticated, as mail servers deliver to each other
+    // (opportunistic TLS, RFC 7435): the connection is still encrypted, and the program may still
+    // look at the peer's certificates (TlsSocket.peerCertificates) itself, as DANE does. Never the
+    // default anywhere; a program that wants it says so.
+    //   val socket = TlsSocket.connect(host, 25, TlsClientOptions(trust = TrustStore.none))
+    val none : TrustStore
+      get() {
+        val store = TrustStore([])
+        store.checksNothing = true
+        return store
+      }
+
     // The roots the system trusts: on Windows its store of trusted roots, and those Windows
     // fetches as a chain needs them (it keeps only some in the store); on Linux the bundle
     // its packages keep (/etc/ssl/certs/ca-certificates.crt on Debian and Ubuntu,
@@ -616,6 +787,7 @@ class TrustStore {
   fun verify(chain : List<Certificate>, host : string? = null, at : Instant = Instant.now(),
              purpose : string = ExtendedKeyUsage.serverAuth, maxDepth : int = 8) : List<Certificate> throws CertificateException {
     if (chain.isEmpty()) { throw CertificateException("no certificate to check") }
+    if (checksNothing) { return chain }
     val leaf = chain[0]
     if (isPinned) {
       if (!roots.contains(leaf)) { throw CertificateException("the certificate ${leaf.subject} is not one paired here") }
@@ -1194,4 +1366,167 @@ fun __validDnsName(name : string, wildcard : bool) : bool {
 fun __validEmail(address : string) : bool {
   val at = address.indexOf('@')
   return at > 0 and address.lastIndexOf('@') == at and __validDnsName(address[at + 1..], false)
+}
+
+// ---- Names from text ----
+
+// A name's DER from RFC 4514's text (DistinguishedName.parse).
+fun __parseName(text : string) : Bytes {
+  val rdns : open List<Bytes> = []
+  if (text.trim().isEmpty()) { return DerWriter().sequence { }.toBytes() }
+  if (!text.contains('=')) {
+    return DerWriter().sequence { s -> s.raw(__rdnDer([__nameAttributeDer(X509Oid.commonName, __attributeValueDer(X509Oid.commonName, text.trim()))])) }.toBytes()
+  }
+  var current : open List<Bytes> = []
+  val n = text.size
+  var i = 0
+  while (true) {
+    while (i < n and text[i] == ' ') { i++ }
+    val typeStart = i
+    while (i < n and text[i] != '=' and text[i] != ',' and text[i] != '+') { i++ }
+    if (i >= n or text[i] != '=') { throw IllegalArgumentException("not a name: no '=' after '${text[typeStart..<i].trim()}' (at ${typeStart + 1})") }
+    val label = text[typeStart..<i].trim()
+    val oid = __oidOfLabel(label)
+    if (oid == null) { throw IllegalArgumentException("not a name: '$label' is no attribute known here (CN, O, OU, C, L, ST, STREET, DC, UID, SN, GN, title, serialNumber, emailAddress, or an object identifier)") }
+    i++
+    while (i < n and text[i] == ' ') { i++ }
+    var valueDer = Bytes(0)
+    if (i < n and text[i] == '#') {
+      // DER in hex, as it is.
+      i++
+      val start = i
+      while (i < n and text[i] != ',' and text[i] != '+' and text[i] != ' ') { i++ }
+      valueDer = __hexValueDer(text[start..<i], label)
+      while (i < n and text[i] == ' ') { i++ }
+    } else {
+      val bytes : open List<int> = []
+      var kept = 0   // the bytes up to the last that is not an unescaped space
+      while (i < n and text[i] != ',' and text[i] != '+') {
+        val c = text[i]
+        if (c == '\\') {
+          if (i + 1 >= n) { throw IllegalArgumentException("not a name: it ends with '\\'") }
+          val d = text[i + 1]
+          if (i + 2 < n and __hexDigit(d) >= 0 and __hexDigit(text[i + 2]) >= 0) {
+            bytes.add(__hexDigit(d) * 16 + __hexDigit(text[i + 2]))
+            i += 3
+          } else {
+            for (b in d.toString().toBytes().toList()) { bytes.add(b.toInt()) }
+            i += 2
+          }
+          kept = bytes.size
+        } else {
+          for (b in c.toString().toBytes().toList()) { bytes.add(b.toInt()) }
+          i++
+          if (c != ' ') { kept = bytes.size }
+        }
+      }
+      val value = Bytes(bytes.take(kept)).decodeToString()
+      valueDer = __attributeValueDer(oid!!, value)
+    }
+    current.add(__nameAttributeDer(oid!!, valueDer))
+    if (i >= n) { break }
+    if (text[i] == ',') {
+      rdns.add(__rdnDer(current))
+      current = []
+      i++
+      if (text[i..].trim().isEmpty()) { throw IllegalArgumentException("not a name: it ends with ','") }
+    } else {
+      i++   // '+': another attribute of this relative name
+    }
+  }
+  rdns.add(__rdnDer(current))
+  // The text has the most particular first; DER the most general.
+  return DerWriter().sequence { s -> for (r in rdns.reversed()) { s.raw(r) } }.toBytes()
+}
+
+// A relative name's DER: a SET of its attributes, in the order of their bytes.
+fun __rdnDer(attributes : List<Bytes>) : Bytes {
+  val sorted = attributes.toOpenList()
+  sorted.sortWith { a, b -> __compareBytes(a, b) }
+  return DerWriter().set { s -> for (a in sorted) { s.raw(a) } }.toBytes()
+}
+
+// An attribute's DER: its object identifier and its value (already DER).
+fun __nameAttributeDer(oid : string, valueDer : Bytes) : Bytes => DerWriter().sequence { a -> a.oid(oid).raw(valueDer) }.toBytes()
+
+// A value as a name holds it: PrintableString for a country (two letters) and a serial number,
+// IA5String for a domain component and an email address, UTF8String for the rest.
+fun __attributeValueDer(oid : string, value : string) : Bytes {
+  if (value.isEmpty()) { throw IllegalArgumentException("not a name: the value of ${__attributeLabel(oid)} is empty") }
+  if (oid == X509Oid.country or oid == X509Oid.serialNumber) {
+    if (oid == X509Oid.country and (value.size != 2 or !value.all { it >= 'A' and it <= 'Z' or it >= 'a' and it <= 'z' })) {
+      throw IllegalArgumentException("not a name: a country is two letters (C=NL), not '$value'")
+    }
+    for (c in value) {
+      if (!(c >= 'A' and c <= 'Z' or c >= 'a' and c <= 'z' or c >= '0' and c <= '9' or " '()+,-./:=?".contains(c))) {
+        throw IllegalArgumentException("not a name: '$c' is not in a ${__attributeLabel(oid)}'s characters (PrintableString)")
+      }
+    }
+    return DerWriter().value(DerTag.printableString, value.toBytes()).toBytes()
+  }
+  if (oid == X509Oid.domainComponent or oid == X509Oid.emailAddress) {
+    if (!value.all { it.code < 128 }) { throw IllegalArgumentException("not a name: a ${__attributeLabel(oid)} is ASCII, not '$value'") }
+    return DerWriter().value(DerTag.ia5String, value.toBytes()).toBytes()
+  }
+  return DerWriter().utf8(value).toBytes()
+}
+
+// The object identifier a label in a name's text stands for (any case), or one written as itself;
+// null for neither.
+fun __oidOfLabel(label : string) : string? {
+  val known = when (label.lower()) {
+    "cn" -> X509Oid.commonName
+    "c" -> X509Oid.country
+    "l" -> X509Oid.locality
+    "st" -> X509Oid.state
+    "street" -> X509Oid.street
+    "o" -> X509Oid.organization
+    "ou" -> X509Oid.organizationalUnit
+    "dc" -> X509Oid.domainComponent
+    "uid" -> X509Oid.userId
+    "emailaddress" -> X509Oid.emailAddress
+    "serialnumber" -> X509Oid.serialNumber
+    "sn" -> X509Oid.surname
+    "gn", "givenname" -> X509Oid.givenName
+    "title" -> X509Oid.title
+    else -> null
+  }
+  if (known != null) { return known }
+  val text = label.lower().startsWith("oid.") ? label[4..] : label
+  val arcs = text.split('.')
+  if (arcs.size < 2 or !arcs.all { !it.isEmpty() and it.all { c -> c.isDigit() } }) { return null }
+  return text
+}
+
+// A hex digit's value, or -1.
+fun __hexDigit(c : char) : int {
+  if (c >= '0' and c <= '9') { return c.code - '0'.code }
+  if (c >= 'a' and c <= 'f') { return c.code - 'a'.code + 10 }
+  if (c >= 'A' and c <= 'F') { return c.code - 'A'.code + 10 }
+  return -1
+}
+
+// A name from DER made here; an IllegalArgumentException where it is not a name (a "#" value
+// that is no string, read back wrong).
+fun __nameOf(der : Bytes) : DistinguishedName {
+  try {
+    return DistinguishedName(der)
+  } catch (e : DerException) {
+    throw IllegalArgumentException("not a name: ${e.message}")
+  }
+}
+
+// A "#" value of a name's text: one DER value in hex.
+fun __hexValueDer(hex : string, label : string) : Bytes {
+  try {
+    val der = hex.hexToBytes()
+    val check = DerReader(der)
+    check.next()
+    if (!check.isEmpty) { throw DerException("more than one value") }
+    return der
+  } catch (e : IllegalArgumentException) {
+    throw IllegalArgumentException("not a name: the value of $label is not DER in hex: ${e.message}")
+  } catch (e : DerException) {
+    throw IllegalArgumentException("not a name: the value of $label is not DER in hex: ${e.message}")
+  }
 }

@@ -86,8 +86,28 @@ without, and `Pkcs12` reads and writes `.p12` files.
 
 ## Certificates and TLS
 
-A `Certificate` is read from PEM or DER, or made for oneself with `Certificate.selfSigned`. A
-`TrustStore` says which are trusted: the system's roots, or those given. `TlsSocket` is a TLS
-connection (1.2 and 1.3), both ends: `TlsSocket.connect` checks the server's certificate, and
-`TlsSocket.server` answers with an identity of its own. For HTTP over it, see [Web](web.md), which
-does this by itself.
+A `Certificate` is read from PEM or DER, or made with `Certificate.make`: a program can be its own
+CA, with a root, CAs under it, and leaves for its servers and clients. A `TrustStore` says which are
+trusted: the system's roots, or those given. `TlsSocket` is a TLS connection (1.2 and 1.3), both
+ends: `TlsSocket.connect` checks the server's certificate, and `TlsSocket.server` answers with an
+identity of its own. For HTTP over it, see [Web](web.md), which does this by itself.
+
+```
+import Crypto.*
+
+val rootKey = P256PrivateKey.generate()
+val root = Certificate.make(rootKey, "CN=Example Root, O=Example", isCa = true, validFor = 3650.days)
+val serverKey = P256PrivateKey.generate()
+val server = Certificate.make(serverKey, "CN=mail.example.test", names = ["mail.example.test", "192.0.2.7"],
+                              issuer = root, issuerKey = rootKey)
+print(TrustStore([root]).verify([server], "mail.example.test").size)   // prints: 2
+```
+
+A leaf is for TLS servers and clients both unless `extendedKeyUsage` says otherwise, so the same CA
+can give the program's clients their certificates (`TlsServerOptions(clientTrust = TrustStore([root]))`
+takes them). `DistinguishedName.parse` reads a name as RFC 4514 writes it; `Certificate.selfSigned`
+is the short way to a certificate two programs pin (`TrustStore.pinned`).
+
+`TrustStore.none` checks nothing: the connection is encrypted, and no one is known to be who they say.
+It is for where no one can be (mail servers delivering to each other, opportunistic TLS), never a
+default; the program can still look at `peerCertificates` itself.
