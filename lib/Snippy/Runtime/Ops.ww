@@ -486,7 +486,8 @@ internal fun __pyComplexOp(a : Complex, b : Complex, op : int) : any? {
 
 // a op b with Python's order of asking: a's method, then b's reflected one (b's first where b's
 // class is under a's and has its own).
-fun pyBinary(a : any?, b : any?, op : int) : any? {
+// (`inplace`: for pyInplace, whose error says "+=".)
+fun pyBinary(a : any?, b : any?, op : int, inplace : bool = false) : any? {
   // The runtime's own objects (part 5.3: deque, Fraction...): their method, then the other's reflected one.
   if ((a is PyNative or b is PyNative) and !(a is PyObject) and !(b is PyObject)) {
     if (a is PyNative) {
@@ -501,12 +502,12 @@ fun pyBinary(a : any?, b : any?, op : int) : any? {
       val r = pyBuiltinOp(a, b, op)
       if (r !== pyNotImplemented) { return r }
     }
-    throw pyUnsupported(a, b, op)
+    throw pyUnsupported(a, b, op, inplace)
   }
   if (!(a is PyObject) and !(b is PyObject)) {
     val r = pyBuiltinOp(a, b, op)
     if (r !== pyNotImplemented) { return r }
-    throw pyUnsupported(a, b, op)
+    throw pyUnsupported(a, b, op, inplace)
   }
   val ta = pyTypeOf(a)
   val tb = pyTypeOf(b)
@@ -537,7 +538,7 @@ fun pyBinary(a : any?, b : any?, op : int) : any? {
       if (r !== pyNotImplemented) { return r }
     }
   }
-  throw pyUnsupported(a, b, op)
+  throw pyUnsupported(a, b, op, inplace)
 }
 
 // A special method `m` found on self's class, called with self and one argument.
@@ -559,15 +560,17 @@ fun __pyCall1Special(m : any?, self : any?) : any? {
   return pyCall0(pyBindDescriptor(m, self, pyTypeOf(self)))
 }
 
-fun pyUnsupported(a : any?, b : any?, op : int) : PyError {
-  if (op == 7) { return pyTypeError("unsupported operand type(s) for ** or pow(): '${pyTypeName(a)}' and '${pyTypeName(b)}'") }
+fun pyUnsupported(a : any?, b : any?, op : int, inplace : bool = false) : PyError {
+  if (op == 7 and !inplace) { return pyTypeError("unsupported operand type(s) for ** or pow(): '${pyTypeName(a)}' and '${pyTypeName(b)}'") }
   if (op == 0 and a is string) { return pyTypeError("can only concatenate str (not \"${pyTypeName(b)}\") to str") }
   if (op == 0 and a is List<any?> and !(a is PyTuple)) { return pyTypeError("can only concatenate list (not \"${pyTypeName(b)}\") to list") }
   if (op == 0 and a is PyTuple) { return pyTypeError("can only concatenate tuple (not \"${pyTypeName(b)}\") to tuple") }
   if (op == 2 and (a is string or a is List<any?> or a is PyTuple) and !(b is PyObject)) {
     return pyTypeError("can't multiply sequence by non-int of type '${pyTypeName(b)}'")
   }
-  return pyTypeError("unsupported operand type(s) for ${__pyOpSymbols[op]}: '${pyTypeName(a)}' and '${pyTypeName(b)}'")
+  // In place, as CPython says it: "+=", "**=".
+  val symbol = !inplace ? __pyOpSymbols[op] : op == 7 ? "**=" : __pyOpSymbols[op] + "="
+  return pyTypeError("unsupported operand type(s) for $symbol: '${pyTypeName(a)}' and '${pyTypeName(b)}'")
 }
 
 // An int and a float in +, -, * and /: the int as a float, as Python makes it (exactly where it
@@ -669,6 +672,8 @@ fun pyInplace(a : any?, b : any?, op : int) : any? {
       return a
     }
     if (op == 2) {
+      // (A float or a str: CPython's "can't multiply sequence by non-int", not pyIndex's words.)
+      if (!pyIsInt(b) and !(b is PyObject)) { throw pyUnsupported(a, b, 2, true) }
       val n = pyIndex(b)
       val copy = (a as List<any?>).toList()
       (a as open List<any?>).clear()
@@ -691,7 +696,7 @@ fun pyInplace(a : any?, b : any?, op : int) : any? {
       if (r !== pyNotImplemented) { return r }
     }
   }
-  return pyBinary(a, b, op)
+  return pyBinary(a, b, op, true)
 }
 
 fun pyIAdd(a : any?, b : any?) : any? {

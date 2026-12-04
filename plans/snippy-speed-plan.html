@@ -107,6 +107,9 @@ td.num, th.num { text-align: right; white-space: nowrap; font-variant-numeric: t
 <li><a href="#ss-part7">Part 7: what was done, and what it showed</a></li>
 <li><a href="#ss-part8">Part 8: what was done, and what it showed</a></li>
 <li><a href="#ss-part9">Part 9: what was done, and what it showed</a></li>
+<li><a href="#ss-part10">Part 10: what was done, and what it showed</a></li>
+<li><a href="#ss-part11">Part 11: what was done, and what it showed</a></li>
+<li><a href="#ss-part12">Part 12: what was done, and what it showed</a></li>
 <li><a href="#ss-questions">Questions for the user</a></li>
 </ul>
 </nav>
@@ -424,6 +427,28 @@ td.num, th.num { text-align: right; white-space: nowrap; font-variant-numeric: t
 <tr><td>the same over <code>range(n)</code>, <code>n</code> a parameter</td><td>12.6</td><td>83</td><td>60</td><td>4.8&times;</td></tr>
 </table></div>
 <p>(ms, best of three.) <strong>Gate:</strong> met (24.8 ms against 38). The other sections are as with 0.9.5209. A generator expression keeps the cost of a step per value (a call of its lambda and of <code>sum</code>'s <code>pyNext</code>). Over <code>range(n)</code> the variable was not typed, as a range of ints past 2**62 must give it big ints; since 0.9.5215 it is, the loop written twice (counted and typed where range() gives a PyRange, iterated with a wide int where not): 26.5 ms, and <code>for</code> statements over such ranges right too (<a href="outstanding.html#o-range-big">o-range-big</a>).</p>
+
+<h2 id="ss-part12">Part 12: what was done, and what it showed</h2>
+<p><em>Built 2026-12-04, 0.9.5219</em> (the user: "ok" to o-range-big, then o-method-order, then part 12). Measured first, as the part said, on this PC against 0.9.5217, each piece 50,000 times in WinterWolf with Snippy's runtime (<code>raise ValueError(i)</code> and <code>except ValueError</code>, as the section does them).</p>
+<div class="table"><table>
+<tr><th>Piece (us each)</th><th>0.9.5217</th><th>Part 12</th></tr>
+<tr><td>making the exception: <code>pyCall1(ValueError, i)</code> (of it <code>PyExc(cls)</code> 0.23, <code>PyTuple([i])</code> 0.08)</td><td>0.51</td><td rowspan="2">0.96 (<code>pyRaise1</code>)</td></tr>
+<tr><td>raising it: <code>pyRaise(e)</code> (of it <code>PyError(e)</code> 0.36, of that <code>Throwable()</code> with the stack 0.23)</td><td>0.49</td></tr>
+<tr><td>the throw and catch themselves</td><td>0.04</td><td>0.04</td></tr>
+<tr><td>what was caught: <code>pyCaught</code></td><td>0.09</td><td>0.07</td></tr>
+<tr><td>matching <code>except ValueError</code>: <code>pyExcMatch</code></td><td>0.14</td><td>0.01</td></tr>
+<tr><td>handling: <code>pyHandling</code>, <code>pyHandled</code> in a finally</td><td>0.04</td><td>0.04</td></tr>
+<tr><td>all of it</td><td>1.55</td><td>1.22</td></tr>
+<tr><td>ww's own throw and catch (<code>IllegalArgumentException("$i")</code>)</td><td colspan="2">0.39</td></tr>
+</table></div>
+<ul>
+<li><strong>raise T(a) in one.</strong> The translator writes <code>raise T(a)</code> as <code>pyRaise1(T, a)</code>: where T is an exception class made the plain way (BaseException's own <code>__init__</code>), the exception, its args and its error are made there, its context the exception being handled, with no call of the class and no look for a loop of contexts (it is new); any other T as before. T is worked out before a, as Python does.</li>
+<li><strong>except T by its class first.</strong> <code>pyExcMatch</code> answers at once where the exception's class is T, before any walk of the classes above it.</li>
+<li><strong>What was caught.</strong> <code>pyCaught</code> looks for Snippy's own error first, and reads the depth with no call between.</li>
+<li><strong>Two errors of Python's mended on the way</strong> (<a href="outstanding.html#o-exc-context">o-exc-context</a>): an error the runtime raised in an except block (a TypeError from an operator, a KeyError from a dict) had no <code>__context__</code>, so its traceback lacked the one being handled; and <code>x += y</code> and the others said <code>+</code> where CPython says <code>+=</code> (<code>**=</code>, not "** or pow()"; a list's <code>*=</code> of a float "can't multiply sequence by non-int").</li>
+</ul>
+<p><code>tests/snippy_programs/run/exceptions_quick.py</code> holds the edges against CPython 3.14: <code>raise T(a)</code> for a builtin class, a subclass, one with its own <code>__init__</code> or <code>__new__</code>, a class that is no exception's, a function giving one, OSError, KeyError, StopIteration, a lambda, an undefined name; a class name rebound in the function; contexts and causes, nested; matching by its class, a base class, tuples, a class that is no exception's; a traceback through a call; many rounds with three classes through one raise; runtime errors in except blocks; every in-place operator's error; an error uncaught at last with its context's traceback.</p>
+<p><strong>Gate:</strong> not met. The exceptions section takes 68 ms, from 88.8 (CPython 4.1, ww's own 14.6; the gate 29). The other sections are as with 0.9.5217. Of the 1.22 us left, 0.67 is the VM making three objects, each a call out of native code (<code>pyRaise1</code>'s region leaves for the VM at each): a <code>PyExc</code> (three classes' fields, 0.23), its <code>PyTuple</code> and the list in it (0.08), and the <code>PyError</code>, a RuntimeException whose four classes' inits run one after the other and whose Throwable keeps the stack (0.36). That is the cost part 4 met in making objects (<a href="outstanding.html#o-snippy-speed">the Snippy speed plan's item</a>), and ww's own throw pays it too (0.39 us of WinterWolf against 0.11 of CPython for the whole). What Snippy could do itself is done; the rest is the VM's object making, with the emitter session.</p>
 
 <h2 id="ss-questions">Questions for the user</h2>
 <p>Each comes with a recommendation and the reason for it.</p>

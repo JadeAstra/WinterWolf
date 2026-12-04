@@ -5,6 +5,14 @@ import Snippy.Text.*
 
 // A Snippy exception on its way: unchecked, so that any code passes it on.
 class PyError(val exc : PyExc) : RuntimeException(null) {
+  // One the runtime makes while an exception is being handled (a TypeError from an operator in an
+  // except block): that one its context, as Python gives every exception raised there.
+  init {
+    if (exc.context == null and __pyHandling.isNotEmpty()) {
+      val ctx = __pyHandling[__pyHandling.size - 1]
+      if (ctx !== exc) { exc.context = ctx }
+    }
+  }
   // The Snippy calls under way where it was raised, innermost first, all of them: from where the
   // error was made (Throwable's), their text made only when a traceback is shown.
   val snippyFrames : List<string>
@@ -82,7 +90,7 @@ fun pyExceptionOf(x : any?) : PyExc {
 
 // raise x: what to throw.
 fun pyRaise(x : any?) : PyError {
-  val e = pyExceptionOf(x)
+  val e = x is PyExc ? x as PyExc : pyExceptionOf(x)
   if (__pyHandling.isNotEmpty()) {
     val ctx = __pyHandling[__pyHandling.size - 1]
     if (ctx !== e) {
@@ -99,6 +107,26 @@ fun pyRaise(x : any?) : PyError {
   e.thrown = err
   e.frames = null
   return err
+}
+
+// raise T(a), as the translator writes it where T is called with one argument (the Snippy speed
+// plan, part 12): an exception class made the plain way (BaseException's own __init__) made here,
+// with no call of the class; anything else as pyRaise(T(a)).
+fun pyRaise1(t : any?, a : any?) : PyError {
+  if (t is PyType) {
+    val ty = t as PyType
+    val i = ty.plainInitEpoch == __pyTypeEpoch ? ty.plainInit : pyPlainInit(ty)
+    if (i === __pyPlainException) {
+      val e = PyExc(ty)
+      e.args = PyTuple([a])
+      // (New: in no chain of contexts, so none to break.)
+      if (__pyHandling.isNotEmpty()) { e.context = __pyHandling[__pyHandling.size - 1] }
+      val err = PyError(e)
+      e.thrown = err
+      return err
+    }
+  }
+  return pyRaise(pyCall1(t, a))
 }
 
 // raise x from cause.
@@ -141,13 +169,13 @@ fun pyAssertFailed(message : any?) : PyError {
 
 // The Snippy exception a caught throwable is: its own, or the VM's error made Python's.
 fun pyCaught(t : Throwable) : PyExc {
-  // The host stopping the script (onStatement, part 5.4, step 4): no except of the script's takes it.
-  if (t is ScriptStoppedException) { throw t as ScriptStoppedException }
   if (t is PyError) {
     val e = (t as PyError).exc
-    e.caughtDepth = __pyDepthHere()
+    e.caughtDepth = __snippyDepth()
     return e
   }
+  // The host stopping the script (onStatement, part 5.4, step 4): no except of the script's takes it.
+  if (t is ScriptStoppedException) { throw t as ScriptStoppedException }
   val text = t.message ?: ""
   val made : PyExc = when (t) {
     is StackOverflowError -> pyNewException(pyRecursionErrorType, ["maximum recursion depth exceeded"])
@@ -183,6 +211,8 @@ internal fun __pyReadSnippyDebug() : bool {
 
 // except T: whether `e` is a T, T a class or a tuple of them.
 fun pyExcMatch(e : PyExc, t : any?) : bool {
+  // Its own class (an exception's, so one under BaseException): the test most excepts meet.
+  if (e.cls === t) { return true }
   if (t is PyType) {
     if (!(t as PyType).isSubtype(pyBaseExceptionType)) {
       throw pyTypeError("catching classes that do not inherit from BaseException is not allowed")
