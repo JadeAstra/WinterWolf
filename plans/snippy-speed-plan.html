@@ -105,6 +105,7 @@ td.num, th.num { text-align: right; white-space: nowrap; font-variant-numeric: t
 <li><a href="#ss-round2">Round two: where the time goes now</a></li>
 <li><a href="#ss-parts2">Round two: the parts, each with its gate</a></li>
 <li><a href="#ss-part7">Part 7: what was done, and what it showed</a></li>
+<li><a href="#ss-part8">Part 8: what was done, and what it showed</a></li>
 <li><a href="#ss-questions">Questions for the user</a></li>
 </ul>
 </nav>
@@ -340,6 +341,34 @@ td.num, th.num { text-align: right; white-space: nowrap; font-variant-numeric: t
 <p>(ms, best of three, each section in a process of its own; the other sections the same as 0.9.5190's.) Of the pieces, 200,000 each: <code>"w%d" % n</code> 169 &rarr; 25 ms (CPython 12.6), <code>{i:&gt;6}</code> 487 &rarr; 60 (20.7), <code>{x:.2f}</code> 233 &rarr; 87 (26.4).</p>
 <p><strong>Gate:</strong> f-strings met (170 ms against 196). Str dicts not met (150 against 61): of its 150 ms, making the words is 40 (it was 215), and the other 110 is counting them in a dict (<code>counts.get(w, 0)</code> and <code>counts[w] = ...</code>). That is part 8's work, so str dicts' gate goes with part 8's.</p>
 <p>Seen on the way: none of the runtime's formatting functions gets native code (the profile says "no native code in the function" for <code>__pyFormatIntWith</code>, <code>__pyPad</code>, <code>__pyFormatFloatWith</code>). <code>int.toString()</code> is 60 to 70 ns in ww, a call of std's <code>any.toString</code>.</p>
+
+<h2 id="ss-part8">Part 8: what was done, and what it showed</h2>
+<p><em>Built 2026-12-04, 0.9.5199</em> (the user: "go ahead with part 8"). Measured on this PC against 0.9.5196.</p>
+<ul>
+<li><strong>Methods by name.</strong> The translator writes <code>x.append(a)</code>, <code>x.add(a)</code>, <code>x.get(k)</code> and <code>x.get(k, d)</code> as a test of the receiver's type and the runtime's own method (<code>pyCallAppend</code>, <code>pyCallSetAdd</code>, <code>pyCallGet1</code>, <code>pyCallGet2</code>, inline). Anything else (a subclass, a frozenset, an object with a method of that name) goes the way every method call goes, so subclasses' own methods and the errors are CPython's.</li>
+<li><strong><code>in</code>.</strong> <code>x in s</code> tests for a set and a dict first (<code>pyIn</code>), then goes to <code>pyContains</code> as before.</li>
+<li><strong><code>d[k] = v</code> and <code>d[k] op= v</code>.</strong> A dict (not a subclass) is set and read at once (<code>pySetItemQ</code>, <code>pyGetItemQ</code>); the rest as <code>pySetItem</code> and <code>pyGetItem</code>. The two are not inline for now: inline, they set off a fault in native code (<a href="outstanding.html#o-inline-capture">o-inline-capture</a>), and the dicts section takes 50.5 ms so where it took 47.</li>
+<li><strong>In the dict and the set.</strong> A dict's int key, and its str key once it has a map, are found and set with no call that turns the key plain. In a set, two ints are compared with no call, and an int from 0 to below 2<sup>61</sup>&minus;1 is its own hash.</li>
+<li><strong><code>str.join</code>.</strong> It made a list of index-and-item pairs (<code>withIndex</code>) and put the parts in a <code>StringBuilder</code>: 60 ms for 150,000 strs, against CPython's 0.8. Strs only are now checked and joined by the list's own <code>join</code>: 3.2 ms.</li>
+</ul>
+<p><code>tests/snippy_programs/run/methods_quick.py</code> holds the edges against CPython 3.14: subclasses of list, set, frozenset and dict with their own <code>append</code>, <code>add</code>, <code>get</code>, <code>__contains__</code>, <code>__setitem__</code>, <code>__getitem__</code> and <code>__missing__</code>; objects with methods of those names; a frozenset's <code>add</code>; unhashable keys; wrong numbers of arguments; ints at the hash's edges (2<sup>61</sup>&minus;1, &minus;1, 2<sup>64</sup>); <code>in</code> on every built-in container and by iteration; a missing key with <code>+=</code>; keys equal across types.</p>
+<p>That test found two older faults, mended in this part:</p>
+<ul>
+<li><strong>Keys equal across kinds were two keys in a dict.</strong> A dict finds a str, int, float or None through a WinterWolf map, and any other key through a table by Python's hash. A key of one kind equal to a key of the other (<code>Fraction(1)</code>, <code>1+0j</code> or an object with its own <code>__eq__</code> and <code>__hash__</code>, against <code>1</code>) was looked for only among its own kind: <code>{1: "a"}.get(Fraction(1))</code> gave None, and setting it made a second entry. Sets were right. A dict now counts its entries of the second kind, and where it has both kinds, a key missing among its own is looked for among the other's: by its hash in the table, or through the plain keys' hashes (an index made when first needed, taken on as entries are added). A dict of one kind does no more than before.</li>
+<li>A set's or frozenset's subclass was written as <code>{4}</code>, where CPython writes <code>LoudSet({4})</code> and <code>LoudSet()</code>.</li>
+</ul>
+<div class="table"><table>
+<tr><th>Section</th><th>CPython</th><th>0.9.5196</th><th>Part 8</th><th>Part 8 &divide; CPython</th><th>Gate (3&times;)</th></tr>
+<tr><td>lists</td><td>17.7</td><td>42.2</td><td>42.2</td><td>2.4&times;</td><td>52: met</td></tr>
+<tr><td>dicts</td><td>14.4</td><td>116</td><td>50.5</td><td>3.5&times;</td><td>43: not met</td></tr>
+<tr><td>str dicts</td><td>20.1</td><td>132</td><td>84.9</td><td>4.2&times;</td><td>61: not met</td></tr>
+<tr><td>sets</td><td>11.5</td><td>156</td><td>84.1</td><td>7.3&times;</td><td>34: not met</td></tr>
+<tr><td>strings</td><td>10.3</td><td>94.6</td><td>41.2</td><td>4.0&times;</td><td>(none)</td></tr>
+</table></div>
+<p>(ms, best of three, each section in a process of its own.)</p>
+<p><strong>Gate:</strong> lists met; dicts, str dicts and sets not. What is left of them is the VM's, not Snippy's: the same lookups written in WinterWolf alone, with no Snippy in them, take as long. <code>PyDict.find</code> gets no native code (<code>WW_DUMP_NATIVE</code>: "too little done between what the VM does": the map's <code>GET_INDEX_OR</code> is the VM's), and the dict's map lookups are the top of the profile; a set's probe loop is the VM's, and the loop calling <code>add</code> has no native code. Both are with the emitter session, with repros (<code>xfer/sets/a.ww</code>: a set like PySet; <code>xfer/maps/a.ww</code>: 300,000 lookups and stores in 41.5 ms, as Snippy's dicts section). Of str dicts' 85 ms, making the words is 27 (part 11's) and counting them 47 (CPython 7.5).</p>
+<p>Tried and taken out again, as they gained nothing: <code>get</code> and <code>has</code> looking in the map themselves; <code>find</code>'s loop over a hash's entries moved to a function of its own (so that <code>find</code> has no loop); a <code>for</code> loop calling its iterator's <code>next</code> with no <code>pyNext</code> between.</p>
+<p>Seen on the way, for WinterWolf itself: <code>for (i, x) in list.withIndex()</code> makes a list of <code>IndexedValue</code>s first (about 130 ns an item; 129 such loops in Snippy's runtime), and <code>StringBuilder.append</code> costs about 95 ns a piece. Written up as <a href="outstanding.html#o-withindex-builder">o-withindex-builder</a>.</p>
 
 <h2 id="ss-questions">Questions for the user</h2>
 <p>Each comes with a recommendation and the reason for it.</p>

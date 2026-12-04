@@ -118,6 +118,12 @@ internal fun __pyBinOp(op : PyOperator) : string => when (op) {
   PyOperator.FloorDiv -> "pyFloorDiv"
 }
 
+// The methods written as a test of the receiver's type and a direct call (part 8), by name and
+// number of arguments: the runtime's function for each.
+internal val __pyQuickMethods : Map<string, string> = {
+  "append/1": "pyCallAppend", "add/1": "pyCallSetAdd", "get/1": "pyCallGet1", "get/2": "pyCallGet2"
+}
+
 internal fun __pyCmpOp(op : PyCmpOp) : string => when (op) {
   PyCmpOp.Eq -> "pyEq"
   PyCmpOp.NotEq -> "pyNe"
@@ -1000,7 +1006,7 @@ class PyTranslator(val tree : PyModule, val scopes : PyScopes, val path : string
         if (sl is PySlice) {
           "pySetSlice(${ex(target.value)}, ${opt(sl.lower)}, ${opt(sl.upper)}, ${opt(sl.step)}, $value)"
         } else {
-          "pySetItem(${ex(target.value)}, ${ex(sl)}, $value)"
+          "pySetItemQ(${ex(target.value)}, ${ex(sl)}, $value)"
         }
       }
       is PyTuple -> unpack(target.elts, value)
@@ -1043,7 +1049,7 @@ class PyTranslator(val tree : PyModule, val scopes : PyScopes, val path : string
         } else {
           emit("val $k : any? = ${ex(sl)}")
         }
-        emit("pySetItem($o, $k, $op(pyGetItem($o, $k), ${ex(s.value)}))")
+        emit("pySetItemQ($o, $k, $op(pyGetItemQ($o, $k), ${ex(s.value)}))")
       }
       else -> {}
     }
@@ -2019,8 +2025,8 @@ class PyTranslator(val tree : PyModule, val scopes : PyScopes, val path : string
     return when (op) {
       PyCmpOp.Is -> b == "null" ? "($a == null)" : "pyIs($a, $b)"
       PyCmpOp.IsNot -> b == "null" ? "($a != null)" : "!pyIs($a, $b)"
-      PyCmpOp.In -> "pyContains($b, $a)"
-      PyCmpOp.NotIn -> "!pyContains($b, $a)"
+      PyCmpOp.In -> "pyIn($b, $a)"
+      PyCmpOp.NotIn -> "!pyIn($b, $a)"
       else -> asBool ? "${__pyCmpOp(op)}B($a, $b)" : "${__pyCmpOp(op)}($a, $b)"
     }
   }
@@ -2355,6 +2361,10 @@ class PyTranslator(val tree : PyModule, val scopes : PyScopes, val path : string
     if (plain and f is PyAttribute and c.args.size <= 3) {
       val a = f as PyAttribute
       val rest = c.args.map { ", " + ex(it) }.join("")
+      // The methods of list, set and dict programs call most, by name (part 8): a test of the
+      // receiver's type and the runtime's own method, the rest as any other method.
+      val quick = __pyQuickMethods[a.attr + "/" + c.args.size.toString()]
+      if (quick != null) { return "$quick(${ex(a.value)}, ${site(a.attr)}$rest)" }
       return "pyCallM${c.args.size}I(${ex(a.value)}, ${site(a.attr)}$rest)"
     }
     if (plain and f is PyName) {

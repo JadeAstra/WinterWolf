@@ -20,6 +20,13 @@ class PyDict : PyIdentified() {
   // making it, and each look-up a hash and a key turned plain).
   private var plain : open Map<any?, int>? = null
   private var hashed : open Map<int, open List<int>>? = null
+  // How many of its entries are in `hashed`: where there are some of each kind, a key of one kind
+  // is looked for among the other's too (1+0j, Fraction(1) and an object equal to 1 are 1 as keys).
+  private var hashedCount = 0
+  // The plain keys' places by their Python hashes, for a key of the other kind: made when first
+  // asked for, and taken on from `plainByHashTo` up to the entries there are then.
+  private var plainByHash : open Map<int, open List<int>>? = null
+  private var plainByHashTo = 0
   var count = 0
   // Changed by every entry added or removed, for iterators to notice.
   var version = 0
@@ -71,13 +78,14 @@ class PyDict : PyIdentified() {
   // The entry of a str key, for an attribute's place (Attr.ww): find's way for one, at once.
   fun findStr(k : string) : int {
     val map = plain
-    if (map == null) { return findAmongFew(k) }
-    return map!![k, default = -1]
+    val i = map == null ? findAmongFew(k) : map!![k, default = -1]
+    if (i >= 0 or hashedCount == 0) { return i }
+    return findAmongHashed(k)
   }
 
   // set's way for a str key, at once where it may be.
   fun setStr(k : string, v : any?) {
-    if (moduleOf == null and plain == null) {
+    if (moduleOf == null and plain == null and hashedCount == 0) {
       val i = findAmongFew(k)
       if (i >= 0) {
         vals[i] = v
@@ -94,23 +102,65 @@ class PyDict : PyIdentified() {
     set(k, v)
   }
 
+  // The entry of a key in `hashed` equal to the plain key `k`, or -1.
+  private fun findAmongHashed(k : any?) : int {
+    val table = hashed
+    if (table == null) { return -1 }
+    for i in table!![pyHash(k), default = __pyNoChain] {
+      if (pyEqB(keys[i], k)) { return i }
+    }
+    return -1
+  }
+
+  // The entry of a plain key equal to `k` (no plain key itself, its hash `h`), or -1.
+  private fun findAmongPlain(k : any?, h : int) : int {
+    var index = plainByHash
+    if (index == null) {
+      index = {:}
+      plainByHash = index
+      plainByHashTo = 0
+    }
+    while (plainByHashTo < keys.size) {
+      val p = pyKeyValue(keys[plainByHashTo])
+      if (p !== PyDeletedT and isPlain(p)) {
+        val ph = pyHash(p)
+        val list = index!![ph, default = __pyNoChain]
+        if (list === __pyNoChain) { index!![ph] = [plainByHashTo] } else { list.add(plainByHashTo) }
+      }
+      plainByHashTo += 1
+    }
+    for i in index!![h, default = __pyNoChain] {
+      val stored = keys[i]
+      if (stored !== PyDeletedT and pyEqB(stored, k)) { return i }
+    }
+    return -1
+  }
+
   // The entry `k` is in, or -1.
   fun find(k : any?) : int {
+    // An int or a str at once (part 8): its own plain key, no object's value under it.
+    if (k is int or k is string) {
+      val m = plain
+      val i = m == null ? (k is string ? findAmongFew(k as string) : -1) : m!![k, default = -1]
+      if (i >= 0 or hashedCount == 0) { return i }
+      return findAmongHashed(k)
+    }
     val kk = pyKeyValue(k)
     if (isPlain(kk)) {
       val map = plain
-      if (map == null) { return kk is string ? findAmongFew(kk as string) : -1 }
-      return map!![plainKey(kk), default = -1]
+      val i = map == null ? (kk is string ? findAmongFew(kk as string) : -1) : map!![plainKey(kk), default = -1]
+      if (i >= 0 or hashedCount == 0) { return i }
+      return findAmongHashed(kk)
     }
     val h = pyKeyHash(kk, "dict key")
     val table = hashed
-    if (table == null) { return -1 }
-    val chain = table!![h, default = __pyNoChain]
-    for i in chain {
-      val stored = keys[i]
-      if (pySame(stored, k) or pyEqB(stored, k)) { return i }
+    if (table != null) {
+      for i in table!![h, default = __pyNoChain] {
+        val stored = keys[i]
+        if (pySame(stored, k) or pyEqB(stored, k)) { return i }
+      }
     }
-    return -1
+    return count > hashedCount ? findAmongPlain(k, h) : -1
   }
 
   fun get(k : any?, otherwise : any?) : any? {
@@ -121,9 +171,38 @@ class PyDict : PyIdentified() {
   fun has(k : any?) : bool => find(k) >= 0
 
   fun set(k : any?, v : any?) {
+    // An int key at once, and a str key once there is a map (part 8).
+    if (moduleOf == null and (k is int or (k is string and plain != null))) {
+      val m = plain ?: plainMap()
+      val i = m[k, default = -1]
+      if (i >= 0) {
+        vals[i] = v
+        return
+      }
+      if (hashedCount > 0) {
+        val j = findAmongHashed(k)
+        if (j >= 0) {
+          vals[j] = v
+          return
+        }
+      }
+      m[k] = keys.size
+      keys.add(k)
+      vals.add(v)
+      count += 1
+      version += 1
+      return
+    }
     if (moduleOf != null and k is string) { moduleOf!!.set(k as string, v) }
     val kk = pyKeyValue(k)
     if (isPlain(kk)) {
+      if (hashedCount > 0) {
+        val j = findAmongHashed(kk)
+        if (j >= 0) {
+          vals[j] = v
+          return
+        }
+      }
       if (plain == null) {
         if (k is string) {
           val i = findAmongFew(k as string)
@@ -156,18 +235,22 @@ class PyDict : PyIdentified() {
         hashed = table
       }
       val chain = table!![h, default = __pyNoChain]
-      if (chain !== __pyNoChain) {
-        for i in chain {
-          val stored = keys[i]
-          if (pySame(stored, k) or pyEqB(stored, k)) {
-            vals[i] = v
-            return
-          }
+      for i in chain {
+        val stored = keys[i]
+        if (pySame(stored, k) or pyEqB(stored, k)) {
+          vals[i] = v
+          return
         }
-        chain.add(keys.size)
-      } else {
-        table!![h] = [keys.size]
       }
+      if (count > hashedCount) {
+        val j = findAmongPlain(k, h)
+        if (j >= 0) {
+          vals[j] = v
+          return
+        }
+      }
+      if (chain !== __pyNoChain) { chain.add(keys.size) } else { table!![h] = [keys.size] }
+      hashedCount += 1
     }
     keys.add(k)
     vals.add(v)
@@ -192,6 +275,7 @@ class PyDict : PyIdentified() {
       val chain = hashed!![pyHash(k)]!!
       chain.remove(i)
       if (chain.isEmpty()) { hashed!!.remove(pyHash(k)) }
+      hashedCount -= 1
     }
     keys[i] = PyDeletedT
     vals[i] = null
@@ -214,6 +298,8 @@ class PyDict : PyIdentified() {
     vals.clear()
     plain = null
     hashed = null
+    hashedCount = 0
+    plainByHash = null
     count = 0
     for i in 0..<ks.size { set(ks[i], vs[i]) }
     version += 1
@@ -224,6 +310,8 @@ class PyDict : PyIdentified() {
     vals.clear()
     plain = null
     hashed = null
+    hashedCount = 0
+    plainByHash = null
     count = 0
     version += 1
   }
@@ -257,6 +345,7 @@ class PyDict : PyIdentified() {
       d.vals.addAll(vals)
       d.plain = plain?.toOpenMap()
       d.count = count
+      d.hashedCount = hashedCount
       val table = hashed
       if (table != null) {
         val t : open Map<int, open List<int>> = {:}
