@@ -6576,6 +6576,12 @@ private:
         state.returnType = resolveType(decl.returnType);
         if (kind == FunctionKind::Initializer && decl.returnType.present())
             throw error(decl.returnType, "an initializer cannot declare a return type");
+        // Every return of it checked or proved to be of that type (emitReturnCheck; running off the end a check
+        // that fails): kept for native code (FunctionProto::resultType).
+        if ((kind == FunctionKind::Function || kind == FunctionKind::Method || kind == FunctionKind::StaticMethod) && !decl.isSuspend &&
+            state.returnType.typed() && !state.returnType.nullable() &&
+            (state.returnType.id() == kTypeInt || state.returnType.id() == kTypeFloat || state.returnType.id() == kTypeBool))
+            state.proto->resultType = state.returnType.id();
 
         // Inside an inline function's body or a block copied in place, the objects they run on
         // come first, kept as upvalues; and nothing of their scope is the new function's (D59).

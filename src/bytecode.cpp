@@ -1654,7 +1654,7 @@ void FunctionProto::noteLibrary() {
 namespace {
 
 const char kMagic[4] = {'A', 'S', 'T', 'R'};
-const uint8_t kFormatVersion = 35;  // 35: a program's sources for Compiler.compile (2026-11-21); 34: private names (2026-11-20); 33: JumpIfNotClass (2026-11-13)
+const uint8_t kFormatVersion = 36;  // 36: a function's result type (FunctionProto::resultType, 2026-12-04); 35: a program's sources for Compiler.compile (2026-11-21); 34: private names (2026-11-20); 33: JumpIfNotClass (2026-11-13)
 const int kMaxProtoNesting = 200;
 
 enum ConstantTag : uint8_t { TagInt = 0, TagFloat = 1, TagString = 2, TagChar = 3, TagByte = 4, TagPrivateName = 5 };
@@ -1687,6 +1687,7 @@ struct Writer {
         u32(static_cast<uint32_t>(f.varargIndex + 1));
         u64(f.classParams);
         u8(f.typeArgs);
+        u8(f.resultType);
         u8(f.typeArgBase);
         u32(static_cast<uint32_t>(f.paramNames.size()));
         for (const ObjString* param : f.paramNames) str(param->utf8());
@@ -1909,6 +1910,8 @@ struct Reader {
         f->classParams = u64();
         f->typeArgs = u8();
         if ((f->typeArgs & ~(kTypeArgsOwn | kTypeArgsKept | kTakesDestination | kHasPlaces)) != 0) corrupt();
+        f->resultType = u8();
+        if (f->resultType != 0 && f->resultType != kTypeInt && f->resultType != kTypeFloat && f->resultType != kTypeBool) corrupt();
         f->typeArgBase = u8();
         uint32_t paramCount = count(4);
         for (uint32_t i = 0; i < paramCount; i++) f->paramNames.push_back(vm.intern(view()));

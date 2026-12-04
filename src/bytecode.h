@@ -746,6 +746,11 @@ struct FunctionProto {
     // reads those of the function it is written in, or makes one that does, which its closure
     // keeps. Only such a function's frame has them: the others are called without.
     uint8_t typeArgs = 0;
+    // Its return type as written, where that is int, float or bool, not nullable (2026-12-04): every return checked
+    // (CHECK_RETURN) or proved by the compiler to be one, so a return with no check before it gives that type too
+    // (`fun fib(n : int) : int => n < 2 ? n : ...`, whose returns are all proved: native code took its result as of
+    // no kind). 0 where not.
+    uint8_t resultType = 0;
     // Of a generic function declared inside another generic function (G1): how many type
     // arguments of the functions around it come first in its frame's, its own after them.
     uint8_t typeArgBase = 0;

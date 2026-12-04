@@ -1883,6 +1883,11 @@ struct Region {
                         default: return -1;
                     }
                 }
+                case Op::Return:
+                    // Returned by a function whose returns are all checked or proved an int or a float (FunctionProto::
+                    // resultType, 2026-12-04: typed fib's `n < 2 ? n : ...`, its `n` as entered meeting the sum there).
+                    if (slot == top - 1 && (f.resultType == kTypeInt || f.resultType == kTypeFloat)) return f.resultType == kTypeFloat ? CF : CI;
+                    return -1;
                 default: {
                     const Typed u = untyped(x.op);
                     if (u.kind == Typed::Arith || u.kind == Typed::Compare) {
@@ -3207,7 +3212,7 @@ struct Region {
                 // that may be null, to a list of ints, floats or bools, added from its slot (pushv).
                 const int xk = u8(x, 6);
                 if (const uint16_t w = static_cast<uint16_t>(s.kind(xk).bits & ~kEntry);
-                    !(flags & 1) && frameNullable(list) && w != kInt && w != kFloat && w != kByte && valueClass(s, xk) == nullptr) {
+                    !(flags & 1) && frameNullable(list) && w != kInt && w != kFloat && w != kByte && w != kWhole && valueClass(s, xk) == nullptr) {
                     const int valueSlot = c.objectSlot(xk);
                     if (a > 0xFFFF || valueSlot > 0xFFFFFF) island();
                     const K before = s.kind(a);
@@ -3229,8 +3234,11 @@ struct Region {
                 }
                 // An object (or anything else in memory, not a number nor a value type's value) added to a list that
                 // keeps its items as values (emitter plan part 8: `kept.add(p)`): by the VM's add (pusho), the region going on.
+                // (Not a whole number read from a list (2026-12-04, __colorFlood's `found.add(jx)`, `jx` read from `found`
+                // itself: pusho to a list of ints left the region at each pixel found, three million times a floodOps run):
+                // a number, as below.)
                 if (const uint16_t w = static_cast<uint16_t>(s.kind(xk).bits & ~kEntry);
-                    !(flags & 1) && w != kInt && w != kFloat && w != kByte && w != kBool && valueClass(s, xk) == nullptr) {
+                    !(flags & 1) && w != kInt && w != kFloat && w != kByte && w != kWhole && w != kBool && valueClass(s, xk) == nullptr) {
                     const int valueSlot = c.objectSlot(xk);
                     if (a > 0xFFFF || valueSlot > 0xFFFFFF) island();
                     const K before = s.kind(a);
@@ -4964,6 +4972,10 @@ struct Region {
             const int top = in[t].top;
             for (int slot : entered) {
                 if (!numbers.count(slot) || slot >= top) continue;   // above the top: nothing there
+                // (Nor one the VM never reads again from there (2026-12-04, typed fib's `n` at its RETURN: written to its
+                // slot for that, it was loaded and checked where the VM comes back after its second call, where native
+                // code had nulled it as dead before the call: a miss there each time).)
+                if (!f.slotLiveAt(ins[t].at, slot)) continue;
                 if (!memorySlots.count(slot)) wantMemory.insert(slot);
                 std::string kinds;
                 for (const auto& [from, g] : given[t]) kinds += " " + std::to_string(from) + ":" + std::to_string(g.kind(slot).bits);
@@ -11217,7 +11229,9 @@ bool findLoops(FunctionProto& f) {
                     // physMatches, whose callers checked its answer as the VM's.)
                     const uint8_t type = before != nullptr && before->op == Op::CheckReturn                          ? before->o[0]
                                          : before != nullptr && (before->op == Op::True || before->op == Op::False) ? kTypeBool
-                                                                                                                   : 0;
+                                                                                                                   : f.resultType;
+                    // (Or none, where the compiler proved it of the type the function was declared to return: resultType,
+                    // 2026-12-04, typed fib's.)
                     if ((type != kTypeInt && type != kTypeFloat && type != kTypeBool) || (returned != 0 && type != returned)) same = false;
                     returned = type;
                 }
