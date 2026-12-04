@@ -233,6 +233,27 @@ fun pyFormatValue(value : any?, conv : int, spec : string) : string {
   return pyFormat(v, spec)
 }
 
+// A field of an f-string whose spec is a constant (the Snippy speed plan, part 7): the spec taken
+// apart once, by the translator, and kept beside the code.
+fun pyFormatValueWith(value : any?, conv : int, f : PyFormatSpec) : string {
+  if (conv == -1) {
+    if (value is int) { return __pyFormatIntWith(value, value, f) }
+    if (value is float) { return __pyFormatFloatWith(value as float, f) }
+    if (value is string) { return __pyFormatStrWith(value as string, f) }
+  }
+  var v = value
+  if (conv == 115) { v = pyStr(value) } else if (conv == 114) { v = pyRepr(value) } else if (conv == 97) { v = pyAscii(value) }
+  return pyFormatWith(v, f)
+}
+
+// format(value, spec) with the spec taken apart.
+fun pyFormatWith(value : any?, f : PyFormatSpec) : string {
+  if (value is int) { return __pyFormatIntWith(value, value, f) }
+  if (value is float) { return __pyFormatFloatWith(value as float, f) }
+  if (value is string) { return __pyFormatStrWith(value as string, f) }
+  return pyFormat(value, f.text)
+}
+
 fun pyFormatOf1(x : any?) : any? => pyFormat(x, "")
 fun pyFormatOf2(x : any?, spec : any?) : any? {
   if (!(spec is string)) { throw pyTypeError("format() argument 2 must be str, not ${pyTypeName(spec)}") }
@@ -255,9 +276,9 @@ fun pyFormat(value : any?, spec : string) : string {
   }
   return when (value) {
     is string -> __pyFormatStr(value as string, spec)
-    is bool -> spec.isEmpty() ? pyStr(value) : __pyFormatInt(BigInt.of((value as bool) ? 1 : 0), value, spec)
-    is int -> __pyFormatInt(BigInt.of(value as int), value, spec)
-    is BigInt -> __pyFormatInt(value as BigInt, value, spec)
+    is bool -> spec.isEmpty() ? pyStr(value) : __pyFormatIntWith((value as bool) ? 1 : 0, value, PyFormatSpec(spec, "bool"))
+    is int -> spec.isEmpty() ? (value as int).toString() : __pyFormatIntWith(value, value, PyFormatSpec(spec, "int"))
+    is BigInt -> __pyFormatIntWith(value, value, PyFormatSpec(spec, "int"))
     is float -> __pyFormatFloat(value as float, spec)
     is Complex -> spec.isEmpty() ? pyStr(value) : __pyFormatComplex(value as Complex, spec)
     else -> {
@@ -267,9 +288,12 @@ fun pyFormat(value : any?, spec : string) : string {
 }
 
 // A format spec taken apart: [[fill]align][sign][z][#][0][width][grouping][.precision][type].
-class PyFormatSpec(val text : string) {
+// `of`: the type of the value it is for, which its errors name.
+class PyFormatSpec(val text : string, of : string = "") {
   var fill : char = ' '
   var align : char = '\u{0}'
+  // A 0 before the width with no alignment given: '=' for a number, a str's own (left) for a str.
+  var zeroAligned = false
   var sign : char = '-'
   var z = false
   var alt = false
@@ -282,9 +306,11 @@ class PyFormatSpec(val text : string) {
   init {
     var i = 0
     val s = text
+    var fillGiven = false
     if (s.size >= 2 and (s[1] == '<' or s[1] == '>' or s[1] == '^' or s[1] == '=')) {
       fill = s[0]
       align = s[1]
+      fillGiven = true
       i = 2
     } else if (s.size >= 1 and (s[0] == '<' or s[0] == '>' or s[0] == '^' or s[0] == '=')) {
       align = s[0]
@@ -309,6 +335,7 @@ class PyFormatSpec(val text : string) {
     var w = 0
     var hasWidth = false
     while (i < s.size and s[i] >= '0' and s[i] <= '9') {
+      if (w > 922337203685477579) { throw pyValueError("Too many decimal digits in format string") }
       w = w * 10 + (s[i].code - 48)
       hasWidth = true
       i += 1
@@ -323,6 +350,7 @@ class PyFormatSpec(val text : string) {
       var p = 0
       var hasP = false
       while (i < s.size and s[i] >= '0' and s[i] <= '9') {
+        if (p > 922337203685477579) { throw pyValueError("Too many decimal digits in format string") }
         p = p * 10 + (s[i].code - 48)
         hasP = true
         i += 1
@@ -334,10 +362,12 @@ class PyFormatSpec(val text : string) {
       type = s[i]
       i += 1
     }
-    if (i < s.size) { throw pyValueError("Invalid format specifier '$text' for object of type '${'$'}'") }
+    if (i < s.size) { throw pyValueError("Invalid format specifier '$text' for object of type '$of'") }
+    // A 0 fills with zeros where no fill is given, alignment given or not (as CPython 3.10 on).
+    if (zero and !fillGiven) { fill = '0' }
     if (zero and align == '\u{0}') {
-      fill = '0'
       align = '='
+      zeroAligned = true
     }
   }
 }
@@ -348,22 +378,27 @@ internal fun __pyPad(sign : string, body : string, f : PyFormatSpec, defaultAlig
   val size = sign.size + body.size
   if (f.width <= size) { return sign + body }
   val pad = f.width - size
-  val fill = f.fill.toString()
+  val fill = f.fill == ' ' ? " " : f.fill.toString()
   return when (align) {
-    '<' -> sign + body + fill.repeat(pad)
-    '^' -> fill.repeat(pad / 2) + sign + body + fill.repeat(pad - pad / 2)
-    '=' -> sign + fill.repeat(pad) + body
-    else -> fill.repeat(pad) + sign + body
+    '<' -> "$sign$body${fill.repeat(pad)}"
+    '^' -> "${fill.repeat(pad / 2)}$sign$body${fill.repeat(pad - pad / 2)}"
+    '=' -> "$sign${fill.repeat(pad)}$body"
+    else -> "${fill.repeat(pad)}$sign$body"
   }
 }
 
-internal fun __pyFormatStr(s : string, spec : string) : string {
-  if (spec.isEmpty()) { return s }
-  val f = PyFormatSpec(spec)
+internal fun __pyFormatStr(s : string, spec : string) : string => spec.isEmpty() ? s : __pyFormatStrWith(s, PyFormatSpec(spec, "str"))
+
+internal fun __pyFormatStrWith(s : string, f : PyFormatSpec) : string {
   if (f.type != '\u{0}' and f.type != 's') { throw pyValueError("Unknown format code '${f.type}' for object of type 'str'") }
+  if (f.grouping != '\u{0}') { throw pyValueError("Cannot specify '${f.grouping}' with 's'.") }
   if (f.sign != '-') { throw pyValueError("Sign not allowed in string format specifier") }
-  if (f.align == '=') { throw pyValueError("'=' alignment not allowed in string format specifier") }
+  if (f.z) { throw pyValueError("Negative zero coercion (z) not allowed in string format specifier") }
+  if (f.alt) { throw pyValueError("Alternate form (#) not allowed in string format specifier") }
+  if (f.align == '=' and !f.zeroAligned) { throw pyValueError("'=' alignment not allowed in string format specifier") }
   val body = f.precision >= 0 and f.precision < s.size ? s[..<f.precision] : s
+  // A 0 with no alignment: zeros after it.
+  if (f.zeroAligned) { return f.width <= body.size ? body : body + "0".repeat(f.width - body.size) }
   return __pyPad("", body, f, '<')
 }
 
@@ -387,25 +422,37 @@ internal fun __pySignText(negative : bool, f : PyFormatSpec) : string {
   return f.sign == '+' ? "+" : f.sign == ' ' ? " " : ""
 }
 
-internal fun __pyFormatInt(n : BigInt, original : any?, spec : string) : string {
-  val f = PyFormatSpec(spec)
+// An int (a WinterWolf int or a BigInt) formatted by `f`. One that fits a WinterWolf int is written
+// from it, not through a BigInt (part 7: 1.25 us of {i:>6}'s 2.4).
+internal fun __pyFormatIntWith(n : any?, original : any?, f : PyFormatSpec) : string {
   val t = f.type
+  // The most of them: decimal, no grouping, no precision.
+  if (n is int and (t == '\u{0}' or t == 'd') and f.grouping == '\u{0}' and f.precision < 0 and !f.z and (n as int) != -9223372036854775807 - 1) {
+    val v = n as int
+    if (v >= 0 and f.sign == '-') { return __pyPad("", v.toString(), f, '>') }
+    return __pyPad(v < 0 ? "-" : f.sign == '+' ? "+" : f.sign == ' ' ? " " : "", (v < 0 ? -v : v).toString(), f, '>')
+  }
+  val small = n is int and (n as int) != -9223372036854775807 - 1
   if (t == 'e' or t == 'E' or t == 'f' or t == 'F' or t == 'g' or t == 'G' or t == '%') {
-    return __pyFormatFloat(n.toFloat(), spec)
+    return __pyFormatFloatWith(small ? (n as int).toFloat() : pyBig(n).toFloat(), f)
   }
   if (f.precision >= 0) { throw pyValueError("Precision not allowed in integer format specifier") }
-  val negative = n < 0
-  val mag = n.abs()
+  if (f.z) { throw pyValueError("Negative zero coercion (z) not allowed in integer format specifier") }
+  val v = small ? n as int : 0
+  val big : BigInt? = small ? null : pyBig(n)
+  val negative = small ? v < 0 : big!! < 0
+  val m = v < 0 ? -v : v
+  val mag = small ? BigInt.of(0) : big!!.abs()
   var digits = ""
   var prefix = ""
   when (t) {
-    '\u{0}', 'd', 'n' -> digits = pyBigDecimalDigits(mag)
-    'x' -> { digits = mag.toString(16); prefix = f.alt ? "0x" : "" }
-    'X' -> { digits = mag.toString(16).upper(); prefix = f.alt ? "0X" : "" }
-    'o' -> { digits = mag.toString(8); prefix = f.alt ? "0o" : "" }
-    'b' -> { digits = mag.toString(2); prefix = f.alt ? "0b" : "" }
+    '\u{0}', 'd', 'n' -> digits = small ? m.toString() : pyBigDecimalDigits(mag)
+    'x' -> { digits = small ? m.toString(16) : mag.toString(16); prefix = f.alt ? "0x" : "" }
+    'X' -> { digits = (small ? m.toString(16) : mag.toString(16)).upper(); prefix = f.alt ? "0X" : "" }
+    'o' -> { digits = small ? m.toString(8) : mag.toString(8); prefix = f.alt ? "0o" : "" }
+    'b' -> { digits = small ? m.toString(2) : mag.toString(2); prefix = f.alt ? "0b" : "" }
     'c' -> {
-      val cp = n.toInt()
+      val cp = small ? v : big!!.toInt()
       if (cp < 0 or cp > 0x10FFFF) { throw pyOverflowError("%c arg not in range(0x110000)") }
       return __pyPad("", pyChar(cp).toString(), f, '<')
     }
@@ -475,8 +522,7 @@ internal fun __pySmallScaledRound(x : float, scale : int) : int {
     m = m | (1 << 52)
     e = biased - 1075
   }
-  var p = 1
-  for (i in 0..<scale) { p *= 10 }
+  val p = __pyTens[scale]
   if (m > int.maxValue / p) { return -1 }
   val num = m * p
   if (e >= 0) {
@@ -494,9 +540,26 @@ internal fun __pySmallScaledRound(x : float, scale : int) : int {
   return q
 }
 
+// 10**k for k from 0 to 18.
+internal val __pyTens : List<int> = [1, 10, 100, 1000, 10000, 100000, 1000000, 10000000, 100000000, 1000000000,
+  10000000000, 100000000000, 1000000000000, 10000000000000, 100000000000000, 1000000000000000,
+  10000000000000000, 100000000000000000, 1000000000000000000]
+
 // |x| with `precision` digits after the point.
 fun pyFixedDigits(x : float, precision : int) : string {
   val small = __pySmallScaledRound(x, precision)
+  // Where it fits an int, its two sides from the int (part 7: cutting the digits apart made a
+  // range for each side).
+  if (small >= 0) {
+    if (precision == 0) { return small.toString() }
+    val p = __pyTens[precision]
+    val frac = small % p
+    val whole = small / p
+    // The fraction's zeros in front where it has fewer digits than the precision.
+    if (frac >= __pyTens[precision - 1] or precision == 1) { return "$whole.$frac" }
+    val digits = frac.toString()
+    return "$whole.${"0".repeat(precision - digits.size)}$digits"
+  }
   val q = small >= 0 ? small.toString() : __pyScaledRound(x, precision).toString()
   if (precision == 0) { return q }
   val padded = q.size <= precision ? "0".repeat(precision - q.size + 1) + q : q
@@ -566,18 +629,28 @@ internal fun __pyGeneral(x : float, precision0 : int, upper : bool, alt : bool, 
   return __pyExpText(digits, exp, upper, alt)
 }
 
-internal fun __pyFormatFloat(x : float, spec : string) : string {
-  if (spec.isEmpty()) { return pyReprFloat(x) }
-  val f = PyFormatSpec(spec)
+internal fun __pyFormatFloat(x : float, spec : string) : string => spec.isEmpty() ? pyReprFloat(x) : __pyFormatFloatWith(x, PyFormatSpec(spec, "float"))
+
+internal fun __pyFormatFloatWith(x : float, f : PyFormatSpec) : string {
   var t = f.type
+  // The most of them: `.Nf` of a finite float, perhaps with a width (part 7).
+  if ((t == 'f' or t == 'F') and f.grouping == '\u{0}' and !f.z and !f.alt and !x.isNaN() and !x.isInfinite()) {
+    val body = pyFixedDigits(x, f.precision < 0 ? 6 : f.precision)
+    val neg = x < 0.0 or (x == 0.0 and 1.0 / x < 0.0)
+    if (!neg and f.sign == '-' and f.width <= body.size) { return body }
+    return __pyPad(neg ? "-" : f.sign == '+' ? "+" : f.sign == ' ' ? " " : "", body, f, '>')
+  }
   val negative = x < 0.0 or (x == 0.0 and 1.0 / x < 0.0)
   var body = ""
   if (x.isNaN() or x.isInfinite()) {
+    if (!(t == '\u{0}' or t == 'e' or t == 'E' or t == 'f' or t == 'F' or t == 'g' or t == 'G' or t == 'n' or t == '%')) {
+      throw pyValueError("Unknown format code '$t' for object of type 'float'")
+    }
     body = x.isNaN() ? "nan" : "inf"
     if (t == 'E' or t == 'F' or t == 'G') { body = body.upper() }
     if (t == '%') { body = body + "%" }
     val s = x.isNaN() ? __pySignText(false, f) : __pySignText(negative, f)
-    return __pyPad(s, body, PyFormatSpec(spec).also { if (it.fill == '0' and it.align == '=') { it.fill = ' '; it.align = '>' } }, '>')
+    return __pyPad(s, body, f, '>')
   }
   val p = f.precision
   when (t) {
@@ -593,6 +666,11 @@ internal fun __pyFormatFloat(x : float, spec : string) : string {
     '\u{0}' -> {
       if (p < 0) {
         body = pyReprFloat(Math.abs(x))
+        // #: a point always, before the exponent where there is one.
+        if (f.alt and !body.contains(".")) {
+          val e = body.indexOf('e')
+          body = e < 0 ? body + "." : body[..<e] + "." + body[e..]
+        }
       } else {
         body = __pyGeneral(x, p, false, f.alt, true)
       }
@@ -615,7 +693,7 @@ internal fun __pyFormatFloat(x : float, spec : string) : string {
 }
 
 internal fun __pyFormatComplex(c : Complex, spec : string) : string {
-  val f = PyFormatSpec(spec)
+  val f = PyFormatSpec(spec, "complex")
   val inner = spec.size > 0 ? (f.type == '\u{0}' ? spec + "g" : spec) : ""
   val re = __pyFormatFloat(c.re, PyFormatSpec(inner).let { inner.replace(f.width.toString(), "") })
   val im = __pyFormatFloat(c.im, "+" + (inner.startsWith("+") ? inner[1..] : inner).replace(f.width.toString(), ""))
@@ -678,9 +756,12 @@ fun pyPercentFormat(fmt : string, args0 : any?, forBytes : bool = false) : strin
     if (quick != null) { return quick!! }
   }
   val sb = StringBuilder()
-  val isTuple = args0 is PyTuple
-  val args = isTuple ? (args0 as PyTuple).items : [args0]
-  val mapping = !isTuple and (args0 is PyDict or (args0 is PyObject and pyTypeOf(args0).lookup("__getitem__") !== pyUnbound and !(args0 is PyExc)))
+  // A tuple, or an object of a class made from tuple (a named tuple), holds the arguments.
+  val held = pyUnwrap(args0)
+  val isTuple = held is PyTuple
+  val args = isTuple ? (held as PyTuple).items : [args0]
+  val mapping = !isTuple and (args0 is PyDict or (args0 is PyObject and pyTypeOf(args0).lookup("__getitem__") !== pyUnbound and !(args0 is PyExc) and
+                                                   !(pyUnwrap(args0) is string)))
   var ai = 0
   var i = 0
   var usedMapping = false
@@ -782,16 +863,16 @@ fun pyPercentFormat(fmt : string, args0 : any?, forBytes : bool = false) : strin
       'r' -> text = forBytes ? pyAscii(arg) as string : pyRepr(arg)
       'a' -> text = pyAscii(arg) as string
       'd', 'i', 'u' -> {
-        if (!pyIsNumber(arg) and !(arg is PyObject)) { throw pyTypeError("%$type format: a real number is required, not ${pyTypeName(arg)}") }
+        if (!__pyPercentTakes(arg, 0)) { throw pyTypeError("%$type format: a real number is required, not ${pyTypeName(arg)}") }
         val n = arg is float ? pyIntOf1(arg) : pyIndexOrInt(arg)
         text = __pyPercentAny(n, 10, flags, precision, false)
       }
       'x', 'X', 'o' -> {
-        if (!pyIsInt(arg) and !(arg is PyObject)) { throw pyTypeError("%$type format: an integer is required, not ${pyTypeName(arg)}") }
+        if (!__pyPercentTakes(arg, 1)) { throw pyTypeError("%$type format: an integer is required, not ${pyTypeName(arg)}") }
         text = __pyPercentAny(pyIndexValue(arg), type == 'o' ? 8 : 16, flags, precision, type == 'X')
       }
       'e', 'E', 'f', 'F', 'g', 'G' -> {
-        if (!pyIsNumber(arg) and !(arg is PyObject)) { throw pyTypeError("must be real number, not ${pyTypeName(arg)}") }
+        if (!__pyPercentTakes(arg, 2)) { throw pyTypeError("must be real number, not ${pyTypeName(arg)}") }
         val x = pyToFloat(pyFloatOf1(arg))
         val sign = flags.contains("+") ? "+" : flags.contains(" ") ? " " : ""
         text = __pyFormatFloat(x, sign + (flags.contains("#") ? "#" : "") + "." + (precision < 0 ? 6 : precision).toString() + type.toString())
@@ -828,6 +909,22 @@ fun pyPercentFormat(fmt : string, args0 : any?, forBytes : bool = false) : strin
   }
   if (!usedMapping and ai < args.size and !mapping) { throw pyTypeError("not all arguments converted during string formatting") }
   return sb.toString()
+}
+
+// Whether %d (`kind` 0), %x (1) or %f (2) takes `x`: an int, a float but for %x, or an object of a
+// class made from one, or with __index__ (or, for %f, __float__), as CPython's.
+internal fun __pyPercentTakes(x : any?, kind : int) : bool {
+  if (x is int or x is bool or x is BigInt) { return true }
+  if (x is float) { return kind != 1 }
+  if (!(x is PyObject)) { return false }
+  val o = x as PyObject
+  val v = o.cls.layout >= 2 ? o.value : null
+  if (v is int or v is bool or v is BigInt) { return true }
+  if (v is float) { return kind != 1 }
+  val index = o.cls.lookup("__index__")
+  if (index !== pyUnbound and index != null) { return true }
+  val toFloat = o.cls.lookup("__float__")
+  return kind == 2 and toFloat !== pyUnbound and toFloat != null
 }
 
 internal fun pyIndexOrInt(x : any?) : any? {

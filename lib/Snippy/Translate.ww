@@ -467,6 +467,10 @@ class PyTranslator(val tree : PyModule, val scopes : PyScopes, val path : string
 
   // a op b (a op= b with `inplace`).
   private fun binary(op : PyOperator, left : PyExpr, right : PyExpr, inplace : bool) : string {
+    if (op == PyOperator.Mod and !inplace and left is PyConstant and (left as PyConstant).value is string) {
+      val r = percentConstant((left as PyConstant).value as string, right)
+      if (r != null) { return r!! }
+    }
     val call = inplace ? "pyI" + __pyBinOp(op)[2..] : __pyBinOp(op)
     val a0 = operand(left)
     val b0 = operand(right)
@@ -2105,7 +2109,9 @@ class PyTranslator(val tree : PyModule, val scopes : PyScopes, val path : string
       is PyYield -> (cx.scope.isCoroutine and cx.scope.isGenerator ? "pyAYield(" : "pyYield(") + (cx.gen ?: "null") + ", " + opt(e.value) + ")"
       is PyYieldFrom -> "pyYieldFrom(${cx.gen ?: "null"}, ${ex(e.value)})"
       is PyAwait -> "pyAwait(${cx.gen ?: "null"}, ${ex(e.value)})"
-      is PyJoinedStr -> e.values.isEmpty() ? "\"\"" : "(" + e.values.map { fpart(it) }.join(" + ") + ")"
+      // Its parts in one WinterWolf string template, put together at once (part 7).
+      is PyJoinedStr -> e.values.isEmpty() ? "\"\"" : e.values.size == 1 ? fpart(e.values[0]) :
+                        "\"" + e.values.map { fpiece(it) }.join("") + "\""
       is PyFormattedValue -> fpart(e)
       is PyStarred -> "PyStarArg(${ex(e.value)})"
       else -> "pyRaiseNow(pyNotImplementedError(${wwString("this expression is not supported yet")}))"
@@ -2136,14 +2142,131 @@ class PyTranslator(val tree : PyModule, val scopes : PyScopes, val path : string
     return "pyNeg(${o.code})"
   }
 
+  // A part of an f-string as a piece of a WinterWolf string template.
+  private fun fpiece(e : PyExpr) : string {
+    if (e is PyConstant) {
+      val q = wwString((e as PyConstant).value as string)
+      return q[1..<(q.size - 1)]
+    }
+    val typed = typedField(e)
+    if (typed != null) { return "${'$'}{" + typed!! + "}" }
+    return "${'$'}{" + fpart(e) + "}"
+  }
+
+  // A field of a typed int with no spec (any conversion writes an int as its digits): its code.
+  private fun typedField(e : PyExpr) : string? {
+    if (!(e is PyFormattedValue)) { return null }
+    val f = e as PyFormattedValue
+    if (f.formatSpec != null and constantSpec(f.formatSpec!!) != "") { return null }
+    val ty = tyOf(f.value)
+    return ty != null and ty!!.kind == 1 ? tyCode(f.value) : null
+  }
+
   private fun fpart(e : PyExpr) : string {
     if (e is PyConstant) { return wwString((e as PyConstant).value as string) }
+    val typed = typedField(e)
+    if (typed != null) { return "(" + typed!! + ").toString()" }
     if (e is PyFormattedValue) {
       val f = e as PyFormattedValue
+      // A constant spec (`{x:.2f}`) taken apart once, here, and kept beside the code (part 7).
+      val text = f.formatSpec == null ? null : constantSpec(f.formatSpec!!)
+      if (text != null and text!!.isNotEmpty() and pyFormatSpecParses(text!!)) {
+        val c = hoist("fs:" + text!!) { "PyFormatSpec(${wwString(text!!)})" }
+        return "pyFormatValueWith(${ex(f.value)}, ${f.conversion}, $c)"
+      }
       val spec = f.formatSpec == null ? "\"\"" : ex(f.formatSpec!!)
       return "pyFormatValue(${ex(f.value)}, ${f.conversion}, $spec)"
     }
     return "pyStrOf(${ex(e)})"
+  }
+
+  // A format spec's text where all of it is constant, else null.
+  private fun constantSpec(e : PyExpr) : string? {
+    if (e is PyConstant) { return (e as PyConstant).value is string ? (e as PyConstant).value as string : null }
+    if (!(e is PyJoinedStr)) { return null }
+    var text = ""
+    for v in (e as PyJoinedStr).values {
+      if (!(v is PyConstant) or !((v as PyConstant).value is string)) { return null }
+      text += (v as PyConstant).value as string
+    }
+    return text
+  }
+
+  // `"text %s %d" % args` with a constant format (the Snippy speed plan, part 7): taken apart here
+  // into its text and its plain %s, %d and %i (no key, flag, width or precision; %% too), each
+  // argument tested once for an int (or, for %s, a str) and the text put together with +. The
+  // arguments are a tuple written out with one for each, or, for one conversion, any one value
+  // but a tuple written out. An argument of any other kind (and a value that is a tuple when the
+  // code runs) goes the way it went before, with the arguments as they were: null where the
+  // format is not of these.
+  private fun percentConstant(fmt : string, right : PyExpr) : string? {
+    val texts : open List<string> = []
+    val convs : open List<char> = []
+    var text = ""
+    var i = 0
+    while (i < fmt.size) {
+      val next = fmt.indexOf('%', i)
+      if (next < 0) {
+        text += fmt[i..]
+        break
+      }
+      text += fmt[i..<next]
+      if (next + 1 >= fmt.size) { return null }
+      val t = fmt[next + 1]
+      i = next + 2
+      if (t == '%') {
+        text += "%"
+      } else if (t == 's' or t == 'd' or t == 'i') {
+        texts.add(text)
+        text = ""
+        convs.add(t)
+      } else {
+        return null
+      }
+    }
+    texts.add(text)
+    if (convs.isEmpty()) { return null }
+    var elts : List<PyExpr> = [right]
+    val written = right is PyTuple
+    if (written) {
+      elts = (right as PyTuple).elts
+      if (elts.size != convs.size or elts.any { it is PyStarred }) { return null }
+    } else if (convs.size != 1 or right is PyStarred) {
+      return null
+    }
+    val id = next()
+    val pre = StringBuilder()
+    val tests : open List<string> = []
+    val names : open List<string> = []
+    // One WinterWolf string template: an int, and a str, are written in it as %d and %s write them.
+    val parts = StringBuilder()
+    fun addText(t : string) {
+      val q = wwString(t)
+      parts.append(q[1..<(q.size - 1)])
+    }
+    for k in 0..<elts.size {
+      val o = operand(elts[k])
+      addText(texts[k])
+      if (o.kind == 5) {
+        names.add(o.code)
+        parts.append("${'$'}{${o.code}}")
+      } else if (o.kind == 7) {
+        pre.append("val p${id}_$k = ${o.code}; ")
+        names.add("p${id}_$k")
+        parts.append("${'$'}{p${id}_$k}")
+      } else {
+        val p = "p${id}_$k"
+        pre.append("val $p : any? = ${o.code}; ")
+        names.add(p)
+        tests.add(convs[k] == 's' ? "($p is string or $p is int)" : "$p is int")
+        parts.append("${'$'}{$p}")
+      }
+    }
+    addText(texts[elts.size])
+    val joined = "\"" + parts.toString() + "\""
+    if (tests.isEmpty()) { return "pyDo { $pre$joined }" }
+    val args = written ? "PyTuple([${names.join(", ")}])" : names[0]
+    return "pyDo { ${pre}if (${tests.join(" and ")}) { $joined } else { pyMod(${wwString(fmt)}, $args) } }"
   }
 
   private fun boolOp(op : PyBoolOp, values : List<PyExpr>, i : int) : string {

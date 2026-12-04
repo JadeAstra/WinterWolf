@@ -104,6 +104,7 @@ td.num, th.num { text-align: right; white-space: nowrap; font-variant-numeric: t
 <li><a href="#ss-part6">Part 6: what was done, and what it showed</a></li>
 <li><a href="#ss-round2">Round two: where the time goes now</a></li>
 <li><a href="#ss-parts2">Round two: the parts, each with its gate</a></li>
+<li><a href="#ss-part7">Part 7: what was done, and what it showed</a></li>
 <li><a href="#ss-questions">Questions for the user</a></li>
 </ul>
 </nav>
@@ -312,6 +313,34 @@ td.num, th.num { text-align: right; white-space: nowrap; font-variant-numeric: t
 </table></div>
 <p>Each gate also needs the Snippy tests to pass in every way they run, and a test of the part's edges against CPython (as <code>typed_locals.py</code> did for part 6).</p>
 
+<h2 id="ss-part7">Part 7: what was done, and what it showed</h2>
+<p><em>Built 2026-12-04, 0.9.5192</em> (the user: "4 and 5 as recommended"). Measured on this PC against 0.9.5190.</p>
+<ul>
+<li><strong>Specs parsed once.</strong> An f-string field whose spec is constant (<code>{x:.2f}</code>, <code>{i:&gt;6}</code>) has the spec taken apart by the translator, into a <code>PyFormatSpec</code> kept beside the code, and is formatted by <code>pyFormatValueWith</code>. A spec that does not read as one (checked by <code>pyFormatSpecParses</code>, shared by the translator and the runtime) is left to raise its error where it is used, as before.</li>
+<li><strong>Ints from the int.</strong> An int with a spec was turned into a <code>BigInt</code> for its digits (1.25 &micro;s of <code>{i:&gt;6}</code>'s 2.4). It is now written from the int itself, with a short way for decimal without grouping. A <code>BigInt</code> is used only past 64 bits.</li>
+<li><strong>Floats.</strong> <code>.Nf</code> of a finite float has a short way of its own. <code>pyFixedDigits</code> puts the two sides of the point together from the rounded int's quotient and remainder by a table of powers of ten, where it cut a string of digits with ranges before.</li>
+<li><strong><code>%</code> with a constant format.</strong> <code>"w%d" % n</code> and the like, with only <code>%s</code>, <code>%d</code>, <code>%i</code> and <code>%%</code> (no key, flag, width or precision), are taken apart by the translator. Each argument is tested once (an int; for <code>%s</code> also a str), and the text is one WinterWolf string template. The arguments are a tuple written out with one for each, or one value for one conversion. Any other argument, a value that turns out to be a tuple, and every other format go to <code>pyMod</code> with the arguments as they were, so errors are CPython's. A typed int (part 6) needs no test.</li>
+<li><strong>Templates.</strong> An f-string's parts are put together as one WinterWolf string template, not joined with <code>+</code>: two ints written as <code>"$a.$b"</code> take half the time of <code>a.toString() + "." + b.toString()</code> (89 against 176 ms a million). A typed int field with no spec is written in the template as it is.</li>
+</ul>
+<p><code>tests/snippy_programs/run/formatting_quick.py</code> holds the edges against CPython 3.14: every kind of value through <code>%s</code>, <code>%d</code> and <code>%i</code> (bool, float, None, bytes, lists, dicts, str and int subclasses with their own <code>__str__</code>, a class with <code>__rmod__</code>, a str subclass with one), tuples written out of the wrong size or starred, tuples held in variables, a named tuple and a tuple subclass as the arguments, the order arguments are worked out in, escapes, typed locals. It also has 41 specs on 21 values, f-string conversions with specs, nested specs, debug fields (<code>{w=}</code>), and widths too large.</p>
+<p>That test found older formatting faults, mended in this part:</p>
+<ul>
+<li>A spec that did not read named the type <code>'$'</code>; it now names the value's type.</li>
+<li>Too large a width gave an <code>OverflowError</code> about ints, where CPython gives "Too many decimal digits".</li>
+<li><code>0</code> before a width filled with zeros only when no alignment was given; it now fills unless a fill is given (<code>&lt;06</code> gives <code>abc000</code>).</li>
+<li>For a str, <code>06</code> was an error (CPython gives <code>a00000</code>), and <code>#</code>, <code>,</code>, <code>_</code> and <code>z</code> were taken; they are now CPython's errors. <code>z</code> on an int is too.</li>
+<li>nan and inf took any type code (<code>{nan:x}</code> gave <code>nan</code>) and lost a zero fill. <code>#</code> with no type on a float with an exponent gave no point (<code>1.e+300</code>).</li>
+<li><code>"%s" % x</code> of a str or int subclass with its own <code>__str__</code> wrote the value under it (<code>'q'</code> where CPython gives <code>'mystr'</code>). <code>%d</code>, <code>%x</code> and <code>%f</code> of an object that is no number gave <code>int()</code>'s or <code>float()</code>'s errors, not CPython's.</li>
+</ul>
+<div class="table"><table>
+<tr><th>Section</th><th>CPython</th><th>ww (sections.ww)</th><th>0.9.5190</th><th>Part 7</th><th>Part 7 &divide; CPython</th></tr>
+<tr><td>f-strings</td><td>65.8</td><td>54.7</td><td>902</td><td>170</td><td>2.6&times;</td></tr>
+<tr><td>str dicts</td><td>21.4</td><td>27.0</td><td>342</td><td>150</td><td>7.0&times;</td></tr>
+</table></div>
+<p>(ms, best of three, each section in a process of its own; the other sections the same as 0.9.5190's.) Of the pieces, 200,000 each: <code>"w%d" % n</code> 169 &rarr; 25 ms (CPython 12.6), <code>{i:&gt;6}</code> 487 &rarr; 60 (20.7), <code>{x:.2f}</code> 233 &rarr; 87 (26.4).</p>
+<p><strong>Gate:</strong> f-strings met (170 ms against 196). Str dicts not met (150 against 61): of its 150 ms, making the words is 40 (it was 215), and the other 110 is counting them in a dict (<code>counts.get(w, 0)</code> and <code>counts[w] = ...</code>). That is part 8's work, so str dicts' gate goes with part 8's.</p>
+<p>Seen on the way: none of the runtime's formatting functions gets native code (the profile says "no native code in the function" for <code>__pyFormatIntWith</code>, <code>__pyPad</code>, <code>__pyFormatFloatWith</code>). <code>int.toString()</code> is 60 to 70 ns in ww, a call of std's <code>any.toString</code>.</p>
+
 <h2 id="ss-questions">Questions for the user</h2>
 <p>Each comes with a recommendation and the reason for it.</p>
 
@@ -354,6 +383,7 @@ td.num, th.num { text-align: right; white-space: nowrap; font-variant-numeric: t
 <li><strong>Some of them</strong>, named by number.</li>
 </ul>
 <p><em>Recommended:</em> 7, 8, 9, 10, 11, 12. Part 7 is the smallest and gains the most time; part 8 reaches the most programs.</p>
+<div class="verdict decided"><span class="label">Decided</span><span class="note">2026-12-04, the user ("4 and 5 as recommended"): all six, in order 7 to 12.</span></div>
 </section>
 
 <section class="decision">
@@ -364,6 +394,7 @@ td.num, th.num { text-align: right; white-space: nowrap; font-variant-numeric: t
 <li><strong>Leave them</strong>: round two is Snippy's own share only.</li>
 </ul>
 <p><em>Recommended:</em> give it the list. These costs are ww's too, not Snippy's alone; the object-making repro is already there from part 4.</p>
+<div class="verdict decided"><span class="label">Decided</span><span class="note">2026-12-04, the user ("4 and 5 as recommended"): given to the emitter session the same day, five repros in WinterWolf (objects with class-typed fields, Snippy's objects, a generator's switch, <code>BigInt</code> times a small int, pairs made and kept).</span></div>
 </section>
 </main>
 </body>
