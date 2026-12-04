@@ -161,7 +161,7 @@ void callStep(Encoder& e, const Step& st, const EmitPlace& p);
 // where the type allows it, or an object of that very class; or of the ObjType a built-in type's asks
 // (CallInfo::objTypes); else to `slow`, the call the VM's. (r8 and r9.)
 void argClasses(Encoder& e, const CallInfo& c, int slow) {
-    for (int k = 0; k < c.argc && k < 4; k++) {
+    for (int k = 0; k < c.argc && k < kNativeCallArgs; k++) {
         if (c.classes[k] == nullptr && c.objTypes[k] == 0) continue;
         const int fine = e.label();
         if ((c.nullable & (1 << k)) != 0) {

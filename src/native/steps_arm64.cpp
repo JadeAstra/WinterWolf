@@ -717,7 +717,7 @@ constexpr int32_t kCallRoom = 176;
 static_assert(kCallRoom % 16 == 0 && kWayBackAt + 8 <= kCallRoom, "a callee's room: on 16, its way back in it");
 // Each argument in a slot of the class its parameter's check asks (CallInfo::classes), as x86-64's argClasses. (x1, x3.)
 void argClasses(Encoder& e, const CallInfo& c, int slow) {
-    for (int k = 0; k < c.argc && k < 4; k++) {
+    for (int k = 0; k < c.argc && k < kNativeCallArgs; k++) {
         if (c.classes[k] == nullptr && c.objTypes[k] == 0) continue;
         const int fine = e.label();
         kindOf(e, x1, c.x[k]);

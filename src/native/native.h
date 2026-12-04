@@ -338,6 +338,9 @@ struct ObjectPlan {
     const uint32_t* shapeAt = nullptr;
     uint16_t nextAt = 0, coreAt = 0;  // (where the object's own words for its list and its core are)
 };
+// The most arguments a call native code makes may give (2026-12-04: eight, toww's `flags.setArith(...)` six; four before).
+// CallInfo::flags and ::nullable hold a bit for each.
+constexpr int kNativeCallArgs = 8;
 // A call a region makes itself (emitter plan part 6): regions.cpp makes it at an RCall of a
 // function the region saw, steps_x64.cpp's ncall writes it. Kept as long as the region's code is.
 struct CallInfo {
@@ -355,8 +358,8 @@ struct CallInfo {
     bool byProto = false;
     int f = 0, s = 0, a = 0, argc = 0;    // the call's slots: the function, where its frame starts, its result
     uint8_t flags = 0;                    // bit k - 1: argument k a constant
-    uint8_t x[4] = {};                    // each argument's slot, or its constant's number
-    uint8_t kinds[4] = {};                // the kind each argument in a slot must be (its parameter's check), 0 for any
+    uint8_t x[kNativeCallArgs] = {};      // each argument's slot, or its constant's number
+    uint8_t kinds[kNativeCallArgs] = {};  // the kind each argument in a slot must be (its parameter's check), 0 for any
     const void* constants = nullptr;      // the caller's constants, where an argument is one
     int64_t calleeAt = 0;                 // the callee's frame in native code, in the caller's slots: past its context
     int64_t calleeContext = 0;            // the callee's context, in slots from its frame's first
@@ -376,12 +379,12 @@ struct CallInfo {
     // The class each argument in a slot must be of, the very class (a parameter of a class's type, CHECK_PARAM),
     // null for any; bit k - 1 of `nullable`: argument k may be null too. Else the call the VM's. (Read as the
     // call's code is emitted, never by native code.)
-    const void* classes[4] = {};
+    const void* classes[kNativeCallArgs] = {};
     uint8_t nullable = 0;
     // For a parameter of a built-in type kept in an object (CHECK_LOCAL of a String, List, Map, Range or Bytes,
     // 2026-12-03: toww's `bus.matches(addr, bytes)`): the ObjType its argument must be, plus one; 0 for any. Null
     // too where `nullable` says. (Read as `classes`.)
-    uint8_t objTypes[4] = {};
+    uint8_t objTypes[kNativeCallArgs] = {};
 };
 // A place of a call's table (CallInfo::table): what ncall's CallInfo holds of one callee.
 struct CallTableEntry {
@@ -393,8 +396,7 @@ struct CallTableEntry {
     const void* upvalues = nullptr;
     int64_t context = 0;           // the callee's context, in slots from its frame's first
     int64_t end = 0;               // the slots its frame takes, its context with them
-    uint8_t kinds[4] = {};         // each argument's kind its parameter's check takes, 0 for any
-    uint32_t unused = 0;
+    uint8_t kinds[kNativeCallArgs] = {};  // each argument's kind its parameter's check takes, 0 for any
 };
 static_assert(sizeof(CallTableEntry) == 72, "a call's table's place: 72 bytes");
 constexpr int kOutReturns = 51;  // a way out's bit: a callee's return, its result on top (part 6)

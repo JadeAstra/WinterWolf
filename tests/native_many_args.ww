@@ -1,0 +1,84 @@
+// Calls of five to eight arguments made by native code (2026-12-04, toww's `flags.setArith(type, v1, v2, res, carryIn,
+// width)` and `t.calculateCarry(lazyV1, lazyV2, lazyRes, widthMask(), lazyCarryIn)`): a stack-form INVOKE, which R_INVOKE
+// (four arguments) does not hold. A method writing fields, one of an enum's type (its body put in place); one returning an
+// int; one of eight arguments, floats and a bool among them; a call on a parameter of an enum's type inside a private
+// method (its class known from the parameter's); an object of a subclass that overrides the method (a miss, the VM's);
+// and too many arguments for native code (nine: the VM's). Its answers the VM's alone and without the SSA tier.
+enum Kind {
+  add, sub, mix;
+  fun carry(v1 : int, v2 : int, res : int, mask : int, carryIn : int) : bool => when (this) {
+    Kind.add -> (res & ~mask) != 0 or (carryIn == 1 and v1 == v2)
+    Kind.sub -> v1 < v2
+    Kind.mix -> ((v1 ^ v2 ^ res) & 0x10) != 0
+  }
+}
+
+class Flags {
+  private var type = Kind.add
+  private var v1 = 0
+  private var v2 = 0
+  private var res = 0
+  private var carryIn = 0
+  private var width = 8
+  fun set(t : Kind, a : int, b : int, r : int, c : int, w : int) {
+    type = t
+    v1 = a
+    v2 = b
+    res = r
+    carryIn = c
+    width = w
+  }
+  private fun mask() : int => width == 8 ? 0xFF : width == 16 ? 0xFFFF : 0xFFFFFFFF
+  private fun lazyCarry(t : Kind) : bool => t.carry(v1, v2, res, mask(), carryIn)
+  fun carry() : bool => lazyCarry(type)
+}
+
+class Sums {
+  var calls = 0
+  fun seven(a1 : int, a2 : int, a3 : int, a4 : int, a5 : int, a6 : int, a7 : int) : int {
+    calls += 1
+    var s = a1 + a2 * 2 + a3 * 3 + a4 * 4
+    if s % 2 == 0 { s += a5 * 5 } else { s -= a6 * 6 }
+    if s % 5 == 0 { s += a7 * 7 } else { s -= a7 }
+    return s
+  }
+  fun eight(a : int, b : float, c : int, d : bool, e : int, f : float, g : int, h : int) : float {
+    calls += 1
+    var x = b * 2.0 + f
+    if d { x += (a + c) * 1.0 } else { x -= (e + g) * 1.0 }
+    if h % 3 == 0 { x += 0.5 } else { x -= 0.25 }
+    return x
+  }
+  fun nine(a : int, b : int, c : int, d : int, e : int, f : int, g : int, h : int, i : int) : int {
+    calls += 1
+    var s = a + b + c + d
+    if s % 2 == 0 { s += e * f } else { s -= g * h }
+    return s + i
+  }
+}
+class Other : Sums() {
+  override fun seven(a1 : int, a2 : int, a3 : int, a4 : int, a5 : int, a6 : int, a7 : int) : int => a1 - a7
+}
+
+fun run(flags : Flags, sums : Sums, rounds : int) : string {
+  var carries = 0
+  var s = 0
+  var x = 0.0
+  for i in 0..<rounds {
+    val k = i % 3 == 0 ? Kind.add : i % 3 == 1 ? Kind.sub : Kind.mix
+    flags.set(k, i & 0xFF, (i * 7) & 0xFF, i * 3, i & 1, i % 4 == 0 ? 16 : 8)
+    if flags.carry() { carries += 1 }
+    s += sums.seven(i, i + 1, 2, 3, 4, 5, i % 11) % 1000
+    x += sums.eight(i % 13, 0.5, 3, i % 2 == 0, 4, 1.25, i % 7, i)
+    s += sums.nine(i, 1, 2, 3, 4, 5, 6, 7, 8) % 100
+  }
+  return "$carries $s $x ${sums.calls}"
+}
+
+val flags = Flags()
+val sums = Sums()
+val other = Other()
+val a = run(flags, sums, 30000)
+val b = run(flags, other, 3000)
+val c = run(flags, sums, 3000)
+print("$a | $b | $c")   // expect: 18122 16471636 97495.0 90000 | 1733 1633612 9742.0 6000 | 1733 1653620 9742.0 99000

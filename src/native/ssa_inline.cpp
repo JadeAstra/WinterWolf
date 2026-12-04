@@ -50,13 +50,15 @@ const std::set<std::string, std::less<>>& noSlots() {
 // field of the object in their slot through the address of its cache word (`ki`), the callee's own. getpv copies
 // one of any kind into its slot2, a slot of the frame too. setpi, setpf, setpv and setpb write a field the same way
 // (setpv and setpb the value in their slot2); idxw, idxwk, idxf, idxfk, setwi and setf read or write an item of the
-// list in their slot (2026-12-04, toww's `gpr[r]` in Regs.read32, `pending = v` in Flags.note): each only reads the frame.
+// list in their slot (2026-12-04, toww's `gpr[r]` in Regs.read32, `pending = v` in Flags.note); setpc writes a field of a
+// class's type, by the layout its object had, the value in its slot2 (toww's `lazyType = type` in EFlags.setArith): each
+// only reads the frame.
 const std::set<std::string, std::less<>>& frameSlots() {
     static const std::set<std::string, std::less<>> stems = {"isnull", "loadflag", "loadi",  "storei", "storeby", "storeb", "nullslot", "poisonslot",
                                                               "copyslot", "chki",  "chklist", "loadf",  "storef", "setnull", "notnull", "chkf",
                                                               "chkint", "chkbyk", "getpi",  "getpf",  "settrue", "setfalse", "getpv",
                                                               "setpi",  "setpf",  "setpv",  "setpb",  "idxw",    "idxwk",    "idxf",
-                                                              "idxfk",  "setwi",  "setf"};
+                                                              "idxfk",  "setwi",  "setf",   "setpc"};
     return stems;
 }
 
@@ -65,10 +67,10 @@ bool readsSlotOnly(std::string_view stem) {
     return stem == "isnull" || stem == "loadflag" || stem == "loadi" || stem == "loadf" || stem == "chki" || stem == "chklist" || stem == "chkf" ||
            stem == "chkint" || stem == "chkbyk" || stem == "getpi" || stem == "getpf" || stem == "notnull" || stem == "setpi" || stem == "setpf" ||
            stem == "setpv" || stem == "setpb" || stem == "idxw" || stem == "idxwk" || stem == "idxf" || stem == "idxfk" || stem == "setwi" ||
-           stem == "setf";
+           stem == "setf" || stem == "setpc";
 }
 // Of those, the ones that read a second slot of the frame, slot2 (getpv writes its slot2).
-bool readsSlot2(std::string_view stem) { return stem == "copyslot" || stem == "setpv" || stem == "setpb"; }
+bool readsSlot2(std::string_view stem) { return stem == "copyslot" || stem == "setpv" || stem == "setpb" || stem == "setpc"; }
 
 struct Renamer {
     int64_t calleeAt = 0;
