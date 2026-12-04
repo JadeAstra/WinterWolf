@@ -73,11 +73,187 @@ abstract class PyIdentified {
 
 // ---- Objects and types ----
 
+// The names an object's attributes have, in the order they were given (the Snippy speed plan,
+// part 4, as CPython's split dicts): the objects of a class that were given the same names in the
+// same order share one, and each holds only its values, in that order. Each class has its own
+// tree of them, from `rootShape` with no names; a name added leads to the layout one longer.
+class PyShape(val names : List<string>, root : PyShape?) {
+  // Its class's layout with no names (itself for that one).
+  val root : PyShape = root ?: this
+  // The layouts one name longer, by that name.
+  private var after : open Map<string, PyShape?>? = null
+  // Where a layout of 9 names or more has each.
+  private var places : open Map<string, int>? = null
+  // On a class's first layout: how many it has.
+  var count = 0
+
+  // Where `name` is, or -1.
+  fun find(name : string) : int {
+    val p = places
+    if (p !== null) { return p!![name, default = -1] }
+    val n = names.size
+    var i = 0
+    while (i < n) {
+      if (names[i] == name) { return i }
+      i += 1
+    }
+    return -1
+  }
+
+  // The layout with `name` after its own, or null where its class has too many (64 names, 1000
+  // layouts): an object goes on with a dict of its own.
+  fun adding(name : string) : PyShape? {
+    val a = after
+    if (a !== null) {
+      val had = a!![name, default = null]
+      if (had !== null) { return had }
+    }
+    if (names.size >= 64 or root.count >= 1000) { return null }
+    val longer : open List<string> = []
+    longer.addAll(names)
+    longer.add(name)
+    val made = PyShape(longer, root)
+    if (longer.size > 8) {
+      val p : open Map<string, int> = {:}
+      for i in 0..<longer.size { p[longer[i]] = i }
+      made.places = p
+    }
+    root.count += 1
+    if (a === null) { after = {:} }
+    after!![name] = made
+    return made
+  }
+}
+
+internal val __pyNoNames : List<string> = []
+
+// What a site that has served no object at once holds as the layout it served (Attr.ww).
+val __pyNoShape : PyShape = PyShape(__pyNoNames, null)
+
 // An object of a Snippy class: its attributes in a table of its own, as Python's are; `value`
 // the int, str, list, dict... it is, for an object of a class made from one of those.
+//
+// Its attributes are kept by layout (the Snippy speed plan, part 4): while `shape` is not null it
+// names them and `vals` holds their values in its order; the dict is made from them only when one
+// is asked for (__dict__, a name deleted, its class given too many names, `__class__` set), and
+// from then on holds them. With neither, it has no __dict__ (__slots__, object()).
 class PyObject(var cls : PyType) : PyIdentified() {
-  var dict : PyDict? = PyDict()
+  var shape : PyShape? = cls.rootShape
+  var vals : open List<any?>? = null
+  private var own : PyDict? = null
+  var dict : PyDict?
+    get() {
+      if (shape !== null) { toDict() }
+      return own
+    }
+    set(d) {
+      shape = null
+      vals = null
+      own = d
+    }
   var value : any? = null
+
+  // Whether it has a __dict__.
+  val hasDict : bool get() => shape !== null or own !== null
+
+  // Its own attribute `name`, or pyUnbound.
+  fun ownAttr(name : string) : any? {
+    val s = shape
+    if (s !== null) {
+      val at = s!!.find(name)
+      return at >= 0 ? vals!![at] : pyUnbound
+    }
+    val d = own
+    return d === null ? pyUnbound : d!!.get(name, pyUnbound)
+  }
+
+  // Its own attribute `name` set; it has a __dict__.
+  fun setOwn(name : string, v : any?) {
+    val s = shape
+    if (s !== null) {
+      val at = s!!.find(name)
+      if (at >= 0) {
+        vals!![at] = v
+        return
+      }
+      val next = s!!.adding(name)
+      if (next !== null) {
+        addVal(v)
+        shape = next
+        return
+      }
+      toDict()
+    }
+    own!!.set(name, v)
+  }
+
+  // Its own attribute `name` removed: whether it had one.
+  fun deleteOwn(name : string) : bool {
+    val s = shape
+    if (s !== null) {
+      if (s!!.find(name) < 0) { return false }
+      toDict()
+    }
+    val d = own
+    return d !== null and d!!.remove(name)
+  }
+
+  // The value of the name its layout has just been given one more of.
+  fun addVal(v : any?) {
+    val l = vals
+    if (l === null) { vals = [v] } else { l!!.add(v) }
+  }
+
+  // Its own attributes' names, in order.
+  fun ownNames() : List<any?> {
+    val s = shape
+    if (s !== null) {
+      val l : open List<any?> = []
+      for n in s!!.names { l.add(n) }
+      return l
+    }
+    val d = own
+    return d === null ? [] : d!!.keyList()
+  }
+
+  // Its attributes as those of `o` (a copy of its, of the same class): each value given by `copy`.
+  fun attrsOf(o : PyObject, copy : (any?) -> any?) {
+    val s = o.shape
+    if (s !== null and o.cls === cls) {
+      val l : open List<any?> = []
+      val from = o.vals
+      if (from !== null) { for v in from!! { l.add(copy(v)) } }
+      shape = s
+      vals = l
+      return
+    }
+    val d = o.dict
+    if (d === null) {
+      dict = null
+      return
+    }
+    val made = PyDict()
+    for k in d!!.keyList() { made.set(k, copy(d!!.get(k, null))) }
+    dict = made
+  }
+
+  // Its class changed (`__class__` set): its attributes to a dict first, as a layout is its class's.
+  fun changeClass(t : PyType) {
+    if (shape !== null) { toDict() }
+    cls = t
+  }
+
+  // Its attributes moved from its layout to a dict of its own.
+  fun toDict() {
+    val s = shape
+    if (s === null) { return }
+    val d = PyDict()
+    val l = vals
+    for i in 0..<s!!.names.size { d.setStr(s!!.names[i], l!![i]) }
+    shape = null
+    vals = null
+    own = d
+  }
 
   // Python's hash and ==, so that an object is a key of a dict and a member of a set as in Python.
   fun hashCode() : int => pyHash(this)
@@ -106,6 +282,8 @@ class PyType(var name : string, var qualname : string, var module : string) : Py
       return own
     }
   var metaclass : PyType? = null
+  // The layout its objects start with (the Snippy speed plan, part 4).
+  val rootShape : PyShape = PyShape(__pyNoNames, null)
   // The classes made with it as a base, in the order they were made (type.__subclasses__);
   // held, not weakly as CPython holds them: WinterWolf has no weak references.
   var subclassList : open List<PyType>? = null
@@ -203,7 +381,7 @@ class PyType(var name : string, var qualname : string, var module : string) : Py
   // An object made with up to three arguments of a plain class (2026-12-02): the object, its own
   // __init__ called on it with them, no list made and nothing looked up (Types.ww, pyPlainInit).
   override fun call0() : any? {
-    val i = pyPlainInit(this)
+    val i = plainInitEpoch == __pyTypeEpoch ? plainInit : pyPlainInit(this)
     if (i === __pyPlainException) {
       val e = PyExc(this)
       e.args = pyEmptyTuple
@@ -211,43 +389,49 @@ class PyType(var name : string, var qualname : string, var module : string) : Py
     }
     if (i === pyUnbound) { return pyConstruct(this, [], null) }
     val o = PyObject(this)
-    if (i != null) { __pyInitGave((i as PyFunction).call1(o)) }
+    if (i !== null) {
+      val r = (i as PyFunction).call1(o)
+      if (r !== null) { __pyInitGave(r) }
+    }
     return o
   }
   override fun call1(a : any?) : any? {
-    val i = pyPlainInit(this)
+    val i = plainInitEpoch == __pyTypeEpoch ? plainInit : pyPlainInit(this)
     if (i === __pyPlainException) {
       val e = PyExc(this)
       e.args = PyTuple([a])
       return e
     }
-    if (i === pyUnbound or i == null) { return pyConstruct(this, [a], null) }
+    if (i === pyUnbound or i === null) { return pyConstruct(this, [a], null) }
     val o = PyObject(this)
-    __pyInitGave((i as PyFunction).call2(o, a))
+    val r = (i as PyFunction).call2(o, a)
+    if (r !== null) { __pyInitGave(r) }
     return o
   }
   override fun call2(a : any?, b : any?) : any? {
-    val i = pyPlainInit(this)
+    val i = plainInitEpoch == __pyTypeEpoch ? plainInit : pyPlainInit(this)
     if (i === __pyPlainException) {
       val e = PyExc(this)
       e.args = PyTuple([a, b])
       return e
     }
-    if (i === pyUnbound or i == null) { return pyConstruct(this, [a, b], null) }
+    if (i === pyUnbound or i === null) { return pyConstruct(this, [a, b], null) }
     val o = PyObject(this)
-    __pyInitGave((i as PyFunction).call3(o, a, b))
+    val r = (i as PyFunction).call3(o, a, b)
+    if (r !== null) { __pyInitGave(r) }
     return o
   }
   override fun call3(a : any?, b : any?, c : any?) : any? {
-    val i = pyPlainInit(this)
+    val i = plainInitEpoch == __pyTypeEpoch ? plainInit : pyPlainInit(this)
     if (i === __pyPlainException) {
       val e = PyExc(this)
       e.args = PyTuple([a, b, c])
       return e
     }
-    if (i === pyUnbound or i == null) { return pyConstruct(this, [a, b, c], null) }
+    if (i === pyUnbound or i === null) { return pyConstruct(this, [a, b, c], null) }
     val o = PyObject(this)
-    __pyInitGave((i as PyFunction).call4(o, a, b, c))
+    val r = (i as PyFunction).call4(o, a, b, c)
+    if (r !== null) { __pyInitGave(r) }
     return o
   }
 

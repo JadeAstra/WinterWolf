@@ -100,6 +100,7 @@ td.num, th.num { text-align: right; white-space: nowrap; font-variant-numeric: t
 <li><a href="#ss-part1">Part 1: what was done, and what it showed</a></li>
 <li><a href="#ss-part2">Part 2: what was done, and what it showed</a></li>
 <li><a href="#ss-part3">Part 3: what was done, and what it showed</a></li>
+<li><a href="#ss-part4">Part 4: what was done, and what it showed</a></li>
 <li><a href="#ss-questions">Questions for the user</a></li>
 </ul>
 </nav>
@@ -225,6 +226,30 @@ td.num, th.num { text-align: right; white-space: nowrap; font-variant-numeric: t
 </table></div>
 <p>(ms, best of three, each section in a process of its own; the other sections the same as 0.9.5182's.) <strong>Gate met:</strong> calls 3.4 times as fast as after part 2, recursion 3.3 times. Calls in the VM alone (<code>WW_NATIVE_FUNCTIONS=0</code>) take 21 ms: the native region made of <code>f</code> was left at each <code>v_a is int</code> and entered on every call, which made it slower than the VM (25.6 ms with 0.9.5180, 35.8 with 0.9.5181); the emitter session's 0.9.5182 made <code>is int</code> native, and its next piece calls a captured function from native code, so that the loop around the call is native too.</p>
 <p>Left: calls of a function defined below the caller, methods (<code>obj.m(x)</code>, part 4's objects by layout first), keyword calls, and decorated functions all still go through the layers.</p>
+
+<h2 id="ss-part4">Part 4: what was done, and what it showed</h2>
+<p><em>Built 2026-12-04.</em> Measured on this PC against 0.9.5183.</p>
+<ul>
+<li><strong>Layouts.</strong> An object's attributes are no longer a dict of its own. Each class has a tree of layouts (<code>PyShape</code>, Core.ww): the names its objects were given, in the order they were given them, the first with none; a name added leads to the layout one longer, the same one for every object given that name next. An object holds its layout and a list of its values in that order, so the objects of a class given <code>x</code> then <code>y</code> share one layout and hold two values each. Its dict is made from them only when asked for (<code>__dict__</code>, <code>vars()</code>, a name deleted, <code>__class__</code> set, more than 64 names, a class past 1000 layouts), and from then on holds them, as before. <code>dir()</code>, <code>copy</code>, <code>deepcopy</code> and the runtime's own readers of an object's attributes read the layout without making the dict.</li>
+<li><strong>Each site remembers the layout.</strong> A site (one <code>o.name</code>, <code>o.name = v</code> or <code>o.name(...)</code> of a program) keeps the layout it last served and what it found there: the place of the object's own value, or none and the class's method, or none and the class's plain value (<code>count = 0</code> in the class body, no descriptor). A setting site keeps the layout after the name is added where the object had none. An object of that layout, no class changed since (<code>__pyTypeEpoch</code>), is served from that alone; a layout is one class's and never changes, so one comparison stands for the class check and the look-up. The rest (other layouts, descriptors, <code>__getattr__</code> on a miss, slots, exceptions) goes the long way, as before.</li>
+<li><strong>In place.</strong> The translator writes <code>pyGetAttrI</code>, <code>pySetAttrI</code> and <code>pyCallM0I</code> to <code>pyCallM3I</code>, inline functions: the served case is put in place of each, and a method call calls the method's own WinterWolf function at once, where it takes self and the arguments as they are (the site keeps it beside the method). A value that is no Snippy object goes straight to the builtin's way (<code>xs.append</code>), with no more checks than before. <code>abs()</code> of an int or a float is put in place too (<code>pyAbsI</code>).</li>
+<li><code>tests/snippy_programs/run/objects_by_layout.py</code> holds the edges against CPython 3.14: two orders of the same names at one site, <code>__dict__</code> asked for and then written both ways, names deleted and given again, a class's value shadowed, changed on the class and uncovered, a method shadowed by an object's own value and changed on the class, <code>__class__</code> set, a hundred names, 1500 layouts of one class, copies, a property and <code>__getattr__</code>, slots, <code>object()</code>, subclasses, an exception's own attributes, methods with defaults, <code>*args</code> and keywords, <code>getattr</code>/<code>setattr</code>/<code>delattr</code>/<code>dir</code>, <code>abs()</code> of each kind.</li>
+</ul>
+<div class="table"><table>
+<tr><th>Section</th><th>CPython</th><th>0.9.5183</th><th>Part 4</th><th>Part 4 &divide; CPython</th></tr>
+<tr><td>methods</td><td>16.5</td><td>416</td><td>123</td><td>7.5&times;</td></tr>
+<tr><td>objects made</td><td>21.3</td><td>563</td><td>246</td><td>12&times;</td></tr>
+<tr><td>attributes set</td><td>9.42</td><td>281</td><td>74.6</td><td>7.9&times;</td></tr>
+<tr><td>dicts</td><td>14.6</td><td>142</td><td>135</td><td>9.2&times;</td></tr>
+<tr><td>str dicts</td><td>21.3</td><td>363</td><td>338</td><td>16&times;</td></tr>
+<tr><td>exceptions</td><td>4.05</td><td>111</td><td>101</td><td>25&times;</td></tr>
+</table></div>
+<p>(ms, best of three, each section in a process of its own; the other sections the same as 0.9.5183's.) <strong>Gate not met:</strong> methods 3.4 times as fast, attributes set 3.8, objects made 2.3, but 7.5, 7.9 and 12 times CPython's time against the 3 asked for. What is left is the VM's own cost, not Snippy's way:</p>
+<ul>
+<li><strong>Making an object.</strong> <code>Empty()</code> of a class with nothing in it takes 235 ns (CPython 29), about two thirds of it <code>PyObject(cls)</code> alone: in WinterWolf, an object of a class with a field of a class type takes about 60 ns to make and is not made in native code (an <code>any?</code> field is), and <code>PyObject</code> has four. A two-value list for its values takes about 50 more. Shown to the emitter session with a repro (<code>construct.ww</code>).</li>
+<li><strong>The loop around.</strong> <code>for i in range(n)</code> with <code>p.x = p.y + i</code>'s add and nothing else takes 19 of the 75 ms; the two attribute steps in place about 40 ns each in the VM. In native code, <code>o as? PyObject</code> calls C++ (PyObject has a subclass, PyExc), 12% of the methods section's samples; also shown to the emitter session.</li>
+</ul>
+<p>Left: keyword calls (19&times;) and exceptions (25&times;) are the furthest behind of the rest; part 6 (typed locals) is next in the order decided.</p>
 
 <h2 id="ss-questions">Questions for the user</h2>
 <p>Each comes with a recommendation and the reason for it.</p>

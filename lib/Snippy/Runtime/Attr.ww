@@ -165,7 +165,7 @@ fun pyGenericGetAttr(o : PyObject, name : string) : any? {
     when (name) {
       "__class__" -> return cls
       "__dict__" -> {
-        if (o.dict == null or cls.slots != null) { return pyUnbound }
+        if (!o.hasDict or cls.slots != null) { return pyUnbound }
         return o.dict
       }
       else -> {}
@@ -177,11 +177,8 @@ fun pyGenericGetAttr(o : PyObject, name : string) : any? {
   }
   val ca = cls.lookup(name)
   if (ca !== pyUnbound and pyIsDataDescriptor(ca)) { return pyBindDescriptor(ca, o, cls) }
-  val d = o.dict
-  if (d != null) {
-    val own = d!!.get(name, pyUnbound)
-    if (own !== pyUnbound) { return own }
-  }
+  val own = o.ownAttr(name)
+  if (own !== pyUnbound) { return own }
   if (ca !== pyUnbound) { return pyBindDescriptor(ca, o, cls) }
   if (o.cls.layout >= 2 and o.value != null) {
     val v = __pyBuiltinAttrOrUnbound(o.value, name)
@@ -622,7 +619,7 @@ fun pyGenericSetAttr(o : PyObject, name : string, v : any?) {
   }
   if (name == "__class__") {
     if (!(v is PyType)) { throw pyTypeError("__class__ must be set to a class, not '${pyTypeName(v)}' object") }
-    o.cls = v as PyType
+    o.changeClass(v as PyType)
     return
   }
   if (name == "__dict__") {
@@ -631,9 +628,8 @@ fun pyGenericSetAttr(o : PyObject, name : string, v : any?) {
     o.dict = d
     return
   }
-  val d = o.dict
-  if (d == null or (o.cls.slots != null and !(name in o.cls.slots!!))) { throw pyAttributeError("'${o.cls.name}' object has no attribute '$name' and no __dict__ for setting new attributes", o, name) }
-  d!!.set(name, v)
+  if (!o.hasDict or (o.cls.slots != null and !(name in o.cls.slots!!))) { throw pyAttributeError("'${o.cls.name}' object has no attribute '$name' and no __dict__ for setting new attributes", o, name) }
+  o.setOwn(name, v)
 }
 
 fun pyDelAttr(o : any?, name : string) {
@@ -686,21 +682,13 @@ fun pyGenericDelAttr(o : PyObject, name : string) {
       return
     }
   }
-  val d = o.dict
-  if (d == null or !d!!.remove(name)) { throw pyAttributeError("'${o.cls.name}' object has no attribute '$name'", o, name) }
+  if (!o.deleteOwn(name)) { throw pyAttributeError("'${o.cls.name}' object has no attribute '$name'", o, name) }
 }
 
 // ---- Method calls ----
 
 // o.name(args), without making a bound method where the class has a plain function.
-internal fun __pyMethodOf(o : PyObject, name : string) : any? {
-  val d = o.dict
-  if (d != null) {
-    val own = d!!.get(name, pyUnbound)
-    if (own !== pyUnbound) { return own }
-  }
-  return pyUnbound
-}
+internal fun __pyMethodOf(o : PyObject, name : string) : any? => o.ownAttr(name)
 
 fun pyCallM0(o : any?, name : string) : any? {
   if (o is PyObject) {
@@ -710,6 +698,11 @@ fun pyCallM0(o : any?, name : string) : any? {
     }
     return pyCall0(pyGetAttr(o, name))
   }
+  return __pyCallM0Other(o, name)
+}
+
+// pyCallM0 of a value that is no PyObject.
+internal fun __pyCallM0Other(o : any?, name : string) : any? {
   // The methods programs call most, of a builtin value, at once: what the long way's method does
   // (Methods.ww), with none of its look-ups (2026-11-29: d.keys() 870 ns, 20 in CPython). An
   // empty list's pop and anything else go on to it, and to its messages.
@@ -741,6 +734,11 @@ fun pyCallM1(o : any?, name : string, a : any?) : any? {
     }
     return pyCall1(pyGetAttr(o, name), a)
   }
+  return __pyCallM1Other(o, name, a)
+}
+
+// pyCallM1 of a value that is no PyObject.
+internal fun __pyCallM1Other(o : any?, name : string, a : any?) : any? {
   if (o is open List<any?> and name == "append") {
     (o as open List<any?>).add(a)
     return null
@@ -780,6 +778,11 @@ fun pyCallM2(o : any?, name : string, a : any?, b : any?) : any? {
     }
     return pyCall2(pyGetAttr(o, name), a, b)
   }
+  return __pyCallM2Other(o, name, a, b)
+}
+
+// pyCallM2 of a value that is no PyObject.
+internal fun __pyCallM2Other(o : any?, name : string, a : any?, b : any?) : any? {
   if (o is PyModule or o is PyType or o is PySuper) { return pyCall2(pyGetAttr(o, name), a, b) }
   if (o is PyDict and name == "get") { return (o as PyDict).get(a, b) }
   return pyCallMethodV(o, name, [a, b], null)
@@ -793,6 +796,11 @@ fun pyCallM3(o : any?, name : string, a : any?, b : any?, c : any?) : any? {
     }
     return pyCall3(pyGetAttr(o, name), a, b, c)
   }
+  return __pyCallM3Other(o, name, a, b, c)
+}
+
+// pyCallM3 of a value that is no PyObject.
+internal fun __pyCallM3Other(o : any?, name : string, a : any?, b : any?, c : any?) : any? {
   if (o is PyModule or o is PyType or o is PySuper) { return pyCall3(pyGetAttr(o, name), a, b, c) }
   return pyCallMethodV(o, name, [a, b, c], null)
 }
@@ -806,13 +814,34 @@ fun pyCallM3(o : any?, name : string, a : any?, b : any?, c : any?) : any? {
 // makes; anything else (a class with __getattribute__, __getattr__ on a miss, __setattr__,
 // properties and other descriptors, slots, exceptions, builtin bases, names of two underscores)
 // goes the long way, as before. Snippy's classes were 60 to 95 times CPython's time at this.
+//
+// Part 4 of the Snippy speed plan: the site also keeps the layout of the object it last served
+// (PyShape), with what that layout gave: `at` the place of the object's own value (0 or more),
+// or -1, none of its own and the class's function, a method, or -2, none of its own and the
+// class's value, which is no descriptor. For a site that sets, `next` is the layout after the name
+// is added, where the layout had none. An object with that layout, the classes unchanged, is
+// served from that alone: a layout is its class's, and its names never change.
 class PyAttrSite(val name : string) {
   var cls : PyType? = null
   var epoch = -1
   // 0 the long way; 1 nothing of the class's: the object's own, if any; 2 a function of the
-  // class's (a method), unless the object has its own of the name
+  // class's (a method), unless the object has its own of the name; 3 a value of the class's that
+  // is no descriptor, unless the object has its own of the name
   var kind = 0
   var found : any? = null
+  var shape : PyShape = __pyNoShape
+  var at = -1
+  var next : PyShape? = null
+  // For a site that calls, `found`'s own WinterWolf function, where it takes self and the call's
+  // arguments as they are (a simple spec, as many parameters): what pyCallM0I and the others call.
+  var code : any? = null
+}
+
+// Whether a value of a class is what an object of it gives as it is: no function, no descriptor.
+internal fun __pyPlainClassValue(v : any?) : bool {
+  if (v is PyCallable or v is PyClassMethod or v is PyStaticMethod or v is PyProperty or v is PyNative) { return false }
+  if (v is PyObject) { return (v as PyObject).cls.lookup("__get__") === pyUnbound }
+  return true
 }
 
 // What the site knows of `o`'s class, worked out again where it is another or has changed.
@@ -822,6 +851,9 @@ internal fun __pySiteKind(site : PyAttrSite, cls : PyType, setting : bool) : int
   site.epoch = __pyTypeEpoch
   site.found = null
   site.kind = 0
+  site.shape = __pyNoShape
+  site.next = null
+  site.code = null
   val name = site.name
   if (name.startsWith("__") or cls.layout >= 2 or cls.slots != null or cls.isSubtype(pyBaseExceptionType)) { return 0 }
   if (setting) {
@@ -837,50 +869,146 @@ internal fun __pySiteKind(site : PyAttrSite, cls : PyType, setting : bool) : int
   } else if (ca is PyFunction) {
     site.kind = 2
     site.found = ca
+  } else if (__pyPlainClassValue(ca)) {
+    site.kind = 3
+    site.found = ca
   }
   return site.kind
+}
+
+// What a program's `o.name` is (the Snippy speed plan, part 4): put in place of each, the site's
+// own value of an object of the layout it last served read at once, anything else pyGetAttrS's.
+inline fun pyGetAttrI(o : any?, site : PyAttrSite) : any? {
+  val p = o as? PyObject
+  if (p === null) { return pyGetAttr(o, site.name) }
+  if (p!!.shape === site.shape and site.at >= 0 and site.epoch == __pyTypeEpoch) { return p!!.vals!![site.at] }
+  return __pyGetAttrSlow(p!!, site)
+}
+
+// A program's `o.name = v`, the same way: the value set in its place, or added after the others
+// where the site's layout had no such name.
+inline fun pySetAttrI(o : any?, site : PyAttrSite, v : any?) {
+  val p = o as? PyObject
+  if (p !== null and p!!.shape === site.shape and site.epoch == __pyTypeEpoch) {
+    val next = site.next
+    if (next === null) {
+      p!!.vals!![site.at] = v
+    } else {
+      val l = p!!.vals
+      if (l === null) { p!!.vals = [v] } else { l!!.add(v) }
+      p!!.shape = next
+    }
+  } else {
+    pySetAttrS(o, site, v)
+  }
 }
 
 fun pyGetAttrS(o : any?, site : PyAttrSite) : any? {
   if (o is PyObject) {
     val ob = o as PyObject
-    val kind = __pySiteKind(site, ob.cls, false)
-    if (kind != 0) {
-      val d = ob.dict
-      if (d != null) {
-        val at = d!!.findStr(site.name)
-        if (at >= 0) { return d!!.vals[at] }
-      }
-      if (kind == 2) { return PyMethod(site.found, o) }
+    if (ob.shape === site.shape and site.epoch == __pyTypeEpoch) {
+      val at = site.at
+      if (at >= 0) { return ob.vals!![at] }
+      return at == -1 ? PyMethod(site.found, o) : site.found
     }
+    return __pyGetAttrSlow(ob, site)
   }
   return pyGetAttr(o, site.name)
+}
+
+// pyGetAttrS where the site has not served this layout: what it gives kept where it may be.
+internal fun __pyGetAttrSlow(ob : PyObject, site : PyAttrSite) : any? {
+  val kind = __pySiteKind(site, ob.cls, false)
+  if (kind != 0) {
+    val s = ob.shape
+    if (s !== null) {
+      val at = s!!.find(site.name)
+      if (at >= 0 or kind != 1) {
+        site.shape = s!!
+        site.at = at >= 0 ? at : kind == 2 ? -1 : -2
+        if (at >= 0) { return ob.vals!![at] }
+        return kind == 2 ? PyMethod(site.found, ob) : site.found
+      }
+    } else {
+      val own = ob.ownAttr(site.name)
+      if (own !== pyUnbound) { return own }
+      if (kind == 2) { return PyMethod(site.found, ob) }
+      if (kind == 3) { return site.found }
+    }
+  }
+  return pyGetAttr(ob, site.name)
 }
 
 fun pySetAttrS(o : any?, site : PyAttrSite, v : any?) {
   if (o is PyObject) {
     val ob = o as PyObject
-    val d = ob.dict
-    if (d != null and __pySiteKind(site, ob.cls, true) != 0) {
-      d!!.setStr(site.name, v)
+    if (ob.shape === site.shape and site.epoch == __pyTypeEpoch) {
+      val next = site.next
+      if (next === null) {
+        ob.vals!![site.at] = v
+      } else {
+        ob.addVal(v)
+        ob.shape = next
+      }
       return
     }
+    __pySetAttrSlow(ob, site, v)
+    return
   }
   pySetAttr(o, site.name, v)
 }
 
+// pySetAttrS where the site has not served this layout.
+internal fun __pySetAttrSlow(ob : PyObject, site : PyAttrSite, v : any?) {
+  if (ob.hasDict and __pySiteKind(site, ob.cls, true) != 0) {
+    val s = ob.shape
+    if (s !== null) {
+      val at = s!!.find(site.name)
+      if (at >= 0) {
+        site.shape = s!!
+        site.at = at
+        site.next = null
+        ob.vals!![at] = v
+        return
+      }
+      val next = s!!.adding(site.name)
+      if (next !== null) {
+        site.shape = s!!
+        site.at = -1
+        site.next = next
+        ob.addVal(v)
+        ob.shape = next
+        return
+      }
+    }
+    ob.setOwn(site.name, v)
+    return
+  }
+  pySetAttr(ob, site.name, v)
+}
+
 // The method a site calls on `o`, or null where the call goes the long way.
 internal fun __pySiteMethod(o : PyObject, site : PyAttrSite) : PyFunction? {
+  if (o.shape === site.shape and site.epoch == __pyTypeEpoch and site.at == -1) { return site.found as PyFunction }
   if (__pySiteKind(site, o.cls, false) != 2) { return null }
-  val d = o.dict
-  if (d != null and d!!.findStr(site.name) >= 0) { return null }
+  val s = o.shape
+  if (s !== null) {
+    if (s!!.find(site.name) >= 0) { return null }
+    site.shape = s!!
+    site.at = -1
+  } else if (o.ownAttr(site.name) !== pyUnbound) {
+    return null
+  }
   return site.found as PyFunction
 }
 
 fun pyCallM0S(o : any?, site : PyAttrSite) : any? {
   if (o is PyObject) {
     val f = __pySiteMethod(o as PyObject, site)
-    if (f != null) { return f!!.call1(o) }
+    if (f != null) {
+      site.code = f is PyFunction1 and f!!.spec.simple ? (f as PyFunction1).code : null
+      return f!!.call1(o)
+    }
   }
   return pyCallM0(o, site.name)
 }
@@ -888,7 +1016,10 @@ fun pyCallM0S(o : any?, site : PyAttrSite) : any? {
 fun pyCallM1S(o : any?, site : PyAttrSite, a : any?) : any? {
   if (o is PyObject) {
     val f = __pySiteMethod(o as PyObject, site)
-    if (f != null) { return f!!.call2(o, a) }
+    if (f != null) {
+      site.code = f is PyFunction2 and f!!.spec.simple ? (f as PyFunction2).code : null
+      return f!!.call2(o, a)
+    }
   }
   return pyCallM1(o, site.name, a)
 }
@@ -896,7 +1027,10 @@ fun pyCallM1S(o : any?, site : PyAttrSite, a : any?) : any? {
 fun pyCallM2S(o : any?, site : PyAttrSite, a : any?, b : any?) : any? {
   if (o is PyObject) {
     val f = __pySiteMethod(o as PyObject, site)
-    if (f != null) { return f!!.call3(o, a, b) }
+    if (f != null) {
+      site.code = f is PyFunction3 and f!!.spec.simple ? (f as PyFunction3).code : null
+      return f!!.call3(o, a, b)
+    }
   }
   return pyCallM2(o, site.name, a, b)
 }
@@ -904,9 +1038,55 @@ fun pyCallM2S(o : any?, site : PyAttrSite, a : any?, b : any?) : any? {
 fun pyCallM3S(o : any?, site : PyAttrSite, a : any?, b : any?, c : any?) : any? {
   if (o is PyObject) {
     val f = __pySiteMethod(o as PyObject, site)
-    if (f != null) { return f!!.call4(o, a, b, c) }
+    if (f != null) {
+      site.code = f is PyFunction4 and f!!.spec.simple ? (f as PyFunction4).code : null
+      return f!!.call4(o, a, b, c)
+    }
   }
   return pyCallM3(o, site.name, a, b, c)
+}
+
+// A program's `o.name(...)` (the Snippy speed plan, part 4): put in place of each, the method's
+// own WinterWolf function called at once on an object of the layout the site last served, where
+// it takes self and the arguments as they are; anything else pyCallM0S's and the others'.
+inline fun pyCallM0I(o : any?, site : PyAttrSite) : any? {
+  val p = o as? PyObject
+  if (p === null) { return __pyCallM0Other(o, site.name) }
+  if (p!!.shape === site.shape and site.at == -1 and site.epoch == __pyTypeEpoch) {
+    val c = site.code
+    if (c !== null) { return (c as (any?) -> any?)(p) }
+  }
+  return pyCallM0S(o, site)
+}
+
+inline fun pyCallM1I(o : any?, site : PyAttrSite, a : any?) : any? {
+  val p = o as? PyObject
+  if (p === null) { return __pyCallM1Other(o, site.name, a) }
+  if (p!!.shape === site.shape and site.at == -1 and site.epoch == __pyTypeEpoch) {
+    val c = site.code
+    if (c !== null) { return (c as (any?, any?) -> any?)(p, a) }
+  }
+  return pyCallM1S(o, site, a)
+}
+
+inline fun pyCallM2I(o : any?, site : PyAttrSite, a : any?, b : any?) : any? {
+  val p = o as? PyObject
+  if (p === null) { return __pyCallM2Other(o, site.name, a, b) }
+  if (p!!.shape === site.shape and site.at == -1 and site.epoch == __pyTypeEpoch) {
+    val c = site.code
+    if (c !== null) { return (c as (any?, any?, any?) -> any?)(p, a, b) }
+  }
+  return pyCallM2S(o, site, a, b)
+}
+
+inline fun pyCallM3I(o : any?, site : PyAttrSite, a : any?, b : any?, d : any?) : any? {
+  val p = o as? PyObject
+  if (p === null) { return __pyCallM3Other(o, site.name, a, b, d) }
+  if (p!!.shape === site.shape and site.at == -1 and site.epoch == __pyTypeEpoch) {
+    val c = site.code
+    if (c !== null) { return (c as (any?, any?, any?, any?) -> any?)(p, a, b, d) }
+  }
+  return pyCallM3S(o, site, a, b, d)
 }
 
 // hasattr, getattr, setattr, delattr.
