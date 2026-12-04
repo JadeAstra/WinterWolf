@@ -3583,6 +3583,27 @@ private:
         return true;
     }
 
+    // A type as written pushed for IsFull or CastFull: what emitWrittenType puts on the stack, then
+    // its MakeType. One that put nothing there (`x is open List<any?>`) is made the first time and
+    // kept, as emitShape keeps one (2026-12-04: so native code knows it as its region is made;
+    // Snippy's `o is open List<any?>` at each method call left its region at MAKE_TYPE).
+    void emitWrittenMakeType(const TypeAnnotation& type) {
+        const size_t before = code().size();
+        std::string shape;
+        emitWrittenType(type, shape);
+        if (code().size() != before || fs_->caches > 0xFFFF) {
+            emit(Op::MakeType, stringConstant(shape));
+            return;
+        }
+        const int cache = fs_->caches++;
+        emit(Op::CachedType, cache);
+        const int skip = static_cast<int>(code().size());
+        emitI32(0);
+        emit(Op::MakeType, stringConstant(shape));
+        emit(Op::CacheType, cache);
+        patchJump(skip);
+    }
+
     // Gives the list or map on the stack the type the checker worked out for it, where it has
     // none yet. A type made of nothing that changes is made the first time and kept, and after
     // that the one instruction gives it (TagCollection); false where it cannot be made.
@@ -7821,9 +7842,7 @@ private:
                 const int frozenIsNot = refuseFrozen(e.type, false, false, e);
                 if (hasTypeArguments(e.type)) {
                     // `x is List<int>`: what the list was made to hold is checked too.
-                    std::string shape;
-                    emitWrittenType(e.type, shape);
-                    emit(Op::MakeType, stringConstant(shape));
+                    emitWrittenMakeType(e.type);
                     emit(Op::IsFull);
                 } else if (type.typed()) {
                     emitTypeOperand(Op::IsType, type, e.type);
@@ -7854,9 +7873,7 @@ private:
                 // `x as open List<int>`: a frozen one is refused, or null for `as?` (8.2g).
                 const int frozenRefused = refuseFrozen(e.type, true, e.safe, e);
                 if (hasTypeArguments(e.type)) {
-                    std::string shape;
-                    emitWrittenType(e.type, shape);
-                    emit(Op::MakeType, stringConstant(shape));
+                    emitWrittenMakeType(e.type);
                     emit(Op::CastFull);
                     emitByte(e.safe ? 1 : 0);
                 } else if (type.typed()) {

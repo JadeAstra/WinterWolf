@@ -1,0 +1,193 @@
+// `as`, `as?` and `is` in native code (2026-12-04, Snippy's `xs.append(i)` and `xs[i]`, whose `o as? PyObject`,
+// `o is open List<any?>` and `k as int` left their loops' regions at each call): of a class (its own, a subclass, another,
+// an interface, a value of no class), of a built-in type (`is` of each, `as?` giving null), a type with type arguments
+// that take anything (made once, CACHED_TYPE), a copy cast to int and changed one way only, and a function of more than
+// 600 instructions, its first 600 in its region and the rest the VM's. In a function's whole region and in a loop's.
+class Animal(val n : int)
+class Dog(n : int) : Animal(n)
+class Cat(n : int) : Animal(n)
+interface Named { fun title() : string }
+class Tag(val t : string) : Named {
+  override fun title() : string => t
+}
+
+fun classes(x : any?) : int {
+  var k = 0
+  if (x as? Animal) != null { k += 1 }
+  if (x as? Dog) != null { k += 2 }
+  if (x as? Cat) != null { k += 4 }
+  if (x as? Named) != null { k += 8 }
+  val a = x as? Animal
+  if a != null { k += a.n * 16 }
+  return k
+}
+
+fun kinds(x : any?) : int {
+  var k = 0
+  if x is open List<any?> { k += 1 }
+  if x is List<any?> { k += 2 }
+  if x is Map<any?, any?> { k += 4 }
+  if x is Set<any?> { k += 8 }
+  if x is string { k += 16 }
+  if x is char { k += 32 }
+  if x is byte { k += 64 }
+  if x is int16 { k += 128 }
+  if x is Range { k += 256 }
+  if x is Bytes { k += 512 }
+  if (x as? string) != null { k += 1024 }
+  if (x as? open List<any?>) != null { k += 2048 }
+  if (x as? Map<any?, any?>) != null { k += 4096 }
+  return k
+}
+
+// `var i = k as int`, then changed on one way only: an int either way, the item at it read.
+fun item(o : any?, k : any?) : any? {
+  if (o is List<any?> and k is int) {
+    val l = o as List<any?>
+    var i = k as int
+    if (i < 0) { i += l.size }
+    if (i < 0 or i >= l.size) { throw IllegalArgumentException("out of range") }
+    return l[i]
+  }
+  return null
+}
+
+// `as` of a class or of int that does not fit: the VM's throw, from native code.
+fun strict(x : any?) : int {
+  try {
+    return (x as Animal).n
+  } catch (e : ClassCastException) {
+  }
+  try {
+    return (x as int) * 1000
+  } catch (e : ClassCastException) {
+    return -1
+  }
+}
+
+val values : List<any?> = [Dog(1), Cat(2), Animal(3), Tag("t"), null, "s", 'c', 7.toByte(), 300, 70000, [1, 2], [3].frozen(),
+                           {1: 2}, setOf(1), 0..<3, Bytes(2), 2.5]
+var total = 0
+for (round in 0..<400) {
+  for (v in values) {
+    total += classes(v) + kinds(v) + strict(v)
+  }
+}
+print(total)   // expect: 28123320000
+
+val xs : open List<any?> = []
+for (i in 0..<5000) { xs.add(i * 3) }
+var sum = 0
+for (r in 0..<20) {
+  for (j in 0..<xs.size) { sum += item(xs, j) as int }
+  sum += item(xs, -1) as int
+}
+var refused = 0
+for (j in 0..<300) {
+  try { item(xs, 5000 + j) } catch (e : IllegalArgumentException) { refused++ }
+}
+print(sum, refused)   // expect: 750149940 300
+
+// In a loop's own region: `as?` of a class, `is` of a list, each time round.
+var inLoop = 0
+for (round in 0..<2000) {
+  for (v in values) {
+    val a = v as? Animal
+    if a != null { inLoop += a.n }
+    if v is open List<any?> { inLoop += 100 }
+    if (v as? string) != null { inLoop += 10000 }
+  }
+}
+print(inLoop)   // expect: 20212000
+
+// More than 600 instructions: its first lines (an int) in its region, its last branches the VM's.
+fun big(k : any?, n : int) : int {
+  if (k is int) { return (k as int) + n }
+  var s = 0
+  if (n == 0) { s += n * 3 + 0; s -= n % 7; s = s * 2 + n }
+  if (n == 1) { s += n * 3 + 1; s -= n % 7; s = s * 2 + n }
+  if (n == 2) { s += n * 3 + 2; s -= n % 7; s = s * 2 + n }
+  if (n == 3) { s += n * 3 + 3; s -= n % 7; s = s * 2 + n }
+  if (n == 4) { s += n * 3 + 4; s -= n % 7; s = s * 2 + n }
+  if (n == 5) { s += n * 3 + 5; s -= n % 7; s = s * 2 + n }
+  if (n == 6) { s += n * 3 + 6; s -= n % 7; s = s * 2 + n }
+  if (n == 7) { s += n * 3 + 7; s -= n % 7; s = s * 2 + n }
+  if (n == 8) { s += n * 3 + 8; s -= n % 7; s = s * 2 + n }
+  if (n == 9) { s += n * 3 + 9; s -= n % 7; s = s * 2 + n }
+  if (n == 10) { s += n * 3 + 10; s -= n % 7; s = s * 2 + n }
+  if (n == 11) { s += n * 3 + 11; s -= n % 7; s = s * 2 + n }
+  if (n == 12) { s += n * 3 + 12; s -= n % 7; s = s * 2 + n }
+  if (n == 13) { s += n * 3 + 13; s -= n % 7; s = s * 2 + n }
+  if (n == 14) { s += n * 3 + 14; s -= n % 7; s = s * 2 + n }
+  if (n == 15) { s += n * 3 + 15; s -= n % 7; s = s * 2 + n }
+  if (n == 16) { s += n * 3 + 16; s -= n % 7; s = s * 2 + n }
+  if (n == 17) { s += n * 3 + 17; s -= n % 7; s = s * 2 + n }
+  if (n == 18) { s += n * 3 + 18; s -= n % 7; s = s * 2 + n }
+  if (n == 19) { s += n * 3 + 19; s -= n % 7; s = s * 2 + n }
+  if (n == 20) { s += n * 3 + 20; s -= n % 7; s = s * 2 + n }
+  if (n == 21) { s += n * 3 + 21; s -= n % 7; s = s * 2 + n }
+  if (n == 22) { s += n * 3 + 22; s -= n % 7; s = s * 2 + n }
+  if (n == 23) { s += n * 3 + 23; s -= n % 7; s = s * 2 + n }
+  if (n == 24) { s += n * 3 + 24; s -= n % 7; s = s * 2 + n }
+  if (n == 25) { s += n * 3 + 25; s -= n % 7; s = s * 2 + n }
+  if (n == 26) { s += n * 3 + 26; s -= n % 7; s = s * 2 + n }
+  if (n == 27) { s += n * 3 + 27; s -= n % 7; s = s * 2 + n }
+  if (n == 28) { s += n * 3 + 28; s -= n % 7; s = s * 2 + n }
+  if (n == 29) { s += n * 3 + 29; s -= n % 7; s = s * 2 + n }
+  if (n == 30) { s += n * 3 + 30; s -= n % 7; s = s * 2 + n }
+  if (n == 31) { s += n * 3 + 31; s -= n % 7; s = s * 2 + n }
+  if (n == 32) { s += n * 3 + 32; s -= n % 7; s = s * 2 + n }
+  if (n == 33) { s += n * 3 + 33; s -= n % 7; s = s * 2 + n }
+  if (n == 34) { s += n * 3 + 34; s -= n % 7; s = s * 2 + n }
+  if (n == 35) { s += n * 3 + 35; s -= n % 7; s = s * 2 + n }
+  if (n == 36) { s += n * 3 + 36; s -= n % 7; s = s * 2 + n }
+  if (n == 37) { s += n * 3 + 37; s -= n % 7; s = s * 2 + n }
+  if (n == 38) { s += n * 3 + 38; s -= n % 7; s = s * 2 + n }
+  if (n == 39) { s += n * 3 + 39; s -= n % 7; s = s * 2 + n }
+  if (n == 40) { s += n * 3 + 40; s -= n % 7; s = s * 2 + n }
+  if (n == 41) { s += n * 3 + 41; s -= n % 7; s = s * 2 + n }
+  if (n == 42) { s += n * 3 + 42; s -= n % 7; s = s * 2 + n }
+  if (n == 43) { s += n * 3 + 43; s -= n % 7; s = s * 2 + n }
+  if (n == 44) { s += n * 3 + 44; s -= n % 7; s = s * 2 + n }
+  if (n == 45) { s += n * 3 + 45; s -= n % 7; s = s * 2 + n }
+  if (n == 46) { s += n * 3 + 46; s -= n % 7; s = s * 2 + n }
+  if (n == 47) { s += n * 3 + 47; s -= n % 7; s = s * 2 + n }
+  if (n == 48) { s += n * 3 + 48; s -= n % 7; s = s * 2 + n }
+  if (n == 49) { s += n * 3 + 49; s -= n % 7; s = s * 2 + n }
+  if (n == 50) { s += n * 3 + 50; s -= n % 7; s = s * 2 + n }
+  if (n == 51) { s += n * 3 + 51; s -= n % 7; s = s * 2 + n }
+  if (n == 52) { s += n * 3 + 52; s -= n % 7; s = s * 2 + n }
+  if (n == 53) { s += n * 3 + 53; s -= n % 7; s = s * 2 + n }
+  if (n == 54) { s += n * 3 + 54; s -= n % 7; s = s * 2 + n }
+  if (n == 55) { s += n * 3 + 55; s -= n % 7; s = s * 2 + n }
+  if (n == 56) { s += n * 3 + 56; s -= n % 7; s = s * 2 + n }
+  if (n == 57) { s += n * 3 + 57; s -= n % 7; s = s * 2 + n }
+  if (n == 58) { s += n * 3 + 58; s -= n % 7; s = s * 2 + n }
+  if (n == 59) { s += n * 3 + 59; s -= n % 7; s = s * 2 + n }
+  if (n == 60) { s += n * 3 + 60; s -= n % 7; s = s * 2 + n }
+  if (n == 61) { s += n * 3 + 61; s -= n % 7; s = s * 2 + n }
+  if (n == 62) { s += n * 3 + 62; s -= n % 7; s = s * 2 + n }
+  if (n == 63) { s += n * 3 + 63; s -= n % 7; s = s * 2 + n }
+  if (n == 64) { s += n * 3 + 64; s -= n % 7; s = s * 2 + n }
+  if (n == 65) { s += n * 3 + 65; s -= n % 7; s = s * 2 + n }
+  if (n == 66) { s += n * 3 + 66; s -= n % 7; s = s * 2 + n }
+  if (n == 67) { s += n * 3 + 67; s -= n % 7; s = s * 2 + n }
+  if (n == 68) { s += n * 3 + 68; s -= n % 7; s = s * 2 + n }
+  if (n == 69) { s += n * 3 + 69; s -= n % 7; s = s * 2 + n }
+  if (n == 70) { s += n * 3 + 70; s -= n % 7; s = s * 2 + n }
+  if (n == 71) { s += n * 3 + 71; s -= n % 7; s = s * 2 + n }
+  if (n == 72) { s += n * 3 + 72; s -= n % 7; s = s * 2 + n }
+  if (n == 73) { s += n * 3 + 73; s -= n % 7; s = s * 2 + n }
+  if (n == 74) { s += n * 3 + 74; s -= n % 7; s = s * 2 + n }
+  if (n == 75) { s += n * 3 + 75; s -= n % 7; s = s * 2 + n }
+  if (n == 76) { s += n * 3 + 76; s -= n % 7; s = s * 2 + n }
+  if (n == 77) { s += n * 3 + 77; s -= n % 7; s = s * 2 + n }
+  if (n == 78) { s += n * 3 + 78; s -= n % 7; s = s * 2 + n }
+  if (n == 79) { s += n * 3 + 79; s -= n % 7; s = s * 2 + n }
+  return s
+}
+var b = 0
+for (r in 0..<300) {
+  for (n in 0..<80) { b += big(n * r, n) + big("x", n) }
+}
+print(b)   // expect: 151065600

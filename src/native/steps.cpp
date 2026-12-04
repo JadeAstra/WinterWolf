@@ -1978,7 +1978,12 @@ STENCIL(istyp) {
 }
 // `x is int` and its kin (2026-12-03, Snippy's `v_a is int and v_b is int ? v_a + v_b : ...`, which left each time): the
 // flag = slot ww_slot's value is of type ww_ki, as the VM's matchesType finds: int (1), float (2), number (3), string
-// (4), bool (5); null where the type takes it (bit 0x80).
+// (4), bool (5); null where the type takes it (bit 0x80). Any other built-in type but null alone (2026-12-04: Snippy's
+// `o is open List<any?>`, a FrozenList's IS_TYPE and a List's IS_FULL) as matchesType finds it, of a value of a kind
+// read as it is (RegionShared::fitsType); a value kept in its box or a place the VM's.
+INLINE bool readAsItIs(const Slot& v) {
+    return v.kind == kKindBool || v.kind == kKindInt || v.kind == kKindFloat || v.kind == kKindChar || v.kind == kKindByte || v.kind == kKindObj;
+}
 STENCIL(iskind) {
     const Slot& v = *slotAt(base);
     if (v.kind == kKindNull) {
@@ -1991,8 +1996,48 @@ STENCIL(iskind) {
         case 3: i9 = v.kind == kKindInt || v.kind == kKindFloat; break;
         case 4: i9 = v.kind == kKindObj && v.p[kObjType] == kTypeString; break;
         case 5: i9 = v.kind == kKindBool; break;
-        default: EXIT;
+        default:
+            // (TypeIds 6 to 25 but 12, a class's: bytecode.h's kTypeList to kTypeValues.)
+            if ((ww_ki & 0x7F) < 6 || (ww_ki & 0x7F) > 25 || (ww_ki & 0x7F) == 12 || !readAsItIs(v)) EXIT;
+            i9 = ctx->shared->fitsType(ctx->vm, &v, ww_ki, nullptr);
+            break;
     }
+    NEXT;
+}
+// `x as T` and `x as? T` of a built-in type but null alone (2026-12-04): slot ww_slot's value as it is where it is of
+// type ww_ki (with null where the type takes it, bit 0x80), as matchesType finds it; where not, null written there for
+// `as?` (ww_ret 1), the VM's (which throws) for `as`. A value kept in its box or a place the VM's.
+STENCIL(castk) {
+    const Slot& v = *slotAt(base);
+    if (v.kind == kKindNull) {
+        if ((ww_ki & 0x80) != 0 || ww_ret != 0) NEXT;
+        EXIT;
+    }
+    if (!readAsItIs(v)) EXIT;
+    if (ctx->shared->fitsType(ctx->vm, &v, ww_ki, nullptr)) NEXT;
+    if (ww_ret == 0) EXIT;
+    storeSlotAt(base, 0, 0);
+    NEXT;
+}
+// `x as? C` of a class (2026-12-04, Snippy's pyCallM1 put in place: `o as? PyObject` at each method call, which left
+// its loop's region each time round): slot ww_slot's value as it is where it is null or an object of the class slot
+// ww_slot2 holds, or of one that class fits (RegionShared::fitsType, the VM's matchesType); null written there for an
+// object of another class, or a value of no class where the class is ww_ret (no interface, as istyp). Anything else
+// (no class above it, another kind of object, which a built-in value may fit, G30) the VM's.
+STENCIL(castnul) {
+    const Slot& v = *slotAt(base);
+    const Slot& cls = *slot2At(base);
+    if (cls.kind != kKindObj || cls.p[kObjType] != 7) EXIT;  // (ObjType::Class)
+    if (v.kind == kKindNull) NEXT;
+    if (v.kind == kKindObj && v.p[kObjType] == kTypeInstance) {
+        if (word<const uint8_t*>(v.p + kInstClass) == cls.p || ctx->shared->fitsType(ctx->vm, &v, ww_ki, cls.p)) NEXT;
+        storeSlotAt(base, 0, 0);
+        NEXT;
+    }
+    const bool plain = v.kind == kKindBool || v.kind == kKindInt || v.kind == kKindFloat || v.kind == kKindChar || v.kind == kKindByte ||
+                       (v.kind == kKindObj && v.p[kObjType] != kTypeValue);
+    if (!plain || ww_ret == 0 || reinterpret_cast<int64_t>(cls.p) != ww_ret) EXIT;
+    storeSlotAt(base, 0, 0);
     NEXT;
 }
 // TRY_BEGIN (2026-12-03): the VM's catch block pushed (RegionShared::tryBegin), its stack's top ww_slot slots past the

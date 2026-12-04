@@ -2583,6 +2583,91 @@ struct Region {
         noteValue(s, a, boxed);
     }
 
+    // Whether slot `slot`'s value is of the built-in type `type` (a TypeId, kTypeNullable with it; neither a class's nor
+    // null alone's), in the flag, the value left where it is: IS_TYPE's, and IS_FULL's of a type whose arguments take
+    // anything. A value the region holds in a register as an int, a float or a bool and nothing else (2026-12-04,
+    // Snippy's `s += i * 3 % 7` with `v_i` of any?, its `v_i is int` on the int just read, which left the loop's region
+    // each time round once 0.9.5186 made it one): the answer known, written as a bool pushed is. Two kinds, a byte, a
+    // type whose answer depends on the number (int16, index): the VM's.
+    void isKind(Ctx& c, int slot, uint8_t type) {
+        State& s = c.s;
+        const uint8_t t = type & kTypeMask;
+        if (const uint16_t b = s.kind(slot).bits; (b & (kInt | kFloat | kByte | kBool)) != 0) {
+            int known = -1;
+            if (objectTypeId(t)) known = (b == kInt || b == kFloat || b == kBool) ? 0 : -1;
+            else if (b == kInt && t <= kTypeBool) known = t == kTypeInt || t == kTypeNumber;
+            else if (b == kFloat && t <= kTypeBool) known = t == kTypeFloat || t == kTypeNumber;
+            else if (b == kBool && t <= kTypeBool) known = t == kTypeBool;
+            if (known < 0) island();
+            c.writeMemory(slot);
+            c.op(known != 0 ? "settrue" : "setfalse").slot = slot;
+            return;
+        }
+        LOp& l = c.op("iskind");
+        l.slot = c.objectSlot(slot);
+        l.ki = type;
+        s.flag = -1;
+        c.write(slot, K{kBool});
+    }
+    // A built-in type no number, char or bool is of: a string, a collection, a range, bytes, a type, a function.
+    static bool objectTypeId(uint8_t t) {
+        return t == kTypeString || t == kTypeList || t == kTypeMap || t == kTypeSet || t == kTypeFrozenList || t == kTypeFrozenMap ||
+               t == kTypeFrozenSet || t == kTypeValues || t == kTypeRange || t == kTypeBytes || t == kTypeType || t == kTypeFunction;
+    }
+    // For IS_FULL and CAST_FULL: the type a slot holds where the region is made (CACHED_TYPE's, a type with nothing in it
+    // that changes, made once), where it is a built-in type but null alone, each of its arguments any? (`open List<any?>`):
+    // its TypeId, kTypeNullable with it, which matchesType answers for as fitsType does (every type is any?'s subtype);
+    // -1 for any other (a class's, `List<int>`, which asks what the list was made to hold).
+    int plainTypeOf(const State& s, int slot) const {
+        const Value* const v = knownValue(s, slot);
+        if (v == nullptr || !v->isObjType(ObjType::TypeInfo)) return -1;
+        const ObjTypeInfo* const type = static_cast<const ObjTypeInfo*>(v->as.obj);
+        if (!isBuiltinTypeId(type->id) || type->id == kTypeNull) return -1;
+        for (const ObjTypeInfo* arg : type->args)
+            if (arg == nullptr || arg->id != 0 || !arg->nullable) return -1;
+        return type->id | (type->nullable ? kTypeNullable : 0);
+    }
+    // A slot a step writes in memory (`as?`'s null): the slot itself, as entered or in memory, or made so from the one
+    // it copies; and its copies elsewhere made first (writeMemoryLater: the slot as it was on the step's way out).
+    void ownSlot(Ctx& c, int slot) {
+        State& s = c.s;
+        const K k = s.kind(slot);
+        if (!(k.bits == kEntry || inMemory(k))) {
+            if ((k.bits & ~kCopies) != 0 || k.src < 0) island();
+            const K from = s.kind(k.src);
+            if (!(from.bits == kEntry || inMemory(from))) island();
+            LOp& l = c.op("copyslot");
+            l.slot = slot;
+            l.slot2 = k.src;
+            s.kinds[slot] = K{kMem};
+        }
+        c.writeMemoryLater(slot);
+    }
+    // `x as T` (`safe` false) and `x as? T` of a built-in type, slot `slot`'s value (castk); a number in a register the
+    // VM's.
+    void castKind(Ctx& c, int slot, int type, bool safe) {
+        State& s = c.s;
+        // `k as int` (Snippy's pyGetItem, `var i = k as int`, then `i += l.size` on one way): an int in its register, the
+        // VM's where it is not one (which throws), as a number read is; so the ways meet with an int there, not an int
+        // one way and a copy of `k` the other.
+        if (!safe && type == kTypeInt) {
+            if (s.kind(slot).bits != kInt) {
+                const Reg read = c.number(slot, CI, true), own{slot, CI};  // (a copy's: the register of the slot it copies)
+                if (!(read == own)) c.op("movi", {own, read}, {read}, {own});
+                c.write(slot, K{kInt});
+            }
+            return;
+        }
+        if ((s.kind(slot).bits & (kInt | kFloat | kByte | kBool)) != 0) island();
+        if (safe) ownSlot(c, slot);
+        LOp& l = c.op("castk");
+        l.slot = safe ? slot : c.objectSlot(slot);
+        l.ki = type;
+        l.ret = safe ? 1 : 0;
+        l.exit = c.exitHere();  // (no miss: a value in its box, the VM's each time)
+        if (safe) c.write(slot, K{kMem});
+    }
+
     void step(Ctx& c) {
         const Ins& x = c.x;
         State& s = c.s;
@@ -3674,27 +3759,10 @@ struct Region {
                 // `x is int`, float, number, string or bool (2026-12-03, Snippy's `v_a is int and v_b is int ? v_a + v_b :
                 // ...`, which left its function's region at each, slower than the VM): the value's kind (iskind), no
                 // class above it; one the region holds in a register the VM's, as before.
-                if (const uint8_t t = type & kTypeMask; t == kTypeInt || t == kTypeFloat || t == kTypeNumber || t == kTypeString || t == kTypeBool) {
-                    // One the region holds in a register as an int, a float or a bool and nothing else (2026-12-04,
-                    // Snippy's `s += i * 3 % 7` with `v_i` of any?, its `v_i is int` on the int just read, which left
-                    // the loop's region each time round once 0.9.5186 made it one): the answer known, written as a
-                    // bool pushed is. Two kinds, a byte: the VM's.
-                    if (const uint16_t b = s.kind(top - 1).bits; (b & (kInt | kFloat | kByte | kBool)) != 0) {
-                        int known = -1;
-                        if (b == kInt) known = t == kTypeInt || t == kTypeNumber;
-                        else if (b == kFloat) known = t == kTypeFloat || t == kTypeNumber;
-                        else if (b == kBool) known = t == kTypeBool;
-                        if (known < 0) island();
-                        c.writeMemory(top - 1);
-                        c.op(known != 0 ? "settrue" : "setfalse").slot = top - 1;
-                        c.fall(s);
-                        return;
-                    }
-                    LOp& l = c.op("iskind");
-                    l.slot = c.objectSlot(top - 1);
-                    l.ki = type;
-                    s.flag = -1;
-                    c.write(top - 1, K{kBool});
+                // Any other built-in type but null alone too (2026-12-04, Snippy's `o is open List<any?>`, whose
+                // FrozenList IS_TYPE left the region at each method call): as the VM's matchesType finds it.
+                if (const uint8_t t = type & kTypeMask; isBuiltinTypeId(t) && t != kTypeNull) {
+                    isKind(c, top - 1, type);
                     c.fall(s);
                     return;
                 }
@@ -3717,6 +3785,89 @@ struct Region {
                 c.fall(s);
                 return;
             }
+            case Op::CachedType: {  // u16 cache, i32 target: -> [type, at target]
+                // A type with nothing in it that changes (`x is open List<any?>`, 2026-12-04), made the first time and
+                // kept in the place's cache: the one kept where the region is made, which is never freed (a type is kept
+                // as long as the VM), pushed, and on at the target; one not made yet the VM's.
+                const int cache = u16(x, 0);
+                if (f.caches == nullptr || cache >= static_cast<int>(f.cacheCount)) island();
+                const uint64_t kept = f.caches[static_cast<size_t>(cache)].load(std::memory_order_acquire);
+                if (kept == 0) island();
+                const Value type = Value::object(reinterpret_cast<Obj*>(static_cast<uintptr_t>(kept)));
+                if (!type.isObjType(ObjType::TypeInfo)) island();
+                c.writeMemory(s.top);
+                LOp& set = c.op("setobj");
+                set.slot = s.top;
+                set.ret = static_cast<int64_t>(kept);
+                noteFieldValue(s, s.top, type);
+                s.top++;
+                c.go(static_cast<uint32_t>(i32(x, 2)), s, c.op("jump"));
+                c.out.fallsThrough = false;
+                return;
+            }
+            case Op::IsFull: {  // value type -> bool
+                // `x is open List<any?>`'s (2026-12-04, Snippy's method calls): a type whose arguments take anything,
+                // as IS_TYPE's (isKind); any other (`List<int>`, a class's) the VM's.
+                const int top = s.top;
+                const int type = plainTypeOf(s, top - 1);
+                if (type < 0) island();
+                isKind(c, top - 2, static_cast<uint8_t>(type));
+                s.top = top - 1;
+                c.fall(s);
+                return;
+            }
+            case Op::CastFull: {  // u8 safe: value type -> value
+                const int top = s.top;
+                const int type = plainTypeOf(s, top - 1);
+                if (type < 0) island();
+                castKind(c, top - 2, type, u8(x, 0) != 0);
+                s.top = top - 1;
+                c.fall(s);
+                return;
+            }
+            case Op::Cast:
+            case Op::CastOrNull: {  // u8 type: value [class] -> value (Cast: the VM's throw where it does not fit; CastOrNull: null)
+                // `x as C` and `x as? C` (2026-12-04, Snippy's pyCallM1 put in place: `o as? PyObject` at each method call,
+                // which left its loop's region each time round): of a class, as CHECK_TYPE's (fitst), or null written for
+                // `as?` (castnul); of a built-in type but null alone, castk. A number in a register, anything else the VM's.
+                const int top = s.top;
+                const uint8_t type = u8(x, 0);
+                const uint8_t t = type & kTypeMask;
+                if (t != kTypeInstance) {
+                    if (!isBuiltinTypeId(t) || t == kTypeNull) island();
+                    castKind(c, top - 1, type, x.op == Op::CastOrNull);
+                    c.fall(s);
+                    return;
+                }
+                if ((s.kind(top - 2).bits & (kInt | kFloat | kByte | kBool)) != 0) island();
+                const Value* const cv = knownValue(s, top - 1);
+                const int64_t known = cv != nullptr && cv->isObjType(ObjType::Class) ? static_cast<int64_t>(reinterpret_cast<intptr_t>(cv->as.obj)) : 0;
+                if (x.op == Op::Cast) {
+                    LOp& l = c.op("fitst");
+                    l.slot = c.objectSlot(top - 2);
+                    l.slot2 = c.objectSlot(top - 1);
+                    l.ki = type;
+                    l.ret = known;
+                    c.leaves(l);
+                } else {
+                    const int cls = c.objectSlot(top - 1);
+                    ownSlot(c, top - 2);
+                    LOp& l = c.op("castnul");
+                    l.slot = top - 2;
+                    l.slot2 = cls;
+                    l.ki = type;
+                    // (No interface: a value of no class not of it, as istyp.)
+                    l.ret = known != 0 && !asClass(*cv)->isInterface ? known : 0;
+                    l.exit = c.exitHere();  // (no miss, as istyp's)
+                    c.write(top - 2, K{kMem});
+                }
+                s.top = top - 1;
+                c.fall(s);
+                return;
+            }
+            case Op::MakeType:
+            case Op::CacheType:  // (CACHED_TYPE's first time, which native code never comes to)
+                island();
             case Op::TryBegin:  // i32 its catch block
             case Op::TryEnd: {
                 // In a loop's region (2026-12-03, toww's runFast: `try { op.isCurrent(...) } catch`, which left its loop
@@ -9895,8 +10046,46 @@ struct Region {
         // A function a call from native code may enter (2026-12-03, toww's maybeLogModeSwitch: four steps, a log line
         // written on a branch seldom taken): with no region, each such call is a way out of its caller's native code
         // and back in; with one, only a call that takes the VM's branch is. Two steps of its own for each.
-        const int asked = function && f.nativeCallable ? 2 : ratio;
-        return work >= 3 && work >= asked * islands && work >= 4 * endingCalls;
+        // Only where some way from its start reaches a return with no way out (2026-12-04, Snippy's pyCallV: `f is
+        // PyFunction ? (f as PyFunction).callV(...) : pyCallValue(...)`, a call the VM's on either way: its region, once
+        // `as` was native code's, went in and out twice a call, keyword calls 8% slower); else as any region.
+        // And a function whose every way leaves for the VM: a call it ends at weighed as any island too, the VM coming back
+        // in after it for the return (pyCallV again: 10 steps for two ways in and out a call).
+        const bool leavesEachTime = function && !returnsWithoutLeaving();
+        const int asked = function && f.nativeCallable && !leavesEachTime ? 2 : ratio;
+        const double weighed = islands + (leavesEachTime ? 2 * endingCalls : 0);  // (as any call's island: out, and in after)
+        if (show && leavesEachTime) std::fprintf(stderr, "worth %s at %u: no return without leaving\n", f.name.c_str(), ins[0].at);
+        return work >= 3 && work >= asked * weighed && work >= 4 * endingCalls;
+    }
+    // Whether the region can go from its first instruction to a return without leaving for the VM: past calls native
+    // code makes itself (part 6), not past any other island.
+    bool returnsWithoutLeaving() const {
+        std::vector<bool> seen(ins.size(), false);
+        std::vector<int> next{0};
+        while (!next.empty()) {
+            const int i = next.back();
+            next.pop_back();
+            if (i < 0 || i >= static_cast<int>(ins.size()) || seen[static_cast<size_t>(i)]) continue;
+            seen[static_cast<size_t>(i)] = true;
+            const Result& r = results[static_cast<size_t>(i)];
+            if (!in[static_cast<size_t>(i)].known) continue;
+            // (A return is the region's way out with its result, which a native caller takes: no leaving.)
+            if (ins[static_cast<size_t>(i)].op == Op::Return || ins[static_cast<size_t>(i)].op == Op::ReturnInit) return true;
+            if (r.island) {
+                // (A call planned where its callee, each class's, has code of its own as the region is made; one whose
+                // callee has only a body described, for callers (pyCallV's `callv` of three classes), may well leave.)
+                bool stays = likelyCalls.count(i) != 0;
+                if (const auto call = calls.find(i); call != calls.end()) {
+                    stays = call->second->code != nullptr && *call->second->code != nullptr;
+                    if (const auto chain = chains.find(i); chain != chains.end())
+                        for (const native::CallInfo* more : chain->second) stays = stays && more->code != nullptr && *more->code != nullptr;
+                }
+                if (stays) next.push_back(i + 1);
+                continue;
+            }
+            for (const Edge& e : r.edges) next.push_back(e.to);
+        }
+        return false;
     }
     // The instructions run only where a small method's object is of another class: from where a
     // JUMP_IF_NOT_CLASS jumps to, the call made as before, up to where the JUMP over them (the end
@@ -10586,6 +10775,13 @@ bool mayDo(Op op) {
         case Op::CheckReturn:
         case Op::Identical:
         case Op::IsType:
+        case Op::Cast:        // (2026-12-04: `as`, `as?` and `is` of a type with type arguments)
+        case Op::CastOrNull:
+        case Op::CachedType:
+        case Op::MakeType:    // (the VM's where reached; after a CACHED_TYPE, never)
+        case Op::CacheType:
+        case Op::IsFull:
+        case Op::CastFull:
         case Op::TryBegin:
         case Op::TryEnd:
         case Op::RGetUpvalue:
@@ -10858,7 +11054,7 @@ void makeRegionsTimed(FunctionProto& f, const NativeSeen& seen, uint32_t head, s
     setupTime += std::chrono::duration<double>(std::chrono::steady_clock::now() - setupStart).count();
     static const char* const dump = std::getenv("WW_DUMP_NATIVE");
     const bool dumping = dump != nullptr && (f.name == dump || std::strcmp(dump, "*") == 0);
-    for (const Candidate& c : loops) {
+    for (Candidate c : loops) {
         bool inside = false;
         for (const Candidate& m : made) inside = inside || (c.first <= m.last && c.last >= m.first);
         if (inside) continue;
@@ -10910,9 +11106,18 @@ void makeRegionsTimed(FunctionProto& f, const NativeSeen& seen, uint32_t head, s
                 }
             }
         }
+        int cut = -1;
         if (c.last - c.first > 600) {
-            if (dumping) std::fprintf(stderr, "== %s: no region for the loop at %u: more than 600 instructions\n", f.name.c_str(), all[static_cast<size_t>(c.first)].at);
-            continue;
+            // A whole function's: its first 600 instructions, the rest the VM's, where a jump or the way on goes past them
+            // (2026-12-04, Snippy's pyGetItem: `xs[i]` of a list on its first lines, its many other kinds after, no code
+            // at all; each caller's loop left for the VM at its call, each time round).
+            if (head != f.nativeCallHead) {
+                if (dumping) std::fprintf(stderr, "== %s: no region for the loop at %u: more than 600 instructions\n", f.name.c_str(), all[static_cast<size_t>(c.first)].at);
+                continue;
+            }
+            c.last = c.first + 600;  // (its 601st kept, outside: the way on to it a way out to the VM)
+            cut = 600;
+            if (dumping) std::fprintf(stderr, "== %s: the function at %u more than 600 instructions: its first 600 in its region\n", f.name.c_str(), head);
         }
         // Made again where it found lists whose items must be read as ints, or slots where a number
         // and a value meet (memorySlots): each time with something new, up to seven times more (2026-12-03: three were
@@ -10935,6 +11140,7 @@ void makeRegionsTimed(FunctionProto& f, const NativeSeen& seen, uint32_t head, s
             for (int k = from; k <= to; k++) r.outside.insert(k - c.first);
             r.seeds.insert(to + 1 - c.first);
         }
+        if (cut >= 0) r.outside.insert(cut);
         // A range counted through, made just before the loop: its step, where none is given, is 1
         // (or -1, going down), as the VM's RangeLoop sets it.
         if (all[static_cast<size_t>(c.first)].op == Op::RangeNext && c.first > 0 && all[static_cast<size_t>(c.first) - 1].op == Op::RangeLoop) {
