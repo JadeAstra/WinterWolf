@@ -727,6 +727,30 @@ class PyTranslator(val tree : PyModule, val scopes : PyScopes, val path : string
     }
   }
 
+  // o$id.name(args) with the method looked up first (o-method-order): an object's method this site
+  // has called before taken as its code (pyFirstCode), else looked up (pyMethodFirst), then the
+  // arguments, then the call.
+  private fun firstCall(id : int, at : string, args : List<PyExpr>) : string {
+    val sb = StringBuilder()
+    sb.append("val c$id : any? = pyFirstCode(o$id, $at); val m$id : any? = c$id !== null ? null : pyMethodFirst(o$id, $at); ")
+    val names = StringBuilder()
+    for (k, x) in args.withIndex() {
+      sb.append("val a${id}_$k : any? = ${ex(x)}; ")
+      names.append(", a${id}_$k")
+    }
+    val ft = args.size == 1 ? "(any?, any?) -> any?" : args.size == 2 ? "(any?, any?, any?) -> any?" : "(any?, any?, any?, any?) -> any?"
+    var pad = ""
+    for (k in args.size..<3) { pad += ", null" }
+    sb.append("if (c$id !== null) { (c$id as $ft)(o$id$names) } else { pyCallFirst(o$id, m$id, $at, ${args.size}$names$pad) }")
+    return sb.toString()
+  }
+
+  // An argument small enough to be written twice where it is a call: repeatable, or a call of a
+  // name with repeatable arguments alone (str(i), f(x, y + 1)).
+  private fun smallArg(e : PyExpr) : bool =>
+    repeatable(e) or (e is PyCall and (e as PyCall).func is PyName and (e as PyCall).keywords.isEmpty() and
+                      (e as PyCall).args.size <= 3 and (e as PyCall).args.all { repeatable(it) })
+
   // An argument whose code may be written twice, once for each way of calling (directCall): no
   // call, nothing that makes a function or suspends.
   private fun repeatable(e : PyExpr) : bool => when (e) {
@@ -1086,7 +1110,8 @@ class PyTranslator(val tree : PyModule, val scopes : PyScopes, val path : string
       is PyAttribute -> {
         val o = "o" + next()
         emit("val $o : any? = ${ex(target.value)}")
-        emit("pySetAttr($o, ${wwString(target.attr)}, $op(pyGetAttr($o, ${wwString(target.attr)}), ${ex(s.value)}))")
+        // Through sites, as `o.n = o.n + v` goes (o.n += v took 1.5 µs by name, 2026-12-04).
+        emit("pySetAttrI($o, ${site(target.attr)}, $op(pyGetAttrI($o, ${site(target.attr)}), ${ex(s.value)}))")
       }
       is PySubscript -> {
         val o = "o" + next()
@@ -2570,10 +2595,40 @@ class PyTranslator(val tree : PyModule, val scopes : PyScopes, val path : string
     }
     if (plain and f is PyAttribute and c.args.size <= 3) {
       val a = f as PyAttribute
+      val quick = __pyQuickMethods[a.attr + "/" + c.args.size.toString()]
+      // An argument that does something (a call, a lambda...): the method looked up before the
+      // arguments are worked out, as Python looks it up (o-method-order); plain ones go the quick
+      // way, where the order cannot be seen but by an error of theirs (a NameError) coming first.
+      if (!c.args.all { repeatable(it) }) {
+        val id = next()
+        val at = site(a.attr)
+        // A quick method whose arguments are plain or calls of names with plain arguments
+        // (out.append(str(i))): its own type's test first, where the method is sure, the
+        // arguments then written in each way (twice, as they are small).
+        if (quick != null and c.args.all { smallArg(it) }) {
+          val own = quick == "pyCallAppend" ? "o$id is open List<any?>" : quick == "pyCallSetAdd" ? "o$id is PySet and !(o$id as PySet).frozen" :
+                    "o$id is PyDict"
+          val args = c.args.map { ex(it) }
+          val body = quick == "pyCallAppend" ? "(o$id as open List<any?>).add(${args[0]}); null" :
+                     quick == "pyCallSetAdd" ? "(o$id as PySet).add(${args[0]}); null" :
+                     "(o$id as PyDict).get(${args[0]}, ${args.size == 2 ? args[1] : "null"})"
+          return "pyDo { val o$id : any? = ${ex(a.value)}; if ($own) { $body } else { ${firstCall(id, at, c.args)} } }"
+        }
+        if (quick != null) {
+          val vals = StringBuilder()
+          val names = StringBuilder()
+          for (k, x) in c.args.withIndex() {
+            vals.append("val a${id}_$k : any? = ${ex(x)}; ")
+            names.append(", a${id}_$k")
+          }
+          return "pyDo { val o$id : any? = ${ex(a.value)}; val m$id : any? = ${quick == "pyCallAppend" ? "pyMethodFirstL" : quick == "pyCallSetAdd" ? "pyMethodFirstS" : "pyMethodFirstD"}(o$id, $at); $vals" +
+                 "if (m$id === pyLater) { $quick(o$id, $at$names) } else { pyCallFirst(o$id, m$id, $at, ${c.args.size}$names${c.args.size == 1 ? ", null, null" : ", null"}) } }"
+        }
+        return "pyDo { val o$id : any? = ${ex(a.value)}; ${firstCall(id, at, c.args)} }"
+      }
       val rest = c.args.map { ", " + ex(it) }.join("")
       // The methods of list, set and dict programs call most, by name (part 8): a test of the
       // receiver's type and the runtime's own method, the rest as any other method.
-      val quick = __pyQuickMethods[a.attr + "/" + c.args.size.toString()]
       if (quick != null) { return "$quick(${ex(a.value)}, ${site(a.attr)}$rest)" }
       return "pyCallM${c.args.size}I(${ex(a.value)}, ${site(a.attr)}$rest)"
     }

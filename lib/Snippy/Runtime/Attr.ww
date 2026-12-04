@@ -842,6 +842,9 @@ class PyAttrSite(val name : string) {
   // For a site that calls, `found`'s own WinterWolf function, where it takes self and the call's
   // arguments as they are (a simple spec, as many parameters): what pyCallM0I and the others call.
   var code : any? = null
+  // The type of a value whose attributes never change (a list, a str...) seen to have the name
+  // (pyMethodFirst).
+  var fixed : any? = null
 }
 
 // Whether a value of a class is what an object of it gives as it is: no function, no descriptor.
@@ -1094,6 +1097,70 @@ inline fun pyCallM3I(o : any?, site : PyAttrSite, a : any?, b : any?, d : any?) 
     if (c !== null) { return (c as (any?, any?, any?, any?) -> any?)(p, a, b, d) }
   }
   return pyCallM3S(o, site, a, b, d)
+}
+
+// o.name(args) where an argument does something (o-method-order): the method looked up before
+// the arguments are worked out, as Python looks it up, and called after them (pyCallFirst).
+// pyMethodFirst gives the class's function where the site finds one (an object's method, called
+// with the object as self); pyLater for a value whose attributes never change whose type this
+// site has seen to have the name, so that nothing the arguments do can change what is called (the
+// call then the quick one); else the attribute's value, a function in a PyKwPlain (a
+// staticmethod's, or one an object or module holds), so that it is called as it is.
+object PyLaterT {
+  override fun toString() : string => "<later>"
+}
+val pyLater : any = PyLaterT
+
+internal fun __pyFixedAttrs(o : any?) : bool =>
+  o == null or o is bool or o is int or o is float or o is string or o is open List<any?> or o is PyDict or o is PyTuple or
+  o is PySet or o is BigInt or o is Bytes or o is PyByteArray or o is Complex or o is PyRange
+
+// The quick methods' receivers, which always have the method (a list append, a set that is not
+// frozen add, a dict get): pyLater at once, with no call.
+inline fun pyMethodFirstL(o : any?, site : PyAttrSite) : any? => o is open List<any?> ? pyLater : pyMethodFirst(o, site)
+inline fun pyMethodFirstS(o : any?, site : PyAttrSite) : any? => o is PySet and !(o as PySet).frozen ? pyLater : pyMethodFirst(o, site)
+inline fun pyMethodFirstD(o : any?, site : PyAttrSite) : any? => o is PyDict ? pyLater : pyMethodFirst(o, site)
+
+// An object whose class's method this site has called, with no own value of the name: the
+// method's own WinterWolf function (site.code), taken before the arguments are worked out and
+// called after them as it is, whatever they change; else null, and the long way (pyMethodFirst,
+// then pyCallFirst).
+inline fun pyFirstCode(o : any?, site : PyAttrSite) : any? {
+  val p = o as? PyObject
+  return p !== null and p!!.shape === site.shape and site.at == -1 and site.epoch == __pyTypeEpoch ? site.code : null
+}
+
+fun pyMethodFirst(o : any?, site : PyAttrSite) : any? {
+  if (o is PyObject) {
+    val f = __pySiteMethod(o as PyObject, site)
+    if (f != null) { return f }
+  } else if (__pyFixedAttrs(o)) {
+    val t = pyTypeOf(o)
+    if (site.fixed === t) { return pyLater }
+    // AttributeError here, before the arguments, where it has none.
+    pyGetAttr(o, site.name)
+    site.fixed = t
+    return pyLater
+  }
+  val v = pyGetAttr(o, site.name)
+  return v is PyFunction ? PyKwPlain(v as PyFunction) : v
+}
+
+// The call, after the arguments (n of them, the rest null), of what pyMethodFirst gave: the quick
+// one for pyLater; the class's function with o as self, its code kept for pyFirstCode while the
+// site's class and the object's attributes stay as they are; or the value as it is.
+fun pyCallFirst(o : any?, m : any?, site : PyAttrSite, n : int, a : any?, b : any?, d : any?) : any? {
+  if (m === pyLater) { return n == 1 ? pyCallM1I(o, site, a) : n == 2 ? pyCallM2I(o, site, a, b) : pyCallM3I(o, site, a, b, d) }
+  if (m is PyFunction) {
+    val f = m as PyFunction
+    if (m === site.found and o is PyObject) {
+      site.code = !f.spec.simple ? null : n == 1 and f is PyFunction2 ? (f as PyFunction2).code :
+                  n == 2 and f is PyFunction3 ? (f as PyFunction3).code : n == 3 and f is PyFunction4 ? (f as PyFunction4).code : null
+    }
+    return n == 1 ? f.call2(o, a) : n == 2 ? f.call3(o, a, b) : f.call4(o, a, b, d)
+  }
+  val g = m is PyKwPlain ? (m as PyKwPlain).f : m
+  return n == 1 ? pyCall1(g, a) : n == 2 ? pyCall2(g, a, b) : pyCall3(g, a, b, d)
 }
 
 // The methods programs call most, as the translator writes them (the Snippy speed plan, part 8):
