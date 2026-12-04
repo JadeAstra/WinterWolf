@@ -71,7 +71,7 @@ class User(@JsonField("user_id") val id : int, val name : string)
 
 for (f in User#.fields) {
   val json = f.annotation<JsonField>()
-  print(json?.name ?: f.name)       // user_id, then name
+  println(json?.name ?: f.name)       // user_id, then name
 }
 ```
 

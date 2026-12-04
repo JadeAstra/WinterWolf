@@ -75,7 +75,7 @@ total()                           // 0
 total(1, 2, 3)                    // 6
 val more = [4, 5]
 total(1, *more, 6)                // 16
-print(*more)                      // 4 5
+println(*more)                      // 4 5
 
 fun chart(vararg series : List<float>, title : string = "") { ... }
 chart(a, b, title = "Sales")      // what comes after a vararg parameter is passed by name
@@ -260,7 +260,7 @@ words.groupBy({ it.size }) { it.upper() }        // keySelector, then valueTrans
 Whether a lambda without a parameter list has an `it` is decided by the function type it is
 given: given `() -> unit` it has none, and `it` in it is that of a lambda around it. A lambda
 that uses `it` inside another that uses its own is an error asking for one of them to be named
-(`rows.forEach { row -> row.cells.forEach { print(it) } }`), since the inner would hide the
+(`rows.forEach { row -> row.cells.forEach { println(it) } }`), since the inner would hide the
 outer (D55).
 
 **A lambda where an interface is expected.** An interface with exactly one abstract method,

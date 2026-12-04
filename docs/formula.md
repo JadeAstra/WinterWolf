@@ -10,11 +10,11 @@ is in `docs/formula-functions.html` (open them from a copy of the repository: Gi
 ```ww
 import Formula.*
 
-print(Formula.evaluate("ROUND(2.345, 2) * 2"))          // prints: 4.7
-print(Formula.evaluate("IF(3 > 2, \"yes\", \"no\")"))   // prints: yes
-print(Formula.evaluate("1 / 0"))                        // prints: #DIV/0!
+println(Formula.evaluate("ROUND(2.345, 2) * 2"))          // prints: 4.7
+println(Formula.evaluate("IF(3 > 2, \"yes\", \"no\")"))   // prints: yes
+println(Formula.evaluate("1 / 0"))                        // prints: #DIV/0!
 val tree = Formula.parse("MAX(1, 2, 3) * 10")           // parsed once, worked out often
-print(tree.evaluate())                                  // prints: 30
+println(tree.evaluate())                                  // prints: 30
 ```
 
 ## A workbook
@@ -27,9 +27,9 @@ val sheet = book.sheet("Prices")
 sheet["A1"] = "4"
 sheet["A2"] = "5.5"
 sheet["A3"] = "=SUM(A1:A2)"
-print(sheet.value("A3"))        // prints: 9.5
+println(sheet.value("A3"))        // prints: 9.5
 sheet["A1"] = "10"
-print(sheet.value("A3"))        // prints: 15.5
+println(sheet.value("A3"))        // prints: 15.5
 ```
 
 An edit works out the formulas that read what it changed, and no others.
@@ -41,7 +41,7 @@ import Formula.*
 
 val functions = FormulaFunctions()
 functions.add("damage") { args -> args[0].number * (1.0 - args[1].number) }
-print(Formula.evaluate("DAMAGE(100, 0.25)", FormulaContext(functions)))   // prints: 75
+println(Formula.evaluate("DAMAGE(100, 0.25)", FormulaContext(functions)))   // prints: 75
 ```
 
 A `FormulaContext` is also where a program answers for its own cells, names and calls.

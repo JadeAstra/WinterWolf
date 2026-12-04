@@ -139,7 +139,7 @@ when (key) {                              // the parentheses are optional, as fo
   "q", "x" -> quit()                      // either value
   in "0123456789" -> digit(key)           // also !in
   is Shortcut -> key.run()                // also !is
-  else -> print("unknown key")
+  else -> println("unknown key")
 }
 
 val size = when {

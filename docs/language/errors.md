@@ -6,7 +6,7 @@ class NotFound(what : string) : Exception(what + " not found")
 try {
   throw NotFound("key")
 } catch (e) {
-  print(e.message, e is NotFound)
+  println(e.message, e is NotFound)
 }
 ```
 

@@ -11,13 +11,13 @@ where a secret is in it. Every declaration is described by the comment above it 
 ```ww
 import Crypto.*
 
-print(Sha256.hash("hello".toBytes()).toHex())
+println(Sha256.hash("hello".toBytes()).toHex())
 // prints: 2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824
 
 val h = Sha512()                        // or a piece at a time
 for (part in ["hel", "lo"]) { h.update(part.toBytes()) }
-print(h.digest().toHex().take(16))      // prints: 9b71d224bd62f378
-print(Sha3.hash("hello".toBytes(), bits = 256).size)   // prints: 32
+println(h.digest().toHex().take(16))      // prints: 9b71d224bd62f378
+println(Sha3.hash("hello".toBytes(), bits = 256).size)   // prints: 32
 ```
 
 `Sha224`, `Sha256`, `Sha384`, `Sha512`, `Sha3`, `Shake` (as many bytes as wanted) and `Blake2b`.
@@ -30,8 +30,8 @@ import Crypto.*
 
 val key = "a secret key".toBytes()
 val tag = Hmac.mac(Sha256(), key, "the message".toBytes())
-print(Hmac(Sha256(), key).update("the message".toBytes()).verify(tag))   // prints: true
-print(Hmac(Sha256(), key).update("another".toBytes()).verify(tag))       // prints: false
+println(Hmac(Sha256(), key).update("the message".toBytes()).verify(tag))   // prints: true
+println(Hmac(Sha256(), key).update("another".toBytes()).verify(tag))       // prints: false
 ```
 
 `verify` compares in a time that does not say how much matched; `Secrets.equal` does so for any bytes.
@@ -48,9 +48,9 @@ val key = SecureRandom.bytes(32)
 val cipher = AesGcm(key)                // or ChaCha20Poly1305(key)
 val nonce = SecureRandom.bytes(12)
 val sealed = cipher.seal(nonce, "secret".toBytes())
-print(cipher.open(nonce, sealed)!!.decodeToString())   // prints: secret
+println(cipher.open(nonce, sealed)!!.decodeToString())   // prints: secret
 sealed[0] = (sealed[0].toInt() ^ 1).toByte()
-print(cipher.open(nonce, sealed))                      // prints: null
+println(cipher.open(nonce, sealed))                      // prints: null
 ```
 
 ## Passwords, and keys from secrets
@@ -59,7 +59,7 @@ print(cipher.open(nonce, sealed))                      // prints: null
 import Crypto.*
 
 val stored = Argon2id.encode("correct horse", iterations = 1, memory = 8192)   // what to keep
-print(Argon2id.verify(stored, "correct horse"), Argon2id.verify(stored, "wrong"))   // prints: true false
+println(Argon2id.verify(stored, "correct horse"), Argon2id.verify(stored, "wrong"))   // prints: true false
 ```
 
 The defaults (3 passes over 64 MB) are the ones to use; the example asks for less to be quick.
@@ -72,12 +72,12 @@ import Crypto.*
 
 val mine = X25519PrivateKey.generate()
 val theirs = X25519PrivateKey.generate()
-print(Secrets.equal(mine.agree(theirs.publicKey), theirs.agree(mine.publicKey)))   // prints: true
+println(Secrets.equal(mine.agree(theirs.publicKey), theirs.agree(mine.publicKey)))   // prints: true
 
 val signer = Ed25519PrivateKey.generate()
 val signature = signer.sign("a message".toBytes())
-print(signer.publicKey.verify("a message".toBytes(), signature))   // prints: true
-print(signer.publicKey.verify("changed".toBytes(), signature))     // prints: false
+println(signer.publicKey.verify("a message".toBytes(), signature))   // prints: true
+println(signer.publicKey.verify("changed".toBytes(), signature))     // prints: false
 ```
 
 `P256PrivateKey` and `P384PrivateKey` (ECDH and ECDSA) and `RsaPrivateKey` (signatures) are the other
@@ -96,7 +96,7 @@ import Crypto.*
 
 val (decapsulationKey, encapsulationKey) = MlKem768.generate()       // also MlKem512, MlKem1024
 val (secret, ciphertext) = encapsulationKey.encapsulate()             // the other side
-print(Secrets.equal(decapsulationKey.decapsulate(ciphertext), secret))   // prints: true
+println(Secrets.equal(decapsulationKey.decapsulate(ciphertext), secret))   // prints: true
 ```
 
 A key pair is kept smallest as its 64-byte `seed` (`MlKem768.fromSeed(seed)` makes it again);
@@ -121,7 +121,7 @@ val root = Certificate.make(rootKey, "CN=Example Root, O=Example", isCa = true, 
 val serverKey = P256PrivateKey.generate()
 val server = Certificate.make(serverKey, "CN=mail.example.test", names = ["mail.example.test", "192.0.2.7"],
                               issuer = root, issuerKey = rootKey)
-print(TrustStore([root]).verify([server], "mail.example.test").size)   // prints: 2
+println(TrustStore([root]).verify([server], "mail.example.test").size)   // prints: 2
 ```
 
 A leaf is for TLS servers and clients both unless `extendedKeyUsage` says otherwise, so the same CA

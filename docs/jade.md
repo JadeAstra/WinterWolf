@@ -116,7 +116,7 @@ class Swatch(val color : Color) : Content {
     canvas.fillRoundRect(0, 0, canvas.width - 1, canvas.height - 1, 6, 6)
   }
   override fun onEvent(event : Event) {
-    if event is Event.Click { print("pressed at ${event.x}, ${event.y}") }
+    if event is Event.Click { println("pressed at ${event.x}, ${event.y}") }
   }
 }
 

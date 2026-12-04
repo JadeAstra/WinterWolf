@@ -125,7 +125,7 @@ and nothing is kept, so a sequence can be endless (D98).
 
 ```ww
 val squares = generateSequence(1) { it + 1 }.map { it * it }
-print(squares.filter { it % 3 == 0 }.take(5).toList())      // [9, 36, 81, 144, 225]
+println(squares.filter { it % 3 == 0 }.take(5).toList())      // [9, 36, 81, 144, 225]
 
 val fibonacci = sequence {
   var a = 0
@@ -156,7 +156,7 @@ Each time a sequence is gone over, it starts again from the beginning.
 
 ```ww
 EventLoop.post { refresh() }                    // run this on the main thread, soon; from any thread
-val tick = EventLoop.every(1.seconds) { print("tick") }
+val tick = EventLoop.every(1.seconds) { println("tick") }
 EventLoop.after(5.5.seconds) { tick.cancel() }  // once, after a time
 EventLoop.isLoopThread
 ```
@@ -252,7 +252,7 @@ nothing with the program, not a variable and not an object. The two exchange mes
 ```ww
 // In the program:
 val worker = Worker("primes.ww")              // the script, next to this file
-worker.onMessage = { count -> print("the worker found", count) }
+worker.onMessage = { count -> println("the worker found", count) }
 worker.post({"upTo": 100000})
 
 // In primes.ww. Worker.parent is the program that started it.

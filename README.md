@@ -19,7 +19,7 @@ class Dog : Animal {
 }
 
 for pet in [Animal("Generic"), Dog("Rex")] {
-  print(pet.speak())
+  println(pet.speak())
 }
 ```
 

@@ -4349,7 +4349,7 @@ struct Checker::Impl {
                 for (const Node* inner : itUser.innerUses)
                     if (itReported.insert(inner).second)
                         report(*inner, "this 'it' is the inner lambda's, and the lambda around it uses an 'it' of its own: "
-                                       "name one of them, as in rows.forEach { row -> row.cells.forEach { print(it) } } (D55)");
+                                       "name one of them, as in rows.forEach { row -> row.cells.forEach { println(it) } } (D55)");
         }
         for (const Type& given : returns) {
             if (given.kind == Type::Class && !given.nullable && given.cls != nullptr && given.cls->isValue) valueLambdas.insert(&d);

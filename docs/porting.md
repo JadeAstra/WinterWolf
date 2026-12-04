@@ -173,7 +173,7 @@ can change, and an `==` without a `hashCode`.
   goes on to the next item. Before, it was an error everywhere but `let`, `also` and `takeIf`.
 - **A function calling itself as its last step does not run out of stack**: such recursion is a
   loop, and a test that relied on a stack overflow needs the call to do something after it.
-- **A block given a type that takes nothing has no `it`.** `items.forEach { later { print(it) } }`
+- **A block given a type that takes nothing has no `it`.** `items.forEach { later { println(it) } }`
   prints the item, where `it` was null before (D55); `it` inside another lambda's `it` is an
   error asking for a name.
 - **`to`, `downTo` and `step` are infix functions**, with infix precedence: `a downTo b step c`

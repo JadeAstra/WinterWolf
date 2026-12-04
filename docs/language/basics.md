@@ -7,9 +7,9 @@ var picked : string?     // null until given a value
 
 // Types: null, bool, int (64-bit), float, char, byte, string, list, map, range, function,
 // class, instance
-print(7 / 2, 7 / 2.0, 7 % 3)        // 3 3.5 1   (int / int truncates)
-print("Hi $count, or ${count + 1}") // string interpolation
-print(1 == 1.0, "a" + 1)            // true a1
+println(7 / 2, 7 / 2.0, 7 % 3)        // 3 3.5 1   (int / int truncates)
+println("Hi $count, or ${count + 1}") // string interpolation
+println(1 == 1.0, "a" + 1)            // true a1
 ```
 
 ## Strings

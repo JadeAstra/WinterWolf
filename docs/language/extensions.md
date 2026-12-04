@@ -89,7 +89,7 @@ extend Button {
 }
 ok.tag = "primary"
 ok.clicks++
-print(ok.tag, cancel.tag)                // primary null
+println(ok.tag, cancel.tag)                // primary null
 ```
 
 A built-in type is fitted the same way (D185): `int`, `float`, `string`, `bool`, `char`, `byte`,

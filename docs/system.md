@@ -25,7 +25,7 @@ FilePath("big.csv").useLines { lines -> lines.filter { it.startsWith("2026") }.c
 | | |
 | --- | --- |
 | `Reader` | `readLine()` (null at the end), `readLines()`, `forEachLine { }`, `lineSequence()`, `useLines { }`, `readText()`, `read(count?)` (bytes; null at the end), `readBytes()`, `close()`, `use { }` |
-| `Writer` | `write(text or bytes)`, `print(x)`, `println(x)`, `newLine()`, `append(x)`, `flush()`, `close()`, `use { }` |
+| `Writer` | `write(text or bytes)`, `println(x)`, `println(x)`, `newLine()`, `append(x)`, `flush()`, `close()`, `use { }` |
 
 Both take a `Charset` (`path.reader(Charset.utf16le)`), UTF-8 if none is given. A line read
 lazily, through `lineSequence()` or `useLines`, that fails throws an `UncheckedIOException`,
@@ -35,11 +35,11 @@ its `cause` the `IOException`, since a sequence's lambda cannot throw a checked 
 
 ```ww
 val result = Process.run("git", "status", "--short", directory = project)   // to its end
-if (result.exitCode == 0) { print(result.output) } else { print(result.error) }
+if (result.exitCode == 0) { println(result.output) } else { println(result.error) }
 
 val python = Process("python", "-u", "server.py", error = toOutput)
 python.input.println("{\"cmd\": \"ping\"}")                 // what it reads
-print(python.output.readLine())                             // what it writes
+println(python.output.readLine())                             // what it writes
 python.kill()
 ```
 
@@ -61,7 +61,7 @@ started this program, so that it can start another of itself.
 ```ww
 Socket("example.org", 80).use { socket ->                  // or Socket().connect(host, port, timeout = 5.seconds)
   socket.writer.write("GET / HTTP/1.0\r\nHost: example.org\r\n\r\n")
-  print(socket.reader.readLine())
+  println(socket.reader.readLine())
 }
 
 val server = ServerSocket(8080, bindAddress = "127.0.0.1")   // port 0: the system picks one, see localPort
@@ -88,9 +88,9 @@ val kernel32 = Library("kernel32")                 // loaded once; an IOExceptio
 val getPerformanceInfo = kernel32.function("K32GetPerformanceInfo", [CType.pointer, CType.int32], CType.int32)
 Memory(104).use { info ->                          // native memory, all zero
   info.putInt32(0, 104)
-  if (getPerformanceInfo.call(info, 104) != 0) { print("commit:", info.int64(8) * info.int64(80)) }
+  if (getPerformanceInfo.call(info, 104) != 0) { println("commit:", info.int64(8) * info.int64(80)) }
 }
-print(Foreign.lastError)                           // GetLastError, read at once after the call (errno on Linux)
+println(Foreign.lastError)                           // GetLastError, read at once after the call (errno on Linux)
 ```
 
 - `library.function(name, params, result)` finds a function, an `IllegalArgumentException` where

@@ -16,7 +16,7 @@ class Square(val side : Number) : Shape("square") {    // single inheritance
 }
 
 val s = Square(3)
-print(s.describe(), s is Shape, type(s)) // square: 9 true Square
+println(s.describe(), s is Shape, type(s)) // square: 9 true Square
 ```
 
 ## Class headers
@@ -178,7 +178,7 @@ the very same object:
 ```ww
 val a = [1, 2]
 val b = [1, 2]
-print(a == b, a === b, a === a)     // true false true
+println(a == b, a === b, a === a)     // true false true
 ```
 
 Numbers, booleans and strings have no identity apart from their value, so for them `===` is
@@ -198,7 +198,7 @@ class Temperature(var celsius : Number) {
 }
 
 val t = Temperature(100)
-print(t.fahrenheit)      // 212
+println(t.fahrenheit)      // 212
 t.fahrenheit = 32        // runs the setter; t.celsius is now 0
 t.fahrenheit += 18       // reads, adds, assigns
 ```
@@ -423,7 +423,7 @@ object Settings {
 }
 
 Settings.raise(3)
-print(Settings.volume, Settings.loud)     // 8 true
+println(Settings.volume, Settings.loud)     // 8 true
 ```
 
 An object has fields, properties and methods like any class, may extend one
@@ -506,7 +506,7 @@ Two classes can each have an inner class of the same name (`DrawOp.Text`, `Doc.T
 data Point(val x : int, val y : int)
 
 val p = Point(1, 2)
-print(p)                     // Point(x=1, y=2)
+println(p)                     // Point(x=1, y=2)
 p == Point(1, 2)             // true: equal when the header fields are (=== still tells them apart)
 p.copy(y = 9)                // Point(x=1, y=9): a new object with some fields changed
 val (x, y) = p               // comes apart into its header fields, in order
@@ -721,7 +721,7 @@ turn(left)
 cell(label, fill = horizontal)      // by name too: the parameter says which enum
 ```
 
-With no such destination the full name is needed: `val x = up`, `print(up)` and
+With no such destination the full name is needed: `val x = up`, `println(up)` and
 `items.add(up)` are errors, since nothing says which enum is meant. They are found when the
 program is checked, unless the function called, or the type of its parameter, is known only
 when it runs. A name that already means something (a variable, a member of the class, a

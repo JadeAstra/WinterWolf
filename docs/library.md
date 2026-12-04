@@ -8,7 +8,8 @@ of the library is built into the runtime and the rest is written in WinterWolf i
 (`src/std/*.ww`), mostly as extension functions, and carried inside `ww.exe`.
 `examples\words.ww` puts a good part of it to work on a piece of text.
 
-**Functions:** `print(...)`, `write(...)` (no newline), `input(prompt?)`,
+**Functions:** `print(...)` (no line end; `end = "\n"` for one), `println(...)` (with one), both sent on at
+once (`flush = false` leaves it to go with what follows), `write(...)` (no spaces, not sent at once), `input(prompt?)`,
 `Range(end)` / `Range(start, end, step?)`,
 `assert(cond, message?)` or `assert(cond) { message }`, `clock()`, `exit(code?)`, `hash(a, b, ...)`,
 `Bytes(size | list)`, `with(object, lambda)`, `repeat(times) { index -> }`, `flush()`
@@ -102,7 +103,7 @@ slowly because each one copies the string:
 ```ww
 val out = StringBuilder()
 for row in rows { out.append(row.name).append(": ").appendLine(row.total) }
-print(out.toString())
+println(out.toString())
 
 val line = buildString { append("x = "); append(x) }    // the same in one expression
 ```
@@ -118,12 +119,12 @@ program writes runs the same, and gives the same matches.
 ```ww
 val date = Regex("(?<year>\\d{4})-(\\d\\d)-(\\d\\d)")
 val m = date.find("due 2026-11-06, paid") ?: return
-print(m.value, m.range, m.groups["year"]?.value)        // 2026-11-06 4..13 2026
+println(m.value, m.range, m.groups["year"]?.value)        // 2026-11-06 4..13 2026
 val (year, month, day) = m.destructured
 "a1b22c333".split(Regex("\\d+"))                          // [a, b, c, ]
 "John Smith".replace(Regex("(\\w+) (\\w+)"), "\$2, \$1")    // Smith, John
 Regex("\\d+").replace("a1b22") { "<${it.value.size}>" }   // a<1>b<2>
-for (word in Regex("\\w+").findAll(text)) { print(word.value) }
+for (word in Regex("\\w+").findAll(text)) { println(word.value) }
 ```
 
 | | |
@@ -292,7 +293,7 @@ A for loop goes through the cells row by row, with or without their columns and 
 
 ```ww
 for cell in tiles { cell.draw() }
-for (x, y) in walls.indices { if (walls[x, y]) { print("wall at $x, $y") } }
+for (x, y) in walls.indices { if (walls[x, y]) { println("wall at $x, $y") } }
 for (x, y, height) in heights.indices { total += height * x }
 ```
 
@@ -304,7 +305,7 @@ places):
 
 ```ww
 val rows = [["a", "b"], [], ["c"]]
-for (x, y, item) in rows.indices2D { print("$item at $x in row $y") }   // a 0 0, b 1 0, c 0 2
+for (x, y, item) in rows.indices2D { println("$item at $x in row $y") }   // a 0 0, b 1 0, c 0 2
 ```
 
 | | |
@@ -343,7 +344,7 @@ the disk is a function, so a property never fails (D150).
 
 ```ww
 val notes = FilePath("notes.txt")
-if (notes.exists()) { print(notes.readText()) }
+if (notes.exists()) { println(notes.readText()) }
 notes.writeText("first\n")
 notes.appendText("second\n")
 for line in notes.readLines() { ... }
@@ -351,8 +352,8 @@ for line in notes.readLines() { ... }
 val out = FilePath("out")
 out.mkdir()                                               // and any directories above it
 FilePath(out, "data.bin").writeBytes(Bytes([1, 2, 3]))       // a file inside a directory
-for file in out.list() { print(file.name, file.size()) }
-for file in FilePath("src").walk() { if (file.extension == "ww") { print(file.text) } }
+for file in out.list() { println(file.name, file.size()) }
+for file in FilePath("src").walk() { if (file.extension == "ww") { println(file.text) } }
 ```
 
 | | |

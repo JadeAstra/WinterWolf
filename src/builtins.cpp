@@ -361,12 +361,18 @@ void registerGlobals(VM& vm) {
         }
         return Value::null();
     });
-    vm.defineNative("print", 0, -1, [](VM& vm, int argc, Value* args) -> Value {
-        for (int i = 0; i < argc; i++) {
+    // print and println (std's builtins.ww): the items, a space between each two, then `end`; sent on
+    // at once unless `flush` is false (2026-12-04: what a program printed had waited in the 64 KB
+    // buffer, out of sight on a console, until it filled or the program ended).
+    vm.defineNative("__print", 3, 3, [](VM& vm, int, Value* args) -> Value {
+        ObjList* items = asList(args[0]);
+        const size_t count = items->size();
+        for (size_t i = 0; i < count; i++) {
             if (i > 0) *vm.output << ' ';
-            *vm.output << vm.stringify(args[i]);
+            *vm.output << vm.stringify(vm.listGet(items, i));
         }
-        *vm.output << '\n';
+        *vm.output << asString(args[1])->utf8();
+        if (args[2].truthy()) vm.output->flush();
         return Value::null();
     });
 

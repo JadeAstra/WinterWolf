@@ -15,10 +15,10 @@ val server = HttpServer(0, router).start()      // 0: any free port
 val base = "http://127.0.0.1:${server.port}"
 
 val client = HttpClient()
-print(client.get("$base/hello/wolf").text)      // prints: hello wolf
+println(client.get("$base/hello/wolf").text)      // prints: hello wolf
 val made = client.post("$base/items", HttpBody.json({"name": "wolf"}))
-print(made.status, made.text)                   // prints: 201 {"got": {"name": "wolf"}}
-print(client.get("$base/none").status)          // prints: 404
+println(made.status, made.text)                   // prints: 201 {"got": {"name": "wolf"}}
+println(client.get("$base/none").status)          // prints: 404
 client.close()
 server.stop()
 ```
@@ -47,7 +47,7 @@ val router = HttpRouter().webSocket("/echo") { socket, request ->
 val server = HttpServer(0, router).start()
 val socket = WebSocket.connect("ws://127.0.0.1:${server.port}/echo")
 socket.send("hello")
-print(socket.receive()!!.text)          // prints: echo: hello
+println(socket.receive()!!.text)          // prints: echo: hello
 socket.close()
 server.stop()
 ```
@@ -105,7 +105,7 @@ components follow; plans/templates-plan.html.)
 import Web.*
 
 val url = Url.parse("https://example.com/search?q=wolf%20pack#top")
-print(url.host, url.queryParameter("q"), url.effectivePort)   // prints: example.com wolf pack 443
-print(url.resolve("../about"))                                // prints: https://example.com/about
-print(UrlEncoding.encode("a b/c"))                            // prints: a%20b%2Fc
+println(url.host, url.queryParameter("q"), url.effectivePort)   // prints: example.com wolf pack 443
+println(url.resolve("../about"))                                // prints: https://example.com/about
+println(UrlEncoding.encode("a b/c"))                            // prints: a%20b%2Fc
 ```

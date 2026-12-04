@@ -17,7 +17,7 @@ ww build hello.py --exe
 
 ```ww
 val script = Script.compile("sum(n * n for n in range(5))\n", name = "squares.py")
-print(script.start().value)        // prints: 30
+println(script.start().value)        // prints: 30
 ```
 
 A script's name says its language. `Script.compile(..., trusted = false)` makes a safe one, which reaches
@@ -27,7 +27,7 @@ no files, network or processes; `start(limits = Limits(steps = 100_000))` stops 
 try {
   Script.compile("open('secret.txt')\n", name = "safe.py", trusted = false).start()
 } catch (e : ScriptException) {
-  print(e.message!!.split("\n").last().split(":")[0])   // prints: PermissionError
+  println(e.message!!.split("\n").last().split(":")[0])   // prints: PermissionError
 }
 ```
 
