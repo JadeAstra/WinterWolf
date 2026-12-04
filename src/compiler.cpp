@@ -5376,9 +5376,66 @@ private:
         endScope();
     }
 
+    // `for (i, item) in list.withIndex()` with std's withIndex (Checker::indexedLoop): the list
+    // copied once (withIndex's list is a copy too, so that the body may change the list as it
+    // likes), then counted through as a hand-written while loop, `i` the place and `item` the copy's
+    // item there. Nothing is made for an item (2026-12-04: 150,000 items 20 ms to well under one).
+    void compileIndexedLoop(const ForInStmt& s) {
+        beginScope();
+        const auto& call = static_cast<const CallExpr&>(*s.iterable);
+        compileExpr(*static_cast<const MemberExpr&>(*call.callee).object);
+        line_ = s.iterable->line;
+        emit(Op::Invoke, stringConstant("toList"));
+        emitByte(0);
+        const int items = addLocal("(items)", true, s, true);
+        emit(Op::Const, intConstant(0));
+        const int at = addLocal("(at)", false, s, true);
+        auto local = [&](int slot) { emit(Op::GetLocal, slotOf(slot)); };
+
+        LoopState loop{fs_->loop, here(), fs_->scopeDepth, fs_->tryDepth, fs_->locals.size(), fs_->slotTop, {}};
+        loop.owner = fs_->owner;
+        loop.label = s.label;
+        loop.continueForward = true;  // to the step
+        fs_->loop = &loop;
+        line_ = s.line;
+        local(at);
+        local(items);
+        emit(Op::GetProp, stringConstant("size"));
+        emit(Op::Lt);
+        const int toExit = emitJump(Op::JumpIfFalse);
+
+        // The loop's own variables, fresh each turn so that closures keep their turn's.
+        beginScope();
+        local(at);
+        addLocal(s.pattern[0] == "_" ? "(index)" : s.pattern[0], false, s, true);
+        local(items);
+        local(at);
+        emit(Op::GetIndex);
+        addLocal(s.pattern[1] == "_" ? "(value)" : s.pattern[1], false, s, true);
+        compileBlockBody(s.body->statements);
+        endScope();
+
+        for (int jump : loop.continueJumps) patchJump(jump);
+        line_ = s.line;
+        local(at);
+        emit(Op::Const, intConstant(1));
+        emit(Op::Add);
+        emit(Op::SetLocal, slotOf(at));
+        emit(Op::Pop);
+        emitLoop(loop.start);
+        patchJump(toExit);
+        for (int jump : loop.breakJumps) patchJump(jump);
+        fs_->loop = loop.enclosing;
+        endScope();
+    }
+
     void compileForIn(const ForInStmt& s) {
         if (const int grid = session_.checker != nullptr ? session_.checker->gridLoop(s) : 0; grid != 0) {
             compileGridLoop(s, grid);
+            return;
+        }
+        if (session_.checker != nullptr && session_.checker->indexedLoop(s)) {
+            compileIndexedLoop(s);
             return;
         }
         if (const int protocol = session_.checker != nullptr ? session_.checker->protocolLoop(s) : 0; protocol != 0) {

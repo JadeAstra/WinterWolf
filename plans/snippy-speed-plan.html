@@ -106,6 +106,7 @@ td.num, th.num { text-align: right; white-space: nowrap; font-variant-numeric: t
 <li><a href="#ss-parts2">Round two: the parts, each with its gate</a></li>
 <li><a href="#ss-part7">Part 7: what was done, and what it showed</a></li>
 <li><a href="#ss-part8">Part 8: what was done, and what it showed</a></li>
+<li><a href="#ss-part9">Part 9: what was done, and what it showed</a></li>
 <li><a href="#ss-questions">Questions for the user</a></li>
 </ul>
 </nav>
@@ -369,6 +370,23 @@ td.num, th.num { text-align: right; white-space: nowrap; font-variant-numeric: t
 <p><strong>Gate:</strong> lists met; dicts, str dicts and sets not. What is left of them is the VM's, not Snippy's: the same lookups written in WinterWolf alone, with no Snippy in them, take as long. <code>PyDict.find</code> gets no native code (<code>WW_DUMP_NATIVE</code>: "too little done between what the VM does": the map's <code>GET_INDEX_OR</code> is the VM's), and the dict's map lookups are the top of the profile; a set's probe loop is the VM's, and the loop calling <code>add</code> has no native code. Both are with the emitter session, with repros (<code>xfer/sets/a.ww</code>: a set like PySet; <code>xfer/maps/a.ww</code>: 300,000 lookups and stores in 41.5 ms, as Snippy's dicts section). Of str dicts' 85 ms, making the words is 27 (part 11's) and counting them 47 (CPython 7.5).</p>
 <p>Tried and taken out again, as they gained nothing: <code>get</code> and <code>has</code> looking in the map themselves; <code>find</code>'s loop over a hash's entries moved to a function of its own (so that <code>find</code> has no loop); a <code>for</code> loop calling its iterator's <code>next</code> with no <code>pyNext</code> between.</p>
 <p>Seen on the way, for WinterWolf itself: <code>for (i, x) in list.withIndex()</code> makes a list of <code>IndexedValue</code>s first (about 130 ns an item; 129 such loops in Snippy's runtime), and <code>StringBuilder.append</code> costs about 95 ns a piece. Written up as <a href="outstanding.html#o-withindex-builder">o-withindex-builder</a>.</p>
+
+<h2 id="ss-part9">Part 9: what was done, and what it showed</h2>
+<p><em>Built 2026-12-04, 0.9.5202</em> (the user: "2 and 1", in one commit with o-withindex-builder). Measured on this PC against 0.9.5198.</p>
+<ul>
+<li><strong>Keys of one plain kind.</strong> Where the keys are all ints, all floats with no NaN, or all strs, the list is sorted by WinterWolf's own stable sort, which orders them as Python does: strs by their code points (a string's units are as wide as its widest character), -0.0 and 0.0 equal. With no key, the items themselves are sorted (<code>sort()</code>); reversed, as CPython does it, reversed, sorted and reversed again, so that equal items keep their order. With a key, the items are sorted by the keys worked out (<code>sortByKeys</code>, below). Any other keys (a bool, a big int, ints and floats mixed, a NaN, tuples, objects) are sorted as before, by <code>pyLtB</code>.</li>
+<li><strong><code>sortByKeys</code>, new in std.</strong> <code>list.sortByKeys(keys[, descending])</code>: as <code>sortBy</code>, with the keys given where they are worked out already, nothing called for an item or a comparison. Int keys, and float keys with no NaN, are sorted side by side with their places (a pair each), the place deciding between equal keys: 200,000 ints 21 ms by positions read through the keys, 15 so. <code>tests/sort_by_keys.ww</code>.</li>
+<li><strong>The key called at once.</strong> A key that is a def or a lambda of one plain parameter (<code>PyFunction1</code> with a simple spec) has its code called for each item, as its <code>call1</code> would, with no <code>pyCall1</code> between: the key's 200,000 calls 27 ms to 7.</li>
+</ul>
+<p><code>tests/snippy_programs/run/sorting_quick.py</code> holds the edges against CPython 3.14: ints at the edges, floats with -0.0, 0.0 and infinities each way round, strs past the BMP and around the surrogates, ties with a key and reversed, keys the long way (ints and floats mixed, big ints, bools, tuples, a NaN, str subclasses, <code>__lt__</code>), the errors of keys that do not compare, keys from every kind of callable (a def with a default, a builtin, a bound method, a callable object, <code>cmp_to_key</code>, keyword-only parameters), a key that raises (the list as it was).</p>
+<div class="table"><table>
+<tr><th>Piece (200,000 ints)</th><th>CPython</th><th>0.9.5198</th><th>Part 9</th><th>Part 9 &divide; CPython</th></tr>
+<tr><td><code>sorted(xs)</code></td><td>9.0</td><td>196</td><td>12.7</td><td>1.4&times;</td></tr>
+<tr><td><code>sorted(xs, key=lambda v: -v)</code></td><td>17.4</td><td>223</td><td>22.6</td><td>1.3&times;</td></tr>
+<tr><td><code>xs.sort()</code></td><td>8.6</td><td>193</td><td>12.3</td><td>1.4&times;</td></tr>
+<tr><td>the sorting section</td><td>34.5</td><td>435</td><td>51.3</td><td>1.5&times;</td></tr>
+</table></div>
+<p>(ms, best of five for the pieces, of three for the section.) <strong>Gate:</strong> met (51.3 ms against 68).</p>
 
 <h2 id="ss-questions">Questions for the user</h2>
 <p>Each comes with a recommendation and the reason for it.</p>

@@ -707,13 +707,55 @@ internal fun __pyRoundSpecial(x : any?, n : any?, withN : bool) : any? {
 
 fun pySortList(items : open List<any?>, key : any?, reverse : bool) {
   if (items.size < 2) { return }
-  val keys : List<any?> = key == null ? items.toList() : items.map { pyCall1(key, it) }
+  // A def or a lambda of one plain parameter (part 9): its code called for each item at once, as
+  // its call1 would call it.
+  val keys : List<any?> = key == null ? items.toList()
+                        : key is PyFunction1 and (key as PyFunction1).spec.simple ? items.map((key as PyFunction1).code)
+                        : items.map { pyCall1(key, it) }
+  if (__pySortsPlainly(keys)) {
+    // Keys all ints, all floats with no NaN, or all strs (the Snippy speed plan, part 9): sorted by
+    // WinterWolf's own stable sort, which orders them as Python does (strs by their code points,
+    // -0.0 as 0.0), with nothing called for a comparison. Reversed, ties stay in their order, as
+    // CPython's. With no key the items are their own keys.
+    if (key == null) {
+      if (reverse) {
+        // CPython's way: reversed, sorted, reversed again, so that equal items keep their order.
+        items.reverse()
+        items.sort()
+        items.reverse()
+      } else {
+        items.sort()
+      }
+    } else {
+      items.sortByKeys(keys, reverse)
+    }
+    return
+  }
   // ww's sort (U24): stable, and asking only whether one goes before the other, as CPython's asks
   // only <; reversed, the other way round, ties still in their order.
   val order : open List<int> = items.indices.toOpenList()
   order.sort { i, j -> (reverse ? pyLtB(keys[j], keys[i]) : pyLtB(keys[i], keys[j])) ? -1 : 0 }
   val copy = items.toList()
   for i in 0..<order.size { items[i] = copy[order[i]] }
+}
+
+// Whether sort keys are all ints, all floats with no NaN, or all strs: those WinterWolf compares as
+// Python does. (A bool, a big int, a str subclass's object and the like are none of them.)
+internal fun __pySortsPlainly(keys : List<any?>) : bool {
+  val first = keys[0]
+  if (first is int) {
+    for k in keys { if (!(k is int)) { return false } }
+    return true
+  }
+  if (first is float) {
+    for k in keys { if (!(k is float) or (k as float).isNaN()) { return false } }
+    return true
+  }
+  if (first is string) {
+    for k in keys { if (!(k is string)) { return false } }
+    return true
+  }
+  return false
 }
 
 // min() and max(): of an iterable or of the arguments, with key and default.

@@ -316,6 +316,9 @@ public:
     // grid.indices`, 2 `for (x, y[, value]) in rows.indices2D` (a list of lists), 3 `for cell in grid`;
     // 0 any other.
     int gridLoop(const ForInStmt& loop) const;
+    // `for (i, item) in list.withIndex()` with std's withIndex (2026-12-04): counted through by the
+    // compiler over a copy of the list, as withIndex's own list is one, with nothing made for an item.
+    bool indexedLoop(const ForInStmt& loop) const;
 
     // `Image#` and `x#` (D48): 0 where it is the class of the object x; 1 where it names a class
     // or a built-in type, written in `out`; 2 where it names a class declared inside a function,

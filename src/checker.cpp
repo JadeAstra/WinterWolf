@@ -1037,6 +1037,7 @@ struct Checker::Impl {
     // aside in them, as in a channel's.
     std::unordered_map<const ForInStmt*, bool> protocolLoops;  // true: through the object's iterator()
     std::unordered_map<const ForInStmt*, int> gridLoops;  // Checker::gridLoop
+    std::unordered_set<const ForInStmt*> indexedLoops;  // Checker::indexedLoop
     Type iterationItem(const Type& over, const ForInStmt& loop) {
         // An Iterator, or any object with hasNext() and next(), as Kotlin's convention has it.
         auto itemOf = [&](const Type& t, Type& item) {
@@ -3857,6 +3858,19 @@ struct Checker::Impl {
                     if (f.pattern.empty() && isStd("Grid")) gridLoops[&f] = 3;
                     else if (parts && m != nullptr && !m->safe && m->name == "indices" && isStd("GridCells")) gridLoops[&f] = 1;
                     else if (parts && m != nullptr && !m->safe && m->name == "indices2D" && isStd("ListCells")) gridLoops[&f] = 2;
+                }
+                // `for (i, item) in list.withIndex()`, where withIndex is std's (the one in reach, found
+                // when the call was checked): counted through over a copy of the list (indexedLoop).
+                // 2026-12-04: withIndex made an IndexedValue for each item first, about 130 ns an item.
+                if (silent == 0 && f.pattern.size() == 2 && f.iterable->kind == ExprKind::Call) {
+                    const auto& c = static_cast<const CallExpr&>(*f.iterable);
+                    if (c.args.empty() && c.callee->kind == ExprKind::Member) {
+                        const auto& m = static_cast<const MemberExpr&>(*c.callee);
+                        auto one = extensionCalls.find(&c);
+                        if (!m.safe && m.name == "withIndex" && one != extensionCalls.end() && one->second->name == "withIndex" &&
+                            one->second->unit != nullptr && one->second->unit->prelude)
+                            indexedLoops.insert(&f);
+                    }
                 }
                 // What the body may change is noted for the loop as well as for the function
                 // around (M6.6 part 4): an item is read where it is while the body runs.
@@ -13282,6 +13296,8 @@ int Checker::gridLoop(const ForInStmt& loop) const {
     auto found = impl_->gridLoops.find(&loop);
     return found == impl_->gridLoops.end() ? 0 : found->second;
 }
+
+bool Checker::indexedLoop(const ForInStmt& loop) const { return impl_->indexedLoops.count(&loop) != 0; }
 
 int Checker::protocolLoop(const ForInStmt& loop) const {
     auto found = impl_->protocolLoops.find(&loop);

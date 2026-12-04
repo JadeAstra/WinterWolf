@@ -1027,6 +1027,8 @@ Value itemWhereItIs(VM& vm, ObjList* list, size_t i) {
     return vm.listGet(list, i);
 }
 
+Value sortByKeyList(VM& vm, ObjList* list, const std::vector<Value>& keys, bool descending);
+
 // sortBy { key } and sortByDescending { key } (M6.6 part 3, value-lists.html section 9): each
 // item's key is worked out once, the positions are sorted by the keys, and then each item is
 // moved once, to where it goes, however large it is and however many comparisons there are.
@@ -1042,14 +1044,38 @@ Value sortByKey(VM& vm, Value self, Value selector, bool descending) {
         keys.push_back(vm.call(selector, 1, &item));
     }
     if (list->size() != n) throw vm.runtimeError(Thrown::ConcurrentModificationException, "the list was changed while it was sorted");
+    return sortByKeyList(vm, list, keys, descending);
+}
+
+// The list sorted in place by `keys`, one for each item, worked out already (sortBy's, or
+// sortByKeys's own): positions sorted by them, stably, then each item moved once.
+Value sortByKeyList(VM& vm, ObjList* list, const std::vector<Value>& keys, bool descending) {
+    const size_t n = keys.size();
     std::vector<size_t> order(n), scratch(n);
     for (size_t i = 0; i < n; i++) order[i] = i;
-    bool ints = true;
-    for (const Value& key : keys) ints = ints && key.isInt();
+    bool ints = true, floats = true;
+    for (const Value& key : keys) {
+        ints = ints && key.isInt();
+        floats = floats && key.isFloat() && !std::isnan(key.as.d);
+    }
+    // Ints, or floats with no NaN (2026-12-04): each key and its place kept side by side and sorted
+    // together, the place deciding between equal keys, so that the order is stable and the keys are
+    // read in order (positions sorted by keys read through them took twice as long, 200,000 ints
+    // 21 ms). -0.0 and 0.0 are equal keys, as compareValues has them.
+    auto byPairs = [&](auto key) {
+        using K = decltype(key(keys[0]));
+        std::vector<std::pair<K, size_t>> pairs(n);
+        for (size_t i = 0; i < n; i++) pairs[i] = {key(keys[i]), i};
+        if (descending)
+            std::sort(pairs.begin(), pairs.end(), [](const auto& a, const auto& b) { return b.first < a.first || (!(a.first < b.first) && a.second < b.second); });
+        else
+            std::sort(pairs.begin(), pairs.end(), [](const auto& a, const auto& b) { return a.first < b.first || (!(b.first < a.first) && a.second < b.second); });
+        for (size_t i = 0; i < n; i++) order[i] = pairs[i].second;
+    };
     if (ints) {
-        sortPositions(order, scratch, 0, n, [&](size_t a, size_t b) {
-            return descending ? keys[b].as.i < keys[a].as.i : keys[a].as.i < keys[b].as.i;
-        });
+        byPairs([](const Value& v) { return v.as.i; });
+    } else if (floats) {
+        byPairs([](const Value& v) { return v.as.d; });
     } else {
         sortPositions(order, scratch, 0, n, [&](size_t a, size_t b) {
             return descending ? compareValues(vm, keys[b], keys[a]) < 0 : compareValues(vm, keys[a], keys[b]) < 0;
@@ -1063,6 +1089,18 @@ void registerListMethods(VM& vm) {
     const BuiltinType T = BuiltinType::List;
 
     vm.defineMethod(T, "sortBy", 1, 1, [](VM& vm, Value self, int, Value* args) -> Value { return sortByKey(vm, self, args[0], false); });
+    // sortByKeys(keys[, descending]) (2026-12-04): as sortBy, with the keys given, one for each item,
+    // where they are worked out already; nothing is called for an item or for a comparison.
+    vm.defineMethod(T, "sortByKeys", 1, 2, [](VM& vm, Value self, int argc, Value* args) -> Value {
+        ObjList* list = asList(self);
+        if (!args[0].isObjType(ObjType::List)) throw vm.runtimeError(Thrown::IllegalArgumentException, "sortByKeys takes a list of keys, not " + vm.typeName(args[0]));
+        std::vector<Value> keys = vm.listCopy(asList(args[0]));
+        TempVector keepKeys(vm, keys);
+        if (keys.size() != list->size())
+            throw vm.runtimeError(Thrown::IllegalArgumentException, "sortByKeys: " + std::to_string(keys.size()) + " keys for " + std::to_string(list->size()) + " items");
+        const bool descending = argc > 1 && args[1].isBool() && args[1].as.b;
+        return sortByKeyList(vm, list, keys, descending);
+    });
 
     // replaceAll { it.moved() } (value-lists.html section 9): every item replaced by what the
     // function gives for it. An item of a list of values is handed over where it is, and is
