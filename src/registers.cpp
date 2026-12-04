@@ -1555,6 +1555,12 @@ static void slotsLive(FunctionProto& f, const std::vector<int>& depths, const St
                 falls = false;
                 break;
             case Op::ReturnInit:
+                // The new object in slot 0, then RETURN's top (2026-12-04: a whole init's region, its way out at
+                // RETURN_INIT, nulled the top as read by nothing, and StringBuilder() gave null, toww's first decode).
+                read(0);
+                read(depth - 1);
+                falls = false;
+                break;
             case Op::Jump:
             case Op::Loop:
             case Op::Throw:

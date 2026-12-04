@@ -11227,6 +11227,17 @@ int lastOwn(const FunctionProto& f, const std::unordered_map<uint32_t, int>& ind
         if (auto i = index.find(at); i != index.end()) last = std::max(last, i->second);
     return last;
 }
+// So too a RETURN just after it, which the translator gave no top: its own, as no slow way is a RETURN (2026-12-04,
+// toww's setter EFlags.aux, `set(v) { setBit(AF, v) }`; and a function ending `return -1` after a loop, RanCode's
+// startCovering, or an init's `GET_LOCAL 0, RETURN`: as the head was found with it, the region made without it, a way
+// past its end, refused).
+int lastOwnWithReturn(const FunctionProto& f, const std::vector<Ins>& all, const std::unordered_map<uint32_t, int>& index) {
+    int last = lastOwn(f, index);
+    while (last >= 0 && static_cast<size_t>(last) + 1 < all.size() &&
+           (all[static_cast<size_t>(last) + 1].op == Op::Return || all[static_cast<size_t>(last) + 1].op == Op::ReturnInit))
+        last++;
+    return last;
+}
 // Its whole region's start (functionHead), as an index into `all`, or -1.
 int functionHeadOf(const FunctionProto& f, const std::vector<Ins>& all, const std::unordered_map<uint32_t, int>& index) {
     std::vector<int> loopHeads;
@@ -11318,7 +11329,7 @@ void makeRegionsTimed(FunctionProto& f, const NativeSeen& seen, uint32_t head, s
     std::set<std::pair<int, int>> leftOut;
     if (head == f.nativeCallHead) {
         auto h = index.find(head);
-        const int last = lastOwn(f, index);
+        const int last = lastOwnWithReturn(f, all, index);
         if (h == index.end() || last <= h->second) return;
         // A short loop with none inside it, every instruction one a loop's region does, kept in (2026-12-03,
         // WW_WHOLE_LOOPS=0: none): left out, a callee whose work is such a loop (toww's physMatches, comparing a
@@ -11666,12 +11677,7 @@ bool findLoops(FunctionProto& f) {
             fh++;
             if (static_cast<size_t>(fh) + 1 < all.size() && all[static_cast<size_t>(fh)].op == Op::SetTop) fh++;
         }
-        int last = fh >= 0 ? lastOwn(f, index) : -1;
-        // (A RETURN just after it, which the translator gave no top, is its own too: no slow way is a RETURN. 2026-12-04,
-        // toww's setter EFlags.aux, `set(v) { setBit(AF, v) }`, its body put in place, which had no head.)
-        while (last >= 0 && static_cast<size_t>(last) + 1 < all.size() &&
-               (all[static_cast<size_t>(last) + 1].op == Op::Return || all[static_cast<size_t>(last) + 1].op == Op::ReturnInit))
-            last++;
+        const int last = fh >= 0 ? lastOwnWithReturn(f, all, index) : -1;
         if (fh >= 0 && last > fh) {
             f.nativeCallHead = all[static_cast<size_t>(fh)].at;
             for (int i = fh; i <= last; i++)
