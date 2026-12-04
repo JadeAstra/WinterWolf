@@ -160,6 +160,8 @@ internal class __PyCtx(val scope : PyScope, val parent : __PyCtx?) {
   var gen : string? = null        // the generator's variable, in a generator's body
   var returnLabel : string? = null
   var selfName : string? = null   // the first parameter, for super()
+  // The WinterWolf function this is the body of, where it is a def's own (directCall).
+  var wwFun : string? = null
   var ns : string? = null         // the namespace being filled, in a class body
   // The loops this code is in, innermost last: the flag a break sets where the loop has an else.
   val loops : open List<string?> = []
@@ -178,6 +180,12 @@ class PyTranslator(val tree : PyModule, val scopes : PyScopes, val path : string
   // What goes on the first line, before the module's code: imports, its globals, constants.
   private val prologue : open List<string> = []
   private val hoisted : open Map<string, string> = {:}
+  // The defs in view (the Snippy speed plan, part 3): for each statement list being translated,
+  // innermost last, the plain defs it has made so far, by the variable each binds (directKey),
+  // each with its WinterWolf function, the variable that holds the function the def made, and its
+  // parameters' count. A call of the variable that gives just that many arguments by position
+  // calls the WinterWolf function itself while the variable holds what the def made.
+  private val defsInView : open List<open Map<string, Triple<string, string, int>>> = []
   // The Snippy files it imports, each by the name WinterWolf's import gives it.
   private val imports : open Map<string, string> = {:}
   // The Python names of the bodies made as lambdas (class bodies, decorated functions, generator
@@ -642,10 +650,76 @@ class PyTranslator(val tree : PyModule, val scopes : PyScopes, val path : string
   // ---- Statements ----
 
   private fun body(list : List<PyStmt>) {
+    defsInView.add({:})
     for s in list {
       goTo(startLine(s))
       stmt(s)
     }
+    defsInView.removeAt(defsInView.size - 1)
+  }
+
+  // The variable a name read or bound here is, as a key of defsInView; null where its def's
+  // function is not called directly (a class's namespace, code a running program compiles).
+  private fun directKey(name : string) : string? {
+    if (codeMode != null) { return null }
+    val r = cx.scope.resolve(name)
+    return when (r.kind) {
+      PyRefKind.Global -> name in globalNames ? "g:" + name : null
+      PyRefKind.Local, PyRefKind.Free -> r.scope == null or r.ww!!.startsWith("k_") ? null : r.ww!! + "@" + r.scope!!.id
+      PyRefKind.ClassName -> null
+    }
+  }
+
+  // An argument whose code may be written twice, once for each way of calling (directCall): no
+  // call, nothing that makes a function or suspends.
+  private fun repeatable(e : PyExpr) : bool => when (e) {
+    is PyName -> true
+    is PyConstant -> true
+    is PyBinOp -> repeatable(e.left) and repeatable(e.right)
+    is PyUnaryOpExpr -> repeatable(e.operand)
+    else -> false
+  }
+
+  // A call of `name` that calls its def's WinterWolf function itself, where a plain def of it with
+  // that many parameters is in view (the Snippy speed plan, part 3); null where none is. The
+  // variable is compared with what the def made before the arguments are worked out, as Python
+  // works out what it calls first; any other value is called as before.
+  private fun directCall(c : PyCall, name : string) : string? {
+    if (annFr != null or typeOverride.any { name in it.keys }) { return null }
+    val key = directKey(name)
+    if (key == null) { return null }
+    var found : Triple<string, string, int>? = null
+    var i = defsInView.size - 1
+    while (i >= 0 and found == null) {
+      found = defsInView[i][key!!]
+      i -= 1
+    }
+    if (found == null or found!!.third != c.args.size) { return null }
+    val ww = found!!.first
+    val made = found!!.second
+    val count = found!!.third
+    val raw = cx.scope.resolve(name).ww!!
+    val fn = ex(c.func)
+    val args = c.args.map { ex(it) }
+    val callAs = { f : string, a : List<string> ->
+      count <= 4 ? "pyCall$count($f${a.map { ", " + it }.join("")})" : "pyCallKw($f, pyNewList([${a.join(", ")}]), [])"
+    }
+    var size = 0
+    for a in args { size += a.size }
+    // A call of the function it is in is kept from being a call of itself to ww (pyDo): ww would
+    // make `return f(n + 1)` a loop (D29), and Python's recursion runs out of stack.
+    val direct = { a : List<string> -> cx.wwFun == ww ? "pyDo { $ww(${a.join(", ")}) }" : "$ww(${a.join(", ")})" }
+    if (c.args.all { repeatable(it) } and size < 400) {
+      return "($raw === $made ? ${direct(args)} : ${callAs(fn, args)})"
+    }
+    val id = next()
+    val names : open List<string> = []
+    for k in 0..<args.size { names.add("a${k}_$id") }
+    val sb = StringBuilder()
+    sb.append("pyDo { val d$id = $raw === $made; val f$id : any? = d$id ? null : $fn; ")
+    for (k, a) in args.withIndex() { sb.append("val ${names[k]} : any? = $a; ") }
+    sb.append("d$id ? ${direct(names)} : ${callAs("f$id", names)} }")
+    return sb.toString()
   }
 
   // The line a statement starts on: a decorated one's first decorator's.
@@ -1234,8 +1308,15 @@ class PyTranslator(val tree : PyModule, val scopes : PyScopes, val path : string
     if (decorators.isEmpty()) {
       // A local function, named for the traceback: f12_name.
       val ww = (f.isGenerator or f.isCoroutine ? "m" : "f") + "${id}_${pyMangle(s.name)}"
+      // Called directly where it is in view (directCall), with its parameters all given by position.
+      val key = many or s.args.vararg != null or s.args.kwarg != null or s.args.kwonlyargs.isNotEmpty() ? null : directKey(s.name)
+      if (key != null) {
+        emit("var k$id : any? = pyNoDef")
+        defsInView[defsInView.size - 1][key!!] = Triple(ww, "k$id", ps.size)
+      }
       open("fun $ww(${paramText(f, ps, many)}) : any?")
       cx = inner
+      if (!f.isGenerator and !f.isCoroutine) { cx.wwFun = ww }
       for p in ps { cx.sure.add(p.arg) }
       if (ps.isNotEmpty()) { cx.selfName = f.wwName(ps[0].arg) }
       functionBody(s, f, ps, many, id, sp, null)
@@ -1246,6 +1327,10 @@ class PyTranslator(val tree : PyModule, val scopes : PyScopes, val path : string
       if (annotate != null) { made = "pyAnnotate($made, $annotate)" }
       if (tpVars.isNotEmpty()) { made = "pyTypeParamsOf($made, $tpList)" }
       if (doc != null) { made = "pyDoc($made, ${wwString(doc!!)})" }
+      if (key != null) {
+        emit("k$id = $made")
+        made = "k$id"
+      }
       emit(store(s.name, made))
       return
     }
@@ -1930,6 +2015,10 @@ class PyTranslator(val tree : PyModule, val scopes : PyScopes, val path : string
       val a = f as PyAttribute
       val rest = c.args.map { ", " + ex(it) }.join("")
       return "pyCallM${c.args.size}S(${ex(a.value)}, ${site(a.attr)}$rest)"
+    }
+    if (plain and f is PyName) {
+      val direct = directCall(c, (f as PyName).id)
+      if (direct != null) { return direct!! }
     }
     return callOf(c, ex(f))
   }

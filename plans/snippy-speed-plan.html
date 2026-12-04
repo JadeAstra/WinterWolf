@@ -99,6 +99,7 @@ td.num, th.num { text-align: right; white-space: nowrap; font-variant-numeric: t
 <li><a href="#ss-stress">The GC-stress tests</a></li>
 <li><a href="#ss-part1">Part 1: what was done, and what it showed</a></li>
 <li><a href="#ss-part2">Part 2: what was done, and what it showed</a></li>
+<li><a href="#ss-part3">Part 3: what was done, and what it showed</a></li>
 <li><a href="#ss-questions">Questions for the user</a></li>
 </ul>
 </nav>
@@ -206,6 +207,24 @@ td.num, th.num { text-align: right; white-space: nowrap; font-variant-numeric: t
 </table></div>
 <p>(ms, best of three, each section in a process of its own; the other sections the same as 0.9.5166's or up to 8% quicker.) <strong>Gate met:</strong> the int loop 2.6 times as fast, the float loop 3.0 times. Under GC stress, alone (<code>gcm/pertest.sh</code>): <code>snippy_run_2</code> 189 s to 92, <code>snippy_built</code> 136 to 135, <code>snippy_scripts_7</code> 55 to 51; <code>snippy_lib</code> 67 to 83 and <code>snippy_built_lib</code> 65 to 73 (the builtins' tests, whose operators are mostly on objects and strs: the longer translated code read and the tests failing over to the call), all well within the 600 s limit.</p>
 <p>The made source is longer, so programs built from it might take longer to compile: on the Fedora VM <code>snippy_built</code> and <code>snippy_built_2</code> went past 120 s at four at once and passed alone, while a whole suite of another session's ran on this PC, whose processors the VM's are. On the AMD, quiet, one at a time, the two took 213 and 211 s with 0.9.5166 and 211 and 212 s with part 2: no difference. A run of the five ways is no slower; the load was the other suite's.</p>
+
+<h2 id="ss-part3">Part 3: what was done, and what it showed</h2>
+<p><em>Built 2026-12-03.</em> Measured on this PC against 0.9.5182.</p>
+<ul>
+<li><strong>A def's own function called where it is in view.</strong> A plain def (no decorator, no <code>*args</code>, <code>**kwargs</code> or keyword-only parameters, at most six parameters, not in a class body) keeps what it made in a variable of its own beside its WinterWolf function: <code>var k1 : any? = pyNoDef; fun f1_f(v_a : any?, v_b : any?) ... ; k1 = pyDef2(f1_f, ...); g_f = k1</code>. A later call of the name that gives exactly that many arguments by position, nothing by name or spread, is <code>(g_f === k1 ? f1_f(s, i) : pyCall2(pyG(g_f, "f"), s, i))</code>: while the name holds what the def made, its function is called with no layers between (no <code>pyG</code>, no <code>call2</code>, no spec checked); anything else (another value, None, a name deleted or not yet bound) is called as before, with the same errors. Self-recursion (<code>fib</code> calling <code>fib</code>), a nested def called by the function around it, and a module's functions calling those defined above them all qualify.</li>
+<li><strong>Where it is in view.</strong> The translator keeps the defs made so far in each statement list it translates, innermost last, each under the variable it binds (a global, or a local or free variable of the function that binds it); a call looks for its name's variable there. So a call is direct only where ww can name the function: after its def, in the same block or one inside it. A function that calls one defined below it (<code>main</code> above its helpers) still calls through the layers.</li>
+<li><strong>Python's order kept.</strong> What is called is looked up before the arguments are worked out: the check comes first, and the fallback reads the name again before its arguments, so a name not bound is a NameError before any argument runs, and an argument that binds the name to something else does not change what this call calls. Arguments that are names, constants and operators on them are written in both branches; anything else (a call, a lambda, a walrus) is worked out once inside <code>pyDo</code> after the check.</li>
+<li><strong>A call of itself is not made a loop.</strong> ww makes <code>return f(n + 1)</code> inside <code>f</code> a loop (D29), which would take Python's RecursionError away (<code>def forever(n): return forever(n + 1)</code> ran for ever). A direct call of the function it is in is written inside <code>pyDo { }</code>, which ww does not see as a call of itself, and costs nothing.</li>
+<li><strong>Generators and coroutines</strong> are called the same way: their function makes the generator or coroutine, as <code>call</code> would. <code>tests/snippy_programs/run/direct_calls.py</code> holds the edges against CPython 3.14: a name given another value, None, deleted; the name rebound by an argument; defaults, too many arguments, keywords; nested defs, a def in a loop, a def made again; calls inside arguments; a generator and a coroutine; an unbound local as an argument; a traceback through direct calls; recursion with no end.</li>
+</ul>
+<div class="table"><table>
+<tr><th>Section</th><th>CPython</th><th>Part 2</th><th>0.9.5182</th><th>Part 3</th><th>Part 3 &divide; CPython</th></tr>
+<tr><td>calls</td><td>16.8</td><td>80.4</td><td>74.4</td><td>23.4</td><td>1.4&times;</td></tr>
+<tr><td>recursion</td><td>2.72</td><td>17.6</td><td>17.5</td><td>5.40</td><td>2.0&times;</td></tr>
+<tr><td>exceptions</td><td>4.05</td><td>&nbsp;</td><td>108</td><td>100</td><td>25&times;</td></tr>
+</table></div>
+<p>(ms, best of three, each section in a process of its own; the other sections the same as 0.9.5182's.) <strong>Gate met:</strong> calls 3.4 times as fast as after part 2, recursion 3.3 times. Calls in the VM alone (<code>WW_NATIVE_FUNCTIONS=0</code>) take 21 ms: the native region made of <code>f</code> was left at each <code>v_a is int</code> and entered on every call, which made it slower than the VM (25.6 ms with 0.9.5180, 35.8 with 0.9.5181); the emitter session's 0.9.5182 made <code>is int</code> native, and its next piece calls a captured function from native code, so that the loop around the call is native too.</p>
+<p>Left: calls of a function defined below the caller, methods (<code>obj.m(x)</code>, part 4's objects by layout first), keyword calls, and decorated functions all still go through the layers.</p>
 
 <h2 id="ss-questions">Questions for the user</h2>
 <p>Each comes with a recommendation and the reason for it.</p>
