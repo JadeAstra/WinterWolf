@@ -171,6 +171,7 @@ constexpr int kRegionFields = 16;
 // register held its address before), where the steps find its words at offsets built in.
 constexpr int kRegionHomes = 32;
 constexpr int kRegionKept = 16;  // values kept in a region's context (RegionContext::kept)
+constexpr int kRegionTries = 4;  // try blocks a call native code makes notes as open (RegionContext::tryAt)
 constexpr int kRegionKeptMaking = 4;  // of them, those an object's making uses as it is made
 // A frame a call from native code to native code left in (emitter plan part 6): where a callee left
 // for the VM, its caller leaves too, and each keeps here the frame the VM is to have for the one it
@@ -230,6 +231,11 @@ struct RegionContext {
     // one word, which a call native code makes itself copies (2026-12-02: part 11's eight words more, one by one,
     // made a million calls 1.5 ms slower; with these here a call copies 9 words, 16 before part 11).
     const RegionShared* shared;
+    // A whole function's region run as a call native code made (no VM frame of its own, 2026-12-03: toww's executeOp):
+    // the try blocks it is inside, each its stack's top (high 32 bits) and its catch block in the run code (low 32), for
+    // VM::pushLeftFrames to push as the VM's where it leaves; zero as each call starts (ncall, ncallv).
+    uint64_t tries;
+    uint64_t tryAt[kRegionTries];
 };
 // What every region of a VM reads through its context's `shared`, kept by the VM (VM::regionShared_), the pool set
 // for the thread it runs on as a region starts. Each byte's value over 255.0, a / 255.0 as a double (unitTable),

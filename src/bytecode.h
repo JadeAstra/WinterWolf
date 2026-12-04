@@ -933,6 +933,10 @@ struct FunctionProto {
     // caller's region at a call of it. Set as that region is made (where part 6's calls may enter
     // it), read as callers' regions are made; both under native::bodyLock (regions.cpp).
     std::shared_ptr<const native::ssa::Region> nativeBody;
+    // Functions whose whole regions were made calling this one while it had neither its body nor code of its own
+    // (2026-12-03, toww's executeOp, made just before the getter it calls, its build asked for next): made again once
+    // when its body is described (VM publishFunction). Under native::bodyLock too.
+    std::vector<FunctionProto*> nativeBodyWaiters;
     std::vector<uint32_t> nativeReturns;
     struct NativeRegion {
         uint32_t head;
@@ -1231,6 +1235,8 @@ extern std::unique_ptr<NativeSeen> (*takeNativeSeen)(const FunctionProto& f, con
 // program held as they were asked for (`seen`: the frame's slots say what its lists hold, a
 // guess the regions check). Reads nothing the program may change meanwhile.
 extern void (*makeNativeRegions)(FunctionProto& f, const NativeSeen& seen, uint32_t head, std::vector<FunctionProto::NativeRegion>& made);
+// The functions waiting for `f`'s body (FunctionProto::nativeBodyWaiters), taken where it has one now; none else.
+extern std::vector<FunctionProto*> (*takeNativeBodyWaiters)(FunctionProto& f);
 // The builds of a program's functions dropped as it ends (vm.cpp's builder; null where none).
 extern void (*dropNativeBuildsOf)(const std::vector<std::unique_ptr<FunctionProto>>& owned);
 

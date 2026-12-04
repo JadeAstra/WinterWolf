@@ -1,0 +1,97 @@
+// A function with try blocks called from a loop's native code (2026-12-03, toww's executeOp): its whole region does
+// the try itself, each block noted in its region's context, and where the callee leaves (a call the VM makes, a throw)
+// the VM's frames rebuilt with those blocks, so what is thrown is caught by the right catch block: thrown by a callee
+// the VM calls, by the body itself, inside nested blocks, after a call the VM made inside the block. Bool fields
+// written in native code (`jumped = false`), and a getter too small for code of its own, its body described only after
+// its caller's region was made (that region made again to put it in place).
+class Fault(message : string) : Exception(message)
+class Other(message : string) : Exception(message)
+
+abstract class Op {
+  abstract fun run(m : Machine) : int throws Fault
+  // Too small for code of its own: its body put in place by callers.
+  val blocked : bool
+    get() => false
+}
+class Add(val k : int) : Op() {
+  override fun run(m : Machine) : int => m.acc + k
+}
+class Fail(val every : int) : Op() {
+  override fun run(m : Machine) : int {
+    if m.acc % every == 0 { throw Fault("at ${m.acc}") }
+    return m.acc * 3 % 1000
+  }
+}
+class Jump(val to : int) : Op() {
+  override val blocked : bool
+    get() => true
+  override fun run(m : Machine) : int {
+    m.jumped = true
+    return to
+  }
+}
+// One the VM calls (a string made), inside the block.
+class Named(val name : string) : Op() {
+  override fun run(m : Machine) : int => "${name}${m.acc}".size + m.acc
+}
+
+class Machine {
+  var acc = 1
+  var jumped = false
+  var faults = 0
+  var others = 0
+  var blocks = 0
+
+  fun step(op : Op) : int {
+    var result = 0
+    try {
+      jumped = false
+      acc = op.run(this)
+      if jumped {
+        result = 2
+      } else if !op.blocked {
+        result = 1
+      } else {
+        result = 3
+      }
+      if acc > 600 {
+        try {
+          if acc % 3 == 0 { throw Other("three") }
+          acc -= 300
+        } catch (e : Other) {
+          others += 1
+          acc = acc % 100
+        }
+      }
+    } catch (e : Fault) {
+      faults += 1
+      acc = acc + 11
+      result = 4
+    } finally {
+      blocks += 1
+    }
+    return result
+  }
+}
+
+fun run(m : Machine, ops : open List<Op>) : int {
+  var sum = 0
+  for i in 0..<20000 {
+    val op = ops[i % ops.size]
+    var mix = i
+    mix = (mix * 31 + 1) % 1009
+    mix = (mix * 31 + 2) % 1009
+    sum += m.step(op) * 10 + mix % 5
+    if m.jumped { sum += 1 }
+  }
+  return sum
+}
+
+val ops : open List<Op> = [Add(3), Add(7), Fail(5), Add(11), Jump(40), Add(2), Fail(13), Named("x")]
+val m = Machine()
+var total = 0
+for pass in 0..<6 {
+  total += run(m, ops)
+  ops[pass % ops.size] = pass % 2 == 0 ? Add(pass + 1) : Fail(pass + 4)
+}
+print(total, m.acc, m.faults, m.others, m.blocks)   // expect: 1652398 106 2504 2496 120000

@@ -962,6 +962,7 @@ STEP(ncall) {
     e.store(callee(offsetof(RegionContext, upvalues)), r9);
     e.alu32(Enc::Xor, r9, r9);
     e.store(callee(offsetof(RegionContext, places)), r9);
+    e.store(callee(offsetof(RegionContext, tries)), r9);
     e.dec(rdx);
     e.store(callee(offsetof(RegionContext, callsLeft)), rdx);
     // Counted (how often a callee leaves is weighed against it: VM::pushLeftFrames).
@@ -1114,6 +1115,7 @@ STEP(ncallv) {
     e.store(at(r10, static_cast<int32_t>(offsetof(RegionContext, upvalues))), r9);
     e.alu32(Enc::Xor, r9, r9);
     e.store(at(r10, static_cast<int32_t>(offsetof(RegionContext, places))), r9);
+    e.store(at(r10, static_cast<int32_t>(offsetof(RegionContext, tries))), r9);
     e.dec(rdx);
     e.store(at(r10, static_cast<int32_t>(offsetof(RegionContext, callsLeft))), rdx);
     e.load(r9, place(offsetof(CallTableEntry, made)));
@@ -2344,6 +2346,45 @@ STEP(getg) {
     e.storeupd(slotAt(st.slot2), xmm(14));
     return true;
 }
+// `x is int` and its kin (as steps.cpp's iskind): the flag set where slot st.slot's value is of type st.ki.
+STEP(iskind) {
+    const int64_t type = st.ki & 0x7F;
+    if (type < 1 || type > 5) {
+        callStep(e, st, p);
+        return true;
+    }
+    const int done = e.label(), yes = e.label();
+    e.alu32(Enc::Xor, kFlag, kFlag);
+    if ((st.ki & 0x80) != 0) {
+        e.cmpByteImm(slotAt(st.slot), Lay::kKindNull);
+        e.jump(E, local(yes));
+    }
+    if (type == 4) {
+        e.cmpByteImm(slotAt(st.slot), Lay::kKindObj);
+        e.jump(NE, local(done));
+        e.load(kScratch, slotAt(st.slot, 8));
+        e.cmpByteImm(at(kScratch, Lay::kObjType), Lay::kTypeString);
+        e.jump(E, local(yes));
+    } else {
+        if (type == 1 || type == 3) {
+            e.cmpByteImm(slotAt(st.slot), Lay::kKindInt);
+            e.jump(E, local(yes));
+        }
+        if (type == 2 || type == 3) {
+            e.cmpByteImm(slotAt(st.slot), Lay::kKindFloat);
+            e.jump(E, local(yes));
+        }
+        if (type == 5) {
+            e.cmpByteImm(slotAt(st.slot), Lay::kKindBool);
+            e.jump(E, local(yes));
+        }
+    }
+    e.jump(local(done));
+    e.bind(yes);
+    e.movImm32(kFlag, 1);
+    e.bind(done);
+    return true;
+}
 // The flag = whether slot ww_slot holds an object of exactly the class global ww_ki holds.
 STEP(clsflag) {
     const int done = e.label();
@@ -3108,7 +3149,7 @@ constexpr Family kFamilies[] = {
     {"hsetni16s", hsetni16s}, {"hsetni16u", hsetni16u}, {"hsetni32s", hsetni32s}, {"hsetni32u", hsetni32u},
     {"hsetwb", hsetwb}, {"hsetwi", hsetwi}, {"hsizew", hsizew}, {"hvalpb", hvalpb}, {"hvalpf", hvalpf}, {"hvalph", hvalph},
     {"hvalpi", hvalpi}, {"hvalpw", hvalpw}, {"idxf", idxf}, {"idxfk", idxfk}, {"idxw", idxw}, {"idxwk", idxwk},
-    {"inci", inci}, {"inl", inl}, {"inroom", inroom}, {"isent", isent}, {"isnull", isnull}, {"iterf", iterf}, {"iteri", iteri}, {"iterv", iterv}, {"jeqii", jeqii},
+    {"inci", inci}, {"inl", inl}, {"inroom", inroom}, {"isent", isent}, {"iskind", iskind}, {"isnull", isnull}, {"iterf", iterf}, {"iteri", iteri}, {"iterv", iterv}, {"jeqii", jeqii},
     {"jeqik", jeqik}, {"jfalse", jfalse}, {"jgeii", jgeii}, {"jgtfk", jgtfk}, {"jlefk", jlefk}, {"jneii", jneii},
     {"jneqff", jneqff}, {"jneqfk", jneqfk}, {"jneqii", jneqii}, {"jneqik", jneqik}, {"jngeff", jngeff},
     {"jngefk", jngefk}, {"jngeii", jngeii}, {"jngeik", jngeik}, {"jngtff", jngtff}, {"jngtfk", jngtfk},

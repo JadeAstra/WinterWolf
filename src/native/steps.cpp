@@ -103,13 +103,16 @@ struct Ctx {  // native.h's RegionContext, its words typed as the steps read the
     StepRegisters regs;
     uint64_t kept[32];
     const Shared* shared;
+    uint64_t tries;
+    uint64_t tryAt[4];
 };
 static_assert(sizeof(Ctx) == sizeof(RegionContext) && offsetof(Ctx, t) == offsetof(RegionContext, t) &&
                   offsetof(Ctx, globals) == offsetof(RegionContext, globals) && offsetof(Ctx, upvalues) == offsetof(RegionContext, upvalues) &&
                   offsetof(Ctx, leftCount) == offsetof(RegionContext, leftCount) && offsetof(Shared, fitsField) == offsetof(RegionShared, fitsField) && offsetof(Shared, units) == offsetof(RegionShared, units) && offsetof(Ctx, regs) == offsetof(RegionContext, regs) && offsetof(Ctx, kept) == offsetof(RegionContext, kept) &&
                   offsetof(Ctx, shared) == offsetof(RegionContext, shared) && sizeof(Shared) == sizeof(RegionShared) &&
                   offsetof(Shared, textHash) == offsetof(RegionShared, textHash) && offsetof(Shared, fieldSeen) == offsetof(RegionShared, fieldSeen) &&
-                      offsetof(Shared, fitsType) == offsetof(RegionShared, fitsType) && offsetof(Shared, tryEnd) == offsetof(RegionShared, tryEnd),
+                      offsetof(Shared, fitsType) == offsetof(RegionShared, fitsType) && offsetof(Shared, tryEnd) == offsetof(RegionShared, tryEnd) &&
+                      offsetof(Ctx, tries) == offsetof(RegionContext, tries) && kRegionTries == 4,
               "steps.cpp's Ctx is native.h's RegionContext");
 
 // The frame a step runs on: its slots, its own constants, and the registers as the region left
@@ -1973,15 +1976,43 @@ STENCIL(istyp) {
     i9 = word<const uint8_t*>(v.p + kInstClass) == cls.p || ctx->shared->fitsType(ctx->vm, &v, ww_ki, cls.p);
     NEXT;
 }
-// TRY_BEGIN in a loop's region (2026-12-03): the VM's catch block pushed (RegionShared::tryBegin), its stack's top
-// ww_slot slots past the frame's start, its code at ww_ki in the run code; the VM's where the VM's top frame is not this.
+// `x is int` and its kin (2026-12-03, Snippy's `v_a is int and v_b is int ? v_a + v_b : ...`, which left each time): the
+// flag = slot ww_slot's value is of type ww_ki, as the VM's matchesType finds: int (1), float (2), number (3), string
+// (4), bool (5); null where the type takes it (bit 0x80).
+STENCIL(iskind) {
+    const Slot& v = *slotAt(base);
+    if (v.kind == kKindNull) {
+        i9 = (ww_ki & 0x80) != 0;
+        NEXT;
+    }
+    switch (ww_ki & 0x7F) {
+        case 1: i9 = v.kind == kKindInt; break;
+        case 2: i9 = v.kind == kKindFloat; break;
+        case 3: i9 = v.kind == kKindInt || v.kind == kKindFloat; break;
+        case 4: i9 = v.kind == kKindObj && v.p[kObjType] == kTypeString; break;
+        case 5: i9 = v.kind == kKindBool; break;
+        default: EXIT;
+    }
+    NEXT;
+}
+// TRY_BEGIN (2026-12-03): the VM's catch block pushed (RegionShared::tryBegin), its stack's top ww_slot slots past the
+// frame's start, its code at ww_ki in the run code, where the VM's top frame is the region's; else (a call native code made)
+// noted in the context.
 STENCIL(trybeg) {
-    if (!ctx->shared->tryBegin(ctx->vm, base.s, ww_slot, ww_ki)) EXIT;
+    if (ctx->shared->tryBegin(ctx->vm, base.s, ww_slot, ww_ki)) NEXT;
+    // (A whole function's region run as a call native code made, 2026-12-03: noted in its context, for VM::pushLeftFrames
+    // to push as the VM's catch block where it leaves inside; past four, the VM's, which it leaves for.)
+    const uint64_t open = ctx->tries;
+    if (open >= 4 || ww_slot < 0 || ww_slot > 0xFFFF) EXIT;
+    ctx->tryAt[open] = (static_cast<uint64_t>(ww_slot) << 32) | static_cast<uint32_t>(ww_ki);
+    ctx->tries = open + 1;
     NEXT;
 }
 // TRY_END: the frame's last catch block taken off (RegionShared::tryEnd), as trybeg's.
 STENCIL(tryend) {
-    if (!ctx->shared->tryEnd(ctx->vm, base.s)) EXIT;
+    if (ctx->shared->tryEnd(ctx->vm, base.s)) NEXT;
+    if (ctx->tries == 0) EXIT;  // (none noted: the VM's)
+    ctx->tries--;
     NEXT;
 }
 // KeepLocal where slot ww_slot is in memory: nothing, unless it holds a Ref to a place of the
@@ -2348,6 +2379,16 @@ STENCIL(setpv) {
     const Slot& v = *slot2At(base);
     if (at == nullptr || (seen & 0xFFFF) != 0 || v.kind == kKindRef || v.kind == kKindUndefined) EXIT;
     std::memcpy(at, &v, sizeof(Slot));
+    NEXT;
+}
+// A bool written to a field (2026-12-03, toww's `jumped = false`), as the VM's quick SetProp writes one: kept as its
+// payload alone (1 or 0) or as a value typed bool, as setpi writes an int; slot ww_slot2's value a bool, else the VM's.
+STENCIL(setpb) {
+    const Slot& v = *slot2At(base);
+    if (v.kind != kKindBool) EXIT;
+    uint8_t b;
+    std::memcpy(&b, &v.i, 1);
+    if (!setNumberField((*slotAt(base)), base, kKindBool, 5 /* kTypeBool */, b != 0 ? 1 : 0)) EXIT;
     NEXT;
 }
 // A field of a class's type written whole (2026-12-03, toww's `prevOp = op`), which the VM checks each time (no

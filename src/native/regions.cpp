@@ -1101,9 +1101,19 @@ struct Region {
         else calls[i] = call;
         // Its body put in place (emitter plan part 7), where the callee's whole region was taken by the
         // SSA tier: the call's check, then the body, in place of the call.
-        if (bodiesOn()) {
-            std::lock_guard<std::mutex> hold(bodyLock);
-            if (p.nativeBody != nullptr) bodies[call] = p.nativeBody;
+        bodyOf(p, call);
+    }
+    // A callee's body, kept for the call (emitter plan part 7); where it has neither that nor code of its own yet (its
+    // build asked for after this one's, 2026-12-03, toww's executeOp and its getter `isFallthroughBlocked`, a body
+    // alone: each call the VM's), this whole function noted as waiting, made again once its body is described.
+    void bodyOf(FunctionProto& p, native::CallInfo* call) {
+        if (!bodiesOn()) return;
+        std::lock_guard<std::mutex> hold(bodyLock);
+        if (p.nativeBody != nullptr) {
+            bodies[call] = p.nativeBody;
+        } else if (function && &p != &f && std::atomic_ref<void*>(p.nativeCallCode).load(std::memory_order_acquire) == nullptr) {
+            FunctionProto* const self = const_cast<FunctionProto*>(&f);
+            if (std::find(p.nativeBodyWaiters.begin(), p.nativeBodyWaiters.end(), self) == p.nativeBodyWaiters.end()) p.nativeBodyWaiters.push_back(self);
         }
     }
     // A property read whose object's class has a getter of that name (2026-12-03, toww's `op.kind` and `flags.value`,
@@ -1165,10 +1175,7 @@ struct Region {
         }
         if (calls.count(i) != 0) chains[i].push_back(call);  // (another class's getter: 7.3)
         else calls[i] = call;
-        if (bodiesOn()) {
-            std::lock_guard<std::mutex> hold(bodyLock);
-            if (p.nativeBody != nullptr) bodies[call] = p.nativeBody;
-        }
+        bodyOf(p, call);
     }
     const ObjClass* madeValue(const State& s, int callee, int argc, int i) const {
         const Value* v = knownValue(s, callee);
@@ -1937,6 +1944,9 @@ struct Region {
             l.slot = slot;
             if (w == kMem) continue;  // in its slot already
             if (w == kCopy || w == kCopyI || w == kCopyF) {
+                // (A copy meeting the slot as entered (a call's result, 2026-12-03: toww's executeOp, `bus.paging ?
+                // bus.peekTranslate(linearAddr) : linearAddr`): written to its slot where the two meet, memorySlots.)
+                if ((k.bits & kEntry) && k.src >= 0 && !memorySlots.count(slot)) wantMemory.insert(slot);
                 if ((k.bits & kEntry) || k.src < 0) refuse("slot " + std::to_string(slot) + ", a copy of " + std::to_string(k.src) + " (" + std::to_string(k.bits) + "), written back on some ways only, at " + std::to_string(at));
                 l.stem = "copyslot";
                 l.slot2 = k.src;
@@ -2084,6 +2094,14 @@ struct Region {
                     // An item read from the list in slot `src`, an int or a byte as that list holds them,
                     // written as a way out writes it (2026-12-03: the colour kernels' `c = cells[i]`).
                     LOp& l = op("storew", {reg}, {reg});
+                    l.slot = slot;
+                    l.slot2 = k.src;
+                    t.kinds[slot] = K{kMem};
+                    continue;
+                }
+                if ((w == kCopy || w == kCopyI || w == kCopyF) && k.src >= 0 && k.src < t.top) {
+                    // A copy of another slot (2026-12-03: toww's executeOp, meeting a call's result): copied, as a way out does.
+                    LOp& l = op("copyslot");
                     l.slot = slot;
                     l.slot2 = k.src;
                     t.kinds[slot] = K{kMem};
@@ -3613,6 +3631,19 @@ struct Region {
                 // null as the type takes it. Anything else (a number, a type not a class) the VM's.
                 const int top = s.top;
                 const uint8_t type = u8(x, 0);
+                // `x is int`, float, number, string or bool (2026-12-03, Snippy's `v_a is int and v_b is int ? v_a + v_b :
+                // ...`, which left its function's region at each, slower than the VM): the value's kind (iskind), no
+                // class above it; one the region holds in a register the VM's, as before.
+                if (const uint8_t t = type & kTypeMask; t == kTypeInt || t == kTypeFloat || t == kTypeNumber || t == kTypeString || t == kTypeBool) {
+                    if ((s.kind(top - 1).bits & (kInt | kFloat | kByte | kBool)) != 0) island();
+                    LOp& l = c.op("iskind");
+                    l.slot = c.objectSlot(top - 1);
+                    l.ki = type;
+                    s.flag = -1;
+                    c.write(top - 1, K{kBool});
+                    c.fall(s);
+                    return;
+                }
                 if ((type & kTypeMask) != kTypeInstance) island();
                 if ((s.kind(top - 2).bits & (kInt | kFloat | kByte | kBool)) != 0) island();
                 LOp& l = c.op("istyp");
@@ -3638,9 +3669,9 @@ struct Region {
                 // each time round): the VM's catch block pushed for the region's frame, and taken off, by the VM
                 // (RegionShared::tryBegin, tryEnd), the VM's own where its top frame is not the region's. What is thrown
                 // inside is thrown by the VM, which every way out leaves to (a call's callee too: it leaves); the catch
-                // block is the VM's. A whole function's region may run as a call native code makes, with no frame of
-                // its own, or be put in place in another function's: the VM's there.
-                if (function) island();
+                // block is the VM's. A whole function's region too (2026-12-03, toww's executeOp, left at each): run as a call
+                // native code makes, with no frame of its own, the try blocks it is inside noted in its context, pushed by the
+                // VM where it leaves (VM::pushLeftFrames). Never put in place in another function's (no step the body's).
                 if (x.op == Op::TryBegin) {
                     if (s.top < 0 || s.top > 0xFFFF) island();
                     LOp& l = c.op("trybeg");
@@ -4121,6 +4152,27 @@ struct Region {
                             c.fall(s);
                             return;
                         }
+                    }
+                    // A bool field (2026-12-03, toww's `jumped = false` in executeOp): its payload alone (kind 1, a
+                    // bool's) or a value typed bool, as the cache's word says, given a value the region holds in
+                    // memory, written as the VM's quick way writes it (setpb, its kind checked); as an int it missed
+                    // each time.
+                    if (seen != 0 && ((seen & 0x80) != 0 ? (seen & 3) == static_cast<uint64_t>(ValueKind::Bool)
+                                                         : (seen & 3) == 0 && ((seen >> 8) & 0xFF) == kTypeBool)) {
+                        int from = u8(x, 2);
+                        K vk = s.kind(from);
+                        if ((vk.bits & kCopies) != 0 && (vk.bits & ~kCopies) == 0 && vk.src >= 0) from = vk.src, vk = s.kind(from);
+                        if (!(vk.bits == kEntry || inMemory(vk))) island();
+                        LOp& l = c.op("setpb");
+                        l.slot = obj;
+                        l.slot2 = from;
+                        l.ki = cache;
+                        l.field = slowName(i32(x, 7), true);
+                        c.leaves(l);
+                        if (a != u8(x, 2)) copyInMemory(c, u8(x, 2), a);
+                        s.top = u8(x, 3);
+                        c.fall(s);
+                        return;
                     }
                     // A value the region knows is no number (an object it made, `h.last = P(i, j)`; null; one
                     // of a class): the VM's (as an int, checked, it missed each round, 2026-12-02).
@@ -5498,9 +5550,9 @@ struct Region {
         for (size_t i = 0; i < ins.size(); i++) {
             if (!in[i].known) continue;
             for (const LOp& l : results[i].ops)
-                if (l.stem == "setpi" || l.stem == "setpf" || l.stem == "setpv" || l.stem == "setpc") {
+                if (l.stem == "setpi" || l.stem == "setpf" || l.stem == "setpv" || l.stem == "setpc" || l.stem == "setpb") {
                     if (l.field == nullptr) return;  // a field not known by its name: none looked at
-                    (l.stem == "setpv" || l.stem == "setpc" ? writtenWhole : written).push_back(l.field);
+                    (l.stem == "setpv" || l.stem == "setpc" || l.stem == "setpb" ? writtenWhole : written).push_back(l.field);
                 }
         }
         auto among = [](const std::vector<const ObjString*>& names, const ObjString* name) {
@@ -8432,7 +8484,7 @@ struct Region {
     // its life is found as any value's is, and what is alive beside it is given another register.
     void markFlag() {
         static const std::set<std::string> writers = {"isnull", "hasi", "hasv", "hask", "setadd", "noflag", "loadflag", "idxbool",
-                                                      "hidxbool", "clsflag", "eqsm", "notflag", "cmpstr", "cmpstrk", "sameobj", "isent", "istyp"};
+                                                      "hidxbool", "clsflag", "eqsm", "notflag", "cmpstr", "cmpstrk", "sameobj", "isent", "istyp", "iskind"};
         static const std::set<std::string> readers = {"jfalse", "jtrue", "notflag", "setbool", "hsetbool", "storeb"};
         const Reg flag{kFlagSlot, CI};
         auto mark = [&](LOp& l) {
@@ -10435,6 +10487,8 @@ bool mayDo(Op op) {
         case Op::CheckReturn:
         case Op::Identical:
         case Op::IsType:
+        case Op::TryBegin:
+        case Op::TryEnd:
         case Op::RGetUpvalue:
         case Op::JumpIfNotClass:
         case Op::RGetGlobal:
@@ -10506,7 +10560,7 @@ bool mayDo(const FunctionProto& f, const Ins& x) {
 // tier may make itself (emitter plan part 6), as a function's. (Not where a function's whole region is
 // to start: there a method's call made a start of many short functions' regions, toww 7% slower.)
 bool mayDoInLoop(const FunctionProto& f, const Ins& x) {
-    return mayDo(f, x) || (x.op == Op::RInvoke && nativeCallsOn()) || x.op == Op::TryBegin || x.op == Op::TryEnd;
+    return mayDo(f, x) || (x.op == Op::RInvoke && nativeCallsOn());
 }
 
 // The loops of a function's run code: each Loop jumping back, with where it jumps.
@@ -10839,6 +10893,9 @@ void makeRegionsTimed(FunctionProto& f, const NativeSeen& seen, uint32_t head, s
             std::vector<std::pair<uint32_t, void*>> ways, behind;
             // A body described for callers alone (emitter plan part 7): kept, no code made.
             if (bodyOnly) {
+                if (static const bool traceBodies = std::getenv("WW_TRACE_CALLS") != nullptr; traceBodies)
+                    std::fprintf(stderr, "body only: %s (prologue %zu, bodies %zu, counting %d)\n", f.name.c_str(), r.prologue.size(), r.bodies.size(),
+                                 r.counting ? 1 : 0);
                 if (r.prologue.empty() && r.bodies.empty() && !r.counting) {
                     auto described = std::make_shared<ssa::Region>(r.forSsa());
                     std::lock_guard<std::mutex> hold(bodyLock);
@@ -11257,8 +11314,18 @@ std::unique_ptr<NativeSeen> takeSeen(const FunctionProto& f, const Value* frame,
     return made;
 }
 
+// The functions whose whole regions were made calling `f` before it had a body (Region::bodyOf), taken where it has
+// one now.
+std::vector<FunctionProto*> takeBodyWaiters(FunctionProto& f) {
+    std::vector<FunctionProto*> waiting;
+    std::lock_guard<std::mutex> hold(bodyLock);
+    if (f.nativeBody != nullptr) waiting.swap(f.nativeBodyWaiters);
+    return waiting;
+}
+
 #if WW_NATIVE
-const bool hooked = (findNativeLoops = &findLoops, makeNativeRegions = &makeRegions, takeNativeSeen = &takeSeen, true);
+const bool hooked = (findNativeLoops = &findLoops, makeNativeRegions = &makeRegions, takeNativeSeen = &takeSeen,
+                     takeNativeBodyWaiters = &takeBodyWaiters, true);
 #endif
 
 }  // namespace

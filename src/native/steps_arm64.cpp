@@ -818,6 +818,7 @@ STEP(ncall) {
     e.movImm(x3, static_cast<int64_t>(reinterpret_cast<intptr_t>(c.upvalues)));
     e.store(callee(offsetof(RegionContext, upvalues)), x3);
     e.store(callee(offsetof(RegionContext, places)), zr);
+    e.store(callee(offsetof(RegionContext, tries)), zr);
     addK(e, x10, x10, -1);
     e.store(callee(offsetof(RegionContext, callsLeft)), x10);
     // Counted (how often a callee leaves is weighed against it: VM::pushLeftFrames).
@@ -972,6 +973,7 @@ STEP(ncallv) {
     e.load(x3, place(offsetof(CallTableEntry, upvalues)));
     e.store(at(x12, static_cast<int32_t>(offsetof(RegionContext, upvalues))), x3);
     e.store(at(x12, static_cast<int32_t>(offsetof(RegionContext, places))), zr);
+    e.store(at(x12, static_cast<int32_t>(offsetof(RegionContext, tries))), zr);
     addK(e, x10, x10, -1);
     e.store(at(x12, static_cast<int32_t>(offsetof(RegionContext, callsLeft))), x10);
     e.load(x3, place(offsetof(CallTableEntry, made)));

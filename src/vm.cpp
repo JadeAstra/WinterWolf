@@ -7683,12 +7683,21 @@ void publishLoop(VM* by, const VM* asker, FunctionProto& f, size_t which, const 
     f.nativeArrivals[which] = was == 3 || was == 6 ? 4 : 2;
 }
 // A whole function's region published (its returns already their own instructions again).
+void wakeBodyWaiters(VM* by, const VM* asker, FunctionProto& f);
 void publishFunction(VM* by, const VM* asker, FunctionProto& f, const std::vector<FunctionProto::NativeRegion>& made) {
+    wakeBodyWaiters(by, asker, f);
     if (made.empty()) return;
     auto list = std::make_unique<std::vector<FunctionProto::NativeRegion>>();
-    if (const auto* now = f.regionsNow.load(std::memory_order_acquire))  // (less those dropped)
+    // (Less those dropped, and those of a way in made again: 2026-12-03, a whole function's made again once a
+    // callee's body was described, wakeBodyWaiters.)
+    auto remade = [&](uint32_t head) {
+        for (const FunctionProto::NativeRegion& m : made)
+            if (m.head == head) return true;
+        return false;
+    };
+    if (const auto* now = f.regionsNow.load(std::memory_order_acquire))
         for (const FunctionProto::NativeRegion& r : *now)
-            if (*r.misses < kNativeMissLimit) list->push_back(r);
+            if (*r.misses < kNativeMissLimit && !remade(r.head)) list->push_back(r);
     list->insert(list->end(), made.begin(), made.end());
     publishCallCode(f, *list);
     retireDropped(f.regionsNow.load(std::memory_order_relaxed), *list, [&] { f.regionsNow.store(list.get(), std::memory_order_release); });
@@ -8261,6 +8270,30 @@ int VM::setForRegion(void* vm, const void* table, const void* key, const void* v
 // in a loop is made at once.
 constexpr uint32_t kNativeCallsFirst = 64;
 
+namespace {
+// Where `f`'s body is now described (a function too small for a region of its own, kept for its callers' regions to
+// put in place), the whole functions whose regions were made calling it before it had one (2026-12-03, toww's
+// executeOp, its build asked for just before its getter's): each made again at its next return, from the frame there,
+// once (as one made again for the classes met, nativeCallsAgain), its region kept meanwhile; the new one takes its
+// place (publishFunction). Under nativeStates.
+void wakeBodyWaiters(VM* by, const VM* asker, FunctionProto& f) {
+    if (takeNativeBodyWaiters == nullptr) return;
+    const std::vector<FunctionProto*> waiting = takeNativeBodyWaiters(f);
+    static const bool traceCalls = std::getenv("WW_TRACE_CALLS") != nullptr;
+    for (FunctionProto* fp : waiting) {
+        const bool again = fp->nativeCallHead != UINT32_MAX && !fp->nativeCallsAgain && fp->nativeCalls == UINT32_MAX && fp->nativeCallDropped == 0;
+        if (traceCalls)
+            std::fprintf(stderr, "body of %s described: %s %s (made again before %d, calls %u, dropped %u)\n", f.name.c_str(), fp->name.c_str(),
+                         again ? "made again" : "not made again", fp->nativeCallsAgain ? 1 : 0, fp->nativeCalls, static_cast<unsigned>(fp->nativeCallDropped));
+        if (!again) continue;
+        fp->nativeCallsAgain = true;
+        fp->nativeCalls = kNativeCallsFirst;
+        const TailFn back = TailTable::nativeReturnEntry();
+        for (uint32_t at : fp->nativeReturns) writeRunWord(by, asker, *fp, at, back);
+    }
+}
+}  // namespace
+
 // A whole function's start, until its region is made: the calls counted, and at the count the
 // function's returns made VM::nativeReturn's, which makes the region (as the frame then says
 // what the function's locals are); the start the instruction's own function again.
@@ -8453,6 +8486,15 @@ void VM::pushLeftFrames(CallFrame*& frame, Value*& base, const uint8_t*& code, c
         ObjClosure* const closure = static_cast<ObjClosure*>(const_cast<void*>(left[k].closure));
         const uint64_t out = left[k].out;
         Value* const at = caller + (out >> native::kOutCallSlot);
+        // (The try blocks it was inside, as its context noted them (2026-12-03): read before its slots move. Not a body put
+        // in place, which has no context of its own.)
+        uint64_t tries[native::kRegionTries];
+        uint64_t open = 0;
+        if (((out >> native::kOutInlined) & 1) == 0 && closure->proto->nativeContextSlot > 0) {
+            const auto* const c = reinterpret_cast<const native::RegionContext*>(static_cast<const Value*>(left[k].base) + closure->proto->nativeContextSlot);
+            open = std::min<uint64_t>(c->tries, native::kRegionTries);
+            for (uint64_t t = 0; t < open; t++) tries[t] = c->tryAt[t];
+        }
         std::memmove(static_cast<void*>(at), left[k].base, ((out >> 32) & 0xFFFF) * sizeof(Value));
         CallFrame& next = frames_[static_cast<size_t>(frameCount_++)];
         next.dropResult = 0;
@@ -8461,6 +8503,8 @@ void VM::pushLeftFrames(CallFrame*& frame, Value*& base, const uint8_t*& code, c
         next.ip = closure->proto->run.data() + static_cast<uint32_t>(out);
         next.base = at;
         caller = at;
+        for (uint64_t t = 0; t < open; t++)
+            handlers_.push_back(Handler{frameCount_ - 1, at + (tries[t] >> 32), closure->proto->run.data() + static_cast<uint32_t>(tries[t])});
     }
     const native::NativeLeft& in = left[0];
     frame = &frames_[static_cast<size_t>(frameCount_ - 1)];
@@ -8584,6 +8628,7 @@ WW_TAIL_FN int VM::nativeEnter(WW_TAIL_PARAMS) {
         regionShared_.pool = objectMemory::threadPool();
         context.shared = &regionShared_;
         context.places = nullptr;
+        context.tries = 0;
         // Calls the region makes itself (emitter plan part 6): no deeper than kNativeCallLevels, nor
         // than the VM's frames left, which a callee that leaves needs one each of; within the stack.
         if (nativeLeft_ == nullptr) nativeLeft_ = std::make_unique<uint64_t[]>((native::kNativeCallLevels + 1) * 3);
