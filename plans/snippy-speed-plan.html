@@ -102,6 +102,8 @@ td.num, th.num { text-align: right; white-space: nowrap; font-variant-numeric: t
 <li><a href="#ss-part3">Part 3: what was done, and what it showed</a></li>
 <li><a href="#ss-part4">Part 4: what was done, and what it showed</a></li>
 <li><a href="#ss-part6">Part 6: what was done, and what it showed</a></li>
+<li><a href="#ss-round2">Round two: where the time goes now</a></li>
+<li><a href="#ss-parts2">Round two: the parts, each with its gate</a></li>
 <li><a href="#ss-questions">Questions for the user</a></li>
 </ul>
 </nav>
@@ -275,6 +277,41 @@ td.num, th.num { text-align: right; white-space: nowrap; font-variant-numeric: t
 <p>Found on the way and mended in the same commit: a program kept in the cache against the libraries ww.exe carries was used again after a <code>lib</code> folder was put beside ww.exe, so that folder's libraries were not used (a live-lib folder's edits were not seen). Since part 1, those carried files are not checked for changes. The cause was a kept entry that did not say where imports looked for libraries. It now does (<code>libraries</code>, the cache's magic 4), so a <code>lib</code> folder put beside ww.exe, or taken away, makes the program again.</p>
 <p>Left: part 5 (the runtime's own speed) was not decided. Keyword calls (18&times; CPython), exceptions (22&times;) and bigints (34&times;) are the furthest behind.</p>
 
+<h2 id="ss-round2">Round two: where the time goes now</h2>
+<p><em>Measured 2026-12-04 on 0.9.5190</em> (after parts 1 to 4 and 6, and the emitter's fixes of the loops they showed). Each section in a process of its own, best of three, ms; <code>--profile</code> of each section for the cause.</p>
+<div class="table"><table>
+<tr><th>Section</th><th>CPython</th><th>ww (sections.ww)</th><th>Snippy</th><th>&divide; CPython</th><th>Where the time goes</th></tr>
+<tr><td>f-strings</td><td>65.5</td><td>54.7</td><td>858</td><td>13&times;</td><td>An int with a spec (<code>{i:>6}</code>) is formatted through a <code>BigInt</code> and its <code>toString</code>: 75% of the samples. Each spec is parsed again at every use.</td></tr>
+<tr><td>str dicts</td><td>20.4</td><td>27.0</td><td>329</td><td>16&times;</td><td><code>"w%d" % n</code>: the <code>%</code> format's quick path takes 60%. The dict's part is small.</td></tr>
+<tr><td>sorting</td><td>33.9</td><td>43.5</td><td>496</td><td>15&times;</td><td>Each comparison is a closure that calls <code>pyLtB</code> on two keys: 85%.</td></tr>
+<tr><td>keyword calls</td><td>11.4</td><td>9.4</td><td>201</td><td>18&times;</td><td>Every call with a keyword goes <code>pyCallKw</code> &rarr; <code>pyBind</code> &rarr; <code>__pyBindKeywords</code>, which matches the names each time: 69%.</td></tr>
+<tr><td>sets</td><td>11.3</td><td>5.9</td><td>176</td><td>16&times;</td><td><code>s.add(x)</code> finds the method by its name at every call (<code>__pyCallM1Other</code>, 38%); <code>in</code> goes through <code>pyContains</code> and <code>pyHash</code>.</td></tr>
+<tr><td>dicts</td><td>14.5</td><td>3.7</td><td>131</td><td>9&times;</td><td>The same for <code>d.get(k, 0)</code>, and <code>d[k] = v</code> through <code>pySetItem</code>.</td></tr>
+<tr><td>lists</td><td>17.4</td><td>1.5</td><td>108</td><td>6&times;</td><td>The same for <code>xs.append(i)</code> (24% in <code>__pyCallM1Other</code>).</td></tr>
+<tr><td>strings</td><td>11.0</td><td>38.9</td><td>104</td><td>10&times;</td><td>The same for <code>out.append</code>, <code>",".join</code>, <code>s.split</code> and the like.</td></tr>
+<tr><td>comprehensions</td><td>12.6</td><td>14.9</td><td>88</td><td>7&times;</td><td>A comprehension's <code>for i in range(...)</code> goes through <code>pyIter</code>/<code>pyNext</code>, where a <code>for</code> statement's is counted in a WinterWolf int (part 2), and its variable is never typed (part 6).</td></tr>
+<tr><td>exceptions</td><td>4.1</td><td>14.0</td><td>85</td><td>21&times;</td><td>1.7 &micro;s a <code>raise</code> and <code>except</code>. Making the <code>ValueError</code> is 0.27 &micro;s of that (a <code>PyExc</code> has fields of class types, made in the VM); the rest is unmeasured so far.</td></tr>
+<tr><td>objects made</td><td>21.1</td><td>0.27</td><td>237</td><td>11&times;</td><td>Making a <code>PyObject</code> takes 150 ns in the VM, a <code>PyExc</code> 270, a <code>PyTuple</code> 70 (WinterWolf objects with fields of class types are not made in native code; shown to the emitter session in part 4).</td></tr>
+<tr><td>generators</td><td>10.7</td><td>121</td><td>155</td><td>14&times;</td><td>The yield itself (94%): the VM's switch between the generator and its reader. ww's own generator takes 121 ms.</td></tr>
+<tr><td>bigints</td><td>0.64</td><td>14.1</td><td>23.4</td><td>37&times;</td><td><code>BigInt</code>'s multiply and add (std), which ww's own section shows too.</td></tr>
+<tr><td>tuples unpacked</td><td>15.6</td><td>28.7</td><td>87</td><td>6&times;</td><td>200,000 tuples made and kept: making them and collecting while they are alive.</td></tr>
+<tr><td>methods, attributes set, closures</td><td>17 / 9.3 / 10.7</td><td>0.65 / 1.9 / 3.2</td><td>88 / 67 / 52</td><td>5&ndash;7&times;</td><td>Part 4's and part 3's paths, now in native code where the VM lets them be; what is left is the VM's calls and object making.</td></tr>
+</table></div>
+<p>int loop (3.0 ms), float loop (2.6), calls (10.0) and recursion (2.7) are now level with CPython or faster. The last four rows of the table before methods are mostly the VM's own costs: ww's own sections show them too (generators 121 ms, bigints 14, tuples 29) or the emitter session has them (object making). The parts below are the rest, where the cost is Snippy's own way of doing things.</p>
+<p>Seen on the way: <code>--profile</code> counts most samples of some sections as "waiting: the thread had the processor for less than half the moment" (objects made 92%, sorting 84%, generators 95%), though the process's processor time equals its wall time there; the functions it names are right, the share is not. In <code>plans/outstanding.html</code>.</p>
+
+<h2 id="ss-parts2">Round two: the parts, each with its gate</h2>
+<div class="table"><table>
+<tr><th>Part</th><th>What</th><th>Gate</th></tr>
+<tr><td class="part">7 Formatting</td><td>An int formatted from the int, not through a <code>BigInt</code> (one past 64 bits still through it). A constant spec (<code>{x:.2f}</code>, <code>{i:>6}</code>) is parsed once, by the translator, into a <code>PyFormatSpec</code> kept beside the code. A <code>%</code> format with a constant left side (<code>"w%d" % n</code>) is taken apart once into its pieces. The common cases (<code>d</code>, <code>.Nf</code>, a width and fill) are written without the general path.</td><td>f-strings and str dicts each within 3&times; CPython (196 and 61 ms).</td></tr>
+<tr><td class="part">8 Built-in methods and <code>in</code></td><td>The translator writes the common methods of <code>list</code>, <code>dict</code>, <code>set</code> and <code>str</code> (<code>append</code>, <code>pop</code>, <code>get</code>, <code>add</code>, <code>join</code>, <code>split</code> and the like) as a test of the receiver's type and a direct call of the runtime's method, the rest as now. <code>x in s</code> of a set or dict, and <code>d[k] = v</code>, likewise. The hash of a small int or a str is taken in place.</td><td>lists, sets and dicts each within 3&times; CPython (52, 34 and 43 ms).</td></tr>
+<tr><td class="part">9 Sorting</td><td>A list whose keys are all ints, all floats (no NaN) or all strs is sorted by WinterWolf's own stable sort of that type, which gives Python's order. Any other list is sorted as now.</td><td>sorting within 2&times; CPython (68 ms).</td></tr>
+<tr><td class="part">10 Keyword calls</td><td>Part 3's direct call extended to keywords and defaults: the translator matches a call's keywords to the parameters of a def in view, and the def keeps its defaults in variables of their own when it runs. Elsewhere each call site keeps how it bound its last function's keywords and uses that again while the function is the same.</td><td>keyword calls within 3&times; CPython (34 ms).</td></tr>
+<tr><td class="part">11 Comprehensions</td><td>A comprehension's <code>for x in range(...)</code> counted in a WinterWolf int as a <code>for</code> statement's is, and its variables typed as part 6 types a function's.</td><td>comprehensions within 3&times; CPython (38 ms).</td></tr>
+<tr><td class="part">12 Exceptions</td><td>Measured first, then made shorter: where the 1.7 &micro;s of a <code>raise</code> and <code>except</code> goes (making the exception, its traceback's frames, the throw, matching the class), each part against ww's own <code>throw</code> and <code>catch</code>.</td><td>exceptions within 2&times; ww's own section (28 ms).</td></tr>
+</table></div>
+<p>Each gate also needs the Snippy tests to pass in every way they run, and a test of the part's edges against CPython (as <code>typed_locals.py</code> did for part 6).</p>
+
 <h2 id="ss-questions">Questions for the user</h2>
 <p>Each comes with a recommendation and the reason for it.</p>
 
@@ -307,6 +344,26 @@ td.num, th.num { text-align: right; white-space: nowrap; font-variant-numeric: t
 </ul>
 <p><em>Recommended:</em> wait, and decide on the numbers.</p>
 <div class="verdict decided"><span class="label">Decided</span><span class="note">2026-12-02, the user ("1-4,6"): build it, after part 4.</span></div>
+</section>
+
+<section class="decision">
+<h3><span class="code">4</span>Round two: which parts, in what order?</h3>
+<ul>
+<li><strong>7, 8, 9, 10, 11, 12</strong>, in that order: the largest times first (formatting, then the built-in methods every program uses), each part measured on its own.</li>
+<li><strong>8 first</strong>: the built-in methods are in nearly every program, though no one section gains as much as formatting does.</li>
+<li><strong>Some of them</strong>, named by number.</li>
+</ul>
+<p><em>Recommended:</em> 7, 8, 9, 10, 11, 12. Part 7 is the smallest and gains the most time; part 8 reaches the most programs.</p>
+</section>
+
+<section class="decision">
+<h3><span class="code">5</span>The VM's share: making objects, generators, bigints</h3>
+<p>What is left in objects made, exceptions' objects, tuples, generators and bigints is the VM's and std's: a WinterWolf object with fields of class types is made in the VM (150 ns for a <code>PyObject</code>), a generator's switch costs about 200 ns in ww too, and <code>BigInt</code>'s multiply is 22 times CPython's in ww itself.</p>
+<ul>
+<li><strong>Give the list to the emitter session</strong>, each with a repro in WinterWolf alone, for it to put to you as native steps.</li>
+<li><strong>Leave them</strong>: round two is Snippy's own share only.</li>
+</ul>
+<p><em>Recommended:</em> give it the list. These costs are ww's too, not Snippy's alone; the object-making repro is already there from part 4.</p>
 </section>
 </main>
 </body>
