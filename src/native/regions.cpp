@@ -3567,6 +3567,31 @@ struct Region {
                         return;
                     }
                 }
+                // `items.isEmpty()` and `isNotEmpty()` of a list or a string the slot held as the region was made
+                // (2026-12-04): its size read (sizew, which checks it is one, a miss where it is not) against 0, no
+                // longer the VM's call (a loop of the two, 69 ms to 9.4).
+                if (argc == 0 && name.isObjType(ObjType::String) && (asString(name)->utf8() == "isEmpty" || asString(name)->utf8() == "isNotEmpty")) {
+                    const int obj = c.objectSlot(u8(x, 1));
+                    const Value* const seenThere = valueSeen(s, obj);
+                    const K k = s.kind(obj);
+                    if (seenThere != nullptr && (seenThere->isObjType(ObjType::List) || seenThere->isString()) &&
+                        (k.bits == kEntry || inMemory(k))) {
+                        // (Not of bytes, which have neither: chklist, a miss there, the VM's call.)
+                        LOp& chk = c.op("chklist");
+                        chk.slot = obj;
+                        c.leaves(chk);
+                        const Reg dst{a, CI};
+                        LOp& l = c.op("sizew", {dst}, {}, {dst});
+                        l.slot = obj;
+                        c.leaves(l);
+                        c.write(a, K{static_cast<uint16_t>(kInt)});
+                        c.op(asString(name)->utf8() == "isEmpty" ? "eqik" : "gtik", {dst}, {dst}).ki = 0;
+                        c.write(a, K{kBool});
+                        s.top = u8(x, 2);
+                        c.fall(s);
+                        return;
+                    }
+                }
                 if (argc != 1 || !name.isObjType(ObjType::String) || asString(name)->utf8() != "add") {
                     planInvoke(s, registerCall(x, 22, 18, true), x, c.i, name);  // (a method the SSA tier may call itself: part 6)
                     afterCall(x, c.i);
