@@ -816,6 +816,13 @@ LRESULT WinWindow::handle(UINT message, WPARAM wParam, LPARAM lParam) {
             e.key = keyOf(wParam, lParam);
             e.letter = letterOf(wParam);
             e.modifiers = modifiersNow();
+            // With Num Lock on, Shift and a number-pad digit is Windows' End, Down, ... and it lets
+            // go of Shift for that key (a made-up Shift up before, a Shift down after). Num Lock on
+            // and the key not a digit can only mean Shift is held.
+            if (((e.key >= Key::Numpad0 && e.key <= Key::Numpad9) || e.key == Key::NumpadDecimal)
+                && !(wParam >= VK_NUMPAD0 && wParam <= VK_NUMPAD9) && wParam != VK_DECIMAL
+                && (GetKeyState(VK_NUMLOCK) & 1) != 0)
+                e.modifiers |= kShift;
             e.repeat = down && (lParam & (1 << 30)) != 0;
             emit(e);
             // Alt with a key is also Windows' own (Alt+F4 closes, Alt+Space opens the window's menu).
