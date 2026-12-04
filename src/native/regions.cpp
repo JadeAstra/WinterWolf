@@ -796,14 +796,16 @@ struct Region {
         return c;
     }
     // (False where its slots are past a CallInfo's bytes, or its arguments more than one holds.)
+    // (Or a stack-form CALL's, u8 argc, its callee where an INVOKE's receiver is: 2026-12-04, toww's performArith, seven.)
     bool stackCall(const State& s, const Ins& x, CallOps& c) const {
-        c.argc = u8(x, 2);
+        const bool call = x.op == Op::Call;
+        c.argc = call ? u8(x, 0) : u8(x, 2);
         c.f = c.s = c.a = s.top - c.argc - 1;
         c.t = c.f + 1;
         if (c.f < 0 || s.top - 1 > 255 || c.argc > native::kNativeCallArgs) return false;
         for (int k = 0; k < c.argc; k++) c.x[k] = static_cast<uint8_t>(c.f + 1 + k);
         c.open = x.op == Op::InvokeOwn;
-        c.resume = static_cast<uint32_t>(x.o - f.run.data()) + 3u;  // (u16 name, u8 argc)
+        c.resume = static_cast<uint32_t>(x.o - f.run.data()) + (call ? 1u : 3u);  // (u16 name, u8 argc; or u8 argc)
         return true;
     }
     // The value a slot holds as the region is made: where it is a copy of another's (a stack-form call's receiver, pushed
@@ -4807,6 +4809,20 @@ struct Region {
                 }
                 island();
             }
+            case Op::Call: {  // u8 argc: the callee and arguments the top's (2026-12-04: a call R_CALL does not hold, toww's performArith)
+                CallOps ops;
+                if (stackCall(s, x, ops)) {
+                    if (planning(c.i))
+                        if (const Value* v = valueSeen(s, ops.f); v != nullptr && v->isObjType(ObjType::Closure)) {
+                            const Fact* const known = factOf(s, ops.f);
+                            plannedByProto = known == nullptr || !known->hasObject || known->captured;
+                            planFor(s, ops, x, c.i, asClosure(*v), nullptr);
+                            plannedByProto = false;
+                        }
+                    if (!topsAfterCalls.count(c.i + 1)) topsAfterCalls[c.i + 1] = ops.t;
+                }
+                island();
+            }
             default: island();
         }
     }
@@ -5597,7 +5613,9 @@ struct Region {
                     // anywhere else in the loop, by another variable in it (2026-12-03, toww's runFast).
                     if (e == static_cast<int>(i) + 1 && (calls.count(static_cast<int>(i)) != 0 || likelyCalls.count(static_cast<int>(i)) != 0)) {
                         // (S: R_INVOKE's and the like's fourth byte; a stack-form INVOKE's receiver's slot, below its arguments.)
-                        const int result = ins[i].op == Op::Invoke || ins[i].op == Op::InvokeOwn ? in[i].top - u8(ins[i], 2) - 1 : u8(ins[i], 3);
+                        const int result = ins[i].op == Op::Invoke || ins[i].op == Op::InvokeOwn ? in[i].top - u8(ins[i], 2) - 1
+                                           : ins[i].op == Op::Call                                ? in[i].top - u8(ins[i], 0) - 1
+                                                                                                  : u8(ins[i], 3);
                         uint16_t kind = callResults.count(static_cast<int>(i)) != 0 ? callResults.at(static_cast<int>(i)) : readNext(e, result);
                         // (A bool left as entered: read into the flag, and checked, where it is used; a way in holds no
                         // bool in the flag, which a way out would then find in neither, 2026-12-03, toww's matches.)
@@ -11232,7 +11250,10 @@ bool mayDo(const FunctionProto& f, const Ins& x) {
 // to start: there a method's call made a start of many short functions' regions, toww 7% slower.)
 bool mayDoInLoop(const FunctionProto& f, const Ins& x) {
     // (And a stack-form INVOKE's, of more arguments than R_INVOKE holds, 2026-12-04.)
-    return mayDo(f, x) || ((x.op == Op::RInvoke || ((x.op == Op::Invoke || x.op == Op::InvokeOwn) && u8(x, 2) <= native::kNativeCallArgs)) && nativeCallsOn());
+    // (And a stack-form CALL's, of more arguments than R_CALL holds: toww's performArith, seven.)
+    return mayDo(f, x) || ((x.op == Op::RInvoke || ((x.op == Op::Invoke || x.op == Op::InvokeOwn) && u8(x, 2) <= native::kNativeCallArgs) ||
+                            (x.op == Op::Call && u8(x, 0) <= native::kNativeCallArgs)) &&
+                           nativeCallsOn());
 }
 
 // The loops of a function's run code: each Loop jumping back, with where it jumps.
@@ -11308,14 +11329,22 @@ int functionHeadOf(const FunctionProto& f, const std::vector<Ins>& all, const st
     for (size_t i = 0; i < all.size(); i++)
         if (all[i].op == Op::Loop)
             if (auto h = index.find(static_cast<uint32_t>(i32(all[i], 0))); h != index.end()) loopHeads.push_back(h->second);
+    // The parameters whose class the prologue checks (CHECK_PARAM n: slot n + 1), which a call from native code proves.
+    std::vector<int> classChecked;
+    for (const Ins& x : all)
+        if (x.op == Op::CheckParam && (u8(x, 2) & kTypeMask) == kTypeInstance) classChecked.push_back(u8(x, 0) + 1);
     return functionHead(
         // (A call of the object's own method too, which the region may make itself, where it makes calls: 2026-12-03,
         // toww's `bus.matches`, whose `if !paging { return physMatches(addr, bytes) }` was left out, its region starting
         // at its loop. Not another object's: `children.isEmpty()` the VM's, layout_values' Node.sizes 5% slower.)
+        // (Nor one of a parameter's whose class is checked: 2026-12-04, toww's performArith, `type.apply(v1, v2, carryIn)`
+        // first, its head past it, so that it was not callable.)
         static_cast<int>(all.size()),
         [&](int i) {
             const Ins& x = all[static_cast<size_t>(i)];
-            return mayDo(f, x) || (x.op == Op::RInvoke && u8(x, 1) == 0 && nativeCallsOn());
+            return mayDo(f, x) ||
+                   (x.op == Op::RInvoke && nativeCallsOn() &&
+                    (u8(x, 1) == 0 || std::find(classChecked.begin(), classChecked.end(), static_cast<int>(u8(x, 1))) != classChecked.end()));
         },
         [&](int i) { return endsFunction(all[static_cast<size_t>(i)].op); },
         [&](int i) -> int {
@@ -11735,9 +11764,14 @@ bool findLoops(FunctionProto& f) {
         // Not at a parameter's MOVE_S back after its CHECK_PARAM (GET_LOCAL p, R_GET_GLOBAL, CHECK_PARAM, MOVE_S p),
         // which reads what the prologue left on the stack, where a call from native code leaves nothing: past it
         // (and its SET_TOP), 2026-12-03 (toww's isCurrent).
+        // (Its GET_LOCAL p may be a MOVE_S t p, the register translator's for a second such parameter: 2026-12-04,
+        // toww's carryInFor(type, flags).)
+        const auto paramLoad = [](const Ins& l, const Ins& back) {
+            return l.op == Op::GetLocal || (l.op == Op::MoveS && back.op == Op::MoveS && u8(l, 0) == u8(back, 1) && u8(l, 1) == u8(back, 0));
+        };
         if (fh >= 3 && static_cast<size_t>(fh) + 1 < all.size() && all[static_cast<size_t>(fh)].op == Op::MoveS &&
             all[static_cast<size_t>(fh) - 1].op == Op::CheckParam && all[static_cast<size_t>(fh) - 2].op == Op::RGetGlobal &&
-            all[static_cast<size_t>(fh) - 3].op == Op::GetLocal) {
+            paramLoad(all[static_cast<size_t>(fh) - 3], all[static_cast<size_t>(fh)])) {
             fh++;
             if (static_cast<size_t>(fh) + 1 < all.size() && all[static_cast<size_t>(fh)].op == Op::SetTop) fh++;
         }
@@ -11808,14 +11842,15 @@ bool findLoops(FunctionProto& f) {
                 }
                 // A parameter of a class's type: GET_LOCAL p, its class read from a global, CHECK_PARAM, MOVE_S p back
                 // (and SET_TOP).
-                if (x.op == Op::GetLocal && i + 3 < fh) {
+                if ((x.op == Op::GetLocal || x.op == Op::MoveS) && i + 3 < fh) {
                     const Ins& g = all[static_cast<size_t>(i) + 1];
                     const Ins& c = all[static_cast<size_t>(i) + 2];
                     const Ins& m = all[static_cast<size_t>(i) + 3];
                     const uint8_t t = c.op == Op::CheckParam ? u8(c, 2) : 0;
-                    if (g.op == Op::RGetGlobal && c.op == Op::CheckParam && (t & kTypeMask) == kTypeInstance && m.op == Op::MoveS &&
-                        u8(m, 0) == u16(x, 0) && u8(m, 1) + 1 == u8(g, 0)) {
-                        classes.push_back(FunctionProto::ClassParam{u16(x, 0), t, u16(g, 3)});
+                    const uint16_t p = x.op == Op::GetLocal ? u16(x, 0) : u8(x, 1);
+                    if (paramLoad(x, m) && g.op == Op::RGetGlobal && c.op == Op::CheckParam && (t & kTypeMask) == kTypeInstance &&
+                        m.op == Op::MoveS && u8(m, 0) == p && u8(m, 1) + 1 == u8(g, 0)) {
+                        classes.push_back(FunctionProto::ClassParam{p, t, u16(g, 3)});
                         i += 3;
                         if (i + 1 < fh && all[static_cast<size_t>(i) + 1].op == Op::SetTop) i++;
                         continue;

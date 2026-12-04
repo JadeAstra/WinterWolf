@@ -11188,6 +11188,17 @@ struct Checker::Impl {
                     }
                 }
             }
+            // In a method of a class whose members are all known (its superclass and interfaces each known), declared
+            // at the top or in a class (no object around it but its own), none of them by the name, nor an extension
+            // function of its type: the global, as in a class of no superclass (the compiler's `closed`), not looked
+            // for on the object as the program runs (2026-12-04: toww's `carryInFor(type, ...)` in
+            // `ArithRegOp : IrOp`, INVOKE_IMPLICIT, which native code leaves to the VM, so the method had none).
+            if (silent == 0 && ctx != nullptr && !ctx->isLambda && !ctx->hasReceiver && ctx->cls != nullptr && !ctx->isStatic &&
+                ctx->cls->outerThis.empty() && findGlobal(*unit, n) != nullptr && !hasUnknownSuper(ctx->cls) &&
+                findExtensions(selfType(ctx->cls), n).empty()) {
+                globalsPastReceiver.insert(&c);
+                globalsPastReceiver.insert(c.callee.get());
+            }
             // Past the object an extension function runs on, which has nothing by the name: the global.
             if (pastReceiver(n)) {
                 globalsPastReceiver.insert(&c);

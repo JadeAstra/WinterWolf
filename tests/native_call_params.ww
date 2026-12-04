@@ -1,0 +1,69 @@
+// Calls made by native code of functions whose prologue checks parameters of a class's type (2026-12-04, toww's
+// `carryInFor(type, flags)` and `performArith(type, v1, v2, carryIn, is8bit, is32, flags)`): two such parameters,
+// the second's read written by the translator as a MOVE_S; a function whose first step is a call on such a parameter
+// (`type.apply(...)`), its region's head before it; and a call of seven arguments, a stack-form CALL, which R_CALL
+// (four) does not hold. A subclass's object passed (its method overridden: a miss, the VM's). Its answers the VM's
+// alone and without the SSA tier.
+enum Op {
+  add, sub, adc;
+  fun apply(a : int, b : int, c : int) : int => when (this) {
+    Op.add -> a + b
+    Op.sub -> a - b
+    Op.adc -> a + b + c
+  }
+}
+
+class Flags {
+  var carry = false
+  var last = 0
+  var count = 0
+  fun record(op : Op, a : int, b : int, r : int, width : int) {
+    count += 1
+    last = r
+    carry = (r >> width) != 0 or r < 0
+    if op == Op.sub and a < b { carry = true }
+  }
+}
+class LoudFlags : Flags() {
+  override fun record(op : Op, a : int, b : int, r : int, width : int) {
+    count += 2
+    last = r + 1
+    carry = false
+  }
+}
+
+private fun carryInFor(op : Op, flags : Flags) : int => op == Op.adc and flags.carry ? 1 : 0
+
+private fun perform(op : Op, a : int, b : int, carryIn : int, is8 : bool, is32 : bool, flags : Flags) : int {
+  val r = op.apply(a, b, carryIn)
+  flags.record(op, a, b, r, is8 ? 8 : is32 ? 32 : 16)
+  return r
+}
+
+class Step {
+  var op = Op.add
+  var regs = [0, 0, 0, 0]
+  fun run(flags : Flags, i : int) {
+    val carryIn = carryInFor(op, flags)
+    val a = regs[i & 3] & 0xFFFF
+    val b = (i * 7) & 0xFF
+    val r = perform(op, a, b, carryIn, i % 3 == 0, i % 3 == 1, flags)
+    regs[i & 3] = r & 0xFF
+  }
+}
+
+fun go(flags : Flags, rounds : int) : string {
+  val step = Step()
+  var sum = 0
+  for i in 0..<rounds {
+    step.op = i % 3 == 0 ? Op.add : i % 3 == 1 ? Op.sub : Op.adc
+    step.run(flags, i)
+    sum += step.regs[i & 3]
+  }
+  return "$sum ${flags.count} ${flags.last} ${flags.carry}"
+}
+
+val a = go(Flags(), 60000)
+val b = go(LoudFlags(), 3000)
+val c = go(Flags(), 3000)
+println("$a | $b | $c")   // expect: 7650140 60000 255 false | 368794 6000 191 false | 376616 3000 59 false
