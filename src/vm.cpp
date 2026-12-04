@@ -8649,6 +8649,31 @@ void VM::pushLeftFrames(CallFrame*& frame, Value*& base, const uint8_t*& code, c
     // A callee that leaves on more than one call in eight: no callee's from now on (the VM's call costs less
     // than leaving from under native code each time: toww's SystemBus.writeChanged left on every one).
     if (++proto->nativeCallsLeft > 64 && proto->nativeCallsLeft * 8 > proto->nativeCallsMade) {
+        // The first time, not dropped: its whole region made again at its next return, from the counts as they are now, the
+        // VM going on in this frame meanwhile (2026-12-04: made early, from counts that saw some of its ways seldom taken,
+        // toww's IncDecRegOp.execute and EFlags.updateZSP left on them and were dropped; made again, they are not).
+        if (proto->nativeDropRemade == 0 && proto->nativeCallHead != UINT32_MAX) {
+            std::lock_guard<std::mutex> states(nativeStates);
+            if (proto->nativeDropRemade == 0 && proto->nativeCalls == UINT32_MAX) {
+                proto->nativeDropRemade = 1;
+                proto->nativeCallsAgain = true;
+                proto->nativeCalls = kNativeCallsFirst;
+                proto->nativeCallsLeft = 0;
+                proto->nativeCallsMade = 0;
+                const TailFn back = TailTable::nativeReturnEntry();
+                for (uint32_t at : proto->nativeReturns) writeRunWord(this, this, *proto, at, back);
+                if (const auto* regions = proto->regionsNow.load(std::memory_order_acquire)) {
+                    const uint32_t* misses = nullptr;
+                    for (const FunctionProto::NativeRegion& r : *regions)
+                        if (r.head == proto->nativeCallHead) misses = r.misses;
+                    for (const FunctionProto::NativeRegion& r : *regions)
+                        if (misses != nullptr && r.misses == misses) writeRunWord(this, this, *proto, r.head, ownOf(code, r.head));
+                }
+                std::atomic_ref<void*>(proto->nativeCallCode).store(nullptr, std::memory_order_release);
+                if (traced) std::fprintf(stderr, "  left too often: %s made again at its next return\n", proto->name.c_str());
+                return;
+            }
+        }
         proto->nativeCallCode = nullptr;
         proto->nativeCallDropped = 1;
     }

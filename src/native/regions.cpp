@@ -4973,7 +4973,14 @@ struct Region {
                     if (const ObjString* key = k->methods.entries()[e].key; key != nullptr && key->utf8() == "==") return nullptr;
                 return known->object.as.obj;
             };
-            if (t.op == '=' && from >= 0 && to >= 0) {
+            // (Not where the other side is the constant null: `t == null` is the == null below, whatever entry the
+            // known side held as the region was made. 2026-12-04: toww's EFlags.current, `if t == null` on a field
+            // null after every setBit, left at isent each time and was dropped.)
+            const auto knownNull = [&](int slot) {
+                const Fact* const f = factOf(s, slot);
+                return f != nullptr && f->isNull;
+            };
+            if (t.op == '=' && from >= 0 && to >= 0 && !knownNull(bOp) && !knownNull(cOp)) {
                 const Obj* const right = entryIn(cOp);
                 const Obj* const entry = right != nullptr ? right : entryIn(bOp);
                 if (entry != nullptr) {

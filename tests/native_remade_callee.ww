@@ -1,0 +1,55 @@
+// Two things from toww's EFlags (2026-12-04). `t == null` of a field of an enum's type: an equality of entries (isent)
+// where the region was made seeing an entry there, which left for the VM whenever the field was null; now a test for
+// null. And a function called from native code that leaves often once its callers' values change (its region made from
+// counts that saw a way seldom taken): made again once from the counts as they are then, not dropped at once. Its
+// answers the VM's alone and without the SSA tier.
+enum Kind {
+  add, sub, mix;
+  fun carry(a : int, b : int, r : int) : bool => when (this) {
+    Kind.add -> r > 0xFF
+    Kind.sub -> a < b
+    Kind.mix -> ((a ^ b ^ r) & 0x10) != 0
+  }
+}
+
+class Flags {
+  private var kind : Kind? = null
+  private var v1 = 0
+  private var v2 = 0
+  private var res = 0
+  private var value = 0
+  fun record(k : Kind, a : int, b : int, r : int) {
+    kind = k
+    v1 = a
+    v2 = b
+    res = r
+  }
+  // The full value: as kept, or worked out from what was recorded.
+  fun current() : int {
+    val t = kind
+    if t == null { return value }
+    var v = value & ~0x11
+    if t.carry(v1, v2, res) { v = v | 0x1 }
+    if ((v1 ^ v2 ^ res) & 0x10) != 0 { v = v | 0x10 }
+    return v
+  }
+  fun setBit(mask : int, on : bool) {
+    val cur = current()
+    kind = null
+    value = on ? cur | mask : cur & ~mask
+  }
+}
+
+fun step(f : Flags, i : int, phase : int) : int {
+  val k = i % 3 == 0 ? Kind.add : i % 3 == 1 ? Kind.sub : Kind.mix
+  f.record(k, i & 0xFF, (i * 7) & 0xFF, phase == 0 ? i & 0xF : i * 5)
+  if i % 4 == 0 { f.setBit(0x40, i % 8 == 0) }
+  return f.current()
+}
+
+val f = Flags()
+var sum = 0
+for phase in 0..<3 {
+  for i in 0..<20000 { sum += step(f, i, phase) }
+}
+println(sum)   // expect: 2412819
