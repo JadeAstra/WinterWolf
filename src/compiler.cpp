@@ -2999,6 +2999,17 @@ private:
         return kindHasThis(fs_->kind) && implicitSlots_.empty();
     }
     void emitThisValue() { emit(Op::GetLocal, thisSlot_ >= 0 ? thisSlot_ : 0); }
+    // The object of the class around, for a bare name the checker found to be its member past the objects
+    // of the blocks around (readsClassPastReceiver): `this@Class`, where that reaches it. Whether emitted.
+    bool emitClassThis(const Node& at) {
+        if (session_.checker == nullptr || !session_.checker->readsClassPastReceiver(at) || class_ == nullptr) return false;
+        const std::string& q = class_->qualified;
+        const std::string named = "this@" + q.substr(q.rfind('.') == std::string::npos ? 0 : q.rfind('.') + 1);
+        VarInfo info;
+        if (resolveLocal(fs_, named, at, info) == -1 && resolveUpvalue(fs_, named, at, info) == -1) return false;
+        emitGet(named, at);
+        return true;
+    }
     // Whether `name = v` sets a field of the object the code runs on directly, as emitSet's
     // SetOwn on `this` does: no local, captured variable or property's backing field of the name.
     bool ownFieldTarget(const std::string& name, const Node& at) {
@@ -3266,6 +3277,8 @@ private:
                     emitThisValue();
                     const bool inPlace = session_.checker != nullptr && !copyReadsHere() && session_.checker->readsFieldInPlace(at);
                     emit(inPlace ? Op::GetOwnRef : Op::GetOwn, ownName(name));
+                } else if (emitClassThis(at)) {
+                    emit(Op::GetOwn, ownName(name));  // past the objects of the blocks around, as the checker found
                 } else {
                     emitImplicit(Op::GetImplicit, name);  // in a function inside the method
                 }
@@ -3287,7 +3300,8 @@ private:
             if (emitOuterStatic(name, at)) return;
             // A type's name a global has is that global, here as in a lambda below (2026-12-04: a
             // parameter's class read as GET_IMPLICIT left the method not callable from native code).
-            if (mayBeMember(side) && !(typeName_ && findGlobal(name, at, true) != nullptr)) {
+            // (Nor where the checker found a global past the objects the code runs on, globalPastReceiver.)
+            if (mayBeMember(side) && !globalPastReceiver(at) && !(typeName_ && findGlobal(name, at, true) != nullptr)) {
                 emitImplicit(Op::GetImplicit, name);
                 return;
             }
@@ -6116,6 +6130,17 @@ private:
         return true;
     }
 
+    // `this@Name` (D57) in the code a class's fields start with, which a method or a written init has: the
+    // starting values may name it in a block run on another object, and the compiler reads the class's fields
+    // through it there (readsClassPastReceiver, 2026-12-04). Slot 0, under the class's own name.
+    void aliasClassThis(FunctionState& state) {
+        if (class_ == nullptr) return;
+        const std::string& q = class_->qualified;
+        Local named{"this@" + q.substr(q.rfind('.') == std::string::npos ? 0 : q.rfind('.') + 1), 1, VarInfo{true, TypeSpec{}, false}};
+        named.slot = 0;
+        state.locals.push_back(std::move(named));
+    }
+
     // Compiles the initializer of `class Name(val a, var b, c) : Super(args)`, as if written
     //   fun init(a, b, c) { super.init(args); this.a = a; this.b = b }
     // An entry written `x = value` may be left out by the caller.
@@ -6135,6 +6160,7 @@ private:
             state.add(Local{param.name, 1, VarInfo{}});
             state.proto->paramNames.push_back(session_.vm_.intern(param.name));
         }
+        aliasClassThis(state);  // `this@Name` (D57), as in a written init
 
         fs_ = &state;
         line_ = s.line;
@@ -6400,6 +6426,7 @@ private:
         state.proto->source = file_;
         state.scopeDepth = 1;
         state.add(Local{"this", 1, VarInfo{}});
+        aliasClassThis(state);  // `this@Name` (D57), as in a method
 
         fs_ = &state;
         for (size_t i : initialized) {
@@ -8401,7 +8428,7 @@ private:
         return true;
     }
 
-    // Whether a bare name or call, written in an extension function, means a global (the
+    // Whether a bare name or call, written in an extension function or in a block run on an object, means a global (the
     // checker's globalPastReceiver): compiled as one, not looked for on the object as it runs.
     bool globalPastReceiver(const Node& at) const { return session_.checker != nullptr && session_.checker->globalPastReceiver(at); }
     bool typeName_ = false;  // emitGet reading a type's name (emitTypeName)

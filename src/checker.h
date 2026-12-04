@@ -198,6 +198,11 @@ public:
     // A bare name read as a public field or getter of the innermost object a block runs on (a `with`
     // block, an inline extension's body, a type's condition): the compiler reads it from that object.
     bool readsInnermostReceiver(const Node& name) const;
+    // A bare name read, in a block run on an object (`with (g) { ... }` in a method), as a field or getter of the
+    // class around, which the object has nothing by, as its type says: the compiler reads it from the class's
+    // object (this@Class), not looked for as the program runs, where an extension function of the
+    // object's type came first (examples/sudoku.ww, 2026-12-04).
+    bool readsClassPastReceiver(const Node& name) const;
     // A bare call, in an extension function (not a lambda), of a public method of the object it runs on: the
     // compiler calls it on `this` (INVOKE), not looked for as the program runs (INVOKE_IMPLICIT).
     bool callsOwnReceiver(const Node& call) const;

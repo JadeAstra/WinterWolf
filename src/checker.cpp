@@ -5654,6 +5654,17 @@ struct Checker::Impl {
 
     Type name(const NameExpr& n) {
         if (Local* l = findLocal(n.name)) {
+            // A val of the file's top level, read in a block run on an object: the object's own
+            // member of the name, if it has one, as the program finds it; past it, the global.
+            if (fileValPastReceiver(n.name, l)) {
+                bool escape = false;
+                if (const Type* t = onReceivers(n.name, escape)) {
+                    if (receiverHitFirst && silent == 0) innermostReceiverReads.insert(&n);
+                    return *t;
+                }
+                if (escape) return unknownType();
+                if (silent == 0) globalsPastReceiver.insert(&n);
+            }
             if (n.name == "it") noteItUse(*l, n);
             if (l->loopOf != nullptr) {
                 LoopCandidate& loop = loopCandidates[l->loopOf];
@@ -5695,6 +5706,7 @@ struct Checker::Impl {
                 const Type self = receiverBetween ? selfType(ctx->cls) : thisType();
                 Member m = lookupMember(self.kind == Type::Class && !self.nullable ? self : selfType(ctx->cls), n.name);
                 noteKeyMember(m, n.name);
+                if (receiverBetween && (m.field || m.getter) && silent == 0) classReadsPastReceiver.insert(&n);
                 if (m.field) {
                     noteAccessor(m.field, false, n);
                     noteLockedRead(m.field, n, nullptr);
@@ -5765,6 +5777,9 @@ struct Checker::Impl {
     // declared type says, and public (D192: a type's condition, `where width == 9`; a `with` block's or an inline
     // extension's body, which the compiler reads as `g.width`, 2026-12-03).
     std::unordered_set<const Node*> innermostReceiverReads;
+    // Bare names read as a field or a getter of the class around, in a block run on an object whose type
+    // has nothing by the name (Checker::readsClassPastReceiver).
+    std::unordered_set<const Node*> classReadsPastReceiver;
     std::unordered_set<const Node*> ownReceiverCalls;  // Checker::callsOwnReceiver
     // Calls of a type's name (Checker::aliasCall), and the uses of the type each stands for.
     std::unordered_map<const CallExpr*, Checker::AliasCall> aliasCalls;
@@ -8751,9 +8766,51 @@ struct Checker::Impl {
     // Bare names and calls written in an extension function itself that mean globals: the object
     // it runs on has nothing by the name, as its declared type says (2026-11-13). The compiler
     // makes them the globals, whatever the object turns out to be, as in a method of a class.
+    // The same in a block run on an object (`with (g) { ... }`, `g.apply { ... }`), or a lambda inside
+    // one or inside an extension function (2026-12-04): the objects were looked through first, each
+    // known, and none has the name; looked for as the program ran, the name found an extension
+    // function of the object's type, which a bare name read as a value does not mean (examples/sudoku.ww:
+    // `regions[i, j]` of the program's `val regions`, in a block run on a Grid, read std's `Grid.regions`).
     std::unordered_set<const Node*> globalsPastReceiver;
     bool pastReceiver(const std::string& name) {
-        return silent == 0 && ctx != nullptr && !ctx->isLambda && ctx->hasReceiver && ctx->cls == nullptr && findGlobal(*unit, name) != nullptr;
+        if (silent != 0 || ctx == nullptr || findGlobal(*unit, name) == nullptr) return false;
+        if (!ctx->isLambda) return ctx->hasReceiver && ctx->cls == nullptr;
+        bool receiver = false;
+        FnCtx* c = ctx;
+        for (; c != nullptr && c->isLambda; c = c->parent) receiver = receiver || c->hasReceiver;
+        if (c != nullptr) receiver = receiver || c->hasReceiver;  // an extension function around the blocks
+        // In a class, its members were looked through too, where all are known.
+        return receiver && (c == nullptr || c->cls == nullptr || !hasUnknownSuper(c->cls));
+    }
+    // Whether a local is a val or var of the file's top level, which the file's code sees as a local
+    // but the compiler makes a global, seen from a block run on an object of a known type (the
+    // blocks around this code back to the file's top level are lambdas, one of them with an object,
+    // none whose object is not known). There the object's members come first, as the program runs:
+    // the checker looks through them first too, and past them notes the global (globalsPastReceiver).
+    bool fileValPastReceiver(const std::string& name, const Local* l) {
+        if (ctx == nullptr || !ctx->isLambda || scopes.empty() || findGlobal(*unit, name) == nullptr) return false;
+        bool receiver = false;
+        size_t base = 0;
+        FnCtx* c = ctx;
+        for (; c != nullptr && c->isLambda; c = c->parent) {
+            if (c->receiverUnknown) return false;
+            receiver = receiver || c->hasReceiver;
+            base = c->scopeBase;
+        }
+        if (!receiver || c == nullptr || !c->topLevel || c->fn != nullptr || c->cls != nullptr || base == 0) return false;
+        auto f = scopes[0].find(name);
+        return f != scopes[0].end() && &f->second == l;
+    }
+    // Whether an object a block here runs on may have something by the name, called: a member, an
+    // extension function of its type, or anything, where its members are not all known.
+    bool receiverMayCall(const std::string& name) {
+        for (FnCtx* x = ctx; x != nullptr && x->isLambda; x = x->parent) {
+            if (!x->hasReceiver) continue;
+            const Type& r = x->receiver;
+            if (r.kind != Type::Class || r.nullable) return true;
+            if (lookupMember(r, name, true).found() || !findExtensions(r, name).empty() || !membersKnown(r)) return true;
+        }
+        return false;
     }
 
     void noteHeaderDefaults(ClassInfo* k, FuncInfo* init, const Args& args, const Node& at) {
@@ -11015,7 +11072,17 @@ struct Checker::Impl {
         if (Type made; bundleCall(c, made)) return made;
         if (c.callee->kind == ExprKind::Name) {
             const std::string& n = static_cast<const NameExpr&>(*c.callee).name;
-            if (Local* l = findLocal(n)) {
+            Local* l = findLocal(n);
+            // A val of the file's top level, called in a block run on an object that may have
+            // something by the name: that, as the program finds it, looked for below; else the global.
+            if (l != nullptr && fileValPastReceiver(n, l)) {
+                if (receiverMayCall(n)) l = nullptr;
+                else if (silent == 0) {
+                    globalsPastReceiver.insert(&c);
+                    globalsPastReceiver.insert(c.callee.get());
+                }
+            }
+            if (l != nullptr) {
                 noteUse(*l, ParamUse::Called);
                 if (l->paramOf != nullptr) noteParamCall(l->paramOf, l->paramIndex, c);
                 // What a function given as an argument does, its caller accounts for.
@@ -13380,6 +13447,7 @@ const TypeAnnotation* Checker::aliasExpansion(const TypeAnnotation& use) const {
 }
 
 bool Checker::readsInnermostReceiver(const Node& name) const { return impl_->innermostReceiverReads.count(&name) != 0; }
+bool Checker::readsClassPastReceiver(const Node& name) const { return impl_->classReadsPastReceiver.count(&name) != 0; }
 bool Checker::callsOwnReceiver(const Node& call) const { return impl_->ownReceiverCalls.count(&call) != 0; }
 
 const Checker::AliasCall* Checker::aliasCall(const CallExpr& call) const {
