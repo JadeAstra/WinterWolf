@@ -1,0 +1,132 @@
+// ML-KEM (FIPS 203): post-quantum key encapsulation (the projects' needs plan, part 6). One side
+// makes a key pair and gives out its encapsulation key; the other encapsulates to it, getting a
+// 32-byte shared secret and a ciphertext to send back; the first decapsulates the ciphertext and
+// has the same secret. Believed safe against a quantum computer, as X25519 and the NIST curves
+// are not; TLS uses it beside X25519 (X25519MLKEM768), so that the secret stands while either holds.
+//
+//   val (decapsulationKey, encapsulationKey) = MlKem768.generate()
+//   val (secret, ciphertext) = encapsulationKey.encapsulate()        // the other side
+//   print(decapsulationKey.decapsulate(ciphertext) == secret)        // true
+//
+// The primitives are in C++ (src/crypto/mlkem.cpp), constant-time where secrets are.
+
+// The three parameter sets: ML-KEM-512 (NIST's category 1), -768 (category 3, what TLS uses by
+// default), -1024 (category 5, CNSA 2.0's).
+enum MlKemSet(val strength : int) {
+  mlKem512(512), mlKem768(768), mlKem1024(1024);
+
+  // The bytes of an encapsulation key, a decapsulation key and a ciphertext: 800, 1632 and 768
+  // for ML-KEM-512; 1184, 2400 and 1088 for -768; 1568, 3168 and 1568 for -1024.
+  val encapsulationKeySize : int
+    get() => 384 * (strength / 256) + 32
+  val decapsulationKeySize : int
+    get() => 768 * (strength / 256) + 96
+  val ciphertextSize : int
+    get() => when (strength) { 512 -> 768; 768 -> 1088; else -> 1568 }
+
+  // A new key pair, from SecureRandom.
+  fun generate() : MlKemKeyPair => fromSeed(SecureRandom.bytes(64))
+  // The key pair of a 64-byte seed (d then z, as FIPS 203's key generation takes them): the
+  // smallest way to keep a decapsulation key. An IllegalArgumentException for another size.
+  fun fromSeed(seed : Bytes) : MlKemKeyPair {
+    if (seed.size != 64) { throw IllegalArgumentException("an ML-KEM seed is 64 bytes, not ${seed.size}") }
+    val made = __crypto.mlkemGenerate(strength, seed[0..<32], seed[32..])
+    val decapsulation = MlKemDecapsulationKey(this, made[1], Bytes(seed))
+    return MlKemKeyPair(decapsulation, MlKemEncapsulationKey(made[0], this))
+  }
+  // A decapsulation key from its bytes (FIPS 203's expanded form); an IllegalArgumentException
+  // where it is not this set's size or fails the check of its hash (§7.3).
+  fun decapsulationKey(bytes : Bytes) : MlKemDecapsulationKey {
+    if (bytes.size != decapsulationKeySize) { throw IllegalArgumentException("an ML-KEM-$strength decapsulation key is $decapsulationKeySize bytes, not ${bytes.size}") }
+    if (!__crypto.mlkemCheck(strength, bytes)) { throw IllegalArgumentException("not an ML-KEM-$strength decapsulation key: its hash of its encapsulation key is wrong") }
+    return MlKemDecapsulationKey(this, Bytes(bytes), null)
+  }
+  // An encapsulation key from its bytes, as the other side sent them.
+  fun encapsulationKey(bytes : Bytes) : MlKemEncapsulationKey => MlKemEncapsulationKey(bytes, this)
+}
+
+// A decapsulation key and its encapsulation key.
+data MlKemKeyPair(val decapsulationKey : MlKemDecapsulationKey, val encapsulationKey : MlKemEncapsulationKey)
+
+// What encapsulating gives: the 32-byte shared secret, kept; the ciphertext, sent.
+data MlKemEncapsulation(val sharedSecret : Bytes, val ciphertext : Bytes)
+
+// The key that is given out: anyone may encapsulate to it.
+class MlKemEncapsulationKey {
+  val set : MlKemSet
+  private val key : Bytes
+
+  // From its bytes; an IllegalArgumentException where they are not the set's size or fail the
+  // modulus check (§7.2: each number below q, as a key made honestly has them).
+  fun init(bytes : Bytes, set : MlKemSet = MlKemSet.mlKem768) {
+    if (bytes.size != set.encapsulationKeySize) {
+      throw IllegalArgumentException("an ML-KEM-${set.strength} encapsulation key is ${set.encapsulationKeySize} bytes, not ${bytes.size}")
+    }
+    if (!__crypto.mlkemCheck(set.strength, bytes)) { throw IllegalArgumentException("not an ML-KEM-${set.strength} encapsulation key: a number in it is not below q") }
+    this.set = set
+    this.key = Bytes(bytes)
+  }
+
+  // Its bytes, a copy, to send.
+  val bytes : Bytes
+    get() => Bytes(key)
+
+  // A new shared secret and its ciphertext, from 32 bytes of SecureRandom.
+  fun encapsulate() : MlKemEncapsulation => encapsulateDerandomized(SecureRandom.bytes(32))
+
+  // The same from 32 bytes the caller gives (FIPS 203's ML-KEM.Encaps_internal), for known-answer
+  // tests only: the standard allows it nowhere else, as bytes that repeat or can be guessed give
+  // the secret away. A program calls encapsulate().
+  fun encapsulateDerandomized(randomness : Bytes) : MlKemEncapsulation {
+    if (randomness.size != 32) { throw IllegalArgumentException("ML-KEM's randomness is 32 bytes, not ${randomness.size}") }
+    val made = __crypto.mlkemEncapsulate(set.strength, key, randomness)!!
+    return MlKemEncapsulation(made[0], made[1])
+  }
+
+  op ==(other : any?) : bool => other is MlKemEncapsulationKey and other.set == set and other.key == key
+  fun hashCode() : int => key.hashCode()
+  override fun toString() : string => "MlKemEncapsulationKey(ML-KEM-${set.strength})"
+}
+
+// The key kept: it decapsulates what was encapsulated to its encapsulation key.
+class MlKemDecapsulationKey {
+  val set : MlKemSet
+  private val expanded : Bytes
+  private val madeFrom : Bytes?
+
+  internal fun init(set : MlKemSet, expanded : Bytes, seed : Bytes?) {
+    this.set = set
+    this.expanded = expanded
+    this.madeFrom = seed
+  }
+
+  // Its encapsulation key, to give out.
+  val encapsulationKey : MlKemEncapsulationKey
+    get() {
+      val k = set.strength / 256
+      return MlKemEncapsulationKey(expanded[384 * k..<768 * k + 32], set)
+    }
+  // The 64-byte seed it was made from (a copy), or null where it was read from its bytes.
+  val seed : Bytes?
+    get() => madeFrom == null ? null : Bytes(madeFrom!!)
+  // Its bytes in FIPS 203's expanded form, a copy.
+  val bytes : Bytes
+    get() => Bytes(expanded)
+
+  // The shared secret in `ciphertext`. A ciphertext not made for this key gives a secret no one
+  // else has (implicit rejection), never an error, so that nothing tells a forger which of its
+  // ciphertexts came near. An IllegalArgumentException for a ciphertext of another size.
+  fun decapsulate(ciphertext : Bytes) : Bytes {
+    if (ciphertext.size != set.ciphertextSize) {
+      throw IllegalArgumentException("an ML-KEM-${set.strength} ciphertext is ${set.ciphertextSize} bytes, not ${ciphertext.size}")
+    }
+    return __crypto.mlkemDecapsulate(set.strength, expanded, ciphertext)
+  }
+
+  override fun toString() : string => "MlKemDecapsulationKey(ML-KEM-${set.strength})"
+}
+
+// The parameter sets by name: MlKem768.generate(), MlKem1024.fromSeed(seed).
+val MlKem512 : MlKemSet = MlKemSet.mlKem512
+val MlKem768 : MlKemSet = MlKemSet.mlKem768
+val MlKem1024 : MlKemSet = MlKemSet.mlKem1024

@@ -208,6 +208,25 @@ bool rsaSign(const RsaKey& key, HashKind kind, const uint8_t* message, size_t si
 bool rsaVerify(const std::vector<uint8_t>& n, const std::vector<uint8_t>& e, HashKind kind, const uint8_t* message, size_t size,
                const std::vector<uint8_t>& signature, bool pss, size_t saltLen, HashKind mgfKind);
 
+// ---- Post-quantum key encapsulation (the projects' needs plan, part 6) ----
+
+// ML-KEM (FIPS 203) with k = 2, 3 or 4 (ML-KEM-512, -768, -1024), mlkem.cpp. The sizes of its
+// encapsulation key, decapsulation key and ciphertext. KeyGen_internal from the seeds d and z;
+// Encaps_internal from the 32 random bytes m, false (nothing written) where the encapsulation key
+// fails the modulus check; the decapsulation key's hash check; Decaps_internal, its implicit
+// rejection constant-time.
+size_t mlkemEncapsulationKeySize(int k);
+size_t mlkemDecapsulationKeySize(int k);
+size_t mlkemCiphertextSize(int k);
+void mlkemKeyGen(int k, const uint8_t d[32], const uint8_t z[32], uint8_t* ek, uint8_t* dk);
+// K-PKE.KeyGen from ρ and σ (what KeyGen_internal hashes d into): ek, and the first 384k bytes of
+// dk. Apart for tools/crypto/ct_check, which times it with ρ, which is public, held fixed.
+void mlkemPkeKeyGen(int k, const uint8_t rho[32], const uint8_t sigma[32], uint8_t* ek, uint8_t* dkPke);
+bool mlkemEncaps(int k, const uint8_t* ek, const uint8_t m[32], uint8_t key[32], uint8_t* c);
+bool mlkemCheckDecapsulationKey(int k, const uint8_t* dk);
+bool mlkemCheckEncapsulationKey(int k, const uint8_t* ek);
+void mlkemDecaps(int k, const uint8_t* dk, const uint8_t* c, uint8_t key[32]);
+
 }  // namespace crypto
 // Secure random numbers on this thread drawn from a sandbox's seeded generator while one of these
 // lives, where `host` is a sandbox's (the sandbox plan, part 4): the same keys, salts and nonces

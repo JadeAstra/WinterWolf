@@ -8,7 +8,7 @@
 //
 // Built against the primitives alone (no VM), with the processor's instructions and without:
 //
-//   clang++ -O2 -std=c++17 -I src tools/crypto/ct_check.cpp src/crypto/{common,sha2,sha3,mac,argon2,aes_gcm,chacha_poly}.cpp -o ct_check
+//   clang++ -O2 -std=c++17 -I src tools/crypto/ct_check.cpp src/crypto/{common,sha2,sha3,mac,argon2,aes_gcm,chacha_poly,curve25519,ec,rsa,legacy,mlkem}.cpp -o ct_check
 //   ./ct_check [runs]
 
 #include <algorithm>
@@ -165,6 +165,36 @@ int main(int argc, char** argv) {
             std::string failure;
             rsaSign(rsaKey, HashKind::Sha256, in[i].data(), 64, false, 0, HashKind::Sha256, signature, failure);
         }));
+        // ML-KEM-768 (the projects' needs plan, part 6). Decapsulation of a good ciphertext against
+        // one that implicit rejection answers (what a forger probes); key generation and
+        // encapsulation with their secret (sigma, the message) fixed or random.
+        {
+            const int k = 3;
+            std::vector<uint8_t> ek(mlkemEncapsulationKeySize(k)), dk(mlkemDecapsulationKeySize(k)), good(mlkemCiphertextSize(k));
+            uint8_t d[32], z[32], m[32], secret[32];
+            randomBytes(d, 32);
+            randomBytes(z, 32);
+            randomBytes(m, 32);
+            mlkemKeyGen(k, d, z, ek.data(), dk.data());
+            mlkemEncaps(k, ek.data(), m, secret, good.data());
+            const size_t n = runs / 16;
+            std::vector<std::vector<uint8_t>> cts(n, std::vector<uint8_t>(good.size()));
+            auto goodOrForged = [&](int cls, size_t i) {
+                cts[i] = good;
+                if (cls == 1) randomBytes(cts[i].data(), cts[i].size());
+            };
+            worst = std::max(worst, measure("ML-KEM-768 decaps, good or rejected", n, goodOrForged,
+                                            [&](size_t i) { mlkemDecaps(k, dk.data(), cts[i].data(), out); }));
+            std::vector<uint8_t> ek2(ek.size()), dk2(dk.size()), c2(good.size());
+            // Key generation with ρ held: d makes ρ as well as σ, and ρ is public (in the
+            // encapsulation key), with SampleNTT's rejection sampling taking a time that follows it
+            // by design; a fixed d against a random one differs by that alone (|t| in the hundreds,
+            // 2026-12-04). σ, the secret, fixed or random.
+            worst = std::max(worst, measure("ML-KEM-768 key generation, sigma (rho held)", n, secretKey,
+                                            [&](size_t i) { mlkemPkeKeyGen(k, d, keys[i].data(), ek2.data(), dk2.data()); }));
+            worst = std::max(worst, measure("ML-KEM-768 encaps, the message", n, secretKey,
+                                            [&](size_t i) { mlkemEncaps(k, ek.data(), keys[i].data(), out, c2.data()); }));
+        }
         worst = std::max(worst, measure("ChaCha20-Poly1305 seal of 64 bytes, the key", runs / 4, secretKey, [&](size_t i) {
             std::unique_ptr<Aead> c = newChaCha20Poly1305(keys[i].data(), 32);
             c->seal(nonce, 12, nullptr, 0, in[0].data(), 64, out, tag);

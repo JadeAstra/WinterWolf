@@ -6,6 +6,7 @@
 // Options: --name NAME --roots PEM (a client's, in place of the arguments)  --trust-none (a client checks nothing)  --alpn a,b  --tls12 (1.2 only)  --tls13 (1.3 only)  --identity P12 PASSWORD (a client's)
 //          --client-auth required|requested ROOTS (a server's)  --send TEXT  --repeat N (client: N connections,
 //          resuming)  --count N (server)  --update (client: updateKeys before sending)
+//          --groups a,b (IANA's names, or postQuantum, cnsa2 or classical for TlsGroups' lists)
 // Each connection prints one line: version, suite, group, ALPN, whether resumed, peer certificates.
 import Crypto.*
 
@@ -16,7 +17,10 @@ fun option(name : string) : string? {
 }
 fun flag(name : string) : bool => args.contains(name)
 val alpn = option("--alpn")?.split(",") ?: []
-val minimum = flag("--tls13") ? TlsVersion.tls13 : TlsVersion.tls12
+val minimum : TlsVersion? = flag("--tls13") ? TlsVersion.tls13 : null
+val groupsOption = option("--groups")
+val groups : List<string>? = groupsOption == null ? null : groupsOption == "postQuantum" ? TlsGroups.postQuantum :
+                              groupsOption == "cnsa2" ? TlsGroups.cnsa2 : groupsOption == "classical" ? TlsGroups.classical : groupsOption!!.split(",")
 val maximum = flag("--tls12") ? TlsVersion.tls12 : TlsVersion.tls13
 fun describe(t : TlsSocket) : string =>
   "${t.version} ${t.cipherSuite} ${t.group} alpn=${t.applicationProtocol} resumed=${t.isResumed} peer=${t.peerCertificates.size}"
@@ -29,7 +33,7 @@ if (args[0] == "client") {
   val roots = flag("--trust-none") ? TrustStore.none : TrustStore.fromPem(FilePath(option("--roots") ?: args[4]).readText())
   val idPath = option("--identity")
   val id = idPath == null ? null : identity(idPath!!, args[args.indexOf("--identity") + 2])
-  val options = TlsClientOptions(trust = roots, alpn = alpn, identity = id, minimumVersion = minimum, maximumVersion = maximum)
+  val options = TlsClientOptions(trust = roots, alpn = alpn, identity = id, minimumVersion = minimum, maximumVersion = maximum, groups = groups)
   val repeat = (option("--repeat") ?: "1").toInt()
   for (i in 0..<repeat) {
     try {
@@ -51,7 +55,7 @@ if (args[0] == "client") {
   val authOption = option("--client-auth")
   val auth = authOption == "required" ? TlsClientAuthentication.required : authOption == "requested" ? TlsClientAuthentication.requested : TlsClientAuthentication.none
   val clientTrust = authOption == null ? null : TrustStore.fromPem(FilePath(args[args.indexOf("--client-auth") + 2]).readText())
-  val options = TlsServerOptions(id, alpn = alpn, clientAuthentication = auth, clientTrust = clientTrust, minimumVersion = minimum, maximumVersion = maximum)
+  val options = TlsServerOptions(id, alpn = alpn, clientAuthentication = auth, clientTrust = clientTrust, minimumVersion = minimum, maximumVersion = maximum, groups = groups)
   val listener = ServerSocket(port, bindAddress = "127.0.0.1")
   print("listening on $port")
   val count = (option("--count") ?: "1").toInt()

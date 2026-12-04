@@ -68,13 +68,35 @@ class TlsIdentity {
 // is shown where the server asks for a certificate; `sessions` keeps tickets to resume with
 // (null: none kept); `at` is the moment certificates are checked at (now where null).
 // `cipherSuites` and `groups` keep to some of those there are, by IANA's names
-// ("TLS_AES_256_GCM_SHA384", "secp256r1"); null for all, in the order chosen here.
-class TlsClientOptions(val trust : TrustStore? = null, val alpn : List<string> = [], val identity : TlsIdentity? = null,
-                       val sessions : TlsSessionCache? = TlsSessionCache.shared,
-                       val minimumVersion : TlsVersion = TlsVersion.tls12, val maximumVersion : TlsVersion = TlsVersion.tls13,
-                       val at : Instant? = null, val cipherSuites : List<string>? = null, val groups : List<string>? = null) {
-  init {
+// ("TLS_AES_256_GCM_SHA384", "secp256r1"); null for the default ones, in the order chosen here.
+// The groups by default are X25519MLKEM768 (post-quantum, preferred), x25519, secp256r1 and
+// secp384r1; TlsGroups has lists to require post-quantum. `minimumVersion` where null is TLS 1.2,
+// or TLS 1.3 where the groups are all post-quantum (TLS 1.2 has no post-quantum exchange).
+class TlsClientOptions {
+  val trust : TrustStore?
+  val alpn : List<string>
+  val identity : TlsIdentity?
+  val sessions : TlsSessionCache?
+  val minimumVersion : TlsVersion
+  val maximumVersion : TlsVersion
+  val at : Instant?
+  val cipherSuites : List<string>?
+  val groups : List<string>?
+
+  fun init(trust : TrustStore? = null, alpn : List<string> = [], identity : TlsIdentity? = null,
+           sessions : TlsSessionCache? = TlsSessionCache.shared, minimumVersion : TlsVersion? = null,
+           maximumVersion : TlsVersion = TlsVersion.tls13, at : Instant? = null, cipherSuites : List<string>? = null,
+           groups : List<string>? = null) {
     __checkNames(cipherSuites, groups)
+    this.trust = trust
+    this.alpn = alpn
+    this.identity = identity
+    this.sessions = sessions
+    this.minimumVersion = __minimumVersionFor(minimumVersion, maximumVersion, groups)
+    this.maximumVersion = maximumVersion
+    this.at = at
+    this.cipherSuites = __suitesFor(cipherSuites, groups)
+    this.groups = groups
   }
 }
 
@@ -82,7 +104,8 @@ class TlsClientOptions(val trust : TrustStore? = null, val alpn : List<string> =
 // certificate is for the name the client asks for (SNI) where there are several; `alpn` the
 // application protocols it takes, most wanted first; `clientAuthentication` and `clientTrust`
 // whether it asks for client certificates and what checks them; `tickets` whether clients get
-// tickets to resume with. `cipherSuites` and `groups` as a client's.
+// tickets to resume with. `cipherSuites`, `groups` and `minimumVersion` as a client's: a
+// post-quantum group is chosen wherever the client takes one.
 class TlsServerOptions {
   val identities : List<TlsIdentity>
   val alpn : List<string>
@@ -99,10 +122,10 @@ class TlsServerOptions {
 
   fun init(identities : TlsIdentity | List<TlsIdentity>, alpn : List<string> = [],
            clientAuthentication : TlsClientAuthentication = TlsClientAuthentication.none, clientTrust : TrustStore? = null,
-           tickets : bool = true, minimumVersion : TlsVersion = TlsVersion.tls12, maximumVersion : TlsVersion = TlsVersion.tls13,
+           tickets : bool = true, minimumVersion : TlsVersion? = null, maximumVersion : TlsVersion = TlsVersion.tls13,
            cipherSuites : List<string>? = null, groups : List<string>? = null) {
     __checkNames(cipherSuites, groups)
-    this.cipherSuites = cipherSuites
+    this.cipherSuites = __suitesFor(cipherSuites, groups)
     this.groups = groups
     this.identities = identities is TlsIdentity ? [identities as TlsIdentity] : identities as List<TlsIdentity>
     if (this.identities.isEmpty()) { throw IllegalArgumentException("a server has an identity") }
@@ -113,10 +136,41 @@ class TlsServerOptions {
     this.clientAuthentication = clientAuthentication
     this.clientTrust = clientTrust
     this.tickets = tickets
-    this.minimumVersion = minimumVersion
+    this.minimumVersion = __minimumVersionFor(minimumVersion, maximumVersion, groups)
     this.maximumVersion = maximumVersion
   }
 }
+
+// Lists of groups for options' `groups`.
+object TlsGroups {
+  // Post-quantum required: the hybrids, and ML-KEM-768 and -1024 alone. A peer without any of them
+  // is refused; TLS 1.3 only, as TLS 1.2 has no post-quantum exchange.
+  val postQuantum : List<string> = ["X25519MLKEM768", "SecP256r1MLKEM768", "SecP384r1MLKEM1024", "MLKEM1024", "MLKEM768"]
+  // The NSA's CNSA 2.0 for TLS: ML-KEM-1024 alone. With no cipherSuites given it also keeps to
+  // TLS_AES_256_GCM_SHA384, the suite CNSA 2.0 takes. For a program's own peers that need CNSA 2.0;
+  // almost no public server has ML-KEM-1024 alone.
+  val cnsa2 : List<string> = ["MLKEM1024"]
+  // What is taken where groups is null: the hybrid X25519MLKEM768 first, then the classical ones.
+  val default : List<string> = ["X25519MLKEM768", "x25519", "secp256r1", "secp384r1"]
+  // Classical only (no post-quantum exchange): for a peer that cannot take a ClientHello of the
+  // size a post-quantum share makes (about 1.2 KB more).
+  val classical : List<string> = ["x25519", "secp256r1", "secp384r1"]
+}
+
+// The lowest version options take: TLS 1.2 where not given, TLS 1.3 where the groups are all
+// post-quantum; an IllegalArgumentException where TLS 1.2 is asked for with those.
+fun __minimumVersionFor(given : TlsVersion?, maximum : TlsVersion, groups : List<string>?) : TlsVersion {
+  val postQuantumOnly = groups != null and __groupsChosen(groups).all { __isPostQuantum(it) }
+  if (postQuantumOnly and (given == TlsVersion.tls12 or maximum == TlsVersion.tls12)) {
+    throw IllegalArgumentException("TLS 1.2 has no post-quantum key exchange: groups that are all post-quantum need TLS 1.3 (leave minimumVersion out, or make it TlsVersion.tls13)")
+  }
+  if (given != null) { return given!! }
+  return postQuantumOnly ? TlsVersion.tls13 : TlsVersion.tls12
+}
+
+// The cipher suites options take: those given, or for ML-KEM-1024 alone (CNSA 2.0) its suite.
+fun __suitesFor(given : List<string>?, groups : List<string>?) : List<string>? =>
+  given == null and groups != null and groups!!.size == 1 and groups!![0] == "MLKEM1024" ? ["TLS_AES_256_GCM_SHA384"] : given
 
 // An IllegalArgumentException for a suite or group not known here, or none at all.
 fun __checkNames(suites : List<string>?, groups : List<string>?) {
@@ -128,8 +182,9 @@ fun __checkNames(suites : List<string>?, groups : List<string>?) {
     if (suites!!.isEmpty()) { throw IllegalArgumentException("no cipher suites") }
   }
   if (groups != null) {
+    val known = __groupsKnown.map { __groupName(it) }
     for (g in groups!!) {
-      if (!__groupsOffered.map { __groupName(it) }.contains(g)) { throw IllegalArgumentException("group '$g' is not one here: x25519, secp256r1, secp384r1") }
+      if (!known.contains(g)) { throw IllegalArgumentException("group '$g' is not one here: ${known.join(", ")}") }
     }
     if (groups!!.isEmpty()) { throw IllegalArgumentException("no groups") }
   }
@@ -246,7 +301,7 @@ class TlsSocket : ByteChannel, AutoCloseable {
   // The cipher suite, as IANA names it ("TLS_AES_128_GCM_SHA256").
   val cipherSuite : string
     get() => __suiteName(connection.suite)
-  // The key exchange's group ("x25519", "secp256r1", "secp384r1").
+  // The key exchange's group, as IANA names it ("X25519MLKEM768", "x25519", "secp256r1", ...).
   val group : string
     get() => __groupName(connection.group)
   // The application protocol agreed by ALPN, or null where there was none.
@@ -476,7 +531,11 @@ class __TlsConnection(val socket : Socket, val isClient : bool) {
     // TLS 1.2 may send warnings; anything else (and every alert of TLS 1.3 but close_notify and
     // user_canceled) ends the connection.
     if (level == 1 and code != __Tls.closeNotify and (version == __Tls.tls12 or code == __Tls.userCanceled)) { return }
-    throw fail(code, "the ${isClient ? "server" : "client"} sent ${__alertName(code)}${inHandshake ? " during the handshake" : ""}", true)
+    // A server that refuses the hello of a client that offered post-quantum groups only most likely
+    // has none of them: said, as the alert alone does not say why.
+    val hint = isClient and version == 0 and code == __Tls.handshakeFailure and groups.all { __isPostQuantum(it) } ?
+               " (the groups offered were post-quantum only, which a server without them refuses)" : ""
+    throw fail(code, "the ${isClient ? "server" : "client"} sent ${__alertName(code)}${inHandshake ? " during the handshake" : ""}$hint", true)
   }
 
   // Up to `count` bytes of application data; null after close_notify.

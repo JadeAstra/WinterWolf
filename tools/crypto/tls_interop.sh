@@ -1,6 +1,7 @@
 #!/bin/bash
 # ww's TLS against OpenSSL's s_server and s_client (and curl where there is one): both versions,
-# every suite, the groups (a HelloRetryRequest both ways), ALPN, client certificates, resumption,
+# every suite, the groups (a HelloRetryRequest both ways; the post-quantum ones where OpenSSL is 3.5
+# or later), ALPN, client certificates, resumption,
 # a KeyUpdate, and what must be refused. Run from the repository's root, with OpenSSL 3 on the PATH:
 #
 #   bash tools/crypto/tls_interop.sh [ww]          (Git Bash on Windows: build/clang/ww.exe; Linux: ./ww)
@@ -16,6 +17,9 @@ trap 'kill $(jobs -p) 2>/dev/null; rm -rf "$work"' EXIT
 export MSYS_NO_PATHCONV=1
 port=${TLS_PORT:-47611}
 passed=0
+# OpenSSL 3.5 and later have ML-KEM: the post-quantum cases, and the hybrid by default.
+pq=$(openssl list -kem-algorithms 2>/dev/null | grep -qi "ML-KEM" && echo 1 || echo 0)
+default_group=$([ $pq = 1 ] && echo X25519MLKEM768 || echo x25519)
 failed=0
 
 # ---- The PKI ----
@@ -100,7 +104,7 @@ server_case() { # name, pattern, server options..., --, s_client options...
 }
 
 echo "---- ww as the client, OpenSSL $(openssl version | cut -d' ' -f2) as the server ----"
-client_case "1.3 default" "tls13 TLS_AES_128_GCM_SHA256 x25519.*200 ok"
+client_case "1.3 default" "tls13 TLS_AES_128_GCM_SHA256 $default_group .*200 ok"
 for s in TLS_AES_128_GCM_SHA256 TLS_AES_256_GCM_SHA384 TLS_CHACHA20_POLY1305_SHA256; do
   client_case "1.3 $s" "tls13 $s .*200 ok" -ciphersuites $s
 done
@@ -119,13 +123,21 @@ for s in ECDHE-RSA-AES128-GCM-SHA256 ECDHE-RSA-AES256-GCM-SHA384 ECDHE-RSA-CHACH
 done
 client_case "1.2 secp384r1" "tls12 .* secp384r1 .*200 ok" -tls1_2 -groups P-384
 client_case "1.2 client certificate" "tls12 .*200 ok" -tls1_2 -Verify 1 -CAfile "$work/root.pem" -- --identity "$work/client.p12" pw
+if [ $pq = 1 ]; then
+  client_case "1.3 X25519MLKEM768" "tls13 .* X25519MLKEM768 .*200 ok" -groups X25519MLKEM768
+  client_case "1.3 HelloRetryRequest for SecP256r1MLKEM768" "tls13 .* SecP256r1MLKEM768 .*200 ok" -groups SecP256r1MLKEM768 -- --groups postQuantum
+  client_case "1.3 HelloRetryRequest for SecP384r1MLKEM1024" "tls13 .* SecP384r1MLKEM1024 .*200 ok" -groups SecP384r1MLKEM1024 -- --groups postQuantum
+  client_case "1.3 ML-KEM-1024 alone (CNSA 2.0)" "tls13 TLS_AES_256_GCM_SHA384 MLKEM1024 .*200 ok" -groups MLKEM1024 -- --groups cnsa2
+  client_case "1.3 a classical server, no HelloRetryRequest needed" "tls13 .* x25519 .*200 ok" -groups X25519
+  client_case "refused: post-quantum required, a classical server" "REFUSED: .*handshake_failure.*post-quantum only" -groups X25519:P-256 -- --groups postQuantum
+fi
 client_case "refused: wrong name" "REFUSED: .*not for server.example" -- --name server.example
 client_case "refused: untrusted root" "REFUSED: .*not trusted.*unknown_ca" -cert "$work/rsa.pem" -key "$work/rsa.key" -- --roots "$work/other.pem"
 client_case "refused: 1.2 suites only of CBC" "REFUSED: .*handshake_failure" -tls1_2 -cipher ECDHE-ECDSA-AES128-SHA256
 client_case "refused: 1.3 only against 1.2 only" "REFUSED: .*protocol_version" -tls1_2 -- --tls13
 
 echo "---- OpenSSL as the client, ww as the server ----"
-server_case "1.3 default" "TLSv1.3.*TLS_AES_128_GCM_SHA256"
+server_case "1.3 default" "tls13 TLS_AES_128_GCM_SHA256 $default_group"
 for s in TLS_AES_128_GCM_SHA256 TLS_AES_256_GCM_SHA384 TLS_CHACHA20_POLY1305_SHA256; do
   server_case "1.3 $s" "Cipher is $s" -- -ciphersuites $s
 done
@@ -137,6 +149,15 @@ for s in ECDHE-ECDSA-AES128-GCM-SHA256 ECDHE-ECDSA-AES256-GCM-SHA384 ECDHE-ECDSA
   server_case "1.2 $s" "Cipher is $s" -- -tls1_2 -cipher $s
 done
 server_case "1.2 client certificate" "tls12 .*peer=[12]" --client-auth required "$work/root.pem" -- -tls1_2 -cert "$work/client.pem" -key "$work/client.key"
+if [ $pq = 1 ]; then
+  server_case "1.3 X25519MLKEM768" "tls13 .* X25519MLKEM768" -- -groups X25519MLKEM768
+  server_case "1.3 HelloRetryRequest for the hybrid (the client's share x25519, as Postfix sends)" "tls13 .* X25519MLKEM768" -- -groups X25519:X25519MLKEM768
+  server_case "1.3 SecP256r1MLKEM768" "tls13 .* SecP256r1MLKEM768" --groups postQuantum -- -groups SecP256r1MLKEM768
+  server_case "1.3 SecP384r1MLKEM1024" "tls13 .* SecP384r1MLKEM1024" --groups postQuantum -- -groups SecP384r1MLKEM1024
+  server_case "1.3 ML-KEM-1024 alone (CNSA 2.0)" "tls13 TLS_AES_256_GCM_SHA384 MLKEM1024" --groups cnsa2 -- -groups MLKEM1024
+  server_case "1.3 a classical client" "tls13 .* x25519" -- -groups X25519
+  server_case "refused: post-quantum required, a classical client" "REFUSED: the client offers no group taken here" --groups postQuantum -- -groups X25519:P-256
+fi
 server_case "refused: 1.2 fallback (SCSV)" "inappropriate fallback|REFUSED: .*fell back" -- -tls1_2 -fallback_scsv
 # Resumption: the session written by the first connection, offered by the second.
 port=$((port + 1))

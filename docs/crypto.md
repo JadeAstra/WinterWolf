@@ -84,6 +84,27 @@ print(signer.publicKey.verify("changed".toBytes(), signature))     // prints: fa
 kinds. `PrivateKeys` and `PublicKeys` read and write any of them as PEM or DER, with a password or
 without, and `Pkcs12` reads and writes `.p12` files.
 
+### Post-quantum key exchange: ML-KEM
+
+X25519 and the NIST curves could be broken by a large quantum computer, and traffic recorded now could
+be read then. ML-KEM (FIPS 203) is believed safe against one. One side makes a key pair and gives out
+its encapsulation key; the other encapsulates to it, getting a 32-byte shared secret and a ciphertext
+to send back; the first decapsulates the ciphertext and has the same secret.
+
+```ww
+import Crypto.*
+
+val (decapsulationKey, encapsulationKey) = MlKem768.generate()       // also MlKem512, MlKem1024
+val (secret, ciphertext) = encapsulationKey.encapsulate()             // the other side
+print(Secrets.equal(decapsulationKey.decapsulate(ciphertext), secret))   // prints: true
+```
+
+A key pair is kept smallest as its 64-byte `seed` (`MlKem768.fromSeed(seed)` makes it again);
+`MlKem768.encapsulationKey(bytes)` and `.decapsulationKey(bytes)` read keys and check them as FIPS 203
+asks. A ciphertext that was changed decapsulates to a secret no one else has, never an error, so the
+handshake or message it protects fails further on. ML-KEM-768 is what TLS uses beside X25519;
+ML-KEM-1024 is what the NSA's CNSA 2.0 asks for.
+
 ## Certificates and TLS
 
 A `Certificate` is read from PEM or DER, or made with `Certificate.make`: a program can be its own
@@ -111,3 +132,16 @@ is the short way to a certificate two programs pin (`TrustStore.pinned`).
 `TrustStore.none` checks nothing: the connection is encrypted, and no one is known to be who they say.
 It is for where no one can be (mail servers delivering to each other, opportunistic TLS), never a
 default; the program can still look at `peerCertificates` itself.
+
+TLS 1.3 here is post-quantum by default: a client offers X25519MLKEM768 (ML-KEM-768 and X25519
+together, so the secret stands while either holds, as Chrome, Firefox and OpenSSL 3.5 do) with an
+x25519 share beside it, and a server chooses a post-quantum group wherever the client takes one;
+`TlsSocket.group` says which was used. A peer without one still connects classically. Options'
+`groups` change that: `TlsGroups.postQuantum` requires post-quantum (TLS 1.3 only, as TLS 1.2 has
+no post-quantum exchange), and `TlsGroups.cnsa2` is CNSA 2.0's ML-KEM-1024 alone, with
+TLS_AES_256_GCM_SHA384. Requiring them suits a program's own peers; most servers on the internet
+have only X25519MLKEM768, and many none.
+
+```
+val required = TlsClientOptions(groups = TlsGroups.postQuantum)   // a classical server is refused
+```

@@ -148,31 +148,106 @@ fun __readSchemes(r : __TlsReader) : List<int> {
 
 // ---- Key shares ----
 
-// One side's share of a key exchange: its private key, and the public bytes it sends.
+// One side's share of a key exchange: its private keys, and the public bytes it sends. A client
+// makes one per share it sends and finishes with `agree` on the server's; a server answers a
+// client's share with __answerShare, as ML-KEM's other side does not make a key of its own.
+//
+// A hybrid's bytes (draft-ietf-tls-ecdhe-mlkem) are the two halves joined: ML-KEM's first in
+// X25519MLKEM768, the curve's first in SecP256r1MLKEM768 and SecP384r1MLKEM1024 (the draft keeps
+// the first as it was deployed); the shared secret is the two secrets joined in the same order.
 class __KeyShare(val group : int) {
-  private val x : X25519PrivateKey? = group == __Tls.x25519 ? X25519PrivateKey.generate() : null
-  private val ec : EcPrivateKey? = group == __Tls.secp256r1 ? P256PrivateKey.generate() as EcPrivateKey :
-                                   group == __Tls.secp384r1 ? P384PrivateKey.generate() as EcPrivateKey : null
-  val publicBytes : Bytes = x != null ? x!!.publicKey.bytes : ec!!.publicKey.bytes
+  private val curve = __curveOf(group)
+  private val x : X25519PrivateKey? = curve == __Tls.x25519 ? X25519PrivateKey.generate() : null
+  private val ec : EcPrivateKey? = curve == __Tls.secp256r1 ? P256PrivateKey.generate() as EcPrivateKey :
+                                   curve == __Tls.secp384r1 ? P384PrivateKey.generate() as EcPrivateKey : null
+  private val kem : MlKemDecapsulationKey? = __kemOf(group) == null ? null : __kemOf(group)!!.generate().decapsulationKey
+  val publicBytes : Bytes = __hybridJoined(group, kem == null ? Bytes(0) : kem!!.encapsulationKey.bytes,
+                                     x != null ? x!!.publicKey.bytes : ec != null ? ec!!.publicKey.bytes : Bytes(0))
 
-  // The shared secret with the peer's public bytes; illegal_parameter where they are not a key.
+  // The shared secret with the server's share; illegal_parameter where it is not one.
   fun agree(peer : Bytes) : Bytes {
-    try {
-      if (x != null) {
-        if (peer.size != 32) { __fault(__Tls.illegalParameter, "an x25519 share of ${peer.size} bytes") }
-        return x!!.agree(X25519PublicKey(peer))
-      }
-      val size = group == __Tls.secp256r1 ? 65 : 97
-      if (peer.size != size or peer[0].toInt() != 4) { __fault(__Tls.illegalParameter, "a ${__groupName(group)} share not of an uncompressed point") }
-      val key = group == __Tls.secp256r1 ? P256PublicKey(peer) as EcPublicKey : P384PublicKey(peer) as EcPublicKey
-      return ec!!.agree(key)
-    } catch (e : IllegalArgumentException) {
-      __fault(__Tls.illegalParameter, "the peer's key share is not good: ${e.message}")
-    }
+    if (kem == null) { return __curveAgree(curve, x, ec, peer) }
+    val parts = __shareParts(group, peer, kem!!.set.ciphertextSize)
+    // A ciphertext that is not good gives a secret the server does not have (implicit rejection),
+    // and the handshake fails at the server's Finished, as with a wrong curve share.
+    val secret = kem!!.decapsulate(parts[0])
+    return __hybridJoined(group, secret, curve == 0 ? Bytes(0) : __curveAgree(curve, x, ec, parts[1]))
   }
 }
 
-val __groupsOffered = [__Tls.x25519, __Tls.secp256r1, __Tls.secp384r1]
+// What a server sends back for a client's share, and the shared secret.
+class __ShareAnswer(val reply : Bytes, val shared : Bytes)
+
+// A server's answer to a client's share of `group`: for a classical group a share of its own; for
+// ML-KEM a ciphertext encapsulated to the client's key (beside a share of the curve in a hybrid).
+fun __answerShare(group : int, peer : Bytes) : __ShareAnswer {
+  val set = __kemOf(group)
+  if (set == null) {
+    val mine = __KeyShare(group)
+    return __ShareAnswer(mine.publicBytes, mine.agree(peer))
+  }
+  val parts = __shareParts(group, peer, set!!.encapsulationKeySize)
+  val made = __encapsulateTo(set!!, parts[0])
+  val curve = __curveOf(group)
+  if (curve == 0) { return __ShareAnswer(made.ciphertext, made.sharedSecret) }
+  val mine = __KeyShare(curve)
+  return __ShareAnswer(__hybridJoined(group, made.ciphertext, mine.publicBytes), __hybridJoined(group, made.sharedSecret, mine.agree(parts[1])))
+}
+
+// An encapsulation to the client's ML-KEM key; illegal_parameter where it is not one (§7.2's check).
+fun __encapsulateTo(set : MlKemSet, key : Bytes) : MlKemEncapsulation {
+  try {
+    return MlKemEncapsulationKey(key, set).encapsulate()
+  } catch (e : IllegalArgumentException) {
+    __fault(__Tls.illegalParameter, "the client's ML-KEM key is not good: ${e.message}")
+  }
+}
+
+// ML-KEM's bytes and the curve's joined in the group's order.
+fun __hybridJoined(group : int, kemBytes : Bytes, curveBytes : Bytes) : Bytes =>
+  group == __Tls.secp256r1MlKem768 or group == __Tls.secp384r1MlKem1024 ? curveBytes + kemBytes : kemBytes + curveBytes
+
+// A post-quantum share taken apart: [ML-KEM's part of `kemSize` bytes, the curve's (empty for
+// ML-KEM alone)]; illegal_parameter where it is not of the size the group's are.
+fun __shareParts(group : int, share : Bytes, kemSize : int) : List<Bytes> {
+  val curve = __curveOf(group)
+  val curveSize = curve == __Tls.x25519 ? 32 : curve == __Tls.secp256r1 ? 65 : curve == __Tls.secp384r1 ? 97 : 0
+  if (share.size != kemSize + curveSize) {
+    __fault(__Tls.illegalParameter, "a ${__groupName(group)} share of ${share.size} bytes, not ${kemSize + curveSize}")
+  }
+  if (group == __Tls.secp256r1MlKem768 or group == __Tls.secp384r1MlKem1024) {
+    return [share[curveSize..], share[0..<curveSize]]
+  }
+  return [share[0..<kemSize], share[kemSize..]]
+}
+
+// The shared secret of a classical exchange with the peer's public bytes; illegal_parameter where
+// they are not a key.
+fun __curveAgree(curve : int, x : X25519PrivateKey?, ec : EcPrivateKey?, peer : Bytes) : Bytes {
+  try {
+    if (x != null) {
+      if (peer.size != 32) { __fault(__Tls.illegalParameter, "an x25519 share of ${peer.size} bytes") }
+      return x!!.agree(X25519PublicKey(peer))
+    }
+    val size = curve == __Tls.secp256r1 ? 65 : 97
+    if (peer.size != size or peer[0].toInt() != 4) { __fault(__Tls.illegalParameter, "a ${__groupName(curve)} share not of an uncompressed point") }
+    val key = curve == __Tls.secp256r1 ? P256PublicKey(peer) as EcPublicKey : P384PublicKey(peer) as EcPublicKey
+    return ec!!.agree(key)
+  } catch (e : IllegalArgumentException) {
+    __fault(__Tls.illegalParameter, "the peer's key share is not good: ${e.message}")
+  }
+}
+
+// Every group taken here, most wanted first: the post-quantum ones (the hybrids, then ML-KEM alone,
+// strongest first), then the classical ones.
+val __groupsKnown = [__Tls.x25519MlKem768, __Tls.secp256r1MlKem768, __Tls.secp384r1MlKem1024, __Tls.mlKem1024, __Tls.mlKem768,
+                     __Tls.mlKem512, __Tls.x25519, __Tls.secp256r1, __Tls.secp384r1]
+// The groups taken where options name none: the hybrid most servers have (as Chrome, Firefox and
+// OpenSSL 3.5 offer), then the classical ones.
+val __groupsOffered = [__Tls.x25519MlKem768, __Tls.x25519, __Tls.secp256r1, __Tls.secp384r1]
+
+// The groups options take, most wanted first: those `names` names, or the default ones.
+fun __groupsChosen(names : List<string>?) : List<int> => names == null ? __groupsOffered : __groupsKnown.filter { names!!.contains(__groupName(it)) }
 
 // HelloRetryRequest's random: SHA-256 of "HelloRetryRequest".
 lazy val __helloRetryRandom = "CF21AD74E59A6111BE1D8C021E65B891C2A211167ABB8C5E079E09E2C8A8339C".hexToBytes()
@@ -249,10 +324,16 @@ fun __clientHandshake(c : __TlsConnection, host : string, cacheKey : string, o :
   val suites13 = offer13 ? __kept(__suites13(), o.cipherSuites) { __suiteName(it) } : []
   val suites = suites13 + (offer12 ? __kept(__suites12(), o.cipherSuites) { __suiteName(it) } : [])
   if (suites.isEmpty()) { throw IllegalArgumentException("no cipher suite of the versions allowed") }
-  val groups = __kept(__groupsOffered, o.groups) { __groupName(it) }
+  // TLS 1.2 has no post-quantum exchange: its groups only where TLS 1.3 is not offered.
+  val groups = __groupsChosen(o.groups).filter { offer13 or !__isPostQuantum(it) }
+  if (groups.isEmpty()) { throw IllegalArgumentException("no group of the versions allowed (TLS 1.2 has no post-quantum one)") }
   c.groups = groups
-  // A share of the group most wanted; another the server asks for by HelloRetryRequest.
-  var shares = offer13 ? [__KeyShare(groups[0])] : []
+  // A share of the group most wanted, and beside a post-quantum one a share of the classical group
+  // most wanted, so that a server without post-quantum needs no HelloRetryRequest (as Chrome does);
+  // another the server asks for by HelloRetryRequest.
+  var shares : List<__KeyShare> = offer13 ? [__KeyShare(groups[0])] : []
+  val classical = groups.firstOrNull { !__isPostQuantum(it) }
+  if (offer13 and __isPostQuantum(groups[0]) and classical != null) { shares = shares + [__KeyShare(classical!!)] }
   val ticket = offer13 and o.sessions != null ? __ticketToOffer(o, sessionKey, host) : null
   val transcript = __Transcript()
   var cookie : Bytes? = null
@@ -668,29 +749,32 @@ fun __serverHandshake(c : __TlsConnection, o : TlsServerOptions) throws IOExcept
   val take13 = o.maximumVersion == TlsVersion.tls13 and versions.contains(__Tls.tls13)
   if (!take13) {
     val take12 = o.minimumVersion == TlsVersion.tls12 and (versions.contains(__Tls.tls12) or (versions.isEmpty() and hello.legacyVersion >= __Tls.tls12))
-    if (!take12) { __fault(__Tls.protocolVersion, "the client offers no version taken here (TLS 1.2 or 1.3)") }
+    if (!take12) { __fault(__Tls.protocolVersion, "the client offers no version taken here (${o.minimumVersion == TlsVersion.tls13 ? "TLS 1.3" : o.maximumVersion == TlsVersion.tls12 ? "TLS 1.2" : "TLS 1.2 or 1.3"})") }
     __server12(c, o, hello)
     return
   }
   if (hello.compressions.size != 1 or hello.compressions[0].toInt() != 0) { __fault(__Tls.illegalParameter, "compression offered with TLS 1.3") }
   val suite = __kept(__suites13(), o.cipherSuites) { __suiteName(it) }.firstOrNull { hello.suites.contains(it) }
-  val groups = __kept(__groupsOffered, o.groups) { __groupName(it) }
+  val groups = __groupsChosen(o.groups)
   c.groups = groups
   if (suite == null) { __fault(__Tls.handshakeFailure, "the client offers no TLS 1.3 cipher suite taken here") }
   val keys = __TlsKeys(suite!!)
   val transcript = __Transcript()
   transcript.add(m.raw)
 
-  // The group: a share the client sent, else one it takes, asked for by HelloRetryRequest.
+  // The group: a post-quantum one wherever the client takes one, else a classical one; a share of
+  // it the client sent, else asked for by HelloRetryRequest, so that a client that takes the hybrid
+  // but sends an x25519 share only (as Postfix does) still ends post-quantum.
   var shares = hello.shares()
-  var group = groups.firstOrNull { shares.keys.contains(it) }
+  val postQuantum = groups.any { __isPostQuantum(it) and hello.groups().contains(it) }
+  var group = groups.firstOrNull { shares.keys.contains(it) and (!postQuantum or __isPostQuantum(it)) }
   var retried = false
   // What a PSK binder's hash starts from: nothing, or the HelloRetryRequest and what came before.
   var binderBase = __Transcript()
   if (group == null) {
     retried = true
     val g = groups.firstOrNull { hello.groups().contains(it) }
-    if (g == null) { __fault(__Tls.handshakeFailure, "the client offers no group taken here (x25519, secp256r1, secp384r1)") }
+    if (g == null) { __fault(__Tls.handshakeFailure, "the client offers no group taken here (${groups.map { __groupName(it) }.join(", ")})") }
     transcript.restartWithHash(keys)
     val hrr = __handshakeMessage(__Tls.serverHello) { w ->
       w.u16(__Tls.tls12).bytes(__helloRetryRandom)
@@ -781,15 +865,15 @@ fun __serverHandshake(c : __TlsConnection, o : TlsServerOptions) throws IOExcept
     c.alpn = p
   }
 
-  val share = __KeyShare(group!!)
-  val shared = share.agree(shares[group!!]!!)
+  val answer = __answerShare(group!!, shares[group!!]!!)
+  val shared = answer.shared
   val sh = __handshakeMessage(__Tls.serverHello) { w ->
     w.u16(__Tls.tls12).bytes(SecureRandom.bytes(32))
     w.vector(1) { it.bytes(hello.sessionId) }
     w.u16(suite!!).u8(0)
     w.vector(2) { e ->
       e.extension(__Tls.supportedVersions) { it.u16(__Tls.tls13) }
-      e.extension(__Tls.keyShare) { x -> x.u16(group!!).vector(2) { it.bytes(share.publicBytes) } }
+      e.extension(__Tls.keyShare) { x -> x.u16(group!!).vector(2) { it.bytes(answer.reply) } }
       if (psk != null) { e.extension(__Tls.preSharedKey) { it.u16(c.pskIndex) } }
     }
   }

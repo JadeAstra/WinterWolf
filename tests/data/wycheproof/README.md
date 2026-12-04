@@ -11,3 +11,7 @@ has no NOTICE file.
 
 They are used only by the tests (`tests/crypto_vectors.ww`) and are not part
 of ww.exe.
+
+The ML-KEM files (`mlkem_*.json`) come from the same directory at commit
+c0cfeee0654850a5f407628a00381e6e685227cd (downloaded 2026-12-04), under the same license, and are used
+only by `tests/crypto_mlkem.ww`.

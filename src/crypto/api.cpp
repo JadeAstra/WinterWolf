@@ -109,6 +109,13 @@ Span exactly(VM& vm, const Value& v, size_t size, const char* what) {
     return s;
 }
 
+// ML-KEM's k (2, 3 or 4) from the parameter set's number (512, 768, 1024).
+int mlkemLevel(VM& vm, const Value& v) {
+    const int64_t n = vm.toInt(v, "an ML-KEM parameter set");
+    if (n != 512 && n != 768 && n != 1024) throw vm.runtimeError(Thrown::IllegalArgumentException, "ML-KEM is 512, 768 or 1024, not " + std::to_string(n));
+    return static_cast<int>(n / 256);
+}
+
 // Where `count` bytes go: `into` from `at`, checked to fit, and not frozen.
 uint8_t* destination(VM& vm, const Value& into, const Value& atValue, size_t count) {
     ObjBytes* b = bytesOf(vm, into, "where it goes");
@@ -601,6 +608,59 @@ void registerCrypto(VM& vm) {
         (void)args;
         return Value::null();
 #endif
+    });
+
+    // ---- ML-KEM (the projects' needs plan, part 6) ----
+
+    // mlkemGenerate(k, d, z): [encapsulation key, decapsulation key] from the two 32-byte seeds.
+    def("mlkemGenerate", 3, 3, [](VM& vm, int, Value* args) -> Value {
+        const int k = mlkemLevel(vm, args[0]);
+        const Span d = exactly(vm, args[1], 32, "ML-KEM's seed d"), z = exactly(vm, args[2], 32, "ML-KEM's seed z");
+        std::vector<uint8_t> ek(mlkemEncapsulationKeySize(k)), dk(mlkemDecapsulationKeySize(k));
+        mlkemKeyGen(k, d.data, z.data, ek.data(), dk.data());
+        ObjList* list = newList(vm);
+        TempRoot keep(vm, Value::object(list));
+        list->values().push_back(newBytes(vm, ek.data(), ek.size()));
+        list->values().push_back(newBytes(vm, dk.data(), dk.size()));
+        wipe(dk.data(), dk.size());
+        return Value::object(list);
+    });
+    // mlkemEncapsulate(k, ek, m): [shared secret, ciphertext], or null where the key fails the
+    // modulus check.
+    def("mlkemEncapsulate", 3, 3, [](VM& vm, int, Value* args) -> Value {
+        const int k = mlkemLevel(vm, args[0]);
+        const Span ek = exactly(vm, args[1], mlkemEncapsulationKeySize(k), "an ML-KEM encapsulation key");
+        const Span m = exactly(vm, args[2], 32, "ML-KEM's randomness m");
+        uint8_t key[32];
+        std::vector<uint8_t> c(mlkemCiphertextSize(k));
+        if (!mlkemEncaps(k, ek.data, m.data, key, c.data())) return Value::null();
+        ObjList* list = newList(vm);
+        TempRoot keep(vm, Value::object(list));
+        list->values().push_back(newBytes(vm, key, 32));
+        list->values().push_back(newBytes(vm, c.data(), c.size()));
+        wipe(key, 32);
+        return Value::object(list);
+    });
+    // mlkemCheck(k, key): whether a key passes FIPS 203's check: an encapsulation key (by its size)
+    // the modulus check, a decapsulation key the hash check; false for another size.
+    def("mlkemCheck", 2, 2, [](VM& vm, int, Value* args) -> Value {
+        const int k = mlkemLevel(vm, args[0]);
+        const Span key = wholeOf(vm, args[1], "an ML-KEM key");
+        if (key.data != nullptr && key.size == mlkemDecapsulationKeySize(k)) return Value::boolean(mlkemCheckDecapsulationKey(k, key.data));
+        if (key.data != nullptr && key.size == mlkemEncapsulationKeySize(k)) return Value::boolean(mlkemCheckEncapsulationKey(k, key.data));
+        return Value::boolean(false);
+    });
+    // mlkemDecapsulate(k, dk, c): the shared secret (K̄ where the ciphertext was not made for the
+    // key: implicit rejection).
+    def("mlkemDecapsulate", 3, 3, [](VM& vm, int, Value* args) -> Value {
+        const int k = mlkemLevel(vm, args[0]);
+        const Span dk = exactly(vm, args[1], mlkemDecapsulationKeySize(k), "an ML-KEM decapsulation key");
+        const Span c = exactly(vm, args[2], mlkemCiphertextSize(k), "an ML-KEM ciphertext");
+        uint8_t key[32];
+        mlkemDecaps(k, dk.data, c.data, key);
+        const Value made = newBytes(vm, key, 32);
+        wipe(key, 32);
+        return made;
     });
 
     // sha1(data): SHA-1, for what X.509 names with it alone (key identifiers, the fingerprints

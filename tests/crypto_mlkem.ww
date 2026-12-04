@@ -1,0 +1,200 @@
+// ML-KEM (FIPS 203), the projects' needs plan, part 6: every case of NIST's ACVP vectors
+// (tests/data/acvp: key generation, encapsulation, decapsulation and both keys' checks) and of
+// Project Wycheproof's ML-KEM files (tests/data/wycheproof: decapsulation from a seed, encapsulation,
+// key generation, decapsulation from an expanded key), for ML-KEM-512, -768 and -1024; the API's
+// shape, sizes, and implicit rejection. A case that goes wrong is printed with its number.
+import Crypto.*
+
+// Quick (WW_TEST_QUICK=1, under GC stress): every fifth case of each file.
+val quick = Program.environment["WW_TEST_QUICK"] == "1"
+
+fun load(path : string) : Map<string, any?> => Json.read(FilePath(path).readText()) as Map<string, any?>
+fun hexOf(test : Map<string, any?>, key : string) : Bytes => (test[key] as string).hexToBytes()
+fun setNamed(name : string) : MlKemSet => when (name) {
+  "ML-KEM-512" -> MlKem512
+  "ML-KEM-768" -> MlKem768
+  else -> MlKem1024
+}
+
+// What a run of a file found.
+class Tally(val name : string) {
+  var cases = 0
+  var wrong = 0
+  fun check(id : any?, right : bool) {
+    cases++
+    if (!right) {
+      wrong++
+      if (wrong <= 5) { print("$name: case $id wrong") }
+    }
+  }
+  fun report() {
+    // A file read as empty would be right in every case: it is not. WW_MLKEM_COUNTS=1 prints the
+    // count (75 and 165 for ACVP's; 200 to 269 for Wycheproof's main and encaps files, 100 and 9).
+    print(wrong == 0 and cases > 0 ? "$name: every case right" : "$name: $wrong of $cases wrong")
+    if (Program.environment["WW_MLKEM_COUNTS"] == "1") { print("  ($cases cases)") }
+  }
+}
+// JSON's lists are of any?: each item cast.
+fun mapsOf(list : any?) : List<Map<string, any?>> => (list as List<any?>).map { it as Map<string, any?> }
+fun groupsOf(file : Map<string, any?>) : List<Map<string, any?>> => mapsOf(file["testGroups"])
+fun testsOf(group : Map<string, any?>) : List<Map<string, any?>> {
+  val all = mapsOf(group["tests"])
+  return quick ? all.filterIndexed { i, _ -> i % 5 == 0 } : all
+}
+// Whether `work` throws an IllegalArgumentException (what a key or ciphertext refused throws).
+fun refused(work : () -> any?) : bool {
+  try {
+    work()
+    return false
+  } catch (e : IllegalArgumentException) {
+    return true
+  }
+}
+
+// ---- NIST's ACVP vectors ----
+val keyGen = load("data/acvp/ML-KEM-keyGen-FIPS203.json")
+val encapDecap = load("data/acvp/ML-KEM-encapDecap-FIPS203.json")
+for (portable in [false, true]) {
+  CryptoEngine.portable = portable
+  val way = portable ? " (portable)" : ""
+  val gen = Tally("ACVP keyGen$way")
+  for (group in groupsOf(keyGen)) {
+    val set = setNamed(group["parameterSet"] as string)
+    for (t in testsOf(group)) {
+      val pair = set.fromSeed(hexOf(t, "d") + hexOf(t, "z"))
+      gen.check(t["tcId"], pair.encapsulationKey.bytes == hexOf(t, "ek") and pair.decapsulationKey.bytes == hexOf(t, "dk"))
+    }
+  }
+  gen.report()
+  val kem = Tally("ACVP encapDecap$way")
+  for (group in groupsOf(encapDecap)) {
+    val set = setNamed(group["parameterSet"] as string)
+    val function = group["function"] as string
+    for (t in testsOf(group)) {
+      val right = when (function) {
+        "encapsulation" -> {
+          val made = set.encapsulationKey(hexOf(t, "ek")).encapsulateDerandomized(hexOf(t, "m"))
+          made.ciphertext == hexOf(t, "c") and made.sharedSecret == hexOf(t, "k")
+        }
+        "decapsulation" -> set.decapsulationKey(hexOf(t, "dk")).decapsulate(hexOf(t, "c")) == hexOf(t, "k")
+        "encapsulationKeyCheck" -> refused({ -> set.encapsulationKey(hexOf(t, "ek")) }) != (t["testPassed"] as bool)
+        else -> refused({ -> set.decapsulationKey(hexOf(t, "dk")) }) != (t["testPassed"] as bool)
+      }
+      kem.check(t["tcId"], right)
+    }
+  }
+  kem.report()
+}
+CryptoEngine.portable = false
+// expect: ACVP keyGen: every case right
+// expect: ACVP encapDecap: every case right
+// expect: ACVP keyGen (portable): every case right
+// expect: ACVP encapDecap (portable): every case right
+
+// ---- Wycheproof ----
+for (strength in [512, 768, 1024]) {
+  // Decapsulation, the key from its seed: valid cases give K; invalid ones (a seed or a ciphertext
+  // of the wrong size) are refused.
+  val main = Tally("Wycheproof mlkem_${strength}")
+  for (group in groupsOf(load("data/wycheproof/mlkem_${strength}_test.json"))) {
+    val set = setNamed(group["parameterSet"] as string)
+    for (t in testsOf(group)) {
+      if (t["result"] == "valid") {
+        val pair = set.fromSeed(hexOf(t, "seed"))
+        val keyRight = t["ek"] == null or pair.encapsulationKey.bytes == hexOf(t, "ek")
+        main.check(t["tcId"], keyRight and pair.decapsulationKey.decapsulate(hexOf(t, "c")) == hexOf(t, "K"))
+      } else {
+        main.check(t["tcId"], refused({ -> set.fromSeed(hexOf(t, "seed")).decapsulationKey.decapsulate(hexOf(t, "c")) }))
+      }
+    }
+  }
+  main.report()
+  // Encapsulation with m given: c and K; keys whose numbers pass q, or of the wrong size, refused.
+  val encaps = Tally("Wycheproof mlkem_${strength}_encaps")
+  for (group in groupsOf(load("data/wycheproof/mlkem_${strength}_encaps_test.json"))) {
+    val set = setNamed(group["parameterSet"] as string)
+    for (t in testsOf(group)) {
+      if (t["result"] == "valid") {
+        val made = set.encapsulationKey(hexOf(t, "ek")).encapsulateDerandomized(hexOf(t, "m"))
+        encaps.check(t["tcId"], made.ciphertext == hexOf(t, "c") and made.sharedSecret == hexOf(t, "K"))
+      } else {
+        encaps.check(t["tcId"], refused({ -> set.encapsulationKey(hexOf(t, "ek")).encapsulateDerandomized(hexOf(t, "m")) }))
+      }
+    }
+  }
+  encaps.report()
+  // Key generation from the seed.
+  val gen = Tally("Wycheproof mlkem_${strength}_keygen_seed")
+  for (group in groupsOf(load("data/wycheproof/mlkem_${strength}_keygen_seed_test.json"))) {
+    val set = setNamed(group["parameterSet"] as string)
+    for (t in testsOf(group)) {
+      val pair = set.fromSeed(hexOf(t, "seed"))
+      gen.check(t["tcId"], pair.encapsulationKey.bytes == hexOf(t, "ek") and pair.decapsulationKey.bytes == hexOf(t, "dk"))
+    }
+  }
+  gen.report()
+  // Decapsulation from the expanded key: one whose hash is wrong, or of the wrong size, refused.
+  val semi = Tally("Wycheproof mlkem_${strength}_semi_expanded_decaps")
+  for (group in groupsOf(load("data/wycheproof/mlkem_${strength}_semi_expanded_decaps_test.json"))) {
+    val set = setNamed(group["parameterSet"] as string)
+    for (t in mapsOf(group["tests"])) {
+      if (t["result"] == "valid") {
+        semi.check(t["tcId"], set.decapsulationKey(hexOf(t, "dk")).decapsulate(hexOf(t, "c")) == hexOf(t, "K"))
+      } else {
+        semi.check(t["tcId"], refused({ -> set.decapsulationKey(hexOf(t, "dk")).decapsulate(hexOf(t, "c")) }))
+      }
+    }
+  }
+  semi.report()
+}
+// expect: Wycheproof mlkem_512: every case right
+// expect: Wycheproof mlkem_512_encaps: every case right
+// expect: Wycheproof mlkem_512_keygen_seed: every case right
+// expect: Wycheproof mlkem_512_semi_expanded_decaps: every case right
+// expect: Wycheproof mlkem_768: every case right
+// expect: Wycheproof mlkem_768_encaps: every case right
+// expect: Wycheproof mlkem_768_keygen_seed: every case right
+// expect: Wycheproof mlkem_768_semi_expanded_decaps: every case right
+// expect: Wycheproof mlkem_1024: every case right
+// expect: Wycheproof mlkem_1024_encaps: every case right
+// expect: Wycheproof mlkem_1024_keygen_seed: every case right
+// expect: Wycheproof mlkem_1024_semi_expanded_decaps: every case right
+
+// ---- The API ----
+for (set in [MlKem512, MlKem768, MlKem1024]) {
+  val (decapsulationKey, encapsulationKey) = set.generate()
+  val (secret, ciphertext) = encapsulationKey.encapsulate()
+  print(set.strength, encapsulationKey.bytes.size, decapsulationKey.bytes.size, ciphertext.size, secret.size,
+        decapsulationKey.decapsulate(ciphertext) == secret, decapsulationKey.seed!!.size,
+        set.fromSeed(decapsulationKey.seed!!).decapsulationKey.decapsulate(ciphertext) == secret,
+        set.decapsulationKey(decapsulationKey.bytes).decapsulate(ciphertext) == secret,
+        set.encapsulationKey(encapsulationKey.bytes) == encapsulationKey)
+}
+// expect: 512 800 1632 768 32 true 64 true true true
+// expect: 768 1184 2400 1088 32 true 64 true true true
+// expect: 1024 1568 3168 1568 32 true 64 true true true
+// Each encapsulation is new; a ciphertext changed gives another secret, the same each time (implicit
+// rejection), never an error.
+val (dk, ek) = MlKem768.generate()
+val first = ek.encapsulate()
+val second = ek.encapsulate()
+print(first.sharedSecret != second.sharedSecret, first.ciphertext != second.ciphertext)   // expect: true true
+val changed = Bytes(first.ciphertext)
+changed[100] = (changed[100].toInt() ^ 1).toByte()
+val rejected = dk.decapsulate(changed)
+print(rejected != first.sharedSecret, rejected == dk.decapsulate(changed), rejected.size)   // expect: true true 32
+// What is refused.
+for (bad in [{ -> MlKem768.fromSeed(Bytes(63)) }, { -> MlKem768.encapsulationKey(Bytes(1183)) },
+             { -> MlKem768.encapsulationKey(Bytes(1184).fill(0xFF.toByte())) }, { -> MlKem768.decapsulationKey(Bytes(2400)) },
+             { -> dk.decapsulate(Bytes(1087)) }, { -> ek.encapsulateDerandomized(Bytes(31)) },
+             { -> MlKem512.encapsulationKey(ek.bytes) }]) {
+  try { bad(); print("taken") } catch (e : IllegalArgumentException) { print(e.message) }
+}
+// expect: an ML-KEM seed is 64 bytes, not 63
+// expect: an ML-KEM-768 encapsulation key is 1184 bytes, not 1183
+// expect: not an ML-KEM-768 encapsulation key: a number in it is not below q
+// expect: not an ML-KEM-768 decapsulation key: its hash of its encapsulation key is wrong
+// expect: an ML-KEM-768 ciphertext is 1088 bytes, not 1087
+// expect: ML-KEM's randomness is 32 bytes, not 31
+// expect: an ML-KEM-512 encapsulation key is 800 bytes, not 1184
+print(dk, ek, MlKem1024.decapsulationKeySize, MlKem1024.ciphertextSize)   // expect: MlKemDecapsulationKey(ML-KEM-768) MlKemEncapsulationKey(ML-KEM-768) 3168 1568
