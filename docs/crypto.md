@@ -151,7 +151,9 @@ ChaCha20-Poly1305. Options' `legacySuites = true` adds TLS 1.2's older ones, ECD
 an HMAC (SHA-1, SHA-256 or SHA-384), after every other, so they are used only where the peer has
 nothing newer: mail servers configured long ago, which would otherwise send in the clear. Their
 records are checked in a time that does not depend on their padding (against Lucky 13). They are
-for opportunistic mail alone, never HTTPS, and need TLS 1.2 allowed.
+for opportunistic mail alone, never HTTPS, and need TLS 1.2 allowed. With them on, a TLS 1.2 peer
+without the extended master secret (RFC 7627; OpenSSL before 1.1.0) is taken too, where it is
+refused otherwise; `TlsSocket.extendedMasterSecret` is then false, worth a line in a log.
 
 ```
 val forMail = TlsClientOptions(trust = TrustStore.none, legacySuites = true)

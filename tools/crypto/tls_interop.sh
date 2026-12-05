@@ -142,7 +142,14 @@ done
 for s in ECDHE-RSA-AES128-SHA256 ECDHE-RSA-AES256-SHA384 ECDHE-RSA-AES128-SHA ECDHE-RSA-AES256-SHA; do
   client_case "1.2 legacy $s" "tls12 TLS_ECDHE_RSA_WITH_AES_.*_CBC_SHA.* .*200 ok" -tls1_2 -cipher $s -cert "$work/rsa.pem" -key "$work/rsa.key" -- --legacy
 done
-client_case "refused: 1.2 server without the extended master secret, legacy on" "REFUSED: .*extended master secret" -tls1_2 -cipher ECDHE-ECDSA-AES128-SHA -no_ems -- --legacy
+# A server without the extended master secret (RFC 7627; OpenSSL before 1.1.0): taken under
+# legacySuites alone (outstanding.html o-legacy-ems), whatever the suite.
+client_case "1.2 server without the extended master secret, legacy on" "tls12 TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA .*ems=false .*200 ok" -tls1_2 -cipher ECDHE-ECDSA-AES128-SHA -no_ems -- --legacy
+client_case "1.2 GCM server without the extended master secret, legacy on" "tls12 TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256 .*ems=false .*200 ok" -tls1_2 -no_ems -- --legacy
+client_case "1.2 RSA server without the extended master secret, legacy on" "tls12 TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA384 .*ems=false .*200 ok" -tls1_2 -cipher ECDHE-RSA-AES256-SHA384 -cert "$work/rsa.pem" -key "$work/rsa.key" -no_ems -- --legacy
+client_case "refused: 1.2 server without the extended master secret, legacy off" "REFUSED: .*extended master secret.*legacySuites" -tls1_2 -no_ems
+client_case "1.2 with the extended master secret" "tls12 .*ems=true .*200 ok" -tls1_2 -- --legacy
+client_case "1.3: ems=true" "tls13 .*ems=true .*200 ok" -- --legacy
 client_case "legacy on, a 1.3 server: 1.3" "tls13 TLS_AES_128_GCM_SHA256 .*200 ok" -- --legacy
 client_case "legacy on, a 1.2 server with GCM: GCM" "tls12 TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256 .*200 ok" -tls1_2 -- --legacy
 client_case "refused: 1.3 only against 1.2 only" "REFUSED: .*protocol_version" -tls1_2 -- --tls13
@@ -175,7 +182,9 @@ done
 for s in ECDHE-RSA-AES128-SHA256 ECDHE-RSA-AES256-SHA384 ECDHE-RSA-AES128-SHA ECDHE-RSA-AES256-SHA; do
   p12="$work/rsa.p12" server_case "1.2 legacy $s" "Cipher is $s" --legacy -- -tls1_2 -cipher $s
 done
-server_case "refused: 1.2 client without the extended master secret, legacy on" "REFUSED: .*extended master secret" --legacy -- -tls1_2 -cipher ECDHE-ECDSA-AES128-SHA -no_ems
+server_case "1.2 client without the extended master secret, legacy on" "tls12 TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA .*ems=false request=GET" --legacy -- -tls1_2 -cipher ECDHE-ECDSA-AES128-SHA -no_ems
+server_case "1.2 GCM client without the extended master secret, legacy on" "tls12 TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256 .*ems=false request=GET" --legacy -- -tls1_2 -no_ems
+server_case "refused: 1.2 client without the extended master secret, legacy off" "REFUSED: .*extended master secret.*legacySuites" -- -tls1_2 -no_ems
 server_case "refused: 1.2 CBC suites, legacy off" "REFUSED: .*no TLS 1.2 suite" -- -tls1_2 -cipher ECDHE-ECDSA-AES128-SHA256
 server_case "legacy on, a client with GCM: GCM" "Cipher is ECDHE-ECDSA-AES128-GCM-SHA256" --legacy -- -tls1_2
 server_case "legacy on, a 1.3 client: 1.3" "tls13 TLS_AES_128_GCM_SHA256" --legacy

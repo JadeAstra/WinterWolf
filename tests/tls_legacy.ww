@@ -3,9 +3,12 @@
 // lib/Crypto's __TlsCbc, as TlsRecord.ww calls it): each sealed the same as one made by hand from RFC
 // 5246 6.2.3.2 with Crypto's Hmac and the AES-CBC private keys use; every padding length a peer may
 // send (0 to 255) opened; a record changed anywhere, with a wrong padding, a wrong MAC, the wrong
-// sequence number or too short, each refused alike. Then connections over the loopback: each suite
-// both ways with a quarter of a megabyte each way, which suite is chosen where both sides have
-// newer ones, and the options refused. tools/crypto/tls_interop.sh checks the same against OpenSSL.
+// sequence number or too short, each refused alike. The master secret without the extended one
+// (RFC 5246 8.1), which legacySuites takes from a peer that has no other (outstanding.html
+// o-legacy-ems), against one made by hand. Then connections over the loopback: each suite both ways
+// with a quarter of a megabyte each way, which suite is chosen where both sides have newer ones, and
+// the options refused. tools/crypto/tls_interop.sh checks the same against OpenSSL, peers without the
+// extended master secret too (OpenSSL's -no_ems; this side always has it, so the loopback cannot).
 import Crypto.*
 
 // ---- The records ----
@@ -121,6 +124,39 @@ for (shape in shapes) {
 }
 println(sealedAlike, openedEvery, refused, wrongly)   // expect: 32 256 500 []
 
+// ---- The master secret ----
+
+// RFC 5246 5's P_hash, by hand: HMAC(secret, A(i) + seed) with A(0) = seed, A(i) = HMAC(secret, A(i-1)).
+fun pHash(kind : int, secret : Bytes, seed : Bytes, size : int) : Bytes {
+  val parts : open List<Bytes> = []
+  var a = seed
+  var n = 0
+  while (n < size) {
+    a = Hmac(macHash(kind), secret).update(a).digest()
+    val block = Hmac(macHash(kind), secret).update(a).update(seed).digest()
+    parts.add(block)
+    n += block.size
+  }
+  return join(parts)[0..<size]
+}
+val preMaster = pattern(32, 3)
+val clientRandom = pattern(32, 5)
+val serverRandom = pattern(32, 9)
+val transcript = __Messages12()
+transcript.add(pattern(300, 1))
+var mastersAlike = 0
+// TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA256 (the PRF with SHA-256) and ..._AES_256_CBC_SHA384 (SHA-384).
+for (suite in [0xC023, 0xC024]) {
+  val kind = suite == 0xC024 ? 2 : 1
+  val keys = __TlsKeys(suite)
+  val plain = pHash(kind, preMaster, join(["master secret".toBytes(), clientRandom, serverRandom]), 48)
+  val extended = pHash(kind, preMaster, join(["extended master secret".toBytes(), keys.digest(pattern(300, 1))]), 48)
+  if (__master12(keys, preMaster, false, transcript, clientRandom, serverRandom) == plain) { mastersAlike++ }
+  if (__master12(keys, preMaster, true, transcript, clientRandom, serverRandom) == extended) { mastersAlike++ }
+  if (plain != extended) { mastersAlike++ }
+}
+println(mastersAlike)   // expect: 6
+
 // ---- Connections ----
 
 val dir = "data/certs/tls"
@@ -132,7 +168,8 @@ val listener = ServerSocket(0, bindAddress = "127.0.0.1")
 val port = listener.localPort
 val bigSize = Program.environment["WW_TEST_QUICK"] == "1" ? 65536 : 262144
 
-fun describe(t : TlsSocket) : string => "${t.version} ${t.cipherSuite}"
+// Both sides here always have the extended master secret: "ems=false" would be a fault.
+fun describe(t : TlsSocket) : string => "${t.version} ${t.cipherSuite}${t.extendedMasterSecret ? "" : " ems=false"}"
 
 // One connection: the client sends a line and bigSize bytes, the server answers with the line, the
 // bytes' hash and bigSize bytes of its own, whose hash the client gives.

@@ -1,9 +1,21 @@
 // ---- TLS 1.2: ECDHE with AEAD ciphers, and AES-CBC where asked for (networking plan, part 5) ----
 //
 // RFC 5246 with ECDHE (RFC 8422) and AES-GCM (RFC 5288) or ChaCha20-Poly1305 (RFC 7905), the
-// extended master secret required (RFC 7627, against the triple handshake), and no renegotiation
-// (RFC 5746's empty renegotiation_info sent, a HelloRequest answered no_renegotiation). No
-// sessions resumed: a TLS 1.2 handshake is whole each time.
+// extended master secret required (RFC 7627, against the triple handshake) unless legacySuites is
+// set, and no renegotiation (RFC 5746's empty renegotiation_info sent, a HelloRequest answered
+// no_renegotiation). No sessions resumed: a TLS 1.2 handshake is whole each time.
+
+// The master secret: the extended one (RFC 7627 4), over the handshake so far, where both sides
+// have it; RFC 5246 8.1's, over the two randoms alone, where the peer has not and legacySuites took
+// it (old mail servers: OpenSSL has the extended one from 1.1.0, 2016). Without it the triple
+// handshake attack makes one master secret serve two connections, which pays only through a
+// session resumed or renegotiated across them, or a channel binding read from it (tls-unique, an
+// exporter); TLS 1.2 here has none of them. Should one of those come, the extended master secret
+// must be required again, legacySuites or not.
+fun __master12(keys : __TlsKeys, preMaster : Bytes, extended : bool, messages : __Messages12, clientRandom : Bytes, serverRandom : Bytes) : Bytes {
+  if (extended) { return __prf12(keys, preMaster, "extended master secret", messages.hash(keys), 48) }
+  return __prf12(keys, preMaster, "master secret", __TlsWriter().bytes(clientRandom).bytes(serverRandom).toBytes(), 48)
+}
 
 // The suites of TLS 1.2 offered or taken, most wanted first.
 fun __suites12() : List<int> {
@@ -110,7 +122,11 @@ fun __client12(c : __TlsConnection, o : TlsClientOptions, host : string, sni : s
                 (t == __Tls.serverName and sni != null) or (t == __Tls.alpn and o.alpn.isNotEmpty())
     if (!asked) { __fault(__Tls.unsupportedExtension, "extension $t in ServerHello, which was not asked for") }
   }
-  if (!ext.has(__Tls.extendedMasterSecret)) { __fault(__Tls.handshakeFailure, "the server has no extended master secret (RFC 7627), which TLS 1.2 here requires") }
+  val extended = ext.has(__Tls.extendedMasterSecret)
+  if (!extended and !o.legacySuites) {
+    __fault(__Tls.handshakeFailure, "the server has no extended master secret (RFC 7627), which TLS 1.2 here requires (legacySuites takes it)")
+  }
+  c.extendedMaster = extended
   val reneg = ext.get(__Tls.renegotiationInfo)
   if (reneg != null and reneg!!.opaque(1).size != 0) { __fault(__Tls.handshakeFailure, "a renegotiation_info that is not empty") }
   val alpn = ext.get(__Tls.alpn)
@@ -189,7 +205,7 @@ fun __client12(c : __TlsConnection, o : TlsClientOptions, host : string, sni : s
   val cke = __handshakeMessage(__Tls.clientKeyExchange) { w -> w.vector(1) { it.bytes(share.publicBytes) } }
   messages.add(cke)
   flight.bytes(cke)
-  val master = __prf12(keys, preMaster, "extended master secret", messages.hash(keys), 48)
+  val master = __master12(keys, preMaster, extended, messages, clientRandom, serverRandom)
   if (signWith != null) {
     val sig = __signScheme(signWith!!, o.identity!!.key, messages.all.toBytes())
     val cvm = __handshakeMessage(__Tls.certificateVerify) { w -> w.u16(signWith!!).vector(2) { it.bytes(sig) } }
@@ -235,7 +251,11 @@ fun __server12(c : __TlsConnection, o : TlsServerOptions, hello : __ClientHello)
   if (hello.suites.contains(__Tls.fallbackScsv) and o.maximumVersion == TlsVersion.tls13) {
     __fault(__Tls.inappropriateFallback, "the client fell back to TLS 1.2, and TLS 1.3 is here")
   }
-  if (!hello.ext.has(__Tls.extendedMasterSecret)) { __fault(__Tls.handshakeFailure, "the client has no extended master secret (RFC 7627), which TLS 1.2 here requires") }
+  val extended = hello.ext.has(__Tls.extendedMasterSecret)
+  if (!extended and !o.legacySuites) {
+    __fault(__Tls.handshakeFailure, "the client has no extended master secret (RFC 7627), which TLS 1.2 here requires (legacySuites takes it)")
+  }
+  c.extendedMaster = extended
   if (!hello.ext.has(__Tls.renegotiationInfo) and !hello.suites.contains(__Tls.emptyRenegotiationInfo)) {
     __fault(__Tls.handshakeFailure, "the client has no secure renegotiation (RFC 5746)")
   }
@@ -291,7 +311,7 @@ fun __server12(c : __TlsConnection, o : TlsServerOptions, hello : __ClientHello)
     w.u16(suite!!).u8(0)
     w.vector(2) { e ->
       e.extension(__Tls.renegotiationInfo) { it.u8(0) }
-      e.extension(__Tls.extendedMasterSecret) { }
+      if (extended) { e.extension(__Tls.extendedMasterSecret) { } }
       e.extension(__Tls.ecPointFormats) { x -> x.vector(1) { it.u8(0) } }
       if (c.alpn != null) { e.extension(__Tls.alpn) { x -> x.vector(2) { l -> l.vector(1) { it.bytes(c.alpn!!.toBytes()) } } } }
       if (c.serverName != null) { e.extension(__Tls.serverName) { } }
@@ -349,7 +369,7 @@ fun __server12(c : __TlsConnection, o : TlsServerOptions, hello : __ClientHello)
   kr.done()
   val preMaster = share.agree(peer)
   messages.add(m.raw)
-  val master = __prf12(keys, preMaster, "extended master secret", messages.hash(keys), 48)
+  val master = __master12(keys, preMaster, extended, messages, hello.random, serverRandom)
   if (clientChain.isNotEmpty()) {
     val cv = c.nextHandshake()
     if (cv.type != __Tls.certificateVerify) { __fault(__Tls.unexpectedMessage, "message ${cv.type} where the client's CertificateVerify belongs") }
