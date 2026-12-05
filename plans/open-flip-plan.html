@@ -97,6 +97,8 @@ td.num, th.num { text-align: right; white-space: nowrap; font-variant-numeric: t
 <li><a href="#of-others">What other languages do</a></li>
 <li><a href="#of-rule">The rule</a></li>
 <li><a href="#of-examples">What code looks like</a></li>
+<li><a href="#of-risks">The risks</a></li>
+<li><a href="#of-listspan"><code>ListView</code> becomes <code>ListSpan</code></a></li>
 <li><a href="#of-checker">What changes in the checker and the compiler</a></li>
 <li><a href="#of-convert">Converting the code</a></li>
 <li><a href="#of-parts">The parts, each with its gate</a></li>
@@ -180,6 +182,22 @@ val children : List&lt;Widget&gt;  get() = items              val children : vie
 xs.toOpenList()                                        xs.toList()</code></pre>
 <p>Where a plain parameter is given a list of a type below its own, the checker says: "show(...) takes a List&lt;Component&gt;, which may be changed, so only a list of exactly that type; one only read is written view List&lt;Component&gt;, which takes a List&lt;Button&gt; (D193)".</p>
 
+<h2 id="of-risks">The risks</h2>
+<p>Asked 2026-12-05 ("besides adding non buttons to a button list when the parameter takes components, what are the other risks?"). That one stays an error: a plain <code>List&lt;Component&gt;</code> takes only a list of exactly that type, and a <code>view List&lt;Component&gt;</code> takes a <code>List&lt;Button&gt;</code> but cannot add to it. What the flip brings is more names that can change one list:</p>
+<ol>
+<li><strong>A function changes the caller's list unasked</strong> (<code>xs.sortDescending()</code> on a parameter): a plain parameter cannot now, and nothing in its signature says so after. The commonest bug of its kind in Python, Java and JavaScript. Question 2 decides how much of the promise stays.</li>
+<li><strong>A class hands out what it keeps, and callers go round its rules</strong> (a component's children, a model's rows, a cache): no parent set, no layout, no listeners told; nothing fails, things are quietly wrong. The plan keeps <code>view</code> on these; the tool finds getters and functions returning a field, not every indirect case.</li>
+<li><strong>Shared tables at the top of a file become changeable by all</strong>: 67 <code>val</code>s in <code>src/std</code> and <code>lib</code> typed as a plain collection (<code>__powersOfTen</code>, Decimal's condition lists), read-only by type now. Question 6.</li>
+<li><strong>A list changed while another loops over it</strong> (a listener or callee adding or removing): a loop sees the list as it is, so items are skipped or seen twice, not an error. Possible now through <code>open</code>; more lists are changeable after.</li>
+<li><strong>Parallel sections: one mistake found later.</strong> Workers are no risk: a message is copied, a frozen one shared read-only (D97). A parallel section reads any list around its lambda, nearly always an open one made by a literal, and the runtime refuses a change to one (a core changes only its item and what it makes): checked 2026-12-05, <code>val moved = []</code> changed in a section is an error as it runs, today and after; reading a shared list is fine. Only a list that came in as a plain parameter and is changed in a section moves, from an error where the program is compiled to one as it runs. Nothing can be damaged.</li>
+<li><strong>Signatures say less</strong>: <code>fun process(items : List&lt;Order&gt;)</code> no longer tells whether it changes <code>items</code>; the trade C#, Java and Python make.</li>
+</ol>
+<p>Not risks, checked: default values are worked out at each call (<code>fun f(xs : open List&lt;int&gt; = [])</code> adding one, called three times, gives 1 1 1; no shared default as in Python); a key must be frozen, as the program runs, as now; native code never reads the mark; the program runs as before (only <code>is</code> and <code>as</code>, question 3).</p>
+
+<h2 id="of-listspan"><code>ListView</code> becomes <code>ListSpan</code></h2>
+<p>D96's <code>ListView&lt;T&gt;</code> (<code>src/std/parallel.ww</code>) is a stretch of a list read and changed in place, the halves <code>splitAt</code> hands out so that two functions in a <code>parallel(...)</code> each write their own part of one list (<code>parallelSort</code> is built on it). Beside <code>view List&lt;T&gt;</code>, a whole list only read, the name would say the opposite of what it is. Renamed <code>ListSpan&lt;T&gt;</code>, the name C# (<code>Span&lt;T&gt;</code>) and C++ (<code>std::span</code>) give a window onto items, written through, copying nothing. 16 uses in 3 files (<code>parallel.ww</code>, <code>tests/parallel_views.ww</code>, <code>tests/parallel_null_bits.ww</code>) and <code>concurrency.md</code>; <code>ListView</code> then an error naming <code>ListSpan</code>.</p>
+<div class="verdict decided"><span class="label">Decided</span><span class="note">2026-12-05, the user, from the names offered: <code>ListSpan</code>.</span></div>
+
 <h2 id="of-checker">What changes in the checker and the compiler</h2>
 <p>Small, because the checker keeps one flag for this (<code>Type::open</code>) and every rule reads it:</p>
 <ul>
@@ -193,7 +211,7 @@ xs.toOpenList()                                        xs.toList()</code></pre>
 
 <h2 id="of-convert">Converting the code</h2>
 <p>By a tool, <code>tools/convert/open-to-view.ww</code>, which reads each <code>.ww</code> file's tokens (not text, so strings and comments are left alone) and writes each written collection type again: <code>open List&lt;...&gt;</code> becomes <code>List&lt;...&gt;</code>; a plain one becomes <code>view List&lt;...&gt;</code> or stays plain as question 2 decides. Then the checker runs over all of it, and each place it refuses (a list of a narrower type given to a plain parameter, a reading extension called on a view) gets <code>view</code>, by hand or by the tool from the checker's list. The tool is kept, for programs written outside this repository: it is offered for <code>examples/sudoku.ww</code> and the user's own files, never run on them without the user's word.</p>
-<p>Converted: <code>src/std</code> (608 <code>open</code>s, 43 files), <code>lib</code> (1,049, 114 files), <code>tests</code> (689, 211 files), <code>tools</code> (56), <code>examples</code> (20), the docs (<code>language.html</code>, <code>language-template.html</code>, <code>docs/language/*.md</code>, <code>porting.md</code>, <code>concurrency.md</code>), and <code>tests/check/open.ww</code> written again as <code>check/view.ww</code> with every rule above.</p>
+<p>Converted: <code>src/std</code> (608 <code>open</code>s, 43 files), <code>lib</code> (1,049, 114 files), <code>tests</code> (689, 211 files), <code>tools</code> (56), <code>examples</code> (20), the docs (<code>language.html</code>, <code>language-template.html</code>, <code>docs/language/*.md</code>, <code>porting.md</code>, <code>concurrency.md</code>), and <code>tests/check/open.ww</code> written again as <code>check/view.ww</code> with every rule above; <code>ListView</code> renamed <code>ListSpan</code>, and the shared tables as question 6 decides.</p>
 
 <h2 id="of-parts">The parts, each with its gate</h2>
 <div class="table"><table>
@@ -253,6 +271,18 @@ xs.toOpenList()                                        xs.toList()</code></pre>
 <li><strong>After the Snippy speed work in hand</strong> (the native list adds, o-bigint-speed's step 2).</li>
 </ul>
 <p><em>Recommended:</em> next. Why: every day of new code adds <code>open</code>s the tool must convert, and the other sessions (emitter, projects-needs) write code with it too; they are told before it lands, since it touches every file they work in.</p>
+<div class="verdict"><span class="label">Decision</span><span class="blank"></span></div>
+</section>
+
+<section class="decision">
+<h3><span class="code">6</span>Collections at the top of a file</h3>
+<p>67 <code>val</code>s in <code>src/std</code> and <code>lib</code> (risk 3) hold tables every caller shares, typed as a plain collection, so read-only now; after the flip, plain would make them changeable by anyone.</p>
+<ul>
+<li><strong><code>FrozenList</code>, <code>FrozenMap</code>, <code>FrozenSet</code></strong>: nobody can change them, and a frozen one is also read by threads and workers without a copy (D97).</li>
+<li><strong><code>view</code></strong>: read-only through that name, as now.</li>
+<li><strong>Plain</strong>, changeable, as everything else.</li>
+</ul>
+<p><em>Recommended:</em> frozen. Why: a table at the top of a file is never meant to change, and frozen is the one form that says so to every thread as well as to the checker; <code>view</code> would still let the list it names be changed through a changeable name for it. The checker could then warn where a top-level <code>val</code> holds a plain collection, which keeps new ones from slipping in.</p>
 <div class="verdict"><span class="label">Decision</span><span class="blank"></span></div>
 </section>
 
