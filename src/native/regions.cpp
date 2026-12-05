@@ -3576,7 +3576,10 @@ struct Region {
                     const int obj = c.objectSlot(u8(x, 1));
                     const Value* const seenThere = valueSeen(s, obj);
                     const K k = s.kind(obj);
-                    if (seenThere != nullptr && (seenThere->isObjType(ObjType::List) || seenThere->isString()) &&
+                    // (Or a set's or a map's, its live entries, 2026-12-05.)
+                    if (seenThere != nullptr &&
+                        (seenThere->isObjType(ObjType::List) || seenThere->isString() || seenThere->isObjType(ObjType::Set) ||
+                         seenThere->isObjType(ObjType::Map)) &&
                         (k.bits == kEntry || inMemory(k))) {
                         // (Not of bytes, which have neither: chklist, a miss there, the VM's call.)
                         LOp& chk = c.op("chklist");

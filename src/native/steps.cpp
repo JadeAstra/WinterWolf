@@ -2474,6 +2474,13 @@ INLINE bool sizeOf(const Slot& s, Frame base, int64_t& out) {
         out = word<const uint8_t*>(o + kBytesData + 8) - word<const uint8_t*>(o + kBytesData);
         return true;
     }
+    // A map's or a set's live entries (2026-12-05, `isEmpty()` of toww's `memWatches`); a set that is a view of a map's
+    // keys, values or entries has as many as the map.
+    if (o[kObjType] == kTypeMapObj || o[kObjType] == kTypeSetObj) {
+        const uint8_t* const viewOf = o[kObjType] == kTypeSetObj ? word<const uint8_t*>(o + kSetViewOf) : nullptr;
+        out = word<uint32_t>((viewOf != nullptr ? viewOf : o) + kTableAt + kTableLive);
+        return true;
+    }
     if (o[kObjType] != kTypeList) return false;
     const uint8_t* pack = word<const uint8_t*>(o + kListPack);
     if (pack != nullptr) {
