@@ -77,19 +77,19 @@ fun pyToFloat(x : any?) : float {
 
 internal fun __pyIntAdd(a : int, b : int) : any? {
   val r = a &+ b
-  if (((a ^ r) & (b ^ r)) < 0) { return pyNorm(BigInt.of(a) + BigInt.of(b)) }
+  if (((a ^ r) & (b ^ r)) < 0) { return pyNorm(BigInt.of(a) + b) }
   return r
 }
 
 internal fun __pyIntSub(a : int, b : int) : any? {
   val r = a &- b
-  if (((a ^ b) & (a ^ r)) < 0) { return pyNorm(BigInt.of(a) - BigInt.of(b)) }
+  if (((a ^ b) & (a ^ r)) < 0) { return pyNorm(BigInt.of(a) - b) }
   return r
 }
 
 internal fun __pyIntMul(a : int, b : int) : any? {
   if (a > -3037000499 and a < 3037000499 and b > -3037000499 and b < 3037000499) { return a * b }
-  return pyNorm(BigInt.of(a) * BigInt.of(b))
+  return pyNorm(BigInt.of(a) * b)
 }
 
 internal fun __pyFloorDivInt(a : int, b : int) : any? {
@@ -579,12 +579,40 @@ fun pyUnsupported(a : any?, b : any?, op : int, inplace : bool = false) : PyErro
 // exactly: Python compares the two exactly.
 internal fun __pyExactFloat(i : int) : bool => i >= -9007199254740992 and i <= 9007199254740992
 
+// A BigInt with an int or a BigInt in +, - and *: BigInt's own operators at once (its int ones make
+// no BigInt of a small int), not through pyBinary's look-ups and __pyNumberOp's tests, 1.3 us a time
+// (o-bigint-speed); pyUnbound where the two are not such.
+internal fun __pyBigArith(a : any?, b : any?, op : int) : any? {
+  if (a is BigInt) {
+    val x = a as BigInt
+    if (b is int) {
+      val j = b as int
+      return pyNorm(op == 0 ? x + j : op == 1 ? x - j : x * j)
+    }
+    if (b is BigInt) {
+      val y = b as BigInt
+      return pyNorm(op == 0 ? x + y : op == 1 ? x - y : x * y)
+    }
+    return pyUnbound
+  }
+  if (a is int and b is BigInt) {
+    val i = a as int
+    val y = b as BigInt
+    return pyNorm(op == 0 ? y + i : op == 1 ? -(y - i) : y * i)
+  }
+  return pyUnbound
+}
+
 fun pyAdd(a : any?, b : any?) : any? {
   if (a is int and b is int) { return __pyIntAdd(a as int, b as int) }
   if (a is float and b is float) { return (a as float) + (b as float) }
   if (a is int and b is float) { return (a as int).toFloat() + (b as float) }
   if (a is float and b is int) { return (a as float) + (b as int).toFloat() }
   if (a is string and b is string) { return (a as string) + (b as string) }
+  if (a is BigInt or b is BigInt) {
+    val r = __pyBigArith(a, b, 0)
+    if (r !== pyUnbound) { return r }
+  }
   return pyBinary(a, b, 0)
 }
 fun pySub(a : any?, b : any?) : any? {
@@ -592,6 +620,10 @@ fun pySub(a : any?, b : any?) : any? {
   if (a is float and b is float) { return (a as float) - (b as float) }
   if (a is int and b is float) { return (a as int).toFloat() - (b as float) }
   if (a is float and b is int) { return (a as float) - (b as int).toFloat() }
+  if (a is BigInt or b is BigInt) {
+    val r = __pyBigArith(a, b, 1)
+    if (r !== pyUnbound) { return r }
+  }
   return pyBinary(a, b, 1)
 }
 fun pyMul(a : any?, b : any?) : any? {
@@ -599,6 +631,10 @@ fun pyMul(a : any?, b : any?) : any? {
   if (a is float and b is float) { return (a as float) * (b as float) }
   if (a is int and b is float) { return (a as int).toFloat() * (b as float) }
   if (a is float and b is int) { return (a as float) * (b as int).toFloat() }
+  if (a is BigInt or b is BigInt) {
+    val r = __pyBigArith(a, b, 2)
+    if (r !== pyUnbound) { return r }
+  }
   return pyBinary(a, b, 2)
 }
 fun pyMatMul(a : any?, b : any?) : any? => pyBinary(a, b, 3)
@@ -618,6 +654,8 @@ fun pyFloorDiv(a : any?, b : any?) : any? {
     val j = b as int
     return i >= 0 ? i / j : __pyFloorDivInt(i, j)
   }
+  // A BigInt by an int above 0: one pass over its digits (o-bigint-speed).
+  if (a is BigInt and b is int and (b as int) > 0) { return pyNorm((a as BigInt).floorDiv(b as int)) }
   return pyBinary(a, b, 5)
 }
 fun pyMod(a : any?, b : any?) : any? {
@@ -625,6 +663,7 @@ fun pyMod(a : any?, b : any?) : any? {
     val r = (a as int) % (b as int)
     return r < 0 ? r + (b as int) : r
   }
+  if (a is BigInt and b is int and (b as int) > 0) { return pyNorm((a as BigInt).floorMod(b as int)) }
   // A str formatted with %: straight to the formatting, not through the operator's look-ups (1.6 us
   // a time), but for an object of a class made from str with an __rmod__ of its own, which answers
   // first (str's own % answers any other right side, an object of a class with __rmod__ too).
@@ -703,14 +742,26 @@ fun pyIAdd(a : any?, b : any?) : any? {
   if (a is int and b is int) { return __pyIntAdd(a as int, b as int) }
   if (a is float and b is float) { return (a as float) + (b as float) }
   if (a is string and b is string) { return (a as string) + (b as string) }
+  if (a is BigInt or b is BigInt) {
+    val r = __pyBigArith(a, b, 0)
+    if (r !== pyUnbound) { return r }
+  }
   return pyInplace(a, b, 0)
 }
 fun pyISub(a : any?, b : any?) : any? {
   if (a is int and b is int) { return __pyIntSub(a as int, b as int) }
+  if (a is BigInt or b is BigInt) {
+    val r = __pyBigArith(a, b, 1)
+    if (r !== pyUnbound) { return r }
+  }
   return pyInplace(a, b, 1)
 }
 fun pyIMul(a : any?, b : any?) : any? {
   if (a is int and b is int) { return __pyIntMul(a as int, b as int) }
+  if (a is BigInt or b is BigInt) {
+    val r = __pyBigArith(a, b, 2)
+    if (r !== pyUnbound) { return r }
+  }
   return pyInplace(a, b, 2)
 }
 fun pyIMatMul(a : any?, b : any?) : any? => pyInplace(a, b, 3)

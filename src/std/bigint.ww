@@ -158,13 +158,13 @@ class BigInt {
   // The sum.
   op +(other : BigInt) : BigInt => __bigAdd(sign, mag, other.sign, other.mag)
   // The sum with an int.
-  op +(other : int) : BigInt => this + BigInt.of(other)
+  op +(other : int) : BigInt => other > -__BIG_BASE and other < __BIG_BASE ? __bigAddSmall(sign, mag, other) : this + BigInt.of(other)
   // The sum with a float, as a float.
   op +(other : float) : float => toFloat() + other
   // The difference.
   op -(other : BigInt) : BigInt => __bigAdd(sign, mag, -other.sign, other.mag)
   // The difference with an int.
-  op -(other : int) : BigInt => this - BigInt.of(other)
+  op -(other : int) : BigInt => other > -__BIG_BASE and other < __BIG_BASE ? __bigAddSmall(sign, mag, -other) : this - BigInt.of(other)
   // The difference with a float, as a float.
   op -(other : float) : float => toFloat() - other
   // The number with its sign turned round.
@@ -185,7 +185,11 @@ class BigInt {
   op /(other : BigInt) : BigInt => divRem(other).first
   // Divided by an int, cut toward zero.
   op /(other : int) : BigInt {
-    if (other > 0 and other < __BIG_BASE) { return BigInt(sign, __bigDivSmall(mag, other)[0] as List<int>) }
+    if (other > 0 and other < __BIG_BASE) {
+      val q = mag.toOpenList()
+      __bigDivSmallInPlace(q, other)
+      return BigInt(sign, q)
+    }
     return this / BigInt.of(other)
   }
   // Divided by a float, as the float nearest the exact quotient (rounded once).
@@ -194,7 +198,7 @@ class BigInt {
   op %(other : BigInt) : BigInt => divRem(other).second
   // The rest after dividing by an int, with the sign of this number.
   op %(other : int) : BigInt {
-    if (other > 0 and other < __BIG_BASE) { return BigInt.of(sign * (__bigDivSmall(mag, other)[1] as int)) }
+    if (other > 0 and other < __BIG_BASE) { return __bigOfInt(sign * __bigRemSmall(mag, other)) }
     return this % BigInt.of(other)
   }
 
@@ -211,14 +215,28 @@ class BigInt {
     return r.sign != 0 and r.sign != by.sign ? q - 1 : q
   }
   // floorDiv by an int.
-  fun floorDiv(by : int) : BigInt => floorDiv(BigInt.of(by))
+  fun floorDiv(by : int) : BigInt {
+    // A digit's size above 0: one pass over the digits, no BigInt made of it.
+    if (by > 0 and by < __BIG_BASE) {
+      val q = mag.toOpenList()
+      val r = __bigDivSmallInPlace(q, by)
+      return sign < 0 and r != 0 ? __bigAddSmall(-1, q, -1) : BigInt(sign, q)
+    }
+    return floorDiv(BigInt.of(by))
+  }
   // The rest after floorDiv, with the sign of `by`, as Python's %.
   fun floorMod(by : BigInt) : BigInt {
     val r = divRem(by).second
     return r.sign != 0 and r.sign != by.sign ? r + by : r
   }
   // floorMod by an int.
-  fun floorMod(by : int) : BigInt => floorMod(BigInt.of(by))
+  fun floorMod(by : int) : BigInt {
+    if (by > 0 and by < __BIG_BASE) {
+      val r = __bigRemSmall(mag, by)
+      return __bigOfInt(sign < 0 and r != 0 ? by - r : r)
+    }
+    return floorMod(BigInt.of(by))
+  }
 
   // Its size, the sign dropped.
   fun abs() : BigInt => sign < 0 ? BigInt(1, mag) : this
@@ -723,34 +741,83 @@ fun __bigCmpMag(a : List<int>, b : List<int>) : int {
   return 0
 }
 
+// a + b, two sizes with no zeros at their tops: the digits added as they are made (no list of
+// zeros filled first), the two parts' loops apart, the carry's digit only where there is one; the
+// room for them made first (each list grown as it went was 1.7 us of 4 for 630 digits).
 fun __bigAddMag(a : List<int>, b : List<int>) : List<int> {
-  val (long, short) = a.size >= b.size ? Pair(a, b) : Pair(b, a)
-  val out : open List<int> = List(long.size + 1) { 0 }
+  val long = a.size >= b.size ? a : b
+  val short = a.size >= b.size ? b : a
+  val out : open List<int> = []
+  out.ensureCapacity(long.size + 1)
   var carry = 0
-  for (i in 0 ..< long.size) {
-    val s = long[i] + (i < short.size ? short[i] : 0) + carry
-    out[i] = s & __BIG_MASK
+  for (i in 0 ..< short.size) {
+    val s = long[i] + short[i] + carry
+    out.add(s & __BIG_MASK)
     carry = s >> 30
   }
-  out[long.size] = carry
-  return __bigTrim(out)
+  for (i in short.size ..< long.size) {
+    val s = long[i] + carry
+    out.add(s & __BIG_MASK)
+    carry = s >> 30
+  }
+  if (carry != 0) { out.add(carry) }
+  return out
 }
 
 // a - b, where a is not below b.
 fun __bigSubMag(a : List<int>, b : List<int>) : List<int> {
-  val out : open List<int> = List(a.size) { 0 }
+  val out : open List<int> = []
+  out.ensureCapacity(a.size)
   var borrow = 0
-  for (i in 0 ..< a.size) {
-    var s = a[i] - (i < b.size ? b[i] : 0) - borrow
-    if (s < 0) {
-      s += __BIG_BASE
-      borrow = 1
-    } else {
-      borrow = 0
-    }
-    out[i] = s
+  for (i in 0 ..< b.size) {
+    val s = a[i] - b[i] - borrow
+    out.add(s & __BIG_MASK)
+    borrow = (s >> 30) & 1
+  }
+  for (i in b.size ..< a.size) {
+    val s = a[i] - borrow
+    out.add(s & __BIG_MASK)
+    borrow = (s >> 30) & 1
   }
   return __bigTrim(out)
+}
+
+// A size plus a digit (0 to 2^30 - 1).
+fun __bigAddDigit(a : List<int>, d : int) : List<int> {
+  val out : open List<int> = []
+  out.ensureCapacity(a.size + 1)
+  var carry = d
+  for (i in 0 ..< a.size) {
+    val s = a[i] + carry
+    out.add(s & __BIG_MASK)
+    carry = s >> 30
+  }
+  if (carry != 0) { out.add(carry) }
+  return out
+}
+
+// A size minus a digit (0 to 2^30 - 1) not above it.
+fun __bigSubDigit(a : List<int>, d : int) : List<int> {
+  val out : open List<int> = []
+  out.ensureCapacity(a.size)
+  var borrow = d
+  for (i in 0 ..< a.size) {
+    val s = a[i] - borrow
+    out.add(s & __BIG_MASK)
+    borrow = (s >> 30) & 1
+  }
+  return __bigTrim(out)
+}
+
+// The number with sign `sa` and size `a`, plus `v` (above -2^30, below 2^30): no BigInt made of v.
+fun __bigAddSmall(sa : int, a : List<int>, v : int) : BigInt {
+  if (v == 0) { return BigInt(sa, a) }
+  if (sa == 0) { return __bigOfInt(v) }
+  val sv = v < 0 ? -1 : 1
+  val d = v < 0 ? -v : v
+  if (sa == sv) { return BigInt(sa, __bigAddDigit(a, d)) }
+  if (a.size == 1 and a[0] <= d) { return a[0] == d ? BigInt.zero : BigInt(sv, [d - a[0]]) }
+  return BigInt(sa, __bigSubDigit(a, d))
 }
 
 fun __bigAdd(sa : int, a : List<int>, sb : int, b : List<int>) : BigInt {
@@ -1015,16 +1082,18 @@ fun __bigParse(text : string, radix : int) : BigInt? {
 
 // A size times a digit.
 fun __bigMulSmall(a : List<int>, by : int) : List<int> {
-  if (a.isEmpty() or by == 0) { return [] }
-  val out : open List<int> = List(a.size + 1) { 0 }
+  if (by == 0) { return [] }
+  // The digits as they are made; the top one never 0 (no zeros at a's top, `by` not 0).
+  val out : open List<int> = []
+  out.ensureCapacity(a.size + 1)
   var carry = 0
   for (i in 0 ..< a.size) {
     val t = a[i] * by + carry
-    out[i] = t & __BIG_MASK
+    out.add(t & __BIG_MASK)
     carry = t >> 30
   }
-  out[a.size] = carry
-  return __bigTrim(out)
+  if (carry != 0) { out.add(carry) }
+  return out
 }
 
 fun __bigToString(x : BigInt, radix : int) : string {
@@ -1063,6 +1132,17 @@ fun __bigMulAddInPlace(d : open List<int>, by : int, add : int) {
 }
 
 // d = d / by, in place, its top zeros taken off: the rest. `by` is above 0 and below the base.
+// What is left of a size divided by a digit (1 to 2^30 - 1), the quotient not kept.
+fun __bigRemSmall(a : List<int>, by : int) : int {
+  var r = 0
+  var i = a.size - 1
+  while (i >= 0) {
+    r = ((r << 30) | a[i]) % by
+    i -= 1
+  }
+  return r
+}
+
 fun __bigDivSmallInPlace(d : open List<int>, by : int) : int {
   var r = 0
   var i = d.size - 1

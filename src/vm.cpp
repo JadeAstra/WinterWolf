@@ -6057,6 +6057,12 @@ void VM::freezeInside(uint8_t* at, const ValueLayout& layout, int depth) {
 
 ObjTypeInfo* VM::frozenArgs(ObjTypeInfo* type) {
     if (type == nullptr || type->args.empty() || frozenTypeId(unfrozenTypeId(type->id)) == 0) return type;
+    // Most often nothing in it changes (a List<int>): no list of arguments made for that.
+    bool any = false;
+    for (ObjTypeInfo* arg : type->args) {
+        if (frozenWhole(arg) != arg) { any = true; break; }
+    }
+    if (!any) return type;
     std::vector<ObjTypeInfo*> args;
     bool changed = false;
     for (ObjTypeInfo* arg : type->args) {
@@ -6121,9 +6127,18 @@ Value VM::frozenCopy(Value v, int depth) {
                     for (size_t i = 0; i < made->size(); i++) freezeInside(itemAt(made, i), layout, depth);
             }
         } else {
-            for (size_t i = 0; i < list->size(); i++) {
-                const Value item = inner(list->values()[i]);
-                made->values().push_back(item);
+            // Room for all at once, and an item that is no object (an int, a float, a char...)
+            // copied as it is: BigInt's digits are frozen at every result (o-bigint-speed).
+            const size_t n = list->size();
+            made->values().reserve(n);
+            for (size_t i = 0; i < n; i++) {
+                const Value item = list->values()[i];
+                if (!item.isObj() && item.kind != ValueKind::Small && item.kind != ValueKind::Ref) {
+                    made->values().push_back(item);
+                    continue;
+                }
+                const Value copy = inner(item);
+                made->values().push_back(copy);
             }
         }
         made->frozen = stable ? 1 : 2;

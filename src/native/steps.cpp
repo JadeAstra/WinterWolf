@@ -1665,13 +1665,28 @@ INLINE uint8_t* roomToAdd(const Slot& s, Frame base, uint8_t store, uint8_t*& pa
     }
     return end;
 }
+// Whether a step adding to the list with this pack may have room made in it: ww_ret 1, the region
+// keeps no list's block address (2026-11-16); 2, it keeps some (lists looked at once), where the
+// list's block is none of theirs (2026-12-05: BigInt's digits, `out.add(...)` in a loop reading
+// `a[i]`, left for the VM's at every add as the list grew, and a region made again after a thousand
+// rounds then left after each add, its way on never counted). A list with no block yet has nothing
+// a look keeps (a look at it keeps no address and lets nothing be read).
+INLINE bool roomMayBeMade(Frame base, const uint8_t* pack) {
+    if (ww_ret == 1) return true;
+    if (ww_ret != 2) return false;
+    const uint64_t block = word<uint64_t>(pack + kPackBlock);
+    if (block == 0) return true;
+    for (int k = 0; k < kRegionLists; k++)
+        if (ctx->lists[4 * k] == block) return false;
+    return true;
+}
 // roomToAdd for a step adding one item, a list whose items may be null too; where the list has
-// no room and the step may have room made (ww_ret: the region keeps no list's block address,
-// 2026-11-16), made by the VM (ctx->shared->makeRoom: twice the items, at least 8), and looked for again.
-// Without it each add to a list made afresh, as it grows, left for the VM's.
+// no room and the step may have room made (roomMayBeMade), made by the VM (ctx->shared->makeRoom:
+// twice the items, at least 8), and looked for again. Without it each add to a list made afresh, as
+// it grows, left for the VM's.
 INLINE uint8_t* roomMade(const Slot& s, Frame base, uint8_t store, uint8_t*& pack, bool& full) {
     uint8_t* at = roomToAdd(s, base, store, pack, true, &full);
-    if (at == nullptr && full && ww_ret != 0 && ctx->shared->makeRoom(ctx->vm, s.p)) {
+    if (at == nullptr && full && roomMayBeMade(base, pack) && ctx->shared->makeRoom(ctx->vm, s.p)) {
         full = false;
         at = roomToAdd(s, base, store, pack, true, &full);
     }
@@ -1712,7 +1727,7 @@ INLINE void added(uint8_t* pack) {
            the step may (roomMade), or the VM's add (no miss) */                \
         if (static_cast<uint64_t>(word<uint8_t*>(pack + kPackBlock + 16) - end) < width || \
             (pack[kPackNullable] != 0 && !nullWordAt(pack, word<uint64_t>(pack + kPackCount)))) { \
-            if (ww_ret == 0 || !ctx->shared->makeRoom(ctx->vm, o)) JUMP;                \
+            if (!roomMayBeMade(base, pack) || !ctx->shared->makeRoom(ctx->vm, o)) JUMP; \
             end = word<uint8_t*>(pack + kPackBlock + 8);                        \
             if (static_cast<uint64_t>(word<uint8_t*>(pack + kPackBlock + 16) - end) < width || \
                 (pack[kPackNullable] != 0 && !nullWordAt(pack, word<uint64_t>(pack + kPackCount)))) \

@@ -6325,16 +6325,18 @@ struct Region {
         }
     }
 
-    // The steps adding to a list may have the VM make room in it (ret 1: roomMade, 2026-11-16),
-    // where the region looks at no list once: a list looked at keeps its block's address in the
+    // The steps adding to a list may have the VM make room in it (roomMade, 2026-11-16): ret 1 where
+    // the region looks at no list once; 2 where it does (2026-12-05), room then made only in a list
+    // whose block none of the looks keeps: a list looked at keeps its block's address in the
     // context, which the same list in another slot, grown, would leave behind. (Fields looked at
     // keep values, not blocks.)
     void allowRoom() {
+        int64_t ret = 1;
         for (const LOp& look : prologue)
-            if (look.stem.rfind("look", 0) == 0 && look.stem.rfind("lookp", 0) != 0) return;
+            if (look.stem.rfind("look", 0) == 0 && look.stem.rfind("lookp", 0) != 0) ret = 2;
         for (Result& res : results)
             for (LOp& l : res.ops)
-                if (l.stem.rfind("push", 0) == 0 || l.stem == "addsm") l.ret = 1;
+                if (l.stem.rfind("push", 0) == 0 || l.stem == "addsm") l.ret = ret;
     }
 
     void lookAtListsOnce() {
