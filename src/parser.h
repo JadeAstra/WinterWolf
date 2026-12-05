@@ -14,6 +14,9 @@ namespace ww {
 class Parser {
 public:
     Parser(const std::vector<Token>& tokens, std::string file);
+    ~Parser() { restoreSplits(0); }
+    Parser(const Parser&) = delete;
+    Parser& operator=(const Parser&) = delete;
     std::vector<StmtPtr> parseProgram();
 
 private:
@@ -68,9 +71,20 @@ private:
     TypeAnnotation checkedType();
     bool tightNullable_ = false;     // after `is` and `as`, the '?' of a nullable type must touch the type
     bool adjacentToPrevious() const;
-    // How many more type argument lists the '>>' or '>>>' at hand closes, besides the inner one
-    // that read it.
-    int pendingTypeClose_ = 0;
+    // A '>' that ends type arguments may be the first of a token the lexer read whole: '>>' in
+    // `List<List<int>>`, '>>=' in `Set<List<int>>= setOf()`. closeAngle takes that '>' off and
+    // leaves the rest ('>', '>=') where the token was. The tokens belong to whoever made them
+    // (the lexer's vector is hashed after parsing), so every token changed is logged with what
+    // it was, and put back when the parser backs up past it and when parsing ends.
+    struct Split {
+        size_t at;
+        Token was;
+    };
+    std::vector<Split> splits_;
+    void closeAngle(const char* what);
+    void restoreSplits(size_t keep);
+    struct SplitGuard;
+    const Token& sourceToken(size_t i) const;  // the token at i as the lexer made it
     // Inside an index's brackets, where a range may leave out an end: `items[1..]` (D147).
     int inIndex_ = 0;
     std::vector<TypeAnnotation> typeArgumentsRest();  // after '<': the type arguments and '>'

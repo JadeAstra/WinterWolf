@@ -92,6 +92,46 @@ struct Parser::HeaderGuard {
 
 Parser::Parser(const std::vector<Token>& tokens, std::string file) : toks_(tokens), file_(std::move(file)) {}
 
+// Puts every split token back when parsing ends, by a return or an error.
+struct Parser::SplitGuard {
+    Parser& parser;
+    explicit SplitGuard(Parser& p) : parser(p) {}
+    ~SplitGuard() { parser.restoreSplits(0); }
+};
+
+void Parser::closeAngle(const char* what) {
+    TokenType rest;
+    switch (peek().type) {
+        case TokenType::Gt: advance(); return;
+        case TokenType::Shr: rest = TokenType::Gt; break;
+        case TokenType::Ushr: rest = TokenType::Shr; break;
+        case TokenType::GtEq: rest = TokenType::Eq; break;
+        case TokenType::ShrEq: rest = TokenType::GtEq; break;
+        case TokenType::UshrEq: rest = TokenType::ShrEq; break;
+        default: throw error(peek(), std::string("expected ") + what + ", found " + describe(peek()));
+    }
+    // The vectors given to a parser are the caller's own, never const objects.
+    Token& t = const_cast<Token&>(toks_[p_]);
+    splits_.push_back({p_, t});
+    t.type = rest;
+    t.text.erase(0, 1);
+    t.col++;
+    t.newlineBefore = false;
+}
+
+void Parser::restoreSplits(size_t keep) {
+    while (splits_.size() > keep) {
+        const_cast<Token&>(toks_[splits_.back().at]) = std::move(splits_.back().was);
+        splits_.pop_back();
+    }
+}
+
+const Token& Parser::sourceToken(size_t i) const {
+    for (const Split& s : splits_)
+        if (s.at == i) return s.was;
+    return toks_[i];
+}
+
 const Token& Parser::advance() {
     const Token& t = toks_[p_];
     if (t.type != TokenType::Eof) p_++;
@@ -114,6 +154,7 @@ CompileError Parser::error(const Token& at, const std::string& message) const {
 }
 
 std::vector<StmtPtr> Parser::parseProgram() {
+    SplitGuard splits(*this);
     std::vector<StmtPtr> statements;
     for (;;) {
         skipSemicolons();
@@ -136,6 +177,7 @@ void Parser::noneBesides(const Stmt& s) {
 
 // Parses a token stream holding exactly one expression (a string interpolation).
 ExprPtr Parser::parseSingleExpression() {
+    SplitGuard splits(*this);
     ExprPtr e = expression();
     if (!check(TokenType::Eof)) throw error(peek(), "unexpected " + describe(peek()) + " in string interpolation");
     return e;
@@ -376,7 +418,7 @@ StmtPtr Parser::declaration() {
                     expression();
                     const size_t conditionEnd = p_;
                     for (size_t i = conditionStart; i < conditionEnd; i++) {
-                        const Token& t = toks_[i];
+                        const Token& t = sourceToken(i);
                         const bool tight = i == conditionStart || t.type == TokenType::RParen || t.type == TokenType::RBracket ||
                                            t.type == TokenType::DotDot || t.type == TokenType::DotDotLt ||
                                            toks_[i - 1].type == TokenType::DotDot || toks_[i - 1].type == TokenType::DotDotLt ||
@@ -400,7 +442,7 @@ StmtPtr Parser::declaration() {
                     };
                     auto copy = [&](size_t from, size_t to) {
                         for (size_t i = from; i < to; i++) {
-                            made.push_back(toks_[i]);
+                            made.push_back(sourceToken(i));
                             if (i == from) made.back().newlineBefore = false;
                         }
                     };
@@ -979,19 +1021,9 @@ std::vector<TypeAnnotation> Parser::typeArgumentsRest() {
             args.back().accepts = accepts;
         }
     } while (match(TokenType::Comma));
-    if (check(TokenType::Shr) || check(TokenType::Ushr)) {
-        // `List<List<int>>`, `Map<K, List<List<int>>>`: the token closes this list and the ones
-        // around it; the outermost of them reads it.
-        if (pendingTypeClose_ > 0) {
-            if (--pendingTypeClose_ == 0) advance();
-        } else {
-            pendingTypeClose_ = check(TokenType::Shr) ? 1 : 2;
-        }
-    } else if (pendingTypeClose_ > 0) {
-        pendingTypeClose_--;
-    } else {
-        expect(TokenType::Gt, "'>' to end the type arguments");
-    }
+    // `List<List<int>>`, `Map<K, List<List<int>>>`, `Set<List<int>>= setOf()`: one token may
+    // close this list and the ones around it, and hold an '=' after them.
+    closeAngle("'>' to end the type arguments");
     return args;
 }
 
@@ -1018,13 +1050,7 @@ std::vector<TypeParam> Parser::typeParameters() {
         params.push_back(std::move(p));
     } while (match(TokenType::Comma));
     typeParamScopes_.pop_back();
-    if ((check(TokenType::Shr) || check(TokenType::Ushr)) && pendingTypeClose_ > 0) {
-        if (--pendingTypeClose_ == 0) advance();
-    } else if (pendingTypeClose_ > 0) {
-        pendingTypeClose_--;
-    } else {
-        expect(TokenType::Gt, "'>' to end the type parameters");
-    }
+    closeAngle("'>' to end the type parameters");
     return params;
 }
 
@@ -1041,7 +1067,7 @@ bool Parser::isTypeParam(const std::string& name) const {
 bool Parser::typeArgumentsBeforeCall(std::vector<TypeAnnotation>& into) {
     if (!check(TokenType::Lt) || peek().newlineBefore) return false;
     const size_t start = p_;
-    const int savedClose = pendingTypeClose_;
+    const size_t splitsBefore = splits_.size();
     try {
         advance();
         std::vector<TypeAnnotation> args = typeArgumentsRest();
@@ -1049,7 +1075,7 @@ bool Parser::typeArgumentsBeforeCall(std::vector<TypeAnnotation>& into) {
         // `Box<int>#`: the class with its type arguments (D48). `Channel<Job>.unbounded()`: a
         // static function given the class's type arguments as its own.
         const bool staticCall = check(TokenType::Dot) && p_ + 2 < toks_.size() && isName(toks_[p_ + 1]) && toks_[p_ + 2].type == TokenType::LParen;
-        if (!pendingTypeClose_ && (check(TokenType::LParen) || check(TokenType::Hash) || staticCall || (check(TokenType::LBrace) && !headerExpr_)) &&
+        if ((check(TokenType::LParen) || check(TokenType::Hash) || staticCall || (check(TokenType::LBrace) && !headerExpr_)) &&
             !peek().newlineBefore) {
             into = std::move(args);
             return true;
@@ -1057,7 +1083,7 @@ bool Parser::typeArgumentsBeforeCall(std::vector<TypeAnnotation>& into) {
     } catch (const CompileError&) {
     }
     p_ = start;
-    pendingTypeClose_ = savedClose;
+    restoreSplits(splitsBefore);
     return false;
 }
 
