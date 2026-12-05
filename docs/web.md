@@ -26,7 +26,8 @@ server.stop()
 A response of 4xx or 5xx is a response like any other; what goes wrong on the way (a host not found, a
 timeout) is an `IOException`. The client keeps connections for use again, follows redirects, decodes
 gzip, and keeps cookies where it is given a `CookieJar`. `download` writes a large body to a file as it
-comes.
+comes. A redirect from `https://` to `http://` is not followed (an `HttpException`), as what was asked
+for encrypted would go in the clear; `HttpClient(allowInsecureRedirects = true)` follows it.
 
 ## What a server does
 
@@ -34,7 +35,21 @@ A `HttpRouter` takes `get`, `post`, `put`, `delete` and `patch` (or `route`, for
 a pattern takes one segment of the path. `files("/static", FilePath("static"))` serves a folder, and
 nothing outside it. A handler runs on a thread of the server's pool; what it throws becomes a 500, or
 an `HttpException`'s own status. Bodies are `text`, `html`, `json`, `bytes`, `redirect`, or `stream`,
-written as it is made. With `tls = TlsServerOptions(identity)` it is an HTTPS server.
+written as it is made. With `tls = TlsServerOptions(identity)` it is an HTTPS server; with
+`tls = { current }`, a function, the options are asked for at each new connection, so a certificate
+renewed is taken without a restart.
+
+So that a few slow clients cannot hold every thread, a request has `requestTimeout` (30 seconds unless
+given) from its first byte to the end of its body (a new connection's from its accepting, its TLS
+handshake within it), and a response `responseTimeout` (60 seconds; each chunk of a `stream`) for a
+client that will not read it; past one the connection is closed. Null turns one off. Between requests
+on a kept connection only `idleTimeout` counts. `maxConnectionsPerAddress` caps the connections open
+from one address, closing one more at once; it is off unless given, as clients behind one proxy share
+an address, so a server facing the internet sets it:
+
+```ww
+val server = HttpServer(443, router, tls = { current }, maxConnectionsPerAddress = 8).start()
+```
 
 ## WebSockets
 

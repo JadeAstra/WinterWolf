@@ -1,0 +1,257 @@
+// The HTTP server's limits and its TLS changed live (the projects' needs plan, part 2; JadeMail's
+// TOWW.html 2.1 and 2.5): a request's deadline, held by connections trickling a byte at a time, the
+// TLS handshake too, while a well-behaved request is still answered; a response's deadline, for a
+// client that will not read; the cap on connections from one address; a keep-alive connection
+// never cut, its deadline being each request's; the deadlines off; TLS options asked at each new
+// connection. And the client never following a redirect from HTTPS to plain HTTP unless told to.
+// Over the loopback, where every connection comes from 127.0.0.1: that a cap is each address's own
+// cannot be shown from one address, and is the counting's (a connection ended frees its place).
+import Web.*
+import Crypto.*
+
+val dir = "data/certs/tls"
+fun identity(name : string) : TlsIdentity => TlsIdentity.of(Pkcs12.read(FilePath("$dir/$name.p12").readBytes(), "pw")[0])
+val roots = TrustStore.fromPem(FilePath("$dir/root.pem").readText())
+val hello = HttpRouter().get("/") { r -> HttpResponse.text("hello") }
+
+// The seconds from `from` until the server ends the connection (its end read, or a reset).
+fun closedAfter(s : Socket, from : float) : Job<float> => thread {
+  try {
+    while (s.reader.read() != null) { }
+  } catch (e : IOException) { }
+  clock() - from
+}
+
+// A connection that sends `bytes` one at a time, a byte every half second, until the server ends
+// it: when that was, from the connecting.
+// Set to stop every trickler still sending (one the server does not close).
+var stopTrickling = false
+
+fun trickle(port : int, bytes : Bytes) : Job<float> {
+  val from = clock()
+  val s = Socket("127.0.0.1", port)
+  val closed = closedAfter(s, from)
+  thread {
+    try {
+      for (i in 0..<bytes.size) {
+        if (closed.isDone or stopTrickling) { break }
+        s.writer.write(bytes[i..<i + 1])
+        Thread.sleep(500.milliseconds)
+      }
+    } catch (e : IOException) { }
+    s.close()
+  }
+  return closed
+}
+
+// What a deadline of 2 seconds should give: closed after it, and within a second past it.
+fun fits(t : float) : bool => t >= 2.0 and t < 3.0
+fun closings(times : List<float>) : any => times.all { fits(it) } ? "all ${times.size} in time" : times
+
+// ---- A request's deadline ----
+
+// Four threads, five connections trickling a request's headers: each is closed once its two
+// seconds pass, the fifth while it waits for a thread, and a well-behaved request a second later
+// is answered once they are, inside its own deadline.
+val door = HttpServer(0, hello, bindAddress = "127.0.0.1", threads = 4, requestTimeout = 2.seconds, idleTimeout = 2.seconds).start()
+val partial = "GET / HTTP/1.1\r\nHost: wolf\r\nX-Slow: ${"a".repeat(40)}".toBytes()
+val tricklers = (0..<5).map { trickle(door.port, partial) }
+Thread.sleep(1.seconds)
+val asked = clock()
+val doorClient = HttpClient(timeout = 10.seconds)
+val answer = doorClient.get("http://127.0.0.1:${door.port}/")
+val answeredIn = clock() - asked
+println(answer.status, answer.text, closings(tricklers.map { it.get() }), answeredIn < 2.5 ? "answered in time" : answeredIn)
+// expect: 200 hello all 5 in time answered in time
+doorClient.close()
+door.stop()
+
+// The same with TLS, its handshake trickled: a record's header and the start of a ClientHello.
+val tlsDoor = HttpServer(0, hello, bindAddress = "127.0.0.1", tls = TlsServerOptions(identity("ec")), requestTimeout = 2.seconds).start()
+val handshake = trickle(tlsDoor.port, "1603010200010001fc0303".hexToBytes())
+println(closings([handshake.get()]))
+// expect: all 1 in time
+tlsDoor.stop()
+
+// Deadlines off: a trickler still open after them.
+val noDeadlines = HttpServer(0, hello, bindAddress = "127.0.0.1", requestTimeout = null, responseTimeout = null).start()
+val still = trickle(noDeadlines.port, partial)
+Thread.sleep(2500.milliseconds)
+println(still.isDone)
+// expect: false
+stopTrickling = true
+noDeadlines.stop()
+
+// ---- A response's deadline ----
+
+// One thread; a client asks for 50 MB and reads none of it. The response is cut once its two
+// seconds pass, which frees the thread for the next request.
+val payload = Bytes(52428800)
+val bigRouter = HttpRouter()
+  .get("/") { r -> HttpResponse.text("hello") }
+  .get("/big") { r -> HttpResponse.bytes(payload) }
+val oneThread = HttpServer(0, bigRouter, bindAddress = "127.0.0.1", threads = 1, responseTimeout = 2.seconds).start()
+val sluggard = Socket("127.0.0.1", oneThread.port)
+sluggard.writer.write("GET /big HTTP/1.1\r\nHost: wolf\r\n\r\n".toBytes())
+val sent = clock()
+Thread.sleep(500.milliseconds)
+val nextClient = HttpClient(timeout = 10.seconds)
+val next = nextClient.get("http://127.0.0.1:${oneThread.port}/")
+nextClient.close()
+val nextIn = clock() - sent
+var got = 0
+try {
+  while (true) {
+    val b = sluggard.reader.read()
+    if (b == null) { break }
+    got += b!!.size
+  }
+} catch (e : IOException) { }
+sluggard.close()
+println(next.status, nextIn >= 2.0 and nextIn < 3.5 ? "answered once it was cut" : nextIn, got < payload.size ? "cut short" : got)
+// expect: 200 answered once it was cut cut short
+oneThread.stop()
+
+// ---- The cap on connections from one address ----
+
+// Two from 127.0.0.1 open: a third is closed at once, nothing written; once one of the two ends,
+// another is served.
+val capped = HttpServer(0, hello, bindAddress = "127.0.0.1", maxConnectionsPerAddress = 2).start()
+val one = Socket("127.0.0.1", capped.port)
+val two = Socket("127.0.0.1", capped.port)
+Thread.sleep(300.milliseconds)
+val third = Socket("127.0.0.1", capped.port)
+third.readTimeout = 5.seconds
+val tried = clock()
+var thirdGot : Bytes? = null
+try { thirdGot = third.reader.read() } catch (e : IOException) { }
+val thirdIn = clock() - tried
+third.close()
+one.close()
+Thread.sleep(500.milliseconds)
+fun ask(port : int) : string {
+  val s = Socket("127.0.0.1", port)
+  s.readTimeout = 5.seconds
+  s.writer.write("GET / HTTP/1.1\r\nHost: wolf\r\nConnection: close\r\n\r\n".toBytes())
+  val all = StringBuilder()
+  try {
+    while (true) {
+      val b = s.reader.read()
+      if (b == null) { break }
+      all.append(b!!.decodeToString())
+    }
+  } catch (e : IOException) { }
+  s.close()
+  return all.toString()
+}
+val fourth = ask(capped.port)
+println(thirdGot == null, thirdIn < 1.0 ? "at once" : thirdIn, fourth.startsWith("HTTP/1.1 200") and fourth.endsWith("hello"))
+// expect: true at once true
+two.close()
+capped.stop()
+try {
+  HttpServer(0, hello, maxConnectionsPerAddress = 0)
+} catch (e : IllegalArgumentException) {
+  println(e.message)
+}
+// expect: maxConnectionsPerAddress is 1 or more, or null for no cap: not 0
+
+// ---- A keep-alive connection is never cut ----
+
+// A request every 0.8 seconds on one connection, longer in all than the deadline of a second,
+// which is each request's own.
+val kept = HttpServer(0, hello, bindAddress = "127.0.0.1", requestTimeout = 1.seconds).start()
+val k = Socket("127.0.0.1", kept.port)
+k.readTimeout = 5.seconds
+var answered = 0
+try {
+  for (i in 0..<4) {
+    k.writer.write("GET / HTTP/1.1\r\nHost: wolf\r\n\r\n".toBytes())
+    val text = StringBuilder()
+    while (!text.toString().endsWith("hello")) {
+      val b = k.reader.read()
+      if (b == null) { break }
+      text.append(b!!.decodeToString())
+    }
+    if (text.toString().startsWith("HTTP/1.1 200")) { answered++ }
+    Thread.sleep(800.milliseconds)
+  }
+} catch (e : IOException) {
+  println("cut: ${e.message}")
+}
+k.close()
+println(answered)
+// expect: 4
+kept.stop()
+
+// ---- TLS options asked at each new connection ----
+
+// The function's options change between two connections: the second has the new certificate (an
+// RSA key's), the first, still open, keeps the old (a P-256 key's) and is still served.
+var current = TlsServerOptions(identity("ec"))
+val live = HttpServer(0, hello, bindAddress = "127.0.0.1", tls = { current }).start()
+fun connectTls(port : int) : TlsSocket {
+  val s = Socket("127.0.0.1", port)
+  s.readTimeout = 5.seconds
+  return TlsSocket.client(s, "server.test", TlsClientOptions(trust = roots, sessions = null))
+}
+fun keyOf(t : TlsSocket) : string => t.peerCertificates[0].publicKeyDer.size > 200 ? "RSA" : "P-256"
+val before = connectTls(live.port)
+current = TlsServerOptions(identity("rsa"))
+val after = connectTls(live.port)
+before.writer.write("GET / HTTP/1.1\r\nHost: server.test\r\nConnection: close\r\n\r\n".toBytes())
+val old = StringBuilder()
+try {
+  while (true) {
+    val b = before.reader.read()
+    if (b == null) { break }
+    old.append(b!!.decodeToString())
+  }
+} catch (e : IOException) { }
+println(keyOf(before), keyOf(after), old.toString().endsWith("hello"), live.isSecure, live.tls == null)
+// expect: P-256 RSA true true true
+before.close()
+after.close()
+live.stop()
+
+// ---- Redirects from HTTPS to HTTP ----
+
+val plainSide = HttpServer(0, HttpRouter().get("/x") { r -> HttpResponse.text("plain") }, bindAddress = "127.0.0.1").start()
+val down = "http://127.0.0.1:${plainSide.port}/x"
+var securePort = 0
+val secureSide = HttpServer(0, HttpRouter()
+    .get("/down/{code}") { r -> HttpResponse.redirect(down, r.pathParameter("code")!!.toInt()) }
+    .get("/hello") { r -> HttpResponse.text("secure hello") },
+  bindAddress = "127.0.0.1", tls = TlsServerOptions(identity("ec"))).start()
+securePort = secureSide.port
+val upRouter = HttpRouter().get("/up/{code}") { r -> HttpResponse.redirect("https://127.0.0.1:$securePort/hello", r.pathParameter("code")!!.toInt()) }
+val upSide = HttpServer(0, upRouter, bindAddress = "127.0.0.1").start()
+val strict = HttpClient(trust = roots, timeout = 10.seconds)
+val lenient = HttpClient(trust = roots, timeout = 10.seconds, allowInsecureRedirects = true)
+for (code in [301, 302, 303, 307, 308]) {
+  var refused = ""
+  try {
+    refused = "followed: ${strict.get("https://127.0.0.1:$securePort/down/$code").text}"
+  } catch (e : HttpException) {
+    val m = e.message ?: ""
+    refused = m.contains("https://127.0.0.1:$securePort/down/$code") and m.contains(down) and m.contains("from HTTPS to plain HTTP") ? "refused" : m
+  }
+  println(code, refused, lenient.get("https://127.0.0.1:$securePort/down/$code").text,
+          strict.get("http://127.0.0.1:${upSide.port}/up/$code").text, strict.get(down).text)
+}
+// expect: 301 refused plain secure hello plain
+// expect: 302 refused plain secure hello plain
+// expect: 303 refused plain secure hello plain
+// expect: 307 refused plain secure hello plain
+// expect: 308 refused plain secure hello plain
+// A cookie marked Secure goes with HTTPS alone, so not with a followed redirect to plain HTTP (the
+// loopback's own names excepted, as browsers do, so this is shown on another name).
+val jar = CookieJar()
+jar.store(Url.parse("https://example.test/"), ["s=1; Secure", "p=2"])
+println(jar.headerFor(Url.parse("http://example.test/")), jar.headerFor(Url.parse("https://example.test/")))
+// expect: p=2 s=1; p=2
+strict.close()
+lenient.close()
+plainSide.stop()
+secureSide.stop()
+upSide.stop()

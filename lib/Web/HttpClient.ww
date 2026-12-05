@@ -10,7 +10,8 @@ import Crypto.*
 //
 // HTTP/1.1 over TCP or TLS (import Crypto's TlsSocket, the server's certificate checked against
 // `trust`, the system's roots unless given). Connections are kept and used again for the same
-// origin; redirects followed (10 at most); bodies sent with their length and read by length,
+// origin; redirects followed (10 at most), but never from HTTPS to plain HTTP unless
+// `allowInsecureRedirects` (an HttpException naming both URLs); bodies sent with their length and read by length,
 // chunks or the connection's end; gzip and deflate bodies decoded; cookies kept where a
 // CookieJar is given. A status of 4xx or 5xx is a response like any other; what goes wrong on
 // the way (a host not found, a timeout, a malformed response) is an IOException.
@@ -27,11 +28,15 @@ class HttpClient {
   val userAgent : string
   // The most a response's body may hold, decoded.
   val maxBody : int
+  // Whether a redirect from https:// to http:// is followed: never by default, as what was asked
+  // for encrypted would go in the clear. A URL a program writes as http:// itself is its own choice.
+  val allowInsecureRedirects : bool
   private val lock = Lock()
   private val idle : open Map<string, open List<__HttpConnection>> = {:}
 
   fun init(timeout : Duration = 30.seconds, followRedirects : bool = true, cookies : CookieJar? = null, trust : TrustStore? = null,
-           tls : TlsClientOptions? = null, userAgent : string = "WinterWolf", maxBody : int = 268435456) {
+           tls : TlsClientOptions? = null, userAgent : string = "WinterWolf", maxBody : int = 268435456,
+           allowInsecureRedirects : bool = false) {
     this.timeout = timeout
     this.followRedirects = followRedirects
     this.cookies = cookies
@@ -39,6 +44,7 @@ class HttpClient {
     this.tls = tls
     this.userAgent = userAgent
     this.maxBody = maxBody
+    this.allowInsecureRedirects = allowInsecureRedirects
   }
 
   fun get(url : Url | string, headers : Headers = Headers()) : HttpResponse throws IOException => send(HttpRequest("GET", url, headers))
@@ -85,6 +91,9 @@ class HttpClient {
       if (redirects > 10) { throw HttpException("more than 10 redirects, the last to $location") }
       val next = request.url.resolve(location!!)
       if (next.scheme != "http" and next.scheme != "https") { throw HttpException("a redirect to $next, which is not HTTP") }
+      if (request.url.scheme == "https" and next.scheme == "http" and !allowInsecureRedirects) {
+        throw HttpException("a redirect from ${request.url} to $next, from HTTPS to plain HTTP: not followed (allowInsecureRedirects = true follows it)")
+      }
       // 303, and 301 and 302 after a POST, become GET with no body (as browsers do, RFC 9110 15.4).
       val toGet = response.status == 303 and request.method != "HEAD" or (response.status == 301 or response.status == 302) and request.method == "POST"
       val headers = request.headers.copy()

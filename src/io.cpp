@@ -649,7 +649,11 @@ bool rawWrite(Stream& s, const char* data, size_t size, std::string& error) {
             return false;
         }
         if (s.isSocket()) {
-            const int sent = send(s.socket, data, static_cast<int>(std::min<size_t>(size, 1 << 30)), 0);
+            // A megabyte at a time: Windows takes one send of any size whole into the system's memory
+            // while its buffer has room, so a peer that reads nothing would hold all of a large write
+            // there, and the write would never wait (nor end when another thread closes the socket,
+            // as a server's deadline does). The next piece waits for room.
+            const int sent = send(s.socket, data, static_cast<int>(std::min<size_t>(size, 1 << 20)), 0);
             if (sent == SOCKET_ERROR) {
                 error = s.closed.load() ? "the socket is closed" : "cannot write to the socket: " + systemMessage(static_cast<DWORD>(WSAGetLastError()));
                 return false;

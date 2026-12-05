@@ -10,6 +10,7 @@ import Crypto.*
 //     .webSocket("/chat") { socket, request -> for (m in socket) { socket.send(m.text!!) } }
 //   val server = HttpServer(8080, router).start()                       // http://localhost:8080
 //   val secure = HttpServer(8443, router, tls = TlsServerOptions(identity)).start()
+//   val renewed = HttpServer(443, router, tls = { current.get() })      // asked at each new connection
 //
 // HTTP/1.1 (and 1.0 clients), each connection served on a thread of a pool of `threads`, kept
 // open between requests (keep-alive) until it is idle for `idleTimeout`. Bodies of requests
@@ -18,15 +19,31 @@ import Crypto.*
 // it. A client that answers "Expect: 100-continue" is told to go on. What a handler throws
 // becomes 500 (an HttpException, its own status), and the request goes on to the next; what is
 // malformed is answered 400 (or 413, 414, 431, 501, 505) and the connection closed.
+//
+// Deadlines, so that a few slow clients cannot hold every thread: `requestTimeout` from a
+// connection's accepting (the time it waits for a thread and its TLS handshake too), or a later
+// request's first byte, to the end of its body; `responseTimeout` for writing one response (each
+// chunk of a streamed one), for a client that will not read it. Past one the connection is
+// closed; null for none. `maxConnectionsPerAddress` (none unless given) closes a connection from an
+// address that has that many already, at once, before a thread or a handshake is spent on it; it
+// would cut clients behind one proxy or NAT, so a server facing the internet sets it itself. A
+// WebSocket, once upgraded, keeps its own time, but counts as its address's while it is open.
+//
+// `tls` is the options, or a function giving them, asked at each new connection: a certificate
+// renewed is then taken without a restart, and a connection keeps the options it started with.
 class HttpServer {
   private val router : HttpRouter?
   private val function : ((HttpRequest) -> HttpResponse throws Exception)?
-  val tls : TlsServerOptions?
+  private val tlsOptions : TlsServerOptions?
+  private val tlsSource : (() -> TlsServerOptions throws Exception)?
   private val bindAddress : (string | IpAddress)?
   private val requestedPort : int
   private val threads : int
   val maxBody : int
   val idleTimeout : Duration
+  val requestTimeout : Duration?
+  val responseTimeout : Duration?
+  val maxConnectionsPerAddress : int?
   val compress : bool
   // What is told of a handler that threw (not an HttpException): by default a line on
   // Program.errors.
@@ -34,23 +51,44 @@ class HttpServer {
   private var listener : ServerSocket? = null
   private var pool : ThreadPool? = null
   private var running = false
+  // The connections open, for the deadlines and the cap: by number, and how many each address has.
+  private val watchLock = Lock()
+  private val watched : open Map<int, __HttpWatched> = {:}
+  private val perAddress : open Map<string, int> = {:}
+  private var made = 0
 
-  fun init(port : int = 0, handler : HttpRouter | ((HttpRequest) -> HttpResponse throws Exception), tls : TlsServerOptions? = null,
+  fun init(port : int = 0, handler : HttpRouter | ((HttpRequest) -> HttpResponse throws Exception),
+           tls : (TlsServerOptions | (() -> TlsServerOptions throws Exception))? = null,
            bindAddress : (string | IpAddress)? = null, threads : int = 16, maxBody : int = 16777216, idleTimeout : Duration = 15.seconds,
+           requestTimeout : Duration? = 30.seconds, responseTimeout : Duration? = 60.seconds, maxConnectionsPerAddress : int? = null,
            compress : bool = true, onError : ((HttpRequest, Exception) -> unit)? = null) {
+    if (maxConnectionsPerAddress != null and maxConnectionsPerAddress!! < 1) {
+      throw IllegalArgumentException("maxConnectionsPerAddress is 1 or more, or null for no cap: not $maxConnectionsPerAddress")
+    }
     this.onError = onError ?: { r, e ->
       try { Program.errors.println("HttpServer: ${r.method} ${r.url.requestTarget} failed: $e") } catch (x : IOException) { }
     }
     this.requestedPort = port
     this.router = handler is HttpRouter ? handler as HttpRouter : null
     this.function = handler is HttpRouter ? null : handler as ((HttpRequest) -> HttpResponse throws Exception)
-    this.tls = tls
+    this.tlsOptions = tls is TlsServerOptions ? tls as TlsServerOptions : null
+    this.tlsSource = tls == null or tls is TlsServerOptions ? null : tls as (() -> TlsServerOptions throws Exception)
     this.bindAddress = bindAddress
     this.threads = threads
     this.maxBody = maxBody
     this.idleTimeout = idleTimeout
+    this.requestTimeout = requestTimeout
+    this.responseTimeout = responseTimeout
+    this.maxConnectionsPerAddress = maxConnectionsPerAddress
     this.compress = compress
   }
+
+  // Whether it serves HTTPS.
+  val isSecure : bool
+    get() => tlsOptions != null or tlsSource != null
+  // The TLS options given; null for plain HTTP, or where a function gives them (see isSecure).
+  val tls : TlsServerOptions?
+    get() => tlsOptions
 
   // Starts listening, and gives the server back: HttpServer(8080, router).start().
   fun start() : HttpServer throws IOException {
@@ -64,13 +102,77 @@ class HttpServer {
       while (running) {
         try {
           val socket = l.accept()
-          p.submit { serve(socket) }
+          val w = admit(socket)
+          if (w != null) { p.submit { serve(w!!) } }
         } catch (e : IOException) {
           if (!running) { break }
         }
       }
     }
+    if (requestTimeout != null or responseTimeout != null) {
+      // The watchdog: one thread for the server, which closes each connection past its deadline
+      // (a read or a write blocked on it then ends); no thread for each connection.
+      thread(name = "http-watch", daemon = true) {
+        while (running) {
+          Thread.sleep(250.milliseconds)
+          val now = clock()
+          val late = watchLock.useKey { watched.values.filter { it.deadline > 0.0 and it.deadline <= now } }
+          for (w in late) {
+            w.deadline = 0.0
+            w.socket.close()
+          }
+        }
+      }
+    }
     return this
+  }
+
+  // A connection accepted: counted for its address, and watched from now (a connection waiting
+  // for a thread counts against requestTimeout too). Null where its address has its cap already:
+  // the socket is then closed at once, with nothing written, and costs no thread.
+  private fun admit(socket : Socket) : __HttpWatched? {
+    val cap = maxConnectionsPerAddress
+    // The address only where there is a cap: asking for it costs the accepting thread a call to the
+    // system, which showed in the new connections a second it takes.
+    var address = ""
+    if (cap != null) {
+      try { address = socket.remoteAddress } catch (e : IOException) { }
+    }
+    val w = __HttpWatched(socket, address)
+    if (requestTimeout != null) { w.deadline = clock() + requestTimeout!!.inSeconds }
+    val taken = watchLock.useKey {
+      val n = perAddress[address] ?: 0
+      if (cap != null and n >= cap!!) {
+        false
+      } else {
+        if (cap != null) { perAddress[address] = n + 1 }
+        made += 1
+        w.number = made
+        watched[made] = w
+        true
+      }
+    }
+    if (!taken) {
+      socket.close()
+      return null
+    }
+    return w
+  }
+
+  // A connection ended: no longer watched, nor counted for its address.
+  private fun release(w : __HttpWatched) {
+    watchLock.useKey {
+      watched.remove(w.number)
+      if (maxConnectionsPerAddress != null) {
+        val n = (perAddress[w.address] ?: 1) - 1
+        if (n <= 0) { perAddress.remove(w.address) } else { perAddress[w.address] = n }
+      }
+    }
+  }
+
+  // The deadline `time` from now, or none.
+  private fun watch(w : __HttpWatched, time : Duration?) {
+    w.deadline = time == null ? 0.0 : clock() + time!!.inSeconds
   }
 
   // The port it listens on (the one the system chose, where it was given 0).
@@ -86,26 +188,52 @@ class HttpServer {
     pool?.close()
   }
 
-  private fun serve(socket : Socket) {
-    socket.readTimeout = idleTimeout
+  private fun serve(w : __HttpWatched) {
+    val socket = w.socket
     var connection : __HttpConnection? = null
     try {
-      connection = tls == null ? __HttpConnection(socket) : __HttpConnection(socket, TlsSocket.server(socket, tls!!))
+      socket.readTimeout = idleTimeout
+      if (!isSecure) {
+        connection = __HttpConnection(socket)
+      } else {
+        // The options as they are now: a connection keeps those it started with.
+        var options = tlsOptions
+        if (options == null) {
+          try {
+            options = tlsSource!!()
+          } catch (e : Exception) {
+            try { Program.errors.println("HttpServer: its tls function failed: $e") } catch (x : IOException) { }
+            throw IOException("no TLS options")
+          }
+        }
+        connection = __HttpConnection(socket, TlsSocket.server(socket, options!!))
+      }
       val c = connection!!
       val limits = __HttpLimits(8192, 65536, 100, maxBody)
+      var first = true
       while (true) {
-        if (!serveOne(c, limits)) { break }
+        if (!serveOne(c, limits, w, first)) { break }
+        first = false
       }
     } catch (e : IOException) {
-      // A client gone, a timeout between requests, a TLS handshake refused: the connection ends.
+      // A client gone, a timeout between requests, a TLS handshake refused, a deadline passed: the
+      // connection ends.
     } finally {
+      w.deadline = 0.0
       if (connection != null) { connection!!.lingerClose() } else { socket.close() }
+      release(w)
     }
   }
 
   // One request and its response; false where the connection ends after it.
-  private fun serveOne(c : __HttpConnection, limits : __HttpLimits) : bool throws IOException {
+  private fun serveOne(c : __HttpConnection, limits : __HttpLimits, w : __HttpWatched, first : bool) : bool throws IOException {
     var request : HttpRequest? = null
+    // Between requests idleTimeout alone; a later request's deadline starts at its first byte (the
+    // first's started as it was accepted).
+    if (!first) {
+      if (!c.input.waitForByte()) { return false }
+      watch(w, requestTimeout)
+    }
     try {
       var line = c.input.readLine(limits.line, 414)
       // An empty line or two before a request is passed over (RFC 9112 2.2).
@@ -119,20 +247,23 @@ class HttpServer {
     } catch (e : HttpException) {
       val r = HttpResponse.status(e.status, "${e.status} ${__statusText(e.status)}: ${e.message}")
       r.headers.set("Connection", "close")
-      writeResponse(c, null, r, false)
+      writeResponse(c, null, r, false, w)
       return false
     }
+    // The handler takes the time it takes.
+    w.deadline = 0.0
     val req = request!!
     val response = respond(req)
     val takeover = response.takeover
     if (takeover != null) {
-      writeResponse(c, req, response, true)
+      writeResponse(c, req, response, true, w)
+      // A WebSocket keeps its own time.
       takeover!!(c)
       return false
     }
     val keep = (req.version == "HTTP/1.1" ? !req.headers.hasToken("Connection", "close") : req.headers.hasToken("Connection", "keep-alive")) and
                !response.headers.hasToken("Connection", "close") and running
-    writeResponse(c, req, response, keep)
+    writeResponse(c, req, response, keep, w)
     return keep
   }
 
@@ -157,7 +288,7 @@ class HttpServer {
     val hosts = headers.getAll("Host")
     if (hosts.size > 1 or (version == "HTTP/1.1" and hosts.isEmpty())) { throw HttpException("an HTTP/1.1 request needs one Host header") }
     val target = parts[1]
-    val scheme = tls == null ? "http" : "https"
+    val scheme = isSecure ? "https" : "http"
     val host = hosts.isEmpty() ? "localhost" : hosts[0]
     val url = __requestUrl(target.startsWith("/") ? "$scheme://$host$target" : target == "*" ? "$scheme://$host/" : target)
     val length = __contentLength(headers)
@@ -174,7 +305,9 @@ class HttpServer {
     return request
   }
 
-  private fun writeResponse(c : __HttpConnection, request : HttpRequest?, response : HttpResponse, keep : bool) throws IOException {
+  // Written under responseTimeout: the whole of it, or each chunk of one streamed (which may go on
+  // as long as its producer does).
+  private fun writeResponse(c : __HttpConnection, request : HttpRequest?, response : HttpResponse, keep : bool, w : __HttpWatched) throws IOException {
     val headers = response.headers.copy()
     if (!headers.contains("Date")) { headers.set("Date", HttpDate.format(Instant.now())) }
     if (!keep and response.takeover == null) { headers.set("Connection", "close") }
@@ -198,15 +331,41 @@ class HttpServer {
       headers.set("Transfer-Encoding", "chunked")
     }
     val reason = response.reason.isEmpty() ? __statusText(response.status) : response.reason
+    watch(w, responseTimeout)
     __writeHead(c.writer, "HTTP/1.1 ${response.status} $reason", headers)
     if (streamed) {
-      val out = Writer(__ChunkedChannel(c.writer))
+      w.deadline = 0.0
+      val out = Writer(__ChunkedChannel(Writer(__WatchedChannel(c.writer, w, responseTimeout))))
       response.producer!!(out)
       out.close()
     } else if (!noBody and !head and body.size > 0) {
       c.writer.write(body)
     }
+    w.deadline = 0.0
   }
+}
+
+// A connection being served, as the server's watchdog sees it: past `deadline` (clock()'s seconds;
+// 0 for none) its socket is closed, which ends a read or a write blocked on it.
+class __HttpWatched(val socket : Socket, val address : string) {
+  var deadline : float = 0.0
+  var number = 0
+}
+
+// What goes to `writer`, each piece under the deadline `time` (none where null).
+class __WatchedChannel(private val writer : Writer, private val w : __HttpWatched, private val time : Duration?) : ByteChannel {
+  override fun receive(count : int) : Bytes? => null
+  override fun send(data : Bytes) throws IOException {
+    w.deadline = time == null ? 0.0 : clock() + time!!.inSeconds
+    try {
+      writer.write(data)
+    } finally {
+      w.deadline = 0.0
+    }
+  }
+  override fun closeChannel() { }
+  override val isChannelOpen : bool
+    get() => true
 }
 
 // A request's URL; 400 where it is not one.
