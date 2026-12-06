@@ -1236,6 +1236,9 @@ public:
     int parallelCores();
     // The core of a parallel section this VM is (1 and up), or 0 for a program's own.
     uint8_t coreId() const { return coreId_; }
+    // In a piece of a parallel section, the Thread object of the thread that started the
+    // outermost section (null where it has none yet): whose values a ThreadLocal gives there.
+    Value sectionThread() const;
     // parallel({ a }, { b }) (D96): each function at once, on whatever cores are free; what they
     // give, in order.
     Value runParallelFunctions(const std::vector<Value>& functions);

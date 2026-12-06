@@ -1,0 +1,53 @@
+// System (the projects' needs plan, part 4, questions 8 and 23; JadeMail's TOWW.html 3.7): which
+// system and processor the program runs on, as enums, checked against what the system itself says
+// (Windows' PROCESSOR_ARCHITECTURE for this process; on Linux the machine its own ELF header
+// names, which holds under QEMU too, where uname would name the machine QEMU runs on; uname on
+// macOS); its name on the network, its cores and its line end. In a sandbox, its own answers.
+
+// What the system says it is: "windows x64", "linux arm64" and so on.
+fun systemSays() : string {
+  val windows = Program.environment["OS"] == "Windows_NT"
+  if (windows) {
+    // The process's own: an x64 program on ARM Windows is told AMD64.
+    val arch = Program.environment["PROCESSOR_ARCHITECTURE"] ?: ""
+    return "windows ${arch == "ARM64" ? "arm64" : arch == "AMD64" ? "x64" : arch}"
+  }
+  val kernel = Process.run("uname", "-s", timeout = 30.seconds).output.trim()
+  if (kernel == "Linux") {
+    // e_machine, two bytes at 18: 0x3e x86-64, 0xb7 AArch64.
+    val exe = RandomAccessFile("/proc/self/exe")
+    val header = exe.readAt(0, 20)
+    exe.close()
+    val machine = header[18].toInt() + header[19].toInt() * 256
+    return "linux ${machine == 0xb7 ? "arm64" : machine == 0x3e ? "x64" : "machine $machine"}"
+  }
+  val machine = Process.run("uname", "-m", timeout = 30.seconds).output.trim()
+  val os = kernel == "Darwin" ? "macos" : kernel
+  return "$os ${machine == "arm64" ? "arm64" : machine == "x86_64" ? "x64" : machine}"
+}
+println(systemSays() == "${System.os} ${System.architecture}" ? "as the system says" : "${System.os} ${System.architecture}, not ${systemSays()}")
+// expect: as the system says
+
+// The enums, their entries in order.
+println(OperatingSystem.entries, Architecture.entries)   // expect: [windows, linux, macos] [x64, arm64]
+println(System.os is OperatingSystem, System.architecture is Architecture)   // expect: true true
+
+// The line end goes with the system; println's is "\n" everywhere.
+println(System.lineSeparator == (System.os == OperatingSystem.windows ? "\r\n" : "\n"))   // expect: true
+println(System.processors == availableProcessors(), System.processors >= 1, System.hostName.size > 0)   // expect: true true true
+
+// A program choosing by them, as a when over all the systems needs no else.
+fun configFolder() : string => when (System.os) {
+  OperatingSystem.windows -> "AppData"
+  OperatingSystem.linux -> ".config"
+  OperatingSystem.macos -> "Library/Application Support"
+}
+println(configFolder().size > 0)   // expect: true
+
+// In a sandbox: what its paths make it, x64, and its own name, cores and line end.
+Sandbox.run {
+  println(System.os, System.architecture, System.hostName, System.processors, System.lineSeparator == "\n")
+}   // expect: linux x64 sandbox 4 true
+Sandbox.run(paths = PathStyle.windows) {
+  println(System.os, System.lineSeparator == "\r\n")
+}   // expect: windows true

@@ -1,0 +1,74 @@
+// ThreadLocal (the projects' needs plan, part 4, question 7; JadeMail's TOWW.html 2.7): a value
+// of each thread's own, made by `initial` the first time the thread asks; set and removed on that
+// thread alone; gone with its thread. In a parallel section the value of the thread that started
+// it, which the cores share and cannot set.
+
+// Each of 8 threads sets its own and reads it back after the others have set theirs.
+val user = ThreadLocal<string?> { null }
+user.set("main")
+val ready = Countdown(8)
+val jobs = (0..<8).map { i ->
+  thread {
+    user.set("t$i")
+    ready.countDown()
+    ready.await()
+    user.get()
+  }
+}
+println(jobs.map { it.get() }, user.get())   // expect: ["t0", "t1", "t2", "t3", "t4", "t5", "t6", "t7"] main
+
+// A new thread has the initial value, made for it once: `initial` runs once a thread.
+var made = 0
+val counter = ThreadLocal<int> {
+  made += 1
+  100
+}
+println(thread { counter.get() + counter.get() }.get(), made)   // expect: 200 1
+counter.set(5)
+println(counter.get(), thread { counter.get() }.get(), made)   // expect: 5 100 2
+
+// remove(): the next get() makes it again.
+counter.remove()
+println(counter.get(), made)   // expect: 100 3
+counter.remove()
+counter.remove()
+println(counter.get())   // expect: 100
+
+// Two ThreadLocals of one type are two values.
+val first = ThreadLocal<int> { 1 }
+val second = ThreadLocal<int> { 2 }
+first.set(10)
+println(first.get(), second.get(), "$first")   // expect: 10 2 10
+
+// A thread's values go with it: 8 threads each holding 8 MB, ended and let go, leave nothing.
+val big = ThreadLocal<Bytes?> { null }
+Program.collectGarbage()
+val before = Program.memoryUsed
+var holders = (0..<8).map { thread { big.set(Bytes(8_000_000)); big.get()!!.size } }
+println(holders.map { it.get() }.sum())   // expect: 64000000
+holders = []
+Program.collectGarbage()
+val left = Program.memoryUsed - before
+println(left < 8_000_000 ? "gone" : "kept $left")   // expect: gone
+
+// In a parallel section: the value of the thread that started it; set and remove refused.
+user.set("starter")
+println([1, 2, 3].parallelStream().map { "${user.get()}$it" }.toList())   // expect: ["starter1", "starter2", "starter3"]
+val none = ThreadLocal<string> { "fresh" }
+println([1, 2].parallelStream().map { none.get() }.toList())   // expect: ["fresh", "fresh"]
+for (what in ["set", "remove"]) {
+  try {
+    [1, 2].parallelStream().forEach { if (what == "set") { user.set("x") } else { user.remove() } }
+  } catch (e : IllegalStateException) {
+    println(e.message)
+  }
+}
+// expect: a ThreadLocal is not set in a parallel section: its cores share the value of the thread that started it
+// expect: a ThreadLocal is not removed in a parallel section: its cores share the value of the thread that started it
+println(user.get())   // expect: starter
+
+// A section started by another thread sees that thread's value.
+println(thread {
+  user.set("worker thread")
+  [7].parallelStream().map { user.get() }.toList()
+}.get())   // expect: ["worker thread"]

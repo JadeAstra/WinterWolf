@@ -81,7 +81,7 @@ public:
     std::string clipboard;
     std::mutex clipboardMutex;
 
-    // Its computer's name on its network (Program.hostName; sandbox plan, part 1): "sandbox"
+    // Its computer's name on its network (System.hostName; sandbox plan, part 1): "sandbox"
     // unless Sandbox.run was given one.
     std::string hostName = "sandbox";
 

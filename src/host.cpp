@@ -5,6 +5,7 @@
 #ifdef _WIN32
 #define NOMINMAX
 #include <windows.h>
+#include <aclapi.h>
 #else
 #include <fcntl.h>
 #include <sys/stat.h>
@@ -20,6 +21,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <vector>
 
 namespace ww {
 
@@ -78,6 +80,66 @@ HANDLE openAttributes(const fs::path& path, bool followLinks, DWORD access) {
     return CreateFileW(path.c_str(), access, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
                        FILE_FLAG_BACKUP_SEMANTICS | (followLinks ? 0 : FILE_FLAG_OPEN_REPARSE_POINT), nullptr);
 }
+
+// Owner-only files (the projects' needs plan, part 4, question 6): bits that give the group and
+// the others nothing.
+bool ownerOnly(int permissions) { return (permissions & 077) == 0; }
+
+// An access list giving the user this program runs as every right and no one else any, for a
+// file (or a directory, whose files and directories made later take it too). False where the
+// system would not say who the user is.
+bool ownerOnlyList(bool directory, std::vector<BYTE>& user, std::vector<BYTE>& list) {
+    HANDLE token = nullptr;
+    if (!OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, TRUE, &token) && !OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) return false;
+    DWORD size = 0;
+    GetTokenInformation(token, TokenUser, nullptr, 0, &size);
+    user.assign(size, 0);
+    const bool got = size > 0 && GetTokenInformation(token, TokenUser, user.data(), size, &size) != 0;
+    CloseHandle(token);
+    if (!got) return false;
+    PSID sid = reinterpret_cast<TOKEN_USER*>(user.data())->User.Sid;
+    const DWORD listSize = sizeof(ACL) + sizeof(ACCESS_ALLOWED_ACE) - sizeof(DWORD) + GetLengthSid(sid);
+    list.assign(listSize, 0);
+    PACL acl = reinterpret_cast<PACL>(list.data());
+    return InitializeAcl(acl, listSize, ACL_REVISION) != 0 &&
+           AddAccessAllowedAceEx(acl, ACL_REVISION, directory ? (OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE) : 0, FILE_ALL_ACCESS, sid) != 0;
+}
+
+// The access list of an open file (WRITE_DAC and READ_CONTROL) made by the bits: its owner's
+// alone where they give the group and the others nothing; otherwise, where it was made its
+// owner's alone (its list kept from its folder's), its folder's inherited again.
+std::error_code setAccessList(HANDLE h, int permissions, bool directory) {
+    if (ownerOnly(permissions)) {
+        std::vector<BYTE> user, list;
+        if (!ownerOnlyList(directory, user, list)) return lastError();
+        const DWORD r = SetSecurityInfo(h, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION, nullptr, nullptr,
+                                        reinterpret_cast<PACL>(list.data()), nullptr);
+        return r == ERROR_SUCCESS ? std::error_code() : std::error_code(static_cast<int>(r), std::system_category());
+    }
+    PACL dacl = nullptr;
+    PSECURITY_DESCRIPTOR described = nullptr;
+    DWORD r = GetSecurityInfo(h, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, nullptr, nullptr, &dacl, nullptr, &described);
+    if (r != ERROR_SUCCESS) return std::error_code(static_cast<int>(r), std::system_category());
+    SECURITY_DESCRIPTOR_CONTROL control = 0;
+    DWORD revision = 0;
+    if (GetSecurityDescriptorControl(described, &control, &revision) && (control & SE_DACL_PROTECTED) != 0)
+        r = SetSecurityInfo(h, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION | UNPROTECTED_DACL_SECURITY_INFORMATION, nullptr, nullptr, dacl, nullptr);
+    LocalFree(described);
+    return r == ERROR_SUCCESS ? std::error_code() : std::error_code(static_cast<int>(r), std::system_category());
+}
+
+// The read-only flag set or cleared by the owner's write bit, 0200, on an open file.
+bool setReadOnly(HANDLE h, int permissions) {
+    FILE_BASIC_INFO basic{};
+    if (!GetFileInformationByHandleEx(h, FileBasicInfo, &basic, sizeof basic)) return false;
+    DWORD attributes = basic.FileAttributes;
+    if ((permissions & 0200) != 0) attributes &= ~static_cast<DWORD>(FILE_ATTRIBUTE_READONLY);
+    else attributes |= FILE_ATTRIBUTE_READONLY;
+    if (attributes == basic.FileAttributes) return true;
+    FILE_BASIC_INFO change{};  // times of 0 are left as they are
+    change.FileAttributes = attributes == 0 ? FILE_ATTRIBUTE_NORMAL : attributes;
+    return SetFileInformationByHandle(h, FileBasicInfo, &change, sizeof change) != 0;
+}
 #else
 int64_t nanosOf(const struct timespec& t) { return static_cast<int64_t>(t.tv_sec) * 1000000000LL + t.tv_nsec; }
 std::error_code lastError() { return std::error_code(errno, std::generic_category()); }
@@ -106,6 +168,56 @@ public:
         if (!out) return whyNotOpened(toPath(path), true);
         if (out.write(data.data(), static_cast<std::streamsize>(data.size())).flush()) return {};
         return std::make_error_code(std::errc::io_error);
+    }
+
+    std::error_code writeWholeWith(const std::string& path, const std::string& data, int permissions) override {
+        const fs::path p = toPath(path);
+#ifdef _WIN32
+        if (!ownerOnly(permissions)) {
+            // Only the read-only flag, set once the bytes are there; a list its owner's alone
+            // from before is its folder's again.
+            if (std::error_code ec = writeWhole(path, data, false)) return ec;
+            return setPermissions(path, permissions, true, true);
+        }
+        // Made with the list, or (where it was there) emptied and given it, before a byte is written.
+        std::vector<BYTE> user, list;
+        if (!ownerOnlyList(false, user, list)) return lastError();
+        SECURITY_DESCRIPTOR described;
+        InitializeSecurityDescriptor(&described, SECURITY_DESCRIPTOR_REVISION);
+        SetSecurityDescriptorDacl(&described, TRUE, reinterpret_cast<PACL>(list.data()), FALSE);
+        SetSecurityDescriptorControl(&described, SE_DACL_PROTECTED, SE_DACL_PROTECTED);
+        SECURITY_ATTRIBUTES made{sizeof made, &described, FALSE};
+        HANDLE h = CreateFileW(p.c_str(), GENERIC_WRITE | WRITE_DAC | READ_CONTROL, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, &made,
+                               CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (h == INVALID_HANDLE_VALUE) return whyNotOpened(p, true);
+        std::error_code failed = setAccessList(h, permissions, false);
+        for (size_t at = 0; !failed && at < data.size();) {
+            DWORD wrote = 0;
+            const DWORD piece = static_cast<DWORD>(std::min<size_t>(data.size() - at, 1u << 30));
+            if (!WriteFile(h, data.data() + at, piece, &wrote, nullptr)) failed = lastError();
+            at += wrote;
+        }
+        if (!failed && !setReadOnly(h, permissions)) failed = lastError();
+        CloseHandle(h);
+        return failed;
+#else
+        // open's bits are cut by the umask, and kept where the file was there: fchmod sets them
+        // all, before a byte is written.
+        const int fd = ::open(p.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, static_cast<mode_t>(permissions));
+        if (fd < 0) return whyNotOpened(p, true);
+        std::error_code failed;
+        if (::fchmod(fd, static_cast<mode_t>(permissions)) != 0) failed = lastError();
+        for (size_t at = 0; !failed && at < data.size();) {
+            const ssize_t wrote = ::write(fd, data.data() + at, data.size() - at);
+            if (wrote < 0) {
+                if (errno != EINTR) failed = lastError();
+                continue;
+            }
+            at += static_cast<size_t>(wrote);
+        }
+        if (::close(fd) != 0 && !failed) failed = lastError();
+        return failed;
+#endif
     }
 
     std::error_code info(const std::string& path, bool followLinks, Info& out) override {
@@ -191,23 +303,19 @@ public:
 #endif
     }
 
-    std::error_code setPermissions(const std::string& path, int permissions, bool followLinks) override {
+    std::error_code setPermissions(const std::string& path, int permissions, bool followLinks, [[maybe_unused]] bool byAccessList) override {
         const fs::path p = toPath(path);
 #ifdef _WIN32
-        // Windows keeps only whether it may be written: its read-only flag, as CPython's chmod.
-        HANDLE h = openAttributes(p, followLinks, FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES);
+        // The read-only flag, as CPython's chmod; and, by the access list, owner-only bits.
+        HANDLE h = openAttributes(p, followLinks, FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES | (byAccessList ? WRITE_DAC | READ_CONTROL : 0));
         if (h == INVALID_HANDLE_VALUE) return lastError();
-        FILE_BASIC_INFO basic{};
-        bool done = GetFileInformationByHandleEx(h, FileBasicInfo, &basic, sizeof basic) != 0;
-        if (done) {
-            DWORD attributes = basic.FileAttributes;
-            if ((permissions & 0200) != 0) attributes &= ~static_cast<DWORD>(FILE_ATTRIBUTE_READONLY);
-            else attributes |= FILE_ATTRIBUTE_READONLY;
-            FILE_BASIC_INFO change{};  // times of 0 are left as they are
-            change.FileAttributes = attributes == 0 ? FILE_ATTRIBUTE_NORMAL : attributes;
-            done = SetFileInformationByHandle(h, FileBasicInfo, &change, sizeof change) != 0;
+        std::error_code failed;
+        if (byAccessList) {
+            BY_HANDLE_FILE_INFORMATION known{};
+            const bool directory = GetFileInformationByHandle(h, &known) && (known.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+            failed = setAccessList(h, permissions, directory);
         }
-        const std::error_code failed = done ? std::error_code() : lastError();
+        if (!failed && !setReadOnly(h, permissions)) failed = lastError();
         CloseHandle(h);
         return failed;
 #else

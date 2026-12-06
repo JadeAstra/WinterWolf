@@ -1,0 +1,102 @@
+// Owner-only files (the projects' needs plan, part 4; JadeMail's TOWW.html 2.6): writeText and
+// writeBytes with `permissions` give a file its bits before a byte of it is written, whether it
+// was made or there already, and whatever the umask. On Windows, bits that give the group and the
+// others nothing make an access list of its owner's alone, its folder's not inherited (read back
+// here with icacls); setPermissions too, and other bits make its folder's inherited again.
+val dir = FilePath.createTempDirectory("owneronly")
+val windows = System.os == OperatingSystem.windows
+// The user's entry starts so: "HOST\user:(".
+val userEntry = "\\" + (Program.environment["USERNAME"] ?: "").lower() + ":("
+
+// The entries of a file's access list as icacls writes them ("HOST\user:(F)", "(I)" for one
+// inherited), one each.
+fun accessList(f : FilePath) : List<string> =>
+  Process.run("icacls", f.text, timeout = 30.seconds).output.lines().filter { it.contains(":(") }.map { it.lower() }
+
+// Whether the file is its owner's alone, with `bits`: on Windows one entry, the user's, not
+// inherited; elsewhere exactly those bits.
+fun ownerAlone(f : FilePath, bits : int = 0o600) : bool {
+  if (!windows) { return (f.info().permissions & 0o777) == bits }
+  val entries = accessList(f)
+  return entries.size == 1 and entries[0].contains(userEntry) and !entries[0].contains("(i)")
+}
+
+// Made with them.
+val key = FilePath(dir, "server.key")
+key.writeText("secret", permissions = 0o600)
+println(key.readText(), ownerAlone(key))   // expect: secret true
+
+// Written over a file anyone could read: its owner's alone, the old bytes gone.
+val shared = FilePath(dir, "shared.txt")
+shared.writeText("open to all, and longer")
+println(ownerAlone(shared))   // expect: false
+shared.writeBytes("now private".toBytes(), permissions = 0o600)
+println(shared.readText(), ownerAlone(shared))   // expect: now private true
+
+// Read-only and its owner's: 0o400.
+val sealed = FilePath(dir, "sealed.key")
+sealed.writeText("sealed", permissions = 0o400)
+println(sealed.readText(), sealed.isWritable(), ownerAlone(sealed, 0o400))   // expect: sealed false true
+sealed.setPermissions(0o600)
+
+// The bits as given, whatever the umask (022 would take the others' write from what open makes);
+// on Windows, bits that give the others something keep the folder's list.
+val open = FilePath(dir, "open.txt")
+open.writeText("x", permissions = 0o666)
+println(windows ? !ownerAlone(open) : (open.info().permissions & 0o777) == 0o666, open.isWritable())   // expect: true true
+
+// The bits are there before a byte is: a large file written over one that was 0o644, watched by
+// another thread as it is written (where the system has the bits).
+val big = FilePath(dir, "big.bin")
+big.writeText("old", permissions = 0o644)
+var writing = true
+var seenOpen = false
+var looks = 0
+val watcher = thread {
+  while (writing) {
+    if (!windows) {
+      val now = big.info()
+      if (now.size > 3 and (now.permissions & 0o777) != 0o600) { seenOpen = true }
+    }
+    looks += 1
+    Thread.yield()
+  }
+}
+big.writeBytes(Bytes(48_000_000), permissions = 0o600)
+writing = false
+watcher.get()
+println(seenOpen, looks > 0, big.size(), ownerAlone(big))   // expect: false true 48000000 true
+
+// setPermissions: owner-only, then the folder's again.
+val later = FilePath(dir, "later.txt")
+later.writeText("later")
+later.setPermissions(0o600)
+println(ownerAlone(later))   // expect: true
+later.setPermissions(0o644)
+println(ownerAlone(later), windows ? accessList(later).any { it.contains("(i)") } : true)   // expect: false true
+
+// A directory made its owner's: what is made in it later is too (on Windows by inheritance; elsewhere
+// none but its owner can reach into it).
+val inner = FilePath(dir, "keys")
+inner.mkdir()
+inner.setPermissions(0o700)
+val made = FilePath(inner, "made.key")
+made.writeText("made")
+println(windows ? accessList(made).size == 1 and accessList(made)[0].contains(userEntry) : (inner.info().permissions & 0o777) == 0o700)   // expect: true
+inner.setPermissions(0o755)
+
+// Bits past 0o7777 are refused, before anything is written.
+try {
+  FilePath(dir, "never.txt").writeText("x", permissions = 0o10000)
+} catch (e : IllegalArgumentException) {
+  println(e.message, FilePath(dir, "never.txt").exists())
+}   // expect: permissions are bits of 0o7777, not 0o10000 false
+
+// In a sandbox: its own files, the write bit kept.
+Sandbox.run {
+  val f = FilePath("/k.key")
+  f.writeText("boxed", permissions = 0o400)
+  println(f.readText(), f.isWritable())
+}   // expect: boxed false
+
+dir.deleteRecursively()

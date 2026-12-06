@@ -1651,6 +1651,7 @@ struct Checker::Impl {
                         f->stmt = &fs;
                         addExtension(u, extensions[fs.receiverType.typeParam ? std::string("<T>") : fs.receiver][fs.fn->name], f);
                     } else {
+                        if (fs.isProperty) f->stmt = &fs;  // a property of the file (part 4)
                         declared(u, stmt->visibility, fs.fn->name, *stmt).funcs.push_back(f);
                         if (stmt->visibility == 0) topLevelPublic.insert(fs.fn.get());
                     }
@@ -3973,13 +3974,8 @@ struct Checker::Impl {
         if (v.isExternal) return;
         // A top-level val or var of the file: already gathered; its type is worked out once.
         const bool global = ctx != nullptr && ctx->topLevel && scopes.size() <= 1 && v.pattern.empty();
-        if (v.isConst) {
-            if (!global)
-                report(v, "const '" + v.name + "' is declared at the top level, in an object or in a static { } block; here, write val " +
-                              v.name + " = ...");
-            else if (const GlobalSym* g = findGlobal(*unit, v.name); g != nullptr && g->var != nullptr)
-                constantOf(g->var);
-        }
+        if (v.isConst && global)
+            if (const GlobalSym* g = findGlobal(*unit, v.name); g != nullptr && g->var != nullptr) constantOf(g->var);
         Type declared = v.type.present() ? resolve(v.type, *unit) : unknownType();
         if (!v.type.present() && v.init) keptLambda(*v.init);
         // A lazy starting value is worked out by whoever first reads it, which does not wait (D37).
@@ -3990,6 +3986,11 @@ struct Checker::Impl {
         declaringNames.push_back(v.name);
         Type value = v.init ? exprExpected(*v.init, declared) : unknownType();
         declaringNames.pop_back();
+        // A function's own constant (part 4, question 24): its value worked out from literals and
+        // other constants, as every constant's, and its reads folded as a val's are.
+        if (v.isConst && !global && v.init && silent == 0) {
+            if (constValues.count(&v) == 0) constValues[&v] = {2, asDeclared(v, constEval(*v.init, v.name))};
+        }
         // `val out : open List<T> = []` in a generic function: the type it is declared as, for an
         // inline function's body copied in where the call says what T is (G15).
         if (v.init && v.init->kind == ExprKind::List && static_cast<const ListExpr&>(*v.init).items.empty() && silent == 0) {
@@ -4040,7 +4041,7 @@ struct Checker::Impl {
         }
         if (global && v.isConst)
             if (const GlobalSym* g = findGlobal(*unit, v.name); g != nullptr) scopes.back()[v.name].constant = g->var;
-        if (v.isVal && !v.isConst && v.init) scopes.back()[v.name].val = &v;
+        if (v.isVal && v.init && (!v.isConst || !global)) scopes.back()[v.name].val = &v;
     }
 
     void returnStmt(const ReturnStmt& r) {
@@ -4217,25 +4218,67 @@ struct Checker::Impl {
         return unknownType();
     }
 
-    // A clause whose class an earlier clause of the same try already takes can never run.
+    // The classes a catch takes: the one it names, or each of `catch (e : A | B)`'s.
+    static std::vector<Type> caughtClasses(const Type& caught) {
+        std::vector<Type> classes;
+        if (caught.kind == Type::Class) classes.push_back(caught);
+        if (caught.kind == Type::Union)
+            for (const Type& m : caught.args)
+                if (m.kind == Type::Class) classes.push_back(m);
+        return classes;
+    }
+
+    // A clause whose classes the earlier clauses of the same try already take can never run.
     void catchOrder(const TryStmt& t, size_t index, const Type& caught) {
-        if (silent != 0 || caught.kind != Type::Class) return;
-        for (size_t i = 0; i < index; i++) {
-            const Type before = catchType(t.catches[i]);
-            if (before.kind == Type::Class && fits(caught, before)) {
-                report(t.catches[index].type.present() ? static_cast<const Node&>(t.catches[index].type) : static_cast<const Node&>(*t.catches[index].body),
-                       "the catch before this one takes every " + (before.cls != nullptr ? before.cls->name : describe(before)) + ", so this one can never run");
-                return;
-            }
+        const std::vector<Type> mine = caughtClasses(caught);
+        if (silent != 0 || mine.empty()) return;
+        std::vector<Type> earlier;
+        for (size_t i = 0; i < index; i++)
+            for (const Type& k : caughtClasses(catchType(t.catches[i]))) earlier.push_back(k);
+        std::string taker;
+        for (const Type& k : mine) {
+            const Type* by = nullptr;
+            for (const Type& e : earlier)
+                if (fits(k, e)) by = &e;
+            if (by == nullptr) return;
+            if (taker.empty()) taker = by->cls != nullptr ? by->cls->name : describe(*by);
         }
+        report(t.catches[index].type.present() ? static_cast<const Node&>(t.catches[index].type) : static_cast<const Node&>(*t.catches[index].body),
+               std::string(mine.size() > 1 ? "the catches before this one take each of its classes" : "the catch before this one takes every " + taker) +
+                   ", so this one can never run");
     }
 
     // What a catch clause catches: the class it names, a Throwable; with none, every Exception (D151).
     std::unordered_set<const CatchClause*> catchReported;
     Type catchType(const CatchClause& c) {
         if (!c.type.present()) return stdClassType("Exception");
-        const Type named = resolve(c.type, *unit);
         const Type root = stdClassType("Throwable");
+        // What is thrown is never null: `catch (e : IOException?)`, or `| null`, which reads as it.
+        if (c.type.nullable && catchReported.insert(&c).second)
+            report(c.type, "a catch takes what was thrown, which is never null: catch (e : IOException), with no ? or | null");
+        // `catch (e : A | B)` (part 4): each a class of Throwable, neither taking the other in; e is
+        // their union, whose members are what they have in common (D40).
+        if (!c.type.unionOf.empty()) {
+            std::vector<Type> parts;
+            bool reported = false;
+            for (const TypeAnnotation& part : c.type.unionOf) {
+                const Type named = resolve(part, *unit);
+                if (!reported && named.known() && root.known() && (named.kind == Type::Null || !fits(named, root)) && catchReported.insert(&c).second) {
+                    report(part, "a catch names classes of Throwable, as in catch (e : IOException | TimeoutException), not " + describe(named) + " (D35)");
+                    reported = true;
+                }
+                parts.push_back(named);
+            }
+            for (size_t i = 0; i < parts.size() && !reported; i++)
+                for (size_t j = 0; j < parts.size() && !reported; j++)
+                    if (i != j && parts[i].kind == Type::Class && parts[j].kind == Type::Class && fits(parts[i], parts[j]) && catchReported.insert(&c).second) {
+                        report(c.type.unionOf[i], describe(parts[i]) + " is " + describe(parts[j]) + " already: catch (e : " + text(parts[j]) +
+                                                      ") takes both, and says the same");
+                        reported = true;
+                    }
+            return makeUnion(parts, false);
+        }
+        const Type named = resolve(c.type, *unit);
         if (named.known() && root.known() && !fits(named, root) && catchReported.insert(&c).second)
             report(c.type, "a catch names a class of Throwable, as in catch (e : IOException), not " + describe(named) + " (D35)");
         return named;
@@ -5768,6 +5811,7 @@ struct Checker::Impl {
         if (const GlobalSym* g = findGlobal(*unit, n.name)) {
             if (g->var != nullptr) return fieldType(noteConst(n, g->var));
             if (g->cls != nullptr) return g->cls->isObject ? classType(g->cls) : unknownType();
+            if (FuncInfo* property = fileProperty(g)) return filePropertyRead(property, n);
             if (g->funcs.size() == 1) {
                 noteFunctionValue(g->funcs[0], n);
                 return functionValue(g->funcs[0]);
@@ -7332,7 +7376,10 @@ struct Checker::Impl {
                 const bool global = meansGlobal(n);
                 const GlobalSym* g = global ? findGlobal(*unit, n.name) : nullptr;
                 if (localClass(n.name) != nullptr || (g != nullptr && g->var == nullptr)) target = unknownType();
-                if (g != nullptr && g->var == nullptr && !g->funcs.empty())
+                if (fileProperty(g) != nullptr)
+                    report(*a.target, "'" + n.name + "' is a property of its file, a val worked out by its getter at each read: " +
+                                          "it is never given a value");
+                else if (g != nullptr && g->var == nullptr && !g->funcs.empty())
                     report(*a.target, "'" + n.name + "' is a function, and the name of a function is never given another value; " +
                                           "to change what is called, keep it in a var of a function type");
             }
@@ -7574,6 +7621,7 @@ struct Checker::Impl {
                     if (const GlobalSym* g = findIn(ns, m.name)) {
                         if (g->var) return fieldType(noteConst(m, g->var));
                         if (g->cls) return g->cls->isObject ? classType(g->cls) : unknownType();
+                        if (FuncInfo* property = fileProperty(g)) return filePropertyRead(property, m);
                         if (g->funcs.size() == 1) return functionValue(g->funcs[0]);
                     }
                     return unknownType();
@@ -8092,6 +8140,23 @@ struct Checker::Impl {
         if (silent == 0) atomicOps[&c] = op;
         result = Type::of(Type::Bool);
         return true;
+    }
+
+    // A property of a file (`val now : Instant get() => ...`, part 4): its getter, if the name is one.
+    static FuncInfo* fileProperty(const GlobalSym* g) {
+        if (g == nullptr || g->var != nullptr || g->funcs.size() != 1) return nullptr;
+        FuncInfo* f = g->funcs[0];
+        return f->stmt != nullptr && f->stmt->isProperty && f->stmt->receiver.empty() ? f : nullptr;
+    }
+    // A read of one: what its getter gives, and what the getter may throw thrown here.
+    std::unordered_set<const Node*> filePropertyReads;  // Checker::readsFileProperty
+    Type filePropertyRead(FuncInfo* f, const Node& at) {
+        filePropertyReads.insert(&at);
+        noteCallThrows(f, nullptr, noArgs(), nullptr, at);
+        return resultOf(f);
+    }
+    void filePropertyCalled(const std::string& name, const Node& at) {
+        report(at, "'" + name + "' is a property of its file, worked out as it is read: " + name + ", with no ()");
     }
 
     // `5.seconds`: an extension property (`val int.seconds : Duration get() => ...`), read where
@@ -9284,7 +9349,8 @@ struct Checker::Impl {
         void clause(size_t, const Type& caught) {
             if (record == nullptr) return;
             std::vector<ClassInfo*> classes;
-            if (caught.kind == Type::Class && caught.cls != nullptr) classes.push_back(caught.cls);
+            for (const Type& k : caughtClasses(caught))
+                if (k.cls != nullptr) classes.push_back(k.cls);
             record->clauses.emplace_back(classes, c.newScope());
             where->throwScope = record->clauses.back().second;
         }
@@ -11211,6 +11277,11 @@ struct Checker::Impl {
                 }
                 if (g->alias != nullptr && g->cls == nullptr && g->funcs.empty() && g->var == nullptr)
                     if (Type made; typeNameCall(c, n, made)) return made;
+                if (fileProperty(g) != nullptr) {
+                    filePropertyCalled(n, *c.callee);
+                    for (const ExprPtr& a : c.args) expr(*a);
+                    return unknownType();
+                }
                 if (!g->funcs.empty()) {
                     const Type made = callFunctions(g->funcs, c, n, {}, nullptr);
                     noteMadeKeys(c, n, g->funcs[0]);
@@ -11251,6 +11322,11 @@ struct Checker::Impl {
                             if (g->cls != nullptr && !g->cls->isObject) {
                                 Args args{c.args, c.names, c.trailingLambda, c.hasSpread, &c.spread};
                                 return constructorCall(g->cls, args, c.typeArgs, c);
+                            }
+                            if (fileProperty(g) != nullptr) {
+                                filePropertyCalled(m.name, *c.callee);
+                                for (const ExprPtr& a : c.args) expr(*a);
+                                return unknownType();
                             }
                             if (!g->funcs.empty()) return callFunctions(g->funcs, c, m.name, {}, nullptr);
                         }
@@ -12260,6 +12336,11 @@ struct Checker::Impl {
                     return val != valUses.end() ? valueOfVal(val->second) : ConstValue{};
                 }
                 if (use != constUses.end()) return constantOf(use->second);
+                // A function's own constant, named in another's value.
+                if (auto val = valUses.find(&e); val != valUses.end() && val->second->isConst) {
+                    auto known = constValues.find(val->second);
+                    if (known != constValues.end() && known->second.first == 2) return known->second.second;
+                }
                 const std::string written = placeText(e);
                 return notConstant(e, of, "'" + written + "' is not a constant");
             }
@@ -13477,6 +13558,7 @@ const TypeAnnotation* Checker::aliasExpansion(const TypeAnnotation& use) const {
 }
 
 bool Checker::readsInnermostReceiver(const Node& name) const { return impl_->innermostReceiverReads.count(&name) != 0; }
+bool Checker::readsFileProperty(const Node& name) const { return impl_->filePropertyReads.count(&name) != 0; }
 bool Checker::readsClassPastReceiver(const Node& name) const { return impl_->classReadsPastReceiver.count(&name) != 0; }
 bool Checker::callsOwnReceiver(const Node& call) const { return impl_->ownReceiverCalls.count(&call) != 0; }
 

@@ -654,7 +654,7 @@ public:
         out.links = node->directory ? 1 : node->links;
         return {};
     }
-    std::error_code setPermissions(const std::string& path, int permissions, bool followLinks) override {
+    std::error_code setPermissions(const std::string& path, int permissions, bool followLinks, bool) override {
         std::lock_guard<std::mutex> hold(mutex_);
         Node* node = find(path, followLinks);
         if (node == nullptr) return errc(std::errc::no_such_file_or_directory);

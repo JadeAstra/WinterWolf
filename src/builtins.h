@@ -23,6 +23,9 @@ std::string changeCase(const std::string& s, bool upper);
 std::string_view trimmed(std::string_view s);
 std::string_view trimmedStart(std::string_view s);
 std::string_view trimmedEnd(std::string_view s);
+// trim, trimStart and trimEnd (`start`, `end`) on the text `self`: without whitespace where no
+// characters are given, otherwise without those characters ("xxaxx".trim('x'), part 4).
+Value trimText(VM& vm, Value self, int argc, Value* args, bool start, bool end, const char* name);
 // Whitespace as Kotlin's Char.isWhitespace has it (Java's isWhitespace or isSpaceChar).
 bool isKotlinWhitespace(uint32_t c);
 bool parseInt(std::string_view s, int64_t& out);

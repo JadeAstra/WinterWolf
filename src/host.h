@@ -66,6 +66,17 @@ public:
     // A whole file read, or written (or added to); an error where it cannot be.
     virtual std::error_code readWhole(const std::string& path, std::string& data) = 0;
     virtual std::error_code writeWhole(const std::string& path, const std::string& data, bool append) = 0;
+    // A whole file written with its permission bits (the projects' needs plan, part 4): made
+    // with them, or given them where it was there, before a byte of `data` is in it, so that it
+    // is never readable by others, not for a moment. On Windows, bits giving the group and the
+    // others nothing (0600, 0400) make an access list giving its owner alone everything, its
+    // folder's not inherited; other bits keep only the read-only flag (0200). By default: the
+    // file written, then given the bits, which is as good where nothing else can look in between
+    // (a sandbox, whose files only its program reaches), and lets 0400 be written at all.
+    virtual std::error_code writeWholeWith(const std::string& path, const std::string& data, int permissions) {
+        if (std::error_code ec = writeWhole(path, data, false)) return ec;
+        return setPermissions(path, permissions, true, true);
+    }
 
     virtual bool exists(const std::string& path) = 0;
     virtual bool isFile(const std::string& path) = 0;
@@ -137,9 +148,12 @@ public:
     // An error (none there, not to be reached) where the system says nothing of it; `followLinks`
     // false for the link itself.
     virtual std::error_code info(const std::string&, bool, Info&) { return unsupported(); }
-    // Its permission bits as POSIX has them (on Windows only whether it may be written, 0200, as
-    // its read-only flag); `followLinks` false for a link itself, where the system has that.
-    virtual std::error_code setPermissions(const std::string&, int, bool) { return unsupported(); }
+    // Its permission bits as POSIX has them; `followLinks` false for a link itself, where the
+    // system has that. On Windows the read-only flag (0200), and with `byAccessList` (all but
+    // Snippy's os.chmod, which keeps CPython's ways) bits giving the group and the others nothing
+    // make its access list its owner's alone, as writeWholeWith does; other bits give a file made
+    // so its folder's again (its access list inherited once more).
+    virtual std::error_code setPermissions(const std::string&, int, bool, bool) { return unsupported(); }
     // When it was last read and written, each in nanoseconds since 1970, either left as it is.
     virtual std::error_code setTimes(const std::string&, std::optional<int64_t>, std::optional<int64_t>, bool) { return unsupported(); }
     // A link at `link` (`symbolic`, then `directory`): symbolic, holding `target` as written

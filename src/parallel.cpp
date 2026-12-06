@@ -63,6 +63,7 @@ struct ParallelSection {
     std::bitset<256> readable;          // what its pieces may read besides their own and what is shared
     uint64_t generation = 0;            // the outermost section's number: a core takes the program's state once for it
     std::shared_ptr<Host> host;         // that of the code that started it: its pieces' (M6.6.2)
+    Value thread;                       // the Thread object of the thread that started the outermost section, or null
 
     Value function;                              // what each piece runs
     const std::vector<Value>* items = nullptr;   // Items, Gather: the function is called on each of these
@@ -551,6 +552,10 @@ void cut(ParallelSection& section, size_t count, size_t parts, size_t align = 1)
 
 }  // namespace
 
+Value VM::sectionThread() const {
+    return coreId_ != 0 && section_ != nullptr ? section_->thread : Value::null();
+}
+
 int VM::parallelCores() {
     if (root_ != nullptr) return root_->parallelCores();
     if (parallelPool_ == nullptr) parallelPool_ = std::make_shared<ParallelPool>(*this, coreCount());
@@ -562,6 +567,8 @@ void VM::runSection(ParallelSection& section) {
     ParallelPool& pool = *(root_ != nullptr ? root_ : this)->parallelPool_;
     section.starter = makingShared_ != 0 ? 0 : coreId_;  // what is made for every core is shared
     section.parent = section_;
+    // Rooted meanwhile by that thread's own state, which waits for the section.
+    section.thread = section_ != nullptr ? section_->thread : thread_ != nullptr ? thread_->self : Value::null();
     if (readable_ != nullptr) section.readable = *readable_;
     if (coreId_ != 0) section.readable.set(coreId_);
     if (section_ != nullptr) {
@@ -1319,6 +1326,10 @@ void registerParallel(VM& vm) {
         if (Host& host = vm.currentHost(); host.isSandbox()) return Value::integer(static_cast<SandboxHost&>(host).cores);
         return Value::integer(vm.parallelCores());
     });
+    // For a ThreadLocal (thread.ww): whether this code is a piece of a parallel section, and the
+    // Thread object of the thread that started it, whose values it reads there.
+    def("inSection", 0, 0, [](VM& vm, int, Value*) -> Value { return Value::boolean(vm.inParallelSection()); });
+    def("sectionThread", 0, 0, [](VM& vm, int, Value*) -> Value { return vm.sectionThread(); });
     registerShared(vm, parallel);
 
     vm.defineGlobal("__parallel", Value::object(parallel));

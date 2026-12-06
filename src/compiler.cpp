@@ -3253,6 +3253,13 @@ private:
             }
         }
 
+        // A property of a file, as the checker found (no member or object the code runs on has the
+        // name): its getter, called (part 4).
+        if (session_.checker != nullptr && session_.checker->readsFileProperty(at)) {
+            emitPropertyRead(*resolveGlobal(name, at));
+            return;
+        }
+
         // A public field or property of the innermost object the code runs on, as the checker found from its type
         // (`with(g) { width }`, the object of a block copied in place or an inline extension's receiver): read from
         // it, as `g.width`, not looked for as the program runs (2026-12-03: GET_IMPLICIT, which native code leaves
@@ -3313,6 +3320,11 @@ private:
         // (Nor where the receiver is a closed class's own `this`, as in its methods compiled alone, mayBeMember: a
         // member's body copied in place, 2026-12-04, toww's `PARITY[res & 0xFF]` in EFlags' private method inlined
         // into its getters, GET_IMPLICIT, which native code leaves to the VM.)
+        // A property of a file where the checker did not say (the shell): its getter, called.
+        if (const GlobalName* found = findGlobal(name, at, true); found != nullptr && found->isProperty) {
+            emitPropertyRead(*found);
+            return;
+        }
         if (namesFromReceiver() && !globalPastReceiver(at) && !(typeName_ && findGlobal(name, at, true) != nullptr) &&
             !(side == ClassSide::Instance && !mayBeMember(side))) {
             // Not a variable of the lambda or of anything around it: a member of the object
@@ -3323,6 +3335,13 @@ private:
             return;
         }
         emit(Op::GetGlobal, resolveGlobal(name, at)->slot);
+    }
+
+    // A read of a property of a file: its getter, kept in its slot, called with nothing.
+    void emitPropertyRead(const GlobalName& property) {
+        emit(Op::GetGlobal, property.slot);
+        emit(Op::Call);
+        emitByte(0);
     }
 
     void emitSet(const std::string& name, const Node& at) {
@@ -5591,13 +5610,25 @@ private:
             // A catch for one class of error is skipped by errors of any other class.
             int toNext = -1;
             if (clause.type.present()) {
-                TypeSpec type = resolveType(clause.type);
-                if (type.id() != kTypeInstance)
-                    throw error(clause.type, "a catch names a class of Throwable, as in 'catch (e : IOException)' (D35)");
-                emit(Op::GetLocal, slotOf(thrown));
-                emitTypeName(type.className, clause.type);
-                emit(Op::Is);
+                // `catch (e : A | B)` (part 4): either class; each is tried in turn.
+                std::vector<const TypeAnnotation*> parts;
+                for (const TypeAnnotation& part : clause.type.unionOf) parts.push_back(&part);
+                if (parts.empty()) parts.push_back(&clause.type);
+                std::vector<int> toBody;
+                for (size_t i = 0; i < parts.size(); i++) {
+                    TypeSpec type = resolveType(*parts[i]);
+                    if (type.id() != kTypeInstance)
+                        throw error(*parts[i], "a catch names classes of Throwable, as in 'catch (e : IOException)' or 'catch (e : IOException | TimeoutException)' (D35)");
+                    emit(Op::GetLocal, slotOf(thrown));
+                    emitTypeName(type.className, *parts[i]);
+                    emit(Op::Is);
+                    if (i + 1 == parts.size()) break;
+                    const int miss = emitJump(Op::JumpIfFalse);
+                    toBody.push_back(emitJump(Op::Jump));
+                    patchJump(miss);
+                }
                 toNext = emitJump(Op::JumpIfFalse);
+                for (int jump : toBody) patchJump(jump);
             } else {
                 // A bare catch is for every Exception, and not an Error, which is caught only
                 // where it is named (D151).
@@ -7855,7 +7886,8 @@ private:
                 const auto& e = static_cast<const MemberExpr&>(expr);
                 if (const GlobalName* imported = importedMember(*e.object, e.name, e)) {
                     line_ = e.line;
-                    emit(Op::GetGlobal, imported->slot);
+                    if (imported->isProperty) emitPropertyRead(*imported);
+                    else emit(Op::GetGlobal, imported->slot);
                     break;
                 }
                 compileExpr(*e.object);
@@ -10104,7 +10136,8 @@ void CompilerSession::predeclare(Namespace& ns, const std::string& fileKey, cons
                 throw CompileError(file, at.line, at.col, "'" + name + "' is already declared in this file");
         }
         GlobalName& entry = isPrivate ? mine[name] : ns.names[name];
-        if (entry.declared && fn != nullptr && entry.isFunction && !shell) {
+        const bool property = at.kind == StmtKind::Function && static_cast<const FunctionStmt&>(at).isProperty;
+        if (entry.declared && fn != nullptr && entry.isFunction && !shell && !property && !entry.isProperty) {
             // Another form of a function: it differs from the others in its parameters' types.
             const std::string signature = signatureText(*fn), key = formKey(*fn);
             const bool repeated = (entry.forms.empty() ? signature == entry.firstSignature : entry.formSlot(signature) >= 0) ||
@@ -10133,6 +10166,7 @@ void CompilerSession::predeclare(Namespace& ns, const std::string& fileKey, cons
         entry.visibility = static_cast<GlobalName::Visibility>(at.visibility);
         entry.file = file;
         entry.isFunction = fn != nullptr;
+        entry.isProperty = property;
         if (fn != nullptr) entry.firstSignature = signatureText(*fn);
         if (fn != nullptr) entry.keys = {formKey(*fn)};
         entry.returnType = 0;
@@ -10157,7 +10191,8 @@ void CompilerSession::predeclare(Namespace& ns, const std::string& fileKey, cons
             // An extension function is added to a type; it declares no name of its own. An
             // external one names what the C++ provides, which needs no slot.
             if (!static_cast<const FunctionStmt&>(*stmt).receiver.empty() || static_cast<const FunctionStmt&>(*stmt).isExternal) continue;
-            declare(static_cast<const FunctionStmt&>(*stmt).fn->name, false, *stmt, static_cast<const FunctionStmt&>(*stmt).fn.get());
+            declare(static_cast<const FunctionStmt&>(*stmt).fn->name, static_cast<const FunctionStmt&>(*stmt).isProperty, *stmt,
+                    static_cast<const FunctionStmt&>(*stmt).fn.get());
         } else if (stmt->kind == StmtKind::Class) {
             const auto& cls = static_cast<const ClassStmt&>(*stmt);
             if (cls.isExternal) continue;  // the C++'s own global, which needs no slot

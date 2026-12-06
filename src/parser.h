@@ -28,6 +28,9 @@ private:
     void noneBesides(const Stmt& s);
     std::string file_;
     size_t p_ = 0;
+    // Where the statement of the file's top level being parsed starts: a val there may be a
+    // property of the file (fileProperty).
+    size_t topStart_ = static_cast<size_t>(-1);
     int depth_ = 0;
 
     // True while parsing the condition of an `if`, `while` or `for`: a '{' there opens the
@@ -58,6 +61,8 @@ private:
     void skipSemicolons();
     Annotations annotations();
     StmtPtr extensionProperty();
+    bool fileAccessorNext() const;
+    StmtPtr fileProperty();
     StmtPtr extensionOperator();
     bool annotationNext() const;
     void attachAnnotations(Stmt& declared, Annotations written, const Token& at);

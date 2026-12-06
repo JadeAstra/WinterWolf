@@ -407,7 +407,9 @@ of its type. Inside the class a static member is reached by its bare name (`clam
 `max`), from methods and from other static members alike; elsewhere through the class. A
 subclass sees its superclass's static members through its own name (`Sub.max`), though not
 by a bare name. The block holds declarations only (`val`, `var`, `fun`, `const`, and
-properties); it is not code that runs.
+properties); it is not code that runs. A `const` may also be written straight in the class's
+body (an interface's, an enum's, a data or value type's): it is the class's static one all the
+same, `Limits.most` outside and `most` inside.
 
 ## Objects
 

@@ -20,8 +20,20 @@ file's, without `.ww` (`"bank"`), unless the program sets it (`Program.name = "B
 the start). `args()` is now `Program.arguments` (D184). `Program.environment["LOCALAPPDATA"]`
 is an environment variable's value, or null where it is not set (on Windows, whatever the
 case of its name, as the system has it); `Program.processId` is its own process id and
-`Program.hostName` the computer's name. In a sandbox there are no variables, the id is 1 and
+`System.hostName` the computer's name. In a sandbox there are no variables, the id is 1 and
 the computer is called `sandbox`.
+
+**The machine:** `System` says what belongs to the machine rather than the program:
+`System.os` (`OperatingSystem.windows`, `linux` or `macos`), `System.architecture`
+(`Architecture.x64` or `arm64`), `System.hostName`, `System.processors` (as
+`availableProcessors()`) and `System.lineSeparator` (`"\r\n"` on Windows). `os` and
+`architecture` are enums, so a `when` over them needs no `else`. A sandbox answers for its own machine: its paths'
+system, x64, its host name and its cores.
+
+**Each thread's own:** `ThreadLocal<T> { initial }` holds a value for each thread, made by
+`initial` the first time a thread asks: `get()`, `set(value)`, `remove()`. A value goes with its
+thread. In a parallel section `get()` gives the value of the thread that started it, and `set` is
+an `IllegalStateException`.
 
 **Checks:** `require(condition) { message }`, `check(condition) { message }`,
 `requireNotNull(value)`, `checkNotNull(value)` and `error(message)` throw an
@@ -73,7 +85,7 @@ of `filter { }`, `map { }` and the rest are passed.
 | --- | --- |
 | Parts | slices, `s[2..<5]`, `s[2..]`, `s[^3..]`; `take(n)`, `takeLast(n)`, `drop(n)`, `dropLast(n)`, `takeWhile { }`, `dropWhile { }`, `substringBefore(d)`, `substringAfter(d)`, `substringBeforeLast(d)`, `substringAfterLast(d)`, `removePrefix(p)`, `removeSuffix(s)`, `removeSurrounding(p, s?)`, `chunked(n)`, `lines()`, `split(sep?)` |
 | Finding | `contains(s)`, `startsWith(s)`, `endsWith(s)`, `indexOf(s, startIndex?)`, `lastIndexOf(s)`, `indexOfFirst { }`, `indexOfLast { }`, `equals(s)`, `compareTo(s)`; all of these but the two with lambdas take `ignoreCase = true` |
-| Changing | `upper()`, `lower()`, `trim()`, `trimStart()`, `trimEnd()`, `trimIndent()`, `trimMargin()`, `replace(old, new, ignoreCase?)`, `replaceFirst(old, new)`, `replaceFirstChar { }`, `padStart(n, char?)`, `padEnd(n, char?)`, `repeat(n)`, `reversed()` |
+| Changing | `upper()`, `lower()`, `trim()`, `trimStart()`, `trimEnd()` (each also with characters, `trim('x')`, or a test, `trimEnd { it == '/' }`), `trimIndent()`, `trimMargin()`, `replace(old, new, ignoreCase?)`, `replaceFirst(old, new)`, `replaceFirstChar { }`, `padStart(n, char?)`, `padEnd(n, char?)`, `repeat(n)`, `reversed()` |
 | Asking | `isEmpty()`, `isNotEmpty()`, `isBlank()`, `isNotBlank()`, `isNullOrEmpty()`, `isNullOrBlank()`, `ifEmpty { }`, `ifBlank { }`, `orEmpty()` |
 | Characters | `first()`, `last()`, `firstOrNull()`, `lastOrNull()`, `get(i)`, `getOrNull(i)`, `forEach { }`, `map { }`, `filter { }`, `any { }`, `all { }`, `none { }`, `count { }`, `toList()`; a string's `isAlpha()`, `isDigit()`, `isAlnum()`, `isSpace()` ask it of every character, and `isUpper()`, `isLower()` of every letter that has a case, as Python's do (`"A1".isUpper()` is true) |
 | A char | `code`, `isLetter()`, `isDigit()`, `isLetterOrDigit()`, `isWhitespace()`, `isUpperCase()`, `isLowerCase()`, `upper()`, `lower()`, `digitToInt(radix?)`, `digitToIntOrNull(radix?)` |
@@ -374,6 +386,10 @@ Java's "UTF-16"), and so do
 `string.toBytes(charset)` and `bytes.decodeToString(charset)`. A character a set has no place
 for is written as `?`, and bytes that spell no character are read as U+FFFD. A path may hold
 any characters. Each of `readText`, `writeText` and the like reads or writes the whole file.
+`writeText(text, permissions = 0o600)` and `writeBytes(data, permissions = 0o600)` give the
+file its permission bits before a byte is in it, made or there already, whatever the umask: a
+key's file is never readable by others, not for a moment. On Windows, bits that give the
+group and the others nothing make an access list of the owner's alone (`setPermissions` too).
 Failing to read, write, make, move, copy, delete or list is an `IOException` saying why; a
 directory already there is no failure for `mkdir`. Two Paths are `==` if their text is the
 same.

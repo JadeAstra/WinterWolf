@@ -159,6 +159,7 @@ std::vector<StmtPtr> Parser::parseProgram() {
     for (;;) {
         skipSemicolons();
         if (check(TokenType::Eof)) return statements;
+        topStart_ = p_;
         statements.push_back(declaration());
         for (StmtPtr& made : besides_) {
             made->visibility = statements.back()->visibility;  // as the type's: private type, private check
@@ -517,6 +518,7 @@ StmtPtr Parser::declaration() {
                 return externalDeclaration();
             if (modifier && declares && !after.newlineBefore) {
                 advance();
+                if (p_ - 1 == topStart_) topStart_ = p_;  // private val now : T get() => ...
                 StmtPtr declared = declaration();
                 if (declared->kind != StmtKind::Var && declared->kind != StmtKind::Function && declared->kind != StmtKind::Class)
                     throw error(word, "'" + word.text + "' goes in front of a declaration");
@@ -718,6 +720,7 @@ StmtPtr Parser::declaration() {
                 (peekNext().type == TokenType::Identifier && p_ + 2 < toks_.size() && toks_[p_ + 2].type == TokenType::Lt &&
                  !toks_[p_ + 2].newlineBefore))
                 return extensionProperty();
+            if (p_ == topStart_ && fileAccessorNext()) return fileProperty();
             return varDeclaration(false);
         default:
             return statement();
@@ -801,6 +804,43 @@ StmtPtr Parser::extensionProperty() {
     s->fn->accessor = FunctionDecl::Accessor::None;
     s->fn->name = name.text;
     s->fn->typeParams = std::move(typeParams);
+    return s;
+}
+
+// `val now : Instant` with `get() => Instant.now()` under it (or after it on its line), at the top
+// level of a file (part 4, question 10): a property of the file, worked out at each read. It
+// holds nothing: its getter is what it is, a function read by its bare name, in its file and
+// through import X.* and import X.{now}, and as X.now through import X. The word `val` is next.
+bool Parser::fileAccessorNext() const {
+    if (p_ + 1 >= toks_.size() || (toks_[p_].type != TokenType::Val && toks_[p_].type != TokenType::Var)) return false;
+    for (size_t i = p_ + 2; i + 1 < toks_.size(); i++) {
+        const Token& t = toks_[i];
+        if ((t.type == TokenType::Identifier && (t.text == "get" || t.text == "set")) && toks_[i + 1].type == TokenType::LParen) return true;
+        if (t.type == TokenType::Eq || t.type == TokenType::Eof || t.type == TokenType::Semicolon || t.type == TokenType::LBrace) return false;
+        if (t.newlineBefore) return false;
+    }
+    return false;
+}
+
+StmtPtr Parser::fileProperty() {
+    const Token& kw = advance();
+    const Token& name = expect(TokenType::Identifier, "the property's name");
+    if (kw.type == TokenType::Var)
+        throw error(kw, "a property of a file is a val with a getter, worked out at each read: val " + name.text + " : T get() => ...");
+    auto s = node<FunctionStmt>(kw);
+    s->isProperty = true;
+    VarStmt field;
+    field.line = name.line;
+    field.col = name.col;
+    field.name = name.text;
+    field.isVal = true;
+    field.type = optionalType();
+    if (!field.type.present()) throw error(name, "a property of a file writes its type: val " + name.text + " : T get() => ...");
+    fieldAccessors(field);
+    if (!field.getter) throw error(name, "a property of a file is its getter: val " + name.text + " : T get() => ...");
+    s->fn = std::move(field.getter);
+    s->fn->accessor = FunctionDecl::Accessor::None;
+    s->fn->name = name.text;
     return s;
 }
 
@@ -1662,7 +1702,9 @@ void Parser::classMemberBody(ClassStmt& s, bool inStatic) {
                                 " ... } (D67)");
     }
 
-    // A constant belongs to an object or to the class's static code: one value for all.
+    // A constant is one value for all: an object's, or written in a class's body (an interface's,
+    // an enum's, a data class's) or its static { } block, the class's static one (part 4,
+    // question 24): Limits.most outside, most inside, as C# has it.
     if (word("const") && !peekNext().newlineBefore &&
         (peekNext().type == TokenType::Identifier || peekNext().type == TokenType::Val || peekNext().type == TokenType::Var)) {
         const Token& keyword = peek();
@@ -1670,14 +1712,8 @@ void Parser::classMemberBody(ClassStmt& s, bool inStatic) {
         field->isOverride = overrides;
         field->access = access;
         if (abstracts) throw error(keyword, "const '" + field->name + "' has its value here, so it is not abstract");
-        if (isStatic) {
-            s.staticFields.push_back(std::move(field));
-        } else if (s.isObject) {
-            s.fields.push_back(std::move(field));
-        } else {
-            throw error(keyword, "const '" + field->name + "' is one value for the whole class, so it goes in its static { } "
-                                 "block (or is written 'static const'), or in an object");
-        }
+        if (s.isObject && !isStatic) s.fields.push_back(std::move(field));
+        else s.staticFields.push_back(std::move(field));
         return;
     }
 

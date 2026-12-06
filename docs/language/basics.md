@@ -295,9 +295,10 @@ constants, with arithmetic, joining and comparisons on them, exactly as the prog
 work them out when running: an int that does not fit is an error, `/` on two ints drops the fraction. Anything
 else is a compile error saying what is not constant (`'limit' is not a constant`, `a call is
 made when the program runs`). A constant may name one declared further down, but not
-itself. It is declared at the top level, in an object, or in a class's static code (`static
-const`, or inside `static { }`); not inside a function, and not as a field of each object.
-Kotlin's `const val` is written `const` alone, and the error says so.
+itself. It may be declared anywhere a `val` may: at the top level, in an object, in a class,
+an interface, an enum, a data or a value class (one value for the type, read as `Board.cells`
+or by its bare name inside), in a class's static code, and in a function's block or a lambda,
+where it is that block's. Kotlin's `const val` is written `const` alone, and the error says so.
 
 An expression made only of literals and constants is worked out when compiling too, wherever
 it is (`rows * 2 + 1`); one that would fail, such as a division by zero, is left to fail when

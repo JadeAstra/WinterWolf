@@ -171,6 +171,29 @@ std::string_view trimmedStart(std::string_view s) { return s.substr(whitespaceAt
 
 std::string_view trimmedEnd(std::string_view s) { return s.substr(0, whitespaceAtEnd(s, 0)); }
 
+Value trimText(VM& vm, Value self, int argc, Value* args, bool start, bool end, const char* name) {
+    const std::string_view s = asString(self)->utf8();
+    if (argc == 0) return vm.str(std::string(start && end ? trimmed(s) : start ? trimmedStart(s) : trimmedEnd(s)));
+    std::vector<uint32_t> chars;
+    for (int i = 0; i < argc; i++) {
+        if (!args[i].isChar())
+            throw vm.runtimeError(Thrown::ClassCastException, std::string(name) + " takes characters ('x'), or a test ({ it.isDigit() }), not a value of type " + vm.typeName(args[i]));
+        chars.push_back(static_cast<uint32_t>(args[i].as.i));
+    }
+    auto given = [&](uint32_t c) { return std::find(chars.begin(), chars.end(), c) != chars.end(); };
+    size_t begin = 0, stop = s.size(), length = 0;
+    if (start)
+        while (begin < stop && given(utf8At(s, begin, length))) begin += length;
+    if (end)
+        while (stop > begin) {
+            size_t at = stop - 1;
+            while (at > begin && (static_cast<unsigned char>(s[at]) & 0xC0) == 0x80) at--;
+            if (!given(utf8At(s, at, length))) break;
+            stop = at;
+        }
+    return vm.str(std::string(s.substr(begin, stop - begin)));
+}
+
 bool parseInt(std::string_view s, int64_t& out) {
     if (!s.empty() && s[0] == '+') s.remove_prefix(1);
     auto res = std::from_chars(s.data(), s.data() + s.size(), out);
@@ -608,7 +631,7 @@ void registerGlobals(VM& vm) {
         return Value::integer(static_cast<int64_t>(getpid()));
 #endif
     });
-    // The computer's name on the network (Program.hostName); in a sandbox, the one it was made
+    // The computer's name on the network (System.hostName); in a sandbox, the one it was made
     // with, "sandbox" unless given (sandbox plan, part 1).
     vm.defineNative("__hostName", 0, 0, [](VM& vm, int, Value*) -> Value {
         if (Host& host = vm.currentHost(); host.isSandbox()) return vm.str(static_cast<SandboxHost&>(host).hostName);
@@ -623,6 +646,28 @@ void registerGlobals(VM& vm) {
         char name[256] = {};
         if (gethostname(name, sizeof name - 1) == 0) return vm.str(name);
         return vm.str("localhost");
+#endif
+    });
+
+    // Which system the program runs on (System.os): in a sandbox, its paths' (windows, or linux).
+    vm.defineNative("__systemOs", 0, 0, [](VM& vm, int, Value*) -> Value {
+        if (Host& host = vm.currentHost(); host.isSandbox()) return vm.str(host.windowsPaths() ? "windows" : "linux");
+#if defined(_WIN32)
+        return vm.str("windows");
+#elif defined(__APPLE__)
+        return vm.str("macos");
+#else
+        return vm.str("linux");
+#endif
+    });
+    // Which processor's instructions it runs as (System.architecture): x64 in a sandbox, the same
+    // on every machine.
+    vm.defineNative("__systemArchitecture", 0, 0, [](VM& vm, int, Value*) -> Value {
+        if (vm.currentHost().isSandbox()) return vm.str("x64");
+#if defined(_M_ARM64) || defined(__aarch64__)
+        return vm.str("arm64");
+#else
+        return vm.str("x64");
 #endif
     });
 
@@ -861,9 +906,7 @@ void registerStringMethods(VM& vm) {
         return vm.str(changeCase(asString(self)->utf8(), false));
     });
 
-    vm.defineMethod(T, "trim", 0, 0, [](VM& vm, Value self, int, Value*) -> Value {
-        return vm.str(std::string(trimmed(asString(self)->utf8())));
-    });
+    vm.defineMethod(T, "trim", 0, -1, [](VM& vm, Value self, int argc, Value* args) -> Value { return trimText(vm, self, argc, args, true, true, "trim"); });
 
     // For text written over several lines in the source: trimIndent takes away the indentation
     // the lines share, and trimMargin everything up to and including a marker ("|" unless

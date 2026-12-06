@@ -586,12 +586,8 @@ void registerStringMethods(VM& vm) {
         return Value::boolean(!trimmed(asString(self)->utf8()).empty());
     });
 
-    vm.defineMethod(T, "trimStart", 0, 0, [](VM& vm, Value self, int, Value*) -> Value {
-        return vm.str(std::string(trimmedStart(asString(self)->utf8())));
-    });
-    vm.defineMethod(T, "trimEnd", 0, 0, [](VM& vm, Value self, int, Value*) -> Value {
-        return vm.str(std::string(trimmedEnd(asString(self)->utf8())));
-    });
+    vm.defineMethod(T, "trimStart", 0, -1, [](VM& vm, Value self, int argc, Value* args) -> Value { return trimText(vm, self, argc, args, true, false, "trimStart"); });
+    vm.defineMethod(T, "trimEnd", 0, -1, [](VM& vm, Value self, int argc, Value* args) -> Value { return trimText(vm, self, argc, args, false, true, "trimEnd"); });
 
     // The lines of the text, without their line ends.
     vm.defineMethod(T, "lines", 0, 0, [](VM& vm, Value self, int, Value*) -> Value {
@@ -1504,6 +1500,7 @@ struct FileJob {
     std::error_code why;              // what the host said, for the kind of IOException
     Charset charset = Charset::Utf8;  // what text read is in (D127)
     bool markIfNew = false;           // text appended in Charset.utf16: a byte order mark only where the file is empty (G53)
+    int permissions = -1;             // written with these bits (part 4: writeText(permissions = 0o600)), or as it comes
 };
 
 // A sandbox says why (M6.6.2); the system's message stays as it was, which says nothing more.
@@ -1521,7 +1518,8 @@ void writeWhole(FileJob& job, bool append) {
         const auto size = job.host->size(job.path);
         if (!size || *size == 0) job.data.insert(0, "\xFE\xFF", 2);
     }
-    if (const std::error_code ec = job.host->writeWhole(job.path, job.data, append)) {
+    if (const std::error_code ec = job.permissions >= 0 ? job.host->writeWholeWith(job.path, job.data, job.permissions)
+                                                        : job.host->writeWhole(job.path, job.data, append)) {
         job.error = "cannot write file '" + job.path + "'" + because(*job.host, ec);
         job.why = ec;
     }
@@ -1545,10 +1543,22 @@ Value readFile(VM& vm, Value path, bool asBytes, Value charset = Value::null()) 
     });
 }
 
-Value writeFile(VM& vm, Value path, Value content, bool bytesOnly, bool append, Value charset = Value::null()) {
+// Permission bits as POSIX's, 0o7777 at most: an IllegalArgumentException for others.
+int permissionBits(VM& vm, Value given) {
+    const int64_t bits = vm.toInt(given, "permissions");
+    if (bits < 0 || bits > 07777) {
+        char octal[32];
+        std::snprintf(octal, sizeof octal, "%s0o%llo", bits < 0 ? "-" : "", static_cast<unsigned long long>(bits < 0 ? -bits : bits));
+        throw vm.runtimeError(Thrown::IllegalArgumentException, std::string("permissions are bits of 0o7777, not ") + octal);
+    }
+    return static_cast<int>(bits);
+}
+
+Value writeFile(VM& vm, Value path, Value content, bool bytesOnly, bool append, Value charset = Value::null(), Value permissions = Value::null()) {
     auto job = std::make_shared<FileJob>();
     job->host = vm.currentHostShared();
     job->path = vm.toStr(path, "file path");
+    if (!permissions.isNull()) job->permissions = permissionBits(vm, permissions);
     if (content.isObjType(ObjType::Bytes)) {
         job->data.assign(asBytes(content)->data.begin(), asBytes(content)->data.end());
     } else if (bytesOnly) {
@@ -1585,10 +1595,14 @@ void registerFiles(VM& vm) {
     };
 
     def("read", 1, 2, [](VM& vm, int argc, Value* args) -> Value { return readFile(vm, args[0], false, argc > 1 ? args[1] : Value::null()); });
-    def("write", 2, 3, [](VM& vm, int argc, Value* args) -> Value { return writeFile(vm, args[0], args[1], false, false, argc > 2 ? args[2] : Value::null()); });
+    def("write", 2, 4, [](VM& vm, int argc, Value* args) -> Value {
+        return writeFile(vm, args[0], args[1], false, false, argc > 2 ? args[2] : Value::null(), argc > 3 ? args[3] : Value::null());
+    });
     def("append", 2, 3, [](VM& vm, int argc, Value* args) -> Value { return writeFile(vm, args[0], args[1], false, true, argc > 2 ? args[2] : Value::null()); });
     def("readBytes", 1, 1, [](VM& vm, int, Value* args) -> Value { return readFile(vm, args[0], true); });
-    def("writeBytes", 2, 2, [](VM& vm, int, Value* args) -> Value { return writeFile(vm, args[0], args[1], true, false); });
+    def("writeBytes", 2, 3, [](VM& vm, int argc, Value* args) -> Value {
+        return writeFile(vm, args[0], args[1], true, false, Value::null(), argc > 2 ? args[2] : Value::null());
+    });
     def("appendBytes", 2, 2, [](VM& vm, int, Value* args) -> Value { return writeFile(vm, args[0], args[1], true, true); });
 
     def("exists", 1, 1, [](VM& vm, int, Value* args) -> Value { return Value::boolean(vm.currentHost().exists(vm.toStr(args[0], "file path"))); });
@@ -1774,17 +1788,14 @@ void registerFiles(VM& vm) {
                                  Value::integer(static_cast<int64_t>(info.attributes))};
         return Value::object(newList(vm, std::move(items)));
     });
-    // setPermissions(path, bits, followLinks): POSIX's 07777 bits; on Windows only 0200, its
-    // read-only flag.
-    def("setPermissions", 3, 3, [](VM& vm, int, Value* args) -> Value {
+    // setPermissions(path, bits, followLinks, byAccessList): POSIX's 07777 bits; on Windows the
+    // read-only flag (0200), and with byAccessList (true unless given) owner-only bits by the
+    // file's access list (part 4); Snippy's os.chmod gives false, CPython's ways.
+    def("setPermissions", 3, 4, [](VM& vm, int argc, Value* args) -> Value {
         const std::string& path = vm.toStr(args[0], "file path");
-        const int64_t bits = vm.toInt(args[1], "permissions");
-        if (bits < 0 || bits > 07777) {
-            char octal[32];
-            std::snprintf(octal, sizeof octal, "%s0o%llo", bits < 0 ? "-" : "", static_cast<unsigned long long>(bits < 0 ? -bits : bits));
-            throw vm.runtimeError(Thrown::IllegalArgumentException, std::string("permissions are bits of 0o7777, not ") + octal);
-        }
-        if (const std::error_code ec = vm.currentHost().setPermissions(path, static_cast<int>(bits), args[2].truthy())) throw pathError(vm, "change the permissions of", path, ec);
+        const int bits = permissionBits(vm, args[1]);
+        const bool byAccessList = argc < 4 || args[3].truthy();
+        if (const std::error_code ec = vm.currentHost().setPermissions(path, bits, args[2].truthy(), byAccessList)) throw pathError(vm, "change the permissions of", path, ec);
         return Value::null();
     });
     // setTimes(path, accessed, modified, followLinks), each in nanoseconds since 1970 or null

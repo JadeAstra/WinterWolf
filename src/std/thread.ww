@@ -57,6 +57,9 @@ class Thread {
   // thread { }'s block, which may throw what is checked: run with nothing catching it, so that
   // its error is reported where it was thrown.
   internal var throwingTask : (suspend () -> any? throws Exception)? = null
+  // Its ThreadLocals' values, by their numbers: made the first time one is asked for or set on it,
+  // and gone with the thread.
+  internal var locals : open Map<int, any?>? = null
 
   // Thread { work() } or Thread("loader") { work() }: the name first, the work after (8.7d). A
   // class that extends Thread gives no work and replaces run().
@@ -249,7 +252,7 @@ class Job<T> {
     if (state != 0 or __task.current() != null or !__loop.isLoopThread()) { return }
     val self = this
     // Whatever finishes it wakes the loop to look.
-    onDone { EventLoop.post { } }
+    onDone { __wakeMainLoop() }
     var timer = -1
     if (deadline != null) {
       // Rounded up: a fraction of a millisecond still to go is a millisecond to wait, not none.
@@ -866,6 +869,13 @@ class __PoolJob(val run : suspend () -> unit, val result : Job<*>, val due : flo
 
 // What a pool's thread runs for a job: its result into the Job, and the thread to interrupt for
 // cancel(interrupt = true) meanwhile.
+// Wakes the event loop to look again at what it waits for. Its lambda is made here, holding
+// nothing: made in a method, it would hold the object (a Job), and the loop may end its wait
+// before running it, keeping that object, and what it holds, until the loop next runs.
+internal fun __wakeMainLoop() {
+  EventLoop.post { }
+}
+
 fun <T> __poolRun(result : Job<T>, job : suspend () -> T throws Exception) : suspend () -> unit => {
   if (!result.isDone) {
     val me = Thread.currentThread()
@@ -934,6 +944,73 @@ class Countdown(private var remaining : int) {
 // data, never an object a core has just made. update { } may run its lambda more than once when
 // cores contend, so the lambda only works out the new value from the old. For totals over all
 // items, count { }, sumOf { } and gather share nothing and are faster still.
+
+// A value of each thread's own (the projects' needs plan, part 4): each thread has its own, made
+// by `initial` the first time that thread asks for it, set and removed on that thread alone, and
+// gone when the thread is. A task on the event loop sees its thread's, as Kotlin's coroutines see
+// a ThreadLocal. In a parallel section, get() gives the value of the thread that started the
+// section (what `initial` makes, not kept, where that thread has none), and set() and remove()
+// are IllegalStateExceptions, as its cores share it. A worker has its own of everything.
+//   val user = ThreadLocal<string?> { null }
+//   user.set("ada")
+//   user.get()                       // "ada" here; null on every other thread
+class ThreadLocal<T>(private val initial : () -> T) {
+  private val key = ThreadLocal.numbered()
+
+  static {
+    private var made = 0
+    internal fun numbered() : int {
+      made += 1
+      return made
+    }
+  }
+
+  // This thread's value: what `initial` makes the first time this thread asks (or asks again
+  // after remove()), kept for it.
+  fun get() : T {
+    if (__parallel.inSection() as bool) {
+      val starter = __parallel.sectionThread() as Thread?
+      val shared = starter?.locals
+      if (shared != null and key in shared.keys) { return shared[key] as T }
+      return initial()
+    }
+    val values = mine()
+    if (key in values.keys) { return values[key] as T }
+    val value = initial()
+    values[key] = value
+    return value
+  }
+
+  // Makes `value` this thread's.
+  fun set(value : T) {
+    notShared("set")
+    mine()[key] = value
+  }
+
+  // Forgets this thread's value: the next get() on it makes one again with `initial`.
+  fun remove() {
+    notShared("removed")
+    Thread.currentThread().locals?.remove(key)
+  }
+
+  private fun mine() : open Map<int, any?> {
+    val thread = Thread.currentThread()
+    val known = thread.locals
+    if (known != null) { return known }
+    val made : open Map<int, any?> = {:}
+    thread.locals = made
+    return made
+  }
+
+  private fun notShared(done : string) {
+    if (__parallel.inSection() as bool) {
+      throw IllegalStateException("a ThreadLocal is not $done in a parallel section: its cores share the value of the thread that started it")
+    }
+  }
+
+  // This thread's value, as text.
+  override fun toString() : string => "${get()}"
+}
 
 // A value threads and the cores of a parallel section change in one step each, `initial` to
 // begin with. In a parallel section only values are stored in one: storing an object, there, that
