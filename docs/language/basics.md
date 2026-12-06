@@ -188,7 +188,7 @@ parts, which are bytes, add up as ints: `val total : int = color.red + color.gre
 A type can say more: what a list or map holds, and what a function takes and gives back.
 
 ```ww
-val names : open List<string> = []
+val names : List<string> = []
 var index : Map<string, List<int>> = {:}
 fun forAll(action : (int) -> unit) { ... }         // unit: gives nothing back
 var onChange : ((Settings) -> unit)? = null        // a function, or null
@@ -251,30 +251,34 @@ conditions, as everything entering the type is. A type that names no class to ma
 
 A `val` fixes the variable, not the object: a list held in a `val` can still be changed.
 
-**Read-only and open collections.** A list, map or set is read only through a name whose type
-is written plainly, and changed only through one written `open`:
+**Changeable and view collections.** A list, map or set may be changed through a name whose
+type is written plainly, and only read through one written `view` (D193):
 
 ```ww
-fun show(items : List<Component>) { ... }          // reads: takes a List<Button> as well
-fun fill(into : open List<Component>) { ... }      // changes: takes only a list of exactly that type
-fun addButton(into : open List<accepts Button>)    // takes a list of Button or of any type above it
-val made = [ok, cancel]                            // what you make is yours to change: open
+fun show(items : view List<Component>) { ... }     // reads: takes a List<Button> as well
+fun fill(into : List<Component>) { ... }           // changes: takes only a list of exactly that type
+fun addButton(into : List<accepts Button>)         // takes a list of Button or of any type above it
+val made = [ok, cancel]                            // what you make is yours to change
 ```
 
-A list made with `[...]`, `listOf`, a slice, `+`, or a method that makes a new one (`filter`,
-`map`, `sorted`, `toList` and the like) is open. `toOpenList()`, `toOpenMap()` and `toOpenSet()`
-make a copy that can be changed; no cast makes what may only be read open (`as open List<T>`
-on a read-only list is a compile error). Through `accepts Button`, adding takes a Button and
-reading gives `any?`. A read-only map or set goes where one of wider types is read; an open
-one only at its own. A function declared on an open receiver (`fun open List<int>.push(x : int)`, the
-standard library's `addFirst` and `parallelSort`) changes it, so it is called only through an
-open name. Whether a name is open is the checker's: when the program runs, a list
-is a list, except that a frozen one knows it is frozen, so `x is open List<int>` is false for it
-and `x as open List<int>` throws a ClassCastException (8.2g).
+`view` is written where it does something: on a parameter that only reads, so that a list of a
+narrower type or a frozen one goes there too, and on a field or result that hands out a list
+its class keeps changing. A local is written plainly. `view` reaches one level: in
+`view List<List<int>>` the outer list may only be read, and an inner one may be changed.
+`toList()`, `toMap()` and `toSet()` make a copy that can be changed; no cast makes what may
+only be read changeable. Through `accepts Button`, adding takes a Button and reading gives
+`any?`. A view map or set goes where one of wider types is read; a changeable one only at its
+own. A function declared on a plain receiver (`fun List<int>.push(x : int)`, the standard
+library's `addFirst` and `parallelSort`) may change it, so it is called only through a name that
+may change it; one that only reads is declared on a view receiver (`fun <T> view List<T>.second()
+: T`). Whether a name may change its list is the checker's: when the program runs, a list is a
+list, except that a frozen one knows it is frozen, so `x is List<int>` is false for it and
+`x as List<int>` throws a ClassCastException (8.2g); `x is view List<int>` is true for any list
+of ints.
 
 **Frozen collections.** `frozen()` makes a copy nobody may change, the lists, maps and sets
 inside it frozen too: a `FrozenList`, `FrozenMap` or `FrozenSet`, which goes wherever a
-read-only one is read. Changing one is an error, at compile time where the type says so and
+view one is read. Changing one is an error, at compile time where the type says so and
 otherwise when the program runs.
 
 ### Constants

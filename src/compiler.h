@@ -124,6 +124,10 @@ bool readFile(const std::string& path, std::string& out);
 // leave theirs to take memory anew each time (about 10 MB a compile, 2026-11-19).
 void parsePreludeAlone(bool alone);
 
+// Where line `line` of the prelude ("<std>") is: the standard library's file, as
+// "src/std/name.ww", and its line there in `fileLine`. For converting code (WW_VIEW_FIXES).
+std::string stdFileOf(int line, int& fileLine);
+
 // WW_CHECK_NATIVE_RESULTS: every value a function of the C++'s gives is checked against its
 // `external` declaration when the program runs (M6.6 part 1). The standard library is then
 // compiled from its source, and compiled programs are kept apart from the others.

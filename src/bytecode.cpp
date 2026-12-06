@@ -2981,7 +2981,7 @@ LeftOut leaveOutUnreachable(Program& program, const std::vector<std::string>& gl
         }
     }
     // What the runtime looks for by name where it is there (vm.cpp, script.cpp), besides.
-    static const std::unordered_set<std::string> foundWhereThere{"Class", "ListView", "ImageCanvas", "MapEntry", "BigInt"};
+    static const std::unordered_set<std::string> foundWhereThere{"Class", "ListSpan", "ImageCanvas", "MapEntry", "BigInt"};
     for (size_t slot = 0; slot < program.globalNames.size(); slot++) {
         if (foundWhereThere.count(program.globalNames[slot]) != 0 || program.globalNames[slot].rfind("__ScriptProxy_", 0) == 0)
             reach.madeByName.insert(static_cast<int>(slot));

@@ -167,8 +167,8 @@ answers.
 
 ## Lists
 
-`size`, `lastIndex` and `indices` are read without brackets. A list you make is open, yours to
-change; one reached through a name written `List<T>` may only be read (see "Read-only and open
+`size`, `lastIndex` and `indices` are read without brackets. A list may be changed through a name
+written `List<T>`, and only read through one written `view List<T>` (see "Changeable and view
 collections").
 
 | | |
@@ -178,7 +178,7 @@ collections").
 | Reading | `get(i)`, `getOrNull(i)`, `getOrElse(i) { }`, `first()`, `last()`, `firstOrNull()`, `lastOrNull()`, `single()`, `singleOrNull()`, each of those six also with a condition (`first { it > 2 }`), `find { }`, `findLast { }`, `contains(x)`, `containsAll(items)`, `indexOf(x)`, `lastIndexOf(x)`, `indexOfFirst { }`, `indexOfLast { }` |
 | Asking | `isEmpty()`, `isNotEmpty()`, `isNullOrEmpty()`, `any { }`, `all { }`, `none { }`, `count { }`, `ifEmpty { }` |
 | Going through | `forEach { }`, `forEachIndexed { index, item -> }`, `onEach { }`, `withIndex()` |
-| Another list | `map { }`, `mapIndexed { }`, `mapNotNull { }`, `flatMap { }`, `flatten()`, `filter { }`, `filterNot { }`, `filterNotNull()`, `filterIndexed { }`, `partition { }`, `take(n)`, `takeLast(n)`, `drop(n)`, `dropLast(n)`, `takeWhile { }`, `dropWhile { }`, slices (`xs[1..<3]`, `xs[2..]`, `xs[^2..]`), `chunked(n)`, `windowed(n, step?)`, `zip(other)`, `zipWithNext()`, `distinct()`, `distinctBy { }`, `plus(x)`, `minus(x)`, `reversed()`, `toList()`, `toOpenList()`, `frozen()` |
+| Another list | `map { }`, `mapIndexed { }`, `mapNotNull { }`, `flatMap { }`, `flatten()`, `filter { }`, `filterNot { }`, `filterNotNull()`, `filterIndexed { }`, `partition { }`, `take(n)`, `takeLast(n)`, `drop(n)`, `dropLast(n)`, `takeWhile { }`, `dropWhile { }`, slices (`xs[1..<3]`, `xs[2..]`, `xs[^2..]`), `chunked(n)`, `windowed(n, step?)`, `zip(other)`, `zipWithNext()`, `distinct()`, `distinctBy { }`, `plus(x)`, `minus(x)`, `reversed()`, `toList()`, `frozen()` |
 | Order | `sorted()`, `sortedDescending()`, `sortedBy { }`, `sortedByDescending { }`, `sortedWith(comparator)` give a new list; `sort(comparator?)`, `sortBy { }`, `sortByDescending { }`, `sortByKeys(keys)`, `sortWith(comparator)`, `sortDescending()`, `reverse()`, `shuffle()` change the list; `shuffled()`, `random()` |
 | A value | `sum()`, `sumOf { }`, `average()`, `max()`, `min()`, `maxOrNull()`, `minOrNull()`, `maxOf { }`, `minOf { }`, `maxBy { }`, `minBy { }`, `maxByOrNull { }`, `minByOrNull { }`, `fold(initial) { acc, item -> }`, `reduce { acc, item -> }`, `join(separator?, prefix?, postfix?, limit?, truncated?) { }` |
 | A map or set | `associate { key to value }`, `associateBy { }`, `associateWith { }`, `groupBy { }`, `toMap()` (of pairs), `toSet()` |
@@ -218,7 +218,7 @@ are values, equal by what they hold.
 | Asking | `isEmpty()`, `isNotEmpty()`, `isNullOrEmpty()`, `any { }`, `all { }`, `none { }`, `count { }` |
 | Going through | `forEach { entry -> }`, `forEach { (key, value) -> }`, `forEach { key, value -> }` |
 | A list | `map { }`, `mapNotNull { }`, `flatMap { }`, `toList()` (of pairs) |
-| Another map | `filter { }`, `filterNot { }`, `filterKeys { }`, `filterValues { }`, `mapValues { }`, `mapKeys { }`, `plus(pair or map)`, `minus(key)`, `toMap()`, `toOpenMap()`, `frozen()` |
+| Another map | `filter { }`, `filterNot { }`, `filterKeys { }`, `filterValues { }`, `mapValues { }`, `mapKeys { }`, `plus(pair or map)`, `minus(key)`, `toMap()`, `frozen()` |
 
 Maps keep the order their keys were first added in; a missing key reads as `null`.
 
@@ -264,7 +264,7 @@ setOf(1, 2) == setOf(2, 1)           // true: the same items, in any order
 `isEmpty`, `isNotEmpty`, `size`, `first`, `last`, `toList`, `toSet`, and from a list's methods
 those that read: `forEach`, `map`, `filter`, `any`, `all`, `none`, `count`, `find`, `sum`,
 `sumOf`, `maxOf`, `minOf`, `sorted`, `sortedBy`, `join`, `groupBy` and the like, each
-giving a list where a list's gives one; `toOpenSet()` and `frozen()`. A `for` loop sees the
+giving a list where a list's gives one; `toSet()` and `frozen()`. A `for` loop sees the
 set as it is: an item added while it runs is reached, and one removed is not. A set prints as
 `{1, 2, 3}`.
 

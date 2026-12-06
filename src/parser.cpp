@@ -17,6 +17,12 @@ bool kotlinOnlyWord(const std::string& word) {
     return word == "open" || word == "final" || word == "sealed" || word == "tailrec";
 }
 
+// `open List<int>` before D193: a collection written plainly may be changed now.
+std::string openWritten() {
+    return "'open' is not written: a List, Map or Set may be changed unless written view, as in view List<int>, which "
+           "may only be read (D193)";
+}
+
 // The words that may stand in front of `fun` (D29, D59, D72).
 bool functionWord(const std::string& word) { return word == "infix" || word == "inline" || word == "tail"; }
 
@@ -670,10 +676,12 @@ StmtPtr Parser::declaration() {
                 if (check(TokenType::Lt)) typeParams = typeParameters();
                 TypeParamScope typeParamsInReach(*this, typeParams);
                 const Token* name = &expect(TokenType::Identifier, "the name of the function");
-                // `fun <T> open List<T>.shuffle()`: a function that changes the list (D32).
-                bool openReceiver = false;
-                if (name->text == "open" && check(TokenType::Identifier)) {
-                    openReceiver = true;
+                // `fun <T> view List<T>.first()`: a function that only reads the list, and so may
+                // be called on one that may only be read (D193).
+                bool viewReceiver = false;
+                if (name->text == "open" && check(TokenType::Identifier)) throw error(*name, openWritten());
+                if (name->text == "view" && check(TokenType::Identifier)) {
+                    viewReceiver = true;
                     name = &advance();
                 }
                 auto s = node<FunctionStmt>(kw);
@@ -701,7 +709,7 @@ StmtPtr Parser::declaration() {
                     }
                     s->receiverType.name = s->receiver;
                     s->receiverType.nullable = s->receiverNullable;
-                    s->receiverType.isOpen = openReceiver;
+                    s->receiverType.isView = viewReceiver;
                     if (isTypeParam(s->receiver)) s->receiverType.typeParam = true;
                 }
                 s->fn = functionRest(name->text, kw);
@@ -956,10 +964,11 @@ TypeAnnotation Parser::typeExpression() {
             throw error(peek(), "expected '->' after the parameter types of a function type");
         }
     } else {
-        // `open List<int>`: changed through this name (D32).
-        if (check(TokenType::Identifier) && peek().text == "open" && peekNext().type == TokenType::Identifier) {
+        // `view List<int>`: only read through this name (D193).
+        if (check(TokenType::Identifier) && peek().text == "open" && peekNext().type == TokenType::Identifier) throw error(peek(), openWritten());
+        if (check(TokenType::Identifier) && peek().text == "view" && peekNext().type == TokenType::Identifier) {
             advance();
-            type.isOpen = true;
+            type.isView = true;
         }
         const Token& name = expect(TokenType::Identifier, "a type name after ':'");
         if (const char* titled = oldTypeName(name.text)) throw error(name, oldTypeMessage(name.text, titled));
@@ -969,7 +978,7 @@ TypeAnnotation Parser::typeExpression() {
             advance();
             type.name += "." + advance().text;
         }
-        if (type.name == "params" && !type.isOpen && check(TokenType::LParen)) {
+        if (type.name == "params" && !type.isView && check(TokenType::LParen)) {
             // The type of a bundle of named arguments (D143): params(size : int, bold : bool).
             advance();
             const bool tight = tightNullable_;
@@ -1005,7 +1014,7 @@ TypeAnnotation Parser::typeExpression() {
             type.receiver.push_back(std::move(receiver));
             type.args.clear();
             type.name = "Function";
-            type.isOpen = false;  // the receiver's, not the function's
+            type.isView = false;  // the receiver's, not the function's
         }
     }
     if (suspends) {
@@ -1051,7 +1060,7 @@ std::vector<TypeAnnotation> Parser::typeArgumentsRest() {
             any.star = true;
             args.push_back(std::move(any));
         } else {
-            // `open List<accepts Button>` (D34).
+            // `List<accepts Button>` (D34).
             bool accepts = false;
             if (check(TokenType::Identifier) && peek().text == "accepts" && peekNext().type == TokenType::Identifier) {
                 advance();

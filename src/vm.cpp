@@ -1209,7 +1209,7 @@ Value VM::runModule(int index) {
             if (program_->globalNames[i] == "MapEntry" && globals_[i].isObjType(ObjType::Class) && mapEntryClass_ == nullptr)
                 mapEntryClass_ = asClass(globals_[i]);
             if (program_->globalNames[i] == "Class" && globals_[i].isObjType(ObjType::Class) && classOfFn_.isNull()) classOfFn_ = globals_[i];
-            if (program_->globalNames[i] == "ListView" && globals_[i].isObjType(ObjType::Class) && viewClass_ == nullptr)
+            if (program_->globalNames[i] == "ListSpan" && globals_[i].isObjType(ObjType::Class) && viewClass_ == nullptr)
                 viewClass_ = asClass(globals_[i]);
             if (program_->globalNames[i] == "ImageCanvas" && globals_[i].isObjType(ObjType::Class) && imageCanvasClass_ == nullptr)
                 imageCanvasClass_ = asClass(globals_[i]);

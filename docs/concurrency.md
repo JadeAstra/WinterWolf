@@ -211,7 +211,7 @@ for a lock leaves the others free.
 
 ```ww
 val jobs = Channel<() -> int>.unbounded()
-val results = LockBox<open List<int>>([])
+val results = LockBox<List<int>>([])
 repeat(3) { thread { for job in jobs { val done = job(); results.useKey { it.add(done) } } } }
 ```
 
@@ -373,7 +373,7 @@ views that never overlap, each one function's to write, so divide and conquer is
 place; `parallelSort()` sorts a list that way.
 
 ```ww
-fun increment(view : ListView<int>) {
+fun increment(view : ListSpan<int>) {
   if (view.size < 1000) { for i in view.indices { view[i] += 1 } }
   else { view.splitAt(view.size / 2) { left, right -> parallel({ increment(left) }, { increment(right) }) } }
 }

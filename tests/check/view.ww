@@ -1,0 +1,101 @@
+// Collections may be changed unless written view (D193); `accepts` (D34); no cast makes what
+// may only be read changeable; view maps and sets by their types.
+
+class Component(val name : string)
+class Button(name : string) : Component(name)
+class Label(name : string) : Component(name)
+
+// View: read through the name, given a list of a narrower type.
+fun show(items : view List<Component>) : int {
+  items.add(Label("x"))              // check: items is a view List<Component>, which may only be read through it: one changed is declared List<Component>, or toList() makes a copy that can be (D193)
+  items[0] = Label("y")              // check: items is a view List<Component>, which may only be read through it: one changed is declared List<Component>, or toList() makes a copy that can be (D193)
+  return items.size
+}
+// Plain: changed through the name, given only a list of exactly its type.
+fun grow(items : List<Component>) { items.add(Label("z")) }
+fun table(counts : view Map<string, int>, seen : view Set<int>) {
+  counts["a"] = 1                    // check: counts is a view Map<string, int>, which may only be read through it: one changed is declared Map<string, int>, or toMap() makes a copy that can be (D193)
+  seen.remove(1)                     // check: seen is a view Set<int>, which may only be read through it: one changed is declared Set<int>, or toSet() makes a copy that can be (D193)
+}
+
+fun uses(buttons : List<Button>, read : view List<Button>) {
+  show(buttons)
+  show(read)
+  grow(buttons)                      // check: grow(...) takes a List<Component> for 'items', not a List<Button>
+  grow(read)                         // check: grow(...) takes a List<Component> for 'items', not a view List<Button>
+  val mine = [Button("a")]           // a list made here is its maker's to change
+  mine.add(Button("b"))
+  val kept : List<Component> = [Button("c")]
+  grow(kept)
+  // What making a new collection gives may be changed.
+  val sorted = read.sortedBy { it.name }
+  sorted.add(Button("d"))
+  val names = read.map { it.name }
+  names.add("e")
+  val copy = read.toList()
+  copy.add(Button("f"))
+  println(read.toMutableList())      // check: toMutableList() is written toList(): a copy that can be changed (D193)
+  println(read.toOpenList())         // check: toOpenList() is written toList(), which gives a copy that can be changed: one name for each thing (D193)
+}
+
+// One level: the lists inside a view list may be changed.
+fun inner(rows : view List<List<int>>) {
+  rows[0].add(1)
+  rows.add([2])                      // check: rows is a view List<List<int>>, which may only be read through it: one changed is declared List<List<int>>, or toList() makes a copy that can be (D193)
+}
+
+// accepts: a list that a Button may be added to (D34).
+fun addButton(into : List<accepts Button>) {
+  into.add(Button("g"))
+  into.add(Label("h"))               // check: no form of add(...) takes a Label; there are List<accepts Button>.add(item : accepts Button) and List<accepts Button>.add(index : int, item : accepts Button)
+  val first : Button = into[0]       // check: 'first' is a Button; it cannot start as an any?
+  println(first)
+}
+fun accepting(components : List<Component>, buttons : List<Button>, labels : List<Label>, read : view List<Component>) {
+  addButton(components)
+  addButton(buttons)
+  addButton(labels)                  // check: addButton(...) takes a List<accepts Button> for 'into', not a List<Label>
+  addButton(read)                    // check: addButton(...) takes a List<accepts Button> for 'into', not a view List<Component>
+}
+fun misplaced(items : view List<accepts Button>) { println(items) } // check: accepts goes in the items of a list, set or map that may be changed, as in List<accepts Button>: what may be added (D34)
+
+// No cast makes what may only be read changeable; `is view` takes any list.
+fun casts(read : view List<int>, anything : any, frozen : FrozenList<int>) {
+  val opened = read as List<int>     // check: 'as' cannot make a view List<int> one that may be changed: what may only be read stays so; toList() makes a copy that can be changed (D193)
+  println(opened, read is List<int>, frozen is view List<int>, anything is view List<int>) // check: 'is' cannot make a view List<int> one that may be changed: what may only be read stays so; toList() makes a copy that can be changed (D193)
+  val fromAny = anything as List<int>
+  fromAny.add(1)
+  val seen = anything as view List<int>
+  seen.add(2)                        // check: seen is a view List<int>, which may only be read through it: one changed is declared List<int>, or toList() makes a copy that can be (D193)
+}
+
+// View maps and sets go where wider types are read; plain ones only at their own.
+fun readMap(m : view Map<string, Component>, s : view Set<Component>) : int => m.size + s.size
+fun openMap(m : Map<string, Component>) { m["k"] = Label("k") }
+fun maps(buttons : view Map<string, Button>, openButtons : Map<string, Button>, set : Set<Button>) {
+  println(readMap(buttons, set), readMap(openButtons, set))
+  openMap(openButtons)               // check: openMap(...) takes a Map<string, Component> for 'm', not a Map<string, Button>
+}
+
+val ported : MutableList<int> = [1]  // check: MutableList is written List: a List may be changed unless written view List (D193)
+val notList : view int = 1           // check: only a List, a Map or a Set is written view, which may only be read through the name it has (D193)
+
+// An extension on a plain receiver may change it; one on a view receiver only reads.
+fun List<int>.push(x : int) { add(x) }
+fun Map<string, int>.bump(k : string) { this[k] = (this[k] ?: 0) + 1 }
+fun view List<int>.grown() { addLast(1) } // check: this is a view List<int>, which may only be read through it: one changed is declared List<int>, or toList() makes a copy that can be (D193)
+fun <T> view List<T>.second() : T => this[1]
+fun receivers(mine : List<int>, read : view List<int>, frozen : FrozenList<int>) {
+  mine.push(1)
+  read.push(2)                       // check: read is a view List<int>, which may only be read through it: one changed is declared List<int>, or toList() makes a copy that can be (D193)
+  frozen.push(3)                     // check: a FrozenList cannot be changed: toList() makes a copy that can be (D26)
+  println(mine.second(), read.second(), frozen.second())
+}
+
+// A frozen list goes where a view one is read, not where a plain one is.
+fun frozenGiven(frozen : FrozenList<int>) {
+  println(show2(frozen))
+  takesPlain(frozen)                 // check: takesPlain(...) takes a List<int> for 'xs', not a FrozenList<int>
+}
+fun show2(xs : view List<int>) : int => xs.size
+fun takesPlain(xs : List<int>) { xs.add(1) }

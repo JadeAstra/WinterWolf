@@ -20,6 +20,9 @@
 #include <algorithm>
 #include <cctype>
 #include <cmath>
+#include <cstdio>
+#include <cstdint>
+#include <cstdlib>
 #include <limits>
 #include <functional>
 #include <deque>
@@ -72,10 +75,13 @@ struct Type {
     // float, an int or float fitting it, its range checked where it is kept.
     uint8_t storage = 0;
     bool frozen = false;               // List, Map, Set: FrozenList and the others, which nobody may change (D26)
-    // List, Map, Set: `open List<int>`, which may be changed through this name; without it, one
-    // that may only be read (D32).
+    // List, Map, Set: one that may be changed through this name, as `List<int>` is written; one
+    // written `view List<int>` may only be read (D193).
     bool open = false;
-    bool accepts = false;              // a type argument of an open type: `accepts Button` (D34)
+    bool accepts = false;              // a type argument of a changeable type: `accepts Button` (D34)
+    // Where a changeable collection type was written, while converting code to D193
+    // (WW_VIEW_FIXES): "file<TAB>line<TAB>col", written out where `view` would let a value fit.
+    const std::string* spot = nullptr;
     ClassInfo* cls = nullptr;          // Class
     std::vector<Type> args;            // List [T], Map [K, V], Class: its type arguments, Function: the parameters
     std::shared_ptr<Type> result;      // Function: the result
@@ -381,6 +387,12 @@ struct Args {
 }  // namespace
 
 struct Checker::Impl {
+    // Converting code to D193 (WW_VIEW_FIXES names a file): the places a changeable collection
+    // type is written, and those where view would let a value fit, appended to the file at the end.
+    const bool viewFixing = std::getenv("WW_VIEW_FIXES") != nullptr;
+    std::deque<std::string> viewSpots;
+    std::set<std::string> viewFixes;
+    int viewDepth = 0, viewQuiet = 0;
     std::vector<std::unique_ptr<Unit>> units;
     std::unordered_map<std::string, Unit*> unitsByKey;
     std::vector<std::unique_ptr<ClassInfo>> classStore;
@@ -510,7 +522,7 @@ struct Checker::Impl {
                 s += ")";
                 break;
         }
-        if (t.open) s = "open " + s;
+        if ((t.kind == Type::List || t.kind == Type::Map || t.kind == Type::Set) && !t.open && !t.frozen) s = "view " + s;
         if (t.accepts) s = "accepts " + s;
         if (t.nullable) s += "?";
         return s;
@@ -698,6 +710,8 @@ struct Checker::Impl {
                 silent++;
                 b = resolve(t, *e.unit);
                 silent--;
+                // `extend List<int> : Weighed` fits every list of ints, whoever may change it (D193).
+                if (b.kind == Type::List || b.kind == Type::Map || b.kind == Type::Set) b.open = false;
                 if (!extendableBuiltin(b)) b = unknownType();
             }
             e.builtins.push_back(b);
@@ -745,7 +759,8 @@ struct Checker::Impl {
                 continue;
             }
             if (k == nullptr) {
-                const Type written = resolve(s.types[t], *unit);
+                Type written = resolve(s.types[t], *unit);
+                if (written.kind == Type::List || written.kind == Type::Map || written.kind == Type::Set) written.open = false;
                 if (written.known() && written.kind != Type::Class)
                     report(s.types[t], "an extend fits a type as it is written plainly: int, float, string, bool, char, byte, Bytes, Range, " +
                                            std::string("List, Map or Set, and these with what they hold (List<int>); not ") + text(written) + " (G30)");
@@ -874,7 +889,10 @@ struct Checker::Impl {
     std::map<std::pair<std::string, ClassInfo*>, const ExtendStmt*> builtinExtendsSeen;
     void checkBuiltinExtend(const ExtendStmt& s, size_t t, const Type& type, ExtendInfo& info, const std::set<std::string>& bridged) {
         ClassInfo* iface = info.iface;
-        const std::string name = text(type);
+        // An extended List, Map or Set is read as view (it fits every one), named as written.
+        Type shown = type;
+        if (shown.kind == Type::List || shown.kind == Type::Map || shown.kind == Type::Set) shown.open = true;
+        const std::string name = text(shown);
         auto [seenAt, first] = builtinExtendsSeen.emplace(std::make_pair(name, iface), &s);
         if (!first && seenAt->second != &s) {
             std::set<std::string> other;
@@ -1129,7 +1147,68 @@ struct Checker::Impl {
         return !(given.result && wanted.result) || keepsTypeParams(*given.result, *wanted.result);
     }
 
+    // While converting code to D193 (WW_VIEW_FIXES): where a value does not fit a changeable
+    // collection type written in the code, but would fit it written view, the place is noted.
+    // Only a whole test is looked at (not the tests it is made of, which may ask the other way
+    // round), and not where two types are only being compared (common).
     bool fits(const Type& from, const Type& to) {
+        if (!viewFixing) return fitsHere(from, to);
+        viewDepth++;
+        const bool r = fitsHere(from, to);
+        viewDepth--;
+        if (!r && viewDepth == 0 && viewQuiet == 0) {
+            // Each collection type written in `to`, made view alone, and then all of them.
+            std::vector<std::vector<size_t>> paths;
+            std::vector<size_t> path;
+            // A step SIZE_MAX is a function type's result.
+            std::function<void(const Type&)> find = [&](const Type& t) {
+                if (t.spot != nullptr && t.open) paths.push_back(path);
+                for (size_t i = 0; i < t.args.size(); i++) {
+                    path.push_back(i);
+                    find(t.args[i]);
+                    path.pop_back();
+                }
+                if (t.result) {
+                    path.push_back(SIZE_MAX);
+                    find(*t.result);
+                    path.pop_back();
+                }
+            };
+            find(to);
+            auto at = [](Type& t, const std::vector<size_t>& p) -> Type& {
+                Type* n = &t;
+                for (size_t i : p) {
+                    if (i == SIZE_MAX) {
+                        n->result = std::make_shared<Type>(*n->result);  // a copy of its own, to change
+                        n = n->result.get();
+                    } else {
+                        n = &n->args[i];
+                    }
+                }
+                return *n;
+            };
+            viewDepth++;
+            bool one = false;
+            for (const auto& p : paths) {
+                Type view = to;
+                at(view, p).open = false;
+                if (fitsHere(from, view)) {
+                    viewFixes.insert(*at(view, p).spot);
+                    one = true;
+                }
+            }
+            if (!one && paths.size() > 1) {
+                Type view = to;
+                for (const auto& p : paths) at(view, p).open = false;
+                if (fitsHere(from, view))
+                    for (const auto& p : paths) viewFixes.insert(*at(view, p).spot);
+            }
+            viewDepth--;
+        }
+        return r;
+    }
+
+    bool fitsHere(const Type& from, const Type& to) {
         if (from.unknown() || to.unknown()) return true;
         if (from.kind == Type::TypeParam || to.kind == Type::TypeParam) {
             // Inside a generic a type parameter is not known; outside it is replaced first.
@@ -1244,6 +1323,13 @@ struct Checker::Impl {
 
     // The type both of two values fit, when there is an easy one; Unknown otherwise.
     Type common(const Type& a, const Type& b) {
+        viewQuiet++;
+        Type t = commonHere(a, b);
+        viewQuiet--;
+        return t;
+    }
+
+    Type commonHere(const Type& a, const Type& b) {
         if (a.unknown() || b.unknown()) return unknownType();
         if (a.kind == Type::Nothing) return b;
         if (b.kind == Type::Nothing) return a;
@@ -1961,7 +2047,7 @@ struct Checker::Impl {
                 t.args.push_back(a.args.empty() ? unknownType() : resolve(a.args[0], u));
             } else if (n == "MutableList" || n == "MutableMap" || n == "MutableSet") {
                 const std::string kind = n.substr(7);
-                reportIn(u, a, n + " is written open " + kind + ": a " + kind + " that may be changed through the name it has (D32)");
+                reportIn(u, a, n + " is written " + kind + ": a " + kind + " may be changed unless written view " + kind + " (D193)");
                 t.kind = kind == "List" ? Type::List : kind == "Map" ? Type::Map : Type::Set;
                 t.open = true;
                 for (const TypeAnnotation& arg : a.args) t.args.push_back(resolve(arg, u));
@@ -1989,16 +2075,23 @@ struct Checker::Impl {
             }
         }
         t.nullable = a.nullable;
-        // `open List<int>` (D32), `open List<accepts Button>` (D34).
-        if (a.isOpen) {
-            if ((t.kind == Type::List || t.kind == Type::Map || t.kind == Type::Set) && !t.frozen) t.open = true;
-            else if (t.known()) reportIn(u, a, "only a List, a Map or a Set is open, which may be changed through the name it has (D32)");
+        // `List<int>` may be changed, `view List<int>` only read (D193); `List<accepts Button>` (D34).
+        if ((t.kind == Type::List || t.kind == Type::Map || t.kind == Type::Set) && !t.frozen && !a.isView && !a.isBundle) {
+            t.open = true;
+            if (viewFixing) {
+                int line = a.line;
+                const std::string file = u.file == "<std>" ? stdFileOf(a.line, line) : u.fileKey;
+                viewSpots.push_back(file + "\t" + std::to_string(line) + "\t" + std::to_string(a.col));
+                t.spot = &viewSpots.back();
+            }
+        } else if (a.isView && t.known() && !((t.kind == Type::List || t.kind == Type::Map || t.kind == Type::Set) && !t.frozen)) {
+            reportIn(u, a, "only a List, a Map or a Set is written view, which may only be read through the name it has (D193)");
         }
         for (size_t i = 0; i < a.args.size() && i < t.args.size(); i++) {
             if (!a.args[i].accepts) continue;
             const bool slot = t.kind == Type::List || t.kind == Type::Set || (t.kind == Type::Map && i == 1);
             if (t.open && slot) t.args[i].accepts = true;
-            else reportIn(u, a.args[i], "accepts goes in an open list's, set's or map's items, as in open List<accepts Button>: what may be added (D34)");
+            else reportIn(u, a.args[i], "accepts goes in the items of a list, set or map that may be changed, as in List<accepts Button>: what may be added (D34)");
         }
         return t;
     }
@@ -2975,9 +3068,12 @@ struct Checker::Impl {
             {"keys", "keys() is read without brackets: map.keys, a live view of the map's keys (D77)"},
             {"values", "values() is read without brackets: map.values (D77)"},
             {"entries", "entries() is read without brackets: map.entries, a live view of the map's entries (D77)"},
-            {"toMutableList", "toMutableList() is written toOpenList(): a copy that can be changed (D46)"},
-            {"toMutableMap", "toMutableMap() is written toOpenMap(): a copy that can be changed (D46)"},
-            {"toMutableSet", "toMutableSet() is written toOpenSet(): a copy that can be changed (D46)"},
+            {"toMutableList", "toMutableList() is written toList(): a copy that can be changed (D193)"},
+            {"toMutableMap", "toMutableMap() is written toMap(): a copy that can be changed (D193)"},
+            {"toMutableSet", "toMutableSet() is written toSet(): a copy that can be changed (D193)"},
+            {"toOpenList", "toOpenList() is written toList(), which gives a copy that can be changed: one name for each thing (D193)"},
+            {"toOpenMap", "toOpenMap() is written toMap(), which gives a copy that can be changed: one name for each thing (D193)"},
+            {"toOpenSet", "toOpenSet() is written toSet(), which gives a copy that can be changed: one name for each thing (D193)"},
             {"len", "len(x) is written x.size (D74)"},
             {"str", "str(x) is written x.toString(), or \"$x\" (D74)"},
             {"int", "int(x) is written x.toInt() (D74)"},
@@ -3020,6 +3116,7 @@ struct Checker::Impl {
             {"mutableListOf", "mutableListOf(...) is written listOf(...), which gives a list that can be changed: one name for each thing (D74)"},
             {"arrayListOf", "arrayListOf(...) is written listOf(...), which gives a list that can be changed: one name for each thing (D74)"},
             {"MutableList", "MutableList(n) { } is written List(n) { }, which gives a list that can be changed: one name for each thing (D74)"},
+            {"ListView", "ListView is now ListSpan: a stretch of a list read and changed in place, beside view List, a list only read (D193)"},
             {"mutableMapOf", "mutableMapOf(...) is written mapOf(...), which gives a map that can be changed: one name for each thing (D74)"},
             {"hashMapOf", "hashMapOf(...) is written mapOf(...), which gives a map that can be changed: one name for each thing (D74)"},
             {"linkedMapOf", "linkedMapOf(...) is written mapOf(...), which gives a map that can be changed, in the order its keys came: one name for each thing (D74)"},
@@ -3991,7 +4088,7 @@ struct Checker::Impl {
         if (v.isConst && !global && v.init && silent == 0) {
             if (constValues.count(&v) == 0) constValues[&v] = {2, asDeclared(v, constEval(*v.init, v.name))};
         }
-        // `val out : open List<T> = []` in a generic function: the type it is declared as, for an
+        // `val out : List<T> = []` in a generic function: the type it is declared as, for an
         // inline function's body copied in where the call says what T is (G15).
         if (v.init && v.init->kind == ExprKind::List && static_cast<const ListExpr&>(*v.init).items.empty() && silent == 0) {
             const Type plain = withNull(declared, false);
@@ -5152,7 +5249,7 @@ struct Checker::Impl {
 
     // Whether a type names a type parameter that is not one of the code's own here: one of a
     // function being called, still to be worked out. The code's own are fixed when it runs, so a
-    // literal may take them (G72: `fun <U> make() : open List<U> => []` makes a List<U>).
+    // literal may take them (G72: `fun <U> make() : List<U> => []` makes a List<U>).
     bool mentionsOtherTypeParam(const Type& t) const {
         if (t.kind == Type::TypeParam) return !typeParamHere(t.name);
         for (const Type& a : t.args)
@@ -5358,7 +5455,7 @@ struct Checker::Impl {
                 const Type value = expr(*i.value);
                 if (resolveAgainst(i.type, value).kind == Type::Union) report(i.type, unionTested());  // `x is Click` for an Event (D39)
                 objectTested(i.type, resolve(i.type, *unit));
-                if (i.type.isOpen) notMadeOpen(value, resolve(i.type, *unit), i, "is");
+                if (!i.type.isView) notMadeOpen(value, resolve(i.type, *unit), i, "is");
                 return Type::of(Type::Bool);
             }
             case ExprKind::ClassOf: return classOfExpr(static_cast<const ClassOfExpr&>(e));
@@ -5369,7 +5466,7 @@ struct Checker::Impl {
                 const Type value = expr(*c.value);
                 Type t = resolve(c.type, *unit);
                 if (t.kind == Type::Union) report(c.type, unionTested());
-                if (c.type.isOpen) notMadeOpen(value, t, c, "as");
+                if (!c.type.isView) notMadeOpen(value, t, c, "as");
                 return c.safe ? withNull(t) : t;
             }
             case ExprKind::In: {
@@ -6504,7 +6601,11 @@ struct Checker::Impl {
             if (!fits(theirs, item))
                 report(b, "'+' adds to " + describe(l) + " " + describe(item) + ", or the items of a collection of them; this is " + describe(r));
             // Two lists: a list of what both hold, as before.
-            if (l.kind == Type::List && r.kind == Type::List) return made(common(l, withNull(r, false)));
+            if (l.kind == Type::List && r.kind == Type::List) {
+                const Type both = common(l, withNull(r, false));
+                // A frozen list and one that is not: a new list of what both hold.
+                return made(both.kind == Type::List ? both : listOf(common(item, theirs)));
+            }
             return made(l);
         }
         if (!fits(r, item))
@@ -10823,7 +10924,7 @@ struct Checker::Impl {
     // running can tell (any, an interface). `place` is the key's text, for the advice.
     std::string keyProblem(const Type& t, const std::string& place) {
         Type plain = withNull(t, false);
-        plain.open = false;  // a key changes or not whatever the name it is reached by
+        plain.open = true;  // a key changes or not whatever the name it is reached by: described plainly
         switch (plain.kind) {
             case Type::Values:
                 return describe(plain) + " shows a map, which can change, so it cannot be a key" + (place.empty() ? std::string() : ": a frozen list of them can, " + (place == "..." ? std::string("key") : place) + ".toList().frozen()");
@@ -10858,11 +10959,11 @@ struct Checker::Impl {
     // The error for changing what nobody may change.
     static std::string frozenChange(const Type& t) {
         const char* kind = t.kind == Type::List ? "List" : t.kind == Type::Map ? "Map" : "Set";
-        return std::string("a Frozen") + kind + " cannot be changed: toOpen" + kind + "() makes a copy that can be (D26)";
+        return std::string("a Frozen") + kind + " cannot be changed: to" + kind + "() makes a copy that can be (D26)";
     }
 
-    // Read-only and open collections (D32): whether a list, map or set of type `t` may only be
-    // read through the name it has.
+    // Collections only read and changeable ones (D193): whether a list, map or set of type `t`
+    // may only be read through the name it has.
     static bool readOnly(const Type& t) {
         return (t.kind == Type::List || t.kind == Type::Map || t.kind == Type::Set) && !t.open && !t.frozen;
     }
@@ -10874,7 +10975,7 @@ struct Checker::Impl {
         Type open = withNull(t, false);
         open.open = true;
         return (through != nullptr ? placeText(*through) : std::string("this")) + " is " + describe(withNull(t, false)) +
-               ", which may only be read through it: one changed is declared " + text(open) + ", or toOpen" + kind + "() makes a copy that can be (D32)";
+               ", which may only be read through it: one changed is declared " + text(open) + ", or to" + kind + "() makes a copy that can be (D193)";
     }
 
     // Whether every form of a call is an extension declared on an open list, map or set, and
@@ -10906,13 +11007,13 @@ struct Checker::Impl {
                std::string("with is or a when (D40)");
     }
 
-    // `x is open List<int>`, `x as open List<int>` where x may only be read (D46).
+    // `x is List<int>`, `x as List<int>` where x may only be read (D46, D193).
     void notMadeOpen(const Type& value, const Type& to, const Expr& at, const char* how) {
         const Type v = withNull(value, false);
-        if (!readOnly(v) || v.kind != to.kind) return;
+        if (!readOnly(v) || v.kind != to.kind || !to.open) return;
         const char* kind = v.kind == Type::List ? "List" : v.kind == Type::Map ? "Map" : "Set";
-        report(at, std::string("'") + how + "' cannot make " + describe(v) + " open: what may only be read stays so; toOpen" + kind +
-                       "() makes a copy that can be changed (D46)");
+        report(at, std::string("'") + how + "' cannot make " + describe(v) + " one that may be changed: what may only be read stays so; to" + kind +
+                       "() makes a copy that can be changed (D193)");
     }
 
     // Whether a value of type `t` may be a map's whole entry: a MapEntry or a Pair, or one whose
@@ -11011,7 +11112,7 @@ struct Checker::Impl {
         for (const ExprPtr& a : c.args) expr(*a);
         // A change asked of a map's values, which show the map and change with it alone (G22).
         if (plain.kind == Type::Values && (listChangingName(m.name, c.args.size()) || m.name == "add" || m.name == "addAll" || m.name == "put")) {
-            report(m, "a map's values show the map and nothing is changed through them: change the map (map[key] = value, remove(key), removeAll { (k, v) -> ... }), or work on values.toOpenList(), a list of them (G22)");
+            report(m, "a map's values show the map and nothing is changed through them: change the map (map[key] = value, remove(key), removeAll { (k, v) -> ... }), or work on values.toList(), a list of them (G22)");
             return unknownType();
         }
         // A character's tests asked of a string, which has Python's names for them (G21).
@@ -12860,7 +12961,13 @@ bool Checker::constantAt(const Expr& at, ConstValue& out) {
     out = known->second.second;
     return true;
 }
-Checker::~Checker() = default;
+Checker::~Checker() {
+    if (!impl_->viewFixing || impl_->viewFixes.empty()) return;
+    if (FILE* f = std::fopen(std::getenv("WW_VIEW_FIXES"), "ab")) {
+        for (const std::string& spot : impl_->viewFixes) std::fprintf(f, "%s\n", spot.c_str());
+        std::fclose(f);
+    }
+}
 
 void Checker::addUnit(const std::vector<StmtPtr>& statements, const std::string& file, const std::string& fileKey,
                       Namespace* ns, bool prelude, bool shell) {

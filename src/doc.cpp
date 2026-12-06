@@ -239,10 +239,10 @@ std::string declarationText(const std::vector<std::string>& lines, int first) {
     return trim(text);
 }
 
-// The name a type is listed under: `List` for `open List<T>`, `string` for `string?`.
+// The name a type is listed under: `List` for `view List<T>`, `string` for `string?`.
 std::string baseName(const std::string& written) {
     std::string t = trim(written);
-    if (t.rfind("open ", 0) == 0) t = trim(t.substr(5));
+    if (t.rfind("view ", 0) == 0) t = trim(t.substr(5));
     const size_t cut = t.find_first_of("<?");
     if (cut != std::string::npos) t = t.substr(0, cut);
     return t;

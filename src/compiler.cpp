@@ -31,6 +31,7 @@ namespace fs = std::filesystem;
 extern const unsigned char kStdSource[];
 extern const size_t kStdSourceSize;
 extern const size_t kStdFileEnds[];
+extern const char* const kStdFileNames[];
 extern const size_t kStdFileCount;
 
 namespace {
@@ -3630,9 +3631,9 @@ private:
     }
 
     // A type as written pushed for IsFull or CastFull: what emitWrittenType puts on the stack, then
-    // its MakeType. One that put nothing there (`x is open List<any?>`) is made the first time and
+    // its MakeType. One that put nothing there (`x is List<any?>`) is made the first time and
     // kept, as emitShape keeps one (2026-12-04: so native code knows it as its region is made;
-    // Snippy's `o is open List<any?>` at each method call left its region at MAKE_TYPE).
+    // Snippy's `o is List<any?>` at each method call left its region at MAKE_TYPE).
     void emitWrittenMakeType(const TypeAnnotation& type) {
         const size_t before = code().size();
         std::string shape;
@@ -4763,12 +4764,13 @@ private:
         }
     }
 
-    // `is open` and `as open` on a list, map or set (8.2g): open is the checker's (D32), but a
-    // frozen collection knows it is one, so these refuse it as the program runs, at the cost of
-    // one test. With the value on the stack: where it is frozen, `is` gives false, `as?` null and
-    // `as` throws, and the jump returned (-1 for any other type) goes past the usual test.
+    // `is List<int>` and `as Map<K, V>` on a list, map or set written without view (8.2g, D193):
+    // whether one may be changed is the checker's, but a frozen collection knows it is one, so
+    // these refuse it as the program runs, at the cost of one test. With the value on the stack:
+    // where it is frozen, `is` gives false, `as?` null and `as` throws, and the jump returned (-1
+    // for any other type, or one written view) goes past the usual test.
     int refuseFrozen(const TypeAnnotation& written, bool cast, bool safe, const Node& at) {
-        if (!written.isOpen) return -1;
+        if (written.isView) return -1;
         const std::string& kind = written.name;
         if (kind != "List" && kind != "Map" && kind != "Set") return -1;
         TypeAnnotation frozen;
@@ -4787,8 +4789,8 @@ private:
             std::string lower = kind;
             lower[0] = static_cast<char>(lower[0] - 'A' + 'a');
             emit(Op::GetGlobal, stdGlobal("__notOpen", at));
-            emit(Op::Const, stringConstant("cannot cast a frozen " + lower + " to open " + kind + ": toOpen" + kind +
-                                           "() makes a copy that can be changed"));
+            emit(Op::Const, stringConstant("cannot cast a frozen " + lower + " to " + kind + ", which may be changed: to" + kind +
+                                           "() makes a copy that can be"));
             emit(Op::Call);
             emitByte(1);
         }
@@ -7974,7 +7976,7 @@ private:
                 line_ = e.line;
                 TypeSpec type = resolveType(e.type);
                 if (type.where != nullptr) emit(Op::Dup);  // kept for the conditions (D192)
-                // `x is open List<int>`: a frozen one is not (8.2g).
+                // `x is List<int>`: a frozen one is not (8.2g).
                 const int frozenIsNot = refuseFrozen(e.type, false, false, e);
                 if (hasTypeArguments(e.type)) {
                     // `x is List<int>`: what the list was made to hold is checked too.
@@ -8006,7 +8008,7 @@ private:
                 compileExpr(*e.value);
                 line_ = e.line;
                 TypeSpec type = resolveType(e.type);
-                // `x as open List<int>`: a frozen one is refused, or null for `as?` (8.2g).
+                // `x as List<int>`: a frozen one is refused, or null for `as?` (8.2g).
                 const int frozenRefused = refuseFrozen(e.type, true, e.safe, e);
                 if (hasTypeArguments(e.type)) {
                     emitWrittenMakeType(e.type);
@@ -9976,6 +9978,24 @@ namespace {
 thread_local bool preludeAlone = false;
 }  // namespace
 
+std::string stdFileOf(int line, int& fileLine) {
+    // The line each of the standard library's files starts on in the prelude, after kPrelude.
+    const char newline = 10;
+    int start = 1 + static_cast<int>(std::count(kPrelude, kPrelude + std::strlen(kPrelude), newline));
+    size_t from = 0;
+    for (size_t i = 0; i < kStdFileCount; i++) {
+        const int lines = static_cast<int>(std::count(kStdSource + from, kStdSource + kStdFileEnds[i], static_cast<unsigned char>(newline)));
+        if (line < start + lines) {
+            fileLine = line - start + 1;
+            return std::string("src/std/") + kStdFileNames[i];
+        }
+        start += lines;
+        from = kStdFileEnds[i];
+    }
+    fileLine = line;
+    return "<std>";
+}
+
 void parsePreludeAlone(bool alone) { preludeAlone = alone; }
 
 // The prelude, the same as parseSource gives it, but parsed a file at a time on threads (on
@@ -10629,7 +10649,7 @@ std::string typeSource(const TypeAnnotation& t) {
         text += ") -> " + typeSource(t.result[0]);
         return t.nullable ? "(" + text + ")?" : text;
     }
-    std::string text = std::string(t.isOpen ? "open " : "") + (t.accepts ? "accepts " : "") + t.name;
+    std::string text = std::string(t.isView ? "view " : "") + (t.accepts ? "accepts " : "") + t.name;
     if (!t.args.empty()) {
         text += "<";
         for (size_t i = 0; i < t.args.size(); i++) text += (i > 0 ? ", " : "") + typeSource(t.args[i]);
@@ -10882,7 +10902,7 @@ struct UsingProvided {
 // statement hook (part 5.4, step 4): each its own, read as it starts, so that scripts sharing a
 // ScriptVM keep theirs. `given` is the std function that reads them (scripts' or compiled code's).
 std::string hooksUnit(const std::string& modulesGiven, const std::string& hookGiven) {
-    return "internal val __hostModulesOf : Map<string, any?> = " + modulesGiven + "()\n"
+    return "internal val __hostModulesOf : view Map<string, any?> = " + modulesGiven + "()\n"
            "internal val __statementHookOf : ((string, int) -> bool)? = " + hookGiven + "()\n"
            "internal fun __statementHere(file : string, line : int) {\n"
            "  val hook = __statementHookOf\n"

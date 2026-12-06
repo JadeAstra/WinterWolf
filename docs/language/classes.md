@@ -217,7 +217,7 @@ globals:
 
 ```ww
 class Account(val owner : string, var balance : int = 0) {
-  val history : open List<int> = []
+  val history : List<int> = []
 
   fun deposit(amount : int) : string {
     balance += amount                   // this.balance

@@ -1,0 +1,408 @@
+// Converts WinterWolf code to D193 (2026-12-06): a collection written plainly may be changed,
+// and `view List<T>` is one only read. Reads each file's tokens (strings and comments are left
+// as they are, the code inside `${...}` read as code) and writes it again:
+//
+//   open List<T>             List<T>                 (and Map, Set; `open` was D32's)
+//   fun <T> List<T>.first()  fun <T> view List<T>.first()   (a receiver written plainly only read)
+//   x is List<int>           x is view List<int>     (and as, as?, !is: the test stays as it was)
+//   val items : List<T>      val items : view List<T>   (what a class hands out, not private)
+//   toOpenList()             toList()                (and toOpenMap, toOpenSet)
+//   ListView                 ListSpan
+//
+// Then the places the checker finds, where a value fits only a view (`WW_VIEW_FIXES=<file>`
+// while compiling; see --fixes), get `view` too. From the repository's top:
+//
+//   ww tools/convert/open-to-view.ww <file or folder>...        the first pass
+//   ww tools/convert/open-to-view.ww --fixes <list>             view where the list says
+//
+// A file is written only where it changes; the count of each change is said at the end. Run it
+// on your own files (a copy first); it is never run on files outside this repository unasked.
+
+class Tok(val kind : string, val text : string, val start : int, val line : int, val col : int, val newlineBefore : bool)
+
+class Lexer(val src : string) {
+  val toks : List<Tok> = []
+  var pos = 0
+  var line = 1
+  var lineStart = 0
+  var sawNewline = false
+
+  fun at(p : int) : char => p < src.size ? src[p] : '\u{0}'
+
+  fun add(kind : string, start : int, startLine : int, startCol : int) {
+    toks.add(Tok(kind, src[start ..< pos], start, startLine, startCol, sawNewline))
+    sawNewline = false
+  }
+
+  fun newline() {
+    line += 1
+    lineStart = pos + 1
+  }
+
+  fun isNameStart(c : char) : bool => c.isLetter() or c == '_'
+  fun isNamePart(c : char) : bool => c.isLetterOrDigit() or c == '_'
+
+  // Code up to the end, or up to the '}' that closes an interpolation (depth 0); returns where
+  // that '}' is.
+  fun code(inInterpolation : bool) {
+    var depth = 0
+    while (pos < src.size) {
+      val c = src[pos]
+      if (c == '\n') {
+        sawNewline = true
+        newline()
+        pos += 1
+      } else if (c == ' ' or c == '\t' or c == '\r') {
+        pos += 1
+      } else if (c == '/' and at(pos + 1) == '/') {
+        while (pos < src.size and src[pos] != '\n') { pos += 1 }
+      } else if (c == '/' and at(pos + 1) == '*') {
+        pos += 2
+        while (pos < src.size and !(src[pos] == '*' and at(pos + 1) == '/')) {
+          if (src[pos] == '\n') { newline() }
+          pos += 1
+        }
+        pos += 2
+      } else if (c == '"' or (c == '$' and dollarString())) {
+        string()
+      } else if (c == '\'') {
+        val start = pos
+        val l = line
+        val col = pos - lineStart + 1
+        pos += 1
+        while (pos < src.size and src[pos] != '\'') { pos += src[pos] == '\\' ? 2 : 1 }
+        pos += 1
+        add("char", start, l, col)
+      } else if (isNameStart(c)) {
+        val start = pos
+        val l = line
+        val col = pos - lineStart + 1
+        while (pos < src.size and isNamePart(src[pos])) { pos += 1 }
+        add("name", start, l, col)
+      } else if (c.isDigit()) {
+        val start = pos
+        val l = line
+        val col = pos - lineStart + 1
+        while (pos < src.size and (isNamePart(src[pos]) or (src[pos] == '.' and at(pos + 1).isDigit()))) { pos += 1 }
+        add("number", start, l, col)
+      } else {
+        if (inInterpolation) {
+          if (c == '{') { depth += 1 }
+          if (c == '}') {
+            if (depth == 0) { return }
+            depth -= 1
+          }
+        }
+        val start = pos
+        val l = line
+        val col = pos - lineStart + 1
+        pos += 1
+        add("punct", start, l, col)
+      }
+    }
+  }
+
+  fun dollarString() : bool {
+    var p = pos
+    while (at(p) == '$') { p += 1 }
+    return at(p) == '"'
+  }
+
+  // A string, raw or not, with dollar signs in front or not; the code of its interpolations
+  // read as code.
+  fun string() {
+    val startLine = line
+    val startCol = pos - lineStart + 1
+    val start = pos
+    var dollars = 1
+    if (src[pos] == '$') {
+      val first = pos
+      while (src[pos] == '$') { pos += 1 }
+      dollars = pos - first
+    }
+    val raw = at(pos) == '"' and at(pos + 1) == '"' and at(pos + 2) == '"'
+    pos += raw ? 3 : 1
+    while (pos < src.size) {
+      val c = src[pos]
+      if (raw and c == '"' and at(pos + 1) == '"' and at(pos + 2) == '"') {
+        pos += 3
+        while (at(pos) == '"') { pos += 1 }
+        break
+      }
+      if (!raw and c == '\\') {
+        pos += 2
+        continue
+      }
+      if (!raw and c == '"') {
+        pos += 1
+        break
+      }
+      if (c == '\n') { newline() }
+      if (c == '$') {
+        var run = 1
+        while (at(pos + run) == '$') { run += 1 }
+        if (run >= dollars and at(pos + run) == '{') {
+          pos += run + 1
+          code(true)
+          pos += 1  // the '}'
+          continue
+        }
+        pos += run
+        continue
+      }
+      pos += 1
+    }
+    toks.add(Tok("string", "", start, startLine, startCol, false))
+  }
+}
+
+// An edit to a file's text: `remove` characters taken away at `at`, `insert` put there.
+class Edit(val at : int, val remove : int, val insert : string)
+
+val collections = setOf("List", "Map", "Set")
+val counts : Map<string, int> = {:}
+fun count(what : string) { counts[what] = counts.getOrDefault(what, 0) + 1 }
+
+fun applyEdits(text : string, edits : List<Edit>) : string {
+  val sorted = edits.sortedBy { it.at }
+  val out = StringBuilder()
+  var from = 0
+  for (e in sorted) {
+    if (e.at < from) { continue }  // two edits at one place: the first kept
+    out.append(text[from ..< e.at])
+    out.append(e.insert)
+    from = e.at + e.remove
+  }
+  out.append(text[from ..])
+  return out.toString()
+}
+
+// Past a balanced `<...>` starting at toks[i] (a '<'): the index after its '>'. A '>>' is two
+// tokens here, as this lexer reads each '>' alone.
+fun pastAngles(toks : List<Tok>, i : int) : int {
+  var depth = 0
+  var k = i
+  while (k < toks.size) {
+    val t = toks[k].text
+    if (t == "<") { depth += 1 }
+    else if (t == ">") {
+      depth -= 1
+      if (depth == 0) { return k + 1 }
+    } else if (t == "{" or t == "}" or t == ";" or t == "=") { return -1 }
+    k += 1
+  }
+  return -1
+}
+
+// Whether toks[i] begins a collection type written plainly: List, Map or Set, `<` after it.
+fun plainCollection(toks : List<Tok>, i : int) : bool =>
+  i < toks.size and toks[i].kind == "name" and collections.contains(toks[i].text) and i + 1 < toks.size and toks[i + 1].text == "<" and
+    (i == 0 or toks[i - 1].text != "view")
+
+fun convert(text : string) : string {
+  val lexer = Lexer(text)
+  lexer.code(false)
+  val toks = lexer.toks
+  val edits : List<Edit> = []
+  fun view(i : int, what : string) {
+    edits.add(Edit(toks[i].start, 0, "view "))
+    count(what)
+  }
+  // The braces each class body opens: depth of '{' at which a class's members are declared.
+  val classDepths : List<int> = []
+  var depth = 0
+  var classPending = false  // a class header read, its body's '{' not yet
+  var parenDepth = 0
+  var headerParens = -1     // the depth of a class header's '(' while in it
+  for (i in 0 ..< toks.size) {
+    val t = toks[i]
+    if (t.kind == "punct") {
+      when (t.text) {
+        "{" -> {
+          depth += 1
+          if (classPending and parenDepth == 0) {
+            classDepths.add(depth)
+            classPending = false
+          }
+        }
+        "}" -> {
+          if (classDepths.isNotEmpty() and classDepths.last() == depth) { classDepths.removeLast() }
+          depth -= 1
+        }
+        "(" -> parenDepth += 1
+        ")" -> {
+          parenDepth -= 1
+          if (headerParens > parenDepth) { headerParens = -1 }
+        }
+      }
+      continue
+    }
+    if (t.kind != "name") { continue }
+    // A class with no body: its header ends where a line starts outside its brackets.
+    if (classPending and t.newlineBefore and parenDepth <= headerParens and i > 0 and toks[i - 1].text != "," and toks[i - 1].text != ":") {
+      classPending = false
+      headerParens = -1
+    }
+    val next = i + 1 < toks.size ? toks[i + 1] : null
+    when (t.text) {
+      "open" -> {
+        // `open List<T>`: the word goes, with the space after it.
+        if (next != null and next.kind == "name" and next.line == t.line and next.text[0].isUpperCase()) {
+          edits.add(Edit(t.start, next.start - t.start, ""))
+          count("open taken away")
+        }
+      }
+      "toOpenList", "toOpenMap", "toOpenSet" -> {
+        edits.add(Edit(t.start, t.text.size, "to" + t.text[6..]))
+        count("toOpen... renamed")
+      }
+      "ListView" -> {
+        edits.add(Edit(t.start, t.text.size, "ListSpan"))
+        count("ListView renamed")
+      }
+      "is", "as" -> {
+        var k = i + 1
+        if (t.text == "as" and k < toks.size and toks[k].text == "?" and toks[k].start == t.start + 2) { k += 1 }
+        // `is List<int>` and the bare `is List` alike: what read any list before may meet a frozen one.
+        val bare = k < toks.size and toks[k].kind == "name" and collections.contains(toks[k].text) and
+                   (k + 1 >= toks.size or toks[k + 1].text != "<" and toks[k + 1].text != ".")
+        if (plainCollection(toks, k) or bare) { view(k, "view after is or as") }
+      }
+      "class", "object", "interface" -> {
+        if (next != null and next.kind == "name" and (i == 0 or toks[i - 1].text != ".")) {
+          classPending = true
+          headerParens = parenDepth
+        }
+      }
+      "fun" -> {
+        // An extension: fun [<...>] List<...>[?].name(
+        var k = i + 1
+        if (k < toks.size and toks[k].text == "<") { k = pastAngles(toks, k) }
+        if (k > 0 and plainCollection(toks, k)) {
+          val after = pastAngles(toks, k + 1)
+          if (after > 0 and after < toks.size and (toks[after].text == "." or (toks[after].text == "?" and after + 1 < toks.size and toks[after + 1].text == "."))) {
+            view(k, "view on a receiver")
+          }
+        }
+        // A class's own function handing out a collection: `fun items() : List<T> => field`.
+        if (classDepths.isNotEmpty() and classDepths.last() == depth and !hidden(toks, i)) { handOut(toks, i, edits) }
+      }
+      "val", "var" -> {
+        // What a class hands out: a member or a header's val/var, not private.
+        val member = (classDepths.isNotEmpty() and classDepths.last() == depth and parenDepth == 0) or
+                     (classPending and headerParens >= 0 and parenDepth == headerParens + 1)
+        if (member and !hidden(toks, i) and i + 3 < toks.size and toks[i + 2].text == ":" and plainCollection(toks, i + 3)) {
+          view(i + 3, "view on what a class hands out")
+        }
+      }
+    }
+  }
+  return edits.isEmpty() ? text : applyEdits(text, edits)
+}
+
+// Whether the declaration starting at toks[i] (its val, var or fun) is private or protected:
+// the words before it on its line.
+fun hidden(toks : List<Tok>, i : int) : bool {
+  var k = i - 1
+  while (k >= 0 and toks[k].line == toks[i].line and toks[k].kind == "name") {
+    if (toks[k].text == "private" or toks[k].text == "protected") { return true }
+    k -= 1
+  }
+  return false
+}
+
+// `fun name(...) : List<T> => field` or `= field`, a name alone: the result written view.
+fun handOut(toks : List<Tok>, i : int, edits : List<Edit>) {
+  var k = i + 1
+  if (k < toks.size and toks[k].text == "<") { k = pastAngles(toks, k) }
+  if (k < 0 or k + 1 >= toks.size or toks[k].kind != "name" or toks[k + 1].text != "(") { return }
+  var d = 0
+  k += 1
+  while (k < toks.size) {
+    if (toks[k].text == "(") { d += 1 }
+    if (toks[k].text == ")") {
+      d -= 1
+      if (d == 0) { break }
+    }
+    k += 1
+  }
+  k += 1
+  if (k + 1 >= toks.size or toks[k].text != ":" or !plainCollection(toks, k + 1)) { return }
+  val typeAt = k + 1
+  val after = pastAngles(toks, k + 2)
+  if (after < 0 or after + 1 >= toks.size) { return }
+  var e = after
+  if (toks[e].text == "?") { e += 1 }
+  // `=>` is two tokens here; `=` alone too.
+  if (toks[e].text == "=" and e + 1 < toks.size and toks[e + 1].text == ">") { e += 2 }
+  else if (toks[e].text == "=") { e += 1 }
+  else { return }
+  if (e < toks.size and toks[e].text == "this" and e + 2 < toks.size and toks[e + 1].text == ".") { e += 2 }
+  if (e + 1 <= toks.size and toks[e].kind == "name" and (e + 1 == toks.size or toks[e + 1].newlineBefore or toks[e + 1].text == "}")) {
+    edits.add(Edit(toks[typeAt].start, 0, "view "))
+    count("view on what a class hands out")
+  }
+}
+
+// --fixes: lines "file<TAB>line<TAB>col" from the checker; `view ` put at each.
+fun applyFixes(list : FilePath) throws IOException {
+  val byFile : Map<string, List<Pair<int, int>>> = {:}
+  for (line in list.readLines()) {
+    val parts = line.split("\t")
+    if (parts.size != 3) { continue }
+    byFile.getOrPut(parts[0]) { [] }.add(parts[1].toInt() to parts[2].toInt())
+  }
+  for ((file, places) in byFile) {
+    val path = FilePath(file)
+    if (!path.exists()) {
+      println("not found: $file")
+      continue
+    }
+    val text = path.readText()
+    // Line starts.
+    val starts : List<int> = [0]
+    for (p in 0 ..< text.size) { if (text[p] == '\n') { starts.add(p + 1) } }
+    val edits : List<Edit> = []
+    for ((l, c) in places.distinct()) {
+      if (l < 1 or l > starts.size) { continue }
+      val at = starts[l - 1] + c - 1
+      if (at >= 5 and text[at - 5 ..< at] == "view ") { continue }
+      if (at + 5 <= text.size and text[at ..< at + 5] == "view ") { continue }
+      // A spot must start a type name: a fix found by an older build points elsewhere.
+      if (at >= text.size or !text[at].isUpperCase()) {
+        println("skipped, not at a type: $file:$l:$c")
+        continue
+      }
+      edits.add(Edit(at, 0, "view "))
+      count("view where the checker asks")
+    }
+    val changed = applyEdits(text, edits)
+    if (changed != text) { path.writeText(changed) }
+  }
+}
+
+fun convertPath(path : FilePath, changedFiles : List<string>) throws IOException {
+  if (path.isDirectory()) {
+    for (child in path.list().sortedBy { it.name }) { convertPath(child, changedFiles) }
+    return
+  }
+  if (!path.name.endsWith(".ww")) { return }
+  val text = path.readText()
+  val changed = convert(text)
+  if (changed != text) {
+    path.writeText(changed)
+    changedFiles.add(path.toString())
+  }
+}
+
+val args = Program.arguments
+if (args.isEmpty()) {
+  println("ww tools/convert/open-to-view.ww <file or folder>... | --fixes <list>")
+} else if (args[0] == "--fixes") {
+  applyFixes(FilePath(args[1]))
+} else {
+  val changedFiles : List<string> = []
+  for (a in args) { convertPath(FilePath(a), changedFiles) }
+  println("${changedFiles.size} files changed")
+}
+for ((what, n) in counts) { println("  $n $what") }

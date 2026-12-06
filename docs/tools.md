@@ -69,6 +69,13 @@ The guide to `import Formula`, [docs/formula.html](formula.html), is made the sa
 docs/formula-template.html (the command is at its top), and its function reference,
 [docs/formula-functions.html](formula-functions.html), by `ww tools/formula/functions.ww`.
 
+Code written before D193, with `open List<int>` and `toOpenList()`, is brought up to date by
+`ww tools/convert/open-to-view.ww <files or folders>`: `open` dropped, `toOpenList()` and the
+like made `toList()`, and `view` written where code only reads what it is given or hands out
+what its class keeps. Where a call still does not fit, `ww check` with `WW_VIEW_FIXES=<file>`
+set writes down each written type that, made `view`, would let it fit, and
+`ww tools/convert/open-to-view.ww --fixes <file>` puts the word there.
+
 `ww build` bundles the file and everything it imports into one `.wwc`, which runs without
 the sources. Exit codes: 0 success, 65 compile error, 66 file not found, 70 uncaught runtime
 error, or whatever the script passes to `exit()`.

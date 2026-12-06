@@ -48,10 +48,10 @@ using StmtPtr = std::unique_ptr<Stmt>;
 struct TypeAnnotation : Node {
     std::string name;       // empty when no type was written; "Function" for a function type
     bool nullable = false;  // ends in '?'
-    // `open List<int>`: a list, map or set that may be changed through this name; one written
-    // without it may only be read (D32). `accepts Button`: a type argument of an open type
-    // that takes a Button, the list holding Button or any type above it (D34).
-    bool isOpen = false;
+    // `view List<int>`: a list, map or set that may only be read through this name; one written
+    // without it may be changed (D193). `accepts Button`: a type argument of a changeable list,
+    // set or map that takes a Button, the list holding Button or any type above it (D34).
+    bool isView = false;
     bool accepts = false;
     // `int | string` (D40): the types it may be, and `name` is "|". `null` among them makes it
     // nullable.

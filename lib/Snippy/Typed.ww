@@ -179,29 +179,29 @@ internal class __PyTyBind(val kind : int, val op : PyOperator?, val value : PyEx
 // Finds the typed locals of a function: `candidates` the locals nothing else sees, `rangeSign`
 // whether a for loop is counted in a WinterWolf int (0 not, 1 upwards, -1 downwards).
 // `rangeMode` how a loop over a range() not of constants types its variable (__pyTyRangeArgs).
-internal class __PyTypedFinder(val candidates : Set<string>, val rangeSign : (PyFor) -> int, val rangeMode : int = 0) {
-  private val binds : open Map<string, open List<__PyTyBind>> = {:}
+internal class __PyTypedFinder(val candidates : view Set<string>, val rangeSign : (PyFor) -> int, val rangeMode : int = 0) {
+  private val binds : Map<string, List<__PyTyBind>> = {:}
   // The statement of the function each first plain assignment is, and the first statement that
   // names it otherwise (reads it, or binds it another way).
-  private val firstAssign : open Map<string, int> = {:}
-  private val firstStatement : open Map<string, PyStmt> = {:}
+  private val firstAssign : Map<string, int> = {:}
+  private val firstStatement : Map<string, PyStmt> = {:}
   // The typed locals whose first assignment gives a constant, each with that statement: the
   // variable starts with the constant, and the statement makes no code.
-  val initials : open Map<string, PyStmt> = {:}
-  private val firstOther : open Map<string, int> = {:}
+  val initials : Map<string, PyStmt> = {:}
+  private val firstOther : Map<string, int> = {:}
   // Read outside the range loops it is the variable of.
-  private val readOutside : open Set<string> = Set<string>()
-  private val bad : open Set<string> = Set<string>()
+  private val readOutside : Set<string> = Set<string>()
+  private val bad : Set<string> = Set<string>()
   // The range loops the walk is inside, each with its variable.
-  private val loops : open List<string> = []
+  private val loops : List<string> = []
   private var frameUse = false
 
-  fun find(body : List<PyStmt>) : Map<string, __PyTy> {
+  fun find(body : view List<PyStmt>) : Map<string, __PyTy> {
     for (k, s) in body.withIndex() { stmt(s, k, true) }
     // locals(), vars(), dir(), exec and eval see the variables as they are.
     if (frameUse) { return {:} }
     // Sure to be bound wherever read.
-    val safe : open List<string> = []
+    val safe : List<string> = []
     for name in candidates {
       if (name in bad) { continue }
       val list = binds[name]
@@ -223,7 +223,7 @@ internal class __PyTypedFinder(val candidates : Set<string>, val rangeSign : (Py
     }
     // What each is: from nothing known, each assignment's type joined, until none changes; an
     // int still growing after a few rounds is wide.
-    val env : open Map<string, __PyTy> = {:}
+    val env : Map<string, __PyTy> = {:}
     for name in safe { env[name] = __pyTyBottom }
     val look = { n : string -> __pyTyLook(env, n) }
     var round = 0
@@ -243,7 +243,7 @@ internal class __PyTypedFinder(val candidates : Set<string>, val rangeSign : (Py
       // Not settled (it should be by now): nothing typed.
       if (round > 40) { return {:} }
     }
-    val result : open Map<string, __PyTy> = {:}
+    val result : Map<string, __PyTy> = {:}
     for name in env.keys { if (env[name]!!.kind >= 1 and env[name]!!.kind <= 3) { result[name] = env[name]!! } }
     for name in initials.keys.toList() { if (result[name] == null) { initials.remove(name) } }
     return result
@@ -274,7 +274,7 @@ internal class __PyTypedFinder(val candidates : Set<string>, val rangeSign : (Py
     return __pyTyTop
   }
 
-  private fun note(map : open Map<string, int>, name : string, k : int) {
+  private fun note(map : Map<string, int>, name : string, k : int) {
     val had = map[name]
     if (had == null or had!! > k) { map[name] = k }
   }
@@ -305,7 +305,7 @@ internal class __PyTypedFinder(val candidates : Set<string>, val rangeSign : (Py
       return
     }
     if (e is PyNode) { for f in (e as PyNode).fields() { spoil(f) } }
-    if (e is List<any?>) { for x in e as List<any?> { spoil(x) } }
+    if (e is view List<any?>) { for x in e as view List<any?> { spoil(x) } }
   }
 
   private var current : PyStmt? = null
@@ -424,7 +424,7 @@ internal class __PyTypedFinder(val candidates : Set<string>, val rangeSign : (Py
     if (x is PyMatchStar and (x as PyMatchStar).name != null) { bad.add((x as PyMatchStar).name!!) }
     if (x is PyMatchMapping and (x as PyMatchMapping).rest != null) { bad.add((x as PyMatchMapping).rest!!) }
     if (x is PyNode) { for f in (x as PyNode).fields() { anything(f, k) } }
-    if (x is List<any?>) { for y in x as List<any?> { anything(y, k) } }
+    if (x is view List<any?>) { for y in x as view List<any?> { anything(y, k) } }
   }
 }
 
@@ -435,13 +435,13 @@ internal fun __pyFrameUse(x : any?) : bool {
     return id == "locals" or id == "vars" or id == "dir" or id == "exec" or id == "eval"
   }
   if (x is PyNode) { return (x as PyNode).fields().any { __pyFrameUse(it) } }
-  if (x is List<any?>) { return (x as List<any?>).any { __pyFrameUse(it) } }
+  if (x is view List<any?>) { return (x as view List<any?>).any { __pyFrameUse(it) } }
   return false
 }
 
 // The names a target binds: a name, or those of a tuple's or list's items (starred too).
 internal fun __pyTargetNames(t : PyExpr) : List<string> {
-  val out : open List<string> = []
+  val out : List<string> = []
   when (t) {
     is PyName -> out.add(t.id)
     is PyTuple -> for e in t.elts { out.addAll(__pyTargetNames(e)) }
@@ -454,7 +454,7 @@ internal fun __pyTargetNames(t : PyExpr) : List<string> {
 
 // A typed local's type as an expression sees it: an int, a float, or nothing known yet; null
 // for a wide int or anything else.
-internal fun __pyTyLook(env : Map<string, __PyTy>, name : string) : __PyTy? {
+internal fun __pyTyLook(env : view Map<string, __PyTy>, name : string) : __PyTy? {
   val t = env[name]
   if (t == null) { return null }
   return t!!.kind <= 2 ? t : null
@@ -463,7 +463,7 @@ internal fun __pyTyLook(env : Map<string, __PyTy>, name : string) : __PyTy? {
 // Where range()'s start and stop are typed ints within 2**62 and its step a constant within it,
 // as `ty` types them: the ints from the least of them to the greatest (nothing yet where one is
 // not known yet); null where they are not.
-internal fun __pyTyRangeEnds(args : List<PyExpr>, ty : (PyExpr) -> __PyTy?) : __PyTy? {
+internal fun __pyTyRangeEnds(args : view List<PyExpr>, ty : (PyExpr) -> __PyTy?) : __PyTy? {
   if (args.size == 3) {
     val step = __pyTyIntConst(args[2])
     if (step == null or !(BigInt.of(step!!) > -__pyTyHalf and BigInt.of(step!!) < __pyTyHalf)) { return null }
@@ -496,7 +496,7 @@ internal fun __pyTyRange(loop : PyFor, sign : int, mode : int = 0, look : ((stri
 // 2 not typed.
 internal val __pyTyRangeInts : __PyTy = __PyTy(1, -__pyTyHalf + 1, __pyTyHalf - 1)
 internal val __pyTyHuge : BigInt = BigInt.of(1) << 200
-internal fun __pyTyRangeArgs(args : List<PyExpr>, sign : int, mode : int = 0, look : ((string) -> __PyTy?)? = null) : __PyTy {
+internal fun __pyTyRangeArgs(args : view List<PyExpr>, sign : int, mode : int = 0, look : ((string) -> __PyTy?)? = null) : __PyTy {
   val start = args.size == 1 ? 0 : __pyTyIntConst(args[0])
   val stop = __pyTyIntConst(args.size == 1 ? args[0] : args[1])
   val step = args.size == 3 ? __pyTyIntConst(args[2]) : 1

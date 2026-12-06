@@ -814,7 +814,7 @@ WwThrow VM::notOwned(const std::string& what) const {
 WwThrow VM::notOwned(const Obj* obj) const {
     if (obj->frozen != 0) {
         const char* const kind = obj->type == ObjType::List ? "list" : obj->type == ObjType::Map ? "map" : obj->type == ObjType::Set ? "set" : "value";
-        const char* const copy = obj->type == ObjType::List ? "toOpenList()" : obj->type == ObjType::Map ? "toOpenMap()" : "toOpenSet()";
+        const char* const copy = obj->type == ObjType::List ? "toList()" : obj->type == ObjType::Map ? "toMap()" : "toSet()";
         return const_cast<VM*>(this)->runtimeError(Thrown::UnsupportedOperationException, std::string("a frozen ") + kind + " cannot be changed: " + copy + " makes a copy that can be");
     }
     if (obj->core != 0) return otherCores(obj);
@@ -1053,18 +1053,18 @@ struct ViewParts {
 };
 
 ViewParts viewOf(VM& vm, const Value& v) {
-    if (!v.isObjType(ObjType::Instance)) throw vm.runtimeError(Thrown::InternalError, "a ListView is needed");
+    if (!v.isObjType(ObjType::Instance)) throw vm.runtimeError(Thrown::InternalError, "a ListSpan is needed");
     ViewParts parts;
     parts.view = asInstance(v);
     Value list, start, size, lent;
     if (!parts.view->readText(vm.intern("list"), list) || !parts.view->readText(vm.intern("start"), start) || !parts.view->readText(vm.intern("size"), size) ||
         !parts.view->readText(vm.intern("lent"), lent) || !list.isObjType(ObjType::List))
-        throw vm.runtimeError(Thrown::InternalError, "a ListView is needed");
+        throw vm.runtimeError(Thrown::InternalError, "a ListSpan is needed");
     parts.list = asList(list);
     // Checked: a program may call these itself, with an object of its own (the sandbox plan,
     // part 2): a start and a size that are whole numbers, not below 0, inside the list.
     if (!start.isInt() || !size.isInt() || start.as.i < 0 || size.as.i < 0)
-        throw vm.runtimeError(Thrown::InternalError, "a ListView is needed");
+        throw vm.runtimeError(Thrown::InternalError, "a ListSpan is needed");
     parts.start = static_cast<size_t>(start.as.i);
     parts.size = static_cast<size_t>(size.as.i);
     parts.lent = lent.truthy();

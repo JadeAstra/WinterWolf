@@ -184,7 +184,7 @@ void registerReflection(VM& vm) {
         return ownPart(vm, typeGiven(vm, args[0]), 0, 2);
     });
     // A new empty list, set or map of the type given, made to hold what its type says, as
-    // `val xs : open List<Point> = []` is: what JSON reads into a List<Point> is made in one.
+    // `val xs : List<Point> = []` is: what JSON reads into a List<Point> is made in one.
     // One name for each, so that each is declared with what it gives.
     static const auto newCollection = [](VM& vm, Value given, uint8_t kind) -> Value {
         ObjTypeInfo* t = const_cast<ObjTypeInfo*>(typeGiven(vm, given));

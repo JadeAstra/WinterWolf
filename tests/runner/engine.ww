@@ -82,7 +82,7 @@ val windowsHere : bool = onWindows or Program.environment["WAYLAND_DISPLAY"] != 
 class Options {
   var ww : FilePath
   var tests : FilePath
-  var ways : List<Way> = onWindows ? Way.entries : Way.entries.filter { it != Way.program }
+  var ways : view List<Way> = onWindows ? Way.entries : Way.entries.filter { it != Way.program }
   var parallel = 1
   // Whether --parallel was given: a run on a server sends it only then, the server's own count
   // (12, 8 under GC stress) taken otherwise (2026-11-28: always sent, the 1 of a run here not
@@ -140,8 +140,8 @@ class Options {
 // gave is kept by label (the way, or "check", "shell" and so on): "" where it passed.
 class Item(val kind : Kind, val name : string, val path : FilePath?) {
   var status = Status.waiting
-  val results : open Map<string, string> = {:}
-  val running : open Set<string> = setOf()
+  val results : Map<string, string> = {:}
+  val running : Set<string> = setOf()
   var seconds = 0.0
   var started = 0.0                 // clock() when it started, while it runs
   var note = ""                     // why it was passed over, or that it passed only alone
@@ -149,12 +149,12 @@ class Item(val kind : Kind, val name : string, val path : FilePath?) {
   internal var process : Process? = null
 
   // The labels that failed.
-  val failed : List<string>
+  val failed : view List<string>
     get() => results.keys.filter { results[it] != "" }
 
   // What it gave, for a person: each failure, or the note.
   fun detail() : string {
-    val parts : open List<string> = []
+    val parts : List<string> = []
     for (label in failed) { parts.add("[$label]\n    ${results[label]}") }
     if (note != "") { parts.add(note) }
     if (measured != "") { parts.add(measured) }
@@ -163,10 +163,10 @@ class Item(val kind : Kind, val name : string, val path : FilePath?) {
 }
 
 // What one run of ww (or a program) gave.
-class Run(val lines : List<string>, val error : string, val code : int, val timedOut : bool)
+class Run(val lines : view List<string>, val error : string, val code : int, val timedOut : bool)
 
 class Suite(val options : Options) {
-  val items : List<Item>
+  val items : view List<Item>
   private var stopping = false
   private var scratch : FilePath? = null
   // The folder the last run ran in, where options.keep left it.
@@ -181,7 +181,7 @@ class Suite(val options : Options) {
   // ---- What there is ----
 
   private fun find() : List<Item> throws IOException {
-    val found : open List<Item> = []
+    val found : List<Item> = []
     val t = options.tests
     // Left out under the GC stress setting, which collects at every safe point: gc.ww counts
     // collections, and jade_treemap_big.ww's 200,000 nodes, xml_big.ww's 20,000 elements
@@ -223,7 +223,7 @@ class Suite(val options : Options) {
   // ends; then, where more than one ran at once, each that failed again alone: a failure that goes
   // away is the load of the others, not the test. Returns once they are done or stop() is called.
   // Call it from a thread of its own where the caller has other work, a window say.
-  suspend fun run(chosen : List<Item>, onChange : (Item) -> unit) throws IOException | ExecutionException {
+  suspend fun run(chosen : view List<Item>, onChange : (Item) -> unit) throws IOException | ExecutionException {
     stopping = false
     val told = options.events
     if (told != null) {
@@ -290,7 +290,7 @@ class Suite(val options : Options) {
   // the folders the runner reads sent there (only what it has not kept), the runner there run with
   // this run's options, each check's state as it changes there set on the check of that name here,
   // and the live file's lines added to this one's. Stopped, the run there is stopped.
-  private suspend fun runThere(target : RemoteTarget, chosen : List<Item>, onChange : (Item) -> unit) {
+  private suspend fun runThere(target : RemoteTarget, chosen : view List<Item>, onChange : (Item) -> unit) {
     for (item in chosen) {
       item.status = Status.waiting
       item.results.clear()
@@ -300,9 +300,9 @@ class Suite(val options : Options) {
       item.seconds = 0.0
       onChange(item)
     }
-    val byName : open Map<string, Item> = {:}
+    val byName : Map<string, Item> = {:}
     for (item in chosen) { byName[item.name] = item }
-    val arguments : open List<string> = ["--setting", settingName(options.setting), "--ways", options.ways.map { it.name }.join(",")]
+    val arguments : List<string> = ["--setting", settingName(options.setting), "--ways", options.ways.map { it.name }.join(",")]
     if (options.parallelGiven) { arguments.addAll(["--parallel", "${options.parallel}"]) }
     if (options.timeLimit > 0) { arguments.addAll(["--time-limit", "${options.timeLimit}"]) }
     if (options.full) { arguments.add("--full") }
@@ -323,16 +323,16 @@ class Suite(val options : Options) {
         if (m["queued"] != null) { tell("QUEUED on ${target.server.name}: ${m["queued"]} before this run") }
         val event = m["event"]
         if (event != null) {
-          val e = readJson(event as string) as Map<string, any?>
+          val e = readJson(event as string) as view Map<string, any?>
           val item = byName[e["name"] as string]
           if (item != null) {
             val status = Status.entries.firstOrNull { it.name == e["status"] } ?: Status.waiting
             if (status == Status.running and item!!.status != Status.running) { item!!.started = clock() }
             item!!.status = status
             item!!.results.clear()
-            for ((k, v) in e["results"] as Map<string, any?>) { item!!.results[k] = v as string }
+            for ((k, v) in e["results"] as view Map<string, any?>) { item!!.results[k] = v as string }
             item!!.running.clear()
-            for (r in e["running"] as List<any?>) { item!!.running.add(r as string) }
+            for (r in e["running"] as view List<any?>) { item!!.running.add(r as string) }
             item!!.seconds = (e["seconds"] as Number).toFloat()
             item!!.note = e["note"] as string
             item!!.measured = e["measured"] as string
@@ -460,10 +460,10 @@ class Suite(val options : Options) {
   // input `input` where given: what it wrote, stopped after the time limit with whatever it
   // started.
   private fun ww(item : Item?, arguments : List<string>, dir : FilePath, cache : FilePath, input : string? = null,
-                   program : FilePath? = null, extra : Map<string, string?> = {:}) : Run throws IOException {
+                   program : FilePath? = null, extra : view Map<string, string?> = {:}) : Run throws IOException {
     if (stopping) { return Run([], "stopped", -1, false) }
     // Windows the tests open show without taking the focus from the window the user is in.
-    val environment : open Map<string, string?> = {"WW_CACHE": cache.text, "WW_QUIET_WINDOWS": "1", "WW_SANDBOX_DESKTOP": "0"}
+    val environment : Map<string, string?> = {"WW_CACHE": cache.text, "WW_QUIET_WINDOWS": "1", "WW_SANDBOX_DESKTOP": "0"}
     // The setting asked for, and none of the others, whatever this program was started with.
     for (s in Setting.entries) {
       val v = settingVariable(s)
@@ -479,7 +479,7 @@ class Suite(val options : Options) {
     val err = FilePath(dir, "err-$stamp.txt")
     val inFile = FilePath(dir, "in-$stamp.txt")
     if (input != null) { inFile.writeText(input) }
-    val command : open List<string> = [(program ?: options.ww).text]
+    val command : List<string> = [(program ?: options.ww).text]
     command.addAll(arguments)
     // Each check and everything it starts held to limits together (2026-11-20, after a test that
     // started itself again and again ran the machine out of memory): past one, it is ended whole.
@@ -521,7 +521,7 @@ class Suite(val options : Options) {
   }
 
   private fun splitLines(text : string) : List<string> {
-    val lines = text.split("\n").map { it.endsWith("\r") ? it.dropLast(1) : it }.toOpenList()
+    val lines = text.split("\n").map { it.endsWith("\r") ? it.dropLast(1) : it }.toList()
     if (lines.isNotEmpty() and lines.last() == "") { lines.removeLast() }
     return lines
   }
@@ -559,7 +559,7 @@ class Suite(val options : Options) {
 
   // Every `// expect:` line's text, the space after the colon left out.
   private fun expectations(text : string) : List<string> {
-    val found : open List<string> = []
+    val found : List<string> = []
     for (line in text.lines()) {
       val at = line.indexOf("// expect:")
       if (at >= 0) {
@@ -640,7 +640,7 @@ class Suite(val options : Options) {
   // The type checker (M6.5): `ww check` on a tests/check file. A line ending in
   // `// check: <message>` must be reported with that message, on that line; nothing else may be.
   private fun runCheck(item : Item, dir : FilePath) : string throws IOException {
-    val wanted : open Set<string> = setOf()
+    val wanted : Set<string> = setOf()
     var number = 0
     for (line in item.path!!.readText().lines()) {
       number += 1
@@ -648,8 +648,8 @@ class Suite(val options : Options) {
       if (at >= 0) { wanted.add("$number: ${line[at + 10 ..< line.size].trimEnd()}") }
     }
     val run = ww(item, ["check", item.path!!.text], dir, FilePath(dir, "cache"))
-    val problems : open List<string> = []
-    val found : open Set<string> = setOf()
+    val problems : List<string> = []
+    val found : Set<string> = setOf()
     val reported = Regex("^[^:]+:(\\d+):\\d+: error: (.*)$")
     for (line in run.lines) {
       val m = reported.find(line)
@@ -684,8 +684,8 @@ class Suite(val options : Options) {
     if (run.timedOut) { return run.error.lines().first() }
     val outputs = run.lines.filter { it != "" }
     val errors = splitLines(run.error).filter { it != "" }
-    val wantOut : open List<string> = []
-    val wantErr : open List<string> = []
+    val wantOut : List<string> = []
+    val wantErr : List<string> = []
     for (line in text.lines()) {
       if (line.startsWith("// expect: ")) { wantOut.add(line.drop(11)) }
       if (line.startsWith("// expect error: ")) { wantErr.add(line.drop(17)) }
@@ -753,7 +753,7 @@ class Suite(val options : Options) {
         // The first run says what it compiled and what it put back; the second starts from the
         // program the first kept.
         val counted = step.units != "" and which == "first"
-        val arguments : open List<string> = []
+        val arguments : List<string> = []
         for (a in step.command) { arguments.add(a) }
         arguments.add(main.text)
         val got = ww(null, arguments, dir, cache, extra = counted ? {"WW_TIMES": "1"} : {:})
@@ -804,13 +804,13 @@ class Suite(val options : Options) {
     // so it would time the second run without the kept program. Nor those that import Snippy's runtime, whose
     // lines the budgets do not count (2026-12-04: tests/native_parallel_copies.ww, a translated program, added
     // 700 ms to the first run).
-    val sources : open List<FilePath> = wwFiles(t).filter { !it.name.startsWith("error_") and !it.readText().contains("// expect compile error") and !it.readText().contains("Compiler.compile") and !it.readText().contains("Compiler.run") and !it.readText().contains("import Snippy.Runtime") }.toOpenList()
+    val sources : List<FilePath> = wwFiles(t).filter { !it.name.startsWith("error_") and !it.readText().contains("// expect compile error") and !it.readText().contains("Compiler.compile") and !it.readText().contains("Compiler.run") and !it.readText().contains("import Snippy.Runtime") }.toList()
     val examples = wwFiles(FilePath(t, "../examples"))
     sources.addAll(examples.filter { !it.name.startsWith("bounce_worker") })
     val folders = t.list().filter { it.isDirectory() and it.name !in ["check", "testing", "shell", "runner"] }
-    val partOf : open Map<string, string> = {:}    // each file's name, and its part
-    val parts : open List<string> = []
-    val linesOf : open Map<string, int> = {:}
+    val partOf : Map<string, string> = {:}    // each file's name, and its part
+    val parts : List<string> = []
+    val linesOf : Map<string, int> = {:}
     for (k in 0 ..< sources.size) {
       val part = "part${"$k".padStart(3, '0')}"
       val folder = FilePath(program, part)
@@ -834,12 +834,12 @@ class Suite(val options : Options) {
     // Parts that do not go together (two tests' extensions of the same name, say) left out, as
     // the checker names them, until the rest compiles. As many rounds as it takes: the checker can
     // name one a round (a module not found, say), and 8 rounds once fell short (2026-11-28).
-    val dropped : open List<string> = []
+    val dropped : List<string> = []
     while (true) {
       main.writeText(parts.map { "import $it" }.join("\n") + "\nprint(\"ready\")\n")
       val checked = ww(item, ["check", main.text], dir, cache)
       if (checked.code == 0) { break }
-      val bad : open Set<string> = setOf()
+      val bad : Set<string> = setOf()
       for (line in checked.lines + splitLines(checked.error)) {
         val brings = Regex("^main\\.ww:\\d+:\\d+: error: import (part\\d+) brings in").find(line)
         if (brings != null) { bad.add(brings.groupValues[1]) }
@@ -1054,8 +1054,8 @@ class Suite(val options : Options) {
 // What a run of `items` gave, as the console prints it: each failure, `FAIL <name> [<way>]` and what
 // was wrong; the checks that passed only alone; those passed over; then `<n> passed, <m> failed`.
 // Each way a check passed is counted. And whether nothing failed.
-fun reportOf(items : List<Item>) : Pair<string, bool> {
-  val lines : open List<string> = []
+fun reportOf(items : view List<Item>) : Pair<string, bool> {
+  val lines : List<string> = []
   var passed = 0
   var failures = 0
   for (item in items) {
@@ -1084,12 +1084,12 @@ fun reportOf(items : List<Item>) : Pair<string, bool> {
 val stressSettings : List<Setting> = Setting.entries
 
 // A scenario of the cache's: its steps in order.
-class Scenario(val name : string, val steps : List<Step>)
+class Scenario(val name : string, val steps : view List<Step>)
 // A step: the files it writes, and what main.ww then prints (out), or the compile error it gives
 // (error); `units` what the first run must say it compiled and put back. `command`: what ww is
 // given before main.ww (`dis`, say); `sameAgain`: the second run must say what the first said.
-class Step(val files : List<Pair<string, string>>, val out : string = "", val error : string = "", val units : string = "",
-           val command : List<string> = [], val sameAgain : bool = false)
+class Step(val files : view List<Pair<string, string>>, val out : string = "", val error : string = "", val units : string = "",
+           val command : view List<string> = [], val sameAgain : bool = false)
 
 // A body too large to be put in place of a call by itself (more than 192 tokens), ending in `last`.
 fun largeBody(last : int) : string => "fun f() : int {\n  var t = 0\n" + (0 ..< 70).map { "  t += 1\n" }.join("") + "  return t + $last\n}"
@@ -1112,13 +1112,13 @@ fun cacheScenarios() : List<Scenario> => [
     Step([Pair("lib.ww", "fun f() : int => 1"), Pair("main.ww", "import lib.*\nval x : int = f()\nprint(x)")], out = "1"),
     Step([Pair("lib.ww", "fun f() : string => \"s\"")], error = "main.ww:2:16: error: 'x' is an int; it cannot start as a string")]),
   Scenario("R1: a lambda kept by an unchanged file", [
-    Step([Pair("lib.ww", "val held : open List<() -> unit> = []\nfun keep(action : () -> unit) { held.add(action) }\nfun run(action : () -> unit) { action() }"),
+    Step([Pair("lib.ww", "val held : List<() -> unit> = []\nfun keep(action : () -> unit) { held.add(action) }\nfun run(action : () -> unit) { action() }"),
           Pair("main.ww", "import lib.*\nrun { println(1) }")], out = "1"),
     Step([Pair("main.ww", "import lib.*\nsuspend fun waits() { run { delay(1.milliseconds) } }\nsuspend fun stores() { keep { delay(1.milliseconds) } }\nprint(2)")],
          error = "main.ww:3:36: error: 'delay' may wait (it is a suspend function), and 'keep' does not run this lambda there and then: it keeps it or hands it on, and nothing waits for it. Start a task in it: task { delay() }")]),
   Scenario("R1: a function that comes to keep its lambda", [
     Step([Pair("lib.ww", "fun run(action : () -> unit) { action() }"), Pair("main.ww", "import lib.*\nsuspend fun waits() { run { delay(1.milliseconds) } }\nprint(1)")], out = "1"),
-    Step([Pair("lib.ww", "val held : open List<() -> unit> = []\nfun run(action : () -> unit) { held.add(action) }")],
+    Step([Pair("lib.ww", "val held : List<() -> unit> = []\nfun run(action : () -> unit) { held.add(action) }")],
          error = "main.ww:2:34: error: 'delay' may wait (it is a suspend function), and 'run' does not run this lambda there and then: it keeps it or hands it on, and nothing waits for it. Start a task in it: task { delay() }")]),
   Scenario("a folder gains a file", [
     Step([Pair("parts/a.ww", "fun a() : int => 1"), Pair("main.ww", "import parts.*\nprint(a())")], out = "1"),
@@ -1129,12 +1129,12 @@ fun cacheScenarios() : List<Scenario> => [
   Scenario("G26: a key class from an unchanged file", [
     Step([Pair("bank/account.ww", "class Account(var balance : int, val id : int) {\n  op ==(other : any?) : bool => other is Account and other.balance == balance\n  fun hashCode() : int => id\n}"),
           Pair("main.ww", "import bank.*\nprint(Account(1, 2).id)")], out = "2"),
-    Step([Pair("main.ww", "import bank.*\nval byAccount : open Map<Account, string> = {:}\nbyAccount[Account(5, 1)] = \"first\"")],
+    Step([Pair("main.ww", "import bank.*\nval byAccount : Map<Account, string> = {:}\nbyAccount[Account(5, 1)] = \"first\"")],
          error = "main.ww:3:18: error: an Account cannot be a key: its == or hashCode reads the var 'balance', which can change (D26)")]),
   Scenario("G26: a body an == reads through changes", [
     Step([Pair("bank/account.ww", "class Account(var balance : int, val id : int) {\n  op ==(other : any?) : bool => other is Account and Helpers.same(this, other)\n  fun hashCode() : int => id\n}"),
           Pair("bank/helpers.ww", "object Helpers {\n  fun same(a : Account, b : Account) : bool => a.id == b.id\n}"),
-          Pair("main.ww", "import bank.*\nval byAccount : open Map<Account, string> = {:}\nbyAccount[Account(5, 1)] = \"first\"\nprint(byAccount.size)")], out = "1"),
+          Pair("main.ww", "import bank.*\nval byAccount : Map<Account, string> = {:}\nbyAccount[Account(5, 1)] = \"first\"\nprint(byAccount.size)")], out = "1"),
     Step([Pair("bank/helpers.ww", "object Helpers {\n  fun same(a : Account, b : Account) : bool => a.balance == b.balance\n}")],
          error = "main.ww:3:18: error: an Account cannot be a key: its == or hashCode reads the var 'balance', which can change (D26)")]),
   // M8: a folder reached first through an importer kept compiled, where the importer was compiled

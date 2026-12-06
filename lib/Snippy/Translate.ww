@@ -51,7 +51,7 @@ fun pyTranslate(source : string, path : string, main : bool, script : bool = fal
 }
 
 // The names Python's builtins module has (3.14), which a global the module never binds may be.
-internal val __pyBuiltinNames : Set<string> = setOf(
+internal val __pyBuiltinNames : FrozenSet<string> = setOf(
   "abs", "aiter", "all", "anext", "any", "ascii", "bin", "bool", "breakpoint", "bytearray", "bytes", "callable", "chr",
   "classmethod", "compile", "complex", "copyright", "credits", "delattr", "dict", "dir", "divmod", "enumerate", "eval", "exec",
   "exit", "filter", "float", "format", "frozenset", "getattr", "globals", "hasattr", "hash", "help", "hex", "id", "input", "int",
@@ -70,11 +70,11 @@ internal val __pyBuiltinNames : Set<string> = setOf(
   "InterruptedError", "IsADirectoryError", "NotADirectoryError", "PermissionError", "ProcessLookupError", "TimeoutError",
   "Warning", "UserWarning", "DeprecationWarning", "PendingDeprecationWarning", "SyntaxWarning", "RuntimeWarning",
   "FutureWarning", "ImportWarning", "UnicodeWarning", "BytesWarning", "ResourceWarning", "EncodingWarning",
-  "PythonFinalizationError", "_IncompleteInputError")
+  "PythonFinalizationError", "_IncompleteInputError").frozen()
 
 // The builtins that look at where they are called, which code compiled as a program runs still
 // takes as builtins where it binds no such name (part 5.5).
-internal val __pyFrameBuiltins : Set<string> = setOf("super", "locals", "globals", "dir", "vars", "exec", "eval")
+internal val __pyFrameBuiltins : FrozenSet<string> = setOf("super", "locals", "globals", "dir", "vars", "exec", "eval").frozen()
 
 // The mode of code a running program compiles (exposed's "x:mode"), else null.
 internal fun __pyCodeMode(exposed : string) : string? {
@@ -84,7 +84,7 @@ internal fun __pyCodeMode(exposed : string) : string? {
 
 // Builtins called with positional arguments alone, each a function of the runtime's of its own:
 // the name, then the fewest and most arguments it is called so with.
-internal val __pyDirectCalls : Map<string, Triple<string, int, int>> = {
+internal val __pyDirectCalls : FrozenMap<string, Triple<string, int, int>> = {
   "print": Triple("pyPrint", 0, 1000), "len": Triple("pyLen", 1, 1), "repr": Triple("pyRepr", 1, 1),
   "str": Triple("pyStrOf", 0, 1), "int": Triple("pyIntOf", 0, 2), "float": Triple("pyFloatOf", 0, 1),
   "bool": Triple("pyBoolOf", 0, 1), "abs": Triple("pyAbsI", 1, 1), "isinstance": Triple("pyIsInstance", 2, 2),
@@ -100,7 +100,7 @@ internal val __pyDirectCalls : Map<string, Triple<string, int, int>> = {
   "hex": Triple("pyHexOf", 1, 1), "oct": Triple("pyOctOf", 1, 1), "bin": Triple("pyBinOf", 1, 1),
   "round": Triple("pyRound", 1, 2), "pow": Triple("pyPowOf", 2, 3), "max": Triple("pyMaxV", 1, 1000),
   "min": Triple("pyMinV", 1, 1000)
-}
+}.frozen()
 
 internal fun __pyBinOp(op : PyOperator) : string => when (op) {
   PyOperator.Add -> "pyAdd"
@@ -120,9 +120,9 @@ internal fun __pyBinOp(op : PyOperator) : string => when (op) {
 
 // The methods written as a test of the receiver's type and a direct call (part 8), by name and
 // number of arguments: the runtime's function for each.
-internal val __pyQuickMethods : Map<string, string> = {
+internal val __pyQuickMethods : FrozenMap<string, string> = {
   "append/1": "pyCallAppend", "add/1": "pyCallSetAdd", "get/1": "pyCallGet1", "get/2": "pyCallGet2"
-}
+}.frozen()
 
 internal fun __pyCmpOp(op : PyCmpOp) : string => when (op) {
   PyCmpOp.Eq -> "pyEq"
@@ -175,9 +175,9 @@ internal const __pyMaxInt = 9223372036854775807
 // What the translator knows where it is: the scope, the names sure to be bound at this point, and
 // what a return, a yield and a break turn into here.
 internal class __PyCtx(val scope : PyScope, val parent : __PyCtx?) {
-  var sure : open Set<string> = Set<string>()
+  var sure : Set<string> = Set<string>()
   // Names of enclosing functions sure to be bound whenever this function runs.
-  var freeSafe : Set<string> = Set<string>()
+  var freeSafe : view Set<string> = Set<string>()
   var gen : string? = null        // the generator's variable, in a generator's body
   var returnLabel : string? = null
   var selfName : string? = null   // the first parameter, for super()
@@ -185,18 +185,18 @@ internal class __PyCtx(val scope : PyScope, val parent : __PyCtx?) {
   var wwFun : string? = null
   var ns : string? = null         // the namespace being filled, in a class body
   // The loops this code is in, innermost last: the flag a break sets where the loop has an else.
-  val loops : open List<string?> = []
+  val loops : List<string?> = []
   // In a class body or the module: its simple annotations, in order, each with whether it is
   // written inside a compound statement; and the set that records those of them run.
-  var anns : List<Pair<PyAnnAssign, bool>>? = null
+  var anns : view List<Pair<PyAnnAssign, bool>>? = null
   var annHits : string? = null
   // The function's typed locals (the Snippy speed plan, part 6; Typed.ww), and those that start
   // with the constant of their first assignment, each with that statement.
-  var typed : Map<string, __PyTy>? = null
-  var typedInit : Map<string, PyStmt>? = null
+  var typed : view Map<string, __PyTy>? = null
+  var typedInit : view Map<string, PyStmt>? = null
   // Typed variables of loops over a range() not of constants (o-range-big): a WinterWolf int in
   // the loop's counted copy, a wide int in its iterating one (where `slow` is set).
-  var dual : Set<string> = Set<string>()
+  var dual : view Set<string> = Set<string>()
   var slow = false
 }
 
@@ -204,8 +204,8 @@ internal class __PyCtx(val scope : PyScope, val parent : __PyCtx?) {
 // that holds the function the def made, its parameters' names in order, how many of them are
 // positional only and how many positional, and for each the variable that holds its default, made
 // when the def ran (null where it has none).
-internal class __PyDefInView(val ww : string, val made : string, val params : List<string>, val posonly : int, val positional : int,
-                             val defaults : List<string?>)
+internal class __PyDefInView(val ww : string, val made : string, val params : view List<string>, val posonly : int, val positional : int,
+                             val defaults : view List<string?>)
 
 class PyTranslator(val tree : PyModule, val scopes : PyScopes, val path : string, val main : bool, val script : bool = false,
                    val exposed : string = "") {
@@ -214,19 +214,19 @@ class PyTranslator(val tree : PyModule, val scopes : PyScopes, val path : string
   private var sep = false
   private var n = 0
   // What goes on the first line, before the module's code: imports, its globals, constants.
-  private val prologue : open List<string> = []
-  private val hoisted : open Map<string, string> = {:}
+  private val prologue : List<string> = []
+  private val hoisted : Map<string, string> = {:}
   // The defs in view (the Snippy speed plan, part 3): for each statement list being translated,
   // innermost last, the plain defs it has made so far, by the variable each binds (directKey). A
   // call of the variable whose arguments fill the def's parameters, by position and by name, the
   // rest having defaults, calls the WinterWolf function itself while the variable holds what the
   // def made (directCall).
-  private val defsInView : open List<open Map<string, __PyDefInView>> = []
+  private val defsInView : List<Map<string, __PyDefInView>> = []
   // The Snippy files it imports, each by the name WinterWolf's import gives it.
-  private val imports : open Map<string, string> = {:}
+  private val imports : Map<string, string> = {:}
   // The Python names of the bodies made as lambdas (class bodies, decorated functions, generator
   // expressions): the lines each spans, for tracebacks, which see only "<lambda>".
-  private val frameNames : open List<Triple<int, int, string>> = []
+  private val frameNames : List<Triple<int, int, string>> = []
   private val file = FilePath(path).name
   private val stem = file.contains(".") ? file[..<file.lastIndexOf(".")] : file
   private val moduleVal = "pyModule_" + pyMangle(stem)
@@ -242,7 +242,7 @@ class PyTranslator(val tree : PyModule, val scopes : PyScopes, val path : string
   // A script's last statement, where it is an expression: what the script gives (RunningScript.value).
   private val lastTop : PyStmt? = script and codeMode == null and tree.body.isNotEmpty() ? tree.body[tree.body.size - 1] : null
   // Every name the module holds as a global: those it binds, and those a function says are global.
-  private val globalNames : open Set<string> = Set<string>()
+  private val globalNames : Set<string> = Set<string>()
   private lateinit var cx : __PyCtx
   // While an annotation is made into code: the variable of the lambda that makes annotations that
   // holds what a name not found becomes (annotationlib's FORWARDREF format), else null.
@@ -255,7 +255,7 @@ class PyTranslator(val tree : PyModule, val scopes : PyScopes, val path : string
   private var importsHashing = false
   // PEP 695: the type parameters in view where what is translated is worked out in their scope (a
   // def's annotations, a class's bases, a type alias's value), innermost last.
-  private val typeOverride : open List<Map<string, string>> = []
+  private val typeOverride : List<Map<string, string>> = []
   // `from __future__ import annotations`: annotations kept as their text.
   private val futureAnnotations : bool = tree.body.any {
     it is PyImportFrom and (it as PyImportFrom).module == "__future__" and (it as PyImportFrom).names.any { a -> a.name == "annotations" }
@@ -266,7 +266,7 @@ class PyTranslator(val tree : PyModule, val scopes : PyScopes, val path : string
     val m = scopes.module
     for name in ["__name__", "__file__", "__doc__"] { m.bound.add(name) }
     // A script's api and its contract's classes (part 5.4, step 3): globals from the start.
-    val given : open List<Pair<string, bool>> = []
+    val given : List<Pair<string, bool>> = []
     for item in exposed.split(";") {
       if (item.size < 3 or item[1] != ':' or (item[0] != 'v' and item[0] != 'c')) { continue }
       given.add(Pair(item[2..], item[0] == 'c'))
@@ -276,7 +276,7 @@ class PyTranslator(val tree : PyModule, val scopes : PyScopes, val path : string
     // its __annotations__; and __conditional_annotations__, the set of those run, for at module
     // level every annotation counts only once run (as CPython has it: a module may be asked for
     // its annotations before it has run them all).
-    val found : open List<Pair<PyAnnAssign, bool>> = []
+    val found : List<Pair<PyAnnAssign, bool>> = []
     annotationsIn(tree.body, true, found)
     val anns = found.map { Pair(it.first, true) }
     val annCond = anns.isNotEmpty()
@@ -588,7 +588,7 @@ class PyTranslator(val tree : PyModule, val scopes : PyScopes, val path : string
     val A = asFloat(a, false)
     val B = asFloat(b, false)
     if (A == null or B == null) { return }
-    val tests : open List<string> = []
+    val tests : List<string> = []
     if (a.kind == 4) { tests.add("${a.code} is float") }
     if (b.kind == 4) { tests.add("${b.code} is float") }
     if (op == PyOperator.Div) {
@@ -609,7 +609,7 @@ class PyTranslator(val tree : PyModule, val scopes : PyScopes, val path : string
     if (i != null) { sb.append(i!!.first == "" ? "true ? ${i!!.second} : " : "${i!!.first} ? ${i!!.second} : ") }
     if (!floatFirst) { floatCases(op, a, b, sb) }
     if (op == PyOperator.Add and (a.kind == 4 or a.kind == 3) and (b.kind == 4 or b.kind == 3)) {
-      val tests : open List<string> = []
+      val tests : List<string> = []
       if (a.kind == 4) { tests.add("${a.code} is string") }
       if (b.kind == 4) { tests.add("${b.code} is string") }
       sb.append("${tests.join(" and ")} ? ${a.code} + ${b.code} : ")
@@ -638,13 +638,13 @@ class PyTranslator(val tree : PyModule, val scopes : PyScopes, val path : string
     val A = asFloat(a, true)
     val B = asFloat(b, true)
     if (A != null and B != null and (__pyFloatOperand(a) or __pyFloatOperand(b))) {
-      val tests : open List<string> = []
+      val tests : List<string> = []
       if (a.kind == 4) { tests.add("${a.code} is float") }
       if (b.kind == 4) { tests.add("${b.code} is float") }
       if (tests.isNotEmpty()) { sb.append("${tests.join(" and ")} ? $A $sign $B : ") }
     }
     if ((op == PyCmpOp.Eq or op == PyCmpOp.NotEq) and (a.kind == 4 or a.kind == 3) and (b.kind == 4 or b.kind == 3)) {
-      val tests : open List<string> = []
+      val tests : List<string> = []
       if (a.kind == 4) { tests.add("${a.code} is string") }
       if (b.kind == 4) { tests.add("${b.code} is string") }
       sb.append("${tests.join(" and ")} ? ${a.code} $sign ${b.code} : ")
@@ -706,7 +706,7 @@ class PyTranslator(val tree : PyModule, val scopes : PyScopes, val path : string
 
   // ---- Statements ----
 
-  private fun body(list : List<PyStmt>) {
+  private fun body(list : view List<PyStmt>) {
     defsInView.add({:})
     for s in list {
       goTo(startLine(s))
@@ -730,7 +730,7 @@ class PyTranslator(val tree : PyModule, val scopes : PyScopes, val path : string
   // o$id.name(args) with the method looked up first (o-method-order): an object's method this site
   // has called before taken as its code (pyFirstCode), else looked up (pyMethodFirst), then the
   // arguments, then the call.
-  private fun firstCall(id : int, at : string, args : List<PyExpr>) : string {
+  private fun firstCall(id : int, at : string, args : view List<PyExpr>) : string {
     val sb = StringBuilder()
     sb.append("val c$id : any? = pyFirstCode(o$id, $at); val m$id : any? = c$id !== null ? null : pyMethodFirst(o$id, $at); ")
     val names = StringBuilder()
@@ -783,7 +783,7 @@ class PyTranslator(val tree : PyModule, val scopes : PyScopes, val path : string
     if (c.args.size > d.positional) { return null }
     // For each parameter, the place of its argument in the call as written, or -1 where it is not
     // given. A name not among the parameters, given twice, or positional only: as before (the error).
-    val from : open List<int> = []
+    val from : List<int> = []
     for p in 0..<d.params.size { from.add(p < c.args.size ? p : -1) }
     for (k, kw) in c.keywords.withIndex() {
       val p = d.params.indexOf(kw.arg!!)
@@ -816,7 +816,7 @@ class PyTranslator(val tree : PyModule, val scopes : PyScopes, val path : string
     // A call of the function it is in is kept from being a call of itself to ww (pyDo): ww would
     // make `return f(n + 1)` a loop (D29), and Python's recursion runs out of stack.
     val direct = { a : List<string> ->
-      val parts : open List<string> = []
+      val parts : List<string> = []
       for p in 0..<d.params.size { parts.add(from[p] >= 0 ? a[from[p]] : d.defaults[p]!!) }
       cx.wwFun == d.ww ? "pyDo { ${d.ww}(${parts.join(", ")}) }" : "${d.ww}(${parts.join(", ")})"
     }
@@ -829,7 +829,7 @@ class PyTranslator(val tree : PyModule, val scopes : PyScopes, val path : string
     }
     // Else each worked out once, in the order written, after the check.
     val id = next()
-    val temps : open List<string> = []
+    val temps : List<string> = []
     for k in 0..<values.size { temps.add("a${k}_$id") }
     val sb = StringBuilder()
     sb.append("pyDo { val d$id = $check; val f$id : any? = d$id ? null : $fn; ")
@@ -845,7 +845,7 @@ class PyTranslator(val tree : PyModule, val scopes : PyScopes, val path : string
     return s.line
   }
 
-  private fun ends(list : List<PyStmt>) : bool {
+  private fun ends(list : view List<PyStmt>) : bool {
     if (list.isEmpty()) { return false }
     val last = list[list.size - 1]
     return last is PyReturn or last is PyRaise or last is PyBreak or last is PyContinue
@@ -853,16 +853,16 @@ class PyTranslator(val tree : PyModule, val scopes : PyScopes, val path : string
 
   // A block in a new copy of the sure names; gives the names sure at its end (all, if it does
   // not end there).
-  private fun branch(list : List<PyStmt>, from : Set<string>) : Set<string>? {
-    cx.sure = from.toOpenSet()
+  private fun branch(list : view List<PyStmt>, from : Set<string>) : Set<string>? {
+    cx.sure = from.toSet()
     body(list)
     return ends(list) ? null : cx.sure
   }
 
-  private fun meet(a : Set<string>?, b : Set<string>?) : open Set<string> {
-    if (a == null) { return (b ?: Set<string>()).toOpenSet() }
-    if (b == null) { return a!!.toOpenSet() }
-    val out : open Set<string> = Set<string>()
+  private fun meet(a : Set<string>?, b : Set<string>?) : Set<string> {
+    if (a == null) { return (b ?: Set<string>()).toSet() }
+    if (b == null) { return a!!.toSet() }
+    val out : Set<string> = Set<string>()
     for x in a!! { if (x in b!!) { out.add(x) } }
     return out
   }
@@ -925,12 +925,12 @@ class PyTranslator(val tree : PyModule, val scopes : PyScopes, val path : string
         branch(s.body, before)
         cx.loops.removeLast()
         close()
-        cx.sure = before.toOpenSet()
+        cx.sure = before.toSet()
         if (flag != null) {
           open("if (!$flag)")
           branch(s.orelse, before)
           close()
-          cx.sure = before.toOpenSet()
+          cx.sure = before.toSet()
         }
       }
       is PyFor -> forLoop(s)
@@ -1097,10 +1097,10 @@ class PyTranslator(val tree : PyModule, val scopes : PyScopes, val path : string
     }
   }
 
-  private fun unpack(elts : List<PyExpr>, value : string) : string {
+  private fun unpack(elts : view List<PyExpr>, value : string) : string {
     val t = "u" + next()
     val star = elts.indexOfFirst { it is PyStarred }
-    val parts : open List<string> = []
+    val parts : List<string> = []
     parts.add(star < 0 ? "val $t = pyUnpack($value, ${elts.size})" : "val $t = pyUnpackStar($value, $star, ${elts.size - star - 1})")
     for (i, e) in elts.withIndex() { parts.add(assignText(e, "$t[$i]")) }
     return parts.join("; ")
@@ -1168,12 +1168,12 @@ class PyTranslator(val tree : PyModule, val scopes : PyScopes, val path : string
                     __pyTyRangeEnds((it as PyCall).args, { e : PyExpr -> tyOf(e) }) != null
     if (stepSign != 0 and fixed == null and !typedArgs and !cx.slow) {
       forRangeTwice(s, id, stepSign, flag)
-      cx.sure = before.toOpenSet()
+      cx.sure = before.toSet()
       if (flag != null) {
         open("if (!$flag)")
         branch(s.orelse, before)
         close()
-        cx.sure = before.toOpenSet()
+        cx.sure = before.toSet()
       }
       return
     }
@@ -1229,12 +1229,12 @@ class PyTranslator(val tree : PyModule, val scopes : PyScopes, val path : string
       emit("pyCloseTemp(i$id)")
       close()
     }
-    cx.sure = before.toOpenSet()
+    cx.sure = before.toSet()
     if (flag != null) {
       open("if (!$flag)")
       branch(s.orelse, before)
       close()
-      cx.sure = before.toOpenSet()
+      cx.sure = before.toSet()
     }
   }
 
@@ -1263,11 +1263,11 @@ class PyTranslator(val tree : PyModule, val scopes : PyScopes, val path : string
     cx.loops.removeLast()
     close()
     closeOpen("else")
-    cx.sure = start.toOpenSet()
+    cx.sure = start.toSet()
     val typed = cx.typed
     val slow = cx.slow
     if (typed != null and cx.dual.isNotEmpty()) {
-      val m : open Map<string, __PyTy> = {:}
+      val m : Map<string, __PyTy> = {:}
       for k in typed!!.keys { m[k] = k in cx.dual ? __pyTyWide : typed!![k]!! }
       cx.typed = m
     }
@@ -1316,14 +1316,14 @@ class PyTranslator(val tree : PyModule, val scopes : PyScopes, val path : string
         goTo(h.line)
         emit("pyHandling(e$id)")
         open("try")
-        cx.sure = before.toOpenSet()
+        cx.sure = before.toSet()
         if (h.name != null) { emit(store(h.name!!, "e$id")) }
         val hb = branch(h.body, cx.sure.toSet())
         closeOpen("finally")
         emit("pyHandled()")
         if (h.name != null) { emit(deleteNameQuiet(h.name!!)) }
         close()
-        val hEnd = hb == null ? null : hb!!.toOpenSet().also { if (h.name != null) { it.remove(h.name!!) } }
+        val hEnd = hb == null ? null : hb!!.toSet().also { if (h.name != null) { it.remove(h.name!!) } }
         result = result == null ? hEnd : meet(result, hEnd)
         if (hb == null and result == null) { result = null }
       }
@@ -1345,11 +1345,11 @@ class PyTranslator(val tree : PyModule, val scopes : PyScopes, val path : string
       closeOpen("finally")
       val f = branch(s.finalbody, before)
       close()
-      val joined = (after ?: before).toOpenSet()
+      val joined = (after ?: before).toSet()
       if (f != null) { for x in f!! { joined.add(x) } }
       cx.sure = joined
     } else {
-      cx.sure = (after ?: before).toOpenSet()
+      cx.sure = (after ?: before).toSet()
     }
   }
 
@@ -1394,13 +1394,13 @@ class PyTranslator(val tree : PyModule, val scopes : PyScopes, val path : string
     closeOpen("finally")
     emit("if (ok$id) { ${exitCall("null, null, null")} }")
     close()
-    cx.sure = bound.toOpenSet()
+    cx.sure = bound.toSet()
   }
 
   // ---- Functions and classes ----
 
   private fun paramList(a : PyArguments) : List<PyArg> {
-    val all : open List<PyArg> = []
+    val all : List<PyArg> = []
     all.addAll(a.posonlyargs)
     all.addAll(a.args)
     if (a.vararg != null) { all.add(a.vararg!!) }
@@ -1424,7 +1424,7 @@ class PyTranslator(val tree : PyModule, val scopes : PyScopes, val path : string
     val d = a.defaults.isEmpty() ? "null" : "pyNewList([${a.defaults.map { ex(it) }.join(", ")}])"
     var kw = "null"
     if (a.kwDefaults.any { it != null }) {
-      val parts : open List<string> = []
+      val parts : List<string> = []
       for (i, k) in a.kwonlyargs.withIndex() {
         val dv = a.kwDefaults[i]
         if (dv != null) { parts.add(wwString(k.arg)); parts.add(ex(dv!!)) }
@@ -1437,7 +1437,7 @@ class PyTranslator(val tree : PyModule, val scopes : PyScopes, val path : string
   // The context of a function's body: what of the enclosing ones it may read without a check.
   private fun innerCtx(f : PyScope) : __PyCtx {
     val c = __PyCtx(f, cx)
-    val safe : open Set<string> = Set<string>()
+    val safe : Set<string> = Set<string>()
     if (cx.scope.kind != PyScopeKind.Class) { safe.addAll(cx.sure) }
     safe.addAll(cx.freeSafe)
     c.freeSafe = safe
@@ -1510,7 +1510,7 @@ class PyTranslator(val tree : PyModule, val scopes : PyScopes, val path : string
     }
   }
 
-  private fun endsInReturn(list : List<PyStmt>) : bool =>
+  private fun endsInReturn(list : view List<PyStmt>) : bool =>
     list.isNotEmpty() and (list[list.size - 1] is PyReturn or list[list.size - 1] is PyRaise)
 
   private fun functionDef(s : PyFunctionDef) {
@@ -1545,8 +1545,8 @@ class PyTranslator(val tree : PyModule, val scopes : PyScopes, val path : string
       if (key != null) {
         emit("var k$id : any? = pyNoDef")
         val positional = s.args.posonlyargs.size + s.args.args.size
-        val held : open List<string?> = []
-        val sets : open List<string> = []
+        val held : List<string?> = []
+        val sets : List<string> = []
         for p in 0..<ps.size {
           var dv : PyExpr? = null
           if (p < positional) {
@@ -1563,8 +1563,8 @@ class PyTranslator(val tree : PyModule, val scopes : PyScopes, val path : string
         }
         keptDefaults = sets
         defsInView[defsInView.size - 1][key!!] = __PyDefInView(ww, "k$id", ps.map { it.arg }, s.args.posonlyargs.size, positional, held)
-        val pos : open List<string> = []
-        val kw : open List<string> = []
+        val pos : List<string> = []
+        val kw : List<string> = []
         for p in 0..<ps.size {
           if (held[p] == null) { continue }
           if (p < positional) { pos.add(held[p]!!) } else { kw.add(wwString(ps[p].arg)); kw.add(held[p]!!) }
@@ -1621,10 +1621,10 @@ class PyTranslator(val tree : PyModule, val scopes : PyScopes, val path : string
   // A def's annotations as a lambda making their source (PyAnnSource), in the order CPython gives
   // them (its parameters as written, then return), or null where it has none.
   private fun annotationsOf(s : PyFunctionDef) : string? {
-    val names : open List<string> = []
-    val values : open List<PyExpr> = []
+    val names : List<string> = []
+    val values : List<PyExpr> = []
     val a = s.args
-    val all : open List<PyArg> = (a.posonlyargs + a.args).toOpenList()
+    val all : List<PyArg> = (a.posonlyargs + a.args).toList()
     if (a.vararg != null) { all.add(a.vararg!!) }
     all.addAll(a.kwonlyargs)
     if (a.kwarg != null) { all.add(a.kwarg!!) }
@@ -1645,10 +1645,10 @@ class PyTranslator(val tree : PyModule, val scopes : PyScopes, val path : string
   // PEP 695: the type parameters of a def, class or type alias made, each into the variable its
   // scope gives it (or one of its own, for a type alias), their bounds, constraints and defaults
   // worked out when first asked for; the names put in view (typeOverride) until typeParamsEnd.
-  private fun typeParamsStart(params : List<PyTypeParam>, scope : PyScope?) : List<string> {
+  private fun typeParamsStart(params : view List<PyTypeParam>, scope : PyScope?) : List<string> {
     if (params.isEmpty()) { return [] }
-    val map : open Map<string, string> = {:}
-    val vars : open List<string> = []
+    val map : Map<string, string> = {:}
+    val vars : List<string> = []
     for p in params {
       val name = pyTypeParamName(p)
       val v = scope != null ? scope!!.typeParams[name]!! : "tpa${next()}_" + pyMangle(name)
@@ -1731,7 +1731,7 @@ class PyTranslator(val tree : PyModule, val scopes : PyScopes, val path : string
 
   // The simple annotations of a class body or the module, in order (those in its functions and
   // classes left out), each with whether it is inside a compound statement.
-  private fun annotationsIn(body : List<PyStmt>, inside : bool, out : open List<Pair<PyAnnAssign, bool>>) {
+  private fun annotationsIn(body : view List<PyStmt>, inside : bool, out : List<Pair<PyAnnAssign, bool>>) {
     for s in body {
       when (s) {
         is PyAnnAssign -> if (s.simple == 1 and s.target is PyName) { out.add(Pair(s, inside)) }
@@ -1763,7 +1763,7 @@ class PyTranslator(val tree : PyModule, val scopes : PyScopes, val path : string
   // The annotations of a class body or the module, worked out when asked for: the source of its
   // __annotate__, with the conditional ones' indices.
   private fun scopeAnnSource(anns : List<Pair<PyAnnAssign, bool>>, hits : string?) : string {
-    val cond : open List<int> = []
+    val cond : List<int> = []
     for (i, p) in anns.withIndex() { if (p.second) { cond.add(i) } }
     return annSource(anns.map { (it.first.target as PyName).id }, anns.map { it.first.annotation }, cond.isEmpty() ? null : cond, hits)
   }
@@ -1824,7 +1824,7 @@ class PyTranslator(val tree : PyModule, val scopes : PyScopes, val path : string
     sep = false
     val outer = cx
     val inner = __PyCtx(c, cx)
-    val safe : open Set<string> = Set<string>()
+    val safe : Set<string> = Set<string>()
     if (cx.scope.kind != PyScopeKind.Class) { safe.addAll(cx.sure) }
     safe.addAll(cx.freeSafe)
     inner.freeSafe = safe
@@ -1835,7 +1835,7 @@ class PyTranslator(val tree : PyModule, val scopes : PyScopes, val path : string
     if (tpVars.isNotEmpty()) { emit("pyNsSet($ns, \"__type_params__\", PyTuple([" + tpVars.join(", ") + "]))") }
     // Its annotations: an __annotate__ that works them out when asked for, the conditional ones
     // counted once run; under `from __future__ import annotations`, __annotations__ filled as run.
-    val anns : open List<Pair<PyAnnAssign, bool>> = []
+    val anns : List<Pair<PyAnnAssign, bool>> = []
     annotationsIn(s.body, false, anns)
     if (anns.isNotEmpty()) {
       inner.anns = anns
@@ -1856,7 +1856,7 @@ class PyTranslator(val tree : PyModule, val scopes : PyScopes, val path : string
   }
 
   // The docstring of a body: its first statement, where that is a string.
-  private fun docstring(body : List<PyStmt>) : string? {
+  private fun docstring(body : view List<PyStmt>) : string? {
     if (body.isEmpty() or !(body[0] is PyExprStmt)) { return null }
     val v = (body[0] as PyExprStmt).value
     if (v is PyConstant and (v as PyConstant).value is string) { return (v as PyConstant).value as string }
@@ -1946,7 +1946,7 @@ class PyTranslator(val tree : PyModule, val scopes : PyScopes, val path : string
     for c in s.cases {
       goTo(c.line)
       open("if (!done$id)")
-      cx.sure = before.toOpenSet()
+      cx.sure = before.toSet()
       val test = pattern(c.pattern, "sj$id")
       open("if ($test)")
       if (c.guard != null) {
@@ -2032,8 +2032,8 @@ class PyTranslator(val tree : PyModule, val scopes : PyScopes, val path : string
 
   private fun opt(e : PyExpr?) : string => e == null ? "null" : ex(e!!)
 
-  // A list of expressions, starred ones among them, as a WinterWolf open List<any?>.
-  private fun args(list : List<PyExpr>) : string {
+  // A list of expressions, starred ones among them, as a WinterWolf List<any?>.
+  private fun args(list : view List<PyExpr>) : string {
     if (list.any { it is PyStarred }) {
       return "pyArgsStar([" + list.map { it is PyStarred ? "PyStarArg(${ex((it as PyStarred).value)})" : ex(it) }.join(", ") + "])"
     }
@@ -2046,7 +2046,7 @@ class PyTranslator(val tree : PyModule, val scopes : PyScopes, val path : string
   private fun typedLocals(s : PyFunctionDef, f : PyScope) : Map<string, __PyTy>? {
     if (codeMode != null or f.kind != PyScopeKind.Function) { return null }
     val captured = scopes.captured(f)
-    val candidates : open Set<string> = Set<string>()
+    val candidates : Set<string> = Set<string>()
     for name in f.bound {
       if (!(name in f.params or name in f.globals or name in f.nonlocals or name in f.deleted or name in captured)) { candidates.add(name) }
     }
@@ -2058,7 +2058,7 @@ class PyTranslator(val tree : PyModule, val scopes : PyScopes, val path : string
     // range() gives a PyRange, its variable then typed, iterated where it gives bigger ints, its
     // variable then a wide int. That only where no bounded int depends on the variable (the same
     // with the variable's ints far past a WinterWolf int's); else no such variable is typed.
-    val dynamic : open Set<string> = Set<string>()
+    val dynamic : Set<string> = Set<string>()
     dynamicRangeNames(s.body, dynamic)
     val typedDynamic = dynamic.filter { found[it] != null }
     if (typedDynamic.isNotEmpty()) {
@@ -2077,14 +2077,14 @@ class PyTranslator(val tree : PyModule, val scopes : PyScopes, val path : string
   }
 
   // The variables of the for loops over a range() not of constants in `x`, this function's own.
-  private fun dynamicRangeNames(x : any?, out : open Set<string>) {
+  private fun dynamicRangeNames(x : any?, out : Set<string>) {
     if (x is PyFunctionDef or x is PyClassDef or x is PyLambda) { return }
     if (x is PyFor) {
       val f = x as PyFor
       if (f.target is PyName and rangeSign(f) != 0 and rangeStatic(f.iter) == null) { out.add((f.target as PyName).id) }
     }
     if (x is PyNode) { for v in (x as PyNode).fields() { dynamicRangeNames(v, out) } }
-    if (x is List<any?>) { for v in (x as List<any?>) { dynamicRangeNames(v, out) } }
+    if (x is view List<any?>) { for v in (x as view List<any?>) { dynamicRangeNames(v, out) } }
   }
 
   // What a typed local is: 0 not typed, 1 an int, 2 a float, 3 a wide int.
@@ -2161,7 +2161,7 @@ class PyTranslator(val tree : PyModule, val scopes : PyScopes, val path : string
       head = "val t$id = $step; "
       step = "t$id"
     }
-    val tests : open List<string> = []
+    val tests : List<string> = []
     // A step that is not one value is tested as it is where its bounds are wide (i * 2 of a range
     // loop's i up to 2**62 would leave no room at all): w <= top - s for s above 0, w >= min - s
     // for s below.
@@ -2317,13 +2317,13 @@ class PyTranslator(val tree : PyModule, val scopes : PyScopes, val path : string
       is PySet -> "pySetOfList(${args(e.elts)})"
       is PyDict -> {
         if (e.keys.any { it == null }) {
-          val parts : open List<string> = []
+          val parts : List<string> = []
           for (i, k) in e.keys.withIndex() {
             if (k == null) { parts.add("PyStarArg(${ex(e.values[i])})"); parts.add("null") } else { parts.add(ex(k!!)); parts.add(ex(e.values[i])) }
           }
           "pyDictOfPairs([${parts.join(", ")}])"
         } else {
-          val parts : open List<string> = []
+          val parts : List<string> = []
           for (i, k) in e.keys.withIndex() { parts.add(ex(k!!)); parts.add(ex(e.values[i])) }
           "pyDictOfPairs([${parts.join(", ")}])"
         }
@@ -2435,8 +2435,8 @@ class PyTranslator(val tree : PyModule, val scopes : PyScopes, val path : string
   // code runs) goes the way it went before, with the arguments as they were: null where the
   // format is not of these.
   private fun percentConstant(fmt : string, right : PyExpr) : string? {
-    val texts : open List<string> = []
-    val convs : open List<char> = []
+    val texts : List<string> = []
+    val convs : List<char> = []
     var text = ""
     var i = 0
     while (i < fmt.size) {
@@ -2461,7 +2461,7 @@ class PyTranslator(val tree : PyModule, val scopes : PyScopes, val path : string
     }
     texts.add(text)
     if (convs.isEmpty()) { return null }
-    var elts : List<PyExpr> = [right]
+    var elts : view List<PyExpr> = [right]
     val written = right is PyTuple
     if (written) {
       elts = (right as PyTuple).elts
@@ -2471,8 +2471,8 @@ class PyTranslator(val tree : PyModule, val scopes : PyScopes, val path : string
     }
     val id = next()
     val pre = StringBuilder()
-    val tests : open List<string> = []
-    val names : open List<string> = []
+    val tests : List<string> = []
+    val names : List<string> = []
     // One WinterWolf string template: an int, and a str, are written in it as %d and %s write them.
     val parts = StringBuilder()
     fun addText(t : string) {
@@ -2504,7 +2504,7 @@ class PyTranslator(val tree : PyModule, val scopes : PyScopes, val path : string
     return "pyDo { ${pre}if (${tests.join(" and ")}) { $joined } else { pyMod(${wwString(fmt)}, $args) } }"
   }
 
-  private fun boolOp(op : PyBoolOp, values : List<PyExpr>, i : int) : string {
+  private fun boolOp(op : PyBoolOp, values : view List<PyExpr>, i : int) : string {
     if (i == values.size - 1) { return ex(values[i]) }
     val t = "t" + next()
     val rest = boolOp(op, values, i + 1)
@@ -2547,7 +2547,7 @@ class PyTranslator(val tree : PyModule, val scopes : PyScopes, val path : string
     if (s.kind == PyScopeKind.Module) { return codeMode != null ? "pyExDict(exL)" : "pyGlobalsOf($moduleVal)" }
     if (s.kind == PyScopeKind.Class and cx.ns != null) { return cx.ns!! }
     if (s.kind != PyScopeKind.Function) { return "pyNewDict()" }
-    val names : open List<string> = []
+    val names : List<string> = []
     for p in s.params { if (!(p in names)) { names.add(p) } }
     for n in s.bound {
       if (!(n in names) and !(n in s.globals) and !(n in s.nonlocals)) { names.add(n) }
@@ -2592,7 +2592,7 @@ class PyTranslator(val tree : PyModule, val scopes : PyScopes, val path : string
         c.args.size + c.keywords.size <= 4) {
       val a = f as PyAttribute
       val obj = ex(a.value)
-      val values : open List<string> = c.args.map { ex(it) }.toOpenList()
+      val values : List<string> = c.args.map { ex(it) }.toList()
       for k in c.keywords { values.add(ex(k.value)) }
       val count = values.size
       while (values.size < 4) { values.add("null") }
@@ -2614,10 +2614,10 @@ class PyTranslator(val tree : PyModule, val scopes : PyScopes, val path : string
         // (out.append(str(i))): its own type's test first, where the method is sure, the
         // arguments then written in each way (twice, as they are small).
         if (quick != null and c.args.all { smallArg(it) }) {
-          val own = quick == "pyCallAppend" ? "o$id is open List<any?>" : quick == "pyCallSetAdd" ? "o$id is PySet and !(o$id as PySet).frozen" :
+          val own = quick == "pyCallAppend" ? "o$id is List<any?>" : quick == "pyCallSetAdd" ? "o$id is PySet and !(o$id as PySet).frozen" :
                     "o$id is PyDict"
           val args = c.args.map { ex(it) }
-          val body = quick == "pyCallAppend" ? "(o$id as open List<any?>).add(${args[0]}); null" :
+          val body = quick == "pyCallAppend" ? "(o$id as List<any?>).add(${args[0]}); null" :
                      quick == "pyCallSetAdd" ? "(o$id as PySet).add(${args[0]}); null" :
                      "(o$id as PyDict).get(${args[0]}, ${args.size == 2 ? args[1] : "null"})"
           return "pyDo { val o$id : any? = ${ex(a.value)}; if ($own) { $body } else { ${firstCall(id, at, c.args)} } }"
@@ -2658,7 +2658,7 @@ class PyTranslator(val tree : PyModule, val scopes : PyScopes, val path : string
       val values = c.args.map { ex(it) } + c.keywords.map { ex(it.value) }
       return kwCall(kwSite(c), fn, values)
     }
-    val kw : open List<string> = []
+    val kw : List<string> = []
     for k in c.keywords {
       if (k.arg == null) { kw.add("null"); kw.add(ex(k.value)) } else { kw.add(wwString(k.arg!!)); kw.add(ex(k.value)) }
     }
@@ -2668,7 +2668,7 @@ class PyTranslator(val tree : PyModule, val scopes : PyScopes, val path : string
   // A call with arguments by keyword at the site `site`: pyCallKwQ for up to four values.
   private fun kwCall(site : string, fn : string, values : List<string>) : string {
     if (values.size > 4) { return "pyCallKwS($site, $fn, pyNewList([${values.join(", ")}]))" }
-    val padded : open List<string> = values.toOpenList()
+    val padded : List<string> = values.toList()
     while (padded.size < 4) { padded.add("null") }
     return "pyCallKwQ($site, $fn, ${values.size}, ${padded.join(", ")})"
   }
@@ -2725,7 +2725,7 @@ class PyTranslator(val tree : PyModule, val scopes : PyScopes, val path : string
     val firstIter = firstSign == 0 ? ex(gens[0].iter) : rangeStatic(gens[0].iter) != null ? "" : rangeCall(gens[0].iter)
     val outer = cx
     val inner = __PyCtx(c, cx)
-    inner.sure = cx.scope.kind == PyScopeKind.Class ? Set<string>() : cx.sure.toOpenSet()
+    inner.sure = cx.scope.kind == PyScopeKind.Class ? Set<string>() : cx.sure.toSet()
     inner.freeSafe = cx.freeSafe
     inner.gen = cx.gen
     inner.selfName = cx.selfName
@@ -2800,12 +2800,12 @@ class PyTranslator(val tree : PyModule, val scopes : PyScopes, val path : string
   // A comprehension's variables typed as ints (part 6's typed locals; the Snippy speed plan, part
   // 11): each the variable of one of its loops over a constant range() and bound by nothing else in it, seen by no
   // scope inside it, where nothing reads the frame (locals(), exec...). Null where there are none.
-  private fun comprehensionTyped(e : PyExpr, c : PyScope, gens : List<PyComprehension>, firstSign : int, twice : bool = false) : Map<string, __PyTy>? {
+  private fun comprehensionTyped(e : PyExpr, c : PyScope, gens : view List<PyComprehension>, firstSign : int, twice : bool = false) : Map<string, __PyTy>? {
     if (codeMode != null or annFr != null or __pyFrameUse(e)) { return null }
     val captured = scopes.captured(c)
-    val binders : open Map<string, int> = {:}
+    val binders : Map<string, int> = {:}
     for g in gens { for name in __pyTargetNames(g.target) { binders[name] = (binders[name] ?: 0) + 1 } }
-    val typed : open Map<string, __PyTy> = {:}
+    val typed : Map<string, __PyTy> = {:}
     for (j, g) in gens.withIndex() {
       if (g.isAsync != 0 or !(g.target is PyName)) { continue }
       val name = (g.target as PyName).id
@@ -2829,7 +2829,7 @@ class PyTranslator(val tree : PyModule, val scopes : PyScopes, val path : string
   // one's iterator made; where `firstSign` is not 0, its range() made (rangeCall), or "" for a
   // constant one. A list, set or dict comprehension (counted) counts each loop over range() in
   // WinterWolf ints (rangeSet).
-  private fun loops(gens : List<PyComprehension>, i : int, firstIter : string?, id : int, inner : () -> string, firstSign : int = 0,
+  private fun loops(gens : view List<PyComprehension>, i : int, firstIter : string?, id : int, inner : () -> string, firstSign : int = 0,
                     counted : bool = true) : string {
     if (i == gens.size) { return inner() }
     val g = gens[i]
@@ -2874,7 +2874,7 @@ class PyTranslator(val tree : PyModule, val scopes : PyScopes, val path : string
   // A comprehension's loop over a range() not of constants whose variable is typed (cx.dual): made
   // as Python makes it (`made`), counted where it is a PyRange, its variable the WinterWolf int;
   // else iterated, its variable a wide int and the loops inside iterated (cx.slow), as forRangeTwice.
-  private fun compTwice(gens : List<PyComprehension>, i : int, t : string, sign : int, made : string, id : int, inner : () -> string,
+  private fun compTwice(gens : view List<PyComprehension>, i : int, t : string, sign : int, made : string, id : int, inner : () -> string,
                         counted : bool) : string {
     val g = gens[i]
     val name = (g.target as PyName).id
@@ -2888,7 +2888,7 @@ class PyTranslator(val tree : PyModule, val scopes : PyScopes, val path : string
     sb.append(" } } else { ")
     val typed = cx.typed
     val slow = cx.slow
-    val m : open Map<string, __PyTy> = {:}
+    val m : Map<string, __PyTy> = {:}
     for k in typed!!.keys { m[k] = k in cx.dual ? __pyTyWide : typed!![k]!! }
     cx.typed = m
     cx.slow = true
@@ -2945,9 +2945,9 @@ class PyTranslator(val tree : PyModule, val scopes : PyScopes, val path : string
     // Each loop over range() counted in WinterWolf ints kept between steps, its variable typed
     // where comprehensionTyped finds it may be (the Snippy speed plan, part 11).
     cx.typed = comprehensionTyped(e, c, gens, firstSign)
-    val signs : open List<int> = [firstSign]
+    val signs : List<int> = [firstSign]
     for j in 1..<k { signs.add(rangeSignOf(gens[j].iter)) }
-    val fixed : open List<List<int>?> = []
+    val fixed : List<List<int>?> = []
     for j in 0..<k { fixed.add(signs[j] != 0 ? rangeStatic(gens[j].iter) : null) }
     val sb = StringBuilder()
     // The first range made where the generator expression is, as Python makes it, before the steps.
@@ -2998,8 +2998,8 @@ internal fun __pyHasAwait(n : any?) : bool {
   if (n is PyAwait) { return true }
   if (n is PyNode) {
     for f in (n as PyNode).fields() { if (__pyHasAwait(f)) { return true } }
-  } else if (n is List<any?>) {
-    for item in n as List<any?> { if (__pyHasAwait(item)) { return true } }
+  } else if (n is view List<any?>) {
+    for item in n as view List<any?> { if (__pyHasAwait(item)) { return true } }
   }
   return false
 }
@@ -3007,10 +3007,10 @@ internal fun __pyHasAwait(n : any?) : bool {
 // `s` as a WinterWolf string literal.
 // A Python name WinterWolf code may call an imported module's function by: none of WinterWolf's
 // words, and none of the names what a module is made into declares itself.
-internal val __pyWwWords : Set<string> = setOf("val", "var", "fun", "class", "this", "super", "return", "if", "else", "while", "for",
+internal val __pyWwWords : FrozenSet<string> = setOf("val", "var", "fun", "class", "this", "super", "return", "if", "else", "while", "for",
   "in", "break", "continue", "true", "false", "null", "try", "catch", "throw", "import", "is", "and", "or", "when", "as", "object",
   "interface", "enum", "data", "value", "open", "override", "abstract", "private", "internal", "static", "init", "it", "op",
-  "framesOf", "vararg", "suspend", "external", "const", "lazy", "inline", "tail", "accepts", "default", "throws")
+  "framesOf", "vararg", "suspend", "external", "const", "lazy", "inline", "tail", "accepts", "default", "throws").frozen()
 internal fun __pyWwVisible(name : string) : bool {
   if (name in __pyWwWords or name.startsWith("__") or name.startsWith("g_") or name.startsWith("pyModule_")) { return false }
   if (name.size > 2 and name.startsWith("py") and name[2] >= 'A' and name[2] <= 'Z') { return false }

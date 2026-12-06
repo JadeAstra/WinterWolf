@@ -64,10 +64,10 @@ overflows, a char compared with a string literal of another length.
 
 | Kotlin | WinterWolf | |
 | --- | --- | --- |
-| `List<T>` | `List<T>` | read-only through that name (D32) |
-| `MutableList<T>`, `MutableMap<K, V>`, `MutableSet<T>` | `open List<T>`, `open Map<K, V>`, `open Set<T>` | the compiler says so; a list made with `[...]` or `listOf` is open |
-| `MutableList<in Button>` | `open List<accepts Button>` | (D34) |
-| `toMutableList()`, `toMutableMap()`, `toMutableSet()` | `toOpenList()`, `toOpenMap()`, `toOpenSet()` | (D46) |
+| `List<T>` | `view List<T>` | read-only through that name (D193) |
+| `MutableList<T>`, `MutableMap<K, V>`, `MutableSet<T>` | `List<T>`, `Map<K, V>`, `Set<T>` | the compiler says so (D193) |
+| `MutableList<in Button>` | `List<accepts Button>` | (D34) |
+| `toMutableList()`, `toMutableMap()`, `toMutableSet()` | `toList()`, `toMap()`, `toSet()` | each makes a copy that can be changed (D193) |
 | `mutableListOf`, `arrayListOf`, `MutableList(n) { }` | `listOf`, `List(n) { }` | one name for each thing; the compiler says so (D74, 8.2h) |
 | `mutableMapOf`, `hashMapOf`, `linkedMapOf` | `mapOf` | its keys in the order they came |
 | `mutableSetOf`, `hashSetOf`, `linkedSetOf` | `setOf` | its items in the order they came |
@@ -86,10 +86,11 @@ overflows, a char compared with a string literal of another length.
 
 ### What compiles but means something else
 
-- **A name written `List<T>` may only be read.** A parameter, field or local written
-  `List<T>`, `Map<K, V>` or `Set<T>` that the code adds to or removes from is a compile error
-  until it is written `open`. What is made in the function (`[...]`, `listOf`, `filter`, `map`,
-  `sorted`, `toList`, slices) is open already.
+- **A name written `List<T>` may be changed.** Kotlin's `List<T>` may only be read; here a
+  `List<T>`, `Map<K, V>` or `Set<T>` may be changed through any name not written `view` (D193).
+  A port that keeps `List<T>` runs the same, but it no longer promises not to change the list,
+  and a `List<Button>` does not go where a `List<Component>` is written: write the parameter
+  `view List<Component>`, as the compiler says.
 - **A position is never negative.** `items[-1]` is an error, not the last item; that is
   `items[^1]`. A slice past the end is an error too; `take(n)` and `drop(n)` take as many as
   there are.
@@ -113,7 +114,7 @@ overflows, a char compared with a string literal of another length.
 A ported line using a name that went is an error naming what to write: `length`, `substring`,
 `subList`, `slice`, `containsKey`, `containsValue`, `has`, `joinToString`, `uppercase`,
 `lowercase`, `toDouble`, `toLong`, `toMutableList`, `push`, `pop`, `each`, `len`, `str`, `keys()`,
-`values()`, `entries()`, `MutableList`; and so is a change through a read-only name, a key that
+`values()`, `entries()`, `MutableList`; and so is a change through a `view` name, a key that
 can change, and an `==` without a `hashCode`.
 
 ## Types and declarations (M6.6 part 8, group 3)

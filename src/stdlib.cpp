@@ -1226,7 +1226,6 @@ void registerListMethods(VM& vm) {
         return Value::object(made);
     };
     vm.defineMethod(T, "toList", 0, 0, copy);
-    vm.defineMethod(T, "toOpenList", 0, 0, copy);
     // A copy nobody may change, which can be a key (D26).
     vm.defineMethod(T, "frozen", 0, 0, [](VM& vm, Value self, int, Value*) -> Value { return vm.frozenCopy(self); });
 
@@ -1408,7 +1407,6 @@ void registerMapMethods(VM& vm) {
         return Value::object(made);
     };
     vm.defineMethod(T, "toMap", 0, 0, copy);
-    vm.defineMethod(T, "toOpenMap", 0, 0, copy);
     vm.defineMethod(T, "frozen", 0, 0, [](VM& vm, Value self, int, Value*) -> Value { return vm.frozenCopy(self); });
 
 }

@@ -85,7 +85,7 @@ replaced. The funs of an extend of the class read them by bare name, as fields.
 extend Button {
   var tag : string? = null
   var clicks = 0
-  val notes : open List<string> = []     // a list of its own for each button
+  val notes : List<string> = []     // a list of its own for each button
 }
 ok.tag = "primary"
 ok.clicks++
