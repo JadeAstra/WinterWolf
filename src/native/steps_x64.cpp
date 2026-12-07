@@ -175,8 +175,24 @@ void argClasses(Encoder& e, const CallInfo& c, int slow) {
         e.jump(NE, local(slow));
         if (c.classes[k] != nullptr) {
             e.movImm64(r9, static_cast<int64_t>(reinterpret_cast<intptr_t>(c.classes[k])));
-            e.aluLoad(Enc::Cmp, r9, at(r8, Lay::kInstClass));
-            e.jump(NE, local(slow));
+            if (exactArgClasses()) {
+                e.aluLoad(Enc::Cmp, r9, at(r8, Lay::kInstClass));
+                e.jump(NE, local(slow));
+            } else {
+                // The class or one under it, as CHECK_PARAM takes (2026-12-06: toww's executeOp(op : Instruction, ..), each
+                // op an enum class's case, Instruction.Normal or .Branch, a class under Instruction: the call the VM's at
+                // every guest instruction). Its parents up to kArgClassLevels; deeper the VM's call.
+                e.load(r8, at(r8, Lay::kInstClass));
+                for (int level = 0; level < kArgClassLevels; level++) {
+                    e.alu(Enc::Cmp, r8, r9);
+                    e.jump(E, local(fine));
+                    e.load(r8, at(r8, Lay::kClassSuper));
+                    e.test(r8, r8);
+                    e.jump(E, local(slow));
+                }
+                e.alu(Enc::Cmp, r8, r9);
+                e.jump(NE, local(slow));
+            }
         }
         e.bind(fine);
     }
@@ -1051,6 +1067,8 @@ STEP(ncallv) {
     const int64_t to = c.calleeAt;
     auto ctx = [&](size_t offset) { return contextAt(p, offset); };
     auto place = [&](size_t offset) { return at(r11, static_cast<int32_t>(offset)); };
+    const int other = e.label();  // (a class with no place of its own: tableClassMisses, fillCallTable)
+    const int otherTo = tableClassMisses() ? missed : other;
     // The place of the class of the object in slot f (r8 its number): r11.
     auto placeOf = [&] {
         e.load(r9, slotAt(c.f, 8));
@@ -1062,22 +1080,29 @@ STEP(ncallv) {
         e.movImm64(r9, static_cast<int64_t>(reinterpret_cast<intptr_t>(c.table)));
         e.alu(Enc::Add, r11, r9);
     };
+    // (WW_COUNT_SLOW_CALLS=1: each way to the VM's call counted, by why, 2026-12-06: slowCallWhy.)
+    std::vector<std::pair<int, int>> counted;
+    auto why = [&](int k) {
+        if (!countSlowCalls()) return slow;
+        counted.emplace_back(e.label(), k);
+        return counted.back().first;
+    };
     e.cmpByteImm(slotAt(c.f), Lay::kKindObj);
-    e.jump(NE, local(slow));
+    e.jump(NE, local(why(1)));
     e.load(r9, slotAt(c.f, 8));
     e.cmpByteImm(at(r9, Lay::kObjType), Lay::kTypeInstance);
-    e.jump(NE, local(slow));
+    e.jump(NE, local(why(2)));
     e.loadByte(r8, at(r9, Lay::kObjCore));
     e.test(r8, r8);
     e.jump(E, local(shared));
     e.aluLoad(Enc::Cmp, r8, ctx(offsetof(RegionContext, core)));
-    e.jump(NE, local(slow));
+    e.jump(NE, local(why(3)));
     e.bind(shared);
     placeOf();
     e.test(r8, r8);
-    e.jump(E, local(slow));
+    e.jump(E, local(why(4)));
     e.aluLoad(Enc::Cmp, r8, place(offsetof(CallTableEntry, id)));
-    e.jump(NE, local(missed));
+    e.jump(NE, local(countSlowCalls() ? why(11) : otherTo));  // (another class: tableClassMisses)
     e.load(rax, place(offsetof(CallTableEntry, code)));
     e.load(rax, at(rax));
     e.test(rax, rax);
@@ -1090,22 +1115,22 @@ STEP(ncallv) {
         e.jump(E, local(any));
         e.loadByte(r9, slotAt(c.x[k]));
         e.alu(Enc::Cmp, r9, r8);
-        e.jump(NE, local(slow));
+        e.jump(NE, local(why(5)));
         e.bind(any);
     }
-    argClasses(e, c, slow);
+    argClasses(e, c, why(6));
     e.load(rdx, ctx(offsetof(RegionContext, callsLeft)));
     e.test(rdx, rdx);
-    e.jump(LE, local(slow));
+    e.jump(LE, local(why(7)));
     e.load(r8, place(offsetof(CallTableEntry, end)));
     e.shiftImm(Enc::Shl, r8, 4);
     e.lea(r9, slotAt(to));
     e.alu(Enc::Add, r8, r9);
     e.aluLoad(Enc::Cmp, r8, ctx(offsetof(RegionContext, stackEnd)));
-    e.jump(A, local(slow));
+    e.jump(A, local(why(8)));
     e.load(r8, ctx(offsetof(RegionContext, attention)));
     e.cmpByteImm(at(r8), 0);
-    e.jump(NE, local(slow));
+    e.jump(NE, local(why(9)));
     e.loadupd(xmm(14), slotAt(c.f));
     e.storeupd(slotAt(to), xmm(14));
     for (int k = 1; k <= c.argc; k++) {
@@ -1175,14 +1200,36 @@ STEP(ncallv) {
     e.store(at(rcx), rdx);
     e.movImm64(rax, static_cast<int64_t>(c.left));
     e.ret();
-    // No code for it: a miss where it was taken away for good, the VM's call where not made yet.
+    // No code for it: the VM's call, where not made yet or taken away for good (one class's callee dropped is no
+    // miss of the call's region, which goes on making the others' calls: tableDroppedMisses).
     e.bind(none);
     e.load(r9, place(offsetof(CallTableEntry, dropped)));
     e.cmpByteImm(at(r9), 0);
-    e.jump(E, local(slow));
+    e.jump(E, local(why(10)));
+    if (countSlowCalls()) {  // (12: dropped)
+        e.movImm64(r9, static_cast<int64_t>(reinterpret_cast<intptr_t>(&slowCallWhy[12])));
+        e.incMem(at(r9));
+    }
+    if (!tableDroppedMisses()) e.jump(local(slow));
     e.bind(missed);
     e.movImm64(rax, static_cast<int64_t>(c.missed));
     e.ret();
+    for (const auto& [label, k] : counted) {
+        e.bind(label);
+        e.movImm64(r9, static_cast<int64_t>(reinterpret_cast<intptr_t>(&slowCallWhy[k])));
+        e.incMem(at(r9));
+        e.jump(local(k == 11 ? otherTo : slow));
+    }
+    // A class with no place of its own (r8 its number): the call and the class said in the VM's two words
+    // (RegionShared::tableMissed), which gives it a place as native code next comes back to it; the VM's call meanwhile.
+    e.bind(other);
+    if (!tableFixed()) {
+        e.load(r9, ctx(offsetof(RegionContext, shared)));
+        e.load(r9, at(r9, static_cast<int32_t>(offsetof(RegionShared, tableMissed))));
+        e.store(at(r9, 8), r8);
+        e.movImm64(r8, static_cast<int64_t>(reinterpret_cast<intptr_t>(&c)));
+        e.store(at(r9), r8);
+    }
     e.bind(slow);
     return true;
 }

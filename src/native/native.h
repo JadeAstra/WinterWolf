@@ -7,6 +7,8 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <string>
 #include <string_view>
@@ -183,6 +185,55 @@ struct NativeLeft {
     uint64_t out;
 };
 constexpr int kNativeCallLevels = 256;  // how deep calls from native code nest, on any thread
+// How many parents up a call from native code looks for its argument's class (argClasses: the class a parameter's
+// check asks, or one under it, as CHECK_PARAM takes); WW_EXACT_ARG_CLASSES=1, the very class alone, as before 2026-12-06.
+constexpr int kArgClassLevels = 4;
+inline bool exactArgClasses() {
+    static const bool exact = std::getenv("WW_EXACT_ARG_CLASSES") != nullptr;
+    return exact;
+}
+// Whether a table call (ncallv) whose class's callee was dropped (FunctionProto::nativeCallDropped) is a miss of its
+// region, as a single callee's (ncall's) is: WW_TABLE_DROPPED_MISSES=1, as before 2026-12-06. Otherwise the VM's call for
+// that class alone. (toww's executeOp: one of its six callees dropped, its SSA region was dropped after 256 misses and
+// the first tier's behind it, which makes no calls, left to the VM at `op.op.execute(this)` on every guest instruction.)
+inline bool tableDroppedMisses() {
+    static const bool misses = std::getenv("WW_TABLE_DROPPED_MISSES") != nullptr;
+    return misses;
+}
+// And one of a class not in its table: WW_TABLE_CLASS_MISSES=1, a miss as before 2026-12-06; otherwise the VM's call for
+// that class. (toww's executeOp met a seventh of its many op classes, missed 256 times and was dropped as above.)
+inline bool tableClassMisses() {
+    static const bool misses = std::getenv("WW_TABLE_CLASS_MISSES") != nullptr;
+    return misses;
+}
+// And such a class given a place of the table while the program runs (fillCallTable): WW_TABLE_FIXED=1, none, as
+// before 2026-12-06 (the classes met as the region was made alone).
+inline bool tableFixed() {
+    static const bool fixed = std::getenv("WW_TABLE_FIXED") != nullptr;
+    return fixed;
+}
+// WW_COUNT_SLOW_CALLS=1 (2026-12-06): a table call's (ncallv's) ways to the VM's call counted by why, printed at
+// exit: 1 not an object, 2 not an instance, 3 another core's, 4 class number 0, 5 an argument's kind, 6 an
+// argument's class, 7 no native levels left, 8 no stack room, 9 attention, 10 no code yet, 11 another class's
+// place (a miss), 12 dropped (a miss).
+inline std::atomic<uint64_t> slowCallWhy[13];
+// (Also called before std::_Exit, where a program ends with threads still running: run.cpp.)
+inline void printSlowCalls() {
+    static std::atomic<bool> printed{false};
+    if (std::getenv("WW_COUNT_SLOW_CALLS") == nullptr || printed.exchange(true)) return;
+    static const char* const names[13] = {"", "not an object", "not an instance", "another core's", "class number 0", "argument kind",
+                                          "argument class", "no levels left", "no stack room", "attention", "no code yet", "another class (miss)", "dropped (miss)"};
+    for (int k = 1; k < 13; k++)
+        if (slowCallWhy[k].load() != 0) std::fprintf(stderr, "slow table call: %-22s %llu\n", names[k], static_cast<unsigned long long>(slowCallWhy[k].load()));
+}
+inline bool countSlowCalls() {
+    static const bool count = [] {
+        if (std::getenv("WW_COUNT_SLOW_CALLS") == nullptr) return false;
+        std::atexit(printSlowCalls);
+        return true;
+    }();
+    return count;
+}
 struct RegionShared;
 struct RegionContext {
     const volatile uint8_t* attention;
@@ -289,6 +340,11 @@ struct RegionShared {
     // makes itself runs with none of its own): the VM does it.
     bool (*tryBegin)(void* vm, const void* base, int64_t top, int64_t target) noexcept;
     bool (*tryEnd)(void* vm, const void* base) noexcept;
+    // A table call (ncallv) that met a class with no place of its own in its table (2026-12-06): the call's CallInfo
+    // (word 0) and the class's number (word 1), written there as the call goes on as the VM's; the VM gives the class
+    // a place, where it may, as native code next gives it back control (VM::nativeEnter, native::fillCallTable), and
+    // sets word 0 to 0. Two words of the VM's own.
+    uint64_t* tableMissed;
 };
 // The context's words every frame shares, which a call native code makes itself (part 6's ncall) copies from the
 // caller's context to the callee's: one list for both encoders and both kinds of call, so that a word added to the
@@ -385,6 +441,13 @@ struct CallInfo {
     // 2026-12-03: toww's `bus.matches(addr, bytes)`): the ObjType its argument must be, plus one; 0 for any. Null
     // too where `nullable` says. (Read as `classes`.)
     uint8_t objTypes[kNativeCallArgs] = {};
+    // Of a table call (ncallv), what a class met after the region was made needs to be given a place of the table
+    // while the program runs (fillCallTable, 2026-12-06): the method's name (an ObjString), the kind every callee's
+    // result is to be of where the code after the call takes it so (0: any), and the function whose parameters of a
+    // class's type gave `classes` (null: none; a callee asking any other checks given no place).
+    const void* method = nullptr;
+    uint16_t returned = 0;
+    const void* checksFrom = nullptr;
 };
 // A place of a call's table (CallInfo::table): what ncall's CallInfo holds of one callee.
 struct CallTableEntry {

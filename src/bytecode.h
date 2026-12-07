@@ -1254,6 +1254,8 @@ extern std::unique_ptr<NativeSeen> (*takeNativeSeen)(const FunctionProto& f, con
 extern void (*makeNativeRegions)(FunctionProto& f, const NativeSeen& seen, uint32_t head, std::vector<FunctionProto::NativeRegion>& made);
 // The functions waiting for `f`'s body (FunctionProto::nativeBodyWaiters), taken where it has one now; none else.
 extern std::vector<FunctionProto*> (*takeNativeBodyWaiters)(FunctionProto& f);
+// A class a table call met with no place of its own in its table given one (native::fillCallTable; the call's CallInfo).
+extern bool (*fillNativeCallTable)(const void* call, uint16_t callId);
 // The builds of a program's functions dropped as it ends (vm.cpp's builder; null where none).
 extern void (*dropNativeBuildsOf)(const std::vector<std::unique_ptr<FunctionProto>>& owned);
 

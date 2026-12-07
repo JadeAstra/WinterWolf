@@ -155,6 +155,7 @@ public:
     void movRef(Reg d, const Ref& r);         // movz and three movk: a named reference
     // Loads and stores; a byte's, a half's and a word's loads zero-extended unless signed (to 64).
     void load(Reg d, const Mem& m);           // ldr x
+    void loadAcquire(Reg d, Reg base);        // ldar x (an acquire: no later load of this thread seen before it)
     void load32(Reg d, const Mem& m);         // ldr w
     void loadByte(Reg d, const Mem& m);       // ldrb
     void loadSByte(Reg d, const Mem& m);      // ldrsb x

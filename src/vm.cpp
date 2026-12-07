@@ -7777,7 +7777,10 @@ void publishLoop(VM* by, const VM* asker, FunctionProto& f, size_t which, const 
 // A whole function's region published (its returns already their own instructions again).
 void wakeBodyWaiters(VM* by, const VM* asker, FunctionProto& f);
 void publishFunction(VM* by, const VM* asker, FunctionProto& f, const std::vector<FunctionProto::NativeRegion>& made) {
-    wakeBodyWaiters(by, asker, f);
+    // (Under WW_WAIT_CALLEES=1, its waiters woken once its code is set, at the end: a caller made while it had neither
+    // body nor code waits for either, 2026-12-05 trial, toww's checkSmcBefore and RanCode.startCovering, a loop.)
+    static const bool wakeAfter = std::getenv("WW_WAIT_CALLEES") != nullptr;
+    if (!wakeAfter || made.empty()) wakeBodyWaiters(by, asker, f);
     if (made.empty()) return;
     auto list = std::make_unique<std::vector<FunctionProto::NativeRegion>>();
     // (Less those dropped, and those of a way in made again: 2026-12-03, a whole function's made again once a
@@ -7796,6 +7799,7 @@ void publishFunction(VM* by, const VM* asker, FunctionProto& f, const std::vecto
     f.regionLists.push_back(std::move(list));
     const TailFn enter = TailTable::nativeEntry();
     for (const FunctionProto::NativeRegion& r : made) writeRunWord(by, asker, f, r.head, enter);
+    if (wakeAfter) wakeBodyWaiters(by, asker, f);
 }
 
 constexpr size_t kWholeFunction = SIZE_MAX;
@@ -8389,13 +8393,31 @@ void wakeBodyWaiters(VM* by, const VM* asker, FunctionProto& f) {
     static const bool traceCalls = std::getenv("WW_TRACE_CALLS") != nullptr;
     for (FunctionProto* fp : waiting) {
         const bool again = fp->nativeCallHead != UINT32_MAX && !fp->nativeCallsAgain && fp->nativeCalls == UINT32_MAX && fp->nativeCallDropped == 0;
+        // (Under WW_REVIVE_DROPPED=1, one made again or dropped for leaving too often while a callee it calls had no
+        // code yet, which now has: made again once more, its leavings counted afresh. 2026-12-05 trial: toww's
+        // SystemBus.writeChanged left at every call of checkSmcBefore before its code was made, was made again, left
+        // again and was dropped.)
+        static const bool reviveOn = std::getenv("WW_REVIVE_DROPPED") != nullptr;
+        const bool revive = reviveOn && !again && fp->nativeCallHead != UINT32_MAX && fp->nativeCalls == UINT32_MAX && fp->nativeDropRemade < 2 && &f != fp;
         if (traceCalls)
             std::fprintf(stderr, "body of %s described: %s %s (made again before %d, calls %u, dropped %u)\n", f.name.c_str(), fp->name.c_str(),
-                         again ? "made again" : "not made again", fp->nativeCallsAgain ? 1 : 0, fp->nativeCalls, static_cast<unsigned>(fp->nativeCallDropped));
-        if (!again) continue;
+                         again ? "made again" : revive ? "made again once more" : "not made again", fp->nativeCallsAgain ? 1 : 0, fp->nativeCalls,
+                         static_cast<unsigned>(fp->nativeCallDropped));
+        if (!again && !revive) continue;
+        if (revive) {
+            fp->nativeDropRemade = 2;
+            fp->nativeCallDropped = 0;
+            fp->nativeCallsLeft = 0;
+            fp->nativeCallsMade = 0;
+        }
         fp->nativeCallsAgain = true;
         fp->nativeCalls = kNativeCallsFirst;
         const TailFn back = TailTable::nativeReturnEntry();
+        if (traceCalls) {
+            std::fprintf(stderr, "  %s made again at a return of:", fp->name.c_str());
+            for (uint32_t at : fp->nativeReturns) std::fprintf(stderr, " %u", at);
+            std::fprintf(stderr, "\n");
+        }
         for (uint32_t at : fp->nativeReturns) writeRunWord(by, asker, *fp, at, back);
     }
 }
@@ -8440,6 +8462,8 @@ void VM::wholeAtReturn(FunctionProto& f, const Value* base, const Value* top) {
     std::unique_lock<std::mutex> states(nativeStates);
     if (f.nativeCallHead != UINT32_MAX && f.nativeCalls >= kNativeCallsFirst && f.nativeCalls != UINT32_MAX) {
         f.nativeCalls = UINT32_MAX;  // made, or refused: never again
+        static const bool traceCalls = std::getenv("WW_TRACE_CALLS") != nullptr;
+        if (traceCalls) std::fprintf(stderr, "whole %s made at a return\n", f.name.c_str());
         for (uint32_t at : f.nativeReturns) writeRunWord(this, this, f, at, ownOf(f.run.data(), at));
         makeRegionsFor(f, f.nativeCallHead, kWholeFunction, states, base, top);
     }
@@ -8579,6 +8603,10 @@ int64_t VM::runRegions(const FunctionProto& f, const FunctionProto::NativeRegion
 // (its call's resume place). Then the innermost is the frame running. A callee that left at a miss
 // counts it, as nativeEnter counts a region's, and past the limit its code is no callee's.
 static_assert(sizeof(native::NativeLeft) == 3 * sizeof(uint64_t), "a frame left: three words");
+static bool callAsBefore() {
+    static const bool asBefore = std::getenv("WW_LEFT_CALL_AS_BEFORE") != nullptr;
+    return asBefore;
+}
 void VM::pushLeftFrames(CallFrame*& frame, Value*& base, const uint8_t*& code, const Value*& consts, std::atomic<uint64_t>*& caches, const uint8_t*& ip,
                         Value*& sp) {
     frame->ip = ip;
@@ -8629,6 +8657,7 @@ void VM::pushLeftFrames(CallFrame*& frame, Value*& base, const uint8_t*& code, c
     if (((in.out >> 48) & 1) != 0 && proto->nativeCallMisses != nullptr && ++*proto->nativeCallMisses >= kNativeMissLimit) {
         proto->nativeCallCode = nullptr;
         proto->nativeCallDropped = 1;
+        if (std::getenv("WW_TRACE_CALLS") != nullptr) std::fprintf(stderr, "  dropped as a callee: %s, its misses at the limit\n", proto->name.c_str());
     }
     // (Not where it left at a call of a function native code may call that has no code of its own yet: made from the VM's
     // calls, which this leaving makes, after its first 64. Callers' regions are made before their callees', 2026-12-04:
@@ -8641,6 +8670,12 @@ void VM::pushLeftFrames(CallFrame*& frame, Value*& base, const uint8_t*& code, c
         const FunctionProto* callee = nullptr;
         if (op == Op::RCall && base[o[1]].isObjType(ObjType::Closure)) {
             callee = asClosure(base[o[1]])->proto;
+        } else if (op == Op::Call && !callAsBefore() && sp - o[0] - 1 >= base && sp[-o[0] - 1].isObjType(ObjType::Closure)) {
+            // (CALL argc: the callee below its arguments on the stack. 2026-12-06: toww's ArithRegOp.execute, left at its
+            // CALL of performArith before performArith had code, was dropped as a callee; executeOp's call of it through
+            // a table then missed on every ArithRegOp, and executeOp's SSA region was dropped. WW_LEFT_CALL_AS_BEFORE=1:
+            // as before, not looked at.)
+            callee = asClosure(sp[-o[0] - 1])->proto;
         } else if (op == Op::RInvoke && base[o[1]].isObjType(ObjType::Instance)) {
             const ObjClass* const cls = asInstance(base[o[1]])->cls;
             const uint16_t name = static_cast<uint16_t>(o[10] | (o[11] << 8)), cache = static_cast<uint16_t>(o[12] | (o[13] << 8));
@@ -8694,12 +8729,50 @@ void VM::pushLeftFrames(CallFrame*& frame, Value*& base, const uint8_t*& code, c
         }
         proto->nativeCallCode = nullptr;
         proto->nativeCallDropped = 1;
+        if (traced) std::fprintf(stderr, "  dropped as a callee: %s, left too often again (%llu left, %llu made)\n", proto->name.c_str(),
+                                 static_cast<unsigned long long>(proto->nativeCallsLeft), static_cast<unsigned long long>(proto->nativeCallsMade));
     }
 }
 
 // Into a native code region (M9.5): its machine code run on this frame's slots from the
 // instruction here, one of its ways in, and on where it gives back, with the stack's top it
 // gives. `ip` is just past the instruction's opcode, where the instruction before put it.
+// WW_TRACE_CALL_EXITS (nativeEnter's): out of line, so that nativeEnter's own frame is no larger for it (2026-12-07: inside
+// it, bench/fields.ww and points_classes, a million ways in each, were 1.5 to 3.5 ns slower a way in).
+[[gnu::noinline, gnu::cold]] void VM::traceCallExit(const FunctionProto& f, int64_t out, const uint8_t* code, const Value* base, const Value* consts,
+                                                    uint32_t at, const FunctionProto::NativeRegion& region, const Value* sp) {
+    static const std::string callExits = std::getenv("WW_TRACE_CALL_EXITS") == nullptr ? "" : std::getenv("WW_TRACE_CALL_EXITS");
+    if (callExits.empty() || callExits != f.name + ":" + std::to_string(static_cast<uint32_t>(out))) return;
+    static long seen = 0;
+    if (seen < 5 || seen % 500000 == 0) {
+        const uint8_t* const o = code + static_cast<uint32_t>(out) + kThreaded + kOpBytes;
+        const Value& receiver = base[o[1]];
+        std::string what = "not an instance";
+        if (receiver.isObjType(ObjType::Instance)) {
+            const ObjInstance* const instance = asInstance(receiver);
+            uint16_t k;
+            std::memcpy(&k, o + 10, 2);
+            const Value& nameValue = consts[k];
+            const Value* const method = nameValue.isObjType(ObjType::String) ? instance->cls->methods.find(asString(nameValue)) : nullptr;
+            char text[400];
+            if (method != nullptr && method->isObjType(ObjType::Closure)) {
+                const FunctionProto& p = *asClosure(*method)->proto;
+                std::snprintf(text, sizeof text, "%s (call id %u), core %u (this VM's %u), %s: code %p, callable %d, dropped %u, arity %d, argc %u, frames %d",
+                              instance->cls->name->utf8().c_str(), static_cast<unsigned>(instance->cls->callId), static_cast<unsigned>(instance->core),
+                              static_cast<unsigned>(coreId_), p.name.c_str(), std::atomic_ref<void*>(const_cast<FunctionProto&>(p).nativeCallCode).load(),
+                              p.nativeCallable ? 1 : 0, static_cast<unsigned>(p.nativeCallDropped), p.arity, static_cast<unsigned>(o[4]), frameCount_);
+            } else {
+                std::snprintf(text, sizeof text, "%s, core %u: no such method", instance->cls->name->utf8().c_str(), static_cast<unsigned>(instance->core));
+            }
+            what = text;
+        }
+        std::fprintf(stderr, "call exit %s (%ld): %s; attention %d, lock waiters %d, frame limit %d, frames at most %d, stack room %lld slots; region in at %u, ssa %d, first %d, misses %u\n",
+                     callExits.c_str(), seen, what.c_str(), attention_.load() ? 1 : 0, static_cast<int>(lockWaiters_.load()), frameLimit_, maxFrames_,
+                     static_cast<long long>(stackEnd_ - sp), at, region.ssa ? 1 : 0, region.first ? 1 : 0, *region.misses);
+    }
+    seen++;
+}
+
 WW_TAIL_FN int VM::nativeEnter(WW_TAIL_PARAMS) {
     const uint32_t head = static_cast<uint32_t>(ip - code) - static_cast<uint32_t>(kThreaded + kOpBytes);
     const FunctionProto::NativeRegion* region = nullptr;
@@ -8791,6 +8864,7 @@ WW_TAIL_FN int VM::nativeEnter(WW_TAIL_PARAMS) {
             regionShared_.findKey = &native::Guarded<&VM::findForRegion, -1>::call;
             regionShared_.setKey = &native::Guarded<&VM::setForRegion, -1>::call;
             regionShared_.keys = reinterpret_cast<const uint64_t*>(&tableKeysChanged);
+            regionShared_.tableMissed = tableMissed_;
         }
         regionShared_.pool = objectMemory::threadPool();
         context.shared = &regionShared_;
@@ -8817,14 +8891,29 @@ WW_TAIL_FN int VM::nativeEnter(WW_TAIL_PARAMS) {
         where_.store(static_cast<uint8_t>(Where::Native), std::memory_order_relaxed);
         const int64_t out = runRegions(*frame->closure->proto, *region, *regions, at, base, contextSlot);
         where_.store(whereWas, std::memory_order_relaxed);
+        // A table call that met a class with no place of its own (RegionShared::tableMissed): given one, the code still held.
+        if (tableMissed_[0] != 0) [[unlikely]] {
+            if (fillNativeCallTable != nullptr) fillNativeCallTable(reinterpret_cast<const void*>(tableMissed_[0]), static_cast<uint16_t>(tableMissed_[1]));
+            tableMissed_[0] = 0;
+        }
         if (sampleDue_.load(std::memory_order_relaxed)) sampledRegion_ = region->code;  // (ww --profile names the region)
         // WW_TRACE_EXITS=n: the first n ways in and out (at least 30).
         static const int traceExits = std::getenv("WW_TRACE_EXITS") == nullptr ? 0 : std::max(std::atoi(std::getenv("WW_TRACE_EXITS")), 30);
+        // WW_TRACE_CALL_EXITS=Class.method:at (2026-12-06): where that function's region leaves at the R_INVOKE at `at`,
+        // what the call met, the first few times and then each 500,000th: the receiver's class and core (against this
+        // VM's), and that class's method: its code, whether it is callable, dropped. (Why a planned call, ncall or
+        // ncallv, was the VM's: toww's executeOp at `op.op.execute(this)`.)
+        static const bool callExitsOn = std::getenv("WW_TRACE_CALL_EXITS") != nullptr;
+        if (callExitsOn) traceCallExit(*frame->closure->proto, out, code, base, consts, at, *region, sp);
         static int traced = 0;
         if (traced < traceExits) {
             traced++;
-            std::fprintf(stderr, "region %s: in at %u, out at %u%s\n", frame->closure->proto->name.c_str(), at, static_cast<uint32_t>(out),
-                         ((static_cast<uint64_t>(out) >> 48) & 1) != 0 ? " (could not)" : "");
+            // (And what kind of way out, 2026-12-06: left under callees, a class miss, a callee's return.)
+            std::fprintf(stderr, "region %s: in at %u, out at %u%s%s%s%s\n", frame->closure->proto->name.c_str(), at, static_cast<uint32_t>(out),
+                         ((static_cast<uint64_t>(out) >> 48) & 1) != 0 ? " (could not)" : "",
+                         ((static_cast<uint64_t>(out) >> native::kOutLeft) & 1) != 0 ? " (left)" : "",
+                         ((static_cast<uint64_t>(out) >> native::kOutClassMiss) & 1) != 0 ? " (class miss)" : "",
+                         ((static_cast<uint64_t>(out) >> native::kOutReturns) & 1) != 0 ? " (returns)" : "");
             // WW_TRACE_MISSCLS=slot: at a class miss, what that slot holds (2026-12-03: a getter call that met a class it had planned).
             static const char* const missSlot = std::getenv("WW_TRACE_MISSCLS");
             if (((static_cast<uint64_t>(out) >> native::kOutClassMiss) & 1) != 0 && missSlot != nullptr) {
@@ -8936,6 +9025,16 @@ WW_TAIL_FN int VM::nativeEnter(WW_TAIL_PARAMS) {
     }
     codeReader_.leave();
     if (region == nullptr) ip = code + head;
+    // Left at a return whose word asks for the whole function's region made (again) there (nativeReturn): made, as
+    // the word would, since the VM goes on with the instruction's own function below, not its word. (2026-12-06:
+    // toww's executeOp, made again once its getter's body was described, is left to the VM only by its regions at
+    // its returns, so it never was, and its table call stayed the VM's, three trips a guest instruction.
+    // WW_RETURN_WORD_SKIPPED=1: as before.)
+    static const bool returnWordSkipped = std::getenv("WW_RETURN_WORD_SKIPPED") != nullptr;
+    if (region != nullptr && !returnWordSkipped) {
+        const TailFn back = TailTable::nativeReturnEntry();
+        if (std::memcmp(ip, &back, kThreaded) == 0) [[unlikely]] wholeAtReturn(*const_cast<FunctionProto*>(frame->closure->proto), base, sp);
+    }
     // The VM does the instruction the region left at: its own function, never this one again,
     // where the instruction is another way into the region.
     const TailFn to_ = TailTable::get()[static_cast<size_t>(opAt(ip + kThreaded))];

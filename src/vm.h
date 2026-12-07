@@ -1729,7 +1729,11 @@ private:
     uint64_t nativeLeftCount_ = 0;
     // What every region of this VM reads through its context's `shared` (native::RegionShared; set as one starts).
     native::RegionShared regionShared_{};
+    // A table call's class with no place of its own, said by native code (RegionShared::tableMissed): its CallInfo and number.
+    uint64_t tableMissed_[2] = {};
     void pushLeftFrames(CallFrame*& frame, Value*& base, const uint8_t*& code, const Value*& consts, std::atomic<uint64_t>*& caches, const uint8_t*& ip, Value*& sp);
+    void traceCallExit(const FunctionProto& f, int64_t out, const uint8_t* code, const Value* base, const Value* consts, uint32_t at,
+                       const FunctionProto::NativeRegion& region, const Value* sp);
     const Value* slowB_ = nullptr;
     const Value* slowC_ = nullptr;
 #endif

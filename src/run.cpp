@@ -3,6 +3,7 @@
 
 #include "run.h"
 #include "profile.h"
+#include "native/native.h"
 
 #include <cstdio>
 #include <cstdlib>
@@ -196,6 +197,7 @@ int runProgram(VM& vm, Program& program, int entry) {
     // VM is taken apart under it: the process ends here instead.
     if (vm.threadsAlive()) {
         profile::finish();  // ww --profile: written before the process ends here
+        native::printSlowCalls();  // WW_COUNT_SLOW_CALLS (native.h)
         std::cout.flush();
         std::cerr.flush();
         std::_Exit(code);

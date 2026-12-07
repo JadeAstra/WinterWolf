@@ -1386,6 +1386,7 @@ void (*writeRunAddresses)(FunctionProto& f) = nullptr;
 bool (*findNativeLoops)(FunctionProto& f) = nullptr;
 void (*makeNativeRegions)(FunctionProto& f, const NativeSeen& seen, uint32_t head, std::vector<FunctionProto::NativeRegion>& made) = nullptr;
 std::vector<FunctionProto*> (*takeNativeBodyWaiters)(FunctionProto& f) = nullptr;
+bool (*fillNativeCallTable)(const void* call, uint16_t callId) = nullptr;
 std::unique_ptr<NativeSeen> (*takeNativeSeen)(const FunctionProto& f, const Value* frame, int frameSlots, const Value* globals, size_t globalCount, NoMemberFn noMember,
                                               const void* vm) = nullptr;
 void (*dropNativeBuildsOf)(const std::vector<std::unique_ptr<FunctionProto>>& owned) = nullptr;

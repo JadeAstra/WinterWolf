@@ -734,6 +734,16 @@ void argClasses(Encoder& e, const CallInfo& c, int slow) {
         if (c.classes[k] != nullptr) {
             e.load(x1, at(x3, Lay::kInstClass));
             e.movImm(x3, static_cast<int64_t>(reinterpret_cast<intptr_t>(c.classes[k])));
+            if (!exactArgClasses()) {
+                // The class or one under it, as CHECK_PARAM takes (as the x86-64 step's, 2026-12-06).
+                for (int level = 0; level < kArgClassLevels; level++) {
+                    e.cmp(x1, x3);
+                    e.jump(EQ, local(fine));
+                    e.load(x1, at(x1, Lay::kClassSuper));
+                    cmpK(e, x1, 0);
+                    e.jump(EQ, local(slow));
+                }
+            }
             e.cmp(x1, x3);
             e.jump(NE, local(slow));
         }
@@ -903,6 +913,7 @@ STEP(ncall) {
 STEP(ncallv) {
     const CallInfo& c = *reinterpret_cast<const CallInfo*>(static_cast<intptr_t>(st.ki));
     const int slow = e.label(), left = e.label(), missed = e.label(), none = e.label(), shared = e.label();
+    const int other = e.label();  // (a class with no place of its own, as x64's)
     const int64_t to = c.calleeAt;
     auto ctx = [&](size_t offset) { return ctxAt(e, p, offset); };
     auto place = [&](size_t offset) { return at(x11, static_cast<int32_t>(offset)); };
@@ -934,9 +945,13 @@ STEP(ncallv) {
     e.bind(shared);
     placeOf();
     e.cbz(x8, local(slow));
-    e.load(x3, place(offsetof(CallTableEntry, id)));
+    // (Read with an acquire where the VM may give a class its place while the call runs: what the place holds after
+    // its number, which the VM writes last, read as written. fillCallTable.)
+    static_assert(offsetof(CallTableEntry, id) == 0, "a table place's number first");
+    if (tableFixed()) e.load(x3, place(offsetof(CallTableEntry, id)));
+    else e.loadAcquire(x3, x11);
     e.cmp(x8, x3);
-    e.jump(NE, local(missed));
+    e.jump(NE, local(tableClassMisses() ? missed : other));
     e.load(x9, place(offsetof(CallTableEntry, code)));
     e.load(x9, at(x9));
     e.cbz(x9, local(none));
@@ -1035,14 +1050,28 @@ STEP(ncallv) {
     e.movImm(x0, static_cast<int64_t>(c.left));
     e.load(lr, at(sp, kWayBackAt));
     e.ret();
+    // No code for it: the VM's call, where not made yet or taken away for good (tableDroppedMisses, as x64's).
     e.bind(none);
-    e.load(x3, place(offsetof(CallTableEntry, dropped)));
-    e.loadByte(x3, at(x3));
-    e.cbz(x3, local(slow));
+    if (tableDroppedMisses()) {
+        e.load(x3, place(offsetof(CallTableEntry, dropped)));
+        e.loadByte(x3, at(x3));
+        e.cbz(x3, local(slow));
+    } else {
+        e.jump(local(slow));
+    }
     e.bind(missed);
     e.movImm(x0, static_cast<int64_t>(c.missed));
     e.load(lr, at(sp, kWayBackAt));
     e.ret();
+    // A class with no place of its own (x8 its number): said in the VM's two words, as x64's; the VM's call meanwhile.
+    e.bind(other);
+    if (!tableFixed()) {
+        e.load(x9, ctx(offsetof(RegionContext, shared)));
+        e.load(x9, at(x9, static_cast<int32_t>(offsetof(RegionShared, tableMissed))));
+        e.store(at(x9, 8), x8);
+        e.movImm(x8, static_cast<int64_t>(reinterpret_cast<intptr_t>(&c)));
+        e.store(at(x9), x8);
+    }
     e.bind(slow);
     return true;
 }

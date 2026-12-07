@@ -263,6 +263,7 @@ void Encoder::memory(uint32_t unscaled, int size, uint8_t t, const Mem& m) {
     wrong("a displacement no load or store holds");
 }
 void Encoder::load(Reg d, const Mem& m) { memory(0xF8400000u, 8, d, m); }
+void Encoder::loadAcquire(Reg d, Reg base) { word(0xC8DFFC00u | r5(base) << 5 | r5(d)); }
 void Encoder::load32(Reg d, const Mem& m) { memory(0xB8400000u, 4, d, m); }
 void Encoder::loadByte(Reg d, const Mem& m) { memory(0x38400000u, 1, d, m); }
 void Encoder::loadSByte(Reg d, const Mem& m) { memory(0x38800000u, 1, d, m); }

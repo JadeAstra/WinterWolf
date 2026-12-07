@@ -82,6 +82,7 @@ struct Shared {  // native.h's RegionShared
     bool (*fitsType)(void* vm, const void* value, int64_t type, const void* cls) noexcept;
     bool (*tryBegin)(void* vm, const void* base, int64_t top, int64_t target) noexcept;
     bool (*tryEnd)(void* vm, const void* base) noexcept;
+    uint64_t* tableMissed;
 };
 struct Ctx {  // native.h's RegionContext, its words typed as the steps read them
     const volatile uint8_t* attention;
