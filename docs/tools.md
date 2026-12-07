@@ -73,8 +73,10 @@ Code written before D193, with `open List<int>` and `toOpenList()`, is brought u
 `ww tools/convert/open-to-view.ww <files or folders>`: `open` dropped, `toOpenList()` and the
 like made `toList()`, and `view` written where code only reads what it is given or hands out
 what its class keeps. Where a call still does not fit, `ww check` with `WW_VIEW_FIXES=<file>`
-set writes down each written type that, made `view`, would let it fit, and
-`ww tools/convert/open-to-view.ww --fixes <file>` puts the word there.
+set writes down each written type that, made `view`, would let it fit, each cast whose result
+is changed (`as open List<int>`, D194), and each `view` that stops a change;
+`ww tools/convert/open-to-view.ww --fixes <file>` puts in or takes out the word. With
+`WW_VIEW_NOADD` set as well, only the last two are written down.
 
 `ww build` bundles the file and everything it imports into one `.wwc`, which runs without
 the sources. Exit codes: 0 success, 65 compile error, 66 file not found, 70 uncaught runtime

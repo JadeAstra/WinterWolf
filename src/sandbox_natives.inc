@@ -176,6 +176,7 @@
 {"__hashCode", SandboxClass::Harmless, ""},
 {"__hereOutput", SandboxClass::Refused, "take over the program's output"},
 {"__hostName", SandboxClass::Inside, "the sandbox's host name"},
+{"__isOpen", SandboxClass::Harmless, ""},
 {"__localOffset", SandboxClass::Inside, "the sandbox's time zone, UTC"},
 {"__memberCall", SandboxClass::Harmless, ""},
 {"__memberGet", SandboxClass::Harmless, ""},

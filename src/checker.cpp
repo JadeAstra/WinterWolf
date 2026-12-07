@@ -390,6 +390,9 @@ struct Checker::Impl {
     // Converting code to D193 (WW_VIEW_FIXES names a file): the places a changeable collection
     // type is written, and those where view would let a value fit, appended to the file at the end.
     const bool viewFixing = std::getenv("WW_VIEW_FIXES") != nullptr;
+    // With WW_VIEW_NOADD set too, only the other ways round are noted: `open` after an `as` or
+    // `is` whose result is changed, and view taken off a written type changed through (D194).
+    const bool viewNoAdd = std::getenv("WW_VIEW_NOADD") != nullptr;
     std::deque<std::string> viewSpots;
     std::set<std::string> viewFixes;
     int viewDepth = 0, viewQuiet = 0;
@@ -1156,7 +1159,8 @@ struct Checker::Impl {
         viewDepth++;
         const bool r = fitsHere(from, to);
         viewDepth--;
-        if (!r && viewDepth == 0 && viewQuiet == 0) {
+        if (!r && viewDepth == 0 && viewQuiet == 0) noteChanged(from, to.open ? &to : nullptr);
+        if (!r && viewDepth == 0 && viewQuiet == 0 && !viewNoAdd) {
             // Each collection type written in `to`, made view alone, and then all of them.
             std::vector<std::vector<size_t>> paths;
             std::vector<size_t> path;
@@ -2076,7 +2080,8 @@ struct Checker::Impl {
         }
         t.nullable = a.nullable;
         // `List<int>` may be changed, `view List<int>` only read (D193); `List<accepts Button>` (D34).
-        if ((t.kind == Type::List || t.kind == Type::Map || t.kind == Type::Set) && !t.frozen && !a.isView && !a.isBundle) {
+        const bool collection = (t.kind == Type::List || t.kind == Type::Map || t.kind == Type::Set) && !t.frozen && !a.isBundle;
+        if (collection && !a.isView && a.access != 't' && a.access != 'c') {
             t.open = true;
             if (viewFixing) {
                 int line = a.line;
@@ -2084,6 +2089,16 @@ struct Checker::Impl {
                 viewSpots.push_back(file + "\t" + std::to_string(line) + "\t" + std::to_string(a.col));
                 t.spot = &viewSpots.back();
             }
+        } else if (collection && viewFixing && (a.isView || a.access == 't')) {
+            // Where `open` would go after an is or as, or view come off (D194).
+            int line = a.line;
+            const std::string file = u.file == "<std>" ? stdFileOf(a.line, line) : u.fileKey;
+            viewSpots.push_back(file + "\t" + std::to_string(line) + "\t" + std::to_string(a.col) + (a.isView ? "\tunview" : "\topen"));
+            t.spot = &viewSpots.back();
+        } else if (collection && (a.access == 't' || a.access == 'c')) {
+            // What is or as gave, for readOnlyChange's words.
+            static const std::string tested = "\topen", closed = "\tclosed";
+            t.spot = a.access == 't' ? &tested : &closed;
         } else if (a.isView && t.known() && !((t.kind == Type::List || t.kind == Type::Map || t.kind == Type::Set) && !t.frozen)) {
             reportIn(u, a, "only a List, a Map or a Set is written view, which may only be read through the name it has (D193)");
         }
@@ -3673,6 +3688,7 @@ struct Checker::Impl {
             }
             case ExprKind::Is: {
                 const auto& i = static_cast<const IsExpr&>(cond);
+                if (i.type.name.empty()) return;  // `x is open` alone says nothing of its type (D194)
                 if (i.negated == whenTrue) {
                     // Not of that type: a local that is a union loses it (D40).
                     if (i.value->kind != ExprKind::Name || findLocal(static_cast<const NameExpr&>(*i.value).name) == nullptr) return;
@@ -5041,6 +5057,8 @@ struct Checker::Impl {
     // list or map literal its item types.
     // The types list and map literals are made as, for the compiler (M6.6 part 1).
     std::unordered_map<const Expr*, Type> literalTypes;
+    // `x is closed` and the like where x may only be read through its name (D194).
+    std::unordered_set<const TypeAnnotation*> viewNamesTested;
     std::unordered_map<const Expr*, Type> declaredLiterals;  // an empty list given a type naming a type parameter
 
     // A bare name that means nothing here: no variable, member, class or global.
@@ -5453,9 +5471,10 @@ struct Checker::Impl {
             case ExprKind::Is: {
                 const auto& i = static_cast<const IsExpr&>(e);
                 const Type value = expr(*i.value);
+                accessTested(value, i.type, *i.value, false);
+                if (i.type.name.empty()) return Type::of(Type::Bool);  // `x is open` alone (D194)
                 if (resolveAgainst(i.type, value).kind == Type::Union) report(i.type, unionTested());  // `x is Click` for an Event (D39)
                 objectTested(i.type, resolve(i.type, *unit));
-                if (!i.type.isView) notMadeOpen(value, resolve(i.type, *unit), i, "is");
                 return Type::of(Type::Bool);
             }
             case ExprKind::ClassOf: return classOfExpr(static_cast<const ClassOfExpr&>(e));
@@ -5466,7 +5485,10 @@ struct Checker::Impl {
                 const Type value = expr(*c.value);
                 Type t = resolve(c.type, *unit);
                 if (t.kind == Type::Union) report(c.type, unionTested());
-                if (!c.type.isView) notMadeOpen(value, t, c, "as");
+                if (c.type.access == 'o' && t.known() && !(t.kind == Type::List || t.kind == Type::Map || t.kind == Type::Set))
+                    report(c.type, "'as open' is written for a List, a Map or a Set, which as List<int> gives one that may only be read; "
+                                   "write as " + c.type.name + " (D194)");
+                accessTested(value, c.type, *c.value, true);
                 return c.safe ? withNull(t) : t;
             }
             case ExprKind::In: {
@@ -5680,6 +5702,8 @@ struct Checker::Impl {
             if (b.isElse) hasElse = true;
             std::unordered_map<std::string, Type> narrow;
             for (const WhenCondition& c : b.conditions) {
+                if (c.kind == WhenCondition::Kind::Is && w.subject) accessTested(subject, c.type, *w.subject, false);
+                if (c.kind == WhenCondition::Kind::Is && c.type.name.empty()) continue;  // `is open ->` (D194)
                 if (c.kind == WhenCondition::Kind::Is) {
                     if (w.subject) resolveAgainst(c.type, subject);  // `is Click` over an Event (D39)
                     objectTested(c.type, w.subject ? resolveAgainst(c.type, subject) : resolve(c.type, *unit));
@@ -10656,7 +10680,10 @@ struct Checker::Impl {
             return f->vararg >= 0 && argText(loosened(f->varargItem, f->typeParams)) != argText(f->varargItem);
         };
         auto better = [&](const Fit& a, const Fit& b) {
+            // Comparing forms, not a value given: nothing to note while converting (WW_VIEW_FIXES).
+            silent++;
             const bool ab = asSpecific(a, b), ba = asSpecific(b, a);
+            silent--;
             if (ab && !ba) return true;
             if (ba && !ab) return false;
             // Neither more specific: one the arguments fit as they are before one taking an int
@@ -10962,6 +10989,17 @@ struct Checker::Impl {
         return std::string("a Frozen") + kind + " cannot be changed: to" + kind + "() makes a copy that can be (D26)";
     }
 
+    // While converting (WW_VIEW_FIXES): a read-only collection `t` is changed, or given where
+    // `wanted`, a changeable one of its kind, is: where `t` was written `view`, or is what an
+    // `as` or `is` gave, the place is noted, to take view off or put open in (D194).
+    void noteChanged(const Type& t, const Type* wanted) {
+        if (!viewFixing || silent > 0 || wanted == nullptr) return;
+        const Type plain = withNull(t, false);
+        if (!readOnly(plain) || plain.spot == nullptr || wanted->kind != plain.kind) return;
+        const std::string& spot = *plain.spot;
+        if (spot.size() > 5 && (spot.ends_with("\tunview") || spot.ends_with("\topen"))) viewFixes.insert(spot);
+    }
+
     // Collections only read and changeable ones (D193): whether a list, map or set of type `t`
     // may only be read through the name it has.
     static bool readOnly(const Type& t) {
@@ -10971,9 +11009,17 @@ struct Checker::Impl {
     std::string readOnlyChange(const Type& t, const Expr& through) { return readOnlyChange(t, &through); }
     // Through `through`, or `this` where the call names no object (inside an extension).
     std::string readOnlyChange(const Type& t, const Expr* through) {
+        noteChanged(t, &t);
         const char* kind = t.kind == Type::List ? "List" : t.kind == Type::Map ? "Map" : "Set";
         Type open = withNull(t, false);
         open.open = true;
+        if (t.spot != nullptr && t.spot->ends_with("\tclosed"))  // what is closed gave (D194)
+            return (through != nullptr ? placeText(*through) : std::string("this")) + " is " + describe(withNull(t, false)) +
+                   ", which is closed: nothing changes it through this name; to" + kind + "() makes a copy that can be changed (D194)";
+        if (t.spot != nullptr && t.spot->ends_with("\topen"))  // what is or as gave (D194)
+            return (through != nullptr ? placeText(*through) : std::string("this")) + " is " + describe(withNull(t, false)) +
+                   ", which may only be read through it: as open " + text(open) + " gives one that may be changed (or is open " +
+                   text(open) + " asks), or to" + kind + "() makes a copy that can be (D194)";
         return (through != nullptr ? placeText(*through) : std::string("this")) + " is " + describe(withNull(t, false)) +
                ", which may only be read through it: one changed is declared " + text(open) + ", or to" + kind + "() makes a copy that can be (D193)";
     }
@@ -11007,13 +11053,28 @@ struct Checker::Impl {
                std::string("with is or a when (D40)");
     }
 
-    // `x is List<int>`, `x as List<int>` where x may only be read (D46, D193).
-    void notMadeOpen(const Type& value, const Type& to, const Expr& at, const char* how) {
+    // `x is open`, `x is closed List<int>`, `x as open List<int>` (D194): whether a list, map or
+    // set can be changed is judged through the name, so where x is one that may only be read,
+    // or a frozen one, that is known now: `is open` is false, `as open` a mistake, `is closed` true of
+    // any such x not null, which the compiler is told (viewNamesTested).
+    void accessTested(const Type& value, const TypeAnnotation& written, const Expr& at, bool cast) {
+        if (written.access != 'o' && written.access != 'c') return;
         const Type v = withNull(value, false);
-        if (!readOnly(v) || v.kind != to.kind || !to.open) return;
+        const bool collection = v.kind == Type::List || v.kind == Type::Map || v.kind == Type::Set;
+        if (!collection || v.open) return;
+        // `as open` on a name read-only only as an earlier is or as gave it (`if (o is List<int>)`,
+        // o an any?): what it is is asked when the program runs. `is open` through it is false.
+        if (cast && v.spot != nullptr && v.spot->ends_with("\topen")) return;
+        if (!written.name.empty()) {
+            const Type to = resolve(written, *unit);
+            if (to.known() && to.kind != v.kind) return;  // false anyway: another kind
+        }
+        viewNamesTested.insert(&written);
+        if (written.access != 'o' || !cast) return;
         const char* kind = v.kind == Type::List ? "List" : v.kind == Type::Map ? "Map" : "Set";
-        report(at, std::string("'") + how + "' cannot make " + describe(v) + " one that may be changed: what may only be read stays so; to" + kind +
-                       "() makes a copy that can be changed (D193)");
+        report(at, placeText(at) + " is " + describe(v) + ", which is never open through it: " +
+                       (v.frozen ? std::string("nobody may change it") : std::string("it may only be read")) + "; to" + kind +
+                       "() makes a copy that can be changed (D194)");
     }
 
     // Whether a value of type `t` may be a map's whole entry: a MapEntry or a Pair, or one whose
@@ -13648,6 +13709,8 @@ bool Checker::literalType(const Expr& literal, RuntimeType& out) const {
     out = runtimeTypeOf(found->second);
     return out.kind != RuntimeType::Unknown;
 }
+
+bool Checker::viewNameTested(const TypeAnnotation& written) const { return impl_->viewNamesTested.count(&written) != 0; }
 
 bool Checker::unstableKey(const ClassStmt& cls) {
     auto found = impl_->classOf.find(&cls);

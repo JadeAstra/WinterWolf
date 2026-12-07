@@ -4,16 +4,19 @@
 //
 //   open List<T>             List<T>                 (and Map, Set; `open` was D32's)
 //   fun <T> List<T>.first()  fun <T> view List<T>.first()   (a receiver written plainly only read)
-//   x is List<int>           x is view List<int>     (and as, as?, !is: the test stays as it was)
+//   x is open List<int>      x is open List<int>     (after is, as, as? and !is nothing changes:
+//                                                     the test was D32's, and is D194's)
 //   val items : List<T>      val items : view List<T>   (what a class hands out, not private)
 //   toOpenList()             toList()                (and toOpenMap, toOpenSet)
 //   ListView                 ListSpan
 //
-// Then the places the checker finds, where a value fits only a view (`WW_VIEW_FIXES=<file>`
-// while compiling; see --fixes), get `view` too. From the repository's top:
+// Then the places the checker finds (`WW_VIEW_FIXES=<file>` while compiling; see --fixes): a
+// written type where a value fits only a view gets `view`; a cast whose result is changed gets
+// `open` (`as open List<int>`, D194); a `view` that stops a change goes (with `WW_VIEW_NOADD`
+// set too, only those two). From the repository's top:
 //
 //   ww tools/convert/open-to-view.ww <file or folder>...        the first pass
-//   ww tools/convert/open-to-view.ww --fixes <list>             view where the list says
+//   ww tools/convert/open-to-view.ww --fixes <list>             what the list says
 //
 // A file is written only where it changes; the count of each change is said at the end. Run it
 // on your own files (a copy first); it is never run on files outside this repository unasked.
@@ -246,8 +249,10 @@ fun convert(text : string) : string {
     val next = i + 1 < toks.size ? toks[i + 1] : null
     when (t.text) {
       "open" -> {
-        // `open List<T>`: the word goes, with the space after it.
-        if (next != null and next.kind == "name" and next.line == t.line and next.text[0].isUpperCase()) {
+        // `open List<T>`: the word goes, with the space after it; after is or as it stays (D194).
+        val tested = i > 0 and (toks[i - 1].text == "is" or toks[i - 1].text == "as" or
+                                toks[i - 1].text == "?" and i > 1 and toks[i - 2].text == "as")
+        if (!tested and next != null and next.kind == "name" and next.line == t.line and next.text[0].isUpperCase()) {
           edits.add(Edit(t.start, next.start - t.start, ""))
           count("open taken away")
         }
@@ -259,14 +264,6 @@ fun convert(text : string) : string {
       "ListView" -> {
         edits.add(Edit(t.start, t.text.size, "ListSpan"))
         count("ListView renamed")
-      }
-      "is", "as" -> {
-        var k = i + 1
-        if (t.text == "as" and k < toks.size and toks[k].text == "?" and toks[k].start == t.start + 2) { k += 1 }
-        // `is List<int>` and the bare `is List` alike: what read any list before may meet a frozen one.
-        val bare = k < toks.size and toks[k].kind == "name" and collections.contains(toks[k].text) and
-                   (k + 1 >= toks.size or toks[k + 1].text != "<" and toks[k + 1].text != ".")
-        if (plainCollection(toks, k) or bare) { view(k, "view after is or as") }
       }
       "class", "object", "interface" -> {
         if (next != null and next.kind == "name" and (i == 0 or toks[i - 1].text != ".")) {
@@ -344,15 +341,19 @@ fun handOut(toks : List<Tok>, i : int, edits : List<Edit>) {
   }
 }
 
-// --fixes: lines "file<TAB>line<TAB>col" from the checker; `view ` put at each.
+// --fixes: lines "file<TAB>line<TAB>col" from the checker, `view ` put at each; with a fourth
+// part "open", `open ` put there (a cast's type); with "unview", the `view ` before it taken away.
 fun applyFixes(list : FilePath) throws IOException {
-  val byFile : Map<string, List<Pair<int, int>>> = {:}
+  val byFile : Map<string, List<Triple<int, int, string>>> = {:}
   for (line in list.readLines()) {
     val parts = line.split("\t")
-    if (parts.size != 3) { continue }
-    byFile.getOrPut(parts[0]) { [] }.add(parts[1].toInt() to parts[2].toInt())
+    if (parts.size != 3 and parts.size != 4) { continue }
+    byFile.getOrPut(parts[0]) { [] }.add(Triple(parts[1].toInt(), parts[2].toInt(), parts.size == 4 ? parts[3] : "view"))
   }
-  for ((file, places) in byFile) {
+  for ((named, places) in byFile) {
+    // `<worker>path`: a file compiled for a worker or a script's proxies is still that file.
+    val file = named.startsWith("<") and named.contains(">") ? named[named.indexOf(">") + 1 ..] : named
+    if (!file.endsWith(".ww")) { continue }  // Snippy's, whose code is made from it
     val path = FilePath(file)
     if (!path.exists()) {
       println("not found: $file")
@@ -363,9 +364,33 @@ fun applyFixes(list : FilePath) throws IOException {
     val starts : List<int> = [0]
     for (p in 0 ..< text.size) { if (text[p] == '\n') { starts.add(p + 1) } }
     val edits : List<Edit> = []
-    for ((l, c) in places.distinct()) {
+    for ((l, c, what) in places.distinct()) {
       if (l < 1 or l > starts.size) { continue }
       val at = starts[l - 1] + c - 1
+      if (at >= text.size) {
+        println("skipped, past the end: $file:$l:$c")
+        continue
+      }
+      if (what == "unview") {
+        if (at >= 5 and text[at - 5 ..< at] == "view ") {
+          edits.add(Edit(at - 5, 5, ""))
+          count("view taken away where it stops a change")
+        } else if (at + 5 <= text.size and text[at ..< at + 5] == "view ") {
+          edits.add(Edit(at, 5, ""))
+          count("view taken away where it stops a change")
+        }
+        continue
+      }
+      if (what == "open") {
+        if (at >= 5 and text[at - 5 ..< at] == "open ") { continue }
+        if (at >= text.size or !text[at].isUpperCase()) {
+          println("skipped, not at a type: $file:$l:$c")
+          continue
+        }
+        edits.add(Edit(at, 0, "open "))
+        count("open where a cast's result is changed")
+        continue
+      }
       if (at >= 5 and text[at - 5 ..< at] == "view ") { continue }
       if (at + 5 <= text.size and text[at ..< at + 5] == "view ") { continue }
       // A spot must start a type name: a fix found by an older build points elsewhere.

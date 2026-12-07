@@ -1438,6 +1438,36 @@ void registerGlobals(VM& vm) {
         return Value::integer(compareValues(vm, args[0], args[1]));
     });
 
+    // `x is open` (D194): whether the value can be changed, by what it is: a list, map, set or
+    // bytes not frozen; an object or a value whose class has a var field or a setter, private
+    // ones too, what they hold not looked at. Strings, numbers and the like cannot; null is
+    // neither (the compiler asks first). A name written view is the checker's: the compiler
+    // gives closed for one without asking.
+    vm.defineNative("__isOpen", 1, 1, [](VM&, int, Value* args) -> Value {
+        const Value& v = args[0];
+        auto changes = [](const ObjClass* cls) {
+            if (cls->setters.size() != 0) return true;
+            for (const FieldDecl& f : cls->declared)
+                if (!f.isVal && !f.nested) return true;
+            return false;
+        };
+        if (v.kind == ValueKind::Small || v.kind == ValueKind::Ref) {
+            const ObjClass* cls = nullptr;
+            const uint8_t* bytes = nullptr;
+            return Value::boolean(valueForm(v, cls, bytes) && changes(cls));
+        }
+        if (!v.isObj()) return Value::boolean(false);
+        switch (v.as.obj->type) {
+            case ObjType::List:
+            case ObjType::Map:
+            case ObjType::Set:
+            case ObjType::Bytes: return Value::boolean(v.as.obj->frozen == 0);
+            case ObjType::Instance: return Value::boolean(changes(asInstance(v)->cls));
+            case ObjType::Value: return Value::boolean(changes(asValue(v)->cls));
+            default: return Value::boolean(false);
+        }
+    });
+
     // The character a Unicode name or alias names (Unicode 16.0, ASCII letters in either case), null
     // where none does; the characters a named sequence stands for, null where it is not one.
     vm.defineNative("charNamed", 1, 1, [](VM& vm, int, Value* args) -> Value {

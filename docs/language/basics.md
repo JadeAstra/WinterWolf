@@ -266,15 +266,34 @@ narrower type or a frozen one goes there too, and on a field or result that hand
 its class keeps changing. A local is written plainly. `view` reaches one level: in
 `view List<List<int>>` the outer list may only be read, and an inner one may be changed.
 `toList()`, `toMap()` and `toSet()` make a copy that can be changed; no cast makes what may
-only be read changeable. Through `accepts Button`, adding takes a Button and reading gives
+only be read changeable. Standard-library functions that only read a collection they are
+given take it `view`, so a frozen one or one of a narrower type goes there too. Through `accepts Button`, adding takes a Button and reading gives
 `any?`. A view map or set goes where one of wider types is read; a changeable one only at its
 own. A function declared on a plain receiver (`fun List<int>.push(x : int)`, the standard
 library's `addFirst` and `parallelSort`) may change it, so it is called only through a name that
 may change it; one that only reads is declared on a view receiver (`fun <T> view List<T>.second()
-: T`). Whether a name may change its list is the checker's: when the program runs, a list is a
-list, except that a frozen one knows it is frozen, so `x is List<int>` is false for it and
-`x as List<int>` throws a ClassCastException (8.2g); `x is view List<int>` is true for any list
-of ints.
+: T`).
+
+**Is it open?** `is` and `as` check the type alone, and what they give may only be read
+(D194): `x is List<int>` is true for any list of ints, a frozen one too, and `x as List<int>`
+gives a name that reads it. Whether it can be changed is asked apart:
+
+```ww
+if (x is List<int>) { println(x.size) }            // any list of ints; read it
+if (x is open List<int>) { x.add(1) }              // one that can be changed through x
+if (x is closed List<int>) { ... }                 // one that cannot: frozen, or x is a view
+val items = x as open List<int>                    // to change it; a frozen one throws
+if (x is open) { ... }                             // anything that can be changed through x
+```
+
+`x is open` is true of a list, map, set or `Bytes` that is not frozen, reached through a name
+that may change it, and of an object whose class has a `var` field or a setter, private ones
+too. `x is closed` is true of everything else but null: a frozen collection, one reached
+through a `view` name, strings, numbers, booleans, chars, ranges, functions, and objects
+whose fields are all `val`. Both are false for null. Through a `view` name a collection is
+never open, which the compiler knows: `as open` on one is an error, and on a frozen one
+throws a ClassCastException when the program runs (`as? open` gives null). `closed` is
+written after `is` alone, and `open` after `is` and `as`; `view` is never written there.
 
 **Frozen collections.** `frozen()` makes a copy nobody may change, the lists, maps and sets
 inside it frozen too: a `FrozenList`, `FrozenMap` or `FrozenSet`, which goes wherever a

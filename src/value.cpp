@@ -257,6 +257,8 @@ KeyItem keyItem(const ObjList* list, size_t i) {
     }
 }
 
+}  // namespace
+
 // A value of a value type in any of its forms: a box, one kept in the value itself (whose
 // bytes are in `v`, which has to outlive them), or a Ref; its class and where its bytes are.
 bool valueForm(const Value& v, const ObjClass*& cls, const uint8_t*& bytes) {
@@ -278,6 +280,8 @@ bool valueForm(const Value& v, const ObjClass*& cls, const uint8_t*& bytes) {
     }
     return false;
 }
+
+namespace {
 
 bool keyItemsEqual(const KeyItem& a, const KeyItem& b, int depth) {
     const ObjClass* ca = a.cls;

@@ -73,7 +73,7 @@ private:
     TypeAnnotation optionalType();
     TypeAnnotation typeExpression();
     bool inUnion_ = false;  // reading the types of a union after the first: each stops at '|'
-    TypeAnnotation checkedType();
+    TypeAnnotation checkedType(bool cast);
     bool tightNullable_ = false;     // after `is` and `as`, the '?' of a nullable type must touch the type
     bool adjacentToPrevious() const;
     // A '>' that ends type arguments may be the first of a token the lexer read whole: '>>' in

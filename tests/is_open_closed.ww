@@ -1,0 +1,63 @@
+// `is open`, `is closed`, `as open` (D194): `is` and `as` check the type alone and give a name
+// that only reads; open asks whether the value can be changed through this name, closed whether
+// it cannot, and null is neither.
+class Counter(var n : int)
+class Fixed(val n : int)
+class Hidden(private var n : int)
+class WithSetter(val n : int) {
+  var doubled : int
+    get() => n * 2
+    set(v) { println("set $v") }
+}
+
+val plain : List<int> = [1, 2]
+val frozen = [1, 2].frozen()
+val read : view List<int> = plain
+val m : Map<string, int> = {"a": 1}
+val s : Set<int> = setOf(1)
+val any1 : any? = plain
+val anyF : any? = frozen
+val nothing : any? = null
+
+println(plain is open, plain is closed, frozen is open, frozen is closed)   // expect: true false false true
+println(read is open, read is closed, m is open, s is open, m.frozen() is closed) // expect: false true true true true
+println(any1 is List<int>, any1 is open List<int>, any1 is closed List<int>) // expect: true true false
+println(anyF is List<int>, anyF is open List<int>, anyF is closed List<int>) // expect: true false true
+println(any1 is open Map<string, int>, any1 !is open, anyF !is open)        // expect: false false true
+println(nothing is open, nothing is closed, nothing is open List<int>)     // expect: false false false
+println("hi" is open, "hi" is closed, 3 is closed, 2.5 is closed, 'c' is closed, true is closed) // expect: false true true true true true
+println((1..3) is closed, { -> 1 } is closed)                              // expect: true true
+println(Counter(1) is open, Fixed(1) is open, Fixed(1) is closed, Hidden(1) is open, WithSetter(1) is open) // expect: true false true true true
+println(Point(1, 2) is open, Complex(1.0, 2.0) is closed, Bytes(3) is open) // expect: true true true
+
+val got = any1 as open List<int>
+got.add(3)
+println(plain)                                                              // expect: [1, 2, 3]
+val r = any1 as List<int>
+println(r.size, r is open, r is closed)                                     // expect: 3 false true
+try {
+  println(anyF as open List<int>)
+} catch (e : ClassCastException) { println(e.message) }                     // expect: cannot cast a frozen list to open List: toList() makes a copy that can be changed
+println(anyF as? open List<int>, anyF as? List<int>)                        // expect: null [1, 2]
+
+fun kind(x : any?) : string => when (x) {
+  is closed List<int> -> "closed list"
+  is open List<int> -> "open list"
+  is open -> "open"
+  is closed -> "closed"
+  else -> "neither"
+}
+println(kind(plain), kind(frozen), kind(Counter(1)), kind("s"), kind(null)) // expect: open list closed list open closed neither
+
+// Many times over, as native code runs it.
+fun count(xs : List<any?>, n : int) : int {
+  var t = 0
+  for (i in 0 ..< n) {
+    val x = xs[i % xs.size]
+    if (x is open) { t += 1 }
+    if (x is closed List<int>) { t += 10 }
+    if (x is open List<int>) { t += 100 }
+  }
+  return t
+}
+println(count([plain, frozen, "s", null, Counter(2)], 1000))                // expect: 22400

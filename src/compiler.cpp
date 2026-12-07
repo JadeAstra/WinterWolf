@@ -2496,9 +2496,14 @@ private:
     // A global of the standard library's that the compiler calls itself, by its name.
     int stdGlobal(const std::string& name, const Node& at) const {
         auto found = session_.builtins_->names.find(name);
-        if (found == session_.builtins_->names.end() || !found->second.declared || found->second.slot < 0)
-            throw error(at, "the standard library has no " + name + " here");
-        return found->second.slot;
+        if (found != session_.builtins_->names.end() && found->second.declared && found->second.slot >= 0) return found->second.slot;
+        if (session_.vm_.hasBuiltin(name)) {  // one of C++ (external), given a slot on its first use
+            GlobalName& builtin = session_.builtins_->names[name];
+            if (builtin.slot < 0) builtin.slot = session_.newSlot(name);
+            builtin.declared = true;
+            return builtin.slot;
+        }
+        throw error(at, "the standard library has no " + name + " here");
     }
 
     // Whether `name` is a built-in that only the standard library's own source may use, and
@@ -4764,13 +4769,65 @@ private:
         }
     }
 
+    // `x is open` and `x is closed` (D194), with x on the stack, which it takes, leaving whether
+    // it is. Through a name that may only be read (or a frozen one) a list, map or set is never
+    // open, and closed where it is not null (`viewName`, the checker's); otherwise the standard
+    // library's __isOpen looks at the value, and null is neither.
+    void emitAccessTest(char access, bool viewName, const Node& at) {
+        if (viewName && access == 'o') {
+            emit(Op::Pop);
+            emit(Op::False);
+        } else if (viewName) {
+            emit(Op::Null);
+            emit(Op::Eq);
+            emit(Op::Not);
+        } else if (access == 'o') {
+            emit(Op::GetGlobal, stdGlobal("__isOpen", at));
+            emit(Op::Swap);
+            emit(Op::Call);
+            emitByte(1);
+        } else {
+            emit(Op::Dup);
+            emit(Op::Null);
+            emit(Op::Eq);
+            const int notNull = emitJump(Op::JumpIfFalse);
+            emit(Op::Pop);
+            emit(Op::False);
+            const int done = emitJump(Op::Jump);
+            patchJump(notNull);
+            emit(Op::GetGlobal, stdGlobal("__isOpen", at));
+            emit(Op::Swap);
+            emit(Op::Call);
+            emitByte(1);
+            emit(Op::Not);
+            patchJump(done);
+        }
+    }
+
+    // After the test of a type (its result on the stack, the value below it): `is open
+    // List<int>` and `is closed List<int>` ask the access too, of a value of the type (D194).
+    void emitAccessAfterType(char access, bool viewName, const Node& at) {
+        const int notOfIt = emitJump(Op::JumpIfFalse);
+        emitAccessTest(access, viewName, at);
+        const int done = emitJump(Op::Jump);
+        patchJump(notOfIt);
+        emit(Op::Pop);
+        emit(Op::False);
+        patchJump(done);
+    }
+
+    bool accessAsked(const TypeAnnotation& t) const { return t.access == 'o' || t.access == 'c'; }
+    bool viewNameTested(const TypeAnnotation& t) const {
+        return accessAsked(t) && session_.checker != nullptr && session_.checker->viewNameTested(t);
+    }
+
     // `is List<int>` and `as Map<K, V>` on a list, map or set written without view (8.2g, D193):
     // whether one may be changed is the checker's, but a frozen collection knows it is one, so
     // these refuse it as the program runs, at the cost of one test. With the value on the stack:
     // where it is frozen, `is` gives false, `as?` null and `as` throws, and the jump returned (-1
     // for any other type, or one written view) goes past the usual test.
     int refuseFrozen(const TypeAnnotation& written, bool cast, bool safe, const Node& at) {
-        if (written.isView) return -1;
+        if (written.access != 'o') return -1;  // `as open List<int>` alone (D194)
         const std::string& kind = written.name;
         if (kind != "List" && kind != "Map" && kind != "Set") return -1;
         TypeAnnotation frozen;
@@ -4789,8 +4846,8 @@ private:
             std::string lower = kind;
             lower[0] = static_cast<char>(lower[0] - 'A' + 'a');
             emit(Op::GetGlobal, stdGlobal("__notOpen", at));
-            emit(Op::Const, stringConstant("cannot cast a frozen " + lower + " to " + kind + ", which may be changed: to" + kind +
-                                           "() makes a copy that can be"));
+            emit(Op::Const, stringConstant("cannot cast a frozen " + lower + " to open " + kind + ": to" + kind +
+                                           "() makes a copy that can be changed"));
             emit(Op::Call);
             emitByte(1);
         }
@@ -7974,10 +8031,16 @@ private:
                 const auto& e = static_cast<const IsExpr&>(expr);
                 compileExpr(*e.value);
                 line_ = e.line;
+                const bool asked = accessAsked(e.type);
+                if (asked && e.type.name.empty()) {
+                    // `x is open`, `x is closed` (D194).
+                    emitAccessTest(e.type.access, viewNameTested(e.type), e);
+                    if (e.negated) emit(Op::Not);
+                    break;
+                }
                 TypeSpec type = resolveType(e.type);
+                if (asked) emit(Op::Dup);                  // kept for the access (D194)
                 if (type.where != nullptr) emit(Op::Dup);  // kept for the conditions (D192)
-                // `x is List<int>`: a frozen one is not (8.2g).
-                const int frozenIsNot = refuseFrozen(e.type, false, false, e);
                 if (hasTypeArguments(e.type)) {
                     // `x is List<int>`: what the list was made to hold is checked too.
                     emitWrittenMakeType(e.type);
@@ -7988,7 +8051,6 @@ private:
                     emit(Op::Pop);  // `any` takes every value
                     emit(Op::True);
                 }
-                if (frozenIsNot >= 0) patchJump(frozenIsNot);
                 if (type.where != nullptr) {
                     // Of the type, and meeting its conditions (D192).
                     const int notOfIt = emitJump(Op::JumpIfFalse);
@@ -7999,6 +8061,7 @@ private:
                     emit(Op::False);
                     patchJump(done);
                 }
+                if (asked) emitAccessAfterType(e.type.access, viewNameTested(e.type), e);
                 if (e.negated) emit(Op::Not);
                 break;
             }
@@ -8405,7 +8468,13 @@ private:
                 emit(Op::Eq);
                 break;
             case WhenCondition::Kind::Is: {
+                const bool asked = accessAsked(condition.type);
+                if (asked && condition.type.name.empty()) {
+                    emitAccessTest(condition.type.access, viewNameTested(condition.type), condition.type);  // `is open ->` (D194)
+                    break;
+                }
                 TypeSpec type = resolveType(condition.type);
+                if (asked) emit(Op::Dup);
                 if (type.typed()) {
                     emitTypeOperand(Op::IsType, type, condition.type);
                 } else {
@@ -8422,6 +8491,7 @@ private:
                     emit(Op::False);
                     patchJump(done);
                 }
+                if (asked) emitAccessAfterType(condition.type.access, viewNameTested(condition.type), condition.type);
                 break;
             }
             case WhenCondition::Kind::In:
@@ -10658,6 +10728,17 @@ std::string typeSource(const TypeAnnotation& t) {
     return t.nullable ? text + "?" : text;
 }
 
+// A type written after `as` (D194): a plain list, map or set is cast `as open List<T>`, to be
+// changed as its declaration says; a view one is cast `as List<T>`, which gives one only read.
+std::string castSource(const TypeAnnotation& t) {
+    if (!t.unionOf.empty() || t.isFunction() || !t.present() || t.star) return typeSource(t);
+    const bool collection = t.name == "List" || t.name == "Map" || t.name == "Set";
+    if (!collection) return typeSource(t);
+    TypeAnnotation plain = t;
+    plain.isView = false;
+    return (t.isView ? "" : "open ") + typeSource(plain);
+}
+
 std::string typeParamsSource(const std::vector<TypeParam>& params, bool bounds) {
     if (params.empty()) return "";
     std::string text = "<";
@@ -10766,7 +10847,7 @@ std::string contractProxies(const std::vector<StmtPtr>& statements) {
             const bool unit = !m->returnType.present() || m->returnType.name == "unit";
             const std::string call = "__scriptForward(__handle, \"" + m->name + "\", [" + argumentsSource(*m) + "])";
             out += "  override fun " + (m->typeParams.empty() ? std::string() : typeParamsSource(m->typeParams, true) + " ") + m->name + parametersSource(*m);
-            out += unit ? " { " + call + " }\n" : " : " + typeSource(m->returnType) + " => " + call + " as " + typeSource(m->returnType) + "\n";
+            out += unit ? " { " + call + " }\n" : " : " + typeSource(m->returnType) + " => " + call + " as " + castSource(m->returnType) + "\n";
         }
         for (const VarStmt* p : properties)
             out += "  override val " + p->name + " : " + typeSource(p->type) + "\n    get() => __scriptGet(__handle, \"" + p->name + "\") as " +
@@ -10810,7 +10891,7 @@ std::string contractGives(const std::vector<StmtPtr>& statements, const std::str
         if (snippy) {
             const std::string call = "__py_" + m->name + "(" + argumentsSource(*m) + ")";
             helpers += "internal fun " + tps + helper + parametersSource(*m) + result +
-                       (unit ? " { " + call + " }\n" : " => " + call + " as " + typeSource(m->returnType) + "\n");
+                       (unit ? " { " + call + " }\n" : " => " + call + " as " + castSource(m->returnType) + "\n");
             checkNames += std::string(checkNames.empty() ? "" : ", ") + "\"" + m->name + "\"";
             checkCounts += std::string(checkCounts.empty() ? "" : ", ") + std::to_string(m->params.size());
         } else {

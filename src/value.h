@@ -510,6 +510,9 @@ bool keysEqual(const Value& a, const Value& b, int depth = 0);
 size_t keyHash(const Value& v, int depth = 0);
 // Whether a value may be a new key of a map or a set: not one that can change (D26).
 bool stableKey(const Value& v);
+// A value of a value type in any of its forms (a box, kept in the value, a Ref): its class and
+// where its bytes are; false for anything else.
+bool valueForm(const Value& v, const ObjClass*& cls, const uint8_t*& bytes);
 
 // Shortest text that reads back as the same double, always recognisable as a float ("3.0").
 std::string formatFloat(double d);

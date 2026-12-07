@@ -182,6 +182,10 @@ public:
     // made when the program runs.
     bool unstableKey(const ClassStmt& cls);
 
+    // `x is open`, `x is closed List<int>` (D194) where x is a list, map or set that may only be
+    // read through its name, or a frozen one: never open, and closed where not null.
+    bool viewNameTested(const TypeAnnotation& written) const;
+
     // A kind of an enum class named bare where one is expected (D39): `Click(1, 2)` for an Event,
     // `is Click`. For such a name or type, the class's full name (`Event.Click`); null otherwise.
     const std::string* kindName(const Node& at) const;

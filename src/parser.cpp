@@ -1137,12 +1137,38 @@ bool Parser::typeArgumentsBeforeCall(std::vector<TypeAnnotation>& into) {
 }
 
 // The type after `is` or `as`. There a '?' only makes the type nullable when it is written
-// against it, so that `x is Shape ? a : b` is still a conditional.
-TypeAnnotation Parser::checkedType() {
+// against it, so that `x is Shape ? a : b` is still a conditional. `List<int>` there checks the
+// type alone and gives a name that may only be read; `open List<int>` checks too that it can be
+// changed through the name, and gives one that may; after `is`, `closed List<int>` that it
+// cannot, and `open` or `closed` alone asks that alone (D194). `view` is not written there.
+TypeAnnotation Parser::checkedType(bool cast) {
+    char access = 't';
+    if (check(TokenType::Identifier) && (peek().text == "open" || peek().text == "closed")) {
+        const Token& word = advance();
+        if (word.text == "closed" && cast)
+            throw error(word, "'closed' is written after is alone: as List<int> gives a name that may only be read, as open List<int> one "
+                              "that may be changed (D194)");
+        access = word.text == "open" ? 'o' : 'c';
+        // `x is open` alone: no type follows on its line.
+        if (!cast && !(check(TokenType::Identifier) && !peek().newlineBefore && peek().text != "as")) {
+            TypeAnnotation alone;
+            alone.line = word.line;
+            alone.col = word.col;
+            alone.access = access;
+            return alone;
+        }
+        if (cast && !check(TokenType::Identifier)) throw error(peek(), "expected a type after 'as open', as in as open List<int>");
+    } else if (check(TokenType::Identifier) && peek().text == "view" && peekNext().type == TokenType::Identifier) {
+        throw error(peek(), cast ? "'view' is not written after as: as List<int> gives a name that may only be read, as open List<int> one "
+                                   "that may be changed (D194)"
+                                 : "'view' is not written after is: is List<int> checks the type alone and then may only read it; is open "
+                                   "List<int> checks that it can be changed, is closed List<int> that it cannot (D194)");
+    }
     const bool saved = tightNullable_;
     tightNullable_ = true;
     TypeAnnotation type = typeExpression();
     tightNullable_ = saved;
+    type.access = access;
     return type;
 }
 
@@ -2502,7 +2528,7 @@ ExprPtr Parser::comparison() {
             auto e = node<IsExpr>(op);
             e->value = std::move(left);
             e->negated = t == TokenType::NotIs;
-            e->type = checkedType();
+            e->type = checkedType(false);
             left = std::move(e);
         } else if (t == TokenType::In || t == TokenType::NotIn) {
             const Token& op = advance();
@@ -2691,7 +2717,7 @@ ExprPtr Parser::cast() {
             advance();
             e->safe = true;
         }
-        e->type = checkedType();
+        e->type = checkedType(true);
         left = std::move(e);
     }
     return left;
@@ -3128,7 +3154,7 @@ ExprPtr Parser::whenExpression(const Token& keyword) {
                     advance();
                     condition.kind = WhenCondition::Kind::Is;
                     condition.negated = t == TokenType::NotIs;
-                    condition.type = checkedType();
+                    condition.type = checkedType(false);
                 } else if (e->subject && (t == TokenType::In || t == TokenType::NotIn)) {
                     advance();
                     condition.kind = WhenCondition::Kind::In;

@@ -91,6 +91,9 @@ overflows, a char compared with a string literal of another length.
   A port that keeps `List<T>` runs the same, but it no longer promises not to change the list,
   and a `List<Button>` does not go where a `List<Component>` is written: write the parameter
   `view List<Component>`, as the compiler says.
+- **`as MutableList<T>` is `as open List<T>`.** `x as List<T>` and `x is List<T>` check the type
+  alone, a frozen list too, and give a name that only reads; `as open List<T>` gives one that
+  changes it, and `is open List<T>` asks whether it can be (D194).
 - **A position is never negative.** `items[-1]` is an error, not the last item; that is
   `items[^1]`. A slice past the end is an error too; `take(n)` and `drop(n)` take as many as
   there are.
