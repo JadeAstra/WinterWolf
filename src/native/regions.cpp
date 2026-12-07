@@ -918,7 +918,12 @@ struct Region {
         // good, the classes met so far in its table (others a miss, which no longer makes it again).
         if (!counting && !classes.empty() && classesSettled()) {
             planTable(s, ops, x, i, method, classes);
-            return;
+            // (One class whose method no table takes, one given fewer arguments than it has, its defaults put in their
+            // place, which only a call of its own does, 2026-12-07: toww's runFast, `afterInstruction(op, linearAddr,
+            // isCall, isInt, isRet)` of six, planned until the loop's regions settled, then the VM's at each guest
+            // instruction: as a call of its own. WW_SETTLED_TABLE_ONLY=1: as before.)
+            static const bool tableOnly = std::getenv("WW_SETTLED_TABLE_ONLY") != nullptr;
+            if (tableOnly || calls.count(i) != 0 || classes.size() != 1) return;
         }
         // (No class known yet, in the region made first, before the call has run: no call weighed. Weighed as
         // one, a loop whose call no class's code may take is made a region the VM leaves at each call: toww's
@@ -1312,11 +1317,17 @@ struct Region {
     // S, which must be A: a getter that leaves for the VM returns there, and the VM goes on just after (its slow way
     // would call the getter again).
     void planGetter(const State& s, const Ins& x, int i, const ObjClass* cls, const ObjString* name) {
+        planGetterAt(s, x, i, cls, name, u8(x, 1), u8(x, 0), u8(x, 3), u8(x, 2), 10);
+    }
+    // The same of any form: the object in slot `b`, the result left in `sr` (which must be `a`), `t` the top after it,
+    // the VM going on `size` bytes past the instruction's operands. (2026-12-07: a stack-form GET_PROP's too, its object
+    // and result the top's, four bytes: toww's `regs.flags.interruptEnable` in an `and` chain.)
+    void planGetterAt(const State& s, const Ins& x, int i, const ObjClass* cls, const ObjString* name, int b, int a, int sr, int t, uint32_t size) {
         static const bool on = [] {  // (WW_NATIVE_GETTERS=0: none)
             const char* asked = std::getenv("WW_NATIVE_GETTERS");
             return asked == nullptr || std::string(asked) != "0";
         }();
-        if (!on || cls == nullptr || name == nullptr || f.nativeContextSlot <= 0 || u8(x, 0) != u8(x, 3)) return;
+        if (!on || cls == nullptr || name == nullptr || f.nativeContextSlot <= 0 || a != sr) return;
         // (A name some class keeps from some code (restricted, `kind` private in another class): open here where the
         // class itself keeps nothing of a name hashed alike, as the VM's CHECK_ACCESS finds; the call made for this class
         // alone. Else the VM's, which may refuse.)
@@ -1330,7 +1341,7 @@ struct Region {
         if (counting || p.run.empty()) {
             if (p.run.empty() || p.nativeCallable) {
                 likelyCalls.insert(i);
-                topsAfterCalls[i + 1] = u8(x, 2);
+                topsAfterCalls[i + 1] = t;
                 if (const uint16_t k = returnedKind(p); k != 0) callResults[i] = k;
             }
             if (traceCalls) std::fprintf(stderr, "likely getter call at %s %u of %s: %s\n", f.name.c_str(), x.at, p.name.c_str(), likelyCalls.count(i) != 0 ? "weighed" : "not");
@@ -1345,17 +1356,17 @@ struct Region {
         call->dropped = &p.nativeCallDropped;
         call->missed = static_cast<uint64_t>(x.at) | (static_cast<uint64_t>(s.top) << 32) | (uint64_t{1} << 48) | (uint64_t{1} << native::kOutClassMiss);
         call->upvalues = closure->upvalues.data();
-        call->f = u8(x, 1), call->s = u8(x, 3), call->a = u8(x, 0), call->argc = 0;
+        call->f = b, call->s = sr, call->a = a, call->argc = 0;
         call->flags = 0;
         call->constants = f.constants.data();
         call->calleeAt = f.nativeContextSlot + kNativeContextSlots;
         call->calleeContext = p.nativeContextSlot;
         call->calleeEnd = p.nativeContextSlot + kNativeContextSlots;
-        // (R_GET_PROP: A, B, T, S, its cache, its slow way: ten bytes; on just after it.)
-        call->left = static_cast<uint64_t>(static_cast<uint32_t>(x.o - f.run.data()) + 10u) | (static_cast<uint64_t>(u8(x, 2)) << 32) |
+        // (R_GET_PROP: A, B, T, S, its cache, its slow way: ten bytes; GET_PROP: its name and cache, four. On just after it.)
+        call->left = static_cast<uint64_t>(static_cast<uint32_t>(x.o - f.run.data()) + size) | (static_cast<uint64_t>(t) << 32) |
                      (uint64_t{1} << native::kOutLeft);
         if (traceCalls) std::fprintf(stderr, "getter call planned: %s at %u calls %s of %s%s\n", f.name.c_str(), x.at, p.name.c_str(), cls->name->utf8().c_str(), calls.count(i) != 0 ? " (chained)" : "");
-        topsAfterCalls[i + 1] = u8(x, 2);
+        topsAfterCalls[i + 1] = t;
         // (Of each class the same kind, or none known: callResults.)
         if (const uint16_t k = returnedKind(p); k != 0 && (calls.count(i) == 0 || callResults.count(i) != 0)) {
             if (calls.count(i) != 0 && callResults.at(i) != k) callResults.erase(i);
@@ -2240,6 +2251,11 @@ struct Region {
                 // (A copy meeting the slot as entered (a call's result, 2026-12-03: toww's executeOp, `bus.paging ?
                 // bus.peekTranslate(linearAddr) : linearAddr`): written to its slot where the two meet, memorySlots.)
                 if ((k.bits & kEntry) && k.src >= 0 && !memorySlots.count(slot)) wantMemory.insert(slot);
+                // (Copies of two slots meeting, 2026-12-07: toww's afterInstruction, `(isCall or isInt) and ...`, slot 10 a
+                // copy of isCall one way and of isInt the other, its AND the VM's and the function refused: written to its
+                // slot where they meet too. WW_COPIES_MEET_AS_BEFORE=1: as before.)
+                static const bool copiesMeetAsBefore = std::getenv("WW_COPIES_MEET_AS_BEFORE") != nullptr;
+                if (!copiesMeetAsBefore && k.src == -2 && !memorySlots.count(slot)) wantMemory.insert(slot);
                 if ((k.bits & kEntry) || k.src < 0) refuse("slot " + std::to_string(slot) + ", a copy of " + std::to_string(k.src) + " (" + std::to_string(k.bits) + "), written back on some ways only, at " + std::to_string(at));
                 l.stem = "copyslot";
                 l.slot2 = k.src;
@@ -2612,7 +2628,26 @@ struct Region {
         void flagOf(int slot) {
             const K k = s.kind(slot);
             if (k.bits == kBool && s.flag == slot) return;
-            if (k.bits != kEntry && !inMemory(k)) island();
+            // A copy of a slot as entered (GET_LOCAL of a parameter, 2026-12-07: toww's `(isCall or isInt)` in
+            // VirtualMachine.afterInstruction, where AND and OR were the VM's and the region, called from runFast, left
+            // there on every call and was dropped): the flag loaded from where the copy reads, checked a bool there; the
+            // copy stays one (its way out writes it from there). WW_FLAG_COPIES_VM=1: as before, the VM's.
+            static const bool copiesVm = std::getenv("WW_FLAG_COPIES_VM") != nullptr;
+            if (!copiesVm && k.bits == kCopy && k.src >= 0 && (s.kind(k.src).bits == kEntry || inMemory(s.kind(k.src)))) {
+                LOp& l = op("loadflag");
+                l.slot = k.src;
+                leaves(l);
+                s.flag = slot;
+                return;
+            }
+            if (k.bits != kEntry && !inMemory(k)) {
+                // (WW_TRACE_FLAGOF=1, 2026-12-07: why a bool's test was the VM's, toww's `(isCall or isInt)`.)
+                static const bool traceFlag = std::getenv("WW_TRACE_FLAGOF") != nullptr;
+                if (traceFlag)
+                    std::fprintf(stderr, "flagOf %s %u: slot %d bits %d src %d flag %d (src bits %d)\n", r.f.name.c_str(), x.at, slot,
+                                 static_cast<int>(k.bits), static_cast<int>(k.src), s.flag, k.src >= 0 ? static_cast<int>(s.kind(k.src).bits) : -1);
+                island();
+            }
             LOp& l = op("loadflag");
             l.slot = slot;
             leaves(l);
@@ -3854,6 +3889,41 @@ struct Region {
                         c.fall(s);
                         return;
                     }
+                // A property with a getter, as RGetProp's (2026-12-07: toww's `regs.flags.interruptEnable` inside an `and`
+                // chain, a stack-form GET_PROP, was read as a field, getpv, which missed every time it ran: the whole region of
+                // VirtualMachine.afterInstruction was dropped after 256 misses, and with it the native calls of PitController.poll
+                // and the rest, a trip each a guest instruction). Where the place's cache saw the VM call a getter, or the
+                // object's class as the region is made has one of the name: the getter's call planned (planGetterAt, the object
+                // and its result the top's), the instruction the VM's (an island, a way out but no miss) where it is not made.
+                // WW_STACK_GETTERS_AS_FIELDS=1: as before.
+                static const bool stackGettersAsFields = std::getenv("WW_STACK_GETTERS_AS_FIELDS") != nullptr;
+                if (!stackGettersAsFields && name.isObjType(ObjType::String)) {
+                    const ObjString* const pname = asString(name);
+                    const Value* const v = knownValue(s, obj);
+                    const bool seenGetter = cacheSeen(u16(x, 2)) == 2 ||
+                                            (cacheSeen(u16(x, 2)) == 0 && v != nullptr && v->isObjType(ObjType::Instance) &&
+                                             asInstance(*v)->cls->hasAccessors && asInstance(*v)->cls->getters.find(pname) != nullptr);
+                    if (seenGetter) {
+                        bool many = false;
+                        const auto* met = callClassesSeen(u16(x, 2), many);
+                        if (many || !planning(c.i)) {
+                        } else if (met != nullptr && !met->empty()) {
+                            for (const NativeSeen::CallClass& k : *met)
+                                if (k.cls->hasAccessors) planGetterAt(s, x, c.i, k.cls, pname, top - 1, top - 1, top - 1, top, 4);
+                        } else if (v != nullptr && v->isObjType(ObjType::Instance) && asInstance(*v)->cls->hasAccessors) {
+                            planGetterAt(s, x, c.i, asInstance(*v)->cls, pname, top - 1, top - 1, top - 1, top, 4);
+                        }
+                        if (auto chain = chains.find(c.i); chain != chains.end() && !chain->second.empty()) {
+                            calls.at(c.i)->chained = true;
+                            for (size_t k = 0; k + 1 < chain->second.size(); k++) chain->second[k]->chained = true;
+                        }
+                        // (As afterCall does for R_GET_PROP: the top after it, and its result's kind a guess for what reads it.)
+                        if (!topsAfterCalls.count(c.i + 1)) topsAfterCalls[c.i + 1] = top;
+                        if (const auto r = callResults.find(c.i); r != callResults.end() && (r->second == kInt || r->second == kFloat))
+                            if (const uint16_t had = hints[top - 1]; had == 0 || had == r->second) hints[top - 1] = r->second;
+                        island();
+                    }
+                }
                 const ObjClass* const vcls = valueClass(s, obj);
                 if (vcls == nullptr) {
                     // An object a field holds, read on through (`cells.cells`: the field of what a
@@ -10518,8 +10588,20 @@ struct Region {
                 bool stays = likelyCalls.count(i) != 0;
                 if (const auto call = calls.find(i); call != calls.end()) {
                     stays = call->second->code != nullptr && *call->second->code != nullptr;
+                    // (Unless WW_BODY_STAYS=0, a call of one class whose callee's body is described, to be put in place: going
+                    // on too. 2026-12-07: toww's MovMemOffsetRegOp.execute, its `vm.regs.read16(...)` a body only, refused.)
+                    static const bool bodyStays = native::onUnlessZero("WW_BODY_STAYS");
+                    if (bodyStays && !stays && chains.find(i) == chains.end() && bodies.count(call->second) != 0) stays = true;
                     if (const auto chain = chains.find(i); chain != chains.end())
                         for (const native::CallInfo* more : chain->second) stays = stays && more->code != nullptr && *more->code != nullptr;
+                }
+                // (WW_WORTH: each island met on the way, whether the way goes on past it, 2026-12-07.)
+                static const bool show = std::getenv("WW_WORTH") != nullptr;
+                if (show) {
+                    const auto call = calls.find(i);
+                    std::fprintf(stderr, "worth %s: on the way, %s at %u: %s (planned %d, code %d)\n", f.name.c_str(), opName(ins[static_cast<size_t>(i)].op),
+                                 ins[static_cast<size_t>(i)].at, stays ? "goes on" : "leaves", call != calls.end() ? 1 : 0,
+                                 call != calls.end() && call->second->code != nullptr && *call->second->code != nullptr ? 1 : 0);
                 }
                 if (stays) next.push_back(i + 1);
                 continue;
@@ -10531,13 +10613,13 @@ struct Region {
         }
         return false;
     }
-    // A whole function's region refused while callees it plans calls of have no code yet: under WW_WAIT_CALLEES=1, noted
+    // A whole function's region refused while callees it plans calls of have no code yet: unless WW_WAIT_CALLEES=0 (on since 2026-12-07), noted
     // as waiting for them (bodyOf's waiters), made again once when one has code (takeBodyWaiters). 2026-12-05 trial:
     // toww's checkSmcBefore, made before RanCode.startCovering had code (a loop: code, never a body), every way to its
     // returns past that call, so refused and never made again. (Only a refused region: waiting on every such call made
     // toww 4% slower, a function made again using up its one remaking.)
     void waitForCallees() const {
-        static const bool on = std::getenv("WW_WAIT_CALLEES") != nullptr;
+        static const bool on = native::onUnlessZero("WW_WAIT_CALLEES");
         if (!on || !function) return;
         FunctionProto* const self = const_cast<FunctionProto*>(&f);
         std::lock_guard<std::mutex> hold(bodyLock);
@@ -11590,10 +11672,10 @@ void makeRegionsTimed(FunctionProto& f, const NativeSeen& seen, uint32_t head, s
             // (A whole function's: its instructions but its loops', those on the way to a return
             // counted where a region does them: a function's work is mostly on its way to one.)
             const bool function = head == f.nativeCallHead;
-            // (WW_FUNCTION_CALLS_WEIGHED=1, a trial of 2026-12-06: a whole function's calls the SSA tier may make itself
+            // (Unless WW_FUNCTION_CALLS_WEIGHED=0 (a trial of 2026-12-06, on since 2026-12-07): a whole function's calls the SSA tier may make itself
             // weighed as a region's, as a loop's are: toww's MovMemOffsetRegOp.execute, five calls to 24 others, had no
             // region, and so no code for executeOp's table call to call.)
-            static const bool callsWeighed = std::getenv("WW_FUNCTION_CALLS_WEIGHED") != nullptr;
+            static const bool callsWeighed = native::onUnlessZero("WW_FUNCTION_CALLS_WEIGHED");
             auto mayHere = [&](const Ins& x) { return function && !callsWeighed ? mayDo(f, x) : mayDoInLoop(f, x); };
             for (int i = c.first; i <= c.last; i++) {
                 bool inLoop = false;
@@ -12192,9 +12274,9 @@ std::unique_ptr<NativeSeen> takeSeen(const FunctionProto& f, const Value* frame,
 std::vector<FunctionProto*> takeBodyWaiters(FunctionProto& f) {
     std::vector<FunctionProto*> waiting;
     std::lock_guard<std::mutex> hold(bodyLock);
-    // (Or, under WW_WAIT_CALLEES=1, code of its own: a callee with a loop, which has no body, RanCode.startCovering;
+    // (Or, unless WW_WAIT_CALLEES=0, code of its own: a callee with a loop, which has no body, RanCode.startCovering;
     // 2026-12-05 trial.)
-    static const bool codeWakes = std::getenv("WW_WAIT_CALLEES") != nullptr;
+    static const bool codeWakes = native::onUnlessZero("WW_WAIT_CALLEES");
     if (f.nativeBody != nullptr || (codeWakes && std::atomic_ref<void*>(f.nativeCallCode).load(std::memory_order_acquire) != nullptr))
         waiting.swap(f.nativeBodyWaiters);
     return waiting;

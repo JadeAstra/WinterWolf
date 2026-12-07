@@ -7777,9 +7777,9 @@ void publishLoop(VM* by, const VM* asker, FunctionProto& f, size_t which, const 
 // A whole function's region published (its returns already their own instructions again).
 void wakeBodyWaiters(VM* by, const VM* asker, FunctionProto& f);
 void publishFunction(VM* by, const VM* asker, FunctionProto& f, const std::vector<FunctionProto::NativeRegion>& made) {
-    // (Under WW_WAIT_CALLEES=1, its waiters woken once its code is set, at the end: a caller made while it had neither
+    // (Unless WW_WAIT_CALLEES=0 (on since 2026-12-07), its waiters woken once its code is set, at the end: a caller made while it had neither
     // body nor code waits for either, 2026-12-05 trial, toww's checkSmcBefore and RanCode.startCovering, a loop.)
-    static const bool wakeAfter = std::getenv("WW_WAIT_CALLEES") != nullptr;
+    static const bool wakeAfter = native::onUnlessZero("WW_WAIT_CALLEES");
     if (!wakeAfter || made.empty()) wakeBodyWaiters(by, asker, f);
     if (made.empty()) return;
     auto list = std::make_unique<std::vector<FunctionProto::NativeRegion>>();
@@ -8399,11 +8399,20 @@ void wakeBodyWaiters(VM* by, const VM* asker, FunctionProto& f) {
         // again and was dropped.)
         static const bool reviveOn = std::getenv("WW_REVIVE_DROPPED") != nullptr;
         const bool revive = reviveOn && !again && fp->nativeCallHead != UINT32_MAX && fp->nativeCalls == UINT32_MAX && fp->nativeDropRemade < 2 && &f != fp;
+        // (Unless WW_WAKE_REFUSED=0, one made again before whose region was refused all the same, having no code and no
+        // body: made again as each further callee comes to have code, up to four times; it has no code to lose meanwhile.
+        // 2026-12-07: toww's MovMemOffsetRegOp.execute, refused as memAddr had no code yet, made again once memAddr had,
+        // refused as read16 had none yet; with no code, executeOp left at each call of it, one in five, and was dropped.)
+        static const bool wakeRefused = native::onUnlessZero("WW_WAKE_REFUSED");
+        const bool refusedAgain = wakeRefused && !again && !revive && fp->nativeCallHead != UINT32_MAX && fp->nativeCalls == UINT32_MAX &&
+                                  fp->nativeCallDropped == 0 && fp->nativeRefusedWakes < 4 && &f != fp &&
+                                  std::atomic_ref<void*>(fp->nativeCallCode).load(std::memory_order_acquire) == nullptr && fp->nativeBody == nullptr;
         if (traceCalls)
             std::fprintf(stderr, "body of %s described: %s %s (made again before %d, calls %u, dropped %u)\n", f.name.c_str(), fp->name.c_str(),
-                         again ? "made again" : revive ? "made again once more" : "not made again", fp->nativeCallsAgain ? 1 : 0, fp->nativeCalls,
-                         static_cast<unsigned>(fp->nativeCallDropped));
-        if (!again && !revive) continue;
+                         again ? "made again" : revive ? "made again once more" : refusedAgain ? "made again, refused before" : "not made again",
+                         fp->nativeCallsAgain ? 1 : 0, fp->nativeCalls, static_cast<unsigned>(fp->nativeCallDropped));
+        if (refusedAgain) fp->nativeRefusedWakes++;
+        if (!again && !revive && !refusedAgain) continue;
         if (revive) {
             fp->nativeDropRemade = 2;
             fp->nativeCallDropped = 0;

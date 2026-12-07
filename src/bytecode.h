@@ -914,6 +914,9 @@ struct FunctionProto {
     uint8_t nativeCachedExtension = 0;
     // Whether its whole region was made again once in place of being dropped for leaving too often (VM::pushLeftFrames).
     uint8_t nativeDropRemade = 0;
+    // How many times its whole region, refused as callees it calls had no code yet, was made again as one of them came to
+    // have code (WW_WAKE_REFUSED, 2026-12-07; wakeBodyWaiters): at most four.
+    uint8_t nativeRefusedWakes = 0;
     // The classes each method call met (emitter plan part 7.1), by its cache's number (R_INVOKE's):
     // up to four classes' numbers (ObjClass::callId, 1 to 32767), 16 bits each from bit 0, bit 63 a
     // mark that a fifth came; and how often each was met where the cache missed, 16 bits each (at

@@ -188,6 +188,12 @@ constexpr int kNativeCallLevels = 256;  // how deep calls from native code nest,
 // How many parents up a call from native code looks for its argument's class (argClasses: the class a parameter's
 // check asks, or one under it, as CHECK_PARAM takes); WW_EXACT_ARG_CLASSES=1, the very class alone, as before 2026-12-06.
 constexpr int kArgClassLevels = 4;
+// A trial switch made the default: on unless the variable is set to 0 (2026-12-07, toww's main loop: WW_WAIT_CALLEES,
+// WW_WAKE_REFUSED, WW_FUNCTION_CALLS_WEIGHED, WW_BODY_STAYS).
+inline bool onUnlessZero(const char* name) {
+    const char* given = std::getenv(name);
+    return given == nullptr || std::strcmp(given, "0") != 0;
+}
 inline bool exactArgClasses() {
     static const bool exact = std::getenv("WW_EXACT_ARG_CLASSES") != nullptr;
     return exact;
