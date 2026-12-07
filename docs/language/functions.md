@@ -330,6 +330,18 @@ runs a block on `x`:
 With `?.` they are the usual way to do something only when a value is there:
 `user?.let { greet(it) }`. They are inline functions of the standard library.
 
+`run { ... }` alone makes a value in place from statements: its last expression is the value,
+`return@run x` gives one sooner, and a plain `return` leaves the function it is written in.
+No lambda is made.
+
+```ww
+val config = run {
+  val text = path.readText()
+  if (text.isEmpty()) { return@run Config.defaults }
+  Json.read<Config>(text)
+}
+```
+
 **`return` in a lambda.** A lambda given to an inline function is copied in with it, as part
 of the function it is written in (see "Inline functions"): the scope functions, `forEach`,
 `map`, `filter` and the like are inline. A `return` there leaves that function, and `break` and
