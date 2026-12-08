@@ -1,0 +1,88 @@
+// A value's method called on it where it is kept, by native code (2026-12-07): `for (p in ps) { p.step(...) }`
+// (PLACE_LOCAL and the call native, CallInfo::valueClass), a list's forEach, and a parallel stream's forEach,
+// its items gone through by WinterWolf code once a piece (__parallelEach, the band alone, stopped once the
+// section is cancelled). A list that may hold null, a box and a frame's place as receivers too. Each run
+// several times, as regions are made once a loop has gone round; every answer is what `ww --interpret` gives
+// (the test runner runs it both ways).
+
+value Mote(var x : float, var y : float, var dx : float, var dy : float) {
+  mutating fun step(w : float, h : float) {
+    x += dx
+    y += dy
+    if (x < 0.0 or x >= w) { dx = -dx; x += dx }
+    if (y < 0.0 or y >= h) { dy = -dy; y += dy }
+  }
+}
+
+value Tally(var n : int, var hits : int) {
+  mutating fun bump(by : int) {
+    n += by
+    if (n % 7 == 0) { hits += 1 }
+  }
+}
+
+fun motes(count : int) : List<Mote> {
+  val out : List<Mote> = []
+  for (i in 0 ..< count) { out.add(Mote((i * 37 % 200) * 1.0, (i * 53 % 100) * 1.0, (i % 5 - 2) * 0.5 + 0.25, (i % 3 - 1) * 0.75 + 0.5)) }
+  return out
+}
+
+fun total(ms : List<Mote>) : float {
+  var t = 0.0
+  for (m in ms) { t += m.x * 3.0 + m.y }
+  return t
+}
+
+fun loopSteps(ms : List<Mote>) { for (m in ms) { m.step(200.0, 100.0) } }
+fun eachSteps(ms : List<Mote>) { ms.forEach { it.step(200.0, 100.0) } }
+fun parallelSteps(ms : List<Mote>) { ms.parallelStream().forEach { it.step(200.0, 100.0) } }
+
+val a = motes(3000)
+val b = motes(3000)
+val c = motes(3000)
+for (round in 0 ..< 40) {
+  loopSteps(a)
+  eachSteps(b)
+  parallelSteps(c)
+}
+println(total(a), total(b), total(c), a[17], c[2999])   // expect: 1145287.5 1145287.5 1145287.5 Mote(x=39.0, y=51.0, dx=0.25, dy=1.25) Mote(x=186.75, y=97.0, dx=-1.25, dy=1.25)
+
+// Ints: a method with an int argument, on a loop's variable, and in parallel.
+val ts : List<Tally> = List(5000) { Tally(it, 0) }
+for (round in 0 ..< 30) {
+  for (t in ts) { t.bump(round + 1) }
+  ts.parallelStream().forEach { it.bump(3) }
+}
+var hits = 0
+for (t in ts) { hits += t.hits }
+println(hits, ts[0], ts[4999])   // expect: 42853 Tally(n=555, hits=4) Tally(n=5554, hits=9)
+
+// A list that may hold null: null items handed over as null, the others where they are.
+val maybe : List<Tally?> = List(2000) { if (it % 9 == 4) { null } else { Tally(it, 0) } }
+var nulls = 0
+for (round in 0 ..< 20) {
+  maybe.parallelStream().forEach { t -> if (t == null) { } else { t.bump(1) } }
+}
+for (t in maybe) { if (t == null) { nulls += 1 } }
+println(nulls, maybe[3], maybe[4], maybe[1999])   // expect: 222 Tally(n=23, hits=3) null Tally(n=2019, hits=3)
+
+// A box and a frame's place as the receiver: as before, whatever native code makes of them.
+fun boxed() : string {
+  var m = Mote(5.0, 5.0, 1.5, -0.5)
+  for (k in 0 ..< 300) { m.step(50.0, 20.0) }
+  val held : any = m
+  return "$m $held"
+}
+println(boxed())   // expect: Mote(x=39.5, y=15.0, dx=-1.5, dy=-0.5) Mote(x=39.5, y=15.0, dx=-1.5, dy=-0.5)
+
+// A piece that throws: the exception the caller's, the other pieces stopped, the list as the pieces left it.
+fun failing(ms : List<Tally>) : string {
+  try {
+    ms.parallelStream().forEach { if (it.n == 1234) { throw IllegalStateException("item 1234") }; it.bump(1) }
+  } catch (e : IllegalStateException) {
+    return "caught ${e.message}"
+  }
+  return "none"
+}
+val big : List<Tally> = List(2000) { Tally(it, 0) }
+println(failing(big), big[1234], big[0].n == 1 or big[0].n == 0)   // expect: caught item 1234 Tally(n=1234, hits=0) true

@@ -1,0 +1,108 @@
+// Native code setting an item of a list of values (0.9.5234, 2026-12-07): `xs[i] = value` where
+// xs holds objects, strings, or values of any kind (not packed ints, floats or bytes), with the
+// list in a local, a field of `this`, or a global read just before. Each is run three times, as a
+// loop's region is made the second time it starts; every answer and error is what
+// `ww --interpret` gives (the test runner runs it both ways).
+
+fun failing(block : () -> any?) : string {
+  try {
+    block()
+  } catch (e : Exception) {
+    return "${e#.name}: ${e.message}"
+  }
+  return "no error"
+}
+fun thrice(block : () -> any?) : any? {
+  block()
+  block()
+  return block()
+}
+
+class Pt(val x : int, val y : int) {
+  override fun toString() : string => "Pt($x, $y)"
+}
+
+fun sumOf(xs : List<Pt>) : int {
+  var t = 0
+  for (p in xs) { t += p.x * 3 + p.y }
+  return t
+}
+
+// A local list of objects.
+fun local(n : int) : int {
+  val xs : List<Pt> = List(n) { Pt(0, 0) }
+  for (i in 0 ..< n) { xs[i] = Pt(i, i * 2) }
+  return sumOf(xs)
+}
+println(thrice { local(1000) })   // expect: 2497500
+
+// A field of `this`.
+class Shapes(n : int) {
+  val points : List<Pt> = List(n) { Pt(0, 0) }
+  fun move(dx : int) : int {
+    for (i in 0 ..< points.size) { points[i] = Pt(i + dx, i - dx) }
+    return sumOf(points)
+  }
+}
+val shapes = Shapes(500)
+println(thrice { shapes.move(7) })   // expect: 506000
+
+// A global, after a call in the loop (what a call knew of the list is lost there).
+val board : List<Pt> = List(400) { Pt(0, 0) }
+fun made(i : int) : Pt => Pt(i % 13, i % 17)
+fun fillBoard() : int {
+  for (i in 0 ..< board.size) { board[i] = made(i) }
+  return sumOf(board)
+}
+println(thrice { fillBoard() })   // expect: 10319
+
+// Strings, and null into a list that may hold it.
+fun names(n : int) : string {
+  val xs : List<string?> = List<string?>(n) { "" }
+  for (i in 0 ..< n) { xs[i] = if (i % 3 == 0) { null } else { "n$i" } }
+  return "${xs[0]} ${xs[1]} ${xs[n - 1]} ${xs.count { it == null }}"
+}
+println(thrice { names(300) })   // expect: null n1 n299 100
+
+// A list of any kind that starts with ints and is given strings and floats.
+fun mixed(n : int) : string {
+  val xs : List<any> = List<any>(n) { it }
+  for (i in 0 ..< n) { xs[i] = if (i % 2 == 0) { "s$i" } else { i * 0.5 } }
+  return "${xs[0]} ${xs[1]} ${xs[n - 1]}"
+}
+println(thrice { mixed(200) })   // expect: s0 0.5 99.5
+
+// A captured variable stored into the list.
+fun captured(n : int) : int {
+  var p = Pt(1, 1)
+  val change = { k : int -> p = Pt(k, k + 1) }
+  val xs : List<Pt> = List(n) { Pt(0, 0) }
+  for (i in 0 ..< n) {
+    if (i % 50 == 0) { change(i) }
+    xs[i] = p
+  }
+  return sumOf(xs)
+}
+println(thrice { captured(300) })   // expect: 150300
+
+// An index past the end, and one below zero, part way through the loop.
+fun past(xs : List<Pt>, n : int) : int {
+  for (i in 0 ..< n) { xs[i] = Pt(i, i) }
+  return xs.size
+}
+val short : List<Pt> = List(10) { Pt(0, 0) }
+println(failing { thrice { past(short, 10) } }, failing { thrice { past(short, 11) } }, short[9])   // expect: no error IndexOutOfBoundsException: list index 10 is out of range (size 10) Pt(9, 9)
+fun below(xs : List<Pt>, n : int) : int {
+  for (i in 0 ..< n) { xs[5 - i] = Pt(i, -i) }
+  return xs.size
+}
+println(failing { thrice { below(short, 6) } }, failing { thrice { below(short, 7) } }, short[0])   // expect: no error IndexOutOfBoundsException: list index -1 is out of range (size 10): a negative number is no position; the last is [^1] Pt(5, -5)
+
+// A list given to the loop as a list of any kind but frozen: the VM's error.
+fun intoAny(xs : List<any>, n : int) : int {
+  for (i in 0 ..< n) { xs[i] = "x" }
+  return n
+}
+val open : List<any> = List<any>(5) { "a" }
+println(thrice { intoAny(open, 5) }, open[4])   // expect: 5 x
+println(failing { intoAny(List<any>(5) { "a" }.frozen() as any as open List<any>, 5) })   // expect: ClassCastException: cannot cast a frozen list to open List: toList() makes a copy that can be changed

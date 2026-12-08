@@ -1230,6 +1230,8 @@ public:
     // items dealt out to the cores. With `keep`, gives the list of what it returned, in order.
     // With `replace`, each item of the list `source` is replaced by what the function gives for it.
     Value runParallel(Value source, Value function, bool keep, bool replace = false);
+    // __parallel.band(list): the list, the next for over it going through this piece's band alone where it is the band.
+    Value parallelBand(Value list);
     // Runs `function` on each of `parts` ranges that together cover a `bytes`, one core to
     // a range, each allowed to write that part of it.
     void runParallelChunks(Value buffer, Value function, size_t align = 1);
@@ -1543,6 +1545,10 @@ private:
     // its own part too, which no other core is writing.
     const Obj* bandObject_ = nullptr;
     size_t bandFrom_ = 0, bandTo_ = 0;
+    // The band __parallel.band asked a for to go through next (__parallelEach, 2026-12-07): the next iterator made of it
+    // goes through the band alone, and stops once the section is cancelled (bandStop_). Taken by that iterator.
+    const Obj* bandIterated_ = nullptr;
+    const std::atomic<bool>* bandStop_ = nullptr;
     WwThrow outsideBand(size_t i) const;
     WwThrow wholeBand() const;
     // A built-in function or method given the list of values a section is over, which would
@@ -1706,6 +1712,7 @@ private:
     static uint64_t fieldSeenForRegion(void* vm, const void* object, const void* name, void* cache);
     static bool fitsTypeForRegion(void* vm, const void* value, int64_t type, const void* cls);
     static bool tryBeginForRegion(void* vm, const void* base, int64_t top, int64_t target);
+    static const void* destinationForRegion(void* vm, const void* base);
     static bool tryEndForRegion(void* vm, const void* base);
     static bool addForRegion(void* vm, void* list, const void* value);
     static bool roomForRegion(void* vm, const void* list);

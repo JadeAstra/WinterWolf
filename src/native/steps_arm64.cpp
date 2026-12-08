@@ -715,6 +715,52 @@ STEP(homecopy) {
 // stores; x15 to x17 are the places' and the constants' own, as everywhere.)
 constexpr int32_t kCallRoom = 176;
 static_assert(kCallRoom % 16 == 0 && kWayBackAt + 8 <= kCallRoom, "a callee's room: on 16, its way back in it");
+// The receiver of a method of a value type (CallInfo::valueClass, 2026-12-07), as steps_x64.cpp's valueReceiver: a Ref,
+// none deep, to an item of a list holding the class's values or to a frame's place of the class; or a box of it. Else
+// to `other`. (x1, x2 the receiver's payload, x3.)
+void valueReceiver(Encoder& e, const CallInfo& c, int other) {
+    const int ok = e.label(), notRef = e.label(), notList = e.label();
+    e.movImm(x3, static_cast<int64_t>(reinterpret_cast<intptr_t>(c.cls)));
+    e.load(x2, slotAt(e, c.f, 8, 8));
+    e.load32(x1, slotAt(e, c.f, 0, 4));
+    cmpK(e, x1, Lay::kKindRef);
+    e.jump(NE, local(notRef));
+    e.loadByte(x1, at(x2, Lay::kObjType));
+    cmpK(e, x1, Lay::kTypeList);
+    e.jump(NE, local(notList));
+    e.load(x1, at(x2, Lay::kListPack));
+    e.cbz(x1, local(other));
+    e.loadByte(kScratch2, at(x1, Lay::kPackStore));
+    cmpK(e, kScratch2, Lay::kStoreItems);
+    e.jump(NE, local(other));
+    e.load(x1, at(x1, Lay::kPackItemClass));
+    e.cmp(x1, x3);
+    e.jump(NE, local(other));
+    e.jump(local(ok));
+    e.bind(notList);
+    e.load(x1, slotAt(e, c.f, 0, 8));  // (a frame's place: the whole Ref, its offset 0)
+    cmpK(e, x1, Lay::kKindRef);
+    e.jump(NE, local(other));
+    e.loadByte(x1, at(x2, Lay::kObjType));
+    cmpK(e, x1, Lay::kTypePlaces);
+    e.jump(NE, local(other));
+    e.load(x1, at(x2, Lay::kPlaceClass));
+    e.cmp(x1, x3);
+    e.jump(NE, local(other));
+    e.jump(local(ok));
+    e.bind(notRef);
+    kindOf(e, x1, c.f);
+    cmpK(e, x1, Lay::kKindObj);
+    e.jump(NE, local(other));
+    e.loadByte(x1, at(x2, Lay::kObjType));
+    cmpK(e, x1, Lay::kTypeValue);
+    e.jump(NE, local(other));
+    e.load(x1, at(x2, Lay::kPlaceClass));
+    e.cmp(x1, x3);
+    e.jump(NE, local(other));
+    e.bind(ok);
+}
+
 // Each argument in a slot of the class its parameter's check asks (CallInfo::classes), as x86-64's argClasses. (x1, x3.)
 void argClasses(Encoder& e, const CallInfo& c, int slow) {
     for (int k = 0; k < c.argc && k < kNativeCallArgs; k++) {
@@ -760,11 +806,16 @@ STEP(ncall) {
     auto callee = [&](size_t offset) { return slotAt(e, to + c.calleeContext, static_cast<int>(offset), 8); };
     // The function the region saw; or for a method, the object an instance of the class the region
     // saw, shared or this core's. Then the callee's code.
-    kindOf(e, x1, c.f);
-    cmpK(e, x1, Lay::kKindObj);
-    e.jump(NE, local(other));
-    e.load(x2, slotAt(e, c.f, 8, 8));
-    if (c.cls == nullptr && c.byProto) {  // (any function of its prototype, its own captured cells given below)
+    if (c.valueClass) {
+        valueReceiver(e, c, other);  // (a value of the class where it is kept, 2026-12-07)
+    } else {
+        kindOf(e, x1, c.f);
+        cmpK(e, x1, Lay::kKindObj);
+        e.jump(NE, local(other));
+        e.load(x2, slotAt(e, c.f, 8, 8));
+    }
+    if (c.valueClass) {
+    } else if (c.cls == nullptr && c.byProto) {  // (any function of its prototype, its own captured cells given below)
         e.loadByte(x1, at(x2, Lay::kObjType));
         cmpK(e, x1, Lay::kTypeClosure);
         e.jump(NE, local(other));
@@ -795,9 +846,19 @@ STEP(ncall) {
     e.movImm(x9, static_cast<int64_t>(reinterpret_cast<intptr_t>(c.code)));
     e.load(x9, at(x9));
     e.cbz(x9, local(none));
-    // Each argument in a slot of the kind its parameter's check takes.
+    // Each argument in a slot of the kind its parameter's check takes; for an int, a byte too, made an int in the
+    // callee's frame below (as steps_x64.cpp's ncall, 2026-12-07).
+    static const bool bytesAsBefore = std::getenv("WW_NCALL_BYTES_AS_BEFORE") != nullptr;
     for (int k = 0; k < c.argc; k++)
-        if (c.kinds[k] != 0) {
+        if (c.kinds[k] == Lay::kKindInt && !bytesAsBefore) {
+            const int ok = e.label();
+            kindOf(e, x1, c.x[k]);
+            cmpK(e, x1, Lay::kKindInt);
+            e.jump(EQ, local(ok));
+            cmpK(e, x1, Lay::kKindByte);
+            e.jump(NE, local(slow));
+            e.bind(ok);
+        } else if (c.kinds[k] != 0) {
             kindOf(e, x1, c.x[k]);
             cmpK(e, x1, c.kinds[k]);
             e.jump(NE, local(slow));
@@ -826,6 +887,10 @@ STEP(ncall) {
             e.loadQ(kF2, slotAt(e, xk, 0, 16));
         }
         e.storeQ(slotAt(e, to + k, 0, 16), kF2);
+        if (c.kinds[k - 1] == Lay::kKindInt && !bytesAsBefore) {  // (a byte widened)
+            e.movImm(x3, Lay::kKindInt);
+            e.storeByte(slotAt(e, to + k, 0, 1), x3);
+        }
     }
     // The callee's context: what every frame shares, the caller's; its own captured variables, no
     // places, one level fewer left.
@@ -845,10 +910,18 @@ STEP(ncall) {
     addK(e, x10, x10, -1);
     e.store(callee(offsetof(RegionContext, callsLeft)), x10);
     // Counted (how often a callee leaves is weighed against it: VM::pushLeftFrames).
+    // (By core 0 alone, as x86-64's ncall: WW_COUNT_ALL_CORES=1, every core.)
+    static const bool allCores = std::getenv("WW_COUNT_ALL_CORES") != nullptr;
+    const int uncounted = e.label();
+    if (!allCores) {
+        e.load(x4, ctx(offsetof(RegionContext, core)));
+        e.cbnz(x4, local(uncounted));
+    }
     e.movImm(x3, static_cast<int64_t>(reinterpret_cast<intptr_t>(c.made)));
     e.load(x4, at(x3));
     addK(e, x4, x4, 1);
     e.store(at(x3), x4);
+    e.bind(uncounted);
     // Called: its frame's slots in x28, its room below, where it goes back to (just past the br) kept there.
     addressOf(e, kBase, kBase, slotOffset(to));
     e.addImm(Enc::Sub, sp, sp, kCallRoom);
@@ -1005,10 +1078,19 @@ STEP(ncallv) {
     e.store(at(x12, static_cast<int32_t>(offsetof(RegionContext, tries))), zr);
     addK(e, x10, x10, -1);
     e.store(at(x12, static_cast<int32_t>(offsetof(RegionContext, callsLeft))), x10);
-    e.load(x3, place(offsetof(CallTableEntry, made)));
-    e.load(x4, at(x3));
-    addK(e, x4, x4, 1);
-    e.store(at(x3), x4);
+    {
+        static const bool allCores = std::getenv("WW_COUNT_ALL_CORES") != nullptr;  // (core 0 alone, as ncall's)
+        const int uncounted = e.label();
+        if (!allCores) {
+            e.load(x4, ctx(offsetof(RegionContext, core)));
+            e.cbnz(x4, local(uncounted));
+        }
+        e.load(x3, place(offsetof(CallTableEntry, made)));
+        e.load(x4, at(x3));
+        addK(e, x4, x4, 1);
+        e.store(at(x3), x4);
+        e.bind(uncounted);
+    }
     addressOf(e, kBase, kBase, slotOffset(to));
     e.addImm(Enc::Sub, sp, sp, kCallRoom);
     e.adr(x3, 12);
@@ -1084,11 +1166,16 @@ STEP(inl) {
     const int other = c.chained ? next : missed;  // (another function or class: a chained call goes on to the next, 7.3)
     const int64_t to = c.calleeAt;
     auto ctx = [&](size_t offset) { return ctxAt(e, p, offset); };
-    kindOf(e, x1, c.f);
-    cmpK(e, x1, Lay::kKindObj);
-    e.jump(NE, local(other));
-    e.load(x2, slotAt(e, c.f, 8, 8));
-    if (c.cls == nullptr && c.byProto) {  // (a body that captures nothing, of any function of its prototype)
+    if (c.valueClass) {
+        valueReceiver(e, c, other);  // (a value of the class where it is kept, 2026-12-07)
+    } else {
+        kindOf(e, x1, c.f);
+        cmpK(e, x1, Lay::kKindObj);
+        e.jump(NE, local(other));
+        e.load(x2, slotAt(e, c.f, 8, 8));
+    }
+    if (c.valueClass) {
+    } else if (c.cls == nullptr && c.byProto) {  // (a body that captures nothing, of any function of its prototype)
         e.loadByte(x1, at(x2, Lay::kObjType));
         cmpK(e, x1, Lay::kTypeClosure);
         e.jump(NE, local(other));

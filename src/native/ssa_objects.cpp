@@ -61,7 +61,7 @@ Touch touches(const Step& s) {
         "homelf", "ret"
 };
     static const std::set<std::string> reads = {"isnull", "loadflag", "loadi", "loadf", "chki", "chklist", "chkf", "chkint", "chkbyk",
-                                                "getpi",  "getpf",    "notnull", "clsflag", "setpi", "setpf", "boxi", "boxf", "boxc", "objcls", "fitsv", "sizew", "idxf", "idxfk", "idxw", "idxwk"};
+                                                "getpi",  "getpf",    "notnull", "clsflag", "setpi", "setpf", "boxi", "boxf", "boxc", "objcls", "fitsv", "sizew", "idxf", "idxfk", "idxw", "idxwk", "isplace"};
     static const std::set<std::string> writes = {"storei", "storeby", "storeb", "storef", "nullslot", "poisonslot", "setnull", "settrue", "setfalse", "mkobjat", "mkobjq", "vcell", "slotk"};
     const int slot = static_cast<int>(s.slot), slot2 = static_cast<int>(s.slot2);
     Touch t;

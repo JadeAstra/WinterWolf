@@ -95,7 +95,7 @@ constexpr int kBytesData = 24;
 constexpr int kListItems = 40;
 
 // An iterator (ObjIterator): what it goes through (a value), and the next item's index.
-constexpr int kIterSource = 24, kIterIndex = 40;
+constexpr int kIterSource = 24, kIterIndex = 40, kIterEnd = 72, kIterStop = 80;
 constexpr uint8_t kTypeIterator = 11;
 
 // An object of a class (ObjInstance): its layout's number, and after the object itself the bits

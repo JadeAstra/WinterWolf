@@ -83,6 +83,23 @@ int32_t i32(const Ins& i, int k) {
 // An instruction the region leaves to the VM.
 struct Island {};
 [[noreturn]] void island() { throw Island{}; }
+// WITH_FRAME_DESTINATION the VM's, as before 0.9.5234 (WW_FRAME_DESTINATION_VM=1), not left out.
+bool frameDestinationVm() {
+    static const bool vm = std::getenv("WW_FRAME_DESTINATION_VM") != nullptr;
+    return vm;
+}
+// A value in a box made after WITH_FRAME_DESTINATION in native code all the same (WW_BOXED_TO_PLACE_NATIVE=1, a trial).
+// The WITH_FRAME_DESTINATION before a value made in a box the VM's, which makes it in the function's place, not made there
+// by native code (mkdest): WW_DEST_VALUES_VM=1, the trial before mkdest.
+bool destValuesVm() {
+    static const bool vm = std::getenv("WW_DEST_VALUES_VM") != nullptr;
+    return vm;
+}
+// A method call on a value of a value type where it is kept the VM's, as before 2026-12-07 (WW_VALUE_CALLS_VM=1).
+bool valueCallsVm() {
+    static const bool vm = std::getenv("WW_VALUE_CALLS_VM") != nullptr;
+    return vm;
+}
 bool nativeCallsOn();  // (below: whether the SSA tier makes calls itself, part 6)
 bool bodiesOn();  // (below: whether it puts callees' bodies in place, part 7)
 // FunctionProto::nativeBody's lock: set as a function's whole region is made, read as its callers' are.
@@ -481,7 +498,7 @@ struct Region {
     std::set<int> entries;                     // where the VM comes in
     std::set<int> resumed;                     // of them, those after an island: known only as memory holds them
     // Jumps to one of those, from where to where: a way out that writes the slots back and goes on at that way in, in
-    // native code (Exit::toEntry). returnsWithoutLeaving follows them under WW_FOLLOW_JUMPS_IN=1 (2026-12-05 trial,
+    // native code (Exit::toEntry). returnsWithoutLeaving follows them unless WW_FOLLOW_JUMPS_IN=0 (2026-12-05 trial, on since 2026-12-07,
     // toww's checkSmcBefore: the end of `lineList.mayHaveCode(addr)`'s body put in place jumps past its call, the VM's,
     // where the two ways meet, a way in).
     std::multimap<int, int> jumpsIn;
@@ -642,8 +659,9 @@ struct Region {
     }
     // Whether the frame's slot holds a list kept as values, or packed ints, floats or bools any of
     // which may be null, where the region is made: what idxv reads (2026-11-16).
-    bool frameValues(int slot) const {
-        const NativeSeen::List* l = listOf(frameAt(slot));
+    bool frameValues(int slot) const { return valuesList(frameAt(slot)); }
+    bool valuesList(const Value* v) const {
+        const NativeSeen::List* l = listOf(v);
         if (l == nullptr) return false;
         if (!l->packed) return true;
         return l->store == ListStore::Ints || l->store == ListStore::Floats || l->store == ListStore::Bools;
@@ -661,6 +679,17 @@ struct Region {
             return t == slot && ins[static_cast<size_t>(j)].op == Op::GetLocal ? u16(ins[static_cast<size_t>(j)], 0) : -1;
         }
         return -1;
+    }
+    // So for a global (R_GET_GLOBAL into the slot): what the global holds as the region is made, or null (2026-12-07:
+    // bench/colors_classes.ww's `pixels[i] = pixels[i].blend(...)`, its list a global read before the VM's call).
+    const Value* pushedGlobal(int i, int slot) const {
+        for (int j = i - 1; j >= 0 && j >= i - 32; j--) {
+            const int t = topAt(j);
+            if (t < 0 || t > slot) continue;
+            const Ins& x = ins[static_cast<size_t>(j)];
+            return t == slot && x.op == Op::RGetGlobal && u8(x, 0) == slot ? globalSeen(u16(x, 3)) : nullptr;
+        }
+        return nullptr;
     }
     // (What the region knows the slot holds first: a global read, 2026-11-16.)
     bool frameMapOrSet(const State& s, int slot) const {
@@ -697,6 +726,13 @@ struct Region {
     bool frameBools(int slot) const {
         const NativeSeen::List* l = listOf(frameAt(slot));
         return l != nullptr && l->packed && l->store == ListStore::Bools && !l->nullable;
+    }
+    // Whether the frame's slot holds a packed list of ints, floats or bools, none null and none narrowed (2026-12-07:
+    // added to by pushv, which checks the list and the item each time).
+    bool framePlainPacked(int slot) const {
+        const NativeSeen::List* l = listOf(frameAt(slot));
+        return l != nullptr && l->packed && !l->nullable && l->narrow == Narrow::None &&
+               (l->store == ListStore::Ints || l->store == ListStore::Floats || l->store == ListStore::Bools);
     }
     // What the list in a field holds, where the region is made: the field of the object in slot
     // `objSlot` (as the frame holds it) where the place's cache says, if the cache saw that
@@ -867,6 +903,11 @@ struct Region {
             classes.push_back(asInstance(*v)->cls);
         } else if (const ObjClass* declared = paramClass(s, ops.f); declared != nullptr) {
             classes.push_back(declared);
+        } else if (const ObjClass* const held = valueClass(s, ops.f); held != nullptr && held->isValue && held->smallId == 0 && !valueCallsVm()) {
+            // A value of a value type where it is kept (2026-12-07: `for (p in ps) { p.step(...) }`, its variable the list's
+            // item, a Ref): its type's method, called as an object's is (CallInfo::valueClass). Before, the VM's call, the
+            // loop the VM's and each call a way into the method's native code and out. WW_VALUE_CALLS_VM=1: as before.
+            classes.push_back(held);
         }
         static const bool traceCalls = std::getenv("WW_TRACE_CALLS") != nullptr;
         if (traceCalls) {
@@ -1249,6 +1290,7 @@ struct Region {
         checks.into(*call);
         call->closure = closure;
         call->cls = cls;
+        call->valueClass = cls != nullptr && cls->isValue;
         call->byProto = plannedByProto;
         call->proto = closure->proto;
         call->code = &p.nativeCallCode;
@@ -1459,13 +1501,23 @@ struct Region {
             return nullptr;
         const ValueLayout* const layout = cls->layout.load(std::memory_order_acquire);
         if (layout == nullptr || layout->size > 8) return nullptr;
-        for (int k = 0; k < argc; k++) {
-            const ValueField* field = headerFieldOf(cls, layout, k);
-            if (field == nullptr || field->kind != ValueField::Narrow || field->narrow != Narrow::Byte) return nullptr;
-        }
+        if (!smallOfInt(cls, layout, argc))
+            for (int k = 0; k < argc; k++) {
+                const ValueField* field = headerFieldOf(cls, layout, k);
+                if (field == nullptr || field->kind != ValueField::Narrow || field->narrow != Narrow::Byte) return nullptr;
+            }
         for (int back = 1; back <= 2 && i - back >= 0; back++)
             if (ins[static_cast<size_t>(i - back)].op == Op::WithTypes) return nullptr;
         return cls;
+    }
+    // Whether a small value type is one int, its 8 bytes the value's own (2026-12-07: `Rgba(argb)` of
+    // bench/colors_values.ww, made at each pixel's blend), made from it as a byte-field one is from its
+    // bytes (mksm, addsm), unless WW_SMALL_INT_VM=1.
+    bool smallOfInt(const ObjClass* cls, const ValueLayout* layout, int argc) const {
+        static const bool vm = std::getenv("WW_SMALL_INT_VM") != nullptr;
+        if (vm || argc != 1 || layout == nullptr || layout->size != 8) return false;
+        const ValueField* field = headerFieldOf(cls, layout, 0);
+        return field != nullptr && field->kind == ValueField::Int && field->offset == 0;
     }
     // The class an RCall at `i` makes a value of in a box from its header alone (2026-11-15:
     // `Rect(x, y, w, h)`), where slot `callee` holds it as the region is made: a value type kept
@@ -1494,6 +1546,27 @@ struct Region {
             return nullptr;
         const ValueLayout* const layout = cls->layout.load(std::memory_order_acquire);
         if (layout == nullptr || (place >= 0 && layout->size > ObjPlace::kBytes)) return nullptr;
+        for (int k = 0; k < argc; k++) {
+            const ValueField* field = headerFieldOf(cls, layout, k);
+            if (field == nullptr || !(field->kind == ValueField::Int || field->kind == ValueField::Float ||
+                                      (field->kind == ValueField::Narrow && field->narrow == Narrow::Byte)))
+                return nullptr;
+        }
+        return cls;
+    }
+    // The class an ADD_NEW of `argc` parts adds a value of at the end of a list where it is not small (addroom, 2026-12-07):
+    // a value type in slot `callee` as the region is made, made from its header, each field an int, a float or a byte,
+    // as boxedClass asks; null for anything else (and with WW_ADD_NEW_SMALL_ONLY=1).
+    const ObjClass* addedValue(const State& s, int callee, int argc) const {
+        static const bool smallOnly = std::getenv("WW_ADD_NEW_SMALL_ONLY") != nullptr;
+        const Value* const v = smallOnly ? nullptr : knownValue(s, callee);
+        if (v == nullptr || !v->isObjType(ObjType::Class)) return nullptr;
+        const ObjClass* const cls = asClass(*v);
+        if (!cls->isValue || !cls->madeFromHeader || cls->staticInit != nullptr || cls->fieldTypesMaker != nullptr || cls->isAbstract || cls->isInterface ||
+            cls->enumSealed || cls->components.size() != static_cast<size_t>(argc) || argc == 0)
+            return nullptr;
+        const ValueLayout* const layout = cls->layout.load(std::memory_order_acquire);
+        if (layout == nullptr) return nullptr;
         for (int k = 0; k < argc; k++) {
             const ValueField* field = headerFieldOf(cls, layout, k);
             if (field == nullptr || !(field->kind == ValueField::Int || field->kind == ValueField::Float ||
@@ -2759,7 +2832,15 @@ struct Region {
             Result out;
             out.island = true;
             out.fallsThrough = false;
-            out.exits.push_back(ExitPoint{x.at, start, {}, {}, false, -1});
+            // The VM's call right after a WITH_FRAME_DESTINATION the region left out (0.9.5234): the VM goes on from
+            // that instead, so the call is given its place as before (bench/layout_values.ww's Node.sizes, which left at
+            // its call of Sizes(...) and, given no place, made its value elsewhere: 7% slower). The step changes nothing
+            // the region holds, so the state here is the state there.
+            uint32_t from = x.at;
+            if (i > 0 && !frameDestinationVm() && ins[static_cast<size_t>(i - 1)].op == Op::WithFrameDestination &&
+                ins[static_cast<size_t>(i - 1)].next == x.at && !jumpedTo(i))
+                from = ins[static_cast<size_t>(i - 1)].at;
+            out.exits.push_back(ExitPoint{from, start, {}, {}, false, -1});
             out.ops.push_back(LOp{});
             out.ops.back().stem = "jump";
             out.ops.back().jumpExit = 0;
@@ -2804,6 +2885,43 @@ struct Region {
         check.ki = static_cast<int64_t>(reinterpret_cast<intptr_t>(classOf(self)));
         check.ret = static_cast<int64_t>(tableKeysChanged.load(std::memory_order_relaxed));
         c.leaves(check);
+    }
+    // A small value's bytes (madeValue's class) in a register, from its parts (`arg(k)`: a slot, or a constant's number):
+    // the one int itself, read as an int (checked where the region only guesses it), or the bytes put together.
+    template <typename Arg>
+    Reg smallBits(Ctx& c, const ObjClass* cls, int argc, Arg arg) {
+        const ValueLayout* const layout = cls->layout.load(std::memory_order_acquire);
+        const Reg acc{kScratchI, CI};
+        if (smallOfInt(cls, layout, argc)) {
+            const auto [xk, isConstant] = arg(0);
+            if (!isConstant) return c.number(xk, CI, true);
+            const Value& v = constant(xk);
+            if (!v.isInt()) island();
+            c.op("setik", {acc}, {}, {acc}).ki = v.as.i;
+            return acc;
+        }
+        uint64_t bits = 0;
+        std::vector<std::pair<Reg, int>> parts;  // a byte's register, and its offset
+        for (int k = 0; k < argc; k++) {
+            const ValueField* field = headerFieldOf(cls, layout, k);
+            if (field == nullptr) island();
+            const auto [xk, isConstant] = arg(k);
+            if (isConstant) {
+                const int64_t v = c.intConstant(xk);
+                if (v < 0 || v > 255) island();
+                bits |= static_cast<uint64_t>(v) << (8 * field->offset);
+            } else {
+                // A byte; or a whole number of a list (an item of bytes, mapChannels' table
+                // read, 2026-11-13), checked to be one first, the VM's where it is not.
+                if (c.s.kind(xk).bits != kByte && c.s.kind(xk).bits != kWhole) island();
+                const Reg part = c.read(xk, CI, false);
+                if (c.s.kind(xk).bits == kWhole) c.leaves(c.op("chkbyte", {part}, {part}));
+                parts.emplace_back(part, static_cast<int>(field->offset));
+            }
+        }
+        c.op("setik", {acc}, {}, {acc}).ki = static_cast<int64_t>(bits);
+        for (const auto& [reg, offset] : parts) c.op("packb", {acc, reg}, {acc, reg}, {acc}).ki = 8 * offset;
+        return acc;
     }
     // The object made in slot `a` (emitter plan part 8): each argument read as its field's kind, the object
     // made (mkobj: the VM's where a collection is due), its arguments' fields written into it.
@@ -2892,6 +3010,14 @@ struct Region {
             l.ki = static_cast<int64_t>(g.field->offset) - static_cast<int64_t>(layout::kValueData);
         }
     }
+    // Whether the call at `i` comes right after a WITH_FRAME_DESTINATION native code left out, in a function given a place
+    // for its result (0.9.5234): what it makes, made in that place (mkdest), unless WW_DEST_VALUES_VM=1, where the
+    // WITH_FRAME_DESTINATION before a value made in a box is the VM's (the trial before mkdest).
+    bool afterFrameDestination(int i) const {
+        return i > 0 && !frameDestinationVm() && !destValuesVm() && (f.typeArgs & kTakesDestination) != 0 &&
+               ins[static_cast<size_t>(i - 1)].op == Op::WithFrameDestination && ins[static_cast<size_t>(i - 1)].next == ins[static_cast<size_t>(i)].at &&
+               !const_cast<Region*>(this)->jumpedTo(i);
+    }
     template <typename Arg>
     void makeValue(Ctx& c, const ObjClass* boxed, int place, int a, int callee, int argc, Arg arg) {
         State& s = c.s;
@@ -2925,11 +3051,14 @@ struct Region {
         // The callee's slot (where the value goes) as it was on the step's way out, where the
         // VM, making it again, reads the class.
         c.writeMemoryLater(a);
-        LOp& made = c.op(place >= 0 ? "mkplace" : "mkbox");
+        // Right after a WITH_FRAME_DESTINATION left out, in a function given a place for its result: made there (mkdest,
+        // 0.9.5234), as the VM makes it, or in a box where the place cannot take it.
+        const bool toDest = place < 0 && afterFrameDestination(c.i);
+        LOp& made = c.op(toDest ? "mkdest" : place >= 0 ? "mkplace" : "mkbox");
         made.slot = callee;
         made.slot2 = a;
         made.ki = static_cast<int64_t>(reinterpret_cast<intptr_t>(boxed));
-        made.ret = place;
+        made.ret = toDest ? static_cast<int64_t>(layout->size) : place;
         c.leaves(made);
         c.write(a, K{kMem});
         for (const Part& p : parts) {
@@ -2940,7 +3069,7 @@ struct Region {
                 if (isFloat) c.op("setfk", {r}, {}, {r}).kf = p.value.as.d;
                 else c.op("setik", {r}, {}, {r}).ki = p.value.as.i;
             }
-            LOp& l = c.op(isFloat ? "boxf" : isByte ? "boxb" : "boxi", {r}, {r});
+            LOp& l = c.op(toDest ? (isFloat ? "dstf" : isByte ? "dstb" : "dsti") : isFloat ? "boxf" : isByte ? "boxb" : "boxi", {r}, {r});
             l.slot = a;
             l.ki = static_cast<int64_t>(p.field->offset);
         }
@@ -3049,6 +3178,24 @@ struct Region {
                 const int to = x.op == Op::MoveS ? u8(x, 0) : s.top;
                 move(c, from, to);
                 if (x.op == Op::GetLocal) s.top++;
+                c.fall(s);
+                return;
+            }
+            case Op::PlaceLocal: {  // u16 slot -> [the slot's place]
+                // A for loop's variable over a list of values (`for (p in ps) { p.step(...) }`), whose place is
+                // the item itself, a Ref (2026-12-07): the Ref copied, as the VM's quick way; the step checks
+                // it is one into a list or an object, else the VM's, which works out any other place. Before,
+                // the VM's at each item: the whole loop left to the VM, its call into `step`'s native code a way
+                // in and out each time. WW_PLACE_LOCAL_VM=1: the VM's, as before.
+                static const bool placeLocalVm = std::getenv("WW_PLACE_LOCAL_VM") != nullptr;
+                if (placeLocalVm) island();
+                const int from = c.objectSlot(u16(x, 0));
+                if (valueClass(s, from) == nullptr || !inMemory(s.kind(from)) && s.kind(from).bits != kEntry) island();
+                LOp& l = c.op("isplace");
+                l.slot = from;
+                c.leaves(l);  // (a frame's variable's place, `var c = Cell(...); c.bump(1)`, is the VM's cold way: a miss)
+                move(c, from, s.top);
+                s.top++;
                 c.fall(s);
                 return;
             }
@@ -3170,36 +3317,64 @@ struct Region {
                 // header's bytes (as RCall's mksm), added at the end of the list (addsm), true
                 // where the list was, and on at the target; a list with no room left the VM's
                 // (no miss: it makes room), anything else the VM's, the call and the add made.
+                // (And, 2026-12-07, a small value of one int, `Rgba(argb)`; and any other value made from its header of
+                // ints, floats and bytes, any width, `pts.add(Point(x, y))`, bench/points_values.ww's and particles.ww's
+                // lists made a million times round: its parts read first, checked, then room at the end (addroom), each
+                // field written there, the item counted (itemdone); WW_ADD_NEW_SMALL_ONLY=1, the VM's as before.)
                 const int argc = u8(x, 0), top = s.top, at = top - argc - 2, callee = top - argc - 1;
                 if (at < 0) island();
                 const ObjClass* const cls = madeValue(s, callee, argc, c.i);
-                if (cls == nullptr) island();
-                const ValueLayout* const layout = cls->layout.load(std::memory_order_acquire);
-                std::vector<std::pair<Reg, int>> parts;
-                for (int k = 0; k < argc; k++) {
-                    const ValueField* field = headerFieldOf(cls, layout, k);
-                    const int xk = callee + 1 + k;
-                    if (field == nullptr || (s.kind(xk).bits != kByte && s.kind(xk).bits != kWhole)) island();
-                    const Reg part = c.read(xk, CI, false);
-                    if (s.kind(xk).bits == kWhole) c.leaves(c.op("chkbyte", {part}, {part}));
-                    parts.emplace_back(part, static_cast<int>(field->offset));
-                }
+                const ObjClass* const wide = cls != nullptr ? nullptr : addedValue(s, callee, argc);
+                if (cls == nullptr && wide == nullptr) island();
                 const int list = c.objectSlot(at);
                 // The list the frame holds as the region is made: one of another class's items
                 // would leave every time (a miss each): the VM's at once. One that may hold null is added to, 2026-11-16.
                 if (const Value* const held = frameAt(list)) {
                     const NativeSeen::List* const l = listOf(*held);
-                    if (l == nullptr || l->store != ListStore::Items || l->itemClass != cls) island();
+                    if (l == nullptr || l->store != ListStore::Items || l->itemClass != (cls != nullptr ? cls : wide)) island();
                 }
-                const Reg acc{kScratchI, CI};
-                c.op("setik", {acc}, {}, {acc}).ki = 0;
-                for (const auto& [reg, offset] : parts) c.op("packb", {acc, reg}, {acc, reg}, {acc}).ki = 8 * offset;
-                LOp& l = c.op("addsm", {acc}, {acc});
-                l.slot = list;
-                l.slot2 = c.objectSlot(callee);
-                l.ki = static_cast<int64_t>(reinterpret_cast<intptr_t>(cls));
-                l.jumpExit = c.exitHere();  // no room: the VM's, no miss
-                c.leaves(l);
+                if (wide != nullptr) {
+                    const ValueLayout* const layout = wide->layout.load(std::memory_order_acquire);
+                    struct Part {
+                        Reg reg;
+                        uint32_t offset;
+                        ValueField::Kind kind;
+                    };
+                    std::vector<Part> parts;
+                    for (int k = 0; k < argc; k++) {
+                        const ValueField* const field = headerFieldOf(wide, layout, k);
+                        const int xk = callee + 1 + k;
+                        if (field->kind == ValueField::Narrow) {
+                            if (s.kind(xk).bits != kByte && s.kind(xk).bits != kWhole) island();
+                            const Reg part = c.read(xk, CI, false);
+                            if (s.kind(xk).bits == kWhole) c.leaves(c.op("chkbyte", {part}, {part}));
+                            parts.push_back(Part{part, field->offset, field->kind});
+                        } else {
+                            const bool isFloat = field->kind == ValueField::Float;
+                            parts.push_back(Part{c.number(xk, isFloat ? CF : CI, !isFloat), field->offset, field->kind});
+                        }
+                    }
+                    LOp& room = c.op("addroom");
+                    room.slot = list;
+                    room.slot2 = c.objectSlot(callee);
+                    room.ki = static_cast<int64_t>(reinterpret_cast<intptr_t>(wide));
+                    room.jumpExit = c.exitHere();  // no room: the VM's, no miss
+                    c.leaves(room);
+                    for (const Part& p : parts) {
+                        LOp& w = c.op(p.kind == ValueField::Float ? "itemf" : p.kind == ValueField::Narrow ? "itemb" : "itemi", {p.reg}, {p.reg});
+                        w.slot = list;
+                        w.ki = static_cast<int64_t>(p.offset);
+                    }
+                    c.op("itemdone").slot = list;
+                } else {
+                    const Reg acc = smallBits(c, cls, argc, [&](int k) { return std::pair<int, bool>(callee + 1 + k, false); });
+                    LOp& l = c.op("addsm", {acc}, {acc});
+                    l.slot = list;
+                    l.slot2 = c.objectSlot(callee);
+                    l.ki = static_cast<int64_t>(reinterpret_cast<intptr_t>(cls));
+                    l.jumpExit = c.exitHere();  // no room: the VM's, no miss
+                    c.leaves(l);
+                }
                 // True where the list was on the stack, as ADD_NEW leaves it (written after the
                 // step's ways out, where the VM is given the list there, a copy made as it leaves).
                 c.writeMemory(at);
@@ -3216,6 +3391,30 @@ struct Region {
                 // does not, makes it elsewhere and SetPlace copies it in, the same value.
                 c.fall(s);
                 return;
+            case Op::WithFrameDestination: {
+                // The frame's place for its result given on to the call after (2026-12-07: `return Rgba(...)` in
+                // bench/colors_values.ww's Rgba.blend, which left here at each pixel): left out. A value the region makes
+                // goes where it makes it and is given back from there, as the VM's own does for a function that takes no
+                // place; a call the VM makes, here or past a way out, finds no place given (every call takes the one
+                // pending and leaves none) and makes its value where it likes, which the caller then stores. The same
+                // value either way. Where that call is the VM's, its way out goes back to here (transfer's island), so
+                // the VM gives it the place. WW_FRAME_DESTINATION_VM=1: the VM's, as before.
+                if (frameDestinationVm()) island();
+                // A value kept in a box made by the call after, in a function given a place (bench/bounce_moved.ww's
+                // `return Ball(nx, ny, ndx, ndy, radius)`, five floats, into the list's item replaceAll gives): made in
+                // that place by native code (makeValue's mkdest), as the VM makes it; in a box, Ball.moved took twice as
+                // long. With WW_DEST_VALUES_VM=1, this the VM's, which makes it there (a way out each call: slower than
+                // the VM's whole function).
+                if ((f.typeArgs & kTakesDestination) != 0 && static_cast<size_t>(c.i + 1) < ins.size() && destValuesVm()) {
+                    const Ins& next = ins[static_cast<size_t>(c.i + 1)];
+                    int place = -1;
+                    CallOps ops;
+                    if (next.op == Op::RCall && boxedValue(s, c.objectSlot(u8(next, 1)), u8(next, 4), c.i + 1, place) != nullptr) island();
+                    if (next.op == Op::Call && stackCall(s, next, ops) && boxedValue(s, c.objectSlot(ops.f), ops.argc, c.i + 1, place) != nullptr) island();
+                }
+                c.fall(s);
+                return;
+            }
             case Op::SetPlace: {  // u16 slot, u8 place: the variable holds what was made in its place
                 const int slot = u16(x, 0), top = s.top - 1;
                 // Only right after a call the region made its value for in a place (mkplace,
@@ -3380,11 +3579,30 @@ struct Region {
                 int cls = useClass(c.i, a, u8(x, 3));
                 if (cls < 0) cls = useClass(c.i, a, u8(x, 3), 0, true);
                 if (cls < 0) cls = frameClass(list);
+                if (static const bool traceIdxv = std::getenv("WW_TRACE_IDXV") != nullptr; traceIdxv)
+                    std::fprintf(stderr, "geti %s at %u: cls %d use %d guess %d frame %d lowering %d\n", f.name.c_str(), x.at, cls, useClass(c.i, a, u8(x, 3)),
+                                 useClass(c.i, a, u8(x, 3), 0, true), frameClass(list), c.lowering ? 1 : 0);
                 if (cls < 0) {
                     // A list kept as values, or of ints, floats or bools any of which may be null,
                     // as the frame's is (2026-11-16: `val n = ints[i]` of a List<int?>): the item
                     // as a value, in memory (idxv; the step checks the list).
-                    if (!frameValues(list)) island();
+                    // (So too a list the region knows, as it was where the region was made: one read from a field
+                    // of an object, or a global's, unless WW_IDXV_FRAME_ONLY, or WW_IDXV_GLOBALS=0 for a field's alone.
+                    // 2026-12-07: toww's RanCode.startCovering, `pages[addr >>> 12] == null` of a List<Bytes?>, the VM's on
+                    // every guest memory write that changes a byte. A global's, since setg and setv (the same day):
+                    // bench/colors_classes.ww's top-level `pixels[i] = pixels[i].blend(palette[...], 64)` 0.493 s -> 0.249 s, points_classes'
+                    // `sum += pts[i].x + pts[i].y` 11% faster; before setg that loop's region left at `sum`'s SET_GLOBAL
+                    // each round, 5% slower than the VM.)
+                    static const bool frameOnly = std::getenv("WW_IDXV_FRAME_ONLY") != nullptr;
+                    const Fact* const known = factOf(s, list);
+                    static const bool globalsToo = native::onUnlessZero("WW_IDXV_GLOBALS");
+                    const bool fromField = known != nullptr && (known->from >= 0 || globalsToo) && known->hasObject && valuesList(&known->object);
+                    if (!frameValues(list) && (frameOnly || !fromField)) island();
+                    // (Not a slot a field's list of ints or floats is read into anywhere in the loop (fieldLists): the analysis,
+                    // which fills fieldLists as it goes, may have read this item as a number in a register where the slot then held
+                    // one kind only, and the lowering starts the next instruction from that. 2026-12-07: std's __colorScaled,
+                    // `across.index[t]` and `across.weight[t]` into one slot, stored the item read before; tests/picture_ops.ww.)
+                    if (fieldLists.count(list) != 0) island();
                     c.writeMemoryLater(a);
                     LOp* l;
                     if (x.op == Op::RGetIndexSK) {
@@ -3393,6 +3611,10 @@ struct Region {
                     } else {
                         const Reg index = c.read(u8(x, 2), CI, true);
                         l = &c.op("idxv", {index}, {index});
+                    }
+                    if (static const bool traceIdxv = std::getenv("WW_TRACE_IDXV") != nullptr; traceIdxv) {
+                        const K lk = s.kind(list);
+                        std::fprintf(stderr, "idxv %s at %u: list %d bits %x src %d frame %d from %d\n", f.name.c_str(), x.at, list, static_cast<unsigned>(lk.bits), lk.src, frameValues(list) ? 1 : 0, known != nullptr ? known->from : -9);
                     }
                     l->slot = list;
                     l->slot2 = a;
@@ -3561,29 +3783,7 @@ struct Region {
                     c.fall(s);
                     return;
                 }
-                const ValueLayout* const layout = cls->layout.load(std::memory_order_acquire);
-                uint64_t constant = 0;
-                std::vector<std::pair<Reg, int>> parts;  // a byte's register, and its offset
-                for (int k = 0; k < argc; k++) {
-                    const ValueField* field = headerFieldOf(cls, layout, k);
-                    if (field == nullptr) island();
-                    const int xk = u8(x, 6 + k);
-                    if (flags & (1 << k)) {
-                        const int64_t v = c.intConstant(xk);
-                        if (v < 0 || v > 255) island();
-                        constant |= static_cast<uint64_t>(v) << (8 * field->offset);
-                    } else {
-                        // A byte; or a whole number of a list (an item of bytes, mapChannels' table
-                        // read, 2026-11-13), checked to be one first, the VM's where it is not.
-                        if (s.kind(xk).bits != kByte && s.kind(xk).bits != kWhole) island();
-                        const Reg part = c.read(xk, CI, false);
-                        if (s.kind(xk).bits == kWhole) c.leaves(c.op("chkbyte", {part}, {part}));
-                        parts.emplace_back(part, static_cast<int>(field->offset));
-                    }
-                }
-                const Reg acc{kScratchI, CI};
-                c.op("setik", {acc}, {}, {acc}).ki = static_cast<int64_t>(constant);
-                for (const auto& [reg, offset] : parts) c.op("packb", {acc, reg}, {acc, reg}, {acc}).ki = 8 * offset;
+                const Reg acc = smallBits(c, cls, argc, [&](int k) { return std::pair<int, bool>(u8(x, 6 + k), (flags & (1 << k)) != 0); });
                 c.writeMemoryLater(a);
                 LOp& l = c.op("mksm", {acc}, {acc});
                 l.slot = callee;
@@ -3690,9 +3890,13 @@ struct Region {
                 // A list that may hold null (2026-11-16): the steps add to it where its bits have
                 // room (coverNulls keeps a word for each item its block has room for); a value
                 // that may be null, to a list of ints, floats or bools, added from its slot (pushv).
+                // (Or a packed list of ints, floats or bools none null, where the frame holds one, 2026-12-07: toww's
+                // `List<bool>(1 << 20) { false }`, its `false` a slot the region holds in memory, added by pusho, which leaves
+                // a packed list's add to the VM: a million ways out as toww starts. WW_PUSHV_NULLABLE_ONLY=1: as before.)
+                static const bool pushvNullableOnly = std::getenv("WW_PUSHV_NULLABLE_ONLY") != nullptr;
                 const int xk = u8(x, 6);
                 if (const uint16_t w = static_cast<uint16_t>(s.kind(xk).bits & ~kEntry);
-                    !(flags & 1) && frameNullable(list) && w != kInt && w != kFloat && w != kByte && w != kWhole && valueClass(s, xk) == nullptr) {
+                    !(flags & 1) && (frameNullable(list) || (!pushvNullableOnly && framePlainPacked(list))) && w != kInt && w != kFloat && w != kByte && w != kWhole && valueClass(s, xk) == nullptr) {
                     const int valueSlot = c.objectSlot(xk);
                     if (a > 0xFFFF || valueSlot > 0xFFFFFF) island();
                     const K before = s.kind(a);
@@ -4444,6 +4648,9 @@ struct Region {
                     // is (2026-11-16: `ints[i] = null`): the item's bit set (setnullat).
                     int root = list;
                     if (const K lk = s.kind(list); (lk.bits & ~kCopies) == 0 && lk.src >= 0) root = lk.src;
+                    if (static const bool traceIdxv = std::getenv("WW_TRACE_IDXV") != nullptr; traceIdxv)
+                        std::fprintf(stderr, "setnull %s at %u: value %d bits %x nullable %d values %d\n", f.name.c_str(), x.at, top - 1,
+                                     static_cast<unsigned>(s.kind(top - 1).bits), frameNullable(root) ? 1 : 0, frameValues(root) ? 1 : 0);
                     if (!frameNullable(root)) island();
                     const Reg index = c.read(top - 2, CI, true);
                     LOp& l = c.op("setnullat", {index}, {index});
@@ -4456,6 +4663,8 @@ struct Region {
                 }
                 const Reg index = c.read(top - 2, CI, true);
                 const K v = s.kind(top - 1);
+                if (static const bool traceIdxv = std::getenv("WW_TRACE_IDXV") != nullptr; traceIdxv)
+                    std::fprintf(stderr, "seti %s at %u: value %d bits %x src %d lowering %d\n", f.name.c_str(), x.at, top - 1, static_cast<unsigned>(v.bits), v.src, c.lowering ? 1 : 0);
                 // (A whole number read from a list, an int or a byte, goes as an int: into bytes
                 // where it is from 0 to 255, into a list of ints as the int it is; so does an int on
                 // one way and such a number on another, 2026-11-15: union-find's root, the pixel
@@ -4471,6 +4680,24 @@ struct Region {
                     if (const K lk = s.kind(list); (lk.bits & ~kCopies) == 0 && lk.src >= 0) root = lk.src;
                     const int cls = frameClass(root);
                     const K vk = s.kind(top - 1);
+                    // (Into a list kept as values, as the frame's or one the region read held it, anything, written whole as the
+                    // VM's listSet does (setv; the step checks the list is its core's own, not frozen, not the section's, the item
+                    // in range, the value no Ref), unless WW_SETV_OFF=1. 2026-12-07: bench/colors_classes.ww's `pixels[i] =
+                    // pixels[i].blend(...)`, the VM's, its loop's region left there each round. Not a slot a field's list of ints or
+                    // floats is read into anywhere in the loop: the analysis may have planned it typed, as idxv's note says.)
+                    static const bool setvOff = std::getenv("WW_SETV_OFF") != nullptr;
+                    if (cls < 0 && !setvOff && fieldLists.count(root) == 0 && fieldLists.count(list) == 0 &&
+                        (frameValues(root) || valuesList(knownValue(s, list)) || valuesList(pushedGlobal(c.i, list)))) {
+                        const int valueSlot = memorySlot(c, top - 1);
+                        LOp& l = c.op("setv", {index}, {index});
+                        l.slot = list;
+                        l.slot2 = valueSlot;
+                        c.leaves(l);
+                        move(c, top - 1, top - 3);
+                        s.top = top - 2;
+                        c.fall(s);
+                        return;
+                    }
                     if (cls < 0 || !(vk.bits == kEntry || inMemory(vk) || ((vk.bits & ~kCopies) == 0 && vk.src >= 0))) island();
                     value = c.number(top - 1, static_cast<Cls>(cls), cls == CI);
                     stem = cls == CF ? "setf" : "setwi";
@@ -4483,6 +4710,24 @@ struct Region {
                 if (!(resultReg == value)) c.op(value.cls == CF ? "movf" : "movi", {resultReg, value}, {value}, {resultReg});
                 c.write(top - 3, value.cls == CF ? K{kFloat} : result);
                 s.top = top - 2;
+                c.fall(s);
+                return;
+            }
+            case Op::SetGlobal: {  // u16 global: the global = the value on top, which stays there
+                // An int, a float or a bool written to a global declared none, int, float, Number or bool (setg: on core 0,
+                // the global holding one of the same kind, so defined and of a type that takes it; anything else the VM's),
+                // unless WW_SETG_OFF=1. 2026-12-07: bench/points_classes.ww's top-level `sum += pts[i].x + pts[i].y` and
+                // `walked += p.x - p.y`, their loops' regions left at each round's SET_GLOBAL.
+                static const bool off = std::getenv("WW_SETG_OFF") != nullptr;
+                const int k = u16(x, 0);
+                if (off || seen == nullptr || static_cast<size_t>(k) >= seen->globalTypes.size() || s.top < 1) island();
+                const uint8_t type = seen->globalTypes[static_cast<size_t>(k)] & kTypeMask;
+                if (!(type == 0 || type == kTypeInt || type == kTypeFloat || type == kTypeNumber || type == kTypeBool)) island();
+                const int valueSlot = memorySlot(c, s.top - 1);
+                LOp& l = c.op("setg");
+                l.slot = valueSlot;
+                l.ki = k;
+                c.leaves(l);
                 c.fall(s);
                 return;
             }
@@ -4727,6 +4972,55 @@ struct Region {
                 const int64_t cache = cacheAddress(u16(x, 5));
                 Reg value{};
                 K kind;
+                // A field of a value of a value type written through a Ref (0.9.5234: `x += dx` in bench/particles.ww's
+                // mutating Particle.step, `this` a Ref to its list's item, planned as an object's field and so leaving
+                // here at every call): an int, a float or a byte field, not a val, given a value of just that kind,
+                // written in place (setvp{i,f,b}: a list's item its core may change, or of the band lent to it in a
+                // parallel section, or a frame's place), as the VM's writeValueField writes it; anything else the
+                // VM's. (Opt-in at first: a short mutating method made native so (Particle.step) was entered from the VM at
+                // each call where its caller was the VM's, which cost more than the VM's running it (10 million calls 0.83 s to
+                // 0.89). Since 2026-12-07 such callers are native too, a loop with PLACE_LOCAL, a list's forEach and a parallel
+                // stream's (__parallelEach), and the calls native code's: on, 0.84 s to 0.29. WW_SET_VALUE_FIELDS_VM=1: the VM's.)
+                static const bool setValueFields = std::getenv("WW_SET_VALUE_FIELDS_VM") == nullptr;
+                if (const ObjClass* const vcls = !setValueFields ? nullptr : valueClass(s, obj)) {
+                    if (const Value* const held = frameAt(obj); held != nullptr && held->isSmall()) island();  // (a copy: the VM's)
+                    const ObjString* const name = slowName(i32(x, 7), true);
+                    const ValueLayout* const layout = vcls->layout.load(std::memory_order_acquire);
+                    if (name == nullptr || layout == nullptr) island();
+                    size_t k = 0;
+                    while (k < layout->fields.size() && !(layout->fields[k].name != nullptr && layout->fields[k].name->utf8() == name->utf8())) k++;
+                    if (k >= layout->fields.size() || k >= vcls->declared.size() || vcls->declared[k].isVal) island();
+                    const ValueField& field = layout->fields[k];
+                    const bool isByte = field.kind == ValueField::Narrow && field.narrow == Narrow::Byte;
+                    if (!isByte && field.kind != ValueField::Int && field.kind != ValueField::Float) island();
+                    const uint16_t want = field.kind == ValueField::Float ? kFloat : isByte ? kByte : kInt;
+                    if (x.op == Op::RSetPropSK) {
+                        const Value& v = constant(u8(x, 2));
+                        if (want == kFloat && v.isFloat()) {
+                            value = Reg{kScratchF, CF};
+                            c.op("setfk", {value}, {}, {value}).kf = v.as.d;
+                        } else if (want == kInt && v.isInt()) {
+                            value = Reg{kScratchI, CI};
+                            c.op("setik", {value}, {}, {value}).ki = v.as.i;
+                        } else {
+                            island();
+                        }
+                    } else {
+                        if ((s.kind(u8(x, 2)).bits & ~kEntry) != want) island();
+                        value = c.read(u8(x, 2), want == kFloat ? CF : CI, true);
+                    }
+                    LOp& l = c.op(want == kFloat ? "setvpf" : isByte ? "setvpb" : "setvpi", {value}, {value});
+                    l.slot = obj;
+                    l.slot2 = static_cast<int64_t>(field.offset);
+                    l.ki = static_cast<int64_t>(reinterpret_cast<intptr_t>(vcls));
+                    c.leaves(l);
+                    const Reg result{a, value.cls};
+                    if (!(result == value)) c.op(value.cls == CF ? "movf" : "movi", {result, value}, {value}, {result});
+                    c.write(a, K{want});
+                    s.top = u8(x, 3);
+                    c.fall(s);
+                    return;
+                }
                 if (x.op == Op::RSetPropSK) {
                     const Value& v = constant(u8(x, 2));
                     if (v.isFloat()) {
@@ -4916,6 +5210,35 @@ struct Region {
             }
             case Op::Call: {  // u8 argc: the callee and arguments the top's (2026-12-04: a call R_CALL does not hold, toww's performArith)
                 CallOps ops;
+                // An object of a class made as RCall makes one (2026-12-07: bench/bounce_classes.ww's `Ball(...)` of five
+                // arguments, more than R_CALL holds, left for the VM at each of 200,000 rounds), into the callee's slot,
+                // the top after it; WW_STACK_OBJECTS_VM=1, the VM's as before.
+                static const bool stackObjectsVm = std::getenv("WW_STACK_OBJECTS_VM") != nullptr;
+                if (!stackObjectsVm && stackCall(s, x, ops)) {
+                    const int callee = c.objectSlot(ops.f);
+                    bool later = false;
+                    if (const native::ObjectPlan* const plan = objectMade(s, callee, ops.argc, c.i, later)) {
+                        makeObject(c, plan, ops.f, callee, [&](int k) { return std::pair<int, bool>(ops.x[k], false); });
+                        s.top = ops.f + 1;
+                        c.fall(s);
+                        return;
+                    }
+                    if (later && planning(c.i)) {
+                        likelyCalls.insert(c.i);
+                        topsAfterCalls[c.i + 1] = ops.t;
+                        island();
+                    }
+                    // A value of a value type kept in a box (or a variable's place), made as RCall's makeValue makes one
+                    // (bench/bounce_moved.ww's `return Ball(nx, ny, ndx, ndy, radius)`, five floats, which, once a
+                    // parallel stream's band was read in native code, left Ball.moved at each call).
+                    int place = -1;
+                    if (const ObjClass* const boxed = boxedValue(s, callee, ops.argc, c.i, place)) {
+                        makeValue(c, boxed, place, ops.f, callee, ops.argc, [&](int k) { return std::pair<int, bool>(ops.x[k], false); });
+                        s.top = ops.f + 1;
+                        c.fall(s);
+                        return;
+                    }
+                }
                 if (stackCall(s, x, ops)) {
                     if (planning(c.i))
                         if (const Value* v = valueSeen(s, ops.f); v != nullptr && v->isObjType(ObjType::Closure)) {
@@ -6448,7 +6771,7 @@ struct Region {
             if (look.stem.rfind("look", 0) == 0 && look.stem.rfind("lookp", 0) != 0) ret = 2;
         for (Result& res : results)
             for (LOp& l : res.ops)
-                if (l.stem.rfind("push", 0) == 0 || l.stem == "addsm") l.ret = ret;
+                if (l.stem.rfind("push", 0) == 0 || l.stem == "addsm" || l.stem == "addroom") l.ret = ret;
     }
 
     void lookAtListsOnce() {
@@ -10579,6 +10902,10 @@ struct Region {
             if (i < 0 || i >= static_cast<int>(ins.size()) || seen[static_cast<size_t>(i)]) continue;
             seen[static_cast<size_t>(i)] = true;
             const Result& r = results[static_cast<size_t>(i)];
+            // (WW_WORTH=2: each instruction the way meets, 2026-12-07.)
+            if (static const char* const w = std::getenv("WW_WORTH"); w != nullptr && std::strcmp(w, "2") == 0)
+                std::fprintf(stderr, "worth %s: way at %u %s known %d island %d edges %zu\n", f.name.c_str(), ins[static_cast<size_t>(i)].at,
+                             opName(ins[static_cast<size_t>(i)].op), in[static_cast<size_t>(i)].known ? 1 : 0, r.island ? 1 : 0, r.edges.size());
             if (!in[static_cast<size_t>(i)].known) continue;
             // (A return is the region's way out with its result, which a native caller takes: no leaving.)
             if (ins[static_cast<size_t>(i)].op == Op::Return || ins[static_cast<size_t>(i)].op == Op::ReturnInit) return true;
@@ -10607,7 +10934,7 @@ struct Region {
                 continue;
             }
             for (const Edge& e : r.edges) next.push_back(e.to);
-            static const bool followJumpsIn = std::getenv("WW_FOLLOW_JUMPS_IN") != nullptr;
+            static const bool followJumpsIn = native::onUnlessZero("WW_FOLLOW_JUMPS_IN");  // (on since 2026-12-07)
             if (followJumpsIn)
                 for (auto [from, to] = jumpsIn.equal_range(i); from != to; ++from) next.push_back(from->second);
         }
@@ -11354,6 +11681,7 @@ bool mayDo(Op op) {
         case Op::WithDestinationAt:
         case Op::PlaceIndex:
         case Op::WithPlace:
+        case Op::PlaceLocal:  // (a for loop's variable over a list of values, 2026-12-07)
         case Op::SetPlace:
         case Op::InvokeImplicit:
         case Op::GetImplicit:
@@ -11406,6 +11734,14 @@ bool bodiesOn() {
     }();
     return !off && nativeCallsOn();
 }
+// Whether a trial switch is on for the function: set to 1, for every one; otherwise to names, comma-separated
+// (2026-12-07: WW_HEAD_ANY_CALL and WW_HEAD_IS_EMPTY for toww's memory write chain alone).
+static bool switchFor(const char* value, const std::string& name) {
+    if (value == nullptr) return false;
+    if (std::strcmp(value, "1") == 0) return true;
+    const std::string list = std::string(",") + value + ",";
+    return list.find("," + name + ",") != std::string::npos;
+}
 bool mayDo(const FunctionProto& f, const Ins& x) {
     if (x.op == Op::RInvoke && u8(x, 4) == 1 && u16(x, 10) < f.constants.size()) {
         const Value& name = f.constants[u16(x, 10)];
@@ -11414,8 +11750,8 @@ bool mayDo(const FunctionProto& f, const Ins& x) {
     }
     // (Under WW_HEAD_IS_EMPTY=1, isEmpty and isNotEmpty, a size against 0, so that a function's region may start at one:
     // 2026-12-05 trial, toww's onWatchedWrite, `if memWatches.isEmpty() { return }`; 1.2% slower on toww.)
-    static const bool isEmptyHead = std::getenv("WW_HEAD_IS_EMPTY") != nullptr;
-    if (isEmptyHead && x.op == Op::RInvoke && u8(x, 4) == 0 && u16(x, 10) < f.constants.size()) {
+    static const char* const isEmptyHead = std::getenv("WW_HEAD_IS_EMPTY");
+    if (isEmptyHead != nullptr && switchFor(isEmptyHead, f.name) && x.op == Op::RInvoke && u8(x, 4) == 0 && u16(x, 10) < f.constants.size()) {
         const Value& name = f.constants[u16(x, 10)];
         if (name.isObjType(ObjType::String) && (asString(name)->utf8() == "isEmpty" || asString(name)->utf8() == "isNotEmpty")) return true;
     }
@@ -11520,10 +11856,26 @@ int functionHeadOf(const FunctionProto& f, const std::vector<Ins>& all, const st
             const Ins& x = all[static_cast<size_t>(i)];
             // (WW_HEAD_ANY_CALL=1: any object's method too, 2026-12-05 trial, toww's writeChanged, `vm.checkSmcBefore(idx)`
             // on a field's object; 0.9.5218 measured it 1.4% slower, any call 4.6%.)
-            static const bool anyCall = std::getenv("WW_HEAD_ANY_CALL") != nullptr;
+            static const char* const anyCall = std::getenv("WW_HEAD_ANY_CALL");
+            // (A call on an object the instruction before read from a field of the function's own (R_GET_PROP of slot 0
+            // into the receiver's slot), unless WW_HEAD_FIELD_CALL=0, 2026-12-07: toww's `vm.checkSmcBefore(idx)`,
+            // `ranCode.startCovering(...)`, `memWatches.isEmpty()`, its memory write chain native, +8%. Not any call:
+            // bench/bounce_moved.ww's `replaceAll { it.moved(...) }`, a parameter's, 4% slower, its lambda's region refused.)
+            static const bool fieldCall = native::onUnlessZero("WW_HEAD_FIELD_CALL");
+            auto onOwnField = [&] {
+                if (!fieldCall || i == 0) return false;
+                const Ins& before = all[static_cast<size_t>(i) - 1];
+                return before.op == Op::RGetProp && u8(before, 1) == 0 && u8(before, 0) == u8(x, 1);
+            };
+            // (A method of a value where it is kept, its place pushed just before (PLACE_LOCAL), unless WW_HEAD_PLACE_CALL=0,
+            // 2026-12-07: a parallel stream's `forEach { it.step(...) }`, its lambda no region of its own, a call into the VM
+            // from __parallelEach's native loop at each item. Native code calls a value's method there: CallInfo::valueClass.)
+            static const bool placeCall = native::onUnlessZero("WW_HEAD_PLACE_CALL");
+            const bool onPlace = placeCall && !valueCallsVm() && i > 0 && all[static_cast<size_t>(i) - 1].op == Op::PlaceLocal;
             return mayDo(f, x) ||
                    (x.op == Op::RInvoke && nativeCallsOn() &&
-                    (anyCall || u8(x, 1) == 0 || std::find(classChecked.begin(), classChecked.end(), static_cast<int>(u8(x, 1))) != classChecked.end()));
+                    (switchFor(anyCall, f.name) || u8(x, 1) == 0 || onOwnField() || onPlace ||
+                     std::find(classChecked.begin(), classChecked.end(), static_cast<int>(u8(x, 1))) != classChecked.end()));
         },
         [&](int i) { return endsFunction(all[static_cast<size_t>(i)].op); },
         [&](int i) -> int {
@@ -11697,14 +12049,20 @@ void makeRegionsTimed(FunctionProto& f, const NativeSeen& seen, uint32_t head, s
                 // so a region of its own, which callers call as any function of its prototype (CallInfo::byProto).
                 bool captures = false;
                 for (int i = c.first; i <= c.last; i++) captures = captures || all[static_cast<size_t>(i)].op == Op::RGetUpvalue;
-                const bool ownAfterAll = bodyOnly && captures;
+                // One that makes a call (2026-12-07: a parallel stream's `forEach { it.step(...) }`, its lambda two instructions,
+                // PLACE_LOCAL and the call): its body never put in place either, a body's calls not taken (ssa_inline.cpp), so a
+                // region of its own, else each caller's call of it the VM's. WW_SMALL_CALLERS_BODY_ONLY=1: a body alone, as before.
+                static const bool callersBodyOnly = std::getenv("WW_SMALL_CALLERS_BODY_ONLY") != nullptr;
+                bool calls = false;
+                for (int i = c.first; i <= c.last; i++) calls = calls || all[static_cast<size_t>(i)].op == Op::RInvoke || all[static_cast<size_t>(i)].op == Op::RCall;
+                const bool ownAfterAll = bodyOnly && (captures || (calls && !callersBodyOnly));
                 if (ownAfterAll) bodyOnly = false;
                 if (dumping && bodyOnly)
                     std::fprintf(stderr, "== %s: no region of its own for the function at %u (%d instructions): its body described, for callers\n", f.name.c_str(),
                                  all[static_cast<size_t>(c.first)].at, can);
                 if (dumping && ownAfterAll)
-                    std::fprintf(stderr, "== %s: a region of its own for the small function at %u (%d instructions): it reads what it captures\n", f.name.c_str(),
-                                 all[static_cast<size_t>(c.first)].at, can);
+                    std::fprintf(stderr, "== %s: a region of its own for the small function at %u (%d instructions): it %s\n", f.name.c_str(),
+                                 all[static_cast<size_t>(c.first)].at, can, captures ? "reads what it captures" : "makes a call");
                 if (!bodyOnly && !ownAfterAll) {
                     if (dumping) {
                         std::fprintf(stderr, "== %s: no region for the loop at %u: %d of its instructions the VM's, %d a region's; its first %s; the VM's:", f.name.c_str(),
@@ -11974,6 +12332,14 @@ bool findLoops(FunctionProto& f) {
             if (static_cast<size_t>(fh) + 1 < all.size() && all[static_cast<size_t>(fh)].op == Op::SetTop) fh++;
         }
         const int last = fh >= 0 ? lastOwnWithReturn(f, all, index) : -1;
+        // WW_TRACE_HEADS=Class.method (or *): where its whole region would start, and its first instructions, each a region's
+        // or not (2026-12-07: toww's LineList.mayHaveCode had none, never said why).
+        if (static const char* const heads = std::getenv("WW_TRACE_HEADS"); heads != nullptr && (f.name == heads || std::strcmp(heads, "*") == 0)) {
+            std::fprintf(stderr, "head of %s: %d, last own with a return %d:", f.name.c_str(), fh >= 0 ? static_cast<int>(all[static_cast<size_t>(fh)].at) : -1,
+                         last >= 0 ? static_cast<int>(all[static_cast<size_t>(last)].at) : -1);
+            for (size_t i = 0; i < all.size() && i < 12; i++) std::fprintf(stderr, " %s@%u%s", opName(all[i].op), all[i].at, mayDo(f, all[i]) ? "" : "(VM)");
+            std::fprintf(stderr, "\n");
+        }
         if (fh >= 0 && last > fh) {
             f.nativeCallHead = all[static_cast<size_t>(fh)].at;
             for (int i = fh; i <= last; i++)

@@ -24,6 +24,13 @@ namespace ww {
 
 namespace {
 
+// WW_REF_CACHE_VM=1 (2026-12-07): an R_INVOKE on a value where it is kept looks its method up by name
+// every time, as before, where the place's cache keeps it now.
+bool refCacheVm() {
+    static const bool on = std::getenv("WW_REF_CACHE_VM") != nullptr;
+    return on;
+}
+
 // A method call that missed its cache met an object of the class numbered `id` (emitter plan part
 // 7.1, FunctionProto::callClasses): noted among the call's classes, up to four, and counted; a fifth
 // marks the call as met by many, after which nothing more is noted. Two threads may note at once and
@@ -2086,6 +2093,8 @@ std::vector<std::string> VM::captureTraceFrom(int top) const {
         }
         const CallFrame& f = frames_[static_cast<size_t>(i)];
         const FunctionProto* p = f.closure->proto;
+        // (A parallel section's own loop over a piece's items, __parallelEach since 2026-12-07: not said, as the C++ loop before it was not.)
+        if (p->source == "<std>" && p->name == "__parallelEach") continue;
         size_t offset = static_cast<size_t>(f.ip - p->run.data());
         if (offset > 0) offset--;
         int at = p->runLines[offset];
@@ -2732,7 +2741,7 @@ bool VM::callValue(Value callee, int argc, bool packed) {
                     if (!native->parallelSafe)
                         throw runtimeError(Thrown::IllegalStateException, native->name + "() cannot be used in a parallel section: nothing waits there, and what the " +
                                            "whole program has one of is left alone");
-                    guardNative(sp_ - argc, argc);
+                    if (!native->readsNoBand) guardNative(sp_ - argc, argc);
                 }
                 nativeBase_ = sp_ - argc - 1;
                 pendingTypeArgs_ = nullptr;
@@ -5859,6 +5868,16 @@ bool VM::bitwise(Op op) {
 // ---- Iteration ----
 
 Value VM::makeIterator(Value iterable) {
+    // This piece's band of the list its parallel section is over, which __parallel.band asked for (__parallelEach): its
+    // items alone, as the section's own loop went through them, each where it is (IterNextRef).
+    if (bandIterated_ != nullptr && iterable.isObj() && iterable.as.obj == bandIterated_ && bandIterated_ == bandObject_) {
+        bandIterated_ = nullptr;
+        ObjIterator* const it = alloc<ObjIterator>(iterable);
+        it->index = bandFrom_;
+        it->end = bandTo_;
+        it->stop = bandStop_;
+        return Value::object(it);
+    }
     guardRead(iterable);
     if (iterable.isObj()) {
         switch (iterable.as.obj->type) {
@@ -6280,7 +6299,7 @@ bool VM::iteratorNext(ObjIterator* it, Value& out) {
     switch (source.as.obj->type) {
         case ObjType::List: {
             ObjList* list = asList(source);
-            if (it->index >= list->size()) return false;
+            if (it->index >= list->size() || it->index >= it->end) return false;  // (a band's end: ObjIterator::end)
             out = listGet(list, it->index++);
             return true;
         }
@@ -7988,6 +8007,11 @@ private:
 // What the program holds now, for `f`'s regions (on this core).
 std::unique_ptr<NativeSeen> VM::seenForRegions(const FunctionProto& f, const Value* base, const Value* top) {
     auto seen = takeNativeSeen(f, base, static_cast<int>(top - base), globals_.data(), globals_.size(), &VM::noMemberForRegion, this);
+    // Each global's declared type, for a global written in native code (setg, 2026-12-07).
+    if (seen != nullptr) {
+        seen->globalTypes.resize(globalTypes_.size());
+        for (size_t k = 0; k < globalTypes_.size(); k++) seen->globalTypes[k] = globalTypes_[k].type;
+    }
     // What the frame's closure captures (2026-12-04): a captured local function a region calls itself, as
     // one in a slot (the call checks its prototype, CallInfo::byProto). The frame the slots are of, the newest such.
     if (seen != nullptr)
@@ -8239,6 +8263,16 @@ bool VM::tryBeginForRegion(void* vm, const void* base, int64_t top, int64_t targ
     if (static_cast<size_t>(target) >= proto.run.size()) return false;
     self.handlers_.push_back(Handler{self.frameCount_ - 1, frame.base + top, proto.run.data() + target});
     return true;
+}
+// The place given for the result of the function whose frame is the top one, where its slots are at `base` (RegionShared::
+// destination, 0.9.5234: `return Ball(...)` made where WITH_FRAME_DESTINATION says, as the VM's makeFromHeader makes it):
+// the frame's destination (a Value), where the function takes one; null where not, or where the top frame is not that one.
+const void* VM::destinationForRegion(void* vm, const void* base) {
+    VM& self = *static_cast<VM*>(vm);
+    if (self.frameCount_ <= 0) return nullptr;
+    const CallFrame& frame = self.frames_[self.frameCount_ - 1];
+    if (frame.base != base || (frame.closure->proto->typeArgs & kTakesDestination) == 0) return nullptr;
+    return &self.frameDestination(self.frameCount_ - 1);
 }
 // TRY_END in a loop's region (RegionShared::tryEnd): as TRY_END, where the top frame is the region's.
 bool VM::tryEndForRegion(void* vm, const void* base) {
@@ -8708,6 +8742,10 @@ void VM::pushLeftFrames(CallFrame*& frame, Value*& base, const uint8_t*& code, c
             std::atomic_ref<void* const>(callee->nativeCallCode).load(std::memory_order_acquire) == nullptr)
             return;
     }
+    // (Counted by core 0 alone, as native code counts the calls it makes there alone: 2026-12-07, a parallel stream's forEach,
+    // its every core's call of `step` counted in one word, which they took from each other at each call, four times slower.)
+    static const bool allCores = std::getenv("WW_COUNT_ALL_CORES") != nullptr;
+    if (coreId_ != 0 && !allCores) return;
     // A callee that leaves on more than one call in eight: no callee's from now on (the VM's call costs less
     // than leaving from under native code each time: toww's SystemBus.writeChanged left on every one).
     if (++proto->nativeCallsLeft > 64 && proto->nativeCallsLeft * 8 > proto->nativeCallsMade) {
@@ -8869,6 +8907,7 @@ WW_TAIL_FN int VM::nativeEnter(WW_TAIL_PARAMS) {
             regionShared_.fitsType = &native::Guarded<&VM::fitsTypeForRegion, false>::call;
             regionShared_.tryBegin = &native::Guarded<&VM::tryBeginForRegion, false>::call;
             regionShared_.tryEnd = &native::Guarded<&VM::tryEndForRegion, false>::call;
+            regionShared_.destination = &native::Guarded<&VM::destinationForRegion, nullptr>::call;
             regionShared_.makeRoom = &native::Guarded<&VM::roomForRegion, false>::call;
             regionShared_.findKey = &native::Guarded<&VM::findForRegion, -1>::call;
             regionShared_.setKey = &native::Guarded<&VM::setForRegion, -1>::call;
@@ -8876,6 +8915,13 @@ WW_TAIL_FN int VM::nativeEnter(WW_TAIL_PARAMS) {
             regionShared_.tableMissed = tableMissed_;
         }
         regionShared_.pool = objectMemory::threadPool();
+        // The band's items read and changed in native code (steps.cpp's bandItem, 0.9.5234). (Opt-in at first: made native, a
+        // parallel stream's `it.step(...)` was entered from the VM once an item, which cost more than the VM's running it,
+        // bench/particles.ww moving 0.65 s to 0.83. Since 2026-12-07 a forEach's items are gone through by native code once a
+        // piece, __parallelEach: on. WW_BAND_ITEMS_VM=1: none, from 0 up to 0, the VM's.)
+        static const bool bandItems = std::getenv("WW_BAND_ITEMS_VM") == nullptr;
+        regionShared_.bandFrom = bandItems ? bandFrom_ : 0;
+        regionShared_.bandTo = bandItems ? bandTo_ : 0;
         context.shared = &regionShared_;
         context.places = nullptr;
         context.tries = 0;

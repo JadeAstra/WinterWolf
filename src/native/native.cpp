@@ -122,6 +122,7 @@ static_assert(static_cast<int>(ListStore::Narrow) == L::kStoreNarrow && static_c
                   offsetof(PackedItems, narrow) == L::kPackNarrow && sizeof(Narrow) == 1,
               "layout.h: a list of narrow items");
 static_assert(offsetof(ObjIterator, source) == L::kIterSource && offsetof(ObjIterator, index) == L::kIterIndex &&
+                  offsetof(ObjIterator, end) == L::kIterEnd && offsetof(ObjIterator, stop) == L::kIterStop &&
                   sizeof(ObjIterator::index) == 8 && static_cast<int>(ObjType::Iterator) == L::kTypeIterator,
               "layout.h: an iterator");
 static_assert(offsetof(ObjInstance, shape) == L::kInstShape && sizeof(ObjInstance) == L::kInstData &&

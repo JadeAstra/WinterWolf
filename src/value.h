@@ -1027,6 +1027,8 @@ struct ObjNative final : Obj {
     // False for a function that waits, or works on something there is one of for the whole
     // program: it is not called from a parallel section.
     bool parallelSafe = true;
+    // True for one given the list a parallel section is over that reads none of its items (__parallel.band): not refused it.
+    bool readsNoBand = false;
     // What it is in a sandbox, from the table; null where the table has no line for it.
     const SandboxEntry* const sandbox;
     // Refused where it is called in a sandbox (VM::callValue): classed so, or not classed.
@@ -1731,6 +1733,11 @@ struct ObjIterator final : Obj {
     int64_t nextValue = 0;  // ranges: next value to yield
     int64_t remaining = 0;  // ranges: values left
     uint64_t version = 0;   // a map's or a set's, as the for began (ValueMap::version)
+    // A list's items from `index` up to `end` only, and none once `stop` is set (2026-12-07: a parallel stream's
+    // forEach over a list of values, each piece's items gone through by WinterWolf code, __parallelEach, its band
+    // and its section's cancelled; VM::bandIterated_). Any other: all, and nothing to stop it.
+    uint64_t end = UINT64_MAX;
+    const std::atomic<bool>* stop = nullptr;
     explicit ObjIterator(Value s) : Obj(ObjType::Iterator), source(s) {}
 };
 

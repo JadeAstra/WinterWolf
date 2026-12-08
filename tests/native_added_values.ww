@@ -1,0 +1,130 @@
+// Native code making values and objects (0.9.5234, 2026-12-07): `pts.add(Point(x, y))` of a value
+// type of any width added in place at the end of the list (ADD_NEW: addroom, the fields written,
+// itemdone); a small value of one int (`Rgba(argb)`) made and added; `return Rgba(...)` in a
+// function whose caller gives it a place (WITH_FRAME_DESTINATION, which native code leaves out);
+// an object of five arguments or more made by a stack-form CALL. Each run three times, as a
+// loop's region is made the second time it starts; every answer and error is what
+// `ww --interpret` gives (the test runner runs it both ways).
+
+fun failing(block : () -> any?) : string {
+  try {
+    block()
+  } catch (e : Exception) {
+    return "${e#.name}: ${e.message}"
+  }
+  return "no error"
+}
+fun thrice(block : () -> any?) : any? {
+  block()
+  block()
+  return block()
+}
+
+value Point(val x : int, val y : int)
+value Mote(val x : float, val y : float, val dx : float, val dy : float)
+value Tagged(val n : int, val w : float, val tag : byte)
+value Rgba(val argb : int) {
+  fun red() : int => (argb >> 16) & 255
+  fun blend(over : Rgba, amount : int) : Rgba {
+    val keep = 256 - amount
+    val r = (red() * keep + over.red() * amount) >> 8
+    return Rgba(0xFF000000 | (r << 16) | (argb & 0xFFFF))
+  }
+}
+
+// Added in place: ints, floats, an int, a float and a byte; the list grown from empty.
+fun points(n : int) : string {
+  val pts : List<Point> = []
+  for (i in 0 ..< n) { pts.add(Point(i * 7 % 101, i)) }
+  return "${pts.size} ${pts[0]} ${pts[n - 1]} ${pts.sumOf { it.x + it.y }}"
+}
+println(thrice { points(5000) })   // expect: 5000 Point(x=0, y=0) Point(x=47, y=4999) 12747310
+fun motes(n : int) : string {
+  val ms : List<Mote> = []
+  for (i in 0 ..< n) { ms.add(Mote(i * 0.5, i * 0.25, -1.5, 2.0)) }
+  var t = 0.0
+  for (m in ms) { t += m.x + m.y + m.dx * m.dy }
+  return "${ms.size} ${ms[3]} $t"
+}
+println(thrice { motes(3000) })   // expect: 3000 Mote(x=1.5, y=0.75, dx=-1.5, dy=2.0) 3364875.0
+fun tagged(n : int) : string {
+  val ts : List<Tagged> = []
+  for (i in 0 ..< n) { ts.add(Tagged(i, i / 4.0, (i % 256).toByte())) }
+  return "${ts[255]} ${ts[256]} ${ts.sumOf { it.tag.toInt() }}"
+}
+println(thrice { tagged(1000) })   // expect: Tagged(n=255, w=63.75, tag=255) Tagged(n=256, w=64.0, tag=0) 124716
+
+// Into a list that may hold null, and into one that already holds some.
+fun nullable(n : int) : string {
+  val ps : List<Point?> = [null, Point(1, 1)]
+  for (i in 0 ..< n) { ps.add(Point(i, -i)) }
+  return "${ps.size} ${ps[0]} ${ps[2]} ${ps[n + 1]} ${ps.count { it == null }}"
+}
+println(thrice { nullable(300) })   // expect: 302 null Point(x=0, y=0) Point(x=299, y=-299) 1
+
+// An argument of another kind: the VM's error.
+fun wrongKind(xs : List<any>, n : int) : string {
+  val pts : List<Point> = []
+  for (i in 0 ..< n) { pts.add(Point(xs[i] as int, i)) }
+  return "${pts.size}"
+}
+val ints : List<any> = List<any>(50) { it }
+println(thrice { wrongKind(ints, 50) })   // expect: 50
+println(failing { wrongKind(List<any>(50) { if (it == 40) { 2.5 } else { it } }, 50) })   // expect: ClassCastException: cannot cast a value of type float to int
+
+// A frozen list: the VM's error.
+fun intoFrozen(pts : List<Point>, n : int) : int {
+  for (i in 0 ..< n) { pts.add(Point(i, i)) }
+  return pts.size
+}
+val open : List<Point> = []
+println(thrice { intoFrozen(open, 100) }, failing { intoFrozen(List<Point>(2) { Point(0, 0) }.frozen() as any as open List<Point>, 3) })   // expect: 300 ClassCastException: cannot cast a frozen list to open List: toList() makes a copy that can be changed
+
+// A small value of one int: made in a loop, added, and returned from a function given a place.
+fun shades(n : int) : string {
+  val cs : List<Rgba> = []
+  for (i in 0 ..< n) { cs.add(Rgba(0xFF000000 | (i * 65793))) }
+  return "${cs[1].argb} ${cs[n - 1].red()} ${cs.sumOf { it.red() }}"
+}
+println(thrice { shades(256) })   // expect: 4278255873 255 32640
+val pixels : List<Rgba> = List(1000) { Rgba(0xFF000000 | it) }
+val over = Rgba(0xFFFF0000)
+fun blendAll() : int {
+  for (i in 0 ..< pixels.size) { pixels[i] = pixels[i].blend(over, 64) }
+  return pixels.sumOf { it.red() }
+}
+println(thrice { blendAll() }, pixels[999].argb)   // expect: 147000 4287824871
+// Given a variable's place, and a field's.
+class Holder(var c : Rgba)
+fun blendInto(h : Holder, n : int) : int {
+  var c = Rgba(0xFF101010)
+  for (i in 0 ..< n) {
+    c = c.blend(over, 16)
+    h.c = h.c.blend(c, 32)
+  }
+  return c.argb + h.c.red()
+}
+println(thrice { blendInto(Holder(Rgba(0xFF000000)), 500) })   // expect: 4293923065
+
+// An object of five arguments, made by a stack-form call; one whose init checks, the VM's error.
+class Ball(var x : float, var y : float, var dx : float, var dy : float, val radius : float)
+class Sized(val a : int, val b : int, val c : int, val d : int, val e : int) {
+  init { if (e < 0) { throw IllegalArgumentException("negative e $e") } }
+}
+fun balls(n : int) : string {
+  val bs : List<Ball> = []
+  for (i in 0 ..< n) { bs.add(Ball(i * 1.0, i * 2.0, 0.5, -0.5, 3.0 + i % 4)) }
+  var t = 0.0
+  for (b in bs) { t += b.x + b.y + b.radius }
+  return "${bs.size} ${bs[7].radius} $t"
+}
+println(thrice { balls(2000) })   // expect: 2000 6.0 6006000.0
+fun sized(n : int, bad : int) : int {
+  var t = 0
+  for (i in 0 ..< n) {
+    val s = Sized(i, i + 1, i + 2, i + 3, if (i == bad) { -1 } else { i })
+    t += s.a + s.e
+  }
+  return t
+}
+println(thrice { sized(400, -5) }, failing { sized(400, 350) })   // expect: 159600 IllegalArgumentException: negative e -1

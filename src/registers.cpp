@@ -1334,6 +1334,9 @@ void threadCode(FunctionProto& f, size_t opBytes) {
     f.nativeCallsLeft = 0;
     f.nativeCallDropped = 0;
     bool loops = false;
+    // (WW_TRACE_HEADS=name or *: whether its regions are looked for at all, 2026-12-07.)
+    if (static const char* const heads = std::getenv("WW_TRACE_HEADS"); heads != nullptr && (f.name == heads || std::strcmp(heads, "*") == 0))
+        std::fprintf(stderr, "threaded %s: op bytes %d, tops %zu\n", f.name.c_str(), static_cast<int>(opBytes), f.runTops.size());
     if (opBytes == kOpBytes && !f.runTops.empty()) {
         // Each where an instruction starts; one inside an instruction (a comparison the jump
         // after it was joined to) is dropped.

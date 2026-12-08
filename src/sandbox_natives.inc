@@ -453,6 +453,7 @@
 {"loop.timer", SandboxClass::Inside, "the sandbox's clock; runs in the sandbox that made it"},
 {"maxOf", SandboxClass::Harmless, ""},
 {"minOf", SandboxClass::Harmless, ""},
+{"parallel.band", SandboxClass::Harmless, "marks the next iterator over this core's band of the section's list: no reach past it"},
 {"parallel.chunks", SandboxClass::Inside, "each piece is in the sandbox that started the section"},
 {"parallel.cores", SandboxClass::Inside, "the sandbox's cores, 4 unless given (part 4)"},
 {"parallel.functions", SandboxClass::Inside, "each piece is in the sandbox that started the section"},

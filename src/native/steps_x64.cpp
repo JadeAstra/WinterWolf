@@ -157,6 +157,47 @@ using Enc = Encoder;
 // A step done by its C++ function (below): what an emitted step does where it does not do the work.
 void callStep(Encoder& e, const Step& st, const EmitPlace& p);
 
+// The receiver of a method of a value type (CallInfo::valueClass, 2026-12-07): a Ref, none deep, to an item of a list
+// holding the class's values (a for loop's variable over them), or to a frame's place of the class; or a box of it.
+// Else to `other`. The item's index and the list's core are the callee's steps' to check, as the VM's R_INVOKE leaves
+// them to the method's reads. (rcx, r8, r9.)
+void valueReceiver(Encoder& e, const CallInfo& c, int other) {
+    const int ok = e.label(), notRef = e.label(), notList = e.label();
+    e.movImm64(rcx, static_cast<int64_t>(reinterpret_cast<intptr_t>(c.cls)));
+    e.load32(r8, slotAt(c.f));
+    e.aluImm(Enc::Cmp, r8, Lay::kKindRef);
+    e.jump(NE, local(notRef));
+    e.load(r9, slotAt(c.f, 8));
+    e.cmpByteImm(at(r9, Lay::kObjType), Lay::kTypeList);
+    e.jump(NE, local(notList));
+    e.load(r9, at(r9, Lay::kListPack));
+    e.test(r9, r9);
+    e.jump(E, local(other));
+    e.cmpByteImm(at(r9, Lay::kPackStore), Lay::kStoreItems);
+    e.jump(NE, local(other));
+    e.aluLoad(Enc::Cmp, rcx, at(r9, Lay::kPackItemClass));
+    e.jump(NE, local(other));
+    e.jump(local(ok));
+    e.bind(notList);
+    e.load(r8, slotAt(c.f));  // (a frame's place: the whole Ref, its offset 0)
+    e.aluImm(Enc::Cmp, r8, Lay::kKindRef);
+    e.jump(NE, local(other));
+    e.cmpByteImm(at(r9, Lay::kObjType), Lay::kTypePlaces);
+    e.jump(NE, local(other));
+    e.aluLoad(Enc::Cmp, rcx, at(r9, Lay::kPlaceClass));
+    e.jump(NE, local(other));
+    e.jump(local(ok));
+    e.bind(notRef);
+    e.cmpByteImm(slotAt(c.f), Lay::kKindObj);
+    e.jump(NE, local(other));
+    e.load(r9, slotAt(c.f, 8));
+    e.cmpByteImm(at(r9, Lay::kObjType), Lay::kTypeValue);
+    e.jump(NE, local(other));
+    e.aluLoad(Enc::Cmp, rcx, at(r9, Lay::kPlaceClass));
+    e.jump(NE, local(other));
+    e.bind(ok);
+}
+
 // Each argument in a slot of the class its parameter's check asks (CallInfo::classes, CHECK_PARAM, 2026-12-03): null
 // where the type allows it, or an object of that very class; or of the ObjType a built-in type's asks
 // (CallInfo::objTypes); else to `slow`, the call the VM's. (r8 and r9.)
@@ -913,9 +954,14 @@ STEP(ncall) {
     // The function the region saw; or for a method, the object an instance of the class the region
     // saw, shared or this core's (as the VM's RInvoke takes it): a miss where not. Then the callee's
     // code: where there is none, a miss where it was taken away for good, else the VM's call.
-    e.cmpByteImm(slotAt(c.f), Lay::kKindObj);
-    e.jump(NE, local(other));
-    if (c.cls == nullptr && c.byProto) {
+    if (c.valueClass) {
+        valueReceiver(e, c, other);  // (a value of the class where it is kept, 2026-12-07)
+    } else {
+        e.cmpByteImm(slotAt(c.f), Lay::kKindObj);
+        e.jump(NE, local(other));
+    }
+    if (c.valueClass) {
+    } else if (c.cls == nullptr && c.byProto) {
         // (A function a captured variable held: any made of its prototype, each time its maker runs, its own
         // captured cells given to the callee below.)
         e.load(r9, slotAt(c.f, 8));
@@ -947,9 +993,20 @@ STEP(ncall) {
     e.load(rax, at(rax));
     e.test(rax, rax);
     e.jump(E, local(none));
-    // Each argument in a slot of the kind its parameter's check takes (CHECK_LOCAL's quick way).
+    // Each argument in a slot of the kind its parameter's check takes (CHECK_LOCAL's quick way); for an int, a byte
+    // too, made an int in the callee's frame below, as CHECK_LOCAL's rare way widens it (VM::widenedByte). (2026-12-07:
+    // toww's writeChanged, `vm.onWatchedWrite(idx, oldByte, value)` of `val oldByte = ram[idx]`, the VM's call at
+    // every byte written, writeChanged dropped as a callee for it. WW_NCALL_BYTES_AS_BEFORE=1: a byte the VM's call.)
+    static const bool bytesAsBefore = std::getenv("WW_NCALL_BYTES_AS_BEFORE") != nullptr;
     for (int k = 0; k < c.argc; k++)
-        if (c.kinds[k] != 0) {
+        if (c.kinds[k] == Lay::kKindInt && !bytesAsBefore) {
+            const int ok = e.label();
+            e.cmpByteImm(slotAt(c.x[k]), Lay::kKindInt);
+            e.jump(E, local(ok));
+            e.cmpByteImm(slotAt(c.x[k]), Lay::kKindByte);
+            e.jump(NE, local(slow));
+            e.bind(ok);
+        } else if (c.kinds[k] != 0) {
             e.cmpByteImm(slotAt(c.x[k]), c.kinds[k]);
             e.jump(NE, local(slow));
         }
@@ -976,6 +1033,7 @@ STEP(ncall) {
             e.loadupd(xmm(14), slotAt(xk));
         }
         e.storeupd(slotAt(to + k), xmm(14));
+        if (c.kinds[k - 1] == Lay::kKindInt && !bytesAsBefore) e.storeByteImm(slotAt(to + k), Lay::kKindInt);  // (a byte widened)
     }
     // The callee's context: what every frame shares, the caller's; its own captured variables, no
     // places, one level fewer left.
@@ -990,14 +1048,23 @@ STEP(ncall) {
         e.movImm64(r9, static_cast<int64_t>(reinterpret_cast<intptr_t>(c.upvalues)));
     }
     e.store(callee(offsetof(RegionContext, upvalues)), r9);
+    // Counted (how often a callee leaves is weighed against it: VM::pushLeftFrames), in the callee's word by core 0 alone
+    // (2026-12-07: every core of a parallel section counting in the one word took it from each other at each call); another
+    // core counts in the callee's context's own `tries`, zeroed just below, chosen by a cmov: a branch here cost toww 1.5%.
+    // WW_COUNT_ALL_CORES=1: every core in the callee's word, as before.
+    static const bool allCores = std::getenv("WW_COUNT_ALL_CORES") != nullptr;
+    e.movImm64(r9, static_cast<int64_t>(reinterpret_cast<intptr_t>(c.made)));
+    if (!allCores) {
+        e.lea(r8, callee(offsetof(RegionContext, tries)));
+        e.aluMemImm(Enc::Cmp, ctx(offsetof(RegionContext, core)), 0);
+        e.cmov(NE, r9, r8);
+    }
+    e.incMem(at(r9));
     e.alu32(Enc::Xor, r9, r9);
     e.store(callee(offsetof(RegionContext, places)), r9);
     e.store(callee(offsetof(RegionContext, tries)), r9);
     e.dec(rdx);
     e.store(callee(offsetof(RegionContext, callsLeft)), rdx);
-    // Counted (how often a callee leaves is weighed against it: VM::pushLeftFrames).
-    e.movImm64(r9, static_cast<int64_t>(reinterpret_cast<intptr_t>(c.made)));
-    e.incMem(at(r9));
     // Called, its frame's slots in the frame register.
     e.lea(kBase, slotAt(to));
     e.aluImm(Enc::Sub, rsp, 8);
@@ -1153,13 +1220,21 @@ STEP(ncallv) {
     }
     e.load(r9, place(offsetof(CallTableEntry, upvalues)));
     e.store(at(r10, static_cast<int32_t>(offsetof(RegionContext, upvalues))), r9);
+    {
+        static const bool allCores = std::getenv("WW_COUNT_ALL_CORES") != nullptr;  // (as ncall's: core 0 counts in the callee's word)
+        e.load(r9, place(offsetof(CallTableEntry, made)));
+        if (!allCores) {
+            e.lea(r8, at(r10, static_cast<int32_t>(offsetof(RegionContext, tries))));
+            e.aluMemImm(Enc::Cmp, ctx(offsetof(RegionContext, core)), 0);
+            e.cmov(NE, r9, r8);
+        }
+        e.incMem(at(r9));
+    }
     e.alu32(Enc::Xor, r9, r9);
     e.store(at(r10, static_cast<int32_t>(offsetof(RegionContext, places))), r9);
     e.store(at(r10, static_cast<int32_t>(offsetof(RegionContext, tries))), r9);
     e.dec(rdx);
     e.store(at(r10, static_cast<int32_t>(offsetof(RegionContext, callsLeft))), rdx);
-    e.load(r9, place(offsetof(CallTableEntry, made)));
-    e.incMem(at(r9));
     e.lea(kBase, slotAt(to));
     e.aluImm(Enc::Sub, rsp, 8);
     e.callReg(rax);
@@ -1246,9 +1321,14 @@ STEP(inl) {
     const int other = c.chained ? next : missed;  // (another function or class: a chained call goes on to the next, 7.3)
     const int64_t to = c.calleeAt;
     auto ctx = [&](size_t offset) { return contextAt(p, offset); };
-    e.cmpByteImm(slotAt(c.f), Lay::kKindObj);
-    e.jump(NE, local(other));
-    if (c.cls == nullptr && c.byProto) {
+    if (c.valueClass) {
+        valueReceiver(e, c, other);  // (a value of the class where it is kept, 2026-12-07)
+    } else {
+        e.cmpByteImm(slotAt(c.f), Lay::kKindObj);
+        e.jump(NE, local(other));
+    }
+    if (c.valueClass) {
+    } else if (c.cls == nullptr && c.byProto) {
         // (A body that captures nothing, of any function of its prototype: CallInfo::byProto.)
         e.load(r9, slotAt(c.f, 8));
         e.cmpByteImm(at(r9, Lay::kObjType), Lay::kTypeClosure);
@@ -2605,31 +2685,100 @@ STEP(packb) {
     return true;
 }
 // A field of a value of a value type kept in the value itself (a Small value of the type numbered
-// ww_slot2 >> 32), (ww_slot2 & 0xFFFFFFFF) bytes into it, here; in a box, a place or a list's
-// item by the C++ step.
+// ww_slot2 >> 32), (ww_slot2 & 0xFFFFFFFF) bytes into it, here; or of an item of a list of the
+// class ww_ki's values, a Ref none deep to it, of this core or shared and not the band lent to it,
+// its items never null, here too (2026-12-07: `p.x` in `step` of `for (p in ps) { p.step(...) }`,
+// a C++ call at each read before); in a box, a place, the band or a list that may hold null, by
+// the C++ step. (WW_VALUE_FIELDS_CALLED=1: list items by the C++ step, as before.)
+// For valueField and setValueField: where the list in kScratch is the band lent to this core in a parallel section, on
+// to `inBand` if the item's index in slot st.slot is one of the band's (RegionShared::bandFrom, bandTo), else to
+// `outside`; any other list on after this. (kScratch kept, kScratch2 and xmm15 used.)
+void bandItem(Encoder& e, const Step& st, const EmitPlace& p, int outside, int inBand) {
+    const int other = e.label();
+    e.aluLoad(Enc::Cmp, kScratch, contextAt(p, offsetof(RegionContext, band)));
+    e.jump(NE, local(other));
+    e.movqToXmm(xmm(15), kScratch);
+    e.load(kScratch, contextAt(p, offsetof(RegionContext, shared)));
+    e.load32(kScratch2, slotAt(st.slot, 4));
+    e.aluLoad(Enc::Cmp, kScratch2, at(kScratch, static_cast<int32_t>(offsetof(RegionShared, bandFrom))));
+    e.jump(B, local(outside));
+    e.aluLoad(Enc::Cmp, kScratch2, at(kScratch, static_cast<int32_t>(offsetof(RegionShared, bandTo))));
+    e.jump(AE, local(outside));
+    e.movqFromXmm(kScratch, xmm(15));
+    e.jump(local(inBand));
+    e.bind(other);
+}
 template <int width, bool sign, bool isFloat>
 bool valueField(Encoder& e, const Step& st, const EmitPlace& p) {
-    const int slow = e.label();
+    const int slow = e.label(), called = e.label(), shared = e.label();
     const uint64_t offset = static_cast<uint32_t>(st.slot2);
+    static const bool itemsCalled = std::getenv("WW_VALUE_FIELDS_CALLED") != nullptr;
+    auto loadField = [&](const Mem& m) {
+        if (isFloat) loadF(e, Fn(st, 0), m);
+        else if (width == 8) e.load(I(st, 0), m);
+        else if (width == 4) e.load32(I(st, 0), m);
+        else if (width == 2) e.loadWord16(I(st, 0), m);
+        else e.loadByte(I(st, 0), m);
+    };
+    (void)sign;
     if (offset + width > 8) {
+        if (itemsCalled) {
+            callStep(e, st, p);
+            return true;
+        }
+    } else {
+        e.cmpByteImm(slotAt(st.slot), Lay::kKindSmall);
+        e.jump(NE, local(slow));
+        e.load(kScratch, slotAt(st.slot));
+        e.shiftImm(Enc::Shr, kScratch, 32);
+        cmpK(e, kScratch, static_cast<int64_t>(static_cast<uint64_t>(st.slot2) >> 32));
+        e.jump(NE, exit());
+        loadField(slotAt(st.slot, 8 + static_cast<int>(offset)));
+        e.jump(next());
+        e.bind(slow);
+        if (itemsCalled) {
+            callStep(e, st, p);
+            return true;
+        }
+    }
+    if (offset > INT32_MAX - 64) {
         callStep(e, st, p);
         return true;
     }
-    e.cmpByteImm(slotAt(st.slot), Lay::kKindSmall);
-    e.jump(NE, local(slow));
-    e.load(kScratch, slotAt(st.slot));
-    e.shiftImm(Enc::Shr, kScratch, 32);
-    cmpK(e, kScratch, static_cast<int64_t>(static_cast<uint64_t>(st.slot2) >> 32));
-    e.jump(NE, exit());
-    const Mem m = slotAt(st.slot, 8 + static_cast<int>(offset));
-    if (isFloat) loadF(e, Fn(st, 0), m);
-    else if (width == 8) e.load(I(st, 0), m);
-    else if (width == 4) e.load32(I(st, 0), m);
-    else if (width == 2) e.loadWord16(I(st, 0), m);
-    else e.loadByte(I(st, 0), m);
-    (void)sign;
+    e.load32(kScratch, slotAt(st.slot));
+    e.aluImm(Enc::Cmp, kScratch, Lay::kKindRef);
+    e.jump(NE, local(called));
+    e.load(kScratch, slotAt(st.slot, 8));
+    e.cmpByteImm(at(kScratch, Lay::kObjType), Lay::kTypeList);
+    e.jump(NE, local(called));
+    bandItem(e, st, p, called, shared);
+    e.loadByte(kScratch2, at(kScratch, Lay::kObjCore));
+    e.test(kScratch2, kScratch2);
+    e.jump(E, local(shared));
+    e.aluLoad(Enc::Cmp, kScratch2, contextAt(p, offsetof(RegionContext, core)));
+    e.jump(NE, local(called));
+    e.bind(shared);
+    e.load(kScratch, at(kScratch, Lay::kListPack));
+    e.test(kScratch, kScratch);
+    e.jump(E, local(called));
+    e.cmpByteImm(at(kScratch, Lay::kPackStore), Lay::kStoreItems);
+    e.jump(NE, local(called));
+    e.cmpByteImm(at(kScratch, Lay::kPackNullable), 0);
+    e.jump(NE, local(called));
+    e.movImm64(kScratch2, st.ki);
+    e.aluLoad(Enc::Cmp, kScratch2, at(kScratch, Lay::kPackItemClass));
+    e.jump(NE, local(called));
+    e.load32(kScratch2, slotAt(st.slot, 4));  // (the item's index)
+    e.aluLoad(Enc::Cmp, kScratch2, at(kScratch, Lay::kPackCount));
+    e.jump(AE, local(called));
+    e.movqToXmm(xmm(15), kScratch);
+    e.load32(kScratch, at(kScratch, Lay::kPackWidth));
+    e.imul(kScratch2, kScratch);
+    e.movqFromXmm(kScratch, xmm(15));
+    e.aluLoad(Enc::Add, kScratch2, at(kScratch, Lay::kPackBlock));
+    loadField(at(kScratch2, static_cast<int32_t>(offset)));
     e.jump(next());
-    e.bind(slow);
+    e.bind(called);
     callStep(e, st, p);
     return true;
 }
@@ -2638,6 +2787,64 @@ STEP(valph) { return valueField<2, false, false>(e, st, p); }
 STEP(valpw) { return valueField<4, false, false>(e, st, p); }
 STEP(valpi) { return valueField<8, true, false>(e, st, p); }
 STEP(valpf) { return valueField<8, true, true>(e, st, p); }
+
+// A field of an item of a list of the class ww_ki's values set (setvpf, setvpi, setvpb: RSetProp's, regions.cpp), the
+// value in its register: the item a Ref none deep to it, the list this core's (not shared, the band or frozen) and its
+// items never null, here (2026-12-07: `x += dx` in `step` of `for (p in ps) { p.step(...) }`, a C++ call at each write
+// before); a frame's place, the band or a list that may hold null by the C++ step. (WW_VALUE_FIELDS_CALLED=1: all by it.)
+template <int width, bool isFloat>
+bool setValueField(Encoder& e, const Step& st, const EmitPlace& p) {
+    const int called = e.label();
+    const uint64_t offset = static_cast<uint64_t>(st.slot2);
+    static const bool itemsCalled = std::getenv("WW_VALUE_FIELDS_CALLED") != nullptr;
+    if (itemsCalled || offset > INT32_MAX - 64) {
+        callStep(e, st, p);
+        return true;
+    }
+    e.load32(kScratch, slotAt(st.slot));
+    e.aluImm(Enc::Cmp, kScratch, Lay::kKindRef);
+    e.jump(NE, local(called));
+    e.load(kScratch, slotAt(st.slot, 8));
+    e.cmpByteImm(at(kScratch, Lay::kObjType), Lay::kTypeList);
+    e.jump(NE, local(called));
+    e.cmpByteImm(at(kScratch, Lay::kObjFrozen), 0);
+    e.jump(NE, local(called));
+    const int own = e.label();
+    bandItem(e, st, p, called, own);
+    e.loadByte(kScratch2, at(kScratch, Lay::kObjCore));
+    e.aluLoad(Enc::Cmp, kScratch2, contextAt(p, offsetof(RegionContext, core)));
+    e.jump(NE, local(called));
+    e.bind(own);
+    e.load(kScratch, at(kScratch, Lay::kListPack));
+    e.test(kScratch, kScratch);
+    e.jump(E, local(called));
+    e.cmpByteImm(at(kScratch, Lay::kPackStore), Lay::kStoreItems);
+    e.jump(NE, local(called));
+    e.cmpByteImm(at(kScratch, Lay::kPackNullable), 0);
+    e.jump(NE, local(called));
+    e.movImm64(kScratch2, st.ki);
+    e.aluLoad(Enc::Cmp, kScratch2, at(kScratch, Lay::kPackItemClass));
+    e.jump(NE, local(called));
+    e.load32(kScratch2, slotAt(st.slot, 4));  // (the item's index)
+    e.aluLoad(Enc::Cmp, kScratch2, at(kScratch, Lay::kPackCount));
+    e.jump(AE, local(called));
+    e.movqToXmm(xmm(15), kScratch);
+    e.load32(kScratch, at(kScratch, Lay::kPackWidth));
+    e.imul(kScratch2, kScratch);
+    e.movqFromXmm(kScratch, xmm(15));
+    e.aluLoad(Enc::Add, kScratch2, at(kScratch, Lay::kPackBlock));
+    const Mem m = at(kScratch2, static_cast<int32_t>(offset));
+    if (isFloat) storeF(e, m, Fn(st, 0));
+    else if (width == 8) e.store(m, I(st, 0));
+    else e.storeByte(m, I(st, 0));
+    e.jump(next());
+    e.bind(called);
+    callStep(e, st, p);
+    return true;
+}
+STEP(setvpf) { return setValueField<8, true>(e, st, p); }
+STEP(setvpi) { return setValueField<8, false>(e, st, p); }
+STEP(setvpb) { return setValueField<1, false>(e, st, p); }
 
 // Slot ww_slot2 = a field of any kind, as the VM copies it: kept as its payload alone (its kind in
 // the cache's bits 0 and 1), or as a value (not a Ref or unset: the VM's).
@@ -3240,7 +3447,7 @@ constexpr Family kFamilies[] = {
     {"packb", packb}, {"poisonslot", poisonslot}, {"popcnti", popcnti}, {"pushf", pushf}, {"pushi", pushi}, {"pusho", pusho}, {"rcntae", rcntae},
     {"rcntai", rcntai}, {"rcntde", rcntde}, {"rcntdi", rcntdi}, {"ret", ret}, {"roundi", roundi},
     {"safepoint", safepoint}, {"sameobj", sameobj}, {"setf", setf}, {"setfalse", setfalse}, {"setfk", setfk}, {"setik", setik},
-    {"setnull", setnull}, {"setobj", setobj}, {"setpc", setpc}, {"setpf", setpf}, {"setpi", setpi}, {"setpv", setpv}, {"settrue", settrue}, {"setwb", setwb}, {"setwi", setwi},
+    {"setnull", setnull}, {"setobj", setobj}, {"setpc", setpc}, {"setpf", setpf}, {"setpi", setpi}, {"setpv", setpv}, {"settrue", settrue}, {"setvpb", setvpb}, {"setvpf", setvpf}, {"setvpi", setvpi}, {"setwb", setwb}, {"setwi", setwi},
     {"shli", shli}, {"shlik", shlik}, {"shri", shri}, {"shrik", shrik}, {"sizew", sizew}, {"slotk", slotk}, {"sqrtf", sqrtf},
     {"storeb", storeb}, {"storeby", storeby}, {"storef", storef}, {"storei", storei}, {"storew", storew},
     {"subf", subf}, {"subfk", subfk}, {"subfkr", subfkr}, {"subi", subi}, {"subik", subik}, {"subikr", subikr}, {"tzcnti", tzcnti},

@@ -351,6 +351,13 @@ struct RegionShared {
     // a place, where it may, as native code next gives it back control (VM::nativeEnter, native::fillCallTable), and
     // sets word 0 to 0. Two words of the VM's own.
     uint64_t* tableMissed;
+    // The items of the list lent to this core in a parallel section (the context's band, VM::bandObject_) that it may read
+    // and change: from bandFrom up to bandTo (0.9.5234: a parallel stream's `it.step(...)`, `this` a Ref into it). Set as
+    // native code is entered, with the band.
+    uint64_t bandFrom, bandTo;
+    // The place given for the result of the function whose frame the region runs on (VM::destinationForRegion, 0.9.5234): its
+    // frame's destination, a Value; null where it takes none or the top frame is not the region's.
+    const void* (*destination)(void* vm, const void* base) noexcept;
 };
 // The context's words every frame shares, which a call native code makes itself (part 6's ncall) copies from the
 // caller's context to the callee's: one list for both encoders and both kinds of call, so that a word added to the
@@ -417,6 +424,9 @@ struct CallInfo {
     // The function seen in a variable of the caller's or one it captures (2026-12-04: a local function, made again each
     // time its maker runs): any function of its prototype called, its own captured cells given to the callee (not
     // `upvalues`); another prototype a miss, as another function is. A body put in place only of one that captures nothing.
+    // A method of a value type (2026-12-07: `for (p in ps) { p.step(...) }`): the receiver a value of class `cls` where it
+    // is kept, a Ref to a list's item or a frame's place, or a box of it, not an object (steps_x64.cpp's valueReceiver).
+    bool valueClass = false;
     bool byProto = false;
     int f = 0, s = 0, a = 0, argc = 0;    // the call's slots: the function, where its frame starts, its result
     uint8_t flags = 0;                    // bit k - 1: argument k a constant

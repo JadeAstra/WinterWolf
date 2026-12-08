@@ -3016,7 +3016,8 @@ CASE(IterNextRef) {
         ObjList* list = asList(it->source);
         const int target = FAST_I32(2);
         ip += 6;
-        if (it->index < list->size()) {
+        // (A piece's band only, none once its section is cancelled: ObjIterator::end and ::stop.)
+        if (it->index < list->size() && it->index < it->end && (it->stop == nullptr || !it->stop->load(std::memory_order_relaxed))) {
             const size_t i = it->index++;
             if (list->pack->nullable && (list->pack->nulls[i / 64] >> (i % 64) & 1)) *sp_++ = Value::null();
             else *sp_++ = Value::ref(list, static_cast<uint32_t>(i), 0, 0);
@@ -3834,6 +3835,14 @@ CASE(RInvoke) {
                     QUICK_CALL(closure, argc, R_CALL_RETURN(22, 18))
                 }
         }
+    } else if (receiver.kind == ValueKind::Ref && receiver.refDepth == 0 && !refCacheVm()) {
+        // A value where it is kept (a list's item, most often): its type's method, from the
+        // place's cache as an object's (2026-12-07), where the rare part looked it up by name
+        // on every call. A value type's methods are set for good once it is made, as a class's.
+        const ObjClass* const cls = refHolderClass(receiver);
+        const uint64_t seen = caches[FAST_U16(12)].load(std::memory_order_relaxed);
+        if (cls != nullptr && cls->callId != 0 && (seen >> 48) == (0x8000u | cls->callId))
+            QUICK_CALL(reinterpret_cast<ObjClosure*>(seen & 0xFFFFFFFFFFFFull), argc, R_CALL_RETURN(22, 18))
     }
     GO_COLD(RInvoke);
     }
@@ -3883,7 +3892,12 @@ COLD(RInvoke) {
         // A method of the type of a value where it is kept, run on it there (G9).
         const ObjClass* cls = refClassOrNull(receiver);
         if (cls != nullptr && open)
-            if (const Value* method = cls->methods.find(name)) QUICK_CALL(asClosure(*method), argc, R_CALL_RETURN(22, 18))
+            if (const Value* method = cls->methods.find(name)) {
+                const uint64_t at = reinterpret_cast<uint64_t>(asClosure(*method));
+                if (receiver.refDepth == 0 && cls->callId != 0 && (at >> 48) == 0 && method->isObjType(ObjType::Closure) && !refCacheVm())
+                    caches[FAST_U16(12)].store(at | (static_cast<uint64_t>(0x8000u | cls->callId) << 48), std::memory_order_relaxed);
+                QUICK_CALL(asClosure(*method), argc, R_CALL_RETURN(22, 18))
+            }
     } else if (receiver.kind == ValueKind::Obj && receiver.as.obj->type != ObjType::Instance &&
                bytesAllocated_ <= nextGC_ && !attention_.load(std::memory_order_relaxed)) {
         // A method in C++ of a string, list, map, set or bytes: kept in the place's cache, and called.

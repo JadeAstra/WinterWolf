@@ -1,0 +1,99 @@
+// Native code writing a field of a value of a value type through a Ref (0.9.5234): `x += dx` in a
+// value type's mutating method, `this` a Ref to a list's item, a frame's place, or an item of the
+// band a parallel stream lends each core; int, float and byte fields (on since 2026-12-07, their callers
+// native too: a loop over the list, its forEach, a parallel stream's forEach; WW_SET_VALUE_FIELDS_VM=1
+// and WW_BAND_ITEMS_VM=1 the VM's). And a value made where its function's place for its result is (mkdest, on). Each
+// run three times, as a loop's region is made the second time it starts; every answer is what
+// `ww --interpret` gives (the test runner runs it both ways).
+
+fun failing(block : () -> any?) : string {
+  try {
+    block()
+  } catch (e : Exception) {
+    return "${e#.name}: ${e.message}"
+  }
+  return "no error"
+}
+fun thrice(block : () -> any?) : any? {
+  block()
+  block()
+  return block()
+}
+
+value Cell(var n : int, var w : float, var tag : byte) {
+  mutating fun bump(by : int) {
+    n += by
+    w += by * 0.5
+    tag = (tag.toInt() + by).toByteWrapped()
+  }
+}
+value Mote(var x : float, var y : float, var dx : float, var dy : float) {
+  mutating fun step(w : float, h : float) {
+    x += dx
+    y += dy
+    if (x < 0.0 or x >= w) { dx = -dx; x += dx }
+    if (y < 0.0 or y >= h) { dy = -dy; y += dy }
+  }
+}
+
+// Items of a list changed in place, in a loop.
+fun cells(n : int) : string {
+  val cs = List<Cell>(n) { Cell(it, it * 1.0, (it % 256).toByte()) }
+  for (round in 0 ..< 3) {
+    for (i in 0 ..< n) { cs[i].bump(i % 5) }
+  }
+  return "${cs[0]} ${cs[n - 1]} ${cs.sumOf { it.n }} ${cs.sumOf { it.tag.toInt() }}"
+}
+println(thrice { cells(1000) })   // expect: Cell(n=0, w=0.0, tag=0) Cell(n=1011, w=1005.0, tag=243) 505500 126108
+
+// A frame's place: a variable changed by its mutating method.
+fun local(n : int) : string {
+  var c = Cell(1, 2.0, 3)
+  for (i in 0 ..< n) { c.bump(1) }
+  return "$c"
+}
+println(thrice { local(300) })   // expect: Cell(n=301, w=152.0, tag=47)
+
+// Moved by each core in its part of the list, and the same moved one by one.
+fun motes(n : int) : List<Mote> { return List<Mote>(n) { Mote((it * 37 % 640) * 1.0, (it * 91 % 480) * 1.0, (it % 7 - 3) * 0.75 + 0.25, (it % 5 - 2) * 0.5 + 0.25) } }
+fun moved(parallel : bool) : string {
+  val ms = motes(20000)
+  for (frame in 0 ..< 20) {
+    if (parallel) { ms.parallelStream().forEach { it.step(640.0, 480.0) } } else { for (m in ms) { m.step(640.0, 480.0) } }
+  }
+  return "${ms[17]} ${ms.sumOf { it.x + it.y }}"
+}
+val one = moved(false)
+println(thrice { moved(true) } == one, one)   // expect: true Mote(x=634.0, y=112.0, dx=0.25, dy=0.25) 11365661.25
+
+// A value of five floats made where the function's place for its result is (WITH_FRAME_DESTINATION
+// left out, mkdest): a list's item replaceAll gives (one by one and by each core), a variable's
+// place, and none (a box).
+value Ball(val x : float, val y : float, val dx : float, val dy : float, val r : float) {
+  fun moved(w : float, h : float) : Ball {
+    var nx = x + dx
+    var ndx = dx
+    if (nx < r or nx > w - r) { ndx = -ndx; nx += 2.0 * ndx }
+    return Ball(nx, y + dy, ndx, dy, r)
+  }
+}
+fun balls(n : int) : List<Ball> { return List<Ball>(n) { Ball((it * 37 % 600) + 10.0, (it * 11 % 400) * 1.0, (it % 9 - 4) * 1.5, 0.5, 3.0 + it % 4) } }
+fun rolled(parallel : bool) : string {
+  val bs = balls(5000)
+  for (frame in 0 ..< 30) {
+    if (parallel) { bs.parallelStream().replaceAll { it.moved(640.0, 480.0) } } else { bs.replaceAll { it.moved(640.0, 480.0) } }
+  }
+  return "${bs[23]} ${bs.sumOf { it.x + it.dx }}"
+}
+println(thrice { rolled(false) }, thrice { rolled(true) } == rolled(false))   // expect: Ball(x=306.0, y=268.0, dx=1.5, dy=0.5, r=6.0) 1561953.0 true
+fun oneBall(n : int) : string {
+  var b = Ball(20.0, 0.0, 7.5, 1.0, 4.0)
+  var c = b
+  for (i in 0 ..< n) {
+    b = b.moved(100.0, 100.0)
+    c = c.moved(50.0, 50.0)
+  }
+  val kept : List<any> = [b.moved(100.0, 100.0)]
+  return "$b $c ${kept[0]}"
+}
+println(thrice { oneBall(500) })   // expect: Ball(x=20.0, y=500.0, dx=-7.5, dy=1.0, r=4.0) Ball(x=20.0, y=500.0, dx=7.5, dy=1.0, r=4.0) Ball(x=12.5, y=501.0, dx=-7.5, dy=1.0, r=4.0)

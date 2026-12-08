@@ -1,0 +1,79 @@
+// Native code setting a global in a loop (0.9.5234, 2026-12-07): `total += x` where total is a
+// global int, float, bool or Number. A global of a narrow type (int16, byte) or of a type with a
+// condition (D192) is still checked by the VM, and so is a value of another kind (a Number holding
+// an int given a float). Each is run three times, as a loop's region is made the second time it
+// starts; every answer and error is what `ww --interpret` gives (the test runner runs it both
+// ways).
+
+fun failing(block : () -> any?) : string {
+  try {
+    block()
+  } catch (e : Exception) {
+    return "${e#.name}: ${e.message}"
+  }
+  return "${block()}"
+}
+fun thrice(block : () -> any?) : any? {
+  block()
+  block()
+  return block()
+}
+
+var total = 0
+var weight = 0.0
+var flag = false
+var walked = 0
+
+fun sums(n : int) : string {
+  total = 0
+  weight = 0.0
+  flag = false
+  for (i in 0 ..< n) {
+    total += i % 7
+    weight += i * 0.25
+    if (i == n / 2) { flag = true }
+    walked++
+  }
+  return "$total $weight $flag"
+}
+println(thrice { sums(10000) }, walked)   // expect: 29994 12498750.0 true 30000
+
+// A Number that holds an int and then a float, set in the loop.
+var number : Number = 0
+fun numbers(n : int) : Number {
+  number = 0
+  for (i in 0 ..< n) {
+    number = if (i < n / 2) { i } else { i * 1.5 }
+  }
+  return number
+}
+println(thrice { numbers(100) })   // expect: 148.5
+
+// A global of no written type, given ints, then a string.
+var loose : any = 0
+fun looseOnes(n : int) : string {
+  for (i in 0 ..< n) { loose = if (i == n - 1) { "end" } else { i } }
+  return "$loose"
+}
+println(thrice { looseOnes(500) })   // expect: end
+
+// Narrow types: the VM's range checks.
+var small : int16 = 0
+var tiny : byte = 0
+fun narrow(n : int) : string {
+  for (i in 0 ..< n) {
+    small = i * 100
+    tiny = (i % 200).toByte()
+  }
+  return "$small $tiny"
+}
+println(thrice { narrow(300) }, failing { thrice { narrow(400) } }, small)   // expect: 29900 99 ClassCastException: 32800 does not fit in an int16, which holds -32768 to 32767; toInt16Wrapped() keeps the low 16 bits ('small') 32700
+
+// A type with a condition: each value is checked.
+type Digit = int where it in 0..9
+var digit : Digit = 0
+fun digits(n : int) : int {
+  for (i in 0 ..< n) { digit = i }
+  return digit
+}
+println(failing { thrice { digits(10) } }, failing { thrice { digits(11) } }, digit)   // expect: 9 IllegalArgumentException: 'digit' must be a Digit (it in 0..9); it is 10 9

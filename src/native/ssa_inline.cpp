@@ -58,7 +58,7 @@ const std::set<std::string, std::less<>>& frameSlots() {
                                                               "copyslot", "chki",  "chklist", "loadf",  "storef", "setnull", "notnull", "chkf",
                                                               "chkint", "chkbyk", "getpi",  "getpf",  "settrue", "setfalse", "getpv",
                                                               "setpi",  "setpf",  "setpv",  "setpb",  "idxw",    "idxwk",    "idxf",
-                                                              "idxfk",  "setwi",  "setf",   "setpc"};
+                                                              "idxfk",  "setwi",  "setf",   "setpc",  "isplace"};
     return stems;
 }
 
@@ -67,7 +67,7 @@ bool readsSlotOnly(std::string_view stem) {
     return stem == "isnull" || stem == "loadflag" || stem == "loadi" || stem == "loadf" || stem == "chki" || stem == "chklist" || stem == "chkf" ||
            stem == "chkint" || stem == "chkbyk" || stem == "getpi" || stem == "getpf" || stem == "notnull" || stem == "setpi" || stem == "setpf" ||
            stem == "setpv" || stem == "setpb" || stem == "idxw" || stem == "idxwk" || stem == "idxf" || stem == "idxfk" || stem == "setwi" ||
-           stem == "setf" || stem == "setpc";
+           stem == "setf" || stem == "setpc" || stem == "isplace";
 }
 // Of those, the ones that read a second slot of the frame, slot2 (getpv writes its slot2).
 bool readsSlot2(std::string_view stem) { return stem == "copyslot" || stem == "setpv" || stem == "setpb" || stem == "setpc"; }

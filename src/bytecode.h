@@ -1212,6 +1212,7 @@ struct NativeSeen {
     std::vector<Value> frame;                // the call's live slots
     std::vector<const ObjClass*> frameSmall;  // for each, a Small value's class (smallClassOf)
     std::vector<Value> globals;
+    std::vector<uint8_t> globalTypes;  // each global's declared type (VM::TypeConstraint::type; 2026-12-07, for setg)
     // What each variable the frame's closure captures held (2026-12-04: a captured local function called in a
     // loop, Snippy's module-level `def`s); empty where the frame is not found. Kept among the roots.
     std::vector<Value> upvalues;

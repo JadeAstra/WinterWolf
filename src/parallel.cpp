@@ -71,6 +71,7 @@ struct ParallelSection {
     const Obj* buffer = nullptr;                 // Chunks: once a piece, with its range of this buffer or list
     const std::vector<Value>* functions = nullptr;  // Functions: one of these a piece
     Value each;                                  // Gather: `function` makes a piece's result, this adds an item to it
+    Value pieceLoop;                             // Values: called once a piece with the list and `function` (__parallelEach)
     bool keep = false;                           // what the function returns is wanted
     bool replace = false;                        // Values: each item replaced by what the function gives for it
 
@@ -355,6 +356,19 @@ void VM::runParallelPiece(ParallelPiece& piece) {
                 bandObject_ = list;
                 bandFrom_ = piece.from;
                 bandTo_ = piece.to;
+                // A forEach's (2026-12-07): its items gone through by WinterWolf code once a piece (__parallelEach, its for over
+                // the band alone: VM::bandIterated_), whose loop and calls may be native code's, where this loop called into
+                // the VM at each item and the item's method into native code from there. WW_PARALLEL_EACH_CPP=1: as before.
+                if (section.pieceLoop.isObj()) {
+                    bandStop_ = &section.cancelled;
+                    struct Cleared {
+                        VM& vm;
+                        ~Cleared() { vm.bandIterated_ = nullptr, vm.bandStop_ = nullptr; }
+                    } cleared{*this};
+                    Value args[2] = {Value::object(list), section.function};
+                    call(section.pieceLoop, 2, args);
+                    break;
+                }
                 if (section.keep) piece.results.reserve(piece.to - piece.from);
                 for (size_t i = piece.from; i < piece.to && !section.cancelled.load(std::memory_order_relaxed); i++) {
                     const bool null = list->pack->nullable && (list->pack->nulls[i / 64] >> (i % 64) & 1);
@@ -704,6 +718,9 @@ Value VM::runParallel(Value source, Value function, bool keep, bool replace) {
     section.values = values;
     section.keep = keepAll;
     section.replace = replace && values != nullptr;
+    static const bool eachCpp = std::getenv("WW_PARALLEL_EACH_CPP") != nullptr;
+    if (values != nullptr && !keepAll && !replace && !eachCpp)
+        if (const Value loop = globalNamed("__parallelEach"); loop.isObjType(ObjType::Closure)) section.pieceLoop = loop;
     // Which items are null is kept in bits, 64 to a word: a list that may hold null is cut at whole
     // words, so that no two cores set bits of the same word as they replace items.
     const size_t align = values != nullptr && values->pack->nullable ? 64 : 1;
@@ -723,6 +740,11 @@ Value VM::runParallel(Value source, Value function, bool keep, bool replace) {
     for (const ParallelPiece& piece : section.pieces) out->values().insert(out->values().end(), piece.results.begin(), piece.results.end());
     account(out->values().size() * sizeof(Value));
     return Value::object(out);
+}
+
+Value VM::parallelBand(Value list) {
+    if (list.isObj() && list.as.obj == bandObject_ && list.as.obj->type == ObjType::List) bandIterated_ = list.as.obj;
+    return list;
 }
 
 void VM::runParallelChunks(Value buffer, Value function, size_t align) {
@@ -1299,6 +1321,10 @@ void registerParallel(VM& vm) {
     def("run", 3, 3, [](VM& vm, int, Value* args) -> Value { return vm.runParallel(args[0], args[1], args[2].truthy()); });
     // replace(list, function): each item of the list replaced by what the function gives for it.
     def("replace", 2, 2, [](VM& vm, int, Value* args) -> Value { return vm.runParallel(args[0], args[1], false, true); });
+    // band(list): the list, the next for over it, where it is this piece's band, going through the band alone
+    // (__parallelEach, 2026-12-07); anything else as it is.
+    def("band", 1, 1, [](VM& vm, int, Value* args) -> Value { return vm.parallelBand(args[0]); });
+    asNative(*parallel->statics.find(vm.intern("band")))->readsNoBand = true;
 
     // chunks(buffer, function): the function once on each core, with the range of positions
     // of the buffer that the core may write.

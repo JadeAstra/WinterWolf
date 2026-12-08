@@ -83,6 +83,8 @@ struct Shared {  // native.h's RegionShared
     bool (*tryBegin)(void* vm, const void* base, int64_t top, int64_t target) noexcept;
     bool (*tryEnd)(void* vm, const void* base) noexcept;
     uint64_t* tableMissed;
+    uint64_t bandFrom, bandTo;
+    const void* (*destination)(void* vm, const void* base) noexcept;
 };
 struct Ctx {  // native.h's RegionContext, its words typed as the steps read them
     const volatile uint8_t* attention;
@@ -255,6 +257,11 @@ INLINE uint64_t ctxCore(Frame base) { return ctx->core; }
 INLINE const void* ctxBand(Frame base) { return ctx->band; }
 INLINE bool mayRead(const uint8_t* o, Frame base) {
     return o != ctxBand(base) && (o[kObjCore] == ctxCore(base) || o[kObjCore] == 0);
+}
+// Whether item `index` of the list o is one of the band lent to this core in a parallel section, which it may read and
+// change (0.9.5234: a parallel stream's `it.step(...)`, `this` a Ref to its item; the VM's refQuickly).
+INLINE bool bandItem(const uint8_t* o, uint64_t index, Frame base) {
+    return o == ctxBand(base) && index >= ctx->shared->bandFrom && index < ctx->shared->bandTo;
 }
 template <typename T>
 INLINE T word(const uint8_t* at) {
@@ -1414,6 +1421,15 @@ STENCIL(getg) {
     std::memcpy(&(*slot2At(base)), g, sizeof(Slot));
     NEXT;
 }
+// Global ww_ki = slot ww_slot, an int, a float or a bool, where the global holds one of the same kind, on core 0, as the
+// VM's SET_GLOBAL writes it (2026-12-07; its declared type one that takes any of the kind, seen as the region was made).
+STENCIL(setg) {
+    Slot* g = reinterpret_cast<Slot*>(const_cast<uint8_t*>(reinterpret_cast<const uint8_t*>(ctx->globals))) + ww_ki;
+    const Slot& v = (*slotAt(base));
+    if (ctxCore(base) != 0 || v.kind != g->kind || (v.kind != kKindInt && v.kind != kKindFloat && v.kind != kKindBool)) EXIT;
+    std::memcpy(g, &v, sizeof(Slot));
+    NEXT;
+}
 // Making a value of a value type kept in the value itself, from its header's byte fields (B3:
 // `Color(r, g, b, a)`): ia |= the byte in ic, ww_ki bits up; then slot (ww_slot2 &
 // 0xFFFFFFFF) = a value of the type numbered (ww_slot2 >> 32) holding ia, where slot ww_slot
@@ -1443,6 +1459,73 @@ STENCIL(mkbox) {
     putValue(&(*slot2At(base)), kKindObj, reinterpret_cast<uint64_t>(box));
     NEXT;
 }
+// Where the frame's place for its result, the Value d, may take a value of the class ww_ki (as the VM's makeFromHeader
+// writes one there): a Ref, none deep, to a list's item of the class, not null, with no type kept beside it, that this
+// core may change (its own list, not frozen, or the band lent to it); or to a frame's place, empty (then given the
+// class, as the VM gives it) or holding the class, the value no larger than a place (ww_ret). Null where not.
+INLINE uint8_t* destinationBytes(const Slot& d, Frame base) {
+    const uint64_t head = word<uint64_t>(reinterpret_cast<const uint8_t*>(&d));
+    if ((head & 0xFFFFFFFF) != kKindRef) return nullptr;
+    uint8_t* const o = const_cast<uint8_t*>(d.p);
+    if (o[kObjType] == kTypePlaces) {
+        if (head != kKindRef || ww_ret > 64) return nullptr;
+        const int64_t had = word<int64_t>(o + kPlaceClass);
+        if (had != 0 && had != ww_ki) return nullptr;
+        const int64_t cls = ww_ki, none = 0;
+        std::memcpy(o + kPlaceClass, &cls, 8);
+        std::memcpy(o + kPlaceType, &none, 8);
+        return o + kPlaceData;
+    }
+    if (o[kObjType] != kTypeList || o[kObjFrozen] != 0) return nullptr;
+    const uint64_t index = head >> 32;
+    if (o[kObjCore] != ctxCore(base) && !bandItem(o, index, base)) return nullptr;
+    const uint8_t* pack = word<const uint8_t*>(o + kListPack);
+    if (pack == nullptr || pack[kPackStore] != kStoreItems || word<int64_t>(pack + kPackItemClass) != ww_ki || word<uint32_t>(pack + kPackTypeSlot) != 0)
+        return nullptr;
+    if (index >= word<uint64_t>(pack + kPackCount) || nullItem(pack, index)) return nullptr;
+    return word<uint8_t*>(pack + kPackBlock) + index * word<uint32_t>(pack + kPackWidth);
+}
+// Making a value of a value type where the place given for the function's result is (0.9.5234: WITH_FRAME_DESTINATION
+// left out of native code, `return Ball(nx, ny, ndx, ndy, radius)` made in the list's item replaceAll gives, as the
+// VM makes it; in a box, Ball.moved took twice as long): where slot ww_slot holds the class ww_ki, slot ww_slot2 = a
+// Ref to that place where it may take it (destinationBytes), else a box made as mkbox makes one. Its fields are
+// written next (dsti, dstf, dstb), which nothing between reads.
+STENCIL(mkdest) {
+    const Slot& f = (*slotAt(base));
+    if (f.kind != kKindObj || reinterpret_cast<int64_t>(f.p) != ww_ki) EXIT;
+    if (const Slot* const d = static_cast<const Slot*>(ctx->shared->destination(ctx->vm, base.s)); d != nullptr && destinationBytes(*d, base) != nullptr) {
+        std::memcpy(&(*slot2At(base)), d, sizeof(Slot));
+        NEXT;
+    }
+    void* const box = ctx->shared->makeBox(ctx->vm, reinterpret_cast<const void*>(ww_ki));
+    if (box == nullptr) EXIT;
+    putValue(&(*slot2At(base)), kKindObj, reinterpret_cast<uint64_t>(box));
+    NEXT;
+}
+// The bytes of the value mkdest just made in slot ww_slot: in its box, or where its Ref says (checked by mkdest).
+INLINE uint8_t* madeBytes(const Slot& s) {
+    uint8_t* const o = const_cast<uint8_t*>(s.p);
+    if (s.kind == kKindObj) return o + kValueData;
+    if (o[kObjType] == kTypePlaces) return o + kPlaceData;
+    const uint8_t* pack = word<const uint8_t*>(o + kListPack);
+    return word<uint8_t*>(pack + kPackBlock) + (word<uint64_t>(reinterpret_cast<const uint8_t*>(&s)) >> 32) * word<uint32_t>(pack + kPackWidth);
+}
+#define DSTI(a, ...)                                                            \
+    STENCIL(dsti_##a) {                                                         \
+        { const int64_t v_ = i##a; std::memcpy(madeBytes(*slotAt(base)) + ww_ki, &v_, 8); } \
+        NEXT;                                                                   \
+    }                                                                           \
+    STENCIL(dstb_##a) {                                                         \
+        madeBytes(*slotAt(base))[ww_ki] = static_cast<uint8_t>(i##a);           \
+        NEXT;                                                                   \
+    }
+I_A(DSTI, x)
+#define DSTF(a, ...)                                                            \
+    STENCIL(dstf_##a) {                                                         \
+        { const double d_ = f##a; std::memcpy(madeBytes(*slotAt(base)) + ww_ki, &d_, 8); } \
+        NEXT;                                                                   \
+    }
+F_A(DSTF, x)
 // Making an object of a class (emitter plan part 8): where slot ww_slot holds the class of the plan ww_ki
 // (what is called), the object made by the VM (ctx->shared->makeObject; null where a collection is due, and then
 // the VM makes the call), and slot ww_slot2 = it. The fields its arguments give are written next (boxi,
@@ -1740,6 +1823,56 @@ INLINE void added(uint8_t* pack) {
         NEXT;                                                                   \
     }
 I_A(ADDSM, x)
+// A value of a value type made from its header, any width, added at the end of the list in slot ww_slot (ADD_NEW,
+// `pts.add(Point(x, y))`, 2026-12-07), in three parts with no way out after the first: addroom checks what addsm does
+// (but the width) and zeroes the new item's bytes past the list's end, as the VM's addNew starts from zeros; the
+// item_ steps write its fields there from registers, ww_ki bytes in; itemdone counts it. A list with no room the VM
+// cannot make here: to the VM by the jump (it makes room, which is no miss); anything else the VM's.
+INLINE uint8_t* listEnd(Frame base) { return word<uint8_t*>(word<uint8_t*>((*slotAt(base)).p + kListPack) + kPackBlock + 8); }
+STENCIL(addroom) {
+    const Slot& f = (*slot2At(base));
+    if (f.kind != kKindObj || reinterpret_cast<int64_t>(f.p) != ww_ki) EXIT;
+    const Slot& s = (*slotAt(base));
+    if (s.kind != kKindObj) EXIT;
+    const uint8_t* o = s.p;
+    if (o[kObjType] != kTypeList || o[kObjCore] != ctxCore(base) || o[kObjFrozen] != 0 || o == ctxBand(base)) EXIT;
+    uint8_t* const pack = word<uint8_t*>(o + kListPack);
+    if (pack == nullptr || pack[kPackStore] != kStoreItems || word<int64_t>(pack + kPackItemClass) != ww_ki ||
+        word<const void*>(pack + kPackItemType) != nullptr || word<uint32_t>(pack + kPackTypeSlot) != 0)
+        EXIT;
+    const uint32_t width = word<uint32_t>(pack + kPackWidth);
+    uint8_t* end = word<uint8_t*>(pack + kPackBlock + 8);
+    if (static_cast<uint64_t>(word<uint8_t*>(pack + kPackBlock + 16) - end) < width ||
+        (pack[kPackNullable] != 0 && !nullWordAt(pack, word<uint64_t>(pack + kPackCount)))) {
+        if (!roomMayBeMade(base, pack) || !ctx->shared->makeRoom(ctx->vm, o)) JUMP;
+        end = word<uint8_t*>(pack + kPackBlock + 8);
+        if (static_cast<uint64_t>(word<uint8_t*>(pack + kPackBlock + 16) - end) < width ||
+            (pack[kPackNullable] != 0 && !nullWordAt(pack, word<uint64_t>(pack + kPackCount))))
+            JUMP;
+    }
+    std::memset(end, 0, width);
+    NEXT;
+}
+#define ITEMI(a, ...)                                                           \
+    STENCIL(itemi_##a) {                                                        \
+        std::memcpy(listEnd(base) + ww_ki, &i##a, 8);                           \
+        NEXT;                                                                   \
+    }                                                                           \
+    STENCIL(itemb_##a) {                                                        \
+        listEnd(base)[ww_ki] = static_cast<uint8_t>(i##a);                      \
+        NEXT;                                                                   \
+    }
+I_A(ITEMI, x)
+#define ITEMF(a, ...)                                                           \
+    STENCIL(itemf_##a) {                                                        \
+        { const double d_ = f##a; std::memcpy(listEnd(base) + ww_ki, &d_, 8); } \
+        NEXT;                                                                   \
+    }
+F_A(ITEMF, x)
+STENCIL(itemdone) {
+    added(word<uint8_t*>((*slotAt(base)).p + kListPack));
+    NEXT;
+}
 // An int (ia) added to a List<int>.
 #define ADDLI(a, ...)                                                           \
     STENCIL(pushi_##a) {                                                        \
@@ -1956,6 +2089,13 @@ STENCIL(notnull) {
     if ((*slotAt(base)).kind == kKindNull) EXIT;
     NEXT;
 }
+// PLACE_LOCAL's quick way (2026-12-07): on where slot ww_slot holds a Ref into a list or an object,
+// which the region then copies; anything else the VM's, which works out the place.
+STENCIL(isplace) {
+    const Slot& v = *slotAt(base);
+    if (v.kind != kKindRef || (v.p[kObjType] != kTypeList && v.p[kObjType] != kTypeInstance)) EXIT;
+    NEXT;
+}
 // CHECK_TYPE of a class type (2026-12-03, toww's `var op : Instruction?`): slot ww_slot's value null where the type
 // takes it (ww_ki, a TypeId: kTypeNullable 0x80), or an object of the class slot ww_slot2 holds; else the VM's
 // check (RegionShared::fitsType: a subclass's object), and where that says no, the VM's, which throws.
@@ -1965,6 +2105,28 @@ STENCIL(fitst) {
     if (v.kind == kKindNull && (ww_ki & 0x80) != 0) NEXT;
     if (cls.kind != kKindObj) EXIT;
     if (v.kind == kKindObj && v.p[kObjType] == kTypeInstance && word<const uint8_t*>(v.p + kInstClass) == cls.p) NEXT;
+    // A small value (0.9.5234: `return Rgba(...)` checked at CHECK_RETURN, which missed each time): of the class
+    // when its number is the class's; of another, the VM's (a value class fits no other class).
+    if (v.kind == kKindSmall) {
+        const uint64_t head = word<uint64_t>(reinterpret_cast<const uint8_t*>(&v));
+        const uint32_t id = word<uint32_t>(cls.p + kClassSmallId);
+        if (id != 0 && (head >> 32) == id) NEXT;
+        EXIT;
+    }
+    // A value in a box of the class itself (0.9.5234: `return Ball(...)`, five floats, made by mkbox): fits.
+    if (v.kind == kKindObj && v.p[kObjType] == kTypeValue && word<const uint8_t*>(v.p + kPlaceClass) == cls.p) NEXT;
+    // Or made where the function's place for its result is (mkdest): a Ref, none deep, to a frame's place or a list's
+    // item holding the class.
+    if (const uint64_t head = word<uint64_t>(reinterpret_cast<const uint8_t*>(&v)); (head & 0xFFFFFFFF) == kKindRef) {
+        const uint8_t* const o = v.p;
+        if (o[kObjType] == kTypePlaces && head == kKindRef && word<const uint8_t*>(o + kPlaceClass) == cls.p) NEXT;
+        if (o[kObjType] == kTypeList) {
+            const uint8_t* const pack = word<const uint8_t*>(o + kListPack);
+            if (pack != nullptr && pack[kPackStore] == kStoreItems && word<const uint8_t*>(pack + kPackItemClass) == cls.p &&
+                (head >> 32) < word<uint64_t>(pack + kPackCount) && !nullItem(pack, head >> 32))
+                NEXT;
+        }
+    }
     if (!ctx->shared->fitsType(ctx->vm, &v, ww_ki, cls.p)) EXIT;
     NEXT;
 }
@@ -2098,7 +2260,7 @@ INLINE const uint8_t* valueField(const Slot& s, Frame base) {
     if (const uint8_t* const boxed = boxedBytes(base, s, head)) return boxed + offset;
     if ((head & 0xFFFFFFFF) != kKindRef) return nullptr;  // a Ref none deep, at its item's start
     const uint8_t* o = s.p;
-    if (o[kObjType] != kTypeList || !mayRead(o, base)) return nullptr;
+    if (o[kObjType] != kTypeList || !(mayRead(o, base) || bandItem(o, head >> 32, base))) return nullptr;
     const uint8_t* pack = word<const uint8_t*>(o + kListPack);  // its items may be null; this one not (2026-11-16)
     if (pack == nullptr || pack[kPackStore] != kStoreItems || word<int64_t>(pack + kPackItemClass) != ww_ki) return nullptr;
     const uint64_t index = head >> 32;
@@ -2115,7 +2277,7 @@ INLINE const uint8_t* valueBytes(const Slot& s, Frame base, uint64_t id) {
     if (const uint8_t* const boxed = boxedBytes(base, s, head)) return boxed;
     if ((head & 0xFFFFFFFF) != kKindRef) return nullptr;
     const uint8_t* o = s.p;
-    if (o[kObjType] != kTypeList || !mayRead(o, base)) return nullptr;
+    if (o[kObjType] != kTypeList || !(mayRead(o, base) || bandItem(o, head >> 32, base))) return nullptr;
     const uint8_t* pack = word<const uint8_t*>(o + kListPack);  // its items may be null; this one not (2026-11-16)
     if (pack == nullptr || pack[kPackStore] != kStoreItems || word<int64_t>(pack + kPackItemClass) != ww_ki) return nullptr;
     const uint64_t index = head >> 32;
@@ -2166,6 +2328,47 @@ I_A(VALP, x)
         NEXT;                                                                   \
     }
 F_W(VALPF, x)
+// A field of a value of a value type written in place through the Ref in slot ww_slot (0.9.5234: `x += dx` in a value
+// type's mutating method, `this` a Ref; the VM's refAt with `write`): a Ref, none deep, to an item of a list of the class
+// ww_ki's items that its core may change (its own, not frozen) or of the band lent to this core in a parallel section, or
+// to a frame's place holding one (always open to change); the field ww_slot2 bytes into it. Anything else (a Small value,
+// a box, another core's item) the VM's.
+INLINE uint8_t* valueFieldToSet(const Slot& s, Frame base) {
+    const uint64_t head = word<uint64_t>(reinterpret_cast<const uint8_t*>(&s));
+    if ((head & 0xFFFFFFFF) != kKindRef) return nullptr;
+    uint8_t* const o = const_cast<uint8_t*>(s.p);
+    const uint64_t offset = static_cast<uint64_t>(ww_slot2);
+    if (o[kObjType] == kTypePlaces) return head == kKindRef && word<int64_t>(o + kPlaceClass) == ww_ki ? o + kPlaceData + offset : nullptr;
+    if (o[kObjType] != kTypeList || o[kObjFrozen] != 0) return nullptr;
+    const uint64_t index = head >> 32;
+    if (o[kObjCore] != ctxCore(base) && !bandItem(o, index, base)) return nullptr;
+    const uint8_t* pack = word<const uint8_t*>(o + kListPack);
+    if (pack == nullptr || pack[kPackStore] != kStoreItems || word<int64_t>(pack + kPackItemClass) != ww_ki) return nullptr;
+    if (index >= word<uint64_t>(pack + kPackCount) || nullItem(pack, index)) return nullptr;
+    return word<uint8_t*>(pack + kPackBlock) + index * word<uint32_t>(pack + kPackWidth) + offset;
+}
+#define SETVPI(a, ...)                                                          \
+    STENCIL(setvpi_##a) {                                                       \
+        uint8_t* at = valueFieldToSet((*slotAt(base)), base);                    \
+        if (at == nullptr) EXIT;                                                \
+        { const int64_t v_ = i##a; std::memcpy(at, &v_, 8); }                   \
+        NEXT;                                                                   \
+    }                                                                           \
+    STENCIL(setvpb_##a) {                                                       \
+        uint8_t* at = valueFieldToSet((*slotAt(base)), base);                    \
+        if (at == nullptr) EXIT;                                                \
+        *at = static_cast<uint8_t>(i##a);                                       \
+        NEXT;                                                                   \
+    }
+I_A(SETVPI, x)
+#define SETVPF(a, ...)                                                          \
+    STENCIL(setvpf_##a) {                                                       \
+        uint8_t* at = valueFieldToSet((*slotAt(base)), base);                    \
+        if (at == nullptr) EXIT;                                                \
+        { const double d_ = f##a; std::memcpy(at, &d_, 8); }                    \
+        NEXT;                                                                   \
+    }
+F_A(SETVPF, x)
 
 // ---- Slots, and going on ----
 
@@ -2581,6 +2784,29 @@ STENCIL(idxvk) {
     if (!valueItem(base, ww_ki)) EXIT;
     NEXT;
 }
+// Item ic of the list kept as values in slot ww_slot = the value in slot ww_slot2, whole, as the VM's listSet writes
+// it (2026-12-07): the list its core's own, not frozen, not the one lent to the section, the item in range, the value
+// no Ref (which the VM's own() makes a value of). Anything else the VM's.
+INLINE bool setValueItem(Frame base, int64_t index) {
+    const Slot& s = (*slotAt(base));
+    if (s.kind != kKindObj) return false;
+    const uint8_t* const o = s.p;
+    if (o[kObjType] != kTypeList || o[kObjCore] != ctxCore(base) || o[kObjFrozen] != 0 || o == ctxBand(base)) return false;
+    if (word<const uint8_t*>(o + kListPack) != nullptr) return false;
+    Slot* const first = word<Slot*>(o + kListItems);
+    const Slot* const last = word<const Slot*>(o + kListItems + 8);
+    if (static_cast<uint64_t>(index) >= static_cast<uint64_t>(last - first)) return false;
+    const Slot& v = (*slot2At(base));
+    if (v.kind == kKindRef) return false;
+    std::memcpy(first + index, &v, sizeof(Slot));
+    return true;
+}
+#define SETV(c, ...)                                                            \
+    STENCIL(setv_##c) {                                                         \
+        if (!setValueItem(base, i##c)) EXIT;                                    \
+        NEXT;                                                                   \
+    }
+I_A(SETV, x)
 // The next item of a list kept as values, to slot ww_slot2; to the jump's target where there
 // are no more.
 STENCIL(iterv) {
@@ -2677,11 +2903,15 @@ I_A(ITERI, x)
 STENCIL(iterref) {
     const uint8_t* list;
     uint8_t* it = listIterator((*slotAt(base)), list);
-    if (it == nullptr || list == ctxBand(base)) EXIT;
+    if (it == nullptr) EXIT;
+    const uint64_t index = word<uint64_t>(it + kIterIndex), end = word<uint64_t>(it + kIterEnd);
+    // (The band lent to this core, where the iterator goes through no more of it than that: __parallelEach's, ObjIterator::end,
+    // 2026-12-07. Once its section is cancelled, ObjIterator::stop, no more.)
+    if (list == ctxBand(base) && (index < ctx->shared->bandFrom || end > ctx->shared->bandTo)) EXIT;
     const uint8_t* const pack = word<const uint8_t*>(list + kListPack);
     if (pack == nullptr || pack[kPackStore] != kStoreItems) EXIT;
-    const uint64_t index = word<uint64_t>(it + kIterIndex);
-    if (index >= word<uint64_t>(pack + kPackCount)) JUMP;
+    if (index >= word<uint64_t>(pack + kPackCount) || index >= end) JUMP;
+    if (const volatile uint8_t* const stop = word<const volatile uint8_t*>(it + kIterStop); stop != nullptr && *stop != 0) JUMP;
     if (nullItem(pack, index)) {
         // A list whose items may be null (2026-11-16): null, as the VM's IterNextRef gives it.
         storeSlot(&(*slot2At(base)), 0, kKindNull, 0);
