@@ -51,6 +51,10 @@ object X509Oid {
   const subjectKeyId = "2.5.29.14"
   const keyUsage = "2.5.29.15"
   const subjectAltName = "2.5.29.17"
+  // TLS-ALPN-01's (RFC 8737): the SHA-256 of the key authorization, in a certificate shown for acme-tls/1.
+  const acmeIdentifier = "1.3.6.1.5.5.7.1.31"
+  // A certificate request's attribute holding the extensions asked for (PKCS #9).
+  const extensionRequest = "1.2.840.113549.1.9.14"
   const issuerAltName = "2.5.29.18"
   const basicConstraints = "2.5.29.19"
   const nameConstraints = "2.5.29.30"
@@ -550,9 +554,11 @@ class Certificate {
     // digitalSignature), at most `pathLength` CAs under it where given; it has no extended key
     // usage unless given one. A leaf is for signing (digitalSignature) and, unless
     // `extendedKeyUsage` says otherwise, for TLS servers and clients both ([] leaves the extension
-    // out: any purpose). `keyUsage` given replaces what is chosen. Every certificate has a subject
-    // key identifier (the first 160 bits of the SHA-256 of its key, as RFC 7093 has it) and an
-    // authority key identifier (its issuer's), basic constraints marked critical, and a serial
+    // out: any purpose). `keyUsage` given replaces what is chosen. `extensions` are added as given,
+    // after those (as TLS-ALPN-01's acmeIdentifier, RFC 8737); one of the kinds written here is
+    // refused. Every certificate has a subject key identifier (the first 160 bits of the SHA-256
+    // of its key, as RFC 7093 has it) and an authority key identifier (its issuer's), basic
+    // constraints marked critical, and a serial
     // number of 16 random bytes.
     //
     // Signed with SHA-256 by an Ed25519, P-256 or RSA key (PKCS #1 v1.5), with SHA-384 by a P-384
@@ -569,7 +575,13 @@ class Certificate {
     fun make(key : PrivateKey | PublicKey, subject : string | DistinguishedName, names : view List<string> = [],
              validFor : Duration = 365.days, notBefore : Instant? = null, issuer : view Certificate? = null,
              issuerKey : PrivateKey? = null, isCa : bool = false, pathLength : int? = null,
-             keyUsage : view Set<KeyUsage>? = null, extendedKeyUsage : view List<string>? = null) : Certificate throws CertificateException {
+             keyUsage : view Set<KeyUsage>? = null, extendedKeyUsage : view List<string>? = null,
+             extensions : view List<CertificateExtension> = []) : Certificate throws CertificateException {
+      for (x in extensions) {
+        if (x.oid in [X509Oid.basicConstraints, X509Oid.keyUsage, X509Oid.extendedKeyUsage, X509Oid.subjectAltName, X509Oid.subjectKeyId, X509Oid.authorityKeyId]) {
+          throw IllegalArgumentException("the extension ${x.oid} is one Certificate.make writes itself: give its parts (names, isCa, keyUsage) instead")
+        }
+      }
       val publicKey = key is PrivateKey ? __publicOf(key as PrivateKey) : key as PublicKey
       val spki = PublicKeys.toDer(publicKey)
       if ((issuer == null) != (issuerKey == null)) { throw IllegalArgumentException("an issuer and its key are given together, or neither") }
@@ -630,6 +642,13 @@ class Certificate {
           }
           all.sequence { e -> e.oid(X509Oid.subjectKeyId).octetString(DerWriter().octetString(ski).toBytes()) }
           all.sequence { e -> e.oid(X509Oid.authorityKeyId).octetString(DerWriter().sequence { a -> a.value(0x80, aki) }.toBytes()) }
+          for (x in extensions) {
+            all.sequence { e ->
+              e.oid(x.oid)
+              if (x.critical) { e.boolean(true) }
+              e.octetString(x.value)
+            }
+          }
         } }
       }.toBytes()
       return Certificate(DerWriter().sequence { c -> c.raw(tbs).raw(algorithmDer!!).bitString(__signTbs(signer!!, tbs)) }.toBytes())
@@ -1104,10 +1123,12 @@ fun __signatureProblemOf(cert : view Certificate, ca : view Certificate) : strin
 }
 
 // Why `cert`'s signature is not good for `key`, or null where it is.
-fun __signatureProblem(cert : view Certificate, key : view PublicKey) : string? {
-  val alg = cert.signatureAlgorithm
-  val tbs = cert.tbs
-  val sig = cert.signature
+fun __signatureProblem(cert : view Certificate, key : view PublicKey) : string? =>
+  __signatureProblemFor(cert.signatureAlgorithm, cert.signatureAlgorithmDer, cert.tbs, cert.signature, key)
+
+// Why `sig` is not a good signature of `tbs` by `key` with the algorithm `alg` (its whole
+// AlgorithmIdentifier `algDer`), or null where it is: a certificate's, a certificate request's.
+fun __signatureProblemFor(alg : string, algDer : Bytes, tbs : Bytes, sig : Bytes, key : view PublicKey) : string? {
   try {
     when (alg) {
       X509Oid.md5WithRsa, X509Oid.sha1WithRsa, X509Oid.ecdsaWithSha1 -> return "it is signed with ${alg == X509Oid.md5WithRsa ? "MD5" : "SHA-1"}, which is no longer trusted"
@@ -1122,13 +1143,13 @@ fun __signatureProblem(cert : view Certificate, key : view PublicKey) : string? 
         if (key !is RsaPublicKey) { return "an RSA signature from a key that is not RSA" }
         val rsa = key as RsaPublicKey
         if (rsa.bits < 2048 or rsa.bits % 8 != 0) { return "an RSA key of ${rsa.bits} bits signed it (2048 or more, in whole bytes, are trusted)" }
-        val hash = __pssHash(cert.signatureAlgorithmDer)
+        val hash = __pssHash(algDer)
         if (hash == null) { return "RSA-PSS with parameters not taken here (SHA-256, SHA-384 or SHA-512, MGF1 with the same hash, a salt of the hash's size)" }
         return rsa.verify(tbs, sig, hash!!, RsaPadding.pss()) ? null : "its signature is not good"
       }
       X509Oid.ecdsaWithSha256, X509Oid.ecdsaWithSha384, X509Oid.ecdsaWithSha512 -> {
         if (key !is EcPublicKey) { return "an ECDSA signature from a key that is not an elliptic curve's" }
-        val params = DerReader(cert.signatureAlgorithmDer).sequence()
+        val params = DerReader(algDer).sequence()
         params.oid()
         if (!params.isEmpty) { return "ECDSA with parameters, which it has not" }
         val hash = alg == X509Oid.ecdsaWithSha256 ? Sha256() as Hash : alg == X509Oid.ecdsaWithSha384 ? Sha384() as Hash : Sha512() as Hash

@@ -158,3 +158,19 @@ refused otherwise; `TlsSocket.extendedMasterSecret` is then false, worth a line 
 ```
 val forMail = TlsClientOptions(trust = TrustStore.none, legacySuites = true)
 ```
+
+## JSON Web Signatures and certificate requests
+
+`Jws.sign(key, header, payload)` signs as JWS's flattened JSON (RFC 7515) with ES256, ES384, RS256 or
+EdDSA, as ACME and many web APIs ask; `Jws.read` reads one back and `verify(key)` checks it. `Jwk.of`
+writes a public key as a JSON Web Key and `Jwk.read` reads one; `Jwk.thumbprint` is RFC 7638's.
+`CertificateRequest.make(key, names)` is the PKCS #10 request a CA signs (ACME's finalize takes its
+`der`); `CertificateRequest(der)` reads one, its `names` and `isSigned`. `Certificate.make` takes
+`extensions` of the program's own beside those it writes itself, as TLS-ALPN-01's acmeIdentifier.
+
+```
+val key = P256PrivateKey.generate()
+val signed = Jws.sign(key, {"nonce": "abc"}, "{\"hello\":1}")
+println(Jws.read(signed).verify(key.publicKey))                              // prints: true
+println(CertificateRequest.make(key, ["mail.example.com"]).subject)          // prints: CN=mail.example.com
+```

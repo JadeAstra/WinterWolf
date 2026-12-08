@@ -1,0 +1,141 @@
+// ---- Certificate requests (PKCS #10, RFC 2986; the projects' needs plan, part 8) ----
+// What a CA is sent to sign: the key's public half, the names asked for, signed by the key so the
+// CA knows the asker holds it. ACME's finalize takes one; so do CAs by hand.
+//
+//   val key = P256PrivateKey.generate()
+//   val csr = CertificateRequest.make(key, ["mail.example.com", "mta-sts.example.com"])
+//   csr.der                                        // for ACME, base64url
+//   csr.toPem()                                    // -----BEGIN CERTIFICATE REQUEST-----
+
+// A PKCS #10 certificate request, read from its DER or made.
+class CertificateRequest {
+  // Its bytes, DER.
+  val der : Bytes
+  // The subject asked for (often empty or CN=, a CA taking the names from the extension).
+  val subject : DistinguishedName
+  // The public key asked for, its SubjectPublicKeyInfo DER.
+  val publicKeyDer : Bytes
+  // The subject alternative names asked for (its extension request's), and every extension asked.
+  val names : view List<GeneralName>
+  // Every extension asked for, the names among them.
+  val extensions : view List<CertificateExtension>
+  internal val info : Bytes
+  internal val algorithm : string
+  internal val algorithmDer : Bytes
+  internal val signature : Bytes
+
+  // One read from its DER: a CertificateException where it is not one. Its signature is not
+  // checked here: isSigned says.
+  fun init(der : Bytes) throws CertificateException {
+    try {
+      val outer = DerReader(der).sequence()
+      val infoAt = outer.position
+      val infoValue = outer.expect(DerTag.sequence)
+      val infoDer = infoValue.encoded(infoAt)
+      val algDer = outer.raw()
+      val alg = DerReader(algDer).sequence().oid()
+      val sig = outer.bitString()
+      outer.done()
+      val r = outer.over(infoValue)
+      if (r.integer() != 0) { throw CertificateException("a certificate request is version 1 (0)") }
+      val subjectDer = r.raw()
+      val spki = r.raw()
+      val asked : List<CertificateExtension> = []
+      var altNames : List<GeneralName> = []
+      val attributes = r.implicit(0)
+      if (attributes != null) {
+        val a = DerReader(attributes!!.bytes, attributes!!.start, attributes!!.size)
+        while (!a.isEmpty) {
+          val attribute = a.sequence()
+          val oid = attribute.oid()
+          if (oid == X509Oid.extensionRequest) {
+            val list = attribute.set().sequence()
+            while (!list.isEmpty) {
+              val e = list.sequence()
+              val eOid = e.oid()
+              val critical = e.peekTag() == DerTag.boolean ? e.boolean() : false
+              val value = e.octetString()
+              asked.add(CertificateExtension(eOid, critical, value))
+              if (eOid == X509Oid.subjectAltName) { altNames = __generalNames(DerReader(value).sequence()) }
+            }
+          }
+        }
+      }
+      r.done()
+      this.der = Bytes(der)
+      this.subject = DistinguishedName(subjectDer)
+      this.publicKeyDer = spki
+      this.names = altNames
+      this.extensions = asked
+      this.info = infoDer
+      this.algorithm = alg
+      this.algorithmDer = algDer
+      this.signature = sig
+    } catch (e : DerException) {
+      throw CertificateException("a certificate request that cannot be read: ${e.message}")
+    }
+  }
+
+  // Its public key: a CertificateException where it is of a kind not known here.
+  val publicKey : PublicKey
+    get() throws CertificateException {
+      try {
+        return PublicKeys.fromDer(publicKeyDer)
+      } catch (e : DerException) {
+        throw CertificateException("a public key not taken here: ${e.message}")
+      }
+    }
+
+  // Whether it is signed by the key it asks for (as a CA checks before signing).
+  val isSigned : bool
+    get() {
+      try {
+        return __signatureProblemFor(algorithm, algorithmDer, info, signature, publicKey) == null
+      } catch (e : Exception) {
+        return false
+      }
+    }
+
+  // Its PEM text, "CERTIFICATE REQUEST".
+  fun toPem() : string => Pem.write("CERTIFICATE REQUEST", der)
+
+  static {
+    // A request for `names` (DNS names, IP addresses or email addresses, as Certificate.make
+    // takes them), signed by `key` (Ed25519, P-256, P-384 or RSA). The subject is `subject` where
+    // given; else CN= the first DNS name that fits (64 characters), as Let's Encrypt asks, else
+    // empty (for IP addresses alone). An IllegalArgumentException where there are no names and
+    // no subject, or a name is in no form taken.
+    fun make(key : PrivateKey, names : view List<string>, subject : (string | DistinguishedName)? = null) : CertificateRequest {
+      val algorithmDer = __signatureAlgorithmOf(key)
+      if (algorithmDer == null) { throw IllegalArgumentException("a certificate request is signed by an Ed25519, P-256, P-384 or RSA key") }
+      if (names.isEmpty() and subject == null) { throw IllegalArgumentException("a certificate request asks for names, or a subject") }
+      val common = names.firstOrNull { it.size <= 64 and !it.contains('@') and IpAddress.parse(it) == null }
+      val name = subject is DistinguishedName ? subject as DistinguishedName
+               : subject is string ? DistinguishedName.parse(subject as string)
+               : common != null ? DistinguishedName.of([[NameAttribute(X509Oid.commonName, common!!)]])
+               : DistinguishedName.of([])
+      val altNames : List<Bytes> = []
+      for (n in names) { altNames.add(__altNameDer(n)) }
+      // The attributes, [0] IMPLICIT SET OF Attribute: the extension request asking for the names.
+      val attributes = altNames.isEmpty() ? Bytes(0) : DerWriter().sequence { a ->
+        a.oid(X509Oid.extensionRequest)
+        a.set { s -> s.sequence { list -> list.sequence { e ->
+          e.oid(X509Oid.subjectAltName)
+          e.octetString(DerWriter().sequence { all -> for (x in altNames) { all.raw(x) } }.toBytes())
+        } } }
+      }.toBytes()
+      val info = DerWriter().sequence { i ->
+        i.integer(0)
+        i.raw(name.der)
+        i.raw(PublicKeys.toDer(__publicOf(key)))
+        i.value(0xA0, attributes)
+      }.toBytes()
+      val der = DerWriter().sequence { c -> c.raw(info).raw(algorithmDer!!).bitString(__signTbs(key, info)) }.toBytes()
+      try {
+        return CertificateRequest(der)
+      } catch (e : CertificateException) {
+        throw IllegalStateException("a certificate request made here cannot be read back: ${e.message}")
+      }
+    }
+  }
+}

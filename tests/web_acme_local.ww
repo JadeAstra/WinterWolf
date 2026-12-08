@@ -1,0 +1,434 @@
+// The ACME client (lib/Web/Acme.ww; the projects' needs plan, part 8) against a small CA written
+// here, over HTTPS on the loopback: an account made and found again; a certificate by each
+// challenge (HTTP-01 from a router, TLS-ALPN-01 shown beside a live server's own certificate,
+// DNS-01 through the program's function) for P-256, RSA and P-384 keys, a wildcard among them;
+// profiles; nonces the CA refuses, survived; a failed validation, a rate limit and terms not
+// agreed to, told as the CA tells them; the renewal: saved owner-only, read again, renewed when
+// the CA's renewal window (ARI) says, naming the certificate it replaces, and the new one taken
+// by a live server while a client keeps its connection to it. tests/web_acme.ww does the same
+// against Pebble, Let's Encrypt's test CA, on Linux.
+import Crypto.*
+import Web.*
+
+val caKey = P256PrivateKey.generate()
+val caCert = Certificate.make(caKey, "CN=Local ACME test CA", isCa = true, validFor = 365.days)
+val caServerKey = P256PrivateKey.generate()
+val caServerCert = Certificate.make(caServerKey, "", ["127.0.0.1"], validFor = 30.days, issuer = caCert, issuerKey = caKey)
+val trust = TrustStore([caCert])
+
+// ---- The CA ----
+
+class Authz(val name : string, val token : string) {
+  var status = "pending"
+  var error : Map<string, any?>? = null
+  var chosen : string? = null
+}
+
+class Order(val names : view List<string>, val authzs : view List<int>, val profile : string?, val replaces : string?) {
+  var status = "pending"
+  var certificate : int? = null
+}
+
+fun dnsId(name : string) : Map<string, any?> => {"type": "dns", "value": name}
+
+class FakeCa {
+  val lock = Lock()
+  var base = ""
+  // The DNS-01 records "published", by name.
+  val txt : Map<string, string> = {:}
+  // Where it looks for HTTP-01 and TLS-ALPN-01 answers.
+  var httpPort = 0
+  var tlsPort = 0
+  // Faults: every n-th POST's nonce refused (0: none); new orders refused as rate limited.
+  var refuseNonceEvery = 0
+  var rateLimited = false
+  var termsUrl : string? = "https://ca.test/terms"
+  // The certificate (its ARI id) whose renewal window is open now.
+  var renewFor : string? = null
+  var refused = 0
+  var posts = 0
+  val nonces : Set<string> = Set<string>()
+  val accounts : List<PublicKey> = []
+  val authzs : List<Authz> = []
+  val orders : List<Order> = []
+  val issued : List<view List<Certificate>> = []
+  // What each order said it replaces, in order.
+  val replaced : List<string?> = []
+  var server : HttpServer? = null
+
+  fun start() {
+    val self = this
+    val router = HttpRouter()
+    router.get("/dir") { r -> self.directory() }
+    router.route("HEAD", "/nonce") { r -> self.withNonce(HttpResponse(200)) }
+    router.get("/renewal/{id}") { r -> self.renewal(r.pathParameter("id")!!) }
+    router.post("/{what}") { r -> self.posted(r, r.pathParameter("what")!!, null) }
+    router.post("/{what}/{id}") { r -> self.posted(r, r.pathParameter("what")!!, r.pathParameter("id")!!.toInt()) }
+    server = HttpServer(0, router, tls = TlsServerOptions(TlsIdentity(caServerKey, [caServerCert, caCert])), bindAddress = "127.0.0.1").start()
+    base = "https://127.0.0.1:${server!!.port}"
+  }
+
+  fun stop() { server?.stop() }
+
+  fun directory() : HttpResponse {
+    val meta : Map<string, any?> = {"profiles": {"classic": "90 days", "shortlived": "6 days"}}
+    if (termsUrl != null) { meta["termsOfService"] = termsUrl }
+    return HttpResponse.json({"newNonce": "$base/nonce", "newAccount": "$base/account", "newOrder": "$base/order",
+                              "renewalInfo": "$base/renewal", "meta": meta})
+  }
+
+  fun withNonce(r : HttpResponse) : HttpResponse {
+    val n = Base64.encodeUrl(SecureRandom.bytes(16))
+    lock.useKey { nonces.add(n) }
+    r.headers.set("Replay-Nonce", n)
+    return r
+  }
+
+  fun problem(status : int, type : string, detail : string, retryAfter : int? = null) : HttpResponse {
+    val r = HttpResponse(status, HttpBody.bytes(Json.write({"type": "urn:ietf:params:acme:error:$type", "detail": detail}).toBytes(), "application/problem+json"))
+    if (retryAfter != null) { r.headers.set("Retry-After", "$retryAfter") }
+    return withNonce(r)
+  }
+
+  fun json(value : any?, status : int = 200, location : string? = null) : HttpResponse {
+    val r = HttpResponse.json(value, status)
+    if (location != null) { r.headers.set("Location", location!!) }
+    return withNonce(r)
+  }
+
+  fun posted(r : HttpRequest, what : string, id : int?) : HttpResponse {
+    val m = Jws.read(r.text)
+    val url = "${m.header["url"]}"
+    if (url != base + r.path) { return problem(400, "malformed", "the JWS's url is $url, not ${base + r.path}") }
+    val nonce = "${m.header["nonce"]}"
+    val (known, refuse) = lock.useKey {
+      posts++
+      Pair(nonces.remove(nonce), refuseNonceEvery > 0 and posts % refuseNonceEvery == 0)
+    }
+    if (!known) { return problem(400, "badNonce", "a nonce not given here") }
+    if (refuse) {
+      lock.useKey { refused++ }
+      return problem(400, "badNonce", "the nonce is refused (a fault made on purpose)")
+    }
+    var key : PublicKey? = null
+    var account = -1
+    if (what == "account") {
+      key = Jwk.read(m.header["jwk"] as Map<string, any?>)
+      account = lock.useKey { accounts.indexOfFirst { PublicKeys.toDer(it) == PublicKeys.toDer(key!!) } }
+    } else {
+      val kid = "${m.header["kid"]}"
+      account = kid.substringAfterLast("/").toIntOrNull() ?: -1
+      if (account < 0 or account >= accounts.size) { return problem(400, "accountDoesNotExist", "no account $kid") }
+      key = accounts[account]
+    }
+    if (!m.verify(key!!)) { return problem(400, "malformed", "the signature is not the account key's") }
+    val payload = m.payload.size == 0 ? null : Json.read(m.payload.decodeToString()) as Map<string, any?>
+    when (what) {
+      "account" -> {
+        if (account >= 0) { return json({"status": "valid"}, 200, "$base/acct/$account") }
+        if (termsUrl != null and payload!!["termsOfServiceAgreed"] != true) {
+          return problem(403, "userActionRequired", "the terms of service are to be agreed to")
+        }
+        val made = lock.useKey {
+          accounts.add(key!!)
+          accounts.size - 1
+        }
+        return json({"status": "valid"}, 201, "$base/acct/$made")
+      }
+      "order" -> {
+        if (id != null) { return json(orderJson(id!!)) }
+        if (rateLimited) {
+          return problem(429, "rateLimited", "too many certificates (5) already issued for this exact set of identifiers in the last 168h0m0s", 3600)
+        }
+        val replacing = payload!!["replaces"] as string?
+        if (replacing != null and lock.useKey { replaced.contains(replacing) }) {
+          return problem(409, "alreadyReplaced", "the certificate $replacing was replaced already")
+        }
+        val ids = payload!!["identifiers"] as List<any?>
+        val names = ids.map { "${(it as Map<string, any?>)["value"]}" }
+        val n = lock.useKey {
+          val made : List<int> = []
+          for (name in names) {
+            authzs.add(Authz(name, Base64.encodeUrl(SecureRandom.bytes(16))))
+            made.add(authzs.size - 1)
+          }
+          orders.add(Order(names, made, payload!!["profile"] as string?, payload!!["replaces"] as string?))
+          replaced.add(payload!!["replaces"] as string?)
+          orders.size - 1
+        }
+        return json(orderJson(n), 201, "$base/order/$n")
+      }
+      "authz" -> return json(authzJson(id!!))
+      "chal" -> {
+        val a = authzs[id!! / 3]
+        val type = ["http-01", "tls-alpn-01", "dns-01"][id!! % 3]
+        val start = lock.useKey {
+          val first = a.chosen == null
+          if (first) { a.chosen = type }
+          first
+        }
+        if (start) {
+          val self = this
+          thread(daemon = true) { self.validate(a, type) }
+        }
+        return json({"type": type, "status": "processing", "url": "$base/chal/$id", "token": a.token})
+      }
+      "finalize" -> {
+        val o = orders[id!!]
+        val csr = CertificateRequest(Base64.decodeUrl(payload!!["csr"] as string))
+        if (!csr.isSigned) { return problem(400, "badCSR", "the request is not signed by its key") }
+        val asked = csr.names.map { it.text }.sorted()
+        if (asked != o.names.sorted()) { return problem(400, "badCSR", "the request names $asked, the order ${o.names}") }
+        val life = o.profile == "shortlived" ? 6.days : 90.days
+        val leaf = Certificate.make(csr.publicKey, "", o.names, validFor = life, issuer = caCert, issuerKey = caKey)
+        lock.useKey {
+          issued.add([leaf, caCert])
+          o.certificate = issued.size - 1
+          o.status = "valid"
+        }
+        return json(orderJson(id!!))
+      }
+      "cert" -> {
+        val r2 = HttpResponse.bytes(issued[id!!].map { it.toPem() }.join("").toBytes(), "application/pem-certificate-chain")
+        return withNonce(r2)
+      }
+      else -> return problem(404, "malformed", "no $what here")
+    }
+  }
+
+  fun orderJson(n : int) : Map<string, any?> => lock.useKey {
+    val o = orders[n]
+    if (o.status == "pending" and o.authzs.all { authzs[it].status == "valid" }) { o.status = "ready" }
+    if (o.status == "pending" and o.authzs.any { authzs[it].status == "invalid" }) { o.status = "invalid" }
+    val out : Map<string, any?> = {"status": o.status, "identifiers": o.names.map { dnsId(it) },
+                                   "authorizations": o.authzs.map { "$base/authz/$it" }, "finalize": "$base/finalize/$n"}
+    if (o.certificate != null) { out["certificate"] = "$base/cert/${o.certificate}" }
+    out
+  }
+
+  fun authzJson(n : int) : Map<string, any?> => lock.useKey {
+    val a = authzs[n]
+    val challenges : List<any?> = []
+    for (i in 0..<3) {
+      val type = ["http-01", "tls-alpn-01", "dns-01"][i]
+      val c : Map<string, any?> = {"type": type, "url": "$base/chal/${n * 3 + i}", "token": a.token,
+                                    "status": a.chosen == type ? a.status : "pending"}
+      if (a.chosen == type and a.error != null) { c["error"] = a.error }
+      challenges.add(c)
+    }
+    val r : Map<string, any?> = {"identifier": {"type": "dns", "value": a.name.removePrefix("*.")}, "status": a.status, "challenges": challenges}
+    if (a.name.startsWith("*.")) { r["wildcard"] = true }
+    r
+  }
+
+  // Checks a challenge as a CA does, from here.
+  suspend fun validate(a : Authz, type : string) {
+    Thread.sleep(300.milliseconds)
+    val keyAuthorization = a.token + "." + Jwk.thumbprint(accounts[0])
+    var wrong : string? = null
+    val name = a.name.removePrefix("*.")
+    try {
+      when (type) {
+        "http-01" -> {
+          val r = HttpClient(timeout = 5.seconds).get("http://127.0.0.1:$httpPort/.well-known/acme-challenge/${a.token}")
+          if (r.text != keyAuthorization) { wrong = "the file at /.well-known/acme-challenge/${a.token} is \"${r.text.take(60)}\", not the key authorization" }
+        }
+        "tls-alpn-01" -> {
+          val s = Socket()
+          s.connect("127.0.0.1", tlsPort, 5.seconds)
+          val t = TlsSocket.client(s, name, TlsClientOptions(trust = TrustStore.none, alpn = ["acme-tls/1"]))
+          val leaf = t.peerCertificates[0]
+          val ext = leaf.extensions.firstOrNull { it.oid == X509Oid.acmeIdentifier }
+          val want = DerWriter().octetString(Sha256.hash(keyAuthorization.toBytes())).toBytes()
+          if (t.applicationProtocol != "acme-tls/1") { wrong = "the server chose ${t.applicationProtocol}, not acme-tls/1" }
+          else if (t.peerCertificates.size != 1) { wrong = "the server showed ${t.peerCertificates.size} certificates, not one" }
+          else if (leaf.dnsNames != [name]) { wrong = "the certificate names ${leaf.dnsNames}, not $name" }
+          else if (ext == null or !ext!!.critical or ext!!.value != want) { wrong = "the acmeIdentifier extension is missing, not critical, or wrong" }
+          t.close()
+        }
+        else -> {
+          val v = lock.useKey { txt[AcmeChallenge.dnsName(a.name)] }
+          if (v != Base64.encodeUrl(Sha256.hash(keyAuthorization.toBytes()))) { wrong = "no TXT record at ${AcmeChallenge.dnsName(a.name)} holds the digest" }
+        }
+      }
+    } catch (e : Exception) {
+      wrong = "${e#.name}: ${e.message}"
+    }
+    lock.useKey {
+      if (wrong == null) {
+        a.status = "valid"
+      } else {
+        a.status = "invalid"
+        a.error = {"type": "urn:ietf:params:acme:error:unauthorized", "detail": wrong}
+      }
+    }
+  }
+
+  fun renewal(id : string) : HttpResponse {
+    val now = Instant.now()
+    val r = id == renewFor ? HttpResponse.json({"suggestedWindow": {"start": "${now - 2.hours}", "end": "${now - 1.hours}"}})
+                     : HttpResponse.json({"suggestedWindow": {"start": "${now + 30.days}", "end": "${now + 31.days}"},
+                                          "explanationURL": "https://ca.test/why"})
+    r.headers.set("Retry-After", "21600")
+    return r
+  }
+}
+
+val ca = FakeCa()
+ca.start()
+
+// The program's servers: plain HTTP for HTTP-01, and HTTPS whose options are asked at each
+// connection, showing a TLS-ALPN-01 certificate beside its own while a validation waits.
+val router = HttpRouter().get("/") { r -> HttpResponse.text("hello") }
+val plain = HttpServer(0, router, bindAddress = "127.0.0.1").start()
+val ownKey = P256PrivateKey.generate()
+var live = TlsServerOptions(TlsIdentity(ownKey, [Certificate.make(ownKey, "", ["site.test"], validFor = 1.days)]), alpn = ["http/1.1"])
+val alpn = AcmeChallenge.tlsAlpn()
+val secure = HttpServer(0, router, tls = alpn.serving { live }, bindAddress = "127.0.0.1").start()
+ca.httpPort = plain.port
+ca.tlsPort = secure.port
+
+fun client(key : PrivateKey, agree : bool = true) : AcmeClient =>
+  AcmeClient("${ca.base}/dir", key, contact = ["mailto:admin@site.test"], agreeToTerms = agree, trust = trust, validationTimeout = 30.seconds)
+
+// ---- An account ----
+val accountKey = P256PrivateKey.generate()
+val acme = client(accountKey)
+println(acme.termsOfService(), acme.profiles())
+// expect: https://ca.test/terms {"classic": "90 days", "shortlived": "6 days"}
+val url = acme.accountUrl()
+println(url.endsWith("/acct/0"), client(accountKey).accountUrl() == url, ca.accounts.size)
+// expect: true true 1
+try {
+  client(P256PrivateKey.generate(), false).accountUrl()
+} catch (e : AcmeException) {
+  println("refused:", e.message!!.contains("agreeToTerms = true"))
+}
+// expect: refused: true
+
+// The names, the key's kind, the chain, the leaf's life in days.
+fun show(id : TlsIdentity, kind : string) {
+  val leaf = id.certificates[0]
+  val keyMatches = PublicKeys.toDer(__publicOf(id.key)) == PublicKeys.toDer(leaf.publicKey)
+  println(kind, leaf.dnsNames, keyMatches, id.certificates.size, leaf.isSignedBy(caCert), ((leaf.notAfter - leaf.notBefore).inDays + 0.5).toInt())
+}
+
+// ---- Each challenge, each kind of key; nonces refused now and then ----
+val http = AcmeChallenge.http(router)
+ca.refuseNonceEvery = 4
+show(acme.certificate(["site.test", "www.site.test"], http), "P-256")
+// expect: P-256 ["site.test", "www.site.test"] true 2 true 90
+show(acme.certificate(["site.test"], alpn, RsaPrivateKey.generate(2048)), "RSA")
+// expect: RSA ["site.test"] true 2 true 90
+val dns = AcmeChallenge.dns({ name, value -> ca.lock.useKey { ca.txt[name] = value } }, { name, value -> ca.lock.useKey { ca.txt.remove(name) } })
+show(acme.certificate(["*.site.test", "site.test"], dns, P384PrivateKey.generate(), "shortlived"), "P-384")
+// expect: P-384 ["*.site.test", "site.test"] true 2 true 6
+println("nonces refused and survived:", ca.refused > 3, "records left:", ca.txt.size)
+// expect: nonces refused and survived: true records left: 0
+ca.refuseNonceEvery = 0
+
+// While no validation waits, the server shows its own certificate, and a client asking only for
+// acme-tls/1 is refused as having no protocol in common.
+val seen = TlsSocket.connect("127.0.0.1", secure.port, TlsClientOptions(trust = TrustStore.none, alpn = ["http/1.1"]))
+println(seen.peerCertificates[0].dnsNames, seen.applicationProtocol)
+// expect: ["site.test"] http/1.1
+seen.close()
+try {
+  TlsSocket.client(Socket().connect("127.0.0.1", secure.port), "site.test", TlsClientOptions(trust = TrustStore.none, alpn = ["acme-tls/1"]))
+  println("taken")
+} catch (e : IOException) {
+  println("refused")
+}
+// expect: refused
+
+// ---- What the CA refuses ----
+try {
+  acme.certificate(["site.test"], AcmeChallenge.http(HttpRouter()), profile = "longlived")
+} catch (e : IllegalArgumentException) {
+  println(e.message)
+}
+// expect: the CA offers no profile 'longlived'; it offers classic, shortlived
+val wrongRouter = HttpRouter()
+val wrongChallenge = AcmeChallenge.http(wrongRouter)
+val elsewhere = HttpServer(0, wrongRouter, bindAddress = "127.0.0.1").start()
+// The CA looks on the program's server, where this challenge's router answers nothing.
+try {
+  acme.certificate(["other.test"], wrongChallenge)
+} catch (e : AcmeException) {
+  println(e.kind, e.message!!.contains("other.test was not validated (http-01)"), e.message!!.contains("404"))
+}
+// expect: unauthorized true true
+elsewhere.stop()
+ca.rateLimited = true
+try {
+  acme.certificate(["site.test"], http)
+} catch (e : AcmeException) {
+  println(e.kind, e.status, e.message!!.startsWith("the CA's rate limit: too many certificates"), e.retryAfter!! > Instant.now() + 50.minutes)
+}
+// expect: rateLimited 429 true true
+ca.rateLimited = false
+
+// ---- Renewal ----
+val top = FilePath.createTempDirectory("acme")
+val folder = FilePath(top, "certs")
+val renewed : List<TlsIdentity> = []
+val lock = Lock()
+val renewal = AcmeRenewal(acme, ["site.test"], alpn, folder, onError = { e -> println("renewal error:", e.message) }) { id ->
+  lock.useKey { renewed.add(id) }
+  live = TlsServerOptions(id, alpn = ["http/1.1"])
+}.start()
+
+// Waits until `count` certificates have been given to onRenewed.
+suspend fun waitFor(count : int) {
+  val until = Instant.now() + 60.seconds
+  while (lock.useKey { renewed.size } < count and Instant.now() < until) { Thread.sleep(100.milliseconds) }
+}
+waitFor(1)
+val first = renewed[0].certificates[0]
+val keyFile = FilePath(folder, "site.test.key")
+println("first:", first.dnsNames, keyFile.exists(), FilePath(folder, "site.test.crt").exists(), ca.replaced.last())
+// expect: first: ["site.test"] true true null
+// Its window is a month off: nothing more is done.
+Thread.sleep(1.seconds)
+println("still one:", renewed.size)
+// expect: still one: 1
+renewal.stop()
+
+// A second start reads the saved one and gives it at once; with the CA's window open, renews it,
+// naming the one it replaces; the server takes it while a client keeps its connection.
+// A client connected while the first is shown, kept open across the renewal.
+val connected = TlsSocket.connect("127.0.0.1", secure.port, TlsClientOptions(trust = TrustStore.none, alpn = ["http/1.1"]))
+ca.renewFor = AcmeClient.certificateId(first)
+renewed.clear()
+val again = AcmeRenewal(acme, ["site.test"], alpn, folder) { id ->
+  lock.useKey { renewed.add(id) }
+  live = TlsServerOptions(id, alpn = ["http/1.1"])
+}
+again.start()
+println("saved one given:", renewed[0].certificates[0].serialNumber == first.serialNumber)
+// expect: saved one given: true
+waitFor(2)
+val second = renewed[1].certificates[0]
+println("renewed:", second.serialNumber != first.serialNumber, ca.replaced.last() == AcmeClient.certificateId(first))
+// expect: renewed: true true
+// Naming a certificate replaced already: the CA refuses it, and the order is made again without.
+val third = acme.certificate(["site.test"], alpn, replaces = first)
+println("ordered again:", third.certificates[0].dnsNames, ca.replaced.last())
+// expect: ordered again: ["site.test"] null
+
+connected.writer.write("GET / HTTP/1.1\r\nHost: site.test\r\nConnection: close\r\n\r\n")
+connected.writer.flush()
+println("the old connection:", connected.reader.readBytes().decodeToString().endsWith("hello"), connected.peerCertificates[0].serialNumber == first.serialNumber)
+// expect: the old connection: true true
+connected.close()
+val fresh = TlsSocket.connect("127.0.0.1", secure.port, TlsClientOptions(trust = TrustStore.none, alpn = ["http/1.1"]))
+println("a new connection:", fresh.peerCertificates[0].serialNumber == second.serialNumber)
+// expect: a new connection: true
+fresh.close()
+again.stop()
+
+top.deleteRecursively()
+secure.stop()
+plain.stop()
+ca.stop()
+acme.close()

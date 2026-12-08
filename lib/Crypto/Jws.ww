@@ -1,0 +1,159 @@
+// ---- JSON Web Keys and Signatures (the projects' needs plan, part 8) ----
+// What ACME signs its requests with (RFC 8555), and what JOSE, OpenID and many web APIs use: a
+// public key written as JSON (a JWK, RFC 7517), its thumbprint (RFC 7638), and a message signed
+// in JWS's flattened JSON form (RFC 7515), its header and payload base64url.
+//
+//   val key = P256PrivateKey.generate()
+//   val signed = Jws.sign(key, {"alg": Jws.algorithmOf(key), "nonce": "abc"}, "{\"hello\":1}")
+//   val back = Jws.read(signed)                       // its header, payload and signature
+//   back.verify(key.publicKey)                        // true
+//   Jwk.thumbprint(key.publicKey)                     // base64url of the SHA-256 of its JWK
+
+// A public key as a JSON Web Key.
+object Jwk {
+  // Its members, in the order RFC 7638 sorts them (so written as they are, they are the text its
+  // thumbprint hashes): EC {crv, kty, x, y}, RSA {e, kty, n}, Ed25519 {crv, kty, x}. An
+  // IllegalArgumentException for a key JWS signs with none of (X25519's).
+  fun of(key : PublicKey) : Map<string, any?> {
+    if (key is EcPublicKey) {
+      val point = (key as EcPublicKey).bytes
+      val size = (point.size - 1) / 2
+      return {"crv": size == 32 ? "P-256" : "P-384", "kty": "EC", "x": Base64.encodeUrl(point[1..<1 + size]),
+              "y": Base64.encodeUrl(point[1 + size..<point.size])}
+    }
+    if (key is RsaPublicKey) {
+      val rsa = key as RsaPublicKey
+      return {"e": Base64.encodeUrl(__unsignedMinimal(rsa.exponent)), "kty": "RSA", "n": Base64.encodeUrl(__unsignedMinimal(rsa.modulus))}
+    }
+    if (key is Ed25519PublicKey) {
+      return {"crv": "Ed25519", "kty": "OKP", "x": Base64.encodeUrl((key as Ed25519PublicKey).bytes)}
+    }
+    throw IllegalArgumentException("a JWK is of an EC (P-256, P-384), RSA or Ed25519 key, not ${key#.name}")
+  }
+
+  // Its JSON text, its members sorted and no spaces: what the thumbprint hashes.
+  fun toJson(key : PublicKey) : string => Json.write(of(key), itemSeparator = ",", keySeparator = ":")
+
+  // Its thumbprint (RFC 7638): the SHA-256 of toJson, base64url. ACME's key authorization is a
+  // token, ".", and the account key's thumbprint.
+  fun thumbprint(key : PublicKey) : string => Base64.encodeUrl(Sha256.hash(toJson(key).toBytes()))
+
+  // The public key a JWK's members give: an IllegalArgumentException where they give none taken
+  // here (a member missing, a curve or kind not known, a point not on its curve).
+  fun read(members : view Map<string, any?>) : PublicKey {
+    fun part(name : string) : Bytes {
+      val v = members[name]
+      if (v !is string) { throw IllegalArgumentException("a JWK of kind ${members["kty"]} has its '$name' as text") }
+      return Base64.decodeUrl(v as string)
+    }
+    when (members["kty"]) {
+      "EC" -> {
+        val curve = members["crv"]
+        val size = curve == "P-256" ? 32 : curve == "P-384" ? 48 : 0
+        if (size == 0) { throw IllegalArgumentException("a JWK's curve is P-256 or P-384 here, not $curve") }
+        val x = part("x")
+        val y = part("y")
+        if (x.size != size or y.size != size) { throw IllegalArgumentException("a $curve JWK's x and y are $size bytes each") }
+        val point = Bytes([4]) + x + y
+        return size == 32 ? P256PublicKey(point) as PublicKey : P384PublicKey(point) as PublicKey
+      }
+      "RSA" -> return RsaPublicKey(part("n"), part("e"))
+      "OKP" -> {
+        if (members["crv"] != "Ed25519") { throw IllegalArgumentException("an OKP JWK is Ed25519 here, not ${members["crv"]}") }
+        return Ed25519PublicKey(part("x"))
+      }
+      else -> throw IllegalArgumentException("a JWK's kty is EC, RSA or OKP, not ${members["kty"]}")
+    }
+  }
+}
+
+// A message signed as JWS's flattened JSON (RFC 7515 7.2.2): {"protected", "payload",
+// "signature"}, each base64url. ES256 (P-256), ES384 (P-384), RS256 (RSA, PKCS #1 v1.5) and
+// EdDSA (Ed25519).
+object Jws {
+  // The "alg" a key signs with: ES256, ES384, RS256 or EdDSA.
+  fun algorithmOf(key : PrivateKey | PublicKey) : string => when (key) {
+    is P256PrivateKey, is P256PublicKey -> "ES256"
+    is P384PrivateKey, is P384PublicKey -> "ES384"
+    is RsaPrivateKey, is RsaPublicKey -> "RS256"
+    is Ed25519PrivateKey, is Ed25519PublicKey -> "EdDSA"
+    else -> throw IllegalArgumentException("JWS signs with a P-256, P-384, RSA or Ed25519 key, not ${key#.name}")
+  }
+
+  // `payload` signed by `key`, under the protected `header` (whose "alg" is put first, set to the
+  // key's where left out, and must be the key's where given): the flattened JSON's text. An empty
+  // payload is "" (ACME's POST-as-GET).
+  fun sign(key : PrivateKey, header : view Map<string, any?>, payload : Bytes | string) : string {
+    val alg = algorithmOf(key)
+    if ("alg" in header.keys and header["alg"] != alg) { throw IllegalArgumentException("the header's alg is ${header["alg"]}, but the key signs with $alg") }
+    val all : Map<string, any?> = {"alg": alg}
+    for (k in header.keys) {
+      if (k != "alg") { all[k] = header[k] }
+    }
+    val protected = Base64.encodeUrl(Json.write(all, itemSeparator = ",", keySeparator = ":").toBytes())
+    val body = Base64.encodeUrl(payload is string ? (payload as string).toBytes() : payload as Bytes)
+    val input = "$protected.$body".toBytes()
+    val signature = when (key) {
+      is P256PrivateKey -> key.sign(input, Sha256(), EcdsaFormat.raw)
+      is P384PrivateKey -> key.sign(input, Sha384(), EcdsaFormat.raw)
+      is RsaPrivateKey -> key.sign(input, Sha256(), RsaPadding.pkcs1)
+      else -> (key as Ed25519PrivateKey).sign(input)
+    }
+    return Json.write({"protected": protected, "payload": body, "signature": Base64.encodeUrl(signature)}, itemSeparator = ",", keySeparator = ":")
+  }
+
+  // A flattened JSON JWS read back, not yet checked: a JwsException where it is not one.
+  fun read(text : string) : JwsMessage throws JwsException {
+    var outer : any? = null
+    try {
+      outer = Json.read(text)
+    } catch (e : JsonParseException) {
+      throw JwsException("a JWS is a JSON object: ${e.message}")
+    }
+    if (outer !is Map<string, any?>) { throw JwsException("a JWS is a JSON object with protected, payload and signature") }
+    val o = outer as Map<string, any?>
+    for (name in ["protected", "payload", "signature"]) {
+      if (o[name] !is string) { throw JwsException("a JWS has its '$name' as base64url text") }
+    }
+    try {
+      val protected = o["protected"] as string
+      val headerJson = Json.read(Base64.decodeUrl(protected).decodeToString())
+      if (headerJson !is Map<string, any?>) { throw JwsException("a JWS's protected header is a JSON object") }
+      return JwsMessage(headerJson as Map<string, any?>, Base64.decodeUrl(o["payload"] as string),
+                        "$protected.${o["payload"]}".toBytes(), Base64.decodeUrl(o["signature"] as string))
+    } catch (e : IllegalArgumentException) {
+      throw JwsException("a JWS's parts are base64url: ${e.message}")
+    } catch (e : JsonParseException) {
+      throw JwsException("a JWS's protected header is JSON: ${e.message}")
+    }
+  }
+}
+
+// A JWS's text was not one.
+class JwsException(message : string) : IOException(message)
+
+// A JWS read: its protected header, its payload, and what was signed.
+class JwsMessage(val header : view Map<string, any?>, val payload : Bytes, internal val signingInput : Bytes, val signature : Bytes) {
+  // Its "alg".
+  val algorithm : string?
+    get() => header["alg"] as string?
+
+  // Whether it is `key`'s signature, under the alg the key signs with (and the header names).
+  fun verify(key : PublicKey) : bool {
+    val alg = Jws.algorithmOf(key)
+    if (algorithm != alg) { return false }
+    return when (key) {
+      is P256PublicKey -> key.verify(signingInput, signature, Sha256(), EcdsaFormat.raw)
+      is P384PublicKey -> key.verify(signingInput, signature, Sha384(), EcdsaFormat.raw)
+      is RsaPublicKey -> key.verify(signingInput, signature, Sha256(), RsaPadding.pkcs1)
+      else -> (key as Ed25519PublicKey).verify(signingInput, signature)
+    }
+  }
+}
+
+// A big-endian number with its leading zero bytes taken off (one byte, 0, for zero).
+fun __unsignedMinimal(b : Bytes) : Bytes {
+  var first = 0
+  while (first < b.size - 1 and b[first].toInt() == 0) { first++ }
+  return first == 0 ? b : b[first..<b.size]
+}

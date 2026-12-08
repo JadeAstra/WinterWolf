@@ -67,6 +67,44 @@ socket.close()
 server.stop()
 ```
 
+## Certificates from Let's Encrypt (ACME)
+
+`AcmeClient` gets certificates from Let's Encrypt, or any CA that speaks ACME (RFC 8555): an account
+made (or found again) by its key, an order for the names, each name proved, a request for a new key,
+and the chain, given as a `TlsIdentity` for `TlsServerOptions`. A name is proved by
+`AcmeChallenge.http(router)` (HTTP-01: a route answered on port 80), `AcmeChallenge.tlsAlpn()`
+(TLS-ALPN-01: a certificate shown on port 443 to the CA alone, beside the server's own) or
+`AcmeChallenge.dns { name, value -> ... }` (DNS-01: a TXT record the program publishes, the only way to
+a wildcard). The key is P-256 unless given (RSA by choice); `profile` names one of `acme.profiles()`.
+What the CA refuses, a rate limit among them, is an `AcmeException` with its words and `retryAfter`;
+a nonce it refuses is tried again by itself.
+
+```ww
+import Web.*
+import Crypto.*
+
+val acme = AcmeClient(AcmeClient.letsEncrypt, accountKey, contact = ["mailto:admin@example.com"], agreeToTerms = true)
+val router = HttpRouter()
+HttpServer(80, router).start()
+val identity = acme.certificate(["example.com", "www.example.com"], AcmeChallenge.http(router))
+HttpServer(443, app, tls = TlsServerOptions(identity)).start()
+```
+
+`AcmeRenewal` keeps one renewed: when the CA suggests (ARI, RFC 9773), else at two thirds of its life,
+naming the certificate it replaces. Each is saved in a folder (the key owner-only), read again at the
+next start, and given to the program, which a server asking for its options at each connection takes
+at once, connections already open kept:
+
+```ww
+var current = TlsServerOptions(placeholder)
+val alpn = AcmeChallenge.tlsAlpn()
+HttpServer(443, app, tls = alpn.serving { current }).start()
+AcmeRenewal(acme, ["example.com"], alpn, FilePath("certs")) { id -> current = TlsServerOptions(id) }.start()
+```
+
+Try a program against `AcmeClient.letsEncryptStaging` first: its certificates are trusted by nothing,
+and its limits are far higher.
+
 ## Page templates
 
 A file `Name.ww.html` is HTML read as WinterWolf code: the function `Name`, giving `Html`. `${expr}`

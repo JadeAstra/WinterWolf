@@ -40,11 +40,16 @@ enum TlsClientAuthentication { none, requested, required }
 
 // A private key and its certificate chain (its own certificate first), which a server shows, or a
 // client asked for one. An IllegalArgumentException where the first certificate is not the key's.
+// With `protocol`, a server shows it only to a client that offers that application protocol (ALPN)
+// and asks for a name its certificate is for, and then takes that protocol: TLS-ALPN-01's
+// certificate, shown for "acme-tls/1" (RFC 8737) beside the server's own.
 class TlsIdentity {
   val key : PrivateKey
   val certificates : view List<Certificate>
+  val protocol : string?
 
-  fun init(key : PrivateKey, certificates : view List<Certificate>) {
+  fun init(key : PrivateKey, certificates : view List<Certificate>, protocol : string? = null) {
+    this.protocol = protocol
     if (certificates.isEmpty()) { throw IllegalArgumentException("an identity has its certificate") }
     if (PublicKeys.toDer(__publicOf(key)) != certificates[0].publicKeyDer) {
       throw IllegalArgumentException("the first certificate is not the key's (its public key differs)")
@@ -151,6 +156,12 @@ class TlsServerOptions {
     this.legacySuites = legacySuites
     __checkLegacy(legacySuites, this.minimumVersion)
   }
+
+  // The same options with `more` identities after its own, its tickets sealed with a key of their
+  // own: what an ACME TLS-ALPN-01 challenge serves while a validation waits (AcmeChallenge.tlsAlpn).
+  fun withIdentities(more : view List<TlsIdentity>) : TlsServerOptions =>
+    TlsServerOptions(identities + more, alpn, clientAuthentication, clientTrust, tickets, minimumVersion, maximumVersion,
+                     cipherSuites, groups, legacySuites)
 }
 
 // Lists of groups for options' `groups`.
@@ -167,6 +178,32 @@ object TlsGroups {
   // Classical only (no post-quantum exchange): for a peer that cannot take a ClientHello of the
   // size a post-quantum share makes (about 1.2 KB more).
   val classical : view List<string> = ["x25519", "secp256r1", "secp384r1"]
+}
+
+// The identity a server shows, of those that fit the client's schemes (and suite): one for an
+// application protocol the client offers and the name it asks for (TLS-ALPN-01's), else one
+// whose certificate is for that name, else the first; never one for a protocol otherwise.
+fun __identityFor(fitting : view List<TlsIdentity>, name : string?, offered : view List<string>) : TlsIdentity? {
+  if (name != null) {
+    val special = fitting.firstOrNull { it.protocol != null and offered.contains(it.protocol!!) and it.certificates[0].matchesHost(name!!) }
+    if (special != null) { return special }
+  }
+  val plain = fitting.filter { it.protocol == null }
+  return (name == null ? null : plain.firstOrNull { it.certificates[0].matchesHost(name!!) }) ?: plain.firstOrNull()
+}
+
+// The application protocol a server takes: its identity's, where it is one for a protocol; else the
+// first of its own the client offers (a fault where the client offers some and none is taken).
+fun __protocolFor(c : __TlsConnection, o : TlsServerOptions, identity : TlsIdentity?, offered : view List<string>) {
+  if (identity != null and identity!!.protocol != null) {
+    c.alpn = identity!!.protocol
+    return
+  }
+  if (offered.isNotEmpty() and o.alpn.isNotEmpty()) {
+    val p = o.alpn.firstOrNull { offered.contains(it) }
+    if (p == null) { __fault(__Tls.noApplicationProtocol, "the client offers no application protocol taken here (${offered.join(", ")})") }
+    c.alpn = p
+  }
 }
 
 // The lowest version options take: TLS 1.2 where not given, TLS 1.3 where the groups are all

@@ -1,0 +1,654 @@
+import Crypto.*
+
+// ---- ACME: certificates from Let's Encrypt and other CAs (RFC 8555; the projects' needs plan, part 8) ----
+//
+//   val acme = AcmeClient(AcmeClient.letsEncrypt, accountKey, contact = ["mailto:postmaster@example.com"], agreeToTerms = true)
+//   val router = HttpRouter()                          // the server on port 80 that answers HTTP-01
+//   HttpServer(80, router).start()
+//   val identity = acme.certificate(["mail.example.com"], AcmeChallenge.http(router))
+//   HttpServer(443, app, tls = TlsServerOptions(identity)).start()
+//
+// Or kept renewed, saved owner-only, given to the program each time:
+//   var current = TlsServerOptions(placeholder)
+//   AcmeRenewal(acme, ["mail.example.com"], AcmeChallenge.http(router), FilePath("certs")) { id -> current = TlsServerOptions(id) }.start()
+//
+// An account (made, or found again, by its key), an order for the names, each name proved by a
+// challenge (HTTP-01, TLS-ALPN-01 or DNS-01), a certificate request for a new key, and the chain
+// downloaded. Requests are signed with the account key (JWS); a nonce refused (badNonce) is tried
+// again with a new one; Retry-After is waited for; the CA's errors, rate limits among them, are
+// AcmeExceptions with its words. A renewal asks the CA when to renew (ARI, RFC 9773) and names the
+// certificate it replaces. Each call waits on the thread it runs on.
+
+// An ACME server said no, or answered what cannot be read: its problem's type
+// ("urn:ietf:params:acme:error:rateLimited"), its words, the HTTP status, and for an order of
+// several names each name's own problem. `retryAfter` is when the CA says to try again, where it
+// says.
+class AcmeException(message : string, val type : string? = null, val status : int = 0,
+                    val subproblems : view List<AcmeProblem> = [], val retryAfter : Instant? = null) : IOException(message) {
+  // The type's last part: "rateLimited", "badNonce", "unauthorized", "caa", "rejectedIdentifier".
+  val kind : string?
+    get() => type == null ? null : type!!.substringAfterLast(":")
+}
+
+// One name's problem in an order: its type, words, and the name.
+data AcmeProblem(val type : string, val detail : string, val identifier : string?)
+
+// When the CA suggests renewing a certificate (ACME Renewal Information, RFC 9773): a window, and
+// where it explains why, if it says; ask again after `retryAfter`.
+data AcmeRenewalInfo(val start : Instant, val end : Instant, val explanation : string?, val retryAfter : Duration?) {
+  // A moment in the window, chosen at random, as RFC 9773 asks (so that many clients do not
+  // all renew at once); its start where it has already ended.
+  fun chosenTime() : Instant {
+    if (end <= start) { return start }
+    return start + (end - start) * SecureRandom.random()
+  }
+}
+
+// A client of one ACME server, with one account key.
+class AcmeClient {
+  static {
+    // Let's Encrypt's directories: the real one, and its staging one (certificates no browser
+    // trusts, limits far higher: for trying things).
+    const letsEncrypt = "https://acme-v02.api.letsencrypt.org/directory"
+    // Let's Encrypt's staging directory.
+    const letsEncryptStaging = "https://acme-staging-v02.api.letsencrypt.org/directory"
+
+    // A certificate's ARI identifier: its authority key identifier and serial number, each
+    // base64url, joined by "."; null where it has no authority key identifier.
+    fun certificateId(cert : Certificate) : string? {
+      val aki = cert.authorityKeyId
+      if (aki == null) { return null }
+      return Base64.encodeUrl(aki!!) + "." + Base64.encodeUrl(cert.serialNumber)
+    }
+  }
+
+  // The directory's URL, as given.
+  val directoryUrl : string
+  // The account key: whoever holds it is the account (keep it as the certificates' keys are kept).
+  val accountKey : PrivateKey
+  // The URLs ("mailto:...") the CA may write to about the account.
+  val contact : view List<string>
+  // Whether the CA's terms of service are agreed to.
+  val agreeToTerms : bool
+  // How long a name's validation may take before giving up.
+  val validationTimeout : Duration
+  private val http : HttpClient
+  private val lock = Lock()
+  private var directory : view Map<string, any?>? = null
+  private var nonce : string? = null
+  private var account : string? = null
+
+  // `directory` is the server's directory URL (letsEncrypt, letsEncryptStaging, or another CA's);
+  // `accountKey` a P-256 (as Let's Encrypt prefers), P-384, RSA or Ed25519 key; `contact` URLs
+  // ("mailto:...") the CA may write to about the account; `agreeToTerms` that its terms of
+  // service are agreed to, which a CA that has them requires. `trust` checks the server's
+  // certificate (the system's roots where null: a test CA's needs its own).
+  fun init(directory : string, accountKey : PrivateKey, contact : view List<string> = [], agreeToTerms : bool = false,
+           trust : TrustStore? = null, timeout : Duration = 30.seconds, validationTimeout : Duration = 5.minutes) {
+    Jws.algorithmOf(accountKey)
+    this.directoryUrl = directory
+    this.accountKey = accountKey
+    this.contact = contact
+    this.agreeToTerms = agreeToTerms
+    this.validationTimeout = validationTimeout
+    this.http = HttpClient(timeout = timeout, trust = trust, userAgent = "WinterWolf-ACME")
+  }
+
+  // The CA's terms of service, where it has them.
+  fun termsOfService() : string? throws IOException => meta()["termsOfService"] as string?
+
+  // The certificate profiles the CA offers (Let's Encrypt's "classic", "tlsserver", "shortlived"),
+  // each with its description; empty where it offers none.
+  fun profiles() : view Map<string, string> throws IOException {
+    val p = meta()["profiles"]
+    val out : Map<string, string> = {:}
+    if (p is Map<string, any?>) {
+      for (k in (p as Map<string, any?>).keys) { out[k] = "${(p as Map<string, any?>)[k]}" }
+    }
+    return out
+  }
+
+  // The account's URL: made the first time (agreeing to the terms where `agreeToTerms`), found
+  // again by the key after that.
+  fun accountUrl() : string throws IOException {
+    val known = lock.useKey { account }
+    if (known != null) { return known!! }
+    if (termsOfService() != null and !agreeToTerms) {
+      throw AcmeException("the CA asks that its terms of service be agreed to (${termsOfService()}): read them, then make the client with agreeToTerms = true")
+    }
+    val payload : Map<string, any?> = {"termsOfServiceAgreed": agreeToTerms}
+    if (contact.isNotEmpty()) { payload["contact"] = contact.toList() }
+    val r = post(url("newAccount"), payload, true)
+    val made = r.header("Location")
+    if (made == null) { throw AcmeException("the CA made the account but gave no Location for it", status = r.status) }
+    lock.useKey { account = made }
+    return made!!
+  }
+
+  // A certificate for `names` (DNS names, "*.example.com", or IP addresses), each proved by
+  // `challenge`, for `key` (a new P-256 key unless given; RSA by choice); `profile` one of
+  // profiles' names (the CA's default where null); `replaces` the certificate it renews, named to
+  // the CA where it takes ARI. Its key and chain, the certificate first.
+  suspend fun certificate(names : view List<string>, challenge : AcmeChallenge, key : PrivateKey = P256PrivateKey.generate(),
+                          profile : string? = null, replaces : Certificate? = null) : TlsIdentity throws IOException {
+    if (names.isEmpty()) { throw IllegalArgumentException("a certificate is for one name or more") }
+    if (profile != null and !profiles().keys.contains(profile!!)) {
+      throw IllegalArgumentException("the CA offers no profile '$profile'; it offers ${profiles().keys.toList().join(", ")}")
+    }
+    accountUrl()
+    val order : Map<string, any?> = {"identifiers": names.map { __acmeIdentifier(it) }}
+    if (profile != null) { order["profile"] = profile }
+    if (replaces != null and "renewalInfo" in dir().keys) {
+      val id = AcmeClient.certificateId(replaces!!)
+      if (id != null) { order["replaces"] = id }
+    }
+    var made : HttpResponse? = null
+    try {
+      made = post(url("newOrder"), order)
+    } catch (e : AcmeException) {
+      // The certificate named was renewed already (RFC 9773 5): an order of its own.
+      if (e.kind != "alreadyReplaced" or !("replaces" in order.keys)) { throw e }
+      order.remove("replaces")
+      made = post(url("newOrder"), order)
+    }
+    val orderUrl = made!!.header("Location")
+    if (orderUrl == null) { throw AcmeException("the CA made the order but gave no Location for it", status = made!!.status) }
+    var state = __acmeObject(made!!)
+    for (authz in __acmeStrings(state["authorizations"])) { authorize(authz, challenge) }
+    state = await(orderUrl!!, ["pending", "processing"], "the order")
+    if (state["status"] != "ready") { throw orderProblem(state, "is not ready to be finalized") }
+    val csr = CertificateRequest.make(key, names)
+    post(state["finalize"] as string, {"csr": Base64.encodeUrl(csr.der)})
+    state = await(orderUrl!!, ["ready", "processing"], "the order")
+    if (state["status"] != "valid") { throw orderProblem(state, "was not issued") }
+    val chainUrl = state["certificate"] as string?
+    if (chainUrl == null) { throw AcmeException("the CA issued the order but named no certificate") }
+    val pem = post(chainUrl!!, null, false, "application/pem-certificate-chain").text
+    try {
+      return TlsIdentity(key, Certificate.allFromPem(pem))
+    } catch (e : CertificateException) {
+      throw AcmeException("the CA's certificate chain cannot be read: ${e.message}")
+    } catch (e : IllegalArgumentException) {
+      throw AcmeException("the CA's certificate is not for the key asked for: ${e.message}")
+    }
+  }
+
+  // When the CA suggests `cert` be renewed (RFC 9773), or null where it does not say (no
+  // renewalInfo in its directory, or a certificate with no authority key identifier).
+  fun renewalInfo(cert : Certificate) : AcmeRenewalInfo? throws IOException {
+    val base = dir()["renewalInfo"] as string?
+    val id = AcmeClient.certificateId(cert)
+    if (base == null or id == null) { return null }
+    val r = http.get(base!!.trimEnd('/') + "/" + id!!)
+    if (!r.isSuccess) { throw problemOf(r) }
+    val o = __acmeObject(r)
+    val window = o["suggestedWindow"]
+    if (window !is Map<string, any?>) { throw AcmeException("the CA's renewal information has no suggestedWindow") }
+    val w = window as Map<string, any?>
+    try {
+      return AcmeRenewalInfo(Instant.parse(w["start"] as string), Instant.parse(w["end"] as string), o["explanationURL"] as string?,
+                             __retryAfter(r)?.let { it - Instant.now() })
+    } catch (e : Exception) {
+      throw AcmeException("the CA's renewal window cannot be read: ${e.message}")
+    }
+  }
+
+  // Stops the client's connections.
+  fun close() {
+    http.close()
+  }
+
+  // ---- What it does underneath ----
+
+  // Proves one authorization's name with `challenge`, unless it is valid already.
+  private suspend fun authorize(authzUrl : string, challenge : AcmeChallenge) throws IOException {
+    var authz = __acmeObject(post(authzUrl, null))
+    val identifier = authz["identifier"] as Map<string, any?>
+    val name = "${identifier["value"]}"
+    if (authz["status"] == "valid") { return }
+    if (authz["status"] != "pending") { throw authzProblem(authz, name) }
+    val offered = (authz["challenges"] as List<any?>).map { it as Map<string, any?> }
+    val chosen = offered.firstOrNull { it["type"] == challenge.type }
+    if (chosen == null) {
+      throw AcmeException("the CA offers no ${challenge.type} challenge for $name; it offers ${offered.map { "${it["type"]}" }.join(", ")}")
+    }
+    val token = chosen!!["token"] as string
+    val keyAuthorization = token + "." + Jwk.thumbprint(__publicOf(accountKey))
+    try {
+      challenge.prepare(name, token, keyAuthorization)
+    } catch (e : IOException) {
+      throw e
+    } catch (e : Exception) {
+      throw AcmeException("the ${challenge.type} challenge for $name could not be made ready: ${e.message}")
+    }
+    try {
+      post(chosen!!["url"] as string, {:})
+      authz = await(authzUrl, ["pending"], "the validation of $name")
+      if (authz["status"] != "valid") { throw authzProblem(authz, name) }
+    } finally {
+      challenge.cleanup(name, token, keyAuthorization)
+    }
+  }
+
+  // The object at `url`, asked again while its status is one of `waiting`, as often as the CA's
+  // Retry-After says (a second where it says nothing), for validationTimeout at most.
+  private suspend fun await(url : string, waiting : view List<string>, what : string) : view Map<string, any?> throws IOException {
+    val until = Instant.now() + validationTimeout
+    while (true) {
+      val r = post(url, null)
+      val o = __acmeObject(r)
+      if (!waiting.contains("${o["status"]}")) { return o }
+      if (Instant.now() >= until) { throw AcmeException("$what was still ${o["status"]} after $validationTimeout") }
+      val next = __retryAfter(r)
+      var wait = next == null ? 1.seconds : next!! - Instant.now()
+      if (wait < 200.milliseconds) { wait = 200.milliseconds }
+      if (wait > 10.seconds) { wait = 10.seconds }
+      Thread.sleep(wait)
+    }
+  }
+
+  // An authorization that failed, with its challenge's error.
+  private fun authzProblem(authz : view Map<string, any?>, name : string) : AcmeException {
+    val errors = (authz["challenges"] as List<any?>?)?.map { it as Map<string, any?> }?.filter { it["error"] != null } ?: []
+    if (errors.isNotEmpty()) {
+      val e = errors[0]["error"] as Map<string, any?>
+      return AcmeException("$name was not validated (${errors[0]["type"]}): ${e["detail"] ?: e["type"]}", e["type"] as string?, 403)
+    }
+    return AcmeException("$name was not validated: the authorization is ${authz["status"]}")
+  }
+
+  // An order that failed, with its error.
+  private fun orderProblem(order : view Map<string, any?>, what : string) : AcmeException {
+    val e = order["error"]
+    if (e is Map<string, any?>) { return __acmeProblem(e as Map<string, any?>, 0, null, "the order $what") }
+    return AcmeException("the order $what: it is ${order["status"]}")
+  }
+
+  // The directory, read once.
+  private fun dir() : view Map<string, any?> throws IOException {
+    val known = lock.useKey { directory }
+    if (known != null) { return known!! }
+    val r = http.get(directoryUrl)
+    if (!r.isSuccess) { throw problemOf(r) }
+    val d = __acmeObject(r)
+    lock.useKey { directory = d }
+    return d
+  }
+
+  private fun meta() : view Map<string, any?> throws IOException {
+    val m = dir()["meta"]
+    return m is Map<string, any?> ? m as Map<string, any?> : {:}
+  }
+
+  // A resource's URL from the directory.
+  private fun url(name : string) : string throws IOException {
+    val u = dir()[name]
+    if (u !is string) { throw AcmeException("the CA's directory has no $name") }
+    return u as string
+  }
+
+  // A nonce: the last one a response gave, or a new one.
+  private fun takeNonce() : string throws IOException {
+    val kept = lock.useKey {
+      val n = nonce
+      nonce = null
+      n
+    }
+    if (kept != null) { return kept!! }
+    val r = http.head(url("newNonce"))
+    val n = r.header("Replay-Nonce")
+    if (n == null) { throw AcmeException("the CA gave no nonce", status = r.status) }
+    return n!!
+  }
+
+  // A signed POST of `payload` (null: POST-as-GET, an empty payload), with the account key's JWK
+  // (`withKey`, for newAccount) or the account's URL; a badNonce tried again with the new nonce.
+  private fun post(url : string, payload : view Map<string, any?>?, withKey : bool = false, accept : string? = null) : HttpResponse throws IOException {
+    var tries = 0
+    while (true) {
+      val header : Map<string, any?> = {"nonce": takeNonce(), "url": url}
+      if (withKey) { header["jwk"] = Jwk.of(__publicOf(accountKey)) } else { header["kid"] = accountUrl() }
+      val body = payload == null ? "" : Json.write(payload!!, itemSeparator = ",", keySeparator = ":")
+      val headers = Headers()
+      if (accept != null) { headers.set("Accept", accept!!) }
+      val r = http.post(url, HttpBody(Jws.sign(accountKey, header, body).toBytes(), "application/jose+json"), headers)
+      val fresh = r.header("Replay-Nonce")
+      if (fresh != null) { lock.useKey { nonce = fresh } }
+      if (r.isSuccess) { return r }
+      val problem = problemOf(r)
+      tries++
+      if (problem.kind != "badNonce" or tries >= 5) { throw problem }
+    }
+  }
+
+  // The problem a response tells of (RFC 7807), or what its status says.
+  private fun problemOf(r : HttpResponse) : AcmeException {
+    try {
+      val o = r.json()
+      if (o is Map<string, any?>) { return __acmeProblem(o as Map<string, any?>, r.status, __retryAfter(r), null) }
+    } catch (e : JsonParseException) {
+    }
+    return AcmeException("the CA answered ${r.status}: ${r.text.take(200)}", status = r.status, retryAfter = __retryAfter(r))
+  }
+}
+
+// A problem document made an exception: its detail and type, its subproblems, and for a rate
+// limit when to try again.
+fun __acmeProblem(o : view Map<string, any?>, status : int, retryAfter : Instant?, what : string?) : AcmeException {
+  val type = o["type"] as string?
+  val detail = "${o["detail"] ?: type ?: "an error"}"
+  val subs : List<AcmeProblem> = []
+  val listed = o["subproblems"]
+  if (listed is List<any?>) {
+    for (s in listed as List<any?>) {
+      if (s is Map<string, any?>) {
+        val m = s as Map<string, any?>
+        val id = m["identifier"]
+        subs.add(AcmeProblem("${m["type"]}", "${m["detail"] ?: ""}", id is Map<string, any?> ? "${(id as Map<string, any?>)["value"]}" : null))
+      }
+    }
+  }
+  val kind = type?.substringAfterLast(":")
+  var message = what == null ? detail : "$what: $detail"
+  if (kind == "rateLimited") { message = "the CA's rate limit: $detail" + (retryAfter == null ? "" : " (try again after $retryAfter)") }
+  if (subs.isNotEmpty()) { message += " (" + subs.map { "${it.identifier ?: "?"}: ${it.detail}" }.join("; ") + ")" }
+  return AcmeException(message, type, status, subs, retryAfter)
+}
+
+// An identifier as an order names it: an IP address's type "ip" (RFC 8738), any other "dns".
+fun __acmeIdentifier(name : string) : view Map<string, any?> =>
+  IpAddress.parse(name) != null ? {"type": "ip", "value": name} : {"type": "dns", "value": name}
+
+// A response's JSON object.
+fun __acmeObject(r : HttpResponse) : view Map<string, any?> throws AcmeException {
+  try {
+    val o = r.json()
+    if (o is Map<string, any?>) { return o as Map<string, any?> }
+  } catch (e : JsonParseException) {
+  }
+  throw AcmeException("the CA answered what is not a JSON object (${r.status})", status = r.status)
+}
+
+fun __acmeStrings(v : any?) : List<string> => v is List<any?> ? (v as List<any?>).map { "$it" } : []
+
+// When a response's Retry-After says to try again: seconds from now, or an HTTP date.
+fun __retryAfter(r : HttpResponse) : Instant? {
+  val v = r.header("Retry-After")
+  if (v == null) { return null }
+  val seconds = v!!.trim().toIntOrNull()
+  if (seconds != null) { return Instant.now() + seconds!!.seconds }
+  return HttpDate.parse(v!!)
+}
+
+// ---- Challenges ----
+
+// How a name is proved: HTTP-01 (a file at http://name/.well-known/acme-challenge/), TLS-ALPN-01
+// (a certificate shown on port 443 to a client asking for acme-tls/1) or DNS-01 (a TXT record at
+// _acme-challenge.name, the only one for wildcards). A program's own kind extends it: prepare
+// makes what the CA will look for, cleanup takes it away again.
+abstract class AcmeChallenge(val type : string) {
+  // Makes `keyAuthorization` (token "." the account key's thumbprint) reachable as the CA will
+  // look for it for `name`: return once it is.
+  abstract fun prepare(name : string, token : string, keyAuthorization : string) throws Exception
+  // Takes it away once the CA has looked.
+  abstract fun cleanup(name : string, token : string, keyAuthorization : string)
+
+  static {
+    // HTTP-01, answered by `router` (a route added at /.well-known/acme-challenge/{token}), which
+    // a server on port 80 of each name must serve.
+    fun http(router : HttpRouter) : AcmeChallenge => __AcmeHttpChallenge(router)
+
+    // TLS-ALPN-01 (RFC 8737): a certificate for the name, made for each validation, shown by a
+    // server on port 443 to a client asking for acme-tls/1, beside the server's own. Give the
+    // server the challenge's serving(options) as its tls.
+    fun tlsAlpn() : AcmeTlsAlpnChallenge => AcmeTlsAlpnChallenge()
+
+    // DNS-01: `publish` puts a TXT record of `value` at `name` (_acme-challenge.example.com) and
+    // returns once the CA can see it (the DNS host's API, waiting for it to spread); `withdraw`,
+    // where given, takes it away again.
+    fun dns(publish : (string, string) -> unit throws Exception, withdraw : ((string, string) -> unit)? = null) : AcmeChallenge =>
+      __AcmeDnsChallenge(publish, withdraw)
+
+    // DNS-01's record for a name: its name and its value.
+    fun dnsName(name : string) : string => "_acme-challenge." + name.removePrefix("*.")
+    // ... and its value: the SHA-256 of the key authorization, base64url.
+    fun dnsValue(keyAuthorization : string) : string => Base64.encodeUrl(Sha256.hash(keyAuthorization.toBytes()))
+  }
+}
+
+class __AcmeHttpChallenge(router : HttpRouter) : AcmeChallenge("http-01") {
+  private val lock = Lock()
+  private val tokens : Map<string, string> = {:}
+
+  init {
+    val self = this
+    router.get("/.well-known/acme-challenge/{token}") { r -> self.answer(r.pathParameter("token") ?: "") }
+  }
+
+  fun answer(token : string) : HttpResponse {
+    val k = lock.useKey { tokens[token] }
+    return k == null ? HttpResponse.notFound() : HttpResponse.bytes(k!!.toBytes(), "application/octet-stream")
+  }
+
+  override fun prepare(name : string, token : string, keyAuthorization : string) {
+    lock.useKey { tokens[token] = keyAuthorization }
+  }
+
+  override fun cleanup(name : string, token : string, keyAuthorization : string) {
+    lock.useKey { tokens.remove(token) }
+  }
+}
+
+class __AcmeDnsChallenge(private val publish : (string, string) -> unit throws Exception,
+                         private val withdraw : ((string, string) -> unit)?) : AcmeChallenge("dns-01") {
+  override fun prepare(name : string, token : string, keyAuthorization : string) throws Exception {
+    publish(AcmeChallenge.dnsName(name), AcmeChallenge.dnsValue(keyAuthorization))
+  }
+
+  override fun cleanup(name : string, token : string, keyAuthorization : string) {
+    withdraw?.invoke(AcmeChallenge.dnsName(name), AcmeChallenge.dnsValue(keyAuthorization))
+  }
+}
+
+// TLS-ALPN-01: the certificates a validation asks for, shown beside a server's own.
+//   val alpn = AcmeChallenge.tlsAlpn()
+//   HttpServer(443, app, tls = alpn.serving(TlsServerOptions(identity))).start()    // or alpn.serving { current }
+class AcmeTlsAlpnChallenge : AcmeChallenge("tls-alpn-01") {
+  private val lock = Lock()
+  private val pending : Map<string, TlsIdentity> = {:}
+  private var changes = 0
+  private var made : TlsServerOptions? = null
+  private var madeFrom : TlsServerOptions? = null
+  private var madeAt = -1
+
+  // A function for a server's tls: `base` (or what it gives), with a validation's certificate
+  // beside its own while one waits.
+  fun serving(base : TlsServerOptions | (() -> TlsServerOptions)) : () -> TlsServerOptions {
+    val self = this
+    return base is TlsServerOptions ? { self.options(base as TlsServerOptions) } : { self.options((base as () -> TlsServerOptions)()) }
+  }
+
+  // `base` with the certificates of the validations waiting now.
+  fun options(base : TlsServerOptions) : TlsServerOptions => lock.useKey {
+    if (pending.isEmpty()) {
+      base
+    } else {
+      if (madeFrom != base or madeAt != changes) {
+        made = base.withIdentities(pending.values.toList())
+        madeFrom = base
+        madeAt = changes
+      }
+      made!!
+    }
+  }
+
+  // A certificate for `name` made, holding the key authorization's digest, shown from now on.
+  override fun prepare(name : string, token : string, keyAuthorization : string) throws CertificateException {
+    if (IpAddress.parse(name) != null) { throw IllegalArgumentException("TLS-ALPN-01 here proves DNS names, not an IP address ($name): use HTTP-01") }
+    val key = P256PrivateKey.generate()
+    val digest = DerWriter().octetString(Sha256.hash(keyAuthorization.toBytes())).toBytes()
+    val cert = Certificate.make(key, "", [name], validFor = 7.days, extensions = [CertificateExtension(X509Oid.acmeIdentifier, true, digest)])
+    lock.useKey {
+      pending[name] = TlsIdentity(key, [cert], "acme-tls/1")
+      changes++
+    }
+  }
+
+  // Its certificate shown no more.
+  override fun cleanup(name : string, token : string, keyAuthorization : string) {
+    lock.useKey {
+      pending.remove(name)
+      changes++
+    }
+  }
+}
+
+// ---- Renewal ----
+
+// Keeps a certificate for `names` renewed: when the CA suggests (ARI), else at two thirds of its
+// life. Each one is saved in `folder` (name.key owner-only, name.crt its chain), read again at the
+// next start, and given to `onRenewed`, on the renewal's own thread. A failed renewal is told to
+// `onError` (printed where null) and tried again after `retryAfter`, or when the CA says.
+//   AcmeRenewal(acme, ["mail.example.com"], AcmeChallenge.http(router), FilePath("certs")) { id ->
+//     current = TlsServerOptions(id)
+//   }.start()
+class AcmeRenewal {
+  // The names its certificate is for.
+  val names : view List<string>
+  // Where each certificate is saved.
+  val folder : FilePath
+  private val acme : AcmeClient
+  private val challenge : AcmeChallenge
+  private val makeKey : () -> PrivateKey
+  private val profile : string?
+  private val onRenewed : (TlsIdentity) -> unit
+  private val onError : ((Exception) -> unit)?
+  private val retryAfter : Duration
+  private val stopped = Job<bool>()
+  private var worker : Job<unit>? = null
+  private var held : TlsIdentity? = null
+  private val lock = Lock()
+
+  fun init(acme : AcmeClient, names : view List<string>, challenge : AcmeChallenge, folder : FilePath,
+           key : () -> PrivateKey = { P256PrivateKey.generate() }, profile : string? = null, retryAfter : Duration = 1.hours,
+           onError : ((Exception) -> unit)? = null, onRenewed : (TlsIdentity) -> unit) {
+    if (names.isEmpty()) { throw IllegalArgumentException("a certificate is for one name or more") }
+    this.acme = acme
+    this.names = names
+    this.challenge = challenge
+    this.folder = folder
+    this.makeKey = key
+    this.profile = profile
+    this.retryAfter = retryAfter
+    this.onError = onError
+    this.onRenewed = onRenewed
+  }
+
+  // The certificate held now, null before the first.
+  fun current() : TlsIdentity? => lock.useKey { held }
+
+  // Starts it: the saved certificate given to onRenewed at once where there is one for the names,
+  // then renewed on a thread of its own as it falls due (at once where there is none).
+  fun start() : AcmeRenewal {
+    val saved = load()
+    if (saved != null) {
+      lock.useKey { held = saved }
+      onRenewed(saved!!)
+    }
+    val self = this
+    worker = thread(name = "AcmeRenewal ${names[0]}", daemon = true) { self.keepRenewing() }
+    return this
+  }
+
+  // Stops it; a renewal under way finishes.
+  fun stop() {
+    stopped.complete(true)
+  }
+
+  // Renews now, whatever the time: the new certificate, saved and given to onRenewed.
+  suspend fun renewNow() : TlsIdentity throws IOException {
+    val old = current()
+    val made = acme.certificate(names, challenge, makeKey(), profile, old?.certificates?.get(0))
+    save(made)
+    lock.useKey { held = made }
+    onRenewed(made)
+    return made
+  }
+
+  // When the certificate held should be renewed, and when to ask again before then.
+  private fun plan() : Pair<Instant, Instant> {
+    val c = current()
+    if (c == null) { return Pair(Instant.now(), Instant.now()) }
+    val cert = c!!.certificates[0]
+    try {
+      val info = acme.renewalInfo(cert)
+      if (info != null) {
+        val ask = Instant.now() + (info!!.retryAfter ?: 6.hours)
+        return Pair(info!!.chosenTime(), ask)
+      }
+    } catch (e : IOException) {
+      tell(e)
+    }
+    val life = cert.notAfter - cert.notBefore
+    val due = cert.notBefore + life * (2.0 / 3.0)
+    return Pair(due, Instant.now() + 6.hours)
+  }
+
+  private suspend fun keepRenewing() {
+    while (!stopped.isDone) {
+      val (due, ask) = plan()
+      val now = Instant.now()
+      if (due <= now) {
+        try {
+          renewNow()
+        } catch (e : Exception) {
+          tell(e)
+          val later = e is AcmeException and (e as AcmeException).retryAfter != null ? (e as AcmeException).retryAfter!! - now : retryAfter
+          if (rest(later)) { return }
+        }
+      } else if (rest((due < ask ? due : ask) - now)) {
+        return
+      }
+    }
+  }
+
+  // Waits `time` (a second at least), or until stopped: whether it was stopped.
+  private suspend fun rest(time : Duration) : bool {
+    try {
+      stopped.get(time < 1.seconds ? 1.seconds : time)
+      return true
+    } catch (e : TimeoutException) {
+      return false
+    }
+  }
+
+  private fun tell(e : Exception) {
+    val f = onError
+    if (f != null) { f!!(e) } else { println("AcmeRenewal ${names[0]}: ${e.message}") }
+  }
+
+  private val baseName : string
+    get() => names[0].replace("*", "_")
+
+  private fun save(id : TlsIdentity) throws IOException {
+    folder.mkdir()
+    FilePath(folder, "$baseName.key").writeText(PrivateKeys.toPem(id.key), permissions = 0o600)
+    FilePath(folder, "$baseName.crt").writeText(id.certificates.map { it.toPem() }.join(""))
+  }
+
+  // The saved certificate, where it is there, still good and for every name.
+  private fun load() : TlsIdentity? {
+    try {
+      val keyFile = FilePath(folder, "$baseName.key")
+      val chainFile = FilePath(folder, "$baseName.crt")
+      if (!keyFile.exists() or !chainFile.exists()) { return null }
+      val id = TlsIdentity(PrivateKeys.fromPem(keyFile.readText()), Certificate.allFromPem(chainFile.readText()))
+      val cert = id.certificates[0]
+      if (cert.notAfter <= Instant.now() or !names.all { cert.matchesHost(it) }) { return null }
+      return id
+    } catch (e : Exception) {
+      tell(e)
+      return null
+    }
+  }
+}

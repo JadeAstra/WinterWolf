@@ -1,0 +1,287 @@
+// linux only: Pebble, Let's Encrypt's test CA, is a Linux program here
+// needs folder: ~/pebble
+// The ACME client (lib/Web/Acme.ww; the projects' needs plan, part 8) against Pebble v2.10.3, the
+// test CA Let's Encrypt keeps (~/pebble, from its release; tools/acme/pebble-setup.sh), started
+// here with a config written here, its HTTPS certificate made by Certificate.make, and the names
+// it looks up answered by a DNS server written here (every name 127.0.0.1, and the TXT records
+// DNS-01 publishes). Pebble refuses a tenth of the nonces it is sent and reuses no authorization,
+// so each certificate is proved afresh: an account made and found again; a certificate by each
+// challenge (HTTP-01, TLS-ALPN-01 beside a live server's own, DNS-01 with a wildcard) for P-256, RSA
+// and P-384 keys, under its profiles, each chain checked up to Pebble's root; an IP address
+// (RFC 8738); a validation that fails, as Pebble tells it; and the renewal: a certificate of 40
+// seconds renewed when Pebble's renewal window (ARI) says, naming the one it replaces, the new one
+// taken by the live server while a client keeps its connection.
+import Crypto.*
+import Web.*
+
+val home = Program.environment["HOME"] ?: "."
+val found = Process.run("find", "$home/pebble", "-type", "f", "-name", "pebble", timeout = 10.seconds).output.lines().filter { it.trim() != "" }
+if (found.isEmpty()) { throw IllegalStateException("no pebble under $home/pebble: tools/acme/pebble-setup.sh puts it there") }
+
+fun freePort() : int {
+  val s = ServerSocket(0, bindAddress = "127.0.0.1")
+  val p = s.localPort
+  s.close()
+  return p
+}
+
+// ---- The names Pebble looks up ----
+val dnsLock = Lock()
+val txt : Map<string, List<string>> = {:}
+// Over UDP and TCP (where an answer is too long, or a resolver tries again), on one port.
+val dnsPort = freePort()
+val dnsTcp = ServerSocket(dnsPort, bindAddress = "127.0.0.1")
+val dnsSocket = DatagramSocket(dnsPort, "127.0.0.1")
+val dnsErrors : List<string> = []
+dnsSocket.readTimeout = 200.milliseconds
+var dnsRunning = true
+
+// A DNS answer to `q`: A 127.0.0.1 for every name, the TXT records published, nothing else.
+fun answer(q : Bytes) : Bytes? {
+  if (q.size < 17) { return null }
+  var at = 12
+  val labels : List<string> = []
+  while (q[at].toInt() != 0) {
+    val n = q[at].toInt()
+    labels.add(q[at + 1..<at + 1 + n].decodeToString().lower())
+    at += 1 + n
+  }
+  val question = q[12..<at + 5]
+  val type = (q[at + 1].toInt() << 8) | q[at + 2].toInt()
+  val name = labels.join(".")
+  val records : List<Bytes> = []
+  if (type == 1) { records.add(Bytes([127, 0, 0, 1])) }
+  if (type == 16) {
+    for (v in dnsLock.useKey { (txt[name] ?: []).toList() }) { records.add(Bytes([v.size]) + v.toBytes()) }
+  }
+  var out = q[0..<2] + Bytes([0x81, 0x80, 0, 1, 0, records.size, 0, 0, 0, 0]) + question
+  for (r in records) {
+    out = out + Bytes([0xC0, 12, 0, type, 0, 1, 0, 0, 0, 0, r.size >> 8, r.size & 255]) + r
+  }
+  return out
+}
+
+val dnsThread = thread(daemon = true) {
+  while (dnsRunning) {
+    try {
+      val d = dnsSocket.receive()
+      val a = answer(d.data)
+      if (a != null) { dnsSocket.send(a!!, d.from) }
+    } catch (e : IOException) {
+    } catch (e : Exception) {
+      dnsLock.useKey { dnsErrors.add("${e#.name}: ${e.message}") }
+    }
+  }
+}
+// `count` bytes read, or null where the stream ends first.
+fun readFully(r : Reader, count : int) : Bytes? throws IOException {
+  var got = Bytes(0)
+  while (got.size < count) {
+    val more = r.read(count - got.size)
+    if (more == null) { return null }
+    got = got + more!!
+  }
+  return got
+}
+
+val dnsTcpThread = thread(daemon = true) {
+  while (dnsRunning) {
+    try {
+      val c = dnsTcp.accept()
+      thread(daemon = true) {
+        try {
+          c.readTimeout = 5.seconds
+          while (true) {
+            val size = readFully(c.reader, 2)
+            if (size == null) { break }
+            val q = readFully(c.reader, (size!![0].toInt() << 8) | size!![1].toInt())
+            if (q == null) { break }
+            val a = answer(q)
+            if (a == null) { break }
+            c.writer.write(Bytes([a!!.size >> 8, a!!.size & 255]) + a!!)
+            c.writer.flush()
+          }
+        } catch (e : Exception) {
+          dnsLock.useKey { dnsErrors.add("tcp ${e#.name}: ${e.message}") }
+        }
+        c.close()
+      }
+    } catch (e : IOException) {
+    }
+  }
+}
+
+// ---- Pebble ----
+val work = FilePath.createTempDirectory("pebble")
+val tlsCaKey = P256PrivateKey.generate()
+val tlsCa = Certificate.make(tlsCaKey, "CN=Pebble HTTPS test CA", isCa = true, validFor = 2.days)
+val tlsKey = P256PrivateKey.generate()
+val tlsCert = Certificate.make(tlsKey, "", ["localhost", "127.0.0.1"], validFor = 1.days, issuer = tlsCa, issuerKey = tlsCaKey)
+FilePath(work, "cert.pem").writeText(tlsCert.toPem())
+FilePath(work, "key.pem").writeText(PrivateKeys.toPem(tlsKey))
+val acmePort = freePort()
+val managePort = freePort()
+val httpPort = freePort()
+val tlsPort = freePort()
+val config = {"pebble": {
+  "listenAddress": "127.0.0.1:$acmePort", "managementListenAddress": "127.0.0.1:$managePort",
+  "certificate": FilePath(work, "cert.pem").text, "privateKey": FilePath(work, "key.pem").text,
+  "httpPort": httpPort, "tlsPort": tlsPort, "ocspResponderURL": "", "externalAccountBindingRequired": false,
+  "domainBlocklist": ["blocked.test"], "retryAfter": {"authz": 1, "order": 1}, "keyAlgorithm": "ecdsa",
+  "profiles": {"default": {"description": "90 days", "validityPeriod": 7776000},
+               "shortlived": {"description": "6 days", "validityPeriod": 518400},
+               "brief": {"description": "40 seconds", "validityPeriod": 40}}}}
+FilePath(work, "pebble.json").writeText(Json.write(config))
+val pebble = Process(found[0], "-config", FilePath(work, "pebble.json").text, "-dnsserver", "127.0.0.1:${dnsSocket.localPort}", "-strict",
+                     directory = work, environment = {"PEBBLE_VA_NOSLEEP": "1", "PEBBLE_WFE_NONCEREJECT": "10", "PEBBLE_AUTHZREUSE": "0"},
+                     output = FilePath(work, "pebble.log"), error = Stream.toOutput)
+val toPebble = TrustStore([tlsCa])
+val directory = "https://127.0.0.1:$acmePort/dir"
+val manage = HttpClient(timeout = 10.seconds, trust = toPebble)
+var up = false
+for (i in 0..<100) {
+  try {
+    if (manage.get(directory).isSuccess) {
+      up = true
+      break
+    }
+  } catch (e : IOException) {
+  }
+  Thread.sleep(100.milliseconds)
+}
+if (!up) { throw IllegalStateException("Pebble did not start: ${FilePath(work, "pebble.log").readText()}") }
+// Pebble's root, new at each start: what its certificates are checked up to.
+val roots = TrustStore.fromPem(manage.get("https://127.0.0.1:$managePort/roots/0").text)
+
+// ---- The program's servers ----
+val router = HttpRouter().get("/") { r -> HttpResponse.text("hello") }
+val plain = HttpServer(httpPort, router, bindAddress = "127.0.0.1").start()
+val ownKey = P256PrivateKey.generate()
+var live = TlsServerOptions(TlsIdentity(ownKey, [Certificate.make(ownKey, "", ["site.test"], validFor = 1.days)]), alpn = ["http/1.1"])
+val alpn = AcmeChallenge.tlsAlpn()
+val secure = HttpServer(tlsPort, router, tls = alpn.serving { live }, bindAddress = "127.0.0.1").start()
+val http = AcmeChallenge.http(router)
+val dns = AcmeChallenge.dns({ name, value -> dnsLock.useKey {
+  if (txt[name] == null) { txt[name] = [] }
+  txt[name]!!.add(value)
+} }, { name, value -> dnsLock.useKey { txt[name]?.remove(value) } })
+
+// ---- An account ----
+val accountKey = P256PrivateKey.generate()
+val acme = AcmeClient(directory, accountKey, contact = ["mailto:admin@site.test"], agreeToTerms = true, trust = toPebble)
+println(acme.profiles().keys.toList().sorted())
+// expect: ["brief", "default", "shortlived"]
+val url = acme.accountUrl()
+println(AcmeClient(directory, accountKey, agreeToTerms = true, trust = toPebble).accountUrl() == url)
+// expect: true
+
+// The names, the key's kind, whether the chain reaches Pebble's root, the leaf's life in days.
+fun show(id : TlsIdentity, kind : string, host : string) {
+  val leaf = id.certificates[0]
+  val keyMatches = PublicKeys.toDer(__publicOf(id.key)) == PublicKeys.toDer(leaf.publicKey)
+  var reaches = false
+  try {
+    reaches = roots.verify(id.certificates, host).size >= 2
+  } catch (e : CertificateException) {
+    println("chain:", e.message)
+  }
+  println(kind, leaf.dnsNames, leaf.ipAddresses.map { "$it" }, keyMatches, reaches, ((leaf.notAfter - leaf.notBefore).inDays + 0.5).toInt())
+}
+
+// ---- Each challenge, each kind of key, each profile ----
+show(acme.certificate(["site.test", "www.site.test"], http, profile = "default"), "P-256", "www.site.test")
+// expect: P-256 ["site.test", "www.site.test"] [] true true 90
+show(acme.certificate(["site.test"], alpn, RsaPrivateKey.generate(2048), "shortlived"), "RSA", "site.test")
+// expect: RSA ["site.test"] [] true true 6
+show(acme.certificate(["*.site.test", "site.test"], dns, P384PrivateKey.generate(), "default"), "P-384", "a.site.test")
+// expect: P-384 ["*.site.test", "site.test"] [] true true 90
+show(acme.certificate(["127.0.0.1"], http, profile = "shortlived"), "IP", "127.0.0.1")
+// expect: IP [] ["127.0.0.1"] true true 6
+println("records left:", dnsLock.useKey { txt.values.filter { it.isNotEmpty() }.size })
+// expect: records left: 0
+println("dns errors:", dnsLock.useKey { dnsErrors.toList() })
+// expect: dns errors: []
+
+// ---- A validation that fails ----
+val nowhere = AcmeChallenge.http(HttpRouter())
+try {
+  acme.certificate(["other.test"], nowhere, profile = "default")
+} catch (e : AcmeException) {
+  println(e.kind, e.message!!.contains("other.test was not validated (http-01)"))
+}
+// expect: unauthorized true
+try {
+  acme.certificate(["site.test"], http, profile = "forever")
+} catch (e : IllegalArgumentException) {
+  println(e.message)
+}
+// expect: the CA offers no profile 'forever'; it offers brief, default, shortlived
+
+// ---- Renewal by ARI ----
+val folder = FilePath(work, "certs")
+val renewed : List<TlsIdentity> = []
+val lock = Lock()
+val renewal = AcmeRenewal(acme, ["site.test"], http, folder, profile = "brief", onError = { e -> println("renewal error:", e.message) }) { id ->
+  lock.useKey { renewed.add(id) }
+  live = TlsServerOptions(id, alpn = ["http/1.1"])
+}.start()
+
+// Waits until `count` certificates have been given to onRenewed, every 2 seconds `meanwhile`.
+suspend fun waitFor(count : int, seconds : int, meanwhile : () -> unit = { }) {
+  val until = Instant.now() + seconds.seconds
+  var next = Instant.now()
+  while (lock.useKey { renewed.size } < count and Instant.now() < until) {
+    if (Instant.now() >= next) {
+      meanwhile()
+      next = Instant.now() + 2.seconds
+    }
+    Thread.sleep(100.milliseconds)
+  }
+}
+
+// A request on a connection kept alive: whether "hello" came back.
+fun ask(s : TlsSocket, close : bool = false) : bool {
+  s.writer.write("GET / HTTP/1.1\r\nHost: site.test\r\n" + (close ? "Connection: close\r\n" : "") + "\r\n")
+  s.writer.flush()
+  var text = ""
+  while (!text.endsWith("hello")) {
+    val more = s.reader.read()
+    if (more == null) { return false }
+    text += more!!.decodeToString()
+  }
+  return true
+}
+waitFor(1, 60)
+val first = renewed[0].certificates[0]
+val window = acme.renewalInfo(first)!!
+println("first:", first.dnsNames, window.start >= first.notBefore - 1.seconds, window.end <= first.notAfter + 1.seconds)
+// expect: first: ["site.test"] true true
+// A client connected while the first is shown, kept open across the renewal.
+val connected = TlsSocket.connect("127.0.0.1", tlsPort, TlsClientOptions(trust = TrustStore.none, alpn = ["http/1.1"]))
+println("connected to the first:", connected.peerCertificates[0].serialNumber == first.serialNumber)
+// expect: connected to the first: true
+var answered = true
+waitFor(2, 90) { answered = answered and ask(connected) }
+renewal.stop()
+val second = renewed[1].certificates[0]
+println("renewed:", second.serialNumber != first.serialNumber, second.notBefore >= first.notBefore, roots.verify(renewed[1].certificates, "site.test").size >= 2)
+// expect: renewed: true true true
+connected.writer.write("GET / HTTP/1.1\r\nHost: site.test\r\nConnection: close\r\n\r\n")
+connected.writer.flush()
+println("the old connection:", connected.reader.readBytes().decodeToString().endsWith("hello"))
+// expect: the old connection: true
+connected.close()
+val fresh = TlsSocket.connect("127.0.0.1", tlsPort, TlsClientOptions(trust = TrustStore.none, alpn = ["http/1.1"]))
+println("a new connection:", fresh.peerCertificates[0].serialNumber == second.serialNumber)
+// expect: a new connection: true
+fresh.close()
+
+secure.stop()
+plain.stop()
+acme.close()
+manage.close()
+pebble.kill()
+dnsRunning = false
+dnsSocket.close()
+dnsTcp.close()
+work.deleteRecursively()

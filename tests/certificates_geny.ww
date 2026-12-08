@@ -1,0 +1,60 @@
+// Let's Encrypt's Generation Y (the projects' needs plan, part 8): Root YE (P-384) and Root YR
+// (RSA 4096), not yet in the systems' stores, reached through the cross-signs Let's Encrypt
+// publishes (Root YE by ISRG Root X2, Root YR by ISRG Root X1, X2 by X1). The chains its test
+// sites valid.ye and valid.yr.test-certs.letsencrypt.org served on 2026-12-08 (7-day leaves with an
+// empty subject and a critical subject alternative name), with the cross-signs from
+// letsencrypt.org/certs/gen-y (tests/data/certs/geny, fetched at the user's word), checked at that
+// moment: against a store of X1 and X2 alone, of X1 alone, of the Generation Y root alone, and the
+// system's roots on Windows and Linux. Then refused: without the cross-signs, and a day after the
+// leaf ends.
+import Crypto.*
+
+fun pem(name : string) : List<Certificate> => Certificate.allFromPem(FilePath("data/certs/$name.pem").readText())
+val at = Instant.parse("2026-12-08T20:45:27Z")
+val x1 = pem("real/mozilla-root")[0]
+val x2 = pem("real/letsencrypt-root")[0]
+val crossSigns = pem("geny/root-ye-by-x2") + pem("geny/root-yr-by-x1") + pem("geny/root-x2-by-x1")
+
+fun names(path : view List<Certificate>) : string => path.map { it.subject.isEmpty ? "(leaf)" : it.subject.commonName ?: "?" }.join(" < ")
+
+fun refusal(block : () -> unit) : string {
+  try {
+    block()
+    return "taken"
+  } catch (e : CertificateException) {
+    return e.message ?: ""
+  }
+}
+
+for (k in ["ye", "yr"]) {
+  val served = pem("geny/valid-$k")
+  val leaf = served[0]
+  val host = "valid.$k.test-certs.letsencrypt.org"
+  val own = pem("geny/root-$k")[0]
+  println(k, "[${leaf.subject}]", leaf.dnsNames, leaf.publicKey#.name, served[1].subject.commonName, served[1].publicKey#.name, own.publicKey#.name)
+  println("  X1 and X2:", names(TrustStore([x1, x2]).verify(served + crossSigns, host, at)))
+  println("  X1 alone:", names(TrustStore([x1]).verify(served + crossSigns, host, at)))
+  println("  its own root:", names(TrustStore([own]).verify(served, host, at)))
+  val system = TrustStore.system().verify(served + crossSigns, host, at)
+  println("  the system's:", system.last().subject.commonName!!.startsWith("ISRG Root X"))
+  println("  no cross-signs:", refusal { TrustStore([x1, x2]).verify(served, host, at) })
+  println("  later:", refusal { TrustStore([x1, x2]).verify(served + crossSigns, host, leaf.notAfter + 1.days) }.contains("expired"))
+}
+// expect: ye [] ["valid.ye.test-certs.letsencrypt.org"] P256PublicKey YE1 P384PublicKey P384PublicKey
+// expect:   X1 and X2: (leaf) < YE1 < Root YE < ISRG Root X2
+// expect:   X1 alone: (leaf) < YE1 < Root YE < ISRG Root X2 < ISRG Root X1
+// expect:   its own root: (leaf) < YE1 < Root YE
+// expect:   the system's: true
+// expect:   no cross-signs: no issuer of CN=YE1, O=Let's Encrypt, C=US (CN=Root YE, O=ISRG, C=US) is trusted or given
+// expect:   later: true
+// expect: yr [] ["valid.yr.test-certs.letsencrypt.org"] RsaPublicKey YR2 RsaPublicKey RsaPublicKey
+// expect:   X1 and X2: (leaf) < YR2 < Root YR < ISRG Root X1
+// expect:   X1 alone: (leaf) < YR2 < Root YR < ISRG Root X1
+// expect:   its own root: (leaf) < YR2 < Root YR
+// expect:   the system's: true
+// expect:   no cross-signs: no issuer of CN=YR2, O=Let's Encrypt, C=US (CN=Root YR, O=ISRG, C=US) is trusted or given
+// expect:   later: true
+
+// The intermediate served is the one published.
+println(pem("geny/valid-ye")[1] == pem("geny/int-ye1")[0])
+// expect: true

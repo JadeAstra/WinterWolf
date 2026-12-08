@@ -1,0 +1,120 @@
+// JSON Web Keys and Signatures, certificate requests, and extensions of a program's own in
+// Certificate.make (lib/Crypto/Jws.ww, CertificateRequest.ww; the projects' needs plan, part 8):
+// RFC 7638's thumbprint and RFC 8037's Ed25519 JWS to the byte, a JWS of each kind of key signed
+// and checked, its header and payload read back, a changed one refused; JWKs read back to the same
+// key; a certificate request read back with its names and checked as signed, its subject as Let's
+// Encrypt asks; base64url both ways.
+import Crypto.*
+
+println(Base64.encodeUrl("??>>".toBytes()), Base64.decodeUrl("Pz8-Pg").decodeToString())
+// expect: Pz8-Pg ??>>
+try {
+  Base64.decodeUrl("Pz8+Pg")
+} catch (e : IllegalArgumentException) {
+  println("base64 is not base64url")
+}
+// expect: base64 is not base64url
+
+// RFC 7638 3.1: the RSA key's thumbprint.
+val n = "0vx7agoebGcQSuuPiLJXZptN9nndrQmbXEps2aiAFbWhM78LhWx4cbbfAAtVT86zwu1RK7aPFFxuhDR1L6tSoc_BJECPebWKRXjBZCiFV4n3oknjhMstn64tZ_2W-5JsGY4Hc5n9yBXArwl93lqt7_RN5w6Cf0h4QyQ5v-65YGjQR0_FDW2QvzqY368QQMicAtaSqzs8KJZgnYb9c7d0zgdAZHzu6qMQvRL5hajrn1n91CbOpbISD08qNLyrdkt-bFTWhAI4vMQFh6WeZu0fM4lFd2NcRwr3XPksINHaQ-G_xBniIqbw0Ls1jF44-csFCur-kEgU8awapJzKnqDKgw"
+println(Jwk.thumbprint(RsaPublicKey(Base64.decodeUrl(n), Base64.decodeUrl("AQAB"))))
+// expect: NzbLsXh8uDCcd-6MNwXF4W_7noWXFZAfHkxZsRGC9Xs
+
+// RFC 8037 A.1-A.4: the Ed25519 key, its JWK and thumbprint, and its JWS (Ed25519 signs the same
+// bytes the same way every time).
+val ed = Ed25519PrivateKey(Base64.decodeUrl("nWGxne_9WmC6hEr0kuwsxERJxWl7MmkZcDusAxyuf2A"))
+println(Jwk.toJson(__publicOf(ed)))
+// expect: {"crv":"Ed25519","kty":"OKP","x":"11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo"}
+println(Jwk.thumbprint(__publicOf(ed)))
+// expect: kPrK_qmxVWaYVA9wwBF6Iuo3vVzz7TxHCTwXBygrS4k
+val signedEd = Jws.sign(ed, {:}, "Example of Ed25519 signing")
+println(Jws.read(signedEd).signature == Base64.decodeUrl("hgyY0il_MGCjP0JzlnLWG1PPOt7-09PGcvMg3AIbQR6dWbhijcNR4ki4iylGjg5BhVsPt9g7sVvpAr_MuM0KAg"))
+// expect: true
+
+// Each kind of key: signed, read back, checked; the JWK read back is the same key; another key's
+// check fails, and so does a payload changed.
+for (key in [P256PrivateKey.generate() as PrivateKey, P384PrivateKey.generate(), RsaPrivateKey.generate(2048), ed]) {
+  val pub = __publicOf(key)
+  val text = Jws.sign(key, {"nonce": "n1", "url": "https://ca.test/acct"}, "{\"a\":1}")
+  val m = Jws.read(text)
+  val other = Jws.read(Jws.sign(P256PrivateKey.generate(), {:}, "{\"a\":1}"))
+  val changed = Jws.read(text.replace(Base64.encodeUrl("{\"a\":1}".toBytes()), Base64.encodeUrl("{\"a\":2}".toBytes())))
+  println(m.algorithm, m.header.keys.toList(), m.payload.decodeToString(), m.verify(pub), other.verify(pub), changed.verify(pub),
+          PublicKeys.toDer(Jwk.read(Jwk.of(pub))) == PublicKeys.toDer(pub))
+}
+// expect: ES256 ["alg", "nonce", "url"] {"a":1} true false false true
+// expect: ES384 ["alg", "nonce", "url"] {"a":1} true false false true
+// expect: RS256 ["alg", "nonce", "url"] {"a":1} true false false true
+// expect: EdDSA ["alg", "nonce", "url"] {"a":1} true false false true
+
+// POST-as-GET: the empty payload.
+println(Jws.read(Jws.sign(ed, {"kid": "k"}, "")).payload.size)
+// expect: 0
+
+// What is refused: a header naming another alg, a key JWS has no alg for, text that is no JWS, a
+// JWK of a curve not taken.
+try {
+  Jws.sign(ed, {"alg": "ES256"}, "x")
+} catch (e : IllegalArgumentException) {
+  println(e.message)
+}
+// expect: the header's alg is ES256, but the key signs with EdDSA
+try {
+  Jws.sign(X25519PrivateKey.generate() as PrivateKey, {:}, "x")
+} catch (e : IllegalArgumentException) {
+  println("X25519 refused")
+}
+// expect: X25519 refused
+for (text in ["[1]", "{\"protected\": 1}", "not json"]) {
+  try {
+    Jws.read(text)
+  } catch (e : JwsException) {
+    println("refused:", e.message!!.startsWith("a JWS"))
+  }
+}
+// expect: refused: true
+// expect: refused: true
+// expect: refused: true
+try {
+  Jwk.read({"kty": "EC", "crv": "P-521", "x": "AA", "y": "AA"})
+} catch (e : IllegalArgumentException) {
+  println(e.message)
+}
+// expect: a JWK's curve is P-256 or P-384 here, not P-521
+
+// ---- Certificate requests ----
+val key = P256PrivateKey.generate()
+val csr = CertificateRequest.make(key, ["a.example.com", "b.example.com", "192.0.2.1"])
+val back = CertificateRequest(csr.der)
+println(back.subject, back.names.map { it.text }, back.isSigned, PublicKeys.toDer(back.publicKey) == PublicKeys.toDer(__publicOf(key)))
+// expect: CN=a.example.com ["a.example.com", "b.example.com", "192.0.2.1"] true true
+println(CertificateRequest(Pem.read(csr.toPem())[0].der).der == csr.der, csr.toPem().startsWith("-----BEGIN CERTIFICATE REQUEST-----"))
+// expect: true true
+// An IP address alone: no common name. A name past 64 characters: none either. A subject given.
+println("[${CertificateRequest.make(key, ["192.0.2.1"]).subject}]", "[${CertificateRequest.make(key, ["x".repeat(40) + "." + "y".repeat(40) + ".example.com"]).subject}]",
+        CertificateRequest.make(RsaPrivateKey.generate(2048), ["a.example.com"], "CN=Mail,O=Example").subject)
+// expect: [] [] CN=Mail, O=Example
+// A signature changed: still read, not signed.
+val bad = Bytes(csr.der)
+bad[bad.size - 3] = (bad[bad.size - 3].toInt() ^ 1).toByte()
+println(CertificateRequest(bad).isSigned)
+// expect: false
+try {
+  CertificateRequest(Bytes([0x30, 3, 2, 1, 0]))
+} catch (e : CertificateException) {
+  println("not a request")
+}
+// expect: not a request
+
+// ---- An extension of a program's own (TLS-ALPN-01's acmeIdentifier) ----
+val digest = DerWriter().octetString(Sha256.hash("token.thumb".toBytes())).toBytes()
+val cert = Certificate.make(key, "", ["a.example.com"], validFor = 7.days, extensions = [CertificateExtension(X509Oid.acmeIdentifier, true, digest)])
+val ext = cert.extensions.first { it.oid == X509Oid.acmeIdentifier }
+println(ext.critical, ext.value == digest)
+// expect: true true
+try {
+  Certificate.make(key, "", ["a.example.com"], extensions = [CertificateExtension(X509Oid.subjectAltName, false, Bytes(0))])
+} catch (e : IllegalArgumentException) {
+  println(e.message)
+}
+// expect: the extension 2.5.29.17 is one Certificate.make writes itself: give its parts (names, isCa, keyUsage) instead
