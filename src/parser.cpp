@@ -520,8 +520,11 @@ StmtPtr Parser::declaration() {
             if (kotlinOnlyWord(word.text) && declares && !after.newlineBefore) throw error(word, notWinterWolfWord(word.text));
             if (word.text == "external" && !after.newlineBefore &&
                 (after.type == TokenType::Fun || after.type == TokenType::Val ||
-                 (after.type == TokenType::Identifier && after.text == "object")))
+                 (after.type == TokenType::Identifier && (after.text == "object" || after.text == "view"))))
                 return externalDeclaration();
+            if (word.text == "view" && after.type == TokenType::Fun && !after.newlineBefore)
+                throw error(word, "view fun is written on a method of a class or interface, which a subclass may replace; what a "
+                                  "top-level or extension function changes is worked out (D195)");
             if (modifier && declares && !after.newlineBefore) {
                 advance();
                 if (p_ - 1 == topStart_) topStart_ = p_;  // private val now : T get() => ...
@@ -891,6 +894,9 @@ StmtPtr Parser::externalDeclaration() {
         endStatement();
         return v;
     }
+    // `external view fun`: the C++ only reads what it is given (D195).
+    const bool views = check(TokenType::Identifier) && peek().text == "view" && peekNext().type == TokenType::Fun;
+    if (views) advance();
     const bool savedAbstract = abstractMember_;
     abstractMember_ = true;  // no body
     StmtPtr declared = declaration();
@@ -899,6 +905,7 @@ StmtPtr Parser::externalDeclaration() {
     auto& fs = static_cast<FunctionStmt&>(*declared);
     if (!fs.fn->isAbstract) throw error(word, "an external function has no body: the C++ provides it");
     fs.isExternal = true;
+    fs.fn->isView = views;
     return declared;
 }
 
@@ -1486,6 +1493,7 @@ void Parser::addDataMembers(ClassStmt& s, const Token& at) {
     place(*copy);
     copy->name = "copy";
     copy->generated = true;
+    copy->isView = true;  // it only reads this: a view fun (D195)
     auto call = std::make_unique<CallExpr>();
     place(*call);
     auto callee = std::make_unique<NameExpr>();
@@ -1649,16 +1657,19 @@ void Parser::classMemberBody(ClassStmt& s, bool inStatic) {
     bool suspends = false;
     bool abstracts = false;
     bool mutates = false;
+    bool views = false;
     bool lateinit = false;
     bool lazy = false;
     bool atomic = false;
+    bool caches = false;
     bool infix = false, inlines = false, tail = false;
     uint8_t access = 0;
     for (; check(TokenType::Identifier) && !peekNext().newlineBefore &&
            (peek().text == "private" || peek().text == "internal" || peek().text == "public" || peek().text == "protected" ||
             peek().text == "override" || kotlinOnlyWord(peek().text) || peek().text == "abstract" ||
             peek().text == "suspend" || peek().text == "mutating" || functionWord(peek().text) ||
-            ((peek().text == "lateinit" || peek().text == "lazy" || peek().text == "atomic") &&
+            (peek().text == "view" && (peekNext().type == TokenType::Fun || peekNext().type == TokenType::Identifier)) ||
+            ((peek().text == "lateinit" || peek().text == "lazy" || peek().text == "atomic" || peek().text == "cache") &&
              (peekNext().type == TokenType::Val || peekNext().type == TokenType::Var))) &&
            (peekNext().type == TokenType::Val || peekNext().type == TokenType::Var || peekNext().type == TokenType::Fun ||
             peekNext().type == TokenType::Class || peekNext().type == TokenType::Identifier);
@@ -1668,8 +1679,10 @@ void Parser::classMemberBody(ClassStmt& s, bool inStatic) {
         suspends = suspends || peek().text == "suspend";
         abstracts = abstracts || peek().text == "abstract";
         mutates = mutates || peek().text == "mutating";
+        views = views || peek().text == "view";
         lateinit = lateinit || peek().text == "lateinit";
         lazy = lazy || peek().text == "lazy";
+        caches = caches || peek().text == "cache";
         if (peek().text == "atomic") {
             if (peekNext().type != TokenType::Var) throw error(peek(), "an atomic field is one that changes: atomic var (D92)");
             atomic = true;
@@ -1761,6 +1774,11 @@ void Parser::classMemberBody(ClassStmt& s, bool inStatic) {
         field->isLateinit = lateinit;
         field->isLazy = lazy;
         field->isAtomic = atomic;
+        field->isCache = caches;
+        // What a body that only reads may change, as no one can see it: a field of its own (D195).
+        if (caches && (access != kAccessWordPrivate || isStatic))
+            throw error(keyword, "cache is for a private field of an object, which a getter or view fun may change as no one else sees it: private cache " +
+                                     std::string(field->isVal ? "val " : "var ") + field->name + " (D195)");
         if (atomic) {
             // Changed in one step by any core of a parallel section (D92).
             if (!field->init) throw error(keyword, "atomic var '" + field->name + "' is given its starting value here");
@@ -1842,6 +1860,7 @@ void Parser::classMemberBody(ClassStmt& s, bool inStatic) {
         member->isOverride = overrides;
         member->isSuspend = suspends;
         member->isMutating = mutates;
+        member->isView = views;
         member->access = access;
         s.methods.push_back(std::move(member));
     }

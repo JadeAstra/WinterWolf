@@ -137,7 +137,7 @@ fun <T> thread(name : string? = null, daemon : bool = false, block : suspend () 
 // A result of type T to come, finished once: with a value, with an error, or cancelled.
 // Threads and tasks may wait for it with get(); then { } and onError { } run on the event loop.
 class Job<T> {
-  private val lock = Lock()
+  private cache val lock = Lock()
   private var state = 0          // 0 not done, 1 done with a value, 2 failed, 3 cancelled
   private var held : any? = null
   private val whenDone : List<() -> unit> = []
@@ -145,7 +145,7 @@ class Job<T> {
   // Whether anything has asked for its error: get, getOrNull, failed, onError, Job.all or
   // Job.any. One that fails with nothing asking is an error nobody caught (8.7a), reported once
   // nothing can ask any more, when it is collected or as the program ends.
-  private var asked = false
+  private cache var asked = false
 
   // Whether it has finished: with a value, with an error, or cancelled.
   val isDone : bool
@@ -164,10 +164,10 @@ class Job<T> {
   fun complete(value : T) : bool => finish(1, value)
   // Finishes it with `error`: get() then throws ExecutionException with `error` as its cause.
   // False if it was finished already.
-  fun fail(error : Throwable) : bool => finish(2, error)
+  fun fail(error : view Throwable) : bool => finish(2, error)
 
   // Its error is asked for: not reported.
-  internal fun ask() {
+  internal view fun ask() {
     lock.useKey {
       if (!asked) {
         asked = true
@@ -211,7 +211,7 @@ class Job<T> {
   }
 
   // Its error if it failed, asked for; null if it did not, or has not finished.
-  internal fun errorOrNull() : Throwable? {
+  internal view fun errorOrNull() : Throwable? {
     ask()
     return state == 2 ? held as Throwable : null
   }
@@ -890,7 +890,7 @@ fun <T> __poolRun(result : Job<T>, job : suspend () -> T throws Exception) : sus
 }
 
 // Waits for a thread to end, as join() does, from code that cannot be set aside: close().
-fun __threadJoin(thread : Thread) {
+fun __threadJoin(thread : view Thread) {
   while (thread.isAlive) { __thread.sleep(5) }
 }
 
@@ -967,7 +967,7 @@ class ThreadLocal<T>(private val initial : () -> T) {
 
   // This thread's value: what `initial` makes the first time this thread asks (or asks again
   // after remove()), kept for it.
-  fun get() : T {
+  view fun get() : T {
     if (__parallel.inSection() as bool) {
       val starter = __parallel.sectionThread() as Thread?
       val shared = starter?.locals
@@ -1018,13 +1018,13 @@ class ThreadLocal<T>(private val initial : () -> T) {
 class Atomic<T>(initial : T) {
   // The value, and how it is changed, chosen once (8.7f): with the processor's own operations for
   // an Atomic<int> or an Atomic<float>, which hold nothing else, and under a lock for any other.
-  internal val cell : view List<any?> = __atomic.make(initial, wholeNumbers() ? 1 : realNumbers() ? 2 : 0)
+  internal val cell : List<any?> = __atomic.make(initial, wholeNumbers() ? 1 : realNumbers() ? 2 : 0)
 
   private fun wholeNumbers() : bool => 0 is T and !(1.5 is T) and !(null is T)
   private fun realNumbers() : bool => 1.5 is T and !(0 is T) and !(null is T)
 
   // The value it holds now.
-  fun get() : T => __atomic.get(cell) as T
+  view fun get() : T => __atomic.get(cell) as T
   // Sets the value it holds.
   fun set(value : T) {
     __atomic.set(cell, value)

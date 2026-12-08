@@ -78,6 +78,9 @@ struct Type {
     // List, Map, Set: one that may be changed through this name, as `List<int>` is written; one
     // written `view List<int>` may only be read (D193).
     bool open = false;
+    // Class: an object that may only be read through this name, `view Window` (D195): no field
+    // or setter is written through it, and what is read through it is view too.
+    bool view = false;
     bool accepts = false;              // a type argument of a changeable type: `accepts Button` (D34)
     // Where a changeable collection type was written, while converting code to D193
     // (WW_VIEW_FIXES): "file<TAB>line<TAB>col", written out where `view` would let a value fit.
@@ -117,6 +120,13 @@ Type readType(Type t) {
     t.storage = 0;
     return t;
 }
+
+// What is read through a name that may only be read (D195, every level): a list, map or set in
+// it may only be read, and so may an object; so may what their types hold, List<Window> in a
+// view Map<string, List<Window>>. `through` is the spot a change found there is told of. Without
+// `objects`, what a view collection holds: its lists, maps and sets may only be read, but not its
+// objects, which may be changed (a view List<Component>'s Components; D195, 2026-12-07).
+void makeView(Type& t, const std::string* through, bool objects = true);
 
 Type withNull(Type t, bool nullable = true) {
     if (t.kind == Type::Unknown || t.kind == Type::Null || t.kind == Type::Nothing) return t;
@@ -210,6 +220,9 @@ struct FuncInfo {
     Type result;
     int resultState = 0;  // 0 not worked out, 1 being worked out, 2 known
     bool resolved = false;
+    // Whether it changes nothing it is called on, where that is worked out from its body (D195):
+    // 0 not worked out, 1 being worked out, 2 only reads, 3 changes.
+    uint8_t readsState = 0;
 
     bool isLambda() const { return decl != nullptr && decl->isLambda; }
 };
@@ -265,6 +278,33 @@ struct ClassInfo {
     FuncInfo* headerFunc = nullptr;   // ... as a function, once worked out
     std::unordered_map<std::string, ClassInfo*> nested;
 };
+
+void makeView(Type& t, const std::string* through, bool objects) {
+    switch (t.kind) {
+        case Type::List:
+        case Type::Map:
+        case Type::Set:
+            if (!t.frozen) {
+                t.open = false;
+                t.spot = through;
+            }
+            break;
+        case Type::Class:
+            if (!objects) return;
+            // An enum's entries are fixed: view says nothing of them.
+            if (t.cls == nullptr || !t.cls->isEnum) {
+                t.view = true;
+                t.spot = through;
+            }
+            break;
+        case Type::Union:
+        case Type::Values:
+            break;
+        default:
+            return;
+    }
+    for (Type& arg : t.args) makeView(arg, through, objects);
+}
 
 struct ImportInfo {
     std::string alias;
@@ -323,6 +363,10 @@ struct Local {
     const ForInStmt* loopOf = nullptr;
     // A parameter of a value type, of the function or lambda that declares it.
     const FunctionDecl* paramOfDecl = nullptr;
+    // An item handed over where it is from a list that may only be read through the name it was
+    // reached by: that list, said ("balls, a view List<Ball>"); a change through it is refused
+    // (D195, Q9).
+    std::string itemOfView;
 };
 
 // Why nothing may wait in some code, whatever the function around it says (R1).
@@ -357,6 +401,9 @@ struct FnCtx {
     // A lambda's: how many scopes there were around it, so that a variable it declares is told
     // from one of the code around.
     size_t scopeBase = 0;
+    // A body that may only read the object it runs on (D195): a view fun's, a getter's, an
+    // override's of a view fun, or one checked so to see whether it changes it.
+    bool viewBody = false;
 };
 
 const char* article(const std::string& word) {
@@ -393,7 +440,25 @@ struct Checker::Impl {
     // With WW_VIEW_NOADD set too, only the other ways round are noted: `open` after an `as` or
     // `is` whose result is changed, and view taken off a written type changed through (D194).
     const bool viewNoAdd = std::getenv("WW_VIEW_NOADD") != nullptr;
+    // With WW_VIEW_PARAMS set too: every object parameter of a function of the standard library
+    // or lib written plainly is noted, for view to be put on all of them and taken off again
+    // where the function changes it (D195, question 6).
+    const bool viewParams = viewFixing && std::getenv("WW_VIEW_PARAMS") != nullptr;
+    // Set while the standard library is compiled to be attached: whether each of its functions
+    // only reads is worked out for its facts, so that no program checks those bodies (D195).
+    bool readsForFacts = false;
     std::deque<std::string> viewSpots;
+    // The spot of what is read through a view name, for readOnlyChange's words (D195).
+    static inline const std::string throughSpot = "\tthrough";
+    // The spot of `this` and what is read through it, in a body that may only read it (D195).
+    static inline const std::string thisSpot = "\tthis";
+    // The function whose body is being checked with `this` only read, to see whether it changes it.
+    FuncInfo* viewBodyOf = nullptr;
+    // Above 0 while what a view body gives is worked out with `this` as it is (returnStmt).
+    int viewOff = 0;
+    // Inside what a body that only reads returns: what a call there is given is checked with
+    // `this` as it is, as what is returned is; through a view name it is view anyway (D195, Q8).
+    int handingOut = 0;
     std::set<std::string> viewFixes;
     int viewDepth = 0, viewQuiet = 0;
     std::vector<std::unique_ptr<Unit>> units;
@@ -446,7 +511,11 @@ struct Checker::Impl {
 
     // ---- Reporting ----
 
+    // What a quiet check of bodyReads finds, where one is under way (D195).
+    std::vector<std::string>* quietLog = nullptr;
     void report(const Node& at, const std::string& message) {
+        if (quietLog != nullptr && unit != nullptr)
+            quietLog->push_back(unit->file + ":" + std::to_string(at.line) + ":" + std::to_string(at.col) + ": " + message);
         if (silent > 0 || unit == nullptr || (unit->prelude && !reportPrelude)) return;
         auto key = std::make_tuple(unit->file, at.line, at.col, message);
         if (!seen.insert(key).second) return;
@@ -468,7 +537,20 @@ struct Checker::Impl {
 
     std::string argText(const Type& t) const { return t.unknown() ? std::string("*") : text(t); }
 
+    // Inside a view type's text, what is view by that is not said again: in a view object,
+    // everything; in a view collection, the collections in it (D195, Q4).
+    mutable int inViewObject = 0, inViewCollection = 0;
     std::string text(const Type& t) const {
+        const bool collection = t.kind == Type::List || t.kind == Type::Map || t.kind == Type::Set;
+        const bool viewList = collection && !t.open && !t.frozen;
+        const bool viewObject = t.kind == Type::Class && t.view && t.cls != nullptr && !t.cls->isValue;
+        const bool said = (viewList || viewObject) && inViewObject == 0 && !(viewList && inViewCollection > 0);
+        struct Around {
+            int& n;
+            bool on;
+            Around(int& count, bool when) : n(count), on(when) { if (on) n++; }
+            ~Around() { if (on) n--; }
+        } objectAround{inViewObject, viewObject}, listAround{inViewCollection, viewList};
         std::string s;
         switch (t.kind) {
             case Type::Unknown: return "a value of unknown type";
@@ -525,7 +607,7 @@ struct Checker::Impl {
                 s += ")";
                 break;
         }
-        if ((t.kind == Type::List || t.kind == Type::Map || t.kind == Type::Set) && !t.open && !t.frozen) s = "view " + s;
+        if (said) s = "view " + s;  // D193, D195
         if (t.accepts) s = "accepts " + s;
         if (t.nullable) s += "?";
         return s;
@@ -1159,14 +1241,16 @@ struct Checker::Impl {
         viewDepth++;
         const bool r = fitsHere(from, to);
         viewDepth--;
-        if (!r && viewDepth == 0 && viewQuiet == 0) noteChanged(from, to.open ? &to : nullptr);
-        if (!r && viewDepth == 0 && viewQuiet == 0 && !viewNoAdd) {
+        bool added = false;  // a view written in `to` lets it fit: what `from` was read through keeps its own
+        if (!r && viewDepth == 0 && viewQuiet == 0 && silent == 0 && !viewNoAdd) {
             // Each collection type written in `to`, made view alone, and then all of them.
             std::vector<std::vector<size_t>> paths;
             std::vector<size_t> path;
             // A step SIZE_MAX is a function type's result.
             std::function<void(const Type&)> find = [&](const Type& t) {
-                if (t.spot != nullptr && t.open) paths.push_back(path);
+                if (t.spot != nullptr && (t.open || (t.kind == Type::Class && !t.view && t.cls != nullptr && !t.cls->isValue) ) &&
+                    !t.spot->ends_with("\tthrough"))
+                    paths.push_back(path);
                 for (size_t i = 0; i < t.args.size(); i++) {
                     path.push_back(i);
                     find(t.args[i]);
@@ -1193,23 +1277,48 @@ struct Checker::Impl {
             };
             viewDepth++;
             bool one = false;
+            // Made view as written view would be: at every level (D195).
+            auto viewAt = [&](Type& t, const std::vector<size_t>& p) {
+                Type& n = at(t, p);
+                const std::string* spot = n.spot;
+                makeView(n, spot, n.kind == Type::Class);
+                return spot;
+            };
             for (const auto& p : paths) {
                 Type view = to;
-                at(view, p).open = false;
+                const std::string* spot = viewAt(view, p);
                 if (fitsHere(from, view)) {
-                    viewFixes.insert(*at(view, p).spot);
+                    viewFixes.insert(*spot);
                     one = true;
+                    added = true;
                 }
             }
             if (!one && paths.size() > 1) {
                 Type view = to;
-                for (const auto& p : paths) at(view, p).open = false;
-                if (fitsHere(from, view))
-                    for (const auto& p : paths) viewFixes.insert(*at(view, p).spot);
+                std::vector<const std::string*> spots;
+                for (const auto& p : paths) spots.push_back(viewAt(view, p));
+                if (fitsHere(from, view)) {
+                    for (const std::string* spot : spots) viewFixes.insert(*spot);
+                    added = true;
+                }
             }
             viewDepth--;
         }
+        if (!r && viewDepth == 0 && viewQuiet == 0 && !added) {
+            noteChanged(from, to.open ? &to : viewObject(withNull(from, false)) ? &from : nullptr);
+            noteViewsInside(from);
+        }
         return r;
+    }
+
+    // While converting (WW_VIEW_FIXES): what does not fit, with a view inside it that was written
+    // on a parameter (a view object's list, read through it): that view is taken off (D195).
+    void noteViewsInside(const Type& t) {
+        if (!viewFixing || silent > 0) return;
+        const Type plain = withNull(t, false);
+        if ((readOnly(plain) || viewObject(plain)) && plain.spot != nullptr && plain.spot->ends_with("\tunview")) viewFixes.insert(*plain.spot);
+        for (const Type& a : t.args) noteViewsInside(a);
+        if (t.result) noteViewsInside(*t.result);
     }
 
     bool fitsHere(const Type& from, const Type& to) {
@@ -1296,6 +1405,9 @@ struct Checker::Impl {
             case Type::Class: {
                 if (from.kind != Type::Class) return to.cls != nullptr && to.cls->isInterface && builtinExtended(from, to.cls);  // G30
                 if (!isSubclass(from.cls, to.cls)) return false;
+                // What may only be read through its name goes only where it is only read (D195); a
+                // value is copied, its own fields with it.
+                if (from.view && !to.view && !from.cls->isValue) return false;
                 if (to.args.empty()) return true;
                 Type above = asSuper(withNull(from, false), to.cls);
                 for (size_t i = 0; i < to.args.size() && i < above.args.size(); i++)
@@ -1366,7 +1478,11 @@ struct Checker::Impl {
             };
             walk(plainA.cls);
             for (ClassInfo* c : above)
-                if (c->typeParams.empty() && isSubclass(plainB.cls, c)) return withNull(classType(c), nullable);
+                if (c->typeParams.empty() && isSubclass(plainB.cls, c)) {
+                    Type above = classType(c);
+                    if (plainA.view || plainB.view) makeView(above, plainA.view ? plainA.spot : plainB.spot);  // D195
+                    return withNull(above, nullable);
+                }
         }
         // Otherwise the union of the two (D40): `flag ? 1 : "one"` is an int | string, and
         // `flag ? t : 1` a T | int (8.3e). With any or unit, nothing narrower than they say.
@@ -2099,9 +2215,31 @@ struct Checker::Impl {
             // What is or as gave, for readOnlyChange's words.
             static const std::string tested = "\topen", closed = "\tclosed";
             t.spot = a.access == 't' ? &tested : &closed;
+        } else if (a.isView && t.kind == Type::Class && t.cls != nullptr && t.cls->isValue) {
+            reportIn(u, a, "a value of " + t.cls->name + " is copied wherever it goes, so a change to it changes nobody else's: it is not " +
+                               "written view; a method that changes it is written mutating (D195)");
+        } else if (a.isView && t.kind == Type::Class && t.cls != nullptr) {
+            // `view Window`: an object only read through this name (D195); an enum's are fixed.
+            t.view = !t.cls->isEnum;
+            if (viewFixing) {
+                int line = a.line;
+                const std::string file = u.file == "<std>" ? stdFileOf(a.line, line) : u.fileKey;
+                viewSpots.push_back(file + "\t" + std::to_string(line) + "\t" + std::to_string(a.col) + "\tunview");
+                t.spot = &viewSpots.back();
+            }
+        } else if (viewFixing && !a.isView && a.access == 0 && t.kind == Type::Class && t.cls != nullptr && !t.cls->isValue && !t.cls->isEnum) {
+            // Where `view` would let a value fit, while converting code (D195).
+            int line = a.line;
+            const std::string file = u.file == "<std>" ? stdFileOf(a.line, line) : u.fileKey;
+            viewSpots.push_back(file + "\t" + std::to_string(line) + "\t" + std::to_string(a.col));
+            t.spot = &viewSpots.back();
         } else if (a.isView && t.known() && !((t.kind == Type::List || t.kind == Type::Map || t.kind == Type::Set) && !t.frozen)) {
-            reportIn(u, a, "only a List, a Map or a Set is written view, which may only be read through the name it has (D193)");
+            reportIn(u, a, "only a List, a Map, a Set or an object is written view, which may only be read through the name it has (D193, D195)");
         }
+        // What is read through it may only be read too, at every level (D195).
+        // A view collection's lists, maps and sets; a view object's every part.
+        if ((collection && (a.isView || a.access == 't' || a.access == 'c')) || (t.kind == Type::Class && t.view))
+            for (Type& arg : t.args) makeView(arg, t.spot != nullptr ? t.spot : &throughSpot, t.kind == Type::Class);
         for (size_t i = 0; i < a.args.size() && i < t.args.size(); i++) {
             if (!a.args[i].accepts) continue;
             const bool slot = t.kind == Type::List || t.kind == Type::Set || (t.kind == Type::Map && i == 1);
@@ -2188,6 +2326,11 @@ struct Checker::Impl {
             f->params.push_back(i < d.paramTypes.size() ? resolve(d.paramTypes[i], *f->unit) : unknownType());
             f->hasDefault.push_back(i < d.paramDefaults.size() && d.paramDefaults[i] != nullptr);
         }
+        if (viewParams && !f->isExternal && (f->unit->file == "<std>" || (f->unit->fileKey.find("/lib/") != std::string::npos || f->unit->fileKey.find("\\lib\\") != std::string::npos)))
+            for (const Type& p : f->params)
+                if (p.kind == Type::Class && p.cls != nullptr && !p.view && !p.cls->isValue && !p.cls->isEnum && p.spot != nullptr &&
+                    p.spot->find("\tthrough") == std::string::npos && std::count(p.spot->begin(), p.spot->end(), '\t') == 2)
+                    viewFixes.insert(*p.spot);
         f->vararg = d.varargIndex;
         if (f->vararg >= 0) {
             f->varargItem = resolve(d.varargType, *f->unit);
@@ -3706,7 +3849,7 @@ struct Checker::Impl {
                 }
                 if (i.value->kind == ExprKind::This) {
                     if (!thisType().known()) return;
-                    Type t = resolve(i.type, *unit);
+                    Type t = testedType(i.type, thisType());
                     if (t.known()) into[thisKey()] = t;
                     return;
                 }
@@ -3714,14 +3857,15 @@ struct Checker::Impl {
                     (i.value->kind == ExprKind::Name && findLocal(static_cast<const NameExpr&>(*i.value).name) == nullptr)) {
                     const std::string key = stablePath(*i.value);
                     if (key.empty()) return;
-                    Type t = resolve(i.type, *unit);
+                    Type t = testedType(i.type, typeQuietly(*i.value));
                     if (t.known()) into[key] = t;
                     return;
                 }
                 if (i.value->kind != ExprKind::Name) return;
                 const std::string& n = static_cast<const NameExpr&>(*i.value).name;
-                if (findLocal(n) == nullptr) return;
-                Type t = resolve(i.type, *unit);
+                Local* l = findLocal(n);
+                if (l == nullptr) return;
+                Type t = testedType(i.type, localType(n, *l));
                 if (t.known()) into[n] = t;
                 return;
             }
@@ -3994,6 +4138,7 @@ struct Checker::Impl {
                     declareLocal(f.variable, item, true);
                     if (over.kind == Type::List && !over.nullable) {
                         scopes.back()[f.variable].loopOf = &f;
+                        if (readOnly(over)) scopes.back()[f.variable].itemOfView = placeText(*f.iterable) + ", " + describe(over);
                         LoopCandidate& loop = loopCandidates[&f];
                         loop.key = effectKey();
                         loop.item = item;
@@ -4188,7 +4333,25 @@ struct Checker::Impl {
             return;
         }
         const bool checked = ctx->returnKnown && r.label.empty() && !(ctx->isLambda && !r.implicit);
+        // What a body that only reads returns may be made from `this` as it is (D195, Q8).
+        const bool handing = r.value && !ctx->isLambda && viewHere();
+        // A lambda it returns is made here, not run: its body is checked with `this` as it is,
+        // as where it is called is the caller's (`val onOk get() => { ok() }`).
+        const bool lambdaOut = handing && r.value->kind == ExprKind::Function;
+        if (handing) handingOut++;
+        if (lambdaOut) viewOff++;
         Type value = r.value ? (checked ? exprExpected(*r.value, ctx->expected) : expr(*r.value)) : Type::of(Type::Unit);
+        if (lambdaOut) viewOff--;
+        if (handing) handingOut--;
+        // A body that may only read `this` may still hand out what it holds: what it gives is
+        // what it would give with `this` as it is; through a view name it is view anyway (D195).
+        if (r.value && !ctx->isLambda && viewHere()) {
+            viewOff++;
+            silent++;
+            value = checked ? exprExpected(*r.value, ctx->expected) : expr(*r.value);
+            silent--;
+            viewOff--;
+        }
         // `return cached`: the field is given back at once, and is copied on the way unless the
         // caller keeps it where it is (M6.6 part 5).
         if (r.value) noteGivenBack(*r.value);
@@ -4256,6 +4419,7 @@ struct Checker::Impl {
             c.receiver = f->receiver;
         }
         c.noWait = noWaitOf(d, f->owner != nullptr);
+        c.viewBody = viewBodyOf == f || readsByWord(f);
         if (d.isSuspend && c.noWait != CanWait)
             report(d, "'" + (d.name == "==" ? std::string("==") : d.name) + "' cannot be marked suspend, since " +
                           noWaitReason(c.noWait, d.name));
@@ -4464,6 +4628,7 @@ struct Checker::Impl {
             Local& declared = scopes.back()[paramName];
             declared.lambdaParam = true;
             declared.paramOfDecl = &d;
+            if (auto site = lambdaSites.find(&d); site != lambdaSites.end() && site->second.handsItem) declared.itemOfView = site->second.itemOfView;
             noteValueParam(d, static_cast<int>(i), p);
         }
         if (itLambda && typed && expected->args.empty()) ft.args.clear();
@@ -4826,6 +4991,15 @@ struct Checker::Impl {
                                    m->name + "'");
                 continue;
             }
+            // While converting (WW_VIEW_FIXES): a parameter view in one of them and not the other
+            // loses its view in both, as one of the family changes it (D195).
+            for (FuncInfo* g : above)
+                if (g->params.size() == f->params.size())
+                    for (size_t i = 0; i < f->params.size(); i++)
+                        if (f->params[i].view != g->params[i].view) {
+                            noteChanged(f->params[i], &f->params[i]);
+                            noteChanged(g->params[i], &g->params[i]);
+                        }
             std::string forms;
             for (size_t i = 0; i < above.size(); i++)
                 forms += (i == 0 ? "" : i + 1 == above.size() ? " and " : ", ") + formText(above[i]->owner->name + "." + m->name, above[i], {});
@@ -4986,6 +5160,7 @@ struct Checker::Impl {
         c.returnKnown = fn->resultWritten;
         c.expected = fn->result;
         c.noWait = d.accessor == FunctionDecl::Accessor::Set ? Setter : Getter;
+        c.viewBody = viewBodyOf == fn || readsByWord(fn);  // a getter only reads (D195)
         if (d.isSuspend) report(d, "'" + d.name + "' cannot be marked suspend, since " + noWaitReason(c.noWait, d.name));
         FnCtx* saved = ctx;
         Unit* savedU = unit;
@@ -5402,6 +5577,7 @@ struct Checker::Impl {
                 atomicIncDec(i);
                 checkValueFieldWrite(*i.target);
                 checkClassValWrite(*i.target);
+                checkViewWrite(*i.target);
                 if (FieldInfo* p = propertyAssigned(*i.target)) noteAccessor(p, true, *i.target);
                 noteFieldWrite(*i.target);
                 const Expr* const before = assigning;
@@ -5483,11 +5659,12 @@ struct Checker::Impl {
             case ExprKind::Cast: {
                 const auto& c = static_cast<const CastExpr&>(e);
                 const Type value = expr(*c.value);
-                Type t = resolve(c.type, *unit);
+                Type t = testedType(c.type, value);
                 if (t.kind == Type::Union) report(c.type, unionTested());
-                if (c.type.access == 'o' && t.known() && !(t.kind == Type::List || t.kind == Type::Map || t.kind == Type::Set))
-                    report(c.type, "'as open' is written for a List, a Map or a Set, which as List<int> gives one that may only be read; "
-                                   "write as " + c.type.name + " (D194)");
+                if (c.type.access == 'o' && t.known() && !(t.kind == Type::List || t.kind == Type::Map || t.kind == Type::Set) &&
+                    !(t.kind == Type::Class && t.cls != nullptr && !t.cls->isValue))
+                    report(c.type, "'as open' is written for a List, a Map, a Set or an object, which through a view name may only "
+                                   "be read; write as " + c.type.name + " (D194, D195)");
                 accessTested(value, c.type, *c.value, true);
                 return c.safe ? withNull(t) : t;
             }
@@ -5606,11 +5783,25 @@ struct Checker::Impl {
                 if (c->hasReceiver) return c->receiver;
                 continue;
             }
-            if (c->hasReceiver) return c->receiver;
-            if (c->cls != nullptr && !c->isStatic) return selfType(c->cls);
+            const bool view = c->viewBody && viewOff == 0;
+            if (c->hasReceiver) return view ? viewOf(c->receiver) : c->receiver;
+            if (c->cls != nullptr && !c->isStatic) return view ? viewOf(selfType(c->cls)) : selfType(c->cls);
             return unknownType();
         }
         return unknownType();
+    }
+
+    // `this` in a body that may only read it (D195).
+    static Type viewOf(Type t) {
+        makeView(t, &thisSpot);
+        return t;
+    }
+
+    // Whether the code being checked is a body that may only read the object it runs on (D195).
+    bool viewHere() const {
+        for (const FnCtx* c = ctx; c != nullptr; c = c->isLambda ? c->parent : nullptr)
+            if (!c->isLambda) return c->viewBody && viewOff == 0;
+        return false;
     }
 
     // The name a test on `this` is noted under: one no local can have, and one for each body
@@ -5715,12 +5906,12 @@ struct Checker::Impl {
                         if (kind.kind == Type::Null || (kind.nullable && kind.kind == Type::Null)) covered.insert("null");
                     }
                     if (w.subject && w.subject->kind == ExprKind::Name && !c.negated && b.conditions.size() == 1) {
-                        Type t = resolve(c.type, *unit);
+                        Type t = testedType(c.type, subject);
                         if (t.known()) narrow[static_cast<const NameExpr&>(*w.subject).name] = t;
                     }
                     // `when (this) { is Circle -> ... }`: the object itself, as an if narrows it.
                     if (w.subject && w.subject->kind == ExprKind::This && !c.negated && b.conditions.size() == 1 && thisType().known()) {
-                        Type t = resolve(c.type, *unit);
+                        Type t = testedType(c.type, subject);
                         if (t.known()) narrow[thisKey()] = t;
                     }
                 } else if (c.value) {
@@ -5881,7 +6072,7 @@ struct Checker::Impl {
                 // the block's receiver, so a top-level function of the same name won).
                 bool receiverBetween = false;
                 for (FnCtx* c = ctx; c != nullptr && c->isLambda; c = c->parent) receiverBetween = receiverBetween || c->hasReceiver;
-                const Type self = receiverBetween ? selfType(ctx->cls) : thisType();
+                const Type self = receiverBetween ? selfType(ctx->cls) : thisType();  // view in a view body (D195)
                 Member m = lookupMember(self.kind == Type::Class && !self.nullable ? self : selfType(ctx->cls), n.name);
                 noteKeyMember(m, n.name);
                 if (receiverBetween && (m.field || m.getter) && silent == 0) classReadsPastReceiver.insert(&n);
@@ -5889,11 +6080,11 @@ struct Checker::Impl {
                     noteAccessor(m.field, false, n);
                     noteLockedRead(m.field, n, nullptr);
                     if (ClassInfo* t = insideObject(ctx->cls, fieldType(m.field))) fieldCandidates[&n] = IndexCandidate{effectKey(), t};
-                    return subst(fieldType(noteConst(n, m.field)), m.env);
+                    return fieldThrough(self, m.field, subst(fieldType(noteConst(n, m.field)), m.env));
                 }
                 if (m.getter) {
                     noteCallThrows(m.getter, nullptr, noArgs(), nullptr, n);
-                    return subst(resultOf(m.getter), m.env);
+                    return viewedThrough(self, subst(resultOf(m.getter), m.env));
                 }
                 // A field of the class or one above, where a method of the same name came first:
                 // as a value, the name is the field.
@@ -6149,6 +6340,7 @@ struct Checker::Impl {
             }
             // An extension's own receiver as a test narrowed it (`when (this) { is Circle -> radius }`).
             Type r = c->receiver;
+            if (!c->isLambda && c->viewBody && viewOff == 0) r = viewOf(r);  // D195
             if (c == ctx && !c->isLambda) {
                 const Type t = thisType();
                 if (t.kind == Type::Class && !t.nullable) r = t;
@@ -6166,12 +6358,12 @@ struct Checker::Impl {
                                                              : kAccessWordNone;
                 if (m.field) {
                     if (access != kAccessWordNone) receiverHitFirst = false;
-                    receiverHit = std::make_unique<Type>(subst(fieldType(m.field), m.env));
+                    receiverHit = std::make_unique<Type>(fieldThrough(r, m.field, subst(fieldType(m.field), m.env)));
                     return receiverHit.get();
                 }
                 if (m.getter) {
                     if (access != kAccessWordNone) receiverHitFirst = false;
-                    receiverHit = std::make_unique<Type>(subst(resultOf(m.getter), m.env));
+                    receiverHit = std::make_unique<Type>(viewedThrough(r, subst(resultOf(m.getter), m.env)));
                     return receiverHit.get();
                 }
                 if (!m.methods.empty() || m.setter) {
@@ -6893,6 +7085,33 @@ struct Checker::Impl {
             notePlaceChange(*object, owner);
     }
 
+    // `w.title = "x"`, `w.pos.x = 1`: refused where w may only be read through its name (D195).
+    void checkViewWrite(const Expr& target) {
+        if (target.kind == ExprKind::Name && viewHere()) {
+            const auto& n = static_cast<const NameExpr&>(target);
+            const FieldInfo* assigned = propertyAssigned(target);
+            if (cached(assigned)) return;
+            bool field = assigned != nullptr;
+            // Of an extension's receiver (D195).
+            for (FnCtx* c = ctx; !field && c != nullptr; c = c->isLambda ? c->parent : nullptr)
+                if (!c->isLambda) {
+                    if (c->hasReceiver && c->receiver.kind == Type::Class) {
+                        Member m = lookupMember(withNull(c->receiver, false), n.name);
+                        field = m.field != nullptr || m.setter != nullptr;
+                    }
+                    break;
+                }
+            if (findLocal(n.name) == nullptr && field)
+                report(target, "'" + n.name + "' is not given a value in " + viewBodyText() + ": this may only be read here (D195)");
+            return;
+        }
+        if (target.kind != ExprKind::Member) return;
+        const auto& m = static_cast<const MemberExpr&>(target);
+        const Type on = typeQuietly(*m.object);
+        if (on.kind == Type::Class && on.cls != nullptr && cached(lookupMember(withNull(on, false), m.name).field)) return;
+        changeThroughView(*m.object, "'" + m.name + "' is not given a value through it", target);
+    }
+
     // Whether a class's init is the one made from its header (compiler.cpp's hasGeneratedInit).
     static bool generatesInit(const ClassStmt& s) {
         if (!s.hasHeader && !s.hasSuperArgs && s.initBlocks.empty()) return false;
@@ -6970,7 +7189,8 @@ struct Checker::Impl {
         bool callsParams = false;  // calls a function it was given, which its callers account for
         std::unordered_set<ClassInfo*> types;
         std::vector<const void*> calls;      // the functions it calls and the lambdas in it, by declaration
-        std::vector<FuncInfo*> methodCalls;  // methods it calls, whose overrides are added at the end
+        std::vector<FuncInfo*> methodCalls;  // methods it calls, whose overrides are followed too
+        size_t callsSorted = 0, methodsSorted = 0;  // how many each list held when last made of one each
     };
     std::unordered_map<const void*, Effects> effects;
     bool effectsJoined = false;
@@ -7027,12 +7247,30 @@ struct Checker::Impl {
         return around;
     }
 
+    // Each call once, once a list has doubled since it last was: code checked again (a lambda
+    // tried against each form of a call, a body checked quietly, D195) notes its calls again,
+    // and each region ended adds its own to the code around; kept as they came, the lists grew
+    // with every try (0.9.5235's start-up budget: web_http.ww checked in 560 ms, not 40).
+    static void compactCalls(Effects& e) {
+        if (e.calls.size() > 2 * e.callsSorted + 32) {
+            std::sort(e.calls.begin(), e.calls.end());
+            e.calls.erase(std::unique(e.calls.begin(), e.calls.end()), e.calls.end());
+            e.callsSorted = e.calls.size();
+        }
+        if (e.methodCalls.size() > 2 * e.methodsSorted + 32) {
+            std::sort(e.methodCalls.begin(), e.methodCalls.end());
+            e.methodCalls.erase(std::unique(e.methodCalls.begin(), e.methodCalls.end()), e.methodCalls.end());
+            e.methodsSorted = e.methodCalls.size();
+        }
+    }
+
     // The innermost region ended: what it may change, the code around may change too.
     void endRegion(const void* around) {
         const void* key = regions.back().key;
         regions.pop_back();
         auto body = effects.find(key);
         if (body == effects.end()) return;
+        compactCalls(body->second);
         const Effects inside = body->second;  // copied: effects may grow and move below
         Effects& outer = effects[around];
         outer.any = outer.any || inside.any;
@@ -7040,6 +7278,7 @@ struct Checker::Impl {
         outer.types.insert(inside.types.begin(), inside.types.end());
         outer.calls.insert(outer.calls.end(), inside.calls.begin(), inside.calls.end());
         outer.methodCalls.insert(outer.methodCalls.end(), inside.methodCalls.begin(), inside.methodCalls.end());
+        compactCalls(outer);
     }
 
     struct RegionScope {
@@ -7191,22 +7430,36 @@ struct Checker::Impl {
         }
         if (f->decl != nullptr) here.calls.push_back(f->decl);
         if (f->owner != nullptr && !f->isStatic) here.methodCalls.push_back(f);
+        compactCalls(here);
     }
 
     // The effects of what each function calls, joined into it, until nothing more is added.
     void joinEffects() {
         if (effectsJoined) return;
         effectsJoined = true;
-        for (auto& [key, e] : effects)
-            for (FuncInfo* f : e.methodCalls)
-                for (FuncInfo* g : overridersOf(f))
-                    if (g->decl != nullptr) e.calls.push_back(g->decl);
+        // Each call once: a body is checked more than once (twice more, quietly, to tell whether it
+        // only reads, D195), each time adding what it calls. This runs again after each file is
+        // checked; the overrides of the methods called are followed where they are, not added,
+        // as a later file may add more. Lists that grew and overrides added each time made a
+        // first compile of the tests take 8 s, not 1 (0.9.5235's start-up budget).
+        for (auto& [key, e] : effects) {
+            if (e.methodCalls.size() != e.methodsSorted) {
+                std::sort(e.methodCalls.begin(), e.methodCalls.end());
+                e.methodCalls.erase(std::unique(e.methodCalls.begin(), e.methodCalls.end()), e.methodCalls.end());
+                e.methodsSorted = e.methodCalls.size();
+            }
+            if (e.calls.size() != e.callsSorted) {
+                std::sort(e.calls.begin(), e.calls.end());
+                e.calls.erase(std::unique(e.calls.begin(), e.calls.end()), e.calls.end());
+                e.callsSorted = e.calls.size();
+            }
+        }
         for (bool changed = true; changed;) {
             changed = false;
             for (auto& [key, e] : effects) {
-                for (const void* callee : e.calls) {
+                auto join = [&](const void* callee) {
                     auto found = effects.find(callee);
-                    if (found == effects.end() || found->first == key) continue;
+                    if (found == effects.end() || found->first == key) return;
                     const Effects& c = found->second;
                     if (c.any && !e.any) {
                         e.any = true;
@@ -7214,7 +7467,11 @@ struct Checker::Impl {
                     }
                     for (ClassInfo* t : c.types)
                         if (e.types.insert(t).second) changed = true;
-                }
+                };
+                for (const void* callee : e.calls) join(callee);
+                for (FuncInfo* f : e.methodCalls)
+                    for (FuncInfo* g : overridersOf(f))
+                        if (g->decl != nullptr) join(g->decl);
             }
         }
     }
@@ -7398,6 +7655,7 @@ struct Checker::Impl {
         if (call->callee->kind == ExprKind::Member) {
             const auto& m = static_cast<const MemberExpr&>(*call->callee);
             if (isPlace(*m.object)) {
+                if (changeThroughView(*m.object, "'" + f->name + "' is mutating, and changes it", at)) return;
                 const Node* saved = changeAt;
                 changeAt = call;
                 notePlaceChange(*m.object, f->owner);
@@ -7457,6 +7715,7 @@ struct Checker::Impl {
         noteStaticAssigned(*a.target);
         checkValueFieldWrite(*a.target);
         checkClassValWrite(*a.target);
+        checkViewWrite(*a.target);
         if (FieldInfo* p = propertyAssigned(*a.target)) noteAccessor(p, true, *a.target);
         noteFieldWrite(*a.target);
         struct Restore {
@@ -7639,6 +7898,12 @@ struct Checker::Impl {
             case ExprKind::Index: {
                 const auto& ix = static_cast<const IndexExpr&>(e);
                 return placeText(*ix.object) + "[" + placeText(*ix.index) + "]";
+            }
+            case ExprKind::Call: {
+                // `balls.parallelStream()`: a call of nothing given, said as written.
+                const auto& c = static_cast<const CallExpr&>(e);
+                if (!c.args.empty() || (c.callee->kind != ExprKind::Member && c.callee->kind != ExprKind::Name)) return "...";
+                return placeText(*c.callee) + "()";
             }
             case ExprKind::Literal: {
                 const auto& l = static_cast<const LiteralExpr&>(e);
@@ -8327,10 +8592,10 @@ struct Checker::Impl {
             if (m.field) {
                 if (named) noteConst(at, m.field);
                 noteAccessor(m.field, false, at);
-                result = subst(fieldType(m.field), m.env);
+                result = fieldThrough(plain, m.field, subst(fieldType(m.field), m.env));  // D195
             } else if (m.getter) {
                 noteCallThrows(m.getter, nullptr, noArgs(), nullptr, at);
-                result = subst(resultOf(m.getter), m.env);
+                result = viewedThrough(plain, subst(resultOf(m.getter), m.env));
             } else if (m.setter) {
                 resolveFunc(m.setter);
                 result = m.setter->params.empty() ? unknownType() : subst(m.setter->params[0], m.env);
@@ -8717,7 +8982,7 @@ struct Checker::Impl {
                 // (G67): taking `List<R>` as its result would leave R unknown.
                 if (isLambda && want.kind == Type::Function && want.result && leavesOpen(*want.result, vars, env))
                     expected.result = std::make_shared<Type>(unknownType());
-                if (isLambda) noteLambdaSite(*args.exprs[i], f, b.paramOf[i]);
+                if (isLambda) noteLambdaSite(*args.exprs[i], f, b.paramOf[i], receiver, at);
                 if (args.exprs[i]->kind == ExprKind::Name) {
                     if (Local* l = findLocal(static_cast<const NameExpr&>(*args.exprs[i]).name)) {
                         noteUse(*l, ParamUse::PassedOn, f, b.paramOf[i]);
@@ -8734,7 +8999,11 @@ struct Checker::Impl {
                 // enum's parameter settles (as one of its entries): for any other, it is reported.
                 if (!settlesBareName(want)) bareArguments.erase(args.exprs[i].get());
                 if ((args.exprs[i]->kind == ExprKind::List || args.exprs[i]->kind == ExprKind::Map) && leavesOpen(want, vars, env)) expected = unknownType();
+                // Handed to what is made for the return of a body that only reads: as it is (D195, Q8).
+                const bool handed = handingOut > 0 && !isLambda;
+                if (handed) viewOff++;
                 types[i] = exprExpected(*args.exprs[i], expected);
+                if (handed) viewOff--;
                 passedUse = nullptr;
                 unify(want, types[i], env, vars);
             }
@@ -8761,7 +9030,7 @@ struct Checker::Impl {
                     report(*args.exprs[i], what + " takes a Duration for '" + param + "': a time says its unit, as 16.milliseconds or 2.seconds (D90)");
                 else
                     report(*args.exprs[i], what + " takes " + describe(want) + " for '" + param + "', not " + describe(types[i]) +
-                                               toByteAdvice(types[i], want, *args.exprs[i]));
+                                               toByteAdvice(types[i], want, *args.exprs[i]) + viewArgAdvice(types[i], want));
             }
         }
         fillFromExpected(f, env, vars, at);
@@ -8769,6 +9038,7 @@ struct Checker::Impl {
         noteTypeArguments(f, env, at);
         noteNewValueAdded(f, receiver, args, at);
         checkMutatingCall(f, at);
+        checkViewCall(f, receiver, at);
         noteCallEffects(f, receiver, args);
         return finishCall(f, env, vars, at);
     }
@@ -10598,8 +10868,12 @@ struct Checker::Impl {
             for (size_t k = 0; k < fs.size(); k++) all.push_back(k);
             if (receiver != nullptr && !receiverFits && fs[0]->isExtension)
                 report(at, "no form of " + what + "(...) is for " + describe(*receiver) + "; there are " + formsText(all));
-            else
+            else {
+                // While converting (WW_VIEW_FIXES): a view argument no form takes, as one would
+                // taken plainly, has its view taken off where it was written (D195).
+                for (const Type& t : types) noteChanged(t, &t);
                 report(at, "no form of " + what + "(...) takes " + argumentsText() + "; there are " + formsText(all));
+            }
             return nullptr;
         }
         // A colour of int constants, Color(255, 128, 0) (8.9b): the header's form, its parts
@@ -10995,9 +11269,372 @@ struct Checker::Impl {
     void noteChanged(const Type& t, const Type* wanted) {
         if (!viewFixing || silent > 0 || wanted == nullptr) return;
         const Type plain = withNull(t, false);
-        if (!readOnly(plain) || plain.spot == nullptr || wanted->kind != plain.kind) return;
+        if (!(readOnly(plain) || viewObject(plain)) || plain.spot == nullptr || wanted->kind != plain.kind) return;
         const std::string& spot = *plain.spot;
         if (spot.size() > 5 && (spot.ends_with("\tunview") || spot.ends_with("\topen"))) viewFixes.insert(spot);
+    }
+
+    // What is read of `through`: view, every part of it, where `through` may only be read (D195).
+    // A field read through `through`: view where that is, but for a cache, which a body that only
+    // reads may change (D195).
+    static Type fieldThrough(const Type& through, const FieldInfo* f, Type t) {
+        return cached(f) ? t : viewedThrough(through, std::move(t));
+    }
+    static bool cached(const FieldInfo* f) { return f != nullptr && f->decl != nullptr && f->decl->isCache; }
+
+    static Type viewedThrough(const Type& through, Type t) {
+        if (through.kind == Type::Class && through.view)
+            makeView(t, through.spot != nullptr ? through.spot : &throughSpot);
+        return t;
+    }
+
+    // ---- Which functions change what they are called on (D195) ----
+
+    // The members every object has only read: toString(), ==, equals, hashCode.
+    static bool readingRoot(const FuncInfo* f) {
+        return f->decl != nullptr && f->owner != nullptr &&
+               ((f->name == "toString" && f->params.empty()) || f->name == "==" || f->name == "equals" || f->name == "hashCode");
+    }
+
+    // Whether f is a method a subclass may replace: one of a class's or an interface's own, not
+    // private or static, of a class that may have subclasses.
+    static bool overridable(const FuncInfo* f) {
+        const ClassInfo* k = f->owner;
+        if (k == nullptr || f->isStatic || f->isExtension || f->name == "init" || f->decl == nullptr) return false;
+        if (k->isValue || k->isObject || k->isEnum) return false;
+        return f->decl->access != kAccessWordPrivate;
+    }
+
+    // Whether f says by its word, or by what it overrides, that it only reads what it runs on: a
+    // view fun, a getter, an override of a view fun or of what every object only reads. Its body is
+    // checked so.
+    bool readsByWord(FuncInfo* f) {
+        if (f->decl == nullptr) return false;
+        if (f->decl->isView || f->decl->accessor == FunctionDecl::Accessor::Get || readingRoot(f)) return true;
+        return overridesReading(f);
+    }
+
+    bool overridesReading(FuncInfo* f) {
+        if (f->owner == nullptr || f->isStatic || f->decl == nullptr || f->decl->accessor != FunctionDecl::Accessor::None) return false;
+        for (ClassInfo* k : supersOf(f->owner))
+            for (FuncInfo* g : k->methods.count(f->name) ? k->methods[f->name] : std::vector<FuncInfo*>{})
+                if (g != f && g->decl != nullptr && (g->decl->isView || readingRoot(g)) && sameForm(f, g)) return true;
+        return false;
+    }
+
+    // The classes and interfaces above k, nearest first.
+    std::vector<ClassInfo*> supersOf(ClassInfo* k) {
+        std::vector<ClassInfo*> out;
+        std::unordered_set<ClassInfo*> seenHere;
+        std::function<void(ClassInfo*)> walk = [&](ClassInfo* c) {
+            if (c == nullptr) return;
+            resolveSupers(c);
+            for (ClassInfo* above : {c->superclass}) {
+                if (above != nullptr && seenHere.insert(above).second) {
+                    out.push_back(above);
+                    walk(above);
+                }
+            }
+            for (ClassInfo* i : c->interfaces)
+                if (i != nullptr && seenHere.insert(i).second) {
+                    out.push_back(i);
+                    walk(i);
+                }
+        };
+        walk(k);
+        return out;
+    }
+
+    // Whether calling f changes nothing of what it is called on, or, for a function of no object,
+    // nothing through C++ (D195). A view fun, a getter or an override of a view fun only read; a
+    // setter, a mutating method, C++ not written external view fun, a method with no body and one a
+    // subclass may replace change; of the rest (private methods, an object's, a value's,
+    // extensions and top-level functions) the body says.
+    bool onlyReads(FuncInfo* f) {
+        if (f->decl == nullptr) return true;
+        const FunctionDecl& d = *f->decl;
+        if (readsByWord(f)) return true;
+        if (d.accessor == FunctionDecl::Accessor::Set || d.isMutating) return false;
+        if (f->isExternal || d.isAbstract || d.body.empty()) return false;
+        if (overridable(f)) return false;
+        return bodyReads(f);
+    }
+
+    // Whether f's body changes nothing of what it runs on: checked twice, quietly, with `this`
+    // only read and as it is, f changing it if the first finds more wrong (D195).
+    bool bodyReads(FuncInfo* f) {
+        if (f->decl == nullptr || f->decl->body.empty()) return false;
+        if (f->readsState == 2 || f->readsState == 1) return true;  // 1: it calls itself, as far as is known
+        if (f->readsState == 3) return false;
+        // A file whose bodies were not checked again: what its facts say, where they say it.
+        if (f->unit != nullptr && f->unit->skipBodies) {
+            const char kept = keptReads(f);
+            if (kept != 0) {
+                f->readsState = kept == 'r' ? 2 : 3;
+                return kept == 'r';
+            }
+        }
+        f->readsState = 1;
+        // Checked twice, quietly: with `this` only read, then as it is (last, so that what the
+        // compiler is told of its calls is from that). It changes where the first finds a mistake
+        // the second does not: what each finds, not how often, as a check may be tried twice.
+        FuncInfo* saved = viewBodyOf;
+        std::vector<std::string>* savedLog = quietLog;
+        std::vector<std::string> viewed, plain;
+        // Another body: the lambdas round the call that led here are not round it (D55).
+        std::vector<ItUser*> savedIts;
+        savedIts.swap(itUsers);
+        viewBodyOf = f;
+        quietLog = &viewed;
+        silent++;
+        checkFunctionBody(f, nullptr);
+        viewBodyOf = nullptr;
+        quietLog = &plain;
+        checkFunctionBody(f, nullptr);
+        silent--;
+        itUsers.swap(savedIts);
+        quietLog = savedLog;
+        viewBodyOf = saved;
+        // A mistake about what may only be read (D193-D195); another one the first finds alone
+        // is a side effect of `this` being typed so, not a change.
+        auto aboutView = [](const std::string& m) {
+            return m.find("(D193") != std::string::npos || m.find("(D194") != std::string::npos || m.find("(D195") != std::string::npos ||
+                   m.find(" view ") != std::string::npos;
+        };
+        bool more = false;
+        for (const std::string& m : viewed) more = more || (aboutView(m) && std::find(plain.begin(), plain.end(), m) == plain.end());
+        static const bool why = std::getenv("WW_VIEW_WHY") != nullptr;  // to see why a body counts as changing
+        if (why && more) {
+            std::fprintf(stderr, "view-why: %s changes:\n", f->name.c_str());
+            for (const std::string& m : viewed)
+                if (aboutView(m) && std::find(plain.begin(), plain.end(), m) == plain.end()) std::fprintf(stderr, "    %s\n", m.c_str());
+        }
+        f->readsState = more ? 3 : 2;
+        return !more;
+    }
+
+    // Whether f and every method that replaces it have bodies that only read (D195): what
+    // `view fun` on it would hold to. One with no body is not counted; none with one is no.
+    bool familyReads(FuncInfo* f) {
+        bool any = false;
+        auto one = [&](FuncInfo* g) {
+            if (g->decl == nullptr || g->decl->isAbstract || g->decl->body.empty()) return true;
+            any = true;
+            return bodyReads(g);
+        };
+        if (!one(f)) return false;
+        for (const auto& k : classStore) {
+            if (k.get() == f->owner || !isSubclass(k.get(), f->owner)) continue;
+            auto ms = k->methods.find(f->name);
+            if (ms == k->methods.end()) continue;
+            for (FuncInfo* g : ms->second)
+                if (sameForm(g, f) && !one(g)) return false;
+        }
+        return any;
+    }
+
+    // Where `view` goes before f's `fun`, for WW_VIEW_FIXES: "file<\t>line<\t>col<\t>viewfun".
+    std::string funSpot(FuncInfo* f) {
+        int line = f->decl->line;
+        const std::string file = f->unit != nullptr && f->unit->file == "<std>" ? stdFileOf(f->decl->line, line)
+                                 : f->unit != nullptr                         ? f->unit->fileKey
+                                                                               : std::string("?");
+        return file + "\t" + std::to_string(line) + "\t" + std::to_string(f->decl->col) + "\tviewfun";
+    }
+
+    // The C++ the library calls with no declaration (`__io.fileSize`, `__num.copyInto`): its name,
+    // and the places of the arguments whose contents it may change ("" for none, "1" for the
+    // second, "0,2"), led by '*' where it also changes what it reaches beyond them (a handle's
+    // state, the process). One not listed counts as changing all it is given and what it reaches,
+    // as an external not written external view fun does (D195).
+    static const std::unordered_map<std::string, std::string>& readingNatives() {
+        static const std::unordered_map<std::string, std::string> names = {
+#include "view_natives.inc"
+        };
+        return names;
+    }
+
+    // A call of C++ with no declaration (`__io.readAt(...)`, `__gridRun(...)`): one not known to
+    // only read may change what it is given, so nothing that may only be read is given to it;
+    // and in a body that may only read `this`, it may change what `this` holds through C++ (D195).
+    void nativeCall(const CallExpr& c) {
+        std::string name;
+        auto unknownName = [&](const std::string& n) {
+            if (n.rfind("__", 0) != 0 || findLocal(n) != nullptr || findGlobal(*unit, n) != nullptr || localClass(n) != nullptr)
+                return false;
+            // A member of the class around it (`__compareNames` in File's companion) is WinterWolf.
+            return ctx == nullptr || ctx->cls == nullptr || !lookupMember(selfType(ctx->cls), n).found();
+        };
+        if (c.callee->kind == ExprKind::Name) {
+            const std::string& n = static_cast<const NameExpr&>(*c.callee).name;
+            if (unknownName(n)) name = n;
+        } else if (c.callee->kind == ExprKind::Member) {
+            const auto& m = static_cast<const MemberExpr&>(*c.callee);
+            if (m.object->kind == ExprKind::Name && unknownName(static_cast<const NameExpr&>(*m.object).name))
+                name = static_cast<const NameExpr&>(*m.object).name + "." + m.name;
+        }
+        if (name.empty()) return;
+        auto known = readingNatives().find(name);
+        const bool listed = known != readingNatives().end();
+        const bool beyond = !listed || (!known->second.empty() && known->second[0] == '*');
+        // The places of the arguments it may change; all of them where it is not known.
+        auto changes = [&](size_t i) {
+            if (!listed) return true;
+            const std::string places = known->second.substr(known->second[0] == '*' ? 1 : 0);
+            for (size_t at = 0; at < places.size();) {
+                size_t end = places.find(',', at);
+                if (end == std::string::npos) end = places.size();
+                if (std::to_string(i) == places.substr(at, end - at)) return true;
+                at = end + 1;
+            }
+            return false;
+        };
+        for (size_t i = 0; i < c.args.size(); i++) {
+            if (!changes(i)) continue;
+            const ExprPtr& a = c.args[i];
+            const Type t = typeQuietly(*a);
+            if (readOnly(t)) {
+                noteChanged(t, &t);
+                report(*a, placeText(*a) + " is " + describe(t) + ", which may only be read through it, and '" + name +
+                               "' is C++ that may change what it is given (D195)");
+            } else if (viewObject(t)) {
+                report(*a, viewObjectChange(t, *a, "'" + name + "' is C++ that may change what it is given"));
+            }
+        }
+        if (viewHere() && beyond)
+            report(c, "'" + name + "' is C++ that may change what it reaches, and this is " + viewBodyText() +
+                          ": C++ called with no declaration counts as changing unless src/view_natives.inc lists it as only reading (D195)");
+    }
+
+    // What a body that may only read `this` is called, for the errors (D195).
+    std::string viewBodyText() const {
+        for (const FnCtx* c = ctx; c != nullptr; c = c->isLambda ? c->parent : nullptr) {
+            if (c->isLambda || c->fn == nullptr || c->fn->decl == nullptr) continue;
+            if (c->fn->decl->accessor == FunctionDecl::Accessor::Get) return "a getter, which only reads";
+            if (c->fn->decl->isView) return "a view fun";
+            return "'" + c->fn->name + "', which only reads as what it overrides does";
+        }
+        return "a view fun";
+    }
+
+    // A call of f, on `receiver` or on `this` where the call names no object: refused where what it
+    // is called on may only be read and f may change it; in a body that may only read, a function
+    // of no object that may change things through C++ is refused too (D195).
+    void checkViewCall(FuncInfo* f, const Type* receiver, const Node& at) {
+        if (f == nullptr || f->decl == nullptr || f->name == "init") return;
+        const bool method = (f->owner != nullptr && !f->isStatic) || f->isExtension;
+        if (method) {
+            // What it is called on: given, the object the call names, or `this`.
+            Type on;
+            const Expr* object = nullptr;
+            if (methodCall == &at && methodCall->callee->kind == ExprKind::Member)
+                object = static_cast<const MemberExpr&>(*methodCall->callee).object.get();
+            if (receiver != nullptr) on = withNull(*receiver, false);
+            else if (object != nullptr) on = typeQuietly(*object);
+            else if (f->owner != nullptr && !f->isStatic) on = withNull(thisType(), false);
+            if (!viewObject(on) || onlyReads(f)) return;
+            if (viewFixing && silent == 0) {
+                // While converting (WW_VIEW_FIXES): `view fun` where its body, or every body that
+                // replaces it, only reads; otherwise the view of what it was called through goes.
+                if (overridable(f) && !f->isExternal && familyReads(f)) viewFixes.insert(funSpot(f));
+                else noteChanged(on, &on);
+            }
+            const std::string who = object == nullptr ? std::string("this")
+                                    : on.spot == &thisSpot ? placeText(*object) + ", reached through this,"
+                                                           : placeText(*object);
+            std::string why;
+            if (f->isExternal) why = "C++ that is not written external view fun counts as changing";
+            else if (f->decl->isAbstract || f->decl->body.empty()) why = "a method with no body here counts as changing unless written view fun";
+            else if (overridable(f)) why = "a method a subclass may replace only reads if written view fun";
+            else why = "it changes what it is called on";
+            if (on.spot == &thisSpot)
+                report(at, "'" + f->name + "' may change " + who + " in " + viewBodyText() + ": " + why + " (D195)");
+            else
+                report(at, "'" + f->name + "' may change " + who + ", " + describe(on) + ", which may only be read through this name: " + why +
+                               " (D195)");
+            return;
+        }
+        // A suspend function called where nothing may wait is said once, as that (noteWait).
+        if (f->decl->isSuspend && !suspendHere()) return;
+        if (viewHere() && !onlyReads(f))
+            report(at, "'" + f->name + "' may change things through C++ (it is, or calls, C++ not written external view fun), and this is " +
+                           viewBodyText() + " (D195)");
+    }
+
+    // Whether the code being checked may wait: in a suspend function or a suspend lambda.
+    bool suspendHere() const {
+        for (const FnCtx* c = ctx; c != nullptr; c = c->parent) {
+            if (c->isLambda) {
+                if (c->suspendLambda) return true;
+                continue;
+            }
+            return c->fn != nullptr && c->fn->decl != nullptr && c->fn->decl->isSuspend;
+        }
+        return false;
+    }
+
+    // An object that may only be read through the name it has (D195); a value's is copied.
+    static bool viewObject(const Type& t) { return t.kind == Type::Class && t.view && t.cls != nullptr && !t.cls->isValue && !t.cls->isEnum; }
+
+    // A change made through `place`: a field given a value, or a value changed where it is kept
+    // (its field, a mutating method). Where the object it is made in may only be read through the
+    // name it is reached by, or the list a value is kept in, the change is refused, said at `at`
+    // (D195). Whether it was.
+    bool changeThroughView(const Expr& place, const std::string& what, const Node& at) {
+        const Expr* o = &place;
+        for (;;) {
+            const Type t = typeQuietly(*o);
+            if (t.kind != Type::Class || t.cls == nullptr) return false;
+            // An item of a view list of values, handed over where it is (D195, Q9).
+            if (o->kind == ExprKind::Name && t.cls->isValue) {
+                const auto& n = static_cast<const NameExpr&>(*o);
+                const Local* l = findLocal(n.name);
+                if (l != nullptr && !l->itemOfView.empty() && l->isVal) {
+                    report(at, "'" + n.name + "' is an item of " + l->itemOfView + ", where it is: " + what +
+                                   ", and the list may only be read through that name (D195)");
+                    return true;
+                }
+            }
+            if (viewObject(t)) {
+                report(at, viewObjectChange(t, *o, what));
+                return true;
+            }
+            if (!t.cls->isValue) return false;
+            if (o->kind == ExprKind::Member && !static_cast<const MemberExpr&>(*o).safe) {
+                o = static_cast<const MemberExpr&>(*o).object.get();
+                continue;
+            }
+            if (o->kind == ExprKind::Index) {
+                const Expr& list = *static_cast<const IndexExpr&>(*o).object;
+                const Type c = typeQuietly(list);
+                if (readOnly(c)) {
+                    report(at, readOnlyChange(c, list));
+                    return true;
+                }
+            }
+            return false;
+        }
+    }
+
+    // Why a view object does not fit a parameter of its class (D195).
+    std::string viewArgAdvice(const Type& given, const Type& want) {
+        const Type g = withNull(given, false), w = withNull(want, false);
+        if (!viewObject(g) || w.kind != Type::Class || w.view || w.cls == nullptr || !isSubclass(g.cls, w.cls)) return "";
+        return ": it may only be read through this name, and so goes only where it is only read, a parameter written view " + text(w) +
+               " (D195)";
+    }
+
+    std::string viewObjectChange(const Type& t, const Expr& through, const std::string& what) {
+        noteChanged(t, &t);
+        const Type plain = withNull(t, false);
+        Type open = plain;
+        open.view = false;
+        if (t.spot == &throughSpot)
+            return placeText(through) + " is " + describe(plain) + ", as what is read through a view name is: " + what + " (D195)";
+        if (t.spot == &thisSpot)
+            return placeText(through) + " may only be read in " + viewBodyText() + ": " + what + " (D195)";
+        return placeText(through) + " is " + describe(plain) + ", which may only be read through it: " + what + "; one changed is declared " +
+               text(open) + " (D195)";
     }
 
     // Collections only read and changeable ones (D193): whether a list, map or set of type `t`
@@ -11013,6 +11650,12 @@ struct Checker::Impl {
         const char* kind = t.kind == Type::List ? "List" : t.kind == Type::Map ? "Map" : "Set";
         Type open = withNull(t, false);
         open.open = true;
+        if (t.spot == &thisSpot)  // in a body that may only read this (D195)
+            return (through != nullptr ? placeText(*through) : std::string("this")) + " may only be read in " + viewBodyText() +
+                   ": it is reached through this (D195)";
+        if (t.spot == &throughSpot)  // read through a view name (D195)
+            return (through != nullptr ? placeText(*through) : std::string("this")) + " is " + describe(withNull(t, false)) +
+                   ", as what is read through a view name is: it may only be read; to" + kind + "() makes a copy that can be changed (D195)";
         if (t.spot != nullptr && t.spot->ends_with("\tclosed"))  // what is closed gave (D194)
             return (through != nullptr ? placeText(*through) : std::string("this")) + " is " + describe(withNull(t, false)) +
                    ", which is closed: nothing changes it through this name; to" + kind + "() makes a copy that can be changed (D194)";
@@ -11061,6 +11704,17 @@ struct Checker::Impl {
         if (written.access != 'o' && written.access != 'c') return;
         const Type v = withNull(value, false);
         const bool collection = v.kind == Type::List || v.kind == Type::Map || v.kind == Type::Set;
+        if (viewObject(v)) {
+            // An object through a view name (D195): never open through it.
+            if (!written.name.empty()) {
+                const Type to = resolve(written, *unit);
+                if (to.known() && to.kind != Type::Class) return;
+            }
+            viewNamesTested.insert(&written);
+            if (written.access == 'o' && cast)
+                report(at, placeText(at) + " is " + describe(v) + ", which is never open through it: it may only be read (D195)");
+            return;
+        }
         if (!collection || v.open) return;
         // `as open` on a name read-only only as an earlier is or as gave it (`if (o is List<int>)`,
         // o an any?): what it is is asked when the program runs. `is open` through it is false.
@@ -11075,6 +11729,15 @@ struct Checker::Impl {
         report(at, placeText(at) + " is " + describe(v) + ", which is never open through it: " +
                        (v.frozen ? std::string("nobody may change it") : std::string("it may only be read")) + "; to" + kind +
                        "() makes a copy that can be changed (D194)");
+    }
+
+    // The type `x is T` or `x as T` gives x: T, which may only be read where x may only be read
+    // (D195); `as open T` on such an x is refused (accessTested).
+    Type testedType(const TypeAnnotation& a, const Type& value) {
+        Type t = resolve(a, *unit);
+        const Type v = withNull(value, false);
+        if (viewObject(v) && t.kind == Type::Class && t.cls != nullptr && !t.cls->isValue && a.access != 'o') makeView(t, v.spot);
+        return t;
     }
 
     // Whether a value of type `t` may be a map's whole entry: a MapEntry or a Pair, or one whose
@@ -11315,6 +11978,7 @@ struct Checker::Impl {
             if (a->kind == ExprKind::Name) bareArguments.insert(a.get());
         if (Type changed; atomicCompareAndSet(c, changed)) return changed;
         if (Type made; bundleCall(c, made)) return made;
+        nativeCall(c);
         if (c.callee->kind == ExprKind::Name) {
             const std::string& n = static_cast<const NameExpr&>(*c.callee).name;
             Local* l = findLocal(n);
@@ -11906,10 +12570,10 @@ struct Checker::Impl {
         std::unordered_map<std::string, Source> forms;
         for (const auto& [s, f] : reached) {
             const FunctionDecl& fn = *f->stmt->fn;
-            const std::string key = annotationText(f->stmt->receiverType, &fn.typeParams) + "." + fn.name + formKey(fn);
+            const std::string key = receiverText(f->stmt->receiverType, &fn.typeParams) + "." + fn.name + formKey(fn);
             auto [before, added] = forms.emplace(key, s);
             if (added || before->second.at == s.at) continue;
-            clash(before->second, s, annotationText(f->stmt->receiverType) + "." + fn.name + signatureText(fn), "extension",
+            clash(before->second, s, receiverText(f->stmt->receiverType) + "." + fn.name + signatureText(fn), "extension",
                   "a call could not tell them apart; give one another name");
         }
 
@@ -12192,7 +12856,8 @@ struct Checker::Impl {
         }
         auto found = keptInPlace.find(f->decl);
         if (found == keptInPlace.end()) return '0';
-        const std::string line = found->second.substr(0, found->second.find(kKeySeparator));
+        std::string line = found->second.substr(0, found->second.find(kKeySeparator));
+        line = line.substr(0, line.find(kReadsSeparator));
         const size_t end = line.find('!');
         const std::string marks = line.substr(0, end);
         return static_cast<size_t>(param) < marks.size() ? marks[static_cast<size_t>(param)] : '0';
@@ -12205,7 +12870,8 @@ struct Checker::Impl {
         keptFact(f, 0);  // reads the file's facts, if not yet
         auto found = keptInPlace.find(f->decl);
         if (found == keptInPlace.end()) return list;
-        const std::string line = found->second.substr(0, found->second.find(kKeySeparator));
+        std::string line = found->second.substr(0, found->second.find(kKeySeparator));
+        line = line.substr(0, line.find(kReadsSeparator));
         const size_t bang = line.find('!');
         if (bang == std::string::npos) return list;
         std::istringstream items(line.substr(bang + 1));
@@ -12233,6 +12899,26 @@ struct Checker::Impl {
         }
         return k;
     }
+    // Whether a function only reads (D195), in its line of facts after a separator of its own:
+    // 'r' or 'w' (it may write), and nothing where it was not worked out, as for a function
+    // nothing called on a view; while the standard library is attached, all are worked out.
+    static constexpr char kReadsSeparator = '';
+    std::string readsFact(FuncInfo* f) {
+        if (readsForFacts && f->readsState == 0 && f->decl != nullptr && !f->decl->body.empty() && !f->isExternal &&
+            !f->decl->isAbstract)
+            bodyReads(f);
+        if (f->readsState == 2) return std::string(1, kReadsSeparator) + "r";
+        if (f->readsState == 3) return std::string(1, kReadsSeparator) + "w";
+        return {};
+    }
+    char keptReads(FuncInfo* f) {
+        keptFact(f, 0);  // reads the file's facts, if not yet
+        auto found = keptInPlace.find(f->decl);
+        if (found == keptInPlace.end()) return 0;
+        const std::string line = found->second.substr(0, found->second.find(kKeySeparator));
+        const size_t at = line.find(kReadsSeparator);
+        return at == std::string::npos || at + 1 >= line.size() ? 0 : line[at + 1];
+    }
     // A function's line of facts: its parameters run in place, then what it may throw.
     std::string throwsFact(FuncInfo* f) {
         auto found = thrownBy.find(f->decl);
@@ -12254,6 +12940,7 @@ struct Checker::Impl {
                 resolveFunc(f);
                 for (size_t p = 0; p < f->params.size(); p++) line += paramMark(f, static_cast<int>(p));
                 line += throwsFact(f);
+                line += readsFact(f);
                 line += keyFact(f);
             }
             facts += line + "\n";
@@ -12721,6 +13408,7 @@ struct Checker::Impl {
         bool inPlace = false;
         NoWait noWait = CanWait;
         bool handsItem = false;  // given the items of a list where they are (handsItemOver)
+        std::string itemOfView;  // that list, where it may only be read (Local::itemOfView)
     };
     std::unordered_map<const FunctionDecl*, LambdaSite> lambdaSites;
 
@@ -12785,7 +13473,7 @@ struct Checker::Impl {
     }
 
     // A lambda written as an argument: what it is passed to.
-    void noteLambdaSite(const Expr& e, FuncInfo* f, int param) {
+    void noteLambdaSite(const Expr& e, FuncInfo* f, int param, const Type* receiver, const Node& at) {
         if (silent > 0) return;
         LambdaSite site;
         site.fn = f;
@@ -12803,6 +13491,15 @@ struct Checker::Impl {
                                     : f->isExtension && f->receiver.kind == Type::List &&
                                           (f->name == "forEach" || f->name == "forEachIndexed" || f->name == "onEach"))
                 site.handsItem = true;
+        }
+        // Items handed over from a list, or a stream of one, that may only be read (D195, Q9).
+        if (site.handsItem) {
+            // What it is called on: given (an extension's), or the object the call names.
+            const Expr* on = methodCall == &at && methodCall->callee->kind == ExprKind::Member
+                                 ? static_cast<const MemberExpr&>(*methodCall->callee).object.get() : nullptr;
+            const Type over = receiver != nullptr ? withNull(*receiver, false) : on != nullptr ? typeQuietly(*on) : unknownType();
+            if (readOnly(over) || viewObject(over))
+                site.itemOfView = (on != nullptr ? placeText(*on) + ", " : std::string()) + describe(over);
         }
         lambdaSites[static_cast<const FunctionExpr&>(e).fn.get()] = site;
     }
@@ -13070,6 +13767,8 @@ void Checker::checkBodiesOf(const std::string& fileKey) {
     impl_->judgeStatics();
 }
 
+void Checker::factsSayReads(bool all) { impl_->readsForFacts = all; }
+
 std::string Checker::inPlaceFacts(const std::string& fileKey) {
     impl_->inPlaceKnown.clear();
     return impl_->inPlaceFactsOf(fileKey);
@@ -13094,6 +13793,8 @@ std::string Checker::summaryFacts(const std::string& fileKey) {
         for (size_t p = 0; p < f->params.size(); p++) facts += c.paramMark(f, static_cast<int>(p));
         facts += c.throwsFact(f);
         facts += c.keyFact(f);
+        // Whether it changes what it is called on, where another file asked (D195).
+        if (f->readsState >= 2) facts += f->readsState == 2 ? "~r" : "~c";
         facts += "\n";
     });
     return facts;
@@ -13798,6 +14499,9 @@ void Checker::run() {
     impl_->reportPrelude = reportStandardLibrary;
     impl_->requireTypes = requireTypes;
     impl_->runAll();
+    // WW_VIEW_PARAMS: the parameters of every function, used here or not (D195, question 6).
+    if (impl_->viewParams)
+        for (size_t i = 0; i < impl_->funcStore.size(); i++) impl_->resolveFunc(impl_->funcStore[i].get());
 }
 
 std::string Checker::overriddenPrivate(const ClassStmt& cls, const std::string& name) {

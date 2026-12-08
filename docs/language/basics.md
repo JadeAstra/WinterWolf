@@ -263,8 +263,12 @@ val made = [ok, cancel]                            // what you make is yours to 
 
 `view` is written where it does something: on a parameter that only reads, so that a list of a
 narrower type or a frozen one goes there too, and on a field or result that hands out a list
-its class keeps changing. A local is written plainly. `view` reaches one level: in
-`view List<List<int>>` the outer list may only be read, and an inner one may be changed.
+its class keeps changing. A local is written plainly. `view` reaches every collection inside:
+in `view List<List<int>>` the inner lists may only be read too. The objects a view collection
+holds are as they are: through `view List<Car>` a car may still be changed, but not taken out
+of or put in the list. A value type's items are the list's own content, so in a loop over a
+view list of values the item may only be read, as is the `it` of `forEach`. An object may be
+named `view` as well (D195, see [classes](classes.md#objects-that-only-read-view)).
 `toList()`, `toMap()` and `toSet()` make a copy that can be changed; no cast makes what may
 only be read changeable. Standard-library functions that only read a collection they are
 given take it `view`, so a frozen one or one of a narrower type goes there too. Through `accepts Button`, adding takes a Button and reading gives

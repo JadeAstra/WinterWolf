@@ -140,6 +140,11 @@ struct FunctionDecl : Node {
     // values, and is called on a place, which holds the result.
     bool isMutating = false;
 
+    // Written `view fun` (D195): it only reads the object it is called on, so it may be called
+    // through a name that may only be read; checked where there is a body. An override of one
+    // is one too, with no word.
+    bool isView = false;
+
     // `throws IOException | TimeoutException` written after the result type (D54): the checked
     // exceptions it may throw, which callers handle. Required on a library's public functions
     // and where there is no body; anywhere else a check.
@@ -395,6 +400,7 @@ struct VarStmt : Stmt {
     bool isLateinit = false;  // `lateinit var x : T`: given its value after the object is made (D36)
     bool isLazy = false;      // `lazy val x = ...`: its value worked out when first read (D37)
     bool isAtomic = false;    // `atomic var hits = 0`: changed in one step by any core of a parallel section (D92)
+    bool isCache = false;     // `private cache var last : T?`: a getter or view fun may change it (D195)
     Annotations annotations;  // (D153)
     uint8_t access = 0;       // the access word in front of a field of a class, as for FunctionDecl
     uint8_t setAccess = 0;    // the one in front of `set` under it (`private set`): who may assign

@@ -148,19 +148,19 @@ internal fun __pyAsRead(o : __PyOperand) : __PyOperand =>
   o.kind == 0 ? __PyOperand(o.code, 4, null, o.floaty) : o.kind == 7 or o.kind == 8 ? __PyOperand(o.code, o.kind - 2, o.num) : o
 
 // Read once into a val before it is used.
-internal fun __pyWorkedOut(o : __PyOperand) : bool => o.kind == 0 or o.kind == 7 or o.kind == 8
+internal fun __pyWorkedOut(o : view __PyOperand) : bool => o.kind == 0 or o.kind == 7 or o.kind == 8
 
 // A constant.
-internal fun __pyConstantOperand(o : __PyOperand) : bool => o.kind >= 1 and o.kind <= 3
+internal fun __pyConstantOperand(o : view __PyOperand) : bool => o.kind >= 1 and o.kind <= 3
 
 // An int whatever its value: an int constant or a typed int.
-internal fun __pyIntOperand(o : __PyOperand) : bool => o.kind == 1 or o.kind == 5
+internal fun __pyIntOperand(o : view __PyOperand) : bool => o.kind == 1 or o.kind == 5
 
 // Maybe a float.
-internal fun __pyFloatOperand(o : __PyOperand) : bool => o.kind == 2 or o.kind == 4 or o.kind == 6
+internal fun __pyFloatOperand(o : view __PyOperand) : bool => o.kind == 2 or o.kind == 4 or o.kind == 6
 
 // Whether `e` is worked out with a float constant or a true division (x * 0.5, a / b, -2.0 * y).
-internal fun __pyFloaty(e : PyExpr) : bool {
+internal fun __pyFloaty(e : view PyExpr) : bool {
   if (e is PyConstant) { return (e as PyConstant).value is float }
   if (e is PyUnaryOpExpr) { return __pyFloaty((e as PyUnaryOpExpr).operand) }
   if (e is PyBinOp) {
@@ -501,10 +501,10 @@ class PyTranslator(val tree : PyModule, val scopes : PyScopes, val path : string
   }
 
   // The test that a variable operand is an int ("" for an int constant).
-  private fun isInt(x : __PyOperand) : string => x.kind == 4 ? "${x.code} is int" : ""
+  private fun isInt(x : view __PyOperand) : string => x.kind == 4 ? "${x.code} is int" : ""
 
   // `x` within -limit < x < limit: a test for a variable, true or false at once for a constant.
-  private fun within(x : __PyOperand, limit : int) : string? {
+  private fun within(x : view __PyOperand, limit : int) : string? {
     if (x.kind == 1) { return ((x.num as int) > -limit and (x.num as int) < limit) ? "" : null }
     if (x.kind == 5 and __pyTyWithin(x.num as __PyTy, BigInt.of(limit - 1))) { return "" }
     return "${x.code} > -$limit and ${x.code} < $limit"
@@ -516,7 +516,7 @@ class PyTranslator(val tree : PyModule, val scopes : PyScopes, val path : string
   }
 
   // The int case of a op b: its test and its value, or null where there is none.
-  private fun intCase(op : PyOperator, a : __PyOperand, b : __PyOperand) : Pair<string, string>? {
+  private fun intCase(op : PyOperator, a : view __PyOperand, b : view __PyOperand) : Pair<string, string>? {
     if ((!__pyIntOperand(a) and a.kind != 4) or (!__pyIntOperand(b) and b.kind != 4)) { return null }
     val A = a.code
     val B = b.code
@@ -567,7 +567,7 @@ class PyTranslator(val tree : PyModule, val scopes : PyScopes, val path : string
   // An operand as a float: a float constant, or an int constant a float holds exactly; a typed int
   // made a float (as Python makes it, rounded where it has more than 53 bits; only where it has no
   // more where `exact`, for a comparison).
-  private fun asFloat(x : __PyOperand, exact : bool) : string? {
+  private fun asFloat(x : view __PyOperand, exact : bool) : string? {
     if (x.kind == 2 or x.kind == 4 or x.kind == 6) { return x.code }
     if (x.kind == 1 and (x.num as int) >= -9007199254740992 and (x.num as int) <= 9007199254740992) { return constant((x.num as int).toFloat()) }
     if (x.kind == 5 and (!exact or __pyTyWithin(x.num as __PyTy, __pyTy53))) { return "${x.code}.toFloat()" }
@@ -576,7 +576,7 @@ class PyTranslator(val tree : PyModule, val scopes : PyScopes, val path : string
 
   // The float cases of a op b: a float with a float (or an int constant), and a variable int with
   // a float constant, the int made a float as Python makes it.
-  private fun floatCases(op : PyOperator, a : __PyOperand, b : __PyOperand, sb : StringBuilder) {
+  private fun floatCases(op : PyOperator, a : view __PyOperand, b : view __PyOperand, sb : StringBuilder) {
     val sign = when (op) {
       PyOperator.Add -> "+"
       PyOperator.Sub -> "-"
@@ -601,7 +601,7 @@ class PyTranslator(val tree : PyModule, val scopes : PyScopes, val path : string
   }
 
   // The cases of a op b written in place, each "test ? value : ", for the call to end.
-  private fun fastBinary(op : PyOperator, a : __PyOperand, b : __PyOperand) : string {
+  private fun fastBinary(op : PyOperator, a : view __PyOperand, b : view __PyOperand) : string {
     val sb = StringBuilder()
     val i = intCase(op, a, b)
     val floatFirst = a.floaty or b.floaty
@@ -619,7 +619,7 @@ class PyTranslator(val tree : PyModule, val scopes : PyScopes, val path : string
 
   // The cases of a comparison written in place: two ints, two floats (or a float and an int
   // constant a float holds exactly), and for == and != two strs.
-  private fun fastCompare(op : PyCmpOp, a : __PyOperand, b : __PyOperand) : string {
+  private fun fastCompare(op : PyCmpOp, a : view __PyOperand, b : view __PyOperand) : string {
     val sign = when (op) {
       PyCmpOp.Eq -> "=="
       PyCmpOp.NotEq -> "!="
@@ -747,13 +747,13 @@ class PyTranslator(val tree : PyModule, val scopes : PyScopes, val path : string
 
   // An argument small enough to be written twice where it is a call: repeatable, or a call of a
   // name with repeatable arguments alone (str(i), f(x, y + 1)).
-  private fun smallArg(e : PyExpr) : bool =>
+  private fun smallArg(e : view PyExpr) : bool =>
     repeatable(e) or (e is PyCall and (e as PyCall).func is PyName and (e as PyCall).keywords.isEmpty() and
                       (e as PyCall).args.size <= 3 and (e as PyCall).args.all { repeatable(it) })
 
   // An argument whose code may be written twice, once for each way of calling (directCall): no
   // call, nothing that makes a function or suspends.
-  private fun repeatable(e : PyExpr) : bool => when (e) {
+  private fun repeatable(e : view PyExpr) : bool => when (e) {
     is PyName -> true
     is PyConstant -> true
     is PyBinOp -> repeatable(e.left) and repeatable(e.right)
@@ -839,7 +839,7 @@ class PyTranslator(val tree : PyModule, val scopes : PyScopes, val path : string
   }
 
   // The line a statement starts on: a decorated one's first decorator's.
-  private fun startLine(s : PyStmt) : int {
+  private fun startLine(s : view PyStmt) : int {
     if (s is PyFunctionDef and (s as PyFunctionDef).decoratorList.isNotEmpty()) { return (s as PyFunctionDef).decoratorList[0].line }
     if (s is PyClassDef and (s as PyClassDef).decoratorList.isNotEmpty()) { return (s as PyClassDef).decoratorList[0].line }
     return s.line
@@ -1410,7 +1410,7 @@ class PyTranslator(val tree : PyModule, val scopes : PyScopes, val path : string
   }
 
   // The spec of a function: its names and the shape of its parameters, kept once.
-  private fun spec(name : string, f : PyScope, a : PyArguments, line : int, flags : int) : string {
+  private fun spec(name : string, f : view PyScope, a : PyArguments, line : int, flags : int) : string {
     val names = paramList(a).map { wwString(it.arg) }.join(", ")
     val positional = a.posonlyargs.size + a.args.size
     val text = "PySpec(${wwString(name)}, ${wwString(f.qualname)}, ${wwString(moduleName)}, [$names], ${a.posonlyargs.size}, $positional, " +
@@ -1446,9 +1446,9 @@ class PyTranslator(val tree : PyModule, val scopes : PyScopes, val path : string
 
   // The parameters of a function as WinterWolf's: a parameter given another value is held in a
   // var of its own; the locals, each in a var that starts unbound.
-  private fun paramName(f : PyScope, p : string) : string => p in f.assignedParams ? "p_" + pyMangle(p) : f.wwName(p)
+  private fun paramName(f : view PyScope, p : string) : string => p in f.assignedParams ? "p_" + pyMangle(p) : f.wwName(p)
 
-  private fun declareLocals(f : PyScope, ps : view List<PyArg>, fromList : bool) {
+  private fun declareLocals(f : view PyScope, ps : view List<PyArg>, fromList : bool) {
     for (i, p) in ps.withIndex() {
       if (fromList) {
         val v = p.arg in f.assignedParams ? "var" : "val"
@@ -1464,7 +1464,7 @@ class PyTranslator(val tree : PyModule, val scopes : PyScopes, val path : string
   }
 
   // A local's variable, unbound; a typed local's (part 6) of its type.
-  private fun localDecl(f : PyScope, name : string) : string {
+  private fun localDecl(f : view PyScope, name : string) : string {
     val w = f.wwName(name)
     return when (typedKind(name)) {
       1 -> name in cx.dual ? "var $w = 0; var ${wideValue(name)} : any? = null" : "var $w = ${initial(name) ?: "0"}"
@@ -1475,7 +1475,7 @@ class PyTranslator(val tree : PyModule, val scopes : PyScopes, val path : string
   }
 
   // The function's parameters as a WinterWolf function's or lambda's, and its locals declared.
-  private fun paramText(f : PyScope, ps : view List<PyArg>, many : bool) : string =>
+  private fun paramText(f : view PyScope, ps : view List<PyArg>, many : bool) : string =>
     many ? "a : List<any?>" : ps.map { paramName(f, it.arg) + " : any?" }.join(", ")
 
   // The body of a function: statements, with what a generator or coroutine needs around them.
@@ -1645,7 +1645,7 @@ class PyTranslator(val tree : PyModule, val scopes : PyScopes, val path : string
   // PEP 695: the type parameters of a def, class or type alias made, each into the variable its
   // scope gives it (or one of its own, for a type alias), their bounds, constraints and defaults
   // worked out when first asked for; the names put in view (typeOverride) until typeParamsEnd.
-  private fun typeParamsStart(params : view List<PyTypeParam>, scope : PyScope?) : List<string> {
+  private fun typeParamsStart(params : view List<PyTypeParam>, scope : view PyScope?) : List<string> {
     if (params.isEmpty()) { return [] }
     val map : Map<string, string> = {:}
     val vars : List<string> = []
@@ -1912,7 +1912,7 @@ class PyTranslator(val tree : PyModule, val scopes : PyScopes, val path : string
     return "pyImport(${wwString(dotted)}, $level, ${codeMode != null ? "pyNoModule" : moduleVal})"
   }
 
-  private fun importName(a : PyAlias) {
+  private fun importName(a : view PyAlias) {
     val m = moduleRef(a.name, 0)
     if (a.asname != null) {
       emit(store(a.asname!!, m))
@@ -1924,7 +1924,7 @@ class PyTranslator(val tree : PyModule, val scopes : PyScopes, val path : string
     }
   }
 
-  private fun importFrom(s : PyImportFrom) {
+  private fun importFrom(s : view PyImportFrom) {
     val id = next()
     emit("val m$id = ${moduleRef(s.module ?: "", s.level)}")
     for a in s.names {
@@ -2107,14 +2107,14 @@ class PyTranslator(val tree : PyModule, val scopes : PyScopes, val path : string
   }
 
   // What `e` gives where it is typed (an int or a float of typed locals and constants), else null.
-  private fun tyOf(e : PyExpr) : __PyTy? {
+  private fun tyOf(e : view PyExpr) : __PyTy? {
     val t = cx.typed
     if (t == null or annFr != null) { return null }
     val r = __pyTyOf(e, { n : string -> typeOverride.any { it[n] != null } ? null : __pyTyLook(t!!, n) })
     return r == null or r!!.kind == 0 ? null : r
   }
 
-  private fun tyCode(e : PyExpr) : string {
+  private fun tyCode(e : view PyExpr) : string {
     val t = cx.typed!!
     return __pyTyCode(e, { n : string -> __pyTyLook(t, n) }, { n : string -> cx.scope.resolve(n).ww!! }, { v : float -> constant(v) })
   }
@@ -2192,7 +2192,7 @@ class PyTranslator(val tree : PyModule, val scopes : PyScopes, val path : string
 
   // A comparison of two typed values: WinterWolf's (an int and a float only where the int is
   // within the 53 bits a float holds exactly, as Python compares them exactly).
-  private fun typedCompare(op : PyCmpOp, left : PyExpr, right : PyExpr) : string? {
+  private fun typedCompare(op : PyCmpOp, left : view PyExpr, right : view PyExpr) : string? {
     val sign = when (op) {
       PyCmpOp.Eq -> "=="
       PyCmpOp.NotEq -> "!="
@@ -2216,10 +2216,10 @@ class PyTranslator(val tree : PyModule, val scopes : PyScopes, val path : string
 
   // Whether a for loop is counted in a WinterWolf int: over range() with a step of a known sign
   // (1 upwards, -1 downwards), else 0.
-  private fun rangeSign(s : PyFor) : int => s.isAsync ? 0 : rangeSignOf(s.iter)
+  private fun rangeSign(s : view PyFor) : int => s.isAsync ? 0 : rangeSignOf(s.iter)
 
   // That of a loop over `it`, not async: a for statement's or a comprehension's.
-  private fun rangeSignOf(it : PyExpr) : int {
+  private fun rangeSignOf(it : view PyExpr) : int {
     val fast = it is PyCall and (it as PyCall).func is PyName and ((it as PyCall).func as PyName).id == "range" and
                isBuiltin("range") and !scopes.module.importsStar and (it as PyCall).keywords.isEmpty() and
                (it as PyCall).args.size >= 1 and (it as PyCall).args.size <= 3 and (it as PyCall).args.none { it is PyStarred }
@@ -2389,7 +2389,7 @@ class PyTranslator(val tree : PyModule, val scopes : PyScopes, val path : string
   }
 
   // A field of a typed int with no spec (any conversion writes an int as its digits): its code.
-  private fun typedField(e : PyExpr) : string? {
+  private fun typedField(e : view PyExpr) : string? {
     if (!(e is PyFormattedValue)) { return null }
     val f = e as PyFormattedValue
     if (f.formatSpec != null and constantSpec(f.formatSpec!!) != "") { return null }
@@ -2416,7 +2416,7 @@ class PyTranslator(val tree : PyModule, val scopes : PyScopes, val path : string
   }
 
   // A format spec's text where all of it is constant, else null.
-  private fun constantSpec(e : PyExpr) : string? {
+  private fun constantSpec(e : view PyExpr) : string? {
     if (e is PyConstant) { return (e as PyConstant).value is string ? (e as PyConstant).value as string : null }
     if (!(e is PyJoinedStr)) { return null }
     var text = ""
@@ -2674,7 +2674,7 @@ class PyTranslator(val tree : PyModule, val scopes : PyScopes, val path : string
   }
 
   // A call site's PyKwSite (pyCallKwS), made once with the module.
-  private fun kwSite(c : PyCall) : string {
+  private fun kwSite(c : view PyCall) : string {
     return hoist("kw:" + next()) { "PyKwSite([${c.keywords.map { wwString(it.arg!!) }.join(", ")}])" }
   }
 
@@ -2756,7 +2756,7 @@ class PyTranslator(val tree : PyModule, val scopes : PyScopes, val path : string
   // int), else iterated (it$t), as a range of bigger ints is.
 
   // A range's constant start, stop and step, each within 2**62; null where they are not.
-  private fun rangeStatic(iter : PyExpr) : List<int>? {
+  private fun rangeStatic(iter : view PyExpr) : List<int>? {
     val args = (iter as PyCall).args
     val start = args.size == 1 ? 0 : __pyTyIntConst(args[0])
     val stop = __pyTyIntConst(args.size == 1 ? args[0] : args[1])
@@ -2800,7 +2800,7 @@ class PyTranslator(val tree : PyModule, val scopes : PyScopes, val path : string
   // A comprehension's variables typed as ints (part 6's typed locals; the Snippy speed plan, part
   // 11): each the variable of one of its loops over a constant range() and bound by nothing else in it, seen by no
   // scope inside it, where nothing reads the frame (locals(), exec...). Null where there are none.
-  private fun comprehensionTyped(e : PyExpr, c : PyScope, gens : view List<PyComprehension>, firstSign : int, twice : bool = false) : Map<string, __PyTy>? {
+  private fun comprehensionTyped(e : view PyExpr, c : PyScope, gens : view List<PyComprehension>, firstSign : int, twice : bool = false) : Map<string, __PyTy>? {
     if (codeMode != null or annFr != null or __pyFrameUse(e)) { return null }
     val captured = scopes.captured(c)
     val binders : Map<string, int> = {:}

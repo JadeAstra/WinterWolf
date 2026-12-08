@@ -12,7 +12,7 @@
 // session resumed or renegotiated across them, or a channel binding read from it (tls-unique, an
 // exporter); TLS 1.2 here has none of them. Should one of those come, the extended master secret
 // must be required again, legacySuites or not.
-fun __master12(keys : __TlsKeys, preMaster : Bytes, extended : bool, messages : __Messages12, clientRandom : Bytes, serverRandom : Bytes) : Bytes {
+fun __master12(keys : view __TlsKeys, preMaster : Bytes, extended : bool, messages : view __Messages12, clientRandom : Bytes, serverRandom : Bytes) : Bytes {
   if (extended) { return __prf12(keys, preMaster, "extended master secret", messages.hash(keys), 48) }
   return __prf12(keys, preMaster, "master secret", __TlsWriter().bytes(clientRandom).bytes(serverRandom).toBytes(), 48)
 }
@@ -51,7 +51,7 @@ fun __suiteIsRsa(suite : int) : bool =>
   suite == __Tls.ecdheRsaAes256CbcSha384
 
 // TLS 1.2's PRF (RFC 5246 5): P_hash with the suite's hash.
-fun __prf12(keys : __TlsKeys, secret : Bytes, label : string, seed : Bytes, size : int) : Bytes {
+fun __prf12(keys : view __TlsKeys, secret : Bytes, label : string, seed : Bytes, size : int) : Bytes {
   val labelSeed = __TlsWriter().bytes(label.toBytes()).bytes(seed).toBytes()
   val out = Bytes(size)
   var a = labelSeed
@@ -67,7 +67,7 @@ fun __prf12(keys : __TlsKeys, secret : Bytes, label : string, seed : Bytes, size
 }
 
 // The two directions' protection from the master secret.
-fun __ciphers12(keys : __TlsKeys, master : Bytes, clientRandom : Bytes, serverRandom : Bytes) : List<__TlsCipher> {
+fun __ciphers12(keys : view __TlsKeys, master : Bytes, clientRandom : Bytes, serverRandom : Bytes) : List<__TlsCipher> {
   val cbc = __cbcShape(keys.suite)
   if (cbc != null) {
     // The MAC keys, then the AES keys (RFC 5246 6.3); TLS 1.2's IVs are each record's own.
@@ -93,7 +93,7 @@ fun __ciphers12(keys : __TlsKeys, master : Bytes, clientRandom : Bytes, serverRa
 class __Messages12 {
   val all = __TlsWriter()
   fun add(raw : Bytes) { all.bytes(raw) }
-  fun hash(keys : __TlsKeys) : Bytes => keys.digest(all.toBytes())
+  view fun hash(keys : view __TlsKeys) : Bytes => keys.digest(all.toBytes())
 }
 
 // What a ServerKeyExchange signs: both randoms and the ECDH parameters.
@@ -101,13 +101,13 @@ fun __serverParams(group : int, publicBytes : Bytes) : Bytes =>
   __TlsWriter().u8(3).u16(group).vector(1) { it.bytes(publicBytes) }.toBytes()
 
 // Whether the certificate's key fits the suite's kind (RSA, or ECDSA and Ed25519).
-fun __keyFitsSuite(key : PublicKey, suite : int) : bool =>
+fun __keyFitsSuite(key : view PublicKey, suite : int) : bool =>
   __suiteIsRsa(suite) ? key is RsaPublicKey : (key is EcPublicKey or key is Ed25519PublicKey)
 
 // ---- The client ----
 
 fun __client12(c : __TlsConnection, o : TlsClientOptions, host : string, sni : string?, clientRandom : Bytes, serverRandom : Bytes,
-               sessionId : Bytes, suite : int, ext : __TlsExtensions, clientHello : Bytes, serverHello : __TlsMessage) throws IOException {
+               sessionId : Bytes, suite : int, ext : view __TlsExtensions, clientHello : Bytes, serverHello : view __TlsMessage) throws IOException {
   val keys = __TlsKeys(suite)
   c.version = __Tls.tls12
   // TLS 1.2 has no post-quantum exchange: a server that chose one of those groups is refused below.
@@ -233,7 +233,7 @@ fun __client12(c : __TlsConnection, o : TlsClientOptions, host : string, sni : s
 }
 
 // TLS 1.2's signatures: as TLS 1.3's, but ECDSA with any curve and hash, and PKCS#1 v1.5 taken.
-fun __verifyScheme12(scheme : int, key : PublicKey, content : Bytes, signature : Bytes) : bool {
+fun __verifyScheme12(scheme : int, key : view PublicKey, content : Bytes, signature : Bytes) : bool {
   if (scheme == __Tls.ecdsaSecp256r1Sha256 or scheme == __Tls.ecdsaSecp384r1Sha384 or scheme == __Tls.ecdsaSecp521r1Sha512) {
     try {
       return key is EcPublicKey and (key as EcPublicKey).verify(content, signature, __schemeHash(scheme))

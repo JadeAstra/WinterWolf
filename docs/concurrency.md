@@ -344,7 +344,9 @@ So a section hands its results back by returning them, and they are put together
 | `gather(into, each, merge)` | each core fills a container of its own (`into`), item by item (`each`), and the containers are merged at the end (`merge`) |
 
 `list.parallelStream()` and `range.parallelStream()` start one; `availableProcessors()` says
-how many cores a section has.
+how many cores a section has. A `view` list's stream only looks (D195): it has no
+`replaceAll`, and over a list of values its `forEach` reads each item; the objects a view list
+holds may still be changed by its `forEach`, as they may through the list itself.
 
 **What every core may change.** Some things are made to be changed by many cores at once,
 each change done whole (D85, D92, D94):

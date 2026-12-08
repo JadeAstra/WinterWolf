@@ -288,6 +288,53 @@ Reading and assigning `panel.gap` go through the accessors, from inside the clas
 property has a stored value when it is given an initial one; an accessor that is not written
 is then the plain one. The accessors take the property's type.
 
+## Objects that only read: view
+
+An object, like a collection, may only be read through a name written `view` (D195): its
+fields are not assigned through it, and only methods that read are called. It is so at every
+level: what is read through a view name, a field's object or list, is view too.
+
+```ww
+class Car(val name : string) {
+  var speed = 0
+  val engine = Engine()
+  view fun describe() : string => "$name at $speed"   // only reads: may be called through a view name
+  fun honk() { ... }                                 // may change: not through a view name
+}
+
+fun show(car : view Car) {
+  println(car.describe())
+  car.speed = 1           // error: car may only be read through this name
+  car.engine.rev()        // error: car.engine is a view Engine, as what is read through car is
+}
+```
+
+What a method does is worked out where it cannot be replaced: a private method, a method of an
+`object`, a top-level or extension function, and a value type's. A method a subclass may
+replace only reads if it is written `view fun`, which the compiler checks, as it does every
+override of one (written `override fun`); a method with no body, in an interface or abstract
+class, likewise. C++ called with no declaration counts as changing unless the compiler's table
+lists it, and `external view fun` declares C++ that only reads what it is given. A getter only
+reads, which is checked, so a property needs no word.
+
+A getter or view fun may still keep a cache that no one else sees: a field written
+`private cache var` (or `val`) may be assigned, and what it holds changed, where only reading.
+A single value made on first read is a `lazy val` instead:
+
+```ww
+class Text(val content : string) {
+  private cache var starts : List<int>? = null     // made once, by a body that only reads
+  view fun lineStarts() : view List<int> { ... }
+  lazy val words : int = run { content.split(" ").size }
+}
+```
+
+What a body that only reads returns may be made from `this` as it is: `get() => Driver(this)`
+hands the object to the call whose result it returns. `view` on a value type is an error: a
+value is copied wherever it goes. Two extension functions may differ only by `view` on their
+receiver, and one that may change is chosen where it can be (`List<T>.parallelStream()` gives
+a stream that changes the list's items, `view List<T>.parallelStream()` one that only looks).
+
 ## Abstract classes, override and init blocks
 
 ```ww

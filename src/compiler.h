@@ -77,6 +77,7 @@ std::string signatureText(const FunctionDecl& fn);
 
 // A type as written, as signatures show it: the last part of a class's name, `List<int>`, `string?`.
 std::string annotationText(const TypeAnnotation& t, const std::vector<TypeParam>* own = nullptr);
+std::string receiverText(const TypeAnnotation& t, const std::vector<TypeParam>* own = nullptr);
 
 // What makes two forms one: signatureText with the function's own type parameters by their
 // places, `(#0)`, as the names they are written with tell no call apart.

@@ -487,6 +487,7 @@
 {"script.isRunning", SandboxClass::Harmless, ""},
 {"script.modules", SandboxClass::Harmless, ""},
 {"script.names", SandboxClass::Harmless, ""},
+{"script.property", SandboxClass::Harmless, "reads a member, as script.forward reaches one"},
 {"script.start", SandboxClass::Inside, "the script is in the sandbox that started it"},
 {"script.stop", SandboxClass::Harmless, ""},
 {"script.stopVm", SandboxClass::Harmless, ""},

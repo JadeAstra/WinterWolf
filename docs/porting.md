@@ -94,6 +94,9 @@ overflows, a char compared with a string literal of another length.
 - **`as MutableList<T>` is `as open List<T>`.** `x as List<T>` and `x is List<T>` check the type
   alone, a frozen list too, and give a name that only reads; `as open List<T>` gives one that
   changes it, and `is open List<T>` asks whether it can be (D194).
+- **A getter only reads, and so does an override of `toString`, `==` and `hashCode`.** A method
+  they call that a subclass may replace is written `view fun` (D195); a getter that made and
+  kept a value on first read keeps it in a `private cache var`, or becomes a `lazy val`.
 - **A position is never negative.** `items[-1]` is an error, not the last item; that is
   `items[^1]`. A slice past the end is an error too; `take(n)` and `drop(n)` take as many as
   there are.

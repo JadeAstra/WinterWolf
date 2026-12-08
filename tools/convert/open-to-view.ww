@@ -342,7 +342,8 @@ fun handOut(toks : List<Tok>, i : int, edits : List<Edit>) {
 }
 
 // --fixes: lines "file<TAB>line<TAB>col" from the checker, `view ` put at each; with a fourth
-// part "open", `open ` put there (a cast's type); with "unview", the `view ` before it taken away.
+// part "open", `open ` put there (a cast's type); with "unview", the `view ` before it taken away;
+// with "viewfun", `view ` put before the method's `fun` on that line (D195).
 fun applyFixes(list : FilePath) throws IOException {
   val byFile : Map<string, List<Triple<int, int, string>>> = {:}
   for (line in list.readLines()) {
@@ -371,6 +372,28 @@ fun applyFixes(list : FilePath) throws IOException {
         println("skipped, past the end: $file:$l:$c")
         continue
       }
+      if (what == "viewfun") {
+        // `view` before the `fun` of the method on that line (D195): the last before the spot, or
+        // else the first after the line's start.
+        val lineStart = starts[l - 1]
+        val lineEnd = l < starts.size ? starts[l] - 1 : text.size
+        val line = text[lineStart ..< lineEnd]
+        var funAt = -1
+        var p = line.indexOf("fun ")
+        while (p >= 0) {
+          if ((p == 0 or !line[p - 1].isLetterOrDigit()) and (funAt < 0 or lineStart + p <= at)) { funAt = p }
+          if (lineStart + p > at and funAt >= 0) { break }
+          p = line.indexOf("fun ", p + 1)
+        }
+        if (funAt < 0) {
+          println("skipped, no fun on the line: $file:$l:$c")
+          continue
+        }
+        if (funAt >= 5 and line[funAt - 5 ..< funAt] == "view ") { continue }
+        edits.add(Edit(lineStart + funAt, 0, "view "))
+        count("view fun where a method only reads")
+        continue
+      }
       if (what == "unview") {
         if (at >= 5 and text[at - 5 ..< at] == "view ") {
           edits.add(Edit(at - 5, 5, ""))
@@ -393,8 +416,9 @@ fun applyFixes(list : FilePath) throws IOException {
       }
       if (at >= 5 and text[at - 5 ..< at] == "view ") { continue }
       if (at + 5 <= text.size and text[at ..< at + 5] == "view ") { continue }
-      // A spot must start a type name: a fix found by an older build points elsewhere.
-      if (at >= text.size or !text[at].isUpperCase()) {
+      // A spot must start a type name: a fix found by an older build points elsewhere. A name of
+      // the library's own may start with __ (__WebpChunk).
+      if (at >= text.size or !(text[at].isUpperCase() or (text[at] == '_' and at + 2 < text.size and text[at + 2].isUpperCase()))) {
         println("skipped, not at a type: $file:$l:$c")
         continue
       }

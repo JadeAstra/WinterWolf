@@ -149,7 +149,7 @@ class Tensor<T> {
     }
     // Each item `then`'s where `condition` is true, else `otherwise`'s, the three broadcast;
     // either may be a number.
-    fun <R> where(condition : Tensor<bool>, then : Tensor<R> | Number, otherwise : Tensor<R> | Number) : Tensor<R> {
+    fun <R> where(condition : view Tensor<bool>, then : Tensor<R> | Number, otherwise : Tensor<R> | Number) : Tensor<R> {
       var shape = condition.shape
       if (then is Tensor) { shape = __broadcast(shape, then.shape) }
       if (otherwise is Tensor) { shape = __broadcast(shape, otherwise.shape) }
@@ -195,14 +195,15 @@ class Tensor<T> {
     this.strides = __tensorStrides(shape)
   }
   // A tensor sharing these items, to be given its own view of them.
-  private fun sharing() : Tensor<T> {
-    val made = blank<T>([0])
-    made.data = data
-    made.offset = offset
-    made.strides = strides
-    made.shape = shape
-    made.writable = writable
-    return made
+  private view fun sharing() : Tensor<T> => blank<T>([0]).over(data, offset, strides, shape, writable)
+  // This tensor made a view of `data` (sharing gives one).
+  private fun over(data : List<T>, offset : int, strides : view List<int>, shape : view List<int>, writable : bool) : Tensor<T> {
+    this.data = data
+    this.offset = offset
+    this.strides = strides
+    this.shape = shape
+    this.writable = writable
+    return this
   }
 
   // -- Items --
@@ -350,20 +351,20 @@ class Tensor<T> {
 
   // The items where `mask` (of this tensor's shape) is true, in order, as a new tensor of one
   // axis.
-  op [](mask : Tensor<bool>) : Tensor<T> {
+  op [](mask : view Tensor<bool>) : Tensor<T> {
     val n = __tensor.masked(data, offset, shape, strides, mask.data, mask.offset, mask.shape, mask.strides, null) as int
     val made = blank<T>([n])
     __tensor.masked(data, offset, shape, strides, mask.data, mask.offset, mask.shape, mask.strides, made.data)
     return made
   }
   // Sets the items where `mask` is true to `value`.
-  op []=(mask : Tensor<bool>, value : T) {
+  op []=(mask : view Tensor<bool>, value : T) {
     if (!writable) { throw IllegalStateException("this tensor is only read here") }
     __tensor.masked(data, offset, shape, strides, mask.data, mask.offset, mask.shape, mask.strides, null, value)
   }
 
   // A tensor of its own with these items.
-  fun copy() : Tensor<T> {
+  view fun copy() : Tensor<T> {
     val made = blank<T>(shape)
     copyInto(made)
     return made
@@ -374,7 +375,7 @@ class Tensor<T> {
     __tensor.copy(value, null, null, null, data, offset, shape, strides)
   }
   // Its items written into `destination`, of the same shape.
-  fun copyInto(destination : Tensor<T>) {
+  view fun copyInto(destination : Tensor<T>) {
     if (!destination.writable) { throw IllegalStateException("the destination is only read here") }
     if (destination.shape != shape) { throw IllegalArgumentException("the shapes differ: ${__shapeText(shape)} and ${__shapeText(destination.shape)}") }
     __tensor.copy(data, offset, shape, strides, destination.data, destination.offset, destination.shape, destination.strides)
@@ -384,7 +385,7 @@ class Tensor<T> {
 
   // The same items in another shape, the same number of them (one axis given as -1 worked out):
   // a view where the items lie in order, a copy otherwise.
-  fun reshaped(vararg shape : int) : Tensor<T> {
+  view fun reshaped(vararg shape : int) : Tensor<T> {
     val want : List<int> = shape.toList()
     val unknown = want.indexOf(-1)
     if (unknown >= 0) {
@@ -401,7 +402,7 @@ class Tensor<T> {
     return made
   }
   // The same items along one axis.
-  fun flattened() : Tensor<T> => reshaped(size)
+  view fun flattened() : Tensor<T> => reshaped(size)
   // A view with its axes in the order `axes` gives, the last two swapped when none are given: the
   // transpose of a matrix.
   fun transposed(vararg axes : int) : Tensor<T> {
@@ -437,7 +438,7 @@ class Tensor<T> {
     return out
   }
   // `number` and this, the number on the left: for the operators added to Number below.
-  internal fun fromLeft(op : int, number : Number) : Tensor<T> {
+  internal view fun fromLeft(op : int, number : Number) : Tensor<T> {
     val out = blank<T>(shape)
     __tensor.binary(op, number, null, null, null, data, offset, shape, strides, out.data, out.offset, out.shape, out.strides)
     return out
@@ -479,9 +480,9 @@ class Tensor<T> {
   // Item by item, whether this differs from `other`.
   fun notEqualTo(other : Tensor<T> | Number) : Tensor<bool> => compare(13, other)
   // Of bools, item by item: both true.
-  fun and(other : Tensor<bool>) : Tensor<bool> => compare(14, other)
+  fun and(other : view Tensor<bool>) : Tensor<bool> => compare(14, other)
   // Of bools, item by item: either true.
-  fun or(other : Tensor<bool>) : Tensor<bool> => compare(15, other)
+  fun or(other : view Tensor<bool>) : Tensor<bool> => compare(15, other)
   // Of bools, item by item: the other way.
   fun not() : Tensor<bool> => unary<bool>(15, null, null, null)
 
@@ -619,7 +620,7 @@ class Tensor<T> {
   // The matrix product, as numpy's dot: of two vectors a tensor of one item (item() gives it),
   // of a matrix and a vector a vector, of two matrices a matrix. An IllegalArgumentException
   // where the lengths summed over differ.
-  fun dot(other : Tensor<T>, into : Tensor<T>? = null) : Tensor<T> {
+  fun dot(other : view Tensor<T>, into : Tensor<T>? = null) : Tensor<T> {
     if (shape.size == 0 or other.shape.size == 0 or shape.size > 2 or other.shape.size > 2) {
       throw IllegalArgumentException("dot is of vectors and matrices: tensors of one or two axes, not ${__shapeText(shape)} and ${__shapeText(other.shape)}")
     }
@@ -644,7 +645,7 @@ class Tensor<T> {
   }
   // Of a square matrix a: the x for which a.dot(x) is `b` (a vector, or a matrix of several), as
   // floats. An ArithmeticException for a matrix that has no inverse.
-  fun solve(b : Tensor<T>) : Tensor<float> {
+  fun solve(b : view Tensor<T>) : Tensor<float> {
     val out = blank<float>(b.shape)
     __tensor.linear(1, data, offset, shape, strides, b.data, b.offset, b.shape, b.strides, out.data, out.offset, out.shape, out.strides)
     return out
@@ -655,7 +656,7 @@ class Tensor<T> {
   // -- Out --
 
   // Its items in order (the last axis fastest), as a new list.
-  fun toList() : List<T> => flattened().copy().data.toList()
+  view fun toList() : List<T> => flattened().copy().data.toList()
   // A tensor of two axes as a grid: its rows the grid's rows.
   fun toGrid() : Grid<T> {
     if (shape.size != 2) { throw IllegalStateException("a grid is made of a tensor of two axes, not of ${__shapeText(shape)}") }
@@ -744,15 +745,15 @@ fun __broadcast(a : view List<int>, b : view List<int>) : List<int> {
 // -- A number on the left --
 
 // Item by item: the number plus each item (`1 + tensor`), as tensor + number is.
-op <T> Number.+(tensor : Tensor<T>) : Tensor<T> => tensor.fromLeft(0, this)
+op <T> Number.+(tensor : view Tensor<T>) : Tensor<T> => tensor.fromLeft(0, this)
 // Item by item: the number minus each item (`1.0 - tensor`).
-op <T> Number.-(tensor : Tensor<T>) : Tensor<T> => tensor.fromLeft(1, this)
+op <T> Number.-(tensor : view Tensor<T>) : Tensor<T> => tensor.fromLeft(1, this)
 // Item by item: the number times each item (`2.0 * tensor`).
-op <T> Number.*(tensor : Tensor<T>) : Tensor<T> => tensor.fromLeft(2, this)
+op <T> Number.*(tensor : view Tensor<T>) : Tensor<T> => tensor.fromLeft(2, this)
 // Item by item: the number divided by each item (`1.0 / tensor`); whole numbers for ints.
-op <T> Number./(tensor : Tensor<T>) : Tensor<T> => tensor.fromLeft(3, this)
+op <T> Number./(tensor : view Tensor<T>) : Tensor<T> => tensor.fromLeft(3, this)
 // Item by item: what is left of the number divided by each item.
-op <T> Number.%(tensor : Tensor<T>) : Tensor<T> => tensor.fromLeft(4, this)
+op <T> Number.%(tensor : view Tensor<T>) : Tensor<T> => tensor.fromLeft(4, this)
 
 // The list's items as a tensor of one axis, a copy.
 fun <T : Number> view List<T>.toTensor() : Tensor<T> {

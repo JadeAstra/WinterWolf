@@ -6,14 +6,14 @@ class __TlsKeys(val suite : int) {
                       suite == __Tls.ecdheEcdsaAes256CbcSha384 or suite == __Tls.ecdheRsaAes256CbcSha384
   val hashSize : int = sha384 ? 48 : 32
 
-  fun newHash() : Hash => sha384 ? Sha384() as Hash : Sha256() as Hash
-  fun digest(data : Bytes) : Bytes => sha384 ? Sha384.hash(data) : Sha256.hash(data)
+  view fun newHash() : Hash => sha384 ? Sha384() as Hash : Sha256() as Hash
+  view fun digest(data : Bytes) : Bytes => sha384 ? Sha384.hash(data) : Sha256.hash(data)
   val emptyHash : Bytes = digest(Bytes(0))
 
-  fun extract(salt : Bytes?, secret : Bytes) : Bytes => Hkdf.extract(newHash(), secret, salt)
+  view fun extract(salt : Bytes?, secret : Bytes) : Bytes => Hkdf.extract(newHash(), secret, salt)
 
   // HKDF-Expand-Label: the label with "tls13 " in front, and the context.
-  fun expandLabel(secret : Bytes, label : string, context : Bytes, length : int) : Bytes {
+  view fun expandLabel(secret : Bytes, label : string, context : Bytes, length : int) : Bytes {
     val full = ("tls13 " + label).toBytes()
     val info = __TlsWriter().u16(length).u8(full.size).bytes(full).u8(context.size).bytes(context).toBytes()
     return Hkdf.expand(newHash(), secret, info, length)
@@ -28,7 +28,7 @@ class __TlsKeys(val suite : int) {
     return __TlsCipher(chacha ? ChaCha20Poly1305(key) as Aead : AesGcm(key) as Aead, iv)
   }
   // A Finished message's MAC: HMAC with the finished key of `base`.
-  fun finishedMac(base : Bytes, transcriptHash : Bytes) : Bytes =>
+  view fun finishedMac(base : Bytes, transcriptHash : Bytes) : Bytes =>
     Hmac.mac(newHash(), expandLabel(base, "finished", Bytes(0), hashSize), transcriptHash)
   // KeyUpdate's next traffic secret.
   fun nextSecret(secret : Bytes) : Bytes => expandLabel(secret, "traffic upd", Bytes(0), hashSize)
@@ -44,7 +44,7 @@ class __Transcript {
     if (h == null) { held.add(raw) } else { h!!.update(raw) }
   }
   // From here on with this suite's hash.
-  fun start(keys : __TlsKeys) {
+  fun start(keys : view __TlsKeys) {
     if (hash != null) { return }   // begun already, after a HelloRetryRequest
     val h = keys.newHash()
     for (b in held) { h.update(b) }
@@ -52,7 +52,7 @@ class __Transcript {
     hash = h
   }
   // After a HelloRetryRequest: the first ClientHello becomes message_hash, its hash.
-  fun restartWithHash(keys : __TlsKeys) {
+  fun restartWithHash(keys : view __TlsKeys) {
     val h = keys.newHash()
     for (b in held) { h.update(b) }
     val first = h.digest()
@@ -63,7 +63,7 @@ class __Transcript {
     hash = fresh
   }
   // A copy hashed with `keys`' hash from here on, for a PSK binder.
-  fun copyFor(keys : __TlsKeys) : __Transcript {
+  fun copyFor(keys : view __TlsKeys) : __Transcript {
     val t = __Transcript()
     val h = hash
     if (h == null) {
@@ -94,7 +94,7 @@ fun __schemeHash(scheme : int) : Hash => when (scheme) {
 }
 
 // Whether `signature` by `key` with `scheme` is good for `content`.
-fun __verifyScheme(scheme : int, key : PublicKey, content : Bytes, signature : Bytes) : bool {
+fun __verifyScheme(scheme : int, key : view PublicKey, content : Bytes, signature : Bytes) : bool {
   try {
     return when (scheme) {
       __Tls.ecdsaSecp256r1Sha256 -> key is EcPublicKey and (key as EcPublicKey).curve == 256 and (key as EcPublicKey).verify(content, signature, Sha256())
@@ -112,7 +112,7 @@ fun __verifyScheme(scheme : int, key : PublicKey, content : Bytes, signature : B
 }
 
 // The scheme to sign with, of those the peer takes (`offered`), for `key`; null where none fits.
-fun __schemeFor(key : PrivateKey, offered : view List<int>, tls13 : bool) : int? {
+fun __schemeFor(key : view PrivateKey, offered : view List<int>, tls13 : bool) : int? {
   val mine : List<int> = when (key) {
     is EcPrivateKey -> key.curve == 384 ? [__Tls.ecdsaSecp384r1Sha384] : [__Tls.ecdsaSecp256r1Sha256]
     is Ed25519PrivateKey -> [__Tls.ed25519]
@@ -123,7 +123,7 @@ fun __schemeFor(key : PrivateKey, offered : view List<int>, tls13 : bool) : int?
   return mine.firstOrNull { offered.contains(it) }
 }
 
-fun __signScheme(scheme : int, key : PrivateKey, content : Bytes) : Bytes => when (scheme) {
+fun __signScheme(scheme : int, key : view PrivateKey, content : Bytes) : Bytes => when (scheme) {
   __Tls.ecdsaSecp256r1Sha256 -> (key as EcPrivateKey).sign(content, Sha256())
   __Tls.ecdsaSecp384r1Sha384 -> (key as EcPrivateKey).sign(content, Sha384())
   __Tls.ed25519 -> (key as Ed25519PrivateKey).sign(content)
@@ -224,7 +224,7 @@ fun __shareParts(group : int, share : Bytes, kemSize : int) : List<Bytes> {
 
 // The shared secret of a classical exchange with the peer's public bytes; illegal_parameter where
 // they are not a key.
-fun __curveAgree(curve : int, x : X25519PrivateKey?, ec : EcPrivateKey?, peer : Bytes) : Bytes {
+fun __curveAgree(curve : int, x : view X25519PrivateKey?, ec : view EcPrivateKey?, peer : Bytes) : Bytes {
   try {
     if (x != null) {
       if (peer.size != 32) { __fault(__Tls.illegalParameter, "an x25519 share of ${peer.size} bytes") }
@@ -266,7 +266,7 @@ fun __nowMillis() : int => Instant.now().epochMilliseconds
 fun __isIpLiteral(host : string) : bool => IpAddress.parse(host.removeSurrounding("[", "]")) != null
 
 // A certificate refused, as the alert that says so.
-fun __certificateAlert(e : CertificateException) : int {
+fun __certificateAlert(e : view CertificateException) : int {
   val m = e.message ?: ""
   if (m.contains("expired") or m.contains("not good until")) { return __Tls.certificateExpired }
   if (m.contains("no issuer") or m.contains("trusted")) { return __Tls.unknownCa }
@@ -979,7 +979,7 @@ fun __serverHandshake(c : __TlsConnection, o : TlsServerOptions) throws IOExcept
 
 // A ticket for the client to resume with: the session's PSK and suite, sealed with the options'
 // key; the client keeps it, the server keeps nothing.
-fun __sendTicket(c : __TlsConnection, o : TlsServerOptions) throws IOException {
+fun __sendTicket(c : __TlsConnection, o : view TlsServerOptions) throws IOException {
   val keys = c.keys!!
   val nonce = Bytes(1)
   nonce[0] = c.ticketsSent.toByteWrapped()
@@ -1021,7 +1021,7 @@ fun __ticketClientOk(o : TlsServerOptions, chain : view List<Certificate>) : boo
 
 // A ticket's PSK and client chain, where it is this server's, of a suite of `keys`' hash, and has
 // not run out.
-fun __openTicket(o : TlsServerOptions, ticket : Bytes, keys : __TlsKeys) : __TicketState? {
+fun __openTicket(o : view TlsServerOptions, ticket : Bytes, keys : view __TlsKeys) : __TicketState? {
   if (ticket.size < 12 + 16 + 1) { return null }
   val state = o.ticketCipher.open(ticket[0..<12], ticket[12..])
   if (state == null) { return null }

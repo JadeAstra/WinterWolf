@@ -1,0 +1,116 @@
+// view on objects (D195): an object may only be read through a view name, at every level; a
+// method a subclass may replace only reads if written view fun; what other functions change is
+// worked out; getters only read; a private cache field may be changed where only reading; what a
+// body that only reads returns may be made from `this` as it is.
+
+class Engine {
+  var rpm = 0
+  fun rev() { rpm += 100 }
+  view fun loud() : bool => rpm > 3000
+}
+
+class Car(val name : string) {
+  var speed = 0
+  val engine = Engine()
+  val stops : List<string> = []
+  private cache var shown : string? = null
+
+  // A getter only reads: a cache may be kept.
+  val label : string
+    get() {
+      val known = shown
+      if (known != null) { return known }
+      val made = "$name at $speed"
+      shown = made
+      return made
+    }
+  // A getter may hand out `this` in what it returns.
+  val driver : Driver
+    get() => Driver(this)
+  val bad : int
+    get() {
+      speed += 1                    // check: 'speed' is not given a value in a getter, which only reads: this may only be read here (D195)
+      return speed
+    }
+
+  // A method a subclass may replace changes unless written view fun.
+  fun honk() : string => "beep"
+  view fun describe() : string => "$name: ${engine.rpm}"
+  view fun wrong() {
+    speed = 2                       // check: 'speed' is not given a value in a view fun: this may only be read here (D195)
+    engine.rev()                    // check: 'rev' may change engine, reached through this, in a view fun: a method a subclass may replace only reads if written view fun (D195)
+    stops.add("x")                  // check: stops may only be read in a view fun: it is reached through this (D195)
+    println(honk())                 // check: 'honk' may change this in a view fun: a method a subclass may replace only reads if written view fun (D195)
+    println(fast())
+  }
+  // Private: what it does is worked out.
+  private fun fast() : bool => speed > 100
+  private fun bump() { speed += 1 }
+  view fun wrong2() {
+    bump()                          // check: 'bump' may change this in a view fun: it changes what it is called on (D195)
+  }
+}
+
+class Driver(val car : Car) {
+  fun push() { car.speed += 10 }
+}
+
+// An override of a view fun only reads, written or not.
+class Racer(name : string) : Car(name) {
+  override fun describe() : string {
+    speed = 9                       // check: 'speed' is not given a value in 'describe', which only reads as what it overrides does: this may only be read here (D195)
+    return "racer"
+  }
+}
+
+interface Shape {
+  view fun area() : float
+  fun grow()
+}
+
+// Through a view name: read only, at every level.
+fun look(car : view Car, shape : view Shape) {
+  println(car.name)
+  println(car.describe())
+  println(car.engine.loud())
+  car.speed = 1                     // check: car is a view Car, which may only be read through it: 'speed' is not given a value through it; one changed is declared Car (D195)
+  car.engine.rpm = 2                // check: car.engine is a view Engine, as what is read through a view name is: 'rpm' is not given a value through it (D195)
+  car.engine.rev()                  // check: 'rev' may change car.engine, a view Engine, which may only be read through this name: a method a subclass may replace only reads if written view fun (D195)
+  car.stops.add("a")                // check: car.stops is a view List<string>, as what is read through a view name is: it may only be read; toList() makes a copy that can be changed (D195)
+  car.honk()                        // check: 'honk' may change car, a view Car, which may only be read through this name: a method a subclass may replace only reads if written view fun (D195)
+  println(shape.area())
+  shape.grow()                      // check: 'grow' may change shape, a view Shape, which may only be read through this name: a method with no body here counts as changing unless written view fun (D195)
+  car.driver.push()                 // check: 'push' may change car.driver, a view Driver, which may only be read through this name: a method a subclass may replace only reads if written view fun (D195)
+  val mine : Car = car              // check: 'mine' is a Car; it cannot start as a view Car
+  val same : view Car = car
+  println(same.label)
+}
+
+// A view collection's lists are view; the objects it holds are not (Q4).
+fun fleet(cars : view List<Car>, rows : view List<List<Car>>) {
+  cars[0].speed = 5
+  cars[0].engine.rev()
+  rows[0].add(Car("x"))             // check: rows[0] is a view List<Car>, as what is read through a view name is: it may only be read; toList() makes a copy that can be changed (D195)
+}
+
+// Any object passes where view is written; a view one goes only where view is written.
+fun drive(car : Car) { car.speed += 1 }
+fun uses(car : Car, seen : view Car) {
+  look(car, Square())
+  drive(car)
+  drive(seen)                       // check: drive(...) takes a Car for 'car', not a view Car: it may only be read through this name, and so goes only where it is only read, a parameter written view Car (D195)
+  if (seen is open) { drive(seen as open Car) } // check: seen is a view Car, which is never open through it: it may only be read (D195)
+}
+
+class Square : Shape {
+  var side = 1.0
+  override fun area() : float => side * side
+  override fun grow() { side += 1.0 }
+}
+
+// A value is copied wherever it goes: view on one is an error.
+value Spot(val x : int, val y : int)
+fun place(s : view Spot) { }        // check: a value of Spot is copied wherever it goes, so a change to it changes nobody else's: it is not written view; a method that changes it is written mutating (D195)
+
+uses(Car("a"), Car("b"))
+fleet([Car("c")], [[Car("d")]])

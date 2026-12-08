@@ -1567,6 +1567,12 @@ void registerScriptsHere(VM& vm) {
         return Ways::forwardCall(vm, args[0], kind, vm.toStr(args[2], "the member's name"), static_cast<int>(given.size()), given.data());
     });
 
+    // property(handle, member): forward's kind 2 alone, a val of the other side's object read
+    // there by its getter, which only reads (D195): what a proxy's getter calls.
+    def("property", 2, 2, [](VM& vm, int, Value* args) -> Value {
+        return Ways::forwardCall(vm, args[0], Request::Property, vm.toStr(args[1], "the member's name"), 0, nullptr);
+    });
+
     // In a script, as its top level runs: the object its `api` stands for, the program's own.
     def("api", 0, 0, [](VM& vm, int, Value*) -> Value {
         std::shared_ptr<ScriptRun> run = runStarting(vm);

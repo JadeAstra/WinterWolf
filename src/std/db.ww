@@ -91,20 +91,19 @@ abstract class JadeDB {
   }
 
   // The lock every change holds: a subclass holds it too for anything of more than one step
-  // with `file` or `position`.
+  // with `file()` or `position`.
   protected val lock : Lock
     get() => handle.lock
 
   // The file, open to read and write, made if it is not there; opened again after close().
   // Only with `lock` held.
-  protected val file : RandomAccessFile
-    get() throws IOException {
-      val now = handle.opened
-      if (now != null) { return now }
-      val made = handle.file()
-      if (appendMode) { position = made.size() }
-      return made
-    }
+  protected fun file() : RandomAccessFile throws IOException {
+    val now = handle.opened
+    if (now != null) { return now }
+    val made = handle.file()
+    if (appendMode) { position = made.size() }
+    return made
+  }
 
   // Whether the file is there.
   fun exists() : bool => dbFile.exists()
@@ -126,7 +125,7 @@ abstract class JadeDB {
   protected fun appendRecord(writer : () -> unit throws IOException) throws IOException {
     lock.useKey {
       val made = recordOf(writer)
-      val f = file
+      val f = file()
       val end = f.size()
       f.writeAt(end, made)
       position = end + made.size
@@ -140,7 +139,7 @@ abstract class JadeDB {
     require(index >= 0) { "a record's index is 0 or more, not $index" }
     lock.useKey {
       val made = recordOf(writer)
-      file.writeAt(index * recordSize, made)
+      file().writeAt(index * recordSize, made)
       position = (index + 1) * recordSize
       invalidate()
     }
@@ -149,7 +148,7 @@ abstract class JadeDB {
   // Takes every record out: the file left empty.
   protected fun truncate() throws IOException {
     lock.useKey {
-      file.setSize(0)
+      file().setSize(0)
       position = 0
       invalidate()
     }
@@ -161,7 +160,7 @@ abstract class JadeDB {
     lock.useKey {
       val count = recordCount()
       if (index >= 0 and index < count) {
-        val f = file
+        val f = file()
         val after = (count - index - 1) * recordSize
         if (after > 0) { f.writeAt(index * recordSize, f.readAt((index + 1) * recordSize, after)) }
         f.setSize((count - 1) * recordSize)
@@ -175,14 +174,14 @@ abstract class JadeDB {
   protected fun readAllBytes() : Bytes throws IOException {
     return lock.useKey {
       val size = handle.size()
-      size == 0 ? Bytes(0) : file.readAt(0, size)
+      size == 0 ? Bytes(0) : file().readAt(0, size)
     }
   }
 
   // The record at `index`, or null where there is none.
   protected fun readRecordAt(index : int) : Bytes? throws IOException {
     return lock.useKey {
-      index >= 0 and (index + 1) * recordSize <= handle.size() ? file.readAt(index * recordSize, recordSize) : null
+      index >= 0 and (index + 1) * recordSize <= handle.size() ? file().readAt(index * recordSize, recordSize) : null
     }
   }
 
@@ -266,7 +265,7 @@ abstract class JadeDB {
       recordAt += data.size
     } else {
       lock.useKey {
-        val f = file
+        val f = file()
         f.writeAt(position, data)
         position += data.size
       }
@@ -302,8 +301,8 @@ abstract class JadeDB {
   // A value cached { } keeps.
   class Cached<T> {
     private val initializer : () -> T throws IOException
-    private val kept : Atomic<any?> = Atomic(__DbUnset)
-    private val making = Lock()
+    private cache val kept : Atomic<any?> = Atomic(__DbUnset)
+    private cache val making = Lock()
 
     fun init(initializer : () -> T throws IOException) {
       this.initializer = initializer
@@ -378,7 +377,7 @@ class JadeHeap {
   }
 
   // The blob `ref` stands for. An IOException where the file holds no blob of that length there.
-  fun read(ref : BlobRef) : Bytes throws IOException {
+  fun read(ref : view BlobRef) : Bytes throws IOException {
     return handle.lock.useKey {
       val f = handle.file()
       val head = f.readAt(ref.offset, 4)

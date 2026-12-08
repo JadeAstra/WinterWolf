@@ -4,6 +4,7 @@
 // any file is: run, built, kept and imported in the same ways. Each line of what it is made into
 // is the Snippy line it came from, so that errors and tracebacks name the script's own lines.
 
+#include "cache.h"
 #include "compiler.h"
 #include "vm.h"
 
@@ -28,6 +29,15 @@ struct Translator {
     std::unique_ptr<Program> program;
     Value translate = Value::null();
     std::string failure;  // why it could not be loaded, if it could not
+    // As the process ends: the cache's writer may still be writing the program kept for it, which
+    // must not be freed under it (a check that ended at once, as it failed to start).
+    // It only waits, starting nothing more: what is still queued may be the units of a `ww build`
+    // session already freed, kept for no one (waitForKeeping).
+    Translator() = default;
+    Translator(Translator&&) = default;
+    ~Translator() {
+        if (program != nullptr || session != nullptr) waitForKeeping();
+    }
 };
 
 std::mutex translating;

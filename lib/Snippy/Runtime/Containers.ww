@@ -81,7 +81,7 @@ internal fun __pyAt(k : any?, size : int) : int {
 
 // What a slice picks out of `size` items: start, stop, step and how many, as CPython's
 // PySlice_AdjustIndices works them out.
-fun pySliceIndices(s : PySlice, size : int) : List<int> {
+fun pySliceIndices(s : view PySlice, size : int) : List<int> {
   var step = 1
   if (s.step != null) {
     step = pyIndex(s.step)
@@ -300,7 +300,7 @@ fun pyTypeArgRepr(p : any?) : string {
   return "${pyStr(module)}.${pyStr(qualname)}"
 }
 
-fun pyGenericAliasRepr(g : PyGenericAlias) : string {
+fun pyGenericAliasRepr(g : view PyGenericAlias) : string {
   val items = g.argTuple.items
   if (g.kind == 1 and !(items.size == 2 and __pyIsParamExpr(items[0]))) {
     // Callable[[a, b], r], its arguments as annotationlib.type_repr writes them.
@@ -312,7 +312,7 @@ fun pyGenericAliasRepr(g : PyGenericAlias) : string {
 
 fun pyGetSlice(o : any?, lower : any?, upper : any?, step : any?) : any? => pyGetItem(o, PySlice(lower, upper, step))
 
-internal fun __pySliceList(l : view List<any?>, s : PySlice) : List<any?> {
+internal fun __pySliceList(l : view List<any?>, s : view PySlice) : List<any?> {
   val ix = pySliceIndices(s, l.size)
   if (ix[2] == 1) { return l[ix[0]..<(ix[0] + ix[3])] }
   val out : List<any?> = []
@@ -324,7 +324,7 @@ internal fun __pySliceList(l : view List<any?>, s : PySlice) : List<any?> {
   return out
 }
 
-internal fun __pySliceStr(str : string, s : PySlice) : string {
+internal fun __pySliceStr(str : string, s : view PySlice) : string {
   val ix = pySliceIndices(s, str.size)
   if (ix[2] == 1) { return str[ix[0]..<(ix[0] + ix[3])] }
   val sb = StringBuilder()
@@ -336,7 +336,7 @@ internal fun __pySliceStr(str : string, s : PySlice) : string {
   return sb.toString()
 }
 
-internal fun __pySliceBytes(b : Bytes, s : PySlice) : Bytes {
+internal fun __pySliceBytes(b : Bytes, s : view PySlice) : Bytes {
   val ix = pySliceIndices(s, b.size)
   if (ix[2] == 1) { return b[ix[0]..<(ix[0] + ix[3])] }
   val out = Bytes(ix[3])
@@ -438,7 +438,7 @@ fun pySetItem(o : any?, k : any?, v : any?) {
 
 fun pySetSlice(o : any?, lower : any?, upper : any?, step : any?, v : any?) => pySetItem(o, PySlice(lower, upper, step), v)
 
-internal fun __pySetListSlice(l : List<any?>, s : PySlice, v : any?) {
+internal fun __pySetListSlice(l : List<any?>, s : view PySlice, v : any?) {
   val items = v === l ? l.toList() : pyIterable(pyIterSafe(v, "must assign iterable to extended slice"))
   val ix = pySliceIndices(s, l.size)
   if (ix[2] == 1) {
@@ -550,6 +550,12 @@ class PyDictView(val map : PyDict, val kind : int) : PyIdentified() {
 
 // ---- bytearray ----
 
+// A bytearray's bytes exactly: its buffer cut to its length first where it had room.
+internal fun __pyByteArrayBytes(a : PyByteArray) : Bytes {
+  if (a.buffer.size != a.length) { a.buffer = pyBytesPart(a.buffer, 0, a.length) }
+  return a.buffer
+}
+
 // Its bytes in a buffer with room to grow (part 5.3: append() in a loop copies nothing each
 // time), `length` of them its own; `bytes` gives them exactly, the buffer cut to its length
 // where it had room.
@@ -557,10 +563,7 @@ class PyByteArray(initial : Bytes) : PyIdentified() {
   internal var buffer : Bytes = initial
   var length = initial.size
   var bytes : Bytes = Bytes(0)
-    get() {
-      if (buffer.size != length) { buffer = pyBytesPart(buffer, 0, length) }
-      return buffer
-    }
+    get() => __pyByteArrayBytes(this)
     set(value) {
       buffer = value
       length = value.size
@@ -662,7 +665,7 @@ fun pyMatchSeq(subject : any?, count : int, star : int) : view List<any?>? {
 }
 
 // Whether a class is registered as a sequence (collections.abc.Sequence) for match.
-fun pyIsSequenceClass(t : PyType) : bool {
+fun pyIsSequenceClass(t : view PyType) : bool {
   for m in t.mro { if (m.name == "Sequence" and m.module == "collections.abc") { return true } }
   return false
 }
@@ -743,7 +746,7 @@ fun __pyIsParamExpr(x : any?) : bool {
 
 // Callable[args, result]: its arguments' types (a list, or ..., a ParamSpec or a Concatenate) then
 // its result's, as _CallableGenericAlias.__new__ takes them.
-fun pyCallableAlias(origin : PyType, args : any?) : any? {
+fun pyCallableAlias(origin : view PyType, args : any?) : any? {
   if (!(args is PyTuple and (args as PyTuple).items.size == 2)) { throw pyTypeError("Callable must be used as Callable[[arg, ...], result].") }
   val params = (args as PyTuple).items[0]
   val result = (args as PyTuple).items[1]
@@ -877,7 +880,7 @@ fun pyTypeParameters(args : view List<any?>) : any? {
 }
 
 // *tuple[int, ...]: the alias unpacked, as a starred alias in a subscript or a tuple makes it.
-internal fun __pyStarredAlias(g : PyGenericAlias) : PyGenericAlias {
+internal fun __pyStarredAlias(g : view PyGenericAlias) : PyGenericAlias {
   val s = PyGenericAlias(g.origin, g.argTuple)
   s.unpacked = true
   return s

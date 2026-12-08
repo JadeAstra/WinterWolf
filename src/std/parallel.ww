@@ -36,15 +36,20 @@ fun <T> __parallelEach(items : view List<T>, action : (T) -> unit) {
 
 // A list's items for every core to work on at once, from parallelStream(): the items
 // themselves, not copies. map, filter and the like give a new stream; toList() and the totals end one.
+// Made from a view list, it is a view stream, which only looks: replaceAll is not called through
+// it, and forEach gives items of values that may only be read (D195).
 class ParallelStream<T> {
   private val items : view List<T>
+  // The same list, where the stream was made from one that may be changed: what replaceAll writes.
+  private val changing : List<T>?
 
-  fun init(source : view List<T>) {
+  internal fun init(source : view List<T>, changing : List<T>? = null) {
     this.items = source
+    this.changing = changing
   }
 
   // Runs the action on every item, the items dealt out to the cores.
-  fun forEach(action : (T) -> unit) {
+  view fun forEach(action : (T) -> unit) {
     __parallel.run(items, action, false)
   }
 
@@ -52,21 +57,23 @@ class ParallelStream<T> {
   // of a list of values is where its result goes: balls.parallelStream().replaceAll { it.moved() }
   // builds each new ball where the old one was, with nothing made on the side.
   fun replaceAll(transform : (T) -> T) {
-    __parallel.replace(items, transform)
+    // Called through a stream that may be changed, which only an open list makes.
+    val list = changing ?: throw IllegalStateException("this stream was made from a list that may only be read")
+    __parallel.replace(list, transform)
   }
 
   // What the function gives for each item, in the order of the items, as a stream to go on from.
-  fun <R> map(transform : (T) -> R) : ParallelStream<R> => ParallelStream<R>(__parallel.run(items, transform, true))
+  view fun <R> map(transform : (T) -> R) : ParallelStream<R> => ParallelStream<R>(__parallel.run(items, transform, true))
 
   // What the function gives for each item, the nulls left out, in the order of the items, as a
   // stream to go on from.
-  fun <R> mapNotNull(transform : (T) -> R?) : ParallelStream<R> {
+  view fun <R> mapNotNull(transform : (T) -> R?) : ParallelStream<R> {
     val made : List<R?> = __parallel.run(items, transform, true)
     return ParallelStream(made.filterNotNull())
   }
 
   // The items for which the condition holds.
-  fun filter(predicate : (T) -> bool) : ParallelStream<T> {
+  view fun filter(predicate : (T) -> bool) : ParallelStream<T> {
     val keep : List<bool> = __parallel.run(items, predicate, true)
     val out : List<T> = []
     for index in 0..<items.size {
@@ -76,52 +83,52 @@ class ParallelStream<T> {
   }
 
   // How many items there are.
-  fun count() : int => items.size
+  view fun count() : int => items.size
   // How many items `predicate` is true for, each tested on one of the cores.
-  fun count(predicate : (T) -> bool) : int => tests(predicate).count { it }
+  view fun count(predicate : (T) -> bool) : int => tests(predicate).count { it }
   // Whether `predicate` is true for any item; every item is tested, on the cores. False when
   // there are none.
-  fun any(predicate : (T) -> bool) : bool => tests(predicate).any { it }
+  view fun any(predicate : (T) -> bool) : bool => tests(predicate).any { it }
   // Whether `predicate` is true for every item; every item is tested, on the cores. True when
   // there are none.
-  fun all(predicate : (T) -> bool) : bool => tests(predicate).all { it }
+  view fun all(predicate : (T) -> bool) : bool => tests(predicate).all { it }
   // Whether `predicate` is true for no item; every item is tested, on the cores. True when there
   // are none.
-  fun none(predicate : (T) -> bool) : bool => !tests(predicate).any { it }
+  view fun none(predicate : (T) -> bool) : bool => !tests(predicate).any { it }
 
   private fun tests(predicate : (T) -> bool) : List<bool> => __parallel.run(items, predicate, true)
 
   // The total of what `selector` gives for each item, each worked out on one of the cores; for
   // none, a zero of the kind `selector` gives, 0 or 0.0.
-  fun <R : Number> sumOf(selector : (T) -> R) : R {
+  view fun <R : Number> sumOf(selector : (T) -> R) : R {
     val total : Number = (__parallel.run(items, selector, true) as List<R>).sum()
     return total is R ? total as R : total.toFloat() as R
   }
   // The largest of what `selector` gives for each item, each worked out on one of the cores:
   // NoSuchElementException when there are none.
-  fun <R> maxOf(selector : (T) -> R) : R => (__parallel.run(items, selector, true) as List<R>).max()
+  view fun <R> maxOf(selector : (T) -> R) : R => (__parallel.run(items, selector, true) as List<R>).max()
   // The smallest of what `selector` gives for each item, each worked out on one of the cores:
   // NoSuchElementException when there are none.
-  fun <R> minOf(selector : (T) -> R) : R => (__parallel.run(items, selector, true) as List<R>).min()
+  view fun <R> minOf(selector : (T) -> R) : R => (__parallel.run(items, selector, true) as List<R>).min()
   // The total of the items, which have to be numbers (ClassCastException otherwise); 0 for
   // none.
-  fun sum() : any? => (items as List<Number>).sum()
+  view fun sum() : any? => (items as List<Number>).sum()
   // The largest item, in natural order: NoSuchElementException when there are none.
-  fun max() : T => items.max()
+  view fun max() : T => items.max()
   // The smallest item, in natural order: NoSuchElementException when there are none.
-  fun min() : T => items.min()
+  view fun min() : T => items.min()
 
   // The items as a list: after map or filter, what they came to.
-  fun toList() : List<T> => items.toList()
+  view fun toList() : List<T> => items.toList()
   // The items as a new set, each once, in the order they first come.
-  fun toSet() : Set<T> => Set(items)
+  view fun toSet() : Set<T> => Set(items)
   // The items in their natural order, as a new list.
-  fun sorted() : List<T> => items.sorted()
+  view fun sorted() : List<T> => items.sorted()
   // The items as text, `separator` between each two: [3, 1].parallelStream().join() is "3, 1".
-  fun join(separator : string = ", ") : string => items.join(separator)
+  view fun join(separator : string = ", ") : string => items.join(separator)
 
   // What the function gives for each item, every list of them joined into one, in order.
-  fun <R> flatMap(transform : (T) -> List<R>) : ParallelStream<R> {
+  view fun <R> flatMap(transform : (T) -> List<R>) : ParallelStream<R> {
     val made : List<List<R>> = __parallel.run(items, transform, true)
     return ParallelStream(made.flatten())
   }
@@ -129,7 +136,7 @@ class ParallelStream<T> {
   // One answer from every item, as on a list: the items combined two at a time, each core's
   // share on its own, then the cores' answers. `operation` has to give the same whichever way
   // its operands are grouped, as + and max do.
-  fun reduce(operation : (T, T) -> T) : T {
+  view fun reduce(operation : (T, T) -> T) : T {
     if (items.isEmpty()) { throw UnsupportedOperationException("an empty stream cannot be reduced") }
     val parts : List<List<T>> = __parallel.gather(items, {
       val part : List<T> = []
@@ -147,7 +154,7 @@ class ParallelStream<T> {
   //     into = { val counts : Map<string, int> = {:}; counts },
   //     each = { counts, word -> counts[word] = (counts[word] ?: 0) + 1 },
   //     merge = { a, b -> for ((word, n) in b) { a[word] = (a[word] ?: 0) + n } })
-  fun <R> gather(into : () -> R, each : (R, T) -> unit, merge : (R, R) -> unit) : R {
+  view fun <R> gather(into : () -> R, each : (R, T) -> unit, merge : (R, R) -> unit) : R {
     val parts : List<R> = __parallel.gather(items, into, each)
     val first = parts[0]
     for (i in 1..<parts.size) { merge(first, parts[i]) }
@@ -157,7 +164,10 @@ class ParallelStream<T> {
 
 // A stream of the list's items for the cores to work on, the items themselves: what forEach
 // does to them it does to the list's.
-fun <T> view List<T>.parallelStream() : ParallelStream<T> => ParallelStream(this)
+fun <T> List<T>.parallelStream() : ParallelStream<T> => ParallelStream(this, this)
+// The same for a list that may only be read: a stream that only looks, whose forEach gives items
+// of values that may only be read and which has no replaceAll (D195).
+fun <T> view List<T>.parallelStream() : view ParallelStream<T> => ParallelStream(this)
 // A stream of the range's numbers, in order, for the cores to work on.
 fun Range.parallelStream() : ParallelStream<int> => ParallelStream(this.toList())
 
@@ -230,7 +240,7 @@ class ListSpan<T> {
   internal var ended = false
 
   // Made only by splitAt: two views can never overlap.
-  fun init(key : __ViewKey, list : List<T>, start : int, size : int) {
+  fun init(key : view __ViewKey, list : List<T>, start : int, size : int) {
     this.list = list
     this.start = start
     this.size = size
@@ -278,7 +288,7 @@ class ListSpan<T> {
   }
 
   // The view's items, copied into a new list.
-  fun toList() : List<T> => List(size) { this[it] }
+  view fun toList() : List<T> => List(size) { this[it] }
   // For a for: the view's items, copied into a list first.
   fun iterator() : List<T> => toList()
   // The view's items written as a list: [1, 2].
@@ -360,7 +370,7 @@ class SharedMap<K, V> {
   }
 
   // A copy of what it holds now, an ordinary map.
-  fun toMap() : Map<K, V> => __parallel.sharedCopy(entries) as open Map<K, V>
+  view fun toMap() : Map<K, V> => __parallel.sharedCopy(entries) as open Map<K, V>
   // What it holds now, written as a map: {"x": 1}.
   override fun toString() : string => "${toMap()}"
 }
@@ -380,7 +390,7 @@ class SharedSet<T> {
   val size : int
     get() => __parallel.sharedSize(entries)
   // A copy of what it holds now, an ordinary set.
-  fun toSet() : Set<T> => Set((__parallel.sharedCopy(entries) as Map<T, bool>).keys)
+  view fun toSet() : Set<T> => Set((__parallel.sharedCopy(entries) as Map<T, bool>).keys)
   // What it holds now, written as a set: {1, 2}.
   override fun toString() : string => "${toSet()}"
 }

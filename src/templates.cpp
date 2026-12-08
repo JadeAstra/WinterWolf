@@ -5,6 +5,7 @@
 // template's line of the same number; its columns are mapped back to the template's (lexer.h,
 // setPositionMap), so that an error names the template's own line and column.
 
+#include "cache.h"
 #include "compiler.h"
 #include "vm.h"
 
@@ -30,6 +31,15 @@ struct TemplateTranslator {
     std::unique_ptr<Program> program;
     Value translate = Value::null();
     std::string failure;
+    // As the process ends: the cache's writer may still be writing the program kept for it, which
+    // must not be freed under it (a check that ended at once, as the translator failed to start).
+    // It only waits, starting nothing more: what is still queued may be the units of a `ww build`
+    // session already freed, kept for no one (waitForKeeping).
+    TemplateTranslator() = default;
+    TemplateTranslator(TemplateTranslator&&) = default;
+    ~TemplateTranslator() {
+        if (program != nullptr || session != nullptr) waitForKeeping();
+    }
 };
 
 std::mutex& translating() {

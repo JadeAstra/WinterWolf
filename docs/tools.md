@@ -74,7 +74,9 @@ Code written before D193, with `open List<int>` and `toOpenList()`, is brought u
 like made `toList()`, and `view` written where code only reads what it is given or hands out
 what its class keeps. Where a call still does not fit, `ww check` with `WW_VIEW_FIXES=<file>`
 set writes down each written type that, made `view`, would let it fit, each cast whose result
-is changed (`as open List<int>`, D194), and each `view` that stops a change;
+is changed (`as open List<int>`, D194), each `view` that stops a change, and each method
+whose body, and every override's, only reads, where `view fun` would let it be called through
+a view name or from a getter (D195);
 `ww tools/convert/open-to-view.ww --fixes <file>` puts in or takes out the word. With
 `WW_VIEW_NOADD` set as well, only the last two are written down.
 

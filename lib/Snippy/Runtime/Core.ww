@@ -61,8 +61,8 @@ internal var __pyNextId = 0x7f3a00001000
 
 // The numbers id() gives: an object of this library keeps its own.
 abstract class PyIdentified {
-  var pyId = 0
-  fun identity() : int {
+  private cache var pyId = 0
+  view fun identity() : int {
     if (pyId == 0) {
       __pyNextId += 16
       pyId = __pyNextId
@@ -72,6 +72,11 @@ abstract class PyIdentified {
 }
 
 // ---- Objects and types ----
+
+// What the dict getters of an object and a type give: made (or completed) as first asked for,
+// which only this library sees.
+internal fun __pyDictOf(o : PyObject) : PyDict? => o.toDict()
+internal fun __pyTypeDict(t : PyType) : Map<string, any?> => t.readyDict()
 
 // The names an object's attributes have, in the order they were given (the Snippy speed plan,
 // part 4, as CPython's split dicts): the objects of a class that were given the same names in the
@@ -88,7 +93,7 @@ class PyShape(val names : view List<string>, root : PyShape?) {
   var count = 0
 
   // Where `name` is, or -1.
-  fun find(name : string) : int {
+  view fun find(name : string) : int {
     val p = places
     if (p !== null) { return p!![name, default = -1] }
     val n = names.size
@@ -142,10 +147,7 @@ class PyObject(var cls : PyType) : PyIdentified() {
   var vals : List<any?>? = null
   private var own : PyDict? = null
   var dict : PyDict?
-    get() {
-      if (shape !== null) { toDict() }
-      return own
-    }
+    get() => __pyDictOf(this)   // its attributes moved there first, where they are in its layout
     set(d) {
       shape = null
       vals = null
@@ -243,16 +245,17 @@ class PyObject(var cls : PyType) : PyIdentified() {
     cls = t
   }
 
-  // Its attributes moved from its layout to a dict of its own.
-  fun toDict() {
+  // Its attributes moved from its layout to a dict of its own; that dict.
+  fun toDict() : PyDict? {
     val s = shape
-    if (s === null) { return }
+    if (s === null) { return own }
     val d = PyDict()
     val l = vals
     for i in 0..<s!!.names.size { d.setStr(s!!.names[i], l!![i]) }
     shape = null
     vals = null
     own = d
+    return d
   }
 
   // Python's hash and ==, so that an object is a key of a dict and a member of a set as in Python.
@@ -277,10 +280,12 @@ class PyType(var name : string, var qualname : string, var module : string) : Py
   private var waiting : List<any?>? = null
   private var waitingValues : List<any?>? = null
   val dict : Map<string, any?>
-    get() {
-      if (waiting != null) { giveWaiting() }
-      return own
-    }
+    get() => __pyTypeDict(this)   // what is waiting given to it first
+  // Its dict, what is waiting given to it first.
+  internal fun readyDict() : Map<string, any?> {
+    if (waiting != null) { giveWaiting() }
+    return own
+  }
   var metaclass : PyType? = null
   // The layout its objects start with (the Snippy speed plan, part 4).
   val rootShape : PyShape = PyShape(__pyNoNames, null)
@@ -367,7 +372,7 @@ class PyType(var name : string, var qualname : string, var module : string) : Py
   }
 
   // Whether it is `other` or a class under it.
-  fun isSubtype(other : PyType) : bool {
+  view fun isSubtype(other : view PyType) : bool {
     if (this === other) { return true }
     for t in mro { if (t === other) { return true } }
     return false
@@ -492,7 +497,7 @@ abstract class PyFunction(val spec : PySpec, var defaults : view List<any?>?, va
   override fun callv(args : List<any?>, kwnames : view List<string>?) : any? => invoke(pyBind(this, args, kwnames))
 
   // A call of `count` positional arguments that the body takes as they are (defaults after them).
-  fun direct(count : int) : bool {
+  view fun direct(count : int) : bool {
     if (!spec.simple or count > spec.positional) { return false }
     if (count == spec.positional) { return true }
     val d = defaults
@@ -500,7 +505,7 @@ abstract class PyFunction(val spec : PySpec, var defaults : view List<any?>?, va
   }
 
   // The positional arguments `given`, the defaults filling the rest.
-  fun filled(given : List<any?>) : List<any?> {
+  view fun filled(given : List<any?>) : List<any?> {
     if (given.size == spec.positional) { return given }
     val out : List<any?> = given.toList()
     val d = defaults!!
@@ -610,7 +615,7 @@ class PyBoundBuiltin(val self : any?, val name : string) : PyCallable() {
 }
 
 // The value an object of a class made from a builtin stands for: its own, for the builtin's methods.
-fun pyBuiltinSelf(o : any?, owner : PyType) : any? {
+fun pyBuiltinSelf(o : any?, owner : view PyType) : any? {
   if (o is PyObject and (o as PyObject).cls.layout >= 2) { return (o as PyObject).value }
   return o
 }
@@ -619,7 +624,7 @@ fun pyBuiltinSelf(o : any?, owner : PyType) : any? {
 
 // The parameters' values for a call of `f` with `args` (the last kwnames.size by keyword), as
 // Python binds them, with its messages for what does not fit.
-fun pyBind(f : PyFunction, args : List<any?>, kwnames : view List<string>?) : List<any?> {
+fun pyBind(f : view PyFunction, args : List<any?>, kwnames : view List<string>?) : List<any?> {
   val sp = f.spec
   val nkw = kwnames == null ? 0 : kwnames!!.size
   val npos = args.size - nkw
@@ -724,7 +729,7 @@ fun pyBind(f : PyFunction, args : List<any?>, kwnames : view List<string>?) : Li
 // for seven, which makes each message's name and three lists; 2026-12-02: keyword-only ones too,
 // g(i, c=3) 1.2 us, 42 times CPython's); null for anything else, which pyBind then works through
 // for its message.
-internal fun __pyBindKeywords(f : PyFunction, args : view List<any?>, kwnames : view List<string>, npos : int) : List<any?>? {
+internal fun __pyBindKeywords(f : view PyFunction, args : view List<any?>, kwnames : view List<string>, npos : int) : List<any?>? {
   val sp = f.spec
   val positional = sp.positional
   val total = positional + sp.kwonly
@@ -920,7 +925,7 @@ internal fun __pyKwRun(site : PyKwSite, fn : PyFunction, shift : int, self : any
   }
 }
 
-internal inline fun __pyKwPick(site : PyKwSite, i : int, a0 : any?, a1 : any?, a2 : any?, a3 : any?, self : any?) : any? {
+internal inline fun __pyKwPick(site : view PyKwSite, i : int, a0 : any?, a1 : any?, a2 : any?, a3 : any?, self : any?) : any? {
   val k = site.from[i]
   return when (k) {
     0 -> a0
@@ -1193,7 +1198,7 @@ fun pyImportFile(m : PyModule) : any? {
 }
 
 // A module of this library's (math, sys...), by its name.
-fun pyImport(name : string, level : int, from : PyModule) : any? {
+fun pyImport(name : string, level : int, from : view PyModule) : any? {
   if (level > 0) { throw pyError(pyImportErrorType, "attempted relative import with no known parent package") }
   val had = pyModules.get(name, pyUnbound)
   if (had !== pyUnbound) { return had }

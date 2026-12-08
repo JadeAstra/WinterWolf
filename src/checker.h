@@ -111,6 +111,9 @@ public:
     void skipBodiesOf(const std::string& fileKey, std::string inPlaceFacts);
     void checkBodiesOf(const std::string& fileKey);
     std::string inPlaceFacts(const std::string& fileKey);
+    // While the standard library is compiled to be attached: its facts say, for every function
+    // with a body, whether it only reads (D195), so that programs need not check those bodies.
+    void factsSayReads(bool all);
     // What other files can learn of a file's functions only from their bodies: the result
     // types not written, and the lambda parameters run there and then. With the file's text
     // outside those bodies it makes the file's summary (D145).

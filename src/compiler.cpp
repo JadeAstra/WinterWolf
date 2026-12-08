@@ -2635,7 +2635,7 @@ private:
         if (chosen == nullptr) return name;
         if (chosen->isStatic) return name + signatureText(*chosen);  // chosen among the class's own
         if (const TypeAnnotation* receiver = session_.checker->extensionReceiver(*chosen))
-            return name + "[" + annotationText(*receiver) + "]" + signatureText(*chosen) + kLibraryMark +
+            return name + "[" + receiverText(*receiver) + "]" + signatureText(*chosen) + kLibraryMark +
                    session_.checker->extensionLibraryKey(*chosen);
         // Chosen among several forms the receiver has: every class it can be keeps each of them
         // under the name with its signature.
@@ -5087,7 +5087,7 @@ private:
         FunctionProto& proto = *fs_->proto->protos.back();
         markForm(proto, fn);
         // With its library's (G31, D188): two libraries' are two, each found where it is in reach.
-        proto.signature = "[" + annotationText(s.receiverType) + "]" + proto.signature + kLibraryMark + libraryKey(ns_, fileKey_, s.visibility);
+        proto.signature = "[" + receiverText(s.receiverType) + "]" + proto.signature + kLibraryMark + libraryKey(ns_, fileKey_, s.visibility);
         proto.noteLibrary();
         emit(Op::Extension);
         emitU16(stringConstant(fn.name));
@@ -9133,6 +9133,12 @@ std::string annotationText(const TypeAnnotation& t, const std::vector<TypeParam>
     return t.nullable ? text + "?" : text;
 }
 
+// An extension's receiver as its name is made from it: `view List<T>` and `List<T>` are two
+// forms, the open one taken where both fit (D195, Q10).
+std::string receiverText(const TypeAnnotation& t, const std::vector<TypeParam>* own) {
+    return (t.isView ? "view " : "") + annotationText(t, own);
+}
+
 std::string signatureText(const FunctionDecl& fn) {
     std::string text = "(";
     for (size_t i = 0; i < fn.params.size(); i++) {
@@ -10034,7 +10040,10 @@ std::string CompilerSession::preludeImage() {
     numberNames(slotKeys, libraries);
     std::string head;
     std::vector<const FunctionProto*> protos;
-    if (!unitImage(ToKeep{"<prelude>", {"<prelude>"}, {0}}, slotKeys, libraries, head, protos)) return {};
+    checker->factsSayReads(true);
+    const bool made = unitImage(ToKeep{"<prelude>", {"<prelude>"}, {0}}, slotKeys, libraries, head, protos);
+    checker->factsSayReads(false);
+    if (!made) return {};
     std::string image;
     putU32(image, 1);  // the form of what follows
     image += std::to_string(textHash(preludeSource())) + "\n";

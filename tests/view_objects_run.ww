@@ -1,0 +1,91 @@
+// view on objects (D195), as a program runs: a view name reads the object it names; a getter
+// and a view fun only read, and may keep a private cache; a lazy val is made once; what a
+// getter returns may be made from `this`; a view list's parallel stream only looks (its
+// forEach may change the objects it holds), an open list's changes the list's items.
+class Engine {
+  var rpm = 0
+  fun rev() { rpm += 1000 }
+  view fun loud() : bool => rpm > 3000
+}
+
+class Car(val name : string) {
+  var speed = 0
+  val engine = Engine()
+  private cache var shown : string? = null
+  private cache var made = 0
+  // A getter that keeps what it made, until the car changes.
+  val label : string
+    get() {
+      val known = shown
+      if (known != null) { return known }
+      made += 1
+      val text = "$name at $speed"
+      shown = text
+      return text
+    }
+  val labelsMade : int
+    get() => made
+  fun drive(by : int) {
+    speed += by
+    shown = null
+  }
+  // Made from `this` as it is, given out by a getter.
+  val driver : Driver
+    get() => Driver(this)
+  // Made the first time it is read, then kept.
+  lazy val plate : string = run {
+    made += 100
+    name.upper() + "-1"
+  }
+  view fun describe() : string => "$name: ${engine.rpm} rpm"
+}
+
+class Driver(val car : Car) {
+  fun push() { car.drive(10) }
+}
+
+fun show(car : view Car) : string => car.describe() + ", " + car.label + ", loud " + car.engine.loud()
+
+val car = Car("mini")
+println(car.label, car.label, car.labelsMade)          // expect: mini at 0 mini at 0 1
+car.drive(5)
+println(car.label, car.labelsMade)                     // expect: mini at 5 2
+car.engine.rev()
+println(show(car))                                     // expect: mini: 1000 rpm, mini at 5, loud false
+car.driver.push()
+println(car.speed, car.label)                          // expect: 15 mini at 15
+println(car.plate, car.plate, car.labelsMade)          // expect: MINI-1 MINI-1 103
+
+// A view name: is open says it is not open through it; the object is the same one.
+val seen : view Car = car
+val held : any? = car
+println(seen.speed, held is open, held is Car)         // expect: 15 true true
+
+// A view list of objects: its stream only looks, and forEach may change the objects it holds.
+class Dot(var x : float) { fun move() { x += 1.0 } }
+fun moveAll(dots : view List<Dot>) : float {
+  dots.parallelStream().forEach { it.move() }
+  return dots.parallelStream().map { it.x }.toList().sum() as float
+}
+val dots : List<Dot> = []
+for (i in 0 ..< 1000) { dots.add(Dot(0.0)) }
+println(moveAll(dots), dots[0].x, dots[999].x)         // expect: 1000.0 1.0 1.0
+
+// An open list of values: the stream changes the list's own items.
+value Ball(var x : float) {
+  mutating fun move() { x += 1.0 }
+  fun moved() : Ball => Ball(x + 10.0)
+}
+val balls : List<Ball> = []
+for (i in 0 ..< 1000) { balls.add(Ball(0.0)) }
+balls.parallelStream().forEach { it.move() }
+balls.parallelStream().replaceAll { it.moved() }
+println(balls[0].x, balls[999].x)                      // expect: 11.0 11.0
+fun total(all : view List<Ball>) : float => all.parallelStream().map { it.x }.toList().sum() as float
+println(total(balls))                                  // expect: 11000.0
+
+// A StringBuilder keeps what toString joined as its cache: toString only reads it.
+val sb = StringBuilder()
+sb.append("a").append(1)
+val sbSeen : view StringBuilder = sb
+println(sbSeen.toString(), sbSeen.toString().size)     // expect: a1 2
