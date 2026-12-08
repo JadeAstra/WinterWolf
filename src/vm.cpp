@@ -1065,6 +1065,22 @@ ObjString* VM::missedName(const ObjClass* cls, ObjString* name, Value target, bo
     return found;
 }
 
+// The class's private member of `name`'s text where the code running may use it, else null, and
+// no throw: asked before an extension of the name, which would otherwise win over the class's own
+// member for an object that is not `this` (o-private-extension-order). Kept off the path of a
+// class with nothing restricted, and of a name no class has a private one of.
+ObjString* VM::usablePrivate(const ObjClass* cls, const ObjString* name, Value target, bool write) const {
+    if (cls == nullptr || (name->restricted & (8 | 16)) != 16 || cls->accessMarks.size() == 0 || frameCount_ == 0) return nullptr;
+    ObjString* const found = privateLike(cls, name);
+    if (found == nullptr) return nullptr;
+    const CallFrame& frame = frames_[frameCount_ - 1];
+    const FunctionProto* proto = frame.closure->proto;
+    if (accessDenied(target, found, proto, write) &&
+        (proto->rights.empty() || frame.ip == nullptr || !rightsAllow(target, found, proto, frame.ip, write)))
+        return nullptr;
+    return found;
+}
+
 ObjString* VM::newString(std::string s) {
     account(s.size());
     return alloc<ObjString>(std::move(s));
@@ -3098,6 +3114,8 @@ bool VM::invoke(ObjString* name, int argc, bool trailing) {
                     return trailing ? callValueTrailing(callee, argc) : callValue(callee, argc);
                 }
             }
+            if (ObjString* own = usablePrivate(instance->cls, name, receiver, false))  // o-private-extension-order
+                return invoke(own, argc, trailing);
             // What an extend brought to the class (D33).
             if (const Value* method = instance->cls->extendMethod(name)) {
                 if (trailing) callTrailing(asClosure(*method), argc);
@@ -3151,6 +3169,8 @@ bool VM::invoke(ObjString* name, int argc, bool trailing) {
                 sp_[-argc - 1] = callee;
                 return trailing ? callValueTrailing(callee, argc) : callValue(callee, argc);
             }
+            if (ObjString* own = usablePrivate(box->cls, name, receiver, false))  // o-private-extension-order
+                return invoke(own, argc, trailing);
             // What an extend brought the value's type (D33, D186).
             if (const Value* method = box->cls->extendMethod(name)) {
                 if (trailing) callTrailing(asClosure(*method), argc);
@@ -3475,6 +3495,7 @@ Value VM::getProperty(Value obj, ObjString* name) {
                 if (instance->cls->setters.find(name) != nullptr)
                     throw runtimeError(Thrown::IllegalStateException, "property '" + name->utf8() + "' of " + instance->cls->name->utf8() +
                                        " cannot be read: it has no getter");
+                if (ObjString* own = usablePrivate(instance->cls, name, obj, false)) return getProperty(obj, own);  // o-private-extension-order
                 if (const Value* extension = findExtension(obj, name))
                     return Value::object(alloc<ObjBoundMethod>(obj, asClosure(*extension)));
                 if (const Value* getter = instance->cls->extendGetter(name)) return callWithReceiver(obj, asClosure(*getter));  // D33
@@ -3504,6 +3525,7 @@ Value VM::getProperty(Value obj, ObjString* name) {
                 if (const Value* method = box->cls->methods.find(name))
                     return Value::object(alloc<ObjBoundMethod>(obj, asClosure(*method)));
                 if (const Value* getter = box->cls->getters.find(name)) return callWithReceiver(obj, asClosure(*getter));
+                if (ObjString* own = usablePrivate(box->cls, name, obj, false)) return getProperty(obj, own);  // o-private-extension-order
                 if (const Value* extension = findExtension(obj, name))
                     return Value::object(alloc<ObjBoundMethod>(obj, asClosure(*extension)));
                 if (const Value* getter = box->cls->extendGetter(name)) return callWithReceiver(obj, asClosure(*getter));  // D33
@@ -6441,7 +6463,9 @@ void VM::cacheExtension(const FunctionProto& caller, const Value& receiver, cons
     // hashCode, any?.hashCode's after a collection was due there once, and a negative hash came back with its bits turned.)
     if (coreId_ != 0 || instance->core != 0 || cls->callId == 0 || cls->methods.find(name) != nullptr || cls->declaredIndex.find(name) != nullptr ||
         cls->getters.find(name) != nullptr ||
-        cls->extendMethod(name) != nullptr || cls->extendGetter(name) != nullptr || cls->extendField(name) != nullptr)
+        cls->extendMethod(name) != nullptr || cls->extendGetter(name) != nullptr || cls->extendField(name) != nullptr ||
+        // A private member of the text: some code finds it, other code the extension (o-private-extension-order).
+        ((name->restricted & 16) != 0 && cls->accessMarks.size() != 0 && privateLike(cls, name) != nullptr))
         return;
     const Value* extension = findExtension(receiver, name);
     if (extension == nullptr || !extension->isObjType(ObjType::Closure) || asClosure(*extension)->proto->chooser) return;

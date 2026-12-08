@@ -722,6 +722,7 @@ public:
     // kept unit, whose bodies were not checked, reaching another object of its own class; and
     // code that may not, which is then told it is private (accessError).
     ObjString* missedName(const ObjClass* cls, ObjString* name, Value target, bool write);
+    ObjString* usablePrivate(const ObjClass* cls, const ObjString* name, Value target, bool write) const;
     // A private name of the class's that reads as `name`, its own or one it inherits; null where
     // it has none (at once for a text no class has a private name of: ObjString::restricted 16).
     ObjString* privateLike(const ObjClass* cls, const ObjString* name) const;
