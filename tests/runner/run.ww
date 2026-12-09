@@ -72,6 +72,13 @@
 //                         id, client, start and end, exit code, and why it stopped where it did),
 //                         one run's report, live lines, events or facts, or the server's own log
 //                         (its last lines, 200 unless given), and ends
+//   --tunnel <name> <user@host>[:<ssh port>] [<key file>] | --tunnel <name> off
+//                         reaches the server paired as <name> over SSH from now on: its server
+//                         listens on its own computer alone (server.ww --local); the address it
+//                         was paired at (127.0.0.1:<port>) is where the tunnel comes out here.
+//                         Every runner here opens the tunnel where it finds it down and leaves
+//                         it up for the others (the user, 2026-12-09); --tunnel <name> alone
+//                         opens it now, and ends
 //   --state <dir>        where this computer keeps its key and the servers it is paired with
 //                         (%LOCALAPPDATA%\WinterWolf\remote-client unless given)
 //
@@ -79,6 +86,7 @@
 // `<n> passed, <m> failed`, and exits with 1 where anything failed.
 import "engine".*
 import "window".*
+import "machines".*
 
 fun usage(why : string) : int {
   try { Program.errors.println("run.ww: $why") } catch (e : IOException) { }
@@ -121,6 +129,8 @@ var logsOf : string? = null
 val logsAsked : List<string> = []
 val sending : List<FilePath> = []   // 0: the port after the server's
 var clientState = stateFolder("remote-client")
+var tunnelName : string? = null
+val tunnelAsked : List<string> = []
 var bad = ""
 
 val arguments = Program.arguments
@@ -176,6 +186,11 @@ while (i < arguments.size) {
       logsOf = value
       // After the name: a run's id and which of its files, or "server" and how many lines.
       for (f in arguments.drop(i + 2)) { logsAsked.add(f) }
+      i = arguments.size
+    }
+    "--tunnel" -> {
+      tunnelName = value
+      for (f in arguments.drop(i + 2)) { tunnelAsked.add(f) }
       i = arguments.size
     }
     "--send" -> {
@@ -255,6 +270,41 @@ if (logsOf != null) {
   }
 }
 
+// A server's tunnel set, taken off or opened, and nothing else.
+if (tunnelName != null) {
+  try {
+    val server = pairedServers(clientState)[tunnelName!!]
+    if (server == null) { exit(usage("no server is paired as '$tunnelName'")) }
+    var s = server!!
+    if (tunnelAsked.size > 0 and tunnelAsked[0] == "off") {
+      s = RemoteServer(s.name, s.address, s.port, s.certificate)
+      keepServer(clientState, s)
+      println("${s.name}: reached at ${s.address}:${s.port} directly, with no tunnel")
+      exit(0)
+    }
+    if (tunnelAsked.size > 0) {
+      val login = tunnelAsked[0]
+      val at = login.lastIndexOf(":")
+      val sshPort = at > 0 ? (login[at + 1..].toIntOrNull() ?: -1) : 22
+      if (sshPort < 1 or !login.contains("@")) { exit(usage("--tunnel takes <user@host>[:<ssh port>], not $login")) }
+      val key = tunnelAsked.size > 1 ? FilePath(tunnelAsked[1]).absolute.text : null
+      if (key != null and !FilePath(key!!).exists()) { exit(usage("no key at $key")) }
+      if (s.address != "127.0.0.1" and s.address != "localhost") {
+        exit(usage("${s.name} is paired at ${s.address}: a tunnel comes out at 127.0.0.1, so pair it there (through a tunnel opened by hand)"))
+      }
+      s = RemoteServer(s.name, s.address, s.port, s.certificate, Tunnel(at > 0 ? login[..at] : login, sshPort, key))
+      keepServer(clientState, s)
+    }
+    if (s.tunnel == null) { exit(usage("${s.name} has no tunnel: give --tunnel ${s.name} <user@host> [<key file>]")) }
+    val was = listensHere(s.port)
+    openTunnel(s)
+    println("${s.name}: the tunnel to ${s.tunnel!!.login} is up at 127.0.0.1:${s.port}${was ? " (it was already)" : ""}")
+    exit(0)
+  } catch (e : IOException) {
+    exit(usage("${e.message}"))
+  }
+}
+
 // Files sent, and nothing else.
 if (sendTo != null) {
   if (sending.isEmpty()) { exit(usage("--send takes the name of a server paired with, then the files to send")) }
@@ -320,6 +370,7 @@ if (settingsAsked) {
     val m = answer["machine"] as Map<string, any?>
     println("${t.server.name}: ${m["cpu"] ?: "a processor not named"}, ${m["cores"] ?: "?"} cores, ${m["processors"]} threads" +
             (m["mhz"] != null ? ", ${m["mhz"]} of ${m["maxMhz"]} MHz" : ""))
+    if (m["os"] != null) { println("  system:  ${m["os"]}${m["kernel"] != null ? ", kernel ${m["kernel"]}" : ""}") }
     println("  load:    " + (m["load"] != null ? "${m["load"]}%" : m["loadAverage"] != null ? "${m["loadAverage"]} (the last minute's average)" : "not known"))
     println("  memory:  " + (m["memoryMB"] != null ? "${m["freeMB"]} MB free of ${m["memoryMB"]} MB" : "not known"))
     for (g in (m["gpus"] as List<any?>?) ?: []) {
@@ -452,5 +503,6 @@ if (console) {
   exit(ok ? 0 : 1)
 } else {
   showRunner(options(setting, ways), only, snapshot,
-             runAtOnce or snapshot != null ? (stress ? stressSettings : [setting]) : [], report, closeAfter)
+             runAtOnce or snapshot != null ? (stress ? stressSettings : [setting]) : [], report, closeAfter,
+             snapshot == null ? machinesTab(clientState, clientKeys()) : null)
 }

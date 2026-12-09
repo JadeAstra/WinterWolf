@@ -1,0 +1,310 @@
+// The runner window's Machines tab (the user, 2026-12-09: "the test tab shows all machines that
+// it is paired with, I should be able to click on any machine to see stats (os, mem, cpu, video)
+// and view past logs and from the main screen with the machine list, it shows status : ON,
+// RUNNING TEST, HUNG"). Every computer this runner is paired with, asked how it is every half
+// minute; the one chosen shown beside: what it has, its settings, the runs it keeps, and the
+// report of the run chosen or its own log.
+import Jade.*
+import "remote".*
+
+// What a computer is doing, as the list shows it.
+//   ON            its server answers and runs nothing
+//   RUNNING TEST  a run is going there
+//   HUNG          it takes the connection and gives no answer within 20 s, or a run going there
+//                 has said nothing for 15 minutes (a check's own limit is 10)
+//   OFF           no connection at all (switched off, its server not started, or the way to it
+//                 down: for one reached through an SSH tunnel, the tunnel)
+val quietLimit = 15 * 60
+
+data MachineState(val name : string, val status : string, val what : string, val address : string, val checked : string)
+
+fun twoDigits(n : int) : string => n < 10 ? "0$n" : "$n"
+
+// A time the server wrote (Instant.toString), as this computer's clock says it: "12:05", or
+// "Dec 8 12:05" on another day.
+fun localTime(text : any?) : string {
+  if (text == null) { return "" }
+  try {
+    val at = Instant.parse("$text").toLocalDateTime()
+    val today = LocalDateTime.now()
+    val clock = "${twoDigits(at.hour)}:${twoDigits(at.minute)}"
+    if (at.year == today.year and at.month == today.month and at.dayOfMonth == today.dayOfMonth) { return clock }
+    return "${at.year}-${twoDigits(at.month)}-${twoDigits(at.dayOfMonth)} $clock"
+  } catch (e : Exception) {
+    return "$text"
+  }
+}
+
+// How long since a time the server wrote: "12 min", "3 h 5 min".
+fun sinceText(text : any?) : string {
+  if (text == null) { return "" }
+  try {
+    val seconds = Instant.now().epochSeconds - Instant.parse("$text").epochSeconds
+    return minutesText(Math.max(0, seconds))
+  } catch (e : Exception) {
+    return ""
+  }
+}
+fun minutesText(seconds : int) : string {
+  val m = seconds / 60
+  return m < 60 ? "$m min" : "${m / 60} h ${m % 60} min"
+}
+
+// For a server with older code: when its settings were last asked, and what that found where
+// they gave no answer (its hang), by name.
+val olderLock = Lock()
+val olderAsked : Map<string, int> = {:}
+val olderHung : Map<string, string> = {:}
+
+// Where a server is reached: through its SSH tunnel, where it has one.
+fun addressText(s : RemoteServer) : string => s.tunnel != null ? "${s.tunnel!!.login} (SSH tunnel)" : "${s.address}:${s.port}"
+
+// One computer asked how it is: its status and a line of what it is doing.
+fun askState(name : string, server : RemoteServer, keys : Keys) : MachineState {
+  val address = addressText(server)
+  val checked = localTime(Instant.now().toString())
+  fun state(status : string, what : string) : MachineState => MachineState(name, status, what, address, checked)
+  // Its runs going (each a run.json, with "progress" and, from a server that says it,
+  // "quietSeconds"), as one status.
+  fun fromRuns(runs : view List<any?>, older : string) : MachineState {
+    val started = runs.map { it as Map<string, any?> }.filter { it["started"] != null }
+    val waiting = runs.size - started.size
+    val also = (waiting > 0 ? ", $waiting waiting" : "") + older
+    if (started.isEmpty()) { return state("ON", (waiting > 0 ? "$waiting run(s) waiting" : "idle") + older) }
+    val r = started[0]
+    val quiet = r["quietSeconds"] is int ? r["quietSeconds"] as int : 0
+    val progress = r["progress"] != null ? "${r["progress"]}" : "starting"
+    if (quiet >= quietLimit) {
+      return state("HUNG", "run ${r["id"]} has said nothing for ${minutesText(quiet)} ($progress)$also")
+    }
+    return state("RUNNING TEST", "${r["client"] ?: "a runner"}, for ${sinceText(r["started"])}: $progress$also")
+  }
+  try {
+    val status = serverStatus(server, keys)
+    val runs = status["runs"] as List<any?>
+    val up = runs.isEmpty() ? ", up since ${localTime(status["since"])}" : ""
+    val s = fromRuns(runs, "")
+    return s.status == "ON" ? state("ON", s.what + up) : s
+  } catch (e : NotAnswering) {
+    return state("HUNG", e.message ?: "no answer")
+  } catch (e : OlderServer) {
+    // A server not updated yet: its logs say which runs are going (its next run updates it).
+    try {
+      val runs = (serverLogs(server, keys, {"logs": "runs"})["runs"] as List<any?>).filter { (it as Map<string, any?>)["running"] == true }
+      // Its logs are answered apart from the rest; what it does for runs asked too (2026-12-09,
+      // intel: its logs answered, its settings and runs not), where no run is going there.
+      // At most every 5 minutes: an older server writes each settings read to its log (and on
+      // Windows writes its start at sign-in again). One too old to take settings at all refuses
+      // at once, which is no hang.
+      if (runs.isEmpty()) {
+        val now = Instant.now().epochSeconds
+        val due = olderLock.useKey { now - (olderAsked[name] ?: 0) >= 300 }
+        if (due) {
+          var hung : string? = null
+          try {
+            serverSettingsAndMachine(server, keys, {:}, wait = 20.seconds)
+          } catch (e3 : IOException) {
+            val why = e3.message ?: ""
+            if (!why.contains("not something asked") and !why.contains("does not take settings")) {
+              hung = "it answers for its logs, but not for its settings: $why (older server code)"
+            }
+          }
+          olderLock.useKey {
+            olderAsked[name] = now
+            if (hung != null) { olderHung[name] = hung!! } else { olderHung.remove(name) }
+          }
+        }
+        val hung = olderLock.useKey { olderHung[name] }
+        if (hung != null) { return state("HUNG", hung!!) }
+      }
+      return fromRuns(runs, " (older server code: a run there updates it)")
+    } catch (e2 : IOException) {
+      return state("HUNG", "older server code, and its logs gave no answer: ${e2.message}")
+    }
+  } catch (e : IOException) {
+    return state("OFF", e.message ?: "no connection")
+  }
+}
+
+// What a computer has and its settings, as the pane beside the list shows them.
+fun machineText(name : string, state : MachineState?, answer : view Map<string, any?>) : string {
+  val m = answer["machine"] as Map<string, any?>? ?: {:}
+  val s = answer["settings"] as Map<string, any?>? ?: {:}
+  val lines : List<string> = []
+  lines.add(name + (state != null ? ": ${state!!.status}, ${state!!.what}" : ""))
+  lines.add("")
+  lines.add("System:     ${m["os"] ?: "not said (older server code)"}${m["kernel"] != null ? ", kernel ${m["kernel"]}" : ""}")
+  val clock = m["mhz"] != null ? ", ${m["mhz"]} MHz now, ${m["maxMhz"]} at most" : ""
+  lines.add("Processor:  ${m["cpu"] ?: "not named"}, ${m["cores"] ?: "?"} cores, ${m["processors"] ?: "?"} threads$clock")
+  lines.add("Load:       " + (m["load"] != null ? "${m["load"]}%" : m["loadAverage"] != null ? "${m["loadAverage"]} (the last minute's average)" : "not known"))
+  lines.add("Memory:     ${m["freeMB"] ?: "?"} MB free of ${m["memoryMB"] ?: "?"} MB")
+  val gpus = m["gpus"] as List<any?>? ?: []
+  if (gpus.isEmpty()) { lines.add("Video:      not known") }
+  for (g in gpus) {
+    val c = g as Map<string, any?>
+    val more = c["memoryMB"] != null ? ", ${c["usedMB"]} of ${c["memoryMB"]} MB used, ${c["load"]}% busy, ${c["celsius"]} °C" : ""
+    lines.add("Video:      ${c["name"]}$more")
+  }
+  lines.add("Settings:   ${s["parallel"] ?: "?"} checks at once, ${s["gcParallel"] ?: "?"} under GC stress, ${s["memory"] ?: "?"} GB a check, " +
+            "${s["keepStore"] ?: "?"} GB of files kept, ${s["atSignIn"] == true ? "starts at sign-in" : "not started at sign-in"}")
+  return lines.join("\n")
+}
+
+// One kept run as a row of the runs table: its id, who asked, when it started, how it ended, what it ran.
+val runColumns = ["Run", "Asked by", "Started", "Result", "Arguments"]
+fun runRow(m : view Map<string, any?>) : List<string> {
+  val result = m["ended"] != null ? "exit ${m["exit"]}${m["stopped"] == true ? " (stopped)" : ""}, ended ${localTime(m["ended"])}"
+             : m["running"] == true ? (m["started"] != null ? "RUNNING: ${m["progress"] ?: ""}" : "waiting")
+             : (m["started"] != null ? "never ended" : "never started")
+  return ["${m["id"]}", "${m["client"] ?: ""}", localTime(m["started"]), result, (m["arguments"] as List<any?>?)?.join(" ") ?: ""]
+}
+
+// The tab: `folder` where this runner keeps those it is paired with, `keys` its own.
+fun machinesTab(folder : FilePath, keys : Keys) : Component {
+  var states : List<MachineState> = []
+  var chosen : string? = null         // the computer chosen, by name
+  var runs : List<Map<string, any?>> = []
+  var asking = false
+  val list = Table(["Machine", "Status", "Doing", "Address", "Checked"], [])
+  val runsTable = Table(runColumns, [])
+  val infoModel = SharedTextModel("Choose a computer to see what it has and its runs.")
+  val info = TextArea(infoModel)
+  info.readOnly = true
+  val logModel = SharedTextModel("")
+  val log = TextArea(logModel)
+  log.readOnly = true
+  val which = ComboBox(["report", "live", "events"], 0)
+  val note = Label("")
+
+  fun showList() {
+    val keep = chosen
+    list.setRows(states.map { [it.name, it.status, it.what, it.address, it.checked] })
+    list.selected = keep == null ? -1 : states.indexOfFirst { it.name == keep }
+  }
+
+  // Every computer asked at once, each on its own thread; the list brought up to date as each answers.
+  fun askAll() {
+    if (asking) { return }
+    asking = true
+    var servers : Map<string, RemoteServer> = {:}
+    try {
+      servers = pairedServers(folder)
+    } catch (e : IOException) {
+      note.text = "cannot read those paired with: ${e.message}"
+    }
+    val names = servers.keys.sorted()
+    // Those not heard from yet shown as asked.
+    for (n in names) {
+      if (!states.any { it.name == n }) {
+        val s = servers[n]!!
+        states.add(MachineState(n, "…", "asking", addressText(s), ""))
+      }
+    }
+    states = states.filter { it.name in names }.toList()
+    showList()
+    if (names.isEmpty()) {
+      note.text = "Paired with no computer: pair one with run.ww --pair <code> --address <host> --name <name>"
+      asking = false
+      return
+    }
+    var left = names.size
+    for (n in names) {
+      val server = servers[n]!!
+      thread(daemon = true) {
+        val s = askState(n, server, keys)
+        EventLoop.post {
+          val at = states.indexOfFirst { it.name == n }
+          if (at >= 0) { states[at] = s }
+          showList()
+          left -= 1
+          if (left == 0) { asking = false }
+        }
+      }
+    }
+  }
+
+  // The chosen computer's facts and its kept runs, asked on a thread.
+  fun showChosen() {
+    val name = chosen ?: return
+    val server = (try { pairedServers(folder)[name] } catch (e : IOException) { null }) ?: return
+    infoModel.setText("$name: asking…")
+    runsTable.setRows([])
+    logModel.setText("")
+    thread(daemon = true) {
+      var text = ""
+      try {
+        text = machineText(name, states.firstOrNull { it.name == name }, serverSettingsAndMachine(server, keys, {:}))
+      } catch (e : IOException) {
+        text = "$name: what it has could not be asked: ${e.message}"
+      }
+      var got : List<Map<string, any?>> = []
+      var why = ""
+      try {
+        got = (serverLogs(server, keys, {"logs": "runs"})["runs"] as List<any?>).map { (it as Map<string, any?>).toMap() }.toList()
+      } catch (e : IOException) {
+        why = "its runs could not be asked: ${e.message}"
+      }
+      EventLoop.post {
+        if (chosen != name) { return@post }
+        infoModel.setText(text)
+        runs = got
+        runsTable.setRows(got.map { runRow(it) })
+        logModel.setText(why != "" ? why : got.isEmpty() ? "It keeps no runs yet." : "Choose a run to see its report, or press Server log.")
+      }
+    }
+  }
+
+  // A file of the run chosen, or the server's own log, in the pane below.
+  fun showLog(asked : Map<string, any?>) {
+    val name = chosen ?: return
+    val server = (try { pairedServers(folder)[name] } catch (e : IOException) { null }) ?: return
+    logModel.setText("asking…")
+    thread(daemon = true) {
+      var text = ""
+      try {
+        text = "${serverLogs(server, keys, asked)["text"]}"
+        if (text.isEmpty()) { text = "(empty)" }
+      } catch (e : IOException) {
+        text = "could not be asked: ${e.message}"
+      }
+      EventLoop.post { if (chosen == name) { logModel.setText(text) } }
+    }
+  }
+  fun showRunChosen() {
+    val r = runsTable.selected
+    if (r < 0 or r >= runs.size) { return }
+    showLog({"logs": "run", "id": "${runs[r]["id"]}", "what": which.items[Math.max(0, which.selected)]})
+  }
+
+  list.onSelect = { r ->
+    if (r >= 0 and r < states.size and states[r].name != chosen) {
+      chosen = states[r].name
+      showChosen()
+    }
+  }
+  runsTable.onSelect = { r -> showRunChosen() }
+  which.onSelect = { i -> showRunChosen() }
+
+  val buttons = grid {
+    hgap = 8
+    row {
+      cell(button("Check now") { askAll() })
+      cell(button("Refresh chosen") { showChosen() })
+      cell(button("Server log") { showLog({"logs": "server", "lines": 400}) })
+      cell(label("  Run file:"))
+      cell(Component(which).preferredSize(Size(110, 26)))
+      cell(Component(note), fill = Fill.horizontal, weightX = 1.0)
+    }
+  }
+  val right = split(scroll(Component(info)), split(scroll(Component(runsTable)), scroll(Component(log)), vertical = true, ratio = 0.4),
+                    vertical = true, ratio = 0.35)
+  val tab = grid {
+    insets = Insets(10, 10, 10, 10)
+    vgap = 8
+    row { cell(buttons, fill = Fill.horizontal, weightX = 1.0) }
+    row { cell(split(scroll(Component(list)), right, ratio = 0.45), fill = Fill.both, weightX = 1.0, weightY = 1.0) }
+  }
+  askAll()
+  EventLoop.every(30.seconds) { askAll() }
+  return tab
+}

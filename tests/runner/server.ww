@@ -360,7 +360,7 @@ fun machineStats() : Map<string, any?> {
   val missing : List<string> = []
   try {
     if (onWindows) {
-      val script = $$"""$o = Get-CimInstance Win32_OperatingSystem; $p = @(Get-CimInstance Win32_Processor); [pscustomobject]@{cpu = $p[0].Name.Trim(); cores = ($p | Measure-Object NumberOfCores -Sum).Sum; load = [int](($p | Measure-Object LoadPercentage -Average).Average); mhz = $p[0].CurrentClockSpeed; maxMhz = $p[0].MaxClockSpeed; memoryMB = [int]($o.TotalVisibleMemorySize / 1024); freeMB = [int]($o.FreePhysicalMemory / 1024)} | ConvertTo-Json -Compress"""
+      val script = $$"""$o = Get-CimInstance Win32_OperatingSystem; $p = @(Get-CimInstance Win32_Processor); [pscustomobject]@{os = ($o.Caption.Trim() + ' ' + $o.Version); cpu = $p[0].Name.Trim(); cores = ($p | Measure-Object NumberOfCores -Sum).Sum; load = [int](($p | Measure-Object LoadPercentage -Average).Average); mhz = $p[0].CurrentClockSpeed; maxMhz = $p[0].MaxClockSpeed; memoryMB = [int]($o.TotalVisibleMemorySize / 1024); freeMB = [int]($o.FreePhysicalMemory / 1024)} | ConvertTo-Json -Compress"""
       val got = Process.run(["powershell", "-NoProfile", "-NonInteractive", "-Command", script], timeout = 30.seconds)
       if (got.exitCode != 0) { throw IOException(got.error.trim()) }
       val facts = Json.read(got.output.trim()) as Map<string, any?>
@@ -374,8 +374,20 @@ fun machineStats() : Map<string, any?> {
       out["memoryMB"] = kb("MemTotal") / 1024
       out["freeMB"] = kb("MemAvailable") / 1024
       out["loadAverage"] = FilePath("/proc/loadavg").readText().split(" ")[0]
-      val model = FilePath("/proc/cpuinfo").readText().split("\n").firstOrNull { it.startsWith("model name") }
-      if (model != null) { out["cpu"] = model!![model!!.indexOf(":") + 1..].trim() }
+      val cpuinfo = FilePath("/proc/cpuinfo").readText().split("\n")
+      fun field(line : string) : string => line[line.indexOf(":") + 1..].trim()
+      val model = cpuinfo.firstOrNull { it.startsWith("model name") }
+      if (model != null) { out["cpu"] = field(model!!) }
+      // Its cores: "cpu cores" for each processor package ("physical id"); a virtual machine's
+      // may say neither, its threads then counted as its cores.
+      val perPackage = cpuinfo.firstOrNull { it.startsWith("cpu cores") }
+      val packages = cpuinfo.filter { it.startsWith("physical id") }.map { field(it) }.toSet().size
+      out["cores"] = perPackage != null ? (field(perPackage!!).toIntOrNull() ?: 0) * Math.max(1, packages) : System.processors
+      try {
+        val release = FilePath("/etc/os-release").readText().split("\n").firstOrNull { it.startsWith("PRETTY_NAME=") }
+        if (release != null) { out["os"] = release!!.drop("PRETTY_NAME=".size).trim().trim('"') }
+      } catch (e : IOException) { }
+      try { out["kernel"] = FilePath("/proc/sys/kernel/osrelease").readText().trim() } catch (e : IOException) { }
     }
   } catch (e : Exception) {
     missing.add("processor and memory: ${e.message}")
@@ -391,7 +403,10 @@ fun machineStats() : Map<string, any?> {
     }
     out["gpus"] = cards
   } catch (e : Exception) {
-    out["gpus"] = [{"name": Native.isAvailable ? Native.describe() : (Native.problem() ?: "none")}]
+    // Without a display (a Linux server with no desktop) OpenGL has nothing to say of a card.
+    val display = (Program.environment["DISPLAY"] ?: "") != "" or (Program.environment["WAYLAND_DISPLAY"] ?: "") != ""
+    out["gpus"] = [{"name": !onWindows and !display ? "none seen (no display)"
+                            : Native.isAvailable ? Native.describe() : (Native.problem() ?: "none")}]
     missing.add("nvidia-smi: ${e.message}")
   }
   if (!missing.isEmpty()) { out["missing"] = missing }
@@ -453,6 +468,40 @@ fun answerLogs(wire : Wire, who : string, asked : view Map<string, any?>) throws
     }
     else -> wire.sendJson({"failed": "logs takes runs, run or server"})
   }
+}
+
+// How it is now, for a runner's list of the computers it is paired with (the user, 2026-12-09:
+// "from the main screen with the machine list, it shows status : ON , RUNNING TEST, HUNG"): the
+// runs it has going or waiting, each with its progress and how long since it last said anything;
+// its settings; when it started. Quick and with no process started, so that a runner can ask it
+// every half minute, a run going or not.
+val serverStarted = Instant.now()
+fun answerStatus(wire : Wire) throws IOException {
+  val going : List<any?> = []
+  val now = Instant.now().epochSeconds
+  val open = openRunsLock.useKey { openRuns.toList() }
+  for (id in open) {
+    val f = FilePath(history, id)
+    try {
+      val facts = FilePath(f, "run.json")
+      val m : Map<string, any?> = facts.exists() ? (readJson(facts.readText()) as Map<string, any?>).toMap() : {"id": id as any?}
+      val events = FilePath(f, "events.txt")
+      if (events.exists()) { m["progress"] = progressOf(events.readText()) }
+      // The last it heard of the run: its events, its live lines or its facts, the latest.
+      var last = 0
+      for (name in ["events.txt", "live.txt", "run.json"]) {
+        val at = FilePath(f, name).lastModified()?.epochSeconds ?: 0
+        if (at > last) { last = at }
+      }
+      if (last > 0) { m["quietSeconds"] = Math.max(0, now - last) }
+      going.add(m)
+    } catch (e : IOException) {
+      going.add({"id": id})
+    }
+  }
+  wire.sendJson({"status": {"runs": going, "since": serverStarted.toString(), "system": thisSystem,
+                            "kind": updatable ? "windows-program" : (sourceUpdatable ? "source-updatable" : "source"),
+                            "settings": {"parallel": parallel, "gcParallel": gcParallel, "memory": memory, "keepStore": keepStore}}})
 }
 
 // ---- Those paired with it ----
@@ -652,6 +701,8 @@ suspend fun serve(socket : Socket) {
       answerLogs(wire, who, asked!!)
     } else if (asked!!["settings"] != null) {
       changeSettings(wire, who, asked!!)
+    } else if (asked!!["status"] != null) {
+      answerStatus(wire)
     } else if (asked!!["quit"] != null) {
       say("$who: asked to end")
       wire.sendJson({"quitting": true})

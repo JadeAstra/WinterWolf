@@ -155,7 +155,63 @@ fun pairingProof(code : string, what : Bytes) : Bytes => Hmac.mac(Sha256(), plai
 fun provedBy(code : string, what : Bytes, proof : Bytes) : bool => Hmac(Sha256(), plainCode(code).toBytes()).update(what).verify(proof)
 
 // A server paired with: its name, where it is, its certificate.
-data RemoteServer(val name : string, val address : string, val port : int, val certificate : Certificate)
+data RemoteServer(val name : string, val address : string, val port : int, val certificate : Certificate, val tunnel : Tunnel? = null)
+
+// The way to a server that listens on its own computer alone (server.ww --local), over SSH (the
+// user, 2026-12-09, of a server in another country: "the test app should also be able to hold open
+// tunnels (so that the ssh session or whatever you're using can be used by other agents and
+// such)"): `login` user@host, `sshPort` its SSH port, `key` the private key's file (ssh's own
+// where null), `remotePort` where the server listens there. The server is then reached here at
+// 127.0.0.1 and its port (`address`, `port`), its pairing port the next one on both ends.
+data Tunnel(val login : string, val sshPort : int = 22, val key : string? = null, val remotePort : int = 47540)
+
+fun tunnelOf(m : view Map<string, any?>?) : Tunnel? {
+  if (m == null) { return null }
+  return Tunnel(m!!["login"] as string, m!!["sshPort"] as int? ?: 22, m!!["key"] as string?, m!!["remotePort"] as int? ?: 47540)
+}
+fun tunnelMap(t : Tunnel) : Map<string, any?> => {"login": t.login, "sshPort": t.sshPort, "key": t.key, "remotePort": t.remotePort}
+
+// Whether something here listens at the server's port (its tunnel, where it has one, being up).
+fun listensHere(port : int) : bool {
+  try {
+    val probe = Socket()
+    probe.connect("127.0.0.1", port, 2.seconds)
+    probe.close()
+    return true
+  } catch (e : IOException) {
+    return false
+  }
+}
+
+// The server's tunnel, opened where it is not up: an ssh of its own, left running when this
+// program ends, so that every runner here (the window, a console run, another session's) goes
+// through the one tunnel; whichever runner finds it down opens it again. Waits until it listens;
+// an IOException saying why where it does not within 20 s. What ssh says is kept in
+// tunnel-<name>.log in this end's folder.
+val tunnelLock = Lock()
+fun openTunnel(server : RemoteServer) throws IOException {
+  val t = server.tunnel ?: return
+  tunnelLock.useKey {
+    if (listensHere(server.port)) { return@useKey }
+    val log = FilePath(stateFolder("remote-client"), "tunnel-${server.name}.log")
+    val command : List<string> = ["ssh", "-N", "-o", "BatchMode=yes", "-o", "ExitOnForwardFailure=yes", "-o", "ServerAliveInterval=30",
+                                  "-o", "ServerAliveCountMax=4", "-o", "ConnectTimeout=15", "-p", "${t.sshPort}"]
+    if (t.key != null) { command.addAll(["-i", t.key!!]) }
+    command.addAll(["-L", "${server.port}:127.0.0.1:${t.remotePort}", "-L", "${server.port + 1}:127.0.0.1:${t.remotePort + 1}", t.login])
+    val ssh = Process(command, input = Stream.discard, output = Stream.discard, error = log)
+    val until = Instant.now().epochSeconds + 20
+    while (Instant.now().epochSeconds < until) {
+      if (listensHere(server.port)) { return@useKey }
+      // A quarter second, or less where ssh ends in it (it could not log in, or the port is taken).
+      if (ssh.waitFor(250.milliseconds) != null) { break }
+    }
+    if (listensHere(server.port)) { return@useKey }
+    if (ssh.isAlive) { ssh.kill() }
+    var said = ""
+    try { said = log.readText().trim().lines().lastOrNull() ?: "" } catch (e : IOException) { }
+    throw IOException("the SSH tunnel to ${t.login} did not open" + (said != "" ? ": $said" : ""))
+  }
+}
 
 // The servers this end is paired with, by the names given at pairing (servers.json in `folder`).
 fun pairedServers(folder : FilePath) : Map<string, RemoteServer> throws IOException {
@@ -165,7 +221,8 @@ fun pairedServers(folder : FilePath) : Map<string, RemoteServer> throws IOExcept
   val all = readJson(file.readText()) as Map<string, any?>
   for ((name, v) in all) {
     val s = v as Map<string, any?>
-    found[name] = RemoteServer(name, s["address"] as string, s["port"] as int, Certificate.fromPem(s["certificate"] as string))
+    found[name] = RemoteServer(name, s["address"] as string, s["port"] as int, Certificate.fromPem(s["certificate"] as string),
+                               tunnelOf(s["tunnel"] as Map<string, any?>?))
   }
   return found
 }
@@ -175,7 +232,9 @@ fun keepServer(folder : FilePath, server : RemoteServer) throws IOException {
   if (file.exists()) {
     for ((k, v) in readJson(file.readText()) as Map<string, any?>) { all[k] = v }
   }
-  all[server.name] = {"address": server.address, "port": server.port, "certificate": server.certificate.toPem()}
+  val entry : Map<string, any?> = {"address": server.address, "port": server.port, "certificate": server.certificate.toPem()}
+  if (server.tunnel != null) { entry["tunnel"] = tunnelMap(server.tunnel!!) }
+  all[server.name] = entry
   file.writeText(Json.write(all, indent = 2))
 }
 
@@ -219,10 +278,23 @@ fun pair(code : string, address : string, pairPort : int, port : int, name : str
 // ---- A run, from the client ----
 
 // Connects to a server paired with, over TLS, each end pinned to the other.
-fun connectTo(server : RemoteServer, keys : Keys) : TlsSocket throws IOException =>
-  TlsSocket.connect(server.address, server.port, TlsClientOptions(trust = TrustStore.pinned([server.certificate]), identity = keys.identity,
-                                                                   sessions = null, minimumVersion = TlsVersion.tls13),
-                    timeout = 15.seconds)
+// Through its tunnel, where it has one: opened where the connection finds nothing listening
+// here. Looked for only then: a look is a connection the server counts as refused and writes
+// to its log.
+fun connectTo(server : RemoteServer, keys : Keys) : TlsSocket throws IOException {
+  fun connect() : TlsSocket throws IOException =>
+    TlsSocket.connect(server.address, server.port, TlsClientOptions(trust = TrustStore.pinned([server.certificate]), identity = keys.identity,
+                                                                    sessions = null, minimumVersion = TlsVersion.tls13),
+                      timeout = 15.seconds)
+  if (server.tunnel == null) { return connect() }
+  try {
+    return connect()
+  } catch (e : IOException) {
+    if (listensHere(server.port)) { throw e }
+    openTunnel(server)
+    return connect()
+  }
+}
 
 // Where a runner's checks run when not here: the server, this end's keys, and the checkout whose
 // folders are sent (the folder tests is in).
@@ -437,16 +509,45 @@ fun sendFiles(server : RemoteServer, keys : Keys, files : List<FilePath>) : List
 // Changes a server's settings for runs (server.ww, changeSettings): those in `wanted`, any of
 // parallel, gcParallel, memory, keepStore and atSignIn; none, to read them. The answer: "settings",
 // all of them as they now are, and "machine", what the computer has and how busy it is.
-fun serverSettingsAndMachine(server : RemoteServer, keys : Keys, wanted : view Map<string, any?>) : view Map<string, any?> throws IOException {
+fun serverSettingsAndMachine(server : RemoteServer, keys : Keys, wanted : view Map<string, any?>, wait : Duration = 60.seconds) : view Map<string, any?> throws IOException {
   val tls = connectTo(server, keys)
   try {
-    tls.readTimeout = 60.seconds
+    tls.readTimeout = wait
     val wire = Wire(tls)
     wire.sendJson({"settings": wanted})
     val answer = wire.receiveJson()
     if (answer == null) { throw IOException("the server closed the connection without an answer") }
     if (answer!!["settings"] == null) { throw IOException("${answer!!["failed"] ?: "the server does not take settings"}") }
     return answer!!
+  } finally {
+    tls.close()
+  }
+}
+
+// How a server is now (server.ww, answerStatus): its runs going, its settings, when it started.
+// A server whose code is older answers "failed"; that is said as such, for the caller to ask its
+// logs instead. `wait`: how long it is given to answer, past which it counts as not answering.
+class NotAnswering(message : string) : IOException(message)
+class OlderServer(message : string) : IOException(message)
+fun serverStatus(server : RemoteServer, keys : Keys, wait : Duration = 20.seconds) : view Map<string, any?> throws IOException {
+  val tls = connectTo(server, keys)
+  try {
+    tls.readTimeout = wait
+    val wire = Wire(tls)
+    var answer : view Map<string, any?>? = null
+    try {
+      wire.sendJson({"status": true})
+      answer = wire.receiveJson()
+    } catch (e : IOException) {
+      throw NotAnswering("it took the connection, then gave no answer within ${wait.inWholeMilliseconds / 1000} s (${e.message})")
+    }
+    if (answer == null) { throw NotAnswering("it took the connection, then closed it without an answer") }
+    if (answer!!["status"] == null) {
+      val why = "${answer!!["failed"] ?: "no status"}"
+      if (why == "not something asked of this server") { throw OlderServer("its code is older than the status request") }
+      throw IOException(why)
+    }
+    return answer!!["status"] as Map<string, any?>
   } finally {
     tls.close()
   }
