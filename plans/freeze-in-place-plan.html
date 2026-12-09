@@ -97,6 +97,7 @@ td.num, th.num { text-align: right; white-space: nowrap; font-variant-numeric: t
 <li><a href="#fp-rule">The rule the checker proves</a></li>
 <li><a href="#fp-examples">Examples</a></li>
 <li><a href="#fp-run">The runtime and native code</a></li>
+<li><a href="#fp-all">All collections</a></li>
 <li><a href="#fp-questions">Questions</a></li>
 <li><a href="#fp-parts">Parts</a></li>
 <li><a href="#fp-tests">Tests and gate</a></li>
@@ -141,7 +142,7 @@ td.num, th.num { text-align: right; white-space: nowrap; font-variant-numeric: t
 <p><code>v.frozen()</code> where <code>v</code> is a local (<code>val</code> or <code>var</code>) and all of these hold:</p>
 <ol>
 <li><b>Made new:</b> its only value is from case A's list (a literal, <code>List()</code>, a known std call). A <code>var</code> assigned again anywhere is refused.</li>
-<li><b>Only the list's own operations:</b> every use is <code>v</code> as the receiver of a list method that keeps nothing of it (<code>add</code>, <code>addAll</code> (of another list into <code>v</code>), <code>set</code>, <code>v[i]</code>, <code>v[i] = x</code>, <code>removeAt</code>, <code>removeLast</code>, <code>clear</code>, <code>sort</code>, <code>sortBy</code>, <code>reverse</code>, <code>fill</code>, <code>replaceAll</code>, <code>contains</code>, <code>indexOf</code>, <code>size</code>, <code>isEmpty</code>, <code>join</code>, <code>v.indices</code>), or <code>for (x in v)</code>. Every std list method is such today: none gives a live view of the list (only a map's <code>keys</code>, <code>values</code> and <code>entries</code> are live views, D77).</li>
+<li><b>Only the list's own operations:</b> every use is <code>v</code> as the receiver of a list method that keeps nothing of it (<code>add</code>, <code>addAll</code> (of another list into <code>v</code>), <code>set</code>, <code>v[i]</code>, <code>v[i] = x</code>, <code>removeAt</code>, <code>removeLast</code>, <code>clear</code>, <code>sort</code>, <code>sortBy</code>, <code>reverse</code>, <code>fill</code>, <code>replaceAll</code>, <code>contains</code>, <code>indexOf</code>, <code>size</code>, <code>isEmpty</code>, <code>join</code>, <code>v.indices</code>), or <code>for (x in v)</code>. The methods are a list kept in the checker, each reviewed, not every method: a list's <code>splitAt</code> and the parallel ones (<code>parallelSort</code>, <code>parallelStream</code>, <code>parallelChunks</code>) hand out <code>ListSpan</code>s, live views that write through to the list, and a map's <code>keys</code>, <code>values</code> and <code>entries</code> are live views of the map (D77): a use of any of them counts as letting the collection out.</li>
 <li><b>Never let out:</b> <code>v</code> is never assigned to anything (<code>val w = v</code>, a field, an item of a collection), passed as an argument (to anything, <code>addAll(v)</code> on another list included), returned other than as <code>v.frozen()</code>, captured by a lambda or local function that is not inlined, or used in a <code>task</code>, <code>thread</code> or parallel section. Uses inside an inlined lambda (<code>run</code>, <code>with</code>, <code>also</code>, inline <code>forEach</code>) count as the function's own.</li>
 <li><b>The last use on every path:</b> no use of <code>v</code> follows the call in its block, and the call is not inside a loop or a lambda that does not also hold <code>v</code>'s declaration (a loop would come back to a frozen <code>v</code>). Read textually: in <code>v.frozen() === v</code> the second <code>v</code> follows, and the call is refused.</li>
 <li><b>Items plain or frozen</b> by its type (as above); for <code>any</code> and the like, looked at when it runs (below).</li>
@@ -188,12 +189,26 @@ val nested = [[1, 2], [3]].frozen()          // lists inside: a copy freezes the
 <li><b>Every way the same:</b> script, kept, units, compiled, built program: the mark is made by the checker wherever the code is compiled, so all give the same lists. Snippy's code is untouched (its lists are its own).</li>
 </ul>
 
+<h2 id="fp-all">All collections</h2>
+<p>At the user's word (Q1). Only lists, maps and sets have <code>frozen()</code> today (<code>src/std/builtins.ww</code>, <code>VM::frozenCopy</code>). The rest have no frozen form, so there is nothing yet to freeze in place: each needs a <code>frozen()</code> first, a language change (Q6), then the rule applies to it as to a list.</p>
+<div class="table"><table>
+<tr><th>Collection</th><th>Frozen form today</th><th>What it needs</th></tr>
+<tr><td><code>List</code></td><td><code>FrozenList</code></td><td>The rule as written (parts 1 to 4).</td></tr>
+<tr><td><code>Map</code>, <code>Set</code></td><td><code>FrozenMap</code>, <code>FrozenSet</code></td><td>The same rule; a map's live views (<code>keys</code>, <code>values</code>, <code>entries</code>) count as letting it out (part 5).</td></tr>
+<tr><td><code>Bytes</code></td><td>None in the language. The VM has frozen bytes already, for data sent to workers (D97), and a frozen list's key check names bytes as unable to be a key.</td><td><code>bytes.frozen() : FrozenBytes</code>: read like bytes, a key, sent to workers with no copy. In place: the flag the VM already has.</td></tr>
+<tr><td><code>Grid&lt;T&gt;</code></td><td>None. A grid keeps its cells as an internal <code>List&lt;T&gt;</code> and a <code>writable</code> flag, false for one only read (an image's pixels); that is a view, not frozen: its owner may still change the cells.</td><td><code>grid.frozen() : FrozenGrid&lt;T&gt;</code>: its cells a frozen list, the grid never writable. In place: the cells frozen in place by the list rule, where the grid itself is never let out (the grid is the local the rule follows; its cells are never seen outside it).</td></tr>
+<tr><td><code>Tensor&lt;T&gt;</code></td><td>None. One packed block seen through a shape.</td><td><code>tensor.frozen() : FrozenTensor&lt;T&gt;</code>, as a grid's; in place by the same rule.</td></tr>
+<tr><td><code>Deck&lt;T&gt;</code></td><td>None. A queue open at both ends, its items a list with taken ones before <code>head</code>.</td><td><code>deck.frozen() : FrozenList&lt;T&gt;</code>, its items in order: a queue that nobody may change is a list. In place only where nothing was taken from its front (<code>head</code> 0); else a copy of the items.</td></tr>
+<tr><td><code>SharedMap</code>, <code>SharedSet</code></td><td>None.</td><td><code>frozen()</code> giving a <code>FrozenMap</code> or <code>FrozenSet</code>, always a copy: they are made to be changed by every core at once, so one is never seen by one piece of code alone, and the rule never applies.</td></tr>
+<tr><td>Views: <code>Values</code>, <code>ListSpan</code>, <code>GridCells</code>, <code>ListCells</code>, <code>Sequence</code>, <code>ParallelStream</code>, <code>Channel</code></td><td>None.</td><td>None: they show another collection, or items as they come, and own nothing to freeze. Making one of a collection counts as letting that collection out.</td></tr>
+</table></div>
+
 <h2 id="fp-questions">Questions</h2>
 
 <section class="decision" id="fp-q1">
 <h3><span class="code">Q1</span>Lists only, or maps and sets too?</h3>
 <p>The same rule fits <code>Map</code> and <code>Set</code> (a map's <code>keys</code>, <code>values</code> and <code>entries</code> are live views of it, so they count as letting it out). Recommended: lists first, as BigInt and most frozen tables are lists; maps and sets in a later part once the list rule has run in the suite, with the same tests. Reason: one kind first halves what can go wrong at once, and the gain measured is for lists.</p>
-<div class="verdict"><span class="label">Decide</span><span class="blank"></span></div>
+<div class="verdict decided"><span class="label">Decided</span><span class="note">The user, 2026-12-09: "for 1 : lists, maps, sets, grids, all collections". Every collection, not lists alone. Lists are still built first (part 1 to 4), as every other kind is checked by the same rule on top of them; then maps and sets; then the collections that have no frozen form today, which first need one: <a href="#fp-all">All collections</a>, and Q6.</span></div>
 </section>
 
 <section class="decision" id="fp-q2">
@@ -220,6 +235,17 @@ val nested = [[1, 2], [3]].frozen()          // lists inside: a copy freezes the
 <div class="verdict"><span class="label">Decide</span><span class="blank"></span></div>
 </section>
 
+<section class="decision" id="fp-q6">
+<h3><span class="code">Q6</span>The frozen forms the other collections need (a language change, D196)</h3>
+<p>From Q1: grids, tensors, bytes, decks and the shared collections get a <code>frozen()</code>, as the table in <a href="#fp-all">All collections</a> says. Recommended, as there:</p>
+<ul>
+<li><code>FrozenBytes</code>, <code>FrozenGrid&lt;T&gt;</code>, <code>FrozenTensor&lt;T&gt;</code> as types of their own, each a kind of its collection as <code>FrozenList</code> is of <code>List</code>: given wherever a <code>view</code> of it is asked for, never where one to change is; a map key where what it holds can be; sent to workers with no copy (D97); <code>x is FrozenGrid&lt;T&gt;</code> and the like as for lists. Their contents frozen all the way down, as <code>frozenCopy</code> does (8.2e).</li>
+<li><code>Deck.frozen()</code> giving a <code>FrozenList&lt;T&gt;</code>, and <code>SharedMap.frozen()</code> and <code>SharedSet.frozen()</code> a <code>FrozenMap</code> and <code>FrozenSet</code>, always copies: no new type for a queue or a shared map that nobody may change.</li>
+</ul>
+<p>Reasons: the frozen types are what let a frozen value be a key and cross to a worker untouched, which <code>view</code> cannot (a view's owner may still change it); a new type for each keeps what may change visible in the type, as D193 to D195 made it; and a frozen deck or shared map would be a list or a map in all but name.</p>
+<div class="verdict"><span class="label">Decide</span><span class="blank"></span></div>
+</section>
+
 <h2 id="fp-parts">Parts</h2>
 <div class="table"><table>
 <tr><th>Part</th><th>What</th><th>Done when</th></tr>
@@ -227,7 +253,9 @@ val nested = [[1, 2], [3]].frozen()          // lists inside: a copy freezes the
 <tr><td class="part">2</td><td><code>__frozenHere()</code> in the runtime; the compiler calling it at marked calls.</td><td>The suite passes as it is (nothing seen to change), every way and under the stress settings.</td></tr>
 <tr><td class="part">3</td><td>Native code: held lists let go before the call (checked in <code>regions.cpp</code>); a native step for <code>__frozenHere</code>, x86-64 and ARM64.</td><td>No region writes a list after it was frozen in place (a test that would see it, part 4); regions no longer leave at the call.</td></tr>
 <tr><td class="part">4</td><td>Tests (below); BigInt's builders end <code>return out.frozen()</code>; std's frozen tables left as they are (case A takes them).</td><td>The gate below.</td></tr>
-<tr><td class="part">5</td><td>Maps and sets, if Q1 says so.</td><td>As parts 1 to 4 for them.</td></tr>
+<tr><td class="part">5</td><td>Maps and sets (Q1): the rule for them, a map's live views counted as letting it out.</td><td>As parts 1 to 4 for them.</td></tr>
+<tr><td class="part">6</td><td>The new frozen forms (Q6, D196): <code>FrozenBytes</code>, <code>FrozenGrid&lt;T&gt;</code>, <code>FrozenTensor&lt;T&gt;</code>; <code>frozen()</code> on <code>Deck</code>, <code>SharedMap</code>, <code>SharedSet</code>. Copies only, no rule yet: types in the checker, keys, workers, reflection, docs.</td><td>Each kind frozen, read, a key where it can be, sent to a worker, refused where it would be changed; the suite passes.</td></tr>
+<tr><td class="part">7</td><td>The rule for bytes, grids and tensors (and a deck with nothing taken from its front).</td><td>As parts 1 to 4 for them; a grid built and frozen in place measured against its copy.</td></tr>
 </table></div>
 <p class="note">Docs: <code>docs/language.md</code> on <code>frozen()</code> gains one sentence ("where nothing else can see the list, it may become the frozen list itself, with no copy; what you can observe is the same"); outstanding.html and plans-and-gaps.html as each part lands. A version per part from the version master.</p>
 
