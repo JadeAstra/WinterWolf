@@ -1,0 +1,83 @@
+// A setter used as a statement (`f.aux = ...`, its R_SET_PROP_SS taking the POP after it) called from native code, which leaves for the
+// VM now and then (a lambda made): the VM's RETURN from the setter leaves its result in the call's slot and the top one above it, so
+// the caller goes on where the VM's own way does, in the instruction's slow copy just past its SET_PROP (0.9.50250, B132: it went on just
+// after the instruction with the top one too low, and the field write after it, `f.overflow = ...`, read the setter's result as the
+// object: "cannot set property 'overflow' on a value of type bool"; toww's NegOp.execute on a DOS boot). Every answer is what
+// `ww --interpret` gives.
+class Flags {
+  var count = 0
+  var kept = false
+  var overflow = false
+  var aux : bool
+    get() => kept
+    set(value) {
+      kept = value
+      count += 1
+      if (count % 50 == 0) {
+        val made = { count + 1 }   // a lambda made: the VM's work, so the setter leaves native code here
+        count = made() - 1
+      }
+    }
+}
+
+fun execute(f : Flags, a : int) {
+  f.aux = (a & 8) != 0
+  f.overflow = a == 32768
+}
+
+val f = Flags()
+var overflows = 0
+for (i in 0 ..< 200000) {
+  execute(f, i & 0xFFFF)
+  if (f.overflow) { overflows += 1 }
+}
+println(f.count, overflows, f.aux)   // expect: 200000 3 true
+
+// The same setter, the property read right after it in the same function.
+fun both(g : Flags, a : int) : bool {
+  val v = (a & 4) != 0
+  g.aux = v
+  return g.aux
+}
+val g = Flags()
+var trues = 0
+for (i in 0 ..< 100000) {
+  if (both(g, i)) { trues += 1 }
+}
+println(g.count, trues)   // expect: 100000 50000
+
+// Two more callers whose setters leave the same way (a field's object's setter, a class's own), a field written right after each: they
+// go on through the same way back (neither failed before; the first part above did).
+class Unit(val flags : Flags) {
+  var last = 0
+  fun step(a : int) {
+    flags.aux = (a & 2) != 0
+    last = a
+  }
+}
+class Own {
+  var count = 0
+  var kept = false
+  var after = 0
+  var bit : bool
+    get() => kept
+    set(value) {
+      kept = value
+      count += 1
+      if (count % 50 == 0) {
+        val made = { count + 1 }
+        count = made() - 1
+      }
+    }
+  fun step(a : int) {
+    bit = (a & 1) != 0
+    after = a
+  }
+}
+val u = Unit(Flags())
+val o = Own()
+for (i in 0 ..< 100000) {
+  u.step(i)
+  o.step(i)
+}
+println(u.flags.count, u.last, o.count, o.after, o.bit)   // expect: 100000 99999 100000 99999 true

@@ -1685,9 +1685,18 @@ struct Region {
         call->calleeAt = f.nativeContextSlot + kNativeContextSlots;
         call->calleeContext = p.nativeContextSlot;
         call->calleeEnd = p.nativeContextSlot + kNativeContextSlots;
-        // (R_SET_PROP_SS: A, B, C, T, S, its cache, its slow way: eleven bytes; on just after it.)
-        call->left = static_cast<uint64_t>(static_cast<uint32_t>(x.o - f.run.data()) + 11u) | (static_cast<uint64_t>(t) << 32) |
-                     (uint64_t{1} << native::kOutLeft);
+        // Where the setter leaves for the VM, the VM's RETURN from its frame puts its result in slot S and the top just above it: the caller
+        // goes on where the VM's own way does, in the instruction's slow copy just past its stack-form SET_PROP (or SET_OWN: u16 name, u16
+        // cache), the top S + 1; that copy's POP (a statement's, which R_SET_PROP_SS took) and its jump back come next. (0.9.50250, B132:
+        // just after the instruction with the top T, which for a statement is S, one too low: the next line's GET_LOCAL pushed the object a
+        // slot too high and its R_SET_PROP_SS read the setter's result as the object, toww's NegOp.execute's `f.overflow = ...`, "cannot set
+        // property 'overflow' on a value of type bool"; tests/native_setter_left.ww. WW_SETTER_LEFT_AS_BEFORE=1: as before.)
+        static const bool leftAsBefore = std::getenv("WW_SETTER_LEFT_AS_BEFORE") != nullptr;
+        const uint32_t slowAt = static_cast<uint32_t>(i32(x, 7));
+        call->left = leftAsBefore ? static_cast<uint64_t>(static_cast<uint32_t>(x.o - f.run.data()) + 11u) | (static_cast<uint64_t>(t) << 32) |
+                                        (uint64_t{1} << native::kOutLeft)
+                                  : static_cast<uint64_t>(slowAt + static_cast<uint32_t>(kThreaded + kOpBytes) + 4u) | (static_cast<uint64_t>(at + 1) << 32) |
+                                        (uint64_t{1} << native::kOutLeft);
         if (traceCalls) std::fprintf(stderr, "setter call planned: %s at %u calls %s of %s%s\n", f.name.c_str(), x.at, p.name.c_str(), cls->name->utf8().c_str(), calls.count(i) != 0 ? " (chained)" : "");
         topsAfterCalls[i + 1] = t;
         callResults.erase(i);
