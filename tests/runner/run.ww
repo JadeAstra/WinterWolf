@@ -54,6 +54,12 @@
 //                         the runner reads sent there (only what it has not kept), each check shown
 //                         here as it goes there; --report and --live as for a run here. It does not
 //                         take this machine's one test run at a time, which it does not load.
+//   --build <exe>         with --remote: the checkout this runner is in built there instead (its
+//                         CMakeLists.txt, cmake, src and lib, only what it has not kept), the
+//                         Clang build that the release is, with the newest Visual Studio there; each
+//                         line of the build printed; the ww.exe made written to <exe>, and the exit
+//                         code the build's (the user, 2026-12-09: builds on the AMD computer while
+//                         this one times)
 //   --send <name> <file>...  sends the files to the server paired as <name>, into its
 //                         Downloads\WinterWolf, and ends
 //   --logs <name> [<id> [report|live|events|run|progress] | server [lines]]
@@ -103,6 +109,7 @@ var address = ""
 var pairName = ""
 var pairPortGiven = 0
 var sendTo : string? = null
+var buildOut : FilePath? = null
 var logsOf : string? = null
 val logsAsked : List<string> = []
 val sending : List<FilePath> = []   // 0: the port after the server's
@@ -151,6 +158,7 @@ while (i < arguments.size) {
     "--name" -> { pairName = value; i += 1 }
     "--pair-port" -> { pairPortGiven = value.toIntOrNull() ?: -1; i += 1 }
     "--state" -> { clientState = FilePath(value); i += 1 }
+    "--build" -> { buildOut = FilePath(value); i += 1 }
     "--logs" -> {
       logsOf = value
       // After the name: a run's id and which of its files, or "server" and how many lines.
@@ -262,6 +270,31 @@ if (remoteName != null) {
     exit(usage("this computer's key cannot be read or made: ${e.message}"))
   }
   hold = false   // the run loads the other computer, not this one
+}
+
+// A build there, and nothing else.
+if (buildOut != null) {
+  if (target == null) { exit(usage("--build takes --remote <name>: the server the build is made on")) }
+  val t = target!!
+  try {
+    try {
+      updateIfOld(t.server, t.keys, ServerBuild(FilePath(Process.currentCommand()[0]), t.root, ww)) { m ->
+        println("UPDATED the server on ${t.server.name} to the code here")
+      }
+    } catch (e : Exception) {
+      println("the server on ${t.server.name} not brought up to date: ${e.message}")
+    }
+    val result = remoteBuild(t.server, t.keys, buildFiles(t.root), buildOut!!.absolute, { m ->
+      if (m["live"] != null) { println(m["live"] as string) }
+      if (m["queued"] != null) { println("QUEUED on ${t.server.name}: ${m["queued"]} before this build") }
+    })
+    if (result.report != "") { println(result.report) }
+    println(result.exitCode == 0 ? "BUILT on ${t.server.name} in ${result.seconds.toInt()} s (${result.filesSent} files sent): ${buildOut!!.absolute}"
+                                 : "the build on ${t.server.name} FAILED, exit code ${result.exitCode} (${result.filesSent} files sent)")
+    exit(result.exitCode == 0 ? 0 : 1)
+  } catch (e : IOException) {
+    exit(usage("cannot build on ${t.server.name}: ${e.message}"))
+  }
 }
 
 // One test run at a time on this machine (2026-11-20, after two full suites at once ran it out of

@@ -528,6 +528,8 @@ suspend fun serve(socket : Socket) {
       updateSource(wire, who, asked!!)
     } else if (asked!!["update"] != null and updatable) {
       update(wire, who, asked!!)
+    } else if (asked!!["build"] != null) {
+      build(wire, who, asked!!)
     } else if (asked!!["files"] != null) {
       receiveFiles(wire, who, asked!!)
     } else if (asked!!["logs"] != null) {
@@ -552,21 +554,13 @@ suspend fun serve(socket : Socket) {
   }
 }
 
-suspend fun run(wire : Wire, who : string, asked : view Map<string, any?>) throws IOException | ExecutionException {
-  val entries = asked["run"] as List<any?>
-  val arguments = (asked["arguments"] as List<any?>).map { it as string }
-  for (e in entries) {
-    val m = e as Map<string, any?>
-    if (!safePath(m["path"] as string)) {
-      wire.sendJson({"failed": "a path that is not one of a run's folder: ${m["path"]}"})
-      return
-    }
-  }
-  // What it has not kept, asked for and taken.
+// The files of a run or a build that this server has not got (`have` false), asked for and taken
+// into the store: how many it asked for.
+fun takeFiles(wire : Wire, entries : view List<any?>, have : (string) -> bool) : int throws IOException {
   val missing : List<string> = []
   for (e in entries) {
     val h = (e as Map<string, any?>)["hash"] as string
-    if (!FilePath(store, h).exists() and !(h in missing)) { missing.add(h) }
+    if (!have(h) and !(h in missing)) { missing.add(h) }
   }
   wire.sendJson({"need": missing})
   for (h in missing) {
@@ -592,11 +586,13 @@ suspend fun run(wire : Wire, who : string, asked : view Map<string, any?>) throw
     part.writeBytes(data)
     part.moveTo(FilePath(store, h), overwrite = true)
   }
-  say("$who: a run of ${entries.size} files, ${missing.size} new: ${arguments.join(" ")}")
-  onStatus?.invoke("Running for $who: ${arguments.join(" ")}")
-  val record = startRecord(who, arguments, entries.size, missing.size)
+  return missing.size
+}
 
-  // Its turn.
+// A run's or a build's turn, one at a time: a build loads the computer as a run does, and the
+// start-up budgets of a run going beside one would not hold. One that waits is told how many are
+// before it.
+suspend fun waitForTurn(wire : Wire, record : RunRecord) {
   slot.useKey {
     if (running) {
       waiting++
@@ -607,6 +603,26 @@ suspend fun run(wire : Wire, who : string, asked : view Map<string, any?>) throw
     }
     running = true
   }
+}
+
+suspend fun run(wire : Wire, who : string, asked : view Map<string, any?>) throws IOException | ExecutionException {
+  val entries = asked["run"] as List<any?>
+  val arguments = (asked["arguments"] as List<any?>).map { it as string }
+  for (e in entries) {
+    val m = e as Map<string, any?>
+    if (!safePath(m["path"] as string)) {
+      wire.sendJson({"failed": "a path that is not one of a run's folder: ${m["path"]}"})
+      return
+    }
+  }
+  // What it has not kept, asked for and taken.
+  val missing = takeFiles(wire, entries) { h -> FilePath(store, h).exists() }
+  say("$who: a run of ${entries.size} files, $missing new: ${arguments.join(" ")}")
+  onStatus?.invoke("Running for $who: ${arguments.join(" ")}")
+  val record = startRecord(who, arguments, entries.size, missing)
+
+  // Its turn.
+  waitForTurn(wire, record)
   val beating = Atomic(true)
   try {
     record.set("started", Instant.now().toString())
@@ -767,6 +783,239 @@ suspend fun run(wire : Wire, who : string, asked : view Map<string, any?>) throw
     wire.sendJson({"done": true, "exit": code!!, "report": said})
   } finally {
     beating.set(false)
+    slot.useKey { running = false }
+    openRunsLock.useKey { openRuns.remove(record.id) }
+    try { trimStore() } catch (e : Exception) { say("the store not trimmed: ${e.message}") }
+  }
+}
+
+// ---- Builds (the user, 2026-12-09: "can you allow the test app to do builds that we can pull
+// over? so you can build on the amd if this one is doing timing?") ----
+
+// Each client's checkout as it last sent it for a build (src, with files.json: each path's hash)
+// and its build folder (out), kept between builds, so that a build makes again only what changed.
+val builds = FilePath(state, "builds")
+
+// A client's name as a folder's: letters and digits, the rest -.
+fun folderName(who : string) : string {
+  val out = StringBuilder()
+  for (c in who) { out.append(c.isLetterOrDigit() and c.code < 128 ? c : '-') }
+  return out.toString()
+}
+
+// The newest Visual Studio here with Clang's tools for Windows (where clang-cl and lld-link are),
+// and its newest MSVC toolset: null, with why, where there is none.
+data Toolchain(val root : string, val msvc : string, val clang : string)
+fun toolchain() : Toolchain | string {
+  val vswhere = FilePath(Program.environment["ProgramFiles(x86)"] ?: "C:\\Program Files (x86)", "Microsoft Visual Studio\\Installer\\vswhere.exe")
+  if (!vswhere.exists()) { return "no Visual Studio here (no ${vswhere.text})" }
+  val root = Process.run([vswhere.text, "-latest", "-products", "*", "-requires", "Microsoft.VisualStudio.Component.VC.Llvm.Clang",
+                          "-property", "installationPath"]).output.trim()
+  if (root == "") { return "no Visual Studio here with \"C++ Clang tools for Windows\"" }
+  val toolsets = FilePath(root, "VC\\Tools\\MSVC")
+  val newest = toolsets.isDirectory() ? toolsets.list().filter { it.isDirectory() }.map { it.name }.sorted().lastOrNull() : null
+  if (newest == null) { return "no MSVC toolset in $root" }
+  val clang = Process.run([FilePath(root, "VC\\Tools\\Llvm\\x64\\bin\\clang-cl.exe").text, "--version"]).output.lines().firstOrNull() ?: "clang-cl"
+  return Toolchain(root, newest!!, clang.trim())
+}
+
+// The script a build runs: the toolset's environment, then the Clang build that the release is
+// (CMake and Ninja, clang-cl and lld-link, the standard library attached), configured where its
+// folder is new.
+fun buildScript(t : Toolchain, src : FilePath, out : FilePath) : string {
+  val llvm = "${t.root}\\VC\\Tools\\Llvm\\x64\\bin"
+  val installer = "${Program.environment["ProgramFiles(x86)"] ?: "C:\\Program Files (x86)"}\\Microsoft Visual Studio\\Installer"
+  return "@echo off\r\n" +
+    "set \"PATH=%PATH%;$installer\"\r\n" +
+    "call \"${t.root}\\VC\\Auxiliary\\Build\\vcvarsall.bat\" x64 -vcvars_ver=${t.msvc} >nul || exit /b 91\r\n" +
+    "if not exist \"${out.text}\\CMakeCache.txt\" cmake -S \"${src.text}\" -B \"${out.text}\" -G Ninja -DCMAKE_BUILD_TYPE=Release " +
+    "\"-DCMAKE_C_COMPILER=$llvm\\clang-cl.exe\" \"-DCMAKE_CXX_COMPILER=$llvm\\clang-cl.exe\" \"-DCMAKE_LINKER=$llvm\\lld-link.exe\" " +
+    "\"-DCMAKE_AR=$llvm\\llvm-lib.exe\" \"-DCMAKE_MT=$llvm\\llvm-mt.exe\" -DWW_ATTACH_PRELUDE=ON || exit /b 92\r\n" +
+    "cmake --build \"${out.text}\" || exit /b 93\r\n"
+}
+
+// A build of the checkout sent ({"build": its files, as a run's}): its files that changed since the
+// client's last build written into its src (given the time now, so that Ninja makes them again,
+// whatever time the store's copy has), those it no longer has taken away; then built, each line
+// of the build sent as {"live": line}; then the ww.exe made sent back ({"built": hash, "size": n},
+// then its bytes) and kept in the store, so that a run of it sends nothing; then {"done": true,
+// "exit": code}. A build with another toolchain than the last starts its folder afresh.
+suspend fun build(wire : Wire, who : string, asked : view Map<string, any?>) throws IOException | ExecutionException | TimeoutException {
+  val entries = asked["build"] as List<any?>
+  for (e in entries) {
+    val m = e as Map<string, any?>
+    if (!safePath(m["path"] as string)) {
+      wire.sendJson({"failed": "a path that is not one of a checkout's: ${m["path"]}"})
+      return
+    }
+  }
+  if (!onWindows) {
+    wire.sendJson({"failed": "this server makes no builds: it builds on Windows only"})
+    return
+  }
+  val found = toolchain()
+  if (found is string) {
+    wire.sendJson({"failed": found as string})
+    return
+  }
+  val tools = found as Toolchain
+  val home = FilePath(builds, folderName(who))
+  val src = FilePath(home, "src")
+  val out = FilePath(home, "out")
+  val listed = FilePath(home, "files.json")
+  val had : Map<string, string> = {:}
+  if (listed.exists()) {
+    try {
+      for ((k, v) in readJson(listed.readText()) as Map<string, any?>) { had[k] = v as string }
+    } catch (e : IOException) { }
+  }
+  // What the src has already is not asked for, whatever the store has let go of.
+  val inSrc = had.values.toSet()
+  val missing = takeFiles(wire, entries) { h -> h in inSrc or FilePath(store, h).exists() }
+  say("$who: a build of ${entries.size} files, $missing new")
+  onStatus?.invoke("Building for $who")
+  val record = startRecord(who, ["--build"], entries.size, missing)
+
+  waitForTurn(wire, record)
+  // The beats ended under their lock: none comes after, between the pieces of the ww.exe sent.
+  val beating = Atomic(true)
+  val beatLock = Lock()
+  fun stopBeating() { beatLock.useKey { beating.set(false) } }
+  try {
+    record.set("started", Instant.now().toString())
+    wire.sendJson({"started": true, "beats": heartbeatSeconds})
+    thread(daemon = true) {
+      while (beating.get()) {
+        Thread.sleep(100.milliseconds)
+        beatLock.useKey {
+          if (beating.get() and clock() - wire.lastSent.get() >= heartbeatSeconds) {
+            try { wire.sendJson({"running": true}) } catch (e : IOException) { beating.set(false) }
+          }
+        }
+      }
+    }
+    // The src brought to what was sent. A file whose bytes another path of the src has, and the
+    // store has let go of, put back in the store from there first, before anything is written over.
+    home.mkdir()
+    src.mkdir()
+    for ((path, hash) in had) {
+      val kept = FilePath(store, hash)
+      val there = FilePath(src, path)
+      if (!kept.exists() and there.exists()) { there.copyTo(kept, overwrite = true) }
+    }
+    val now : Map<string, string> = {:}
+    var changed = 0
+    for (e in entries) {
+      val m = e as Map<string, any?>
+      val path = m["path"] as string
+      val hash = m["hash"] as string
+      now[path] = hash
+      val target = FilePath(src, path)
+      if (had[path] != hash or !target.exists()) {
+        target.parent!!.mkdir()
+        FilePath(store, hash).copyTo(target, overwrite = true)
+        target.setTimes(lastModified = Instant.now())
+        changed++
+      }
+    }
+    var removed = 0
+    for (path in had.keys) {
+      if (!(path in now.keys)) {
+        try { if (FilePath(src, path).deleteIfExists()) { removed++ } } catch (e : IOException) { }
+      }
+    }
+    listed.writeText(Json.write(now))
+    // Another toolchain than the last build's: its folder afresh.
+    val madeWith = FilePath(home, "toolchain.txt")
+    val toolsText = "${tools.root} ${tools.msvc} ${tools.clang}"
+    if (madeWith.exists() and madeWith.readText() != toolsText) {
+      say("$who: another toolchain than the last build's, its folder started afresh")
+      out.deleteRecursively()
+    }
+    madeWith.writeText(toolsText)
+    out.mkdir()
+    // The steps in steps.bat, which build.bat calls with its errors joined to its output: cmd takes
+    // "build.bat 2>&1" given as one word as a program's name. Named .\build.bat when started: where
+    // NoDefaultCurrentDirectoryInExePath is set (Claude Code sets it), cmd does not look for a bare
+    // name in its folder.
+    FilePath(home, "steps.bat").writeText(buildScript(tools, src.absolute, out.absolute))
+    FilePath(home, "build.bat").writeText("@echo off\r\ncall \"%~dp0steps.bat\" 2>&1\r\nexit /b %errorlevel%\r\n")
+    wire.sendJson({"live": "building with ${tools.clang}, MSVC ${tools.msvc} (${tools.root}): of ${entries.size} files, $changed changed and $removed taken away"})
+
+    val environment : Map<string, string?> = {:}
+    for (k in Program.environment.names) {
+      if (k.upper().startsWith("WW_")) { environment[k] = null }
+    }
+    val temporary = FilePath(state, "tmp")
+    try { temporary.deleteRecursively() } catch (e : IOException) { }
+    temporary.mkdir()
+    for (k in ["TMP", "TEMP"]) { environment[k] = temporary.absolute.text }
+    val start = clock()
+    val process = Process(["cmd.exe", "/d", "/c", ".\\build.bat"], directory = home, environment = environment,
+                          input = Stream.discard, limits = ProcessLimits(processes = 2000))
+    val stopped = Atomic(false)
+    thread(daemon = true) {
+      var why = "the client went away"
+      try {
+        while (true) {
+          val m = wire.receiveJson()
+          if (m == null) { break }
+          if (m!!["stop"] != null) {
+            why = "the client asked to stop"
+            break
+          }
+        }
+      } catch (e : IOException) {
+        why = "the client's connection failed: ${e.message}"
+      }
+      if (!stopped.exchange(true)) {
+        record.set("stoppedBecause", why)
+        say("$who: the build stopped: $why")
+        process.kill()
+      }
+    }
+    val log = StringBuilder()
+    while (true) {
+      val line = process.output.readLine()
+      if (line == null) { break }
+      log.append(line!!).append("\n")
+      try { wire.sendJson({"live": line!!}) } catch (e : IOException) { }
+    }
+    val code = process.waitFor()
+    val wasStopped = stopped.exchange(true)
+    val seconds = clock() - start
+    say("$who: the build ended, exit code $code${wasStopped ? " (stopped)" : ""}, ${seconds.toInt()} s")
+    record.set("ended", Instant.now().toString())
+    record.set("exit", code)
+    record.set("stopped", wasStopped)
+    record.keep("report.txt", log.toString())
+    onStatus?.invoke("Last build, for $who: exit code $code, ${Instant.now().toString()[11..<16]} UTC")
+    val made = FilePath(out, "ww.exe")
+    if (code == 0 and !wasStopped) {
+      if (!made.exists()) {
+        stopBeating()
+        wire.sendJson({"done": true, "exit": 94, "seconds": seconds, "report": "the build ended well, and made no ${made.text}"})
+        return
+      }
+      // Kept in the store first, under its hash, so that a run of it sends nothing.
+      val data = made.readBytes()
+      val hash = Sha256.hash(data).toHex()
+      val part = FilePath(store, "$hash.part")
+      part.writeBytes(data)
+      part.moveTo(FilePath(store, hash), overwrite = true)
+      stopBeating()
+      wire.sendJson({"built": hash, "size": data.size})
+      var at = 0
+      while (at < data.size) {
+        val n = Math.min(filePiece, data.size - at)
+        wire.send(data[at..<at + n])
+        at += n
+      }
+    }
+    stopBeating()
+    wire.sendJson({"done": true, "exit": code, "seconds": seconds})
+  } finally {
+    stopBeating()
     slot.useKey { running = false }
     openRunsLock.useKey { openRuns.remove(record.id) }
     try { trimStore() } catch (e : Exception) { say("the store not trimmed: ${e.message}") }

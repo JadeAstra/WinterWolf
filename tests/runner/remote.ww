@@ -248,6 +248,21 @@ fun runFiles(ww : FilePath, root : FilePath) : List<RunFile> {
   return found
 }
 
+// What a build of a checkout reads: CMakeLists.txt and the folders it names (cmake, src, lib).
+fun buildFiles(root : FilePath) : List<RunFile> {
+  val found : List<RunFile> = [RunFile("CMakeLists.txt", FilePath(root, "CMakeLists.txt"))]
+  for (folder in ["cmake", "src", "lib"]) {
+    val top = FilePath(root, folder)
+    if (!top.isDirectory()) { continue }
+    for (f in top.walk()) {
+      if (f.isFile() and !f.name.endsWith(".tmp")) {
+        found.add(RunFile(folder + "/" + f.relativeTo(top).text.replace("\\", "/"), f))
+      }
+    }
+  }
+  return found
+}
+
 // ---- Updates (part 4) ----
 
 // What a client builds a server of: the ww to build it with, and the checkout whose
@@ -455,6 +470,43 @@ fun serverLogs(server : RemoteServer, keys : Keys, asked : Map<string, any?>) : 
 // and how many bytes.
 data RunResult(val report : string, val exitCode : int, val filesSent : int, val bytesSent : int)
 
+// How many files, and bytes, went to a server.
+data SentFiles(val files : int, val bytes : int)
+
+// `request` sent with `files` listed under `key` (each one's path, hash and size), then the files
+// the server says it needs.
+fun offerFiles(wire : Wire, files : List<RunFile>, request : Map<string, any?>, key : string) : SentFiles throws IOException {
+  val hashes : Map<string, RunFile> = {:}
+  val manifest : List<any?> = []
+  for (f in files) {
+    val data = f.file.readBytes()
+    val hash = Sha256.hash(data).toHex()
+    hashes[hash] = f
+    manifest.add({"path": f.path, "hash": hash, "size": data.size})
+  }
+  request[key] = manifest
+  wire.sendJson(request)
+  val need = wire.receiveJson()
+  if (need == null or need!!["need"] == null) { throw IOException("the server did not say what it needs: ${need?.get("failed") ?: need}") }
+  var filesSent = 0
+  var bytesSent = 0
+  for (h in need!!["need"] as List<any?>) {
+    val f = hashes[h as string]
+    if (f == null) { throw IOException("the server asked for a file not sent") }
+    val data = f!!.file.readBytes()
+    wire.sendJson({"file": h, "size": data.size})
+    var at = 0
+    while (at < data.size) {
+      val n = Math.min(filePiece, data.size - at)
+      wire.send(data[at..<at + n])
+      at += n
+    }
+    filesSent++
+    bytesSent += data.size
+  }
+  return SentFiles(filesSent, bytesSent)
+}
+
 // Runs the runner on `server` with `files` and the runner's `arguments`, each message the server
 // sends as the run goes given to `heard` ({"live": line}, {"queued": n}, {"started": true}). `stop`
 // is looked at as the run goes: true, the server is asked to stop the run.
@@ -463,33 +515,9 @@ fun remoteRun(server : RemoteServer, keys : Keys, files : List<RunFile>, argumen
   val tls = connectTo(server, keys)
   val wire = Wire(tls)
   try {
-    val hashes : Map<string, RunFile> = {:}
-    val manifest : List<any?> = []
-    for (f in files) {
-      val data = f.file.readBytes()
-      val hash = Sha256.hash(data).toHex()
-      hashes[hash] = f
-      manifest.add({"path": f.path, "hash": hash, "size": data.size})
-    }
-    wire.sendJson({"run": manifest, "arguments": arguments})
-    val need = wire.receiveJson()
-    if (need == null or need!!["need"] == null) { throw IOException("the server did not say what it needs: ${need}") }
-    var filesSent = 0
-    var bytesSent = 0
-    for (h in need!!["need"] as List<any?>) {
-      val f = hashes[h as string]
-      if (f == null) { throw IOException("the server asked for a file not in the run") }
-      val data = f!!.file.readBytes()
-      wire.sendJson({"file": h, "size": data.size})
-      var at = 0
-      while (at < data.size) {
-        val n = Math.min(filePiece, data.size - at)
-        wire.send(data[at..<at + n])
-        at += n
-      }
-      filesSent++
-      bytesSent += data.size
-    }
+    val sent = offerFiles(wire, files, {"run": null, "arguments": arguments}, "run")
+    val filesSent = sent.files
+    val bytesSent = sent.bytes
     // Asked to stop: told to the server, which ends the run and says so.
     val stopping = Atomic(false)
     val watcher = thread(daemon = true) {
@@ -525,6 +553,86 @@ fun remoteRun(server : RemoteServer, keys : Keys, files : List<RunFile>, argumen
           tls.readTimeout = quietLimit.seconds
         }
         if (m!!["running"] != null) { continue }
+        heard(m!!)
+      }
+    } finally {
+      stopping.set(true)
+    }
+  } finally {
+    tls.close()
+  }
+}
+
+// ---- Builds (the user, 2026-12-09: "can you allow the test app to do builds that we can pull
+// over? so you can build on the amd if this one is doing timing?") ----
+
+// How a build there went: its exit code (0 where it built), the ww.exe it made written to `out`
+// (where it built), how many files and bytes went there, and how long it took there.
+data BuildResult(val exitCode : int, val filesSent : int, val bytesSent : int, val seconds : float, val report : string)
+
+// Builds the checkout's `files` (buildFiles) on `server`, sending only those it has not got; its
+// ww.exe written to `out`, whole (moved into place) and only where the build went well. Each line
+// of the build given to `heard` ({"live": line}, {"queued": n}) as it goes; `stop` as remoteRun's.
+fun remoteBuild(server : RemoteServer, keys : Keys, files : List<RunFile>, out : FilePath, heard : (view Map<string, any?>) -> unit,
+                stop : () -> bool = { -> false }) : BuildResult throws IOException {
+  val tls = connectTo(server, keys)
+  val wire = Wire(tls)
+  try {
+    val sent = offerFiles(wire, files, {"build": null}, "build")
+    val stopping = Atomic(false)
+    thread(daemon = true) {
+      while (!stopping.get()) {
+        if (stop()) {
+          try { wire.sendJson({"stop": true}) } catch (e : IOException) { }
+          stopping.set(true)
+        }
+        Thread.sleep(200.milliseconds)
+      }
+    }
+    try {
+      var quietLimit = 0
+      while (true) {
+        var m : view Map<string, any?>? = null
+        try {
+          m = wire.receiveJson()
+        } catch (e : IOException) {
+          if (quietLimit > 0) { throw IOException("nothing from the server for ${quietLimit} s while the build went: the connection is taken as lost (${e.message})") }
+          throw e
+        }
+        if (m == null) { throw IOException("the server closed the connection before the build ended") }
+        if (m!!["failed"] != null) { throw IOException("the server could not build it: ${m!!["failed"]}") }
+        if (m!!["done"] != null) {
+          return BuildResult(m!!["exit"] as int, sent.files, sent.bytes, (m!!["seconds"] as? float) ?: 0.0, (m!!["report"] as? string) ?: "")
+        }
+        if (m!!["started"] != null and m!!["beats"] is int) {
+          quietLimit = 4 * (m!!["beats"] as int)
+          tls.readTimeout = quietLimit.seconds
+        }
+        if (m!!["running"] != null) { continue }
+        if (m!!["built"] != null) {
+          // Its bytes, a piece at a time, checked against its hash, then moved into place.
+          val hash = m!!["built"] as string
+          val size = m!!["size"] as int
+          val part = FilePath(out.absolute.parent!!, out.name + ".part")
+          val sum = Sha256()
+          RandomAccessFile(part, "rw").use { w ->
+            w.setSize(0)
+            var got = 0
+            while (got < size) {
+              val piece = wire.receive()
+              if (piece == null) { throw IOException("the connection ended within the ww.exe built") }
+              w.writeAt(got, piece!!)
+              sum.update(piece!!)
+              got += piece!!.size
+            }
+          }
+          if (sum.digest().toHex() != hash) {
+            part.deleteIfExists()
+            throw IOException("the ww.exe built came with bytes that are not its hash")
+          }
+          part.moveTo(out, overwrite = true)
+          continue
+        }
         heard(m!!)
       }
     } finally {

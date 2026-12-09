@@ -1,0 +1,99 @@
+// Builds on the test server (the user, 2026-12-09: "can you allow the test app to do builds that
+// we can pull over?"), both on this computer: a small checkout built there with Visual Studio's
+// Clang, its ww.exe brought back and run; built again with nothing changed, nothing travels and
+// nothing is made again; a header changed and a file taken away, that file alone travels, what
+// uses it is made again and the other is taken away there; code that does not compile fails the
+// build, which says why and brings nothing back; what the server keeps of the builds; a client
+// not paired refused.
+// windows only: builds are made with Visual Studio
+// needs folder: C:/Program Files (x86)/Microsoft Visual Studio/Installer
+// from source only: it starts tests/runner/server.ww, next to this file
+import "runner/remote".*
+
+val ww = Process.currentCommand()[0]
+val tests = FilePath(Process.currentCommand()[1]).absolute.parent!!
+val dir = FilePath.createTempDirectory("ww-build")
+
+// The server, its state in a folder of its own, on ports any.
+val server = Process([ww, FilePath(tests, "runner/server.ww").text, "--state", FilePath(dir, "server").text, "--port", "0", "--pair-port", "0", "--console", "--local",
+                      "--heartbeat", "1"],
+                     directory = dir, limits = ProcessLimits(processes = 256))   // ended with this test, however it ends
+fun after(line : string, mark : string, until : string) : string {
+  val from = line.indexOf(mark) + mark.size
+  val to = line.indexOf(until, from)
+  return line[from..<(to < 0 ? line.size : to)]
+}
+var port = 0
+var pairPort = 0
+var code = ""
+while (code == "") {
+  val line = server.output.readLine()
+  if (line == null) { break }
+  if (line!!.contains("listening on port ")) { port = after(line!!, "listening on port ", " ").toInt() }
+  if (line!!.contains("pairing code: ")) {
+    code = after(line!!, "pairing code: ", " ")
+    pairPort = after(line!!, "(on port ", ",").toInt()
+  }
+}
+thread(daemon = true) {
+  while (server.output.readLine() != null) { }
+}
+if (code == "") { println(server.error.readText()) }
+val clientState = FilePath(dir, "client")
+val keys = Keys(FilePath(clientState, "key"), "ww test runner")
+pair(code, "127.0.0.1", pairPort, port, "here", keys, clientState)
+val there = pairedServers(clientState)["here"]!!
+
+// A small checkout: CMakeLists.txt, a program and the header it reads in src, a file in lib.
+val repo = FilePath(dir, "repo")
+FilePath(repo, "src").mkdir()
+FilePath(repo, "lib").mkdir()
+FilePath(repo, "CMakeLists.txt").writeText("cmake_minimum_required(VERSION 3.20)\nproject(Tiny CXX)\nadd_executable(ww src/main.cpp)\n")
+FilePath(repo, "src/main.cpp").writeText("#include <cstdio>\n#include \"words.h\"\nint main() { std::puts(WORDS); return 0; }\n")
+FilePath(repo, "src/words.h").writeText("#define WORDS \"first\"\n")
+FilePath(repo, "lib/extra.txt").writeText("taken away later")
+
+val got = FilePath(dir, "got")
+got.mkdir()
+val out = FilePath(got, "ww.exe")
+val heard : List<string> = []
+fun buildOf() : BuildResult {
+  heard.clear()
+  return remoteBuild(there, keys, buildFiles(repo), out, { m -> if (m["live"] != null) { heard.add(m["live"] as string) } })
+}
+fun runBuilt() : string => Process.run([out.text]).output.trim()
+
+val first = buildOf()
+println(first.exitCode, first.filesSent, runBuilt())                         // expect: 0 4 first
+println(heard[0].startsWith("building with clang"), heard[0].endsWith("of 4 files, 4 changed and 0 taken away"))   // expect: true true
+// Again: nothing travels, nothing is made.
+val second = buildOf()
+println(second.exitCode, second.filesSent, heard.any { it.contains("no work to do") }, runBuilt())   // expect: 0 0 true first
+// The header changed and lib's file taken away: the header alone travels, main.cpp is made again.
+FilePath(repo, "src/words.h").writeText("#define WORDS \"second\"\n")
+FilePath(repo, "lib/extra.txt").delete()
+val third = buildOf()
+println(third.exitCode, third.filesSent, heard[0].endsWith("of 3 files, 1 changed and 1 taken away"), heard.any { it.contains("main.cpp") }, runBuilt())
+// expect: 0 1 true true second
+// Code that does not compile: the build fails and says why; the ww.exe of the last one stays.
+FilePath(repo, "src/main.cpp").writeText("int main() { return nope; }\n")
+val broken = buildOf()
+println(broken.exitCode != 0, heard.any { it.contains("nope") }, runBuilt(), FilePath(got, "ww.exe.part").exists())   // expect: true true second false
+
+// What the server keeps of them: the last first, a build's log.
+val kept = serverLogs(there, keys, {"logs": "runs"})["runs"] as List<any?>
+val last = kept[0] as Map<string, any?>
+println(kept.size, last["arguments"], last["exit"] != 0)                       // expect: 4 ["--build"] true
+println("${serverLogs(there, keys, {"logs": "run", "id": last["id"], "what": "report"})["text"]}".contains("nope"))   // expect: true
+
+// A client the server is not paired with.
+val stranger = Keys(FilePath(dir, "stranger"), "a stranger")
+try {
+  remoteBuild(there, stranger, buildFiles(repo), out, { m -> })
+} catch (e : IOException) {
+  println("refused")                                                          // expect: refused
+}
+
+server.kill()
+server.waitFor()
+dir.deleteRecursively()
