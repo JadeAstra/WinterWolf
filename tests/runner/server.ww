@@ -202,6 +202,7 @@ Program.onUncaughtError = { e ->
     Program.output.println("an error nobody caught: $e")
     Program.output.flush()
   } catch (e2 : IOException) { }
+  try { say("an error nobody caught: ${e.stackTraceToString().trim().replace("\n", "\n    ")}") } catch (e2 : Exception) { }
 }
 // What the window shows of what it does, told from any thread (null without one).
 var onSaid : ((string) -> unit)? = null
@@ -241,6 +242,35 @@ fun say(text : string) {
       serverLog.appendText(line + "\n")
     } catch (e : IOException) { }
     onSaid?.invoke(line)
+  }
+}
+
+// Why it ended, in its log (the user, 2026-12-09: "intel's test client was closed, do we know
+// why?"; its log had simply stopped). An error nobody caught written there with where it was
+// made; its ending written as it ends, however that comes (exit, the end of its code, shutdown,
+// logoff); and a file that says it runs (its process, when it started, its last sign of life each
+// minute), let go of as it ends: found as it starts again, the last one ended without a word.
+// That one is told apart by when the computer started (steady_clock counts from then, on Windows
+// and on Linux, where time asleep is left out: about).
+val computerStarted = Instant.now() - (clock() * 1e9).nanoseconds
+val runningFile = FilePath(state, "running.txt")
+fun shortTime(t : Instant) : string => t.toString()[0..<19].replace("T", " ")
+fun markRunning() {
+  try { runningFile.writeText("${Program.processId} ${serverStarted} ${Instant.now()}\n") } catch (e : IOException) { }
+}
+fun lastEnding() : string? {
+  try {
+    if (!runningFile.exists()) { return null }
+    val parts = runningFile.readText().trim().split(" ")
+    if (parts.size < 3) { return null }
+    // One this one was started to replace (an update), which ends as this one listens: no news.
+    if (parts[0] == (Program.environment["WW_TEST_SERVER_REPLACES"] ?: "")) { return null }
+    val lastSeen = Instant.parse(parts[2])
+    return computerStarted > lastSeen
+      ? "the last run of this server (process ${parts[0]}, from ${shortTime(Instant.parse(parts[1]))}) ended as the computer stopped: it started again at about ${shortTime(computerStarted)}, after its last sign of life at ${shortTime(lastSeen)}"
+      : "the last run of this server (process ${parts[0]}, from ${shortTime(Instant.parse(parts[1]))}) ended without a word within a minute of ${shortTime(lastSeen)}, the computer still on: it was ended from outside (Task Manager, a process tree ended) or failed below ww"
+  } catch (e : Exception) {
+    return null
   }
 }
 
@@ -604,7 +634,7 @@ fun answerStatus(wire : Wire) throws IOException {
       going.add({"id": id})
     }
   }
-  wire.sendJson({"status": {"runs": going, "since": serverStarted.toString(), "system": thisSystem,
+  wire.sendJson({"status": {"runs": going, "since": serverStarted.toString(), "computerStarted": computerStarted.toString(), "system": thisSystem,
                             "kind": updatable ? "windows-program" : (sourceUpdatable ? "source-updatable" : "source"),
                             "settings": {"parallel": parallel, "gcParallel": gcParallel, "memory": memory, "keepStore": keepStore}}})
 }
@@ -1482,7 +1512,7 @@ suspend fun restartAs(swaps : List<Swap>, fingerprint : string?) {
     }
     // What the new one was built of, written before it starts: it answers with it at once.
     if (fingerprint != null) { fingerprintFile.writeText(fingerprint!! + "\n") }
-    val started = Process(command, output = Stream.discard, error = Stream.discard)
+    val started = Process(command, output = Stream.discard, error = Stream.discard, environment = {"WW_TEST_SERVER_REPLACES": "${Program.processId}"})
     // 120 s: one run from its source compiles itself first, which under load took some 30 s (the
     // Fedora VM, 2026-11-28: it listened as the 30 s it had ran out, a client heard it, and it was
     // put back under the client). Looked for once more as the time runs out.
@@ -1513,7 +1543,7 @@ suspend fun restartAs(swaps : List<Swap>, fingerprint : string?) {
       s.old.moveTo(s.target)
     }
     if (fingerprint != null) { fingerprintFile.writeText(before + "\n") }
-    Process(command, output = Stream.discard, error = Stream.discard)
+    Process(command, output = Stream.discard, error = Stream.discard, environment = {"WW_TEST_SERVER_REPLACES": "${Program.processId}"})
     exit(0)
   } catch (e : IOException) {
     say("the update could not be put in place: ${e.message}")
@@ -1758,7 +1788,22 @@ if (windowed) {
 }
 
 say("ww test server, listening on port ${listener.localPort}")
-if (addresses.isNotEmpty()) { say("this computer: ${System.hostName}, ${addresses.join(", ")}") }
+if (addresses.isNotEmpty()) { say("this computer: ${System.hostName}, ${addresses.join(", ")}, started at about ${shortTime(computerStarted)}") }
+val endedBefore = lastEnding()
+if (endedBefore != null) { say(endedBefore!!) }
+markRunning()
+thread(daemon = true) {
+  while (true) {
+    Thread.sleep(60.seconds)
+    markRunning()
+  }
+}
+Program.onExit(5.seconds) {
+  say("it ends (process ${Program.processId})")
+  try {
+    if (runningFile.readText().startsWith("${Program.processId} ")) { runningFile.delete() }
+  } catch (e : IOException) { }
+}
 if (paired().isEmpty() or pairAsked) {
   pairNow()
 } else {

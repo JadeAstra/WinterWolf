@@ -1,0 +1,41 @@
+// A test server says in its log how its last run ended (the user, 2026-12-09: "intel's test client
+// was closed, do we know why?", its log having simply stopped): one ended from outside is told of
+// as the next starts; one that ends of itself says so, and leaves nothing behind that says it runs.
+// from source only: it starts the server next to this file
+val ww = Process.currentCommand()[0]
+val tests = FilePath(Process.currentCommand()[1]).absolute.parent!!
+val dir = FilePath.createTempDirectory("ww-server-endings")
+val state = FilePath(dir, "state")
+val log = FilePath(state, "server.log")
+
+fun start(more : List<string> = []) : Process {
+  val p = Process([ww, FilePath(tests, "runner/server.ww").text, "--state", state.text, "--port", "0", "--pair-port", "0", "--console", "--local"] + more,
+                  directory = dir, limits = ProcessLimits(processes = 8))
+  while (true) {
+    val line = p.output.readLine() ?: break
+    if (line!!.contains("pairing code")) { break }
+  }
+  return p
+}
+
+// Ended from outside: the next one says so, and when the computer started.
+val first = start()
+println(FilePath(state, "running.txt").exists())   // expect: true
+first.kill()
+first.waitFor()
+val second = start(["--lifetime", "2"])
+println(log.readText().contains("this computer: ") and log.readText().contains(", started at about "))   // expect: true
+println(log.readLines().any { it.contains("ended without a word within a minute of") })   // expect: true
+
+// Ending of itself: said, and the file that says it runs let go of.
+second.output.readText()
+println(second.waitFor(), FilePath(state, "running.txt").exists())   // expect: 0 false
+println(log.readLines().last().contains("it ends (process "))   // expect: true
+
+// Started again after that: nothing said of the last one.
+val third = start(["--lifetime", "1"])
+third.output.readText()
+third.waitFor()
+println(log.readLines().count { it.contains("ended without a word") })   // expect: 1
+
+try { dir.deleteRecursively() } catch (e : IOException) { }
