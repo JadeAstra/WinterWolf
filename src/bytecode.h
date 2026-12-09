@@ -900,6 +900,10 @@ struct FunctionProto {
     // And the type each of its returns is checked to be (CHECK_RETURN: int, float or bool), the same at
     // every one; 0 where not: a call's result taken as of that kind after it, checked where it is loaded.
     uint8_t nativeReturnType = 0;
+    // And where each of its returns gives back a value of a value type it has just made (`return Ball(...)`: WITH_FRAME_DESTINATION,
+    // CALL, the class read from a global, CHECK_RETURN), that global (0.9.50247); UINT16_MAX where not: a call's result taken as a
+    // value of that class after it (a guess, checked where its fields are read: valpf).
+    uint16_t nativeReturnGlobal = UINT16_MAX;
     // How many calls native code has made to it, and how many of those it left for the VM in (counted by the
     // ncall step and VM::pushLeftFrames): where it leaves on more than one in eight, its code is no callee's
     // (a call of it the VM's again, which costs less than leaving from under native code each time).
@@ -917,6 +921,13 @@ struct FunctionProto {
     // How many times its whole region, refused as callees it calls had no code yet, was made again as one of them came to
     // have code (WW_WAKE_REFUSED, 2026-12-07; wakeBodyWaiters): at most four.
     uint8_t nativeRefusedWakes = 0;
+    // Its whole region not made yet, as a short loop it would keep in had not been counted (0.9.50247, regions.cpp sets it as it
+    // makes none; publishFunction counts more calls first): how many times so, at most four.
+    uint8_t nativeWholeWaits = 0;
+    // The places its ENTER_PLACES gives its frame, where a call from native code may enter its whole region (0.9.50247): the caller
+    // gives them (CallInfo::placeCount). 0 for none.
+    uint8_t nativePlaceCount = 0;
+    bool nativeWholeWaiting = false;
     // The classes each method call met (emitter plan part 7.1), by its cache's number (R_INVOKE's):
     // up to four classes' numbers (ObjClass::callId, 1 to 32767), 16 bits each from bit 0, bit 63 a
     // mark that a fifth came; and how often each was met where the cache missed, 16 bits each (at

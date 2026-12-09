@@ -168,6 +168,9 @@ public:
     // itself, which means a global: the object it runs on has nothing by the name, as its type
     // says. It is the global whatever the object turns out to be, as in a method of a class.
     bool globalPastReceiver(const Node& at) const;
+    // A bare name in a method that is a static member or class of the class or one around it, no member of the object
+    // having it (0.9.50247): the compiler reads the static, not looking on the object first.
+    bool staticPastReceiver(const Node& at) const;
     // A call of a class's name that chose a secondary constructor: the static function made of it.
     const FunctionDecl* secondaryConstructor(const CallExpr& call) const;
     // A value type made from its header with literal defaults left out: those defaults, which

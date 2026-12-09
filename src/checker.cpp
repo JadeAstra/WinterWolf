@@ -6102,9 +6102,15 @@ struct Checker::Impl {
             }
             for (ClassInfo* c = ctx->cls; c != nullptr; c = c->outer) {
                 auto s = c->statics.find(n.name);
-                if (s != c->statics.end()) return fieldType(noteConst(n, s->second));
+                if (s != c->statics.end()) {
+                    noteStaticPastReceiver(n);
+                    return fieldType(noteConst(n, s->second));
+                }
                 auto nested = c->nested.find(n.name);
-                if (nested != c->nested.end()) return nested->second->isObject ? classType(nested->second) : unknownType();
+                if (nested != c->nested.end()) {
+                    noteStaticPastReceiver(n);
+                    return nested->second->isObject ? classType(nested->second) : unknownType();
+                }
             }
             // An object or a class written inside a method reaches the members of the object that
             // method runs on (D57), innermost first.
@@ -7759,6 +7765,11 @@ struct Checker::Impl {
                 list.args[0].kind == Type::Class && !list.args[0].nullable && list.args[0].cls != nullptr && list.args[0].cls->isValue &&
                 silent == 0)
                 builtInPlace.insert(&a);
+            // And in std's __parallelReplace (0.9.5235), a list of T, which the section gives it only where it is a list of
+            // values: each item's replacement built where the item is, as the section's C++ loop did (pendingDestination_).
+            else if (a.op == TokenType::Eq && a.value->kind == ExprKind::Call && list.kind == Type::List && list.args.size() == 1 &&
+                     list.args[0].kind == Type::TypeParam && ctx != nullptr && ctx->fn != nullptr && ctx->fn->name == "__parallelReplace" && silent == 0)
+                builtInPlace.insert(&a);
         }
         Type target = unknownType();
         std::string targetName;
@@ -9270,6 +9281,17 @@ struct Checker::Impl {
     // function of the object's type, which a bare name read as a value does not mean (examples/sudoku.ww:
     // `regions[i, j]` of the program's `val regions`, in a block run on a Grid, read std's `Grid.regions`).
     std::unordered_set<const Node*> globalsPastReceiver;
+    // A bare name in a method, read or called, that the checker found a static member or class of the class (or of one around it)
+    // by: no member of the object has it, the class's members all known (0.9.50247). The compiler reads the static, not looking on the
+    // object first (TRY_IMPLICIT), where a subclass's member of the name took over and native code left (`Tracks(nc, nr)` in
+    // GridPane.tracks, GridPane having an interface). WW_STATIC_TRY_IMPLICIT=1: looked on the object first, as before.
+    std::unordered_set<const Node*> staticsPastReceiver;
+    void noteStaticPastReceiver(const Node& at) {
+        static const bool off = std::getenv("WW_STATIC_TRY_IMPLICIT") != nullptr;
+        if (!off && silent == 0 && ctx != nullptr && !ctx->isLambda && !ctx->hasReceiver && ctx->cls != nullptr && !ctx->isStatic &&
+            ctx->cls->outerThis.empty() && !hasUnknownSuper(ctx->cls))
+            staticsPastReceiver.insert(&at);
+    }
     bool pastReceiver(const std::string& name) {
         if (silent != 0 || ctx == nullptr || findGlobal(*unit, name) == nullptr) return false;
         if (!ctx->isLambda) return ctx->hasReceiver && ctx->cls == nullptr;
@@ -12099,9 +12121,13 @@ struct Checker::Impl {
                 }
                 for (ClassInfo* k = ctx->cls; k != nullptr; k = k->outer) {
                     auto s = k->staticMethods.find(n);
-                    if (s != k->staticMethods.end()) return callFunctions(s->second, c, n, {}, nullptr);
+                    if (s != k->staticMethods.end()) {
+                        noteStaticPastReceiver(*c.callee);
+                        return callFunctions(s->second, c, n, {}, nullptr);
+                    }
                     auto nested = k->nested.find(n);
                     if (nested != k->nested.end() && !nested->second->isObject) {
+                        noteStaticPastReceiver(*c.callee);
                         Args args{c.args, c.names, c.trailingLambda, c.hasSpread, &c.spread};
                         return constructorCall(nested->second, args, c.typeArgs, c);
                     }
@@ -14499,6 +14525,7 @@ const std::vector<const Expr*>* Checker::headerDefaults(const CallExpr& call) co
 }
 
 bool Checker::globalPastReceiver(const Node& at) const { return impl_->globalsPastReceiver.count(&at) != 0; }
+bool Checker::staticPastReceiver(const Node& at) const { return impl_->staticsPastReceiver.count(&at) != 0; }
 
 const FunctionDecl* Checker::secondaryConstructor(const CallExpr& call) const {
     auto found = impl_->secondaryCalls.find(&call);

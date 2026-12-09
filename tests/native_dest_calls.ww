@@ -1,0 +1,75 @@
+// A value made where its caller's place for it is, through native calls (0.9.5235): a parallel stream's replaceAll
+// run by WinterWolf code once a piece (__parallelReplace, the band alone), each item's place given to the lambda
+// (WITH_DESTINATION_AT, CallInfo::destSlot) and on to the method it calls (WITH_FRAME_DESTINATION left out,
+// CallInfo::passesDest), the value made there (mkdest) and the Ref to it taken as the call's result; `pts[i] =
+// pts[i].moved(...)` in a loop (setsame: nothing to write where the result is the item). Results made elsewhere, items
+// given back as they are, null items and a throw too. Each run many times, as regions are made once a loop has gone
+// round; every answer is what `ww --interpret` gives (the test runner runs it both ways).
+
+value Ball(val x : float, val y : float, val dx : float, val dy : float) {
+  fun moved(w : float, h : float) : Ball {
+    var nx = x + dx
+    var ny = y + dy
+    var ndx = dx
+    var ndy = dy
+    if (nx < 0.0 or nx > w) { ndx = -ndx; nx = x + ndx }
+    if (ny < 0.0 or ny > h) { ndy = -ndy; ny = y + ndy }
+    return Ball(nx, ny, ndx, ndy)
+  }
+}
+
+fun balls(count : int) : List<Ball> {
+  val out : List<Ball> = []
+  for (i in 0 ..< count) { out.add(Ball((i * 37 % 300) * 1.0, (i * 53 % 200) * 1.0, (i % 5 - 2) * 0.5 + 0.25, (i % 3 - 1) * 0.75 + 0.5)) }
+  return out
+}
+
+fun total(bs : List<Ball>) : float {
+  var sum = 0.0
+  for (b in bs) { sum += b.x * 3.0 + b.y + b.dx * 7.0 - b.dy }
+  return sum
+}
+
+// Each core's items moved, many rounds.
+val a = balls(20000)
+for (round in 0 ..< 60) { a.parallelStream().replaceAll { it.moved(300.0, 200.0) } }
+println(total(a), a[17], a[19999])   // expect: 12046392.25 Ball(x=44.0, y=176.0, dx=0.25, dy=1.25) Ball(x=238.0, y=177.0, dx=1.25, dy=0.5)
+
+// Some items given a value made elsewhere, some given back as they are.
+val fixed = Ball(1.0, 2.0, 0.0, 0.0)
+val b = balls(20000)
+for (round in 0 ..< 40) {
+  b.parallelStream().replaceAll { if (it.x > 250.0) { fixed } else if (it.y > 150.0) { it } else { it.moved(300.0, 200.0) } }
+}
+println(total(b), b[3], b[19998])   // expect: 7838291.0 Ball(x=111.0, y=159.0, dx=0.75, dy=-0.25) Ball(x=156.0, y=84.0, dx=0.75, dy=-0.25)
+
+// A list that may hold null: null items replaced by setting them.
+val c : List<Ball?> = []
+for (i in 0 ..< 5000) { c.add(i % 9 == 0 ? null : Ball(i % 50 * 1.0, i % 40 * 1.0, 0.5, -0.5)) }
+for (round in 0 ..< 30) { c.parallelStream().replaceAll { it == null ? Ball(0.0, 0.0, 1.0, 1.0) : it.moved(100.0, 100.0) } }
+var cs = 0.0
+for (m in c) { if (m != null) { cs += m.x + m.y * 2.0 } }
+println(cs, c[0], c[9], c[10])   // expect: 317234.0 Ball(x=29.0, y=29.0, dx=1.0, dy=1.0) Ball(x=29.0, y=29.0, dx=1.0, dy=1.0) Ball(x=25.0, y=5.0, dx=0.5, dy=0.5)
+
+// One core's loop, the item its own place: made there, or set where made elsewhere.
+fun stepAll(ps : List<Ball>, rounds : int) {
+  for (r in 0 ..< rounds) {
+    for (i in 0 ..< ps.size) {
+      ps[i] = i % 11 == 0 ? fixed : ps[i].moved(300.0, 200.0)
+    }
+  }
+}
+val d = balls(3000)
+stepAll(d, 50)
+println(total(d), d[0], d[1], d[2999])   // expect: 1628121.75 Ball(x=1.0, y=2.0, dx=0.0, dy=0.0) Ball(x=24.5, y=78.0, dx=-0.25, dy=0.5) Ball(x=273.0, y=189.5, dx=-1.25, dy=-1.25)
+
+// A throw from one item: the section ends with it, caught where it was started.
+fun failing(bs : List<Ball>) : string {
+  try {
+    for (round in 0 ..< 20) { bs.parallelStream().replaceAll { if (it.x == 111.0) { throw IllegalStateException("ball at 111") }; it.moved(300.0, 200.0) } }
+  } catch (e : IllegalStateException) {
+    return "caught " + e.message
+  }
+  return "none"
+}
+println(failing(balls(4000)))   // expect: caught ball at 111

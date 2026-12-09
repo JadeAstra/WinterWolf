@@ -1020,6 +1020,10 @@ struct SandboxEntry {
 const SandboxEntry* sandboxEntryOf(const std::string& name);
 
 // maxArgs of -1 means variadic.
+// The names of the statics of built-in classes marked leaf (ObjNative::leaf, 0.9.50247): a function's region may start at a call of
+// one on a global (regions.cpp's functionHeadOf, made before the program runs, which knows no global's value).
+inline constexpr const char* kLeafStaticNames[] = {"width", "charWidth"};
+
 struct ObjNative final : Obj {
     const std::string name;
     const int minArgs, maxArgs;
@@ -1029,6 +1033,11 @@ struct ObjNative final : Obj {
     bool parallelSafe = true;
     // True for one given the list a parallel section is over that reads none of its items (__parallel.band): not refused it.
     bool readsNoBand = false;
+    // True for one that runs no WinterWolf code, sets no call going in its place and keeps none of its arguments (0.9.50247):
+    // native code may call it itself (RegionShared::callNative), the region going on (`__text.width` in TextFont.width).
+    bool leaf = false;
+    // So too where no argument is an object but a string (0.9.50247: compareValues, which calls an object's compareTo, WinterWolf code).
+    bool leafPlain = false;
     // What it is in a sandbox, from the table; null where the table has no line for it.
     const SandboxEntry* const sandbox;
     // Refused where it is called in a sandbox (VM::callValue): classed so, or not classed.
@@ -1363,6 +1372,11 @@ struct ObjClass final : Obj {
         uint32_t field = 0;
         int32_t argument = 0;
         Value constant = Value::null();
+        // The argument checked first as CHECK_PARAM checks it (0.9.50247: a value type's, `insets : Insets`): its type and class; 0 for none.
+        // Planned for native code alone (a field kept inside the object), fieldsFromPlan leaving it to the function.
+        uint8_t checkedType = 0;
+        const ObjClass* checkedClass = nullptr;
+        uint16_t checkedGlobal = 0;  // (the global CHECK_PARAM's class is read from: checkedClass null where not made yet)
     };
     bool initPlanned = false;
     std::vector<PlannedField> initPlan;
@@ -1373,6 +1387,7 @@ struct ObjClass final : Obj {
     // classes of the process alike, and never given again; 0 (none yet, or past 32767) and its
     // methods are looked up at each call.
     uint16_t callId = 0;
+    bool planLater = false;  // (its fields' and initializer's plans made as its first object is made: VM::planHeaderLater, 0.9.50247)
     static uint16_t nextCallId() {
         static std::atomic<uint32_t> given{0};
         const uint32_t n = given.fetch_add(1, std::memory_order_relaxed) + 1;

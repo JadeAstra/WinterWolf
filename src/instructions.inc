@@ -2428,15 +2428,8 @@ CASE(WithRefResult) {
 }
 CASE(FieldDestination) {
     {
-    ObjString* name = asString(consts[READ_U16()]);
-    const Value obj = sp_[-1];
-    Value place = Value::null();
-    if (obj.isObjType(ObjType::Instance) && asInstance(obj)->inlined) {
-        ObjInstance* instance = asInstance(obj);
-        const int64_t at = instance->fieldIndex(name);
-        if (at >= 0 && instance->fields()[at].isRef() && instance->fields()[at].as.obj == instance) place = instance->fields()[at];
-    }
-    sp_[-1] = place;
+    const ObjString* name = asString(consts[READ_U16()]);
+    sp_[-1] = fieldDestinationOf(sp_[-1], name);
     DONE();
 }
 }

@@ -1,0 +1,126 @@
+// A call whose result is read where it is (WITH_REF_RESULT, 0.9.50247): made in native code, the call native too, its
+// callee given an undefined dest (CallInfo::keptDest) as the VM gives it. A value the callee has just made (read as
+// that class after the call, a guess), a value kept inside an object or a list given back as a Ref and read in place, a
+// value in the callee's own place (boxed as it returns), calls one after another, a throw, and a parallel map's lambda.
+// Each run many times, as regions are made once a loop has gone round; every answer is what `ww --interpret` gives (the
+// test runner runs it both ways).
+
+value Ball(val x : float, val y : float, val dx : float, val dy : float) {
+  fun moved(w : float, h : float) : Ball {
+    var nx = x + dx
+    var ny = y + dy
+    var ndx = dx
+    var ndy = dy
+    if (nx < 0.0 or nx > w) { ndx = -ndx; nx = x + ndx }
+    if (ny < 0.0 or ny > h) { ndy = -ndy; ny = y + ndy }
+    return Ball(nx, ny, ndx, ndy)
+  }
+}
+
+value Sizes(val min : int, val pref : int, val max : int)
+
+class Node(var k : int) {
+  var cache = Sizes(k, k * 2, k * 3)
+  fun sizes() : Sizes { return cache }
+  fun grow() { k += 1; cache = Sizes(k, k * 2, k * 3) }
+}
+
+fun balls(count : int) : List<Ball> {
+  val out : List<Ball> = []
+  for (i in 0 ..< count) { out.add(Ball((i * 37 % 300) * 1.0, (i * 53 % 200) * 1.0, (i % 5 - 2) * 0.5 + 0.25, (i % 3 - 1) * 0.75 + 0.5)) }
+  return out
+}
+
+// A value just made, its field read after the call.
+fun movedX(bs : List<Ball>) : float {
+  var s = 0.0
+  for (b in bs) { s += b.moved(300.0, 200.0).x }
+  return s
+}
+val bs = balls(5000)
+var sx = 0.0
+for (round in 0 ..< 40) { sx += movedX(bs) }
+println(sx)   // expect: 29947020.0
+
+// Moved twice, then read.
+fun movedTwice(bs : List<Ball>) : float {
+  var s = 0.0
+  for (b in bs) { s += b.moved(300.0, 200.0).moved(300.0, 200.0).y }
+  return s
+}
+var sy = 0.0
+for (round in 0 ..< 40) { sy += movedTwice(bs) }
+println(sy)   // expect: 20097700.0
+
+// A value kept inside an object, read in place; the object changed between reads.
+fun prefs(nodes : List<Node>) : int {
+  var s = 0
+  for (n in nodes) { s += n.sizes().pref + n.sizes().max }
+  return s
+}
+val nodes : List<Node> = []
+for (i in 0 ..< 3000) { nodes.add(Node(i % 17)) }
+var sp = 0
+for (round in 0 ..< 40) {
+  sp += prefs(nodes)
+  if (round % 10 == 0) { for (n in nodes) { n.grow() } }
+}
+println(sp)   // expect: 6232800
+
+// One kept in a variable keeps its value when the object changes.
+val n0 = Node(5)
+val kept = n0.sizes()
+n0.grow()
+println(kept.pref, n0.sizes().pref)   // expect: 10 12
+
+// A list's item given back.
+fun itemOf(bs : List<Ball>, i : int) : Ball { return bs[i] }
+fun items(bs : List<Ball>) : float {
+  var s = 0.0
+  for (i in 0 ..< bs.size) { s += itemOf(bs, i).dx }
+  return s
+}
+var sd = 0.0
+for (round in 0 ..< 40) { sd += items(bs) }
+println(sd)   // expect: 50000.0
+
+// A value in the callee's own place (a variable it changes), boxed as it returns.
+fun madeHere(k : int) : Sizes {
+  var s = Sizes(k, k + 1, k + 2)
+  if (k % 2 == 0) { s = Sizes(k * 2, k * 2 + 1, k * 2 + 2) }
+  return s
+}
+fun owned(count : int) : int {
+  var s = 0
+  for (k in 0 ..< count) { s += madeHere(k).pref }
+  return s
+}
+var so = 0
+for (round in 0 ..< 40) { so += owned(2000) }
+println(so)   // expect: 120000000
+
+// A throw from the callee, caught.
+value Pick(val v : int) {
+  fun checked(limit : int) : Pick {
+    if (v > limit) { throw IllegalStateException("too big: " + v) }
+    return Pick(v + 1)
+  }
+}
+fun picks(count : int, limit : int) : int {
+  var s = 0
+  for (k in 0 ..< count) { s += Pick(k).checked(limit).v }
+  return s
+}
+var caught = ""
+var sk = 0
+for (round in 0 ..< 40) {
+  val limit = if (round == 39) { 500 } else { 5000 }
+  try { sk += picks(1000, limit) } catch (e : IllegalStateException) { caught = e.message ?: "" }
+}
+println(sk, caught)   // expect: 19519500 too big: 501
+
+// A parallel map's lambda.
+val big = balls(40000)
+var sm = 0.0
+for (round in 0 ..< 20) { sm += big.parallelStream().map { it.moved(300.0, 200.0).x }.toList()[round * 997] }
+println(sm)   // expect: 3616.5

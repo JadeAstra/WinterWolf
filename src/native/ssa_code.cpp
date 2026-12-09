@@ -92,6 +92,8 @@ std::vector<std::pair<uint32_t, void*>> emit(const Graph& g, const Code& c, std:
                 case MOp::Kind::Ret: add("ret").ret = m.ret; break;
                 case MOp::Kind::Call: {
                     // (Through a table of each class's method, part 7.4: ncallv.)
+                    // (A callee with places, 0.9.50247: where they start found first, plcnext, where the context has it not yet.)
+                    if (static_cast<const native::CallInfo*>(m.call)->placeCount > 0) add("plcnext");
                     native::Step& st = add(static_cast<const native::CallInfo*>(m.call)->table != nullptr ? "ncallv" : "ncall");
                     st.ki = static_cast<int64_t>(reinterpret_cast<intptr_t>(m.call));
                     st.jump = label.at(m.jump);

@@ -1,0 +1,106 @@
+// Getters of values kept inside objects, as Jade's Component.minSize, prefSize and maxSize read its Sizes (0.9.50247): a
+// field holding a value read where it is (GET_OWN_REF, copied as its Ref: getpv), checked to be of its class (fitst, a Ref
+// into an object), a value of it read one deeper (GET_PROP_REF: refsub), a call whose value goes into a variable's place
+// made in native code (WITH_PLACE, the call, SET_PLACE: setplacev), a cache made again now and then (the getter's VM part,
+// left from under the calls), a short loop kept in a whole function's region (its rounds counted from its template: cntadd),
+// a value of another class where one was guessed, and a throw. Each run many times, as regions are made once a loop has gone
+// round; every answer is what `ww --interpret` gives (the test runner runs it both ways).
+
+value Size(val width : int, val height : int)
+value Sizes(val min : Size, val pref : Size, val max : Size)
+
+// What a box holds works its sizes out, as a Component's content does.
+class Content(var w : int) {
+  fun sizes() : Sizes => Sizes(Size(w, 1), Size(w * 2, 2 + w % 3), Size(w * 3, 3))
+}
+
+var generation = 0
+var scale = 1.0
+
+class Box(w : int) {
+  val content = Content(w)
+  private var cache = Sizes(Size(0, 0), Size(0, 0), Size(0, 0))
+  private var valid = false
+  private var cachedGen = -1
+  private var cachedScale = 0.0
+  var minOverride : Size? = null
+  var prefOverride : Size? = null
+  var maxOverride : Size? = null
+  private fun sizes() : Sizes {
+    val gen = generation
+    val now = scale
+    if (valid and cachedGen == gen and cachedScale == now) { return cache }
+    cache = content.sizes()
+    valid = true
+    cachedGen = gen
+    cachedScale = now
+    return cache
+  }
+  fun invalidate() { valid = false }
+  fun minSize() : Size => minOverride ?: sizes().min
+  fun prefSize() : Size => prefOverride ?: sizes().pref
+  fun maxSize() : Size => maxOverride ?: sizes().max
+}
+
+// What a row of boxes needs, as GridPane.tracks adds it up: each getter's value in a variable's place, its fields read after.
+fun needs(boxes : List<Box>) : int {
+  var sum = 0
+  for (b in boxes) {
+    val p = b.prefSize()
+    val m = b.minSize()
+    val x = b.maxSize()
+    sum += p.width * 3 + p.height + m.width - x.height + x.width % 7
+  }
+  return sum
+}
+
+// A short loop over a range, as GridPane.spanSize: called often, gone round once or twice.
+fun spanSum(sizes : List<int>, start : int, span : int, gap : int) : int {
+  var s = gap * (span - 1)
+  for (i in start..<start + span) { s += sizes[i] }
+  return s
+}
+
+fun main() {
+  val boxes : List<Box> = []
+  for (i in 0 ..< 40) { boxes.add(Box(i + 1)) }
+  boxes[5].prefOverride = Size(99, 9)
+
+  // Many rounds, the caches made again every fourth one (the getters leave from under the calls then).
+  var total = 0
+  for (round in 0 ..< 3000) {
+    if (round % 4 == 0) { for (b in boxes) { b.invalidate() } }
+    if (round % 7 == 0) { generation += 1 }
+    if (round == 1500) { boxes[7].content.w = 1000 }
+    total += needs(boxes)
+  }
+  println(total)  // expect: 28806000
+
+  // A value kept in a variable's place, then the object's cache changed: the variable keeps what it was given.
+  val b = boxes[3]
+  val kept = b.prefSize()
+  b.content.w = 500
+  b.invalidate()
+  val now = b.prefSize()
+  println("${kept.width} ${now.width}")  // expect: 8 1000
+
+  // A short loop in a function called many times.
+  val widths = [3, 5, 7, 11, 13, 17]
+  var spans = 0
+  for (k in 0 ..< 200000) { spans += spanSum(widths, k % 5, 1 + k % 2, 2) }
+  println(spans)  // expect: 2820000
+
+  // A throw in the middle: the variables' places as the VM leaves them.
+  var caught = ""
+  try {
+    for (round in 0 ..< 2000) {
+      val p = boxes[round % 40].prefSize()
+      if (round == 1999) { throw IllegalStateException("at ${p.width}") }
+    }
+  } catch (e : IllegalStateException) {
+    caught = e.message ?: ""
+  }
+  println(caught)  // expect: at 80
+}
+
+main()

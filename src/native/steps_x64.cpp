@@ -943,6 +943,47 @@ STEP(safepoint) {
 // cannot be made, on to the way out after, the VM making it. (The callee runs on the caller's stack
 // less 16 bytes, so that a call of C++ in it still finds the stack on 16; what walks the stack from
 // inside a callee does not find the caller.)
+// Right after `cmp byte [rdx - 16], Ref` on the callee's result: a Ref leaves for the VM (its RETURN would not take one
+// quickly), but where the call gave the callee this region's own place for its result (CallInfo::passesDest) and the Ref
+// is to that place, as the VM's RETURN keeps it (madeAsAsked): taken as any result (0.9.5235: bench/bounce_moved.ww's
+// replaceAll lambda calling Ball.moved, which makes its Ball in that place and returned through the VM's frames, rebuilt
+// at each call). WW_DEST_REF_LEFT=1: left, as before.
+// Right after a WITH_REF_RESULT left out (CallInfo::keptDest, 0.9.50247): any Ref but one to a frame's own place, as the
+// VM's RETURN keeps it for a caller that keeps it where it is (keptAsItIs): jade_layout's `sizes()`, its cached Sizes in
+// the node. WW_KEPT_REF_LEFT=1: left.
+void refTaken(Encoder& e, const EmitPlace& p, const CallInfo& c, Target left) {
+    static const bool asBefore = std::getenv("WW_DEST_REF_LEFT") != nullptr;
+    static const bool keptLeft = std::getenv("WW_KEPT_REF_LEFT") != nullptr;
+    if (c.keptDest != nullptr && !keptLeft) {
+        const int plain = e.label();
+        e.jump(NE, local(plain));
+        e.load(r8, at(rdx, -Lay::kValueSize + 8));
+        e.cmpByteImm(at(r8, Lay::kObjType), Lay::kTypePlaces);
+        e.jump(E, left);
+        e.bind(plain);
+        return;
+    }
+    if ((!c.passesDest && c.destSlot < 0) || asBefore) {
+        e.jump(E, left);
+        return;
+    }
+    const int plain = e.label();
+    e.jump(NE, local(plain));
+    if (c.destSlot >= 0) {
+        e.lea(r9, slotAt(c.destSlot));  // (the place in the caller's slot, CallInfo::destSlot)
+    } else {
+        e.load(r9, contextAt(p, offsetof(RegionContext, dest)));
+        e.test(r9, r9);
+        e.jump(E, left);
+    }
+    e.load(r8, at(rdx, -Lay::kValueSize));
+    e.aluLoad(Enc::Cmp, r8, at(r9));
+    e.jump(NE, left);
+    e.load(r8, at(rdx, -Lay::kValueSize + 8));
+    e.aluLoad(Enc::Cmp, r8, at(r9, 8));
+    e.jump(NE, left);
+    e.bind(plain);
+}
 STEP(ncall) {
     const CallInfo& c = *reinterpret_cast<const CallInfo*>(static_cast<intptr_t>(st.ki));
     const int slow = e.label(), left = e.label(), missed = e.label(), none = e.label();
@@ -971,9 +1012,15 @@ STEP(ncall) {
         e.aluLoad(Enc::Cmp, rcx, at(r9, Lay::kClosureProto));
         e.jump(NE, local(other));
     } else if (c.cls == nullptr) {
-        e.movImm64(rcx, static_cast<int64_t>(reinterpret_cast<intptr_t>(c.closure)));
+        // (A static through its class, 0.9.50247: the very class, CallInfo::staticOf; the VM's call where one was ever assigned over.)
+        e.movImm64(rcx, static_cast<int64_t>(reinterpret_cast<intptr_t>(c.staticOf != nullptr ? c.staticOf : c.closure)));
         e.aluLoad(Enc::Cmp, rcx, slotAt(c.f, 8));
         e.jump(NE, local(other));
+        if (c.staticOf != nullptr) {
+            e.movImm64(r9, static_cast<int64_t>(reinterpret_cast<intptr_t>(&staticFunReplaced)));
+            e.cmpByteImm(at(r9), 0);
+            e.jump(NE, local(slow));
+        }
     } else {
         const int shared = e.label();
         e.load(r9, slotAt(c.f, 8));
@@ -1006,6 +1053,13 @@ STEP(ncall) {
             e.cmpByteImm(slotAt(c.x[k]), Lay::kKindByte);
             e.jump(NE, local(slow));
             e.bind(ok);
+        } else if (c.kinds[k] == kKindNumber) {  // (Number, 0.9.50247: an int or a float; a byte the VM's, which widens it)
+            const int ok = e.label();
+            e.cmpByteImm(slotAt(c.x[k]), Lay::kKindInt);
+            e.jump(E, local(ok));
+            e.cmpByteImm(slotAt(c.x[k]), Lay::kKindFloat);
+            e.jump(NE, local(slow));
+            e.bind(ok);
         } else if (c.kinds[k] != 0) {
             e.cmpByteImm(slotAt(c.x[k]), c.kinds[k]);
             e.jump(NE, local(slow));
@@ -1018,12 +1072,26 @@ STEP(ncall) {
     e.lea(r8, slotAt(to + c.calleeEnd));
     e.aluLoad(Enc::Cmp, r8, ctx(offsetof(RegionContext, stackEnd)));
     e.jump(A, local(slow));
+    // A callee with places (0.9.50247, CallInfo::placeCount): room for them in the line's arena past the caller's (placesNext, which
+    // plcnext found); none, the VM's call, which gives them as ENTER_PLACES does.
+    if (c.placeCount > 0) {
+        e.load(r9, ctx(offsetof(RegionContext, placesNext)));
+        e.test(r9, r9);
+        e.jump(E, local(slow));
+        e.lea(r9, at(r9, c.placeCount * Lay::kPlaceStride));
+        e.aluLoad(Enc::Cmp, r9, ctx(offsetof(RegionContext, placesEnd)));
+        e.jump(A, local(slow));
+    }
     e.load(r8, ctx(offsetof(RegionContext, attention)));
     e.cmpByteImm(at(r8), 0);
     e.jump(NE, local(slow));
     // The function and the arguments, each copied whole (R_CALL_PUT).
     e.loadupd(xmm(14), slotAt(c.f));
     e.storeupd(slotAt(to), xmm(14));
+    if (c.staticOf != nullptr) {  // (the function itself in the callee's slot 0, not its class, as the VM's call puts it: 0.9.50247)
+        e.movImm64(r9, static_cast<int64_t>(reinterpret_cast<intptr_t>(c.closure)));
+        e.store(slotAt(to, 8), r9);
+    }
     for (int k = 1; k <= c.argc; k++) {
         const int xk = c.x[k - 1];
         if ((c.flags & (1 << (k - 1))) != 0) {
@@ -1061,8 +1129,24 @@ STEP(ncall) {
     }
     e.incMem(at(r9));
     e.alu32(Enc::Xor, r9, r9);
-    e.store(callee(offsetof(RegionContext, places)), r9);
     e.store(callee(offsetof(RegionContext, tries)), r9);
+    // Its places (0.9.50247): its first, place 0, the last of its run (place k k strides down, as VM::placeOf finds them), and where a
+    // callee of its own starts past them; none, none (and the caller's placesNext, copied with the shared words, passed on).
+    if (c.placeCount > 0) {
+        e.load(r8, ctx(offsetof(RegionContext, placesNext)));
+        e.lea(r9, at(r8, (c.placeCount - 1) * Lay::kPlaceStride));
+        e.store(callee(offsetof(RegionContext, places)), r9);
+        e.lea(r9, at(r8, c.placeCount * Lay::kPlaceStride));
+        e.store(callee(offsetof(RegionContext, placesNext)), r9);
+        e.alu32(Enc::Xor, r9, r9);
+    } else {
+        e.store(callee(offsetof(RegionContext, places)), r9);
+    }
+    // Where its result is made: the caller's, right after a WITH_FRAME_DESTINATION left out (CallInfo::passesDest), else none.
+    if (c.destSlot >= 0) e.lea(r9, slotAt(c.destSlot));  // (right after a WITH_DESTINATION_AT: the place in that slot, CallInfo::destSlot)
+    else if (c.passesDest) e.load(r9, ctx(offsetof(RegionContext, dest)));
+    else if (c.keptDest != nullptr) e.movImm64(r9, static_cast<int64_t>(reinterpret_cast<intptr_t>(c.keptDest)));  // (an undefined Value)
+    e.store(callee(offsetof(RegionContext, dest)), r9);
     e.dec(rdx);
     e.store(callee(offsetof(RegionContext, callsLeft)), rdx);
     // Called, its frame's slots in the frame register.
@@ -1084,7 +1168,7 @@ STEP(ncall) {
     e.lea(rdx, slotAt(to));
     e.alu(Enc::Add, rdx, rcx);
     e.cmpByteImm(at(rdx, -Lay::kValueSize), Lay::kKindRef);
-    e.jump(E, local(left));
+    refTaken(e, p, c, local(left));
     e.loadupd(xmm(14), at(rdx, -Lay::kValueSize));
     e.storeupd(slotAt(c.s), xmm(14));
     if (c.a != c.s) e.storeupd(slotAt(c.a), xmm(14));
@@ -1110,9 +1194,13 @@ STEP(ncall) {
     // No code for the callee: a miss where it was taken away for good (so that a region that keeps
     // finding it so is dropped, as one whose guess keeps failing), the VM's call where not made yet.
     e.bind(none);
-    e.movImm64(r9, static_cast<int64_t>(reinterpret_cast<intptr_t>(c.dropped)));
-    e.cmpByteImm(at(r9), 0);
-    e.jump(E, local(slow));
+    if (c.droppedNoMiss) {  // (of a call that met more than one class: the VM's call either way, 0.9.50247)
+        e.jump(local(slow));
+    } else {
+        e.movImm64(r9, static_cast<int64_t>(reinterpret_cast<intptr_t>(c.dropped)));
+        e.cmpByteImm(at(r9), 0);
+        e.jump(E, local(slow));
+    }
     // Another function or class than the region saw, or its callee dropped: the VM makes the call, a miss.
     e.bind(missed);
     e.movImm64(rax, static_cast<int64_t>(c.missed));
@@ -1233,6 +1321,10 @@ STEP(ncallv) {
     e.alu32(Enc::Xor, r9, r9);
     e.store(at(r10, static_cast<int32_t>(offsetof(RegionContext, places))), r9);
     e.store(at(r10, static_cast<int32_t>(offsetof(RegionContext, tries))), r9);
+    if (c.destSlot >= 0) e.lea(r9, slotAt(c.destSlot));  // (as ncall's)
+    else if (c.passesDest) e.load(r9, ctx(offsetof(RegionContext, dest)));
+    else if (c.keptDest != nullptr) e.movImm64(r9, static_cast<int64_t>(reinterpret_cast<intptr_t>(c.keptDest)));
+    e.store(at(r10, static_cast<int32_t>(offsetof(RegionContext, dest))), r9);
     e.dec(rdx);
     e.store(at(r10, static_cast<int32_t>(offsetof(RegionContext, callsLeft))), rdx);
     e.lea(kBase, slotAt(to));
@@ -1252,7 +1344,7 @@ STEP(ncallv) {
     e.lea(rdx, slotAt(to));
     e.alu(Enc::Add, rdx, rcx);
     e.cmpByteImm(at(rdx, -Lay::kValueSize), Lay::kKindRef);
-    e.jump(E, local(left));
+    refTaken(e, p, c, local(left));
     e.loadupd(xmm(14), at(rdx, -Lay::kValueSize));
     e.storeupd(slotAt(c.s), xmm(14));
     if (c.a != c.s) e.storeupd(slotAt(c.a), xmm(14));
@@ -1359,7 +1451,14 @@ STEP(inl) {
     e.cmpByteImm(at(r9), 0);
     e.jump(NE, local(missed));
     for (int k = 0; k < c.argc; k++)
-        if (c.kinds[k] != 0) {
+        if (c.kinds[k] == kKindNumber) {  // (Number, 0.9.50247: as ncall's)
+            const int ok = e.label();
+            e.cmpByteImm(slotAt(c.x[k]), Lay::kKindInt);
+            e.jump(E, local(ok));
+            e.cmpByteImm(slotAt(c.x[k]), Lay::kKindFloat);
+            e.jump(NE, local(slow));
+            e.bind(ok);
+        } else if (c.kinds[k] != 0) {
             e.cmpByteImm(slotAt(c.x[k]), c.kinds[k]);
             e.jump(NE, local(slow));
         }
@@ -1480,6 +1579,18 @@ STEP(jnseen) {
     e.cmpByteImm(slotAt(c.f), Lay::kKindObj);
     e.jump(NE, region(st.jump));
     e.load(kScratch, slotAt(c.f, 8));
+    // (A body that captures nothing, of any function of its prototype, as inl checks it (CallInfo::byProto), unless
+    // WW_SEEN_CLOSURE_ONLY=1, 2026-12-08: a parallel stream's `map { ... }` made afresh each frame, the lambda's body put
+    // in place in __parallelMap's loop, missed at every item after the first frame, the VM's call each time.)
+    static const bool closureOnly = std::getenv("WW_SEEN_CLOSURE_ONLY") != nullptr;
+    if (c.cls == nullptr && c.byProto && !closureOnly) {
+        e.cmpByteImm(at(kScratch, Lay::kObjType), Lay::kTypeClosure);
+        e.jump(NE, region(st.jump));
+        e.movImm64(kScratch2, static_cast<int64_t>(reinterpret_cast<intptr_t>(c.proto)));
+        e.aluLoad(Enc::Cmp, kScratch2, at(kScratch, Lay::kClosureProto));
+        e.jump(NE, region(st.jump));
+        return true;
+    }
     if (c.cls == nullptr) {
         e.movImm64(kScratch2, static_cast<int64_t>(reinterpret_cast<intptr_t>(c.closure)));
         e.alu(Enc::Cmp, kScratch2, kScratch);
@@ -2863,6 +2974,49 @@ bool setValueField(Encoder& e, const Step& st, const EmitPlace& p) {
     callStep(e, st, p);
     return true;
 }
+// A field of the value mkdest just made in slot ww_slot written (dsti, dstb, dstf: regions.cpp's makeValue), at ww_ki in
+// its bytes: in its box, a frame's place or the list's item its Ref says, as steps.cpp's madeBytes, mkdest having checked
+// it (2026-12-08: bounce_moved's `return Ball(...)`, five C++ calls a ball, 13% of its time). WW_DST_CALLED=1: the C++ step.
+template <int width, bool isFloat>
+bool madeField(Encoder& e, const Step& st, const EmitPlace& p) {
+    static const bool called = std::getenv("WW_DST_CALLED") != nullptr;
+    const int64_t at0 = st.ki;
+    if (called || at0 < 0 || at0 > INT32_MAX - 64) {
+        callStep(e, st, p);
+        return true;
+    }
+    const int32_t k = static_cast<int32_t>(at0);
+    auto put = [&](const Mem& m) {
+        if (isFloat) storeF(e, m, Fn(st, 0));
+        else if (width == 8) e.store(m, I(st, 0));
+        else e.storeByte(m, I(st, 0));
+    };
+    const int notBox = e.label(), item = e.label();
+    e.load(kScratch, slotAt(st.slot, 8));
+    e.cmpByteImm(slotAt(st.slot), Lay::kKindObj);
+    e.jump(NE, local(notBox));
+    put(at(kScratch, Lay::kValueData + k));
+    e.jump(next());
+    e.bind(notBox);
+    e.cmpByteImm(at(kScratch, Lay::kObjType), Lay::kTypePlaces);
+    e.jump(NE, local(item));
+    put(at(kScratch, Lay::kPlaceData + k));
+    e.jump(next());
+    e.bind(item);
+    e.load(kScratch, at(kScratch, Lay::kListPack));
+    e.load32(kScratch2, slotAt(st.slot, 4));  // (the item's index)
+    e.movqToXmm(xmm(15), kScratch);
+    e.load32(kScratch, at(kScratch, Lay::kPackWidth));
+    e.imul(kScratch2, kScratch);
+    e.movqFromXmm(kScratch, xmm(15));
+    e.aluLoad(Enc::Add, kScratch2, at(kScratch, Lay::kPackBlock));
+    put(at(kScratch2, k));
+    e.jump(next());
+    return true;
+}
+STEP(dsti) { return madeField<8, false>(e, st, p); }
+STEP(dstb) { return madeField<1, false>(e, st, p); }
+STEP(dstf) { return madeField<8, true>(e, st, p); }
 STEP(setvpf) { return setValueField<8, true>(e, st, p); }
 STEP(setvpi) { return setValueField<8, false>(e, st, p); }
 STEP(setvpb) { return setValueField<1, false>(e, st, p); }
@@ -2882,8 +3036,10 @@ STEP(getpv) {
     e.storeupd(slotAt(st.slot2), xmm(14));
     e.jump(next());
     e.bind(asValue);
-    e.cmpByteImm(at(kScratch), Lay::kKindRef);
-    e.jump(E, exit());
+    if (st.kf == 0) {  // (else a Ref taken as it is: GET_OWN_REF's, GET_PROP_REF's, 0.9.50247)
+        e.cmpByteImm(at(kScratch), Lay::kKindRef);
+        e.jump(E, exit());
+    }
     e.cmpByteImm(at(kScratch), Lay::kKindUndefined);
     e.jump(E, exit());
     e.loadupd(xmm(14), at(kScratch));
@@ -2932,8 +3088,23 @@ STEP(setpf) { return setNumber(e, st, p, Lay::kKindFloat, Lay::kTypeIdFloat); }
 STEP(setpv) {
     fieldAt(e, st, p, true);
     e.movqFromXmm(kScratch2, xmm(13));
-    e.testImm(kScratch2, 0xFFFF);
-    e.jump(NE, exit());
+    if (st.ret == 1) {  // (typed Number, the value an int or a float, 0.9.50247: as steps.cpp's)
+        const int plain = e.label(), fine = e.label();
+        e.testImm(kScratch2, 0xFFFF);
+        e.jump(E, local(plain));
+        e.aluImm(Enc::And, kScratch2, 0xFFFF);
+        e.aluImm(Enc::Cmp, kScratch2, 0x0300);
+        e.jump(NE, exit());
+        e.cmpByteImm(slotAt(st.slot2), Lay::kKindInt);
+        e.jump(E, local(fine));
+        e.cmpByteImm(slotAt(st.slot2), Lay::kKindFloat);
+        e.jump(NE, exit());
+        e.bind(fine);
+        e.bind(plain);
+    } else {
+        e.testImm(kScratch2, 0xFFFF);
+        e.jump(NE, exit());
+    }
     e.cmpByteImm(slotAt(st.slot2), Lay::kKindRef);
     e.jump(E, exit());
     e.cmpByteImm(slotAt(st.slot2), Lay::kKindUndefined);
@@ -3435,7 +3606,7 @@ constexpr Family kFamilies[] = {
     {"chkdivi", chkdivi}, {"chkf", chkf}, {"chkgek", chkgek}, {"chki", chki}, {"chkint", chkint}, {"chkle", chkle}, {"chklist", chklist}, {"chkshift", chkshift},
     {"clsflag", clsflag}, {"clsis", clsis}, {"cmpstr", cmpstr}, {"cmpstrk", cmpstrk}, {"copyslot", copyslot}, {"count", count}, {"ctxk", ctxk}, {"ctxlf", ctxlf}, {"ctxli", ctxli},
     {"ctxsf", ctxsf}, {"ctxsi", ctxsi}, {"cvtfi", cvtfi}, {"cvtif", cvtif}, {"deci", deci}, {"divf", divf},
-    {"divfk", divfk}, {"divfkr", divfkr}, {"divi", divi}, {"divik", divik}, {"eqff", eqff}, {"eqfk", eqfk},
+    {"divfk", divfk}, {"divfkr", divfkr}, {"divi", divi}, {"divik", divik}, {"dstb", dstb}, {"dstf", dstf}, {"dsti", dsti}, {"eqff", eqff}, {"eqfk", eqfk},
     {"eqii", eqii}, {"eqik", eqik}, {"fitsv", fitsv}, {"floori", floori}, {"geff", geff}, {"gefk", gefk}, {"geii", geii}, {"geik", geik},
     {"getg", getg}, {"getpf", getpf}, {"getpi", getpi}, {"getpv", getpv}, {"gtff", gtff}, {"gtfk", gtfk},
     {"gtii", gtii}, {"gtik", gtik}, {"hashstr", hashstr}, {"hgetpf", hgetpf}, {"hgetpi", hgetpi}, {"hgetpv", hgetpv}, {"hidxbool", hidxbool},

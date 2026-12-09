@@ -663,6 +663,8 @@ void registerText(VM& vm) {
     def("width", 2, 2, [](VM& vm, int, Value* args) -> Value { return Value::integer(fontOf(vm, args[0])->width(vm.toStr(args[1], "text"))); });
 
     def("charWidth", 2, 2, [](VM& vm, int, Value* args) -> Value { return Value::integer(fontOf(vm, args[0])->charWidth(characterOf(vm, args[1]))); });
+    // (Called by native code itself, 0.9.50247: ObjNative::leaf.)
+    for (const char* name : kLeafStaticNames) asNative(*lib->statics.find(vm.intern(name)))->leaf = true;
 
     // Where each character of a text starts, and where the last ends: one more number than
     // the text has characters.

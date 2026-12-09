@@ -44,7 +44,7 @@ struct Facts {
 
 // Steps that write no field of any object and change no list (beside those whose slots are not known).
 bool writesNoField(const Step& s) {
-    static const std::set<std::string> writing = {"setpi", "setpf", "hsetpi", "hsetpf", "putp", "boxi", "boxf", "boxc",
+    static const std::set<std::string> writing = {"setpi", "setpf", "hsetpi", "hsetpf", "putp", "boxi", "boxf", "boxc", "boxiv",
                                                   "mkobj", "mkobjat", "mkobjq", "pusho", "rcntae", "rcntai", "rcntde", "rcntdi"};
     return writing.count(s.stem) == 0;
 }

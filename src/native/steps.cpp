@@ -85,6 +85,16 @@ struct Shared {  // native.h's RegionShared
     uint64_t* tableMissed;
     uint64_t bandFrom, bandTo;
     const void* (*destination)(void* vm, const void* base) noexcept;
+    bool (*setPlace)(void* vm, const void* value, void* slot, void* place) noexcept;
+    bool (*refClassIs)(const void* value, const void* cls) noexcept;
+    void (*fieldDestination)(const void* obj, const void* name, void* out) noexcept;
+    void (*placesNext)(void* vm, void* ctx) noexcept;
+    bool (*callNative)(void* vm, const void* call, void* base) noexcept;
+    bool (*writeField)(void* vm, const void* made, const void* field, const void* cls, const void* value) noexcept;
+    bool (*setInline)(void* vm, const void* obj, const void* cache, const void* given) noexcept;
+    bool (*readPath)(void* vm, const void* obj, const void* cache, void* out) noexcept;
+    void (*writeInline)(void* vm, const void* obj, const void* field, const void* value) noexcept;
+    bool (*iterInit)(void* vm, void* slot) noexcept;
 };
 struct Ctx {  // native.h's RegionContext, its words typed as the steps read them
     const volatile uint8_t* attention;
@@ -108,6 +118,9 @@ struct Ctx {  // native.h's RegionContext, its words typed as the steps read the
     const Shared* shared;
     uint64_t tries;
     uint64_t tryAt[4];
+    const void* dest;
+    uint8_t* placesNext;
+    const uint8_t* placesEnd;
 };
 static_assert(sizeof(Ctx) == sizeof(RegionContext) && offsetof(Ctx, t) == offsetof(RegionContext, t) &&
                   offsetof(Ctx, globals) == offsetof(RegionContext, globals) && offsetof(Ctx, upvalues) == offsetof(RegionContext, upvalues) &&
@@ -115,7 +128,8 @@ static_assert(sizeof(Ctx) == sizeof(RegionContext) && offsetof(Ctx, t) == offset
                   offsetof(Ctx, shared) == offsetof(RegionContext, shared) && sizeof(Shared) == sizeof(RegionShared) &&
                   offsetof(Shared, textHash) == offsetof(RegionShared, textHash) && offsetof(Shared, fieldSeen) == offsetof(RegionShared, fieldSeen) &&
                       offsetof(Shared, fitsType) == offsetof(RegionShared, fitsType) && offsetof(Shared, tryEnd) == offsetof(RegionShared, tryEnd) &&
-                      offsetof(Ctx, tries) == offsetof(RegionContext, tries) && kRegionTries == 4,
+                      offsetof(Ctx, tries) == offsetof(RegionContext, tries) && kRegionTries == 4 && offsetof(Ctx, dest) == offsetof(RegionContext, dest) &&
+                      offsetof(Ctx, placesNext) == offsetof(RegionContext, placesNext),
               "steps.cpp's Ctx is native.h's RegionContext");
 
 // The frame a step runs on: its slots, its own constants, and the registers as the region left
@@ -1493,13 +1507,34 @@ INLINE uint8_t* destinationBytes(const Slot& d, Frame base) {
 STENCIL(mkdest) {
     const Slot& f = (*slotAt(base));
     if (f.kind != kKindObj || reinterpret_cast<int64_t>(f.p) != ww_ki) EXIT;
-    if (const Slot* const d = static_cast<const Slot*>(ctx->shared->destination(ctx->vm, base.s)); d != nullptr && destinationBytes(*d, base) != nullptr) {
+    // (Its frame's destination as the region was entered, or the one its caller passed on: RegionContext::dest; the VM asked
+    // where neither is known.)
+    const Slot* const d = ctx->dest != nullptr ? static_cast<const Slot*>(ctx->dest) : static_cast<const Slot*>(ctx->shared->destination(ctx->vm, base.s));
+    if (d != nullptr && destinationBytes(*d, base) != nullptr) {
         std::memcpy(&(*slot2At(base)), d, sizeof(Slot));
         NEXT;
     }
     void* const box = ctx->shared->makeBox(ctx->vm, reinterpret_cast<const void*>(ww_ki));
     if (box == nullptr) EXIT;
     putValue(&(*slot2At(base)), kKindObj, reinterpret_cast<uint64_t>(box));
+    NEXT;
+}
+// A field kept inside the object in slot ww_slot (an inline value, 0.9.50247) given the value in slot ww_slot2, as the VM's quick way
+// writes it (RegionShared::setInline; ww_ki the place's cache); where the VM is to write it, its.
+STENCIL(setinl) {
+    if (!ctx->shared->setInline(ctx->vm, &(*slotAt(base)), reinterpret_cast<const void*>(ww_ki), &(*slot2At(base)))) EXIT;
+    NEXT;
+}
+// R_GET_PATH (0.9.50247): the field of a value kept inside the object (or a Ref) in slot ww_slot read into slot ww_slot2, as the VM's quick
+// way reads it (RegionShared::readPath; ww_ki the place's cache); where the VM is to read it, its.
+STENCIL(getpath) {
+    if (!ctx->shared->readPath(ctx->vm, &(*slotAt(base)), reinterpret_cast<const void*>(ww_ki), &(*slot2At(base)))) EXIT;
+    NEXT;
+}
+// A field of another value type of the value made in slot ww_slot (0.9.50247): the value in slot ww_slot2 copied in by the VM's code
+// (RegionShared::writeField; ww_ki the ValueField, ww_ret the class); where the VM is to make it, its.
+STENCIL(dstv) {
+    if (!ctx->shared->writeField(ctx->vm, &(*slotAt(base)), reinterpret_cast<const void*>(ww_ki), reinterpret_cast<const void*>(ww_ret), &(*slot2At(base)))) EXIT;
     NEXT;
 }
 // The bytes of the value mkdest just made in slot ww_slot: in its box, or where its Ref says (checked by mkdest).
@@ -1557,6 +1592,17 @@ STENCIL(mkobjq) {
 // Slot ww_slot's value one the field ww_ki (an ObjectPlan::Argument) may be given, else the VM's.
 STENCIL(fitsv) {
     if (!ctx->shared->fitsField(ctx->vm, reinterpret_cast<const void*>(ww_ki), &(*slotAt(base)))) EXIT;
+    NEXT;
+}
+// A value of a value type copied into the object a region made in slot ww_slot (0.9.50247): the field ww_ki (an ObjectPlan::Argument
+// with `inlined`), the value kept in cell ww_slot2 (fitsv took it).
+STENCIL(boxiv) {
+    ctx->shared->writeInline(ctx->vm, &(*slotAt(base)), reinterpret_cast<const void*>(ww_ki), &ctx->kept[2 * ww_slot2]);
+    NEXT;
+}
+// ITER_INIT (0.9.50247): slot ww_slot's list, string or bytes made an iterator over it there (RegionShared::iterInit); else the VM's.
+STENCIL(iterinit) {
+    if (!ctx->shared->iterInit(ctx->vm, &(*slotAt(base)))) EXIT;
     NEXT;
 }
 // The region left here now and then, each ww_ki-th time any is asked (WW_NATIVE_LEAVE, emitter plan part 8.4:
@@ -1655,6 +1701,64 @@ STENCIL(setplaceref) {
     putValue(&(*slotAt(base)), kKindRef, reinterpret_cast<uint64_t>(to));
     NEXT;
 }
+// A variable given what a call native code made gave back, given no place (SET_PLACE after WITH_PLACE and the call, 0.9.50247:
+// jade_layout's `val p = cell.component.prefSize()`): the value in slot ww_slot2 copied into the frame's place ww_ret and slot
+// ww_slot a Ref to it, as the VM's setPlace does (RegionShared::setPlace); the frame given no places, or what the VM is to do
+// (an item no longer in its list), the VM's.
+STENCIL(setplacev) {
+    if (ctx->places == nullptr) EXIT;
+    uint8_t* const to = ctx->places - ww_ret * kPlaceStride;
+    if (!ctx->shared->setPlace(ctx->vm, &(*slot2At(base)), &(*slotAt(base)), to)) EXIT;
+    NEXT;
+}
+// A call of a class's static that is C++ (0.9.50247: `__text.width(handle, s)` in TextFont.width): made by the VM's code
+// (RegionShared::callNative; ww_ret its NativeStaticCall, slot 0 the frame's first), its result in its slot; where the VM is to make it, its.
+STENCIL(callnat) {
+    if (!ctx->shared->callNative(ctx->vm, reinterpret_cast<const void*>(ww_ret), &(*slotAt(base)))) EXIT;
+    NEXT;
+}
+// The place a field keeps a value in, inside the object in slot ww_slot (FIELD_DESTINATION, 0.9.50247: Component.sizes's `sizesCache =
+// content.sizes()`, the call after given it to make its value in): into slot ww_slot2, as the VM finds it (RegionShared::fieldDestination;
+// ww_ret the field's name); null where it keeps none.
+STENCIL(fielddst) {
+    ctx->shared->fieldDestination(&(*slotAt(base)), reinterpret_cast<const void*>(ww_ret), &(*slot2At(base)));
+    NEXT;
+}
+// A value's field that is a value itself, where it is (GET_PROP_REF, GET_OWN_REF of a nested field, 0.9.50247: jade_layout's
+// `sizes().max`, a Sizes kept inside a Component): slot ww_slot2 = a Ref one deeper, ww_ki bytes further, to what the Ref in
+// slot ww_slot points at, or to the value in the box in slot ww_slot; as the VM's refField makes it. What it points at checked
+// to be of the class ww_ret (the region's guess): a box's, a frame's place's or a list's items' class here, any other (a Ref
+// into an object, or deeper than an item) by RegionShared::refClassIs; an item still in its list. Anything else (a Small value,
+// a value too far into its item for a Ref, another class) the VM's.
+STENCIL(refsub) {
+    const Slot& s = (*slotAt(base));
+    const uint64_t head = word<uint64_t>(reinterpret_cast<const uint8_t*>(&s));
+    const uint8_t kind = static_cast<uint8_t>(head & 0xFF);
+    if (kind == kKindObj && s.p[kObjType] == kTypeValue) {
+        if (ww_ki > 0xFFFF || word<int64_t>(s.p + kPlaceClass) != ww_ret) EXIT;
+        putValue(&(*slot2At(base)), kKindRef | uint64_t{1} << 8 | static_cast<uint64_t>(ww_ki) << 16, reinterpret_cast<uint64_t>(s.p));
+        NEXT;
+    }
+    if (kind != kKindRef) EXIT;
+    const uint64_t depth = (head >> 8) & 0xFF, offset = ((head >> 16) & 0xFFFF) + static_cast<uint64_t>(ww_ki);
+    if (depth >= 0xFF || offset > 0xFFFF) EXIT;
+    const uint8_t type = s.p[kObjType];
+    if (type == kTypeList) {
+        const uint8_t* const pack = word<const uint8_t*>(s.p + kListPack);
+        if (pack == nullptr || (head >> 32) >= word<uint64_t>(pack + kPackCount)) EXIT;
+        if (depth == 0 && (head & 0xFFFF0000) == 0) {
+            if (pack[kPackStore] != kStoreItems || word<int64_t>(pack + kPackItemClass) != ww_ret) EXIT;
+        } else if (!ctx->shared->refClassIs(&s, reinterpret_cast<const void*>(ww_ret))) {
+            EXIT;
+        }
+    } else if (type == kTypePlaces && (head & 0xFFFFFF00) == 0) {
+        if (word<int64_t>(s.p + kPlaceClass) != ww_ret) EXIT;
+    } else if (!ctx->shared->refClassIs(&s, reinterpret_cast<const void*>(ww_ret))) {
+        EXIT;
+    }
+    putValue(&(*slot2At(base)), kKindRef | (depth + 1) << 8 | offset << 16 | (head & 0xFFFFFFFF00000000ull), reinterpret_cast<uint64_t>(s.p));
+    NEXT;
+}
 // A field of the box in slot ww_slot (mkbox's, mkplace's), ww_ki bytes into its data: int register a's 8
 // bytes (boxi), a byte (boxb), float register a's 8 (boxf).
 #define BOXI(a, ...)                                                            \
@@ -1677,12 +1781,14 @@ I_A(BOXI, x)
     }
 F_A(BOXF, x)
 // Slot ww_slot2 = a Ref to item ic of the list of a value type's items in slot ww_slot, to be
-// changed there (PlaceIndex, B3): the list its core's own and not frozen, none null, the item in
-// range. Anything else the VM's.
+// changed there (PlaceIndex, B3): the list its core's own (or the item one of the band lent to the core, 0.9.5235: std's
+// __parallelReplace) and not frozen, none null, the item in range. Anything else the VM's.
 #define PLACEI(c, ...)                                                          \
     STENCIL(placei_##c) {                                                       \
         const Slot& s = (*slotAt(base));                                        \
-        if (s.kind != kKindObj || s.p[kObjType] != kTypeList || s.p[kObjCore] != ctxCore(base) || s.p[kObjFrozen] != 0 || s.p == ctxBand(base)) EXIT; \
+        if (s.kind != kKindObj || s.p[kObjType] != kTypeList || s.p[kObjFrozen] != 0 ||                                   \
+            (s.p == ctxBand(base) ? !bandItem(s.p, static_cast<uint64_t>(i##c), base) : s.p[kObjCore] != ctxCore(base))) \
+            EXIT;                                                               \
         const uint8_t* pack = packOf(s.p, kStoreItems);                         \
         if (pack == nullptr || static_cast<uint64_t>(i##c) >= word<uint64_t>(pack + kPackCount)) EXIT; \
         putValue(&(*slot2At(base)), kKindRef | static_cast<uint64_t>(i##c) << 32, reinterpret_cast<uint64_t>(s.p)); \
@@ -2499,7 +2605,22 @@ STENCIL(loopback) {
     if (*ctxAttention(base) != 0) EXIT;
     JUMP;
 }
-// The same, in a region made first (registers-plan.html part B), counting each time round of
+// Before a call of a callee with places (0.9.50247, CallInfo::placeCount): where they start, past the VM's running frame's, found
+// the first time (RegionShared::placesNext) where the context has it not yet: a region entered from the VM, or a callee of one.
+STENCIL(plcnext) {
+    if (ctx->placesNext == nullptr) ctx->shared->placesNext(ctx->vm, ctx);
+    NEXT;
+}
+// A loop made a template in a region made first (0.9.50247): its times round, the count of a range's that slot ww_slot holds as
+// the template starts (RANGE_NEXT's "how many are left"), added to the word at ww_ki, as loopbackc counts each; so that a whole
+// function's region may keep a short loop in (GridPane.spanSize's `for (i in start..<start + span)`, left out and entered
+// three times each call, as its rounds were not known).
+STENCIL(cntadd) {
+    const Slot& s = (*slotAt(base));
+    if (s.kind == kKindInt && s.i > 0) *reinterpret_cast<uint64_t*>(ww_ki) += static_cast<uint64_t>(s.i);
+    NEXT;
+}
+// The same as loopback, in a region made first (registers-plan.html part B), counting each time round of
 // any of its loops at the address ww_ki holds: an inner loop's end (loopbackn) only counts; the
 // region's own loop's (loopbackc), past kCountedRounds in all, leaves for the VM while the word
 // after the count is 0, which the VM sets as it has the region made again from what it counted
@@ -2688,7 +2809,9 @@ STENCIL(setpv) {
     uint64_t seen;
     uint8_t* at = fieldAt((*slotAt(base)), base, true, seen);
     const Slot& v = *slot2At(base);
-    if (at == nullptr || (seen & 0xFFFF) != 0 || v.kind == kKindRef || v.kind == kKindUndefined) EXIT;
+    if (at == nullptr || v.kind == kKindRef || v.kind == kKindUndefined) EXIT;
+    // (ww_ret 1: or typed Number, 3 /* kTypeNumber */ in bits 8 to 15, the value an int or a float, 0.9.50247.)
+    if ((seen & 0xFFFF) != 0 && !(ww_ret == 1 && (seen & 0xFFFF) == 0x0300 && (v.kind == kKindInt || v.kind == kKindFloat))) EXIT;
     std::memcpy(at, &v, sizeof(Slot));
     NEXT;
 }
@@ -2765,7 +2888,8 @@ INLINE bool sizeOf(const Slot& s, Frame base, int64_t& out) {
     }
 I_A(SIZEW, x)
 
-// A field of any kind copied to slot ww_slot2, as the VM copies it (no value held elsewhere).
+// A field of any kind copied to slot ww_slot2, as the VM copies it (no value held elsewhere). A Ref (a value kept
+// inside the object) where ww_kf is not 0: GET_OWN_REF's and GET_PROP_REF's, which the VM copies so (0.9.50247).
 STENCIL(getpv) {
     uint64_t seen;
     const uint8_t* at = fieldAt((*slotAt(base)), base, false, seen);
@@ -2776,7 +2900,7 @@ STENCIL(getpv) {
         storeSlot2At(base, static_cast<uint8_t>(seen & 3), bits);
         NEXT;
     }
-    if (at[0] == kKindRef || at[0] == kKindUndefined) EXIT;
+    if ((at[0] == kKindRef && ww_kf == 0) || at[0] == kKindUndefined) EXIT;
     std::memcpy(&(*slot2At(base)), at, sizeof(Slot));
     NEXT;
 }
@@ -2854,6 +2978,25 @@ INLINE bool setValueItem(Frame base, int64_t index) {
         NEXT;                                                                   \
     }
 I_A(SETV, x)
+// The item of the list in slot ww_slot at the int in slot ww_ki given the value in slot ww_slot2 where that is a Ref to the
+// item itself (0.9.5235: the in-place form, `items[i] = f(items[i])`, its result made in the item, std's
+// __parallelReplace): nothing to write. The list not frozen, its core's own or the item one of the band lent to the core,
+// as the VM's SET_INDEX asks. Anything else the VM's.
+STENCIL(setsame) {
+    const Slot& at = base[ww_ki];
+    if (at.kind != kKindInt) EXIT;
+    const int64_t index = at.i;
+    const Slot& s = (*slotAt(base));
+    if (s.kind != kKindObj || index < 0) EXIT;
+    const uint8_t* const o = s.p;
+    if (o[kObjType] != kTypeList || o[kObjFrozen] != 0) EXIT;
+    if (o == ctxBand(base) ? !bandItem(o, static_cast<uint64_t>(index), base) : o[kObjCore] != ctxCore(base)) EXIT;
+    const Slot& v = (*slot2At(base));
+    uint64_t head;
+    std::memcpy(&head, &v, 8);
+    if (head != (static_cast<uint64_t>(kKindRef) | static_cast<uint64_t>(index) << 32) || v.p != o) EXIT;
+    NEXT;
+}
 // The next item of a list kept as values, to slot ww_slot2; to the jump's target where there
 // are no more.
 STENCIL(iterv) {
@@ -3553,7 +3696,11 @@ INLINE bool valueBits(const Slot& v, int64_t cls, uint64_t id, uint64_t size, Fr
     }                                                                           \
     STENCIL(hplacei_##c) {                                                      \
         const uint64_t* h = heldList(base);                         \
-        if (static_cast<uint64_t>(i##c) >= h[2]) EXIT;                          \
+        /* (Or an item of the band lent to this core, 0.9.5235: std's __parallelReplace.) */ \
+        if (static_cast<uint64_t>(i##c) >= h[2] &&                              \
+            (h[3] == 0 || !bandItem(reinterpret_cast<const uint8_t*>(h[3]), static_cast<uint64_t>(i##c), base) || \
+             reinterpret_cast<const uint8_t*>(h[3])[kObjFrozen] != 0))           \
+            EXIT;                                                               \
         putValue(&(*slot2At(base)), kKindRef | static_cast<uint64_t>(i##c) << 32, h[3]); \
         NEXT;                                                                   \
     }

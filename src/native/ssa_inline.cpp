@@ -54,20 +54,30 @@ const std::set<std::string, std::less<>>& noSlots() {
 // class's type, by the layout its object had, the value in its slot2 (toww's `lazyType = type` in EFlags.setArith): each
 // only reads the frame.
 const std::set<std::string, std::less<>>& frameSlots() {
-    static const std::set<std::string, std::less<>> stems = {"isnull", "loadflag", "loadi",  "storei", "storeby", "storeb", "nullslot", "poisonslot",
-                                                              "copyslot", "chki",  "chklist", "loadf",  "storef", "setnull", "notnull", "chkf",
-                                                              "chkint", "chkbyk", "getpi",  "getpf",  "settrue", "setfalse", "getpv",
-                                                              "setpi",  "setpf",  "setpv",  "setpb",  "idxw",    "idxwk",    "idxf",
-                                                              "idxfk",  "setwi",  "setf",   "setpc",  "isplace"};
+    static const std::set<std::string, std::less<>> stems = [] {
+        std::set<std::string, std::less<>> s = {"isnull", "loadflag", "loadi",  "storei", "storeby", "storeb", "nullslot", "poisonslot",
+                                                "copyslot", "chki",  "chklist", "loadf",  "storef", "setnull", "notnull", "chkf",
+                                                "chkint", "chkbyk", "getpi",  "getpf",  "settrue", "setfalse", "getpv",
+                                                "setpi",  "setpf",  "setpv",  "setpb",  "idxw",    "idxwk",    "idxf",
+                                                "idxfk",  "setwi",  "setf",   "setpc",  "isplace"};
+        // (WW_SSA_VALP_OFF=1: the valp steps not known, as before 2026-12-08.)
+        if (std::getenv("WW_SSA_VALP_OFF") == nullptr) s.insert({"valpb", "valpi", "valph", "valpw", "valpf"});
+        return s;
+    }();
     return stems;
 }
+// (valpb, valpi, valph, valpw and valpf read a field of the value their slot holds, kept where it is (a Ref to a list's
+// item, a box, a Small value), into a register: their slot2 the field's place in the value, not a slot, ki its class.
+// 2026-12-08: a parallel stream's `map { it.x * 0.5 + it.dx }`, the lambda's body not put in place in __parallelMap for
+// them, and the lambda only a body, the VM's call at every item.)
 
 // Of those, the ones that only read their slot.
 bool readsSlotOnly(std::string_view stem) {
     return stem == "isnull" || stem == "loadflag" || stem == "loadi" || stem == "loadf" || stem == "chki" || stem == "chklist" || stem == "chkf" ||
            stem == "chkint" || stem == "chkbyk" || stem == "getpi" || stem == "getpf" || stem == "notnull" || stem == "setpi" || stem == "setpf" ||
            stem == "setpv" || stem == "setpb" || stem == "idxw" || stem == "idxwk" || stem == "idxf" || stem == "idxfk" || stem == "setwi" ||
-           stem == "setf" || stem == "setpc" || stem == "isplace";
+           stem == "setf" || stem == "setpc" || stem == "isplace" || stem == "valpb" || stem == "valpi" || stem == "valph" || stem == "valpw" ||
+           stem == "valpf";
 }
 // Of those, the ones that read a second slot of the frame, slot2 (getpv writes its slot2).
 bool readsSlot2(std::string_view stem) { return stem == "copyslot" || stem == "setpv" || stem == "setpb" || stem == "setpc"; }

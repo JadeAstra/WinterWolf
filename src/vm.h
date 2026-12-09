@@ -368,6 +368,7 @@ public:
     // A finished class's initializer and fields' function looked at: whether each only gives
     // fields arguments and constants (ObjClass::initPlan, fieldsPlan; objects plan part 4).
     void seeHeaderInit(ObjClass* cls);
+    void planHeaderLater(ObjClass* cls);
     // The fields of `plan` given to a new object as `fn`'s SET_OWNs would give them, from `args`
     // (the function's arguments), where every one fits as their caches say; false, nothing
     // written, where one does not.
@@ -548,6 +549,7 @@ public:
     }
     void enterPlaces(CallFrame* frame, int count);
     void setPlace(const CallFrame* frame, Value& slot, Value value, int place);
+    void setPlaceAt(ObjPlace* at, Value& slot, Value value);  // (the same, of a place found already: null, none)
     Value withPlace(const CallFrame* frame, int place);
     // Whether `result` is where the caller of `frame` asked for it to be made.
     bool madeAsAsked(const CallFrame* frame, const Value& result) {
@@ -1727,6 +1729,17 @@ private:
     static bool fitsTypeForRegion(void* vm, const void* value, int64_t type, const void* cls);
     static bool tryBeginForRegion(void* vm, const void* base, int64_t top, int64_t target);
     static const void* destinationForRegion(void* vm, const void* base);
+    static bool setPlaceForRegion(void* vm, const void* value, void* slot, void* place);
+    static bool refClassForRegion(const void* value, const void* cls) noexcept;
+    static void fieldDestinationForRegion(const void* obj, const void* name, void* out) noexcept;
+    static void placesNextForRegion(void* vm, void* ctx) noexcept;
+    static bool callNativeForRegion(void* vm, const void* call, void* base) noexcept;
+    static bool writeFieldForRegion(void* vm, const void* made, const void* field, const void* cls, const void* value) noexcept;
+    static bool setInlineForRegion(void* vm, const void* obj, const void* cache, const void* given) noexcept;
+    static bool readPathForRegion(void* vm, const void* obj, const void* cache, void* out) noexcept;
+    static void inlineForRegion(void* vm, const void* obj, const void* field, const void* value) noexcept;
+    static bool iterInitForRegion(void* vm, void* slot) noexcept;
+    static Value fieldDestinationOf(const Value& obj, const ObjString* name) noexcept;
     static bool tryEndForRegion(void* vm, const void* base);
     static bool addForRegion(void* vm, void* list, const void* value);
     static bool roomForRegion(void* vm, const void* list);

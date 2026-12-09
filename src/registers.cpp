@@ -1330,8 +1330,12 @@ void threadCode(FunctionProto& f, size_t opBytes) {
     f.nativeParamChecks.clear();
     f.nativeClassParams.clear();
     f.nativeReturnType = 0;
+    f.nativeReturnGlobal = UINT16_MAX;
     f.nativeCallsMade = 0;
     f.nativeCallsLeft = 0;
+    f.nativeWholeWaits = 0;
+    f.nativePlaceCount = 0;
+    f.nativeWholeWaiting = false;
     f.nativeCallDropped = 0;
     bool loops = false;
     // (WW_TRACE_HEADS=name or *: whether its regions are looked for at all, 2026-12-07.)

@@ -74,6 +74,7 @@ struct ParallelSection {
     Value pieceLoop;                             // Values: called once a piece with the list and `function` (__parallelEach)
     bool keep = false;                           // what the function returns is wanted
     bool replace = false;                        // Values: each item replaced by what the function gives for it
+    Value* gathered = nullptr;                   // Values, kept: where what each item gives goes, item i's at i (runParallel)
 
     std::vector<ParallelPiece> pieces;
     std::atomic<int> left{0};             // pieces not yet done
@@ -359,17 +360,37 @@ void VM::runParallelPiece(ParallelPiece& piece) {
                 // A forEach's (2026-12-07): its items gone through by WinterWolf code once a piece (__parallelEach, its for over
                 // the band alone: VM::bandIterated_), whose loop and calls may be native code's, where this loop called into
                 // the VM at each item and the item's method into native code from there. WW_PARALLEL_EACH_CPP=1: as before.
+                // So too a replaceAll's (__parallelReplace) and, with WW_PARALLEL_MAP_WW=1, a map's (__parallelMap, given a
+                // list made here, on its own core, with room for the band, whose items become the piece's results as they
+                // are), since 0.9.5235.
                 if (section.pieceLoop.isObj()) {
                     bandStop_ = &section.cancelled;
                     struct Cleared {
                         VM& vm;
                         ~Cleared() { vm.bandIterated_ = nullptr, vm.bandStop_ = nullptr; }
                     } cleared{*this};
-                    Value args[2] = {Value::object(list), section.function};
-                    call(section.pieceLoop, 2, args);
+                    ObjList* const made = section.keep ? newList(*this) : nullptr;
+                    TempRoot hold(*this, made != nullptr ? Value::object(made) : Value::null());
+                    if (made != nullptr) listReserve(made, piece.to - piece.from);
+                    Value args[3] = {Value::object(list), section.function, made != nullptr ? Value::object(made) : Value::null()};
+                    call(section.pieceLoop, made != nullptr ? 3 : 2, args);
+                    if (made != nullptr) {
+                        // (Never packed: List<any?>. Its items own values already, as listAdd made them; the list left empty.)
+                        if (section.gathered != nullptr) {
+                            std::vector<Value>& got = made->values();
+                            std::copy(got.begin(), got.begin() + static_cast<std::ptrdiff_t>(std::min(got.size(), piece.to - piece.from)),
+                                      section.gathered + piece.from);
+                        } else {
+                            piece.results = std::move(made->values());
+                        }
+                        // (Its room given back now, not when the list is collected: the next collection due no sooner.)
+                        std::vector<Value> gone;
+                        gone.swap(made->values());
+                        unaccount(gone.capacity() * sizeof(Value));
+                    }
                     break;
                 }
-                if (section.keep) piece.results.reserve(piece.to - piece.from);
+                if (section.keep && section.gathered == nullptr) piece.results.reserve(piece.to - piece.from);
                 for (size_t i = piece.from; i < piece.to && !section.cancelled.load(std::memory_order_relaxed); i++) {
                     const bool null = list->pack->nullable && (list->pack->nulls[i / 64] >> (i % 64) & 1);
                     Value item = null ? Value::null() : Value::ref(list, static_cast<uint32_t>(i), 0, 0);
@@ -379,6 +400,8 @@ void VM::runParallelPiece(ParallelPiece& piece) {
                     if (section.replace) {
                         const bool there = result.isRef() && result.as.obj == list && result.refIndex == i && result.refOffset == 0 && result.refDepth == 0;
                         if (!there) listSet(list, i, result);
+                    } else if (section.gathered != nullptr) {
+                        section.gathered[i] = result;
                     } else if (section.keep) {
                         piece.results.push_back(result);
                     }
@@ -721,10 +744,29 @@ Value VM::runParallel(Value source, Value function, bool keep, bool replace) {
     static const bool eachCpp = std::getenv("WW_PARALLEL_EACH_CPP") != nullptr;
     if (values != nullptr && !keepAll && !replace && !eachCpp)
         if (const Value loop = globalNamed("__parallelEach"); loop.isObjType(ObjType::Closure)) section.pieceLoop = loop;
+    // And a replaceAll's (0.9.5235): __parallelReplace, each item's replacement built where it is (bench/bounce_moved.ww 0.40 s to
+    // 0.30). WW_PARALLEL_REPLACE_CPP=1: this loop, as before.
+    static const bool replaceCpp = std::getenv("WW_PARALLEL_REPLACE_CPP") != nullptr;
+    if (values != nullptr && !keepAll && replace && !replaceCpp)
+        if (const Value loop = globalNamed("__parallelReplace"); loop.isObjType(ObjType::Closure)) section.pieceLoop = loop;
+    // A map's, or anything else that keeps what the function gives, by __parallelMap (a list of each piece's), only with
+    // WW_PARALLEL_MAP_WW=1 (0.9.5235: slower, 0.69 s to 1.09 for a map of 200,000 values' floats 200 times, its loop
+    // leaving native code at each item, at the lambda's call and at made.add; plans/outstanding.html). Else this loop.
+    static const bool mapWw = std::getenv("WW_PARALLEL_MAP_WW") != nullptr;
+    if (values != nullptr && keep && !replace && mapWw)
+        if (const Value loop = globalNamed("__parallelMap"); loop.isObjType(ObjType::Closure)) section.pieceLoop = loop;
     // Which items are null is kept in bits, 64 to a word: a list that may hold null is cut at whole
     // words, so that no two cores set bits of the same word as they replace items.
     const size_t align = values != nullptr && values->pack->nullable ? 64 : 1;
     cut(section, count, std::min(static_cast<size_t>(parallelCores()), (count + align - 1) / align), align);
+    // What a map over a list of values gives, put by each piece where it goes in the list made for it, sized first
+    // (2026-12-08: each piece's results gathered after, by one core, was most of a map's time on 24 cores, a fresh 3 MB
+    // filled at each map of 200,000 items). WW_PARALLEL_GATHER_AS_BEFORE=1: as before.
+    static const bool gatherAsBefore = std::getenv("WW_PARALLEL_GATHER_AS_BEFORE") != nullptr;
+    if (values != nullptr && keep && !gatherAsBefore) {
+        out->values().resize(count);
+        section.gathered = out->values().data();
+    }
     runSection(section);
 
     if (replace && values == nullptr) {
@@ -736,15 +778,20 @@ Value VM::runParallel(Value source, Value function, bool keep, bool replace) {
         return Value::null();
     }
     if (!keep) return Value::null();
-    out->values().reserve(count);
-    for (const ParallelPiece& piece : section.pieces) out->values().insert(out->values().end(), piece.results.begin(), piece.results.end());
+    if (section.gathered == nullptr) {
+        out->values().reserve(count);
+        for (const ParallelPiece& piece : section.pieces) out->values().insert(out->values().end(), piece.results.begin(), piece.results.end());
+    }
     account(out->values().size() * sizeof(Value));
     return Value::object(out);
 }
 
 Value VM::parallelBand(Value list) {
-    if (list.isObj() && list.as.obj == bandObject_ && list.as.obj->type == ObjType::List) bandIterated_ = list.as.obj;
-    return list;
+    if (list.isObj() && list.as.obj == bandObject_ && list.as.obj->type == ObjType::List) {
+        bandIterated_ = list.as.obj;
+        return Value::integer(static_cast<int64_t>(bandFrom_));
+    }
+    return Value::integer(0);
 }
 
 void VM::runParallelChunks(Value buffer, Value function, size_t align) {
@@ -1321,8 +1368,8 @@ void registerParallel(VM& vm) {
     def("run", 3, 3, [](VM& vm, int, Value* args) -> Value { return vm.runParallel(args[0], args[1], args[2].truthy()); });
     // replace(list, function): each item of the list replaced by what the function gives for it.
     def("replace", 2, 2, [](VM& vm, int, Value* args) -> Value { return vm.runParallel(args[0], args[1], false, true); });
-    // band(list): the list, the next for over it, where it is this piece's band, going through the band alone
-    // (__parallelEach, 2026-12-07); anything else as it is.
+    // band(list): the next for over the list, where it is this piece's band, going through the band alone
+    // (__parallelEach, 2026-12-07); the band's first index (__parallelReplace, 0.9.5235), 0 for any other list.
     def("band", 1, 1, [](VM& vm, int, Value* args) -> Value { return vm.parallelBand(args[0]); });
     asNative(*parallel->statics.find(vm.intern("band")))->readsNoBand = true;
 

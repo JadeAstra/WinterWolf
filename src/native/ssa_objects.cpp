@@ -829,7 +829,9 @@ int keepInRegisters(Region& r) {
             int next = cell;
             Making m(r, i, k, own, next);
             own -= 64;
-            const bool done = next <= kRegionKept ? m.run() : m.no("more values kept than a region may");
+            bool inlined = false;  // (0.9.50247: a value of a value type copied into it, boxiv: made)
+            for (const ObjectPlan::Argument& a : m.plan->arguments) inlined = inlined || a.inlined != nullptr;
+            const bool done = inlined ? m.no("a value kept inside it") : next <= kRegionKept ? m.run() : m.no("more values kept than a region may");
             if (done) cell = next;
             if (traced) std::fprintf(stderr, "object %s at %s %u%s%s\n", done ? "in registers" : "made", r.name.c_str(), r.ins[static_cast<size_t>(i)].at, done ? (m.splits > 0 ? ", made on ways where it meets others" : "") : ": ", m.why.c_str());
             if (done) kept++;

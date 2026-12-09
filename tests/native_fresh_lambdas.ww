@@ -1,0 +1,86 @@
+// Lambdas made afresh each time round, called from native code as any function of their prototype (2026-12-08): a
+// loop's call of its parameter, its body put in place, checked by the function's prototype, not the very closure; a
+// body reading a value's fields where the value is kept (valpf), put in place too; a parallel stream's map, each
+// piece's results put where they go in the list made for them; a list a core made added to in native code. Each run
+// many times, as regions are made once a loop has gone round; every answer is what `ww --interpret` gives (the test
+// runner runs it both ways).
+
+value Ball(val x : float, val y : float, val dx : float, val dy : float)
+
+fun balls(count : int) : List<Ball> {
+  val out : List<Ball> = []
+  for (i in 0 ..< count) { out.add(Ball((i * 37 % 300) * 1.0, (i * 53 % 200) * 1.0, (i % 5 - 2) * 0.5 + 0.25, (i % 3 - 1) * 0.75)) }
+  return out
+}
+
+fun sumOf(items : List<Ball>, f : (Ball) -> float) : float {
+  var s = 0.0
+  for (b in items) { s += f(b) }
+  return s
+}
+
+// A fresh lambda each round, one that captures nothing, then one that captures a variable that changes.
+val bs = balls(3000)
+var total = 0.0
+for (round in 0 ..< 40) { total += sumOf(bs) { 1.5 } }
+println(total)   // expect: 180000.0
+total = 0.0
+for (round in 0 ..< 40) { total += sumOf(bs) { it.x * 0.5 + it.dx } }
+println(total)   // expect: 9e+06
+total = 0.0
+for (round in 0 ..< 40) {
+  val k = round * 1.0
+  total += sumOf(bs) { it.y + k }
+}
+println(total)   // expect: 14280000.0
+
+// Two lambdas of different prototypes through the one call, in turn.
+total = 0.0
+for (round in 0 ..< 40) { total += round % 2 == 0 ? sumOf(bs) { it.dx } : sumOf(bs) { it.dy * 2.0 } }
+println(total)   // expect: 15000.0
+
+// A parallel stream's map, many times, each time a fresh lambda.
+val many = balls(20000)
+var mapped = 0.0
+for (round in 0 ..< 30) {
+  val xs = many.parallelStream().map { it.x * 0.5 + it.dx }.toList()
+  mapped += xs[round * 7] + xs[19999 - round]
+}
+println(mapped)   // expect: 4395.0
+val sizes = many.parallelStream().map { it.y }.toList()
+println(sizes.size, sizes[0], sizes[19999])   // expect: 20000 0.0 147.0
+
+// A list that may hold null.
+val some : List<Ball?> = []
+for (i in 0 ..< 5000) { some.add(i % 7 == 0 ? null : Ball(i * 1.0, 2.0, 0.0, 0.0)) }
+var seen = 0.0
+var nulls = 0
+for (round in 0 ..< 20) {
+  val got = some.parallelStream().map { it == null ? -1.0 : it.x }.toList()
+  for (g in got) { if (g < 0.0) { nulls += 1 } else { seen += g } }
+}
+println(seen, nulls)   // expect: 214214300.0 14300
+
+// Each core adding to lists of its own made in the lambda.
+var counted = 0
+for (round in 0 ..< 20) {
+  val lists = many.parallelStream().map {
+    val l : List<any?> = []
+    l.add(it.x)
+    l.add(it.y)
+    l
+  }.toList()
+  counted += lists.size + (lists[round] as List<any?>).size
+}
+println(counted)   // expect: 400040
+
+// A throw from one item ends the section.
+fun failing() : string {
+  try {
+    for (round in 0 ..< 10) { many.parallelStream().map { if (it.x == 111.0 and it.y == 159.0) { throw IllegalStateException("ball at 111") }; it.x }.toList() }
+  } catch (e : IllegalStateException) {
+    return "caught " + e.message
+  }
+  return "none"
+}
+println(failing())   // expect: caught ball at 111

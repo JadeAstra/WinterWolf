@@ -2110,8 +2110,8 @@ std::vector<std::string> VM::captureTraceFrom(int top) const {
         }
         const CallFrame& f = frames_[static_cast<size_t>(i)];
         const FunctionProto* p = f.closure->proto;
-        // (A parallel section's own loop over a piece's items, __parallelEach since 2026-12-07: not said, as the C++ loop before it was not.)
-        if (p->source == "<std>" && p->name == "__parallelEach") continue;
+        // (A parallel section's own loop over a piece's items, __parallelEach since 2026-12-07, __parallelReplace and __parallelMap since 0.9.5235: not said, as the C++ loop before it was not.)
+        if (p->source == "<std>" && (p->name == "__parallelEach" || p->name == "__parallelReplace" || p->name == "__parallelMap")) continue;
         size_t offset = static_cast<size_t>(f.ip - p->run.data());
         if (offset > 0) offset--;
         int at = p->runLines[offset];
@@ -4752,8 +4752,8 @@ void VM::enterPlaces(CallFrame* frame, int count) {
 // SetPlace: a variable with place `place` given `value`. A value of a value type, in a box or
 // where it is kept, is copied into the place, and the variable holds a Ref to it; anything else,
 // and a value too large for a place, is held as SetLocal holds it.
-void VM::setPlace(const CallFrame* frame, Value& slot, Value value, int place) {
-    ObjPlace* const at = placeOf(frame, place);
+void VM::setPlace(const CallFrame* frame, Value& slot, Value value, int place) { setPlaceAt(placeOf(frame, place), slot, value); }
+void VM::setPlaceAt(ObjPlace* const at, Value& slot, Value value) {
     ObjClass* cls = nullptr;
     const uint8_t* from = nullptr;
     if (at != nullptr) {
@@ -4862,6 +4862,8 @@ bool VM::construct(ObjClass* cls, int argc, bool packed, const Value* captures, 
         nameEntry(instance, cls->nextEntry, cls->nextOrdinal);
         cls->nextEntry = nullptr;
     }
+    if (cls->planLater && coreId_ == 0) [[unlikely]]  // (the program's own thread alone)
+        planHeaderLater(cls);
     // Declared fields get their initial values before the initializer runs: here, with no call,
     // where the fields' function only gives them constants and each fits (objects plan part 4).
     if (!(cls->fieldsPlanned && fieldsFromPlan(instance, cls->fieldInits[0]->proto, cls->fieldsPlan, nullptr)))
@@ -4899,6 +4901,28 @@ static bool planFieldsOf(VM& vm, const ObjClass* cls, const FunctionProto* p, bo
     auto u16At = [&](size_t i) { return i + 1 < c.size() ? static_cast<int>(c[i] | (c[i + 1] << 8)) : -1; };
     std::vector<bool> taken(static_cast<size_t>(p->arity) + 1, false);
     size_t at = 0;
+    // An initializer's arguments of value types checked first (0.9.50247: Jade's ResolvedLayout(cells, insets, hgap, vgap), made at
+    // each GridPane.effective(), which native code could not make): GET_LOCAL k, GET_GLOBAL of the class, CHECK_PARAM, STORE_LOCAL k,
+    // each argument's check kept with the field it gives (checkedType). WW_CHECKED_INIT_VM=1: none planned, as before.
+    struct Checked {
+        uint8_t type = 0;
+        const ObjClass* cls = nullptr;
+        uint16_t global = 0;
+    };
+    std::vector<Checked> checked(static_cast<size_t>(p->arity) + 1);
+    static const bool checkedVm = std::getenv("WW_CHECKED_INIT_VM") != nullptr;
+    while (isInit && !checkedVm && opAtCode(at) == Op::GetLocal && opAtCode(at + 3) == Op::GetGlobal && opAtCode(at + 6) == Op::CheckParam &&
+           opAtCode(at + 10) == Op::StoreLocal && u16At(at + 1) == u16At(at + 11)) {
+        const int k = u16At(at + 1);
+        const Value global = vm.globalAt(u16At(at + 4));
+        const uint8_t type = at + 9 < c.size() ? c[at + 9] : 0;
+        // (The class may not be made yet, one of a file read after: native code reads the global as the region is made.)
+        if (k < 1 || k > p->arity || checked[static_cast<size_t>(k)].type != 0 || (type & kTypeMask) != kTypeInstance ||
+            !(global.isObjType(ObjType::Class) || global.isNull() || global.kind == ValueKind::Undefined))
+            return false;
+        checked[static_cast<size_t>(k)] = {type, global.isObjType(ObjType::Class) ? asClass(global) : nullptr, static_cast<uint16_t>(u16At(at + 4))};
+        at += 13;
+    }
     for (;;) {
         if (!isInit && opAtCode(at) == Op::Null && opAtCode(at + 1) == Op::Return && at + 2 == c.size()) break;
         if (opAtCode(at) != Op::GetLocal || u16At(at + 1) != 0) return false;
@@ -4911,6 +4935,9 @@ static bool planFieldsOf(VM& vm, const ObjClass* cls, const FunctionProto* p, bo
             if (!isInit || k < 1 || k > p->arity || taken[static_cast<size_t>(k)]) return false;
             taken[static_cast<size_t>(k)] = true;
             planned.argument = k;
+            planned.checkedType = checked[static_cast<size_t>(k)].type;
+            planned.checkedClass = checked[static_cast<size_t>(k)].cls;
+            planned.checkedGlobal = checked[static_cast<size_t>(k)].global;
             at += 3;
         } else if (valueOp == Op::Const) {
             const int k = u16At(at + 1);
@@ -4951,11 +4978,41 @@ void VM::seeHeaderInit(ObjClass* cls) {
     cls->initPlanned = cls->fieldsPlanned = false;
     cls->initPlan.clear();
     cls->fieldsPlan.clear();
+    cls->planLater = false;
     if (cls->isValue || cls->isInterface || cls->isAbstract) return;
+    // A function read without its body (a kept unit's, the standard library's from its cache: every Jade class, 0.9.50247) has
+    // no code to plan from yet: planned as its first object is made (planHeaderLater), the bodies read then. Before, none was
+    // ever planned, each object made through the initializer's frame, and native code making none of them itself.
+    // WW_PLAN_LATER_VM=1: as before.
+    static const bool laterVm = std::getenv("WW_PLAN_LATER_VM") != nullptr;
+    auto unread = [](const ObjClosure* f) { return f != nullptr && f->proto->laterBody != nullptr && f->proto->code.empty(); };
+    if (!laterVm && ((cls->fieldInits.size() == 1 && unread(cls->fieldInits[0])) || (cls->init != nullptr && !cls->anyRequired && unread(cls->init)))) {
+        cls->planLater = true;
+        return;
+    }
     // The fields' function, where there is one alone (a subclass's inherited ones as well: called as before).
     if (cls->fieldInits.size() == 1 && planFieldsOf(*this, cls, cls->fieldInits[0]->proto, false, cls->fieldsPlan)) cls->fieldsPlanned = true;
     // The initializer, where it has no required fields to check at its end.
     if (cls->init != nullptr && !cls->anyRequired && planFieldsOf(*this, cls, cls->init->proto, true, cls->initPlan)) cls->initPlanned = true;
+}
+
+// A class seeHeaderInit left for later, as its first object is made (0.9.50247): its functions' bodies read, and planned as
+// there, each plan made whole before the flag that says it is there is set (a region made on another thread reads them).
+void VM::planHeaderLater(ObjClass* cls) {
+    cls->planLater = false;
+    if (cls->fieldInits.size() == 1) loadBody(const_cast<FunctionProto&>(*cls->fieldInits[0]->proto));
+    if (cls->init != nullptr) loadBody(const_cast<FunctionProto&>(*cls->init->proto));
+    std::vector<ObjClass::PlannedField> fields, init;
+    const bool fieldsOk = cls->fieldInits.size() == 1 && planFieldsOf(*this, cls, cls->fieldInits[0]->proto, false, fields);
+    const bool initOk = cls->init != nullptr && !cls->anyRequired && planFieldsOf(*this, cls, cls->init->proto, true, init);
+    if (fieldsOk) {
+        cls->fieldsPlan = std::move(fields);
+        std::atomic_ref<bool>(cls->fieldsPlanned).store(true, std::memory_order_release);
+    }
+    if (initOk) {
+        cls->initPlan = std::move(init);
+        std::atomic_ref<bool>(cls->initPlanned).store(true, std::memory_order_release);
+    }
 }
 
 bool VM::fieldsFromPlan(ObjInstance* instance, const FunctionProto* fn, const std::vector<ObjClass::PlannedField>& plan, const Value* args) {
@@ -4964,7 +5021,7 @@ bool VM::fieldsFromPlan(ObjInstance* instance, const FunctionProto* fn, const st
     if (caches == nullptr) return false;  // not run yet: it makes its caches as it first runs
     const ObjClass* const cls = instance->cls;
     for (const ObjClass::PlannedField& planned : plan)
-        if (planned.cache >= fn->cacheCount) return false;
+        if (planned.cache >= fn->cacheCount || planned.checkedType != 0) return false;  // (a checked argument: the function checks it, 0.9.50247)
     // Every value first: one that does not fit as its SET_OWN's cache says (no cache yet, an
     // object of another layout, a value of another kind, a type not this one, a Ref or a value
     // kept in the value itself) and the function gives them all instead.
@@ -5230,6 +5287,10 @@ void VM::assignStatic(ObjClass* cls, ObjString* name, Value value) {
         TempRoot keepAlive(*this, value);
         ensureClassInit(cls);
     }
+    // A static function assigned over (or a static holding one): native code's calls of statics through their class the VM's from
+    // now on, as it checks the class alone (native::CallInfo::staticOf, 0.9.50247).
+    if (const Value* held = cls->findStatic(name); held != nullptr && !held->isLazy() && held->isObjType(ObjType::Closure))
+        std::atomic_ref<uint8_t>(native::staticFunReplaced).store(1, std::memory_order_release);
     for (ObjClass* k = cls; k != nullptr; k = k->super) {
         if (const Value* index = k->staticIndex.find(name)) {
             FieldDecl& field = k->staticDeclared[static_cast<size_t>(index->as.i)];
@@ -7828,6 +7889,18 @@ void publishLoop(VM* by, const VM* asker, FunctionProto& f, size_t which, const 
 // A whole function's region published (its returns already their own instructions again).
 void wakeBodyWaiters(VM* by, const VM* asker, FunctionProto& f);
 void publishFunction(VM* by, const VM* asker, FunctionProto& f, const std::vector<FunctionProto::NativeRegion>& made) {
+    // Not made, as a short loop it would keep in had not been counted yet (regions.cpp, 0.9.50247): its calls counted again from 32,
+    // its head the counting way in again, so that it is made at a return after 32 more; its callers left waiting for it.
+    if (f.nativeWholeWaiting) {
+        f.nativeWholeWaiting = false;
+        f.nativeWholeWaits++;
+        if (f.nativeCallHead != UINT32_MAX) {
+            f.nativeCalls = 32;
+            writeRunWord(by, asker, f, f.nativeCallHead, TailTable::nativeCallEntry());
+        }
+        if (std::getenv("WW_TRACE_CALLS") != nullptr) std::fprintf(stderr, "whole %s made later: a short loop not counted yet\n", f.name.c_str());
+        return;
+    }
     // (Unless WW_WAIT_CALLEES=0 (on since 2026-12-07), its waiters woken once its code is set, at the end: a caller made while it had neither
     // body nor code waits for either, 2026-12-05 trial, toww's checkSmcBefore and RanCode.startCovering, a loop.)
     static const bool wakeAfter = native::onUnlessZero("WW_WAIT_CALLEES");
@@ -8265,8 +8338,27 @@ void* VM::objectForRegion(void* vm, const void* plan) {
 // Whether a value may be given to a field of an object a region makes, as fieldsFromPlan checks it (part 8).
 bool VM::fitsForRegion(void* vm, const void* field, const void* value) {
     const VM& self = *static_cast<const VM*>(vm);
-    const FieldDecl& d = *static_cast<const FieldDecl*>(static_cast<const native::ObjectPlan::Argument*>(field)->declared);
+    const auto& arg = *static_cast<const native::ObjectPlan::Argument*>(field);
+    const FieldDecl& d = *static_cast<const FieldDecl*>(arg.declared);
     const Value& v = *static_cast<const Value*>(value);
+    if (arg.inlined != nullptr) {
+        // A value of a value type kept inside the object (0.9.50247, copied in by boxiv): a Ref the VM reads quickly, or a box,
+        // of just the field's class, laid out, no type kept beside it; checked as CHECK_PARAM checks it first where the
+        // initializer does, then as the field's type. Anything else (null, a small value, one of a list) the VM's.
+        const auto& inl = *static_cast<const ObjClass::InlineField*>(arg.inlined);
+        if (inl.typeSlot != 0 || inl.cls->layout.load(std::memory_order_acquire) == nullptr || self.coreId_ != 0) return false;
+        if (v.isRef()) {
+            if ((v.as.obj->type != ObjType::Instance && v.as.obj->type != ObjType::Value) || refClass(v) != inl.cls ||
+                const_cast<VM&>(self).refQuickly(v, false) == nullptr)
+                return false;
+            if (v.as.obj->type == ObjType::Instance && static_cast<const ObjInstance*>(v.as.obj)->core != 0) return false;
+        } else if (!v.isObjType(ObjType::Value) || asValue(v)->cls != inl.cls) {
+            return false;
+        }
+        if (arg.checkType != 0 && !self.matchesType(v, arg.checkType, static_cast<const ObjClass*>(arg.checkClass))) return false;
+        if (d.type != 0 && (d.type & kTypeMask) == kTypeInstance && d.typeClass == nullptr) return false;
+        return d.type == 0 || self.matchesType(v, d.type, d.typeClass);
+    }
     if (v.kind == ValueKind::Ref || v.kind == ValueKind::Small || v.kind == ValueKind::Undefined || v.kind == ValueKind::EnumName) return false;
     if (d.type == 0 || (v.isNull() && (d.type & kTypeNullable) != 0)) return true;
     if ((d.type & kTypeMask) == kTypeInstance && d.typeClass == nullptr) return false;
@@ -8278,14 +8370,205 @@ bool VM::fitsForRegion(void* vm, const void* field, const void* value) {
 bool VM::fitsTypeForRegion(void* vm, const void* value, int64_t type, const void* cls) {
     const VM& self = *static_cast<const VM*>(vm);
     const Value& v = *static_cast<const Value*>(value);
+    // A Ref to a value kept inside an object or a box (0.9.50247: Component.sizes's `return sizesCache`, the Ref GET_OWN_REF
+    // gives, checked by CHECK_RETURN, missed each time): of the class it points at, as matchesType takes it. One into a
+    // list, whose item may be gone, the VM's (fitst checks a list's itself). WW_GETPV_REF_VM=1: the VM's, as before.
+    static const bool refsVm = std::getenv("WW_GETPV_REF_VM") != nullptr;
+    if (v.kind == ValueKind::Ref && (type & kTypeMask) == kTypeInstance && cls != nullptr && !refsVm &&
+        (v.as.obj->type == ObjType::Instance || v.as.obj->type == ObjType::Value)) {
+        const ObjClass* const own = refClass(v);
+        return own != nullptr && own->isSubclassOf(static_cast<const ObjClass*>(cls));
+    }
     if (v.kind == ValueKind::Ref || v.kind == ValueKind::Small || v.kind == ValueKind::Undefined || v.kind == ValueKind::EnumName) return false;
     // (A class type's: an object of a class alone; a built-in value said to fit one, G30, the VM's.)
     if ((type & kTypeMask) == kTypeInstance && (cls == nullptr || !v.isObjType(ObjType::Instance))) return v.isNull() && (type & kTypeNullable) != 0;
     return self.matchesType(v, static_cast<uint8_t>(type), static_cast<const ObjClass*>(cls));
 }
 
+// SET_PLACE after a call native code made itself (RegionShared::setPlace, 0.9.50247): as the VM's, the frame's place found by
+// the region (its context's places); refAt's throw, an item no longer in its list, the VM's again (Guarded: false).
+bool VM::setPlaceForRegion(void* vm, const void* value, void* slot, void* place) {
+    VM& self = *static_cast<VM*>(vm);
+    self.setPlaceAt(static_cast<ObjPlace*>(place), *static_cast<Value*>(slot), *static_cast<const Value*>(value));
+    return true;
+}
+// RegionShared::refClassIs (0.9.50247): whether the Ref points at a value of the class, as refClass finds it; an item no longer
+// in its list (or a list keeping no values now) none.
+bool VM::refClassForRegion(const void* value, const void* cls) noexcept {
+    const Value& v = *static_cast<const Value*>(value);
+    if (v.kind != ValueKind::Ref) return false;
+    if (v.as.obj->type == ObjType::List) {
+        const ObjList* const list = static_cast<const ObjList*>(v.as.obj);
+        if (list->pack == nullptr || v.refIndex >= list->pack->count) return false;
+    }
+    return refClassOrNull(v) == static_cast<const ObjClass*>(cls);
+}
+// FIELD_DESTINATION's place (the VM's and RegionShared::fieldDestination's, 0.9.50247): the Ref the field of the name holds where it
+// keeps a value inside the object, an instance its values are kept inside; null where not.
+Value VM::fieldDestinationOf(const Value& obj, const ObjString* name) noexcept {
+    if (!obj.isObjType(ObjType::Instance) || !asInstance(obj)->inlined) return Value::null();
+    ObjInstance* const instance = asInstance(obj);
+    const int64_t at = instance->fieldIndex(name);
+    if (at >= 0 && instance->fields()[at].isRef() && instance->fields()[at].as.obj == instance) return instance->fields()[at];
+    return Value::null();
+}
+void VM::fieldDestinationForRegion(const void* obj, const void* name, void* out) noexcept {
+    *static_cast<Value*>(out) = fieldDestinationOf(*static_cast<const Value*>(obj), static_cast<const ObjString*>(name));
+}
+// RegionShared::placesNext (0.9.50247, plcnext): where a callee's places start, past those of the running frame (the region's, as
+// native code's callees have no frames of their own) or of the nearest under it with places; the line's arena made where it has
+// none yet, as ENTER_PLACES makes it.
+void VM::placesNextForRegion(void* vm, void* ctx) noexcept {
+    VM& self = *static_cast<VM*>(vm);
+    auto& c = *static_cast<native::RegionContext*>(ctx);
+    if (self.context_->places == nullptr) self.context_->places = new PlaceArena();
+    const uint32_t start = self.placesStart(self.frameCount_);
+    c.placesNext = reinterpret_cast<uint8_t*>(self.context_->places->at(start));
+    c.placesEnd = self.context_->places->memory + size_t{PlaceArena::kCount} * PlaceArena::kStride;
+}
 // TRY_BEGIN in a loop's region (RegionShared::tryBegin, 2026-12-03): its catch block pushed as TRY_BEGIN pushes it, for
 // the top frame where that is the region's (its slots at `base`); false where not (a call native code makes itself).
+// R_SET_PROP of a field kept inside the object for a region (0.9.50247, step setinl): as the cold RSetPropSS's quick ways write a narrow
+// field (G20) or a value kept inside the object, given another of its type; false for anything else, which the VM writes.
+bool VM::setInlineForRegion(void* vm, const void* obj, const void* cache, const void* given) noexcept {
+    VM& self = *static_cast<VM*>(vm);
+    const Value& o = *static_cast<const Value*>(obj);
+    const Value& g = *static_cast<const Value*>(given);
+    const uint64_t seen = static_cast<const std::atomic<uint64_t>*>(cache)->load(std::memory_order_relaxed);
+    if (!o.isObjType(ObjType::Instance) || (seen & 0x80) != 0 || (seen & 2) == 0) return false;
+    ObjInstance* const instance = asInstance(o);
+    if (static_cast<uint32_t>(seen >> 32) != instance->shape || instance->core != self.coreId_) return false;
+    const Value* const field = reinterpret_cast<const Value*>(reinterpret_cast<const uint8_t*>(instance) + ((seen >> 16) & 0xFFFF));
+    if (!field->isRef() || field->as.obj != instance) return false;
+    const ObjClass::InlineField* const inside = instance->cls->inlineFieldAt(field->refOffset);
+    if (inside == nullptr) return false;
+    const uint8_t* const from = g.isObjType(ObjType::Value) && asValue(g)->cls == inside->cls ? asValue(g)->data()
+                                : g.isRef() && refClass(g) == inside->cls             ? self.refQuickly(g, false)
+                                                                                              : nullptr;
+    if (from == nullptr) return false;
+    std::memmove(instance->inlineData() + inside->offset, from, inside->size);
+    return true;
+}
+
+// R_GET_PATH in native code (0.9.50247, step getpath: GridPane.sizes's `e.insets.left`): its quick way (CASE(RGetPath)), the field read
+// from an object of the layout its place's cache saw or from a value where it is kept; false where the VM is to read it (its rare part).
+bool VM::readPathForRegion(void* vm, const void* obj, const void* cache, void* out) noexcept {
+    VM& self = *static_cast<VM*>(vm);
+    const Value& o = *static_cast<const Value*>(obj);
+    Value& to = *static_cast<Value*>(out);
+    const uint64_t seen = static_cast<const std::atomic<uint64_t>*>(cache)->load(std::memory_order_relaxed);
+    if (o.isObjType(ObjType::Instance)) {
+        ObjInstance* const instance = asInstance(o);
+        if ((seen & 1) == 0 || static_cast<uint32_t>(seen >> 32) != instance->shape || (instance->core != 0 && instance->core != self.coreId_)) return false;
+        const Value* const slot = reinterpret_cast<const Value*>(reinterpret_cast<const uint8_t*>(instance) + ((seen >> 3) & 0x1FFF) * 8);
+        if (slot->kind != ValueKind::Ref || slot->as.obj != instance) return false;
+        readPathField(instance->inlineData() + ((seen >> 16) & 0xFFFF), seen, to);
+        return true;
+    }
+    if (o.isRef() && o.refDepth == 0 && (seen & 1) == 0) {
+        const ObjClass* const cls = refHolderClass(o);
+        if (cls == nullptr || static_cast<uint32_t>(seen >> 32) != cls->shape) return false;
+        const uint8_t* const at = self.refQuickly(o, false);
+        if (at == nullptr) return false;
+        readPathField(at + ((seen >> 16) & 0xFFFF), seen, to);
+        return true;
+    }
+    return false;
+}
+
+// ITER_INIT in native code (0.9.50247, iterinit): a list's, a string's or bytes' iterator, as makeIterator makes it (nothing
+// collected: the collector runs where the region leaves, and attention_ asks it to where one is due). Anything else, a
+// parallel section's band, or an object of another core: false, the VM's.
+bool VM::iterInitForRegion(void* vm, void* slot) noexcept {
+    VM& self = *static_cast<VM*>(vm);
+    Value& v = *static_cast<Value*>(slot);
+    if (v.kind != ValueKind::Obj || self.coreId_ != 0 || self.bandIterated_ != nullptr || v.as.obj->core != 0) return false;
+    const ObjType type = v.as.obj->type;
+    if (type != ObjType::List && type != ObjType::String && type != ObjType::Bytes) return false;
+    if (self.bytesAllocated_ > self.nextGC_) self.attention_ = true;
+    v = Value::object(self.alloc<ObjIterator>(v));
+    return true;
+}
+
+// A value of a value type copied into the object a region made (0.9.50247, boxiv), as setProperty copies one into a field
+// kept inside an object: its bytes, and the field's slot a Ref to them. The value is one fitsForRegion took, kept in a
+// cell since (a Ref read quickly, or a box of the field's class), nothing made or collected in between.
+void VM::inlineForRegion(void* vm, const void* obj, const void* field, const void* value) noexcept {
+    VM& self = *static_cast<VM*>(vm);
+    ObjInstance* const instance = asInstance(*static_cast<const Value*>(obj));
+    const auto& arg = *static_cast<const native::ObjectPlan::Argument*>(field);
+    const auto& inl = *static_cast<const ObjClass::InlineField*>(arg.inlined);
+    const FieldDecl& d = *static_cast<const FieldDecl*>(arg.declared);
+    const Value& v = *static_cast<const Value*>(value);
+    const uint32_t size = inl.cls->layout.load(std::memory_order_acquire)->size;
+    uint8_t* const at = instance->inlineData() + inl.offset;
+    if (v.isRef()) std::memmove(at, self.refQuickly(v, false), size);
+    else std::memcpy(at, asValue(v)->data(), size);
+    instance->fields()[d.slot] = Value::ref(instance, 0, static_cast<uint16_t>(inl.offset), 0);
+}
+
+// A field of another value type of a value a region makes (0.9.50247, step dstv): written as makeFromHeader writes it, into the box or
+// where the Ref the region made says; false where the VM is to make it (anything thrown: a value of another class, say), the
+// region leaving at the call, which the VM makes again.
+bool VM::writeFieldForRegion(void* vm, const void* made, const void* field, const void* cls, const void* value) noexcept {
+    VM& self = *static_cast<VM*>(vm);
+    const Value& m = *static_cast<const Value*>(made);
+    const Value& v = *static_cast<const Value*>(value);
+    try {
+        uint8_t* const bytes = m.isObjType(ObjType::Value) ? asValue(m)->data() : m.isRef() ? self.refAt(m, true) : nullptr;
+        if (bytes == nullptr) return false;
+        const ValueField& f = *static_cast<const ValueField*>(field);
+        self.writeValueField(bytes + f.offset, f, static_cast<const ObjClass*>(cls), v);
+    } catch (...) {
+        return false;
+    }
+    return true;
+}
+
+// A call native code makes of a class's static that is C++ (0.9.50247, step callnat): as invoke and callValue make it, where
+// the receiver is still the class the region saw, its static one marked leaf and nothing asks for the VM's own ways (a sandbox
+// refusing it, a core of a parallel section, names pending, a type given, a place for its result, an argument a Ref the VM would
+// box); else, or where it throws, false: the region leaves at the call and the VM makes it again, as it would have, and throws.
+// It runs no WinterWolf code, so nothing is collected here; a collection it makes due is the next safe point's.
+bool VM::callNativeForRegion(void* vm, const void* call, void* base) noexcept {
+    VM& self = *static_cast<VM*>(vm);
+    const auto& c = *static_cast<const native::NativeStaticCall*>(call);
+    Value* const slots = static_cast<Value*>(base);
+    const Value& receiver = slots[c.receiver];
+    ObjNative* native = nullptr;
+    if (c.fn != nullptr) {
+        // (A global function, R_CALL's: the very one the region saw, 0.9.50247.)
+        if (!receiver.isObjType(ObjType::Native) || receiver.as.obj != c.fn) return false;
+        native = asNative(receiver);
+    } else {
+        if (!receiver.isObjType(ObjType::Class) || receiver.as.obj != c.cls) return false;
+        ObjClass* const cls = asClass(receiver);
+        if (cls->staticInit != nullptr || (cls->super != nullptr && cls->super->staticInit != nullptr)) return false;
+        const Value* const member = cls->findStatic(static_cast<const ObjString*>(c.name));
+        if (member == nullptr || !member->isObjType(ObjType::Native)) return false;
+        native = asNative(*member);
+    }
+    if (!(native->leaf || native->leafPlain) || c.argc < native->minArgs || (native->maxArgs >= 0 && c.argc > native->maxArgs)) return false;
+    if (self.coreId_ != 0 || self.pendingEnums_ != 0 || self.pendingTypeArgs_ != nullptr || !self.pendingDestination_.isNull()) return false;
+    if (native->refusedInSandbox && self.currentHost().isSandbox()) return false;
+    Value args[native::kNativeCallArgs];
+    const Value* const constants = static_cast<const Value*>(c.constants);
+    for (int k = 0; k < c.argc; k++) {
+        args[k] = (c.flags & (1 << k)) != 0 ? constants[c.x[k]] : slots[c.x[k]];
+        if (args[k].kind == ValueKind::Ref || args[k].kind == ValueKind::Small || args[k].kind == ValueKind::Undefined) return false;
+        if (!native->leaf && args[k].kind == ValueKind::Obj && !args[k].isString()) return false;  // (leafPlain: no object but a string)
+    }
+    try {
+        const Value result = native->fn(self, c.argc, args);
+        if (result.kind == ValueKind::Undefined) return false;  // (never, of one marked leaf)
+        slots[c.result] = result;
+    } catch (...) {
+        return false;
+    }
+    if (self.bytesAllocated_ > self.nextGC_) self.attention_ = true;
+    return true;
+}
+
 bool VM::tryBeginForRegion(void* vm, const void* base, int64_t top, int64_t target) {
     VM& self = *static_cast<VM*>(vm);
     if (self.frameCount_ <= 0) return false;
@@ -8347,9 +8630,14 @@ bool VM::addForRegion(void* vm, void* list, const void* value) {
     VM& self = *static_cast<VM*>(vm);
     ObjList* const l = static_cast<ObjList*>(list);
     const Value& v = *static_cast<const Value*>(value);
-    if (self.coreId_ != 0 || self.pendingEnums_ != 0 || l->core != self.coreId_ || l->frozen != 0 || l->packed()) return false;
+    // (On a core of a parallel section too, to a list of its own, as the VM's add there, guardWrite: 2026-12-08, a
+    // parallel stream's map through __parallelMap, `made.add(...)` the VM's at every item. WW_ADD_CORE0_ONLY=1: as before.)
+    static const bool core0Only = std::getenv("WW_ADD_CORE0_ONLY") != nullptr;
+    if ((core0Only && self.coreId_ != 0) || self.pendingEnums_ != 0 || l->core != self.coreId_ || l->frozen != 0 || l->packed()) return false;
     if (v.kind == ValueKind::Ref || v.kind == ValueKind::Small || v.kind == ValueKind::Undefined || v.kind == ValueKind::EnumName) return false;
-    self.listAdd(l, v);
+    // (listAdd's for a list of 16-byte values and an item no Ref, which own() gives as it is: put at the end, counted.)
+    l->values().push_back(v);
+    self.account(sizeof(Value));
     return true;
 }
 
@@ -8701,10 +8989,17 @@ void VM::pushLeftFrames(CallFrame*& frame, Value*& base, const uint8_t*& code, c
         // in place, which has no context of its own.)
         uint64_t tries[native::kRegionTries];
         uint64_t open = 0;
+        // (And where its result was to be made, its context's dest (2026-12-08: a callee that takes a destination, called
+        // from native code), given to its frame as the VM's call gives it; none, null.)
+        Value destination = Value::null();
+        // (And its places, a callee with places (0.9.50247): where its context had them, its frame's end set by them, as ENTER_PLACES sets it.)
+        const uint8_t* placesAt = nullptr;
         if (((out >> native::kOutInlined) & 1) == 0 && closure->proto->nativeContextSlot > 0) {
             const auto* const c = reinterpret_cast<const native::RegionContext*>(static_cast<const Value*>(left[k].base) + closure->proto->nativeContextSlot);
             open = std::min<uint64_t>(c->tries, native::kRegionTries);
             for (uint64_t t = 0; t < open; t++) tries[t] = c->tryAt[t];
+            if (c->dest != nullptr) destination = *static_cast<const Value*>(c->dest);
+            placesAt = c->places;
         }
         std::memmove(static_cast<void*>(at), left[k].base, ((out >> 32) & 0xFFFF) * sizeof(Value));
         CallFrame& next = frames_[static_cast<size_t>(frameCount_++)];
@@ -8713,6 +9008,11 @@ void VM::pushLeftFrames(CallFrame*& frame, Value*& base, const uint8_t*& code, c
         next.closure = closure;
         next.ip = closure->proto->run.data() + static_cast<uint32_t>(out);
         next.base = at;
+        if ((closure->proto->typeArgs & kTakesDestination) != 0) frameDestination(frameCount_ - 1) = destination;
+        if ((closure->proto->typeArgs & kHasPlaces) != 0) {
+            const uint32_t place = placesAt != nullptr && context_->places != nullptr ? context_->places->indexOf(reinterpret_cast<const Obj*>(placesAt)) : PlaceArena::kCount;
+            framePlacesEnd(frameCount_ - 1) = place < PlaceArena::kCount ? place + 1 : placesStart(frameCount_ - 1) | PlaceArena::kNone;
+        }
         caller = at;
         for (uint64_t t = 0; t < open; t++)
             handlers_.push_back(Handler{frameCount_ - 1, at + (tries[t] >> 32), closure->proto->run.data() + static_cast<uint32_t>(tries[t])});
@@ -8739,7 +9039,17 @@ void VM::pushLeftFrames(CallFrame*& frame, Value*& base, const uint8_t*& code, c
     // toww's IncDecRegOp.execute, EFlags.updateZSP and EFlags.current, each dropped after 65 leavings as their callees'
     // code was being made.)
     {
-        const uint8_t* const at = ip + kThreaded;
+        const uint8_t* at = ip + kThreaded;
+        // (Past what a region leaves out before a call, where it left, 0.9.50247: Component.sizes's WITH_DESTINATION_AT before
+        // `content.sizes()`, its leavings while Label.sizes had no code yet counted, and it was dropped as a callee.
+        // WW_LEFT_PREFIX_AS_BEFORE=1: not.)
+        static const bool prefixAsBefore = std::getenv("WW_LEFT_PREFIX_AS_BEFORE") != nullptr;
+        for (int k = 0; k < 2 && !prefixAsBefore; k++) {
+            const Op prefix = opAt(at);
+            if (prefix != Op::WithDestinationAt && prefix != Op::WithRefResult && prefix != Op::WithPlace && prefix != Op::WithFrameDestination) break;
+            const char* name = nullptr;
+            at += runSize(proto->run, static_cast<size_t>(at - proto->run.data()), name) + kThreaded;
+        }
         const Op op = opAt(at);
         const uint8_t* const o = at + kOpBytes;
         const FunctionProto* callee = nullptr;
@@ -8778,9 +9088,13 @@ void VM::pushLeftFrames(CallFrame*& frame, Value*& base, const uint8_t*& code, c
     // its every core's call of `step` counted in one word, which they took from each other at each call, four times slower.)
     static const bool allCores = std::getenv("WW_COUNT_ALL_CORES") != nullptr;
     if (coreId_ != 0 && !allCores) return;
-    // A callee that leaves on more than one call in eight: no callee's from now on (the VM's call costs less
+    // A callee that leaves on more than one call in four: no callee's from now on (the VM's call costs less
     // than leaving from under native code each time: toww's SystemBus.writeChanged left on every one).
-    if (++proto->nativeCallsLeft > 64 && proto->nativeCallsLeft * 8 > proto->nativeCallsMade) {
+    // (One in eight before 0.9.50247: jade_layout's Component.sizes, which leaves on one call in five to make its cache again,
+    // was dropped, and its callers minSize, prefSize and maxSize left at it from then on; one in four, 13% faster, the rest of
+    // bench/*.ww as before. WW_LEFT_RATIO=n: one in n; 8 as before.)
+    static const uint64_t leftRatio = std::getenv("WW_LEFT_RATIO") != nullptr ? std::max<uint64_t>(1, std::strtoull(std::getenv("WW_LEFT_RATIO"), nullptr, 10)) : 4;
+    if (++proto->nativeCallsLeft > 64 && proto->nativeCallsLeft * leftRatio > proto->nativeCallsMade) {
         // The first time, not dropped: its whole region made again at its next return, from the counts as they are now, the
         // VM going on in this frame meanwhile (2026-12-04: made early, from counts that saw some of its ways seldom taken,
         // toww's IncDecRegOp.execute and EFlags.updateZSP left on them and were dropped; made again, they are not).
@@ -8940,6 +9254,16 @@ WW_TAIL_FN int VM::nativeEnter(WW_TAIL_PARAMS) {
             regionShared_.tryBegin = &native::Guarded<&VM::tryBeginForRegion, false>::call;
             regionShared_.tryEnd = &native::Guarded<&VM::tryEndForRegion, false>::call;
             regionShared_.destination = &native::Guarded<&VM::destinationForRegion, nullptr>::call;
+            regionShared_.setPlace = &native::Guarded<&VM::setPlaceForRegion, false>::call;
+            regionShared_.refClassIs = &VM::refClassForRegion;
+            regionShared_.fieldDestination = &VM::fieldDestinationForRegion;
+            regionShared_.placesNext = &VM::placesNextForRegion;
+            regionShared_.callNative = &VM::callNativeForRegion;
+            regionShared_.writeField = &VM::writeFieldForRegion;
+            regionShared_.setInline = &VM::setInlineForRegion;
+            regionShared_.readPath = &VM::readPathForRegion;
+            regionShared_.writeInline = &VM::inlineForRegion;
+            regionShared_.iterInit = &VM::iterInitForRegion;
             regionShared_.makeRoom = &native::Guarded<&VM::roomForRegion, false>::call;
             regionShared_.findKey = &native::Guarded<&VM::findForRegion, -1>::call;
             regionShared_.setKey = &native::Guarded<&VM::setForRegion, -1>::call;
@@ -8957,6 +9281,12 @@ WW_TAIL_FN int VM::nativeEnter(WW_TAIL_PARAMS) {
         context.shared = &regionShared_;
         context.places = nullptr;
         context.tries = 0;
+        context.placesNext = nullptr;  // (found where a call needs it: plcnext)
+        context.placesEnd = nullptr;
+        // Where its result is to be made, for mkdest and the callees it passes it on to (RegionContext::dest, 2026-12-08;
+        // WW_DEST_VM=1: none, mkdest asks the VM at each value as before, and callees make theirs in a box).
+        static const bool destVm = std::getenv("WW_DEST_VM") != nullptr;
+        context.dest = !destVm && (frame->closure->proto->typeArgs & kTakesDestination) != 0 ? &frameDestination(frame - frames_) : nullptr;
         // Calls the region makes itself (emitter plan part 6): no deeper than kNativeCallLevels, nor
         // than the VM's frames left, which a callee that leaves needs one each of; within the stack.
         if (nativeLeft_ == nullptr) nativeLeft_ = std::make_unique<uint64_t[]>((native::kNativeCallLevels + 1) * 3);
@@ -9261,9 +9591,14 @@ const uint8_t* VM::placeInstruction(Op op, const uint8_t* ip, CallFrame* frame) 
             const Value obj = sp_[-2];
             if (!obj.isObjType(ObjType::List)) throw runtimeError(Thrown::UnsupportedOperationException, "cannot change an item of a value of type " + typeName(obj));
             ObjList* list = asList(obj);
-            guardWrite(list);
+            if (list != bandObject_) guardWrite(list);
             size_t i;
             if (!position(index, list->size(), i, "list index")) throw outOfRange("list index", index, list->size());
+            // In a parallel section over a list, its piece's band is the piece's to write (as SET_INDEX's: __parallelReplace).
+            if (list == bandObject_ && (i < bandFrom_ || i >= bandTo_ || list->frozen != 0)) [[unlikely]] {
+                if (list->frozen != 0) guardWrite(list);
+                throw outsideBand(i);
+            }
             sp_--;
             if (list->store() == ListStore::Items) {
                 if (list->pack->nullable && (list->pack->nulls[i / 64] >> (i % 64) & 1)) sp_[-1] = Value::null();  // for `pts[i]?.move()` to pass by

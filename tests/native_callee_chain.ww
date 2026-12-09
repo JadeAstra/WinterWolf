@@ -1,0 +1,94 @@
+// A chain of calls native code makes itself, as Jade's Component.sizes -> Label.sizes -> Font.width -> TextFont.width
+// -> `__text.width` makes them (0.9.50247): a static of a built-in class that is C++ (callnat), a parameter of type Number
+// (an int or a float, checked by the call), a function whose result meets an int from a call the VM made on another way
+// (CHECK_RETURN of an int as entered), a value of a value type with fields of another value type made in the place its
+// caller gives (dstv), a field kept inside an object given a value (setinl, after a SWAP of the value under `this`), a
+// field typed Number written whole (setpv), a value made in a box for the field after (WITH_DESTINATION_AT), and a call
+// that met a class whose method native code cannot call (the VM's call, not a miss). Each run many times, as regions are
+// made once a function has been called often; every answer is what `ww --interpret` gives (the runner runs it both ways).
+
+value Size(val width : int, val height : int)
+value Sizes(val min : Size, val pref : Size, val max : Size)
+
+val font = Font("Dialog", 14)
+
+// As Font.width: a Number parameter, and a call of TextFont.width (and so `__text.width`) on one way.
+fun measured(text : string, scale : Number = 1) : int {
+  if (scale == 1) { return font.width(text, 1) }
+  return (font.width(text, 1) * scale).toInt()
+}
+
+interface Content {
+  fun sizes() : Sizes
+}
+
+// As Label.sizes: a value made in a place (WITH_PLACE), then one with fields of another value type made where its caller
+// keeps it.
+class Label(var text : string) : Content {
+  override fun sizes() : Sizes {
+    val pref = Size(measured(text, 1) + 8, 20)
+    return Sizes(pref, pref, Size(int.maxValue, pref.height))
+  }
+}
+
+// One whose sizes() native code cannot call: a static function of its class called first (the VM's).
+class Grid(var n : int) : Content {
+  static {
+    fun counted(k : int) : int => k * 2
+  }
+  override fun sizes() : Sizes {
+    val c = Grid.counted(n)
+    val s = Size(c, n)
+    return Sizes(s, Size(c * 2, n * 2), Size(c * 3, n * 3))
+  }
+}
+
+var generation = 0
+var scale : Number = 1
+
+class Box(val content : Content) {
+  private var cache = Sizes(Size(0, 0), Size(0, 0), Size(0, 0))
+  private var valid = false
+  private var cachedGen = -1
+  private var cachedScale : Number = 0
+  var bounds = Size(0, 0)
+  private fun sizes() : Sizes {
+    val gen = generation
+    val now = scale
+    if (valid and cachedGen == gen and cachedScale == now) { return cache }
+    cache = content.sizes()
+    valid = true
+    cachedGen = gen
+    cachedScale = now
+    return cache
+  }
+  fun prefSize() : Size => sizes().pref
+  fun maxSize() : Size => sizes().max
+  fun layout(w : int, h : int) {
+    bounds = Size(w, h)
+  }
+}
+
+val word = font.width("word")
+val boxes = [Box(Label("word")), Box(Grid(3)), Box(Label("wordword")), Box(Grid(5))]
+var total = 0
+var maxes = 0
+for (round in 0..<3000) {
+  if (round % 7 == 0) { generation++ }
+  if (round % 1000 == 500) { scale = 1.0 } else if (round % 1000 == 0) { scale = 1 }
+  for (b in boxes) {
+    total += b.prefSize().width + b.prefSize().height
+    maxes += b.maxSize().height % 1000
+    b.layout(round, 2)
+  }
+}
+println(total == 3000 * (word + 28 + 18 + font.width("wordword") + 28 + 30))                       // expect: true
+println(maxes)                                                                                    // expect: 192000
+println(boxes[1].bounds)                                                                          // expect: Size(width=2999, height=2)
+
+// A Number parameter given an int and a float, from a function called often.
+var sum = 0
+for (k in 0..<4000) {
+  if (k % 2 == 0) { sum += measured("ab", 1) } else { sum += measured("ab", 2.0) }
+}
+println(sum == 2000 * font.width("ab") + 2000 * (font.width("ab") * 2.0).toInt())               // expect: true

@@ -1437,6 +1437,8 @@ void registerGlobals(VM& vm) {
     vm.defineNative("compareValues", 2, 2, [](VM& vm, int, Value* args) -> Value {
         return Value::integer(compareValues(vm, args[0], args[1]));
     });
+    // (Called by native code itself where neither is an object but a string, 0.9.50247: ObjNative::leafPlain.)
+    asNative(*vm.builtinNamed("compareValues"))->leafPlain = true;
 
     // `x is open` (D194): whether the value can be changed, by what it is: a list, map, set or
     // bytes not frozen; an object or a value whose class has a var field or a setter, private

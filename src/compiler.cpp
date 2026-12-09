@@ -490,6 +490,7 @@ struct ClassState {
     // class object, and the function the declaration is written in.
     std::unordered_set<std::string> members{};  // fields, methods and properties of each object
     std::unordered_set<std::string> statics{};
+    std::unordered_set<std::string> nestedMade{};  // its nested classes an object is made of by calling the name (0.9.50247)
     std::unordered_map<std::string, TypeSpec> fieldTypes{};   // declared types of its fields, static ones included
     std::string storage{};
     std::string qualified{};                    // `Outer.Inner` for a class declared inside another
@@ -1293,7 +1294,10 @@ private:
         notePrivates(*cls, s, fileKey);
         for (const auto& field : s.fields) cls->members.insert(field->name);
         for (const auto& field : s.staticFields) cls->statics.insert(field->name);
-        for (const auto& inner : s.nested) cls->statics.insert(inner->name);
+        for (const auto& inner : s.nested) {
+            cls->statics.insert(inner->name);
+            if (!inner->isInterface && !inner->isObject && !inner->isEnum && !inner->isEnumClass && !inner->isAnnotation && !inner->isExternal && !inner->isValue) cls->nestedMade.insert(inner->name);
+        }
         for (const auto& method : s.methods) (method->isStatic ? cls->statics : cls->members).insert(method->name);
         if (s.isEnum) {
             for (const EnumEntry& entry : s.entries) cls->statics.insert(entry.name);
@@ -3175,7 +3179,7 @@ private:
         const ClassState* owner = outerStaticOwner(name);
         if (owner == nullptr) return false;
         int toEnd = -1;
-        if (mayBeMemberHere()) {
+        if (mayBeMemberHere() && !staticPastReceiver(at) && !typeName_) {
             emitImplicitOp(Op::TryImplicit, stringConstant(name));
             toEnd = here();
             emitI32(0);
@@ -3300,7 +3304,7 @@ private:
             if (class_->statics.count(name) != 0) {
                 // An inherited member, or one of a lambda's receiver, comes before a static.
                 int toEnd = -1;
-                if (namesFromReceiver() || (side == ClassSide::Instance && class_->hasSuper)) {
+                if (!typeName_ && (namesFromReceiver() || (side == ClassSide::Instance && class_->hasSuper && !staticPastReceiver(at)))) {  // (a type's name never a member: 0.9.50247, `return t` of a Tracks)
                     emitImplicitOp(Op::TryImplicit, stringConstant(name));
                     toEnd = here();
                     emitI32(0);
@@ -3314,7 +3318,7 @@ private:
             // A type's name a global has is that global, here as in a lambda below (2026-12-04: a
             // parameter's class read as GET_IMPLICIT left the method not callable from native code).
             // (Nor where the checker found a global past the objects the code runs on, globalPastReceiver.)
-            if (mayBeMember(side) && !globalPastReceiver(at) && !(typeName_ && findGlobal(name, at, true) != nullptr)) {
+            if (mayBeMember(side) && !globalPastReceiver(at) && !staticPastReceiver(at) && !(typeName_ && findGlobal(name, at, true) != nullptr)) {
                 emitImplicit(Op::GetImplicit, name);
                 return;
             }
@@ -5756,7 +5760,10 @@ private:
         notePrivates(cls, s, fileKey_);
         for (const auto& field : s.fields) cls.members.insert(field->name);
         for (const auto& field : s.staticFields) cls.statics.insert(field->name);
-        for (const auto& inner : s.nested) cls.statics.insert(inner->name);
+        for (const auto& inner : s.nested) {
+            cls.statics.insert(inner->name);
+            if (!inner->isInterface && !inner->isObject && !inner->isEnum && !inner->isEnumClass && !inner->isAnnotation && !inner->isExternal && !inner->isValue) cls.nestedMade.insert(inner->name);
+        }
         for (const auto& method : s.methods) (method->isStatic ? cls.statics : cls.members).insert(method->name);
         if (s.isEnum) {
             for (const EnumEntry& entry : s.entries) cls.statics.insert(entry.name);
@@ -8573,7 +8580,11 @@ private:
         const bool member = side == ClassSide::Instance && class_->members.count(name) != 0;
         if (!member && side != ClassSide::None && class_->statics.count(name) != 0) {
             // Where something may come before the static, it is called as a value instead.
-            if (namesFromReceiver() || (side == ClassSide::Instance && class_->hasSuper)) return false;
+            if (namesFromReceiver() || (side == ClassSide::Instance && class_->hasSuper && !staticPastReceiver(callee))) return false;
+            // A nested class's object (`Tracks(nc, nr)`): the class read and called (R_CALL), which native code makes the object of in
+            // place (its plan); INVOKE_OWN on the class's storage it left to the VM (0.9.50247). WW_NESTED_INVOKE=1: invoked, as before.
+            static const bool nestedInvoke = std::getenv("WW_NESTED_INVOKE") != nullptr;
+            if (!nestedInvoke && class_->nestedMade.count(name) != 0) return false;
             emitGet(class_->storage, callee);
             compileArgs(e.args);
             emitCallPrelude(e, argc + 1);
@@ -8612,6 +8623,7 @@ private:
     // Whether a bare name or call, written in an extension function or in a block run on an object, means a global (the
     // checker's globalPastReceiver): compiled as one, not looked for on the object as it runs.
     bool globalPastReceiver(const Node& at) const { return session_.checker != nullptr && session_.checker->globalPastReceiver(at); }
+    bool staticPastReceiver(const Node& at) const { return session_.checker != nullptr && session_.checker->staticPastReceiver(at); }
     bool typeName_ = false;  // emitGet reading a type's name (emitTypeName)
 
     void compileNamedCall(const CallExpr& e) {
