@@ -25,6 +25,11 @@
 // Options:
 //   --state <dir>     where it keeps its key, those paired with it and the files it was sent
 //                     (%LOCALAPPDATA%\WinterWolf\remote-server, ~/.local/share/... elsewhere)
+//   --work <dir>      where it keeps what runs and builds use: the files it was sent (store), the
+//                     run's folder (runs), its temporary files (tmp) and builds (builds); its state
+//                     folder unless given. A folder the computer's virus scanner leaves out (the
+//                     user, 2026-12-09: "on intel and amd the test folder they're in is excluded");
+//                     settable from a paired runner (run.ww --remote <name> --settings work=<dir>)
 //   --port <n>        where it listens (47540); 0 for any, said on its first line
 //   --pair-port <n>   where it pairs (the next one); 0 for any
 //   --pair            a new pairing code now, as well as those it has
@@ -65,6 +70,7 @@ fun usage(why : string) : int {
 }
 
 var state = stateFolder("remote-server")
+var work : FilePath? = null
 var port = remotePort
 var pairPort = -1
 var pairAsked = false
@@ -96,6 +102,7 @@ while (i < arguments.size) {
   val value = i + 1 < arguments.size ? arguments[i + 1] : ""
   when (a) {
     "--state" -> { state = FilePath(value).absolute; i += 1 }
+    "--work" -> { work = FilePath(value).absolute; i += 1 }
     "--port" -> { port = value.toIntOrNull() ?: -1; i += 1 }
     "--pair-port" -> { pairPort = value.toIntOrNull() ?: -2; i += 1 }
     "--pair" -> pairAsked = true
@@ -115,7 +122,7 @@ while (i < arguments.size) {
     "--uninstall" -> uninstall = true
     else -> bad = "'$a' is not an option"
   }
-  if (a in ["--state", "--port", "--parallel", "--memory", "--keep-store", "--gc-parallel", "--client-state", "--received"]) { kept.addAll([a, value]) }
+  if (a in ["--state", "--work", "--port", "--parallel", "--memory", "--keep-store", "--gc-parallel", "--client-state", "--received"]) { kept.addAll([a, value]) }
   i += 1
 }
 if (port < 0 or port > 65535) { bad = "--port takes a port, or 0" }
@@ -202,8 +209,18 @@ var onCode : ((string?) -> unit)? = null
 var onStatus : ((string) -> unit)? = null
 
 val keys = Keys(FilePath(state, "key"), "ww test server ${System.hostName}")
-val store = FilePath(state, "store")
-val runs = FilePath(state, "runs")
+// What runs and builds use, in --work where it can be written, else the state folder.
+var workFolder = state
+if (work != null) {
+  try {
+    work!!.mkdir()
+    workFolder = work!!
+  } catch (e : IOException) {
+    Program.errors.println("server.ww: --work ${work!!} cannot be made, the state folder used: ${e.message}")
+  }
+}
+var store = FilePath(workFolder, "store")
+var runs = FilePath(workFolder, "runs")
 store.mkdir()
 runs.mkdir()
 val log = Lock()
@@ -315,7 +332,27 @@ fun changeSettings(wire : Wire, who : string, asked : view Map<string, any?>) th
   if (!(wanted is Map)) { throw IOException("settings are asked for as a map") }
   val given = wanted as Map<string, any?>
   for (key in given.keys) {
-    if (!(key in ["parallel", "gcParallel", "memory", "keepStore", "atSignIn"])) { throw IOException("'$key' is not a setting of this server") }
+    if (!(key in ["parallel", "gcParallel", "memory", "keepStore", "atSignIn", "work"])) { throw IOException("'$key' is not a setting of this server") }
+  }
+  // Where runs and builds keep their files: a folder made where it is not, written to first; only
+  // while nothing runs. The key and those paired stay in the state folder, so that no folder
+  // given here can leave the server out of reach.
+  val workGiven = given["work"]
+  var newWork : FilePath? = null
+  if (workGiven != null) {
+    if (!(workGiven is string) or (workGiven as string).isEmpty()) { throw IOException("work takes a folder") }
+    val f = (workGiven as string) == "state" ? state : FilePath(workGiven as string)
+    if (!f.isAbsolute) { throw IOException("work takes a folder from the drive's top, not ${workGiven}") }
+    try {
+      f.mkdir()
+      val probe = FilePath(f, "written.tmp")
+      probe.writeText("written")
+      probe.delete()
+    } catch (e : IOException) {
+      throw IOException("work ${f} cannot be written: ${e.message}")
+    }
+    if (slot.useKey { running }) { throw IOException("work changes only while nothing runs or builds here: ask again once it is done") }
+    newWork = f
   }
   fun number(key : string, now : int) : int {
     val v = given[key]
@@ -338,6 +375,24 @@ fun changeSettings(wire : Wire, who : string, asked : view Map<string, any?>) th
   keep("--gc-parallel", "$g")
   keep("--memory", "$m")
   keep("--keep-store", "$k")
+  if (newWork != null and newWork!!.absolute != workFolder.absolute) {
+    val old = workFolder
+    closeLastWindow()
+    workFolder = newWork!!
+    store = FilePath(workFolder, "store")
+    runs = FilePath(workFolder, "runs")
+    builds = FilePath(workFolder, "builds")
+    store.mkdir()
+    runs.mkdir()
+    keep("--work", workFolder.text)
+    say("$who: runs and builds keep their files in $workFolder from now on")
+    // What the old folder held for them let go of (its store up to keep-store's gigabytes).
+    thread(daemon = true) {
+      for (name in ["store", "runs", "tmp", "builds"]) {
+        try { FilePath(old, name).deleteRecursively() } catch (e : IOException) { say("the old $name in $old not all let go of: ${e.message}") }
+      }
+    }
+  }
   // Starting at sign-in: as asked, or written again with these options where this program is what
   // starts then (not another server of this computer's, a test's beside the real one).
   val on = atSignIn == null ? startsAtSignInAsThis() : atSignIn as bool
@@ -346,7 +401,8 @@ fun changeSettings(wire : Wire, who : string, asked : view Map<string, any?>) th
     if (failed != null) { throw IOException("the settings are changed, but not its start at sign-in: $failed") }
   }
   say("$who: settings now parallel $p, gc-parallel $g, memory $m GB, keep-store $k GB${on ? ", started at sign-in" : ""}")
-  wire.sendJson({"settings": {"parallel": p, "gcParallel": g, "memory": m, "keepStore": k, "atSignIn": startsAtSignIn()},
+  wire.sendJson({"settings": {"parallel": p, "gcParallel": g, "memory": m, "keepStore": k, "atSignIn": startsAtSignIn(),
+                              "work": workFolder.text, "program": me.text},
                  "machine": machineStatsNow()})
 }
 
@@ -909,7 +965,7 @@ suspend fun run(wire : Wire, who : string, asked : view Map<string, any?>) throw
     // Its temporary files in a folder of this server's own, emptied as each run starts, not the
     // system's: the AMD computer's virus scanner flagged a test's built program in its Temp folder
     // (2026-12-02), and has this server's folder left out of its scans.
-    val temporary = FilePath(state, "tmp")
+    val temporary = FilePath(workFolder, "tmp")
     try { temporary.deleteRecursively() } catch (e : IOException) { say("the last run's temporary folder not all cleared: ${e.message}") }
     temporary.mkdir()
     for (k in ["TMP", "TEMP", "TMPDIR"]) { environment[k] = temporary.absolute.text }
@@ -1012,7 +1068,7 @@ suspend fun run(wire : Wire, who : string, asked : view Map<string, any?>) throw
 
 // Each client's checkout as it last sent it for a build (src, with files.json: each path's hash)
 // and its build folder (out), kept between builds, so that a build makes again only what changed.
-val builds = FilePath(state, "builds")
+var builds = FilePath(workFolder, "builds")
 
 // A client's name as a folder's: letters and digits, the rest -.
 fun folderName(who : string) : string {
@@ -1164,7 +1220,7 @@ suspend fun build(wire : Wire, who : string, asked : view Map<string, any?>) thr
     for (k in Program.environment.names) {
       if (k.upper().startsWith("WW_")) { environment[k] = null }
     }
-    val temporary = FilePath(state, "tmp")
+    val temporary = FilePath(workFolder, "tmp")
     try { temporary.deleteRecursively() } catch (e : IOException) { }
     temporary.mkdir()
     for (k in ["TMP", "TEMP"]) { environment[k] = temporary.absolute.text }
