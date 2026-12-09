@@ -1,0 +1,55 @@
+// A function that keeps a value it is given (OWN_LOCAL of its parameter as it starts), called from native code where
+// WW_OWNED_PARAMS=1 (0.9.50248; off by default, measured no faster): a value made in the call, a list's item, a field's value and a variable's, each kept as it was when
+// given, whatever changes after. A list's item or a field is a Ref, which the function copies: the VM's call; an
+// object of the class the native call itself. Every answer is what `ww --interpret` gives.
+
+value Box(var x : int, var y : int)
+
+class Keeper(var kept : Box) {
+  var count = 0
+  fun keep(b : Box) {
+    kept = b
+    var seen = 0
+    for (j in 0..<(b.x & 3) + 1) { seen += 1 }
+    count += seen > 0 ? 1 : 0
+  }
+  fun keepNullable(b : Box?) {
+    if (b != null) { kept = b!! }
+    count += 1
+  }
+}
+
+class Holder {
+  var inside = Box(7, 8)
+}
+
+fun run(k : Keeper, items : List<Box>, h : Holder, rounds : int) : int {
+  var sum = 0
+  for (r in 0..<rounds) {
+    k.keep(Box(r, r + 1))
+    sum += k.kept.x
+    val i = r % items.size
+    k.keep(items[i])
+    items[i].x += 1
+    sum += k.kept.x
+    k.keep(h.inside)
+    h.inside.y += 1
+    sum += k.kept.y
+    var local = Box(r, 2)
+    k.keep(local)
+    local.x = -1
+    sum += k.kept.x
+    k.keepNullable(r % 3 == 0 ? null : Box(1, r))
+    sum += k.kept.y
+  }
+  return sum
+}
+
+val k = Keeper(Box(0, 0))
+val items = [Box(1, 1), Box(2, 2), Box(3, 3)]
+val h = Holder()
+var total = 0
+for (t in 0..<40) { total += run(k, items, h, 500) }
+println(total)                                 // expect: 280167200
+println(k.count, items[0].x, h.inside.y)         // expect: 100000 6681 20008
+println(k.kept.x, k.kept.y)                      // expect: 1 499

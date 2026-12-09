@@ -8490,6 +8490,20 @@ bool VM::iterInitForRegion(void* vm, void* slot) noexcept {
     return true;
 }
 
+// BUILD_LIST 0 and the TAG_COLLECTION after it in native code (0.9.50248, mklistt): an empty list typed as TAG_COLLECTION types
+// it, the type the place's cache kept (nothing collected, as iterInitForRegion). Another core's: false, the VM's.
+bool VM::listForRegion(void* vm, void* slot, const void* type) noexcept {
+    VM& self = *static_cast<VM*>(vm);
+    if (self.coreId_ != 0) return false;
+    ObjTypeInfo* const t = static_cast<ObjTypeInfo*>(const_cast<void*>(type));
+    if (self.bytesAllocated_ > self.nextGC_) self.attention_ = true;
+    ObjList* const list = self.alloc<ObjList>();
+    if (t->packs.load(std::memory_order_relaxed) == 0) list->type = t;
+    else self.typeList(list, t);
+    *static_cast<Value*>(slot) = Value::object(list);
+    return true;
+}
+
 // A value of a value type copied into the object a region made (0.9.50247, boxiv), as setProperty copies one into a field
 // kept inside an object: its bytes, and the field's slot a Ref to them. The value is one fitsForRegion took, kept in a
 // cell since (a Ref read quickly, or a box of the field's class), nothing made or collected in between.
@@ -9264,6 +9278,7 @@ WW_TAIL_FN int VM::nativeEnter(WW_TAIL_PARAMS) {
             regionShared_.readPath = &VM::readPathForRegion;
             regionShared_.writeInline = &VM::inlineForRegion;
             regionShared_.iterInit = &VM::iterInitForRegion;
+            regionShared_.makeList = &VM::listForRegion;
             regionShared_.makeRoom = &native::Guarded<&VM::roomForRegion, false>::call;
             regionShared_.findKey = &native::Guarded<&VM::findForRegion, -1>::call;
             regionShared_.setKey = &native::Guarded<&VM::setForRegion, -1>::call;

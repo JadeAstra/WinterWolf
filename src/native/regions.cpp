@@ -153,6 +153,11 @@ bool iterInitVm() {
     static const bool vm = std::getenv("WW_ITER_INIT_VM") != nullptr;
     return vm;
 }
+// BUILD_LIST 0 with a TAG_COLLECTION the VM's, as before (0.9.50248: native code makes an empty list of a type, mklistt).
+bool typedListsVm() {
+    static const bool vm = std::getenv("WW_TYPED_LISTS_VM") != nullptr;
+    return vm;
+}
 // A function with places (ENTER_PLACES of some) not callable from native code, as before 0.9.50247 (WW_CALLEE_PLACES_VM=1).
 bool calleePlacesVm() {
     static const bool vm = std::getenv("WW_CALLEE_PLACES_VM") != nullptr;
@@ -5585,6 +5590,33 @@ struct Region {
                 c.fall(s);
                 return;
             }
+            case Op::BuildList: {  // u16 count: -> list
+                // An empty list of a type (`List(n) { 0 }`, `val made : List<Row> = []`, 0.9.50248): BUILD_LIST 0 and the TAG_COLLECTION
+                // after it as one, the list made with the type the place's cache keeps (made the first time, never freed), as
+                // TAG_COLLECTION gives it, then on at its target, past the code that makes the type (mklistt,
+                // RegionShared::makeList). One not made yet, any other list, the VM's. Before, the VM's always: Jade's
+                // GridPane.Tracks.init, eight such lists, eight regions a call and not callable (WW_TYPED_LISTS_VM=1: as before).
+                const size_t next = static_cast<size_t>(c.i) + 1;
+                if (typedListsVm() || u16(x, 0) != 0 || next >= c.r.ins.size() || c.r.ins[next].op != Op::TagCollection) island();
+                const Ins& tag = c.r.ins[next];
+                const int cache = u16(tag, 0);
+                if (f.caches == nullptr || cache >= static_cast<int>(f.cacheCount)) island();
+                const uint64_t kept = f.caches[static_cast<size_t>(cache)].load(std::memory_order_acquire);
+                if (kept == 0) island();
+                const Value type = Value::object(reinterpret_cast<Obj*>(static_cast<uintptr_t>(kept)));
+                if (!type.isObjType(ObjType::TypeInfo)) island();
+                const int slot = s.top;
+                c.writeMemory(slot);
+                LOp& l = c.op("mklistt");
+                l.slot = slot;
+                l.ki = static_cast<int64_t>(kept);
+                c.leaves(l);
+                c.write(slot, K{kMem});
+                s.top++;
+                c.go(static_cast<uint32_t>(i32(tag, 2)), s, c.op("jump"));
+                c.out.fallsThrough = false;
+                return;
+            }
             case Op::RGetPath: {  // u8 A, u8 B, u8 T, u8 S, u16 cache, u8 hops, u16 name x3, i32 slow
                 // `e.insets.left` (0.9.50247): a field of a value kept inside an object (or a value where it is kept) read as the VM's quick way
                 // reads it, by its place's cache (getpath, RegionShared::readPath); anything else the VM's. Before, the VM's always: GridPane.sizes
@@ -5772,6 +5804,38 @@ struct Region {
                             l.slot2 = from;
                             l.ki = cache;
                             l.ret = numberField ? 1 : 0;
+                            l.field = slowName(i32(x, 7), true);
+                            c.leaves(l);
+                            if (a != u8(x, 2)) copyInMemory(c, u8(x, 2), a);
+                            s.top = u8(x, 3);
+                            c.fall(s);
+                            return;
+                        }
+                    }
+                    // (A val with no type while it has no value yet, as the VM's quick way writes one, or a field typed a list, a map, bytes
+                    // or a range, a val too while it has no value, which the VM writes the slow way each time, checking its value's type as
+                    // matchesType does: setpv's third way (ww_ret 2), 0.9.50248. Jade's GridPane.Tracks' eight `val colPref = List(nc) { 0 }`,
+                    // each the VM's, so that Tracks.init left eight times a call. WW_TYPED_FIELDS_VM=1: the VM's, as before.)
+                    static const bool typedFieldsVm = std::getenv("WW_TYPED_FIELDS_VM") != nullptr;
+                    const uint8_t fieldType = static_cast<uint8_t>((seen >> 8) & 0xFF);
+                    const int fieldObjType = (fieldType & kTypeMask) == kTypeList    ? static_cast<int>(ObjType::List)
+                                             : (fieldType & kTypeMask) == kTypeMap   ? static_cast<int>(ObjType::Map)
+                                             : (fieldType & kTypeMask) == kTypeBytes ? static_cast<int>(ObjType::Bytes)
+                                             : (fieldType & kTypeMask) == kTypeRange ? static_cast<int>(ObjType::Range)
+                                             : fieldType == 0 && (seen & 1) != 0     ? 0xFF  // (any value: an untyped val)
+                                                                                      : -1;
+                    if (!typedFieldsVm && seen >= (uint64_t{1} << 32) && (seen >> 63) == 0 && (seen & 0xFE) == 0 && fieldObjType >= 0) {
+                        const Fact* const known = factOf(s, u8(x, 2));
+                        int from = u8(x, 2);
+                        K vk = s.kind(from);
+                        if ((vk.bits & kCopies) != 0 && (vk.bits & ~kCopies) == 0 && vk.src >= 0) from = vk.src, vk = s.kind(from);
+                        if ((vk.bits == kEntry || inMemory(vk)) && (known == nullptr || (known->made == nullptr && known->value == nullptr))) {
+                            LOp& l = c.op("setpv");
+                            l.slot = obj;
+                            l.slot2 = from;
+                            l.ki = cache;
+                            l.ret = static_cast<int64_t>(2 | (seen & 0xFFFF) << 8 | static_cast<uint64_t>(fieldObjType) << 24 |
+                                                         ((fieldType & kTypeNullable) != 0 ? uint64_t{1} << 32 : 0));
                             l.field = slowName(i32(x, 7), true);
                             c.leaves(l);
                             if (a != u8(x, 2)) copyInMemory(c, u8(x, 2), a);
@@ -12462,6 +12526,8 @@ bool mayDo(Op op) {
         case Op::RSetPropSK: return true;
         case Op::RGetPath: return !getPathVm();  // (0.9.50247)
         case Op::IterInit: return !iterInitVm();  // (0.9.50247: a list's, a string's, bytes')
+        // (A TAG_COLLECTION after an empty list, 0.9.50248: done with the BUILD_LIST 0 before it, mklistt, never reached alone.)
+        case Op::TagCollection: return !typedListsVm();
         default: return false;
     }
 }
@@ -12504,6 +12570,8 @@ bool mayDo(const FunctionProto& f, const Ins& x) {
         const Value& name = f.constants[u16(x, 10)];
         if (name.isObjType(ObjType::String) && (asString(name)->utf8() == "isEmpty" || asString(name)->utf8() == "isNotEmpty")) return true;
     }
+    // (An empty list, 0.9.50248: with a TAG_COLLECTION after it, an empty list of a type, mklistt.)
+    if (x.op == Op::BuildList) return !typedListsVm() && u16(x, 0) == 0;
     return mayDo(x.op);
 }
 // And as a loop's instructions are weighed before its region is made: a method's call too, which the SSA
@@ -13183,9 +13251,22 @@ bool findLoops(FunctionProto& f) {
             std::vector<FunctionProto::ClassParam> classes;
             std::vector<std::pair<uint16_t, Value>> defaults;
             uint8_t placeCount = 0;
+            // A parameter the function takes as its own (OWN_LOCAL p: a Ref to a value kept elsewhere copied): nothing
+            // to do where p is a parameter of a class's type, whose argument the caller checks to be an object of that
+            // class or null (argClasses, in ncall, ncallv and inl alike), never a Ref (0.9.50248: layout_cached_values'
+            // Node.layout(area : Rectangle), `bounds = area`, not callable, each leaf's call from the VM going into its
+            // native code only to return). OFF unless WW_OWNED_PARAMS=1: measured no faster (layout_cached_values 1.010 with it,
+            // the best of 5; 600,000 calls of a method keeping its Box 0.998: the time is in making the Box, not the call), so
+            // left as before.
+            static const bool ownedVm = std::getenv("WW_OWNED_PARAMS") == nullptr || std::string(std::getenv("WW_OWNED_PARAMS")) != "1";
+            std::vector<uint16_t> owned;
             for (int i = 0; i < fh && plain; i++) {
                 const Ins& x = all[static_cast<size_t>(i)];
                 if (x.op == Op::EnterPlaces && x.o[0] == 0) continue;
+                if (x.op == Op::OwnLocal && !ownedVm && u16(x, 0) >= 1 && u16(x, 0) <= f.arity) {
+                    owned.push_back(u16(x, 0));
+                    continue;
+                }
                 if (x.op == Op::EnterPlaces && !calleePlacesVm()) {
                     placeCount = x.o[0];
                     continue;
@@ -13251,6 +13332,16 @@ bool findLoops(FunctionProto& f) {
                 }
                 plain = false;
                 if (traceCalls) std::fprintf(stderr, "not callable: %s: %s at %u in its prologue (its head at %u)\n", f.name.c_str(), opName(x.op), x.at, f.nativeCallHead);
+            }
+            for (const uint16_t p : owned) {
+                if (!plain) break;
+                const bool checked = std::any_of(classes.begin(), classes.end(), [&](const FunctionProto::ClassParam& c) {
+                    return c.slot == p && c.global != FunctionProto::ClassParam::kNoGlobal;
+                });
+                if (!checked) {
+                    plain = false;
+                    if (traceCalls) std::fprintf(stderr, "not callable: %s: OWN_LOCAL of %u, a parameter whose class is not checked\n", f.name.c_str(), p);
+                }
             }
             if (plain) {
                 f.nativeCallable = true;

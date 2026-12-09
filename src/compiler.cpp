@@ -6373,6 +6373,17 @@ private:
             // A class-typed field is checked here as well, since a bare name may arrive for it.
             if (!type.typed() || (param.isField && type.id() != kTypeInstance)) continue;
             line_ = param.line;
+            // An int, a float or a bool checked where it is, as a function's are (CHECK_LOCAL, M6.5 part 4), a byte given for
+            // an int widened there (0.9.50248: before, pushed, checked and popped, the widened copy dropped; and a call from native
+            // code could not enter the initializer past it: Jade's GridPane.Tracks(nc : int, nr : int)). WW_HEADER_CHECK_PARAM=1:
+            // as before.
+            static const bool headerCheckParam = std::getenv("WW_HEADER_CHECK_PARAM") != nullptr;
+            if (!headerCheckParam && (type.flags == kTypeInt || type.flags == kTypeFloat || type.flags == kTypeBool)) {
+                emit(Op::CheckLocal, static_cast<int>(i + 1));
+                emitU16(stringConstant(param.name));
+                emitByte(type.flags);
+                continue;
+            }
             emit(Op::GetLocal, static_cast<int>(i + 1));
             if (type.id() == kTypeInstance) emitTypeName(type.className, param.type);
             emit(Op::CheckParam, stringConstant(param.name));

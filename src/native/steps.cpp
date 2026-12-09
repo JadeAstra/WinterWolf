@@ -95,6 +95,7 @@ struct Shared {  // native.h's RegionShared
     bool (*readPath)(void* vm, const void* obj, const void* cache, void* out) noexcept;
     void (*writeInline)(void* vm, const void* obj, const void* field, const void* value) noexcept;
     bool (*iterInit)(void* vm, void* slot) noexcept;
+    bool (*makeList)(void* vm, void* slot, const void* type) noexcept;
 };
 struct Ctx {  // native.h's RegionContext, its words typed as the steps read them
     const volatile uint8_t* attention;
@@ -1605,6 +1606,12 @@ STENCIL(iterinit) {
     if (!ctx->shared->iterInit(ctx->vm, &(*slotAt(base)))) EXIT;
     NEXT;
 }
+// BUILD_LIST 0 with its TAG_COLLECTION (0.9.50248): an empty list of the type ww_ki (an ObjTypeInfo) made in slot ww_slot
+// (RegionShared::makeList); else the VM's.
+STENCIL(mklistt) {
+    if (!ctx->shared->makeList(ctx->vm, &(*slotAt(base)), reinterpret_cast<const void*>(ww_ki))) EXIT;
+    NEXT;
+}
 // The region left here now and then, each ww_ki-th time any is asked (WW_NATIVE_LEAVE, emitter plan part 8.4:
 // put before each step that may leave where it cannot do its part, so that each way out is taken).
 STENCIL(leavenow) {
@@ -2810,6 +2817,19 @@ STENCIL(setpv) {
     uint8_t* at = fieldAt((*slotAt(base)), base, true, seen);
     const Slot& v = *slot2At(base);
     if (at == nullptr || v.kind == kKindRef || v.kind == kKindUndefined) EXIT;
+    // (ww_ret 2 in its low byte, 0.9.50248: a field typed a list, a map, bytes or a range, as matchesType takes one: the cache's
+    // type word (bits 0 to 15) as bits 8 to 23 say, the value null where bit 32 says it may be, else an object of the ObjType
+    // in bits 24 to 31 (0xFF: any value, a val with no type); a val (the word's bit 0) only while it has no value yet, as
+    // checkFieldAssignment and the VM's quick way say. Jade's GridPane.Tracks' `val colPref = List(nc) { 0 }`.)
+    if ((ww_ret & 0xFF) == 2) {
+        const uint64_t want = (static_cast<uint64_t>(ww_ret) >> 8) & 0xFFFF;
+        const uint64_t objType = (static_cast<uint64_t>(ww_ret) >> 24) & 0xFF;
+        if ((seen & 0xFFFF) != want || ((seen & 1) != 0 && at[0] != kKindUndefined)) EXIT;
+        if (objType != 0xFF && (v.kind == kKindNull ? ((static_cast<uint64_t>(ww_ret) >> 32) & 1) == 0 : v.kind != kKindObj || v.p[kObjType] != objType))
+            EXIT;
+        std::memcpy(at, &v, sizeof(Slot));
+        NEXT;
+    }
     // (ww_ret 1: or typed Number, 3 /* kTypeNumber */ in bits 8 to 15, the value an int or a float, 0.9.50247.)
     if ((seen & 0xFFFF) != 0 && !(ww_ret == 1 && (seen & 0xFFFF) == 0x0300 && (v.kind == kKindInt || v.kind == kKindFloat))) EXIT;
     std::memcpy(at, &v, sizeof(Slot));

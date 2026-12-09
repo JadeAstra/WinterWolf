@@ -1739,6 +1739,7 @@ private:
     static bool readPathForRegion(void* vm, const void* obj, const void* cache, void* out) noexcept;
     static void inlineForRegion(void* vm, const void* obj, const void* field, const void* value) noexcept;
     static bool iterInitForRegion(void* vm, void* slot) noexcept;
+    static bool listForRegion(void* vm, void* slot, const void* type) noexcept;
     static Value fieldDestinationOf(const Value& obj, const ObjString* name) noexcept;
     static bool tryEndForRegion(void* vm, const void* base);
     static bool addForRegion(void* vm, void* list, const void* value);

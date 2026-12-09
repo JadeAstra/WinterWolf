@@ -3086,6 +3086,10 @@ STEP(setpi) { return setNumber(e, st, p, Lay::kKindInt, Lay::kTypeIdInt); }
 STEP(setpf) { return setNumber(e, st, p, Lay::kKindFloat, Lay::kTypeIdFloat); }
 // A value written whole to a field kept as a value with no type (as steps.cpp's setpv).
 STEP(setpv) {
+    if ((st.ret & 0xFF) == 2) {  // (a field typed a list, a map, bytes or a range, 0.9.50248: steps.cpp's, called)
+        callStep(e, st, p);
+        return true;
+    }
     fieldAt(e, st, p, true);
     e.movqFromXmm(kScratch2, xmm(13));
     if (st.ret == 1) {  // (typed Number, the value an int or a float, 0.9.50247: as steps.cpp's)

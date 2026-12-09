@@ -403,6 +403,9 @@ struct RegionShared {
     // ITER_INIT of a list, a string or bytes (0.9.50247, iterinit): the iterator made in `slot` from what it holds, as makeIterator
     // makes it; false where the VM is to (anything else, a parallel section's band, another core's object).
     bool (*iterInit)(void* vm, void* slot) noexcept;
+    // BUILD_LIST 0 with its TAG_COLLECTION (0.9.50248, mklistt): an empty list of `type` (an ObjTypeInfo) in `slot`, as the VM
+    // makes and types it; false where the VM is to (another core).
+    bool (*makeList)(void* vm, void* slot, const void* type) noexcept;
 };
 // What step callnat calls (RegionShared::callNative): kept as long as the region's code is.
 struct NativeStaticCall {
