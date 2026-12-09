@@ -7784,6 +7784,19 @@ private:
                     emitByte(1);
                     break;
                 }
+                if (const std::string form = binaryFormName(e); !form.empty()) {
+                    // `a + b` of a class's own operator: the form the checker chose, called as a
+                    // method (2026-12-09), so that the place keeps it as a method's (the cache, native
+                    // code's calls), where ADD chose it each time (28.6 ns against 3.6 for one form);
+                    // a small one's body put in place, as a small method's is.
+                    if (compileInlineBinary(e, form)) break;
+                    compileExpr(*e.left);
+                    compileExpr(*e.right);
+                    line_ = e.line;
+                    emit(Op::Invoke, stringConstant(form));
+                    emitByte(1);
+                    break;
+                }
                 if (e.op == TokenType::EqEq || e.op == TokenType::BangEq) {
                     // Against something declared as an enum, the other side may name an entry.
                     compileExprFor(*e.left, declaredTypeOf(*e.right));
@@ -8915,6 +8928,80 @@ private:
 
     // The name a class's op [] (`op` "[]") or op []= is called by where the checker chose one of
     // its several forms for `at`: the method's name with that form's signature; "" otherwise.
+    // The name `a + b` calls its class's operator by, where the checker chose the form (its
+    // signature added where there are several); "" for any other.
+    std::string binaryFormName(const BinaryExpr& e) {
+        std::string op;
+        switch (e.op) {
+            case TokenType::Plus: op = "+"; break;
+            case TokenType::Minus: op = "-"; break;
+            case TokenType::Star: op = "*"; break;
+            case TokenType::Slash: op = "/"; break;
+            case TokenType::Percent: op = "%"; break;
+            case TokenType::Lt: op = "<"; break;
+            case TokenType::LtEq: op = "<="; break;
+            case TokenType::Gt: op = ">"; break;
+            case TokenType::GtEq: op = ">="; break;
+            case TokenType::Amp: op = "&"; break;
+            case TokenType::Pipe: op = "|"; break;
+            case TokenType::Caret: op = "^"; break;
+            case TokenType::Shl: op = "<<"; break;
+            case TokenType::Shr: op = ">>"; break;
+            case TokenType::Ushr: op = ">>>"; break;
+            default: return "";
+        }
+        if (session_.checker == nullptr) return "";
+        bool several = false;
+        const FunctionDecl* chosen = session_.checker->chosenOperator(e, several);
+        if (chosen == nullptr || !chosen->typeParams.empty()) return "";
+        if (!several) return op;
+        const FunctionDecl* root = session_.checker->calledRoot(*chosen);
+        return root != nullptr ? op + signatureText(*root) : "";
+    }
+
+    // `a + b` of a small operator: its body put in place (compileInlined), behind the check that
+    // `a` is of exactly its class where a subclass may have another (as compileGuardedCall),
+    // the operator called by `form` where it is not.
+    const BinaryExpr* binaryNotInlined_ = nullptr;
+    bool compileInlineBinary(const BinaryExpr& e, const std::string& form) {
+        if (session_.checker == nullptr || inlineDepth_ >= 48 || binaryNotInlined_ == &e || session_.hookingUnit_) return false;
+        Checker::InlineCall info;
+        if (!session_.checker->inlineCall(e, info) || !info.automatic || info.extension || info.owner == nullptr || info.fn->isStatic ||
+            info.fn->isAbstract)
+            return false;
+        InlineSite site;
+        site.node = &e;
+        site.object = e.left.get();
+        site.objectLine = e.line;
+        site.args.push_back(e.right.get());
+        site.spread = {0};
+        site.line = e.line;
+        if (!info.guarded) return compileInlined(site, info);
+        const Expr* object = e.left.get();
+        if (object->kind != ExprKind::Name && object->kind != ExprKind::This) return false;
+        for (const FunctionState* state = fs_; state != nullptr; state = state->enclosing)
+            if (state->decl == info.fn) return false;
+        if (smallInlined_.size() >= 4 || std::find(smallInlined_.begin(), smallInlined_.end(), info.fn) != smallInlined_.end()) return false;
+        const int global = ownerClassSlot(info);
+        if (global < 0) return false;
+        line_ = e.line;
+        compileExpr(*object);
+        line_ = e.line;
+        emit(Op::JumpIfNotClass, global);
+        const int slow = here();
+        emitI32(0);
+        if (!compileInlined(site, info)) throw error(e, "internal: an operator put in place behind a check could not be");
+        const int end = emitJump(Op::Jump);
+        patchJump(slow);
+        compileExpr(*e.left);
+        compileExpr(*e.right);
+        line_ = e.line;
+        emit(Op::Invoke, stringConstant(form));
+        emitByte(1);
+        patchJump(end);
+        return true;
+    }
+
     std::string operatorFormName(const Node& at, const std::string& op) {
         if (session_.checker == nullptr) return "";
         bool several = false;

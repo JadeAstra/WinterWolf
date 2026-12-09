@@ -2818,10 +2818,12 @@ CASE(BuildList) {
     {
     int count = READ_U16();
     ObjList* list = alloc<ObjList>();
-    ownAll(sp_ - count, sp_);
-    list->values().assign(sp_ - count, sp_);
-    account(static_cast<size_t>(count) * sizeof(Value));
-    sp_ -= count;
+    if (count != 0) {
+        ownAll(sp_ - count, sp_);
+        list->values().assign(sp_ - count, sp_);
+        account(static_cast<size_t>(count) * sizeof(Value));
+        sp_ -= count;
+    }
     *sp_++ = Value::object(list);
     DONE();
 }
@@ -3630,6 +3632,15 @@ CASE(RGetProp) {
                 ip += 10;
                 NEXT();
             }
+        }
+    } else if (caches != nullptr && obj.kind == ValueKind::Obj && caches[FAST_U16(4)].load(std::memory_order_relaxed) == kSeenSize) {
+        // A string's, list's, map's or bytes' size (2026-12-09: in the rare part, `a.size` of a
+        // view List<int> parameter was 14% of a three-digit BigInt add's digits).
+        if (const int64_t size = quickSize(obj); size >= 0) {
+            base[ip[0]].setInt(size);
+            sp = base + ip[2];
+            ip += 10;
+            NEXT();
         }
     } else if (caches != nullptr && obj.isRef() && obj.refDepth == 0) {
         // A list's item, or a value kept inside an object, itself.

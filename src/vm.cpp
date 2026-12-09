@@ -4097,9 +4097,15 @@ void VM::typeList(ObjList* list, ObjTypeInfo* type) {
     const ListStore store = storeFor(type->args[0], width, itemClass);
     type->packs.store(store == ListStore::Values ? 0 : 1, std::memory_order_relaxed);
     if (store == ListStore::Values) return;
-    std::vector<Value> items = std::move(list->values());
-    list->values().clear();
-    list->values().shrink_to_fit();
+    // An empty list (`val out : List<int> = []`, most often) has nothing to move, check or pack
+    // (2026-12-09: a third of its typing's time).
+    const bool none = list->values().empty() && list->values().capacity() == 0;
+    std::vector<Value> items;
+    if (!none) {
+        items = std::move(list->values());
+        list->values().clear();
+        list->values().shrink_to_fit();
+    }
     list->pack = std::make_unique<PackedItems>();
     list->pack->store = store;
     if (store == ListStore::Items && keepsItemTypes(type->args[0])) {
@@ -4114,6 +4120,7 @@ void VM::typeList(ObjList* list, ObjTypeInfo* type) {
     list->pack->narrow = store == ListStore::Narrow ? narrowOf(type->args[0]->id) : Narrow::None;
     list->pack->nullable = type->args[0]->nullable;
     list->pack->count = 0;
+    if (none) return;
     // The items it was made with, checked and packed: a list that cannot hold one of them is
     // an error where it is made.
     TempRoot keep(*this, Value::object(list));

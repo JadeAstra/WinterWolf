@@ -6443,7 +6443,8 @@ struct Checker::Impl {
         return false;
     }
 
-    Type operatorResult(const Type& left, const std::string& op, const Node& at, std::vector<Type> args) {
+    // `right`: the right side of `a + b`, whose operator, small, is put in place as a small method is.
+    Type operatorResult(const Type& left, const std::string& op, const Node& at, std::vector<Type> args, const Expr* right = nullptr) {
         if (left.cls == nullptr) return unknownType();
         Member m = lookupMember(withNull(left, false), op);
         std::vector<FuncInfo*> found = m.methods;
@@ -6456,10 +6457,21 @@ struct Checker::Impl {
             return unknownType();
         }
         FuncInfo* f = found.size() == 1 ? found[0] : operatorForm(found, m.env, args);
-        if (f != nullptr && !m.methods.empty() && op == "[]" && !left.nullable) {
+        // `a + b` of a class's own operator as well (2026-12-09): the compiler calls the form
+        // chosen here as a method, so that the place keeps it as it keeps a method's.
+        if (f != nullptr && !m.methods.empty() && !left.nullable && (op == "[]" || (args.size() == 1 && binaryOperatorName(op)))) {
             chosenOperators[&at] = {f, found.size() > 1};
+            // A small operator's body put in place of `a + b` as a small method's is (2026-12-09).
+            if (op != "[]" && right != nullptr && silent == 0) resolveFunc(f);  // (one form alone: its parameters not yet known)
+            if (op != "[]" && right != nullptr && silent == 0 && f->params.size() == 1) {
+                Binding b;
+                b.paramOf = {0};
+                b.given = {true};
+                static const std::vector<std::string> noNames;
+                noteSmallCallOf(f, b, {right}, noNames, at);
+            }
             // An inline op [] (B2): its body put in place of `a[i]`, the indexes its parameters in order.
-            if (f->decl != nullptr && f->decl->isInline && silent == 0 && f->params.size() == args.size()) {
+            if (op == "[]" && f->decl != nullptr && f->decl->isInline && silent == 0 && f->params.size() == args.size()) {
                 Binding b;
                 for (size_t i = 0; i < args.size(); i++) b.paramOf.push_back(static_cast<int>(i));
                 noteInlineCall(f, b, at);
@@ -6553,6 +6565,15 @@ struct Checker::Impl {
             resolveFunc(f);
             return value.known() && fits(value, subst(f->params.back(), m.env));
         }
+        return false;
+    }
+
+    // An operator of two values a class may declare, called as its method where the checker
+    // chose its form (operatorResult); == and != are not, nor the wrapping &+ &- &*.
+    static bool binaryOperatorName(const std::string& op) {
+        static const char* const names[] = {"+", "-", "*", "/", "%", "<", "<=", ">", ">=", "&", "|", "^", "<<", ">>", ">>>"};
+        for (const char* n : names)
+            if (op == n) return true;
         return false;
     }
 
@@ -6716,7 +6737,7 @@ struct Checker::Impl {
         if (l.unknown() || r.unknown() || l.kind == Type::TypeParam || r.kind == Type::TypeParam)
             return comparison ? Type::of(Type::Bool) : unknownType();
         if (l.kind == Type::Class && !l.nullable) {
-            Type result = operatorResult(l, opText(op), b, {r});
+            Type result = operatorResult(l, opText(op), b, {r}, b.right.get());
             return comparison ? Type::of(Type::Bool) : result;
         }
         // A built-in value on the left of a class's (`2.0 * tensor`): an operator added to its type.
@@ -10206,6 +10227,12 @@ struct Checker::Impl {
     }
 
     void noteSmallCall(FuncInfo* f, const Binding& b, const Args& args, const Node& at) {
+        std::vector<const Expr*> exprs;
+        for (const ExprPtr& a : args.exprs) exprs.push_back(a.get());
+        noteSmallCallOf(f, b, exprs, args.names, at);
+    }
+    void noteSmallCallOf(FuncInfo* f, const Binding& b, const std::vector<const Expr*>& argExprs, const std::vector<std::string>& argNames,
+                         const Node& at) {
         // A method an object of a class below its own may have another of (objects plan part
         // 2.1): the one body every such class runs, put in place behind the check of its class.
         // From another file only where this file's kept unit is compiled again as that file
@@ -10248,9 +10275,9 @@ struct Checker::Impl {
         // Every argument of a type known through and through: the function's own start checks
         // one the checker cannot see (a value of an untyped lambda's, say), and a call put in
         // place has no start.
-        for (size_t i = 0; i < args.exprs.size(); i++) {
-            if (args.names.size() > i && args.names[i] == "...") return;
-            const Type arg = typeQuietly(*args.exprs[i]);
+        for (size_t i = 0; i < argExprs.size(); i++) {
+            if (argNames.size() > i && argNames[i] == "...") return;
+            const Type arg = typeQuietly(*argExprs[i]);
             if (!knownThrough(arg)) return;
             const int p = i < b.paramOf.size() ? b.paramOf[i] : -1;
             if (p < 0 || (arg.kind == Type::Byte && f->params[static_cast<size_t>(p)].kind != Type::Byte)) return;
