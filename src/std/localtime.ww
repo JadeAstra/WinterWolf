@@ -158,9 +158,11 @@ value LocalDateTime(val year : int, val month : int, val dayOfMonth : int, val h
     return d != 0 ? d : time.compareTo(other.time)
   }
 
-  // The moment it is in the system's time zone. A time the clocks skip when summer time
-  // starts is taken as the moment an hour later; one they pass twice, as the first.
-  fun toInstant() : Instant {
+  // The moment it is in `zone`, or the system's time zone. A time the clocks skip when summer
+  // time starts is taken as the same time after the skip (an hour later); one they pass twice,
+  // as the earlier.
+  fun toInstant(zone : TimeZone? = null) : Instant {
+    if (zone != null) { return __toInstantIn(this, zone!!) }
     val asUtc = (__civilDays(year, month, dayOfMonth) * 86400 + hour * 3600 + minute * 60 + second)
     var seconds = asUtc - __localOffset(asUtc)
     seconds = asUtc - __localOffset(seconds)
@@ -289,4 +291,545 @@ fun __formatLocal(pattern : string, year : int, month : int, day : int, hour : i
     }
   }
   return out.toString()
+}
+
+// ---- Time zones ----
+// The zones of IANA's time zone database ("Europe/Oslo", "America/Toronto"), named and used as
+// kotlinx-datetime has them. On Linux and the other Unixes they are read from the system's own
+// copy, the TZif files of /usr/share/zoneinfo (or $TZDIR), the rule at a file's end giving the
+// years past its table. Windows' own copy, the ICU in Windows, can be years old, so there they
+// come from the copy ww.exe carries (src/std/zonedata.ww) unless ICU's release is as new; so do
+// the zones of a Unix with no zoneinfo folder, or a name its folder lacks.
+//
+//   val oslo = TimeZone.of("Europe/Oslo")
+//   println(Instant.now().toLocalDateTime(oslo))
+//   println(LocalDateTime(2026, 3, 29, 2, 30, 0, 0).toInstant(oslo))    // the hour the clocks skip
+//   println(oslo.offsetAt(Instant.now()))                              // +01:00 or +02:00
+//
+// A sandbox's own zone is UTC; it reads the database as any program does.
+
+// The rules of each zone asked for, read once and kept (first, as TimeZone.utc is made with them).
+val __zoneRulesKept : Map<string, __ZoneRules> = {:}
+val __zoneRulesLock = Lock()
+
+// How far a zone's clocks are ahead of UTC (behind it where negative), at most 18 hours.
+value UtcOffset(val totalSeconds : int) {
+  init {
+    if (totalSeconds < -64800 or totalSeconds > 64800) { throw IllegalArgumentException("an offset from UTC is at most 18 hours either way, not $totalSeconds seconds") }
+  }
+
+  // Z for UTC itself, else +01:00, -03:30, or +00:19:32 where there are seconds, as ISO 8601.
+  fun toString() : string {
+    if (totalSeconds == 0) { return "Z" }
+    val all = totalSeconds < 0 ? -totalSeconds : totalSeconds
+    val text = (totalSeconds < 0 ? "-" : "+") + __digits(all / 3600, 2) + ":" + __digits(all / 60 % 60, 2)
+    return all % 60 == 0 ? text : text + ":" + __digits(all % 60, 2)
+  }
+
+  static {
+    // UTC's own: no offset.
+    val zero = UtcOffset(0)
+    // An offset of so many hours, minutes and seconds, all of one sign.
+    fun of(hours : int, minutes : int = 0, seconds : int = 0) : UtcOffset => UtcOffset(hours * 3600 + minutes * 60 + seconds)
+  }
+}
+
+// A time zone: the offset from UTC its clocks keep at each moment. TimeZone(id) and TimeZone.of(id)
+// alike take a name of the zone database, "UTC" (or "Z"), or a fixed offset: "+05:30", "-03",
+// "UTC+01:00", "GMT-8". A name the database does not have is an IllegalArgumentException.
+class TimeZone {
+  // The name it was made with.
+  val id : string
+  private val rules : __ZoneRules
+
+  fun init(id : string) {
+    this.id = id
+    this.rules = __zoneRules(id)
+  }
+
+  // The offset from UTC at `instant`.
+  view fun offsetAt(instant : Instant) : UtcOffset => UtcOffset(rules.offset(instant.epochSeconds))
+
+  // Whether summer time (daylight saving time) is kept at `instant`.
+  view fun isDaylightTime(instant : Instant) : bool => rules.daylight(instant.epochSeconds)
+
+  // The first moment after `after` at which the offset changes, or null where it never does again.
+  view fun nextTransition(after : Instant) : Instant? {
+    val t = rules.changeAfter(after.epochSeconds)
+    return t == null ? null : Instant.fromEpochSeconds(t!!)
+  }
+
+  // The last moment before `before` at which the offset changed, or null where it never did.
+  view fun previousTransition(before : Instant) : Instant? {
+    val t = rules.changeBefore(before.nanosecondOfSecond == 0 ? before.epochSeconds : before.epochSeconds + 1)
+    return t == null ? null : Instant.fromEpochSeconds(t!!)
+  }
+
+  // The offsets with which a calendar date and time is a moment here: one, mostly; none for a
+  // time the clocks skip (summer time starting), two for one they pass twice (it ending), the
+  // earlier moment's first.
+  view fun offsetsAt(time : LocalDateTime) : List<UtcOffset> {
+    val asUtc = __civilDays(time.year, time.month, time.dayOfMonth) * 86400 + time.hour * 3600 + time.minute * 60 + time.second
+    val found : List<UtcOffset> = []
+    // As Temporal finds them: the offsets a day either side, each kept where it holds.
+    for (o in [rules.offset(asUtc - 86400), rules.offset(asUtc + 86400)]) {
+      if (rules.offset(asUtc - o) == o and found.none { it.totalSeconds == o }) { found.add(UtcOffset(o)) }
+    }
+    // The earlier moment (the larger offset) first.
+    if (found.size == 2 and found[0].totalSeconds < found[1].totalSeconds) { found.reverse() }
+    return found
+  }
+
+  // Equal to another TimeZone of the same name.
+  op ==(other : any?) : bool => other is TimeZone and (other as TimeZone).id == id
+  // Its name's, so that equal zones find each other as keys.
+  fun hashCode() : int => id.hashCode()
+  // Its name.
+  fun toString() : string => id
+
+  static {
+    // UTC.
+    val utc = TimeZone("UTC")
+    // The zone the system is set to (looked at each time asked); UTC in a sandbox. Where the
+    // system names no zone of the database, one that follows the system's own clock.
+    fun system() : TimeZone {
+      val name = __systemZone()
+      if (name != null) {
+        try {
+          return TimeZone(name!!)
+        } catch (e : IllegalArgumentException) {
+        }
+      }
+      return TimeZone("system")
+    }
+    // TimeZone(id).
+    fun of(id : string) : TimeZone => TimeZone(id)
+    // The names of every zone known, sorted: the system's, or the carried copy's where that is
+    // the one used.
+    fun availableIds() : List<string> => __zoneSource() == "carried" ? (__ziData()?.names() ?: []) : __zoneNames()
+    // The release of the zone database used ("2026f"), or null where the system does not say.
+    fun dataVersion() : string? => __zoneSource() == "carried" ? __ziData()?.version : __zoneDataVersion()
+    // Where the zones come from: "files" (the system's zoneinfo folder, on Linux and the other
+    // Unixes), "icu" (the ICU in Windows, where its release is as new as the carried one) or
+    // "carried" (the copy of IANA's database in ww.exe, tools/tzdata/make.ww).
+    fun dataSource() : string => __zoneSource()
+  }
+}
+
+// The date and time this moment is in `zone`.
+fun Instant.toLocalDateTime(zone : TimeZone) : LocalDateTime {
+  val local = epochSeconds + zone.offsetAt(this).totalSeconds
+  val days = __floorDiv(local, 86400)
+  val ofDay = local - days * 86400
+  val d = __civilDate(days)
+  return LocalDateTime(d[0], d[1], d[2], ofDay / 3600, ofDay / 60 % 60, ofDay % 60, nanosecondOfSecond)
+}
+
+// The moment this date and time is in `zone`: a time the clocks skip taken as the same time
+// after the skip (an hour later where summer time starts), one they pass twice as the earlier.
+fun __toInstantIn(time : LocalDateTime, zone : TimeZone) : Instant {
+  val asUtc = __civilDays(time.year, time.month, time.dayOfMonth) * 86400 + time.hour * 3600 + time.minute * 60 + time.second
+  val offsets = zone.offsetsAt(time)
+  if (!offsets.isEmpty()) { return Instant.fromEpochSeconds(asUtc - offsets[0].totalSeconds, time.nanosecond) }
+  // In a gap: moved on by the gap, the offset before it taken.
+  return Instant.fromEpochSeconds(asUtc - zone.offsetAt(Instant.fromEpochSeconds(asUtc - 86400)).totalSeconds, time.nanosecond)
+}
+
+external view fun __zoneFile(id : string) : Bytes?
+external view fun __systemZone() : string?
+external view fun __zoneNames() : List<string>
+external view fun __zoneDataVersion() : string?
+external view fun __icuZoneOffset(id : string, milliseconds : int) : List<int>?
+external view fun __icuZoneTransition(id : string, milliseconds : int, next : bool) : int?
+
+// What a zone's clocks do: its offset and summer time at a moment (seconds since 1970), and the
+// moments its offset changes.
+abstract class __ZoneRules {
+  abstract view fun offset(seconds : int) : int
+  abstract view fun daylight(seconds : int) : bool
+  // The first change of offset after `seconds`, or null.
+  abstract view fun changeAfter(seconds : int) : int?
+  // The last change of offset before `seconds`, or null.
+  abstract view fun changeBefore(seconds : int) : int?
+}
+
+// What a zone's clocks do past its table of transitions, by rules that run without end: a TZif
+// file's POSIX rule, or the rules of the carried database (src/std/zonedata.ww).
+abstract class __ZoneTail {
+  abstract view fun offset(seconds : int) : int
+  abstract view fun daylight(seconds : int) : bool
+  abstract view fun changeAfter(seconds : int) : int?
+  abstract view fun changeBefore(seconds : int) : int?
+}
+
+// Where the zones come from: "files" (the system's zoneinfo folder), "icu" (Windows' ICU, where
+// its release is as new as the carried one) or "carried" (the copy in ww.exe). Asked once.
+var __zoneSourceKept : string? = null
+fun __zoneSource() : string {
+  val known = __zoneRulesLock.useKey { __zoneSourceKept }
+  if (known != null) { return known!! }
+  val kind = __zoneSystemKind()
+  var source = "carried"
+  if (kind == "files") {
+    source = "files"
+  } else if (kind == "icu") {
+    val system = __zoneDataVersion()
+    val carried = __ziData()
+    if (carried == null or (system != null and system!! >= carried!!.version)) { source = "icu" }
+  }
+  __zoneRulesLock.useKey { __zoneSourceKept = source }
+  return source
+}
+
+// The rules of the zone `id`, read once and kept.
+fun __zoneRules(id : string) : __ZoneRules {
+  val known = __zoneRulesLock.useKey { __zoneRulesKept[id] }
+  if (known != null) { return known!! }
+  val made = __zoneRulesMade(id)
+  __zoneRulesLock.useKey { __zoneRulesKept[id] = made }
+  return made
+}
+
+fun __zoneRulesMade(id : string) : __ZoneRules {
+  if (id == "UTC" or id == "Z" or id == "Etc/UTC" or id == "GMT") { return __FixedRules(0) }
+  if (id == "system") { return __SystemRules() }
+  val fixed = __fixedOffset(id)
+  if (fixed != null) { return __FixedRules(fixed!!) }
+  val source = __zoneSource()
+  if (source == "files") {
+    val file = __zoneFile(id)
+    if (file != null) { return __tzifRules(file!!, id) }
+  } else if (source == "icu") {
+    if (__icuZoneOffset(id, 0) != null) { return __IcuRules(id) }
+  }
+  // The carried copy: Windows' where it is newer than ICU's, and a zone the system's files lack.
+  val carried = __ziRules(id)
+  if (carried != null) { return carried!! }
+  throw IllegalArgumentException("no time zone named '$id' in the zone database")
+}
+
+// The seconds of a fixed offset written "+05:30", "-03", "+0530", "UTC+1", "GMT-08:00", or null
+// for anything else.
+fun __fixedOffset(id : string) : int? {
+  var text = id
+  for (prefix in ["UTC", "GMT", "UT"]) {
+    if (text.startsWith(prefix) and text.size > prefix.size) {
+      text = text.removePrefix(prefix)
+      break
+    }
+  }
+  if (text.size < 2 or (text[0] != '+' and text[0] != '-')) { return null }
+  val sign = text[0] == '-' ? -1 : 1
+  val parts = text.drop(1).contains(':') ? text.drop(1).split(":") : text.size == 5 ? [text[1..<3], text.drop(3)] : [text.drop(1)]
+  if (parts.size > 3 or parts.any { it.isEmpty() or it.size > 2 or !it.all { c -> c >= '0' and c <= '9' } }) { return null }
+  val hours = parts[0].toInt()
+  val minutes = parts.size > 1 ? parts[1].toInt() : 0
+  val seconds = parts.size > 2 ? parts[2].toInt() : 0
+  if (hours > 18 or minutes > 59 or seconds > 59) { return null }
+  val total = hours * 3600 + minutes * 60 + seconds
+  return total > 64800 ? null : sign * total
+}
+
+class __FixedRules(val total : int) : __ZoneRules() {
+  override view fun offset(seconds : int) : int => total
+  override view fun daylight(seconds : int) : bool => false
+  override view fun changeAfter(seconds : int) : int? => null
+  override view fun changeBefore(seconds : int) : int? => null
+}
+
+// The system's clock where the system names no zone: its offset alone, no transitions known.
+class __SystemRules() : __ZoneRules() {
+  override view fun offset(seconds : int) : int => __localOffset(seconds)
+  override view fun daylight(seconds : int) : bool => false
+  override view fun changeAfter(seconds : int) : int? => null
+  override view fun changeBefore(seconds : int) : int? => null
+}
+
+// Windows: the ICU in Windows asked at each moment.
+class __IcuRules(val id : string) : __ZoneRules() {
+  override view fun offset(seconds : int) : int => (__icuZoneOffset(id, seconds * 1000) ?: [0, 0])[0]
+  override view fun daylight(seconds : int) : bool => (__icuZoneOffset(id, seconds * 1000) ?: [0, 0])[1] != 0
+  override view fun changeAfter(seconds : int) : int? {
+    var at = seconds
+    val before = offset(seconds)
+    // ICU counts a change of summer time alone, or of the zone's name, as a transition too.
+    for (i in 0..<64) {
+      val t = __icuZoneTransition(id, at * 1000, true)
+      if (t == null) { return null }
+      at = __floorDiv(t!!, 1000)
+      if (offset(at) != before) { return at }
+    }
+    return null
+  }
+  override view fun changeBefore(seconds : int) : int? {
+    var at = seconds
+    for (i in 0..<64) {
+      val t = __icuZoneTransition(id, at * 1000, false)
+      if (t == null) { return null }
+      at = __floorDiv(t!!, 1000)
+      if (offset(at) != offset(at - 1)) { return at }
+    }
+    return null
+  }
+}
+
+// A TZif file's rules (RFC 8536): its transitions, each with the offset and summer time after it,
+// and the POSIX rule at its end for the moments after the last.
+class __TzifRules(val times : List<int>, val offsets : List<int>, val daylights : List<bool>, val firstOffset : int,
+                  val firstDaylight : bool, val rule : __ZoneTail?) : __ZoneRules() {
+  // The index of the last transition at or before `seconds`, or -1.
+  view fun at(seconds : int) : int {
+    var lo = 0
+    var hi = times.size
+    while (lo < hi) {
+      val mid = (lo + hi) / 2
+      if (times[mid] <= seconds) { lo = mid + 1 } else { hi = mid }
+    }
+    return lo - 1
+  }
+  view fun pastTable(seconds : int) : bool => rule != null and (times.isEmpty() or seconds >= times.last())
+  override view fun offset(seconds : int) : int {
+    if (pastTable(seconds)) { return rule!!.offset(seconds) }
+    val i = at(seconds)
+    return i < 0 ? firstOffset : offsets[i]
+  }
+  override view fun daylight(seconds : int) : bool {
+    if (pastTable(seconds)) { return rule!!.daylight(seconds) }
+    val i = at(seconds)
+    return i < 0 ? firstDaylight : daylights[i]
+  }
+  override view fun changeAfter(seconds : int) : int? {
+    var i = at(seconds) + 1
+    var before = offset(seconds)
+    while (i < times.size) {
+      if (offsets[i] != before) { return times[i] }
+      i++
+    }
+    if (rule == null) { return null }
+    // Past the table: the rule's own changes.
+    var from = times.isEmpty() ? seconds : (seconds > times.last() ? seconds : times.last())
+    for (n in 0..<4) {
+      val t = rule!!.changeAfter(from)
+      if (t == null) { return null }
+      if (rule!!.offset(t!!) != offset(t!! - 1)) { return t }
+      from = t!!
+    }
+    return null
+  }
+  override view fun changeBefore(seconds : int) : int? {
+    if (rule != null and !times.isEmpty() and seconds > times.last()) {
+      var from = seconds
+      for (n in 0..<4) {
+        val t = rule!!.changeBefore(from)
+        if (t == null or t!! <= times.last()) { break }
+        if (offset(t!!) != offset(t!! - 1)) { return t }
+        from = t!!
+      }
+    }
+    var i = at(seconds - 1)
+    while (i >= 0) {
+      val earlier = i == 0 ? firstOffset : offsets[i - 1]
+      if (offsets[i] != earlier) { return times[i] }
+      i--
+    }
+    return null
+  }
+}
+
+// The rules of a TZif file: its 64-bit part where it has one (version 2 and up), with its
+// footer's POSIX rule.
+fun __tzifRules(data : Bytes, id : string) : __ZoneRules {
+  fun bad() : IllegalArgumentException => IllegalArgumentException("the zone database's file for '$id' is not a TZif file it can read")
+  if (data.size < 44 or data[0] != 84 or data[1] != 90 or data[2] != 105 or data[3] != 102) { throw bad() }
+  val version = data[4]
+  // A header's six counts: isutcnt, isstdcnt, leapcnt, timecnt, typecnt, charcnt.
+  fun counts(at : int) : List<int> => [0, 1, 2, 3, 4, 5].map { data.int32(at + 20 + it * 4, true) }
+  var header = 0
+  var c = counts(0)
+  var timeSize = 4
+  if (version >= 50) {
+    // Past version 1's part, to the 64-bit one.
+    header = 44 + c[3] * 4 + c[3] + c[4] * 6 + c[5] + c[2] * 8 + c[1] + c[0]
+    if (header + 44 > data.size) { throw bad() }
+    c = counts(header)
+    timeSize = 8
+  }
+  val timecnt = c[3]
+  val typecnt = c[4]
+  var p = header + 44
+  if (typecnt < 1 or p + timecnt * timeSize + timecnt + typecnt * 6 > data.size) { throw bad() }
+  val times : List<int> = []
+  for (i in 0..<timecnt) { times.add(timeSize == 8 ? data.int64(p + i * 8, true) : data.int32(p + i * 4, true)) }
+  p += timecnt * timeSize
+  val kinds : List<int> = []
+  for (i in 0..<timecnt) { kinds.add(data[p + i]) }
+  p += timecnt
+  val typeOffsets : List<int> = []
+  val typeDaylights : List<bool> = []
+  for (i in 0..<typecnt) {
+    typeOffsets.add(data.int32(p + i * 6, true))
+    typeDaylights.add(data[p + i * 6 + 4] != 0)
+  }
+  p += typecnt * 6 + c[5] + c[2] * (timeSize + 4) + c[1] + c[0]
+  val offsets : List<int> = []
+  val daylights : List<bool> = []
+  for (k in kinds) {
+    if (k >= typecnt) { throw bad() }
+    offsets.add(typeOffsets[k])
+    daylights.add(typeDaylights[k])
+  }
+  // The footer: a line of POSIX TZ between two line ends.
+  var rule : __PosixRule? = null
+  if (timeSize == 8 and p < data.size and data[p] == 10) {
+    val text = StringBuilder()
+    var q = p + 1
+    while (q < data.size and data[q] != 10) {
+      text.append(data[q].toInt().char)
+      q++
+    }
+    if (text.size > 0) { rule = __posixRule(text.toString()) }
+  }
+  return __TzifRules(times, offsets, daylights, typeOffsets[0], typeDaylights[0], rule)
+}
+
+// A POSIX TZ rule (the footer of a TZif file, as RFC 8536 3.3 extends it): standard time's offset,
+// and summer time's with the moments it starts and ends each year, where there is summer time.
+class __PosixRule(val standard : int, val summer : int, val hasSummer : bool, val start : List<int>, val startTime : int,
+                  val end : List<int>, val endTime : int) : __ZoneTail() {
+  // The moment (seconds since 1970) a rule's day and time falls in `year`, the time in the local
+  // time whose offset is `offset`. A day is [kind, a, b, c]: kind 0 Jn (1 to 365, no 29 February),
+  // 1 n (0 to 365), 2 Mm.w.d.
+  view fun moment(day : List<int>, time : int, year : int, offset : int) : int {
+    var days = 0
+    if (day[0] == 0) {
+      days = __civilDays(year, 1, 1) + day[1] - 1
+      if (day[1] >= 60 and year % 4 == 0 and (year % 100 != 0 or year % 400 == 0)) { days += 1 }
+    } else if (day[0] == 1) {
+      days = __civilDays(year, 1, 1) + day[1]
+    } else {
+      val month = day[1]
+      val week = day[2]
+      val weekday = day[3]
+      val first = __civilDays(year, month, 1)
+      // 1970-01-01 was a Thursday (4, with Sunday 0).
+      val firstWeekday = __floorMod(first + 4, 7)
+      days = first + __floorMod(weekday - firstWeekday, 7) + (week - 1) * 7
+      val last = __civilDays(year, month, 1) + __monthDays(year, month) - 1
+      while (days > last) { days -= 7 }
+    }
+    return days * 86400 + time - offset
+  }
+  // Summer time's start and end in `year`, as moments.
+  view fun bounds(year : int) : List<int> => [moment(start, startTime, year, standard), moment(end, endTime, year, summer)]
+  view fun yearOf(seconds : int) : int => __civilDate(__floorDiv(seconds + standard, 86400))[0]
+  override view fun daylight(seconds : int) : bool {
+    if (!hasSummer) { return false }
+    val year = yearOf(seconds)
+    val b = bounds(year)
+    // Northern: summer between start and end; southern (start after end): outside end to start.
+    return b[0] < b[1] ? seconds >= b[0] and seconds < b[1] : !(seconds >= b[1] and seconds < b[0])
+  }
+  override view fun offset(seconds : int) : int => daylight(seconds) ? summer : standard
+  view fun changes(year : int) : List<int> {
+    if (!hasSummer) { return [] }
+    val all : List<int> = []
+    for (y in [year - 1, year, year + 1]) { all.addAll(bounds(y)) }
+    all.sort()
+    return all
+  }
+  override view fun changeAfter(seconds : int) : int? => changes(yearOf(seconds)).firstOrNull { it > seconds }
+  override view fun changeBefore(seconds : int) : int? => changes(yearOf(seconds)).lastOrNull { it < seconds }
+}
+
+// A POSIX TZ string read ("CET-1CEST,M3.5.0,M10.5.0/3"), or null where it cannot be.
+fun __posixRule(text : string) : __PosixRule? {
+  var i = 0
+  fun name() : bool {
+    if (i < text.size and text[i] == '<') {
+      val close = text.indexOf('>', i)
+      if (close < 0) { return false }
+      i = close + 1
+      return true
+    }
+    val from = i
+    while (i < text.size and ((text[i] >= 'A' and text[i] <= 'Z') or (text[i] >= 'a' and text[i] <= 'z'))) { i++ }
+    return i - from >= 3
+  }
+  // [+-]hh[:mm[:ss]] as seconds, or null.
+  fun clock() : int? {
+    var sign = 1
+    if (i < text.size and (text[i] == '+' or text[i] == '-')) {
+      if (text[i] == '-') { sign = -1 }
+      i++
+    }
+    var total = 0
+    for (part in 0..<3) {
+      if (part > 0) {
+        if (i >= text.size or text[i] != ':') { break }
+        i++
+      }
+      val from = i
+      while (i < text.size and text[i] >= '0' and text[i] <= '9') { i++ }
+      if (i == from) { return null }
+      total += text[from..<i].toInt() * (part == 0 ? 3600 : part == 1 ? 60 : 1)
+    }
+    return sign * total
+  }
+  fun number() : int {
+    val from = i
+    while (i < text.size and text[i] >= '0' and text[i] <= '9') { i++ }
+    return i == from ? -1 : text[from..<i].toInt()
+  }
+  // A rule's day, then its time (2:00 unless given).
+  fun day() : List<int>? {
+    if (i >= text.size) { return null }
+    if (text[i] == 'J') {
+      i++
+      val n = number()
+      return n < 1 or n > 365 ? null : [0, n, 0, 0]
+    }
+    if (text[i] == 'M') {
+      i++
+      val m = number()
+      if (i >= text.size or text[i] != '.') { return null }
+      i++
+      val w = number()
+      if (i >= text.size or text[i] != '.') { return null }
+      i++
+      val d = number()
+      return m < 1 or m > 12 or w < 1 or w > 5 or d < 0 or d > 6 ? null : [2, m, w, d]
+    }
+    val n = number()
+    return n < 0 or n > 365 ? null : [1, n, 0, 0]
+  }
+  fun time() : int? {
+    if (i < text.size and text[i] == '/') {
+      i++
+      return clock()
+    }
+    return 7200
+  }
+  if (!name()) { return null }
+  val std = clock()
+  if (std == null) { return null }
+  // POSIX writes the offset west of Greenwich: CET-1 is an hour ahead of UTC.
+  val standard = -std!!
+  if (i >= text.size) { return __PosixRule(standard, standard, false, [], 0, [], 0) }
+  if (!name()) { return null }
+  var summer = standard + 3600
+  if (i < text.size and text[i] != ',') {
+    val s = clock()
+    if (s == null) { return null }
+    summer = -s!!
+  }
+  if (i >= text.size or text[i] != ',') { return null }
+  i++
+  val start = day()
+  val startTime = time()
+  if (start == null or startTime == null or i >= text.size or text[i] != ',') { return null }
+  i++
+  val end = day()
+  val endTime = time()
+  if (end == null or endTime == null or i != text.size) { return null }
+  return __PosixRule(standard, summer, true, start!!, startTime!!, end!!, endTime!!)
 }

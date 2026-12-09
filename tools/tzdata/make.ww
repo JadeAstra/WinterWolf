@@ -1,0 +1,132 @@
+// Makes src/tzdata.inc, the copy of IANA's time zone database that ww.exe carries (for Windows,
+// whose own copy, the ICU in Windows, may be years old; and for a Unix with no zoneinfo folder).
+// It is the whole database (public domain) in the compact form of a tzdata.zi, which zic reads,
+// kept deflated. From the repository's top:
+//
+//   ww tools/tzdata/make.ww                  IANA's latest release, downloaded (tzdata-latest.tar.gz)
+//   ww tools/tzdata/make.ww <tzdata.tar.gz>  a release already downloaded
+//   ww tools/tzdata/make.ww <tzdata.zi>      a tzdata.zi already made (a Linux system's, in
+//                                            /usr/share/zoneinfo; with the history of backzone)
+//
+// Then build ww: TimeZone reads it (src/std/zonedata.ww). Each release is listed at
+// https://www.iana.org/time-zones; the database changes a few times a year.
+import Web.*
+
+val root = FilePath(Process.currentCommand()[1]).absolute.parent!!.parent!!.parent!!
+if (Program.arguments.size > 1 or (Program.arguments.size == 1 and Program.arguments[0].startsWith("-"))) {
+  println("usage: ww tools/tzdata/make.ww [<tzdata.zi> | <tzdata.tar.gz>]")
+  exit(2)
+}
+
+// The file of `name` in a tar archive, or null.
+fun fromTar(tar : Bytes, name : string) : Bytes? {
+  var at = 0
+  while (at + 512 <= tar.size) {
+    val header = tar[at..<at + 512]
+    val end = header.indexOf(0)
+    val entry = header[0..<(end < 0 or end > 100 ? 100 : end)].decodeToString()
+    if (entry.isEmpty()) { return null }
+    val sizeText = header[124..<136].decodeToString().trim { it == ' ' or it == 0.char }
+    val size = sizeText.isEmpty() ? 0 : sizeText.toInt(8)
+    if (entry == name or entry.endsWith("/" + name)) { return tar[at + 512..<at + 512 + size] }
+    at += 512 + (size + 511) / 512 * 512
+  }
+  return null
+}
+
+fun fromGzip(data : Bytes) : Bytes {
+  // A gzip member: its 10-byte header, a name where flag 8 says so, then deflate.
+  if (data.size < 18 or data[0] != 31 or data[1] != 139) { throw IllegalArgumentException("not a gzip file") }
+  var at = 10
+  val flags = data[3].toInt()
+  if (flags & 4 != 0) { at += 2 + data.uint16(at) }
+  if (flags & 8 != 0) { at = data.indexOf(0, at) + 1 }
+  if (flags & 16 != 0) { at = data.indexOf(0, at) + 1 }
+  if (flags & 2 != 0) { at += 2 }
+  return data[at..<data.size].inflate(raw = true)
+}
+
+// The files of a release that make the database as IANA builds it by default (its Makefile's
+// PRIMARY_YDATA, etcetera and backward; not backzone, the history before 1970 of zones that agree
+// since, nor factory), shortened as zishrink shortens them: comments and blank lines gone, the
+// words between fields one space, Rule, Zone and Link as R, Z and L, a zone's later lines with
+// nothing before them.
+val sourceFiles = ["africa", "antarctica", "asia", "australasia", "europe", "northamerica", "southamerica", "etcetera", "backward"]
+
+fun shrunk(tar : Bytes) : string {
+  val version = fromTar(tar, "version")
+  if (version == null) {
+    println("the release has no version file")
+    exit(1)
+  }
+  val out = StringBuilder("# version ${version!!.decodeToString().trim()}\n")
+  for (name in sourceFiles) {
+    val file = fromTar(tar, name)
+    if (file == null) {
+      println("the release has no file $name")
+      exit(1)
+    }
+    for (whole in file!!.decodeToString().replace("\r\n", "\n").split("\n")) {
+      val hash = whole.indexOf('#')
+      val line = hash < 0 ? whole : whole.take(hash)
+      val fields = line.split(Regex("[ \t]+")).filter { !it.isEmpty() }
+      if (fields.isEmpty()) { continue }
+      val first = fields[0].lower()
+      val continued = line[0] == ' ' or line[0] == '\t'
+      if (!continued and "rule".startsWith(first)) {
+        out.append("R ")
+      } else if (!continued and "zone".startsWith(first)) {
+        out.append("Z ")
+      } else if (!continued and "link".startsWith(first)) {
+        out.append("L ")
+      } else {
+        out.append(fields[0]).append(fields.size > 1 ? " " : "")
+      }
+      out.append(fields.drop(1).join(" ")).append("\n")
+    }
+  }
+  return out.toString()
+}
+
+var text = ""
+if (Program.arguments.isEmpty()) {
+  val url = "https://data.iana.org/time-zones/tzdata-latest.tar.gz"
+  println("downloading $url")
+  val response = HttpClient(timeout = 120.seconds).get(url)
+  if (response.status != 200) {
+    println("not downloaded: HTTP ${response.status}")
+    exit(1)
+  }
+  text = shrunk(fromGzip(response.body))
+} else {
+  val file = FilePath(Program.arguments[0])
+  text = file.text.endsWith(".gz") ? shrunk(fromGzip(file.readBytes())) : file.readText()
+}
+text = text.replace("\r\n", "\n")
+if (!text.startsWith("# version ")) {
+  println("not a tzdata.zi: it starts with no '# version' line")
+  exit(1)
+}
+val version = text.substringAfter("# version ").substringBefore("\n").trim()
+val raw = text.toBytes()
+val packed = raw.deflate(level = 9)
+val out = StringBuilder()
+out.append("// Made by tools/tzdata/make.ww from IANA's time zone database, release $version (which is in the\n")
+out.append("// public domain), as the text of a tzdata.zi deflated with zlib's header: do not edit.\n\n")
+out.append("constexpr char kZoneDataVersion[] = \"$version\";\n")
+out.append("constexpr size_t kZoneDataSize = ${raw.size};  // the text's bytes\n")
+out.append("constexpr uint8_t kZoneData[${packed.size}] = {\n")
+var i = 0
+while (i < packed.size) {
+  val line = StringBuilder("   ")
+  var n = 0
+  while (n < 24 and i < packed.size) {
+    line.append(" ${packed[i].toInt()},")
+    n++
+    i++
+  }
+  out.append(line.toString()).append("\n")
+}
+out.append("};\n")
+FilePath(root, "src/tzdata.inc").writeText(out.toString())
+println("src/tzdata.inc: release $version, ${raw.size} bytes as ${packed.size}")

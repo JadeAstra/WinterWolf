@@ -28,6 +28,20 @@ together as the system's time zone shows them, named and written as java.time ha
 and `local.toInstant()`, `LocalTime.now().copy(nanosecond = 0)` printing `14:30:05`. A sandbox's
 zone is UTC.
 
+**Time zones.** `TimeZone.of("Europe/Oslo")` is a zone of IANA's database. On Linux and the other
+Unixes it is the system's own copy, the files of `/usr/share/zoneinfo` (or `$TZDIR`), read by
+WinterWolf itself. Windows' own copy, the ICU in Windows, can be years old (2022g on a Windows 11
+updated in December 2026), so ww.exe carries IANA's database (26 KB, refreshed with
+`ww tools/tzdata/make.ww`) and uses it there unless ICU's is as new; a Unix with no zoneinfo
+folder uses it too. `TimeZone.dataSource()` says which: `"files"`, `"icu"` or `"carried"`.
+`instant.toLocalDateTime(zone)` and `local.toInstant(zone)` go between moments and the
+zone's calendar; a time the clocks skip is taken as the same time after the skip, one they pass
+twice as the earlier (`zone.offsetsAt(local)` gives none, one or two offsets). `offsetAt`,
+`isDaylightTime`, `nextTransition` and `previousTransition` answer for a moment; `TimeZone.system()`
+is the system's zone (UTC in a sandbox, which still reads the database), `TimeZone.availableIds()`
+its names and `TimeZone.dataVersion()` the database's version. Fixed offsets are zones too:
+`TimeZone("+05:30")`, `TimeZone("UTC-3")`; a `UtcOffset` prints as ISO 8601 does (`+01:00`, `Z`).
+
 ## Tasks
 
 A task is a function that can set itself aside in the middle of a call and be taken up again

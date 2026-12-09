@@ -2134,6 +2134,7 @@ void registerTensor(VM& vm);   // tensor.cpp: what Tensor<T> is built on (M9/M10
 void registerBits(VM& vm);     // bits_api.cpp: what BitReader, HuffmanTable, inflate and deflate are built on
 void registerXml(VM& vm);      // xml_scan.cpp: what Xml.scan is built on (M9/M10)
 void registerRegex(VM& vm);    // regex_api.cpp: what Regex is built on (N5, M8)
+void registerTimeZones(VM& vm);  // timezone.cpp: the zone database, for TimeZone
 void registerForeign(VM& vm);  // foreign.cpp: Library, Memory and Foreign (M8)
 void releaseForeignCallbacks(VM& vm);  // foreign.cpp: frees the ForeignCallback slots a VM taken apart holds
 void registerWorkers(VM& vm);  // worker.cpp: isolated workers

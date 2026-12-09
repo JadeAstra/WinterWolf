@@ -1,0 +1,436 @@
+// ---- The zone database ww.exe carries ----
+// IANA's tzdata.zi (src/tzdata.inc, made by tools/tzdata/make.ww): the whole database in the
+// compact form zic reads, its rules and zones, which TimeZone uses where the system's own copy is
+// older (Windows' ICU) or missing. A zone's transitions are worked out from its lines as zic
+// works them out (zic.c, outzone), so that they are the ones a TZif file made from the same
+// release holds; the years past the table come from the rules that run on without end.
+//
+// The format (zic(8), shortened as zishrink writes it):
+//   R NAME FROM TO - IN ON AT SAVE LETTER     a rule: o for TO is "only FROM", ma "no end"
+//   Z NAME STDOFF RULES FORMAT [UNTIL]        a zone's first line; the lines after it, to the
+//   STDOFF RULES FORMAT [UNTIL]                 next R, Z or L, are its later ones
+//   L TARGET NAME                             another name of a zone
+// Months and days of the week are shortened to any start that names one alone (Ja, F, Mar, Ap;
+// Su, M, Tu); ON is a day, lastSu, Su>=8 or Sa<=15; a time is [-]h[:mm[:ss]] with w (the clock
+// on the wall, unless given), s (standard time) or u, g, z (UTC) after it.
+
+// A rule of the database: from year `from` to `to` (inclusive), in `month`, on a day of `dayKind`
+// (0 the day itself, 1 the last `weekday` of the month, 2 the first `weekday` on or after `day`,
+// 3 the last on or before it), at `at` seconds into it by the clock `atKind` names (0 the wall's,
+// 1 standard time's, 2 UTC's), summer time of `save` seconds begins (0: it ends).
+class __ZiRule(val from : int, val to : int, val month : int, val dayKind : int, val day : int, val weekday : int,
+               val at : int, val atKind : int, val save : int, val dst : bool) {
+  // Its local moment in `year`: days since 1970 times 86400, plus `at`.
+  view fun localIn(year : int) : int => __ziDays(year, month, dayKind, day, weekday) * 86400 + at
+}
+
+// A line of a zone: its standard offset, then its rules' name, or none (`rules` null) and summer
+// time of `save` seconds, until the moment the UNTIL fields give (the last line has none).
+class __ZiLine(val stdoff : int, val rules : string?, val save : int, val dst : bool, val hasUntil : bool, val untilYear : int,
+               val untilMonth : int, val untilDayKind : int, val untilDay : int, val untilWeekday : int, val untilTime : int,
+               val untilKind : int) {
+  view fun untilLocal() : int => __ziDays(untilYear, untilMonth, untilDayKind, untilDay, untilWeekday) * 86400 + untilTime
+}
+
+// The database read: its version, its rules by name, each zone's lines (as text, read when the
+// zone is first asked for) and its other names.
+class __ZiData(val version : string, val rules : Map<string, List<__ZiRule>>, val zones : Map<string, List<string>>,
+               val links : Map<string, string>) {
+  // The zone's own name for `id` (a link followed), or null where there is none.
+  view fun zoneOf(id : string) : string? {
+    var name = id
+    for (step in 0..<8) {
+      if (zones[name] != null) { return name }
+      val to = links[name]
+      if (to == null) { return null }
+      name = to!!
+    }
+    return null
+  }
+  // Every name, zones and links, sorted.
+  view fun names() : List<string> {
+    val all : List<string> = []
+    all.addAll(zones.keys)
+    all.addAll(links.keys)
+    all.sort()
+    return all
+  }
+}
+
+var __ziKept : __ZiData? = null
+val __ziLock = Lock()
+
+// The carried database, read once; null where ww.exe carries none.
+fun __ziData() : __ZiData? {
+  val known = __ziLock.useKey { __ziKept }
+  if (known != null) { return known }
+  val text = __zoneDataCarried()
+  if (text == null) { return null }
+  val made = __ziRead(text!!)
+  __ziLock.useKey { __ziKept = made }
+  return made
+}
+
+external view fun __zoneDataCarried() : string?
+external view fun __zoneSystemKind() : string?
+
+val __ziMonths = ["january", "february", "march", "april", "may", "june", "july", "august", "september", "october", "november",
+                  "december"].frozen()
+val __ziWeekdays = ["sunday", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday"].frozen()
+
+// The index of the one name in `names` that `word` starts, or an IllegalArgumentException.
+fun __ziWord(word : string, names : view List<string>) : int {
+  val w = word.lower()
+  var found = -1
+  for (i in 0..<names.size) {
+    if (names[i].startsWith(w)) {
+      if (found >= 0) { throw IllegalArgumentException("'$word' names more than one in the zone database") }
+      found = i
+    }
+  }
+  if (w.isEmpty() or found < 0) { throw IllegalArgumentException("'$word' is not a month or a day in the zone database") }
+  return found
+}
+
+// A time: [seconds, kind], the kind 0 wall clock, 1 standard time, 2 UTC (the letter after it).
+fun __ziTime(text : string) : List<int> {
+  var t = text
+  var kind = 0
+  if (!t.isEmpty()) {
+    val last = t[t.size - 1]
+    if (last == 'w') {
+      t = t.dropLast(1)
+    } else if (last == 's') {
+      kind = 1
+      t = t.dropLast(1)
+    } else if (last == 'u' or last == 'g' or last == 'z') {
+      kind = 2
+      t = t.dropLast(1)
+    }
+  }
+  if (t == "-") { return [0, kind] }
+  var sign = 1
+  if (t.startsWith("-")) {
+    sign = -1
+    t = t.drop(1)
+  }
+  val parts = t.split(":")
+  var seconds = parts[0].toInt() * 3600
+  if (parts.size > 1) { seconds += parts[1].toInt() * 60 }
+  if (parts.size > 2) {
+    // Seconds with a fraction rounded to the nearest, a half to the even, as zic does.
+    val s = parts[2]
+    val dot = s.indexOf('.')
+    if (dot < 0) { seconds += s.toInt() } else {
+      val whole = s.take(dot).toInt()
+      val fraction = s.drop(dot + 1)
+      val first = fraction.isEmpty() ? 0 : fraction[0].code - 48
+      val beyond = fraction.drop(1).any { it != '0' }
+      seconds += first > 5 or (first == 5 and (beyond or whole % 2 == 1)) ? whole + 1 : whole
+    }
+  }
+  return [sign * seconds, kind]
+}
+
+// A save field: [seconds, 1 where it is summer time]: d after it says it is, s that it is not,
+// else it is where it is not 0.
+fun __ziSave(text : string) : List<int> {
+  if (text.endsWith("d")) { return [__ziTime(text.dropLast(1))[0], 1] }
+  if (text.endsWith("s")) { return [__ziTime(text.dropLast(1))[0], 0] }
+  val seconds = __ziTime(text)[0]
+  return [seconds, seconds != 0 ? 1 : 0]
+}
+
+// An ON field: [dayKind, day, weekday].
+fun __ziOn(text : string) : List<int> {
+  if (text.startsWith("last")) { return [1, 0, __ziWord(text.drop(4), __ziWeekdays)] }
+  val ge = text.indexOf(">=")
+  if (ge > 0) { return [2, text.drop(ge + 2).toInt(), __ziWord(text.take(ge), __ziWeekdays)] }
+  val le = text.indexOf("<=")
+  if (le > 0) { return [3, text.drop(le + 2).toInt(), __ziWord(text.take(le), __ziWeekdays)] }
+  return [0, text.toInt(), 0]
+}
+
+// The day of the year `year`, month `month`, as an ON field gives it, in days since 1970.
+fun __ziDays(year : int, month : int, kind : int, day : int, weekday : int) : int {
+  if (kind == 0) { return __civilDays(year, month, 1) + day - 1 }
+  if (kind == 1) {
+    val last = __civilDays(year, month, __monthDays(year, month))
+    // 1970-01-01 was a Thursday (4, Sunday 0).
+    return last - __floorMod(last + 4 - weekday, 7)
+  }
+  val d = __civilDays(year, month, 1) + day - 1
+  return kind == 2 ? d + __floorMod(weekday - (d + 4), 7) : d - __floorMod(d + 4 - weekday, 7)
+}
+
+// A year field: a number, or mi / ma (the earliest and latest there are).
+fun __ziYear(text : string, from : int) : int {
+  val t = text.lower()
+  if (t.startsWith("mi")) { return -1000000 }
+  if (t.startsWith("ma")) { return 1000000 }
+  if (t.startsWith("o")) { return from }
+  return t.toInt()
+}
+
+// A zone's line from its fields (STDOFF RULES FORMAT [UNTIL...]).
+fun __ziLine(f : List<string>) : __ZiLine {
+  val stdoff = __ziTime(f[0])[0]
+  var rules : string? = null
+  var save = 0
+  var dst = false
+  val r = f[1]
+  if (r != "-") {
+    if ((r[0] >= '0' and r[0] <= '9') or (r.size > 1 and r[0] == '-')) {
+      val s = __ziSave(r)
+      save = s[0]
+      dst = s[1] == 1
+    } else {
+      rules = r
+    }
+  }
+  if (f.size <= 3) { return __ZiLine(stdoff, rules, save, dst, false, 0, 1, 0, 1, 0, 0, 0) }
+  val year = f[3].toInt()
+  val month = f.size > 4 ? __ziWord(f[4], __ziMonths) + 1 : 1
+  val on = f.size > 5 ? __ziOn(f[5]) : [0, 1, 0]
+  val time = f.size > 6 ? __ziTime(f[6]) : [0, 0]
+  return __ZiLine(stdoff, rules, save, dst, true, year, month, on[0], on[1], on[2], time[0], time[1])
+}
+
+// The database's text read: its rules now, its zones' lines kept as text.
+fun __ziRead(text : string) : __ZiData {
+  var version = ""
+  val rules : Map<string, List<__ZiRule>> = {:}
+  val zones : Map<string, List<string>> = {:}
+  val links : Map<string, string> = {:}
+  var zone : List<string>? = null
+  for (line in text.split("\n")) {
+    if (line.isEmpty()) { continue }
+    if (line.startsWith("#")) {
+      if (line.startsWith("# version ")) { version = line.drop(10).trim() }
+      continue
+    }
+    val f = line.split(" ").filter { !it.isEmpty() }
+    if (f.isEmpty()) { continue }
+    if (f[0] == "R") {
+      zone = null
+      val from = __ziYear(f[2], 0)
+      val on = __ziOn(f[6])
+      val at = __ziTime(f[7])
+      val save = __ziSave(f[8])
+      val rule = __ZiRule(from, __ziYear(f[3], from), __ziWord(f[5], __ziMonths) + 1, on[0], on[1], on[2], at[0], at[1], save[0], save[1] == 1)
+      val list = rules[f[1]]
+      if (list == null) { rules[f[1]] = [rule] } else { list!!.add(rule) }
+    } else if (f[0] == "Z") {
+      val lines : List<string> = [f.drop(2).join(" ")]
+      zones[f[1]] = lines
+      zone = lines
+    } else if (f[0] == "L") {
+      zone = null
+      links[f[2]] = f[1]
+    } else if (zone != null) {
+      zone!!.add(line)
+    }
+  }
+  return __ZiData(version, rules, zones, links)
+}
+
+// The rules of the zone `id` in the carried database, or null where it has no such zone.
+fun __ziRules(id : string) : __ZoneRules? {
+  val data = __ziData()
+  if (data == null) { return null }
+  val name = data!!.zoneOf(id)
+  if (name == null) { return null }
+  val lines = data!!.zones[name!!]!!.map { __ziLine(it.split(" ").filter { w -> !w.isEmpty() }) }
+  return __ziCompile(lines, data!!.rules)
+}
+
+// A zone's transitions worked out from its lines as zic's outzone does: each line's rules from
+// their first year to the line's end, those before the line's start only setting the offset it
+// starts with; then those too close together merged, as zic's writezone merges them.
+fun __ziCompile(lines : List<__ZiLine>, rules : Map<string, List<__ZiRule>>) : __ZoneRules {
+  // The table runs to 2037, as zic's does, or past the last year a rule names; after it, the rules
+  // of the last line that run without end.
+  var endYear = 2037
+  for (zp in lines) {
+    if (zp.hasUntil and zp.untilYear + 1 > endYear) { endYear = zp.untilYear + 1 }
+    if (zp.rules != null) {
+      for (r in rules[zp.rules!!] ?: []) {
+        if (r.to < 1000000 and r.to + 1 > endYear) { endYear = r.to + 1 }
+        if (r.from + 1 > endYear) { endYear = r.from + 1 }
+      }
+    }
+  }
+  val atTimes : List<int> = []
+  val atOffsets : List<int> = []
+  val atDst : List<bool> = []
+  fun add(time : int, offset : int, dst : bool) {
+    atTimes.add(time)
+    atOffsets.add(offset)
+    atDst.add(dst)
+  }
+  var save = 0
+  var starttime = 0
+  var firstOffset = lines[0].stdoff + lines[0].save
+  var firstDst = lines[0].dst
+  for (i in 0..<lines.size) {
+    // Each line starts guessing no summer time, as zic does; its rules before it correct that.
+    save = 0
+    val zp = lines[i]
+    var usestart = i > 0
+    val useuntil = i < lines.size - 1
+    val stdoff = zp.stdoff
+    var startoff = stdoff
+    val untilLocal = useuntil ? zp.untilLocal() : 0
+    if (zp.rules == null) {
+      save = zp.save
+      if (usestart) {
+        add(starttime, stdoff + save, zp.dst)
+        usestart = false
+      } else {
+        firstOffset = stdoff + save
+        firstDst = zp.dst
+      }
+    } else {
+      val rs = rules[zp.rules!!]
+      if (rs == null) { throw IllegalArgumentException("the zone database names a rule '${zp.rules}' it does not have") }
+      var firstYear = 1000000
+      for (r in rs!!) { if (r.from < firstYear) { firstYear = r.from } }
+      if (firstYear < 1000) { firstYear = 1000 }
+      if (i == 0) {
+        firstOffset = stdoff
+        firstDst = false
+      }
+      val lastYear = useuntil ? zp.untilYear : endYear
+      var year = firstYear
+      while (year <= lastYear) {
+        val todo = rs!!.filter { year >= it.from and year <= it.to }
+        val temps = todo.map { it.localIn(year) }
+        val done : List<bool> = List(todo.size) { false }
+        while (true) {
+          var untiltime = 0
+          if (useuntil) {
+            untiltime = untilLocal
+            if (zp.untilKind != 2) { untiltime -= stdoff }
+            if (zp.untilKind == 0) { untiltime -= save }
+          }
+          var k = -1
+          var ktime = 0
+          for (j in 0..<todo.size) {
+            if (done[j]) { continue }
+            var offset = todo[j].atKind == 2 ? 0 : stdoff
+            if (todo[j].atKind == 0) { offset += save }
+            val jtime = temps[j] - offset
+            if (k < 0 or jtime < ktime) {
+              k = j
+              ktime = jtime
+            }
+          }
+          if (k < 0) { break }
+          done[k] = true
+          val r = todo[k]
+          if (useuntil and ktime >= untiltime) { break }
+          save = r.save
+          if (usestart and ktime == starttime) { usestart = false }
+          if (usestart and ktime < starttime) {
+            startoff = stdoff + save
+            continue
+          }
+          add(ktime, stdoff + r.save, r.dst)
+        }
+        year++
+      }
+    }
+    if (usestart) { add(starttime, startoff, startoff != stdoff) }
+    if (useuntil) {
+      starttime = untilLocal
+      if (zp.untilKind == 0) { starttime -= save }
+      if (zp.untilKind != 2) { starttime -= stdoff }
+    }
+  }
+  // Sorted by time, then merged as zic's writezone merges: a transition whose local time is not
+  // after the one before it takes that one's place, and one that changes nothing goes.
+  val order = (0..<atTimes.size).toList()
+  order.sortBy { atTimes[it] }
+  val times : List<int> = []
+  val offsets : List<int> = []
+  val dsts : List<bool> = []
+  for (i in order) {
+    val n = times.size
+    if (n != 0) {
+      val before = n == 1 ? firstOffset : offsets[n - 2]
+      if (atTimes[i] + offsets[n - 1] <= times[n - 1] + before) {
+        offsets[n - 1] = atOffsets[i]
+        dsts[n - 1] = atDst[i]
+        continue
+      }
+    }
+    val prevOffset = n == 0 ? firstOffset : offsets[n - 1]
+    val prevDst = n == 0 ? firstDst : dsts[n - 1]
+    if (n == 0 or atOffsets[i] != prevOffset or atDst[i] != prevDst) {
+      times.add(atTimes[i])
+      offsets.add(atOffsets[i])
+      dsts.add(atDst[i])
+    }
+  }
+  val last = lines[lines.size - 1]
+  var tail : __ZoneTail? = null
+  if (last.rules != null) {
+    val forever = rules[last.rules!!]!!.filter { it.to >= 1000000 }
+    if (!forever.isEmpty()) { tail = __ZiTail(last.stdoff, forever) }
+  }
+  return __TzifRules(times, offsets, dsts, firstOffset, firstDst, tail)
+}
+
+// The years past a zone's table: the rules of its last line that run without end, worked out for
+// the years around a moment as the table's are.
+class __ZiTail(val stdoff : int, val rules : List<__ZiRule>) : __ZoneTail() {
+  // [time, offset, 1 where summer time] for each change from the year before the one before the
+  // moment's to the year after it.
+  view fun around(seconds : int) : List<List<int>> {
+    val year = __civilDate(__floorDiv(seconds + stdoff, 86400))[0]
+    val found : List<List<int>> = []
+    var save = 0
+    for (y in year - 2..year + 1) {
+      val todo = rules.filter { y >= it.from }
+      val temps = todo.map { it.localIn(y) }
+      val done : List<bool> = List(todo.size) { false }
+      while (true) {
+        var k = -1
+        var ktime = 0
+        for (j in 0..<todo.size) {
+          if (done[j]) { continue }
+          var offset = todo[j].atKind == 2 ? 0 : stdoff
+          if (todo[j].atKind == 0) { offset += save }
+          val jtime = temps[j] - offset
+          if (k < 0 or jtime < ktime) {
+            k = j
+            ktime = jtime
+          }
+        }
+        if (k < 0) { break }
+        done[k] = true
+        save = todo[k].save
+        found.add([ktime, stdoff + save, todo[k].dst ? 1 : 0])
+      }
+    }
+    return found
+  }
+  // The change in force at `seconds`: the last at or before it.
+  view fun at(seconds : int) : List<int> {
+    val all = around(seconds)
+    var found = all[0]
+    for (c in all) { if (c[0] <= seconds) { found = c } }
+    return found
+  }
+  override view fun offset(seconds : int) : int => at(seconds)[1]
+  override view fun daylight(seconds : int) : bool => at(seconds)[2] == 1
+  override view fun changeAfter(seconds : int) : int? {
+    for (c in around(seconds)) { if (c[0] > seconds) { return c[0] } }
+    return null
+  }
+  override view fun changeBefore(seconds : int) : int? {
+    var found : int? = null
+    for (c in around(seconds)) { if (c[0] < seconds) { found = c[0] } }
+    return found
+  }
+}
