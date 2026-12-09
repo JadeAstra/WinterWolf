@@ -2322,14 +2322,25 @@ STEP(iteri) { return iterPacked(e, st, p, Lay::kStoreInts); }
 
 // ia (fa) added to a packed list of ints (floats), none null, its core's own, not frozen, not the
 // one lent to the section, with room for it; slot ww_slot2 = true. Anything else (no room, items
-// that may be null) by the C++ step.
-bool pushPacked(Encoder& e, const Step& st, const EmitPlace& p, uint8_t store) {
+// that may be null) by the C++ step. `held` (hpushi, hpushf): the list's pack looked at once as the
+// region starts (lookadd), in the context's word 4k, and only its room checked here; where the look
+// found none (0), the C++ step's (whose checks would fail here as the look's did: kept out of the
+// loop's code, 2026-12-08, lineEnds' rare add 6% slower with them in it). The true not written where
+// kf is 1 (dropped at once).
+bool pushPacked(Encoder& e, const Step& st, const EmitPlace& p, uint8_t store, bool held = false) {
     const int slow = e.label();
-    objectOf(e, st, Lay::kTypeList, local(slow));
-    mayChange(e, p, local(slow));
-    e.aluLoad(Enc::Cmp, kScratch, contextAt(p, offsetof(RegionContext, band)));
-    e.jump(E, local(slow));
-    packOf(e, store, local(slow));
+    if (held) {
+        if (st.ki < 0 || st.ki >= kRegionLists) throw std::runtime_error("native code: a list looked at past those a region has");
+        e.load(kScratch, contextAt(p, offsetof(RegionContext, lists) + static_cast<size_t>(st.ki) * 32));
+        e.test(kScratch, kScratch);
+        e.jump(E, local(slow));
+    } else {
+        objectOf(e, st, Lay::kTypeList, local(slow));
+        mayChange(e, p, local(slow));
+        e.aluLoad(Enc::Cmp, kScratch, contextAt(p, offsetof(RegionContext, band)));
+        e.jump(E, local(slow));
+        packOf(e, store, local(slow));
+    }
     e.load(kScratch2, at(kScratch, Lay::kPackBlock + 16));
     e.aluLoad(Enc::Sub, kScratch2, at(kScratch, Lay::kPackBlock + 8));
     e.aluImm(Enc::Cmp, kScratch2, 8);
@@ -2340,8 +2351,11 @@ bool pushPacked(Encoder& e, const Step& st, const EmitPlace& p, uint8_t store) {
     e.aluImm(Enc::Add, kScratch2, 8);
     e.store(at(kScratch, Lay::kPackBlock + 8), kScratch2);
     e.incMem(at(kScratch, Lay::kPackCount));
-    e.movImm(kScratch2, 1);
-    storeSlot(e, slotAt(st.slot2), Lay::kKindBool, kScratch2);
+    // (kf 1: the true dropped at once, a POP next; regions.cpp.)
+    if (st.kf == 0) {
+        e.movImm(kScratch2, 1);
+        storeSlot(e, slotAt(st.slot2), Lay::kKindBool, kScratch2);
+    }
     e.jump(next());
     e.bind(slow);
     callStep(e, st, p);
@@ -2349,6 +2363,13 @@ bool pushPacked(Encoder& e, const Step& st, const EmitPlace& p, uint8_t store) {
 }
 STEP(pushi) { return pushPacked(e, st, p, Lay::kStoreInts); }
 STEP(pushf) { return pushPacked(e, st, p, Lay::kStoreFloats); }
+STEP(hpushi) { return pushPacked(e, st, p, Lay::kStoreInts, true); }
+STEP(hpushf) { return pushPacked(e, st, p, Lay::kStoreFloats, true); }
+// A list added to looked at once (steps.cpp's lookadd): its C++, once as the region starts.
+STEP(lookadd) {
+    callStep(e, st, p);
+    return true;
+}
 
 // r10 = the place of the field the cache word at ww_ki says, in the object of a class slot ww_slot
 // holds, its layout the one the cache saw, where this core may read it; xmm13 = the cache's word.
@@ -3422,7 +3443,7 @@ constexpr Family kFamilies[] = {
     {"hidxn32u", hidxn32u}, {"hidxnk16s", hidxnk16s}, {"hidxnk16u", hidxnk16u}, {"hidxnk32s", hidxnk32s},
     {"hidxnk32u", hidxnk32u}, {"hidxp2h", hidxp2h}, {"hidxp2i", hidxp2i}, {"hidxp2w", hidxp2w}, {"hidxpb", hidxpb},
     {"hidxpf", hidxpf}, {"hidxpi", hidxpi}, {"hidxv", hidxv}, {"hidxw", hidxw}, {"hidxwk", hidxwk}, {"hiref", hiref}, {"homecopy", homecopy},
-    {"homelf", homelf}, {"homeli", homeli}, {"homesf", homesf}, {"homesi", homesi}, {"hsetbool", hsetbool}, {"hsetf", hsetf},
+    {"homelf", homelf}, {"homeli", homeli}, {"homesf", homesf}, {"homesi", homesi}, {"hpushf", hpushf}, {"hpushi", hpushi}, {"hsetbool", hsetbool}, {"hsetf", hsetf},
     {"hsetnb16s", hsetnb16s}, {"hsetnb16u", hsetnb16u}, {"hsetnb32s", hsetnb32s}, {"hsetnb32u", hsetnb32u},
     {"hsetni16s", hsetni16s}, {"hsetni16u", hsetni16u}, {"hsetni32s", hsetni32s}, {"hsetni32u", hsetni32u},
     {"hsetwb", hsetwb}, {"hsetwi", hsetwi}, {"hsizew", hsizew}, {"hvalpb", hvalpb}, {"hvalpf", hvalpf}, {"hvalph", hvalph},
@@ -3434,7 +3455,7 @@ constexpr Family kFamilies[] = {
     {"jngtii", jngtii}, {"jngtik", jngtik}, {"jninst", jninst}, {"jnleff", jnleff}, {"jnlefk", jnlefk}, {"jnleii", jnleii},
     {"jnleik", jnleik}, {"jnltff", jnltff}, {"jnltfk", jnltfk}, {"jnltii", jnltii}, {"jnltik", jnltik}, {"jnseen", jnseen},
     {"jtrue", jtrue}, {"jump", jump}, {"keepl", keepl}, {"leff", leff}, {"lefk", lefk}, {"leii", leii}, {"leik", leik},
-    {"loadf", loadf}, {"loadflag", loadflag}, {"loadi", loadi}, {"lookf", lookf}, {"lookv", lookv}, {"lookw", lookw},
+    {"loadf", loadf}, {"loadflag", loadflag}, {"loadi", loadi}, {"lookadd", lookadd}, {"lookf", lookf}, {"lookv", lookv}, {"lookw", lookw},
     {"loopback", loopback}, {"loopbackc", loopbackc}, {"loopbackn", loopbackn}, {"loopeqii", loopeqii}, {"loopeqik", loopeqik},
     {"loopgeii", loopgeii}, {"loopgeik", loopgeik}, {"loopgtii", loopgtii}, {"loopgtik", loopgtik},
     {"loopleii", loopleii},

@@ -4002,6 +4002,9 @@ struct Region {
                 LOp& l = c.op(stem, {value}, {value});
                 l.slot = list;
                 l.slot2 = a;
+                // The true it gives dropped at once (`out.add(x)` written as a statement: a POP of it next): not written by
+                // the emitted step (kf 1, 2026-12-08: four instructions of an add's eleven). Its C++, and the VM's add, write it.
+                if (static_cast<size_t>(c.i) + 1 < ins.size() && ins[static_cast<size_t>(c.i) + 1].op == Op::Pop && a + 1 == u8(x, 2)) l.kf = 1;
                 l.jumpExit = c.exitHere();  // no room: the VM's, no miss (2026-11-16: a list made afresh each call grows by the VM's add)
                 c.leaves(l);
                 c.write(a, K{kMem});
@@ -6768,10 +6771,10 @@ struct Region {
     void allowRoom() {
         int64_t ret = 1;
         for (const LOp& look : prologue)
-            if (look.stem.rfind("look", 0) == 0 && look.stem.rfind("lookp", 0) != 0) ret = 2;
+            if (look.stem.rfind("look", 0) == 0 && look.stem.rfind("lookp", 0) != 0 && look.stem != "lookadd") ret = 2;  // (lookadd keeps a pack, no block)
         for (Result& res : results)
             for (LOp& l : res.ops)
-                if (l.stem.rfind("push", 0) == 0 || l.stem == "addsm" || l.stem == "addroom") l.ret = ret;
+                if (l.stem.rfind("push", 0) == 0 || l.stem.rfind("hpush", 0) == 0 || l.stem == "addsm" || l.stem == "addroom") l.ret = ret;
     }
 
     void lookAtListsOnce() {
@@ -6893,6 +6896,48 @@ struct Region {
                 look.slot2 = static_cast<int64_t>(static_cast<uint64_t>(layout->size) << 32 | (plain.count(root) ? 0x100u : 0u) | static_cast<uint64_t>(k));
             }
             prologue.push_back(look);
+        }
+        // A list added to (pushi, pushf alone), in a slot as entered everywhere: looked at once too (lookadd, 2026-12-08), its
+        // pack kept in the context's word 4k, and each add then checks its room alone (hpushi, hpushf), not the slot, the
+        // object, its core, its mark, the band and the pack each time (BigInt's digit loops: an add 3.8 ns, a read under 1).
+        // Nothing in the region but its adds changes the pack's kind (the VM's add, an island, comes back through a way in,
+        // which looks again); room made moves the block, never the pack. A look that finds no such list keeps 0, and each add
+        // then checks all, as pushi does.
+        {
+            std::map<int, std::string> addKind;  // root -> "pushi" or "pushf"; "" where any other add (or both)
+            for (size_t i = 0; i < ins.size(); i++) {
+                if (!in[i].known) continue;
+                for (const LOp& l : results[i].ops) {
+                    if (l.stem.rfind("push", 0) != 0) continue;
+                    const int root = rootOf(i, static_cast<int>(l.slot));
+                    const std::string kind = l.stem == "pushi" || l.stem == "pushf" ? l.stem : "";
+                    auto [it, added] = addKind.emplace(root, kind);
+                    if (!added && it->second != kind) it->second = "";
+                }
+            }
+            std::map<int, int> addIndex;
+            for (const auto& [root, kind] : addKind) {
+                if (root < 0 || kind.empty() || static_cast<int>(index.size() + addIndex.size()) >= kRegionLists || !untouched(root)) continue;
+                const int k = static_cast<int>(index.size() + addIndex.size());
+                addIndex[root] = k;
+                LOp look;
+                look.stem = "lookadd";
+                look.slot = root;
+                look.ki = k;
+                look.slot2 = kind == "pushf" ? layout::kStoreFloats : layout::kStoreInts;
+                prologue.push_back(look);
+            }
+            if (!addIndex.empty())
+                for (size_t i = 0; i < ins.size(); i++) {
+                    if (!in[i].known) continue;
+                    for (LOp& l : results[i].ops) {
+                        if (l.stem != "pushi" && l.stem != "pushf") continue;
+                        auto k = addIndex.find(rootOf(i, static_cast<int>(l.slot)));
+                        if (k == addIndex.end()) continue;
+                        l.stem = "h" + l.stem;
+                        l.ki = k->second;
+                    }
+                }
         }
         // The width of a root's items, where it is looked at as a list of items.
         auto widthOf = [&](int root) -> uint64_t { return itemClass[root]->layout.load(std::memory_order_acquire)->size; };

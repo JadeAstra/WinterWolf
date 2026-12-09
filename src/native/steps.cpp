@@ -1922,8 +1922,55 @@ I_A(ADDLI, x)
         added(pack);                                                            \
         storeSlot2At(base, kKindBool, 1);                                       \
         NEXT;                                                                   \
+    }                                                                           \
+    /* (hpushf: as pushf; emitted, the pack looked at once, lookadd) */         \
+    STENCIL(hpushf_##a) {                                                       \
+        uint8_t* pack;                                                          \
+        bool full = false;                                                      \
+        uint8_t* at = roomMade((*slotAt(base)), base, kStoreFloats, pack, full); \
+        if (at == nullptr) {                                                    \
+            if (full) JUMP;                                                     \
+            EXIT;                                                               \
+        }                                                                       \
+        { const double d_ = f##a; std::memcpy(at, &d_, 8); }               \
+        added(pack);                                                            \
+        storeSlot2At(base, kKindBool, 1);                                       \
+        NEXT;                                                                   \
     }
 F_A(ADDLF, x)
+// An int added to a List<int> whose pack was looked at once (lookadd): as pushi here; emitted, only the room checked
+// where the look found the list (steps_x64.cpp's pushPacked).
+#define HADDLI(a, ...)                                                          \
+    STENCIL(hpushi_##a) {                                                       \
+        uint8_t* pack;                                                          \
+        bool full = false;                                                      \
+        uint8_t* at = roomMade((*slotAt(base)), base, kStoreInts, pack, full); \
+        if (at == nullptr) {                                                    \
+            if (full) JUMP;                                                     \
+            EXIT;                                                               \
+        }                                                                       \
+        std::memcpy(at, &i##a, 8);                                              \
+        added(pack);                                                            \
+        storeSlot2At(base, kKindBool, 1);                                       \
+        NEXT;                                                                   \
+    }
+I_A(HADDLI, x)
+// A list added to looked at once as a region starts (2026-12-08): the context's word 4k (k ww_ki) given its pack, where
+// slot ww_slot holds a list packed as ww_slot2 says (ints, floats), none null, its core's own, not frozen, not the
+// object lent to the section; 0 for anything else (each add then checks all, as pushi does).
+STENCIL(lookadd) {
+    uint64_t* h = ctx->lists + 4 * ww_ki;
+    h[0] = h[1] = h[2] = h[3] = 0;
+    const Slot& s = (*slotAt(base));
+    if (s.kind == kKindObj) {
+        const uint8_t* o = s.p;
+        if (o[kObjType] == kTypeList && o[kObjCore] == ctxCore(base) && o[kObjFrozen] == 0 && o != ctxBand(base)) {
+            const uint8_t* pack = word<const uint8_t*>(o + kListPack);
+            if (pack != nullptr && pack[kPackStore] == static_cast<uint8_t>(ww_slot2) && pack[kPackNullable] == 0) h[0] = reinterpret_cast<uint64_t>(pack);
+        }
+    }
+    NEXT;
+}
 // A value of the class ww_ki in a box, or in a frame's place a Ref (none deep) is to (2026-11-15:
 // made by mkbox or mkplace, `val r = Rect(...)`): its bytes; null for anything else. `head` is
 // the slot's first word.

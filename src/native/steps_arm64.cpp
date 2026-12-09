@@ -2262,12 +2262,19 @@ STEP(iterv) {
 
 // ia (fa) added to a packed list of ints (floats), none null, its core's own, not frozen, not the
 // one lent to the section, with room for it; slot ww_slot2 = true. Anything else by the C++ step.
-bool pushPacked(Encoder& e, const Step& st, const EmitPlace& p, uint8_t store) {
+// `held` (hpushi, hpushf): the pack looked at once (lookadd), only its room checked; steps_x64.cpp's pushPacked.
+bool pushPacked(Encoder& e, const Step& st, const EmitPlace& p, uint8_t store, bool held = false) {
     const int slow = e.label();
-    objectOf(e, st, Lay::kTypeList, local(slow));
-    mayChange(e, p, local(slow));
-    notLent(e, p, local(slow));
-    packOf(e, store, local(slow));
+    if (held) {
+        if (st.ki < 0 || st.ki >= kRegionLists) throw std::runtime_error("native code: a list looked at past those a region has");
+        e.load(kScratch, ctxAt(e, p, offsetof(RegionContext, lists) + static_cast<size_t>(st.ki) * 32));
+        e.cbz(kScratch, local(slow));
+    } else {
+        objectOf(e, st, Lay::kTypeList, local(slow));
+        mayChange(e, p, local(slow));
+        notLent(e, p, local(slow));
+        packOf(e, store, local(slow));
+    }
     e.load(kScratch2, at(kScratch, Lay::kPackBlock + 16));
     e.load(kAddr, at(kScratch, Lay::kPackBlock + 8));
     e.alu(Enc::Sub, kScratch2, kScratch2, kAddr);
@@ -2280,8 +2287,10 @@ bool pushPacked(Encoder& e, const Step& st, const EmitPlace& p, uint8_t store) {
     e.load(kScratch2, at(kScratch, Lay::kPackCount));
     e.addImm(Enc::Add, kScratch2, kScratch2, 1);
     e.store(at(kScratch, Lay::kPackCount), kScratch2);
-    e.movz(kScratch, 1, 0);
-    storeSlot(e, st.slot2, Lay::kKindBool, kScratch);
+    if (st.kf == 0) {  // (kf 1: the true dropped at once; steps_x64.cpp's pushPacked)
+        e.movz(kScratch, 1, 0);
+        storeSlot(e, st.slot2, Lay::kKindBool, kScratch);
+    }
     e.jump(next());
     e.bind(slow);
     callStep(e, st, p);
@@ -2289,6 +2298,13 @@ bool pushPacked(Encoder& e, const Step& st, const EmitPlace& p, uint8_t store) {
 }
 STEP(pushi) { return pushPacked(e, st, p, Lay::kStoreInts); }
 STEP(pushf) { return pushPacked(e, st, p, Lay::kStoreFloats); }
+STEP(hpushi) { return pushPacked(e, st, p, Lay::kStoreInts, true); }
+STEP(hpushf) { return pushPacked(e, st, p, Lay::kStoreFloats, true); }
+// A list added to looked at once (steps.cpp's lookadd): its C++, once as the region starts.
+STEP(lookadd) {
+    callStep(e, st, p);
+    return true;
+}
 
 // ---- An object's fields ----
 
@@ -2956,7 +2972,7 @@ constexpr Family kFamilies[] = {
     {"hidxn32u", hidxn32u}, {"hidxnk16s", hidxnk16s}, {"hidxnk16u", hidxnk16u}, {"hidxnk32s", hidxnk32s}, {"hidxnk32u", hidxnk32u}, {"hidxp2h", hidxp2h},
     {"hidxp2i", hidxp2i}, {"hidxp2w", hidxp2w}, {"hidxpb", hidxpb}, {"hidxpf", hidxpf}, {"hidxpi", hidxpi}, {"hidxv", hidxv}, {"hidxw", hidxw},
     {"hidxwk", hidxwk}, {"hiref", hiref}, {"homecopy", homecopy}, {"homelf", homelf}, {"homeli", homeli}, {"homesf", homesf}, {"homesi", homesi},
-    {"hsetbool", hsetbool}, {"hsetf", hsetf}, {"hsetnb16s", hsetnb16s}, {"hsetnb16u", hsetnb16u}, {"hsetnb32s", hsetnb32s}, {"hsetnb32u", hsetnb32u},
+    {"hpushf", hpushf}, {"hpushi", hpushi}, {"hsetbool", hsetbool}, {"hsetf", hsetf}, {"hsetnb16s", hsetnb16s}, {"hsetnb16u", hsetnb16u}, {"hsetnb32s", hsetnb32s}, {"hsetnb32u", hsetnb32u},
     {"hsetni16s", hsetni16s}, {"hsetni16u", hsetni16u}, {"hsetni32s", hsetni32s}, {"hsetni32u", hsetni32u}, {"hsetwb", hsetwb}, {"hsetwi", hsetwi}, {"hsizew", hsizew},
     {"hvalpb", hvalpb}, {"hvalpf", hvalpf}, {"hvalph", hvalph}, {"hvalpi", hvalpi}, {"hvalpw", hvalpw}, {"idxf", idxf},
     {"idxfk", idxfk}, {"idxw", idxw}, {"idxwk", idxwk}, {"inci", inci}, {"inl", inl}, {"inroom", inroom}, {"isent", isent}, {"isnull", isnull}, {"iterf", iterf},
@@ -2966,7 +2982,7 @@ constexpr Family kFamilies[] = {
     {"jngtfk", jngtfk}, {"jngtii", jngtii}, {"jngtik", jngtik}, {"jninst", jninst}, {"jnleff", jnleff}, {"jnlefk", jnlefk}, {"jnleii", jnleii},
     {"jnleik", jnleik}, {"jnltff", jnltff}, {"jnltfk", jnltfk}, {"jnltii", jnltii}, {"jnltik", jnltik}, {"jnseen", jnseen}, {"jtrue", jtrue},
     {"jump", jump}, {"keepl", keepl}, {"leff", leff}, {"lefk", lefk}, {"leii", leii}, {"leik", leik},
-    {"loadf", loadf}, {"loadflag", loadflag}, {"loadi", loadi}, {"lookf", lookf}, {"lookv", lookv}, {"lookw", lookw}, {"loopback", loopback},
+    {"loadf", loadf}, {"loadflag", loadflag}, {"loadi", loadi}, {"lookadd", lookadd}, {"lookf", lookf}, {"lookv", lookv}, {"lookw", lookw}, {"loopback", loopback},
     {"loopbackc", loopbackc}, {"loopbackn", loopbackn}, {"loopeqii", loopeqii}, {"loopeqik", loopeqik}, {"loopgeii", loopgeii}, {"loopgeik", loopgeik},
     {"loopgtii", loopgtii}, {"loopgtik", loopgtik}, {"loopleii", loopleii}, {"loopleik", loopleik}, {"loopltii", loopltii}, {"loopltik", loopltik},
     {"loopneii", loopneii}, {"loopneik", loopneik}, {"ltff", ltff}, {"ltfk", ltfk}, {"ltii", ltii}, {"ltik", ltik}, {"lzcnti", lzcnti},
