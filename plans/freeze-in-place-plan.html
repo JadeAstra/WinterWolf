@@ -1,0 +1,245 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>frozen() in place plan</title>
+<style>
+:root {
+  --bg: #fbfaf7; --surface: #ffffff; --ink: #1d2422; --muted: #5d6763; --line: #dfe3e0;
+  --accent: #1f5fa8; --accent-soft: #e8f0fa; --decide: #a8551f; --decide-soft: #fbefe5;
+  --code-bg: #eef1ef;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --bg: #161a19; --surface: #1d2221; --ink: #e4e9e6; --muted: #9aa5a0; --line: #2e3533;
+    --accent: #7fb2ec; --accent-soft: #1e2a38; --decide: #e7a06b; --decide-soft: #3a2a1f;
+    --code-bg: #262c2a;
+  }
+}
+:root[data-theme="dark"] {
+  --bg: #161a19; --surface: #1d2221; --ink: #e4e9e6; --muted: #9aa5a0; --line: #2e3533;
+  --accent: #7fb2ec; --accent-soft: #1e2a38; --decide: #e7a06b; --decide-soft: #3a2a1f;
+  --code-bg: #262c2a;
+}
+* { box-sizing: border-box; }
+html { scroll-behavior: smooth; }
+body {
+  margin: 0; background: var(--bg); color: var(--ink);
+  font: 16px/1.6 "Segoe UI", system-ui, -apple-system, sans-serif;
+}
+main { max-width: 880px; margin: 0 auto; padding: 40px 16px 80px; }
+h1 { font-size: 1.9rem; line-height: 1.25; margin: 0 0 8px; }
+.lede { color: var(--muted); margin: 0 0 28px; }
+h2 { font-size: 1.3rem; line-height: 1.3; margin: 32px 0 12px; }
+h3 { font-size: 1.05rem; margin: 0 0 8px; }
+p { margin: 0 0 12px; }
+ul { margin: 0 0 12px; padding-left: 22px; }
+li { margin: 4px 0; }
+a { color: var(--accent); }
+code {
+  font: 0.88em/1.4 Consolas, "Cascadia Mono", monospace; background: var(--code-bg);
+  padding: 1px 5px; border-radius: 4px;
+}
+nav {
+  background: var(--surface); border: 1px solid var(--line); border-radius: 10px;
+  padding: 16px 20px; margin: 0 0 8px;
+}
+nav h2 { font-size: 1rem; margin: 0 0 8px; color: var(--muted); }
+nav ul { list-style: none; padding: 0; margin: 0; }
+nav a { text-decoration: none; color: var(--ink); }
+nav a:hover { color: var(--accent); }
+.code { font-weight: 600; color: var(--accent); font-variant-numeric: tabular-nums; margin-right: 6px; }
+section.decision {
+  background: var(--surface); border: 1px solid var(--line); border-radius: 10px;
+  padding: 20px 24px 16px; margin: 0 0 18px;
+}
+.verdict {
+  display: flex; align-items: center; gap: 14px; background: var(--decide-soft);
+  border: 1px dashed var(--decide); border-radius: 6px; padding: 10px 14px; margin-top: 12px;
+}
+.label { font-size: 0.78rem; font-weight: 700; letter-spacing: 0.06em; text-transform: uppercase; }
+.verdict .label { color: var(--decide); white-space: nowrap; }
+.verdict .blank { flex: 1; border-bottom: 1px solid var(--decide); height: 1.2em; opacity: 0.6; }
+.verdict .note { font-size: 0.92rem; }
+.verdict.decided { border-style: solid; align-items: flex-start; }
+.verdict.decided .label { padding-top: 2px; }
+.table { overflow-x: auto; margin: 4px 0 18px; }
+table { border-collapse: collapse; width: 100%; font-size: 0.93rem; }
+th, td { text-align: left; vertical-align: top; padding: 8px 10px; border-top: 1px solid var(--line); }
+th { color: var(--muted); font-weight: 600; border-top: none; border-bottom: 2px solid var(--line); }
+td.part { white-space: nowrap; color: var(--muted); }
+td.when { min-width: 9em; }
+.note { color: var(--muted); font-size: 0.93rem; }
+@media (max-width: 600px) {
+  main { padding-top: 24px; }
+  h1 { font-size: 1.5rem; }
+  section.decision { padding: 14px 14px 10px; }
+}
+h4 { font-size: 1rem; margin: 18px 0 8px; }
+h5 { font-size: 0.95rem; margin: 14px 0 6px; }
+section.source { border-top: 2px solid var(--line); margin-top: 48px; padding-top: 8px; }
+.from { color: var(--muted); font-size: 0.9rem; margin: 0 0 16px; }
+pre { background: var(--code-bg); padding: 10px 12px; border-radius: 6px; overflow-x: auto; }
+pre code { background: none; padding: 0; }
+td.num, th.num { text-align: right; white-space: nowrap; font-variant-numeric: tabular-nums; }
+</style>
+<body>
+<main>
+<h1>Plan: <code>frozen()</code> in place where nothing else can see the list</h1>
+<p class="lede">Written 2026-12-09 at the user's word ("write the plan for the compiler rule"), after asking why freezing a list in place is safe in std for BigInt and not for lists in general, and whether <code>run { }</code> could build a list frozen at once. Nothing in the language changes: <code>x.frozen()</code> means what it means now. Where the compiler can prove that nothing but the code freezing it can ever see the list again, the list itself becomes the frozen one instead of a copy.</p>
+
+<nav>
+<h2>Contents</h2>
+<ul>
+<li><a href="#fp-why">Why: the copy BigInt makes at every result</a></li>
+<li><a href="#fp-safe">When freezing in place is safe</a></li>
+<li><a href="#fp-rule">The rule the checker proves</a></li>
+<li><a href="#fp-examples">Examples</a></li>
+<li><a href="#fp-run">The runtime and native code</a></li>
+<li><a href="#fp-questions">Questions</a></li>
+<li><a href="#fp-parts">Parts</a></li>
+<li><a href="#fp-tests">Tests and gate</a></li>
+</ul>
+</nav>
+
+<h2 id="fp-why">Why: the copy BigInt makes at every result</h2>
+<p><code>BigInt</code> keeps its digits as a <code>FrozenList&lt;int&gt;</code>. Each operation (<code>__bigAddMag</code> and the others in <code>src/std/bigint.ww</code>) builds a new <code>List&lt;int&gt;</code>, and the constructor makes it a frozen copy (<code>mag.frozen()</code>, <code>VM::frozenCopy</code>). Nothing else ever holds the list built, so the copy is pure waste. A profile of a 19-digit add (about 400 ns) gave the copy 11% and the garbage collector 16%, part of it the copies.</p>
+<p>The experiment (2026-12-09, not committed; <code>scratchpad/bigint-freeze.patch</code>): a std-internal native that sets the list's frozen flag where the caller says it made the list itself, used by add alone. On the AMD computer, best of 5 &times; 1 million adds, three rounds:</p>
+<div class="table"><table>
+<tr><th></th><th class="num">main</th><th class="num">frozen in place</th><th class="num">faster</th></tr>
+<tr><td>180-digit add</td><td class="num">689&ndash;726 ns</td><td class="num">437&ndash;456 ns</td><td class="num">about 37%</td></tr>
+<tr><td>19-digit add</td><td class="num">514&ndash;533 ns</td><td class="num">408&ndash;415 ns</td><td class="num">about 20%</td></tr>
+</table></div>
+<p>That native rests on std's care: a caller that passed a list someone else held would break the promises below. The rule in this plan rests on proof instead, and serves every program, not std alone.</p>
+
+<h2 id="fp-safe">When freezing in place is safe</h2>
+<p>A frozen list (D26, <code>VM::frozenCopy</code>) promises four things:</p>
+<ol>
+<li><b>Nobody may change it, ever</b>, whoever held it before. Every write checks the frozen flag, in the VM (<code>guardWrite</code>) and in native code (<code>steps.cpp</code>, <code>steps_x64.cpp</code>, <code>steps_arm64.cpp</code>).</li>
+<li><b>It is frozen all the way down</b>: the lists, maps and sets in it are frozen copies too, and its type says so (8.2e: <code>FrozenList&lt;FrozenList&lt;int&gt;&gt;</code>).</li>
+<li><b>It is a map key where all it holds is</b> (<code>frozen</code> 1, hashed by what it holds), else 2.</li>
+<li><b>It never becomes frozen while in use.</b> A copy is new, so native code that takes hold of a list to write it in a loop checks "not frozen" once, as it takes hold (<code>steps.cpp</code> around 3199: <code>h[2] = count</code> only where the list may be changed).</li>
+</ol>
+<p>Freezing in place keeps all four only when the freeze is <b>the list's last moment as a changeable list</b>:</p>
+<ul>
+<li><b>The only reference.</b> It is not in a field or another collection, not caught by a lambda, not given to another thread or to code that may keep it. Otherwise another holder's <code>List&lt;T&gt;</code>, changeable by its type since D193, would throw on a write its type allows: the hole D193 to D195 closed.</li>
+<li><b>Nothing writes it after.</b> The code that built it does not change it again (and native code holding it has let go: promise 4).</li>
+<li><b>What it holds is plain or frozen already</b>: int, float, bool, char, byte, string, a value type of those, or a frozen collection. Otherwise its lists inside would stay changeable under a list marked a key: promise 2 and 3 broken, a map's hashing corrupted. Where they are not, <code>frozen()</code> copies as it does now.</li>
+</ul>
+
+<h2 id="fp-rule">The rule the checker proves</h2>
+<p>The checker (<code>src/checker.cpp</code>), which knows each local, its type and every use, marks the <code>frozen()</code> calls it can prove; it hands them to the compiler as a set of calls, as it hands over list literals' types (<code>literalTypes</code>). The compiler makes a marked call freeze in place; every other <code>frozen()</code> is compiled as now. A call is marked in two cases.</p>
+<h3>A. A new list, frozen at once</h3>
+<p><code>E.frozen()</code> where <code>E</code> makes a new list that nothing else holds:</p>
+<ul>
+<li>a list literal: <code>[1, 2, 3].frozen()</code>;</li>
+<li><code>List()</code> and <code>List(n) { ... }</code>;</li>
+<li>a std call known to give a new list and keep none of it (a list kept in std, reviewed once): <code>map</code>, <code>filter</code>, <code>mapNotNull</code>, <code>flatMap</code>, <code>sorted</code>, <code>sortedBy</code>, <code>reversed</code>, <code>toList</code>, <code>take</code>, <code>drop</code>, <code>zip</code>, <code>chunked</code>, <code>windowed</code>, <code>split</code> and the like.</li>
+</ul>
+<h3>B. A local list, frozen at its last use</h3>
+<p><code>v.frozen()</code> where <code>v</code> is a local (<code>val</code> or <code>var</code>) and all of these hold:</p>
+<ol>
+<li><b>Made new:</b> its only value is from case A's list (a literal, <code>List()</code>, a known std call). A <code>var</code> assigned again anywhere is refused.</li>
+<li><b>Only the list's own operations:</b> every use is <code>v</code> as the receiver of a list method that keeps nothing of it (<code>add</code>, <code>addAll</code> (of another list into <code>v</code>), <code>set</code>, <code>v[i]</code>, <code>v[i] = x</code>, <code>removeAt</code>, <code>removeLast</code>, <code>clear</code>, <code>sort</code>, <code>sortBy</code>, <code>reverse</code>, <code>fill</code>, <code>replaceAll</code>, <code>contains</code>, <code>indexOf</code>, <code>size</code>, <code>isEmpty</code>, <code>join</code>, <code>v.indices</code>), or <code>for (x in v)</code>. Every std list method is such today: none gives a live view of the list (only a map's <code>keys</code>, <code>values</code> and <code>entries</code> are live views, D77).</li>
+<li><b>Never let out:</b> <code>v</code> is never assigned to anything (<code>val w = v</code>, a field, an item of a collection), passed as an argument (to anything, <code>addAll(v)</code> on another list included), returned other than as <code>v.frozen()</code>, captured by a lambda or local function that is not inlined, or used in a <code>task</code>, <code>thread</code> or parallel section. Uses inside an inlined lambda (<code>run</code>, <code>with</code>, <code>also</code>, inline <code>forEach</code>) count as the function's own.</li>
+<li><b>The last use on every path:</b> no use of <code>v</code> follows the call in its block, and the call is not inside a loop or a lambda that does not also hold <code>v</code>'s declaration (a loop would come back to a frozen <code>v</code>). Read textually: in <code>v.frozen() === v</code> the second <code>v</code> follows, and the call is refused.</li>
+<li><b>Items plain or frozen</b> by its type (as above); for <code>any</code> and the like, looked at when it runs (below).</li>
+</ol>
+<p>Where any check fails the call is a copy, as now: a mistake in the rule can cost the copy, never the promises, so long as the rule only marks calls it has proved.</p>
+
+<h2 id="fp-examples">Examples</h2>
+<pre><code>// Frozen in place: built, then frozen at its last use (case B).
+fun digits(n : int) : FrozenList&lt;int&gt; {
+  val out : List&lt;int&gt; = []
+  var x = n
+  while (x &gt; 0) { out.add(x % 10); x /= 10 }
+  return out.frozen()
+}
+
+// The same in a run block (the user's question): out exists only inside it.
+val table : FrozenList&lt;int&gt; = run {
+  val out : List&lt;int&gt; = []
+  for (i in 0 until 256) { out.add(crc(i)) }
+  out.frozen()
+}
+
+// Frozen in place: new lists frozen at once (case A).
+val names = ["Monday", "Tuesday"].frozen()
+val squares = xs.map { it * it }.frozen()
+
+// Copies, as now:
+val kept = out              // let out: kept may change it later
+val f = out.frozen()
+
+cache.add(out)              // let out into a collection
+val g = out.frozen()
+
+for (row in rows) { val h = out.frozen() }   // in a loop: the next round meets a frozen out
+
+val nested = [[1, 2], [3]].frozen()          // lists inside: a copy freezes them too (case A refuses)</code></pre>
+<p>BigInt then needs no native of its own: each builder ends <code>return out.frozen()</code>, frozen in place by case B, and the constructor's <code>mag.frozen()</code> is given the same list back (<code>frozenCopy</code> returns a list already frozen as it is). The <code>own</code> flag and <code>__freezeOwnInts</code> of the experiment are not needed.</p>
+
+<h2 id="fp-run">The runtime and native code</h2>
+<ul>
+<li><b>How a marked call runs:</b> an internal method on lists, <code>__frozenHere()</code> (<code>src/stdlib.cpp</code>, beside <code>frozen</code>): where the list is packed with plain items (ints, floats, bools, bytes, chars) it sets <code>frozen = 1</code> and gives the list back, at once; where its items are objects it looks at them as <code>frozenCopy</code> does: strings and frozen collections leave it in place, <code>frozen</code> 1 or 2 as <code>stableKey</code> says; any changeable list, map or set in it, and it does what <code>frozenCopy</code> does (a copy). Its type info as <code>frozenCopy</code> gives it (<code>frozenArgs</code>, which for plain items is the type as it is).</li>
+<li><b>No new instruction.</b> The compiler calls the method where the checker marked the call: no bytecode format change, kept programs and units unchanged in form (each compiles its own marks).</li>
+<li><b>Native code:</b> a list a region holds for writing (promise 4) is written back and let go before the call, as at any method call the region does not know; the call is then one the region makes like <code>frozen()</code> today. To be checked in part 3: that no region writes back a held list's count or items after a call (the "written back per loop" of 2026-11-12's pixels in place) where the call could be <code>__frozenHere</code>; and a native step for it (set the flag where packed with plain items, the VM's otherwise), so a region does not leave for it.</li>
+<li><b>Every way the same:</b> script, kept, units, compiled, built program: the mark is made by the checker wherever the code is compiled, so all give the same lists. Snippy's code is untouched (its lists are its own).</li>
+</ul>
+
+<h2 id="fp-questions">Questions</h2>
+
+<section class="decision" id="fp-q1">
+<h3><span class="code">Q1</span>Lists only, or maps and sets too?</h3>
+<p>The same rule fits <code>Map</code> and <code>Set</code> (a map's <code>keys</code>, <code>values</code> and <code>entries</code> are live views of it, so they count as letting it out). Recommended: lists first, as BigInt and most frozen tables are lists; maps and sets in a later part once the list rule has run in the suite, with the same tests. Reason: one kind first halves what can go wrong at once, and the gain measured is for lists.</p>
+<div class="verdict"><span class="label">Decide</span><span class="blank"></span></div>
+</section>
+
+<section class="decision" id="fp-q2">
+<h3><span class="code">Q2</span>An internal method, or an instruction of its own?</h3>
+<p>Recommended: the internal method <code>__frozenHere()</code>. Reason: what it saves is a copy of n items; one method call is small beside it, and a new instruction means a bytecode format change, the eight places a new instruction goes (the typed instruction checklist) and its own native step on two architectures.</p>
+<div class="verdict"><span class="label">Decide</span><span class="blank"></span></div>
+</section>
+
+<section class="decision" id="fp-q3">
+<h3><span class="code">Q3</span>Items whose type is <code>any</code> or a class: refused by the checker, or looked at when it runs?</h3>
+<p>Recommended: looked at when it runs (copy where a changeable collection is found). Reason: a <code>List&lt;any?&gt;</code> of numbers and strings, common in JSON and Snippy-facing code, still gains; the look is the same walk <code>frozenCopy</code> already makes, without the copy.</p>
+<div class="verdict"><span class="label">Decide</span><span class="blank"></span></div>
+</section>
+
+<section class="decision" id="fp-q4">
+<h3><span class="code">Q4</span>A program's own functions that return a new list?</h3>
+<p><code>myBuilder().frozen()</code>, where <code>myBuilder</code> builds and returns a list it keeps nothing of. Proving that needs a summary of each function ("returns a new list it let nothing else hold") carried between files and units. Recommended: not now. Reason: such a function can end with <code>return out.frozen()</code> itself (case B), which is what BigInt does; a summary across units is a larger piece of work, kept for when a measurement asks for it.</p>
+<div class="verdict"><span class="label">Decide</span><span class="blank"></span></div>
+</section>
+
+<section class="decision" id="fp-q5">
+<h3><span class="code">Q5</span>Can a program see which <code>frozen()</code> calls were made in place?</h3>
+<p>Recommended: <code>ww check --explain-frozen</code> (or a line in <code>ww dis</code>) listing each <code>frozen()</code> and whether it is in place, and for one that is not, the first check it failed. Reason: a speed that depends on a proof should be visible where it is lost, as <code>WW_NATIVE</code> reports say where native code leaves; and the tests need it to check the rule both ways.</p>
+<div class="verdict"><span class="label">Decide</span><span class="blank"></span></div>
+</section>
+
+<h2 id="fp-parts">Parts</h2>
+<div class="table"><table>
+<tr><th>Part</th><th>What</th><th>Done when</th></tr>
+<tr><td class="part">1</td><td>The checker's rule, cases A and B, for lists; the set of marked calls given to the compiler; the report of Q5.</td><td>The report gives the expected answer for every example above and for each refusal test (part 4), with the reason.</td></tr>
+<tr><td class="part">2</td><td><code>__frozenHere()</code> in the runtime; the compiler calling it at marked calls.</td><td>The suite passes as it is (nothing seen to change), every way and under the stress settings.</td></tr>
+<tr><td class="part">3</td><td>Native code: held lists let go before the call (checked in <code>regions.cpp</code>); a native step for <code>__frozenHere</code>, x86-64 and ARM64.</td><td>No region writes a list after it was frozen in place (a test that would see it, part 4); regions no longer leave at the call.</td></tr>
+<tr><td class="part">4</td><td>Tests (below); BigInt's builders end <code>return out.frozen()</code>; std's frozen tables left as they are (case A takes them).</td><td>The gate below.</td></tr>
+<tr><td class="part">5</td><td>Maps and sets, if Q1 says so.</td><td>As parts 1 to 4 for them.</td></tr>
+</table></div>
+<p class="note">Docs: <code>docs/language.md</code> on <code>frozen()</code> gains one sentence ("where nothing else can see the list, it may become the frozen list itself, with no copy; what you can observe is the same"); outstanding.html and plans-and-gaps.html as each part lands. A version per part from the version master.</p>
+
+<h2 id="fp-tests">Tests and gate</h2>
+<ul>
+<li><b>In place, and right:</b> each example above gives a list that is <code>is FrozenList</code>, refuses a write, holds what was built, works as a map key where its items do; the report says in place.</li>
+<li><b>Refused, and still a copy:</b> one test per check: an alias kept (<code>val w = out</code>: <code>w</code> still takes a write after <code>out.frozen()</code>), a field, an item of another list, an argument, a lambda that is not inlined, a <code>task</code>, a later use, a loop, a <code>var</code> assigned again, nested lists (the inner lists frozen copies, the outer a key).</li>
+<li><b>When it runs:</b> a <code>List&lt;any?&gt;</code> with only numbers and strings frozen in place; one with a changeable list in it copied (Q3).</li>
+<li><b>Native code:</b> a function that builds a list in a loop native code runs, then freezes it, then (in a way the checker refuses) would write it: the write throws; and the in-place one under <code>WW_NATIVE</code> off and on alike.</li>
+<li><b>Every way:</b> script, kept, units, compiled, program; the GC and thread stress settings; ASan once at the end (the flag set on a list the collector may be walking).</li>
+<li><b>Gate:</b> BigInt add as in the experiment, 180-digit about 35% faster and 19-digit about 20% (within the noise of those three rounds), the BigInt and Complex tests unchanged; and no bench in <code>bench/</code> slower than its noise, timed A/B quietly against the commit before.</li>
+</ul>
+</main>
+</body>
+</html>
