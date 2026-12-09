@@ -28,6 +28,9 @@ extern const char __ww_part_wwp[] __attribute__((weak, visibility("hidden")));
 extern const char __ww_part_wwy[] __attribute__((weak, visibility("hidden")));
 extern const char __ww_part_wwm[] __attribute__((weak, visibility("hidden")));
 extern const char __ww_part_wwn[] __attribute__((weak, visibility("hidden")));
+extern const char __ww_part_wwf[] __attribute__((weak, visibility("hidden")));
+extern const char __ww_part_wwg[] __attribute__((weak, visibility("hidden")));
+extern const char __ww_part_wwh[] __attribute__((weak, visibility("hidden")));
 extern const char __ww_part_wwc[] __attribute__((weak, visibility("hidden")));
 extern const char __ww_parts_end[] __attribute__((weak, visibility("hidden")));
 }
@@ -42,6 +45,9 @@ const char* partStart(const std::string& name) {
     if (name == ".wwy") return __ww_part_wwy;
     if (name == ".wwm") return __ww_part_wwm;
     if (name == ".wwn") return __ww_part_wwn;
+    if (name == ".wwf") return __ww_part_wwf;
+    if (name == ".wwg") return __ww_part_wwg;
+    if (name == ".wwh") return __ww_part_wwh;
     if (name == ".wwc") return __ww_part_wwc;
     return nullptr;
 }
@@ -310,6 +316,11 @@ bool tensorCodePresent() { return sectionPresent(".wwm"); }
 bool webpCodePresent() { return sectionPresent(".wwp"); }
 bool characterNamesPresent() { return sectionPresent(".wwn"); }
 bool cryptoCodePresent() { return sectionPresent(".wwy"); }
+int foreignCallbackSlotsPresent() {
+    if (!sectionPresent(".wwf")) return 0;
+    if (!sectionPresent(".wwg")) return 256;
+    return sectionPresent(".wwh") ? 1024 : 512;
+}
 
 bool compilerCodePresent() {
     // A built program without the compiler side has no ww command either; the window's proof

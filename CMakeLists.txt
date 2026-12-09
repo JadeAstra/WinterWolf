@@ -3,7 +3,7 @@ cmake_minimum_required(VERSION 3.20)
 # M3.5 is 0.3.5, M4 is 0.4.0, M5 is 0.5.0, M6 is 0.6.0, M6.5 is 0.6.5, M6.6 is 0.6.6, M6.6.2 is
 # 0.6.6.2, M6.7 is 0.6.7, M7 is 0.7.0, M8 is 0.8.0, M9.5 (native code, plans/native-plan.html) is 0.9.5.
 # Between milestones each minor build counts up after it (the user, 2026-11-17): 0.9.5001, 0.9.5002...
-project(WinterWolf VERSION 0.9.5242 LANGUAGES CXX)
+project(WinterWolf VERSION 0.9.50243 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -92,6 +92,12 @@ endif()
 add_library(ww_tensor OBJECT src/tensor.cpp)
 add_library(ww_webp OBJECT src/webp.cpp)
 add_library(ww_names OBJECT src/unicode_names.cpp)
+# ForeignCallback's trampolines (projects-needs plan, part 5): slots 0-255, 256-511 and 512-1023, a built
+# program keeping those its ForeignCallback.slots asks for, none where it makes no callback.
+foreach(part 1 2 3)
+  add_library(ww_slots${part} OBJECT src/foreign_slots.cpp)
+  target_compile_definitions(ww_slots${part} PRIVATE WW_SLOTS_PART=${part})
+endforeach()
 add_library(ww_crypto OBJECT
   src/crypto/common.cpp
   src/crypto/sha2.cpp
@@ -142,7 +148,7 @@ add_library(ww_compiler OBJECT
   src/doc.cpp
   src/native/x64_check.cpp
 )
-set(WW_PARTS ww ww_core ww_tensor ww_webp ww_names ww_crypto ww_window ww_compiler ww_proof ww_proof_plain)
+set(WW_PARTS ww ww_core ww_tensor ww_webp ww_names ww_slots1 ww_slots2 ww_slots3 ww_crypto ww_window ww_compiler ww_proof ww_proof_plain)
 # Jade's windows on Linux (plans/linux-gui-plan.html): Wayland, talked to directly, as Win32 is on
 # Windows. ww is linked with none of the system's libraries for it (wayland-client, wayland-egl,
 # EGL, xkbcommon): src/jade/platform_linux.cpp opens them as the first window is made, so ww runs
@@ -266,7 +272,7 @@ endif()
 if(ww_leave_out_here)
   add_executable(ww_leave_out cmake/leave_out.cpp)
   set_target_properties(ww_leave_out PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/proof")
-  foreach(run "ww_tensor|.wwm;ww_webp|.wwp;ww_names|.wwn;ww_crypto|.wwy;ww_window|.wwt" "ww_compiler|.wwc")
+  foreach(run "ww_tensor|.wwm;ww_webp|.wwp;ww_names|.wwn;ww_slots1|.wwf;ww_slots2|.wwg;ww_slots3|.wwh;ww_crypto|.wwy;ww_window|.wwt" "ww_compiler|.wwc")
     set(made)
     set(kept)
     set(arguments)
@@ -301,7 +307,7 @@ if(ww_leave_out_here)
     list(APPEND WW_PART_OBJECTS ${made})
   endforeach()
 else()
-  foreach(part ww_tensor ww_webp ww_names ww_crypto ww_window ww_compiler)
+  foreach(part ww_tensor ww_webp ww_names ww_slots1 ww_slots2 ww_slots3 ww_crypto ww_window ww_compiler)
     list(APPEND WW_PART_OBJECTS $<TARGET_OBJECTS:${part}>)
   endforeach()
 endif()
@@ -317,7 +323,8 @@ endif()
 # (which the core calls only when the window's section is there) standing in. Either fails to
 # link if anything kept names what is left out. Neither is shipped.
 add_executable(ww_proof src/proof_main.cpp $<TARGET_OBJECTS:ww_core> $<TARGET_OBJECTS:ww_tensor> $<TARGET_OBJECTS:ww_webp>
-               $<TARGET_OBJECTS:ww_names> $<TARGET_OBJECTS:ww_crypto> $<TARGET_OBJECTS:ww_window>)
+               $<TARGET_OBJECTS:ww_names> $<TARGET_OBJECTS:ww_slots1>
+               $<TARGET_OBJECTS:ww_slots2> $<TARGET_OBJECTS:ww_slots3> $<TARGET_OBJECTS:ww_crypto> $<TARGET_OBJECTS:ww_window>)
 add_executable(ww_proof_plain src/proof_main.cpp src/parts_absent.cpp src/window_absent.cpp $<TARGET_OBJECTS:ww_core>)
 foreach(proof ww_proof ww_proof_plain)
   set_target_properties(${proof} PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/proof")

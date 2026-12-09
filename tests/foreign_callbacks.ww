@@ -1,0 +1,219 @@
+// Foreign callbacks (ForeignCallback; the projects' needs plan, part 5, JadeProbe's acceptance tests):
+// the C library's qsort sorting native memory with a WinterWolf comparator; EnumWindows counting
+// windows and stopped part way by a false (Windows; bsearch on Linux); an error thrown in a body
+// reported at the edge and the callback giving 0; close() and a new callback taking its slot; and
+// a callback arriving on a thread that is in no foreign call (a console handler's, a signal's, a
+// thread the foreign code started) ending the program with a message naming it. Refused in a
+// sandbox.
+//
+// Safe whatever goes wrong: every program it starts runs only the part its arguments name, with
+// WW_FOREIGN_CALLBACKS_CHILD set, ends by itself within 30 seconds, and is held to limits. Run by
+// ww itself; a built program, started alone, has no ww to ask, and says what ww says.
+val windows = System.os == OperatingSystem.windows
+val crt = Library(windows ? "msvcrt" : "libc.so.6")
+val command = Process.currentCommand()
+val child = Program.environment["WW_FOREIGN_CALLBACKS_CHILD"] != null
+val role = Program.arguments.isEmpty() ? "" : Program.arguments[0]
+fun said(text : string) {
+  println(text)
+  flush()
+}
+
+// Numbers in native memory, 8 bytes each, and back.
+fun memoryOf(values : view List<int>) : Memory {
+  val m = Memory(8 * values.size)
+  for (i in 0 ..< values.size) { m.putInt64(8 * i, values[i]) }
+  return m
+}
+fun listOf(m : Memory) : List<int> {
+  val out : List<int> = []
+  for (i in 0 ..< m.size / 8) { out.add(m.int64(8 * i)) }
+  return out
+}
+val qsort = crt.function("qsort", [CType.pointer, CType.int64, CType.int64, CType.pointer])
+
+if (child) {
+  when (role) {
+    // A handler the system calls on a thread of its own: Ctrl-Break's on Windows, SIGTERM's on Linux.
+    "handler" -> {
+      val handler = ForeignCallback([CType.uint32], CType.int32) { kind -> 1 }
+      if (windows) {
+        Library("kernel32").function("SetConsoleCtrlHandler", [CType.pointer, CType.int32], CType.int32).call(handler, 1)
+      } else {
+        crt.function("signal", [CType.int32, CType.pointer], CType.pointer).call(15, handler)
+      }
+      said("ready")
+      Thread.sleep(30.seconds)
+    }
+    // A thread the foreign code starts at a callback.
+    "thread" -> {
+      val start = ForeignCallback([CType.pointer], CType.pointer) { given -> 0 }
+      if (windows) {
+        Library("kernel32").function("CreateThread", [CType.pointer, CType.int64, CType.pointer, CType.pointer, CType.uint32, CType.pointer], CType.pointer)
+          .call(null, 0, start, null, 0, null)
+      } else {
+        Memory(8).use { id -> crt.function("pthread_create", [CType.pointer, CType.pointer, CType.pointer, CType.pointer], CType.int32).call(id, null, start, null) }
+      }
+      Thread.sleep(30.seconds)
+    }
+    // A body's error with no Program.onUncaughtError: reported, the sort goes on, the exit code 70.
+    "throws" -> {
+      val numbers = memoryOf([3, 1, 2])
+      val failing = ForeignCallback([CType.pointer, CType.pointer], CType.int32) { a, b -> throw IllegalStateException("a body's own error") }
+      qsort.call(numbers, 3, 8, failing)
+      said("the sort returned")
+    }
+    // exit() in a body: the program ends there, its exit hooks run first.
+    "exits" -> {
+      Program.onExit { said("hook ran") }
+      val numbers = memoryOf([3, 1, 2])
+      val leaving = ForeignCallback([CType.pointer, CType.pointer], CType.int32) { a, b ->
+        exit(4)
+        0
+      }
+      qsort.call(numbers, 3, 8, leaving)
+      said("not here")
+    }
+  }
+} else {
+  // qsort with a comparator in WinterWolf: each pointer it is given is a place in the memory.
+  val numbers = memoryOf([5, -3, 99, 0, 42, -1000, 7, 7])
+  var compared = 0
+  val byValue = ForeignCallback([CType.pointer, CType.pointer], CType.int32) { a, b ->
+    compared++
+    val x = numbers.int64(a - numbers.address)
+    val y = numbers.int64(b - numbers.address)
+    x < y ? -1 : x > y ? 1 : 0
+  }
+  println(byValue, byValue.isOpen)   // expect: ForeignCallback(pointer, pointer -> int32) true
+  qsort.call(numbers, 8, 8, byValue)
+  println(listOf(numbers), compared > 0)   // expect: [-1000, -3, 0, 5, 7, 7, 42, 99] true
+  // Descending, with a bool's and a method's forms of the body.
+  fun descending(a : int, b : int) : int => numbers.int64(b - numbers.address) - numbers.int64(a - numbers.address)
+  ForeignCallback([CType.pointer, CType.pointer], CType.int32, descending).use { down ->
+    qsort.call(numbers, 8, 8, down)
+  }
+  println(listOf(numbers))   // expect: [99, 42, 7, 7, 5, 0, -3, -1000]
+
+  // A second API, stopped part way by the body's false: every window, then only the first three.
+  if (windows) {
+    val enumWindows = Library("user32").function("EnumWindows", [CType.pointer, CType.int64], CType.int32)
+    var all = 0
+    val counting = ForeignCallback([CType.pointer, CType.int64], CType.int32) { window, given -> all++; true }
+    enumWindows.call(counting, 0)
+    var some = 0
+    val stopping = ForeignCallback([CType.pointer, CType.int64], CType.int32) { window, given ->
+      some++
+      given == 77 and some < 3
+    }
+    val went = enumWindows.call(stopping, 77)
+    println(all > 0, all >= 3 ? some == 3 and went == 0 : some == all)
+    counting.close()
+    stopping.close()
+  } else {
+    // bsearch, its comparator told the key: found where the body says so.
+    val keys = memoryOf([10, 20, 30, 40, 50])
+    val key = memoryOf([40])
+    var looked = 0
+    val byKey = ForeignCallback([CType.pointer, CType.pointer], CType.int32) { k, item ->
+      looked++
+      val x = key.int64(0)
+      val y = keys.int64(item - keys.address)
+      x < y ? -1 : x > y ? 1 : 0
+    }
+    val found = crt.function("bsearch", [CType.pointer, CType.pointer, CType.int64, CType.int64, CType.pointer], CType.pointer).call(key, keys, 5, 8, byKey)
+    println(looked > 0, found - keys.address == 24)
+    byKey.close()
+  }
+  // expect: true true
+
+  // An error a body does not catch goes to Program.onUncaughtError, not into C's frames; the
+  // callback gives 0 and the sort goes on.
+  var reported = 0
+  var message = ""
+  Program.onUncaughtError = { e ->
+    reported++
+    message = e.message ?: ""
+  }
+  val failing = ForeignCallback([CType.pointer, CType.pointer], CType.int32) { a, b -> throw IllegalStateException("thrown in a body") }
+  qsort.call(numbers, 8, 8, failing)
+  println(reported > 0, message)   // expect: true thrown in a body
+  failing.close()
+  // A body giving something that is no number: reported the same way.
+  val wrong = ForeignCallback([CType.pointer, CType.pointer], CType.int32) { a, b -> "text" }
+  qsort.call(numbers, 2, 8, wrong)
+  println(message)   // expect: a foreign callback's body gives a number, a bool or nothing, not a value of type string
+  wrong.close()
+
+  // close(), and a new callback taking the slot it left: the same address.
+  byValue.close()
+  println(byValue.isOpen, byValue)   // expect: false ForeignCallback(pointer, pointer -> int32)
+  try { byValue.address } catch (e : IllegalStateException) { println(e.message) }   // expect: the foreign callback has been closed
+  byValue.close()   // twice: nothing
+  val first = ForeignCallback([CType.int64], CType.int64) { n -> n + 1 }
+  val firstAddress = first.address
+  first.close()
+  val second = ForeignCallback([CType.int64], CType.int64) { n -> n + 2 }
+  println(second.address == firstAddress)   // expect: true
+  second.close()
+
+  // As many open as ForeignCallback.slots allows, and the message past it.
+  val open : List<ForeignCallback> = []
+  try {
+    for (i in 0 ..< 300) { open.add(ForeignCallback([], CType.int32) { 0 }) }
+  } catch (e : IllegalStateException) {
+    println(open.size, e.message)
+  }
+  // expect: 256 256 foreign callbacks are open at once, as many as ForeignCallback.slots allows: close one, or write `ForeignCallback.slots = 512` in the program's code
+  ForeignCallback.slots = 512
+  open.add(ForeignCallback([], CType.int32) { 0 })
+  println(open.size)   // expect: 257
+  for (c in open) { c.close() }
+  ForeignCallback.slots = 256
+
+  // Wrong ones refused as they are made.
+  try { ForeignCallback([CType.utf8String]) { s -> 0 } } catch (e : IllegalArgumentException) { println(e.message) }   // expect: a foreign callback takes numbers and pointers, not utf8String
+  try { ForeignCallback([CType.int32, CType.int32]) { a -> 0 } } catch (e : IllegalArgumentException) { println(e.message) }   // expect: the callback's body takes 1 argument, and it is given 2 arguments
+  try {
+    ForeignCallback.slots = 300
+    ForeignCallback([]) { 0 }
+  } catch (e : IllegalArgumentException) {
+    println(e.message)
+  }
+  // expect: ForeignCallback.slots is 256, 512 or 1024, not 300
+  ForeignCallback.slots = 256
+  try {
+    Sandbox.run { ForeignCallback([]) { 0 } }
+  } catch (e : Exception) {
+    println(e.message)
+  }
+  // expect: a sandbox does not make foreign callbacks: it reaches past the sandbox
+
+  // Called where it may not be: the program ends with a message naming the callback.
+  if (command.size < 2 or FilePath(command[0]).nameWithoutExtension != "ww") {
+    println("handler: ended, named")
+    println("thread: ended, named")
+    println("throws: reported, the sort returned, code 70")
+    println("exits: hook ran, code 4")
+  } else {
+    val marked = {"WW_FOREIGN_CALLBACKS_CHILD": "1"}
+    val limits = ProcessLimits(memory = 1024 * 1024 * 1024, processes = 4)
+    fun ended(name : string, code : int?, error : string) {
+      val named = error.contains("the foreign callback made at ") and error.contains("foreign_callbacks.ww:") and
+                  error.contains("was called on a thread that is in no foreign call made from WinterWolf")
+      println("$name:", code == 70 ? "ended," : "code $code,", named ? "named" : error)
+    }
+    val handled = Process(command + ["handler"], environment = marked, limits = limits, stoppable = true)
+    handled.output.readLine()
+    handled.stop()
+    val handledCode = handled.waitFor(20.seconds)
+    ended("handler", handledCode, handled.error.readText())   // expect: handler: ended, named
+    val started = Process.run(command + ["thread"], environment = marked, limits = limits, timeout = 60.seconds)
+    ended("thread", started.exitCode, started.error)   // expect: thread: ended, named
+    val threw = Process.run(command + ["throws"], environment = marked, limits = limits, timeout = 60.seconds)
+    val shown = threw.error.contains("a body's own error") and threw.error.contains("in the foreign callback made at ")
+    println("throws:", shown ? "reported," : threw.error, threw.output.trim() + ",", "code ${threw.exitCode}")   // expect: throws: reported, the sort returned, code 70
+    val exited = Process.run(command + ["exits"], environment = marked, limits = limits, timeout = 60.seconds)
+    println("exits:", exited.output.trim() + ",", "code ${exited.exitCode}")   // expect: exits: hook ran, code 4
+  }
+}

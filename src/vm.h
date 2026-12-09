@@ -1043,6 +1043,8 @@ public:
     // as an uncaught error's are shown, leaving out the error's own constructors (the innermost
     // calls whose receiver is the object being made), as Java's fillInStackTrace does.
     Value stackHere();
+    // The calls under way, innermost first, as an uncaught error's are shown ("at f (where.ww:12)").
+    std::vector<std::string> callsHere() const { return captureTrace(); }
     // The calls under way from frame `top` down, kept with no text made, and that text when it is
     // read: every call, or the calls in Snippy files only (vm.cpp).
     Value rawTrace(int top);
@@ -1334,6 +1336,9 @@ public:
     // Runs them, where there are any, on this thread (the main thread at the program's end, or the one
     // that called exit()): the exit code to end with, given the one it would have.
     int runExitHooks(int code);
+    // The bodies of this VM's ForeignCallbacks, by their slots (foreign.cpp; the projects' needs plan,
+    // part 5): null where it has none open.
+    std::vector<Value> callbackBodies;
     // An error nobody caught was reported, in a thread or a job, with no handler to take it: the
     // program's exit code is then 70, however the rest of it ends.
     bool uncaughtReported = false;
@@ -2116,6 +2121,7 @@ void registerBits(VM& vm);     // bits_api.cpp: what BitReader, HuffmanTable, in
 void registerXml(VM& vm);      // xml_scan.cpp: what Xml.scan is built on (M9/M10)
 void registerRegex(VM& vm);    // regex_api.cpp: what Regex is built on (N5, M8)
 void registerForeign(VM& vm);  // foreign.cpp: Library, Memory and Foreign (M8)
+void releaseForeignCallbacks(VM& vm);  // foreign.cpp: frees the ForeignCallback slots a VM taken apart holds
 void registerWorkers(VM& vm);  // worker.cpp: isolated workers
 void registerSecureRandom(VM& vm);  // crypto/random.cpp: the system's secure random numbers
 void registerCrypto(VM& vm);  // crypto/api.cpp: what import Crypto is built on (networking plan, part 2)

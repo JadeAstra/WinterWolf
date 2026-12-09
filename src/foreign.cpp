@@ -19,16 +19,27 @@
 #include <errno.h>
 #endif
 
+#include <atomic>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
+#include <mutex>
 #include <string>
 #include <vector>
 
 #include "builtins.h"
+#include "run.h"
 #include "sandbox.h"
 #include "vm.h"
 
 namespace ww {
+
+// Each part of ForeignCallback's trampolines (foreign_slots.cpp) writes its addresses into the table;
+// called only for those this executable has (run.h, foreignCallbackSlotsPresent).
+void foreignSlots1(const void** table);
+void foreignSlots2(const void** table);
+void foreignSlots3(const void** table);
 
 namespace {
 
@@ -121,7 +132,162 @@ std::string systemError() {
 using Word = uint64_t;
 using Call16 = Word (*)(Word, Word, Word, Word, Word, Word, Word, Word, Word, Word, Word, Word, Word, Word, Word, Word);
 
+// ---- Callbacks (the projects' needs plan, part 5) ----
+// A ForeignCallback is a slot: an address of a trampoline compiled into ww (foreign_slots.cpp), the
+// VM that opened it, its parameters' and result's kinds, and where it was made; its body is in that
+// VM's callbackBodies, which the collector marks. A callback runs only on a thread that is inside a
+// foreign call made from WinterWolf (its option a): the call has let go of the VM's lock, and the
+// callback takes it back for as long as its body runs. Arriving anywhere else, or at a slot that is
+// closed, it ends the program with a message naming it, rather than doing what C leaves undefined.
+
+constexpr int kMostSlots = 1024;
+constexpr int kMostCallbackParams = 8;
+
+struct CallbackSlot {
+    std::atomic<VM*> vm{nullptr};  // null while the slot is free
+    std::shared_ptr<Host> host;   // the code that made it is in it, and so is its body
+    int count = 0;
+    int64_t params[kMostCallbackParams] = {};
+    int64_t result = kVoid;
+    char made[200] = {};  // "where.ww:12": where the program made it
+};
+
+// The slots and their addresses, made as the first callback is opened, under slotsLock (the
+// table is written only there, and read once a slot of it is handed out).
+std::mutex slotsLock;
+CallbackSlot* slotTable = nullptr;
+const void* slotAddresses[kMostSlots] = {};
+
+// The foreign calls this thread is inside, innermost first: the VM and thread that made each,
+// and what a callback inside it could not let pass through the foreign code's frames (an exit()
+// where the VM has no way to end the process at once, a worker told to stop): thrown again
+// once the call returns, every callback meanwhile giving 0 at once.
+struct InForeignCall {
+    VM* vm;
+    ThreadState* thread;
+    InForeignCall* outer;
+    std::exception_ptr pending;
+};
+thread_local InForeignCall* inForeignCall = nullptr;
+
+// Ends the program with a message: from a thread that may not touch the VM, so written straight
+// to the error stream, nothing flushed or run on the way out.
+[[noreturn]] void endForCallback(const std::string& text) {
+    const std::string line = "ww: " + text + "\n";
+    std::fwrite(line.data(), 1, line.size(), stderr);
+    std::fflush(stderr);
+    std::_Exit(kExitRuntimeError);
+}
+
+std::string madeAt(const CallbackSlot& slot) { return std::string("the foreign callback made at ") + slot.made; }
+
+// A body's error nothing caught, reported as a thread's is (threads.cpp, threadMain): to
+// Program.onUncaughtError where the program set one, else as an error nobody caught, which makes
+// the exit code 70. The callback gives 0.
+void reportCallbackError(VM& vm, WwThrow& thrown, const CallbackSlot& slot) {
+    thrown.trace.push_back("in " + madeAt(slot) + ", which gave 0");
+    if (!vm.uncaughtHandler.isNull()) {
+        try {
+            VM::HostScope in(vm, vm.uncaughtHandlerHost);
+            vm.call(vm.uncaughtHandler, 1, &thrown.value);
+            return;
+        } catch (WwThrow& again) {
+            vm.uncaughtReported = true;
+            if (vm.onThreadError) vm.onThreadError(vm, again, vm.currentThread()->name);
+            return;
+        }
+    }
+    vm.uncaughtReported = true;
+    if (vm.onThreadError) vm.onThreadError(vm, thrown, vm.currentThread()->name);
+}
+
+// What a body gave, as the word the foreign code is given: a number, a bool as 1 or 0, nothing
+// as 0; an IllegalStateException for anything else, where the callback gives something.
+uint64_t wordOf(VM& vm, const Value& got, int64_t result) {
+    if (result == kVoid || got.isNull()) return 0;
+    if (got.isBool()) return got.as.b ? 1 : 0;
+    if (got.isInt()) return static_cast<uint64_t>(got.as.i);
+    throw vm.runtimeError(Thrown::IllegalStateException, "a foreign callback's body gives a number, a bool or nothing, not a value of type " + vm.typeName(got));
+}
+
 }  // namespace
+
+// What every trampoline calls (foreign_slots.cpp): runs the body of the callback in `slot` with the
+// words the foreign code passed, each cut to its parameter's kind, and gives what it gave. No
+// allocation on the way in or out.
+uint64_t foreignCallbackCalled(int slot, uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64_t e, uint64_t f, uint64_t g, uint64_t h) {
+    const uint64_t words[kMostCallbackParams] = {a, b, c, d, e, f, g, h};
+    CallbackSlot* table = slotTable;
+    if (table == nullptr || slot < 0 || slot >= kMostSlots) endForCallback("a foreign callback was called that was never made");
+    CallbackSlot& s = table[slot];
+    InForeignCall* in = inForeignCall;
+    if (in == nullptr) {
+        std::string name = "a foreign callback";
+        {
+            // Only tried: a signal's handler may have come in on a thread that holds it.
+            std::unique_lock<std::mutex> hold(slotsLock, std::try_to_lock);
+            if (hold.owns_lock() && s.vm.load() != nullptr) name = madeAt(s);
+        }
+        endForCallback(name + " was called on a thread that is in no foreign call made from WinterWolf: a callback runs only inside "
+                              "such a call, on its thread (a system's own thread, or one foreign code started, is not one)");
+    }
+    if (in->pending) return 0;  // the program is on its way out of the call
+    VM& vm = *in->vm;
+    // What the system recorded as the last error is the foreign code's: the body leaves it as it was.
+#ifdef _WIN32
+    const DWORD errorBefore = GetLastError();
+#else
+    const int errorBefore = errno;
+#endif
+    vm.acquireLock(in->thread);
+    if (s.vm.load() != &vm) {
+        endForCallback(s.vm.load() == nullptr ? "a foreign callback was called after it was closed (its slot " + std::to_string(slot) + ")"
+                                              : madeAt(s) + " was called inside a foreign call of another program's");
+    }
+    Value args[kMostCallbackParams];
+    for (int i = 0; i < s.count; i++) args[i] = Value::integer(asDeclared(words[i], s.params[i]));
+    uint64_t given = 0;
+    try {
+        VM::HostScope host(vm, s.host);
+        const Value body = vm.callbackBodies[static_cast<size_t>(slot)];
+        TempRoot kept(vm, body);  // its body may close it
+        given = wordOf(vm, vm.call(body, s.count, args), s.result);
+    } catch (WwThrow& thrown) {
+        try {
+            reportCallbackError(vm, thrown, s);
+        } catch (const WwExit& exit) {
+            if (vm.onThreadExit) vm.onThreadExit(vm.runExitHooks(exit.code));
+            in->pending = std::current_exception();
+        } catch (...) {
+            in->pending = std::current_exception();
+        }
+    } catch (const WwExit& exit) {
+        // exit() in a body: the program ends here, its exit hooks run first, as from a thread.
+        if (vm.onThreadExit) vm.onThreadExit(vm.runExitHooks(exit.code));
+        in->pending = std::current_exception();
+    } catch (...) {
+        in->pending = std::current_exception();
+    }
+    vm.releaseLock();
+#ifdef _WIN32
+    SetLastError(errorBefore);
+#else
+    errno = errorBefore;
+#endif
+    return given;
+}
+
+void releaseForeignCallbacks(VM& vm) {
+    std::lock_guard<std::mutex> hold(slotsLock);
+    if (slotTable == nullptr) return;
+    for (int i = 0; i < kMostSlots; i++) {
+        CallbackSlot& s = slotTable[i];
+        if (s.vm.load() != &vm) continue;
+        s.vm.store(nullptr);
+        s.host.reset();
+    }
+}
+
 
 void registerForeign(VM& vm) {
     ObjClass* holder = vm.alloc<ObjClass>(vm.intern("Foreign"));
@@ -216,7 +382,11 @@ void registerForeign(VM& vm) {
         }
         const Call16 fn = reinterpret_cast<Call16>(address);
         Word got;
+        // A ForeignCallback the function calls on this thread meanwhile takes the lock back for its
+        // body (foreignCallbackCalled).
+        InForeignCall here{&vm, vm.currentThread(), inForeignCall, nullptr};
         {
+            inForeignCall = &here;
             LockReleased waiting(vm);
 #ifdef _WIN32
             SetLastError(0);
@@ -231,6 +401,8 @@ void registerForeign(VM& vm) {
             lastError = errno;
 #endif
         }
+        inForeignCall = here.outer;
+        if (here.pending) std::rethrow_exception(here.pending);
         if (result == kVoid) return Value::null();
         return Value::integer(asDeclared(got, result));
     });
@@ -386,6 +558,92 @@ void registerForeign(VM& vm) {
     });
 
     vm.defineGlobal("__foreign", Value::object(holder));
+
+    // ---- Callbacks (the projects' needs plan, part 5) ----
+    ObjClass* callbacks = vm.alloc<ObjClass>(vm.intern("ForeignCallbacks"));
+    auto callback = [&](const char* name, int minArgs, int maxArgs, NativeFn fn) {
+        callbacks->statics.set(vm.intern(name), Value::object(vm.alloc<ObjNative>(std::string("ForeignCallbacks.") + name, minArgs, maxArgs, fn)));
+    };
+    // open(kinds, result, body, slots): a free slot of the first `slots` (ForeignCallback.slots),
+    // given to `body`, which takes as many arguments as there are kinds.
+    callback("open", 4, 4, [](VM& vm, int, Value* args) -> Value {
+        refuseSandbox(vm, "make foreign callbacks");
+        if (!args[0].isObjType(ObjType::List)) throw vm.runtimeError(Thrown::IllegalArgumentException, "a callback's parameters are a list of kinds");
+        const std::vector<Value> kinds = vm.listCopy(asList(args[0]));
+        const int64_t result = vm.toInt(args[1], "result kind");
+        const Value body = args[2];
+        const int64_t slots = vm.toInt(args[3], "slots");
+        if (slots != 256 && slots != 512 && slots != 1024)
+            throw vm.runtimeError(Thrown::IllegalArgumentException, "ForeignCallback.slots is 256, 512 or 1024, not " + std::to_string(slots));
+        const int present = foreignCallbackSlotsPresent();
+        if (slots > present)
+            throw vm.runtimeError(Thrown::IllegalStateException,
+                                  "this program was built with room for " + std::to_string(present) + " foreign callbacks open at once, and ForeignCallback.slots asks for " +
+                                      std::to_string(slots) + ": ww build keeps as many as `ForeignCallback.slots = " + std::to_string(slots) +
+                                      "` asks for, written with a number in the program's own code");
+        if (kinds.size() > kMostCallbackParams)
+            throw vm.runtimeError(Thrown::IllegalArgumentException, "a foreign callback takes at most " + std::to_string(kMostCallbackParams) + " arguments, not " +
+                                                                        std::to_string(kinds.size()));
+        const FunctionProto* proto = body.isObjType(ObjType::Closure)       ? asClosure(body)->proto
+                                     : body.isObjType(ObjType::BoundMethod) ? asBoundMethod(body)->method->proto
+                                                                            : nullptr;
+        const int count = static_cast<int>(kinds.size());
+        auto arguments = [](int n) { return std::to_string(n) + (n == 1 ? " argument" : " arguments"); };
+        if (proto != nullptr && !proto->chooser && proto->varargIndex < 0 && (count < proto->requiredArgs() || count > proto->arity))
+            throw vm.runtimeError(Thrown::IllegalArgumentException,
+                                  "the callback's body takes " + arguments(proto->requiredArgs()) + ", and it is given " + arguments(count));
+        // Where the program made it, for the messages that name it: the first place outside the
+        // standard library.
+        std::string made = "an unknown place";
+        for (const std::string& line : vm.callsHere()) {
+            const size_t open = line.rfind(" (");
+            if (open == std::string::npos || line.find("(<std>:") != std::string::npos) continue;
+            made = line.substr(open + 2, line.size() - open - 3);
+            break;
+        }
+        std::lock_guard<std::mutex> hold(slotsLock);
+        if (slotTable == nullptr) {
+            slotTable = new CallbackSlot[kMostSlots];
+            foreignSlots1(slotAddresses);
+            if (present >= 512) foreignSlots2(slotAddresses);
+            if (present >= 1024) foreignSlots3(slotAddresses);
+        }
+        int slot = 0;
+        while (slot < slots && slotTable[slot].vm.load() != nullptr) slot++;
+        if (slot == slots)
+            throw vm.runtimeError(Thrown::IllegalStateException,
+                                  std::to_string(slots) + " foreign callbacks are open at once, as many as ForeignCallback.slots allows: close one" +
+                                      (slots < 1024 ? ", or write `ForeignCallback.slots = " + std::to_string(slots * 2) + "` in the program's code" : std::string()));
+        CallbackSlot& s = slotTable[slot];
+        s.count = count;
+        for (int i = 0; i < count; i++) s.params[i] = vm.toInt(kinds[static_cast<size_t>(i)], "kind");
+        s.result = result;
+        s.host = vm.currentHostShared();
+        std::snprintf(s.made, sizeof s.made, "%s", made.c_str());
+        if (vm.callbackBodies.size() <= static_cast<size_t>(slot)) vm.callbackBodies.resize(static_cast<size_t>(slot) + 1, Value::null());
+        vm.callbackBodies[static_cast<size_t>(slot)] = body;
+        s.vm.store(&vm);
+        return Value::integer(slot);
+    });
+    // address(slot): where foreign code calls it.
+    callback("address", 1, 1, [](VM& vm, int, Value* args) -> Value {
+        const int64_t slot = vm.toInt(args[0], "slot");
+        if (slotTable == nullptr || slot < 0 || slot >= kMostSlots || slotTable[slot].vm.load() != &vm)
+            throw vm.runtimeError(Thrown::IllegalStateException, "the foreign callback has been closed");
+        return Value::integer(reinterpret_cast<int64_t>(slotAddresses[slot]));
+    });
+    // close(slot): free for another callback; a call at its address meanwhile ends the program.
+    callback("close", 1, 1, [](VM& vm, int, Value* args) -> Value {
+        const int64_t slot = vm.toInt(args[0], "slot");
+        std::lock_guard<std::mutex> hold(slotsLock);
+        if (slotTable == nullptr || slot < 0 || slot >= kMostSlots || slotTable[slot].vm.load() != &vm) return Value::null();
+        CallbackSlot& s = slotTable[slot];
+        s.vm.store(nullptr);
+        s.host.reset();
+        vm.callbackBodies[static_cast<size_t>(slot)] = Value::null();
+        return Value::null();
+    });
+    vm.defineGlobal("__foreignCallbacks", Value::object(callbacks));
 }
 
 }  // namespace ww

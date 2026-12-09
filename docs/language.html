@@ -575,6 +575,7 @@ total([1, 2, 3])                      // a List&lt;int&gt; goes where a view Lis
 <li><a href="#EventLoop"><code>EventLoop</code></a> (6)</li>
 <li><a href="#Exception"><code>Exception</code></a> (1)</li>
 <li><a href="#ExecutionException"><code>ExecutionException</code></a> (1)</li>
+<li><a href="#ExitHook"><code>ExitHook</code></a> (3)</li>
 <li><a href="#Fault"><code>Fault</code></a> (15)</li>
 <li><a href="#Faults"><code>Faults</code></a> (2)</li>
 <li><a href="#Field"><code>Field</code></a> (10)</li>
@@ -588,6 +589,7 @@ total([1, 2, 3])                      // a List&lt;int&gt; goes where a view Lis
 <li><a href="#FontAxis"><code>FontAxis</code></a> (1)</li>
 <li><a href="#Fonts"><code>Fonts</code></a> (8)</li>
 <li><a href="#Foreign"><code>Foreign</code></a> (2)</li>
+<li><a href="#ForeignCallback"><code>ForeignCallback</code></a> (8)</li>
 <li><a href="#ForeignFunction"><code>ForeignFunction</code></a> (6)</li>
 <li><a href="#Function.invoke"><code>Function</code></a> (7)</li>
 <li><a href="#Glob"><code>Glob</code></a> (13)</li>
@@ -689,10 +691,10 @@ total([1, 2, 3])                      // a List&lt;int&gt; goes where a view Lis
 <li><a href="#Peer"><code>Peer</code></a> (7)</li>
 <li><a href="#Plane"><code>Plane</code></a> (1)</li>
 <li><a href="#Point"><code>Point</code></a> (4)</li>
-<li><a href="#Process"><code>Process</code></a> (14)</li>
+<li><a href="#Process"><code>Process</code></a> (15)</li>
 <li><a href="#ProcessLimits"><code>ProcessLimits</code></a> (1)</li>
 <li><a href="#ProcessResult"><code>ProcessResult</code></a> (1)</li>
-<li><a href="#Program"><code>Program</code></a> (13)</li>
+<li><a href="#Program"><code>Program</code></a> (14)</li>
 <li><a href="#Programs"><code>Programs</code></a> (2)</li>
 <li><a href="#RadialGradient"><code>RadialGradient</code></a> (2)</li>
 <li><a href="#RandomAccessFile"><code>RandomAccessFile</code></a> (11)</li>
@@ -1267,7 +1269,7 @@ Range(10, 0, -3).toList()  // [10, 7, 4, 1]
 <p>The characters a Unicode named sequence stands for (NamedSequences.txt, Unicode 16.0), the name in either case: unicodeNamedSequence(&quot;LATIN CAPITAL LETTER A WITH MACRON AND GRAVE&quot;) is &quot;\u{100}\u{300}&quot;. null where it is no named sequence.</p>
 </div>
 <div class="entry" id="exit"><code class="sig">fun exit(code : int = 0) : nothing</code><a class="anchor" href="#exit">#</a>
-<p>Ends the program at once, with <code>code</code> as its exit status; <code>finally</code> blocks do not run. In a sandbox (the sandbox plan, part 2) it ends only what runs there: it throws a SandboxExit, an Error with the code, which ends the Sandbox.run (a sandbox's program, Programs.add, ends with the code), and <code>finally</code> blocks run as it goes.</p>
+<p>Ends the program at once, with <code>code</code> as its exit status; <code>finally</code> blocks do not run. Its exit hooks run first (Program.onExit); in one of them, exit ends that hook and gives the code the program ends with. In a sandbox (the sandbox plan, part 2) it ends only what runs there: it throws a SandboxExit, an Error with the code, which ends the Sandbox.run (a sandbox's program, Programs.add, ends with the code), and <code>finally</code> blocks run as it goes.</p>
 </div>
 <div class="entry" id="flush"><code class="sig">view fun flush()</code><a class="anchor" href="#flush">#</a>
 <p>Sends on at once whatever write, and print or println with <code>flush = false</code>, have written, which otherwise waits in a buffer until it fills, a print sends it, or the program ends.</p>
@@ -2628,6 +2630,23 @@ println(&quot;the map takes ${Program.memoryUsed - before} bytes&quot;)
 </div>
 <div class="entry member" id="Program.collectGarbage"><code class="sig">fun collectGarbage()</code><a class="anchor" href="#Program.collectGarbage">#</a>
 <p>Collects the garbage now, as Java's System.gc(): every object nothing can reach any more is freed. The collector runs by itself as objects are made; this is for a moment that matters, before something is timed, say, or once a large piece of work is done with, so that its memory is given back then rather than later (the memory kept for lists, memoryKept, too). Inside a parallel section it collects nothing.</p>
+</div>
+<div class="entry member" id="Program.onExit"><code class="sig">fun onExit(limit : Duration = 10.seconds, action : suspend () -&gt; unit throws Exception) : ExitHook</code><a class="anchor" href="#Program.onExit">#</a>
+<p>Runs <code>action</code> as the program ends (the projects' needs plan, part 3): at the end of its code (once its event loop has nothing left), at exit(), after an error nothing caught, and when the system asks it to end: SIGTERM, SIGINT (Ctrl-C) and SIGHUP on Linux; Ctrl-C, Ctrl-Break, its console closed, logoff and shutdown on Windows.</p>
+<p>The hooks run one after another, in the order added, each on a thread of its own while the program's other threads go on, so that a server can finish the answer it is giving. One still running after <code>limit</code> is left, and the next is run; an error one throws goes to onUncaughtError, or is reported as one nobody caught, and the next is run. Then the program ends: with the exit code it would have had, or after a signal with 128 + its number (143 for SIGTERM, 130 for SIGINT; on Windows 0xC000013A, as for Ctrl-C), unless a hook calls exit(code), which ends that hook and sets the code (the hooks after it still run). exit() on another thread while they run waits for them; a second signal ends the program at once.</p>
+<p>Windows gives a program about 5 seconds once its console is closed, and at logoff and shutdown, then ends it whatever its hooks are doing. Ctrl-C, Ctrl-Break and the console's closing reach a program that has a console. Refused in a sandbox, in a script (whose host ends them) and in a worker.</p>
+<pre>val server = HttpServer(8080, router).start()
+Program.onExit { server.stop() }
+</pre>
+</div>
+<div class="entry" id="ExitHook"><code class="sig">class ExitHook</code><a class="anchor" href="#ExitHook">#</a>
+<p>One of the program's exit hooks, as Program.onExit gave it.</p>
+</div>
+<div class="entry member" id="ExitHook.limit"><code class="sig">val limit : Duration</code><a class="anchor" href="#ExitHook.limit">#</a>
+<p>How long it may run as the program ends before it is left and the next run.</p>
+</div>
+<div class="entry member" id="ExitHook.remove"><code class="sig">fun remove()</code><a class="anchor" href="#ExitHook.remove">#</a>
+<p>Takes it out: it does not run as the program ends. Removing it again does nothing, and so does removing it once the hooks have started.</p>
 </div>
 <div class="entry" id="System"><code class="sig">object System</code><a class="anchor" href="#System">#</a>
 <p>The machine the program runs on (the projects' needs plan, part 4), beside Program, which is the program's own: which system and processor it is, its name on the network, its cores. A sandbox answers for a machine of its own, the same on every real one.</p>
@@ -4258,10 +4277,45 @@ println(Foreign.lastError)            // what the system recorded, as GetLastErr
 <p>What it gives.</p>
 </div>
 <div class="entry member" id="ForeignFunction.call"><code class="sig">fun call(vararg args : any?) : int</code><a class="anchor" href="#ForeignFunction.call">#</a>
-<p>Calls it with as many arguments as it takes: whole numbers for numbers, a Memory, an address or null for a pointer, text or null for text. Gives its result as an int, cut to its type (0 for void).</p>
+<p>Calls it with as many arguments as it takes: whole numbers for numbers, a Memory, a ForeignCallback, an address or null for a pointer, text or null for text. Gives its result as an int, cut to its type (0 for void).</p>
 </div>
 <div class="entry member" id="ForeignFunction.toString"><code class="sig">override fun toString() : string</code><a class="anchor" href="#ForeignFunction.toString">#</a>
 <p>ForeignFunction(K32GetPerformanceInfo).</p>
+</div>
+<div class="entry" id="ForeignCallback"><code class="sig">class ForeignCallback : AutoCloseable</code><a class="anchor" href="#ForeignCallback">#</a>
+<p>An address a foreign function may call, which runs a function of the program when it does: a comparator for qsort, what EnumWindows calls for each window, a handler a library keeps.</p>
+<pre>val numbers = Memory(8 * count)       // count 64-bit numbers, written in with putInt64
+val byValue = ForeignCallback([CType.pointer, CType.pointer], CType.int32) { a, b -&gt;
+  val x = numbers.int64(a - numbers.address)
+  val y = numbers.int64(b - numbers.address)
+  x &lt; y ? -1 : x &gt; y ? 1 : 0
+}
+Library(&quot;msvcrt&quot;).function(&quot;qsort&quot;, [CType.pointer, CType.int64, CType.int64, CType.pointer]).call(numbers, count, 8, byValue)
+byValue.close()
+</pre>
+<p>It takes numbers and pointers (at most 8), each given to <code>body</code> as an int cut to its type, and gives one: the number <code>body</code> gives, a bool as 1 or 0, nothing as 0. The body runs on the thread that made the foreign call it arrives in, while that call waits: a callback arriving on any other thread (a system's own, one the foreign code started) ends the program with a message naming it. An error the body does not catch is reported as a thread's is (Program.onUncaughtError, or reported and the exit code 70), and the callback gives 0; it never goes into the foreign code's frames. exit() in a body ends the program there, its exit hooks run first. The address is valid until close(): called after it, the program ends with a message, or, once another callback has taken its slot, that one runs, as a dangling pointer in C would. A sandbox refuses it, as it does foreign functions.</p>
+<p>A program has 256 callbacks open at once at most, or as many as ForeignCallback.slots says: write <code>ForeignCallback.slots = 512</code> (or 1024) in its code, with a number, and <code>ww build</code> keeps room for that many in the program it makes.</p>
+</div>
+<div class="entry member" id="ForeignCallback.params"><code class="sig">val params : view List&lt;CType&gt;</code><a class="anchor" href="#ForeignCallback.params">#</a>
+<p>What it takes.</p>
+</div>
+<div class="entry member" id="ForeignCallback.result"><code class="sig">val result : CType</code><a class="anchor" href="#ForeignCallback.result">#</a>
+<p>What it gives.</p>
+</div>
+<div class="entry member" id="ForeignCallback.address"><code class="sig">val address : int</code><a class="anchor" href="#ForeignCallback.address">#</a>
+<p>Where foreign code calls it: given for a parameter of CType.pointer (or this callback itself, which ForeignFunction.call takes for one). An IllegalStateException once it is closed.</p>
+</div>
+<div class="entry member" id="ForeignCallback.isOpen"><code class="sig">val isOpen : bool</code><a class="anchor" href="#ForeignCallback.isOpen">#</a>
+<p>Whether it is still there to be called.</p>
+</div>
+<div class="entry member" id="ForeignCallback.close"><code class="sig">override fun close()</code><a class="anchor" href="#ForeignCallback.close">#</a>
+<p>Frees its slot for another callback; its address may then be another's.</p>
+</div>
+<div class="entry member" id="ForeignCallback.toString"><code class="sig">override fun toString() : string</code><a class="anchor" href="#ForeignCallback.toString">#</a>
+<p>ForeignCallback(pointer, pointer -&gt; int32).</p>
+</div>
+<div class="entry member" id="ForeignCallback.slots"><code class="sig">var slots : int</code><a class="anchor" href="#ForeignCallback.slots">#</a>
+<p>How many callbacks the program may have open at once: 256, 512 or 1024. Set it in the program's own code with a number, <code>ForeignCallback.slots = 512</code>, so that <code>ww build</code> reads it.</p>
 </div>
 <div class="entry" id="Foreign"><code class="sig">object Foreign</code><a class="anchor" href="#Foreign">#</a>
 <p>What foreign calls leave behind.</p>
@@ -5375,6 +5429,7 @@ if (result.exitCode == 0) { println(result.output) }
 <p>The program and every program it starts in turn are one tree (2026-11-20): kill() and a timeout end all of it at once, so nothing it started runs on. With <code>limits</code>, the tree is held to them together, and ended where it goes past one, and when this program ends:</p>
 <pre>Process.run(ww, &quot;test.ww&quot;, limits = ProcessLimits(memory = 8 * 1024 * 1024 * 1024, processes = 64))
 </pre>
+<p>With <code>stoppable</code>, it is started in a process group of its own, so that stop() can ask it alone to end; Ctrl-C at the console no longer reaches it then (on Windows, unless it adds exit hooks).</p>
 </div>
 <div class="entry member" id="Process.run"><code class="sig">fun run(vararg command : any, directory : (FilePath | string)? = null, environment : view Map&lt;string, string?&gt;? = null, input : Stream | FilePath = Stream.discard, error : Stream | FilePath = Stream.pipe, charset : Charset = Charset.utf8, timeout : Duration? = null, limits : view ProcessLimits? = null) : ProcessResult throws IOException | TimeoutException</code><a class="anchor" href="#Process.run">#</a>
 <p>Runs a program to its end and gives what it wrote, as text: Process(...)'s arguments, its output and errors read whatever they are said to be, and its input nothing unless said. With a <code>timeout</code>, a program that runs longer is killed with all it started, and run throws a TimeoutException (8.8h). With <code>limits</code>, as Process's; the result says which one the program went past, if any.</p>
@@ -5414,6 +5469,13 @@ if (result.exitCode == 0) { println(result.output) }
 </div>
 <div class="entry member" id="Process.kill"><code class="sig">fun kill()</code><a class="anchor" href="#Process.kill">#</a>
 <p>Ends the program now, and every program it started that is still running.</p>
+</div>
+<div class="entry member" id="Process.stop"><code class="sig">fun stop()</code><a class="anchor" href="#Process.stop">#</a>
+<p>Asks the program to end, as the system does at shutdown: SIGTERM on Linux, Ctrl-Break on Windows. A program with exit hooks (Program.onExit) runs them first; one without ends at once, what it started going on; one may take no notice. It does not wait: waitFor() does. The program must have been started with stoppable = true (an IllegalStateException otherwise); one that has ended is not asked.</p>
+<pre>val server = Process(ww, &quot;server.ww&quot;, stoppable = true)
+server.stop()
+if (server.waitFor(15.seconds) == null) { server.kill() }
+</pre>
 </div>
 <div class="entry" id="ProcessResult"><code class="sig">data ProcessResult(val exitCode : int, val output : string, val error : string, val limitReached : string? = null)</code><a class="anchor" href="#ProcessResult">#</a>
 <p>What a program run to its end with Process.run gave; <code>limitReached</code> as Process's.</p>

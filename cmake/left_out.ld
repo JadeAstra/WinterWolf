@@ -3,7 +3,8 @@
    .fini, each in a section of its own from a page's start. `ww build` cuts the parts a program
    needs none of from the end of that segment, so they are in the order programs keep them: the
    window first (every Jade program), then WebP (Jade reads it), Crypto, Tensor, the names of
-   characters, and the compiler side last (only a program that compiles as it runs keeps it).
+   characters, ForeignCallback's slots (the first 256, the next 256, the last 512), and the compiler
+   side last (only a program that compiles as it runs keeps it).
    Each part's start is a symbol run.cpp and command.cpp look for; __ww_parts_end ends them all.
    The rest of GNU ld's own script stays as it is (INSERT). */
 SECTIONS
@@ -13,6 +14,9 @@ SECTIONS
   .wwy ALIGN(CONSTANT(MAXPAGESIZE)) : { PROVIDE_HIDDEN(__ww_part_wwy = .); *(.wwy) }
   .wwm ALIGN(CONSTANT(MAXPAGESIZE)) : { PROVIDE_HIDDEN(__ww_part_wwm = .); *(.wwm) }
   .wwn ALIGN(CONSTANT(MAXPAGESIZE)) : { PROVIDE_HIDDEN(__ww_part_wwn = .); *(.wwn) }
+  .wwf ALIGN(CONSTANT(MAXPAGESIZE)) : { PROVIDE_HIDDEN(__ww_part_wwf = .); *(.wwf) }
+  .wwg ALIGN(CONSTANT(MAXPAGESIZE)) : { PROVIDE_HIDDEN(__ww_part_wwg = .); *(.wwg) }
+  .wwh ALIGN(CONSTANT(MAXPAGESIZE)) : { PROVIDE_HIDDEN(__ww_part_wwh = .); *(.wwh) }
   .wwc ALIGN(CONSTANT(MAXPAGESIZE)) : { PROVIDE_HIDDEN(__ww_part_wwc = .); *(.wwc) PROVIDE_HIDDEN(__ww_parts_end = .); }
 }
 INSERT AFTER .fini;

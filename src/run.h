@@ -82,6 +82,9 @@ const char* partsEnd();
 bool addressInFile(const void* at);
 #endif
 bool cryptoCodePresent();  // __crypto, import Crypto's primitives
+// How many ForeignCallback slots this executable has: 1,024 in ww, and in a built program those its
+// ForeignCallback.slots asked for (256, 512 or 1,024), or none where it makes no callback.
+int foreignCallbackSlotsPresent();
 // Whether the compiler side (and the standard library's source) is in its file: a built
 // program keeps it only where it uses Script, which compiles as the program runs (D161).
 bool compilerCodePresent();

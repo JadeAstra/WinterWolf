@@ -1384,6 +1384,10 @@ LeftOut leaveOutUnreachable(Program& program, const std::vector<std::string>& gl
 // Whether any code of the program names one of these globals.
 bool namesGlobal(const Program& program, const std::vector<std::string>& names, bool outsideStd = false);
 
+// The most ForeignCallback slots the program's own code asks for, as `ForeignCallback.slots = 512`
+// written with a number (what `ww build` keeps of them); 0 where it says nothing.
+int foreignCallbackSlotsAsked(const Program& program);
+
 // Whether any function of the program has this text among its constants: a member's name, or a
 // string's.
 bool usesText(const Program& program, const std::string& text);

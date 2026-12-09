@@ -1,0 +1,139 @@
+// A certificate from Let's Encrypt's staging server for a name you own, then served, so that
+// `openssl s_client` can look at it (the projects' needs plan, part 8: the staging run). Staging's
+// certificates are signed by roots no browser trusts, and its limits are far above the real
+// server's: it is the place to try a client.
+//
+//   ww tools/acme/staging-run.ww <name>... [--http | --tls-alpn | --dns] [--email you@example.com]
+//                                [--folder acme-staging] [--serve 443] [--agree]
+//
+// --http (the default) answers HTTP-01 on port 80, which must reach this machine from the
+// internet for every name; --tls-alpn answers TLS-ALPN-01 on port 443 instead; --dns prints each
+// TXT record to make (_acme-challenge.<name>) and waits for Enter, for wildcards and for machines
+// no one can reach. Ports below 1024 need root on Linux (or setcap) and nothing on Windows but a
+// firewall that lets them in. Without --agree it prints the terms of service and stops: read
+// them, then run it again with --agree.
+//
+// The account key is made the first time and kept in the folder (account.key, owner-only), so a
+// second run uses the same account; the certificate goes there as <name>.key (owner-only) and
+// <name>.crt (its chain). Then it is served on --serve's port (0: not served) until Ctrl-C, and
+// the openssl command to check it is printed.
+import Crypto.*
+import Web.*
+
+val names : List<string> = []
+var kind = "http"
+var email : string? = null
+var folder = FilePath("acme-staging")
+var servePort = 443
+var agree = false
+val args = Program.arguments
+var i = 0
+while (i < args.size) {
+  val a = args[i]
+  when (a) {
+    "--http" -> kind = "http"
+    "--tls-alpn" -> kind = "tls-alpn"
+    "--dns" -> kind = "dns"
+    "--agree" -> agree = true
+    "--email" -> { i++; email = args[i] }
+    "--folder" -> { i++; folder = FilePath(args[i]) }
+    "--serve" -> { i++; servePort = args[i].toInt() }
+    else -> {
+      if (a.startsWith("--")) {
+        println("unknown option $a")
+        exit(64)
+      }
+      names.add(a)
+    }
+  }
+  i++
+}
+if (names.isEmpty()) {
+  println("usage: ww tools/acme/staging-run.ww <name>... [--http | --tls-alpn | --dns] [--email you@example.com] [--folder dir] [--serve 443] [--agree]")
+  exit(64)
+}
+if (kind != "dns" and names.any { it.startsWith("*.") }) {
+  println("a wildcard name is proved by DNS-01 only: add --dns")
+  exit(64)
+}
+
+// The account: its key kept, owner-only, from one run to the next.
+folder.mkdir()
+val accountFile = FilePath(folder, "account.key")
+val accountKey : PrivateKey = run {
+  if (accountFile.exists()) {
+    PrivateKeys.fromPem(accountFile.readText())
+  } else {
+    val made = P256PrivateKey.generate()
+    accountFile.writeText(PrivateKeys.toPem(made), permissions = 0o600)
+    println("made an account key: $accountFile")
+    made
+  }
+}
+val contact : List<string> = email == null ? [] : ["mailto:$email"]
+val acme = AcmeClient(AcmeClient.letsEncryptStaging, accountKey, contact = contact, agreeToTerms = agree)
+val terms = acme.termsOfService()
+if (terms != null and !agree) {
+  println("Let's Encrypt's terms of service: $terms")
+  println("read them; to agree, run this again with --agree")
+  exit(0)
+}
+println("account: ${acme.accountUrl()}")
+println("profiles: ${acme.profiles().keys.toList().join(", ")}")
+
+// What answers the challenge, and the server that shows the certificate once it is there.
+val page = HttpRouter()
+page.get("/") { r -> HttpResponse.text("served by WinterWolf with a certificate from Let's Encrypt's staging server\n") }
+// Until the certificate is there: one made here, shown to none but a validation's client.
+val placeholderKey = P256PrivateKey.generate()
+var shown : TlsServerOptions = TlsServerOptions(TlsIdentity(placeholderKey, [Certificate.selfSigned(placeholderKey, names[0].removePrefix("*."), days = 1)]))
+val servers : List<HttpServer> = []
+Program.onExit { for (s in servers) { s.stop() } }
+val challenge : AcmeChallenge = when (kind) {
+  "http" -> {
+    servers.add(HttpServer(80, page).start())
+    println("answering HTTP-01 on port 80")
+    AcmeChallenge.http(page)
+  }
+  "tls-alpn" -> {
+    val alpn = AcmeChallenge.tlsAlpn()
+    servers.add(HttpServer(443, page, tls = alpn.serving { shown }).start())
+    println("answering TLS-ALPN-01 on port 443")
+    alpn
+  }
+  else -> AcmeChallenge.dns({ name, value ->
+    println("make this TXT record, then press Enter once it can be looked up (nslookup -type=TXT $name):")
+    println("  $name  TXT  \"$value\"")
+    val entered = input("")
+  }, { name, value -> println("the TXT record at $name can go now") })
+}
+
+println("asking for a certificate for ${names.join(", ")} ...")
+val started = clock()
+val identity = acme.certificate(names, challenge)
+println("issued in ${((clock() - started) * 10).toInt() / 10.0} s")
+val cert = identity.certificates[0]
+println("  for:     ${cert.dnsNames.join(", ")}${cert.ipAddresses.isEmpty() ? "" : " " + cert.ipAddresses.join(", ")}")
+println("  issuer:  ${cert.issuer}")
+println("  valid:   ${cert.notBefore} to ${cert.notAfter}")
+println("  chain:   ${identity.certificates.size} certificates, the last issued by ${identity.certificates.last().issuer}")
+val base = names[0].replace("*", "_")
+FilePath(folder, "$base.key").writeText(PrivateKeys.toPem(identity.key), permissions = 0o600)
+FilePath(folder, "$base.crt").writeText(identity.certificates.map { it.toPem() }.join(""))
+println("saved: ${FilePath(folder, "$base.key")} and ${FilePath(folder, "$base.crt")}")
+val renewal = acme.renewalInfo(cert)
+if (renewal != null) { println("the CA suggests renewing between ${renewal!!.start} and ${renewal!!.end}") }
+
+if (servePort == 0) {
+  for (s in servers) { s.stop() }
+  exit(0)
+}
+shown = TlsServerOptions(identity)
+if (kind != "tls-alpn" or servePort != 443) {
+  servers.add(HttpServer(servePort, page, tls = { shown }).start())
+}
+val host = names[0].startsWith("*.") ? "www." + names[0].removePrefix("*.") : names[0]
+println("serving it on port $servePort; check it from another machine with:")
+println("  openssl s_client -connect $host:$servePort -servername $host -showcerts </dev/null")
+println("(its verify result is an untrusted root: staging's roots are in no trust store.) Ctrl-C ends it.")
+while (true) { Thread.sleep(1.hours) }

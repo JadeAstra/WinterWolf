@@ -200,6 +200,7 @@ VM::~VM() {
     dropWaitingBuilds();  // what this VM asked the builder for, which reads its objects
     parallelPool_.reset();  // its cores first: they work on this VM's objects
     dropWaitingBuilds();    // (and the run code words its cores left waiting for it as they ended)
+    releaseForeignCallbacks(*this);
     releaseAllBlocks();
     Obj* obj = objects_;
     while (obj != nullptr) {
@@ -9862,6 +9863,7 @@ void VM::collectGarbage() {
     markValue(unaskedDeliver);
     markValue(uncaughtHandler);
     markValue(exitRunner);
+    for (const Value& body : callbackBodies) markValue(body);
     for (const Value& error : freedFailures) markValue(error);
     for (const auto& [job, error] : unaskedFailures) markValue(error);  // the job is held weakly
     for (const auto& worker : workerObjects) markValue(worker.second);

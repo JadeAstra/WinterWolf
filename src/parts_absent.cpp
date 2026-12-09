@@ -1,6 +1,6 @@
-// For the build's proofs (D161) that a built program without Tensor's code, WebP's, Crypto's or the names
-// of characters needs none of them: what the core names of each, which it calls only when its
-// section is there (run.h). Linked into no executable that is shipped.
+// For the build's proofs (D161) that a built program without Tensor's code, WebP's, Crypto's, the
+// names of characters or ForeignCallback's slots needs none of them: what the core names of each,
+// which it calls only when its section is there (run.h). Linked into no executable that is shipped.
 
 #include <cstdlib>
 
@@ -12,6 +12,9 @@ namespace ww {
 void registerTensor(VM&) { std::abort(); }
 void registerWebp(VM&) { std::abort(); }
 void registerCrypto(VM&) { std::abort(); }
+void foreignSlots1(const void**) { std::abort(); }
+void foreignSlots2(const void**) { std::abort(); }
+void foreignSlots3(const void**) { std::abort(); }
 
 namespace unicode {
 

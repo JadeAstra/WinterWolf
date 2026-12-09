@@ -2923,6 +2923,44 @@ bool namesGlobal(const Program& program, const std::vector<std::string>& names, 
     return false;
 }
 
+int foreignCallbackSlotsAsked(const Program& program) {
+    int asked = 0;
+    for (const FunctionProto* module : program.modules) {
+        if (module == nullptr || module->source == "<std>") continue;
+        std::vector<const FunctionProto*> work = {module};
+        while (!work.empty()) {
+            const FunctionProto* f = work.back();
+            work.pop_back();
+            if (f->deferred != nullptr) loadDeferred(const_cast<FunctionProto&>(*f));
+            for (const FunctionProto* nested : f->protos)
+                if (nested != nullptr) work.push_back(nested);
+            // GET_GLOBAL ForeignCallback, CONST n, SET_PROP slots: the two before each SET_PROP kept.
+            Op before[2] = {Op::Count_, Op::Count_};
+            int operand[2] = {0, 0};
+            for (size_t at = 0; at < f->code.size();) {
+                const uint8_t raw = f->code[at];
+                if (raw >= static_cast<uint8_t>(Op::Count_)) break;
+                int a = 0, b = 0;
+                decodeOperands(f->code, at, kOps[raw].operand, a, b);
+                const Op op = static_cast<Op>(raw);
+                if (op == Op::SetProp && before[0] == Op::GetGlobal && before[1] == Op::Const) {
+                    const std::string* member = memberNameAt(*f, at);
+                    const size_t global = static_cast<size_t>(operand[0]), constant = static_cast<size_t>(operand[1]);
+                    if (member != nullptr && *member == "slots" && global < program.globalNames.size() &&
+                        program.globalNames[global] == "ForeignCallback" && constant < f->constants.size() && f->constants[constant].isInt())
+                        asked = static_cast<int>(std::max<int64_t>(asked, std::min<int64_t>(f->constants[constant].as.i, 1 << 20)));
+                }
+                before[0] = before[1];
+                operand[0] = operand[1];
+                before[1] = op;
+                operand[1] = a;
+                at += 1 + operandSize(kOps[raw].operand);
+            }
+        }
+    }
+    return asked;
+}
+
 bool usesText(const Program& program, const std::string& text) {
     std::vector<const FunctionProto*> work(program.modules.begin(), program.modules.end());
     while (!work.empty()) {

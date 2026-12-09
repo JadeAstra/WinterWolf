@@ -64,9 +64,9 @@ class ForeignFunction {
     this.result = result
   }
 
-  // Calls it with as many arguments as it takes: whole numbers for numbers, a Memory, an address
-  // or null for a pointer, text or null for text. Gives its result as an int, cut to its type
-  // (0 for void).
+  // Calls it with as many arguments as it takes: whole numbers for numbers, a Memory, a
+  // ForeignCallback, an address or null for a pointer, text or null for text. Gives its result as
+  // an int, cut to its type (0 for void).
   fun call(vararg args : any?) : int {
     if (args.size != params.size) { throw IllegalArgumentException("$name() takes ${params.size} arguments, not ${args.size}") }
     val given : List<any?> = []
@@ -76,7 +76,7 @@ class ForeignFunction {
       val kind = params[i]
       kinds.add(kind.ordinal)
       if (kind == CType.pointer) {
-        given.add(a is Memory ? a.address : a == null ? 0 : a as int)
+        given.add(a is Memory ? a.address : a is ForeignCallback ? a.address : a == null ? 0 : a as int)
       } else if (kind == CType.wideString or kind == CType.utf8String) {
         given.add(a)
       } else {
@@ -89,6 +89,84 @@ class ForeignFunction {
 
   // ForeignFunction(K32GetPerformanceInfo).
   override fun toString() : string => "ForeignFunction($name)"
+}
+
+// An address a foreign function may call, which runs a function of the program when it does: a
+// comparator for qsort, what EnumWindows calls for each window, a handler a library keeps.
+//
+//   val numbers = Memory(8 * count)       // count 64-bit numbers, written in with putInt64
+//   val byValue = ForeignCallback([CType.pointer, CType.pointer], CType.int32) { a, b ->
+//     val x = numbers.int64(a - numbers.address)
+//     val y = numbers.int64(b - numbers.address)
+//     x < y ? -1 : x > y ? 1 : 0
+//   }
+//   Library("msvcrt").function("qsort", [CType.pointer, CType.int64, CType.int64, CType.pointer]).call(numbers, count, 8, byValue)
+//   byValue.close()
+//
+// It takes numbers and pointers (at most 8), each given to `body` as an int cut to its type, and
+// gives one: the number `body` gives, a bool as 1 or 0, nothing as 0. The body runs on the thread
+// that made the foreign call it arrives in, while that call waits: a callback arriving on any other
+// thread (a system's own, one the foreign code started) ends the program with a message naming
+// it. An error the body does not catch is reported as a thread's is (Program.onUncaughtError, or
+// reported and the exit code 70), and the callback gives 0; it never goes into the foreign code's
+// frames. exit() in a body ends the program there, its exit hooks run first. The address is valid
+// until close(): called after it, the program ends with a message, or, once another callback has
+// taken its slot, that one runs, as a dangling pointer in C would. A sandbox refuses it, as it
+// does foreign functions.
+//
+// A program has 256 callbacks open at once at most, or as many as ForeignCallback.slots says:
+// write `ForeignCallback.slots = 512` (or 1024) in its code, with a number, and `ww build` keeps
+// room for that many in the program it makes.
+class ForeignCallback : AutoCloseable {
+  // What it takes.
+  val params : view List<CType>
+  // What it gives.
+  val result : CType
+  private val slot : int
+  private var open = true
+
+  // A callback that runs `body`, a function taking as many ints as `params` has kinds.
+  fun init(params : view List<CType>, result : CType = CType.void, body : Function) {
+    if (params.size > 8) { throw IllegalArgumentException("a foreign callback takes at most 8 arguments, not ${params.size}") }
+    for (kind in params) {
+      if (kind == CType.void or kind == CType.wideString or kind == CType.utf8String) {
+        throw IllegalArgumentException("a foreign callback takes numbers and pointers, not $kind")
+      }
+    }
+    if (result == CType.wideString or result == CType.utf8String) {
+      throw IllegalArgumentException("a foreign callback gives a number or a pointer, not $result")
+    }
+    this.params = params
+    this.result = result
+    val kinds : List<int> = []
+    for (kind in params) { kinds.add(kind.ordinal) }
+    this.slot = __foreignCallbacks.open(kinds, result.ordinal, body, slots)
+  }
+
+  // Where foreign code calls it: given for a parameter of CType.pointer (or this callback itself,
+  // which ForeignFunction.call takes for one). An IllegalStateException once it is closed.
+  val address : int
+    get() => open ? __foreignCallbacks.address(slot) : throw IllegalStateException("the foreign callback has been closed")
+  // Whether it is still there to be called.
+  val isOpen : bool
+    get() => open
+
+  // Frees its slot for another callback; its address may then be another's.
+  override fun close() {
+    if (open) {
+      open = false
+      __foreignCallbacks.close(slot)
+    }
+  }
+
+  // ForeignCallback(pointer, pointer -> int32).
+  override fun toString() : string => "ForeignCallback(${params.join(", ")} -> $result)"
+
+  static {
+    // How many callbacks the program may have open at once: 256, 512 or 1024. Set it in the
+    // program's own code with a number, `ForeignCallback.slots = 512`, so that `ww build` reads it.
+    var slots : int = 256
+  }
 }
 
 // What foreign calls leave behind.
@@ -184,6 +262,12 @@ class Memory : AutoCloseable {
       return made
     }
   }
+}
+
+external object __foreignCallbacks {
+  fun open(kinds : view List<int>, result : int, body : Function, slots : int) : int
+  fun address(slot : int) : int
+  fun close(slot : int)
 }
 
 external object __foreign {

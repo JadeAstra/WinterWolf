@@ -111,3 +111,39 @@ println(Foreign.lastError)                           // GetLastError, read at on
 - While a foreign function runs, the program's other threads go on.
 - What a foreign function does with what it is given is not checked: a wrong declaration or a
   bad pointer can end the program, as it would in C. A sandbox refuses all of it.
+
+A **`ForeignCallback`** is an address foreign code can call, which runs a function of the
+program: a comparator for `qsort`, what `EnumWindows` calls for each window.
+
+```ww
+val numbers = Memory(8 * 3)
+for (i in 0 ..< 3) { numbers.putInt64(8 * i, [30, 10, 20][i]) }
+val byValue = ForeignCallback([CType.pointer, CType.pointer], CType.int32) { a, b ->
+  val x = numbers.int64(a - numbers.address)     // each pointer is a place in the memory
+  val y = numbers.int64(b - numbers.address)
+  x < y ? -1 : x > y ? 1 : 0
+}
+Library("msvcrt").function("qsort", [CType.pointer, CType.int64, CType.int64, CType.pointer])
+  .call(numbers, 3, 8, byValue)                  // a callback is passed for a pointer
+byValue.close()                                  // once nothing will call it any more
+```
+
+- It takes numbers and pointers, at most 8, each given to the body as an `int` cut to its type,
+  and gives one: the number the body gives, a `bool` as 1 or 0, nothing as 0. The body takes as
+  many arguments as there are parameters, checked as the callback is made.
+- It runs on the thread that made the foreign call it arrives in, while that call waits. Arriving
+  on any other thread (one the system calls a console handler or a signal on, one the foreign code
+  started) it ends the program with a message naming where the callback was made, rather than what
+  C leaves undefined; so does one called after `close()`, unless another callback has taken its
+  place by then.
+- An error its body does not catch never goes into the foreign code's frames: it is reported as a
+  thread's is (to `Program.onUncaughtError`, or reported and the exit code 70) and the callback
+  gives 0. `exit()` in a body ends the program there, its exit hooks first.
+- A program has 256 open at once at most, and the 257th is an `IllegalStateException` that says
+  what to do: write `ForeignCallback.slots = 512` (or `1024`) in the program's code, with a
+  number. `ww build` reads it there, and keeps that many in the program it makes; a program that
+  makes no callback keeps none (each 256 is about 20 KB). On Linux a built program keeps the parts
+  a callback's come after too (`cmake/left_out.ld`), since only the end of its code can be cut.
+- A call through one costs about 0.1 µs (100,000 calls from `qsort`, a body that adds one). No
+  memory is made executable for it: the addresses are a table of small functions compiled into
+  `ww`. A sandbox refuses it.
