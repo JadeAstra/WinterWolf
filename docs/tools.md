@@ -29,7 +29,10 @@ comes from, and its license) and license files. `ww tools/tests/fetch.ww` downlo
 fixed commits and versions in `tools/tests/sources.json`, each file checked against its SHA-256),
 and again when that list changes; `--check` only says what is missing. The test runner stops at
 once, naming it, while any is missing. The Unicode Character Database files `tools/unicode`
-makes WinterWolf's Unicode tables from are fetched into `tests/remote` too.
+makes WinterWolf's Unicode tables from are fetched into `tests/remote` too, and so is test262,
+ECMAScript's conformance suite (about 90 MB more, one archive), which no suite test reads:
+`tools/jsnip/test262.ww` measures JSnip's reader on it, against reference results made as
+`tests/remote/README.md` says.
 
 Windows (Jade, on a Wayland desktop) and `ww build --exe` work there too. A test of something only
 Windows has says so in a line `// windows only: <why>` and is passed over. macOS has the same code

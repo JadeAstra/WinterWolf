@@ -1,0 +1,178 @@
+// ---- Tar ----
+
+// tar archives (POSIX ustar and pax, with GNU's long names): what .tar and, gzipped, .tar.gz and
+// .tgz files hold, as GitHub's archives of a commit and npm's packages are made.
+//
+//   val entries = Tar.read(Gzip.decompress(FilePath("test262.tar.gz").readBytes()))
+//   for (e in entries) { if (e.isFile()) { println("${e.name}: ${e.data.size} bytes") } }
+//   Tar.extract(Gzip.decompress(packed), FilePath("out"), stripComponents = 1)
+
+// One entry of an archive: its path (with '/' between folders, as the archive has it), its kind
+// as tar writes it ('0' a file, '5' a folder, '2' a symbolic link, '1' a hard link, and the rest),
+// its contents (a file's; empty for the others), its permissions (0o644 and the like), when it
+// was last changed (seconds since 1970) and, for a link, what it names.
+data TarEntry(val name : string, val kind : char, val data : Bytes, val mode : int, val modified : int, val linkName : string) {
+  // True for a file ('0', or '7', which old tars wrote for a contiguous one).
+  fun isFile() : bool => kind == '0' or kind == '7'
+  // True for a folder.
+  fun isDirectory() : bool => kind == '5'
+  // True for a symbolic link, which `linkName` names the target of.
+  fun isSymbolicLink() : bool => kind == '2'
+}
+
+// Reads tar archives and unpacks them into a folder. Writing one is not here yet.
+object Tar {
+  // Every entry of an uncompressed archive, in its order: pax's extended headers (a long path, a
+  // size past 8 GB, the time) and GNU's long names applied to the entry they come before, and
+  // not given as entries themselves. A DataFormatException where it is not tar or is damaged (a
+  // header whose checksum is not right, an entry cut short).
+  fun read(archive : Bytes) : List<TarEntry> throws DataFormatException {
+    val out : List<TarEntry> = []
+    var at = 0
+    var global : Map<string, string> = {:}
+    var next : Map<string, string> = {:}
+    var longName : string? = null
+    var longLink : string? = null
+    var ended = false
+    while (at + 512 <= archive.size) {
+      // Two blocks of zeros end it; one is enough to stop at.
+      if (__tarZero(archive, at)) {
+        ended = true
+        break
+      }
+      val sum = __tarOctal(archive, at + 148, 8)
+      if (sum != __tarChecksum(archive, at)) { throw DataFormatException("tar header at $at whose checksum is not right (not tar, or damaged)") }
+      var name = __tarText(archive, at, 100)
+      val mode = __tarOctal(archive, at + 100, 8)
+      var size = __tarOctal(archive, at + 124, 12)
+      var modified = __tarOctal(archive, at + 136, 12)
+      val kindByte = archive[at + 156].toInt()
+      val kind = kindByte == 0 ? '0' : kindByte.char
+      var link = __tarText(archive, at + 157, 100)
+      if (__tarText(archive, at + 257, 5) == "ustar") {
+        val prefix = __tarText(archive, at + 345, 155)
+        if (prefix.isNotEmpty()) { name = prefix + "/" + name }
+      }
+      val attributes = next.isEmpty() ? global : global + next
+      if (attributes["size"] != null) { size = attributes["size"]!!.toInt() }
+      val start = at + 512
+      if (start + size > archive.size) { throw DataFormatException("tar entry '$name' cut short (${size} bytes, ${archive.size - start} there)") }
+      val data = archive[start ..< start + size]
+      at = start + (size + 511) / 512 * 512
+      if (kind == 'x' or kind == 'g') {
+        val read = __tarPax(data, name)
+        if (kind == 'g') { global = global + read } else { next = read }
+        continue
+      }
+      if (kind == 'L') {
+        longName = data.decodeToString().trimEnd('\u{0}')
+        continue
+      }
+      if (kind == 'K') {
+        longLink = data.decodeToString().trimEnd('\u{0}')
+        continue
+      }
+      if (attributes["path"] != null) { name = attributes["path"]!! } else if (longName != null) { name = longName!! }
+      if (attributes["linkpath"] != null) { link = attributes["linkpath"]!! } else if (longLink != null) { link = longLink!! }
+      if (attributes["mtime"] != null) {
+        val m = attributes["mtime"]!!
+        val dot = m.indexOf('.')
+        modified = (dot < 0 ? m : m[..<dot]).toInt()
+      }
+      next = {:}
+      longName = null
+      longLink = null
+      out.add(TarEntry(name, kind, kind == '0' or kind == '7' ? data : Bytes(0), mode, modified, link))
+    }
+    // Without its blocks of zeros it may end only where a header would begin.
+    if (!ended and at < archive.size) { throw DataFormatException("tar archive cut short in a header at $at") }
+    return out
+  }
+
+  // The archive's folders and files written under `into` (made if it is not there), the first
+  // `stripComponents` folders of each path left out (1 for GitHub's archives, whose every path
+  // begins with the repository's name and commit; npm's, with "package"). Links are not made,
+  // nor is a path that would leave `into` (an absolute one, or one going up with ..): those are
+  // passed over. The number of files written.
+  fun extract(archive : Bytes, into : FilePath, stripComponents : int = 0) : int throws DataFormatException | IOException {
+    into.mkdir()
+    var written = 0
+    for (e in read(archive)) {
+      if (!e.isFile() and !e.isDirectory()) { continue }
+      val parts = e.name.split('/').filter { it.isNotEmpty() and it != "." }
+      if (parts.size <= stripComponents) { continue }
+      val kept = parts[stripComponents ..< parts.size]
+      if (e.name.startsWith("/") or kept.any { it == ".." or it.contains('\\') or it.contains(':') }) { continue }
+      val target = FilePath(into, kept.join("/"))
+      if (e.isDirectory()) {
+        target.mkdir()
+        continue
+      }
+      target.parent?.mkdir()
+      target.writeBytes(e.data)
+      written += 1
+    }
+    return written
+  }
+}
+
+// Whether the 512 bytes at `at` are all zero.
+internal fun __tarZero(b : Bytes, at : int) : bool {
+  for (i in at ..< at + 512) {
+    if (b[i].toInt() != 0) { return false }
+  }
+  return true
+}
+
+// A header's checksum: the sum of its bytes, its own field taken as eight spaces.
+internal fun __tarChecksum(b : Bytes, at : int) : int {
+  var sum = 0
+  for (i in at ..< at + 512) {
+    sum += i >= at + 148 and i < at + 156 ? 32 : b[i].toInt()
+  }
+  return sum
+}
+
+// A header's text field: up to its first zero byte.
+internal fun __tarText(b : Bytes, at : int, size : int) : string {
+  var end = at
+  while (end < at + size and b[end].toInt() != 0) { end += 1 }
+  return b[at ..< end].decodeToString()
+}
+
+// A header's number: octal digits, between spaces or zeros; or, where its first byte has the
+// top bit set, GNU's base-256 form (a size past 8 GB).
+internal fun __tarOctal(b : Bytes, at : int, size : int) : int {
+  if ((b[at].toInt() & 0x80) != 0) {
+    var n = b[at].toInt() & 0x7F
+    for (i in at + 1 ..< at + size) { n = n * 256 + b[i].toInt() }
+    return n
+  }
+  var n = 0
+  for (i in at ..< at + size) {
+    val c = b[i].toInt()
+    if (c >= 48 and c <= 55) {
+      n = n * 8 + (c - 48)
+    } else if (c != 32 and c != 0) {
+      break
+    }
+  }
+  return n
+}
+
+// A pax extended header's records, "<length> <key>=<value>\n" each.
+internal fun __tarPax(data : Bytes, name : string) : Map<string, string> throws DataFormatException {
+  val out : Map<string, string> = {:}
+  var at = 0
+  while (at < data.size) {
+    var space = at
+    while (space < data.size and data[space].toInt() != 32) { space += 1 }
+    val length = data[at ..< space].decodeToString().toIntOrNull()
+    if (length == null or length!! <= 0 or at + length!! > data.size) { throw DataFormatException("tar: a pax header ('$name') not as pax writes it") }
+    val record = data[space + 1 ..< at + length!! - 1].decodeToString()
+    val eq = record.indexOf('=')
+    if (eq > 0) { out[record[..<eq]] = record[eq + 1 ..< record.size] }
+    at += length!!
+  }
+  return out
+}

@@ -1,10 +1,16 @@
 // The test data the repository does not keep, in tests/remote: other projects' test suites (Project
-// Wycheproof's, NIST's ACVP vectors, x509-limbo's), the third-party scripts Snippy's tests run,
+// Wycheproof's, NIST's ACVP vectors, x509-limbo's, test262), the third-party scripts Snippy's tests run,
 // and the Unicode Character Database tools/unicode reads. Each is listed in tools/tests/sources.json with where it
 // comes from (a fixed commit or version) and its SHA-256; this downloads those not here or not
 // right, checks each against its hash, and makes the files the tests read from them (x509-limbo's
 // part, and the ML-DSA vectors' quick part). A clone runs it once, and again when sources.json
 // changes; the test runner stops at once, naming this, while any is missing.
+//
+// A suite of thousands of files (test262) is listed under "archives": one .tar.gz of a fixed
+// commit, checked against its hash and unpacked into its folder, which then holds a file
+// `.fetched` with that hash; the folder is right while `.fetched` names the hash listed. No suite
+// test reads an archive (tools/jsnip/test262.ww reads test262), so the test runner does not wait
+// for one.
 //
 //   ww tools/tests/fetch.ww            download what is missing or wrong
 //   ww tools/tests/fetch.ww --check    only say what is missing or wrong (exit code 1 if any)
@@ -46,11 +52,31 @@ fun isRight(w : Wanted) : bool {
   return Sha256.hash(file.readBytes()).toHex() == w.keptSha256
 }
 
+// An archive: the folder it is unpacked into, the .tar.gz's address, size and SHA-256, and how
+// many folders to leave out of the front of each path in it (1 for GitHub's).
+data Archive(val path : string, val url : string, val size : int, val sha256 : string, val stripComponents : int)
+
+val archives = ((sources["archives"] ?: []) as List<any?>).map {
+  val m = it as Map<string, any?>
+  Archive(m["path"] as string, m["url"] as string, (m["size"] as Number).toInt(), m["sha256"] as string,
+          ((m["stripComponents"] ?: 0) as Number).toInt())
+}
+
+// Whether the archive is here, unpacked from the download listed.
+fun isUnpacked(a : Archive) : bool {
+  val marker = FilePath(root, a.path + "/.fetched")
+  return marker.exists() and marker.readText().trim() == a.sha256
+}
+
 val missing = files.filter { !isRight(it) }
+val missingArchives = archives.filter { !isUnpacked(it) }
 if (checkOnly) {
   for (w in missing) { println("missing or not right: ${w.path}") }
-  println(missing.isEmpty() ? "all ${files.size} files here and right" : "${missing.size} of ${files.size} files missing or not right: run ww tools/tests/fetch.ww")
-  exit(missing.isEmpty() ? 0 : 1)
+  for (a in missingArchives) { println("missing or not right: ${a.path}/ (an archive)") }
+  val all = files.size + archives.size
+  val wrong = missing.size + missingArchives.size
+  println(wrong == 0 ? "all $all files and archives here and right" : "$wrong of $all files and archives missing or not right: run ww tools/tests/fetch.ww")
+  exit(wrong == 0 ? 0 : 1)
 }
 
 // Downloads one: to a file beside it first, put in place only when its hash is right.
@@ -77,6 +103,34 @@ for ((i, w) in missing.withIndex()) {
   } catch (e : IOException) {
     failed++
     println("${w.path}: not downloaded from ${w.url}: ${e.message}")
+  } finally {
+    if (part.exists()) { part.delete() }
+  }
+}
+
+// The archives: each downloaded beside its folder, checked, and unpacked into the folder afresh
+// (what was there before removed, so that no file of an older commit stays).
+for (a in missingArchives) {
+  val folder = FilePath(root, a.path)
+  val part = FilePath(folder.text + ".tar.gz.part")
+  try {
+    folder.parent!!.mkdir()
+    val response = client.download(a.url, part)
+    if (response.status != 200) { throw IOException("HTTP ${response.status}") }
+    val data = part.readBytes()
+    if (data.size != a.size or Sha256.hash(data).toHex() != a.sha256) {
+      throw IOException("${data.size} bytes that are not the ones listed (${a.size}, SHA-256 ${a.sha256})")
+    }
+    if (folder.exists()) { folder.deleteRecursively() }
+    val count = Tar.extract(Gzip.decompress(data), folder, a.stripComponents)
+    FilePath(folder, ".fetched").writeText(a.sha256 + "\n")
+    println("${a.path}/: $count files unpacked")
+  } catch (e : IOException) {
+    failed++
+    println("${a.path}/: not downloaded from ${a.url}: ${e.message}")
+  } catch (e : DataFormatException) {
+    failed++
+    println("${a.path}/: not unpacked: ${e.message}")
   } finally {
     if (part.exists()) { part.delete() }
   }
@@ -149,5 +203,5 @@ for (kind in ["seed", "noseed"]) {
   to.writeText(Json.write({"algorithm": all["algorithm"], "testGroups": groups}) + "\n")
   println("made tests/remote/wycheproof/mldsa_44_sign_${kind}_quick.json (${groups.size} groups, $cases cases)")
 }
-println(failed == 0 ? "all ${files.size} files here and right" : "$failed not downloaded")
+println(failed == 0 ? "all ${files.size} files and ${archives.size} archives here and right" : "$failed not downloaded")
 exit(failed == 0 ? 0 : 1)

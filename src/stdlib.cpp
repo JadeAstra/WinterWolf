@@ -123,7 +123,7 @@ int radixOf(VM& vm, int argc, const Value* args, int i) {
     return static_cast<int>(radix);
 }
 
-enum class CharacterClass { Letter, Digit, LetterOrDigit, Whitespace, Upper, Lower, Title, Cased, CaseIgnorable };
+enum class CharacterClass { Letter, Digit, LetterOrDigit, Whitespace, Upper, Lower, Title, Cased, CaseIgnorable, IdStart, IdContinue };
 
 // What kind a character is, as Java's Character methods say (unicode.h): the same on every system.
 bool characterIs(uint32_t c, CharacterClass which) {
@@ -137,6 +137,8 @@ bool characterIs(uint32_t c, CharacterClass which) {
         case CharacterClass::Title: return unicode::isTitleCase(c);
         case CharacterClass::Cased: return unicode::isCased(c);
         case CharacterClass::CaseIgnorable: return unicode::isCaseIgnorable(c);
+        case CharacterClass::IdStart: return unicode::isIdStart(c);
+        case CharacterClass::IdContinue: return unicode::isIdContinue(c);
     }
     return false;
 }
@@ -892,6 +894,8 @@ void registerCharMethods(VM& vm) {
     CHARACTER_CLASS("isTitleCase", Title)
     CHARACTER_CLASS("isCased", Cased)
     CHARACTER_CLASS("isCaseIgnorable", CaseIgnorable)
+    CHARACTER_CLASS("isIdStart", IdStart)
+    CHARACTER_CLASS("isIdContinue", IdContinue)
 #undef CHARACTER_CLASS
     // Its general category, as Unicode (16.0) names it: "Lu", "Nd", "Zs" and the rest, "Cn" for
     // one unassigned (the Snippy speed plan, part 1: Snippy's unicodedata.category reads it).

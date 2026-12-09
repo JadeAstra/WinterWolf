@@ -20,7 +20,7 @@ enum class Category : uint8_t {
 // The properties of PropList.txt and DerivedCoreProperties.txt the table carries.
 enum Property : uint16_t {
     kAlphabetic = 1, kUppercase = 2, kLowercase = 4, kWhiteSpace = 8, kCased = 16, kCaseIgnorable = 32, kHexDigit = 64,
-    kJoinControl = 128, kIdeographic = 256,
+    kJoinControl = 128, kIdeographic = 256, kIdStart = 512, kIdContinue = 1024,
 };
 
 Category category(uint32_t c);
@@ -38,6 +38,10 @@ bool isLowerCase(uint32_t c);       // Lowercase: Ll and Other_Lowercase
 bool isTitleCase(uint32_t c);       // Lt
 bool isCased(uint32_t c);           // Cased: upper, lower or title case (Uppercase, Lowercase or Lt)
 bool isCaseIgnorable(uint32_t c);   // Case_Ignorable: passed over when a word's case is looked for (', ., marks)
+// ID_Start and ID_Continue (UAX #31): what may begin an identifier and what may go on with one, as
+// ECMAScript and other languages take them (letters, letter numbers; then marks, digits, connectors).
+bool isIdStart(uint32_t c);
+bool isIdContinue(uint32_t c);
 // Every code point that is Cased or has a case mapping or folding of its own, in order (about
 // 3,000; found once, by the blocks of the table that have any).
 const std::vector<uint32_t>& casedCodePoints();

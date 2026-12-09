@@ -55,6 +55,35 @@ Which program is which file there, and why each was picked, is in
 `tests/snippy_programs/scripts/SOURCES.md`; what CPython gives for each (`.out`, `.err`) is kept
 there too, in the repository.
 
+## test262/
+
+ECMAScript's conformance suite (https://github.com/tc39/test262, commit
+e6c3a0141f64e746b0df54f69dba7cd17791337f), unchanged: the whole repository, fetched as GitHub's
+.tar.gz of that commit (9,655,391 bytes) and unpacked by fetch.ww (std's `Tar` and `Gzip`), 57,437
+files. Not read by the suite: `tools/jsnip/test262.ww` measures JSnip's reader (a JavaScript-like
+language's; the JSnip plan, part J1) on it, so the test runner does not wait for it. Under the BSD
+3-clause licence, its `LICENSE` file.
+
+## jsnip/
+
+Made here, not downloaded, and not fetchable by fetch.ww: what acorn (ESTree's reference reader,
+acorn 8.19.0 from https://registry.npmjs.org/acorn/-/acorn-8.19.0.tgz, MIT licence) and V8 (Node.js
+v26.15.0's engine, https://nodejs.org/dist/v26.15.0/) make of each file `tools/jsnip/test262.ww`
+reads, made by `tools/jsnip/reference.mjs` in WSL:
+
+- `test262-acorn.jsonl`: for each test262 file and each way it is read (a sloppy script, a strict
+  one, a module), the SHA-256 of acorn's tree as the tools dump it, or acorn's and V8's messages
+  where they refuse it (103,899 lines).
+- `corpus/npm/`: npm 11 as it comes inside Node.js v26.15.0's Linux tarball (`lib/node_modules/npm`,
+  1,127 .js, .mjs and .cjs files, Artistic License 2.0 and its packages' own licences): real code,
+  read as CommonJS or as modules as its package.json files say.
+- `corpus-acorn.jsonl`: the same for the corpus.
+
+To make them again (Node.js and acorn unpacked in WSL, test262 fetched):
+
+    node --experimental-vm-modules tools/jsnip/reference.mjs <acorn>/dist/acorn.mjs test262 tests/remote/test262 tests/remote/jsnip/test262-acorn.jsonl
+    node --experimental-vm-modules tools/jsnip/reference.mjs <acorn>/dist/acorn.mjs corpus tests/remote/jsnip/corpus tests/remote/jsnip/corpus-acorn.jsonl
+
 ## ucd-16.0.0/
 
 Seven files of the Unicode Character Database 16.0.0 (https://www.unicode.org/Public/16.0.0/ucd/),

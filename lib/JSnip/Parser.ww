@@ -1,0 +1,2268 @@
+// JSnip's source read into its syntax tree (Ast.ww), as ECMAScript's grammar reads it, by
+// recursive descent: a script or a module, sloppy or strict, with the early errors a program
+// must be refused for before it runs (names declared twice, break without a loop, a regular
+// expression that is not one, and the rest). An expression that may turn out to be an arrow
+// function's parameters or an assignment's pattern is read as an expression and made a pattern
+// afterwards, checked then for what a pattern may not hold.
+//
+//   val tree = jsParse("let x = 1 + 2;", "hello.js")
+//   println(jsDump(tree))
+//
+// Ported from acorn (https://github.com/acornjs/acorn, 8.19.0), MIT licence, Copyright (C)
+// 2012-2022 by various contributors: see LICENSE-acorn.txt beside this file.
+
+// The tree of a program's source; a JsSyntaxError where it is not JSnip. A module (`module`) is
+// strict and may import and export; CommonJS code (`commonjs`) may return at its top, as a
+// function's body.
+fun jsParse(source : string, file : string = "<unknown>", module : bool = false, commonjs : bool = false) : JsProgram throws JsSyntaxError =>
+  JsParser(source, file, module, commonjs).parseProgram()
+
+class JsParser {
+  val file : string
+  internal val lx : JsLexer
+  internal val src : string
+  val module : bool
+  internal val commonjs : bool
+  internal var strict = false
+  internal val scopes : List<JsScope> = []
+  internal var labels : List<JsLabel> = []
+  internal val privates : List<JsPrivateScope> = []
+  internal val exported : Set<string> = Set()
+  internal val undefinedExports : Map<string, JsNode> = {:}
+  // Where the first yield, await, and await used as a name came since the parameters being read
+  // began (-1 for none): an arrow's parameters may hold none of them.
+  internal var yieldPos = -1
+  internal var awaitPos = -1
+  internal var awaitIdentPos = -1
+  // Where an expression that may be an arrow function's parameters begins.
+  internal var potentialArrowAt = -1
+  internal var potentialArrowInForAwait = false
+
+  fun init(source : string, file : string = "<unknown>", module : bool = false, commonjs : bool = false) {
+    lx = JsLexer(source, file)
+    lx.module = module
+    src = source
+    this.file = file
+    this.module = module
+    this.commonjs = commonjs
+  }
+
+  // ---- Errors ----
+
+  internal fun raise(at : int, description : string) : JsSyntaxError => lx.errorAt(description, at)
+
+  // What is wrong with the current token being here, as Node's engine says it.
+  internal fun unexpected() : JsSyntaxError {
+    if (lx.kind == JsTokenKind.Name and lx.escaped and (lx.text in __jsKeywords or strict and lx.text in __jsStrictReserved)) {
+      return raise(lx.start, "Keyword must not contain escaped characters")
+    }
+    return raise(lx.start, unexpectedText())
+  }
+
+  internal fun unexpectedText() : string => when (lx.kind) {
+    JsTokenKind.End -> "Unexpected end of input"
+    JsTokenKind.Number, JsTokenKind.BigInt -> "Unexpected number"
+    JsTokenKind.String -> "Unexpected string"
+    JsTokenKind.Template -> "Unexpected template string"
+    JsTokenKind.RegExp -> "Unexpected regular expression"
+    JsTokenKind.PrivateName -> "Unexpected identifier '#${lx.text}'"
+    JsTokenKind.Name -> lx.text in __jsKeywords ? "Unexpected token '${lx.text}'" :
+                        strict and lx.text in __jsStrictReserved ? "Unexpected strict mode reserved word" :
+                        lx.text == "enum" ? "Unexpected reserved word" : "Unexpected identifier '${lx.text}'"
+    else -> "Unexpected token '${lx.text}'"
+  }
+
+  // ---- Tokens ----
+
+  internal fun next() throws JsSyntaxError { lx.next() }
+
+  // The current token is the punctuator `s`.
+  internal fun isP(s : string) : bool => lx.kind == JsTokenKind.Punct and lx.text == s
+  // The current token is the name `s`, written without escapes (a keyword, or a word that is one
+  // only in places: async, of, let, get).
+  internal fun isName(s : string) : bool => lx.kind == JsTokenKind.Name and lx.text == s and !lx.escaped
+
+  internal fun eatP(s : string) : bool throws JsSyntaxError {
+    if (!isP(s)) { return false }
+    lx.next()
+    return true
+  }
+
+  internal fun eatName(s : string) : bool throws JsSyntaxError {
+    if (!isName(s)) { return false }
+    lx.next()
+    return true
+  }
+
+  internal fun expectP(s : string) throws JsSyntaxError {
+    if (!eatP(s)) { throw unexpected() }
+  }
+
+  internal fun expectName(s : string) throws JsSyntaxError {
+    if (!eatName(s)) { throw unexpected() }
+  }
+
+  // A keyword, written without escapes.
+  internal fun isKeyword() : bool => lx.kind == JsTokenKind.Name and !lx.escaped and lx.text in __jsKeywords
+
+  internal fun canInsertSemicolon() : bool => lx.kind == JsTokenKind.End or isP("}") or lx.newlineBefore
+
+  internal fun semicolon() throws JsSyntaxError {
+    if (!eatP(";") and !canInsertSemicolon()) { throw unexpected() }
+  }
+
+  // At `close` after a trailing comma: past it unless `notNext`.
+  internal fun afterTrailingComma(close : string, notNext : bool = false) : bool throws JsSyntaxError {
+    if (!isP(close)) { return false }
+    if (!notNext) { lx.next() }
+    return true
+  }
+
+  // ---- Places ----
+
+  internal fun here() : JsPos => JsPos(lx.start, lx.tokLine, lx.tokCol)
+
+  internal fun posOf(n : JsNode) : JsPos => JsPos(n.start, n.line, n.col)
+
+  // The node placed from `s` to the end of the token last read.
+  internal fun <T : JsNode> fin(node : T, s : JsPos) : T {
+    node.start = s.start
+    node.line = s.line
+    node.col = s.col
+    node.end = lx.lastEnd
+    node.endLine = lx.lastEndLine
+    node.endCol = lx.lastEndCol
+    return node
+  }
+
+  // The node placed where `other` is.
+  internal fun <T : JsNode> same(node : T, other : JsNode) : T {
+    node.start = other.start
+    node.line = other.line
+    node.col = other.col
+    node.end = other.end
+    node.endLine = other.endLine
+    node.endCol = other.endCol
+    return node
+  }
+
+  // ---- Scopes ----
+
+  internal fun enterScope(flags : int) { scopes.add(JsScope(flags)) }
+  internal fun exitScope() { scopes.removeLast() }
+  internal fun currentScope() : JsScope => scopes.last()
+
+  internal fun currentVarScope() : JsScope {
+    var i = scopes.size - 1
+    while (true) {
+      val s = scopes[i]
+      if ((s.flags & (__jsScopeVar | __jsScopeFieldInit | __jsScopeStaticBlock)) != 0) { return s }
+      i -= 1
+    }
+  }
+
+  // Where this, super and new.target come from: arrows passed over.
+  internal fun currentThisScope() : JsScope {
+    var i = scopes.size - 1
+    while (true) {
+      val s = scopes[i]
+      if ((s.flags & (__jsScopeVar | __jsScopeFieldInit | __jsScopeStaticBlock)) != 0 and (s.flags & __jsScopeArrow) == 0) { return s }
+      i -= 1
+    }
+  }
+
+  internal fun inFunction() : bool => (currentVarScope().flags & __jsScopeFunction) != 0
+  internal fun inGenerator() : bool => (currentVarScope().flags & __jsScopeGenerator) != 0
+  internal fun inAsync() : bool => (currentVarScope().flags & __jsScopeAsync) != 0
+  internal fun inStaticBlock() : bool => (currentVarScope().flags & __jsScopeStaticBlock) != 0
+
+  // Whether await is an operator here.
+  internal fun canAwait() : bool {
+    var i = scopes.size - 1
+    while (i >= 0) {
+      val f = scopes[i].flags
+      if ((f & (__jsScopeStaticBlock | __jsScopeFieldInit)) != 0) { return false }
+      if ((f & __jsScopeFunction) != 0) { return (f & __jsScopeAsync) != 0 }
+      i -= 1
+    }
+    return module
+  }
+
+  internal fun allowReturn() : bool => inFunction() or commonjs and (currentVarScope().flags & __jsScopeTop) != 0
+  internal fun allowSuper() : bool => (currentThisScope().flags & __jsScopeSuper) != 0
+  internal fun allowDirectSuper() : bool => (currentThisScope().flags & __jsScopeDirectSuper) != 0
+
+  internal fun allowNewTarget() : bool {
+    var i = scopes.size - 1
+    while (i >= 0) {
+      val f = scopes[i].flags
+      if ((f & (__jsScopeStaticBlock | __jsScopeFieldInit)) != 0 or (f & __jsScopeFunction) != 0 and (f & __jsScopeArrow) == 0) { return true }
+      i -= 1
+    }
+    return false
+  }
+
+  internal fun allowUsing() : bool {
+    val f = currentScope().flags
+    if ((f & __jsScopeSwitch) != 0) { return false }
+    return module or (f & __jsScopeTop) == 0
+  }
+
+  internal fun treatFunctionsAsVarIn(s : JsScope) : bool => (s.flags & __jsScopeFunction) != 0 or !module and (s.flags & __jsScopeTop) != 0
+
+  internal fun functionFlags(isAsync : bool, generator : bool) : int =>
+    __jsScopeFunction | (isAsync ? __jsScopeAsync : 0) | (generator ? __jsScopeGenerator : 0)
+
+  // The name declared in the current scope, as `binding` binds it: an error where the scopes
+  // already hold it so.
+  internal fun declareName(name : string, binding : int, at : int) throws JsSyntaxError {
+    var redeclared = false
+    if (binding == __jsBindLexical) {
+      val s = currentScope()
+      redeclared = name in s.lexical or name in s.functions or name in s.vars
+      s.lexical.add(name)
+      if (module and (s.flags & __jsScopeTop) != 0) { undefinedExports.remove(name) }
+    } else if (binding == __jsBindSimpleCatch) {
+      val s = currentScope()
+      s.lexical.add(name)
+      s.catchName = name
+    } else if (binding == __jsBindFunction) {
+      val s = currentScope()
+      redeclared = treatFunctionsAsVarIn(s) ? name in s.lexical : name in s.lexical or name in s.vars
+      s.functions.add(name)
+    } else {
+      var i = scopes.size - 1
+      while (i >= 0) {
+        val s = scopes[i]
+        if (name in s.lexical and s.catchName != name or !treatFunctionsAsVarIn(s) and name in s.functions) {
+          redeclared = true
+          break
+        }
+        s.vars.add(name)
+        if (module and (s.flags & __jsScopeTop) != 0) { undefinedExports.remove(name) }
+        if ((s.flags & __jsScopeVar) != 0) { break }
+        i -= 1
+      }
+    }
+    if (redeclared) { throw raise(at, "Identifier '$name' has already been declared") }
+  }
+
+  // ---- Programs ----
+
+  fun parseProgram() : JsProgram throws JsSyntaxError {
+    lx.next()
+    val s = JsPos(0, 1, 0)
+    strict = module or strictDirectiveAhead()
+    enterScope(__jsScopeTop)
+    val body = parseStatementList(true, true)
+    if (lx.kind != JsTokenKind.End) { throw unexpected() }
+    if (module and !undefinedExports.isEmpty()) {
+      var first : JsNode? = null
+      for (n in undefinedExports.values) {
+        if (first == null or n.start < first!!.start) { first = n }
+      }
+      throw raise(first!!.start, "Export '${(first as JsIdentifier).name}' is not defined in module")
+    }
+    val program = JsProgram(body, module ? "module" : "script")
+    program.start = 0
+    program.line = 1
+    program.col = 0
+    program.end = src.size
+    program.endLine = lx.tokEndLine
+    program.endCol = lx.tokEndCol
+    exitScope()
+    return program
+  }
+
+  // Statements up to a } or the end: a directive prologue first (strings alone, "use strict"
+  // among them) where `directives`.
+  internal fun parseStatementList(directives : bool, topLevel : bool) : List<JsNode> throws JsSyntaxError {
+    val body : List<JsNode> = []
+    var prologue = directives
+    while (lx.kind != JsTokenKind.End and !isP("}")) {
+      val startsString = lx.kind == JsTokenKind.String
+      val statement = parseStatement(null, topLevel)
+      if (prologue) {
+        if (startsString and statement is JsExpressionStatement and (statement as JsExpressionStatement).expression is JsLiteral and
+            ((statement as JsExpressionStatement).expression as JsLiteral).value is string and (src[statement.start] == '"' or src[statement.start] == '\'')) {
+          val e = (statement as JsExpressionStatement).expression as JsLiteral
+          (statement as JsExpressionStatement).directive = e.raw[1 ..< e.raw.size - 1]
+        } else {
+          prologue = false
+        }
+      }
+      body.add(statement)
+    }
+    return body
+  }
+
+  // Whether the body beginning at the current token opens with a directive prologue holding
+  // "use strict" (looked at before the body is read, so that its parameters and name are checked
+  // as strict code's).
+  internal fun strictDirectiveAhead() : bool {
+    val saved = lx.save()
+    var result = false
+    try {
+      while (lx.kind == JsTokenKind.String) {
+        val isUse = lx.text == "'use strict'" or lx.text == "\"use strict\""
+        lx.next()
+        if (isP(";")) {
+          if (isUse) {
+            result = true
+            break
+          }
+          lx.next()
+          continue
+        }
+        if (isP("}") or lx.kind == JsTokenKind.End or lx.newlineBefore and !continuesExpression()) {
+          if (isUse) {
+            result = true
+            break
+          }
+          continue
+        }
+        break
+      }
+    } catch (e : JsSyntaxError) {
+    }
+    lx.restore(saved)
+    return result
+  }
+
+  // Whether the current token, after a line break, would go on with the expression before it.
+  internal fun continuesExpression() : bool {
+    if (lx.kind == JsTokenKind.Template) { return true }
+    if (lx.kind == JsTokenKind.Name) { return !lx.escaped and (lx.text == "in" or lx.text == "instanceof") }
+    if (lx.kind != JsTokenKind.Punct) { return false }
+    val t = lx.text
+    if (t == "++" or t == "--") { return false }
+    val c = t[0]
+    return c == '(' or c == '.' or c == '[' or c == '+' or c == '-' or c == '/' or c == '*' or c == '%' or c == '<' or c == '>' or
+           c == '=' or c == ',' or c == '?' or c == '^' or c == '&' or c == '|' or t == "!=" or t == "!=="
+  }
+
+  // ---- Statements ----
+
+  // Whether `let` begins a lexical declaration here; `context` non-null where only a statement
+  // (not a declaration) may stand.
+  internal fun isLet(context : string?) : bool throws JsSyntaxError {
+    if (!isName("let")) { return false }
+    val p = lx.peek()
+    if (p.kind == JsTokenKind.Punct and p.text == "[") { return true }
+    if (p.kind == JsTokenKind.Name and p.escaped and context == null) { return true }
+    if (context != null) { return false }
+    if (p.kind == JsTokenKind.Punct and p.text == "{") { return true }
+    if (p.kind == JsTokenKind.Name) { return p.escaped or !(p.text == "in" or p.text == "instanceof") }
+    return false
+  }
+
+  // async function, with no line break between.
+  internal fun isAsyncFunction() : bool throws JsSyntaxError {
+    if (!isName("async")) { return false }
+    val p = lx.peek()
+    return p.kind == JsTokenKind.Name and p.text == "function" and !p.escaped and !p.newlineBefore
+  }
+
+  // using x = ..., await using x = ...: the kind, or null where this is no such declaration.
+  internal fun usingKind(isFor : bool) : string? throws JsSyntaxError {
+    if (isName("using")) {
+      val saved = lx.save()
+      lx.next()
+      var ok = !lx.newlineBefore and lx.kind == JsTokenKind.Name and (lx.escaped or !(lx.text == "in" or lx.text == "instanceof"))
+      if (ok and isFor and lx.text == "of" and !lx.escaped) {
+        lx.next()
+        ok = isP("=")
+      }
+      lx.restore(saved)
+      return ok ? "using" : null
+    }
+    if (isName("await")) {
+      val saved = lx.save()
+      lx.next()
+      var ok = !lx.newlineBefore and isName("using")
+      if (ok) {
+        lx.next()
+        ok = !lx.newlineBefore and lx.kind == JsTokenKind.Name and (lx.escaped or !(lx.text == "in" or lx.text == "instanceof"))
+      }
+      lx.restore(saved)
+      return ok ? "await using" : null
+    }
+    return null
+  }
+
+  // A statement or declaration; `context` "if", "label", "do", "while", "for", "with" (and those
+  // with "label" after, for a labelled statement there) where only a statement may stand.
+  internal fun parseStatement(context : string?, topLevel : bool = false) : JsNode throws JsSyntaxError {
+    val s = here()
+    if (isLet(context)) {
+      if (context != null) { throw raise(lx.start, "Lexical declaration cannot appear in a single-statement context") }
+      return parseVarStatement(s, "let")
+    }
+    if (lx.kind == JsTokenKind.Name and !lx.escaped) {
+      when (lx.text) {
+        "break", "continue" -> return parseBreakContinue(s, lx.text == "break")
+        "debugger" -> {
+          next()
+          semicolon()
+          return fin(JsDebuggerStatement(), s)
+        }
+        "do" -> return parseDo(s)
+        "for" -> return parseFor(s)
+        "function" -> {
+          if (context != null and (strict or context != "if" and context != "label")) {
+            throw raise(lx.start, strict ? "In strict mode code, functions can only be declared at top level or inside a block." :
+                                           "In non-strict mode code, functions can only be declared at top level, inside a block, or as the body of an if statement.")
+          }
+          next()
+          return parseFunction(s, true, context != null, false, false, null)
+        }
+        "class" -> {
+          if (context != null) { throw unexpected() }
+          return parseClass(s, true, false)
+        }
+        "if" -> return parseIf(s)
+        "return" -> return parseReturn(s)
+        "switch" -> return parseSwitch(s)
+        "throw" -> return parseThrow(s)
+        "try" -> return parseTry(s)
+        "const", "var" -> {
+          val kind = lx.text
+          if (context != null and kind != "var") { throw raise(lx.start, "Lexical declaration cannot appear in a single-statement context") }
+          return parseVarStatement(s, kind)
+        }
+        "while" -> return parseWhile(s)
+        "with" -> return parseWith(s)
+        "import" -> {
+          val p = lx.peek()
+          if (p.kind == JsTokenKind.Punct and (p.text == "(" or p.text == ".")) {
+            return parseExpressionStatement(s, parseExpression(null))
+          }
+          if (!topLevel or !module) { throw raise(lx.start, "Cannot use import statement outside a module") }
+          return parseImport(s)
+        }
+        "export" -> {
+          if (!topLevel or !module) { throw raise(lx.start, "Unexpected token 'export'") }
+          return parseExport(s)
+        }
+      }
+    }
+    if (isP("{")) { return parseBlock(true) }
+    if (isP(";")) {
+      next()
+      return fin(JsEmptyStatement(), s)
+    }
+    if (isAsyncFunction()) {
+      if (context != null) { throw raise(lx.start, "Async functions can only be declared at the top level or inside a block.") }
+      next()
+      next()
+      return parseFunction(s, true, false, false, true, null)
+    }
+    val using = usingKind(false)
+    if (using != null) {
+      if (!allowUsing()) { throw raise(lx.start, "'${using}' declarations may not be used at the top level of a script or directly in a switch case") }
+      if (context != null) { throw raise(lx.start, "Lexical declaration cannot appear in a single-statement context") }
+      if (using == "await using") {
+        if (!canAwait()) { throw raise(lx.start, "await is only valid in async functions and the top level bodies of modules") }
+        next()
+      }
+      next()
+      val node = parseVar(s, false, using!!)
+      semicolon()
+      return fin(node, s)
+    }
+    if (lx.kind == JsTokenKind.Name and !isKeyword()) {
+      val p = lx.peek()
+      if (p.kind == JsTokenKind.Punct and p.text == ":") {
+        val label = parseIdent(false, true)
+        next()
+        return parseLabeled(s, label, context)
+      }
+    }
+    val expr = parseExpression(null)
+    return parseExpressionStatement(s, expr)
+  }
+
+  internal fun parseExpressionStatement(s : JsPos, expr : JsNode) : JsNode throws JsSyntaxError {
+    semicolon()
+    return fin(JsExpressionStatement(expr), s)
+  }
+
+  internal fun parseBreakContinue(s : JsPos, isBreak : bool) : JsNode throws JsSyntaxError {
+    next()
+    var label : JsIdentifier? = null
+    if (!eatP(";") and !canInsertSemicolon()) {
+      if (lx.kind != JsTokenKind.Name) { throw unexpected() }
+      label = parseIdent(false, true)
+      semicolon()
+    }
+    var found = false
+    for (lab in labels) {
+      if (label == null or lab.name == label!!.name) {
+        if (lab.kind != null and (isBreak or lab.kind == "loop")) {
+          found = true
+          break
+        }
+        if (label != null and isBreak) {
+          found = true
+          break
+        }
+      }
+    }
+    if (!found) {
+      if (label != null) {
+        val named = labels.any { it.name == label!!.name }
+        throw raise(s.start, named ? "Illegal continue statement: '${label!!.name}' does not denote an iteration statement" : "Undefined label '${label!!.name}'")
+      }
+      throw raise(s.start, isBreak ? "Illegal break statement" : "Illegal continue statement: no surrounding iteration statement")
+    }
+    return fin(isBreak ? JsBreakStatement(label) : JsContinueStatement(label), s)
+  }
+
+  internal fun parseDo(s : JsPos) : JsNode throws JsSyntaxError {
+    next()
+    labels.add(JsLabel(null, "loop", -1))
+    val body = parseStatement("do")
+    labels.removeLast()
+    expectName("while")
+    val test = parseParenExpression()
+    eatP(";")
+    return fin(JsDoWhileStatement(body, test), s)
+  }
+
+  internal fun parseFor(s : JsPos) : JsNode throws JsSyntaxError {
+    next()
+    var awaitAt = -1
+    if (canAwait() and isName("await")) {
+      awaitAt = lx.start
+      next()
+    }
+    labels.add(JsLabel(null, "loop", -1))
+    enterScope(0)
+    expectP("(")
+    if (isP(";")) {
+      if (awaitAt >= 0) { throw raise(awaitAt, "Unexpected reserved word") }
+      return parseForRest(s, null)
+    }
+    val letDecl = isLet(null)
+    if (isName("var") or isName("const") or letDecl) {
+      val ds = here()
+      val kind = letDecl ? "let" : lx.text
+      next()
+      val init = fin(parseVar(ds, true, kind), ds)
+      return parseForAfterInit(s, init, awaitAt)
+    }
+    val startsWithLet = isName("let")
+    val using = usingKind(true)
+    if (using != null) {
+      val ds = here()
+      next()
+      if (using == "await using") {
+        if (!canAwait()) { throw raise(lx.start, "await is only valid in async functions and the top level bodies of modules") }
+        next()
+      }
+      val init = fin(parseVar(ds, true, using!!), ds)
+      return parseForAfterInit(s, init, awaitAt)
+    }
+    val escapedStart = lx.escaped
+    val refErrors = JsDestructuringErrors()
+    val initPos = lx.start
+    val init = awaitAt >= 0 ? parseExprSubscripts(refErrors, "await") : parseExpression("for", refErrors)
+    val isForOf = isName("of")
+    if (isName("in") or isForOf) {
+      var isAwait = false
+      if (awaitAt >= 0) {
+        if (isName("in")) { throw raise(awaitAt, "Unexpected reserved word") }
+        isAwait = true
+      } else if (isForOf and init.start == initPos and !escapedStart and init is JsIdentifier and (init as JsIdentifier).name == "async") {
+        throw raise(init.start, "The left-hand side of a for-of loop may not be 'async'.")
+      }
+      if (startsWithLet and isForOf) { throw raise(init.start, "The left-hand side of a for-of loop may not start with 'let'.") }
+      val target = toAssignable(init, false, refErrors, true)
+      checkLValPattern(target, __jsBindNone, null, isForOf ? "for-of" : "for-in")
+      return parseForIn(s, target, isAwait)
+    }
+    checkExpressionErrors(refErrors, true)
+    if (awaitAt >= 0) { throw raise(awaitAt, "Unexpected reserved word") }
+    return parseForRest(s, init)
+  }
+
+  internal fun parseForAfterInit(s : JsPos, init : JsVariableDeclaration, awaitAt : int) : JsNode throws JsSyntaxError {
+    if ((isName("in") or isName("of")) and init.declarations.size == 1) {
+      var isAwait = false
+      if (isName("in")) {
+        if ((init.kind == "using" or init.kind == "await using")) { throw raise(lx.start, "The left-hand side of a for-in loop may not be a using declaration.") }
+        if (awaitAt >= 0) { throw raise(awaitAt, "Unexpected reserved word") }
+      } else {
+        isAwait = awaitAt >= 0
+      }
+      return parseForIn(s, init, isAwait)
+    }
+    if (awaitAt >= 0) { throw raise(awaitAt, "Unexpected reserved word") }
+    if (init.kind == "using" or init.kind == "await using" or init.kind == "const") {
+      for (d in init.declarations) {
+        if (d.init == null) { throw raise(d.end, "Missing initializer in ${init.kind} declaration") }
+      }
+    }
+    for (d in init.declarations) {
+      if (d.init == null and !(d.id is JsIdentifier)) { throw raise(d.end, "Missing initializer in destructuring declaration") }
+    }
+    return parseForRest(s, init)
+  }
+
+  internal fun parseForRest(s : JsPos, init : JsNode?) : JsNode throws JsSyntaxError {
+    expectP(";")
+    val test = isP(";") ? null : parseExpression(null)
+    expectP(";")
+    val update = isP(")") ? null : parseExpression(null)
+    expectP(")")
+    val body = parseStatement("for")
+    exitScope()
+    labels.removeLast()
+    return fin(JsForStatement(init, test, update, body), s)
+  }
+
+  internal fun parseForIn(s : JsPos, left : JsNode, isAwait : bool) : JsNode throws JsSyntaxError {
+    val isForIn = isName("in")
+    next()
+    if (left is JsVariableDeclaration) {
+      val d = left as JsVariableDeclaration
+      if (d.declarations[0].init != null and (!isForIn or strict or d.kind != "var" or !(d.declarations[0].id is JsIdentifier))) {
+        throw raise(left.start, "${isForIn ? "for-in" : "for-of"} loop variable declaration may not have an initializer.")
+      }
+    }
+    val right = isForIn ? parseExpression(null) : parseMaybeAssign(null)
+    expectP(")")
+    val body = parseStatement("for")
+    exitScope()
+    labels.removeLast()
+    return fin(isForIn ? JsForInStatement(left, right, body) : JsForOfStatement(isAwait, left, right, body), s)
+  }
+
+  internal fun parseIf(s : JsPos) : JsNode throws JsSyntaxError {
+    next()
+    val test = parseParenExpression()
+    val consequent = parseStatement("if")
+    val alternate = eatName("else") ? parseStatement("if") : null
+    return fin(JsIfStatement(test, consequent, alternate), s)
+  }
+
+  internal fun parseReturn(s : JsPos) : JsNode throws JsSyntaxError {
+    if (!allowReturn()) { throw raise(lx.start, "Illegal return statement") }
+    next()
+    var argument : JsNode? = null
+    if (!eatP(";") and !canInsertSemicolon()) {
+      argument = parseExpression(null)
+      semicolon()
+    }
+    return fin(JsReturnStatement(argument), s)
+  }
+
+  internal fun parseSwitch(s : JsPos) : JsNode throws JsSyntaxError {
+    next()
+    val discriminant = parseParenExpression()
+    val cases : List<JsSwitchCase> = []
+    expectP("{")
+    labels.add(JsLabel(null, "switch", -1))
+    enterScope(__jsScopeSwitch)
+    var sawDefault = false
+    var caseStart : JsPos? = null
+    var test : JsNode? = null
+    var consequent : List<JsNode> = []
+    while (!isP("}")) {
+      if (isName("case") or isName("default")) {
+        if (caseStart != null) { cases.add(fin(JsSwitchCase(test, consequent), caseStart!!)) }
+        val isCase = isName("case")
+        caseStart = here()
+        consequent = []
+        next()
+        if (isCase) {
+          test = parseExpression(null)
+        } else {
+          if (sawDefault) { throw raise(lx.lastEnd - 7, "More than one default clause in switch statement") }
+          sawDefault = true
+          test = null
+        }
+        expectP(":")
+      } else {
+        if (caseStart == null) { throw unexpected() }
+        consequent.add(parseStatement(null))
+      }
+    }
+    exitScope()
+    if (caseStart != null) { cases.add(fin(JsSwitchCase(test, consequent), caseStart!!)) }
+    next()
+    labels.removeLast()
+    return fin(JsSwitchStatement(discriminant, cases), s)
+  }
+
+  internal fun parseThrow(s : JsPos) : JsNode throws JsSyntaxError {
+    next()
+    if (lx.newlineBefore) { throw raise(lx.lastEnd, "Illegal newline after throw") }
+    val argument = parseExpression(null)
+    semicolon()
+    return fin(JsThrowStatement(argument), s)
+  }
+
+  internal fun parseTry(s : JsPos) : JsNode throws JsSyntaxError {
+    next()
+    val block = parseBlock(true) as JsBlockStatement
+    var handler : JsCatchClause? = null
+    if (isName("catch")) {
+      val cs = here()
+      next()
+      var param : JsNode? = null
+      if (eatP("(")) {
+        param = parseBindingAtom()
+        val simple = param is JsIdentifier
+        enterScope(simple ? __jsScopeSimpleCatch : 0)
+        checkLValPattern(param!!, simple ? __jsBindSimpleCatch : __jsBindLexical, null)
+        expectP(")")
+      } else {
+        enterScope(0)
+      }
+      val body = parseBlock(false) as JsBlockStatement
+      exitScope()
+      handler = fin(JsCatchClause(param, body), cs)
+    }
+    val finalizer = eatName("finally") ? parseBlock(true) as JsBlockStatement : null
+    if (handler == null and finalizer == null) { throw raise(lx.start, "Missing catch or finally after try") }
+    return fin(JsTryStatement(block, handler, finalizer), s)
+  }
+
+  internal fun parseVarStatement(s : JsPos, kind : string) : JsNode throws JsSyntaxError {
+    next()
+    val node = parseVar(s, false, kind)
+    semicolon()
+    return fin(node, s)
+  }
+
+  // The declarators of a var, let, const or using declaration (unplaced).
+  internal fun parseVar(s : JsPos, isFor : bool, kind : string) : JsVariableDeclaration throws JsSyntaxError {
+    val declarations : List<JsVariableDeclarator> = []
+    while (true) {
+      val ds = here()
+      val id = kind == "using" or kind == "await using" ? parseIdent(false) as JsNode : parseBindingAtom()
+      checkLValPattern(id, kind == "var" ? __jsBindVar : __jsBindLexical, null)
+      var init : JsNode? = null
+      if (eatP("=")) {
+        init = parseMaybeAssign(isFor ? "for" : null)
+      } else if (kind == "const" and !(isName("in") or isName("of"))) {
+        if (!isFor) { throw raise(lx.lastEnd, "Missing initializer in const declaration") }
+      } else if ((kind == "using" or kind == "await using") and !isName("in") and !isName("of")) {
+        if (!isFor) { throw raise(lx.lastEnd, "Missing initializer in ${kind} declaration") }
+      } else if (!(id is JsIdentifier) and !(isFor and (isName("in") or isName("of")))) {
+        throw raise(lx.lastEnd, "Missing initializer in destructuring declaration")
+      }
+      declarations.add(fin(JsVariableDeclarator(id, init), ds))
+      if (!eatP(",")) { break }
+    }
+    return JsVariableDeclaration(declarations, kind)
+  }
+
+  internal fun parseWhile(s : JsPos) : JsNode throws JsSyntaxError {
+    next()
+    val test = parseParenExpression()
+    labels.add(JsLabel(null, "loop", -1))
+    val body = parseStatement("while")
+    labels.removeLast()
+    return fin(JsWhileStatement(test, body), s)
+  }
+
+  internal fun parseWith(s : JsPos) : JsNode throws JsSyntaxError {
+    if (strict) { throw raise(lx.start, "Strict mode code may not include a with statement") }
+    next()
+    val object = parseParenExpression()
+    val body = parseStatement("with")
+    return fin(JsWithStatement(object, body), s)
+  }
+
+  internal fun parseLabeled(s : JsPos, label : JsIdentifier, context : string?) : JsNode throws JsSyntaxError {
+    for (l in labels) {
+      if (l.name == label.name) { throw raise(label.start, "Label '${label.name}' has already been declared") }
+    }
+    val kind = isName("for") or isName("while") or isName("do") ? "loop" : isName("switch") ? "switch" : null
+    var i = labels.size - 1
+    while (i >= 0) {
+      val l = labels[i]
+      if (l.statementStart == s.start) {
+        l.statementStart = lx.start
+        l.kind = kind
+      } else {
+        break
+      }
+      i -= 1
+    }
+    labels.add(JsLabel(label.name, kind, lx.start))
+    val body = parseStatement(context != null ? (context!!.contains("label") ? context : context!! + "label") : "label")
+    labels.removeLast()
+    return fin(JsLabeledStatement(label, body), s)
+  }
+
+  // { statements }: in a scope of its own where `newScope`.
+  internal fun parseBlock(newScope : bool) : JsNode throws JsSyntaxError {
+    val s = here()
+    expectP("{")
+    if (newScope) { enterScope(0) }
+    val body : List<JsNode> = []
+    while (!isP("}")) {
+      if (lx.kind == JsTokenKind.End) { throw unexpected() }
+      body.add(parseStatement(null))
+    }
+    next()
+    if (newScope) { exitScope() }
+    return fin(JsBlockStatement(body), s)
+  }
+
+  internal fun parseParenExpression() : JsNode throws JsSyntaxError {
+    expectP("(")
+    val e = parseExpression(null)
+    expectP(")")
+    return e
+  }
+
+  // ---- Functions ----
+
+  // A function after its `function` (and `async`): a declaration (`statement`), one hanging as an
+  // if's or label's statement (`hanging`, not declared), one whose name may be left out
+  // (`nullableId`, export default's); else an expression.
+  internal fun parseFunction(s : JsPos, statement : bool, hanging : bool, nullableId : bool, isAsync : bool, forInit : string?) : JsNode throws JsSyntaxError {
+    if (isP("*") and hanging) { throw raise(lx.start, "Generators can only be declared at the top level or inside a block.") }
+    val generator = eatP("*")
+    var id : JsIdentifier? = null
+    if (statement) {
+      if (!(nullableId and lx.kind != JsTokenKind.Name)) {
+        id = parseIdent(false)
+        if (!hanging) {
+          checkLValSimple(id!!, strict or generator or isAsync ? (treatFunctionsAsVarIn(currentScope()) ? __jsBindVar : __jsBindLexical) : __jsBindFunction, null)
+        }
+      }
+    }
+    val oldYield = yieldPos
+    val oldAwait = awaitPos
+    val oldAwaitIdent = awaitIdentPos
+    yieldPos = -1
+    awaitPos = -1
+    awaitIdentPos = -1
+    enterScope(functionFlags(isAsync, generator))
+    if (!statement and lx.kind == JsTokenKind.Name) { id = parseIdent(false) }
+    expectP("(")
+    val params = nonNull(parseBindingList(")", false, true))
+    checkYieldAwaitInDefaultParams()
+    val fb = parseFunctionBody(params, id, false, false, forInit)
+    yieldPos = oldYield
+    awaitPos = oldAwait
+    awaitIdentPos = oldAwaitIdent
+    return fin(JsFunction(statement ? "FunctionDeclaration" : "FunctionExpression", id, params, fb, generator, isAsync, false), s)
+  }
+
+  // A method's parameters and body, from its (: a FunctionExpression.
+  internal fun parseMethod(isGenerator : bool, isAsync : bool, allowDirectSuper : bool) : JsFunction throws JsSyntaxError {
+    val s = here()
+    val oldYield = yieldPos
+    val oldAwait = awaitPos
+    val oldAwaitIdent = awaitIdentPos
+    yieldPos = -1
+    awaitPos = -1
+    awaitIdentPos = -1
+    enterScope(functionFlags(isAsync, isGenerator) | __jsScopeSuper | (allowDirectSuper ? __jsScopeDirectSuper : 0))
+    expectP("(")
+    val params = nonNull(parseBindingList(")", false, true))
+    checkYieldAwaitInDefaultParams()
+    val body = parseFunctionBody(params, null, false, true, null)
+    yieldPos = oldYield
+    awaitPos = oldAwait
+    awaitIdentPos = oldAwaitIdent
+    return fin(JsFunction("FunctionExpression", null, params, body, isGenerator, isAsync, false), s)
+  }
+
+  internal fun parseArrow(s : JsPos, exprs : view List<JsNode?>, isAsync : bool, forInit : string?) : JsNode throws JsSyntaxError {
+    val oldYield = yieldPos
+    val oldAwait = awaitPos
+    val oldAwaitIdent = awaitIdentPos
+    enterScope(functionFlags(isAsync, false) | __jsScopeArrow)
+    yieldPos = -1
+    awaitPos = -1
+    awaitIdentPos = -1
+    val params = nonNull(toAssignableList(exprs, true))
+    val isExpression = !isP("{")
+    val body = parseFunctionBody(params, null, true, false, forInit)
+    yieldPos = oldYield
+    awaitPos = oldAwait
+    awaitIdentPos = oldAwaitIdent
+    return fin(JsFunction("ArrowFunctionExpression", null, params, body, false, isAsync, isExpression), s)
+  }
+
+  // A function's body (an arrow's may be an expression), its parameters declared in the scope
+  // entered for it, which it leaves.
+  internal fun parseFunctionBody(params : view List<JsNode>, id : JsIdentifier?, isArrow : bool, isMethod : bool, forInit : string?) : JsNode throws JsSyntaxError {
+    if (isArrow and !isP("{")) {
+      val body = parseMaybeAssign(forInit)
+      checkParams(params, false)
+      exitScope()
+      return body
+    }
+    val oldStrict = strict
+    var useStrict = false
+    val simple = params.all { it is JsIdentifier }
+    val bs = here()
+    if (!isP("{")) { throw unexpected() }
+    if (!oldStrict or !simple) {
+      val saved = lx.save()
+      lx.next()
+      useStrict = strictDirectiveAhead()
+      lx.restore(saved)
+      if (useStrict and !simple) { throw raise(bs.start, "Illegal 'use strict' directive in function with non-simple parameter list") }
+    }
+    val oldLabels = labels
+    labels = []
+    if (useStrict) { strict = true }
+    checkParams(params, !oldStrict and !useStrict and !isArrow and !isMethod and simple)
+    if (strict and id != null) { checkLValSimple(id!!, __jsBindOutside, null) }
+    next()
+    val body = parseStatementList(true, false)
+    if (!isP("}")) { throw unexpected() }
+    next()
+    strict = oldStrict
+    labels = oldLabels
+    exitScope()
+    return fin(JsBlockStatement(body), bs)
+  }
+
+  internal fun checkParams(params : view List<JsNode>, allowDuplicates : bool) throws JsSyntaxError {
+    val seen : Set<string>? = allowDuplicates ? null : Set()
+    for (p in params) { checkLValInnerPattern(p, __jsBindVar, seen) }
+  }
+
+  internal fun checkYieldAwaitInDefaultParams() throws JsSyntaxError {
+    if (yieldPos >= 0 and (awaitPos < 0 or yieldPos < awaitPos)) { throw raise(yieldPos, "Yield expression not allowed in formal parameter") }
+    if (awaitPos >= 0) { throw raise(awaitPos, "Illegal await-expression in formal parameters of async function") }
+  }
+
+  // ---- Classes ----
+
+  internal fun parseClass(s : JsPos, isStatement : bool, nullableId : bool) : JsNode throws JsSyntaxError {
+    next()
+    val oldStrict = strict
+    strict = true
+    var id : JsIdentifier? = null
+    if (lx.kind == JsTokenKind.Name and !(isName("extends") or isName("implements") and false)) {
+      if (!isName("extends")) {
+        id = parseIdent(false)
+        if (isStatement) { checkLValSimple(id!!, __jsBindLexical, null) }
+      }
+    }
+    if (id == null and isStatement and !nullableId) { throw unexpected() }
+    val superClass = eatName("extends") ? parseExprSubscripts(null, null) : null
+    val ps = JsPrivateScope()
+    privates.add(ps)
+    val bs = here()
+    expectP("{")
+    val body : List<JsNode> = []
+    var hadConstructor = false
+    while (!isP("}")) {
+      val element = parseClassElement(superClass != null)
+      if (element == null) { continue }
+      body.add(element!!)
+      if (element is JsMethodDefinition and (element as JsMethodDefinition).kind == "constructor") {
+        if (hadConstructor) { throw raise(element!!.start, "A class may only have one constructor") }
+        hadConstructor = true
+      } else {
+        checkPrivateDeclaration(ps, element!!)
+      }
+    }
+    strict = oldStrict
+    next()
+    val classBody = fin(JsClassBody(body), bs)
+    exitClassBody()
+    return fin(JsClass(isStatement ? "ClassDeclaration" : "ClassExpression", id, superClass, classBody), s)
+  }
+
+  internal fun checkPrivateDeclaration(ps : JsPrivateScope, element : JsNode) throws JsSyntaxError {
+    var key : JsNode? = null
+    var next = "true"
+    if (element is JsMethodDefinition) {
+      val m = element as JsMethodDefinition
+      key = m.key
+      if (m.kind == "get" or m.kind == "set") { next = (m.isStatic ? "s" : "i") + m.kind }
+    } else if (element is JsPropertyDefinition) {
+      key = (element as JsPropertyDefinition).key
+    }
+    if (!(key is JsPrivateIdentifier)) { return }
+    val name = (key as JsPrivateIdentifier).name
+    val current = ps.declared[name]
+    if (current == null) {
+      ps.declared[name] = next
+    } else if (current == "iget" and next == "iset" or current == "iset" and next == "iget" or current == "sget" and next == "sset" or current == "sset" and next == "sget") {
+      ps.declared[name] = "true"
+    } else {
+      throw raise(key!!.start, "Identifier '#$name' has already been declared")
+    }
+  }
+
+  internal fun exitClassBody() throws JsSyntaxError {
+    val ps = privates.removeLast()
+    val parent = privates.isEmpty() ? null : privates.last()
+    for (id in ps.used) {
+      if (ps.declared[id.name] == null) {
+        if (parent != null) {
+          parent!!.used.add(id)
+        } else {
+          throw raise(id.start, "Private field '#${id.name}' must be declared in an enclosing class")
+        }
+      }
+    }
+  }
+
+  // The name of a class element or property can begin here.
+  internal fun isElementNameStart() : bool => lx.kind == JsTokenKind.Name or lx.kind == JsTokenKind.PrivateName or lx.kind == JsTokenKind.Number or
+    lx.kind == JsTokenKind.BigInt or lx.kind == JsTokenKind.String or isP("[")
+
+  internal fun parseClassElement(derived : bool) : JsNode? throws JsSyntaxError {
+    if (eatP(";")) { return null }
+    val s = here()
+    var keyName = ""
+    var keyAt : JsPos? = null
+    var isGenerator = false
+    var isAsync = false
+    var kind = "method"
+    var isStatic = false
+    if (isName("static")) {
+      val at = here()
+      next()
+      if (isP("{")) {
+        next()
+        return parseStaticBlock(s)
+      }
+      if (isElementNameStart() or isP("*")) {
+        isStatic = true
+      } else {
+        keyName = "static"
+        keyAt = at
+      }
+    }
+    if (keyName.isEmpty() and isName("async")) {
+      val at = here()
+      next()
+      if ((isElementNameStart() or isP("*")) and !lx.newlineBefore) {
+        isAsync = true
+      } else {
+        keyName = "async"
+        keyAt = at
+      }
+    }
+    if (keyName.isEmpty() and eatP("*")) { isGenerator = true }
+    if (keyName.isEmpty() and !isAsync and !isGenerator and (isName("get") or isName("set"))) {
+      val at = here()
+      val word = lx.text
+      next()
+      if (isElementNameStart()) {
+        kind = word
+      } else {
+        keyName = word
+        keyAt = at
+      }
+    }
+    var key : JsNode = JsEmptyStatement()
+    var computed = false
+    if (!keyName.isEmpty()) {
+      key = fin(JsIdentifier(keyName), keyAt!!)
+    } else if (lx.kind == JsTokenKind.PrivateName) {
+      if (lx.text == "constructor") { throw raise(lx.start, "Classes may not have a private field named '#constructor'") }
+      key = parsePrivateIdent(false)
+    } else {
+      computed = isP("[")
+      key = parsePropertyName()
+    }
+    if (isP("(") or kind != "method" or isGenerator or isAsync) {
+      val isConstructor = !isStatic and keyIs(key, computed, "constructor")
+      if (isConstructor and kind != "method") { throw raise(key.start, "Class constructor may not be an accessor") }
+      if (isConstructor and isGenerator) { throw raise(key.start, "Class constructor may not be a generator") }
+      if (isConstructor and isAsync) { throw raise(key.start, "Class constructor may not be an async method") }
+      if (!isConstructor and isStatic and keyIs(key, computed, "prototype")) { throw raise(key.start, "Classes may not have a static property named 'prototype'") }
+      val value = parseMethod(isGenerator, isAsync, isConstructor and derived)
+      checkAccessorParams(kind, value)
+      return fin(JsMethodDefinition(isStatic, computed, key, isConstructor ? "constructor" : kind, value), s)
+    }
+    if (keyIs(key, computed, "constructor")) { throw raise(key.start, "Classes may not have a field named 'constructor'") }
+    if (isStatic and keyIs(key, computed, "prototype")) { throw raise(key.start, "Classes may not have a static property named 'prototype'") }
+    var value : JsNode? = null
+    if (eatP("=")) {
+      enterScope(__jsScopeFieldInit | __jsScopeSuper)
+      val oldLabels = labels
+      labels = []
+      value = parseMaybeAssign(null)
+      labels = oldLabels
+      exitScope()
+    }
+    semicolon()
+    return fin(JsPropertyDefinition(isStatic, computed, key, value), s)
+  }
+
+  internal fun keyIs(key : JsNode, computed : bool, name : string) : bool =>
+    !computed and (key is JsIdentifier and (key as JsIdentifier).name == name or key is JsLiteral and (key as JsLiteral).value == name)
+
+  internal fun checkAccessorParams(kind : string, value : JsFunction) throws JsSyntaxError {
+    if (kind == "get" and value.params.size != 0) { throw raise(value.start, "Getter must not have any formal parameters.") }
+    if (kind == "set" and value.params.size != 1) { throw raise(value.start, "Setter must have exactly one formal parameter.") }
+    if (kind == "set" and value.params[0] is JsRestElement) { throw raise(value.params[0].start, "Setter function argument must not be a rest parameter") }
+  }
+
+  internal fun parseStaticBlock(s : JsPos) : JsNode throws JsSyntaxError {
+    val oldLabels = labels
+    labels = []
+    enterScope(__jsScopeStaticBlock | __jsScopeSuper)
+    val body : List<JsNode> = []
+    while (!isP("}")) {
+      if (lx.kind == JsTokenKind.End) { throw unexpected() }
+      body.add(parseStatement(null))
+    }
+    next()
+    exitScope()
+    labels = oldLabels
+    return fin(JsStaticBlock(body), s)
+  }
+
+  // ---- Modules ----
+
+  internal fun parseImport(s : JsPos) : JsNode throws JsSyntaxError {
+    next()
+    val specifiers : List<JsNode> = []
+    var source = JsLiteral(null, "")
+    if (lx.kind == JsTokenKind.String) {
+      source = parseLiteral()
+    } else {
+      if (lx.kind == JsTokenKind.Name and !isName("from") or isName("from") and lx.peek().text == ",") {
+        val ds = here()
+        val local = parseIdent(false)
+        checkLValSimple(local, __jsBindLexical, null)
+        specifiers.add(fin(JsImportDefaultSpecifier(local), ds))
+        if (!eatP(",")) {
+          return finishImport(s, specifiers)
+        }
+      } else if (isName("from") and lx.peek().kind != JsTokenKind.String) {
+        val ds = here()
+        val local = parseIdent(false)
+        checkLValSimple(local, __jsBindLexical, null)
+        specifiers.add(fin(JsImportDefaultSpecifier(local), ds))
+        if (!eatP(",")) {
+          return finishImport(s, specifiers)
+        }
+      }
+      if (isP("*")) {
+        val ns = here()
+        next()
+        expectName("as")
+        val local = parseIdent(false)
+        checkLValSimple(local, __jsBindLexical, null)
+        specifiers.add(fin(JsImportNamespaceSpecifier(local), ns))
+      } else {
+        expectP("{")
+        var first = true
+        while (!eatP("}")) {
+          if (!first) {
+            expectP(",")
+            if (afterTrailingComma("}")) { break }
+          }
+          first = false
+          val sp = here()
+          val imported = parseModuleExportName()
+          var local = JsIdentifier("")
+          if (eatName("as")) {
+            local = parseIdent(false)
+          } else {
+            if (!(imported is JsIdentifier)) { throw unexpected() }
+            checkUnreserved(imported as JsIdentifier)
+            local = imported as JsIdentifier
+          }
+          checkLValSimple(local, __jsBindLexical, null)
+          specifiers.add(fin(JsImportSpecifier(imported, local), sp))
+        }
+      }
+      return finishImport(s, specifiers)
+    }
+    val attributes = parseWithClause()
+    semicolon()
+    return fin(JsImportDeclaration(specifiers, source, attributes), s)
+  }
+
+  internal fun finishImport(s : JsPos, specifiers : List<JsNode>) : JsNode throws JsSyntaxError {
+    expectName("from")
+    if (lx.kind != JsTokenKind.String) { throw unexpected() }
+    val source = parseLiteral()
+    val attributes = parseWithClause()
+    semicolon()
+    return fin(JsImportDeclaration(specifiers, source, attributes), s)
+  }
+
+  internal fun parseWithClause() : List<JsImportAttribute> throws JsSyntaxError {
+    val out : List<JsImportAttribute> = []
+    if (!eatName("with")) { return out }
+    expectP("{")
+    val keys : Set<string> = Set()
+    var first = true
+    while (!eatP("}")) {
+      if (!first) {
+        expectP(",")
+        if (afterTrailingComma("}")) { break }
+      }
+      first = false
+      val ap = here()
+      val key = lx.kind == JsTokenKind.String ? parseLiteral() as JsNode : parseIdent(true)
+      val name = key is JsIdentifier ? (key as JsIdentifier).name : (key as JsLiteral).value as string
+      if (!keys.add(name)) { throw raise(key.start, "Import attribute has duplicate key '$name'") }
+      expectP(":")
+      if (lx.kind != JsTokenKind.String) { throw unexpected() }
+      val value = parseLiteral()
+      out.add(fin(JsImportAttribute(key, value), ap))
+    }
+    return out
+  }
+
+  // A name a module exports or imports: a name, or a string (without lone surrogates).
+  internal fun parseModuleExportName() : JsNode throws JsSyntaxError {
+    if (lx.kind == JsTokenKind.String) {
+      val lit = parseLiteral()
+      if ((lit.value as string).any { it.isKeptSurrogate() }) { throw raise(lit.start, "Invalid module export name: contains unpaired surrogate") }
+      return lit
+    }
+    return parseIdent(true)
+  }
+
+  internal fun exportName(n : JsNode) : string => n is JsIdentifier ? (n as JsIdentifier).name : (n as JsLiteral).value as string
+
+  internal fun checkExport(name : string, at : int) throws JsSyntaxError {
+    if (!exported.add(name)) { throw raise(at, "Duplicate export of '$name'") }
+  }
+
+  internal fun parseExport(s : JsPos) : JsNode throws JsSyntaxError {
+    next()
+    if (eatP("*")) {
+      var exportedName : JsNode? = null
+      if (eatName("as")) {
+        exportedName = parseModuleExportName()
+        checkExport(exportName(exportedName!!), exportedName!!.start)
+      }
+      expectName("from")
+      if (lx.kind != JsTokenKind.String) { throw unexpected() }
+      val source = parseLiteral()
+      val attributes = parseWithClause()
+      semicolon()
+      return fin(JsExportAllDeclaration(exportedName, source, attributes), s)
+    }
+    if (isName("default")) {
+      checkExport("default", lx.start)
+      next()
+      var declaration : JsNode = JsEmptyStatement()
+      if (isName("function") or isAsyncFunction()) {
+        val fs = here()
+        val isAsync = isName("async")
+        next()
+        if (isAsync) { next() }
+        declaration = parseFunction(fs, true, false, true, isAsync, null)
+      } else if (isName("class")) {
+        declaration = parseClass(here(), true, true)
+      } else {
+        declaration = parseMaybeAssign(null)
+        semicolon()
+      }
+      return fin(JsExportDefaultDeclaration(declaration), s)
+    }
+    if (isName("var") or isName("const") or isName("class") or isName("function") or isLet(null) or isAsyncFunction()) {
+      val declaration = parseStatement(null)
+      if (declaration is JsVariableDeclaration) {
+        for (d in (declaration as JsVariableDeclaration).declarations) {
+          for (n in boundNames(d.id)) { checkExport(n.name, n.start) }
+        }
+      } else {
+        val id = declaration is JsFunction ? (declaration as JsFunction).id : (declaration as JsClass).id
+        checkExport(id!!.name, id!!.start)
+      }
+      return fin(JsExportNamedDeclaration(declaration, [], null, []), s)
+    }
+    val specifiers : List<JsExportSpecifier> = []
+    expectP("{")
+    var first = true
+    while (!eatP("}")) {
+      if (!first) {
+        expectP(",")
+        if (afterTrailingComma("}")) { break }
+      }
+      first = false
+      val es = here()
+      val local = parseModuleExportName()
+      val exportedName = eatName("as") ? parseModuleExportName() : local
+      checkExport(exportName(exportedName), exportedName.start)
+      specifiers.add(fin(JsExportSpecifier(local, exportedName), es))
+    }
+    var source : JsLiteral? = null
+    var attributes : List<JsImportAttribute> = []
+    if (eatName("from")) {
+      if (lx.kind != JsTokenKind.String) { throw unexpected() }
+      source = parseLiteral()
+      attributes = parseWithClause()
+    } else {
+      for (spec in specifiers) {
+        if (spec.local is JsLiteral) { throw raise(spec.local.start, "Unexpected string") }
+        val local = spec.local as JsIdentifier
+        checkUnreserved(local)
+        if (!(local.name in scopes[0].lexical) and !(local.name in scopes[0].vars)) { undefinedExports[local.name] = local }
+      }
+    }
+    semicolon()
+    return fin(JsExportNamedDeclaration(null, specifiers, source, attributes), s)
+  }
+
+  internal fun nonNull(list : view List<JsNode?>) : List<JsNode> {
+    val out : List<JsNode> = []
+    for (e in list) { out.add(e!!) }
+    return out
+  }
+
+  // The names a pattern binds, in order.
+  internal fun boundNames(p : JsNode) : List<JsIdentifier> {
+    val out : List<JsIdentifier> = []
+    addBoundNames(p, out)
+    return out
+  }
+
+  internal fun addBoundNames(p : JsNode, out : List<JsIdentifier>) {
+    if (p is JsIdentifier) {
+      out.add(p as JsIdentifier)
+    } else if (p is JsObjectPattern) {
+      for (prop in (p as JsObjectPattern).properties) { addBoundNames(prop is JsProperty ? (prop as JsProperty).value : prop, out) }
+    } else if (p is JsArrayPattern) {
+      for (e in (p as JsArrayPattern).elements) {
+        if (e != null) { addBoundNames(e!!, out) }
+      }
+    } else if (p is JsAssignmentPattern) {
+      addBoundNames((p as JsAssignmentPattern).left, out)
+    } else if (p is JsRestElement) {
+      addBoundNames((p as JsRestElement).argument, out)
+    }
+  }
+
+  // ---- Expressions ----
+
+  // An expression, commas and all. `forInit` "for" in a for's head (where in is not an
+  // operator), "await" in a for await's.
+  internal fun parseExpression(forInit : string?, refErrors : JsDestructuringErrors? = null) : JsNode throws JsSyntaxError {
+    val s = here()
+    val expr = parseMaybeAssign(forInit, refErrors)
+    if (isP(",")) {
+      val expressions : List<JsNode> = [expr]
+      while (eatP(",")) { expressions.add(parseMaybeAssign(forInit, refErrors)) }
+      return fin(JsSequenceExpression(expressions), s)
+    }
+    return expr
+  }
+
+  internal fun isAssignOp() : bool {
+    if (lx.kind != JsTokenKind.Punct) { return false }
+    val t = lx.text
+    return t == "=" or t.size >= 2 and t[t.size - 1] == '=' and t != "==" and t != "===" and t != "!=" and t != "!==" and t != "<=" and t != ">=" and t != "=>"
+  }
+
+  internal fun parseMaybeAssign(forInit : string?, refErrors : JsDestructuringErrors? = null, parenItem : bool = false) : JsNode throws JsSyntaxError {
+    if (isName("yield")) {
+      if (inGenerator()) { return parseYield(forInit) }
+    }
+    var own = false
+    var oldParenAssign = -1
+    var oldTrailingComma = -1
+    var oldDoubleProto = -1
+    var errors = JsDestructuringErrors()
+    if (refErrors != null) {
+      errors = refErrors!!
+      oldParenAssign = errors.parenthesizedAssign
+      oldTrailingComma = errors.trailingComma
+      oldDoubleProto = errors.doubleProto
+      errors.parenthesizedAssign = -1
+      errors.trailingComma = -1
+    } else {
+      errors = JsDestructuringErrors()
+      own = true
+    }
+    val s = here()
+    if (isP("(") or lx.kind == JsTokenKind.Name) {
+      potentialArrowAt = lx.start
+      potentialArrowInForAwait = forInit == "await"
+    }
+    var left = parseMaybeConditional(forInit, errors)
+    if (isAssignOp()) {
+      val op = lx.text
+      if (op == "=") { left = toAssignable(left, false, errors, true) }
+      if (!own) {
+        errors.parenthesizedAssign = -1
+        errors.trailingComma = -1
+        if (errors.shorthandAssign >= left.start) { errors.shorthandAssign = -1 }
+        if (errors.doubleProto >= left.start) { errors.doubleProto = -1 }
+      }
+      if (op == "=") { checkLValPattern(left, __jsBindNone, null, "assignment") } else { checkLValSimple(left, __jsBindNone, null, op == "&&=" or op == "||=" or op == "??=" ? "logical" : "assignment") }
+      next()
+      val right = parseMaybeAssign(forInit)
+      if (oldDoubleProto > -1) { errors.doubleProto = oldDoubleProto }
+      return fin(JsAssignmentExpression(op, left, right), s)
+    } else if (own) {
+      checkExpressionErrors(errors, true)
+    }
+    if (oldParenAssign > -1) { errors.parenthesizedAssign = oldParenAssign }
+    if (oldTrailingComma > -1) { errors.trailingComma = oldTrailingComma }
+    return left
+  }
+
+  internal fun isArrowAt(e : JsNode, s : JsPos) : bool => e is JsFunction and (e as JsFunction).kind == "ArrowFunctionExpression" and e.start == s.start
+
+  internal fun parseMaybeConditional(forInit : string?, refErrors : JsDestructuringErrors?) : JsNode throws JsSyntaxError {
+    val s = here()
+    val expr = parseExprOps(forInit, refErrors)
+    if (checkExpressionErrors(refErrors, false)) { return expr }
+    if (!isArrowAt(expr, s) and eatP("?")) {
+      val consequent = parseMaybeAssign(null)
+      expectP(":")
+      val alternate = parseMaybeAssign(forInit)
+      return fin(JsConditionalExpression(expr, consequent, alternate), s)
+    }
+    return expr
+  }
+
+  internal fun parseExprOps(forInit : string?, refErrors : JsDestructuringErrors?) : JsNode throws JsSyntaxError {
+    val s = here()
+    val expr = parseMaybeUnary(refErrors, false, false, forInit)
+    if (checkExpressionErrors(refErrors, false)) { return expr }
+    return isArrowAt(expr, s) ? expr : parseExprOp(expr, s, -1, forInit)
+  }
+
+  // The precedence of the current token as a binary operator, -1 where it is none.
+  internal fun binaryPrecedence(forInit : string?) : int {
+    if (lx.kind == JsTokenKind.Name) {
+      if (lx.escaped) { return -1 }
+      if (lx.text == "instanceof") { return 7 }
+      if (lx.text == "in") { return forInit != null ? -1 : 7 }
+      return -1
+    }
+    if (lx.kind != JsTokenKind.Punct) { return -1 }
+    return when (lx.text) {
+      "||", "??" -> 1
+      "&&" -> 2
+      "|" -> 3
+      "^" -> 4
+      "&" -> 5
+      "==", "!=", "===", "!==" -> 6
+      "<", ">", "<=", ">=" -> 7
+      "<<", ">>", ">>>" -> 8
+      "+", "-" -> 9
+      "*", "/", "%" -> 10
+      else -> -1
+    }
+  }
+
+  internal fun parseExprOp(left : JsNode, ls : JsPos, minPrec : int, forInit : string?) : JsNode throws JsSyntaxError {
+    var prec = binaryPrecedence(forInit)
+    if (prec < 0 or prec <= minPrec) { return left }
+    val op = lx.text
+    val logical = op == "||" or op == "&&"
+    val coalesce = op == "??"
+    if (coalesce) { prec = 2 }
+    next()
+    val rs = here()
+    val right = parseExprOp(parseMaybeUnary(null, false, false, forInit), rs, prec, forInit)
+    if (right is JsPrivateIdentifier) { throw raise(right.start, "Unexpected identifier '#${(right as JsPrivateIdentifier).name}'") }
+    val node = fin(JsBinaryExpression(op, left, right, logical or coalesce), ls)
+    if (logical and isP("??") or coalesce and (isP("||") or isP("&&"))) { throw raise(lx.start, "Unexpected token '${lx.text}'") }
+    return parseExprOp(node, ls, minPrec, forInit)
+  }
+
+  internal fun isPrefixOp() : bool {
+    if (lx.kind == JsTokenKind.Punct) {
+      val t = lx.text
+      return t == "!" or t == "~" or t == "+" or t == "-" or t == "++" or t == "--"
+    }
+    return lx.kind == JsTokenKind.Name and !lx.escaped and (lx.text == "typeof" or lx.text == "void" or lx.text == "delete")
+  }
+
+  internal fun parseMaybeUnary(refErrors : JsDestructuringErrors?, sawUnaryIn : bool, incDec : bool, forInit : string?) : JsNode throws JsSyntaxError {
+    var sawUnary = sawUnaryIn
+    val s = here()
+    var expr : JsNode = JsEmptyStatement()
+    if (isName("await") and canAwait()) {
+      expr = parseAwait(forInit)
+      sawUnary = true
+    } else if (isPrefixOp()) {
+      val op = lx.text
+      val update = op == "++" or op == "--"
+      next()
+      val argument = parseMaybeUnary(null, true, update, forInit)
+      checkExpressionErrors(refErrors, true)
+      if (update) {
+        checkLValSimple(argument, __jsBindNone, null, "prefix")
+      } else if (strict and op == "delete" and argument is JsIdentifier) {
+        throw raise(s.start, "Delete of an unqualified identifier in strict mode.")
+      } else if (op == "delete" and isPrivateFieldAccess(argument)) {
+        throw raise(s.start, "Private fields can not be deleted")
+      } else {
+        sawUnary = true
+      }
+      expr = fin(update ? JsUpdateExpression(op, true, argument) as JsNode : JsUnaryExpression(op, argument), s)
+    } else if (!sawUnary and lx.kind == JsTokenKind.PrivateName) {
+      if (forInit != null or privates.isEmpty()) { throw unexpected() }
+      expr = parsePrivateIdent(true)
+      if (!isName("in")) { throw unexpected() }
+    } else {
+      expr = parseExprSubscripts(refErrors, forInit)
+      if (checkExpressionErrors(refErrors, false)) { return expr }
+      while ((isP("++") or isP("--")) and !canInsertSemicolon()) {
+        checkLValSimple(expr, __jsBindNone, null, "postfix")
+        val op = lx.text
+        next()
+        expr = fin(JsUpdateExpression(op, false, expr), s)
+      }
+    }
+    if (!incDec and !isArrowAt(expr, s) and isP("**")) {
+      if (sawUnary) { throw raise(lx.start, "Unary operator used immediately before exponentiation expression. Parenthesis must be used to disambiguate operator precedence") }
+      next()
+      val right = parseMaybeUnary(null, false, false, forInit)
+      return fin(JsBinaryExpression("**", expr, right, false), s)
+    }
+    return expr
+  }
+
+  internal fun isPrivateFieldAccess(n : JsNode) : bool =>
+    n is JsMemberExpression and (n as JsMemberExpression).property is JsPrivateIdentifier or
+    n is JsChainExpression and isPrivateFieldAccess((n as JsChainExpression).expression)
+
+  internal fun parseExprSubscripts(refErrors : JsDestructuringErrors?, forInit : string?) : JsNode throws JsSyntaxError {
+    val s = here()
+    var oldDoubleProto = -1
+    var oldShorthand = -1
+    if (refErrors != null) {
+      oldDoubleProto = refErrors!!.doubleProto
+      oldShorthand = refErrors!!.shorthandAssign
+      refErrors!!.doubleProto = -1
+      refErrors!!.shorthandAssign = -1
+    }
+    val expr = parseExprAtom(refErrors, forInit, false)
+    if (expr is JsFunction and (expr as JsFunction).kind == "ArrowFunctionExpression" and src[lx.lastEnd - 1] != ')') { return expr }
+    val result = parseSubscripts(expr, s, false, forInit)
+    if (refErrors != null) {
+      val r = refErrors!!
+      if (result.end > expr.end) {
+        checkExpressionErrors(r, true)
+        if (r.parenthesizedAssign >= result.start) { r.parenthesizedAssign = -1 }
+        if (r.parenthesizedBind >= result.start) { r.parenthesizedBind = -1 }
+        if (r.trailingComma >= result.start) { r.trailingComma = -1 }
+      }
+      if (oldDoubleProto > -1) { r.doubleProto = oldDoubleProto }
+      if (oldShorthand > -1) { r.shorthandAssign = oldShorthand }
+    }
+    return result
+  }
+
+  internal fun parseSubscripts(baseIn : JsNode, s : JsPos, noCalls : bool, forInit : string?) : JsNode throws JsSyntaxError {
+    var base = baseIn
+    var maybeAsyncArrow = base is JsIdentifier and (base as JsIdentifier).name == "async" and lx.lastEnd == base.end and !canInsertSemicolon() and
+                          base.end - base.start == 5 and potentialArrowAt == base.start
+    var chained = false
+    while (true) {
+      val optional = eatP("?.")
+      if (optional) {
+        if (noCalls) { throw raise(lx.lastEnd - 2, "Invalid optional chain from new expression") }
+        chained = true
+      }
+      val computed = eatP("[")
+      if (computed or optional and !isP("(") and lx.kind != JsTokenKind.Template or eatP(".")) {
+        var property : JsNode = JsEmptyStatement()
+        if (computed) {
+          property = parseExpression(null)
+          expectP("]")
+        } else if (lx.kind == JsTokenKind.PrivateName and !(base is JsSuper)) {
+          property = parsePrivateIdent(false)
+        } else {
+          property = parseIdent(true)
+        }
+        base = fin(JsMemberExpression(base, property, computed, optional), s)
+      } else if (!noCalls and eatP("(")) {
+        val errors = JsDestructuringErrors()
+        val oldYield = yieldPos
+        val oldAwait = awaitPos
+        val oldAwaitIdent = awaitIdentPos
+        yieldPos = -1
+        awaitPos = -1
+        awaitIdentPos = -1
+        val args = parseExprList(")", true, false, errors)
+        if (maybeAsyncArrow and !optional and !canInsertSemicolon() and eatP("=>")) {
+          checkPatternErrors(errors, false)
+          checkYieldAwaitInDefaultParams()
+          if (awaitIdentPos >= 0) { throw raise(awaitIdentPos, "'await' is not a valid identifier name in an async function") }
+          yieldPos = oldYield
+          awaitPos = oldAwait
+          awaitIdentPos = oldAwaitIdent
+          return parseArrow(s, args, true, forInit)
+        }
+        checkExpressionErrors(errors, true)
+        if (oldYield >= 0) { yieldPos = oldYield }
+        if (oldAwait >= 0) { awaitPos = oldAwait }
+        if (oldAwaitIdent >= 0) { awaitIdentPos = oldAwaitIdent }
+        base = fin(JsCallExpression(base, nonNull(args), optional), s)
+      } else if (lx.kind == JsTokenKind.Template) {
+        if (optional or chained) { throw raise(lx.start, "Invalid tagged template on optional chain") }
+        val quasi = parseTemplate(true)
+        base = fin(JsTaggedTemplateExpression(base, quasi), s)
+      } else {
+        break
+      }
+      maybeAsyncArrow = false
+    }
+    if (chained) { return fin(JsChainExpression(base), s) }
+    return base
+  }
+
+  internal fun parseExprAtom(refErrors : JsDestructuringErrors?, forInit : string?, forNew : bool) : JsNode throws JsSyntaxError {
+    if (isP("/") or isP("/=")) { lx.rescanRegExp() }
+    val canBeArrow = potentialArrowAt == lx.start
+    val s = here()
+    when (lx.kind) {
+      JsTokenKind.Name -> {
+        if (!lx.escaped) {
+          when (lx.text) {
+            "super" -> {
+              if (!allowSuper()) { throw raise(lx.start, "'super' keyword unexpected here") }
+              next()
+              if (isP("(") and !allowDirectSuper()) { throw raise(s.start, "'super' keyword unexpected here") }
+              if (!isP(".") and !isP("[") and !isP("(")) { throw raise(s.start, "'super' keyword unexpected here") }
+              return fin(JsSuper(), s)
+            }
+            "this" -> {
+              next()
+              return fin(JsThisExpression(), s)
+            }
+            "null", "true", "false" -> {
+              val word = lx.text
+              next()
+              return fin(JsLiteral(word == "null" ? null : word == "true", word), s)
+            }
+            "function" -> {
+              next()
+              return parseFunction(s, false, false, false, false, forInit)
+            }
+            "class" -> return parseClass(s, false, false)
+            "new" -> return parseNew()
+            "import" -> return parseExprImport(forNew)
+          }
+        }
+        val escapedName = lx.escaped
+        val id = parseIdent(false)
+        if (!escapedName and id.name == "async" and !canInsertSemicolon() and isName("function")) {
+          next()
+          return parseFunction(s, false, false, false, true, forInit)
+        }
+        if (canBeArrow and !canInsertSemicolon()) {
+          if (eatP("=>")) { return parseArrow(s, [id], false, forInit) }
+          if (id.name == "async" and lx.kind == JsTokenKind.Name and !escapedName and
+              (!potentialArrowInForAwait or lx.text != "of" or lx.escaped)) {
+            val param = parseIdent(false)
+            if (canInsertSemicolon() or !eatP("=>")) { throw unexpected() }
+            return parseArrow(s, [param], true, forInit)
+          }
+        }
+        return id
+      }
+      JsTokenKind.RegExp -> return parseRegExpLiteral()
+      JsTokenKind.Number, JsTokenKind.String, JsTokenKind.BigInt -> return parseLiteral()
+      JsTokenKind.Template -> return parseTemplate(false)
+      JsTokenKind.Punct -> {
+        if (isP("(")) {
+          val start = lx.start
+          val expr = parseParenAndDistinguish(canBeArrow, forInit)
+          if (refErrors != null) {
+            if (refErrors!!.parenthesizedAssign < 0 and !(expr is JsIdentifier or expr is JsMemberExpression)) { refErrors!!.parenthesizedAssign = start }
+            if (refErrors!!.parenthesizedBind < 0) { refErrors!!.parenthesizedBind = start }
+          }
+          return expr
+        }
+        if (isP("[")) {
+          next()
+          val elements = parseExprList("]", true, true, refErrors)
+          return fin(JsArrayExpression(elements), s)
+        }
+        if (isP("{")) { return parseObject(false, refErrors) }
+      }
+      else -> {}
+    }
+    throw unexpected()
+  }
+
+  internal fun parseExprImport(forNew : bool) : JsNode throws JsSyntaxError {
+    val s = here()
+    next()
+    if (isP("(") and !forNew) {
+      next()
+      val source = parseMaybeAssign(null)
+      var options : JsNode? = null
+      if (!eatP(")")) {
+        expectP(",")
+        if (!afterTrailingComma(")")) {
+          options = parseMaybeAssign(null)
+          if (!eatP(")")) {
+            expectP(",")
+            if (!afterTrailingComma(")")) { throw unexpected() }
+          }
+        }
+      }
+      return fin(JsImportExpression(source, options), s)
+    }
+    if (isP(".")) {
+      val meta = fin(JsIdentifier("import"), s)
+      next()
+      val escapedProp = lx.escaped
+      val property = parseIdent(true)
+      if (property.name != "meta" or escapedProp) { throw raise(property.start, "Unexpected identifier '${property.name}'") }
+      if (!module) { throw raise(s.start, "Cannot use 'import.meta' outside a module") }
+      return fin(JsMetaProperty(meta, property), s)
+    }
+    throw unexpected()
+  }
+
+  internal fun parseLiteral() : JsLiteral throws JsSyntaxError {
+    val s = here()
+    if (strict) {
+      if (lx.kind == JsTokenKind.Number and lx.legacyOctal) {
+        throw raise(lx.start, lx.text.all { it >= '0' and it <= '7' } ? "Octal literals are not allowed in strict mode." : "Decimals with leading zeros are not allowed in strict mode.")
+      }
+      if (lx.kind == JsTokenKind.String and lx.octalEscapeAt >= 0) {
+        val c = src[lx.octalEscapeAt + 1]
+        throw raise(lx.octalEscapeAt, c == '8' or c == '9' ? "\\8 and \\9 are not allowed in strict mode." : "Octal escape sequences are not allowed in strict mode.")
+      }
+    }
+    val node = JsLiteral(lx.value, lx.text)
+    if (lx.kind == JsTokenKind.BigInt) { node.bigint = (lx.value as BigInt).toString() }
+    next()
+    return fin(node, s)
+  }
+
+  internal fun parseRegExpLiteral() : JsNode throws JsSyntaxError {
+    val s = here()
+    val parts = lx.value as List<any?>
+    val pattern = parts[0] as string
+    val flags = parts[1] as string
+    validateRegExpFlags(flags, lx.start)
+    val problem = jsRegExpProblem(pattern, flags)
+    if (problem != null) { throw raise(lx.start, "Invalid regular expression: /$pattern/$flags: $problem") }
+    val node = JsLiteral(null, lx.text)
+    node.regexPattern = pattern
+    node.regexFlags = flags
+    next()
+    return fin(node, s)
+  }
+
+  internal fun validateRegExpFlags(flags : string, at : int) throws JsSyntaxError {
+    val seen : Set<char> = Set()
+    for (c in flags) {
+      if (!"dgimsuvy".contains(c) or !seen.add(c)) { throw raise(at, "Invalid regular expression flags") }
+    }
+    if ('u' in seen and 'v' in seen) { throw raise(at, "Invalid regular expression flags") }
+  }
+
+  internal fun parseParenAndDistinguish(canBeArrow : bool, forInit : string?) : JsNode throws JsSyntaxError {
+    val s = here()
+    next()
+    val inner = here()
+    val exprs : List<JsNode> = []
+    var first = true
+    var lastIsComma = false
+    val errors = JsDestructuringErrors()
+    val oldYield = yieldPos
+    val oldAwait = awaitPos
+    yieldPos = -1
+    awaitPos = -1
+    var spreadStart = -1
+    while (!isP(")")) {
+      if (first) { first = false } else { expectP(",") }
+      if (afterTrailingComma(")", true)) {
+        lastIsComma = true
+        break
+      } else if (isP("...")) {
+        spreadStart = lx.start
+        exprs.add(parseRestBinding())
+        if (isP(",")) { throw raise(lx.start, "Rest parameter must be last formal parameter") }
+        break
+      } else {
+        exprs.add(parseMaybeAssign(null, errors, true))
+      }
+    }
+    val innerEnd = lx.lastEnd
+    val innerEndLine = lx.lastEndLine
+    val innerEndCol = lx.lastEndCol
+    expectP(")")
+    if (canBeArrow and !canInsertSemicolon() and eatP("=>")) {
+      checkPatternErrors(errors, false)
+      checkYieldAwaitInDefaultParams()
+      yieldPos = oldYield
+      awaitPos = oldAwait
+      return parseArrow(s, exprs, false, forInit)
+    }
+    if (exprs.isEmpty() or lastIsComma) { throw raise(lx.lastEnd - 1, "Unexpected token ')'") }
+    if (spreadStart >= 0) { throw raise(spreadStart, "Unexpected token '...'") }
+    checkExpressionErrors(errors, true)
+    if (oldYield >= 0) { yieldPos = oldYield }
+    if (oldAwait >= 0) { awaitPos = oldAwait }
+    if (exprs.size > 1) {
+      val seq = JsSequenceExpression(exprs)
+      seq.start = inner.start
+      seq.line = inner.line
+      seq.col = inner.col
+      seq.end = innerEnd
+      seq.endLine = innerEndLine
+      seq.endCol = innerEndCol
+      return seq
+    }
+    return exprs[0]
+  }
+
+  internal fun parseNew() : JsNode throws JsSyntaxError {
+    val s = here()
+    next()
+    if (isP(".")) {
+      val meta = fin(JsIdentifier("new"), s)
+      next()
+      val escapedProp = lx.escaped
+      val property = parseIdent(true)
+      if (property.name != "target" or escapedProp) { throw raise(property.start, "Unexpected identifier '${property.name}'") }
+      if (!allowNewTarget()) { throw raise(s.start, "new.target expression is not allowed here") }
+      return fin(JsMetaProperty(meta, property), s)
+    }
+    val cs = here()
+    val callee = parseSubscripts(parseExprAtom(null, null, true), cs, true, null)
+    if (callee is JsSuper) { throw raise(cs.start, "'super' keyword unexpected here") }
+    val args = eatP("(") ? nonNull(parseExprList(")", true, false, null)) : []
+    return fin(JsNewExpression(callee, args), s)
+  }
+
+  internal fun parseTemplate(isTagged : bool) : JsTemplateLiteral throws JsSyntaxError {
+    val s = here()
+    val quasis : List<JsTemplateElement> = []
+    val expressions : List<JsNode> = []
+    while (true) {
+      if (lx.kind != JsTokenKind.Template) { throw unexpected() }
+      if (lx.value == null and !isTagged) { throw raise(lx.templateInvalidAt, lx.templateInvalid) }
+      val e = JsTemplateElement(lx.text, lx.value as string?, lx.templateTail)
+      e.start = lx.start + 1
+      e.line = lx.tokLine
+      e.col = lx.tokCol + 1
+      e.end = lx.end - (lx.templateTail ? 1 : 2)
+      e.endLine = lx.tokEndLine
+      e.endCol = lx.tokEndCol - (lx.templateTail ? 1 : 2)
+      quasis.add(e)
+      if (lx.templateTail) {
+        next()
+        break
+      }
+      next()
+      expressions.add(parseExpression(null))
+      if (!isP("}")) { throw unexpected() }
+      lx.rescanTemplate()
+    }
+    return fin(JsTemplateLiteral(quasis, expressions), s)
+  }
+
+  // ---- Objects ----
+
+  internal fun parseObject(isPattern : bool, refErrors : JsDestructuringErrors?) : JsNode throws JsSyntaxError {
+    val s = here()
+    next()
+    val properties : List<JsNode> = []
+    var first = true
+    var hasProto = false
+    while (!eatP("}")) {
+      if (!first) {
+        expectP(",")
+        if (afterTrailingComma("}")) { break }
+      }
+      first = false
+      val prop = parseProperty(isPattern, refErrors)
+      if (!isPattern and prop is JsProperty) {
+        val p = prop as JsProperty
+        if (!p.computed and !p.method and !p.shorthand and p.kind == "init" and keyIs(p.key, false, "__proto__")) {
+          if (hasProto) {
+            if (refErrors != null) {
+              if (refErrors!!.doubleProto < 0) { refErrors!!.doubleProto = p.key.start }
+            } else {
+              throw raise(p.key.start, "Duplicate __proto__ fields are not allowed in object literals")
+            }
+          }
+          hasProto = true
+        }
+      }
+      properties.add(prop)
+    }
+    return fin(isPattern ? JsObjectPattern(properties) as JsNode : JsObjectExpression(properties), s)
+  }
+
+  internal fun parseProperty(isPattern : bool, refErrors : JsDestructuringErrors?) : JsNode throws JsSyntaxError {
+    val s = here()
+    if (eatP("...")) {
+      if (isPattern) {
+        val argument = parseIdent(false)
+        if (isP(",")) { throw raise(lx.start, "Rest element must be last element") }
+        return fin(JsRestElement(argument), s)
+      }
+      val argument = parseMaybeAssign(null, refErrors)
+      if (isP(",") and refErrors != null and refErrors!!.trailingComma < 0) { refErrors!!.trailingComma = lx.start }
+      return fin(JsSpreadElement(argument), s)
+    }
+    var isGenerator = !isPattern and eatP("*")
+    var isAsync = false
+    val escapedKey = lx.escaped
+    var computed = isP("[")
+    var key = parsePropertyName()
+    if (!isPattern and !escapedKey and !isGenerator and !computed and key is JsIdentifier and (key as JsIdentifier).name == "async" and
+        (isElementNameStart() or isP("*")) and !lx.newlineBefore) {
+      isAsync = true
+      isGenerator = eatP("*")
+      computed = isP("[")
+      key = parsePropertyName()
+    }
+    if ((isGenerator or isAsync) and isP(":")) { throw unexpected() }
+    if (eatP(":")) {
+      val value = isPattern ? parseMaybeDefault(here(), null) : parseMaybeAssign(null, refErrors)
+      return fin(JsProperty(key, value, "init", false, false, computed), s)
+    }
+    if (isP("(")) {
+      if (isPattern) { throw unexpected() }
+      val value = parseMethod(isGenerator, isAsync, false)
+      return fin(JsProperty(key, value, "init", true, false, computed), s)
+    }
+    if (!isPattern and !escapedKey and !computed and key is JsIdentifier and ((key as JsIdentifier).name == "get" or (key as JsIdentifier).name == "set") and
+        !isP(",") and !isP("}") and !isP("=")) {
+      if (isGenerator or isAsync) { throw unexpected() }
+      val kind = (key as JsIdentifier).name
+      computed = isP("[")
+      key = parsePropertyName()
+      val value = parseMethod(false, false, false)
+      checkAccessorParams(kind, value)
+      return fin(JsProperty(key, value, kind, false, false, computed), s)
+    }
+    if (!computed and key is JsIdentifier) {
+      if (isGenerator or isAsync) { throw unexpected() }
+      val id = key as JsIdentifier
+      if (escapedKey or !(id.name in __jsKeywords)) { checkUnreserved(id) } else { throw raise(id.start, "Unexpected token '${id.name}'") }
+      if (id.name == "await" and awaitIdentPos < 0) { awaitIdentPos = s.start }
+      val copy = same(JsIdentifier(id.name), id)
+      var value : JsNode = copy
+      if (isPattern) {
+        value = parseMaybeDefault(posOf(id), copy)
+      } else if (isP("=") and refErrors != null) {
+        if (refErrors!!.shorthandAssign < 0) { refErrors!!.shorthandAssign = lx.start }
+        value = parseMaybeDefault(posOf(id), copy)
+      }
+      return fin(JsProperty(key, value, "init", false, true, false), s)
+    }
+    throw unexpected()
+  }
+
+  // A property's name: [computed], a number, a string, or any name (keywords too).
+  internal fun parsePropertyName() : JsNode throws JsSyntaxError {
+    if (eatP("[")) {
+      val key = parseMaybeAssign(null)
+      expectP("]")
+      return key
+    }
+    if (lx.kind == JsTokenKind.Number or lx.kind == JsTokenKind.String or lx.kind == JsTokenKind.BigInt) { return parseLiteral() }
+    return parseIdent(true)
+  }
+
+  // Expressions up to `close`: holes where `allowEmpty`, spreads, a trailing comma.
+  internal fun parseExprList(close : string, allowTrailingComma : bool, allowEmpty : bool, refErrors : JsDestructuringErrors?) : List<JsNode?> throws JsSyntaxError {
+    val out : List<JsNode?> = []
+    var first = true
+    while (!eatP(close)) {
+      if (!first) {
+        expectP(",")
+        if (allowTrailingComma and afterTrailingComma(close)) { break }
+      }
+      first = false
+      if (allowEmpty and isP(",")) {
+        out.add(null)
+      } else if (isP("...")) {
+        val ss = here()
+        next()
+        val argument = parseMaybeAssign(null, refErrors)
+        out.add(fin(JsSpreadElement(argument), ss))
+        if (refErrors != null and isP(",") and refErrors!!.trailingComma < 0) { refErrors!!.trailingComma = lx.start }
+      } else {
+        out.add(parseMaybeAssign(null, refErrors))
+      }
+    }
+    return out
+  }
+
+  // ---- Names ----
+
+  // A name: in `liberal` places (after a dot, a property's) any word, keywords too; elsewhere
+  // checked against the words reserved here.
+  internal fun parseIdent(liberal : bool, isLabel : bool = false) : JsIdentifier throws JsSyntaxError {
+    if (lx.kind != JsTokenKind.Name) { throw unexpected() }
+    val s = here()
+    val name = lx.text
+    val escapedName = lx.escaped
+    next()
+    val node = fin(JsIdentifier(name), s)
+    if (!liberal) {
+      if (escapedName and name in __jsKeywords) { throw raise(s.start, "Keyword must not contain escaped characters") }
+      checkUnreserved(node, isLabel)
+      if (name == "await" and awaitIdentPos < 0) { awaitIdentPos = s.start }
+    }
+    return node
+  }
+
+  // `isLabel` for a label, which may be named arguments where a name may not.
+  internal fun checkUnreserved(id : JsIdentifier, isLabel : bool = false) throws JsSyntaxError {
+    val name = id.name
+    if (name == "yield" and inGenerator()) { throw raise(id.start, "Yield expression not allowed in formal parameter") }
+    if (name == "await" and inAsync()) { throw raise(id.start, "'await' is not a valid identifier name in an async function") }
+    if (name == "arguments" and !isLabel and (currentThisScope().flags & __jsScopeVar) == 0) {
+      throw raise(id.start, "'arguments' is not allowed in class field initializer or static initialization block")
+    }
+    if (inStaticBlock() and (name == "arguments" and !isLabel or name == "await")) {
+      throw raise(id.start, name == "await" ? "Unexpected reserved word" : "'arguments' is not allowed in class field initializer or static initialization block")
+    }
+    if (name in __jsKeywords) { throw raise(id.start, "Unexpected token '$name'") }
+    if (name == "enum") { throw raise(id.start, "Unexpected reserved word") }
+    if (strict and name in __jsStrictReserved) { throw raise(id.start, "Unexpected strict mode reserved word") }
+    if (name == "await" and module) {
+      throw raise(id.start, inAsync() ? "Unexpected reserved word" : "Unexpected reserved word")
+    }
+  }
+
+  // #name: noted as used in the class being read (checked against its declarations when it
+  // ends); `inExpr` for #x in obj.
+  internal fun parsePrivateIdent(inExpr : bool) : JsPrivateIdentifier throws JsSyntaxError {
+    if (lx.kind != JsTokenKind.PrivateName) { throw unexpected() }
+    val s = here()
+    val name = lx.text
+    next()
+    val node = fin(JsPrivateIdentifier(name), s)
+    if (privates.isEmpty()) { throw raise(s.start, "Private field '#$name' must be declared in an enclosing class") }
+    privates.last().used.add(node)
+    return node
+  }
+
+  internal fun parseYield(forInit : string?) : JsNode throws JsSyntaxError {
+    if (yieldPos < 0) { yieldPos = lx.start }
+    val s = here()
+    next()
+    if (isP(";") or canInsertSemicolon() or !isP("*") and !startsExpression()) {
+      return fin(JsYieldExpression(null, false), s)
+    }
+    val delegate = eatP("*")
+    val argument = parseMaybeAssign(forInit)
+    return fin(JsYieldExpression(argument, delegate), s)
+  }
+
+  // Whether the current token can begin an expression.
+  internal fun startsExpression() : bool {
+    when (lx.kind) {
+      JsTokenKind.Name -> {
+        if (lx.escaped or !(lx.text in __jsKeywords)) { return true }
+        return lx.text in setOf("this", "function", "class", "new", "null", "true", "false", "typeof", "void", "delete", "super", "import")
+      }
+      JsTokenKind.Punct -> {
+        val t = lx.text
+        return t == "(" or t == "[" or t == "{" or t == "+" or t == "-" or t == "!" or t == "~" or t == "++" or t == "--" or t == "/" or t == "/="
+      }
+      JsTokenKind.End -> return false
+      else -> return true
+    }
+  }
+
+  internal fun parseAwait(forInit : string?) : JsNode throws JsSyntaxError {
+    if (awaitPos < 0) { awaitPos = lx.start }
+    val s = here()
+    next()
+    val argument = parseMaybeUnary(null, true, false, forInit)
+    return fin(JsAwaitExpression(argument), s)
+  }
+
+  // ---- Patterns ----
+
+  // An expression made the pattern it stands for (an assignment's left side, an arrow's
+  // parameters where `isBinding`): an error where it cannot be one.
+  // `top` where the node is the whole target (not a part of a pattern): a call may be one in sloppy code.
+  internal fun toAssignable(node : JsNode, isBinding : bool, refErrors : JsDestructuringErrors?, top : bool = false) : JsNode throws JsSyntaxError {
+    if (node is JsIdentifier) {
+      if (inAsync() and (node as JsIdentifier).name == "await") { throw raise(node.start, "'await' is not a valid identifier name in an async function") }
+      return node
+    }
+    if (node is JsObjectPattern or node is JsArrayPattern or node is JsAssignmentPattern or node is JsRestElement) { return node }
+    if (node is JsObjectExpression) {
+      checkPatternErrors(refErrors, true)
+      val properties : List<JsNode> = []
+      for (prop in (node as JsObjectExpression).properties) {
+        if (prop is JsSpreadElement) {
+          val arg = (prop as JsSpreadElement).argument
+          if (arg is JsObjectExpression or arg is JsArrayExpression) { throw raise(arg.start, "`...` must be followed by an assignable reference in assignment contexts") }
+          val target = toAssignable(arg, isBinding, null)
+          if (target is JsAssignmentPattern) { throw raise(target.start, "Invalid destructuring assignment target") }
+          properties.add(same(JsRestElement(target), prop))
+        } else {
+          val p = prop as JsProperty
+          if (p.kind != "init" or p.method) { throw raise(p.key.start, "Invalid destructuring assignment target") }
+          p.value = toAssignable(p.value, isBinding, null)
+          properties.add(p)
+        }
+      }
+      return same(JsObjectPattern(properties), node)
+    }
+    if (node is JsArrayExpression) {
+      checkPatternErrors(refErrors, true)
+      return same(JsArrayPattern(toAssignableList((node as JsArrayExpression).elements, isBinding)), node)
+    }
+    if (node is JsSpreadElement) {
+      val target = toAssignable((node as JsSpreadElement).argument, isBinding, null)
+      if (target is JsAssignmentPattern) { throw raise(target.start, "Rest parameter may not have a default initializer") }
+      return same(JsRestElement(target), node)
+    }
+    if (node is JsAssignmentExpression) {
+      val a = node as JsAssignmentExpression
+      if (a.operator != "=") { throw raise(a.left.end, "Invalid destructuring assignment target") }
+      return same(JsAssignmentPattern(toAssignable(a.left, isBinding, null), a.right), node)
+    }
+    if (node is JsChainExpression) { throw raise(node.start, "Invalid left-hand side in assignment") }
+    if (node is JsMemberExpression and !isBinding) { return node }
+    if (top and !isBinding and !strict and node is JsCallExpression) { return node }
+    throw raise(node.start, isBinding ? "Invalid destructuring assignment target" : "Invalid left-hand side in assignment")
+  }
+
+  internal fun toAssignableList(list : view List<JsNode?>, isBinding : bool) : List<JsNode?> throws JsSyntaxError {
+    val out : List<JsNode?> = []
+    for ((i, e) in list.withIndex()) {
+      if (e == null) {
+        out.add(null)
+        continue
+      }
+      val t = toAssignable(e!!, isBinding, null)
+      if (t is JsRestElement and i < list.size - 1) { throw raise(t.start, "Rest element must be last element") }
+      out.add(t)
+    }
+    return out
+  }
+
+  internal fun checkPatternErrors(refErrors : JsDestructuringErrors?, isAssign : bool) throws JsSyntaxError {
+    if (refErrors == null) { return }
+    if (refErrors!!.trailingComma > -1) { throw raise(refErrors!!.trailingComma, "Rest element must be last element") }
+    val parens = isAssign ? refErrors!!.parenthesizedAssign : refErrors!!.parenthesizedBind
+    if (parens > -1) { throw raise(parens, isAssign ? "Invalid destructuring assignment target" : "Invalid destructuring assignment target") }
+  }
+
+  // Whether the expression holds what only a pattern may ({a = 1}, a second __proto__); thrown
+  // where `andThrow`.
+  internal fun checkExpressionErrors(refErrors : JsDestructuringErrors?, andThrow : bool) : bool throws JsSyntaxError {
+    if (refErrors == null) { return false }
+    val r = refErrors!!
+    if (!andThrow) { return r.shorthandAssign >= 0 or r.doubleProto >= 0 }
+    if (r.shorthandAssign >= 0) { throw raise(r.shorthandAssign, "Invalid shorthand property initializer") }
+    if (r.doubleProto >= 0) { throw raise(r.doubleProto, "Duplicate __proto__ fields are not allowed in object literals") }
+    return false
+  }
+
+  internal fun parseRestBinding() : JsNode throws JsSyntaxError {
+    val s = here()
+    next()
+    val argument = parseBindingAtom()
+    return fin(JsRestElement(argument), s)
+  }
+
+  internal fun parseBindingAtom() : JsNode throws JsSyntaxError {
+    if (isP("[")) {
+      val s = here()
+      next()
+      val elements = parseBindingList("]", true, true)
+      return fin(JsArrayPattern(elements), s)
+    }
+    if (isP("{")) { return parseObject(true, null) }
+    return parseIdent(false)
+  }
+
+  internal fun parseBindingList(close : string, allowEmpty : bool, allowTrailingComma : bool) : List<JsNode?> throws JsSyntaxError {
+    val out : List<JsNode?> = []
+    var first = true
+    while (!eatP(close)) {
+      if (first) { first = false } else { expectP(",") }
+      if (allowEmpty and isP(",")) {
+        out.add(null)
+      } else if (allowTrailingComma and afterTrailingComma(close)) {
+        break
+      } else if (isP("...")) {
+        val rest = parseRestBinding()
+        out.add(rest)
+        if (isP(",")) { throw raise(lx.start, close == ")" ? "Rest parameter must be last formal parameter" : "Rest element must be last element") }
+        if (isP("=")) { throw raise(lx.start, close == ")" ? "Rest parameter may not have a default initializer" : "Rest element may not have a default initializer") }
+        expectP(close)
+        break
+      } else {
+        out.add(parseMaybeDefault(here(), null))
+      }
+    }
+    return out
+  }
+
+  internal fun parseMaybeDefault(s : JsPos, leftIn : JsNode?) : JsNode throws JsSyntaxError {
+    val left = leftIn ?: parseBindingAtom()
+    if (!eatP("=")) { return left }
+    val right = parseMaybeAssign(null)
+    return fin(JsAssignmentPattern(left, right), s)
+  }
+
+  // A simple target: a name (declared as `binding` binds it, and not twice in `clashes`) or, when
+  // not binding, a member. `what` says what it is the target of, for the message.
+  internal fun checkLValSimple(expr : JsNode, binding : int, clashes : Set<string>?, what : string = "assignment") throws JsSyntaxError {
+    val isBind = binding != __jsBindNone
+    if (expr is JsIdentifier) {
+      val name = (expr as JsIdentifier).name
+      if (strict and (name == "eval" or name == "arguments")) { throw raise(expr.start, "Unexpected eval or arguments in strict mode") }
+      if (isBind) {
+        if (binding == __jsBindLexical and name == "let") { throw raise(expr.start, "let is disallowed as a lexically bound name") }
+        if (clashes != null and !clashes!!.add(name)) { throw raise(expr.start, "Duplicate parameter name not allowed in this context") }
+        if (binding != __jsBindOutside) { declareName(name, binding, expr.start) }
+      }
+      return
+    }
+    // A call: a target in sloppy code but for &&=, ||= and ??= (Annex B; a ReferenceError when run).
+    if (expr is JsCallExpression and !isBind and !strict and what != "logical") { return }
+    if (expr is JsChainExpression) { throw raise(expr.start, "Invalid left-hand side in assignment") }
+    if (expr is JsMemberExpression) {
+      if (isBind) { throw raise(expr.start, "Invalid destructuring assignment target") }
+      return
+    }
+    throw raise(expr.start, when (what) {
+      "prefix" -> "Invalid left-hand side expression in prefix operation"
+      "postfix" -> "Invalid left-hand side expression in postfix operation"
+      "for-in" -> "Invalid left-hand side in for-in loop"
+      "for-of" -> "Invalid left-hand side in for-of loop"
+      else -> isBind ? "Invalid destructuring assignment target" : "Invalid left-hand side in assignment"
+    })
+  }
+
+  internal fun checkLValPattern(expr : JsNode, binding : int, clashes : Set<string>?, what : string = "assignment") throws JsSyntaxError {
+    if (expr is JsObjectPattern) {
+      for (prop in (expr as JsObjectPattern).properties) { checkLValInnerPattern(prop, binding, clashes) }
+    } else if (expr is JsArrayPattern) {
+      for (e in (expr as JsArrayPattern).elements) {
+        if (e != null) { checkLValInnerPattern(e!!, binding, clashes) }
+      }
+    } else {
+      checkLValSimple(expr, binding, clashes, what)
+    }
+  }
+
+  internal fun checkLValInnerPattern(expr : JsNode, binding : int, clashes : Set<string>?) throws JsSyntaxError {
+    if (expr is JsProperty) {
+      checkLValInnerPattern((expr as JsProperty).value, binding, clashes)
+    } else if (expr is JsAssignmentPattern) {
+      checkLValPattern((expr as JsAssignmentPattern).left, binding, clashes)
+    } else if (expr is JsRestElement) {
+      checkLValPattern((expr as JsRestElement).argument, binding, clashes)
+    } else {
+      checkLValPattern(expr, binding, clashes)
+    }
+  }
+}

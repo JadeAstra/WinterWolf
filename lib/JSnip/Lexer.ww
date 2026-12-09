@@ -1,0 +1,759 @@
+// JSnip's source read into tokens, one at a time as the parser asks, as ECMAScript's lexical
+// grammar reads it: names (keywords among them), numbers and bigints, strings, templates in
+// pieces, regular expressions, punctuators, with comments and white space passed over. Whether a
+// / begins a regular expression and where a template goes on after a } are the parser's to say
+// (rescanRegExp, rescanTemplate), since only it knows what came before.
+
+enum JsTokenKind { Name, PrivateName, Number, BigInt, String, Template, RegExp, Punct, End }
+
+// What is wrong with a program's text, where: JavaScript's SyntaxError, with its message as
+// Node's engine words it where the two agree on what is wrong.
+class JsSyntaxError(val description : string, val file : string, val line : int, val col : int)
+    : Exception("$file:$line:${col + 1}: SyntaxError: $description")
+
+// A token seen ahead of the current one (JsLexer.peek).
+class JsPeek(val kind : JsTokenKind, val text : string, val start : int, val end : int, val newlineBefore : bool, val escaped : bool)
+
+class JsLexer {
+  val file : string
+  val src : string
+  // A module's text, where <!-- and --> are not comments (Annex B's HTML-like comments are a script's).
+  var module = false
+  // Whether the source has characters past U+FFFF, so that a column counted in UTF-16 units is
+  // not one counted in characters.
+  internal val hasAstral : bool
+
+  internal var pos = 0
+  internal var line = 1
+  internal var lineStart = 0
+
+  // The current token.
+  var kind = JsTokenKind.End
+  // A name's value (its escapes read), a punctuator, or what a literal's text is as written.
+  var text = ""
+  // A number's float, a bigint's BigInt, a string's value, a template piece's value (null where
+  // an escape in it is not one).
+  var value : any? = null
+  var start = 0
+  var end = 0
+  var tokLine = 1
+  var tokCol = 0
+  var tokEndLine = 1
+  var tokEndCol = 0
+  // A line terminator came between the previous token and this one.
+  var newlineBefore = false
+  // A name written with a \u escape (so never a keyword).
+  var escaped = false
+  // A number written as a legacy octal (07) or with a leading zero (08): an error in strict code.
+  var legacyOctal = false
+  // Where a string's legacy octal escape (\07, \1) or \8 \9 is, -1 for none: an error in strict code.
+  var octalEscapeAt = -1
+  // Where a template piece's escape that is not one is (-1 for none), and what is wrong with it.
+  var templateInvalidAt = -1
+  var templateInvalid = ""
+  // A template piece that ends the template (with `), not before a ${.
+  var templateTail = false
+  // The previous token's end.
+  var lastEnd = 0
+  var lastEndLine = 1
+  var lastEndCol = 0
+  // Whether any token has been read (for --> at the start).
+  internal var seenToken = false
+
+  fun init(source : string, file : string = "<unknown>") {
+    src = source
+    this.file = file
+    hasAstral = __jsHasAstral(source)
+  }
+
+  // The column (in UTF-16 units) of the offset `at` on the line beginning at `from`.
+  fun columnOf(at : int, from : int) : int {
+    if (!hasAstral) { return at - from }
+    var c = 0
+    for (i in from ..< at) { c += src[i].code > 0xFFFF and !src[i].isKeptSurrogate() ? 2 : 1 }
+    return c
+  }
+
+  // A SyntaxError at the offset `at`.
+  fun errorAt(description : string, at : int) : JsSyntaxError {
+    var l = 1
+    var ls = 0
+    var i = 0
+    val stop = Math.min(at, src.size)
+    while (i < stop) {
+      val c = src[i]
+      if (c == '\n' or c == '\u{2028}' or c == '\u{2029}' or c == '\r' and (i + 1 >= src.size or src[i + 1] != '\n')) {
+        l += 1
+        ls = i + 1
+      }
+      i += 1
+    }
+    return JsSyntaxError(description, file, l, columnOf(stop, ls))
+  }
+
+  internal fun error(description : string) : JsSyntaxError => errorAt(description, pos)
+
+  internal fun charAt(i : int) : char => i < src.size ? src[i] : '\u{0}'
+
+  // A line terminator: \n, \r, U+2028, U+2029.
+  internal fun isNewline(c : char) : bool => c == '\n' or c == '\r' or c == '\u{2028}' or c == '\u{2029}'
+
+  // Past a line terminator at pos (\r\n as one).
+  internal fun passNewline() {
+    if (src[pos] == '\r' and charAt(pos + 1) == '\n') { pos += 1 }
+    pos += 1
+    line += 1
+    lineStart = pos
+  }
+
+  // ---- Moving on ----
+
+  // The next token made current.
+  fun next() throws JsSyntaxError {
+    lastEnd = end
+    lastEndLine = tokEndLine
+    lastEndCol = tokEndCol
+    skipSpace()
+    readToken()
+    seenToken = true
+  }
+
+  // The token after the current one, without moving on.
+  fun peek() : JsPeek throws JsSyntaxError {
+    val s = save()
+    next()
+    val p = JsPeek(kind, text, start, end, newlineBefore, escaped)
+    restore(s)
+    return p
+  }
+
+  // The lexer's place and current token, to come back to.
+  fun save() : List<any?> => [pos, line, lineStart, kind, text, value, start, end, tokLine, tokCol, tokEndLine, tokEndCol, newlineBefore, escaped,
+                              legacyOctal, octalEscapeAt, templateInvalidAt, templateInvalid, templateTail, lastEnd, lastEndLine, lastEndCol, seenToken]
+
+  fun restore(s : view List<any?>) {
+    pos = s[0] as int
+    line = s[1] as int
+    lineStart = s[2] as int
+    kind = s[3] as JsTokenKind
+    text = s[4] as string
+    value = s[5]
+    start = s[6] as int
+    end = s[7] as int
+    tokLine = s[8] as int
+    tokCol = s[9] as int
+    tokEndLine = s[10] as int
+    tokEndCol = s[11] as int
+    newlineBefore = s[12] as bool
+    escaped = s[13] as bool
+    legacyOctal = s[14] as bool
+    octalEscapeAt = s[15] as int
+    templateInvalidAt = s[16] as int
+    templateInvalid = s[17] as string
+    templateTail = s[18] as bool
+    lastEnd = s[19] as int
+    lastEndLine = s[20] as int
+    lastEndCol = s[21] as int
+    seenToken = s[22] as bool
+  }
+
+  // White space, line terminators and comments, up to the next token.
+  internal fun skipSpace() throws JsSyntaxError {
+    newlineBefore = false
+    if (pos == 0 and charAt(0) == '#' and charAt(1) == '!') {
+      // A hashbang comment, first in the text.
+      while (pos < src.size and !isNewline(src[pos])) { pos += 1 }
+    }
+    while (pos < src.size) {
+      val c = src[pos]
+      if (c == ' ' or c == '\t') {
+        pos += 1
+      } else if (c == '\n' or c == '\r' or c == '\u{2028}' or c == '\u{2029}') {
+        passNewline()
+        newlineBefore = true
+      } else if (c == '/') {
+        val c1 = charAt(pos + 1)
+        if (c1 == '/') {
+          skipLineComment(2)
+        } else if (c1 == '*') {
+          skipBlockComment()
+        } else {
+          break
+        }
+      } else if (c == '\u{B}' or c == '\u{C}' or c == '\u{A0}' or c == '\u{FEFF}' or c.code > 0x7F and c.category() == "Zs") {
+        pos += 1
+      } else if (c == '<' and !module and charAt(pos + 1) == '!' and charAt(pos + 2) == '-' and charAt(pos + 3) == '-') {
+        skipLineComment(4)
+      } else if (c == '-' and !module and (newlineBefore or !seenToken) and charAt(pos + 1) == '-' and charAt(pos + 2) == '>') {
+        skipLineComment(3)
+      } else {
+        break
+      }
+    }
+  }
+
+  internal fun skipLineComment(skip : int) {
+    pos += skip
+    while (pos < src.size and !isNewline(src[pos])) { pos += 1 }
+  }
+
+  internal fun skipBlockComment() throws JsSyntaxError {
+    val begin = pos
+    pos += 2
+    while (true) {
+      if (pos >= src.size) { throw errorAt("Invalid or unexpected token", begin) }
+      val c = src[pos]
+      if (c == '*' and charAt(pos + 1) == '/') {
+        pos += 2
+        return
+      }
+      if (isNewline(c)) {
+        passNewline()
+        newlineBefore = true
+      } else {
+        pos += 1
+      }
+    }
+  }
+
+  // The token made from `begin` to pos.
+  internal fun finish(k : JsTokenKind, begin : int, t : string, v : any? = null) {
+    kind = k
+    text = t
+    value = v
+    end = pos
+    tokEndLine = line
+    tokEndCol = columnOf(pos, lineStart)
+  }
+
+  internal fun readToken() throws JsSyntaxError {
+    start = pos
+    tokLine = line
+    tokCol = columnOf(pos, lineStart)
+    escaped = false
+    legacyOctal = false
+    octalEscapeAt = -1
+    templateInvalidAt = -1
+    if (pos >= src.size) {
+      finish(JsTokenKind.End, pos, "")
+      return
+    }
+    val c = src[pos]
+    if (c >= 'a' and c <= 'z' or c >= 'A' and c <= 'Z' or c == '$' or c == '_' or c == '\\' or c.code > 0x7F and c.isIdStart()) {
+      val name = readName()
+      finish(JsTokenKind.Name, start, name)
+      return
+    }
+    if (c >= '0' and c <= '9' or c == '.' and charAt(pos + 1) >= '0' and charAt(pos + 1) <= '9') {
+      readNumber()
+      return
+    }
+    if (c == '"' or c == '\'') {
+      readString(c)
+      return
+    }
+    if (c == '`') {
+      pos += 1
+      readTemplatePiece()
+      return
+    }
+    if (c == '#') {
+      pos += 1
+      val n = charAt(pos)
+      if (n >= 'a' and n <= 'z' or n >= 'A' and n <= 'Z' or n == '$' or n == '_' or n == '\\' or n.code > 0x7F and n.isIdStart()) {
+        val name = readName()
+        finish(JsTokenKind.PrivateName, start, name)
+        return
+      }
+      throw errorAt("Invalid or unexpected token", start)
+    }
+    readPunct()
+  }
+
+  // ---- Names ----
+
+  // A name at pos: its value, its \u escapes read (escaped set where there were any).
+  internal fun readName() : string throws JsSyntaxError {
+    val begin = pos
+    var sb : StringBuilder? = null
+    var first = true
+    while (pos < src.size) {
+      val c = src[pos]
+      if (c >= 'a' and c <= 'z' or c >= 'A' and c <= 'Z' or c == '$' or c == '_' or !first and c >= '0' and c <= '9') {
+        sb?.append(c)
+        pos += 1
+      } else if (c == '\\') {
+        if (sb == null) { sb = StringBuilder().append(src[begin ..< pos]) }
+        val at = pos
+        if (charAt(pos + 1) != 'u') { throw errorAt("Invalid Unicode escape sequence", at) }
+        pos += 2
+        val code = readUnicodeEscapeBody(at)
+        if (code < 0) { throw errorAt("Invalid Unicode escape sequence", at) }
+        if (code > 0x10FFFF or code >= 0xD800 and code <= 0xDFFF) { throw errorAt("Invalid Unicode escape sequence", at) }
+        val ch = code.char
+        if (first ? !(ch == '$' or ch == '_' or ch.isIdStart()) : !(ch == '$' or ch.isIdContinue() or code == 0x200C or code == 0x200D)) {
+          throw errorAt("Invalid Unicode escape sequence", at)
+        }
+        sb!!.append(ch)
+        escaped = true
+      } else if (c.code > 0x7F and (first ? c.isIdStart() : c.isIdContinue() or c.code == 0x200C or c.code == 0x200D)) {
+        sb?.append(c)
+        pos += 1
+      } else {
+        break
+      }
+      first = false
+    }
+    return sb == null ? src[begin ..< pos] : sb!!.toString()
+  }
+
+  // After \u: XXXX or {X...}, the code point (-1 where it is neither). Up to U+10FFFF: a larger
+  // one gives 0x110000.
+  internal fun readUnicodeEscapeBody(at : int) : int {
+    if (charAt(pos) == '{') {
+      pos += 1
+      var v = 0
+      var digits = 0
+      while (pos < src.size and __jsHexValue(src[pos]) >= 0) {
+        v = Math.min(v * 16 + __jsHexValue(src[pos]), 0x110000)
+        pos += 1
+        digits += 1
+      }
+      if (digits == 0 or charAt(pos) != '}') { return -1 }
+      pos += 1
+      return v
+    }
+    var v = 0
+    for (k in 0 ..< 4) {
+      val h = __jsHexValue(charAt(pos))
+      if (h < 0) { return -1 }
+      v = v * 16 + h
+      pos += 1
+    }
+    return v
+  }
+
+  // ---- Numbers ----
+
+  // Digits of the base, with single underscores between digits where `separators`; the digits
+  // without them. An underscore not between two digits is an error.
+  internal fun readDigits(base : int, separators : bool) : string throws JsSyntaxError {
+    val begin = pos
+    var underscores = false
+    while (pos < src.size) {
+      val c = src[pos]
+      if (c == '_') {
+        if (!separators) { throw errorAt("Numeric separators are not allowed here", pos) }
+        if (pos == begin or src[pos - 1] == '_') { throw errorAt(pos > begin ? "Only one underscore is allowed as numeric separator" : "Numeric separators are not allowed here", pos) }
+        underscores = true
+        pos += 1
+        continue
+      }
+      if (!__jsDigitOf(c, base)) { break }
+      pos += 1
+    }
+    if (pos > begin and src[pos - 1] == '_') { throw errorAt("Numeric separators are not allowed at the end of numeric literals", pos - 1) }
+    val t = src[begin ..< pos]
+    return underscores ? t.replace("_", "") : t
+  }
+
+  internal fun readNumber() throws JsSyntaxError {
+    val begin = pos
+    val c = src[pos]
+    val c1 = charAt(pos + 1)
+    if (c == '0' and (c1 == 'x' or c1 == 'X' or c1 == 'o' or c1 == 'O' or c1 == 'b' or c1 == 'B')) {
+      val base = c1 == 'x' or c1 == 'X' ? 16 : c1 == 'o' or c1 == 'O' ? 8 : 2
+      pos += 2
+      if (charAt(pos) == '_') { throw errorAt("Numeric separators are not allowed here", pos) }
+      val digits = readDigits(base, true)
+      if (digits.isEmpty()) { throw errorAt("Invalid or unexpected token", begin) }
+      if (charAt(pos) == 'n') {
+        pos += 1
+        checkNumberEnd()
+        val big = BigInt.parse(digits, base)
+        finish(JsTokenKind.BigInt, begin, src[begin ..< pos], big)
+        return
+      }
+      checkNumberEnd()
+      finish(JsTokenKind.Number, begin, src[begin ..< pos], __jsRadixValue(digits, base))
+      return
+    }
+    if (c == '0' and c1 >= '0' and c1 <= '9' or c == '0' and c1 == '_') {
+      // A legacy octal (07) or a decimal with a leading zero (08, 09.5): no separators.
+      if (c1 == '_') { throw errorAt("Numeric separator can not be used after leading 0.", pos + 1) }
+      pos += 1
+      var octal = true
+      while (pos < src.size and src[pos] >= '0' and src[pos] <= '9') {
+        if (src[pos] >= '8') { octal = false }
+        pos += 1
+      }
+      if (charAt(pos) == '_') { throw errorAt("Numeric separator can not be used after leading 0.", pos) }
+      legacyOctal = true
+      if (octal) {
+        if (charAt(pos) == 'n') { throw errorAt("Invalid or unexpected token", begin) }
+        checkNumberEnd()
+        finish(JsTokenKind.Number, begin, src[begin ..< pos], __jsRadixValue(src[begin + 1 ..< pos], 8))
+        return
+      }
+      readFractionAndExponent(begin, false)
+      return
+    }
+    readDigits(10, true)
+    readFractionAndExponent(begin, true)
+  }
+
+  // The rest of a decimal number from pos: a fraction, an exponent, or n for a bigint.
+  internal fun readFractionAndExponent(begin : int, bigintAllowed : bool) throws JsSyntaxError {
+    var isInteger = true
+    if (charAt(pos) == '.') {
+      isInteger = false
+      pos += 1
+      if (charAt(pos) == '_') { throw errorAt("Numeric separators are not allowed here", pos) }
+      readDigits(10, true)
+    }
+    val e = charAt(pos)
+    if (e == 'e' or e == 'E') {
+      isInteger = false
+      pos += 1
+      if (charAt(pos) == '+' or charAt(pos) == '-') { pos += 1 }
+      if (charAt(pos) == '_') { throw errorAt("Numeric separators are not allowed here", pos) }
+      val d = readDigits(10, true)
+      if (d.isEmpty()) { throw errorAt("Invalid or unexpected token", begin) }
+    }
+    if (charAt(pos) == 'n') {
+      if (!isInteger or !bigintAllowed) { throw errorAt("Invalid or unexpected token", begin) }
+      val digits = src[begin ..< pos].replace("_", "")
+      pos += 1
+      checkNumberEnd()
+      finish(JsTokenKind.BigInt, begin, src[begin ..< pos], BigInt.parse(digits, 10))
+      return
+    }
+    checkNumberEnd()
+    var t = src[begin ..< pos]
+    if (t.contains('_')) { t = t.replace("_", "") }
+    finish(JsTokenKind.Number, begin, src[begin ..< pos], t.toFloat())
+  }
+
+  // A number may not run on into a name or a digit (3in x, 1.5.5 aside: .5 is a token of its own).
+  internal fun checkNumberEnd() throws JsSyntaxError {
+    if (pos >= src.size) { return }
+    val c = src[pos]
+    if (c >= '0' and c <= '9' or c >= 'a' and c <= 'z' or c >= 'A' and c <= 'Z' or c == '$' or c == '_' or c == '\\' or c.code > 0x7F and c.isIdStart()) {
+      throw errorAt("Invalid or unexpected token", start)
+    }
+  }
+
+  // ---- Strings ----
+
+  internal fun readString(quote : char) throws JsSyntaxError {
+    val begin = pos
+    pos += 1
+    var sb : StringBuilder? = null
+    var chunk = pos
+    // A high surrogate an escape gave, waiting for a low one to join it.
+    var high = -1
+    while (true) {
+      if (pos >= src.size) { throw errorAt("Invalid or unexpected token", begin) }
+      val c = src[pos]
+      if (c == quote) {
+        if (sb == null) {
+          pos += 1
+          finish(JsTokenKind.String, begin, src[begin ..< pos], src[begin + 1 ..< pos - 1])
+          return
+        }
+        sb!!.append(src[chunk ..< pos])
+        if (high >= 0) { sb!!.append(charKeepingSurrogate(high)) }
+        pos += 1
+        finish(JsTokenKind.String, begin, src[begin ..< pos], sb!!.toString())
+        return
+      }
+      if (c == '\\') {
+        if (sb == null) { sb = StringBuilder() }
+        sb!!.append(src[chunk ..< pos])
+        val code = readEscape(false)
+        if (code == -2) {
+          // A line continuation: nothing.
+        } else if (code >= 0xD800 and code <= 0xDBFF) {
+          if (high >= 0) { sb!!.append(charKeepingSurrogate(high)) }
+          high = code
+        } else if (code >= 0xDC00 and code <= 0xDFFF and high >= 0) {
+          sb!!.append((0x10000 + (high - 0xD800) * 0x400 + (code - 0xDC00)).char)
+          high = -1
+        } else {
+          if (high >= 0) {
+            sb!!.append(charKeepingSurrogate(high))
+            high = -1
+          }
+          sb!!.append(charKeepingSurrogate(code))
+        }
+        chunk = pos
+        continue
+      }
+      if (c == '\n' or c == '\r') { throw errorAt("Invalid or unexpected token", begin) }
+      if (c == '\u{2028}' or c == '\u{2029}') {
+        // Allowed in a string (JSON's superset), but a line all the same.
+        pos += 1
+        line += 1
+        lineStart = pos
+      } else {
+        pos += 1
+      }
+      if (high >= 0) {
+        sb!!.append(src[chunk ..< pos - 1])
+        sb!!.append(charKeepingSurrogate(high))
+        high = -1
+        chunk = pos - 1
+      }
+    }
+  }
+
+  // An escape at pos (at its \), in a string or (`template`) a template: the code unit or code
+  // point it stands for, -2 for a line continuation; in a template, -1 for one that is not an
+  // escape there (templateInvalidAt set). In a string, octalEscapeAt notes a legacy octal escape
+  // or \8 \9.
+  internal fun readEscape(template : bool) : int throws JsSyntaxError {
+    val at = pos
+    pos += 1
+    if (pos >= src.size) { throw errorAt("Invalid or unexpected token", at) }
+    val c = src[pos]
+    pos += 1
+    if (c == 'n') { return 10 }
+    if (c == 't') { return 9 }
+    if (c == 'r') { return 13 }
+    if (c == 'b') { return 8 }
+    if (c == 'f') { return 12 }
+    if (c == 'v') { return 11 }
+    if (c == '\r' or c == '\n' or c == '\u{2028}' or c == '\u{2029}') {
+      pos -= 1
+      passNewline()
+      return -2
+    }
+    if (c == 'x') {
+      val h1 = __jsHexValue(charAt(pos))
+      val h2 = __jsHexValue(charAt(pos + 1))
+      if (h1 < 0 or h2 < 0) { return invalidEscape(template, at, "Invalid hexadecimal escape sequence") }
+      pos += 2
+      return h1 * 16 + h2
+    }
+    if (c == 'u') {
+      val code = readUnicodeEscapeBody(at)
+      if (code < 0) { return invalidEscape(template, at, "Invalid Unicode escape sequence") }
+      if (code > 0x10FFFF) { return invalidEscape(template, at, "Undefined Unicode code-point") }
+      return code
+    }
+    if (c >= '0' and c <= '7') {
+      if (c == '0' and !(charAt(pos) >= '0' and charAt(pos) <= '9')) { return 0 }
+      if (template) {
+        pos -= 1
+        return invalidEscape(template, at, "Octal escape sequences are not allowed in template strings")
+      }
+      // A legacy octal escape: up to three digits, the value at most 0o377.
+      if (octalEscapeAt < 0) { octalEscapeAt = at }
+      var v = c.code - '0'.code
+      if (charAt(pos) >= '0' and charAt(pos) <= '7') {
+        v = v * 8 + (src[pos].code - '0'.code)
+        pos += 1
+        if (c <= '3' and charAt(pos) >= '0' and charAt(pos) <= '7') {
+          v = v * 8 + (src[pos].code - '0'.code)
+          pos += 1
+        }
+      }
+      return v
+    }
+    if (c == '8' or c == '9') {
+      if (template) {
+        pos -= 1
+        return invalidEscape(template, at, "\\8 and \\9 are not allowed in template strings")
+      }
+      if (octalEscapeAt < 0) { octalEscapeAt = at }
+      return c.code
+    }
+    return c.codeKeepingSurrogate()
+  }
+
+  internal fun invalidEscape(template : bool, at : int, description : string) : int throws JsSyntaxError {
+    if (!template) { throw errorAt(description, at) }
+    if (templateInvalidAt < 0) {
+      templateInvalidAt = at
+      templateInvalid = description
+    }
+    return -1
+  }
+
+  // ---- Templates ----
+
+  // A template's piece from pos (just after ` or }) to its ` or ${: its text as written (its line
+  // ends made \n) and its value.
+  internal fun readTemplatePiece() throws JsSyntaxError {
+    val begin = pos
+    var cooked : StringBuilder? = StringBuilder()
+    var high = -1
+    templateInvalidAt = -1
+    while (true) {
+      if (pos >= src.size) { throw errorAt("Unterminated template literal", start) }
+      val c = src[pos]
+      if (c == '`' or c == '$' and charAt(pos + 1) == '{') {
+        val rawEnd = pos
+        if (cooked != null and high >= 0) { cooked!!.append(charKeepingSurrogate(high)) }
+        templateTail = c == '`'
+        pos += c == '`' ? 1 : 2
+        var raw = src[begin ..< rawEnd]
+        if (raw.contains('\r')) { raw = raw.replace("\r\n", "\n").replace("\r", "\n") }
+        finish(JsTokenKind.Template, start, raw, cooked?.toString())
+        return
+      }
+      if (c == '\\') {
+        val code = readEscape(true)
+        if (code == -1) {
+          cooked = null
+          continue
+        }
+        if (cooked == null or code == -2) { continue }
+        if (code >= 0xD800 and code <= 0xDBFF) {
+          if (high >= 0) { cooked!!.append(charKeepingSurrogate(high)) }
+          high = code
+        } else if (code >= 0xDC00 and code <= 0xDFFF and high >= 0) {
+          cooked!!.append((0x10000 + (high - 0xD800) * 0x400 + (code - 0xDC00)).char)
+          high = -1
+        } else {
+          if (high >= 0) {
+            cooked!!.append(charKeepingSurrogate(high))
+            high = -1
+          }
+          cooked!!.append(charKeepingSurrogate(code))
+        }
+        continue
+      }
+      if (cooked != null and high >= 0) {
+        cooked!!.append(charKeepingSurrogate(high))
+        high = -1
+      }
+      if (c == '\r' or c == '\n' or c == '\u{2028}' or c == '\u{2029}') {
+        // \r\n and \r are \n in a template's value.
+        cooked?.append(c == '\r' ? '\n' : c)
+        passNewline()
+        continue
+      }
+      cooked?.append(c)
+      pos += 1
+    }
+  }
+
+  // The current token, a }, read again as a template's piece going on after a substitution.
+  fun rescanTemplate() throws JsSyntaxError {
+    pos = start + 1
+    readTemplatePiece()
+  }
+
+  // ---- Regular expressions ----
+
+  // The current token, / or /=, read again as a regular expression: text its whole literal,
+  // value a pair of its body and flags.
+  fun rescanRegExp() throws JsSyntaxError {
+    pos = start + 1
+    var inClass = false
+    while (true) {
+      if (pos >= src.size) { throw errorAt("Invalid regular expression: missing /", start) }
+      val c = src[pos]
+      if (isNewline(c)) { throw errorAt("Invalid regular expression: missing /", start) }
+      if (c == '\\') {
+        pos += 1
+        if (pos >= src.size or isNewline(src[pos])) { throw errorAt("Invalid regular expression: missing /", start) }
+        pos += 1
+        continue
+      }
+      if (c == '[') {
+        inClass = true
+      } else if (c == ']') {
+        inClass = false
+      } else if (c == '/' and !inClass) {
+        break
+      }
+      pos += 1
+    }
+    val bodyEnd = pos
+    pos += 1
+    val flagsStart = pos
+    while (pos < src.size) {
+      val c = src[pos]
+      if (c >= 'a' and c <= 'z' or c >= 'A' and c <= 'Z' or c >= '0' and c <= '9' or c == '$' or c == '_' or c.code > 0x7F and (c.isIdContinue() or c.code == 0x200C or c.code == 0x200D)) {
+        pos += 1
+      } else if (c == '\\') {
+        throw errorAt("Invalid regular expression flags", start)
+      } else {
+        break
+      }
+    }
+    finish(JsTokenKind.RegExp, start, src[start ..< pos], [src[start + 1 ..< bodyEnd], src[flagsStart ..< pos]])
+  }
+
+  // ---- Punctuators ----
+
+  internal fun readPunct() throws JsSyntaxError {
+    val c = src[pos]
+    val c1 = charAt(pos + 1)
+    val c2 = charAt(pos + 2)
+    var size = 1
+    if (c == '{' or c == '}' or c == '(' or c == ')' or c == '[' or c == ']' or c == ';' or c == ',' or c == '~' or c == ':' or c == '@') {
+      size = 1
+    } else if (c == '.') {
+      size = c1 == '.' and c2 == '.' ? 3 : 1
+    } else if (c == '?') {
+      size = c1 == '?' ? (c2 == '=' ? 3 : 2) : c1 == '.' and !(c2 >= '0' and c2 <= '9') ? 2 : 1
+    } else if (c == '<') {
+      size = c1 == '<' ? (c2 == '=' ? 3 : 2) : c1 == '=' ? 2 : 1
+    } else if (c == '>') {
+      if (c1 == '>') {
+        size = c2 == '>' ? (charAt(pos + 3) == '=' ? 4 : 3) : c2 == '=' ? 3 : 2
+      } else {
+        size = c1 == '=' ? 2 : 1
+      }
+    } else if (c == '=') {
+      size = c1 == '=' ? (c2 == '=' ? 3 : 2) : c1 == '>' ? 2 : 1
+    } else if (c == '!') {
+      size = c1 == '=' ? (c2 == '=' ? 3 : 2) : 1
+    } else if (c == '+' or c == '-') {
+      size = c1 == c or c1 == '=' ? 2 : 1
+    } else if (c == '*') {
+      size = c1 == '*' ? (c2 == '=' ? 3 : 2) : c1 == '=' ? 2 : 1
+    } else if (c == '&' or c == '|') {
+      size = c1 == c ? (c2 == '=' ? 3 : 2) : c1 == '=' ? 2 : 1
+    } else if (c == '/' or c == '%' or c == '^') {
+      size = c1 == '=' ? 2 : 1
+    } else {
+      throw errorAt("Invalid or unexpected token", pos)
+    }
+    pos += size
+    finish(JsTokenKind.Punct, start, src[start ..< pos])
+  }
+}
+
+// Whether the text holds a character past U+FFFF (which counts twice in UTF-16).
+internal fun __jsHasAstral(text : string) : bool {
+  for (c in text) {
+    if (c.code > 0xFFFF and !c.isKeptSurrogate()) { return true }
+  }
+  return false
+}
+
+internal fun __jsHexValue(c : char) : int {
+  if (c >= '0' and c <= '9') { return c.code - '0'.code }
+  if (c >= 'a' and c <= 'f') { return c.code - 'a'.code + 10 }
+  if (c >= 'A' and c <= 'F') { return c.code - 'A'.code + 10 }
+  return -1
+}
+
+internal fun __jsDigitOf(c : char, base : int) : bool {
+  if (base == 16) { return __jsHexValue(c) >= 0 }
+  return c >= '0' and c.code < '0'.code + base
+}
+
+// The float the digits of the base stand for, rounded as JavaScript rounds them.
+internal fun __jsRadixValue(digits : string, base : int) : float {
+  if (digits.size <= (base == 16 ? 13 : base == 8 ? 17 : base == 2 ? 52 : 15)) {
+    var v = 0
+    for (c in digits) { v = v * base + __jsHexValue(c) }
+    return v.toFloat()
+  }
+  return BigInt.parse(digits, base).toFloat()
+}

@@ -122,6 +122,8 @@ bool isLowerCase(uint32_t c) { return has(c, kLowercase); }
 bool isTitleCase(uint32_t c) { return category(c) == Category::Lt; }
 bool isCased(uint32_t c) { return has(c, kCased); }
 bool isCaseIgnorable(uint32_t c) { return has(c, kCaseIgnorable); }
+bool isIdStart(uint32_t c) { return has(c, kIdStart); }
+bool isIdContinue(uint32_t c) { return has(c, kIdContinue); }
 
 const std::vector<uint32_t>& casedCodePoints() {
     static const std::vector<uint32_t> found = [] {

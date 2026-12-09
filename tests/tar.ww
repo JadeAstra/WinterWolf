@@ -1,0 +1,40 @@
+// Tar (std): archives GNU tar 1.35 made, in its own format (a long name in a GNU L entry) and in
+// POSIX's pax format (a long name in a pax header), each holding a folder, two files (one named
+// past 100 characters) and a symbolic link: read, and unpacked into a folder; damaged ones refused.
+//   tar --format=gnu|pax --mtime=@1700000000 --owner=0 --group=0 --numeric-owner --sort=name -cf - dir | gzip -9n
+val gnu = Gzip.decompress("1f8b0800000000000203edd74d0a83301005e059f71439814e62c66c7b002f21585a6950682df4f81ddc1485fe6c62a179df2621cb4cde30e9fa4b4989b10a22f3aad6ebbcb75e9c0f81fd7c5e8b1332421bb85da7f6620c65aa288b72df8cc3b1e98773c2fad7debfacbf63bb780bfa5a42edc934a87f729de69f7fa498ee134116f57f977f6659f67f1bc439328cfc2717b5f5ef1083acf3df266ec41ff36fdd6afe0bba45feb7703ac4381abd0234816cf31fd38dfecfff9f06faebff9fe5aaaec8b876830931f3fc0300000000000000000000c0ff790042be419c00280000".hexToBytes())
+val pax = Gzip.decompress("1f8b0800000000000203edd7bd0a83301405e0cc7d8a3c41bd89f9e9d2bd635f21a05469d0a229f8f88d6e0a952e51a8e75b222e82c7734d8abacb58621459ada7355aaed3b5505a2a6b494df78d369a71cd36f0ee83ebe223d9311531ffbb1b6ea52bcaaecf2815a3d4d7fca590f3fc25196b181f907f7222bff0970bd575fc106827e7308413839dfabf45c46bfd27d2f3fe0bab8d649cd0ffe47cdb3c50bd63f7df8df337f1fe6fb5ffcbff7fdc2de616fddf42557adff2f80a30040edb7f5f37cfe4e73f6b7f3fff095232675ca61e4ce83f0000000000000000000000fca10f91982da800280000".hexToBytes())
+
+for (archive in [gnu, pax]) {
+  for (e in Tar.read(archive)) {
+    println(e.name.size > 40 ? e.name[0 ..< 8] + "..." + e.name[e.name.size - 8 ..< e.name.size] : e.name, e.kind, e.data.size, e.mode.toString(8), e.modified,
+            e.isFile(), e.isDirectory(), e.isSymbolicLink(), e.linkName.isEmpty() ? "-" : e.linkName)
+  }
+}
+// expect: dir/ 5 0 755 1700000000 false true false -
+// expect: dir/0000...0000.txt 0 5 644 1700000000 true false false -
+// expect: dir/a.txt 0 10 644 1700000000 true false false -
+// expect: dir/link 2 0 777 1700000000 false false true a.txt
+// expect: dir/ 5 0 755 1700000000 false true false -
+// expect: dir/0000...0000.txt 0 5 644 1700000000 true false false -
+// expect: dir/a.txt 0 10 644 1700000000 true false false -
+// expect: dir/link 2 0 777 1700000000 false false true a.txt
+println(Tar.read(pax)[2].data.decodeToString().trim())   // expect: hello tar
+
+// Unpacked: the files and folders, the first part of each path left off; a link is not made.
+val into = FilePath.createTempDirectory("tar")
+println(Tar.extract(pax, into, stripComponents = 1))   // expect: 2
+println(into.resolve("a.txt").readText().trim(), into.list().map { it.name.size }.sorted())   // expect: hello tar [5, 124]
+into.deleteRecursively()
+
+fun refusal(data : Bytes) : string {
+  try {
+    Tar.read(data)
+    return "read"
+  } catch (e : DataFormatException) {
+    return "refused"
+  }
+}
+val damaged = gnu.copyInto(Bytes(gnu.size))
+damaged[148] = '9'.code.toByteWrapped()
+println(refusal(damaged), refusal(gnu.copyInto(Bytes(700), 0, 0, 700)), refusal(Bytes(1024)))   // expect: refused refused read
