@@ -226,9 +226,13 @@ fun readEvents(e : Entry) {
 fun activeAt(where : string) : Entry? => entries.firstOrNull { it.where == where and it.active }
 
 // Whose run holds this computer outside the hub (a runner of a checkout from before the hub, or
-// one turned off it), or null.
-fun outsideRun() : string? {
-  if (!listensHere(runnerPort)) { return null }
+// one turned off it), or null: as last found by the thread below. Finding it takes 2 s where
+// nothing listens (Windows tries a refused connection to itself again), and the window found it
+// at every click (the user, 2026-12-09: "clicking another run under runs takes 1.5+ seconds").
+val outsideNow = Atomic("")
+fun outsideRun() : string? => outsideNow.get() == "" ? null : outsideNow.get()
+fun findOutsideRun() : string {
+  if (!listensHere(runnerPort)) { return "" }
   var who = "a test run outside the hub"
   try { who = whoseRun.readText().trim() } catch (e : IOException) { }
   return who
@@ -240,16 +244,11 @@ fun pump() {
   hub.useKey {
     val busy : Set<string> = setOf()
     for (e in entries) { if (e.active) { busy.add(e.where) } }
-    var outside : string? = null
-    var outsideAsked = false
+    val outside = outsideRun()
     for (e in entries) {
       if (e.state != "queued" or e.where in busy) { continue }
       busy.add(e.where)
       if (e.where == "here" and !e.quiet) {
-        if (!outsideAsked) {
-          outside = outsideRun()
-          outsideAsked = true
-        }
         if (outside != null) {
           val why = "waiting for $outside"
           if (e.why != why) {
@@ -399,6 +398,28 @@ suspend fun runEntry(e : Entry) {
     try { outLines.get() } catch (x : Exception) { }
     try { errLines.get() } catch (x : Exception) { }
     readEvents(e)
+    val taken = hub.useKey { e.output.toString().contains("and one test run goes at a time") }
+    if (code == 2 and e.where == "here" and taken) {
+      // Another run took this computer since it was last looked at: back in line, first.
+      outsideNow.set(findOutsideRun())
+      hub.useKey {
+        e.state = "queued"
+        e.started = null
+        e.output.clear()
+        e.liveLines.clear()
+        e.items.clear()
+        e.byName.clear()
+        e.eventsRead = 0
+        e.liveRead = 0
+        e.events = null
+        e.live = null
+        e.process = null
+      }
+      say("run ${e.id}: this computer was taken by a run outside the hub; it waits again")
+      dirty = true
+      pump()
+      return
+    }
     e.exit = code
     e.state = e.stopAsked ? "stopped" : code == 0 ? "passed" : code == 1 ? "failed" : "ended"
     if (e.state == "ended") { e.why = "exit code $code" }
@@ -647,6 +668,19 @@ thread(daemon = true) {
   }
 }
 
+// A run outside the hub looked for, again and again; a change noticed by the line.
+thread(daemon = true) {
+  while (true) {
+    val found = findOutsideRun()
+    if (found != outsideNow.get()) {
+      outsideNow.set(found)
+      dirty = true
+      pump()
+    }
+    Thread.sleep(2.seconds)
+  }
+}
+
 // Each second: holds whose time is up ended, and a computer let go of outside the hub noticed.
 thread(daemon = true) {
   while (true) {
@@ -819,7 +853,7 @@ filterBox.onSelect = { refreshWindow() }
 
 val stopButton = button("Stop chosen") {
   val e = chosen
-  if (e != null and !e!!.done) { stopEntry(e!!, "stopped in the test hub's window") }
+  if (e != null and !e!!.done) { thread(daemon = true) { stopEntry(e!!, "stopped in the test hub's window") } }
 }
 val againButton = button("Run again") {
   val e = chosen
@@ -835,7 +869,7 @@ val againButton = button("Run again") {
       made
     }
     say("run ${again.id} asked again from the window, as run ${e!!.id}")
-    pump()
+    thread(daemon = true) { pump() }
   }
 }
 val summaryButton = button("Whole run") {
