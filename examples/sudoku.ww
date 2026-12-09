@@ -1,0 +1,452 @@
+// Sudoku in a window: each game a new puzzle, made from a solved grid by taking clues away for
+// as long as it keeps one solution.
+//
+//   ww examples/sudoku.ww
+//
+// Click a cell and type 1 to 9; Shift with a digit (or with the number pad) writes a small
+// number, a note, and again takes it away; Backspace or Delete empties the cell; the arrow keys
+// move. The Raw tab has the puzzle as nine lines of nine digits (0 an empty cell): paste one in
+// there and it is played instead.
+import Jade.*
+
+// A board of digits, 0 for an empty cell.
+type Board = Grid<int> where width == 9 and height == 9
+
+// What Shift with 1 to 9 types on a US keyboard.
+const shifted = "!@#$%^&*("
+
+// Made once, not on every paint.
+val valueFont = Font(Font.sansSerif, 16)
+val noteFont = Font(Font.sansSerif, 10)
+
+// The puzzle as text, on the Raw tab.
+val editorModel = SharedTextModel("")
+val editor = TextArea(editorModel)
+editor.wrap = true
+var updatingEditor = false   // the text being set from the puzzle, not typed
+var exportCache = ""         // the text last set from the puzzle
+
+val messageLabel = label("")
+
+// The 27 units, each nine cells that hold 1 to 9 once: the columns, the rows and the 3 by 3
+// boxes.
+val units : List<Set<Pair<int, int>>> = run {
+  val made = List(27) { Set<Pair<int, int>>() }
+  for (x in 0..8) {
+    for (y in 0..8) {
+      made[x].add(Pair(x, y))
+      made[9 + y].add(Pair(x, y))
+      made[18 + (x / 3) * 3 + y / 3].add(Pair(x, y))
+    }
+  }
+  made
+}
+
+// One cell of the board, drawn and typed into: its digit, or its notes where it has none.
+class NumberCell(val puzzle : Puzzle, val x : int, val y : int) : Content, FocusTarget, FocusAware {
+  val notes = Set<int>()
+
+  override var owner : Component? = null
+  // The widget that shows this cell, made from it: it sets owner, so it comes after owner.
+  val component = Component(this)
+  private var focused = false
+
+  // The digit shown, 0 for none. A clue stays as it is.
+  var value : int
+    get() => puzzle.userPuzzle[x, y] == 0 ? puzzle.initialPuzzle[x, y] : puzzle.userPuzzle[x, y]
+    set(v) {
+      if (puzzle.initialPuzzle[x, y] != 0) { return }
+      if (v < 0 or v > 9) { throw IllegalArgumentException("value must be 0 through 9, was $v") }
+      puzzle.userPuzzle[x, y] = v
+      owner?.invalidate()
+    }
+
+  override fun sizes() => Sizes(Size(36, 36), Size(36, 36), Size(36, 36))
+
+  override fun paint(canvas : Canvas) {
+    canvas.color = Palette.surface
+    canvas.fillRect(0, 0, canvas.width, canvas.height)
+
+    // Thick lines round each 3 by 3 box and round the board.
+    canvas.color = Palette.border
+    if (x % 3 == 0) { canvas.fillRect(0, 0, 3, canvas.height) }
+    if (y % 3 == 0) { canvas.fillRect(0, 0, canvas.width, 3) }
+    if (x == 8) { canvas.fillRect(canvas.width - 3, 0, 3, canvas.height) }
+    if (y == 8) { canvas.fillRect(0, canvas.height - 3, canvas.width, 3) }
+
+    if (focused) {
+      canvas.color = Palette.accent
+      canvas.drawRect(0, 0, canvas.width - 1, canvas.height - 1)
+    }
+
+    if (value != 0) {
+      val text = value.toString()
+      val m = canvas.measure(text, valueFont)
+      canvas.font = valueFont
+      canvas.color = puzzle.initialPuzzle[x, y] != 0 ? Palette.ink : Palette.accent   // a clue, or the player's
+      canvas.drawString(text, (canvas.width - m.width) / 2, (canvas.height - m.height) / 2 + m.ascent)
+    } else {
+      // Each note in its own ninth of the cell, 1 at the top left.
+      canvas.font = noteFont
+      canvas.color = Palette.fg(0x888888)
+      for (n in notes) {
+        val note = n.toString()
+        val m = canvas.measure(note, noteFont)
+        val px = (n - 1) % 3 * canvas.width / 3 + (canvas.width / 3 - m.width) / 2
+        val py = (n - 1) / 3 * canvas.height / 3 + (canvas.height / 3 - m.height) / 2 + m.ascent
+        canvas.drawString(note, px, py)
+      }
+    }
+  }
+
+  override fun setFocused(focused : bool) {
+    this.focused = focused
+    owner?.invalidate()
+  }
+
+  // Adds a note, or takes it away; none on a clue.
+  fun toggleNote(n : int) {
+    if (puzzle.initialPuzzle[x, y] != 0) { return }
+    if (n in notes) { notes.remove(n) } else { notes.add(n) }
+    value = 0
+    owner?.invalidate()
+  }
+
+  override fun onEvent(event : Event) {
+    if (event is Event.Click) {
+      focused = true
+      owner?.invalidate()
+    } else if (focused and event is Event.KeyType) {
+      val typed = event.text
+      if (typed.size == 1 and typed[0] >= '1' and typed[0] <= '9') {
+        value = typed[0].digitToInt()
+      } else if (typed.size == 1 and typed in shifted) {
+        toggleNote(shifted.indexOf(typed) + 1)
+      }
+    } else if (focused and event is Event.KeyPress) {
+      if (event.shift and event.key.ordinal >= Key.numpad1.ordinal and event.key.ordinal <= Key.numpad9.ordinal) {
+        toggleNote(event.key.ordinal - Key.numpad0.ordinal)
+      } else if (event.key in [Key.backspace, Key.delete]) {
+        value = 0
+      } else if (event.key == Key.left) {
+        puzzle.setFocus(x - 1, y)
+      } else if (event.key == Key.right) {
+        puzzle.setFocus(x + 1, y)
+      } else if (event.key == Key.up) {
+        puzzle.setFocus(x, y - 1)
+      } else if (event.key == Key.down) {
+        puzzle.setFocus(x, y + 1)
+      }
+    }
+  }
+}
+
+// The game: the puzzle, what the player has written in, its solution, and the cells that show them.
+class Puzzle {
+  val initialPuzzle = Board()   // the clues: what Reset goes back to
+  val userPuzzle = Board()      // the clues and the player's digits
+  val solution = Board()
+
+  // Each cell made for its own place on the board.
+  val cells = Grid<NumberCell>(9, 9) { x, y -> NumberCell(this, x, y) }
+
+  // The board's widgets in a grid, made once.
+  lazy val view = layOut(cells)
+
+  init {
+    startNewGame()
+  }
+
+  // The cells as a grid of widgets. The cells come in as a parameter because inside grid { }
+  // `cells` is the grid builder's own list of cells.
+  private fun layOut(board : Grid<NumberCell>) : Component =>
+    grid {
+      for (y in 0..<board.height) {
+        row {
+          for (x in 0..<board.width) {
+            cell(board[x, y].component)
+          }
+        }
+      }
+    }
+
+  fun startNewGame() {
+    clearNotes()
+    // A solved grid: each row is the one above moved left by 3, and by 1 more at each band,
+    // with the digits in a random order; then its bands and lines shuffled.
+    val digits = (1..9).toList().shuffled()
+    shuffle(Board() { x, y -> digits[(y * 3 + y / 3 + x) % 9] }, solution)
+    userPuzzle[0..^1, 0..^1] = solution
+    removeClues(userPuzzle)
+    initialPuzzle[0..^1, 0..^1] = userPuzzle
+    message("")
+    refreshExport()
+    repaint()
+  }
+
+  // Empties up to 70 cells of the solved `board`, each with the one across the centre from it,
+  // trying each cell once and putting a digit back where taking it away gives a second solution.
+  private fun removeClues(board : Board) {
+    val most = 70
+    val tried : List<Pair<int, int>> = []
+    var removed = 0
+    while (removed < most and tried.size < 81) {
+      val x = Math.randomInt(0, 8)
+      val y = Math.randomInt(0, 8)
+      if (Pair(x, y) in tried or board[x, y] == 0) { continue }
+      for ((cx, cy) in [Pair(x, y), Pair(8 - x, 8 - y)]) {
+        val digit = board[cx, cy]
+        if (digit == 0 or removed >= most or (Pair(cx, cy) != Pair(x, y) and Pair(cx, cy) in tried)) { continue }
+        board[cx, cy] = 0
+        tried.add(Pair(cx, cy))
+        if (countSolutions(board) > 1) {
+          board[cx, cy] = digit
+          break
+        }
+        removed += 1
+      }
+    }
+  }
+
+  // `dest` is `source` with its bands in a random order and the three lines inside each band in
+  // a random order too, for columns and rows alike: still a solved grid.
+  private fun shuffle(source : Board, dest : Board) {
+    val cols = [0, 1, 2].shuffled().flatMap { band -> List(3) { band * 3 + it }.shuffled() }
+    val rows = [0, 1, 2].shuffled().flatMap { band -> List(3) { band * 3 + it }.shuffled() }
+    dest.generate { x, y -> source[cols[x], rows[y]] }
+  }
+
+  // The puzzle as nine lines of nine digits, as the player has it.
+  fun exportText() : string {
+    val s = StringBuilder()
+    for (y in 0..<9) {
+      for (x in 0..<9) { s.append(userPuzzle[x, y].toString()) }
+      s.append("\n")
+    }
+    return s.toString()
+  }
+
+  fun refreshExport() {
+    val text = exportText()
+    exportCache = text
+    updatingEditor = true
+    editor.model.setText(text)
+    updatingEditor = false
+  }
+
+  // A puzzle read from nine lines of nine digits, played from now on; text that is not one is
+  // left alone.
+  fun importText(text : string) {
+    val lines = text.lines()
+    if (lines.size < 9 or lines.take(9).any { it.size < 9 or it.take(9).any { c -> c < '0' or c > '9' } }) { return }
+    initialPuzzle.generate { x, y -> lines[y][x].digitToInt() }
+    userPuzzle[0..^1, 0..^1] = initialPuzzle
+    clearNotes()
+    // Its solution, for the check and the hints.
+    val found = Set<FrozenList<int>>()
+    search(Grid<Set<int>>(9, 9) { x, y -> initialPuzzle[x, y] == 0 ? (1..9).toSet() : setOf(initialPuzzle[x, y]) }, found)
+    if (found.isEmpty()) {
+      message("❌ This puzzle has no solution")
+    } else {
+      val s = found.first()
+      solution.generate { x, y -> s[y * 9 + x] }
+      message(found.size == 1 ? "" : "⚠ This puzzle has more than one solution; the check uses one of them")
+    }
+    repaint()
+  }
+
+  fun setFocus(x : int, y : int) {
+    Jade.requestFocus(cells[x.coerceIn(0, 8), y.coerceIn(0, 8)].component)
+  }
+
+  // Fills in the first empty cell, row by row.
+  fun giveHint() {
+    val k = userPuzzle.toList().indexOf(0)
+    if (k >= 0) {
+      val x = k % 9
+      val y = k / 9
+      userPuzzle[x, y] = solution[x, y]
+      cells[x, y].owner?.invalidate()
+    }
+  }
+
+  fun message(text : string) {
+    (messageLabel.content as Label).text = text
+  }
+
+  fun checkSolution() {
+    val shown = cells.toList().map { it.value }   // what the board shows: clues and entries
+    val right = shown.zip(solution.toList()).all { it.first == 0 or it.first == it.second }
+    if (right and shown.none { it == 0 }) {
+      message("✅ Correct!")
+    } else if (right) {
+      message("✅ No errors so far!")
+    } else {
+      message("❌ Incorrect solution. Try again!")
+    }
+  }
+
+  fun resetGame() {
+    userPuzzle[0..^1, 0..^1] = initialPuzzle
+    clearNotes()
+    message("")
+    repaint()
+  }
+
+  fun clearNotes() {
+    cells.toList().forEach { it.notes.clear() }
+  }
+
+  fun repaint() {
+    cells.toList().forEach { it.owner?.invalidate() }
+  }
+}
+
+// How many solutions `board` has: 0, 1, or 2 for more than one.
+fun countSolutions(board : Board) : int =>
+  search(Grid<Set<int>>(9, 9) { x, y -> board[x, y] == 0 ? (1..9).toSet() : setOf(board[x, y]) }, Set<FrozenList<int>>())
+
+// Solves a board given as each cell's candidates, `ss` (which it changes), adding each solution
+// it finds to `solutions`, and stops at the second: how many it found, 2 for more than one.
+// First it narrows the candidates down for as long as it can, in each unit: a cell's digit is no
+// other cell's candidate; two cells with the same two candidates, or three cells with three
+// between them, hold those, so no other cell can. Then it tries each candidate of the cell that
+// has fewest.
+fun search(ss : Grid<Set<int>>, solutions : Set<FrozenList<int>>) : int {
+  // The digit of the solved cell `p` taken from the others of `unit`: how many it was taken from.
+  fun removeSingle(p : Pair<int, int>, unit : Set<Pair<int, int>>) : int {
+    val digit = ss[p.first, p.second].first()
+    var count = 0
+    for (cell in unit) {
+      if (cell != p and ss[cell.first, cell.second].remove(digit)) { count += 1 }
+    }
+    return count
+  }
+
+  // Where another cell of `unit` has the same two candidates as `p`, those taken from the rest.
+  fun removePair(p : Pair<int, int>, unit : Set<Pair<int, int>>, exclude : List<Pair<int, int>>) : int {
+    val c1 = ss[p.first, p.second]
+    var count = 0
+    for (other in unit) {
+      if (other in exclude or other == p) { continue }
+      val c = ss[other.first, other.second]
+      if (c.size == 2 and c.containsAll(c1)) {
+        exclude.add(other)
+        exclude.add(p)
+        for (rest in unit) {
+          if (rest in exclude) { continue }
+          val c2 = ss[rest.first, rest.second]
+          if (c2.intersect(c1).size > 0) {
+            c2.removeAll(c1)
+            count += 1
+          }
+        }
+      }
+    }
+    return count
+  }
+
+  // Where two more cells of `unit` have, with `p`, three candidates between them, those taken
+  // from the rest.
+  fun removeTriple(p : Pair<int, int>, unit : Set<Pair<int, int>>, exclude : List<Pair<int, int>>) : int {
+    val c1 = ss[p.first, p.second]
+    if (c1.size > 3) { return 0 }
+    var count = 0
+    for (p2 in unit) {
+      if (p2 == p or p2 in exclude) { continue }
+      val c2 = ss[p2.first, p2.second]
+      if (c2.size > 3) { continue }
+      for (p3 in unit) {
+        if (p3 == p or p3 == p2 or p3 in exclude) { continue }
+        val c3 = ss[p3.first, p3.second]
+        if (c3.size > 3) { continue }
+        val union = c1.union(c2.union(c3))
+        if (union.size != 3) { continue }
+        exclude.addAll([p, p2, p3])
+        for (p4 in unit) {
+          if (p4 == p or p4 == p2 or p4 == p3) { continue }
+          val c4 = ss[p4.first, p4.second]
+          val before = c4.size
+          c4.removeAll(union)
+          count += before - c4.size
+        }
+      }
+    }
+    return count
+  }
+
+  var changed = 1
+  while (changed > 0) {
+    changed = 0
+    for (unit in units) {
+      for (cell in unit) {
+        val found : List<Pair<int, int>> = []
+        val size = ss[cell.first, cell.second].size
+        if (size == 1) {
+          changed += removeSingle(cell, unit)
+        } else if (size == 2) {
+          changed += removePair(cell, unit, found)
+        } else if (size == 3) {
+          changed += removeTriple(cell, unit, found)
+        }
+      }
+    }
+  }
+
+  // The cell with fewest candidates, but one.
+  var fewest = 10
+  var at = Pair(-1, -1)
+  for (x, y, candidates) in ss.indices {
+    if (candidates.size != 1 and candidates.size < fewest) {
+      fewest = candidates.size
+      at = Pair(x, y)
+    }
+  }
+  if (fewest == 0) { return 0 }   // a cell with no candidate: no solution
+  if (fewest == 10) {
+    // Every cell has one: solved.
+    solutions.add(Board() { x, y -> ss[x, y].first() }.toList().frozen())
+    return solutions.size > 1 ? 2 : 1
+  }
+  var count = 0
+  for (digit in ss[at.first, at.second]) {
+    val guess = Grid<Set<int>>(9, 9) { x, y -> Set(ss[x, y]) }
+    guess[at.first, at.second] = setOf(digit)
+    count += search(guess, solutions)
+    if (solutions.size > 1) { return 2 }
+  }
+  return count
+}
+
+// Reads the Raw tab's text in as a puzzle when the player has changed it.
+fun onChange() {
+  val text = editorModel.text
+  if (updatingEditor or text == exportCache or text.count { it == '\n' } < 8) { return }
+  puzzle.importText(text)
+  puzzle.refreshExport()
+}
+
+val puzzle = Puzzle()
+editorModel.addListener(onChange)
+
+val root = grid {
+  insets = Insets(14, 14, 14, 14)
+  hgap = 8
+  vgap = 8
+
+  row {
+    cell(tabs("Puzzle" to puzzle.view, "Raw" to Component(editor)), fill = Fill.horizontal, colSpan = 4, weightX = 1.0)
+  }
+  row {
+    cell(messageLabel, colSpan = 4, anchor = Anchor.west)
+  }
+  row {
+    cell(button("Start New Game") { puzzle.startNewGame() })
+    cell(button("Get a Hint") { puzzle.giveHint() })
+    cell(button("Check Solution") { puzzle.checkSolution() })
+    cell(button("Reset") { puzzle.resetGame() })
+  }
+}
+
+val window = Window(root, "Sudoku", 520, 450)
+window.show()
