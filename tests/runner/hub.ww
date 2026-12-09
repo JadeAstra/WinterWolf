@@ -539,6 +539,35 @@ fun hubStatusText() : string {
   return lines.join("\n")
 }
 
+// This computer as the Machines tab lists it (the user, 2026-12-09: "the machines list should
+// list local too, so I can see if it's also idle at a glance"), and what it says of it chosen.
+fun hereState() : Pair<MachineState, string> {
+  var status = "ON"
+  var doing = "idle"
+  hub.useKey {
+    val a = activeAt("here")
+    if (a == null) {
+      val outside = outsideRun()
+      if (outside != null) {
+        status = "RUNNING TEST"
+        doing = "a run outside the hub: $outside"
+      }
+    } else if (a!!.quiet) {
+      status = "QUIET"
+      doing = "held quiet until ${clockText(a!!.until)}: ${a!!.reason}"
+    } else {
+      val done = a!!.items.count { it.status == Status.passed or it.status == Status.failed or it.status == Status.skipped }
+      val failed = a!!.items.count { it.status == Status.failed }
+      status = "RUNNING TEST"
+      doing = "run ${a!!.id}: $done of ${a!!.items.size} checks done, $failed failed"
+    }
+    val waiting = entries.count { it.where == "here" and it.state == "queued" }
+    if (waiting > 0) { doing += ", $waiting waiting" }
+  }
+  val said = "This computer, through the test hub (version $hubVersion, process ${Process.currentPid()}):\n\n" + hubStatusText()
+  return Pair(MachineState("this computer", status, doing, "here", "now"), said)
+}
+
 var showWindow : () -> unit = {}
 
 suspend fun serve(s : Socket) {
@@ -561,6 +590,8 @@ suspend fun serve(s : Socket) {
       val done = Atomic("")
       EventLoop.post {
         try {
+          // {"tab": 1}: the Machines tab in front first.
+          if (asked["tab"] != null) { hubTabs.active = (asked["tab"] as Number).toInt() }
           refreshWindow()
           val h = window.handle as WindowHost
           h.frame()
@@ -910,7 +941,8 @@ if ((Program.environment["WW_TEST_HUB_HIDDEN"] ?: "") != "") {
     exit(0)
   }
 }
-val window = Window(Component(Tabs([Pair("Runs", runsTab), Pair("Machines", machinesTab(clientState, clientKeys))])),
+val hubTabs = Tabs([Pair("Runs", runsTab), Pair("Machines", machinesTab(clientState, clientKeys) { hereState() })])
+val window = Window(Component(hubTabs),
                     title = "WinterWolf test hub — ${System.hostName}", initialWidth = 1200, initialHeight = 860)
 showWindow = {
   window.show()

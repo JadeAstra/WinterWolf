@@ -14,6 +14,10 @@ import "remote".*
 //                 has said nothing for 15 minutes (a check's own limit is 10)
 //   OFF           no connection at all (switched off, its server not started, or the way to it
 //                 down: for one reached through an SSH tunnel, the tunnel)
+//   QUIET         this computer, held quiet for a timing (run.ww --quiet)
+// This computer is the list's first row where the window is given how it is (the test hub's:
+// the user, 2026-12-09, "the machines list should list local too, so I can see if it's also idle
+// at a glance"), looked at every 2 s, as nothing is asked over the network for it.
 val quietLimit = 15 * 60
 
 data MachineState(val name : string, val status : string, val what : string, val address : string, val checked : string)
@@ -165,9 +169,11 @@ fun runRow(m : view Map<string, any?>) : List<string> {
   return ["${m["id"]}", "${m["client"] ?: ""}", localTime(m["started"]), result, (m["arguments"] as List<any?>?)?.join(" ") ?: ""]
 }
 
-// The tab: `folder` where this runner keeps those it is paired with, `keys` its own.
-fun machinesTab(folder : FilePath, keys : Keys) : Component {
+// The tab: `folder` where this runner keeps those it is paired with, `keys` its own; `here`, how
+// this computer is, and what is said of it when chosen, where the window knows (the hub).
+fun machinesTab(folder : FilePath, keys : Keys, here : (() -> Pair<MachineState, string>)? = null) : Component {
   var states : List<MachineState> = []
+  val hereName = "this computer"
   var chosen : string? = null         // the computer chosen, by name
   // What was last heard of each computer's facts (as shown) and its runs.
   val factsKept : Map<string, string> = {:}
@@ -191,6 +197,24 @@ fun machinesTab(folder : FilePath, keys : Keys) : Component {
     list.selected = keep == null ? -1 : states.indexOfFirst { it.name == keep }
   }
 
+  // This computer's row, first, as `here` says; what is said of it where it is chosen.
+  fun showHere() {
+    val h = here ?: return
+    val now = h()
+    val at = states.indexOfFirst { it.name == hereName }
+    if (at >= 0) {
+      if (states[at] == now.first) {
+        if (chosen == hereName) { infoModel.setText(now.second) }
+        return
+      }
+      states[at] = now.first
+    } else {
+      states.add(0, now.first)
+    }
+    showList()
+    if (chosen == hereName) { infoModel.setText(now.second) }
+  }
+
   // Every computer asked at once, each on its own thread; the list brought up to date as each answers.
   fun askAll() {
     if (asking) { return }
@@ -209,7 +233,7 @@ fun machinesTab(folder : FilePath, keys : Keys) : Component {
         states.add(MachineState(n, "…", "asking", addressText(s), ""))
       }
     }
-    states = states.filter { it.name in names }.toList()
+    states = states.filter { it.name in names or it.name == hereName }.toList()
     showList()
     if (names.isEmpty()) {
       note.text = "Paired with no computer: pair one with run.ww --pair <code> --address <host> --name <name>"
@@ -237,6 +261,13 @@ fun machinesTab(folder : FilePath, keys : Keys) : Component {
   // slow to respond": a Windows computer's facts took 2.5 s, and its runs waited for them).
   fun showChosen() {
     val name = chosen ?: return
+    if (name == hereName and here != null) {
+      infoModel.setText(here!!().second)
+      runs = []
+      runsTable.setRows([])
+      logModel.setText("This computer's runs are on the Runs tab.")
+      return
+    }
     val server = (try { pairedServers(folder)[name] } catch (e : IOException) { null }) ?: return
     val keptFacts = factsKept[name]
     infoModel.setText(keptFacts != null ? "${keptFacts!!}\n\n(asking it again…)" : "$name: asking…")
@@ -329,7 +360,9 @@ fun machinesTab(folder : FilePath, keys : Keys) : Component {
     row { cell(buttons, fill = Fill.horizontal, weightX = 1.0) }
     row { cell(split(scroll(Component(list)), right, ratio = 0.45), fill = Fill.both, weightX = 1.0, weightY = 1.0) }
   }
+  showHere()
   askAll()
   EventLoop.every(30.seconds) { askAll() }
+  if (here != null) { EventLoop.every(2.seconds) { showHere() } }
   return tab
 }
