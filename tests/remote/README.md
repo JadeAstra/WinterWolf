@@ -51,6 +51,15 @@ Which program is which file there, and why each was picked, is in
 `tests/snippy_programs/scripts/SOURCES.md`; what CPython gives for each (`.out`, `.err`) is kept
 there too, in the repository.
 
+## ucd-16.0.0/
+
+Seven files of the Unicode Character Database 16.0.0 (https://www.unicode.org/Public/16.0.0/ucd/),
+unchanged: `CaseFolding.txt`, `DerivedCoreProperties.txt`, `NameAliases.txt`, `NamedSequences.txt`,
+`PropList.txt`, `SpecialCasing.txt` and `UnicodeData.txt`. Not read by the tests: `tools/unicode/make.ww`
+and `make_names.ww` make WinterWolf's own Unicode tables (`src/unicode_data.inc`,
+`src/unicode_names.inc`, which are kept) from them. Under the Unicode License v3,
+`LICENSE-Unicode.txt`.
+
 ## NIST's notice
 
 The ACVP-Server repository's notice, kept intact as it asks:

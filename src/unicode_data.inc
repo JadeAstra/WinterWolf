@@ -1,5 +1,5 @@
-// Made by tools/unicode/make.ww from the Unicode Character Database 16.0.0 (tools/unicode/ucd-16.0.0,
-// under Unicode's license there): do not edit. See the tool for the layout.
+// Made by tools/unicode/make.ww from the Unicode Character Database 16.0.0 (tests/remote/ucd-16.0.0,
+// under Unicode's license, tests/remote/LICENSE-Unicode.txt): do not edit. See the tool for the layout.
 
 constexpr uint16_t kUnicodeBlock[8704] = {
     0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23,

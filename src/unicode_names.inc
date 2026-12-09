@@ -1,4 +1,4 @@
-// Made by tools/unicode/make_names.ww from the Unicode Character Database 16.0.0 (tools/unicode/ucd-16.0.0):
+// Made by tools/unicode/make_names.ww from the Unicode Character Database 16.0.0 (tests/remote/ucd-16.0.0):
 // the names of the characters, their aliases and the named sequences. Do not edit.
 
 static const char kNameWords[] =

@@ -28,8 +28,8 @@ repository. It all lives in `tests/remote`, which holds nothing else but its REA
 comes from, and its license) and license files. `ww tools/tests/fetch.ww` downloads it once per checkout (about 80 MB, from the
 fixed commits and versions in `tools/tests/sources.json`, each file checked against its SHA-256),
 and again when that list changes; `--check` only says what is missing. The test runner stops at
-once, naming it, while any is missing. It also fetches the Unicode Character Database files
-`tools/unicode` makes WinterWolf's Unicode tables from.
+once, naming it, while any is missing. The Unicode Character Database files `tools/unicode`
+makes WinterWolf's Unicode tables from are fetched into `tests/remote` too.
 
 Windows (Jade, on a Wayland desktop) and `ww build --exe` work there too. A test of something only
 Windows has says so in a line `// windows only: <why>` and is passed over. macOS has the same code

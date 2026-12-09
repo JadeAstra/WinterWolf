@@ -12,11 +12,11 @@ for cp in range(0x110000):
         print("N %X %s" % (cp, n))
 
 names = []
-for line in open("tools/unicode/ucd-16.0.0/NameAliases.txt", encoding="utf-8"):
+for line in open("tests/remote/ucd-16.0.0/NameAliases.txt", encoding="utf-8"):
     line = line.split("#")[0].strip()
     if line:
         names.append(line.split(";")[1])
-for line in open("tools/unicode/ucd-16.0.0/NamedSequences.txt", encoding="utf-8"):
+for line in open("tests/remote/ucd-16.0.0/NamedSequences.txt", encoding="utf-8"):
     line = line.split("#")[0].strip()
     if line:
         names.append(line.split(";")[0])
