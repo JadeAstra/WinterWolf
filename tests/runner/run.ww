@@ -60,6 +60,11 @@
 //                         line of the build printed; the ww.exe made written to <exe>, and the exit
 //                         code the build's (the user, 2026-12-09: builds on the AMD computer while
 //                         this one times)
+//   --settings [name=value...]  with --remote, last: what the computer there has and how busy it is
+//                         (processor, load, memory free, graphics card), and the server's settings
+//                         for runs, changed first where given: parallel=6 gc-parallel=4 memory=3
+//                         keep-store=4 at-sign-in=on|off; kept for its next start (the user,
+//                         2026-12-09, of a computer whose screen is mostly on another)
 //   --send <name> <file>...  sends the files to the server paired as <name>, into its
 //                         Downloads\WinterWolf, and ends
 //   --logs <name> [<id> [report|live|events|run|progress] | server [lines]]
@@ -110,6 +115,8 @@ var pairName = ""
 var pairPortGiven = 0
 var sendTo : string? = null
 var buildOut : FilePath? = null
+var settingsAsked = false
+val settingsGiven : List<string> = []
 var logsOf : string? = null
 val logsAsked : List<string> = []
 val sending : List<FilePath> = []   // 0: the port after the server's
@@ -159,6 +166,12 @@ while (i < arguments.size) {
     "--pair-port" -> { pairPortGiven = value.toIntOrNull() ?: -1; i += 1 }
     "--state" -> { clientState = FilePath(value); i += 1 }
     "--build" -> { buildOut = FilePath(value); i += 1 }
+    "--settings" -> {
+      settingsAsked = true
+      // Everything after it is a setting to change.
+      for (f in arguments.drop(i + 1)) { settingsGiven.add(f) }
+      i = arguments.size
+    }
     "--logs" -> {
       logsOf = value
       // After the name: a run's id and which of its files, or "server" and how many lines.
@@ -270,6 +283,56 @@ if (remoteName != null) {
     exit(usage("this computer's key cannot be read or made: ${e.message}"))
   }
   hold = false   // the run loads the other computer, not this one
+}
+
+// The computer there and the server's settings, changed where asked, and nothing else.
+if (settingsAsked) {
+  if (target == null) { exit(usage("--settings takes --remote <name>: the server asked")) }
+  val t = target!!
+  val wanted : Map<string, any?> = {:}
+  for (given in settingsGiven) {
+    val eq = given.indexOf("=")
+    val name = eq < 0 ? given : given[..<eq]
+    val value = eq < 0 ? "" : given[eq + 1..]
+    when (name) {
+      "parallel", "gc-parallel", "memory", "keep-store" -> {
+        val n = value.toIntOrNull()
+        if (n == null or n!! < 1) { exit(usage("$name takes a whole number from 1: $name=6")) }
+        wanted[name == "gc-parallel" ? "gcParallel" : name == "keep-store" ? "keepStore" : name] = n
+      }
+      "at-sign-in" -> {
+        if (!(value in ["on", "off"])) { exit(usage("at-sign-in takes on or off")) }
+        wanted["atSignIn"] = value == "on"
+      }
+      else -> exit(usage("'$given' is not a setting: parallel=, gc-parallel=, memory=, keep-store=, at-sign-in=on|off"))
+    }
+  }
+  try {
+    try {
+      updateIfOld(t.server, t.keys, ServerBuild(FilePath(Process.currentCommand()[0]), t.root, ww)) { m ->
+        println("UPDATED the server on ${t.server.name} to the code here")
+      }
+    } catch (e : Exception) {
+      println("the server on ${t.server.name} not brought up to date: ${e.message}")
+    }
+    val answer = serverSettingsAndMachine(t.server, t.keys, wanted)
+    val s = answer["settings"] as Map<string, any?>
+    val m = answer["machine"] as Map<string, any?>
+    println("${t.server.name}: ${m["cpu"] ?: "a processor not named"}, ${m["cores"] ?: "?"} cores, ${m["processors"]} threads" +
+            (m["mhz"] != null ? ", ${m["mhz"]} of ${m["maxMhz"]} MHz" : ""))
+    println("  load:    " + (m["load"] != null ? "${m["load"]}%" : m["loadAverage"] != null ? "${m["loadAverage"]} (the last minute's average)" : "not known"))
+    println("  memory:  " + (m["memoryMB"] != null ? "${m["freeMB"]} MB free of ${m["memoryMB"]} MB" : "not known"))
+    for (g in (m["gpus"] as List<any?>?) ?: []) {
+      val card = g as Map<string, any?>
+      println("  gpu:     ${card["name"]}" + (card["memoryMB"] != null ? ", ${card["usedMB"]} of ${card["memoryMB"]} MB used, ${card["load"]}% busy, ${card["celsius"]} C" : ""))
+    }
+    for (why in (m["missing"] as List<any?>?) ?: []) { println("  not found: $why") }
+    println("  settings: parallel=${s["parallel"]} gc-parallel=${s["gcParallel"]} memory=${s["memory"]} keep-store=${s["keepStore"]} at-sign-in=${s["atSignIn"] == true ? "on" : "off"}" +
+            (wanted.isEmpty() ? "" : " (changed)"))
+    exit(0)
+  } catch (e : IOException) {
+    exit(usage("cannot ask ${t.server.name}: ${e.message}"))
+  }
 }
 
 // A build there, and nothing else.

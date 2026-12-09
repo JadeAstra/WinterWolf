@@ -149,6 +149,17 @@ fun startsAtSignIn() : bool {
     return false
   }
 }
+// Whether what starts at sign-in is this program, with its state folder.
+fun startsAtSignInAsThis() : bool {
+  if (!startsAtSignIn()) { return false }
+  try {
+    val written = onWindows ? Process.run(["reg", "query", runKey, "/v", startName]).output : autostart.readText()
+    val sameState = "--state" in kept ? written.contains(state.text) : !written.contains("--state")
+    return written.contains(quoted(Process.currentCommand())) and sameState
+  } catch (e : Exception) {
+    return false
+  }
+}
 // Makes it start at sign-in, or no longer: what went wrong, or null.
 fun setStartsAtSignIn(on : bool) : string? {
   try {
@@ -289,6 +300,111 @@ fun progressOf(events : string) : string {
   val failed = of("failed")
   return "$done of ${last.size} checks done, ${failed.size} failed" + (failed.isEmpty() ? "" : " (${failed.take(8).join(", ")})") +
          (going.isEmpty() ? "" : "; running: ${going.take(8).join(", ")}${going.size > 8 ? " and ${going.size - 8} more" : ""}")
+}
+
+// Its settings for runs, changed from a paired computer (the user, 2026-12-09, of a computer
+// whose screen is mostly on another: "can you restart the tool with the proper settings
+// yourself?"). `asked` is {"settings": {...}} with any of "parallel", "gcParallel", "memory",
+// "keepStore" (numbers from 1) and "atSignIn" (true or false); one left out is left as it is. They
+// hold from the next run, and are kept for its next start: an update's, and at sign-in where it
+// starts then. The answer is all of them as they now are. Its port and folders are not changed
+// this way, where a mistake could leave it out of reach; a paired computer can already run what
+// it likes here, so it gains nothing by this.
+fun changeSettings(wire : Wire, who : string, asked : view Map<string, any?>) throws IOException {
+  val wanted = asked["settings"]
+  if (!(wanted is Map)) { throw IOException("settings are asked for as a map") }
+  val given = wanted as Map<string, any?>
+  for (key in given.keys) {
+    if (!(key in ["parallel", "gcParallel", "memory", "keepStore", "atSignIn"])) { throw IOException("'$key' is not a setting of this server") }
+  }
+  fun number(key : string, now : int) : int {
+    val v = given[key]
+    if (v == null) { return now }
+    if (!(v is int) or (v as int) < 1 or (v as int) > 4096) { throw IOException("$key takes a whole number from 1, not $v") }
+    return v as int
+  }
+  val atSignIn = given["atSignIn"]
+  if (atSignIn != null and !(atSignIn is bool)) { throw IOException("atSignIn takes true or false, not $atSignIn") }
+  // All checked before any is changed.
+  val p = number("parallel", parallel)
+  val g = number("gcParallel", gcParallel)
+  val m = number("memory", memory)
+  val k = number("keepStore", keepStore)
+  parallel = p
+  gcParallel = g
+  memory = m
+  keepStore = k
+  keep("--parallel", "$p")
+  keep("--gc-parallel", "$g")
+  keep("--memory", "$m")
+  keep("--keep-store", "$k")
+  // Starting at sign-in: as asked, or written again with these options where this program is what
+  // starts then (not another server of this computer's, a test's beside the real one).
+  val on = atSignIn == null ? startsAtSignInAsThis() : atSignIn as bool
+  if (atSignIn != null or on) {
+    val failed = setStartsAtSignIn(on)
+    if (failed != null) { throw IOException("the settings are changed, but not its start at sign-in: $failed") }
+  }
+  say("$who: settings now parallel $p, gc-parallel $g, memory $m GB, keep-store $k GB${on ? ", started at sign-in" : ""}")
+  wire.sendJson({"settings": {"parallel": p, "gcParallel": g, "memory": m, "keepStore": k, "atSignIn": startsAtSignIn()},
+                 "machine": machineStats()})
+}
+
+// What the computer has and how busy it is, for choosing the settings from the other computer
+// (the user, 2026-12-09: "also should be able to check cpu/mem/gpu stats from here and adjust
+// settings accordingly"): the processor, its cores and load; the memory and how much is free; the
+// graphics card, with its memory, load and heat where nvidia-smi says them, else OpenGL's name for
+// it. What cannot be found is left out, and why given as "missing".
+fun machineStats() : Map<string, any?> {
+  val out : Map<string, any?> = {"processors": System.processors}
+  val missing : List<string> = []
+  try {
+    if (onWindows) {
+      val script = $$"""$o = Get-CimInstance Win32_OperatingSystem; $p = @(Get-CimInstance Win32_Processor); [pscustomobject]@{cpu = $p[0].Name.Trim(); cores = ($p | Measure-Object NumberOfCores -Sum).Sum; load = [int](($p | Measure-Object LoadPercentage -Average).Average); mhz = $p[0].CurrentClockSpeed; maxMhz = $p[0].MaxClockSpeed; memoryMB = [int]($o.TotalVisibleMemorySize / 1024); freeMB = [int]($o.FreePhysicalMemory / 1024)} | ConvertTo-Json -Compress"""
+      val got = Process.run(["powershell", "-NoProfile", "-NonInteractive", "-Command", script], timeout = 30.seconds)
+      if (got.exitCode != 0) { throw IOException(got.error.trim()) }
+      val facts = Json.read(got.output.trim()) as Map<string, any?>
+      for (key in facts.keys) { out[key] = facts[key] }
+    } else {
+      val info = FilePath("/proc/meminfo").readText()
+      fun kb(name : string) : int {
+        val line = info.split("\n").firstOrNull { it.startsWith("$name:") } ?: return 0
+        return line.drop(name.size + 1).trim().split(" ")[0].toIntOrNull() ?: 0
+      }
+      out["memoryMB"] = kb("MemTotal") / 1024
+      out["freeMB"] = kb("MemAvailable") / 1024
+      out["loadAverage"] = FilePath("/proc/loadavg").readText().split(" ")[0]
+      val model = FilePath("/proc/cpuinfo").readText().split("\n").firstOrNull { it.startsWith("model name") }
+      if (model != null) { out["cpu"] = model!![model!!.indexOf(":") + 1..].trim() }
+    }
+  } catch (e : Exception) {
+    missing.add("processor and memory: ${e.message}")
+  }
+  try {
+    val gpu = Process.run(["nvidia-smi", "--query-gpu=name,memory.total,memory.used,utilization.gpu,temperature.gpu", "--format=csv,noheader,nounits"], timeout = 30.seconds)
+    if (gpu.exitCode != 0) { throw IOException(gpu.error.trim()) }
+    val cards : List<any?> = []
+    for (line in gpu.output.trim().split("\n")) {
+      val f = line.split(",").map { it.trim() }
+      if (f.size < 5) { continue }
+      cards.add({"name": f[0], "memoryMB": f[1].toIntOrNull(), "usedMB": f[2].toIntOrNull(), "load": f[3].toIntOrNull(), "celsius": f[4].toIntOrNull()})
+    }
+    out["gpus"] = cards
+  } catch (e : Exception) {
+    out["gpus"] = [{"name": Native.isAvailable ? Native.describe() : (Native.problem() ?: "none")}]
+    missing.add("nvidia-smi: ${e.message}")
+  }
+  if (!missing.isEmpty()) { out["missing"] = missing }
+  return out
+}
+// An option kept for its next start, in place of what it had.
+fun keep(option : string, value : string) {
+  val at = kept.indexOf(option)
+  if (at >= 0) {
+    kept[at + 1] = value
+  } else {
+    kept.addAll([option, value])
+  }
 }
 
 // What a paired runner asks of its logs: the runs ({"logs": "runs"}), one run's file ({"logs":
@@ -534,6 +650,8 @@ suspend fun serve(socket : Socket) {
       receiveFiles(wire, who, asked!!)
     } else if (asked!!["logs"] != null) {
       answerLogs(wire, who, asked!!)
+    } else if (asked!!["settings"] != null) {
+      changeSettings(wire, who, asked!!)
     } else if (asked!!["quit"] != null) {
       say("$who: asked to end")
       wire.sendJson({"quitting": true})

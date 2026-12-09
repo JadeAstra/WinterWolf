@@ -1,0 +1,92 @@
+// A test server's settings for runs and what its computer has, asked from a paired computer (the
+// user, 2026-12-09: "can you restart the tool with the proper settings yourself?" and "also should
+// be able to check cpu/mem/gpu stats from here and adjust settings accordingly"), both on this
+// computer: read; changed, holding for the next run and kept for its next start; one not known,
+// a bad number and a client not paired refused, nothing changed by them. Starting at sign-in is
+// left alone: this computer's own server may start then.
+// from source only: it starts tests/runner/server.ww, next to this file
+import "runner/remote".*
+
+val ww = Process.currentCommand()[0]
+val tests = FilePath(Process.currentCommand()[1]).absolute.parent!!
+val dir = FilePath.createTempDirectory("ww-settings")
+
+// The server, its state in a folder of its own, on ports any.
+val server = Process([ww, FilePath(tests, "runner/server.ww").text, "--state", FilePath(dir, "server").text, "--port", "0", "--pair-port", "0", "--console", "--local",
+                      "--parallel", "5"],
+                     directory = dir, limits = ProcessLimits(processes = 64))   // ended with this test, however it ends
+fun after(line : string, mark : string, until : string) : string {
+  val from = line.indexOf(mark) + mark.size
+  val to = line.indexOf(until, from)
+  return line[from..<(to < 0 ? line.size : to)]
+}
+var port = 0
+var pairPort = 0
+var code = ""
+while (code == "") {
+  val line = server.output.readLine()
+  if (line == null) { break }
+  if (line!!.contains("listening on port ")) { port = after(line!!, "listening on port ", " ").toInt() }
+  if (line!!.contains("pairing code: ")) {
+    code = after(line!!, "pairing code: ", " ")
+    pairPort = after(line!!, "(on port ", ",").toInt()
+  }
+}
+val said : List<string> = []
+val saidLock = Lock()
+thread(daemon = true) {
+  while (true) {
+    val line = server.output.readLine()
+    if (line == null) { break }
+    saidLock.useKey { said.add(line!!) }
+  }
+}
+if (code == "") { println(server.error.readText()) }
+val clientState = FilePath(dir, "client")
+val keys = Keys(FilePath(clientState, "key"), "ww test runner")
+pair(code, "127.0.0.1", pairPort, port, "here", keys, clientState)
+val there = pairedServers(clientState)["here"]!!
+
+fun settings(answer : view Map<string, any?>) : string {
+  val s = answer["settings"] as Map<string, any?>
+  return "${s["parallel"]} ${s["gcParallel"]} ${s["memory"]} ${s["keepStore"]}"
+}
+
+// Read: as it was started (--parallel 5, the rest its own), and the computer.
+val first = serverSettingsAndMachine(there, keys, {:})
+println(settings(first).startsWith("5 "))                                      // expect: true
+val machine = first["machine"] as Map<string, any?>
+println(machine["processors"] == System.processors)                           // expect: true
+println((machine["memoryMB"] as int) > 0, (machine["freeMB"] as int) > 0)      // expect: true true
+println(machine["cpu"] is string, (machine["gpus"] as List<any?>).size > 0)    // expect: true true
+
+// Changed: given back as they now are, and read so again.
+println(settings(serverSettingsAndMachine(there, keys, {"parallel": 3, "gcParallel": 2, "memory": 2, "keepStore": 1})))   // expect: 3 2 2 1
+println(settings(serverSettingsAndMachine(there, keys, {"parallel": 4})))      // expect: 4 2 2 1
+
+// Refused, and nothing changed.
+fun refused(wanted : view Map<string, any?>) : string {
+  try {
+    serverSettingsAndMachine(there, keys, wanted)
+    return "taken"
+  } catch (e : IOException) {
+    return e.message ?: ""
+  }
+}
+println(refused({"port": 1}))                                                  // expect: 'port' is not a setting of this server
+println(refused({"parallel": 0}))                                              // expect: parallel takes a whole number from 1, not 0
+println(refused({"memory": "lots", "parallel": 9}))                            // expect: memory takes a whole number from 1, not lots
+println(refused({"atSignIn": "yes"}))                                          // expect: atSignIn takes true or false, not yes
+println(settings(serverSettingsAndMachine(there, keys, {:})))                  // expect: 4 2 2 1
+val stranger = Keys(FilePath(dir, "stranger"), "a stranger")
+try {
+  serverSettingsAndMachine(there, stranger, {"parallel": 1})
+  println("taken")
+} catch (e : IOException) {
+  println("refused")                                                           // expect: refused
+}
+println(saidLock.useKey { said.any { it.contains("settings now parallel 4, gc-parallel 2, memory 2 GB, keep-store 1 GB") } })   // expect: true
+
+server.kill()
+server.waitFor()
+dir.deleteRecursively()
