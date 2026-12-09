@@ -169,6 +169,145 @@ object Program {
   fun collectGarbage() {
     __collectGarbage()
   }
+
+  // Runs `action` as the program ends (the projects' needs plan, part 3): at the end of its code
+  // (once its event loop has nothing left), at exit(), after an error nothing caught, and when the
+  // system asks it to end: SIGTERM, SIGINT (Ctrl-C) and SIGHUP on Linux; Ctrl-C, Ctrl-Break, its
+  // console closed, logoff and shutdown on Windows.
+  //
+  // The hooks run one after another, in the order added, each on a thread of its own while the
+  // program's other threads go on, so that a server can finish the answer it is giving. One still
+  // running after `limit` is left, and the next is run; an error one throws goes to
+  // onUncaughtError, or is reported as one nobody caught, and the next is run. Then the program
+  // ends: with the exit code it would have had, or after a signal with 128 + its number (143 for
+  // SIGTERM, 130 for SIGINT; on Windows 0xC000013A, as for Ctrl-C), unless a hook calls exit(code),
+  // which ends that hook and sets the code (the hooks after it still run). exit() on another
+  // thread while they run waits for them; a second signal ends the program at once.
+  //
+  // Windows gives a program about 5 seconds once its console is closed, and at logoff and
+  // shutdown, then ends it whatever its hooks are doing. Ctrl-C, Ctrl-Break and the console's
+  // closing reach a program that has a console. Refused in a sandbox, in a script (whose host ends
+  // them) and in a worker.
+  //   val server = HttpServer(8080, router).start()
+  //   Program.onExit { server.stop() }
+  fun onExit(limit : Duration = 10.seconds, action : suspend () -> unit throws Exception) : ExitHook {
+    if (limit.isNegative or limit.isZero) { throw IllegalArgumentException("an exit hook's limit is more than no time, not $limit") }
+    // Signals are caught from here: a hook added at once, and the thread waiting for them started.
+    __exitHooks.install()
+    val hooks = exitLock.useKey {
+      var made = exitHooks
+      if (made == null) {
+        made = __ExitHooks()
+        exitHooks = made
+        made!!.start()
+      }
+      made!!
+    }
+    return hooks.add(action, limit)
+  }
+  private val exitLock = Lock()
+  private var exitHooks : __ExitHooks? = null
+  // exit(code) called (builtins.ww): on a hook's thread, it ends that hook here, with the code.
+  internal fun exitInHook(code : int) {
+    exitHooks?.exitInHook(code)
+  }
+}
+
+// One of the program's exit hooks, as Program.onExit gave it.
+class ExitHook {
+  private val hooks : __ExitHooks
+  internal val action : suspend () -> unit throws Exception
+  // How long it may run as the program ends before it is left and the next run.
+  val limit : Duration
+
+  internal fun init(hooks : __ExitHooks, action : suspend () -> unit throws Exception, limit : Duration) {
+    this.hooks = hooks
+    this.action = action
+    this.limit = limit
+  }
+
+  // Takes it out: it does not run as the program ends. Removing it again does nothing, and so does
+  // removing it once the hooks have started.
+  fun remove() {
+    hooks.remove(this)
+  }
+}
+
+// The program's exit hooks (Program.onExit), and what runs them: as its code ends and at exit()
+// (VM::runExitHooks), or on a daemon thread that waits for the system to ask it to end
+// (program_exit.cpp).
+internal class __ExitHooks {
+  private val lock = Lock()
+  private val hooks : List<ExitHook> = []
+  // The code a hook gave with exit(code).
+  private var codeFromHook : int? = null
+  // On a hook's thread, what it finishes as it ends; on the thread running them, that it is.
+  private val hookDone = ThreadLocal<Job<bool>?> { null }
+  private val runsThem = ThreadLocal<bool> { false }
+
+  fun add(action : suspend () -> unit throws Exception, limit : Duration) : ExitHook {
+    val hook = ExitHook(this, action, limit)
+    lock.useKey { hooks.add(hook) }
+    return hook
+  }
+
+  fun remove(hook : ExitHook) {
+    lock.useKey { hooks.remove(hook) }
+  }
+
+  // What C++ calls to run them, and the thread that waits for the system's word.
+  fun start() {
+    val self = this
+    val runner : suspend (int) -> int = { code -> self.runAll(code) }
+    __exitHooks.runner(runner)
+    thread(name = "exit signals", daemon = true) {
+      val code = __exitHooks.wait()   // the hooks are running from here
+      __exit(self.run(code))
+    }
+  }
+
+  // As the program's code ends, or exit() is called: they run, unless they already are, on
+  // another thread, which ends the program; this one then waits for that.
+  suspend fun runAll(code : int) : int {
+    if (!__exitHooks.begin()) {
+      if (runsThem.get()) { return code }   // the thread running them, ending the program
+      __exitHooks.park()
+    }
+    return run(code)
+  }
+
+  fun exitInHook(code : int) {
+    val done = hookDone.get()
+    if (done == null) { return }
+    codeFromHook = code
+    done!!.complete(true)
+    __exitHooks.park()
+  }
+
+  private suspend fun run(code : int) : int {
+    runsThem.set(true)
+    val each = lock.useKey { hooks.toList() }
+    for (hook in each) {
+      val done = Job<bool>()
+      thread(name = "exit hook", daemon = true) {
+        hookDone.set(done)
+        try {
+          hook.action()
+          done.complete(true)
+        } catch (e : Throwable) {
+          done.fail(e)
+        }
+      }
+      try {
+        done.get(hook.limit)
+      } catch (e : TimeoutException) {
+        printError("an exit hook still running after ${hook.limit} was left, and the next run")
+      } catch (e : ExecutionException) {
+        __unaskedFailed(e.cause!!)
+      }
+    }
+    return codeFromHook ?: code
+  }
 }
 
 // The machine the program runs on (the projects' needs plan, part 4), beside Program, which is
@@ -551,4 +690,13 @@ fun __whereShown(value : any?) : string {
   if (value is Set) { return "a set of ${value.size}" }
   val text = value is string ? "\"$value\"" : "$value"
   return text.size > 40 ? text[0..<37] + "..." : text
+}
+
+// What Program.onExit is built on (program_exit.cpp).
+external object __exitHooks {
+  fun install()
+  fun wait() : int
+  fun begin() : bool
+  fun park() : nothing
+  fun runner(run : suspend (int) -> int)
 }

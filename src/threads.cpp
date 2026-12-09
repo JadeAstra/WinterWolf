@@ -494,14 +494,14 @@ void VM::threadMain(ThreadState* me) {
                 uncaughtReported = true;
                 if (onThreadError) onThreadError(*this, again, me->name);
             } catch (const WwExit& exit) {
-                if (onThreadExit) onThreadExit(exit.code);
+                if (onThreadExit) onThreadExit(runExitHooks(exit.code));
             }
         } else {
             uncaughtReported = true;
             if (onThreadError) onThreadError(*this, thrown, me->name);
         }
     } catch (const WwExit& exit) {
-        if (onThreadExit) onThreadExit(exit.code);
+        if (onThreadExit) onThreadExit(runExitHooks(exit.code));
     } catch (const FiberSuspend&) {
         // Cannot happen: a thread's own context is not a task.
     } catch (const WorkerStop&) {

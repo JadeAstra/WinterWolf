@@ -9854,6 +9854,7 @@ void VM::collectGarbage() {
     markValue(workerSelf);
     markValue(unaskedDeliver);
     markValue(uncaughtHandler);
+    markValue(exitRunner);
     for (const Value& error : freedFailures) markValue(error);
     for (const auto& [job, error] : unaskedFailures) markValue(error);  // the job is held weakly
     for (const auto& worker : workerObjects) markValue(worker.second);

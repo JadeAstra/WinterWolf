@@ -1629,6 +1629,7 @@ void registerBuiltins(VM& vm) {
     registerStdlib(vm);
     registerReflection(vm);
     registerThreads(vm);
+    registerProgramExit(vm);
     registerIo(vm);
     registerSecureRandom(vm);
     if (cryptoCodePresent()) registerCrypto(vm);  // (as Tensor's, below)

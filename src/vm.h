@@ -1326,6 +1326,14 @@ public:
     // or a job's nothing asked for; null while there is none.
     Value uncaughtHandler = Value::null();
     std::shared_ptr<Host> uncaughtHandlerHost;  // the host it was given under (the sandbox plan, part 2)
+    // Program.onExit: what runs the program's exit hooks as its code ends, or ends by an error nothing
+    // caught (run.cpp), given the exit code and giving the one to end with; null while there are
+    // none (program_exit.cpp; the projects' needs plan, part 3).
+    Value exitRunner = Value::null();
+    std::shared_ptr<Host> exitRunnerHost;
+    // Runs them, where there are any, on this thread (the main thread at the program's end, or the one
+    // that called exit()): the exit code to end with, given the one it would have.
+    int runExitHooks(int code);
     // An error nobody caught was reported, in a thread or a job, with no handler to take it: the
     // program's exit code is then 70, however the rest of it ends.
     bool uncaughtReported = false;
@@ -2096,6 +2104,7 @@ private:
 
 void registerBuiltins(VM& vm);
 void registerThreads(VM& vm);  // threads.cpp: threads, locks, the event loop and tasks
+void registerProgramExit(VM& vm);  // program_exit.cpp: what Program.onExit is built on
 void registerIo(VM& vm);       // io.cpp: streams, processes and sockets
 void registerSandbox(VM& vm);  // sandbox.cpp: __sandbox, what Sandbox is built on (M6.6.2)
 void registerGrid(VM& vm);     // grid.cpp: what Grid<T> is built on (D155)

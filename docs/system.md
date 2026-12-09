@@ -51,6 +51,11 @@ write to, and for `error` also `toOutput`, into the output. Written bare, they n
 `Stream.` in front. A started program has `input` (a `Writer`), `output` and `error`
 (`Reader`s), each there when it is a pipe; `waitFor()` (the exit code), `waitFor(timeout)`
 (null if it is still running), `exitCode` (null while it runs), `isAlive`, `pid`, `kill()`.
+Started with `stoppable = true`, in a process group of its own, it can be asked to end with
+`stop()`, as the system asks at shutdown: SIGTERM on Linux, Ctrl-Break on Windows. A program with
+exit hooks (`Program.onExit`, in concurrency.md) runs them first; `waitFor(timeout)` then
+`kill()` is the usual way to end one that does not. Ctrl-C at the console no longer reaches a
+program so started.
 `Process.run(...)` takes the same arguments, runs the program to its end, reading its output
 and errors at the same time, and gives a `ProcessResult`: `exitCode`, `output` and `error` as
 text. Its input is `discard` unless another is given. `Process.currentCommand()` is what

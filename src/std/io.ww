@@ -291,6 +291,9 @@ enum Stream { pipe, inherit, discard, toOutput }
 // to them together, and ended where it goes past one, and when this program ends:
 //
 //   Process.run(ww, "test.ww", limits = ProcessLimits(memory = 8 * 1024 * 1024 * 1024, processes = 64))
+//
+// With `stoppable`, it is started in a process group of its own, so that stop() can ask it alone
+// to end; Ctrl-C at the console no longer reaches it then (on Windows, unless it adds exit hooks).
 class Process {
   private val handle : any
   private val toProgram : Writer?
@@ -299,10 +302,10 @@ class Process {
 
   fun init(vararg command : any, directory : (FilePath | string)? = null, environment : view Map<string, string?>? = null,
            input : Stream | FilePath = Stream.pipe, output : Stream | FilePath = Stream.pipe, error : Stream | FilePath = Stream.pipe,
-           charset : Charset = Charset.utf8, limits : view ProcessLimits? = null) throws IOException {
+           charset : Charset = Charset.utf8, limits : view ProcessLimits? = null, stoppable : bool = false) throws IOException {
     val words = __processWords(command)
     val handles : List<any?> = __spawn(words, directory == null ? null : "$directory", __redirect(input, "input", "<"),
-                                       __redirect(output, "output", ">"), __redirect(error, "error", ">"), environment, limits)
+                                       __redirect(output, "output", ">"), __redirect(error, "error", ">"), environment, limits, stoppable)
     this.handle = handles[0] as any
     this.toProgram = handles[1] == null ? null : Writer(handles[1] as any, charset)
     this.fromProgram = handles[2] == null ? null : Reader(handles[2] as any, charset)
@@ -381,6 +384,18 @@ class Process {
   fun kill() {
     __io.processKill(handle)
   }
+
+  // Asks the program to end, as the system does at shutdown: SIGTERM on Linux, Ctrl-Break on
+  // Windows. A program with exit hooks (Program.onExit) runs them first; one without ends at once,
+  // what it started going on; one may take no notice. It does not wait: waitFor() does. The
+  // program must have been started with stoppable = true (an IllegalStateException otherwise); one
+  // that has ended is not asked.
+  //   val server = Process(ww, "server.ww", stoppable = true)
+  //   server.stop()
+  //   if (server.waitFor(15.seconds) == null) { server.kill() }
+  fun stop() {
+    __io.processStop(handle)
+  }
 }
 
 // What a program run to its end with Process.run gave; `limitReached` as Process's.
@@ -402,10 +417,10 @@ data ProcessLimits(val memory : int? = null, val processes : int? = null) {
 // process, what writes its input, what reads its output, what reads its errors], each null where
 // it is no pipe.
 fun __spawn(words : view List<string>, directory : string?, input : string, output : string, error : string,
-            environment : view Map<string, string?>?, limits : view ProcessLimits? = null) : List<any?> throws IOException {
+            environment : view Map<string, string?>?, limits : view ProcessLimits? = null, stoppable : bool = false) : List<any?> throws IOException {
   val box = Sandbox.current
   if (box == null) {
-    return __io.spawn(words, directory, input, output, error, environment, limits == null ? null : [limits!!.memory, limits!!.processes])
+    return __io.spawn(words, directory, input, output, error, environment, limits == null ? null : [limits!!.memory, limits!!.processes], stoppable)
   }
   return box.startProgram(words, environment, input, output, error)
 }
@@ -670,12 +685,13 @@ external object __io {
   fun isOpen(handle : any?) : bool
   fun standard(which : int) : any
   fun spawn(command : view List<string>, directory : string?, input : string, output : string, error : string,
-            environment : view Map<string, string?>?, limits : view List<int?>? = null) : List<any?> throws IOException
+            environment : view Map<string, string?>?, limits : view List<int?>? = null, stoppable : bool = false) : List<any?> throws IOException
   fun processPast(handle : any) : string?
   fun collect(process : any?, output : any?, error : any?, charset : Charset, timeout : int? = null) : List<any?> throws IOException | TimeoutException
   fun processWait(handle : any, timeout : int? = null) : int?
   fun processAlive(handle : any) : bool
   fun processKill(handle : any)
+  fun processStop(handle : any)
   fun processId(handle : any) : int
   fun currentPid() : int
   fun selfCommand() : List<string>

@@ -185,12 +185,13 @@ int runProgram(VM& vm, Program& program, int entry) {
     try {
         vm.runModule(entry);
         vm.runEventLoop(true);
+        code = vm.runExitHooks(code);
         reportAtEnd(code);
     } catch (WwThrow& thrown) {
         reportUncaught(vm, thrown);
-        code = kExitRuntimeError;
+        code = vm.runExitHooks(kExitRuntimeError);
     } catch (const WwExit& exit) {
-        code = exit.code;
+        code = vm.runExitHooks(exit.code);
         reportAtEnd(code);
     }
     // A daemon thread, or a worker still waiting in a read, cannot be left running while the

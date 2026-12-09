@@ -1,0 +1,195 @@
+// Exit hooks (Program.onExit; the projects' needs plan, part 3): run in order as the program's code
+// ends, at exit(), after an error nothing caught, and when the system asks it to end (SIGTERM on
+// Linux, Ctrl-Break on Windows, sent by Process.stop()); a hook past its limit is left, one that
+// throws is reported, and the next runs; a second signal ends the program at once; a server thread
+// still answering finishes while a hook waits for it. Refused in a sandbox and in a script.
+//
+// Safe whatever goes wrong: every program it starts runs only the part its arguments name, with
+// WW_PROGRAM_EXIT_CHILD set, ends by itself within 30 seconds, and is held to limits. Run by ww
+// itself; a built program, started alone, has no ww to ask, and says what ww says.
+
+val command = Process.currentCommand()
+val child = Program.environment["WW_PROGRAM_EXIT_CHILD"] != null
+val role = Program.arguments.isEmpty() ? "" : Program.arguments[0]
+
+fun said(text : string) {
+  println(text)
+  flush()
+}
+
+if (child) {
+  when (role) {
+    // Its hook leaves a file; it says it is ready, then waits to be stopped.
+    "signal" -> {
+      Program.onExit { FilePath(Program.arguments[1]).writeText("hook ran") }
+      said("ready")
+      Thread.sleep(30.seconds)
+    }
+    // Three hooks, then the end chosen: exit(3), the end of the code, an error nothing caught.
+    "order" -> {
+      Program.onExit { said("first") }
+      val removed = Program.onExit { said("removed") }
+      Program.onExit { said("second") }
+      Program.onExit { said("third") }
+      removed.remove()
+      said("code ends")
+      when (Program.arguments[1]) {
+        "exit" -> exit(3)
+        "error" -> throw IllegalStateException("nobody caught this")
+        else -> { }
+      }
+    }
+    // A hook past its limit, one that throws, and one calling exit(5): each followed by the next.
+    "limits" -> {
+      Program.onExit(limit = 500.milliseconds) {
+        said("slow starts")
+        Thread.sleep(20.seconds)
+        said("slow ended")
+      }
+      Program.onExit { said("after slow") }
+      Program.onExit { throw IllegalArgumentException("a hook's own error") }
+      Program.onExit { said("after error") }
+      Program.onExit {
+        exit(5)
+        said("not here")
+      }
+      Program.onExit { said("after exit") }
+    }
+    // A hook slow to finish: a second stop ends the program at once.
+    "slow" -> {
+      Program.onExit(limit = 30.seconds) {
+        FilePath(Program.arguments[1]).writeText("hook started")
+        Thread.sleep(20.seconds)
+      }
+      said("ready")
+      Thread.sleep(30.seconds)
+    }
+    // A server thread answering one request slowly; the hook waits for its answer to be sent.
+    "server" -> {
+      val listener = ServerSocket(0, bindAddress = "127.0.0.1")
+      val answered = Job<bool>()
+      thread {
+        val s = listener.accept()
+        s.reader.readLine()
+        said("asked")
+        Thread.sleep(1500.milliseconds)
+        s.writer.write("the whole answer\n")
+        s.writer.flush()
+        s.close()
+        answered.complete(true)
+      }
+      Program.onExit {
+        answered.get(10.seconds)
+        said("answer sent")
+      }
+      said("${listener.localPort}")
+      Thread.sleep(30.seconds)
+    }
+  }
+} else if (command.size < 2 or FilePath(command[0]).nameWithoutExtension != "ww") {
+  println("hook ran true")
+  for (end in ["exit", "end", "error"]) { println(end, "first second third") }
+  println("slow starts, after slow, after error, after exit")
+  println("left reported error reported code 5")
+  println("ended at once")
+  println("the whole answer, answer sent, stopped as asked")
+  println("a sandbox does not add exit hooks to the real program: it reaches past the sandbox")
+  println("refused in a script")
+  println("an exit hook's limit is more than no time, not 0s")
+  println("stop() asks a program started with stoppable = true to end: kill() ends any")
+} else {
+  val marked = {"WW_PROGRAM_EXIT_CHILD": "1"}
+  val limits = ProcessLimits(memory = 1024 * 1024 * 1024, processes = 4)
+  // What a program asked to end gives as its exit code: 128 + SIGTERM's 15, or Windows' for Ctrl-C.
+  val stoppedCode = System.os == OperatingSystem.windows ? 0xC000013A - 0x100000000 : 143
+  fun stoppedAsAsked(code : int?) : string => code == stoppedCode ? "stopped as asked" : "exit code $code"
+  fun start(words : view List<string>) : Process => Process(command + words, environment = marked, limits = limits, stoppable = true)
+  val dir = FilePath.createTempDirectory("program-exit")
+  try {
+    // Asked to end: the hook runs, and the code is the signal's.
+    val ranFile = FilePath(dir, "ran.txt")
+    val signalled = start(["signal", ranFile.text])
+    signalled.output.readLine()
+    signalled.stop()
+    val signalledCode = signalled.waitFor(20.seconds)
+    println(ranFile.exists() ? ranFile.readText() : "no file", signalledCode == stoppedCode)   // expect: hook ran true
+
+    // In order, the removed one left out, after each way the code ends, and its exit code kept.
+    for (end in ["exit", "end", "error"]) {
+      val ran = Process.run(command + ["order", end], environment = marked, limits = limits, timeout = 60.seconds)
+      val lines = ran.output.trim().split("\n").map { it.trim() }
+      val expected = end == "exit" ? 3 : end == "error" ? 70 : 0
+      val reported = end != "error" or ran.error.contains("nobody caught this")
+      println(end, lines[0] == "code ends" and ran.exitCode == expected and reported ? lines[1..].join(" ") : "${ran.exitCode} $lines ${ran.error}")
+    }
+    // expect: exit first second third
+    // expect: end first second third
+    // expect: error first second third
+
+    // Past its limit: left. Throwing: reported. exit(5): that hook ends, the code is 5. The next
+    // runs after each.
+    val limited = Process.run(command + ["limits"], environment = marked, limits = limits, timeout = 60.seconds)
+    println(limited.output.trim().split("\n").map { it.trim() }.join(", "))   // expect: slow starts, after slow, after error, after exit
+    println(limited.error.contains("was left") ? "left reported" : limited.error,
+            limited.error.contains("a hook's own error") ? "error reported" : limited.error, "code ${limited.exitCode}")
+    // expect: left reported error reported code 5
+
+    // A second stop while a slow hook runs ends the program at once.
+    val startedFile = FilePath(dir, "started.txt")
+    val slow = start(["slow", startedFile.text])
+    slow.output.readLine()
+    slow.stop()
+    val waitedFrom = clock()
+    while (!startedFile.exists() and clock() - waitedFrom < 10.0) { Thread.sleep(50.milliseconds) }
+    val secondAt = clock()
+    slow.stop()
+    val slowCode = slow.waitFor(15.seconds)
+    println(clock() - secondAt < 3.0 and slowCode != null ? "ended at once" : "ended after ${clock() - secondAt} s, code $slowCode")   // expect: ended at once
+
+    // A server thread still answering when the program is asked to end finishes its answer.
+    val server = start(["server"])
+    val port = server.output.readLine()!!.trim().toInt()
+    val client = Socket("127.0.0.1", port)
+    client.readTimeout = 15.seconds
+    client.writer.write("a question\n")
+    client.writer.flush()
+    server.output.readLine()   // asked
+    server.stop()
+    val answer = client.reader.readLine()
+    client.close()
+    val after = server.output.readLine()
+    println("$answer, $after, ${stoppedAsAsked(server.waitFor(20.seconds))}")   // expect: the whole answer, answer sent, stopped as asked
+  } finally {
+    dir.deleteRecursively()
+  }
+
+  // Refused in a sandbox, whose host ends it, and in a script.
+  try {
+    Sandbox.run { Program.onExit { } }
+  } catch (e : Exception) {
+    println(e.message)
+  }
+  // expect: a sandbox does not add exit hooks to the real program: it reaches past the sandbox
+  try {
+    Script.compile("Program.onExit { }", trusted = true).start()
+    println("not refused")
+  } catch (e : Exception) {
+    println((e.message ?: "").contains("a script adds no exit hooks") ? "refused in a script" : e.message)
+  }
+  // expect: refused in a script
+  try {
+    Program.onExit(limit = 0.seconds) { }
+  } catch (e : IllegalArgumentException) {
+    println(e.message)
+  }
+  // expect: an exit hook's limit is more than no time, not 0s
+  // stop() asks only a program started stoppable.
+  val plain = Process(command + ["nothing"], environment = marked, limits = limits)
+  try {
+    plain.stop()
+  } catch (e : IllegalStateException) {
+    println(e.message)
+  }
+  // expect: stop() asks a program started with stoppable = true to end: kill() ends any
+  plain.waitFor(20.seconds)
+}

@@ -942,11 +942,18 @@ void routeOutput(VM& vm, const std::shared_ptr<ScriptHost>& host, bool safe) {
     vm.errorOutput = host->outputStream.get();
 }
 
+// Program.onExit in a script, of either kind: its host ends it, not the system (the projects' needs
+// plan, part 3).
+Value refuseExitHooks(VM& vm, int, Value*) {
+    throw vm.runtimeError(Thrown::IllegalStateException, "a script adds no exit hooks: the program that runs it ends it, and adds them itself");
+}
+
 // A script's VM as its kind of script has it: a safe one's refusing, its print where the program
 // says. Neither kind has windows, the screen or the clipboard (Jade's __jade), as a worker has
 // none: the program draws; a use of them says so.
 void prepare(VM& vm, const std::shared_ptr<ScriptHost>& host, bool safe) {
     if (safe) makeSafe(vm);
+    refuseIn(vm, "__exitHooks", refuseExitHooks);
     routeOutput(vm, host, safe);
     // Its limits that are the VM's; steps counted, the same on every machine, with no native code.
     const Limits& limits = host->limits;

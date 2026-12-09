@@ -188,6 +188,29 @@ once.
 `Program.onUncaughtError = { error -> ... }` takes them in place of the report, and the exit
 code is then the program's own.
 
+**Exit hooks** run as the program ends (the projects' needs plan, part 3):
+
+```ww
+val server = HttpServer(8080, router).start()
+Program.onExit { server.stop() }                       // 10 seconds at most
+val hook = Program.onExit(limit = 2.seconds) { log.flush() }
+hook.remove()                                           // not run after all
+```
+
+They run at the end of the script (once the event loop has nothing left), at `exit()`, after an
+error nothing caught, and when the system asks the program to end: SIGTERM, SIGINT (Ctrl-C) and
+SIGHUP on Linux; Ctrl-C, Ctrl-Break, the console closed, logoff and shutdown on Windows. One
+after another, in the order added, each on a thread of its own while the program's other threads
+go on, so that a server can finish the answer it is giving. One still running after its `limit`
+is left and the next is run; an error one throws goes to `onUncaughtError` or is reported, and
+the next is run. Then the program ends, with the exit code it would have had: after a signal
+128 + its number (143 for SIGTERM, 130 for SIGINT), on Windows 0xC000013A, as Ctrl-C gives. A hook
+that calls `exit(code)` ends there and sets the code; the hooks after it still run. `exit()` on
+another thread while they run waits for them, and a second signal ends the program at once.
+Windows gives a program about 5 seconds once its console is closed, and at logoff and
+shutdown, then ends it whatever its hooks are doing. A sandbox, a script and a worker add none:
+their host ends them.
+
 Threads share everything: a variable or an object is the same one on every thread. One
 thread runs WinterWolf code at a time, and they change places at calls and at the ends of loop
 bodies. So a thread never sees a list or a map half changed, and a race between threads can

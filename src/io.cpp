@@ -489,6 +489,10 @@ struct Stream {
     DWORD pid = 0;
     // A process's job: it and what it starts, ended together (2026-11-20); null where there is none.
     std::shared_ptr<Tree> tree;
+    // Started stoppable: in a process group of its own, on this program's console, or, this program
+    // having none, on one of its own (stop() then attaches to it for the moment it takes).
+    bool stoppable = false;
+    bool ownConsole = false;
 
     std::atomic<bool> closed{false};
     std::atomic<int> users{0};  // threads inside a system call on it
@@ -716,6 +720,7 @@ struct Stream {
     pid_t pid = 0;
     // A process's limits and what it went past (2026-11-20); null for one started without limits.
     std::shared_ptr<Tree> tree;
+    bool stoppable = false;  // started in a process group of its own (Process(stoppable = true))
     int readTimeout = 0;  // a socket's, in ms; 0 for none
 
     std::atomic<bool> closed{false};
@@ -968,6 +973,9 @@ struct Spawn {
     // Limits for the program and all it starts, together (2026-11-20): bytes of memory and processes at
     // once; 0 for none.
     int64_t memory = 0, processes = 0;
+    // Started so that stop() reaches it alone (Process(stoppable = true)): in a process group of
+    // its own (the projects' needs plan, part 3).
+    bool stoppable = false;
 };
 
 [[noreturn]] void badRedirect(VM& vm, const std::string& mode) {
@@ -1250,9 +1258,15 @@ std::array<std::shared_ptr<Stream>, 4> startProcess(VM& vm, const Spawn& spawn) 
     std::shared_ptr<Tree> tree = makeTree(spawn.memory, spawn.processes);
     const bool limited = spawn.memory > 0 || spawn.processes > 0;
     if (limited && tree == nullptr) throw ioError(vm, "cannot start '" + program + "' within limits: " + systemMessage(GetLastError()));
-    // A program without a console of its own does not make one appear for what it starts.
-    const DWORD flags = EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT | (GetConsoleWindow() == nullptr ? CREATE_NO_WINDOW : 0) |
-                        (tree != nullptr ? CREATE_SUSPENDED : 0);
+    // A program without a console of its own does not make one appear for what it starts. One
+    // started stoppable, in a process group of its own for Ctrl-Break to reach alone, shares this
+    // program's console where there is one, if without a window (Ctrl-Break goes to a group on
+    // one console): a window would be a new console.
+    DWORD consoleProcesses[1];
+    const bool haveConsole = GetConsoleProcessList(consoleProcesses, 1) > 0;
+    const bool noWindow = spawn.stoppable ? !haveConsole : GetConsoleWindow() == nullptr;
+    const DWORD flags = EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT | (noWindow ? CREATE_NO_WINDOW : 0) |
+                        (tree != nullptr ? CREATE_SUSPENDED : 0) | (spawn.stoppable ? CREATE_NEW_PROCESS_GROUP : 0);
     PROCESS_INFORMATION info{};
     std::vector<wchar_t> line(commandLine.begin(), commandLine.end());
     line.push_back(L'\0');
@@ -1279,6 +1293,8 @@ std::array<std::shared_ptr<Stream>, 4> startProcess(VM& vm, const Spawn& spawn) 
     made[0]->handle = info.hProcess;
     made[0]->pid = info.dwProcessId;
     made[0]->tree = std::move(tree);
+    made[0]->stoppable = spawn.stoppable;
+    made[0]->ownConsole = spawn.stoppable && !haveConsole;
     Redirect* ends[3] = {&input, &output, &error};
     for (int k = 0; k < 3; k++) {
         if (ends[k]->parent.h == INVALID_HANDLE_VALUE) continue;
@@ -1313,6 +1329,22 @@ void killProcess(Stream& s) {
     if (s.simulated != nullptr) return endSimulated(*s.simulated, 1, true);
     if (s.tree != nullptr) s.tree->end();
     TerminateProcess(s.handle, 1);
+}
+
+// Asks it to end (Process.stop): Ctrl-Break, to its process group. One on a console of its own is
+// reached by attaching to that console for the moment, one stop at a time.
+void stopProcess(Stream& s) {
+    if (s.simulated != nullptr) return endSimulated(*s.simulated, 143, true);
+    static std::mutex attaching;
+    std::lock_guard<std::mutex> hold(attaching);
+    if (!s.ownConsole) {
+        GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, s.pid);
+        return;
+    }
+    if (!AttachConsole(s.pid)) return;
+    // The event goes to its group alone, not to this program, attached to the console meanwhile.
+    GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, s.pid);
+    FreeConsole();
 }
 
 int64_t currentProcessId() { return GetCurrentProcessId(); }
@@ -1675,7 +1707,9 @@ std::array<std::shared_ptr<Stream>, 4> startProcess(VM& vm, const Spawn& spawn) 
     sigemptyset(&defaults);
     sigaddset(&defaults, SIGPIPE);
     posix_spawnattr_setsigdefault(&attributes, &defaults);
-    posix_spawnattr_setflags(&attributes, POSIX_SPAWN_SETSIGDEF);
+    // Stoppable: a process group of its own, which the terminal's Ctrl-C does not reach.
+    if (spawn.stoppable) posix_spawnattr_setpgroup(&attributes, 0);
+    posix_spawnattr_setflags(&attributes, POSIX_SPAWN_SETSIGDEF | (spawn.stoppable ? POSIX_SPAWN_SETPGROUP : 0));
 
     std::vector<char*> argv;
     for (const std::string& part : spawn.command) argv.push_back(const_cast<char*>(part.c_str()));
@@ -1705,6 +1739,7 @@ std::array<std::shared_ptr<Stream>, 4> startProcess(VM& vm, const Spawn& spawn) 
     std::array<std::shared_ptr<Stream>, 4> made;
     made[0] = std::make_shared<Stream>(Stream::Kind::Process);
     made[0]->pid = pid;
+    made[0]->stoppable = spawn.stoppable;
     if (spawn.memory > 0 || spawn.processes > 0) {
         made[0]->tree = std::make_shared<Tree>();
         made[0]->tree->memory = spawn.memory;
@@ -1900,6 +1935,13 @@ void watch(const std::shared_ptr<Stream>& s) {
 void killProcess(Stream& s) {
     if (s.simulated != nullptr) return endSimulated(*s.simulated, 1, true);
     endTree(s);
+}
+
+// Asks it to end (Process.stop): SIGTERM, to it alone. Only one not yet seen to end, as kill().
+void stopProcess(Stream& s) {
+    if (s.simulated != nullptr) return endSimulated(*s.simulated, 143, true);
+    std::lock_guard<std::mutex> hold(s.waitMutex);
+    if (!s.exited.load()) ::kill(s.pid, SIGTERM);
 }
 
 int64_t currentProcessId() { return ::getpid(); }
@@ -2806,7 +2848,7 @@ void registerIo(VM& vm) {
     // [process, its input, its output, its error output], the last three null unless "pipe".
     // `limits`, if given, is [bytes of memory, processes at once] for it and all it starts
     // together, each null for none (2026-11-20).
-    def("spawn", 6, 7, [](VM& vm, int argc, Value* args) -> Value {
+    def("spawn", 6, 8, [](VM& vm, int argc, Value* args) -> Value {
         refuseInSandbox(vm, "starting a program");
         if (!args[0].isObjType(ObjType::List) || asList(args[0])->size() == 0)
             throw vm.runtimeError(Thrown::IllegalArgumentException, "a process is started from a list: the program, then its arguments");
@@ -2824,6 +2866,7 @@ void registerIo(VM& vm) {
             spawn.memory = memory.isNull() ? 0 : std::max<int64_t>(vm.toInt(memory, "memory"), 1);
             spawn.processes = processes.isNull() ? 0 : std::max<int64_t>(vm.toInt(processes, "processes"), 1);
         }
+        spawn.stoppable = argc > 7 && args[7].truthy();
         const std::array<std::shared_ptr<Stream>, 4> made = startProcess(vm, spawn);
 
         ObjList* result = newList(vm);
@@ -2936,6 +2979,16 @@ void registerIo(VM& vm) {
     def("processKill", 1, 1, [](VM& vm, int, Value* args) -> Value {
         auto s = streamOf(vm, args[0]);
         if (!s->exited.load() && !s->closed.load()) killProcess(*s);
+        return Value::null();
+    });
+
+    // Asks the program to end (Process.stop): SIGTERM on Linux, Ctrl-Break on Windows. One not
+    // started stoppable is an IllegalStateException.
+    def("processStop", 1, 1, [](VM& vm, int, Value* args) -> Value {
+        auto s = streamOf(vm, args[0]);
+        if (s->simulated == nullptr && !s->stoppable)
+            throw vm.runtimeError(Thrown::IllegalStateException, "stop() asks a program started with stoppable = true to end: kill() ends any");
+        if (!s->exited.load() && !s->closed.load()) stopProcess(*s);
         return Value::null();
     });
 
