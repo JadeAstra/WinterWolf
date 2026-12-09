@@ -1,0 +1,65 @@
+# Test data from other projects
+
+Everything in this folder but this file and the `LICENSE-*` files is downloaded, not kept in the
+repository (`.gitignore` leaves out `tests/remote/*`). `ww tools/tests/fetch.ww` fetches it, about
+80 MB, from the fixed commits named below, each file checked against its SHA-256 in
+`tools/tests/sources.json`; `ww tools/tests/fetch.ww --check` says what is missing. The test runner
+stops at once, naming fetch.ww, while any of it is missing. New test data from another project goes
+here and into `sources.json`, never into a commit. None of it is part of ww.exe.
+
+## wycheproof/
+
+Project Wycheproof's test vectors (https://github.com/C2SP/wycheproof, directory `testvectors_v1`),
+unchanged: the ML-KEM (`mlkem_*`) and ML-DSA (`mldsa_*`) files at commit
+c0cfeee0654850a5f407628a00381e6e685227cd, the rest at commit 65ca494727a52944c204441c860b039e6786b99b.
+Read by `tests/crypto_vectors.ww`, `crypto_keys_vectors.ww`, `crypto_mlkem.ww` and
+`crypto_mldsa_vectors.ww`. Licensed under the Apache License, Version 2.0, the same license as
+WinterWolf (the `LICENSE` file at the root of this repository); the project has no NOTICE file.
+
+## acvp/
+
+NIST's ACVP test vectors (https://github.com/usnistgov/ACVP-Server, commit
+c719d09ba78c58c8a2083f0967c23fafb2e088bc), unchanged: `gen-val/json-files/<name>/internalProjection.json`
+as `<name>.json`, for `ML-KEM-keyGen-FIPS203`, `ML-KEM-encapDecap-FIPS203`, `ML-DSA-keyGen-FIPS204`,
+`ML-DSA-sigGen-FIPS204` and `ML-DSA-sigVer-FIPS204`. Read by `tests/crypto_mlkem.ww` and
+`crypto_mldsa_vectors.ww`. Source: the National Institute of Standards and Technology; its notice is
+at the end of this file.
+
+## limbo/
+
+x509-limbo's test cases (https://github.com/C2SP/x509-limbo, commit
+b12423782a88abead01141fa6582254e3eb49e74): `limbo.json`, unchanged, and two files fetch.ww makes
+from it, which `tests/certificates_limbo.ww` reads:
+
+- `limbo_subset.json`: every case but bettertls's, leaving out those that need certificate
+  revocation lists (which import Crypto does not check) or ML-DSA keys, and every 20th of
+  bettertls's name-constraint cases (685 cases), with only the fields the test reads.
+- `limbo_quick.json`: every 15th case of the subset and five chosen ones (51 in all), for the test's
+  quick mode (WW_TEST_QUICK=1, under GC stress).
+
+Licensed under the Apache License, Version 2.0, the same license as WinterWolf.
+
+## snippy_scripts/
+
+The 173 real scripts Snippy's tests run (`tests/snippy_scripts*.ww`; the Snippy plan, part 5.5):
+from TheAlgorithms/Python (https://github.com/TheAlgorithms/Python, commit
+30507bbe41397065728167fb09aa820f9fce8dc7), under the MIT licence (`LICENSE-TheAlgorithms.md`), and
+CPython's Tools/demo (https://github.com/python/cpython, commit
+070a348bc88659485374e934ad07fee40d625589), under the Python Software Foundation licence
+(`LICENSE-Python.txt`). Unchanged, but for seven that have `\r\n` line ends there, kept with `\n`.
+Which program is which file there, and why each was picked, is in
+`tests/snippy_programs/scripts/SOURCES.md`; what CPython gives for each (`.out`, `.err`) is kept
+there too, in the repository.
+
+## NIST's notice
+
+The ACVP-Server repository's notice, kept intact as it asks:
+
+
+
+NIST-developed software is provided by NIST as a public service. You may use, copy, and distribute copies of the software in any medium, provided that you keep intact this entire notice. You may improve, modify, and create derivative works of the software or any portion of the software, and you may copy and distribute such modifications or works. Modified works should carry a notice stating that you changed the software and should note the date and nature of any such change. Please explicitly acknowledge the National Institute of Standards and Technology as the source of the software. 
+
+NIST-developed software is expressly provided "AS IS." NIST MAKES NO WARRANTY OF ANY KIND, EXPRESS, IMPLIED, IN FACT, OR ARISING BY OPERATION OF LAW, INCLUDING, WITHOUT LIMITATION, THE IMPLIED WARRANTY OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE, NON-INFRINGEMENT, AND DATA ACCURACY. NIST NEITHER REPRESENTS NOR WARRANTS THAT THE OPERATION OF THE SOFTWARE WILL BE UNINTERRUPTED OR ERROR-FREE, OR THAT ANY DEFECTS WILL BE CORRECTED. NIST DOES NOT WARRANT OR MAKE ANY REPRESENTATIONS REGARDING THE USE OF THE SOFTWARE OR THE RESULTS THEREOF, INCLUDING BUT NOT LIMITED TO THE CORRECTNESS, ACCURACY, RELIABILITY, OR USEFULNESS OF THE SOFTWARE.
+
+You are solely responsible for determining the appropriateness of using and distributing the software and you assume all risks associated with its use, including but not limited to the risks and costs of program errors, compliance with applicable laws, damage to or loss of data, programs or equipment, and the unavailability or interruption of operation. This software is not intended to be used in any situation where a failure could cause risk of injury or damage to property. The software developed by NIST employees is not subject to copyright protection within the United States.
+

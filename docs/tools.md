@@ -18,8 +18,18 @@ Linux with GCC 13 or later, or Clang 17 or later, and CMake:
 ```
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
 cmake --build build
+build/ww tools/tests/fetch.ww
 build/ww tests/runner/run.ww --parallel 16
 ```
+
+The tests use other projects' published test data (Project Wycheproof's, NIST's ACVP vectors,
+x509-limbo's), and Snippy's tests run third-party Python scripts; none of it is kept in the
+repository. It all lives in `tests/remote`, which holds nothing else but its README (where each
+comes from, and its license) and license files. `ww tools/tests/fetch.ww` downloads it once per checkout (about 80 MB, from the
+fixed commits and versions in `tools/tests/sources.json`, each file checked against its SHA-256),
+and again when that list changes; `--check` only says what is missing. The test runner stops at
+once, naming it, while any is missing. It also fetches the Unicode Character Database files
+`tools/unicode` makes WinterWolf's Unicode tables from.
 
 Windows (Jade, on a Wayland desktop) and `ww build --exe` work there too. A test of something only
 Windows has says so in a line `// windows only: <why>` and is passed over. macOS has the same code

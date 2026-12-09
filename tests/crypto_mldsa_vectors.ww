@@ -1,0 +1,196 @@
+// ML-DSA (FIPS 204), the projects' needs plan, part 7: NIST's ACVP vectors (tests/remote/acvp: key
+// generation, signing, verifying) and Project Wycheproof's ML-DSA files (tests/remote/wycheproof:
+// signing from a seed and from an expanded key, verifying), for ML-DSA-44, -65 and -87. Every case
+// the public API can run: the cases that give FIPS 204's μ in place of a message, or sign through
+// its internal interface, or pre-hash (HashML-DSA), have no way in from a program and are passed
+// over (WW_MLDSA_COUNTS=1 prints how many). A case that goes wrong is printed with its number.
+import Crypto.*
+
+// Quick (WW_TEST_QUICK=1, under GC stress): every fifth case of each file.
+val quick = Program.environment["WW_TEST_QUICK"] == "1"
+val counts = Program.environment["WW_MLDSA_COUNTS"] == "1"
+
+fun load(path : string) : view Map<string, any?> => Json.read(FilePath(path).readText()) as Map<string, any?>
+fun hexOf(test : view Map<string, any?>, key : string) : Bytes => (test[key] as string).hexToBytes()
+fun setNamed(name : string) : MlDsaSet => when (name) {
+  "ML-DSA-44" -> MlDsa44
+  "ML-DSA-65" -> MlDsa65
+  else -> MlDsa87
+}
+
+// What a run of a file found.
+class Tally(val name : string) {
+  var cases = 0
+  var wrong = 0
+  var passedOver = 0
+  fun check(id : any?, right : bool) {
+    cases++
+    if (!right) {
+      wrong++
+      if (wrong <= 5) { println("$name: case $id wrong") }
+    }
+  }
+  fun report() {
+    // A file read as empty would be right in every case: it is not.
+    println(wrong == 0 and cases > 0 ? "$name: every case right" : "$name: $wrong of $cases wrong")
+    if (counts) { println("  ($cases cases, $passedOver passed over)") }
+  }
+}
+// JSON's lists are of any?: each item cast.
+fun mapsOf(list : any?) : List<view Map<string, any?>> => (list as List<any?>).map { it as Map<string, any?> }
+fun groupsOf(file : view Map<string, any?>) : List<view Map<string, any?>> => mapsOf(file["testGroups"])
+fun testsOf(group : view Map<string, any?>) : List<view Map<string, any?>> {
+  val all = mapsOf(group["tests"])
+  return quick ? all.filterIndexed { i, _ -> i % 5 == 0 } : all
+}
+// Whether `work` throws an IllegalArgumentException (what a key, seed or context refused throws).
+fun refused(work : () -> any?) : bool {
+  try {
+    work()
+    return false
+  } catch (e : IllegalArgumentException) {
+    return true
+  }
+}
+// The context a case gives (ACVP calls it "context", Wycheproof "ctx"), or none.
+fun contextOf(test : view Map<string, any?>) : Bytes {
+  for key in ["context", "ctx"] { if (key in test.keys) { return hexOf(test, key) } }
+  return Bytes(0)
+}
+
+// ---- NIST's ACVP vectors ----
+// Key generation: the key pair of a seed, both keys byte for byte.
+val keyGen = Tally("ACVP keyGen")
+for group in groupsOf(load("remote/acvp/ML-DSA-keyGen-FIPS204.json")) {
+  val set = setNamed(group["parameterSet"] as string)
+  for test in testsOf(group) {
+    val key = set.fromSeed(hexOf(test, "seed"))
+    keyGen.check(test["tcId"], key.publicKey.bytes == hexOf(test, "pk") and key.bytes == hexOf(test, "sk"))
+  }
+}
+keyGen.report()
+
+// A group a program can run: ML-DSA.Sign and Verify themselves (the external interface, pure),
+// the message given.
+fun external(group : view Map<string, any?>) : bool =>
+  group["signatureInterface"] == "external" and group["preHash"] == "pure" and group["externalMu"] == false
+
+// Signing: deterministic, or hedged with the randomness given; the key from its expanded bytes.
+val sigGen = Tally("ACVP sigGen")
+for group in groupsOf(load("remote/acvp/ML-DSA-sigGen-FIPS204.json")) {
+  if (!external(group)) {
+    sigGen.passedOver += testsOf(group).size
+    continue
+  }
+  val set = setNamed(group["parameterSet"] as string)
+  val deterministic = group["deterministic"] == true
+  for test in testsOf(group) {
+    val key = set.privateKey(hexOf(test, "sk"))
+    val message = hexOf(test, "message")
+    val context = contextOf(test)
+    val signature = deterministic ? key.sign(message, context, true) : key.signDerandomized(message, hexOf(test, "rnd"), context)
+    sigGen.check(test["tcId"], signature == hexOf(test, "signature") and set.publicKey(hexOf(test, "pk")).verify(message, signature, context))
+  }
+}
+sigGen.report()
+
+// Verifying: good signatures taken; a changed message, commitment, hint or z refused.
+val sigVer = Tally("ACVP sigVer")
+for group in groupsOf(load("remote/acvp/ML-DSA-sigVer-FIPS204.json")) {
+  if (!external(group)) {
+    sigVer.passedOver += testsOf(group).size
+    continue
+  }
+  val set = setNamed(group["parameterSet"] as string)
+  for test in testsOf(group) {
+    val key = set.publicKey(hexOf(test, "pk"))
+    val good = key.verify(hexOf(test, "message"), hexOf(test, "signature"), contextOf(test))
+    sigVer.check(test["tcId"], good == (test["testPassed"] == true))
+  }
+}
+sigVer.report()
+
+// ---- Project Wycheproof's ML-DSA files ----
+for strength in [44, 65, 87] {
+  val set = setNamed("ML-DSA-$strength")
+
+  // Signing, the key made from its seed (seed files) or read from its expanded bytes (noseed
+  // files): deterministic unless the case gives rnd. A seed, key or context that is wrong is
+  // refused; so is an expanded key with s1 or s2 out of range.
+  for kind in ["seed", "noseed"] {
+    val tally = Tally("Wycheproof ML-DSA-$strength sign ($kind)")
+    for group in groupsOf(load("remote/wycheproof/mldsa_${strength}_sign_${kind}_test.json")) {
+      var key : MlDsaPrivateKey? = null
+      val made = !refused {
+        key = kind == "seed" ? set.fromSeed(hexOf(group, "privateSeed")) : set.privateKey(hexOf(group, "privateKey"))
+      }
+      // The public key the group names, and its PKCS#8 read to the same key.
+      if (made) {
+        var right = key!!.publicKey.bytes == hexOf(group, "publicKey")
+        if ("privateKeyPkcs8" in group.keys) {
+          val read = PrivateKeys.fromDer(hexOf(group, "privateKeyPkcs8")) as MlDsaPrivateKey
+          right = right and read.bytes == key!!.bytes and read.seed == key!!.seed
+        }
+        tally.check("${group["source"]} key", right)
+      }
+      for test in testsOf(group) {
+        if ("msg" !in test.keys) {
+          tally.passedOver++
+          continue
+        }
+        val valid = test["result"] == "valid"
+        if (!made) {
+          tally.check(test["tcId"], !valid)
+          continue
+        }
+        val message = hexOf(test, "msg")
+        val context = contextOf(test)
+        var signature : Bytes? = null
+        val signed = !refused {
+          signature = "rnd" in test.keys ? key!!.signDerandomized(message, hexOf(test, "rnd"), context) : key!!.sign(message, context, true)
+        }
+        tally.check(test["tcId"], valid ? signed and signature == hexOf(test, "sig") : !signed)
+      }
+    }
+    tally.report()
+  }
+
+  // Verifying: a key of the wrong size refused; its DER read to the same key; each signature
+  // taken or refused as the case says (bad hints, z past its bound, a changed signature or
+  // message, a context too long, signatures of the wrong size).
+  val tally = Tally("Wycheproof ML-DSA-$strength verify")
+  for group in groupsOf(load("remote/wycheproof/mldsa_${strength}_verify_test.json")) {
+    var key : MlDsaPublicKey? = null
+    val made = !refused { key = set.publicKey(hexOf(group, "publicKey")) }
+    if (made) {
+      var fromDer = false
+      try {
+        fromDer = PublicKeys.fromDer(hexOf(group, "publicKeyDer")) == key
+      } catch (e : DerException) { }
+      tally.check("${group["source"]} key", fromDer)
+    }
+    for test in testsOf(group) {
+      val valid = test["result"] == "valid"
+      if (!made) {
+        tally.check(test["tcId"], !valid)
+        continue
+      }
+      var good = false
+      val ran = !refused { good = key!!.verify(hexOf(test, "msg"), hexOf(test, "sig"), contextOf(test)) }
+      tally.check(test["tcId"], valid ? ran and good : !good)
+    }
+  }
+  tally.report()
+}
+// expect: ACVP keyGen: every case right
+// expect: ACVP sigGen: every case right
+// expect: ACVP sigVer: every case right
+// expect: Wycheproof ML-DSA-44 sign (seed): every case right
+// expect: Wycheproof ML-DSA-44 sign (noseed): every case right
+// expect: Wycheproof ML-DSA-44 verify: every case right
+// expect: Wycheproof ML-DSA-65 sign (seed): every case right
+// expect: Wycheproof ML-DSA-65 sign (noseed): every case right
+// expect: Wycheproof ML-DSA-65 verify: every case right
+// expect: Wycheproof ML-DSA-87 sign (seed): every case right
+// expect: Wycheproof ML-DSA-87 sign (noseed): every case right
+// expect: Wycheproof ML-DSA-87 verify: every case right

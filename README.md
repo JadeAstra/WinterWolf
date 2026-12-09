@@ -48,6 +48,9 @@ cmake --build build
 
 ARM64 and the rest: [Building and using ww](docs/tools.md).
 
+The tests need the test data other projects publish, which the repository does not keep:
+`ww tools/tests/fetch.ww` downloads it (once per checkout; see [Building and using ww](docs/tools.md)).
+
 ## Using it
 
 ```

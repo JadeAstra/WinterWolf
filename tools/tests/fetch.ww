@@ -1,0 +1,122 @@
+// The test data the repository does not keep, in tests/remote: other projects' test suites (Project
+// Wycheproof's, NIST's ACVP vectors, x509-limbo's) and the third-party scripts Snippy's tests run;
+// and the Unicode Character Database tools/unicode reads. Each is listed in tools/tests/sources.json with where it
+// comes from (a fixed commit or version) and its SHA-256; this downloads those not here or not
+// right, checks each against its hash, and makes the files the tests read from them (x509-limbo's
+// part). A clone runs it once, and again when sources.json changes; the test runner stops at once,
+// naming this, while any is missing.
+//
+//   ww tools/tests/fetch.ww            download what is missing or wrong
+//   ww tools/tests/fetch.ww --check    only say what is missing or wrong (exit code 1 if any)
+//
+// Where each comes from and its license: tests/remote/README.md (and its LICENSE-* files), and
+// tools/unicode/ucd-16.0.0/license.txt.
+import Crypto.*
+import Web.*
+
+val checkOnly = "--check" in Program.arguments
+for (a in Program.arguments) {
+  if (a != "--check") {
+    println("usage: ww tools/tests/fetch.ww [--check]")
+    exit(2)
+  }
+}
+
+// The repository: two folders above this file.
+val root = FilePath(Process.currentCommand()[1]).absolute.parent!!.parent!!.parent!!
+val sources = Json.read(FilePath(root, "tools/tests/sources.json").readText()) as Map<string, any?>
+
+// A file as it is kept here: its size and SHA-256 (for most, those of the download itself; for a
+// few, kept with "\n" line ends where the download has "\r\n", those after the change).
+data Wanted(val path : string, val url : string, val size : int, val sha256 : string, val lf : bool, val keptSize : int, val keptSha256 : string)
+
+fun wantedOf(item : any?) : Wanted {
+  val m = item as Map<string, any?>
+  val lf = m["lineEnds"] == "lf"
+  val size = (m["size"] as Number).toInt()
+  val sha = m["sha256"] as string
+  return Wanted(m["path"] as string, m["url"] as string, size, sha, lf,
+                lf ? (m["keptSize"] as Number).toInt() : size, lf ? m["keptSha256"] as string : sha)
+}
+val files = (sources["files"] as List<any?>).map { wantedOf(it) }
+
+// Whether the file is here as it should be.
+fun isRight(w : Wanted) : bool {
+  val file = FilePath(root, w.path)
+  if (!file.exists() or file.size() != w.keptSize) { return false }
+  return Sha256.hash(file.readBytes()).toHex() == w.keptSha256
+}
+
+val missing = files.filter { !isRight(it) }
+if (checkOnly) {
+  for (w in missing) { println("missing or not right: ${w.path}") }
+  println(missing.isEmpty() ? "all ${files.size} files here and right" : "${missing.size} of ${files.size} files missing or not right: run ww tools/tests/fetch.ww")
+  exit(missing.isEmpty() ? 0 : 1)
+}
+
+// Downloads one: to a file beside it first, put in place only when its hash is right.
+val client = HttpClient(timeout = 120.seconds)
+var failed = 0
+var limboFetched = false   // x509-limbo's file new: its part made again
+for ((i, w) in missing.withIndex()) {
+  val file = FilePath(root, w.path)
+  file.parent!!.mkdir()
+  val part = FilePath(file.text + ".part")
+  try {
+    val response = client.download(w.url, part)
+    if (response.status != 200) { throw IOException("HTTP ${response.status}") }
+    var data = part.readBytes()
+    if (data.size != w.size or Sha256.hash(data).toHex() != w.sha256) {
+      throw IOException("${data.size} bytes that are not the ones listed (${w.size}, SHA-256 ${w.sha256})")
+    }
+    if (w.lf) { data = data.decodeToString().replace("\r\n", "\n").toBytes() }
+    file.writeBytes(data)
+    if (w.path.endsWith("/limbo.json")) { limboFetched = true }
+    println("${i + 1} of ${missing.size}: ${w.path}")
+  } catch (e : IOException) {
+    failed++
+    println("${w.path}: not downloaded from ${w.url}: ${e.message}")
+  } finally {
+    if (part.exists()) { part.delete() }
+  }
+}
+client.close()
+
+// x509-limbo's part the tests read (tests/certificates_limbo.ww): every case but bettertls's,
+// leaving out those that need certificate revocation lists (which import Crypto does not check) or
+// ML-DSA keys, and every 20th of bettertls's thousands of name-constraint cases, with only the
+// fields the test reads; its quick mode (under GC stress) reads every 15th of those and five more.
+val limbo = FilePath(root, "tests/remote/limbo/limbo.json")
+val subset = FilePath(root, "tests/remote/limbo/limbo_subset.json")
+val quick = FilePath(root, "tests/remote/limbo/limbo_quick.json")
+val keptFields = ["id", "description", "conflicts_with", "features", "validation_kind", "trusted_certs", "untrusted_intermediates",
+                  "peer_certificate", "validation_time", "signature_algorithms", "key_usage", "extended_key_usage", "expected_result",
+                  "expected_peer_name", "expected_peer_names", "max_chain_depth"]
+val quickAlso = ["pathlen::max-chain-depth-1-self-issued", "rfc5280::nc::invalid-dnsname-leading-period", "rfc5280::validity::notafter-fractional",
+                 "webpki::forbidden-weak-rsa-in-leaf", "online::fastly.com"]
+if (limbo.exists() and (!subset.exists() or !quick.exists() or limboFetched)) {
+  val all = Json.read(limbo.readText()) as Map<string, any?>
+  val kept : List<any?> = []
+  var bettertls = 0
+  for (item in all["testcases"] as List<any?>) {
+    val case = item as Map<string, any?>
+    val family = (case["id"] as string).split("::")[0]
+    val features = (case["features"] ?: []) as List<any?>
+    val crls = case["crls"] as List<any?>?
+    if ("has-crl" in features or "has-mldsa" in features or (crls != null and !crls!!.isEmpty())) { continue }
+    if (family == "bettertls") {
+      bettertls++
+      if (bettertls % 20 != 0) { continue }
+    }
+    val keep : Map<string, any?> = {:}
+    for (field in keptFields) { keep[field] = case[field] }
+    kept.add(keep)
+  }
+  val quickCases = kept.filterIndexed { i, c -> i % 15 == 0 or ((c as Map<string, any?>)["id"] as string) in quickAlso }
+  subset.writeText(Json.write({"version": all["version"], "testcases": kept}) + "\n")
+  quick.writeText(Json.write({"version": all["version"], "testcases": quickCases}) + "\n")
+  println("made tests/remote/limbo/limbo_subset.json (${kept.size} cases) and limbo_quick.json (${quickCases.size})")
+}
+
+println(failed == 0 ? "all ${files.size} files here and right" : "$failed not downloaded")
+exit(failed == 0 ? 0 : 1)

@@ -1,5 +1,11 @@
 # Where these programs came from
 
+The programs (`*.py`) are not kept in the repository: `tools/tests/fetch.ww` downloads each into
+`tests/remote/snippy_scripts` from the fixed commit below (checked against its SHA-256 in `tools/tests/sources.json`; seven that have
+`\r\n` line ends there are kept with `\n`, as their `.out` files were made from). Their `.out` and
+`.err` files, what CPython gives, are kept here. A program added gets a line in `sources.json`
+(`.gitignore` keeps all of `tests/remote` out of the repository).
+
 Part 5.5 of the Snippy plan (plans/snippy-plan.html): real scripts, unchanged, each checked against
 what CPython 3.14 gives (tools/snippy/expect.sh). Picked 2026-11-26 from those that import only
 modules Snippy has, take no input and read no files, by topic, at random with a fixed seed
@@ -7,9 +13,9 @@ modules Snippy has, take no input and read no files, by topic, at random with a 
 (another seed, 58 kept: two left out, one reading a data file, one printing its own path).
 
 - From TheAlgorithms/Python (https://github.com/TheAlgorithms/Python), commit 30507bbe41397065728167fb09aa820f9fce8dc7 2026-11-11,
-  under the MIT licence: LICENSE-TheAlgorithms.md. Each named after its path there, "/" made "_".
+  under the MIT licence: tests/remote/LICENSE-TheAlgorithms.md. Each named after its path there, "/" made "_".
 - demo_*.py: from CPython's Tools/demo (https://github.com/python/cpython, branch 3.11, commit
-  070a348bc88659485374e934ad07fee40d625589 2026-11-16), under the Python Software Foundation licence: LICENSE-Python.txt.
+  070a348bc88659485374e934ad07fee40d625589 2026-11-16), under the Python Software Foundation licence: tests/remote/LICENSE-Python.txt.
 
 | Program | From |
 |---|---|
@@ -76,7 +82,7 @@ the same way among the 577 that now qualify (Snippy had gained timeit, heapq, pp
 unittest, argparse, difflib, decimal, traceback and contextlib): only modules Snippy has, no input(),
 no files, 40 to 200 lines, a `__main__` part; by topic (the top folder) in turn, at random with the
 seed 20261129; each run twice by CPython 3.14 and kept where it ended with 0 and printed the same
-both times. Unchanged, under the MIT licence (LICENSE-TheAlgorithms.md).
+both times. Unchanged, under the MIT licence (tests/remote/LICENSE-TheAlgorithms.md).
 
 | Program | From |
 |---|---|
