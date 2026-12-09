@@ -1,0 +1,94 @@
+// Microtasks (for JSnip's promises; JavaScript's queueMicrotask): each runs once what runs on the
+// main thread now has ended, before the next job posted, timer or window event; those a
+// microtask queues run in the same turn, as JavaScript runs them (the order of posted jobs and
+// timers among themselves is the loop's own, as before).
+val seen : List<string> = []
+fun note(what : string) { seen.add(what) }
+
+// Queued by the script: before the loop starts, so before what the script posted.
+EventLoop.post { note("posted 1") }
+EventLoop.microtask { note("micro 1") }
+EventLoop.after(0.milliseconds) { note("timer") }
+EventLoop.microtask {
+  note("micro 2")
+  // Queued by a microtask: in the same turn, after those already waiting.
+  EventLoop.microtask { note("micro 2.1") }
+}
+EventLoop.microtask { note("micro 3") }
+note("script ends")
+
+// A posted job's microtasks run before the next posted job.
+EventLoop.post {
+  note("posted 2")
+  EventLoop.microtask { note("micro of posted 2") }
+}
+EventLoop.post { note("posted 3") }
+
+// From a timer, the same.
+EventLoop.after(20.milliseconds) {
+  note("timer 2")
+  EventLoop.microtask { note("micro of timer 2") }
+  EventLoop.post { note("posted by timer 2") }
+}
+
+EventLoop.run()
+println(seen.join("\n"))
+// expect: script ends
+// expect: micro 1
+// expect: micro 2
+// expect: micro 3
+// expect: micro 2.1
+// expect: posted 1
+// expect: posted 2
+// expect: micro of posted 2
+// expect: posted 3
+// expect: timer
+// expect: timer 2
+// expect: micro of timer 2
+// expect: posted by timer 2
+
+// runMicrotasks: a checkpoint by hand, as a browser makes after each listener it calls.
+val order : List<string> = []
+EventLoop.microtask { order.add("a") }
+EventLoop.microtask { order.add("b") }
+order.add("before")
+EventLoop.runMicrotasks()
+order.add("after")
+println(order)   // expect: ["before", "a", "b", "after"]
+
+// Queued from another thread: run on the main thread.
+val fromThread : List<bool> = []
+thread { EventLoop.microtask { fromThread.add(EventLoop.isLoopThread) } }.get()
+EventLoop.run()
+println(fromThread)   // expect: [true]
+
+// A task's resumption in a microtask, as JSnip's await resumes: the task goes on in that turn.
+val steps : List<string> = []
+task {
+  steps.add("task starts")
+  val got = suspendTask { resume -> EventLoop.microtask { resume(42) } }
+  steps.add("task resumed with $got")
+}
+steps.add("script goes on")
+EventLoop.post { steps.add("posted") }
+EventLoop.run()
+println(steps)   // expect: ["task starts", "script goes on", "task resumed with 42", "posted"]
+
+// An error a microtask does not catch ends the program as one in a posted job does; those
+// queued after it wait for the next turn.
+val late : List<string> = []
+EventLoop.microtask { throw IllegalStateException("microtask failed") }
+EventLoop.microtask { late.add("ran later") }
+try {
+  EventLoop.runMicrotasks()
+} catch (e : IllegalStateException) {
+  println(e.message, late)   // expect: microtask failed []
+}
+EventLoop.runMicrotasks()
+println(late)   // expect: ["ran later"]
+
+// In a sandbox: each runs in the sandbox it was queued in.
+Sandbox.run {
+  EventLoop.microtask { println("in the sandbox:", Instant.now().epochSeconds < 1000000000) }   // expect: in the sandbox: true
+  EventLoop.run()
+}

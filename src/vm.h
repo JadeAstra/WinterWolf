@@ -1123,6 +1123,11 @@ public:
 
     // The event loop: tasks posted from any thread and timers, run on the main thread.
     void post(Value task);
+    // A microtask: run on the main thread once what runs there now has ended, before anything else
+    // the loop has (JavaScript's queueMicrotask, for JSnip). runMicrotasks runs those waiting, and
+    // those they add, until none is left: the loop does so before each turn.
+    void postMicrotask(Value task);
+    void runMicrotasks();
     int64_t addTimer(Value task, int64_t delayMs, int64_t periodMs);
     void cancelTimer(int64_t id);
     // A bell (the sandbox plan, part 5): a job kept with the host it was made under, which a
@@ -1516,6 +1521,8 @@ private:
     bool runSandboxTimer();
     std::deque<Value> loopTasks_;
     std::deque<std::shared_ptr<Host>> loopTaskHosts_;  // each task's, as it was posted
+    std::deque<Value> microtasks_;
+    std::deque<std::shared_ptr<Host>> microtaskHosts_;  // each microtask's, as it was queued
     std::vector<Timer> timers_;
     int64_t nextTimerId_ = 1;
     struct Bell {

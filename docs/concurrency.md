@@ -180,6 +180,16 @@ runs the posted jobs and the timers one at a time. `post` is how a thread hands 
 the main thread, which is where a window's contents have to be changed from. A script that
 has something to do after the loop is idle calls `EventLoop.run()` itself.
 
+**Microtasks.** `EventLoop.microtask { }` runs a job as soon as what runs on the main thread now
+has ended: before the next posted job, timer or window event, after the microtasks already
+waiting. The loop runs every microtask waiting, and those they queue, before each thing it runs
+and before it starts, so those the script queues run before anything it posted. It is
+JavaScript's `queueMicrotask`, which JSnip's promises are made on: a task resumed from a
+microtask (`suspendTask { resume -> EventLoop.microtask { resume(value) } }`) goes on in that
+same turn, as an `await` does. `EventLoop.runMicrotasks()` runs them by hand, for code that calls
+into a script itself, as a browser does after each listener. Each runs under the sandbox it was
+queued in; one that always queues another keeps the loop from anything else, as in JavaScript.
+
 ## Threads
 
 ```ww

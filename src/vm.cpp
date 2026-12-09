@@ -10219,6 +10219,7 @@ void VM::collectGarbage() {
     for (const auto& worker : workerObjects) markValue(worker.second);
     for (const auto& handed : scriptHandles) markValue(handed.second.value);
     for (const Value& task : loopTasks_) markValue(task);
+    for (const Value& task : microtasks_) markValue(task);
     for (const Timer& timer : timers_) markValue(timer.task);
     for (const auto& [id, bell] : bells_) markValue(bell.job);
     for (const Value& global : globals_) markValue(global);

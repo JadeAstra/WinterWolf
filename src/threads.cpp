@@ -755,6 +755,28 @@ void VM::post(Value task) {
     wakeLoop();
 }
 
+void VM::postMicrotask(Value task) {
+    microtasks_.push_back(task);
+    microtaskHosts_.push_back(currentHostShared());
+    wakeLoop();
+}
+
+// Each under the host it was queued under, in the order queued, those queued meanwhile too; an
+// error one does not catch leaves the rest waiting, for the next checkpoint.
+void VM::runMicrotasks() {
+    if (thread_ != &mainThread_) throw runtimeError(Thrown::IllegalStateException, "microtasks run on the main thread only");
+    while (!microtasks_.empty()) {
+        if (stopRequested_.load()) throw WorkerStop{};
+        throwIfTimeLimitPassed();
+        TempRoot task(*this, microtasks_.front());
+        microtasks_.pop_front();
+        std::shared_ptr<Host> host = std::move(microtaskHosts_.front());
+        microtaskHosts_.pop_front();
+        HostScope in(*this, std::move(host));
+        call(task.get(), 0, nullptr);
+    }
+}
+
 void VM::postNative(std::function<void(VM&)> work) {
     {
         std::lock_guard<std::mutex> hold(loopMutex_);
@@ -836,6 +858,9 @@ void VM::runEventLoop(bool wait, int64_t budgetMs, Value until) {
     for (;;) {
         if (stopRequested_.load()) throw WorkerStop{};
         throwIfTimeLimitPassed();
+        // The microtasks first: those the script queued before the loop began, and after each
+        // thing the loop runs, those it queued (every way through the loop comes back here).
+        runMicrotasks();
         if (!until.isNull() && call(until, 0, nullptr).truthy()) return;
         if (!wait && budgetMs >= 0 && ranOne && Clock::now() >= deadline) return;
         ranOne = true;
@@ -854,7 +879,10 @@ void VM::runEventLoop(bool wait, int64_t budgetMs, Value until) {
         }
 
         // Windows' events: all that are waiting, then one of the loop's own tasks, in turn.
-        if (loopPump != nullptr) loopPump(*this);
+        if (loopPump != nullptr) {
+            loopPump(*this);
+            runMicrotasks();
+        }
 
         if (!loopTasks_.empty()) {
             TempRoot task(*this, loopTasks_.front());
@@ -1296,6 +1324,14 @@ void registerThreads(VM& vm) {
 
     define(vm, loop, "post", 1, 1, [](VM& vm, int, Value* args) -> Value {
         vm.post(args[0]);
+        return Value::null();
+    });
+    define(vm, loop, "microtask", 1, 1, [](VM& vm, int, Value* args) -> Value {
+        vm.postMicrotask(args[0]);
+        return Value::null();
+    });
+    define(vm, loop, "runMicrotasks", 0, 0, [](VM& vm, int, Value*) -> Value {
+        vm.runMicrotasks();
         return Value::null();
     });
     // A task to run once after `delay` milliseconds, or again every `period` after that.
