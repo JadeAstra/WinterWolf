@@ -163,7 +163,7 @@ without running anything. A cast is checked as the program runs, and a wrong one
 catchable `ClassCastException`.
 
 Type names: `int`, `float`, `Number`, `string`, `char`, `byte`, `bool`, `List`, `Map`, `Set`,
-`Range`, `Index`, `Function`, `Bytes`, `FrozenList`, `FrozenMap`, `FrozenSet`, `any`, or the name
+`Range`, `Index`, `Function`, `Bytes`, `frozen List`, `frozen Map`, `frozen Set`, `any`, or the name
 of a class, interface or enum (`Event.Click` for one declared inside another class). Without `?`, a typed variable must be initialized and can
 never be null. A name that names no type is a compile error; Kotlin's `Int`, `String` and
 `Boolean` are said as `int`, `string` and `bool`.
@@ -288,6 +288,7 @@ if (x is open List<int>) { x.add(1) }              // one that can be changed th
 if (x is closed List<int>) { ... }                 // one that cannot: frozen, or x is a view
 val items = x as open List<int>                    // to change it; a frozen one throws
 if (x is open) { ... }                             // anything that can be changed through x
+if (x is frozen) { ... }                           // what nobody may change (D196)
 ```
 
 `x is open` is true of a list, map, set or `Bytes` that is not frozen, reached through a name
@@ -300,9 +301,25 @@ throws a ClassCastException when the program runs (`as? open` gives null). `clos
 written after `is` alone, and `open` after `is` and `as`; `view` is never written there.
 
 **Frozen collections.** `frozen()` makes a copy nobody may change, the lists, maps and sets
-inside it frozen too: a `FrozenList`, `FrozenMap` or `FrozenSet`, which goes wherever a
-view one is read. Changing one is an error, at compile time where the type says so and
-otherwise when the program runs.
+inside it frozen too. Its type is written with the word `frozen` (D196), as `view` is:
+
+```ww
+val days : frozen List<string> = ["Mon", "Tue"].frozen()
+val grid : frozen List<List<int>> = [[1, 2], [3]].frozen()   // its lists frozen too
+fun count(xs : view List<string>) : int => xs.size
+count(days)                                         // a frozen one goes where a view one is read
+if (x is frozen) { ... }                            // a list, map, set or Bytes nobody may change
+if (x is frozen Map<string, int>) { ... }           // that, and of the type
+```
+
+Three words say how a collection may change: written plainly (or `open` after `is` and
+`as`), through this name; `view`, not through this name, though its owner may; `frozen`, by
+nobody, ever. So a `frozen List` goes wherever a `view List` is asked for, never where one to
+change is; it is a map key where what it holds can be, and is sent to a worker with no copy.
+Changing one is an error, at compile time where the type says so and otherwise when the
+program runs. `x as frozen List<int>` checks that it is one, and throws where it is not; only
+`frozen()` makes one. `frozen` is written before `List`, `Map` or `Set`, and only in a type:
+`.frozen()` and a name `frozen` mean what they did.
 
 ### Constants
 

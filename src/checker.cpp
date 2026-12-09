@@ -150,6 +150,8 @@ Type openListOf(Type item) {
 // What a generic's type parameters stand for at one use: `T` -> int for a Box<int>.
 using Env = std::unordered_map<std::string, Type>;
 
+void makeFrozen(Type& t);
+
 // A type with the type parameters it names replaced by what `env` gives them.
 Type subst(const Type& t, const Env& env) {
     if (env.empty()) return t;
@@ -168,6 +170,10 @@ Type subst(const Type& t, const Env& env) {
     if (t.args.empty() && !t.result && !t.receiver) return t;
     Type r = t;
     for (Type& a : r.args) a = subst(a, env);
+    // What stands for a type parameter in a frozen collection is frozen too: frozen() of a
+    // Map<string, List<string>> gives a frozen Map<string, frozen List<string>> (D196).
+    if (r.frozen && (r.kind == Type::List || r.kind == Type::Map || r.kind == Type::Set))
+        for (Type& a : r.args) makeFrozen(a);
     if (t.result) r.result = std::make_shared<Type>(subst(*t.result, env));
     if (t.receiver) r.receiver = std::make_shared<Type>(subst(*t.receiver, env));
     return r;
@@ -304,6 +310,25 @@ void makeView(Type& t, const std::string* through, bool objects) {
             return;
     }
     for (Type& arg : t.args) makeView(arg, through, objects);
+}
+
+// What a frozen collection holds of lists, maps and sets is frozen too, at every level (8.2e,
+// D196): `frozen List<List<int>>` holds `frozen List<int>`s. Its objects are as they are.
+void makeFrozen(Type& t) {
+    switch (t.kind) {
+        case Type::List:
+        case Type::Map:
+        case Type::Set:
+            t.frozen = true;
+            t.open = false;
+            t.spot = nullptr;
+            break;
+        case Type::Union:
+            break;
+        default:
+            return;
+    }
+    for (Type& arg : t.args) makeFrozen(arg);
 }
 
 struct ImportInfo {
@@ -539,18 +564,20 @@ struct Checker::Impl {
 
     // Inside a view type's text, what is view by that is not said again: in a view object,
     // everything; in a view collection, the collections in it (D195, Q4).
-    mutable int inViewObject = 0, inViewCollection = 0;
+    mutable int inViewObject = 0, inViewCollection = 0, inFrozenCollection = 0;
     std::string text(const Type& t) const {
         const bool collection = t.kind == Type::List || t.kind == Type::Map || t.kind == Type::Set;
         const bool viewList = collection && !t.open && !t.frozen;
         const bool viewObject = t.kind == Type::Class && t.view && t.cls != nullptr && !t.cls->isValue;
         const bool said = (viewList || viewObject) && inViewObject == 0 && !(viewList && inViewCollection > 0);
+        const bool frozenList = collection && t.frozen;
+        const bool frozenSaid = frozenList && inFrozenCollection == 0;  // D196
         struct Around {
             int& n;
             bool on;
             Around(int& count, bool when) : n(count), on(when) { if (on) n++; }
             ~Around() { if (on) n--; }
-        } objectAround{inViewObject, viewObject}, listAround{inViewCollection, viewList};
+        } objectAround{inViewObject, viewObject}, listAround{inViewCollection, viewList}, frozenAround{inFrozenCollection, frozenList};
         std::string s;
         switch (t.kind) {
             case Type::Unknown: return "a value of unknown type";
@@ -569,11 +596,11 @@ struct Checker::Impl {
             case Type::Bytes: s = "Bytes"; break;
             case Type::Range: s = "Range"; break;
             case Type::TypeValue: s = "Type"; break;
-            case Type::List: s = std::string(t.frozen ? "Frozen" : "") + "List<" + (t.args.empty() ? std::string("*") : argText(t.args[0])) + ">"; break;
-            case Type::Set: s = std::string(t.frozen ? "Frozen" : "") + "Set<" + (t.args.empty() ? std::string("*") : argText(t.args[0])) + ">"; break;
+            case Type::List: s = "List<" + (t.args.empty() ? std::string("*") : argText(t.args[0])) + ">"; break;
+            case Type::Set: s = "Set<" + (t.args.empty() ? std::string("*") : argText(t.args[0])) + ">"; break;
             case Type::Values: s = "Values<" + (t.args.empty() ? std::string("*") : argText(t.args[0])) + ">"; break;
             case Type::Map:
-                s = std::string(t.frozen ? "Frozen" : "") + "Map<" + (t.args.size() < 2 ? std::string("*") : argText(t.args[0])) + ", " +
+                s = "Map<" + (t.args.size() < 2 ? std::string("*") : argText(t.args[0])) + ", " +
                     (t.args.size() < 2 ? std::string("*") : argText(t.args[1])) + ">";
                 break;
             case Type::Function:
@@ -608,6 +635,7 @@ struct Checker::Impl {
                 break;
         }
         if (said) s = "view " + s;  // D193, D195
+        if (frozenSaid) s = "frozen " + s;  // D196
         if (t.accepts) s = "accepts " + s;
         if (t.nullable) s += "?";
         return s;
@@ -2157,6 +2185,7 @@ struct Checker::Impl {
             else if (n == "List" || n == "FrozenList") {
                 t.kind = Type::List;
                 t.frozen = n == "FrozenList";
+                if (t.frozen && !a.isFrozen) reportIn(u, a, "FrozenList is written frozen List, as in frozen List<int> (D196)");
                 t.args.push_back(a.args.empty() ? unknownType() : resolve(a.args[0], u));
             } else if (n == "Values") {
                 t.kind = Type::Values;
@@ -2164,6 +2193,7 @@ struct Checker::Impl {
             } else if (n == "Set" || n == "FrozenSet") {
                 t.kind = Type::Set;
                 t.frozen = n == "FrozenSet";
+                if (t.frozen && !a.isFrozen) reportIn(u, a, "FrozenSet is written frozen Set, as in frozen Set<string> (D196)");
                 t.args.push_back(a.args.empty() ? unknownType() : resolve(a.args[0], u));
             } else if (n == "MutableList" || n == "MutableMap" || n == "MutableSet") {
                 const std::string kind = n.substr(7);
@@ -2174,6 +2204,7 @@ struct Checker::Impl {
             } else if (n == "Map" || n == "FrozenMap") {
                 t.kind = Type::Map;
                 t.frozen = n == "FrozenMap";
+                if (t.frozen && !a.isFrozen) reportIn(u, a, "FrozenMap is written frozen Map, as in frozen Map<string, int> (D196)");
                 t.args.push_back(a.args.size() < 2 ? unknownType() : resolve(a.args[0], u));
                 t.args.push_back(a.args.size() < 2 ? unknownType() : resolve(a.args[1], u));
             } else if (const GlobalSym* g = n.find('.') == std::string::npos && localClass(n) == nullptr ? findGlobal(u, n) : nullptr;
@@ -2240,6 +2271,8 @@ struct Checker::Impl {
         // A view collection's lists, maps and sets; a view object's every part.
         if ((collection && (a.isView || a.access == 't' || a.access == 'c')) || (t.kind == Type::Class && t.view))
             for (Type& arg : t.args) makeView(arg, t.spot != nullptr ? t.spot : &throughSpot, t.kind == Type::Class);
+        if (t.frozen && !a.isBundle)
+            for (Type& arg : t.args) makeFrozen(arg);
         for (size_t i = 0; i < a.args.size() && i < t.args.size(); i++) {
             if (!a.args[i].accepts) continue;
             const bool slot = t.kind == Type::List || t.kind == Type::Set || (t.kind == Type::Map && i == 1);
@@ -11309,7 +11342,7 @@ struct Checker::Impl {
     // The error for changing what nobody may change.
     static std::string frozenChange(const Type& t) {
         const char* kind = t.kind == Type::List ? "List" : t.kind == Type::Map ? "Map" : "Set";
-        return std::string("a Frozen") + kind + " cannot be changed: to" + kind + "() makes a copy that can be (D26)";
+        return std::string("a frozen ") + kind + " cannot be changed: to" + kind + "() makes a copy that can be (D26)";
     }
 
     // While converting (WW_VIEW_FIXES): a read-only collection `t` is changed, or given where

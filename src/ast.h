@@ -53,10 +53,14 @@ struct TypeAnnotation : Node {
     // set or map that takes a Button, the list holding Button or any type above it (D34).
     bool isView = false;
     bool accepts = false;
+    // `frozen List<int>`: changed by nobody, ever (D196). The parser names the type as the
+    // runtime knows it, FrozenList (and FrozenMap, FrozenSet); this says it was written so, the
+    // old name being an error.
+    bool isFrozen = false;
     // After `is` or `as` (D194): 't' the type alone, which gives a name that may only be read;
     // 'o' `open List<int>`, which can be changed through the name; 'c' `closed`, which cannot
     // (after `is` alone). With 'o' or 'c' and no name, `x is open`: whether it can be changed,
-    // whatever its type. 0 everywhere else.
+    // whatever its type; 'f' with no name, `x is frozen` (D196). 0 everywhere else.
     char access = 0;
     // `int | string` (D40): the types it may be, and `name` is "|". `null` among them makes it
     // nullable.

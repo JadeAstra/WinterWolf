@@ -185,6 +185,7 @@
 {"__hostName", SandboxClass::Inside, "the sandbox's host name"},
 {"__icuZoneOffset", SandboxClass::Harmless, "the system's zone database, the same for everyone"},
 {"__icuZoneTransition", SandboxClass::Harmless, "the system's zone database, the same for everyone"},
+{"__isFrozen", SandboxClass::Harmless, ""},
 {"__isOpen", SandboxClass::Harmless, ""},
 {"__localOffset", SandboxClass::Inside, "the sandbox's time zone, UTC"},
 {"__memberCall", SandboxClass::Harmless, ""},

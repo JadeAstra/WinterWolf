@@ -1454,6 +1454,18 @@ void registerGlobals(VM& vm) {
     // ones too, what they hold not looked at. Strings, numbers and the like cannot; null is
     // neither (the compiler asks first). A name written view is the checker's: the compiler
     // gives closed for one without asking.
+    // `x is frozen` (D196): a list, map, set or bytes that nobody may change; anything else not.
+    vm.defineNative("__isFrozen", 1, 1, [](VM&, int, Value* args) -> Value {
+        const Value& v = args[0];
+        if (!v.isObj()) return Value::boolean(false);
+        switch (v.as.obj->type) {
+            case ObjType::List:
+            case ObjType::Map:
+            case ObjType::Bytes: return Value::boolean(v.as.obj->frozen != 0);
+            case ObjType::Set: return Value::boolean(!asSet(v)->values && v.as.obj->frozen != 0);  // a map's values: a live view
+            default: return Value::boolean(false);
+        }
+    });
     vm.defineNative("__isOpen", 1, 1, [](VM&, int, Value* args) -> Value {
         const Value& v = args[0];
         auto changes = [](const ObjClass* cls) {

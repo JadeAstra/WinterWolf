@@ -977,9 +977,25 @@ TypeAnnotation Parser::typeExpression() {
             advance();
             type.isView = true;
         }
+        // `frozen List<int>`: changed by nobody, ever (D196).
+        const Token* frozenWord = nullptr;
+        if (check(TokenType::Identifier) && peek().text == "frozen" && peekNext().type == TokenType::Identifier) {
+            frozenWord = &advance();
+            if (type.isView)
+                throw error(*frozenWord, "'view frozen': nobody may change a frozen collection, so view says nothing more: frozen List<int> (D196)");
+            if (check(TokenType::Identifier) && (peek().text == "view" || peek().text == "open") && peekNext().type == TokenType::Identifier)
+                throw error(peek(), "'frozen " + peek().text + "': nobody may change a frozen collection: frozen List<int> (D196)");
+        }
         const Token& name = expect(TokenType::Identifier, "a type name after ':'");
         if (const char* titled = oldTypeName(name.text)) throw error(name, oldTypeMessage(name.text, titled));
         type.name = name.text;
+        if (frozenWord != nullptr) {
+            if (name.text != "List" && name.text != "Map" && name.text != "Set")
+                throw error(*frozenWord, "frozen is written before List, Map or Set, as in frozen List<int>; '" + name.text +
+                                             "' has no frozen form (D196)");
+            type.name = "Frozen" + name.text;
+            type.isFrozen = true;
+        }
         // A class declared inside another: `Event.Click`.
         while (check(TokenType::Dot) && peekNext().type == TokenType::Identifier) {
             advance();
@@ -1150,6 +1166,22 @@ bool Parser::typeArgumentsBeforeCall(std::vector<TypeAnnotation>& into) {
 // cannot, and `open` or `closed` alone asks that alone (D194). `view` is not written there.
 TypeAnnotation Parser::checkedType(bool cast) {
     char access = 't';
+    // `x is frozen` alone: changed by nobody, whatever its type (D196). With a type after it,
+    // `x is frozen List<int>`, the type is read as anywhere.
+    if (check(TokenType::Identifier) && peek().text == "frozen" &&
+        !(peekNext().type == TokenType::Identifier && !peekNext().newlineBefore && peekNext().text != "as")) {
+        const Token& word = advance();
+        if (cast) throw error(word, "'as frozen' is written with a type: as frozen List<int> (D196)");
+        TypeAnnotation alone;
+        alone.line = word.line;
+        alone.col = word.col;
+        alone.access = 'f';
+        return alone;
+    }
+    if (check(TokenType::Identifier) && (peek().text == "open" || peek().text == "closed") && peekNext().type == TokenType::Identifier &&
+        peekNext().text == "frozen")
+        throw error(peek(), peek().text == "open" ? "'open frozen': nobody may change a frozen collection, so it is never open (D196)"
+                                                  : "'closed frozen': a frozen collection is closed already: is frozen List<int> (D196)");
     if (check(TokenType::Identifier) && (peek().text == "open" || peek().text == "closed")) {
         const Token& word = advance();
         if (word.text == "closed" && cast)

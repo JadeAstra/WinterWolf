@@ -4778,7 +4778,13 @@ private:
     // open, and closed where it is not null (`viewName`, the checker's); otherwise the standard
     // library's __isOpen looks at the value, and null is neither.
     void emitAccessTest(char access, bool viewName, const Node& at) {
-        if (viewName && access == 'o') {
+        if (access == 'f') {
+            // `x is frozen` (D196): what the value is, whatever name reaches it.
+            emit(Op::GetGlobal, stdGlobal("__isFrozen", at));
+            emit(Op::Swap);
+            emit(Op::Call);
+            emitByte(1);
+        } else if (viewName && access == 'o') {
             emit(Op::Pop);
             emit(Op::False);
         } else if (viewName) {
@@ -4820,7 +4826,7 @@ private:
         patchJump(done);
     }
 
-    bool accessAsked(const TypeAnnotation& t) const { return t.access == 'o' || t.access == 'c'; }
+    bool accessAsked(const TypeAnnotation& t) const { return t.access == 'o' || t.access == 'c' || t.access == 'f'; }
     bool viewNameTested(const TypeAnnotation& t) const {
         return accessAsked(t) && session_.checker != nullptr && session_.checker->viewNameTested(t);
     }
@@ -8506,7 +8512,12 @@ private:
                 }
                 TypeSpec type = resolveType(condition.type);
                 if (asked) emit(Op::Dup);
-                if (type.typed()) {
+                if (hasTypeArguments(condition.type)) {
+                    // `is List<int> ->`: what the list was made to hold is checked too, as by `x is
+                    // List<int>` (B134: the branch took a List<string>).
+                    emitWrittenMakeType(condition.type);
+                    emit(Op::IsFull);
+                } else if (type.typed()) {
                     emitTypeOperand(Op::IsType, type, condition.type);
                 } else {
                     emit(Op::Pop);

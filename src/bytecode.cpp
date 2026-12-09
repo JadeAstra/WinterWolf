@@ -345,6 +345,8 @@ uint8_t builtinTypeId(const std::string& name) {
 std::string typeText(uint8_t type, const std::string& className) {
     uint8_t id = type & kTypeMask;
     std::string text = id == kTypeInstance ? className : isBuiltinTypeId(id) ? kTypeNames[id] : "?";
+    // FrozenList and the others are written frozen List (D196); the names stay the runtime's.
+    if (unfrozenTypeId(id) != id) text = std::string("frozen ") + kTypeNames[unfrozenTypeId(id)];
     if (type & kTypeNullable) text += '?';
     return text;
 }
