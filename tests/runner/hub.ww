@@ -67,13 +67,14 @@ try {
 // ---- What it holds ----
 
 // A run or a quiet hold, asked of it: `where` is "here" or the name of a computer paired with.
-class Entry(val id : int, val where : string, val folder : string, val quiet : bool) {
+class Entry(val id : int, var where : string, val folder : string, val quiet : bool) {
   var ww = ""
   var runner = ""
   var arguments : List<string> = []
   var environment : Map<string, string?> = {:}
   var reason = ""                 // a hold's
   var seconds = 0                 // a hold's length
+  var movedFrom = ""              // where it was asked for, where the hub sent it elsewhere
   var state = "queued"            // queued, running, holding, passed, failed, stopped, ended
   var why = ""                    // what it waits for, or how it ended
   var asked = Instant.now()
@@ -238,14 +239,42 @@ fun findOutsideRun() : string {
   return who
 }
 
-// Each computer's next entry started where nothing holds it. Called after any change.
+// The paired Windows test servers with nothing running, as last asked (the thread below): where a
+// run that would wait for this computer goes instead (the user, 2026-12-09, of runs queued here:
+// "why are they all waiting on this pc when intel and amd are idle?", then "yes, build it").
+val freeServersLock = Lock()
+var freeServers : List<string> = []
+
+// Whether a run asked for this computer may go to a test server instead: not a hold, not one
+// asked to stay (--here), and nothing in it a server's run would not have: a --remote of its own,
+// a picture of the window, or WW_ variables of the runner's but the hub test's own (a server's run is given none).
+fun movable(e : Entry) : bool =>
+  e.where == "here" and !e.quiet and e.environment.keys.all { it in hubTestVariables } and
+  !e.arguments.any { it in ["--here", "--remote", "--snapshot", "--no-hold"] }
+
+// Each computer's next entry started where nothing holds it; a run that would wait for this
+// computer sent to a free test server first. Called after any change.
 fun pump() {
   val starting : List<Entry> = []
   hub.useKey {
     val busy : Set<string> = setOf()
     for (e in entries) { if (e.active) { busy.add(e.where) } }
     val outside = outsideRun()
+    val free = freeServersLock.useKey { freeServers.toList() }
     for (e in entries) {
+      if (e.state == "queued" and movable(e) and ("here" in busy or outside != null)) {
+        val to = free.firstOrNull { it !in busy and !entries.any { q -> q.where == it and q.state == "queued" } }
+        if (to != null) {
+          e.where = to!!
+          e.arguments = ["--remote", to!!] + e.arguments
+          e.movedFrom = "this computer"
+          val note = "this computer is busy: the run goes to $to, which is free (--here keeps a run here)"
+          e.why = ""
+          e.tell?.invoke({"note": note})
+          say("run ${e.id}: $note")
+          dirty = true
+        }
+      }
       if (e.state != "queued" or e.where in busy) { continue }
       busy.add(e.where)
       if (e.where == "here" and !e.quiet) {
@@ -318,7 +347,7 @@ fun childArguments(e : Entry) : List<string> {
     val x = a[j]
     val value = j + 1 < a.size ? a[j + 1] : ""
     when (x) {
-      "--run", "--console" -> { }
+      "--run", "--console", "--here" -> { }
       "--close-after" -> j += 1
       "--report" -> {
         e.report = FilePath(value)
@@ -353,6 +382,7 @@ fun childArguments(e : Entry) : List<string> {
 
 suspend fun runEntry(e : Entry) {
   val f = entryFolder(e)
+  var runTmp : FilePath? = null
   try {
     f.mkdir()
     val arguments = childArguments(e)
@@ -367,6 +397,20 @@ suspend fun runEntry(e : Entry) {
     }
     for ((k, v) in e.environment) { environment[k] = v }
     environment["WW_TEST_HUB"] = "child"
+    // Its temporary files in a folder of its own, where one is named (run.ww --hub tmp): emptied
+    // first, let go of once it ends.
+    val tmpRoot = hubTmpFolder()
+    if (tmpRoot != null) {
+      val own = FilePath(tmpRoot!!, "run-${e.id}")
+      try {
+        own.deleteRecursively()
+        own.mkdir()
+        runTmp = own
+        for (k in ["TMP", "TEMP", "TMPDIR"]) { environment[k] = own.absolute.text }
+      } catch (x : IOException) {
+        say("run ${e.id}: its temporary folder $own cannot be made (${x.message}); the system's used")
+      }
+    }
     say("run ${e.id} starts on ${e.where} for ${e.folder}: ${arguments.join(" ")}")
     e.tell?.invoke({"note": "the run starts (run ${e.id} in the test hub's window)"})
     // Ended with the hub, however it ends (a tree started with limits is).
@@ -398,6 +442,9 @@ suspend fun runEntry(e : Entry) {
     try { outLines.get() } catch (x : Exception) { }
     try { errLines.get() } catch (x : Exception) { }
     readEvents(e)
+    if (runTmp != null) {
+      try { runTmp!!.deleteRecursively() } catch (x : IOException) { say("run ${e.id}: its temporary folder not all let go of: ${x.message}") }
+    }
     val taken = hub.useKey { e.output.toString().contains("and one test run goes at a time") }
     if (code == 2 and e.where == "here" and taken) {
       // Another run took this computer since it was last looked at: back in line, first.
@@ -536,6 +583,10 @@ fun hubStatusText() : string {
       }
     }
   }
+  val tmp = hubTmpFolder()
+  if (tmp != null) { lines.add("temporary files of runs here: $tmp") }
+  val free = freeServersLock.useKey { freeServers.toList() }
+  if (!free.isEmpty()) { lines.add("free for runs that would wait here: ${free.join(", ")}") }
   return lines.join("\n")
 }
 
@@ -699,6 +750,28 @@ thread(daemon = true) {
   }
 }
 
+// The paired Windows test servers asked how they are, every 15 s: those running nothing are free.
+thread(daemon = true) {
+  while (true) {
+    val found : List<string> = []
+    var servers : Map<string, RemoteServer> = {:}
+    try { servers = pairedServers(clientState) } catch (e : IOException) { }
+    for (name in servers.keys.sorted()) {
+      try {
+        val s = serverStatus(servers[name]!!, clientKeys, 10.seconds)
+        if (s["system"] == "windows" and ((s["runs"] as List<any?>?) ?: []).isEmpty()) { found.add(name) }
+      } catch (e : Exception) { }
+    }
+    val changed = freeServersLock.useKey {
+      val was = freeServers
+      freeServers = found
+      was != found
+    }
+    if (changed) { pump() }
+    Thread.sleep(15.seconds)
+  }
+}
+
 // A run outside the hub looked for, again and again; a change noticed by the line.
 thread(daemon = true) {
   while (true) {
@@ -754,7 +827,7 @@ fun shortFolder(path : string) : string {
   return parts.size <= 2 ? path : "…/" + parts.takeLast(2).join("/")
 }
 fun hubRowOf(e : Entry) : List<string> =>
-  ["${e.id}", e.where == "here" ? "this computer" : e.where, shortFolder(e.folder), e.what(), stateText(e), clockText(e.asked), tookText(e)]
+  ["${e.id}", (e.where == "here" ? "this computer" : e.where) + (e.movedFrom != "" ? " (this computer busy)" : ""), shortFolder(e.folder), e.what(), stateText(e), clockText(e.asked), tookText(e)]
 
 var shownEntries : List<Entry> = []
 var chosen : Entry? = null

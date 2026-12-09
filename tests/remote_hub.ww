@@ -87,6 +87,49 @@ gone.kill()
 println(waitFor { status().contains("this computer: free") })   // expect: true
 println(FilePath(dir, "WinterWolf/test-hub/hub.log").readText().contains("run 6 ended: stopped (the runner that asked for it went away)"))   // expect: true
 
+// A folder for the runs' temporary files (the user, 2026-12-09, after the virus scanner took test
+// programs built in %TEMP%): each run its own in it, let go of as it ends; off, the system's again.
+val hubTmp = FilePath(dir, "hubtmp")
+FilePath(repo, "tests/tmp.ww").writeText("val t = Program.environment[\"TEMP\"] ?: \"\"\nprintln(t.contains(\"hubtmp\"), FilePath(t).name)   ${expects}true run-7\n")
+println(run(["--hub", "tmp", hubTmp.text]).output.startsWith("the hub's runs keep their temporary files in"))   // expect: true
+println(status().contains("temporary files of runs here: ${hubTmp.text}"))   // expect: true
+val inTmp = run(["--console", "--only", "tmp.ww", "--ways", "script"])
+println(inTmp.output.trim(), hubTmp.list().isEmpty())   // expect: 1 passed, 0 failed true
+println(run(["--hub", "tmp", "off"]).exitCode, status().contains("temporary files"))   // expect: 0 false
+
+// A free test server (the user, 2026-12-09: "why are they all waiting on this pc when intel and amd
+// are idle?"): a run that would wait for this computer goes there instead, unless --here.
+val server = Process([ww, FilePath(tests, "runner/server.ww").text, "--state", FilePath(dir, "server").text, "--port", "0", "--pair-port", "0",
+                      "--console", "--local"], directory = dir, environment = {"WW_TEST_RUN_PORT": "${freePort()}"}, limits = ProcessLimits(processes = 64))
+fun after(line : string, mark : string, until : string) : string {
+  val from = line.indexOf(mark) + mark.size
+  val to = line.indexOf(until, from)
+  return line[from..<(to < 0 ? line.size : to)]
+}
+var serverPort = 0
+var pairPort = 0
+var code = ""
+while (code == "") {
+  val line = server.output.readLine() ?: break
+  if (line!!.contains("listening on port ")) { serverPort = after(line!!, "listening on port ", " ").toInt() }
+  if (line!!.contains("pairing code: ")) {
+    code = after(line!!, "pairing code: ", " ")
+    pairPort = after(line!!, "(on port ", ",").toInt()
+  }
+}
+thread(daemon = true) { while (server.output.readLine() != null) { } }
+println(run(["--pair", code, "--address", "127.0.0.1:$serverPort", "--pair-port", "$pairPort", "--name", "spare"]).exitCode)   // expect: 0
+println(waitFor { status().contains("free for runs that would wait here: spare") })   // expect: true
+FilePath(repo, "tests/slower.ww").writeText("val until = clock() + 30.0\nwhile (clock() < until) { }\nprintln(\"slower\")   ${expects}slower\n")
+val busyHere = start(["--console", "--only", "slower.ww", "--ways", "script"])
+println(waitFor { status().contains("this computer: run 8") })   // expect: true
+val moved = run(["--console", "--only", "hello.ww", "--ways", "script"])
+println(moved.exitCode, moved.output.trim().lines().last(), moved.error.contains("the run goes to spare"))   // expect: 0 1 passed, 0 failed true
+val kept = run(["--console", "--only", "hello.ww", "--ways", "script", "--here"])
+println(kept.exitCode, kept.error.contains("the run goes to"), kept.error.contains("waiting: 1 before it on this computer"))   // expect: 0 false true
+println(busyHere.waitFor())   // expect: 0
+server.kill()
+
 // Turned off: it ends, and runs go on their own.
 println(run(["--hub", "off"]).exitCode, waitFor { !hubUp() })   // expect: 0 true
 val alone = run(["--console", "--only", "hello.ww", "--ways", "script"])
