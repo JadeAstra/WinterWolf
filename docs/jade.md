@@ -150,6 +150,21 @@ window.handle.send(RawInput.PointerDown(280, 20, PointerButton.left, Modifiers.n
 window.handle.snapshot()                         // the window's picture, as an Image
 ```
 
+**Driving a program.** A `Driver` (`lib\Jade\Drive.ww`) does that for a whole program, as a
+user would: its windows are hidden, and it finds a component by the text it shows, its id, or
+its kind and place, clicks it, types, presses keys, lists what a window holds, and saves the
+window's picture. `ww drive` runs any program under one, its steps in a file or after `-e`:
+
+```
+ww drive examples/sudoku.ww -e 'click "Raw"; show; click "Get a Hint"; picture hint.png'
+```
+
+Each step is written out with what it found; one that cannot be done says why and ends the
+program with exit code 1. `show` lists the components, each as a step can name it
+(`Button[1] "Get a Hint" at 178,400 77x28`). A program's own widget is listed with the text
+its content gives as a `Described`; Jade's widgets need not say. A test can make a `Driver()`
+itself and call `click`, `type`, `key`, `show` and `step` on it (tests/jade_drive.ww).
+
 ## A bare window: NativeWindow
 
 Under the widgets is a window with nothing in it but what the program draws, which a

@@ -453,6 +453,13 @@ const HelpEntry kHelp[] = {
      "made by ww build) is run as it is. What follows the file is the program's, in Program.arguments.\n"
      "An import is looked for next to the file, then in a lib folder beside ww.exe, then among the libraries\n"
      "ww.exe carries (Jade); one that cannot be found is said at once."},
+    {"drive", "", 0, "ww drive <file> (<steps file> | -e <steps>) [args...]", "ww drive <file> <steps>", "run a program with its windows hidden, worked by steps",
+     "Runs the program with every window it opens hidden, and once its code has run and a window is open, does the\n"
+     "steps one after another, as a user would: click \"Get a Hint\", click #id, click Kind[n], click at x y, type \"text\",\n"
+     "key ctrl+a, wait 500ms, show (what the window holds), windows, window \"Title\", expect \"text\", expect no \"text\"\n"
+     "and picture out.png. They are one to a line in the file, or between semicolons after -e. Each is written out\n"
+     "with what it found; one that cannot be done says why and ends the program with exit code 1. Jade's Driver\n"
+     "does them (lib/Jade/Drive.ww), and a test can use one itself."},
     {"build", "", 0, "ww build <file> [-o <out>] [--exe] [--windowed] [--icon <file.ico>]", "ww build <file> [options]", "compile a source file to a bytecode file or a program",
      "Compiles the file and what it imports. By itself, into a bytecode file (<file>.wwc), which ww runs; with --exe,\n"
      "--windowed or --icon, or -o naming an .exe, into a program of its own, which runs with no ww: it carries what\n"
@@ -1797,6 +1804,30 @@ int dispatch(const std::vector<std::string>& given) {
             return kExitUsage;
         }
         return runFile(args[1], std::vector<std::string>(args.begin() + 2, args.end()));
+    }
+
+    if (command == "drive") {
+        // The steps go to Jade's Driver in WW_DRIVE, which it reads once and removes.
+        if (args.size() < 3 || (args[2] == "-e" && args.size() < 4)) {
+            std::cerr << "ww: usage: ww drive <file> (<steps file> | -e <steps>) [args...]\n";
+            return kExitUsage;
+        }
+        const bool inline_ = args[2] == "-e";
+        if (!inline_ && !std::filesystem::is_regular_file(args[2])) {
+            std::cerr << "ww: no steps file " << args[2] << "\n";
+            return kExitUsage;
+        }
+        const std::string given = inline_ ? "text:" + args[3] : "file:" + std::filesystem::absolute(args[2]).string();
+#ifdef _WIN32
+        const int size = MultiByteToWideChar(CP_UTF8, 0, given.data(), static_cast<int>(given.size()), nullptr, 0);
+        std::wstring wide(static_cast<size_t>(size), L'\0');
+        if (size > 0) MultiByteToWideChar(CP_UTF8, 0, given.data(), static_cast<int>(given.size()), wide.data(), size);
+        SetEnvironmentVariableW(L"WW_DRIVE", wide.c_str());
+        _wputenv_s(L"WW_DRIVE", wide.c_str());
+#else
+        ::setenv("WW_DRIVE", given.c_str(), 1);
+#endif
+        return runFile(args[1], std::vector<std::string>(args.begin() + (inline_ ? 4 : 3), args.end()));
     }
 
     if (command == "build") {

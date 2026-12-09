@@ -40,6 +40,8 @@ ww build <file> [-o <out.wwc>]     compile a source file to a bytecode file
 ww build <file> --exe [-o <app.exe>] [--windowed] [--icon <file.ico>]
                                    compile it into a program of its own
 ww check <file>                    check a source file's types, running nothing
+ww drive <file> <steps file>       run a program with its windows hidden, worked by the steps
+ww drive <file> -e "<steps>"       (click "OK", type "text", key ctrl+a, show, picture a.png...)
 ww test [<file or folder>...]      run the tests (@Test) of the files, or of the files in
                                    the folders that have some (the current one if none)
 ww dis <file>                      list the bytecode of a source or bytecode file

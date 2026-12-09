@@ -1,0 +1,110 @@
+// needs windows: it opens windows
+// from source only: it runs its own source again under ww drive
+// Jade's Driver (lib/Jade/Drive.ww): a program's windows hidden and worked as a user would, by
+// the text a component shows, its id, its kind and place, or a point; the steps `ww drive` takes,
+// each said with what it found, and the ones that cannot be done; then `ww drive` itself, which
+// runs this file again with the window it makes and steps from -e, and stops at a step that
+// cannot be done with exit code 1.
+//
+// Safe whatever goes wrong: the programs it starts open hidden windows only, end within 60
+// seconds, and are held to limits.
+import Jade.*
+
+// A widget of a program's own, which says what it shows.
+class Dial : Content, Described {
+  override var owner : Component? = null
+  var value = 3
+  override fun sizes() : Sizes => Sizes(Size(30, 30), Size(30, 30), Size(30, 30))
+  override fun paint(canvas : Canvas) {}
+  override fun onEvent(event : Event) {
+    if (event is Event.Click) { value += 1 }
+  }
+  override fun description() : string => "dial $value"
+}
+
+var adds = 0
+val total = label("0")
+val name = textField("")
+val dial = Component(Dial())
+val sum = button("Add") {
+  adds += 1
+  total.content.let { (it as Label).text = "$adds" }
+}
+sum.id = "sum"
+fun makeWindow() : Window {
+  val root = grid {
+    row { cell(total); cell(sum) }
+    row { cell(name); cell(checkBox("Loud")) }
+    row { cell(dial); cell(tabs("One" to label("first page"), "Two" to label("second page"))) }
+  }
+  return Window(root, "Sums", 400, 300, exitOnClose = false)
+}
+
+// Under `ww drive` (the second part): the window, and the steps do the rest.
+if (Program.arguments == ["child"]) {
+  makeWindow().show()
+} else {
+  val driver = Driver()
+  makeWindow().show()
+  // What a step says, without the places (fonts differ between systems).
+  fun said(line : string) : string {
+    val (_, text) = driver.step(line)
+    return text.split("\n").map { it.replace(Regex(" at [0-9]+,[0-9]+ [0-9]+x[0-9]+"), "") }.join("\n")
+  }
+  fun cannot(line : string) : string {
+    try {
+      driver.step(line)
+      return "done"
+    } catch (e : DriveException) {
+      return e.message ?: ""
+    }
+  }
+
+  println(said("show"))
+  // expect: window "Sums" 400 x 300
+  // expect:   GridPane[0]
+  // expect:     Label[0] "0"
+  // expect:     Button[0] "Add" #sum
+  // expect:     TextField[0] ""
+  // expect:     CheckBox[0] "Loud"
+  // expect:     Dial[0] "dial 3"
+  // expect:     Tabs[0] tabs ["One"], "Two"
+  // expect:       Label[1] "first page"
+  println(said("click \"Add\""), said("click #sum"), said("click Button[0]"), adds)   // expect: Button "Add" #sum Button[0] 3
+  println((total.content as Label).text, driver.shows("3"))                         // expect: 3 true
+  println(said("click \"Loud\""), said("show").contains("(checked)"))               // expect: CheckBox "Loud" true
+  println(said("click TextField[0]"), said("type \"Ann\""), (name.content as TextField).model.text)   // expect: TextField[0] into TextField Ann
+  said("key ctrl+a")
+  said("type \"Bo\"")
+  println((name.content as TextField).model.text)                                   // expect: Bo
+  println(said("click \"dial 3\""))                                                 // expect: Dial "dial 3"
+  println(said("expect \"dial 4\"") == "", said("expect no \"dial 3\"") == "")    // expect: true true
+  println(said("click \"Two\""), driver.shows("second page"), driver.shows("first page"))   // expect: the tab "Two" true false
+  println(said("click \"page\""))                                                   // expect: Label "second page"
+  println(said("windows"))                                                          // expect:   "Sums" 400 x 300 (steps go here)
+
+  println(cannot("click \"Nowhere\""))     // expect: no component shows "Nowhere"
+  println(cannot("click #none"))           // expect: no component has the id "none"
+  println(cannot("click Slider"))          // expect: no component is a Slider; kinds here: GridPane, Label, Button, TextField, CheckBox, Dial, Tabs
+  println(cannot("click Button[4]"))       // expect: there are 1 of kind Button, not 5
+  println(cannot("key ctrl+nokey"))        // expect: no key is called "nokey"
+  println(cannot("expect \"dial 9\""))     // expect: no component shows "dial 9"
+  println(cannot("wait 5 minutes"))        // expect: "5" is not a time: write 500ms or 2s
+  println(cannot("jump"))                  // expect: no step is called "jump"; the steps: click doubleclick rightclick type key wait show windows window expect picture
+  println(cannot("window \"Other\""))      // expect: no window is called "Other"; open: "Sums"
+
+  // ---- ww drive ----
+  val command = Process.currentCommand()
+  val limits = ProcessLimits(memory = 1024 * 1024 * 1024, processes = 4)
+  val ww = command[0]
+  val me = command[command.size - 1]
+  val ran = Process.run([ww, "drive", me, "-e", "click \"Add\"; click \"Add\"; wait 50ms; expect \"2\"; show", "child"], limits = limits, timeout = 60.seconds)
+  val lines = ran.output.trim().split("\n").map { it.trim() }
+  println(ran.exitCode, lines.take(5).join(" | "), "|", lines[lines.size - 1])
+  // expect: 0 > click "Add" | Button "Add" | > click "Add" | Button "Add" | > wait 50ms | drive: done
+  println(lines.any { it.startsWith("Label[0] \"2\" at ") })                   // expect: true
+  val stopped = Process.run([ww, "drive", me, "-e", "click \"Add\"; click \"Gone\"; click \"Add\"", "child"], limits = limits, timeout = 60.seconds)
+  println(stopped.exitCode, stopped.output.trim().split("\n").map { it.trim() }.join(" | "))
+  // expect: 1 > click "Add" | Button "Add" | > click "Gone" | cannot: no component shows "Gone" | drive: stopped at line 2
+  exit(0)
+}

@@ -1,0 +1,552 @@
+// ---- Driving a program with nothing on the screen ----
+// A Driver works a program's windows as a user would, with the windows hidden: it finds a
+// component by the text it shows, its id or its kind, clicks it, types, presses keys, says
+// what a window holds and saves its picture. Nothing shows on the screen, and the program
+// gets none of the system's clipboard or file dialogs.
+//
+// `ww drive <file> <steps file>` (or `ww drive <file> -e "<steps>"`) runs a program under one.
+// Its steps run once the program's own code has run and its first window is open, one to a
+// line (or between semicolons), each echoed with what it found:
+//
+//   click "Get a Hint"        the component showing that text: a button, label, box, field, tab
+//   click "1"[2]              the third of those showing it
+//   click #name               the component with that id
+//   click NumberCell[40]      the 41st component of that kind, in the order `show` lists them
+//   click at 120 40           a point in the window
+//   doubleclick ..., rightclick ...
+//   type "123"                text typed, to the component with the keyboard
+//   key ctrl+a                a key pressed and let go: a letter, a digit or KeyCode's name,
+//                             after shift+, ctrl+, alt+ or meta+ (it types nothing: type does)
+//   wait 500ms                time passing (ms or s), the program's timers running meanwhile
+//   show                      the window's components, a line each, written as a step finds them
+//   windows                   the windows open
+//   window "Title"            the window the steps after it go to (until then the newest)
+//   expect "text"             fails unless a component shows the text (or text holding it)
+//   expect no "text"          fails if one does
+//   picture out.png           the window's picture, saved
+//
+// A line starting with # is left out. A step that cannot be done says why and ends the
+// program with exit code 1; after the last step it ends with 0. A program whose code opens no
+// window runs as it would anyway, its steps not at all.
+//
+// A test can use one itself, with the steps' targets written the same way:
+//   val driver = Driver()
+//   Window(root, "Sums", 300, 200).show()
+//   driver.click("\"Add\"")
+//   println(driver.show())
+
+// What a step that cannot be done throws: what it looked for and did not find.
+class DriveException(message : string) : RuntimeException(message)
+
+// A program's own widget that shows something a driver should read: what `show` lists for it,
+// and what a step finds it by (click "7"). Jade's own widgets need not say: a driver reads
+// their text itself.
+interface Described {
+  fun description() : string
+}
+
+// A component a step found, and the point in the window where a click on it goes.
+class Found(val component : Component, val x : int, val y : int, val what : string)
+
+class Driver {
+  val opener : HiddenWindowOpener
+  private var chosen : WindowHost? = null
+
+  // Makes the program's windows from now on hidden ones of this driver's.
+  fun init(scale : Number = 1) {
+    this.opener = HiddenWindowOpener(scale)
+    Jade.windowOpener = opener
+  }
+
+  static {
+    private var asked = false
+    // Under `ww drive`: a driver for the program's windows, which runs the steps once the code
+    // that opened the first window has run. True where it made one.
+    internal fun startIfAsked() : bool {
+      if (Driver.asked) { return false }
+      Driver.asked = true
+      val given = Program.environment["WW_DRIVE"]
+      if (given == null) { return false }
+      Program.environment.remove("WW_DRIVE")        // not for the programs this one starts
+      var steps = given.drop(5)
+      if (given.startsWith("file:")) {
+        try {
+          steps = FilePath(steps).readText()
+        } catch (e : IOException) {
+          println("drive: cannot read the steps: ${e.message}")
+          exit(1)
+        }
+      }
+      val driver = Driver()
+      EventLoop.post { driver.runSteps(steps) }
+      return true
+    }
+  }
+
+  // ---- The windows ----
+
+  // The windows the program has open, oldest first.
+  fun windows() : List<WindowHost> {
+    val open : List<WindowHost> = []
+    for (h in opener.opened) {
+      val host = h as WindowHost
+      if (host.native.isOpen) { open.add(host) }
+    }
+    return open
+  }
+
+  // The window the steps go to: the one chosen, while it is open, or else the newest.
+  fun window() : WindowHost {
+    val c = chosen
+    if (c != null and c.native.isOpen) { return c }
+    val open = windows()
+    if (open.isEmpty()) { throw DriveException("no window is open") }
+    return open[open.size - 1]
+  }
+
+  // Chooses the window with that title for the steps after this.
+  fun useWindow(title : string) {
+    val h = windows().firstOrNull { it.window.title == title }
+    if (h == null) { throw DriveException("no window is called \"$title\"; open: ${windowTitles()}") }
+    chosen = h
+  }
+  private fun windowTitles() : string => windows().map { "\"${it.window.title}\"" }.join(", ")
+
+  // ---- What a window holds ----
+
+  // The window's components, laid out, in order: the ones showing.
+  fun components() : List<Component> {
+    val h = window()
+    h.frame()
+    return h.window.root.descendants()
+  }
+
+  // The text a component shows: a label's, a button's, a box's, a field's; null for one with none.
+  fun textOf(c : Component) : string? {
+    val content = c.content
+    if (content is Described) { return (content as Described).description() }
+    if (content is Label) { return (content as Label).text }
+    if (content is WrappedLabel) { return (content as WrappedLabel).text }
+    if (content is Button) { return (content as Button).text }
+    if (content is CheckBox) { return (content as CheckBox).label }
+    if (content is RadioButton) { return (content as RadioButton).label }
+    if (content is TextEditable) { return (content as TextEditable).model.text }
+    return null
+  }
+
+  // The kind of a component: its content's class.
+  fun kindOf(c : Component) : string => c.content#.name
+
+  // What the window holds, a line for each component, indented by what it is in.
+  fun show() : string {
+    val all = components()
+    val h = window()
+    val out = StringBuilder()
+    val focused = h.focused
+    out.append("window \"${h.window.title}\" ${h.native.width} x ${h.native.height}")
+    out.append("\n")
+    val counts : Map<string, int> = {:}
+    val root = h.window.root
+    for (c in all) {
+      val kind = kindOf(c)
+      val n = counts[kind] ?: 0
+      counts[kind] = n + 1
+      var depth = 0
+      var up = c
+      while (up !== root and up.parent != null) {
+        depth += 1
+        up = up.parent!!
+      }
+      val p = c.windowPosition()
+      out.append("  ".repeat(depth + 1))
+      out.append("$kind[$n]")
+      val text = textOf(c)
+      if (text != null) { out.append(" ${quote(text)}") }
+      if (c.id != null) { out.append(" #${c.id}") }
+      out.append(" at ${p.x},${p.y} ${c.bounds.width}x${c.bounds.height}")
+      out.append(stateOf(c))
+      if (c === focused) { out.append(" (keyboard)") }
+      out.append("\n")
+    }
+    return out.toString()
+  }
+
+  private fun stateOf(c : Component) : string {
+    val content = c.content
+    var s = ""
+    if (!c.enabled) { s += " (disabled)" }
+    if (content is CheckBox and (content as CheckBox).checked) { s += " (checked)" }
+    if (content is Toggle and (content as Toggle).checked) { s += " (on)" }
+    if (content is RadioButton) {
+      val r = content as RadioButton
+      if (r.group.selected == r.value) { s += " (chosen)" }
+    }
+    if (content is Tabs) {
+      val t = content as Tabs
+      val titles : List<string> = []
+      for (i in 0 ..< t.tabs.size) { titles.add(i == t.active ? "[${quote(t.tabs[i].title)}]" : quote(t.tabs[i].title)) }
+      s += " tabs ${titles.join(", ")}"
+    }
+    return s
+  }
+
+  // A text as a step writes it: in quotes, with a line end as \n, and a long one cut short.
+  private fun quote(text : string) : string {
+    val shown = text.size > 60 ? text.take(57) + "..." : text
+    return "\"" + shown.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n").replace("\t", "\\t") + "\""
+  }
+
+  // The windows open, a line each, the one the steps go to marked.
+  fun showWindows() : string {
+    val out = StringBuilder()
+    val current = windows().isEmpty() ? null : window()
+    for (h in windows()) {
+      out.append("  \"${h.window.title}\" ${h.native.width} x ${h.native.height}${h === current ? " (steps go here)" : ""}\n")
+    }
+    return out.toString()
+  }
+
+  // ---- Finding a component ----
+
+  // The component a target names, written as a step writes it: "text", "text"[n], #id, Kind,
+  // Kind[n] or at x y.
+  fun find(target : string) : Found {
+    val r = StepReader(target)
+    val found = findIn(r)
+    if (!r.atEnd()) { throw DriveException("after the target: ${r.rest()}") }
+    return found
+  }
+
+  private fun findIn(r : StepReader) : Found {
+    if (r.atEnd()) { throw DriveException("no target: write \"text\", #id, Kind[n] or at x y") }
+    val all = components()
+    if (r.next() == "\"") {
+      val text = r.quoted()
+      val n = r.index()
+      return byText(all, text, n)
+    }
+    if (r.next() == "#") {
+      r.take()
+      val id = r.word()
+      val c = window().window.root.find(id)
+      if (c == null) { throw DriveException("no component has the id \"$id\"") }
+      return middleOf(c!!, "#$id")
+    }
+    val word = r.word()
+    if (word == "at") {
+      val x = r.int()
+      val y = r.int()
+      return Found(window().window.root, x, y, "the point $x,$y")
+    }
+    val n = r.index() ?: 0
+    val ofKind = all.filter { kindOf(it) == word }
+    if (ofKind.isEmpty()) { throw DriveException("no component is a $word; kinds here: ${all.map { kindOf(it) }.toSet().join(", ")}") }
+    if (n >= ofKind.size) { throw DriveException("there are ${ofKind.size} of kind $word, not ${n + 1}") }
+    return middleOf(ofKind[n], "$word[$n]")
+  }
+
+  // Each component showing the text, and each tab with it as its title; those showing exactly
+  // that text if there are any, else those whose text holds it.
+  private fun byText(all : List<Component>, text : string, n : int?) : Found {
+    var matches = matching(all, text, true)
+    if (matches.isEmpty()) { matches = matching(all, text, false) }
+    if (matches.isEmpty()) { throw DriveException("no component shows ${quote(text)}") }
+    val at = n ?: 0
+    if (at >= matches.size) { throw DriveException("${matches.size} components show ${quote(text)}, not ${at + 1}") }
+    val f = matches[at]
+    if (n == null and matches.size > 1) { return Found(f.component, f.x, f.y, "${f.what} (the first of ${matches.size})") }
+    return f
+  }
+
+  private fun matching(all : List<Component>, text : string, exact : bool) : List<Found> {
+    val out : List<Found> = []
+    for (c in all) {
+      val shown = textOf(c)
+      if (shown != null and (exact ? shown == text : shown.contains(text))) { out.add(middleOf(c, "${kindOf(c)} ${quote(shown)}")) }
+      val content = c.content
+      if (content is Tabs) {
+        val t = content as Tabs
+        val p = c.windowPosition()
+        for (i in 0 ..< t.tabs.size) {
+          val title = t.tabs[i].title
+          if (exact ? title == text : title.contains(text)) {
+            val b = t.titleBounds(i)
+            out.add(Found(c, p.x + b.x + b.width / 2, p.y + b.y + b.height / 2, "the tab ${quote(title)}"))
+          }
+        }
+      }
+    }
+    return out
+  }
+
+  private fun middleOf(c : Component, what : string) : Found {
+    val p = c.windowPosition()
+    return Found(c, p.x + c.bounds.width / 2, p.y + c.bounds.height / 2, what)
+  }
+
+  // ---- Doing things ----
+
+  // A click in the middle of what the target names (at its point, for at x y).
+  fun click(target : string, clicks : int = 1, button : PointerButton = PointerButton.left) : Found {
+    val f = find(target)
+    clickAt(f.x, f.y, clicks, button)
+    return f
+  }
+
+  fun clickAt(x : int, y : int, clicks : int = 1, button : PointerButton = PointerButton.left) {
+    val h = window()
+    h.send(RawInput.PointerMove(x, y, 0, 0, [].toSet(), Modifiers.none))
+    for (i in 1 .. clicks) {
+      h.send(RawInput.PointerDown(x, y, button, Modifiers.none, i))
+      h.send(RawInput.PointerUp(x, y, button, Modifiers.none))
+    }
+    h.frame()
+  }
+
+  // Text typed, to the component with the keyboard.
+  fun type(text : string) {
+    val h = window()
+    h.send(RawInput.Text(text))
+    h.frame()
+  }
+
+  // A key pressed and let go, written as ctrl+shift+a: a letter, a digit, or KeyCode's name.
+  fun key(written : string) {
+    val parts = written.split("+")
+    var shift = false
+    var ctrl = false
+    var alt = false
+    var meta = false
+    for (i in 0 ..< parts.size - 1) {
+      when (parts[i].lower()) {
+        "shift" -> shift = true
+        "ctrl", "control" -> ctrl = true
+        "alt" -> alt = true
+        "meta", "cmd", "win" -> meta = true
+        else -> throw DriveException("\"${parts[i]}\" is not shift, ctrl, alt or meta")
+      }
+    }
+    val name = parts[parts.size - 1]
+    val code = KeyCode.named(name.size == 1 and name[0].isDigit() ? "digit$name" : name.size == 1 ? name.lower() : name)
+    if (code == KeyCode.unknown) { throw DriveException("no key is called \"$name\"") }
+    val mods = Modifiers(shift, ctrl, alt, meta)
+    val h = window()
+    h.send(RawInput.KeyDown(code, mods))
+    h.send(RawInput.KeyUp(code, mods))
+    h.frame()
+  }
+
+  // The window's picture, saved: PNG, or what the file's name says (Image.save).
+  fun picture(path : string) throws IOException {
+    window().snapshot().save(path)
+  }
+
+  // Whether some component shows the text, or text holding it.
+  fun shows(text : string) : bool {
+    val all = components()
+    return !matching(all, text, false).isEmpty()
+  }
+
+  // ---- Steps ----
+
+  // Does one step, written as `ww drive` takes them; gives the time to wait before the next, or
+  // null, and what to say of it.
+  fun step(line : string) : Pair<Duration?, string> {
+    val r = StepReader(line)
+    val verb = r.word()
+    var said = ""
+    var wait : Duration? = null
+    when (verb) {
+      "click" -> said = click(r.rest()).what
+      "doubleclick" -> said = click(r.rest(), 2).what
+      "rightclick" -> said = click(r.rest(), 1, PointerButton.right).what
+      "type" -> {
+        val text = r.quoted()
+        r.end()
+        type(text)
+        val f = window().focused
+        said = f == null ? "nothing has the keyboard" : "into ${kindOf(f!!)}"
+      }
+      "key" -> {
+        key(r.word())
+        r.end()
+      }
+      "wait" -> {
+        wait = r.duration()
+        r.end()
+      }
+      "show" -> {
+        r.end()
+        said = show().trimEnd()
+      }
+      "windows" -> {
+        r.end()
+        said = showWindows().trimEnd()
+      }
+      "window" -> {
+        useWindow(r.quoted())
+        r.end()
+      }
+      "expect" -> {
+        val not = r.next() == "n"
+        if (not and r.word() != "no") { throw DriveException("expect \"text\" or expect no \"text\"") }
+        val text = r.quoted()
+        r.end()
+        if (shows(text) == not) { throw DriveException(not ? "a component shows ${quote(text)}" : "no component shows ${quote(text)}") }
+      }
+      "picture" -> {
+        val path = r.next() == "\"" ? r.quoted() : r.rest()
+        if (path.isEmpty()) { throw DriveException("picture needs a file") }
+        try {
+          picture(path)
+        } catch (e : IOException) {
+          throw DriveException("cannot save ${path}: ${e.message}")
+        }
+        said = "saved"
+      }
+      else -> throw DriveException("no step is called \"$verb\"; the steps: click doubleclick rightclick type key wait show windows window expect picture")
+    }
+    return Pair(wait, said)
+  }
+
+  // Runs the steps, each on the event loop by itself so that the program's jobs and timers run
+  // between them; then ends the program, with exit code 0, or 1 at a step that could not be done.
+  fun runSteps(steps : string) {
+    runFrom(splitSteps(steps), 0)
+  }
+
+  private fun runFrom(lines : List<string>, from : int) {
+    var i = from
+    while (i < lines.size and (lines[i].isEmpty() or lines[i].startsWith("#"))) { i += 1 }
+    if (i >= lines.size) {
+      println("drive: done")
+      exit(0)
+    }
+    val line = lines[i]
+    println("> $line")
+    var wait : Duration? = null
+    try {
+      val (w, said) = step(line)
+      wait = w
+      if (!said.isEmpty()) { println("  " + said.replace("\n", "\n  ")) }
+    } catch (e : DriveException) {
+      println("  cannot: ${e.message}")
+      println("drive: stopped at line ${i + 1}")
+      exit(1)
+    } catch (e : Exception) {
+      println("  the program threw ${e#.name}: ${e.message}")
+      println("drive: stopped at line ${i + 1}")
+      exit(1)
+    }
+    val w = wait
+    if (w == null) { EventLoop.post { runFrom(lines, i + 1) } } else { EventLoop.after(w!!) { runFrom(lines, i + 1) } }
+  }
+
+  // The steps, one to a line or between semicolons outside quotes, each trimmed.
+  private fun splitSteps(steps : string) : List<string> {
+    val out : List<string> = []
+    val piece = StringBuilder()
+    var quoted = false
+    var i = 0
+    while (i < steps.size) {
+      val ch = steps[i]
+      if (quoted and ch == '\\' and i + 1 < steps.size) {
+        piece.append(ch.toString())
+        piece.append(steps[i + 1].toString())
+        i += 2
+        continue
+      }
+      if (ch == '"') { quoted = !quoted }
+      if (!quoted and (ch == '\n' or ch == ';')) {
+        out.add(piece.toString().trim())
+        piece.clear()
+      } else if (ch != '\r') {
+        piece.append(ch.toString())
+      }
+      i += 1
+    }
+    out.add(piece.toString().trim())
+    return out
+  }
+}
+
+// Reads a step's words: names, quoted texts with \" \\ \n \t, numbers, [n] and durations.
+private class StepReader(val line : string) {
+  var at = 0
+
+  fun skip() {
+    while (at < line.size and line[at] == ' ') { at += 1 }
+  }
+  fun atEnd() : bool {
+    skip()
+    return at >= line.size
+  }
+  // The next character, as a string, or "" at the end.
+  fun next() : string {
+    skip()
+    return at < line.size ? line[at].toString() : ""
+  }
+  fun take() : string {
+    val c = next()
+    if (c != "") { at += 1 }
+    return c
+  }
+  fun rest() : string {
+    skip()
+    val r = line[at..].trim()
+    at = line.size
+    return r
+  }
+  fun end() {
+    if (!atEnd()) { throw DriveException("not understood: ${rest()}") }
+  }
+  // A word: up to a space, a [ or the end.
+  fun word() : string {
+    skip()
+    val start = at
+    while (at < line.size and line[at] != ' ' and line[at] != '[') { at += 1 }
+    if (at == start) { throw DriveException("a word is missing at the end of \"$line\"") }
+    return line[start..<at]
+  }
+  fun quoted() : string {
+    if (take() != "\"") { throw DriveException("a text in quotes is missing: ${line}") }
+    val out = StringBuilder()
+    while (at < line.size and line[at] != '"') {
+      var ch = line[at].toString()
+      if (ch == "\\" and at + 1 < line.size) {
+        at += 1
+        val e = line[at].toString()
+        ch = e == "n" ? "\n" : e == "t" ? "\t" : e
+      }
+      out.append(ch)
+      at += 1
+    }
+    if (at >= line.size) { throw DriveException("the text has no closing quote: $line") }
+    at += 1
+    return out.toString()
+  }
+  fun int() : int {
+    val w = word()
+    val n = w.toIntOrNull()
+    if (n == null) { throw DriveException("\"$w\" is not a whole number") }
+    return n!!
+  }
+  // [n] after a target, or null where there is none.
+  fun index() : int? {
+    if (at >= line.size or line[at] != '[') { return null }
+    val close = line.indexOf("]", at)
+    if (close < 0) { throw DriveException("a [ with no ]: $line") }
+    val n = line[at + 1..<close].trim().toIntOrNull()
+    if (n == null or n!! < 0) { throw DriveException("not a place: ${line[at..close]}") }
+    at = close + 1
+    return n
+  }
+  // 500ms, 2s or 1.5s.
+  fun duration() : Duration {
+    val w = word()
+    val ms = w.endsWith("ms")
+    val number = (ms ? w.dropLast(2) : w.endsWith("s") ? w.dropLast(1) : w).toFloatOrNull()
+    if (number == null or (!ms and !w.endsWith("s"))) { throw DriveException("\"$w\" is not a time: write 500ms or 2s") }
+    return ms ? (number!! * 1000000).toInt().nanoseconds : (number!! * 1000000000).toInt().nanoseconds
+  }
+}
