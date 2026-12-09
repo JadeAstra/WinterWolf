@@ -94,6 +94,8 @@ td.num, th.num { text-align: right; white-space: nowrap; font-variant-numeric: t
 <ul>
 <li><a href="#js-base">What there is to build on</a></li>
 <li><a href="#js-hard">What JavaScript asks that WinterWolf does not have</a></li>
+<li><a href="#js-where">Where JSnip runs</a></li>
+<li><a href="#js-ww">WinterWolf first: what JSnip adds to ww</a></li>
 <li><a href="#js-design">The design</a></li>
 <li><a href="#js-tests">The measures: Node and test262</a></li>
 <li><a href="#js-parts">The parts, each with its gate</a></li>
@@ -125,6 +127,49 @@ td.num, th.num { text-align: right; white-space: nowrap; font-variant-numeric: t
 <li><strong>Dates and words:</strong> <code>Date</code> in the local time zone (WinterWolf's standard library has no time zones), and <code>Intl</code> (ECMA-402: numbers, dates and text by locale), a standard as large again as the language.</li>
 </ul>
 
+<h2 id="js-where">Where JSnip runs</h2>
+<p>The user, 2026-12-09: "JSnip will mostly be used with web pages I assume (when snips is displaying pages from the web) it can also be used as scripts in the game engine along side ww and snippy and as scripts in snips", and "for web pages would be in the sandbox".</p>
+<ul>
+<li><strong>Web pages, shown by Snips: the main use, and what sets the bar.</strong>
+<ul>
+<li>A page's scripts were written for browsers, not for JSnip. They use the whole language, its oldest corners too, so JSnip aims at a conforming engine (question 1).</li>
+<li>They are large: a page may carry megabytes of script, most of it never run. Speed of starting matters as much as speed of running (below).</li>
+<li>They expect a browser around them (question 3).</li>
+<li>They are strangers' code, so <strong>they run in WinterWolf's sandbox</strong> (<a href="sandbox-plan.html">the sandbox plan</a>): a page reaches nothing of the machine. Its network, storage and timers go through what shows the page, which lets through only what a browser would let a page reach (its own origin's rules), on top of a safe script's limits (time, memory, depth).</li>
+</ul></li>
+<li><strong>Scripts in the game engine,</strong> beside WinterWolf's and Snippy's: mods, as in <code>tests/scripts_mods.ww</code>'s game and JadeGate's. A safe <code>Script</code> with an api and hooks, as the scripting plan made them.</li>
+<li><strong>Scripts in Snips:</strong> as Snippy's are there, through the same hooks Snippy has (an import resolver, modules the host makes, a hook at each statement).</li>
+</ul>
+<h3>Starting quickly</h3>
+<p>ww compiles about 46,000 lines a second today (the suite's start-up budget: 100,300 lines read, checked and compiled in 2.2 s), and a page cannot wait for megabytes of script to be translated and compiled whole. Ways planned for, measured before chosen:</p>
+<ul>
+<li>A function's body translated and compiled when first called, not when read, as browsers' engines do. Most of a page's script is never called.</li>
+<li>What was made kept in ww's cache by the script's hash, so a page seen again starts at once.</li>
+<li>If the first two are not enough: a slower way to run a function the first few times, with no compiling, before it is compiled.</li>
+</ul>
+
+<h2 id="js-ww">WinterWolf first: what JSnip adds to ww</h2>
+<p>The user, 2026-12-09: "as much as possible should be winterwolf, if JSnip needs something ww doesn't have, add it to ww, if it has something and it's different, think about adding a parameter". So <code>lib/JSnip</code> is written in WinterWolf, and what it needs goes into WinterWolf where any program could use it, not into JSnip's runtime: a new piece of the standard library where ww has none, a parameter on what ww has where JavaScript's answer differs. What stays JSnip's own is only what is JavaScript's meaning and no one else's (prototypes, <code>undefined</code>, its conversions). Checked against 0.9.50251:</p>
+<div class="table"><table>
+<tr><th>JSnip needs</th><th>ww today</th><th>So</th></tr>
+<tr><td>UTF-16 lengths and positions; lone surrogates</td><td>A string counts characters and holds no lone surrogate; Snippy keeps them as characters of U+10F800 up, in <code>lib/Snippy</code></td><td><strong>Add to ww:</strong> <code>utf16Size</code>, the unit at a UTF-16 position, a slice by UTF-16 positions, a string from UTF-16 units, kept fast where the text has nothing past U+FFFF; Snippy's way of keeping lone surrogates moved into the standard library, so Snippy and JSnip share one (question 8)</td></tr>
+<tr><td>Numbers as JavaScript writes them</td><td>The same shortest digits (<code>0.1 + 0.2</code> alike), another form: <code>1e-07</code>, <code>100.0</code>, <code>inf</code>, <code>nan</code>, a large number in full</td><td><strong>A parameter</strong> on a float's <code>toString</code> for JavaScript's form; <strong>add to ww</strong> a float in fixed digits, in so many significant digits, and in a radix (<code>toFixed</code>, <code>toPrecision</code>, <code>toString(2)</code>), useful anywhere</td></tr>
+<tr><td>32-bit integer operations</td><td><code>toInt32Wrapped</code>, the 32-bit rotations</td><td>As they are; an unsigned form added if missing</td></tr>
+<tr><td>Bigints cut to so many bits</td><td><code>BigInt</code>, with <code>toString(radix)</code></td><td><strong>Add to ww:</strong> <code>asIntN</code> and <code>asUintN</code> on <code>BigInt</code></td></tr>
+<tr><td>ECMAScript's regular expressions</td><td>Java's dialect and Snippy's in <code>src/regex.cpp</code></td><td><strong>A parameter:</strong> a third dialect, an option of <code>Regex</code> any program can pass</td></tr>
+<tr><td>Map and Set keys as JavaScript compares them</td><td><code>1</code> and <code>1.0</code> already one key</td><td>As they are; <code>NaN</code> and <code>-0</code> checked, a parameter only where they differ</td></tr>
+<tr><td>Microtasks (Promises, <code>await</code>)</td><td>The event loop runs jobs in order, with no queue ahead of them</td><td><strong>Add to ww:</strong> a microtask queue in the event loop, emptied after each job, for WinterWolf's own async code too</td></tr>
+<tr><td><code>WeakRef</code>, <code>FinalizationRegistry</code></td><td>None</td><td><strong>Add to ww:</strong> weak references and a finalization registry in the collector, as the standard library's</td></tr>
+<tr><td>Dates in a time zone</td><td>No time zones</td><td><strong>Add to ww:</strong> time zones in the standard library, from the system's own database (<code>/usr/share/zoneinfo</code>, Windows' zones); JSnip's <code>Date</code> on them, and Temporal if question 4 wants it</td></tr>
+<tr><td>Numbers and dates by locale (<code>Intl</code>)</td><td>None</td><td>If question 4 wants any: a WinterWolf library first, JSnip's <code>Intl</code> over it</td></tr>
+<tr><td>Binary data (<code>ArrayBuffer</code>, typed arrays, <code>DataView</code>)</td><td><code>Bytes</code>, with reads like <code>int32(at, littleEndian)</code></td><td>Views over <code>Bytes</code>; any read or write ww lacks (16-bit floats, 64-bit ints both ways) <strong>added to <code>Bytes</code></strong></td></tr>
+<tr><td><code>JSON.parse</code>, <code>JSON.stringify</code></td><td><code>Json.read</code>, <code>Json.write</code></td><td><strong>Parameters</strong> where JavaScript's answer differs (a reviver and a replacer, its indent, <code>NaN</code> written as null)</td></tr>
+<tr><td><code>URL</code>, <code>fetch</code>, <code>TextEncoder</code></td><td><code>Url</code>, <code>HttpClient</code>, <code>toBytes</code> and <code>decodeToString</code></td><td>Over them; a parameter where <code>Url</code> reads an address otherwise than the WHATWG URL standard does</td></tr>
+<tr><td><code>eval</code>, <code>new Function</code>; generators, <code>async</code></td><td><code>Script.compile</code> at run time; tasks and <code>sequence</code></td><td>As they are</td></tr>
+<tr><td>Objects with prototypes, <code>undefined</code>, <code>==</code> and the other conversions</td><td>Not WinterWolf's meaning</td><td>JSnip's own, in <code>lib/JSnip</code>, written in WinterWolf</td></tr>
+</table></div>
+<p>Each addition to ww is documented in <code>docs/</code> and tested as WinterWolf's own, before or in the part of JSnip that first needs it.</p>
+
 <h2 id="js-design">The design</h2>
 <h3>The pieces, in WinterWolf (<code>lib/JSnip</code>, carried inside ww.exe as Jade and Snippy are)</h3>
 <ul>
@@ -141,14 +186,14 @@ td.num, th.num { text-align: right; white-space: nowrap; font-variant-numeric: t
 <tr><td>boolean</td><td>bool</td></tr>
 <tr><td>number</td><td>a float, or an int where it is a whole number in ±2<sup>53</sup> and not −0 (the fast case: counters, indexes), the runtime treating both as one type</td></tr>
 <tr><td>bigint</td><td><code>BigInt</code>, always, so that <code>1n</code> stays apart from <code>1</code></td></tr>
-<tr><td>string</td><td>a string, its UTF-16 positions worked out by the runtime (at once where the text has nothing past U+FFFF, which is most text); a lone surrogate kept as Snippy keeps it, and two halves made one where they meet</td></tr>
+<tr><td>string</td><td>a string, its UTF-16 positions given by ww's new functions (at once where the text has nothing past U+FFFF, which is most text); a lone surrogate kept as Snippy keeps it, and two halves made one where they meet</td></tr>
 <tr><td>symbol, function, object, array, error</td><td>the runtime's own classes: objects by layout (a shape per set of property names, as Snippy's <code>PyShape</code>) with their prototype; arrays over a WinterWolf list with holes marked; functions callable from WinterWolf as lambdas are</td></tr>
 <tr><td><code>Map</code>, <code>Set</code></td><td>WinterWolf maps and sets, their keys made alike where JavaScript takes them as the same (<code>NaN</code> with <code>NaN</code>, <code>1</code> with <code>1.0</code>, objects by identity)</td></tr>
 <tr><td>a thrown value</td><td>one WinterWolf throwable carrying it, so <code>try</code>, <code>catch</code>, <code>finally</code> and the VM's own errors meet, as in Snippy</td></tr>
 </table></div>
 <h3>The harder parts, and how</h3>
 <ul>
-<li><strong>Generators and async functions</strong> on WinterWolf's tasks, as Snippy's generators are; a microtask queue of the runtime's own, emptied after each job of the event loop and before the next, so that the order of <code>then</code>s and <code>await</code>s is JavaScript's to the step.</li>
+<li><strong>Generators and async functions</strong> on WinterWolf's tasks, as Snippy's generators are; the event loop's new microtask queue, emptied after each job of the event loop and before the next, so that the order of <code>then</code>s and <code>await</code>s is JavaScript's to the step.</li>
 <li><strong><code>eval</code> and <code>new Function</code></strong> through the compiler ww carries (as <code>Script</code> compiles at run time): slow, but right, and only the functions that use them pay.</li>
 <li><strong>Regular expressions</strong> in ECMAScript's dialect in <code>src/regex.cpp</code>: its syntax and flags (<code>g i m s u v y d</code>), named groups, lookbehind, <code>\p{...}</code> from WinterWolf's own Unicode data, matched over UTF-16 units where the <code>u</code> and <code>v</code> flags are off.</li>
 <li><strong>Numbers to text</strong> as JavaScript writes them (the shortest that reads back, <code>1e21</code> and up in exponent form, <code>toFixed</code>, <code>toPrecision</code>, <code>toString(radix)</code>).</li>
@@ -170,7 +215,9 @@ td.num, th.num { text-align: right; white-space: nowrap; font-variant-numeric: t
 <tr><td class="part">J3 Built-ins</td><td>Object, Function, Array, String, Number, Boolean, Symbol, Math, JSON, BigInt, the errors, Map, Set, WeakMap, WeakSet, WeakRef, RegExp, Date, Promise with async functions and microtasks, Proxy, Reflect, ArrayBuffer, the typed arrays, DataView, iterator helpers, <code>globalThis</code>.</td><td>test262's <code>built-ins/</code> directories for each, in steps as Snippy's 5.3 went, each step shown.</td></tr>
 <tr><td class="part">J4 Programs and scripts</td><td>Modules (<code>import</code>, <code>export</code>, <code>import()</code>, top-level <code>await</code>); the host functions question 3 chooses; <code>ww build --exe app.js</code>; JSnip scripts through <code>Script</code> with api, gives, safety and limits; JSnip importing WinterWolf libraries.</td><td>test262's module tests; built programs run J2's and J3's tests; a JSnip mod beside the WinterWolf and Snippy ones in <code>tests/scripts_mods.ww</code>'s game.</td></tr>
 <tr><td class="part">J5 Real scripts</td><td>Scripts written for JavaScript, not for this, as found.</td><td>A corpus of about 50 ordinary scripts (algorithms, text, small games' logic, data handling), each the same output as Node's; what fails listed and fixed or written down.</td></tr>
-<tr><td class="part">J6 Speed</td><td>As Snippy's speed plan: direct calls, objects by layout, numbers kept as ints and floats where their types are known.</td><td>A table of timings against Node and against Snippy, measured as the speed plans measure.</td></tr>
+<tr><td class="part">J6 Speed</td><td>As Snippy's speed plan: direct calls, objects by layout, numbers kept as ints and floats where their types are known.</td><td>A table of timings against Node and against Snippy, measured as the speed plans measure; and a page's worth of script (a large library's sources) started in a time measured against Node's.</td></tr>
+<tr><td class="part">J7 Pages</td><td>What a page's scripts expect of a browser that is not the page itself (question 3); host objects, through which what shows the page gives <code>document</code> and the rest; page scripts in WinterWolf's sandbox, their network, storage and timers through the host.</td><td>A page's scripts run against a small page given by a test host, in the sandbox; nothing of the machine reached (the sandbox's own audit); the web platform's tests for the parts given, where they apply.</td></tr>
+<tr><td class="part">J8 The oldest forms</td><td><code>with</code> and Annex B (question 2).</td><td>test262's tests of them.</td></tr>
 </table></div>
 
 <h2 id="js-questions">Questions for the user</h2>
@@ -181,8 +228,7 @@ td.num, th.num { text-align: right; white-space: nowrap; font-variant-numeric: t
 <li><strong>Scripts that mostly work:</strong> as Snippy's aim was, "feed it" ordinary JavaScript and it runs, with test262 as the measure of the language but not a score to chase into every corner.</li>
 <li><strong>A conforming engine:</strong> test262 passed as nearly whole as can be, Annex B and all; much longer, and most of the extra is what ordinary scripts never touch.</li>
 </ul>
-<p><em>Recommended:</em> scripts that mostly work, which is what gave Snippy its shape; the language core still taken to test262 in full, since that is where a wrong answer would surprise a user, and the rare corners written down where left. Also worth saying who writes JSnip: users of a program (mods, as in JadeGate; Snips' scripts), people bringing scripts they have, or both, since it decides questions 3 and 4.</p>
-<div class="verdict"><span class="label">Decide</span><span class="blank"></span></div>
+<div class="verdict decided"><span class="label">Decided</span><span class="note">2026-12-09, the user: "JSnip will mostly be used with web pages I assume (when snips is displaying pages from the web) it can also be used as scripts in the game engine along side ww and snippy and as scripts in snips". Web pages decide it (<a href="#js-where">where JSnip runs</a>): a conforming engine, test262 as nearly whole as can be, since a page's scripts were written for browsers and use the whole language, its oldest corners too; the first parts still aimed at what most pages use, and each part shown before the next.</span></div>
 </section>
 
 <section class="decision">
@@ -192,7 +238,7 @@ td.num, th.num { text-align: right; white-space: nowrap; font-variant-numeric: t
 <li><strong>All but the oldest:</strong> everything of ECMAScript 2025 and sloppy mode (most plain scripts are sloppy, without saying so), <code>eval</code> and <code>new Function</code>; <code>with</code> and Annex B's legacy (HTML-style comments, <code>escape</code>, old regular expression forms) later.</li>
 <li><strong>Strict and modules only:</strong> what modern code is written in; any older script refused.</li>
 </ul>
-<p><em>Recommended:</em> all but the oldest. Sloppy mode is needed for ordinary scripts; <code>with</code> and Annex B are rare in code written in the last ten years and cost the scope work the most.</p>
+<p><em>Recommended:</em> all of it, in order: sloppy mode, <code>eval</code> and <code>new Function</code> in J2 (pages rely on them), <code>with</code> and Annex B in a part of their own after J3. Pages from the web are old as well as new, and Annex B is there because browsers must run them: a browser's script engine has it all, so a page may count on any of it.</p>
 <div class="verdict"><span class="label">Decide</span><span class="blank"></span></div>
 </section>
 
@@ -204,7 +250,7 @@ td.num, th.num { text-align: right; white-space: nowrap; font-variant-numeric: t
 <li><strong>And Node's core for trusted programs:</strong> <code>require</code> and CommonJS, <code>process</code>, <code>fs</code>, <code>path</code>, <code>Buffer</code>, <code>events</code>, so that scripts written for Node run; safe scripts have none of it, as Snippy's have no <code>os</code>.</li>
 <li><strong>The language and <code>console</code> only.</strong></li>
 </ul>
-<p><em>Recommended:</em> the first now and Node's core for trusted programs after (in J4), as Snippy has <code>sys</code>, <code>os</code> and <code>open</code> for trusted programs. No browser page (<code>document</code>, the DOM): that is a browser, not a language.</p>
+<p><em>Recommended</em> (after the user's answer to question 1): what browsers and Node share now, in J4, made from WinterWolf's own pieces; then what a page's scripts expect of a browser that is not the page itself (<code>window</code> as <code>globalThis</code>, <code>atob</code> and <code>btoa</code>, <code>requestAnimationFrame</code>, <code>localStorage</code>, <code>XMLHttpRequest</code>, events and <code>EventTarget</code>, <code>location</code>, <code>navigator</code>), in J7. The page itself (<code>document</code> and the DOM, styles, layout) is whatever shows the page: JSnip gives it a way in (host objects, whose properties and methods the host's WinterWolf code answers) and Snips' page view, or a web plan of its own, fills it. Node's core for trusted programs last, if wanted at all: the three uses the user named need none of it.</p>
 <div class="verdict"><span class="label">Decide</span><span class="blank"></span></div>
 </section>
 
@@ -215,7 +261,7 @@ td.num, th.num { text-align: right; white-space: nowrap; font-variant-numeric: t
 <li><strong>Some:</strong> <code>Intl.NumberFormat</code>, <code>DateTimeFormat</code> and <code>Collator</code> for a few locales, from Unicode's CLDR data.</li>
 <li><strong>All:</strong> ECMA-402 in full and Temporal with the time zone database: tens of megabytes of data inside ww.exe.</li>
 </ul>
-<p><em>Recommended:</em> none at first. Time zones would be WinterWolf's before they are JSnip's (the standard library has none), and that is its own plan if wanted.</p>
+<p><em>Recommended</em> (after question 1): time zones into WinterWolf's standard library early, from the system's database (no data carried in ww.exe), since pages show dates; then <strong>some</strong> Intl, as a WinterWolf library from CLDR data for English and the user's own locale (numbers, dates, plural rules, sorting), since pages call <code>toLocaleString</code> and <code>Intl.NumberFormat</code> often; more locales and Temporal later, as pages come to need them.</p>
 <div class="verdict"><span class="label">Decide</span><span class="blank"></span></div>
 </section>
 
@@ -246,7 +292,18 @@ td.num, th.num { text-align: right; white-space: nowrap; font-variant-numeric: t
 <li><strong>A session of its own</strong> ("JSnip"), as Snippy had, sharing the AMD and the version numbers as the others do.</li>
 <li><strong>This session</strong>, whose plan (the projects' needs) is done.</li>
 </ul>
-<p><em>Recommended:</em> this session for the plan and part 1 while it has the context; a session of its own if JSnip and other work are to go at once.</p>
+<p><em>Recommended:</em> a session of its own, now that the aim is a conforming engine for pages: it is work of a year's scale, like Snippy's, and will run beside the rest; this session hands it the plan.</p>
+<div class="verdict"><span class="label">Decide</span><span class="blank"></span></div>
+</section>
+
+<section class="decision">
+<h3><span class="code">8</span>Lone surrogates in WinterWolf's strings</h3>
+<p>JavaScript's strings may hold half of a surrogate pair, and pages do (a string cut in the middle of an emoji, then joined again). A WinterWolf string cannot.</p>
+<ul>
+<li><strong>Snippy's way, in the standard library:</strong> a lone surrogate kept as a character of U+10F800 up (a private use area no text uses), turned back wherever text leaves (UTF-16, a page, a file), by functions of the standard library that Snippy and JSnip both call.</li>
+<li><strong>WinterWolf's strings hold them:</strong> the string itself may hold U+D800 to U+DFFF, as Java's and JavaScript's do; every place that writes text out (UTF-8, files, the screen) must then decide what to do with one.</li>
+</ul>
+<p><em>Recommended:</em> Snippy's way, in the standard library: it works today, costs nothing where there are none, and keeps every WinterWolf string valid Unicode, which the rest of ww counts on.</p>
 <div class="verdict"><span class="label">Decide</span><span class="blank"></span></div>
 </section>
 
