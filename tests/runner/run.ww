@@ -79,6 +79,26 @@
 //                         Every runner here opens the tunnel where it finds it down and leaves
 //                         it up for the others (the user, 2026-12-09); --tunnel <name> alone
 //                         opens it now, and ends
+//
+// Through the test hub (hub.ww; the user, 2026-12-09: "can we have the test window that lists
+// machines stay open on this computer and all tests run through it, don't close it ever"): where
+// it is turned on, every run here (the console's, the window's --run, --remote) is asked of the
+// hub, a window that stays open, which runs one at a time on this computer and one at a time on
+// each other, in the order asked, and shows each; this runner waits its turn, prints what the run
+// prints and ends with its exit code, as a run of its own would; --report is written as the
+// window's is. The window alone (no --run) brings the hub's window up. A run the hub starts, and
+// what that starts, goes on its own (WW_TEST_HUB=child), as do --no-hold and --snapshot.
+//   --hub on|off          this computer's runs through the hub from now on (it is started), or no
+//                         longer (it ends once nothing runs)
+//   --hub [status]        what the hub runs and holds now, and what waits
+//   --hub show            its window brought up
+//   --hub restart         the hub started again from this runner's code, once nothing runs
+//   --quiet <time> [why]  (last) holds this computer quiet for a timing: no run of the hub's starts
+//                         until the time (20m, 90s, 1h) is up or --quiet off; it waits its turn as
+//                         a run does, and ends once the computer is held. With --remote <name>
+//                         first, that computer's runs held instead
+//   --quiet off           ends the holds this folder asked for
+//
 //   --state <dir>        where this computer keeps its key and the servers it is paired with
 //                         (%LOCALAPPDATA%\WinterWolf\remote-client unless given)
 //
@@ -87,6 +107,7 @@
 import "engine".*
 import "window".*
 import "machines".*
+import "hublink".*
 
 fun usage(why : string) : int {
   try { Program.errors.println("run.ww: $why") } catch (e : IOException) { }
@@ -130,6 +151,9 @@ val logsAsked : List<string> = []
 val sending : List<FilePath> = []   // 0: the port after the server's
 var clientState = stateFolder("remote-client")
 var tunnelName : string? = null
+var hubAsked : string? = null
+var quietAsked : string? = null
+var quietReason = ""
 val tunnelAsked : List<string> = []
 var bad = ""
 
@@ -188,6 +212,16 @@ while (i < arguments.size) {
       for (f in arguments.drop(i + 2)) { logsAsked.add(f) }
       i = arguments.size
     }
+    "--hub" -> {
+      val given = value != "" and !value.startsWith("--")
+      hubAsked = given ? value : "status"
+      if (given) { i += 1 }
+    }
+    "--quiet" -> {
+      quietAsked = value
+      quietReason = arguments.drop(i + 2).join(" ")
+      i = arguments.size
+    }
     "--tunnel" -> {
       tunnelName = value
       for (f in arguments.drop(i + 2)) { tunnelAsked.add(f) }
@@ -211,6 +245,92 @@ if (gcParallel < 0) { bad = "--gc-parallel takes a number from 1" }
 if (!ww.exists()) { bad = "no ww at $ww" }
 if (tests == null or !tests!!.isDirectory()) { bad = "no tests at ${tests ?: "?"}: give --tests" }
 if (bad != "") { exit(usage(bad)) }
+
+// ---- The test hub (hub.ww, hublink.ww) ----
+val runnerFolder = FilePath(command[1]).absolute.parent!!
+val runnerWw = FilePath(command[0]).absolute
+if (hubAsked != null) {
+  try {
+    when (hubAsked!!) {
+      "on" -> {
+        hubFolder().mkdir()
+        FilePath(hubFolder(), "on").writeText("on\n")
+        readyHub(runnerWw, runnerFolder)
+        println("this computer's test runs go through the test hub from now on; its window is up")
+      }
+      "off" -> {
+        FilePath(hubFolder(), "on").deleteIfExists()
+        if (hubAnswers()) { askHub({"update": "", "force": true}) { m -> true } }
+        println("this computer's test runs no longer go through the test hub; it ends once nothing runs")
+      }
+      "show" -> {
+        readyHub(runnerWw, runnerFolder)
+        askHub({"show": true}) { m -> true }
+      }
+      "restart" -> {
+        if (!hubAnswers()) {
+          readyHub(runnerWw, runnerFolder)
+        } else {
+          askHub({"update": stageHub(runnerWw, runnerFolder).text, "force": true}) { m -> println("the hub starts again: ${m["update"]}"); true }
+        }
+      }
+      "status" -> {
+        if (!hubAnswers()) {
+          println("the test hub is not running" + (hubOn() ? " (it is on: the next run starts it)" : " (and is not on here: run.ww --hub on)"))
+        } else {
+          askHub({"status": true}) { m -> println("test hub version ${m["hub"]}, process ${m["pid"]}\n${m["text"]}"); true }
+        }
+      }
+      else -> exit(usage("--hub takes on, off, status, show or restart"))
+    }
+  } catch (e : IOException) {
+    exit(usage("the test hub: ${e.message}"))
+  }
+  exit(0)
+}
+if (quietAsked != null) {
+  if (!hubOn()) { exit(usage("--quiet holds this computer through the test hub, which is not on here (run.ww --hub on)")) }
+  val where = remoteName ?: "here"
+  val here = Program.currentDirectory.absolute.text
+  try {
+    readyHub(runnerWw, runnerFolder)
+    if (quietAsked == "off") {
+      askHub({"quietOff": {"folder": here, "where": where}}) { m -> println("${m["ended"]} quiet hold(s) of this folder ended\n${m["text"]}"); true }
+      exit(0)
+    }
+    val seconds = holdSeconds(quietAsked!!)
+    if (seconds == null) { exit(usage("--quiet takes a time (20m, 90s, 1h) or off")) }
+    if (seconds!! > 4 * 3600) { exit(usage("--quiet holds for 4 hours at most")) }
+    askHub({"quiet": {"seconds": seconds!!, "reason": quietReason == "" ? "a timing" : quietReason, "folder": here, "where": where}}) { m ->
+      if (m["note"] != null) {
+        Program.errors.println("test hub: ${m["note"]}")
+        Program.errors.flush()
+      }
+      if (m["held"] != null) {
+        println("${where == "here" ? "this computer" : where} is held quiet for you until ${m["held"]}: the hub's runs there wait until then, or run.ww --quiet off")
+      }
+      m["held"] != null
+    }
+  } catch (e : IOException) {
+    exit(usage("the test hub: ${e.message}"))
+  }
+  exit(0)
+}
+// A run, through the hub where it is on here; the window alone, the hub's window brought up.
+if (hubOn() and !noHoldAsked and snapshot == null and pairCode == null and logsOf == null and tunnelName == null and sendTo == null and
+    !settingsAsked and buildOut == null) {
+  if (console or runAtOnce or only != null) {
+    exit(runThroughHub(runnerWw, runnerFolder, arguments, remoteName ?: "here"))
+  }
+  try {
+    readyHub(runnerWw, runnerFolder)
+    askHub({"show": true}) { m -> true }
+    println("the test hub's window is up: this computer's runs go through it (run.ww --hub off for the runner's own window)")
+  } catch (e : IOException) {
+    exit(usage("the test hub: ${e.message}"))
+  }
+  exit(0)
+}
 
 // This computer's key, made the first time it is asked for.
 fun clientKeys() : Keys => Keys(FilePath(clientState, "key"), "ww test runner ${System.hostName}")
@@ -431,7 +551,7 @@ if (tests!!.absolute.name == "tests" and dataList.exists()) {
 // One test run at a time on this machine (2026-11-20, after two full suites at once ran it out of
 // memory): a run holds a port on 127.0.0.1 for as long as it lives, which the system lets go of
 // however the run ends, and leaves a line in the temporary folder saying whose run it is.
-const runnerPort = 47533
+// (runnerPort, hublink.ww: 47533)
 val whoseRun = FilePath(Program.environment["TEMP"] ?: Program.environment["TMPDIR"] ?: "/tmp", "ww-test-run.txt")
 var heldPort : ServerSocket? = null
 if (hold) {

@@ -1,0 +1,95 @@
+// The test hub (the user, 2026-12-09: "can we have the test window that lists machines stay open
+// on this computer and all tests run through it, don't close it ever"): turned on, the first run
+// starts it; a run through it prints what the run prints, ends with its exit code and has its
+// report written; a second run waits its turn; a quiet hold keeps runs waiting until it ends; a run
+// whose runner goes away is stopped; turned off, it ends. A hub of its own: its folder in this
+// test's (LOCALAPPDATA), its port and the one-run-at-a-time port others (this test runs within a
+// run), its window hidden.
+// from source only: it starts the runner next to this file
+// windows only: the hub is this computer's window, on Windows
+import "runner/hublink".*
+
+val ww = Process.currentCommand()[0]
+val tests = FilePath(Process.currentCommand()[1]).absolute.parent!!
+val dir = FilePath.createTempDirectory("ww-hub")
+
+// A small checkout: the runner, a check that passes and one that takes a few seconds. (Their lines
+// of what they print are written in two pieces, so that this file is not read as having them.)
+val expects = "// exp" + "ect: "
+val repo = FilePath(dir, "repo")
+FilePath(repo, "tests/runner").mkdir()
+for (f in FilePath(tests, "runner").list()) {
+  if (f.name.endsWith(".ww")) { f.copyTo(FilePath(repo, "tests/runner/${f.name}")) }
+}
+FilePath(repo, "tests/hello.ww").writeText("println(\"hello\")   ${expects}hello\n")
+FilePath(repo, "tests/slow.ww").writeText("val until = clock() + 4.0\nwhile (clock() < until) { }\nprintln(\"slow\")   ${expects}slow\n")
+val runner = FilePath(repo, "tests/runner/run.ww").text
+
+fun freePort() : int {
+  val s = ServerSocket(0, bindAddress = IpAddress.loopback)
+  val p = s.localPort
+  s.close()
+  return p
+}
+val hubAt = freePort()
+val environment : Map<string, string?> = {"LOCALAPPDATA": dir.text, "WW_TEST_HUB": null, "WW_TEST_HUB_PORT": "$hubAt",
+                                          "WW_TEST_RUN_PORT": "${freePort()}", "WW_TEST_HUB_HIDDEN": "1"}
+fun run(arguments : List<string>) : ProcessResult =>
+  Process.run([ww, runner] + arguments, directory = dir, environment = environment, timeout = 180.seconds)
+fun start(arguments : List<string>) : Process =>
+  Process([ww, runner] + arguments, directory = dir, environment = environment, limits = ProcessLimits(processes = 64))
+fun status() : string => run(["--hub"]).output
+fun hubUp() : bool => listensHere(hubAt)
+suspend fun waitFor(what : () -> bool) : bool {
+  val until = clock() + 60.0
+  while (clock() < until) {
+    if (what()) { return true }
+    Thread.sleep(200.milliseconds)
+  }
+  return false
+}
+
+// Not on: said so, and nothing started.
+println(status().trim())                         // expect: the test hub is not running (and is not on here: run.ww --hub on)
+
+// Turned on: it starts.
+val on = run(["--hub", "on"])
+println(on.exitCode, hubUp())                    // expect: 0 true
+println(status().contains("this computer: free"))   // expect: true
+
+// A run through it: what it prints, its exit code, its report.
+val report = FilePath(dir, "report.txt")
+val one = run(["--console", "--only", "hello.ww", "--ways", "script", "--report", report.text])
+println(one.output.trim(), one.exitCode)         // expect: 1 passed, 0 failed 0
+println(one.error.contains("the run starts (run 1"))   // expect: true
+println(report.readText().trim())                // expect: 1 passed, 0 failed
+
+// Two at once: the second waits for the first.
+val first = start(["--console", "--only", "slow.ww", "--ways", "script"])
+println(waitFor { status().contains("this computer: run 2") })   // expect: true
+val second = run(["--console", "--only", "hello.ww", "--ways", "script"])
+println(first.waitFor(), first.output.readText().trim())   // expect: 0 1 passed, 0 failed
+println(second.exitCode, second.error.contains("waiting: 1 before it on this computer"))   // expect: 0 true
+
+// A quiet hold: held at once, shown, and a run waits for it; ended, the run goes.
+val held = run(["--quiet", "5m", "a", "timing"])
+println(held.output.startsWith("this computer is held quiet for you until"))   // expect: true
+println(status().contains("this computer: held quiet until"))   // expect: true
+val waits = start(["--console", "--only", "hello.ww", "--ways", "script"])
+println(waitFor { status().contains("then run 5") })   // expect: true
+println(run(["--quiet", "off"]).output.lines()[0])   // expect: 1 quiet hold(s) of this folder ended
+println(waits.waitFor(), waits.output.readText().trim())   // expect: 0 1 passed, 0 failed
+
+// A runner that goes away: its run stopped.
+val gone = start(["--console", "--only", "slow.ww", "--ways", "script"])
+println(waitFor { status().contains("this computer: run 6") })   // expect: true
+gone.kill()
+println(waitFor { status().contains("this computer: free") })   // expect: true
+println(FilePath(dir, "WinterWolf/test-hub/hub.log").readText().contains("run 6 ended: stopped (the runner that asked for it went away)"))   // expect: true
+
+// Turned off: it ends, and runs go on their own.
+println(run(["--hub", "off"]).exitCode, waitFor { !hubUp() })   // expect: 0 true
+val alone = run(["--console", "--only", "hello.ww", "--ways", "script"])
+println(alone.output.trim(), alone.error.contains("test hub"))   // expect: 1 passed, 0 failed false
+
+try { dir.deleteRecursively() } catch (e : IOException) { }   // the hub's ww may be a moment ending

@@ -1,0 +1,897 @@
+// The test hub (the user, 2026-12-09: "can we have the test window that lists machines stay open
+// on this computer and all tests run through it, don't close it ever"): a window that stays open
+// (its close button minimizes it), through which every test run on this computer goes.
+//
+// run.ww asks it for a run (hublink.ww) and prints what the run prints; the hub runs one at a time
+// on this computer and one at a time on each computer paired with, in the order asked, each as a
+// program of its own: the runner of the checkout that asked (its run.ww), on the console, its
+// checks' states read from its events file as they come and shown in the Runs tab. A quiet hold
+// (run.ww --quiet 20m why) keeps this computer's runs waiting for that long, for a timing; it
+// waits its turn as a run does. The Machines tab is machines.ww's.
+//
+// It is started by the first runner that finds it not there, from a copy of that runner's files
+// and its ww (hublink.ww, stageHub), and takes a newer runner's code once nothing runs.
+//
+//   ww hub.ww            (in a folder stageHub made)
+import Jade.*
+import "engine".*
+import "window".*
+import "machines".*
+import "hublink".*
+
+val folder = hubFolder()
+val runsFolder = FilePath(folder, "runs")
+val programFolder = FilePath(Process.currentCommand()[1]).absolute.parent!!
+val clientState = stateFolder("remote-client")
+val clientKeys = Keys(FilePath(clientState, "key"), "ww test runner ${System.hostName}")
+val whoseRun = FilePath(Program.environment["TEMP"] ?: Program.environment["TMPDIR"] ?: "/tmp", "ww-test-run.txt")
+
+// ---- Its log ----
+val logLock = Lock()
+val logFile = FilePath(folder, "hub.log")
+fun say(text : string) {
+  logLock.useKey {
+    try { logFile.appendText("${Instant.now().toString()[0..<19]} $text\n") } catch (e : IOException) { }
+  }
+}
+Program.onUncaughtError = { e -> say("an error nobody caught: $e") }
+
+// ---- Listening first: a second hub, started by two runners at once, ends here ----
+suspend fun listen() : ServerSocket? {
+  // Tried again for 15 s: an older hub letting go of the port as it hands over.
+  val until = clock() + 15.0
+  while (true) {
+    try {
+      return ServerSocket(hubPort, bindAddress = IpAddress.loopback)
+    } catch (e : IOException) {
+      if (clock() >= until) { return null }
+      Thread.sleep(250.milliseconds)
+    }
+  }
+}
+val listener = listen()
+if (listener == null) {
+  say("another hub has the port: this one ends")
+  exit(0)
+}
+say("started, version $hubVersion, from $programFolder")
+// The folders older hubs ran from, let go of where nothing has them open.
+try {
+  for (f in FilePath(folder, "programs").list()) {
+    if (f.isDirectory() and f.absolute != programFolder) {
+      try { f.deleteRecursively() } catch (e : IOException) { }
+    }
+  }
+} catch (e : IOException) { }
+
+// ---- What it holds ----
+
+// A run or a quiet hold, asked of it: `where` is "here" or the name of a computer paired with.
+class Entry(val id : int, val where : string, val folder : string, val quiet : bool) {
+  var ww = ""
+  var runner = ""
+  var arguments : List<string> = []
+  var environment : Map<string, string?> = {:}
+  var reason = ""                 // a hold's
+  var seconds = 0                 // a hold's length
+  var state = "queued"            // queued, running, holding, passed, failed, stopped, ended
+  var why = ""                    // what it waits for, or how it ended
+  var asked = Instant.now()
+  var started : Instant? = null
+  var ended : Instant? = null
+  var until : Instant? = null     // a hold's end
+  var exit : int? = null
+  var process : Process? = null
+  var report : FilePath? = null   // where the runner asked for its report written
+  var events : FilePath? = null
+  var live : FilePath? = null
+  var eventsRead = 0
+  var liveRead = 0
+  val output = StringBuilder()
+  val liveLines = StringBuilder()
+  val items : List<Item> = []
+  val byName : Map<string, Item> = {:}
+  var changed = true              // its checks or output, since the window last looked
+  val touched : Set<string> = setOf()   // the checks told of since the window last looked
+  // The runner that asked, while it waits: what it is told.
+  var tell : ((Map<string, any?>) -> unit)? = null
+  var stopAsked = false
+
+  val active : bool
+    get() => state == "running" or state == "holding"
+  val done : bool
+    get() => !active and state != "queued"
+
+  // What it is, for a person.
+  fun what() : string {
+    if (quiet) { return "quiet hold: $reason" }
+    val shown = arguments.filter { it != "--console" and it != "--run" }
+    return shown.isEmpty() ? "the suite" : shown.join(" ")
+  }
+}
+
+val hub = Lock()
+val entries : List<Entry> = []
+var nextId = 1
+var pendingUpdate : string? = null
+var dirty = true
+
+// The runs kept from before this hub started: their facts, output and events, read back.
+fun loadKept() {
+  try {
+    if (!runsFolder.isDirectory()) { return }
+    val kept = runsFolder.list().filter { it.isDirectory() and (it.name.toIntOrNull() ?: 0) > 0 }.sortedBy { it.name.toInt() }.toList()
+    // The last 200 kept, the rest let go of.
+    while (kept.size > 200) {
+      val old = kept.removeFirst()
+      try { old.deleteRecursively() } catch (e : IOException) { }
+    }
+    for (f in kept) {
+      try {
+        val m = readJson(FilePath(f, "entry.json").readText()) as Map<string, any?>
+        val e = Entry(f.name.toInt(), m["where"] as string, m["folder"] as string, m["quiet"] as bool)
+        e.arguments = (m["arguments"] as List<any?>).map { it as string }.toList()
+        e.reason = (m["reason"] ?: "") as string
+        e.state = m["state"] as string
+        if (e.state == "queued" or e.active) { e.state = "ended" }
+        e.why = (m["why"] ?: "") as string
+        e.asked = Instant.parse(m["asked"] as string)
+        if (m["started"] != null) { e.started = Instant.parse(m["started"] as string) }
+        if (m["ended"] != null) { e.ended = Instant.parse(m["ended"] as string) }
+        e.exit = (m["exit"] as Number?)?.toInt()
+        val out = FilePath(f, "output.txt")
+        if (out.exists()) { e.output.append(out.readText()) }
+        val ev = FilePath(f, "events.txt")
+        if (ev.exists()) { e.events = ev }
+        val lv = FilePath(f, "live.txt")
+        if (lv.exists()) { e.live = lv }
+        entries.add(e)
+        nextId = Math.max(nextId, e.id + 1)
+      } catch (e2 : Exception) { }
+    }
+  } catch (e : IOException) { }
+}
+loadKept()
+
+fun entryFolder(e : Entry) : FilePath => FilePath(runsFolder, "${e.id}")
+fun keepEntry(e : Entry) {
+  try {
+    val f = entryFolder(e)
+    f.mkdir()
+    FilePath(f, "entry.json").writeText(Json.write({"where": e.where, "folder": e.folder, "quiet": e.quiet, "arguments": e.arguments,
+                                                    "reason": e.reason, "state": e.state, "why": e.why, "asked": e.asked.toString(),
+                                                    "started": e.started?.toString(), "ended": e.ended?.toString(), "exit": e.exit}))
+  } catch (e2 : IOException) { say("run ${e.id} not kept: ${e2.message}") }
+}
+
+fun clockText(t : Instant?) : string {
+  if (t == null) { return "" }
+  return t!!.toLocalDateTime().toString()[11..<16]
+}
+
+// ---- The checks of a run, from its events file ----
+
+// The lines added to `file` since `from`, and where they end.
+fun newLines(file : FilePath?, from : int) : Pair<List<string>, int> {
+  if (file == null or !file!!.exists()) { return Pair([], from) }
+  var text = ""
+  try { text = file!!.readText() } catch (e : IOException) { return Pair([], from) }
+  if (text.size < from) { return Pair([], 0) }
+  val end = text.lastIndexOf("\n")
+  if (end + 1 <= from) { return Pair([], from) }
+  return Pair(text[from..<end + 1].split("\n").map { it.endsWith("\r") ? it.dropLast(1) : it }.filter { it != "" }.toList(), end + 1)
+}
+
+fun kindOf(name : string) : Kind => name.endsWith(".ww") and !name.contains("/") and !name.contains(" ") ? Kind.file : Kind.whole
+
+// Its checks brought up to what its events file says now.
+fun readEvents(e : Entry) {
+  val (lines, at) = newLines(e.events, e.eventsRead)
+  e.eventsRead = at
+  for (line in lines) {
+    try {
+      val m = readJson(line) as Map<string, any?>
+      val name = m["name"] as string
+      var item = e.byName[name]
+      if (item == null) {
+        item = Item(kindOf(name), name, null)
+        e.byName[name] = item!!
+        e.items.add(item!!)
+      }
+      val status = Status.entries.firstOrNull { it.name == m["status"] } ?: Status.waiting
+      if (status == Status.running and item!!.status != Status.running) { item!!.started = clock() }
+      item!!.status = status
+      item!!.results.clear()
+      for ((k, v) in m["results"] as Map<string, any?>) { item!!.results[k] = v as string }
+      item!!.running.clear()
+      for (r in m["running"] as List<any?>) { item!!.running.add(r as string) }
+      item!!.seconds = (m["seconds"] as Number).toFloat()
+      item!!.note = m["note"] as string
+      item!!.measured = m["measured"] as string
+      hub.useKey { e.touched.add(name) }
+      e.changed = true
+    } catch (x : Exception) { }
+  }
+  val (more, at2) = newLines(e.live, e.liveRead)
+  e.liveRead = at2
+  for (l in more) {
+    e.liveLines.append(l + "\n")
+    e.changed = true
+  }
+}
+
+// ---- The queue ----
+
+// What holds a computer now: the entry running or holding there.
+fun activeAt(where : string) : Entry? => entries.firstOrNull { it.where == where and it.active }
+
+// Whose run holds this computer outside the hub (a runner of a checkout from before the hub, or
+// one turned off it), or null.
+fun outsideRun() : string? {
+  if (!listensHere(runnerPort)) { return null }
+  var who = "a test run outside the hub"
+  try { who = whoseRun.readText().trim() } catch (e : IOException) { }
+  return who
+}
+
+// Each computer's next entry started where nothing holds it. Called after any change.
+fun pump() {
+  val starting : List<Entry> = []
+  hub.useKey {
+    val busy : Set<string> = setOf()
+    for (e in entries) { if (e.active) { busy.add(e.where) } }
+    var outside : string? = null
+    var outsideAsked = false
+    for (e in entries) {
+      if (e.state != "queued" or e.where in busy) { continue }
+      busy.add(e.where)
+      if (e.where == "here" and !e.quiet) {
+        if (!outsideAsked) {
+          outside = outsideRun()
+          outsideAsked = true
+        }
+        if (outside != null) {
+          val why = "waiting for $outside"
+          if (e.why != why) {
+            e.why = why
+            e.tell?.invoke({"note": why})
+            dirty = true
+          }
+          continue
+        }
+      }
+      e.state = e.quiet ? "holding" : "running"
+      e.started = Instant.now()
+      e.why = ""
+      starting.add(e)
+    }
+    // Where each that waits is in line, told where it changed.
+    val ahead : Map<string, int> = {:}
+    for (e in entries) {
+      if (e.active) { ahead[e.where] = (ahead[e.where] ?: 0) + 1 }
+      if (e.state == "queued") {
+        val n = ahead[e.where] ?: 0
+        val holder = activeAt(e.where)
+        val why = e.why.startsWith("waiting for") ? e.why :
+                  holder != null and holder!!.quiet ? "waiting: ${e.where == "here" ? "this computer" : e.where} is held quiet (${holder!!.reason}) until ${clockText(holder!!.until)}" :
+                  "waiting: $n before it on ${e.where == "here" ? "this computer" : e.where}"
+        if (e.why != why) {
+          e.why = why
+          e.tell?.invoke({"note": why})
+          dirty = true
+        }
+        ahead[e.where] = n + 1
+      }
+    }
+  }
+  for (e in starting) {
+    dirty = true
+    if (e.quiet) {
+      e.until = Instant.now() + e.seconds.seconds
+      say("quiet hold ${e.id} for ${e.folder}: ${e.reason}, until ${clockText(e.until)}")
+      keepEntry(e)
+      e.tell?.invoke({"held": clockText(e.until), "until": e.until.toString()})
+      e.tell = null
+    } else {
+      thread(daemon = true) { runEntry(e) }
+    }
+  }
+  if (pendingUpdate != null and entries.none { it.active or it.state == "queued" }) { handOver() }
+}
+
+// A hold ended: its time up, or asked to (run.ww --quiet off).
+fun endHold(e : Entry, why : string) {
+  e.state = "ended"
+  e.why = why
+  e.ended = Instant.now()
+  say("quiet hold ${e.id} ended: $why")
+  keepEntry(e)
+  dirty = true
+}
+
+// The runner's arguments for the run here: on the console, its events and live lines in files the
+// hub reads (those the runner asked for, where it asked), its report written by the hub.
+fun childArguments(e : Entry) : List<string> {
+  val out : List<string> = []
+  var j = 0
+  val a = e.arguments
+  while (j < a.size) {
+    val x = a[j]
+    val value = j + 1 < a.size ? a[j + 1] : ""
+    when (x) {
+      "--run", "--console" -> { }
+      "--close-after" -> j += 1
+      "--report" -> {
+        e.report = FilePath(value)
+        j += 1
+      }
+      "--events" -> {
+        e.events = FilePath(value)
+        out.addAll([x, value])
+        j += 1
+      }
+      "--live" -> {
+        e.live = FilePath(value)
+        out.addAll([x, value])
+        j += 1
+      }
+      else -> out.add(x)
+    }
+    j += 1
+  }
+  out.add("--console")
+  val f = entryFolder(e)
+  if (e.events == null) {
+    e.events = FilePath(f, "events.txt")
+    out.addAll(["--events", e.events!!.text])
+  }
+  if (e.live == null) {
+    e.live = FilePath(f, "live.txt")
+    out.addAll(["--live", e.live!!.text])
+  }
+  return out
+}
+
+suspend fun runEntry(e : Entry) {
+  val f = entryFolder(e)
+  try {
+    f.mkdir()
+    val arguments = childArguments(e)
+    for (file in [e.events!!, e.live!!]) {
+      try { file.writeText("") } catch (x : IOException) { }
+    }
+    keepEntry(e)
+    // The runner's own WW_ variables, none of the hub's; and that it is the hub's.
+    val environment : Map<string, string?> = {:}
+    for (k in Program.environment.names) {
+      if (k.upper().startsWith("WW_")) { environment[k] = null }
+    }
+    for ((k, v) in e.environment) { environment[k] = v }
+    environment["WW_TEST_HUB"] = "child"
+    say("run ${e.id} starts on ${e.where} for ${e.folder}: ${arguments.join(" ")}")
+    e.tell?.invoke({"note": "the run starts (run ${e.id} in the test hub's window)"})
+    // Ended with the hub, however it ends (a tree started with limits is).
+    val p = Process([e.ww, e.runner] + arguments, directory = e.folder, environment = environment,
+                    input = Stream.discard, limits = ProcessLimits(processes = 2000))
+    e.process = p
+    if (e.stopAsked) { p.kill() }
+    val outLines = thread {
+      while (true) {
+        val line = p.output.readLine() ?: break
+        hub.useKey { e.output.append(line!! + "\n") }
+        e.tell?.invoke({"out": line!!})
+        e.changed = true
+      }
+    }
+    val errLines = thread {
+      while (true) {
+        val line = p.error.readLine() ?: break
+        hub.useKey { e.output.append(line!! + "\n") }
+        e.tell?.invoke({"err": line!!})
+        e.changed = true
+      }
+    }
+    var code : int? = null
+    while (code == null) {
+      code = p.waitFor(250.milliseconds)
+      readEvents(e)
+    }
+    try { outLines.get() } catch (x : Exception) { }
+    try { errLines.get() } catch (x : Exception) { }
+    readEvents(e)
+    e.exit = code
+    e.state = e.stopAsked ? "stopped" : code == 0 ? "passed" : code == 1 ? "failed" : "ended"
+    if (e.state == "ended") { e.why = "exit code $code" }
+    // The report, as the window's run writes it: whole, moved into place.
+    val report = e.report
+    if (report != null) {
+      try {
+        val part = FilePath("${report!!}.part")
+        part.writeText(e.output.toString())
+        part.moveTo(report!!, overwrite = true)
+      } catch (x : IOException) {
+        e.tell?.invoke({"err": "the report could not be written to $report: ${x.message}"})
+      }
+    }
+  } catch (x : Exception) {
+    e.state = "ended"
+    e.why = "it could not be run: ${x.message}"
+    e.output.append("the test hub could not run it: ${x.message}\n")
+    e.tell?.invoke({"err": "the test hub could not run it: ${x.message}"})
+    e.exit = 3
+  }
+  e.ended = Instant.now()
+  e.process = null
+  try { FilePath(f, "output.txt").writeText(e.output.toString()) } catch (x : IOException) { }
+  // The events and live lines kept with it, where the runner asked for them elsewhere.
+  for (pair in [Pair(e.events, "events.txt"), Pair(e.live, "live.txt")]) {
+    val from = pair.first
+    if (from != null and from!!.absolute.parent != f.absolute) {
+      try { from!!.copyTo(FilePath(f, pair.second), overwrite = true) } catch (x : IOException) { }
+    }
+  }
+  keepEntry(e)
+  say("run ${e.id} ended: ${e.state}${e.why != "" ? " (${e.why})" : ""}")
+  e.tell?.invoke({"done": true, "exit": e.exit ?: 3})
+  e.tell = null
+  e.changed = true
+  dirty = true
+  pump()
+}
+
+// Stops a run, or takes a waiting one out of the line.
+fun stopEntry(e : Entry, why : string) {
+  if (e.quiet) {
+    if (e.state == "holding") { endHold(e, why) }
+    else if (e.state == "queued") { endHold(e, why) }
+    pump()
+    return
+  }
+  if (e.state == "queued") {
+    e.state = "stopped"
+    e.why = why
+    e.ended = Instant.now()
+    keepEntry(e)
+    e.tell?.invoke({"note": "taken out of the line: $why"})
+    e.tell?.invoke({"done": true, "exit": 3})
+    e.tell = null
+    dirty = true
+    pump()
+    return
+  }
+  if (e.state == "running") {
+    e.stopAsked = true
+    e.why = why
+    say("run ${e.id} stopped: $why")
+    e.process?.kill()
+  }
+}
+
+// ---- Handing over to a newer hub ----
+fun handOver() {
+  val to = pendingUpdate ?: return
+  pendingUpdate = null
+  try { listener!!.close() } catch (e : IOException) { }
+  // Turned off (run.ww --hub off): it ends, and no other takes over.
+  if (to == "") {
+    say("turned off: it ends")
+    exit(0)
+  }
+  say("hands over to $to")
+  val environment : Map<string, string?> = {:}
+  for (k in Program.environment.names) {
+    if (k.upper().startsWith("WW_") and k !in hubTestVariables) { environment[k] = null }
+  }
+  try {
+    Process([FilePath(to, "ww.exe").text, FilePath(to, "hub.ww").text], directory = FilePath(to), environment = environment,
+            input = Stream.discard, output = FilePath(to, "output.txt"), error = Stream.toOutput)
+  } catch (e : IOException) {
+    say("the newer hub could not be started: ${e.message}")
+  }
+  exit(0)
+}
+
+// ---- What runners ask ----
+
+fun hubStatusText() : string {
+  val lines : List<string> = []
+  hub.useKey {
+    val places = (["here"] + entries.map { it.where }).distinct()
+    for (w in places) {
+      val a = activeAt(w)
+      val name = w == "here" ? "this computer" : w
+      if (a == null) {
+        val outside = w == "here" ? outsideRun() : null
+        lines.add("$name: " + (outside != null ? "running $outside" : "free"))
+      } else if (a!!.quiet) {
+        lines.add("$name: held quiet until ${clockText(a!!.until)} (${a!!.reason}, from ${a!!.folder})")
+      } else {
+        val done = a!!.items.count { it.status == Status.passed or it.status == Status.failed or it.status == Status.skipped }
+        val failed = a!!.items.count { it.status == Status.failed }
+        lines.add("$name: run ${a!!.id} for ${a!!.folder}, $done of ${a!!.items.size} checks done, $failed failed, since ${clockText(a!!.started)}: ${a!!.what()}")
+      }
+      for (q in entries.filter { it.where == w and it.state == "queued" }) {
+        lines.add("  then ${q.quiet ? "quiet hold" : "run"} ${q.id} for ${q.folder}: ${q.what()}")
+      }
+    }
+  }
+  return lines.join("\n")
+}
+
+var showWindow : () -> unit = {}
+
+suspend fun serve(s : Socket) {
+  val sending = Lock()
+  fun send(m : Map<string, any?>) {
+    sending.useKey {
+      try {
+        s.writer.println(Json.write(m))
+        s.writer.flush()
+      } catch (e : IOException) { }
+    }
+  }
+  try {
+    val line = s.reader.readLine() ?: return
+    val asked = readJson(line!!) as Map<string, any?>
+    if (asked["status"] != null) {
+      send({"hub": hubVersion, "pid": Process.currentPid(), "text": hubStatusText()})
+    } else if (asked["snapshot"] != null) {
+      // A picture of the window, saved where asked (the hub's test, and a look at it from a session).
+      val done = Atomic("")
+      EventLoop.post {
+        try {
+          refreshWindow()
+          val h = window.handle as WindowHost
+          h.frame()
+          h.snapshot().save(FilePath(asked["snapshot"] as string))
+          done.set("saved")
+        } catch (x : Exception) {
+          done.set("not saved: ${x.message}")
+        }
+      }
+      val until = clock() + 20.0
+      while (done.get() == "" and clock() < until) { Thread.sleep(50.milliseconds) }
+      send({"snapshot": done.get() == "" ? "not saved: the window did not answer" : done.get()})
+    } else if (asked["choose"] != null) {
+      // A run chosen in the window, and a filter for its checks (for a picture).
+      val id = (asked["choose"] as Number).toInt()
+      EventLoop.post {
+        val at = shownEntries.indexOfFirst { it.id == id }
+        hubRunsTable.selected = at
+        chosen = at >= 0 ? shownEntries[at] : null
+        chosenItem = null
+        shownItems = []
+        if (chosen != null) { chosen!!.changed = true }
+        if (asked["filter"] != null) { filterBox.show((asked["filter"] as Number).toInt()) }
+        dirty = true
+      }
+      send({"chosen": id})
+    } else if (asked["show"] != null) {
+      EventLoop.post { showWindow() }
+      send({"shown": true})
+    } else if (asked["update"] != null) {
+      val to = (asked["to"] as Number?)?.toInt() ?: 0
+      if (to > hubVersion or asked["force"] == true) {
+        pendingUpdate = asked["update"] as string
+        val busy = hub.useKey { entries.any { it.active or it.state == "queued" } }
+        send({"update": busy ? "once nothing runs" : "now"})
+        pump()
+      } else {
+        send({"update": "not newer"})
+      }
+    } else if (asked["quietOff"] != null) {
+      val m = asked["quietOff"] as Map<string, any?>
+      val ended : List<Entry> = []
+      hub.useKey {
+        for (e in entries) {
+          if (e.quiet and (e.state == "holding" or e.state == "queued") and e.folder == m["folder"] and e.where == m["where"]) { ended.add(e) }
+        }
+      }
+      for (e in ended) { stopEntry(e, "ended by run.ww --quiet off") }
+      send({"ended": ended.size, "text": hubStatusText()})
+    } else if (asked["quiet"] != null or asked["run"] != null) {
+      val quiet = asked["quiet"] != null
+      val m = (quiet ? asked["quiet"] : asked["run"]) as Map<string, any?>
+      val e = hub.useKey {
+        val made = Entry(nextId, m["where"] as string, m["folder"] as string, quiet)
+        nextId += 1
+        made
+      }
+      if (quiet) {
+        e.reason = m["reason"] as string
+        e.seconds = (m["seconds"] as Number).toInt()
+      } else {
+        e.ww = m["ww"] as string
+        e.runner = m["runner"] as string
+        e.arguments = (m["arguments"] as List<any?>).map { it as string }.toList()
+        for ((k, v) in m["environment"] as Map<string, any?>) { e.environment[k] = v as string? }
+      }
+      val finished = Atomic(false)
+      e.tell = { message ->
+        send(message)
+        if (message["done"] != null or message["held"] != null) { finished.set(true) }
+      }
+      hub.useKey { entries.add(e) }
+      say("${quiet ? "quiet hold" : "run"} ${e.id} asked on ${e.where} by ${e.folder}: ${e.what()}")
+      dirty = true
+      pump()
+      // Until it is done (a run) or held (a hold): the runner gone first, it is stopped.
+      try {
+        while (!finished.get()) {
+          val more = s.reader.readLine()
+          if (more == null) { break }
+        }
+      } catch (x : IOException) { }
+      if (!finished.get()) {
+        e.tell = null
+        stopEntry(e, "the runner that asked for it went away")
+      }
+    } else {
+      send({"refused": "not something the test hub is asked"})
+    }
+  } catch (e : Exception) {
+    say("a request not taken: ${e.message}")
+  } finally {
+    try { s.close() } catch (e : IOException) { }
+  }
+}
+
+thread(daemon = true) {
+  while (!listener!!.isClosed) {
+    try {
+      val s = listener!!.accept()
+      thread(daemon = true) { serve(s) }
+    } catch (e : Exception) {
+      if (!listener!!.isClosed) { say("a connection not taken: ${e.message}") }
+    }
+  }
+}
+
+// Each second: holds whose time is up ended, and a computer let go of outside the hub noticed.
+thread(daemon = true) {
+  while (true) {
+    Thread.sleep(1.seconds)
+    val now = Instant.now()
+    val over = hub.useKey { entries.filter { it.state == "holding" and it.until != null and it.until!! <= now }.toList() }
+    for (e in over) { endHold(e, "its time was up") }
+    pump()
+  }
+}
+
+// ---- The window ----
+
+val hubRunColumns = ["Run", "Where", "Asked by", "What", "State", "Asked", "Took"]
+fun tookText(e : Entry) : string {
+  val from = e.started ?: return ""
+  val to = e.ended ?: Instant.now()
+  val s = (to - from!!).inWholeMilliseconds / 1000
+  return s < 60 ? "$s s" : s < 3600 ? "${s / 60} min ${s % 60} s" : "${s / 3600} h ${(s % 3600) / 60} min"
+}
+fun stateText(e : Entry) : string {
+  if (e.quiet) {
+    return e.state == "holding" ? "quiet until ${clockText(e.until)}" : e.state == "queued" ? "waiting" : "ended"
+  }
+  if (e.state == "running") {
+    val done = e.items.count { it.status == Status.passed or it.status == Status.failed or it.status == Status.skipped }
+    val failed = e.items.count { it.status == Status.failed }
+    return "running: $done of ${e.items.size}" + (failed > 0 ? ", $failed FAILED" : "")
+  }
+  return when (e.state) {
+    "queued" -> "waiting"
+    "passed" -> "passed"
+    "failed" -> "FAILED"
+    "stopped" -> "stopped"
+    else -> e.why != "" ? e.why : e.state
+  }
+}
+fun shortFolder(path : string) : string {
+  val parts = path.replace("\\", "/").split("/").filter { it != "" }
+  return parts.size <= 2 ? path : "…/" + parts.takeLast(2).join("/")
+}
+fun hubRowOf(e : Entry) : List<string> =>
+  ["${e.id}", e.where == "here" ? "this computer" : e.where, shortFolder(e.folder), e.what(), stateText(e), clockText(e.asked), tookText(e)]
+
+var shownEntries : List<Entry> = []
+var chosen : Entry? = null
+var chosenItem : Item? = null
+var shownItems : List<Item> = []
+val shownRowOf : Map<string, int> = {:}   // where each check shown is in the table
+
+val placeLabel = Label("")
+val hubRunsTable = Table(hubRunColumns, [])
+val checksTable = Table(columnNames, [])
+val checksComponent = Component(checksTable)
+val filterBox = ComboBox(filterNames, 0)
+val detailModel = SharedTextModel("")
+val detail = TextArea(detailModel)
+detail.readOnly = true
+detail.wrap = true
+
+// The chosen run's text: its output and live lines, or the chosen check's.
+fun detailText() : string {
+  val c = chosen ?: return "Choose a run to see its checks and what it printed."
+  val item = chosenItem
+  if (item != null) { return detailOf(item!!) }
+  val head = "Run ${c.id} on ${c.where == "here" ? "this computer" : c.where}, asked by ${c.folder}\n${c.quiet ? "quiet hold: ${c.reason}" : "run.ww " + c.arguments.join(" ")}\n" +
+             "${stateText(c)}${c.why != "" and !c.why.startsWith("exit") ? " — ${c.why}" : ""}"
+  val out = hub.useKey { c.output.toString() }
+  val live = hub.useKey { c.liveLines.toString() }
+  return head + (live != "" ? "\n\nAs it went:\n$live" : "") + (out != "" ? "\n\nWhat it printed:\n$out" : "")
+}
+
+fun refreshWindow() {
+  // This computer and each other, a line.
+  val places : List<string> = []
+  hub.useKey {
+    val a = activeAt("here")
+    val outside = a == null ? outsideRun() : null
+    places.add("This computer: " + (a == null ? (outside != null ? "running $outside" : "free") :
+                                   a!!.quiet ? "held quiet until ${clockText(a!!.until)} — ${a!!.reason}" : "run ${a!!.id}, ${stateText(a!!)}"))
+    val waiting = entries.count { it.state == "queued" }
+    if (waiting > 0) { places.add("$waiting waiting") }
+  }
+  val placeText = places.join("    ")
+  if (placeLabel.text != placeText) { placeLabel.text = placeText }
+  val now = hub.useKey { entries.reversed().take(300).toList() }
+  val rows = now.map { hubRowOf(it) }
+  if (now.size != shownEntries.size or now.indices.any { now[it] !== shownEntries[it] }) {
+    shownEntries = now
+    hubRunsTable.setRows(rows)
+    hubRunsTable.selected = chosen == null ? -1 : now.indexOf(chosen!!)
+  } else {
+    var any = false
+    for (r in 0 ..< rows.size) {
+      for (c in 0 ..< rows[r].size) {
+        if (hubRunsTable.rows[r][c] != rows[r][c]) {
+          hubRunsTable.rows[r][c] = rows[r][c]
+          any = true
+        }
+      }
+    }
+    if (any) { Component(hubRunsTable).invalidate() }
+  }
+  val c = chosen
+  if (c != null) {
+    if (c!!.done and c!!.items.isEmpty() and c!!.events != null and c!!.eventsRead == 0) { readEvents(c!!) }
+    val filter = Math.max(0, filterBox.selected)
+    val items = c!!.items.filter { filterLets(filter, it, setOf()) }.toList()
+    val told : List<string> = hub.useKey {
+      val t = c!!.touched.toList()
+      c!!.touched.clear()
+      t
+    }
+    if (items.size != shownItems.size or items.indices.any { items[it] !== shownItems[it] }) {
+      shownItems = items
+      checksTable.setRows(items.map { rowOf(it) })
+      shownRowOf.clear()
+      for (r in 0 ..< items.size) { shownRowOf[items[r].name] = r }
+      checksTable.selected = chosenItem == null ? -1 : items.indexOf(chosenItem!!)
+    } else if (c!!.changed or c!!.state == "running") {
+      // Only the rows of the checks told of, and of those running, whose times move: a full
+      // suite's 3,000 made again four times a second made the window slow to answer (2026-12-09).
+      val again : Set<int> = setOf()
+      for (name in told) {
+        val r = shownRowOf[name]
+        if (r != null) { again.add(r!!) }
+      }
+      for (r in 0 ..< items.size) { if (items[r].status == Status.running) { again.add(r) } }
+      var any = false
+      for (r in again) {
+        val cells = rowOf(items[r])
+        for (k in 0 ..< cells.size) {
+          if (checksTable.rows[r][k] != cells[k]) {
+            checksTable.rows[r][k] = cells[k]
+            any = true
+          }
+        }
+      }
+      if (any) {
+        checksTable.maxColumnWidth = checksTable.maxColumnWidth
+        checksComponent.invalidate()
+      }
+    }
+    c!!.changed = false
+  } else if (shownItems.isNotEmpty()) {
+    shownItems = []
+    checksTable.setRows([])
+  }
+  val text = detailText()
+  if (text != detailModel.text) { detailModel.setText(text) }
+}
+
+hubRunsTable.onSelect = { r ->
+  val e = r >= 0 and r < shownEntries.size ? shownEntries[r] : null
+  if (e !== chosen) {
+    chosen = e
+    chosenItem = null
+    shownItems = []
+    checksTable.setRows([])
+    if (e != null) { e!!.changed = true }
+    refreshWindow()
+  }
+}
+// Shown at once on a click, not at the next quarter second.
+checksTable.onSelect = { r ->
+  chosenItem = r >= 0 and r < shownItems.size ? shownItems[r] : null
+  refreshWindow()
+}
+filterBox.onSelect = { refreshWindow() }
+
+val stopButton = button("Stop chosen") {
+  val e = chosen
+  if (e != null and !e!!.done) { stopEntry(e!!, "stopped in the test hub's window") }
+}
+val againButton = button("Run again") {
+  val e = chosen
+  if (e != null and !e!!.quiet and e!!.ww != "") {
+    val again = hub.useKey {
+      val made = Entry(nextId, e!!.where, e!!.folder, false)
+      nextId += 1
+      made.ww = e!!.ww
+      made.runner = e!!.runner
+      made.arguments = e!!.arguments.filter { it != "--report" }.toList()
+      made.environment = e!!.environment
+      entries.add(made)
+      made
+    }
+    say("run ${again.id} asked again from the window, as run ${e!!.id}")
+    pump()
+  }
+}
+val summaryButton = button("Whole run") {
+  chosenItem = null
+  checksTable.selected = -1
+  dirty = true
+}
+
+val runsTab = grid {
+  insets = Insets(10, 10, 10, 10)
+  vgap = 8
+  row {
+    cell(grid {
+      hgap = 8
+      row {
+        cell(stopButton)
+        cell(againButton)
+        cell(summaryButton)
+        cell(label("  Checks:"))
+        cell(Component(filterBox).preferredSize(Size(160, 26)))
+        cell(Component(placeLabel), fill = Fill.horizontal, weightX = 1.0)
+      }
+    }, fill = Fill.horizontal, weightX = 1.0)
+  }
+  row {
+    cell(split(scroll(Component(hubRunsTable)), split(scroll(checksComponent), scroll(Component(detail)), ratio = 0.5), vertical = true, ratio = 0.3),
+         fill = Fill.both, weightX = 1.0, weightY = 1.0)
+  }
+}
+
+// Hidden for a test of the hub (WW_TEST_HUB_HIDDEN), and ended after 10 minutes whatever happens,
+// so that a test that failed part way leaves no hub of its own behind.
+if ((Program.environment["WW_TEST_HUB_HIDDEN"] ?: "") != "") {
+  Jade.windowOpener = HiddenWindowOpener()
+  thread(daemon = true) {
+    Thread.sleep(10.minutes)
+    say("a test's hub: its 10 minutes are up")
+    exit(0)
+  }
+}
+val window = Window(Component(Tabs([Pair("Runs", runsTab), Pair("Machines", machinesTab(clientState, clientKeys))])),
+                    title = "WinterWolf test hub — ${System.hostName}", initialWidth = 1200, initialHeight = 860)
+showWindow = {
+  window.show()
+  window.toFront()
+}
+window.show()
+// Never closed (the user, 2026-12-09: "don't close it ever"): its close button makes it a button
+// on the taskbar. Set on the system's window itself, as Window takes no say over its close button.
+val host = window.handle
+if (host is WindowHost) { host.native.onCloseRequest = { window.minimize() } }
+EventLoop.every(250.milliseconds) {
+  val running = hub.useKey { entries.any { it.state == "running" } }
+  if (dirty or running or (chosen?.changed ?: false)) {
+    dirty = false
+    refreshWindow()
+  }
+}
+refreshWindow()

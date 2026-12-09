@@ -347,7 +347,33 @@ fun changeSettings(wire : Wire, who : string, asked : view Map<string, any?>) th
   }
   say("$who: settings now parallel $p, gc-parallel $g, memory $m GB, keep-store $k GB${on ? ", started at sign-in" : ""}")
   wire.sendJson({"settings": {"parallel": p, "gcParallel": g, "memory": m, "keepStore": k, "atSignIn": startsAtSignIn()},
-                 "machine": machineStats()})
+                 "machine": machineStatsNow()})
+}
+
+// The facts kept from the last time they were found, for 20 s: finding them starts PowerShell on
+// Windows, about 2.5 s (the user, 2026-12-09: the Machines tab "is slow to respond"). Kept fresh
+// while a runner's Machines tab watches (each status request) and nothing runs here; asked while
+// a run goes, or after a while unwatched, they are found then.
+val statsLock = Lock()
+var statsKept : Map<string, any?>? = null
+var statsAt = -1000.0
+val statsFinding = Atomic(false)
+fun machineStatsNow() : Map<string, any?> {
+  val kept = statsLock.useKey { clock() - statsAt < 20.0 ? statsKept : null }
+  if (kept != null) { return kept!! }
+  val made = machineStats()
+  statsLock.useKey {
+    statsKept = made
+    statsAt = clock()
+  }
+  return made
+}
+fun freshenStats() {
+  if (running or statsLock.useKey { clock() - statsAt < 15.0 } or statsFinding.exchange(true)) { return }
+  thread(daemon = true) {
+    try { machineStatsNow() } catch (e : Exception) { }
+    statsFinding.set(false)
+  }
 }
 
 // What the computer has and how busy it is, for choosing the settings from the other computer
@@ -360,7 +386,7 @@ fun machineStats() : Map<string, any?> {
   val missing : List<string> = []
   try {
     if (onWindows) {
-      val script = $$"""$o = Get-CimInstance Win32_OperatingSystem; $p = @(Get-CimInstance Win32_Processor); [pscustomobject]@{os = ($o.Caption.Trim() + ' ' + $o.Version); cpu = $p[0].Name.Trim(); cores = ($p | Measure-Object NumberOfCores -Sum).Sum; load = [int](($p | Measure-Object LoadPercentage -Average).Average); mhz = $p[0].CurrentClockSpeed; maxMhz = $p[0].MaxClockSpeed; memoryMB = [int]($o.TotalVisibleMemorySize / 1024); freeMB = [int]($o.FreePhysicalMemory / 1024)} | ConvertTo-Json -Compress"""
+      val script = $$"""$o = Get-CimInstance Win32_OperatingSystem; $p = @(Get-CimInstance Win32_Processor); [pscustomobject]@{os = ($o.Caption.Trim() + ' ' + $o.Version); cpu = $p[0].Name.Trim(); cores = ($p | Measure-Object NumberOfCores -Sum).Sum; load = [int](($p | Measure-Object LoadPercentage -Average).Average); mhz = $p[0].CurrentClockSpeed; maxMhz = $p[0].MaxClockSpeed; memoryMB = [int]($o.TotalVisibleMemorySize / 1024); freeMB = [int]($o.FreePhysicalMemory / 1024); adapters = @(Get-CimInstance Win32_VideoController | ForEach-Object { $_.Name.Trim() })} | ConvertTo-Json -Compress"""
       val got = Process.run(["powershell", "-NoProfile", "-NonInteractive", "-Command", script], timeout = 30.seconds)
       if (got.exitCode != 0) { throw IOException(got.error.trim()) }
       val facts = Json.read(got.output.trim()) as Map<string, any?>
@@ -388,10 +414,22 @@ fun machineStats() : Map<string, any?> {
         if (release != null) { out["os"] = release!!.drop("PRETTY_NAME=".size).trim().trim('"') }
       } catch (e : IOException) { }
       try { out["kernel"] = FilePath("/proc/sys/kernel/osrelease").readText().trim() } catch (e : IOException) { }
+      // Its video adapters, where lspci is there to say.
+      try {
+        val pci = Process.run(["lspci"], timeout = 10.seconds)
+        if (pci.exitCode == 0) {
+          out["adapters"] = pci.output.split("\n").filter { it.contains("VGA compatible") or it.contains("3D controller") or it.contains("Display controller") }
+                              .map { it.substringAfter(": ").trim() }.toList()
+        }
+      } catch (e : Exception) { }
     }
   } catch (e : Exception) {
     missing.add("processor and memory: ${e.message}")
   }
+  // Every video adapter the system knows (the user, 2026-12-09: the AMD computer's onboard
+  // Radeon, not shown beside its NVIDIA card), NVIDIA's with what nvidia-smi says of them.
+  val adapters = ((out["adapters"] ?: []) as List<any?>).map { "$it" }.filter { it != "" }.toList()
+  out.remove("adapters")
   try {
     val gpu = Process.run(["nvidia-smi", "--query-gpu=name,memory.total,memory.used,utilization.gpu,temperature.gpu", "--format=csv,noheader,nounits"], timeout = 30.seconds)
     if (gpu.exitCode != 0) { throw IOException(gpu.error.trim()) }
@@ -401,8 +439,18 @@ fun machineStats() : Map<string, any?> {
       if (f.size < 5) { continue }
       cards.add({"name": f[0], "memoryMB": f[1].toIntOrNull(), "usedMB": f[2].toIntOrNull(), "load": f[3].toIntOrNull(), "celsius": f[4].toIntOrNull()})
     }
+    for (a in adapters) {
+      if (!cards.any { a.contains("${(it as Map<string, any?>)["name"]}") or "${(it as Map<string, any?>)["name"]}".contains(a) }) { cards.add({"name": a}) }
+    }
     out["gpus"] = cards
   } catch (e : Exception) {
+    if (adapters.isNotEmpty()) {
+      val named : List<any?> = []
+      for (n in adapters) { named.add({"name": n}) }
+      out["gpus"] = named
+      if (!missing.isEmpty()) { out["missing"] = missing }
+      return out
+    }
     // Without a display (a Linux server with no desktop) OpenGL has nothing to say of a card.
     val display = (Program.environment["DISPLAY"] ?: "") != "" or (Program.environment["WAYLAND_DISPLAY"] ?: "") != ""
     out["gpus"] = [{"name": !onWindows and !display ? "none seen (no display)"
@@ -477,6 +525,7 @@ fun answerLogs(wire : Wire, who : string, asked : view Map<string, any?>) throws
 // every half minute, a run going or not.
 val serverStarted = Instant.now()
 fun answerStatus(wire : Wire) throws IOException {
+  freshenStats()
   val going : List<any?> = []
   val now = Instant.now().epochSeconds
   val open = openRunsLock.useKey { openRuns.toList() }

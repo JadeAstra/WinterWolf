@@ -1,0 +1,201 @@
+// The test hub's two ends (the user, 2026-12-09: "can we have the test window that lists machines
+// stay open on this computer and all tests run through it, don't close it ever"): the hub
+// (hub.ww), a window that stays open, and every run here asked of it by run.ww, which waits in
+// its turn and prints what the run prints. This file is what both ends share, and the runner's
+// end: where the hub listens, how a runner finds it or starts it, and a run or a quiet hold asked
+// of it.
+//
+// Each request is a line of JSON on a connection to 127.0.0.1:47534, and each answer a line of
+// JSON: {"run": {...}} is answered with {"note": ...} while it waits, then {"out": ...} and
+// {"err": ...} for each line the run prints, then {"done": true, "exit": n}; the run is stopped
+// where the connection closes before that. {"quiet": {...}} is answered once the computer is
+// held quiet ({"held": ...}); {"quietOff"}, {"status"}, {"show"} and {"update"} at once.
+import "remote".*
+
+// 47534; another for a test of the hub (WW_TEST_HUB_PORT), which runs a hub of its own.
+val hubPort : int = (Program.environment["WW_TEST_HUB_PORT"] ?: "").toIntOrNull() ?: 47534
+// run.ww's port held by a run here for as long as it lives (one run at a time on a computer):
+// 47533; another for a test of the hub (WW_TEST_RUN_PORT), itself run within a run.
+val runnerPort : int = (Program.environment["WW_TEST_RUN_PORT"] ?: "").toIntOrNull() ?: 47533
+// The WW_ variables a test of the hub sets, which the hub keeps (it starts its runs without the
+// rest of the runner's).
+val hubTestVariables = ["WW_TEST_HUB_PORT", "WW_TEST_RUN_PORT", "WW_TEST_HUB_HIDDEN"]
+// Counted up with each change to the hub: a runner with a newer one has an older hub take its
+// code, once nothing runs there (never back: runners of older checkouts leave it as it is).
+const hubVersion = 1
+
+fun hubFolder() : FilePath => stateFolder("test-hub")
+
+// Whether this computer's runs go through the hub: turned on here (run.ww --hub on), and not a
+// run the hub itself started (WW_TEST_HUB=child), nor anything such a run starts in turn.
+fun hubOn() : bool {
+  if (FilePath.separator != "\\") { return false }
+  if ((Program.environment["WW_TEST_HUB"] ?: "") != "") { return false }
+  return FilePath(hubFolder(), "on").exists()
+}
+
+// The runner's files and the ww running it copied to a folder of the hub's own, from which the
+// hub runs: a ww being built again, or a checkout changed, does not touch it.
+fun stageHub(ww : FilePath, runner : FilePath) : FilePath throws IOException {
+  val programs = FilePath(hubFolder(), "programs")
+  programs.mkdir()
+  val out = FilePath(programs, "${Instant.now().epochMilliseconds}")
+  out.mkdir()
+  ww.copyTo(FilePath(out, "ww.exe"), overwrite = true)
+  // What the ww needs beside it (the sanitizer's runtime, where it is that build).
+  for (f in ww.absolute.parent!!.list()) {
+    if (f.name.lower().endsWith(".dll")) { f.copyTo(FilePath(out, f.name), overwrite = true) }
+  }
+  for (f in runner.list()) {
+    if (f.name.endsWith(".ww")) { f.copyTo(FilePath(out, f.name), overwrite = true) }
+  }
+  return out
+}
+
+// The hub started from a staged folder, left running when this program ends; true once it listens
+// (within 40 s: the first start reads Jade).
+fun startHubFrom(program : FilePath) : bool {
+  val environment : Map<string, string?> = {:}
+  for (k in Program.environment.names) {
+    if (k.upper().startsWith("WW_") and k !in hubTestVariables) { environment[k] = null }
+  }
+  // What it prints, in its own folder: an older hub handing over still has its own file open.
+  val out = FilePath(program, "output.txt")
+  val hub = Process([FilePath(program, "ww.exe").text, FilePath(program, "hub.ww").text], directory = program, environment = environment,
+                    input = Stream.discard, output = out, error = Stream.toOutput)
+  val until = clock() + 40.0
+  while (clock() < until) {
+    if (hubAnswers()) { return true }
+    if (hub.waitFor(250.milliseconds) != null) { return hubAnswers() }
+  }
+  return hubAnswers()
+}
+
+fun hubAnswers() : bool => listensHere(hubPort)
+
+// One request, its answers given to `heard` one at a time until it says it is the last (true).
+// An IOException where the hub cannot be reached.
+fun askHub(request : Map<string, any?>, heard : (view Map<string, any?>) -> bool) throws IOException {
+  val s = Socket()
+  s.connect("127.0.0.1", hubPort, 5.seconds)
+  try {
+    request["version"] = hubVersion
+    s.writer.println(Json.write(request))
+    s.writer.flush()
+    while (true) {
+      val line = s.reader.readLine()
+      if (line == null) { throw IOException("the hub closed the connection") }
+      val m = readJson(line!!) as Map<string, any?>
+      if (heard(m)) { return }
+    }
+  } finally {
+    try { s.close() } catch (e : IOException) { }
+  }
+}
+
+// The hub's version, or 0 where it does not answer.
+fun hubVersionThere() : int {
+  var v = 0
+  try { askHub({"status": true}) { m -> v = (m["hub"] as Number?)?.toInt() ?: 0; true } } catch (e : IOException) { }
+  return v
+}
+
+// The hub made sure of before a request: started where it does not answer, and told to take this
+// runner's code where that is newer than its own (it does once nothing runs there). An
+// IOException where it cannot be started.
+fun readyHub(ww : FilePath, runner : FilePath) throws IOException {
+  if (!hubAnswers()) {
+    val staged = stageHub(ww, runner)
+    if (!startHubFrom(staged)) {
+      throw IOException("the test hub did not start: see ${FilePath(staged, "output.txt")} and ${FilePath(hubFolder(), "hub.log")}")
+    }
+    return
+  }
+  if (hubVersionThere() < hubVersion) {
+    val staged = stageHub(ww, runner)
+    askHub({"update": staged.text, "to": hubVersion}) { m -> true }
+  }
+}
+
+// The path options of run.ww, each made absolute against the folder the runner was started in:
+// the hub starts the run there, but the paths are read by the hub too (--report, --live).
+val pathOptions = ["--ww", "--tests", "--report", "--live", "--events", "--snapshot", "--state", "--build"]
+fun absoluteArguments(arguments : view List<string>) : List<string> {
+  val out : List<string> = []
+  var j = 0
+  while (j < arguments.size) {
+    val a = arguments[j]
+    out.add(a)
+    if (a in pathOptions and j + 1 < arguments.size) {
+      out.add(FilePath(arguments[j + 1]).absolute.text)
+      j += 2
+      continue
+    }
+    j += 1
+  }
+  return out
+}
+
+// The WW_ variables this runner was started with, which the run there is given too.
+fun wwVariables() : Map<string, string?> {
+  val out : Map<string, string?> = {:}
+  for (k in Program.environment.names) {
+    if (k.upper().startsWith("WW_")) { out[k] = Program.environment[k] }
+  }
+  return out
+}
+
+// A run asked of the hub: waits its turn, prints what the run prints as it comes, and gives the
+// run's exit code (3 where the hub went away before the run ended).
+fun runThroughHub(ww : FilePath, runner : FilePath, arguments : view List<string>, where : string) : int {
+  try {
+    readyHub(ww, runner)
+  } catch (e : IOException) {
+    try { Program.errors.println("run.ww: ${e.message}") } catch (e2 : IOException) { }
+    return 3
+  }
+  var code = 3
+  try {
+    askHub({"run": {"arguments": absoluteArguments(arguments), "folder": Program.currentDirectory.absolute.text, "ww": ww.absolute.text,
+                    "runner": FilePath(runner, "run.ww").absolute.text, "environment": wwVariables(), "where": where,
+                    "pid": Process.currentPid()}}) { m ->
+      if (m["out"] != null) {
+        println(m["out"] as string)
+      } else if (m["err"] != null) {
+        Program.errors.println(m["err"] as string)
+      } else if (m["note"] != null) {
+        Program.errors.println("test hub: ${m["note"]}")
+        Program.errors.flush()
+      } else if (m["refused"] != null) {
+        Program.errors.println("test hub: ${m["refused"]}")
+        code = 2
+        return@askHub true
+      }
+      if (m["done"] != null) {
+        code = (m["exit"] as Number).toInt()
+        return@askHub true
+      }
+      false
+    }
+  } catch (e : IOException) {
+    try { Program.errors.println("run.ww: the test hub went away before the run ended: ${e.message}") } catch (e2 : IOException) { }
+    return 3
+  }
+  try { Program.output.flush() } catch (e : IOException) { }
+  return code
+}
+
+// "20m", "90s", "1h" or a number of minutes, as seconds; null where it is none of those.
+fun holdSeconds(text : string) : int? {
+  val t = text.trim().lower()
+  if (t.isEmpty()) { return null }
+  val unit = t.last()
+  val n = (unit.isDigit() ? t : t.dropLast(1)).toIntOrNull() ?: return null
+  if (n <= 0) { return null }
+  return when (unit) {
+    's' -> n
+    'm' -> n * 60
+    'h' -> n * 3600
+    else -> unit.isDigit() ? n * 60 : null
+  }
+}

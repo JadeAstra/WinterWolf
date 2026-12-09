@@ -142,8 +142,12 @@ fun machineText(name : string, state : MachineState?, answer : view Map<string, 
   if (gpus.isEmpty()) { lines.add("Video:      not known") }
   for (g in gpus) {
     val c = g as Map<string, any?>
-    val more = c["memoryMB"] != null ? ", ${c["usedMB"]} of ${c["memoryMB"]} MB used, ${c["load"]}% busy, ${c["celsius"]} °C" : ""
-    lines.add("Video:      ${c["name"]}$more")
+    // Each of what nvidia-smi says, where it says it (a laptop's card gives no temperature).
+    val more : List<string> = []
+    if (c["memoryMB"] != null) { more.add("${c["usedMB"] ?: "?"} of ${c["memoryMB"]} MB used") }
+    if (c["load"] != null) { more.add("${c["load"]}% busy") }
+    if (c["celsius"] != null) { more.add("${c["celsius"]} °C") }
+    lines.add("Video:      ${c["name"]}" + (more.isEmpty() ? "" : ", " + more.join(", ")))
   }
   lines.add("Settings:   ${s["parallel"] ?: "?"} checks at once, ${s["gcParallel"] ?: "?"} under GC stress, ${s["memory"] ?: "?"} GB a check, " +
             "${s["keepStore"] ?: "?"} GB of files kept, ${s["atSignIn"] == true ? "starts at sign-in" : "not started at sign-in"}")
@@ -163,6 +167,9 @@ fun runRow(m : view Map<string, any?>) : List<string> {
 fun machinesTab(folder : FilePath, keys : Keys) : Component {
   var states : List<MachineState> = []
   var chosen : string? = null         // the computer chosen, by name
+  // What was last heard of each computer's facts (as shown) and its runs.
+  val factsKept : Map<string, string> = {:}
+  val runsKept : Map<string, List<Map<string, any?>>> = {:}
   var runs : List<Map<string, any?>> = []
   var asking = false
   val list = Table(["Machine", "Status", "Doing", "Address", "Checked"], [])
@@ -223,20 +230,33 @@ fun machinesTab(folder : FilePath, keys : Keys) : Component {
     }
   }
 
-  // The chosen computer's facts and its kept runs, asked on a thread.
+  // The chosen computer's facts and its kept runs, each asked on a thread of its own and shown as
+  // it comes; what was last heard of it shown at once meanwhile (the user, 2026-12-09: the tab "is
+  // slow to respond": a Windows computer's facts took 2.5 s, and its runs waited for them).
   fun showChosen() {
     val name = chosen ?: return
     val server = (try { pairedServers(folder)[name] } catch (e : IOException) { null }) ?: return
-    infoModel.setText("$name: asking…")
-    runsTable.setRows([])
-    logModel.setText("")
+    val keptFacts = factsKept[name]
+    infoModel.setText(keptFacts != null ? "${keptFacts!!}\n\n(asking it again…)" : "$name: asking…")
+    val keptRuns = runsKept[name]
+    runs = keptRuns ?: []
+    runsTable.setRows(runs.map { runRow(it) })
+    logModel.setText(keptRuns == null ? "" : "Choose a run to see its report, or press Server log.")
     thread(daemon = true) {
       var text = ""
+      var ok = false
       try {
         text = machineText(name, states.firstOrNull { it.name == name }, serverSettingsAndMachine(server, keys, {:}))
+        ok = true
       } catch (e : IOException) {
         text = "$name: what it has could not be asked: ${e.message}"
       }
+      EventLoop.post {
+        if (ok) { factsKept[name] = text }
+        if (chosen == name) { infoModel.setText(text) }
+      }
+    }
+    thread(daemon = true) {
       var got : List<Map<string, any?>> = []
       var why = ""
       try {
@@ -245,11 +265,14 @@ fun machinesTab(folder : FilePath, keys : Keys) : Component {
         why = "its runs could not be asked: ${e.message}"
       }
       EventLoop.post {
+        if (why == "") { runsKept[name] = got }
         if (chosen != name) { return@post }
-        infoModel.setText(text)
+        // The run chosen in the table kept chosen, where it is still there.
+        val was = runsTable.selected >= 0 and runsTable.selected < runs.size ? "${runs[runsTable.selected]["id"]}" : null
         runs = got
         runsTable.setRows(got.map { runRow(it) })
-        logModel.setText(why != "" ? why : got.isEmpty() ? "It keeps no runs yet." : "Choose a run to see its report, or press Server log.")
+        if (was != null) { runsTable.selected = got.indexOfFirst { "${it["id"]}" == was } }
+        if (was == null) { logModel.setText(why != "" ? why : got.isEmpty() ? "It keeps no runs yet." : "Choose a run to see its report, or press Server log.") }
       }
     }
   }
