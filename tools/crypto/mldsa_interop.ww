@@ -1,0 +1,87 @@
+// ww's side of tools/crypto/mldsa_interop.sh (ML-DSA against OpenSSL 3.5, the projects' needs plan,
+// part 7):
+//
+//   ww mldsa_interop.ww make DIR                     an ML-DSA-87 root, an ML-DSA-65 server (server.test,
+//                                                    127.0.0.1) and an ML-DSA-44 client under it, as PEM
+//   ww mldsa_interop.ww check ROOT CERT HOST         OpenSSL's certificate checked under its root
+//   ww mldsa_interop.ww key KEY                      OpenSSL's private key read: its set and whether it signs
+//   ww mldsa_interop.ww serve PORT CERT KEY ROOT     one TLS 1.3 connection served (client certificate asked
+//                                                    for, under ROOT); prints what it saw
+//   ww mldsa_interop.ww connect PORT ROOT [CERT KEY] a TLS 1.3 connection to 127.0.0.1 checked under ROOT
+//
+// Each prints one line starting OK, or what went wrong.
+import Crypto.*
+
+val args = Program.arguments
+fun pem(path : string) : string => FilePath(path).readText()
+fun chainOf(path : string) : List<Certificate> => Certificate.allFromPem(pem(path))
+fun describe(t : TlsSocket) : string =>
+  "${t.version} ${t.cipherSuite} peer=${t.peerCertificates.map { c -> c.publicKey is MlDsaPublicKey ? (c.publicKey as MlDsaPublicKey).set.algorithmName : "not ML-DSA" }.join(",")}"
+
+when (args[0]) {
+  "make" -> {
+    val dir = FilePath(args[1])
+    dir.mkdir()
+    val rootKey = MlDsa87.generate()
+    val root = Certificate.make(rootKey, "CN=ww ML-DSA Root", isCa = true, validFor = 30.days)
+    val serverKey = MlDsa65.generate()
+    val server = Certificate.make(serverKey, "CN=server.test", names = ["server.test", "127.0.0.1"], issuer = root, issuerKey = rootKey,
+                                  validFor = 10.days)
+    val clientKey = MlDsa44.generate()
+    val client = Certificate.make(clientKey, "CN=ww client", names = ["client.test"], issuer = root, issuerKey = rootKey,
+                                  extendedKeyUsage = [ExtendedKeyUsage.clientAuth], validFor = 10.days)
+    FilePath(dir, "root.pem").writeText(root.toPem())
+    FilePath(dir, "server.pem").writeText(server.toPem())
+    FilePath(dir, "server.key").writeText(PrivateKeys.toPem(serverKey))
+    FilePath(dir, "client.pem").writeText(client.toPem())
+    FilePath(dir, "client.key").writeText(PrivateKeys.toPem(clientKey))
+    println("OK made")
+  }
+  "check" -> {
+    try {
+      val chain = TrustStore(chainOf(args[1])).verify(chainOf(args[2]), args[3])
+      println("OK ${chain.map { it.signatureAlgorithm }.join(" < ")}")
+    } catch (e : CertificateException) {
+      println("refused: ${e.message}")
+    }
+  }
+  "key" -> {
+    val key = PrivateKeys.fromPem(pem(args[1]))
+    if (key !is MlDsaPrivateKey) {
+      println("not ML-DSA: $key")
+    } else {
+      val k = key as MlDsaPrivateKey
+      println("OK ${k.set.algorithmName} seed=${k.seed != null} signs=${k.publicKey.verify("x".toBytes(), k.sign("x".toBytes()))}")
+    }
+  }
+  "serve" -> {
+    val listener = ServerSocket(args[1].toInt(), bindAddress = "127.0.0.1")
+    val s = listener.accept()
+    try {
+      val options = TlsServerOptions(TlsIdentity(PrivateKeys.fromPem(pem(args[3])), chainOf(args[2])), minimumVersion = TlsVersion.tls13,
+                                     clientAuthentication = TlsClientAuthentication.requested, clientTrust = TrustStore(chainOf(args[4])))
+      val tls = TlsSocket.server(s, options)
+      tls.writer.println("hello from ww")
+      println("OK ${describe(tls)}")
+      tls.close()
+    } catch (e : IOException) {
+      println("failed: ${e.message}")
+      s.close()
+    }
+    listener.close()
+  }
+  "connect" -> {
+    try {
+      val identity = args.size > 4 ? TlsIdentity(PrivateKeys.fromPem(pem(args[4])), chainOf(args[3])) : null
+      val tls = TlsSocket.connect("127.0.0.1", args[1].toInt(), TlsClientOptions(trust = TrustStore(chainOf(args[2])), identity = identity,
+                                                                                 minimumVersion = TlsVersion.tls13))
+      tls.writer.print("GET / HTTP/1.0\r\n\r\n")   // what s_server -www answers
+      val got = tls.reader.readLine()
+      println("OK ${describe(tls)} got=${got != null}")
+      tls.close()
+    } catch (e : IOException) {
+      println("failed: ${e.message}")
+    }
+  }
+  else -> println("usage: make | check | key | serve | connect")
+}

@@ -105,6 +105,28 @@ asks. A ciphertext that was changed decapsulates to a secret no one else has, ne
 handshake or message it protects fails further on. ML-KEM-768 is what TLS uses beside X25519;
 ML-KEM-1024 is what the NSA's CNSA 2.0 asks for.
 
+### Post-quantum signatures: ML-DSA
+
+ML-DSA (FIPS 204) signs as Ed25519 and ECDSA do, and is believed safe against a quantum computer.
+Its keys and signatures are large (ML-DSA-65: a 1,952-byte public key, 3,309-byte signatures), and
+it is quick.
+
+```ww
+import Crypto.*
+
+val key = MlDsa65.generate()                              // also MlDsa44, MlDsa87
+val message = "hello".toBytes()
+val signature = key.sign(message)
+println(key.publicKey.verify(message, signature))         // prints: true
+```
+
+Each signature is new unless `sign(message, deterministic = true)`; a `context` of up to 255 bytes
+binds a signature to its use, and verify must be given the same one. A key is kept smallest as its
+32-byte `seed` (`MlDsa65.fromSeed(seed)`), which is how `PrivateKeys` writes it as PKCS#8 (RFC 9881;
+the expanded key, and both together, are read too, and checked). `Certificate.make` makes and checks
+certificates with ML-DSA keys, and TLS 1.3 signs with them (not TLS 1.2, which has no ML-DSA): for
+private PKI now, as no public CA issues them yet. ML-DSA-87 is what CNSA 2.0 asks for.
+
 ## Certificates and TLS
 
 A `Certificate` is read from PEM or DER, or made with `Certificate.make`: a program can be its own

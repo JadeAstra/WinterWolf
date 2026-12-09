@@ -120,6 +120,13 @@ int mlkemLevel(VM& vm, const Value& v) {
     return static_cast<int>(n / 256);
 }
 
+// ML-DSA's level (44, 65 or 87).
+int mldsaLevel(VM& vm, const Value& v) {
+    const int64_t n = vm.toInt(v, "an ML-DSA parameter set");
+    if (n != 44 && n != 65 && n != 87) throw vm.runtimeError(Thrown::IllegalArgumentException, "ML-DSA is 44, 65 or 87, not " + std::to_string(n));
+    return static_cast<int>(n);
+}
+
 // Where `count` bytes go: `into` from `at`, checked to fit, and not frozen.
 uint8_t* destination(VM& vm, const Value& into, const Value& atValue, size_t count) {
     ObjBytes* b = bytesOf(vm, into, "where it goes");
@@ -711,6 +718,51 @@ void registerCrypto(VM& vm) {
         const Value made = newBytes(vm, key, 32);
         wipe(key, 32);
         return made;
+    });
+
+    // ---- ML-DSA (the projects' needs plan, part 7) ----
+
+    // mldsaGenerate(level, xi): [public key, secret key] from the 32-byte seed ξ.
+    def("mldsaGenerate", 2, 2, [](VM& vm, int, Value* args) -> Value {
+        const int level = mldsaLevel(vm, args[0]);
+        const Span xi = exactly(vm, args[1], 32, "ML-DSA's seed");
+        std::vector<uint8_t> pk(mldsaPublicKeySize(level)), sk(mldsaSecretKeySize(level));
+        mldsaKeyGen(level, xi.data, pk.data(), sk.data());
+        ObjList* list = newList(vm);
+        TempRoot keep(vm, Value::object(list));
+        list->values().push_back(newBytes(vm, pk.data(), pk.size()));
+        list->values().push_back(newBytes(vm, sk.data(), sk.size()));
+        wipe(sk.data(), sk.size());
+        return Value::object(list);
+    });
+    // mldsaPublicKey(level, sk): the public key of a secret key (its expanded form), or null where
+    // the key fails the check.
+    def("mldsaPublicKey", 2, 2, [](VM& vm, int, Value* args) -> Value {
+        const int level = mldsaLevel(vm, args[0]);
+        const Span sk = exactly(vm, args[1], mldsaSecretKeySize(level), "an ML-DSA secret key");
+        std::vector<uint8_t> pk(mldsaPublicKeySize(level));
+        if (!mldsaPublicKeyOf(level, sk.data, pk.data())) return Value::null();
+        return newBytes(vm, pk.data(), pk.size());
+    });
+    // mldsaSign(level, sk, prefix, message, rnd): the signature of prefix ‖ message.
+    def("mldsaSign", 5, 5, [](VM& vm, int, Value* args) -> Value {
+        const int level = mldsaLevel(vm, args[0]);
+        const Span sk = exactly(vm, args[1], mldsaSecretKeySize(level), "an ML-DSA secret key");
+        const Span prefix = wholeOf(vm, args[2], "the prefix"), message = wholeOf(vm, args[3], "the message");
+        const Span rnd = exactly(vm, args[4], 32, "ML-DSA's randomness");
+        std::vector<uint8_t> sig(mldsaSignatureSize(level));
+        const bool made = mldsaSign(level, sk.data, prefix.data, prefix.size, message.data, message.size, rnd.data, sig.data());
+        if (!made) throw vm.runtimeError(Thrown::IllegalArgumentException, "not an ML-DSA secret key");
+        return newBytes(vm, sig.data(), sig.size());
+    });
+    // mldsaVerify(level, pk, prefix, message, signature): whether it is a signature of
+    // prefix ‖ message by the key.
+    def("mldsaVerify", 5, 5, [](VM& vm, int, Value* args) -> Value {
+        const int level = mldsaLevel(vm, args[0]);
+        const Span pk = exactly(vm, args[1], mldsaPublicKeySize(level), "an ML-DSA public key");
+        const Span prefix = wholeOf(vm, args[2], "the prefix"), message = wholeOf(vm, args[3], "the message");
+        const Span sig = wholeOf(vm, args[4], "the signature");
+        return Value::boolean(mldsaVerify(level, pk.data, prefix.data, prefix.size, message.data, message.size, sig.data, sig.size));
     });
 
     // sha1(data): SHA-1, for what X.509 names with it alone (key identifiers, the fingerprints

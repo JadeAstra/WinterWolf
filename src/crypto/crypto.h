@@ -270,6 +270,23 @@ bool mlkemCheckDecapsulationKey(int k, const uint8_t* dk);
 bool mlkemCheckEncapsulationKey(int k, const uint8_t* ek);
 void mlkemDecaps(int k, const uint8_t* dk, const uint8_t* c, uint8_t key[32]);
 
+// ---- Post-quantum signatures (the projects' needs plan, part 7) ----
+
+// ML-DSA (FIPS 204), level 44, 65 or 87 (ML-DSA-44, -65, -87), mldsa.cpp. The sizes of its public
+// key, secret key and signature. KeyGen_internal from the seed ξ; the public key a secret key
+// makes, false where the key is not one (s1, s2 out of range, t0 or tr not its own);
+// Sign_internal of M' = prefix ‖ message with 32 bytes of rnd (zeros: deterministic), false where
+// the secret key does not decode; Verify_internal.
+size_t mldsaPublicKeySize(int level);
+size_t mldsaSecretKeySize(int level);
+size_t mldsaSignatureSize(int level);
+void mldsaKeyGen(int level, const uint8_t xi[32], uint8_t* pk, uint8_t* sk);
+bool mldsaPublicKeyOf(int level, const uint8_t* sk, uint8_t* pk);
+bool mldsaSign(int level, const uint8_t* sk, const uint8_t* prefix, size_t prefixSize, const uint8_t* message, size_t messageSize,
+               const uint8_t rnd[32], uint8_t* signature);
+bool mldsaVerify(int level, const uint8_t* pk, const uint8_t* prefix, size_t prefixSize, const uint8_t* message, size_t messageSize,
+                 const uint8_t* signature, size_t signatureSize);
+
 }  // namespace crypto
 // Secure random numbers on this thread drawn from a sandbox's seeded generator while one of these
 // lives, where `host` is a sandbox's (the sandbox plan, part 4): the same keys, salts and nonces

@@ -82,9 +82,10 @@ class __Transcript {
 // ---- Signatures ----
 
 // The signature schemes asked for and taken, most wanted first. TLS 1.3 takes PKCS#1 v1.5 in
-// certificates alone (RFC 8446 4.2.3).
+// certificates alone (RFC 8446 4.2.3), and ML-DSA in TLS 1.3 alone.
 val __schemes13 = [__Tls.ecdsaSecp256r1Sha256, __Tls.ecdsaSecp384r1Sha384, __Tls.ed25519,
-                   __Tls.rsaPssRsaeSha256, __Tls.rsaPssRsaeSha384, __Tls.rsaPssRsaeSha512].frozen()
+                   __Tls.rsaPssRsaeSha256, __Tls.rsaPssRsaeSha384, __Tls.rsaPssRsaeSha512,
+                   __Tls.mldsa44, __Tls.mldsa65, __Tls.mldsa87].frozen()
 val __schemesOffered = __schemes13 + [__Tls.rsaPkcs1Sha256, __Tls.rsaPkcs1Sha384, __Tls.rsaPkcs1Sha512]
 
 fun __schemeHash(scheme : int) : Hash => when (scheme) {
@@ -100,6 +101,8 @@ fun __verifyScheme(scheme : int, key : view PublicKey, content : Bytes, signatur
       __Tls.ecdsaSecp256r1Sha256 -> key is EcPublicKey and (key as EcPublicKey).curve == 256 and (key as EcPublicKey).verify(content, signature, Sha256())
       __Tls.ecdsaSecp384r1Sha384 -> key is EcPublicKey and (key as EcPublicKey).curve == 384 and (key as EcPublicKey).verify(content, signature, Sha384())
       __Tls.ed25519 -> key is Ed25519PublicKey and (key as Ed25519PublicKey).verify(content, signature)
+      __Tls.mldsa44, __Tls.mldsa65, __Tls.mldsa87 ->
+        key is MlDsaPublicKey and __mldsaScheme((key as MlDsaPublicKey).set) == scheme and (key as MlDsaPublicKey).verify(content, signature)
       __Tls.rsaPssRsaeSha256, __Tls.rsaPssRsaeSha384, __Tls.rsaPssRsaeSha512 ->
         key is RsaPublicKey and (key as RsaPublicKey).verify(content, signature, __schemeHash(scheme), RsaPadding.pss())
       __Tls.rsaPkcs1Sha256, __Tls.rsaPkcs1Sha384, __Tls.rsaPkcs1Sha512 ->
@@ -116,6 +119,7 @@ fun __schemeFor(key : view PrivateKey, offered : view List<int>, tls13 : bool) :
   val mine : List<int> = when (key) {
     is EcPrivateKey -> key.curve == 384 ? [__Tls.ecdsaSecp384r1Sha384] : [__Tls.ecdsaSecp256r1Sha256]
     is Ed25519PrivateKey -> [__Tls.ed25519]
+    is MlDsaPrivateKey -> tls13 ? [__mldsaScheme(key.set)] : []
     is RsaPrivateKey -> tls13 ? [__Tls.rsaPssRsaeSha256, __Tls.rsaPssRsaeSha384, __Tls.rsaPssRsaeSha512] :
                                 [__Tls.rsaPssRsaeSha256, __Tls.rsaPssRsaeSha384, __Tls.rsaPssRsaeSha512, __Tls.rsaPkcs1Sha256, __Tls.rsaPkcs1Sha384, __Tls.rsaPkcs1Sha512]
     else -> []
@@ -127,8 +131,16 @@ fun __signScheme(scheme : int, key : view PrivateKey, content : Bytes) : Bytes =
   __Tls.ecdsaSecp256r1Sha256 -> (key as EcPrivateKey).sign(content, Sha256())
   __Tls.ecdsaSecp384r1Sha384 -> (key as EcPrivateKey).sign(content, Sha384())
   __Tls.ed25519 -> (key as Ed25519PrivateKey).sign(content)
+  __Tls.mldsa44, __Tls.mldsa65, __Tls.mldsa87 -> (key as MlDsaPrivateKey).sign(content)
   __Tls.rsaPssRsaeSha256, __Tls.rsaPssRsaeSha384, __Tls.rsaPssRsaeSha512 -> (key as RsaPrivateKey).sign(content, __schemeHash(scheme), RsaPadding.pss())
   else -> (key as RsaPrivateKey).sign(content, __schemeHash(scheme))
+}
+
+// The TLS 1.3 signature scheme of an ML-DSA parameter set.
+fun __mldsaScheme(set : MlDsaSet) : int => when (set) {
+  MlDsaSet.mlDsa44 -> __Tls.mldsa44
+  MlDsaSet.mlDsa65 -> __Tls.mldsa65
+  else -> __Tls.mldsa87
 }
 
 // What a TLS 1.3 CertificateVerify signs: 64 spaces, the context, a zero, the transcript's hash.

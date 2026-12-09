@@ -1,0 +1,199 @@
+// ML-DSA (FIPS 204), the projects' needs plan, part 7: known answers from OpenSSL 3.5 (tests/data/mldsa/
+// openssl.json, made by tools/crypto/mldsa-kat.sh: keys from seeds, their PKCS#8 and SPKI, and
+// deterministic signatures with and without a context, for ML-DSA-44, -65 and -87); round trips,
+// what verify refuses, the three PKCS#8 forms of RFC 9881, certificates made and checked with
+// ML-DSA keys, and TLS 1.3 with an ML-DSA certificate (and its refusal in TLS 1.2).
+import Crypto.*
+
+fun hexOf(test : view Map<string, any?>, key : string) : Bytes => (test[key] as string).hexToBytes()
+fun setOf(level : int) : MlDsaSet => when (level) {
+  44 -> MlDsa44
+  65 -> MlDsa65
+  else -> MlDsa87
+}
+
+// The sets' sizes and names.
+for set in [MlDsa44, MlDsa65, MlDsa87] {
+  val key = set.generate()
+  val signature = key.sign("hello".toBytes())
+  println(set.algorithmName, set.publicKeySize, set.privateKeySize, set.signatureSize, key.publicKey.bytes.size, key.bytes.size,
+          signature.size, key.seed!!.size, key.publicKey.verify("hello".toBytes(), signature))
+}
+// expect: ML-DSA-44 1312 2560 2420 1312 2560 2420 32 true
+// expect: ML-DSA-65 1952 4032 3309 1952 4032 3309 32 true
+// expect: ML-DSA-87 2592 4896 4627 2592 4896 4627 32 true
+
+// OpenSSL's known answers: each case's key read from its PKCS#8 (the seed and the expanded key
+// both, which must agree), made again from its seed, its public key as OpenSSL wrote it, and the
+// deterministic signatures OpenSSL made, byte for byte; each verified.
+val kat = Json.read(FilePath("data/mldsa/openssl.json").readText()) as Map<string, any?>
+var cases = 0
+var wrong = 0
+for item in (kat["cases"] as List<any?>) {
+  val test = item as Map<string, any?>
+  val set = setOf((test["level"] as int))
+  val message = hexOf(test, "message")
+  val read = PrivateKeys.fromDer(hexOf(test, "pkcs8")) as MlDsaPrivateKey
+  val made = set.fromSeed(hexOf(test, "seed"))
+  val right = read.set == set and read.seed == hexOf(test, "seed") and read.bytes == made.bytes and
+              PublicKeys.toDer(made.publicKey) == hexOf(test, "spki") and PublicKeys.fromDer(hexOf(test, "spki")) == made.publicKey and
+              made.sign(message, deterministic = true) == hexOf(test, "signature") and
+              made.sign(message, "ctx".toBytes(), deterministic = true) == hexOf(test, "signatureCtx") and
+              made.publicKey.verify(message, hexOf(test, "signature")) and
+              made.publicKey.verify(message, hexOf(test, "signatureCtx"), "ctx".toBytes()) and
+              !made.publicKey.verify(message, hexOf(test, "signatureCtx"))
+  cases++
+  if (!right) {
+    wrong++
+    println("OpenSSL case $cases (ML-DSA-${set.level}) wrong")
+  }
+}
+println(wrong == 0 and cases == 9 ? "OpenSSL's 9 cases: every one right" : "OpenSSL: $wrong of $cases wrong")   // expect: OpenSSL's 9 cases: every one right
+
+// Signatures: hedged ones new each time, deterministic ones the same; each refused for another
+// message, signature, context or key; the empty message and a long one.
+val key = MlDsa65.generate()
+val other = MlDsa65.generate()
+val message = "the message".toBytes()
+val a = key.sign(message)
+val b = key.sign(message)
+println(a != b, key.sign(message, deterministic = true) == key.sign(message, deterministic = true))   // expect: true true
+val flipped = Bytes(a)
+flipped[1000] = (flipped[1000].toInt() ^ 4).toByte()
+println(key.publicKey.verify(message, a), key.publicKey.verify("the messagE".toBytes(), a), key.publicKey.verify(message, flipped),
+        key.publicKey.verify(message, a, "x".toBytes()), other.publicKey.verify(message, a), key.publicKey.verify(message, a[0..<3308]),
+        key.publicKey.verify(message, a + Bytes(1)))
+// expect: true false false false false false false
+val long = Bytes(100000).fill(7.toByte())
+println(key.publicKey.verify(Bytes(0), key.sign(Bytes(0))), key.publicKey.verify(long, key.sign(long)))   // expect: true true
+val context = Bytes(255).fill(1.toByte())
+println(key.publicKey.verify(message, key.sign(message, context), context), key.publicKey.verify(message, a, Bytes(256)))   // expect: true false
+// A signature's hint made malformed (FIPS 204's Algorithm 21): its last bytes count the hints of
+// each row; a count above ω, or counts that fall, are refused.
+val hinted = Bytes(a)
+hinted[3308] = 56.toByte()
+val falling = Bytes(a)
+falling[3303] = 55.toByte()
+falling[3304] = 0.toByte()
+println(key.publicKey.verify(message, hinted), key.publicKey.verify(message, falling))   // expect: false false
+// A key of one set does not check another's signatures; keys compare by their bytes.
+val small = MlDsa44.generate()
+println(small.publicKey.verify(message, small.sign(message)), key.publicKey == MlDsa65.publicKey(key.publicKey.bytes),
+        key.publicKey == other.publicKey, MlDsa65.fromSeed(key.seed!!).bytes == key.bytes, key, key.publicKey)
+// expect: true true false true MlDsaPrivateKey(ML-DSA-65) MlDsaPublicKey(ML-DSA-65)
+
+// What is refused.
+for bad in [{ -> MlDsa65.fromSeed(Bytes(31)) }, { -> MlDsa65.publicKey(Bytes(1951)) }, { -> MlDsa44.publicKey(key.publicKey.bytes) },
+            { -> MlDsa65.privateKey(Bytes(4031)) }, { -> MlDsa65.privateKey(Bytes(4032)) }, { -> key.sign(message, Bytes(256)) },
+            { -> key.signDerandomized(message, Bytes(31)) }] {
+  try { bad(); println("taken") } catch (e : IllegalArgumentException) { println(e.message) }
+}
+// expect: an ML-DSA seed is 32 bytes, not 31
+// expect: an ML-DSA-65 public key is 1952 bytes, not 1951
+// expect: an ML-DSA-44 public key is 1312 bytes, not 1952
+// expect: an ML-DSA-65 private key is 4032 bytes, not 4031
+// expect: not an ML-DSA-65 private key: it fails its check
+// expect: an ML-DSA context is at most 255 bytes, not 256
+// expect: ML-DSA's randomness is 32 bytes, not 31
+
+// An expanded key is checked by what it makes: one changed byte in ρ, tr, s1, s2 or t0 is
+// refused. K (bytes 32 to 63) is a secret seed signing alone uses, which nothing in the key is
+// made from, so no check can see it changed: such a key is taken, and its signatures are good.
+val expanded = key.bytes
+val taken : List<int> = []
+for at in [0, 31, 32, 40, 63, 64, 127, 128, 200, 640, 1279, 1280, 1500, 2559, 2560, 3000, 4031] {
+  val changed = Bytes(expanded)
+  changed[at] = (changed[at].toInt() ^ 1).toByte()
+  try {
+    val k = MlDsa65.privateKey(changed)
+    taken.add(at)
+    if (!key.publicKey.verify(message, k.sign(message))) { println("a key with K changed signed badly") }
+  } catch (e : IllegalArgumentException) { }
+}
+val fromExpanded = MlDsa65.privateKey(expanded)
+println(taken, fromExpanded.seed, fromExpanded.publicKey == key.publicKey, key.publicKey.verify(message, fromExpanded.sign(message)))
+// expect: [32, 40, 63] null true true
+
+// PKCS#8 (RFC 9881): written as the seed alone where it is known, else the expanded key; read in
+// each of the three forms; seed and expanded key that differ refused; the parameters absent.
+fun pkcs8(inner : Bytes) : Bytes => DerWriter().sequence { w ->
+  w.integer(0)
+  w.sequence { it.oid("2.16.840.1.101.3.4.3.18") }
+  w.octetString(inner)
+}.toBytes()
+val written = PrivateKeys.toDer(key)
+val seedOnly = PrivateKeys.fromDer(written) as MlDsaPrivateKey
+val expandedOnly = PrivateKeys.fromDer(PrivateKeys.toDer(fromExpanded)) as MlDsaPrivateKey
+val both = PrivateKeys.fromDer(pkcs8(DerWriter().sequence { it.octetString(key.seed!!).octetString(key.bytes) }.toBytes())) as MlDsaPrivateKey
+println(written.size, seedOnly.bytes == key.bytes, seedOnly.seed == key.seed, PrivateKeys.toDer(fromExpanded).size, expandedOnly.seed,
+        expandedOnly.bytes == key.bytes, both.seed == key.seed)
+// expect: 54 true true 4060 null true true
+val encrypted = PrivateKeys.toPem(key, password = "secret", iterations = 1000)
+println((PrivateKeys.fromPem(encrypted, "secret") as MlDsaPrivateKey).bytes == key.bytes, PublicKeys.fromPem(PublicKeys.toPem(key.publicKey)) == key.publicKey)
+// expect: true true
+for bad in [pkcs8(DerWriter().sequence { it.octetString(other.seed!!).octetString(key.bytes) }.toBytes()),
+            pkcs8(DerWriter().value(0x80, Bytes(31)).toBytes()), pkcs8(DerWriter().octetString(Bytes(4032)).toBytes()),
+            pkcs8(DerWriter().nul().toBytes()),
+            DerWriter().sequence { w -> w.integer(0); w.sequence { it.oid("2.16.840.1.101.3.4.3.18").nul() }; w.octetString(DerWriter().value(0x80, key.seed!!).toBytes()) }.toBytes()] {
+  try { PrivateKeys.fromDer(bad); println("taken") } catch (e : DerException) { println(e.message) }
+}
+// expect: an ML-DSA private key whose seed and expanded key differ
+// expect: an ML-DSA seed of 31 bytes where 32 belong
+// expect: not an ML-DSA-65 private key: it fails its check
+// expect: an ML-DSA private key is a seed, an expanded key or both
+// expect: an ML-DSA key's algorithm has no parameters
+
+// Certificates: an ML-DSA-87 root, an ML-DSA-65 server under it, checked by TrustStore.verify; a
+// certificate request; key usage only for signing.
+val rootKey = MlDsa87.generate()
+val root = Certificate.make(rootKey, "CN=PQ Root", isCa = true, validFor = 3650.days)
+val serverKey = MlDsa65.generate()
+val server = Certificate.make(serverKey, "CN=pq.example.test", names = ["pq.example.test", "127.0.0.1"], issuer = root, issuerKey = rootKey)
+println(root.signatureAlgorithm, server.signatureAlgorithm, (server.publicKey as MlDsaPublicKey).set.algorithmName, server.publicKey == serverKey.publicKey, server.isSignedBy(root),
+        TrustStore([root]).verify([server], "pq.example.test").map { it.subject.commonName }, Certificate.fromPem(server.toPem()) == server)
+// expect: 2.16.840.1.101.3.4.3.19 2.16.840.1.101.3.4.3.19 ML-DSA-65 true true ["pq.example.test", "PQ Root"] true
+val forged = Bytes(server.der)
+forged[forged.size - 10] = (forged[forged.size - 10].toInt() ^ 1).toByte()
+try { TrustStore([root]).verify([Certificate.fromDer(forged)], "pq.example.test") } catch (e : CertificateException) { println(e.message!!.contains("not good")) }   // expect: true
+val request = CertificateRequest.make(MlDsa44.generate(), ["pq.example.test"])
+println(request.isSigned, Certificate.selfSigned(MlDsa44.generate(), "box.test").isSignedBy(Certificate.selfSigned(MlDsa44.generate(), "box.test")))   // expect: true false
+try {
+  Certificate.make(MlDsa65.generate(), "CN=x", names = ["x.test"], issuer = root, issuerKey = rootKey, keyUsage = [KeyUsage.digitalSignature, KeyUsage.keyEncipherment].toSet())
+} catch (e : IllegalArgumentException) { println(e.message) }
+// expect: an ML-DSA key's key usage is digitalSignature, contentCommitment, keyCertSign or crlSign, not digitalSignature, keyEncipherment
+
+// TLS 1.3 with the ML-DSA-65 certificate (scheme mldsa65), its client authenticated with an
+// ML-DSA-44 one; TLS 1.2 refused, as ML-DSA is TLS 1.3's alone.
+val clientKey = MlDsa44.generate()
+val client = Certificate.make(clientKey, "CN=pq client", issuer = root, issuerKey = rootKey)
+val listener = ServerSocket(0, bindAddress = "127.0.0.1")
+fun serve() {
+  thread {
+    val s = listener.accept()
+    try {
+      val tls = TlsSocket.server(s, TlsServerOptions(TlsIdentity(serverKey, [server, root]), clientAuthentication = TlsClientAuthentication.required,
+                                                     clientTrust = TrustStore([root])))
+      tls.writer.println("hello ${tls.reader.readLine()} over ${tls.version}")
+      tls.close()
+    } catch (e : IOException) {
+      s.close()
+    }
+  }
+}
+fun call(maximum : TlsVersion) : string {
+  try {
+    val tls = TlsSocket.connect("127.0.0.1", listener.localPort,
+                                TlsClientOptions(trust = TrustStore([root]), identity = TlsIdentity(clientKey, [client]), maximumVersion = maximum))
+    tls.writer.println("client")
+    val got = tls.reader.readLine() ?: "nothing"
+    tls.close()
+    return got
+  } catch (e : IOException) {
+    return "refused"
+  }
+}
+serve()
+println(call(TlsVersion.tls13))   // expect: hello client over tls13
+serve()
+println(call(TlsVersion.tls12))   // expect: refused
+listener.close()

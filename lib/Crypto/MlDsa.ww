@@ -1,0 +1,133 @@
+// ML-DSA (FIPS 204): post-quantum signatures (the projects' needs plan, part 7). A private key
+// signs; its public key, given out, checks the signatures. Believed safe against a quantum
+// computer, as RSA, ECDSA and Ed25519 are not. Its keys and signatures are large (ML-DSA-65: a
+// 1,952-byte public key, 3,309-byte signatures), and it is quick: a signature in a fraction of a
+// millisecond.
+//
+//   val key = MlDsa65.generate()                           // also MlDsa44, MlDsa87 (CNSA 2.0's)
+//   val signature = key.sign(message)
+//   println(key.publicKey.verify(message, signature))      // true
+//
+// Keys go into files as PKCS#8 and SPKI (PrivateKeys, PublicKeys) and into certificates
+// (Certificate.make), as RFC 9881 writes them; TLS 1.3 signs with them (mldsa44/65/87).
+// The primitives are in C++ (src/crypto/mldsa.cpp), constant-time where secrets are.
+
+// The three parameter sets: ML-DSA-44 (NIST's category 2), -65 (category 3), -87 (category 5,
+// CNSA 2.0's).
+enum MlDsaSet(val level : int) {
+  mlDsa44(44), mlDsa65(65), mlDsa87(87);
+
+  // The bytes of a public key, a private key (FIPS 204's expanded form) and a signature: 1312,
+  // 2560 and 2420 for ML-DSA-44; 1952, 4032 and 3309 for -65; 2592, 4896 and 4627 for -87.
+  val publicKeySize : int
+    get() => when (level) { 44 -> 1312; 65 -> 1952; else -> 2592 }
+  val privateKeySize : int
+    get() => when (level) { 44 -> 2560; 65 -> 4032; else -> 4896 }
+  val signatureSize : int
+    get() => when (level) { 44 -> 2420; 65 -> 3309; else -> 4627 }
+  // Its name: "ML-DSA-65".
+  val algorithmName : string
+    get() => "ML-DSA-$level"
+
+  // A new private key, from SecureRandom.
+  fun generate() : MlDsaPrivateKey => fromSeed(SecureRandom.bytes(32))
+  // The private key of a 32-byte seed (FIPS 204's ξ): the smallest way to keep one, and how
+  // PKCS#8 keeps it. An IllegalArgumentException for another size.
+  fun fromSeed(seed : Bytes) : MlDsaPrivateKey {
+    if (seed.size != 32) { throw IllegalArgumentException("an ML-DSA seed is 32 bytes, not ${seed.size}") }
+    val made = __crypto.mldsaGenerate(level, seed)
+    return MlDsaPrivateKey(this, made[1], made[0], Bytes(seed))
+  }
+  // A private key from its bytes in FIPS 204's expanded form; an IllegalArgumentException where
+  // they are not this set's size or not a key (checked by what it makes: the public key, its
+  // hash and t0 rebuilt from s1 and s2; K, which signing alone uses and nothing is made from,
+  // cannot be checked).
+  fun privateKey(bytes : Bytes) : MlDsaPrivateKey {
+    if (bytes.size != privateKeySize) { throw IllegalArgumentException("an ML-DSA-$level private key is $privateKeySize bytes, not ${bytes.size}") }
+    val pk = __crypto.mldsaPublicKey(level, bytes)
+    if (pk == null) { throw IllegalArgumentException("not an ML-DSA-$level private key: it fails its check") }
+    return MlDsaPrivateKey(this, Bytes(bytes), pk!!, null)
+  }
+  // A public key from its bytes.
+  fun publicKey(bytes : Bytes) : MlDsaPublicKey => MlDsaPublicKey(bytes, this)
+}
+
+// The prefix of FIPS 204's ML-DSA.Sign and Verify: 0, the context's length and the context (at
+// most 255 bytes).
+fun __mldsaPrefix(context : Bytes) : Bytes {
+  if (context.size > 255) { throw IllegalArgumentException("an ML-DSA context is at most 255 bytes, not ${context.size}") }
+  return Bytes([0, context.size]) + context
+}
+
+// An ML-DSA private key: it signs.
+class MlDsaPrivateKey : PrivateKey {
+  val set : MlDsaSet
+  private val expanded : Bytes
+  private val publicBytes : Bytes
+  private val madeFrom : Bytes?
+
+  internal fun init(set : MlDsaSet, expanded : Bytes, publicBytes : Bytes, seed : Bytes?) {
+    this.set = set
+    this.expanded = expanded
+    this.publicBytes = publicBytes
+    this.madeFrom = seed
+  }
+
+  // The public key that checks its signatures.
+  val publicKey : MlDsaPublicKey
+    get() => MlDsaPublicKey(publicBytes, set)
+  // The 32-byte seed it was made from (a copy), or null where it was read from its expanded bytes.
+  val seed : Bytes?
+    get() => madeFrom == null ? null : Bytes(madeFrom!!)
+  // Its bytes in FIPS 204's expanded form, a copy.
+  val bytes : Bytes
+    get() => Bytes(expanded)
+
+  // The signature of the message, under `context` (at most 255 bytes; empty, as certificates and
+  // TLS use it, unless given). Each signature is new (FIPS 204's hedged form, 32 bytes of
+  // SecureRandom in it) unless `deterministic`, which gives the same signature each time.
+  view fun sign(message : Bytes, context : Bytes = Bytes(0), deterministic : bool = false) : Bytes =>
+    __crypto.mldsaSign(set.level, expanded, __mldsaPrefix(context), message, deterministic ? Bytes(32) : SecureRandom.bytes(32))
+
+  // The same with the 32 bytes of randomness given (FIPS 204's ML-DSA.Sign_internal with its
+  // rnd), for known-answer tests only. A program calls sign().
+  view fun signDerandomized(message : Bytes, randomness : Bytes, context : Bytes = Bytes(0)) : Bytes {
+    if (randomness.size != 32) { throw IllegalArgumentException("ML-DSA's randomness is 32 bytes, not ${randomness.size}") }
+    return __crypto.mldsaSign(set.level, expanded, __mldsaPrefix(context), message, randomness)
+  }
+
+  override fun toString() : string => "MlDsaPrivateKey(${set.algorithmName})"
+}
+
+// An ML-DSA public key: it checks signatures.
+class MlDsaPublicKey : PublicKey {
+  val set : MlDsaSet
+  private val value : Bytes
+
+  // From its bytes; an IllegalArgumentException where they are not the set's size.
+  fun init(bytes : Bytes, set : MlDsaSet = MlDsaSet.mlDsa65) {
+    if (bytes.size != set.publicKeySize) {
+      throw IllegalArgumentException("an ML-DSA-${set.level} public key is ${set.publicKeySize} bytes, not ${bytes.size}")
+    }
+    this.set = set
+    this.value = Bytes(bytes)
+  }
+
+  // Its bytes, a copy.
+  val bytes : Bytes
+    get() => Bytes(value)
+
+  // Whether `signature` is this key's signature of the message under `context` (empty unless
+  // given): false for one of another size or not well formed.
+  view fun verify(message : Bytes, signature : Bytes, context : Bytes = Bytes(0)) : bool =>
+    context.size <= 255 and __crypto.mldsaVerify(set.level, value, __mldsaPrefix(context), message, signature)
+
+  op ==(other : any?) : bool => other is MlDsaPublicKey and other.set == set and other.value == value
+  fun hashCode() : int => value.hashCode()
+  override fun toString() : string => "MlDsaPublicKey(${set.algorithmName})"
+}
+
+// The parameter sets by name: MlDsa65.generate(), MlDsa87.fromSeed(seed).
+val MlDsa44 : MlDsaSet = MlDsaSet.mlDsa44
+val MlDsa65 : MlDsaSet = MlDsaSet.mlDsa65
+val MlDsa87 : MlDsaSet = MlDsaSet.mlDsa87

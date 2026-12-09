@@ -9,7 +9,7 @@
 // name constraints; and the host name by RFC 6125, from the subject alternative names alone (never
 // the common name), with a wildcard only as the whole first label. Signatures: RSA PKCS#1 v1.5 and
 // PSS with SHA-256, SHA-384 or SHA-512 (keys of 2048 bits or more), ECDSA on P-256 or P-384,
-// Ed25519. SHA-1 and MD5 are refused, as browsers refuse them. Every refusal says why.
+// Ed25519, ML-DSA-44, -65 and -87 (RFC 9881). SHA-1 and MD5 are refused, as browsers refuse them. Every refusal says why.
 
 // A certificate that cannot be read, or a chain that is not trusted: the message says why.
 class CertificateException(message : string) : IOException(message)
@@ -79,6 +79,9 @@ object X509Oid {
   const ecdsaWithSha384 = "1.2.840.10045.4.3.3"
   const ecdsaWithSha512 = "1.2.840.10045.4.3.4"
   const ed25519 = "1.3.101.112"
+  const mlDsa44 = "2.16.840.1.101.3.4.3.17"
+  const mlDsa65 = "2.16.840.1.101.3.4.3.18"
+  const mlDsa87 = "2.16.840.1.101.3.4.3.19"
   const sha256 = "2.16.840.1.101.3.4.2.1"
   const sha384 = "2.16.840.1.101.3.4.2.2"
   const sha512 = "2.16.840.1.101.3.4.2.3"
@@ -523,7 +526,7 @@ class Certificate {
     // ("build-box", "box.test"; for "build box", the common name alone), good from a day before
     // now for `days` days, for TLS servers and clients both. What a pair of programs that trust each
     // other's certificates (TrustStore.pinned) show each other; no CA would take it. An Ed25519,
-    // P-256, P-384 or RSA key (signed with SHA-256, P-384's with SHA-384); an
+    // P-256, P-384, RSA or ML-DSA key (signed with SHA-256, P-384's with SHA-384); an
     // IllegalArgumentException for another, an empty name, or days not 1 or more (a
     // CertificateException only where what it made cannot be read back, which it can). The same
     // as Certificate.make with those choices.
@@ -532,7 +535,7 @@ class Certificate {
     fun selfSigned(key : PrivateKey, name : string, days : int = 3650) : Certificate throws CertificateException {
       if (name.isEmpty()) { throw IllegalArgumentException("a certificate's name is not empty") }
       if (days < 1) { throw IllegalArgumentException("a certificate is good for 1 day or more, not $days") }
-      if (__signatureAlgorithmOf(key) == null) { throw IllegalArgumentException("a self-signed certificate is made for an Ed25519, P-256, P-384 or RSA key") }
+      if (__signatureAlgorithmOf(key) == null) { throw IllegalArgumentException("a self-signed certificate is made for an Ed25519, P-256, P-384, RSA or ML-DSA key") }
       val now = Instant.fromEpochSeconds(Instant.now().epochSeconds)
       return make(key, DistinguishedName.of([[NameAttribute(X509Oid.commonName, name)]]),
                   names = __validDnsName(name, true) ? [name] : [], notBefore = now - 1.days, validFor = (days + 1).days)
@@ -562,8 +565,9 @@ class Certificate {
     // number of 16 random bytes.
     //
     // Signed with SHA-256 by an Ed25519, P-256 or RSA key (PKCS #1 v1.5), with SHA-384 by a P-384
-    // key. An IllegalArgumentException where the issuer is not a CA, its pathLength or key usage
-    // forbid it, `issuerKey` is not its key, only one of the two is given, the certificate would
+    // key, with ML-DSA by an ML-DSA key. An IllegalArgumentException where the issuer is not a CA,
+    // its pathLength or key usage forbid it, `issuerKey` is not its key, only one of the two is
+    // given, the certificate would
     // outlive its issuer, the subject is empty for a CA or with no names, a name is in no form
     // above, or `validFor` is not positive. A CertificateException only where what it made cannot
     // be read back, which it can.
@@ -588,7 +592,7 @@ class Certificate {
       val signer = issuerKey ?: (key is PrivateKey ? key as PrivateKey : null)
       if (signer == null) { throw IllegalArgumentException("a certificate for a public key alone is signed by an issuer") }
       val algorithmDer = __signatureAlgorithmOf(signer!!)
-      if (algorithmDer == null) { throw IllegalArgumentException("a certificate is signed by an Ed25519, P-256, P-384 or RSA key") }
+      if (algorithmDer == null) { throw IllegalArgumentException("a certificate is signed by an Ed25519, P-256, P-384, RSA or ML-DSA key") }
       if (validFor <= 0.seconds) { throw IllegalArgumentException("a certificate is good for a time longer than none, not $validFor") }
       if (pathLength != null and (!isCa or pathLength!! < 0)) { throw IllegalArgumentException("a pathLength is a CA's, 0 or more") }
       val name = subject is DistinguishedName ? subject as DistinguishedName : DistinguishedName.parse(subject as string)
@@ -610,6 +614,10 @@ class Certificate {
       }
       val issuerName = issuer?.subject?.der ?: name.der
       val usage = keyUsage ?: (isCa ? [KeyUsage.digitalSignature, KeyUsage.keyCertSign, KeyUsage.crlSign].toSet() : [KeyUsage.digitalSignature].toSet())
+      // RFC 9881 5: an ML-DSA key signs and nothing else.
+      if (publicKey is MlDsaPublicKey and usage.any { it != KeyUsage.digitalSignature and it != KeyUsage.contentCommitment and it != KeyUsage.keyCertSign and it != KeyUsage.crlSign }) {
+        throw IllegalArgumentException("an ML-DSA key's key usage is digitalSignature, contentCommitment, keyCertSign or crlSign, not ${usage.toList().join(", ")}")
+      }
       val purposes = extendedKeyUsage ?: (isCa ? [] : [ExtendedKeyUsage.serverAuth, ExtendedKeyUsage.clientAuth])
       val altNames : List<Bytes> = []
       for (n in names) { altNames.add(__altNameDer(n)) }
@@ -662,6 +670,7 @@ fun __signatureAlgorithmOf(key : view PrivateKey) : Bytes? => when (key) {
   is P256PrivateKey -> DerWriter().sequence { it.oid(X509Oid.ecdsaWithSha256) }.toBytes()
   is P384PrivateKey -> DerWriter().sequence { it.oid(X509Oid.ecdsaWithSha384) }.toBytes()
   is RsaPrivateKey -> DerWriter().sequence { a -> a.oid(X509Oid.sha256WithRsa).nul() }.toBytes()
+  is MlDsaPrivateKey -> DerWriter().sequence { it.oid(__mldsaOid(key.set)) }.toBytes()
   else -> null
 }
 
@@ -670,6 +679,7 @@ fun __signTbs(key : view PrivateKey, tbs : Bytes) : Bytes => when (key) {
   is Ed25519PrivateKey -> key.sign(tbs)
   is P256PrivateKey -> key.sign(tbs, Sha256(), EcdsaFormat.der)
   is P384PrivateKey -> key.sign(tbs, Sha384(), EcdsaFormat.der)
+  is MlDsaPrivateKey -> key.sign(tbs)
   else -> (key as RsaPrivateKey).sign(tbs, Sha256(), RsaPadding.pkcs1)
 }
 
@@ -1158,6 +1168,13 @@ fun __signatureProblemFor(alg : string, algDer : Bytes, tbs : Bytes, sig : Bytes
       X509Oid.ed25519 -> {
         if (key !is Ed25519PublicKey) { return "an Ed25519 signature from a key that is not Ed25519" }
         return (key as Ed25519PublicKey).verify(tbs, sig) ? null : "its signature is not good"
+      }
+      X509Oid.mlDsa44, X509Oid.mlDsa65, X509Oid.mlDsa87 -> {
+        if (key !is MlDsaPublicKey or __mldsaOid((key as MlDsaPublicKey).set) != alg) { return "an ${__mldsaSetOf(alg)!!.algorithmName} signature from a key that is not one" }
+        val params = DerReader(algDer).sequence()
+        params.oid()
+        if (!params.isEmpty) { return "ML-DSA with parameters, which it has not" }
+        return (key as MlDsaPublicKey).verify(tbs, sig) ? null : "its signature is not good"
       }
       else -> return "a signature algorithm not known here: $alg"
     }
