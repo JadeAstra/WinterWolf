@@ -127,6 +127,20 @@ the expanded key, and both together, are read too, and checked). `Certificate.ma
 certificates with ML-DSA keys, and TLS 1.3 signs with them (not TLS 1.2, which has no ML-DSA): for
 private PKI now, as no public CA issues them yet. ML-DSA-87 is what CNSA 2.0 asks for.
 
+A key need not see the message it signs. `publicKey.messageRepresentative(message, context)` gives
+FIPS 204's μ, the 64 bytes a signature is made from; `privateKey.signMu(mu)` signs them and
+`publicKey.verifyMu(mu, signature)` checks them, the same signatures `sign` and `verify` give. So a
+program sends a signing server 64 bytes rather than the document, and a message too large to hold is
+hashed as it comes, `publicKey.messageHasher(context)` taking it in pieces. `signMu` signs whatever
+64 bytes it is given, without knowing what they stand for: whoever may call it is trusted as far as
+the key. A program that has the message calls `sign`.
+
+```ww
+val mu = key.publicKey.messageRepresentative(message)        // where the message is
+val signature = key.signMu(mu)                               // where the key is
+println(key.publicKey.verify(message, signature))            // prints: true
+```
+
 ## Certificates and TLS
 
 A `Certificate` is read from PEM or DER, or made with `Certificate.make`: a program can be its own

@@ -16,6 +16,10 @@ Read by `tests/crypto_vectors.ww`, `crypto_keys_vectors.ww`, `crypto_mlkem.ww` a
 `crypto_mldsa_vectors.ww`. Licensed under the Apache License, Version 2.0, the same license as
 WinterWolf (the `LICENSE` file at the root of this repository); the project has no NOTICE file.
 
+fetch.ww makes two files from them, for `crypto_mldsa_vectors.ww`'s quick mode (WW_TEST_QUICK=1, under
+GC stress): `mldsa_44_sign_seed_quick.json` and `mldsa_44_sign_noseed_quick.json`, the first case of
+each kind (valid or not, given μ alone or the message, its randomness or none, its flags) in its group.
+
 ## acvp/
 
 NIST's ACVP test vectors (https://github.com/usnistgov/ACVP-Server, commit

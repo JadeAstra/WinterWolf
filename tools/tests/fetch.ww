@@ -3,8 +3,8 @@
 // and the Unicode Character Database tools/unicode reads. Each is listed in tools/tests/sources.json with where it
 // comes from (a fixed commit or version) and its SHA-256; this downloads those not here or not
 // right, checks each against its hash, and makes the files the tests read from them (x509-limbo's
-// part). A clone runs it once, and again when sources.json changes; the test runner stops at once,
-// naming this, while any is missing.
+// part, and the ML-DSA vectors' quick part). A clone runs it once, and again when sources.json
+// changes; the test runner stops at once, naming this, while any is missing.
 //
 //   ww tools/tests/fetch.ww            download what is missing or wrong
 //   ww tools/tests/fetch.ww --check    only say what is missing or wrong (exit code 1 if any)
@@ -57,6 +57,7 @@ if (checkOnly) {
 val client = HttpClient(timeout = 120.seconds)
 var failed = 0
 var limboFetched = false   // x509-limbo's file new: its part made again
+val fetched : List<string> = []   // the files downloaded now, their parts made again
 for ((i, w) in missing.withIndex()) {
   val file = FilePath(root, w.path)
   file.parent!!.mkdir()
@@ -71,6 +72,7 @@ for ((i, w) in missing.withIndex()) {
     if (w.lf) { data = data.decodeToString().replace("\r\n", "\n").toBytes() }
     file.writeBytes(data)
     if (w.path.endsWith("/limbo.json")) { limboFetched = true }
+    fetched.add(file.text)
     println("${i + 1} of ${missing.size}: ${w.path}")
   } catch (e : IOException) {
     failed++
@@ -117,5 +119,35 @@ if (limbo.exists() and (!subset.exists() or !quick.exists() or limboFetched)) {
   println("made tests/remote/limbo/limbo_subset.json (${kept.size} cases) and limbo_quick.json (${quickCases.size})")
 }
 
+// The quick part of Wycheproof's two ML-DSA-44 signing files (tests/crypto_mldsa_vectors.ww under
+// GC stress, where reading their megabyte took five minutes): the first case of each kind (valid or
+// not, given μ alone or the message, its randomness or none, its flags), each in its group.
+for (kind in ["seed", "noseed"]) {
+  val from = FilePath(root, "tests/remote/wycheproof/mldsa_44_sign_${kind}_test.json")
+  val to = FilePath(root, "tests/remote/wycheproof/mldsa_44_sign_${kind}_quick.json")
+  if (!from.exists() or (to.exists() and !fetched.contains(from.text))) { continue }
+  val all = Json.read(from.readText()) as Map<string, any?>
+  val groups : List<any?> = []
+  val seen : Set<string> = Set()
+  var cases = 0
+  for (item in all["testGroups"] as List<any?>) {
+    val group = item as Map<string, any?>
+    val kept : List<any?> = []
+    for (t in group["tests"] as List<any?>) {
+      val test = t as Map<string, any?>
+      val shape = "${test["result"]} ${"msg" in test.keys} ${"rnd" in test.keys} ${Json.write(test["flags"])}"
+      if (seen.add(shape)) { kept.add(test) }
+    }
+    if (!kept.isEmpty()) {
+      val copy : Map<string, any?> = {:}
+      for ((k, v) in group) { copy[k] = v }
+      copy["tests"] = kept
+      groups.add(copy)
+      cases += kept.size
+    }
+  }
+  to.writeText(Json.write({"algorithm": all["algorithm"], "testGroups": groups}) + "\n")
+  println("made tests/remote/wycheproof/mldsa_44_sign_${kind}_quick.json (${groups.size} groups, $cases cases)")
+}
 println(failed == 0 ? "all ${files.size} files here and right" : "$failed not downloaded")
 exit(failed == 0 ? 0 : 1)

@@ -59,6 +59,12 @@ fun __mldsaPrefix(context : Bytes) : Bytes {
   return Bytes([0, context.size]) + context
 }
 
+// μ as given: 64 bytes, or an IllegalArgumentException.
+fun __mldsaMu(mu : Bytes) : Bytes {
+  if (mu.size != 64) { throw IllegalArgumentException("ML-DSA's mu is 64 bytes, not ${mu.size}") }
+  return mu
+}
+
 // An ML-DSA private key: it signs.
 class MlDsaPrivateKey : PrivateKey {
   val set : MlDsaSet
@@ -96,6 +102,21 @@ class MlDsaPrivateKey : PrivateKey {
     return __crypto.mldsaSign(set.level, expanded, __mldsaPrefix(context), message, randomness)
   }
 
+  // The signature of μ itself, the 64 bytes publicKey.messageRepresentative gives, computed
+  // elsewhere (FIPS 204's external μ): so that the key need never see the message (a signing
+  // server given 64 bytes), or a message too large to hold is hashed as it streams
+  // (publicKey.messageHasher). Hedged unless `deterministic`, as sign() is. It signs whatever μ
+  // it is given, without knowing what it stands for: whoever may call it is trusted as far as the
+  // key is. A program that has the message calls sign().
+  view fun signMu(mu : Bytes, deterministic : bool = false) : Bytes =>
+    __crypto.mldsaSignMu(set.level, expanded, __mldsaMu(mu), deterministic ? Bytes(32) : SecureRandom.bytes(32))
+
+  // The same with the 32 bytes of randomness given, for known-answer tests only.
+  view fun signMuDerandomized(mu : Bytes, randomness : Bytes) : Bytes {
+    if (randomness.size != 32) { throw IllegalArgumentException("ML-DSA's randomness is 32 bytes, not ${randomness.size}") }
+    return __crypto.mldsaSignMu(set.level, expanded, __mldsaMu(mu), randomness)
+  }
+
   override fun toString() : string => "MlDsaPrivateKey(${set.algorithmName})"
 }
 
@@ -121,6 +142,27 @@ class MlDsaPublicKey : PublicKey {
   // given): false for one of another size or not well formed.
   view fun verify(message : Bytes, signature : Bytes, context : Bytes = Bytes(0)) : bool =>
     context.size <= 255 and __crypto.mldsaVerify(set.level, value, __mldsaPrefix(context), message, signature)
+
+  // FIPS 204's μ, the message representative, of a message under `context` (at most 255 bytes):
+  // the 64 bytes a signature is made of and checked against, SHAKE256 of this key's hash, the
+  // context and the message. What privateKey.signMu signs and verifyMu checks: computed here,
+  // where the message is, and only the 64 bytes taken to the key.
+  view fun messageRepresentative(message : Bytes, context : Bytes = Bytes(0)) : Bytes => messageHasher(context).update(message).digest()
+
+  // The same for a message taken in in pieces: a SHAKE256 that has taken in this key's hash and
+  // the context; update() it with the message as it comes, and digest() gives μ.
+  //
+  //   val hasher = publicKey.messageHasher()
+  //   for (piece in pieces) { hasher.update(piece) }
+  //   val signature = privateKey.signMu(hasher.digest())
+  view fun messageHasher(context : Bytes = Bytes(0)) : Shake {
+    val tr = Shake(256).update(value).digest()
+    return Shake(256).update(tr).update(__mldsaPrefix(context))
+  }
+
+  // Whether `signature` is this key's signature of μ (messageRepresentative's 64 bytes): verify()
+  // for the μ of a message computed elsewhere.
+  view fun verifyMu(mu : Bytes, signature : Bytes) : bool => __crypto.mldsaVerifyMu(set.level, value, __mldsaMu(mu), signature)
 
   op ==(other : any?) : bool => other is MlDsaPublicKey and other.set == set and other.value == value
   fun hashCode() : int => value.hashCode()

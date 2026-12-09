@@ -489,10 +489,10 @@ bool mldsaPublicKeyOf(int level, const uint8_t* sk, uint8_t* pk) {
     return bad == 0 && same;
 }
 
-// ML-DSA.Sign_internal (Algorithm 7) of M' = `prefix` ‖ `message` (the external function's 0, the
-// context's length and the context; HashML-DSA's 1, the context, the hash's OID; the message or its hash), with `rnd` (32 random bytes, or zeros for the deterministic form); false where
-// the secret key is not one (its s1 or s2 out of range).
-bool mldsaSign(int level, const uint8_t* sk, const uint8_t* prefix, size_t prefixSize, const uint8_t* message, size_t messageSize, const uint8_t rnd[32], uint8_t* signature) {
+// ML-DSA.Sign_internal (Algorithm 7) of M' = `prefix` ‖ `message`, or of the 64-byte μ given
+// (`givenMu`, FIPS 204's μ computed elsewhere: its line 6), as mldsaSign and mldsaSignMu say.
+static bool signWith(int level, const uint8_t* sk, const uint8_t* prefix, size_t prefixSize, const uint8_t* message, size_t messageSize,
+                     const uint8_t* givenMu, const uint8_t rnd[32], uint8_t* signature) {
     const Params p = paramsOf(level);
     SecretKey key;
     if (!skDecode(p, sk, key)) {
@@ -507,7 +507,11 @@ bool mldsaSign(int level, const uint8_t* sk, const uint8_t* prefix, size_t prefi
     std::vector<Poly> a(size_t(p.k * p.l));
     expandA(p, key.rho, a.data());
     uint8_t mu[64], rhoPrime[64];
-    h(mu, 64, {{key.tr, 64}, {prefix, prefixSize}, {message, messageSize}});
+    if (givenMu != nullptr) {
+        std::memcpy(mu, givenMu, 64);
+    } else {
+        h(mu, 64, {{key.tr, 64}, {prefix, prefixSize}, {message, messageSize}});
+    }
     h(rhoPrime, 64, {{key.key, 32}, {rnd, 32}, {mu, 64}});
     const size_t cSize = size_t(p.lambda / 4);
     std::vector<uint8_t> w1Bytes(size_t(32 * p.k * p.w1Bits()));
@@ -582,11 +586,26 @@ bool mldsaSign(int level, const uint8_t* sk, const uint8_t* prefix, size_t prefi
     wipe(cs2, sizeof(cs2));
     wipe(ct0, sizeof(ct0));
     wipe(rhoPrime, sizeof(rhoPrime));
+    wipe(mu, sizeof(mu));
     return true;
 }
 
-// ML-DSA.Verify_internal (Algorithm 8) of M' = `prefix` ‖ `message`, as for signing.
-bool mldsaVerify(int level, const uint8_t* pk, const uint8_t* prefix, size_t prefixSize, const uint8_t* message, size_t messageSize, const uint8_t* signature, size_t signatureSize) {
+// ML-DSA.Sign_internal (Algorithm 7) of M' = `prefix` ‖ `message` (the external function's 0, the
+// context's length and the context), with `rnd` (32 random bytes, or zeros for the deterministic
+// form); false where the secret key is not one (its s1 or s2 out of range).
+bool mldsaSign(int level, const uint8_t* sk, const uint8_t* prefix, size_t prefixSize, const uint8_t* message, size_t messageSize, const uint8_t rnd[32], uint8_t* signature) {
+    return signWith(level, sk, prefix, prefixSize, message, messageSize, nullptr, rnd, signature);
+}
+
+// The same from μ itself (64 bytes, SHAKE256(tr ‖ M', 64), computed elsewhere): FIPS 204's
+// external μ.
+bool mldsaSignMu(int level, const uint8_t* sk, const uint8_t mu[64], const uint8_t rnd[32], uint8_t* signature) {
+    return signWith(level, sk, nullptr, 0, nullptr, 0, mu, rnd, signature);
+}
+
+// ML-DSA.Verify_internal (Algorithm 8) of M' = `prefix` ‖ `message`, or of the μ given.
+static bool verifyWith(int level, const uint8_t* pk, const uint8_t* prefix, size_t prefixSize, const uint8_t* message, size_t messageSize,
+                       const uint8_t* givenMu, const uint8_t* signature, size_t signatureSize) {
     const Params p = paramsOf(level);
     if (signatureSize != mldsaSignatureSize(level)) return false;
     PublicKey key;
@@ -600,9 +619,14 @@ bool mldsaVerify(int level, const uint8_t* pk, const uint8_t* prefix, size_t pre
     if (pastBound(z, p.l, p.gamma1 - uint32_t(p.beta())) != 0) return false;
     std::vector<Poly> a(size_t(p.k * p.l));
     expandA(p, key.rho, a.data());
-    uint8_t tr[64], mu[64];
-    h(tr, 64, {{pk, mldsaPublicKeySize(level)}});
-    h(mu, 64, {{tr, 64}, {prefix, prefixSize}, {message, messageSize}});
+    uint8_t mu[64];
+    if (givenMu != nullptr) {
+        std::memcpy(mu, givenMu, 64);
+    } else {
+        uint8_t tr[64];
+        h(tr, 64, {{pk, mldsaPublicKeySize(level)}});
+        h(mu, 64, {{tr, 64}, {prefix, prefixSize}, {message, messageSize}});
+    }
     Poly c;
     sampleInBall(p, signature, c);
     ntt(c);
@@ -623,6 +647,15 @@ bool mldsaVerify(int level, const uint8_t* pk, const uint8_t* prefix, size_t pre
     uint8_t cAgain[64];
     h(cAgain, cSize, {{mu, 64}, {w1Bytes.data(), w1Bytes.size()}});
     return equal(cAgain, signature, cSize);
+}
+
+bool mldsaVerify(int level, const uint8_t* pk, const uint8_t* prefix, size_t prefixSize, const uint8_t* message, size_t messageSize, const uint8_t* signature, size_t signatureSize) {
+    return verifyWith(level, pk, prefix, prefixSize, message, messageSize, nullptr, signature, signatureSize);
+}
+
+// The same for μ itself, as for mldsaSignMu.
+bool mldsaVerifyMu(int level, const uint8_t* pk, const uint8_t mu[64], const uint8_t* signature, size_t signatureSize) {
+    return verifyWith(level, pk, nullptr, 0, nullptr, 0, mu, signature, signatureSize);
 }
 
 }  // namespace crypto

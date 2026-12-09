@@ -286,6 +286,9 @@ bool mldsaSign(int level, const uint8_t* sk, const uint8_t* prefix, size_t prefi
                const uint8_t rnd[32], uint8_t* signature);
 bool mldsaVerify(int level, const uint8_t* pk, const uint8_t* prefix, size_t prefixSize, const uint8_t* message, size_t messageSize,
                  const uint8_t* signature, size_t signatureSize);
+// The same from FIPS 204's mu (64 bytes, SHAKE256(tr || M', 64)) computed elsewhere: its external mu.
+bool mldsaSignMu(int level, const uint8_t* sk, const uint8_t mu[64], const uint8_t rnd[32], uint8_t* signature);
+bool mldsaVerifyMu(int level, const uint8_t* pk, const uint8_t mu[64], const uint8_t* signature, size_t signatureSize);
 
 }  // namespace crypto
 // Secure random numbers on this thread drawn from a sandbox's seeded generator while one of these

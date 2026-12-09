@@ -764,6 +764,26 @@ void registerCrypto(VM& vm) {
         const Span sig = wholeOf(vm, args[4], "the signature");
         return Value::boolean(mldsaVerify(level, pk.data, prefix.data, prefix.size, message.data, message.size, sig.data, sig.size));
     });
+    // mldsaSignMu(level, sk, mu, rnd): the signature of μ itself (64 bytes, computed elsewhere).
+    def("mldsaSignMu", 4, 4, [](VM& vm, int, Value* args) -> Value {
+        const int level = mldsaLevel(vm, args[0]);
+        const Span sk = exactly(vm, args[1], mldsaSecretKeySize(level), "an ML-DSA secret key");
+        const Span mu = exactly(vm, args[2], 64, "ML-DSA's mu");
+        const Span rnd = exactly(vm, args[3], 32, "ML-DSA's randomness");
+        std::vector<uint8_t> sig(mldsaSignatureSize(level));
+        if (!mldsaSignMu(level, sk.data, mu.data, rnd.data, sig.data())) {
+            throw vm.runtimeError(Thrown::IllegalArgumentException, "not an ML-DSA secret key");
+        }
+        return newBytes(vm, sig.data(), sig.size());
+    });
+    // mldsaVerifyMu(level, pk, mu, signature): whether it is a signature of μ by the key.
+    def("mldsaVerifyMu", 4, 4, [](VM& vm, int, Value* args) -> Value {
+        const int level = mldsaLevel(vm, args[0]);
+        const Span pk = exactly(vm, args[1], mldsaPublicKeySize(level), "an ML-DSA public key");
+        const Span mu = exactly(vm, args[2], 64, "ML-DSA's mu");
+        const Span sig = wholeOf(vm, args[3], "the signature");
+        return Value::boolean(mldsaVerifyMu(level, pk.data, mu.data, sig.data, sig.size));
+    });
 
     // sha1(data): SHA-1, for what X.509 names with it alone (key identifiers, the fingerprints
     // people quote); never for a signature or a MAC here.
