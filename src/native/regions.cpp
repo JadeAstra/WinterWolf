@@ -4346,6 +4346,26 @@ struct Region {
                         return;
                     }
                 }
+                // `v.frozen()` where the checker found that nothing else holds the list and nothing looks at v after
+                // (__frozenHere, the freeze-in-place plan): a list packed with plain items frozen here (frzh), the region
+                // going on; anything else (a list of objects, another core's) the VM's call. Nothing the region holds is
+                // the list: it is v's alone, and v is not read again. WW_FROZEN_HERE_VM=1: the VM's call, always.
+                static const bool frozenHereVm = std::getenv("WW_FROZEN_HERE_VM") != nullptr;
+                if (argc == 0 && !frozenHereVm && name.isObjType(ObjType::String) && asString(name)->utf8() == "__frozenHere") {
+                    const int obj = c.objectSlot(u8(x, 1));
+                    const K k = s.kind(obj);
+                    if ((k.bits == kEntry || inMemory(k)) && a <= 0xFFFF && obj <= 0xFFFFFF) {
+                        c.writeMemoryLater(a);
+                        LOp& l = c.op("frzh");
+                        l.slot = a;
+                        l.slot2 = obj;
+                        c.leaves(l);
+                        c.write(a, K{kMem});
+                        s.top = u8(x, 2);
+                        c.fall(s);
+                        return;
+                    }
+                }
                 // `items.isEmpty()` and `isNotEmpty()` of a list or a string the slot held as the region was made
                 // (2026-12-04): its size read (sizew, which checks it is one, a miss where it is not) against 0, no
                 // longer the VM's call (a loop of the two, 69 ms to 9.4).
@@ -4967,6 +4987,20 @@ struct Region {
                         const Reg read = c.number(top - 1, cls, true), own{top - 1, cls};
                         if (!(read == own)) c.op(type == kTypeInt ? "movi" : "movf", {own, read}, {read}, {own});
                         c.write(top - 1, K{type == kTypeInt ? kInt : kFloat});
+                        c.fall(s);
+                        return;
+                    }
+                    // A list, or a frozen one (the freeze-in-place plan: a function that builds a list and returns it
+                    // frozen, `return v.frozen()`, left here at each return): checked by the step (chkretl), anything
+                    // else the VM's, which throws where it does not fit. WW_RETURN_LISTS_VM=1: the VM's, as before.
+                    static const bool returnListsVm = std::getenv("WW_RETURN_LISTS_VM") != nullptr;
+                    if (!returnListsVm && ((type & kTypeMask) == kTypeList || (type & kTypeMask) == kTypeFrozenList) &&
+                        (bits & (kInt | kFloat | kByte | kBool | kWhole | kCopyI | kCopyF)) == 0) {
+                        const int at = c.objectSlot(top - 1);
+                        LOp& l = c.op("chkretl");
+                        l.slot = at;
+                        l.ki = ((type & kTypeMask) == kTypeFrozenList ? 1 : 0) | ((type & kTypeNullable) != 0 ? 2 : 0);
+                        c.leaves(l);
                         c.fall(s);
                         return;
                     }
@@ -5597,6 +5631,27 @@ struct Region {
                 c.leaves(l);
                 c.write(slot, K{kMem});
                 c.fall(s);
+                return;
+            }
+            case Op::TagCollection: {  // u16 cache, i32 past the code that makes the type: list -> list
+                // On a list a call gave (`return v.frozen()`, the freeze-in-place plan; the compiler tags a call's list with the
+                // type the checker worked out, where the call gave it none): the list already of the type the place's cache
+                // keeps (made the first time, never freed), nothing to do, on at the target (tagsame); any other, and a map or
+                // a set, the VM's. One not made yet, the VM's. (BUILD_LIST 0 before it: the two as one, mklistt, below.)
+                // WW_TAG_SAME_VM=1: the VM's, as before.
+                static const bool tagSameVm = std::getenv("WW_TAG_SAME_VM") != nullptr;
+                if (tagSameVm || typedListsVm() || s.top < 1) island();
+                const int cache = u16(x, 0);
+                if (f.caches == nullptr || cache >= static_cast<int>(f.cacheCount)) island();
+                const uint64_t kept = f.caches[static_cast<size_t>(cache)].load(std::memory_order_acquire);
+                if (kept == 0) island();
+                const int at = c.objectSlot(s.top - 1);
+                LOp& l = c.op("tagsame");
+                l.slot = at;
+                l.ki = static_cast<int64_t>(kept);
+                c.leaves(l);
+                c.go(static_cast<uint32_t>(i32(x, 2)), s, c.op("jump"));
+                c.out.fallsThrough = false;
                 return;
             }
             case Op::BuildList: {  // u16 count: -> list

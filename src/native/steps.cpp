@@ -2705,6 +2705,43 @@ STENCIL(chklist) {
     NEXT;
 }
 
+// A list frozen where it is (the freeze-in-place plan: `v.frozen()` the checker marked, __frozenHere):
+// the list in slot ww_slot2, packed with plain items none null (ints, floats, bools, narrow ones), its
+// core's own: frozen (where it is not already), and slot ww_slot given it. Such a list's type is the
+// one a frozen copy has (VM::frozenArgs changes only lists, maps and sets among its items' types,
+// and a list of those is never packed so). Anything else the VM's call, which looks at its items.
+STENCIL(frzh) {
+    const Slot& v = (*slot2At(base));
+    if (v.kind != kKindObj || v.p[kObjType] != kTypeList || v.p[kObjCore] != ctxCore(base)) EXIT;
+    const uint8_t* const pack = word<const uint8_t*>(v.p + kListPack);
+    if (pack == nullptr || pack[kPackNullable] != 0) EXIT;
+    const uint8_t store = pack[kPackStore];
+    if (store != kStoreInts && store != kStoreFloats && store != kStoreBools && store != kStoreNarrow) EXIT;
+    const_cast<uint8_t*>(v.p)[kObjFrozen] = 1;
+    std::memcpy(&(*slotAt(base)), &v, sizeof(Slot));
+    NEXT;
+}
+
+// TAG_COLLECTION on a list given by a call (a frozen() and the like, whose result the compiler tags with the type the
+// checker worked out): the list in slot ww_slot already of that type, ww_ki (the place's cache, made the first
+// time), so nothing to do; anything else the VM's, which gives it the type.
+STENCIL(tagsame) {
+    const Slot& v = (*slotAt(base));
+    if (v.kind != kKindObj || v.p[kObjType] != kTypeList || word<uint64_t>(v.p + kListType) != static_cast<uint64_t>(ww_ki)) EXIT;
+    NEXT;
+}
+// CHECK_RETURN of a list's type: the result in slot ww_slot a list, a frozen one where ww_ki's bit 1 is set, or
+// null where its bit 2 is (`List<T>?`); anything else the VM's, which throws where it does not fit.
+STENCIL(chkretl) {
+    const Slot& v = (*slotAt(base));
+    if (v.kind == kKindNull) {
+        if ((ww_ki & 2) == 0) EXIT;
+        NEXT;
+    }
+    if (v.kind != kKindObj || v.p[kObjType] != kTypeList || ((ww_ki & 1) != 0 && v.p[kObjFrozen] == 0)) EXIT;
+    NEXT;
+}
+
 // fa = a number read from a slot, an int made a float: the other operand of a float's
 // arithmetic, whatever it is (an int beside a float makes a float); anything else the VM's.
 #define NUMF(a, ...)                                                            \
