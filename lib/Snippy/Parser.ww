@@ -172,13 +172,34 @@ class PyParser {
     return simpleStmts()
   }
 
+  // A block's lines missing, placed where CPython places it: at the next line's first token, one
+  // column further left where that line goes back out (its offset its column, not its column
+  // plus one); at the end of the text, the end of its last line.
+  internal fun missingBlock(message : string) : PySyntaxError {
+    var q = p
+    while (toks[q].kind == PyTokenKind.Dedent) { q += 1 }
+    if (toks[q].kind == PyTokenKind.End) {
+      var end = src.size
+      if (end > 0 and src[end - 1] == '\n') { end -= 1 }
+      var lineStart = end
+      while (lineStart > 0 and src[lineStart - 1] != '\n') { lineStart -= 1 }
+      var line = 1
+      for i in 0..<lineStart {
+        if (src[i] == '\n') { line += 1 }
+      }
+      return PySyntaxError(message, file, line, end - lineStart, "IndentationError")
+    }
+    val t = toks[p]
+    return PySyntaxError(message, file, t.line, t.kind == PyTokenKind.Dedent ? t.col - 1 : t.col, "IndentationError")
+  }
+
   // The statements of a block: an indented suite, or simple statements on the line.
   internal fun block(what : string, start : view PyToken) : List<PyStmt> throws PySyntaxError {
     if (isKind(PyTokenKind.Newline)) {
       p += 1
       if (!isKind(PyTokenKind.Indent)) {
         if (isKind(PyTokenKind.Error)) { throw lexFailure!! }
-        throw PySyntaxError("expected an indented block after $what on line ${start.line}", file, toks[p].line, toks[p].col, "IndentationError")
+        throw missingBlock("expected an indented block after $what on line ${start.line}")
       }
       p += 1
       val body : List<PyStmt> = []
@@ -1305,7 +1326,8 @@ class PyParser {
     p += 1
     val value = isKw("yield") ? yieldExpr() : starExpressions()
     var debug : string? = null
-    val exprEnd = toks[p].start
+    // A t-string field's text: up to the end of its expression's last token (no spaces or comment after).
+    val exprEnd = toks[p - 1].end
     if (isOp("=")) {
       p += 1
       debug = src[open.end ..< toks[p].start]
@@ -1348,7 +1370,8 @@ class PyParser {
         textEnd = m
         text.append(decodeText(m.text, raw, true, m))
       } else if (isOp("{")) {
-        val field = replacementField(raw, template)
+        // A field inside a spec is an f-string's field even in a t-string: its spec is a JoinedStr.
+        val field = replacementField(raw, false)
         if (field.second != null) {
           if (text.size == 0) { textStart = debugFrom }
           textEnd = debugTo

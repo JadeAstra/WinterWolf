@@ -18,11 +18,19 @@ class PyToken(val kind : PyTokenKind, val text : string, val start : int, val en
 class PySyntaxError(val description : string, val file : string, val line : int, val col : int, val kind : string = "SyntaxError")
     : Exception("$file:$line:${col + 1}: $kind: $description")
 
+// PyLexer.standing's answers for a line deeper than every block open, and for one that stands
+// between two.
+internal val __pyIndentDeeper = -1
+internal val __pyIndentNowhere = -2
+
 // An f-string or t-string being read: its quote, whether triple, raw or a t-string, and where it
 // is: in its text, or inside a replacement field (the depth of brackets that field's '{' left).
 internal class __PyFString(val quote : char, val triple : bool, val raw : bool) {
   var inField = false      // inside a { } field's expression
   var inSpec = false       // in a field's format spec
+  // Whether a field inside the spec being read has closed: from then on CPython reads {{ in that
+  // spec as one {, though not before (where { opens a field) and never }}.
+  var specAfterField = false
   var fieldDepth = 0       // the bracket depth just inside the field's '{'
   // The fields this string has open, innermost last: each the bracket depth inside its '{' and
   // whether its spec was being read when a field nested in that spec opened.
@@ -37,8 +45,10 @@ class PyLexer {
   internal var line = 1
   internal var lineStart = 0
   internal val tokens : List<PyToken> = []
+  // The indentation of each block open, the module's 0 first: in columns, and with a tab counted
+  // as one (readIndentation).
   internal val indents : List<int> = [0]
-  internal val altIndents : List<int> = [0]
+  internal val narrowIndents : List<int> = [0]
   internal val brackets : List<char> = []   // the brackets open, innermost last
   internal val bracketsAt : List<int> = []  // where each is
   // What was wrong where the tokens stop (an Error token last): the parser throws it when it
@@ -173,21 +183,27 @@ class PyLexer {
 
   // At the start of a line (outside brackets): its indentation measured, INDENT or DEDENT tokens
   // made, or the line passed over where it is blank or a comment. False at the end of the text.
+  //
+  // A tab reaches the next multiple of 8 columns. Indentation whose meaning would change were a
+  // tab of another width is refused (the Language Reference, "Indentation"); so each block's
+  // indentation is also kept measured with a tab one column wide (`narrowIndents`), and a line
+  // must stand in the same place among the open blocks by either measure. A form feed starts
+  // the count again.
   internal fun readIndentation() : bool {
-    var col = 0
-    var alt = 0
+    var wide = 0
+    var narrow = 0
     val begin = pos
     while (pos < src.size) {
       val c = src[pos]
       if (c == ' ') {
-        col += 1
-        alt += 1
+        wide += 1
+        narrow += 1
       } else if (c == '\t') {
-        col = (col / 8 + 1) * 8
-        alt += 1
+        wide += 8 - wide % 8
+        narrow += 1
       } else if (c == '\u{c}') {
-        col = 0
-        alt = 0
+        wide = 0
+        narrow = 0
       } else {
         break
       }
@@ -208,27 +224,37 @@ class PyLexer {
       return true
     }
     atLineStart = false
-    val top = indents.last()
-    if (col == top) {
-      if (alt != altIndents.last()) { throw error("inconsistent use of tabs and spaces in indentation", pos, "TabError") }
-    } else if (col > top) {
-      if (alt <= altIndents.last()) { throw error("inconsistent use of tabs and spaces in indentation", pos, "TabError") }
-      indents.add(col)
-      altIndents.add(alt)
+    // Where the line stands is found before any token is made, so that a parser waiting for an
+    // indented block meets the error, not a DEDENT.
+    val level = standing(indents, wide)
+    if (level == __pyIndentNowhere) {
+      val lineEnd = src.indexOf('\n', pos)
+      throw error("unindent does not match any outer indentation level", lineEnd < 0 ? src.size : lineEnd, "IndentationError")
+    }
+    if (standing(narrowIndents, narrow) != level) {
+      throw error("inconsistent use of tabs and spaces in indentation", begin, "TabError")
+    }
+    if (level == __pyIndentDeeper) {
+      indents.add(wide)
+      narrowIndents.add(narrow)
       tokens.add(PyToken(PyTokenKind.Indent, "", begin, pos, line, 0, line, pos - lineStart))
     } else {
-      while (indents.size > 1 and col < indents.last()) {
+      while (indents.size > level + 1) {
         indents.removeLast()
-        altIndents.removeLast()
+        narrowIndents.removeLast()
         tokens.add(PyToken(PyTokenKind.Dedent, "", pos, pos, line, pos - lineStart, line, pos - lineStart))
       }
-      if (col != indents.last()) {
-        val lineEnd = src.indexOf('\n', pos)
-        throw error("unindent does not match any outer indentation level", lineEnd < 0 ? src.size : lineEnd, "IndentationError")
-      }
-      if (alt != altIndents.last()) { throw error("inconsistent use of tabs and spaces in indentation", pos, "TabError") }
     }
     return true
+  }
+
+  // Which open block a line indented `width` belongs to (an index of `levels`, which rise from
+  // the outermost), __pyIndentDeeper past the innermost, __pyIndentNowhere between two.
+  internal fun standing(levels : view List<int>, width : int) : int {
+    var i = levels.size - 1
+    if (width > levels[i]) { return __pyIndentDeeper }
+    while (i >= 0 and levels[i] > width) { i -= 1 }
+    return i >= 0 and levels[i] == width ? i : __pyIndentNowhere
   }
 
   // The end: a NEWLINE ending the last logical line, a DEDENT for each indent open, ENDMARKER.
@@ -239,6 +265,7 @@ class PyLexer {
     }
     while (indents.size > 1) {
       indents.removeLast()
+      narrowIndents.removeLast()
       tokens.add(PyToken(PyTokenKind.Dedent, "", pos, pos, line, pos - lineStart, line, pos - lineStart))
     }
     tokens.add(PyToken(PyTokenKind.End, "", pos, pos, line, pos - lineStart, line, pos - lineStart))
@@ -390,6 +417,7 @@ class PyLexer {
     val outer = f.fields.removeLast()
     f.fieldDepth = outer.first
     f.inSpec = outer.second
+    if (f.inSpec) { f.specAfterField = true }
     f.inField = f.fields.size > 0
   }
 
@@ -399,11 +427,14 @@ class PyLexer {
     while (true) {
       if (pos >= src.size) { throw error("f-string: expecting '}'") }
       val c = src[pos]
+      // No doubled braces in a spec (the Language Reference: its literal characters are any
+      // but { and }): a { opens a field inside it, a } closes the one open. But as CPython
+      // reads it, once a field inside the spec has closed, {{ is one {.
+      if (c == '{' and f.specAfterField and peekChar(1) == '{') {
+        pos += 2
+        continue
+      }
       if (c == '{' or c == '}') {
-        if (c == '{' and peekChar(1) == '{' or c == '}' and peekChar(1) == '}') {
-          pos += 2
-          continue
-        }
         if (pos > start) { add(PyTokenKind.FMiddle, start, src[start ..< pos]) }
         if (c == '{') { openField(f) } else { closeField(f) }
         return
@@ -528,6 +559,7 @@ class PyLexer {
           pos += 1
           add(PyTokenKind.Op, start, ":")
           f.inSpec = true
+          f.specAfterField = false
           return
         }
       }

@@ -8,7 +8,7 @@ import ast, os, sys
 
 def walk(node, out):
     if isinstance(node, ast.expr):
-        out.append(ast.unparse(node).replace("\\", "\\\\").replace("\n", "\n"))
+        out.append(ast.unparse(node).replace("\\", "\\\\").replace("\n", "\\n"))
     for name in node._fields:
         v = getattr(node, name, None)
         if isinstance(v, ast.AST):
