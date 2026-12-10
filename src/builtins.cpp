@@ -1652,6 +1652,7 @@ void registerBuiltins(VM& vm) {
     registerRegex(vm);
     registerTimeZones(vm);
     registerWeak(vm);
+    registerUtf16(vm);
     registerNumberForms(vm);
     registerXml(vm);
     registerBits(vm);

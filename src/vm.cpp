@@ -10221,6 +10221,7 @@ void VM::collectGarbage() {
     for (const Value& task : loopTasks_) markValue(task);
     for (const Value& task : microtasks_) markValue(task);
     for (const auto& [id, cleanup] : cleanups_) markValue(cleanup.job);  // its target is not marked: src/weak.cpp
+    for (const Utf16Index& index : utf16Indexes_) markValue(index.text);
     for (const Timer& timer : timers_) markValue(timer.task);
     for (const auto& [id, bell] : bells_) markValue(bell.job);
     for (const Value& global : globals_) markValue(global);

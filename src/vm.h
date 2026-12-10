@@ -1277,6 +1277,15 @@ public:
     // job held weakly, so that one nothing can ask any more is reported once it is collected, and
     // the others as the program ends. `unaskedDeliver` reports one (__unaskedFailed: to
     // Program.onUncaughtError, or as an error nobody caught).
+    // UTF-16 positions of a few strings with characters past U+FFFF (src/utf16.cpp): where each
+    // 64th character starts, and the whole size; each string kept alive while it is here.
+    struct Utf16Index {
+        Value text = Value::null();
+        std::vector<size_t> blockStarts;
+        size_t size = 0;
+    };
+    std::vector<Utf16Index> utf16Indexes_ = std::vector<Utf16Index>(4);
+    int utf16Next_ = 0;
     // Weak references and cleaners (src/weak.cpp): a WeakReference's handle and its value, which
     // the collector does not mark, cleared where nothing else reached it; a Cleaner's target, not
     // marked either, and its job, marked, posted to the loop once the target was not reached.
@@ -2161,6 +2170,7 @@ void registerXml(VM& vm);      // xml_scan.cpp: what Xml.scan is built on (M9/M1
 void registerRegex(VM& vm);    // regex_api.cpp: what Regex is built on (N5, M8)
 void registerTimeZones(VM& vm);  // timezone.cpp: the zone database, for TimeZone
 void registerWeak(VM& vm);       // weak.cpp: what WeakReference and Cleaner are built on
+void registerUtf16(VM& vm);      // utf16.cpp: a string's UTF-16 positions
 void registerNumberForms(VM& vm);  // numtext.cpp: toFixed, toPrecision, toExponential
 // Numbers as JavaScript writes them (numtext.cpp): toString's form, and a float in another radix.
 std::string javaScriptNumberText(double x);

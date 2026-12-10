@@ -1,0 +1,63 @@
+// A string's UTF-16 positions (for JSnip): its size in units, the unit at a position, slices
+// whose cuts may fall inside a pair (the half kept alone), joins that make the halves one again,
+// and strings from units. Text with nothing past U+FFFF answers at once; the rest through an index.
+val s = "a😀b"
+println(s.size, s.utf16Size)   // expect: 3 4
+println([0, 1, 2, 3].map { s.utf16UnitAt(it).toString(16) })   // expect: ["61", "d83d", "de00", "62"]
+val front = s.utf16Slice(0, 2)
+val back = s.utf16Slice(2)
+println(front.size, front[1].isKeptSurrogate(), front[1].codeKeepingSurrogate().toString(16))   // expect: 2 true d83d
+println(back.size, back[0].codeKeepingSurrogate().toString(16), back.utf16Size)   // expect: 2 de00 2
+println(front + back == s, front.utf16Join(back) == s, front.utf16Join(back).size)   // expect: false true 3
+println(s.utf16Position(2), s.indexAtUtf16(1), s.indexAtUtf16(2), s.indexAtUtf16(3))   // expect: 3 1 1 2
+println(stringFromUtf16([0x61, 0xD83D, 0xDE00, 0x62]) == s)   // expect: true
+val alone = stringFromUtf16([0xDC00, 0x41, 0xD800])
+println(alone.size, alone.utf16Size, alone.utf16UnitAt(0).toString(16), alone.utf16UnitAt(2).toString(16))   // expect: 3 3 dc00 d800
+println("plain text".utf16Size, "plain text".utf16Slice(6), "Straße".utf16Slice(4, 6))   // expect: 10 text ße
+println("".utf16Size, "".utf16Slice(0, 0) == "")   // expect: 0 true
+
+// Past the index's blocks of 64 characters.
+val long = "😀x".repeat(1000)
+println(long.utf16Size, long.utf16UnitAt(2999).toString(16), long.utf16UnitAt(2998).toString(16), long.utf16Position(1999), long.indexAtUtf16(2997))   // expect: 3000 78 de00 2999 1998
+println(long.utf16Slice(2995, 2999).utf16Size)   // expect: 4
+
+// Every operation against the units each of many random strings is made from.
+Math.seed(2026)
+fun randomUnits(n : int) : List<int> {
+  val out : List<int> = []
+  while (out.size < n) {
+    when (Math.randomInt(0, 4)) {
+      0 -> out.add(Math.randomInt(0, 0x7F))
+      1 -> out.add(Math.randomInt(0x80, 0xD7FF))
+      2 -> out.add(0xD800 + Math.randomInt(0, 0x3FD))   // the last two leads make U+10F800 and up, which kept surrogates share
+      3 -> out.add(0xDC00 + Math.randomInt(0, 0x3FF))
+      else -> { out.add(0xD800 + Math.randomInt(0, 0x3FD)); out.add(0xDC00 + Math.randomInt(0, 0x3FF)) }
+    }
+  }
+  return out
+}
+var wrong = 0
+for (round in 0..<300) {
+  val u = randomUnits(Math.randomInt(0, round % 10 == 0 ? 300 : 20))
+  val t = stringFromUtf16(u)
+  if (t.utf16Size != u.size or (0..<u.size).any { t.utf16UnitAt(it) != u[it] }) { wrong += 1 }
+  for (k in 0..<5) {
+    val a = Math.randomInt(0, u.size)
+    val b = Math.randomInt(a, u.size)
+    if (t.utf16Slice(a, b) != stringFromUtf16(u[a..<b])) { wrong += 1 }
+    if (stringFromUtf16(u[0..<a]).utf16Join(stringFromUtf16(u[a..<u.size])) != t) { wrong += 1 }
+  }
+}
+println(wrong)   // expect: 0
+
+// Outside the text.
+for (attempt in [{ s.utf16UnitAt(4) }, { s.utf16Slice(3, 2) }, { stringFromUtf16([0x110000]) }]) {
+  try {
+    println(attempt())
+  } catch (e : Exception) {
+    println(e.message)
+  }
+}
+// expect: UTF-16 position 4 is outside 0 to 3
+// expect: to 2 is before from 3
+// expect: a UTF-16 unit is 0 to 65535, not 1114112

@@ -91,6 +91,7 @@ of `filter { }`, `map { }` and the rest are passed.
 | Characters | `first()`, `last()`, `firstOrNull()`, `lastOrNull()`, `get(i)`, `getOrNull(i)`, `forEach { }`, `map { }`, `filter { }`, `any { }`, `all { }`, `none { }`, `count { }`, `toList()`; a string's `isAlpha()`, `isDigit()`, `isAlnum()`, `isSpace()` ask it of every character, and `isUpper()`, `isLower()` of every letter that has a case, as Python's do (`"A1".isUpper()` is true) |
 | A char | `code`, `isLetter()`, `isDigit()`, `isLetterOrDigit()`, `isWhitespace()`, `isUpperCase()`, `isLowerCase()`, `upper()`, `lower()`, `digitToInt(radix?)`, `digitToIntOrNull(radix?)` |
 | Converting | `toInt(radix?)`, `toIntOrNull(radix?)`, `toFloat()`, `toFloatOrNull()`, `toBoolean()`, `toBytes()`, `format(...)` |
+| UTF-16 | `utf16Size`, `utf16UnitAt(p)`, `utf16Slice(from, to?)`, `utf16Position(i)`, `indexAtUtf16(p)`, `utf16Join(s)`, `stringFromUtf16(units)`: places counted as JavaScript, Java and Windows count them, a character past U+FFFF two units; a pair cut in two keeps its half alone (`charKeepingSurrogate`, U+10F800 and up, which a real character of that range shares), and `utf16Join` makes two such halves one again. At once for text with nothing past U+FFFF |
 
 `get`, `s[i]` and a slice are errors for a position outside the string; `s[^1]` is the last
 character. `toInt()` is an error for text that is not a number, and `toIntOrNull()` gives
