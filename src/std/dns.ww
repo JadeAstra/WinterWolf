@@ -1,9 +1,9 @@
 // ---- DNS messages ----
 
 // The Domain Name System's messages, read from and written to the bytes that go over UDP and TCP
-// (RFC 1035, with EDNS0's RFC 6891): what a name server and its clients send each other. A
-// client asks with them over a DatagramSocket; a server of the program's own reads what it is
-// asked with DnsMessage.read and answers with DnsMessage.reply (the sandbox DNS plan, part 1).
+// (RFC 1035, with EDNS0's RFC 6891): what a name server and its clients send each other.
+// Dns.query asks a name server with them; a server of the program's own reads what it is asked
+// with DnsMessage.read and answers with DnsMessage.reply (the sandbox DNS plan, parts 1 and 2).
 //
 //   val query = DnsMessage.query("example.com", DnsType.mx)
 //   val bytes = query.write()                                 // to send by UDP to port 53
@@ -446,6 +446,156 @@ data DnsMessage(val id : int = 0, val isResponse : bool = false, val opcode : in
       return DnsMessage(id, false, 0, false, false, recursion, false, false, false, DnsRcode.noError, [DnsQuestion(name, type)], [], [], [], edns)
     }
   }
+}
+
+// ---- Asking a name server: Dns.query (net.ww) ----
+
+internal fun __dnsQuery(name : string, type : int, servers : view List<SocketAddress>, timeout : Duration, tries : int,
+                        tcp : bool, recursion : bool, dnssecOk : bool) : DnsMessage throws IOException {
+  if (servers.isEmpty()) { throw UnknownHostException("no name server to ask for $name") }
+  if (tries < 1) { throw IllegalArgumentException("tries is at least 1, not $tries") }
+  if (timeout <= Duration.zero) { throw IllegalArgumentException("a DNS query's timeout is more than nothing, not $timeout") }
+  // Written once here, so that a name that is no name fails before anything is sent.
+  DnsMessage.query(name, type, id = 0).write()
+  var edns : DnsEdns? = DnsEdns(dnssecOk = dnssecOk)
+  var timedOut = false
+  var failed : IOException? = null
+  for (round in 0..<tries) {
+    for (server in servers) {
+      try {
+        var answer = __dnsAsk(DnsMessage.query(name, type, recursion = recursion, edns = edns), server, timeout, tcp)
+        if (answer.rcode == DnsRcode.formErr and edns != null and answer.edns == null) {
+          // A server from before EDNS0 (RFC 6891, section 7): asked again as it understands.
+          edns = null
+          answer = __dnsAsk(DnsMessage.query(name, type, recursion = recursion, edns = null), server, timeout, tcp)
+        }
+        return answer
+      } catch (e : SocketTimeoutException) {
+        timedOut = true
+      } catch (e : IOException) {
+        failed = e
+      }
+    }
+  }
+  val asked = servers.map { "$it" }.join(", ")
+  if (failed != null and !timedOut) { throw failed!! }
+  throw SocketTimeoutException("no answer for $name ${DnsType.name(type)} from $asked, asked ${tries == 1 ? "once" : "$tries times"}")
+}
+
+// One question to one server: by UDP, then by TCP where the answer is truncated; by TCP alone
+// with `tcp`.
+internal fun __dnsAsk(query : DnsMessage, server : SocketAddress, timeout : Duration, tcp : bool) : DnsMessage throws IOException {
+  if (!tcp) {
+    val answer = __dnsAskUdp(query, server, timeout)
+    if (!answer.truncated) { return answer }
+  }
+  return __dnsAskTcp(query, server, timeout)
+}
+
+// By UDP: the query sent once, and what comes back read until an answer to it from the server
+// asked comes, or the time runs out.
+internal fun __dnsAskUdp(query : DnsMessage, server : SocketAddress, timeout : Duration) : DnsMessage throws IOException {
+  val sent = query.write()
+  val udp = DatagramSocket()
+  try {
+    udp.send(sent, server)
+    val deadline = Instant.now() + timeout
+    while (true) {
+      val left = deadline - Instant.now()
+      if (left <= Duration.zero) { throw SocketTimeoutException("no answer from $server") }
+      udp.readTimeout = left < timeout ? left : timeout
+      val got = udp.receive()
+      if (got.from.port != server.port or got.from.address != server.address) { continue }
+      var answer : DnsMessage? = null
+      try { answer = DnsMessage.read(got.data) } catch (e : DataFormatException) { continue }
+      if (__dnsAnswers(query, answer!!)) { return answer!! }
+    }
+  } finally {
+    udp.close()
+  }
+}
+
+// By TCP: the query and its answer each with its length in two bytes before it (RFC 1035,
+// section 4.2.2), on a connection of their own.
+internal fun __dnsAskTcp(query : DnsMessage, server : SocketAddress, timeout : Duration) : DnsMessage throws IOException {
+  val sent = query.write()
+  val framed = Bytes(sent.size + 2)
+  framed[0] = (sent.size >> 8).toByte()
+  framed[1] = (sent.size & 0xFF).toByte()
+  for (i in 0..<sent.size) { framed[i + 2] = sent[i] }
+  val socket = Socket()
+  try {
+    socket.readTimeout = timeout
+    socket.connect(server, timeout)
+    socket.writer.write(framed)
+    socket.writer.flush()
+    val size = __dnsReadAll(socket.reader, 2)
+    val answer = DnsMessage.read(__dnsReadAll(socket.reader, (size[0].toInt() << 8) | size[1].toInt()))
+    if (!__dnsAnswers(query, answer)) { throw IOException("the answer from $server by TCP is not to the question asked") }
+    return answer
+  } catch (e : DataFormatException) {
+    throw IOException("the answer from $server by TCP is not a DNS message: ${e.message}")
+  } finally {
+    socket.close()
+  }
+}
+
+internal fun __dnsReadAll(reader : Reader, count : int) : Bytes throws IOException {
+  val out = Bytes(count)
+  var at = 0
+  while (at < count) {
+    val part = reader.read(count - at)
+    if (part == null) { throw IOException("the connection ended in the middle of a DNS message") }
+    for (i in 0..<part!!.size) { out[at + i] = part!![i] }
+    at += part!!.size
+  }
+  return out
+}
+
+// Whether `answer` answers `query`: a response, with its id, and its question (names compared
+// without case); or a FORMERR with no question, as a server that could not read the question
+// sends.
+internal fun __dnsAnswers(query : DnsMessage, answer : DnsMessage) : bool {
+  if (!answer.isResponse or answer.id != query.id or answer.opcode != query.opcode) { return false }
+  if (answer.questions.isEmpty()) { return answer.rcode == DnsRcode.formErr }
+  if (answer.questions.size != 1) { return false }
+  val a = answer.questions[0]
+  val q = query.questions[0]
+  return a.type == q.type and a.dnsClass == q.dnsClass and __dnsSameName(a.name, q.name)
+}
+
+internal fun __dnsSameName(a : string, b : string) : bool {
+  val x = __dnsLabels(a)
+  val y = __dnsLabels(b)
+  if (x.size != y.size) { return false }
+  for (i in 0..<x.size) {
+    if (x[i].size != y[i].size) { return false }
+    for (k in 0..<x[i].size) {
+      var c = x[i][k].toInt()
+      var d = y[i][k].toInt()
+      if (c >= 65 and c <= 90) { c += 32 }
+      if (d >= 65 and d <= 90) { d += 32 }
+      if (c != d) { return false }
+    }
+  }
+  return true
+}
+
+// The name servers /etc/resolv.conf names, in its order: each "nameserver" line's address (a
+// link-local IPv6 one with its %zone passed over, as a socket here takes no zone); 127.0.0.1
+// where it names none or there is no such file, as the system's resolver takes it.
+internal fun __dnsResolvConf(file : FilePath) : List<IpAddress> {
+  val found : List<IpAddress> = []
+  var text = ""
+  try { text = file.readText() } catch (e : IOException) { return [IpAddress.loopback] }
+  for (line in text.split("\n")) {
+    val words = line.replace("\t", " ").trim().split(" ").filter { it != "" }
+    if (words.size >= 2 and words[0] == "nameserver") {
+      val address = IpAddress.parse(words[1])
+      if (address != null and !found.contains(address!!)) { found.add(address!!) }
+    }
+  }
+  return found.isEmpty() ? [IpAddress.loopback] : found
 }
 
 // ---- Inside ----

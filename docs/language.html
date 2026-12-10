@@ -581,7 +581,7 @@ total([1, 2, 3])                      // a List&lt;int&gt; goes where a view Lis
 <li><a href="#DirEntry"><code>DirEntry</code></a> (2)</li>
 <li><a href="#DirectoryNotEmptyException"><code>DirectoryNotEmptyException</code></a> (1)</li>
 <li><a href="#Dither"><code>Dither</code></a> (1)</li>
-<li><a href="#Dns"><code>Dns</code></a> (4)</li>
+<li><a href="#Dns"><code>Dns</code></a> (6)</li>
 <li><a href="#DnsAddress"><code>DnsAddress</code></a> (3)</li>
 <li><a href="#DnsCaa"><code>DnsCaa</code></a> (3)</li>
 <li><a href="#DnsCname"><code>DnsCname</code></a> (3)</li>
@@ -3589,7 +3589,7 @@ Diff.closeMatches(&quot;appel&quot;, [&quot;ape&quot;, &quot;apple&quot;, &quot;
 <section class="file" id="file-dns-ww">
 <h2>dns.ww</h2>
 <h3>DNS messages</h3>
-<p>The Domain Name System's messages, read from and written to the bytes that go over UDP and TCP (RFC 1035, with EDNS0's RFC 6891): what a name server and its clients send each other. A client asks with them over a DatagramSocket; a server of the program's own reads what it is asked with DnsMessage.read and answers with DnsMessage.reply (the sandbox DNS plan, part 1).</p>
+<p>The Domain Name System's messages, read from and written to the bytes that go over UDP and TCP (RFC 1035, with EDNS0's RFC 6891): what a name server and its clients send each other. Dns.query asks a name server with them; a server of the program's own reads what it is asked with DnsMessage.read and answers with DnsMessage.reply (the sandbox DNS plan, parts 1 and 2).</p>
 <pre>val query = DnsMessage.query(&quot;example.com&quot;, DnsType.mx)
 val bytes = query.write()                                 // to send by UDP to port 53
 val answer = DnsMessage.read(received)
@@ -3848,6 +3848,7 @@ val reply = query.reply(answers = [DnsRecord(&quot;example.com&quot;, DnsMx(10, 
 <div class="entry member" id="DnsMessage.query"><code class="sig">fun query(name : string, type : int, id : int = SecureRandom.randomInt(0, 65536), recursion : bool = true, edns : DnsEdns? = DnsEdns()) : DnsMessage</code><a class="anchor" href="#DnsMessage.query">#</a>
 <p>A query for <code>name</code>'s records of <code>type</code>, with a random id (SecureRandom), asking for recursion unless told not to, and EDNS0 with a UDP size of 1232 (DNS Flag Day 2020's) unless given null.</p>
 </div>
+<h3>Asking a name server: Dns.query (net.ww)</h3>
 <h3>Inside</h3>
 </section>
 <section class="file" id="file-errors-ww">
@@ -7204,7 +7205,11 @@ println(home.isPrivate, here.isLoopback, IpAddress.parse(&quot;example.org&quot;
 <pre>val addresses = Dns.lookup(&quot;example.org&quot;)     // IPv4 and IPv6, in the order the system prefers
 println(Dns.reverse(IpAddress.loopback))          // this machine's name is System.hostName
 </pre>
-<p>Records of DNS's own (MX, TXT and the rest) are not the resolver's to give: a program that needs them speaks DNS over a DatagramSocket. In a sandbox, its names: the program's own and the hosts the test wrote (the sandbox plan, part 1).</p>
+<p>Records of DNS's own (MX, TXT and the rest) are not the resolver's to give: Dns.query asks a name server for them, the system's (Dns.servers) or one named, by DNS itself (the sandbox DNS plan, part 2).</p>
+<pre>val mx = Dns.query(&quot;example.com&quot;, DnsType.mx)       // a DnsMessage; mx.answers its records
+val txt = Dns.query(&quot;example.com&quot;, DnsType.txt, server = SocketAddress(IpAddress(&quot;192.0.2.53&quot;), 53))
+</pre>
+<p>In a sandbox, its names: the program's own and the hosts the test wrote (the sandbox plan, part 1).</p>
 </div>
 <div class="entry member" id="Dns.lookup"><code class="sig">fun lookup(host : string) : List&lt;IpAddress&gt; throws UnknownHostException</code><a class="anchor" href="#Dns.lookup">#</a>
 <p>The addresses <code>host</code> is at, each once; an address written as text is its own answer. An UnknownHostException, an IOException, where the name is not found.</p>
@@ -7214,6 +7219,12 @@ println(Dns.reverse(IpAddress.loopback))          // this machine's name is Syst
 </div>
 <div class="entry member" id="Dns.reverse"><code class="sig">fun reverse(address : view IpAddress) : string?</code><a class="anchor" href="#Dns.reverse">#</a>
 <p>The name the address has, as the resolver gives it; null where it has none.</p>
+</div>
+<div class="entry member" id="Dns.query"><code class="sig">fun query(name : string, type : int, server : SocketAddress? = null, timeout : Duration = 2.seconds, tries : int = 2, tcp : bool = false, recursion : bool = true, dnssecOk : bool = false) : DnsMessage throws IOException</code><a class="anchor" href="#Dns.query">#</a>
+<p>Asks a name server for <code>name</code>'s records of <code>type</code> (DnsType) and gives its answer: a DnsMessage whose rcode says how it went (DnsRcode.nxDomain where there is no such name, servFail where the server could not find out) and whose answers are the records. Asked of <code>server</code>, or of Dns.servers in turn. By UDP, with a new random id each time; an answer is taken only from the server asked and only where its id and question are the query's, and whatever else comes is dropped, as a forged answer would be. By TCP where the answer comes back truncated, or from the first with <code>tcp</code>. Each server is given <code>timeout</code> to answer, and all of them are asked <code>tries</code> times round; then a SocketTimeoutException. A server that does not know EDNS (FORMERR) is asked again without it. <code>dnssecOk</code> asks for DNSSEC's records too; the answer's authenticData says whether the server checked them (DANE needs that, from a server it trusts).</p>
+</div>
+<div class="entry member" id="Dns.servers"><code class="sig">val servers : List&lt;IpAddress&gt;</code><a class="anchor" href="#Dns.servers">#</a>
+<p>The name servers the system asks, in its order: on Windows those of its network adapters that are up; on Linux and macOS /etc/resolv.conf's (127.0.0.1 where it names none, as the system's resolver takes it). Read each time, so a changed network is seen. In a sandbox, none: Dns.query there asks the server it is given.</p>
 </div>
 <div class="entry" id="DatagramSocket"><code class="sig">class DatagramSocket : AutoCloseable</code><a class="anchor" href="#DatagramSocket">#</a>
 <p>A UDP socket: datagrams sent and received whole, each on its own, with no connection (Java's DatagramSocket). A datagram may be lost, come twice or come out of order; what needs them all, in order, is built on top (a DNS client asks again).</p>

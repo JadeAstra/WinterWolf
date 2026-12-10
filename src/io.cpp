@@ -19,6 +19,7 @@
 #include <ws2tcpip.h>
 #include <afunix.h>  // AF_UNIX: Windows 10 1803 on
 #include <mstcpip.h>
+#include <iphlpapi.h>  // GetAdaptersAddresses: Windows' DNS servers (Dns.servers)
 #ifndef SIO_UDP_CONNRESET  // a UDP socket's ICMP "port unreachable" reports, in mstcpip.h of newer SDKs
 #define SIO_UDP_CONNRESET _WSAIOW(IOC_VENDOR, 12)
 #endif
@@ -3224,6 +3225,49 @@ void registerIo(VM& vm) {
         auto out = std::make_shared<Outcome>();
         return vm.blocking([=] { out->data = nameOf(address); },
                            [out](VM& vm) -> Value { return out->data.empty() ? Value::null() : vm.str(out->data); });
+    });
+
+    // dnsServers(): the DNS servers of Windows' network adapters that are up, in the adapters'
+    // order, each once, as text (Dns.servers, the sandbox DNS plan, part 2). Link-local IPv6
+    // servers, which need a zone, are passed over, and so are fec0:0:0:ffff::1 to ::3, which
+    // Windows lists on an adapter given none. Elsewhere an empty list: Dns.servers reads
+    // /etc/resolv.conf there.
+    def("dnsServers", 0, 0, [](VM& vm, int, Value*) -> Value {
+        refuseInSandbox(vm, "the system's name servers");
+        std::vector<std::string> found;
+#ifdef _WIN32
+        std::vector<unsigned char> buffer(16384);
+        ULONG size = static_cast<ULONG>(buffer.size());
+        const ULONG flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_FRIENDLY_NAME;
+        ULONG result = ERROR_BUFFER_OVERFLOW;
+        for (int tries = 0; tries < 4 && result == ERROR_BUFFER_OVERFLOW; ++tries) {
+            buffer.resize(size);
+            result = GetAdaptersAddresses(AF_UNSPEC, flags, nullptr, reinterpret_cast<IP_ADAPTER_ADDRESSES*>(buffer.data()), &size);
+        }
+        if (result == NO_ERROR) {
+            for (auto* adapter = reinterpret_cast<IP_ADAPTER_ADDRESSES*>(buffer.data()); adapter != nullptr; adapter = adapter->Next) {
+                if (adapter->OperStatus != IfOperStatusUp || adapter->IfType == IF_TYPE_SOFTWARE_LOOPBACK) continue;
+                for (auto* server = adapter->FirstDnsServerAddress; server != nullptr; server = server->Next) {
+                    const sockaddr* address = server->Address.lpSockaddr;
+                    if (address == nullptr) continue;
+                    sockaddr_storage stored{};
+                    std::memcpy(&stored, address, std::min<size_t>(server->Address.iSockaddrLength, sizeof(stored)));
+                    if (stored.ss_family == AF_INET6) {
+                        const auto* bytes = reinterpret_cast<const uint8_t*>(&reinterpret_cast<const sockaddr_in6&>(stored).sin6_addr);
+                        if (bytes[0] == 0xfe && (bytes[1] & 0xc0) == 0x80) continue;  // fe80::/10, link-local
+                        static const uint8_t siteDefault[15] = {0xfe, 0xc0, 0, 0, 0, 0, 0xff, 0xff, 0, 0, 0, 0, 0, 0, 0};
+                        if (std::memcmp(bytes, siteDefault, 15) == 0 && bytes[15] >= 1 && bytes[15] <= 3) continue;
+                    }
+                    const std::string text = addressText(stored);
+                    if (!text.empty() && std::find(found.begin(), found.end(), text) == found.end()) found.push_back(text);
+                }
+            }
+        }
+#endif
+        ObjList* list = newList(vm);
+        TempRoot keepList(vm, Value::object(list));
+        for (const std::string& text : found) list->values().push_back(vm.str(text));
+        return Value::object(list);
     });
 
     // openDatagram(port, address): a UDP socket. Port 0 lets the system choose one; with no

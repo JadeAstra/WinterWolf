@@ -3,7 +3,7 @@ cmake_minimum_required(VERSION 3.20)
 # M3.5 is 0.3.5, M4 is 0.4.0, M5 is 0.5.0, M6 is 0.6.0, M6.5 is 0.6.5, M6.6 is 0.6.6, M6.6.2 is
 # 0.6.6.2, M6.7 is 0.6.7, M7 is 0.7.0, M8 is 0.8.0, M9.5 (native code, plans/native-plan.html) is 0.9.5.
 # Between milestones each minor build counts up after it (the user, 2026-11-17): 0.9.5001, 0.9.5002...
-project(WinterWolf VERSION 0.9.50283 LANGUAGES CXX)
+project(WinterWolf VERSION 0.9.50284 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -340,7 +340,7 @@ foreach(part ${WW_PARTS})
 endforeach()
 if(WIN32)
   foreach(linked ww ww_proof ww_proof_plain)
-    target_link_libraries(${linked} PRIVATE opengl32 ws2_32 bcrypt crypt32 shell32 ole32)
+    target_link_libraries(${linked} PRIVATE opengl32 ws2_32 bcrypt crypt32 shell32 ole32 iphlpapi)
   endforeach()
   # __HrLoadAllImportsForDll, which the native layer calls whether or not the program
   # delay-loads OpenGL (only ww does, below).
@@ -385,13 +385,13 @@ if(MSVC)
   endforeach()
   # The parser and compiler recurse over nested source; give them room.
   target_link_options(ww PRIVATE /STACK:16777216)
-  # OpenGL and the shell are loaded when first used, not when ww starts: loading
-  # opengl32.dll costs about 57 ms, which every script paid, window or not. A delay-loaded DLL
-  # whose functions take float arguments is loaded whole before any is called
+  # OpenGL, the shell and IP Helper (Dns.servers) are loaded when first used, not when ww
+  # starts: loading opengl32.dll costs about 57 ms, which every script paid, window or not. A
+  # delay-loaded DLL whose functions take float arguments is loaded whole before any is called
   # (__HrLoadAllImportsForDll): lld-link's stub for a first call can lose the second float
   # argument (src/jade/platform_win.cpp, WinPlatform::start).
   target_link_libraries(ww PRIVATE delayimp)
-  target_link_options(ww PRIVATE /DELAYLOAD:opengl32.dll /DELAYLOAD:shell32.dll /DELAYLOAD:ole32.dll)
+  target_link_options(ww PRIVATE /DELAYLOAD:opengl32.dll /DELAYLOAD:shell32.dll /DELAYLOAD:ole32.dll /DELAYLOAD:iphlpapi.dll)
 else()
   foreach(part ${WW_PARTS})
     target_compile_options(${part} PRIVATE -Wall -Wextra)

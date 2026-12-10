@@ -159,9 +159,15 @@ data SocketAddress(val address : IpAddress, val port : int) {
 //   val addresses = Dns.lookup("example.org")     // IPv4 and IPv6, in the order the system prefers
 //   println(Dns.reverse(IpAddress.loopback))          // this machine's name is System.hostName
 //
-// Records of DNS's own (MX, TXT and the rest) are not the resolver's to give: a program that
-// needs them speaks DNS over a DatagramSocket. In a sandbox, its names: the program's own and the
-// hosts the test wrote (the sandbox plan, part 1).
+// Records of DNS's own (MX, TXT and the rest) are not the resolver's to give: Dns.query asks a
+// name server for them, the system's (Dns.servers) or one named, by DNS itself (the sandbox DNS
+// plan, part 2).
+//
+//   val mx = Dns.query("example.com", DnsType.mx)       // a DnsMessage; mx.answers its records
+//   val txt = Dns.query("example.com", DnsType.txt, server = SocketAddress(IpAddress("192.0.2.53"), 53))
+//
+// In a sandbox, its names: the program's own and the hosts the test wrote (the sandbox plan,
+// part 1).
 object Dns {
   // The addresses `host` is at, each once; an address written as text is its own answer. An
   // UnknownHostException, an IOException, where the name is not found.
@@ -178,6 +184,34 @@ object Dns {
     val box = Sandbox.current
     return box == null ? __io.reverseLookup("$address") : box.network.reverse("$address")
   }
+
+  // Asks a name server for `name`'s records of `type` (DnsType) and gives its answer: a
+  // DnsMessage whose rcode says how it went (DnsRcode.nxDomain where there is no such name,
+  // servFail where the server could not find out) and whose answers are the records. Asked of
+  // `server`, or of Dns.servers in turn. By UDP, with a new random id each time; an answer is
+  // taken only from the server asked and only where its id and question are the query's, and
+  // whatever else comes is dropped, as a forged answer would be. By TCP where the answer comes
+  // back truncated, or from the first with `tcp`. Each server is given `timeout` to answer, and
+  // all of them are asked `tries` times round; then a SocketTimeoutException. A server that does
+  // not know EDNS (FORMERR) is asked again without it. `dnssecOk` asks for DNSSEC's records too;
+  // the answer's authenticData says whether the server checked them (DANE needs that, from a
+  // server it trusts).
+  fun query(name : string, type : int, server : SocketAddress? = null, timeout : Duration = 2.seconds, tries : int = 2,
+            tcp : bool = false, recursion : bool = true, dnssecOk : bool = false) : DnsMessage throws IOException {
+    val asked = server == null ? servers.map { SocketAddress(it, 53) } : [server!!]
+    return __dnsQuery(name, type, asked, timeout, tries, tcp, recursion, dnssecOk)
+  }
+
+  // The name servers the system asks, in its order: on Windows those of its network adapters that
+  // are up; on Linux and macOS /etc/resolv.conf's (127.0.0.1 where it names none, as the
+  // system's resolver takes it). Read each time, so a changed network is seen. In a sandbox, none:
+  // Dns.query there asks the server it is given.
+  val servers : List<IpAddress>
+    get() {
+      if (Sandbox.current != null) { return [] }
+      if (System.os == OperatingSystem.windows) { return __io.dnsServers().mapNotNull { IpAddress.parse(it) } }
+      return __dnsResolvConf(FilePath("/etc/resolv.conf"))
+    }
 }
 
 // A UDP socket: datagrams sent and received whole, each on its own, with no connection (Java's

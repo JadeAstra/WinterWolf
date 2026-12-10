@@ -1,0 +1,148 @@
+// Dns.query (the sandbox DNS plan, part 2) against a name server in the test, on this machine's
+// loopback, by UDP and TCP on one port: answers with the wrong id, the wrong question, from
+// another port, or not DNS at all dropped and the right one taken; a truncated answer asked
+// again by TCP; no answer and the time limit, with a new id each time asked; SERVFAIL and
+// NXDOMAIN told apart; a server from before EDNS asked again without it. Real name servers:
+// tools/dns/real.ww, by hand.
+
+val lock = Lock()
+val heard : List<string> = []
+fun hear(what : string) { lock.useKey { heard.add(what) } }
+fun heardOf(name : string) : List<string> => lock.useKey { heard.filter { it.startsWith("$name ") } }
+
+fun address(text : string) : DnsRecord => DnsRecord("x", DnsAddress(IpAddress(text)))
+
+// What the server answers each question with, by the question's first label.
+fun answer(q : DnsMessage, by : string) : DnsMessage? {
+  val name = q.question!!.name
+  val first = name.lower().split(".")[0]
+  val count = heardOf(first).size
+  hear("$first $by ${q.id} ${q.edns != null}")
+  return when (first) {
+    "plain", "forged", "junk" -> q.reply(answers = [DnsRecord(name, DnsAddress(IpAddress("192.0.2.1")), 60)])
+    "mixed" -> DnsMessage(id = q.id, isResponse = true, questions = [DnsQuestion("mIxEd.TeSt", DnsType.a)],
+                          answers = [DnsRecord("mixed.test", DnsAddress(IpAddress("192.0.2.3")))])
+    "big" -> by == "udp" ? DnsMessage(id = q.id, isResponse = true, truncated = true, questions = q.questions)
+                         : q.reply(answers = (1..40).map { DnsRecord(name, DnsTxt.of("record $it of forty, " + "x".repeat(40))) })
+    "silent" -> null
+    "flaky" -> count == 0 ? null : q.reply(answers = [DnsRecord(name, DnsAddress(IpAddress("192.0.2.4")))])
+    "fail" -> q.reply(rcode = DnsRcode.servFail)
+    "none" -> q.reply(rcode = DnsRcode.nxDomain)
+    "old" -> q.edns != null ? DnsMessage(id = q.id, isResponse = true, rcode = DnsRcode.formErr)
+                            : q.reply(answers = [DnsRecord(name, DnsAddress(IpAddress("192.0.2.5")))])
+    else -> q.reply(rcode = DnsRcode.refused)
+  }
+}
+
+// UDP and TCP on the same port: the first port the system gives that TCP can have too.
+var udp : DatagramSocket? = null
+var tcp : ServerSocket? = null
+while (tcp == null) {
+  val u = DatagramSocket(0, IpAddress.loopback)
+  try {
+    tcp = ServerSocket(u.localPort, bindAddress = IpAddress.loopback)
+    udp = u
+  } catch (e : IOException) {
+    u.close()
+  }
+}
+val server = SocketAddress(IpAddress.loopback, udp!!.localPort)
+val other = DatagramSocket(0, IpAddress.loopback)
+
+thread(name = "dns udp", daemon = true) {
+  while (true) {
+    val got = udp!!.receive()
+    val q = DnsMessage.read(got.data)
+    val a = answer(q, "udp")
+    if (a == null) { continue }
+    val first = q.question!!.name.lower().split(".")[0]
+    if (first == "forged") {
+      // Before the answer: its id wrong, its question wrong, and from another port.
+      udp!!.send(DnsMessage(a!!.id ^ 1, true, 0, true, false, true, false, false, false, 0, a!!.questions,
+                            [DnsRecord("forged.test", DnsAddress(IpAddress("203.0.113.1")))]).write(), got.from)
+      udp!!.send(DnsMessage.query("other.test", DnsType.a, id = q.id).reply(answers = [DnsRecord("other.test", DnsAddress(IpAddress("203.0.113.2")))]).write(), got.from)
+      other.send(q.reply(answers = [DnsRecord("forged.test", DnsAddress(IpAddress("203.0.113.3")))]).write(), got.from)
+    }
+    if (first == "junk") { udp!!.send("not DNS".toBytes(), got.from) }
+    udp!!.send(a!!.write(), got.from)
+  }
+}
+thread(name = "dns tcp", daemon = true) {
+  while (true) {
+    val connection = tcp!!.accept()
+    val size = __dnsReadAll(connection.reader, 2)
+    val q = DnsMessage.read(__dnsReadAll(connection.reader, (size[0].toInt() << 8) | size[1].toInt()))
+    val a = answer(q, "tcp")!!.write()
+    val framed = Bytes(a.size + 2)
+    framed[0] = (a.size >> 8).toByte()
+    framed[1] = (a.size & 0xFF).toByte()
+    for (i in 0..<a.size) { framed[i + 2] = a[i] }
+    connection.writer.write(framed)
+    connection.writer.flush()
+    connection.close()
+  }
+}
+
+fun ask(name : string, type : int = DnsType.a, timeout : Duration = 2.seconds, tries : int = 2, tcp : bool = false) : string {
+  try {
+    val m = Dns.query(name, type, server = server, timeout = timeout, tries = tries, tcp = tcp)
+    return "${DnsRcode.name(m.rcode)} ${m.answers.size}" + (m.answers.isEmpty() ? "" : " ${m.answers[0].data}")
+  } catch (e : IOException) {
+    return "$e".replace("$server", "the server")
+  }
+}
+
+println(ask("plain.test"), heardOf("plain").map { it.split(" ")[1] + " " + it.split(" ")[3] })
+// expect: NOERROR 1 192.0.2.1 ["udp true"]
+// Answers that are not to this query are dropped: only the right one is taken.
+println(ask("forged.test"))
+// expect: NOERROR 1 192.0.2.1
+println(ask("junk.test"))
+// expect: NOERROR 1 192.0.2.1
+// Names compared without case.
+println(ask("MIXED.test"))
+// expect: NOERROR 1 192.0.2.3
+// Truncated by UDP, then asked by TCP; or by TCP from the first.
+println(ask("big.test", DnsType.txt), heardOf("big").map { it.split(" ")[1] })
+// expect: NOERROR 40 "record 1 of forty, xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx" ["udp", "tcp"]
+println(ask("plain.test", tcp = true), heardOf("plain").map { it.split(" ")[1] })
+// expect: NOERROR 1 192.0.2.1 ["udp", "tcp"]
+// SERVFAIL and NXDOMAIN are answers, told apart by the rcode.
+println(ask("fail.test"), "|", ask("none.test"))
+// expect: SERVFAIL 0 | NXDOMAIN 0
+// A server from before EDNS0: asked again without it.
+println(ask("old.test"), heardOf("old").map { it.split(" ")[3] })
+// expect: NOERROR 1 192.0.2.5 ["true", "false"]
+// No answer: asked `tries` times, each with an id of its own, then the time limit.
+println(ask("silent.test", timeout = 150.milliseconds, tries = 3))
+// expect: SocketTimeoutException: no answer for silent.test A from the server, asked 3 times
+val silent = heardOf("silent")
+println(silent.size, silent.map { it.split(" ")[2] }.toSet().size)
+// expect: 3 3
+// The first lost, the second answered.
+println(ask("flaky.test", timeout = 150.milliseconds), heardOf("flaky").size)
+// expect: NOERROR 1 192.0.2.4 2
+// The ids of the queries are random: not 0, and not one after another.
+println(heardOf("plain").all { it.split(" ")[2] != "0" })
+// expect: true
+
+// What is asked wrongly is refused before anything is sent.
+try { Dns.query("a..b", DnsType.a, server = server) } catch (e : IllegalArgumentException) { println(e.message) }
+// expect: DNS name 'a..b' has an empty label
+try { Dns.query("a.test", DnsType.a, server = server, tries = 0) } catch (e : IllegalArgumentException) { println(e.message) }
+// expect: tries is at least 1, not 0
+try { Dns.query("a.test", DnsType.a, server = server, timeout = Duration.zero) } catch (e : IllegalArgumentException) { println(e.message) }
+// expect: a DNS query's timeout is more than nothing, not 0s
+
+// /etc/resolv.conf as Linux and macOS have it.
+val conf = FilePath.createTempFile("resolv", ".conf")
+conf.writeText("# made by NetworkManager\nsearch example.test\nnameserver 10.0.0.53\nnameserver\t2001:db8::53\nnameserver fe80::1%eth0\nnameserver 10.0.0.53\noptions edns0 trust-ad\n")
+println(__dnsResolvConf(conf))
+// expect: [10.0.0.53, 2001:db8::53]
+conf.writeText("search example.test\n")
+println(__dnsResolvConf(conf), __dnsResolvConf(FilePath(conf.parent!!, "no-such-resolv.conf")))
+// expect: [127.0.0.1] [127.0.0.1]
+conf.delete()
+// The system's: some, each an address.
+println(Dns.servers.size >= 1)
+// expect: true
