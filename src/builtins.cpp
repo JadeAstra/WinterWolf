@@ -5,12 +5,18 @@
 #define NOMINMAX
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <objbase.h>
+#include <shellapi.h>
 #endif
 
 #ifdef __linux__
 #include <sys/sysinfo.h>
 #endif
 #ifndef _WIN32
+#include <fcntl.h>
+#include <signal.h>
+#include <spawn.h>
+#include <sys/wait.h>
 #include <unistd.h>
 extern char** environ;
 #endif
@@ -21,14 +27,17 @@ extern char** environ;
 #include <algorithm>
 #include <bit>
 #include <cctype>
+#include <cerrno>
 #include <charconv>
 #include <chrono>
 #include <cmath>
+#include <cstring>
 #include <ctime>
 #include <filesystem>
 #include <fstream>
 #include <functional>
 #include <iostream>
+#include <thread>
 
 #include "builtins.h"
 #include "charset.h"
@@ -660,6 +669,67 @@ void registerGlobals(VM& vm) {
         char name[256] = {};
         if (gethostname(name, sizeof name - 1) == 0) return vm.str(name);
         return vm.str("localhost");
+#endif
+    });
+
+    // Opens an address (System.browse checked it: http, https or mailto, nothing in it but a
+    // URL's characters) in the program the system opens such addresses with, the user's browser
+    // or mail program, and returns at once: null, or why it could not. Windows: ShellExecuteW, on
+    // a thread of its own with COM started as the shell asks, whatever this thread has. Linux and
+    // the other Unixes: xdg-open, macOS: open, started in a session of their own with nothing of
+    // this program's input or output, and waited for on a thread of their own (xdg-open may run
+    // the browser itself), so that the program never waits on the browser nor leaves it a zombie.
+    // Refused in a sandbox (sandbox_natives.inc) and in a safe script (script.cpp).
+    vm.defineNative("__browse", 1, 1, [](VM& vm, int, Value* args) -> Value {
+        const std::string address = vm.toStr(args[0], "address");
+#ifdef _WIN32
+        const std::wstring wide = utf8ToWide(address);
+        INT_PTR result = 0;
+        std::thread opener([&] {
+            const HRESULT com = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+            result = reinterpret_cast<INT_PTR>(ShellExecuteW(nullptr, L"open", wide.c_str(), nullptr, nullptr, SW_SHOWNORMAL));
+            if (SUCCEEDED(com)) CoUninitialize();
+        });
+        opener.join();
+        if (result > 32) return Value::null();
+        if (result == SE_ERR_NOASSOC || result == SE_ERR_ASSOCINCOMPLETE) return vm.str("no program on this computer opens such an address");
+        return vm.str("Windows could not open it (ShellExecute's error " + std::to_string(result) + ")");
+#else
+#ifdef __APPLE__
+        const char* opener = "open";
+#else
+        const char* opener = "xdg-open";
+#endif
+        std::string word = address;
+        char* argv[] = {const_cast<char*>(opener), word.data(), nullptr};
+        posix_spawn_file_actions_t actions;
+        posix_spawn_file_actions_init(&actions);
+        for (int fd = 0; fd < 3; fd++) posix_spawn_file_actions_addopen(&actions, fd, "/dev/null", fd == 0 ? O_RDONLY : O_WRONLY, 0);
+        posix_spawnattr_t attributes;
+        posix_spawnattr_init(&attributes);
+        sigset_t defaults;
+        sigemptyset(&defaults);
+        sigaddset(&defaults, SIGPIPE);
+        posix_spawnattr_setsigdefault(&attributes, &defaults);
+        short flags = POSIX_SPAWN_SETSIGDEF;
+#ifdef POSIX_SPAWN_SETSID
+        flags |= POSIX_SPAWN_SETSID;
+#else
+        posix_spawnattr_setpgroup(&attributes, 0);
+        flags |= POSIX_SPAWN_SETPGROUP;
+#endif
+        posix_spawnattr_setflags(&attributes, flags);
+        pid_t pid = 0;
+        const int failure = posix_spawnp(&pid, opener, &actions, &attributes, argv, environ);
+        posix_spawn_file_actions_destroy(&actions);
+        posix_spawnattr_destroy(&attributes);
+        if (failure == ENOENT) return vm.str(std::string("there is no ") + opener + " here to open it with (on Linux, xdg-utils has it)");
+        if (failure != 0) return vm.str(std::string("could not start ") + opener + ": " + std::strerror(failure));
+        std::thread([pid] {
+            int status = 0;
+            while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+        }).detach();
+        return Value::null();
 #endif
     });
 

@@ -168,6 +168,7 @@
 {"Xml.scan", SandboxClass::Harmless, ""},
 {"__addExtendField", SandboxClass::Harmless, "checks what it is given"},
 {"__arguments", SandboxClass::Inside, "the sandbox's arguments, none unless given (part 4)"},
+{"__browse", SandboxClass::Refused, "open addresses in the system's browser"},
 {"__callHere", SandboxClass::Harmless, ""},
 {"__callThrowing", SandboxClass::Harmless, ""},
 {"__cmLnHypot", SandboxClass::Harmless, ""},

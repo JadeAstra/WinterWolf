@@ -758,6 +758,7 @@ WW_REFUSE(refuseFonts, "reads no fonts of the system's: Fonts.load(bytes) takes 
 WW_REFUSE(refuseInput, "reads no standard input")
 WW_REFUSE(refuseProgram, "sees nothing of the program's arguments, environment or machine")
 WW_REFUSE(refuseCompile, "compiles no code as it runs")
+WW_REFUSE(refuseBrowse, "opens nothing in the system's browser: what it needs is given it through its api")
 #undef WW_REFUSE
 
 // A native that refuses, standing in for `original`: of its name, its arguments' counts and
@@ -807,6 +808,7 @@ void makeSafe(VM& vm) {
     refuseIn(vm, "__text", refuseFonts, {"families", "hasFamily", "typefaces", "countIn", "load", "find", "fallback"});
     refuseGlobal(vm, "input", refuseInput);
     refuseGlobal(vm, "__compileHere", refuseCompile);  // Snippy's exec, eval and compile (part 5.5)
+    refuseGlobal(vm, "__browse", refuseBrowse);
     for (const char* name : {"__arguments", "__environment", "__setEnvironment", "__processId", "__hostName"}) refuseGlobal(vm, name, refuseProgram);
 }
 

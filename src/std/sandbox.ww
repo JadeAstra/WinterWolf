@@ -50,6 +50,8 @@ class Sandbox {
   // Its screen, in place of the real desktop (the sandbox plan, part 5): what its windows are
   // made on.
   val screen : SandboxScreen
+  // Its browser, in place of the system's: what System.browse opens addresses in.
+  val browser : SandboxBrowser
 
   internal fun init(handle : any, paths : PathStyle, screen : SandboxScreen = SandboxScreen()) {
     this.handle = handle
@@ -59,6 +61,7 @@ class Sandbox {
     this.faults = Faults(handle, network)
     this.files = SandboxFiles(handle)
     this.processes = Programs()
+    this.browser = SandboxBrowser()
   }
 
   // Process(...) and Process.run in it: the program of that name it was given, on a thread of
@@ -559,6 +562,48 @@ class Programs {
   // where it throws, its error written to its errors.
   fun add(name : string, program : (SandboxProcess) -> unit throws Exception) {
     byName[name] = program
+  }
+}
+
+// A sandbox's browser: System.browse in the sandbox opens its address here, never in the
+// system's. Every address is kept, in order, as System.browse wrote it; and where the test gave
+// the sandbox a browser of its own (onOpen), that is run with it on a thread of its own inside the
+// sandbox, as a person's browser would load the page, so that it reaches the sandbox's own web
+// server, names and ports (HttpClient, Dns, Socket in it) and nothing outside. With none given,
+// System.browse in it succeeds with the address only kept, as where a browser opened it.
+//   Sandbox.run(hostName = "shop") {
+//     browser.onOpen { address -> pages.add(HttpClient().get(address).body) }
+//     ...                                          // the program serves https://shop/ and opens it
+//     println(browser.opened)                      // ["https://shop/"]
+//   }
+class SandboxBrowser {
+  private val lock = Lock()
+  private var addresses : view List<string> = []
+  private var open : (suspend (string) -> unit throws Exception)? = null
+
+  // The addresses System.browse opened in the sandbox, in order, as it returned them.
+  val opened : view List<string>
+    get() => addresses
+
+  // System.browse in the sandbox from now on runs `open` with the address, on a thread of its own,
+  // not waiting for it; what it throws is an error nobody caught on that thread, as a
+  // thread's is (Program.onUncaughtError).
+  fun onOpen(open : suspend (string) -> unit throws Exception) {
+    lock.useKey { this.open = open }
+  }
+
+  // System.browse's, inside the sandbox.
+  internal fun browse(address : string) {
+    val opening = lock.useKey {
+      val more : List<string> = addresses.toList()
+      more.add(address)
+      addresses = more.frozen()
+      open
+    }
+    if (opening != null) {
+      val run = opening!!
+      thread(name = "browser", daemon = true) { run(address) }
+    }
   }
 }
 

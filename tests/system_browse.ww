@@ -1,0 +1,95 @@
+import Web.*
+
+// System.browse: an http, https or mailto address opened in the user's browser or mail program,
+// characters a URL does not hold as they are written with %, anything else refused. Nothing here
+// opens a real browser: on Linux an xdg-open of the test's own, first on the PATH, writes down
+// what it was given; on Windows, where ShellExecute would open the real one, only what is
+// refused before it is tried.
+
+val windows = System.os == OperatingSystem.windows
+
+// Not a web or mail address, or one naming no host: refused before anything is opened.
+for (address in ["file:///etc/passwd", "javascript:alert(1)", "C:\\Windows\\notepad.exe", "notepad", "http://", "https:///path", "mailto:",
+                 "ftp://example.com", ":http://x", "data:text/html,hi"]) {
+  try {
+    System.browse(address)
+    println("opened $address")
+  } catch (e : IllegalArgumentException) {
+    println(e.message)
+  }
+}
+// expect: System.browse opens http, https and mailto addresses, not 'file:///etc/passwd'
+// expect: System.browse opens http, https and mailto addresses, not 'javascript:alert(1)'
+// expect: System.browse opens http, https and mailto addresses, not 'C:\Windows\notepad.exe'
+// expect: System.browse opens http, https and mailto addresses, not 'notepad'
+// expect: 'http://' names no host
+// expect: 'https:///path' names no host
+// expect: 'mailto:' names no one to write to
+// expect: System.browse opens http, https and mailto addresses, not 'ftp://example.com'
+// expect: System.browse opens http, https and mailto addresses, not ':http://x'
+// expect: System.browse opens http, https and mailto addresses, not 'data:text/html,hi'
+
+// In a sandbox, the sandbox's browser, never the system's: the address kept, and a browser the
+// test gives it run inside the sandbox, where it loads the page from the program's own server.
+Sandbox.run(hostName = "shop") {
+  println(System.browse("https://example.com/a b"), browser.opened)
+  val server = HttpServer(8080, HttpRouter().get("/hello") { HttpResponse.html("<h1>hello from the shop</h1>") }).start()
+  val pages = Channel<string>(1)
+  browser.onOpen { address -> pages.send(HttpClient().get(address).body.decodeToString()) }
+  System.browse("http://shop:8080/hello")
+  println(pages.receive(), browser.opened)
+  server.stop()
+}
+// expect: https://example.com/a%20b ["https://example.com/a%20b"]
+// expect: <h1>hello from the shop</h1> ["https://example.com/a%20b", "http://shop:8080/hello"]
+
+// On Linux, what xdg-open is given: the address, spaces, quotes, $ and letters past ASCII
+// written with %, a % already before two hex digits kept; and the program goes on at once.
+suspend fun opened(address : string) : string {
+  if (windows) { return "" }
+  val dir = FilePath.createTempDirectory("ww_browse")
+  val got = dir.resolve("got.txt")
+  val fake = dir.resolve("xdg-open")
+  fake.writeText("#!/bin/sh\nprintf '%s' \"\$1\" > \"${got}.part\"\nmv \"${got}.part\" \"$got\"\nsleep 10\n")
+  fake.setPermissions(0o755)
+  val path = Program.environment["PATH"]
+  Program.environment["PATH"] = "$dir:$path"
+  val started = Instant.now()
+  val returned = System.browse(address)
+  val waited = Instant.now() - started
+  Program.environment["PATH"] = path
+  var tries = 0
+  while (!got.exists() and tries < 200) {
+    Thread.sleep(50.milliseconds)
+    tries += 1
+  }
+  val text = got.exists() ? got.readText() : "(xdg-open never ran)"
+  dir.deleteRecursively()
+  return (returned == text ? text : "returned $returned, xdg-open was given $text") + (waited < 5.seconds ? "" : " (waited $waited)")
+}
+val cases = [["https://example.com/a b?q=ü&x='it'\"\$`<>{}|\\^", "https://example.com/a%20b?q=%C3%BC&x=%27it%27%22%24%60%3C%3E%7B%7D%7C%5C%5E"],
+             ["  HTTP://Example.com/%41%zz%4  ", "http://Example.com/%41%25zz%254"],
+             ["mailto:someone@example.com?subject=Hi there", "mailto:someone@example.com?subject=Hi%20there"],
+             ["https://例え.jp/パス#frag", "https://%E4%BE%8B%E3%81%88.jp/%E3%83%91%E3%82%B9#frag"]]
+for (c in cases) {
+  println(windows ? true : opened(c[0]) == c[1])
+}
+// expect: true
+// expect: true
+// expect: true
+// expect: true
+
+// Linux without an xdg-open: an IOException that says so.
+var missing = "could not open https://example.com: there is no xdg-open here to open it with (on Linux, xdg-utils has it)"
+if (!windows) {
+  val path = Program.environment["PATH"]
+  Program.environment["PATH"] = FilePath.createTempDirectory("ww_browse_none").toString()
+  try {
+    System.browse("https://example.com")
+    missing = "no IOException"
+  } catch (e : IOException) {
+    missing = e.message ?: "an IOException with no message"
+  }
+  Program.environment["PATH"] = path
+}
+println(missing)   // expect: could not open https://example.com: there is no xdg-open here to open it with (on Linux, xdg-utils has it)

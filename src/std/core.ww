@@ -338,7 +338,60 @@ object System {
   // println writes is "\n" everywhere.
   val lineSeparator : string
     get() => os == OperatingSystem.windows ? "\r\n" : "\n"
+
+  // Opens `address`, a web address (http or https) or a mail one (mailto), in the program the
+  // system opens such addresses with, the user's browser or mail program, as Java's
+  // Desktop.browse does; it returns at once, not waiting for the browser. A character a URL does
+  // not hold as it is (a space, a quote, $, a letter past ASCII) is written as % and its UTF-8
+  // bytes, as a browser's address bar writes it, so that nothing in the address is read as
+  // anything but the address; the address as it was opened is returned:
+  //
+  //   System.browse("https://example.com/a b?q=ü")   // opens https://example.com/a%20b?q=%C3%BC
+  //
+  // An IllegalArgumentException for another kind of address (file:, javascript: and the rest)
+  // or a web address with no host; an IOException where the system could not open it (on Linux,
+  // with xdg-open; on macOS, open). In a sandbox, the sandbox's browser opens it (Sandbox.browser),
+  // never the system's; refused in a safe script, whose host gives it what it needs through its api.
+  fun browse(address : string) : string throws IOException {
+    val text = address.trim()
+    val colon = text.indexOf(':')
+    val scheme = colon <= 0 ? "" : text[..<colon].lower()
+    if (scheme != "http" and scheme != "https" and scheme != "mailto") {
+      throw IllegalArgumentException("System.browse opens http, https and mailto addresses, not '$address'")
+    }
+    val noHost = scheme == "mailto" ? text.size == colon + 1
+                                    : (!text[colon + 1..<text.size].startsWith("//") or text.size == colon + 3 or text[colon + 3] == '/')
+    if (noHost) {
+      throw IllegalArgumentException("'$address' names no " + (scheme == "mailto" ? "one to write to" : "host"))
+    }
+    val bytes = (scheme + text[colon..<text.size]).toBytes()
+    val out = StringBuilder()
+    val hex = "0123456789ABCDEF"
+    for (i in 0..<bytes.size) {
+      val b = bytes[i].toInt()
+      val c = b.char
+      val kept = (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or (c >= '0' and c <= '9') or "-._~:/?#[]@!&()*+,;=".contains(c) or
+                 (c == '%' and i + 2 < bytes.size and __isHexDigit(bytes[i + 1].toInt()) and __isHexDigit(bytes[i + 2].toInt()))
+      if (b < 128 and kept) { out.append(c) } else { out.append('%').append(hex[b >> 4]).append(hex[b & 15]) }
+    }
+    val opened = out.toString()
+    // In a sandbox, its own browser.
+    val box = Sandbox.current
+    if (box != null) {
+      box!!.browser.browse(opened)
+      return opened
+    }
+    val failed = __browse(opened)
+    if (failed != null) { throw IOException("could not open $opened: $failed") }
+    return opened
+  }
 }
+
+// Whether a byte is an ASCII hexadecimal digit.
+internal fun __isHexDigit(b : int) : bool => (b >= 48 and b <= 57) or (b >= 65 and b <= 70) or (b >= 97 and b <= 102)
+
+// Opens an address System.browse checked; null, or why it could not.
+external fun __browse(address : string) : string?
 
 // The systems System.os tells apart.
 enum OperatingSystem { windows, linux, macos }

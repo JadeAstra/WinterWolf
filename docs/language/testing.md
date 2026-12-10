@@ -70,6 +70,11 @@ val changes = Sandbox.run(copyFrom = FilePath("project")) { build(); files.chang
   a far side written in WinterWolf that can answer, reset (`peer.reset()`) or go silent
   (`peer.waitForever()`, when a read's `readTimeout` is up at once); a `ServerSocket` listens on a
   port of the sandbox's own, which `network.connect(port)` reaches.
+- **The browser**: `System.browse(address)` opens the address in the sandbox's own browser,
+  never the system's. `browser.opened` lists every address it was given, and a browser the test
+  adds with `browser.onOpen { address -> ... }` runs with each one, on a thread of its own inside
+  the sandbox. There it reaches the sandbox's own web server, names and ports, as a person's
+  browser would, so that a program serving a page and opening it is tested whole.
 - **Fonts and the clipboard**: the system's installed fonts, or with `fontsFrom` only those of a
   folder, so that text measures the same on every machine; a clipboard of its own.
 
