@@ -5300,26 +5300,48 @@ struct Checker::Impl {
     std::unordered_set<const CallExpr*> frozenHere;
     std::vector<FrozenVerdict> frozenVerdicts;
 
+    // Each read in std (maps and sets 2026-12-10, the plan's part 6): it makes its result new every
+    // time and keeps none of it.
     static bool freshListMaker(const FuncInfo* f) {
         static const std::unordered_set<std::string> fromList = {
             "map", "mapIndexed", "mapNotNull", "mapIndexedNotNull", "filter", "filterNot", "filterIndexed", "flatMap",
             "flatten", "sorted", "sortedBy", "sortedByDescending", "sortedWith", "sortedDescending", "reversed", "toList",
-            "take", "takeLast", "drop", "dropLast", "zip", "chunked", "windowed", "distinct"};
-        if (f->name == "List") return f->owner == nullptr && !f->isExtension;
-        if (!f->isExtension || f->owner != nullptr) return false;
+            "take", "takeLast", "drop", "dropLast", "zip", "chunked", "windowed", "distinct",
+            "toSet", "associate", "associateBy", "associateWith"};
+        static const std::unordered_set<std::string> fromMap = {"toMap", "filter", "filterKeys", "filterValues", "filterNot", "plus", "minus"};
+        static const std::unordered_set<std::string> fromSet = {"toList", "toSet", "union", "intersect", "subtract", "plus", "minus",
+                                                                 "filter", "filterNot"};
+        static const std::unordered_set<std::string> made = {"List", "Set", "mapOf", "setOf", "emptyMap", "emptySet"};
+        if (!f->isExtension) return f->owner == nullptr && made.count(f->name) != 0;
+        if (f->owner != nullptr) return false;
         switch (f->receiver.kind) {
             case Type::List: return fromList.count(f->name) != 0;
             case Type::String: return f->name == "split";
-            case Type::Set: return f->name == "toList";
+            case Type::Map: return fromMap.count(f->name) != 0;
+            case Type::Set: return fromSet.count(f->name) != 0;
             default: return false;
         }
     }
+    // A map's keys, values and entries are live views of it (D77): members, none of these, so a
+    // use of one lets the map out.
     static bool keepingMethod(const FuncInfo* f) {
         static const std::unordered_set<std::string> keeping = {
             "add", "addAll", "set", "get", "removeAt", "removeFirst", "removeLast", "clear", "sort", "sortBy",
             "sortByDescending", "reverse", "fill", "replaceAll", "contains", "indexOf", "lastIndexOf", "isEmpty",
             "isNotEmpty", "join"};
-        return f->isExtension && f->owner == nullptr && f->receiver.kind == Type::List && keeping.count(f->name) != 0;
+        static const std::unordered_set<std::string> keepingMap = {
+            "put", "set", "get", "getValue", "getOrDefault", "getOrElse", "getOrPut", "update", "putAll", "remove", "clear",
+            "contains", "isEmpty", "isNotEmpty"};
+        static const std::unordered_set<std::string> keepingSet = {
+            "add", "addAll", "remove", "removeAll", "retainAll", "removeIf", "clear", "contains", "containsAll", "isEmpty",
+            "isNotEmpty"};
+        if (!f->isExtension || f->owner != nullptr) return false;
+        switch (f->receiver.kind) {
+            case Type::List: return keeping.count(f->name) != 0;
+            case Type::Map: return keepingMap.count(f->name) != 0;
+            case Type::Set: return keepingSet.count(f->name) != 0;
+            default: return false;
+        }
     }
     // At each call of a function whose form is known: whether it is one of those above.
     void noteListCall(const FuncInfo* f, const Node& at) {
@@ -5356,7 +5378,7 @@ struct Checker::Impl {
         return f != nullptr && f->unit != nullptr && f->unit->prelude && lambdaInPlace(d);
     }
     bool freshList(const Expr& e) const {
-        return e.kind == ExprKind::List || (e.kind == ExprKind::Call && freshListCalls.count(&e) != 0);
+        return e.kind == ExprKind::List || e.kind == ExprKind::Map || (e.kind == ExprKind::Call && freshListCalls.count(&e) != 0);
     }
 
     // Each use of a local v in a function's body, and where it is: in which loops, lambdas and
@@ -5651,18 +5673,21 @@ struct Checker::Impl {
     std::string frozenRefusal(const CallExpr& c, const FrozenCandidate& f) {
         if (f.safe || f.receiver.nullable) return "it may be null (?.)";
         const Type& t = f.receiver;
-        if (t.kind == Type::Map || t.kind == Type::Set) return "a map or a set is copied; only a list is frozen where it is";
-        if (t.kind != Type::List) return "it is not known to be a list";
+        if (t.kind != Type::List && t.kind != Type::Map && t.kind != Type::Set) return "it is not known to be a list, a map or a set";
+        const std::string kindWord = t.kind == Type::Map ? "map" : t.kind == Type::Set ? "set" : "list";
         if (t.frozen) return "it is frozen already, and given as it is";
-        if (t.args.size() == 1) {
-            const Type item = withNull(t.args[0], false);
+        // A list's items and a map's values, which frozen() copies where they are lists, maps or sets;
+        // a map's keys and a set's items it keeps as they are, as it does in place (part 6).
+        const size_t held = t.kind == Type::List ? 0 : t.kind == Type::Map ? 1 : t.args.size();
+        if (held < t.args.size()) {
+            const Type item = withNull(t.args[held], false);
             if ((item.kind == Type::List || item.kind == Type::Map || item.kind == Type::Set) && !item.frozen)
-                return std::string("its items are changeable ") + (item.kind == Type::List ? "lists" : item.kind == Type::Map ? "maps" : "sets") +
-                       ", each of which would be copied all the same";
+                return std::string(t.kind == Type::Map ? "its values are changeable " : "its items are changeable ") +
+                       (item.kind == Type::List ? "lists" : item.kind == Type::Map ? "maps" : "sets") + ", each of which would be copied all the same";
         }
         const Expr& on = *static_cast<const MemberExpr&>(*c.callee).object;
         if (freshList(on)) return "";  // case A
-        if (on.kind != ExprKind::Name) return "it is neither a list just made nor a local variable";
+        if (on.kind != ExprKind::Name) return "it is neither one just made nor a local variable";
         if (f.fn == nullptr) return "it is not a function's local variable";
         const std::string& v = static_cast<const NameExpr&>(on).name;
         FrozenWalk walk(*this, v, &c);
@@ -5676,7 +5701,7 @@ struct Checker::Impl {
             return walk.binders > 1 ? "the name '" + v + "' is declared more than once in the function"
                                     : "'" + v + "' is not declared in the function as a val or var";
         if (walk.decl->init == nullptr || !freshList(*walk.decl->init))
-            return "'" + v + "' is not given a list just made where it is declared";
+            return "'" + v + "' is not given one just made where it is declared";
         if (!within(walk.callFrames, walk.declFrames) || !before(*walk.decl, *walk.callAt))
             return "frozen() is not where '" + v + "' is declared";
         for (size_t i = walk.declFrames.size(); i < walk.callFrames.size(); i++) {
@@ -5687,7 +5712,7 @@ struct Checker::Impl {
         for (const FrozenWalk::Use& u : walk.uses) {
             if (!before(*u.at, *walk.callAt)) return "'" + v + "' is used after frozen(), at " + at(*u.at);
             if (!before(*walk.decl, *u.at)) return "a '" + v + "' before its declaration, at " + at(*u.at);
-            if (!u.keeps) return "'" + v + "' is used where the list may be kept or given out, at " + at(*u.at);
+            if (!u.keeps) return "'" + v + "' is used where the " + kindWord + " may be kept or given out, at " + at(*u.at);
             if (!within(u.frames, walk.declFrames)) return "a '" + v + "' outside its declaration's reach, at " + at(*u.at);
             for (size_t i = walk.declFrames.size(); i < u.frames.size(); i++) {
                 const FrozenWalk::Frame& fr = u.frames[i];
@@ -5705,8 +5730,9 @@ struct Checker::Impl {
             unit = f.unit;
             const std::string why = frozenRefusal(*c, f);
             if (why.empty()) frozenHere.insert(c);
-            if (f.receiver.kind == Type::List && !f.receiver.frozen)
-                frozenVerdicts.push_back(FrozenVerdict{f.unit->file, c->line, c->col, why.empty(), f.unit->prelude, why});
+            if ((f.receiver.kind == Type::List || f.receiver.kind == Type::Map || f.receiver.kind == Type::Set) && !f.receiver.frozen)
+                frozenVerdicts.push_back(FrozenVerdict{f.unit->file, c->line, c->col, why.empty(), f.unit->prelude, why,
+                                                       f.receiver.kind == Type::Map ? "map" : f.receiver.kind == Type::Set ? "set" : "list"});
         }
         frozenCandidates.clear();
         unit = saved;

@@ -67,6 +67,7 @@ struct FrozenVerdict {
     bool here = false;
     bool standardLibrary = false;
     std::string why;
+    std::string what = "list";  // list, map or set (part 6)
 };
 
 // The type checker (M6.5): a pass of its own over the whole program, after it has been

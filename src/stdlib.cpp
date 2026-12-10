@@ -1288,6 +1288,8 @@ void registerListMethods(VM& vm) {
 void registerSetMethods(VM& vm) {
     const BuiltinType T = BuiltinType::Set;
     vm.defineMethod(T, "frozen", 0, 0, [](VM& vm, Value self, int, Value*) -> Value { return vm.frozenCopy(self); });
+    // frozen() where the checker found nothing else holds the set: the set itself frozen (part 6).
+    vm.defineMethod(T, "__frozenHere", 0, 0, [](VM& vm, Value self, int, Value*) -> Value { return vm.frozenHere(self); });
     // Set(), or Set(from): the items of a list, a range, another set, a string or a map.
     vm.defineNative("Set", 0, 1, [](VM& vm, int argc, Value* args) -> Value {
         // Made from a list, a set or a map's values that know what they hold, it holds the same (G25).
@@ -1419,6 +1421,8 @@ void registerMapMethods(VM& vm) {
     };
     vm.defineMethod(T, "toMap", 0, 0, copy);
     vm.defineMethod(T, "frozen", 0, 0, [](VM& vm, Value self, int, Value*) -> Value { return vm.frozenCopy(self); });
+    // frozen() where the checker found nothing else holds the map: the map itself frozen (part 6).
+    vm.defineMethod(T, "__frozenHere", 0, 0, [](VM& vm, Value self, int, Value*) -> Value { return vm.frozenHere(self); });
 
 }
 

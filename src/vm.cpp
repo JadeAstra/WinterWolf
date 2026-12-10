@@ -6299,7 +6299,29 @@ Value VM::frozenCopy(Value v, int depth) {
 Value VM::frozenHere(Value v) {
     // Anything but a changeable list of this core's own (or another core's, in a parallel
     // section) is given what frozen() gives it.
-    if (!v.isObjType(ObjType::List) || v.as.obj->frozen != 0 || v.as.obj->core != coreId_) return frozenCopy(v);
+    if (!v.isObj() || v.as.obj->frozen != 0 || v.as.obj->core != coreId_) return frozenCopy(v);
+    if (v.isObjType(ObjType::Map)) {
+        // A map (part 6): a value that is a list, a map or a set given a frozen copy in its place,
+        // as frozenCopy gives one; its keys as they are, as there.
+        ObjMap* map = asMap(v);
+        bool stable = true;
+        for (size_t i = 0; i < map->map.entries().size(); i++) {
+            const ValueMap::Entry entry = map->map.entries()[i];
+            if (!entry.live || (!entry.value.isObj() && entry.value.kind != ValueKind::Small && entry.value.kind != ValueKind::Ref)) continue;
+            const Value made = frozenCopy(entry.value, 1);
+            map->map.setValueAt(i, made);
+            stable = stable && stableKey(made);
+        }
+        map->type = frozenArgs(map->type);
+        map->frozen = stable ? 1 : 2;
+        return v;
+    }
+    if (v.isObjType(ObjType::Set) && !asSet(v)->view()) {
+        // A set (part 6): its items as they are, as frozenCopy keeps them.
+        v.as.obj->frozen = 1;
+        return v;
+    }
+    if (!v.isObjType(ObjType::List)) return frozenCopy(v);
     ObjList* list = asList(v);
     bool stable = true;
     if (list->packed()) {

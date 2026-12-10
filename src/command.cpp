@@ -521,12 +521,13 @@ const HelpEntry kHelp[] = {
     {"--std", "check", 1, "ww check --std <file>", "", "the standard library's own problems listed too",
      "Lists what the check finds in the standard library as well as in the program: for working on the standard\n"
      "library itself."},
-    {"--explain-frozen", "check", 1, "ww check --explain-frozen <file>", "", "what each frozen() on a list does",
-     "Lists each frozen() called on a list after the problems: whether it freezes the list where it is, with\n"
-     "nothing copied, or copies it, and then the first thing that kept it from freezing the list where it is. A\n"
-     "list is frozen where it is when it was just made (`[1, 2].frozen()`, `xs.map { }.frozen()`), or when it is a\n"
-     "function's local variable given a list just made, used only to add to, change and read it, and frozen() is\n"
-     "the last use of it."},
+    {"--explain-frozen", "check", 1, "ww check --explain-frozen <file>", "", "what each frozen() on a list, map or set does",
+     "Lists each frozen() called on a list, a map or a set after the problems: whether it freezes it where it is,\n"
+     "with nothing copied, or copies it, and then the first thing that kept it from freezing it where it is. One\n"
+     "is frozen where it is when it was just made (`[1, 2].frozen()`, `xs.map { }.frozen()`, `xs.toSet().frozen()`),\n"
+     "or when it is a function's local variable given one just made, used only to add to, change and read it, and\n"
+     "frozen() is the last use of it. A map's keys, values and entries are views of the map that live on: a use of\n"
+     "them counts as giving the map out."},
     {"--std", "lib", 1, "ww lib --std <folder> [--replace]", "", "the standard library's files, to be read only",
      "Writes the standard library's files, as they were when ww.exe was built, into <folder>/std, with a README.txt\n"
      "saying what this says: they are for reading only, and ww.exe can't and won't use them. It uses the copy\n"
@@ -1012,7 +1013,7 @@ int checkFile(const std::string& path, bool standardLibrary, bool explainFrozen)
         });
         for (const FrozenVerdict& v : verdicts)
             std::cout << v.file << ":" << v.line << ":" << v.col << ": frozen() "
-                      << (v.here ? std::string("freezes the list where it is") : "copies the list: " + v.why) << "\n";
+                      << (v.here ? "freezes the " + v.what + " where it is" : "copies the " + v.what + ": " + v.why) << "\n";
     }
     return checker.diagnostics.empty() ? 0 : kExitCompileError;
 }

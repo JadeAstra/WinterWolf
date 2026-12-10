@@ -329,6 +329,12 @@ capturing it in a lambda that may run later, or using it after `frozen()` makes 
 any other `frozen()` is; what the program sees is the same either way. `ww check --explain-frozen
 <file>` says of each `frozen()` on a list which it is, and for a copy, why.
 
+Maps and sets are frozen where they are the same way: one just made (`{"a": 1}.frozen()`,
+`xs.toSet().frozen()`, `xs.associateBy { it.id }.frozen()`), or a local variable given one just made,
+then only added to, changed and read (`m[k] = v`, `m[k, default = 0]++`, `m.getOrPut(k) { v }`,
+`m.remove(k)`, `s.add(x)`, `x in s`, `for (e in m)`), with `frozen()` the last use. A map's `keys`,
+`values` and `entries` are views of the map that live on, so using one makes the `frozen()` a copy.
+
 ```ww
 fun squares(n : int) : frozen List<int> {
   val out : List<int> = []

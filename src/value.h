@@ -625,6 +625,9 @@ public:
 
     // Includes removed entries (live == false); iterate by index and skip those.
     const std::vector<Entry>& entries() const { return entries_; }
+    // Gives the entry at `place` (one of entries(), live) another value, its key as it is: no key's
+    // hashCode run (freezing a map where it is, its values given frozen copies).
+    void setValueAt(size_t place, const Value& value) { entries_[place].value = value; }
     // Moves on with every key added or taken out (not with a value given to a key there): a for
     // going through the map stops with an error once it has (8.2i).
     uint64_t version() const { return version_; }
