@@ -1,6 +1,7 @@
 // The real host (M6.6.2): files as the system has them. What was in the standard library's file
 // functions (stdlib.cpp) until the host came, and does the same.
 #include "host.h"
+#include "value.h"  // utf16Keeping, utf8Keeping
 
 #ifdef _WIN32
 #define NOMINMAX
@@ -29,13 +30,27 @@ namespace {
 
 namespace fs = std::filesystem;
 
-// A path as the program wrote it is UTF-8, whatever the system's own encoding is.
+// A path as the program wrote it is UTF-8, whatever the system's own encoding is. On Windows, a
+// name holding half a UTF-16 pair alone (which Windows allows) comes back with the half kept
+// (kKeptSurrogateBase), and goes out as that half again, so the file can be opened by it.
+#ifdef _WIN32
+fs::path toPath(const std::string& utf8) {
+    const std::u16string units = utf16Keeping(utf8);
+    return fs::path(std::wstring(units.begin(), units.end()));
+}
+
+std::string fromPath(const fs::path& path) {
+    const std::wstring& units = path.native();
+    return utf8Keeping(reinterpret_cast<const char16_t*>(units.data()), units.size());
+}
+#else
 fs::path toPath(const std::string& utf8) { return fs::path(std::u8string(utf8.begin(), utf8.end())); }
 
 std::string fromPath(const fs::path& path) {
     const std::u8string text = path.u8string();
     return std::string(text.begin(), text.end());
 }
+#endif
 
 // Why a file could not be opened, where the stream says only that it failed: nothing there (or
 // no directory for it), a directory there, or else not allowed.

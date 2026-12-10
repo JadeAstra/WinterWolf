@@ -11,7 +11,7 @@ namespace ww {
 
 namespace {
 
-constexpr uint32_t kKeptBase = 0x10F800;  // loneSurrogateBase in src/std/string.ww
+constexpr uint32_t kKeptBase = kKeptSurrogateBase;
 constexpr size_t kBlock = 64;
 
 bool isKept(uint32_t c) { return c >= kKeptBase; }

@@ -70,22 +70,15 @@ void VM::checkRoomFor(uint64_t bytes) {
 }
 
 #ifdef _WIN32
-// UTF-16 from Windows as UTF-8.
+// UTF-16 from Windows as UTF-8, a lone surrogate kept (value.cpp).
 static std::string wideToUtf8(const std::wstring& wide) {
-    if (wide.empty()) return std::string();
-    const int size = WideCharToMultiByte(CP_UTF8, 0, wide.data(), static_cast<int>(wide.size()), nullptr, 0, nullptr, nullptr);
-    std::string utf8(static_cast<size_t>(size > 0 ? size : 0), '\0');
-    if (size > 0) WideCharToMultiByte(CP_UTF8, 0, wide.data(), static_cast<int>(wide.size()), utf8.data(), size, nullptr, nullptr);
-    return utf8;
+    return utf8Keeping(reinterpret_cast<const char16_t*>(wide.data()), wide.size());
 }
 
-// UTF-8 as Windows' UTF-16.
+// UTF-8 as Windows' UTF-16, a kept lone surrogate given back as itself.
 static std::wstring utf8ToWide(const std::string& utf8) {
-    if (utf8.empty()) return std::wstring();
-    const int size = MultiByteToWideChar(CP_UTF8, 0, utf8.data(), static_cast<int>(utf8.size()), nullptr, 0);
-    std::wstring wide(static_cast<size_t>(size > 0 ? size : 0), L'\0');
-    if (size > 0) MultiByteToWideChar(CP_UTF8, 0, utf8.data(), static_cast<int>(utf8.size()), wide.data(), size);
-    return wide;
+    const std::u16string units = utf16Keeping(utf8);
+    return std::wstring(units.begin(), units.end());
 }
 #endif
 

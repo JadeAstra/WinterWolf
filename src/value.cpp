@@ -689,6 +689,43 @@ void putUnit(std::string& out, size_t at, uint8_t width, uint32_t c) {
 
 }  // namespace
 
+// UTF-8 text as UTF-16 units, a kept lone surrogate (kKeptSurrogateBase and up) given back as
+// itself: what Windows takes for a path, the console and the rest (host.cpp, io.cpp).
+std::u16string utf16Keeping(std::string_view utf8) {
+    std::u16string out;
+    out.reserve(utf8.size());
+    for (size_t i = 0; i < utf8.size();) {
+        const uint32_t c = decodeUtf8(utf8, i);
+        if (c >= kKeptSurrogateBase) {
+            out += static_cast<char16_t>(c - kKeptSurrogateBase + 0xD800);
+        } else if (c >= 0x10000) {
+            out += static_cast<char16_t>(0xD800 + ((c - 0x10000) >> 10));
+            out += static_cast<char16_t>(0xDC00 + ((c - 0x10000) & 0x3FF));
+        } else {
+            out += static_cast<char16_t>(c);
+        }
+    }
+    return out;
+}
+
+// UTF-16 units as UTF-8 text, a pair made one character and a surrogate alone kept (a file name
+// Windows holds may have one: the name comes back as it is, to open the file by).
+std::string utf8Keeping(const char16_t* units, size_t count) {
+    std::string out;
+    out.reserve(count);
+    for (size_t i = 0; i < count; i++) {
+        uint32_t c = units[i];
+        if (c >= 0xD800 && c <= 0xDBFF && i + 1 < count && units[i + 1] >= 0xDC00 && units[i + 1] <= 0xDFFF) {
+            c = 0x10000 + ((c - 0xD800) << 10) + (units[i + 1] - 0xDC00);
+            i++;
+        } else if (c >= 0xD800 && c <= 0xDFFF) {
+            c = kKeptSurrogateBase + c - 0xD800;
+        }
+        appendUtf8(out, c);
+    }
+    return out;
+}
+
 namespace {
 
 // Characters of type From written out as type To, at least as wide.

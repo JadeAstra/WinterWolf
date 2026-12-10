@@ -94,6 +94,8 @@ std::string encodeText(std::string_view utf8, Charset cs) {
         const bool big = bigEndian(cs);
         if (c < 0x10000) {
             putUnit16(out, c, big);
+        } else if (c >= kKeptSurrogateBase) {
+            putUnit16(out, c - kKeptSurrogateBase + 0xD800, big);  // a lone surrogate kept: itself again
         } else {
             putUnit16(out, 0xD800 + ((c - 0x10000) >> 10), big);
             putUnit16(out, 0xDC00 + ((c - 0x10000) & 0x3FF), big);
@@ -139,8 +141,9 @@ std::string decodeText(std::string_view bytes, Charset cs) {
                 continue;
             }
         }
-        // A surrogate on its own is no character.
-        appendUtf8(out, unit >= 0xD800 && unit <= 0xDFFF ? 0xFFFD : unit);
+        // A surrogate on its own is kept, as the character standing for it (kKeptSurrogateBase), so
+        // that text read and written again is the same bytes.
+        appendUtf8(out, unit >= 0xD800 && unit <= 0xDFFF ? kKeptSurrogateBase + unit - 0xD800 : unit);
     }
     if (at < bytes.size()) appendUtf8(out, 0xFFFD);  // half a unit at the end
     return out;

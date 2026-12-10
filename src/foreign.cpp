@@ -511,6 +511,8 @@ void registerForeign(VM& vm) {
             if (c >= 0xD800 && c < 0xDC00 && i + 1 < units.size() && units[i + 1] >= 0xDC00 && units[i + 1] < 0xE000) {
                 c = 0x10000 + ((c - 0xD800) << 10) + (static_cast<uint32_t>(units[i + 1]) - 0xDC00);
                 i++;
+            } else if (c >= 0xD800 && c <= 0xDFFF) {
+                c = kKeptSurrogateBase + c - 0xD800;  // a lone surrogate, kept
             }
             appendUtf8(utf8, c);
         }
@@ -537,7 +539,9 @@ void registerForeign(VM& vm) {
         const Characters chars = Characters::fromUtf8(text);
         for (size_t i = 0; i < chars.size(); i++) {
             const uint32_t c = chars[i];
-            if (c >= 0x10000) {
+            if (c >= kKeptSurrogateBase) {
+                units.push_back(static_cast<uint16_t>(c - kKeptSurrogateBase + 0xD800));  // a lone surrogate kept: itself again
+            } else if (c >= 0x10000) {
                 units.push_back(static_cast<uint16_t>(0xD800 + ((c - 0x10000) >> 10)));
                 units.push_back(static_cast<uint16_t>(0xDC00 + ((c - 0x10000) & 0x3FF)));
             } else {

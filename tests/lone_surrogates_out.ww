@@ -1,0 +1,36 @@
+// A lone surrogate kept in a string (charKeepingSurrogate) leaves as itself wherever text leaves
+// as UTF-16, and comes back kept: so UTF-16 read and written again is the same bytes, as it is for
+// JSnip's strings and Python's with surrogatepass. The expected text is CPython's where it has one.
+val s = "a" + charKeepingSurrogate(0xD834) + "b😀"
+println(s.toBytes(Charset.utf16be).toHex())   // expect: 0061d8340062d83dde00
+println(charKeepingSurrogate(0xDC00).toString().toBytes(Charset.utf16le).toHex())   // expect: 00dc
+println(s.toBytes(Charset.utf16).toHex())   // expect: feff0061d8340062d83dde00
+val back = "0061d8340062".hexToBytes().decodeToString(Charset.utf16be)
+println(back.size, back[1].isKeptSurrogate(), back[1].codeKeepingSurrogate().toString(16))   // expect: 3 true d834
+println(s.toBytes(Charset.utf16le).decodeToString(Charset.utf16le) == s)   // expect: true
+// A high half with a low half after it is a pair, read as one character.
+println("d83dde00".hexToBytes().decodeToString(Charset.utf16be) == "😀")   // expect: true
+
+// Into and out of memory as UTF-16, as Windows takes its text.
+Memory(32).use { m ->
+  m.putString16(0, s)
+  println(m.string16(0) == s, m.uint16(2).toString(16))   // expect: true d834
+}
+
+// JSON: kept when read from a \u escape alone, written back as that escape.
+println(Json.write("a" + charKeepingSurrogate(0xD834) + "b"), Json.write(charKeepingSurrogate(0xDE00).toString()), Json.write("😀"))   // expect: "a\ud834b" "\ude00" "\ud83d\ude00"
+val read = Json.read("\"\\ud834x\"") as string
+println(read.size, read[0].codeKeepingSurrogate().toString(16), Json.write(read))   // expect: 2 d834 "\ud834x"
+println(Json.read("\"\\ude00\"") == charKeepingSurrogate(0xDE00).toString())   // expect: true
+
+// In a set with no place for it, a question mark, as for any other.
+println(s.toBytes(Charset.latin1).toHex())   // expect: 613f623f
+
+// A file name holding one (Windows allows half a pair in a name): written, listed and read back by
+// the name listed, which before crashed ww on Windows when it listed the folder.
+val dir = FilePath.createTempDirectory("ww-lone-names")
+val name = "a" + charKeepingSurrogate(0xD800) + "b.txt"
+FilePath(dir, name).writeText("inside")
+val listed = dir.list().map { it.name }
+println(listed.size, listed[0] == name, FilePath(dir, listed[0]).readText())   // expect: 1 true inside
+dir.deleteRecursively()

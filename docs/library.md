@@ -386,7 +386,8 @@ Each text call reads and writes UTF-8, or the character set given: `Charset.utf8
 D127; `utf16` reads in the order a byte order mark says and writes big-endian after one, as
 Java's "UTF-16"), and so do
 `string.toBytes(charset)` and `bytes.decodeToString(charset)`. A character a set has no place
-for is written as `?`, and bytes that spell no character are read as U+FFFD. A path may hold
+for is written as `?`, and bytes that spell no character are read as U+FFFD, but for half a UTF-16
+pair alone, which is kept (`charKeepingSurrogate`) and written back as itself. On Windows a file name may hold such a half too, and comes back with it kept. A path may hold
 any characters. Each of `readText`, `writeText` and the like reads or writes the whole file.
 `writeText(text, permissions = 0o600)` and `writeBytes(data, permissions = 0o600)` give the
 file its permission bits before a byte is in it, made or there already, whatever the umask: a

@@ -44,6 +44,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <cwchar>
 extern char** environ;
 #endif
 
@@ -360,21 +361,15 @@ void endSimulated(SimulatedProcess& p, int code, bool killed) {
 
 // ---- Windows: streams ----
 
+// Windows' UTF-16 and back, a lone surrogate kept both ways (value.cpp).
 std::wstring widen(const std::string& utf8) {
-    if (utf8.empty()) return std::wstring();
-    const int size = MultiByteToWideChar(CP_UTF8, 0, utf8.data(), static_cast<int>(utf8.size()), nullptr, 0);
-    std::wstring wide(static_cast<size_t>(size), L'\0');
-    MultiByteToWideChar(CP_UTF8, 0, utf8.data(), static_cast<int>(utf8.size()), wide.data(), size);
-    return wide;
+    const std::u16string units = utf16Keeping(utf8);
+    return std::wstring(units.begin(), units.end());
 }
 
 std::string narrow(const wchar_t* wide, int length = -1) {
-    const int size = WideCharToMultiByte(CP_UTF8, 0, wide, length, nullptr, 0, nullptr, nullptr);
-    if (size <= 0) return std::string();
-    std::string utf8(static_cast<size_t>(size), '\0');
-    WideCharToMultiByte(CP_UTF8, 0, wide, length, utf8.data(), size, nullptr, nullptr);
-    if (length < 0 && !utf8.empty() && utf8.back() == '\0') utf8.pop_back();
-    return utf8;
+    const size_t count = length < 0 ? std::wcslen(wide) : static_cast<size_t>(length);
+    return utf8Keeping(reinterpret_cast<const char16_t*>(wide), count);
 }
 
 // What Windows has to say about an error code.

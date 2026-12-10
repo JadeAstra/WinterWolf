@@ -334,6 +334,13 @@ extern thread_local KeyMethods* keyMethods;
 
 // How many characters (Unicode code points) a piece of UTF-8 text holds.
 size_t countCharacters(std::string_view s);
+// A lone UTF-16 surrogate (U+D800 to U+DFFF), which a string cannot hold, is kept as the character
+// this many past it, U+10F800 to U+10FFFF (src/std/string.ww's charKeepingSurrogate), and given
+// back as the surrogate wherever text leaves as UTF-16 (charset.cpp, utf16.cpp).
+constexpr uint32_t kKeptSurrogateBase = 0x10F800;
+// UTF-8 as UTF-16 units and back, a lone surrogate kept both ways (value.cpp).
+std::u16string utf16Keeping(std::string_view utf8);
+std::string utf8Keeping(const char16_t* units, size_t count);
 // Adds character `c` to `out` as UTF-8.
 void appendUtf8(std::string& out, uint32_t c);
 // The hash of a string's characters taken one more character `c` in: a string's hash is the
