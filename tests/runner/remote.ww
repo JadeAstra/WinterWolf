@@ -301,38 +301,38 @@ fun connectTo(server : RemoteServer, keys : Keys) : TlsSocket throws IOException
 // folders are sent (the folder tests is in).
 data RemoteTarget(val server : RemoteServer, val keys : Keys, val root : FilePath)
 
-// A file a run needs: where it goes in the run's folder ("tests/a.ww", with /), and where it is here.
-data RunFile(val path : string, val file : FilePath)
+// A file a run needs: where it goes in the run's folder ("tests/a.ww", with /), where it is here,
+// and its size and when it was last written (ns) as the folder's listing gave them, -1 and 0 for
+// one not listed: offerFiles hashes again only a file whose size or time is not what it was.
+data RunFile(val path : string, val file : FilePath, val size : int = -1, val written : int = 0)
+
+// Each file below `dir` but for those runs leave (*.tmp), added to `found` as `prefix` + its path
+// below `dir`, with its size and time as the listing gives them (on Windows in the same call).
+fun addListed(found : List<RunFile>, dir : FilePath, prefix : string) {
+  var listed : List<DirEntry> = []
+  try { listed = dir.entries() } catch (e : IOException) { return }
+  for (e in listed) {
+    if (e.isDirectory) {
+      addListed(found, e.path, prefix + e.name + "/")
+    } else if (e.isFile and !e.name.endsWith(".tmp")) {
+      found.add(RunFile(prefix + e.name, e.path, e.size, e.lastModified?.epochNanoseconds ?: 0))
+    }
+  }
+}
 
 // What the runner of a checkout reads, as RunFiles: the ww tested (as "ww.exe" or "ww"), and every
 // file in the folders the runner reads beside tests (examples, src/std, lib, tools, docs), but for
 // files that runs leave (*.tmp).
 fun runFiles(ww : FilePath, root : FilePath) : List<RunFile> {
   val found : List<RunFile> = [RunFile(ww.name.endsWith(".exe") ? "ww.exe" : "ww", ww)]
-  for (folder in ["tests", "examples", "src/std", "lib", "tools", "docs"]) {
-    val top = FilePath(root, folder)
-    if (!top.isDirectory()) { continue }
-    for (f in top.walk()) {
-      if (f.isFile() and !f.name.endsWith(".tmp")) {
-        found.add(RunFile(folder + "/" + f.relativeTo(top).text.replace("\\", "/"), f))
-      }
-    }
-  }
+  for (folder in ["tests", "examples", "src/std", "lib", "tools", "docs"]) { addListed(found, FilePath(root, folder), folder + "/") }
   return found
 }
 
 // What a build of a checkout reads: CMakeLists.txt and the folders it names (cmake, src, lib).
 fun buildFiles(root : FilePath) : List<RunFile> {
   val found : List<RunFile> = [RunFile("CMakeLists.txt", FilePath(root, "CMakeLists.txt"))]
-  for (folder in ["cmake", "src", "lib"]) {
-    val top = FilePath(root, folder)
-    if (!top.isDirectory()) { continue }
-    for (f in top.walk()) {
-      if (f.isFile() and !f.name.endsWith(".tmp")) {
-        found.add(RunFile(folder + "/" + f.relativeTo(top).text.replace("\\", "/"), f))
-      }
-    }
-  }
+  for (folder in ["cmake", "src", "lib"]) { addListed(found, FilePath(root, folder), folder + "/") }
   return found
 }
 
@@ -593,17 +593,80 @@ data RunResult(val report : string, val exitCode : int, val filesSent : int, val
 // How many files, and bytes, went to a server.
 data SentFiles(val files : int, val bytes : int)
 
+// The hashes of the files runs and builds offer, kept from one to the next: each file's hash with
+// the size and time its listing gave when it was hashed, and a file listed with the same size and
+// time taken as the same (the user, 2026-12-10, of a run that took 17 minutes to start: every run
+// read and hashed every file it might send, some 60,000 and 191 MB, 57,000 of them tests/remote's
+// test262, 16 s in a folder Defender leaves out and minutes in one it reads each file of). One file
+// for every checkout on this computer, written whole and then moved into place, so that runners
+// that write it at once lose nothing but each other's new hashes; a file not offered for 14 days
+// is left out of it.
+class KeptHashes(val file : FilePath) {
+  // By the file's path here: its size, time (ns), the day it was last offered and its hash.
+  private val known : Map<string, List<string>> = {:}
+  private val today = "${Instant.now().epochSeconds / 86400}"
+  var hashed = 0
+  var reused = 0
+
+  static {
+    fun read() : KeptHashes {
+      val kept = KeptHashes(FilePath(stateFolder("remote-client"), "hashes.txt"))
+      try {
+        for (line in kept.file.readText().split("\n")) {
+          val parts = line.split("\t")
+          if (parts.size == 5) { kept.known[parts[4]] = parts[0 ..< 4].toList() }
+        }
+      } catch (e : IOException) { }
+      return kept
+    }
+  }
+
+  // The file's hash: the one kept, where its size and time are those it was hashed at; otherwise
+  // read and hashed, and kept.
+  fun hashOf(f : RunFile) : string throws IOException {
+    val size = f.size >= 0 ? f.size : f.file.size()
+    val written = f.size >= 0 ? f.written : (f.file.lastModified()?.epochNanoseconds ?: 0)
+    val at = f.file.absolute.text
+    val k = known[at]
+    if (written != 0 and k != null and k!![0] == "$size" and k!![1] == "$written") {
+      k!![2] = today
+      reused++
+      return k!![3]
+    }
+    val hash = Sha256.hash(f.file.readBytes()).toHex()
+    if (written != 0) { known[at] = ["$size", "$written", today, hash] }
+    hashed++
+    return hash
+  }
+
+  // Written whole, then moved into place; one it cannot write is left as it was.
+  fun write() {
+    val oldest = today.toInt() - 14
+    val out = StringBuilder()
+    for ((at, k) in known) {
+      if (k[2].toInt() >= oldest) { out.append(k.join("\t")).append("\t").append(at).append("\n") }
+    }
+    try {
+      file.parent!!.mkdir()
+      val part = FilePath(file.parent!!, "hashes-${Process.currentPid()}.part")
+      part.writeText(out.toString())
+      part.moveTo(file, overwrite = true)
+    } catch (e : IOException) { }
+  }
+}
+
 // `request` sent with `files` listed under `key` (each one's path, hash and size), then the files
 // the server says it needs.
 fun offerFiles(wire : Wire, files : List<RunFile>, request : Map<string, any?>, key : string) : SentFiles throws IOException {
   val hashes : Map<string, RunFile> = {:}
   val manifest : List<any?> = []
+  val kept = KeptHashes.read()
   for (f in files) {
-    val data = f.file.readBytes()
-    val hash = Sha256.hash(data).toHex()
+    val hash = kept.hashOf(f)
     hashes[hash] = f
-    manifest.add({"path": f.path, "hash": hash, "size": data.size})
+    manifest.add({"path": f.path, "hash": hash, "size": f.size >= 0 ? f.size : f.file.size()})
   }
+  kept.write()
   request[key] = manifest
   wire.sendJson(request)
   val need = wire.receiveJson()

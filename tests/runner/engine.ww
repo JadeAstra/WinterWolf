@@ -38,6 +38,36 @@ enum Status { waiting, running, passed, failed, skipped }
 // What a check is.
 enum Kind { file, checker, testing, shell, cache, whole, described, page, icon, budgets }
 
+// The start-up budgets' measure of a computer's speed (runBudgets): work that is not ww's checking
+// or compiling, each kind the best of five, in ms.
+val speedProbe = [
+  "class Node(val left : Node?, val right : Node?, val n : int)",
+  "fun make(d : int, n : int) : Node => d == 0 ? Node(null, null, n) : Node(make(d - 1, n * 2), make(d - 1, n * 2 + 1), n)",
+  "fun walk(t : Node?) : int => t == null ? 0 : t!!.n % 7 + walk(t!!.left) + walk(t!!.right)",
+  "fun timed(work : () -> int) : float {",
+  "  var best = 1000000.0",
+  "  for (r in 0 ..< 5) {",
+  "    val from = clock()",
+  "    work()",
+  "    best = Math.min(best, (clock() - from) * 1000.0)",
+  "  }",
+  "  return best",
+  "}",
+  "val words : List<string> = []",
+  "var x = 12345",
+  "for (i in 0 ..< 200000) {",
+  "  x = (x * 1103515245 + 12345) % 2147483648",
+  "  words.add(\"w\" + x)",
+  "}",
+  "val sortMs = timed { val c = words.toList(); c.sort(); c.size }",
+  "val treeMs = timed { walk(make(17, 1)) }",
+  "val textMs = timed {",
+  "  val b = StringBuilder()",
+  "  for (i in 0 ..< 200000) { b.append(\"x\").append(i).append(' ') }",
+  "  b.toString().split(\" \").size",
+  "}",
+  "println(\"sort \" + sortMs + \" tree \" + treeMs + \" text \" + textMs)"].join("\n") + "\n"
+
 // The runtime's stress settings (D163), each run with its variable set: a list's value items read
 // as copies, a change of thread at every safe point, each C++ function's result checked against
 // its declaration, a collection at every safe point; native code made on another core, as
@@ -904,6 +934,33 @@ class Suite(val options : Options) {
                   dropped.map { p -> partOf.keys.firstOrNull { partOf[it] == p } ?: p }.join(", ") + ")"
     val compile = {"WW_TIMES": "compile"}
 
+    // How much slower this computer is than the one the budgets were set on, which widens them
+    // here by that much and never narrows them (the user, 2026-12-10, of intel, where main's own
+    // build took 1.7 times this PC's: "Scale by a measured factor"). Work that is not ww's
+    // checking or compiling, so that a change to those is still caught: strings sorted, a tree of
+    // objects made and walked, text built and split, each the best of five in a process, of three
+    // processes; their times against this PC's, the geometric mean. Checked 2026-12-10: intel
+    // 1.81 (its start-up 1.72 times this PC's), the AMD 1.19 (1.15). Of the i9-14900KF the budgets
+    // were set on, at 0.9.50275: when ww makes this work faster, these come down with it.
+    val speedFile = FilePath(dir, "speed.ww")
+    speedFile.writeText(speedProbe)
+    val probeBest : Map<string, float> = {:}
+    for (r in 0 ..< 3) {
+      val run = ww(item, [speedFile.text], dir, cache)
+      for (m in Regex("(sort|tree|text) ([\\d.]+)").findAll(run.lines.join(" "))) {
+        val t = m.groupValues[2].toFloat()
+        val k = m.groupValues[1]
+        if (probeBest[k] == null or t < probeBest[k]!!) { probeBest[k] = t }
+      }
+    }
+    var factor = 1.0
+    if (probeBest.size == 3) {
+      val g = Math.pow(probeBest["sort"]!! / 59.0 * (probeBest["tree"]!! / 40.0) * (probeBest["text"]!! / 90.0), 1.0 / 3.0)
+      factor = Math.max(1.0, Math.round(g * 100.0) / 100.0)
+    }
+    val probeText = probeBest.size == 3 ?
+      "sort ${Math.round(probeBest["sort"]!!)} ms, tree ${Math.round(probeBest["tree"]!!)}, text ${Math.round(probeBest["text"]!!)} (59, 40 and 90 where the budgets were set)" : "not timed"
+
     // ww starting and doing nothing, timed here; the rest as ww reports it.
     var start = 1000000.0
     for (r in 0 ..< 7) {
@@ -957,20 +1014,22 @@ class Suite(val options : Options) {
     // 500 and 100 ms for each 20,000 lines, and never less than 500 and 100; 20 ms on top of ww
     // starting for each 131 files, the program's when the budgets were set (2026-10-18: 98 tests
     // and examples, 7 files of folders they import, 15 of the standard library, 11 of Jade), and
-    // never less than 20.
-    val firstBudget = Math.max(500.0, 500.0 * lines.toFloat() / 20000.0)
-    val changeBudget = Math.max(100.0, 100.0 * lines.toFloat() / 20000.0)
-    val secondBudget = Math.max(20.0, 20.0 * files.toFloat() / 131.0)
+    // never less than 20. Each times this computer's speed, as measured above.
+    val firstBudget = Math.max(500.0, 500.0 * lines.toFloat() / 20000.0) * factor
+    val changeBudget = Math.max(100.0, 100.0 * lines.toFloat() / 20000.0) * factor
+    val secondBudget = Math.max(20.0, 20.0 * files.toFloat() / 131.0) * factor
+    val per = factor > 1.0 ? ", times $factor for this computer's speed" : ""
     fun ms(v : any) : string => "${Math.round((v as float) * 10.0) / 10.0} ms"
     item.measured = "program: ${parts.size} tests and examples, the standard library and Jade, $lines lines, $files files$leftOut\n" +
+                    "this computer's speed: $probeText, the budgets times $factor\n" +
                     "ww starting:           ${ms(start)}\n" +
-                    "first run:               ${ms(first[0])}  (budget ${firstBudget.toInt()}, 500 per 20,000 lines)    ${first[2]}\n" +
-                    "second run, unchanged:   ${ms(second[0])}, ${ms(second[1])} on top of ww starting (budget ${secondBudget.toInt()}, 20 per 131 files)    ${second[2]}\n" +
-                    "after a one-line change: ${ms(edited[0])}  (budget ${changeBudget.toInt()}, 100 per 20,000 lines)    ${edited[2]}"
-    item.results["first run"] = (first[0] as float) <= firstBudget ? "" : "took ${ms(first[0])}, budget ${firstBudget.toInt()} ms (500 per 20,000 lines)"
+                    "first run:               ${ms(first[0])}  (budget ${firstBudget.toInt()}, 500 per 20,000 lines$per)    ${first[2]}\n" +
+                    "second run, unchanged:   ${ms(second[0])}, ${ms(second[1])} on top of ww starting (budget ${secondBudget.toInt()}, 20 per 131 files$per)    ${second[2]}\n" +
+                    "after a one-line change: ${ms(edited[0])}  (budget ${changeBudget.toInt()}, 100 per 20,000 lines$per)    ${edited[2]}"
+    item.results["first run"] = (first[0] as float) <= firstBudget ? "" : "took ${ms(first[0])}, budget ${firstBudget.toInt()} ms (500 per 20,000 lines$per)"
     item.results["second run"] = (second[1] as float) <= secondBudget ? "" :
-                                 "took ${ms(second[1])} on top of ww starting, budget ${secondBudget.toInt()} ms (20 per 131 files)"
-    item.results["after a change"] = (edited[0] as float) <= changeBudget ? "" : "took ${ms(edited[0])}, budget ${changeBudget.toInt()} ms (100 per 20,000 lines)"
+                                 "took ${ms(second[1])} on top of ww starting, budget ${secondBudget.toInt()} ms (20 per 131 files$per)"
+    item.results["after a change"] = (edited[0] as float) <= changeBudget ? "" : "took ${ms(edited[0])}, budget ${changeBudget.toInt()} ms (100 per 20,000 lines$per)"
   }
 
   // A folder and all in it copied to `to`.
