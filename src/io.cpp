@@ -1542,7 +1542,7 @@ std::shared_ptr<Stream> listenUnix(VM& vm, const std::string& path, int backlog)
 // ---- POSIX: a file read and written at a position (RandomAccessFile, M9/M10) ----
 
 bool openRandom(const std::string& path, bool writable, Outcome& out) {
-    const int fd = ::open(path.c_str(), (writable ? O_RDWR | O_CREAT : O_RDONLY) | O_CLOEXEC, 0666);
+    const int fd = ::open(bytesKeeping(path).c_str(), (writable ? O_RDWR | O_CREAT : O_RDONLY) | O_CLOEXEC, 0666);
     if (fd < 0) {
         const int code = errno;
         out.error = std::string(writable ? "cannot open file '" : "cannot read file '") + path + "': " + std::strerror(code);
@@ -1626,7 +1626,7 @@ bool syncOpen(Stream& s, std::string& error) {
 bool openFile(const std::string& path, const std::string& mode, Outcome& out) {
     const bool reading = mode == "r";
     const int flags = reading ? O_RDONLY : O_WRONLY | O_CREAT | (mode == "a" ? O_APPEND : O_TRUNC);
-    const int fd = ::open(path.c_str(), flags | O_CLOEXEC, 0666);
+    const int fd = ::open(bytesKeeping(path).c_str(), flags | O_CLOEXEC, 0666);
     if (fd < 0) {
         const int code = errno;
         out.error = std::string(reading ? "cannot read file '" : "cannot write file '") + path + "': " + systemMessage(code);
@@ -1679,7 +1679,7 @@ std::array<std::shared_ptr<Stream>, 4> startProcess(VM& vm, const Spawn& spawn) 
             child[k] = fds.add(::open("/dev/null", (childReads ? O_RDONLY : O_WRONLY) | O_CLOEXEC));
         } else if (!mode.empty() && (mode[0] == '>' || mode[0] == '<')) {
             const bool append = mode.compare(0, 2, ">>") == 0;
-            const std::string path = mode.substr(append ? 2 : 1);
+            const std::string path = bytesKeeping(mode.substr(append ? 2 : 1));
             const int fd = mode[0] == '<' ? ::open(path.c_str(), O_RDONLY | O_CLOEXEC)
                                           : ::open(path.c_str(), O_WRONLY | O_CREAT | (append ? O_APPEND : O_TRUNC) | O_CLOEXEC, 0666);
             if (fd < 0) throw ioError(vm, "cannot open '" + path + "' for the process: " + systemMessage(errno));
@@ -1694,7 +1694,8 @@ std::array<std::shared_ptr<Stream>, 4> startProcess(VM& vm, const Spawn& spawn) 
     for (int k = 0; k < 3; k++)
         if (child[k] >= 0) posix_spawn_file_actions_adddup2(&actions, child[k], k);
     if (spawn.modes[2] == "merge") posix_spawn_file_actions_adddup2(&actions, 1, 2);
-    if (!spawn.directory.empty()) posix_spawn_file_actions_addchdir_np(&actions, spawn.directory.c_str());
+    const std::string directory = bytesKeeping(spawn.directory);
+    if (!spawn.directory.empty()) posix_spawn_file_actions_addchdir_np(&actions, directory.c_str());
     // What this program ignores (SIGPIPE, below) the new one does not.
     posix_spawnattr_t attributes;
     posix_spawnattr_init(&attributes);
@@ -1706,8 +1707,10 @@ std::array<std::shared_ptr<Stream>, 4> startProcess(VM& vm, const Spawn& spawn) 
     if (spawn.stoppable) posix_spawnattr_setpgroup(&attributes, 0);
     posix_spawnattr_setflags(&attributes, POSIX_SPAWN_SETSIGDEF | (spawn.stoppable ? POSIX_SPAWN_SETPGROUP : 0));
 
+    std::vector<std::string> parts;
+    for (const std::string& part : spawn.command) parts.push_back(bytesKeeping(part));
     std::vector<char*> argv;
-    for (const std::string& part : spawn.command) argv.push_back(const_cast<char*>(part.c_str()));
+    for (std::string& part : parts) argv.push_back(part.data());
     argv.push_back(nullptr);
     // This program's environment, with the changes asked for made to it.
     std::vector<std::string> entries;
@@ -1715,10 +1718,10 @@ std::array<std::shared_ptr<Stream>, 4> startProcess(VM& vm, const Spawn& spawn) 
     if (spawn.environment.isObjType(ObjType::Map)) {
         for (const ValueMap::Entry& change : asMap(spawn.environment)->map.entries()) {
             if (!change.live) continue;
-            const std::string name = vm.toStr(change.key, "environment name");
+            const std::string name = bytesKeeping(vm.toStr(change.key, "environment name"));
             entries.erase(std::remove_if(entries.begin(), entries.end(), [&](const std::string& entry) { return entry.compare(0, name.size() + 1, name + "=") == 0; }),
                           entries.end());
-            if (!change.value.isNull()) entries.push_back(name + "=" + vm.stringify(change.value));
+            if (!change.value.isNull()) entries.push_back(name + "=" + bytesKeeping(vm.stringify(change.value)));
         }
     }
     std::vector<char*> envp;

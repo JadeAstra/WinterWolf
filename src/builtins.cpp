@@ -555,7 +555,12 @@ void registerGlobals(VM& vm) {
     vm.defineNative("__arguments", 0, 0, [](VM& vm, int, Value*) -> Value {
         std::vector<Value> items;
         Host& host = vm.currentHost();
-        for (const std::string& arg : host.isSandbox() ? static_cast<SandboxHost&>(host).arguments : vm.scriptArgs) items.push_back(vm.str(arg));
+        // Those from the system are bytes on Linux: a byte not part of a character is kept (value.cpp).
+        if (host.isSandbox()) {
+            for (const std::string& arg : static_cast<SandboxHost&>(host).arguments) items.push_back(vm.str(arg));
+        } else {
+            for (const std::string& arg : vm.scriptArgs) items.push_back(vm.str(utf8KeepingBytes(arg)));
+        }
         return Value::object(newList(vm, std::move(items)));
     });
 
@@ -584,9 +589,9 @@ void registerGlobals(VM& vm) {
             const std::string entry(*at);
             const size_t eq = entry.find('=');
             if (eq == std::string::npos || eq == 0) continue;
-            const Value name = vm.str(entry.substr(0, eq));
+            const Value name = vm.str(utf8KeepingBytes(entry.substr(0, eq)));
             TempRoot keepName(vm, name);
-            made->map.set(name, vm.str(entry.substr(eq + 1)));
+            made->map.set(name, vm.str(utf8KeepingBytes(entry.substr(eq + 1))));
         }
 #endif
         vm.account(made->map.size() * 2 * sizeof(Value));
@@ -624,7 +629,8 @@ void registerGlobals(VM& vm) {
             throw vm.errorOf("IOException", "cannot set the variable '" + name + "'");
         _wputenv_s(wideName.c_str(), removing ? L"" : wideValue.c_str());  // the C library's copy, which getenv reads
 #else
-        if ((removing ? ::unsetenv(name.c_str()) : ::setenv(name.c_str(), value.c_str(), 1)) != 0)
+        const std::string nameBytes = bytesKeeping(name), valueBytes = bytesKeeping(value);
+        if ((removing ? ::unsetenv(nameBytes.c_str()) : ::setenv(nameBytes.c_str(), valueBytes.c_str(), 1)) != 0)
             throw vm.errorOf("IOException", "cannot set the variable '" + name + "'");
 #endif
         return Value::null();

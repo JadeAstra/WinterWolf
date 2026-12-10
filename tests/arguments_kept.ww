@@ -1,0 +1,32 @@
+// A program's arguments and environment as they were given, whatever they hold: characters past
+// the system's code page on Windows (which reached ww as U+FFFD and "?" before), quotes and
+// backslashes split as the C runtime splits them, and a lone surrogate kept: on Windows as half a
+// pair alone, on Linux and macOS as the byte that is not UTF-8 (U+DC80 to U+DCFF, as Python's
+// surrogateescape keeps it). The program starts a copy of itself to see them.
+
+fun codes(s : string) : string => s.map { it.isKeptSurrogate() ? "k" + it.codeKeepingSurrogate().toString(16) : it.code.toString(16) }.join(" ")
+
+if (Program.arguments.contains("show")) {
+  for (a in Program.arguments) { println(codes(a)) }
+  println("env " + codes(Program.environment["WW_ARGUMENTS_KEPT_VALUE"] ?: "none"))
+  exit(0)
+}
+// A copy this test started carries WW_ARGUMENTS_KEPT_CHILD: without a part to play it starts nothing.
+if (Program.environment["WW_ARGUMENTS_KEPT_CHILD"] != null) { exit(0) }
+
+val given = ["show", "a b", "q\"x", "back\\slash", "end\\", "two\\\\\"q", "", "tab\there", "é ж 😀",
+             "x" + charKeepingSurrogate(0xD800) + "y", "c" + charKeepingSurrogate(0xDCFF)]
+val value = "v é " + charKeepingSurrogate(0xDC80)
+val seen = Process.run(Process.currentCommand() + given, environment = {"WW_ARGUMENTS_KEPT_CHILD": "1", "WW_ARGUMENTS_KEPT_VALUE": value}).output.trim().lines()
+val shown = given.map { codes(it) } + ["env " + codes(value)]
+println(seen.size == shown.size)   // expect: true
+var same = 0
+for (i in 0..<shown.size) {
+  if (i < seen.size and seen[i] == shown[i]) { same += 1 } else { println("different:", shown[i], "/", i < seen.size ? seen[i] : "none") }
+}
+println(same, "of", shown.size)   // expect: 12 of 12
+
+// Set in the program's own environment, a child gets it as it was set.
+Program.environment["WW_ARGUMENTS_KEPT_VALUE"] = "set " + charKeepingSurrogate(0xDCC0)
+val again = Process.run(Process.currentCommand() + ["show"], environment = {"WW_ARGUMENTS_KEPT_CHILD": "1"}).output.trim().lines()
+println(again.last() == "env " + codes("set " + charKeepingSurrogate(0xDCC0)))   // expect: true

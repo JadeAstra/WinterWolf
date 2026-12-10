@@ -44,12 +44,11 @@ std::string fromPath(const fs::path& path) {
     return utf8Keeping(reinterpret_cast<const char16_t*>(units.data()), units.size());
 }
 #else
-fs::path toPath(const std::string& utf8) { return fs::path(std::u8string(utf8.begin(), utf8.end())); }
+// On Linux and macOS a name is bytes: one not UTF-8 comes back with each byte that is not part of a
+// character kept as U+DC80 to U+DCFF, and goes out as those bytes again (value.cpp).
+fs::path toPath(const std::string& utf8) { return fs::path(bytesKeeping(utf8)); }
 
-std::string fromPath(const fs::path& path) {
-    const std::u8string text = path.u8string();
-    return std::string(text.begin(), text.end());
-}
+std::string fromPath(const fs::path& path) { return utf8KeepingBytes(path.native()); }
 #endif
 
 // Why a file could not be opened, where the stream says only that it failed: nothing there (or
@@ -383,7 +382,8 @@ public:
         return CreateSymbolicLinkW(toPath(link).c_str(), toPath(written).c_str(), flags) ? std::error_code() : lastError();
 #else
         (void)directory;
-        const int r = symbolic ? ::symlink(target.c_str(), link.c_str()) : ::link(target.c_str(), link.c_str());
+        const std::string to = bytesKeeping(target), from = bytesKeeping(link);
+        const int r = symbolic ? ::symlink(to.c_str(), from.c_str()) : ::link(to.c_str(), from.c_str());
         return r == 0 ? std::error_code() : lastError();
 #endif
     }

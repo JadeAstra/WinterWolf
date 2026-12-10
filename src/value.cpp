@@ -726,6 +726,43 @@ std::string utf8Keeping(const char16_t* units, size_t count) {
     return out;
 }
 
+// Bytes from the system (a file name, an argument, a variable on Linux and macOS) as UTF-8 text:
+// a byte that is not part of a character is kept as the lone surrogate U+DC80 to U+DCFF
+// (kKeptSurrogateBase and up), as Python's surrogateescape keeps it, so the name comes back
+// and opens the same file (bytesKeeping).
+std::string utf8KeepingBytes(std::string_view raw) {
+    std::string out;
+    out.reserve(raw.size());
+    for (size_t i = 0; i < raw.size();) {
+        const size_t at = i;
+        const uint32_t c = decodeUtf8(raw, i);
+        if (c == 0xFFFD && i == at + 1) {
+            appendUtf8(out, kKeptSurrogateBase + 0xDC00 + static_cast<unsigned char>(raw[at]) - 0xD800);
+        } else {
+            out.append(raw.substr(at, i - at));
+        }
+    }
+    return out;
+}
+
+// UTF-8 text as the system's bytes: a kept U+DC80 to U+DCFF given back as the byte it stands for.
+std::string bytesKeeping(std::string_view utf8) {
+    const uint32_t first = kKeptSurrogateBase + 0xDC80 - 0xD800, last = kKeptSurrogateBase + 0xDCFF - 0xD800;
+    if (utf8.find('\xF4') == std::string_view::npos) return std::string(utf8);  // nothing kept: the usual case
+    std::string out;
+    out.reserve(utf8.size());
+    for (size_t i = 0; i < utf8.size();) {
+        const size_t at = i;
+        const uint32_t c = decodeUtf8(utf8, i);
+        if (c >= first && c <= last) {
+            out += static_cast<char>(c - first + 0x80);
+        } else {
+            out.append(utf8.substr(at, i - at));
+        }
+    }
+    return out;
+}
+
 namespace {
 
 // Characters of type From written out as type To, at least as wide.

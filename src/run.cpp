@@ -2,6 +2,7 @@
 // (M6.5 part 5). See run.h.
 
 #include "run.h"
+#include "value.h"  // utf8Keeping
 #include "profile.h"
 #include "native/native.h"
 
@@ -328,6 +329,55 @@ bool compilerCodePresent() {
     return registerScripts != nullptr && sectionPresent(".wwc");
 }
 
+#ifdef _WIN32
+namespace {
+// The program's arguments as Windows holds them, in UTF-16, split by the C runtime's rules and made
+// UTF-8 with a lone surrogate kept (value.cpp): argv has them in the system's code page, where a
+// character outside it is lost ("é" as U+FFFD, "😀" as "??"). Split here, not by
+// CommandLineToArgvW, whose shell32 is loaded only when it is needed.
+std::vector<std::string> wideArguments() {
+    const wchar_t* p = GetCommandLineW();
+    // The program's own name: to a space or tab outside quotes, no backslash rules.
+    for (bool quoted = false; *p != 0 && (quoted || (*p != L' ' && *p != L'\t')); p++)
+        if (*p == L'"') quoted = !quoted;
+    std::vector<std::string> args;
+    for (;;) {
+        while (*p == L' ' || *p == L'\t') p++;
+        if (*p == 0) break;
+        std::u16string arg;
+        bool quoted = false;
+        for (;;) {
+            // 2n backslashes before a quote are n and the quote opens or closes; 2n + 1 are n and a
+            // quote; before anything else they are themselves. Two quotes inside quotes are one.
+            size_t slashes = 0;
+            while (*p == L'\\') {
+                p++;
+                slashes++;
+            }
+            bool literal = true;
+            if (*p == L'"') {
+                if (slashes % 2 == 0) {
+                    if (quoted && p[1] == L'"') {
+                        p++;
+                    } else {
+                        literal = false;
+                        quoted = !quoted;
+                    }
+                }
+                slashes /= 2;
+            }
+            arg.append(slashes, u'\\');
+            if (*p == 0 || (!quoted && (*p == L' ' || *p == L'\t'))) break;
+            if (literal) arg += static_cast<char16_t>(*p);
+            p++;
+        }
+        args.push_back(utf8Keeping(arg.data(), arg.size()));
+    }
+    return args;
+}
+}  // namespace
+#endif
+
 int startExecutable(int argc, char** argv, int (*command)(const std::vector<std::string>& args)) {
     executableStarted = std::chrono::steady_clock::now();
 #ifdef _WIN32
@@ -340,6 +390,9 @@ int startExecutable(int argc, char** argv, int (*command)(const std::vector<std:
     int code;
     try {
         std::vector<std::string> args(argv + 1, argv + argc);
+#ifdef _WIN32
+        if (std::vector<std::string> wide = wideArguments(); wide.size() == args.size()) args = std::move(wide);
+#endif
         std::filesystem::path self = executablePath();
         if (!self.empty() && hasBundledProgram(self)) {
             code = runBundled(self, std::move(args));

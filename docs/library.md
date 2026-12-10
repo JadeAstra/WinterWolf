@@ -15,7 +15,7 @@ once (`flush = false` leaves it to go with what follows), `write(...)` (no space
 `Bytes(size | list)`, `with(object, lambda)`, `repeat(times) { index -> }`, `flush()`
 
 **The program:** `Program.arguments` is what it was started with, after its file's name
-(`["--fast", "in.txt"]` for `ww bank.ww --fast in.txt`). `Program.name` is its name: its
+(`["--fast", "in.txt"]` for `ww bank.ww --fast in.txt`), each as it was given: on Windows any characters, on Linux and macOS bytes that are not UTF-8 kept as a file name keeps them. `Program.name` is its name: its
 file's, without `.ww` (`"bank"`), unless the program sets it (`Program.name = "Bank"` at
 the start). `args()` is now `Program.arguments` (D184). `Program.environment["LOCALAPPDATA"]`
 is an environment variable's value, or null where it is not set (on Windows, whatever the
@@ -387,7 +387,7 @@ D127; `utf16` reads in the order a byte order mark says and writes big-endian af
 Java's "UTF-16"), and so do
 `string.toBytes(charset)` and `bytes.decodeToString(charset)`. A character a set has no place
 for is written as `?`, and bytes that spell no character are read as U+FFFD, but for half a UTF-16
-pair alone, which is kept (`charKeepingSurrogate`) and written back as itself. On Windows a file name may hold such a half too, and comes back with it kept. A path may hold
+pair alone, which is kept (`charKeepingSurrogate`) and written back as itself. On Windows a file name may hold such a half too, and comes back with it kept; on Linux and macOS a name, an argument or a variable may hold bytes that are not UTF-8, each kept as U+DC80 to U+DCFF (as Python's `surrogateescape` keeps it) and written back as that byte, so a file listed opens by the name listed. A path may hold
 any characters. Each of `readText`, `writeText` and the like reads or writes the whole file.
 `writeText(text, permissions = 0o600)` and `writeBytes(data, permissions = 0o600)` give the
 file its permission bits before a byte is in it, made or there already, whatever the umask: a

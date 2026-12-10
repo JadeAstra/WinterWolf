@@ -341,6 +341,9 @@ constexpr uint32_t kKeptSurrogateBase = 0x10F800;
 // UTF-8 as UTF-16 units and back, a lone surrogate kept both ways (value.cpp).
 std::u16string utf16Keeping(std::string_view utf8);
 std::string utf8Keeping(const char16_t* units, size_t count);
+// The system's bytes as UTF-8 and back, a byte not part of a character kept as U+DC80 to U+DCFF.
+std::string utf8KeepingBytes(std::string_view raw);
+std::string bytesKeeping(std::string_view utf8);
 // Adds character `c` to `out` as UTF-8.
 void appendUtf8(std::string& out, uint32_t c);
 // The hash of a string's characters taken one more character `c` in: a string's hash is the
