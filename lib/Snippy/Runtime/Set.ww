@@ -1,18 +1,35 @@
 import Snippy.Text.*
-// Snippy's set and frozenset, kept as CPython keeps its (Objects/setobject.c): a table probed linearly
-// nine places and then by perturbed jumps, grown at three fifths full, with the same hashes
-// (Ops.ww), so that a set iterates, prints and pops in the order CPython's does.
+// Snippy's set and frozenset.
+//
+// A set's members come out (iterating it, printing it, pop()) in the order CPython's come out in,
+// which programs print and tests compare; that order is fixed by where each member sits in an
+// open table, so the table here is laid out as CPython's is seen to be, written from what it
+// does (tests/snippy_programs/lib/set_order.py, set_methods.py and run/sets.py check it against
+// CPython):
+// - The table has a power of two places, at least eight. A place is empty, holds a member with
+//   its hash (Ops.ww's, CPython's numbers), or is a gap where a member was taken out.
+// - A member's way through the table: a run of places from its hash's low bits, ten long where
+//   the table has room after its start and one long where not, then a run from the next start,
+//   five times the last start plus one plus the hash moved down five more bits each time.
+// - A member is looked for along its way to the first empty place. One added goes into the last
+//   gap on that way, else into the empty place; a table whose used places (members and gaps)
+//   reach three fifths of it is made anew, for four times the members (twice past 50,000).
+// - A table made anew takes the members in the order of its places, each into the first empty
+//   place on its way. -= (difference_update) makes it anew where over a quarter of it is gaps.
+// - Which set a result starts from, and in what order the other's members come, differs by
+//   operation and by the kind of the argument; each is said where it is done (here, and the set
+//   methods in Methods.ww).
 
 object PySetEmptyT
 object PySetDummyT
 
 class PySet(var frozen : bool) : PyIdentified() {
-  var keys : List<any?> = __pySetBlank(8)
-  var hashes : List<int> = __pySetZeros(8)
-  var mask = 7
-  var fill = 0
-  var used = 0
-  var finger = 0
+  var keys : List<any?> = __pySetBlank(8)   // each place: a member, PySetEmptyT or PySetDummyT (a gap)
+  var hashes : List<int> = __pySetZeros(8)  // a member's hash; 0 for an empty place, -1 for a gap
+  var mask = 7                              // the number of places less one
+  var fill = 0                              // places holding a member or a gap
+  var used = 0                              // members
+  var finger = 0                            // where pop() looks first
 
   val size : int get() => used
 
@@ -20,41 +37,53 @@ class PySet(var frozen : bool) : PyIdentified() {
   op ==(other : any?) : bool => other is PySet and sameAs(other as PySet)
   override fun toString() : string => pyRepr(this)
 
-  // The slot holding `key`, or -1.
-  view fun find(key : any?, hash : int) : int {
-    var perturb = hash
-    var i = hash & mask
+  // Whether the member `k` (hash already the same) is `key`. Two ints by value (no calls).
+  private view fun matches(k : any?, key : any?) : bool {
+    if (key is int and k is int) { return (k as int) == (key as int) }
+    return pySame(k, key) or (k is string and key is string and k == key) or pyEqB(k, key)
+  }
+
+  // Along `key`'s way: its place where it is a member; else -(p + 1), p the place it would be
+  // added in (the last gap on the way, or the empty place the way ends at).
+  view fun seek(key : any?, hash : int) : int {
+    var start = hash & mask
+    var moved = hash
+    var gap = -1
     while (true) {
-      var probes = i + 9 <= mask ? 9 : 0
-      var j = i
+      val last = start + 9 <= mask ? start + 9 : start
+      var p = start
       while (true) {
-        val k = keys[j]
-        val h = hashes[j]
-        if (h == 0 and k === PySetEmptyT) { return -1 }
-        if (h == hash and k !== PySetDummyT) {
-          // Two ints are the same where they are equal (part 8: no calls for them).
+        val k = keys[p]
+        if (k === PySetEmptyT) { return gap >= 0 ? -1 - gap : -1 - p }
+        if (k === PySetDummyT) {
+          gap = p
+        } else if (hashes[p] == hash) {
+          // Two ints are the same where they are equal (no call for them).
           if (key is int and k is int) {
-            if ((k as int) == (key as int)) { return j }
-          } else {
-            if (pySame(k, key)) { return j }
-            if (k is string and key is string and k == key) { return j }
-            if (pyEqB(k, key)) { return j }
+            if ((k as int) == (key as int)) { return p }
+          } else if (matches(k, key)) {
+            return p
           }
         }
-        if (probes == 0) { break }
-        probes -= 1
-        j += 1
+        if (p == last) { break }
+        p += 1
       }
-      perturb = perturb >>> 5
-      i = (i &* 5 &+ 1 &+ perturb) & mask
+      moved = moved >>> 5
+      start = (start &* 5 &+ 1 &+ moved) & mask
     }
     return -1
   }
 
-  // An int from 0 to below 2**61 - 1 is its own hash (part 8: taken here, with no calls).
+  // The place holding `key`, or -1.
+  view fun find(key : any?, hash : int) : int {
+    val p = seek(key, hash)
+    return p >= 0 ? p : -1
+  }
+
+  // An int from 0 to below 2**61 - 1 is its own hash (taken here, with no calls).
   fun contains(key : any?) : bool {
-    if (key is int and (key as int) >= 0 and (key as int) < __pyHashModulus) { return find(key, key as int) >= 0 }
-    return find(key, pyKeyHash(key, "set element")) >= 0
+    if (key is int and (key as int) >= 0 and (key as int) < __pyHashModulus) { return seek(key, key as int) >= 0 }
+    return seek(key, pyKeyHash(key, "set element")) >= 0
   }
 
   fun add(key : any?) {
@@ -65,97 +94,100 @@ class PySet(var frozen : bool) : PyIdentified() {
     addEntry(key, pyKeyHash(key, "set element"))
   }
 
+  // seek's walk written out here, for speed (a set is filled one add at a time).
   fun addEntry(key : any?, hash : int) {
-    var perturb = hash
-    var i = hash & mask
-    var freeslot = -1
+    var start = hash & mask
+    var moved = hash
+    var gap = -1
     while (true) {
-      var probes = i + 9 <= mask ? 9 : 0
-      var j = i
+      val last = start + 9 <= mask ? start + 9 : start
+      var p = start
       while (true) {
-        val k = keys[j]
-        val h = hashes[j]
-        if (h == 0 and k === PySetEmptyT) {
-          if (freeslot >= 0) {
-            used += 1
-            keys[freeslot] = key
-            hashes[freeslot] = hash
+        val k = keys[p]
+        if (k === PySetEmptyT) {
+          used += 1
+          if (gap >= 0) {
+            keys[gap] = key
+            hashes[gap] = hash
             return
           }
+          keys[p] = key
+          hashes[p] = hash
           fill += 1
-          used += 1
-          keys[j] = key
-          hashes[j] = hash
-          if (fill * 5 < mask * 3) { return }
-          resize(used > 50000 ? used * 2 : used * 4)
+          if (fill * 5 >= mask * 3) { remake(used > 50000 ? used * 2 : used * 4) }
           return
         }
-        if (h == hash and k !== PySetDummyT) {
+        if (k === PySetDummyT) {
+          gap = p
+        } else if (hashes[p] == hash) {
           if (key is int and k is int) {
             if ((k as int) == (key as int)) { return }
-          } else if (pySame(k, key) or (k is string and key is string and k == key) or pyEqB(k, key)) { return }
-        } else if (h == -1 and k === PySetDummyT and freeslot < 0) {
-          freeslot = j
-        }
-        if (probes == 0) { break }
-        probes -= 1
-        j += 1
-      }
-      perturb = perturb >>> 5
-      i = (i &* 5 &+ 1 &+ perturb) & mask
-    }
-  }
-
-  private fun insertClean(tk : List<any?>, th : List<int>, m : int, key : any?, hash : int) {
-    var perturb = hash
-    var i = hash & m
-    while (true) {
-      if (tk[i] === PySetEmptyT) {
-        tk[i] = key
-        th[i] = hash
-        return
-      }
-      if (i + 9 <= m) {
-        var j = i
-        for n in 0..<9 {
-          j += 1
-          if (tk[j] === PySetEmptyT) {
-            tk[j] = key
-            th[j] = hash
+          } else if (matches(k, key)) {
             return
           }
         }
+        if (p == last) { break }
+        p += 1
       }
-      perturb = perturb >>> 5
-      i = (i &* 5 &+ 1 &+ perturb) & m
+      moved = moved >>> 5
+      start = (start &* 5 &+ 1 &+ moved) & mask
     }
   }
 
-  fun resize(minused : int) {
-    var newsize = 8
-    while (newsize <= minused) { newsize = newsize << 1 }
+  // `key` into the first empty place on its way, in a table with no gaps and no `key`.
+  private fun place(intoKeys : List<any?>, intoHashes : List<int>, m : int, key : any?, hash : int) {
+    var start = hash & m
+    var moved = hash
+    while (true) {
+      val last = start + 9 <= m ? start + 9 : start
+      var p = start
+      while (true) {
+        if (intoKeys[p] === PySetEmptyT) {
+          intoKeys[p] = key
+          intoHashes[p] = hash
+          return
+        }
+        if (p == last) { break }
+        p += 1
+      }
+      moved = moved >>> 5
+      start = (start &* 5 &+ 1 &+ moved) & m
+    }
+  }
+
+  // The table made anew with the fewest places above `atLeast`.
+  fun remake(atLeast : int) {
+    var places = 8
+    while (places <= atLeast) { places = places << 1 }
     val oldKeys = keys
     val oldHashes = hashes
-    val tk = __pySetBlank(newsize)
-    val th = __pySetZeros(newsize)
-    val m = newsize - 1
-    for i in 0..<oldKeys.size {
-      val k = oldKeys[i]
-      if (k !== PySetEmptyT and k !== PySetDummyT) { insertClean(tk, th, m, k, oldHashes[i]) }
+    keys = __pySetBlank(places)
+    hashes = __pySetZeros(places)
+    mask = places - 1
+    for p in 0..<oldKeys.size {
+      val k = oldKeys[p]
+      if (k !== PySetEmptyT and k !== PySetDummyT) { place(keys, hashes, mask, k, oldHashes[p]) }
     }
     fill = used
-    keys = tk
-    hashes = th
-    mask = m
+  }
+
+  // A member's place made a gap.
+  private fun takeOut(p : int) {
+    keys[p] = PySetDummyT
+    hashes[p] = -1
+    used -= 1
   }
 
   fun discard(key : any?) : bool {
-    val j = find(key, pyKeyHash(key, "set element"))
-    if (j < 0) { return false }
-    keys[j] = PySetDummyT
-    hashes[j] = -1
-    used -= 1
+    val p = seek(key, pyKeyHash(key, "set element"))
+    if (p < 0) { return false }
+    takeOut(p)
     return true
+  }
+
+  // After -= and difference_update: made anew where over a quarter of its places are gaps.
+  fun afterTakingOut() {
+    if ((fill - used) * 4 > mask) { remake(used > 50000 ? used * 2 : used * 4) }
   }
 
   fun clear() {
@@ -167,74 +199,67 @@ class PySet(var frozen : bool) : PyIdentified() {
     finger = 0
   }
 
+  // The first member from the finger on, round to the start.
   fun pop() : any? {
     if (used == 0) { throw pyError(pyKeyErrorType, "pop from an empty set") }
-    var i = finger & mask
-    while (keys[i] === PySetEmptyT or keys[i] === PySetDummyT) {
-      i += 1
-      if (i > mask) { i = 0 }
-    }
-    val k = keys[i]
-    keys[i] = PySetDummyT
-    hashes[i] = -1
-    used -= 1
-    finger = i + 1
+    var p = finger & mask
+    while (keys[p] === PySetEmptyT or keys[p] === PySetDummyT) { p = (p + 1) & mask }
+    val k = keys[p]
+    takeOut(p)
+    finger = p + 1
     return k
   }
 
-  // Its members in table order.
+  // Its members in the order of their places.
   view fun items() : List<any?> {
     val out : List<any?> = []
-    for i in 0..<keys.size {
-      val k = keys[i]
-      if (k !== PySetEmptyT and k !== PySetDummyT) { out.add(k) }
-    }
+    for k in keys { if (k !== PySetEmptyT and k !== PySetDummyT) { out.add(k) } }
     return out
   }
 
   fun iterator() : PyIterator => PySetIter(this)
 
-  // set_merge: other's members added, as CPython adds a set's.
+  // other's members added, in the order of its places; a table made ready for them first. Into a
+  // table with nothing in it, a table of the same size with no gaps is taken place for place.
   fun merge(other : view PySet) {
     if (other.used == 0) { return }
-    if ((fill + other.used) * 5 >= mask * 3) { resize((used + other.used) * 2) }
+    if ((fill + other.used) * 5 >= mask * 3) { remake((used + other.used) * 2) }
     if (fill == 0 and mask == other.mask and other.fill == other.used) {
-      for i in 0..<other.keys.size {
-        keys[i] = other.keys[i]
-        hashes[i] = other.hashes[i]
+      for p in 0..mask {
+        keys[p] = other.keys[p]
+        hashes[p] = other.hashes[p]
       }
-      fill = other.fill
+      fill = other.used
       used = other.used
       return
     }
     if (fill == 0) {
+      for p in 0..other.mask {
+        val k = other.keys[p]
+        if (k !== PySetEmptyT and k !== PySetDummyT) { place(keys, hashes, mask, k, other.hashes[p]) }
+      }
       fill = other.used
       used = other.used
-      for i in 0..<other.keys.size {
-        val k = other.keys[i]
-        if (k !== PySetEmptyT and k !== PySetDummyT) { insertClean(keys, hashes, mask, k, other.hashes[i]) }
-      }
       return
     }
-    for i in 0..<other.keys.size {
-      val k = other.keys[i]
-      if (k !== PySetEmptyT and k !== PySetDummyT) { addEntry(k, other.hashes[i]) }
+    for p in 0..other.mask {
+      val k = other.keys[p]
+      if (k !== PySetEmptyT and k !== PySetDummyT) { addEntry(k, other.hashes[p]) }
     }
   }
 
-  // set.update(iterable).
+  // set.update(iterable): a set merged; a dict's keys added after the table is made ready for
+  // them; anything else's items added one by one.
   fun update(other : any?) {
     if (other is PySet) {
       merge(other as PySet)
-      return
-    }
-    if (other is PyDict) {
+    } else if (other is PyDict) {
       val d = other as PyDict
-      if ((fill + d.count) * 5 >= mask * 3) { resize((used + d.count) * 2) }
+      if ((fill + d.count) * 5 >= mask * 3) { remake((used + d.count) * 2) }
       for k in d.keyList() { add(k) }
-      return
+    } else {
+      for x in pyIterable(other) { add(x) }
     }
-    for x in pyIterable(other) { add(x) }
   }
 
   view fun copy(frozenCopy : bool) : PySet {
@@ -251,7 +276,7 @@ class PySet(var frozen : bool) : PyIdentified() {
 
   view fun sameAs(other : PySet) : bool => used == other.used and isSubsetOf(other)
 
-  // a op b for two sets: 1 -, 10 &, 11 ^, 12 |, as CPython makes each result.
+  // a op b for two sets: 1 -, 10 &, 11 ^, 12 |.
   fun operate(other : PySet, op : int) : PySet {
     return when (op) {
       12 -> {
@@ -262,6 +287,7 @@ class PySet(var frozen : bool) : PyIdentified() {
       10 -> intersection(other)
       1 -> difference(other)
       else -> {
+        // A copy of the right one, the left one's members each taken out of it or added.
         val r = other.copy(frozen)
         r.symmetricUpdate(this)
         r
@@ -269,22 +295,67 @@ class PySet(var frozen : bool) : PyIdentified() {
     }
   }
 
-  fun intersection(other0 : PySet) : PySet {
+  // The members of the one with fewer (other where as many) that the other holds, in the order of
+  // its places.
+  fun intersection(other : PySet) : PySet {
     val result = PySet(frozen)
-    var so = this
-    var other = other0
-    if (other.used > so.used) {
-      val t = so
-      so = other
-      other = t
-    }
-    for i in 0..<other.keys.size {
-      val k = other.keys[i]
-      if (k !== PySetEmptyT and k !== PySetDummyT and so.find(k, other.hashes[i]) >= 0) { result.addEntry(k, other.hashes[i]) }
+    val walked = other.used > used ? this : other
+    val tested = other.used > used ? other : this
+    for p in 0..walked.mask {
+      val k = walked.keys[p]
+      if (k !== PySetEmptyT and k !== PySetDummyT and tested.seek(k, walked.hashes[p]) >= 0) { result.addEntry(k, walked.hashes[p]) }
     }
     return result
   }
 
+  // The intersection with any iterable: a set's as intersection(); else each item this holds, added
+  // in the order the iterable gives them.
+  fun intersectionOf(other : any?) : PySet {
+    if (other is PySet) { return intersection(other as PySet) }
+    val result = PySet(frozen)
+    for x in pyIterable(other) {
+      val h = pyKeyHash(x, "set element")
+      if (seek(x, h) >= 0) { result.addEntry(x, h) }
+    }
+    return result
+  }
+
+  // This made the intersection with any iterable, taking the new table.
+  fun intersectWith(other : any?) {
+    takeTable(intersectionOf(other))
+  }
+
+  // r's table taken as this one's.
+  fun takeTable(r : PySet) {
+    keys = r.keys
+    hashes = r.hashes
+    mask = r.mask
+    fill = r.fill
+    used = r.used
+  }
+
+  // The difference with any iterable: a set's or a dict's as difference() with a set of it; any
+  // other's a copy with its items taken out (difference_update's way).
+  fun differenceOf(other : any?) : PySet {
+    if (other is PySet or other is PyDict) { return difference(pyAsSet(other)) }
+    val r = copy(frozen)
+    r.differenceUpdate(other)
+    return r
+  }
+
+  // difference_update: each item taken out, then the table made anew where over a quarter of it
+  // is gaps.
+  fun differenceUpdate(other : any?) {
+    if (other === this) {
+      clear()
+      return
+    }
+    for k in pyIterable(other) { discard(k) }
+    afterTakingOut()
+  }
+
+  // Where this has over four times other's members, a copy with other's taken out; else this's
+  // members other does not hold, added to a new set.
   fun difference(other : view PySet) : PySet {
     if ((used >> 2) > other.used) {
       val r = copy(frozen)
@@ -292,18 +363,29 @@ class PySet(var frozen : bool) : PyIdentified() {
       return r
     }
     val result = PySet(frozen)
-    for i in 0..<keys.size {
-      val k = keys[i]
-      if (k !== PySetEmptyT and k !== PySetDummyT and other.find(k, hashes[i]) < 0) { result.addEntry(k, hashes[i]) }
+    for p in 0..mask {
+      val k = keys[p]
+      if (k !== PySetEmptyT and k !== PySetDummyT and other.seek(k, hashes[p]) < 0) { result.addEntry(k, hashes[p]) }
     }
     return result
   }
 
+  // Each of other's members taken out of this where it is here, else added.
   fun symmetricUpdate(other : view PySet) {
-    for i in 0..<other.keys.size {
-      val k = other.keys[i]
+    for p in 0..other.mask {
+      val k = other.keys[p]
       if (k === PySetEmptyT or k === PySetDummyT) { continue }
-      if (!discard(k)) { addEntry(k, other.hashes[i]) }
+      val at = seek(k, other.hashes[p])
+      if (at >= 0) { takeOut(at) } else { addEntry(k, other.hashes[p]) }
+    }
+  }
+
+  // A dict's keys, in its order, each taken out of this where it is here, else added.
+  fun symmetricUpdateKeys(d : view PyDict) {
+    for k in d.keyList() {
+      val h = pyKeyHash(k, "set element")
+      val at = seek(k, h)
+      if (at >= 0) { takeOut(at) } else { addEntry(k, h) }
     }
   }
 
@@ -311,17 +393,11 @@ class PySet(var frozen : bool) : PyIdentified() {
   fun updateWith(other : PySet, op : int) {
     when (op) {
       12 -> merge(other)
-      10 -> {
-        val r = intersection(other)
-        keys = r.keys
-        hashes = r.hashes
-        mask = r.mask
-        fill = r.fill
-        used = r.used
-      }
+      10 -> intersectWith(other)
       1 -> {
         if (other === this) { clear(); return }
         for k in other.items() { discard(k) }
+        afterTakingOut()
       }
       else -> {
         if (other === this) { clear(); return }
@@ -330,17 +406,17 @@ class PySet(var frozen : bool) : PyIdentified() {
     }
   }
 
-  // frozenset's hash, as CPython's.
+  // frozenset's hash, CPython's number: each member's hash spread over the bits and the results
+  // xored (so the order does not count), then the count and a final mix folded in.
   fun frozenHash() : int {
-    var hash = 0
-    for i in 0..<keys.size {
-      val k = keys[i]
-      if (k !== PySetEmptyT and k !== PySetDummyT) { hash = hash ^ __pyShuffleBits(hashes[i]) }
+    var h = 0
+    for p in 0..mask {
+      if (keys[p] !== PySetEmptyT and keys[p] !== PySetDummyT) { h = h ^ __pyShuffleBits(hashes[p]) }
     }
-    hash = hash ^ ((used + 1) &* 1927868237)
-    hash = hash ^ ((hash >>> 11) ^ (hash >>> 25))
-    hash = hash &* 69069 &+ 907133923
-    return hash == -1 ? 590923713 : hash
+    h = h ^ ((used + 1) &* 1927868237)
+    h = h ^ ((h >>> 11) ^ (h >>> 25))
+    h = h &* 69069 &+ 907133923
+    return h == -1 ? 590923713 : h
   }
 }
 
