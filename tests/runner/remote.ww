@@ -10,6 +10,7 @@
 // folder of them and runs the runner there, sending each line of its live file as it comes and the
 // report when it ends. The client may ask it to stop.
 import Crypto.*
+import Jade.*
 
 // Where a server listens, TLS; it pairs on the next port, while a pairing code is out.
 const remotePort = 47540
@@ -760,4 +761,92 @@ fun remoteBuild(server : RemoteServer, keys : Keys, files : List<RunFile>, out :
   } finally {
     tls.close()
   }
+}
+
+// What the computer has and how busy it is, for choosing the settings from the other computer
+// (the user, 2026-12-09: "also should be able to check cpu/mem/gpu stats from here and adjust
+// settings accordingly"): the processor, its cores and load; the memory and how much is free; the
+// graphics card, with its memory, load and heat where nvidia-smi says them, else OpenGL's name for
+// it. What cannot be found is left out, and why given as "missing". The test hub asks it of this
+// computer too (the user, 2026-12-10: "the machine interface should be the same for other machines
+// and this pc in the hub"): here, as a server running from its source is sent this file alone.
+fun machineStats() : Map<string, any?> {
+  val onWindows = FilePath.separator == "\\"
+  val out : Map<string, any?> = {"processors": System.processors}
+  val missing : List<string> = []
+  try {
+    if (onWindows) {
+      val script = $$"""$o = Get-CimInstance Win32_OperatingSystem; $p = @(Get-CimInstance Win32_Processor); [pscustomobject]@{os = ($o.Caption.Trim() + ' ' + $o.Version); cpu = $p[0].Name.Trim(); cores = ($p | Measure-Object NumberOfCores -Sum).Sum; load = [int](($p | Measure-Object LoadPercentage -Average).Average); mhz = $p[0].CurrentClockSpeed; maxMhz = $p[0].MaxClockSpeed; memoryMB = [int]($o.TotalVisibleMemorySize / 1024); freeMB = [int]($o.FreePhysicalMemory / 1024); adapters = @(Get-CimInstance Win32_VideoController | ForEach-Object { $_.Name.Trim() })} | ConvertTo-Json -Compress"""
+      val got = Process.run(["powershell", "-NoProfile", "-NonInteractive", "-Command", script], timeout = 30.seconds)
+      if (got.exitCode != 0) { throw IOException(got.error.trim()) }
+      val facts = Json.read(got.output.trim()) as Map<string, any?>
+      for (key in facts.keys) { out[key] = facts[key] }
+    } else {
+      val info = FilePath("/proc/meminfo").readText()
+      fun kb(name : string) : int {
+        val line = info.split("\n").firstOrNull { it.startsWith("$name:") } ?: return 0
+        return line.drop(name.size + 1).trim().split(" ")[0].toIntOrNull() ?: 0
+      }
+      out["memoryMB"] = kb("MemTotal") / 1024
+      out["freeMB"] = kb("MemAvailable") / 1024
+      out["loadAverage"] = FilePath("/proc/loadavg").readText().split(" ")[0]
+      val cpuinfo = FilePath("/proc/cpuinfo").readText().split("\n")
+      fun field(line : string) : string => line[line.indexOf(":") + 1..].trim()
+      val model = cpuinfo.firstOrNull { it.startsWith("model name") }
+      if (model != null) { out["cpu"] = field(model!!) }
+      // Its cores: "cpu cores" for each processor package ("physical id"); a virtual machine's
+      // may say neither, its threads then counted as its cores.
+      val perPackage = cpuinfo.firstOrNull { it.startsWith("cpu cores") }
+      val packages = cpuinfo.filter { it.startsWith("physical id") }.map { field(it) }.toSet().size
+      out["cores"] = perPackage != null ? (field(perPackage!!).toIntOrNull() ?: 0) * Math.max(1, packages) : System.processors
+      try {
+        val release = FilePath("/etc/os-release").readText().split("\n").firstOrNull { it.startsWith("PRETTY_NAME=") }
+        if (release != null) { out["os"] = release!!.drop("PRETTY_NAME=".size).trim().trim('"') }
+      } catch (e : IOException) { }
+      try { out["kernel"] = FilePath("/proc/sys/kernel/osrelease").readText().trim() } catch (e : IOException) { }
+      // Its video adapters, where lspci is there to say.
+      try {
+        val pci = Process.run(["lspci"], timeout = 10.seconds)
+        if (pci.exitCode == 0) {
+          out["adapters"] = pci.output.split("\n").filter { it.contains("VGA compatible") or it.contains("3D controller") or it.contains("Display controller") }
+                              .map { it.substringAfter(": ").trim() }.toList()
+        }
+      } catch (e : Exception) { }
+    }
+  } catch (e : Exception) {
+    missing.add("processor and memory: ${e.message}")
+  }
+  // Every video adapter the system knows (the user, 2026-12-09: the AMD computer's onboard
+  // Radeon, not shown beside its NVIDIA card), NVIDIA's with what nvidia-smi says of them.
+  val adapters = ((out["adapters"] ?: []) as List<any?>).map { "$it" }.filter { it != "" }.toList()
+  out.remove("adapters")
+  try {
+    val gpu = Process.run(["nvidia-smi", "--query-gpu=name,memory.total,memory.used,utilization.gpu,temperature.gpu", "--format=csv,noheader,nounits"], timeout = 30.seconds)
+    if (gpu.exitCode != 0) { throw IOException(gpu.error.trim()) }
+    val cards : List<any?> = []
+    for (line in gpu.output.trim().split("\n")) {
+      val f = line.split(",").map { it.trim() }
+      if (f.size < 5) { continue }
+      cards.add({"name": f[0], "memoryMB": f[1].toIntOrNull(), "usedMB": f[2].toIntOrNull(), "load": f[3].toIntOrNull(), "celsius": f[4].toIntOrNull()})
+    }
+    for (a in adapters) {
+      if (!cards.any { a.contains("${(it as Map<string, any?>)["name"]}") or "${(it as Map<string, any?>)["name"]}".contains(a) }) { cards.add({"name": a}) }
+    }
+    out["gpus"] = cards
+  } catch (e : Exception) {
+    if (adapters.isNotEmpty()) {
+      val named : List<any?> = []
+      for (n in adapters) { named.add({"name": n}) }
+      out["gpus"] = named
+      if (!missing.isEmpty()) { out["missing"] = missing }
+      return out
+    }
+    // Without a display (a Linux server with no desktop) OpenGL has nothing to say of a card.
+    val display = (Program.environment["DISPLAY"] ?: "") != "" or (Program.environment["WAYLAND_DISPLAY"] ?: "") != ""
+    out["gpus"] = [{"name": !onWindows and !display ? "none seen (no display)"
+                            : Native.isAvailable ? Native.describe() : (Native.problem() ?: "none")}]
+    missing.add("nvidia-smi: ${e.message}")
+  }
+  if (!missing.isEmpty()) { out["missing"] = missing }
+  return out
 }

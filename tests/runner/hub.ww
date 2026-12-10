@@ -74,7 +74,7 @@ class Entry(val id : int, var where : string, val folder : string, val quiet : b
   var environment : Map<string, string?> = {:}
   var reason = ""                 // a hold's
   var seconds = 0                 // a hold's length
-  var movedFrom = ""              // where it was asked for, where the hub sent it elsewhere
+  var movedFrom = ""              // why the hub sent it elsewhere than this computer
   var state = "queued"            // queued, running, holding, passed, failed, stopped, ended
   var why = ""                    // what it waits for, or how it ended
   var asked = Instant.now()
@@ -240,8 +240,10 @@ fun findOutsideRun() : string {
 }
 
 // The paired Windows test servers with nothing running, as last asked (the thread below): where a
-// run that would wait for this computer goes instead (the user, 2026-12-09, of runs queued here:
-// "why are they all waiting on this pc when intel and amd are idle?", then "yes, build it").
+// run asked for this computer may go instead (the user, 2026-12-09, of runs queued here: "why are
+// they all waiting on this pc when intel and amd are idle?", then "yes, build it"), the first free
+// in the hub's order (the user, 2026-12-10: "first amd then intel and then on this pc only when
+// the other 2 are busy": run.ww --hub order amd,intel).
 val freeServersLock = Lock()
 var freeServers : List<string> = []
 
@@ -252,23 +254,35 @@ fun movable(e : Entry) : bool =>
   e.where == "here" and !e.quiet and e.environment.keys.all { it in hubTestVariables } and
   !e.arguments.any { it in ["--here", "--remote", "--snapshot", "--no-hold"] }
 
-// Each computer's next entry started where nothing holds it; a run that would wait for this
-// computer sent to a free test server first. Called after any change.
+// Each computer's next entry started where nothing holds it; a run that may move sent to the first
+// free place in the hub's order (this computer, where the order does not name it, after those it
+// names; servers it does not name after all). Called after any change.
 fun pump() {
   val starting : List<Entry> = []
+  val order = hubOrder()
   hub.useKey {
     val busy : Set<string> = setOf()
     for (e in entries) { if (e.active) { busy.add(e.where) } }
     val outside = outsideRun()
     val free = freeServersLock.useKey { freeServers.toList() }
     for (e in entries) {
-      if (e.state == "queued" and movable(e) and ("here" in busy or outside != null)) {
-        val to = free.firstOrNull { it !in busy and !entries.any { q -> q.where == it and q.state == "queued" } }
+      if (e.state == "queued" and movable(e)) {
+        val hereBusy = "here" in busy or outside != null
+        var to : string? = null
+        for (p in order + free.filter { it !in order }) {
+          if (p == "here") {
+            if (!hereBusy) { break }
+          } else if (p in free and p !in busy and !entries.any { q -> q.where == p and q.state == "queued" }) {
+            to = p
+            break
+          }
+        }
         if (to != null) {
           e.where = to!!
           e.arguments = ["--remote", to!!] + e.arguments
-          e.movedFrom = "this computer"
-          val note = "this computer is busy: the run goes to $to, which is free (--here keeps a run here)"
+          e.movedFrom = hereBusy ? "this computer busy" : "the hub's order"
+          val note = (hereBusy ? "this computer is busy: the run goes to $to, which is free"
+                               : "the run goes to $to, free and before this computer in the hub's order") + " (--here keeps a run here)"
           e.why = ""
           e.tell?.invoke({"note": note})
           say("run ${e.id}: $note")
@@ -570,7 +584,8 @@ fun hubStatusText() : string {
       val name = w == "here" ? "this computer" : w
       if (a == null) {
         val outside = w == "here" ? outsideRun() : null
-        lines.add("$name: " + (outside != null ? "running $outside" : "free"))
+        // A server's "free" here is only that the hub runs nothing there (it may not answer).
+        lines.add("$name: " + (outside != null ? "running $outside" : w == "here" ? "free" : "no run of the hub's"))
       } else if (a!!.quiet) {
         lines.add("$name: held quiet until ${clockText(a!!.until)} (${a!!.reason}, from ${a!!.folder})")
       } else {
@@ -586,13 +601,17 @@ fun hubStatusText() : string {
   val tmp = hubTmpFolder()
   if (tmp != null) { lines.add("temporary files of runs here: $tmp") }
   val free = freeServersLock.useKey { freeServers.toList() }
-  if (!free.isEmpty()) { lines.add("free for runs that would wait here: ${free.join(", ")}") }
+  lines.add("test servers free: " + (free.isEmpty() ? "none" : free.join(", ")))
+  lines.add("a run that may move goes to the first free of: ${hubOrder().map { it == "here" ? "this computer" : it }.join(", ")}" +
+            (free.any { it !in hubOrder() } ? ", then the other servers" : ""))
   return lines.join("\n")
 }
 
 // This computer as the Machines tab lists it (the user, 2026-12-09: "the machines list should
-// list local too, so I can see if it's also idle at a glance"), and what it says of it chosen.
-fun hereState() : Pair<MachineState, string> {
+// list local too, so I can see if it's also idle at a glance"); chosen, shown as a server is
+// (the user, 2026-12-10: "the machine interface should be the same for other machines and this pc
+// in the hub"): what it has, the hub's settings and what it holds now, its runs and their files.
+fun hereState() : MachineState {
   var status = "ON"
   var doing = "idle"
   hub.useKey {
@@ -615,8 +634,69 @@ fun hereState() : Pair<MachineState, string> {
     val waiting = entries.count { it.where == "here" and it.state == "queued" }
     if (waiting > 0) { doing += ", $waiting waiting" }
   }
-  val said = "This computer, through the test hub (version $hubVersion, process ${Process.currentPid()}):\n\n" + hubStatusText()
-  return Pair(MachineState("this computer", status, doing, "here", "now"), said)
+  return MachineState("this computer", status, doing, "here", "now")
+}
+
+// What this computer has, found at most every 20 s (Windows takes 2.5 s to say), with the hub's
+// settings and what it runs and holds now.
+val hereStatsLock = Lock()
+var hereStatsKept : Map<string, any?>? = null
+var hereStatsAt = -1000.0
+fun hereFacts() : Map<string, any?> {
+  var stats = hereStatsLock.useKey { clock() - hereStatsAt < 20.0 ? hereStatsKept : null }
+  if (stats == null) {
+    stats = machineStats()
+    hereStatsLock.useKey {
+      hereStatsKept = stats
+      hereStatsAt = clock()
+    }
+  }
+  val order = hubOrder().map { it == "here" ? "this computer" : it }
+  val tmp = hubTmpFolder()
+  val more : List<any?> = ["Test hub:   version $hubVersion, process ${Process.currentPid()}, its log ${logFile.text}",
+    "Order:      a run that may move goes to the first free of ${order.join(", ")} (run.ww --hub order)",
+    "Temporary:  " + (tmp != null ? "each run's own folder in $tmp" : "the system's folder") + " (run.ww --hub tmp)", "", "Now:"]
+  for (line in hubStatusText().split("\n")) { more.add("  $line") }
+  return {"machine": stats, "more": more}
+}
+
+// The runs the hub has had here, the last first, as a server lists its own.
+fun hereRuns() : List<Map<string, any?>> {
+  val out : List<Map<string, any?>> = []
+  hub.useKey {
+    for (e in entries.filter { it.where == "here" }.sortedByDescending { it.id }) {
+      val row : Map<string, any?> = {"id": e.id, "client": shortFolder(e.folder), "started": e.started?.toString(), "ended": e.ended?.toString(),
+               "exit": e.exit, "stopped": e.state == "stopped", "how": e.quiet ? "quiet hold ended" : e.state,
+               "running": !e.done, "progress": stateText(e), "arguments": e.quiet ? ["quiet hold:", e.reason] : e.arguments}
+      out.add(row)
+    }
+  }
+  return out
+}
+
+// A file of one of those runs: its report (where none was asked for, what it printed), live or events.
+fun hereRunFile(id : string, what : string) : string {
+  val e = hub.useKey { entries.firstOrNull { "${it.id}" == id } } ?: return "run $id is no longer kept"
+  val f = entryFolder(e!!)
+  val file = what == "live" ? (e!!.live ?: FilePath(f, "live.txt")) : what == "events" ? (e!!.events ?: FilePath(f, "events.txt"))
+           : e!!.report != null and e!!.report!!.exists() ? e!!.report!! : FilePath(f, "output.txt")
+  try {
+    val text = file.readText()
+    return text.isEmpty() ? "(empty: $file)" : text
+  } catch (x : IOException) {
+    return "${file}: ${e!!.quiet ? "a quiet hold keeps no files" : "not kept (${x.message})"}"
+  }
+}
+
+// The hub's own log, its last 400 lines.
+fun hereLog() : string {
+  if (!logFile.exists()) { return "The hub has written nothing to its log ($logFile) yet." }
+  try {
+    val lines = logFile.readText().split("\n")
+    return lines.takeLast(400).join("\n")
+  } catch (e : IOException) {
+    return "the hub's log could not be read: ${e.message}"
+  }
 }
 
 var showWindow : () -> unit = {}
@@ -827,7 +907,7 @@ fun shortFolder(path : string) : string {
   return parts.size <= 2 ? path : "…/" + parts.takeLast(2).join("/")
 }
 fun hubRowOf(e : Entry) : List<string> =>
-  ["${e.id}", (e.where == "here" ? "this computer" : e.where) + (e.movedFrom != "" ? " (this computer busy)" : ""), shortFolder(e.folder), e.what(), stateText(e), clockText(e.asked), tookText(e)]
+  ["${e.id}", (e.where == "here" ? "this computer" : e.where) + (e.movedFrom != "" ? " (${e.movedFrom})" : ""), shortFolder(e.folder), e.what(), stateText(e), clockText(e.asked), tookText(e)]
 
 var shownEntries : List<Entry> = []
 var chosen : Entry? = null
@@ -1014,7 +1094,7 @@ if ((Program.environment["WW_TEST_HUB_HIDDEN"] ?: "") != "") {
     exit(0)
   }
 }
-val hubTabs = Tabs([Pair("Runs", runsTab), Pair("Machines", machinesTab(clientState, clientKeys) { hereState() })])
+val hubTabs = Tabs([Pair("Runs", runsTab), Pair("Machines", machinesTab(clientState, clientKeys, HereSource({ hereState() }, { hereFacts() }, { hereRuns() }, { id, what -> hereRunFile(id, what) }, { hereLog() })))])
 val window = Window(Component(hubTabs),
                     title = "WinterWolf test hub — ${System.hostName}", initialWidth = 1200, initialHeight = 860)
 showWindow = {

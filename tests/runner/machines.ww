@@ -22,6 +22,14 @@ val quietLimit = 15 * 60
 
 data MachineState(val name : string, val status : string, val what : string, val address : string, val checked : string)
 
+// This computer as the window that knows it (the test hub) has the tab show it, as a server's
+// answers show a server (the user, 2026-12-10: "the machine interface should be the same for other
+// machines and this pc in the hub"): its row, how it is; what it has and how it is set, as
+// machineText takes it (asked on a thread: Windows takes 2.5 s to say); its runs, as a server's
+// list of them; a file of one (report, live or events); and its own log.
+class HereSource(val state : () -> MachineState, val facts : () -> Map<string, any?>, val runs : () -> List<Map<string, any?>>,
+                 val runFile : (string, string) -> string, val log : () -> string)
+
 fun twoDigits(n : int) : string => n < 10 ? "0$n" : "$n"
 
 // A time the server wrote (Instant.toString), as this computer's clock says it: "12:05", or
@@ -153,25 +161,34 @@ fun machineText(name : string, state : MachineState?, answer : view Map<string, 
     if (c["celsius"] != null) { more.add("${c["celsius"]} °C") }
     lines.add("Video:      ${c["name"]}" + (more.isEmpty() ? "" : ", " + more.join(", ")))
   }
-  lines.add("Settings:   ${s["parallel"] ?: "?"} checks at once, ${s["gcParallel"] ?: "?"} under GC stress, ${s["memory"] ?: "?"} GB a check, " +
-            "${s["keepStore"] ?: "?"} GB of files kept, ${s["atSignIn"] == true ? "starts at sign-in" : "not started at sign-in"}")
+  if (answer["settings"] != null) {
+    lines.add("Settings:   ${s["parallel"] ?: "?"} checks at once, ${s["gcParallel"] ?: "?"} under GC stress, ${s["memory"] ?: "?"} GB a check, " +
+              "${s["keepStore"] ?: "?"} GB of files kept, ${s["atSignIn"] == true ? "starts at sign-in" : "not started at sign-in"}")
+  }
   if (s["program"] != null) { lines.add("Program:    ${s["program"]}") }
   if (s["work"] != null) { lines.add("Run files:  ${s["work"]}") }
+  val more = answer["more"] as List<any?>? ?: []
+  if (!more.isEmpty()) {
+    lines.add("")
+    for (line in more) { lines.add("$line") }
+  }
   return lines.join("\n")
 }
 
 // One kept run as a row of the runs table: its id, who asked, when it started, how it ended, what it ran.
 val runColumns = ["Run", "Asked by", "Started", "Result", "Arguments"]
 fun runRow(m : view Map<string, any?>) : List<string> {
-  val result = m["ended"] != null ? "exit ${m["exit"]}${m["stopped"] == true ? " (stopped)" : ""}, ended ${localTime(m["ended"])}"
+  // How it ended: its exit code, or where it had none (a hold, one stopped before it started) what it was.
+  val how = m["exit"] != null ? "exit ${m["exit"]}${m["stopped"] == true ? " (stopped)" : ""}" : m["stopped"] == true ? "stopped" : "${m["how"] ?: "ended"}"
+  val result = m["ended"] != null ? "$how, ended ${localTime(m["ended"])}"
              : m["running"] == true ? (m["started"] != null ? "RUNNING: ${m["progress"] ?: ""}" : "waiting")
              : (m["started"] != null ? "never ended" : "never started")
   return ["${m["id"]}", "${m["client"] ?: ""}", localTime(m["started"]), result, (m["arguments"] as List<any?>?)?.join(" ") ?: ""]
 }
 
-// The tab: `folder` where this runner keeps those it is paired with, `keys` its own; `here`, how
-// this computer is, and what is said of it when chosen, where the window knows (the hub).
-fun machinesTab(folder : FilePath, keys : Keys, here : (() -> Pair<MachineState, string>)? = null) : Component {
+// The tab: `folder` where this runner keeps those it is paired with, `keys` its own; `here`, this
+// computer, where the window knows it (the hub).
+fun machinesTab(folder : FilePath, keys : Keys, here : HereSource? = null) : Component {
   var states : List<MachineState> = []
   val hereName = "this computer"
   var chosen : string? = null         // the computer chosen, by name
@@ -197,22 +214,31 @@ fun machinesTab(folder : FilePath, keys : Keys, here : (() -> Pair<MachineState,
     list.selected = keep == null ? -1 : states.indexOfFirst { it.name == keep }
   }
 
-  // This computer's row, first, as `here` says; what is said of it where it is chosen.
+  // The runs of the computer chosen in the table, the one chosen kept chosen where it is still there.
+  fun showRuns(got : List<Map<string, any?>>, why : string) {
+    val was = runsTable.selected >= 0 and runsTable.selected < runs.size ? "${runs[runsTable.selected]["id"]}" : null
+    runs = got
+    runsTable.setRows(got.map { runRow(it) })
+    if (was != null) { runsTable.selected = got.indexOfFirst { "${it["id"]}" == was } }
+    if (was == null) { logModel.setText(why != "" ? why : got.isEmpty() ? "It keeps no runs yet." : "Choose a run to see its report, or press Server log.") }
+  }
+
+  // This computer's row, first, as `here` says; its runs, where it is chosen.
   fun showHere() {
     val h = here ?: return
-    val now = h()
+    val now = h!!.state()
     val at = states.indexOfFirst { it.name == hereName }
+    if (chosen == hereName) {
+      val got = h!!.runs()
+      if (got != runs) { showRuns(got, "") }
+    }
     if (at >= 0) {
-      if (states[at] == now.first) {
-        if (chosen == hereName) { infoModel.setText(now.second) }
-        return
-      }
-      states[at] = now.first
+      if (states[at] == now) { return }
+      states[at] = now
     } else {
-      states.add(0, now.first)
+      states.add(0, now)
     }
     showList()
-    if (chosen == hereName) { infoModel.setText(now.second) }
   }
 
   // Every computer asked at once, each on its own thread; the list brought up to date as each answers.
@@ -261,14 +287,8 @@ fun machinesTab(folder : FilePath, keys : Keys, here : (() -> Pair<MachineState,
   // slow to respond": a Windows computer's facts took 2.5 s, and its runs waited for them).
   fun showChosen() {
     val name = chosen ?: return
-    if (name == hereName and here != null) {
-      infoModel.setText(here!!().second)
-      runs = []
-      runsTable.setRows([])
-      logModel.setText("This computer's runs are on the Runs tab.")
-      return
-    }
-    val server = (try { pairedServers(folder)[name] } catch (e : IOException) { null }) ?: return
+    val h = name == hereName ? here : null
+    val server = h != null ? null : (try { pairedServers(folder)[name] } catch (e : IOException) { null }) ?: return
     val keptFacts = factsKept[name]
     infoModel.setText(keptFacts != null ? "${keptFacts!!}\n\n(asking it again…)" : "$name: asking…")
     val keptRuns = runsKept[name]
@@ -279,10 +299,13 @@ fun machinesTab(folder : FilePath, keys : Keys, here : (() -> Pair<MachineState,
       var text = ""
       var ok = false
       try {
-        text = machineText(name, states.firstOrNull { it.name == name }, serverSettingsAndMachine(server, keys, {:}))
+        val answer = h != null ? h!!.facts() : serverSettingsAndMachine(server!!, keys, {:})
+        text = machineText(name, states.firstOrNull { it.name == name }, answer)
         ok = true
       } catch (e : IOException) {
         text = "$name: what it has could not be asked: ${e.message}"
+      } catch (e : Exception) {
+        text = "$name: what it has could not be found: ${e.message}"
       }
       EventLoop.post {
         if (ok) { factsKept[name] = text }
@@ -293,19 +316,13 @@ fun machinesTab(folder : FilePath, keys : Keys, here : (() -> Pair<MachineState,
       var got : List<Map<string, any?>> = []
       var why = ""
       try {
-        got = (serverLogs(server, keys, {"logs": "runs"})["runs"] as List<any?>).map { (it as Map<string, any?>).toMap() }.toList()
+        got = h != null ? h!!.runs() : (serverLogs(server!!, keys, {"logs": "runs"})["runs"] as List<any?>).map { (it as Map<string, any?>).toMap() }.toList()
       } catch (e : IOException) {
         why = "its runs could not be asked: ${e.message}"
       }
       EventLoop.post {
         if (why == "") { runsKept[name] = got }
-        if (chosen != name) { return@post }
-        // The run chosen in the table kept chosen, where it is still there.
-        val was = runsTable.selected >= 0 and runsTable.selected < runs.size ? "${runs[runsTable.selected]["id"]}" : null
-        runs = got
-        runsTable.setRows(got.map { runRow(it) })
-        if (was != null) { runsTable.selected = got.indexOfFirst { "${it["id"]}" == was } }
-        if (was == null) { logModel.setText(why != "" ? why : got.isEmpty() ? "It keeps no runs yet." : "Choose a run to see its report, or press Server log.") }
+        if (chosen == name) { showRuns(got, why) }
       }
     }
   }
@@ -313,12 +330,14 @@ fun machinesTab(folder : FilePath, keys : Keys, here : (() -> Pair<MachineState,
   // A file of the run chosen, or the server's own log, in the pane below.
   fun showLog(asked : Map<string, any?>) {
     val name = chosen ?: return
-    val server = (try { pairedServers(folder)[name] } catch (e : IOException) { null }) ?: return
+    val h = name == hereName ? here : null
+    val server = h != null ? null : (try { pairedServers(folder)[name] } catch (e : IOException) { null }) ?: return
     logModel.setText("asking…")
     thread(daemon = true) {
       var text = ""
       try {
-        text = "${serverLogs(server, keys, asked)["text"]}"
+        text = h == null ? "${serverLogs(server!!, keys, asked)["text"]}"
+             : asked["logs"] == "server" ? h!!.log() : h!!.runFile("${asked["id"]}", "${asked["what"]}")
         if (text.isEmpty()) { text = "(empty)" }
       } catch (e : IOException) {
         text = "could not be asked: ${e.message}"
