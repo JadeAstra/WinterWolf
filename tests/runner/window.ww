@@ -69,6 +69,129 @@ fun detailOf(item : Item) : string {
   return lines.join("\n")
 }
 
+// A check's kind from its name, as a run's events give only that: a file's, or one of the whole suite.
+fun kindOf(name : string) : Kind => name.endsWith(".ww") and !name.contains("/") and !name.contains(" ") ? Kind.file : Kind.whole
+
+// A line of a run's events (--events) put on the check it names, made where it is new: the check,
+// or null for a line that is no event.
+fun eventOf(line : string, byName : Map<string, Item>, items : List<Item>) : Item? {
+  try {
+    val m = readJson(line) as Map<string, any?>
+    val name = m["name"] as string
+    var item = byName[name]
+    if (item == null) {
+      item = Item(kindOf(name), name, null)
+      byName[name] = item!!
+      items.add(item!!)
+    }
+    val status = Status.entries.firstOrNull { it.name == m["status"] } ?: Status.waiting
+    if (status == Status.running and item!!.status != Status.running) { item!!.started = clock() }
+    item!!.status = status
+    item!!.results.clear()
+    for ((k, v) in m["results"] as Map<string, any?>) { item!!.results[k] = v as string }
+    item!!.running.clear()
+    for (r in m["running"] as List<any?>) { item!!.running.add(r as string) }
+    item!!.seconds = (m["seconds"] as Number).toFloat()
+    item!!.note = m["note"] as string
+    item!!.measured = m["measured"] as string
+    return item
+  } catch (x : Exception) {
+    return null
+  }
+}
+
+// How far a run's checks are: "25 of 46 checks done, 0 failed, 3 running".
+fun progressLine(items : view List<Item>) : string {
+  val done = items.count { it.status == Status.passed or it.status == Status.failed or it.status == Status.skipped }
+  val running = items.count { it.status == Status.running }
+  return "$done of ${items.size} checks done, ${items.count { it.status == Status.failed }} failed" + (running > 0 ? ", $running running" : "")
+}
+
+// A run's checks as the window lists them, from its events as they come (the hub's Machines tab: the
+// user, 2026-12-10, of a server's run, "it should show everything that is on the open window on that
+// pc", "and be responsive with the same options (filter, running, show progress in real time)"): the
+// table, its filter, a line of how far it is, and the chosen check's detail (onChoose). Called on the
+// window's thread only.
+class ChecksView {
+  val items : List<Item> = []
+  val byName : Map<string, Item> = {:}
+  private val touched : Set<string> = setOf()
+  val table = Table(columnNames, [])
+  val tableComponent = Component(table)
+  val filterBox = ComboBox(filterNames.take(thisRun).toList(), 0)
+  val progress = Label("")
+  var chosen : Item? = null
+  var onChoose : (Item?) -> unit = { }
+  private var shown : List<Item> = []
+  private val rowAt : Map<string, int> = {:}
+
+  fun init() {
+    table.onSelect = { r ->
+      chosen = r >= 0 and r < shown.size ? shown[r] : null
+      onChoose(chosen)
+    }
+    filterBox.onSelect = { refresh() }
+  }
+
+  // Nothing shown: another run chosen, or none.
+  fun clear() {
+    items.clear()
+    byName.clear()
+    touched.clear()
+    chosen = null
+    refresh()
+  }
+
+  // Lines of events added: each check they name brought up to date.
+  fun add(text : string) {
+    for (line in text.split("\n")) {
+      val l = line.trim()
+      if (l == "") { continue }
+      val item = eventOf(l, byName, items)
+      if (item != null) { touched.add(item!!.name) }
+    }
+  }
+
+  // The table brought up to date: made again where the checks the filter lets through changed, else
+  // only the rows of those told of and of those running, whose times move (a suite's 3,000 rows made
+  // again each second made the hub's window slow to answer, 2026-12-09).
+  fun refresh() {
+    val filter = Math.max(0, filterBox.selected)
+    val now = items.filter { filterLets(filter, it, setOf()) }.toList()
+    if (now.size != shown.size or now.indices.any { now[it] !== shown[it] }) {
+      shown = now
+      table.setRows(now.map { rowOf(it) })
+      rowAt.clear()
+      for (r in 0 ..< now.size) { rowAt[now[r].name] = r }
+      table.selected = chosen == null ? -1 : now.indexOf(chosen!!)
+    } else {
+      val again : Set<int> = setOf()
+      for (name in touched) {
+        val r = rowAt[name]
+        if (r != null) { again.add(r!!) }
+      }
+      for (r in 0 ..< shown.size) { if (shown[r].status == Status.running) { again.add(r) } }
+      var any = false
+      for (r in again) {
+        val cells = rowOf(shown[r])
+        for (k in 0 ..< cells.size) {
+          if (table.rows[r][k] != cells[k]) {
+            table.rows[r][k] = cells[k]
+            any = true
+          }
+        }
+      }
+      if (any) {
+        table.maxColumnWidth = table.maxColumnWidth
+        tableComponent.invalidate()
+      }
+    }
+    touched.clear()
+    val line = items.isEmpty() ? "" : progressLine(items)
+    if (progress.text != line) { progress.text = line }
+  }
+}
+
 // The window, open until it is closed: what `options` says, each a control the person can change.
 // With `atOnce`, the checks named in `only` (or all) run as it opens, under each setting in turn
 // (the first with the ways asked for, the rest the script way alone, as --stress has them); when

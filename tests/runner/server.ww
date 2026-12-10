@@ -285,6 +285,8 @@ var runsMade = 0
 // and not one of these ended with the server (stopped, or the computer gone).
 val openRuns : Set<string> = Set<string>()
 val openRunsLock = Lock()
+// The runs going on, by id, for those following them ({"logs": "watch"}).
+val openRecords : Map<string, RunRecord> = {:}
 
 // One run as it is kept: run.json written again as it changes, its live lines added as they come.
 class RunRecord(val id : string, val folder : FilePath) {
@@ -299,8 +301,34 @@ class RunRecord(val id : string, val folder : FilePath) {
   fun addLive(lines : string) {
     try { FilePath(folder, "live.txt").appendText(lines) } catch (e : IOException) { }
   }
+  // Those following its checks (the hub's Machines tab; the user, 2026-12-10: "instead of the hub
+  // asking on a timer, can't the client send updates as tests run?"): each given the lines of events
+  // the moment they are added, until the run ends and their channels close.
+  private val watchers : List<Channel<string>> = []
+  private var ended = false
   fun addEvents(lines : string) {
-    try { FilePath(folder, "events.txt").appendText(lines) } catch (e : IOException) { }
+    lock.useKey {
+      try { FilePath(folder, "events.txt").appendText(lines) } catch (e : IOException) { }
+      for (w in watchers) { w.trySend(lines) }
+    }
+  }
+  // A follower added: the events so far, and the channel the rest come by (closed at once where the
+  // run has ended).
+  fun watch() : Pair<string, Channel<string>> => lock.useKey {
+    var text = ""
+    try { text = FilePath(folder, "events.txt").readText() } catch (e : IOException) { }
+    val channel = Channel<string>.unbounded()
+    if (ended) { channel.close() } else { watchers.add(channel) }
+    Pair(text, channel)
+  }
+  fun unwatch(channel : Channel<string>) { lock.useKey { watchers.remove(channel) } }
+  // The run over: its followers told, by their channels closing.
+  fun endWatches() {
+    lock.useKey {
+      ended = true
+      for (w in watchers) { w.close() }
+      watchers.clear()
+    }
   }
   fun keep(name : string, text : string) {
     try { FilePath(folder, name).writeText(text) } catch (e : IOException) { }
@@ -314,7 +342,10 @@ fun startRecord(who : string, arguments : List<string>, files : int, newFiles : 
   val folder = FilePath(history, id)
   folder.mkdir()
   val record = RunRecord(id, folder)
-  openRunsLock.useKey { openRuns.add(id) }
+  openRunsLock.useKey {
+    openRuns.add(id)
+    openRecords[id] = record
+  }
   record.set("id", id)
   record.set("client", who)
   record.set("arguments", arguments)
@@ -473,10 +504,51 @@ fun keep(option : string, value : string) {
 }
 
 // What a paired runner asks of its logs: the runs ({"logs": "runs"}), one run's file ({"logs":
-// "run", "id", "what": report, live or events}), or the server's own log ({"logs": "server",
+// "run", "id", "what": report, live or events}), one run's checks
+// followed as they change ({"logs": "watch", "id"}), or the server's own log ({"logs": "server",
 // "lines": n, the last 200 where not given}).
-fun answerLogs(wire : Wire, who : string, asked : view Map<string, any?>) throws IOException {
+suspend fun answerLogs(wire : Wire, who : string, asked : view Map<string, any?>) throws IOException {
   when (asked["logs"]) {
+    // {"text"} with the run's events so far, then {"text"} with each line or lines of them the moment
+    // its runner writes them, {"beat"} where 15 seconds pass with none (which finds a follower gone),
+    // and {"done"} once it has ended. A run that has ended already: its events kept, and done.
+    "watch" -> {
+      val id = "${asked["id"]}"
+      val record = openRunsLock.useKey { openRecords[id] }
+      if (record == null) {
+        val f = FilePath(history, id)
+        if (!safePath(id) or !f.isDirectory()) {
+          wire.sendJson({"failed": "no run $id is kept here"})
+          return
+        }
+        var kept = ""
+        try { kept = FilePath(f, "events.txt").readText() } catch (e : IOException) { }
+        wire.sendJson({"text": kept, "done": true})
+        return
+      }
+      val (text, channel) = record!!.watch()
+      try {
+        wire.sendJson({"text": text})
+        var going = true
+        while (going) {
+          var lines : string? = null
+          try {
+            lines = channel.receive(15.seconds)
+          } catch (e : IllegalStateException) {
+            going = false
+          }
+          if (!going) {
+            wire.sendJson({"done": true})
+          } else if (lines == null) {
+            wire.sendJson({"beat": true})
+          } else {
+            wire.sendJson({"text": lines!!})
+          }
+        }
+      } finally {
+        record!!.unwatch(channel)
+      }
+    }
     "runs" -> {
       val list : List<any?> = []
       for (f in history.list().filter { it.isDirectory() }.sortedBy { it.name }.reversed()) {
@@ -516,7 +588,7 @@ fun answerLogs(wire : Wire, who : string, asked : view Map<string, any?>) throws
       val text = log.useKey { serverLog.exists() ? serverLog.readText() : "" }
       wire.sendJson({"text": text.lines().takeLast(Math.max(1, lines)).join("\n")})
     }
-    else -> wire.sendJson({"failed": "logs takes runs, run or server"})
+    else -> wire.sendJson({"failed": "logs takes runs, run, watch or server"})
   }
 }
 
@@ -651,7 +723,11 @@ fun offerPairing(listener : ServerSocket) {
 
 val slot = Lock()
 var running = false
-// The runner's window of the last run, left open with what it gave (where the server has one).
+// The runner's window of the last run, left open with what it gave: none since 2026-12-10 (the user:
+// "no need to open extra test windows on other pcs or this one, the hub machine panel should get all
+// that info"; the hub's Machines tab shows a run's checks as they go). Runs before, in a window, the
+// server's own window kept.
+val runnerWindowed = false
 var lastWindow : Process? = null
 fun closeLastWindow() {
   val last = lastWindow
@@ -684,13 +760,11 @@ fun trimStore() {
 }
 
 // The runner's arguments as the client gave them, but those the server sets itself.
-// In its window, where the server has one (the user, 2026-11-27: "show the runner's window there
-// too"), left open when the run ends with what it gave, until the next; the report written to
-// `report`. On the console otherwise.
+// On the console (the runner's window, 2026-11-27 to 2026-12-10, is no more: runnerWindowed).
 fun runnerArguments(asked : List<string>, live : FilePath, events : FilePath, report : FilePath, ww : FilePath) : List<string> {
   val out : List<string> = ["tests/runner/run.ww", "--ww", ww.text, "--live", live.text, "--events", events.text, "--memory", "$memory",
                                  "--gc-parallel", "$gcParallel"]
-  out.addAll(windowed ? ["--run", "--report", report.text, "--close-after", "-1"] : ["--console"])
+  out.addAll(runnerWindowed ? ["--run", "--report", report.text, "--close-after", "-1"] : ["--console"])
   var wanted = parallel
   var j = 0
   while (j < asked.size) {
@@ -926,7 +1000,7 @@ suspend fun run(wire : Wire, who : string, asked : view Map<string, any?>) throw
     // Ended with the server, however it ends (a tree started with limits is).
     val process = Process([ww!!.text] + runnerArguments(arguments, live, events, report, ww!!), directory = folder, environment = environment,
                           limits = ProcessLimits(processes = 2000))
-    if (windowed) { lastWindow = process }
+    if (runnerWindowed) { lastWindow = process }
     val output = StringBuilder()
     val errors = StringBuilder()
     val reading = thread { output.append(process.output.readText()) }
@@ -977,14 +1051,14 @@ suspend fun run(wire : Wire, who : string, asked : view Map<string, any?>) throw
     }
     // Until it ends, or (in its window, which stays open) its report is written.
     var code : int? = null
-    while (code == null and !(windowed and report.exists())) {
+    while (code == null and !(runnerWindowed and report.exists())) {
       code = process.waitFor(200.milliseconds)
       try { sendLive() } catch (e : IOException) { }
     }
     try { sendLive() } catch (e : IOException) { }
     val wasStopped = stopped.exchange(true)
     var said = ""
-    if (windowed and report.exists()) {
+    if (runnerWindowed and report.exists()) {
       // What the window's run gave; its exit code as the console's would be: 1 where a check failed.
       said = report.readText()
       val failed = Regex("(\\d+) passed, (\\d+) failed").findAll(said).any { it.groupValues[2] != "0" }
@@ -993,7 +1067,7 @@ suspend fun run(wire : Wire, who : string, asked : view Map<string, any?>) throw
       reading.get()
       readingErrors.get()
       said = output.toString() + (errors.isEmpty() ? "" : "\n" + errors.toString())
-      if (windowed and !wasStopped) {
+      if (runnerWindowed and !wasStopped) {
         // Its window closed before the run ended: no report, the checks it did not reach not run.
         code = code == 0 ? 3 : code
         said = "the runner's window on this computer was closed before the run ended\n" + said
@@ -1011,7 +1085,11 @@ suspend fun run(wire : Wire, who : string, asked : view Map<string, any?>) throw
   } finally {
     beating.set(false)
     slot.useKey { running = false }
-    openRunsLock.useKey { openRuns.remove(record.id) }
+    openRunsLock.useKey {
+      openRuns.remove(record.id)
+      openRecords.remove(record.id)
+    }
+    record.endWatches()
     try { trimStore() } catch (e : Exception) { say("the store not trimmed: ${e.message}") }
   }
 }
@@ -1244,7 +1322,11 @@ suspend fun build(wire : Wire, who : string, asked : view Map<string, any?>) thr
   } finally {
     stopBeating()
     slot.useKey { running = false }
-    openRunsLock.useKey { openRuns.remove(record.id) }
+    openRunsLock.useKey {
+      openRuns.remove(record.id)
+      openRecords.remove(record.id)
+    }
+    record.endWatches()
     try { trimStore() } catch (e : Exception) { say("the store not trimmed: ${e.message}") }
   }
 }

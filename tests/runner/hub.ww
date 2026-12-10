@@ -91,6 +91,8 @@ class Entry(val id : int, var where : string, val folder : string, val quiet : b
   var events : FilePath? = null
   var live : FilePath? = null
   var eventsRead = 0
+  // Those following its checks (the Machines tab), each given its lines of events as they are read.
+  val followers : List<(string) -> unit> = []
   var liveRead = 0
   val output = StringBuilder()
   val liveLines = StringBuilder()
@@ -187,7 +189,6 @@ fun newLines(file : FilePath?, from : int) : Pair<List<string>, int> {
   return Pair(text[from..<end + 1].split("\n").map { it.endsWith("\r") ? it.dropLast(1) : it }.filter { it != "" }.toList(), end + 1)
 }
 
-fun kindOf(name : string) : Kind => name.endsWith(".ww") and !name.contains("/") and !name.contains(" ") ? Kind.file : Kind.whole
 
 // Its checks brought up to what its events file says now; its live file read first, for the setting
 // it is in: the runner writes each setting's checks into the events file afresh, so a setting's
@@ -218,30 +219,20 @@ fun readEvents(e : Entry) {
     }
   }
   val (lines, at) = newLines(e.events, e.eventsRead)
-  e.eventsRead = at
+  // Its place moved on and its followers taken together, so that one who starts following meanwhile
+  // (hereWatch) has these lines once: in what it is given first, or from here.
+  val following = hub.useKey {
+    e.eventsRead = at
+    e.followers.toList()
+  }
+  if (lines.isNotEmpty()) {
+    val text = lines.join("\n") + "\n"
+    for (f in following) { f(text) }
+  }
   for (line in lines) {
-    try {
-      val m = readJson(line) as Map<string, any?>
-      val name = m["name"] as string
-      var item = e.byName[name]
-      if (item == null) {
-        item = Item(kindOf(name), name, null)
-        e.byName[name] = item!!
-        e.items.add(item!!)
-      }
-      val status = Status.entries.firstOrNull { it.name == m["status"] } ?: Status.waiting
-      if (status == Status.running and item!!.status != Status.running) { item!!.started = clock() }
-      item!!.status = status
-      item!!.results.clear()
-      for ((k, v) in m["results"] as Map<string, any?>) { item!!.results[k] = v as string }
-      item!!.running.clear()
-      for (r in m["running"] as List<any?>) { item!!.running.add(r as string) }
-      item!!.seconds = (m["seconds"] as Number).toFloat()
-      item!!.note = m["note"] as string
-      item!!.measured = m["measured"] as string
-      hub.useKey { e.touched.add(name) }
-      e.changed = true
-    } catch (x : Exception) { }
+    val item = eventOf(line, e.byName, e.items) ?: continue
+    hub.useKey { e.touched.add(item.name) }
+    e.changed = true
   }
 }
 
@@ -753,6 +744,27 @@ fun hereRuns() : List<Map<string, any?>> {
   return out
 }
 
+// One of those runs' checks followed as they change: its events so far, and how to stop following;
+// `onText` given each line or lines of them the moment the hub reads them from its runner (on the
+// run's thread), until the run ends.
+fun hereWatch(id : string, onText : (string) -> unit) : Pair<string, () -> unit> {
+  return hub.useKey {
+    val e = entries.firstOrNull { "${it.id}" == id }
+    if (e == null) {
+      Pair("", {})
+    } else {
+      var text = ""
+      try {
+        val file = e!!.events ?: FilePath(entryFolder(e!!), "events.txt")
+        if (file.exists()) { text = file.readText() }
+      } catch (x : IOException) { }
+      if (!e!!.done) { text = text[0 ..< Math.min(e!!.eventsRead, text.size)] }
+      if (!e!!.done) { e!!.followers.add(onText) }
+      Pair(text, { hub.useKey { e!!.followers.remove(onText) } })
+    }
+  }
+}
+
 // A file of one of those runs: its report (where none was asked for, what it printed), live or events.
 fun hereRunFile(id : string, what : string) : string {
   val e = hub.useKey { entries.firstOrNull { "${it.id}" == id } } ?: return "run $id is no longer kept"
@@ -1198,7 +1210,8 @@ if ((Program.environment["WW_TEST_HUB_HIDDEN"] ?: "") != "") {
     exit(0)
   }
 }
-val hubTabs = Tabs([Pair("Runs", runsTab), Pair("Machines", machinesTab(clientState, clientKeys, HereSource({ hereState() }, { hereFacts() }, { hereRuns() }, { id, what -> hereRunFile(id, what) }, { hereLog() }, { serverSeen(it) })))])
+val hubTabs = Tabs([Pair("Runs", runsTab), Pair("Machines", machinesTab(clientState, clientKeys, HereSource({ hereState() }, { hereFacts() }, { hereRuns() }, { id, what -> hereRunFile(id, what) }, { hereLog() }, { serverSeen(it) },
+                                                                                    { id, onText -> hereWatch(id, onText) })))])
 val window = Window(Component(hubTabs),
                     title = "WinterWolf test hub — ${System.hostName}", initialWidth = 1200, initialHeight = 860)
 showWindow = {

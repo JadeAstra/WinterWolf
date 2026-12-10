@@ -586,6 +586,34 @@ fun serverLogs(server : RemoteServer, keys : Keys, asked : Map<string, any?>) : 
   }
 }
 
+// One run of a server followed as its checks change ({"logs": "watch"}; the user, 2026-12-10: "instead
+// of the hub asking on a timer, can't the client send updates as tests run?"): `onText` given its
+// events so far, then each line or lines of them the moment the server has them, on this thread,
+// until the run ends or `going` says to stop (asked after each, and at the server's beat every 15
+// seconds). False where the server's code is older than following.
+fun watchRun(server : RemoteServer, keys : Keys, id : string, going : () -> bool, onText : (string) -> unit) : bool throws IOException {
+  val tls = connectTo(server, keys)
+  try {
+    tls.readTimeout = 60.seconds
+    val wire = Wire(tls)
+    wire.sendJson({"logs": "watch", "id": id})
+    while (going()) {
+      val m = wire.receiveJson() ?: throw IOException("the server closed the connection")
+      if (m["failed"] != null) {
+        if (m["failed"] == "not something asked of this server" or "${m["failed"]}".startsWith("logs takes ")) { return false }
+        throw IOException("${m["failed"]}")
+      }
+      // A server older than following, asked for logs of a kind it does not know.
+      if (m["text"] == null and m["done"] == null and m["beat"] == null) { return false }
+      if (m["text"] != null) { onText(m["text"] as string) }
+      if (m["done"] != null) { return true }
+    }
+    return true
+  } finally {
+    tls.close()
+  }
+}
+
 // What a run gave: its report (what the runner printed), its exit code, how many files were sent
 // and how many bytes.
 data RunResult(val report : string, val exitCode : int, val filesSent : int, val bytesSent : int)

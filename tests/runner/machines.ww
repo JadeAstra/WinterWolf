@@ -6,6 +6,7 @@
 // report of the run chosen or its own log.
 import Jade.*
 import "remote".*
+import "window".*
 
 // What a computer is doing, as the list shows it.
 //   ON            its server answers and runs nothing
@@ -32,7 +33,8 @@ data MachineState(val name : string, val status : string, val what : string, val
 // 2026-12-10: "jobs says running on intel but machines says intel is idle").
 class HereSource(val state : () -> MachineState, val facts : () -> Map<string, any?>, val runs : () -> List<Map<string, any?>>,
                  val runFile : (string, string) -> string, val log : () -> string,
-                 val serverSeen : (MachineState) -> MachineState = { it })
+                 val serverSeen : (MachineState) -> MachineState = { it },
+                 val watch : (string, (string) -> unit) -> Pair<string, () -> unit> = { id, onText -> Pair("", {}) })
 
 fun twoDigits(n : int) : string => n < 10 ? "0$n" : "$n"
 
@@ -203,13 +205,25 @@ fun machinesTab(folder : FilePath, keys : Keys, here : HereSource? = null) : Com
   var asking = false
   val list = Table(["Machine", "Status", "Doing", "Address", "Checked"], [])
   val runsTable = Table(runColumns, [])
+  val runsComponent = Component(runsTable)
+  var chooseFirst : () -> unit = { }   // the newest run chosen (showRunChosen, made below)
   val infoModel = SharedTextModel("Choose a computer to see what it has and its runs.")
   val info = TextArea(infoModel)
   info.readOnly = true
   val logModel = SharedTextModel("")
   val log = TextArea(logModel)
   log.readOnly = true
-  val which = ComboBox(["report", "live", "events"], 0)
+  // What the pane below the checks shows of the run chosen: the check chosen in its list, or a file.
+  val which = ComboBox(["check", "report", "live", "events"], 0)
+  // The chosen run's checks, followed as they go while it runs (the user, 2026-12-10: of a server's
+  // run, "it should show everything that is on the open window on that pc", "and be responsive with
+  // the same options (filter, running, show progress in real time)", and "instead of the hub asking
+  // on a timer, can't the client send updates as tests run?"): a server sends its events the moment
+  // its runner writes them, to a connection kept open while the run is followed; this computer's
+  // hub hands them over as it reads them from its runner.
+  val checks = ChecksView()
+  var followed = ""                    // "machine/run id" of the run followed, or ""
+  var stopHere : () -> unit = { }      // stops following a run of this computer's
   val note = Label("")
 
   fun showList() {
@@ -224,7 +238,11 @@ fun machinesTab(folder : FilePath, keys : Keys, here : HereSource? = null) : Com
     runs = got
     runsTable.setRows(got.map { runRow(it) })
     if (was != null) { runsTable.selected = got.indexOfFirst { "${it["id"]}" == was } }
-    if (was == null) { logModel.setText(why != "" ? why : got.isEmpty() ? "It keeps no runs yet." : "Choose a run to see its report, or press Server log.") }
+    // None chosen: the newest, as the computer's runner window would show it.
+    if (runsTable.selected < 0 and got.isNotEmpty() and why == "") {
+      runsTable.selected = 0
+      chooseFirst()
+    } else if (runsTable.selected < 0) { logModel.setText(why != "" ? why : got.isEmpty() ? "It keeps no runs yet." : "Choose a run to see its report, or press Server log.") }
   }
 
   // This computer's row, first, as `here` says; its runs, where it is chosen.
@@ -350,15 +368,95 @@ fun machinesTab(folder : FilePath, keys : Keys, here : HereSource? = null) : Com
       EventLoop.post { if (chosen == name) { logModel.setText(text) } }
     }
   }
+  // The pane below the checks: the check chosen in them, or what the run gave so far.
+  fun showCheckChosen() {
+    val item = checks.chosen
+    logModel.setText(item != null ? detailOf(item!!) : checks.items.isEmpty() ? "No checks told of yet." :
+                     "${checks.progress.text}\n\nChoose a check to see what it gave, or a file of the run above (Run file).")
+  }
+  // Lines of the followed run's events come: shown, where it is still the one followed.
+  fun took(key : string, text : string) {
+    if (followed != key) { return }
+    checks.add(text)
+    checks.refresh()
+    if (which.selected <= 0) { showCheckChosen() }
+    // Its row in the runs as far as it has gone, not as it was when they were last asked for.
+    val id = key[key.indexOf("/") + 1 ..< key.size]
+    val r = runs.indexOfFirst { "${it["id"]}" == id }
+    if (r >= 0 and runs[r]["running"] == true and runs[r]["started"] != null and checks.items.isNotEmpty()) {
+      val cell = "RUNNING: ${checks.progress.text}"
+      if (runsTable.rows[r][3] != cell) {
+        runsTable.rows[r][3] = cell
+        runsTable.maxColumnWidth = runsTable.maxColumnWidth
+        runsComponent.invalidate()
+      }
+    }
+  }
+  fun stopFollowing() {
+    followed = ""
+    stopHere()
+    stopHere = { }
+    checks.clear()
+  }
+  // The run chosen followed from its start: its checks shown as they come, until another is chosen.
+  // A server's connection is let go of at its next line or beat once it is no longer followed.
+  fun follow(name : string, id : string) {
+    val key = "$name/$id"
+    if (key == followed) { return }
+    stopFollowing()
+    followed = key
+    if (name == hereName) {
+      val h = here ?: return
+      val (text, stop) = h!!.watch(id) { lines -> EventLoop.post { took(key, lines) } }
+      stopHere = stop
+      took(key, text)
+      return
+    }
+    var server : RemoteServer? = null
+    try { server = pairedServers(folder)[name] } catch (e : IOException) { }
+    if (server == null) { return }
+    thread(daemon = true) {
+      var failed = ""
+      try {
+        val whole = watchRun(server!!, keys, id, { followed == key }) { lines -> EventLoop.post { took(key, lines) } }
+        if (whole) {
+          // Ended: its row in the runs brought up to date.
+          EventLoop.post { if (followed == key) { showChosen() } }
+        } else {
+          // A server older than following: what it has now, once (a run there updates it).
+          val m = serverLogs(server!!, keys, {"logs": "run", "id": id, "what": "events"})
+          val text = "${m["text"] ?: ""}"
+          EventLoop.post { took(key, text) }
+        }
+      } catch (e : IOException) {
+        failed = "${name}'s run $id not followed: ${e.message}"
+      } catch (e : TimeoutException) {
+        failed = "${name}'s run $id not followed: ${e.message}"
+      }
+      if (failed != "") { EventLoop.post { if (followed == key) { note.text = failed } } }
+    }
+  }
   fun showRunChosen() {
     val r = runsTable.selected
     if (r < 0 or r >= runs.size) { return }
-    showLog({"logs": "run", "id": "${runs[r]["id"]}", "what": which.items[Math.max(0, which.selected)]})
+    val id = "${runs[r]["id"]}"
+    follow(chosen ?: "", id)
+    if (which.selected <= 0) {
+      showCheckChosen()
+    } else {
+      showLog({"logs": "run", "id": id, "what": which.items[which.selected]})
+    }
+  }
+  chooseFirst = { showRunChosen() }
+  checks.onChoose = { item ->
+    if (which.selected != 0) { which.show(0) }
+    showCheckChosen()
   }
 
   list.onSelect = { r ->
     if (r >= 0 and r < states.size and states[r].name != chosen) {
       chosen = states[r].name
+      stopFollowing()
       showChosen()
     }
   }
@@ -376,17 +474,38 @@ fun machinesTab(folder : FilePath, keys : Keys, here : HereSource? = null) : Com
       cell(Component(note), fill = Fill.horizontal, weightX = 1.0)
     }
   }
-  val right = split(scroll(Component(info)), split(scroll(Component(runsTable)), scroll(Component(log)), vertical = true, ratio = 0.4),
-                    vertical = true, ratio = 0.35)
+  // The run chosen's checks, as the runner's window lists them: its filter, how far it is, the list.
+  val checksArea = grid {
+    vgap = 4
+    row {
+      cell(grid {
+        hgap = 8
+        row {
+          cell(label("Checks:"))
+          cell(Component(checks.filterBox).preferredSize(Size(160, 26)))
+          cell(Component(checks.progress), fill = Fill.horizontal, weightX = 1.0)
+        }
+      }, fill = Fill.horizontal, weightX = 1.0)
+    }
+    row { cell(scroll(checks.tableComponent), fill = Fill.both, weightX = 1.0, weightY = 1.0) }
+  }
+  val right = split(scroll(Component(info)),
+                    split(scroll(runsComponent), split(checksArea, scroll(Component(log)), vertical = true, ratio = 0.65),
+                          vertical = true, ratio = 0.22),
+                    vertical = true, ratio = 0.2)
   val tab = grid {
     insets = Insets(10, 10, 10, 10)
     vgap = 8
     row { cell(buttons, fill = Fill.horizontal, weightX = 1.0) }
-    row { cell(split(scroll(Component(list)), right, ratio = 0.45), fill = Fill.both, weightX = 1.0, weightY = 1.0) }
+    row { cell(split(scroll(Component(list)), right, ratio = 0.34), fill = Fill.both, weightX = 1.0, weightY = 1.0) }
   }
   showHere()
   askAll()
   EventLoop.every(30.seconds) { askAll() }
+  // Each second, the times of the checks running moved on (their states come as they change: follow).
+  EventLoop.every(1.seconds) {
+    checks.refresh()
+  }
   if (here != null) { EventLoop.every(2.seconds) { showHere() } }
   return tab
 }
