@@ -1694,7 +1694,10 @@ void registerScriptsHere(VM& vm) {
             module = session->compileHere(source, name, directory, declared, contract, api, gives, modules, snippy);
         } catch (const CompileError& e) {
             forget();
-            throw vm.runtimeError(Thrown::IllegalArgumentException, e.format());
+            // (A Snippy SyntaxError's end after the message: "\x01endLine\x01endCol".)
+            std::string said = e.format();
+            if (e.hasEnd) said += "\x01" + std::to_string(e.endLine) + "\x01" + std::to_string(e.endCol);
+            throw vm.runtimeError(Thrown::IllegalArgumentException, said);
         } catch (...) {
             forget();
             throw;

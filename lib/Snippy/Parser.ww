@@ -62,13 +62,22 @@ class PyParser {
     return true
   }
 
-  internal fun error(description : string, at : view PyToken = toks[p]) : PySyntaxError => PySyntaxError(description, file, at.line, at.col)
+  // An error at a token, from its start to its end, as CPython places one with no place of its own.
+  // What the errors of the f-string or t-string being read call it ("f-string: ...").
+  internal var fword = "f-string"
+
+  internal fun error(description : string, at : view PyToken = toks[p]) : PySyntaxError =>
+    PySyntaxError(description, file, at.line, at.col).to(at.endLine, at.endCol)
+
+  // An error over a node, from its start to its end.
+  internal fun errorOver(description : string, node : view PyNode, kind : string = "SyntaxError") : PySyntaxError =>
+    PySyntaxError(description, file, node.line, node.col, kind).to(node.endLine, node.endCol)
 
   internal fun invalid() : PySyntaxError {
     val t = toks[p]
     if (t.kind == PyTokenKind.Error) { return lexFailure!! }
     // (CPython places it where the indentation ends.)
-    if (t.kind == PyTokenKind.Indent) { return PySyntaxError("unexpected indent", file, t.line, t.endCol - 1, "IndentationError") }
+    if (t.kind == PyTokenKind.Indent) { return PySyntaxError("unexpected indent", file, t.line, t.endCol - 1, "IndentationError").to(t.line, -2) }
     if (t.kind == PyTokenKind.End) { return error("unexpected EOF while parsing") }
     return error("invalid syntax")
   }
@@ -187,10 +196,12 @@ class PyParser {
       for i in 0..<lineStart {
         if (src[i] == '\n') { line += 1 }
       }
-      return PySyntaxError(message, file, line, end - lineStart, "IndentationError")
+      return PySyntaxError(message, file, line, end - lineStart, "IndentationError").to(line, -2)
     }
+    // (Its end: the token's where the next line stands at the same level, else an end_offset of -1.)
     val t = toks[p]
-    return PySyntaxError(message, file, t.line, t.kind == PyTokenKind.Dedent ? t.col - 1 : t.col, "IndentationError")
+    if (t.kind == PyTokenKind.Dedent) { return PySyntaxError(message, file, t.line, t.col - 1, "IndentationError").to(t.line, -2) }
+    return PySyntaxError(message, file, t.line, t.col, "IndentationError").to(t.endLine, t.endCol)
   }
 
   // The statements of a block: an indented suite, or simple statements on the line.
@@ -417,7 +428,13 @@ class PyParser {
       expectOp(":")
       finalbody = block("'finally' statement", toks[p - 2])
     }
-    if (handlers.size == 0 and finalbody.size == 0) { throw error("expected 'except' or 'finally' block") }
+    if (handlers.size == 0 and finalbody.size == 0) {
+      // (To the end of the next line's first token, or an end_offset of -1 at the end of the text.)
+      var q = p
+      while (toks[q].kind == PyTokenKind.Dedent) { q += 1 }
+      val e = error("expected 'except' or 'finally' block")
+      throw toks[q].kind == PyTokenKind.End ? e.toCol(-2) : e.to(toks[q].endLine, toks[q].endCol)
+    }
     return at(PyTry(body, handlers, orelse, finalbody, star), t)
   }
 
@@ -515,7 +532,10 @@ class PyParser {
       if (last is PyExprStmt and last.value is PyName and startsExpression() and !isKind(PyTokenKind.Error)) {
         val name = (last.value as PyName).id
         if (name == "print" or name == "exec") {
-          throw PySyntaxError("Missing parentheses in call to '$name'. Did you mean $name(...)?", file, last.line, last.col)
+          // (Over the whole statement: to the last token before its line's end.)
+          var q = p
+          while (toks[q + 1].kind != PyTokenKind.Newline and toks[q + 1].kind != PyTokenKind.End and toks[q + 1].kind != PyTokenKind.Error) { q += 1 }
+          throw PySyntaxError("Missing parentheses in call to '$name'. Did you mean $name(...)?", file, last.line, last.col).to(toks[q].endLine, toks[q].endCol)
         }
       }
     }
@@ -660,7 +680,7 @@ class PyParser {
     if (isOp(":")) {
       p += 1
       if (!(first is PyName or first is PyAttribute or first is PySubscript)) {
-        throw PySyntaxError("only single target (not ${first is PyTuple ? "tuple" : "list"}) can be annotated", file, first.line, first.col)
+        throw errorOver("only single target (not ${first is PyTuple ? "tuple" : "list"}) can be annotated", first)
       }
       setContext(first, PyCtx.Store)
       val annotation = expression()
@@ -678,10 +698,10 @@ class PyParser {
       for (target in targets) {
         // What cannot be assigned to, written where a comparison may have been meant.
         if (target is PyYield or target is PyYieldFrom) {
-          throw PySyntaxError("assignment to yield expression not possible", file, target.line, target.col)
+          throw errorOver("assignment to yield expression not possible", target)
         }
         if (!(target is PyName or target is PyAttribute or target is PySubscript or target is PyStarred or target is PyTuple or target is PyListExpr)) {
-          throw PySyntaxError("cannot assign to ${__pyDescribe(target)} here. Maybe you meant '==' instead of '='?", file, target.line, target.col)
+          throw errorOver("cannot assign to ${__pyDescribe(target)} here. Maybe you meant '==' instead of '='?", target)
         }
         setContext(target, PyCtx.Store)
       }
@@ -691,7 +711,7 @@ class PyParser {
       val op = __pyAugOps[toks[p].text]!!
       p += 1
       if (!(first is PyName or first is PyAttribute or first is PySubscript)) {
-        throw PySyntaxError("'${__pyDescribe(first)}' is an illegal expression for augmented assignment", file, first.line, first.col)
+        throw errorOver("'${__pyDescribe(first)}' is an illegal expression for augmented assignment", first)
       }
       setContext(first, PyCtx.Store)
       val value = isKw("yield") ? yieldExpr() : starExpressions()
@@ -720,7 +740,7 @@ class PyParser {
       }
       else -> {
         val what = __pyDescribe(e)
-        throw PySyntaxError(ctx == PyCtx.Del ? "cannot delete $what" : "cannot assign to $what", file, e.line, e.col)
+        throw errorOver(ctx == PyCtx.Del ? "cannot delete $what" : "cannot assign to $what", e)
       }
     }
   }
@@ -816,7 +836,7 @@ class PyParser {
       val test = disjunction()
       if (!acceptKw("else")) {
         if (isKind(PyTokenKind.Newline) or isKind(PyTokenKind.End) or isOp(")") or isOp("]") or isOp("}") or isOp(",")) {
-          throw error("expected 'else' after 'if' expression", t)
+          throw error("expected 'else' after 'if' expression", t).to(test.endLine, test.endCol)
         }
         throw invalid()
       }
@@ -830,6 +850,25 @@ class PyParser {
     val t = toks[p]
     p += 1
     val args = parameters(":", false)
+    // In an f-string's or t-string's field, a lambda's ':' would begin the field's spec.
+    val colon = toks[p]
+    if (colon.specColon) {
+      // Where the spec begins with a field, CPython reads that field as the lambda's body (a
+      // set), then finds the spec's text after it (empty where there is none, before the '}').
+      if (p + 1 < toks.size and toks[p + 1].kind == PyTokenKind.Op and toks[p + 1].text == "{") {
+        p += 1
+        try {
+          expression()
+        } catch (e : PySyntaxError) {
+          // (A body that is no expression: the field's expression is wanted from the lambda on.)
+          throw error("$fword: expecting a valid expression after '{'", t)
+        }
+        val k = toks[p]
+        val empty = k.kind != PyTokenKind.FMiddle
+        throw error("$fword: expecting '=', or '!', or ':', or '}'", k).to(k.line, empty ? k.col : k.endCol)
+      }
+      throw error("$fword: lambda expressions are not allowed without parentheses", t).to(colon.endLine, colon.endCol)
+    }
     expectOp(":")
     return at(PyLambda(args, expression()), t)
   }
@@ -1002,10 +1041,13 @@ class PyParser {
     while (!isOp(")")) {
       val t = toks[p]
       if (acceptOp("*")) {
+        val starred = at(PyStarred(expression(), PyCtx.Load), t)
         if (unpacked != null) {
+          // (From the end of the ** argument to the end of this one.)
           throw PySyntaxError("iterable argument unpacking follows keyword argument unpacking", file, unpacked!!.endLine, unpacked!!.endCol)
+              .to(starred.endLine, starred.endCol)
         }
-        args.add(at(PyStarred(expression(), PyCtx.Load), t))
+        args.add(starred)
       } else if (acceptOp("**")) {
         val k = at(PyKeyword(null, expression()), t)
         if (unpacked == null) { unpacked = k }
@@ -1019,8 +1061,8 @@ class PyParser {
           val generators = comprehensionClauses()
           e = at(PyGeneratorExp(e, generators), t)
         }
-        if (unpacked != null) { throw PySyntaxError("positional argument follows keyword argument unpacking", file, e.line, e.col) }
-        if (keywords.size > 0) { throw PySyntaxError("positional argument follows keyword argument", file, e.line, e.col) }
+        if (unpacked != null) { throw errorOver("positional argument follows keyword argument unpacking", e) }
+        if (keywords.size > 0) { throw errorOver("positional argument follows keyword argument", e) }
         args.add(e)
       }
       if (!acceptOp(",")) { break }
@@ -1137,7 +1179,7 @@ class PyParser {
       return tuple
     }
     expectOp(")")
-    if (first is PyStarred) { throw PySyntaxError("cannot use starred expression here", file, first.line, first.col) }
+    if (first is PyStarred) { throw errorOver("cannot use starred expression here", first) }
     first.inParens = true
     return first
   }
@@ -1204,7 +1246,7 @@ class PyParser {
       } else {
         val key = expression()
         if (!acceptOp(":")) {
-          if (isOp(",") or isOp("}")) { throw PySyntaxError("':' expected after dictionary key", file, key.line, key.col) }
+          if (isOp(",") or isOp("}")) { throw PySyntaxError("':' expected after dictionary key", file, key.line, key.col).toCol(-1) }
           throw invalid()
         }
         keys.add(key)
@@ -1274,6 +1316,8 @@ class PyParser {
       } else {
         val isT = prefix.contains('t')
         if (isT) { template = true } else { fstring = true }
+        val outerWord = fword
+        fword = isT ? "t-string" : "f-string"
         p += 1
         while (!isKind(PyTokenKind.FEnd)) {
           val m = toks[p]
@@ -1281,7 +1325,7 @@ class PyParser {
             p += 1
             if (!pending) { textStart = m }
             textEnd = m
-            text.append(decodeText(m.text, raw, true, m))
+            text.append(decodeText(m.text, raw, true, closingQuote()))
             pending = true
           } else if (isOp("{")) {
             val field = replacementField(raw, isT)
@@ -1299,6 +1343,7 @@ class PyParser {
             throw invalid()
           }
         }
+        fword = outerWord
         p += 1
       }
       first = false
@@ -1324,10 +1369,15 @@ class PyParser {
   internal fun replacementField(raw : bool, template : bool) : Pair<PyExpr, string?> throws PySyntaxError {
     val open = toks[p]
     p += 1
+    val first = p
+    if (isOp("}") or isOp("!") or isOp(":") or isOp("=")) {
+      throw error("$fword: valid expression required before '${toks[p].text}'")
+    }
     val value = isKw("yield") ? yieldExpr() : starExpressions()
     var debug : string? = null
     // A t-string field's text: up to the end of its expression's last token (no spaces or comment after).
-    val exprEnd = toks[p - 1].end
+    var exprEnd = toks[p - 1].end
+    val last = p
     if (isOp("=")) {
       p += 1
       debug = src[open.end ..< toks[p].start]
@@ -1339,14 +1389,44 @@ class PyParser {
     var conversion = -1
     if (acceptOp("!")) {
       val c = toks[p]
-      if (c.kind != PyTokenKind.Name or !(c.text == "s" or c.text == "r" or c.text == "a")) {
-        throw error("f-string: invalid conversion character" + (c.kind == PyTokenKind.Name ? " '${c.text}': expected 's', 'r', or 'a'" : ": expected 's', 'r', or 'a'"), c)
+      if (c.kind == PyTokenKind.Error) { throw lexFailure!! }
+      if (c.kind == PyTokenKind.Op and (c.text == "}" or c.text == ":")) { throw error("$fword: missing conversion character", c) }
+      if (c.kind != PyTokenKind.Name) { throw error("$fword: invalid conversion character", c) }
+      if (!(c.text == "s" or c.text == "r" or c.text == "a")) {
+        throw error("$fword: invalid conversion character '${c.text}': expected 's', 'r', or 'a'", c)
       }
       conversion = c.text[0].code
       p += 1
+      if (!isOp(":") and !isOp("}")) {
+        if (isKind(PyTokenKind.Error)) { throw lexFailure!! }
+        throw error("$fword: expecting ':' or '}'")
+      }
     }
     var spec : PyExpr? = null
     if (isOp(":")) {
+      // A field with a spec and no conversion: its text, as CPython keeps it, stops before the
+      // last '!=' outside its brackets and strings.
+      if (conversion == -1) {
+        var depth = 0
+        var cut = -1
+        for i in first ..< last {
+          val k = toks[i]
+          if (k.kind == PyTokenKind.FStart) {
+            depth += 1
+          } else if (k.kind == PyTokenKind.FEnd) {
+            depth -= 1
+          } else if (k.kind == PyTokenKind.Op) {
+            if (k.text == "(" or k.text == "[" or k.text == "{") {
+              depth += 1
+            } else if (k.text == ")" or k.text == "]" or k.text == "}") {
+              depth -= 1
+            } else if (k.text == "!=" and depth == 0) {
+              cut = i
+            }
+          }
+        }
+        if (cut > first) { exprEnd = toks[cut - 1].end }
+      }
       val s = toks[p]
       p += 1
       spec = formatSpec(raw, template, s)
@@ -1368,7 +1448,7 @@ class PyParser {
         p += 1
         if (text.size == 0) { textStart = m }
         textEnd = m
-        text.append(decodeText(m.text, raw, true, m))
+        text.append(decodeText(m.text, raw, true, closingQuote()))
       } else if (isOp("{")) {
         // A field inside a spec is an f-string's field even in a t-string: its spec is a JoinedStr.
         val field = replacementField(raw, false)
@@ -1388,8 +1468,26 @@ class PyParser {
     return at(PyJoinedStr(values), start)
   }
 
+  // The FEnd of the f-string or t-string whose text is at p (CPython places an error in its
+  // escapes there).
+  internal fun closingQuote() : PyToken {
+    var depth = 0
+    var i = p
+    while (i < toks.size) {
+      val k = toks[i]
+      if (k.kind == PyTokenKind.FStart) {
+        depth += 1
+      } else if (k.kind == PyTokenKind.FEnd) {
+        if (depth == 0) { return k }
+        depth -= 1
+      }
+      i += 1
+    }
+    return toks[p]
+  }
+
   // A str literal's body (or an f-string's text: `braces`, its {{ and }} single) with its
-  // escapes read.
+  // escapes read, an error in them over `t`.
   internal fun decodeText(body : string, raw : bool, braces : bool, t : view PyToken) : string throws PySyntaxError {
     if (raw and !braces or !body.contains('\\') and !(braces and (body.contains("{{") or body.contains("}}")))) {
       return body
@@ -1438,7 +1536,9 @@ class PyParser {
         }
         'U' -> {
           val cp = __pyHexEscape(body, i, 8, t, file)
-          if (cp > 0x10FFFF) { throw PySyntaxError("(unicode error) 'unicodeescape' codec can't decode bytes: illegal Unicode character", file, t.line, t.col) }
+          if (cp > 0x10FFFF) {
+            throw error("(unicode error) 'unicodeescape' codec can't decode bytes in position ${__pyBodyByte(body, i - 2)}-${__pyBodyByte(body, i + 8) - 1}: illegal Unicode character", t)
+          }
           sb.append(pyChar(cp))
           i += 8
         }
@@ -1449,12 +1549,12 @@ class PyParser {
           val close = body.indexOf('}', i)
           if (i >= n or body[i] != '{' or close < 0 or close == i + 1) {
             val end = __pyBodyByte(body, i < n and body[i] == '{' ? i : i - 1)
-            throw PySyntaxError("(unicode error) 'unicodeescape' codec can't decode bytes in position $start-$end: malformed \\N character escape", file, t.line, t.col)
+            throw error("(unicode error) 'unicodeescape' codec can't decode bytes in position $start-$end: malformed \\N character escape", t)
           }
           val name = body[i + 1 ..< close]
           val cp = pyCharacterNamed(name)
           if (cp < 0) {
-            throw PySyntaxError("(unicode error) 'unicodeescape' codec can't decode bytes in position $start-${__pyBodyByte(body, close)}: unknown Unicode character name", file, t.line, t.col)
+            throw error("(unicode error) 'unicodeescape' codec can't decode bytes in position $start-${__pyBodyByte(body, close)}: unknown Unicode character name", t)
           }
           sb.append(cp.char)
           i = close + 1
@@ -1513,7 +1613,7 @@ class PyParser {
         't' -> { out.add(9) }
         'v' -> { out.add(11) }
         'x' -> {
-          out.add(__pyHexEscape(body, i, 2, t, file))
+          out.add(__pyHexEscape(body, i, 2, t, file, true))
           i += 2
         }
         else -> {
@@ -1736,17 +1836,18 @@ internal fun __pyDescribe(e : view PyExpr) : string {
   }
 }
 
-// The value of \x, \u or \U's hex digits at `i` (`count` of them).
-internal fun __pyHexEscape(body : string, i : int, count : int, t : view PyToken, file : string) : int throws PySyntaxError {
-  if (i + count > body.size) {
-    throw PySyntaxError("(unicode error) 'unicodeescape' codec can't decode bytes: truncated \\${count == 2 ? "xXX" : count == 4 ? "uXXXX" : "UXXXXXXXX"} escape", file, t.line, t.col)
-  }
+// The value of \x, \u or \U's hex digits at `i` (`count` of them); an error over `t` where they
+// are fewer, giving where the escape is in the body's bytes, as CPython's do (for bytes, where
+// its \ is).
+internal fun __pyHexEscape(body : string, i : int, count : int, t : view PyToken, file : string, bytes : bool = false) : int throws PySyntaxError {
   var v = 0
   for (k in 0 ..< count) {
-    val c = body[i + k]
+    val c = i + k < body.size ? body[i + k] : ' '
     val d = c >= '0' and c <= '9' ? c.code - '0'.code : c >= 'a' and c <= 'f' ? c.code - 'a'.code + 10 : c >= 'A' and c <= 'F' ? c.code - 'A'.code + 10 : -1
     if (d < 0) {
-      throw PySyntaxError("(unicode error) 'unicodeescape' codec can't decode bytes: truncated \\${count == 2 ? "xXX" : count == 4 ? "uXXXX" : "UXXXXXXXX"} escape", file, t.line, t.col)
+      val what = bytes ? "(value error) invalid \\x escape at position ${i - 2}" :
+        "(unicode error) 'unicodeescape' codec can't decode bytes in position ${__pyBodyByte(body, i - 2)}-${__pyBodyByte(body, i + k) - 1}: truncated \\${count == 2 ? "xXX" : count == 4 ? "uXXXX" : "UXXXXXXXX"} escape"
+      throw PySyntaxError(what, file, t.line, t.col).to(t.endLine, t.endCol)
     }
     v = v * 16 + d
   }

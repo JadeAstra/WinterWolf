@@ -94,6 +94,12 @@ struct CompileError : std::runtime_error {
     // Other errors found with it (the type checker reports all it finds), each formatted.
     std::vector<std::string> more;
 
+    // Where a Snippy SyntaxError ends, as Python's SyntaxError gives it (end_lineno, end_offset),
+    // where `hasEnd`: compile() and exec() hand it on (Runtime/Exec.ww).
+    bool hasEnd = false;
+    int endLine = 0;
+    int endCol = 0;
+
     CompileError(std::string file, int line, int col, const std::string& message, bool atEof = false);
     std::string format() const;
 };

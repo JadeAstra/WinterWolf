@@ -165,7 +165,20 @@ fun pyCompileText(text : string, filename : string, mode : string) : PyCode {
 // The compiler's "file:line:col: error: SyntaxError: what" as Python's SyntaxError, else a
 // SystemError with what it said (the translator made code that does not compile).
 internal fun __pyCompileFailed(message : string, filename : string, text : string, mode : string) : PyError {
-  var rest = message.startsWith(filename + ":") ? message[(filename.size + 1)..] : message
+  // (A SyntaxError's end, where the compiler gives it, after the message: "\u{1}endLine\u{1}endCol".)
+  var said = message
+  var endLine : int? = null
+  var endCol : int? = null
+  val mark = said.indexOf("\u{1}")
+  if (mark >= 0) {
+    val parts = said[(mark + 1)..].split("\u{1}")
+    if (parts.size == 2) {
+      endLine = parts[0].toIntOrNull()
+      endCol = parts[1].toIntOrNull()
+    }
+    said = said[..<mark]
+  }
+  var rest = said.startsWith(filename + ":") ? said[(filename.size + 1)..] : said
   val first = rest.indexOf(":")
   val second = first < 0 ? -1 : rest.indexOf(":", first + 1)
   val marker = ": error: "
@@ -182,7 +195,7 @@ internal fun __pyCompileFailed(message : string, filename : string, text : strin
       val what = said[(colon + 2)..]
       val lines = text.split("\n")
       val lineText = line >= 1 and line <= lines.size ? lines[line - 1] + (mode != "eval" or line < lines.size ? "\n" : "") : null
-      return PyError(pySyntaxErrorOf(t!!, what, filename, line, col, lineText))
+      return PyError(pySyntaxErrorOf(t!!, what, filename, line, col, lineText, endLine ?: line, endCol ?: col))
     }
   }
   return pyError(pySystemErrorType, "the code could not be compiled: " + message)
@@ -190,8 +203,11 @@ internal fun __pyCompileFailed(message : string, filename : string, text : strin
 
 // A SyntaxError as CPython makes one: its message and (filename, lineno, offset, text, end_lineno,
 // end_offset).
-fun pySyntaxErrorOf(t : PyType, what : string, filename : string, line : int, col : int, text : string?) : PyExc {
-  return pyNewException(t, [what, PyTuple([filename, line, col, text, line, col])])
+fun pySyntaxErrorOf(t : PyType, what : string, filename : string, line : int, col : int, text : string?,
+                    endLine : int = -1, endCol : int = -1) : PyExc {
+  // (Where no end is given, it is the start.)
+  val known = endLine != -1
+  return pyNewException(t, [what, PyTuple([filename, line, col, text, known ? endLine : line, known ? endCol : col])])
 }
 
 // What a SyntaxError says of where it is (filename, lineno...), from its arguments, or null.

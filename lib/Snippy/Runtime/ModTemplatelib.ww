@@ -1,0 +1,160 @@
+import Snippy.Text.*
+// string.templatelib (Python 3.14's t-strings, from the Library Reference's "string.templatelib"
+// and CPython's answers): what a t-string makes, a Template of its text in pieces and its
+// fields as Interpolations, each field's value not yet turned into text; and convert, a field's
+// !s, !r or !a done.
+
+// ---- Interpolation ----
+
+internal lazy val __pyTFieldType : PyType = __pyTemplatelibType("Interpolation", ["__repr__"]) { t, args, kw ->
+  val names = ["value", "expression", "conversion", "format_spec"]
+  val n = kw == null ? 0 : kw!!.size
+  val given = args.size - n
+  if (args.size > 4) { throw pyTypeError("Interpolation() takes at most 4 arguments (${args.size} given)") }
+  val values : List<any?> = [pyUnbound, "", null, ""]
+  for i in 0..<given { values[i] = args[i] }
+  for i in 0..<n {
+    val at = names.indexOf(kw!![i])
+    if (at < 0) { throw pyTypeError("Interpolation() got an unexpected keyword argument '${kw!![i]}'") }
+    if (at < given) { throw pyTypeError("argument for Interpolation() given by name ('${kw!![i]}') and position (${at + 1})") }
+    values[at] = args[given + i]
+  }
+  if (values[0] === pyUnbound) { throw pyTypeError("Interpolation() missing required argument 'value' (pos 1)") }
+  for i in [1, 3] {
+    if (!(values[i] is string)) { throw pyTypeError("Interpolation() argument '${names[i]}' must be str, not ${pyTypeName(values[i])}") }
+  }
+  val c = values[2]
+  if (c != null) {
+    if (!(c is string)) { throw pyTypeError("Interpolation() argument 'conversion' must be str, not ${pyTypeName(c)}") }
+    if (!(c == "s" or c == "r" or c == "a")) { throw pyValueError("Interpolation() argument 'conversion' must be one of 's', 'a' or 'r'") }
+  }
+  PyInterpolationValue(values[0], values[1] as string, c as string?, values[3] as string)
+}.also {
+  it.dict["__match_args__"] = PyTuple(["value", "expression", "conversion", "format_spec"])
+  it.members = ["value", "expression", "conversion", "format_spec"]
+}
+
+// A field of a t-string: its value, its expression's text, its conversion ("s", "r", "a" or
+// None) and its format spec, all read-only.
+class PyInterpolationValue(val value : any?, val expression : string, val conversion : string?, val formatSpec : string) : PyNative() {
+  override fun pyType() : PyType => __pyTFieldType
+  override fun attr(name : string) : any? {
+    return when (name) {
+      "value" -> value
+      "expression" -> expression
+      "conversion" -> conversion
+      "format_spec" -> formatSpec
+      else -> pyUnbound
+    }
+  }
+  override fun call(name : string, a : PyArgs) : any? {
+    return when (name) {
+      "__repr__" -> "Interpolation(${pyRepr(value)}, ${pyRepr(expression)}, ${pyRepr(conversion)}, ${pyRepr(formatSpec)})"
+      else -> throw pyAttributeError("'Interpolation' object has no attribute '$name'", this, name)
+    }
+  }
+}
+
+// ---- Template ----
+
+internal lazy val __pyTStringType : PyType = __pyTemplatelibType("Template", ["__iter__", "__repr__", "__add__"]) { t, args, kw ->
+  if (kw != null and kw!!.size > 0) { throw pyTypeError("Template.__new__ only accepts *args arguments") }
+  val strings : List<string> = [""]
+  val fields : List<PyInterpolationValue> = []
+  for a in args {
+    if (a is string) {
+      strings[strings.size - 1] = strings.last() + (a as string)
+    } else if (a is PyInterpolationValue) {
+      fields.add(a as PyInterpolationValue)
+      strings.add("")
+    } else {
+      throw pyTypeError("Template.__new__ *args need to be of type 'str' or 'Interpolation', got ${pyTypeName(a)}")
+    }
+  }
+  PyTemplateValue(strings, fields)
+}.also { it.members = ["strings", "interpolations", "values"] }
+
+// What a t-string makes: its text in pieces (`strings`, one more than its fields, empty ones
+// kept) and its fields (`interpolations`).
+class PyTemplateValue(val strings : view List<string>, val fields : view List<PyInterpolationValue>) : PyNative() {
+  override fun pyType() : PyType => __pyTStringType
+  override fun attr(name : string) : any? {
+    return when (name) {
+      "strings" -> PyTuple(strings.toList())
+      "interpolations" -> PyTuple(fields.toList())
+      "values" -> PyTuple(fields.map { it.value })
+      else -> pyUnbound
+    }
+  }
+  override fun call(name : string, a : PyArgs) : any? {
+    return when (name) {
+      // Its pieces in order, the empty ones of its text left out.
+      "__iter__" -> {
+        val parts : List<any?> = []
+        for (i, s) in strings.withIndex() {
+          if (s.size > 0) { parts.add(s) }
+          if (i < fields.size) { parts.add(fields[i]) }
+        }
+        pyIter(parts)
+      }
+      "__repr__" -> "Template(strings=${pyRepr(PyTuple(strings.toList()))}, interpolations=${pyRepr(PyTuple(fields.toList()))})"
+      // Two templates joined: the last piece of the first's text and the first of the second's
+      // one piece. Only another template is added (a str is refused, either way round).
+      "__add__" -> {
+        val other = a.pos[0]
+        if (!(other is PyTemplateValue)) {
+          throw pyTypeError("can only concatenate string.templatelib.Template (not \"${pyTypeName(other)}\") to string.templatelib.Template")
+        }
+        val o = other as PyTemplateValue
+        val joined : List<string> = strings[..<(strings.size - 1)].toList()
+        joined.add(strings.last() + o.strings[0])
+        joined.addAll(o.strings[1..])
+        PyTemplateValue(joined, (fields + o.fields).toList())
+      }
+      else -> throw pyAttributeError("'Template' object has no attribute '$name'", this, name)
+    }
+  }
+}
+
+// A t-string's value: its text's pieces (one more than its fields) and its fields (the
+// translator's code for TemplateStr).
+fun pyMakeTemplate(strings : view List<string>, fields : view List<any?>) : any? {
+  val made : List<PyInterpolationValue> = []
+  for f in fields { made.add(f as PyInterpolationValue) }
+  return PyTemplateValue(strings, made)
+}
+
+// A t-string's field: its value, its text, its conversion (-1 for none, else the character's
+// code) and its spec's text.
+fun pyMakeInterpolation(value : any?, expression : string, conversion : int, spec : any?) : any? {
+  val c : string? = conversion < 0 ? null : conversion.char.toString()
+  return PyInterpolationValue(value, expression, c, pyStr(spec) as string)
+}
+
+// The types of this module, named with it as CPython's are in their messages.
+internal fun __pyTemplatelibType(name : string, methods : view List<string>, construct : (PyType, List<any?>, List<string>?) -> any?) : PyType {
+  val t = pyNativeType(name, "string.templatelib", methods, construct)
+  t.cName = "string.templatelib." + name
+  return t
+}
+
+fun pyTemplatelibModule() : PyModule {
+  val m : Map<string, any?> = {:}
+  m["Template"] = __pyTStringType
+  m["Interpolation"] = __pyTFieldType
+  // convert(obj, /, conversion): obj as !s, !r or !a gives it, itself for None.
+  m["convert"] = __pyB("convert") { a ->
+    if (a.kw.size > 0) { throw pyTypeError("convert() takes no keyword arguments") }
+    if (a.pos.size < 2) { throw pyTypeError("convert() missing ${2 - a.pos.size} required positional argument${a.pos.size == 0 ? "s: 'obj' and" : ":"} 'conversion'") }
+    if (a.pos.size > 2) { throw pyTypeError("convert() takes 2 positional arguments but ${a.pos.size} were given") }
+    val c = a.pos[1]
+    when {
+      c == null -> a.pos[0]
+      c == "s" -> pyStr(a.pos[0])
+      c == "r" -> pyRepr(a.pos[0])
+      c == "a" -> pyAscii(a.pos[0])
+      else -> throw pyValueError("invalid conversion specifier: ${pyStr(c)}")
+    }
+  }
+  return pyNativeModule("string.templatelib", m)
+}

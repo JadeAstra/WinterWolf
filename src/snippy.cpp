@@ -133,12 +133,17 @@ std::string translateSnippy(const std::string& path, const std::string& name, co
         for (const std::string& line : thrown.trace) text += "\n  " + line;
         throw CompileError(name, 1, 1, "Snippy's translator failed: " + text);
     }
-    // A syntax error comes back as "\x01line\x01col\x01text".
+    // A syntax error comes back as "\x01line\x01col\x01endLine\x01endCol\x01text".
     if (!made.empty() && made[0] == '\x01') {
-        const size_t a = made.find('\x01', 1), b = made.find('\x01', a + 1);
-        const int line = std::stoi(made.substr(1, a - 1));
-        const int col = std::stoi(made.substr(a + 1, b - a - 1));
-        throw CompileError(name, line, col, made.substr(b + 1));
+        size_t at[5];
+        at[0] = 0;
+        for (int i = 1; i < 5; i++) at[i] = made.find('\x01', at[i - 1] + 1);
+        const auto field = [&](int i) { return std::stoi(made.substr(at[i] + 1, at[i + 1] - at[i] - 1)); };
+        CompileError error(name, field(0), field(1), made.substr(at[4] + 1));
+        error.hasEnd = true;
+        error.endLine = field(2);
+        error.endCol = field(3);
+        throw error;
     }
     return made;
 }

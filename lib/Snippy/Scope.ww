@@ -17,6 +17,8 @@ class PyScope(val kind : PyScopeKind, val name : string, val parent : PyScope?, 
   val params : List<string> = []
   val globals : Set<string> = Set<string>()
   val nonlocals : Set<string> = Set<string>()
+  // Each nonlocal name's statement, where an error about it is placed.
+  val nonlocalAt : Map<string, PyStmt> = {:}
   val deleted : Set<string> = Set<string>()
   // Parameters given another value in the body (or deleted): held in a var of their own.
   val assignedParams : Set<string> = Set<string>()
@@ -142,7 +144,7 @@ class PyScopes(val file : string) {
   }
 
   fun fail(text : string, node : view PyNode) {
-    if (problem == null) { problem = PySyntaxError(text, file, node.line, node.col) }
+    if (problem == null) { problem = PySyntaxError(text, file, node.line, node.col).to(node.endLine, node.endCol) }
   }
 
   // Works out the scopes of `tree`; a SyntaxError found is kept in `problem`.
@@ -180,7 +182,10 @@ class PyScopes(val file : string) {
   private fun check(s : PyScope) {
     for name in s.nonlocals {
       val r = s.outer(name)
-      if (r.kind != PyRefKind.Free) { problem = problem ?: PySyntaxError("no binding for nonlocal '$name' found", file, 1, 0) }
+      if (r.kind != PyRefKind.Free) {
+        val st = s.nonlocalAt[name]!!
+        problem = problem ?: PySyntaxError("no binding for nonlocal '$name' found", file, st.line, st.col).to(st.endLine, st.endCol)
+      }
     }
   }
 
@@ -312,6 +317,7 @@ class PyScopes(val file : string) {
         if (s.kind == PyScopeKind.Module) { fail("nonlocal declaration not allowed at module level", st) }
         if (n in s.params) { fail("name '$n' is parameter and nonlocal", st) }
         s.nonlocals.add(n)
+        if (!(n in s.nonlocalAt.keys)) { s.nonlocalAt[n] = st }
       }
       is PyExprStmt -> expr(st.value, s)
       else -> {}
@@ -452,7 +458,7 @@ class PyScopes(val file : string) {
         if (inAnnotation) { fail("named expression cannot be used within an annotation", e) }
         if (inCompIter > 0) { fail("assignment expression cannot be used in a comprehension iterable expression", e) }
         expr(e.value, s)
-        val t = walrusScope(s, e)
+        val t = walrusScope(s, e.target)
         val name = (e.target as PyName).id
         bind(name, t)
         if (t !== s) { t.setInside.add(name) }
@@ -505,7 +511,7 @@ class PyScopes(val file : string) {
 
   private fun markGenerator(s : PyScope, node : view PyNode) {
     if (s.kind == PyScopeKind.Comprehension or (s.isGenExp and false)) { fail("'yield' inside list comprehension", node) }
-    if (s.kind != PyScopeKind.Function) { fail("'yield' outside function", node); return }
+    if (s.kind != PyScopeKind.Function) { fail(node is PyYieldFrom ? "'yield from' outside function" : "'yield' outside function", node); return }
     s.isGenerator = true
   }
 

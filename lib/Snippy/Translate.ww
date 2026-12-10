@@ -12,7 +12,7 @@ import Snippy.Text.*
 // `script` for a script's or code compiled while a program runs (part 5.4): its top level run as
 // __main__ without ending the process (pyRunScript), its last expression kept as what it gives,
 // and for each def and class at its top level a WinterWolf function __py_name the program calls
-// it by. A SyntaxError comes back as "\u{1}line\u{1}column\u{1}SyntaxError: what".
+// it by. A SyntaxError comes back as "\u{1}line\u{1}column\u{1}end line\u{1}end column\u{1}SyntaxError: what".
 // `exposed`, for a script: the WinterWolf names it sees as its module's globals, ";"-separated,
 // each "v:name" (a value: its api) or "c:name" (a class of its contract, called to make one); and
 // the host's hooks (part 5.4, step 4): "s:file" a file it may import by name, "m:name" a module
@@ -46,7 +46,7 @@ fun pyTranslate(source : string, path : string, main : bool, script : bool = fal
     if (problem != null) { throw problem!! }
     return PyTranslator(tree, scopes, path, main, script, exposed).run()
   } catch (e : PySyntaxError) {
-    return "\u{1}${e.line}\u{1}${e.col + 1}\u{1}${e.kind}: ${e.description}"
+    return "\u{1}${e.line}\u{1}${e.col + 1}\u{1}${e.endLine}\u{1}${e.endCol + 1}\u{1}${e.kind}: ${e.description}"
   }
 }
 
@@ -2348,6 +2348,23 @@ class PyTranslator(val tree : PyModule, val scopes : PyScopes, val path : string
       is PyJoinedStr -> e.values.isEmpty() ? "\"\"" : e.values.size == 1 ? fpart(e.values[0]) :
                         "\"" + e.values.map { fpiece(it) }.join("") + "\""
       is PyFormattedValue -> fpart(e)
+      // A Template of its text in pieces (one more than its fields) and its fields, each
+      // field's value kept as it is (string.templatelib: Runtime/ModTemplatelib.ww).
+      is PyTemplateStr -> {
+        val strings : List<string> = [""]
+        val fields : List<string> = []
+        for v in e.values {
+          if (v is PyInterpolation) {
+            val i = v as PyInterpolation
+            val spec = i.formatSpec == null ? "\"\"" : ex(i.formatSpec!!)
+            fields.add("pyMakeInterpolation(${ex(i.value)}, ${wwString(i.text)}, ${i.conversion}, $spec)")
+            strings.add("")
+          } else {
+            strings[strings.size - 1] = strings.last() + ((v as PyConstant).value as string)
+          }
+        }
+        "pyMakeTemplate([${strings.map { wwString(it) }.join(", ")}], [${fields.join(", ")}])"
+      }
       is PyStarred -> "PyStarArg(${ex(e.value)})"
       else -> "pyRaiseNow(pyNotImplementedError(${wwString("this expression is not supported yet")}))"
     }

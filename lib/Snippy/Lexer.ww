@@ -10,13 +10,31 @@ enum PyTokenKind { Name, Number, String, Op, Newline, Indent, Dedent, End, FStar
 // the source's characters, `line` and `col` (both from 1 and 0, as Python's) where it starts.
 class PyToken(val kind : PyTokenKind, val text : string, val start : int, val end : int, val line : int, val col : int,
               val endLine : int, val endCol : int) {
+  // Whether it is the ':' that begins an f-string's or t-string's format spec.
+  var specColon = false
+
   override fun toString() : string => "$kind '$text' $line:$col"
 }
 
 // What is wrong with a program's text, where: Python's SyntaxError (and its IndentationError and
 // TabError, `kind`).
 class PySyntaxError(val description : string, val file : string, val line : int, val col : int, val kind : string = "SyntaxError")
-    : Exception("$file:$line:${col + 1}: $kind: $description")
+    : Exception("$file:$line:${col + 1}: $kind: $description") {
+  // Where what is wrong ends (SyntaxError's end_lineno, and end_offset less one): its start's
+  // place unless set (`to`). CPython gives some an end column of -1 or -2 (an end_offset of 0 or -1).
+  var endLine = line
+  var endCol = col
+
+  // The same error, ending at the given place.
+  fun to(endLine : int, endCol : int) : PySyntaxError {
+    this.endLine = endLine
+    this.endCol = endCol
+    return this
+  }
+
+  // The same error, ending on its own line at the given column.
+  fun toCol(endCol : int) : PySyntaxError => to(line, endCol)
+}
 
 // PyLexer.standing's answers for a line deeper than every block open, and for one that stands
 // between two.
@@ -25,7 +43,11 @@ internal val __pyIndentNowhere = -2
 
 // An f-string or t-string being read: its quote, whether triple, raw or a t-string, and where it
 // is: in its text, or inside a replacement field (the depth of brackets that field's '{' left).
-internal class __PyFString(val quote : char, val triple : bool, val raw : bool) {
+//
+// `start` is where its prefix begins; `word` what its errors call it ("f-string: ..."), as
+// CPython's name the innermost string's kind.
+internal class __PyFString(val quote : char, val triple : bool, val raw : bool, val template : bool, val start : int) {
+  val word = template ? "t-string" : "f-string"
   var inField = false      // inside a { } field's expression
   var inSpec = false       // in a field's format spec
   // Whether a field inside the spec being read has closed: from then on CPython reads {{ in that
@@ -50,6 +72,9 @@ class PyLexer {
   internal val indents : List<int> = [0]
   internal val narrowIndents : List<int> = [0]
   internal val brackets : List<char> = []   // the brackets open, innermost last
+  // Where the comment on the current line begins, or -1: a NEWLINE after one begins there, as
+  // CPython's does.
+  internal var commentAt = -1
   internal val bracketsAt : List<int> = []  // where each is
   // What was wrong where the tokens stop (an Error token last): the parser throws it when it
   // comes to it, as CPython's tokenizer, which reads as the parser asks, does.
@@ -97,6 +122,7 @@ class PyLexer {
   internal fun newline() {
     line += 1
     lineStart = pos
+    commentAt = -1
   }
 
   // Every token, ENDMARKER last; or, where the text is not Python's, the tokens before what is
@@ -134,25 +160,31 @@ class PyLexer {
       if (pos < src.size and src[pos] == ' ') { pos += 1 }
       while (pos < src.size and (src[pos] == ' ' or src[pos] == '\t' or src[pos] == '\u{c}')) { pos += 1 }
       if (pos >= src.size) {
-        if (strings.size > 0) { throw error("f-string: expecting '}'") }
-        if (brackets.size > 0) { throw error("'${brackets.last()}' was never closed", bracketsAt.last()) }
+        if (brackets.size > 0) { throw error("'${brackets.last()}' was never closed", bracketsAt.last()).toCol(-1) }
         finish()
         break
       }
       val c = src[pos]
       if (c == '#') {
+        commentAt = pos
         val end = src.indexOf('\n', pos)
         pos = end < 0 ? src.size : end
         continue
       }
       if (c == '\\') {
+        // A backslash joins the line to the next. With nothing after it but the end of the text
+        // (a line end between or not), the text ends early, placed just after it; with anything
+        // else after it but a line end, that is placed (CPython's end_offsets: -1 and 0).
+        if (pos + 1 >= src.size or peekChar(1) == '\n' and pos + 2 >= src.size) {
+          if (brackets.size > 0) { throw error("'${brackets.last()}' was never closed", bracketsAt.last()).toCol(-1) }
+          throw error("unexpected EOF while parsing", pos + 1).toCol(-2)
+        }
         if (peekChar(1) == '\n') {
           pos += 2
           newline()
-          if (pos >= src.size) { throw error("unexpected EOF while parsing") }
           continue
         }
-        throw error("unexpected character after line continuation character")
+        throw error("unexpected character after line continuation character", pos + 1).toCol(-1)
       }
       if (c == '\n') {
         pos += 1
@@ -160,7 +192,8 @@ class PyLexer {
           newline()
           continue
         }
-        tokens.add(PyToken(PyTokenKind.Newline, "\n", pos - 1, pos, line, pos - 1 - lineStart, line, pos - lineStart))
+        val from = commentAt >= 0 ? commentAt : pos - 1
+        tokens.add(PyToken(PyTokenKind.Newline, "\n", from, pos, line, from - lineStart, line, pos - lineStart))
         newline()
         atLineStart = true
         continue
@@ -189,21 +222,40 @@ class PyLexer {
   // indentation is also kept measured with a tab one column wide (`narrowIndents`), and a line
   // must stand in the same place among the open blocks by either measure. A form feed starts
   // the count again.
+  //
+  // A backslash after the indentation joins the next line to it: the indentation is this line's,
+  // what follows on the next is the line's text (spaces before it not counted), and where the
+  // next is blank, so is the line.
   internal fun readIndentation() : bool {
     var wide = 0
     var narrow = 0
+    var joined = false
     val begin = pos
     while (pos < src.size) {
       val c = src[pos]
-      if (c == ' ') {
-        wide += 1
-        narrow += 1
-      } else if (c == '\t') {
-        wide += 8 - wide % 8
-        narrow += 1
-      } else if (c == '\u{c}') {
-        wide = 0
-        narrow = 0
+      if (c == ' ' or c == '\t' or c == '\u{c}') {
+        if (!joined) {
+          if (c == ' ') {
+            wide += 1
+            narrow += 1
+          } else if (c == '\t') {
+            wide += 8 - wide % 8
+            narrow += 1
+          } else {
+            wide = 0
+            narrow = 0
+          }
+        }
+      } else if (c == '\\' and peekChar(1) == '\n') {
+        if (pos + 2 >= src.size) { throw error("unexpected EOF while parsing", pos + 1).toCol(-2) }
+        pos += 2
+        newline()
+        joined = true
+        continue
+      } else if (c == '\\') {
+        // (Before the indentation is looked at, as CPython's tokenizer finds it.)
+        if (pos + 1 >= src.size) { throw error("unexpected EOF while parsing", pos + 1).toCol(-2) }
+        throw error("unexpected character after line continuation character", pos + 1).toCol(-1)
       } else {
         break
       }
@@ -229,10 +281,10 @@ class PyLexer {
     val level = standing(indents, wide)
     if (level == __pyIndentNowhere) {
       val lineEnd = src.indexOf('\n', pos)
-      throw error("unindent does not match any outer indentation level", lineEnd < 0 ? src.size : lineEnd, "IndentationError")
+      throw error("unindent does not match any outer indentation level", lineEnd < 0 ? src.size : lineEnd, "IndentationError").toCol(-2)
     }
     if (standing(narrowIndents, narrow) != level) {
-      throw error("inconsistent use of tabs and spaces in indentation", begin, "TabError")
+      throw error("inconsistent use of tabs and spaces in indentation", begin, "TabError").toCol(-1)
     }
     if (level == __pyIndentDeeper) {
       indents.add(wide)
@@ -261,7 +313,9 @@ class PyLexer {
   internal fun finish() {
     if (tokens.size > 0 and tokens.last().kind != PyTokenKind.Newline and tokens.last().kind != PyTokenKind.Dedent and
         tokens.last().kind != PyTokenKind.Indent) {
-      tokens.add(PyToken(PyTokenKind.Newline, "", pos, pos, line, pos - lineStart, line, pos - lineStart))
+      // (A column wide, as CPython's is where the text has no line end of its own.)
+      val from = commentAt >= 0 ? commentAt : pos
+      tokens.add(PyToken(PyTokenKind.Newline, "", from, pos, line, from - lineStart, line, pos - lineStart + 1))
     }
     while (indents.size > 1) {
       indents.removeLast()
@@ -300,14 +354,14 @@ class PyLexer {
     val raw = prefix.contains('r')
     if (prefix.contains('f') or prefix.contains('t')) {
       add(PyTokenKind.FStart, start, src[start ..< pos])
-      strings.add(__PyFString(quote, triple, raw))
+      strings.add(__PyFString(quote, triple, raw, prefix.contains('t'), start))
       return
     }
     while (true) {
       if (pos >= src.size) {
         // Inside an f-string's field, a quote that opens a string never closed is the field's
         // end missing (f"{x").
-        if (strings.size > 0) { throw error("f-string: expecting '}'", start) }
+        if (strings.size > 0) { throw error("${strings.last().word}: expecting '}'", start) }
         val detected = pos > 0 and src[pos - 1] == '\n' ? line - 1 : line
         throw error((triple ? "unterminated triple-quoted string literal" : "unterminated string literal") + " (detected at line $detected)", start)
       }
@@ -325,7 +379,7 @@ class PyLexer {
         continue
       }
       if (c == '\n') {
-        if (!triple and strings.size > 0) { throw error("f-string: expecting '}'", start) }
+        if (!triple and strings.size > 0) { throw error("${strings.last().word}: expecting '}'", start) }
         if (!triple) { throw error("unterminated string literal (detected at line $line)", start) }
         pos += 1
         newline()
@@ -344,7 +398,7 @@ class PyLexer {
   internal fun readFStringText(f : __PyFString) {
     val start = pos
     while (true) {
-      if (pos >= src.size) { throw error(f.triple ? "unterminated triple-quoted f-string literal" : "unterminated f-string literal") }
+      if (pos >= src.size) { throw unterminated(f) }
       val c = src[pos]
       if (c == f.quote and (!f.triple or peekChar(1) == f.quote and peekChar(2) == f.quote)) {
         if (pos > start) { add(PyTokenKind.FMiddle, start, src[start ..< pos]) }
@@ -375,7 +429,7 @@ class PyLexer {
         continue
       }
       if (c == '\n') {
-        if (!f.triple) { throw error("unterminated f-string literal (detected at line $line)") }
+        if (!f.triple) { throw unterminated(f) }
         pos += 1
         newline()
         continue
@@ -385,7 +439,7 @@ class PyLexer {
           pos += 2
           continue
         }
-        if (c == '}') { throw error("f-string: single '}' is not allowed") }
+        if (c == '}') { throw error("${f.word}: single '}' is not allowed") }
         if (pos > start) { add(PyTokenKind.FMiddle, start, src[start ..< pos]) }
         openField(f)
         return
@@ -393,6 +447,10 @@ class PyLexer {
       pos += 1
     }
   }
+
+  // An f-string or t-string not closed, placed where it begins, as CPython places it.
+  internal fun unterminated(f : __PyFString) : PySyntaxError =>
+    error("unterminated ${f.triple ? "triple-quoted " : ""}${f.word} literal (detected at line $line)", f.start)
 
   // A field's '{': its expression read as tokens next, inside a bracket of its own.
   internal fun openField(f : __PyFString) {
@@ -425,7 +483,12 @@ class PyLexer {
   internal fun readFormatSpec(f : __PyFString) {
     val start = pos
     while (true) {
-      if (pos >= src.size) { throw error("f-string: expecting '}'") }
+      // (The end of the text in a spec: as at a line end where the string is single-quoted, its
+      // field never closed where triple-quoted.)
+      if (pos >= src.size) {
+        if (f.triple) { throw error("'{' was never closed", bracketsAt.last()).toCol(-1) }
+        throw error("${f.word}: newlines are not allowed in format specifiers for single quoted ${f.word}s")
+      }
       val c = src[pos]
       // No doubled braces in a spec (the Language Reference: its literal characters are any
       // but { and }): a { opens a field inside it, a } closes the one open. But as CPython
@@ -439,8 +502,12 @@ class PyLexer {
         if (c == '{') { openField(f) } else { closeField(f) }
         return
       }
-      if (c == '\n' and !f.triple) { throw error("f-string: newlines are not allowed in format specifiers for single quoted f-strings") }
-      if (c == f.quote and (!f.triple or peekChar(1) == f.quote and peekChar(2) == f.quote)) { throw error("f-string: expecting '}'") }
+      if (c == '\n' and !f.triple) { throw error("${f.word}: newlines are not allowed in format specifiers for single quoted ${f.word}s") }
+      if (c == f.quote and (!f.triple or peekChar(1) == f.quote and peekChar(2) == f.quote)) {
+        // (Over the closing quote.)
+        val e = error("${f.word}: expecting '}', or format specs")
+        throw e.toCol(e.col + (f.triple ? 3 : 1))
+      }
       if (c == '\n') { newline() }
       if (c == '\\' and pos + 1 < src.size and src[pos + 1] != '{' and src[pos + 1] != '}') { pos += 1 }
       pos += 1
@@ -514,7 +581,11 @@ class PyLexer {
       imaginary = true
     }
     if (!isFloat and !imaginary and whole.size > 1 and whole[0] == '0' and whole.any { it != '0' and it != '_' }) {
-      throw error("leading zeros in decimal integer literals are not permitted; use an 0o prefix for octal integers", start)
+      // (Over the zeros and underscores that lead.)
+      var zeros = 0
+      while (whole[zeros] == '0' or whole[zeros] == '_') { zeros += 1 }
+      val e = error("leading zeros in decimal integer literals are not permitted; use an 0o prefix for octal integers", start)
+      throw e.toCol(e.col + zeros)
     }
     checkNumberEnd(false)
     add(PyTokenKind.Number, start, src[start ..< pos])
@@ -543,7 +614,8 @@ class PyLexer {
                c == '^' or c == '~' or c == '<' or c == '>' or c == ';' or c == '!') {
       size = 1
     } else {
-      throw error(c.code < 0x80 ? "invalid syntax" : pyIsPrintable(c.code) ? "invalid character '$c' (U+" + pyHex(c.code, 4).upper() + ")" : "invalid non-printable character U+" + pyHex(c.code, 4).upper())
+      val e = error(c.code < 0x80 ? "invalid syntax" : pyIsPrintable(c.code) ? "invalid character '$c' (U+" + pyHex(c.code, 4).upper() + ")" : "invalid non-printable character U+" + pyHex(c.code, 4).upper())
+      throw c.code < 0x80 ? e.toCol(e.col + 1) : e
     }
     val op = src[pos ..< pos + size]
     // Inside an f-string's field, ':' at the field's own depth begins its format spec, and its
@@ -558,6 +630,7 @@ class PyLexer {
         if (c == ':') {
           pos += 1
           add(PyTokenKind.Op, start, ":")
+          tokens.last().specColon = true
           f.inSpec = true
           f.specAfterField = false
           return
