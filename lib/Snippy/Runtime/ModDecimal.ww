@@ -530,35 +530,34 @@ internal fun __dcFrom(value : any?, context : any?) : Decimal {
   throw pyTypeError("conversion from ${pyTypeName(value)} to Decimal is not supported")
 }
 
-// ---- Comparing (_convert_for_comparison) ----
+// ---- Comparing with numbers of other kinds ----
 
 internal fun __dcFraction() : any? => pyGetAttr(__dcMod("fractions"), "Fraction")
 
-// The two to compare, or null for NotImplemented: a Fraction compared as this times its
-// denominator against its numerator; a float, with the condition floatOperation (only noted for ==).
+// What self and `other` compare as, or null where they do not compare (NotImplemented): a decimal
+// or an int as itself; for == and != a complex with no imaginary part as its real part; a float
+// as its exact value, with the condition floatOperation (for == and != only noted, never
+// trapped); a Fraction n/d exactly, as self times d against n (d is above zero, so the order
+// stays).
 internal fun __dcForComparison(self : Decimal, other : any?, equality : bool) : Pair<Decimal, Decimal>? {
   if (__dcIs(other)) { return Pair(self, __dcD(other)) }
   if (pyIsInt(other)) { return Pair(self, __dcOfInt(other)) }
-  if (pyIsInstanceB(other, __dcFraction())) {
-    val num = pyGetAttr(other, "numerator")
-    val den = pyBig(pyIndexValue(pyGetAttr(other, "denominator")))
-    val scaled = self.isFinite ? Decimal.of(self.signBit, (BigInt.parse(self.coefficient) * den).toString(), self.exponentValue) : self
-    return Pair(scaled, __dcOfInt(num))
-  }
-  var o = other
-  if (equality and pyTypeName(o) == "complex") {
-    if (pyToFloat(pyGetAttr(o, "imag")) == 0.0) { o = pyGetAttr(o, "real") }
-  }
-  if (o is float) {
+  var value = other
+  if (equality and pyTypeName(value) == "complex" and pyToFloat(pyGetAttr(value, "imag")) == 0.0) { value = pyGetAttr(value, "real") }
+  if (value is float) {
     val c = __dcCtx(__dcCurrent())
     if (equality) {
       c.flags.add(DecimalCondition.floatOperation)
     } else {
       __dcDo { c.signal(DecimalCondition.floatOperation) }
     }
-    return Pair(self, Decimal.ofFloat(o as float))
+    return Pair(self, Decimal.ofFloat(value as float))
   }
-  return null
+  if (!pyIsInstanceB(value, __dcFraction())) { return null }
+  val n = __dcOfInt(pyGetAttr(value, "numerator"))
+  if (!self.isFinite) { return Pair(self, n) }
+  val d = pyBig(pyIndexValue(pyGetAttr(value, "denominator")))
+  return Pair(Decimal.of(self.signBit, (BigInt.parse(self.coefficient) * d).toString(), self.exponentValue), n)
 }
 
 internal fun __dcOrder(self : any?, other : any?, test : (int) -> bool) : any? {
