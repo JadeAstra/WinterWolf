@@ -56,8 +56,8 @@ internal fun __pyReHex(n : int, digits : int) : string => n.toString(16).padStar
 
 // ---- Flags ----
 
-internal val __pyReFlagNames : FrozenList<Pair<int, string>> = [Pair(2, "IGNORECASE"), Pair(4, "LOCALE"), Pair(8, "MULTILINE"), Pair(16, "DOTALL"),
-  Pair(32, "UNICODE"), Pair(64, "VERBOSE"), Pair(128, "DEBUG"), Pair(256, "ASCII")].frozen()
+internal val __pyReFlagNames : FrozenList<Pair<int, string>> = [Pair(256, "ASCII"), Pair(2, "IGNORECASE"), Pair(4, "LOCALE"), Pair(32, "UNICODE"),
+  Pair(8, "MULTILINE"), Pair(16, "DOTALL"), Pair(64, "VERBOSE"), Pair(128, "DEBUG")].frozen()
 
 internal fun __pyReFlagText(v : int) : string {
   if (v == 0) { return "re.NOFLAG" }
@@ -377,8 +377,13 @@ internal fun __pyReSplit(p : PyRePattern, subject : any?, maxsplit : int) : any?
 
 // ---- Templates ----
 
-// parse_template: the replacement's literals and group numbers one after another, each a string
-// (a literal, as the engine's text) or an int (a group).
+// A replacement (re.sub's, Match.expand's) as the parts it is made of: its literal runs and the
+// groups to put between them, each a string (the engine's text) or an int (a group's number).
+//
+// It is read as patterns are (src/regex_snippy.inc): a unit at a time, a unit a character or a
+// backslash and the character after it, and a backslash that ends the text alone is refused the
+// moment the reader comes to it. The errors' words and places are CPython's, kept as tests in
+// tests/snippy_programs/lib/mod_re_template.py.
 internal fun __pyReTemplate(p : view PyRePattern, repl : any?) : List<any?> {
   var source = ""
   if (repl is string) {
@@ -388,108 +393,113 @@ internal fun __pyReTemplate(p : view PyRePattern, repl : any?) : List<any?> {
     if (b == null) { throw pyTypeError("expected str instance, ${pyTypeName(repl)} found") }
     source = pyBytesText(b!!)
   }
-  val out : List<any?> = []
-  val literal = StringBuilder()
-  var i = 0
   val n = source.size
-  // The tokenizer's position, as error() measures it: where the next token starts.
+  val parts : List<any?> = []
+  val run = StringBuilder()
   fun fail(msg : string, at : int) : PyError => __pyReError(repl is string ? msg : __pyReAsciiText(msg), repl, at)
-  fun addGroup(index : int, at : int) {
-    if (index > p.groupCount) { throw fail("invalid group reference $index", at) }
-    out.add(literal.toString())
-    literal.clear()
-    out.add(index)
+  // The reader moved to k: refused where k is a backslash that ends the text.
+  fun step(k : int) : int {
+    if (k == n - 1 and source[k] == '\\') { throw fail("bad escape (end of pattern)", k) }
+    return k
   }
-  while (i < n) {
-    val c = source[i]
+  fun digitAt(k : int) : bool => k < n and source[k] >= '0' and source[k] <= '9'
+  fun octalAt(k : int) : bool => k < n and source[k] >= '0' and source[k] <= '7'
+  fun digitValue(c : char) : int => pyOrd(c) - 48
+  fun putGroup(g : int) {
+    parts.add(run.toString())
+    run.clear()
+    parts.add(g)
+  }
+  var at = step(0)
+  while (at < n) {
+    val c = source[at]
     if (c != '\\') {
-      literal.append(c)
-      i += 1
+      run.append(c)
+      at = step(at + 1)
       continue
     }
-    if (i + 1 >= n) { throw fail("bad escape (end of pattern)", n - 1) }
-    val e = source[i + 1]
-    var next = i + 2
+    // A backslash here has a character after it: step refused one alone at the end.
+    val slash = at
+    val e = source[at + 1]
+    at = step(at + 2)
     if (e == 'g') {
-      if (next >= n or source[next] != '<') { throw fail("missing <", next) }
-      next += 1
-      val nameStart = next
-      while (next < n and source[next] != '>') { next += 1 }
-      if (next >= n) {
-        if (next == nameStart) { throw fail("missing group name", next) }
-        throw fail("missing >, unterminated name", nameStart)
-      }
-      val name = source[nameStart..<next]
-      next += 1
-      if (name.isEmpty()) { throw fail("missing group name", next - 1) }
-      var index = -1
+      // \g<name> or \g<number>: the name the units up to a plain ">".
+      if (at >= n or source[at] != '<') { throw fail("missing <", at) }
+      at = step(at + 1)
+      val from = at
+      while (at < n and source[at] != '>') { at = step(at + (source[at] == '\\' ? 2 : 1)) }
+      if (at == from) { throw fail("missing group name", from) }
+      if (at >= n) { throw fail("missing >, unterminated name", from) }
+      val name = source[from..<at]
+      at = step(at + 1)
       if (name.all { it >= '0' and it <= '9' }) {
-        index = name.size > 10 ? 1073741823 : name.toInt()
-        if (index >= 1073741823) { throw fail("invalid group reference ${__pyReDigits(name)}", nameStart) }
+        val digits = __pyReDigits(name)
+        val g = digits.size > 10 ? 1073741823 : digits.toInt()
+        if (g >= 1073741823 or g > p.groupCount) { throw fail("invalid group reference $digits", from) }
+        putGroup(g)
       } else {
-        if (!(repl is string) and !name.all { pyOrd(it) < 128 }) { throw fail("bad character in group name ${pyAscii(name) as string}", nameStart) }
-        if (!pyIsIdentifier(name)) { throw fail("bad character in group name ${pyRepr(name)}", nameStart) }
-        for (gn, gi) in p.names { if (gn == name) { index = gi } }
-        if (index < 0) { throw pyIndexError("unknown group name ${pyRepr(name)}") }
+        val ascii = name.all { pyOrd(it) < 128 }
+        if ((!(repl is string) and !ascii) or !pyIsIdentifier(name)) { throw fail("bad character in group name ${pyRepr(name)}", from) }
+        var g = -1
+        for (gn, gi) in p.names { if (gn == name) { g = gi } }
+        if (g < 0) { throw pyIndexError("unknown group name ${pyRepr(name)}") }
+        putGroup(g)
       }
-      addGroup(index, nameStart)
-      i = next
-      continue
-    }
-    if (e == '0') {
+    } else if (e == '0') {
+      // \0 and up to two more octal digits: a character.
       var v = 0
-      var k = 0
-      while (k < 2 and next < n and source[next] >= '0' and source[next] <= '7') {
-        v = v * 8 + (pyOrd(source[next]) - 48)
-        next += 1
-        k += 1
+      var more = 0
+      while (more < 2 and octalAt(at)) {
+        v = v * 8 + digitValue(source[at])
+        at = step(at + 1)
+        more += 1
       }
-      literal.append((v & 0xFF).char)
-      i = next
-      continue
-    }
-    if (e >= '1' and e <= '9') {
-      var digits = e.toString()
-      var octal = false
-      if (next < n and source[next] >= '0' and source[next] <= '9') {
-        digits += source[next]
-        next += 1
-        if (e <= '7' and digits[1] <= '7' and next < n and source[next] >= '0' and source[next] <= '7') {
-          digits += source[next]
-          next += 1
-          octal = true
-          val v = (pyOrd(digits[0]) - 48) * 64 + (pyOrd(digits[1]) - 48) * 8 + (pyOrd(digits[2]) - 48)
-          if (v > 255) { throw fail("octal escape value \\$digits outside of range 0-0o377", i) }
-          literal.append(v.char)
+      run.append(v.char)
+    } else if (e >= '1' and e <= '9') {
+      // \1 to \99, a group; three octal digits, a character.
+      var g = digitValue(e)
+      if (digitAt(at)) {
+        val second = source[at]
+        at = step(at + 1)
+        if (e <= '7' and second <= '7' and octalAt(at)) {
+          val third = source[at]
+          at = step(at + 1)
+          val v = g * 64 + digitValue(second) * 8 + digitValue(third)
+          if (v > 255) { throw fail("octal escape value ${source[slash..<at]} outside of range 0-0o377", slash) }
+          run.append(v.char)
+          continue
         }
+        g = g * 10 + digitValue(second)
       }
-      if (!octal) { addGroup(digits.toInt(), next - digits.size) }
-      i = next
-      continue
-    }
-    val escaped = when (e) {
-      'a' -> "\u{7}"
-      'b' -> "\u{8}"
-      'f' -> "\u{C}"
-      'n' -> "\n"
-      'r' -> "\r"
-      't' -> "\t"
-      'v' -> "\u{B}"
-      '\\' -> "\\"
-      else -> null
-    }
-    if (escaped != null) {
-      literal.append(escaped!!)
+      if (g > p.groupCount) { throw fail("invalid group reference $g", slash + 1) }
+      putGroup(g)
     } else {
-      if ((e >= 'a' and e <= 'z') or (e >= 'A' and e <= 'Z')) { throw fail("bad escape \\$e", i) }
-      literal.append('\\')
-      literal.append(e)
+      val control = when (e) {
+        'a' -> "\u{7}"
+        'b' -> "\u{8}"
+        'f' -> "\u{C}"
+        'n' -> "\n"
+        'r' -> "\r"
+        't' -> "\t"
+        'v' -> "\u{B}"
+        '\\' -> "\\"
+        else -> null
+      }
+      if (control != null) {
+        run.append(control!!)
+      } else if ((e >= 'a' and e <= 'z') or (e >= 'A' and e <= 'Z')) {
+        throw fail("bad escape \\$e", slash)
+      } else {
+        // Any other character after a backslash: both kept.
+        run.append('\\')
+        run.append(e)
+      }
     }
-    i = next
   }
-  out.add(literal.toString())
-  return out
+  parts.add(run.toString())
+  return parts
 }
+// A run of ASCII digits without its leading zeros (one kept for zero).
 internal fun __pyReDigits(s : string) : string {
   var k = 0
   while (k + 1 < s.size and s[k] == '0') { k += 1 }
