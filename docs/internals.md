@@ -88,7 +88,9 @@ build\ww.exe tests\runner\run.ww --console --parallel 24 --ways script --setting
 (one that ended a thread, say).
 
 `tests\check\*.ww` are checked with `ww check`, a `// check:` comment on each line that
-must be reported; `tests\shell\*.shell` are typed into the shell; and `tests\testing\*.ww`
+must be reported (and a `// frozen: here` or `// frozen: copies: <why>` comment on the line of
+a `frozen()`, what `ww check --explain-frozen` must say of it); `tests\shell\*.shell` are typed
+into the shell; and `tests\testing\*.ww`
 are run with `ww test`, their `// expect:` lines what it prints.
 
 The tests of fonts and text use fonts every Windows since 10 has, and test what must hold

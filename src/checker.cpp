@@ -5282,6 +5282,430 @@ struct Checker::Impl {
         return t;
     }
 
+    // ---- Freezing a list where it is (the freeze-in-place plan, part 2) ----
+    // `v.frozen()` copies the list, unless nothing else holds it and nothing looks at v after:
+    // then the list itself is frozen, and nothing is copied. Case A is a list just made, `[1, 2]`
+    // or `xs.map { }`, frozen at once; case B a local whose only value is such a list, used only
+    // as what a method that keeps it to itself is called on, and frozen as the last use of it.
+    struct FrozenCandidate {
+        Type receiver;
+        const FunctionDecl* fn = nullptr;  // the function whose local v may be; null at a file's top level
+        Unit* unit = nullptr;
+        bool safe = false;                 // `v?.frozen()`
+    };
+    std::unordered_map<const CallExpr*, FrozenCandidate> frozenCandidates;
+    // Calls of the standard library's functions that make a new list nothing else holds (case A),
+    // and of its list methods that keep the list to themselves (case B's uses).
+    std::unordered_set<const Node*> freshListCalls, keepingCalls;
+    std::unordered_set<const CallExpr*> frozenHere;
+    std::vector<FrozenVerdict> frozenVerdicts;
+
+    static bool freshListMaker(const FuncInfo* f) {
+        static const std::unordered_set<std::string> fromList = {
+            "map", "mapIndexed", "mapNotNull", "mapIndexedNotNull", "filter", "filterNot", "filterIndexed", "flatMap",
+            "flatten", "sorted", "sortedBy", "sortedByDescending", "sortedWith", "sortedDescending", "reversed", "toList",
+            "take", "takeLast", "drop", "dropLast", "zip", "chunked", "windowed", "distinct"};
+        if (f->name == "List") return f->owner == nullptr && !f->isExtension;
+        if (!f->isExtension || f->owner != nullptr) return false;
+        switch (f->receiver.kind) {
+            case Type::List: return fromList.count(f->name) != 0;
+            case Type::String: return f->name == "split";
+            case Type::Set: return f->name == "toList";
+            default: return false;
+        }
+    }
+    static bool keepingMethod(const FuncInfo* f) {
+        static const std::unordered_set<std::string> keeping = {
+            "add", "addAll", "set", "get", "removeAt", "removeFirst", "removeLast", "clear", "sort", "sortBy",
+            "sortByDescending", "reverse", "fill", "replaceAll", "contains", "indexOf", "lastIndexOf", "isEmpty",
+            "isNotEmpty", "join"};
+        return f->isExtension && f->owner == nullptr && f->receiver.kind == Type::List && keeping.count(f->name) != 0;
+    }
+    // At each call of a function whose form is known: whether it is one of those above.
+    void noteListCall(const FuncInfo* f, const Node& at) {
+        if (silent > 0 || f->unit == nullptr || !f->unit->prelude) return;
+        if (freshListMaker(f)) freshListCalls.insert(&at);
+        else if (keepingMethod(f)) keepingCalls.insert(&at);
+    }
+    // The function, not a lambda, whose code is being checked; null at a file's top level and
+    // in a class's fields.
+    const FunctionDecl* frozenScope() const {
+        for (const FnCtx* x = ctx; x != nullptr; x = x->parent) {
+            if (x->isLambda) continue;
+            if (x->topLevel || x->fn == nullptr) return nullptr;
+            return x->fn->decl;
+        }
+        return nullptr;
+    }
+    void noteFrozen(const CallExpr& c, const Type& receiver, bool safe) {
+        if (silent > 0 || unit == nullptr) return;
+        frozenCandidates[&c] = FrozenCandidate{receiver, frozenScope(), unit, safe};
+    }
+    // A lambda whose uses of v count as the function's own: run there and then by a function of
+    // the standard library, and not on several cores.
+    bool frozenLambdaInPlace(const FunctionDecl* d) {
+        auto site = lambdaSites.find(d);
+        if (site == lambdaSites.end() || site->second.noWait == ParallelSection) return false;
+        const FuncInfo* f = site->second.fn;
+        return f != nullptr && f->unit != nullptr && f->unit->prelude && lambdaInPlace(d);
+    }
+    bool freshList(const Expr& e) const {
+        return e.kind == ExprKind::List || (e.kind == ExprKind::Call && freshListCalls.count(&e) != 0);
+    }
+
+    // Each use of a local v in a function's body, and where it is: in which loops, lambdas and
+    // scopes.
+    struct FrozenWalk {
+        Impl& impl;
+        const std::string& name;
+        const CallExpr* call;
+        struct Frame {
+            enum Kind : uint8_t { Scope, Loop, Lambda, Closed } kind;
+            const void* node;
+            bool inPlace;
+            bool operator==(const Frame& o) const { return node == o.node; }
+        };
+        struct Use {
+            const Node* at;
+            std::vector<Frame> frames;
+            bool keeps;
+        };
+        std::vector<Frame> frames;
+        int binders = 0;
+        const VarStmt* decl = nullptr;
+        std::vector<Frame> declFrames, callFrames;
+        const Node* callAt = nullptr;
+        std::vector<Use> uses;
+        bool classInside = false;
+
+        FrozenWalk(Impl& i, const std::string& n, const CallExpr* c) : impl(i), name(n), call(c) {}
+
+        bool isV(const Expr* e) const { return e != nullptr && e->kind == ExprKind::Name && static_cast<const NameExpr&>(*e).name == name; }
+        void binder(const std::string& n) { if (n == name) binders++; }
+        void use(const Expr& e, bool keeps) { uses.push_back(Use{&e, frames, keeps}); }
+        void stmts(const std::vector<StmtPtr>& list) {
+            for (const StmtPtr& s : list)
+                if (s != nullptr) stmt(*s);
+        }
+        void scoped(const Stmt* s, const void* node) {
+            if (s == nullptr) return;
+            frames.push_back(Frame{Frame::Scope, node, true});
+            stmt(*s);
+            frames.pop_back();
+        }
+        void function(const FunctionDecl& f, Frame::Kind kind, bool inPlace) {
+            frames.push_back(Frame{kind, &f, inPlace});
+            for (const std::string& p : f.params) binder(p);
+            for (const auto& pattern : f.paramPatterns)
+                for (const std::string& p : pattern) binder(p);
+            for (const ExprPtr& d : f.paramDefaults)
+                if (d != nullptr) expr(*d);
+            stmts(f.body);
+            frames.pop_back();
+        }
+        void stmt(const Stmt& s) {
+            switch (s.kind) {
+                case StmtKind::Expr: {
+                    const auto& e = static_cast<const ExprStmt&>(s);
+                    if (e.expr != nullptr) expr(*e.expr);
+                    break;
+                }
+                case StmtKind::Var: {
+                    const auto& v = static_cast<const VarStmt&>(s);
+                    if (v.init != nullptr) expr(*v.init);
+                    if (v.getter != nullptr) function(*v.getter, Frame::Closed, false);
+                    if (v.setter != nullptr) function(*v.setter, Frame::Closed, false);
+                    if (v.pattern.empty()) {
+                        if (v.name == name) {
+                            binders++;
+                            decl = &v;
+                            declFrames = frames;
+                        }
+                    } else {
+                        for (const std::string& p : v.pattern) binder(p);
+                    }
+                    break;
+                }
+                case StmtKind::Block: {
+                    frames.push_back(Frame{Frame::Scope, &s, true});
+                    stmts(static_cast<const BlockStmt&>(s).statements);
+                    frames.pop_back();
+                    break;
+                }
+                case StmtKind::If: {
+                    const auto& i = static_cast<const IfStmt&>(s);
+                    expr(*i.condition);
+                    scoped(i.then.get(), i.then.get());
+                    scoped(i.otherwise.get(), i.otherwise.get());
+                    break;
+                }
+                case StmtKind::While: {
+                    const auto& w = static_cast<const WhileStmt&>(s);
+                    frames.push_back(Frame{Frame::Loop, &s, true});
+                    if (w.condition != nullptr) expr(*w.condition);
+                    if (w.body != nullptr) stmt(*w.body);
+                    frames.pop_back();
+                    break;
+                }
+                case StmtKind::ForIn: {
+                    const auto& f = static_cast<const ForInStmt&>(s);
+                    if (isV(f.iterable.get())) use(*f.iterable, true);
+                    else if (f.iterable != nullptr) expr(*f.iterable);
+                    frames.push_back(Frame{Frame::Loop, &s, true});
+                    binder(f.variable);
+                    for (const std::string& p : f.pattern) binder(p);
+                    if (f.body != nullptr) stmt(*f.body);
+                    frames.pop_back();
+                    break;
+                }
+                case StmtKind::Return: {
+                    const auto& r = static_cast<const ReturnStmt&>(s);
+                    if (r.value != nullptr) expr(*r.value);
+                    break;
+                }
+                case StmtKind::Throw: {
+                    const auto& t = static_cast<const ThrowStmt&>(s);
+                    if (t.value != nullptr) expr(*t.value);
+                    break;
+                }
+                case StmtKind::Try: {
+                    const auto& t = static_cast<const TryStmt&>(s);
+                    if (t.body != nullptr) stmt(*t.body);
+                    for (const CatchClause& c : t.catches) {
+                        frames.push_back(Frame{Frame::Scope, &c, true});
+                        if (c.hasVariable) binder(c.variable);
+                        if (c.body != nullptr) stmt(*c.body);
+                        frames.pop_back();
+                    }
+                    if (t.finalizer != nullptr) stmt(*t.finalizer);
+                    break;
+                }
+                case StmtKind::Function: {
+                    const auto& f = static_cast<const FunctionStmt&>(s);
+                    binder(f.fn->name);
+                    function(*f.fn, Frame::Closed, false);
+                    break;
+                }
+                case StmtKind::Class:
+                case StmtKind::Extend:
+                    classInside = true;
+                    break;
+                default:
+                    break;
+            }
+        }
+        void expr(const Expr& e) {
+            switch (e.kind) {
+                case ExprKind::Name:
+                    if (isV(&e)) use(e, false);
+                    break;
+                case ExprKind::Call: {
+                    const auto& c = static_cast<const CallExpr&>(e);
+                    const auto* m = c.callee->kind == ExprKind::Member ? static_cast<const MemberExpr*>(c.callee.get()) : nullptr;
+                    if (m != nullptr && isV(m->object.get())) {
+                        if (&c == call) {
+                            callFrames = frames;
+                            callAt = m->object.get();
+                        } else {
+                            use(*m->object, !m->safe && impl.keepingCalls.count(&c) != 0);
+                        }
+                    } else {
+                        expr(*c.callee);
+                    }
+                    for (const ExprPtr& a : c.args)
+                        if (a != nullptr) expr(*a);
+                    break;
+                }
+                case ExprKind::Member: {
+                    const auto& m = static_cast<const MemberExpr&>(e);
+                    if (isV(m.object.get())) use(*m.object, m.name == "size" || m.name == "indices" || m.name == "lastIndex");
+                    else expr(*m.object);
+                    break;
+                }
+                case ExprKind::Index: {
+                    const auto& i = static_cast<const IndexExpr&>(e);
+                    if (isV(i.object.get())) use(*i.object, true);
+                    else expr(*i.object);
+                    if (i.index != nullptr) expr(*i.index);
+                    if (i.defaultValue != nullptr) expr(*i.defaultValue);
+                    for (const ExprPtr& x : i.more)
+                        if (x != nullptr) expr(*x);
+                    break;
+                }
+                case ExprKind::In: {
+                    const auto& i = static_cast<const InExpr&>(e);
+                    expr(*i.value);
+                    if (isV(i.container.get())) use(*i.container, true);
+                    else expr(*i.container);
+                    break;
+                }
+                case ExprKind::Assign: {
+                    const auto& a = static_cast<const AssignExpr&>(e);
+                    expr(*a.target);
+                    expr(*a.value);
+                    break;
+                }
+                case ExprKind::IncDec: expr(*static_cast<const IncDecExpr&>(e).target); break;
+                case ExprKind::Function: {
+                    const FunctionDecl* f = static_cast<const FunctionExpr&>(e).fn.get();
+                    function(*f, Frame::Lambda, impl.frozenLambdaInPlace(f));
+                    break;
+                }
+                case ExprKind::Object: classInside = true; break;
+                case ExprKind::List:
+                    for (const ExprPtr& x : static_cast<const ListExpr&>(e).items)
+                        if (x != nullptr) expr(*x);
+                    break;
+                case ExprKind::Map:
+                    for (const auto& [k, v] : static_cast<const MapExpr&>(e).entries) {
+                        if (k != nullptr) expr(*k);
+                        if (v != nullptr) expr(*v);
+                    }
+                    break;
+                case ExprKind::Interp:
+                    for (const ExprPtr& x : static_cast<const InterpExpr&>(e).parts)
+                        if (x != nullptr) expr(*x);
+                    break;
+                case ExprKind::Unary: expr(*static_cast<const UnaryExpr&>(e).operand); break;
+                case ExprKind::Binary: {
+                    const auto& b = static_cast<const BinaryExpr&>(e);
+                    expr(*b.left);
+                    expr(*b.right);
+                    break;
+                }
+                case ExprKind::Logical: {
+                    const auto& b = static_cast<const LogicalExpr&>(e);
+                    expr(*b.left);
+                    expr(*b.right);
+                    break;
+                }
+                case ExprKind::Ternary: {
+                    const auto& t = static_cast<const TernaryExpr&>(e);
+                    expr(*t.condition);
+                    expr(*t.then);
+                    expr(*t.otherwise);
+                    break;
+                }
+                case ExprKind::Range: {
+                    const auto& r = static_cast<const RangeExpr&>(e);
+                    if (r.start != nullptr) expr(*r.start);
+                    if (r.end != nullptr) expr(*r.end);
+                    if (r.step != nullptr) expr(*r.step);
+                    break;
+                }
+                case ExprKind::Is: expr(*static_cast<const IsExpr&>(e).value); break;
+                case ExprKind::Cast: expr(*static_cast<const CastExpr&>(e).value); break;
+                case ExprKind::ClassOf: {
+                    const auto& c = static_cast<const ClassOfExpr&>(e);
+                    if (c.value != nullptr) expr(*c.value);
+                    break;
+                }
+                case ExprKind::Elvis: {
+                    const auto& b = static_cast<const ElvisExpr&>(e);
+                    expr(*b.left);
+                    expr(*b.right);
+                    break;
+                }
+                case ExprKind::Jump: {
+                    const auto& j = static_cast<const JumpExpr&>(e);
+                    if (j.jump != nullptr) stmt(*j.jump);
+                    break;
+                }
+                case ExprKind::Statement: {
+                    const auto& s = static_cast<const StatementExpr&>(e);
+                    if (s.statement != nullptr) stmt(*s.statement);
+                    break;
+                }
+                case ExprKind::When: {
+                    const auto& w = static_cast<const WhenExpr&>(e);
+                    if (w.subject != nullptr) expr(*w.subject);
+                    binder(w.subjectName);
+                    for (const WhenBranch& b : w.branches) {
+                        for (const WhenCondition& c : b.conditions)
+                            if (c.value != nullptr) expr(*c.value);
+                        scoped(b.body.get(), &b);
+                    }
+                    break;
+                }
+                default:
+                    break;
+            }
+        }
+    };
+
+    static bool before(const Node& a, const Node& b) { return a.line < b.line || (a.line == b.line && a.col < b.col); }
+    static std::string at(const Node& n) { return "line " + std::to_string(n.line) + ":" + std::to_string(n.col); }
+    // Whether code in `frames` is inside all of `outer`: in the declaration's reach.
+    static bool within(const std::vector<FrozenWalk::Frame>& frames, const std::vector<FrozenWalk::Frame>& outer) {
+        return frames.size() >= outer.size() && std::equal(outer.begin(), outer.end(), frames.begin());
+    }
+
+    // Empty where the list may be frozen where it is; otherwise the first thing that keeps it
+    // from that.
+    std::string frozenRefusal(const CallExpr& c, const FrozenCandidate& f) {
+        if (f.safe || f.receiver.nullable) return "it may be null (?.)";
+        const Type& t = f.receiver;
+        if (t.kind == Type::Map || t.kind == Type::Set) return "a map or a set is copied; only a list is frozen where it is";
+        if (t.kind != Type::List) return "it is not known to be a list";
+        if (t.frozen) return "it is frozen already, and given as it is";
+        if (t.args.size() == 1) {
+            const Type item = withNull(t.args[0], false);
+            if ((item.kind == Type::List || item.kind == Type::Map || item.kind == Type::Set) && !item.frozen)
+                return std::string("its items are changeable ") + (item.kind == Type::List ? "lists" : item.kind == Type::Map ? "maps" : "sets") +
+                       ", each of which would be copied all the same";
+        }
+        const Expr& on = *static_cast<const MemberExpr&>(*c.callee).object;
+        if (freshList(on)) return "";  // case A
+        if (on.kind != ExprKind::Name) return "it is neither a list just made nor a local variable";
+        if (f.fn == nullptr) return "it is not a function's local variable";
+        const std::string& v = static_cast<const NameExpr&>(on).name;
+        FrozenWalk walk(*this, v, &c);
+        for (const std::string& p : f.fn->params) walk.binder(p);
+        for (const auto& pattern : f.fn->paramPatterns)
+            for (const std::string& p : pattern) walk.binder(p);
+        walk.stmts(f.fn->body);
+        if (walk.classInside) return "the function has a class or an object inside it";
+        if (walk.callAt == nullptr) return "it is in code the function does not reach";
+        if (walk.decl == nullptr || walk.binders != 1)
+            return walk.binders > 1 ? "the name '" + v + "' is declared more than once in the function"
+                                    : "'" + v + "' is not declared in the function as a val or var";
+        if (walk.decl->init == nullptr || !freshList(*walk.decl->init))
+            return "'" + v + "' is not given a list just made where it is declared";
+        if (!within(walk.callFrames, walk.declFrames) || !before(*walk.decl, *walk.callAt))
+            return "frozen() is not where '" + v + "' is declared";
+        for (size_t i = walk.declFrames.size(); i < walk.callFrames.size(); i++) {
+            const auto kind = walk.callFrames[i].kind;
+            if (kind == FrozenWalk::Frame::Loop) return "frozen() is in a loop that '" + v + "' is not declared in";
+            if (kind != FrozenWalk::Frame::Scope) return "frozen() is in a lambda or function that '" + v + "' is not declared in";
+        }
+        for (const FrozenWalk::Use& u : walk.uses) {
+            if (!before(*u.at, *walk.callAt)) return "'" + v + "' is used after frozen(), at " + at(*u.at);
+            if (!before(*walk.decl, *u.at)) return "a '" + v + "' before its declaration, at " + at(*u.at);
+            if (!u.keeps) return "'" + v + "' is used where the list may be kept or given out, at " + at(*u.at);
+            if (!within(u.frames, walk.declFrames)) return "a '" + v + "' outside its declaration's reach, at " + at(*u.at);
+            for (size_t i = walk.declFrames.size(); i < u.frames.size(); i++) {
+                const FrozenWalk::Frame& fr = u.frames[i];
+                if (fr.kind == FrozenWalk::Frame::Closed) return "'" + v + "' is used in a function inside the function, at " + at(*u.at);
+                if (fr.kind == FrozenWalk::Frame::Lambda && !fr.inPlace)
+                    return "'" + v + "' is used in a lambda that may run later or on several cores, at " + at(*u.at);
+            }
+        }
+        return "";
+    }
+
+    void judgeFrozen() {
+        Unit* saved = unit;
+        for (const auto& [c, f] : frozenCandidates) {
+            unit = f.unit;
+            const std::string why = frozenRefusal(*c, f);
+            if (why.empty()) frozenHere.insert(c);
+            if (f.receiver.kind == Type::List && !f.receiver.frozen)
+                frozenVerdicts.push_back(FrozenVerdict{f.unit->file, c->line, c->col, why.empty(), f.unit->prelude, why});
+        }
+        frozenCandidates.clear();
+        unit = saved;
+    }
+
     // An expression where a type is expected: a lambda takes its parameters from it, and a
     // list or map literal its item types.
     // The types list and map literals are made as, for the compiler (M6.6 part 1).
@@ -9008,6 +9432,7 @@ struct Checker::Impl {
     Type callWith(FuncInfo* f, const Args& args, const std::vector<TypeAnnotation>& typeArgs, Env env,
                   const Type* receiver, const Node& at, const std::string& what, Env* envOut = nullptr) {
         resolveFunc(f);
+        noteListCall(f, at);
         std::vector<std::string> vars = f->typeParams;
         if (f->owner != nullptr && f->name == "init")
             for (const std::string& p : f->owner->typeParams) vars.push_back(p);
@@ -12294,6 +12719,7 @@ struct Checker::Impl {
             }
             Type obj = expr(*m.object);
             noteAskedOf(m, obj);
+            if (m.name == "frozen" && c.args.empty()) noteFrozen(c, obj, m.safe);
             if (obj.unknown()) {
                 for (const ExprPtr& a : c.args) expr(*a);
                 return unknownType();
@@ -12519,6 +12945,7 @@ struct Checker::Impl {
         }
         ctx = nullptr;
         judgeWaits();
+        judgeFrozen();
         judgeCaptures();
         judgeKeys();
         judgeStatics();
@@ -13872,6 +14299,7 @@ void Checker::checkBodiesOf(const std::string& fileKey) {
     impl_->inPlaceKnown.clear();
     impl_->checkUnit(u);
     impl_->judgeWaits();
+    impl_->judgeFrozen();
     impl_->judgeCaptures();
     impl_->judgeKeys();  // keys it uses, as for the files checked at first (G26)
     impl_->judgeStatics();
@@ -14520,6 +14948,10 @@ bool Checker::literalType(const Expr& literal, RuntimeType& out) const {
     out = runtimeTypeOf(found->second);
     return out.kind != RuntimeType::Unknown;
 }
+
+bool Checker::frozenInPlace(const CallExpr& call) const { return impl_->frozenHere.count(&call) != 0; }
+
+const std::vector<FrozenVerdict>& Checker::frozenVerdicts() const { return impl_->frozenVerdicts; }
 
 bool Checker::viewNameTested(const TypeAnnotation& written) const { return impl_->viewNamesTested.count(&written) != 0; }
 

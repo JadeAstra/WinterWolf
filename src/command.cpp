@@ -465,7 +465,7 @@ const HelpEntry kHelp[] = {
      "--windowed or --icon, or -o naming an .exe, into a program of its own, which runs with no ww: it carries what\n"
      "it needs of ww and leaves the rest out (the compiler, the libraries' sources, the window code where the program\n"
      "opens none). See ww --help --exe, --windowed, --icon and -o."},
-    {"check", "", 0, "ww check [--std] <file>", "ww check [--std] <file>", "check a source file's types, running nothing",
+    {"check", "", 0, "ww check [--std] [--explain-frozen] <file>", "ww check [--std] [--explain-frozen] <file>", "check a source file's types, running nothing",
      "Compiles the file and what it imports and checks their types, running nothing, and lists every problem\n"
      "found, each as a compile error is said (file:line:column: error: ...). The exit code is 0 where there is none."},
     {"test", "", 0, "ww test [<file or folder>...]", "ww test [<file or folder>...]", "run the tests (@Test) of the files or folders",
@@ -510,6 +510,12 @@ const HelpEntry kHelp[] = {
     {"--std", "check", 1, "ww check --std <file>", "", "the standard library's own problems listed too",
      "Lists what the check finds in the standard library as well as in the program: for working on the standard\n"
      "library itself."},
+    {"--explain-frozen", "check", 1, "ww check --explain-frozen <file>", "", "what each frozen() on a list does",
+     "Lists each frozen() called on a list after the problems: whether it freezes the list where it is, with\n"
+     "nothing copied, or copies it, and then the first thing that kept it from freezing the list where it is. A\n"
+     "list is frozen where it is when it was just made (`[1, 2].frozen()`, `xs.map { }.frozen()`), or when it is a\n"
+     "function's local variable given a list just made, used only to add to, change and read it, and frozen() is\n"
+     "the last use of it."},
     {"--std", "lib", 1, "ww lib --std <folder> [--replace]", "", "the standard library's files, to be read only",
      "Writes the standard library's files, as they were when ww.exe was built, into <folder>/std, with a README.txt\n"
      "saying what this says: they are for reading only, and ww.exe can't and won't use them. It uses the copy\n"
@@ -963,7 +969,9 @@ int loadProgram(const std::string& path, VM& vm, CompilerSession*& session, Prog
 
 // `ww check`: compiles the file and what it imports, then checks their types (M6.5).
 // Each problem is printed as a compile error is; nothing runs.
-int checkFile(const std::string& path, bool standardLibrary) {
+// With `explainFrozen`, each frozen() on a list as well: frozen where it is, or copied and why
+// (the freeze-in-place plan, Q5).
+int checkFile(const std::string& path, bool standardLibrary, bool explainFrozen) {
     std::string data;
     if (!readFile(path, data)) {
         std::cerr << "ww: cannot read '" << path << "'\n";
@@ -984,6 +992,17 @@ int checkFile(const std::string& path, bool standardLibrary) {
     checker.run();
     for (const CheckDiagnostic& d : checker.diagnostics)
         std::cout << d.file << ":" << d.line << ":" << d.col << ": error: " << d.message << "\n";
+    if (explainFrozen) {
+        std::vector<FrozenVerdict> verdicts;
+        for (const FrozenVerdict& v : checker.frozenVerdicts())
+            if (!v.standardLibrary || standardLibrary) verdicts.push_back(v);
+        std::sort(verdicts.begin(), verdicts.end(), [](const FrozenVerdict& a, const FrozenVerdict& b) {
+            return std::tie(a.file, a.line, a.col) < std::tie(b.file, b.line, b.col);
+        });
+        for (const FrozenVerdict& v : verdicts)
+            std::cout << v.file << ":" << v.line << ":" << v.col << ": frozen() "
+                      << (v.here ? std::string("freezes the list where it is") : "copies the list: " + v.why) << "\n";
+    }
     return checker.diagnostics.empty() ? 0 : kExitCompileError;
 }
 
@@ -1928,17 +1947,18 @@ int dispatch(const std::vector<std::string>& given) {
 
     if (command == "check") {
         // `--std` reports what is found in the standard library as well, for working on it.
-        bool standardLibrary = false;
+        bool standardLibrary = false, explainFrozen = false;
         size_t at = 1;
         for (; at + 1 < args.size(); at++) {
             if (args[at] == "--std") standardLibrary = true;
+            else if (args[at] == "--explain-frozen") explainFrozen = true;
             else break;
         }
         if (at + 1 != args.size()) {
-            std::cerr << "ww: usage: ww check <file>\n";
+            std::cerr << "ww: usage: ww check [--std] [--explain-frozen] <file>\n";
             return kExitUsage;
         }
-        return checkFile(args.back(), standardLibrary);
+        return checkFile(args.back(), standardLibrary, explainFrozen);
     }
 
     if (command == "test") return testFilesCommand(std::vector<std::string>(args.begin() + 1, args.end()));

@@ -659,27 +659,39 @@ class Suite(val options : Options) {
   // `// check: <message>` must be reported with that message, on that line; nothing else may be.
   private fun runCheck(item : Item, dir : FilePath) : string throws IOException {
     val wanted : Set<string> = setOf()
+    // `// frozen: here` or `// frozen: copies: why`: what ww check --explain-frozen says of the
+    // frozen() on that line (the freeze-in-place plan).
+    val frozenWanted : Set<string> = setOf()
     var number = 0
     for (line in item.path!!.readText().lines()) {
       number += 1
       val at = line.indexOf("// check: ")
       if (at >= 0) { wanted.add("$number: ${line[at + 10 ..< line.size].trimEnd()}") }
+      val frozenAt = line.indexOf("// frozen: ")
+      if (frozenAt >= 0) { frozenWanted.add("$number: ${line[frozenAt + 11 ..< line.size].trimEnd()}") }
     }
-    val run = ww(item, ["check", item.path!!.text], dir, FilePath(dir, "cache"))
+    val arguments = frozenWanted.isEmpty() ? ["check", item.path!!.text] : ["check", "--explain-frozen", item.path!!.text]
+    val run = ww(item, arguments, dir, FilePath(dir, "cache"))
     val problems : List<string> = []
     val found : Set<string> = setOf()
     val reported = Regex("^[^:]+:(\\d+):\\d+: error: (.*)$")
+    val frozenSaid = Regex("^[^:]+:(\\d+):\\d+: frozen\\(\\) (freezes the list where it is|copies the list: (.*))$")
     for (line in run.lines) {
       val m = reported.find(line)
+      val f = frozenSaid.find(line)
       if (m != null) {
         val key = "${m.groupValues[1]}: ${m.groupValues[2].trimEnd()}"
         found.add(key)
         if (key !in wanted) { problems.add("unexpected: $key") }
+      } else if (f != null) {
+        val key = "${f.groupValues[1]}: ${f.groupValues[3] == "" ? "here" : "copies: " + f.groupValues[3].trimEnd()}"
+        if (key in frozenWanted) { frozenWanted.remove(key) } else { problems.add("unexpected: $key") }
       } else if (line.trim() != "") {
         problems.add("unexpected output: $line")
       }
     }
     for (key in wanted) { if (key !in found) { problems.add("not reported: $key") } }
+    for (key in frozenWanted) { problems.add("not said: $key") }
     val exitCode = wanted.isEmpty() ? 0 : 65
     if (run.code != exitCode) { problems.add("exit code ${run.code}, expected $exitCode; stderr: ${run.error.trim()}") }
     return problems.join("\n    ")

@@ -57,6 +57,18 @@ struct CheckDiagnostic {
     std::string message;
 };
 
+// What became of one call of frozen() on a list (the freeze-in-place plan): frozen where it is,
+// or copied, and then the first thing that kept it from being frozen where it is
+// (`ww check --explain-frozen`).
+struct FrozenVerdict {
+    std::string file;
+    int line = 0;
+    int col = 0;
+    bool here = false;
+    bool standardLibrary = false;
+    std::string why;
+};
+
 // The type checker (M6.5): a pass of its own over the whole program, after it has been
 // parsed and before it is compiled, that works out the type of every expression and reports
 // what cannot be right (a wrong argument, a member that does not exist, an int put where a
@@ -265,6 +277,11 @@ public:
 
     // For a list or map literal: the type it is made as, where that is known.
     bool literalType(const Expr& literal, RuntimeType& out) const;
+    // `v.frozen()` where nothing else holds the list or will look at v again: the list is frozen
+    // where it is, with nothing copied (the freeze-in-place plan).
+    bool frozenInPlace(const CallExpr& call) const;
+    // Each frozen() on a list met in the bodies checked, and what became of it.
+    const std::vector<FrozenVerdict>& frozenVerdicts() const;
     // A type written with a built-in type's name that means a class of the program's own there.
     bool namesOwnClass(const TypeAnnotation& written) const;
     // A type written with a name that names nothing in reach, which the checker has reported.
