@@ -52,11 +52,12 @@ class SequenceMatcher<T> {
   // The second sequence's popular items (autoJunk), left out of matching.
   var popular : view Set<T> = Set()
     private set
-  // Where each item that is neither junk nor popular is in the second sequence.
-  internal var b2j : Map<T, List<int>> = {:}
-  internal var blocks : view List<DiffMatch>? = null
-  internal var codes : view List<DiffOpcode>? = null
-  internal var fullCount : Map<T, int>? = null
+  // Where each item that is neither junk nor popular is in the second sequence, in order.
+  internal var places : Map<T, List<int>> = {:}
+  internal var blocksFound : view List<DiffMatch>? = null
+  internal var codesFound : view List<DiffOpcode>? = null
+  // How many times each item is in the second sequence (for quickRatio), once asked for.
+  internal var countsInB : Map<T, int>? = null
 
   // `a` compared with `b`, with `isJunk` and `autoJunk` as above.
   fun init(a : view List<T> = [], b : view List<T> = [], isJunk : ((T) -> bool)? = null, autoJunk : bool = true) {
@@ -64,7 +65,7 @@ class SequenceMatcher<T> {
     this.autoJunk = autoJunk
     this.a = a
     this.b = b
-    chainB()
+    indexB()
   }
 
   // Compares `a` with `b` now.
@@ -72,229 +73,270 @@ class SequenceMatcher<T> {
     setA(a)
     setB(b)
   }
-  // Compares `a` with the second sequence now (the second's map is kept).
+  // Compares `a` with the second sequence now (what is known of the second is kept).
   fun setA(a : view List<T>) {
     if (a === this.a) { return }
     this.a = a
-    blocks = null
-    codes = null
+    blocksFound = null
+    codesFound = null
   }
   // Compares the first sequence with `b` now.
   fun setB(b : view List<T>) {
     if (b === this.b) { return }
     this.b = b
-    blocks = null
-    codes = null
-    fullCount = null
-    chainB()
+    blocksFound = null
+    codesFound = null
+    countsInB = null
+    indexB()
   }
 
-  internal fun chainB() {
-    val map : Map<T, List<int>> = {:}
-    for (i, item) in b.withIndex() {
-      val at = map[item]
-      if (at == null) { map[item] = [i] } else { at!!.add(i) }
+  // Where each item is in b, then the junk and the popular ones taken out and kept apart.
+  internal fun indexB() {
+    val found : Map<T, List<int>> = {:}
+    for (j, item) in b.withIndex() {
+      val list = found[item]
+      if (list == null) { found[item] = [j] } else { list!!.add(j) }
     }
-    val junkMade : Set<T> = Set()
+    val junkItems : Set<T> = Set()
     if (isJunk != null) {
-      for item in map.keys.toList() { if (isJunk!!(item)) { junkMade.add(item) } }
-      for item in junkMade { map.remove(item) }
+      for item in found.keys { if (isJunk!!(item)) { junkItems.add(item) } }
     }
-    val popularMade : Set<T> = Set()
+    val popularItems : Set<T> = Set()
     if (autoJunk and b.size >= 200) {
-      val most = b.size / 100 + 1
-      for (item, at) in map { if (at.size > most) { popularMade.add(item) } }
-      for item in popularMade { map.remove(item) }
+      // More than 1 in 100 (and one more): popular.
+      val limit = b.size / 100 + 1
+      for (item, list) in found { if (!(item in junkItems) and list.size > limit) { popularItems.add(item) } }
     }
-    b2j = map
-    junk = junkMade
-    popular = popularMade
+    for item in junkItems { found.remove(item) }
+    for item in popularItems { found.remove(item) }
+    places = found
+    junk = junkItems
+    popular = popularItems
   }
 
   // Where each item of the second sequence that is neither junk nor popular is in it, in order.
   val positions : view Map<T, List<int>>
-    get() => b2j
+    get() => places
 
-  // The longest run alike in a[aFrom ..< aTo] and b[bFrom ..< bTo], the earliest in a of those
-  // as long, then the earliest in b; then grown by the junk alike on each side, as difflib's
-  // find_longest_match grows it. Size 0 at (aFrom, bFrom) where nothing is alike.
+  // The longest run alike in a[aFrom ..< aTo] and b[bFrom ..< bTo] of items neither junk nor
+  // popular, the earliest in a of those as long, then the earliest in b; then grown on each side
+  // by the popular items alike there, and then by the junk alike. Size 0 at (aFrom, bFrom) where
+  // nothing is alike.
   fun longestMatch(aFrom : int = 0, aTo : int = a.size, bFrom : int = 0, bTo : int = b.size) : DiffMatch {
-    var besti = aFrom
-    var bestj = bFrom
-    var bestsize = 0
-    var j2len : Map<int, int> = {:}
-    val nothing : List<int> = []
+    var bestA = aFrom
+    var bestB = bFrom
+    var bestSize = 0
+    // The runs alike that end at a[i - 1]: where each ends in b, in order, and how long it is.
+    var endsBefore : List<int> = []
+    var sizesBefore : List<int> = []
+    var ends : List<int> = []
+    var sizes : List<int> = []
     for i in aFrom ..< aTo {
-      val next : Map<int, int> = {:}
-      for j in b2j[a[i]] ?: nothing {
-        if (j < bFrom) { continue }
-        if (j >= bTo) { break }
-        val k = (j2len[j - 1] ?: 0) + 1
-        next[j] = k
-        if (k > bestsize) {
-          besti = i - k + 1
-          bestj = j - k + 1
-          bestsize = k
+      ends.clear()
+      sizes.clear()
+      val inB = places[a[i]]
+      if (inB != null) {
+        val list = inB!!
+        // The first place at bFrom or after: found by halves in a long list.
+        var at = 0
+        if (list.size > 16) {
+          var hi = list.size
+          while (at < hi) {
+            val mid = (at + hi) / 2
+            if (list[mid] < bFrom) { at = mid + 1 } else { hi = mid }
+          }
+        }
+        var k = 0
+        while (at < list.size) {
+          val j = list[at]
+          at += 1
+          if (j < bFrom) { continue }
+          if (j >= bTo) { break }
+          // A run ending at b[j - 1] for a[i - 1] goes on to b[j]: the ends before are in order,
+          // as these are, so one walk through them finds it.
+          while (k < endsBefore.size and endsBefore[k] < j - 1) { k += 1 }
+          val size = k < endsBefore.size and endsBefore[k] == j - 1 ? sizesBefore[k] + 1 : 1
+          ends.add(j)
+          sizes.add(size)
+          if (size > bestSize) {
+            bestA = i + 1 - size
+            bestB = j + 1 - size
+            bestSize = size
+          }
         }
       }
-      j2len = next
+      // This item's runs are the next one's runs before; the old lists are used again.
+      val oldEnds = endsBefore
+      val oldSizes = sizesBefore
+      endsBefore = ends
+      sizesBefore = sizes
+      ends = oldEnds
+      sizes = oldSizes
     }
-    while (besti > aFrom and bestj > bFrom and !(b[bestj - 1] in junk) and a[besti - 1] == b[bestj - 1]) {
-      besti -= 1
-      bestj -= 1
-      bestsize += 1
+    // Grown over what is alike on each side: first items that are not junk (the popular ones,
+    // which the run could not take in), then junk.
+    for pass in 0 ..< 2 {
+      val takeJunk = pass == 1
+      while (bestA > aFrom and bestB > bFrom and (b[bestB - 1] in junk) == takeJunk and a[bestA - 1] == b[bestB - 1]) {
+        bestA -= 1
+        bestB -= 1
+        bestSize += 1
+      }
+      while (bestA + bestSize < aTo and bestB + bestSize < bTo and (b[bestB + bestSize] in junk) == takeJunk and
+             a[bestA + bestSize] == b[bestB + bestSize]) {
+        bestSize += 1
+      }
     }
-    while (besti + bestsize < aTo and bestj + bestsize < bTo and !(b[bestj + bestsize] in junk) and a[besti + bestsize] == b[bestj + bestsize]) {
-      bestsize += 1
-    }
-    while (besti > aFrom and bestj > bFrom and b[bestj - 1] in junk and a[besti - 1] == b[bestj - 1]) {
-      besti -= 1
-      bestj -= 1
-      bestsize += 1
-    }
-    while (besti + bestsize < aTo and bestj + bestsize < bTo and b[bestj + bestsize] in junk and a[besti + bestsize] == b[bestj + bestsize]) {
-      bestsize += 1
-    }
-    return DiffMatch(besti, bestj, bestsize)
+    return DiffMatch(bestA, bestB, bestSize)
   }
 
   // The runs alike, in order, none next to another, then one of size 0 at the two ends.
   fun matchingBlocks() : view List<DiffMatch> {
-    if (blocks != null) { return blocks!! }
-    val queue : List<List<int>> = [[0, a.size, 0, b.size]]
-    val found : List<DiffMatch> = []
-    while (queue.isNotEmpty()) {
-      val q = queue.removeAt(queue.size - 1)
-      val m = longestMatch(q[0], q[1], q[2], q[3])
-      if (m.size > 0) {
-        found.add(m)
-        if (q[0] < m.a and q[2] < m.b) { queue.add([q[0], m.a, q[2], m.b]) }
-        if (m.a + m.size < q[1] and m.b + m.size < q[3]) { queue.add([m.a + m.size, q[1], m.b + m.size, q[3]]) }
-      }
-    }
-    found.sortWith { x, y -> x.a != y.a ? x.a - y.a : x.b != y.b ? x.b - y.b : x.size - y.size }
+    if (blocksFound != null) { return blocksFound!! }
+    val runs : List<DiffMatch> = []
+    collectRuns(0, a.size, 0, b.size, runs)
+    runs.sortWith { x, y -> x.a - y.a }
+    // Runs that touch made one.
     val joined : List<DiffMatch> = []
-    var i1 = 0
-    var j1 = 0
-    var k1 = 0
-    for m in found {
-      if (i1 + k1 == m.a and j1 + k1 == m.b) {
-        k1 += m.size
-      } else {
-        if (k1 > 0) { joined.add(DiffMatch(i1, j1, k1)) }
-        i1 = m.a
-        j1 = m.b
-        k1 = m.size
+    for run in runs {
+      if (joined.isNotEmpty()) {
+        val last = joined[joined.size - 1]
+        if (last.a + last.size == run.a and last.b + last.size == run.b) {
+          joined[joined.size - 1] = DiffMatch(last.a, last.b, last.size + run.size)
+          continue
+        }
       }
+      joined.add(run)
     }
-    if (k1 > 0) { joined.add(DiffMatch(i1, j1, k1)) }
     joined.add(DiffMatch(a.size, b.size, 0))
-    blocks = joined
+    blocksFound = joined
     return joined
   }
 
-  // The steps that make the first sequence into the second.
+  // The longest run alike in the two ranges added to `runs`, then those after it (on its right
+  // in both) and those before it: the right first, as difflib looks (which shows where items
+  // compare or hash with code of their own).
+  internal fun collectRuns(aFrom : int, aTo : int, bFrom : int, bTo : int, runs : List<DiffMatch>) {
+    val m = longestMatch(aFrom, aTo, bFrom, bTo)
+    if (m.size == 0) { return }
+    runs.add(m)
+    if (m.a + m.size < aTo and m.b + m.size < bTo) { collectRuns(m.a + m.size, aTo, m.b + m.size, bTo, runs) }
+    if (aFrom < m.a and bFrom < m.b) { collectRuns(aFrom, m.a, bFrom, m.b, runs) }
+  }
+
+  // The steps that make the first sequence into the second: between runs alike, what a has
+  // there is replaced by what b has, deleted, or has b's put in.
   fun opcodes() : view List<DiffOpcode> {
-    if (codes != null) { return codes!! }
-    var i = 0
-    var j = 0
-    val out : List<DiffOpcode> = []
-    for m in matchingBlocks() {
-      if (i < m.a and j < m.b) {
-        out.add(DiffOpcode(DiffTag.replace, i, m.a, j, m.b))
-      } else if (i < m.a) {
-        out.add(DiffOpcode(DiffTag.delete, i, m.a, j, m.b))
-      } else if (j < m.b) {
-        out.add(DiffOpcode(DiffTag.insert, i, m.a, j, m.b))
+    if (codesFound != null) { return codesFound!! }
+    val steps : List<DiffOpcode> = []
+    var aAt = 0
+    var bAt = 0
+    for run in matchingBlocks() {
+      val aGap = run.a > aAt
+      val bGap = run.b > bAt
+      if (aGap or bGap) {
+        val tag = aGap and bGap ? DiffTag.replace : aGap ? DiffTag.delete : DiffTag.insert
+        steps.add(DiffOpcode(tag, aAt, run.a, bAt, run.b))
       }
-      i = m.a + m.size
-      j = m.b + m.size
-      if (m.size > 0) { out.add(DiffOpcode(DiffTag.equal, m.a, i, m.b, j)) }
+      aAt = run.a + run.size
+      bAt = run.b + run.size
+      if (run.size > 0) { steps.add(DiffOpcode(DiffTag.equal, run.a, aAt, run.b, bAt)) }
     }
-    codes = out
-    return out
+    codesFound = steps
+    return steps
   }
 
   // The steps in groups with up to `context` items alike around each change: the hunks of a
-  // unified diff.
+  // unified diff. A stretch alike longer than twice `context` ends one group and begins the
+  // next; one at the start or the end keeps only its `context` items nearest the changes.
   fun groupedOpcodes(context : int = 3) : List<List<DiffOpcode>> {
-    val all : List<DiffOpcode> = opcodes().toList()
-    if (all.isEmpty()) { all.add(DiffOpcode(DiffTag.equal, 0, 1, 0, 1)) }
-    val n = context
-    if (all[0].tag == DiffTag.equal) {
-      val c = all[0]
-      all[0] = DiffOpcode(c.tag, Math.max(c.aFrom, c.aTo - n), c.aTo, Math.max(c.bFrom, c.bTo - n), c.bTo)
+    val steps : List<DiffOpcode> = opcodes().toList()
+    // Two empty sequences: one step alike, of one item, so that there is a group to leave out.
+    if (steps.isEmpty()) { steps.add(DiffOpcode(DiffTag.equal, 0, 1, 0, 1)) }
+    val first = steps[0]
+    if (first.tag == DiffTag.equal) {
+      steps[0] = DiffOpcode(DiffTag.equal, Math.max(first.aFrom, first.aTo - context), first.aTo,
+                            Math.max(first.bFrom, first.bTo - context), first.bTo)
     }
-    if (all[all.size - 1].tag == DiffTag.equal) {
-      val c = all[all.size - 1]
-      all[all.size - 1] = DiffOpcode(c.tag, c.aFrom, Math.min(c.aTo, c.aFrom + n), c.bFrom, Math.min(c.bTo, c.bFrom + n))
+    val last = steps[steps.size - 1]
+    if (last.tag == DiffTag.equal) {
+      steps[steps.size - 1] = DiffOpcode(DiffTag.equal, last.aFrom, Math.min(last.aTo, last.aFrom + context),
+                                         last.bFrom, Math.min(last.bTo, last.bFrom + context))
     }
     val groups : List<List<DiffOpcode>> = []
     var group : List<DiffOpcode> = []
-    for c in all {
-      var i1 = c.aFrom
-      var j1 = c.bFrom
-      if (c.tag == DiffTag.equal and c.aTo - c.aFrom > n + n) {
-        group.add(DiffOpcode(c.tag, i1, Math.min(c.aTo, i1 + n), j1, Math.min(c.bTo, j1 + n)))
+    for step in steps {
+      if (step.tag == DiffTag.equal and step.aTo - step.aFrom > 2 * context) {
+        // The group so far ends with this stretch's first `context` items; the next begins with
+        // its last ones.
+        group.add(DiffOpcode(DiffTag.equal, step.aFrom, Math.min(step.aTo, step.aFrom + context),
+                             step.bFrom, Math.min(step.bTo, step.bFrom + context)))
         groups.add(group)
-        group = []
-        i1 = Math.max(i1, c.aTo - n)
-        j1 = Math.max(j1, c.bTo - n)
+        group = [DiffOpcode(DiffTag.equal, Math.max(step.aFrom, step.aTo - context), step.aTo,
+                            Math.max(step.bFrom, step.bTo - context), step.bTo)]
+      } else {
+        group.add(step)
       }
-      group.add(DiffOpcode(c.tag, i1, c.aTo, j1, c.bTo))
     }
+    // A last group of nothing but items alike is no hunk.
     if (group.isNotEmpty() and !(group.size == 1 and group[0].tag == DiffTag.equal)) { groups.add(group) }
     return groups
   }
 
   // How alike the two are, from 0 to 1: twice the items in runs alike over all the items.
   fun ratio() : float {
-    var matches = 0
-    for m in matchingBlocks() { matches += m.size }
-    return __diffRatio(matches, a.size + b.size)
+    var alike = 0
+    for run in matchingBlocks() { alike += run.size }
+    return __diffRatio(alike, a.size + b.size)
   }
 
   // At least the ratio, found faster: the items the two have in common, wherever they are.
   fun quickRatio() : float {
-    if (fullCount == null) {
+    if (countsInB == null) {
       val counts : Map<T, int> = {:}
       for item in b { counts[item] = (counts[item] ?: 0) + 1 }
-      fullCount = counts
+      countsInB = counts
     }
-    val full = fullCount!!
-    val avail : Map<T, int> = {:}
-    var matches = 0
+    val inB = countsInB!!
+    // What is left of each item of b once a's take theirs, in turn.
+    val left : Map<T, int> = {:}
+    var common = 0
     for item in a {
-      val numb = avail[item] ?: (full[item] ?: 0)
-      avail[item] = numb - 1
-      if (numb > 0) { matches += 1 }
+      val have = left[item] ?: (inB[item] ?: 0)
+      if (have > 0) { common += 1 }
+      left[item] = have - 1
     }
-    return __diffRatio(matches, a.size + b.size)
+    return __diffRatio(common, a.size + b.size)
   }
 
   // At least the quick ratio, from the sizes alone.
   fun realQuickRatio() : float => __diffRatio(Math.min(a.size, b.size), a.size + b.size)
 }
 
-internal fun __diffRatio(matches : int, length : int) : float => length > 0 ? 2.0 * matches.toFloat() / length.toFloat() : 1.0
+// 2 × alike / all, and 1 where there is nothing at all.
+internal fun __diffRatio(alike : int, all : int) : float => all > 0 ? 2.0 * alike.toFloat() / all.toFloat() : 1.0
 
 // Lines compared and written out as difflib writes them, and close matches among strings.
 class Diff {
   static {
     // The best `count` of `possibilities` alike enough to `word` (a ratio of `cutoff` or more),
-    // the most alike first, as difflib's get_close_matches finds them.
+    // the most alike first, as difflib's get_close_matches finds them (of those as alike, the one
+    // later in the order of strings first).
     //   Diff.closeMatches("appel", ["ape", "apple", "peach", "puppy"])   // [apple, ape]
     fun closeMatches(word : string, possibilities : view List<string>, count : int = 3, cutoff : float = 0.6) : List<string> {
       if (count <= 0) { throw IllegalArgumentException("closeMatches(): count must be above 0, not $count") }
       if (!(cutoff >= 0.0 and cutoff <= 1.0)) { throw IllegalArgumentException("closeMatches(): cutoff must be from 0 to 1, not $cutoff") }
-      val scored : List<Pair<float, string>> = []
+      val alike : List<Pair<float, string>> = []
       val m = SequenceMatcher<char>([], word.toList())
-      for x in possibilities {
-        m.setA(x.toList())
-        if (m.realQuickRatio() >= cutoff and m.quickRatio() >= cutoff and m.ratio() >= cutoff) { scored.add(Pair(m.ratio(), x)) }
+      for candidate in possibilities {
+        m.setA(candidate.toList())
+        // The cheap bounds first: each is at least the ratio.
+        if (m.realQuickRatio() < cutoff or m.quickRatio() < cutoff) { continue }
+        val r = m.ratio()
+        if (r >= cutoff) { alike.add(Pair(r, candidate)) }
       }
-      scored.sortWith { p, q -> p.first != q.first ? (q.first > p.first ? 1 : -1) : q.second.compareTo(p.second) }
-      return scored[..<Math.min(count, scored.size)].map { it.second }
+      alike.sortWith { p, q -> p.first != q.first ? (p.first > q.first ? -1 : 1) : q.second.compareTo(p.second) }
+      return alike[..<Math.min(count, alike.size)].map { it.second }
     }
 
     // Whether a line is junk to ndiff by default: blank, or a lone #.
@@ -311,13 +353,12 @@ class Diff {
     fun lines(a : view List<string>, b : view List<string>, lineJunk : ((string) -> bool)? = null,
               charJunk : ((char) -> bool)? = Diff.isCharacterJunk) : List<string> {
       val out : List<string> = []
-      val cruncher = SequenceMatcher<string>(a, b, lineJunk)
-      for c in cruncher.opcodes() {
-        when (c.tag) {
-          DiffTag.replace -> __diffFancyReplace(out, a, c.aFrom, c.aTo, b, c.bFrom, c.bTo, charJunk)
-          DiffTag.delete -> __diffDump(out, "-", a, c.aFrom, c.aTo)
-          DiffTag.insert -> __diffDump(out, "+", b, c.bFrom, c.bTo)
-          else -> __diffDump(out, " ", a, c.aFrom, c.aTo)
+      for step in SequenceMatcher<string>(a, b, lineJunk).opcodes() {
+        when (step.tag) {
+          DiffTag.replace -> __diffPairUp(out, a, step.aFrom, step.aTo, b, step.bFrom, step.bTo, charJunk)
+          DiffTag.delete -> __diffLines(out, "- ", a, step.aFrom, step.aTo)
+          DiffTag.insert -> __diffLines(out, "+ ", b, step.bFrom, step.bTo)
+          else -> __diffLines(out, "  ", a, step.aFrom, step.aTo)
         }
       }
       return out
@@ -330,50 +371,53 @@ class Diff {
     fun unified(a : view List<string>, b : view List<string>, fromFile : string = "", toFile : string = "", fromDate : string = "",
                 toDate : string = "", context : int = 3, lineEnd : string = "\n") : List<string> {
       val out : List<string> = []
-      for group in SequenceMatcher<string>(a, b).groupedOpcodes(context) {
+      for hunk in SequenceMatcher<string>(a, b).groupedOpcodes(context) {
         if (out.isEmpty()) {
-          out.add("--- $fromFile${fromDate.isEmpty() ? "" : "\t" + fromDate}$lineEnd")
-          out.add("+++ $toFile${toDate.isEmpty() ? "" : "\t" + toDate}$lineEnd")
+          out.add("--- " + __diffHead(fromFile, fromDate) + lineEnd)
+          out.add("+++ " + __diffHead(toFile, toDate) + lineEnd)
         }
-        val first = group[0]
-        val last = group[group.size - 1]
+        val first = hunk[0]
+        val last = hunk[hunk.size - 1]
         out.add("@@ -${__diffUnifiedRange(first.aFrom, last.aTo)} +${__diffUnifiedRange(first.bFrom, last.bTo)} @@$lineEnd")
-        for c in group {
-          if (c.tag == DiffTag.equal) {
-            for line in a[c.aFrom ..< c.aTo] { out.add(" " + line) }
-            continue
+        for step in hunk {
+          if (step.tag == DiffTag.equal) {
+            __diffLines(out, " ", a, step.aFrom, step.aTo)
+          } else {
+            __diffLines(out, "-", a, step.aFrom, step.aTo)
+            __diffLines(out, "+", b, step.bFrom, step.bTo)
           }
-          if (c.tag == DiffTag.replace or c.tag == DiffTag.delete) { for line in a[c.aFrom ..< c.aTo] { out.add("-" + line) } }
-          if (c.tag == DiffTag.replace or c.tag == DiffTag.insert) { for line in b[c.bFrom ..< c.bTo] { out.add("+" + line) } }
         }
       }
       return out
     }
 
-    // The lines of a context diff from `a` to `b` (diff -c, difflib's context_diff).
+    // The lines of a context diff from `a` to `b` (diff -c, difflib's context_diff): each hunk's
+    // lines of a under its *** line and of b under its --- line, each side left out where it has
+    // no change; "! " marks a line replaced, "- " one deleted, "+ " one inserted.
     fun context(a : view List<string>, b : view List<string>, fromFile : string = "", toFile : string = "", fromDate : string = "",
                 toDate : string = "", context : int = 3, lineEnd : string = "\n") : List<string> {
       val out : List<string> = []
-      fun prefix(tag : DiffTag) : string => tag == DiffTag.insert ? "+ " : tag == DiffTag.delete ? "- " : tag == DiffTag.replace ? "! " : "  "
-      for group in SequenceMatcher<string>(a, b).groupedOpcodes(context) {
+      fun mark(tag : DiffTag) : string => when (tag) {
+        DiffTag.replace -> "! "
+        DiffTag.delete -> "- "
+        DiffTag.insert -> "+ "
+        else -> "  "
+      }
+      for hunk in SequenceMatcher<string>(a, b).groupedOpcodes(context) {
         if (out.isEmpty()) {
-          out.add("*** $fromFile${fromDate.isEmpty() ? "" : "\t" + fromDate}$lineEnd")
-          out.add("--- $toFile${toDate.isEmpty() ? "" : "\t" + toDate}$lineEnd")
+          out.add("*** " + __diffHead(fromFile, fromDate) + lineEnd)
+          out.add("--- " + __diffHead(toFile, toDate) + lineEnd)
         }
-        val first = group[0]
-        val last = group[group.size - 1]
+        val first = hunk[0]
+        val last = hunk[hunk.size - 1]
         out.add("***************$lineEnd")
         out.add("*** ${__diffContextRange(first.aFrom, last.aTo)} ****$lineEnd")
-        if (group.any { it.tag == DiffTag.replace or it.tag == DiffTag.delete }) {
-          for c in group {
-            if (c.tag != DiffTag.insert) { for line in a[c.aFrom ..< c.aTo] { out.add(prefix(c.tag) + line) } }
-          }
+        if (hunk.any { it.tag == DiffTag.replace or it.tag == DiffTag.delete }) {
+          for step in hunk { if (step.tag != DiffTag.insert) { __diffLines(out, mark(step.tag), a, step.aFrom, step.aTo) } }
         }
         out.add("--- ${__diffContextRange(first.bFrom, last.bTo)} ----$lineEnd")
-        if (group.any { it.tag == DiffTag.replace or it.tag == DiffTag.insert }) {
-          for c in group {
-            if (c.tag != DiffTag.delete) { for line in b[c.bFrom ..< c.bTo] { out.add(prefix(c.tag) + line) } }
-          }
+        if (hunk.any { it.tag == DiffTag.replace or it.tag == DiffTag.insert }) {
+          for step in hunk { if (step.tag != DiffTag.delete) { __diffLines(out, mark(step.tag), b, step.bFrom, step.bTo) } }
         }
       }
       return out
@@ -382,131 +426,140 @@ class Diff {
     // One of the two sequences `lines` (ndiff's) was made from: 1 the first, 2 the second.
     fun restore(delta : view List<string>, which : int) : List<string> {
       if (which != 1 and which != 2) { throw IllegalArgumentException("restore(): which must be 1 or 2, not $which") }
-      val tag = which == 1 ? "- " : "+ "
+      val own = which == 1 ? "- " : "+ "
       val out : List<string> = []
       for line in delta {
-        val head = line.size >= 2 ? line[..<2] : line
-        if (head == "  " or head == tag) { out.add(line[2..]) }
+        if (line.startsWith("  ") or line.startsWith(own)) { out.add(line[2..]) }
       }
       return out
     }
   }
 }
 
-internal fun __diffDump(out : List<string>, tag : string, x : view List<string>, from : int, to : int) {
-  for i in from ..< to { out.add("$tag ${x[i]}") }
+// A ---, +++ or *** line's file name, with its date after a tab where there is one.
+internal fun __diffHead(file : string, date : string) : string => date.isEmpty() ? file : file + "\t" + date
+
+// x[from ..< to], each line after `mark`.
+internal fun __diffLines(out : List<string>, mark : string, x : view List<string>, from : int, to : int) {
+  for i in from ..< to { out.add(mark + x[i]) }
 }
 
-internal fun __diffPlainReplace(out : List<string>, a : view List<string>, alo : int, ahi : int, b : view List<string>, blo : int, bhi : int) {
-  if (bhi - blo < ahi - alo) {
-    __diffDump(out, "+", b, blo, bhi)
-    __diffDump(out, "-", a, alo, ahi)
+// Lines of a with no partner in b and b's with none in a, between pairs: the side with fewer
+// lines first (b's where it has fewer, else a's), or the one side there is.
+internal fun __diffUnpaired(out : List<string>, a : view List<string>, aFrom : int, aTo : int, b : view List<string>, bFrom : int, bTo : int) {
+  if (bTo - bFrom < aTo - aFrom and bFrom < bTo) {
+    __diffLines(out, "+ ", b, bFrom, bTo)
+    __diffLines(out, "- ", a, aFrom, aTo)
   } else {
-    __diffDump(out, "-", a, alo, ahi)
-    __diffDump(out, "+", b, blo, bhi)
+    __diffLines(out, "- ", a, aFrom, aTo)
+    __diffLines(out, "+ ", b, bFrom, bTo)
   }
 }
 
-internal fun __diffFancyHelper(out : List<string>, a : view List<string>, alo : int, ahi : int, b : view List<string>, blo : int, bhi : int,
-                               charJunk : ((char) -> bool)?) {
-  if (alo < ahi) {
-    if (blo < bhi) { __diffPlainReplace(out, a, alo, ahi, b, blo, bhi) } else { __diffDump(out, "-", a, alo, ahi) }
-  } else if (blo < bhi) {
-    __diffDump(out, "+", b, blo, bhi)
-  }
-}
-
-// Lines replaced by lines: each line of b paired with the most alike line of a near its place
-// (a ratio above 0.75), the pair marked character by character; the rest plainly.
-internal fun __diffFancyReplace(out : List<string>, a : view List<string>, alo : int, ahi : int, b : view List<string>, blo : int, bhi : int,
-                                charJunk : ((char) -> bool)?) {
-  val cutoff = 0.74999
-  val window = 10
-  val cruncher = SequenceMatcher<char>([], [], charJunk)
-  var bestI = -1
-  var bestJ = -1
-  var dumpI = alo
-  var dumpJ = blo
-  for j in blo ..< bhi {
-    cruncher.setB(b[j].toList())
-    val aequiv = alo + (j - blo)
-    val from = Math.max(aequiv - window, dumpI)
-    val to = Math.min(aequiv + window + 1, ahi)
-    if (from >= to) { break }
-    var bestRatio = cutoff
-    for i in from ..< to {
-      cruncher.setA(a[i].toList())
-      if (cruncher.realQuickRatio() > bestRatio and cruncher.quickRatio() > bestRatio and cruncher.ratio() > bestRatio) {
-        bestI = i
-        bestJ = j
-        bestRatio = cruncher.ratio()
-      }
+// Lines of a replaced by lines of b, as ndiff writes them. Each line of b in turn looks for a
+// partner among the lines of a near its own place (10 either side, and after the last partner):
+// the most alike of them, by a ratio above 0.75 (the first of those as alike). A pair is written
+// out as one line changed, with the marks under it; the lines between pairs, plainly.
+internal fun __diffPairUp(out : List<string>, a : view List<string>, aFrom : int, aTo : int, b : view List<string>, bFrom : int, bTo : int,
+                          charJunk : ((char) -> bool)?) {
+  val chars = SequenceMatcher<char>([], [], charJunk)
+  // Past the last pair: what is not yet written of each.
+  var aNext = aFrom
+  var bNext = bFrom
+  var bLast : string? = null
+  for j in bFrom ..< bTo {
+    // (b's line taken in first, its characters' junk asked, as difflib does, even where no line
+    // of a is left to look at; but not again for the same line of one character under U+0100
+    // or none, which CPython keeps as one object, so that its matcher sees it has it already.)
+    if (!(bLast != null and b[j] == bLast!! and b[j].size <= 1 and (b[j].size == 0 or b[j][0].code < 256))) {
+      chars.setB(b[j].toList())
     }
-    if (bestI < 0) { continue }
-    __diffFancyHelper(out, a, dumpI, bestI, b, dumpJ, bestJ, charJunk)
-    val aelt = a[bestI]
-    val belt = b[bestJ]
-    if (aelt != belt) {
-      val atags = StringBuilder()
-      val btags = StringBuilder()
-      cruncher.setSequences(aelt.toList(), belt.toList())
-      for c in cruncher.opcodes() {
-        val la = c.aTo - c.aFrom
-        val lb = c.bTo - c.bFrom
-        when (c.tag) {
-          DiffTag.replace -> {
-            atags.append("^".repeat(la))
-            btags.append("^".repeat(lb))
-          }
-          DiffTag.delete -> atags.append("-".repeat(la))
-          DiffTag.insert -> btags.append("+".repeat(lb))
-          else -> {
-            atags.append(" ".repeat(la))
-            btags.append(" ".repeat(lb))
-          }
+    bLast = b[j]
+    val near = aFrom + (j - bFrom)
+    val lookFrom = Math.max(near - 10, aNext)
+    val lookTo = Math.min(near + 11, aTo)
+    if (lookFrom >= lookTo) { break }
+    var partner = -1
+    var best = 0.74999
+    for i in lookFrom ..< lookTo {
+      chars.setA(a[i].toList())
+      if (chars.realQuickRatio() > best and chars.quickRatio() > best) {
+        val r = chars.ratio()
+        if (r > best) {
+          partner = i
+          best = r
         }
       }
-      val at = __diffKeepSpaces(aelt, atags.toString()).trimEnd()
-      val bt = __diffKeepSpaces(belt, btags.toString()).trimEnd()
-      out.add("- " + aelt)
-      if (at.isNotEmpty()) { out.add("? $at\n") }
-      out.add("+ " + belt)
-      if (bt.isNotEmpty()) { out.add("? $bt\n") }
-    } else {
-      out.add("  " + aelt)
     }
-    dumpI = bestI + 1
-    dumpJ = bestJ + 1
-    bestI = -1
-    bestJ = -1
+    if (partner < 0) { continue }
+    __diffUnpaired(out, a, aNext, partner, b, bNext, j)
+    __diffPair(out, a[partner], b[j], chars)
+    aNext = partner + 1
+    bNext = j + 1
   }
-  __diffFancyHelper(out, a, dumpI, ahi, b, dumpJ, bhi, charJunk)
+  __diffUnpaired(out, a, aNext, aTo, b, bNext, bTo)
 }
 
-// The marks with the line's own white space (a tab stays a tab) under the parts alike.
-internal fun __diffKeepSpaces(s : string, tags : string) : string {
+// A line of a and its partner in b: "  " the line where they are the same, else "- " and "+ "
+// each with a "? " line of marks under what changed, where there are any. `chars` has b's line
+// as its second sequence.
+internal fun __diffPair(out : List<string>, aLine : string, bLine : string, chars : SequenceMatcher<char>) {
+  if (aLine == bLine) {
+    out.add("  " + aLine)
+    return
+  }
+  val aMarks = StringBuilder()
+  val bMarks = StringBuilder()
+  // (b's side is that line already: only a's is set, so that its junk is not asked again.)
+  chars.setA(aLine.toList())
+  for step in chars.opcodes() {
+    val aSize = step.aTo - step.aFrom
+    val bSize = step.bTo - step.bFrom
+    when (step.tag) {
+      DiffTag.replace -> {
+        aMarks.append("^".repeat(aSize))
+        bMarks.append("^".repeat(bSize))
+      }
+      DiffTag.delete -> aMarks.append("-".repeat(aSize))
+      DiffTag.insert -> bMarks.append("+".repeat(bSize))
+      else -> {
+        aMarks.append(" ".repeat(aSize))
+        bMarks.append(" ".repeat(bSize))
+      }
+    }
+  }
+  out.add("- " + aLine)
+  __diffMarksLine(out, aLine, aMarks.toString())
+  out.add("+ " + bLine)
+  __diffMarksLine(out, bLine, bMarks.toString())
+}
+
+// A "? " line of marks under `line`, where it has any: under what is alike, the line's own white
+// space (a tab stays a tab, so that the marks stand under their characters), and nothing after
+// the last mark.
+internal fun __diffMarksLine(out : List<string>, line : string, marks : string) {
   val sb = StringBuilder()
-  val n = Math.min(s.size, tags.size)
-  for i in 0 ..< n {
-    val c = s[i]
-    val t = tags[i]
-    sb.append(t == ' ' and c.isWhitespace() ? c : t)
+  for i in 0 ..< Math.min(line.size, marks.size) {
+    val c = line[i]
+    sb.append(marks[i] == ' ' and c.isWhitespace() ? c : marks[i])
   }
-  return sb.toString()
+  val shown = sb.toString().trimEnd()
+  if (shown.isNotEmpty()) { out.add("? " + shown + "\n") }
 }
 
-internal fun __diffUnifiedRange(start : int, stop : int) : string {
-  var beginning = start + 1
-  val length = stop - start
-  if (length == 1) { return "$beginning" }
-  if (length == 0) { beginning -= 1 }
-  return "$beginning,$length"
+// A unified diff's range: "start,length" from 1, the length left out where it is 1; an empty
+// range by the line before it.
+internal fun __diffUnifiedRange(from : int, to : int) : string {
+  val length = to - from
+  if (length == 1) { return "${from + 1}" }
+  return "${length == 0 ? from : from + 1},$length"
 }
 
-internal fun __diffContextRange(start : int, stop : int) : string {
-  var beginning = start + 1
-  val length = stop - start
-  if (length == 0) { beginning -= 1 }
-  if (length <= 1) { return "$beginning" }
-  return "$beginning,${beginning + length - 1}"
+// A context diff's range: "first,last" from 1, or one line's number; an empty range by the line
+// before it.
+internal fun __diffContextRange(from : int, to : int) : string {
+  val length = to - from
+  if (length == 0) { return "$from" }
+  if (length == 1) { return "${from + 1}" }
+  return "${from + 1},$to"
 }

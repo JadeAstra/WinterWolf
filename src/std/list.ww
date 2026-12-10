@@ -824,15 +824,17 @@ fun <T> __keepOnly(list : List<T>, kept : view List<T>) : bool {
 fun <T> List<T>.removeIf(predicate : (T) -> bool) : bool => this.removeAll(predicate)
 
 // -- A heap: a list whose least item comes first --
-// A list is a heap when no item is before its parent (the item at (i - 1) / 2): its first item is
-// then the least, by `comparator` (the items' own order where none is given; a reversed one makes
-// the greatest first). These keep a list a heap, and make the comparisons Python's heapq makes,
-// in the same order, so that a heap's items end up where Python's would (Snippy's heapq is them).
+// A list is a heap when no item is before the one above it (the item at i sits under the one at
+// (i - 1) / 2): its first item is then the least, by `comparator` (the items' own order where
+// none is given; a reversed one puts the greatest first). These keep a list a heap; each makes
+// the same comparisons as Python's heapq, in the same order, so that the items end up where
+// Python's would (Snippy's heapq is them): an item rises by comparing itself with the one above
+// it, and a hole sinks by comparing the two below it, the left one first.
 
 // Adds `item` to the heap.
 fun <T> List<T>.heapPush(item : T, comparator : (T, T) -> int = naturalOrder()) {
   this.add(item)
-  __heapSiftDown(this, 0, this.size - 1, comparator)
+  __heapRise(this, 0, this.size - 1, comparator)
 }
 
 // Takes the heap's first (least) item off it and gives it; a NoSuchElementException when it is
@@ -843,7 +845,7 @@ fun <T> List<T>.heapPop(comparator : (T, T) -> int = naturalOrder()) : T {
   if (this.size == 0) { return last }
   val least = this[0]
   this[0] = last
-  __heapSiftUp(this, 0, comparator)
+  __heapSink(this, 0, comparator)
   return least
 }
 
@@ -853,63 +855,56 @@ fun <T> List<T>.heapReplace(item : T, comparator : (T, T) -> int = naturalOrder(
   if (this.size == 0) { throw NoSuchElementException("heapReplace() of an empty list") }
   val least = this[0]
   this[0] = item
-  __heapSiftUp(this, 0, comparator)
+  __heapSink(this, 0, comparator)
   return least
 }
 
-// Adds `item` and takes the least item off, in one step: `item` itself where it is the least.
+// Adds `item` and takes the least item off, in one step: `item` itself where none is before it.
 fun <T> List<T>.heapPushPop(item : T, comparator : (T, T) -> int = naturalOrder()) : T {
-  if (this.size > 0 and comparator(this[0], item) < 0) {
-    val least = this[0]
-    this[0] = item
-    __heapSiftUp(this, 0, comparator)
-    return least
-  }
-  return item
+  if (this.isEmpty() or comparator(this[0], item) >= 0) { return item }
+  val least = this[0]
+  this[0] = item
+  __heapSink(this, 0, comparator)
+  return least
 }
 
-// Makes the list a heap, in place.
+// Makes the list a heap, in place: each item that has some below it, from the last such to the
+// first, sunk into the heap below it.
 fun <T> List<T>.heapify(comparator : (T, T) -> int = naturalOrder()) {
-  var i = this.size / 2 - 1
-  while (i >= 0) {
-    __heapSiftUp(this, i, comparator)
-    i -= 1
-  }
+  for at in (this.size / 2 - 1) downTo 0 { __heapSink(this, at, comparator) }
 }
 
-// The item at `pos` moved towards the root until its parent is not after it (heapq's _siftdown).
-fun <T> __heapSiftDown(heap : List<T>, start : int, from : int, comparator : (T, T) -> int) {
-  var pos = from
-  val item = heap[pos]
-  while (pos > start) {
-    val parentPos = (pos - 1) >> 1
-    val parent = heap[parentPos]
-    if (comparator(item, parent) < 0) {
-      heap[pos] = parent
-      pos = parentPos
-      continue
-    }
-    break
+// The item at `at` taken up past each item above it that it is before, no higher than `top`.
+fun <T> __heapRise(heap : List<T>, top : int, at : int, comparator : (T, T) -> int) {
+  val item = heap[at]
+  var hole = at
+  while (hole > top) {
+    val above = (hole - 1) / 2
+    if (comparator(item, heap[above]) >= 0) { break }
+    heap[hole] = heap[above]
+    hole = above
   }
-  heap[pos] = item
+  heap[hole] = item
 }
 
-// The lesser child moved up from `from` to a leaf, then the item that was at `from` put there
-// and moved back towards `from` (heapq's _siftup: fewer comparisons than stopping early).
-fun <T> __heapSiftUp(heap : List<T>, from : int, comparator : (T, T) -> int) {
-  val end = heap.size
-  var pos = from
-  val item = heap[pos]
-  var child = 2 * pos + 1
-  while (child < end) {
-    val right = child + 1
-    if (right < end and !(comparator(heap[child], heap[right]) < 0)) { child = right }
-    heap[pos] = heap[child]
-    pos = child
-    child = 2 * pos + 1
+// The item at `at` put where it belongs below it, Floyd's way: the place it leaves sinks to the
+// bottom, the lesser of the two below it (the right one, unless the left is before it) moved up
+// into it at each step, with no comparison with the item; then the item goes in at the bottom
+// and rises, no higher than `at`. An item put back at the top mostly belongs near the bottom, so
+// this compares less than stopping where it fits on the way down.
+fun <T> __heapSink(heap : List<T>, at : int, comparator : (T, T) -> int) {
+  val count = heap.size
+  val item = heap[at]
+  var hole = at
+  while (2 * hole + 1 < count) {
+    val left = 2 * hole + 1
+    val right = left + 1
+    val lesser = right < count and comparator(heap[left], heap[right]) >= 0 ? right : left
+    heap[hole] = heap[lesser]
+    hole = lesser
   }
-  heap[pos] = item
-  __heapSiftDown(heap, from, pos, comparator)
+  heap[hole] = item
+  __heapRise(heap, at, hole, comparator)
 }
 
 // -- A sorted list: where an item goes --

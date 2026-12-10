@@ -98,75 +98,87 @@ fun view List<float>.dot(other : view List<Number>) : float => __num.dot(this, o
 // The sum of the products of the items in turn: an int for ints, a float otherwise.
 fun <T : Number> view List<T>.dot(other : view List<Number>) : Number => __num.dot(this, other) as Number
 
-// The exact sum of the floats, rounded once to the nearest float, where sum() rounds at every
-// step (Python's math.fsum; Shewchuk's partials, as CPython works it out): [0.1] * 10 gives 1.0.
-// NaN where one is NaN, or where both infinities are there; an infinity where one is. An
-// ArithmeticException where a sum on the way passes the largest float though the floats are
-// finite (as Python's fsum raises OverflowError), the exact sum's own overflow among them.
+// The exact sum of the floats, rounded once to the nearest float (ties to even), where sum()
+// rounds at every step (Python's math.fsum): [0.1] * 10 gives 1.0. NaN where one is NaN, or where
+// both infinities are there; an infinity where one is. An ArithmeticException where the finite
+// floats' sum up to one of them is past the largest float (as Python's fsum raises
+// OverflowError), counted from after the last NaN or infinity.
 //   [0.1, 0.1, 0.1].exactSum()   // 0.30000000000000004 by sum(), 0.3 here
 fun view List<float>.exactSum() : float {
-  val partials : List<float> = []
-  var specialSum = 0.0
-  var infSum = 0.0
-  for xsave in this {
-    var x = xsave
-    var i = 0
-    for j in 0..<partials.size {
-      var y = partials[j]
-      if (Math.abs(x) < Math.abs(y)) {
-        val t = x
-        x = y
-        y = t
+  // The finite floats' sum so far, exactly, as floats no two of which share a bit position,
+  // smallest first (Shewchuk's expansions, 1997): a float is carried up through them, each
+  // addition's rounding error kept in its place.
+  val parts : List<float> = []
+  var nan = false
+  var plusInf = false
+  var minusInf = false
+  for v in this {
+    var carry = v
+    var kept = 0
+    for k in 0..<parts.size {
+      // carry + parts[k], and what the float nearest it leaves out, exactly (Dekker's fast
+      // two-sum, the larger of the two first).
+      var large = carry
+      var small = parts[k]
+      if (Math.abs(large) < Math.abs(small)) {
+        large = small
+        small = carry
       }
-      val hi = x + y
-      val yr = hi - x
-      val lo = y - yr
-      if (lo != 0.0) {
-        partials[i] = lo
-        i += 1
+      val sum = large + small
+      val err = small - (sum - large)
+      if (err != 0.0) {
+        parts[kept] = err
+        kept += 1
       }
-      x = hi
+      carry = sum
     }
-    var n = i
-    if (x != 0.0) {
-      if (x.isNaN() or x.isInfinite()) {
-        // From a NaN or an infinity among the floats, or from a sum that overflowed.
-        if (!xsave.isNaN() and !xsave.isInfinite()) { throw ArithmeticException("a sum on the way passed the largest float") }
-        if (xsave.isInfinite()) { infSum += xsave }
-        specialSum += xsave
-        n = 0
-      } else {
-        if (n < partials.size) { partials[n] = x } else { partials.add(x) }
-        n += 1
-      }
+    if (!carry.isFinite()) {
+      if (v.isFinite()) { throw ArithmeticException("a sum on the way passed the largest float") }
+      // A NaN or an infinity: noted, and the finite floats' sum begun again after it (as Python's
+      // fsum does: it is only that sum that can pass the largest float).
+      if (v.isNaN()) { nan = true } else if (v > 0.0) { plusInf = true } else { minusInf = true }
+      parts.clear()
+      continue
     }
-    while (partials.size > n) { partials.removeAt(partials.size - 1) }
+    // The carry above the errors kept, in place; the parts past them gone.
+    if (carry != 0.0) {
+      if (kept < parts.size) { parts[kept] = carry } else { parts.add(carry) }
+      kept += 1
+    }
+    while (parts.size > kept) { parts.removeAt(parts.size - 1) }
   }
-  if (specialSum != 0.0) { return infSum.isNaN() ? infSum : specialSum }
-  var hi = 0.0
-  var n = partials.size
-  if (n > 0) {
-    n -= 1
-    hi = partials[n]
-    var lo = 0.0
-    while (n > 0) {
-      val x = hi
-      n -= 1
-      val y = partials[n]
-      hi = x + y
-      val yr = hi - x
-      lo = y - yr
-      if (lo != 0.0) { break }
-    }
-    // A half-way case rounded as it would be with the rest of the partials, to even.
-    if (n > 0 and ((lo < 0.0 and partials[n - 1] < 0.0) or (lo > 0.0 and partials[n - 1] > 0.0))) {
-      val y = lo * 2.0
-      val x = hi + y
-      val yr = x - hi
-      if (y == yr) { hi = x }
+  if (plusInf and minusInf or nan) { return 0.0 / 0.0 }
+  if (plusInf) { return 1.0 / 0.0 }
+  if (minusInf) { return -1.0 / 0.0 }
+  return __roundParts(parts)
+}
+
+// Floats with no bit position in common, smallest first, added and rounded once. From the top
+// down, the sum stays exact until an addition leaves something out; that addition's float is the
+// answer, unless what it left out is exactly half the gap to the next float and the parts below,
+// which are smaller than any bit of it, lean the same way: then the true sum is past the half
+// way, and the next float over is the answer.
+internal fun __roundParts(parts : view List<float>) : float {
+  if (parts.isEmpty()) { return 0.0 }
+  var k = parts.size - 1
+  var total = parts[k]
+  while (k > 0) {
+    k -= 1
+    val part = parts[k]
+    val sum = total + part
+    val partIn = sum - total
+    val left = (total - (sum - partIn)) + (part - partIn)
+    total = sum
+    if (left != 0.0) {
+      // The parts below k, if any, have the sign of the largest of them.
+      if (k > 0 and (left > 0.0) == (parts[k - 1] > 0.0)) {
+        val over = total + 2.0 * left
+        if (over - total == 2.0 * left) { return over }
+      }
+      return total
     }
   }
-  return hi
+  return total
 }
 
 // The exact sum of the products of the items in turn, rounded once to the nearest float, where

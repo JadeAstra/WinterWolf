@@ -1,7 +1,7 @@
 // heapq, as CPython 3.14's: the heap functions its C module _heapq has (the max ones new in
 // 3.14) are WinterWolf's list heap (heapPush and the rest, std list.ww), given Python's < (the
 // max ones the other way round), which compares as CPython's does, one comparison at a time in
-// the same order; nsmallest, nlargest and merge as heapq.py has them, step for step, ties and all.
+// the same order; nsmallest, nlargest and merge make the comparisons CPython's do, ties and all.
 
 // Python's <, as the order a heap of Python values keeps: the least first.
 internal val __pyHeapLess : (any?, any?) -> int = { a, b -> pyLtB(a, b) ? -1 : 1 }
@@ -39,117 +39,140 @@ internal fun __pyHeapReplace(h : List<any?>, item : any?, order : (any?, any?) -
   return h.heapReplace(item, order)
 }
 
-// nsmallest and nlargest, as heapq.py: n of 1 is min or max; n at least the length, sorted;
-// otherwise a heap of n (the other way round), each item with its order so that equal ones keep
-// theirs, and with its key where there is one.
+// nsmallest(n, iterable, key=None) and nlargest: the n least (greatest) items, in order, as
+// sorted(iterable, key=key)[:n] gives them (reverse=True for nlargest), equal ones in the order
+// they came. Where n is 1, min() or max(); where the iterable's length is known and n is at least
+// that, sorted() itself. Otherwise one pass that keeps the n best seen so far in a heap with the
+// worst of them on top, each further item compared with that one only and put in its place where
+// it is better; the n kept then sorted. Each kept item goes with its number in the order (the
+// first n counting 0, 1, 2... for nsmallest, 0, -1, -2... for nlargest, as later ones go on
+// counting), so that two equal ones are told apart by it and never compared themselves, and with
+// its key first where there is one: (item, number) or (key, number, item), Python tuples compared
+// as CPython's are. The comparisons are then those of CPython's.
 internal fun __pyNBest(a : view PyArgs, largest : bool) : any? {
   val name = largest ? "nlargest" : "nsmallest"
   a.only(["n", "iterable", "key"])
-  val n = a.pos.isNotEmpty() ? a.pos[0] : a.get("n", pyUnbound)
-  val iterable = a.pos.size > 1 ? a.pos[1] : a.get("iterable", pyUnbound)
   if (a.pos.size > 3) { throw pyTypeError("$name() takes from 2 to 3 positional arguments but ${a.pos.size} were given") }
+  val n = a.pos.size > 0 ? a.pos[0] : a.get("n", pyUnbound)
+  val iterable = a.pos.size > 1 ? a.pos[1] : a.get("iterable", pyUnbound)
   if (n === pyUnbound and iterable === pyUnbound) { throw pyTypeError("$name() missing 2 required positional arguments: 'n' and 'iterable'") }
-  if (n === pyUnbound) { throw pyTypeError("$name() missing 1 required positional argument: 'n'") }
-  if (iterable === pyUnbound) { throw pyTypeError("$name() missing 1 required positional argument: 'iterable'") }
+  if (n === pyUnbound or iterable === pyUnbound) {
+    throw pyTypeError("$name() missing 1 required positional argument: '${n === pyUnbound ? "n" : "iterable"}'")
+  }
   val key = a.pos.size > 2 ? a.pos[2] : a.get("key", null)
+
   if (pyEqB(n, 1)) {
-    val sentinel = PyObject(pyObjectType)
-    val result = pyCallKw(pyBuiltin(largest ? "max" : "min"), [pyIter(iterable), sentinel, key], ["default", "key"])
-    return result === sentinel ? pyNewList([]) : pyNewList([result])
+    val none = PyObject(pyObjectType)
+    val best = pyCallKw(pyBuiltin(largest ? "max" : "min"), [pyIter(iterable), none, key], ["default", "key"])
+    return pyNewList(best === none ? [] : [best])
   }
-  var size = -1
-  try {
-    size = pyLength(iterable)
-  } catch (e : PyError) {
-    if (!e.exc.cls.isSubtype(pyTypeErrorType) and !e.exc.cls.isSubtype(pyAttributeErrorType)) { throw e }
-  }
-  if (size >= 0 and pyGeB(n, size)) {
+  val known = __pyLengthIfKnown(iterable)
+  if (known >= 0 and pyGeB(n, known)) {
     val all = pyCallKw(pyBuiltin("sorted"), [iterable, key, largest], ["key", "reverse"])
     return pyGetItem(all, PySlice(null, n, null))
   }
-  val count = pyIndex(n)
-  val it = pyIter(iterable)
-  // The first n, numbered 0, 1, 2... (nsmallest) or 0, -1, -2... (nlargest), as heapq.py's zip.
-  val result : List<any?> = []
-  var i = 0
-  while (i < count) {
-    val elem = pyNext(it)
-    if (elem === pyEnd) { break }
-    val order = largest ? -i : i
-    result.add(key == null ? PyTuple([elem, order]) : PyTuple([pyCall1(key, elem), order, elem]))
-    i += 1
+
+  val want = pyIndex(n)
+  val items = pyIter(iterable)
+  val step = largest ? -1 : 1
+  // An item with its number (and its key, where there is one), and the item back from that.
+  val entry = { item : any?, k : any?, number : int -> key == null ? PyTuple([item, number]) : PyTuple([k, number, item]) }
+  val kept : List<any?> = []
+  var number = 0
+  while (kept.size < want) {
+    val item = pyNext(items)
+    if (item === pyEnd) { break }
+    kept.add(entry(item, key == null ? null : pyCall1(key, item), number))
+    number += step
   }
-  if (result.isEmpty()) { return result }
-  // nsmallest keeps a max heap of them (its greatest at the top, the first to go), nlargest a min heap.
-  val keep = largest ? __pyHeapLess : __pyHeapMore
-  result.heapify(keep)
-  var top = (result[0] as PyTuple).items[0]
-  var order = largest ? -count : count
+  if (kept.isEmpty()) { return pyNewList([]) }
+  // The worst kept on top: the greatest for nsmallest, the least for nlargest.
+  val worstFirst = largest ? __pyHeapLess : __pyHeapMore
+  kept.heapify(worstFirst)
+  var worst = (kept[0] as PyTuple).items[0]
   while (true) {
-    val elem = pyNext(it)
-    if (elem === pyEnd) { break }
-    val k = key == null ? elem : pyCall1(key, elem)
-    if (largest ? pyLtB(top, k) : pyLtB(k, top)) {
-      result.heapReplace(key == null ? PyTuple([elem, order]) : PyTuple([k, order, elem]), keep)
-      top = (result[0] as PyTuple).items[0]
-      order += largest ? -1 : 1
+    val item = pyNext(items)
+    if (item === pyEnd) { break }
+    val k = key == null ? item : pyCall1(key, item)
+    val better = largest ? pyLtB(worst, k) : pyLtB(k, worst)
+    if (better) {
+      kept.heapReplace(entry(item, k, number), worstFirst)
+      worst = (kept[0] as PyTuple).items[0]
+      number += step
     }
   }
-  pySortList(result, null, largest)
-  return pyNewList(result.map { (it as PyTuple).items[key == null ? 0 : 2] })
+  pySortList(kept, null, largest)
+  val itemAt = key == null ? 0 : 2
+  return pyNewList(kept.map { (it as PyTuple).items[itemAt] })
 }
 
-// merge(*iterables, key=None, reverse=False), as heapq.py's generator: a heap of each iterator's
-// next item, the least (or greatest) given each time and its iterator's next put in its place; the
-// last iterator left given from to its end.
-class PyHeapMerge(iterables : view List<any?>, val key : any?, val reverse : bool) : PyIterator() {
-  // Each entry, a Python list as heapq.py's: [item, order, iterator] or [key, order, item, iterator].
-  val heap : List<any?> = []
-  var advance = false
-  var tail : any? = null
-  val keep : (any?, any?) -> int = reverse ? __pyHeapMore : __pyHeapLess
-  init {
-    val direction = reverse ? -1 : 1
-    var order = 0
-    for iterable in iterables {
-      val it = pyIter(iterable)
-      val first = pyNext(it)
-      if (first !== pyEnd) {
-        heap.add(pyNewList(key == null ? [first, order * direction, it] : [pyCall1(key, first), order * direction, first, it]))
-      }
-      order += 1
-    }
-    heap.heapify(keep)
+// len(x) where x has one, else -1 (as heapq's nsmallest asks: a TypeError or an AttributeError
+// from len() means it has none; any other error goes on).
+internal fun __pyLengthIfKnown(x : any?) : int {
+  try {
+    return pyLength(x)
+  } catch (e : PyError) {
+    if (e.exc.cls.isSubtype(pyTypeErrorType) or e.exc.cls.isSubtype(pyAttributeErrorType)) { return -1 }
+    throw e
   }
+}
+
+// merge(*iterables, key=None, reverse=False): sorted inputs given out as one sorted stream, a
+// generator. A heap holds, for each input not yet at its end, its next item with the input's
+// number (going down for reverse, so that equal items come from the earlier input first) and the
+// input itself: [item, number, input] or [key, number, item, input], Python lists compared as
+// CPython's are. The top one is given out; when the next is asked for, its input moves on and
+// its entry is put back (or dropped at the input's end). Once one input is left, the rest comes
+// straight from it.
+class PyHeapMerge(iterables : view List<any?>, val key : any?, val reverse : bool) : PyIterator() {
+  val heap : List<any?> = []
+  val order : (any?, any?) -> int = reverse ? __pyHeapMore : __pyHeapLess
+  // Whether the top entry's item has been given out, and its input must move on first.
+  var given = false
+  // The one input left, once only one is.
+  var last : any? = null
+  init {
+    val step = reverse ? -1 : 1
+    for (i, iterable) in iterables.withIndex() {
+      val input = pyIter(iterable)
+      val first = pyNext(input)
+      if (first !== pyEnd) { heap.add(pyNewList(__entry(first, i * step, input))) }
+    }
+    heap.heapify(order)
+  }
+  private fun __entry(item : any?, number : int, input : any?) : List<any?> =>
+    key == null ? [item, number, input] : [pyCall1(key, item), number, item, input]
+
   override fun pyType() : PyType => pyGeneratorType
   override fun next() : any? {
-    if (tail != null) { return pyNext(tail) }
-    if (advance) {
-      advance = false
-      val s = heap[0] as open List<any?>
-      val v = pyNext(s[s.size - 1])
-      if (v === pyEnd) {
-        heap.heapPop(keep)
+    if (last != null) { return pyNext(last) }
+    if (given) {
+      given = false
+      val top = heap[0] as open List<any?>
+      val following = pyNext(top[top.size - 1])
+      if (following === pyEnd) {
+        heap.heapPop(order)
       } else {
+        // The entry kept, its item and key the input's next.
         if (key == null) {
-          s[0] = v
+          top[0] = following
         } else {
-          s[0] = pyCall1(key, v)
-          s[2] = v
+          top[0] = pyCall1(key, following)
+          top[2] = following
         }
-        heap.heapReplace(s, keep)
+        heap.heapReplace(top, order)
       }
     }
     if (heap.isEmpty()) { return pyEnd }
-    val s = heap[0] as List<any?>
-    val value = s[key == null ? 0 : 2]
-    if (heap.size > 1) {
-      advance = true
-    } else {
+    val top = heap[0] as List<any?>
+    val item = top[key == null ? 0 : 2]
+    if (heap.size == 1) {
+      last = top[top.size - 1]
       heap.clear()
-      tail = s[s.size - 1]
+    } else {
+      given = true
     }
-    return value
+    return item
   }
 }
 
