@@ -1,0 +1,250 @@
+// DNS messages (the sandbox DNS plan, part 1): real name servers' answers read, written again and
+// read back the same; every kind of record written as JadesDomain reads it (tools/dns/check.sh
+// compares the two both ways: each line below that a real answer gives is JadesDomain's too);
+// names with their escapes; and what is not a message refused, never read past.
+
+// Answers real servers gave (tools/dns/capture.py, 2026-12-10, through the system's resolver).
+val captured = [
+  "876f8180000100050000000105676d61696c03636f6d00000f0001c00c000f0001000004970020001404616c74320d676d61696c2d736d74702d696e016c06676f6f676c65c012c00c000f00010000049700040005c02ec00c000f0001000004970009001e04616c7433c02ec00c000f0001000004970009000a04616c7431c02ec00c000f0001000004970009002804616c7434c02e00002904d0000000000000",   // gmail.com 15
+  "5bcf818000010001000000010469657466036f72670000060001c00c00060001000007080032046a696c6c026e730a636c6f7564666c61726503636f6d0003646e73c02e9062c05a000027100000096000093a80000007080000291000000000000000",   // ietf.org 6
+  "68a3818000010002000000010469657466036f72670000020001c00c00020001000151800018046a696c6c026e730a636c6f7564666c61726503636f6d00c00c00020001000151800006036b656ec02b00002904d0000000000000",   // ietf.org 2
+  "7fc68180000100010000000106676f6f676c6503636f6d0001010001c00c0101000100015180000f00056973737565706b692e676f6f670000291000000000000000",   // google.com 257
+  "757f81800001000100000001065f696d617073045f74637005676d61696c03636f6d0000210001c00c002100010001517a00160005000003e104696d617005676d61696c03636f6d0000002904d0000000000000",   // _imaps._tcp.gmail.com 33
+  "a6b081800001000100000001013801380138013807696e2d61646472046172706100000c0001c00c000c000100012789000c03646e7306676f6f676c650000002904d0000000000000",   // 8.8.8.8.in-addr.arpa 12
+  "8c3581800001000200000001037777770667697468756203636f6d0000010001c00c0005000100000220000c0667697468756203636f6d00c02c000100010000001e00048c52720400002904d0000000000000",   // www.github.com 1
+  "f7e3818000010002000000010469657466036f726700001c0001c00c001c000100000126001026064700000000000000000068102d63c00c001c000100000126001026064700000000000000000068102c6300002904d0000000000000",   // ietf.org 28
+  "9b2681800001000200000001035f3235045f746370046d61696c0469657466036f72670000340001c00c0034000100000126002303010138a88126a15ae8e643ce9447c3ce9a874ea0e05255d07ee12227809edbe5c7f1c00c002e000100000126005c00340d050000012c6b1c62396b19a31986c90469657466036f726700f4416cb288dba44431fee66444b3e3679835d24f5600172528a190702d231e0e1cc63708ebc3d633f144358f6accb04da77a69b50c05aeb14c76908a356b76bd0000291000000080000000",   // _25._tcp.mail.ietf.org 52
+  "186d818000010003000000010469657466036f72670000300001c00c0030000100000e1000440101030d99db2cc14cabdc33d6d77da63a2f15f71112584f234e8d1dc428e39e8a4a97e1aa271a555dc90701e17e2a4c4b6f120b7c32d44f4ac02bd894cf2d4be7778a19c00c0030000100000e1000440100030da09311112cf9138818cd2feae970ebbd4d6a30f6088c25b325a39abbc5cd1197aa098283e5aaf421177c2aa5d714992a9957d1bcc18f98cd71f1f1806b65e148c00c002e000100000e10005c00300d0200000e106b5046816affdb0109430469657466036f726700397c4627d3098ad04122bca7edada695b84943f9648499db04ad8cbdf89cc61538b6fd21982f0438b35075f00fce14bf8c2d8b8230cf1aa4c2b5ab682ec243f800002904d0000080000000",   // ietf.org 48
+  "a321818300010000000000010b6e6f6e6578697374656e74076578616d706c65000001000100002904d0000000000000",   // nonexistent.example 1
+  "0614818000010001000000010977696b697065646961036f72670000010001c00c00010001000000a80004d0509ae000002904d0000000000000",   // wikipedia.org 1
+  "11e181800001000100000001065f646d61726305676d61696c03636f6d0000100001c00c0010000100000252004847763d444d415243313b20703d6e6f6e653b2073703d71756172616e74696e653b207275613d6d61696c746f3a6d61696c617574682d7265706f72747340676f6f676c652e636f6d00002904d0000000000000"    // _dmarc.gmail.com 16
+]
+for (hex in captured) {
+  val m = DnsMessage.read(hex.hexToBytes())
+  println("${m.question} ${DnsRcode.name(m.rcode)} ${m.answers.size} ${m.authorities.size} ${m.additionals.size} ${m.edns?.udpSize}")
+  for (r in m.answers) { println("  $r") }
+  for (r in m.authorities) { println("  authority $r") }
+  // Written again (compressed by ww) and read back: the same message.
+  val again = m.write()
+  if (DnsMessage.read(again) != m) { println("  not the same read back") }
+}
+
+// Every kind of record, written: these bytes are what JadesDomain reads as ww does (check.sh).
+val zone = "example.test"
+val records = [DnsRecord(zone, DnsAddress(IpAddress("192.0.2.1"))), DnsRecord(zone, DnsAddress(IpAddress("2001:db8::1")), 60),
+               DnsRecord(zone, DnsAddress(IpAddress("2001:db8:0:1:0:0:0:1")), 60), DnsRecord(zone, DnsAddress(IpAddress("::")), 0),
+               DnsRecord(zone, DnsNs("ns1.example.test")), DnsRecord(zone, DnsNs("ns2.other.test")),
+               DnsRecord("www.example.test", DnsCname("example.test")), DnsRecord("7.2.0.192.in-addr.arpa", DnsPtr("www.example.test")),
+               DnsRecord(zone, DnsMx(10, "mail.example.test")), DnsRecord(zone, DnsMx(65535, ".")),
+               DnsRecord(zone, DnsSoa("ns1.example.test", "hostmaster.example.test", 2026121001, 7200, 3600, 1209600, 300)),
+               DnsRecord(zone, DnsSoa("ns1.example.test", "h.example.test", 4294967295, 0, 0, 0, 4294967295)),
+               DnsRecord(zone, DnsTxt.of("v=spf1 mx -all")), DnsRecord("k._domainkey.example.test", DnsTxt.of("v=DKIM1; k=rsa; p=" + "A".repeat(400))),
+               DnsRecord(zone, DnsTxt.of("")), DnsRecord(zone, DnsTxt(["one".toBytes(), "two".toBytes(), "".toBytes()])),
+               DnsRecord("_imaps._tcp.example.test", DnsSrv(0, 1, 993, "mail.example.test")), DnsRecord("_x._udp.example.test", DnsSrv(65535, 65535, 65535, ".")),
+               DnsRecord(zone, DnsCaa(0, "issue", "letsencrypt.org")), DnsRecord(zone, DnsCaa(128, "iodef", "mailto:a@example.test")),
+               DnsRecord("_25._tcp.mail.example.test", DnsTlsa(3, 1, 1, "c0ffee00deadbeef".hexToBytes())),
+               DnsRecord(zone, DnsUnknown(65, "0001000001000c026832".hexToBytes())), DnsRecord(zone, DnsUnknown(99, Bytes(0)))]
+val all = DnsMessage.query(zone, DnsType.any, id = 1).reply(answers = records)
+val written = all.write()
+println(written.toHex() == "000185000001001700000001076578616d706c6504746573740000ff0001c00c0001000100000e100004c0000201c00c001c00010000003c001020010db8000000000000000000000001c00c001c00010000003c001020010db8000000010000000000000001c00c001c000100000000001000000000000000000000000000000000c00c0002000100000e100006036e7331c00cc00c0002000100000e10000c036e7332056f74686572c01403777777c00c0005000100000e100002c00c0137013201300331393207696e2d61646472046172706100000c000100000e100002c0acc00c000f000100000e100009000a046d61696cc00cc00c000f000100000e100003ffff00c00c0006000100000e100023c08e0a686f73746d6173746572c00c78c4272900001c2000000e10001275000000012cc00c0006000100000e10001ac08e0168c00cffffffff000000000000000000000000ffffffffc00c0010000100000e10000f0e763d73706631206d78202d616c6c016b0a5f646f6d61696e6b6579c00c0010000100000e1001a4ff763d444b494d313b206b3d7273613b20703d414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141a341414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141c00c0010000100000e10000100c00c0010000100000e100009036f6e650374776f00065f696d617073045f746370c00c0021000100000e1000190000000103e1046d61696c076578616d706c65047465737400025f78045f756470c00c0021000100000e100007ffffffffffff00c00c0101000100000e100016000569737375656c657473656e63727970742e6f7267c00c0101000100000e10001c8005696f6465666d61696c746f3a61406578616d706c652e74657374035f3235045f746370c0f00034000100000e10000b030101c0ffee00deadbeefc00c0041000100000e10000a0001000001000c026832c00c0063000100000e10000000002904d0000000000000", written.size)
+println(DnsMessage.read(written) == all)
+for (r in records) { println(r) }
+
+// The header's fields, each on its own.
+val flags = DnsMessage(id = 65535, isResponse = true, opcode = 5, authoritative = true, truncated = true, recursionDesired = false,
+                       recursionAvailable = true, authenticData = true, checkingDisabled = true, rcode = 5)
+println(flags.write().toHex(), DnsMessage.read(flags.write()) == flags)
+print(flags)
+// An rcode past 15 needs EDNS, which carries its high bits.
+val badvers = DnsMessage(isResponse = true, rcode = DnsRcode.badVers, edns = DnsEdns(4096, true, 0, [DnsOption(10, "0102030405060708".hexToBytes())]))
+println(DnsMessage.read(badvers.write()) == badvers, DnsRcode.name(DnsMessage.read(badvers.write()).rcode))
+try { DnsMessage(rcode = 16).write() } catch (e : IllegalArgumentException) { println(e.message) }
+
+// reply: the query's id, question, recursion-desired and EDNS kept.
+val asked = DnsMessage.query("www.example.test", DnsType.a, id = 4242)
+val answered = asked.reply(answers = [DnsRecord("www.example.test", DnsAddress(IpAddress("192.0.2.7")), 60)], udpSize = 4096)
+println(answered.id, answered.isResponse, answered.authoritative, answered.recursionDesired, answered.questions == asked.questions, answered.edns?.udpSize)
+println(DnsMessage.query("x.test", DnsType.a, edns = null).reply().edns)
+// truncatedTo: past the size, the records left out and the message marked truncated.
+val big = asked.reply(answers = (1..40).map { DnsRecord("www.example.test", DnsAddress(IpAddress("192.0.2.$it"))) })
+println(big.write().size, big.truncatedTo(512).truncated, big.truncatedTo(512).answers.size, big.truncatedTo(512).write().size <= 512, big.truncatedTo(1000) == big)
+
+// Queries have random ids (SecureRandom), 0 to 65535.
+val ids = (1..50).map { DnsMessage.query("x.test", DnsType.a).id }
+println(ids.all { it >= 0 and it <= 65535 }, ids.toSet().size > 40)
+
+// Names: with or without the dot; capitals kept; \. \\ and \DDD for what is not plain text.
+for (name in ["example.test.", "Example.TEST", "a\\.b.test", "back\\\\slash.test", "sp\\032ace.test", "\\200\\255.test", "x.\\@.test", ".", "_srv._tcp.test"]) {
+  val m = DnsMessage.read(DnsMessage.query(name, DnsType.a, id = 1).write())
+  println(m.question!!.name)
+}
+// Refused names, as they are written.
+for (name in ["a..b", "..", "a" + "b".repeat(63) + ".test", ("a".repeat(63) + ".").repeat(4), "bad\\", "bad\\25", "bad\\256.x", "x\\2a.y"]) {
+  try {
+    DnsMessage.query(name, DnsType.a, id = 1).write()
+    println("written: $name")
+  } catch (e : IllegalArgumentException) {
+    println(e.message!!.size > 60 ? e.message!![0..<60] + "..." : e.message)
+  }
+}
+// A 63-byte label and a 255-byte name are the longest there may be.
+println(DnsMessage.read(DnsMessage.query("b".repeat(63) + ".test", DnsType.a, id = 1).write()).question!!.name.size)
+println(DnsMessage.read(DnsMessage.query(("a".repeat(63) + ".").repeat(3) + "c".repeat(61), DnsType.a, id = 1, edns = null).write()).question!!.name.size)
+
+// Types and codes by name.
+println(DnsType.name(DnsType.mx), DnsType.name(65), DnsType.parse("aaaa"), DnsType.parse("TYPE65"), DnsType.parse("TYPE65536"), DnsType.parse("nope"))
+println(DnsRcode.name(3), DnsRcode.name(17))
+
+// Not a message: refused with a DataFormatException, never read past its end.
+fun refused(what : string, hex : string) {
+  try {
+    DnsMessage.read(hex.hexToBytes())
+    println("$what: read")
+  } catch (e : DataFormatException) {
+    println("$what: ${e.message}")
+  }
+}
+refused("empty", "")
+refused("header cut short", "00010000000100")
+refused("question cut short", "000100000001000000000000" + "0161")
+refused("pointer forward", "000100000001000000000000" + "c00e00010001" + "0161" + "00")
+refused("pointer to itself", "000100000001000000000000" + "c00c00010001")
+refused("pointer loop", "000100000001000000000000" + "0161c00c00010001")
+refused("label kind 01", "000100000001000000000000" + "4161" + "00010001")
+refused("A record of 5 bytes", "000180000000000100000000" + "00" + "0001" + "0001" + "00000e10" + "0005" + "c000020107")
+refused("record cut short", "000180000000000100000000" + "00" + "0001" + "0001" + "00000e10" + "0004" + "c00002")
+refused("MX past its data", "000180000000000100000000" + "00" + "000f" + "0001" + "00000e10" + "0002" + "000a" + "00")
+refused("TXT string past its data", "000180000000000100000000" + "00" + "0010" + "0001" + "00000e10" + "0002" + "0561")
+refused("EDNS in the answers", "000180000000000100000000" + "00" + "0029" + "04d0" + "00000000" + "0000")
+refused("EDNS twice", "000180000000000000000002" + ("00" + "0029" + "04d0" + "00000000" + "0000").repeat(2))
+refused("name past 255", "000100000001000000000000" + ("3f" + "61".repeat(63)).repeat(4) + "00" + "00010001")
+// Every message cut at every byte, and every byte of one changed: refused or read, nothing else.
+var surprises = 0
+for (hex in [captured[0], written.toHex()]) {
+  val whole = hex.hexToBytes()
+  for (n in 0..<whole.size) {
+    try { DnsMessage.read(whole[0..<n]) } catch (e : DataFormatException) {} catch (e : Exception) { surprises += 1 }
+  }
+}
+val sample = captured[0].hexToBytes()
+for (i in 0..<sample.size) {
+  for (v in [0, 0xC0, 0xFF, sample[i].toInt() ^ 1]) {
+    val changed = sample[0..<sample.size]
+    changed[i] = v.toByte()
+    try {
+      val m = DnsMessage.read(changed)
+      if (DnsMessage.read(m.write()) != m) { surprises += 1 }
+    } catch (e : DataFormatException) {
+    } catch (e : Exception) {
+      surprises += 1
+    }
+  }
+}
+println("surprises: $surprises")
+
+// What it prints: the real answers' records as JadesDomain reads them too (tools/dns/check.sh).
+// expect: gmail.com. IN MX NOERROR 5 0 0 1232
+// expect:   gmail.com. 1175 IN MX 20 alt2.gmail-smtp-in.l.google.com.
+// expect:   gmail.com. 1175 IN MX 5 gmail-smtp-in.l.google.com.
+// expect:   gmail.com. 1175 IN MX 30 alt3.gmail-smtp-in.l.google.com.
+// expect:   gmail.com. 1175 IN MX 10 alt1.gmail-smtp-in.l.google.com.
+// expect:   gmail.com. 1175 IN MX 40 alt4.gmail-smtp-in.l.google.com.
+// expect: ietf.org. IN SOA NOERROR 1 0 0 4096
+// expect:   ietf.org. 1800 IN SOA jill.ns.cloudflare.com. dns.cloudflare.com. 2422390874 10000 2400 604800 1800
+// expect: ietf.org. IN NS NOERROR 2 0 0 1232
+// expect:   ietf.org. 86400 IN NS jill.ns.cloudflare.com.
+// expect:   ietf.org. 86400 IN NS ken.ns.cloudflare.com.
+// expect: google.com. IN CAA NOERROR 1 0 0 4096
+// expect:   google.com. 86400 IN CAA 0 issue "pki.goog"
+// expect: _imaps._tcp.gmail.com. IN SRV NOERROR 1 0 0 1232
+// expect:   _imaps._tcp.gmail.com. 86394 IN SRV 5 0 993 imap.gmail.com.
+// expect: 8.8.8.8.in-addr.arpa. IN PTR NOERROR 1 0 0 1232
+// expect:   8.8.8.8.in-addr.arpa. 75657 IN PTR dns.google.
+// expect: www.github.com. IN A NOERROR 2 0 0 1232
+// expect:   www.github.com. 544 IN CNAME github.com.
+// expect:   github.com. 30 IN A 140.82.114.4
+// expect: ietf.org. IN AAAA NOERROR 2 0 0 1232
+// expect:   ietf.org. 294 IN AAAA 2606:4700::6810:2d63
+// expect:   ietf.org. 294 IN AAAA 2606:4700::6810:2c63
+// expect: _25._tcp.mail.ietf.org. IN TLSA NOERROR 2 0 0 4096
+// expect:   _25._tcp.mail.ietf.org. 294 IN TLSA 3 1 1 38a88126a15ae8e643ce9447c3ce9a874ea0e05255d07ee12227809edbe5c7f1
+// expect:   _25._tcp.mail.ietf.org. 294 IN RRSIG \# 92 00340d050000012c6b1c62396b19a31986c90469657466036f726700f4416cb288dba44431fee66444b3e3679835d24f5600172528a190702d231e0e1cc63708ebc3d633f144358f6accb04da77a69b50c05aeb14c76908a356b76bd
+// expect: ietf.org. IN DNSKEY NOERROR 3 0 0 1232
+// expect:   ietf.org. 3600 IN DNSKEY \# 68 0101030d99db2cc14cabdc33d6d77da63a2f15f71112584f234e8d1dc428e39e8a4a97e1aa271a555dc90701e17e2a4c4b6f120b7c32d44f4ac02bd894cf2d4be7778a19
+// expect:   ietf.org. 3600 IN DNSKEY \# 68 0100030da09311112cf9138818cd2feae970ebbd4d6a30f6088c25b325a39abbc5cd1197aa098283e5aaf421177c2aa5d714992a9957d1bcc18f98cd71f1f1806b65e148
+// expect:   ietf.org. 3600 IN RRSIG \# 92 00300d0200000e106b5046816affdb0109430469657466036f726700397c4627d3098ad04122bca7edada695b84943f9648499db04ad8cbdf89cc61538b6fd21982f0438b35075f00fce14bf8c2d8b8230cf1aa4c2b5ab682ec243f8
+// expect: nonexistent.example. IN A NXDOMAIN 0 0 0 1232
+// expect: wikipedia.org. IN A NOERROR 1 0 0 1232
+// expect:   wikipedia.org. 168 IN A 208.80.154.224
+// expect: _dmarc.gmail.com. IN TXT NOERROR 1 0 0 1232
+// expect:   _dmarc.gmail.com. 594 IN TXT "v=DMARC1; p=none; sp=quarantine; rua=mailto:mailauth-reports@google.com"
+// expect: true 1080
+// expect: true
+// expect: example.test. 3600 IN A 192.0.2.1
+// expect: example.test. 60 IN AAAA 2001:db8::1
+// expect: example.test. 60 IN AAAA 2001:db8:0:1::1
+// expect: example.test. 0 IN AAAA ::
+// expect: example.test. 3600 IN NS ns1.example.test.
+// expect: example.test. 3600 IN NS ns2.other.test.
+// expect: www.example.test. 3600 IN CNAME example.test.
+// expect: 7.2.0.192.in-addr.arpa. 3600 IN PTR www.example.test.
+// expect: example.test. 3600 IN MX 10 mail.example.test.
+// expect: example.test. 3600 IN MX 65535 .
+// expect: example.test. 3600 IN SOA ns1.example.test. hostmaster.example.test. 2026121001 7200 3600 1209600 300
+// expect: example.test. 3600 IN SOA ns1.example.test. h.example.test. 4294967295 0 0 0 4294967295
+// expect: example.test. 3600 IN TXT "v=spf1 mx -all"
+// expect: k._domainkey.example.test. 3600 IN TXT "v=DKIM1; k=rsa; p=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+// expect: example.test. 3600 IN TXT ""
+// expect: example.test. 3600 IN TXT "one" "two" ""
+// expect: _imaps._tcp.example.test. 3600 IN SRV 0 1 993 mail.example.test.
+// expect: _x._udp.example.test. 3600 IN SRV 65535 65535 65535 .
+// expect: example.test. 3600 IN CAA 0 issue "letsencrypt.org"
+// expect: example.test. 3600 IN CAA 128 iodef "mailto:a@example.test"
+// expect: _25._tcp.mail.example.test. 3600 IN TLSA 3 1 1 c0ffee00deadbeef
+// expect: example.test. 3600 IN TYPE65 \# 10 0001000001000c026832
+// expect: example.test. 3600 IN TYPE99 \# 0
+// expect: ffffaeb50000000000000000 true
+// expect: ;; ->>HEADER<<- opcode: UPDATE, status: REFUSED, id: 65535
+// expect: ;; flags: qr aa tc ra ad cd; QUERY: 0, ANSWER: 0, AUTHORITY: 0, ADDITIONAL: 0
+// expect: true BADVERS
+// expect: a DNS rcode is 0 to 15, or to 4095 with EDNS, not 16
+// expect: 4242 true true true true 4096
+// expect: null
+// expect: 685 true 0 true true
+// expect: true true
+// expect: example.test
+// expect: Example.TEST
+// expect: a\.b.test
+// expect: back\\slash.test
+// expect: sp\032ace.test
+// expect: \200\255.test
+// expect: x.@.test
+// expect: .
+// expect: _srv._tcp.test
+// expect: DNS name 'a..b' has an empty label
+// expect: DNS name '..' has an empty label
+// expect: DNS name 'abbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb...
+// expect: DNS name 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa...
+// expect: DNS name 'bad\' ends in a '\'
+// expect: DNS name 'bad\25' has a \ with fewer than three digits
+// expect: DNS name 'bad\256.x' has \256, past a byte
+// expect: DNS name 'x\2a.y' has a \ with fewer than three digits
+// expect: 68
+// expect: 253
+// expect: MX TYPE65 28 65 null null
+// expect: NXDOMAIN RCODE17
+// expect: empty: DNS message cut short at byte 0
+// expect: header cut short: DNS message cut short at byte 6
+// expect: question cut short: DNS name cut short at byte 14
+// expect: pointer forward: DNS name whose compression pointer at byte 12 does not point back (to 14)
+// expect: pointer to itself: DNS name whose compression pointer at byte 12 does not point back (to 12)
+// expect: pointer loop: DNS name whose compression pointer at byte 14 does not point back (to 12)
+// expect: label kind 01: DNS name with a label of kind 1 at byte 12, which no message has
+// expect: A record of 5 bytes: DNS A record of . whose data is 5 bytes, not 4
+// expect: record cut short: DNS record of . cut short
+// expect: MX past its data: DNS MX record of . whose data is not the 2 bytes it says
+// expect: TXT string past its data: DNS TXT record of . whose string runs past its data
+// expect: EDNS in the answers: DNS message with an EDNS record where there may be none
+// expect: EDNS twice: DNS message with an EDNS record where there may be none
+// expect: name past 255: DNS name past 255 bytes
+// expect: surprises: 0
