@@ -75,6 +75,10 @@ class Entry(val id : int, var where : string, val folder : string, val quiet : b
   var reason = ""                 // a hold's
   var seconds = 0                 // a hold's length
   var movedFrom = ""              // why the hub sent it elsewhere than this computer
+  var setting = ""                // the stress setting it is in, as its live file says (START)
+  var settingChecks = 0           // that setting's checks
+  var settingIndex = 0            // which of its settings, from 1
+  var failedBefore = 0            // checks failed in the settings it has ended (END)
   var state = "queued"            // queued, running, holding, passed, failed, stopped, ended
   var why = ""                    // what it waits for, or how it ended
   var asked = Instant.now()
@@ -185,8 +189,34 @@ fun newLines(file : FilePath?, from : int) : Pair<List<string>, int> {
 
 fun kindOf(name : string) : Kind => name.endsWith(".ww") and !name.contains("/") and !name.contains(" ") ? Kind.file : Kind.whole
 
-// Its checks brought up to what its events file says now.
+// Its checks brought up to what its events file says now; its live file read first, for the setting
+// it is in: the runner writes each setting's checks into the events file afresh, so a setting's
+// start puts them all back to waiting (the user, 2026-12-10: "fix the stress run check count in the
+// hub": a stress run read "840 of 841" through every setting after its first).
 fun readEvents(e : Entry) {
+  val (more, at2) = newLines(e.live, e.liveRead)
+  e.liveRead = at2
+  for (l in more) {
+    e.liveLines.append(l + "\n")
+    e.changed = true
+    if (l.startsWith("START ") and l.endsWith(" checks") and l.contains(": ")) {
+      val colon = l.lastIndexOf(": ")
+      e.setting = l[6..<colon]
+      e.settingChecks = l[colon + 2..<l.size - 7].trim().toIntOrNull() ?: 0
+      e.settingIndex += 1
+      hub.useKey {
+        for (item in e.items) {
+          item.status = Status.waiting
+          item.results.clear()
+          item.running.clear()
+          e.touched.add(item.name)
+        }
+      }
+    } else if (l.startsWith("END ") and l.endsWith(" failed")) {
+      val words = l.split(" ")
+      e.failedBefore += words[words.size - 2].toIntOrNull() ?: 0
+    }
+  }
   val (lines, at) = newLines(e.events, e.eventsRead)
   e.eventsRead = at
   for (line in lines) {
@@ -213,12 +243,21 @@ fun readEvents(e : Entry) {
       e.changed = true
     } catch (x : Exception) { }
   }
-  val (more, at2) = newLines(e.live, e.liveRead)
-  e.liveRead = at2
-  for (l in more) {
-    e.liveLines.append(l + "\n")
-    e.changed = true
-  }
+}
+
+// How many settings a run goes through: every stress setting for --stress, else one.
+fun settingsOf(e : Entry) : int => "--stress" in e.arguments ? stressSettings.size : 1
+
+// How far a run is: its checks done of those of the setting it is in, and how many failed; for a
+// run of several settings (--stress), which setting, and what failed in those it has ended.
+fun progressOf(e : Entry) : string {
+  val done = e.items.count { it.status == Status.passed or it.status == Status.failed or it.status == Status.skipped }
+  val failed = e.items.count { it.status == Status.failed }
+  val total = e.settingChecks > 0 ? e.settingChecks : e.items.size
+  val count = "$done of $total checks done, $failed failed"
+  if (settingsOf(e) <= 1) { return count }
+  if (e.settingIndex == 0) { return "starting, ${settingsOf(e)} settings" }
+  return "setting ${e.settingIndex} of ${settingsOf(e)} (${e.setting}): $count" + (e.failedBefore > 0 ? ", ${e.failedBefore} in the settings before" : "")
 }
 
 // ---- The queue ----
@@ -231,9 +270,32 @@ fun activeAt(where : string) : Entry? => entries.firstOrNull { it.where == where
 // nothing listens (Windows tries a refused connection to itself again), and the window found it
 // at every click (the user, 2026-12-09: "clicking another run under runs takes 1.5+ seconds").
 val outsideNow = Atomic("")
+// Counted up as a run of the hub's own starts or ends here: a look for a run outside the hub that
+// a start or an end overlapped may have seen the hub's own run holding the port, and is not believed
+// (remote_hub.ww, 2026-12-10: the hub's run 7 had just ended, the last look had seen it, and the
+// next run went to a test server as though this computer were busy).
+val hereChanges = Atomic(0)
+fun hereChanged() { hereChanges.set(hereChanges.get() + 1) }
+// A fresh look as a run of the hub's here ends: it takes 2 s where nothing listens, and meanwhile no
+// run waiting for this computer starts here or goes elsewhere (one started meanwhile was taken by
+// the look for a run outside the hub; one sent meanwhile went by the look before).
+val lookingHere = Atomic(false)
+fun lookAfresh() {
+  lookingHere.set(true)
+  try {
+    val before = hereChanges.get()
+    val found = findOutsideRun()
+    if (hereChanges.get() == before) { outsideNow.set(found) }
+  } finally {
+    lookingHere.set(false)
+  }
+}
 fun outsideRun() : string? => outsideNow.get() == "" ? null : outsideNow.get()
+// One look at a time: a look takes the port for a moment to see whether it can (runHeldHere), and
+// two at once found each other there (the look as a run of the hub's ends, and the one every 2 s).
+val lookLock = Lock()
 fun findOutsideRun() : string {
-  if (!runHeldHere()) { return "" }
+  if (!lookLock.useKey { runHeldHere() }) { return "" }
   var who = "a test run outside the hub"
   try { who = whoseRun.readText().trim() } catch (e : IOException) { }
   return who
@@ -265,7 +327,9 @@ fun pump() {
     for (e in entries) { if (e.active) { busy.add(e.where) } }
     val outside = outsideRun()
     val free = freeServersLock.useKey { freeServers.toList() }
+    val looking = lookingHere.get()
     for (e in entries) {
+      if (looking and e.state == "queued" and e.where == "here") { continue }
       if (e.state == "queued" and movable(e)) {
         val hereBusy = "here" in busy or outside != null
         var to : string? = null
@@ -303,6 +367,7 @@ fun pump() {
         }
       }
       e.state = e.quiet ? "holding" : "running"
+      if (e.where == "here" and !e.quiet) { hereChanged() }
       e.started = Instant.now()
       e.why = ""
       starting.add(e)
@@ -462,7 +527,8 @@ suspend fun runEntry(e : Entry) {
     val taken = hub.useKey { e.output.toString().contains("and one test run goes at a time") }
     if (code == 2 and e.where == "here" and taken) {
       // Another run took this computer since it was last looked at: back in line, first.
-      outsideNow.set(findOutsideRun())
+      hereChanged()
+      lookAfresh()
       hub.useKey {
         e.state = "queued"
         e.started = null
@@ -513,11 +579,14 @@ suspend fun runEntry(e : Entry) {
     }
   }
   keepEntry(e)
+  if (e.where == "here") { hereChanged() }
   say("run ${e.id} ended: ${e.state}${e.why != "" ? " (${e.why})" : ""}")
   e.tell?.invoke({"done": true, "exit": e.exit ?: 3})
   e.tell = null
   e.changed = true
   dirty = true
+  // The port as it is now the hub's run has let go of it, looked at before the next starts.
+  if (e.where == "here") { lookAfresh() }
   pump()
 }
 
@@ -589,9 +658,7 @@ fun hubStatusText() : string {
       } else if (a!!.quiet) {
         lines.add("$name: held quiet until ${clockText(a!!.until)} (${a!!.reason}, from ${a!!.folder})")
       } else {
-        val done = a!!.items.count { it.status == Status.passed or it.status == Status.failed or it.status == Status.skipped }
-        val failed = a!!.items.count { it.status == Status.failed }
-        lines.add("$name: run ${a!!.id} for ${a!!.folder}, $done of ${a!!.items.size} checks done, $failed failed, since ${clockText(a!!.started)}: ${a!!.what()}")
+        lines.add("$name: run ${a!!.id} for ${a!!.folder}, ${progressOf(a!!)}, since ${clockText(a!!.started)}: ${a!!.what()}")
       }
       for (q in entries.filter { it.where == w and it.state == "queued" }) {
         lines.add("  then ${q.quiet ? "quiet hold" : "run"} ${q.id} for ${q.folder}: ${q.what()}")
@@ -626,10 +693,8 @@ fun hereState() : MachineState {
       status = "QUIET"
       doing = "held quiet until ${clockText(a!!.until)}: ${a!!.reason}"
     } else {
-      val done = a!!.items.count { it.status == Status.passed or it.status == Status.failed or it.status == Status.skipped }
-      val failed = a!!.items.count { it.status == Status.failed }
       status = "RUNNING TEST"
-      doing = "run ${a!!.id}: $done of ${a!!.items.size} checks done, $failed failed"
+      doing = "run ${a!!.id}: ${progressOf(a!!)}"
     }
     val waiting = entries.count { it.where == "here" and it.state == "queued" }
     if (waiting > 0) { doing += ", $waiting waiting" }
@@ -831,16 +896,28 @@ thread(daemon = true) {
 }
 
 // The paired Windows test servers asked how they are, every 15 s: those running nothing are free.
+// What each answered, or why it did not, logged as it changes.
 thread(daemon = true) {
+  val heard : Map<string, string> = {:}
+  fun tell(name : string, what : string) {
+    if (heard[name] != what) {
+      heard[name] = what
+      say("test server $name: $what")
+    }
+  }
   while (true) {
     val found : List<string> = []
     var servers : Map<string, RemoteServer> = {:}
-    try { servers = pairedServers(clientState) } catch (e : IOException) { }
+    try { servers = pairedServers(clientState) } catch (e : IOException) { tell("(all)", "those paired with not read: ${e.message}") }
     for (name in servers.keys.sorted()) {
       try {
         val s = serverStatus(servers[name]!!, clientKeys, 10.seconds)
-        if (s["system"] == "windows" and ((s["runs"] as List<any?>?) ?: []).isEmpty()) { found.add(name) }
-      } catch (e : Exception) { }
+        val runs = ((s["runs"] as List<any?>?) ?: []).size
+        if (s["system"] == "windows" and runs == 0) { found.add(name) }
+        tell(name, s["system"] != "windows" ? "answers (${s["system"]}: runs go there only when asked)" : runs == 0 ? "free" : "running")
+      } catch (e : Exception) {
+        tell(name, "not answering: ${e.message}")
+      }
     }
     val changed = freeServersLock.useKey {
       val was = freeServers
@@ -855,8 +932,11 @@ thread(daemon = true) {
 // A run outside the hub looked for, again and again; a change noticed by the line.
 thread(daemon = true) {
   while (true) {
-    val found = findOutsideRun()
-    if (found != outsideNow.get()) {
+    val before = hereChanges.get()
+    // While a run of the hub's own goes here, the port is its: nothing outside to look for.
+    val ours = hub.useKey { val a = activeAt("here"); a != null and !a!!.quiet }
+    val found = ours ? "" : findOutsideRun()
+    if (hereChanges.get() == before and found != outsideNow.get()) {
       outsideNow.set(found)
       dirty = true
       pump()
@@ -892,7 +972,9 @@ fun stateText(e : Entry) : string {
   if (e.state == "running") {
     val done = e.items.count { it.status == Status.passed or it.status == Status.failed or it.status == Status.skipped }
     val failed = e.items.count { it.status == Status.failed }
-    return "running: $done of ${e.items.size}" + (failed > 0 ? ", $failed FAILED" : "")
+    val total = e.settingChecks > 0 ? e.settingChecks : e.items.size
+    val all = failed + e.failedBefore
+    return "running: " + (settingsOf(e) > 1 and e.settingIndex > 0 ? "${e.settingIndex}/${settingsOf(e)} ${e.setting}: " : "") + "$done of $total" + (all > 0 ? ", $all FAILED" : "")
   }
   return when (e.state) {
     "queued" -> "waiting"
