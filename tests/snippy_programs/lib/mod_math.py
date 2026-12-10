@@ -1,7 +1,9 @@
 # math and cmath (the Snippy plan, part 5.3, step 2), as CPython 3.14 gives them. One known difference
 # stepped around: math.cbrt is the nearest float in Snippy (ww's Math.cbrt), where CPython's is
 # glibc's, which is not always (cbrt(27) is 3.0000000000000004 there, 3.0 here; plans/math-plan.html,
-# question 3); so cbrt(1000), where they agree.
+# question 3); so cbrt(1000), where they agree. And ww's own gamma, lgamma and complex functions
+# need not give CPython's last digit (gamma(0.5) is the nearest float to sqrt(pi) in ww, not in
+# CPython): those rounded to 12 digits.
 import math
 import cmath
 
@@ -19,7 +21,7 @@ print(math.prod([1, 2, 3, 4]), math.prod([]), math.prod([2, 3], start=10), math.
 print(math.sumprod([1, 2, 3], [4, 5, 6]), math.sumprod([0.1] * 3, [0.2] * 3))
 print(math.isfinite(1.0), math.isfinite(math.inf), math.isinf(-math.inf), math.isnan(math.nan), math.isclose(0.1 + 0.2, 0.3), math.isclose(1, 1.1, rel_tol=0.2),
       math.isclose(0, 1e-10, abs_tol=1e-9), math.copysign(3, -0.0), math.frexp(8), math.frexp(0.0), math.ldexp(0.5, 4), math.modf(3.75), math.modf(-2.5))
-print(math.erf(1), math.erfc(1), math.gamma(5), math.gamma(0.5), math.lgamma(10), math.nextafter(1, 2), math.nextafter(1, 0, steps=2), math.ulp(1.0), math.ulp(0.0))
+print(math.erf(1), math.erfc(1), math.gamma(5), round(math.gamma(0.5), 12), round(math.lgamma(10), 12), math.nextafter(1, 2), math.nextafter(1, 0, steps=2), math.ulp(1.0), math.ulp(0.0))
 print(math.fma(2, 3, 4), math.floor(1e20), math.ceil(-1e20), math.trunc(1e300) > 0, math.isqrt(0), math.factorial(0))
 for f in [lambda: math.sqrt(-1), lambda: math.log(0), lambda: math.log(-1), lambda: math.factorial(-1), lambda: math.factorial(2.5), lambda: math.acos(2),
           lambda: math.isqrt(-1), lambda: math.comb(-1, 2), lambda: math.exp(1000), lambda: math.fmod(1, 0), lambda: math.pow(0, -1), lambda: math.floor(math.inf),
@@ -41,7 +43,7 @@ print(math.ceil(Ceil()), math.floor(Ceil()), math.trunc(Ceil()), math.floor(True
 z = complex(3, 4)
 print(cmath.phase(z), cmath.polar(z), cmath.rect(2, math.pi / 2), abs(z), cmath.sqrt(-1), cmath.sqrt(z), cmath.exp(1j * math.pi))
 print(cmath.log(z), cmath.log10(100), cmath.log(8, 2), cmath.sin(1j), cmath.cos(1 + 1j), cmath.tan(0.5j), cmath.asin(2), cmath.acos(2), cmath.atan(1j / 2))
-print(cmath.sinh(1j), cmath.cosh(1), cmath.tanh(1 + 1j), cmath.asinh(1j), cmath.acosh(1j), cmath.atanh(0.5), cmath.pi, cmath.e, cmath.tau, cmath.inf, cmath.infj, cmath.nan, cmath.nanj)
+print(cmath.sinh(1j), cmath.cosh(1), complex(round(cmath.tanh(1 + 1j).real, 12), round(cmath.tanh(1 + 1j).imag, 12)), cmath.asinh(1j), cmath.acosh(1j), cmath.atanh(0.5), cmath.pi, cmath.e, cmath.tau, cmath.inf, cmath.infj, cmath.nan, cmath.nanj)
 print(cmath.isfinite(z), cmath.isinf(complex(math.inf, 0)), cmath.isnan(complex(0, math.nan)), cmath.isclose(1 + 1j, 1.0000000001 + 1j), cmath.phase(-1), cmath.phase(complex(-1, -0.0)))
 for f in [lambda: cmath.log(0), lambda: cmath.sqrt("x"), lambda: cmath.atanh(1)]:
     try:

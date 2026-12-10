@@ -18,10 +18,8 @@
 // table and the series of what is left; the rest from these. The tables and constants are
 // made exactly by tools/fmath/tables.py (src/fmath_tables.inc).
 //
-// Six are not ww's own: exp, expm1, log1p, sinh, cosh and tanh are glibc's (src/fmath_glibc.inc:
-// Arm's exp and Sun's fdlibm, with their notices), so that they give the bits CPython gives on
-// Linux. glibc fuses some of their multiplies and adds; those are written there as std::fma,
-// which rounds once on every processor, so they too are the same bits everywhere.
+// Every one is WinterWolf's own: nothing is taken from another library's code. Other libraries
+// (Python's decimal, CPython, the system's own) are only what tools/fmath measures these against.
 #include "fmath.h"
 
 #include <bit>
@@ -190,6 +188,33 @@ DD expCore(double zh, double zl, int& m) {
     const DD t = kExp2Table[j];
     return add(t, mul(t, p));
 }
+
+// e^x - 1 as two doubles, for -38 <= x <= 88.
+DD expm1DD(double x) {
+    if (absOf(x) < 0x1p-8) {
+        // Its series at once: 1 + it and 1 taken away again would lose its last bits.
+        const double x2 = x * x;
+        const double q = x2 * ((kInvFactorial[2] + x * kInvFactorial[3]) +
+                               x2 * ((kInvFactorial[4] + x * kInvFactorial[5]) + x2 * (kInvFactorial[6] + x * kInvFactorial[7])));
+        return quickTwoSum(x, q);
+    }
+    int m;
+    const DD v = expCore(x, 0.0, m);
+    const DD w = {scale2(v.hi, m), scale2(v.lo, m)};  // exact: no overflow or underflow here
+    DD r = twoSum(w.hi, -1.0);
+    r.lo += w.lo;
+    return quickTwoSum(r.hi, r.lo);
+}
+
+// e^x as two doubles, for |x| <= 700.
+DD expDD(double x) {
+    int m;
+    const DD v = expCore(x, 0.0, m);
+    return {scale2(v.hi, m), scale2(v.lo, m)};
+}
+
+// (v.hi + v.lo) x 2^m rounded once, a subnormal result too (below).
+double roundScaled(DD v, int m);
 
 // ---- ln x ----
 
@@ -492,15 +517,32 @@ bool isOddInteger(double y) {
     return static_cast<double>(i) == y && (i & 1) != 0;
 }
 
-#include "fmath_glibc.inc"
-
 }  // namespace
 
 // ---- The functions ----
 
-double exp(double x) { return glibcExp(x); }
+double exp(double x) {
+    if (isNaN(x)) return x + x;
+    if (x > 709.8) return kInf;
+    if (x < -745.2) return 0.0;
+    if (absOf(x) < 0x1p-54) return 1.0 + x;
+    int m;
+    const DD v = expCore(x, 0.0, m);
+    return roundScaled(v, m);  // once, where the answer is subnormal too
+}
 
-double expm1(double x) { return glibcExpm1(x); }
+double expm1(double x) {
+    if (isNaN(x)) return x + x;
+    if (x > 709.8) return kInf;
+    if (x < -38.0) return -1.0;
+    if (absOf(x) < 0x1p-54) return x;
+    if (x > 60.0) {
+        int m;
+        const DD v = expCore(x, 0.0, m);
+        return scale2(v.hi, m);
+    }
+    return expm1DD(x).hi;
+}
 
 double log(double x) {
     if (isNaN(x)) return x + x;
@@ -526,7 +568,14 @@ double log10(double x) {
     return mul(logCore(x), kInvLn10).hi;
 }
 
-double log1p(double x) { return glibcLog1p(x); }
+double log1p(double x) {
+    if (isNaN(x)) return x + x;
+    if (x < -1.0) return kNaN;
+    if (x == -1.0) return -kInf;
+    if (x == kInf) return x;
+    if (absOf(x) < 0x1p-54) return x;
+    return log1pDD({x, 0.0}).hi;
+}
 
 double logBase(double x, double base) {
     if (isNaN(x) || isNaN(base)) return x + base;
@@ -633,11 +682,103 @@ double acos(double x) {
     return r.hi;
 }
 
-double sinh(double x) { return glibcSinh(x); }
+double sinh(double x) {
+    if (isNaN(x) || isInf(x)) return x;
+    const double ax = absOf(x);
+    if (ax < 0x1p-27) return x;
+    double r;
+    if (ax < 1.0) {
+        // (E + E / (E + 1)) / 2, E = e^x - 1: nothing cancels.
+        const DD e = expm1DD(ax);
+        r = add(e, div(e, addD(e, 1.0))).hi * 0.5;
+    } else if (ax < 22.0) {
+        const DD e = expDD(ax);
+        r = add(e, neg(div({1.0, 0.0}, e))).hi * 0.5;
+    } else if (ax <= 746.0) {
+        // e^-x is under 2^-63 of e^x here.
+        int m;
+        const DD v = expCore(ax, 0.0, m);
+        r = scale2(v.hi, m - 1);
+    } else {
+        r = kInf;
+    }
+    return withSign(r, x);
+}
 
-double cosh(double x) { return glibcCosh(x); }
+double cosh(double x) {
+    if (isNaN(x)) return x + x;
+    const double ax = absOf(x);
+    if (isInf(x)) return kInf;
+    if (ax < 0x1p-27) return 1.0;
+    if (ax < 22.0) {
+        const DD e = expDD(ax);
+        return add(e, div({1.0, 0.0}, e)).hi * 0.5;
+    }
+    if (ax > 746.0) return kInf;
+    int m;
+    const DD v = expCore(ax, 0.0, m);
+    return scale2(v.hi, m - 1);
+}
 
-double tanh(double x) { return glibcTanh(x); }
+double tanh(double x) {
+    if (isNaN(x)) return x + x;
+    const double ax = absOf(x);
+    if (ax < 0x1p-27) return x;
+    if (ax > 22.0) return withSign(1.0, x);
+    // E / (E + 2), E = e^2x - 1: nothing cancels.
+    const DD e = expm1DD(2.0 * ax);
+    return withSign(div(e, addD(e, 2.0)).hi, x);
+}
+
+// ln sqrt(x^2 + y^2): the squares' sum in two doubles, its logarithm halved; near 1, where the
+// sum less 1 is what counts, that worked out exactly first ((a - 1)^2 + 2(a - 1) + b^2).
+// 1 - x^2 - y^2, the squares exact in two doubles each and the sum in two: one rounding, nearly.
+double oneLessSquares(double x, double y) {
+    const DD s = add(twoProd(x, x), twoProd(y, y));
+    return add({1.0, 0.0}, neg(s)).hi;
+}
+
+double logHypot(double x, double y, bool base10) {
+    if (isInf(x) || isInf(y)) return kInf;
+    if (isNaN(x) || isNaN(y)) return x + y;
+    double a = absOf(x), b = absOf(y);
+    if (a < b) {
+        const double t = a;
+        a = b;
+        b = t;
+    }
+    if (a == 0.0) return -kInf;
+    if (a >= 0.5 && a < 2.0 && b < 1.0) {
+        const double d = a - 1.0;  // exact
+        DD u = twoProd(d, d);
+        u = add(u, twoProd(b, b));
+        u = addD(u, 2.0 * d);
+        const DD l = log1pDD(u);
+        return base10 ? mul({0.5 * l.hi, 0.5 * l.lo}, kInvLn10).hi : 0.5 * l.hi;
+    }
+    int k = 0;
+    if (a > 0x1p500) {
+        a *= 0x1p-600;
+        b *= 0x1p-600;
+        k = 600;
+    } else if (a < 0x1p-500) {
+        a *= 0x1p600;
+        b *= 0x1p600;
+        k = -600;
+    }
+    const DD s = add(twoProd(a, a), twoProd(b, b));
+    DD l = addD(logCore(s.hi), s.lo / s.hi);
+    l = {0.5 * l.hi, 0.5 * l.lo};
+    DD kl = twoProd(static_cast<double>(k), kLn2.hi);
+    kl.lo += static_cast<double>(k) * kLn2.lo;
+    l = add(l, quickTwoSum(kl.hi, kl.lo));
+    return base10 ? mul(l, kInvLn10).hi : l.hi;
+}
+
+double argBase10(double x, double y) {
+    const double a = atan2(y, x);
+    return a == 0.0 || isNaN(a) ? a : mul({a, 0.0}, kInvLn10).hi;  // a zero keeps its sign
+}
 
 double asinh(double x) {
     if (isNaN(x) || isInf(x)) return x;
@@ -785,20 +926,24 @@ double roundScaled(DD v, int m) {
 }
 
 // e^z as two doubles times 2^m, to some 2^-100 of it (expCore's 2^-64 is not enough where erfc
-// is 1 - erf): z less n ln 2, ln 2 in two doubles, then e^r by its series to past 2^-110.
+// is 1 - erf), for |z.hi| <= 746: z = n ln2/64 + r as in expCore, ln2/64 in three parts (n times
+// the first two exact), so e^z = 2^m 2^(j/64) e^r, |r| <= ln2/128; e^r by its series to r^12 (what
+// is left under 2^-118), the terms from r^7 on (under 2^-65) in doubles, the others in two.
 DD expPrecise(DD z, int& m) {
-    constexpr DD kLn2 = {0x1.62e42fefa39efp-1, 0x1.abc9e3b39803fp-56};
-    const double n = nearestInt(z.hi / kLn2.hi);
-    const DD r = add(z, neg(mulD(kLn2, n)));
-    DD term = {1.0, 0.0};
-    DD sum = term;
-    for (int k = 1; k < 60; k++) {
-        term = div(mul(term, r), {static_cast<double>(k), 0.0});
-        sum = add(sum, term);
-        if (absOf(term.hi) < 0x1p-112) break;
-    }
-    m = static_cast<int>(n);
-    return sum;
+    const double dn = nearestInt(z.hi * kSixtyFourOverLn2);
+    const int n = static_cast<int>(dn);
+    const int j = n & 63;
+    m = (n - j) / 64;
+    const double a = z.hi - dn * kLn2Over64Part1;
+    DD r = twoSum(a, -dn * kLn2Over64Part2);
+    r.lo += z.lo - dn * kLn2Over64Part3;
+    r = quickTwoSum(r.hi, r.lo);
+    const double x = r.hi;
+    double tail = kInvFactorial[12];
+    for (int k = 11; k >= 7; k--) tail = kInvFactorial[k] + x * tail;
+    DD sum = {tail, 0.0};
+    for (int k = 6; k >= 0; k--) sum = add(mul(sum, r), kInvFactorialDD[k]);
+    return mul(kExp2Table[j], sum);
 }
 
 // 2/sqrt(pi) and 1/sqrt(pi) as two doubles.
@@ -869,60 +1014,172 @@ double erfOrErfc(double x, bool complement) {
     return r.hi;
 }
 
-// The Lanczos approximation, as CPython's m_tgamma and m_lgamma use it (Modules/mathmodule.c,
-// Copyright (c) 2001 Python Software Foundation; PSF License Agreement): g, g - 1/2, and the
-// sum's numerator and denominator.
-constexpr double kLanczosG = 6.024680040776729583740234375;
-constexpr double kLanczosGMinusHalf = 5.524680040776729583740234375;
-constexpr double kLanczosNum[13] = {
-    23531376880.410759688572007674451636754734846804940, 42919803642.649098768957899047001988850926355848959,
-    35711959237.355668049440185451547166705960488635843, 17921034426.037209699919755754458931112671403265390,
-    6039542586.3520280050642916443072979210699388420708, 1439720407.3117216736632230727949123939715485786772,
-    248874557.86205415651146038641322942321632125127801, 31426415.585400194380614231628318205362874684987640,
-    2876370.6289353724412254090516208496135991145378768, 186056.26539522349504029498971604569928220784236328,
-    8071.6720023658162106380029022722506138218516325024, 210.82427775157934587250973392071336271166969580291,
-    2.5066282746310002701649081771338373386264310793408};
-constexpr double kLanczosDen[13] = {0.0, 39916800.0, 120543840.0, 150917976.0, 105258076.0, 45995730.0, 13339535.0,
-                                    2637558.0, 357423.0, 32670.0, 1925.0, 66.0, 1.0};
-constexpr double kGammaIntegral[23] = {
+// ---- Gamma ----
+
+// Stirling's series for ln Gamma(s) is (s - 1/2) ln s - s + ln(2 pi) / 2 + the sum of kStirling[k - 1]
+// (B(2k) / (2k (2k - 1)), B the Bernoulli numbers) over s^(2k - 1); for s >= 24 the first term left
+// out (k = 15) is under 2^-108 of the sum.
+
+// The factorials, Gamma(n) for n from 1 to 23, each exact in a double.
+constexpr double kFactorial[23] = {
     1.0, 1.0, 2.0, 6.0, 24.0, 120.0, 720.0, 5040.0, 40320.0, 362880.0, 3628800.0, 39916800.0, 479001600.0,
     6227020800.0, 87178291200.0, 1307674368000.0, 20922789888000.0, 355687428096000.0, 6402373705728000.0,
     121645100408832000.0, 2432902008176640000.0, 51090942171709440000.0, 1124000727777607680000.0};
-constexpr double kLogPi = 1.144729885849400174143427351353058711647;
 
-double lanczosSum(double x) {
-    double num = 0.0, den = 0.0;
-    if (x < 5.0) {
-        for (int i = 12; i >= 0; i--) {
-            num = num * x + kLanczosNum[i];
-            den = den * x + kLanczosDen[i];
-        }
-    } else {
-        for (int i = 0; i < 13; i++) {
-            num = num / x + kLanczosNum[i];
-            den = den / x + kLanczosDen[i];
-        }
-    }
-    return num / den;
+// ln v for v > 0 in two doubles.
+DD logDD(DD v) { return addD(logCore(v.hi), v.lo / v.hi); }
+
+// ln Gamma(s) for s >= 24, by Stirling's series.
+DD stirling(DD s) {
+    // The sum in w = 1/s^2 <= 2^-9.1: its terms from w^5 on are under 2^-45 of it, kept in doubles.
+    const DD inverse = div({1.0, 0.0}, s);
+    const DD w = mul(inverse, inverse);
+    double tail = kStirling[13].hi;
+    for (int k = 12; k >= 5; k--) tail = kStirling[k].hi + w.hi * tail;
+    DD sum = {tail, 0.0};
+    for (int k = 4; k >= 0; k--) sum = add(mul(sum, w), kStirling[k]);
+    return add(add(mul(addD(s, -0.5), logDD(s)), neg(s)), add(kHalfLn2Pi, mul(sum, inverse)));
 }
 
-// sin(pi x), exact at the whole and half numbers, as CPython's m_sinpi.
-double sinPi(double x) {
-    const double y = std::fmod(absOf(x), 2.0);  // exact
-    const double n = std::round(2.0 * y);      // exact
-    double r;
-    if (n == 0.0) {
-        r = sin(kPi.hi * y);
-    } else if (n == 1.0) {
-        r = cos(kPi.hi * (y - 0.5));
-    } else if (n == 2.0) {
-        r = sin(kPi.hi * (1.0 - y));
-    } else if (n == 3.0) {
-        r = -cos(kPi.hi * (y - 1.5));
-    } else {
-        r = sin(kPi.hi * (y - 2.0));
+// -c z + the sum of (-1)^k a[k - 2] z^k for k from 2 to count + 1: ln Gamma's series near 1
+// and 2. z is exact (x less 1 or 2).
+double lnGammaSeries(double z, DD c, const double* a, int count) {
+    double p = a[count - 1];
+    for (int i = count - 2; i >= 0; i--) p = a[i] - z * p;
+    return add(mulD(neg(c), z), twoProd(z * z, p)).hi;
+}
+
+// ln Gamma(x) for x > 0 (x.hi at least 2^-54): below 24, Gamma(x) is Gamma(x + n) over
+// x (x + 1) ... (x + n - 1), the product kept in two doubles.
+DD lnGammaPositive(DD x) {
+    if (x.hi >= 24.0) return stirling(x);
+    DD product = x;
+    DD s = addD(x, 1.0);
+    while (s.hi < 24.0) {
+        product = mul(product, s);
+        s = addD(s, 1.0);
     }
-    return withSign(1.0, x) * r;
+    return add(stirling(s), neg(logDD(product)));
+}
+
+// sin t (cosine false) or cos t for |t| <= pi/4, two doubles, by their series to past 2^-110:
+// near the negative zeros of ln Gamma its digits are what is left.
+DD sinOrCosDD(DD t, bool cosine) {
+    const DD t2 = mul(t, t);
+    DD term = cosine ? DD{1.0, 0.0} : t;
+    DD sum = term;
+    for (int n = cosine ? 0 : 1; n < 60; n += 2) {
+        term = neg(div(mul(term, t2), {static_cast<double>((n + 1) * (n + 2)), 0.0}));
+        sum = add(sum, term);
+        if (absOf(term.hi) < 0x1p-112 * absOf(sum.hi)) break;
+    }
+    return sum;
+}
+
+// sin(pi x) in two doubles, exact at the whole and half numbers: x less the nearest half number
+// (exact), times pi in two doubles, then sin or cos of that.
+DD sinPiDD(double x) {
+    const double y = std::fmod(absOf(x), 2.0);  // exact
+    const double n = nearestInt(2.0 * y);       // 0 to 4
+    const DD t = mulD(kPi, y - 0.5 * n);        // y - n/2 exact, at most 1/4
+    DD v;
+    switch (static_cast<int>(n)) {
+        case 1: v = sinOrCosDD(t, true); break;
+        case 2: v = neg(sinOrCosDD(t, false)); break;
+        case 3: v = neg(sinOrCosDD(t, true)); break;
+        default: v = sinOrCosDD(t, false); break;  // 0, and 4 (y - 2)
+    }
+    return x < 0.0 ? neg(v) : v;
+}
+
+// ---- Gamma's quick way ----
+// Ziv's way: Gamma(x) worked out first with less care, its error bounded (under 2^-62 of it),
+// and kept where both ends of that bound round to the same float, as all but about one in a
+// hundred do; the rest go the long way above. Either way the answer is the nearest float.
+
+// ln Gamma(s) for s >= 10 by Stirling's series, within 2^-70 of it: the first term left out
+// (k = 15) is under 2^-73, and those after the first in w = 1/s^2 <= 1/100 in doubles.
+DD stirlingQuick(DD s) {
+    const DD inverse = div({1.0, 0.0}, s);
+    const double w = inverse.hi * inverse.hi;
+    double tail = kStirling[13].hi;
+    for (int k = 12; k >= 1; k--) tail = kStirling[k].hi + w * tail;
+    const DD sum = addD(kStirling[0], w * tail);
+    return add(add(mul(addD(s, -0.5), logDD(s)), neg(s)), add(kHalfLn2Pi, mul(sum, inverse)));
+}
+
+// ln Gamma(x + n) for x > 0, n the least whole number with x + n >= 10, and the product x (x + 1)
+// ... (x + n - 1) in two doubles (1 where n is 0): two products side by side, of every other
+// factor, as each step waits on the one before.
+DD lnGammaQuick(DD x, DD& product) {
+    product = {1.0, 0.0};
+    DD s = x;
+    if (s.hi < 10.0) {
+        DD even = s;
+        DD odd = {1.0, 0.0};
+        s = addD(s, 1.0);
+        while (s.hi < 10.0) {
+            odd = mul(odd, s);
+            s = addD(s, 1.0);
+            if (s.hi >= 10.0) break;
+            even = mul(even, s);
+            s = addD(s, 1.0);
+        }
+        product = mul(even, odd);
+    }
+    return stirlingQuick(s);
+}
+
+// Gamma(x) for x > 0 (x.hi at least 2^-60, at most 171.7) as two doubles times 2^m, within
+// 2^-62 of it: e to ln Gamma(x + n) by expCore (2^-64), divided by the product.
+DD gammaQuick(DD x, int& m) {
+    DD product;
+    const DD l = lnGammaQuick(x, product);
+    const DD e = expCore(l.hi, l.lo, m);
+    return product.hi == 1.0 && product.lo == 0.0 ? e : div(e, product);
+}
+
+// sin t (cosine false) or cos t for |t| <= pi/4 in two doubles, within 2^-66 of it: their series
+// in z = t^2, the terms past z^2 (sin) or z^3 (cos), under 2^-14 of it, in doubles.
+DD sinOrCosQuick(DD t, bool cosine) {
+    const DD z = mul(t, t);
+    double tail = 0.0;
+    if (cosine) {
+        for (int j = 12; j >= 4; j--) tail = ((j & 1) ? -kInvFactorial[2 * j] : kInvFactorial[2 * j]) + z.hi * tail;
+        DD p = {tail, 0.0};
+        p = add(mul(p, z), neg(kInvFactorialDD[6]));
+        p = add(mul(p, z), kInvFactorialDD[4]);
+        p = add(mul(p, z), neg(kInvFactorialDD[2]));
+        return add(mul(p, z), kInvFactorialDD[0]);
+    }
+    for (int j = 11; j >= 3; j--) tail = ((j & 1) ? -kInvFactorial[2 * j + 1] : kInvFactorial[2 * j + 1]) + z.hi * tail;
+    DD p = {tail, 0.0};
+    p = add(mul(p, z), kInvFactorialDD[5]);
+    p = add(mul(p, z), neg(kInvFactorialDD[3]));
+    p = add(mul(p, z), kInvFactorialDD[1]);
+    return mul(t, p);
+}
+
+// sin(pi x) as sinPiDD, within 2^-65 of it.
+DD sinPiQuick(double x) {
+    const double y = std::fmod(absOf(x), 2.0);
+    const double n = nearestInt(2.0 * y);
+    const DD t = mulD(kPi, y - 0.5 * n);
+    DD v;
+    switch (static_cast<int>(n)) {
+        case 1: v = sinOrCosQuick(t, true); break;
+        case 2: v = neg(sinOrCosQuick(t, false)); break;
+        case 3: v = neg(sinOrCosQuick(t, true)); break;
+        default: v = sinOrCosQuick(t, false); break;
+    }
+    return x < 0.0 ? neg(v) : v;
+}
+
+// Whether v (v.hi the nearest float to v.hi + v.lo, not 0), within bound times |v| of the true
+// value, gives its nearest float: both ends of that round to v.hi.
+bool roundsSurely(DD v, double bound) {
+    const double e = bound * absOf(v.hi);
+    return v.hi + (v.lo - e) == v.hi && v.hi + (v.lo + e) == v.hi;
 }
 
 bool isWhole(double x) { return std::floor(x) == x; }
@@ -956,56 +1213,62 @@ double gamma(double x) {
     if (isNaN(x) || x == kInf) return x;
     if (x == -kInf) return kNaN;
     if (x == 0.0) return withSign(kInf, x);
-    if (isWhole(x) && x < 0.0) return kNaN;
-    if (isWhole(x) && x <= 23.0) return kGammaIntegral[static_cast<int>(x) - 1];
-    const double absx = absOf(x);
-    if (absx < 1e-20) return 1.0 / x;
-    if (absx > 200.0) return x < 0.0 ? 0.0 / sinPi(x) : kInf;
-    const double y = absx + kLanczosGMinusHalf;
-    double z;
-    if (absx > kLanczosGMinusHalf) {
-        const double q = y - absx;
-        z = q - kLanczosGMinusHalf;
-    } else {
-        const double q = y - kLanczosGMinusHalf;
-        z = q - absx;
+    if (x < 0.0 && isWhole(x)) return kNaN;
+    if (x > 0.0 && x <= 23.0 && isWhole(x)) return kFactorial[static_cast<int>(x) - 1];
+    if (absOf(x) < 0x1p-60) return 1.0 / x;  // 1/x - gamma + ...: the rest under 2^-60 of it
+    if (x > 171.7) return kInf;
+    int m;
+    if (x > 0.0) {
+        // The quick way first: under 2^-62 of error (2^-64.8 the most measured), tried against
+        // 2^-61; the answer is never subnormal, and 2^m times it exact unless past the largest
+        // float, where it is inf.
+        const DD q = gammaQuick({x, 0.0}, m);
+        if (roundsSurely(q, 0x1p-61)) return scale2(q.hi, m);
+        const DD e = expPrecise(lnGammaPositive({x, 0.0}), m);
+        return roundScaled(e, m);
     }
-    z = z * kLanczosG / y;
-    double r;
-    if (x < 0.0) {
-        r = -kPi.hi / sinPi(absx) / absx * exp(y) / lanczosSum(absx);
-        r -= z * r;
-        if (absx < 140.0) {
-            r /= pow(y, absx - 0.5);
-        } else {
-            const double sqrtpow = pow(y, absx / 2.0 - 0.25);
-            r /= sqrtpow;
-            r /= sqrtpow;
-        }
-    } else {
-        r = lanczosSum(absx) / exp(y);
-        r += z * r;
-        if (absx < 140.0) {
-            r *= pow(y, absx - 0.5);
-        } else {
-            const double sqrtpow = pow(y, absx / 2.0 - 0.25);
-            r *= sqrtpow;
-            r *= sqrtpow;
-        }
+    // Gamma(x) Gamma(1 - x) = pi / sin(pi x); below -190 it is under the smallest subnormal.
+    if (x > -168.0) {  // above it, far from the subnormals
+        const DD g = gammaQuick(twoSum(1.0, -x), m);
+        const DD q = div(kPi, mul(sinPiQuick(x), g));
+        if (roundsSurely(q, 0x1p-61)) return scale2(q.hi, -m);
     }
-    return r;
+    const DD s = sinPiDD(x);
+    if (x < -190.0) return withSign(0.0, s.hi);
+    const DD e = expPrecise(lnGammaPositive(twoSum(1.0, -x)), m);
+    return roundScaled(div(kPi, mul(s, e)), -m);
 }
 
 double lnGamma(double x) {
     if (isNaN(x)) return x;
     if (isInf(x)) return kInf;
-    if (isWhole(x) && x <= 2.0) return x <= 0.0 ? kInf : 0.0;
-    const double absx = absOf(x);
-    if (absx < 1e-20) return -log(absx);
-    double r = log(lanczosSum(absx)) - kLanczosG;
-    r += (absx - 0.5) * (log(absx + kLanczosG - 0.5) - 1.0);
-    if (x < 0.0) r = kLogPi - log(absOf(sinPi(absx))) - log(absx) - r;
-    return r;
+    if (x <= 0.0 && isWhole(x)) return kInf;
+    if (x == 1.0 || x == 2.0) return 0.0;
+    const double ax = absOf(x);
+    if (ax < 0x1p-54) return -log(ax);  // -ln|x| - gamma x + ...: the rest under half an ulp
+    if (x > 0.0) {
+        // Near 1 and 2, where it is 0 and Stirling's way would lose its digits, by its series
+        // there: ln Gamma(1 + z) = -gamma z + the sum of (-1)^k zeta(k) z^k / k for k >= 2, and
+        // ln Gamma(2 + z) = that + ln(1 + z) = (1 - gamma) z + the same with zeta(k) - 1. For
+        // |z| <= 0.1 the terms past k = 29 are under 2^-90 of it.
+        if (x >= 0.9 && x <= 1.1) return lnGammaSeries(x - 1.0, kEulerGamma, kZetaOverK, 28);
+        if (x >= 1.9 && x <= 2.1) return lnGammaSeries(x - 2.0, neg(kOneLessEulerGamma), kZetaLessOneOverK, 20);
+        if (x >= 0x1p900) {
+            // x (ln x - 1): the rest is under 2^-890 of it. Worked out at 2^-100 of x, so that
+            // splitting x for the product does not overflow.
+            if (x > 0x1.754d9278b51a7p+1014) return kInf;  // past it ln Gamma(x) is past the largest float
+            return scale2(mulD(addD(logCore(x), -1.0), scale2(x, -100)).hi, 100);
+        }
+        // Stirling's series from x + n >= 10 is fine enough here (within 2^-70; ln Gamma(x) is
+        // at least 0.04 outside the two windows above).
+        DD product;
+        const DD l = lnGammaQuick({x, 0.0}, product);
+        return product.hi == 1.0 && product.lo == 0.0 ? l.hi : add(l, neg(logDD(product))).hi;
+    }
+    // ln |Gamma(x)| = ln pi - ln |sin(pi x)| - ln Gamma(1 - x); every x below -2^52 is whole.
+    DD s = sinPiDD(x);
+    if (s.hi < 0.0) s = neg(s);
+    return add(add(kLnPi, neg(logDD(s))), neg(lnGammaPositive(twoSum(1.0, -x)))).hi;
 }
 
 double erf(double x) {

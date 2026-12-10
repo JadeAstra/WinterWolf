@@ -67,6 +67,43 @@ def frac_to_decimal(f):
     return Decimal(f.numerator) / Decimal(f.denominator)
 
 
+def bernoulli(n):
+    """B(0) .. B(n) as fractions (Akiyama and Tanigawa's way; B(1) is +1/2 here, unused)."""
+    a = [Fraction(0)] * (n + 1)
+    out = []
+    for m in range(n + 1):
+        a[m] = Fraction(1, m + 1)
+        for j in range(m, 0, -1):
+            a[j - 1] = j * (a[j - 1] - a[j])
+        out.append(a[0])
+    return out
+
+
+B = bernoulli(120)
+
+
+def euler_gamma():
+    """Euler's gamma by Euler and Maclaurin: H(N) - ln N - 1/2N + the sum of B(2j) / (2j N^2j)."""
+    n = 1000
+    total = sum(Decimal(1) / k for k in range(1, n + 1)) - Decimal(n).ln() - Decimal(1) / (2 * n)
+    for j in range(1, 60):
+        total += frac_to_decimal(B[2 * j]) / (2 * j * Decimal(n) ** (2 * j))
+    return total
+
+
+def zeta(s):
+    """zeta(s) for a whole s >= 2 by Euler and Maclaurin: the sum to N - 1, then the rest's
+    integral, half its first term and the Bernoulli terms."""
+    n = 100
+    total = sum(Decimal(1) / Decimal(k) ** s for k in range(1, n))
+    total += Decimal(n) ** (1 - s) / (s - 1) + Decimal(1) / (2 * Decimal(n) ** s)
+    rising = Fraction(s)  # s (s + 1) ... (s + 2j - 2)
+    for j in range(1, 60):
+        total += frac_to_decimal(B[2 * j] / factorial(2 * j) * rising) / Decimal(n) ** (s + 2 * j - 1)
+        rising *= (s + 2 * j - 1) * (s + 2 * j)
+    return total
+
+
 def main():
     out = []
     w = out.append
@@ -164,6 +201,36 @@ def main():
     w("static constexpr double kInvFactorial[25] = {")
     for n in range(25):
         w("    %s," % float(Fraction(1, factorial(n))).hex())
+    w("};")
+    w("// 1/n!, n = 0 .. 6, in two doubles: e^r's series where its terms need more than one.")
+    w("static constexpr DD kInvFactorialDD[7] = {")
+    for n in range(7):
+        w("    %s," % ddtext(Decimal(1) / factorial(n)))
+    w("};")
+    w("")
+
+    # ---- Gamma ----
+    pi = PI
+    euler = euler_gamma()
+    w("// For gamma and ln gamma: ln(2 pi) / 2, ln pi, Euler's gamma and 1 less it.")
+    w("static constexpr DD kHalfLn2Pi = %s;" % ddtext((2 * pi).ln() / 2))
+    w("static constexpr DD kLnPi = %s;" % ddtext(pi.ln()))
+    w("static constexpr DD kEulerGamma = %s;" % ddtext(euler))
+    w("static constexpr DD kOneLessEulerGamma = %s;" % ddtext(1 - euler))
+    w("// B(2k) / (2k (2k - 1)), k = 1 .. 14, B the Bernoulli numbers: Stirling's series for ln gamma.")
+    w("static constexpr DD kStirling[14] = {")
+    for k in range(1, 15):
+        b = B[2 * k]
+        w("    %s," % ddtext(Decimal(b.numerator) / Decimal(b.denominator) / (2 * k * (2 * k - 1))))
+    w("};")
+    w("// zeta(k) / k and (zeta(k) - 1) / k, k = 2 .. 29, for ln gamma's series near 1 and 2.")
+    w("static constexpr double kZetaOverK[28] = {")
+    for k in range(2, 30):
+        w("    %s," % hexd(zeta(k) / k))
+    w("};")
+    w("static constexpr double kZetaLessOneOverK[28] = {")
+    for k in range(2, 30):
+        w("    %s," % hexd((zeta(k) - 1) / k))
     w("};")
 
     print("\n".join(out))

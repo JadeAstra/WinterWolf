@@ -8,9 +8,8 @@
 // the true value, almost always the nearest double (tools/fmath/check.py measures them against
 // Python's decimal). Special values (NaN, infinities, zeros and their signs) as C's Annex F
 // asks. Built of nothing but +, -, *, / and sqrt, with no multiply and add fused into one step
-// (src/fmath.cpp turns that off), so x86-64 and ARM64 give the same. exp, expm1, log1p, sinh,
-// cosh and tanh are glibc's instead (bit for bit what CPython gives on Linux), with glibc's
-// fused steps as explicit fma, which rounds once everywhere: the same bits on every system too.
+// (src/fmath.cpp turns that off), so x86-64 and ARM64 give the same. All of them are
+// WinterWolf's own; other libraries are only what they are measured against.
 namespace ww::fmath {
 
 double sin(double x);
@@ -38,10 +37,16 @@ double atanh(double x);
 
 double pow(double x, double y);
 double hypot(double x, double y);
+// For Complex (src/std/complex.ww): ln sqrt(x^2 + y^2) (log10 with base10), its digits kept
+// where x^2 + y^2 is near 1; atan2(y, x) / ln 10, rounded once from atan2's; and 1 - x^2 - y^2,
+// rounded once (nearly), its digits kept where it is near 0.
+double logHypot(double x, double y, bool base10 = false);
+double argBase10(double x, double y);
+double oneLessSquares(double x, double y);
 
 // plans/math-plan.html (0.9.5078): what Snippy's math computed by itself, now ww's.
 double cbrt(double x);                         // the nearest float; an exact cube's root exactly
-double gamma(double x);                        // CPython's Lanczos way; NaN at 0 > whole x, ±inf at ±0
+double gamma(double x);                        // Stirling's series; NaN at 0 > whole x, ±inf at ±0
 double lnGamma(double x);                      // ln |gamma(x)|; inf at 0 >= whole x
 double erf(double x);                          // the nearest float
 double erfc(double x);                         // 1 - erf(x), the nearest float

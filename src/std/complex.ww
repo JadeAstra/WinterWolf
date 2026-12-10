@@ -1,9 +1,9 @@
 // ---- Complex numbers (2026-11-19) ----
 // A complex number: a real part and an imaginary part, two floats, held as a value (no object of
-// its own, copied where it is passed). The functions are CPython's cmath, step for step, so they
-// give its answers: C99's branch cuts and special values, signed zeros read the same way (1 - z
-// keeps the sign of z's imaginary zero turned round, as a real number less a complex one does
-// there), and an exception where cmath raises one.
+// its own, copied where it is passed). The functions keep C11's branch cuts and special values
+// (its Annex G), signed zeros read as it reads them (1 - z keeps the sign of z's imaginary zero
+// turned round, as a real number less a complex one does there), and throw where Python's cmath
+// raises.
 //
 //   val z = Complex.of(3, 4)                    // 3.0+4.0i
 //   println(z.abs(), z * Complex.i, 1 / z, z.sqrt(), Complex.of(-1).sqrt())
@@ -67,7 +67,7 @@ value Complex(val re : float, val im : float) {
   op -() : Complex => Complex(-re, -im)
   // The product.
   // Infinities that would come out NaN + NaN i are recovered as C11's Annex G (_Cmultd) recovers
-  // them, as CPython's does: (1 + 0i) * (inf + NaN i) is inf + NaN i, not NaN + NaN i.
+  // them: (1 + 0i) * (inf + NaN i) is inf + NaN i, not NaN + NaN i.
   op *(other : Complex) : Complex {
     var a = re
     var b = im
@@ -112,7 +112,7 @@ value Complex(val re : float, val im : float) {
   op *(other : int) : Complex => this * other.toFloat()
   // Divided by Smith's way, which neither overflows nor underflows on the way where the
   // answer itself does not; infinities and zeros that would come out NaN + NaN i recovered as
-  // C11's Annex G (_Cdivd) recovers them, as CPython's does: (inf + NaN i) / (1 + i) is inf - inf i.
+  // C11's Annex G (_Cdivd) recovers them: (inf + NaN i) / (1 + i) is inf - inf i.
   op /(other : Complex) : Complex {
     val c = other.re
     val d = other.im
@@ -149,10 +149,9 @@ value Complex(val re : float, val im : float) {
   // Divided by an int.
   op /(other : int) : Complex => this / other.toFloat()
 
-  // Its size: the distance from 0, without overflow on the way; as CPython's abs() of a complex
-  // gives it (the C library's hypot, glibc's on Linux, not quite always the nearest float as
-  // Math.hypot is). An infinite part makes it infinite, NaN beside it or not.
-  fun abs() : float => __cmHypot(re, im)
+  // Its size: the distance from 0, without overflow on the way, the nearest float (Math.hypot).
+  // An infinite part makes it infinite, NaN beside it or not.
+  fun abs() : float => Math.hypot(re, im)
   // Its angle from the positive real axis, in radians, from -pi to pi.
   fun arg() : float => Math.atan2(im, re)
   // Its mirror in the real axis: the imaginary part's sign turned round.
@@ -193,9 +192,9 @@ value Complex(val re : float, val im : float) {
   fun pow(x : float) : Complex => pow(Complex(x, 0.0))
 
   // ---- Functions ----
-  // Each as CPython's cmath works it out (its Modules/cmathmodule.c: the same steps in the same
-  // order, its tables of special values from C99's Annex G), so each gives CPython's answer, its
-  // signs of zero and its infinities too. Where CPython raises, these throw: an
+  // Each within a few ulps of the true value (tools/complex/check.py measures them), its
+  // special values, signs of zero and infinities as C11's Annex G gives them. Where Python's cmath
+  // raises, these throw: an
   // IllegalArgumentException "math domain error" where it raises ValueError (log of 0; atanh of
   // 1 or -1, atan of i or -i; exp, cosh, sinh, cos and sin of an infinite imaginary part (real
   // for cos and sin) beside a number; tanh and tan likewise beside a finite one), an
@@ -218,8 +217,8 @@ value Complex(val re : float, val im : float) {
   }
   // The logarithm in base 10.
   fun log10() : Complex {
-    val r = log()
-    return Complex(r.re / __cmLn10, r.im / __cmLn10)
+    if (re == 0.0 and im == 0.0) { throw __cmathDomain() }
+    return Complex(__cmLog10Hypot(re, im), __cmLog10Arg(re, im))
   }
   // The sine: -i sinh(i z).
   fun sin() : Complex {
@@ -316,7 +315,7 @@ op float.-(other : Complex) : Complex => Complex(this - other.re, -other.im)
 // The float times a Complex.
 op float.*(other : Complex) : Complex => Complex(this * other.re, this * other.im)
 // The float divided by a Complex: Smith's way as Complex / Complex, with no imaginary part on the
-// left to add in (so its signs of zero come out as CPython's, and C11's: 2.0 / (-0.0 + 2i) is
+// left to add in (so its signs of zero come out as C11's: 2.0 / (-0.0 + 2i) is
 // -0.0 - 1i), and the zeros recovered where an infinite divisor gives NaN + NaN i.
 op float./(other : Complex) : Complex {
   val c = other.re
@@ -356,29 +355,41 @@ fun __negative(x : float) : bool => x < 0.0 or (x == 0.0 and 1.0 / x < 0.0)
 val __complexNaN = 0.0 / 0.0
 val __complexInfinity = 1.0 / 0.0
 
-// ---- CPython's cmath (Modules/cmathmodule.c, CPython 3.14; Copyright (c) 2001 Python Software
-// Foundation, under the PSF License Agreement), its steps for Complex's functions ----
+// ---- The functions under Complex's ----
+// Their special values (infinities, NaN, the signs of zeros) are C11's Annex G's (G.6), each
+// case as it lists it, or as its symmetries give it: conj(f(z)) is f(conj(z)), and the odd ones
+// turn round with z. Finite numbers by the formulas below, the inverse functions by Kahan's
+// ("Branch Cuts for Complex Elementary Functions, or Much Ado About Nothing's Sign Bit", 1987),
+// which keep their digits by the cuts and near 1 and -1.
 
-val __cmP = Math.pi
-val __cmP12 = 0.5 * Math.pi
-val __cmP14 = 0.25 * Math.pi
-val __cmP34 = 0.75 * Math.pi
+val __cmPi = Math.pi
+val __cmHalfPi = 0.5 * Math.pi
+val __cmQuarterPi = 0.25 * Math.pi
+val __cmThreeQuarterPi = 0.75 * Math.pi
 val __cmInf = 1.0 / 0.0
 val __cmNaN = 0.0 / 0.0
-val __cmE = Math.e
-val __cmLn2 = 0.6931471805599453
-val __cmLn10 = 2.302585092994046
-val __cmDblMin = 2.2250738585072014e-308
-// DBL_MAX / 4, past which the inverse functions and log scale down so as not to overflow; its
-// square root, and its logarithm, past which exp, cosh, sinh and tanh take another way.
-val __cmLarge = 1.7976931348623157e308 / 4.0
-val __cmSqrtLarge = 6.703903964971298e+153
-val __cmLogLarge = 708.3964185322641
-val __cmSqrtDblMin = 1.4916681462400413e-154
+val __cmLn2 = Math.ln(2.0)
+// Past 2^28 the inverse functions are log(2z)'s, their next terms under 2^-56 of them; past
+// 2^500, atanh(z) is 1/z + pi/2 i. sqrt scales its parts past 2^1020 and under 2^-1000.
+val __cmLarge = Math.ldexp(1.0, 28)
+val __cmHuge = Math.ldexp(1.0, 500)
+val __cmSqrtBig = Math.ldexp(1.0, 1020)
+val __cmSqrtSmall = Math.ldexp(1.0, -1000)
+val __cmUp600 = Math.ldexp(1.0, 600)
+val __cmDown300 = Math.ldexp(1.0, -300)
+val __cmDown600 = Math.ldexp(1.0, -600)
+
+// ln sqrt(x^2 + y^2), its digits kept where x^2 + y^2 is near 1; that and atan2(y, x) over ln 10;
+// and 1 - x^2 - y^2, its digits kept where it is near 0: src/fmath.cpp's, in two doubles.
+external fun __cmLnHypot(x : float, y : float) : float
+external fun __cmLog10Hypot(x : float, y : float) : float
+external fun __cmLog10Arg(x : float, y : float) : float
+external fun __cmOneLessSquares(x : float, y : float) : float
 
 fun __cmathDomain() : IllegalArgumentException => IllegalArgumentException("math domain error")
 
-// `r`, unless `z` is finite and `r` is not: CPython's OverflowError.
+// `r`, unless `z` is finite and `r` has an infinite part: then the answer is past the largest
+// float, an ArithmeticException "math range error".
 fun __cmathRange(z : Complex, r : Complex) : Complex {
   if (z.re.isFinite() and z.im.isFinite() and (r.re.isInfinite() or r.im.isInfinite())) {
     throw ArithmeticException("math range error")
@@ -386,319 +397,251 @@ fun __cmathRange(z : Complex, r : Complex) : Complex {
   return r
 }
 
-// `magnitude`'s size with `sign`'s sign bit (a NaN's too), as C's copysign.
-fun __cmCopySign(magnitude : float, sign : float) : float => sign.toBits() < 0 ? -Math.abs(magnitude) : Math.abs(magnitude)
+// `size`'s size with `sign`'s sign, -0.0 counted below 0 (a NaN's taken as above).
+fun __cmSign(size : float, sign : float) : float => __negative(sign) ? -Math.abs(size) : Math.abs(size)
 
-// CPython's kinds of float for its tables: 0 -inf, 1 below 0, 2 -0.0, 3 0.0, 4 above 0, 5 inf, 6 NaN.
-fun __cmKind(x : float) : int {
-  if (x.isNaN()) { return 6 }
-  if (x.isInfinite()) { return x > 0.0 ? 5 : 0 }
-  if (x == 0.0) { return x.toBits() < 0 ? 2 : 3 }
-  return x > 0.0 ? 4 : 1
-}
-
-// The answer for `z` from a table of special values: seven rows by the real part's kind, seven
-// pairs in each by the imaginary part's.
-fun __cmSpecial(table : view List<float>, z : Complex) : Complex {
-  val k = (__cmKind(z.re) * 7 + __cmKind(z.im)) * 2
-  return Complex(table[k], table[k + 1])
-}
-
+// The principal square root: t = sqrt((|x| + |z|) / 2), then t + y/2t i where x >= 0, and
+// |y|/2t ± t i where it is not. Parts past 2^1020 scaled by 1/4 first, and both under 2^-1000
+// by 2^600, so that |x| + |z| neither overflows nor loses digits as a subnormal.
 fun __cmathSqrt(z : Complex) : Complex {
-  // s = sqrt((x + hypot(x, y)) / 2) as 2 sqrt(x/8 + hypot(x/8, y/8)), which cannot overflow; both
-  // parts scaled up by 2^53 where both are below the smallest normal float.
-  if (!z.re.isFinite() or !z.im.isFinite()) { return __cmSpecial(__cmSqrtTable, z) }
-  if (z.re == 0.0 and z.im == 0.0) { return Complex(0.0, z.im) }
-  var ax = Math.abs(z.re)
-  val ay = Math.abs(z.im)
-  var s = 0.0
-  if (ax < __cmDblMin and ay < __cmDblMin) {
-    ax = Math.ldexp(ax, 53)
-    s = Math.ldexp(Math.sqrt(ax + __cmHypot(ax, Math.ldexp(ay, 53))), -27)
-  } else {
-    ax = ax / 8.0
-    s = 2.0 * Math.sqrt(ax + __cmHypot(ax, ay / 8.0))
+  val x = z.re
+  val y = z.im
+  if (y.isInfinite()) { return Complex(__cmInf, y) }
+  if (x.isNaN()) { return Complex(x, __cmNaN) }
+  if (x.isInfinite()) {
+    if (y.isNaN()) { return x > 0.0 ? Complex(x, y) : Complex(__cmNaN, __cmInf) }
+    return x > 0.0 ? Complex(x, __cmSign(0.0, y)) : Complex(0.0, __cmSign(__cmInf, y))
   }
-  val d = ay / (2.0 * s)
-  return z.re >= 0.0 ? Complex(s, __cmCopySign(d, z.im)) : Complex(d, __cmCopySign(s, z.im))
+  if (y.isNaN()) { return Complex(__cmNaN, __cmNaN) }
+  if (x == 0.0 and y == 0.0) { return Complex(0.0, y) }
+  var ax = Math.abs(x)
+  var ay = Math.abs(y)
+  var scale = 1.0
+  if (ax > __cmSqrtBig or ay > __cmSqrtBig) {
+    ax = 0.25 * ax
+    ay = 0.25 * ay
+    scale = 2.0
+  } else if (ax < __cmSqrtSmall and ay < __cmSqrtSmall) {
+    ax = ax * __cmUp600
+    ay = ay * __cmUp600
+    scale = __cmDown300
+  }
+  val t = Math.sqrt(0.5 * (ax + Math.hypot(ax, ay)))
+  val u = ay / (2.0 * t)
+  if (x >= 0.0) { return Complex(scale * t, __cmSign(scale * u, y)) }
+  return Complex(scale * u, __cmSign(scale * t, y))
 }
 
-fun __cmathLog(z : Complex) : Complex {
-  if (!z.re.isFinite() or !z.im.isFinite()) { return __cmSpecial(__cmLogTable, z) }
-  val ax = Math.abs(z.re)
-  val ay = Math.abs(z.im)
-  var real = 0.0
-  if (ax > __cmLarge or ay > __cmLarge) {
-    real = Math.ln(__cmHypot(ax / 2.0, ay / 2.0)) + __cmLn2
-  } else if (ax < __cmDblMin and ay < __cmDblMin) {
-    if (ax > 0.0 or ay > 0.0) {
-      // Its size subnormal: scaled up by 2^53 first.
-      real = Math.ln(__cmHypot(Math.ldexp(ax, 53), Math.ldexp(ay, 53))) - 53.0 * __cmLn2
-    } else {
-      real = -__cmInf
-    }
-  } else {
-    val h = __cmHypot(ax, ay)
-    if (0.71 <= h and h <= 1.73) {
-      // Near a size of 1, from log1p, where ln loses the digits that matter.
-      val am = ax > ay ? ax : ay
-      val an = ax > ay ? ay : ax
-      real = __cmLog1p((am - 1.0) * (am + 1.0) + an * an) / 2.0
-    } else {
-      real = Math.ln(h)
-    }
-  }
-  return Complex(real, Math.atan2(z.im, z.re))
-}
-
-// log1p, its zeros kept (CPython's _Py_log1p).
-fun __cmLog1p(x : float) : float => x == 0.0 ? x : Math.log1p(x)
-
-// sqrt(x^2 + y^2) as the C library's hypot gives it on Linux (glibc's), which cmath and CPython's
-// abs() of a complex call: Borges's corrected way ("An Improved Algorithm for hypot(a,b)", 2019,
-// without fused steps): the square root of x^2 + y^2 rounded, then less (h^2 - x^2 - y^2) / 2h,
-// that worked out from h's distance to the larger or the smaller part so nothing cancels. Scaled
-// by 2^600 either way where the parts' squares would overflow or underflow. Bit for bit glibc's on
-// a million pairs (tools/complex/glibc_hypot.py; tests/cmath_python.ww tries 20,000 through abs()).
-val __cm2m54 = Math.ldexp(1.0, -54)
-val __cm2p511 = Math.ldexp(1.0, 511)
-val __cm2m500 = Math.ldexp(1.0, -500)
-val __cm2p600 = Math.ldexp(1.0, 600)
-val __cm2m600 = Math.ldexp(1.0, -600)
-fun __cmHypot(a : float, b : float) : float {
-  var x = Math.abs(a)
-  var y = Math.abs(b)
-  if (x.isInfinite() or y.isInfinite()) { return __cmInf }
-  if (x.isNaN() or y.isNaN()) { return x + y }
-  if (x < y) {
-    val t = x
-    x = y
-    y = t
-  }
-  if (y <= x * __cm2m54) { return x + y }
-  if (x > __cm2p511) { return __cmHypotKernel(x * __cm2m600, y * __cm2m600) * __cm2p600 }
-  if (y < __cm2m500) { return __cmHypotKernel(x * __cm2p600, y * __cm2p600) * __cm2m600 }
-  return __cmHypotKernel(x, y)
-}
-
-fun __cmHypotKernel(x : float, y : float) : float {
-  val h = Math.sqrt(x * x + y * y)
-  var t1 = 0.0
-  var t2 = 0.0
-  if (h <= 2.0 * y) {
-    val d = h - y
-    t1 = x * (2.0 * d - x)
-    t2 = (d - 2.0 * (x - y)) * d
-  } else {
-    val d = h - x
-    t1 = 2.0 * d * (x - 2.0 * y)
-    t2 = (4.0 * d - y) * y + d * d
-  }
-  return h - (t1 + t2) / (2.0 * h)
-}
-
+// e^x (cos y + i sin y). Past x = 709, where e^x alone overflows and the answer may not, e^(x/2)
+// twice.
 fun __cmathExp(z : Complex) : Complex {
-  if (!z.re.isFinite() or !z.im.isFinite()) {
-    if (z.re.isInfinite() and z.im.isFinite() and z.im != 0.0) {
-      if (z.re > 0.0) { return Complex(__cmCopySign(__cmInf, Math.cos(z.im)), __cmCopySign(__cmInf, Math.sin(z.im))) }
-      return Complex(__cmCopySign(0.0, Math.cos(z.im)), __cmCopySign(0.0, Math.sin(z.im)))
+  val x = z.re
+  val y = z.im
+  if (x.isFinite() and y.isFinite()) {
+    if (y == 0.0) { return Complex(Math.exp(x), y) }
+    if (x > 709.0) {
+      val h = Math.exp(0.5 * x)
+      return Complex(Math.cos(y) * h * h, Math.sin(y) * h * h)
     }
-    return __cmSpecial(__cmExpTable, z)
+    val e = Math.exp(x)
+    return Complex(e * Math.cos(y), e * Math.sin(y))
   }
-  if (z.re > __cmLogLarge) {
-    val l = Math.exp(z.re - 1.0)
-    return Complex(l * Math.cos(z.im) * __cmE, l * Math.sin(z.im) * __cmE)
+  if (x.isNaN()) { return y == 0.0 ? Complex(x, y) : Complex(__cmNaN, __cmNaN) }
+  if (x.isInfinite()) {
+    if (x > 0.0) {
+      if (y == 0.0) { return Complex(x, y) }
+      if (y.isFinite()) { return Complex(__cmSign(__cmInf, Math.cos(y)), __cmSign(__cmInf, Math.sin(y))) }
+      return Complex(__cmInf, __cmNaN)
+    }
+    if (y.isFinite()) { return Complex(__cmSign(0.0, Math.cos(y)), __cmSign(0.0, Math.sin(y))) }
+    return Complex(0.0, 0.0)
   }
-  val l = Math.exp(z.re)
-  return Complex(l * Math.cos(z.im), l * Math.sin(z.im))
+  return Complex(__cmNaN, __cmNaN)  // x finite, y infinite or NaN
 }
 
-fun __cmathCosh(z : Complex) : Complex {
-  if (!z.re.isFinite() or !z.im.isFinite()) {
-    if (z.re.isInfinite() and z.im.isFinite() and z.im != 0.0) {
-      val re = __cmCopySign(__cmInf, Math.cos(z.im))
-      val im = __cmCopySign(__cmInf, Math.sin(z.im))
-      return z.re > 0.0 ? Complex(re, im) : Complex(re, -im)
-    }
-    return __cmSpecial(__cmCoshTable, z)
-  }
-  if (Math.abs(z.re) > __cmLogLarge) {
-    // cosh(x) past the largest float, cosh(z) perhaps not.
-    val x1 = z.re - __cmCopySign(1.0, z.re)
-    return Complex(Math.cos(z.im) * Math.cosh(x1) * __cmE, Math.sin(z.im) * Math.sinh(x1) * __cmE)
-  }
-  return Complex(Math.cos(z.im) * Math.cosh(z.re), Math.sin(z.im) * Math.sinh(z.re))
-}
+// ln |z| + i arg z: the real part from both parts at once (near |z| = 1 too), the angle atan2's,
+// whose special values are those Annex G asks of log's.
+fun __cmathLog(z : Complex) : Complex => Complex(__cmLnHypot(z.re, z.im), Math.atan2(z.im, z.re))
 
+// sinh x cos y + i cosh x sin y, past |x| = 709 by e^(|x|/2) twice.
 fun __cmathSinh(z : Complex) : Complex {
-  if (!z.re.isFinite() or !z.im.isFinite()) {
-    if (z.re.isInfinite() and z.im.isFinite() and z.im != 0.0) {
-      val re = __cmCopySign(__cmInf, Math.cos(z.im))
-      val im = __cmCopySign(__cmInf, Math.sin(z.im))
-      return z.re > 0.0 ? Complex(re, im) : Complex(-re, im)
+  val x = z.re
+  val y = z.im
+  if (x.isFinite() and y.isFinite()) {
+    if (y == 0.0) { return Complex(Math.sinh(x), y) }
+    if (Math.abs(x) > 709.0) {
+      val h = Math.exp(0.5 * Math.abs(x))
+      return Complex(__cmSign(1.0, x) * Math.cos(y) * h * (0.5 * h), Math.sin(y) * h * (0.5 * h))
     }
-    return __cmSpecial(__cmSinhTable, z)
+    return Complex(Math.sinh(x) * Math.cos(y), Math.cosh(x) * Math.sin(y))
   }
-  if (Math.abs(z.re) > __cmLogLarge) {
-    val x1 = z.re - __cmCopySign(1.0, z.re)
-    return Complex(Math.cos(z.im) * Math.sinh(x1) * __cmE, Math.sin(z.im) * Math.cosh(x1) * __cmE)
+  if (x.isInfinite()) {
+    if (y == 0.0) { return Complex(x, y) }
+    if (y.isFinite()) { return Complex(__cmSign(__cmInf, x * Math.cos(y)), __cmSign(__cmInf, Math.sin(y))) }
+    return Complex(__cmInf, __cmNaN)  // Annex G leaves the infinity's sign open: +, as CPython's
   }
-  return Complex(Math.cos(z.im) * Math.sinh(z.re), Math.sin(z.im) * Math.cosh(z.re))
+  if (x.isNaN()) { return y == 0.0 ? Complex(x, y) : Complex(__cmNaN, __cmNaN) }
+  return x == 0.0 ? Complex(0.0, __cmNaN) : Complex(__cmNaN, __cmNaN)  // y infinite or NaN; 0's sign +
 }
 
+// cosh x cos y + i sinh x sin y, past |x| = 709 by e^(|x|/2) twice.
+fun __cmathCosh(z : Complex) : Complex {
+  val x = z.re
+  val y = z.im
+  if (x.isFinite() and y.isFinite()) {
+    if (y == 0.0) { return Complex(Math.cosh(x), __cmSign(0.0, x) * y) }
+    if (Math.abs(x) > 709.0) {
+      val h = Math.exp(0.5 * Math.abs(x))
+      return Complex(Math.cos(y) * h * (0.5 * h), __cmSign(1.0, x) * Math.sin(y) * h * (0.5 * h))
+    }
+    return Complex(Math.cosh(x) * Math.cos(y), Math.sinh(x) * Math.sin(y))
+  }
+  if (x.isInfinite()) {
+    if (y == 0.0) { return Complex(__cmInf, __cmSign(0.0, x) * y) }
+    if (y.isFinite()) { return Complex(__cmSign(__cmInf, Math.cos(y)), __cmSign(__cmInf, x * Math.sin(y))) }
+    return Complex(__cmInf, __cmNaN)
+  }
+  if (x.isNaN()) { return y == 0.0 ? Complex(x, 0.0) : Complex(__cmNaN, __cmNaN) }  // 0's sign open: +
+  return x == 0.0 ? Complex(__cmNaN, 0.0) : Complex(__cmNaN, __cmNaN)  // y infinite or NaN
+}
+
+// Kahan's: with t = tan y, b = 1 + t^2, s = sinh x, (b s sqrt(1 + s^2) + t i) / (1 + b s^2),
+// which loses no digits where cosh 2x + cos 2y would; past |x| = 22, ±1 + 4 sin y cos y e^-2|x| i.
 fun __cmathTanh(z : Complex) : Complex {
-  // (tanh(x)(1 + tan(y)^2) + i tan(y)(1 - tanh(x)^2)) / (1 + tan(y)^2 tanh(x)^2), 1 - tanh(x)^2 as
-  // 1 / cosh(x)^2, and as 4 e^-2|x| where cosh(x) would overflow.
-  if (!z.re.isFinite() or !z.im.isFinite()) {
-    if (z.re.isInfinite() and z.im.isFinite() and z.im != 0.0) {
-      return Complex(z.re > 0.0 ? 1.0 : -1.0, __cmCopySign(0.0, 2.0 * Math.sin(z.im) * Math.cos(z.im)))
+  val x = z.re
+  val y = z.im
+  if (x.isFinite() and y.isFinite()) {
+    if (Math.abs(x) > 22.0) {
+      return Complex(__cmSign(1.0, x), 4.0 * Math.sin(y) * Math.cos(y) * Math.exp(-2.0 * Math.abs(x)))
     }
-    return __cmSpecial(__cmTanhTable, z)
+    val t = Math.tan(y)
+    val b = 1.0 + t * t
+    val s = Math.sinh(x)
+    val d = 1.0 + b * s * s
+    return Complex(b * s * Math.sqrt(1.0 + s * s) / d, t / d)
   }
-  if (Math.abs(z.re) > __cmLogLarge) {
-    return Complex(__cmCopySign(1.0, z.re), 4.0 * Math.sin(z.im) * Math.cos(z.im) * Math.exp(-2.0 * Math.abs(z.re)))
+  if (x.isInfinite()) {
+    if (y.isFinite()) { return Complex(__cmSign(1.0, x), __cmSign(0.0, Math.sin(y) * Math.cos(y))) }
+    return Complex(__cmSign(1.0, x), 0.0)  // 0's sign open: +
   }
-  val tx = Math.tanh(z.re)
-  val ty = Math.tan(z.im)
-  val cx = 1.0 / Math.cosh(z.re)
-  val txty = tx * ty
-  val denom = 1.0 + txty * txty
-  return Complex(tx * (1.0 + ty * ty) / denom, ((ty / denom) * cx) * cx)
+  if (x.isNaN()) { return y == 0.0 ? Complex(x, y) : Complex(__cmNaN, __cmNaN) }
+  // x finite, y infinite or NaN: at x = 0, C17's 0 + NaN i, the 0 x's.
+  return x == 0.0 ? Complex(x, __cmNaN) : Complex(__cmNaN, __cmNaN)
 }
 
+// asinh z = -i asin(iz), and Kahan's asin w = atan(Re w / Re(sqrt(1 - w) sqrt(1 + w)))
+// + asinh(Im(conj(sqrt(1 - w)) sqrt(1 + w))) i; far out ln 2z.
 fun __cmathAsinh(z : Complex) : Complex {
-  if (!z.re.isFinite() or !z.im.isFinite()) { return __cmSpecial(__cmAsinhTable, z) }
-  if (Math.abs(z.re) > __cmLarge or Math.abs(z.im) > __cmLarge) {
-    val l = Math.ln(__cmHypot(z.re / 2.0, z.im / 2.0)) + __cmLn2 * 2.0
-    val re = z.im >= 0.0 ? __cmCopySign(l, z.re) : -__cmCopySign(l, -z.re)
-    return Complex(re, Math.atan2(z.im, Math.abs(z.re)))
+  val x = z.re
+  val y = z.im
+  if (x.isFinite() and y.isFinite()) {
+    if (Math.abs(x) > __cmLarge or Math.abs(y) > __cmLarge) {
+      return Complex(__cmSign(__cmLn2 + __cmLnHypot(x, y), x), Math.atan2(y, Math.abs(x)))
+    }
+    val a = __cmathSqrt(Complex(1.0 + y, -x))  // 1 - w, w = iz = -y + x i
+    val b = __cmathSqrt(Complex(1.0 - y, x))   // 1 + w
+    return Complex(Math.asinh(a.re * b.im - a.im * b.re), Math.atan2(y, a.re * b.re - a.im * b.im))
   }
-  val s1 = __cmathSqrt(Complex(1.0 + z.im, -z.re))
-  val s2 = __cmathSqrt(Complex(1.0 - z.im, z.re))
-  return Complex(Math.asinh(s1.re * s2.im - s2.re * s1.im), Math.atan2(z.im, s1.re * s2.re - s1.im * s2.im))
+  // For x and y of + signs; the parts take theirs.
+  var re = __cmNaN
+  var im = __cmNaN
+  if (y.isInfinite()) {
+    re = __cmInf
+    im = x.isNaN() ? __cmNaN : x.isInfinite() ? __cmQuarterPi : __cmHalfPi
+  } else if (x.isInfinite()) {
+    re = __cmInf
+    im = y.isNaN() ? __cmNaN : 0.0
+  } else if (x.isNaN() and y == 0.0) {
+    im = 0.0
+  }
+  return Complex(__cmSign(re, x), __cmSign(im, y))
 }
 
+// Kahan's: 2 atan(Re sqrt(1 - z) / Re sqrt(1 + z)) + asinh(Im(conj(sqrt(1 + z)) sqrt(1 - z))) i;
+// far out arg z - ln 2z i, its imaginary part's sign y's turned round.
 fun __cmathAcos(z : Complex) : Complex {
-  if (!z.re.isFinite() or !z.im.isFinite()) { return __cmSpecial(__cmAcosTable, z) }
-  if (Math.abs(z.re) > __cmLarge or Math.abs(z.im) > __cmLarge) {
-    val l = Math.ln(__cmHypot(z.re / 2.0, z.im / 2.0)) + __cmLn2 * 2.0
-    return Complex(Math.atan2(Math.abs(z.im), z.re), -__cmCopySign(l, z.im))
+  val x = z.re
+  val y = z.im
+  if (x.isFinite() and y.isFinite()) {
+    if (Math.abs(x) > __cmLarge or Math.abs(y) > __cmLarge) {
+      return Complex(Math.atan2(Math.abs(y), x), __cmSign(__cmLn2 + __cmLnHypot(x, y), -y))
+    }
+    val a = __cmathSqrt(Complex(1.0 - x, -y))  // 1 - z
+    val b = __cmathSqrt(Complex(1.0 + x, y))   // 1 + z
+    return Complex(2.0 * Math.atan2(a.re, b.re), Math.asinh(b.re * a.im - b.im * a.re))
   }
-  val s1 = __cmathSqrt(Complex(1.0 - z.re, -z.im))
-  val s2 = __cmathSqrt(Complex(1.0 + z.re, z.im))
-  return Complex(2.0 * Math.atan2(s1.re, s2.re), Math.asinh(s2.re * s1.im - s2.im * s1.re))
+  // For y of + sign (the imaginary part below 0); y's sign turns it round.
+  var re = __cmNaN
+  var im = __cmNaN
+  if (y.isInfinite()) {
+    re = x.isNaN() ? __cmNaN : x == __cmInf ? __cmQuarterPi : x == -__cmInf ? __cmThreeQuarterPi : __cmHalfPi
+    im = __cmInf
+  } else if (x.isInfinite()) {
+    re = y.isNaN() ? __cmNaN : x > 0.0 ? 0.0 : __cmPi
+    im = __cmInf
+  } else if (x == 0.0) {
+    re = __cmHalfPi  // y NaN
+  }
+  return Complex(re, __cmSign(im, -y))
 }
 
+// Kahan's: asinh(Re(conj(sqrt(z - 1)) sqrt(z + 1))) + 2 atan(Im sqrt(z - 1) / Re sqrt(z + 1)) i;
+// far out ln 2z.
 fun __cmathAcosh(z : Complex) : Complex {
-  if (!z.re.isFinite() or !z.im.isFinite()) { return __cmSpecial(__cmAcoshTable, z) }
-  if (Math.abs(z.re) > __cmLarge or Math.abs(z.im) > __cmLarge) {
-    return Complex(Math.ln(__cmHypot(z.re / 2.0, z.im / 2.0)) + __cmLn2 * 2.0, Math.atan2(z.im, z.re))
+  val x = z.re
+  val y = z.im
+  if (x.isFinite() and y.isFinite()) {
+    if (Math.abs(x) > __cmLarge or Math.abs(y) > __cmLarge) {
+      return Complex(__cmLn2 + __cmLnHypot(x, y), __cmSign(Math.atan2(Math.abs(y), x), y))
+    }
+    val a = __cmathSqrt(Complex(x - 1.0, y))  // z - 1
+    val b = __cmathSqrt(Complex(x + 1.0, y))  // z + 1
+    return Complex(Math.asinh(a.re * b.re + a.im * b.im), 2.0 * Math.atan2(a.im, b.re))
   }
-  val s1 = __cmathSqrt(Complex(z.re - 1.0, z.im))
-  val s2 = __cmathSqrt(Complex(z.re + 1.0, z.im))
-  return Complex(Math.asinh(s1.re * s2.re + s1.im * s2.im), 2.0 * Math.atan2(s1.im, s2.re))
+  // For y of + sign; y's sign is the imaginary part's.
+  var re = __cmNaN
+  var im = __cmNaN
+  if (y.isInfinite()) {
+    re = __cmInf
+    im = x.isNaN() ? __cmNaN : x == __cmInf ? __cmQuarterPi : x == -__cmInf ? __cmThreeQuarterPi : __cmHalfPi
+  } else if (x.isInfinite()) {
+    re = __cmInf
+    im = y.isNaN() ? __cmNaN : x > 0.0 ? 0.0 : __cmPi
+  } else if (x == 0.0) {
+    im = __cmHalfPi  // y NaN: C17's NaN + pi/2 i
+  }
+  return Complex(re, __cmSign(im, y))
 }
 
+// ln((1 + z) / (1 - z)) / 2 as Kahan works it out: for x >= 0 (atanh is odd),
+// ln(1 + 4x / ((1 - x)^2 + y^2)) / 4 + atan2(2y, 1 - x^2 - y^2) / 2 i, 1 - x^2 - y^2 with its
+// digits kept near the unit circle; at 1 + y i for a y too small to square, ln(2 / |y|) / 2;
+// far out 1/z + ±pi/2 i.
 fun __cmathAtanh(z : Complex) : Complex {
-  if (!z.re.isFinite() or !z.im.isFinite()) { return __cmSpecial(__cmAtanhTable, z) }
-  // Odd: worked out for a real part of 0 or more.
-  if (z.re < 0.0) {
-    val r = __cmathAtanh(Complex(-z.re, -z.im))
-    return Complex(-r.re, -r.im)
+  val x = z.re
+  val y = z.im
+  if (x.isFinite() and y.isFinite()) {
+    val ax = Math.abs(x)
+    val ay = Math.abs(y)
+    if (ax > __cmHuge or ay > __cmHuge) {
+      val h = Math.hypot(x * __cmDown600, y * __cmDown600)
+      return Complex(x * __cmDown600 / h / h * __cmDown600, __cmSign(__cmHalfPi, y))
+    }
+    val d = (1.0 - ax) * (1.0 - ax) + ay * ay
+    val re = d < __cmSqrtSmall ? 0.5 * (__cmLnHypot(1.0 + ax, ay) - __cmLnHypot(1.0 - ax, ay)) : 0.25 * Math.log1p(4.0 * ax / d)
+    return Complex(__cmSign(re, x), 0.5 * Math.atan2(2.0 * y, __cmOneLessSquares(ax, ay)))
   }
-  val ay = Math.abs(z.im)
-  if (z.re > __cmSqrtLarge or ay > __cmSqrtLarge) {
-    // Large: 1 / z + or - i pi / 2.
-    val h = __cmHypot(z.re / 2.0, z.im / 2.0)
-    return Complex(z.re / 4.0 / h / h, __cmCopySign(Math.pi / 2.0, z.im))
+  // For x and y of + signs; the parts take theirs.
+  var re = __cmNaN
+  var im = __cmNaN
+  if (y.isInfinite()) {
+    re = 0.0
+    im = __cmHalfPi
+  } else if (x.isInfinite()) {
+    re = 0.0
+    im = y.isNaN() ? __cmNaN : __cmHalfPi
+  } else if (x == 0.0) {
+    re = 0.0  // y NaN
   }
-  if (z.re == 1.0 and ay < __cmSqrtDblMin) {
-    if (ay == 0.0) { return Complex(__cmInf, z.im) }
-    return Complex(-Math.ln(Math.sqrt(ay) / Math.sqrt(__cmHypot(ay, 2.0))), __cmCopySign(Math.atan2(2.0, -ay) / 2.0, z.im))
-  }
-  return Complex(__cmLog1p(4.0 * z.re / ((1.0 - z.re) * (1.0 - z.re) + ay * ay)) / 4.0,
-                 -Math.atan2(-2.0 * z.im, (1.0 - z.re) * (1.0 + z.re) - ay * ay) / 2.0)
+  return Complex(__cmSign(re, x), __cmSign(im, y))
 }
-
-// CPython's tables of special values (C99's Annex G): an infinity or NaN in the number. NaN
-// where CPython's table has its "unlikely value" (a place no number reaches).
-val __cmAcosTable = [
-  __cmP34, __cmInf, __cmP, __cmInf, __cmP, __cmInf, __cmP, -__cmInf, __cmP, -__cmInf, __cmP34, -__cmInf, __cmNaN, __cmInf,
-  __cmP12, __cmInf, __cmNaN, __cmNaN, __cmNaN, __cmNaN, __cmNaN, __cmNaN, __cmNaN, __cmNaN, __cmP12, -__cmInf, __cmNaN, __cmNaN,
-  __cmP12, __cmInf, __cmNaN, __cmNaN, __cmP12, 0.0, __cmP12, -0.0, __cmNaN, __cmNaN, __cmP12, -__cmInf, __cmP12, __cmNaN,
-  __cmP12, __cmInf, __cmNaN, __cmNaN, __cmP12, 0.0, __cmP12, -0.0, __cmNaN, __cmNaN, __cmP12, -__cmInf, __cmP12, __cmNaN,
-  __cmP12, __cmInf, __cmNaN, __cmNaN, __cmNaN, __cmNaN, __cmNaN, __cmNaN, __cmNaN, __cmNaN, __cmP12, -__cmInf, __cmNaN, __cmNaN,
-  __cmP14, __cmInf, 0.0, __cmInf, 0.0, __cmInf, 0.0, -__cmInf, 0.0, -__cmInf, __cmP14, -__cmInf, __cmNaN, __cmInf,
-  __cmNaN, __cmInf, __cmNaN, __cmNaN, __cmNaN, __cmNaN, __cmNaN, __cmNaN, __cmNaN, __cmNaN, __cmNaN, -__cmInf, __cmNaN, __cmNaN].frozen()
-val __cmAcoshTable = [
-  __cmInf, -__cmP34, __cmInf, -__cmP, __cmInf, -__cmP, __cmInf, __cmP, __cmInf, __cmP, __cmInf, __cmP34, __cmInf, __cmNaN,
-  __cmInf, -__cmP12, __cmNaN, __cmNaN, __cmNaN, __cmNaN, __cmNaN, __cmNaN, __cmNaN, __cmNaN, __cmInf, __cmP12, __cmNaN, __cmNaN,
-  __cmInf, -__cmP12, __cmNaN, __cmNaN, 0.0, -__cmP12, 0.0, __cmP12, __cmNaN, __cmNaN, __cmInf, __cmP12, __cmNaN, __cmP12,
-  __cmInf, -__cmP12, __cmNaN, __cmNaN, 0.0, -__cmP12, 0.0, __cmP12, __cmNaN, __cmNaN, __cmInf, __cmP12, __cmNaN, __cmP12,
-  __cmInf, -__cmP12, __cmNaN, __cmNaN, __cmNaN, __cmNaN, __cmNaN, __cmNaN, __cmNaN, __cmNaN, __cmInf, __cmP12, __cmNaN, __cmNaN,
-  __cmInf, -__cmP14, __cmInf, -0.0, __cmInf, -0.0, __cmInf, 0.0, __cmInf, 0.0, __cmInf, __cmP14, __cmInf, __cmNaN,
-  __cmInf, __cmNaN, __cmNaN, __cmNaN, __cmNaN, __cmNaN, __cmNaN, __cmNaN, __cmNaN, __cmNaN, __cmInf, __cmNaN, __cmNaN, __cmNaN].frozen()
-val __cmAsinhTable = [
-  -__cmInf, -__cmP14, -__cmInf, -0.0, -__cmInf, -0.0, -__cmInf, 0.0, -__cmInf, 0.0, -__cmInf, __cmP14, -__cmInf, __cmNaN,
-  -__cmInf, -__cmP12, __cmNaN, __cmNaN, __cmNaN, __cmNaN, __cmNaN, __cmNaN, __cmNaN, __cmNaN, -__cmInf, __cmP12, __cmNaN, __cmNaN,
-  -__cmInf, -__cmP12, __cmNaN, __cmNaN, -0.0, -0.0, -0.0, 0.0, __cmNaN, __cmNaN, -__cmInf, __cmP12, __cmNaN, __cmNaN,
-  __cmInf, -__cmP12, __cmNaN, __cmNaN, 0.0, -0.0, 0.0, 0.0, __cmNaN, __cmNaN, __cmInf, __cmP12, __cmNaN, __cmNaN,
-  __cmInf, -__cmP12, __cmNaN, __cmNaN, __cmNaN, __cmNaN, __cmNaN, __cmNaN, __cmNaN, __cmNaN, __cmInf, __cmP12, __cmNaN, __cmNaN,
-  __cmInf, -__cmP14, __cmInf, -0.0, __cmInf, -0.0, __cmInf, 0.0, __cmInf, 0.0, __cmInf, __cmP14, __cmInf, __cmNaN,
-  __cmInf, __cmNaN, __cmNaN, __cmNaN, __cmNaN, -0.0, __cmNaN, 0.0, __cmNaN, __cmNaN, __cmInf, __cmNaN, __cmNaN, __cmNaN].frozen()
-val __cmAtanhTable = [
-  -0.0, -__cmP12, -0.0, -__cmP12, -0.0, -__cmP12, -0.0, __cmP12, -0.0, __cmP12, -0.0, __cmP12, -0.0, __cmNaN,
-  -0.0, -__cmP12, __cmNaN, __cmNaN, __cmNaN, __cmNaN, __cmNaN, __cmNaN, __cmNaN, __cmNaN, -0.0, __cmP12, __cmNaN, __cmNaN,
-  -0.0, -__cmP12, __cmNaN, __cmNaN, -0.0, -0.0, -0.0, 0.0, __cmNaN, __cmNaN, -0.0, __cmP12, -0.0, __cmNaN,
-  0.0, -__cmP12, __cmNaN, __cmNaN, 0.0, -0.0, 0.0, 0.0, __cmNaN, __cmNaN, 0.0, __cmP12, 0.0, __cmNaN,
-  0.0, -__cmP12, __cmNaN, __cmNaN, __cmNaN, __cmNaN, __cmNaN, __cmNaN, __cmNaN, __cmNaN, 0.0, __cmP12, __cmNaN, __cmNaN,
-  0.0, -__cmP12, 0.0, -__cmP12, 0.0, -__cmP12, 0.0, __cmP12, 0.0, __cmP12, 0.0, __cmP12, 0.0, __cmNaN,
-  0.0, -__cmP12, __cmNaN, __cmNaN, __cmNaN, __cmNaN, __cmNaN, __cmNaN, __cmNaN, __cmNaN, 0.0, __cmP12, __cmNaN, __cmNaN].frozen()
-val __cmCoshTable = [
-  __cmInf, __cmNaN, __cmNaN, __cmNaN, __cmInf, 0.0, __cmInf, -0.0, __cmNaN, __cmNaN, __cmInf, __cmNaN, __cmInf, __cmNaN,
-  __cmNaN, __cmNaN, __cmNaN, __cmNaN, __cmNaN, __cmNaN, __cmNaN, __cmNaN, __cmNaN, __cmNaN, __cmNaN, __cmNaN, __cmNaN, __cmNaN,
-  __cmNaN, 0.0, __cmNaN, __cmNaN, 1.0, 0.0, 1.0, -0.0, __cmNaN, __cmNaN, __cmNaN, 0.0, __cmNaN, 0.0,
-  __cmNaN, 0.0, __cmNaN, __cmNaN, 1.0, -0.0, 1.0, 0.0, __cmNaN, __cmNaN, __cmNaN, 0.0, __cmNaN, 0.0,
-  __cmNaN, __cmNaN, __cmNaN, __cmNaN, __cmNaN, __cmNaN, __cmNaN, __cmNaN, __cmNaN, __cmNaN, __cmNaN, __cmNaN, __cmNaN, __cmNaN,
-  __cmInf, __cmNaN, __cmNaN, __cmNaN, __cmInf, -0.0, __cmInf, 0.0, __cmNaN, __cmNaN, __cmInf, __cmNaN, __cmInf, __cmNaN,
-  __cmNaN, __cmNaN, __cmNaN, __cmNaN, __cmNaN, 0.0, __cmNaN, 0.0, __cmNaN, __cmNaN, __cmNaN, __cmNaN, __cmNaN, __cmNaN].frozen()
-val __cmExpTable = [
-  0.0, 0.0, __cmNaN, __cmNaN, 0.0, -0.0, 0.0, 0.0, __cmNaN, __cmNaN, 0.0, 0.0, 0.0, 0.0,
-  __cmNaN, __cmNaN, __cmNaN, __cmNaN, __cmNaN, __cmNaN, __cmNaN, __cmNaN, __cmNaN, __cmNaN, __cmNaN, __cmNaN, __cmNaN, __cmNaN,
-  __cmNaN, __cmNaN, __cmNaN, __cmNaN, 1.0, -0.0, 1.0, 0.0, __cmNaN, __cmNaN, __cmNaN, __cmNaN, __cmNaN, __cmNaN,
-  __cmNaN, __cmNaN, __cmNaN, __cmNaN, 1.0, -0.0, 1.0, 0.0, __cmNaN, __cmNaN, __cmNaN, __cmNaN, __cmNaN, __cmNaN,
-  __cmNaN, __cmNaN, __cmNaN, __cmNaN, __cmNaN, __cmNaN, __cmNaN, __cmNaN, __cmNaN, __cmNaN, __cmNaN, __cmNaN, __cmNaN, __cmNaN,
-  __cmInf, __cmNaN, __cmNaN, __cmNaN, __cmInf, -0.0, __cmInf, 0.0, __cmNaN, __cmNaN, __cmInf, __cmNaN, __cmInf, __cmNaN,
-  __cmNaN, __cmNaN, __cmNaN, __cmNaN, __cmNaN, -0.0, __cmNaN, 0.0, __cmNaN, __cmNaN, __cmNaN, __cmNaN, __cmNaN, __cmNaN].frozen()
-val __cmLogTable = [
-  __cmInf, -__cmP34, __cmInf, -__cmP, __cmInf, -__cmP, __cmInf, __cmP, __cmInf, __cmP, __cmInf, __cmP34, __cmInf, __cmNaN,
-  __cmInf, -__cmP12, __cmNaN, __cmNaN, __cmNaN, __cmNaN, __cmNaN, __cmNaN, __cmNaN, __cmNaN, __cmInf, __cmP12, __cmNaN, __cmNaN,
-  __cmInf, -__cmP12, __cmNaN, __cmNaN, -__cmInf, -__cmP, -__cmInf, __cmP, __cmNaN, __cmNaN, __cmInf, __cmP12, __cmNaN, __cmNaN,
-  __cmInf, -__cmP12, __cmNaN, __cmNaN, -__cmInf, -0.0, -__cmInf, 0.0, __cmNaN, __cmNaN, __cmInf, __cmP12, __cmNaN, __cmNaN,
-  __cmInf, -__cmP12, __cmNaN, __cmNaN, __cmNaN, __cmNaN, __cmNaN, __cmNaN, __cmNaN, __cmNaN, __cmInf, __cmP12, __cmNaN, __cmNaN,
-  __cmInf, -__cmP14, __cmInf, -0.0, __cmInf, -0.0, __cmInf, 0.0, __cmInf, 0.0, __cmInf, __cmP14, __cmInf, __cmNaN,
-  __cmInf, __cmNaN, __cmNaN, __cmNaN, __cmNaN, __cmNaN, __cmNaN, __cmNaN, __cmNaN, __cmNaN, __cmInf, __cmNaN, __cmNaN, __cmNaN].frozen()
-val __cmSinhTable = [
-  __cmInf, __cmNaN, __cmNaN, __cmNaN, -__cmInf, -0.0, -__cmInf, 0.0, __cmNaN, __cmNaN, __cmInf, __cmNaN, __cmInf, __cmNaN,
-  __cmNaN, __cmNaN, __cmNaN, __cmNaN, __cmNaN, __cmNaN, __cmNaN, __cmNaN, __cmNaN, __cmNaN, __cmNaN, __cmNaN, __cmNaN, __cmNaN,
-  0.0, __cmNaN, __cmNaN, __cmNaN, -0.0, -0.0, -0.0, 0.0, __cmNaN, __cmNaN, 0.0, __cmNaN, 0.0, __cmNaN,
-  0.0, __cmNaN, __cmNaN, __cmNaN, 0.0, -0.0, 0.0, 0.0, __cmNaN, __cmNaN, 0.0, __cmNaN, 0.0, __cmNaN,
-  __cmNaN, __cmNaN, __cmNaN, __cmNaN, __cmNaN, __cmNaN, __cmNaN, __cmNaN, __cmNaN, __cmNaN, __cmNaN, __cmNaN, __cmNaN, __cmNaN,
-  __cmInf, __cmNaN, __cmNaN, __cmNaN, __cmInf, -0.0, __cmInf, 0.0, __cmNaN, __cmNaN, __cmInf, __cmNaN, __cmInf, __cmNaN,
-  __cmNaN, __cmNaN, __cmNaN, __cmNaN, __cmNaN, -0.0, __cmNaN, 0.0, __cmNaN, __cmNaN, __cmNaN, __cmNaN, __cmNaN, __cmNaN].frozen()
-val __cmSqrtTable = [
-  __cmInf, -__cmInf, 0.0, -__cmInf, 0.0, -__cmInf, 0.0, __cmInf, 0.0, __cmInf, __cmInf, __cmInf, __cmNaN, __cmInf,
-  __cmInf, -__cmInf, __cmNaN, __cmNaN, __cmNaN, __cmNaN, __cmNaN, __cmNaN, __cmNaN, __cmNaN, __cmInf, __cmInf, __cmNaN, __cmNaN,
-  __cmInf, -__cmInf, __cmNaN, __cmNaN, 0.0, -0.0, 0.0, 0.0, __cmNaN, __cmNaN, __cmInf, __cmInf, __cmNaN, __cmNaN,
-  __cmInf, -__cmInf, __cmNaN, __cmNaN, 0.0, -0.0, 0.0, 0.0, __cmNaN, __cmNaN, __cmInf, __cmInf, __cmNaN, __cmNaN,
-  __cmInf, -__cmInf, __cmNaN, __cmNaN, __cmNaN, __cmNaN, __cmNaN, __cmNaN, __cmNaN, __cmNaN, __cmInf, __cmInf, __cmNaN, __cmNaN,
-  __cmInf, -__cmInf, __cmInf, -0.0, __cmInf, -0.0, __cmInf, 0.0, __cmInf, 0.0, __cmInf, __cmInf, __cmInf, __cmNaN,
-  __cmInf, -__cmInf, __cmNaN, __cmNaN, __cmNaN, __cmNaN, __cmNaN, __cmNaN, __cmNaN, __cmNaN, __cmInf, __cmInf, __cmNaN, __cmNaN].frozen()
-val __cmTanhTable = [
-  -1.0, 0.0, __cmNaN, __cmNaN, -1.0, -0.0, -1.0, 0.0, __cmNaN, __cmNaN, -1.0, 0.0, -1.0, 0.0,
-  __cmNaN, __cmNaN, __cmNaN, __cmNaN, __cmNaN, __cmNaN, __cmNaN, __cmNaN, __cmNaN, __cmNaN, __cmNaN, __cmNaN, __cmNaN, __cmNaN,
-  -0.0, __cmNaN, __cmNaN, __cmNaN, -0.0, -0.0, -0.0, 0.0, __cmNaN, __cmNaN, -0.0, __cmNaN, -0.0, __cmNaN,
-  0.0, __cmNaN, __cmNaN, __cmNaN, 0.0, -0.0, 0.0, 0.0, __cmNaN, __cmNaN, 0.0, __cmNaN, 0.0, __cmNaN,
-  __cmNaN, __cmNaN, __cmNaN, __cmNaN, __cmNaN, __cmNaN, __cmNaN, __cmNaN, __cmNaN, __cmNaN, __cmNaN, __cmNaN, __cmNaN, __cmNaN,
-  1.0, 0.0, __cmNaN, __cmNaN, 1.0, -0.0, 1.0, 0.0, __cmNaN, __cmNaN, 1.0, 0.0, 1.0, 0.0,
-  __cmNaN, __cmNaN, __cmNaN, __cmNaN, __cmNaN, -0.0, __cmNaN, 0.0, __cmNaN, __cmNaN, __cmNaN, __cmNaN, __cmNaN, __cmNaN].frozen()

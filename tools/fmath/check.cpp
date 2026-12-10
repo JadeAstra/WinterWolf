@@ -50,6 +50,10 @@ static double call(const std::string& name, double x, double y, bool own) {
     if (name == "atanh") return own ? fmath::atanh(x) : std::atanh(x);
     if (name == "pow") return own ? fmath::pow(x, y) : std::pow(x, y);
     if (name == "hypot") return own ? fmath::hypot(x, y) : std::hypot(x, y);
+    if (name == "gamma") return own ? fmath::gamma(x) : std::tgamma(x);
+    if (name == "lgamma") return own ? fmath::lnGamma(x) : std::lgamma(x);
+    if (name == "loghypot") return own ? fmath::logHypot(x, y) : std::log(std::hypot(x, y));
+    if (name == "unitgap") return own ? fmath::oneLessSquares(x, y) : 1.0 - x * x - y * y;
     std::fprintf(stderr, "unknown function %s\n", name.c_str());
     return 0;
 }
@@ -66,7 +70,9 @@ int main(int argc, char** argv) {
         const Pair pairs[] = {WW_PAIR(sin),   WW_PAIR(cos),   WW_PAIR(tan),   WW_PAIR(asin),  WW_PAIR(acos),   WW_PAIR(atan),
                               WW_PAIR2(atan2), WW_PAIR(exp),  WW_PAIR(expm1), WW_PAIR(log),   WW_PAIR(log2),   WW_PAIR(log10),
                               WW_PAIR(log1p), WW_PAIR(sinh),  WW_PAIR(cosh),  WW_PAIR(tanh),  WW_PAIR(asinh),  WW_PAIR(acosh),
-                              WW_PAIR(atanh), WW_PAIR2(pow),  WW_PAIR2(hypot)};
+                              WW_PAIR(atanh), WW_PAIR2(pow),  WW_PAIR2(hypot),
+                              {"gamma", [](double x, double) { return std::tgamma(x); }, [](double x, double) { return fmath::gamma(x); }},
+                              {"lgamma", [](double x, double) { return std::lgamma(x); }, [](double x, double) { return fmath::lnGamma(x); }}};
         constexpr int N = 4000000;
         for (const Pair& pair : pairs) {
             double times[2];

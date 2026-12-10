@@ -599,6 +599,20 @@ void registerGlobals(VM& vm) {
         vm.account(made->map.size() * 2 * sizeof(Value));
         return Value::object(made);
     });
+    // For Complex (src/std/complex.ww): ln sqrt(x^2 + y^2), log10 of it and of e^(i arg z), and
+    // 1 - x^2 - y^2, their digits kept near 1 and near 0, where floats would lose them.
+    vm.defineNative("__cmLnHypot", 2, 2, [](VM& vm, int, Value* args) -> Value {
+        return Value::number(fmath::logHypot(vm.toNumber(args[0], "x"), vm.toNumber(args[1], "y")));
+    });
+    vm.defineNative("__cmLog10Hypot", 2, 2, [](VM& vm, int, Value* args) -> Value {
+        return Value::number(fmath::logHypot(vm.toNumber(args[0], "x"), vm.toNumber(args[1], "y"), true));
+    });
+    vm.defineNative("__cmLog10Arg", 2, 2, [](VM& vm, int, Value* args) -> Value {
+        return Value::number(fmath::argBase10(vm.toNumber(args[0], "x"), vm.toNumber(args[1], "y")));
+    });
+    vm.defineNative("__cmOneLessSquares", 2, 2, [](VM& vm, int, Value* args) -> Value {
+        return Value::number(fmath::oneLessSquares(vm.toNumber(args[0], "x"), vm.toNumber(args[1], "y")));
+    });
     // Sets an environment variable of the program's process, or with null removes it (5.3 step
     // 6): what the processes it starts get, and what the system's getenv gives. A sandbox has an
     // environment of none, which stays so.

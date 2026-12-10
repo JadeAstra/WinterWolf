@@ -463,3 +463,97 @@ static constexpr double kInvFactorial[25] = {
     0x1.761b41316381ap-75,
     0x1.f2cf01972f578p-80,
 };
+// 1/n!, n = 0 .. 6, in two doubles: e^r's series where its terms need more than one.
+static constexpr DD kInvFactorialDD[7] = {
+    {0x1.0000000000000p+0, 0x0.0p+0},
+    {0x1.0000000000000p+0, 0x0.0p+0},
+    {0x1.0000000000000p-1, 0x0.0p+0},
+    {0x1.5555555555555p-3, 0x1.5555555555555p-57},
+    {0x1.5555555555555p-5, 0x1.5555555555555p-59},
+    {0x1.1111111111111p-7, 0x1.1111111111111p-63},
+    {0x1.6c16c16c16c17p-10, -0x1.f49f49f49f49fp-65},
+};
+
+// For gamma and ln gamma: ln(2 pi) / 2, ln pi, Euler's gamma and 1 less it.
+static constexpr DD kHalfLn2Pi = {0x1.d67f1c864beb5p-1, -0x1.65b5a1b7ff5dfp-55};
+static constexpr DD kLnPi = {0x1.250d048e7a1bdp+0, 0x1.7abf2ad8d5088p-57};
+static constexpr DD kEulerGamma = {0x1.2788cfc6fb619p-1, -0x1.6cb90701fbfabp-58};
+static constexpr DD kOneLessEulerGamma = {0x1.b0ee6072093cep-2, 0x1.6cb90701fbfabp-58};
+// B(2k) / (2k (2k - 1)), k = 1 .. 14, B the Bernoulli numbers: Stirling's series for ln gamma.
+static constexpr DD kStirling[14] = {
+    {0x1.5555555555555p-4, 0x1.5555555555555p-58},
+    {-0x1.6c16c16c16c17p-9, 0x1.f49f49f49f49fp-64},
+    {0x1.a01a01a01a01ap-11, 0x1.a01a01a01a01ap-71},
+    {-0x1.3813813813814p-11, 0x1.fb1fb1fb1fb20p-65},
+    {0x1.b951e2b18ff23p-11, 0x1.5c3a9ce01b952p-65},
+    {-0x1.f6ab0d9993c7dp-10, 0x1.f82553c999b0ep-64},
+    {0x1.a41a41a41a41ap-8, 0x1.0690690690690p-62},
+    {-0x1.e4286cb0f5398p-6, 0x1.1efcdab896745p-61},
+    {0x1.6fe96381e0680p-3, -0x1.79e2405a71f88p-61},
+    {-0x1.6476701181f3ap+0, 0x1.24246319da678p-56},
+    {0x1.ace44322ce006p+3, -0x1.62c2b1bbcdd32p-51},
+    {-0x1.39b2525cccc1bp+7, 0x1.52604768a30fcp-47},
+    {0x1.12234e81b4e82p+11, -0x1.2c5f92c5f92c6p-43},
+    {-0x1.1a198ae1c4ab8p+15, 0x1.4c012227b696ep-41},
+};
+// zeta(k) / k and (zeta(k) - 1) / k, k = 2 .. 29, for ln gamma's series near 1 and 2.
+static constexpr double kZetaOverK[28] = {
+    0x1.a51a6625307d3p-1,
+    0x1.9a4d55beab2d7p-2,
+    0x1.151322ac7d848p-2,
+    0x1.a8b9c17aa6149p-3,
+    0x1.5b40cb100c306p-3,
+    0x1.2703a1dcea3aep-3,
+    0x1.010b36af86397p-3,
+    0x1.c806706d57db4p-4,
+    0x1.9a01e385d5f8fp-4,
+    0x1.748c33114c6d6p-4,
+    0x1.556ad63243bc4p-4,
+    0x1.3b1d971fc5985p-4,
+    0x1.2496df8320c5fp-4,
+    0x1.11133476e7fe0p-4,
+    0x1.00010064cdeb2p-4,
+    0x1.e1e2d311e8abdp-5,
+    0x1.c71ce3a20b419p-5,
+    0x1.af28a1b5688a0p-5,
+    0x1.9999b3352d5bap-5,
+    0x1.86186db77bfbfp-5,
+    0x1.745d1d1778df9p-5,
+    0x1.642c88591b66dp-5,
+    0x1.555556aaafdcdp-5,
+    0x1.47ae151eb9fb7p-5,
+    0x1.3b13b189d925ep-5,
+    0x1.2f684c00002bcp-5,
+    0x1.24924936db7bcp-5,
+    0x1.1a7b961a7b9aap-5,
+};
+static constexpr double kZetaLessOneOverK[28] = {
+    0x1.4a34cc4a60fa6p-2,
+    0x1.13e001a557607p-4,
+    0x1.51322ac7d8483p-6,
+    0x1.e404fc218f5f2p-8,
+    0x1.7add6eadb6c30p-9,
+    0x1.38ac5c2bf8e08p-10,
+    0x1.0b36af86396e9p-11,
+    0x1.d3fd4c76d2fc8p-13,
+    0x1.a127b0f17d65ap-14,
+    0x1.78de5bd7c81efp-15,
+    0x1.580dcee66eb02p-16,
+    0x1.3cbc963ce2243p-17,
+    0x1.2597a39f34aacp-18,
+    0x1.11b2eb7679541p-19,
+    0x1.0064cdeb22f0fp-20,
+    0x1.e2600d93cfd2fp-22,
+    0x1.c76bbb3f07a4dp-23,
+    0x1.af5a6cbbf8a97p-24,
+    0x1.99b93c2070b0fp-25,
+    0x1.862c734df3eacp-26,
+    0x1.7469daccfadcdp-27,
+    0x1.6434a8447aeadp-28,
+    0x1.555a877ffd2c3p-29,
+    0x1.47b1679258d0ep-30,
+    0x1.3b15d2b2fc10cp-31,
+    0x1.2f69a9fabe3e0p-32,
+    0x1.24932a337434cp-33,
+    0x1.1a7c26ec2523cp-34,
+};

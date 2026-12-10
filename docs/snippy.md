@@ -57,3 +57,7 @@ unittest, warnings and zlib. Some have parts left out; a module not here is a `M
 - `id()` of two equal lists may be the same number.
 - `enumerate`, `filter`, `map`, `reversed` and `zip` are functions, where CPython's are types.
 - There are no threads, sockets or subprocesses in it.
+- `math` and `cmath` are WinterWolf's own functions, the same on every system: `math`'s the
+  nearest float or within an ulp (`math.gamma(0.5)` is `1.772453850905516`, the nearest to √π,
+  where CPython gives `1.7724538509055159`), `cmath`'s within a few ulps; CPython's come from the
+  system's C library, so a last digit may differ. Special values and errors are as CPython's.

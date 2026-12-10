@@ -20,6 +20,7 @@ import tables  # noqa: E402  (pi and atan to many digits)
 
 PREC = 70
 PI = +tables.PI
+PI_LONG = tables.PI  # to 480 digits
 
 
 def bits(x):
@@ -223,6 +224,84 @@ def t_logbase(x, b):
         return x.ln() / b.ln()
 
 
+def bernoulli(n):
+    """B(0) .. B(n) as fractions (Akiyama and Tanigawa's way)."""
+    from fractions import Fraction
+    a = [Fraction(0)] * (n + 1)
+    out = []
+    for m in range(n + 1):
+        a[m] = Fraction(1, m + 1)
+        for j in range(m, 0, -1):
+            a[j - 1] = j * (a[j - 1] - a[j])
+        out.append(a[0])
+    return out
+
+
+# Stirling's series' terms B(2k) / (2k (2k - 1)) for k from 1 to 40.
+STIRLING = [(b.numerator, b.denominator * (2 * k) * (2 * k - 1)) for k, b in
+            ((k, bernoulli(80)[2 * k]) for k in range(1, 41))]
+
+
+def lgamma_positive(x):
+    """ln Gamma(x) for x > 0: Gamma(x) = Gamma(x + n) / (x (x + 1) ... (x + n - 1)), then
+    Stirling's series at x + n >= 60, to past 10^-100."""
+    with localcontext() as c:
+        c.prec = 130
+        product = Decimal(1)
+        s = x
+        while s < 60:
+            product *= s
+            s += 1
+        total = (s - Decimal("0.5")) * s.ln() - s + (2 * PI_LONG).ln() / 2
+        for k, (num, den) in enumerate(STIRLING):
+            total += Decimal(num) / (Decimal(den) * s ** (2 * k + 1))
+        return total - product.ln()
+
+
+def sin_pi(x):
+    """sin(pi x), x exact: x mod 2 first, exactly."""
+    with localcontext() as c:
+        c.prec = 1200
+        y = PI_LONG * (x % 2)
+    return t_sin(y)
+
+
+def t_gamma(x):
+    if x == x.to_integral_value() and x <= 0:
+        raise ValueError
+    with localcontext() as c:
+        c.prec = 130
+        if x > 0:
+            return lgamma_positive(x).exp()
+        return PI_LONG / (sin_pi(x) * lgamma_positive(1 - x).exp())
+
+
+def t_lgamma(x):
+    if x == x.to_integral_value() and x <= 0:
+        raise ValueError
+    if x == 1 or x == 2:
+        return Decimal(0)
+    with localcontext() as c:
+        c.prec = 130
+        if x > 0:
+            return lgamma_positive(x)
+        return PI_LONG.ln() - abs(sin_pi(x)).ln() - lgamma_positive(1 - x)
+
+
+def t_loghypot(x, y):
+    with localcontext() as c:
+        c.prec = 1500
+        s = x * x + y * y
+        c.prec = 200
+        return s.ln() / 2
+
+
+def t_unitgap(x, y):
+    with localcontext() as c:
+        c.prec = 1500
+        return 1 - x * x - y * y
+
+
 # ---- Inputs ----
 
 def wide(rng, lo_exp, hi_exp, signed=True):
@@ -266,6 +345,14 @@ FUNCS = {
         (uniform(r, -10, 10), float(r.randint(1, 8))),
         (float(r.randint(2, 100000)), float(r.randint(2, 12))),
         (uniform(r, 0.5, 2), uniform(r, -700, 700))]), 2),
+    "gamma": (t_gamma, lambda r: r.choice([uniform(r, 0, 171.6), uniform(r, 0, 10), uniform(r, -190, 0), uniform(r, -10, 0),
+                                         wide(r, -60, 0), 1 + wide(r, -40, -2), 2 + wide(r, -40, -2)]), 1),
+    "lgamma": (t_lgamma, lambda r: r.choice([wide(r, -1074, 1013, False), uniform(r, 0, 10), uniform(r, -50, 0),
+                                           uniform(r, -1e10, 0), 1 + wide(r, -60, -2), 2 + wide(r, -60, -2), uniform(r, 0, 300)]), 1),
+    "loghypot": (t_loghypot, lambda r: r.choice([(uniform(r, -2, 2), uniform(r, -2, 2)), (wide(r, -1074, 1023), wide(r, -1074, 1023)),
+                                               (1 + wide(r, -30, -2), wide(r, -40, -10)), (wide(r, -1, 0), wide(r, -1, 0))]), 2),
+    "unitgap": (t_unitgap, lambda r: r.choice([(uniform(r, -1, 1), uniform(r, -1, 1)), (1 - wide(r, -30, -2, False), wide(r, -40, -10)),
+                                             (wide(r, -1, -1), wide(r, -1, -1))]), 2),
     "hypot": (t_hypot, lambda r: r.choice([(uniform(r, -10, 10), uniform(r, -10, 10)), (wide(r, -1074, 1023), wide(r, -1074, 1023)), (wide(r, -500, 500), wide(r, -500, 500))]), 2),
 }
 

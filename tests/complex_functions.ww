@@ -1,0 +1,108 @@
+// Complex's functions (src/std/complex.ww). Over every pair of awkward values (zeros of both
+// signs, a subnormal, values about 1, past exp's reach, infinities, NaN), each function's
+// exceptions and the kinds of its answers' parts (NaN, an infinity, a zero or a finite number,
+// and the sign) folded into one number, as CPython 3.14's cmath gives them: both keep C11's
+// Annex G, and where it leaves a sign open ww takes CPython's (tools/complex/check.py --digests).
+// Then the bits of every answer over those pairs and many more, folded: the same on every system.
+// How near the true values they are, tools/complex/check.py measures.
+
+val m = 1000000007
+val inf = 1.0 / 0.0
+val nan = 0.0 / 0.0
+val base = [0.0, 1e-310, 1e-200, 1e-8, 0.3, 0.5, 0.9, 1.0, 1.1, 2.0, 10.0, 100.0, 708.0, 710.0, 1e150, 1e300, 1.7e308]
+val vals = base + base.map { -it } + [inf, -inf, nan]
+fun kind(x : float) : int {
+  if (x.isNaN()) { return 1 }
+  val below = x.toBits() < 0
+  if (x.isInfinite()) { return below ? 5 : 4 }
+  if (x == 0.0) { return below ? 7 : 6 }
+  return below ? 9 : 8
+}
+fun part(x : float) : int => x.isNaN() ? 1 : x.toBits().mod(m)
+fun fold(h : int, v : int) : int => (h * 1000003 + v) % m
+val names = ["sqrt", "exp", "log", "log10", "sin", "cos", "tan", "sinh", "cosh", "tanh", "asin", "acos", "atan", "asinh", "acosh", "atanh"]
+val funcs : List<(Complex) -> Complex> = [{ z -> z.sqrt() }, { z -> z.exp() }, { z -> z.log() }, { z -> z.log10() },
+  { z -> z.sin() }, { z -> z.cos() }, { z -> z.tan() }, { z -> z.sinh() }, { z -> z.cosh() }, { z -> z.tanh() },
+  { z -> z.asin() }, { z -> z.acos() }, { z -> z.atan() }, { z -> z.asinh() }, { z -> z.acosh() }, { z -> z.atanh() }]
+// Into `h`, the answer's kinds (kinds true) or bits, or 2 and 3 for the two exceptions.
+fun tried(h : int, f : (Complex) -> Complex, z : Complex, kinds : bool) : int {
+  try {
+    val r = f(z)
+    return kinds ? fold(fold(h, kind(r.re)), kind(r.im)) : fold(fold(h, part(r.re) + 1), part(r.im) + 1)
+  } catch (e : IllegalArgumentException) {
+    return fold(h, 2)
+  } catch (e : ArithmeticException) {
+    return fold(h, 3)
+  }
+}
+val cpython = [209899585, 256340004, 683956090, 683956090, 731730268, 92806750, 277736711, 612188113, 693507259,
+  865086872, 207340018, 807821073, 463901918, 556105138, 254219287, 927879643]
+val wrong : List<string> = []
+for (k in 0..<16) {
+  var h = 0
+  for (a in vals) { for (b in vals) { h = tried(h, funcs[k], Complex(a, b), true) } }
+  if (h != cpython[k]) { wrong.add(names[k]) }
+}
+println(wrong)   // expect: []
+
+// The bits: over the pairs above and 2,000 points about the plane, near the unit circle and far.
+val g = 0.6180339887498949
+val gh = 0.7548776662466927
+fun frac(i : int, step : float) : float => (i.toFloat() * step) % 1.0
+val points : List<Complex> = []
+for (a in vals) { for (b in vals) { points.add(Complex(a, b)) } }
+for (i in 0..<2000) {
+  val angle = (2.0 * frac(i, g) - 1.0) * Math.pi
+  val r = frac(i, gh)
+  val size = i % 4 == 0 ? 4.0 * r : i % 4 == 1 ? 1.0 + Math.ldexp(r - 0.5, -20)
+    : i % 4 == 2 ? Math.ldexp(1.0 + r, (i * 7919) % 120 - 60) : Math.ldexp(1.0 + r, (i * 104729) % 1200 - 600)
+  points.add(Complex(size * Math.cos(angle), size * Math.sin(angle)))
+}
+val bits : List<int> = []
+for (k in 0..<16) {
+  var h = 0
+  for (z in points) { h = tried(h, funcs[k], z, false) }
+  bits.add(h)
+}
+println(bits)
+// expect: [632949971, 965021111, 896174162, 630349746, 237746393, 64732953, 250862212, 126875199, 735273772, 803328820, 22508395, 103587219, 559805208, 86225106, 117129880, 513372623]
+
+// The errors, where CPython's cmath raises.
+fun shown(f : () -> Complex) : string {
+  try {
+    return f().toString()
+  } catch (e : IllegalArgumentException) {
+    return "IllegalArgumentException: ${e.message}"
+  } catch (e : ArithmeticException) {
+    return "ArithmeticException: ${e.message}"
+  }
+}
+println(shown { Complex(0.0, 0.0).log() })   // expect: IllegalArgumentException: math domain error
+println(shown { Complex(0.0, 0.0).log10() })   // expect: IllegalArgumentException: math domain error
+println(shown { Complex(-1.0, 0.0).atanh() })   // expect: IllegalArgumentException: math domain error
+println(shown { Complex(0.0, 1.0).atan() })   // expect: IllegalArgumentException: math domain error
+println(shown { Complex(1.0, inf).exp() })   // expect: IllegalArgumentException: math domain error
+println(shown { Complex(inf, 1.0).tan() })   // expect: IllegalArgumentException: math domain error
+println(shown { Complex(800.0, 1.0).cosh() })   // expect: ArithmeticException: math range error
+println(shown { Complex(1.0, 800.0).sin() })   // expect: ArithmeticException: math range error
+println(shown { Complex.fromPolar(2.0, inf) })   // expect: IllegalArgumentException: math domain error
+// No error where there is an answer: infinities in, the special values out.
+println(shown { Complex(inf, 1.0).exp() }, shown { Complex(-inf, inf).exp() }, shown { Complex(nan, inf).cosh() }, shown { Complex(1.0, inf).atanh() })
+// expect: inf+infi 0.0+0.0i nan+nani 0.0+1.5707963267948966i
+println(Complex(-0.0, 0.0).sqrt(), Complex(-inf, nan).sqrt(), Complex(1e308, 1e308).sqrt(), Complex(1e-310, 1e-310).sqrt())
+// expect: 0.0+0.0i nan+infi 1.09868411346781e+154+4.5508986056222734e+153i 1.0986841134678082e-155+4.550898605622267e-156i
+// Each part the float nearest the true value or the next (tools/complex/check.py's decimal): far
+// out, by a subnormal, near 1, by the cuts.
+println(Complex(710.0, 1e-310).sinh(), Complex(2.0, 1e-310).log(), Complex(1.0 + 1e-12, 1e-9).log(), Complex(1e-300, 1.0).atanh())
+// expect: 1.1169973830808557e+308+0.011169973830808524i 0.6931471805599453+5e-311i 1.0000894005818409e-12+9.99999999999e-10i 5e-301+0.7853981633974483i
+println(Complex(0.5, 0.25).asin(), Complex(-3.0, 0.5).acos(), Complex(1e-8, 2.0).acosh(), Complex(0.0, 1e-5).asinh())
+// expect: 0.5016088532755008+0.28139605624529274i 2.9669461885043438-1.7789904938267687i 1.4436354751788103+1.5707963223227608i 0.0+1.0000000000166668e-05i
+println(Complex(3.0, 4.0).log10(), Complex(30.0, 1.0).tanh(), Complex(1.0, 1e-200).atanh())
+// expect: 0.6989700043360189+0.4027191962733731i 1.0+1.592454540898267e-26i 230.60508288968455+0.7853981633974483i
+// Each function undone by its inverse, at points inside every inverse's principal range.
+var off = 0.0
+for (w in [Complex.of(0.3, 0.2), Complex.of(0.6, -0.4), Complex.of(1.1, 0.5)]) {
+  off = Math.max(off, (w.sin().asin() - w).abs(), (w.cos().acos() - w).abs(), (w.tan().atan() - w).abs())
+  off = Math.max(off, (w.sinh().asinh() - w).abs(), (w.cosh().acosh() - w).abs(), (w.tanh().atanh() - w).abs())
+}
+println(off < 1.0e-15)   // expect: true

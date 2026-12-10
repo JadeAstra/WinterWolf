@@ -12,6 +12,12 @@ modules Snippy has, take no input and read no files, by topic, at random with a 
 (40 to 200 lines each). A second 60 added 2026-11-29 the same way, and a third the same day
 (another seed, 58 kept: two left out, one reading a data file, one printing its own path).
 
+Where ww differs by design: `maths_numerical_analysis_newton_raphson.py` follows Newton's method on
+tanh(x)^2 - e^3x by finite differences, which carries a last-bit difference in tanh or exp through
+every later step. ww's own functions (plans/outstanding.html, o-own-maths) give the nearest float
+there, glibc's under CPython not always: its `.ww.out` is what ww gives, the same as running the
+program's steps with exp and tanh correctly rounded in decimal (2026-12-09), and is what is checked.
+
 - From TheAlgorithms/Python (https://github.com/TheAlgorithms/Python), commit 30507bbe41397065728167fb09aa820f9fce8dc7 2026-11-11,
   under the MIT licence: tests/remote/LICENSE-TheAlgorithms.md. Each named after its path there, "/" made "_".
 - demo_*.py: from CPython's Tools/demo (https://github.com/python/cpython, branch 3.11, commit
