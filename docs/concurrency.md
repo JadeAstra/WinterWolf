@@ -28,6 +28,21 @@ together as the system's time zone shows them, named and written as java.time ha
 and `local.toInstant()`, `LocalTime.now().copy(nanosecond = 0)` printing `14:30:05`. A sandbox's
 zone is UTC.
 
+**Dates moved and read.** As java.time moves them: `plusDays`, `plusWeeks`, `plusMonths`,
+`plusYears` and their `minus` forms on a date (a month on from January 31 is February's last day),
+the same down to `plusNanoseconds` on a `LocalDateTime`, and round the clock on a `LocalTime`;
+`withYear`, `withMonth` and `withDayOfYear`. The days Java's `TemporalAdjusters` find are methods:
+`firstDayOfMonth()`, `lastDayOfMonth()`, `firstDayOfNextMonth()`, the same for the year,
+`next(DayOfWeek.monday)`, `nextOrSame`, `previous`, `previousOrSame`, `firstInMonth`,
+`lastInMonth` and `dayOfWeekInMonth(-1, DayOfWeek.friday)` (the last Friday). `daysUntil`,
+`monthsUntil` and `yearsUntil` count the whole days, months and years to another date, as
+`ChronoUnit.DAYS.between` does; `date.atTime(9, 30)` and `atStartOfDay()` add a time. `parse`
+and `parseOrNull` read ISO 8601 as `toString` writes it, or text by the pattern letters `format`
+writes with: `LocalDate.parse("20261106", "yyyyMMdd")`,
+`LocalDateTime.parse("6 Nov 2026, 14:30", "d MMM yyyy, HH:mm")`. A year is -999999999 to
+999999999; a date moved past that is an `ArithmeticException`. `tools/dates/check.sh` compares
+37,600 moves and 1,155 parses with Java's.
+
 **Time zones.** `TimeZone.of("Europe/Oslo")` is a zone of IANA's database. On Linux and the other
 Unixes it is the system's own copy, the files of `/usr/share/zoneinfo` (or `$TZDIR`), read by
 WinterWolf itself. Windows' own copy, the ICU in Windows, can be years old (2022g on a Windows 11

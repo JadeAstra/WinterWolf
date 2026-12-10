@@ -5,13 +5,37 @@
 //   val stamp = LocalDateTime.now().format("yyyyMMdd-HHmmss")     // 20261106-143005
 //   println(LocalTime.now().copy(nanosecond = 0))                    // 14:30:05
 //   val local = path.lastModified()!!.toLocalDateTime()
+//   val due = LocalDate.now().plusWeeks(2).next(DayOfWeek.friday)  // a Friday at least two weeks on
+//   val day = LocalDate.parse("20261106", "yyyyMMdd")
 //
 // None of them is a moment by itself: toInstant() makes one in the system's zone. A sandbox's
-// zone is UTC.
+// zone is UTC. A year is -999999999 to 999999999, as Java's LocalDate has it.
+
+// The days of the week as dayOfWeek numbers them, 1 for Monday to 7 for Sunday, as Java's
+// DayOfWeek.MONDAY and the others: LocalDate.now().next(DayOfWeek.monday).
+object DayOfWeek {
+  // Monday, 1.
+  const monday = 1
+  // Tuesday, 2.
+  const tuesday = 2
+  // Wednesday, 3.
+  const wednesday = 3
+  // Thursday, 4.
+  const thursday = 4
+  // Friday, 5.
+  const friday = 5
+  // Saturday, 6.
+  const saturday = 6
+  // Sunday, 7.
+  const sunday = 7
+}
 
 // A day in the calendar: its year, its month (1 to 12) and its day of the month (from 1).
 value LocalDate(val year : int, val month : int, val dayOfMonth : int) {
   init {
+    if (year < -999999999 or year > 999999999) {
+      throw IllegalArgumentException("a year is -999999999 to 999999999, not $year")
+    }
     if (month < 1 or month > 12 or dayOfMonth < 1 or dayOfMonth > __monthDays(year, month)) {
       throw IllegalArgumentException("not a day in the calendar: $year-$month-$dayOfMonth")
     }
@@ -59,6 +83,138 @@ value LocalDate(val year : int, val month : int, val dayOfMonth : int) {
   // 2026-11-06, as ISO 8601 writes it.
   fun toString() : string => __isoDate(year, month, dayOfMonth)
 
+  // ---- Moved: the date some days, weeks, months or years on (back where negative), as Java's
+  // plusDays and the others. A month or year on keeps the day of the month where the month has it
+  // and takes the month's last day where not: 2026-01-31 plus a month is 2026-02-28. Past the
+  // years a date holds, an ArithmeticException.
+
+  // The date `days` days on.
+  fun plusDays(days : int) : LocalDate {
+    if (days < -730000000000 or days > 730000000000) { __pastDates("$this plus $days days") }
+    return __dateOrPast(__civilDays(year, month, dayOfMonth) + days, "$this plus $days days")
+  }
+  // The date `weeks` weeks on.
+  fun plusWeeks(weeks : int) : LocalDate {
+    if (weeks < -104000000000 or weeks > 104000000000) { __pastDates("$this plus $weeks weeks") }
+    return plusDays(weeks * 7)
+  }
+  // The date `months` months on, the day of the month kept where the month has it.
+  fun plusMonths(months : int) : LocalDate {
+    if (months < -24000000000 or months > 24000000000) { __pastDates("$this plus $months months") }
+    val all = year * 12 + (month - 1) + months
+    val y = __floorDiv(all, 12)
+    if (y < -999999999 or y > 999999999) { __pastDates("$this plus $months months") }
+    val m = all - y * 12 + 1
+    val last = __monthDays(y, m)
+    return LocalDate(y, m, dayOfMonth < last ? dayOfMonth : last)
+  }
+  // The date `years` years on: February 29 becomes the 28th in a year that has none.
+  fun plusYears(years : int) : LocalDate {
+    if (years < -2000000000 or years > 2000000000) { __pastDates("$this plus $years years") }
+    val y = year + years
+    if (y < -999999999 or y > 999999999) { __pastDates("$this plus $years years") }
+    val last = __monthDays(y, month)
+    return LocalDate(y, month, dayOfMonth < last ? dayOfMonth : last)
+  }
+  // The date `days` days back.
+  fun minusDays(days : int) : LocalDate => plusDays(__negated(days))
+  // The date `weeks` weeks back.
+  fun minusWeeks(weeks : int) : LocalDate => plusWeeks(__negated(weeks))
+  // The date `months` months back, the day of the month kept where the month has it.
+  fun minusMonths(months : int) : LocalDate => plusMonths(__negated(months))
+  // The date `years` years back.
+  fun minusYears(years : int) : LocalDate => plusYears(__negated(years))
+
+  // ---- The same date with one part changed, as Java's withYear and the others; copy(dayOfMonth = 1)
+  // changes the day of the month.
+
+  // The same month and day in `year`: February 29 becomes the 28th where the year has none.
+  fun withYear(year : int) : LocalDate {
+    val last = __monthDays(year, month)
+    return LocalDate(year, month, dayOfMonth < last ? dayOfMonth : last)
+  }
+  // The same day of the month in `month` (1 to 12) of the same year, or the month's last day
+  // where it has fewer: 2026-03-31 with month 4 is 2026-04-30.
+  fun withMonth(month : int) : LocalDate {
+    if (month < 1 or month > 12) { throw IllegalArgumentException("a month is 1 to 12, not $month") }
+    val last = __monthDays(year, month)
+    return LocalDate(year, month, dayOfMonth < last ? dayOfMonth : last)
+  }
+  // The day `dayOfYear` (from 1) of the same year.
+  fun withDayOfYear(dayOfYear : int) : LocalDate {
+    if (dayOfYear < 1 or dayOfYear > lengthOfYear) { throw IllegalArgumentException("$year has days 1 to $lengthOfYear, not $dayOfYear") }
+    return LocalDate.fromEpochDays(__civilDays(year, 1, 1) + dayOfYear - 1)
+  }
+
+  // ---- Days found from this one, as Java's TemporalAdjusters find them: the first of the month,
+  // next Monday, the last Friday of the month. A day of the week is 1 for Monday to 7 for Sunday,
+  // or DayOfWeek.monday and the others.
+
+  // The first day of this month.
+  fun firstDayOfMonth() : LocalDate => LocalDate(year, month, 1)
+  // The last day of this month.
+  fun lastDayOfMonth() : LocalDate => LocalDate(year, month, __monthDays(year, month))
+  // The first day of the next month.
+  fun firstDayOfNextMonth() : LocalDate => month == 12 ? LocalDate(year + 1, 1, 1) : LocalDate(year, month + 1, 1)
+  // January 1 of this year.
+  fun firstDayOfYear() : LocalDate => LocalDate(year, 1, 1)
+  // December 31 of this year.
+  fun lastDayOfYear() : LocalDate => LocalDate(year, 12, 31)
+  // January 1 of the next year.
+  fun firstDayOfNextYear() : LocalDate => LocalDate(year + 1, 1, 1)
+  // The first `dayOfWeek` after this date: next(DayOfWeek.monday) on a Monday is a week on.
+  fun next(dayOfWeek : int) : LocalDate {
+    val d = __weekDayDiff(dayOfWeek, this.dayOfWeek)
+    return plusDays(d == 0 ? 7 : d)
+  }
+  // This date where it is a `dayOfWeek`, else the first after it.
+  fun nextOrSame(dayOfWeek : int) : LocalDate => plusDays(__weekDayDiff(dayOfWeek, this.dayOfWeek))
+  // The last `dayOfWeek` before this date: previous(DayOfWeek.monday) on a Monday is a week back.
+  fun previous(dayOfWeek : int) : LocalDate {
+    val d = __weekDayDiff(this.dayOfWeek, dayOfWeek)
+    return minusDays(d == 0 ? 7 : d)
+  }
+  // This date where it is a `dayOfWeek`, else the last before it.
+  fun previousOrSame(dayOfWeek : int) : LocalDate => minusDays(__weekDayDiff(this.dayOfWeek, dayOfWeek))
+  // The first `dayOfWeek` of this month.
+  fun firstInMonth(dayOfWeek : int) : LocalDate => firstDayOfMonth().nextOrSame(dayOfWeek)
+  // The last `dayOfWeek` of this month.
+  fun lastInMonth(dayOfWeek : int) : LocalDate => lastDayOfMonth().previousOrSame(dayOfWeek)
+  // The `ordinal`th `dayOfWeek` of this month, as Java's dayOfWeekInMonth: 2 the second, -1 the
+  // last, -2 the one before it. Past the month's own it goes on into the next (5 where there are
+  // four) or back into the one before (0 is the last of the month before).
+  fun dayOfWeekInMonth(ordinal : int, dayOfWeek : int) : LocalDate {
+    if (ordinal < -100000000000 or ordinal > 100000000000) { __pastDates("day of the week $dayOfWeek number $ordinal in the month of $this") }
+    if (ordinal >= 0) {
+      val first = firstDayOfMonth()
+      return first.plusDays(__weekDayDiff(dayOfWeek, first.dayOfWeek) + (ordinal - 1) * 7)
+    }
+    val last = lastDayOfMonth()
+    return last.minusDays(__weekDayDiff(last.dayOfWeek, dayOfWeek) + (-ordinal - 1) * 7)
+  }
+
+  // ---- Between two dates, as kotlinx-datetime's daysUntil and the others, and Java's
+  // ChronoUnit.DAYS.between(this, other): negative where `other` comes first.
+
+  // The days from this date to `other`.
+  fun daysUntil(other : LocalDate) : int => other.epochDays - epochDays
+  // The whole months from this date to `other`: 2026-01-31 to 2026-02-28 is none, to 2026-03-31 two.
+  fun monthsUntil(other : LocalDate) : int {
+    val a = (year * 12 + month - 1) * 32 + dayOfMonth
+    val b = (other.year * 12 + other.month - 1) * 32 + other.dayOfMonth
+    return (b - a) / 32
+  }
+  // The whole years from this date to `other`.
+  fun yearsUntil(other : LocalDate) : int => monthsUntil(other) / 12
+
+  // This date at a time of day.
+  fun atTime(hour : int, minute : int, second : int = 0, nanosecond : int = 0) : LocalDateTime =>
+    LocalDateTime(year, month, dayOfMonth, hour, minute, second, nanosecond)
+  // This date at `time`.
+  fun atTime(time : LocalTime) : LocalDateTime => LocalDateTime(year, month, dayOfMonth, time.hour, time.minute, time.second, time.nanosecond)
+  // This date at midnight, its first moment.
+  fun atStartOfDay() : LocalDateTime => LocalDateTime(year, month, dayOfMonth, 0, 0)
+
   static {
     // Today, in the system's time zone.
     fun now() : LocalDate => LocalDateTime.now().date
@@ -84,6 +240,19 @@ value LocalDate(val year : int, val month : int, val dayOfMonth : int) {
     fun fromEpochDays(days : int) : LocalDate {
       val d = __civilDate(days)
       return LocalDate(d[0], d[1], d[2])
+    }
+    // The date ISO 8601 text gives, as toString writes it: 2026-11-06 (the year four digits, or
+    // more after a + or -), or with `pattern` as format writes it (see LocalDateTime.parse). An
+    // IllegalArgumentException for text that is not one.
+    fun parse(text : string, pattern : string? = null) : LocalDate {
+      val p = __parseLocal(text, pattern, "a date")
+      if (p.error != null) { throw IllegalArgumentException(p.error!!) }
+      return p.date()
+    }
+    // As parse, null where the text is not a date.
+    fun parseOrNull(text : string, pattern : string? = null) : LocalDate? {
+      val p = __parseLocal(text, pattern, "a date")
+      return p.error == null ? p.date() : null
     }
   }
 }
@@ -117,9 +286,70 @@ value LocalTime(val hour : int, val minute : int, val second : int = 0, val nano
   // the seconds only where they or the fraction are not zero.
   fun toString() : string => __isoTime(hour, minute, second, nanosecond)
 
+  // The nanoseconds since midnight, 0 to 86399999999999, as Java's toNanoOfDay.
+  val nanosecondOfDay : int
+    get() => __timeNanos(hour, minute, second, nanosecond)
+  // The seconds since midnight, 0 to 86399, as Java's toSecondOfDay.
+  val secondOfDay : int
+    get() => (hour * 60 + minute) * 60 + second
+
+  // ---- Moved: the time some hours, minutes, seconds or nanoseconds on (back where negative),
+  // round the clock as Java's plusHours and the others go: 23:00 plus two hours is 01:00.
+
+  // The time `hours` hours on.
+  fun plusHours(hours : int) : LocalTime => copy(hour = (hour + __floorMod(hours, 24)) % 24)
+  // The time `minutes` minutes on.
+  fun plusMinutes(minutes : int) : LocalTime {
+    val m = (hour * 60 + minute + __floorMod(minutes, 1440)) % 1440
+    return copy(hour = m / 60, minute = m % 60)
+  }
+  // The time `seconds` seconds on.
+  fun plusSeconds(seconds : int) : LocalTime {
+    val s = (secondOfDay + __floorMod(seconds, 86400)) % 86400
+    return LocalTime(s / 3600, s / 60 % 60, s % 60, nanosecond)
+  }
+  // The time `nanoseconds` nanoseconds on.
+  fun plusNanoseconds(nanoseconds : int) : LocalTime =>
+    LocalTime.fromNanosecondOfDay((nanosecondOfDay + __floorMod(nanoseconds, 86400000000000)) % 86400000000000)
+  // The time `hours` hours back.
+  fun minusHours(hours : int) : LocalTime => plusHours(-__floorMod(hours, 24))
+  // The time `minutes` minutes back.
+  fun minusMinutes(minutes : int) : LocalTime => plusMinutes(-__floorMod(minutes, 1440))
+  // The time `seconds` seconds back.
+  fun minusSeconds(seconds : int) : LocalTime => plusSeconds(-__floorMod(seconds, 86400))
+  // The time `nanoseconds` nanoseconds back.
+  fun minusNanoseconds(nanoseconds : int) : LocalTime => plusNanoseconds(-__floorMod(nanoseconds, 86400000000000))
+
+  // This time of day on `date`.
+  fun atDate(date : LocalDate) : LocalDateTime => LocalDateTime(date.year, date.month, date.dayOfMonth, hour, minute, second, nanosecond)
+
   static {
     // The time of day now, in the system's time zone.
     fun now() : LocalTime => LocalDateTime.now().time
+    // The time `nanoseconds` after midnight (0 to 86399999999999), as Java's ofNanoOfDay.
+    fun fromNanosecondOfDay(nanoseconds : int) : LocalTime {
+      if (nanoseconds < 0 or nanoseconds >= 86400000000000) { throw IllegalArgumentException("a day has nanoseconds 0 to 86399999999999, not $nanoseconds") }
+      val s = nanoseconds / 1000000000
+      return LocalTime(s / 3600, s / 60 % 60, s % 60, nanoseconds % 1000000000)
+    }
+    // The time `seconds` after midnight (0 to 86399), as Java's ofSecondOfDay.
+    fun fromSecondOfDay(seconds : int) : LocalTime {
+      if (seconds < 0 or seconds >= 86400) { throw IllegalArgumentException("a day has seconds 0 to 86399, not $seconds") }
+      return LocalTime(seconds / 3600, seconds / 60 % 60, seconds % 60)
+    }
+    // The time of day ISO 8601 text gives, as toString writes it: 14:30, 14:30:05 or
+    // 14:30:05.25 (up to nine digits of fraction), or with `pattern` as format writes it (see
+    // LocalDateTime.parse). An IllegalArgumentException for text that is not one.
+    fun parse(text : string, pattern : string? = null) : LocalTime {
+      val p = __parseLocal(text, pattern, "a time of day")
+      if (p.error != null) { throw IllegalArgumentException(p.error!!) }
+      return p.time()
+    }
+    // As parse, null where the text is not a time of day.
+    fun parseOrNull(text : string, pattern : string? = null) : LocalTime? {
+      val p = __parseLocal(text, pattern, "a time of day")
+      return p.error == null ? p.time() : null
+    }
   }
 }
 
@@ -182,9 +412,93 @@ value LocalDateTime(val year : int, val month : int, val dayOfMonth : int, val h
   // 2026-11-06T14:30:05, as ISO 8601 and Java write it (the time as LocalTime writes it).
   fun toString() : string => __isoDate(year, month, dayOfMonth) + "T" + __isoTime(hour, minute, second, nanosecond)
 
+  // ---- Moved: the date and time some years to nanoseconds on (back where negative), as Java's
+  // plusDays and the others. Years and months move the date as LocalDate's do and keep the time;
+  // the others go round the clock into the days before or after. Past the years a date holds,
+  // an ArithmeticException.
+
+  // `years` years on.
+  fun plusYears(years : int) : LocalDateTime => date.plusYears(years).atTime(time)
+  // `months` months on, the day of the month kept where the month has it.
+  fun plusMonths(months : int) : LocalDateTime => date.plusMonths(months).atTime(time)
+  // `weeks` weeks on.
+  fun plusWeeks(weeks : int) : LocalDateTime => date.plusWeeks(weeks).atTime(time)
+  // `days` days on.
+  fun plusDays(days : int) : LocalDateTime => date.plusDays(days).atTime(time)
+  // `hours` hours on.
+  fun plusHours(hours : int) : LocalDateTime => __moved(__floorDiv(hours, 24), __floorMod(hours, 24) * 3600000000000, "plus $hours hours")
+  // `minutes` minutes on.
+  fun plusMinutes(minutes : int) : LocalDateTime => __moved(__floorDiv(minutes, 1440), __floorMod(minutes, 1440) * 60000000000, "plus $minutes minutes")
+  // `seconds` seconds on.
+  fun plusSeconds(seconds : int) : LocalDateTime => __moved(__floorDiv(seconds, 86400), __floorMod(seconds, 86400) * 1000000000, "plus $seconds seconds")
+  // `nanoseconds` nanoseconds on.
+  fun plusNanoseconds(nanoseconds : int) : LocalDateTime =>
+    __moved(__floorDiv(nanoseconds, 86400000000000), __floorMod(nanoseconds, 86400000000000), "plus $nanoseconds nanoseconds")
+  // `years` years back.
+  fun minusYears(years : int) : LocalDateTime => date.minusYears(years).atTime(time)
+  // `months` months back.
+  fun minusMonths(months : int) : LocalDateTime => date.minusMonths(months).atTime(time)
+  // `weeks` weeks back.
+  fun minusWeeks(weeks : int) : LocalDateTime => date.minusWeeks(weeks).atTime(time)
+  // `days` days back.
+  fun minusDays(days : int) : LocalDateTime => date.minusDays(days).atTime(time)
+  // `hours` hours back.
+  fun minusHours(hours : int) : LocalDateTime => __moved(-__floorDiv(hours, 24), -__floorMod(hours, 24) * 3600000000000, "minus $hours hours")
+  // `minutes` minutes back.
+  fun minusMinutes(minutes : int) : LocalDateTime => __moved(-__floorDiv(minutes, 1440), -__floorMod(minutes, 1440) * 60000000000, "minus $minutes minutes")
+  // `seconds` seconds back.
+  fun minusSeconds(seconds : int) : LocalDateTime => __moved(-__floorDiv(seconds, 86400), -__floorMod(seconds, 86400) * 1000000000, "minus $seconds seconds")
+  // `nanoseconds` nanoseconds back.
+  fun minusNanoseconds(nanoseconds : int) : LocalDateTime =>
+    __moved(-__floorDiv(nanoseconds, 86400000000000), -__floorMod(nanoseconds, 86400000000000), "minus $nanoseconds nanoseconds")
+
+  // `days` days and `nanos` nanoseconds on (nanos within a day either way).
+  fun __moved(days : int, nanos : int, what : string) : LocalDateTime {
+    var t = time.nanosecondOfDay + nanos
+    var d = days
+    if (t >= 86400000000000) {
+      t -= 86400000000000
+      d += 1
+    } else if (t < 0) {
+      t += 86400000000000
+      d -= 1
+    }
+    if (d < -730000000000 or d > 730000000000) { __pastDates("$this $what") }
+    return __dateOrPast(date.epochDays + d, "$this $what").atTime(LocalTime.fromNanosecondOfDay(t))
+  }
+
   static {
     // The date and time now, in the system's time zone.
     fun now() : LocalDateTime => Instant.now().toLocalDateTime()
+    // The date and time ISO 8601 text gives, as toString writes it: 2026-11-06T14:30,
+    // 2026-11-06T14:30:05 or 2026-11-06T14:30:05.25 (the year as LocalDate.parse reads it, the
+    // time as LocalTime.parse). With `pattern`, as format writes it, with the same letters:
+    //   yyyy  the year: four digits, or up to nine where no number follows straight after it
+    //         (more than four after a +, as format writes a year past 9999)
+    //   yy    two digits, 2000 to 2099
+    //   MM, dd, HH, hh, mm, ss  two digits each; M, d, H, h, m, s  one or two; D one to three
+    //   S...  the fraction of the second, as many digits as letters
+    //   MMM, MMMM  Mar, March;  E, EEEE  Mon, Monday;  a  AM or PM
+    // as Java's DateTimeFormatter.ofPattern reads them, letter case as format writes it. A day
+    // of the week read must be the date's; h needs a, and takes 0 as 12. A time without its
+    // minutes, seconds or fraction has them 0. Text past what the pattern reads is not a date and
+    // time; a pattern with a letter of neither is an IllegalArgumentException whatever the text.
+    // A day past the month's last and the hour 24 are refused, where Java's patterns take
+    // February 30 as the month's last day and 24:00 as midnight. LocalDate.parse and
+    // LocalTime.parse take the same patterns, reading only the date or the time from them.
+    //
+    //   LocalDateTime.parse("20261106-143005-250", "yyyyMMdd-HHmmss-SSS")
+    //   LocalDate.parse("6 Nov 2026", "d MMM yyyy")
+    fun parse(text : string, pattern : string? = null) : LocalDateTime {
+      val p = __parseLocal(text, pattern, "a date and time")
+      if (p.error != null) { throw IllegalArgumentException(p.error!!) }
+      return p.dateTime()
+    }
+    // As parse, null where the text is not a date and time.
+    fun parseOrNull(text : string, pattern : string? = null) : LocalDateTime? {
+      val p = __parseLocal(text, pattern, "a date and time")
+      return p.error == null ? p.dateTime() : null
+    }
   }
 }
 
@@ -291,6 +605,304 @@ fun __formatLocal(pattern : string, year : int, month : int, day : int, hour : i
     }
   }
   return out.toString()
+}
+
+// A date moved past the years one holds.
+fun __pastDates(what : string) : nothing =>
+  throw ArithmeticException("$what is past the years a date holds, -999999999 to 999999999")
+
+// The date `days` days after 1970-01-01, or an ArithmeticException naming `what` past the years.
+fun __dateOrPast(days : int, what : string) : LocalDate {
+  if (days < -365243219162 or days > 365241780471) { __pastDates(what) }
+  return LocalDate.fromEpochDays(days)
+}
+
+// -n, where -int.minValue, which does not fit, is past every limit as int.maxValue is.
+fun __negated(n : int) : int => n == int.minValue ? int.maxValue : -n
+
+// The days from day of the week `from` on to the next `to` (0 to 6), each 1 to 7.
+fun __weekDayDiff(to : int, from : int) : int {
+  if (to < 1 or to > 7) { throw IllegalArgumentException("a day of the week is 1 (Monday) to 7 (Sunday), not $to") }
+  if (from < 1 or from > 7) { throw IllegalArgumentException("a day of the week is 1 (Monday) to 7 (Sunday), not $from") }
+  return __floorMod(to - from, 7)
+}
+
+// What text read as a date, a time or both gave: its parts, -1 where not read, or why it is not one.
+class __LocalParsed() {
+  var error : string? = null
+  var year = -1
+  var hasYear = false
+  var month = -1
+  var day = -1
+  var dayOfYear = -1
+  var dayOfWeek = -1
+  var hour = -1
+  var hour12 = -1
+  var pm = -1
+  var minute = -1
+  var second = -1
+  var nanos = -1
+
+  fun date() : LocalDate => LocalDate(year, month, day)
+  fun time() : LocalTime => LocalTime(hour, minute < 0 ? 0 : minute, second < 0 ? 0 : second, nanos < 0 ? 0 : nanos)
+  fun dateTime() : LocalDateTime => date().atTime(time())
+}
+
+// Whether `word` is in `text` at `at`.
+fun __textAt(text : string, at : int, word : string) : bool {
+  if (at + word.size > text.size) { return false }
+  for (i in 0..<word.size) {
+    if (text[at + i] != word[i]) { return false }
+  }
+  return true
+}
+
+// Reads `text` as `what` ("a date", "a time of day", "a date and time"): in ISO 8601 where
+// `pattern` is null, else by the pattern's letters (see LocalDateTime.parse).
+fun __parseLocal(text : string, pattern : string?, what : string) : __LocalParsed {
+  val p = __LocalParsed()
+  val wantDate = what != "a time of day"
+  val wantTime = what != "a date"
+  var at = 0
+  val shown = pattern == null ? "'$text' is not $what in ISO 8601 (" + (wantDate ? "2026-11-06" : "") + (wantDate and wantTime ? "T" : "") +
+                                (wantTime ? "14:30:05" : "") + ")" : "'$text' is not $what by the pattern '$pattern'"
+  fun fail(why : string) {
+    if (p.error == null) { p.error = shown + ": " + why }
+  }
+  fun isDigit(i : int) : bool => i < text.size and text[i] >= '0' and text[i] <= '9'
+  // Reads `least` to `most` digits, as many as there are.
+  fun number(least : int, most : int, name : string) : int {
+    var value = 0
+    var count = 0
+    while (count < most and isDigit(at)) {
+      value = value * 10 + (text[at].code - '0'.code)
+      at += 1
+      count += 1
+    }
+    if (count < least) {
+      fail(least == most ? "$name needs $least digit" + (least == 1 ? "" : "s") + " at ${at - count + 1}" : "$name needs a number at ${at - count + 1}")
+      return -1
+    }
+    return value
+  }
+  fun literal(word : string) {
+    if (!__textAt(text, at, word)) {
+      fail("'$word' is wanted at ${at + 1}")
+      return
+    }
+    at += word.size
+  }
+  // A fraction of a second of `least` to `most` digits, as nanoseconds.
+  fun fraction(least : int, most : int) : int {
+    val from = at
+    var value = 0
+    while (at - from < most and isDigit(at)) {
+      if (at - from < 9) { value = value * 10 + (text[at].code - '0'.code) }
+      at += 1
+    }
+    val count = at - from
+    if (count < least) {
+      fail("the fraction of a second needs $least digit" + (least == 1 ? "" : "s") + " at ${from + 1}")
+      return 0
+    }
+    for (k in count..<9) { value *= 10 }
+    return value
+  }
+  // One of `names`, whole or by its first three letters: its number from 1.
+  fun name(names : view List<string>, short : bool, kind : string) : int {
+    for (i in 0..<names.size) {
+      val word = short ? names[i][0..<3] : names[i]
+      if (__textAt(text, at, word)) {
+        at += word.size
+        return i + 1
+      }
+    }
+    fail("$kind is wanted at ${at + 1}")
+    return -1
+  }
+
+  if (pattern == null) {
+    if (wantDate) {
+      val sign = at < text.size and (text[at] == '+' or text[at] == '-') ? text[at] : ' '
+      if (sign != ' ') { at += 1 }
+      val from = at
+      val y = number(4, 10, "the year")
+      val digits = at - from
+      if (p.error == null and ((sign == ' ' and digits != 4) or (sign == '+' and digits == 4))) {
+        fail("a year of more than four digits has a + or - before it, and one of four none or a -")
+      }
+      p.year = sign == '-' ? -y : y
+      p.hasYear = true
+      literal("-")
+      p.month = number(2, 2, "the month")
+      literal("-")
+      p.day = number(2, 2, "the day")
+      if (wantTime) {
+        if (at < text.size and (text[at] == 'T' or text[at] == 't')) { at += 1 } else { fail("'T' is wanted at ${at + 1}") }
+      }
+    }
+    if (wantTime) {
+      p.hour = number(2, 2, "the hour")
+      literal(":")
+      p.minute = number(2, 2, "the minute")
+      if (at < text.size and text[at] == ':') {
+        at += 1
+        p.second = number(2, 2, "the second")
+        if (at < text.size and text[at] == '.') {
+          at += 1
+          p.nanos = fraction(0, 9)
+        }
+      }
+    }
+  } else {
+    // The pattern in pieces: a letter and how many times it is there, or text (letter '\u{0}').
+    val letters : List<char> = []
+    val counts : List<int> = []
+    val texts : List<string> = []
+    val pat = pattern!!
+    var i = 0
+    while (i < pat.size) {
+      val c = pat[i]
+      if (c == '\'') {
+        val word = StringBuilder()
+        if (i + 1 < pat.size and pat[i + 1] == '\'') {
+          word.append("'")
+          i += 2
+        } else {
+          i += 1
+          while (true) {
+            if (i >= pat.size) { throw IllegalArgumentException("a quote is not closed in the pattern '$pat'") }
+            if (pat[i] == '\'') {
+              if (i + 1 < pat.size and pat[i + 1] == '\'') {
+                word.append("'")
+                i += 2
+                continue
+              }
+              i += 1
+              break
+            }
+            word.append(pat[i])
+            i += 1
+          }
+        }
+        letters.add('\u{0}')
+        counts.add(0)
+        texts.add(word.toString())
+        continue
+      }
+      if (!((c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z'))) {
+        letters.add('\u{0}')
+        counts.add(0)
+        texts.add("$c")
+        i += 1
+        continue
+      }
+      var n = 1
+      while (i + n < pat.size and pat[i + n] == c) { n += 1 }
+      if (!"yuMLdDEHhmsSa".contains(c)) {
+        throw IllegalArgumentException("'$c' is not a pattern letter of a date or time (in '$pat'); put text in single quotes")
+      }
+      letters.add(c)
+      counts.add(n)
+      texts.add("")
+      i += n
+    }
+    fun numeric(k : int) : bool {
+      if (k >= letters.size) { return false }
+      val c = letters[k]
+      return c != '\u{0}' and c != 'E' and c != 'a' and !((c == 'M' or c == 'L') and counts[k] >= 3)
+    }
+    for (k in 0..<letters.size) {
+      if (p.error != null) { break }
+      val c = letters[k]
+      val n = counts[k]
+      val fixed = numeric(k + 1)
+      when (c) {
+        '\u{0}' -> literal(texts[k])
+        'y', 'u' -> {
+          p.hasYear = true
+          if (n == 2) {
+            p.year = 2000 + number(2, 2, "the year")
+          } else if (!fixed and n >= 4 and at < text.size and text[at] == '+') {
+            // More digits than the letters, after a +, as Java writes a year past 9999.
+            at += 1
+            p.year = number(n + 1, 9, "the year after +")
+          } else {
+            p.year = number(n, fixed ? n : (n > 9 ? n : 9), "the year")
+          }
+        }
+        'M', 'L' -> p.month = n >= 4 ? name(__monthNames, false, "a month") : n == 3 ? name(__monthNames, true, "a month") :
+                              number(n, 2, "the month")
+        'd' -> p.day = number(n, 2, "the day")
+        'D' -> p.dayOfYear = number(n, n >= 3 ? n : 3, "the day of the year")
+        'E' -> p.dayOfWeek = name(__dayNames, n < 4, "a day of the week")
+        'H' -> {
+          val h = number(n, 2, "the hour")
+          if (p.hour >= 0 and p.hour != h) { fail("the hour is read twice, $h and ${p.hour}") }
+          p.hour = h
+        }
+        'h' -> p.hour12 = number(n, 2, "the hour")
+        'a' -> {
+          if (__textAt(text, at, "AM")) { p.pm = 0 } else if (__textAt(text, at, "PM")) { p.pm = 1 } else { fail("AM or PM is wanted at ${at + 1}") }
+          at += 2
+        }
+        'm' -> p.minute = number(n, 2, "the minute")
+        's' -> p.second = number(n, 2, "the second")
+        'S' -> p.nanos = fraction(n, n)
+      }
+    }
+  }
+  if (p.error == null and at < text.size) { fail("there is more at ${at + 1}: '${text[at..<text.size]}'") }
+  if (p.error != null) { return p }
+
+  // The parts read, put together and checked.
+  if (p.hour12 >= 0) {
+    if (p.pm < 0) {
+      fail("h, the hour 1 to 12, needs a, AM or PM")
+    } else if (p.hour12 < 0 or p.hour12 > 12) {
+      fail("there is no hour ${p.hour12} on a clock of twelve")
+    } else {
+      val h = p.hour12 % 12 + p.pm * 12
+      if (p.hour >= 0 and p.hour != h) { fail("the hour is read twice, ${p.hour} and ${p.hour12} ${p.pm == 1 ? "PM" : "AM"}") }
+      p.hour = h
+    }
+  } else if (p.pm >= 0 and p.hour >= 0 and (p.hour >= 12 ? 1 : 0) != p.pm) {
+    fail("the hour ${p.hour} is not " + (p.pm == 1 ? "PM" : "AM"))
+  }
+  if (p.month == 0 or p.month > 12) { fail("there is no month ${p.month}") }
+  if (p.hour > 23) { fail("there is no hour ${p.hour}") }
+  if (p.minute > 59) { fail("there is no minute ${p.minute}") }
+  if (p.second > 59) { fail("there is no second ${p.second}") }
+  if (p.second >= 0 and p.minute < 0) { fail("it has seconds and no minutes") }
+  if (p.year < -999999999 or p.year > 999999999) { fail("a year is -999999999 to 999999999, not ${p.year}") }
+  if (p.error != null) { return p }
+  if (p.hasYear and p.dayOfYear >= 0) {
+    val length = (p.year % 4 == 0 and (p.year % 100 != 0 or p.year % 400 == 0)) ? 366 : 365
+    if (p.dayOfYear < 1 or p.dayOfYear > length) {
+      fail("${p.year} has days 1 to $length, not ${p.dayOfYear}")
+    } else {
+      val d = LocalDate.fromEpochDays(__civilDays(p.year, 1, 1) + p.dayOfYear - 1)
+      if ((p.month >= 0 and p.month != d.month) or (p.day >= 0 and p.day != d.dayOfMonth)) {
+        fail("day ${p.dayOfYear} of the year is $d")
+      }
+      p.month = d.month
+      p.day = d.dayOfMonth
+    }
+  }
+  if (p.day >= 0) {
+    val most = p.month < 1 ? 31 : p.hasYear ? __monthDays(p.year, p.month) : p.month == 2 ? 29 : __monthDays(2001, p.month)
+    if (p.day < 1 or p.day > most) {
+      fail("there is no day ${p.day} in " + (p.month < 1 ? "a month" : p.hasYear ? "${__isoYear(p.year)}-${__digits(p.month, 2)}" : __monthNames[p.month - 1]))
+    }
+  }
+  if (p.error != null) { return p }
+  val hasDate = p.hasYear and p.month >= 1 and p.day >= 1
+  if (p.dayOfWeek >= 1 and hasDate and LocalDate(p.year, p.month, p.day).dayOfWeek != p.dayOfWeek) {
+    fail("${LocalDate(p.year, p.month, p.day)} is a ${__dayNames[LocalDate(p.year, p.month, p.day).dayOfWeek - 1]}, not a ${__dayNames[p.dayOfWeek - 1]}")
+  }
+  if (wantDate and !hasDate) { fail(!p.hasYear ? "it gives no year" : p.month < 0 ? "it gives no month" : "it gives no day of the month") }
+  if (wantTime and p.hour < 0) { fail("it gives no hour") }
+  return p
 }
 
 // ---- Time zones ----
