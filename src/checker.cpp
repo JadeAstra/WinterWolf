@@ -1945,7 +1945,7 @@ struct Checker::Impl {
             auto ns = byNamespace.find(imp.ns);
             if (ns == byNamespace.end()) continue;
             auto f = ns->second.find(name);
-            if (f != ns->second.end() && first == nullptr) first = &f->second;
+            if (f != ns->second.end() && first == nullptr && reachableFrom(u, f->second)) first = &f->second;
         }
         if (first != nullptr) return twoMeaningsOf(u, name).size() < 2 ? first : nullptr;
         if (builtinNs != nullptr && builtinNs != u.ns) {
@@ -2000,10 +2000,21 @@ struct Checker::Impl {
         return text + ": more than one import with .* brings it in, so write which (D191)";
     }
 
+    // What to say of a bare name that a .* import would bring in but for its being internal to
+    // another library, which it brings in no more than a private name; or nothing.
+    std::string internalNameMessage(Unit& u, const std::string& name) {
+        for (const ImportInfo& imp : u.imports)
+            if (imp.all && imp.ns != u.ns)
+                if (const GlobalSym* g = findIn(imp.ns, name); g != nullptr && !reachableFrom(u, *g))
+                    return "'" + name + "' is internal in " + imp.path + ": only code of the library it belongs to can use it";
+        return "";
+    }
+
     // What to say of a bare name nothing in reach declares: where it is, if somewhere it cannot be
     // reached from here.
     std::string unknownNameMessage(const std::string& name) {
         if (std::string two = twoMeanings(*unit, name); !two.empty()) return two;
+        if (std::string internal = internalNameMessage(*unit, name); !internal.empty()) return internal;
         // Imported without .*: written after the import's name.
         for (const ImportInfo& imp : unit->imports)
             if (!imp.all && !imp.alias.empty() && findIn(imp.ns, name) != nullptr)
@@ -2025,6 +2036,15 @@ struct Checker::Impl {
         for (const ImportInfo& imp : u.imports)
             if (imp.alias.size() > name.size() && imp.alias.compare(0, name.size(), name) == 0 && imp.alias[name.size()] == '.') return true;
         return false;
+    }
+
+    // Whether code of `u` may use a top-level name of a folder it imports: one written
+    // `internal` only if `u` is of the library that declares it, as the compiler finds names
+    // (its visibleFrom). A .* import brings in no other.
+    bool reachableFrom(const Unit& u, const GlobalSym& g) const {
+        auto d = declaredBy.find(&g);
+        if (d == declaredBy.end() || d->second.visibility != 1) return true;
+        return libraryOfUnit(d->second.unit) == libraryOfUnit(&u);
     }
 
     // `ui` in `ui.Button` after `import jade as ui`: the namespace, or null.
@@ -2218,8 +2238,9 @@ struct Checker::Impl {
             } else {
                 if (std::string advice = removedName(n); !advice.empty()) reportIn(u, a, advice);
                 else if (builtinTypeId(n) == 0 && !u.prelude && !namesValue(u, n)) {
-                    const std::string two = twoMeanings(u, n);
-                    reportIn(u, a, two.empty() ? unknownTypeName(n) : two);
+                    std::string why = twoMeanings(u, n);
+                    if (why.empty()) why = internalNameMessage(u, n);
+                    reportIn(u, a, why.empty() ? unknownTypeName(n) : why);
                     namelessAnnotations.insert(&a);  // the compiler says nothing more of it
                 }
                 return unknownType();  // a variable holding a class (`val kind = Square; x is kind`): the program finds it
@@ -6169,6 +6190,9 @@ struct Checker::Impl {
             }
         } else if (std::string advice = removedName(n.name); !advice.empty()) {
             report(n, advice);
+        } else if (std::string internal = silent == 0 && findLocal(n.name) == nullptr ? internalNameMessage(*unit, n.name) : std::string();
+                   !internal.empty()) {
+            report(n, internal);  // `__` names too, which are otherwise left to the runtime
         } else if (silent == 0 && bareArguments.count(&n) == 0 && n.name.rfind("__", 0) != 0 &&
                    !importRoot(*unit, n.name) &&
                    std::find(declaringNames.begin(), declaringNames.end(), n.name) == declaringNames.end()) {  // __jade and the like are the runtime's, made when it starts
