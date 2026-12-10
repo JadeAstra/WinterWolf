@@ -1,443 +1,774 @@
 import Snippy.Text.*
-// calendar (S10 of plans/snippy-ww-checklist.html), in WinterWolf, after CPython 3.14's
-// calendar.py, function for function: leap years and weekdays from ww's LocalDate, Day and Month
-// as its IntEnums (repr calendar.MONDAY, str 0), Calendar, TextCalendar and HTMLCalendar with
-// each method called through the object, as CPython's are, so that a subclass's own formatday or
-// formatweek is used. The names are C's locale's, as CPython's give them there (ww's
-// LocalDate.dayName and monthName); the Locale calendars take a locale and keep those names.
-// The command line (calendar.main) is not here.
+// calendar: leap years, weekdays and months' days, and calendars as text and as HTML, written
+// from the Library Reference's "calendar" and from what CPython 3.14 answers when probed. Days
+// are counted here from 1 January of year 1 in the Gregorian calendar carried back; where a
+// year, month or day is not a plain int in range, datetime.date is asked, so that its errors are
+// datetime's. Calendar, TextCalendar and HTMLCalendar are Python classes whose methods call one
+// another through the object, so that a subclass's own formatday, formatweek, itermonthdays and
+// the rest are used. Day and Month are IntEnums whose members are the module's MONDAY...
+// DECEMBER. The names of days and months are the C locale's; LocaleTextCalendar and
+// LocaleHTMLCalendar keep the locale they are given and use those names (Snippy has no locales).
+// main() is the command line, its options read with argparse.
 
-// ---- Day and Month: an IntEnum each ----
+// ---- Day numbers ----
 
-// Made as calendar.py makes them: `@global_enum class Month(IntEnum)` with the module calendar,
-// so that a member's repr is calendar.MONDAY and its str its int's (ModEnum.ww).
-internal fun __pyCalMakeEnum(name : string, first : int, names : view List<string>) : PyType {
+internal val __calMonthLengths = [0, 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31].frozen()
+// Days in the months before each month of a year that is not a leap year.
+internal val __calDaysBefore = [0, 0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334].frozen()
+
+internal fun __calLeap(y : int) : bool => y % 4 == 0 and (y % 100 != 0 or y % 400 == 0)
+
+internal fun __calLength(y : int, m : int) : int => m == 2 and __calLeap(y) ? 29 : __calMonthLengths[m]
+
+// The day number of y-m-d (1 January of year 1 is day 1), for a date that is valid.
+internal fun __calDayNumber(y : int, m : int, d : int) : int {
+  val p = y - 1
+  val leapDay = m > 2 and __calLeap(y) ? 1 : 0
+  return p * 365 + p / 4 - p / 100 + p / 400 + __calDaysBefore[m] + leapDay + d
+}
+
+// A plain int: not a bool, which Python counts as one but whose answers keep their own kind.
+internal fun __calInt(x : any?) : bool => x is int
+
+internal fun __calFloorDiv(a : int, b : int) : int => a >= 0 ? a / b : -((-a + b - 1) / b)
+
+// isleap for any value, as Python's arithmetic gives it.
+fun pyCalIsLeap(year : any?) : any? {
+  if (__calInt(year)) { return __calLeap(year as int) }
+  return pyEqB(pyMod(year, 4), 0) and (!pyEqB(pyMod(year, 100), 0) or pyEqB(pyMod(year, 400), 0))
+}
+
+internal fun __calDatetime(name : string) : any? => pyGetAttr(pyModuleNow("datetime"), name)
+
+// The weekday of a date as an int: by day number where it is a valid date of plain ints, else by
+// datetime.date (whose errors are datetime's).
+internal fun __calWeekdayInt(year0 : any?, month : any?, day : any?) : any? {
+  var year = year0
+  if (!(pyLeB(1, year) and pyLeB(year, 9999))) { year = pyAdd(2000, pyMod(year, 400)) }
+  if (__calInt(year) and __calInt(month) and __calInt(day)) {
+    val y = year as int
+    val m = month as int
+    val d = day as int
+    if (m >= 1 and m <= 12 and d >= 1 and d <= __calLength(y, m)) { return (__calDayNumber(y, m, d) + 6) % 7 }
+  }
+  return pyCallM0(pyCallV(__calDatetime("date"), [year, month, day], null), "weekday")
+}
+
+internal fun __calWeekday(year : any?, month : any?, day : any?) : any? {
+  val w = __calWeekdayInt(year, month, day)
+  return __calInt(w) ? __calDayMembers[w as int] : pyCall1(__calDayType, w)
+}
+
+// The month as an int, or IllegalMonthError where it is not 1 to 12.
+internal fun __calMonthChecked(month : any?) {
+  if (!(pyLeB(1, month) and pyLeB(month, 12))) { throw PyError(pyCall1(__calIllegalMonthType, month) as PyExc) }
+}
+
+// The days of a month: (its first day's weekday, as Day, and how many days it has).
+internal fun __calMonthRange(year : any?, month : any?) : Pair<any?, int> {
+  __calMonthChecked(month)
+  val first = __calWeekday(year, month, 1)
+  val m = pyIndex(month)
+  return Pair(first, m == 2 and pyTruth(pyCalIsLeap(year)) ? 29 : __calMonthLengths[m])
+}
+
+// The month before and after, as (year, month).
+internal fun __calPrevious(year : any?, month : any?) : Pair<any?, any?> =>
+  pyEqB(month, 1) ? Pair(pySub(year, 1), 12) : Pair(year, pySub(month, 1))
+internal fun __calNext(year : any?, month : any?) : Pair<any?, any?> =>
+  pyEqB(month, 12) ? Pair(pyAdd(year, 1), 1) : Pair(year, pyAdd(month, 1))
+
+internal fun __calLengthAny(year : any?, month : any?) : int {
+  val m = pyIndex(month)
+  return m == 2 and pyTruth(pyCalIsLeap(year)) ? 29 : __calMonthLengths[m]
+}
+
+// ---- Day and Month ----
+
+internal fun __calEnum(name : string, first : int, names : view List<string>) : PyType {
   __pyEnumInit()
-  val ed = __pyEnumPrepare(__pyEnumMetaT!!, name, [__pyIntEnumT])
-  pySetItem(ed, "__module__", "calendar")
-  pySetItem(ed, "__qualname__", name)
-  for (i, n) in names.withIndex() { pySetItem(ed, n, first + i) }
-  val cls = __pyEnumTypeNew(__pyEnumMetaT!!, name, [__pyIntEnumT], ed, null, false, [], []) as PyType
+  val body = __pyEnumPrepare(__pyEnumMetaT!!, name, [__pyIntEnumT])
+  pySetItem(body, "__module__", "calendar")
+  pySetItem(body, "__qualname__", name)
+  for i in names.indices { pySetItem(body, names[i], first + i) }
+  val cls = __pyEnumTypeNew(__pyEnumMetaT!!, name, [__pyIntEnumT], body, null, false, [], []) as PyType
   pyGlobalEnum(cls, false)
   return cls
 }
 
-internal val __pyCalMonthNames = ["JANUARY", "FEBRUARY", "MARCH", "APRIL", "MAY", "JUNE", "JULY", "AUGUST", "SEPTEMBER",
-  "OCTOBER", "NOVEMBER", "DECEMBER"].frozen()
-internal val __pyCalDayNames = ["MONDAY", "TUESDAY", "WEDNESDAY", "THURSDAY", "FRIDAY", "SATURDAY", "SUNDAY"].frozen()
-internal lazy val __pyCalMonthType : PyType = __pyCalMakeEnum("Month", 1, __pyCalMonthNames)
-internal lazy val __pyCalDayType : PyType = __pyCalMakeEnum("Day", 0, __pyCalDayNames)
-internal lazy val __pyCalMonthMembers : frozen List<any?> = __pyEnumMembers(__pyCalMonthType).frozen()
-internal lazy val __pyCalDayMembers : frozen List<any?> = __pyEnumMembers(__pyCalDayType).frozen()
-internal fun __pyCalDay(n : int) : any? => __pyCalDayMembers[n]
+internal val __calMonthNames = ["JANUARY", "FEBRUARY", "MARCH", "APRIL", "MAY", "JUNE", "JULY", "AUGUST", "SEPTEMBER", "OCTOBER",
+  "NOVEMBER", "DECEMBER"].frozen()
+internal val __calDayNames = ["MONDAY", "TUESDAY", "WEDNESDAY", "THURSDAY", "FRIDAY", "SATURDAY", "SUNDAY"].frozen()
+internal lazy val __calMonthType : PyType = __calEnum("Month", 1, __calMonthNames)
+internal lazy val __calDayType : PyType = __calEnum("Day", 0, __calDayNames)
+internal lazy val __calMonthMembers : frozen List<any?> = __pyEnumMembers(__calMonthType).frozen()
+internal lazy val __calDayMembers : frozen List<any?> = __pyEnumMembers(__calDayType).frozen()
+
+// ---- Arguments, as a def's would be bound ----
+
+// The values of `params` from a call to `shown` (a method's name with its class's), `needed` of
+// them required, the rest taking `defaults`; `self` counted in the messages where `method`.
+internal fun __calArgs(a : view PyArgs, shown : string, params : view List<string>, needed : int, defaults : view List<any?>,
+                       method : bool = true) : List<any?> {
+  val given = a.pos.size
+  val offset = method ? 1 : 0
+  if (given > params.size) {
+    val most = params.size + offset
+    val least = needed + offset
+    val takes = most == least ? "$most positional argument${most == 1 ? "" : "s"}" : "from $least to $most positional arguments"
+    throw pyTypeError("$shown() takes $takes but ${given + offset} ${given + offset == 1 ? "was" : "were"} given")
+  }
+  val values : List<any?> = []
+  for i in params.indices { values.add(i < given ? a.pos[i] : pyUnbound) }
+  if (a.kw.isNotEmpty()) {
+    for (k, v) in a.kw {
+      val at = params.indexOf(k)
+      if (at < 0) { throw pyTypeError("$shown() got an unexpected keyword argument '$k'" + pyDidYouMean(params, k)) }
+      if (at < given) { throw pyTypeError("$shown() got multiple values for argument '$k'") }
+      values[at] = v
+    }
+  }
+  val missing : List<string> = []
+  for i in 0..<needed { if (values[i] === pyUnbound) { missing.add("'${params[i]}'") } }
+  if (missing.isNotEmpty()) {
+    val listed = missing.size == 1 ? missing[0] : missing.size == 2 ? "${missing[0]} and ${missing[1]}"
+               : missing[..<(missing.size - 1)].join(", ") + ", and " + missing.last()
+    throw pyTypeError("$shown() missing ${missing.size} required positional argument${missing.size == 1 ? "" : "s"}: $listed")
+  }
+  for i in needed..<params.size { if (values[i] === pyUnbound) { values[i] = defaults[i - needed] } }
+  return values
+}
+
+internal fun __calMethod(cls : string, name : string, params : view List<string>, needed : int, defaults : view List<any?>,
+                         code : (any?, List<any?>) -> any?) : PyBuiltin {
+  val shown = "$cls.$name"
+  return pyLibMethod(cls, name) { self, a -> code(self, __calArgs(a, shown, params, needed, defaults)) }
+}
+
+internal fun __calFunction(name : string, params : view List<string>, needed : int, defaults : view List<any?>,
+                           code : (List<any?>) -> any?) : PyBuiltin =>
+  __pyB(name) { a -> code(__calArgs(a, name, params, needed, defaults, false)) }
 
 // ---- Errors ----
 
-internal lazy val __pyIllegalMonthType : PyType = pyLibClass("IllegalMonthError", "calendar", [pyValueErrorType, pyIndexErrorType], {
-  "__init__": pyLibMethod("IllegalMonthError", "__init__") { self, a -> pySetAttr(self, "month", a.pos[0]); null },
-  "__str__": pyLibMethod("IllegalMonthError", "__str__") { self, a -> "bad month number ${pyRepr(pyGetAttr(self, "month"))}; must be 1-12" }
+internal lazy val __calIllegalMonthType : PyType = pyLibClass("IllegalMonthError", "calendar", [pyValueErrorType, pyIndexErrorType], {
+  "__init__": __calMethod("IllegalMonthError", "__init__", ["month"], 1, []) { self, v -> pySetAttr(self, "month", v[0]); null },
+  "__str__": pyLibMethod("IllegalMonthError", "__str__") { self, a -> "bad month number ${pyRepr(pyGetAttr(self, "month"))}; must be 1-12" },
 })
-internal lazy val __pyIllegalWeekdayType : PyType = pyLibClass("IllegalWeekdayError", "calendar", [pyValueErrorType], {
-  "__init__": pyLibMethod("IllegalWeekdayError", "__init__") { self, a -> pySetAttr(self, "weekday", a.pos[0]); null },
+internal lazy val __calIllegalWeekdayType : PyType = pyLibClass("IllegalWeekdayError", "calendar", [pyValueErrorType], {
+  "__init__": __calMethod("IllegalWeekdayError", "__init__", ["weekday"], 1, []) { self, v -> pySetAttr(self, "weekday", v[0]); null },
   "__str__": pyLibMethod("IllegalWeekdayError", "__str__") { self, a ->
     "bad weekday number ${pyRepr(pyGetAttr(self, "weekday"))}; must be 0 (Monday) to 6 (Sunday)"
-  }
-})
-
-internal fun __pyCalValidateMonth(month : any?) {
-  if (!(pyLeB(1, month) and pyLeB(month, 12))) { throw PyError(pyCallV(__pyIllegalMonthType, [month], null) as PyExc) }
-}
-
-// ---- The names of days and months, C's locale's (_localized_day and _localized_month) ----
-
-// day_name[i] (Monday 0), month_name[i] (January 1, 0 the empty name), a slice a list of them.
-internal lazy val __pyCalNamesType : PyType = pyLibClass("_localized_names", "calendar", [pyObjectType], {
-  "__getitem__": pyLibMethod("_localized_names", "__getitem__") { self, a ->
-    val days = pyTruth(pyGetAttr(self, "_days"))
-    val format = pyGetAttr(self, "format") as string
-    val all : List<any?> = []
-    if (days) {
-      for d in 1..7 { all.add(LocalDate.dayName(d, abbreviated = format == "%a")) }
-    } else {
-      all.add("")
-      for m in 1..12 { all.add(LocalDate.monthName(m, abbreviated = format == "%b")) }
-    }
-    pyGetItem(pyNewList(all.toList()), a.pos[0])
   },
-  "__len__": pyLibMethod("_localized_names", "__len__") { self, a -> pyTruth(pyGetAttr(self, "_days")) ? 7 : 13 }
 })
-internal fun __pyCalNames(days : bool, format : string) : any? {
-  val o = pyCall0(__pyCalNamesType)
-  pySetAttr(o, "_days", days)
-  pySetAttr(o, "format", format)
-  return o
+
+// ---- The names of days and months ----
+
+internal val __calFullDays = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"].frozen()
+internal val __calFullMonths = ["", "January", "February", "March", "April", "May", "June", "July", "August", "September",
+  "October", "November", "December"].frozen()
+
+// The names a strftime format gives the days (Monday first) or the months (an empty name first):
+// the C locale's for %A, %a, %B and %b, any other format's from datetime's strftime of a date in
+// 2001 (whose 1 January was a Monday).
+internal val __calNamesMade : Map<string, List<any?>> = {:}
+internal fun __calNamesFor(days : bool, format : any?) : List<any?> {
+  val key = (days ? "d" : "m") + pyStr(format)
+  val had = __calNamesMade[key]
+  if (had != null) { return had!! }
+  val names : List<any?> = []
+  if (days and (format == "%A" or format == "%a")) {
+    for n in __calFullDays { names.add(format == "%A" ? n : n[..<3]) }
+  } else if (!days and (format == "%B" or format == "%b")) {
+    for n in __calFullMonths { names.add(format == "%B" or n.isEmpty() ? n : n[..<3]) }
+  } else {
+    val date = __calDatetime("date")
+    if (days) {
+      for d in 1..7 { names.add(pyCallM1(pyCall3(date, 2001, 1, d), "strftime", format)) }
+    } else {
+      names.add("")
+      for m in 1..12 { names.add(pyCallM1(pyCall3(date, 2001, m, 1), "strftime", format)) }
+    }
+  }
+  __calNamesMade[key] = names
+  return names
 }
 
-// ---- Leap years, weekdays, months ----
+internal fun __calNamesType(name : string, days : bool) : PyType => pyLibClass(name, "calendar", [pyObjectType], {
+  "__init__": __calMethod(name, "__init__", ["format"], 1, []) { self, v -> pySetAttr(self, "format", v[0]); null },
+  "__getitem__": __calMethod(name, "__getitem__", ["i"], 1, []) { self, v -> pyGetItem(__calNamesFor(days, pyGetAttr(self, "format")), v[0]) },
+  "__len__": __calMethod(name, "__len__", [], 0, []) { self, v -> days ? 7 : 13 },
+})
+internal lazy val __calLocalizedDay : PyType = __calNamesType("_localized_day", true)
+internal lazy val __calLocalizedMonth : PyType = __calNamesType("_localized_month", false)
+internal lazy val __calDayName : any? = pyCall1(__calLocalizedDay, "%A")
+internal lazy val __calDayAbbr : any? = pyCall1(__calLocalizedDay, "%a")
+internal lazy val __calMonthName : any? = pyCall1(__calLocalizedMonth, "%B")
+internal lazy val __calMonthAbbr : any? = pyCall1(__calLocalizedMonth, "%b")
 
-internal val __pyCalMdays = [0, 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31].frozen()
+// ---- Text helpers ----
 
-internal fun __pyCalDatetime(name : string) : any? => pyGetAttr(pyModuleNow("datetime"), name)
+// s.center(width), s.rstrip(), max(a, b) and text * n as Python gives them; plain values at once.
+internal fun __calCenter(s : any?, width : any?) : any? {
+  if (s is string and __calInt(width)) {
+    val text = s as string
+    val w = width as int
+    if (w <= text.size) { return text }
+    val pad = w - text.size
+    val left = pad / 2 + (pad & w & 1)
+    return " ".repeat(left) + text + " ".repeat(pad - left)
+  }
+  return pyCallM1(s, "center", width)
+}
+internal fun __calRstrip(s : any?) : any? => s is string ? __pyStrip(s as string, null, false, true) : pyCallM0(s, "rstrip")
+internal fun __calMax(a : any?, b : any?) : any? {
+  if (__calInt(a) and __calInt(b)) { return (b as int) > (a as int) ? b : a }
+  return pyGtB(b, a) ? b : a
+}
+internal fun __calTimes(text : string, n : any?) : string => __calInt(n) ? text.repeat(Math.max(0, n as int)) : pyMul(text, n) as string
 
-// isleap: ww's LocalDate.isLeapYear for an int; any other number by Python's own arithmetic.
-fun pyCalIsLeap(year : any?) : any? {
-  if (year is int) { return LocalDate(year as int, 1, 1).isLeapYear }
-  val y = year
-  return pyEqB(pyBinary(y, 4, 6), 0) and (!pyEqB(pyBinary(y, 100, 6), 0) or pyEqB(pyBinary(y, 400, 6), 0))
+fun pyCalFormatString(cols : any?, colwidth : any?, spacing : any?) : string {
+  val gap = pyMul(spacing, " ") as string
+  val sb = StringBuilder()
+  var first = true
+  for c in pyIterable(cols) {
+    if (!first) { sb.append(gap) }
+    first = false
+    sb.append(pyStr(__calCenter(c, colwidth)))
+  }
+  return sb.toString()
 }
 
-internal fun __pyCalWeekday(year0 : any?, month : any?, day : any?) : any? {
-  var year = year0
-  if (!(pyLeB(1, year) and pyLeB(year, 9999))) { year = pyBinary(2000, pyBinary(year, 400, 6), 0) }
-  val d = pyCallV(__pyCalDatetime("date"), [year, month, day], null)
-  return pyCallV(__pyCalDayType, [pyCall0(pyGetAttr(d, "weekday"))], null)
-}
-
-internal fun __pyCalMonthLen(year : any?, month : int) : int => month == 2 and pyTruth(pyCalIsLeap(year)) ? 29 : __pyCalMdays[month]
-
-internal fun __pyCalMonthRange(year : any?, month : any?) : PyTuple {
-  __pyCalValidateMonth(month)
-  val day1 = __pyCalWeekday(year, month, 1)
-  return PyTuple([day1, __pyCalMonthLen(year, pyIndex(month))])
-}
+// print(text, end="").
+internal fun __calPrint(text : any?) : any? => __pyPrintFull([text], {"end": ""})
 
 // ---- Calendar ----
 
-internal fun __pyCalFirst(self : any?) : int => pyIndex(pyGetAttr(self, "firstweekday"))
-internal fun __pyCalCall(self : any?, name : string, args : view List<any?>) : any? => pyCallV(pyGetAttr(self, name), args, null)
-internal fun __pyCalCallKw(self : any?, name : string, args : view List<any?>, kw : view List<string>) : any? => pyCallV(pyGetAttr(self, name), args, kw)
-internal fun __pyCalItems(x : any?) : view List<any?> => pyIterable(x)
-internal fun __pyCalRows(items : view List<any?>, width : int) : List<any?> {
+internal fun __calFirst(self : any?) : any? => pyGetAttr(self, "firstweekday")
+
+// x % 7 for a weekday counted on from `first`.
+internal fun __calMod7(x : any?) : any? => __calInt(x) ? (x as int) % 7 + ((x as int) % 7 < 0 ? 7 : 0) : pyMod(x, 7)
+
+// A generator's worth of items: made when the first is asked for, as a generator's body runs then.
+internal fun __calLater(make : () -> view List<any?>) : PyFnIter {
+  var items : view List<any?>? = null
+  var at = 0
+  return PyFnIter("generator", {
+    if (items == null) { items = make() }
+    val list = items!!
+    if (at < list.size) {
+      at += 1
+      list[at - 1]
+    } else {
+      pyEnd
+    }
+  })
+}
+
+// Items of another iterator, each changed by `change` (given its place), as it is asked for.
+internal fun __calMapped(source : () -> any?, change : (any?, int) -> any?) : PyFnIter {
+  var it : any? = null
+  var at = 0
+  return PyFnIter("generator", {
+    if (it == null) { it = pyIter(source()) }
+    val v = pyNext(it)
+    if (v === pyEnd) { pyEnd } else {
+      at += 1
+      change(v, at - 1)
+    }
+  })
+}
+
+// The days a month's weeks hold: 0 for those of the months around it.
+internal fun __calMonthDays(self : any?, year : any?, month : any?) : List<any?> {
+  val range = __calMonthRange(year, month)
+  val first = __calFirst(self)
+  val ndays = range.second
   val out : List<any?> = []
+  val day1 = pyIndex(range.first)
+  if (__calInt(first) and __calInt(day1)) {
+    val f = first as int
+    val d1 = day1 as int
+    for i in 0..<(((d1 - f) % 7 + 7) % 7) { out.add(0) }
+    for d in 1..ndays { out.add(d) }
+    for i in 0..<(((f - d1 - ndays) % 7 + 7) % 7) { out.add(0) }
+    return out
+  }
+  for i in 0..<pyIndex(pyMod(pySub(range.first, first), 7)) { out.add(0) }
+  for d in 1..ndays { out.add(d) }
+  for i in 0..<pyIndex(pyMod(pySub(pySub(first, range.first), ndays), 7)) { out.add(0) }
+  return out
+}
+
+// (year, month, day) for each day of a month's weeks, the days of the months around it included.
+internal fun __calMonthDays3(self : any?, year : any?, month : any?) : List<any?> {
+  val range = __calMonthRange(year, month)
+  val first = __calFirst(self)
+  val ndays = range.second
+  val before = pyIndex(pyMod(pySub(range.first, first), 7))
+  val after = pyIndex(pyMod(pySub(pySub(first, range.first), ndays), 7))
+  val out : List<any?> = []
+  val prev = __calPrevious(year, month)
+  val end = __calLengthAny(prev.first, prev.second) + 1
+  for d in (end - before)..<end { out.add(PyTuple([prev.first, prev.second, d])) }
+  for d in 1..ndays { out.add(PyTuple([year, month, d])) }
+  val next = __calNext(year, month)
+  for d in 1..after { out.add(PyTuple([next.first, next.second, d])) }
+  return out
+}
+
+// A list in rows of `width`.
+internal fun __calRows(items : view List<any?>, width : any?) : List<any?> {
+  val step = pyIndex(width)
+  if (step == 0) { throw pyValueError("range() arg 3 must not be zero") }
+  val rows : List<any?> = []
+  if (step < 0) { return rows }
   var i = 0
   while (i < items.size) {
-    out.add(pyNewList(items[i..<Math.min(i + width, items.size)].toList()))
-    i += width
+    rows.add(pyNewList(items[i..<Math.min(i + step, items.size)].toList()))
+    i += step
   }
-  return pyNewList(out)
+  return rows
 }
 
-internal fun __pyCalDays3(self : any?, year : any?, month : any?) : List<any?> {
-  val range = __pyCalMonthRange(year, month)
-  val day1 = pyIndex(range.items[0])
-  val ndays = range.items[1] as int
-  val first = __pyCalFirst(self)
-  val before = (day1 - first).mod(7)
-  val after = (first - day1 - ndays).mod(7)
-  val m = pyIndex(month)
-  val py = m == 1 ? pyBinary(year, 1, 1) : year
-  val pm = m == 1 ? 12 : m - 1
-  val end = __pyCalMonthLen(py, pm) + 1
-  val out : List<any?> = []
-  for d in (end - before)..<end { out.add(PyTuple([py, pm, d])) }
-  for d in 1..ndays { out.add(PyTuple([year, month, d])) }
-  val ny = m == 12 ? pyBinary(year, 1, 0) : year
-  val nm = m == 12 ? 1 : m + 1
-  for d in 1..after { out.add(PyTuple([ny, nm, d])) }
-  return out
+internal fun __calYear(self : any?, year : any?, width : any?, method : string) : any? {
+  val months : List<any?> = []
+  for m in 1..12 { months.add(pyCallM2(self, method, year, m)) }
+  return __calRows(months, width)
 }
 
-internal fun __pyCalDays(self : any?, year : any?, month : any?) : List<any?> {
-  val range = __pyCalMonthRange(year, month)
-  val day1 = pyIndex(range.items[0])
-  val ndays = range.items[1] as int
-  val first = __pyCalFirst(self)
-  val out : List<any?> = []
-  for i in 0..<(day1 - first).mod(7) { out.add(0) }
-  for d in 1..ndays { out.add(d) }
-  for i in 0..<(first - day1 - ndays).mod(7) { out.add(0) }
-  return out
+internal fun __calWeeks(self : any?, method : string, year : any?, month : any?) : any? =>
+  __calRows(pyIterable(pyCallM2(self, method, year, month)).toList(), 7)
+
+internal lazy val __calGetFirst : PyBuiltin = __calMethod("Calendar", "getfirstweekday", [], 0, []) { self, v ->
+  __calMod7(pyGetAttr(self, "_firstweekday"))
+}
+internal lazy val __calSetFirst : PyBuiltin = __calMethod("Calendar", "setfirstweekday", ["firstweekday"], 1, []) { self, v ->
+  pySetAttr(self, "_firstweekday", v[0])
+  null
 }
 
-internal lazy val __pyCalendarType : PyType = pyLibClass("Calendar", "calendar", [pyObjectType], {
-  "__init__": pyLibMethod("Calendar", "__init__") { self, a ->
-    a.only(["firstweekday"])
-    pySetAttr(self, "firstweekday", a.pos.isNotEmpty() ? a.pos[0] : a.get("firstweekday", 0))
+internal lazy val __calCalendarType : PyType = pyLibClass("Calendar", "calendar", [pyObjectType], {
+  "__init__": __calMethod("Calendar", "__init__", ["firstweekday"], 0, [0]) { self, v ->
+    pySetAttr(self, "firstweekday", v[0])
     null
   },
-  "getfirstweekday": pyLibMethod("Calendar", "getfirstweekday") { self, a -> pyBinary(pyGetAttr(self, "_firstweekday"), 7, 6) },
-  "setfirstweekday": pyLibMethod("Calendar", "setfirstweekday") { self, a -> pySetAttr(self, "_firstweekday", a.pos[0]); null },
-  "firstweekday": pyCallV(pyPropertyType, [
-    pyLibMethod("Calendar", "getfirstweekday") { self, a -> __pyCalCall(self, "getfirstweekday", []) },
-    pyLibMethod("Calendar", "setfirstweekday") { self, a -> __pyCalCall(self, "setfirstweekday", [a.pos[0]]) }], null),
-  "iterweekdays": pyLibMethod("Calendar", "iterweekdays") { self, a ->
-    val first = __pyCalFirst(self)
-    PyListIter((first..<(first + 7)).map { it.mod(7) as any? })
+  "getfirstweekday": __calGetFirst,
+  "setfirstweekday": __calSetFirst,
+  "firstweekday": PyProperty(__calGetFirst, __calSetFirst, null, null),
+  "iterweekdays": __calMethod("Calendar", "iterweekdays", [], 0, []) { self, v ->
+    __calLater {
+      val first = __calFirst(self)
+      if (__calInt(first)) {
+        val f = first as int
+        (f..<(f + 7)).map { __calMod7(it) }.toList()
+      } else {
+        pyIterable(pyCall2(pyBuiltin("range"), first, pyAdd(first, 7))).map { __calMod7(it) }.toList()
+      }
+    }
   },
-  "itermonthdates": pyLibMethod("Calendar", "itermonthdates") { self, a ->
-    val date = __pyCalDatetime("date")
-    PyListIter(__pyCalItems(__pyCalCall(self, "itermonthdays3", [a.pos[0], a.pos[1]])).map { pyCallV(date, (it as PyTuple).items, null) })
+  "itermonthdates": __calMethod("Calendar", "itermonthdates", ["year", "month"], 2, []) { self, v ->
+    __calMapped({ -> pyCallM2(self, "itermonthdays3", v[0], v[1]) }) { ymd, i ->
+      pyCallV(__calDatetime("date"), pyIterable(ymd), null)
+    }
   },
-  "itermonthdays": pyLibMethod("Calendar", "itermonthdays") { self, a -> PyListIter(__pyCalDays(self, a.pos[0], a.pos[1])) },
-  "itermonthdays2": pyLibMethod("Calendar", "itermonthdays2") { self, a ->
-    val first = __pyCalFirst(self)
-    val days = __pyCalItems(__pyCalCall(self, "itermonthdays", [a.pos[0], a.pos[1]]))
-    PyListIter(days.indices.map { PyTuple([days[it], (first + it).mod(7)]) as any? })
+  "itermonthdays": __calMethod("Calendar", "itermonthdays", ["year", "month"], 2, []) { self, v ->
+    __calLater { __calMonthDays(self, v[0], v[1]) }
   },
-  "itermonthdays3": pyLibMethod("Calendar", "itermonthdays3") { self, a -> PyListIter(__pyCalDays3(self, a.pos[0], a.pos[1])) },
-  "itermonthdays4": pyLibMethod("Calendar", "itermonthdays4") { self, a ->
-    val first = __pyCalFirst(self)
-    val days = __pyCalItems(__pyCalCall(self, "itermonthdays3", [a.pos[0], a.pos[1]]))
-    PyListIter(days.indices.map { PyTuple((days[it] as PyTuple).items + [(first + it).mod(7)]) as any? })
+  "itermonthdays2": __calMethod("Calendar", "itermonthdays2", ["year", "month"], 2, []) { self, v ->
+    var first : any? = null
+    __calMapped({ ->
+      val days = pyCallM2(self, "itermonthdays", v[0], v[1])
+      first = __calFirst(self)
+      days
+    }) { d, i -> PyTuple([d, __calMod7(pyAdd(first, i))]) }
   },
-  "monthdatescalendar": pyLibMethod("Calendar", "monthdatescalendar") { self, a ->
-    __pyCalRows(__pyCalItems(__pyCalCall(self, "itermonthdates", [a.pos[0], a.pos[1]])), 7)
+  "itermonthdays3": __calMethod("Calendar", "itermonthdays3", ["year", "month"], 2, []) { self, v ->
+    __calLater { __calMonthDays3(self, v[0], v[1]) }
   },
-  "monthdays2calendar": pyLibMethod("Calendar", "monthdays2calendar") { self, a ->
-    __pyCalRows(__pyCalItems(__pyCalCall(self, "itermonthdays2", [a.pos[0], a.pos[1]])), 7)
+  "itermonthdays4": __calMethod("Calendar", "itermonthdays4", ["year", "month"], 2, []) { self, v ->
+    __calMapped({ -> pyCallM2(self, "itermonthdays3", v[0], v[1]) }) { ymd, i ->
+      val t = pyIterable(ymd)
+      PyTuple([t[0], t[1], t[2], __calMod7(pyAdd(__calFirst(self), i))])
+    }
   },
-  "monthdayscalendar": pyLibMethod("Calendar", "monthdayscalendar") { self, a ->
-    __pyCalRows(__pyCalItems(__pyCalCall(self, "itermonthdays", [a.pos[0], a.pos[1]])), 7)
+  "monthdatescalendar": __calMethod("Calendar", "monthdatescalendar", ["year", "month"], 2, []) { self, v ->
+    __calWeeks(self, "itermonthdates", v[0], v[1])
   },
-  "yeardatescalendar": pyLibMethod("Calendar", "yeardatescalendar") { self, a -> __pyCalYear(self, a, "monthdatescalendar") },
-  "yeardays2calendar": pyLibMethod("Calendar", "yeardays2calendar") { self, a -> __pyCalYear(self, a, "monthdays2calendar") },
-  "yeardayscalendar": pyLibMethod("Calendar", "yeardayscalendar") { self, a -> __pyCalYear(self, a, "monthdayscalendar") }
+  "monthdays2calendar": __calMethod("Calendar", "monthdays2calendar", ["year", "month"], 2, []) { self, v ->
+    __calWeeks(self, "itermonthdays2", v[0], v[1])
+  },
+  "monthdayscalendar": __calMethod("Calendar", "monthdayscalendar", ["year", "month"], 2, []) { self, v ->
+    __calWeeks(self, "itermonthdays", v[0], v[1])
+  },
+  "yeardatescalendar": __calMethod("Calendar", "yeardatescalendar", ["year", "width"], 1, [3]) { self, v ->
+    __calYear(self, v[0], v[1], "monthdatescalendar")
+  },
+  "yeardays2calendar": __calMethod("Calendar", "yeardays2calendar", ["year", "width"], 1, [3]) { self, v ->
+    __calYear(self, v[0], v[1], "monthdays2calendar")
+  },
+  "yeardayscalendar": __calMethod("Calendar", "yeardayscalendar", ["year", "width"], 1, [3]) { self, v ->
+    __calYear(self, v[0], v[1], "monthdayscalendar")
+  },
 })
-
-internal fun __pyCalYear(self : any?, a : view PyArgs, method : string) : any? {
-  a.only(["width"])
-  val width = pyIndex(a.pos.size > 1 ? a.pos[1] : a.get("width", 3))
-  val months = __pyCalMonthMembers.map { __pyCalCall(self, method, [a.pos[0], it]) }
-  return __pyCalRows(months, width)
-}
 
 // ---- TextCalendar ----
 
-internal fun __pyCalPrint(text : any?) {
-  val kw : Map<string, any?> = {"end": ""}
-  __pyPrintFull([text], kw)
+// A month's name as the text calendar heads it: "%s %r" of the name and the year where withyear.
+internal fun __calTextMonthName(year : any?, month : any?, width : any?, withYear : any?) : any? {
+  __calMonthChecked(month)
+  val name = pyStr(pyGetItem(__calMonthName, month))
+  return __calCenter(pyTruth(withYear) ? name + " " + pyRepr(year) : name, width)
 }
-internal fun __pyCenter(s : any?, width : any?) : string => pyCallMethodV(s, "center", [width], null) as string
-internal fun __pyRstrip(s : any?) : string => pyCallMethodV(s, "rstrip", [], null) as string
-internal fun __pyArg(a : view PyArgs, at : int, name : string, otherwise : any?) : any? => a.pos.size > at ? a.pos[at] : a.get(name, otherwise)
 
-// formatstring: the columns centred in `colwidth`, `spacing` spaces between them.
-fun pyCalFormatString(cols : any?, colwidth : any?, spacing : any?) : string =>
-  __pyCalItems(cols).map { __pyCenter(it, colwidth) }.join(" ".repeat(pyIndex(spacing)))
-
-internal lazy val __pyTextCalendarType : PyType = pyLibClass("TextCalendar", "calendar", [__pyCalendarType], {
-  "prweek": pyLibMethod("TextCalendar", "prweek") { self, a -> __pyCalPrint(__pyCalCall(self, "formatweek", [a.pos[0], a.pos[1]])); null },
-  "formatday": pyLibMethod("TextCalendar", "formatday") { self, a ->
-    val day = pyIndex(a.pos[0])
-    __pyCenter(day == 0 ? "" : "$day".padStart(2), a.pos[2])
-  },
-  "formatweek": pyLibMethod("TextCalendar", "formatweek") { self, a ->
-    __pyCalItems(a.pos[0]).map {
-      val dw = __pyCalItems(it)
-      pyStr(__pyCalCall(self, "formatday", [dw[0], dw[1], a.pos[1]]))
-    }.join(" ")
-  },
-  "formatweekday": pyLibMethod("TextCalendar", "formatweekday") { self, a ->
-    val width = pyIndex(a.pos[1])
-    val names = width >= 9 ? __pyCalDayName : __pyCalDayAbbr
-    val name = pyGetItem(names, a.pos[0]) as string
-    __pyCenter(name[..<Math.min(width, name.size)], width)
-  },
-  "formatweekheader": pyLibMethod("TextCalendar", "formatweekheader") { self, a ->
-    __pyCalItems(__pyCalCall(self, "iterweekdays", [])).map { pyStr(__pyCalCall(self, "formatweekday", [it, a.pos[0]])) }.join(" ")
-  },
-  "formatmonthname": pyLibMethod("TextCalendar", "formatmonthname") { self, a ->
-    __pyCalValidateMonth(a.pos[1])
-    var s = pyGetItem(__pyCalMonthName, a.pos[1]) as string
-    if (pyTruth(__pyArg(a, 3, "withyear", true))) { s = "$s ${pyRepr(a.pos[0])}" }
-    __pyCenter(s, a.pos[2])
-  },
-  "prmonth": pyLibMethod("TextCalendar", "prmonth") { self, a ->
-    __pyCalPrint(__pyCalCall(self, "formatmonth", [a.pos[0], a.pos[1], __pyArg(a, 2, "w", 0), __pyArg(a, 3, "l", 0)]))
-    null
-  },
-  "formatmonth": pyLibMethod("TextCalendar", "formatmonth") { self, a ->
-    val w = Math.max(2, pyIndex(__pyArg(a, 2, "w", 0)))
-    val l = Math.max(1, pyIndex(__pyArg(a, 3, "l", 0)))
-    val lines = "\n".repeat(l)
-    val sb = StringBuilder()
-    sb.append(__pyRstrip(__pyCalCall(self, "formatmonthname", [a.pos[0], a.pos[1], 7 * (w + 1) - 1]))).append(lines)
-    sb.append(__pyRstrip(__pyCalCall(self, "formatweekheader", [w]))).append(lines)
-    for week in __pyCalItems(__pyCalCall(self, "monthdays2calendar", [a.pos[0], a.pos[1]])) {
-      sb.append(__pyRstrip(__pyCalCall(self, "formatweek", [week, w]))).append(lines)
-    }
-    sb.toString()
-  },
-  "formatyear": pyLibMethod("TextCalendar", "formatyear") { self, a ->
-    val w = Math.max(2, pyIndex(__pyArg(a, 1, "w", 2)))
-    val l = Math.max(1, pyIndex(__pyArg(a, 2, "l", 1)))
-    val c = Math.max(2, pyIndex(__pyArg(a, 3, "c", 6)))
-    val m = pyIndex(__pyArg(a, 4, "m", 3))
-    val year = a.pos[0]
-    val colwidth = (w + 1) * 7 - 1
-    val lines = "\n".repeat(l)
-    val sb = StringBuilder()
-    sb.append(__pyRstrip(__pyCenter(pyRepr(year), colwidth * m + c * (m - 1)))).append(lines)
-    val header = __pyCalCall(self, "formatweekheader", [w])
-    val rows = __pyCalItems(__pyCalCall(self, "yeardays2calendar", [year, m]))
-    for i in rows.indices {
-      val row = __pyCalItems(rows[i])
-      val months = (m * i + 1)..<Math.min(m * (i + 1) + 1, 13)
-      sb.append(lines)
-      val names = months.map { __pyCalCall(self, "formatmonthname", [year, it, colwidth, false]) }
-      sb.append(__pyRstrip(pyCalFormatString(names, colwidth, c))).append(lines)
-      sb.append(__pyRstrip(pyCalFormatString(months.map { header }, colwidth, c))).append(lines)
-      var height = 0
-      for cal in row { height = Math.max(height, __pyCalItems(cal).size) }
-      for j in 0..<height {
-        val weeks = row.map {
-          val cal = __pyCalItems(it)
-          j >= cal.size ? "" : __pyCalCall(self, "formatweek", [cal[j], w])
-        }
-        sb.append(__pyRstrip(pyCalFormatString(weeks, colwidth, c))).append(lines)
-      }
-    }
-    sb.toString()
-  },
-  "pryear": pyLibMethod("TextCalendar", "pryear") { self, a ->
-    __pyCalPrint(__pyCalCall(self, "formatyear", [a.pos[0], __pyArg(a, 1, "w", 0), __pyArg(a, 2, "l", 0), __pyArg(a, 3, "c", 6),
-      __pyArg(a, 4, "m", 3)]))
-    null
+internal fun __calTextMonth(self : any?, year : any?, month : any?, w0 : any?, l0 : any?) : string {
+  val w = __calMax(2, w0)
+  val l = __calMax(1, l0)
+  val sb = StringBuilder()
+  val nameWidth = pySub(pyMul(7, pyAdd(w, 1)), 1)
+  sb.append(pyStr(__calRstrip(pyCallM3(self, "formatmonthname", year, month, nameWidth))))
+  val ends = __calTimes("\n", l)
+  sb.append(ends)
+  sb.append(pyStr(__calRstrip(pyCallM1(self, "formatweekheader", w)))).append(ends)
+  for week in pyIterable(pyCallM2(self, "monthdays2calendar", year, month)) {
+    sb.append(pyStr(__calRstrip(pyCallM2(self, "formatweek", week, w)))).append(ends)
   }
+  return sb.toString()
+}
+
+internal fun __calTextYear(self : any?, year : any?, w0 : any?, l0 : any?, c0 : any?, m : any?) : string {
+  val w = __calMax(2, w0)
+  val l = __calMax(1, l0)
+  val c = __calMax(2, c0)
+  val colwidth = pySub(pyMul(pyAdd(w, 1), 7), 1)
+  val sb = StringBuilder()
+  sb.append(pyStr(__calRstrip(__calCenter(pyRepr(year), pyAdd(pyMul(colwidth, m), pyMul(c, pySub(m, 1)))))))
+  val ends = __calTimes("\n", l)
+  sb.append(ends)
+  val header = pyCallM1(self, "formatweekheader", w)
+  val perRow = pyIndex(m)
+  val rows = pyIterable(pyCallM2(self, "yeardays2calendar", year, m))
+  for i in rows.indices {
+    val row = pyIterable(rows[i])
+    val months = (perRow * i + 1)..<Math.min(perRow * (i + 1) + 1, 13)
+    sb.append(ends)
+    val names : List<any?> = months.map { pyCallV(pyGetAttr(self, "formatmonthname"), [year, it, colwidth, false], null) }.toList()
+    sb.append(pyStr(__calRstrip(pyCalFormatString(names, colwidth, c)))).append(ends)
+    sb.append(pyStr(__calRstrip(pyCalFormatString(months.map { header }.toList(), colwidth, c)))).append(ends)
+    if (row.isEmpty()) { throw pyValueError("max() iterable argument is empty") }
+    val cals = row.map { pyIterable(it) }.toList()
+    var height = 0
+    for cal in cals { height = Math.max(height, cal.size) }
+    for j in 0..<height {
+      val weeks : List<any?> = cals.map { j >= it.size ? "" as any? : pyCallM2(self, "formatweek", it[j], w) }.toList()
+      sb.append(pyStr(__calRstrip(pyCalFormatString(weeks, colwidth, c)))).append(ends)
+    }
+  }
+  return sb.toString()
+}
+
+// formatday's "%2i" of a day.
+internal fun __calTwoWide(day : any?) : string {
+  if (__calInt(day)) {
+    val text = "${day as int}"
+    return text.size < 2 ? " " + text : text
+  }
+  return pyMod("%2i", day) as string
+}
+
+internal lazy val __calTextType : PyType = pyLibClass("TextCalendar", "calendar", [__calCalendarType], {
+  "prweek": __calMethod("TextCalendar", "prweek", ["theweek", "width"], 2, []) { self, v ->
+    __calPrint(pyCallM2(self, "formatweek", v[0], v[1]))
+    null
+  },
+  "formatday": __calMethod("TextCalendar", "formatday", ["day", "weekday", "width"], 3, []) { self, v ->
+    __calCenter(pyEqB(v[0], 0) ? "" : __calTwoWide(v[0]), v[2])
+  },
+  "formatweek": __calMethod("TextCalendar", "formatweek", ["theweek", "width"], 2, []) { self, v ->
+    val sb = StringBuilder()
+    var first = true
+    for dw in pyIterable(v[0]) {
+      val pair = pyIterable(dw)
+      if (pair.size != 2) { throw pyValueError(pair.size < 2 ? "not enough values to unpack (expected 2, got ${pair.size})" : "too many values to unpack (expected 2)") }
+      if (!first) { sb.append(" ") }
+      first = false
+      sb.append(pyStr(pyCallM3(self, "formatday", pair[0], pair[1], v[1])))
+    }
+    sb.toString()
+  },
+  "formatweekday": __calMethod("TextCalendar", "formatweekday", ["day", "width"], 2, []) { self, v ->
+    val width = v[1]
+    val full = pyGeB(width, 9)
+    val name = pyGetItem(full ? __calDayName : __calDayAbbr, v[0])
+    val cut = __calInt(width) and (width as int) >= 0 and name is string
+              ? (name as string)[..<Math.min(width as int, (name as string).size)] : pyGetItem(name, PySlice(null, width, null))
+    __calCenter(cut, width)
+  },
+  "formatweekheader": __calMethod("TextCalendar", "formatweekheader", ["width"], 1, []) { self, v ->
+    val sb = StringBuilder()
+    var first = true
+    for d in pyIterable(pyCallM0(self, "iterweekdays")) {
+      if (!first) { sb.append(" ") }
+      first = false
+      sb.append(pyStr(pyCallM2(self, "formatweekday", d, v[0])))
+    }
+    sb.toString()
+  },
+  "formatmonthname": __calMethod("TextCalendar", "formatmonthname", ["theyear", "themonth", "width", "withyear"], 3, [true]) { self, v ->
+    __calTextMonthName(v[0], v[1], v[2], v[3])
+  },
+  "prmonth": __calMethod("TextCalendar", "prmonth", ["theyear", "themonth", "w", "l"], 2, [0, 0]) { self, v ->
+    __calPrint(pyCallV(pyGetAttr(self, "formatmonth"), v, null))
+    null
+  },
+  "formatmonth": __calMethod("TextCalendar", "formatmonth", ["theyear", "themonth", "w", "l"], 2, [0, 0]) { self, v ->
+    __calTextMonth(self, v[0], v[1], v[2], v[3])
+  },
+  "formatyear": __calMethod("TextCalendar", "formatyear", ["theyear", "w", "l", "c", "m"], 1, [2, 1, 6, 3]) { self, v ->
+    __calTextYear(self, v[0], v[1], v[2], v[3], v[4])
+  },
+  "pryear": __calMethod("TextCalendar", "pryear", ["theyear", "w", "l", "c", "m"], 1, [0, 0, 6, 3]) { self, v ->
+    __calPrint(pyCallV(pyGetAttr(self, "formatyear"), v, null))
+    null
+  },
 })
 
 // ---- HTMLCalendar ----
 
-// The CSS classes of the days, one list for <td> and <th> as CPython's class has it.
-internal lazy val __pyCalCss : List<any?> = pyNewList(["mon", "tue", "wed", "thu", "fri", "sat", "sun"].map { it as any? }.toList())
+internal lazy val __calCssList : List<any?> = pyNewList(["mon", "tue", "wed", "thu", "fri", "sat", "sun"].map { it as any? }.toList())
 
-internal lazy val __pyHTMLCalendarType : PyType = pyLibClass("HTMLCalendar", "calendar", [__pyCalendarType], {
-  "cssclasses": __pyCalCss,
-  "cssclasses_weekday_head": __pyCalCss,
+internal fun __calHtmlMonth(self : any?, year : any?, month : any?, withYear : any?) : string {
+  val sb = StringBuilder()
+  sb.append("<table border=\"0\" cellpadding=\"0\" cellspacing=\"0\" class=\"").append(pyStr(pyGetAttr(self, "cssclass_month"))).append("\">\n")
+  sb.append(pyStr(pyCallV(pyGetAttr(self, "formatmonthname"), [year, month, withYear], ["withyear"]))).append("\n")
+  sb.append(pyStr(pyCallM0(self, "formatweekheader"))).append("\n")
+  for week in pyIterable(pyCallM2(self, "monthdays2calendar", year, month)) {
+    sb.append(pyStr(pyCallM1(self, "formatweek", week))).append("\n")
+  }
+  sb.append("</table>\n")
+  return sb.toString()
+}
+
+internal fun __calHtmlYear(self : any?, year : any?, width0 : any?) : string {
+  val width = __calMax(width0, 1)
+  val sb = StringBuilder()
+  sb.append("<table border=\"0\" cellpadding=\"0\" cellspacing=\"0\" class=\"").append(pyStr(pyGetAttr(self, "cssclass_year"))).append("\">\n")
+  sb.append("<tr><th colspan=\"").append(pyMod("%d", width) as string).append("\" class=\"")
+    .append(pyStr(pyGetAttr(self, "cssclass_year_head"))).append("\">").append(pyStr(year)).append("</th></tr>")
+  val step = pyIndex(width)
+  var i = 1
+  while (i < 13) {
+    sb.append("<tr>")
+    for m in i..<Math.min(i + step, 13) {
+      sb.append("<td>").append(pyStr(pyCallV(pyGetAttr(self, "formatmonth"), [year, m, false], ["withyear"]))).append("</td>")
+    }
+    sb.append("</tr>")
+    i += step
+  }
+  sb.append("</table>")
+  return sb.toString()
+}
+
+internal fun __calHtmlPage(self : any?, year : any?, width : any?, css : any?, encoding0 : any?) : any? {
+  val encoding = encoding0 == null ? "utf-8" : encoding0
+  val enc = pyStr(encoding)
+  val sb = StringBuilder()
+  sb.append("<?xml version=\"1.0\" encoding=\"").append(enc).append("\"?>\n")
+  sb.append("<!DOCTYPE html PUBLIC \"-//W3C//DTD XHTML 1.0 Strict//EN\" \"http://www.w3.org/TR/xhtml1/DTD/xhtml1-strict.dtd\">\n")
+  sb.append("<html>\n<head>\n")
+  sb.append("<meta http-equiv=\"Content-Type\" content=\"text/html; charset=").append(enc).append("\" />\n")
+  if (css != null) { sb.append("<link rel=\"stylesheet\" type=\"text/css\" href=\"").append(pyStr(css)).append("\" />\n") }
+  sb.append("<title>Calendar for ").append(pyMod("%d", year) as string).append("</title>\n</head>\n<body>\n")
+  sb.append(pyStr(pyCallM2(self, "formatyear", year, width)))
+  sb.append("</body>\n</html>\n")
+  return pyCallM2(sb.toString(), "encode", encoding, "xmlcharrefreplace")
+}
+
+internal lazy val __calHtmlType : PyType = pyLibClass("HTMLCalendar", "calendar", [__calCalendarType], {
+  "cssclasses": __calCssList,
+  "cssclasses_weekday_head": __calCssList,
   "cssclass_noday": "noday",
   "cssclass_month_head": "month",
   "cssclass_month": "month",
   "cssclass_year_head": "year",
   "cssclass_year": "year",
-  "formatday": pyLibMethod("HTMLCalendar", "formatday") { self, a ->
-    val day = pyIndex(a.pos[0])
-    day == 0 ? "<td class=\"${pyStr(pyGetAttr(self, "cssclass_noday"))}\">&nbsp;</td>"
-             : "<td class=\"${pyStr(pyGetItem(pyGetAttr(self, "cssclasses"), a.pos[1]))}\">$day</td>"
+  "formatday": __calMethod("HTMLCalendar", "formatday", ["day", "weekday"], 2, []) { self, v ->
+    if (pyEqB(v[0], 0)) {
+      "<td class=\"${pyStr(pyGetAttr(self, "cssclass_noday"))}\">&nbsp;</td>"
+    } else {
+      val css = pyStr(pyGetItem(pyGetAttr(self, "cssclasses"), v[1]))
+      "<td class=\"$css\">${__calInt(v[0]) ? "${v[0] as int}" : pyMod("%d", v[0]) as string}</td>"
+    }
   },
-  "formatweek": pyLibMethod("HTMLCalendar", "formatweek") { self, a ->
-    "<tr>" + __pyCalItems(a.pos[0]).map {
-      val dw = __pyCalItems(it)
-      pyStr(__pyCalCall(self, "formatday", [dw[0], dw[1]]))
-    }.join("") + "</tr>"
+  "formatweek": __calMethod("HTMLCalendar", "formatweek", ["theweek"], 1, []) { self, v ->
+    val sb = StringBuilder("<tr>")
+    for dw in pyIterable(v[0]) {
+      val pair = pyIterable(dw)
+      if (pair.size != 2) { throw pyValueError(pair.size < 2 ? "not enough values to unpack (expected 2, got ${pair.size})" : "too many values to unpack (expected 2)") }
+      sb.append(pyStr(pyCallM2(self, "formatday", pair[0], pair[1])))
+    }
+    sb.append("</tr>").toString()
   },
-  "formatweekday": pyLibMethod("HTMLCalendar", "formatweekday") { self, a ->
-    "<th class=\"${pyStr(pyGetItem(pyGetAttr(self, "cssclasses_weekday_head"), a.pos[0]))}\">${pyStr(pyGetItem(__pyCalDayAbbr, a.pos[0]))}</th>"
+  "formatweekday": __calMethod("HTMLCalendar", "formatweekday", ["day"], 1, []) { self, v ->
+    "<th class=\"${pyStr(pyGetItem(pyGetAttr(self, "cssclasses_weekday_head"), v[0]))}\">${pyStr(pyGetItem(__calDayAbbr, v[0]))}</th>"
   },
-  "formatweekheader": pyLibMethod("HTMLCalendar", "formatweekheader") { self, a ->
-    "<tr>" + __pyCalItems(__pyCalCall(self, "iterweekdays", [])).map { pyStr(__pyCalCall(self, "formatweekday", [it])) }.join("") + "</tr>"
+  "formatweekheader": __calMethod("HTMLCalendar", "formatweekheader", [], 0, []) { self, v ->
+    val sb = StringBuilder("<tr>")
+    for d in pyIterable(pyCallM0(self, "iterweekdays")) { sb.append(pyStr(pyCallM1(self, "formatweekday", d))) }
+    sb.append("</tr>").toString()
   },
-  "formatmonthname": pyLibMethod("HTMLCalendar", "formatmonthname") { self, a ->
-    __pyCalValidateMonth(a.pos[1])
-    val name = pyStr(pyGetItem(__pyCalMonthName, a.pos[1]))
-    val s = pyTruth(__pyArg(a, 2, "withyear", true)) ? "$name ${pyStr(a.pos[0])}" : name
+  "formatmonthname": __calMethod("HTMLCalendar", "formatmonthname", ["theyear", "themonth", "withyear"], 2, [true]) { self, v ->
+    __calMonthChecked(v[1])
+    val name = pyStr(pyGetItem(__calMonthName, v[1]))
+    val s = pyTruth(v[2]) ? name + " " + pyStr(v[0]) : name
     "<tr><th colspan=\"7\" class=\"${pyStr(pyGetAttr(self, "cssclass_month_head"))}\">$s</th></tr>"
   },
-  "formatmonth": pyLibMethod("HTMLCalendar", "formatmonth") { self, a ->
-    val sb = StringBuilder()
-    sb.append("<table border=\"0\" cellpadding=\"0\" cellspacing=\"0\" class=\"${pyStr(pyGetAttr(self, "cssclass_month"))}\">\n")
-    sb.append(pyStr(__pyCalCallKw(self, "formatmonthname", [a.pos[0], a.pos[1], __pyArg(a, 2, "withyear", true)], ["withyear"]))).append("\n")
-    sb.append(pyStr(__pyCalCall(self, "formatweekheader", []))).append("\n")
-    for week in __pyCalItems(__pyCalCall(self, "monthdays2calendar", [a.pos[0], a.pos[1]])) {
-      sb.append(pyStr(__pyCalCall(self, "formatweek", [week]))).append("\n")
-    }
-    sb.append("</table>\n")
-    sb.toString()
+  "formatmonth": __calMethod("HTMLCalendar", "formatmonth", ["theyear", "themonth", "withyear"], 2, [true]) { self, v ->
+    __calHtmlMonth(self, v[0], v[1], v[2])
   },
-  "formatyear": pyLibMethod("HTMLCalendar", "formatyear") { self, a ->
-    val width = Math.max(pyIndex(__pyArg(a, 1, "width", 3)), 1)
-    val year = a.pos[0]
-    val sb = StringBuilder()
-    sb.append("<table border=\"0\" cellpadding=\"0\" cellspacing=\"0\" class=\"${pyStr(pyGetAttr(self, "cssclass_year"))}\">\n")
-    sb.append("<tr><th colspan=\"$width\" class=\"${pyStr(pyGetAttr(self, "cssclass_year_head"))}\">${pyStr(year)}</th></tr>")
-    var i = 1
-    while (i < 13) {
-      sb.append("<tr>")
-      for m in i..<Math.min(i + width, 13) {
-        sb.append("<td>").append(pyStr(__pyCalCallKw(self, "formatmonth", [year, m, false], ["withyear"]))).append("</td>")
-      }
-      sb.append("</tr>")
-      i += width
-    }
-    sb.append("</table>")
-    sb.toString()
+  "formatyear": __calMethod("HTMLCalendar", "formatyear", ["theyear", "width"], 1, [3]) { self, v -> __calHtmlYear(self, v[0], v[1]) },
+  "formatyearpage": __calMethod("HTMLCalendar", "formatyearpage", ["theyear", "width", "css", "encoding"], 1, [3, "calendar.css", null]) { self, v ->
+    __calHtmlPage(self, v[0], v[1], v[2], v[3])
   },
-  "formatyearpage": pyLibMethod("HTMLCalendar", "formatyearpage") { self, a ->
-    val year = a.pos[0]
-    val width = __pyArg(a, 1, "width", 3)
-    val css = __pyArg(a, 2, "css", "calendar.css")
-    var encoding = __pyArg(a, 3, "encoding", null)
-    if (encoding == null) { encoding = "utf-8" }
-    val sb = StringBuilder()
-    sb.append("<?xml version=\"1.0\" encoding=\"${pyStr(encoding)}\"?>\n")
-    sb.append("<!DOCTYPE html PUBLIC \"-//W3C//DTD XHTML 1.0 Strict//EN\" \"http://www.w3.org/TR/xhtml1/DTD/xhtml1-strict.dtd\">\n")
-    sb.append("<html>\n<head>\n")
-    sb.append("<meta http-equiv=\"Content-Type\" content=\"text/html; charset=${pyStr(encoding)}\" />\n")
-    if (css != null) { sb.append("<link rel=\"stylesheet\" type=\"text/css\" href=\"${pyStr(css)}\" />\n") }
-    sb.append("<title>Calendar for ${pyIndex(year)}</title>\n</head>\n<body>\n")
-    sb.append(pyStr(__pyCalCall(self, "formatyear", [year, width])))
-    sb.append("</body>\n</html>\n")
-    pyCallMethodV(sb.toString(), "encode", [encoding, "xmlcharrefreplace"], null)
-  }
 })
 
-// The Locale calendars: a locale kept, the names C's (Snippy has no locale module).
-internal fun __pyCalLocaleInit(base : view PyType, name : string) : PyBuiltin => pyLibMethod(name, "__init__") { self, a ->
-  a.only(["firstweekday", "locale"])
-  pyCallV(pyGetAttr(base, "__init__"), [self, __pyArg(a, 0, "firstweekday", 0)], null)
-  pySetAttr(self, "locale", __pyArg(a, 1, "locale", null) ?: "C")
-  null
+// The Locale calendars: their locale kept (the C locale's names are used whatever it is).
+internal fun __calLocaleType(name : string, base : PyType) : PyType => pyLibClass(name, "calendar", [base], {
+  "__init__": __calMethod(name, "__init__", ["firstweekday", "locale"], 0, [0, null]) { self, v ->
+    pySetAttr(self, "firstweekday", v[0])
+    pySetAttr(self, "locale", v[1] == null ? "C" : v[1])
+    null
+  },
+})
+internal lazy val __calLocaleTextType : PyType = __calLocaleType("LocaleTextCalendar", __calTextType)
+internal lazy val __calLocaleHtmlType : PyType = __calLocaleType("LocaleHTMLCalendar", __calHtmlType)
+
+// ---- The command line ----
+
+internal fun __calOption(target : any?, flags : view List<string>, named : view Map<string, any?>) {
+  val values : List<any?> = flags.map { it as any? }.toList()
+  val names : List<string> = []
+  for (k, v) in named {
+    values.add(v)
+    names.add(k)
+  }
+  pyCallV(pyGetAttr(target, "add_argument"), values, names)
+}
+
+internal fun __calMain(args : any?) : any? {
+  val argparse = pyImport("argparse", 0, pyNoModule)
+  val parser = pyCall0(pyGetAttr(argparse, "ArgumentParser"))
+  val text = pyCallM1(parser, "add_argument_group", "text only arguments")
+  val html = pyCallM1(parser, "add_argument_group", "html only arguments")
+  __calOption(text, ["-w", "--width"], {"type": pyIntType, "default": 2, "help": "width of date column (default 2)"})
+  __calOption(text, ["-l", "--lines"], {"type": pyIntType, "default": 1, "help": "number of lines for each week (default 1)"})
+  __calOption(text, ["-s", "--spacing"], {"type": pyIntType, "default": 6, "help": "spacing between months (default 6)"})
+  __calOption(text, ["-m", "--months"], {"type": pyIntType, "default": 3, "help": "months per row (default 3)"})
+  __calOption(html, ["-c", "--css"], {"default": "calendar.css", "help": "CSS to use for page"})
+  __calOption(parser, ["-L", "--locale"], {"default": null, "help": "locale to use for month and weekday names"})
+  __calOption(parser, ["-e", "--encoding"], {"default": null, "help": "encoding to use for output"})
+  __calOption(parser, ["-t", "--type"], {"default": "text", "choices": PyTuple(["text", "html"]), "help": "output type (text or html)"})
+  __calOption(parser, ["-f", "--first-weekday"], {"type": pyIntType, "default": 0,
+                                                  "help": "weekday (0 is Monday, 6 is Sunday) to start each week (default 0)"})
+  __calOption(parser, ["year"], {"nargs": "?", "type": pyIntType, "help": "year number"})
+  __calOption(parser, ["month"], {"nargs": "?", "type": pyIntType, "help": "month number (1-12, text only)"})
+  val options = pyCallM1(parser, "parse_args", args)
+  val locale = pyGetAttr(options, "locale")
+  val encoding = pyGetAttr(options, "encoding")
+  if (pyTruth(locale) and !pyTruth(encoding)) { pyCallM1(parser, "error", "if --locale is specified --encoding is required") }
+  val year0 = pyGetAttr(options, "year")
+  val month = pyGetAttr(options, "month")
+  val year = year0 != null ? year0 : pyGetAttr(pyCall0(pyGetAttr(__calDatetime("date"), "today")), "year")
+  val stdout = pyGetAttr(pyImport("sys", 0, pyNoModule), "stdout")
+  if (pyGetAttr(options, "type") == "html") {
+    if (pyTruth(month)) { pyCallM1(parser, "error", "incorrect number of arguments") }
+    val cal = pyTruth(locale) ? pyCallV(__calLocaleHtmlType, [PyTuple([locale, encoding])], ["locale"]) : pyCall0(__calHtmlType)
+    pyCallM1(cal, "setfirstweekday", pyGetAttr(options, "first_weekday"))
+    val enc = encoding == null ? "utf-8" : encoding
+    val page = pyCallV(pyGetAttr(cal, "formatyearpage"), [year, enc, pyGetAttr(options, "css")], ["encoding", "css"])
+    __calWriteBytes(stdout, page, enc)
+    return null
+  }
+  val cal = pyTruth(locale) ? pyCallV(__calLocaleTextType, [PyTuple([locale, encoding])], ["locale"]) : pyCall0(__calTextType)
+  pyCallM1(cal, "setfirstweekday", pyGetAttr(options, "first_weekday"))
+  val w = pyGetAttr(options, "width")
+  val l = pyGetAttr(options, "lines")
+  val result : any? = if (month == null) {
+    pyCallV(pyGetAttr(cal, "formatyear"), [year, w, l, pyGetAttr(options, "spacing"), pyGetAttr(options, "months")], ["w", "l", "c", "m"])
+  } else {
+    __calMonthChecked(month)
+    pyCallV(pyGetAttr(cal, "formatmonth"), [year, month, w, l], ["w", "l"])
+  }
+  if (pyTruth(encoding)) {
+    __calWriteBytes(stdout, pyCallM1(result, "encode", encoding), encoding)
+  } else {
+    pyCallM1(stdout, "write", result)
+  }
+  return null
+}
+
+// Bytes to standard output: through its buffer where it has one, else as the text they are.
+internal fun __calWriteBytes(stdout : any?, data : any?, encoding : any?) {
+  val buffer = pyGetAttrOr(stdout, "buffer", null)
+  if (buffer != null) {
+    pyCallM1(buffer, "write", data)
+  } else {
+    pyCallM1(stdout, "write", pyCallM1(data, "decode", encoding))
+  }
 }
 
 // ---- The module ----
 
-internal lazy val __pyCalDayName : any? = __pyCalNames(true, "%A")
-internal lazy val __pyCalDayAbbr : any? = __pyCalNames(true, "%a")
-internal lazy val __pyCalMonthName : any? = __pyCalNames(false, "%B")
-internal lazy val __pyCalMonthAbbr : any? = __pyCalNames(false, "%b")
-
 fun pyCalendarModule() : PyModule {
   val m : Map<string, any?> = {:}
-  m["__all__"] = pyNewList(["IllegalMonthError", "IllegalWeekdayError", "setfirstweekday", "firstweekday", "isleap", "leapdays",
+  m["__all__"] = pyNewList((["IllegalMonthError", "IllegalWeekdayError", "setfirstweekday", "firstweekday", "isleap", "leapdays",
     "weekday", "monthrange", "monthcalendar", "prmonth", "month", "prcal", "calendar", "timegm", "month_name", "month_abbr",
     "day_name", "day_abbr", "Calendar", "TextCalendar", "HTMLCalendar", "LocaleTextCalendar", "LocaleHTMLCalendar",
-    "weekheader", "Day", "Month"].map { it as any? }.toList() + (__pyCalMonthNames + __pyCalDayNames).map { it as any? })
+    "weekheader", "Day", "Month"] + __calMonthNames + __calDayNames).map { it as any? }.toList())
   m["error"] = pyValueErrorType
-  m["IllegalMonthError"] = __pyIllegalMonthType
-  m["IllegalWeekdayError"] = __pyIllegalWeekdayType
-  m["Month"] = __pyCalMonthType
-  m["Day"] = __pyCalDayType
-  for (i, name) in __pyCalMonthNames.withIndex() { m[name] = __pyCalMonthMembers[i] }
-  for (i, name) in __pyCalDayNames.withIndex() { m[name] = __pyCalDayMembers[i] }
-  m["mdays"] = pyNewList(__pyCalMdays.map { it as any? }.toList())
-  m["day_name"] = __pyCalDayName
-  m["day_abbr"] = __pyCalDayAbbr
-  m["month_name"] = __pyCalMonthName
-  m["month_abbr"] = __pyCalMonthAbbr
-  m["isleap"] = __pyB("isleap") { a -> pyCalIsLeap(a.pos[0]) }
-  m["leapdays"] = __pyB("leapdays") { a ->
-    val y1 = pyBinary(a.pos[0], 1, 1)
-    val y2 = pyBinary(a.pos[1], 1, 1)
-    fun q(d : int) : any? => pyBinary(pyBinary(y2, d, 5), pyBinary(y1, d, 5), 1)
-    pyBinary(pyBinary(q(4), q(100), 1), q(400), 0)
+  m["IllegalMonthError"] = __calIllegalMonthType
+  m["IllegalWeekdayError"] = __calIllegalWeekdayType
+  m["Month"] = __calMonthType
+  m["Day"] = __calDayType
+  for i in __calMonthNames.indices { m[__calMonthNames[i]] = __calMonthMembers[i] }
+  for i in __calDayNames.indices { m[__calDayNames[i]] = __calDayMembers[i] }
+  m["mdays"] = pyNewList(__calMonthLengths.map { it as any? }.toList())
+  m["EPOCH"] = 1970
+  m["day_name"] = __calDayName
+  m["day_abbr"] = __calDayAbbr
+  m["month_name"] = __calMonthName
+  m["month_abbr"] = __calMonthAbbr
+  m["isleap"] = __calFunction("isleap", ["year"], 1, []) { v -> pyCalIsLeap(v[0]) }
+  m["leapdays"] = __calFunction("leapdays", ["y1", "y2"], 2, []) { v ->
+    if (__calInt(v[0]) and __calInt(v[1])) {
+      val a = (v[0] as int) - 1
+      val b = (v[1] as int) - 1
+      fun count(y : int) : int => __calFloorDiv(y, 4) - __calFloorDiv(y, 100) + __calFloorDiv(y, 400)
+      count(b) - count(a)
+    } else {
+      val a = pySub(v[0], 1)
+      val b = pySub(v[1], 1)
+      fun count(y : any?) : any? => pyAdd(pySub(pyFloorDiv(y, 4), pyFloorDiv(y, 100)), pyFloorDiv(y, 400))
+      pySub(count(b), count(a))
+    }
   }
-  m["weekday"] = __pyB("weekday") { a -> __pyCalWeekday(a.pos[0], a.pos[1], a.pos[2]) }
-  m["monthrange"] = __pyB("monthrange") { a -> __pyCalMonthRange(a.pos[0], a.pos[1]) }
-  m["Calendar"] = __pyCalendarType
-  m["TextCalendar"] = __pyTextCalendarType
-  m["HTMLCalendar"] = __pyHTMLCalendarType
-  m["LocaleTextCalendar"] = pyLibClass("LocaleTextCalendar", "calendar", [__pyTextCalendarType], {
-    "__init__": __pyCalLocaleInit(__pyTextCalendarType, "LocaleTextCalendar")
-  })
-  m["LocaleHTMLCalendar"] = pyLibClass("LocaleHTMLCalendar", "calendar", [__pyHTMLCalendarType], {
-    "__init__": __pyCalLocaleInit(__pyHTMLCalendarType, "LocaleHTMLCalendar")
-  })
-  // The old interface: one TextCalendar's methods.
-  val c = pyCall0(__pyTextCalendarType)
+  m["weekday"] = __calFunction("weekday", ["year", "month", "day"], 3, []) { v -> __calWeekday(v[0], v[1], v[2]) }
+  m["monthrange"] = __calFunction("monthrange", ["year", "month"], 2, []) { v ->
+    val r = __calMonthRange(v[0], v[1])
+    PyTuple([r.first, r.second])
+  }
+  m["Calendar"] = __calCalendarType
+  m["TextCalendar"] = __calTextType
+  m["HTMLCalendar"] = __calHtmlType
+  m["LocaleTextCalendar"] = __calLocaleTextType
+  m["LocaleHTMLCalendar"] = __calLocaleHtmlType
+  // The functions of one TextCalendar, as the module has always had them.
+  val c = pyCall0(__calTextType)
   m["c"] = c
   m["firstweekday"] = pyGetAttr(c, "getfirstweekday")
-  m["setfirstweekday"] = __pyB("setfirstweekday") { a ->
-    val f = a.pos[0]
-    if (!(pyLeB(0, f) and pyLeB(f, 6))) { throw PyError(pyCallV(__pyIllegalWeekdayType, [f], null) as PyExc) }
+  m["setfirstweekday"] = __calFunction("setfirstweekday", ["firstweekday"], 1, []) { v ->
+    val f = v[0]
+    if (!(pyLeB(__calDayMembers[0], f) and pyLeB(f, __calDayMembers[6]))) { throw PyError(pyCall1(__calIllegalWeekdayType, f) as PyExc) }
     pySetAttr(c, "firstweekday", f)
     null
   }
@@ -449,19 +780,40 @@ fun pyCalendarModule() : PyModule {
   m["month"] = pyGetAttr(c, "formatmonth")
   m["calendar"] = pyGetAttr(c, "formatyear")
   m["prcal"] = pyGetAttr(c, "pryear")
-  m["format"] = __pyB("format") { a ->
-    pyPrint([pyCalFormatString(a.pos[0], __pyArg(a, 1, "colwidth", 20), __pyArg(a, 2, "spacing", 6))])
+  m["formatstring"] = __calFunction("formatstring", ["cols", "colwidth", "spacing"], 1, [20, 6]) { v -> pyCalFormatString(v[0], v[1], v[2]) }
+  m["format"] = __calFunction("format", ["cols", "colwidth", "spacing"], 1, [20, 6]) { v ->
+    pyPrint([pyCalFormatString(v[0], v[1], v[2])])
+    null
   }
-  m["formatstring"] = __pyB("formatstring") { a -> pyCalFormatString(a.pos[0], __pyArg(a, 1, "colwidth", 20), __pyArg(a, 2, "spacing", 6)) }
-  m["EPOCH"] = 1970
-  // timegm: a UTC time tuple's seconds since 1970, the day from datetime's ordinal, as CPython's.
-  m["timegm"] = __pyB("timegm") { a ->
-    val t = __pyCalItems(a.pos[0])
-    val first = pyCallV(__pyCalDatetime("date"), [t[0], t[1], 1], null)
-    val days = pyBinary(pyBinary(pyBinary(pyCall0(pyGetAttr(first, "toordinal")), 719163, 1), t[2], 0), 1, 1)
-    val hours = pyBinary(pyBinary(days, 24, 2), t[3], 0)
-    val minutes = pyBinary(pyBinary(hours, 60, 2), t[4], 0)
-    pyBinary(pyBinary(minutes, 60, 2), t[5], 0)
+  // timegm: seconds since 1970 of a UTC time tuple's first six fields.
+  m["timegm"] = __calFunction("timegm", ["tuple"], 1, []) { v ->
+    val t = pyIterable(v[0])
+    if (t.size < 6) { throw pyValueError("not enough values to unpack (expected 6, got ${t.size})") }
+    val y = t[0]
+    val mo = t[1]
+    var days : any? = null
+    if (__calInt(y) and __calInt(mo) and (y as int) >= 1 and (y as int) <= 9999 and (mo as int) >= 1 and (mo as int) <= 12) {
+      days = __calDayNumber(y as int, mo as int, 1) - 719163
+    } else {
+      days = pySub(pyCallM0(pyCall3(__calDatetime("date"), y, mo, 1), "toordinal"), 719163)
+    }
+    days = pySub(pyAdd(days, t[2]), 1)
+    val hours = pyAdd(pyMul(days, 24), t[3])
+    val minutes = pyAdd(pyMul(hours, 60), t[4])
+    pyAdd(pyMul(minutes, 60), t[5])
+  }
+  m["main"] = __calFunction("main", ["args"], 0, [null]) { v -> __calMain(v[0]) }
+  // The old names of January and February, kept with a warning.
+  m["__getattr__"] = __calFunction("__getattr__", ["name"], 1, []) { v ->
+    val name = v[0]
+    if (name == "January" or name == "February") {
+      val upper = name == "January" ? "JANUARY" : "FEBRUARY"
+      pyCallV(pyGetAttr(pyImport("warnings", 0, pyNoModule), "warn"),
+              ["The '$name' attribute is deprecated, use '$upper' instead", pyDeprecationWarningType, 1], null)
+      name == "January" ? 1 : 2
+    } else {
+      throw pyAttributeError("module 'calendar' has no attribute '${pyStr(name)}'", null, pyStr(name))
+    }
   }
   return pyNativeModule("calendar", m)
 }

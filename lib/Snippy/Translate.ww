@@ -296,7 +296,7 @@ class PyTranslator(val tree : PyModule, val scopes : PyScopes, val path : string
     cx.sure.addAll(["__name__", "__file__", "__doc__"])
     if (tree.body.isNotEmpty() and tree.body[0] is PyExprStmt and (tree.body[0] as PyExprStmt).value is PyConstant and
         ((tree.body[0] as PyExprStmt).value as PyConstant).value is string) {
-      emit("g___doc__ = " + wwString(((tree.body[0] as PyExprStmt).value as PyConstant).value as string))
+      emit("g___doc__ = " + wwString(docstring(tree.body)!!))
     }
     if (annCond) {
       cx.annHits = "g___conditional_annotations__"
@@ -1855,12 +1855,49 @@ class PyTranslator(val tree : PyModule, val scopes : PyScopes, val path : string
     sep = true
   }
 
-  // The docstring of a body: its first statement, where that is a string.
+  // The docstring of a body: its first statement, where that is a string, cleaned as Python 3.13
+  // and later clean one when compiling it.
   private fun docstring(body : view List<PyStmt>) : string? {
     if (body.isEmpty() or !(body[0] is PyExprStmt)) { return null }
     val v = (body[0] as PyExprStmt).value
-    if (v is PyConstant and (v as PyConstant).value is string) { return (v as PyConstant).value as string }
+    if (v is PyConstant and (v as PyConstant).value is string) { return cleanDocstring((v as PyConstant).value as string) }
     return null
+  }
+
+  // A docstring as Python 3.13 and later keep it: tabs made spaces (to columns of 8), the first
+  // line without the spaces before it, and the others without the spaces that all of them that
+  // have more than spaces start with (lines of spaces alone lose as many as they have of those).
+  private fun cleanDocstring(doc : string) : string {
+    val sb = StringBuilder()
+    var column = 0
+    for c in doc {
+      if (c == '\t') {
+        val n = 8 - column % 8
+        for k in 0..<n { sb.append(' ') }
+        column += n
+      } else {
+        sb.append(c)
+        column = c == '\n' or c == '\r' ? 0 : column + 1
+      }
+    }
+    val lines = sb.toString().split("\n").toList()
+    var margin = -1
+    for i in 1..<lines.size {
+      val line = lines[i]
+      var k = 0
+      while (k < line.size and line[k] == ' ') { k += 1 }
+      if (k < line.size and (margin < 0 or k < margin)) { margin = k }
+    }
+    var first = 0
+    while (first < lines[0].size and lines[0][first] == ' ') { first += 1 }
+    lines[0] = lines[0][first..]
+    for i in 1..<lines.size {
+      val line = lines[i]
+      var k = 0
+      while (k < line.size and line[k] == ' ' and (margin < 0 or k < margin)) { k += 1 }
+      lines[i] = line[k..]
+    }
+    return lines.join("\n")
   }
 
   // ---- Imports ----

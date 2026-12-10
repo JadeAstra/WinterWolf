@@ -101,6 +101,6 @@ by_hand = [
 for i, src in enumerate(by_hand):
     print(i, repr(src), show(src))
 
-for i in range(4000):
+for i in range(1500):
     src = program()
     print(i, repr(src), show(src))

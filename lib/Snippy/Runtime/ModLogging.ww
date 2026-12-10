@@ -1,40 +1,130 @@
-// logging, as CPython 3.14's logging/__init__.py: levels and their names, LogRecord (the place of
-// the Python code that logged, from Snippy's frames; created, msecs, the process's names), Filter
-// and Filterer, Formatter (the %, { and $ styles, formatTime, formatException, formatStack),
-// Handler, StreamHandler, FileHandler, NullHandler and the last resort (sys.stderr as it is when it
-// writes, WARNING), Logger and RootLogger in their dotted hierarchy (placeholders, propagation,
-// disable), LoggerAdapter, basicConfig, getLogger, the module's debug... and log, makeLogRecord,
-// the record factory and logger class. Every class a Python class, so that a program's handlers,
-// filters and formatters (their emit, filter, format) are used as in CPython.
-// Not here: logging.config and logging.handlers (beyond these), captureWarnings, threads (Snippy
-// has none: one thread, "MainThread"), the module's lock.
+import Snippy.Text.*
+// logging, written from the Library Reference (the logging module's pages) and CPython 3.14's
+// answers: levels and their names; LogRecord, with the place of the Snippy code that logged read
+// from Snippy's own frames, its times and the process's names; Filter and Filterer; the three
+// format styles (PercentStyle, StrFormatStyle, StringTemplateStyle), each checking a format
+// string its own way; Formatter and BufferingFormatter; Handler, StreamHandler, FileHandler,
+// NullHandler and the last resort; Logger and RootLogger in their dotted tree, kept by a Manager
+// that holds a PlaceHolder for each name between a logger and the nearest one above it;
+// LoggerAdapter; basicConfig and the module's own debug... log, disable, shutdown,
+// captureWarnings, the record factory and the logger class.
+// Every class is a Snippy class, so that a program's own handlers, filters, formatters, loggers
+// and records are used as CPython uses them: their methods are called through their attributes
+// (the module's own methods run without a call where an object still has them).
+// Snippy has one thread and no atexit: a handler's lock only counts, and nothing is shut down at
+// exit (a stream handler flushes after each record).
 
-internal var __lgMade : PyModule? = null
-internal fun __lgM() : PyModule => __lgMade ?: pyImport("logging", 0, pyNoModule) as PyModule
-internal fun __lgMod(name : string) : any? => pyImport(name, 0, pyNoModule)
-internal fun __lgGet(name : string) : any? => pyGetAttr(__lgM(), name)
+// ---- The module ----
 
-internal lazy val __lgLevelToName : PyDict = __lgDict([Pair(50, "CRITICAL"), Pair(40, "ERROR"), Pair(30, "WARNING"), Pair(20, "INFO"), Pair(10, "DEBUG"), Pair(0, "NOTSET")])
-internal lazy val __lgNameToLevel : PyDict = __lgDict([Pair("CRITICAL", 50), Pair("FATAL", 50), Pair("ERROR", 40), Pair("WARN", 30), Pair("WARNING", 30),
-                                                  Pair("INFO", 20), Pair("DEBUG", 10), Pair("NOTSET", 0)])
-internal fun __lgDict(pairs : view List<Pair<any?, any?>>) : PyDict {
+internal var __lgModule : PyModule? = null
+internal fun __lgM() : PyModule => __lgModule ?: pyImport("logging", 0, pyNoModule) as PyModule
+// One of the module's names, as it is now (a program may change raiseExceptions, lastResort...).
+internal fun __lgModAttr(name : string) : any? => pyGetAttr(__lgM(), name)
+internal fun __lgRaising() : bool => pyTruth(__lgModAttr("raiseExceptions"))
+internal fun __lgSys() : any? => pyImport("sys", 0, pyNoModule)
+internal fun __lgStderr() : any? => pyGetAttr(__lgSys(), "stderr")
+
+// When the module was made, in nanoseconds: what relativeCreated counts from.
+internal val __lgStartNs : int = __pyNowNanos()
+internal lazy val __lgProcessId : int = Program.processId
+
+internal val __lgNoNames : frozen List<string> = [].frozen()
+internal val __lgNoValues : frozen List<any?> = [].frozen()
+
+// A call's arguments bound to the parameters `names` as a Python function binds them: by position
+// or by name, the first `required` needed and the rest taking `defaults`; `named` the
+// keyword-only ones and their `namedDefaults`. `fname` names the function in messages
+// ("Logger.makeRecord"), and `self` is 1 for a method, whose object the messages count. Other
+// keywords go to `others` where it is given, and are an error where it is not.
+internal fun __lgBind(a : view PyArgs, fname : string, self : int, names : view List<string>, required : int, defaults : view List<any?>,
+                      named : view List<string> = __lgNoNames, namedDefaults : view List<any?> = __lgNoValues,
+                      others : PyDict? = null) : List<any?> {
+  for (k, v) in a.kw {
+    val at = names.indexOf(k)
+    if (at >= 0) {
+      if (at < a.pos.size) { throw pyTypeError("$fname() got multiple values for argument '$k'") }
+    } else if (!(k in named)) {
+      if (others == null) {
+        val all : List<string> = []
+        all.addAll(names)
+        all.addAll(named)
+        throw pyTypeError("$fname() got an unexpected keyword argument '$k'" + pyDidYouMean(all, k))
+      }
+      others!!.set(k, v)
+    }
+  }
+  if (a.pos.size > names.size) {
+    val most = names.size + self
+    val given = a.pos.size + self
+    val takes = required == names.size ? "$most positional argument${most == 1 ? "" : "s"}" : "from ${required + self} to $most positional arguments"
+    throw pyTypeError("$fname() takes $takes but $given ${given == 1 ? "was" : "were"} given")
+  }
+  val out : List<any?> = []
+  val missing : List<string> = []
+  for (i, n) in names.withIndex() {
+    if (i < a.pos.size) {
+      out.add(a.pos[i])
+    } else if (a.has(n)) {
+      out.add(a.get(n, null))
+    } else if (i < required) {
+      missing.add("'$n'")
+      out.add(null)
+    } else {
+      out.add(defaults[i - required])
+    }
+  }
+  if (missing.isNotEmpty()) {
+    val listed = missing.size == 1 ? missing[0] : missing.size == 2 ? "${missing[0]} and ${missing[1]}"
+                 : missing[..<(missing.size - 1)].join(", ") + ", and " + missing.last()
+    throw pyTypeError("$fname() missing ${missing.size} required positional argument${missing.size == 1 ? "" : "s"}: $listed")
+  }
+  for (i, n) in named.withIndex() { out.add(a.has(n) ? a.get(n, null) : namedDefaults[i]) }
+  return out
+}
+
+// An attribute of `o`: its own first (where most of these objects keep theirs), else as getattr.
+internal fun __lgGet(o : any?, name : string) : any? {
+  if (o is PyObject) {
+    val v = (o as PyObject).ownAttr(name)
+    if (v !== pyUnbound) { return v }
+  }
+  return pyGetAttr(o, name)
+}
+
+internal fun __lgSet(o : any?, name : string, v : any?) => pySetAttr(o, name, v)
+
+// Whether `o` is an object of exactly the class `t` (none of a program's subclasses).
+internal fun __lgIsExactly(o : any?, t : PyType) : bool => o is PyObject and (o as PyObject).cls === t
+
+internal fun __lgTypeName(o : any?) : string => pyTypeOf(o).name
+
+// ---- Levels ----
+
+internal lazy val __lgLevelToName : PyDict = __lgPairs([50, "CRITICAL", 40, "ERROR", 30, "WARNING", 20, "INFO", 10, "DEBUG", 0, "NOTSET"])
+internal lazy val __lgNameToLevel : PyDict = __lgPairs(["CRITICAL", 50, "FATAL", 50, "ERROR", 40, "WARN", 30, "WARNING", 30, "INFO", 20,
+                                                        "DEBUG", 10, "NOTSET", 0])
+internal fun __lgPairs(items : view List<any?>) : PyDict {
   val d = PyDict()
-  for p in pairs { d.set(p.first, p.second) }
+  var i = 0
+  while (i < items.size) {
+    d.set(items[i], items[i + 1])
+    i += 2
+  }
   return d
 }
-internal val __lgStartNs : any? = __pyNowNanos()
 
+// getLevelName: a level's name, a name's level, or "Level %s" made of what it was given.
 internal fun __lgLevelName(level : any?) : any? {
-  val byLevel = __lgLevelToName.get(level, pyUnbound)
-  if (byLevel !== pyUnbound) { return byLevel }
-  val byName = __lgNameToLevel.get(level, pyUnbound)
-  if (byName !== pyUnbound) { return byName }
-  return "Level ${pyStr(level)}"
+  val name = __lgLevelToName.get(level, null)
+  if (name != null) { return name }
+  val number = __lgNameToLevel.get(level, null)
+  if (number != null) { return number }
+  return pyMod("Level %s", level)
 }
 
-// _checkLevel: an int as it is, a name as its level.
+// A level as setLevel takes it: an int as it is, a level's name as its number.
 internal fun __lgCheckLevel(level : any?) : any? {
-  if (pyIsInt(level) and !(level is bool)) { return level }
+  if (pyIsInt(level) or pyIsInstance(level, pyIntType)) { return level }
   if (level is string) {
     val v = __lgNameToLevel.get(level, pyUnbound)
     if (v === pyUnbound) { throw pyValueError("Unknown level: ${pyRepr(level)}") }
@@ -43,580 +133,1423 @@ internal fun __lgCheckLevel(level : any?) : any? {
   throw pyTypeError("Level not an integer or a valid string: ${pyRepr(level)}")
 }
 
-// The Python frames calling, innermost first: their path, line and function, as findCaller sees them.
-internal fun __lgCallers() : List<Triple<string, int, string>> {
-  val out : List<Triple<string, int, string>> = []
-  for f in __snippyFrames() {
-    val open = f.lastIndexOf(" (")
-    if (!f.startsWith("at ") or open < 0 or !f.endsWith(")")) { continue }
-    val wwName = f[3..<open]
-    if (wwName == "<script>" or wwName.startsWith("__py_")) { continue }
-    val where = f[(open + 2)..<(f.size - 1)]
-    val colon = where.lastIndexOf(":")
-    if (colon < 0) { continue }
-    var file = where[..<colon]
-    if (!(file.endsWith(".py") or file.endsWith(".snippy"))) { continue }
-    val line = where[(colon + 1)..].toIntOrNull() ?: 0
-    val compiled = file.endsWith("\u{1}.py")
-    if (compiled) { file = file[..<(file.size - 4)] }
-    val path = pyKnownFiles[file] ?: file
-    out.add(Triple(path, line, wwName == "<lambda>" ? pyLambdaName(file, line) : pyFrameName(wwName)))
-  }
-  return out
-}
-
-internal fun __lgStackText() : string {
-  val frames : List<string> = []
-  for f in __snippyFrames() { if (pyIsSnippyFrame(f)) { frames.add(f) } }
-  return "Stack (most recent call last):\n" + pyTracebackLines(frames).join("\n")
-}
-
-internal fun __lgExcText(ei : any?) : string {
-  val parts = pyIterable(ei)
-  val e = parts.size > 1 ? parts[1] : null
-  if (e is PyExc) { return pyFormatException(e as PyExc, []).join("\n") }
-  return pyStr(e)
-}
-
 // ---- Filters ----
 
-internal fun __lgFilter(self : any?, recordIn : any?) : any? {
-  var record = recordIn
-  for f in pyIterable(pyGetAttr(self, "filters")) {
-    val result = pyTruth(pyHasAttr(f, "filter")) ? pyCallM1(f, "filter", record) : pyCall1(f, record)
-    if (!pyTruth(result)) { return false }
-    if (pyIsInstanceB(result, __lgRecordType)) { record = result }
+// The filters of a Filterer on a record: false where one refuses it, else the record (the last
+// record a filter gave back in its place, where one did).
+internal fun __lgRunFilters(filters : any?, given : any?) : any? {
+  var record = given
+  for f in pyIterable(filters).toList() {
+    val method = pyGetAttrOr(f, "filter", pyUnbound)
+    val verdict = method !== pyUnbound ? pyCall1(method, record) : pyCall1(f, record)
+    if (!pyTruth(verdict)) { return false }
+    if (pyIsInstance(verdict, __lgRecordType)) { record = verdict }
   }
   return record
 }
 
+internal fun __lgFiltererInit(self : any?) { __lgSet(self, "filters", pyNewList([])) }
+
 internal lazy val __lgFiltererType : PyType = pyLibClass("Filterer", "logging", [pyObjectType], {
-  "__init__": pyLibMethod("Filterer", "__init__") { self, a -> pySetAttr(self, "filters", pyNewList([])); null },
+  "__init__": pyLibMethod("Filterer", "__init__") { self, a ->
+    __lgBind(a, "Filterer.__init__", 1, __lgNoNames, 0, __lgNoValues)
+    __lgFiltererInit(self)
+    null
+  },
   "addFilter": pyLibMethod("Filterer", "addFilter") { self, a ->
-    val fs = pyGetAttr(self, "filters")
-    if (!pyTruth(pyContains(fs, a.pos[0]))) { pyCallM1(fs, "append", a.pos[0]) }
+    val f = __lgBind(a, "Filterer.addFilter", 1, ["filter"], 1, __lgNoValues)[0]
+    val list = __lgGet(self, "filters")
+    if (!pyContains(list, f)) { pyCallM1(list, "append", f) }
     null
   },
   "removeFilter": pyLibMethod("Filterer", "removeFilter") { self, a ->
-    val fs = pyGetAttr(self, "filters")
-    if (pyTruth(pyContains(fs, a.pos[0]))) { pyCallM1(fs, "remove", a.pos[0]) }
+    val f = __lgBind(a, "Filterer.removeFilter", 1, ["filter"], 1, __lgNoValues)[0]
+    val list = __lgGet(self, "filters")
+    if (pyContains(list, f)) { pyCallM1(list, "remove", f) }
     null
   },
-  "filter": pyLibMethod("Filterer", "filter") { self, a -> __lgFilter(self, a.pos[0]) },
+  "filter": pyLibMethod("Filterer", "filter") { self, a ->
+    __lgRunFilters(__lgGet(self, "filters"), __lgBind(a, "Filterer.filter", 1, ["record"], 1, __lgNoValues)[0])
+  },
 })
 
+// Filter(name): a record of that logger or one below it in the tree, or any record where the
+// name is empty.
 internal lazy val __lgFilterType : PyType = pyLibClass("Filter", "logging", [pyObjectType], {
   "__init__": pyLibMethod("Filter", "__init__") { self, a ->
-    a.only(["name"])
-    val name = a.pos.isNotEmpty() ? a.pos[0] : a.get("name", "")
-    pySetAttr(self, "name", name)
-    pySetAttr(self, "nlen", pyLength(name))
+    val name = __lgBind(a, "Filter.__init__", 1, ["name"], 0, [""])[0]
+    __lgSet(self, "name", name)
+    __lgSet(self, "nlen", pyLength(name))
     null
   },
   "filter": pyLibMethod("Filter", "filter") { self, a ->
-    val nlen = pyIndex(pyGetAttr(self, "nlen"))
-    val name = pyStr(pyGetAttr(self, "name"))
-    val rname = pyStr(pyGetAttr(a.pos[0], "name"))
-    if (nlen == 0 or name == rname) { return@pyLibMethod true }
-    if (!rname.startsWith(name)) { return@pyLibMethod false }
-    rname.size > nlen and rname[nlen] == '.'
+    val record = __lgBind(a, "Filter.filter", 1, ["record"], 1, __lgNoValues)[0]
+    val nlen = __lgGet(self, "nlen")
+    if (!pyTruth(nlen)) { return@pyLibMethod true }
+    val name = __lgGet(self, "name")
+    val rname = __lgGet(record, "name")
+    if (pyEqB(name, rname)) { return@pyLibMethod true }
+    if (rname is string and name is string) {
+      val n = pyIndex(nlen)
+      val r = rname as string
+      return@pyLibMethod r.size > n and r.startsWith(name as string) and r[n] == '.'
+    }
+    // Anything else asked as a str would be asked (its own find and indexing).
+    if (!pyEqB(pyCallM3(rname, "find", name, 0, nlen), 0)) { return@pyLibMethod false }
+    pyEqB(pyGetItem(rname, nlen), ".")
   },
 })
 
 // ---- Records ----
 
-internal fun __lgRecordInit(self : any?, name : any?, level : any?, pathname : any?, lineno : any?, msg : any?, argsIn : any?,
-                            excInfo : any?, func : any?, sinfo : any?) {
-  val ns = __pyNowNanos()
-  pySetAttr(self, "name", name)
-  pySetAttr(self, "msg", msg)
-  var args = argsIn
-  if (args is PyTuple and (args as PyTuple).items.size == 1) {
-    val only = (args as PyTuple).items[0]
-    if (pyIsInstanceB(only, pyGetAttr(__lgMod("collections.abc"), "Mapping")) and pyTruth(only)) { args = only }
+// Where a record's code is: the Snippy frames of a WinterWolf trace ("at name (file:line)",
+// innermost first) that a traceback shows, as the traceback writes them.
+internal fun __lgCodeFrames() : List<string> {
+  val raw = __snippyFrames()
+  val out : List<string> = []
+  for (i, f) in raw.withIndex() {
+    if (!f.startsWith("at ")) { continue }
+    val open = f.lastIndexOf(" (")
+    if (open < 0 or !f.endsWith(")")) { continue }
+    val wwName = f[3..<open]
+    if (wwName == "<script>" or wwName.startsWith("__py_")) { continue }
+    val where = f[(open + 2)..<(f.size - 1)]
+    val colon = where.lastIndexOf(":")
+    if (colon < 0) { continue }
+    val file = where[..<colon]
+    if (!(file.endsWith(".py") or file.endsWith(".snippy"))) { continue }
+    // The lambda a unit of compiled code is run through is not a frame of that code's own.
+    if (wwName == "<lambda>" and file.endsWith("\u{1}.py") and i + 1 < raw.size and raw[i + 1].startsWith("at f0__module_ (" + file + ":")) { continue }
+    out.add(f)
   }
-  pySetAttr(self, "args", args)
-  pySetAttr(self, "levelname", __lgLevelName(level))
-  pySetAttr(self, "levelno", level)
-  pySetAttr(self, "pathname", pathname)
-  val path = pathname is string ? pathname as string : ""
-  val slash = Math.max(path.lastIndexOf("/"), path.lastIndexOf("\\"))
-  val filename = path[(slash + 1)..]
-  pySetAttr(self, "filename", filename)
-  val dot = filename.lastIndexOf(".")
-  pySetAttr(self, "module", dot > 0 ? filename[..<dot] : filename)
-  pySetAttr(self, "exc_info", excInfo)
-  pySetAttr(self, "exc_text", null)
-  pySetAttr(self, "stack_info", sinfo)
-  pySetAttr(self, "lineno", lineno)
-  pySetAttr(self, "funcName", func)
-  pySetAttr(self, "created", pyDiv(ns, 1000000000))
-  pySetAttr(self, "msecs", pyAdd(pyFloorDiv(pyMod(ns, 1000000000), 1000000), 0.0))
-  pySetAttr(self, "relativeCreated", pyDiv(pySub(ns, __lgStartNs), 1000000))
-  pySetAttr(self, "thread", 1)
-  pySetAttr(self, "threadName", "MainThread")
-  pySetAttr(self, "processName", "MainProcess")
-  pySetAttr(self, "process", Program.processId)
-  pySetAttr(self, "taskName", null)
+  return out
 }
 
+// One such frame as findCaller gives it: (file, line, function).
+internal fun __lgFrameWhere(f : string) : PyTuple {
+  val open = f.lastIndexOf(" (")
+  val wwName = f[3..<open]
+  val where = f[(open + 2)..<(f.size - 1)]
+  val colon = where.lastIndexOf(":")
+  var file = where[..<colon]
+  val line = where[(colon + 1)..].toIntOrNull() ?: 0
+  if (file.endsWith("\u{1}.py")) { file = file[..<(file.size - 4)] }
+  val path = pyKnownFiles[file] ?: file
+  return PyTuple([path, line, wwName == "<lambda>" ? pyLambdaName(file, line) : pyFrameName(wwName)])
+}
+
+// findCaller(stack_info, stacklevel): the frame `stacklevel` out from the code that logged (the
+// outermost where there are fewer), and the stack from it out where asked for.
+internal fun __lgFindCaller(stackInfo : any?, stacklevel : any?) : PyTuple {
+  val frames = __lgCodeFrames()
+  if (frames.isEmpty()) { return PyTuple(["(unknown file)", 0, "(unknown function)", null]) }
+  var at = pyIndex(stacklevel) - 1
+  if (at < 0) { at = 0 }
+  if (at >= frames.size) { at = frames.size - 1 }
+  val w = __lgFrameWhere(frames[at])
+  var sinfo : any? = null
+  if (pyTruth(stackInfo)) { sinfo = "Stack (most recent call last):\n" + pyTracebackLines(frames[at..]).join("\n") }
+  return PyTuple([w.items[0], w.items[1], w.items[2], sinfo])
+}
+
+// The file's name and the module's (the name without its extension) from a record's path.
+// The last path's file and module (records of one file follow one another).
+internal var __lgLastPath : string? = null
+internal var __lgLastFile : List<any?> = []
+internal fun __lgFileAndModule(pathname : any?) : List<any?> {
+  if (pathname is string) {
+    val p = pathname as string
+    if (p == __lgLastPath) { return __lgLastFile }
+    val syntax = PathSyntax.system
+    val file = syntax.name(p)
+    __lgLastFile = [file, syntax.splitExtension(file).first]
+    __lgLastPath = p
+    return __lgLastFile
+  }
+  // Anything else as os.path takes it (bytes too); what it refuses is its own name, the module
+  // unknown.
+  try {
+    val path = pyImport("os.path", 0, pyNoModule)
+    val file = pyCall1(pyGetAttr(path, "basename"), pathname)
+    return [file, pyGetItem(pyCall1(pyGetAttr(path, "splitext"), file), 0)]
+  } catch (t : Throwable) {
+    val e = pyCaught(t)
+    if (!(e.cls.isSubtype(pyTypeErrorType) or e.cls.isSubtype(pyValueErrorType) or e.cls.isSubtype(pyAttributeErrorType))) { throw __lgAgain(t, e) }
+    return [pathname, "Unknown module"]
+  }
+}
+
+// What was thrown, thrown again.
+internal fun __lgAgain(t : Throwable, e : PyExc) : PyError => t is PyError ? t as PyError : pyThrowable(e)
+
+internal lazy val __lgMappingType : any? = pyGetAttr(pyImport("collections.abc", 0, pyNoModule), "Mapping")
+
+// A record's args: one non-empty mapping alone stands for itself (for "%(name)s" in the message).
+internal fun __lgRecordArgs(args : any?) : any? {
+  if (args is PyTuple) {
+    val items = (args as PyTuple).items
+    if (items.size != 1) { return args }
+    val only = items[0]
+    if (only is PyDict) { return (only as PyDict).size > 0 ? only : args }
+    if (only is string or pyIsInt(only) or only == null) { return args }
+    return pyIsInstance(only, __lgMappingType) and pyTruth(only) ? only : args
+  }
+  if (!pyTruth(args) or pyLength(args) != 1) { return args }
+  val only = pyGetItem(args, 0)
+  return pyIsInstance(only, __lgMappingType) and pyTruth(only) ? only : args
+}
+
+// LogRecord.__init__'s work: every attribute a record has, in CPython's order.
+internal fun __lgRecordInit(self : any?, name : any?, level : any?, pathname : any?, lineno : any?, msg : any?, args : any?, excInfo : any?,
+                            func : any?, sinfo : any?) {
+  val ns = __pyNowNanos()
+  val plain = __lgIsExactly(self, __lgRecordType)
+  val o = plain ? self as PyObject : null
+  fun put(n : string, v : any?) {
+    if (o != null) { o!!.setOwn(n, v) } else { pySetAttr(self, n, v) }
+  }
+  put("name", name)
+  put("msg", msg)
+  put("args", __lgRecordArgs(args))
+  put("levelname", __lgLevelName(level))
+  put("levelno", level)
+  put("pathname", pathname)
+  val fm = __lgFileAndModule(pathname)
+  put("filename", fm[0])
+  put("module", fm[1])
+  put("exc_info", excInfo)
+  put("exc_text", null)
+  put("stack_info", sinfo)
+  put("lineno", lineno)
+  put("funcName", func)
+  val secs = ns / 1000000000
+  val rest = ns % 1000000000
+  val created = secs.toFloat() + rest.toFloat() / 1e9
+  var ms = rest / 1000000
+  // Where the seconds were rounded up to the next one, its milliseconds are 0, not 999.
+  if (ms == 999 and Math.floor(created) != secs.toFloat()) { ms = 0 }
+  put("created", created)
+  put("msecs", ms.toFloat())
+  put("relativeCreated", (ns - __lgStartNs).toFloat() / 1e6)
+  val m = __lgM()
+  val threads = pyTruth(m.get("logThreads"))
+  put("thread", threads ? 1 : null)
+  put("threadName", threads ? "MainThread" : null)
+  put("processName", pyTruth(m.get("logMultiprocessing")) ? "MainProcess" : null)
+  put("process", pyTruth(m.get("logProcesses")) ? __lgProcessId : null)
+  var task : any? = null
+  if (pyTruth(m.get("logAsyncioTasks"))) {
+    val loop = __pyLoop
+    if (loop != null and loop!!.current != null) { task = pyCallM0(loop!!.current, "get_name") }
+  }
+  put("taskName", task)
+}
+
+internal val __lgRecordParams : frozen List<string> = ["name", "level", "pathname", "lineno", "msg", "args", "exc_info", "func", "sinfo"].frozen()
+
+// A record made as LogRecord(...) makes one, without going through a call of the class.
+internal fun __lgNewRecord(name : any?, level : any?, pathname : any?, lineno : any?, msg : any?, args : any?, excInfo : any?, func : any?,
+                           sinfo : any?) : PyObject {
+  val r = PyObject(__lgRecordType)
+  __lgRecordInit(r, name, level, pathname, lineno, msg, args, excInfo, func, sinfo)
+  return r
+}
+
+internal fun __lgMessage(record : any?) : any? {
+  val msg = pyStr(__lgGet(record, "msg"))
+  val args = __lgGet(record, "args")
+  return pyTruth(args) ? pyMod(msg, args) : msg
+}
+
+internal fun __lgRecordRepr(self : any?) : string =>
+  "<LogRecord: ${pyStr(__lgGet(self, "name"))}, ${pyStr(__lgGet(self, "levelno"))}, ${pyStr(__lgGet(self, "pathname"))}, " +
+  "${pyStr(__lgGet(self, "lineno"))}, \"${pyStr(__lgGet(self, "msg"))}\">"
+
 internal lazy val __lgRecordType : PyType = pyLibClass("LogRecord", "logging", [pyObjectType], {
+  // LogRecord(name, level, pathname, lineno, msg, args, exc_info, func=None, sinfo=None, **kwargs)
   "__init__": pyLibMethod("LogRecord", "__init__") { self, a ->
-    val names = ["name", "level", "pathname", "lineno", "msg", "args", "exc_info", "func", "sinfo"]
-    fun arg(i : int) : any? {
-      if (i < a.pos.size) { return a.pos[i] }
-      if (a.has(names[i])) { return a.get(names[i], null) }
-      if (i >= 7) { return null }
-      throw pyTypeError("LogRecord.__init__() missing 1 required positional argument: '${names[i]}'")
-    }
-    __lgRecordInit(self, arg(0), arg(1), arg(2), arg(3), arg(4), arg(5), arg(6), arg(7), arg(8))
+    val v = __lgBind(a, "LogRecord.__init__", 1, __lgRecordParams, 7, [null, null], others = PyDict())
+    __lgRecordInit(self, v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], v[8])
     null
   },
   "getMessage": pyLibMethod("LogRecord", "getMessage") { self, a ->
-    val msg = pyStr(pyGetAttr(self, "msg"))
-    val args = pyGetAttr(self, "args")
-    pyTruth(args) ? pyMod(msg, args) : msg
+    __lgBind(a, "LogRecord.getMessage", 1, __lgNoNames, 0, __lgNoValues)
+    __lgMessage(self)
   },
-  "__repr__": pyLibMethod("LogRecord", "__repr__") { self, a ->
-    "<LogRecord: ${pyStr(pyGetAttr(self, "name"))}, ${pyStr(pyGetAttr(self, "levelno"))}, ${pyStr(pyGetAttr(self, "pathname"))}, ${pyStr(pyGetAttr(self, "lineno"))}, \"${pyStr(pyGetAttr(self, "msg"))}\">"
+  "__repr__": pyLibMethod("LogRecord", "__repr__") { self, a -> __lgRecordRepr(self) },
+  "__str__": pyLibMethod("LogRecord", "__str__") { self, a -> __lgRecordRepr(self) },
+})
+
+// ---- Checking a format string ----
+
+// re's \w and \d for a str: a letter, digit or numeral, or _; a decimal digit.
+internal fun __lgWordChar(c : char) : bool {
+  val cp = pyOrd(c)
+  if (cp < 128) { return (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or (c >= '0' and c <= '9') or c == '_' }
+  return pyCategory(cp).startsWith("L") or (pyCharClasses(cp) & pyClassNumeric) != 0
+}
+internal fun __lgDigit(c : char) : bool {
+  val cp = pyOrd(c)
+  if (cp < 128) { return c >= '0' and c <= '9' }
+  return (pyCharClasses(cp) & pyClassDecimal) != 0
+}
+// Whether `c` is one of `letters` (lower case ASCII, or %), case ignored as re ignores it: the
+// dotted and dotless i stand for i, and the long s for s.
+internal fun __lgOneOf(c : char, letters : string) : bool {
+  var lower = c
+  if (c >= 'A' and c <= 'Z') {
+    lower = c.lower()
+  } else {
+    val cp = pyOrd(c)
+    if (cp == 0x130 or cp == 0x131) { lower = 'i' } else if (cp == 0x17F) { lower = 's' }
+  }
+  return letters.contains(lower.toString())
+}
+internal fun __lgWordEnd(s : string, from : int) : int {
+  var i = from
+  while (i < s.size and __lgWordChar(s[i])) { i += 1 }
+  return i
+}
+internal fun __lgDigitsEnd(s : string, from : int) : int {
+  var i = from
+  while (i < s.size and __lgDigit(s[i])) { i += 1 }
+  return i
+}
+// Where text that ends at `i` is at its end, as re's $ has it: at the end, or before a last "\n".
+internal fun __lgAtEnd(s : string, i : int) : bool => i == s.size or (i == s.size - 1 and s[i] == '\n')
+
+// '%' style: some field "%(name)" with flags, a width, a precision and a conversion.
+internal fun __lgPercentFieldAt(s : string, at : int) : bool {
+  var i = at + 1
+  if (i >= s.size or s[i] != '(') { return false }
+  val nameEnd = __lgWordEnd(s, i + 1)
+  if (nameEnd == i + 1 or nameEnd >= s.size or s[nameEnd] != ')') { return false }
+  i = nameEnd + 1
+  while (i < s.size and "#0+ -".contains(s[i].toString())) { i += 1 }
+  if (i < s.size and s[i] == '*') { i += 1 } else { i = __lgDigitsEnd(s, i) }
+  if (i < s.size and s[i] == '.') {
+    if (i + 1 < s.size and s[i + 1] == '*') {
+      i += 2
+    } else {
+      val e = __lgDigitsEnd(s, i + 1)
+      if (e > i + 1) { i = e }
+    }
+  }
+  return i < s.size and __lgOneOf(s[i], "diouxefgcrsa%")
+}
+
+internal fun __lgCheckPercent(fmt : any?) {
+  val s = __lgPatternText(fmt)
+  for i in 0..<s.size {
+    if (s[i] == '%' and __lgPercentFieldAt(s, i)) { return }
+  }
+  throw pyValueError("Invalid format '$s' for '%' style")
+}
+
+// A format string as re would search it: a str, or the errors re gives anything else.
+internal fun __lgPatternText(fmt : any?) : string {
+  if (fmt is string) { return fmt as string }
+  if (pyIsInstance(fmt, pyBytesType) or pyIsInstance(fmt, pyByteArrayType)) { throw pyTypeError("cannot use a string pattern on a bytes-like object") }
+  throw pyTypeError("expected string or bytes-like object, got '${__lgTypeName(fmt)}'")
+}
+
+// '{' style: a field's name is a word, then .word or [index] parts.
+internal fun __lgGoodFieldName(s : string) : bool {
+  var i = __lgWordEnd(s, 0)
+  if (i == 0) { return false }
+  while (i < s.size) {
+    if (s[i] == '.') {
+      val e = __lgWordEnd(s, i + 1)
+      if (e == i + 1) { return __lgAtEnd(s, i) }
+      i = e
+    } else if (s[i] == '[') {
+      val close = s.indexOf("]", i + 1)
+      if (close <= i + 1) { return __lgAtEnd(s, i) }
+      i = close + 1
+    } else {
+      return __lgAtEnd(s, i)
+    }
+  }
+  return true
+}
+
+// A width or precision: digits, or a {word} filled in from the record.
+internal fun __lgSpecNumberEnd(s : string, from : int) : int {
+  if (from < s.size and s[from] == '{') {
+    val e = __lgWordEnd(s, from + 1)
+    return e > from + 1 and e < s.size and s[e] == '}' ? e + 1 : from
+  }
+  return __lgDigitsEnd(s, from)
+}
+
+// A field's spec: [[fill]align][sign][#][0][width][,_][.precision][type].
+internal fun __lgGoodSpec(s : string) : bool {
+  var i = 0
+  val aligns = "<>=^"
+  if (s.size >= 2 and aligns.contains(s[1].toString()) and s[0] != '\n') {
+    i = 2
+  } else if (s.size >= 1 and aligns.contains(s[0].toString())) {
+    i = 1
+  }
+  if (i < s.size and "+- ".contains(s[i].toString())) { i += 1 }
+  if (i < s.size and s[i] == '#') { i += 1 }
+  if (i < s.size and s[i] == '0') { i += 1 }
+  i = __lgSpecNumberEnd(s, i)
+  if (i < s.size and (s[i] == ',' or s[i] == '_')) { i += 1 }
+  if (i < s.size and s[i] == '.') {
+    val e = __lgSpecNumberEnd(s, i + 1)
+    if (e > i + 1) { i = e }
+  }
+  if (i < s.size and __lgOneOf(s[i], "bcdefgnosx%")) { i += 1 }
+  return __lgAtEnd(s, i)
+}
+
+// The '{' style's check, field by field as str.format reads them (so that a mistake in an
+// earlier field is the one named), the reading's own errors as str.format words them.
+internal fun __lgCheckBraces(fmt : any?) {
+  if (!(fmt is string)) { throw pyTypeError("expected str, got ${__lgTypeName(fmt)}") }
+  val s = fmt as string
+  var fields = 0
+  var i = 0
+  val n = s.size
+  while (i < n) {
+    val c = s[i]
+    if (c != '{' and c != '}') {
+      i += 1
+      continue
+    }
+    if (i + 1 < n and s[i + 1] == c) {
+      i += 2
+      continue
+    }
+    if (c == '}') { throw __lgBadFormat("Single '}' encountered in format string") }
+    if (i + 1 >= n) { throw __lgBadFormat("Single '{' encountered in format string") }
+    // The field's name runs to a ! or : or }, an [index] taken whole.
+    val start = i + 1
+    var j = start
+    var stop = ' '
+    var stopped = false
+    while (j < n) {
+      val ch = s[j]
+      j += 1
+      if (ch == '{') { throw __lgBadFormat("unexpected '{' in field name") }
+      if (ch == '[') {
+        while (j < n and s[j] != ']') { j += 1 }
+        continue
+      }
+      if (ch == '}' or ch == ':' or ch == '!') {
+        stop = ch
+        stopped = true
+        break
+      }
+    }
+    if (!stopped) { throw __lgBadFormat("expected '}' before end of string") }
+    val name = s[start..<(j - 1)]
+    var conversion : string? = null
+    var spec = ""
+    var ended = stop == '}'
+    if (stop == '!') {
+      if (j >= n) { throw __lgBadFormat("end of string while looking for conversion specifier") }
+      conversion = s[j].toString()
+      j += 1
+      if (j < n) {
+        val after = s[j]
+        j += 1
+        if (after == '}') {
+          ended = true
+        } else if (after != ':') {
+          throw __lgBadFormat("expected ':' after conversion specifier")
+        }
+      }
+    }
+    if (!ended) {
+      // The spec runs to the } that closes the field, fields inside it counted.
+      val specStart = j
+      var depth = 1
+      while (j < n and depth > 0) {
+        if (s[j] == '{') { depth += 1 } else if (s[j] == '}') { depth -= 1 }
+        j += 1
+      }
+      if (depth > 0) { throw __lgBadFormat("unmatched '{' in format spec") }
+      spec = s[specStart..<(j - 1)]
+    }
+    if (name.isNotEmpty()) {
+      if (!__lgGoodFieldName(name)) { throw __lgBadFormat("invalid field name/expression: ${pyRepr(name)}") }
+      fields += 1
+    }
+    if (conversion != null and !"rsa".contains(conversion!!)) { throw __lgBadFormat("invalid conversion: ${pyRepr(conversion)}") }
+    if (spec.isNotEmpty() and !__lgGoodSpec(spec)) { throw __lgBadFormat("bad specifier: ${pyRepr(spec)}") }
+    i = j
+  }
+  if (fields == 0) { throw __lgBadFormat("no fields") }
+}
+
+internal fun __lgBadFormat(why : string) : PyError => pyValueError("invalid format: $why")
+
+// The '$' style's check: $$, $name or ${name} (ASCII names), each $ one of those.
+internal fun __lgCheckDollars(fmt : any?) {
+  val s = __lgPatternText(fmt)
+  fun idStart(c : char) : bool => (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or c == '_'
+  fun idEnd(from : int) : int {
+    var k = from
+    while (k < s.size and (idStart(s[k]) or (s[k] >= '0' and s[k] <= '9'))) { k += 1 }
+    return k
+  }
+  var fields = 0
+  var i = 0
+  while (i < s.size) {
+    if (s[i] != '$') {
+      i += 1
+      continue
+    }
+    i += 1
+    if (i < s.size and s[i] == '$') {
+      i += 1
+    } else if (i < s.size and idStart(s[i])) {
+      i = idEnd(i)
+      fields += 1
+    } else if (i + 1 < s.size and s[i] == '{' and idStart(s[i + 1]) and idEnd(i + 1) < s.size and s[idEnd(i + 1)] == '}') {
+      i = idEnd(i + 1) + 1
+      fields += 1
+    } else {
+      throw __lgBadFormat("bare '\$' not allowed")
+    }
+  }
+  if (fields == 0) { throw __lgBadFormat("no fields") }
+}
+
+// ---- Styles ----
+
+// Whether `fmt` holds `text` (str's find, for anything else that was given as a format).
+internal fun __lgHas(fmt : any?, text : string) : bool =>
+  fmt is string ? (fmt as string).contains(text) : pyGeB(pyCallM1(fmt, "find", text), 0)
+
+// The values a style fills its fields from: the record's attributes over the style's defaults.
+internal fun __lgValues(self : any?, record : any?) : any? {
+  val own = pyGetAttr(record, "__dict__")
+  val defaults = __lgGet(self, "_defaults")
+  if (!pyTruth(defaults)) { return own }
+  val merged = PyDict()
+  for k in pyIterable(defaults) { merged.set(k, pyGetItem(defaults, k)) }
+  for k in pyIterable(own) { merged.set(k, pyGetItem(own, k)) }
+  return merged
+}
+
+// A style's format: a field the record lacks a ValueError that says which.
+internal fun __lgStyleFormat(self : any?, record : any?, fill : (any?, any?) -> any?) : any? {
+  val values = __lgValues(self, record)
+  try {
+    return fill(__lgGet(self, "_fmt"), values)
+  } catch (t : Throwable) {
+    val e = pyCaught(t)
+    if (!e.cls.isSubtype(pyKeyErrorType)) { throw __lgAgain(t, e) }
+    val err = pyValueError("Formatting field not found in record: ${pyStr(e)}")
+    err.exc.context = e
+    throw err
+  }
+}
+
+internal fun __lgStyleInit(self : any?, a : view PyArgs, owner : string) : any? {
+  val v = __lgBind(a, "$owner.__init__", 1, ["fmt"], 1, __lgNoValues, ["defaults"], [null])
+  val fmt = pyTruth(v[0]) ? v[0] : pyGetAttr(self, "default_format")
+  __lgSet(self, "_fmt", fmt)
+  __lgSet(self, "_defaults", v[1])
+  return fmt
+}
+
+internal fun __lgPercentUsesTime(self : any?) : bool => __lgHas(__lgGet(self, "_fmt"), pyStr(pyGetAttr(self, "asctime_search")))
+internal fun __lgDollarUsesTime(self : any?) : bool {
+  val fmt = __lgGet(self, "_fmt")
+  return __lgHas(fmt, "\$asctime") or __lgHas(fmt, pyStr(pyGetAttr(self, "asctime_search")))
+}
+internal fun __lgPercentFill(self : any?, record : any?) : any? => __lgStyleFormat(self, record) { fmt, values -> pyMod(fmt, values) }
+internal fun __lgBraceFill(self : any?, record : any?) : any? =>
+  __lgStyleFormat(self, record) { fmt, values -> pyCallEx(pyGetAttr(fmt, "format"), [], [null, values]) }
+internal fun __lgDollarFill(self : any?, record : any?) : any? =>
+  __lgStyleFormat(self, record) { fmt, values -> pyCallEx(pyGetAttr(__lgGet(self, "_tpl"), "substitute"), [], [null, values]) }
+
+// The module's own methods, as the classes had them when the module was made: where an object's
+// method is still one of these (not a program's, on its class or on itself), it is run without a
+// call of the method.
+internal val __lgOriginals : Map<string, any?> = {:}
+internal fun __lgKeepOriginals() {
+  val kept : List<Pair<PyType, List<string>>> = [Pair(__lgRecordType, ["getMessage"]), Pair(__lgPercentStyleType, ["usesTime", "format"]),
+    Pair(__lgBraceStyleType, ["format"]), Pair(__lgDollarStyleType, ["usesTime", "format"]),
+    Pair(__lgFormatterType, ["usesTime", "formatMessage", "formatTime", "format"]), Pair(__lgFiltererType, ["filter"]),
+    Pair(__lgHandlerType, ["format", "handle"]), Pair(__lgStreamHandlerType, ["flush"]), Pair(__lgLoggerType, ["makeRecord"])]
+  for (t, names) in kept {
+    for n in names { __lgOriginals[t.name + "." + n] = t.lookup(n) }
+  }
+}
+// Whether `o`'s method `name` is still the module's `original` ("Class.name").
+internal fun __lgIsOwn(o : any?, name : string, original : string) : bool {
+  if (!(o is PyObject)) { return false }
+  val p = o as PyObject
+  return p.ownAttr(name) === pyUnbound and p.cls.lookup(name) === __lgOriginals[original]
+}
+internal fun __lgStyleUsesTime(style : any?) : bool {
+  if (style is PyObject and (style as PyObject).ownAttr("usesTime") === pyUnbound) {
+    val m = (style as PyObject).cls.lookup("usesTime")
+    if (m === __lgOriginals["PercentStyle.usesTime"]) { return __lgPercentUsesTime(style) }
+    if (m === __lgOriginals["StringTemplateStyle.usesTime"]) { return __lgDollarUsesTime(style) }
+  }
+  return pyTruth(pyCallM0(style, "usesTime"))
+}
+internal fun __lgStyleFill(style : any?, record : any?) : any? {
+  if (style is PyObject and (style as PyObject).ownAttr("format") === pyUnbound) {
+    val m = (style as PyObject).cls.lookup("format")
+    if (m === __lgOriginals["PercentStyle.format"]) { return __lgPercentFill(style, record) }
+    if (m === __lgOriginals["StrFormatStyle.format"]) { return __lgBraceFill(style, record) }
+    if (m === __lgOriginals["StringTemplateStyle.format"]) { return __lgDollarFill(style, record) }
+  }
+  return pyCallM1(style, "format", record)
+}
+
+internal lazy val __lgPercentStyleType : PyType =pyLibClass("PercentStyle", "logging", [pyObjectType], {
+  "default_format": "%(message)s",
+  "asctime_format": "%(asctime)s",
+  "asctime_search": "%(asctime)",
+  "__init__": pyLibMethod("PercentStyle", "__init__") { self, a ->
+    __lgStyleInit(self, a, "PercentStyle")
+    null
+  },
+  "usesTime": pyLibMethod("PercentStyle", "usesTime") { self, a -> __lgPercentUsesTime(self) },
+  "validate": pyLibMethod("PercentStyle", "validate") { self, a ->
+    __lgCheckPercent(__lgGet(self, "_fmt"))
+    null
+  },
+  "format": pyLibMethod("PercentStyle", "format") { self, a ->
+    __lgPercentFill(self, __lgBind(a, "PercentStyle.format", 1, ["record"], 1, __lgNoValues)[0])
   },
 })
 
+internal lazy val __lgBraceStyleType : PyType = pyLibClass("StrFormatStyle", "logging", [__lgPercentStyleType], {
+  "default_format": "{message}",
+  "asctime_format": "{asctime}",
+  "asctime_search": "{asctime",
+  "validate": pyLibMethod("StrFormatStyle", "validate") { self, a ->
+    __lgCheckBraces(__lgGet(self, "_fmt"))
+    null
+  },
+  "format": pyLibMethod("StrFormatStyle", "format") { self, a ->
+    __lgBraceFill(self, __lgBind(a, "StrFormatStyle.format", 1, ["record"], 1, __lgNoValues)[0])
+  },
+})
+
+internal lazy val __lgDollarStyleType : PyType = pyLibClass("StringTemplateStyle", "logging", [__lgPercentStyleType], {
+  "default_format": "\${message}",
+  "asctime_format": "\${asctime}",
+  "asctime_search": "\${asctime}",
+  "__init__": pyLibMethod("StringTemplateStyle", "__init__") { self, a ->
+    val fmt = __lgStyleInit(self, a, "StringTemplateStyle")
+    __lgSet(self, "_tpl", pyCall1(pyGetAttr(pyImport("string", 0, pyNoModule), "Template"), fmt))
+    null
+  },
+  "usesTime": pyLibMethod("StringTemplateStyle", "usesTime") { self, a -> __lgDollarUsesTime(self) },
+  "validate": pyLibMethod("StringTemplateStyle", "validate") { self, a ->
+    __lgCheckDollars(__lgGet(self, "_fmt"))
+    null
+  },
+  "format": pyLibMethod("StringTemplateStyle", "format") { self, a ->
+    __lgDollarFill(self, __lgBind(a, "StringTemplateStyle.format", 1, ["record"], 1, __lgNoValues)[0])
+  },
+})
+
+internal fun __lgStyleNames() : string {
+  val styles = __lgModAttr("_STYLES")
+  return pyIterable(styles).map { pyStr(it) }.join(",")
+}
+
 // ---- Formatters ----
 
-internal val __lgStyleDefaults : frozen Map<string, string> = {"%": "%(levelname)s:%(name)s:%(message)s", "{": "{levelname}:{name}:{message}",
-                                                        "$": "\${levelname}:\${name}:\${message}"}.frozen()
-internal val __lgStyleMessage : frozen Map<string, string> = {"%": "%(message)s", "{": "{message}", "$": "\${message}"}.frozen()
-
-// The styles' validate(), as CPython's PercentStyle, StrFormatStyle and StringTemplateStyle have it.
-internal fun __lgValidate(fmt : string, style : string) {
-  if (style == "%") {
-    if (Regex("%\\(\\w+\\)[#0+ -]*(\\*|\\d+)?(\\.(\\*|\\d+))?[diouxefgcrsa%]", setOf(RegexOption.ignoreCase)).find(fmt) == null) {
-      throw pyValueError("Invalid format '$fmt' for '%' style")
-    }
-    return
-  }
-  var fields = 0
-  if (style == "{") {
-    val fieldSpec = Regex("^(\\d+|\\w+)(\\.\\w+|\\[[^]]+\\])*$", setOf(RegexOption.ignoreCase))
-    val fmtSpec = Regex("^(.?[<>=^])?[+ -]?#?0?(\\d+|\\{\\w+\\})?[,_]?(\\.(\\d+|\\{\\w+\\}))?[bcdefgnosx%]?$", setOf(RegexOption.ignoreCase))
-    try {
-      for part in pyIterable(pyCallM1(pyCall0(pyGetAttr(pyImport("string", 0, pyNoModule), "Formatter")), "parse", fmt)) {
-        val p = pyIterable(part)
-        val field = p[1]
-        if (pyTruth(field)) {
-          if (fieldSpec.find(field as string) == null) { throw pyValueError("invalid field name/expression: ${pyRepr(field)}") }
-          fields += 1
-        }
-        if (pyTruth(p[3]) and !("rsa".contains(p[3] as string))) { throw pyValueError("invalid conversion: ${pyRepr(p[3])}") }
-        if (pyTruth(p[2]) and fmtSpec.find(p[2] as string) == null) { throw pyValueError("bad specifier: ${pyRepr(p[2])}") }
-      }
-    } catch (e : PyError) {
-      if (!e.exc.cls.isSubtype(pyValueErrorType)) { throw e }
-      throw pyValueError("invalid format: ${pyStr(e.exc)}")
-    }
-  } else {
-    // string.Template's pattern: $$, $name, ${name}, or a $ followed by neither.
-    val pattern = Regex("\\$(?:(\\$)|([_a-z][_a-z0-9]*)|\\{([_a-z][_a-z0-9]*)\\}|())", setOf(RegexOption.ignoreCase))
-    for m in pattern.findAll(fmt) {
-      if (m.groupValues[2].isNotEmpty() or m.groupValues[3].isNotEmpty()) {
-        fields += 1
-      } else if (m.value == "$") {
-        throw pyValueError("invalid format: bare '$' not allowed")
-      }
-    }
-  }
-  if (fields == 0) { throw pyValueError("invalid format: no fields") }
+internal fun __lgFormatterInit(self : any?, fmt : any?, datefmt : any?, style : any?, validate : any?, defaults : any?) {
+  val styles = __lgModAttr("_STYLES")
+  if (!pyContains(styles, style)) { throw pyValueError("Style must be one of: ${__lgStyleNames()}") }
+  val made = pyCallKw(pyGetItem(pyGetItem(styles, style), 0), [fmt, defaults], ["defaults"])
+  __lgSet(self, "_style", made)
+  if (pyTruth(validate)) { pyCallM0(made, "validate") }
+  __lgSet(self, "_fmt", pyGetAttr(made, "_fmt"))
+  __lgSet(self, "datefmt", datefmt)
 }
 
-internal fun __lgRecordValues(self : any?, record : any?) : any? {
-  val values = pyCallM0(pyGetAttr(record, "__dict__"), "copy")
-  val defaults = pyGetAttr(self, "_defaults")
-  if (pyTruth(defaults)) {
-    val merged = pyCallM0(defaults, "copy")
-    pyCallM1(merged, "update", values)
-    return merged
-  }
-  return values
+internal fun __lgTime() : any? => pyImport("time", 0, pyNoModule)
+
+// formatTime(record, datefmt): the record's time as the converter gives it, in datefmt or the
+// class's default formats.
+internal fun __lgFormatTime(self : any?, record : any?, datefmt : any?) : any? {
+  val ct = pyCall1(pyGetAttr(self, "converter"), __lgGet(record, "created"))
+  val strftime = pyGetAttr(__lgTime(), "strftime")
+  if (pyTruth(datefmt)) { return pyCall2(strftime, datefmt, ct) }
+  val s = pyCall2(strftime, pyGetAttr(self, "default_time_format"), ct)
+  val msec = pyGetAttr(self, "default_msec_format")
+  return pyTruth(msec) ? pyMod(msec, PyTuple([s, __lgGet(record, "msecs")])) : s
 }
+
+// formatException(ei): the traceback as traceback writes it, without its last line end.
+internal fun __lgFormatException(ei : any?) : any? {
+  val parts = pyCallV(pyGetAttr(pyImport("traceback", 0, pyNoModule), "format_exception"), [pyGetItem(ei, 0), pyGetItem(ei, 1), pyGetItem(ei, 2)], null)
+  val text = pyIterable(parts).map { pyStr(it) }.join("")
+  return text.endsWith("\n") ? text[..<(text.size - 1)] : text
+}
+
+// `s` with `more` after it on a line of its own.
+internal fun __lgThenLine(s : any?, more : any?) : any? {
+  if (s is string and more is string) {
+    val t = s as string
+    return (t.endsWith("\n") ? t : t + "\n") + (more as string)
+  }
+  val line = pyEqB(pyGetItem(s, PySlice(-1, null, null)), "\n") ? s : pyAdd(s, "\n")
+  return pyAdd(line, more)
+}
+
+internal fun __lgFormat(self : any?, record : any?) : any? {
+  pySetAttr(record, "message", __lgIsOwn(record, "getMessage", "LogRecord.getMessage") ? __lgMessage(record) : pyCallM0(record, "getMessage"))
+  val usesTime = __lgIsOwn(self, "usesTime", "Formatter.usesTime") ? __lgStyleUsesTime(__lgGet(self, "_style")) : pyTruth(pyCallM0(self, "usesTime"))
+  if (usesTime) {
+    val datefmt = pyGetAttr(self, "datefmt")
+    pySetAttr(record, "asctime", __lgIsOwn(self, "formatTime", "Formatter.formatTime") ? __lgFormatTime(self, record, datefmt)
+                                 : pyCallM2(self, "formatTime", record, datefmt))
+  }
+  var s = __lgIsOwn(self, "formatMessage", "Formatter.formatMessage") ? __lgStyleFill(__lgGet(self, "_style"), record)
+          : pyCallM1(self, "formatMessage", record)
+  if (pyTruth(__lgGet(record, "exc_info")) and !pyTruth(__lgGet(record, "exc_text"))) {
+    pySetAttr(record, "exc_text", pyCallM1(self, "formatException", __lgGet(record, "exc_info")))
+  }
+  val excText = __lgGet(record, "exc_text")
+  if (pyTruth(excText)) { s = __lgThenLine(s, excText) }
+  val stack = __lgGet(record, "stack_info")
+  if (pyTruth(stack)) { s = __lgThenLine(s, pyCallM1(self, "formatStack", stack)) }
+  return s
+}
+
+internal val __lgFormatterParams : frozen List<string> = ["fmt", "datefmt", "style", "validate"].frozen()
 
 internal lazy val __lgFormatterType : PyType = pyLibClass("Formatter", "logging", [pyObjectType], {
-  "converter": pyGetAttr(pyImport("time", 0, pyNoModule), "localtime"),
+  "converter": pyGetAttr(__lgTime(), "localtime"),
   "default_time_format": "%Y-%m-%d %H:%M:%S",
   "default_msec_format": "%s,%03d",
   // Formatter(fmt=None, datefmt=None, style='%', validate=True, *, defaults=None)
   "__init__": pyLibMethod("Formatter", "__init__") { self, a ->
-    val names = ["fmt", "datefmt", "style", "validate"]
-    a.only(names + ["defaults"])
-    fun arg(i : int, otherwise : any?) : any? => i < a.pos.size ? a.pos[i] : a.get(names[i], otherwise)
-    val style = arg(2, "%")
-    if (!(style is string) or !((style as string) in ["%", "{", "$"])) { throw pyValueError("Style must be one of: %,{,$") }
-    val given = arg(0, null)
-    val fmt = given == null ? __lgStyleMessage[style as string]!! : pyStr(given)
-    if (pyTruth(arg(3, true)) and given != null) { __lgValidate(fmt, style as string) }
-    pySetAttr(self, "_fmt", fmt)
-    pySetAttr(self, "_style_char", style)
-    pySetAttr(self, "datefmt", arg(1, null))
-    pySetAttr(self, "_defaults", a.get("defaults", null))
+    val v = __lgBind(a, "Formatter.__init__", 1, __lgFormatterParams, 0, [null, null, "%", true], ["defaults"], [null])
+    __lgFormatterInit(self, v[0], v[1], v[2], v[3], v[4])
     null
   },
   "formatTime": pyLibMethod("Formatter", "formatTime") { self, a ->
-    val record = a.pos[0]
-    val datefmt = a.pos.size > 1 ? a.pos[1] : a.get("datefmt", null)
-    val ct = pyCall1(pyGetAttr(self, "converter"), pyGetAttr(record, "created"))
-    val time = pyImport("time", 0, pyNoModule)
-    if (pyTruth(datefmt)) { return@pyLibMethod pyCall2(pyGetAttr(time, "strftime"), datefmt, ct) }
-    var s = pyCall2(pyGetAttr(time, "strftime"), pyGetAttr(self, "default_time_format"), ct)
-    val msec = pyGetAttr(self, "default_msec_format")
-    if (pyTruth(msec)) { s = pyMod(msec, PyTuple([s, pyGetAttr(record, "msecs")])) }
-    s
+    val v = __lgBind(a, "Formatter.formatTime", 1, ["record", "datefmt"], 1, [null])
+    __lgFormatTime(self, v[0], v[1])
   },
-  "formatException": pyLibMethod("Formatter", "formatException") { self, a -> __lgExcText(a.pos[0]) },
-  "usesTime": pyLibMethod("Formatter", "usesTime") { self, a ->
-    val fmt = pyStr(pyGetAttr(self, "_fmt"))
-    when (pyStr(pyGetAttr(self, "_style_char"))) {
-      "%" -> fmt.contains("%(asctime)")
-      "{" -> fmt.contains("{asctime")
-      else -> fmt.contains("\$asctime") or fmt.contains("\${asctime}")
-    }
+  "formatException": pyLibMethod("Formatter", "formatException") { self, a ->
+    __lgFormatException(__lgBind(a, "Formatter.formatException", 1, ["ei"], 1, __lgNoValues)[0])
   },
+  "usesTime": pyLibMethod("Formatter", "usesTime") { self, a -> __lgStyleUsesTime(__lgGet(self, "_style")) },
   "formatMessage": pyLibMethod("Formatter", "formatMessage") { self, a ->
-    val values = __lgRecordValues(self, a.pos[0])
-    val fmt = pyGetAttr(self, "_fmt")
-    when (pyStr(pyGetAttr(self, "_style_char"))) {
-      "%" -> pyMod(fmt, values)
-      "{" -> pyCallEx(pyGetAttr(fmt, "format"), [], [null, values])
-      else -> pyCallM1(pyCall1(pyGetAttr(pyImport("string", 0, pyNoModule), "Template"), fmt), "substitute", values)
-    }
+    __lgStyleFill(__lgGet(self, "_style"),__lgBind(a, "Formatter.formatMessage", 1, ["record"], 1, __lgNoValues)[0])
   },
-  "formatStack": pyLibMethod("Formatter", "formatStack") { self, a -> a.pos[0] },
-  "format": pyLibMethod("Formatter", "format") { self, a ->
-    val record = a.pos[0]
-    pySetAttr(record, "message", pyCallM0(record, "getMessage"))
-    if (pyTruth(pyCallM0(self, "usesTime"))) { pySetAttr(record, "asctime", pyCallM2(self, "formatTime", record, pyGetAttr(self, "datefmt"))) }
-    var s = pyStr(pyCallM1(self, "formatMessage", record))
-    if (pyTruth(pyGetAttr(record, "exc_info")) and !pyTruth(pyGetAttr(record, "exc_text"))) {
-      pySetAttr(record, "exc_text", pyCallM1(self, "formatException", pyGetAttr(record, "exc_info")))
+  "formatStack": pyLibMethod("Formatter", "formatStack") { self, a -> __lgBind(a, "Formatter.formatStack", 1, ["stack_info"], 1, __lgNoValues)[0] },
+  "format": pyLibMethod("Formatter", "format") { self, a -> __lgFormat(self, __lgBind(a, "Formatter.format", 1, ["record"], 1, __lgNoValues)[0]) },
+})
+
+// BufferingFormatter(linefmt=None): records one after another, a header before and a footer after.
+internal lazy val __lgBufferingFormatterType : PyType = pyLibClass("BufferingFormatter", "logging", [pyObjectType], {
+  "__init__": pyLibMethod("BufferingFormatter", "__init__") { self, a ->
+    val linefmt = __lgBind(a, "BufferingFormatter.__init__", 1, ["linefmt"], 0, [null])[0]
+    __lgSet(self, "linefmt", pyTruth(linefmt) ? linefmt : __lgModAttr("_defaultFormatter"))
+    null
+  },
+  "formatHeader": pyLibMethod("BufferingFormatter", "formatHeader") { self, a -> "" },
+  "formatFooter": pyLibMethod("BufferingFormatter", "formatFooter") { self, a -> "" },
+  "format": pyLibMethod("BufferingFormatter", "format") { self, a ->
+    val records = __lgBind(a, "BufferingFormatter.format", 1, ["records"], 1, __lgNoValues)[0]
+    var rv : any? = ""
+    if (pyLength(records) > 0) {
+      rv = pyAdd(rv, pyCallM1(self, "formatHeader", records))
+      val line = __lgGet(self, "linefmt")
+      for r in pyIterable(records).toList() { rv = pyAdd(rv, pyCallM1(line, "format", r)) }
+      rv = pyAdd(rv, pyCallM1(self, "formatFooter", records))
     }
-    val excText = pyGetAttr(record, "exc_text")
-    if (pyTruth(excText)) {
-      if (!s.endsWith("\n")) { s += "\n" }
-      s += pyStr(excText)
-    }
-    val stack = pyGetAttr(record, "stack_info")
-    if (pyTruth(stack)) {
-      if (!s.endsWith("\n")) { s += "\n" }
-      s += pyStr(pyCallM1(self, "formatStack", stack))
-    }
-    s
+    rv
   },
 })
+
+// ---- A handler's lock ----
+
+// What a handler's lock is: Snippy has one thread, so it only counts how often it is held.
+internal class __PyLoggingLock : PyNative() {
+  var count = 0
+  override view fun pyType() : PyType => __lgLockType
+  override fun call(name : string, a : PyArgs) : any? {
+    return when (name) {
+      "acquire", "__enter__" -> {
+        count += 1
+        true
+      }
+      "release" -> {
+        if (count == 0) { throw pyRuntimeError("cannot release un-acquired lock") }
+        count -= 1
+        null
+      }
+      "__exit__" -> {
+        if (count > 0) { count -= 1 }
+        null
+      }
+      "_is_owned" -> count > 0
+      "__repr__" -> "<${count > 0 ? "locked" : "unlocked"} _thread.RLock object owner=${count > 0 ? 1 : 0} count=$count at ${pyStr(pyMod("0x%x", pyId))}>"
+      else -> throw pyAttributeError("'_thread.RLock' object has no attribute '$name'", this, name)
+    }
+  }
+}
+
+internal lazy val __lgLockType : PyType = pyNativeType("RLock", "_thread", ["acquire", "release", "__enter__", "__exit__", "_is_owned", "__repr__"]) { t, args, kw ->
+  __PyLoggingLock()
+}.also { it.cName = "_thread.RLock" }
 
 // ---- Handlers ----
 
+// Every handler made, for shutdown (as CPython's weak references: a call gives the handler), and
+// those given a name, by their names.
+internal lazy val __lgHandlerList : List<any?> = pyNewList([])
+internal lazy val __lgHandlersByName : PyDict = PyDict()
+
 internal fun __lgHandlerInit(self : any?, level : any?) {
-  pySetAttr(self, "filters", pyNewList([]))
-  pySetAttr(self, "_name", null)
-  pySetAttr(self, "level", __lgCheckLevel(level))
-  pySetAttr(self, "formatter", null)
-  pySetAttr(self, "_closed", false)
+  __lgFiltererInit(self)
+  __lgSet(self, "_name", null)
+  __lgSet(self, "level", __lgCheckLevel(level))
+  __lgSet(self, "formatter", null)
+  __lgSet(self, "_closed", false)
+  __lgHandlerList.add(PyBuiltin("ref", { args, kw -> self }))
+  pyCallM0(self, "createLock")
 }
+
+internal fun __lgSetName(self : any?, name : any?) {
+  val old = __lgGet(self, "_name")
+  if (__lgHandlersByName.has(old)) { __lgHandlersByName.remove(old) }
+  __lgSet(self, "_name", name)
+  if (pyTruth(name)) { __lgHandlersByName.set(name, self) }
+}
+
+// handleError(record): where raiseExceptions is set, the exception being handled reported on
+// sys.stderr with the calls that logged the record, its message and its arguments.
+internal fun __lgHandleError(record : any?) {
+  val err = __lgStderr()
+  if (!__lgRaising() or !pyTruth(err)) { return }
+  val e = pyCurrentException()
+  try {
+    pyCallM1(err, "write", "--- Logging error ---\n")
+    pyCallKw(pyGetAttr(pyImport("traceback", 0, pyNoModule), "print_exception"), [e, err], ["file"])
+    pyCallM1(err, "write", "Call stack:\n")
+    if (e == null) { throw pyAttributeError("'NoneType' object has no attribute '__traceback__'", null, "__traceback__") }
+    val lines = pyTracebackLines(__lgCodeFrames())
+    if (lines.isNotEmpty()) {
+      pyCallM1(err, "write", lines.join("\n") + "\n")
+    } else {
+      pyCallM1(err, "write", "Logged from file ${pyStr(__lgGet(record, "filename"))}, line ${pyStr(__lgGet(record, "lineno"))}\n")
+    }
+    var text : string? = null
+    try {
+      text = pyStr(pyMod("Message: %r\nArguments: %s\n", PyTuple([__lgGet(record, "msg"), __lgGet(record, "args")])))
+    } catch (t : Throwable) {
+      val x = pyCaught(t)
+      if (x.cls.isSubtype(pyRecursionErrorType) or !x.cls.isSubtype(pyExceptionType)) { throw __lgAgain(t, x) }
+    }
+    pyCallM1(err, "write", text ?: "Unable to print the message and arguments - possible formatting error.\nUse the traceback above to help find the error.\n")
+  } catch (t : Throwable) {
+    val x = pyCaught(t)
+    if (!x.cls.isSubtype(pyOSErrorType)) { throw __lgAgain(t, x) }
+  }
+}
+
+// A handler's emit gone wrong: handleError called while the exception is being handled (as an
+// except block would), a RecursionError passed on.
+internal fun __lgEmitFailed(self : any?, record : any?, t : Throwable) {
+  val e = pyCaught(t)
+  if (e.cls.isSubtype(pyRecursionErrorType) or !e.cls.isSubtype(pyExceptionType)) { throw __lgAgain(t, e) }
+  pyHandling(e)
+  try {
+    pyCallM1(self, "handleError", record)
+  } finally {
+    pyHandled()
+  }
+}
+
+internal fun __lgLevelText(level : any?) : string => pyStr(__lgLevelName(level))
 
 internal lazy val __lgHandlerType : PyType = pyLibClass("Handler", "logging", [__lgFiltererType], {
   "__init__": pyLibMethod("Handler", "__init__") { self, a ->
-    a.only(["level"])
-    __lgHandlerInit(self, a.pos.isNotEmpty() ? a.pos[0] : a.get("level", 0))
+    __lgHandlerInit(self, __lgBind(a, "Handler.__init__", 1, ["level"], 0, [0])[0])
     null
   },
-  "get_name": pyLibMethod("Handler", "get_name") { self, a -> pyGetAttr(self, "_name") },
-  "set_name": pyLibMethod("Handler", "set_name") { self, a -> pySetAttr(self, "_name", a.pos[0]); null },
-  "name": PyProperty(PyBuiltin("name", { args, kw -> pyGetAttr(args[0], "_name") }), PyBuiltin("name", { args, kw -> pySetAttr(args[0], "_name", args[1]); null }), null, null),
-  "createLock": pyLibMethod("Handler", "createLock") { self, a -> null },
-  "acquire": pyLibMethod("Handler", "acquire") { self, a -> null },
-  "release": pyLibMethod("Handler", "release") { self, a -> null },
-  "setLevel": pyLibMethod("Handler", "setLevel") { self, a -> pySetAttr(self, "level", __lgCheckLevel(a.pos[0])); null },
-  "format": pyLibMethod("Handler", "format") { self, a ->
-    val f = pyGetAttr(self, "formatter")
-    pyCallM1(f != null ? f : __lgGet("_defaultFormatter"), "format", a.pos[0])
+  "get_name": pyLibMethod("Handler", "get_name") { self, a -> __lgGet(self, "_name") },
+  "set_name": pyLibMethod("Handler", "set_name") { self, a ->
+    __lgSetName(self, __lgBind(a, "Handler.set_name", 1, ["name"], 1, __lgNoValues)[0])
+    null
   },
+  "name": PyProperty(PyBuiltin("name", { args, kw -> pyCallM0(args[0], "get_name") }),
+                     PyBuiltin("name", { args, kw -> pyCallM1(args[0], "set_name", args[1]); null }), null, null),
+  "createLock": pyLibMethod("Handler", "createLock") { self, a ->
+    __lgSet(self, "lock", __PyLoggingLock())
+    null
+  },
+  "acquire": pyLibMethod("Handler", "acquire") { self, a ->
+    val lock = pyGetAttrOr(self, "lock", null)
+    if (pyTruth(lock)) { pyCallM0(lock, "acquire") }
+    null
+  },
+  "release": pyLibMethod("Handler", "release") { self, a ->
+    val lock = pyGetAttrOr(self, "lock", null)
+    if (pyTruth(lock)) { pyCallM0(lock, "release") }
+    null
+  },
+  "setLevel": pyLibMethod("Handler", "setLevel") { self, a ->
+    __lgSet(self, "level", __lgCheckLevel(__lgBind(a, "Handler.setLevel", 1, ["level"], 1, __lgNoValues)[0]))
+    null
+  },
+  "format": pyLibMethod("Handler", "format") { self, a -> __lgHandlerFormat(self, __lgBind(a, "Handler.format", 1, ["record"], 1, __lgNoValues)[0]) },
   "emit": pyLibMethod("Handler", "emit") { self, a -> throw pyError(pyNotImplementedErrorType, "emit must be implemented by Handler subclasses") },
-  "handle": pyLibMethod("Handler", "handle") { self, a ->
-    var record = a.pos[0]
-    val rv = pyCallM1(self, "filter", record)
-    if (pyIsInstanceB(rv, __lgRecordType)) { record = rv }
-    if (pyTruth(rv)) { pyCallM1(self, "emit", record) }
-    rv
-  },
-  "setFormatter": pyLibMethod("Handler", "setFormatter") { self, a -> pySetAttr(self, "formatter", a.pos[0]); null },
-  "flush": pyLibMethod("Handler", "flush") { self, a -> null },
-  "close": pyLibMethod("Handler", "close") { self, a -> pySetAttr(self, "_closed", true); null },
-  "handleError": pyLibMethod("Handler", "handleError") { self, a ->
-    val e = pyCurrentException()
-    if (pyTruth(__lgGet("raiseExceptions")) and e != null) {
-      val err = pyGetAttr(pyImport("sys", 0, pyNoModule), "stderr")
-      val record = a.pos[0]
-      pyCallM1(err, "write", "--- Logging error ---\n" + pyFormatException(e as PyExc, []).join("\n") + "\n" +
-               "Message: ${pyRepr(pyGetAttr(record, "msg"))}\nArguments: ${pyStr(pyGetAttr(record, "args"))}\n")
-    }
+  "handle": pyLibMethod("Handler", "handle") { self, a -> __lgHandlerHandle(self, __lgBind(a, "Handler.handle", 1, ["record"], 1, __lgNoValues)[0]) },
+  "setFormatter": pyLibMethod("Handler", "setFormatter") { self, a ->
+    __lgSet(self, "formatter", __lgBind(a, "Handler.setFormatter", 1, ["fmt"], 1, __lgNoValues)[0])
     null
   },
-  "__repr__": pyLibMethod("Handler", "__repr__") { self, a ->
-    "<${pyTypeOf(self).name} (${pyStr(__lgLevelName(pyGetAttr(self, "level")))})>"
+  "flush": pyLibMethod("Handler", "flush") { self, a -> null },
+  "close": pyLibMethod("Handler", "close") { self, a ->
+    __lgSet(self, "_closed", true)
+    val name = __lgGet(self, "_name")
+    if (pyTruth(name) and __lgHandlersByName.has(name)) { __lgHandlersByName.remove(name) }
+    null
   },
+  "handleError": pyLibMethod("Handler", "handleError") { self, a ->
+    __lgHandleError(__lgBind(a, "Handler.handleError", 1, ["record"], 1, __lgNoValues)[0])
+    null
+  },
+  "__repr__": pyLibMethod("Handler", "__repr__") { self, a -> "<${__lgTypeName(self)} (${__lgLevelText(__lgGet(self, "level"))})>" },
 })
+
+internal fun __lgAlias() : PyClassMethod => PyClassMethod(PyBuiltin("__class_getitem__", { args, kw -> PyGenericAlias(args[0], args[1]) }))
+
+internal fun __lgFlushStream(self : any?) {
+  val stream = pyGetAttr(self, "stream")
+  if (pyTruth(stream)) {
+    val flush = pyGetAttrOr(stream, "flush", pyUnbound)
+    if (flush !== pyUnbound) { pyCall0(flush) }
+  }
+}
+
+// Handler.format(record): by the handler's formatter, or the module's default one.
+internal fun __lgHandlerFormat(self : any?, record : any?) : any? {
+  var f = __lgGet(self, "formatter")
+  if (!pyTruth(f)) { f = __lgModAttr("_defaultFormatter") }
+  return __lgIsOwn(f, "format", "Formatter.format") ? __lgFormat(f, record) : pyCallM1(f, "format", record)
+}
+
+// Handler.handle(record): emitted, with the handler's lock held, where its filters let it through;
+// what the filters gave back.
+internal fun __lgHandlerHandle(self : any?, given : any?) : any? {
+  var record = given
+  var rv : any? = record
+  val filters = __lgGet(self, "filters")
+  if (!(filters is List<any?> and (filters as List<any?>).isEmpty() and __lgIsOwn(self, "filter", "Filterer.filter"))) {
+    rv = pyCallM1(self, "filter", record)
+    if (pyIsInstance(rv, __lgRecordType)) { record = rv }
+  }
+  if (pyTruth(rv)) {
+    val lock = pyGetAttrOr(self, "lock", null)
+    if (lock is __PyLoggingLock) { (lock as __PyLoggingLock).count += 1 }
+    try {
+      pyCallM1(self, "emit", record)
+    } finally {
+      if (lock is __PyLoggingLock and (lock as __PyLoggingLock).count > 0) { (lock as __PyLoggingLock).count -= 1 }
+    }
+  }
+  return rv
+}
+
+internal fun __lgHandleBy(h : any?, record : any?) {
+  if (__lgIsOwn(h, "handle", "Handler.handle")) { __lgHandlerHandle(h, record) } else { __lgHandleBy(h, record) }
+}
+
+internal fun __lgStreamEmit(
+self : any?, record : any?) {
+  try {
+    val msg = __lgIsOwn(self, "format", "Handler.format") ? __lgHandlerFormat(self, record) : pyCallM1(self, "format", record)
+    val stream = pyGetAttr(self, "stream")
+    pyCallM1(stream, "write", pyAdd(msg, pyGetAttr(self, "terminator")))
+    if (__lgIsOwn(self, "flush", "StreamHandler.flush")) { __lgFlushStream(self) } else { pyCallM0(self, "flush") }
+  } catch (t : Throwable) {
+    __lgEmitFailed(self, record, t)
+  }
+}
 
 internal lazy val __lgStreamHandlerType : PyType = pyLibClass("StreamHandler", "logging", [__lgHandlerType], {
   "terminator": "\n",
   "__init__": pyLibMethod("StreamHandler", "__init__") { self, a ->
-    a.only(["stream"])
+    val stream = __lgBind(a, "StreamHandler.__init__", 1, ["stream"], 0, [null])[0]
     __lgHandlerInit(self, 0)
-    val stream = a.pos.isNotEmpty() ? a.pos[0] : a.get("stream", null)
-    pySetAttr(self, "stream", stream == null ? pyGetAttr(pyImport("sys", 0, pyNoModule), "stderr") : stream)
+    __lgSet(self, "stream", stream == null ? __lgStderr() : stream)
     null
   },
   "flush": pyLibMethod("StreamHandler", "flush") { self, a ->
-    val stream = pyGetAttr(self, "stream")
-    if (stream != null and pyTruth(pyHasAttr(stream, "flush"))) { pyCallM0(stream, "flush") }
+    __lgFlushStream(self)
     null
   },
   "emit": pyLibMethod("StreamHandler", "emit") { self, a ->
-    val record = a.pos[0]
-    try {
-      val msg = pyStr(pyCallM1(self, "format", record))
-      pyCallM1(pyGetAttr(self, "stream"), "write", msg + pyStr(pyGetAttr(self, "terminator")))
-      pyCallM0(self, "flush")
-    } catch (e : PyError) {
-      if (e.exc.cls.isSubtype(pyRecursionErrorType)) { throw e }
-      pyCallM1(self, "handleError", record)
-    }
+    __lgStreamEmit(self, __lgBind(a, "StreamHandler.emit", 1, ["record"], 1, __lgNoValues)[0])
     null
   },
+  // setStream(stream): the stream changed (the old one flushed first), the old one given back;
+  // None where it is the same one.
   "setStream": pyLibMethod("StreamHandler", "setStream") { self, a ->
+    val stream = __lgBind(a, "StreamHandler.setStream", 1, ["stream"], 1, __lgNoValues)[0]
     val old = pyGetAttr(self, "stream")
-    if (a.pos[0] === old) { return@pyLibMethod null }
+    if (stream === old) { return@pyLibMethod null }
     pyCallM0(self, "flush")
-    pySetAttr(self, "stream", a.pos[0])
+    __lgSet(self, "stream", stream)
     old
   },
   "__repr__": pyLibMethod("StreamHandler", "__repr__") { self, a ->
     var name = pyStr(pyGetAttrOr(pyGetAttr(self, "stream"), "name", ""))
     if (name.isNotEmpty()) { name += " " }
-    "<${pyTypeOf(self).name} $name(${pyStr(__lgLevelName(pyGetAttr(self, "level")))})>"
+    "<${__lgTypeName(self)} $name(${__lgLevelText(__lgGet(self, "level"))})>"
   },
+  "__class_getitem__": __lgAlias(),
 })
+
+internal val __lgFileParams : frozen List<string> = ["filename", "mode", "encoding", "delay", "errors"].frozen()
+
+internal fun __lgOpenFile(self : any?) : any? {
+  var encoding = __lgGet(self, "encoding")
+  // "locale", as io.text_encoding names the default, is the default encoding where Snippy opens it.
+  if (pyEqB(encoding, "locale")) { encoding = null }
+  return pyCallKw(pyBuiltin("open"), [__lgGet(self, "baseFilename"), __lgGet(self, "mode"), encoding, __lgGet(self, "errors")], ["encoding", "errors"])
+}
 
 internal lazy val __lgFileHandlerType : PyType = pyLibClass("FileHandler", "logging", [__lgStreamHandlerType], {
   // FileHandler(filename, mode='a', encoding=None, delay=False, errors=None)
   "__init__": pyLibMethod("FileHandler", "__init__") { self, a ->
-    val names = ["filename", "mode", "encoding", "delay", "errors"]
-    a.only(names)
-    fun arg(i : int, otherwise : any?) : any? => i < a.pos.size ? a.pos[i] : a.get(names[i], otherwise)
-    val filename = pyCall1(pyGetAttr(pyImport("os", 0, pyNoModule), "fspath"), arg(0, null))
-    val path = pyCall1(pyGetAttr(pyImport("os.path", 0, pyNoModule), "abspath"), filename)
-    pySetAttr(self, "baseFilename", path)
-    pySetAttr(self, "mode", arg(1, "a"))
-    pySetAttr(self, "encoding", arg(2, null))
-    pySetAttr(self, "errors", arg(4, null))
-    pySetAttr(self, "delay", arg(3, false))
+    val v = __lgBind(a, "FileHandler.__init__", 1, __lgFileParams, 1, ["a", null, false, null])
+    val os = pyImport("os", 0, pyNoModule)
+    val filename = pyCall1(pyGetAttr(os, "fspath"), v[0])
+    __lgSet(self, "baseFilename", pyCall1(pyGetAttr(pyImport("os.path", 0, pyNoModule), "abspath"), filename))
+    val mode = v[1]
+    __lgSet(self, "mode", mode)
+    var encoding = v[2]
+    if (!pyContains(mode, "b") and encoding == null) { encoding = "locale" }
+    __lgSet(self, "encoding", encoding)
+    __lgSet(self, "errors", v[4])
+    __lgSet(self, "delay", v[3])
     __lgHandlerInit(self, 0)
-    pySetAttr(self, "stream", pyTruth(arg(3, false)) ? null : pyCallM0(self, "_open"))
+    __lgSet(self, "stream", pyTruth(v[3]) ? null : __lgOpenFile(self))
     null
   },
-  "_open": pyLibMethod("FileHandler", "_open") { self, a ->
-    pyCallKw(pyBuiltin("open"), [pyGetAttr(self, "baseFilename"), pyGetAttr(self, "mode"), pyGetAttr(self, "encoding"), pyGetAttr(self, "errors")],
-             ["encoding", "errors"])
-  },
+  "_open": pyLibMethod("FileHandler", "_open") { self, a -> __lgOpenFile(self) },
+  // emit: the file opened first where it was put off (delay) or closed, unless it was closed
+  // after being written from its start ("w").
   "emit": pyLibMethod("FileHandler", "emit") { self, a ->
-    if (pyGetAttr(self, "stream") == null and !pyTruth(pyGetAttr(self, "_closed"))) { pySetAttr(self, "stream", pyCallM0(self, "_open")) }
-    if (pyGetAttr(self, "stream") != null) { pyCall2(pyGetAttr(__lgStreamHandlerType, "emit"), self, a.pos[0]) }
+    val record = __lgBind(a, "FileHandler.emit", 1, ["record"], 1, __lgNoValues)[0]
+    if (pyGetAttr(self, "stream") == null) {
+      if (!pyEqB(__lgGet(self, "mode"), "w") or !pyTruth(__lgGet(self, "_closed"))) { __lgSet(self, "stream", pyCallM0(self, "_open")) }
+    }
+    if (pyTruth(pyGetAttr(self, "stream"))) { __lgStreamEmit(self, record) }
     null
   },
   "close": pyLibMethod("FileHandler", "close") { self, a ->
-    val stream = pyGetAttr(self, "stream")
-    if (stream != null) {
-      pyCallM0(self, "flush")
-      pyCallM0(stream, "close")
-      pySetAttr(self, "stream", null)
+    try {
+      val stream = pyGetAttr(self, "stream")
+      if (pyTruth(stream)) {
+        try {
+          pyCallM0(self, "flush")
+        } finally {
+          __lgSet(self, "stream", null)
+          val close = pyGetAttrOr(stream, "close", pyUnbound)
+          if (close !== pyUnbound) { pyCall0(close) }
+        }
+      }
+    } finally {
+      pyCall1(__lgHandlerType.lookup("close"), self)
     }
-    pySetAttr(self, "_closed", true)
     null
   },
   "__repr__": pyLibMethod("FileHandler", "__repr__") { self, a ->
-    "<${pyTypeOf(self).name} ${pyStr(pyGetAttr(self, "baseFilename"))} (${pyStr(__lgLevelName(pyGetAttr(self, "level")))})>"
+    "<${__lgTypeName(self)} ${pyStr(__lgGet(self, "baseFilename"))} (${__lgLevelText(__lgGet(self, "level"))})>"
   },
 })
 
 internal lazy val __lgNullHandlerType : PyType = pyLibClass("NullHandler", "logging", [__lgHandlerType], {
   "handle": pyLibMethod("NullHandler", "handle") { self, a -> null },
   "emit": pyLibMethod("NullHandler", "emit") { self, a -> null },
-  "createLock": pyLibMethod("NullHandler", "createLock") { self, a -> null },
-})
-
-// The last resort: what a record no handler took is written by, to sys.stderr as it is then.
-internal lazy val __lgStderrHandlerType : PyType = pyLibClass("_StderrHandler", "logging", [__lgStreamHandlerType], {
-  "__init__": pyLibMethod("_StderrHandler", "__init__") { self, a ->
-    __lgHandlerInit(self, a.pos.isNotEmpty() ? a.pos[0] : a.get("level", 0))
+  "createLock": pyLibMethod("NullHandler", "createLock") { self, a ->
+    __lgSet(self, "lock", null)
     null
   },
-  "stream": PyProperty(PyBuiltin("stream", { args, kw -> pyGetAttr(pyImport("sys", 0, pyNoModule), "stderr") }), null, null, null),
+})
+
+// The last resort: writes what no handler took to sys.stderr as it is at the time.
+internal lazy val __lgStderrHandlerType : PyType = pyLibClass("_StderrHandler", "logging", [__lgStreamHandlerType], {
+  "__init__": pyLibMethod("_StderrHandler", "__init__") { self, a ->
+    __lgHandlerInit(self, __lgBind(a, "_StderrHandler.__init__", 1, ["level"], 0, [0])[0])
+    null
+  },
+  "stream": PyProperty(PyBuiltin("stream", { args, kw -> __lgStderr() }), null, null, null),
+})
+
+// ---- The tree of loggers ----
+
+// PlaceHolder: stands in the manager's table for a name with loggers below it but none of its own
+// yet; loggerMap holds those loggers.
+internal lazy val __lgPlaceHolderType : PyType = pyLibClass("PlaceHolder", "logging", [pyObjectType], {
+  "__init__": pyLibMethod("PlaceHolder", "__init__") { self, a ->
+    val d = PyDict()
+    d.set(__lgBind(a, "PlaceHolder.__init__", 1, ["alogger"], 1, __lgNoValues)[0], null)
+    __lgSet(self, "loggerMap", d)
+    null
+  },
+  "append": pyLibMethod("PlaceHolder", "append") { self, a ->
+    val lg = __lgBind(a, "PlaceHolder.append", 1, ["alogger"], 1, __lgNoValues)[0]
+    val d = __lgGet(self, "loggerMap")
+    if (!pyContains(d, lg)) { pySetItem(d, lg, null) }
+    null
+  },
+})
+
+// A new logger hung in the tree: below the nearest logger above it (by the dotted parts of its
+// name), or the root; each name between them given a PlaceHolder that lists it. (Looking up from
+// a dot, the place just before it is passed over: "a..b" looks for "a." alone.)
+internal fun __lgHangUp(manager : any?, lg : any?) {
+  val table = __lgGet(manager, "loggerDict")
+  val name = pyStr(__lgGet(lg, "name"))
+  var parent : any? = null
+  var cut = name.lastIndexOf(".")
+  while (cut > 0 and parent == null) {
+    val above = name[..<cut]
+    if (!pyContains(table, above)) {
+      pySetItem(table, above, pyCall1(__lgPlaceHolderType, lg))
+    } else {
+      val found = pyGetItem(table, above)
+      if (pyIsInstance(found, __lgLoggerType)) { parent = found } else { pyCallM1(found, "append", lg) }
+    }
+    var j = cut - 2
+    while (j >= 0 and name[j] != '.') { j -= 1 }
+    cut = j
+  }
+  __lgSet(lg, "parent", parent ?: __lgGet(manager, "root"))
+}
+
+// A logger made where a PlaceHolder stood: those listed below it whose parent is not already
+// within it (by name) hang from it now.
+internal fun __lgHangDown(placeholder : any?, lg : any?) {
+  val name = pyStr(__lgGet(lg, "name"))
+  for child in pyIterable(pyCallM0(__lgGet(placeholder, "loggerMap"), "keys")).toList() {
+    val parent = __lgGet(child, "parent")
+    if (!pyStr(__lgGet(parent, "name")).startsWith(name)) { __lgSet(child, "parent", lg) }
+  }
+}
+
+// Every logger's cache of which levels it is enabled for, emptied (a level changed).
+internal fun __lgClearCaches(manager : any?) {
+  for lg in pyIterable(pyCallM0(__lgGet(manager, "loggerDict"), "values")).toList() {
+    if (pyIsInstance(lg, __lgLoggerType)) { pyCallM0(__lgGet(lg, "_cache"), "clear") }
+  }
+  pyCallM0(__lgGet(__lgGet(manager, "root"), "_cache"), "clear")
+}
+
+internal fun __lgManagerGetLogger(manager : any?, name : any?) : any? {
+  if (!(name is string)) { throw pyTypeError("A logger name must be a string") }
+  val table = __lgGet(manager, "loggerDict")
+  val had = table is PyDict ? (table as PyDict).get(name, pyUnbound) : (pyContains(table, name) ? pyGetItem(table, name) : pyUnbound)
+  if (had !== pyUnbound and !pyIsInstance(had, __lgPlaceHolderType)) { return had }
+  val own = __lgGet(manager, "loggerClass")
+  val lg = pyCall1(pyTruth(own) ? own : __lgModAttr("_loggerClass"), name)
+  __lgSet(lg, "manager", manager)
+  pySetItem(table, name, lg)
+  if (had !== pyUnbound) { __lgHangDown(had, lg) }
+  __lgHangUp(manager, lg)
+  return lg
+}
+
+internal fun __lgCheckLoggerClass(klass : any?) {
+  if (klass !== __lgLoggerType and !pyTruth(pyCall2(pyBuiltin("issubclass"), klass, __lgLoggerType))) {
+    throw pyTypeError("logger not derived from logging.Logger: ${pyStr(pyGetAttr(klass, "__name__"))}")
+  }
+}
+
+internal lazy val __lgManagerType : PyType = pyLibClass("Manager", "logging", [pyObjectType], {
+  "__init__": pyLibMethod("Manager", "__init__") { self, a ->
+    __lgSet(self, "root", __lgBind(a, "Manager.__init__", 1, ["rootnode"], 1, __lgNoValues)[0])
+    __lgSet(self, "disable", 0)
+    __lgSet(self, "emittedNoHandlerWarning", false)
+    __lgSet(self, "loggerDict", PyDict())
+    __lgSet(self, "loggerClass", null)
+    __lgSet(self, "logRecordFactory", null)
+    null
+  },
+  // disable: the level at and below which nothing is logged, kept as _disable.
+  "disable": PyProperty(PyBuiltin("disable", { args, kw -> __lgGet(args[0], "_disable") }),
+                        PyBuiltin("disable", { args, kw -> __lgSet(args[0], "_disable", __lgCheckLevel(args[1])); null }), null, null),
+  "getLogger": pyLibMethod("Manager", "getLogger") { self, a ->
+    __lgManagerGetLogger(self, __lgBind(a, "Manager.getLogger", 1, ["name"], 1, __lgNoValues)[0])
+  },
+  "setLoggerClass": pyLibMethod("Manager", "setLoggerClass") { self, a ->
+    val klass = __lgBind(a, "Manager.setLoggerClass", 1, ["klass"], 1, __lgNoValues)[0]
+    __lgCheckLoggerClass(klass)
+    __lgSet(self, "loggerClass", klass)
+    null
+  },
+  "setLogRecordFactory": pyLibMethod("Manager", "setLogRecordFactory") { self, a ->
+    __lgSet(self, "logRecordFactory", __lgBind(a, "Manager.setLogRecordFactory", 1, ["factory"], 1, __lgNoValues)[0])
+    null
+  },
 })
 
 // ---- Loggers ----
 
 internal fun __lgLoggerInit(self : any?, name : any?, level : any?) {
-  pySetAttr(self, "filters", pyNewList([]))
-  pySetAttr(self, "name", name)
-  pySetAttr(self, "level", __lgCheckLevel(level))
-  pySetAttr(self, "parent", null)
-  pySetAttr(self, "propagate", true)
-  pySetAttr(self, "handlers", pyNewList([]))
-  pySetAttr(self, "disabled", false)
-  pySetAttr(self, "_cache", PyDict())
+  __lgFiltererInit(self)
+  __lgSet(self, "name", name)
+  __lgSet(self, "level", __lgCheckLevel(level))
+  __lgSet(self, "parent", null)
+  __lgSet(self, "propagate", true)
+  __lgSet(self, "handlers", pyNewList([]))
+  __lgSet(self, "disabled", false)
+  __lgSet(self, "_cache", PyDict())
 }
 
-internal fun __lgEffective(logger : any?) : any? {
-  var l = logger
-  while (l != null) {
-    val level = pyGetAttr(l, "level")
+// The level a logger logs at: its own, or the nearest set above it.
+internal fun __lgEffectiveLevel(logger : any?) : any? {
+  var lg = logger
+  while (pyTruth(lg)) {
+    val level = __lgGet(lg, "level")
     if (pyTruth(level)) { return level }
-    l = pyGetAttr(l, "parent")
+    lg = __lgGet(lg, "parent")
   }
   return 0
 }
 
-internal fun __lgEnabled(logger : any?, level : any?) : bool {
-  if (pyTruth(pyGetAttr(logger, "disabled"))) { return false }
-  if (pyGeB(pyGetAttr(pyGetAttr(logger, "manager"), "disable"), level)) { return false }
-  return pyGeB(level, __lgEffective(logger))
+internal fun __lgIsEnabledFor(self : any?, level : any?) : bool {
+  if (pyTruth(__lgGet(self, "disabled"))) { return false }
+  val cache = __lgGet(self, "_cache")
+  if (cache is PyDict) {
+    val known = (cache as PyDict).get(level, pyUnbound)
+    if (known !== pyUnbound) { return pyTruth(known) }
+  } else if (pyContains(cache, level)) {
+    return pyTruth(pyGetItem(cache, level))
+  }
+  val enabled = pyGeB(pyGetAttr(__lgGet(self, "manager"), "disable"), level) ? false : pyGeB(level, pyCallM0(self, "getEffectiveLevel"))
+  pySetItem(cache, level, enabled)
+  return enabled
 }
 
-// Logger._log: the caller found, a record made, and handled.
-internal fun __lgLog(self : any?, level : any?, msg : any?, args : view List<any?>, kw : view Map<string, any?>) {
-  for k in kw.keys {
-    if (!(k in ["exc_info", "extra", "stack_info", "stacklevel"])) { throw pyTypeError("Logger._log() got an unexpected keyword argument '$k'") }
-  }
-  var excInfo : any? = kw["exc_info", default = null]
-  val extra = kw["extra", default = null]
-  val stackInfo = pyTruth(kw["stack_info", default = false])
-  val stacklevel = pyIndex(kw["stacklevel", default = 1])
-  val callers = __lgCallers()
-  val at = Math.max(stacklevel, 1) - 1
-  val where = at < callers.size ? callers[at] : (callers.isNotEmpty() ? callers[callers.size - 1] : Triple("(unknown file)", 0, "(unknown function)"))
-  if (pyTruth(excInfo)) {
-    if (pyIsInstanceB(excInfo, pyBaseExceptionType)) {
-      excInfo = PyTuple([pyTypeOf(excInfo), excInfo, pyGetAttrOr(excInfo, "__traceback__", null)])
-    } else if (!(excInfo is PyTuple)) {
-      excInfo = pyCall0(pyGetAttr(pyImport("sys", 0, pyNoModule), "exc_info"))
+// Whether a logger of the module's own classes (not a program's subclass, whose methods may be
+// its own) can be logged through without asking its methods.
+internal fun __lgPlainLogger(o : any?) : bool => o is PyObject and ((o as PyObject).cls === __lgLoggerType or (o as PyObject).cls === __lgRootLoggerType)
+
+internal fun __lgEnabled(self : any?, level : any?) : bool =>
+  __lgPlainLogger(self) ? __lgIsEnabledFor(self, level) : pyTruth(pyCallM1(self, "isEnabledFor", level))
+
+internal val __lgLogParams : frozen List<string> = ["level", "msg", "args", "exc_info", "extra", "stack_info", "stacklevel"].frozen()
+internal val __lgLogKeywords : frozen List<string> = ["exc_info", "extra", "stack_info", "stacklevel"].frozen()
+
+// _log(level, msg, args, exc_info=None, extra=None, stack_info=False, stacklevel=1): where it was
+// called from found, exc_info made a (type, value, traceback), and a record made and handled.
+internal fun __lgLog(self : any?, level : any?, msg : any?, args : any?, kw : view Map<string, any?>) {
+  var excInfo : any? = null
+  var extra : any? = null
+  var stackInfo : any? = false
+  var stacklevel : any? = 1
+  for (k, v) in kw {
+    when (k) {
+      "exc_info" -> { excInfo = v }
+      "extra" -> { extra = v }
+      "stack_info" -> { stackInfo = v }
+      "stacklevel" -> { stacklevel = v }
+      "self", "level", "msg", "args" -> throw pyTypeError("Logger._log() got multiple values for argument '$k'")
+      else -> throw pyTypeError("Logger._log() got an unexpected keyword argument '$k'" + pyDidYouMean(["self"] + __lgLogParams, k))
     }
   }
-  val sinfo = stackInfo ? __lgStackText() : null
-  val record = pyCallV(pyGetAttr(self, "makeRecord"), [pyGetAttr(self, "name"), level, where.first, where.second, msg, PyTuple(args), excInfo,
-                                                         where.third, extra, sinfo], null)
-  pyCallM1(self, "handle", record)
+  val plain = __lgPlainLogger(self)
+  val where = pyIterable(plain ? __lgFindCaller(stackInfo, stacklevel) : pyCallM2(self, "findCaller", stackInfo, stacklevel))
+  if (pyTruth(excInfo)) {
+    if (pyIsInstance(excInfo, pyBaseExceptionType)) {
+      excInfo = PyTuple([pyTypeOf(excInfo), excInfo, pyGetAttr(excInfo, "__traceback__")])
+    } else if (!(excInfo is PyTuple)) {
+      excInfo = __lgExcInfo()
+    }
+  }
+  val values : List<any?> = [__lgGet(self, "name"), level, where[0], where[1], msg, args, excInfo, where[2], extra, where[3]]
+  val record = __lgIsOwn(self, "makeRecord", "Logger.makeRecord") ? __lgMakeRecord(values) : pyCallV(pyGetAttr(self, "makeRecord"), values, null)
+  if (plain) { __lgHandle(self, record) } else { pyCallM1(self, "handle", record) }
 }
 
-internal fun __lgLevelMethod(name : string, level : int) : PyBuiltin => PyBuiltin(name, { args, kw ->
-  val a = PyArgs(args, kw, "$name()")
-  val self = a.pos[0]
-  if (a.pos.size < 2) { throw pyTypeError("Logger.$name() missing 1 required positional argument: 'msg'") }
-  if (name == "warn") {
-    pyCallV(pyGetAttr(pyImport("warnings", 0, pyNoModule), "warn"), ["The 'warn' method is deprecated, use 'warning' instead", pyDeprecationWarningType, 2], null)
+// sys.exc_info(): the exception being handled as (type, value, traceback), or three Nones.
+internal fun __lgExcInfo() : PyTuple {
+  val e = pyCurrentException()
+  if (e == null) { return PyTuple([null, null, null]) }
+  return PyTuple([pyTypeOf(e), e, pyGetAttr(e, "__traceback__")])
+}
+
+// A call of a level method: (msg, args, keywords) after the logger, msg given by position or name.
+internal fun __lgLevelCall(a : view PyArgs, fname : string, names : view List<string>) : List<any?> {
+  val need = names.size
+  val out : List<any?> = []
+  val missing : List<string> = []
+  for (i, n) in names.withIndex() {
+    if (i < a.pos.size) {
+      if (a.has(n)) { throw pyTypeError("$fname() got multiple values for argument '$n'") }
+      out.add(a.pos[i])
+    } else if (a.has(n)) {
+      out.add(a.get(n, null))
+    } else {
+      missing.add("'$n'")
+      out.add(null)
+    }
   }
-  if (__lgEnabled(self, level)) {
-    val kwMap : Map<string, any?> = {:}
-    for (k, v) in a.kw { kwMap[k] = v }
-    if (name == "exception" and !a.has("exc_info")) { kwMap["exc_info"] = true }
-    __lgLog(self, level, a.pos[1], a.pos[2..], kwMap)
+  if (missing.isNotEmpty()) {
+    throw pyTypeError("$fname() missing ${missing.size} required positional argument${missing.size == 1 ? "" : "s"}: ${missing.join(" and ")}")
   }
+  out.add(PyTuple(a.pos.size > need ? a.pos[need..].toList() : []))
+  val kw : Map<string, any?> = {:}
+  for (k, v) in a.kw { if (!(k in names)) { kw[k] = v } }
+  out.add(kw)
+  return out
+}
+
+internal fun __lgLogAt(self : any?, level : any?, msg : any?, args : any?, kw : view Map<string, any?>) {
+  if (__lgPlainLogger(self)) {
+    __lgLog(self, level, msg, args, kw)
+    return
+  }
+  val values : List<any?> = [level, msg, args]
+  val names : List<string> = []
+  for (k, v) in kw {
+    names.add(k)
+    values.add(v)
+  }
+  pyCallV(pyGetAttr(self, "_log"), values, names.isEmpty() ? null : names)
+}
+
+internal val __lgNoKeywords : frozen Map<string, any?> = {:}.frozen()
+internal val __lgMsgName : frozen List<string> = ["msg"].frozen()
+internal val __lgLevelMsgNames : frozen List<string> = ["level", "msg"].frozen()
+
+// Logger.debug... : logged where the logger is enabled for the level; exception with the
+// exception being handled, warn with a DeprecationWarning first.
+internal fun __lgLevelMethod(name : string, level : int) : PyBuiltin {
+  val fname = "Logger.$name"
+  val b = PyBuiltin(name, { args, kw ->
+    if (args.isEmpty()) { throw pyTypeError("unbound method $fname() needs an argument") }
+    val self = args[0]
+    // A plain call (a message, its arguments, no keywords) asks no more than it must.
+    if (name != "warn" and name != "exception" and (kw == null or kw!!.isEmpty()) and args.size >= 2) {
+      if (__lgPlainLogger(self)) {
+        if (__lgIsEnabledFor(self, level)) { __lgLog(self, level, args[1], PyTuple(args.size == 2 ? [] : args[2..].toList()), __lgNoKeywords) }
+        return@PyBuiltin null
+      }
+    }
+    val call = __lgLevelCall(PyArgs(args[1..], kw, fname), fname, __lgMsgName)
+    val more = call[2] as open Map<string, any?>
+    if (name == "warn") {
+      __lgDeprecated("The 'warn' method is deprecated, use 'warning' instead")
+    }
+    if (name == "exception" and !("exc_info" in more.keys)) { more["exc_info"] = true }
+    if (__lgEnabled(self, level)) { __lgLogAt(self, level, call[0], call[1], more) }
+    null
+  })
+  b.owner = "Logger"
+  return b
+}
+
+internal fun __lgDeprecated(message : string) {
+  pyCallV(pyGetAttr(pyImport("warnings", 0, pyNoModule), "warn"), [message, pyDeprecationWarningType, 1], null)
+}
+
+internal lazy val __lgLogMethod : PyBuiltin = PyBuiltin("log", { args, kw ->
+  if (args.isEmpty()) { throw pyTypeError("unbound method Logger.log() needs an argument") }
+  val self = args[0]
+  val call = __lgLevelCall(PyArgs(args[1..], kw, "Logger.log"), "Logger.log", __lgLevelMsgNames)
+  val level = call[0]
+  if (!(pyIsInt(level) or pyIsInstance(level, pyIntType))) {
+    if (__lgRaising()) { throw pyTypeError("level must be an integer") }
+    return@PyBuiltin null
+  }
+  if (__lgEnabled(self, level)) { __lgLogAt(self, level, call[1], call[2], call[3] as open Map<string, any?>) }
   null
 }).also { it.owner = "Logger" }
 
-internal fun __lgFixupParents(manager : any?, logger : any?) {
-  val name = pyStr(pyGetAttr(logger, "name"))
-  val dict = pyGetAttr(manager, "loggerDict")
-  var i = name.lastIndexOf(".")
-  var rv : any? = null
-  while (i > 0 and rv == null) {
-    val sub = name[..<i]
-    if (!pyTruth(pyContains(dict, sub))) {
-      pySetItem(dict, sub, pyCall1(__lgPlaceHolderType, logger))
-    } else {
-      val obj = pyGetItem(dict, sub)
-      if (pyIsInstanceB(obj, __lgLoggerType)) { rv = obj } else { pyCallM1(obj, "append", logger) }
-    }
-    i = i > 0 ? name.lastIndexOf(".", i - 1) : -1
+// Logger.handle(record): unless the logger is disabled or its filters refuse the record, to the
+// handlers of it and those above it.
+internal fun __lgHandle(self : any?, given : any?) {
+  if (pyTruth(__lgGet(self, "disabled"))) { return }
+  var record = given
+  val filters = __lgGet(self, "filters")
+  if (filters is List<any?> and (filters as List<any?>).isEmpty()) {
+    // nothing to ask
+  } else {
+    val rv = pyCallM1(self, "filter", record)
+    if (!pyTruth(rv)) { return }
+    if (pyIsInstance(rv, __lgRecordType)) { record = rv }
   }
-  if (rv == null) { rv = pyGetAttr(manager, "root") }
-  pySetAttr(logger, "parent", rv)
+  if (__lgPlainLogger(self)) { __lgCallHandlers(self, record) } else { pyCallM1(self, "callHandlers", record) }
 }
 
-internal fun __lgFixupChildren(ph : any?, logger : any?) {
-  val name = pyStr(pyGetAttr(logger, "name"))
-  for c in pyIterable(pyCallM0(pyGetAttr(ph, "loggerMap"), "keys")) {
-    val parentName = pyStr(pyGetAttr(pyGetAttr(c, "parent"), "name"))
-    if (!parentName.startsWith(name)) {
-      pySetAttr(logger, "parent", pyGetAttr(c, "parent"))
-      pySetAttr(c, "parent", logger)
+// callHandlers(record): each handler of the logger and those above it (until one does not
+// propagate) whose level the record reaches; where there were none, the last resort, or once a
+// note that there were none.
+internal fun __lgCallHandlers(self : any?, record : any?) {
+  val level = __lgGet(record, "levelno")
+  var c = self
+  var found = 0
+  while (pyTruth(c)) {
+    for h in pyIterable(__lgGet(c, "handlers")).toList() {
+      found += 1
+      if (pyGeB(level, __lgGet(h, "level"))) { pyCallM1(h, "handle", record) }
     }
+    c = pyTruth(__lgGet(c, "propagate")) ? __lgGet(c, "parent") : null
+  }
+  if (found > 0) { return }
+  val last = __lgModAttr("lastResort")
+  if (pyTruth(last)) {
+    if (pyGeB(level, __lgGet(last, "level"))) { __lgHandleBy(last, record) }
+    return
+  }
+  val manager = pyGetAttr(self, "manager")
+  if (__lgRaising() and !pyTruth(pyGetAttr(manager, "emittedNoHandlerWarning"))) {
+    pyCallM1(__lgStderr(), "write", "No handlers could be found for logger \"${pyStr(__lgGet(self, "name"))}\"\n")
+    pySetAttr(manager, "emittedNoHandlerWarning", true)
   }
 }
 
-internal lazy val __lgPlaceHolderType : PyType = pyLibClass("PlaceHolder", "logging", [pyObjectType], {
-  "__init__": pyLibMethod("PlaceHolder", "__init__") { self, a ->
-    val d = PyDict()
-    d.set(a.pos[0], null)
-    pySetAttr(self, "loggerMap", d)
-    null
-  },
-  "append": pyLibMethod("PlaceHolder", "append") { self, a ->
-    val d = pyGetAttr(self, "loggerMap")
-    if (!pyTruth(pyContains(d, a.pos[0]))) { pySetItem(d, a.pos[0], null) }
-    null
-  },
-})
-
-internal lazy val __lgManagerType : PyType = pyLibClass("Manager", "logging", [pyObjectType], {
-  "__init__": pyLibMethod("Manager", "__init__") { self, a ->
-    pySetAttr(self, "root", a.pos[0])
-    pySetAttr(self, "disable", 0)
-    pySetAttr(self, "emittedNoHandlerWarning", false)
-    pySetAttr(self, "loggerDict", PyDict())
-    pySetAttr(self, "loggerClass", null)
-    pySetAttr(self, "logRecordFactory", null)
-    null
-  },
-  "getLogger": pyLibMethod("Manager", "getLogger") { self, a ->
-    val name = a.pos[0]
-    if (!(name is string)) { throw pyTypeError("A logger name must be a string") }
-    val dict = pyGetAttr(self, "loggerDict")
-    val cls = pyGetAttr(self, "loggerClass") ?: __lgGet("_loggerClass")
-    if (pyTruth(pyContains(dict, name))) {
-      var rv = pyGetItem(dict, name)
-      if (pyIsInstanceB(rv, __lgPlaceHolderType)) {
-        val ph = rv
-        rv = pyCall1(cls, name)
-        pySetAttr(rv, "manager", self)
-        pySetItem(dict, name, rv)
-        __lgFixupChildren(ph, rv)
-        __lgFixupParents(self, rv)
+// makeRecord: the record factory's record, with `extra`'s items as attributes (none of them one
+// the record has, nor message or asctime).
+internal fun __lgMakeRecord(v : view List<any?>) : any? {
+  val factory = __lgModAttr("_logRecordFactory")
+  val rv = factory === __lgRecordType ? __lgNewRecord(v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], v[9])
+           : pyCallV(factory, [v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], v[9]], null)
+  val extra = v[8]
+  if (extra != null) {
+    val own = pyGetAttr(rv, "__dict__")
+    for key in pyIterable(extra).toList() {
+      if (pyEqB(key, "message") or pyEqB(key, "asctime") or pyContains(own, key)) {
+        throw pyKeyError("Attempt to overwrite ${pyRepr(key)} in LogRecord")
       }
-      return@pyLibMethod rv
+      pySetItem(own, key, pyGetItem(extra, key))
     }
-    val rv = pyCall1(cls, name)
-    pySetAttr(rv, "manager", self)
-    pySetItem(dict, name, rv)
-    __lgFixupParents(self, rv)
-    rv
-  },
-})
+  }
+  return rv
+}
+
+internal val __lgMakeRecordParams : frozen List<string> = ["name", "level", "fn", "lno", "msg", "args", "exc_info", "func", "extra", "sinfo"].frozen()
+
+internal fun __lgNoArgs(a : view PyArgs, fname : string) { __lgBind(a, fname, 1, __lgNoNames, 0, __lgNoValues) }
 
 internal lazy val __lgLoggerType : PyType = pyLibClass("Logger", "logging", [__lgFiltererType], {
   "__init__": pyLibMethod("Logger", "__init__") { self, a ->
-    a.only(["name", "level"])
-    __lgLoggerInit(self, a.pos.isNotEmpty() ? a.pos[0] : a.get("name", null), a.pos.size > 1 ? a.pos[1] : a.get("level", 0))
+    val v = __lgBind(a, "Logger.__init__", 1, ["name", "level"], 1, [0])
+    __lgLoggerInit(self, v[0], v[1])
     null
   },
-  "setLevel": pyLibMethod("Logger", "setLevel") { self, a -> pySetAttr(self, "level", __lgCheckLevel(a.pos[0])); null },
+  "setLevel": pyLibMethod("Logger", "setLevel") { self, a ->
+    __lgSet(self, "level", __lgCheckLevel(__lgBind(a, "Logger.setLevel", 1, ["level"], 1, __lgNoValues)[0]))
+    __lgClearCaches(pyGetAttr(self, "manager"))
+    null
+  },
   "debug": __lgLevelMethod("debug", 10),
   "info": __lgLevelMethod("info", 20),
   "warning": __lgLevelMethod("warning", 30),
@@ -625,203 +1558,231 @@ internal lazy val __lgLoggerType : PyType = pyLibClass("Logger", "logging", [__l
   "exception": __lgLevelMethod("exception", 40),
   "critical": __lgLevelMethod("critical", 50),
   "fatal": __lgLevelMethod("fatal", 50),
-  "log": PyBuiltin("log", { args, kw ->
-    val a = PyArgs(args, kw, "log()")
-    val self = a.pos[0]
-    val level = a.pos[1]
-    if (!pyIsInt(level)) {
-      if (pyTruth(__lgGet("raiseExceptions"))) { throw pyTypeError("level must be an integer") }
-      return@PyBuiltin null
-    }
-    if (__lgEnabled(self, level)) {
-      val kwMap : Map<string, any?> = {:}
-      for (k, v) in a.kw { kwMap[k] = v }
-      __lgLog(self, level, a.pos[2], a.pos[3..], kwMap)
-    }
-    null
-  }).also { it.owner = "Logger" },
+  "log": __lgLogMethod,
   "findCaller": pyLibMethod("Logger", "findCaller") { self, a ->
-    val stacklevel = pyIndex(a.pos.size > 1 ? a.pos[1] : a.get("stacklevel", 1))
-    val callers = __lgCallers()
-    val at = Math.max(stacklevel, 1) - 1
-    if (at >= callers.size) { return@pyLibMethod PyTuple(["(unknown file)", 0, "(unknown function)", null]) }
-    val c = callers[at]
-    PyTuple([c.first, c.second, c.third, pyTruth(a.pos.isNotEmpty() ? a.pos[0] : a.get("stack_info", false)) ? __lgStackText() : null])
+    val v = __lgBind(a, "Logger.findCaller", 1, ["stack_info", "stacklevel"], 0, [false, 1])
+    __lgFindCaller(v[0], v[1])
   },
   // makeRecord(name, level, fn, lno, msg, args, exc_info, func=None, extra=None, sinfo=None)
   "makeRecord": pyLibMethod("Logger", "makeRecord") { self, a ->
-    fun arg(i : int) : any? => i < a.pos.size ? a.pos[i] : null
-    val factory = __lgGet("_logRecordFactory")
-    val rv = pyCallV(factory, [arg(0), arg(1), arg(2), arg(3), arg(4), arg(5), arg(6), arg(7), arg(9)], null)
-    val extra = a.pos.size > 8 ? a.pos[8] : a.get("extra", null)
-    if (extra != null) {
-      val dict = pyGetAttr(rv, "__dict__")
-      for key in pyIterable(extra) {
-        if (pyTruth(pyContains(PyTuple(["message", "asctime"]), key)) or pyTruth(pyContains(dict, key))) {
-          throw pyError(pyKeyErrorType, "Attempt to overwrite ${pyRepr(key)} in LogRecord")
-        }
-        pySetItem(dict, key, pyGetItem(extra, key))
-      }
-    }
-    rv
+    __lgMakeRecord(__lgBind(a, "Logger.makeRecord", 1, __lgMakeRecordParams, 7, [null, null, null]))
+  },
+  "_log": pyLibMethod("Logger", "_log") { self, a ->
+    val v = __lgBind(a, "Logger._log", 1, ["level", "msg", "args"], 3, __lgNoValues, __lgLogKeywords, [null, null, false, 1])
+    val kw : Map<string, any?> = {:}
+    for (i, k) in __lgLogKeywords.withIndex() { kw[k] = v[3 + i] }
+    __lgLog(self, v[0], v[1], v[2], kw)
+    null
   },
   "handle": pyLibMethod("Logger", "handle") { self, a ->
-    if (pyTruth(pyGetAttr(self, "disabled"))) { return@pyLibMethod null }
-    var record = a.pos[0]
-    val rv = pyCallM1(self, "filter", record)
-    if (!pyTruth(rv)) { return@pyLibMethod null }
-    if (pyIsInstanceB(rv, __lgRecordType)) { record = rv }
-    pyCallM1(self, "callHandlers", record)
+    __lgHandle(self, __lgBind(a, "Logger.handle", 1, ["record"], 1, __lgNoValues)[0])
     null
   },
   "addHandler": pyLibMethod("Logger", "addHandler") { self, a ->
-    val hs = pyGetAttr(self, "handlers")
-    if (!pyTruth(pyContains(hs, a.pos[0]))) { pyCallM1(hs, "append", a.pos[0]) }
+    val h = __lgBind(a, "Logger.addHandler", 1, ["hdlr"], 1, __lgNoValues)[0]
+    val list = __lgGet(self, "handlers")
+    if (!pyContains(list, h)) { pyCallM1(list, "append", h) }
     null
   },
   "removeHandler": pyLibMethod("Logger", "removeHandler") { self, a ->
-    val hs = pyGetAttr(self, "handlers")
-    if (pyTruth(pyContains(hs, a.pos[0]))) { pyCallM1(hs, "remove", a.pos[0]) }
+    val h = __lgBind(a, "Logger.removeHandler", 1, ["hdlr"], 1, __lgNoValues)[0]
+    val list = __lgGet(self, "handlers")
+    if (pyContains(list, h)) { pyCallM1(list, "remove", h) }
     null
   },
+  // hasHandlers: whether this logger or one above it, as far as records propagate, has a handler.
   "hasHandlers": pyLibMethod("Logger", "hasHandlers") { self, a ->
+    __lgNoArgs(a, "Logger.hasHandlers")
     var c = self
     var found = false
-    while (c != null) {
-      if (pyTruth(pyGetAttr(c, "handlers"))) {
+    while (pyTruth(c) and !found) {
+      if (pyTruth(__lgGet(c, "handlers"))) {
         found = true
-        break
+      } else {
+        c = pyTruth(__lgGet(c, "propagate")) ? __lgGet(c, "parent") : null
       }
-      c = pyTruth(pyGetAttr(c, "propagate")) ? pyGetAttr(c, "parent") : null
     }
     found
   },
   "callHandlers": pyLibMethod("Logger", "callHandlers") { self, a ->
-    val record = a.pos[0]
-    var c = self
-    var found = 0
-    while (c != null) {
-      for h in pyIterable(pyGetAttr(c, "handlers")).toList() {
-        found += 1
-        if (pyGeB(pyGetAttr(record, "levelno"), pyGetAttr(h, "level"))) { pyCallM1(h, "handle", record) }
-      }
-      c = pyTruth(pyGetAttr(c, "propagate")) ? pyGetAttr(c, "parent") : null
-    }
-    if (found == 0) {
-      val last = __lgGet("lastResort")
-      if (last != null) {
-        if (pyGeB(pyGetAttr(record, "levelno"), pyGetAttr(last, "level"))) { pyCallM1(last, "handle", record) }
-      }
-    }
+    __lgCallHandlers(self, __lgBind(a, "Logger.callHandlers", 1, ["record"], 1, __lgNoValues)[0])
     null
   },
-  "getEffectiveLevel": pyLibMethod("Logger", "getEffectiveLevel") { self, a -> __lgEffective(self) },
-  "isEnabledFor": pyLibMethod("Logger", "isEnabledFor") { self, a -> __lgEnabled(self, a.pos[0]) },
+  "getEffectiveLevel": pyLibMethod("Logger", "getEffectiveLevel") { self, a ->
+    __lgNoArgs(a, "Logger.getEffectiveLevel")
+    __lgEffectiveLevel(self)
+  },
+  "isEnabledFor": pyLibMethod("Logger", "isEnabledFor") { self, a ->
+    __lgIsEnabledFor(self, __lgBind(a, "Logger.isEnabledFor", 1, ["level"], 1, __lgNoValues)[0])
+  },
+  // getChild(suffix): the logger named suffix below this one (suffix itself below the root).
   "getChild": pyLibMethod("Logger", "getChild") { self, a ->
-    var suffix = pyStr(a.pos[0])
-    if (pyGetAttr(pyGetAttr(self, "manager"), "root") !== self) { suffix = pyStr(pyGetAttr(self, "name")) + "." + suffix }
+    var suffix = __lgBind(a, "Logger.getChild", 1, ["suffix"], 1, __lgNoValues)[0]
+    if (pyGetAttr(self, "root") !== self) {
+      val name = __lgGet(self, "name")
+      if (!(name is string)) { throw pyTypeError("sequence item 0: expected str instance, ${__lgTypeName(name)} found") }
+      if (!(suffix is string)) { throw pyTypeError("sequence item 1: expected str instance, ${__lgTypeName(suffix)} found") }
+      suffix = (name as string) + "." + (suffix as string)
+    }
     pyCallM1(pyGetAttr(self, "manager"), "getLogger", suffix)
   },
+  // getChildren: the loggers whose parent this is and whose names have one dotted part more.
   "getChildren": pyLibMethod("Logger", "getChildren") { self, a ->
+    __lgNoArgs(a, "Logger.getChildren")
+    val manager = pyGetAttr(self, "manager")
+    val root = __lgGet(manager, "root")
+    fun depth(lg : any?) : int => lg === root ? 0 : 1 + pyStr(__lgGet(lg, "name")).count { it == '.' }
     val out = pyNewSet()
-    for item in pyIterable(pyCallM0(pyGetAttr(pyGetAttr(self, "manager"), "loggerDict"), "values")) {
-      if (pyIsInstanceB(item, __lgLoggerType) and pyGetAttr(item, "parent") === self) { pyCallM1(out, "add", item) }
+    val mine = depth(self) + 1
+    for lg in pyIterable(pyCallM0(__lgGet(manager, "loggerDict"), "values")).toList() {
+      if (pyIsInstance(lg, __lgLoggerType) and __lgGet(lg, "parent") === self and depth(lg) == mine) { out.add(lg) }
     }
     out
   },
   "__repr__": pyLibMethod("Logger", "__repr__") { self, a ->
-    "<${pyTypeOf(self).name} ${pyStr(pyGetAttr(self, "name"))} (${pyStr(__lgLevelName(__lgEffective(self)))})>"
+    "<${__lgTypeName(self)} ${pyStr(__lgGet(self, "name"))} (${__lgLevelText(pyCallM0(self, "getEffectiveLevel"))})>"
   },
 })
 
 internal lazy val __lgRootLoggerType : PyType = pyLibClass("RootLogger", "logging", [__lgLoggerType], {
   "__init__": pyLibMethod("RootLogger", "__init__") { self, a ->
-    __lgLoggerInit(self, "root", a.pos.isNotEmpty() ? a.pos[0] : a.get("level", 30))
+    __lgLoggerInit(self, "root", __lgBind(a, "RootLogger.__init__", 1, ["level"], 1, __lgNoValues)[0])
     null
   },
 })
 
+// ---- LoggerAdapter ----
+
+// A call through an adapter: log(level, msg, *args, **kwargs) on it.
+internal fun __lgAdapterLog(self : any?, level : any?, msg : any?, args : any?, kw : view Map<string, any?>) {
+  if (!pyTruth(pyCallM1(self, "isEnabledFor", level))) { return }
+  val kwargs = PyDict()
+  for (k, v) in kw { kwargs.set(k, v) }
+  val processed = pyIterable(pyCallM2(self, "process", msg, kwargs))
+  if (processed.size != 2) { throw pyValueError("${processed.size < 2 ? "not enough" : "too many"} values to unpack (expected 2${processed.size < 2 ? ", got ${processed.size}" : ""})") }
+  val values : List<any?> = [level, processed[0]]
+  values.addAll(pyIterable(args))
+  val names : List<string> = []
+  val given = processed[1]
+  for k in pyIterable(given).toList() {
+    if (!(k is string)) { throw pyTypeError("keywords must be strings") }
+    names.add(k as string)
+    values.add(pyGetItem(given, k))
+  }
+  pyCallV(pyGetAttr(__lgGet(self, "logger"), "log"), values, names.isEmpty() ? null : names)
+}
+
+internal fun __lgAdapterMethod(name : string, level : int) : PyBuiltin {
+  val fname = "LoggerAdapter.$name"
+  val b = PyBuiltin(name, { args, kw ->
+    if (args.isEmpty()) { throw pyTypeError("unbound method $fname() needs an argument") }
+    val self = args[0]
+    val call = __lgLevelCall(PyArgs(args[1..], kw, fname), fname, __lgMsgName)
+    val more = call[2] as open Map<string, any?>
+    if (name == "warn") {
+      __lgDeprecated("The 'warn' method is deprecated, use 'warning' instead")
+    }
+    if (name == "exception" and !("exc_info" in more.keys)) { more["exc_info"] = true }
+    val values : List<any?> = [level, call[0]]
+    values.addAll((call[1] as PyTuple).items)
+    val names : List<string> = []
+    for (k, v) in more {
+      names.add(k)
+      values.add(v)
+    }
+    pyCallV(pyGetAttr(self, "log"), values, names.isEmpty() ? null : names)
+    null
+  })
+  b.owner = "LoggerAdapter"
+  return b
+}
+
 internal lazy val __lgAdapterType : PyType = pyLibClass("LoggerAdapter", "logging", [pyObjectType], {
   "__init__": pyLibMethod("LoggerAdapter", "__init__") { self, a ->
-    a.only(["logger", "extra", "merge_extra"])
-    pySetAttr(self, "logger", a.pos.isNotEmpty() ? a.pos[0] : a.get("logger", null))
-    pySetAttr(self, "extra", a.pos.size > 1 ? a.pos[1] : a.get("extra", null))
-    pySetAttr(self, "merge_extra", a.pos.size > 2 ? a.pos[2] : a.get("merge_extra", false))
+    val v = __lgBind(a, "LoggerAdapter.__init__", 1, ["logger", "extra", "merge_extra"], 1, [null, false])
+    __lgSet(self, "logger", v[0])
+    __lgSet(self, "extra", v[1])
+    __lgSet(self, "merge_extra", v[2])
     null
   },
+  // process(msg, kwargs): kwargs' extra the adapter's, or (merge_extra) the adapter's with the
+  // call's over it.
   "process": pyLibMethod("LoggerAdapter", "process") { self, a ->
-    val msg = a.pos[0]
-    val kwargs = a.pos[1]
-    val extra = pyGetAttr(self, "extra")
-    if (pyTruth(pyGetAttr(self, "merge_extra")) and pyTruth(pyContains(kwargs, "extra"))) {
-      val merged = pyCallM0(extra, "copy")
-      pyCallM1(merged, "update", pyGetItem(kwargs, "extra"))
+    val v = __lgBind(a, "LoggerAdapter.process", 1, ["msg", "kwargs"], 2, __lgNoValues)
+    val kwargs = v[1]
+    val extra = __lgGet(self, "extra")
+    if (pyTruth(__lgGet(self, "merge_extra")) and pyContains(kwargs, "extra")) {
+      val merged = PyDict()
+      for k in pyIterable(extra).toList() { merged.set(k, pyGetItem(extra, k)) }
+      val own = pyGetItem(kwargs, "extra")
+      for k in pyIterable(own).toList() { merged.set(k, pyGetItem(own, k)) }
       pySetItem(kwargs, "extra", merged)
     } else {
       pySetItem(kwargs, "extra", extra)
     }
-    PyTuple([msg, kwargs])
+    PyTuple([v[0], kwargs])
   },
+  "debug": __lgAdapterMethod("debug", 10),
+  "info": __lgAdapterMethod("info", 20),
+  "warning": __lgAdapterMethod("warning", 30),
+  "warn": __lgAdapterMethod("warn", 30),
+  "error": __lgAdapterMethod("error", 40),
+  "exception": __lgAdapterMethod("exception", 40),
+  "critical": __lgAdapterMethod("critical", 50),
   "log": PyBuiltin("log", { args, kw ->
-    val a = PyArgs(args, kw, "log()")
-    val self = a.pos[0]
-    val logger = pyGetAttr(self, "logger")
-    if (pyTruth(pyCallM1(logger, "isEnabledFor", a.pos[1]))) {
-      val kwargs = PyDict()
-      for (k, v) in a.kw { kwargs.set(k, v) }
-      val processed = pyIterable(pyCallM2(self, "process", a.pos[2], kwargs))
-      val names : List<string> = []
-      val values : List<any?> = [a.pos[1], processed[0]]
-      values.addAll(a.pos[3..])
-      for k in pyIterable(pyCallM0(processed[1], "keys")) {
-        names.add(k as string)
-        values.add(pyGetItem(processed[1], k))
-      }
-      pyCallV(pyGetAttr(logger, "log"), values, names)
-    }
+    if (args.isEmpty()) { throw pyTypeError("unbound method LoggerAdapter.log() needs an argument") }
+    val call = __lgLevelCall(PyArgs(args[1..], kw, "LoggerAdapter.log"), "LoggerAdapter.log", __lgLevelMsgNames)
+    __lgAdapterLog(args[0], call[0], call[1], call[2], call[3] as open Map<string, any?>)
     null
   }).also { it.owner = "LoggerAdapter" },
-  "isEnabledFor": pyLibMethod("LoggerAdapter", "isEnabledFor") { self, a -> pyCallM1(pyGetAttr(self, "logger"), "isEnabledFor", a.pos[0]) },
-  "setLevel": pyLibMethod("LoggerAdapter", "setLevel") { self, a -> pyCallM1(pyGetAttr(self, "logger"), "setLevel", a.pos[0]) },
-  "getEffectiveLevel": pyLibMethod("LoggerAdapter", "getEffectiveLevel") { self, a -> pyCallM0(pyGetAttr(self, "logger"), "getEffectiveLevel") },
-  "hasHandlers": pyLibMethod("LoggerAdapter", "hasHandlers") { self, a -> pyCallM0(pyGetAttr(self, "logger"), "hasHandlers") },
-  "__repr__": pyLibMethod("LoggerAdapter", "__repr__") { self, a ->
-    val logger = pyGetAttr(self, "logger")
-    "<${pyTypeOf(self).name} ${pyStr(pyGetAttr(logger, "name"))} (${pyStr(__lgLevelName(pyCallM0(logger, "getEffectiveLevel")))})>"
+  "isEnabledFor": pyLibMethod("LoggerAdapter", "isEnabledFor") { self, a ->
+    pyCallM1(__lgGet(self, "logger"), "isEnabledFor", __lgBind(a, "LoggerAdapter.isEnabledFor", 1, ["level"], 1, __lgNoValues)[0])
   },
+  "setLevel": pyLibMethod("LoggerAdapter", "setLevel") { self, a ->
+    pyCallM1(__lgGet(self, "logger"), "setLevel", __lgBind(a, "LoggerAdapter.setLevel", 1, ["level"], 1, __lgNoValues)[0])
+    null
+  },
+  "getEffectiveLevel": pyLibMethod("LoggerAdapter", "getEffectiveLevel") { self, a -> pyCallM0(__lgGet(self, "logger"), "getEffectiveLevel") },
+  "hasHandlers": pyLibMethod("LoggerAdapter", "hasHandlers") { self, a -> pyCallM0(__lgGet(self, "logger"), "hasHandlers") },
+  "_log": pyLibMethod("LoggerAdapter", "_log") { self, a ->
+    val values : List<any?> = []
+    values.addAll(a.pos)
+    val names : List<string> = []
+    for (k, v) in a.kw {
+      names.add(k)
+      values.add(v)
+    }
+    pyCallV(pyGetAttr(__lgGet(self, "logger"), "_log"), values, names.isEmpty() ? null : names)
+  },
+  "manager": PyProperty(PyBuiltin("manager", { args, kw -> pyGetAttr(__lgGet(args[0], "logger"), "manager") }),
+                        PyBuiltin("manager", { args, kw -> pySetAttr(__lgGet(args[0], "logger"), "manager", args[1]); null }), null, null),
+  "name": PyProperty(PyBuiltin("name", { args, kw -> pyGetAttr(__lgGet(args[0], "logger"), "name") }), null, null, null),
+  "__repr__": pyLibMethod("LoggerAdapter", "__repr__") { self, a ->
+    val logger = __lgGet(self, "logger")
+    "<${__lgTypeName(self)} ${pyStr(pyGetAttr(logger, "name"))} (${__lgLevelText(pyCallM0(logger, "getEffectiveLevel"))})>"
+  },
+  "__class_getitem__": __lgAlias(),
 })
 
-// The adapter's level methods: debug... as log at their level, exception with exc_info.
-internal fun __lgAdapterMethod(name : string, level : int) : PyBuiltin => PyBuiltin(name, { args, kw ->
-  val a = PyArgs(args, kw, "$name()")
-  val names : List<string> = []
-  val values : List<any?> = [level]
-  values.addAll(a.pos[1..])
-  for (k, v) in a.kw {
-    names.add(k)
-    values.add(v)
-  }
-  if (name == "exception" and !a.has("exc_info")) {
-    names.add("exc_info")
-    values.add(true)
-  }
-  pyCallV(pyGetAttr(a.pos[0], "log"), values, names)
-}).also { it.owner = "LoggerAdapter" }
+// ---- basicConfig ----
 
-// basicConfig(**kwargs), as CPython's.
-internal fun __lgBasicConfig(kwIn : view Map<string, any?>) {
+// basicConfig(**kwargs): where the root logger has no handlers (or force says to close those it
+// has), one made (to a file, a stream, or those given), each given the format asked for, and
+// the root's level set.
+internal fun __lgBasicConfig(given : view Map<string, any?>) {
   val kw : Map<string, any?> = {:}
-  for (k, v) in kwIn { kw[k] = v }
-  val root = __lgGet("root")
-  if (pyTruth(kw.remove("force") ?: false)) {
-    for h in pyIterable(pyGetAttr(root, "handlers")).toList() {
+  for (k, v) in given { kw[k] = v }
+  val root = __lgModAttr("root")
+  val force = kw.remove("force") ?: false
+  var encoding = kw.remove("encoding")
+  var errors = "errors" in kw.keys ? kw.remove("errors") : "backslashreplace"
+  if (pyTruth(force)) {
+    for h in pyIterable(__lgGet(root, "handlers")).toList() {
       pyCallM1(root, "removeHandler", h)
       pyCallM0(h, "close")
     }
   }
-  val encoding = kw.remove("encoding")
-  val errors = kw.remove("errors")
-  if (pyLength(pyGetAttr(root, "handlers")) != 0) { return }
+  if (pyLength(__lgGet(root, "handlers")) != 0) { return }
   var handlers = kw.remove("handlers")
   if (handlers == null) {
     if ("stream" in kw.keys and "filename" in kw.keys) { throw pyValueError("'stream' and 'filename' should not be specified together") }
@@ -830,19 +1791,25 @@ internal fun __lgBasicConfig(kwIn : view Map<string, any?>) {
   }
   if (handlers == null) {
     val filename = kw.remove("filename")
-    val mode = kw.remove("filemode") ?: "a"
+    val mode = "filemode" in kw.keys ? kw.remove("filemode") : "a"
     if (pyTruth(filename)) {
+      if (pyContains(mode, "b")) {
+        errors = null
+      } else if (encoding == null) {
+        encoding = "locale"
+      }
       handlers = pyNewList([pyCallKw(__lgFileHandlerType, [filename, mode, encoding, errors], ["encoding", "errors"])])
     } else {
       handlers = pyNewList([pyCall1(__lgStreamHandlerType, kw.remove("stream"))])
     }
   }
-  val dfs = kw.remove("datefmt")
-  val style = kw.remove("style") ?: "%"
-  if (!(style is string) or !((style as string) in ["%", "{", "$"])) { throw pyValueError("Style must be one of: %,{,$") }
-  val fs = kw.remove("format") ?: __lgStyleDefaults[style as string]
-  val fmt = pyCall3(__lgFormatterType, fs, dfs, style)
-  for h in pyIterable(handlers) {
+  val datefmt = kw.remove("datefmt")
+  val style = "style" in kw.keys ? kw.remove("style") : "%"
+  val styles = __lgModAttr("_STYLES")
+  if (!pyContains(styles, style)) { throw pyValueError("Style must be one of: ${__lgStyleNames()}") }
+  val format = "format" in kw.keys ? kw.remove("format") : pyGetItem(pyGetItem(styles, style), 1)
+  val fmt = pyCall3(__lgFormatterType, format, datefmt, style)
+  for h in pyIterable(handlers).toList() {
     if (pyGetAttr(h, "formatter") == null) { pyCallM1(h, "setFormatter", fmt) }
     pyCallM1(root, "addHandler", h)
   }
@@ -851,19 +1818,76 @@ internal fun __lgBasicConfig(kwIn : view Map<string, any?>) {
   if (kw.isNotEmpty()) { throw pyValueError("Unrecognised argument(s): ${kw.keys.join(", ")}") }
 }
 
-// The module's debug... : basicConfig first where the root logger has no handlers.
+// ---- The module's own functions ----
+
+// debug... at the module: through the root logger, which basicConfig sets up first where it has
+// no handlers.
 internal fun __lgModuleLevel(name : string, level : int) : PyBuiltin => __pyB(name) { a ->
-  val root = __lgGet("root")
-  if (pyLength(pyGetAttr(root, "handlers")) == 0) { __lgBasicConfig({:}) }
-  val values : List<any?> = [root]
-  values.addAll(a.pos)
-  val names : List<string> = []
-  for (k, v) in a.kw {
-    names.add(k)
+  val names = name == "log" ? __lgLevelMsgNames : __lgMsgName
+  val call = __lgLevelCall(a, name, names)
+  if (name == "warn") { __lgDeprecated("The 'warn' function is deprecated, use 'warning' instead") }
+  val root = __lgModAttr("root")
+  if (pyLength(__lgGet(root, "handlers")) == 0) { __lgBasicConfig({:}) }
+  val values : List<any?> = []
+  values.addAll(call[..<names.size])
+  values.addAll((call[names.size] as PyTuple).items)
+  val kwNames : List<string> = []
+  val more = call[names.size + 1] as open Map<string, any?>
+  if (name == "exception" and !("exc_info" in more.keys)) { more["exc_info"] = true }
+  for (k, v) in more {
+    kwNames.add(k)
     values.add(v)
   }
-  pyCallV(__lgLoggerType.lookup(name == "log" ? "log" : name), values, names)
+  val method = name == "warn" ? "warning" : name == "exception" ? "error" : name == "fatal" ? "critical" : name
+  pyCallV(pyGetAttr(root, method), values, kwNames.isEmpty() ? null : kwNames)
 }
+
+// What captureWarnings puts in warnings.showwarning: a warning with no file to go to logged as
+// a warning of the "py.warnings" logger (a NullHandler given it where it has no handlers).
+internal lazy val __lgShowWarning : PyBuiltin = __pyB("_showwarning") { a ->
+  val v = __lgBind(a, "_showwarning", 0, ["message", "category", "filename", "lineno", "file", "line"], 4, [null, null])
+  val warnings = pyImport("warnings", 0, pyNoModule)
+  if (v[4] != null) {
+    val original = __lgModAttr("_warnings_showwarning")
+    if (original != null) { pyCallV(original, [v[0], v[1], v[2], v[3], v[4], v[5]], null) }
+  } else {
+    val s = pyCallV(pyGetAttr(warnings, "formatwarning"), [v[0], v[1], v[2], v[3], v[5]], null)
+    val logger = pyCallM1(__lgM(), "getLogger", "py.warnings")
+    if (!pyTruth(pyGetAttr(logger, "handlers"))) { pyCallM1(logger, "addHandler", pyCall0(__lgNullHandlerType)) }
+    pyCallM2(logger, "warning", "%s", s)
+  }
+  null
+}
+
+// shutdown(handlerList): each handler, newest first, flushed (unless its flushOnClose is false)
+// and closed; an OSError or ValueError of one passed over, anything else raised where
+// raiseExceptions is set.
+internal fun __lgShutdown(list : any?) {
+  val refs = pyIterable(list).toList()
+  for i in (refs.size - 1) downTo 0 {
+    try {
+      val h = pyCall0(refs[i])
+      if (pyTruth(h)) {
+        try {
+          pyCallM0(h, "acquire")
+          if (pyTruth(pyGetAttrOr(h, "flushOnClose", true))) { pyCallM0(h, "flush") }
+          pyCallM0(h, "close")
+        } catch (t : Throwable) {
+          val e = pyCaught(t)
+          if (!(e.cls.isSubtype(pyOSErrorType) or e.cls.isSubtype(pyValueErrorType))) { throw __lgAgain(t, e) }
+        } finally {
+          pyCallM0(h, "release")
+        }
+      }
+    } catch (t : Throwable) {
+      val e = pyCaught(t)
+      if (__lgRaising()) { throw __lgAgain(t, e) }
+    }
+  }
+}
+
+internal lazy val __lgFunctionNames : frozen List<Pair<string, int>> = [Pair("debug", 10), Pair("info", 20), Pair("warning", 30), Pair("warn", 30),
+  Pair("error", 40), Pair("exception", 40), Pair("critical", 50), Pair("log", 0)].frozen()
 
 fun pyLoggingModule() : PyModule {
   val m : Map<string, any?> = {:}
@@ -875,88 +1899,135 @@ fun pyLoggingModule() : PyModule {
   m["logMultiprocessing"] = true
   m["logProcesses"] = true
   m["logAsyncioTasks"] = true
+  m["_startTime"] = __lgStartNs
   m["_levelToName"] = __lgLevelToName
   m["_nameToLevel"] = __lgNameToLevel
+  m["_handlers"] = __lgHandlersByName
+  m["_handlerList"] = __lgHandlerList
+  m["_STYLES"] = __lgPairs(["%", PyTuple([__lgPercentStyleType, "%(levelname)s:%(name)s:%(message)s"]),
+                            "{", PyTuple([__lgBraceStyleType, "{levelname}:{name}:{message}"]),
+                            "\$", PyTuple([__lgDollarStyleType, "\${levelname}:\${name}:\${message}"])])
   m["Filterer"] = __lgFiltererType
   m["Filter"] = __lgFilterType
   m["LogRecord"] = __lgRecordType
+  m["PercentStyle"] = __lgPercentStyleType
+  m["StrFormatStyle"] = __lgBraceStyleType
+  m["StringTemplateStyle"] = __lgDollarStyleType
   m["Formatter"] = __lgFormatterType
+  m["BufferingFormatter"] = __lgBufferingFormatterType
   m["Handler"] = __lgHandlerType
   m["StreamHandler"] = __lgStreamHandlerType
   m["FileHandler"] = __lgFileHandlerType
   m["NullHandler"] = __lgNullHandlerType
+  m["_StderrHandler"] = __lgStderrHandlerType
+  m["PlaceHolder"] = __lgPlaceHolderType
+  m["Manager"] = __lgManagerType
   m["Logger"] = __lgLoggerType
   m["RootLogger"] = __lgRootLoggerType
-  m["Manager"] = __lgManagerType
-  m["PlaceHolder"] = __lgPlaceHolderType
   m["LoggerAdapter"] = __lgAdapterType
-  for (name, level) in [Pair("debug", 10), Pair("info", 20), Pair("warning", 30), Pair("warn", 30), Pair("error", 40), Pair("exception", 40),
-                        Pair("critical", 50), Pair("fatal", 50)] {
-    __lgAdapterType.dict[name] = __lgAdapterMethod(name, level)
-  }
-  m["_defaultFormatter"] = pyCall0(__lgFormatterType)
-  m["lastResort"] = pyCall1(__lgStderrHandlerType, 30)
   m["_loggerClass"] = __lgLoggerType
   m["_logRecordFactory"] = __lgRecordType
-  val root = pyCall1(__lgRootLoggerType, 30)
-  val manager = pyCall1(__lgManagerType, root)
-  pyTypeSetAttr(__lgLoggerType, "root", root)
-  pyTypeSetAttr(__lgLoggerType, "manager", manager)
-  pySetAttr(root, "manager", manager)
-  m["root"] = root
-  m["getLevelName"] = __pyB("getLevelName") { a -> __lgLevelName(a.pos[0]) }
-  m["getLevelNamesMapping"] = __pyB("getLevelNamesMapping") { a -> pyCallM0(__lgNameToLevel, "copy") }
+  m["_warnings_showwarning"] = null
+  m["_showwarning"] = __lgShowWarning
+  m["getLevelName"] = __pyB("getLevelName") { a -> __lgLevelName(__lgBind(a, "getLevelName", 0, ["level"], 1, __lgNoValues)[0]) }
+  m["getLevelNamesMapping"] = __pyB("getLevelNamesMapping") { a ->
+    __lgBind(a, "getLevelNamesMapping", 0, __lgNoNames, 0, __lgNoValues)
+    __lgNameToLevel.copy()
+  }
   m["addLevelName"] = __pyB("addLevelName") { a ->
-    __lgLevelToName.set(a.pos[0], a.pos[1])
-    __lgNameToLevel.set(a.pos[1], a.pos[0])
+    val v = __lgBind(a, "addLevelName", 0, ["level", "levelName"], 2, __lgNoValues)
+    __lgLevelToName.set(v[0], v[1])
+    __lgNameToLevel.set(v[1], v[0])
     null
   }
+  m["_checkLevel"] = __pyB("_checkLevel") { a -> __lgCheckLevel(__lgBind(a, "_checkLevel", 0, ["level"], 1, __lgNoValues)[0]) }
   m["getLogger"] = __pyB("getLogger") { a ->
-    a.only(["name"])
-    val name = a.pos.isNotEmpty() ? a.pos[0] : a.get("name", null)
-    val r = __lgGet("root")
-    if (!pyTruth(name) or (name is string and pyEqB(name, pyGetAttr(r, "name")))) { return@__pyB r }
-    pyCallM1(pyGetAttr(__lgLoggerType, "manager"), "getLogger", name)
+    val name = __lgBind(a, "getLogger", 0, ["name"], 0, [null])[0]
+    val root = __lgModAttr("root")
+    if (!pyTruth(name) or (name is string and pyEqB(name, __lgGet(root, "name")))) { return@__pyB root }
+    val manager = pyGetAttr(__lgLoggerType, "manager")
+    __lgIsExactly(manager, __lgManagerType) ? __lgManagerGetLogger(manager, name) : pyCallM1(manager, "getLogger", name)
   }
   m["basicConfig"] = __pyB("basicConfig") { a ->
-    if (a.pos.isNotEmpty()) { throw pyTypeError("basicConfig() takes 0 positional arguments but ${a.pos.size} were given") }
+    if (a.pos.isNotEmpty()) { throw pyTypeError("basicConfig() takes 0 positional arguments but ${a.pos.size} ${a.pos.size == 1 ? "was" : "were"} given") }
     __lgBasicConfig(a.kw)
     null
   }
-  for (name, level) in [Pair("debug", 10), Pair("info", 20), Pair("warning", 30), Pair("warn", 30), Pair("error", 40), Pair("exception", 40),
-                        Pair("critical", 50), Pair("fatal", 50), Pair("log", 0)] {
-    m[name] = __lgModuleLevel(name, level)
-  }
+  for (name, level) in __lgFunctionNames { m[name] = __lgModuleLevel(name, level) }
+  m["fatal"] = __lgModuleLevel("fatal", 50)
   m["disable"] = __pyB("disable") { a ->
-    pySetAttr(pyGetAttr(__lgLoggerType, "manager"), "disable", __lgCheckLevel(a.pos.isNotEmpty() ? a.pos[0] : a.get("level", 50)))
+    val level = __lgBind(a, "disable", 0, ["level"], 0, [50])[0]
+    val manager = pyGetAttr(__lgModAttr("root"), "manager")
+    pySetAttr(manager, "disable", level)
+    __lgClearCaches(manager)
     null
   }
-  m["shutdown"] = __pyB("shutdown") { a -> null }
+  m["shutdown"] = __pyB("shutdown") { a ->
+    __lgShutdown(__lgBind(a, "shutdown", 0, ["handlerList"], 0, [__lgHandlerList])[0])
+    null
+  }
   m["setLoggerClass"] = __pyB("setLoggerClass") { a ->
-    val k = a.pos[0]
-    if (k !== __lgLoggerType and !pyTruth(pyCall2(pyBuiltin("issubclass"), k, __lgLoggerType))) {
-      throw pyTypeError("logger not derived from logging.Logger: ${pyGetAttr(k, "__name__")}")
-    }
-    pySetAttr(__lgM(), "_loggerClass", k)
+    val klass = __lgBind(a, "setLoggerClass", 0, ["klass"], 1, __lgNoValues)[0]
+    __lgCheckLoggerClass(klass)
+    pySetAttr(__lgM(), "_loggerClass", klass)
     null
   }
-  m["getLoggerClass"] = __pyB("getLoggerClass") { a -> __lgGet("_loggerClass") }
-  m["setLogRecordFactory"] = __pyB("setLogRecordFactory") { a -> pySetAttr(__lgM(), "_logRecordFactory", a.pos[0]); null }
-  m["getLogRecordFactory"] = __pyB("getLogRecordFactory") { a -> __lgGet("_logRecordFactory") }
+  m["getLoggerClass"] = __pyB("getLoggerClass") { a -> __lgModAttr("_loggerClass") }
+  m["setLogRecordFactory"] = __pyB("setLogRecordFactory") { a ->
+    pySetAttr(__lgM(), "_logRecordFactory", __lgBind(a, "setLogRecordFactory", 0, ["factory"], 1, __lgNoValues)[0])
+    null
+  }
+  m["getLogRecordFactory"] = __pyB("getLogRecordFactory") { a -> __lgModAttr("_logRecordFactory") }
+  // makeLogRecord(dict): a record of the factory's with nothing given, then the dict's items.
   m["makeLogRecord"] = __pyB("makeLogRecord") { a ->
-    val rv = pyCallV(__lgGet("_logRecordFactory"), [null, null, "", 0, "", PyTuple([]), null, null], null)
-    pyCallM1(pyGetAttr(rv, "__dict__"), "update", a.pos[0])
+    val d = __lgBind(a, "makeLogRecord", 0, ["dict"], 1, __lgNoValues)[0]
+    val factory = __lgModAttr("_logRecordFactory")
+    val rv = factory === __lgRecordType ? __lgNewRecord(null, null, "", 0, "", PyTuple([]), null, null, null)
+             : pyCallV(factory, [null, null, "", 0, "", PyTuple([]), null, null], null)
+    pyCallM1(pyGetAttr(rv, "__dict__"), "update", d)
     rv
   }
-  m["getHandlerByName"] = __pyB("getHandlerByName") { a -> null }
-  m["getHandlerNames"] = __pyB("getHandlerNames") { a -> pyCall0(pyFrozenSetType) }
-  m["__all__"] = pyNewList(["BASIC_FORMAT", "CRITICAL", "DEBUG", "ERROR", "FATAL", "FileHandler", "Filter", "Formatter", "Handler", "INFO",
-                            "LogRecord", "Logger", "LoggerAdapter", "NOTSET", "NullHandler", "StreamHandler", "WARN", "WARNING",
-                            "addLevelName", "basicConfig", "critical", "debug", "disable", "error", "exception", "fatal", "getLevelName",
-                            "getLogger", "getLoggerClass", "info", "log", "makeLogRecord", "setLoggerClass", "shutdown", "warn", "warning",
-                            "getLogRecordFactory", "setLogRecordFactory", "lastResort", "raiseExceptions", "getLevelNamesMapping",
-                            "getHandlerByName", "getHandlerNames"])
+  m["getHandlerByName"] = __pyB("getHandlerByName") { a ->
+    __lgHandlersByName.get(__lgBind(a, "getHandlerByName", 0, ["name"], 1, __lgNoValues)[0], null)
+  }
+  m["getHandlerNames"] = __pyB("getHandlerNames") { a -> pyCall1(pyBuiltin("frozenset"), __lgHandlersByName) }
+  // captureWarnings(capture): warnings.showwarning replaced by _showwarning (the original kept),
+  // or put back.
+  m["captureWarnings"] = __pyB("captureWarnings") { a ->
+    val capture = __lgBind(a, "captureWarnings", 0, ["capture"], 1, __lgNoValues)[0]
+    val warnings = pyImport("warnings", 0, pyNoModule)
+    val module = __lgM()
+    if (pyTruth(capture)) {
+      if (pyGetAttr(module, "_warnings_showwarning") == null) {
+        pySetAttr(module, "_warnings_showwarning", pyGetAttr(warnings, "showwarning"))
+        pySetAttr(warnings, "showwarning", __lgShowWarning)
+      }
+    } else {
+      val original = pyGetAttr(module, "_warnings_showwarning")
+      if (original != null) {
+        pySetAttr(warnings, "showwarning", original)
+        pySetAttr(module, "_warnings_showwarning", null)
+      }
+    }
+    null
+  }
+  m["__all__"] = pyNewList(["BASIC_FORMAT", "BufferingFormatter", "CRITICAL", "DEBUG", "ERROR", "FATAL", "FileHandler", "Filter", "Formatter",
+                            "Handler", "INFO", "LogRecord", "Logger", "LoggerAdapter", "NOTSET", "NullHandler", "StreamHandler", "WARN",
+                            "WARNING", "addLevelName", "basicConfig", "captureWarnings", "critical", "debug", "disable", "error", "exception",
+                            "fatal", "getLevelName", "getLogger", "getLoggerClass", "info", "log", "makeLogRecord", "setLoggerClass",
+                            "shutdown", "warn", "warning", "getLogRecordFactory", "setLogRecordFactory", "lastResort", "raiseExceptions",
+                            "getLevelNamesMapping", "getHandlerByName", "getHandlerNames"])
   val made = pyNativeModule("logging", m)
-  __lgMade = made
+  __lgModule = made
+  // What needs the module itself: the default formatter, the last resort, the root and its manager.
+  __lgKeepOriginals()
+  made.set("_defaultFormatter", pyCall0(__lgFormatterType))
+  val last = pyCall1(__lgStderrHandlerType, 30)
+  made.set("_defaultLastResort", last)
+  made.set("lastResort", last)
+  val root = pyCall1(__lgRootLoggerType, 30)
+  pyTypeSetAttr(__lgLoggerType, "root", root)
+  pyTypeSetAttr(__lgLoggerType, "manager", pyCall1(__lgManagerType, root))
+  made.set("root", root)
   return made
 }

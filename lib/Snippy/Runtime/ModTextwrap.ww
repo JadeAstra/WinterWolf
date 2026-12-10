@@ -1,226 +1,466 @@
 import Snippy.Text.*
-// textwrap (the Snippy plan, part 5.3, step 3), in WinterWolf, after CPython's textwrap.py: the
-// words split by its own wordsep_re, wordsep_simple_re and sentence_end_re (the class's
-// attributes, which a subclass may replace), compiled by Snippy's re on ww's Regex (U15), then
-// wrapped, cut short and given a placeholder by its own steps, in its order.
+// textwrap for Snippy, written from the Library Reference's "textwrap" and CPython 3.14's answers:
+// TextWrapper (a Python class a program may subclass, its options plain attributes read at each
+// wrap), wrap, fill, shorten, dedent and indent.
+//
+// A text is cut into pieces: runs of whitespace, words, a word's parts after its hyphens, and
+// em-dashes (two or more hyphens between words). The pieces are then laid on lines greedily, a
+// piece too long for any line cut where it must be. The class's wordsep_re, wordsep_simple_re and
+// sentence_end_re hold the patterns those pieces and sentence ends are defined by, as programs see
+// them; while they are the class's own, the pieces are found here by hand, in one pass, and a
+// program's own pattern (a subclass's, or one set on the object) is used through re.
 
-internal fun __pyTwSpace(c : char) : bool => c == ' ' or c == '\t' or c == '\n' or c == '\r' or c == '\u{B}' or c == '\u{C}'
-internal fun __pyTwBlank(s : string) : bool => s.all { pyIsSpace(it) }
+// ---- Arguments ----
 
-// CPython 3.14's patterns, word for word (textwrap.TextWrapper's).
-internal val __pyTwWordsep = "\n        ( # any whitespace\n          [\\\t\\\n\\\u{B}\\\u{C}\\\r\\ ]+\n        | # em-dash between words\n          (?<=[\\w!\"\\'&.,?]) -{2,} (?=\\w)\n        | # word, possibly hyphenated\n          [^\\\t\\\n\\\u{B}\\\u{C}\\\r\\ ]+? (?:\n            # hyphenated word\n              -(?: (?<=[^\\d\\W]{2}-) | (?<=[^\\d\\W]-[^\\d\\W]-))\n              (?= [^\\d\\W] -? [^\\d\\W])\n            | # end of word\n              (?=[\\\t\\\n\\\u{B}\\\u{C}\\\r\\ ]|\\z)\n            | # em-dash\n              (?<=[\\w!\"\\'&.,?]) (?=-{2,}\\w)\n            )\n        )"
-internal val __pyTwWordsepSimple = "([\\\t\\\n\\\u{B}\\\u{C}\\\r\\ ]+)"
-internal val __pyTwSentenceEndPattern = "[a-z][\\.\\!\\?][\\\"\\']?\\z"
-
-// _split: the chunks the wordsep pattern gives (wordsep_re only where break_on_hyphens is True
-// itself), the empty ones left out.
-internal fun __pyTwSplit(w : any?, s : string) : List<string> {
-  val hyphens = __pyTwOpt(w, "break_on_hyphens")
-  val pattern = pyGetAttr(w, hyphens is bool and (hyphens as bool) ? "wordsep_re" : "wordsep_simple_re")
-  val out : List<string> = []
-  for c in pyIterable(pyCallMethodV(pattern, "split", [s], null)) {
-    if (c is string and (c as string).isNotEmpty()) { out.add(c as string) }
+// A call's arguments bound to `names` as a Python function binds them: the first `positional`
+// by place, the first `required` needed, `counted` added to the numbers a message gives (1 for a
+// method's self). Keywords not in `names` go to `rest` where it is given, else are an error.
+// pyUnbound stands for each argument not given.
+internal fun __pyTwBind(a : view PyArgs, fname : string, names : view List<string>, required : int, positional : int,
+                        counted : int = 0, rest : Map<string, any?>? = null) : List<any?> {
+  if (a.pos.size > positional) {
+    val most = positional + counted
+    val given = a.pos.size + counted
+    val takes = required == positional ? "$most positional argument${most == 1 ? "" : "s"}"
+                : "from ${required + counted} to $most positional arguments"
+    throw pyTypeError("$fname() takes $takes but $given ${given == 1 ? "was" : "were"} given")
+  }
+  val out : List<any?> = []
+  for i in 0..<names.size { out.add(i < a.pos.size ? a.pos[i] : pyUnbound) }
+  for (k, v) in a.kw {
+    val at = names.indexOf(k)
+    if (at < 0) {
+      if (rest == null) { throw pyTypeError("$fname() got an unexpected keyword argument '$k'" + pyDidYouMean(names, k)) }
+      rest!![k] = v
+    } else if (at < a.pos.size) {
+      throw pyTypeError("$fname() got multiple values for argument '$k'")
+    } else {
+      out[at] = v
+    }
+  }
+  val missing : List<string> = []
+  for i in 0..<required { if (out[i] === pyUnbound) { missing.add("'${names[i]}'") } }
+  if (missing.isNotEmpty()) {
+    val listed = missing.size == 1 ? missing[0] : missing.size == 2 ? "${missing[0]} and ${missing[1]}"
+                 : missing[..<(missing.size - 1)].join(", ") + ", and " + missing[missing.size - 1]
+    throw pyTypeError("$fname() missing ${missing.size} required positional argument${missing.size == 1 ? "" : "s"}: $listed")
   }
   return out
 }
 
-internal fun __pyTwOpt(w : any?, name : string) : any? => pyGetAttr(w, name)
-internal fun __pyTwStr(w : any?, name : string) : string => pyGetAttr(w, name) as string
+internal fun __pyTwOr(v : any?, otherwise : any?) : any? => v === pyUnbound ? otherwise : v
 
-internal fun __pyTwChunks(w : any?, text0 : string) : List<string> {
-  var text = text0
-  if (pyTruth(__pyTwOpt(w, "expand_tabs"))) { text = pyCall1(pyGetAttr(text, "expandtabs"), __pyTwOpt(w, "tabsize")) as string }
-  if (pyTruth(__pyTwOpt(w, "replace_whitespace"))) {
-    val sb = StringBuilder()
-    for c in text { sb.append(__pyTwSpace(c) ? ' ' : c) }
-    text = sb.toString()
-  }
-  val chunks = __pyTwSplit(w, text)
-  if (pyTruth(__pyTwOpt(w, "fix_sentence_endings"))) {
-    val ending = pyGetAttr(w, "sentence_end_re")
-    var i = 0
-    while (i < chunks.size - 1) {
-      if (chunks[i + 1] == " " and pyTruth(pyCallMethodV(ending, "search", [chunks[i]], null))) { chunks[i + 1] = "  "; i += 2 } else { i += 1 }
-    }
-  }
-  return chunks
+// ---- Characters ----
+
+// The six characters the patterns break words at (not every Unicode space: a no-break space is
+// part of a word).
+internal fun __pyTwGap(c : char) : bool => c == ' ' or (c >= '\t' and c <= '\r')
+
+// A word character as Python's patterns have it: a letter, any kind of digit or numeral, or '_'.
+internal fun __pyTwWord(c : char) : bool {
+  val cp = pyOrd(c)
+  if (cp < 128) { return (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or (c >= '0' and c <= '9') or c == '_' }
+  return pyCategory(cp).startsWith("L") or (pyCharClasses(cp) & pyClassNumeric) != 0
 }
 
-internal fun __pyTwLongWord(w : any?, rev : List<string>, line : List<string>, curLen : int, width : int) {
-  val spaceLeft = width < 1 ? 1 : width - curLen
-  if (pyTruth(__pyTwOpt(w, "break_long_words")) and spaceLeft > 0) {
-    var end = spaceLeft
-    val chunk = rev[rev.size - 1]
-    if (pyTruth(__pyTwOpt(w, "break_on_hyphens")) and chunk.size > spaceLeft) {
-      var hyphen = -1
-      for k in 0..<Math.min(spaceLeft, chunk.size) { if (chunk[k] == '-') { hyphen = k } }
-      if (hyphen > 0 and chunk[..<hyphen].any { it != '-' }) { end = hyphen + 1 }
-    }
-    val cut = Math.min(end, chunk.size)
-    line.add(chunk[..<cut])
-    rev[rev.size - 1] = chunk[cut..]
-  } else if (line.isEmpty()) {
-    line.add(rev.removeAt(rev.size - 1))
-  }
+// A word character that is not a decimal digit: what a hyphenated word's parts are made of.
+internal fun __pyTwLetter(c : char) : bool {
+  val cp = pyOrd(c)
+  if (cp < 128) { return (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or c == '_' }
+  return __pyTwWord(c) and (pyCharClasses(cp) & pyClassDecimal) == 0
 }
 
-internal fun __pyTwWrap(w : any?, text : string) : List<string> {
-  val chunks = __pyTwChunks(w, text)
-  val lines : List<string> = []
-  val fullWidth = pyIndex(__pyTwOpt(w, "width"))
-  if (fullWidth <= 0) { throw pyValueError("invalid width ${pyRepr(__pyTwOpt(w, "width"))} (must be > 0)") }
-  val initial = __pyTwStr(w, "initial_indent")
-  val subsequent = __pyTwStr(w, "subsequent_indent")
-  val maxLinesObj = __pyTwOpt(w, "max_lines")
-  val maxLines = maxLinesObj == null ? -1 : pyIndex(maxLinesObj)
-  val placeholder = __pyTwStr(w, "placeholder")
-  val drop = pyTruth(__pyTwOpt(w, "drop_whitespace"))
-  if (maxLinesObj != null) {
-    val indent = maxLines > 1 ? subsequent : initial
-    if (indent.size + pyCall0(pyGetAttr(placeholder, "lstrip")).toString().size > fullWidth) {
-      throw pyValueError("placeholder too large for max width")
-    }
-  }
-  chunks.reverse()
-  while (chunks.isNotEmpty()) {
-    val line : List<string> = []
-    var curLen = 0
-    val indent = lines.isNotEmpty() ? subsequent : initial
-    val width = fullWidth - indent.size
-    if (drop and __pyTwBlank(chunks[chunks.size - 1]) and lines.isNotEmpty()) { chunks.removeAt(chunks.size - 1) }
-    while (chunks.isNotEmpty()) {
-      val l = chunks[chunks.size - 1].size
-      if (curLen + l <= width) {
-        line.add(chunks.removeAt(chunks.size - 1))
-        curLen += l
-      } else { break }
-    }
-    if (chunks.isNotEmpty() and chunks[chunks.size - 1].size > width) {
-      __pyTwLongWord(w, chunks, line, curLen, width)
-      curLen = 0
-      for c in line { curLen += c.size }
-    }
-    if (drop and line.isNotEmpty() and __pyTwBlank(line[line.size - 1])) {
-      curLen -= line[line.size - 1].size
-      line.removeAt(line.size - 1)
-    }
-    if (line.isNotEmpty()) {
-      val restBlank = chunks.isEmpty() or (drop and chunks.size == 1 and __pyTwBlank(chunks[0]))
-      if (maxLinesObj == null or lines.size + 1 < maxLines or (restBlank and curLen <= width)) {
-        lines.add(indent + line.join(""))
+// What may come just before an em-dash: a word character or one of !"'&.,?
+internal fun __pyTwBeforeDash(c : char) : bool => __pyTwWord(c) or c == '!' or c == '"' or c == '\'' or c == '&' or c == '.' or c == ',' or c == '?'
+
+// Python's whitespace, as str.strip takes it away.
+internal fun __pyTwBlank(s : string) : bool {
+  for c in s { if (!pyIsSpace(c)) { return false } }
+  return true
+}
+internal fun __pyTwRstrip(s : string) : string {
+  var j = s.size
+  while (j > 0 and pyIsSpace(s[j - 1])) { j -= 1 }
+  return j == s.size ? s : s[..<j]
+}
+internal fun __pyTwLstrip(s : string) : string {
+  var i = 0
+  while (i < s.size and pyIsSpace(s[i])) { i += 1 }
+  return i == 0 ? s : s[i..]
+}
+
+// ---- Pieces ----
+
+// Whether the hyphen at `at` ends a piece: two word letters before it (or a letter, a hyphen and a
+// letter), and a letter, perhaps a hyphen, and a letter after it.
+internal fun __pyTwHyphenBreaks(s : string, at : int) : bool {
+  val n = s.size
+  if (at + 2 >= n or !__pyTwLetter(s[at + 1])) { return false }
+  val after = __pyTwLetter(s[at + 2]) or (s[at + 2] == '-' and at + 3 < n and __pyTwLetter(s[at + 3]))
+  if (!after or at < 2 or !__pyTwLetter(s[at - 1])) { return false }
+  return __pyTwLetter(s[at - 2]) or (at >= 3 and s[at - 2] == '-' and __pyTwLetter(s[at - 3]))
+}
+
+// The number of hyphens from `at` where two or more come and a word character follows them, else 0.
+internal fun __pyTwDashRun(s : string, at : int) : int {
+  var q = at
+  while (q < s.size and s[q] == '-') { q += 1 }
+  return q - at >= 2 and q < s.size and __pyTwWord(s[q]) ? q - at : 0
+}
+
+// The pieces of `s`, as wordsep_re (hyphens true) or wordsep_simple_re splits it.
+internal fun __pyTwPieces(s : string, hyphens : bool) : List<string> {
+  val out : List<string> = []
+  val n = s.size
+  var p = 0
+  while (p < n) {
+    var q = p + 1
+    if (__pyTwGap(s[p])) {
+      while (q < n and __pyTwGap(s[q])) { q += 1 }
+    } else if (!hyphens) {
+      while (q < n and !__pyTwGap(s[q])) { q += 1 }
+    } else {
+      val dashes = s[p] == '-' and p > 0 and __pyTwBeforeDash(s[p - 1]) ? __pyTwDashRun(s, p) : 0
+      if (dashes > 0) {
+        q = p + dashes
       } else {
-        var placed = false
-        while (line.isNotEmpty()) {
-          if (!__pyTwBlank(line[line.size - 1]) and curLen + placeholder.size <= width) {
-            line.add(placeholder)
-            lines.add(indent + line.join(""))
-            placed = true
-            break
-          }
-          curLen -= line[line.size - 1].size
-          line.removeAt(line.size - 1)
+        // A word: as short as it can be, ending after a hyphen that breaks, at a gap or the
+        // end, or before an em-dash.
+        while (true) {
+          if (q < n and s[q] == '-' and __pyTwHyphenBreaks(s, q)) { q += 1; break }
+          if (q == n or __pyTwGap(s[q])) { break }
+          if (__pyTwBeforeDash(s[q - 1]) and __pyTwDashRun(s, q) > 0) { break }
+          q += 1
         }
-        if (!placed) {
-          var done = false
-          if (lines.isNotEmpty()) {
-            val prev = pyCall0(pyGetAttr(lines[lines.size - 1], "rstrip")) as string
-            if (prev.size + placeholder.size <= fullWidth) {
-              lines[lines.size - 1] = prev + placeholder
-              done = true
-            }
-          }
-          if (!done) { lines.add(indent + (pyCall0(pyGetAttr(placeholder, "lstrip")) as string)) }
-        }
-        break
       }
     }
+    out.add(s[p..<q])
+    p = q
+  }
+  return out
+}
+
+// Whether a piece ends a sentence as sentence_end_re has it: a lowercase ASCII letter, then . ! or
+// ?, then perhaps a quote, at its end.
+internal fun __pyTwSentenceEnd(s : string) : bool {
+  var n = s.size
+  if (n > 0 and (s[n - 1] == '"' or s[n - 1] == '\'')) { n -= 1 }
+  if (n < 2) { return false }
+  val stop = s[n - 1]
+  val letter = s[n - 2]
+  return (stop == '.' or stop == '!' or stop == '?') and letter >= 'a' and letter <= 'z'
+}
+
+// The patterns, as programs see them. Their text is CPython's.
+internal val __pyTwGapClass = "[\\\t\\\n\\\u{B}\\\u{C}\\\r\\ ]"
+internal val __pyTwWordsepText = "\n        ( # any whitespace\n          " + __pyTwGapClass + "+\n" +
+  "        | # em-dash between words\n          (?<=[\\w!\"\\'&.,?]) -{2,} (?=\\w)\n" +
+  "        | # word, possibly hyphenated\n          [^\\\t\\\n\\\u{B}\\\u{C}\\\r\\ ]+? (?:\n" +
+  "            # hyphenated word\n              -(?: (?<=[^\\d\\W]{2}-) | (?<=[^\\d\\W]-[^\\d\\W]-))\n" +
+  "              (?= [^\\d\\W] -? [^\\d\\W])\n            | # end of word\n              (?=" + __pyTwGapClass + "|\\z)\n" +
+  "            | # em-dash\n              (?<=[\\w!\"\\'&.,?]) (?=-{2,}\\w)\n            )\n        )"
+internal lazy val __pyTwWordsep : any? = __pyReCompile(__pyTwWordsepText, 96)
+internal lazy val __pyTwWordsepSimple : any? = __pyReCompile("(" + __pyTwGapClass + "+)", 32)
+internal lazy val __pyTwSentenceEndRe : any? = __pyReCompile("[a-z][\\.\\!\\?][\\\"\\']?\\z", 32)
+internal lazy val __pyTwTrans : PyDict = run {
+  val d = PyDict()
+  for c in [9, 10, 11, 12, 13, 32] { d.set(c, 32) }
+  d
+}
+
+// The text made ready and cut into pieces, with the object's options.
+internal fun __pyTwSplit(w : any?, text0 : any?) : List<string> {
+  var text = text0
+  if (pyTruth(pyGetAttr(w, "expand_tabs"))) {
+    val size = pyGetAttr(w, "tabsize")
+    if (!(text is string and size is int and !(text as string).contains('\t'))) { text = pyCallM1(text, "expandtabs", size) }
+  }
+  if (pyTruth(pyGetAttr(w, "replace_whitespace"))) {
+    val trans = pyGetAttr(w, "unicode_whitespace_trans")
+    if (trans === __pyTwTrans and text is string) {
+      val s = text as string
+      var i = 0
+      while (i < s.size and !(s[i] != ' ' and __pyTwGap(s[i]))) { i += 1 }
+      if (i < s.size) {
+        val sb = StringBuilder()
+        for c in s { sb.append(__pyTwGap(c) ? ' ' : c) }
+        text = sb.toString()
+      }
+    } else {
+      text = pyCallM1(text, "translate", trans)
+    }
+  }
+  val hyphensObj = pyGetAttr(w, "break_on_hyphens")
+  val hyphens = hyphensObj is bool and (hyphensObj as bool)
+  val pattern = pyGetAttr(w, hyphens ? "wordsep_re" : "wordsep_simple_re")
+  var pieces : List<string> = []
+  if (text is string and pattern === (hyphens ? __pyTwWordsep : __pyTwWordsepSimple)) {
+    pieces = __pyTwPieces(text as string, hyphens)
+  } else {
+    for c in pyIterable(pyCallM1(pattern, "split", text)) {
+      if (pyTruth(c)) { pieces.add(c as string) }
+    }
+  }
+  if (pyTruth(pyGetAttr(w, "fix_sentence_endings"))) {
+    val ending = pyGetAttr(w, "sentence_end_re")
+    val own = ending === __pyTwSentenceEndRe
+    var i = 0
+    while (i + 1 < pieces.size) {
+      if (pieces[i + 1] == " " and (own ? __pyTwSentenceEnd(pieces[i]) : pyTruth(pyCallM1(ending, "search", pieces[i])))) {
+        pieces[i + 1] = "  "
+        i += 2
+      } else {
+        i += 1
+      }
+    }
+  }
+  return pieces
+}
+
+// ---- Lines ----
+
+// A width as the lines use it: whole, and whether it was given as a float (a float width works
+// until a word must be cut by it, which slicing refuses).
+internal class PyTwWidth(val whole : int, val fraction : bool, val part : bool = false)
+
+internal fun __pyTwWidthOf(x : any?) : PyTwWidth {
+  if (pyLeB(x, 0)) { throw pyValueError("invalid width ${pyRepr(x)} (must be > 0)") }
+  if (x is int) { return PyTwWidth(x as int, false) }
+  if (x is float) {
+    val f = x as float
+    if (f >= 4.0e18) { return PyTwWidth(4000000000000000000, true) }
+    return PyTwWidth(Math.floor(f).toInt(), true, Math.floor(f) != f)
+  }
+  if (x is bool) { return PyTwWidth(1, false) }
+  if (x is BigInt) { return PyTwWidth(4000000000000000000, false) }
+  return PyTwWidth(pyIndex(x), false)
+}
+
+// max_lines as the lines use it: -1 for None, else the least whole number not below it.
+internal fun __pyTwMaxLines(x : any?) : int {
+  if (x == null) { return -1 }
+  if (x is int) { return Math.max(x as int, 0) }
+  if (x is bool) { return x == true ? 1 : 0 }
+  if (x is float) {
+    val f = x as float
+    return f <= 0.0 ? 0 : f >= 4.0e18 ? 4000000000000000000 : Math.ceil(f).toInt()
+  }
+  pyGtB(x, 1)   // the TypeError a comparison gives, for what cannot be compared
+  return Math.max(pyIndex(x), 0)
+}
+
+internal fun __pyTwLen(x : any?) : int => x is string ? (x as string).size : pyLength(x)
+internal fun __pyTwGlue(indent : any?, text : string) : any? => indent is string ? (indent as string) + text : pyAdd(indent, text)
+
+internal fun __pyTwWrap(w : any?, text : any?) : List<any?> {
+  val pieces = __pyTwSplit(w, text)
+  val width = __pyTwWidthOf(pyGetAttr(w, "width"))
+  val maxLinesObj = pyGetAttr(w, "max_lines")
+  val maxLines = __pyTwMaxLines(maxLinesObj)
+  if (maxLines >= 0) {
+    val indent = pyGetAttr(w, maxLines > 1 ? "subsequent_indent" : "initial_indent")
+    val placeholder = pyGetAttr(w, "placeholder")
+    val bare = placeholder is string ? __pyTwLstrip(placeholder as string) : pyCallM0(placeholder, "lstrip")
+    if (__pyTwLen(indent) + __pyTwLen(bare) > width.whole) { throw pyValueError("placeholder too large for max width") }
+  }
+  val lines : List<any?> = []
+  var at = 0
+  while (at < pieces.size) {
+    val indent = pyGetAttr(w, lines.isEmpty() ? "initial_indent" : "subsequent_indent")
+    val room = width.whole - __pyTwLen(indent)
+    val drop = pyTruth(pyGetAttr(w, "drop_whitespace"))
+    // Whitespace that would start a line after the first goes.
+    if (drop and lines.isNotEmpty() and __pyTwBlank(pieces[at])) {
+      at += 1
+      if (at == pieces.size) { break }
+    }
+    val line : List<string> = []
+    var used = 0
+    while (at < pieces.size and used + pieces[at].size <= room) {
+      line.add(pieces[at])
+      used += pieces[at].size
+      at += 1
+    }
+    // A piece no line can hold: cut to fill this one, or put whole on a line of its own.
+    if (at < pieces.size and pieces[at].size > room) {
+      val piece = pieces[at]
+      if (pyTruth(pyGetAttr(w, "break_long_words"))) {
+        val left = room < 1 ? 1 : room - used
+        // A float width leaves a float room, which finding a hyphen and slicing refuse.
+        val floatRoom = width.fraction and room >= 1
+        if (floatRoom and (left > 0 or (left == 0 and width.part))) {
+          throw pyTypeError("slice indices must be integers or None or have an __index__ method")
+        }
+        var end = left
+        if (left > 0 and pyTruth(pyGetAttr(w, "break_on_hyphens")) and piece.size > left) {
+          var h = Math.min(left, piece.size) - 1
+          while (h >= 0 and piece[h] != '-') { h -= 1 }
+          if (h > 0) {
+            var k = 0
+            while (k < h and piece[k] == '-') { k += 1 }
+            if (k < h) { end = h + 1 }
+          }
+        }
+        if (left <= 0) {
+          // The line is full: the piece waits for the next.
+        } else if (piece.isEmpty() and room < 0) {
+          at += 1   // nothing left of a cut word: CPython would loop here for ever
+        } else {
+          val cut = Math.min(end, piece.size)
+          line.add(piece[..<cut])
+          pieces[at] = piece[cut..]
+          used += cut
+        }
+      } else if (line.isEmpty()) {
+        line.add(piece)
+        used += piece.size
+        at += 1
+      }
+    }
+    if (drop and line.isNotEmpty() and __pyTwBlank(line[line.size - 1])) {
+      used -= line[line.size - 1].size
+      line.removeAt(line.size - 1)
+    }
+    if (line.isEmpty()) { continue }
+    val restGone = at == pieces.size or (drop and at == pieces.size - 1 and __pyTwBlank(pieces[at]))
+    if (maxLines < 0 or lines.size + 1 < maxLines or (restGone and used <= room)) {
+      lines.add(__pyTwGlue(indent, line.join("")))
+      continue
+    }
+    // The last line allowed, with more to come: the placeholder ends it, after as many of its
+    // pieces as leave room, or ends the line before, or stands alone.
+    val placeholder = pyGetAttr(w, "placeholder") as string
+    while (line.isNotEmpty()) {
+      val last = line[line.size - 1]
+      if (!__pyTwBlank(last) and used + placeholder.size <= room) {
+        line.add(placeholder)
+        lines.add(__pyTwGlue(indent, line.join("")))
+        return lines
+      }
+      used -= last.size
+      line.removeAt(line.size - 1)
+    }
+    if (lines.isNotEmpty()) {
+      val before = __pyTwRstrip(lines[lines.size - 1] as string)
+      if (before.size + placeholder.size <= width.whole) {
+        lines[lines.size - 1] = before + placeholder
+        return lines
+      }
+    }
+    lines.add(__pyTwGlue(indent, __pyTwLstrip(placeholder)))
+    return lines
   }
   return lines
 }
 
-internal val __pyTwNames = ["width", "initial_indent", "subsequent_indent", "expand_tabs", "replace_whitespace",
-  "fix_sentence_endings", "break_long_words", "drop_whitespace", "break_on_hyphens", "tabsize"].frozen()
-internal val __pyTwDefaults : frozen List<any?> = [70, "", "", true, true, false, true, true, true, 8].frozen()
+// ---- TextWrapper ----
+
+internal val __pyTwOptionNames = ["width", "initial_indent", "subsequent_indent", "expand_tabs", "replace_whitespace",
+  "fix_sentence_endings", "break_long_words", "drop_whitespace", "break_on_hyphens", "tabsize", "max_lines", "placeholder"].frozen()
+internal val __pyTwOptionDefaults : frozen List<any?> = [70, "", "", true, true, false, true, true, true, 8, null, " [...]"].frozen()
 
 internal lazy val __pyTextWrapperType : PyType = pyLibClass("TextWrapper", "textwrap", [pyObjectType], {
-  "wordsep_re": __pyReCompile(__pyTwWordsep, 96),
-  "wordsep_simple_re": __pyReCompile(__pyTwWordsepSimple, 32),
-  "sentence_end_re": __pyReCompile(__pyTwSentenceEndPattern, 32),
+  "unicode_whitespace_trans": __pyTwTrans,
+  "wordsep_re": __pyTwWordsep,
+  "wordsep_simple_re": __pyTwWordsepSimple,
+  "sentence_end_re": __pyTwSentenceEndRe,
   "__init__": pyLibMethod("TextWrapper", "__init__") { self, a ->
-    a.only(__pyTwNames + ["max_lines", "placeholder"])
-    if (a.pos.size > __pyTwNames.size) {
-      throw pyTypeError("TextWrapper.__init__() takes from 1 to 11 positional arguments but ${a.pos.size + 1} were given")
-    }
-    for (i, name) in __pyTwNames.withIndex() {
-      pySetAttr(self, name, i < a.pos.size ? a.pos[i] : a.has(name) ? a.get(name, null) : __pyTwDefaults[i])
-    }
-    pySetAttr(self, "max_lines", a.get("max_lines", null))
-    pySetAttr(self, "placeholder", a.get("placeholder", " [...]"))
+    val v = __pyTwBind(a, "TextWrapper.__init__", __pyTwOptionNames, 0, 10, 1)
+    for (i, name) in __pyTwOptionNames.withIndex() { pySetAttr(self, name, __pyTwOr(v[i], __pyTwOptionDefaults[i])) }
     null
   },
-  "wrap": pyLibMethod("TextWrapper", "wrap") { self, a -> pyNewList(__pyTwWrap(self, a.pos[0] as string).map { it as any? }.toList()) },
-  "fill": pyLibMethod("TextWrapper", "fill") { self, a -> __pyTwWrap(self, a.pos[0] as string).join("\n") }
+  "wrap": pyLibMethod("TextWrapper", "wrap") { self, a ->
+    pyNewList(__pyTwWrap(self, __pyTwBind(a, "TextWrapper.wrap", ["text"], 1, 1, 1)[0]))
+  },
+  "fill": pyLibMethod("TextWrapper", "fill") { self, a ->
+    val text = __pyTwBind(a, "TextWrapper.fill", ["text"], 1, 1, 1)[0]
+    __pyStrJoin("\n", pyCallM1(self, "wrap", text))
+  },
 })
 
-// A TextWrapper of a module function's width and keywords.
-internal fun __pyTwOf(a : view PyArgs, widthAt : int, extra : view Map<string, any?>) : any? {
-  val names : List<string> = []
-  val values : List<any?> = []
-  val width = a.pos.size > widthAt ? a.pos[widthAt] : a.get("width", 70)
-  names.add("width")
-  values.add(width)
-  for (k, v) in a.kw { if (k != "width") { names.add(k); values.add(v) } }
-  for (k, v) in extra { names.add(k); values.add(v) }
-  return pyCallV(__pyTextWrapperType, values, names)
+// wrap and fill as module functions: a TextWrapper of the width and keywords given, then its own.
+internal fun __pyTwModuleCall(a : view PyArgs, name : string) : any? {
+  val rest : Map<string, any?> = {:}
+  val v = __pyTwBind(a, name, ["text", "width"], 1, 2, 0, rest)
+  val names : List<string> = ["width"]
+  val values : List<any?> = [__pyTwOr(v[1], 70)]
+  for (k, x) in rest { names.add(k); values.add(x) }
+  return pyCallM1(pyCallV(__pyTextWrapperType, values, names), name, v[0])
 }
 
-internal fun __pyDedent(text : string) : string {
-  if (text.isEmpty()) { return text }
-  if (__pyTwBlank(text)) { return "\n".repeat(text.count { it == '\n' }) }
+// dedent: the whitespace (spaces and tabs) every line that is not blank starts with, taken away;
+// a blank line left empty.
+internal fun __pyTwDedent(text : string) : string {
   val lines = text.split("\n")
-  val solid = lines.filter { it.isNotEmpty() and !__pyTwBlank(it) }
-  var l1 = solid[0]
-  var l2 = solid[0]
-  for l in solid {
-    if (pyLess(l, l1)) { l1 = l }
-    if (pyLess(l2, l)) { l2 = l }
+  var margin : string? = null
+  for line in lines {
+    if (__pyTwBlank(line)) { continue }
+    var k = 0
+    val most = margin == null ? line.size : Math.min(margin!!.size, line.size)
+    while (k < most and (line[k] == ' ' or line[k] == '\t') and (margin == null or line[k] == margin!![k])) { k += 1 }
+    margin = line[..<k]
+    if (k == 0) { break }
   }
-  var margin = 0
-  for k in 0..<l1.size {
-    margin = k
-    if (l1[k] != l2[k] or !(l1[k] == ' ' or l1[k] == '\t')) { break }
+  val cut = margin == null ? 0 : margin!!.size
+  val sb = StringBuilder()
+  for (i, line) in lines.withIndex() {
+    if (i > 0) { sb.append('\n') }
+    if (!__pyTwBlank(line)) { sb.append(cut == 0 ? line : line[cut..]) }
   }
-  return lines.map { it.isNotEmpty() and __pyTwBlank(it) ? "" : (margin <= it.size ? it[margin..] : "") }.join("\n")
+  return sb.toString()
 }
-internal fun pyLess(a : string, b : string) : bool => a.compareTo(b) < 0
+
+// indent: `prefix` put before each line the predicate takes (by default, each not blank).
+internal fun __pyTwIndent(text : any?, prefix : any?, predicate : any?) : any? {
+  val parts : List<any?> = []
+  if (text is string) {
+    val s = text as string
+    var start = 0
+    var i = 0
+    while (start < s.size) {
+      while (i < s.size and !__pyIsLineBreak(s[i])) { i += 1 }
+      if (i < s.size) {
+        i += s[i] == '\r' and i + 1 < s.size and s[i + 1] == '\n' ? 2 : 1
+      }
+      val line = s[start..<i]
+      if (predicate == null ? !__pyTwBlank(line) : pyTruth(pyCall1(predicate, line))) { parts.add(prefix) }
+      parts.add(line)
+      start = i
+    }
+  } else {
+    for line in pyIterable(pyCallM1(text, "splitlines", true)) {
+      if (predicate == null ? pyTruth(pyCallM0(line, "strip")) : pyTruth(pyCall1(predicate, line))) { parts.add(prefix) }
+      parts.add(line)
+    }
+  }
+  return __pyStrJoin("", parts)
+}
 
 fun pyTextwrapModule() : PyModule {
   val m : Map<string, any?> = {:}
+  m["__all__"] = pyNewList(["TextWrapper", "wrap", "fill", "dedent", "indent", "shorten"])
   m["TextWrapper"] = __pyTextWrapperType
-  m["wrap"] = __pyB("wrap") { a -> pyCall1(pyGetAttr(__pyTwOf(a, 1, {:}), "wrap"), a.pos[0]) }
-  m["fill"] = __pyB("fill") { a -> pyCall1(pyGetAttr(__pyTwOf(a, 1, {:}), "fill"), a.pos[0]) }
+  m["wrap"] = __pyB("wrap") { a -> __pyTwModuleCall(a, "wrap") }
+  m["fill"] = __pyB("fill") { a -> __pyTwModuleCall(a, "fill") }
   m["shorten"] = __pyB("shorten") { a ->
-    val text = a.pos[0] as string
-    val words = pyCall0(pyGetAttr(pyCall0(pyGetAttr(text, "strip")), "split")) as List<any?>
-    pyCall1(pyGetAttr(__pyTwOf(a, 1, {"max_lines": 1}), "fill"), words.map { it as string }.join(" "))
+    val rest : Map<string, any?> = {:}
+    val v = __pyTwBind(a, "shorten", ["text", "width"], 2, 2, 0, rest)
+    if ("max_lines" in rest.keys) { throw pyTypeError("textwrap.TextWrapper() got multiple values for keyword argument 'max_lines'") }
+    val names : List<string> = ["width", "max_lines"]
+    val values : List<any?> = [v[1], 1]
+    for (k, x) in rest { names.add(k); values.add(x) }
+    val text = v[0]
+    val squeezed = text is string ? pySplitWhitespace(text as string, -1) : pyCallM0(pyCallM0(text, "strip"), "split")
+    pyCallM1(pyCallV(__pyTextWrapperType, values, names), "fill", __pyStrJoin(" ", squeezed))
   }
   m["dedent"] = __pyB("dedent") { a ->
-    val t = a.pos[0]
-    if (!(t is string)) { throw pyTypeError("expected str object, not ${pyTypeName(t)}") }
-    __pyDedent(t as string)
+    val text = __pyTwBind(a, "dedent", ["text"], 1, 1)[0]
+    if (!(text is string)) { throw pyTypeError("expected str object, not '${pyTypeName(text)}'") }
+    __pyTwDedent(text as string)
   }
   m["indent"] = __pyB("indent") { a ->
-    val text = a.pos[0] as string
-    val prefix = a.pos.size > 1 ? a.pos[1] as string : a.get("prefix", "") as string
-    val predicate = a.pos.size > 2 ? a.pos[2] : a.get("predicate", null)
-    val lines = pyCall1(pyGetAttr(text, "splitlines"), true) as List<any?>
-    val sb = StringBuilder()
-    for x in lines {
-      val line = x as string
-      if (predicate == null ? !(line.isNotEmpty() and __pyTwBlank(line)) : pyTruth(pyCall1(predicate, line))) { sb.append(prefix) }
-      sb.append(line)
-    }
-    sb.toString()
+    val v = __pyTwBind(a, "indent", ["text", "prefix", "predicate"], 2, 3)
+    __pyTwIndent(v[0], v[1], __pyTwOr(v[2], null))
   }
   return pyNativeModule("textwrap", m)
 }
