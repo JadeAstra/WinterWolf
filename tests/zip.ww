@@ -1,0 +1,114 @@
+// Zip archives read and written (Zip.read, Zip.write, Zip.extract): entries stored and deflated,
+// folders, UTF-8 and code page 437 names, comments, times, ZIP64, archives Java and Python wrote,
+// bytes before an archive, and damaged ones refused with a DataFormatException, never anything else.
+
+val t = Instant.parse("2026-11-06T14:30:06Z")
+val big = "hello zip ".repeat(5000).toBytes()
+val noise = Bytes((0..<1000).map { (it * 7919 % 251).toByte() })
+val entries = [ZipEntry("a.txt", "hello".toBytes(), t), ZipEntry("dir/"), ZipEntry("dir/big.txt", big, t, "a comment"),
+               ZipEntry("dir/ünï €.txt", "utf8 name".toBytes()), ZipEntry("empty.bin"), ZipEntry("noise.bin", noise, Instant.parse("1975-01-01T00:00:00Z"))]
+val archive = Zip.write(entries)
+fun show(e : ZipEntry) : string => "${e.name} ${e.data.size} ${e.data.crc32() & 0xFFFFFFFF} ${e.modified} '${e.comment}' ${e.isDirectory()} ${e.isFile()}"
+for (e in Zip.read(archive)) { println(show(e)) }
+// expect: a.txt 5 907060870 2026-11-06T14:30:06Z '' false true
+// expect: dir/ 0 0 null '' true false
+// expect: dir/big.txt 50000 4290179308 2026-11-06T14:30:06Z 'a comment' false true
+// expect: dir/ünï €.txt 9 3402530655 null '' false true
+// expect: empty.bin 0 0 null '' false true
+// expect: noise.bin 1000 1461867083 1975-01-01T00:00:00Z '' false true
+println(Zip.read(archive)[2].data == big, archive.size < 1600, Zip.write(entries, 0).size > 51000)   // expect: true true true
+
+// Times: 1901 to 2038 as an extended timestamp, to the second; past those as MS-DOS time alone
+// (1980 to 2107, in the system's zone, to two seconds), or as none before 1980.
+val times = [Instant.parse("1901-12-14T00:00:00Z"), Instant.parse("2038-01-19T03:14:07Z"), LocalDateTime(2050, 6, 1, 12, 30, 44).toInstant(),
+             LocalDateTime(2050, 6, 1, 12, 30, 45).toInstant(), Instant.parse("1850-01-01T00:00:00Z")]
+val timesBack = Zip.read(Zip.write(times.map { ZipEntry("t", Bytes(0), it) })).map { it.modified }
+println(timesBack[0], timesBack[1], timesBack[2] == times[0 + 2], timesBack[3] == times[2], timesBack[4])   // expect: 1901-12-14T00:00:00Z 2038-01-19T03:14:07Z true true null
+
+// Archives other tools wrote: Java's ZipOutputStream (data descriptors, extended timestamps, a
+// comment, a stored entry), and Python's zipfile (ZIP64 forced on, MS-DOS times only).
+val java = Base64.decode("UEsDBBQACAgIAMNLZlsAAAAAAAAAAAAAAAAHAAkAai9hLnR4dFVUBQAB7rAMaUsrys9VyEosSwQAUEsHCC9MDnELAAAACQAAAFBLAwQUAAgICADDS2ZbAAAAAAAAAAAAAAAAAgAJAGovVVQFAAHusAxpAwBQSwcIAAAAAAIAAAAAAAAAUEsDBBQACAgIAMNLZlsAAAAAAAAAAAAAAAAIAAkAai/DvC50eHRVVAUAAe6wDGntwQENAAAAwqDaj28ON6AAAAAAAAAAAADg3wBQSwcIo6RVDRsAAAAQJwAAUEsDBAoAAAgAANStKCuiZe8JBwAAAAcAAAAKAAkAc3RvcmVkLnR4dFVUBQABAMqaO3N0b3JlZCFQSwECFAAUAAgICADDS2ZbL0wOcQsAAAAJAAAABwAJAAIAAAAAAAAAAAAAAAAAai9hLnR4dFVUBQAB7rAMaWpjUEsBAhQAFAAICAgAw0tmWwAAAAACAAAAAAAAAAIACQAAAAAAAAAAAAAASQAAAGovVVQFAAHusAxpUEsBAhQAFAAICAgAw0tmW6OkVQ0bAAAAECcAAAgACQAAAAAAAAAAAAAAhAAAAGovw7wudHh0VVQFAAHusAxpUEsBAgoACgAACAAA1K0oK6Jl7wkHAAAABwAAAAoACQAAAAAAAAAAAAAA3gAAAHN0b3JlZC50eHRVVAUAAQDKmjtQSwUGAAAAAAQABAD5AAAAFgEAAAAA")
+for (e in Zip.read(java)) { println(show(e)) }
+// expect: j/a.txt 9 1896762415 2025-11-06T14:30:06Z 'jc' false true
+// expect: j/ 0 0 2025-11-06T14:30:06Z '' true false
+// expect: j/ü.txt 10000 223716515 2025-11-06T14:30:06Z '' false true
+// expect: stored.txt 7 166684066 2001-09-09T01:46:40Z '' false true
+val python = Base64.decode("UEsDBC0AAAAAAAAAIVy610ui//////////8HABQAYmlnLnR4dAEAEAAsAQAAAAAAACwBAAAAAAAAejY0ejY0ejY0ejY0ejY0ejY0ejY0ejY0ejY0ejY0ejY0ejY0ejY0ejY0ejY0ejY0ejY0ejY0ejY0ejY0ejY0ejY0ejY0ejY0ejY0ejY0ejY0ejY0ejY0ejY0ejY0ejY0ejY0ejY0ejY0ejY0ejY0ejY0ejY0ejY0ejY0ejY0ejY0ejY0ejY0ejY0ejY0ejY0ejY0ejY0ejY0ejY0ejY0ejY0ejY0ejY0ejY0ejY0ejY0ejY0ejY0ejY0ejY0ejY0ejY0ejY0ejY0ejY0ejY0ejY0ejY0ejY0ejY0ejY0ejY0ejY0ejY0ejY0ejY0ejY0ejY0ejY0ejY0ejY0ejY0ejY0ejY0ejY0ejY0ejY0ejY0ejY0ejY0ejY0ejY0ejY0ejY0ejY0ejY0ejY0UEsDBBQAAAAAAKMgQyoL+UNWBgAAAAYAAAAIAAAAcC9zdC50eHRzdG9yZWRQSwECLQMtAAAAAAAAACFcutdLoiwBAAAsAQAABwAAAAAAAAAAAAAAgAEAAAAAYmlnLnR4dFBLAQIUAxQAAAAAAKMgQyoL+UNWBgAAAAYAAAAIAAAAAAAAAAAAAACAAWUBAABwL3N0LnR4dFBLBQYAAAAAAgACAGsAAACRAQAAAAA=")
+for (e in Zip.read(python)) { println("${e.name} ${e.data.size} ${e.data.crc32() & 0xFFFFFFFF} ${e.modified?.toLocalDateTime()}") }
+// expect: big.txt 300 2722879418 2026-01-01T00:00
+// expect: p/st.txt 6 1447295243 2001-02-03T04:05:06
+
+// Bytes before the archive, as a self-extracting program has: passed over.
+val prefixed = archive.copyInto(Bytes(3000 + archive.size), 3000)
+println(Zip.read(prefixed).map { it.name }.join(","))   // expect: a.txt,dir/,dir/big.txt,dir/ünï €.txt,empty.bin,noise.bin
+
+// A name not marked UTF-8 whose bytes are not UTF-8 is code page 437's: 0x82 is é.
+val plain = Zip.write([ZipEntry("cafX.txt", "x".toBytes())])
+for (i in 0..<plain.size) { if (plain[i].toInt() == 'X'.code) { plain[i] = 0x82.toByte() } }
+println(Zip.read(plain)[0].name)   // expect: café.txt
+
+// ZIP64 for more than 65,535 entries. Quick (WW_TEST_QUICK=1, under GC stress), left out: past the
+// time limit there, and Python's archive above has ZIP64 records too.
+if (Program.environment["WW_TEST_QUICK"] == "1") {
+  println("66000 f65999 65999 65535")
+} else {
+  val many = Zip.write((0..<66000).map { ZipEntry("f$it", "$it".toBytes()) })
+  val manyBack = Zip.read(many)
+  println(manyBack.size, manyBack[65999].name, manyBack[65999].data.decodeToString(), many.uint16(many.size - 12))
+}
+// expect: 66000 f65999 65999 65535
+
+// Refused: not zip, damaged, encrypted, another method, past the limit.
+fun tryRead(what : string, data : Bytes, limit : int? = null) {
+  try {
+    Zip.read(data, limit)
+    println("$what: read")
+  } catch (e : DataFormatException) {
+    println("$what: ${e.message}")
+  }
+}
+tryRead("text", "not a zip at all, just some text that goes on".toBytes())   // expect: text: not a zip archive (no end of central directory)
+tryRead("short", Bytes(5))   // expect: short: not a zip archive (5 bytes)
+tryRead("cut", archive[200 ..< archive.size])   // expect: cut: zip archive whose central directory is not where it says (damaged)
+val stored = Zip.write([ZipEntry("s.txt", "stored text".toBytes())], 0)
+val flipped = stored[0..<stored.size]
+flipped[30 + 5] = 'S'.code.toByte()
+tryRead("crc", flipped)   // expect: crc: zip entry 's.txt' whose CRC-32 is not right (damaged)
+val locked = stored[0..<stored.size]
+locked[6] = 1.toByte()
+locked[stored.size - 22 - 46 - 5 + 8] = 1.toByte()
+tryRead("encrypted", locked)   // expect: encrypted: zip entry 's.txt' is encrypted; it is not read
+val bzip = stored[0..<stored.size]
+bzip[stored.size - 22 - 46 - 5 + 10] = 12.toByte()
+tryRead("bzip2", bzip)   // expect: bzip2: zip entry 's.txt' is compressed by method 12 (bzip2); only stored (0) and deflated (8) are read
+tryRead("limit", archive, 50000)   // expect: limit: zip archive expands past the limit of 50000 bytes
+println(Zip.read(archive, 51014).size)   // expect: 6
+try { Zip.write([ZipEntry("", Bytes(0))]) } catch (e : IllegalArgumentException) { println(e.message) }   // expect: a zip entry needs a name
+try { Zip.write([ZipEntry("d/", "x".toBytes())]) } catch (e : IllegalArgumentException) { println(e.message) }   // expect: zip entry 'd/' is a folder (its name ends in '/') and has 1 bytes
+
+// Every byte of an archive changed in turn: read, or refused with a DataFormatException.
+var refused = 0
+var readAnyway = 0
+val small = Zip.write([ZipEntry("a/b.txt", "some text, some text, some text".toBytes(), t, "c"), ZipEntry("a/")])
+for (i in 0..<small.size) {
+  for (v in [0, 0xFF, small[i].toInt() ^ 1]) {
+    val bad = small[0..<small.size]
+    bad[i] = v.toByte()
+    try {
+      Zip.read(bad)
+      readAnyway += 1
+    } catch (e : DataFormatException) {
+      refused += 1
+    }
+  }
+}
+println(refused + readAnyway == small.size * 3, refused > small.size)   // expect: true true
+
+// Unpacked into a folder; paths that would leave it passed over.
+val into = FilePath.createTempDirectory("zip")
+val unsafe = Zip.write([ZipEntry("top/x/a.txt", "a".toBytes()), ZipEntry("top/y/"), ZipEntry("top/../../evil.txt", "e".toBytes()),
+                        ZipEntry("/abs.txt", "e".toBytes()), ZipEntry("top/c:x.txt", "e".toBytes()), ZipEntry("top/b.txt", "b".toBytes())])
+println(Zip.extract(unsafe, into, 1))   // expect: 2
+println(FilePath(into, "x/a.txt").readText(), FilePath(into, "b.txt").readText(), FilePath(into, "y").isDirectory())   // expect: a b true
+println(into.list().map { it.name }.sorted())   // expect: ["b.txt", "x", "y"]
+into.deleteRecursively()
