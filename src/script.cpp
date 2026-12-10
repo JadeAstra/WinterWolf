@@ -1690,6 +1690,10 @@ void registerScriptsHere(VM& vm) {
             session->importsLimited = wasLimited;
             session->importRoots = wasRoots;
         };
+        // The cache's writer may still be writing the program out (keepProgram, which takes it not
+        // to change): what this compiles goes into that program, so the writer is waited for
+        // first (2026-12-10: JSnip's evals, compiled one after another, crashed ww in writeProgram).
+        waitForKeeping();
         try {
             module = session->compileHere(source, name, directory, declared, contract, api, gives, modules, snippy);
         } catch (const CompileError& e) {

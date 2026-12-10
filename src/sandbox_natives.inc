@@ -187,6 +187,7 @@
 {"__icuZoneTransition", SandboxClass::Harmless, "the system's zone database, the same for everyone"},
 {"__isFrozen", SandboxClass::Harmless, ""},
 {"__isOpen", SandboxClass::Harmless, ""},
+{"__jsnipFrames", SandboxClass::Harmless, "the program's own source paths"},
 {"__localOffset", SandboxClass::Inside, "the sandbox's time zone, UTC"},
 {"__memberCall", SandboxClass::Harmless, ""},
 {"__memberGet", SandboxClass::Harmless, ""},

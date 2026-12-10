@@ -1,0 +1,35 @@
+// The errors operations raise, with V8's messages.
+const tries = [
+  () => undefinedName,
+  () => null.prop,
+  () => undefined.prop,
+  () => { const o = {}; o.method(); },
+  () => { const o = { inner: {} }; o.inner.missing(); },
+  () => { const n = 5; n(); },
+  () => { const c = 1; c = 2; },
+  () => { new (() => 1)(); },
+  () => { new Math.max(); },
+  () => { [].reduce((a, b) => a); },
+  () => { "abc".repeat(-1); },
+  () => { new Array(1.5); },
+  () => { (1).toFixed(200); },
+  () => { BigInt(1.5); },
+  () => { 1n + 1; },
+  () => { Symbol() + 1; },
+  () => { null[Symbol.iterator]; },
+  () => { const [a] = null; },
+  () => { const { a } = null; },
+  () => { "use strict"; Object.freeze([1]).push(2); },
+  () => { class A { constructor() { this.x; } } class B extends A { constructor() { this.y = 1; super(); } } new B(); },
+  () => { x = y + 1; },
+  () => { let z = z + 1; },
+  () => { ({}).x.y.z; },
+  () => { [][0].name; },
+  () => { Object.defineProperty({}, "a", { get: 1 }); },
+  () => { Object.create(5); },
+  () => { 1 in 2; },
+  () => { ({}) instanceof 5; },
+];
+for (const t of tries) {
+  try { t(); console.log("no error"); } catch (e) { console.log(e.constructor.name + ": " + e.message); }
+}

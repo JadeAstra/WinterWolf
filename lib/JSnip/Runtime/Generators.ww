@@ -1,0 +1,153 @@
+// JSnip's runtime: generators. A generator function's body is a suspend function, run on a
+// fiber of its own (__task.generate) and set aside at each yield; next(v), throw(e) and
+// return(v) resume it, saying how through `mode`. return(v) ends it from where it waits by
+// throwing JsGenReturn, which the script's catch clauses pass over and its finally blocks see.
+
+// return(v) asked of a generator where it waits: its finally blocks run, and it ends with v.
+class JsGenReturn(val value : any?) : RuntimeException(null)
+
+class JsGenerator(proto : JsObject?) : JsObject(proto) {
+  var body : (suspend (JsGenerator) -> any?)? = null
+  var fiber : any? = null
+  // 0 not started, 1 waiting at a yield, 2 running, 3 ended.
+  var state = 0
+  // How it is resumed: 0 next, 1 throw, 2 return; and with what. At a yield: what it gives out.
+  var mode = 0
+  var transfer : any? = jsUndefined
+  var result : any? = jsUndefined
+  // At a yield*: the inner iterator's own result, given out as it is (not read, not copied).
+  var whole : any? = null
+
+  // Runs it on from where it waits: { value, done }.
+  fun resume(how : int, value : any?) : any? {
+    if (state == 2) { jsThrowType("Generator is already running") }
+    if (state == 3 or (state == 0 and how != 0)) {
+      state = 3
+      if (how == 1) { throw JsThrown(value) }
+      return jsIterResult(how == 2 ? value : jsUndefined, true)
+    }
+    mode = how
+    transfer = value
+    state = 2
+    var ended = false
+    try {
+      if (fiber === null) {
+        val me = this
+        val b = body!!
+        val run : suspend () -> unit = {
+          try {
+            me.result = b(me)
+          } catch (r : JsGenReturn) {
+            me.result = r.value
+          }
+        }
+        fiber = __task.generate(run)
+        ended = __task.finished(fiber) as bool
+      } else {
+        ended = __task.next(fiber) == true
+      }
+    } catch (t : Throwable) {
+      state = 3
+      body = null
+      throw t
+    }
+    if (ended) {
+      state = 3
+      body = null
+      val r = result
+      result = jsUndefined
+      return jsIterResult(r, true)
+    }
+    state = 1
+    val w = whole
+    if (w !== null) {
+      whole = null
+      return w
+    }
+    return jsIterResult(transfer, false)
+  }
+}
+
+// What a call of a generator function gives: its generator, waiting at its start.
+fun jsMakeGenerator(f : any?, body : suspend (JsGenerator) -> any?) : JsGenerator {
+  val g = JsGenerator(jsProtoFrom(f, jsRealm.generatorProto))
+  g.body = body
+  return g
+}
+
+// yield v: v given out; what next() sends in, or what throw() throws, or return() ends it with.
+suspend fun jsYield(g : JsGenerator, v : any?) : any? {
+  g.transfer = v
+  __task.yield()
+  return jsResumed(g)
+}
+
+suspend fun jsResumed(g : JsGenerator) : any? {
+  val how = g.mode
+  val v = g.transfer
+  g.transfer = jsUndefined
+  if (how == 1) { throw JsThrown(v) }
+  if (how == 2) { throw JsGenReturn(v) }
+  return v
+}
+
+// yield* x: x's values given out in turn, what is sent, thrown or returned passed on to it; its
+// result the value of the yield*.
+suspend fun jsYieldStar(g : JsGenerator, x : any?, what : string) : any? {
+  val m = x === jsUndefined or x === null ? jsUndefined : jsGet(x, jsSymIterator)
+  if (!(m is JsFunc)) { jsThrowType(what + " is not iterable") }
+  val it = jsCall(m, x, [])
+  if (!(it is JsObject)) { jsThrowType("Result of the Symbol.iterator method is not an object") }
+  val next = jsGet(it, "next")
+  var how = 0
+  var received : any? = jsUndefined
+  while (true) {
+    var r : any? = null
+    if (how == 0) {
+      r = jsCall(next, it, [received])
+    } else if (how == 1) {
+      val th = jsGet(it, "throw")
+      if (th === jsUndefined or th === null) {
+        val ret = jsGet(it, "return")
+        if (ret !== jsUndefined and ret !== null) { jsCall(ret, it, []) }
+        jsThrowType("The iterator does not provide a 'throw' method")
+      }
+      r = jsCall(th, it, [received])
+    } else {
+      val ret = jsGet(it, "return")
+      if (ret === jsUndefined or ret === null) { throw JsGenReturn(received) }
+      r = jsCall(ret, it, [received])
+      if (!(r is JsObject)) { jsThrowType("Iterator result " + jsShortText(r) + " is not an object") }
+      if (jsTruthy(jsGet(r, "done"))) { throw JsGenReturn(jsGet(r, "value")) }
+    }
+    if (!(r is JsObject)) { jsThrowType("Iterator result " + jsShortText(r) + " is not an object") }
+    if (jsTruthy(jsGet(r, "done"))) { return jsGet(r, "value") }
+    g.whole = r
+    __task.yield()
+    how = g.mode
+    received = g.transfer
+    g.transfer = jsUndefined
+  }
+}
+
+fun jsThisGenerator(t : any?, method : string) : JsGenerator {
+  if (!(t is JsGenerator)) { jsThrowType(method + " method called on incompatible receiver " + jsShortText(t)) }
+  return t as JsGenerator
+}
+
+fun jsInstallGenerators(r : JsRealm) {
+  val p = r.generatorProto
+  jsMethod(p, "next", 1, { t, a, n -> jsThisGenerator(t, "next").resume(0, jsArg(a, 0)) })
+  jsMethod(p, "return", 1, { t, a, n -> jsThisGenerator(t, "return").resume(2, jsArg(a, 0)) })
+  jsMethod(p, "throw", 1, { t, a, n -> jsThisGenerator(t, "throw").resume(1, jsArg(a, 0)) })
+  p.defineOwn(jsSymToStringTag, jsDataDesc("Generator", jsConfigurable))
+  // %GeneratorFunction.prototype%, the prototype of generator functions, and GeneratorFunction.
+  val gfp = r.generatorFunctionProto
+  gfp.defineOwn("prototype", jsDataDesc(p, jsConfigurable))
+  p.defineOwn("constructor", jsDataDesc(gfp, jsConfigurable))
+  gfp.defineOwn(jsSymToStringTag, jsDataDesc("GeneratorFunction", jsConfigurable))
+  val ctor = JsFunc(r.global.getProp("Function", r.global) as JsObject, { t, a, n -> jsMakeFunction(a, true, n) }, jsKindBuiltinNew)
+  jsFuncProps(ctor, "GeneratorFunction", 1)
+  ctor.defineOwn("prototype", jsDataDesc(gfp, 0))
+  gfp.defineOwn("constructor", jsDataDesc(ctor, jsConfigurable))
+}

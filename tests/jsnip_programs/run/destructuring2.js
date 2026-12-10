@@ -1,0 +1,33 @@
+// More destructuring: defaults that run only when needed, computed keys, nested rest, in parameters and loops, swaps, holes.
+let calls = 0;
+const def = (v) => { calls++; return v; };
+const { a = def(1), b = def(2) } = { a: 10 };
+const [x = def(3), y = def(4)] = [undefined, null];
+console.log(a, b, x, y, calls);
+const key = "dyn";
+const { [key]: dynValue, [`${key}2`]: other = "none" } = { dyn: "found" };
+console.log(dynValue, other);
+const { p: { q: [first, ...restOfQ] = [] } = {}, ...restObj } = { p: { q: [1, 2, 3] }, r: 4, s: 5 };
+console.log(first, restOfQ, restObj);
+function draw({ x = 0, y = 0, size: { w = 1, h = w } = {} } = {}, ...extras) { return [x, y, w, h, extras.length]; }
+console.log(draw(), draw({ x: 5, size: { w: 3 } }), draw({ size: { w: 2, h: 7 } }, 1, 2));
+for (const { id, tags: [mainTag = "untagged"] = [] } of [{ id: 1, tags: ["a", "b"] }, { id: 2 }]) console.log(id, mainTag);
+let m = 1, n = 2, o = 3;
+[m, n, o] = [o, m, n];
+console.log(m, n, o);
+const [, second, , fourth = "default4"] = [1, 2, 3];
+console.log(second, fourth);
+const obj = {};
+({ a: obj.fromA, b: obj["fromB"] } = { a: "A", b: "B" });
+[obj.list = [], obj.zero] = [undefined, 0];
+console.log(obj);
+const { length } = "hello", [c1, c2] = "hi", { 0: firstChar, length: len2 } = "xyz";
+console.log(length, c1, c2, firstChar, len2);
+const { toFixed } = 1, { constructor: { name: ctorName } } = [];
+console.log(typeof toFixed, ctorName);
+const order = [];
+const src = { get one() { order.push("get one"); return 1; }, get two() { order.push("get two"); return 2; } };
+const { two, one } = src;
+console.log(order, one + two);
+const [[deep1, [deep2]] = [9, [8]]] = [];
+console.log(deep1, deep2);

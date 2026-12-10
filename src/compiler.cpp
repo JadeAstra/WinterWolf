@@ -8204,10 +8204,18 @@ private:
                     compileSamObject(expr, fn, iface, method, arity);
                     break;
                 }
-                compileFunction(fn, FunctionKind::Function, fn.name);
+                compileFunction(fn, FunctionKind::Function, lambdaName(fn));
                 break;
             }
         }
+    }
+
+    // What a lambda's calls are called in a trace: in JSnip's code (a script's file, or code its
+    // eval made, "eval at ..."), its label, which names the script's function (lib/JSnip's
+    // jsFrameName reads it); elsewhere its name as before (Snippy's tracebacks name theirs).
+    std::string lambdaName(const FunctionDecl& fn) const {
+        if (!fn.isLambda || fn.label.empty()) return fn.name;
+        return isJsnipPath(file_) || file_.rfind("eval at ", 0) == 0 ? fn.label : fn.name;
     }
 
     // An anonymous object: the class is made the first time and kept in a global of the file's
@@ -8338,7 +8346,7 @@ private:
 
         const int saved = enterValueBlock();
         beginScope();
-        compileFunction(fn, FunctionKind::Function, fn.name);
+        compileFunction(fn, FunctionKind::Function, lambdaName(fn));
         addLocal("(lambda kept)", true, at, true);
         compileAnonymousObject(made);
         endScopeKeepingValue();
@@ -9651,6 +9659,11 @@ void CompilerSession::compileAgain(const Program& from) {
             break;
         }
     for (const Program::Source& source : from.compiledFrom)
+        if (isJsnipPath(source.key)) {
+            loadJsnipTranslator();
+            break;
+        }
+    for (const Program::Source& source : from.compiledFrom)
         if (isTemplatePath(source.key)) {
             loadTemplateTranslator();
             break;
@@ -10460,6 +10473,17 @@ std::vector<StmtPtr>* CompilerSession::parseFile(const std::string& key, const s
                 if (fileStamp(file, t.size, t.time)) sourcesRead_.push_back(std::move(t));
             }
         }
+    } else if (isJsnipPath(path)) {
+        source = translateJsnip(path, name, source, key == mainKey_);
+        if (!jsnipTranslatorRead_) {
+            jsnipTranslatorRead_ = true;
+            for (const std::string& file : jsnipTranslatorFiles()) {
+                std::string text;
+                if (!readFile(file, text)) continue;
+                SourceRead t{file, textHash(text)};
+                if (fileStamp(file, t.size, t.time)) sourcesRead_.push_back(std::move(t));
+            }
+        }
     } else if (isSnippyPath(path)) {
         source = translateSnippy(path, name, source, key == mainKey_, false, providedNames());
         // What it was made into depends on the translator too: its files count as read, so that a
@@ -10724,7 +10748,7 @@ void CompilerSession::gather(const std::string& key, const std::string& name, co
 void CompilerSession::prefetch(const std::vector<std::pair<std::string, std::string>>& files) {
     std::vector<std::pair<std::string, std::string>> todo;
     for (const auto& [key, name] : files)
-        if (parsed_.count(key) == 0 && prefetched_.count(key) == 0 && !isSnippyPath(key) && !isTemplatePath(key)) {  // one translator, in order
+        if (parsed_.count(key) == 0 && prefetched_.count(key) == 0 && !isSnippyPath(key) && !isJsnipPath(key) && !isTemplatePath(key)) {  // one translator, in order
             prefetched_[key];
             todo.emplace_back(key, name);
         }

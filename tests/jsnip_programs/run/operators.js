@@ -1,0 +1,23 @@
+// Operators: precedence, associativity, logical assignment, nullish, comma, void, in, delete, exponent, increments.
+console.log(2 + 3 * 4, (2 + 3) * 4, 2 ** 3 ** 2, (2 ** 3) ** 2, -(2 ** 2), 10 - 4 - 3, 64 / 4 / 2, 7 % 3, -7 % 3, 7 % -3, 5.5 % 2);
+let a = null, b = 0, c = "set";
+a ??= "a filled"; b ||= "b filled"; c &&= c.toUpperCase();
+let d = 1; d &&= 0; let e; e ||= []; e.push(1);
+console.log(a, b, c, d, e);
+console.log(null ?? "default", 0 ?? "default", "" || "or", 0 && "and", 1 && 2 && 3, null || undefined || 0, (null || 0) ?? "x");
+let x = 5;
+console.log(x++ + ++x, x, x-- - --x, x, (1, 2, 3), void 0, void "ignored", typeof void 0);
+const o = { p: 1, q: undefined };
+console.log("p" in o, "q" in o, "r" in o, delete o.p, "p" in o, delete o.nothing, 0 in [1], 1 in [1], "length" in []);
+console.log(1 + 2 + "3", "1" + 2 + 3, 1 + (2 + "3"), -"3", +true, -[], +[], +{}, !!"false", !"");
+console.log(1 < 2 ? "yes" : "no", true ? false ? 1 : 2 : 3, null?.x ?? "chain default");
+let i = 0;
+const arr = [10, 20, 30];
+arr[i++] += 5;
+console.log(arr, i);
+let s = "a"; s += "b"; s += 1 + 2; console.log(s);
+let n = 10; n -= 3; n *= 2; n /= 7; n **= 3; n %= 5; console.log(n);
+const obj = { count: 0 };
+obj.count++; obj["count"] += 2; ++obj.count;
+console.log(obj.count, typeof typeof 1, !!function () {}, [] + 1, [2] * [3]);
+console.log(0.1 + 0.2 === 0.3, Math.abs(0.1 + 0.2 - 0.3) < Number.EPSILON, 9 > 3 > 1, 1 / 0, -1 / 0, 0 / 0, 2 ** -1, (-8) ** (1 / 3));

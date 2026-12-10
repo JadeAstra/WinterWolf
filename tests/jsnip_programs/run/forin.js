@@ -1,0 +1,34 @@
+// for-in: own and inherited enumerable keys, integer keys first, keys added or deleted while looping, arrays, strings.
+const base = { inherited: 1 };
+const o = Object.create(base);
+o.b = 1; o[2] = 1; o.a = 1; o[1] = 1; o["-1"] = 1;
+Object.defineProperty(o, "hidden", { value: 1, enumerable: false });
+const keys = [];
+for (const k in o) keys.push(k);
+console.log(keys);
+const arr = [10, 20]; arr.extra = true;
+for (const i in arr) console.log(i, typeof i);
+for (const c in "hi") console.log(c);
+const mutating = { x: 1, y: 2, z: 3 };
+const seen = [];
+for (const k in mutating) { seen.push(k); delete mutating.z; mutating.w = 4; }
+console.log(seen);
+for (const k in null) console.log("never");
+for (const k in undefined) console.log("never");
+for (const k in 5) console.log("never");
+let count = 0;
+for (var k in { a: 1, b: 2 }) count++;
+console.log(count, k);
+const shadow = Object.create({ s: "proto" });
+Object.defineProperty(shadow, "s", { value: "own", enumerable: false });
+const s2 = [];
+for (const k in shadow) s2.push(k);
+console.log(s2);
+const sym = Symbol("x");
+const withSym = { [sym]: 1, plain: 2 };
+const s3 = [];
+for (const k in withSym) s3.push(k);
+console.log(s3);
+let target = {};
+for (target.key in { first: 1, second: 2 });
+console.log(target.key);

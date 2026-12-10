@@ -2233,6 +2233,22 @@ Value VM::snippyFrames() {
         };
         return ends(".py") || ends(".snippy");
     };
+    return scriptFrames(snippy);
+}
+
+Value VM::jsnipFrames() {
+    return scriptFrames([](const std::string& source) {
+        auto ends = [&](const char* tail) {
+            const size_t n = std::strlen(tail);
+            return source.size() >= n && source.compare(source.size() - n, n, tail) == 0;
+        };
+        // (Code made at run time: "eval at f (app.js:3), <anonymous>", as V8 names it.)
+        return ends(".js") || ends(".mjs") || ends(".cjs") || ends(".jsnip") || source.rfind("eval at ", 0) == 0;
+    });
+}
+
+// The calls under way in the files `ofScript` says are a script's, innermost first.
+Value VM::scriptFrames(const std::function<bool(const std::string&)>& snippy) {
     std::vector<std::string> trace;
     for (int i = frameCount_ - 1; i >= 0; i--) {
         const CallFrame& f = frames_[static_cast<size_t>(i)];
@@ -8179,6 +8195,8 @@ void VM::markWaitingBuilds() {
 }
 
 void VM::waitForBuilds() { Builder::builder().waitForAll(this); }
+
+void stopNativeBuilds() { Builder::builder().stop(); }
 
 // A build of `f`'s regions handed on (the builder's), or made here (in place), by makeWay();
 // `which` its loop, or kWholeFunction. Under nativeStates (`states`): let go here before any waiting.

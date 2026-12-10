@@ -1,0 +1,1009 @@
+// JSnip's runtime: iteration (for-of, spread, destructuring), and the methods of arrays and
+// strings that J2's programs use (J3 gives them all).
+
+// ---- Iteration ----
+
+// An iterator as for-of uses it: an array's or a string's own, at once, or any other through its
+// next(); `done` once it has ended or been closed.
+class JsIterRecord(val iterator : any?, val next : any?) {
+  var done = false
+  var value : any? = jsUndefined
+  var array : JsArray? = null
+  var text : string? = null
+  var index = 0
+
+  // On to the next value: false at the end.
+  fun step() : bool {
+    if (done) { return false }
+    val a = array
+    if (a !== null) {
+      val items = a!!.items
+      if (index >= items.size) {
+        done = true
+        return false
+      }
+      val v = items[index]
+      value = v === jsHole ? a!!.at(index, a) : v
+      index += 1
+      return true
+    }
+    val s = text
+    if (s !== null) {
+      if (index >= s!!.size) {
+        done = true
+        return false
+      }
+      value = s!![index].toString()
+      index += 1
+      return true
+    }
+    // Done while next() runs: what it throws closes nothing (IteratorStep).
+    done = true
+    val r = jsCall(next, iterator, [])
+    if (!(r is JsObject)) { jsThrowType("Iterator result " + jsShortText(r) + " is not an object") }
+    if (jsTruthy(jsGet(r, "done"))) { return false }
+    value = jsGet(r, "value")
+    done = false
+    return true
+  }
+
+  // IteratorClose, as a loop is left early: return() called, if it has one.
+  fun close() {
+    if (done) { return }
+    done = true
+    if (array !== null or text !== null) { return }
+    val ret = jsGet(iterator, "return")
+    if (ret === jsUndefined or ret === null) { return }
+    val r = jsCall(ret, iterator, [])
+    if (!(r is JsObject)) { jsThrowType("Iterator result " + jsToString(r) + " is not an object") }
+  }
+
+  // As the loop is left by a throw: return() called, what it throws passed over.
+  fun closeAfterThrow() {
+    if (done) { return }
+    try {
+      close()
+    } catch (t : Throwable) {}
+    done = true
+  }
+}
+
+// GetIterator(v, sync); `what` the value as the script wrote it, for the message where it is
+// not iterable.
+fun jsGetIterator(v : any?, what : string? = null) : JsIterRecord {
+  if (v is JsArray) {
+    val a = v as JsArray
+    if (!a.hasOwn(jsSymIterator) and a.proto === jsRealm.arrayProto and jsRealm.arrayProto.getProp(jsSymIterator, a) === jsRealm.arrayValues) {
+      val r = JsIterRecord(null, null)
+      r.array = a
+      return r
+    }
+  }
+  if (v is string and jsRealm.stringProto.getProp(jsSymIterator, v) === jsRealm.stringValues) {
+    val r = JsIterRecord(null, null)
+    r.text = v as string
+    return r
+  }
+  val m = v === jsUndefined or v === null ? jsUndefined : jsGet(v, jsSymIterator)
+  if (!(m is JsFunc)) {
+    if (what !== null) { jsThrowType(what!! + " is not iterable") }
+    val kind = v === null ? "object null" : v is JsFunc ? "function" : v is JsObject ? "object" : jsTypeof(v) + " " + jsToStringPrimitive(v)
+    jsThrowType((v === jsUndefined ? "undefined" : kind) + " is not iterable (cannot read property Symbol(Symbol.iterator))")
+  }
+  val it = jsCall(m, v, [])
+  if (!(it is JsObject)) { jsThrowType("Result of the Symbol.iterator method is not an object") }
+  return JsIterRecord(it, jsGet(it, "next"))
+}
+
+// Each value of an iterable given to `f`, until it gives false (and the iterator is closed).
+fun jsIterate(v : any?, f : (any?) -> bool) {
+  val it = jsGetIterator(v)
+  try {
+    while (it.step()) {
+      if (!f(it.value)) {
+        it.close()
+        return
+      }
+    }
+  } catch (t : Throwable) {
+    it.closeAfterThrow()
+    throw t
+  }
+}
+
+// The values of an iterable, as a list (a spread).
+fun jsSpreadList(v : any?, what : string? = null) : List<any?> {
+  if (v is JsArray) {
+    val a = v as JsArray
+    if (!a.hasOwn(jsSymIterator) and a.proto === jsRealm.arrayProto and jsRealm.arrayProto.getProp(jsSymIterator, a) === jsRealm.arrayValues) {
+      val out : List<any?> = []
+      var i = 0
+      while (i < a.items.size) {
+        val x = a.items[i]
+        out.add(x === jsHole ? a.at(i, a) : x)
+        i += 1
+      }
+      return out
+    }
+  }
+  val out : List<any?> = []
+  val it = jsGetIterator(v, what)
+  while (it.step()) { out.add(it.value) }
+  return out
+}
+
+// An iterator result: { value, done }.
+fun jsIterResult(value : any?, done : bool) : JsObject => jsObjectOf(jsRealm.iterResultShape, [value, done])
+
+// An array's iterator (values, keys, entries).
+class JsArrayIterator(proto : JsObject?, var target : any?, val kind : int) : JsObject(proto) {
+  var index = 0
+}
+
+class JsStringIterator(proto : JsObject?, val text : string) : JsObject(proto) {
+  var index = 0
+}
+
+// ---- Arrays ----
+
+fun jsThisArray(t : any?) : JsObject => jsToObject(t)
+
+// The length of an array-like `o`.
+fun jsLengthOf(o : JsObject) : int => o is JsArray ? (o as JsArray).items.size : jsToLength(o.getProp("length", o))
+
+fun jsElem(o : JsObject, i : int) : any? => o is JsArray ? (o as JsArray).at(i, o) : o.getProp(i.toString(), o)
+
+fun jsHasElem(o : JsObject, i : int) : bool {
+  if (o is JsArray) {
+    val a = o as JsArray
+    if (i < a.items.size and a.items[i] !== jsHole) { return true }
+  }
+  return o.hasProp(i.toString())
+}
+
+// A relative index (negative from the end) clamped to 0..len.
+fun jsRelIndex(v : any?, len : int, otherwise : int) : int {
+  if (v === jsUndefined) { return otherwise }
+  val f = jsToIntegerOrInfinity(v)
+  if (f < 0.0) { return Math.max(0, len + (f < -1e15 ? -len : f.toInt())) }
+  return f > len.toFloat() ? len : f.toInt()
+}
+
+fun jsCallback(f : any?, what : string) : JsFunc {
+  if (!(f is JsFunc)) { jsThrowType(jsShortText(f) + " is not a function") }
+  return f as JsFunc
+}
+
+fun jsInstallArrayMethods(r : JsRealm, p : JsArray) {
+  jsMethod(p, "push", 1, { t, a, n ->
+    if (t is JsArray and (t as JsArray).lengthWritable and (t as JsArray).extensible) {
+      (t as JsArray).items.addAll(a)
+      (t as JsArray).items.size
+    } else {
+      val o = jsThisArray(t)
+      var len = jsLengthOf(o)
+      for x in a {
+        jsSet(o, len.toString(), x, true)
+        len += 1
+      }
+      jsSet(o, "length", len, true)
+      len
+    }
+  })
+  jsMethod(p, "pop", 0, { t, a, n ->
+    if (t is JsArray and (t as JsArray).lengthWritable) {
+      val items = (t as JsArray).items
+      if (items.isEmpty()) {
+        jsUndefined
+      } else {
+        val v = (t as JsArray).at(items.size - 1, t)
+        items.removeAt(items.size - 1)
+        v
+      }
+    } else {
+      val o = jsThisArray(t)
+      val len = jsLengthOf(o)
+      if (len == 0) {
+        jsSet(o, "length", 0, true)
+        jsUndefined
+      } else {
+        val v = jsElem(o, len - 1)
+        jsDelete(o, (len - 1).toString(), true)
+        jsSet(o, "length", len - 1, true)
+        v
+      }
+    }
+  })
+  jsMethod(p, "shift", 0, { t, a, n ->
+    val o = jsThisArray(t)
+    if (o is JsArray and (o as JsArray).lengthWritable) {
+      val items = (o as JsArray).items
+      if (items.isEmpty()) {
+        jsUndefined
+      } else {
+        val v = (o as JsArray).at(0, o)
+        items.removeAt(0)
+        v
+      }
+    } else {
+      jsThrowType("Array.prototype.shift on this object is not yet in JSnip")
+    }
+  })
+  jsMethod(p, "unshift", 1, { t, a, n ->
+    val o = jsThisArray(t) as JsArray
+    var i = a.size - 1
+    while (i >= 0) {
+      o.items.add(0, a[i])
+      i -= 1
+    }
+    o.items.size
+  })
+  jsMethod(p, "slice", 2, { t, a, n ->
+    val o = jsThisArray(t)
+    val len = jsLengthOf(o)
+    val from = jsRelIndex(jsArg(a, 0), len, 0)
+    val to = jsRelIndex(jsArg(a, 1), len, len)
+    val out : List<any?> = []
+    var i = from
+    while (i < to) {
+      out.add(jsHasElem(o, i) ? jsElem(o, i) : jsHole)
+      i += 1
+    }
+    jsNewArray(out)
+  })
+  jsMethod(p, "splice", 2, { t, a, n ->
+    val o = jsThisArray(t) as JsArray
+    val len = o.items.size
+    val start = jsRelIndex(jsArg(a, 0), len, 0)
+    val count = a.size == 0 ? 0 : a.size == 1 ? len - start : Math.max(0, Math.min(len - start, jsToIntegerOrInfinity(a[1]).toInt()))
+    val removed : List<any?> = []
+    var i = 0
+    while (i < count) {
+      removed.add(o.items[start])
+      o.items.removeAt(start)
+      i += 1
+    }
+    var k = 2
+    while (k < a.size) {
+      o.items.add(start + k - 2, a[k])
+      k += 1
+    }
+    jsNewArray(removed)
+  })
+  jsMethod(p, "concat", 1, { t, a, n ->
+    val out : List<any?> = []
+    val all : List<any?> = [jsToObject(t)]
+    all.addAll(a)
+    for x in all {
+      if (x is JsArray) {
+        out.addAll((x as JsArray).items)
+      } else {
+        out.add(x)
+      }
+    }
+    jsNewArray(out)
+  })
+  // flat and flatMap: the elements of each array in reach, to `depth` arrays down; holes left out.
+  fun flatten(out : List<any?>, o : JsObject, depth : float, f : JsFunc?, self : any?) {
+    val len = jsLengthOf(o)
+    var i = 0
+    while (i < len) {
+      if (jsHasElem(o, i)) {
+        var x = jsElem(o, i)
+        if (f !== null) { x = jsCall(f, self, [x, i.toFloat(), o]) }
+        if (depth > 0.0 and x is JsArray) {
+          flatten(out, x as JsObject, depth - 1.0, null, null)
+        } else {
+          out.add(x)
+        }
+      }
+      i += 1
+    }
+  }
+  jsMethod(p, "flat", 0, { t, a, n ->
+    val o = jsThisArray(t)
+    val d = jsArg(a, 0) === jsUndefined ? 1.0 : jsToIntegerOrInfinity(jsArg(a, 0))
+    val out : List<any?> = []
+    flatten(out, o, d < 0.0 ? 0.0 : d, null, null)
+    jsNewArray(out)
+  })
+  jsMethod(p, "flatMap", 1, { t, a, n ->
+    val o = jsThisArray(t)
+    val f = jsCallback(jsArg(a, 0), "flatMap")
+    val out : List<any?> = []
+    flatten(out, o, 1.0, f, jsArg(a, 1))
+    jsNewArray(out)
+  })
+  jsMethod(p, "join", 1, { t, a, n ->
+    val o = jsThisArray(t)
+    val sep = jsArg(a, 0) === jsUndefined ? "," : jsToString(jsArg(a, 0))
+    jsJoin(o, sep)
+  })
+  jsMethod(p, "toString", 0, { t, a, n ->
+    val o = jsThisArray(t)
+    val j = o.getProp("join", o)
+    j is JsFunc ? jsCall(j, o, []) : jsObjectToString(o)
+  })
+  jsMethod(p, "reverse", 0, { t, a, n ->
+    val o = jsThisArray(t) as JsArray
+    o.items.reverse()
+    o
+  })
+  jsMethod(p, "indexOf", 1, { t, a, n ->
+    val o = jsThisArray(t)
+    val len = jsLengthOf(o)
+    val x = jsArg(a, 0)
+    var i = jsRelIndex(jsArg(a, 1), len, 0)
+    var found = -1
+    while (i < len and found < 0) {
+      if (jsHasElem(o, i) and jsStrictEquals(jsElem(o, i), x)) { found = i }
+      i += 1
+    }
+    found
+  })
+  jsMethod(p, "lastIndexOf", 1, { t, a, n ->
+    val o = jsThisArray(t)
+    val len = jsLengthOf(o)
+    val x = jsArg(a, 0)
+    var i = len - 1
+    var found = -1
+    while (i >= 0 and found < 0) {
+      if (jsHasElem(o, i) and jsStrictEquals(jsElem(o, i), x)) { found = i }
+      i -= 1
+    }
+    found
+  })
+  jsMethod(p, "includes", 1, { t, a, n ->
+    val o = jsThisArray(t)
+    val len = jsLengthOf(o)
+    val x = jsArg(a, 0)
+    var i = jsRelIndex(jsArg(a, 1), len, 0)
+    var found = false
+    while (i < len and !found) {
+      if (jsSameValueZero(jsElem(o, i), x)) { found = true }
+      i += 1
+    }
+    found
+  })
+  val each = { name : string, kind : int ->
+    jsMethod(p, name, 1, { t, a, n ->
+      val o = jsThisArray(t)
+      val len = jsLengthOf(o)
+      val f = jsCallback(jsArg(a, 0), name)
+      val self = jsArg(a, 1)
+      val out : List<any?> = []
+      var result : any? = jsUndefined
+      if (kind == 3) { result = true }
+      if (kind == 4) { result = false }
+      if (kind == 6) { result = -1 }
+      var i = 0
+      var stop = false
+      while (i < len and !stop) {
+        val present = kind >= 5 or jsHasElem(o, i)
+        if (present) {
+          val v = jsElem(o, i)
+          val r = jsCall(f, self, [v, i, o])
+          when (kind) {
+            1 -> out.add(r)
+            2 -> { if (jsTruthy(r)) { out.add(v) } }
+            3 -> { if (!jsTruthy(r)) { result = false; stop = true } }
+            4 -> { if (jsTruthy(r)) { result = true; stop = true } }
+            5 -> { if (jsTruthy(r)) { result = v; stop = true } }
+            6 -> { if (jsTruthy(r)) { result = i; stop = true } }
+            else -> {}
+          }
+        } else if (kind == 1) {
+          out.add(jsHole)
+        }
+        i += 1
+      }
+      kind == 1 or kind == 2 ? jsNewArray(out) : result
+    })
+  }
+  each("forEach", 0)
+  each("map", 1)
+  each("filter", 2)
+  each("every", 3)
+  each("some", 4)
+  each("find", 5)
+  each("findIndex", 6)
+  // findLast and findLastIndex: from the end, holes read as undefined.
+  for last in [true, false] {
+    jsMethod(p, last ? "findLast" : "findLastIndex", 1, { t, a, n ->
+      val o = jsThisArray(t)
+      val f = jsCallback(jsArg(a, 0), last ? "findLast" : "findLastIndex")
+      var i = jsLengthOf(o) - 1
+      var result : any? = last ? jsUndefined : -1
+      while (i >= 0) {
+        val v = jsElem(o, i)
+        if (jsTruthy(jsCall(f, jsArg(a, 1), [v, i, o]))) {
+          result = last ? v : i
+          i = 0
+        }
+        i -= 1
+      }
+      result
+    })
+  }
+  // The methods that change a copy (toSorted, toReversed, toSpliced, with): the array's elements,
+  // holes as undefined, in a new array, changed as sort, reverse and splice change one.
+  fun copied(t : any?) : JsArray {
+    val o = jsThisArray(t)
+    val len = jsLengthOf(o)
+    val items : List<any?> = []
+    var i = 0
+    while (i < len) {
+      items.add(jsElem(o, i))
+      i += 1
+    }
+    return jsNewArray(items)
+  }
+  jsMethod(p, "toSorted", 1, { t, a, n ->
+    val cmp = jsArg(a, 0)
+    if (cmp !== jsUndefined and !(cmp is JsFunc)) { jsThrowType("The comparison function must be either a function or undefined") }
+    val c = copied(t)
+    jsCall(p.getProp("sort", p), c, [cmp])
+    c
+  })
+  jsMethod(p, "toReversed", 0, { t, a, n ->
+    val c = copied(t)
+    c.items.reverse()
+    c
+  })
+  jsMethod(p, "toSpliced", 2, { t, a, n ->
+    val c = copied(t)
+    jsCall(p.getProp("splice", p), c, a)
+    c
+  })
+  jsMethod(p, "with", 2, { t, a, n ->
+    val c = copied(t)
+    val len = c.items.size
+    val rel = jsToIntegerOrInfinity(jsArg(a, 0))
+    val at = rel < 0.0 ? rel + len.toFloat() : rel
+    if (at < 0.0 or at >= len.toFloat()) { jsThrowRange("Invalid index : " + jsNumberToString(rel)) }
+    c.items[at.toInt()] = jsArg(a, 1)
+    c
+  })
+  jsMethod(p, "toLocaleString", 0, { t, a, n ->
+    val o = jsThisArray(t)
+    val len = jsLengthOf(o)
+    val parts : List<string> = []
+    var i = 0
+    while (i < len) {
+      val v = jsElem(o, i)
+      if (v === jsUndefined or v === null) {
+        parts.add("")
+      } else {
+        val ob = jsToObject(v)
+        parts.add(jsToString(jsCall(ob.getProp("toLocaleString", ob), v, [])))
+      }
+      i += 1
+    }
+    parts.join(",")
+  })
+  jsMethod(p, "reduce", 1, { t, a, n ->
+    val o = jsThisArray(t)
+    val len = jsLengthOf(o)
+    val f = jsCallback(jsArg(a, 0), "reduce")
+    var i = 0
+    var acc : any? = jsUndefined
+    if (a.size >= 2) {
+      acc = a[1]
+    } else {
+      while (i < len and !jsHasElem(o, i)) { i += 1 }
+      if (i >= len) { jsThrowType("Reduce of empty array with no initial value") }
+      acc = jsElem(o, i)
+      i += 1
+    }
+    while (i < len) {
+      if (jsHasElem(o, i)) { acc = jsCall(f, jsUndefined, [acc, jsElem(o, i), i, o]) }
+      i += 1
+    }
+    acc
+  })
+  jsMethod(p, "reduceRight", 1, { t, a, n ->
+    val o = jsThisArray(t)
+    val len = jsLengthOf(o)
+    val f = jsCallback(jsArg(a, 0), "reduceRight")
+    var i = len - 1
+    var acc : any? = jsUndefined
+    if (a.size >= 2) {
+      acc = a[1]
+    } else {
+      while (i >= 0 and !jsHasElem(o, i)) { i -= 1 }
+      if (i < 0) { jsThrowType("Reduce of empty array with no initial value") }
+      acc = jsElem(o, i)
+      i -= 1
+    }
+    while (i >= 0) {
+      if (jsHasElem(o, i)) { acc = jsCall(f, jsUndefined, [acc, jsElem(o, i), i, o]) }
+      i -= 1
+    }
+    acc
+  })
+  jsMethod(p, "fill", 1, { t, a, n ->
+    val o = jsThisArray(t) as JsArray
+    val len = o.items.size
+    val from = jsRelIndex(jsArg(a, 1), len, 0)
+    val to = jsRelIndex(jsArg(a, 2), len, len)
+    var i = from
+    while (i < to) {
+      o.items[i] = jsArg(a, 0)
+      i += 1
+    }
+    o
+  })
+  // copyWithin(target, start, end): the items from start to end copied to target, holes as holes,
+  // as if through a copy where the two overlap.
+  jsMethod(p, "copyWithin", 2, { t, a, n ->
+    val o = jsThisArray(t) as JsArray
+    val len = o.items.size
+    val to = jsRelIndex(jsArg(a, 0), len, 0)
+    val from = jsRelIndex(jsArg(a, 1), len, 0)
+    val end = jsRelIndex(jsArg(a, 2), len, len)
+    val count = Math.min(end - from, len - to)
+    if (count > 0) {
+      val moved = o.items[from..<(from + count)].toList()
+      var i = 0
+      while (i < count) {
+        o.items[to + i] = moved[i]
+        i += 1
+      }
+    }
+    o
+  })
+  jsMethod(p, "at", 1, { t, a, n ->
+    val o = jsThisArray(t)
+    val len = jsLengthOf(o)
+    val f = jsToIntegerOrInfinity(jsArg(a, 0))
+    val k = f < 0.0 ? len.toFloat() + f : f
+    k < 0.0 or k >= len.toFloat() ? jsUndefined : jsElem(o, k.toInt())
+  })
+  jsMethod(p, "sort", 1, { t, a, n ->
+    val o = jsThisArray(t) as JsArray
+    val cmp = jsArg(a, 0)
+    if (cmp !== jsUndefined and !(cmp is JsFunc)) { jsThrowType("The comparison function must be either a function or undefined") }
+    val values : List<any?> = []
+    var holes = 0
+    var undefs = 0
+    for x in o.items {
+      if (x === jsHole) {
+        holes += 1
+      } else if (x === jsUndefined) {
+        undefs += 1
+      } else {
+        values.add(x)
+      }
+    }
+    val sorted = values.sortedWith { x, y ->
+      if (cmp === jsUndefined) {
+        jsCompareStrings(jsToString(x), jsToString(y))
+      } else {
+        val r = jsToFloat(jsToNumber(jsCall(cmp, jsUndefined, [x, y])))
+        r < 0.0 ? -1 : r > 0.0 ? 1 : 0
+      }
+    }
+    o.items.clear()
+    o.items.addAll(sorted)
+    var i = 0
+    while (i < undefs) {
+      o.items.add(jsUndefined)
+      i += 1
+    }
+    i = 0
+    while (i < holes) {
+      o.items.add(jsHole)
+      i += 1
+    }
+    o
+  })
+  val values = jsMethod(p, "values", 0, { t, a, n -> JsArrayIterator(jsRealm.arrayIteratorProto, jsToObject(t), 0) })
+  p.defineOwn(jsSymIterator, jsDataDesc(values, jsWritable | jsConfigurable))
+  r.arrayValues = values
+  jsMethod(p, "keys", 0, { t, a, n -> JsArrayIterator(jsRealm.arrayIteratorProto, jsToObject(t), 1) })
+  jsMethod(p, "entries", 0, { t, a, n -> JsArrayIterator(jsRealm.arrayIteratorProto, jsToObject(t), 2) })
+  jsMethod(r.arrayIteratorProto, "next", 0, { t, a, n ->
+    if (!(t is JsArrayIterator)) { jsThrowType("next method called on incompatible receiver") }
+    val it = t as JsArrayIterator
+    val target = it.target
+    if (target === jsUndefined) {
+      jsIterResult(jsUndefined, true)
+    } else {
+      val o = target as JsObject
+      val len = jsLengthOf(o)
+      if (it.index >= len) {
+        it.target = jsUndefined
+        jsIterResult(jsUndefined, true)
+      } else {
+        val i = it.index
+        it.index += 1
+        jsIterResult(it.kind == 0 ? jsElem(o, i) : it.kind == 1 ? i : jsNewArray([i, jsElem(o, i)]), false)
+      }
+    }
+  })
+  r.arrayIteratorProto.defineOwn(jsSymToStringTag, jsDataDesc("Array Iterator", jsConfigurable))
+  jsMethod(r.iteratorProto, jsSymIterator, 0, { t, a, n -> t })
+}
+
+fun jsJoin(o : JsObject, sep : string) : string {
+  val len = jsLengthOf(o)
+  val sb = StringBuilder()
+  var i = 0
+  while (i < len) {
+    if (i > 0) { sb.append(sep) }
+    val v = jsElem(o, i)
+    if (v !== jsUndefined and v !== null) { sb.append(jsToString(v)) }
+    i += 1
+  }
+  return sb.toString()
+}
+
+// ---- Strings ----
+
+fun jsThisString(t : any?, method : string) : string {
+  if (t is string) { return t as string }
+  if (t === jsUndefined or t === null) { jsThrowType("String.prototype." + method + " called on null or undefined") }
+  return jsToString(t)
+}
+
+fun jsInstallStringMethods(r : JsRealm, p : JsObject) {
+  jsMethod(p, "toString", 0, { t, a, n ->
+    if (t is string) {
+      t
+    } else if (t is JsPrimitiveObject and (t as JsPrimitiveObject).value is string) {
+      (t as JsPrimitiveObject).value
+    } else {
+      jsThrowType("String.prototype.toString requires that 'this' be a String")
+    }
+  })
+  jsMethod(p, "valueOf", 0, { t, a, n -> t is string ? t : (t as JsPrimitiveObject).value })
+  jsMethod(p, "charAt", 1, { t, a, n ->
+    val s = jsThisString(t, "charAt")
+    val f = jsToIntegerOrInfinity(jsArg(a, 0))
+    f < 0.0 or f >= s.utf16Size.toFloat() ? "" : jsUnitString(s, f.toInt())
+  })
+  jsMethod(p, "charCodeAt", 1, { t, a, n ->
+    val s = jsThisString(t, "charCodeAt")
+    val f = jsToIntegerOrInfinity(jsArg(a, 0))
+    f < 0.0 or f >= s.utf16Size.toFloat() ? jsNaN : s.utf16UnitAt(f.toInt())
+  })
+  jsMethod(p, "codePointAt", 1, { t, a, n ->
+    val s = jsThisString(t, "codePointAt")
+    val f = jsToIntegerOrInfinity(jsArg(a, 0))
+    if (f < 0.0 or f >= s.utf16Size.toFloat()) {
+      jsUndefined
+    } else {
+      val i = f.toInt()
+      val hi = s.utf16UnitAt(i)
+      if (hi >= 0xD800 and hi <= 0xDBFF and i + 1 < s.utf16Size) {
+        val lo = s.utf16UnitAt(i + 1)
+        lo >= 0xDC00 and lo <= 0xDFFF ? 0x10000 + ((hi - 0xD800) << 10) + (lo - 0xDC00) : hi
+      } else {
+        hi
+      }
+    }
+  })
+  jsMethod(p, "at", 1, { t, a, n ->
+    val s = jsThisString(t, "at")
+    val len = s.utf16Size
+    val f = jsToIntegerOrInfinity(jsArg(a, 0))
+    val k = f < 0.0 ? len.toFloat() + f : f
+    k < 0.0 or k >= len.toFloat() ? jsUndefined : jsUnitString(s, k.toInt())
+  })
+  jsMethod(p, "indexOf", 1, { t, a, n ->
+    val s = jsThisString(t, "indexOf")
+    val search = jsToString(jsArg(a, 0))
+    val from = jsRelIndexPlain(jsArg(a, 1), s.utf16Size)
+    jsUtf16IndexOf(s, search, from)
+  })
+  jsMethod(p, "lastIndexOf", 1, { t, a, n ->
+    val s = jsThisString(t, "lastIndexOf")
+    val search = jsToString(jsArg(a, 0))
+    var best = -1
+    var at = jsUtf16IndexOf(s, search, 0)
+    while (at >= 0) {
+      best = at
+      at = jsUtf16IndexOf(s, search, at + 1)
+    }
+    best
+  })
+  jsMethod(p, "includes", 1, { t, a, n ->
+    val s = jsThisString(t, "includes")
+    jsUtf16IndexOf(s, jsToString(jsArg(a, 0)), jsRelIndexPlain(jsArg(a, 1), s.utf16Size)) >= 0
+  })
+  jsMethod(p, "startsWith", 1, { t, a, n ->
+    val s = jsThisString(t, "startsWith")
+    val search = jsToString(jsArg(a, 0))
+    val from = jsRelIndexPlain(jsArg(a, 1), s.utf16Size)
+    s.utf16Slice(from).startsWith(search)
+  })
+  jsMethod(p, "endsWith", 1, { t, a, n ->
+    val s = jsThisString(t, "endsWith")
+    val search = jsToString(jsArg(a, 0))
+    val end = jsArg(a, 1) === jsUndefined ? s.utf16Size : jsRelIndexPlain(jsArg(a, 1), s.utf16Size)
+    s.utf16Slice(0, end).endsWith(search)
+  })
+  jsMethod(p, "slice", 2, { t, a, n ->
+    val s = jsThisString(t, "slice")
+    val len = s.utf16Size
+    val from = jsRelIndex(jsArg(a, 0), len, 0)
+    val to = jsRelIndex(jsArg(a, 1), len, len)
+    from >= to ? "" : s.utf16Slice(from, to)
+  })
+  jsMethod(p, "substring", 2, { t, a, n ->
+    val s = jsThisString(t, "substring")
+    val len = s.utf16Size
+    val x = jsRelIndexPlain(jsArg(a, 0), len)
+    val y = jsArg(a, 1) === jsUndefined ? len : jsRelIndexPlain(jsArg(a, 1), len)
+    s.utf16Slice(Math.min(x, y), Math.max(x, y))
+  })
+  jsMethod(p, "toUpperCase", 0, { t, a, n -> jsThisString(t, "toUpperCase").upper() })
+  jsMethod(p, "toLowerCase", 0, { t, a, n -> jsThisString(t, "toLowerCase").lower() })
+  jsMethod(p, "trim", 0, { t, a, n -> jsTrim(jsThisString(t, "trim")) })
+  jsMethod(p, "trimStart", 0, { t, a, n -> jsTrim(jsThisString(t, "trimStart"), true, false) })
+  jsMethod(p, "trimEnd", 0, { t, a, n -> jsTrim(jsThisString(t, "trimEnd"), false, true) })
+  jsMethod(p, "repeat", 1, { t, a, n ->
+    val s = jsThisString(t, "repeat")
+    val f = jsToIntegerOrInfinity(jsArg(a, 0))
+    if (f < 0.0 or f.isInfinite()) { jsThrowRange("Invalid count value: " + jsToString(jsArg(a, 0))) }
+    if (s.size.toFloat() * f > 536870888.0) { jsThrowRange("Invalid string length") }
+    s.repeat(f.toInt())
+  })
+  val pad = { name : string, start : bool ->
+    jsMethod(p, name, 2, { t, a, n ->
+      val s = jsThisString(t, name)
+      val target = jsToLength(jsArg(a, 0))
+      val filler = jsArg(a, 1) === jsUndefined ? " " : jsToString(jsArg(a, 1))
+      val len = s.utf16Size
+      if (target <= len or filler.isEmpty()) {
+        s
+      } else {
+        val need = target - len
+        val sb = StringBuilder()
+        while (sb.toString().utf16Size < need) { sb.append(filler) }
+        val fill = sb.toString().utf16Slice(0, need)
+        start ? fill + s : s + fill
+      }
+    })
+  }
+  pad("padStart", true)
+  pad("padEnd", false)
+  jsMethod(p, "concat", 1, { t, a, n ->
+    val sb = StringBuilder(jsThisString(t, "concat"))
+    for x in a { sb.append(jsToString(x)) }
+    sb.toString()
+  })
+  jsMethod(p, "split", 2, { t, a, n ->
+    val s = jsThisString(t, "split")
+    val sepv = jsArg(a, 0)
+    val lim = jsArg(a, 1) === jsUndefined ? 4294967295 : jsToUint32(jsArg(a, 1))
+    val out : List<any?> = []
+    if (lim == 0) {
+      jsNewArray(out)
+    } else if (sepv === jsUndefined) {
+      jsNewArray([s])
+    } else {
+      val sep = jsToString(sepv)
+      if (sep.isEmpty()) {
+        var i = 0
+        while (i < s.utf16Size and out.size < lim) {
+          out.add(jsUnitString(s, i))
+          i += 1
+        }
+      } else {
+        var from = 0
+        var at = jsUtf16IndexOf(s, sep, 0)
+        while (at >= 0 and out.size < lim) {
+          out.add(s.utf16Slice(from, at))
+          from = at + sep.utf16Size
+          at = jsUtf16IndexOf(s, sep, from)
+        }
+        if (out.size < lim) { out.add(s.utf16Slice(from)) }
+      }
+      jsNewArray(out)
+    }
+  })
+  jsMethod(p, "replaceAll", 2, { t, a, n ->
+    val s = jsThisString(t, "replaceAll")
+    val search = jsToString(jsArg(a, 0))
+    val with = jsArg(a, 1)
+    jsReplaceText(s, search, with, true)
+  })
+  jsMethod(p, "replace", 2, { t, a, n ->
+    val s = jsThisString(t, "replace")
+    val search = jsToString(jsArg(a, 0))
+    jsReplaceText(s, search, jsArg(a, 1), false)
+  })
+  jsMethod(p, "localeCompare", 1, { t, a, n ->
+    val c = jsCompareStrings(jsThisString(t, "localeCompare"), jsToString(jsArg(a, 0)))
+    c
+  })
+  jsMethod(p, "normalize", 0, { t, a, n -> jsThisString(t, "normalize") })
+  val values = jsMethod(p, jsSymIterator, 0, { t, a, n -> JsStringIterator(jsRealm.stringIteratorProto, jsThisString(t, "[Symbol.iterator]")) })
+  r.stringValues = values
+  jsMethod(r.stringIteratorProto, "next", 0, { t, a, n ->
+    val it = t as JsStringIterator
+    if (it.index >= it.text.size) {
+      jsIterResult(jsUndefined, true)
+    } else {
+      val c = it.text[it.index]
+      it.index += 1
+      jsIterResult(c.toString(), false)
+    }
+  })
+  r.stringIteratorProto.defineOwn(jsSymToStringTag, jsDataDesc("String Iterator", jsConfigurable))
+}
+
+fun jsRelIndexPlain(v : any?, len : int) : int {
+  if (v === jsUndefined) { return 0 }
+  val f = jsToIntegerOrInfinity(v)
+  return f < 0.0 ? 0 : f > len.toFloat() ? len : f.toInt()
+}
+
+// Where `search` is in `s` at or after UTF-16 position `from`, as a UTF-16 position, or -1.
+fun jsUtf16IndexOf(s : string, search : string, from : int) : int {
+  if (from > s.utf16Size) { return search.isEmpty() ? s.utf16Size : -1 }
+  val start = s.indexAtUtf16(from)
+  val at = s.indexOf(search, start)
+  return at < 0 ? -1 : s.utf16Position(at)
+}
+
+fun jsReplaceText(s : string, search : string, with : any?, all : bool) : string {
+  val sb = StringBuilder()
+  var from = 0
+  var at = s.indexOf(search, 0)
+  while (at >= 0) {
+    sb.append(s[from..<at])
+    if (with is JsFunc) {
+      sb.append(jsToString(jsCall(with, jsUndefined, [search, s.utf16Position(at), s])))
+    } else {
+      sb.append(jsExpandReplacement(jsToString(with), search, s, at))
+    }
+    from = at + search.size
+    if (!all) { break }
+    at = search.isEmpty() ? (at < s.size ? at + 1 : -1) : s.indexOf(search, from)
+    if (search.isEmpty() and at >= 0) {
+      sb.append(s[from..<at])
+      from = at
+    }
+  }
+  sb.append(s[from..])
+  return sb.toString()
+}
+
+// GetSubstitution for a plain string's match: $$, $&, $` and $'.
+fun jsExpandReplacement(r : string, matched : string, s : string, at : int) : string {
+  if (!r.contains("$")) { return r }
+  val sb = StringBuilder()
+  var i = 0
+  while (i < r.size) {
+    val c = r[i]
+    if (c == '$' and i + 1 < r.size) {
+      val d = r[i + 1]
+      if (d == '$') {
+        sb.append("$")
+        i += 2
+        continue
+      }
+      if (d == '&') {
+        sb.append(matched)
+        i += 2
+        continue
+      }
+      if (d == '`') {
+        sb.append(s[0..<at])
+        i += 2
+        continue
+      }
+      if (d == '\'') {
+        sb.append(s[(at + matched.size)..])
+        i += 2
+        continue
+      }
+    }
+    sb.append(c)
+    i += 1
+  }
+  return sb.toString()
+}
+
+// ---- What the translator's code asks for ----
+
+// A value worked out for what it does, not kept.
+fun jsDiscard(v : any?) {}
+
+// An object pattern's value: not undefined or null. `first` its first property's name, where it has one.
+fun jsRequireObjectCoercible(v : any?, first : string? = null) : any? {
+  if (v === jsUndefined or v === null) {
+    val text = jsToStringPrimitive(v)
+    if (first !== null) { jsThrowType("Cannot destructure property '" + first!! + "' of '" + text + "' as it is " + text + ".") }
+    jsThrowType("Cannot destructure '" + text + "' as it is " + text + ".")
+  }
+  return v
+}
+
+// An object pattern's ...rest: the own enumerable properties not already taken.
+fun jsObjectRest(v : any?, taken : List<any?>) : JsObject {
+  val o = jsNewObject()
+  jsCopyDataProperties(o, v, taken)
+  return o
+}
+
+fun jsCopyDataProperties(to : JsObject, from : any?, skip : List<any?>) {
+  if (from === jsUndefined or from === null) { return }
+  val f = jsToObject(from)
+  for k in f.ownKeys() {
+    var skipped = false
+    for s in skip {
+      if (s == k) { skipped = true }
+    }
+    if (skipped) { continue }
+    val d = f.getOwn(k)
+    if (d !== null and d!!.enumerable) { jsDefineData(to, k, f.getProp(k, f)) }
+  }
+}
+
+// { __proto__: p } in a literal.
+fun jsSetProtoLiteral(o : JsObject, p : any?) {
+  if (p is JsObject or p === null) { o.setProto(p as JsObject?) }
+}
+
+// An array pattern's ...rest: what the iterator has left.
+fun jsIterRest(it : JsIterRecord) : JsArray {
+  val items : List<any?> = []
+  while (it.step()) { items.add(it.value) }
+  return jsNewArray(items)
+}
+
+// The keys a for-in visits: the enumerable string keys of the object and its prototypes, each once.
+fun jsForInKeys(v : any?) : List<any?> {
+  val out : List<any?> = []
+  if (v === jsUndefined or v === null) { return out }
+  val seen : Set<any> = setOf()
+  var o : JsObject? = jsToObject(v)
+  while (o !== null) {
+    for k in o!!.ownKeys() {
+      if (!(k is string)) { continue }
+      if (k in seen) { continue }
+      seen.add(k)
+      val d = o!!.getOwn(k)
+      if (d !== null and d!!.enumerable) { out.add(k) }
+    }
+    o = o!!.getProto()
+  }
+  return out
+}
+
+// Whether a key a for-in is to visit is still there (one deleted on the way is not visited).
+fun jsForInStill(v : any?, k : any?) : bool {
+  var o : JsObject? = jsToObject(v)
+  while (o !== null) {
+    if (o!!.getOwn(k!!) !== null) { return true }
+    o = o!!.getProto()
+  }
+  return false
+}
+
+// ---- Tagged templates ----
+
+// A tagged template's site: its strings, cooked (undefined where an escape is not one) and raw;
+// its template object made once, on first use.
+class JsTemplateSite(val cooked : List<any?>, val raw : List<any?>) {
+  var made : JsArray? = null
+}
+
+fun jsTemplateObject(s : JsTemplateSite) : JsArray {
+  val m = s.made
+  if (m !== null) { return m!! }
+  val rawItems : List<any?> = []
+  for x in s.raw { rawItems.add(x) }
+  val rawA = jsNewArray(rawItems)
+  jsSetIntegrity(rawA, true)
+  val items : List<any?> = []
+  for x in s.cooked { items.add(x) }
+  val a = jsNewArray(items)
+  a.defineOwn("raw", jsDataDesc(rawA, 0))
+  jsSetIntegrity(a, true)
+  s.made = a
+  return a
+}

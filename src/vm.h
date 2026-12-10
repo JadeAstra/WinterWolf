@@ -28,6 +28,9 @@
 
 namespace ww {
 
+// Ends the native-code builder (no more builds; the one under way finished), as ww ends.
+void stopNativeBuilds();
+
 // A value thrown by a WinterWolf program (or a runtime error) travelling up the host stack.
 struct WwThrow {
     Value value;
@@ -1057,6 +1060,10 @@ public:
     // How many of those there are, the module's own (<script>) left out: what a caught exception
     // keeps of where it was caught, with no text made (2026-12-02: a raise and its catch 4.6 us).
     int64_t snippyDepth();
+    // The calls under way in JSnip files (.js, .mjs, .cjs, .jsnip), innermost first, every one, as
+    // snippyFrames gives Snippy's: what an Error's stack is made of (lib/JSnip/Runtime).
+    Value jsnipFrames();
+    Value scriptFrames(const std::function<bool(const std::string&)>& ofScript);
 
     std::ostream* output;
     std::ostream* errorOutput;  // printError's, and Program.errors'

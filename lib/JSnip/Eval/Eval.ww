@@ -1,0 +1,97 @@
+// JSnip's code made at run time: eval's and new Function's text translated by JSnip's translator
+// (jsTranslateCode) and compiled into the running program by ww's compiler, as Snippy's exec and
+// eval are, so that it runs at the speed of any JSnip code. Each text is compiled once.
+// A script that names eval or Function imports this and calls jsEvalInstall as it starts
+// (Translate.ww, globalLex); the runtime reaches it through jsRealm.codeHook.
+
+import JSnip.*
+import JSnip.Runtime.*
+
+// What a text was compiled into before, by its kind and text: its function { env, thisv -> }.
+internal val __jsCompiled : Map<string, any?> = {:}
+// And by the code it was translated into, with its name: texts that differ only where the
+// translation drops them (a comment, spacing) share one compile, the slow part (S7.4_A5 of
+// test262 evals 65,536 texts, each a comment).
+internal val __jsCompiledCode : Map<string, any?> = {:}
+
+fun jsEvalInstall() {
+  jsRealm.codeHook = { kind, text, env, thisv -> __jsRunText(kind, text, env, thisv) }
+}
+
+// kind 1: global code; 2: a direct eval's, env its names; 3 and 4: new Function's and new
+// GeneratorFunction's text, env the length of its parameters' part.
+internal fun __jsRunText(kind : int, text : string, env : any?, thisv : any?) : any? {
+  val flags = kind == 2 ? jsEnvFlags(env) : 0
+  val privs = kind == 2 ? jsEnvPrivates(env) : null
+  val privates : List<string> = privs === null ? [] : privs!!.keys.toList()
+  val key = kind >= 3 ? kind.toString() + "\u{0}" + (env as int).toString() + "\u{0}" + text
+                      : kind.toString() + "\u{0}" + flags.toString() + "\u{0}" + privates.join(" ") + "\u{0}" + text
+  var run : any? = __jsCompiled[key, default = null]
+  if (run === null) {
+    run = __jsCompileText(kind, text, kind >= 3 ? env as int : 0, flags, privates)
+    __jsCompiled[key] = run
+  }
+  return (run as (any?, any?) -> any?)(kind >= 3 ? null : env, thisv)
+}
+
+// Code made at run time named as V8 names it, for its errors' traces: "eval at f (app.js:3),
+// <anonymous>", f the function whose code made it (the first to, where a text is made again).
+internal fun __jsCodeName() : string {
+  for line in __jsnipFrames() {
+    val l = line as string
+    if (!l.startsWith("at ")) { continue }
+    val open = l.indexOf(" (")
+    if (open < 0) { continue }
+    val name = jsFrameName(l[3..<open])
+    if (name === null) { continue }
+    return "eval at " + (name!!.isEmpty() ? "<anonymous>" : name!!) + " (" + l[(open + 2)..<(l.size - 1)] + "), <anonymous>"
+  }
+  return "eval at <anonymous>, <anonymous>"
+}
+
+internal fun __jsCompileText(kind : int, text : string, paramsLength : int, flags : int, privates : view List<string>) : any? {
+  val name = __jsCodeName()
+  var ww = ""
+  try {
+    if (kind >= 3) { __jsCheckFunctionText(text, name, kind == 4 ? "(function* anonymous(" : "(function anonymous(", paramsLength) }
+    ww = jsTranslateCode(text, name, kind == 2 ? 2 : 1, flags, privates)
+  } catch (e : JsSyntaxError) {
+    jsThrowSyntax(e.description)
+  } catch (e : JsNotYet) {
+    jsThrowSyntax(e.what + " is not yet in JSnip")
+  }
+  val codeKey = name + "\u{0}" + ww
+  val had = __jsCompiledCode[codeKey, default = null]
+  if (had !== null) { return had }
+  var made : view List<any?> = []
+  try {
+    made = __compileHere(ww, name, "", false, "", "", "", null, null, false, null) as List<any?>
+  } catch (e : IllegalArgumentException) {
+    jsThrowType("JSnip could not compile code made at run time (a fault of JSnip's): " + (e.message ?: ""))
+  } catch (e : IllegalStateException) {
+    jsThrowType("eval and new Function need ww's compiler, which this program keeps none of: " + (e.message ?: ""))
+  }
+  val run = __runHere(made[3], made[0] as int)
+  __jsCompiledCode[codeKey] = run
+  return run
+}
+
+// new Function's text must be one function whose parameters are the parameters' part and whose
+// body is the body's (CreateDynamicFunction parses each alone): none may close the other or
+// open a comment across the two.
+internal fun __jsCheckFunctionText(text : string, name : string, opening : string, paramsLength : int) throws JsSyntaxError {
+  val tree = jsParse(text, name)
+  var ok = tree.body.size == 1 and tree.body[0] is JsExpressionStatement
+  if (ok) {
+    val e = (tree.body[0] as JsExpressionStatement).expression
+    ok = e is JsFunction and e.start == 1 and e.end == text.size - 1 and
+         (e as JsFunction).body.start == opening.size + paramsLength + 3
+  }
+  if (!ok) {
+    // (V8's words: a parameters' part that ends in a comment it opened, or that ends early.)
+    val params = text[opening.size..(opening.size + paramsLength)]
+    val opened = params.lastIndexOf("/*")
+    val ends = opened >= 0 and params.indexOf("*/", opened + 2) < 0
+    throw JsSyntaxError(ends ? "Unexpected end of arg string" : "Arg string terminates parameters early", name, 1, 0)
+  }
+}

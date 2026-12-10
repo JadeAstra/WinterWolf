@@ -1,0 +1,20 @@
+// Numbers: whole and not, the operators, conversions to and from text.
+console.log(1 + 2, 7 - 10, 6 * 7, 7 / 2, 7 % 3, -7 % 3, 2 ** 10, 2 ** -1, (-8) ** (1 / 3));
+console.log(0.1 + 0.2, 1 / 3, 1e21, 1e-7, 123456789012345680000, 2 ** 53, 2 ** 53 + 1, -(2 ** 63));
+console.log(1 / 0, -1 / 0, 0 / 0, -0, 0 * -1, Object.is(-0, 0), 1 / -0);
+console.log(5 & 3, 5 | 3, 5 ^ 3, ~5, 1 << 31, 1 << 32, -1 >>> 0, -16 >> 2, -16 >>> 28, 2 ** 32 | 0);
+console.log(Number.MAX_SAFE_INTEGER, Number.MIN_VALUE, Number.MAX_VALUE, Number.EPSILON);
+console.log((255).toString(16), (255).toString(2), (-255).toString(36), (0.5).toString(2), (3.75).toFixed(1), (1.005).toFixed(2));
+console.log((1234.5678).toFixed(2), (0.000001234).toPrecision(2), (123456).toPrecision(2), (1e21).toFixed(2), (12345.6789).toExponential(3));
+console.log(Number("42"), Number(" 42 "), Number("0x1f"), Number("1e3"), Number(""), Number("abc"), Number(null), Number(undefined), Number(true), Number([5]), Number([1, 2]));
+console.log(parseInt("42px"), parseInt("0x1f"), parseInt("101", 2), parseInt("z", 36), parseInt(""), parseFloat("3.14abc"), parseFloat(".5"), parseFloat("-0"));
+console.log(String(1e21), String(1e-6), String(1e-7), String(-1e-7), String(123e-20), String(0.000001), String(100), String(1.5e300 * 1e10));
+console.log(Number.isInteger(5.0), Number.isInteger(5.5), Number.isSafeInteger(2 ** 53), isNaN("x"), Number.isNaN("x"), isFinite("12"));
+let i = 0;
+i++; i += 5; i *= 3; i -= 1; i /= 2; i **= 2; i %= 7;
+console.log(i, i++, ++i, i--, --i, i);
+let big = 9007199254740991;
+big++; big++;
+console.log(big, big + 1, big * 2, Math.round(2.5), Math.round(-2.5), Math.round(0.49999999999999994), Math.max(), Math.min(1, -0, 0));
+console.log(0.1 * 3, 9.95 * 100, 4.35 * 100, 1.1 + 2.2, 3 * 1.1, 100 / 3, 2 / 3 * 3);
+console.log(typeof 1, typeof 1.5, typeof NaN, typeof 10n, 10n ** 20n, 7n / 2n, -7n % 2n, 1n << 70n, BigInt(2 ** 60), 5n == 5, 5n === 5, 2n < 3, typeof Object(1n));

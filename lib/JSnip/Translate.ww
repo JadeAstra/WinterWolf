@@ -1,0 +1,2537 @@
+import JSnip.Runtime.{jsNumberToString, jsNum, jsArrayIndex}
+// JSnip made into WinterWolf: a program's syntax tree (Ast.ww) written as WinterWolf source
+// that runs it on JSnip's runtime (Runtime/). Each of the script's functions is a lambda,
+// labelled with its name (fN_name, which a trace shows as name); each binding a WinterWolf
+// variable of its own name (vN_name), read through a check where it may be in its dead zone;
+// the script's own vars and functions are the global object's, held in cells. Each statement
+// is marked with its line (\x01line\x01, read by WinterWolf's lexer as trivia), so that an
+// error's trace names the script's own lines whatever order the code is written in.
+//
+//   val ww = jsTranslate("console.log(1 + 2)", "app.js")
+
+class JsNotYet(val what : string, val node : JsNode) : RuntimeException("$what is not yet in JSnip")
+
+fun jsTranslate(source : string, path : string) : string throws JsSyntaxError {
+  val file = FilePath(path).name
+  val tree = jsParse(source, file)
+  return JsTranslator(tree, source, file).run()
+}
+
+// Code a running script makes (eval, new Function): `source` translated into a module whose value
+// is a function { env, thisv -> its completion value }. `kind` 1: global code (an indirect eval,
+// new Function's text); 2: a direct eval's, its free names looked for in `env`.
+fun jsTranslateCode(source : string, name : string, kind : int, evalFlags : int = 0, privates : view List<string> = []) : string throws JsSyntaxError {
+  val tree = jsParse(source, name, false, false, evalFlags, privates)
+  val t = JsTranslator(tree, source, name)
+  if (privates.isNotEmpty()) {
+    val known : Map<string, string> = {:}
+    for n in privates { known[n] = "jsEnvPrivate(env, " + jsWwString(n) + ")" }
+    t.privateNames.add(known)
+  }
+  t.codeKind = kind
+  t.evalFlags = evalFlags
+  return t.run()
+}
+
+// Whether a script names eval or Function, so that code it makes at run time may see its
+// top-level let, const and class (a guess on the safe side; other ways to reach them are rare).
+// GeneratorFunction too: no global, but the name scripts give the constructor they take from
+// a generator function's prototype.
+fun jsNamesCode(n : JsNode) : bool {
+  if (n is JsIdentifier) {
+    val name = (n as JsIdentifier).name
+    return name == "eval" or name == "Function" or name == "GeneratorFunction"
+  }
+  for k in jsKids(n) {
+    if (jsNamesCode(k)) { return true }
+  }
+  return false
+}
+
+// ---- Bindings and scopes ----
+
+class JsTBinding(val name : string, val kind : string, val ww : string, val fn : JsTFn) {
+  // The script's var or function: the global object's, in a cell (ww is the cell).
+  var cell = false
+  // let, const or class: jsUninit until its declaration runs.
+  var tdz = false
+  // Where its declaration ends: a read after it, in the same function, needs no check.
+  var declEnd = -1
+  // Declared directly in a switch's cases, where a later case may run without it.
+  var inSwitch = false
+  var constant = false
+  // A function expression's own name: assigning it does nothing (a TypeError in strict code).
+  var selfName = false
+}
+
+class JsTScope(val parent : JsTScope?, val fn : JsTFn) {
+  val names : Map<string, JsTBinding?> = {:}
+  var inSwitch = false
+  // A function's own scope, where the function has a sloppy direct eval: the JsEvalVars of the
+  // vars and functions those evals declare.
+  var evalVars : string? = null
+}
+
+// What a break or continue may leave: a loop, a switch, a labelled statement, a for-of whose
+// iterator is closed on the way out.
+class JsTExit(val labels : List<string>, val kind : string, val breakTo : string) {
+  // The code that continues the loop (continue@l or break@c).
+  var continueCode = ""
+  var continueUsed = false
+  var breakUsed = false
+  var iterator : string? = null
+}
+
+class JsTFn(val parent : JsTFn?, val strict : bool, val arrow : bool) {
+  var label = ""
+  // The code of this, of the arguments' list, of new.target, in this function (an arrow's: its
+  // enclosing function's).
+  var thisCode = "jsUndefined"
+  var argsCode = ""
+  var newTargetCode = "jsUndefined"
+  // A class field's values or a static block (no `arguments`; new.target undefined).
+  var fieldInit = false
+  // Its parameters being bound: an eval there may not make a var a parameter's name, nor (in a
+  // function, not an arrow) `arguments`.
+  var inParams = false
+  var argumentsName : string? = null
+  var top = false
+  // In a method: the object its super is above; in a class's constructor (and its arrows): the
+  // class, and in a derived one the variable its this is kept in until super() gives it.
+  var homeCode : string? = null
+  var classVar : string? = null
+  var derivedThis : string? = null
+  var derivedCtor = false
+  // In a generator's body: the generator's name, which yield gives to.
+  var genCode : string? = null
+  // Where its sloppy direct evals' vars go (a JsEvalVars), if it has any.
+  var evalVarsCode : string? = null
+  val exits : List<JsTExit> = []
+}
+
+// A translated expression: its code, and whether it is a WinterWolf bool already.
+class JsEx(val code : string, val isBool : bool = false)
+
+// A member as a place to read and write: `setup` works its object and key out once; `get` reads
+// it; `set` writes the value put where \u{2} is.
+class JsTRef(val setup : string, val get : string, val set : string) {
+  fun setTo(v : string) : string => set.replace("\u{2}", v)
+}
+
+// ---- Walking the tree ----
+
+fun jsKids(n : JsNode) : List<JsNode> {
+  val out : List<JsNode> = []
+  val f = n.fields()
+  var i = 1
+  while (i < f.size) {
+    val v = f[i]
+    if (v is JsNode) {
+      out.add(v as JsNode)
+    } else if (v is List<any?>) {
+      for x in v as List<any?> {
+        if (x is JsNode) { out.add(x as JsNode) }
+      }
+    }
+    i += 2
+  }
+  return out
+}
+
+// Whether a function's body (arrows inside it too, not other functions) uses this, arguments.
+class JsTUses {
+  var usesThis = false
+  var usesArguments = false
+  var usesNewTarget = false
+}
+
+fun jsScanUses(n : JsNode, u : JsTUses) {
+  if (jsIsDirectEval(n)) {
+    u.usesThis = true
+    u.usesArguments = true
+    u.usesNewTarget = true
+  }
+  if (n is JsThisExpression or n is JsSuper) {
+    u.usesThis = true
+    return
+  }
+  if (n is JsIdentifier and (n as JsIdentifier).name == "arguments") {
+    u.usesArguments = true
+    return
+  }
+  if (n is JsMetaProperty) {
+    u.usesNewTarget = true
+    return
+  }
+  if (n is JsFunction and (n as JsFunction).kind != "ArrowFunctionExpression") { return }
+  if (n is JsClass) {
+    val c = n as JsClass
+    if (c.superClass !== null) { jsScanUses(c.superClass!!, u) }
+    for m in c.body.body {
+      if (m is JsMethodDefinition and (m as JsMethodDefinition).computed) { jsScanUses((m as JsMethodDefinition).key, u) }
+      if (m is JsPropertyDefinition and (m as JsPropertyDefinition).computed) { jsScanUses((m as JsPropertyDefinition).key, u) }
+    }
+    return
+  }
+  for k in jsKids(n) { jsScanUses(k, u) }
+}
+
+// eval(...): a call by the name eval, a direct eval where eval is %eval% as it runs.
+fun jsIsDirectEval(n : JsNode) : bool =>
+  n is JsCallExpression and (n as JsCallExpression).callee is JsIdentifier and ((n as JsCallExpression).callee as JsIdentifier).name == "eval" and
+  !(n as JsCallExpression).optional
+
+// Whether `n` has a direct eval of its own, not inside a function or class within it.
+fun jsOwnDirectEval(n : JsNode) : bool {
+  if (jsIsDirectEval(n)) { return true }
+  if (n is JsFunction or n is JsClass) { return false }
+  for k in jsKids(n) {
+    if (jsOwnDirectEval(k)) { return true }
+  }
+  return false
+}
+
+// Whether a function inside `n` names one of `names` (shadowing aside: a guess on the safe side).
+fun jsClosureNames(n : JsNode, names : view Set<string>, inside : bool) : bool {
+  if (inside and n is JsIdentifier and (n as JsIdentifier).name in names) { return true }
+  val deeper = inside or n is JsFunction or n is JsClass
+  for k in jsKids(n) {
+    if (jsClosureNames(k, names, deeper)) { return true }
+  }
+  return false
+}
+
+// The names a pattern binds.
+fun jsPatternNames(p : JsNode?, out : List<JsIdentifier>) {
+  if (p === null) { return }
+  val n = p!!
+  if (n is JsIdentifier) {
+    out.add(n as JsIdentifier)
+  } else if (n is JsObjectPattern) {
+    for prop in (n as JsObjectPattern).properties {
+      if (prop is JsProperty) { jsPatternNames((prop as JsProperty).value, out) } else { jsPatternNames(prop, out) }
+    }
+  } else if (n is JsArrayPattern) {
+    for e in (n as JsArrayPattern).elements { jsPatternNames(e, out) }
+  } else if (n is JsRestElement) {
+    jsPatternNames((n as JsRestElement).argument, out)
+  } else if (n is JsAssignmentPattern) {
+    jsPatternNames((n as JsAssignmentPattern).left, out)
+  }
+}
+
+// The var declarations of a function's body, not inside its functions: their names.
+fun jsVarNames(n : JsNode, out : List<JsIdentifier>) {
+  if (n is JsFunction or n is JsClass) { return }
+  if (n is JsVariableDeclaration) {
+    val d = n as JsVariableDeclaration
+    if (d.kind == "var") {
+      for x in d.declarations { jsPatternNames(x.id, out) }
+    }
+    for x in d.declarations {
+      if (x.init !== null) { jsVarNames(x.init!!, out) }
+    }
+    return
+  }
+  if (n is JsExpressionStatement or n is JsReturnStatement or n is JsThrowStatement) { return }
+  for k in jsKids(n) { jsVarNames(k, out) }
+}
+
+fun jsDirectiveStrict(body : view List<JsNode>) : bool {
+  for s in body {
+    if (!(s is JsExpressionStatement)) { return false }
+    val d = (s as JsExpressionStatement).directive
+    if (d === null) { return false }
+    if (d == "use strict") { return true }
+  }
+  return false
+}
+
+fun jsSafeName(name : string) : string {
+  val sb = StringBuilder()
+  for c in name {
+    if ((c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or (c >= '0' and c <= '9') or c == '_') { sb.append(c) } else { sb.append('_') }
+  }
+  return sb.toString()
+}
+
+// A WinterWolf string literal of `s`.
+fun jsWwString(s : string) : string {
+  val sb = StringBuilder()
+  sb.append('"')
+  for c in s {
+    val code = c.code
+    if (c == '\\') {
+      sb.append("\\\\")
+    } else if (c == '"') {
+      sb.append("\\\"")
+    } else if (c == '$') {
+      sb.append("\\$")
+    } else if (c == '\n') {
+      sb.append("\\n")
+    } else if (c == '\r') {
+      sb.append("\\r")
+    } else if (c == '\t') {
+      sb.append("\\t")
+    } else if (code < 0x20 or code == 0x7F or (code >= 0x80 and code < 0xA0) or code == 0x2028 or code == 0x2029 or code >= 0xF0000) {
+      sb.append("\\u{" + code.toString(16) + "}")
+    } else {
+      sb.append(c)
+    }
+  }
+  sb.append('"')
+  return sb.toString()
+}
+
+// A number's WinterWolf literal: an int where JSnip keeps it as one, else a float, exactly.
+fun jsNumberCode(f : float) : string {
+  if (f.isNaN()) { return "jsNaN" }
+  if (f.isInfinite()) { return f > 0.0 ? "jsInfinity" : "(-jsInfinity)" }
+  if (f == f.floor() and Math.abs(f) < 9007199254740992.0 and !(f == 0.0 and 1.0 / f < 0.0)) {
+    return f.toInt().toString()
+  }
+  val s = f.toString()
+  var plain = s.contains(".")
+  for c in s {
+    if (!((c >= '0' and c <= '9') or c == '.')) { plain = false }
+  }
+  if (plain) { return s }
+  return "Math.floatFromBits(" + f.toBits().toString() + ")"
+}
+
+// ---- The translator ----
+
+internal class JsTranslator(val tree : JsProgram, val source : string, val file : string) {
+  var out = StringBuilder()
+  var head = StringBuilder()
+  var counter = 0
+  var fn : JsTFn = JsTFn(null, false, false)
+  var scope : JsTScope = JsTScope(null, fn)
+  var line = 1
+  var strict = false
+  val shapes : Map<string, string> = {:}
+  // The private names of the classes the code is in, innermost last: #x's name to its key's val.
+  val privateNames : List<Map<string, string>> = []
+  // 0 a script; 1 global code made at run time; 2 a direct eval's code.
+  var codeKind = 0
+  var evalFlags = 0
+  // Inside a class's extends: its functions strict, as all of a class is.
+  var inHeritage = false
+  // A script whose top-level let, const and class are cells code made at run time finds by name.
+  var globalLex = false
+
+  fun fresh(prefix : string) : string {
+    counter += 1
+    return prefix + counter.toString()
+  }
+
+  // The line the code written next is from.
+  fun mark(n : JsNode) {
+    line = n.line
+  }
+
+  fun markText() : string => "\u{1}" + line.toString() + "\u{1}"
+
+  // A line of code, marked with the script's line it is from.
+  fun emit(s : string) {
+    out.append("\u{1}").append(line.toString()).append("\u{1}").append(s).append("\n")
+  }
+
+  // What `f` writes, as text, without writing it.
+  fun capture(f : () -> unit) : string {
+    val saved = out
+    out = StringBuilder()
+    f()
+    val made = out.toString()
+    out = saved
+    return made
+  }
+
+  fun notYet(what : string, n : JsNode) : nothing { throw JsNotYet(what, n) }
+
+  fun run() : string {
+    if (codeKind != 0) { return runCode() }
+    strict = tree.sourceType == "module" or jsDirectiveStrict(tree.body)
+    globalLex = jsNamesCode(tree)
+    fn = JsTFn(null, strict, false)
+    fn.top = true
+    fn.label = "jsMain"
+    fn.thisCode = "jsRealm.global"
+    scope = JsTScope(null, fn)
+    val body = capture {
+      // The script's vars and functions: the global object's.
+      val vars : List<JsIdentifier> = []
+      for s in tree.body { jsVarNames(s, vars) }
+      val funcs : List<JsFunction> = []
+      for s in tree.body {
+        if (s is JsFunction and (s as JsFunction).kind == "FunctionDeclaration") { funcs.add(s as JsFunction) }
+      }
+      for f in funcs { declareGlobal(f.id!!, true) }
+      for v in vars { declareGlobal(v, false) }
+      if (globalLex) {
+        // eval and new Function: their translator, and ww's compiler kept for them.
+        emit("jsEvalInstall()")
+        emit("jsDiscard(Compiler)")
+      }
+      declareLexicals(tree.body, false)
+      hoistFunctions(tree.body)
+      for s in tree.body { statement(s) }
+    }
+    val sb = StringBuilder()
+    sb.append("import JSnip.Runtime.*\n")
+    if (globalLex) { sb.append("import JSnip.Eval.*\n") }
+    sb.append(head.toString())
+    sb.append("\u{1}1\u{1}jsRunScript(jsMain@ { ->\n")
+    sb.append(body)
+    sb.append("})\n")
+    return sb.toString()
+  }
+
+  // Code made at run time: a function of the env its free names are looked for in (a direct
+  // eval's) and the this it runs with, giving its completion value: the value of the last
+  // expression statement it ran (undefined after an if, loop, switch or try that gave none).
+  fun runCode() : string {
+    strict = jsDirectiveStrict(tree.body) or (evalFlags & 32) != 0
+    fn = JsTFn(null, strict, false)
+    fn.top = true
+    fn.label = "jsCode"
+    fn.thisCode = codeKind == 2 ? "jsEnvThis(env)" : "thisv"
+    if (codeKind == 2) {
+      // What the eval's function allows: its super's home and its new.target.
+      fn.homeCode = "jsEnvHome(env)"
+      fn.newTargetCode = "jsEnvNewTarget(env)"
+    }
+    scope = JsTScope(null, fn)
+    val body = capture {
+      emit("var jsCv : any? = jsUndefined")
+      val vars : List<JsIdentifier> = []
+      for s in tree.body { jsVarNames(s, vars) }
+      val funcs : List<JsFunction> = []
+      for s in tree.body {
+        if (s is JsFunction and (s as JsFunction).kind == "FunctionDeclaration") { funcs.add(s as JsFunction) }
+      }
+      if (!strict and (evalFlags & 64) != 0 and (vars.any { it.name == "arguments" } or funcs.any { it.id!!.name == "arguments" })) {
+        emit("jsThrowSyntax(\"Identifier 'arguments' has already been declared\")")
+      }
+      if (strict) {
+        // Strict code's vars and functions its own.
+        for f in funcs { declare(f.id!!, "function") }
+        for v in vars { declare(v, "var") }
+      } else if (codeKind == 2) {
+        // A sloppy direct eval's: its caller's function's (jsEnvDeclare), found as free names.
+        emit("jsEnvCheck(env, [" + funcs.map { jsWwString(it.id!!.name) }.join(", ") + "], [" + vars.map { jsWwString(it.name) }.join(", ") + "])")
+        for f in funcs { emit("jsEnvDeclare(env, " + jsWwString(f.id!!.name) + ", true)") }
+        for v in vars { emit("jsEnvDeclare(env, " + jsWwString(v.name) + ", false)") }
+      } else {
+        emit("jsGlobalCheck([" + funcs.map { jsWwString(it.id!!.name) }.join(", ") + "], [" + vars.map { jsWwString(it.name) }.join(", ") + "])")
+        for f in funcs { declareGlobal(f.id!!, true) }
+        for v in vars { declareGlobal(v, false) }
+      }
+      declareLexicals(tree.body, false)
+      hoistFunctions(tree.body)
+      for s in tree.body { statement(s) }
+    }
+    val sb = StringBuilder()
+    sb.append("import JSnip.Runtime.*\n")
+    sb.append(head.toString())
+    // (Given a name first: a lambda standing alone as a statement has break@ and continue@ inside
+    // its run { } blocks refused by ww's compiler, plans/outstanding.html o-bare-lambda-break.)
+    sb.append("\u{1}1\u{1}val jsCodeRun = jsCode@ { env : any?, thisv : any? ->\n")
+    sb.append(runHead.toString())
+    sb.append(body)
+    sb.append("jsCv\n}\njsCodeRun\n")
+    return sb.toString()
+  }
+
+  // What a direct eval here sees: each name in reach a slot (the script's own globals aside, which
+  // it finds as globals), scope by scope from here out; this; where its vars go.
+  fun envCode() : string {
+    val frames : List<string> = []
+    var s : JsTScope? = scope
+    while (s !== null) {
+      val slots : List<string> = []
+      for name in s!!.names.keys {
+        val b = s!!.names[name, default = null]!!
+        if (b.cell and s!!.parent === null) { continue }
+        val read = b.cell ? b.ww + ".v" : b.ww
+        val flags = (b.constant ? 1 : 0) + (b.tdz ? 2 : 0) + (b.selfName ? 4 : 0)
+        val set = b.constant or b.selfName ? "null" : "{ v : any? -> " + read + " = v; v }"
+        slots.add("JsEnvSlot(" + jsWwString(name) + ", { -> " + read + " }, " + set + ", " + flags.toString() + ")")
+      }
+      if (slots.isNotEmpty() or s!!.evalVars !== null) {
+        frames.add("JsEnvFrame([" + slots.join(", ") + "], " + (s!!.evalVars ?: "null") + ")")
+      }
+      s = s!!.parent
+    }
+    var target = "null"
+    var global = "false"
+    if (!fn.strict) {
+      if (fn.top and codeKind == 2) {
+        target = "jsEnvTarget(env)"
+        global = "jsEnvGlobal(env)"
+      } else if (fn.top) {
+        global = "true"
+      } else {
+        target = fn.evalVarsCode ?: "null"
+      }
+    }
+    val made = "JsEnv(" + (codeKind == 2 ? "env as JsEnv?" : "null") + ", [" + frames.join(", ") + "], { -> " + fn.thisCode + " }, " + target + ", " + global + ")"
+    // What the function the eval is in allows its code (an arrow's, the function around it).
+    var f0 = fn
+    while (f0.arrow and f0.parent !== null) { f0 = f0.parent!! }
+    // (In parameters: the eval's own place, not its function's.)
+    val paramBits = (fn.inParams ? 16 : 0) + (fn.inParams and !fn.arrow ? 64 : 0)
+    if (f0.top) {
+      if (codeKind == 2) {
+        return withPrivates("jsEnvWith(" + made + ", (jsEnvFlags(env) & 47) + " + paramBits.toString() + ", jsEnvHome(env), jsEnvNewTarget(env))")
+      }
+      return withPrivates(paramBits == 0 ? made : "jsEnvWith(" + made + ", " + paramBits.toString() + ", null, jsUndefined)")
+    }
+    val flags = 1 + (f0.homeCode !== null ? 2 : 0) + (f0.fieldInit ? 8 : 0) + paramBits
+    return withPrivates("jsEnvWith(" + made + ", " + flags.toString() + ", " + (f0.homeCode ?: "null") + ", " + f0.newTargetCode + ")")
+  }
+
+  // An eval's environment given the private names in reach, the innermost class's first.
+  fun withPrivates(env : string) : string {
+    if (privateNames.isEmpty()) { return env }
+    val seen : Set<string> = Set()
+    val pairs : List<string> = []
+    var i = privateNames.size - 1
+    while (i >= 0) {
+      for (n, k) in privateNames[i] {
+        if (n in seen) { continue }
+        seen.add(n)
+        pairs.add(jsWwString(n) + ": " + k)
+      }
+      i -= 1
+    }
+    if (pairs.isEmpty()) { return env }
+    return "jsEnvWithPrivates(" + env + ", {" + pairs.join(", ") + "})"
+  }
+
+  // Whether statements here give the code's completion value (code made at run time, outside
+  // its functions).
+  fun completes() : bool => codeKind != 0 and fn.top
+
+  fun declareGlobal(id : JsIdentifier, function : bool) {
+    if (scope.names.keys.contains(id.name)) { return }
+    val b = JsTBinding(id.name, function ? "function" : "var", fresh("c") + "_" + jsSafeName(id.name), fn)
+    b.cell = true
+    scope.names[id.name] = b
+    mark(id)
+    emit("val " + b.ww + " = jsGlobalVar(" + jsWwString(id.name) + ", " + (function ? "true" : "false") + (codeKind != 0 ? ", true" : "") + ")")
+  }
+
+  // A binding of the current scope, written as a WinterWolf variable.
+  fun declare(id : JsIdentifier, kind : string) : JsTBinding {
+    val had = scope.names[id.name, default = null]
+    if (had !== null) { return had!! }
+    val b = JsTBinding(id.name, kind, fresh("v") + "_" + jsSafeName(id.name), fn)
+    b.tdz = kind == "let" or kind == "const" or kind == "class"
+    b.constant = kind == "const"
+    b.inSwitch = scope.inSwitch
+    scope.names[id.name] = b
+    if (b.tdz and codeKind == 0 and tree.sourceType != "module" and fn.top and scope.parent === null and
+        (id.name == "undefined" or id.name == "NaN" or id.name == "Infinity")) {
+      // A script's let, const or class may not name a global the global object holds fixed
+      // (HasRestrictedGlobalProperty): a SyntaxError before the script runs.
+      emit("jsThrowSyntax(" + jsWwString("Identifier '" + id.name + "' has already been declared") + ")")
+    }
+    if (b.tdz and globalLex and codeKind == 0 and fn.top and scope.parent === null) {
+      // The script's own: a cell code made at run time finds by name.
+      b.cell = true
+      emit("val " + b.ww + " = jsGlobalLex(" + jsWwString(id.name) + ", " + (b.constant ? "true" : "false") + ")")
+      return b
+    }
+    emit("var " + b.ww + " : any? = " + (b.tdz ? "jsUninit" : "jsUndefined"))
+    return b
+  }
+
+  // The let, const, class and function declarations directly in a list of statements.
+  fun declareLexicals(body : view List<JsNode>, functions : bool) {
+    for s in body {
+      if (s is JsVariableDeclaration and (s as JsVariableDeclaration).kind != "var") {
+        val d = s as JsVariableDeclaration
+        for x in d.declarations {
+          val names : List<JsIdentifier> = []
+          jsPatternNames(x.id, names)
+          for id in names {
+            mark(id)
+            val b = declare(id, d.kind)
+            b.declEnd = x.end
+          }
+        }
+      } else if (s is JsClass) {
+        val c = s as JsClass
+        mark(c)
+        val b = declare(c.id!!, "class")
+        b.declEnd = c.end
+      } else if (functions and s is JsFunction and (s as JsFunction).kind == "FunctionDeclaration") {
+        val f = s as JsFunction
+        mark(f)
+        declare(f.id!!, "function")
+      }
+    }
+  }
+
+  // The function declarations of a list of statements, made at its start.
+  fun hoistFunctions(body : view List<JsNode>) {
+    for s in body {
+      if (s is JsFunction and (s as JsFunction).kind == "FunctionDeclaration") {
+        val f = s as JsFunction
+        val b = resolve(f.id!!.name)
+        mark(f)
+        val code = function(f, f.id!!.name)
+        if (b === null) {
+          // A sloppy direct eval's function: its caller's.
+          emit("jsEnvSet(env, " + jsWwString(f.id!!.name) + ", " + code + ", false)")
+        } else {
+          emit(b!!.cell ? b!!.ww + ".v = " + code : b!!.ww + " = " + code)
+        }
+      }
+    }
+  }
+
+  fun resolve(name : string) : JsTBinding? {
+    var s : JsTScope? = scope
+    while (s !== null) {
+      val b = s!!.names[name, default = null]
+      if (b !== null) { return b }
+      s = s!!.parent
+    }
+    return null
+  }
+
+  fun pushScope() : JsTScope {
+    val saved = scope
+    scope = JsTScope(saved, fn)
+    return saved
+  }
+
+  // ---- Reading and writing names ----
+
+  // The binding of `name`, and in `vars` the eval-made vars of the scopes passed on the way out
+  // to it, innermost first, where an eval may have declared it.
+  fun resolveVars(name : string, vars : List<string>) : JsTBinding? {
+    var s : JsTScope? = scope
+    while (s !== null) {
+      val b = s!!.names[name, default = null]
+      if (b !== null) { return b }
+      if (s!!.evalVars !== null) { vars.add(s!!.evalVars!!) }
+      s = s!!.parent
+    }
+    return null
+  }
+
+  // A free name: a direct eval's code looks for it in what its caller sees.
+  fun freeRead(name : string) : string => codeKind == 2 ? "jsEnvGet(env, " + jsWwString(name) + ")" : "jsGlobalGet(" + jsWwString(name) + ")"
+
+  fun readName(id : JsIdentifier) : JsEx {
+    val name = id.name
+    val vars : List<string> = []
+    val b = resolveVars(name, vars)
+    var code = ""
+    if (b === null) {
+      if (name == "undefined") { return JsEx("jsUndefined") }
+      if (name == "NaN") { return JsEx("jsNaN") }
+      if (name == "Infinity") { return JsEx("jsInfinity") }
+      code = freeRead(name)
+    } else {
+      code = bindingRead(b!!, id)
+    }
+    if (vars.isEmpty()) { return JsEx(code) }
+    val c = fresh("j")
+    return JsEx("run { val " + c + " = jsEvalVarsFind([" + vars.join(", ") + "], " + jsWwString(name) + "); " + c + " !== null ? " + c + "!!.v : " + code + " }")
+  }
+
+  fun bindingRead(b : JsTBinding, at : JsNode) : string {
+    val code = b.cell ? b.ww + ".v" : b.ww
+    if (needsCheck(b, at)) { return "jsInit(" + code + ", " + jsWwString(b.name) + ")" }
+    return code
+  }
+
+  fun needsCheck(b : JsTBinding, at : JsNode) : bool => b.tdz and (b.fn !== fn or at.start < b.declEnd or b.inSwitch)
+
+  // name = value, as code giving the value.
+  fun assignName(id : JsIdentifier, value : string, asValue : bool) : string {
+    val vars : List<string> = []
+    val b = resolveVars(id.name, vars)
+    if (vars.isEmpty()) { return assignTo(id, b, value, asValue) }
+    val t = fresh("j")
+    val c = fresh("j")
+    // (The name resolved before the value is worked out: x = (eval("var x"), 1) sets the x
+    // there was before.)
+    return "run { val " + c + " = jsEvalVarsFind([" + vars.join(", ") + "], " + jsWwString(id.name) + "); val " + t + " : any? = " + value + "; if (" + c +
+           " !== null) { " + c + "!!.v = " + t + " } else { " + assignTo(id, b, t, false) + " }; " + t + " }"
+  }
+
+  fun assignTo(id : JsIdentifier, b : JsTBinding?, value : string, asValue : bool) : string {
+    if (b === null) {
+      val strictText = fn.strict ? "true" : "false"
+      if (codeKind == 2) { return "jsEnvSet(env, " + jsWwString(id.name) + ", " + value + ", " + strictText + ")" }
+      if (fn.strict) {
+        // (Whether the name is there found before the value is worked out: x = (this.x = 1)
+        // is a ReferenceError where x was not.)
+        val h = fresh("j")
+        return "run { val " + h + " = jsGlobalHas(" + jsWwString(id.name) + "); jsGlobalSet(" + jsWwString(id.name) + ", " + value + ", true, " + h + ") }"
+      }
+      return "jsGlobalSet(" + jsWwString(id.name) + ", " + value + ", " + strictText + ")"
+    }
+    val bb = b!!
+    if (bb.constant or bb.selfName) {
+      val check = needsCheck(bb, id) ? "jsInit(" + (bb.cell ? bb.ww + ".v" : bb.ww) + ", " + jsWwString(bb.name) + "); " : ""
+      if (bb.selfName and !fn.strict) { return "run { " + check + value + " }" }
+      return "run { " + check + "val j : any? = " + value + "; jsConstAssign() }"
+    }
+    val target = bb.cell ? bb.ww + ".v" : bb.ww
+    if (needsCheck(bb, id)) {
+      val t = fresh("j")
+      return "run { val " + t + " : any? = " + value + "; jsInit(" + target + ", " + jsWwString(bb.name) + "); " + target + " = " + t + "; " + t + " }"
+    }
+    if (!asValue) { return target + " = " + value }
+    val t = fresh("j")
+    return "run { val " + t + " : any? = " + value + "; " + target + " = " + t + "; " + t + " }"
+  }
+
+  // A declaration's first value: no dead-zone check, it ends the zone.
+  fun initName(id : JsIdentifier, value : string) : string {
+    val b = resolve(id.name)!!
+    return (b.cell ? b.ww + ".v" : b.ww) + " = " + value
+  }
+
+  // ---- Statements ----
+
+  fun statements(body : view List<JsNode>) {
+    for s in body { statement(s) }
+  }
+
+  fun block(body : view List<JsNode>) {
+    val saved = pushScope()
+    declareLexicals(body, true)
+    hoistFunctions(body)
+    statements(body)
+    scope = saved
+  }
+
+  fun statement(s : JsNode) {
+    if (completes() and (s is JsIfStatement or s is JsWhileStatement or s is JsDoWhileStatement or s is JsForStatement or
+                         s is JsForOfStatement or s is JsForInStatement or s is JsSwitchStatement or s is JsTryStatement)) {
+      emit("jsCv = jsUndefined")
+    }
+    if (s is JsExpressionStatement) {
+      mark(s)
+      if (completes()) {
+        emit("jsCv = " + expr((s as JsExpressionStatement).expression).code)
+      } else {
+        emit(expressionStatement((s as JsExpressionStatement).expression))
+      }
+    } else if (s is JsVariableDeclaration) {
+      variableDeclaration(s as JsVariableDeclaration)
+    } else if (s is JsFunction) {
+      // Made at its scope's start.
+    } else if (s is JsReturnStatement) {
+      returnStatement(s as JsReturnStatement)
+    } else if (s is JsIfStatement) {
+      ifStatement(s as JsIfStatement)
+    } else if (s is JsBlockStatement) {
+      mark(s)
+      emit("run {")
+      block((s as JsBlockStatement).body)
+      emit("}")
+    } else if (s is JsEmptyStatement) {
+    } else if (s is JsWhileStatement) {
+      whileStatement(s as JsWhileStatement, [])
+    } else if (s is JsDoWhileStatement) {
+      doWhileStatement(s as JsDoWhileStatement, [])
+    } else if (s is JsForStatement) {
+      forStatement(s as JsForStatement, [])
+    } else if (s is JsForOfStatement) {
+      forOfStatement(s as JsForOfStatement, [])
+    } else if (s is JsForInStatement) {
+      forInStatement(s as JsForInStatement, [])
+    } else if (s is JsBreakStatement) {
+      breakStatement(s as JsBreakStatement)
+    } else if (s is JsContinueStatement) {
+      continueStatement(s as JsContinueStatement)
+    } else if (s is JsThrowStatement) {
+      mark(s)
+      emit("throw JsThrown(" + expr((s as JsThrowStatement).argument).code + ")")
+    } else if (s is JsTryStatement) {
+      tryStatement(s as JsTryStatement)
+    } else if (s is JsSwitchStatement) {
+      switchStatement(s as JsSwitchStatement, [])
+    } else if (s is JsLabeledStatement) {
+      labeledStatement(s as JsLabeledStatement)
+    } else if (s is JsClass) {
+      mark(s)
+      val c = s as JsClass
+      emit(initName(c.id!!, classExpr(c)))
+    } else if (s is JsDebuggerStatement) {
+    } else if (s is JsWithStatement) {
+      notYet("with", s)
+    } else {
+      notYet(s.type(), s)
+    }
+  }
+
+  fun expressionStatement(e : JsNode) : string {
+    if (e is JsAssignmentExpression) { return assignment(e as JsAssignmentExpression, false) }
+    if (e is JsUpdateExpression) { return update(e as JsUpdateExpression, false) }
+    val code = expr(e).code
+    if (e is JsCallExpression or e is JsNewExpression or e is JsChainExpression) { return code }
+    return "jsDiscard(" + code + ")"
+  }
+
+  fun variableDeclaration(d : JsVariableDeclaration) {
+    for x in d.declarations {
+      mark(x)
+      if (x.init === null) {
+        if (d.kind != "var" and x.id is JsIdentifier) { emit(initName(x.id as JsIdentifier, "jsUndefined")) }
+        continue
+      }
+      if (x.id is JsIdentifier) {
+        val id = x.id as JsIdentifier
+        val value = named(x.init!!, id.name)
+        emit(d.kind == "var" ? assignName(id, value, false) : initName(id, value))
+      } else {
+        val t = fresh("j")
+        emit("val " + t + " : any? = " + expr(x.init!!).code)
+        bindPattern(x.id, t, d.kind != "var", calleeText(x.init!!))
+      }
+    }
+  }
+
+  // Whether `e` is a function or class without a name of its own (IsAnonymousFunctionDefinition).
+  fun anonymousDefinition(e : JsNode) : bool => (e is JsFunction and (e as JsFunction).id === null) or (e is JsClass and (e as JsClass).id === null)
+
+  // An anonymous function or class given a name where it is made: const f = () => {}, and in
+  // parentheses too, as NamedEvaluation passes through them: const g = (function () {}).
+  fun named(e : JsNode, name : string) : string {
+    if (!anonymousDefinition(e)) { return expr(e).code }
+    if (e is JsFunction and (e as JsFunction).id === null) { return function(e as JsFunction, name) }
+    if (e is JsClass and (e as JsClass).id === null) { return classExprNamed(e as JsClass, name) }
+    return expr(e).code
+  }
+
+  fun returnStatement(r : JsReturnStatement) {
+    mark(r)
+    var value = r.argument === null ? "jsUndefined" : expr(r.argument!!).code
+    val closes = closingAll()
+    val ret = fn.genCode !== null ? "return " : "return@" + fn.label + " "
+    if (closes.isEmpty()) {
+      emit(ret + value)
+    } else {
+      val t = fresh("j")
+      emit("val " + t + " : any? = " + value)
+      emit(closes)
+      emit(ret + t)
+    }
+  }
+
+  // The iterators of every for-of a return leaves, closed.
+  fun closingAll() : string {
+    val sb = StringBuilder()
+    var i = fn.exits.size - 1
+    while (i >= 0) {
+      val it = fn.exits[i].iterator
+      if (it !== null) { sb.append(it!!).append(".close(); ") }
+      i -= 1
+    }
+    return sb.toString()
+  }
+
+  fun cond(e : JsNode) : string {
+    val x = expr(e)
+    return x.isBool ? x.code : "jsTruthy(" + x.code + ")"
+  }
+
+  fun ifStatement(s : JsIfStatement) {
+    mark(s)
+    emit("if (" + cond(s.test) + ") {")
+    bodyStatement(s.consequent)
+    if (s.alternate !== null) {
+      emit("} else {")
+      bodyStatement(s.alternate!!)
+    }
+    emit("}")
+  }
+
+  // A statement that is a loop's or an if's body: its own scope where it declares.
+  fun bodyStatement(s : JsNode) {
+    if (s is JsBlockStatement) {
+      block((s as JsBlockStatement).body)
+    } else {
+      val saved = pushScope()
+      statement(s)
+      scope = saved
+    }
+  }
+
+  fun loopExit(labels : List<string>) : JsTExit {
+    val e = JsTExit(labels, "loop", fresh("l"))
+    e.continueCode = "continue@" + e.breakTo
+    return e
+  }
+
+  fun whileStatement(s : JsWhileStatement, labels : List<string>) {
+    mark(s)
+    val e = loopExit(labels)
+    val test = cond(s.test)
+    fn.exits.add(e)
+    val body = capture { bodyStatement(s.body) }
+    fn.exits.removeAt(fn.exits.size - 1)
+    emit(e.breakTo + "@ while (" + test + ") {")
+    out.append(body)
+    emit("}")
+  }
+
+  fun doWhileStatement(s : JsDoWhileStatement, labels : List<string>) {
+    mark(s)
+    val e = loopExit(labels)
+    // continue goes to the test: out of the body, to the do's while.
+    val c = fresh("c")
+    e.continueCode = "break@" + c
+    fn.exits.add(e)
+    val body = capture { bodyStatement(s.body) }
+    fn.exits.removeAt(fn.exits.size - 1)
+    emit(e.breakTo + "@ do {")
+    if (e.continueUsed) {
+      emit(c + "@ do {")
+      out.append(body)
+      emit("} while (false)")
+    } else {
+      out.append(body)
+    }
+    mark(s.test)
+    emit("} while (" + cond(s.test) + ")")
+  }
+
+  fun forStatement(s : JsForStatement, labels : List<string>) {
+    mark(s)
+    emit("run {")
+    val saved = pushScope()
+    var perIteration : List<JsTBinding> = []
+    if (s.init is JsVariableDeclaration) {
+      val d = s.init as JsVariableDeclaration
+      if (d.kind != "var") {
+        declareLexicals([d], false)
+        // Each turn its own copy of the loop's let, where a function inside may keep it.
+        if (d.kind == "let") {
+          val names : List<JsIdentifier> = []
+          for x in d.declarations { jsPatternNames(x.id, names) }
+          val set : Set<string> = names.map { it.name }.toSet()
+          // (Or the head's own: its closures keep the first binding, the turns copies of it.)
+          val parts : List<JsNode> = [s.body, d]
+          if (s.test !== null) { parts.add(s.test!!) }
+          if (s.update !== null) { parts.add(s.update!!) }
+          var captured = false
+          for p in parts {
+            if (jsClosureNames(p, set, false)) { captured = true }
+          }
+          if (captured) {
+            for id in names { perIteration.add(resolve(id.name)!!) }
+          }
+        }
+      }
+      variableDeclaration(d)
+    } else if (s.init !== null) {
+      mark(s.init!!)
+      emit(expressionStatement(s.init!!))
+    }
+    val e = loopExit(labels)
+    val c = fresh("c")
+    e.continueCode = "break@" + c
+    if (perIteration.isEmpty()) {
+      val test = s.test === null ? "true" : cond(s.test!!)
+      fn.exits.add(e)
+      val body = capture { bodyStatement(s.body) }
+      fn.exits.removeAt(fn.exits.size - 1)
+      emit(e.breakTo + "@ while (" + test + ") {")
+      if (e.continueUsed) {
+        emit(c + "@ do {")
+        out.append(body)
+        emit("} while (false)")
+      } else {
+        out.append(body)
+      }
+      if (s.update !== null) {
+        mark(s.update!!)
+        emit(expressionStatement(s.update!!))
+      }
+      emit("}")
+    } else {
+      // The loop's bindings copied into each turn's own: the update on the new copy.
+      val first = fresh("first")
+      emit("var " + first + " = true")
+      // Each turn's values carried to the next apart from the head's binding.
+      val carried : List<string> = []
+      for b in perIteration {
+        val cv = fresh("carry")
+        carried.add(cv)
+        emit("var " + cv + " : any? = " + b.ww)
+      }
+      emit(e.breakTo + "@ while (true) {")
+      val inner = pushScope()
+      var ci = 0
+      for b in perIteration {
+        val nb = JsTBinding(b.name, b.kind, fresh("v") + "_" + jsSafeName(b.name), fn)
+        nb.declEnd = -1
+        scope.names[b.name] = nb
+        emit("var " + nb.ww + " : any? = " + carried[ci])
+        ci += 1
+      }
+      if (s.update !== null) {
+        mark(s.update!!)
+        emit("if (!" + first + ") { " + expressionStatement(s.update!!) + " }")
+      }
+      emit(first + " = false")
+      if (s.test !== null) {
+        mark(s.test!!)
+        emit("if (!(" + cond(s.test!!) + ")) { break@" + e.breakTo + " }")
+      }
+      fn.exits.add(e)
+      val body = capture { bodyStatement(s.body) }
+      fn.exits.removeAt(fn.exits.size - 1)
+      emit(c + "@ do {")
+      out.append(body)
+      emit("} while (false)")
+      ci = 0
+      for b in perIteration {
+        emit(carried[ci] + " = " + resolve(b.name)!!.ww)
+        ci += 1
+      }
+      scope = inner
+      emit("}")
+    }
+    scope = saved
+    emit("}")
+  }
+
+  // The left of a for-in or for-of given each value: a declaration's own binding, a pattern, a target.
+  fun forLeft(left : JsNode, value : string) {
+    if (left is JsVariableDeclaration) {
+      val d = left as JsVariableDeclaration
+      val id = d.declarations[0].id
+      if (d.kind == "var") {
+        assignTarget(id, value)
+      } else {
+        declareLexicals([d], false)
+        for b in scope.names.values { b!!.declEnd = -1 }
+        if (id is JsIdentifier) {
+          emit(initName(id as JsIdentifier, value))
+        } else {
+          bindPattern(id, value, true)
+        }
+      }
+    } else {
+      assignTarget(left, value)
+    }
+  }
+
+  fun forOfStatement(s : JsForOfStatement, labels : List<string>) {
+    if (s.isAwait) { notYet("for await", s) }
+    mark(s)
+    val it = fresh("it")
+    val e = loopExit(labels)
+    e.iterator = it
+    emit("run {")
+    val outer = pushScope()
+    // The right is read where the left's let is in its dead zone.
+    if (s.left is JsVariableDeclaration and (s.left as JsVariableDeclaration).kind != "var") {
+      declareLexicals([s.left], false)
+      // (Never bound here: every read of them in the right a ReferenceError.)
+      for b in scope.names.values { b!!.declEnd = s.end }
+    }
+    emit("val " + it + " = jsGetIterator(" + expr(s.right).code + ", " + jsWwString(calleeText(s.right)) + ")")
+    scope = outer
+    emit("try {")
+    emit(e.breakTo + "@ while (" + it + ".step()) {")
+    val saved = pushScope()
+    mark(s)
+    forLeft(s.left, it + ".value")
+    fn.exits.add(e)
+    bodyStatement(s.body)
+    fn.exits.removeAt(fn.exits.size - 1)
+    scope = saved
+    emit("}")
+    emit("} catch (" + it + "e : Throwable) {")
+    emit(it + ".closeAfterThrow()")
+    emit("throw " + it + "e")
+    emit("}")
+    emit("}")
+  }
+
+  fun forInStatement(s : JsForInStatement, labels : List<string>) {
+    mark(s)
+    val k = fresh("k")
+    val o = fresh("o")
+    val e = loopExit(labels)
+    emit("run {")
+    val outer = pushScope()
+    if (s.left is JsVariableDeclaration and (s.left as JsVariableDeclaration).kind != "var") {
+      declareLexicals([s.left], false)
+      // (Never bound here: every read of them in the right a ReferenceError.)
+      for b in scope.names.values { b!!.declEnd = s.end }
+    }
+    emit("val " + o + " : any? = " + expr(s.right).code)
+    scope = outer
+    emit(e.breakTo + "@ for " + k + " in jsForInKeys(" + o + ") {")
+    emit("if (!jsForInStill(" + o + ", " + k + ")) { continue }")
+    val saved = pushScope()
+    mark(s)
+    forLeft(s.left, k)
+    fn.exits.add(e)
+    bodyStatement(s.body)
+    fn.exits.removeAt(fn.exits.size - 1)
+    scope = saved
+    emit("}")
+    emit("}")
+  }
+
+  // The exits a break or continue leaves on its way to `target`: their iterators closed.
+  fun closingTo(target : int) : string {
+    val sb = StringBuilder()
+    var i = fn.exits.size - 1
+    while (i > target) {
+      val it = fn.exits[i].iterator
+      if (it !== null) { sb.append(it!!).append(".close(); ") }
+      i -= 1
+    }
+    return sb.toString()
+  }
+
+  fun breakStatement(s : JsBreakStatement) {
+    mark(s)
+    var i = fn.exits.size - 1
+    while (i >= 0) {
+      val e = fn.exits[i]
+      if (s.label === null ? e.kind == "loop" or e.kind == "switch" : s.label!!.name in e.labels) {
+        e.breakUsed = true
+        val close = e.iterator === null ? "" : e.iterator!! + ".close(); "
+        emit(closingTo(i) + close + "break@" + e.breakTo)
+        return
+      }
+      i -= 1
+    }
+    notYet("this break", s)
+  }
+
+  fun continueStatement(s : JsContinueStatement) {
+    mark(s)
+    var i = fn.exits.size - 1
+    while (i >= 0) {
+      val e = fn.exits[i]
+      if (e.kind == "loop" and (s.label === null or s.label!!.name in e.labels)) {
+        e.continueUsed = true
+        emit(closingTo(i) + e.continueCode)
+        return
+      }
+      i -= 1
+    }
+    notYet("this continue", s)
+  }
+
+  fun labeledStatement(s : JsLabeledStatement) {
+    // Labels on labels: all of them the one statement's.
+    val labels : List<string> = [s.label.name]
+    var body = s.body
+    while (body is JsLabeledStatement) {
+      labels.add((body as JsLabeledStatement).label.name)
+      body = (body as JsLabeledStatement).body
+    }
+    if (body is JsWhileStatement) {
+      whileStatement(body as JsWhileStatement, labels)
+    } else if (body is JsDoWhileStatement) {
+      doWhileStatement(body as JsDoWhileStatement, labels)
+    } else if (body is JsForStatement) {
+      forStatement(body as JsForStatement, labels)
+    } else if (body is JsForOfStatement) {
+      forOfStatement(body as JsForOfStatement, labels)
+    } else if (body is JsForInStatement) {
+      forInStatement(body as JsForInStatement, labels)
+    } else if (body is JsSwitchStatement) {
+      switchStatement(body as JsSwitchStatement, labels)
+    } else {
+      mark(s)
+      val e = JsTExit(labels, "label", fresh("l"))
+      fn.exits.add(e)
+      val code = capture { bodyStatement(body) }
+      fn.exits.removeAt(fn.exits.size - 1)
+      emit(e.breakTo + "@ do {")
+      out.append(code)
+      emit("} while (false)")
+    }
+  }
+
+  fun switchStatement(s : JsSwitchStatement, labels : List<string>) {
+    mark(s)
+    val d = fresh("d")
+    val k = fresh("k")
+    val e = JsTExit(labels, "switch", fresh("l"))
+    emit("run {")
+    emit("val " + d + " : any? = " + expr(s.discriminant).code)
+    val saved = pushScope()
+    scope.inSwitch = true
+    val all : List<JsNode> = []
+    for c in s.cases { all.addAll(c.consequent) }
+    declareLexicals(all, true)
+    hoistFunctions(all)
+    // Which case runs first: the cases' tests in order, the default's place where none matches.
+    var defaultAt = s.cases.size
+    var chain = ""
+    var i = 0
+    for c in s.cases {
+      if (c.test === null) {
+        defaultAt = i
+      } else {
+        mark(c)
+        chain += "if (jsStrictEquals(" + d + ", " + expr(c.test!!).code + ")) { " + i.toString() + " } else "
+      }
+      i += 1
+    }
+    // (With no case but the default, the chain is empty: the index alone, not a block.)
+    emit("val " + k + " = " + (chain == "" ? defaultAt.toString() : chain + "{ " + defaultAt.toString() + " }"))
+    fn.exits.add(e)
+    val body = capture {
+      var j = 0
+      for c in s.cases {
+        if (c.consequent.isNotEmpty()) {
+          emit("if (" + k + " <= " + j.toString() + ") {")
+          statements(c.consequent)
+          emit("}")
+        }
+        j += 1
+      }
+    }
+    fn.exits.removeAt(fn.exits.size - 1)
+    emit(e.breakTo + "@ do {")
+    out.append(body)
+    emit("} while (false)")
+    scope = saved
+    emit("}")
+  }
+
+  fun tryStatement(s : JsTryStatement) {
+    mark(s)
+    // Its completion value the try block's, or the catch block's, undefined where empty; a
+    // finally block's only where it leaves early.
+    if (completes()) { emit("jsCv = jsUndefined") }
+    emit("try {")
+    emit("run {")
+    block(s.block.body)
+    emit("}")
+    if (s.handler !== null) {
+      val h = s.handler!!
+      val t = fresh("t")
+      mark(h)
+      emit("} catch (" + t + " : Throwable) {")
+      val saved = pushScope()
+      if (h.param !== null) {
+        val caught = fresh("j")
+        emit("val " + caught + " = jsCaught(" + t + ")")
+        if (h.param is JsIdentifier) {
+          val b = declare(h.param as JsIdentifier, "catch")
+          emit(b.ww + " = " + caught)
+        } else {
+          val names : List<JsIdentifier> = []
+          jsPatternNames(h.param, names)
+          for id in names { declare(id, "let").declEnd = -1 }
+          bindPattern(h.param!!, caught, true)
+        }
+      } else {
+        emit("jsCaught(" + t + ")")
+      }
+      if (completes()) { emit("jsCv = jsUndefined") }
+      block(h.body.body)
+      scope = saved
+    }
+    if (s.finalizer !== null) {
+      mark(s.finalizer!!)
+      emit("} finally {")
+      if (completes()) {
+        // (Its own value, from undefined, is the statement's where it leaves by break or
+        // continue: finally { 42; break } gives 42.)
+        val kept = fresh("cv")
+        emit("val " + kept + " : any? = jsCv")
+        emit("jsCv = jsUndefined")
+        block(s.finalizer!!.body)
+        emit("jsCv = " + kept)
+      } else {
+        block(s.finalizer!!.body)
+      }
+    }
+    emit("}")
+  }
+
+  // ---- Patterns ----
+
+  // A pattern given `value` (a WinterWolf name or code): its names declared (`init`) or assigned.
+  fun bindPattern(p : JsNode, value : string, init : bool, what : string? = null, prepared : ((string) -> string)? = null) {
+    if (prepared !== null and (p is JsMemberExpression or p is JsAssignmentPattern)) {
+      if (p is JsAssignmentPattern) {
+        val a = p as JsAssignmentPattern
+        val t = fresh("j")
+        emit("val " + t + " : any? = run { val j : any? = " + value + "; j === jsUndefined ? " + named(a.right, "") + " : j }")
+        emit("jsDiscard(" + prepared!!(t) + ")")
+      } else {
+        emit("jsDiscard(" + prepared!!(value) + ")")
+      }
+      return
+    }
+    if (p is JsIdentifier) {
+      emit(init ? initName(p as JsIdentifier, value) : assignName(p as JsIdentifier, value, false))
+    } else if (p is JsAssignmentPattern) {
+      val a = p as JsAssignmentPattern
+      val t = fresh("j")
+      val name = a.left is JsIdentifier ? (a.left as JsIdentifier).name : ""
+      emit("val " + t + " : any? = run { val j : any? = " + value + "; j === jsUndefined ? " + named(a.right, name) + " : j }")
+      bindPattern(a.left, t, init)
+    } else if (p is JsObjectPattern) {
+      val o = p as JsObjectPattern
+      val t = fresh("j")
+      var first = "null"
+      if (o.properties.isNotEmpty() and o.properties[0] is JsProperty and !(o.properties[0] as JsProperty).computed) {
+        val k0 = (o.properties[0] as JsProperty).key
+        if (k0 is JsIdentifier) { first = jsWwString((k0 as JsIdentifier).name) }
+        if (k0 is JsLiteral and (k0 as JsLiteral).value is string) { first = jsWwString((k0 as JsLiteral).value as string) }
+      }
+      emit("val " + t + " = jsRequireObjectCoercible(" + value + ", " + first + ")")
+      val taken : List<string> = []
+      for prop in o.properties {
+        if (prop is JsRestElement) {
+          val r = fresh("j")
+          emit("val " + r + " = jsObjectRest(" + t + ", [" + taken.join(", ") + "])")
+          bindPattern((prop as JsRestElement).argument, r, init)
+          continue
+        }
+        val pr = prop as JsProperty
+        val key = propertyKey(pr.key, pr.computed)
+        val kt = fresh("j")
+        emit("val " + kt + " = " + key)
+        taken.add(kt)
+        val prep = prepareTarget(pr.value, init)
+        val v = fresh("j")
+        emit("val " + v + " = jsGetElem(" + t + ", " + kt + ")")
+        bindPattern(pr.value, v, init, null, prep)
+      }
+    } else if (p is JsArrayPattern) {
+      val a = p as JsArrayPattern
+      val it = fresh("it")
+      emit("val " + it + " = jsGetIterator(" + value + ", " + (what === null ? "null" : jsWwString(what!!)) + ")")
+      emit("try {")
+      for el in a.elements {
+        if (el === null) {
+          emit(it + ".step()")
+        } else if (el is JsRestElement) {
+          val prep = prepareTarget((el as JsRestElement).argument, init)
+          val r = fresh("j")
+          emit("val " + r + " = jsIterRest(" + it + ")")
+          bindPattern((el as JsRestElement).argument, r, init, null, prep)
+        } else {
+          val prep = prepareTarget(el!!, init)
+          val v = fresh("j")
+          emit("val " + v + " : any? = " + it + ".step() ? " + it + ".value : jsUndefined")
+          bindPattern(el!!, v, init, null, prep)
+        }
+      }
+      // (Left by a generator's return() at a yield: closed as a return, whose errors are the
+      // script's to see; by a throw, closed with its errors passed over.)
+      emit("} catch (" + it + "e : Throwable) {")
+      emit("if (" + it + "e is JsGenReturn) { " + it + ".close() } else { " + it + ".closeAfterThrow() }")
+      emit("throw " + it + "e")
+      emit("}")
+      emit(it + ".close()")
+    } else {
+      assignTarget(p, value)
+    }
+  }
+
+  // A destructuring assignment's member target (or one with a default), its object and key worked
+  // out before the value is read, as ECMA-262 has it: the code assigning a value to it.
+  fun prepareTarget(target : JsNode, init : bool) : ((string) -> string)? {
+    if (init) { return null }
+    val t = target is JsAssignmentPattern ? (target as JsAssignmentPattern).left : target
+    if (!(t is JsMemberExpression)) { return null }
+    val m = t as JsMemberExpression
+    val strictCode = fn.strict ? "true" : "false"
+    if (m.object is JsSuper) {
+      val th = fresh("j")
+      val k = fresh("j")
+      val b = fresh("j")
+      emit("val " + th + " : any? = " + fn.thisCode)
+      emit("val " + k + " : any? = " + superKey(m))
+      emit("val " + b + " = jsSuperBase(" + superHome(m) + ")")
+      return { v -> "jsSuperPutTo(" + b + ", " + k + ", " + v + ", " + th + ", " + strictCode + ")" }
+    }
+    val o = fresh("j")
+    emit("val " + o + " : any? = " + expr(m.object).code)
+    if (m.property is JsPrivateIdentifier) {
+      val pk = privateKey(m.property as JsPrivateIdentifier)
+      return { v -> "jsPrivSet(" + o + ", " + pk + ", " + v + ")" }
+    }
+    if (m.computed) {
+      val k = fresh("j")
+      emit("val " + k + " : any? = " + expr(m.property).code)
+      return { v -> "jsSetElem(" + o + ", " + k + ", " + v + ", " + strictCode + ")" }
+    }
+    val name = jsWwString((m.property as JsIdentifier).name)
+    return { v -> "jsSet(" + o + ", " + name + ", " + v + ", " + strictCode + ")" }
+  }
+
+  // A target that is not a name's declaration: a name, a member, a pattern.
+  fun assignTarget(t : JsNode, value : string) {
+    if (t is JsIdentifier) {
+      emit(assignName(t as JsIdentifier, value, false))
+    } else if (t is JsMemberExpression) {
+      emit("jsDiscard(" + memberAssign(t as JsMemberExpression, value) + ")")
+    } else {
+      bindPattern(t, value, false)
+    }
+  }
+
+  // ---- Functions ----
+
+  fun paramsLength(params : view List<JsNode>) : int {
+    var n = 0
+    for p in params {
+      if (p is JsAssignmentPattern or p is JsRestElement) { return n }
+      n += 1
+    }
+    return n
+  }
+
+  // Whether a function's code is strict: the code around it, or its own directive.
+  fun strictOf(f : JsFunction) : bool =>
+    fn.strict or inHeritage or (f.body is JsBlockStatement and jsDirectiveStrict((f.body as JsBlockStatement).body))
+
+  // A function as a JsFunc: its lambda, named with its label.
+  fun function(f : JsFunction, name : string) : string {
+    val arrow = f.kind == "ArrowFunctionExpression"
+    if (f.isAsync) { notYet("async functions", f) }
+    val body = f.body
+    val bodyList : view List<JsNode> = body is JsBlockStatement ? (body as JsBlockStatement).body : []
+    val strictHere = fn.strict or inHeritage or (body is JsBlockStatement and jsDirectiveStrict(bodyList))
+    val kind = arrow ? "jsKindArrow" : f.kind == "MethodDefinition" ? "jsKindArrow" : "jsKindNormal"
+    return functionCode(f, name, kind, strictHere)
+  }
+
+  // The code of a function: `self` the name its own binding takes inside (a named function
+  // expression), `prologue` what runs first (a class constructor's fields).
+  // The script's text, for its functions' toString: a head val made the first time it is asked for.
+  var sourceVal : string? = null
+  // Code made at run time: what its lambda makes first, each time it runs.
+  val runHead = StringBuilder()
+  fun sourceRef() : string {
+    if (sourceVal === null) {
+      sourceVal = fresh("src")
+      head.append("val " + sourceVal!! + " = JsSource(" + jsWwString(source) + ")\n")
+    }
+    return sourceVal!!
+  }
+
+  // Where a method's text starts: its definition's start, past `static`, as V8 gives it.
+  fun methodStart(m : JsNode, isStatic : bool) : int {
+    var at = m.start
+    if (isStatic and source[at..].startsWith("static")) {
+      at += 6
+      while (at < m.end and (source[at] == ' ' or source[at] == '\t' or source[at] == '\n' or source[at] == '\r')) { at += 1 }
+    }
+    return at
+  }
+
+  fun functionCode(f : JsFunction, name : string, kind : string, strictHere : bool, home : string? = null, ctorClass : string? = null,
+                   derived : bool = false, lambdaOnly : bool = false, textFrom : int = -1) : string {
+    val arrow = f.kind == "ArrowFunctionExpression"
+    if (f.isAsync) { notYet("async functions", f) }
+    val kindCode = f.isGenerator ? "jsKindGenerator" : kind
+    val outerFn = fn
+    val outerScope = scope
+    val outerLine = line
+    val ctx = JsTFn(outerFn, strictHere, arrow)
+    ctx.fieldInit = name == "<static_initializer>"
+    ctx.label = fresh("f") + "_" + jsSafeName(name)
+    val t = fresh("t")
+    val a = fresh("a")
+    val n = fresh("n")
+    ctx.argsCode = a
+    if (arrow) {
+      ctx.thisCode = outerFn.thisCode
+      ctx.newTargetCode = outerFn.newTargetCode
+      ctx.argumentsName = outerFn.argumentsName
+      ctx.homeCode = outerFn.homeCode
+      ctx.classVar = outerFn.classVar
+      ctx.derivedThis = outerFn.derivedThis
+    } else {
+      ctx.thisCode = strictHere ? t : fresh("this")
+      ctx.newTargetCode = n
+      ctx.homeCode = home
+      ctx.classVar = ctorClass
+      if (derived) {
+        ctx.derivedThis = fresh("this")
+        ctx.derivedCtor = true
+        ctx.thisCode = "jsThisCheck(" + ctx.derivedThis!! + ")"
+      }
+    }
+    fn = ctx
+    // Its own name, inside a named function expression.
+    var selfVar : string? = null
+    if (f.id !== null and f.kind == "FunctionExpression") {
+      scope = JsTScope(outerScope, ctx)
+      selfVar = fresh("self")
+      val b = JsTBinding(f.id!!.name, "self", selfVar!!, ctx)
+      b.selfName = true
+      scope.names[f.id!!.name] = b
+    }
+    // A generator's generators take their prototype from it.
+    if (f.isGenerator and selfVar === null) { selfVar = fresh("self") }
+    scope = JsTScope(scope === outerScope ? outerScope : scope, ctx)
+    val uses = JsTUses()
+    for p in f.params { jsScanUses(p, uses) }
+    jsScanUses(f.body, uses)
+    // arguments.callee: the function itself.
+    if (!arrow and uses.usesArguments and selfVar === null) { selfVar = fresh("self") }
+    // A class's constructor (made by jsMakeClass, not here): itself is the class's variable.
+    if (lambdaOnly and ctorClass !== null and selfVar !== null) { selfVar = ctorClass }
+    val code = capture {
+      mark(f)
+      if (!strictHere and (jsOwnDirectEval(f.body) or f.params.any { jsOwnDirectEval(it) })) {
+        val ev = fresh("ev")
+        emit("val " + ev + " = JsEvalVars()")
+        scope.evalVars = ev
+        ctx.evalVarsCode = ev
+      }
+      if (derived) {
+        emit("var " + ctx.derivedThis!! + " : any? = jsUninit")
+      } else if (ctorClass !== null) {
+        emit("jsRunFields(" + ctorClass!! + ", " + t + ")")
+      }
+      if (!arrow and !strictHere and uses.usesThis) { emit("val " + ctx.thisCode + " = jsSloppyThis(" + t + ")") }
+      // Parameters. A sloppy function's plain-named ones are cells its arguments object shares.
+      val simple = f.params.all { it is JsIdentifier }
+      val mapped = !arrow and uses.usesArguments and !strictHere and simple and
+                   !f.params.any { (it as JsIdentifier).name == "arguments" }
+      var argumentsLine : string? = null
+      if (!arrow and uses.usesArguments) {
+        val b = JsTBinding("arguments", "var", fresh("v") + "_arguments", ctx)
+        scope.names["arguments"] = b
+        ctx.argumentsName = b.ww
+        if (mapped) {
+          argumentsLine = "var " + b.ww + " : any? = jsMappedArguments(" + a + ", " + (selfVar ?: "jsUndefined") + ", ["
+        } else {
+          emit("var " + b.ww + " : any? = jsArguments(" + a + ", " + (selfVar ?: "jsUndefined") + ", " + (strictHere ? "true" : "false") + ")")
+        }
+      }
+      var i = 0
+      for p in f.params {
+        val names : List<JsIdentifier> = []
+        jsPatternNames(p, names)
+        for id in names {
+          if (!scope.names.keys.contains(id.name) or scope.names[id.name, default = null]!!.kind == "var") {
+            val b = JsTBinding(id.name, "param", fresh("v") + "_" + jsSafeName(id.name), ctx)
+            scope.names[id.name] = b
+            if (mapped) {
+              b.cell = true
+              emit("val " + b.ww + " = JsCell(jsUndefined)")
+            } else if (!simple) {
+              // Where a parameter has a default or a pattern, each is in its dead zone until
+              // its own is bound: f(x = y, y) throws a ReferenceError.
+              b.tdz = true
+              b.declEnd = p.end
+              emit("var " + b.ww + " : any? = jsUninit")
+            } else {
+              emit("var " + b.ww + " : any? = jsUndefined")
+            }
+          }
+        }
+        i += 1
+      }
+      if (argumentsLine !== null) {
+        // Each index shares its parameter's cell; of two parameters of one name, the last has it.
+        val cells : List<string> = []
+        var k = 0
+        for p in f.params {
+          val nm = (p as JsIdentifier).name
+          var last = true
+          var m = k + 1
+          while (m < f.params.size) {
+            if ((f.params[m] as JsIdentifier).name == nm) { last = false }
+            m += 1
+          }
+          cells.add(last ? scope.names[nm, default = null]!!.ww : "null")
+          k += 1
+        }
+        emit(argumentsLine!! + cells.join(", ") + "])")
+      }
+      i = 0
+      ctx.inParams = true
+      for p in f.params {
+        if (p is JsIdentifier) {
+          emit(initName(p as JsIdentifier, "jsArg(" + a + ", " + i.toString() + ")"))
+        } else if (p is JsRestElement) {
+          bindPattern((p as JsRestElement).argument, "jsRest(" + a + ", " + i.toString() + ")", true)
+        } else {
+          bindPattern(p, "jsArg(" + a + ", " + i.toString() + ")", true)
+        }
+        i += 1
+      }
+      ctx.inParams = false
+      if (f.isExpression) {
+        mark(f.body)
+        emit("return@" + ctx.label + " " + expr(f.body).code)
+      } else {
+        if (f.isGenerator) {
+          // The body a suspend function of its own, run on the generator's fiber.
+          val g = fresh("gen")
+          val body = fresh("f") + "_" + jsSafeName(name)
+          ctx.genCode = g
+          emit("suspend fun " + body + "(" + g + " : JsGenerator) : any? {")
+          inner(f, ctx)
+          emit("return jsUndefined")
+          emit("}")
+          emit("jsMakeGenerator(" + selfVar!! + ", " + body + ")")
+        } else if (derived) {
+          // A derived constructor's value checked once its body has ended, its finally blocks
+          // and iterators' closing included: the body a lambda of its own, returned from.
+          val outerLabel = ctx.label
+          ctx.label = fresh("body")
+          val bf = fresh("bf")
+          emit("val " + bf + " = " + ctx.label + "@ { ->")
+          inner(f, ctx)
+          emit("jsUndefined")
+          emit("}")
+          ctx.label = outerLabel
+          emit("jsDerivedReturn(" + bf + "(), " + ctx.derivedThis!! + ")")
+        } else {
+          inner(f, ctx)
+          emit("jsUndefined")
+        }
+      }
+    }
+    fn = outerFn
+    scope = outerScope
+    line = outerLine
+    val lambda = ctx.label + "@ { " + t + " : any?, " + a + " : List<any?>, " + n + " : any? ->\n" + code + "}" + markText()
+    if (lambdaOnly) { return lambda }
+    val made = "jsFunction(" + lambda + ", " + jsWwString(name) + ", " + paramsLength(f.params).toString() + ", " + kindCode + ", " +
+               (strictHere ? "true" : "false") + ", " + sourceRef() + ", " + (textFrom >= 0 ? textFrom : f.start).toString() + ", " +
+               f.end.toString() + ")"
+    if (selfVar !== null) {
+      return "run { var " + selfVar!! + " : any? = jsUndefined; " + selfVar!! + " = " + made + "; " + selfVar!! + " }"
+    }
+    return made
+  }
+
+  // A function body's own declarations, then its statements.
+  fun inner(f : JsFunction, ctx : JsTFn) {
+    val vars : List<JsIdentifier> = []
+    jsVarNames(f.body, vars)
+    for v in vars {
+      if (!scope.names.keys.contains(v.name)) { declare(v, "var") }
+    }
+    for s in bodyListOf(f) {
+      if (s is JsFunction and (s as JsFunction).kind == "FunctionDeclaration") {
+        val fid = (s as JsFunction).id!!
+        if (!scope.names.keys.contains(fid.name) or scope.names[fid.name, default = null]!!.kind != "function") {
+          val b = JsTBinding(fid.name, "function", fresh("v") + "_" + jsSafeName(fid.name), ctx)
+          scope.names[fid.name] = b
+          emit("var " + b.ww + " : any? = jsUndefined")
+        }
+      }
+    }
+    declareLexicals(bodyListOf(f), false)
+    hoistFunctions(bodyListOf(f))
+    statements(bodyListOf(f))
+  }
+
+  fun bodyListOf(f : JsFunction) : view List<JsNode> => f.body is JsBlockStatement ? (f.body as JsBlockStatement).body : []
+
+  // ---- Classes (J2 step 3) ----
+
+  fun classExpr(c : JsClass) : string => classExprNamed(c, c.id === null ? "" : c.id!!.name)
+
+  fun classExprNamed(c : JsClass, name : string) : string {
+    val outerLine = line
+    val made = capture { classBody(c, name) }
+    line = outerLine
+    return "run {\n" + made + "}" + markText()
+  }
+
+  // A private name's key, #x: the nearest class's that declares it.
+  fun privateKey(id : JsPrivateIdentifier) : string {
+    var i = privateNames.size - 1
+    while (i >= 0) {
+      val k = privateNames[i][id.name, default = ""]
+      if (k.isNotEmpty()) { return k }
+      i -= 1
+    }
+    notYet("#" + id.name + " outside its class", id)
+  }
+
+  // The key of a class element as code, worked out once: a computed one into a val here.
+  fun elementKey(key : JsNode, computed : bool, isStatic : bool = false) : string {
+    if (key is JsPrivateIdentifier) { return privateKey(key as JsPrivateIdentifier) }
+    if (!computed) { return propertyKey(key, false) }
+    val k = fresh("key")
+    // (A static element's computed key may not be "prototype": V8's TypeError.)
+    emit("val " + k + " : any = " + (isStatic ? "jsStaticKey(" + propertyKey(key, true) + ")" : propertyKey(key, true)))
+    return k
+  }
+
+  fun elementName(key : JsNode, computed : bool) : string {
+    if (computed) { return "" }
+    if (key is JsPrivateIdentifier) { return "#" + (key as JsPrivateIdentifier).name }
+    if (key is JsIdentifier) { return (key as JsIdentifier).name }
+    val v = (key as JsLiteral).value
+    if (v is string) { return v as string }
+    if (v is float) { return jsNumberToString(jsNum(v as float)) }
+    if ((key as JsLiteral).bigint !== null) { return (key as JsLiteral).bigint!! }
+    return (key as JsLiteral).raw
+  }
+
+  // A class's code, ending with the class: its constructor, prototype, methods, fields.
+  fun classBody(c : JsClass, name : string) {
+    mark(c)
+    val cls = fresh("cls")
+    val proto = fresh("proto")
+    val saved = pushScope()
+    // Inside, the class's own name: its binding until the class is made.
+    var inner : JsTBinding? = null
+    if (c.id !== null) {
+      inner = declare(c.id!!, "const")
+      inner!!.declEnd = c.end
+    }
+    val privates : Map<string, string> = {:}
+    for el in c.body.body {
+      var key : JsNode? = null
+      if (el is JsMethodDefinition) { key = (el as JsMethodDefinition).key }
+      if (el is JsPropertyDefinition) { key = (el as JsPropertyDefinition).key }
+      if (key is JsPrivateIdentifier) {
+        val pn = (key as JsPrivateIdentifier).name
+        if (!privates.keys.contains(pn)) {
+          val k = fresh("priv") + "_" + jsSafeName(pn)
+          privates[pn] = k
+          emit("val " + k + " = JsPrivateName(" + jsWwString("#" + pn) + ")")
+        }
+      }
+    }
+    privateNames.add(privates)
+    val hasSuper = c.superClass !== null
+    val sup = fresh("sup")
+    val wasHeritage = inHeritage
+    inHeritage = true
+    val supCode = hasSuper ? expr(c.superClass!!).code : "jsUndefined"
+    inHeritage = wasHeritage
+    emit("val " + sup + " : any? = " + supCode)
+    var ctor : JsMethodDefinition? = null
+    for el in c.body.body {
+      if (el is JsMethodDefinition and (el as JsMethodDefinition).kind == "constructor") { ctor = el as JsMethodDefinition }
+    }
+    emit("var " + cls + " : any? = jsUndefined")
+    // (Declared before the constructor's code, whose super.x reads it once the class is made.)
+    emit("var " + proto + " : any? = jsUndefined")
+    var code = ""
+    var length = 0
+    if (ctor !== null) {
+      code = functionCode(ctor!!.value, name, "jsKindClass", true, proto, cls, hasSuper, true)
+      length = paramsLength(ctor!!.value.params)
+    } else {
+      // The constructor a class without one has: constructor(...args) { super(...args) }.
+      val label = fresh("f") + "_" + jsSafeName(name)
+      val t = fresh("t")
+      val a = fresh("a")
+      val n = fresh("n")
+      val body = hasSuper
+        ? "val r : any? = jsSuperCall(" + cls + ", " + a + ", " + n + "); jsRunFields(" + cls + ", r); r"
+        : "jsRunFields(" + cls + ", " + t + "); jsUndefined"
+      code = label + "@ { " + t + " : any?, " + a + " : List<any?>, " + n + " : any? -> " + body + " }"
+    }
+    emit(cls + " = jsMakeClass(" + jsWwString(name) + ", " + code + ", " + (hasSuper ? "true" : "false") + ", " + sup + ", " + length.toString() +
+         ", " + sourceRef() + ", " + c.start.toString() + ", " + c.end.toString() + ")")
+    emit(proto + " = jsClassProto(" + cls + ")")
+    // The elements' computed keys, worked out in the order they are written (static, instance
+    // and method keys mixed), before any element is defined.
+    val computedKeys : Map<JsNode, string> = {:}
+    for el in c.body.body {
+      if (el is JsMethodDefinition and (el as JsMethodDefinition).computed and (el as JsMethodDefinition).kind != "constructor") {
+        val m = el as JsMethodDefinition
+        mark(m)
+        computedKeys[m] = elementKey(m.key, true, m.isStatic)
+      } else if (el is JsPropertyDefinition and (el as JsPropertyDefinition).computed) {
+        val pd = el as JsPropertyDefinition
+        mark(pd)
+        computedKeys[pd] = elementKey(pd.key, true, pd.isStatic)
+      }
+    }
+    // Methods and accessors, in order; the private ones kept for each object, or the class.
+    val instancePrivate : List<string> = []
+    // A private getter and setter of one name, made one accessor added once: by key, its getter
+    // and setter code, and whether static.
+    val accessors : Map<string, List<string>> = {:}
+    val accessorKeys : List<string> = []
+    val classText = jsWwString(name)
+    for el in c.body.body {
+      if (!(el is JsMethodDefinition)) { continue }
+      val m = el as JsMethodDefinition
+      if (m.kind == "constructor") { continue }
+      mark(m)
+      val target = m.isStatic ? cls : proto
+      val key = computedKeys[m] ?: elementKey(m.key, m.computed, m.isStatic)
+      val text = elementName(m.key, m.computed)
+      val prefix = m.kind == "get" ? "get " : m.kind == "set" ? "set " : ""
+      var f = functionCode(m.value, prefix + text, "jsKindArrow", true, target, textFrom = methodStart(m, m.isStatic))
+      if (m.computed) { f = "jsFnNameFrom(" + f + ", " + key + ", " + jsWwString(prefix) + ")" }
+      if (m.key is JsPrivateIdentifier) {
+        if (m.kind != "method") {
+          var pair = accessors[key]
+          if (pair == null) {
+            pair = ["jsUndefined", "jsUndefined", m.isStatic ? "static" : ""]
+            accessors[key] = pair!!
+            accessorKeys.add(key)
+          }
+          val hf = fresh("pa")
+          emit("val " + hf + " : any? = " + f)
+          pair!![m.kind == "get" ? 0 : 1] = hf
+          continue
+        }
+        val made = "JsPrivMethod(" + f + ")"
+        if (m.isStatic) {
+          emit("jsPrivAddMethod(" + cls + ", " + key + ", " + made + ", " + classText + ")")
+        } else {
+          val holder = fresh("pm")
+          emit("val " + holder + " : any? = " + made)
+          instancePrivate.add("jsPrivAddMethod(OBJ, " + key + ", " + holder + ", " + classText + ")")
+        }
+        continue
+      }
+      if (m.kind == "get") {
+        emit("jsDefineGetter(" + target + ", " + key + ", " + f + ", false)")
+      } else if (m.kind == "set") {
+        emit("jsDefineSetter(" + target + ", " + key + ", " + f + ", false)")
+      } else {
+        emit("jsDefineMethod(" + target + ", " + key + ", " + f + ")")
+      }
+    }
+    for key in accessorKeys {
+      val pair = accessors[key]!!
+      val made = "JsAccessor(" + pair[0] + ", " + pair[1] + ")"
+      if (pair[2] == "static") {
+        emit("jsPrivAddMethod(" + cls + ", " + key + ", " + made + ", " + classText + ")")
+      } else {
+        val holder = fresh("pm")
+        emit("val " + holder + " : any? = " + made)
+        instancePrivate.add("jsPrivAddMethod(OBJ, " + key + ", " + holder + ", " + classText + ")")
+      }
+    }
+    // Instance fields: worked out for each object its constructor makes, this the object.
+    val fieldKeys : Map<JsNode, string> = {:}
+    for el in c.body.body {
+      if (el is JsPropertyDefinition and !(el as JsPropertyDefinition).isStatic) {
+        val pd = el as JsPropertyDefinition
+        mark(pd)
+        fieldKeys[pd] = computedKeys[pd] ?: elementKey(pd.key, pd.computed)
+      }
+    }
+    if (fieldKeys.isNotEmpty() or instancePrivate.isNotEmpty()) {
+      val obj = fresh("obj")
+      val fctx = JsTFn(fn, true, false)
+      fctx.label = fresh("fields")
+      fctx.thisCode = obj
+      fctx.homeCode = proto
+      fctx.fieldInit = true
+      val outerFn = fn
+      fn = fctx
+      val body = capture {
+        for p in instancePrivate { emit(p.replace("OBJ", obj)) }
+        for el in c.body.body {
+          if (!(el is JsPropertyDefinition) or (el as JsPropertyDefinition).isStatic) { continue }
+          val pd = el as JsPropertyDefinition
+          mark(pd)
+          val key = fieldKeys[pd, default = ""]
+          val v = pd.value === null ? "jsUndefined" : named(pd.value!!, elementName(pd.key, pd.computed))
+          val value = pd.computed and pd.value !== null and anonymousDefinition(pd.value!!) ? "jsFnNameFrom(" + v + ", " + key + ", \"\")" : v
+          emit(pd.key is JsPrivateIdentifier ? "jsPrivAdd(" + obj + ", " + key + ", " + value + ")" : "jsDefineField(" + obj + ", " + key + ", " + value + ")")
+        }
+      }
+      fn = outerFn
+      emit("jsSetFields(" + cls + ", " + fctx.label + "@ { " + obj + " : any? ->")
+      out.append(body)
+      emit("})")
+    }
+    // The class's own name, before its static fields and blocks run.
+    if (inner !== null) { emit(inner!!.ww + " = " + cls) }
+    // Static fields and blocks, in order, this the class.
+    val sctx = JsTFn(fn, true, false)
+    sctx.label = fresh("static")
+    sctx.thisCode = cls
+    sctx.homeCode = cls
+    sctx.fieldInit = true
+    for el in c.body.body {
+      if (el is JsPropertyDefinition and (el as JsPropertyDefinition).isStatic) {
+        val pd = el as JsPropertyDefinition
+        mark(pd)
+        val key = computedKeys[pd] ?: elementKey(pd.key, pd.computed, true)
+        val outerFn = fn
+        fn = sctx
+        val v = pd.value === null ? "jsUndefined" : named(pd.value!!, elementName(pd.key, pd.computed))
+        fn = outerFn
+        val value = pd.computed and pd.value !== null and anonymousDefinition(pd.value!!) ? "jsFnNameFrom(" + v + ", " + key + ", \"\")" : v
+        emit(pd.key is JsPrivateIdentifier ? "jsPrivAdd(" + cls + ", " + key + ", " + value + ")" : "jsDefineField(" + cls + ", " + key + ", " + value + ")")
+      } else if (el is JsStaticBlock) {
+        val b = el as JsStaticBlock
+        mark(b)
+        val block = JsBlockStatement(b.body)
+        block.line = b.line
+        block.start = b.start
+        block.end = b.end
+        val f = JsFunction("FunctionExpression", null, [], block, false, false, false)
+        f.line = b.line
+        f.start = b.start
+        f.end = b.end
+        emit("jsCall(" + functionCode(f, "<static_initializer>", "jsKindArrow", true, cls) + ", " + cls + ", [])")
+      }
+    }
+    privateNames.removeAt(privateNames.size - 1)
+    scope = saved
+    emit(cls)
+  }
+
+  // ---- Expressions ----
+
+  fun expr(e : JsNode) : JsEx {
+    if (e is JsLiteral) { return literal(e as JsLiteral) }
+    if (e is JsIdentifier) { return readName(e as JsIdentifier) }
+    if (e is JsBinaryExpression) { return binary(e as JsBinaryExpression) }
+    if (e is JsAssignmentExpression) { return JsEx(assignment(e as JsAssignmentExpression, true)) }
+    if (e is JsUpdateExpression) { return JsEx(update(e as JsUpdateExpression, true)) }
+    if (e is JsUnaryExpression) { return unary(e as JsUnaryExpression) }
+    if (e is JsCallExpression) { return JsEx(call(e as JsCallExpression)) }
+    if (e is JsTaggedTemplateExpression) { return JsEx(tagged(e as JsTaggedTemplateExpression)) }
+    if (e is JsMemberExpression) { return JsEx(member(e as JsMemberExpression)) }
+    if (e is JsNewExpression) {
+      val n = e as JsNewExpression
+      return JsEx("jsNew(" + expr(n.callee).code + ", " + arguments(n.arguments) + ", " + jsWwString(calleeText(n.callee)) + ")")
+    }
+    if (e is JsFunction) { return JsEx(function(e as JsFunction, (e as JsFunction).id === null ? "" : (e as JsFunction).id!!.name)) }
+    if (e is JsClass) { return JsEx(classExpr(e as JsClass)) }
+    if (e is JsThisExpression) { return JsEx(fn.thisCode) }
+    if (e is JsConditionalExpression) {
+      val c = e as JsConditionalExpression
+      return JsEx("(" + cond(c.test) + " ? " + expr(c.consequent).code + " : " + expr(c.alternate).code + ")")
+    }
+    if (e is JsArrayExpression) { return JsEx(arrayLiteral(e as JsArrayExpression)) }
+    if (e is JsObjectExpression) { return JsEx(objectLiteral(e as JsObjectExpression)) }
+    if (e is JsTemplateLiteral) { return JsEx(template(e as JsTemplateLiteral)) }
+    if (e is JsSequenceExpression) {
+      val s = e as JsSequenceExpression
+      val parts : List<string> = []
+      var i = 0
+      while (i < s.expressions.size - 1) {
+        parts.add(expressionStatement(s.expressions[i]))
+        i += 1
+      }
+      return JsEx("run { " + parts.join("; ") + "; " + expr(s.expressions[s.expressions.size - 1]).code + " }")
+    }
+    if (e is JsChainExpression) { return JsEx(chain((e as JsChainExpression).expression)) }
+    if (e is JsMetaProperty) { return JsEx(fn.newTargetCode) }
+    if (e is JsYieldExpression) {
+      val y = e as JsYieldExpression
+      if (fn.genCode === null) { notYet("yield here", e) }
+      val v = y.argument === null ? "jsUndefined" : expr(y.argument!!).code
+      if (y.delegate) { return JsEx("jsYieldStar(" + fn.genCode!! + ", " + v + ", " + jsWwString(calleeText(y.argument!!)) + ")") }
+      return JsEx("jsYield(" + fn.genCode!! + ", " + v + ")")
+    }
+    notYet(e.type(), e)
+  }
+
+  fun literal(l : JsLiteral) : JsEx {
+    if (l.bigint !== null) { return JsEx("BigInt.parse(" + jsWwString(l.bigint!!) + ", 10)") }
+    if (l.regexPattern !== null) { notYet("regular expressions", l) }
+    val v = l.value
+    if (v === null) { return JsEx("null") }
+    if (v is bool) { return JsEx((v as bool) ? "true" : "false", true) }
+    if (v is string) { return JsEx(jsWwString(v as string)) }
+    if (v is float) { return JsEx(jsNumberCode(v as float)) }
+    if (v is int) { return JsEx((v as int).toString()) }
+    notYet("this literal", l)
+  }
+
+  fun binary(b : JsBinaryExpression) : JsEx {
+    val op = b.operator
+    if (op == "&&" or op == "||" or op == "??") {
+      val l = expr(b.left)
+      val r = expr(b.right)
+      if (op != "??" and l.isBool and r.isBool) { return JsEx("(" + l.code + (op == "&&" ? " and " : " or ") + r.code + ")", true) }
+      val t = fresh("j")
+      val test = op == "&&" ? "jsTruthy(" + t + ")" : op == "||" ? "!jsTruthy(" + t + ")" : "(" + t + " === jsUndefined or " + t + " === null)"
+      return JsEx("run { val " + t + " : any? = " + l.code + "; " + test + " ? " + r.code + " : " + t + " }")
+    }
+    if (op == "in" and b.left is JsPrivateIdentifier) { return JsEx("jsPrivHas(" + expr(b.right).code + ", " + privateKey(b.left as JsPrivateIdentifier) + ")", true) }
+    val l = expr(b.left).code
+    val r = expr(b.right).code
+    return when (op) {
+      "+" -> JsEx("jsAdd(" + l + ", " + r + ")")
+      "-" -> JsEx("jsSub(" + l + ", " + r + ")")
+      "*" -> JsEx("jsMul(" + l + ", " + r + ")")
+      "/" -> JsEx("jsDiv(" + l + ", " + r + ")")
+      "%" -> JsEx("jsMod(" + l + ", " + r + ")")
+      "**" -> JsEx("jsPow(" + l + ", " + r + ")")
+      "&" -> JsEx("jsBitAnd(" + l + ", " + r + ")")
+      "|" -> JsEx("jsBitOr(" + l + ", " + r + ")")
+      "^" -> JsEx("jsBitXor(" + l + ", " + r + ")")
+      "<<" -> JsEx("jsShl(" + l + ", " + r + ")")
+      ">>" -> JsEx("jsShr(" + l + ", " + r + ")")
+      ">>>" -> JsEx("jsUshr(" + l + ", " + r + ")")
+      "<" -> JsEx("jsLt(" + l + ", " + r + ")", true)
+      ">" -> JsEx("jsGt(" + l + ", " + r + ")", true)
+      "<=" -> JsEx("jsLe(" + l + ", " + r + ")", true)
+      ">=" -> JsEx("jsGe(" + l + ", " + r + ")", true)
+      "===" -> JsEx("jsStrictEquals(" + l + ", " + r + ")", true)
+      "!==" -> JsEx("!jsStrictEquals(" + l + ", " + r + ")", true)
+      "==" -> JsEx("jsLooseEquals(" + l + ", " + r + ")", true)
+      "!=" -> JsEx("!jsLooseEquals(" + l + ", " + r + ")", true)
+      "in" -> JsEx("jsIn(" + l + ", " + r + ")", true)
+      "instanceof" -> JsEx("jsInstanceOf(" + l + ", " + r + ")", true)
+      else -> notYet("the operator " + op, b)
+    }
+  }
+
+  fun binaryCode(op : string, l : string, r : string) : string {
+    return when (op) {
+      "+" -> "jsAdd(" + l + ", " + r + ")"
+      "-" -> "jsSub(" + l + ", " + r + ")"
+      "*" -> "jsMul(" + l + ", " + r + ")"
+      "/" -> "jsDiv(" + l + ", " + r + ")"
+      "%" -> "jsMod(" + l + ", " + r + ")"
+      "**" -> "jsPow(" + l + ", " + r + ")"
+      "&" -> "jsBitAnd(" + l + ", " + r + ")"
+      "|" -> "jsBitOr(" + l + ", " + r + ")"
+      "^" -> "jsBitXor(" + l + ", " + r + ")"
+      "<<" -> "jsShl(" + l + ", " + r + ")"
+      ">>" -> "jsShr(" + l + ", " + r + ")"
+      else -> "jsUshr(" + l + ", " + r + ")"
+    }
+  }
+
+  fun unary(u : JsUnaryExpression) : JsEx {
+    val op = u.operator
+    if (op == "typeof" and u.argument is JsIdentifier) {
+      val name = (u.argument as JsIdentifier).name
+      val vars : List<string> = []
+      val b = resolveVars(name, vars)
+      if (b === null or vars.isNotEmpty()) {
+        val free = b !== null ? "jsTypeof(" + bindingRead(b!!, u.argument) + ")" :
+                   codeKind == 2 ? "jsEnvTypeof(env, " + jsWwString(name) + ")" : "jsGlobalTypeof(" + jsWwString(name) + ")"
+        if (vars.isEmpty()) { return JsEx(free) }
+        val c = fresh("j")
+        return JsEx("run { val " + c + " = jsEvalVarsFind([" + vars.join(", ") + "], " + jsWwString(name) + "); " + c + " !== null ? jsTypeof(" + c + "!!.v) : " + free + " }")
+      }
+    }
+    if (op == "delete") { return deleteExpr(u) }
+    if (op == "!") {
+      val x = expr(u.argument)
+      return JsEx("!" + (x.isBool ? "(" + x.code + ")" : "jsTruthy(" + x.code + ")"), true)
+    }
+    val x = expr(u.argument).code
+    return when (op) {
+      "-" -> JsEx("jsNeg(" + x + ")")
+      "+" -> JsEx("jsPlus(" + x + ")")
+      "~" -> JsEx("jsBitNot(" + x + ")")
+      "typeof" -> JsEx("jsTypeof(" + x + ")")
+      "void" -> JsEx("run { jsDiscard(" + x + "); jsUndefined }")
+      else -> notYet("the operator " + op, u)
+    }
+  }
+
+  fun deleteExpr(u : JsUnaryExpression) : JsEx {
+    var a = u.argument
+    val strictText = fn.strict ? "true" : "false"
+    if (a is JsChainExpression and (a as JsChainExpression).expression is JsMemberExpression) {
+      // delete a?.b: true where the chain stops short, else the member deleted.
+      val m = (a as JsChainExpression).expression as JsMemberExpression
+      val opens = StringBuilder()
+      val closes = StringBuilder()
+      var o = chainLink(m.object, opens, closes)
+      if (m.optional) {
+        val t = fresh("j")
+        opens.append("run { val " + t + " : any? = " + o + "; " + t + " === jsUndefined or " + t + " === null ? jsUndefined : ")
+        closes.insert(0, " }")
+        o = t
+      }
+      val key = m.computed ? expr(m.property).code : jsWwString((m.property as JsIdentifier).name)
+      val r = fresh("j")
+      return JsEx("run { val " + r + " : any? = " + opens.toString() + "jsDeleteElem(" + o + ", " + key + ", " + strictText + ")" + closes.toString() +
+                  "; " + r + " === jsUndefined ? true : " + r + " as bool }", true)
+    }
+    if (a is JsChainExpression) { return JsEx("run { jsDiscard(" + expr(a).code + "); true }", true) }
+    if (a is JsMemberExpression and (a as JsMemberExpression).object is JsSuper) {
+      // delete super.x: this and the key worked out, then a ReferenceError.
+      val m = a as JsMemberExpression
+      return JsEx("run { jsDiscard(" + fn.thisCode + "); jsDiscard(" + superKey(m) + "); jsDiscard(jsSuperBase(" + superHome(m) +
+                  ")); jsThrowReference(\"Unsupported reference to 'super'\") }", true)
+    }
+    if (a is JsMemberExpression) {
+      val m = a as JsMemberExpression
+      val o = expr(m.object).code
+      if (m.computed) { return JsEx("jsDeleteElem(" + o + ", " + expr(m.property).code + ", " + (fn.strict ? "true" : "false") + ")", true) }
+      return JsEx("jsDelete(" + o + ", " + jsWwString((m.property as JsIdentifier).name) + ", " + (fn.strict ? "true" : "false") + ")", true)
+    }
+    if (a is JsIdentifier) {
+      val name = (a as JsIdentifier).name
+      val vars : List<string> = []
+      val b = resolveVars(name, vars)
+      val free = b !== null ? "false" : codeKind == 2 ? "jsEnvDelete(env, " + jsWwString(name) + ")" : "jsDelete(jsRealm.global, " + jsWwString(name) + ", false)"
+      if (vars.isEmpty()) { return JsEx(free, true) }
+      return JsEx("run { val d = jsEvalVarsDelete([" + vars.join(", ") + "], " + jsWwString(name) + "); d >= 0 ? d == 1 : " + free + " }", true)
+    }
+    return JsEx("run { jsDiscard(" + expr(a).code + "); true }", true)
+  }
+
+  // A member's key as code: its name, or the computed key made a property key.
+  fun propertyKey(key : JsNode, computed : bool) : string {
+    if (computed) { return "jsToPropertyKey(" + expr(key).code + ")" }
+    if (key is JsIdentifier) { return jsWwString((key as JsIdentifier).name) }
+    if (key is JsLiteral) {
+      val v = (key as JsLiteral).value
+      if (v is string) { return jsWwString(v as string) }
+      if (v is float) { return jsWwString(jsNumberToString(jsNum(v as float))) }
+      if ((key as JsLiteral).bigint !== null) { return jsWwString((key as JsLiteral).bigint!!) }
+    }
+    notYet("this key", key)
+  }
+
+  // A member as a place to read and write, its object and key worked out once.
+  fun memberRef(m : JsMemberExpression) : JsTRef {
+    val strictCode = fn.strict ? "true" : "false"
+    if (m.object is JsSuper) {
+      // (The key made a key once, by the first that reads it, kept in the reference.)
+      val k = fresh("j")
+      val th = fresh("j")
+      val b = fresh("j")
+      val home = superHome(m)
+      return JsTRef("val " + th + " : any? = " + fn.thisCode + "; var " + k + " : any? = " + superKey(m) + "; val " + b + " = jsSuperBase(" + home + "); ",
+                    "run { " + k + " = jsToPropertyKey(" + k + "); jsSuperGetFrom(" + b + ", " + k + ", " + th + ") }",
+                    "jsSuperPutTo(" + b + ", " + k + ", \u{2}, " + th + ", " + strictCode + ")")
+    }
+    val o = fresh("j")
+    val setup = "val " + o + " : any? = " + expr(m.object).code + "; "
+    if (m.property is JsPrivateIdentifier) {
+      val k = privateKey(m.property as JsPrivateIdentifier)
+      return JsTRef(setup, "jsPrivGet(" + o + ", " + k + ")", "jsPrivSet(" + o + ", " + k + ", \u{2})")
+    }
+    val k = fresh("j")
+    if (m.computed) {
+      // (The key made a property key as the value is read, after the base is found to be an
+      // object or a primitive: null[k] += 1 calls no k.toString.)
+      return JsTRef(setup + "var " + k + " : any? = " + expr(m.property).code + "; ",
+                    "run { if (" + o + " === jsUndefined or " + o + " === null) { jsGetElem(" + o + ", " + k + ") }; " + k + " = jsToPropertyKey(" + k + "); jsGetElem(" + o + ", " + k + ") }",
+                    "jsSetElem(" + o + ", " + k + ", \u{2}, " + strictCode + ")")
+    }
+    val key = jsWwString((m.property as JsIdentifier).name)
+    return JsTRef(setup + "val " + k + " : any = " + key + "; ", "jsGetElem(" + o + ", " + k + ")", "jsSetElem(" + o + ", " + k + ", \u{2}, " + strictCode + ")")
+  }
+
+  fun superHome(m : JsNode) : string {
+    if (fn.homeCode === null) { notYet("super outside a method", m) }
+    return fn.homeCode!!
+  }
+
+  // super[k]'s k as a value (made a key after the super base is found), or super.name's name.
+  fun superKey(m : JsMemberExpression) : string => m.computed ? expr(m.property).code : jsWwString((m.property as JsIdentifier).name)
+
+  // super.x or super[k] read: this, the key's value, the base, then the property.
+  fun superRead(m : JsMemberExpression) : string {
+    val th = fresh("j")
+    val k = fresh("j")
+    return "run { val " + th + " : any? = " + fn.thisCode + "; val " + k + " : any? = " + superKey(m) + "; jsSuperGetFrom(jsSuperBase(" +
+           superHome(m) + "), " + k + ", " + th + ") }"
+  }
+
+  fun member(m : JsMemberExpression) : string {
+    if (m.object is JsSuper) { return superRead(m) }
+    if (m.property is JsPrivateIdentifier) { return "jsPrivGet(" + expr(m.object).code + ", " + privateKey(m.property as JsPrivateIdentifier) + ")" }
+    val o = expr(m.object).code
+    if (m.computed) { return "jsGetElem(" + o + ", " + expr(m.property).code + ")" }
+    return "jsGet(" + o + ", " + jsWwString((m.property as JsIdentifier).name) + ")"
+  }
+
+  fun memberAssign(m : JsMemberExpression, value : string) : string {
+    val strictCode = fn.strict ? "true" : "false"
+    if (m.object is JsSuper) {
+      val k = fresh("j")
+      val th = fresh("j")
+      val b = fresh("j")
+      return "run { val " + th + " : any? = " + fn.thisCode + "; val " + k + " : any? = " + superKey(m) + "; val " + b + " = jsSuperBase(" + superHome(m) +
+             "); jsSuperPutTo(" + b + ", " + k + ", " + value + ", " + th + ", " + strictCode + ") }"
+    }
+    if (m.property is JsPrivateIdentifier) {
+      return "jsPrivSet(" + expr(m.object).code + ", " + privateKey(m.property as JsPrivateIdentifier) + ", " + value + ")"
+    }
+    val o = expr(m.object).code
+    if (m.computed) { return "jsSetElem(" + o + ", " + expr(m.property).code + ", " + value + ", " + strictCode + ")" }
+    return "jsSet(" + o + ", " + jsWwString((m.property as JsIdentifier).name) + ", " + value + ", " + strictCode + ")"
+  }
+
+  // How V8 names a callee in "... is not a function".
+  fun calleeText(c : JsNode) : string {
+    if (c is JsIdentifier) { return (c as JsIdentifier).name }
+    if (c is JsThisExpression) { return "this" }
+    if (c is JsMemberExpression) {
+      val m = c as JsMemberExpression
+      val o = calleeText(m.object)
+      if (m.property is JsPrivateIdentifier) { return o + ".#" + (m.property as JsPrivateIdentifier).name }
+      if (!m.computed) { return o + "." + (m.property as JsIdentifier).name }
+      if (m.property is JsLiteral) {
+        val v = (m.property as JsLiteral).value
+        if (v is string) { return o + "." + (v as string) }
+        if (v is float) { return o + "[" + jsNumberToString(jsNum(v as float)) + "]" }
+      }
+      if (m.property is JsIdentifier) { return o + "[" + (m.property as JsIdentifier).name + "]" }
+      return o + "[...]"
+    }
+    if (c is JsCallExpression) { return calleeText((c as JsCallExpression).callee) + "(...)" }
+    if (c is JsLiteral) {
+      val l = c as JsLiteral
+      if (l.value is string) { return "\"" + (l.value as string) + "\"" }
+      if (l.regexPattern === null) { return l.raw }
+    }
+    // A literal as V8 names it: {(intermediate value)} for each property; an array by its elements.
+    if (c is JsObjectExpression) { return "{" + (c as JsObjectExpression).properties.map { "(intermediate value)" }.join("") + "}" }
+    if (c is JsArrayExpression) {
+      return "[" + (c as JsArrayExpression).elements.map { it === null ? "" : calleeText(it!!) }.join(",") + "]"
+    }
+    if (c is JsUnaryExpression) {
+      val u = c as JsUnaryExpression
+      val word = u.operator == "void" or u.operator == "typeof" or u.operator == "delete"
+      return "(" + u.operator + (word ? " " : "") + calleeText(u.argument) + ")"
+    }
+    return "(intermediate value)"
+  }
+
+  fun arguments(args : view List<JsNode>) : string {
+    if (!args.any { it is JsSpreadElement }) { return "[" + args.map { expr(it).code }.join(", ") + "]" }
+    val l = fresh("j")
+    val parts : List<string> = ["val " + l + " : List<any?> = []"]
+    for x in args {
+      if (x is JsSpreadElement) {
+        parts.add(l + ".addAll(jsSpreadList(" + expr((x as JsSpreadElement).argument).code + ", " + jsWwString(calleeText((x as JsSpreadElement).argument)) + "))")
+      } else {
+        parts.add(l + ".add(" + expr(x).code + ")")
+      }
+    }
+    return "run { " + parts.join("; ") + "; " + l + " }"
+  }
+
+  fun call(c : JsCallExpression) : string => callTo(c.callee, c, { arguments(c.arguments) })
+
+  // A tagged template, tag`a${b}c`: the tag called as a call's callee is, with the site's template
+  // object (the same one each time the site runs) and the substitutions.
+  fun tagged(e : JsTaggedTemplateExpression) : string {
+    val site = fresh("jsTpl")
+    val cooked = e.quasi.quasis.map { it.cooked === null ? "jsUndefined" : jsWwString(it.cooked!!) }.join(", ")
+    val raw = e.quasi.quasis.map { jsWwString(it.raw) }.join(", ")
+    // (In code made at run time, made each time that code runs: each eval parses its text anew,
+    // so its sites are new, though JSnip compiles a text once.)
+    (codeKind != 0 ? runHead : head).append("val " + site + " = JsTemplateSite([" + cooked + "], [" + raw + "])
+")
+    return callTo(e.tag, e, {
+      val parts : List<string> = ["jsTemplateObject(" + site + ")"]
+      for x in e.quasi.expressions { parts.add(expr(x).code) }
+      "[" + parts.join(", ") + "]"
+    })
+  }
+
+  // A call of `callee`, its arguments' code made by `args` when their turn comes.
+  fun callTo(callee : JsNode, c : JsNode, args : () -> string) : string {
+    val what = jsWwString(calleeText(callee))
+    if (jsIsDirectEval(c)) {
+      val f = expr(callee).code
+      return "jsDirectEval(" + f + ", " + args() + ", " + (fn.strict ? "true" : "false") + ", { -> " + envCode() + " })"
+    }
+    if (callee is JsChainExpression and (callee as JsChainExpression).expression is JsMemberExpression) {
+      val ot = fresh("j")
+      val ft = fresh("j")
+      return "run { " + chainMember(callee as JsChainExpression, ot, ft) + "jsCallNamed(" + ft + ", " + ot + ", " + args() + ", " + what + ") }"
+    }
+    if (callee is JsSuper) {
+      if (fn.derivedThis === null or fn.classVar === null) { notYet("super() here", c) }
+      val r = fresh("j")
+      val tv = fn.derivedThis!!
+      return "run { val " + r + " : any? = jsSuperCall(" + fn.classVar!! + ", " + args() + ", " + fn.newTargetCode + "); jsThisFresh(" + tv +
+             "); " + tv + " = " + r + "; jsRunFields(" + fn.classVar!! + ", " + r + "); " + r + " }"
+    }
+    if (callee is JsMemberExpression and !(callee as JsMemberExpression).optional) {
+      val m = callee as JsMemberExpression
+      if (m.object is JsSuper) {
+        return "jsCallNamed(" + superRead(m) + ", " + fn.thisCode + ", " + args() + ", " + what + ")"
+      }
+      if (m.property is JsPrivateIdentifier) {
+        val o = fresh("j")
+        return "run { val " + o + " : any? = " + expr(m.object).code + "; jsCallNamed(jsPrivGet(" + o + ", " + privateKey(m.property as JsPrivateIdentifier) + "), " + o +
+               ", " + args() + ", " + what + ") }"
+      }
+      // (The method found before the arguments are worked out: o.missing.f(g()) calls no g.)
+      val ot = fresh("j")
+      val ft = fresh("j")
+      val get = m.computed ? "jsMethodElem(" + ot + ", " + expr(m.property).code + ")" : "jsMethodOf(" + ot + ", " + jsWwString((m.property as JsIdentifier).name) + ")"
+      return "run { val " + ot + " : any? = " + expr(m.object).code + "; val " + ft + " : any? = " + get + "; jsCallNamed(" + ft + ", " + ot + ", " + args() + ", " + what + ") }"
+    }
+    return "jsCallNamed(" + expr(callee).code + ", jsUndefined, " + args() + ", " + what + ")"
+  }
+
+  // An optional chain: a?.b.c, a?.(), a.b?.[c]: undefined as soon as an optional link's object is
+  // undefined or null.
+  fun chain(e : JsNode) : string {
+    val opens = StringBuilder()
+    val closes = StringBuilder()
+    val code = chainLink(e, opens, closes)
+    return opens.toString() + code + closes.toString()
+  }
+
+  // A chain ending in a member, called: (a?.b)() calls b with a as this. Its setup's code sets
+  // `ot` to the object and `ft` to the member, both undefined where the chain stops short.
+  fun chainMember(ch : JsChainExpression, ot : string, ft : string) : string {
+    val m = ch.expression as JsMemberExpression
+    val opens = StringBuilder()
+    val closes = StringBuilder()
+    var o = chainLink(m.object, opens, closes)
+    if (m.optional) {
+      val t = fresh("j")
+      opens.append("run { val " + t + " : any? = " + o + "; " + t + " === jsUndefined or " + t + " === null ? jsUndefined : ")
+      closes.insert(0, " }")
+      o = t
+    }
+    val get = m.property is JsPrivateIdentifier ? "jsPrivGet(" + ot + ", " + privateKey(m.property as JsPrivateIdentifier) + ")"
+            : "jsGetElem(" + ot + ", " + (m.computed ? expr(m.property).code : jsWwString((m.property as JsIdentifier).name)) + ")"
+    return "var " + ot + " : any? = jsUndefined; val " + ft + " : any? = " + opens.toString() + "run { " + ot + " = " + o + "; " + get + " }" +
+           closes.toString() + "; "
+  }
+
+  // The code of a link: its object's link first, and where it is optional, the rest written
+  // inside a test of the object.
+  fun chainLink(e : JsNode, opens : StringBuilder, closes : StringBuilder) : string {
+    if (e is JsMemberExpression and (e as JsMemberExpression).object is JsSuper) { return superRead(e as JsMemberExpression) }
+    if (e is JsMemberExpression) {
+      val m = e as JsMemberExpression
+      var o = chainLink(m.object, opens, closes)
+      if (m.optional) {
+        val t = fresh("j")
+        opens.append("run { val " + t + " : any? = " + o + "; " + t + " === jsUndefined or " + t + " === null ? jsUndefined : ")
+        closes.insert(0, " }")
+        o = t
+      }
+      if (m.computed) { return "jsGetElem(" + o + ", " + expr(m.property).code + ")" }
+      if (m.property is JsPrivateIdentifier) { return "jsPrivGet(" + o + ", " + privateKey(m.property as JsPrivateIdentifier) + ")" }
+      return "jsGet(" + o + ", " + jsWwString((m.property as JsIdentifier).name) + ")"
+    }
+    if (e is JsCallExpression and (e as JsCallExpression).callee is JsSuper) { return call(e as JsCallExpression) }
+    if (e is JsCallExpression and (e as JsCallExpression).callee is JsChainExpression and
+        ((e as JsCallExpression).callee as JsChainExpression).expression is JsMemberExpression) {
+      // (a?.b)?.(): the call keeps a as this.
+      val c = e as JsCallExpression
+      val ot = fresh("j")
+      val ft = fresh("j")
+      opens.append("run { " + chainMember(c.callee as JsChainExpression, ot, ft))
+      closes.insert(0, " }")
+      if (c.optional) { opens.append(ft + " === jsUndefined or " + ft + " === null ? jsUndefined : ") }
+      return "jsCallNamed(" + ft + ", " + ot + ", " + arguments(c.arguments) + ", " + jsWwString(calleeText(c.callee)) + ")"
+    }
+    if (e is JsCallExpression) {
+      val c = e as JsCallExpression
+      val what = jsWwString(calleeText(c.callee))
+      if (c.callee is JsMemberExpression and (c.callee as JsMemberExpression).object is JsSuper) {
+        // super.m?.(): the method from the super base, called with this.
+        val ft = fresh("j")
+        opens.append("run { val " + ft + " : any? = " + superRead(c.callee as JsMemberExpression) + "; ")
+        closes.insert(0, " }")
+        if (c.optional) { opens.append(ft + " === jsUndefined or " + ft + " === null ? jsUndefined : ") }
+        return "jsCallNamed(" + ft + ", " + fn.thisCode + ", " + arguments(c.arguments) + ", " + what + ")"
+      }
+      if (c.callee is JsMemberExpression) {
+        val m = c.callee as JsMemberExpression
+        var o = chainLink(m.object, opens, closes)
+        if (m.optional) {
+          val t = fresh("j")
+          opens.append("run { val " + t + " : any? = " + o + "; " + t + " === jsUndefined or " + t + " === null ? jsUndefined : ")
+          closes.insert(0, " }")
+          o = t
+        }
+        val ot = fresh("j")
+        val ft = fresh("j")
+        val get = m.property is JsPrivateIdentifier ? "jsPrivGet(" + ot + ", " + privateKey(m.property as JsPrivateIdentifier) + ")"
+                : "jsGetElem(" + ot + ", " + (m.computed ? expr(m.property).code : jsWwString((m.property as JsIdentifier).name)) + ")"
+        opens.append("run { val " + ot + " : any? = " + o + "; val " + ft + " : any? = " + get + "; ")
+        closes.insert(0, " }")
+        if (c.optional) {
+          opens.append(ft + " === jsUndefined or " + ft + " === null ? jsUndefined : ")
+        }
+        return "jsCallNamed(" + ft + ", " + ot + ", " + arguments(c.arguments) + ", " + what + ")"
+      }
+      var f = chainLink(c.callee, opens, closes)
+      if (c.optional) {
+        val t = fresh("j")
+        opens.append("run { val " + t + " : any? = " + f + "; " + t + " === jsUndefined or " + t + " === null ? jsUndefined : ")
+        closes.insert(0, " }")
+        f = t
+      }
+      return "jsCallNamed(" + f + ", jsUndefined, " + arguments(c.arguments) + ", " + what + ")"
+    }
+    return expr(e).code
+  }
+
+  fun assignment(a : JsAssignmentExpression, asValue : bool) : string {
+    val op = a.operator
+    val left = a.left
+    if (op == "=") {
+      if (left is JsIdentifier) {
+        // ((f) = function () {} names nothing: a parenthesized target is no IdentifierRef.)
+        val v = left.parenthesized ? expr(a.right).code : named(a.right, (left as JsIdentifier).name)
+        return assignName(left as JsIdentifier, v, asValue)
+      }
+      if (left is JsMemberExpression) { return memberAssign(left as JsMemberExpression, expr(a.right).code) }
+      // A pattern: the value given to it, and the value the expression's.
+      val t = fresh("j")
+      val code = capture { bindPattern(left, t, false, calleeText(a.right)) }
+      return "run { val " + t + " : any? = " + expr(a.right).code + "\n" + code + t + " }"
+    }
+    if (op == "&&=" or op == "||=" or op == "??=") {
+      val t = fresh("j")
+      val test = op == "&&=" ? "!jsTruthy(" + t + ")" : op == "||=" ? "jsTruthy(" + t + ")" : "(" + t + " !== jsUndefined and " + t + " !== null)"
+      if (left is JsIdentifier) {
+        val id = left as JsIdentifier
+        return "run { val " + t + " : any? = " + readName(id).code + "; " + test + " ? " + t + " : " + assignName(id, named(a.right, id.name), true) + " }"
+      }
+      val r = memberRef(left as JsMemberExpression)
+      return "run { " + r.setup + "val " + t + " : any? = " + r.get + "; " + test + " ? " + t + " : " + r.setTo(expr(a.right).code) + " }"
+    }
+    val bop = op[0..<(op.size - 1)]
+    if (left is JsIdentifier) {
+      val id = left as JsIdentifier
+      return assignName(id, binaryCode(bop, readName(id).code, expr(a.right).code), asValue)
+    }
+    val r = memberRef(left as JsMemberExpression)
+    val v = fresh("j")
+    return "run { " + r.setup + "val " + v + " : any? = " + binaryCode(bop, r.get, expr(a.right).code) + "; " + r.setTo(v) + " }"
+  }
+
+  fun update(u : JsUpdateExpression, asValue : bool) : string {
+    val f = u.operator == "++" ? "jsInc" : "jsDec"
+    val arg = u.argument
+    if (arg is JsIdentifier) {
+      val id = arg as JsIdentifier
+      if (!asValue) { return assignName(id, f + "(" + readName(id).code + ")", false) }
+      if (u.prefix) { return assignName(id, f + "(" + readName(id).code + ")", true) }
+      val t = fresh("j")
+      return "run { val " + t + " = jsToNumeric(" + readName(id).code + "); " + assignName(id, f + "(" + t + ")", false) + "; " + t + " }"
+    }
+    val r = memberRef(arg as JsMemberExpression)
+    val old = fresh("j")
+    val set = r.setTo(f + "(" + old + ")")
+    return "run { " + r.setup + "val " + old + " = jsToNumeric(" + r.get + "); " + (u.prefix ? set : "jsDiscard(" + set + "); " + old) + " }"
+  }
+
+  fun arrayLiteral(a : JsArrayExpression) : string {
+    if (!a.elements.any { it is JsSpreadElement }) {
+      return "jsNewArray([" + a.elements.map { it === null ? "jsHole" : expr(it!!).code }.join(", ") + "])"
+    }
+    val l = fresh("j")
+    val parts : List<string> = ["val " + l + " : List<any?> = []"]
+    for x in a.elements {
+      if (x === null) {
+        parts.add(l + ".add(jsHole)")
+      } else if (x is JsSpreadElement) {
+        parts.add(l + ".addAll(jsSpreadList(" + expr((x as JsSpreadElement).argument).code + ", " + jsWwString(calleeText((x as JsSpreadElement).argument)) + "))")
+      } else {
+        parts.add(l + ".add(" + expr(x!!).code + ")")
+      }
+    }
+    return "run { " + parts.join("; ") + "; jsNewArray(" + l + ") }"
+  }
+
+  // An object literal: made with its shape at once where its keys are plain and known.
+  fun objectLiteral(o : JsObjectExpression) : string {
+    val keys : List<string> = []
+    var plain = true
+    for p in o.properties {
+      if (!(p is JsProperty)) {
+        plain = false
+        break
+      }
+      val pr = p as JsProperty
+      if (pr.computed or pr.kind != "init" or pr.method) {
+        plain = false
+        break
+      }
+      var k = ""
+      if (pr.key is JsIdentifier) {
+        k = (pr.key as JsIdentifier).name
+      } else if (pr.key is JsLiteral and (pr.key as JsLiteral).value is string) {
+        k = (pr.key as JsLiteral).value as string
+      } else {
+        plain = false
+        break
+      }
+      if (k == "__proto__" or k in keys or jsArrayIndex(k) >= 0) {
+        plain = false
+        break
+      }
+      keys.add(k)
+    }
+    if (plain) {
+      val joined = keys.map { jsWwString(it) }.join(", ")
+      var shape = shapes[joined, default = ""]
+      if (shape.isEmpty()) {
+        shape = fresh("jsShape")
+        shapes[joined] = shape
+        head.append("val " + shape + " = jsShapeOf([" + joined + "])\n")
+      }
+      val values : List<string> = []
+      var i = 0
+      for p in o.properties {
+        values.add(named((p as JsProperty).value, keys[i]))
+        i += 1
+      }
+      return "jsObjectOf(" + shape + ", [" + values.join(", ") + "])"
+    }
+    val t = fresh("j")
+    val parts : List<string> = ["val " + t + " = jsNewObject()"]
+    for p in o.properties {
+      if (p is JsSpreadElement) {
+        parts.add("jsCopyDataProperties(" + t + ", " + expr((p as JsSpreadElement).argument).code + ", [])")
+        continue
+      }
+      val pr = p as JsProperty
+      if (!pr.computed and !pr.shorthand and pr.kind == "init" and !pr.method and
+          ((pr.key is JsIdentifier and (pr.key as JsIdentifier).name == "__proto__") or
+           (pr.key is JsLiteral and (pr.key as JsLiteral).value == "__proto__"))) {
+        parts.add("jsSetProtoLiteral(" + t + ", " + expr(pr.value).code + ")")
+        continue
+      }
+      val k = fresh("j")
+      parts.add("val " + k + " = " + propertyKey(pr.key, pr.computed))
+      val name = elementName(pr.key, pr.computed)
+      if (pr.kind == "get" or pr.kind == "set") {
+        val f = functionCode(pr.value as JsFunction, (pr.kind == "get" ? "get " : "set ") + name, "jsKindArrow", strictOf(pr.value as JsFunction), t, textFrom = pr.start)
+        val fNamed = pr.computed ? "jsFnNameFrom(" + f + ", " + k + ", " + jsWwString(pr.kind == "get" ? "get " : "set ") + ")" : f
+        parts.add((pr.kind == "get" ? "jsDefineGetter(" : "jsDefineSetter(") + t + ", " + k + ", " + fNamed + ", true)")
+      } else if (pr.method) {
+        parts.add("jsDefineData(" + t + ", " + k + ", jsNamed(" + functionCode(pr.value as JsFunction, name, "jsKindArrow", strictOf(pr.value as JsFunction), t, textFrom = pr.start) + ", " + k + "))")
+      } else if (pr.computed and anonymousDefinition(pr.value)) {
+        parts.add("jsDefineData(" + t + ", " + k + ", jsNamed(" + expr(pr.value).code + ", " + k + "))")
+      } else {
+        parts.add("jsDefineData(" + t + ", " + k + ", " + named(pr.value, name) + ")")
+      }
+    }
+    return "run { " + parts.join("; ") + "; " + t + " }"
+  }
+
+  fun template(t : JsTemplateLiteral) : string {
+    val parts : List<string> = []
+    var i = 0
+    for q in t.quasis {
+      if (q.cooked!!.isNotEmpty() or i == 0) { parts.add(jsWwString(q.cooked!!)) }
+      if (i < t.expressions.size) { parts.add("jsToString(" + expr(t.expressions[i]).code + ")") }
+      i += 1
+    }
+    return "(" + parts.join(" + ") + ")"
+  }
+}

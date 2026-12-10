@@ -1,0 +1,766 @@
+// JSnip's runtime (plans/jsnip-plan.html, part J2): JavaScript's values and rules, for the code
+// the translator (lib/JSnip/Translate.ww) makes of a JSnip file. A value is WinterWolf's own where
+// WinterWolf has one of the same nature: null, bool, a number (an int where it is whole, within
+// 2^53 and not -0; a float otherwise, the two one type to JavaScript), a string, a BigInt; the
+// rest are classes of this library (undefined, symbols, objects with their prototypes).
+//
+// This file: the sentinels, symbols, property keys, and the objects with their shapes.
+
+// ---- Sentinels ----
+
+object JsUndefinedT {
+  override fun toString() : string => "undefined"
+}
+// JavaScript's undefined, which null is not.
+val jsUndefined : any = JsUndefinedT
+
+// What a let, const or class holds before its declaration has run (its dead zone).
+object JsUninitT {
+  override fun toString() : string => "<uninitialized>"
+}
+val jsUninit : any = JsUninitT
+
+// A hole in an array: no element there at all.
+object JsHoleT {
+  override fun toString() : string => "<hole>"
+}
+val jsHole : any = JsHoleT
+
+val jsNaN : float = float.nan
+val jsInfinity : float = float.positiveInfinity
+
+// The largest whole number a double holds with every smaller one: past it an int is a float.
+val jsSafe = 9007199254740992
+
+// ---- Symbols ----
+
+class JsSymbol(val description : string?) {
+  // Registered by Symbol.for, under this key.
+  var registeredAs : string? = null
+  override fun toString() : string => "Symbol(" + (description ?: "") + ")"
+}
+
+val jsSymIterator = JsSymbol("Symbol.iterator")
+val jsSymAsyncIterator = JsSymbol("Symbol.asyncIterator")
+val jsSymHasInstance = JsSymbol("Symbol.hasInstance")
+val jsSymToPrimitive = JsSymbol("Symbol.toPrimitive")
+val jsSymToStringTag = JsSymbol("Symbol.toStringTag")
+val jsSymUnscopables = JsSymbol("Symbol.unscopables")
+val jsSymSpecies = JsSymbol("Symbol.species")
+val jsSymIsConcatSpreadable = JsSymbol("Symbol.isConcatSpreadable")
+val jsSymMatch = JsSymbol("Symbol.match")
+val jsSymMatchAll = JsSymbol("Symbol.matchAll")
+val jsSymReplace = JsSymbol("Symbol.replace")
+val jsSymSearch = JsSymbol("Symbol.search")
+val jsSymSplit = JsSymbol("Symbol.split")
+
+// ---- Property attributes ----
+
+// A property's attributes, as bits: writable, enumerable, configurable, and whether it is an
+// accessor (its slot a JsAccessor, writable then meaningless).
+val jsWritable = 1
+val jsEnumerable = 2
+val jsConfigurable = 4
+val jsAccessorBit = 8
+// What a property made by assignment or in a literal has.
+val jsPlain = 7
+
+// An accessor property's getter and setter: each a function or undefined.
+class JsAccessor(var getter : any?, var setter : any?)
+
+// A property's descriptor, as Object.defineProperty is given one and getOwnPropertyDescriptor
+// gives it: each field with whether it was given.
+class JsDesc {
+  var value : any? = jsUndefined
+  var getter : any? = jsUndefined
+  var setter : any? = jsUndefined
+  var writable = false
+  var enumerable = false
+  var configurable = false
+  var hasValue = false
+  var hasGet = false
+  var hasSet = false
+  var hasWritable = false
+  var hasEnumerable = false
+  var hasConfigurable = false
+
+  view fun isAccessor() : bool => hasGet or hasSet
+  view fun isData() : bool => hasValue or hasWritable
+}
+
+// A data property's whole descriptor.
+fun jsDataDesc(value : any?, attrs : int) : JsDesc {
+  val d = JsDesc()
+  d.value = value
+  d.writable = (attrs & jsWritable) != 0
+  d.enumerable = (attrs & jsEnumerable) != 0
+  d.configurable = (attrs & jsConfigurable) != 0
+  d.hasValue = true
+  d.hasWritable = true
+  d.hasEnumerable = true
+  d.hasConfigurable = true
+  return d
+}
+
+// ---- Shapes ----
+
+// The names an object's properties have, in the order they were added, with their attributes:
+// objects given the same properties in the same order share one, and each holds only its values,
+// in that order (as Snippy's PyShape). A shape is shared, and never changed, until an object
+// deletes a property or changes one's attributes: it then takes a copy of its own, which it changes
+// as it goes (`shared` false).
+class JsShape(keys : List<any>, attrs : List<int>, val shared : bool) {
+  val keys : List<any> = keys
+  val attrs : List<int> = attrs
+  // Where each key is, for a shape of more than 8.
+  private var places : Map<any, int>? = null
+  // The shapes one key longer, by that key, with the plain attributes; and those with others.
+  private var after : Map<any, JsShape?>? = null
+  private var afterOther : List<JsShape>? = null
+
+  view fun size() : int => keys.size
+
+  // Where `key` is, or -1.
+  fun find(key : any) : int {
+    val n = keys.size
+    if (n > 8) {
+      var p = places
+      if (p === null) {
+        val made : Map<any, int> = {:}
+        var i = 0
+        while (i < n) {
+          made[keys[i]] = i
+          i += 1
+        }
+        places = made
+        p = made
+      }
+      return p!![key, default = -1]
+    }
+    var i = 0
+    while (i < n) {
+      if (keys[i] == key) { return i }
+      i += 1
+    }
+    return -1
+  }
+
+  // The shape with `key` after these, with `attrs`: shared, from a shared one.
+  fun adding(key : any, attr : int) : JsShape {
+    if (!shared) {
+      keys.add(key)
+      attrs.add(attr)
+      val p = places
+      if (p !== null) { p!![key] = keys.size - 1 }
+      return this
+    }
+    // Past 64 keys an object's shape is its own, added to in place: shared shapes copy their
+    // keys for each one more, which made an object given thousands one by one (a script's
+    // globals) take seconds.
+    if (keys.size >= 64) {
+      val own = owned()
+      return own.adding(key, attr)
+    }
+    if (attr == jsPlain) {
+      val a = after
+      if (a !== null) {
+        val had = a!![key, default = null]
+        if (had !== null) { return had!! }
+      }
+    } else {
+      val o = afterOther
+      if (o !== null) {
+        for s in o!! {
+          if (s.keys[s.keys.size - 1] == key and s.attrs[s.attrs.size - 1] == attr) { return s }
+        }
+      }
+    }
+    val k : List<any> = []
+    k.addAll(keys)
+    k.add(key)
+    val t : List<int> = []
+    t.addAll(attrs)
+    t.add(attr)
+    val made = JsShape(k, t, true)
+    if (attr == jsPlain) {
+      if (after === null) {
+        val m : Map<any, JsShape?> = {:}
+        after = m
+      }
+      after!![key] = made
+    } else {
+      if (afterOther === null) { afterOther = [] }
+      afterOther!!.add(made)
+    }
+    return made
+  }
+
+  // A copy an object may change.
+  fun owned() : JsShape {
+    val k : List<any> = []
+    k.addAll(keys)
+    val t : List<int> = []
+    t.addAll(attrs)
+    return JsShape(k, t, false)
+  }
+
+  // Without the key at `i` (an owned shape's).
+  fun removeAt(i : int) {
+    keys.removeAt(i)
+    attrs.removeAt(i)
+    places = null
+  }
+}
+
+val jsRootShape = JsShape([], [], true)
+
+// ---- Objects ----
+
+// A JavaScript object: its prototype, and its own properties by its shape. Arrays, functions,
+// errors and the other exotic objects are classes below it that answer for their own kinds of
+// property (an array's elements and length) before these.
+class JsObject(proto : JsObject?) {
+  var proto : JsObject? = proto
+  var shape : JsShape = jsRootShape
+  var slots : List<any?> = []
+  var extensible = true
+  // Its private names' values (Classes.ww), where it has any.
+  var privates : Map<any, any?>? = null
+
+  // What Object.prototype.toString and console.log call it, where nothing says otherwise.
+  view fun className() : string => "Object"
+
+  // ---- Own properties, as the plain object keeps them ----
+
+  // [[GetOwnProperty]].
+  fun getOwn(key : any) : JsDesc? {
+    val i = shape.find(key)
+    if (i < 0) { return null }
+    return descAt(i)
+  }
+
+  fun descAt(i : int) : JsDesc {
+    val a = shape.attrs[i]
+    val v = slots[i]
+    if ((a & jsAccessorBit) != 0) {
+      val acc = v as JsAccessor
+      val d = JsDesc()
+      d.getter = acc.getter
+      d.setter = acc.setter
+      d.hasGet = true
+      d.hasSet = true
+      d.enumerable = (a & jsEnumerable) != 0
+      d.configurable = (a & jsConfigurable) != 0
+      d.hasEnumerable = true
+      d.hasConfigurable = true
+      return d
+    }
+    return jsDataDesc(v, a)
+  }
+
+  // A property added at the end, where nothing of that key is (the object's own, its shape's).
+  fun addOwn(key : any, value : any?, attr : int) {
+    shape = shape.adding(key, attr)
+    slots.add(value)
+  }
+
+  // Its shape its own, to change.
+  fun ownShape() {
+    if (shape.shared) { shape = shape.owned() }
+  }
+
+  // [[DefineOwnProperty]]: ValidateAndApplyPropertyDescriptor.
+  fun defineOwn(key : any, d : JsDesc) : bool {
+    val i = shape.find(key)
+    if (i < 0) {
+      if (!extensible) { return false }
+      if (d.isAccessor()) {
+        var attr = jsAccessorBit
+        if (d.enumerable) { attr = attr | jsEnumerable }
+        if (d.configurable) { attr = attr | jsConfigurable }
+        addOwn(key, JsAccessor(d.hasGet ? d.getter : jsUndefined, d.hasSet ? d.setter : jsUndefined), attr)
+      } else {
+        var attr = 0
+        if (d.writable) { attr = attr | jsWritable }
+        if (d.enumerable) { attr = attr | jsEnumerable }
+        if (d.configurable) { attr = attr | jsConfigurable }
+        addOwn(key, d.hasValue ? d.value : jsUndefined, attr)
+      }
+      return true
+    }
+    return jsApplyDesc(this, i, d)
+  }
+
+  // [[Delete]].
+  fun deleteOwn(key : any) : bool {
+    val i = shape.find(key)
+    if (i < 0) { return true }
+    if ((shape.attrs[i] & jsConfigurable) == 0) { return false }
+    ownShape()
+    shape.removeAt(i)
+    slots.removeAt(i)
+    return true
+  }
+
+  // [[OwnPropertyKeys]]: indexes rising, then strings, then symbols, each as added.
+  fun ownKeys() : List<any> => jsOrderKeys(shape.keys, null)
+
+  // ---- Through the prototypes ----
+
+  // [[Get]].
+  fun getProp(key : any, receiver : any?) : any? {
+    val i = shape.find(key)
+    if (i >= 0) {
+      val v = slots[i]
+      if ((shape.attrs[i] & jsAccessorBit) == 0) { return v }
+      val g = (v as JsAccessor).getter
+      return g === jsUndefined ? jsUndefined : jsCall(g, receiver, [])
+    }
+    val p = proto
+    return p === null ? jsUndefined : p!!.getProp(key, receiver)
+  }
+
+  // [[Set]], OrdinarySet: false where it may not be set.
+  fun setProp(key : any, value : any?, receiver : any?) : bool {
+    val i = shape.find(key)
+    if (i >= 0) {
+      val a = shape.attrs[i]
+      if ((a & jsAccessorBit) != 0) {
+        val s = (slots[i] as JsAccessor).setter
+        if (s === jsUndefined) { return false }
+        jsCall(s, receiver, [value])
+        return true
+      }
+      if ((a & jsWritable) == 0) { return false }
+      if (receiver === this) {
+        slots[i] = value
+        return true
+      }
+      return jsSetOnReceiver(key, value, receiver)
+    }
+    val p = proto
+    if (p !== null) { return p!!.setProp(key, value, receiver) }
+    return jsSetOnReceiver(key, value, receiver)
+  }
+
+  // [[HasProperty]].
+  fun hasProp(key : any) : bool {
+    if (hasOwn(key)) { return true }
+    val p = proto
+    return p !== null and p!!.hasProp(key)
+  }
+
+  fun hasOwn(key : any) : bool => shape.find(key) >= 0
+
+  fun preventExtensions() : bool {
+    extensible = false
+    return true
+  }
+
+  // [[GetPrototypeOf]], [[SetPrototypeOf]].
+  fun getProto() : JsObject? => proto
+  fun setProto(p : JsObject?) : bool {
+    if (p === proto) { return true }
+    if (!extensible) { return false }
+    var at = p
+    while (at !== null) {
+      if (at === this) { return false }
+      at = at!!.proto
+    }
+    proto = p
+    return true
+  }
+}
+
+// The second half of OrdinarySet: the receiver given the property as its own data.
+fun jsSetOnReceiver(key : any, value : any?, receiver : any?) : bool {
+  if (!(receiver is JsObject)) { return false }
+  val r = receiver as JsObject
+  val own = r.getOwn(key)
+  if (own !== null) {
+    if (own!!.isAccessor() or !own!!.writable) { return false }
+    val d = JsDesc()
+    d.value = value
+    d.hasValue = true
+    return r.defineOwn(key, d)
+  }
+  return r.defineOwn(key, jsDataDesc(value, jsPlain))
+}
+
+// ValidateAndApplyPropertyDescriptor for the existing property at `i` of a plain object's shape.
+fun jsApplyDesc(o : JsObject, i : int, d : JsDesc) : bool {
+  val a = o.shape.attrs[i]
+  val wasAccessor = (a & jsAccessorBit) != 0
+  if ((a & jsConfigurable) == 0) {
+    if (d.hasConfigurable and d.configurable) { return false }
+    if (d.hasEnumerable and d.enumerable != ((a & jsEnumerable) != 0)) { return false }
+    if (d.isAccessor() and !wasAccessor) { return false }
+    if (d.isData() and wasAccessor) { return false }
+    if (wasAccessor) {
+      val acc = o.slots[i] as JsAccessor
+      if (d.hasGet and !jsSameValue(d.getter, acc.getter)) { return false }
+      if (d.hasSet and !jsSameValue(d.setter, acc.setter)) { return false }
+    } else if ((a & jsWritable) == 0) {
+      if (d.hasWritable and d.writable) { return false }
+      if (d.hasValue and !jsSameValue(d.value, o.slots[i])) { return false }
+    }
+  }
+  var attr = a
+  if (d.isAccessor() and !wasAccessor) {
+    attr = (a & jsConfigurable) | (a & jsEnumerable) | jsAccessorBit
+    o.ownShape()
+    o.shape.attrs[i] = attr
+    o.slots[i] = JsAccessor(jsUndefined, jsUndefined)
+  } else if (d.isData() and wasAccessor) {
+    attr = (a & jsConfigurable) | (a & jsEnumerable)
+    o.ownShape()
+    o.shape.attrs[i] = attr
+    o.slots[i] = jsUndefined
+  }
+  if ((attr & jsAccessorBit) != 0) {
+    val acc = o.slots[i] as JsAccessor
+    if (d.hasGet) { acc.getter = d.getter }
+    if (d.hasSet) { acc.setter = d.setter }
+  } else {
+    if (d.hasValue) { o.slots[i] = d.value }
+    if (d.hasWritable) { attr = d.writable ? attr | jsWritable : attr & ~jsWritable }
+  }
+  if (d.hasEnumerable) { attr = d.enumerable ? attr | jsEnumerable : attr & ~jsEnumerable }
+  if (d.hasConfigurable) { attr = d.configurable ? attr | jsConfigurable : attr & ~jsConfigurable }
+  if (attr != o.shape.attrs[i]) {
+    o.ownShape()
+    o.shape.attrs[i] = attr
+  }
+  return true
+}
+
+// An array index as a key gives it ("0" to "4294967294"), or -1.
+fun jsArrayIndex(key : any) : int {
+  if (!(key is string)) { return -1 }
+  val s = key as string
+  val n = s.size
+  if (n == 0 or n > 10) { return -1 }
+  val c0 = s[0]
+  if (c0 < '0' or c0 > '9') { return -1 }
+  if (c0 == '0') { return n == 1 ? 0 : -1 }
+  var v = 0
+  var i = 0
+  while (i < n) {
+    val c = s[i]
+    if (c < '0' or c > '9') { return -1 }
+    v = v * 10 + (c.code - 48)
+    i += 1
+  }
+  return v <= 4294967294 ? v : -1
+}
+
+// Keys in [[OwnPropertyKeys]]'s order: integer indexes rising, then the other strings, then
+// symbols, each as they came; `indexes` those an exotic object holds apart, already rising.
+fun jsOrderKeys(keys : view List<any>, indexes : List<any>?) : List<any> {
+  val out : List<any> = []
+  val ints : List<int> = []
+  for k in keys {
+    if (k is string) {
+      val i = jsArrayIndex(k)
+      if (i >= 0) { ints.add(i) }
+    }
+  }
+  if (indexes !== null) { out.addAll(indexes!!) }
+  if (ints.isNotEmpty()) {
+    ints.sort()
+    for i in ints { out.add(i.toString()) }
+  }
+  for k in keys {
+    if (k is string and jsArrayIndex(k) < 0) { out.add(k) }
+  }
+  for k in keys {
+    if (k is JsSymbol) { out.add(k) }
+  }
+  return out
+}
+
+// ---- Arrays ----
+
+// An array: its elements in a list, a hole where there is none; `length` the list's size.
+class JsArray(proto : JsObject?, items : List<any?>) : JsObject(proto) {
+  var items : List<any?> = items
+  var lengthWritable = true
+
+  override view fun className() : string => "Array"
+
+  override fun getOwn(key : any) : JsDesc? {
+    if (key == "length") { return jsDataDesc(items.size, lengthWritable ? jsWritable : 0) }
+    val i = jsArrayIndex(key)
+    if (i >= 0) {
+      if (i < items.size) {
+        val v = items[i]
+        if (v !== jsHole) { return jsDataDesc(v, jsPlain) }
+      }
+      return super.getOwn(key)
+    }
+    return super.getOwn(key)
+  }
+
+  override fun hasOwn(key : any) : bool {
+    if (key == "length") { return true }
+    val i = jsArrayIndex(key)
+    if (i >= 0 and i < items.size and items[i] !== jsHole) { return true }
+    return super.hasOwn(key)
+  }
+
+  override fun getProp(key : any, receiver : any?) : any? {
+    if (key is string) {
+      if (key == "length") { return items.size }
+      val i = jsArrayIndex(key)
+      if (i >= 0 and i < items.size) {
+        val v = items[i]
+        if (v !== jsHole) { return v }
+      }
+    }
+    return super.getProp(key, receiver)
+  }
+
+  // The element at `i`, for a[i] with a whole number.
+  fun at(i : int, receiver : any?) : any? {
+    if (i >= 0 and i < items.size) {
+      val v = items[i]
+      if (v !== jsHole) { return v }
+    }
+    return super.getProp(i.toString(), receiver)
+  }
+
+  override fun setProp(key : any, value : any?, receiver : any?) : bool {
+    if (receiver === this and key is string) {
+      if (key == "length") { return setLength(value) }
+      val i = jsArrayIndex(key)
+      if (i >= 0 and i < items.size and items[i] !== jsHole) {
+        items[i] = value
+        return true
+      }
+    }
+    return super.setProp(key, value, receiver)
+  }
+
+  // a[i] = v with a whole number.
+  fun setAt(i : int, value : any?) : bool {
+    if (i >= 0 and i < items.size and items[i] !== jsHole) {
+      items[i] = value
+      return true
+    }
+    if (i == items.size and extensible and lengthWritable and !jsIndexedProtos(proto)) {
+      items.add(value)
+      return true
+    }
+    return setProp(i.toString(), value, this)
+  }
+
+  fun setLength(value : any?) : bool {
+    val n = jsToArrayLength(value)
+    if (n == items.size) { return true }
+    if (!lengthWritable) { return false }
+    jsResize(this, n)
+    return true
+  }
+
+  override fun defineOwn(key : any, d : JsDesc) : bool {
+    if (key == "length") {
+      if (d.isAccessor()) { return false }
+      if (d.hasConfigurable and d.configurable) { return false }
+      if (d.hasEnumerable and d.enumerable) { return false }
+      if (d.hasValue) {
+        val n = jsToArrayLength(d.value)
+        if (n != items.size) {
+          if (!lengthWritable) { return false }
+          jsResize(this, n)
+        }
+      }
+      if (d.hasWritable) {
+        if (d.writable and !lengthWritable) { return false }
+        lengthWritable = d.writable
+      }
+      return true
+    }
+    val i = jsArrayIndex(key)
+    if (i >= 0) {
+      // A plain element stays in the list; any other is kept as a property, a hole in the list.
+      val plain = !d.isAccessor() and (!d.hasWritable or d.writable) and (!d.hasEnumerable or d.enumerable) and
+                  (!d.hasConfigurable or d.configurable)
+      if (i < items.size and items[i] !== jsHole) {
+        if (plain) {
+          if (d.hasValue) { items[i] = d.value }
+          return true
+        }
+        // Moved out of the list, with the attributes it had there.
+        val had = items[i]
+        items[i] = jsHole
+        super.addOwn(key, had, jsPlain)
+        return super.defineOwn(key, d)
+      }
+      if (i >= items.size and !lengthWritable) { return false }
+      if (super.hasOwn(key)) { return super.defineOwn(key, d) }
+      if (!extensible) { return false }
+      val complete = d.hasValue and d.hasWritable and d.hasEnumerable and d.hasConfigurable
+      if (plain and complete and i < items.size + 1000000) {
+        while (items.size <= i) { items.add(jsHole) }
+        items[i] = d.value
+        return true
+      }
+      if (i >= items.size) {
+        // The length grows past it: holes up to it, kept in the list as far as can be.
+        if (i < items.size + 1000000) {
+          while (items.size <= i) { items.add(jsHole) }
+        } else {
+          jsThrowRange("Invalid array length")
+        }
+      }
+      return super.defineOwn(key, d)
+    }
+    return super.defineOwn(key, d)
+  }
+
+  override fun deleteOwn(key : any) : bool {
+    if (key == "length") { return false }
+    val i = jsArrayIndex(key)
+    if (i >= 0 and i < items.size and items[i] !== jsHole) {
+      items[i] = jsHole
+      return true
+    }
+    return super.deleteOwn(key)
+  }
+
+  override fun ownKeys() : List<any> {
+    val idx : List<any> = []
+    val extra : List<int> = []
+    var i = 0
+    val n = items.size
+    while (i < n) {
+      if (items[i] !== jsHole) { idx.add(i.toString()) } else if (super.hasOwn(i.toString())) { extra.add(i) }
+      i += 1
+    }
+    if (extra.isNotEmpty()) {
+      // Elements kept as properties go among the others, by number.
+      val all : List<int> = []
+      for k in idx { all.add((k as string).toInt()) }
+      all.addAll(extra)
+      all.sort()
+      idx.clear()
+      for k in all { idx.add(k.toString()) }
+    }
+    val rest = jsOrderKeys(shape.keys, null)
+    val out : List<any> = []
+    out.addAll(idx)
+    for k in rest {
+      val at = jsArrayIndex(k)
+      if (at >= 0 and at < n) { continue }
+      out.add(k)
+    }
+    // length after the indexes, as V8 gives it.
+    var put = 0
+    while (put < out.size and out[put] is string and jsArrayIndex(out[put]) >= 0) { put += 1 }
+    out.add(put, "length")
+    return out
+  }
+}
+
+// Whether any prototype has elements of its own (where a[n] = v on a new n must look there first).
+fun jsIndexedProtos(p : JsObject?) : bool {
+  var at = p
+  while (at !== null) {
+    val o = at!!
+    if (o is JsArray) {
+      if ((o as JsArray).items.isNotEmpty()) { return true }
+    }
+    for k in o.shape.keys {
+      if (jsArrayIndex(k) >= 0) { return true }
+    }
+    if (!(o is JsArray) and o.className() != "Object" and o.className() != "Function") { return true }
+    at = o.proto
+  }
+  return false
+}
+
+// An array made shorter or longer: what is cut away goes, kept elements past it too.
+fun jsResize(a : JsArray, n : int) {
+  if (n < a.items.size) {
+    while (a.items.size > n) { a.items.removeAt(a.items.size - 1) }
+    val gone : List<any> = []
+    for k in a.shape.keys {
+      val i = jsArrayIndex(k)
+      if (i >= n) { gone.add(k) }
+    }
+    for k in gone { a.deleteOwn(k) }
+    return
+  }
+  if (n - a.items.size > 50000000) { jsThrowRange("Invalid array length") }
+  while (a.items.size < n) { a.items.add(jsHole) }
+}
+
+fun jsToArrayLength(value : any?) : int {
+  val num = jsToNumber(value)
+  val n = jsToUint32(num)
+  if (!jsSameNumber(jsToNumber(n), num)) { jsThrowRange("Invalid array length") }
+  return n
+}
+
+// ---- Functions ----
+
+// What a function's code is: called with this, its arguments, and new.target (undefined for a
+// call, the function new was given for a construct).
+type JsCode = (any?, List<any?>, any?) -> any?
+
+// A function's kind: what new may do with it, and whether it has a prototype of its own.
+val jsKindNormal = 0     // function f() {}: called or constructed, its own prototype
+val jsKindArrow = 1      // () => {}, a method, a getter: called only
+val jsKindBuiltin = 2    // a built-in, called only
+val jsKindBuiltinNew = 3 // a built-in constructor (Error, Array): makes its own objects
+val jsKindClass = 4      // a class's constructor: constructed only
+val jsKindDerived = 5    // a derived class's constructor
+val jsKindGenerator = 6  // function* (called only; its prototype the generators')
+
+// A script's text, which its functions' toString give their parts of.
+class JsSource(val text : string)
+
+class JsFunc(proto : JsObject?, val code : JsCode, val kind : int) : JsObject(proto) {
+  // Where its text is: the script's, from sourceStart to sourceEnd (null for a built-in).
+  var source : JsSource? = null
+  var sourceStart = 0
+  var sourceEnd = 0
+  // A bound function's target and what it was bound with.
+  var boundTarget : any? = null
+  // Strict: its this is given as it is; else undefined and null are the global object.
+  var strict = true
+  // The object its methods' super is looked for above.
+  var home : JsObject? = null
+  // A class constructor's fields, set on each object it makes.
+  var fields : ((any?) -> unit)? = null
+
+  override view fun className() : string => "Function"
+
+  view fun constructible() : bool => kind == jsKindNormal or kind == jsKindBuiltinNew or kind == jsKindClass or kind == jsKindDerived
+}
+
+// ---- Errors as thrown ----
+
+// A thrown JavaScript value, as WinterWolf throws it.
+class JsThrown(val value : any?) : RuntimeException(null) {
+  override fun toString() : string => "JsThrown(" + jsDebugString(value) + ")"
+}
+
+// What a JavaScript Error object is beyond a plain one: [[ErrorData]].
+class JsErrorObject(proto : JsObject?) : JsObject(proto) {
+  override view fun className() : string => "Error"
+}
+
+// The text of a value for a WinterWolf message: no calls of the script's code.
+fun jsDebugString(v : any?) : string {
+  if (v === null) { return "null" }
+  if (v is string) { return v as string }
+  if (v is JsErrorObject) {
+    val o = v as JsErrorObject
+    val m = o.getOwn("message")
+    val n = o.getProp("name", o)
+    return (n is string ? n as string : "Error") + (m !== null and m!!.value is string ? ": " + (m!!.value as string) : "")
+  }
+  if (v is JsObject) { return "[object " + (v as JsObject).className() + "]" }
+  return jsToStringPrimitive(v)
+}

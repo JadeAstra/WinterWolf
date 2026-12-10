@@ -1,0 +1,196 @@
+// JSnip's runtime: classes. A class is its constructor, a JsFunc of kind jsKindClass (or
+// jsKindDerived where it extends another), with its prototype; its instance fields a function
+// the constructor runs on each object (at once for a base class, after super() for a derived
+// one); its private names keys of their own, held in an object's privates.
+
+// A class's private name, #x: a key no other class's #x is.
+class JsPrivateName(val description : string)
+
+// A private method in an object's privates: read, never written.
+class JsPrivMethod(val f : any?)
+
+// The constructor of a class: `code` its constructor's, `hasSuper` where it extends `sup`.
+fun jsMakeClass(name : string, code : JsCode, hasSuper : bool, sup : any?, length : int, source : JsSource? = null,
+                start : int = 0, end : int = 0) : JsFunc {
+  var protoParent : JsObject? = jsRealm.objectProto
+  var ctorParent : JsObject = jsRealm.functionProto
+  if (hasSuper) {
+    if (sup === null) {
+      protoParent = null
+    } else {
+      if (!(sup is JsFunc) or !(sup as JsFunc).constructible()) { jsThrowType("Class extends value " + jsInspect(sup) + " is not a constructor or null") }
+      val pp = jsGet(sup, "prototype")
+      if (!(pp is JsObject) and pp !== null) { jsThrowType("Class extends value does not have valid prototype property " + jsInspect(pp)) }
+      protoParent = pp as JsObject?
+      ctorParent = sup as JsFunc
+    }
+  }
+  val proto = JsObject(protoParent)
+  val f = JsFunc(ctorParent, code, hasSuper ? jsKindDerived : jsKindClass)
+  f.source = source
+  f.sourceStart = start
+  f.sourceEnd = end
+  jsFuncProps(f, name, length)
+  f.defineOwn("prototype", jsDataDesc(proto, 0))
+  proto.defineOwn("constructor", jsDataDesc(f, jsWritable | jsConfigurable))
+  return f
+}
+
+fun jsClassProto(c : any?) : JsObject => (c as JsObject).getProp("prototype", c) as JsObject
+
+// A method of a class: writable, configurable, not enumerable.
+// A static class element's computed key.
+fun jsStaticKey(key : any) : any {
+  if (key == "prototype") { jsThrowType("Classes may not have a static property named 'prototype'") }
+  return key
+}
+
+fun jsDefineMethod(o : any?, key : any, f : any?) {
+  if (!(o as JsObject).defineOwn(key, jsDataDesc(f, jsWritable | jsConfigurable))) { jsThrowType("Cannot redefine property: " + jsKeyText(key)) }
+}
+
+// A function given its name from a computed key: [key], "get " + key.
+fun jsFnNameFrom(f : any?, key : any, prefix : string) : any? {
+  if (f is JsFunc) {
+    val text = key is JsSymbol ? ((key as JsSymbol).description === null ? "" : "[" + (key as JsSymbol).description!! + "]") : key is JsPrivateName ? (key as JsPrivateName).description : key as string
+    (f as JsFunc).defineOwn("name", jsDataDesc(prefix + text, jsConfigurable))
+  }
+  return f
+}
+
+fun jsSetFields(c : any?, fields : (any?) -> unit) {
+  (c as JsFunc).fields = fields
+}
+
+fun jsRunFields(c : any?, o : any?) {
+  val f = (c as JsFunc).fields
+  if (f !== null) { f!!(o) }
+}
+
+// A field: CreateDataPropertyOrThrow.
+fun jsDefineField(o : any?, key : any, v : any?) {
+  if (!(o as JsObject).defineOwn(key, jsDataDesc(v, jsPlain))) { jsThrowType("Cannot redefine property: " + jsKeyText(key)) }
+}
+
+// super(...args) in the constructor of class `c`, made for `newTarget`.
+fun jsSuperCall(c : any?, args : List<any?>, newTarget : any?) : any? {
+  val parent = (c as JsObject).getProto()
+  if (!(parent is JsFunc) or !(parent as JsFunc).constructible()) {
+    jsThrowType("Super constructor " + jsShortText(parent) + " of anonymous class is not a constructor")
+  }
+  return jsConstruct(parent as JsFunc, args, newTarget as JsFunc)
+}
+
+fun jsThisFresh(v : any?) {
+  if (v !== jsUninit) { jsThrowReference("Super constructor may only be called once") }
+}
+
+fun jsThisCheck(v : any?) : any? {
+  if (v === jsUninit) { jsThrowReference("Must call super constructor in derived class before accessing 'this' or returning from derived constructor") }
+  return v
+}
+
+// What a derived class's constructor gives: what it returns where that is an object, else this.
+fun jsDerivedReturn(v : any?, thisv : any?) : any? {
+  if (v is JsObject) { return v }
+  if (v !== jsUndefined) { jsThrowType("Derived constructors may only return object or undefined") }
+  return jsThisCheck(thisv)
+}
+
+// super.key, in a method whose home object is `home`.
+fun jsSuperGet(home : any?, key : any, thisv : any?) : any? {
+  val p = (home as JsObject).getProto()
+  if (p === null) { return jsUndefined }
+  return p!!.getProp(key, thisv)
+}
+
+// super[k] as the spec takes it: this first, then k's value, then the super base (the home
+// object's prototype, jsSuperBase), and only then k made a key; a null base is a TypeError.
+fun jsSuperBase(home : any?) : JsObject? => (home as JsObject).getProto()
+
+fun jsSuperGetFrom(base : JsObject?, key : any?, thisv : any?) : any? {
+  val k = jsToPropertyKey(key)
+  if (base === null) { jsThrowType("Cannot read properties of null (reading '" + jsKeyText(k) + "')") }
+  return base!!.getProp(k, thisv)
+}
+
+fun jsSuperPutTo(base : JsObject?, key : any?, v : any?, thisv : any?, strict : bool) : any? {
+  val k = jsToPropertyKey(key)
+  if (base === null) { jsThrowType("Cannot set properties of null (setting '" + jsKeyText(k) + "')") }
+  val ok = base!!.setProp(k, v, thisv)
+  if (!ok and strict) { jsFailedSet(thisv as JsObject?, k) }
+  return v
+}
+
+fun jsSuperSet(home : any?, key : any, v : any?, thisv : any?, strict : bool) : any? {
+  val p = (home as JsObject).getProto()
+  val ok = p === null ? jsSetOnReceiver(key, v, thisv) : p!!.setProp(key, v, thisv)
+  if (!ok and strict) { jsFailedSet(thisv as JsObject?, key) }
+  return v
+}
+
+// ---- Private names ----
+
+fun jsPrivAdd(o : any?, key : JsPrivateName, v : any?) {
+  val obj = o as JsObject
+  if (obj.privates === null) {
+    val m : Map<any, any?> = {:}
+    obj.privates = m
+  }
+  if (obj.privates!!.keys.contains(key)) { jsThrowType("Cannot initialize " + key.description + " twice on the same object") }
+  obj.privates!![key] = v
+}
+
+fun jsPrivHas(o : any?, key : JsPrivateName) : bool {
+  if (!(o is JsObject)) { jsThrowType("Cannot use 'in' operator to search for '" + key.description + "' in " + jsToString(o)) }
+  val p = (o as JsObject).privates
+  return p !== null and p!!.keys.contains(key)
+}
+
+fun jsPrivGet(o : any?, key : JsPrivateName) : any? {
+  if (o is JsObject) {
+    val p = (o as JsObject).privates
+    if (p !== null and p!!.keys.contains(key)) {
+      val v = p!![key, default = null]
+      if (v is JsPrivMethod) { return (v as JsPrivMethod).f }
+      if (v is JsAccessor) {
+        val g = (v as JsAccessor).getter
+        if (g === jsUndefined or g === null) { jsThrowType("'" + key.description + "' was defined without a getter") }
+        return jsCall(g, o, [])
+      }
+      return v
+    }
+  }
+  jsThrowType("Cannot read private member " + key.description + " from an object whose class did not declare it")
+}
+
+fun jsPrivSet(o : any?, key : JsPrivateName, v : any?) : any? {
+  if (o is JsObject) {
+    val p = (o as JsObject).privates
+    if (p !== null and p!!.keys.contains(key)) {
+      val had = p!![key, default = null]
+      if (had is JsPrivMethod) { jsThrowType("Private method is not writable") }
+      if (had is JsAccessor) {
+        val s = (had as JsAccessor).setter
+        if (s === jsUndefined or s === null) { jsThrowType("'" + key.description + "' was defined without a setter") }
+        jsCall(s, o, [v])
+        return v
+      }
+      p!![key] = v
+      return v
+    }
+  }
+  jsThrowType("Cannot write private member " + key.description + " to an object whose class did not declare it")
+}
+
+// A private getter or setter: joined with its other half where that came first.
+// A private method or accessor added to an object as its class makes it: a second time, V8's
+// TypeError about the class's private methods.
+fun jsPrivAddMethod(o : any?, key : JsPrivateName, v : any?, className : string) {
+  val obj = o as JsObject
+  val p = obj.privates
+  if (p !== null and p!!.keys.contains(key)) {
+    jsThrowType("Cannot initialize private methods of class " + (className.isEmpty() ? "anonymous" : className) + " twice on the same object")
+  }
+  jsPrivAdd(o, key, v)
+}

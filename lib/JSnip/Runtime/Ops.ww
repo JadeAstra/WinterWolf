@@ -1,0 +1,1071 @@
+// JSnip's runtime: JavaScript's conversions (ToNumber, ToString, ToPrimitive and the rest), its
+// operators, and the reading, writing and calling the translated code does.
+
+// ---- Kinds of value ----
+
+fun jsIsNumber(v : any?) : bool => v is int or v is float
+fun jsIsCallable(v : any?) : bool => v is JsFunc
+
+// A float as JavaScript has it, an int where it is whole, within 2^53 and not -0.
+fun jsNum(f : float) : any {
+  if (f >= -9007199254740992.0 and f <= 9007199254740992.0) {
+    val i = f.toInt()
+    if (i.toFloat() == f and !(i == 0 and 1.0 / f < 0.0)) { return i }
+  }
+  return f
+}
+
+fun jsToFloat(v : any?) : float => v is int ? (v as int).toFloat() : v as float
+
+fun jsTypeof(v : any?) : string {
+  if (v === jsUndefined) { return "undefined" }
+  if (v === null) { return "object" }
+  if (v is bool) { return "boolean" }
+  if (v is int or v is float) { return "number" }
+  if (v is string) { return "string" }
+  if (v is BigInt) { return "bigint" }
+  if (v is JsSymbol) { return "symbol" }
+  if (v is JsFunc) { return "function" }
+  return "object"
+}
+
+// ---- To primitives ----
+
+fun jsToPrimitive(v : any?, hint : string = "default") : any? {
+  if (!(v is JsObject)) { return v }
+  val o = v as JsObject
+  val exotic = o.getProp(jsSymToPrimitive, o)
+  if (exotic !== jsUndefined and exotic !== null) {
+    if (!(exotic is JsFunc)) { jsThrowType("Symbol.toPrimitive is not a function") }
+    val r = jsCall(exotic, o, [hint])
+    if (r is JsObject) { jsThrowType("Cannot convert object to primitive value") }
+    return r
+  }
+  val first = hint == "string" ? "toString" : "valueOf"
+  val second = hint == "string" ? "valueOf" : "toString"
+  for name in [first, second] {
+    val m = o.getProp(name, o)
+    if (m is JsFunc) {
+      val r = jsCall(m, o, [])
+      if (!(r is JsObject)) { return r }
+    }
+  }
+  jsThrowType("Cannot convert object to primitive value")
+}
+
+fun jsTruthy(v : any?) : bool {
+  if (v is bool) { return v as bool }
+  if (v === jsUndefined or v === null) { return false }
+  if (v is int) { return (v as int) != 0 }
+  if (v is float) {
+    val f = v as float
+    return f != 0.0 and !f.isNaN()
+  }
+  if (v is string) { return (v as string).isNotEmpty() }
+  if (v is BigInt) { return (v as BigInt) != BigInt.zero }
+  return true
+}
+
+// ---- To numbers ----
+
+fun jsToNumber(v : any?) : any {
+  if (v is int or v is float) { return v!! }
+  if (v === jsUndefined) { return jsNaN }
+  if (v === null) { return 0 }
+  if (v is bool) { return (v as bool) ? 1 : 0 }
+  if (v is string) { return jsStringToNumber(v as string) }
+  if (v is BigInt) { jsThrowType("Cannot convert a BigInt value to a number") }
+  if (v is JsSymbol) { jsThrowType("Cannot convert a Symbol value to a number") }
+  return jsToNumber(jsToPrimitive(v, "number"))
+}
+
+// A number or a BigInt (ToNumeric).
+fun jsToNumeric(v : any?) : any {
+  if (v is int or v is float or v is BigInt) { return v!! }
+  val p = jsToPrimitive(v, "number")
+  if (p is BigInt) { return p!! }
+  return jsToNumber(p)
+}
+
+// The characters JavaScript's StringToNumber and trim pass over.
+fun jsIsSpace(c : int) : bool {
+  if (c == 32 or (c >= 9 and c <= 13)) { return true }
+  if (c < 0xA0) { return false }
+  return c == 0xA0 or c == 0x1680 or (c >= 0x2000 and c <= 0x200A) or c == 0x2028 or c == 0x2029 or c == 0x202F or
+         c == 0x205F or c == 0x3000 or c == 0xFEFF
+}
+
+fun jsTrim(s : string, start : bool = true, end : bool = true) : string {
+  var a = 0
+  var b = s.size
+  if (start) {
+    while (a < b and jsIsSpace(s[a].code)) { a += 1 }
+  }
+  if (end) {
+    while (b > a and jsIsSpace(s[b - 1].code)) { b -= 1 }
+  }
+  return a == 0 and b == s.size ? s : s[a..<b]
+}
+
+fun jsStringToNumber(s0 : string) : any {
+  val s = jsTrim(s0)
+  val n = s.size
+  if (n == 0) { return 0 }
+  if (n > 2 and s[0] == '0') {
+    val p = s[1]
+    val radix = p == 'x' or p == 'X' ? 16 : p == 'o' or p == 'O' ? 8 : p == 'b' or p == 'B' ? 2 : 0
+    if (radix != 0) {
+      var v = 0.0
+      var i = 2
+      while (i < n) {
+        val d = s[i].digitToIntOrNull(radix)
+        if (d === null) { return jsNaN }
+        v = v * radix.toFloat() + d!!.toFloat()
+        i += 1
+      }
+      return radix == 16 and n > 15 ? jsNum(jsParseHexExact(s[2..])) : jsNum(v)
+    }
+  }
+  var i = 0
+  var negative = false
+  if (s[0] == '+' or s[0] == '-') {
+    negative = s[0] == '-'
+    i = 1
+  }
+  val rest = s[i..]
+  if (rest == "Infinity") { return negative ? float.negativeInfinity : float.positiveInfinity }
+  // Digits, a point, digits, an exponent: at least one digit before or after the point.
+  val digitsStart = i
+  while (i < n and s[i] >= '0' and s[i] <= '9') { i += 1 }
+  val whole = s[digitsStart..<i]
+  var frac = ""
+  if (i < n and s[i] == '.') {
+    i += 1
+    val f0 = i
+    while (i < n and s[i] >= '0' and s[i] <= '9') { i += 1 }
+    frac = s[f0..<i]
+  }
+  if (whole.isEmpty() and frac.isEmpty()) { return jsNaN }
+  var exp = ""
+  if (i < n and (s[i] == 'e' or s[i] == 'E')) {
+    i += 1
+    val e0 = i
+    if (i < n and (s[i] == '+' or s[i] == '-')) { i += 1 }
+    val d0 = i
+    while (i < n and s[i] >= '0' and s[i] <= '9') { i += 1 }
+    if (i == d0) { return jsNaN }
+    exp = "e" + s[e0..<i]
+  }
+  if (i != n) { return jsNaN }
+  val text = (negative ? "-" : "") + (whole.isEmpty() ? "0" : whole) + "." + (frac.isEmpty() ? "0" : frac) + exp
+  return jsNum(text.toFloat())
+}
+
+// A long hex number, rounded once as JavaScript rounds it.
+fun jsParseHexExact(digits : string) : float => BigInt.parse(digits, 16).toFloat()
+
+fun jsToIntegerOrInfinity(v : any?) : float {
+  val n = jsToNumber(v)
+  if (n is int) { return (n as int).toFloat() }
+  val f = n as float
+  if (f.isNaN()) { return 0.0 }
+  if (f.isInfinite()) { return f }
+  val t = f < 0.0 ? -((-f).floor()) : f.floor()
+  return t == 0.0 ? 0.0 : t
+}
+
+fun jsToInt32(v : any?) : int {
+  if (v is int) { return (v as int).toInt32Wrapped() }
+  val n = v is float ? v as float : jsToFloat(jsToNumber(v))
+  if (n.isNaN() or n.isInfinite()) { return 0 }
+  val t = n < 0.0 ? -((-n).floor()) : n.floor()
+  if (t > -9.0e18 and t < 9.0e18) { return t.toInt().toInt32Wrapped() }
+  var m = t % 4294967296.0
+  if (m < 0.0) { m += 4294967296.0 }
+  return m.toInt().toInt32Wrapped()
+}
+
+fun jsToUint32(v : any?) : int {
+  val i = jsToInt32(v)
+  return i < 0 ? i + 4294967296 : i
+}
+
+fun jsToUint16(v : any?) : int => jsToUint32(v) & 0xFFFF
+
+// ---- To strings ----
+
+fun jsNumberToString(v : any?) : string {
+  if (v is int) { return (v as int).toString() }
+  return (v as float).toString(javaScript = true)
+}
+
+// ToString of a value that is not an object.
+fun jsToStringPrimitive(v : any?) : string {
+  if (v is string) { return v as string }
+  if (v is int) { return (v as int).toString() }
+  if (v is float) { return (v as float).toString(javaScript = true) }
+  if (v === jsUndefined) { return "undefined" }
+  if (v === null) { return "null" }
+  if (v is bool) { return (v as bool) ? "true" : "false" }
+  if (v is BigInt) { return (v as BigInt).toString() }
+  if (v is JsSymbol) { jsThrowType("Cannot convert a Symbol value to a string") }
+  return "" + v
+}
+
+fun jsToString(v : any?) : string {
+  if (v is string) { return v as string }
+  if (v is JsObject) { return jsToString(jsToPrimitive(v, "string")) }
+  return jsToStringPrimitive(v)
+}
+
+fun jsToPropertyKey(v : any?) : any {
+  if (v is string) { return v!! }
+  if (v is int) { return (v as int).toString() }
+  if (v is JsSymbol) { return v!! }
+  if (v is JsObject) {
+    val p = jsToPrimitive(v, "string")
+    return p is JsSymbol ? p!! : jsToString(p)
+  }
+  return jsToStringPrimitive(v)
+}
+
+// ---- To objects ----
+
+fun jsToObject(v : any?) : JsObject {
+  if (v is JsObject) { return v as JsObject }
+  if (v === jsUndefined or v === null) { jsThrowType("Cannot convert undefined or null to object") }
+  return jsWrapPrimitive(v)
+}
+
+// A Number, String, Boolean, Symbol or BigInt object holding `v`.
+class JsPrimitiveObject(proto : JsObject?, val value : any?) : JsObject(proto) {
+  override view fun className() : string {
+    if (value is string) { return "String" }
+    if (value is bool) { return "Boolean" }
+    if (value is JsSymbol) { return "Symbol" }
+    if (value is BigInt) { return "BigInt" }
+    return "Number"
+  }
+
+  override fun getOwn(key : any) : JsDesc? {
+    if (value is string) {
+      val s = value as string
+      if (key == "length") { return jsDataDesc(s.utf16Size, 0) }
+      val i = jsArrayIndex(key)
+      if (i >= 0 and i < s.utf16Size) { return jsDataDesc(jsUnitString(s, i), jsEnumerable) }
+    }
+    return super.getOwn(key)
+  }
+
+  override fun hasOwn(key : any) : bool => getOwn(key) !== null
+
+  override fun getProp(key : any, receiver : any?) : any? {
+    if (value is string) {
+      val own = getOwn(key)
+      if (own !== null and !super.hasOwn(key)) { return own!!.value }
+    }
+    return super.getProp(key, receiver)
+  }
+
+  override fun defineOwn(key : any, d : JsDesc) : bool {
+    if (value is string) {
+      val s = value as string
+      val i = jsArrayIndex(key)
+      if (key == "length" or (i >= 0 and i < s.utf16Size)) {
+        val have = getOwn(key)!!
+        if (d.isAccessor() or (d.hasConfigurable and d.configurable) or (d.hasWritable and d.writable)) { return false }
+        if (d.hasEnumerable and d.enumerable != have.enumerable) { return false }
+        if (d.hasValue and !jsSameValue(d.value, have.value)) { return false }
+        return true
+      }
+    }
+    return super.defineOwn(key, d)
+  }
+
+  override fun setProp(key : any, value : any?, receiver : any?) : bool {
+    if (this.value is string and receiver === this) {
+      val s = this.value as string
+      val i = jsArrayIndex(key)
+      if (key == "length" or (i >= 0 and i < s.utf16Size)) { return false }
+    }
+    return super.setProp(key, value, receiver)
+  }
+
+  override fun deleteOwn(key : any) : bool {
+    if (value is string) {
+      val s = value as string
+      val i = jsArrayIndex(key)
+      if (key == "length" or (i >= 0 and i < s.utf16Size)) { return false }
+    }
+    return super.deleteOwn(key)
+  }
+
+  override fun ownKeys() : List<any> {
+    if (!(value is string)) { return super.ownKeys() }
+    val s = value as string
+    val idx : List<any> = []
+    var i = 0
+    while (i < s.utf16Size) {
+      idx.add(i.toString())
+      i += 1
+    }
+    val rest = super.ownKeys()
+    val out : List<any> = []
+    out.addAll(idx)
+    // Its own index keys past the string's come next, then length, then the rest.
+    for k in rest {
+      if (jsArrayIndex(k) >= 0) { out.add(k) }
+    }
+    out.add("length")
+    for k in rest {
+      if (jsArrayIndex(k) < 0) { out.add(k) }
+    }
+    return out
+  }
+}
+
+// The one UTF-16 unit of `s` at `i`, as a string.
+fun jsUnitString(s : string, i : int) : string => s.utf16Slice(i, i + 1)
+
+// ---- Arithmetic ----
+
+fun jsMixError() : nothing { jsThrowType("Cannot mix BigInt and other types, use explicit conversions") }
+
+fun jsAdd(a : any?, b : any?) : any? {
+  if (a is int and b is int) {
+    val r = (a as int) + (b as int)
+    return r > jsSafe or r < -jsSafe ? r.toFloat() : r
+  }
+  if ((a is int or a is float) and (b is int or b is float)) { return jsNum(jsToFloat(a) + jsToFloat(b)) }
+  if (a is string and b is string) { return (a as string) + (b as string) }
+  val pa = jsToPrimitive(a)
+  val pb = jsToPrimitive(b)
+  if (pa is string or pb is string) { return jsToString(pa) + jsToString(pb) }
+  val na = jsToNumeric(pa)
+  val nb = jsToNumeric(pb)
+  if (na is BigInt or nb is BigInt) {
+    if (!(na is BigInt and nb is BigInt)) { jsMixError() }
+    return (na as BigInt) + (nb as BigInt)
+  }
+  return jsAdd(na, nb)
+}
+
+fun jsSub(a : any?, b : any?) : any? {
+  if (a is int and b is int) {
+    val r = (a as int) - (b as int)
+    return r > jsSafe or r < -jsSafe ? r.toFloat() : r
+  }
+  if ((a is int or a is float) and (b is int or b is float)) { return jsNum(jsToFloat(a) - jsToFloat(b)) }
+  val na = jsToNumeric(a)
+  val nb = jsToNumeric(b)
+  if (na is BigInt or nb is BigInt) {
+    if (!(na is BigInt and nb is BigInt)) { jsMixError() }
+    return (na as BigInt) - (nb as BigInt)
+  }
+  return jsSub(na, nb)
+}
+
+fun jsMul(a : any?, b : any?) : any? {
+  if (a is int and b is int) {
+    val x = a as int
+    val y = b as int
+    if (x > -67108864 and x < 67108864 and y > -67108864 and y < 67108864) {
+      val r = x * y
+      if (r == 0 and (x < 0 or y < 0)) { return -0.0 }
+      return r
+    }
+    return jsNum(x.toFloat() * y.toFloat())
+  }
+  if ((a is int or a is float) and (b is int or b is float)) { return jsNum(jsToFloat(a) * jsToFloat(b)) }
+  val na = jsToNumeric(a)
+  val nb = jsToNumeric(b)
+  if (na is BigInt or nb is BigInt) {
+    if (!(na is BigInt and nb is BigInt)) { jsMixError() }
+    return (na as BigInt) * (nb as BigInt)
+  }
+  return jsMul(na, nb)
+}
+
+fun jsDiv(a : any?, b : any?) : any? {
+  if ((a is int or a is float) and (b is int or b is float)) { return jsNum(jsToFloat(a) / jsToFloat(b)) }
+  val na = jsToNumeric(a)
+  val nb = jsToNumeric(b)
+  if (na is BigInt or nb is BigInt) {
+    if (!(na is BigInt and nb is BigInt)) { jsMixError() }
+    if ((nb as BigInt) == BigInt.zero) { jsThrowRange("Division by zero") }
+    return (na as BigInt) / (nb as BigInt)
+  }
+  return jsDiv(na, nb)
+}
+
+fun jsMod(a : any?, b : any?) : any? {
+  if (a is int and b is int) {
+    val x = a as int
+    val y = b as int
+    if (y == 0) { return jsNaN }
+    val r = x % y
+    if (r == 0 and x < 0) { return -0.0 }
+    return r
+  }
+  if ((a is int or a is float) and (b is int or b is float)) {
+    val x = jsToFloat(a)
+    val y = jsToFloat(b)
+    if (x.isNaN() or y.isNaN() or x.isInfinite() or y == 0.0) { return jsNaN }
+    if (y.isInfinite()) { return a!! }
+    if (x == 0.0) { return a!! }
+    return jsNum(x % y)
+  }
+  val na = jsToNumeric(a)
+  val nb = jsToNumeric(b)
+  if (na is BigInt or nb is BigInt) {
+    if (!(na is BigInt and nb is BigInt)) { jsMixError() }
+    if ((nb as BigInt) == BigInt.zero) { jsThrowRange("Division by zero") }
+    return (na as BigInt) % (nb as BigInt)
+  }
+  return jsMod(na, nb)
+}
+
+fun jsPow(a : any?, b : any?) : any? {
+  if ((a is int or a is float) and (b is int or b is float)) { return jsNum(jsPowFloat(jsToFloat(a), jsToFloat(b))) }
+  val na = jsToNumeric(a)
+  val nb = jsToNumeric(b)
+  if (na is BigInt or nb is BigInt) {
+    if (!(na is BigInt and nb is BigInt)) { jsMixError() }
+    val e = nb as BigInt
+    if (e < 0) { jsThrowRange("Exponent must be positive") }
+    return (na as BigInt).pow(e.toInt())
+  }
+  return jsPow(na, nb)
+}
+
+// Number::exponentiate: as pow, but for 1 and -1 to an infinite or NaN power, which are NaN.
+fun jsPowFloat(x : float, y : float) : float {
+  if (y.isNaN()) { return jsNaN }
+  if (y == 0.0) { return 1.0 }
+  if ((x == 1.0 or x == -1.0) and y.isInfinite()) { return jsNaN }
+  return jsToFloat(Math.pow(x, y))
+}
+
+fun jsNeg(a : any?) : any? {
+  if (a is int) {
+    val x = a as int
+    return x == 0 ? -0.0 : -x
+  }
+  if (a is float) { return jsNum(-(a as float)) }
+  val n = jsToNumeric(a)
+  if (n is BigInt) { return -(n as BigInt) }
+  return jsNeg(n)
+}
+
+fun jsPlus(a : any?) : any => jsToNumber(a)
+
+fun jsBitNot(a : any?) : any? {
+  val n = jsToNumeric(a)
+  if (n is BigInt) { return -(n as BigInt) - BigInt.of(1) }
+  return (~jsToInt32(n)).toInt32Wrapped()
+}
+
+fun jsInc(a : any?) : any? {
+  if (a is int) {
+    val r = (a as int) + 1
+    return r > jsSafe ? r.toFloat() : r
+  }
+  val n = jsToNumeric(a)
+  if (n is BigInt) { return (n as BigInt) + BigInt.of(1) }
+  return jsAdd(n, 1)
+}
+
+fun jsDec(a : any?) : any? {
+  if (a is int) {
+    val r = (a as int) - 1
+    return r < -jsSafe ? r.toFloat() : r
+  }
+  val n = jsToNumeric(a)
+  if (n is BigInt) { return (n as BigInt) - BigInt.of(1) }
+  return jsSub(n, 1)
+}
+
+// ---- Bits ----
+
+fun jsBitOp(a : any?, b : any?, op : int) : any? {
+  val na = jsToNumeric(a)
+  val nb = jsToNumeric(b)
+  if (na is BigInt or nb is BigInt) {
+    if (!(na is BigInt and nb is BigInt)) { jsMixError() }
+    val x = na as BigInt
+    val y = nb as BigInt
+    return when (op) {
+      0 -> x & y
+      1 -> x | y
+      2 -> x ^ y
+      3 -> x << y.toInt()
+      4 -> x >> y.toInt()
+      else -> jsThrowType("BigInts have no unsigned right shift, use >> instead")
+    }
+  }
+  val x = jsToInt32(na)
+  return when (op) {
+    0 -> x & jsToInt32(nb)
+    1 -> x | jsToInt32(nb)
+    2 -> x ^ jsToInt32(nb)
+    3 -> (x << (jsToUint32(nb) & 31)).toInt32Wrapped()
+    4 -> x >> (jsToUint32(nb) & 31)
+    else -> jsToUint32(x) >> (jsToUint32(nb) & 31)
+  }
+}
+
+fun jsBitAnd(a : any?, b : any?) : any? => a is int and b is int ? (a as int).toInt32Wrapped() & (b as int).toInt32Wrapped() : jsBitOp(a, b, 0)
+fun jsBitOr(a : any?, b : any?) : any? => a is int and b is int ? (a as int).toInt32Wrapped() | (b as int).toInt32Wrapped() : jsBitOp(a, b, 1)
+fun jsBitXor(a : any?, b : any?) : any? => a is int and b is int ? (a as int).toInt32Wrapped() ^ (b as int).toInt32Wrapped() : jsBitOp(a, b, 2)
+fun jsShl(a : any?, b : any?) : any? => jsBitOp(a, b, 3)
+fun jsShr(a : any?, b : any?) : any? => jsBitOp(a, b, 4)
+fun jsUshr(a : any?, b : any?) : any? => jsBitOp(a, b, 5)
+
+// ---- Comparing ----
+
+// Two strings by their UTF-16 units, as JavaScript orders them.
+fun jsCompareStrings(a : string, b : string) : int {
+  val n = Math.min(a.size, b.size)
+  var i = 0
+  while (i < n) {
+    val x = a[i].code
+    val y = b[i].code
+    if (x != y) {
+      if (x < 0xD800 and y < 0xD800) { return x < y ? -1 : 1 }
+      val ux = jsFirstUnit(x)
+      val uy = jsFirstUnit(y)
+      if (ux != uy) { return ux < uy ? -1 : 1 }
+      val lx = jsSecondUnit(x)
+      val ly = jsSecondUnit(y)
+      if (lx != ly) { return lx < ly ? -1 : 1 }
+    }
+    i += 1
+  }
+  return a.size == b.size ? 0 : a.size < b.size ? -1 : 1
+}
+
+// A character's first UTF-16 unit, and its second (or -1): a kept lone surrogate is its own.
+fun jsFirstUnit(c : int) : int {
+  if (c >= 0x10F800 and c <= 0x10FFFF) { return 0xD800 + (c - 0x10F800) }
+  if (c > 0xFFFF) { return 0xD800 + ((c - 0x10000) >> 10) }
+  return c
+}
+fun jsSecondUnit(c : int) : int {
+  if (c >= 0x10F800 and c <= 0x10FFFF) { return -1 }
+  if (c > 0xFFFF) { return 0xDC00 + ((c - 0x10000) & 0x3FF) }
+  return -1
+}
+
+// IsLessThan: true, false, or undefined (a NaN).
+fun jsLessThan(a : any?, b : any?, leftFirst : bool) : any? {
+  var pa : any? = null
+  var pb : any? = null
+  if (leftFirst) {
+    pa = jsToPrimitive(a, "number")
+    pb = jsToPrimitive(b, "number")
+  } else {
+    pb = jsToPrimitive(b, "number")
+    pa = jsToPrimitive(a, "number")
+  }
+  if (pa is string and pb is string) { return jsCompareStrings(pa as string, pb as string) < 0 }
+  if (pa is BigInt and pb is string) {
+    val n = jsStringToBigInt(pb as string)
+    return n === null ? jsUndefined : (pa as BigInt) < (n as BigInt)
+  }
+  if (pa is string and pb is BigInt) {
+    val n = jsStringToBigInt(pa as string)
+    return n === null ? jsUndefined : (n as BigInt) < (pb as BigInt)
+  }
+  val na = jsToNumeric(pa)
+  val nb = jsToNumeric(pb)
+  if (na is BigInt and nb is BigInt) { return (na as BigInt) < (nb as BigInt) }
+  if (na is BigInt or nb is BigInt) { return jsBigIntLess(na, nb) }
+  if (na is int and nb is int) { return (na as int) < (nb as int) }
+  val x = jsToFloat(na)
+  val y = jsToFloat(nb)
+  if (x.isNaN() or y.isNaN()) { return jsUndefined }
+  return x < y
+}
+
+// A BigInt against a number.
+fun jsBigIntLess(a : any, b : any) : any? {
+  if (a is BigInt) {
+    val y = jsToFloat(b)
+    if (y.isNaN()) { return jsUndefined }
+    if (y.isInfinite()) { return y > 0.0 }
+    return jsBigCompareFloat(a as BigInt, y) < 0
+  }
+  val x = jsToFloat(a)
+  if (x.isNaN()) { return jsUndefined }
+  if (x.isInfinite()) { return x < 0.0 }
+  return jsBigCompareFloat(b as BigInt, x) > 0
+}
+
+fun jsLt(a : any?, b : any?) : bool {
+  if (a is int and b is int) { return (a as int) < (b as int) }
+  if ((a is int or a is float) and (b is int or b is float)) { return jsToFloat(a) < jsToFloat(b) }
+  return jsLessThan(a, b, true) == true
+}
+fun jsGt(a : any?, b : any?) : bool {
+  if (a is int and b is int) { return (a as int) > (b as int) }
+  if ((a is int or a is float) and (b is int or b is float)) { return jsToFloat(a) > jsToFloat(b) }
+  return jsLessThan(b, a, false) == true
+}
+fun jsLe(a : any?, b : any?) : bool {
+  if (a is int and b is int) { return (a as int) <= (b as int) }
+  if ((a is int or a is float) and (b is int or b is float)) { return jsToFloat(a) <= jsToFloat(b) }
+  val r = jsLessThan(b, a, false)
+  return r == false
+}
+fun jsGe(a : any?, b : any?) : bool {
+  if (a is int and b is int) { return (a as int) >= (b as int) }
+  if ((a is int or a is float) and (b is int or b is float)) { return jsToFloat(a) >= jsToFloat(b) }
+  val r = jsLessThan(a, b, true)
+  return r == false
+}
+
+fun jsStringToBigInt(s0 : string) : BigInt? {
+  val s = jsTrim(s0)
+  if (s.isEmpty()) { return BigInt.of(0) }
+  var radix = 10
+  var digits = s
+  if (s.size > 2 and s[0] == '0') {
+    val p = s[1]
+    radix = p == 'x' or p == 'X' ? 16 : p == 'o' or p == 'O' ? 8 : p == 'b' or p == 'B' ? 2 : 10
+    if (radix != 10) { digits = s[2..] }
+  }
+  var negative = false
+  if (radix == 10 and (digits[0] == '+' or digits[0] == '-')) {
+    negative = digits[0] == '-'
+    digits = digits[1..]
+  }
+  if (digits.isEmpty()) { return null }
+  for c in digits {
+    if (c.digitToIntOrNull(radix) === null) { return null }
+  }
+  val v = BigInt.parse(digits, radix)
+  return negative ? -v : v
+}
+
+// ---- Equality ----
+
+fun jsSameNumber(a : any, b : any) : bool {
+  if (a is int and b is int) { return (a as int) == (b as int) }
+  val x = jsToFloat(a)
+  val y = jsToFloat(b)
+  if (x.isNaN()) { return y.isNaN() }
+  return x == y and (x != 0.0 or 1.0 / x == 1.0 / y)
+}
+
+// ===.
+fun jsStrictEquals(a : any?, b : any?) : bool {
+  if (a is int and b is int) { return (a as int) == (b as int) }
+  if ((a is int or a is float) and (b is int or b is float)) { return jsToFloat(a) == jsToFloat(b) }
+  if (a is string and b is string) { return (a as string) == (b as string) }
+  if (a is BigInt and b is BigInt) { return (a as BigInt) == (b as BigInt) }
+  if (a is bool and b is bool) { return (a as bool) == (b as bool) }
+  return a === b
+}
+
+// Object.is.
+fun jsSameValue(a : any?, b : any?) : bool {
+  if ((a is int or a is float) and (b is int or b is float)) { return jsSameNumber(a!!, b!!) }
+  return jsStrictEquals(a, b)
+}
+
+fun jsSameValueZero(a : any?, b : any?) : bool {
+  if ((a is int or a is float) and (b is int or b is float)) {
+    val x = jsToFloat(a)
+    val y = jsToFloat(b)
+    return x == y or (x.isNaN() and y.isNaN())
+  }
+  return jsStrictEquals(a, b)
+}
+
+// ==.
+fun jsLooseEquals(a : any?, b : any?) : bool {
+  if (a is int and b is int) { return (a as int) == (b as int) }
+  val nullishA = a === null or a === jsUndefined
+  val nullishB = b === null or b === jsUndefined
+  if (nullishA or nullishB) { return nullishA and nullishB }
+  if (jsTypeof(a) == jsTypeof(b) and !(a is JsObject and b is JsFunc) and !(a is JsFunc and b is JsObject)) { return jsStrictEquals(a, b) }
+  if (a is JsObject and b is JsObject) { return a === b }
+  if (jsIsNumber(a) and b is string) { return jsStrictEquals(a, jsStringToNumber(b as string)) }
+  if (a is string and jsIsNumber(b)) { return jsStrictEquals(jsStringToNumber(a as string), b) }
+  if (a is BigInt and b is string) {
+    val n = jsStringToBigInt(b as string)
+    return n !== null and (a as BigInt) == n!!
+  }
+  if (a is string and b is BigInt) { return jsLooseEquals(b, a) }
+  if (a is bool) { return jsLooseEquals((a as bool) ? 1 : 0, b) }
+  if (b is bool) { return jsLooseEquals(a, (b as bool) ? 1 : 0) }
+  if (!(a is JsObject) and b is JsObject) { return jsLooseEquals(a, jsToPrimitive(b)) }
+  if (a is JsObject and !(b is JsObject)) { return jsLooseEquals(jsToPrimitive(a), b) }
+  if (a is BigInt and jsIsNumber(b)) {
+    val y = jsToFloat(b)
+    return !y.isNaN() and !y.isInfinite() and jsBigCompareFloat(a as BigInt, y) == 0
+  }
+  if (jsIsNumber(a) and b is BigInt) { return jsLooseEquals(b, a) }
+  return false
+}
+
+// ---- Reading and writing properties ----
+
+// The prototype a primitive's properties are found on.
+fun jsProtoOfPrimitive(v : any?, key : any) : JsObject {
+  if (v is string) { return jsRealm.stringProto }
+  if (v is int or v is float) { return jsRealm.numberProto }
+  if (v is bool) { return jsRealm.booleanProto }
+  if (v is JsSymbol) { return jsRealm.symbolProto }
+  if (v is BigInt) { return jsRealm.bigintProto }
+  if (key === jsSymIterator) { jsThrowType((v === null ? "object null" : "undefined") + " is not iterable (cannot read property Symbol(Symbol.iterator))") }
+  val k = key is JsSymbol ? (key as JsSymbol).toString() : key as string
+  jsThrowType("Cannot read properties of " + jsToStringPrimitive(v) + " (reading '" + k + "')")
+}
+
+// o.key, key a property key.
+fun jsGet(o : any?, key : any) : any? {
+  if (o is JsObject) { return (o as JsObject).getProp(key, o) }
+  if (o is string) {
+    val s = o as string
+    if (key == "length") { return s.utf16Size }
+    val i = jsArrayIndex(key)
+    if (i >= 0 and i < s.utf16Size) { return jsUnitString(s, i) }
+  }
+  return jsProtoOfPrimitive(o, key).getProp(key, o)
+}
+
+// o[k], k any value.
+fun jsGetElem(o : any?, k : any?) : any? {
+  if (k is int) {
+    if (o is JsArray) { return (o as JsArray).at(k as int, o) }
+    if (o is string) {
+      val s = o as string
+      val i = k as int
+      if (i >= 0 and i < s.utf16Size) { return jsUnitString(s, i) }
+    }
+  }
+  if (o === jsUndefined or o === null) {
+    // (An object key is not made a property key first, as V8 has it and ECMA-262: its
+    // toString is not called, and the message names no key.)
+    if (k is JsObject) { jsThrowType("Cannot read properties of " + jsToStringPrimitive(o)) }
+    jsProtoOfPrimitive(o, jsToPropertyKey(k))
+  }
+  return jsGet(o, jsToPropertyKey(k))
+}
+
+fun jsKeyText(key : any) : string => key is JsSymbol ? (key as JsSymbol).toString() : key as string
+
+// o.key = v; `strict` code is told where it may not.
+fun jsSet(o : any?, key : any, v : any?, strict : bool) : any? {
+  if (o is JsObject) {
+    val obj = o as JsObject
+    if (!obj.setProp(key, v, obj) and strict) { jsFailedSet(obj, key) }
+    return v
+  }
+  if (o === jsUndefined or o === null) {
+    jsThrowType("Cannot set properties of " + jsToStringPrimitive(o) + " (setting '" + jsKeyText(key) + "')")
+  }
+  val ok = jsProtoOfPrimitive(o, key).setProp(key, v, o)
+  if (strict and !ok) { jsFailedSet(null, key) }
+  if (strict and ok and !(o is JsObject)) {
+    jsThrowType("Cannot create property '" + jsKeyText(key) + "' on " + jsTypeof(o) + " '" + jsToStringPrimitive(o) + "'")
+  }
+  return v
+}
+
+fun jsFailedSet(o : JsObject?, key : any) : nothing {
+  if (o !== null and !o!!.hasProp(key) and !o!!.extensible) {
+    jsThrowType("Cannot add property " + jsKeyText(key) + ", object is not extensible")
+  }
+  if (o !== null) {
+    val d = jsFindProperty(o!!, key)
+    if (d !== null and d!!.isAccessor() and d!!.setter === jsUndefined) {
+      jsThrowType("Cannot set property " + jsKeyText(key) + " of " + jsObjectText(o!!) + " which has only a getter")
+    }
+  }
+  jsThrowType("Cannot assign to read only property '" + jsKeyText(key) + "' of " + (o === null ? "object" : jsTypeof(o) + " '" + jsObjectText(o!!) + "'"))
+}
+
+// How V8 names an object in a message: #<Object>, [object Array], the function's own text.
+// What a function's toString gives: its text in the script, or for a built-in or bound one
+// "function name() { [native code] }".
+fun jsFuncText(f : JsFunc) : string {
+  if (f.source !== null) { return f.source!!.text[f.sourceStart..<f.sourceEnd] }
+  return "function " + (f.boundTarget === null ? jsFuncName(f) : "") + "() { [native code] }"
+}
+
+fun jsObjectText(o : JsObject) : string {
+  if (o is JsArray) { return "[object Array]" }
+  if (o is JsFunc) { return jsFuncText(o as JsFunc) }
+  val c = o.getProp("constructor", o)
+  if (c is JsFunc) {
+    val n = (c as JsFunc).getOwn("name")
+    if (n !== null and n!!.value is string and (n!!.value as string).isNotEmpty()) { return "#<" + (n!!.value as string) + ">" }
+  }
+  return "#<Object>"
+}
+
+// The property `key` of `o` or of a prototype: its descriptor.
+fun jsFindProperty(o : JsObject, key : any) : JsDesc? {
+  var at : JsObject? = o
+  while (at !== null) {
+    val d = at!!.getOwn(key)
+    if (d !== null) { return d }
+    at = at!!.getProto()
+  }
+  return null
+}
+
+fun jsSetElem(o : any?, k : any?, v : any?, strict : bool) : any? {
+  if (o is JsArray and k is int) {
+    if (!(o as JsArray).setAt(k as int, v) and strict) { jsFailedSet(o as JsArray, (k as int).toString()) }
+    return v
+  }
+  if (o === jsUndefined or o === null) {
+    if (k is JsObject) { jsThrowType("Cannot set properties of " + jsToStringPrimitive(o)) }
+    jsThrowType("Cannot set properties of " + jsToStringPrimitive(o) + " (setting '" + jsKeyText(jsToPropertyKey(k)) + "')")
+  }
+  return jsSet(o, jsToPropertyKey(k), v, strict)
+}
+
+fun jsDelete(o : any?, key : any, strict : bool) : bool {
+  if (o === jsUndefined or o === null) {
+    jsThrowType("Cannot convert undefined or null to object")
+  }
+  val obj = jsToObject(o)
+  val ok = obj.deleteOwn(key)
+  if (!ok and strict) { jsThrowType("Cannot delete property '" + jsKeyText(key) + "' of " + jsObjectText(obj)) }
+  return ok
+}
+
+fun jsDeleteElem(o : any?, k : any?, strict : bool) : bool {
+  if (o === jsUndefined or o === null) { jsThrowType("Cannot convert undefined or null to object") }
+  return jsDelete(o, jsToPropertyKey(k), strict)
+}
+
+// key in o.
+fun jsIn(k : any?, o : any?) : bool {
+  if (!(o is JsObject)) {
+    jsThrowType("Cannot use 'in' operator to search for '" + (k is JsSymbol ? (k as JsSymbol).toString() : jsToString(k)) + "' in " +
+                jsToStringPrimitive(o))
+  }
+  return (o as JsObject).hasProp(jsToPropertyKey(k))
+}
+
+// v instanceof F.
+fun jsInstanceOf(v : any?, f : any?) : bool {
+  if (!(f is JsObject)) { jsThrowType("Right-hand side of 'instanceof' is not an object") }
+  val fo = f as JsObject
+  val h = fo.getProp(jsSymHasInstance, fo)
+  if (h !== jsUndefined and h !== null) { return jsTruthy(jsCall(h, fo, [v])) }
+  if (!(f is JsFunc)) { jsThrowType("Right-hand side of 'instanceof' is not callable") }
+  return jsOrdinaryHasInstance(f as JsFunc, v)
+}
+
+fun jsOrdinaryHasInstance(f : JsFunc, v : any?) : bool {
+  if (f.boundTarget !== null) { return jsInstanceOf(v, f.boundTarget) }
+  if (!(v is JsObject)) { return false }
+  val p = f.getProp("prototype", f)
+  if (!(p is JsObject)) { jsThrowType("Function has non-object prototype '" + jsToString(p) + "' in instanceof check") }
+  var at = (v as JsObject).getProto()
+  while (at !== null) {
+    if (at === p) { return true }
+    at = at!!.getProto()
+  }
+  return false
+}
+
+// ---- Calls ----
+
+fun jsArg(a : List<any?>, i : int) : any? => i < a.size ? a[i] : jsUndefined
+
+// The arguments from `i` on, as an array (a rest parameter).
+fun jsRest(a : List<any?>, i : int) : JsArray {
+  val items : List<any?> = []
+  var k = i
+  while (k < a.size) {
+    items.add(a[k])
+    k += 1
+  }
+  return jsNewArray(items)
+}
+
+// f(args), `what` the callee as written, for the message where it is not a function.
+fun jsCall(f : any?, thisArg : any?, args : List<any?>) : any? {
+  if (f is JsFunc) {
+    val fn = f as JsFunc
+    if (fn.kind == jsKindClass or fn.kind == jsKindDerived) { jsThrowType("Class constructor " + jsFuncName(fn) + " cannot be invoked without 'new'") }
+    return fn.code(thisArg, args, jsUndefined)
+  }
+  jsThrowType(jsShortText(f) + " is not a function")
+}
+
+fun jsCallNamed(f : any?, thisArg : any?, args : List<any?>, what : string) : any? {
+  if (f is JsFunc) {
+    val fn = f as JsFunc
+    if (fn.kind == jsKindClass or fn.kind == jsKindDerived) { jsThrowType("Class constructor " + jsFuncName(fn) + " cannot be invoked without 'new'") }
+    return fn.code(thisArg, args, jsUndefined)
+  }
+  jsThrowType(what + " is not a function")
+}
+
+// o.key(args).
+fun jsCallMethod(o : any?, key : any, args : List<any?>, what : string) : any? {
+  val f = o is JsObject ? (o as JsObject).getProp(key, o) : jsGet(o, key)
+  return jsCallNamed(f, o, args, what)
+}
+
+// o.key and o[k] as a call's callee, found before its arguments are worked out.
+fun jsMethodOf(o : any?, key : any) : any? => o is JsObject ? (o as JsObject).getProp(key, o) : jsGet(o, key)
+fun jsMethodElem(o : any?, k : any?) : any? {
+  if (o === jsUndefined or o === null) { return jsGetElem(o, k) }
+  return jsGet(o, jsToPropertyKey(k))
+}
+
+fun jsCallMethodElem(o : any?, k : any?, args : List<any?>, what : string) : any? {
+  if (o === jsUndefined or o === null) { return jsGetElem(o, k) }
+  val f = jsGet(o, jsToPropertyKey(k))
+  return jsCallNamed(f, o, args, what)
+}
+
+// new F(args).
+fun jsNew(f : any?, args : List<any?>, what : string) : any? {
+  if (!(f is JsFunc) or !(f as JsFunc).constructible()) { jsThrowType(what + " is not a constructor") }
+  return jsConstruct(f as JsFunc, args, f as JsFunc)
+}
+
+fun jsConstruct(f : JsFunc, args : List<any?>, newTarget : JsFunc) : any? {
+  if (f.boundTarget !== null) {
+    // Its own code puts the bound arguments first, then constructs the target.
+    val t = f.boundTarget as JsFunc
+    return f.code(jsUndefined, args, newTarget === f ? t : newTarget)
+  }
+  if (f.kind == jsKindBuiltinNew or f.kind == jsKindDerived) { return f.code(jsUndefined, args, newTarget) }
+  val obj = JsObject(jsProtoFrom(newTarget, jsRealm.objectProto))
+  val made = f.code(obj, args, newTarget)
+  return made is JsObject ? made : obj
+}
+
+// The prototype an object made for `newTarget` takes: its prototype property, or `otherwise`.
+fun jsProtoFrom(newTarget : any?, otherwise : JsObject) : JsObject {
+  if (newTarget is JsObject) {
+    val p = (newTarget as JsObject).getProp("prototype", newTarget)
+    if (p is JsObject) { return p as JsObject }
+  }
+  return otherwise
+}
+
+// A function's name, as its own name property gives it.
+fun jsFuncName(f : JsFunc) : string {
+  val d = f.getOwn("name")
+  return d !== null and d!!.value is string ? d!!.value as string : ""
+}
+
+// A value as V8 shows it in a message where it is not what was wanted.
+fun jsShortText(v : any?) : string {
+  if (v is string) { return "\"" + (v as string) + "\"" }
+  if (v is JsFunc) { return jsFuncName(v as JsFunc) }
+  if (v is JsArray) { return "[object Array]" }
+  if (v is JsObject) { return jsObjectText(v as JsObject) }
+  if (v is JsSymbol) { return (v as JsSymbol).toString() }
+  return jsToStringPrimitive(v)
+}
+
+// this, in a function that is not strict: undefined and null the global object, a primitive
+// its object.
+fun jsSloppyThis(t : any?) : any? {
+  if (t === jsUndefined or t === null) { return jsRealm.global }
+  if (t is JsObject) { return t }
+  return jsToObject(t)
+}
+
+// ---- Variables ----
+
+// A let, const or class read where it may be in its dead zone.
+fun jsInit(v : any?, name : string) : any? {
+  if (v === jsUninit) { jsThrowReference("Cannot access '" + name + "' before initialization") }
+  return v
+}
+
+fun jsConstAssign() : nothing { jsThrowType("Assignment to constant variable.") }
+
+// A variable of the script's top level: a property of the global object, kept in a cell that
+// the code reads at once.
+class JsCell(var v : any?)
+
+// A let, const or class of the script's top level, where code made at run time may look for it
+// by name (Translate.ww, globalLex).
+class JsLexCell(v : any?, val constant : bool) : JsCell(v)
+
+fun jsGlobalLex(name : string, constant : bool) : JsLexCell {
+  val c = JsLexCell(jsUninit, constant)
+  jsRealm.globalLex[name] = c
+  return c
+}
+
+// A name no declaration in reach gives: the global object's property, or a ReferenceError.
+fun jsGlobalGet(name : string) : any? {
+  if (jsRealm.globalLex.isNotEmpty()) {
+    val c = jsRealm.globalLex[name, default = null]
+    if (c !== null) { return jsInit(c!!.v, name) }
+  }
+  val g = jsRealm.global
+  val i = g.shape.find(name)
+  if (i >= 0 and (g.shape.attrs[i] & jsAccessorBit) == 0) {
+    val v = g.slots[i]
+    return v is JsCell ? (v as JsCell).v : v
+  }
+  if (!g.hasProp(name)) { jsThrowReference(name + " is not defined") }
+  return g.getProp(name, g)
+}
+
+fun jsGlobalTypeof(name : string) : string {
+  if (jsRealm.globalLex.isNotEmpty()) {
+    val c = jsRealm.globalLex[name, default = null]
+    if (c !== null) { return jsTypeof(jsInit(c!!.v, name)) }
+  }
+  val g = jsRealm.global
+  if (!g.hasProp(name)) { return "undefined" }
+  return jsTypeof(jsGlobalGet(name))
+}
+
+// Whether a global name resolves: a script's let, const or class, or the global object's.
+fun jsGlobalHas(name : string) : bool =>
+  (jsRealm.globalLex.isNotEmpty() and jsRealm.globalLex[name, default = null] !== null) or jsRealm.global.hasProp(name)
+
+// `had`: in strict code, whether the name resolved before the value was worked out.
+fun jsGlobalSet(name : string, v : any?, strict : bool, had : bool = true) : any? {
+  if (!had) { jsThrowReference(name + " is not defined") }
+  if (jsRealm.globalLex.isNotEmpty()) {
+    val c = jsRealm.globalLex[name, default = null]
+    if (c !== null) {
+      jsInit(c!!.v, name)
+      if (c!!.constant) { jsConstAssign() }
+      c!!.v = v
+      return v
+    }
+  }
+  val g = jsRealm.global
+  val i = g.shape.find(name)
+  if (i >= 0 and (g.shape.attrs[i] & jsAccessorBit) == 0) {
+    val s = g.slots[i]
+    if (s is JsCell) {
+      (s as JsCell).v = v
+      return v
+    }
+  }
+  if (strict and !g.hasProp(name)) { jsThrowReference(name + " is not defined") }
+  jsSet(g, name, v, strict)
+  return v
+}
+
+// A BigInt against a finite float: below, the same, or above.
+fun jsBigCompareFloat(a : BigInt, y : float) : int {
+  val f = y.floor()
+  val c = a.compareTo(BigInt.of(f))
+  if (c != 0) { return c }
+  return y > f ? -1 : 0
+}
+
+fun jsWrapPrimitive(v : any?) : JsObject => JsPrimitiveObject(jsProtoOfPrimitive(v, "valueOf"), v)

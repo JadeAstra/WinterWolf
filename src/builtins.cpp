@@ -529,6 +529,7 @@ void registerGlobals(VM& vm) {
     vm.defineNative("__traceText", 2, 2, [](VM& vm, int, Value* args) -> Value { return vm.traceText(args[0], args[1].truthy()); });
     // The calls under way in Snippy files, for Snippy's tracebacks (VM::snippyFrames).
     vm.defineNative("__snippyFrames", 0, 0, [](VM& vm, int, Value*) -> Value { return vm.snippyFrames(); });
+    vm.defineNative("__jsnipFrames", 0, 0, [](VM& vm, int, Value*) -> Value { return vm.jsnipFrames(); });
     vm.defineNative("__snippyDepth", 0, 0, [](VM& vm, int, Value*) -> Value { return Value::integer(vm.snippyDepth()); });
     // In a sandbox, the name it was given ("program" unless given; the sandbox plan, part 4).
     vm.defineNative("__programName", 0, 0, [](VM& vm, int, Value*) -> Value {

@@ -1,0 +1,27 @@
+// What console.log writes of values.
+console.log("s", 1, -0, 1.5, 10n, true, null, undefined, Symbol("x"), NaN);
+console.log(["s", 1, -0, 1.5, 10n, true, null, undefined, Symbol("x"), NaN]);
+console.log({ s: "it's", d: 'say "hi"', both: `'"`, nl: "a\nb", t: "\t", u: "é", e: "" });
+console.log([function f() {}, () => {}, function () {}, Math.max, class A {}]);
+console.log({ a: { b: { c: { d: { e: 1 } } } }, arr: [[[[1]]]] });
+const circ = { name: "c" };
+circ.self = circ;
+circ.list = [circ];
+console.log(circ);
+console.log([undefined, null], [ , 1], [1, , , 4], { "key-dash": 1, valid_id: 2, $d: 3, 1: 4 });
+console.log({ f: function () {}, g() {}, h: () => 1 });
+console.log(new Error("boom").message, [new Number(5), new String("s"), new Boolean(false), Object(Symbol("q"))]);
+const long = {};
+for (let i = 0; i < 30; i++) long["key" + i] = i;
+console.log(long);
+console.log({ text: "a long string ".repeat(10) });
+console.log([["nested", "array", "of", "strings"], ["another", "row", "of", "words", "here"]]);
+console.log([1.5, 22.25, 333.125, 4, 55, 666, 7777, 88888, 9, 10]);
+console.log(["a", "bb", "ccc", "dddd", "eeeee", "f", "g"]);
+console.log(Math, JSON);
+console.log([{}, []], {}, [], [[]], [{ a: [] }]);
+console.log(Object.create(null), Object.create({ inherited: 1 }));
+const getter = { get g() { return 1; }, set s(v) {}, get gs() { return 2; }, set gs(v) {} };
+console.log(getter);
+console.log("%o and %O", { a: [1, { b: 2 }] }, { a: [1, { b: 2 }] });
+console.log("%j", { j: 1 });

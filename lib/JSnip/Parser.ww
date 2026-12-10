@@ -11,8 +11,12 @@
 // The tree of a program's source; a JsSyntaxError where it is not JSnip. A module (`module`) is
 // strict and may import and export; CommonJS code (`commonjs`) may return at its top, as a
 // function's body.
-fun jsParse(source : string, file : string = "<unknown>", module : bool = false, commonjs : bool = false) : JsProgram throws JsSyntaxError =>
-  JsParser(source, file, module, commonjs).parseProgram()
+// `evalFlags`, for a direct eval's code, what the code around it allows: 1 new.target, 2 super.x,
+// 4 super(), 8 no `arguments` (a class field's value or a static block), 16 in parameters, 32
+// strict (the caller's code is), 64 in a function's parameters (not an arrow's).
+fun jsParse(source : string, file : string = "<unknown>", module : bool = false, commonjs : bool = false,
+            evalFlags : int = 0, privates : view List<string> = []) : JsProgram throws JsSyntaxError =>
+  JsParser(source, file, module, commonjs, evalFlags, privates).parseProgram()
 
 // Where a node begins.
 internal class JsMark(val start : int, val line : int, val col : int)
@@ -79,7 +83,7 @@ class JsParser {
   internal var awaitAt = -1
   internal var awaitNameAt = -1
 
-  fun init(source : string, file : string, module : bool, commonjs : bool) {
+  fun init(source : string, file : string, module : bool, commonjs : bool, evalFlags : int = 0, privates : view List<string> = []) {
     src = source
     this.module = module
     this.commonjs = commonjs
@@ -90,6 +94,17 @@ class JsParser {
     ctx.strict = module
     ctx.awaitKeyword = module
     ctx.returnAllowed = commonjs
+    ctx.newTarget = (evalFlags & 1) != 0
+    ctx.superProperty = (evalFlags & 2) != 0
+    ctx.superCall = (evalFlags & 4) != 0
+    ctx.noArguments = (evalFlags & 8) != 0
+    if ((evalFlags & 32) != 0) { ctx.strict = true }
+    // A direct eval's code in a class: the private names of the classes around it.
+    if (privates.isNotEmpty()) {
+      val p = JsPrivateNames(null)
+      for n in privates { p.declared[n] = "field" }
+      early.privates = p
+    }
   }
 
   // ---- Tokens ----
@@ -172,6 +187,11 @@ class JsParser {
   internal fun semicolon() throws JsSyntaxError {
     if (eat(";")) { return }
     if (isPunct("}") or lx.kind == JsTokenKind.End or lx.newlineBefore) { return }
+    // `await 1` where await is a name (a script, a function not async): said as V8 says it.
+    val e = lx.lastEnd
+    if (e >= 5 and lx.src[(e - 5)..<e] == "await" and (e == 5 or !(lx.src[e - 6].isIdContinue() or lx.src[e - 6] == '$'))) {
+      throw error("await is only valid in async functions and the top level bodies of modules", e - 5)
+    }
     throw unexpected()
   }
 
