@@ -1,0 +1,76 @@
+// Weak references and cleaners (for JSnip's WeakRef and FinalizationRegistry): a WeakReference
+// does not keep its value alive, and a Cleaner's action runs on the event loop once what it
+// watches has been collected.
+class Box(val n : int)
+
+// Made in a function of their own, so that nothing of the caller's holds the Box.
+fun weakToFresh(n : int) : WeakReference<Box> => WeakReference(Box(n))
+
+// Kept alive by something else: still there after a collection.
+val kept = Box(1)
+val toKept = WeakReference(kept)
+Program.collectGarbage()
+println(toKept.get()?.n, toKept.value === kept)   // expect: 1 true
+
+// Nothing else keeps it: gone after a collection.
+val toGone = weakToFresh(2)
+Program.collectGarbage()
+println(toGone.get())   // expect: null
+
+// Cleared by hand; and a value no collector frees, simply kept.
+val cleared = WeakReference(kept)
+cleared.clear()
+val number = WeakReference(42)
+Program.collectGarbage()
+println(cleared.get(), number.get(), toKept.get() != null)   // expect: null 42 true
+
+// Many at once, half of them kept.
+val boxes : List<Box> = []
+val refs : List<WeakReference<Box>> = []
+for (i in 0..<1000) {
+  val b = Box(i)
+  if (i % 2 == 0) { boxes.add(b) }
+  refs.add(WeakReference(b))
+}
+Program.collectGarbage()
+println(refs.count { it.get() != null }, refs.filter { it.get() != null }.all { it.get()!!.n % 2 == 0 })   // expect: 500 true
+
+// A Cleaner: its action runs on the event loop once what it watches is collected, with what was
+// registered beside it.
+val heard : List<string> = []
+val cleaner = Cleaner<string> { held -> heard.add(held) }
+fun watchFresh(name : string) : Cleanable => cleaner.register(Box(0), name)
+watchFresh("first")
+watchFresh("second")
+val cancelled = watchFresh("cancelled")
+println(cancelled.cancel(), cancelled.cancel())   // expect: true false
+val stillHere = Box(9)
+cleaner.register(stillHere, "kept")
+Program.collectGarbage()
+println(heard)   // expect: []
+EventLoop.run()
+heard.sort()
+println(heard, stillHere.n)   // expect: ["first", "second"] 9
+
+// What a Cleaner cannot watch.
+val anyCleaner = Cleaner<any> { held -> }
+for (attempt in [{ cleaner.register(5, "five") }, { anyCleaner.register(stillHere, stillHere) }]) {
+  try {
+    attempt()
+    println("watched")
+  } catch (e : IllegalArgumentException) {
+    println(e.message)
+  }
+}
+// expect: a Cleaner watches an object the collector can free, not int
+// expect: what a Cleaner keeps for an object cannot be the object itself, or it is never collected
+
+// In a sandbox: the action runs in the sandbox it was registered in.
+Sandbox.run {
+  val inside = Cleaner<int> { n -> println("cleaned in the sandbox:", n, Instant.now().epochSeconds < 1000000000) }
+  fun watch() { inside.register(Box(0), 7) }
+  watch()
+  Program.collectGarbage()
+  EventLoop.run()
+}
+// expect: cleaned in the sandbox: 7 true

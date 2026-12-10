@@ -404,3 +404,23 @@ compile error.
 `toString()`, `equals(other)`, `hashCode()`, `compareTo(other)`, and the scope functions `let`, `also`,
 `apply`, `run`, `takeIf` and `takeUnless`. A function has `invoke(...)`, so that
 `callback?.invoke(x)` calls one that may be `null`.
+
+## Weak references and cleaners
+
+A `WeakReference(value)` does not keep its value alive: `get()` (or `value`) gives it while
+something else keeps it, and `null` once the collector has freed it or `clear()` was called. A
+`Cleaner<H> { held -> ... }` runs its action on the event loop once an object it watches has been
+freed: `register(target, held)` watches `target` and gives a `Cleanable`, whose `cancel()` calls it
+off (until the action has run, even after the target is gone). What is registered beside an
+object is kept alive until then, so it may not hold the object itself, or the object is never
+freed. When the collector runs is its own business: they are for caches and for tidying up after
+what was forgotten, not for what a program must do. JSnip's `WeakRef` and `FinalizationRegistry`
+are made on them.
+
+```ww
+val cache = WeakReference(picture)
+val again = cache.get() ?: load()
+
+val handles = Cleaner<FileHandle> { handle -> handle.close() }
+handles.register(reader, reader.handle)
+```

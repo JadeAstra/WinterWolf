@@ -10220,6 +10220,7 @@ void VM::collectGarbage() {
     for (const auto& handed : scriptHandles) markValue(handed.second.value);
     for (const Value& task : loopTasks_) markValue(task);
     for (const Value& task : microtasks_) markValue(task);
+    for (const auto& [id, cleanup] : cleanups_) markValue(cleanup.job);  // its target is not marked: src/weak.cpp
     for (const Timer& timer : timers_) markValue(timer.task);
     for (const auto& [id, bell] : bells_) markValue(bell.job);
     for (const Value& global : globals_) markValue(global);
@@ -10269,6 +10270,8 @@ void VM::collectGarbage() {
         for (auto it = extras_.begin(); it != extras_.end();)
             it = it->first->marked || it->first->immortal ? std::next(it) : extras_.erase(it);
     }
+    // What only weak references and cleaners reach: let go of (src/weak.cpp).
+    sweepWeak();
     // A failed job nothing asked about, now nothing can (8.7a): its error is reported on the
     // event loop, where WinterWolf code may run.
     for (auto it = unaskedFailures.begin(); it != unaskedFailures.end();) {

@@ -1,0 +1,73 @@
+// ---- Weak references and cleaners ----
+// What the collector does not count as keeping a value alive (src/weak.cpp): a WeakReference
+// gives its value while something else keeps it, and null once it has been collected; a Cleaner
+// runs a job on the event loop once an object it watches has been. JSnip's WeakRef and
+// FinalizationRegistry are made on them.
+//
+//   val cache = WeakReference(bigPicture)
+//   ...
+//   val picture = cache.get() ?: load()                  // still there, or made again
+//
+//   val files = Cleaner<FileHandle> { handle -> handle.close() }
+//   files.register(reader, reader.handle)                // closed once the reader is collected
+//
+// When the collector runs is its own business: a value nothing else keeps may stay for a long
+// time, and a job may run late, or not at all where the program ends first. Neither is for what
+// a program must do; they are for caches and for tidying up after what was forgotten.
+
+// A reference to `value` that does not keep it alive (Kotlin/Native's and Java's WeakReference).
+// A value that is not an object the collector frees (an int, a bool) is simply kept.
+class WeakReference<T> {
+  private val handle : any
+
+  fun init(value : T) {
+    this.handle = __weak.ref(value)
+  }
+
+  // The value, or null once it has been collected or cleared.
+  view fun get() : T? => __weak.get(handle) as T?
+  // The same as get().
+  val value : T?
+    get() => __weak.get(handle) as T?
+
+  // Lets go of the value: get() gives null from now on.
+  fun clear() {
+    __weak.clear(handle)
+  }
+}
+
+// Runs `action` with what was registered beside an object once the collector has freed that
+// object, on the event loop, under the sandbox it was registered in (JavaScript's
+// FinalizationRegistry). What is registered beside it is kept alive until then, as `action` is,
+// so neither may hold the object itself: one that does keeps it from ever being collected.
+class Cleaner<H> {
+  private val action : (H) -> unit
+
+  fun init(action : (H) -> unit) {
+    this.action = action
+  }
+
+  // Watches `target`: once it is collected, action(held) runs. `target` is an object the
+  // collector can free (not an int, a bool or a string in the program's text: an
+  // IllegalArgumentException), and not `held` itself.
+  fun register(target : any, held : H) : Cleanable {
+    if (held === target) { throw IllegalArgumentException("what a Cleaner keeps for an object cannot be the object itself, or it is never collected") }
+    val run = action
+    return Cleanable(__weak.register(target, { run(held) }))
+  }
+}
+
+// A registration with a Cleaner.
+class Cleanable(private val id : int) {
+  // Calls it off: the action does not run. Whether it was still waiting.
+  fun cancel() : bool => __weak.unregister(id)
+}
+
+external object __weak {
+  fun ref(value : any?) : any
+  fun get(handle : any) : any?
+  fun clear(handle : any)
+  fun register(target : any, job : () -> unit) : int
+  fun unregister(id : int) : bool
+  fun waiting() : int
+}

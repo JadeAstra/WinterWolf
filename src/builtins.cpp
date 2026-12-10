@@ -1651,6 +1651,7 @@ void registerBuiltins(VM& vm) {
     registerGrid(vm);
     registerRegex(vm);
     registerTimeZones(vm);
+    registerWeak(vm);
     registerXml(vm);
     registerBits(vm);
     registerPicture(vm);

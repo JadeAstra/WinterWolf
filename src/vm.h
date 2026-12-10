@@ -1277,6 +1277,24 @@ public:
     // job held weakly, so that one nothing can ask any more is reported once it is collected, and
     // the others as the program ends. `unaskedDeliver` reports one (__unaskedFailed: to
     // Program.onUncaughtError, or as an error nobody caught).
+    // Weak references and cleaners (src/weak.cpp): a WeakReference's handle and its value, which
+    // the collector does not mark, cleared where nothing else reached it; a Cleaner's target, not
+    // marked either, and its job, marked, posted to the loop once the target was not reached.
+    struct WeakEntry {
+        Obj* handle;
+        Value target;
+    };
+    struct CleanupEntry {
+        Value target;
+        Value job;
+        std::shared_ptr<Host> host;
+        bool due = false;  // its target collected, its job posted (it runs only if still listed then)
+    };
+    std::unordered_map<int64_t, WeakEntry> weakRefs_;
+    std::unordered_map<int64_t, CleanupEntry> cleanups_;
+    int64_t nextWeakId_ = 1;
+    void sweepWeak();
+    void runCleanup(int64_t id);
     std::unordered_map<Obj*, Value> unaskedFailures;
     std::vector<Value> freedFailures;  // their jobs collected, to be reported on the event loop
     Value unaskedDeliver = Value::null();
@@ -2142,6 +2160,7 @@ void registerBits(VM& vm);     // bits_api.cpp: what BitReader, HuffmanTable, in
 void registerXml(VM& vm);      // xml_scan.cpp: what Xml.scan is built on (M9/M10)
 void registerRegex(VM& vm);    // regex_api.cpp: what Regex is built on (N5, M8)
 void registerTimeZones(VM& vm);  // timezone.cpp: the zone database, for TimeZone
+void registerWeak(VM& vm);       // weak.cpp: what WeakReference and Cleaner are built on
 void registerForeign(VM& vm);  // foreign.cpp: Library, Memory and Foreign (M8)
 void releaseForeignCallbacks(VM& vm);  // foreign.cpp: frees the ForeignCallback slots a VM taken apart holds
 void registerWorkers(VM& vm);  // worker.cpp: isolated workers
