@@ -8,7 +8,8 @@
 # Nothing here comes from another math library: pi by Machin's formula, logarithms and powers
 # by decimal's own ln and exp (correctly rounded at the precision set), arctangents by their
 # series.
-from decimal import Decimal, getcontext
+import math
+from decimal import Decimal, getcontext, localcontext
 from fractions import Fraction
 from math import factorial
 
@@ -102,6 +103,78 @@ def zeta(s):
         total += frac_to_decimal(B[2 * j] / factorial(2 * j) * rising) / Decimal(n) ** (s + 2 * j - 1)
         rising *= (s + 2 * j - 1) * (s + 2 * j)
     return total
+
+
+def gamma_dec(x):
+    """Gamma(x) for x > 0, to some 2^-290 of it: Gamma(z) / x (x + 1) ... (z - 1), z = x + n >= 60,
+    ln Gamma(z) by Stirling's series to its 40th term (under 10^-89 there)."""
+    with localcontext() as c:
+        c.prec = 140
+        z, product = Decimal(x), Decimal(1)
+        while z < 60:
+            product *= z
+            z += 1
+        lg = (z - Decimal("0.5")) * z.ln() - z + (2 * PI).ln() / 2
+        for k in range(1, 41):
+            lg += frac_to_decimal(B[2 * k]) / (2 * k * (2 * k - 1) * z ** (2 * k - 1))
+        return lg.exp() / product
+
+
+def solve(a, b):
+    """a v = b by Gauss's elimination with the largest pivot (decimal)."""
+    n = len(b)
+    m = [row[:] + [b[i]] for i, row in enumerate(a)]
+    for col in range(n):
+        p = max(range(col, n), key=lambda r: abs(m[r][col]))
+        m[col], m[p] = m[p], m[col]
+        for r in range(col + 1, n):
+            f = m[r][col] / m[col][col]
+            for k in range(col, n + 1):
+                m[r][k] -= f * m[col][k]
+    v = [Decimal(0)] * n
+    for r in range(n - 1, -1, -1):
+        v[r] = (m[r][n] - sum(m[r][k] * v[k] for k in range(r + 1, n))) / m[r][r]
+    return v
+
+
+GAMMA_PIECES, GAMMA_DEGREE, GAMMA_BASES = 16, 11, (1, 6, 11, 16, 21, 26)
+
+
+def gamma_pieces(base):
+    """Gamma(base + t) for t in [0, 1] in 16 pieces, each a polynomial of degree 11 in u = t - c,
+    c the piece's middle, through Gamma at 12 Chebyshev points of the piece. Checked here: within
+    2^-66 of Gamma at 64 points a piece, its first four coefficients in two doubles and the
+    others in one, as fmath.cpp uses them."""
+    out = []
+    with localcontext() as ctx:
+        ctx.prec = 140
+        n = GAMMA_DEGREE + 1
+        h = Decimal(1) / (2 * GAMMA_PIECES)
+        nodes = [(PI * (2 * j + 1) / (2 * n)) for j in range(n)]
+        cosines = []
+        for t in nodes:  # cos by its series, to the context's precision
+            term, total, k = Decimal(1), Decimal(1), 0
+            while abs(term) > Decimal(10) ** -150:
+                k += 2
+                term *= -t * t / (k * (k - 1))
+                total += term
+            cosines.append(total)
+        worst = Decimal(0)
+        for i in range(GAMMA_PIECES):
+            c = (Decimal(i) + Decimal("0.5")) / GAMMA_PIECES
+            vs = cosines  # v = u / h in [-1, 1]
+            values = [gamma_dec(base + c + h * v) for v in vs]
+            b = solve([[v ** k for k in range(n)] for v in vs], values)
+            coeffs = [b[k] / h ** k for k in range(n)]
+            pairs = [dd(a) if k <= 3 else (float(a), 0.0) for k, a in enumerate(coeffs)]
+            for j in range(64):
+                u = h * (2 * Decimal(j) / 63 - 1)
+                p = sum((Decimal(hi) + Decimal(lo)) * u ** k for k, (hi, lo) in enumerate(pairs))
+                g = gamma_dec(base + c + u)
+                worst = max(worst, abs((p - g) / g))
+            out.append(pairs)
+        assert worst < Decimal(2) ** -66, worst
+    return out, worst
 
 
 def main():
@@ -231,6 +304,40 @@ def main():
     w("static constexpr double kZetaLessOneOverK[28] = {")
     for k in range(2, 30):
         w("    %s," % hexd((zeta(k) - 1) / k))
+    w("};")
+    tables = [gamma_pieces(b) for b in GAMMA_BASES]
+    worst = max(t[1] for t in tables)
+    w("// Gamma(b + t) for b = %s and t in [0, 1], each in %d pieces: piece i, for t from i/%d to" % (", ".join(map(str, GAMMA_BASES)), GAMMA_PIECES, GAMMA_PIECES))
+    w("// (i + 1)/%d, the coefficients of a polynomial in u = t - (i + 1/2)/%d (the first four in two" % (GAMMA_PIECES, GAMMA_PIECES))
+    w("// doubles, the others' .lo 0), within 2^%.1f of it (checked at 64 points a piece)." % float(math.log2(worst)))
+    w("static constexpr DD kGammaPieces[%d][%d][%d] = {" % (len(GAMMA_BASES), GAMMA_PIECES, GAMMA_DEGREE + 1))
+    for pieces, _ in tables:
+        w("    {")
+        for pairs in pieces:
+            w("        {" + ", ".join("{%s, %s}" % (hi.hex(), lo.hex()) for hi, lo in pairs) + "},")
+        w("    },")
+    w("};")
+    w("// sin(pi j/64) and cos(pi j/64), j = 0 .. 16, for sin(pi x).")
+    sines, cosines = [], []
+    for j in range(17):
+        a = PI * j / 64
+        term, s, c, k = a, a, Decimal(1), 1
+        cterm = Decimal(1)
+        while abs(term) > Decimal(10) ** -200 or abs(cterm) > Decimal(10) ** -200:
+            cterm *= -a * a / ((2 * k - 1) * (2 * k))
+            term *= -a * a / ((2 * k) * (2 * k + 1))
+            s += term
+            c += cterm
+            k += 1
+        sines.append(s)
+        cosines.append(c)
+    w("static constexpr DD kSinPiTable[17] = {")
+    for v in sines:
+        w("    %s," % ddtext(v))
+    w("};")
+    w("static constexpr DD kCosPiTable[17] = {")
+    for v in cosines:
+        w("    %s," % ddtext(v))
     w("};")
 
     print("\n".join(out))

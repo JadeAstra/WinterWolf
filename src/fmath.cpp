@@ -1096,6 +1096,8 @@ DD sinPiDD(double x) {
 // Ziv's way: Gamma(x) worked out first with less care, its error bounded (under 2^-62 of it),
 // and kept where both ends of that bound round to the same float, as all but about one in a
 // hundred do; the rest go the long way above. Either way the answer is the nearest float.
+// Between -20 and 20 by a table of polynomials and Gamma(x + 1) = x Gamma(x) (gammaSmall);
+// past them by Stirling's series and e^ (gammaQuick), with sin(pi x) below 0.
 
 // ln Gamma(s) for s >= 10 by Stirling's series, within 2^-70 of it: the first term left out
 // (k = 15) is under 2^-73, and those after the first in w = 1/s^2 <= 1/100 in doubles.
@@ -1139,40 +1141,97 @@ DD gammaQuick(DD x, int& m) {
     return product.hi == 1.0 && product.lo == 0.0 ? e : div(e, product);
 }
 
-// sin t (cosine false) or cos t for |t| <= pi/4 in two doubles, within 2^-66 of it: their series
-// in z = t^2, the terms past z^2 (sin) or z^3 (cos), under 2^-14 of it, in doubles.
-DD sinOrCosQuick(DD t, bool cosine) {
-    const DD z = mul(t, t);
-    double tail = 0.0;
-    if (cosine) {
-        for (int j = 12; j >= 4; j--) tail = ((j & 1) ? -kInvFactorial[2 * j] : kInvFactorial[2 * j]) + z.hi * tail;
-        DD p = {tail, 0.0};
-        p = add(mul(p, z), neg(kInvFactorialDD[6]));
-        p = add(mul(p, z), kInvFactorialDD[4]);
-        p = add(mul(p, z), neg(kInvFactorialDD[2]));
-        return add(mul(p, z), kInvFactorialDD[0]);
-    }
-    for (int j = 11; j >= 3; j--) tail = ((j & 1) ? -kInvFactorial[2 * j + 1] : kInvFactorial[2 * j + 1]) + z.hi * tail;
-    DD p = {tail, 0.0};
-    p = add(mul(p, z), kInvFactorialDD[5]);
-    p = add(mul(p, z), neg(kInvFactorialDD[3]));
-    p = add(mul(p, z), kInvFactorialDD[1]);
-    return mul(t, p);
-}
-
-// sin(pi x) as sinPiDD, within 2^-65 of it.
+// sin(pi x) as sinPiDD, within 2^-65 of it: x mod 2 less the nearest half (r0, exact, at most
+// 1/4), less the nearest j/64 (r, exact, at most 1/128), so sin(pi r0) and cos(pi r0) are
+// sin(pi j/64) and cos(pi j/64) from kSinPiTable and kCosPiTable with sin(pi r) and cos(pi r),
+// whose series to z^4 (z = (pi r)^2 <= 2^-10.7, what is left under 2^-75) past their first terms
+// (under 2^-11 of them) are in doubles.
 DD sinPiQuick(double x) {
     const double y = std::fmod(absOf(x), 2.0);
     const double n = nearestInt(2.0 * y);
-    const DD t = mulD(kPi, y - 0.5 * n);
-    DD v;
-    switch (static_cast<int>(n)) {
-        case 1: v = sinOrCosQuick(t, true); break;
-        case 2: v = neg(sinOrCosQuick(t, false)); break;
-        case 3: v = neg(sinOrCosQuick(t, true)); break;
-        default: v = sinOrCosQuick(t, false); break;
-    }
+    const double r0 = y - 0.5 * n;
+    const double dj = nearestInt(r0 * 64.0);
+    const double r = r0 - dj / 64.0;
+    const int j = static_cast<int>(dj < 0.0 ? -dj : dj);
+    const DD sj = dj < 0.0 ? neg(kSinPiTable[j]) : kSinPiTable[j];
+    const DD cj = kCosPiTable[j];
+    const DD p = mulD(kPi, r);
+    const double z = p.hi * p.hi;
+    const DD sr = addD(p, p.hi * z * (-1.0 / 6.0 + z * (1.0 / 120.0 + z * (-1.0 / 5040.0 + z * (1.0 / 362880.0)))));
+    DD z2 = twoProd(p.hi, p.hi);
+    z2.lo += 2.0 * p.hi * p.lo;  // (pi r)^2 to past 2^-100 of it
+    const DD cr = addD(add({1.0, 0.0}, {-0.5 * z2.hi, -0.5 * z2.lo}), z * z * (1.0 / 24.0 + z * (-1.0 / 720.0 + z * (1.0 / 40320.0))));
+    const bool cosine = n == 1.0 || n == 3.0;
+    DD v = cosine ? add(mul(cj, cr), neg(mul(sj, sr))) : (j == 0 ? sr : add(mul(sj, cr), mul(cj, sr)));
+    if (n == 2.0 || n == 3.0) v = neg(v);
     return x < 0.0 ? neg(v) : v;
+}
+
+// Gamma(b + t) for 0 <= t <= 1 (t in two doubles), b 1, 6, 11, 16, 21 or 26 (base 0 to 5), within
+// 2^-65 of it: the polynomial of t's sixteenth (kGammaPieces, within 2^-66), its terms past u^3
+// (under 2^-12 of it) in doubles, and for b = 1 past u^2.
+DD gammaPiece(int base, DD t) {
+    int i = static_cast<int>(t.hi * 16.0);
+    if (i > 15) i = 15;
+    const DD* a = kGammaPieces[base][i];
+    DD u = twoSum(t.hi, -(i + 0.5) / 16.0);
+    u = quickTwoSum(u.hi, u.lo + t.lo);
+    const double v = u.hi;
+    double tail = a[11].hi;
+    for (int k = 10; k >= 4; k--) tail = a[k].hi + v * tail;
+    DD q;
+    if (base == 0) {  // Gamma(1 + t) changes slowly enough that u^3's term (under 2^-15) can be a double
+        q = addD(a[2], v * (a[3].hi + v * tail));
+    } else {
+        q = addD(a[3], v * tail);
+        q = add(mulD(q, v), a[2]);
+    }
+    q = add(mulD(q, v), a[1]);
+    q = add(mulD(q, v), a[0]);
+    return addD(q, (a[1].hi + 2.0 * a[2].hi * v) * u.lo);  // what u.lo adds, to first order
+}
+
+// The product of x + k for k from `from` to `to` (each exact in a double: the caller sees to it),
+// as two doubles: two products of every other factor side by side, as each step waits on the last.
+DD factors(double x, int from, int to) {
+    if (from == to) return {x + from, 0.0};
+    DD a = {x + from, 0.0};
+    DD b = {x + (from + 1), 0.0};
+    int k = from + 2;
+    for (; k + 1 <= to; k += 2) {
+        a = mulD(a, x + k);
+        b = mulD(b, x + (k + 1));
+    }
+    if (k <= to) a = mulD(a, x + k);
+    return mul(a, b);
+}
+
+// Gamma(x) for 1 <= x < 32, x not whole, within 2^-64 of it: from Gamma(b + t) for b 1, 6, ...,
+// 26 and Gamma(x + 1) = x Gamma(x), at most 5 factors x - k, each exact (at most x in size).
+DD gammaAboveOne(double x) {
+    const int m = static_cast<int>(x);
+    const int base = m < 26 ? (m - 1) / 5 : 5;
+    const int steps = m - 1 - 5 * base;  // Gamma(x) = (x - 1) ... (x - steps) Gamma(b + x - m)
+    const DD g = gammaPiece(base, {x - m, 0.0});
+    return steps == 0 ? g : mul(g, factors(x, -steps, -1));
+}
+
+// Gamma(x) for -31 < x < 31, x not whole and |x| at least 2^-60, within 2^-64 of it, by
+// gammaAboveOne and Gamma(x + 1) = x Gamma(x): the factors x + k (x < -1) are exact, as each is
+// at most x in size; between -1 and 0, x + 1 is kept in two doubles. From -16 down, by
+// Gamma(x) Gamma(1 - x) = pi / sin(pi x), 1 - x exact there (in the same binade as x).
+DD gammaSmall(double x) {
+    if (x >= 1.0) return gammaAboveOne(x);
+    if (x > 0.0) return div(gammaPiece(0, {x, 0.0}), {x, 0.0});
+    if (x > -1.0) {  // Gamma(x) = Gamma(x + 2) / (x (x + 1))
+        const DD t = twoSum(1.0, x);
+        return div(gammaPiece(0, t), mulD(t, x));
+    }
+    if (x > -16.0) {
+        const int n = static_cast<int>(-std::floor(x));  // Gamma(x) = Gamma(x + n + 1) / (x (x + 1) ... (x + n))
+        return div(gammaPiece(0, {x + n, 0.0}), factors(x, 0, n));
+    }
+    return div(kPi, mul(sinPiQuick(x), gammaAboveOne(1.0 - x)));
 }
 
 // Whether v (v.hi the nearest float to v.hi + v.lo, not 0), within bound times |v| of the true
@@ -1217,6 +1276,11 @@ double gamma(double x) {
     if (x > 0.0 && x <= 23.0 && isWhole(x)) return kFactorial[static_cast<int>(x) - 1];
     if (absOf(x) < 0x1p-60) return 1.0 / x;  // 1/x - gamma + ...: the rest under 2^-60 of it
     if (x > 171.7) return kInf;
+    if (x > -31.0 && x < 31.0) {
+        // Most calls: no logarithm or exponential (2^-64 of error at most, tried against 2^-61).
+        const DD q = gammaSmall(x);
+        if (roundsSurely(q, 0x1p-61)) return q.hi;
+    }
     int m;
     if (x > 0.0) {
         // The quick way first: under 2^-62 of error (2^-64.8 the most measured), tried against
