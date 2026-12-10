@@ -1319,6 +1319,16 @@ public:
     std::string compiledMain;
     std::vector<std::string> compiledLibraries;
 
+    // The data files `ww build` packed (Program.resource): each by its name in the folder
+    // `resources` beside the main file ('/' between folders), sorted, and its bytes. Packed, the
+    // program reads them from here alone, none where the folder was missing; not packed (a
+    // program run from its source), from the folder as it is.
+    struct Resource {
+        std::string name, data;
+    };
+    bool resourcesPacked = false;
+    std::vector<Resource> resources;
+
     // Every function's run code made that is not made yet: before a parallel section, whose
     // cores share the functions and must not make one's run code while another runs it.
     void translateAll();

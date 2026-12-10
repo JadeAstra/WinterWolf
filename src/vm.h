@@ -1069,6 +1069,9 @@ public:
     std::ostream* errorOutput;  // printError's, and Program.errors'
     std::istream* input;
     std::vector<std::string> scriptArgs;
+    // Where a program not built reads its data files from (Program.resource): the folder
+    // `resources` beside its main file, as `ww <file>` found it; empty where there is none to read.
+    std::string resourceFolder;
     // The compiler session the program was compiled by, kept for Compiler.compile (null where
     // the program was read from a bytecode file or built into an executable, until its first
     // Compiler.compile makes one again from the sources it carries, which ownedSession keeps).

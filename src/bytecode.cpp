@@ -1656,7 +1656,7 @@ void FunctionProto::noteLibrary() {
 namespace {
 
 const char kMagic[4] = {'A', 'S', 'T', 'R'};
-const uint8_t kFormatVersion = 36;  // 36: a function's result type (FunctionProto::resultType, 2026-12-04); 35: a program's sources for Compiler.compile (2026-11-21); 34: private names (2026-11-20); 33: JumpIfNotClass (2026-11-13)
+const uint8_t kFormatVersion = 37;  // 37: the data files `ww build` packs (Program::resources, 2026-12-10); 36: a function's result type (FunctionProto::resultType, 2026-12-04); 35: a program's sources for Compiler.compile (2026-11-21); 34: private names (2026-11-20); 33: JumpIfNotClass (2026-11-13)
 const int kMaxProtoNesting = 200;
 
 enum ConstantTag : uint8_t { TagInt = 0, TagFloat = 1, TagString = 2, TagChar = 3, TagByte = 4, TagPrivateName = 5 };
@@ -2261,6 +2261,12 @@ void writeProgram(const Program& program, std::ostream& out) {
     w.str(program.compiledMain);
     w.u32(static_cast<uint32_t>(program.compiledLibraries.size()));
     for (const std::string& library : program.compiledLibraries) w.str(library);
+    w.u8(program.resourcesPacked ? 1 : 0);
+    w.u32(static_cast<uint32_t>(program.resources.size()));
+    for (const Program::Resource& resource : program.resources) {
+        w.str(resource.name);
+        w.str(resource.data);
+    }
 }
 
 bool looksLikeBytecode(const std::string& data) {
@@ -2308,6 +2314,16 @@ void readProgram(Program& program, VM& vm, std::shared_ptr<const std::string> im
     program.compiledMain = r.str();
     const uint32_t libraries = r.count(4);
     for (uint32_t i = 0; i < libraries; i++) program.compiledLibraries.push_back(r.str());
+    const uint8_t packed = r.u8();
+    if (packed > 1) r.corrupt();
+    program.resourcesPacked = packed == 1;
+    const uint32_t resources = r.count(8);
+    for (uint32_t i = 0; i < resources; i++) {
+        Program::Resource resource;
+        resource.name = r.str();
+        resource.data = r.str();
+        program.resources.push_back(std::move(resource));
+    }
 
     for (FunctionProto* module : program.modules) {
         if (module->arity != 0 || !module->upvalues.empty())

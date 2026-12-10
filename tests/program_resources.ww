@@ -1,0 +1,105 @@
+// Program.resource: the data files of the folder `resources` beside the main file, read from the
+// folder as it is while the program runs from its source, and packed by `ww build` into an
+// executable or a .wwc, which then reads them from itself with the folder gone. The builds are
+// ww's to make: run by a built program, or as one this test started, it says what they would.
+
+// Beside this test there is no folder resources: none, and nothing by any name.
+println(Program.resourceNames, Program.resource("icon.svg"), Program.resourceText("a/b.txt"))   // expect: [] null null
+
+// A name that could reach outside the folder.
+for (name in ["", "/icon.svg", "icon.svg/", "a//b", ".", "./icon.svg", "../secret", "lang/../../x", "lang\\de.lang", "C:x", "C:/x"]) {
+  try {
+    Program.resource(name)
+    println("read '$name'")
+  } catch (e : IllegalArgumentException) {
+    println(e.message!!.startsWith("'$name' is not a data file's name"))
+  }
+}
+// expect: true
+// expect: true
+// expect: true
+// expect: true
+// expect: true
+// expect: true
+// expect: true
+// expect: true
+// expect: true
+// expect: true
+// expect: true
+
+// What an app with data files reads.
+val app = "val names = Program.resourceNames\n" +
+          "println(names)\n" +
+          "println(Program.resourceText(\"lang/de.lang\"), Program.resourceText(\"lang/\u{fc}.lang\"))\n" +
+          "val bin = Program.resource(\"data.bin\")!!\n" +
+          "println(bin.size, bin[0], bin[255], Program.resource(\"empty\")!!.size)\n" +
+          "println(Program.resource(\"LANG/de.lang\"), Program.resource(\"lang\"), Program.resource(\"missing.txt\"))\n" +
+          "println(Program.resourceText(\"latin.txt\", Charset.latin1))\n" +
+          "println(Sandbox.run { Program.resource(\"icon.svg\")?.size })\n"
+val unpacked = "[\"data.bin\", \"empty\", \"icon.svg\", \"lang/de.lang\", \"lang/en.lang\", \"lang/\u{fc}.lang\", \"latin.txt\"]\nHallo Gr\u{fc}\u{df}e\n256 0 255 0\nnull null null\ncaf\u{e9}\n"
+
+val command = Process.currentCommand()
+val asChild = {"WW_RESOURCES_CHILD": "1"}
+if (Program.environment["WW_RESOURCES_CHILD"] != null) {
+} else if (command.size < 2 or FilePath(command[0]).nameWithoutExtension != "ww") {
+  println("true true true true true true")
+} else {
+  val ww = command[0]
+  val folder = FilePath.createTempDirectory("ww-resources")
+  val got : List<string> = []
+  try {
+    val source = FilePath(folder, "app")
+    FilePath(source, "resources/lang").mkdir()
+    FilePath(source, "app.ww").writeText(app)
+    FilePath(source, "resources/icon.svg").writeText("<svg/>")
+    FilePath(source, "resources/lang/de.lang").writeText("Hallo")
+    FilePath(source, "resources/lang/en.lang").writeText("Hello")
+    FilePath(source, "resources/lang/\u{fc}.lang").writeText("Gr\u{fc}\u{df}e")
+    FilePath(source, "resources/latin.txt").writeBytes(Bytes([0x63, 0x61, 0x66, 0xE9]))
+    FilePath(source, "resources/empty").writeText("")
+    val bin = Bytes(256)
+    for (i in 0..<256) { bin[i] = i.toByte() }
+    FilePath(source, "resources/data.bin").writeBytes(bin)
+
+    // From its source: the folder as it is, and nothing in a sandbox, which reads no files.
+    val fromSource = Process.run([ww, "app.ww"], directory = source, environment = asChild)
+    got.add(fromSource.output.replace("\r\n", "\n") == unpacked + "null\n" ? "true" : fromSource.output + fromSource.error)
+    // An edit seen at once.
+    FilePath(source, "resources/lang/de.lang").writeText("Moin")
+    val edited = Process.run([ww, "app.ww"], directory = source, environment = asChild)
+    got.add(edited.output.replace("\r\n", "\n") == unpacked.replace("Hallo", "Moin") + "null\n" ? "true" : edited.output + edited.error)
+    FilePath(source, "resources/lang/de.lang").writeText("Hallo")
+
+    // Built: the folder packed, then gone; run from another folder.
+    val exe = FilePath(folder, PathSyntax.system === PathSyntax.windows ? "built.exe" : "built")
+    val madeExe = Process.run([ww, "build", "app.ww", "--exe", "-o", exe.text], directory = source, environment = asChild)
+    val wwc = FilePath(folder, "built.wwc")
+    val madeWwc = Process.run([ww, "build", "app.ww", "-o", wwc.text], directory = source, environment = asChild)
+    FilePath(source, "resources").deleteRecursively()
+    val elsewhere = FilePath(folder, "elsewhere")
+    elsewhere.mkdir()
+    FilePath(elsewhere, "resources").mkdir()
+    FilePath(elsewhere, "resources/icon.svg").writeText("not this one")
+    val packed = unpacked + "6\n"
+    val ranExe = madeExe.exitCode == 0 ? Process.run([exe.text], directory = elsewhere, environment = asChild) : null
+    got.add(ranExe == null ? madeExe.error : ranExe!!.output.replace("\r\n", "\n") == packed ? "true" : ranExe!!.output + ranExe!!.error)
+    val ranWwc = madeWwc.exitCode == 0 ? Process.run([ww, wwc.text], directory = elsewhere, environment = asChild) : null
+    got.add(ranWwc == null ? madeWwc.error : ranWwc!!.output.replace("\r\n", "\n") == packed ? "true" : ranWwc!!.output + ranWwc!!.error)
+
+    // Built with no folder resources: none, and none read from beside it either.
+    FilePath(source, "app.ww").writeText("println(Program.resourceNames, Program.resource(\"icon.svg\"))\n")
+    val bare = FilePath(elsewhere, PathSyntax.system === PathSyntax.windows ? "bare.exe" : "bare")
+    val madeBare = Process.run([ww, "build", "app.ww", "--exe", "-o", bare.text], directory = source, environment = asChild)
+    val ranBare = madeBare.exitCode == 0 ? Process.run([bare.text], directory = elsewhere, environment = asChild) : null
+    got.add(ranBare == null ? madeBare.error : ranBare!!.output.trim() == "[] null" ? "true" : ranBare!!.output + ranBare!!.error)
+
+    // From its source again, the folder there now: read as it is.
+    FilePath(elsewhere, "app.ww").writeText("println(Program.resourceText(\"icon.svg\"))\n")
+    val again = Process.run([ww, FilePath(elsewhere, "app.ww").text], directory = source, environment = asChild)
+    got.add(again.output.trim() == "not this one" ? "true" : again.output + again.error)
+  } finally {
+    folder.deleteRecursively()
+  }
+  println(got.join(" "))
+}
+// expect: true true true true true true

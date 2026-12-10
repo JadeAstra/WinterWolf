@@ -561,6 +561,38 @@ void registerGlobals(VM& vm) {
         return Value::integer(static_cast<int64_t>(keptItemBytes()));
     });
 
+    // The data files `ww build` packed into the running program (Program.resource; bytecode.h,
+    // Program::resources): whether it packed them, one by its name (null where there is none),
+    // and all their names, sorted. Its own, so harmless in a sandbox.
+    vm.defineNative("__resourcesPacked", 0, 0, [](VM& vm, int, Value*) -> Value {
+        const Program* program = vm.currentProgram();
+        return Value::boolean(program != nullptr && program->resourcesPacked);
+    });
+    vm.defineNative("__resource", 1, 1, [](VM& vm, int, Value* args) -> Value {
+        const std::string name = vm.toStr(args[0], "name");
+        const Program* program = vm.currentProgram();
+        if (program == nullptr) return Value::null();
+        const auto found = std::lower_bound(program->resources.begin(), program->resources.end(), name,
+                                            [](const Program::Resource& r, const std::string& n) { return r.name < n; });
+        if (found == program->resources.end() || found->name != name) return Value::null();
+        ObjBytes* made = vm.alloc<ObjBytes>();
+        made->data.assign(found->data.begin(), found->data.end());
+        vm.account(made->data.size());
+        return Value::object(made);
+    });
+    vm.defineNative("__resourceNames", 0, 0, [](VM& vm, int, Value*) -> Value {
+        std::vector<Value> names;
+        if (const Program* program = vm.currentProgram(); program != nullptr)
+            for (const Program::Resource& r : program->resources) names.push_back(vm.str(r.name));
+        return Value::object(newList(vm, std::move(names)));
+    });
+    // Where a program not built reads them from (VM::resourceFolder); null where there is none,
+    // and in a sandbox, which reads no files.
+    vm.defineNative("__resourceFolder", 0, 0, [](VM& vm, int, Value*) -> Value {
+        if (vm.resourceFolder.empty() || vm.currentHost().isSandbox()) return Value::null();
+        return vm.str(vm.resourceFolder);
+    });
+
     // In a sandbox, those it was given (none unless given; the sandbox plan, part 4).
     vm.defineNative("__arguments", 0, 0, [](VM& vm, int, Value*) -> Value {
         std::vector<Value> items;

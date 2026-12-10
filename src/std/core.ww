@@ -89,6 +89,18 @@ inline fun assert(condition : bool, lazyMessage : () -> any?) {
   if (!condition) { throw AssertionError("${lazyMessage()}") }
 }
 
+// The parts of a data file's name (Program.resource), each a name in its folder; an
+// IllegalArgumentException where the name could reach outside the folder `resources`.
+internal fun __resourceParts(name : string) : List<string> {
+  val parts = name.split("/")
+  for (part in parts) {
+    if (part.isEmpty() or part == "." or part == ".." or part.contains("\\") or part.contains(":")) {
+      throw IllegalArgumentException("'$name' is not a data file's name: one is a path in the folder resources, with '/' between folders and no part empty, '.' or '..', and no '\\' or ':'")
+    }
+  }
+  return parts
+}
+
 // The program as it runs (D184): what it was started with, and its name.
 //
 //   if (Program.arguments.contains("--verbose")) { ... }
@@ -169,6 +181,55 @@ object Program {
   fun collectGarbage() {
     __collectGarbage()
   }
+
+  // The data file `name` the program carries, or null where it has none by that name: a file
+  // under the folder `resources` beside the program's main file, named by its path in that folder
+  // with '/' between folders ("icon.svg", "lang/de.lang"). `ww build` packs the whole folder into
+  // what it makes, an executable or a .wwc, and that program then reads its data files from
+  // itself alone, whatever is beside it where it runs; a program run from its source reads the
+  // folder as it is, so an edit to a file is seen at once. Names are matched exactly, capitals
+  // too, on Windows as well, as the packed ones are. A name that is empty, starts or ends with
+  // '/', or has a '\', a ':', an empty part, or a part '.' or '..' is an IllegalArgumentException:
+  // it could only name something outside the folder.
+  //   val icon = Program.resource("icon.svg")!!
+  //   for (name in Program.resourceNames.filter { it.startsWith("lang/") }) { ... }
+  fun resource(name : string) : Bytes? throws IOException {
+    val parts = __resourceParts(name)
+    if (__resourcesPacked()) { return __resource(name) }
+    val folder = __resourceFolder()
+    if (folder == null) { return null }
+    var at = FilePath(folder!!)
+    for (part in parts) {
+      if (!at.isDirectory() or !at.list().any { it.name == part }) { return null }
+      at = at.resolve(part)
+    }
+    return at.isFile() ? at.readBytes() : null
+  }
+
+  // The data file `name` as text in `charset` (UTF-8 unless given), or null where there is none;
+  // as resource(name).
+  //   val german = Program.resourceText("lang/de.lang")!!
+  fun resourceText(name : string, charset : Charset = Charset.utf8) : string? throws IOException {
+    val data = resource(name)
+    return data == null ? null : data!!.decodeToString(charset)
+  }
+
+  // The names of every data file the program carries, sorted, as resource() takes them: those
+  // `ww build` packed, or those in the folder `resources` beside the main file as it is now. None
+  // where there is no such folder, and in a sandbox, which reads no files, unless they are packed.
+  val resourceNames : view List<string>
+    get() throws IOException {
+      if (__resourcesPacked()) { return __resourceNames() }
+      val folder = __resourceFolder()
+      if (folder == null or !FilePath(folder!!).isDirectory()) { return [] }
+      val top = FilePath(folder!!)
+      val names : List<string> = []
+      for (path in top.walk()) {
+        if (path.isFile()) { names.add(path.relativeTo(top).toString().replace("\\", "/")) }
+      }
+      names.sort()
+      return names
+    }
 
   // Runs `action` as the program ends (the projects' needs plan, part 3): at the end of its code
   // (once its event loop has nothing left), at exit(), after an error nothing caught, and when the

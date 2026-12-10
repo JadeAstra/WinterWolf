@@ -159,3 +159,26 @@ told apart by name. Rename the file and the process name follows.
   file, which can hold the picture in several sizes (16, 32, 48 and 256 pixels cover what
   Windows asks for). Without it the program has the plain default icon.
 - Asking for a name ending in `.exe` with `-o`, or for an icon, implies `--exe`.
+
+**Data files.** A program's data files (its icons, its translations, a table it starts from) go
+in a folder named `resources` beside its main file, and the program reads them with
+`Program.resource("lang/de.lang")` (bytes), `Program.resourceText(...)` (text) and
+`Program.resourceNames`:
+
+```
+app/
+  app.ww                 val german = Program.resourceText("lang/de.lang")!!
+  resources/
+    icon.svg
+    lang/de.lang
+    lang/en.lang
+```
+
+Run from its source (`ww app.ww`), the program reads the folder as it is, so an edit to a file
+is seen at the next read. `ww build` packs every file under the folder into what it makes, an
+executable or a `.wwc`, and the built program reads its data files from itself alone: the folder
+need not be copied with it, and a `resources` folder beside it where it runs is not looked at.
+Names are paths in the folder with `/` between folders, matched exactly, capitals too (on
+Windows as well, as the packed names are). The files are part of the program's file and are
+read into memory with it as it starts: for a few megabytes of icons and text, not a game's
+gigabytes of levels, which belong in files beside it.

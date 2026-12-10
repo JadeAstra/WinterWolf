@@ -90,6 +90,17 @@ namespace {
 // Reads a whole file as bytes; false if it cannot be opened.
 bool readBytes(const std::filesystem::path& path, std::string& out) { return readWholeFile(path, out); }
 
+// A path as text, as the program sees paths (host.cpp's fromPath): UTF-8, a lone surrogate or a
+// byte that is not UTF-8 kept.
+std::string pathText(const std::filesystem::path& path) {
+#ifdef _WIN32
+    const std::wstring& wide = path.native();
+    return utf8Keeping(reinterpret_cast<const char16_t*>(wide.data()), wide.size());
+#else
+    return utf8KeepingBytes(path.native());
+#endif
+}
+
 // What of the start-up code of this executable is in one of the named sections, or nothing.
 // A built program has them left out of its file, so nothing in them may run before main, nor
 // as a thread starts (D161): each file of theirs makes its globals on first use.
@@ -1042,6 +1053,7 @@ int runFile(const std::string& path, std::vector<std::string> scriptArgs) {
     std::unique_ptr<CompilerSession> sessionOwner;
     std::unique_ptr<Program> programOwner;
     if (int failed = loadProgram(path, vm, session, program, sessionOwner, programOwner)) return failed;
+    if (!program->resourcesPacked) vm.resourceFolder = pathText(std::filesystem::absolute(path).parent_path() / "resources");
 
     {
         const auto loading = std::chrono::steady_clock::now();
@@ -1140,6 +1152,33 @@ int buildFile(const std::string& path, std::string outPath, bool asExecutable, b
         return kExitCompileError;
     }
     showTimes("compiled");
+
+    // The data files of the folder `resources` beside the main file, packed into the program
+    // (Program.resource): every file under it, by its path in it, sorted; none where there is no
+    // such folder, and the program then reads none from the disk either.
+    session.program.resourcesPacked = true;
+    if (const std::filesystem::path folder = std::filesystem::absolute(path).parent_path() / "resources"; std::filesystem::is_directory(folder)) {
+        std::error_code error;
+        std::filesystem::recursive_directory_iterator walk(folder, error), end;
+        for (; !error && walk != end; walk.increment(error)) {
+            if (!walk->is_regular_file()) continue;
+            Program::Resource resource;
+            resource.name = pathText(walk->path().lexically_relative(folder));
+            std::replace(resource.name.begin(), resource.name.end(), '\\', '/');
+            if (!readBytes(walk->path().string(), resource.data) || resource.data.size() > 0xFFFFFFFFu) {
+                std::cerr << "ww: cannot read '" << pathText(walk->path()) << "' to pack it"
+                          << (resource.data.size() > 0xFFFFFFFFu ? ": a data file is at most 4 GB" : "") << "\n";
+                return kExitNoInput;
+            }
+            session.program.resources.push_back(std::move(resource));
+        }
+        if (error) {
+            std::cerr << "ww: cannot read the folder '" << pathText(folder) << "': " << error.message() << "\n";
+            return kExitNoInput;
+        }
+        std::sort(session.program.resources.begin(), session.program.resources.end(),
+                  [](const Program::Resource& a, const Program::Resource& b) { return a.name < b.name; });
+    }
 
     // A program that compiles code into itself as it runs (Compiler.compile) carries what it was
     // compiled from, for the compiler's view of it to be made again, and keeps all of itself:
