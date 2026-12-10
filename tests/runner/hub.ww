@@ -75,6 +75,12 @@ class Entry(val id : int, var where : string, val folder : string, val quiet : b
   var reason = ""                 // a hold's
   var seconds = 0                 // a hold's length
   var movedFrom = ""              // why the hub sent it elsewhere than this computer
+  // A run here whose checks not begun may go to a server that comes free (the user, 2026-12-10: "the
+  // hub should be able to move tests from this pc to another one when one opens up"): the file the
+  // runner looks for the server's name in, and the server it was given, held for it from then on.
+  var moveFile : FilePath? = null
+  var movingTo : string? = null
+  var startedClock = 0.0          // clock() as it started
   var setting = ""                // the stress setting it is in, as its live file says (START)
   var settingChecks = 0           // that setting's checks
   var settingIndex = 0            // which of its settings, from 1
@@ -213,6 +219,11 @@ fun readEvents(e : Entry) {
           e.touched.add(item.name)
         }
       }
+    } else if (l.startsWith("NOT MOVED to ")) {
+      hub.useKey { e.movingTo = null }
+      say("run ${e.id}: $l")
+    } else if (l.startsWith("MOVED to ")) {
+      say("run ${e.id}: $l")
     } else if (l.startsWith("END ") and l.endsWith(" failed")) {
       val words = l.split(" ")
       e.failedBefore += words[words.size - 2].toIntOrNull() ?: 0
@@ -238,6 +249,18 @@ fun readEvents(e : Entry) {
 
 // How many settings a run goes through: every stress setting for --stress, else one.
 fun settingsOf(e : Entry) : int => "--stress" in e.arguments ? stressSettings.size : 1
+
+// Roughly how long a run going here has left, in seconds: the checks of its setting not done yet,
+// and all of each setting after it, at the pace so far. Nothing known (0) before five are done.
+fun secondsLeft(e : Entry) : float {
+  val done = e.items.count { it.status == Status.passed or it.status == Status.failed or it.status == Status.skipped }
+  if (done < 5 or e.startedClock <= 0.0) { return 0.0 }
+  val total = e.settingChecks > 0 ? e.settingChecks : e.items.size
+  val doneAll = done + Math.max(0, e.settingIndex - 1) * total
+  val pace = (clock() - e.startedClock) / doneAll.toFloat()
+  val left = Math.max(0, total - done) + Math.max(0, settingsOf(e) - Math.max(1, e.settingIndex)) * total
+  return left.toFloat() * pace
+}
 
 // How far a run is: its checks done of those of the setting it is in, and how many failed; for a
 // run of several settings (--stress), which setting, and what failed in those it has ended.
@@ -315,7 +338,12 @@ fun pump() {
   val order = hubOrder()
   hub.useKey {
     val busy : Set<string> = setOf()
-    for (e in entries) { if (e.active) { busy.add(e.where) } }
+    for (e in entries) {
+      if (e.active) {
+        busy.add(e.where)
+        if (e.movingTo != null) { busy.add(e.movingTo!!) }
+      }
+    }
     val outside = outsideRun()
     val free = freeServersLock.useKey { freeServers.toList() }
     val looking = lookingHere.get()
@@ -360,8 +388,29 @@ fun pump() {
       e.state = e.quiet ? "holding" : "running"
       if (e.where == "here" and !e.quiet) { hereChanged() }
       e.started = Instant.now()
+      e.startedClock = clock()
       e.why = ""
       starting.add(e)
+    }
+    // A server still free, no run waiting for it: the rest of a run going here that has a while to go
+    // moved there, its checks begun ending here.
+    for (p in order + free.filter { it !in order }) {
+      if (p == "here" or p !in free or p in busy) { continue }
+      val e = entries.firstOrNull { it.state == "running" and it.where == "here" and it.moveFile != null and it.movingTo == null and secondsLeft(it) > 90.0 }
+      if (e == null) { break }
+      try {
+        e!!.moveFile!!.writeText(p)
+      } catch (x : IOException) {
+        say("run ${e!!.id}: not moved to $p: ${x.message}")
+        e!!.moveFile = null
+        continue
+      }
+      e!!.movingTo = p
+      busy.add(p)
+      val note = "$p is free: the checks not begun yet go there, those begun end here"
+      e!!.tell?.invoke({"note": note})
+      say("run ${e!!.id}: $note (about ${Math.round(secondsLeft(e!!))} s left here)")
+      dirty = true
     }
     // Where each that waits is in line, told where it changed.
     val ahead : Map<string, int> = {:}
@@ -439,6 +488,11 @@ fun childArguments(e : Entry) : List<string> {
   }
   out.add("--console")
   val f = entryFolder(e)
+  if (movable(e)) {
+    e.moveFile = FilePath(f, "move.txt")
+    try { e.moveFile!!.delete() } catch (x : IOException) { }
+    out.addAll(["--move-file", e.moveFile!!.text])
+  }
   if (e.events == null) {
     e.events = FilePath(f, "events.txt")
     out.addAll(["--events", e.events!!.text])
@@ -1015,7 +1069,7 @@ fun shortFolder(path : string) : string {
   return parts.size <= 2 ? path : "…/" + parts.takeLast(2).join("/")
 }
 fun hubRowOf(e : Entry) : List<string> =>
-  ["${e.id}", (e.where == "here" ? "this computer" : e.where) + (e.movedFrom != "" ? " (${e.movedFrom})" : ""), shortFolder(e.folder), e.what(), stateText(e), clockText(e.asked), tookText(e)]
+  ["${e.id}", (e.where == "here" ? "this computer" : e.where) + (e.movingTo != null ? ", the rest on ${e.movingTo}" : "") + (e.movedFrom != "" ? " (${e.movedFrom})" : ""), shortFolder(e.folder), e.what(), stateText(e), clockText(e.asked), tookText(e)]
 
 var shownEntries : List<Entry> = []
 var chosen : Entry? = null

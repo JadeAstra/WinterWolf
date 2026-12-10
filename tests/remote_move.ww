@@ -1,0 +1,104 @@
+// A run here moved to a test server that comes free (--move-file, the test hub's; the user,
+// 2026-12-10: "the hub should be able to move tests from this pc to another one when one opens up
+// (pause tests, determine what ran and what didn't and run what's left on the new pc)"): the checks
+// begun end here, those not begun run there, and the run's report has them all; a name not paired
+// with leaves the run here.
+// from source only: it starts the runner next to this file
+// needs windows: a server's run there is sent this computer's ww
+import "runner/remote".*
+
+val ww = Process.currentCommand()[0]
+val tests = FilePath(Process.currentCommand()[1]).absolute.parent!!
+val dir = FilePath.createTempDirectory("ww-remote-move")
+
+// A small checkout: the runner, and eight checks of five seconds each. (Their lines of what they
+// print are written in two pieces, so that this file is not read as having them.)
+val expects = "// exp" + "ect: "
+val repo = FilePath(dir, "repo")
+FilePath(repo, "tests/runner").mkdir()
+for (name in ["engine.ww", "run.ww", "window.ww", "machines.ww", "hublink.ww", "remote.ww"]) { FilePath(tests, "runner/$name").copyTo(FilePath(repo, "tests/runner/$name")) }
+val names : List<string> = []
+for (i in 1..8) {
+  FilePath(repo, "tests/slow$i.ww").writeText("Thread.sleep(5.seconds)\nprintln(\"slow $i\")   ${expects}slow $i\n")
+  names.add("slow$i.ww")
+}
+val runner = FilePath(repo, "tests/runner/run.ww").text
+
+// The server, on ports any, and this runner paired with it as "spare".
+val server = Process([ww, FilePath(tests, "runner/server.ww").text, "--state", FilePath(dir, "server").text, "--port", "0", "--pair-port", "0", "--console", "--local"],
+                     directory = dir, limits = ProcessLimits(processes = 64))   // ended with this test, however it ends
+fun after(line : string, mark : string, until : string) : string {
+  val from = line.indexOf(mark) + mark.size
+  val to = line.indexOf(until, from)
+  return line[from..<(to < 0 ? line.size : to)]
+}
+var port = 0
+var pairPort = 0
+var code = ""
+while (code == "") {
+  val line = server.output.readLine()
+  if (line == null) { break }
+  if (line!!.contains("listening on port ")) { port = after(line!!, "listening on port ", " ").toInt() }
+  if (line!!.contains("pairing code: ")) {
+    code = after(line!!, "pairing code: ", " ")
+    pairPort = after(line!!, "(on port ", ",").toInt()
+  }
+}
+if (code == "") { println(server.error.readText()) }
+thread(daemon = true) {
+  while (server.output.readLine() != null) { }
+}
+val state = FilePath(dir, "client")
+val paired = Process.run([ww, runner, "--pair", code, "--address", "127.0.0.1:$port", "--pair-port", "$pairPort", "--name", "spare",
+                          "--state", state.text], directory = dir)
+println(paired.exitCode)   // expect: 0
+
+// A run here, two at a time, with a move file; once two checks are under way the file names the
+// server.
+data Moved(val code : int, val lines : List<string>, val live : List<string>, val begun : int)
+suspend fun runMoved(to : string) : Moved {
+  val live = FilePath(dir, "live-$to.txt")
+  val events = FilePath(dir, "events-$to.txt")
+  val move = FilePath(dir, "move-$to.txt")
+  val p = Process([ww, runner, "--console", "--live", live.text, "--events", events.text, "--move-file", move.text, "--state", state.text,
+                   "--ways", "script", "--only", names.join(","), "--no-hold", "--parallel", "2"], directory = dir, limits = ProcessLimits(processes = 64))
+  val out = thread { p.output.readText() }
+  val err = thread { p.error.readText() }
+  val looking = clock()
+  var running = 0
+  while (running < 2 and clock() - looking < 100.0) {
+    Thread.sleep(50.milliseconds)
+    try { running = events.exists() ? events.readLines().filter { it.contains("\"status\": \"running\"") }.map { it.substringBefore("\", \"status") }.toSet().size : 0 } catch (e : IOException) { }
+  }
+  move.writeText(to)
+  val exit = p.waitFor()
+  val said = out.get() + err.get()
+  val lines = live.exists() ? live.readLines().filter { it != "" }.toList() : []
+  return Moved(exit, said.lines(), lines, running)
+}
+
+// Moved: the two begun end here, the six not begun run there; the report has all eight, passed.
+val moved = runMoved("spare")
+val movedLive = moved.live
+val begun = moved.begun
+println(moved.code, begun, moved.lines.filter { it != "" }.last())   // expect: 0 2 8 passed, 0 failed
+println(movedLive.map { it.split(":")[0] })   // expect: ["START plain", "MOVED to spare", "END plain"]
+val movedLine = movedLive.first { it.startsWith("MOVED") }
+println(movedLine)   // expect: MOVED to spare: 6 of 8 checks, those begun ending here
+// The server ran those six alone: its run's --only names them, none of the two begun.
+val keys = Keys(FilePath(state, "key"), "ww test runner ${System.hostName}")
+val there = pairedServers(state)["spare"]!!
+val runs = serverLogs(there, keys, {"logs": "runs"})["runs"] as List<any?>
+val args = (runs[0] as Map<string, any?>)["arguments"] as List<any?>
+val only = "${args[args.indexOf("--only") + 1]}".split(",")
+println(runs.size, only.size, (runs[0] as Map<string, any?>)["exit"])   // expect: 1 6 0
+
+// A name not paired with: said, and the run stays here.
+val stayed = runMoved("nowhere")
+val stayedLive = stayed.live
+println(stayed.code, stayed.lines.filter { it != "" }.last())   // expect: 0 8 passed, 0 failed
+println(stayedLive.map { it.split(":")[0] })   // expect: ["START plain", "NOT MOVED to nowhere", "END plain"]
+
+server.kill()
+server.waitFor()
+dir.deleteRecursively()

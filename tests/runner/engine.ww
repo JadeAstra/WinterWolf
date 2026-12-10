@@ -150,6 +150,12 @@ class Options {
   var events : FilePath? = null
   // Where the checks run: here (null), or on a server paired with (--remote).
   var remote : RemoteTarget? = null
+  // A run here that may move to a server that comes free (--move-file, the test hub's; the user,
+  // 2026-12-10: "the hub should be able to move tests from this pc to another one when one opens up
+  // (pause tests, determine what ran and what didn't and run what's left on the new pc)"): the file
+  // the hub writes the server's name into, and the server of a name.
+  var moveFile : FilePath? = null
+  var moveTo : (string) -> RemoteTarget? = { name -> null }
 
   fun init(ww : FilePath, tests : FilePath) {
     this.ww = ww
@@ -204,6 +210,9 @@ class Item(val kind : Kind, val name : string, val path : FilePath?) {
 
 // What one run of ww (or a program) gave.
 class Run(val lines : view List<string>, val error : string, val code : int, val timedOut : bool)
+
+// The server a run here was moved to (Options.moveFile), the settings after it run there.
+var movedThere : RemoteTarget? = null
 
 class Suite(val options : Options) {
   val items : view List<Item>
@@ -273,7 +282,8 @@ class Suite(val options : Options) {
         shown(item)
       }
     }
-    val target = options.remote
+    // A run moved to a server in an earlier setting: this one there too.
+    val target = options.remote ?: movedThere
     if (target != null) {
       runThere(target!!, chosen, onChange)
       return
@@ -293,16 +303,51 @@ class Suite(val options : Options) {
     val timed = chosen.filter { it.kind == Kind.budgets }
     val setting = settingName(options.setting) + (options.quick() ? " (quick)" : "")
     tell("START $setting: ${chosen.size} checks")
+    // The checks begun here, and those moved: a check is begun or moved, never both.
+    val placing = Lock()
+    val begun : Set<string> = setOf()
+    val moved : Set<string> = setOf()
     val pool = ThreadPool(Math.max(1, options.parallel), daemon = true)
     val jobs = chosen.filter { it.kind != Kind.budgets }.map { item -> pool.submit {
-      runAndClear(item, FilePath(dir, safeName(item.name)), onChange)
-      if (item.status == Status.failed) { tell("FAIL $setting ${item.name} [${item.failed.join(", ")}]: ${firstFailure(item)}") }
+      if (placing.useKey { item.name !in moved and begun.add(item.name) }) {
+        runAndClear(item, FilePath(dir, safeName(item.name)), onChange)
+        if (item.status == Status.failed) { tell("FAIL $setting ${item.name} [${item.failed.join(", ")}]: ${firstFailure(item)}") }
+      }
     } }
+    // A move asked for (the hub's, by the move file): every check not begun, the budgets with them,
+    // run on that server at once, while those begun end here; the settings after this one there.
+    val ending = Atomic(false)
+    val mover = thread(daemon = true) {
+      val file = options.moveFile
+      while (file != null and !ending.get() and !stopping) {
+        var name = ""
+        try { if (file!!.exists()) { name = file!!.readText().trim() } } catch (e : IOException) { }
+        val there = name == "" ? null : options.moveTo(name)
+        if (there != null) {
+          val left = placing.useKey {
+            val l = chosen.filter { it.name !in begun }.toList()
+            for (item in l) { moved.add(item.name) }
+            l
+          }
+          movedThere = there
+          tell("MOVED to $name: ${left.size} of ${chosen.size} checks, those begun ending here")
+          if (left.isNotEmpty()) { runThere(there!!, left, onChange, true) }
+          break
+        }
+        if (name != "") {
+          tell("NOT MOVED to $name: no server is paired by that name")
+          break
+        }
+        Thread.sleep(500.milliseconds)
+      }
+    }
     for (job in jobs) { job.get() }
     pool.close()
+    ending.set(true)
+    mover.get()
     if (options.parallel > 1) {
       for (item in chosen) {
-        if (stopping or item.status != Status.failed) { continue }
+        if (stopping or item.status != Status.failed or item.name in moved) { continue }
         val before = item.failed
         // What it said the first time, kept: a failure that goes away alone may still be a fault.
         val said = before.map { "[$it] ${item.results[it]}" }.join("; ")
@@ -317,6 +362,7 @@ class Suite(val options : Options) {
       }
     }
     for (item in timed) {
+      if (item.name in moved) { continue }
       runAndClear(item, FilePath(dir, safeName(item.name)), onChange)
       if (item.status == Status.failed) { tell("FAIL $setting ${item.name} [${item.failed.join(", ")}]: ${firstFailure(item)}") }
     }
@@ -330,7 +376,8 @@ class Suite(val options : Options) {
   // the folders the runner reads sent there (only what it has not kept), the runner there run with
   // this run's options, each check's state as it changes there set on the check of that name here,
   // and the live file's lines added to this one's. Stopped, the run there is stopped.
-  private suspend fun runThere(target : RemoteTarget, chosen : view List<Item>, onChange : (Item) -> unit) {
+  // `moving`: the rest of a run begun here, whose START and END lines are this run's own.
+  private suspend fun runThere(target : RemoteTarget, chosen : view List<Item>, onChange : (Item) -> unit, moving : bool = false) {
     for (item in chosen) {
       item.status = Status.waiting
       item.results.clear()
@@ -359,7 +406,8 @@ class Suite(val options : Options) {
         tell("the server on ${target.server.name} not brought up to date: ${e.message}")
       }
       val result = remoteRun(target.server, target.keys, runFiles(options.ww, target.root), arguments, { m ->
-        if (m["live"] != null) { tell(m["live"] as string) }
+        val line = m["live"] as string?
+        if (line != null and !(moving and (line!!.startsWith("START ") or line!!.startsWith("END ")))) { tell(line!!) }
         if (m["queued"] != null) { tell("QUEUED on ${target.server.name}: ${m["queued"]} before this run") }
         val event = m["event"]
         if (event != null) {
