@@ -54,7 +54,8 @@ message is a lambda, so it is only worked out when the check fails, and may be l
 | `x.toInt()`, `n.toFloat()` | drop what is after the point; make a fraction of a whole number |
 | `n.absoluteValue`, `n.sign` | read without brackets |
 | `n.pow(e)`, `n.mod(d)` | `mod` is never negative for a positive divisor: `(-1).mod(5)` is 4 |
-| `n.toString()`, `n.toString(16)`, `n.char` | as text, in another base; the character numbered `n` |
+| `n.toString()`, `n.toString(16)`, `n.char` | as text, in another base (a float too: `255.5.toString(2)` is `11111111.1`); the character numbered `n` |
+| `x.toFixed(2)`, `x.toPrecision(4)`, `x.toExponential(3)`, `x.toString(javaScript = true)` | in so many places, significant digits, or places in exponent form, rounded from the exact value with a tie away from zero (`2.345.toFixed(2)` is `2.35`, `1.005.toFixed(2)` `1.00`, as the floats are a little over and under); as JavaScript writes a number (`100`, `1e-7`, `NaN`) |
 | `n.toByte()`, `n.toByteWrapped()` | as a byte: an error past 0 to 255, or the low 8 bits |
 | `n.toUnsignedString(radix?)`, `a.compareUnsigned(b)`, `a.divideUnsigned(b)`, `a.remainderUnsigned(b)`, `s.parseUnsigned(radix?)` | an int's 64 bits as unsigned; `a >>> n` shifts zeros in |
 | `n.toInt32Wrapped()`, `n.rotateLeft32(k)`, `n.rotateRight32(k)` | for 32-bit work ported from Kotlin: the low 32 bits as a signed number, and their rotations |

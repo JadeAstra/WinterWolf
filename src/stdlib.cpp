@@ -806,11 +806,16 @@ void registerNumberMethods(VM& vm) {
         return Value::integer(static_cast<int64_t>(a % b));
     });
 
-    // toString(), or toString(radix) for a whole number in another base.
-    vm.defineMethod(T, "toString", 0, 1, [](VM& vm, Value self, int argc, Value* args) -> Value {
-        if (!given(argc, args, 0)) return vm.str(vm.stringify(self));
+    // toString(), or toString(radix) in another base; with javaScript, a float as JavaScript
+    // writes it (numtext.cpp).
+    vm.defineMethod(T, "toString", 0, 2, [](VM& vm, Value self, int argc, Value* args) -> Value {
+        const bool javaScript = given(argc, args, 1) && args[1].truthy();
         const int radix = radixOf(vm, argc, args, 0);
-        if (!self.isInt()) throw vm.runtimeError(Thrown::ClassCastException, "toString(radix) is for whole numbers, not " + vm.stringify(self));
+        if (!self.isInt()) {
+            if (radix != 10) return vm.str(radixNumberText(self.toDouble(), radix, javaScript));
+            return vm.str(javaScript ? javaScriptNumberText(self.toDouble()) : vm.stringify(self));
+        }
+        if (radix == 10) return vm.str(vm.stringify(self));
         const uint64_t magnitude = self.as.i < 0 ? uint64_t{0} - static_cast<uint64_t>(self.as.i) : static_cast<uint64_t>(self.as.i);
         char buffer[72];
         auto result = std::to_chars(buffer, buffer + sizeof(buffer), magnitude, radix);

@@ -2161,6 +2161,10 @@ void registerXml(VM& vm);      // xml_scan.cpp: what Xml.scan is built on (M9/M1
 void registerRegex(VM& vm);    // regex_api.cpp: what Regex is built on (N5, M8)
 void registerTimeZones(VM& vm);  // timezone.cpp: the zone database, for TimeZone
 void registerWeak(VM& vm);       // weak.cpp: what WeakReference and Cleaner are built on
+void registerNumberForms(VM& vm);  // numtext.cpp: toFixed, toPrecision, toExponential
+// Numbers as JavaScript writes them (numtext.cpp): toString's form, and a float in another radix.
+std::string javaScriptNumberText(double x);
+std::string radixNumberText(double x, int radix, bool javaScriptWords);
 void registerForeign(VM& vm);  // foreign.cpp: Library, Memory and Foreign (M8)
 void releaseForeignCallbacks(VM& vm);  // foreign.cpp: frees the ForeignCallback slots a VM taken apart holds
 void registerWorkers(VM& vm);  // worker.cpp: isolated workers
