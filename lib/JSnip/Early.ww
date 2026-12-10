@@ -1,0 +1,138 @@
+// What JSnip's reader keeps to refuse a program for its early errors that look beyond one place
+// (ECMA-262's "Static Semantics: Early Errors"): the names each scope declares, so that one
+// declared twice is refused; private names, each used one declared by a class around it;
+// a module's exports. The parser (Parser.ww) calls these as it reads.
+
+// A scope that declarations go into: a function's body (or the program's top), a block, a catch
+// clause (its parameter and its block together).
+internal class JsScope(val parent : JsScope?, val isFunction : bool, val isCatch : bool) {
+  // let, const, class, using, and functions declared in a block (or at a module's top).
+  val lexical : Set<string> = Set()
+  // var names declared here or in a block inside, and at a function's top its functions.
+  val vars : Set<string> = Set()
+  // Functions declared in this block that are neither async nor generators, where sloppy code
+  // may declare one twice (Annex B.3.2.4).
+  val plainFunctions : Set<string> = Set()
+  // A function's parameters, or a catch clause's.
+  val params : Set<string> = Set()
+  // A catch clause whose parameter is a name alone: var may declare that name again (Annex B.3.4).
+  var simpleCatch = false
+}
+
+// A class's private names (#x), and those used in it not yet found declared.
+internal class JsPrivateNames(val parent : JsPrivateNames?) {
+  // Each name's kind: "field", "method", "get", "set", with "static " before for a static one.
+  val declared : Map<string, string> = {:}
+  // Names used, each with where it was used.
+  val used : List<JsPrivateUse> = []
+}
+
+internal class JsPrivateUse(val name : string, val at : int)
+
+// The early errors kept as a program is read.
+internal class JsEarly(val lexer : JsLexer) {
+  var scope : JsScope = JsScope(null, true, false)
+  var privates : JsPrivateNames? = null
+  // A module's exported names, and the local names `export { x }` gives, with where.
+  val exported : Set<string> = Set()
+  val exportedLocals : List<JsPrivateUse> = []
+
+  fun declaredTwice(name : string, at : int) : JsSyntaxError => lexer.errorAt("Identifier '$name' has already been declared", at)
+
+  fun enter(isFunction : bool = false, isCatch : bool = false) {
+    scope = JsScope(scope, isFunction, isCatch)
+  }
+
+  fun leave() {
+    scope = scope.parent!!
+  }
+
+  // let, const, class, using: once in its scope, not beside a var or a parameter of the same name.
+  fun declareLexical(name : string, at : int) throws JsSyntaxError {
+    val s = scope
+    if (name in s.lexical or name in s.vars or name in s.params) { throw declaredTwice(name, at) }
+    s.lexical.add(name)
+  }
+
+  // var: not beside a lexical declaration of the name in any scope up to its function's; through
+  // a catch clause whose parameter is the name only where the parameter is a name alone.
+  fun declareVar(name : string, at : int) throws JsSyntaxError {
+    var s : JsScope? = scope
+    while (s != null) {
+      val here = s!!
+      if (name in here.lexical) { throw declaredTwice(name, at) }
+      if (here.isCatch and name in here.params and !here.simpleCatch) { throw declaredTwice(name, at) }
+      here.vars.add(name)
+      if (here.isFunction) { return }
+      s = here.parent
+    }
+  }
+
+  // A function declaration: at a function's (or a script's) top like a var; in a block (and at a
+  // module's top) like a let, but sloppy code may declare a plain function twice in a block.
+  fun declareFunction(name : string, at : int, plain : bool, strict : bool, moduleTop : bool) throws JsSyntaxError {
+    val s = scope
+    if (s.isFunction and !moduleTop) {
+      if (name in s.lexical) { throw declaredTwice(name, at) }
+      s.vars.add(name)
+      return
+    }
+    if (plain and !strict and !moduleTop and name in s.plainFunctions) { return }
+    if (name in s.lexical or name in s.vars or name in s.params) { throw declaredTwice(name, at) }
+    s.lexical.add(name)
+    if (plain) { s.plainFunctions.add(name) }
+  }
+
+  // ---- Private names ----
+
+  fun enterClass() {
+    privates = JsPrivateNames(privates)
+  }
+
+  // A private name declared by an element of the class: once, but for a getter and a setter
+  // both static or both not.
+  fun declarePrivate(name : string, kind : string, isStatic : bool, at : int) throws JsSyntaxError {
+    val p = privates!!
+    val k = (isStatic ? "static " : "") + kind
+    val before = p.declared[name]
+    if (before != null) {
+      val pair = before == (isStatic ? "static " : "") + (kind == "get" ? "set" : "get") and (kind == "get" or kind == "set")
+      if (!pair) { throw lexer.errorAt("Identifier '#$name' has already been declared", at) }
+      p.declared[name] = (isStatic ? "static " : "") + "accessor"
+      return
+    }
+    p.declared[name] = k
+  }
+
+  // A private name used: it must be declared by this class or one around it.
+  fun usePrivate(name : string, at : int) throws JsSyntaxError {
+    if (privates == null) { throw lexer.errorAt("Private field '#$name' must be declared in an enclosing class", at) }
+    privates!!.used.add(JsPrivateUse(name, at))
+  }
+
+  // The class read: the names it uses that it does not declare go to the class around it, or
+  // are refused where there is none.
+  fun leaveClass() throws JsSyntaxError {
+    val p = privates!!
+    privates = p.parent
+    for (u in p.used) {
+      if (u.name in p.declared.keys) { continue }
+      if (privates == null) { throw lexer.errorAt("Private field '#${u.name}' must be declared in an enclosing class", u.at) }
+      privates!!.used.add(u)
+    }
+  }
+
+  // ---- Exports ----
+
+  fun addExport(name : string, at : int) throws JsSyntaxError {
+    if (name in exported) { throw lexer.errorAt("Duplicate export of '$name'", at) }
+    exported.add(name)
+  }
+
+  // After the whole module: each `export { x }` names something the module declares.
+  fun checkExportedLocals(top : JsScope) throws JsSyntaxError {
+    for (u in exportedLocals) {
+      if (!(u.name in top.lexical or u.name in top.vars)) { throw lexer.errorAt("Export '${u.name}' is not defined in module", u.at) }
+    }
+  }
+}

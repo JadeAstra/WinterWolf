@@ -93,6 +93,14 @@ and `make_names.ww` make WinterWolf's own Unicode tables (`src/unicode_data.inc`
 `src/unicode_names.inc`, which are kept) from them. Under the Unicode License v3,
 `LICENSE-Unicode.txt`.
 
+## ucd-17.0.0/
+
+The same seven files of the Unicode Character Database 17.0.0
+(https://www.unicode.org/Public/17.0.0/ucd/), unchanged, for moving WinterWolf's tables to Unicode 17,
+and `PropertyAliases.txt` and `PropertyValueAliases.txt`, which `tools/jsnip/regexp-names.ww` makes
+the names a JSnip regular expression's `\p{...}` may give from. Under the Unicode License v3,
+`LICENSE-Unicode.txt`.
+
 ## NIST's notice
 
 The ACVP-Server repository's notice, kept intact as it asks:

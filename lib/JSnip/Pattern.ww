@@ -1,0 +1,760 @@
+// A regular expression's pattern checked as ECMAScript's grammar for patterns reads it (ECMA-262
+// 22.2.1, and for a pattern without the u or v flag Annex B.1.2's wider grammar), with its early
+// errors: what is wrong with it, worded as Node's engine words it, or null where it is a pattern.
+// Matching is JSnip's part J3; here a pattern is only read.
+//
+//   jsPatternProblem("a{", "u")       // "Incomplete quantifier"
+//   jsPatternProblem("(?<n>a)", "")   // null
+
+// What is wrong with the flags (each of d g i m s u v y at most once, not u and v both), or null.
+fun jsFlagsProblem(flags : string) : string? {
+  val seen : Set<char> = Set()
+  for (c in flags) {
+    if (!("dgimsuvy".contains(c)) or c in seen) { return "Invalid regular expression flags" }
+    seen.add(c)
+  }
+  if ('u' in seen and 'v' in seen) { return "Invalid regular expression flags" }
+  return null
+}
+
+// What is wrong with the pattern read with the flags (taken as right), or null.
+fun jsPatternProblem(pattern : string, flags : string) : string? {
+  val reader = JsPatternReader(pattern, flags.contains('u') or flags.contains('v'), flags.contains('v'))
+  try {
+    reader.read()
+    return null
+  } catch (e : JsPatternError) {
+    return e.description
+  }
+}
+
+internal class JsPatternError(val description : string) : Exception(description)
+
+// A group name's place among the alternatives: for each disjunction it is inside, outermost
+// first, that disjunction's number and which of its alternatives.
+internal class JsGroupName(val name : string, val path : view List<int>)
+
+internal class JsPatternReader {
+  // The pattern as JavaScript sees it: code points with u or v, else UTF-16 units; a kept lone
+  // surrogate as the surrogate it stands for.
+  val units : List<int> = []
+  val unicode : bool
+  val sets : bool
+  // Named groups may be referred to (\k<name>): always with u or v, else where the pattern has one.
+  var named = false
+  internal var pos = 0
+  // Capturing groups, all told (counted before reading, for \1 and the like).
+  internal var groupCount = 0
+  internal val names : List<JsGroupName> = []
+  internal val references : List<string> = []
+  // The alternatives we are inside: pairs of a disjunction's number and its alternative's.
+  internal val path : List<int> = []
+  internal var disjunctions = 0
+
+  fun init(pattern : string, unicode : bool, sets : bool) {
+    this.unicode = unicode
+    this.sets = sets
+    for (c in pattern) {
+      val code = c.codeKeepingSurrogate()
+      if (!unicode and code > 0xFFFF) {
+        units.add(0xD800 + ((code - 0x10000) >> 10))
+        units.add(0xDC00 + ((code - 0x10000) & 0x3FF))
+      } else {
+        units.add(code)
+      }
+    }
+  }
+
+  internal fun fail(description : string) : JsPatternError => JsPatternError(description)
+
+  internal fun at(i : int) : int => i < units.size ? units[i] : -1
+  internal fun current() : int => at(pos)
+  internal fun ahead(n : int) : int => at(pos + n)
+  internal fun eat(ch : int) : bool {
+    if (current() == ch) {
+      pos += 1
+      return true
+    }
+    return false
+  }
+
+  fun read() throws JsPatternError {
+    countGroups()
+    named = unicode or hasGroupName
+    readDisjunction()
+    if (pos < units.size) {
+      // Only a ) can stop a disjunction at the top.
+      if (current() == ')'.code) { throw fail("Unmatched ')'") }
+      throw fail(current() == ']'.code or current() == '}'.code ? "Lone quantifier brackets" : "Unexpected character")
+    }
+    for (r in references) {
+      if (!names.any { n -> n.name == r }) { throw fail("Invalid named capture referenced") }
+    }
+  }
+
+  // ---- Before reading: the groups ----
+
+  internal var hasGroupName = false
+
+  // Counts the capturing groups and notes whether any has a name, passing over escapes and
+  // classes (nested classes with v).
+  internal fun countGroups() {
+    var i = 0
+    var classDepth = 0
+    while (i < units.size) {
+      val c = units[i]
+      if (c == '\\'.code) {
+        i += 2
+        continue
+      }
+      if (classDepth > 0) {
+        if (c == ']'.code) {
+          classDepth -= 1
+        } else if (c == '['.code and sets) {
+          classDepth += 1
+        }
+      } else if (c == '['.code) {
+        classDepth = 1
+      } else if (c == '('.code) {
+        if (at(i + 1) != '?'.code) {
+          groupCount += 1
+        } else if (at(i + 2) == '<'.code and at(i + 3) != '='.code and at(i + 3) != '!'.code) {
+          groupCount += 1
+          hasGroupName = true
+        }
+      }
+      i += 1
+    }
+  }
+
+  // ---- Disjunctions, alternatives, terms ----
+
+  internal fun readDisjunction() throws JsPatternError {
+    val number = disjunctions
+    disjunctions += 1
+    var alternative = 0
+    path.add(number)
+    path.add(alternative)
+    readAlternative()
+    while (eat('|'.code)) {
+      alternative += 1
+      path[path.size - 1] = alternative
+      readAlternative()
+    }
+    path.removeAt(path.size - 1)
+    path.removeAt(path.size - 1)
+  }
+
+  internal fun readAlternative() throws JsPatternError {
+    while (pos < units.size and current() != '|'.code and current() != ')'.code) { readTerm() }
+  }
+
+  internal fun readTerm() throws JsPatternError {
+    val c = current()
+    // Assertions.
+    if (c == '^'.code or c == '$'.code) {
+      pos += 1
+      if (isQuantifierStart()) { throw fail("Nothing to repeat") }
+      return
+    }
+    if (c == '\\'.code and (ahead(1) == 'b'.code or ahead(1) == 'B'.code)) {
+      pos += 2
+      if (isQuantifierStart()) { throw fail("Nothing to repeat") }
+      return
+    }
+    if (c == '('.code and ahead(1) == '?'.code) {
+      val k = ahead(2)
+      val lookbehind = k == '<'.code and (ahead(3) == '='.code or ahead(3) == '!'.code)
+      if (k == '='.code or k == '!'.code or lookbehind) {
+        pos += lookbehind ? 4 : 3
+        readDisjunction()
+        if (!eat(')'.code)) { throw fail("Unterminated group") }
+        // Annex B: a lookahead may be quantified where there is no u or v.
+        if (isQuantifierStart()) {
+          if (unicode or lookbehind) { throw fail(lookbehind or unicode ? "Invalid quantifier" : "Nothing to repeat") }
+          readQuantifier()
+        }
+        return
+      }
+    }
+    if (isQuantifierStart()) { throw fail("Nothing to repeat") }
+    readAtom()
+    if (isQuantifierStart()) { readQuantifier() }
+  }
+
+  // At * + ? or a { that begins a quantifier ({ begins one always with u or v, else only where
+  // the rest makes a whole one, Annex B taking a stray { as itself).
+  internal fun isQuantifierStart() : bool {
+    val c = current()
+    if (c == '*'.code or c == '+'.code or c == '?'.code) { return true }
+    if (c != '{'.code) { return false }
+    if (unicode) { return true }
+    return bracedQuantifierEnd(pos) >= 0
+  }
+
+  // Where a whole {n}, {n,} or {n,m} beginning at `from` ends, -1 where there is none.
+  internal fun bracedQuantifierEnd(from : int) : int {
+    var i = from + 1
+    val digits = i
+    while (isDigit(at(i))) { i += 1 }
+    if (i == digits) { return -1 }
+    if (at(i) == ','.code) {
+      i += 1
+      while (isDigit(at(i))) { i += 1 }
+    }
+    return at(i) == '}'.code ? i + 1 : -1
+  }
+
+  internal fun readQuantifier() throws JsPatternError {
+    val c = current()
+    if (c == '{'.code) {
+      val stop = bracedQuantifierEnd(pos)
+      if (stop < 0) { throw fail("Incomplete quantifier") }
+      pos += 1
+      val low = readNumber()
+      var high = low
+      if (eat(','.code)) { high = isDigit(current()) ? readNumber() : -1 }
+      pos += 1
+      if (high >= 0 and high < low) { throw fail("numbers out of order in {} quantifier") }
+    } else {
+      pos += 1
+    }
+    eat('?'.code)
+    if (isQuantifierStart()) { throw fail("Nothing to repeat") }
+  }
+
+  // Decimal digits as a number, held at 2^31 - 1 where it is larger (only its order matters).
+  internal fun readNumber() : int {
+    var v = 0
+    while (isDigit(current())) {
+      v = Math.min(v * 10 + (current() - '0'.code), 2147483647)
+      pos += 1
+    }
+    return v
+  }
+
+  internal fun isDigit(c : int) : bool => c >= '0'.code and c <= '9'.code
+
+  // ---- Atoms ----
+
+  internal fun readAtom() throws JsPatternError {
+    val c = current()
+    if (c == '('.code) {
+      readGroup()
+      return
+    }
+    if (c == '['.code) {
+      pos += 1
+      if (sets) {
+        readClassSet()
+      } else {
+        readClassRanges()
+      }
+      return
+    }
+    if (c == '\\'.code) {
+      pos += 1
+      readAtomEscape()
+      return
+    }
+    if (c == ')'.code) { throw fail("Unmatched ')'") }
+    if (c == ']'.code or c == '{'.code or c == '}'.code) {
+      // Annex B takes them as themselves where there is no u or v ({ only where it begins no
+      // quantifier, which isQuantifierStart saw).
+      if (unicode) { throw fail("Lone quantifier brackets") }
+    }
+    pos += 1
+  }
+
+  internal fun readGroup() throws JsPatternError {
+    pos += 1
+    if (eat('?'.code)) {
+      if (current() == '<'.code) {
+        pos += 1
+        val name = readGroupName()
+        val here = path.toList()
+        for (other in names) {
+          if (other.name == name and mightBothTakePart(other.path, here)) { throw fail("Duplicate capture group name") }
+        }
+        names.add(JsGroupName(name, here))
+      } else if (current() == ':'.code) {
+        pos += 1
+      } else {
+        readModifiers()
+      }
+    }
+    readDisjunction()
+    if (!eat(')'.code)) { throw fail("Unterminated group") }
+  }
+
+  // Two groups both take part in a match unless some disjunction holds them in different
+  // alternatives.
+  internal fun mightBothTakePart(a : view List<int>, b : view List<int>) : bool {
+    var i = 0
+    while (i + 1 < a.size and i + 1 < b.size and a[i] == b[i]) {
+      if (a[i + 1] != b[i + 1]) { return false }
+      i += 2
+    }
+    return true
+  }
+
+  // (?ims-ims: ...): after the ?, up to and past the :.
+  internal fun readModifiers() throws JsPatternError {
+    val adding = readModifierFlags()
+    var removing = ""
+    val dash = eat('-'.code)
+    if (dash) { removing = readModifierFlags() }
+    if (current() != ':'.code) {
+      throw fail(current() == '-'.code ? "Multiple dashes in flag group" : pos < units.size and dash or adding.size > 0 ? "Invalid flag group" : "Invalid group")
+    }
+    pos += 1
+    if (dash and adding.isEmpty() and removing.isEmpty()) { throw fail("Invalid flag group") }
+    for (f in removing) {
+      if (adding.contains(f)) { throw fail("Repeated flag in flag group") }
+    }
+  }
+
+  internal fun readModifierFlags() : string throws JsPatternError {
+    val sb = StringBuilder()
+    while (current() == 'i'.code or current() == 'm'.code or current() == 's'.code) {
+      val f = current().char
+      if (sb.toString().contains(f)) { throw fail("Repeated flag in flag group") }
+      sb.append(f)
+      pos += 1
+    }
+    return sb.toString()
+  }
+
+  // <name>: the name. Its characters as an identifier's, each may be a \u escape (\u{...} too,
+  // and a pair of surrogates written as two \u escapes or, without u, as the units themselves).
+  internal fun readGroupName() : string throws JsPatternError {
+    val sb = StringBuilder()
+    var first = true
+    while (true) {
+      if (eat('>'.code)) {
+        if (first) { throw fail("Invalid capture group name") }
+        return sb.toString()
+      }
+      var code = current()
+      if (code < 0) { throw fail("Invalid capture group name") }
+      if (code == '\\'.code) {
+        pos += 1
+        if (!eat('u'.code)) { throw fail("Invalid capture group name") }
+        code = readUnicodeEscapeBody(true)
+        if (code < 0) { throw fail("Invalid Unicode escape") }
+      } else {
+        pos += 1
+        if (code >= 0xD800 and code <= 0xDBFF and current() >= 0xDC00 and current() <= 0xDFFF) {
+          code = 0x10000 + (code - 0xD800) * 0x400 + (current() - 0xDC00)
+          pos += 1
+        }
+      }
+      val ok = first ? __jsPatternIdStart(code) : __jsPatternIdContinue(code)
+      if (!ok) { throw fail("Invalid capture group name") }
+      sb.append(code.char)
+      first = false
+    }
+  }
+
+  // After \u: XXXX (with u, or in a name, joined with a \uXXXX low surrogate after a high one)
+  // or, with u or in a name, {X...}; the code point, or -1 where it is none.
+  internal fun readUnicodeEscapeBody(braces : bool) : int {
+    if (current() == '{'.code and braces) {
+      pos += 1
+      var v = 0
+      var digits = 0
+      while (current() >= 0 and current() < 0x80 and __jsHexValue(current().char) >= 0) {
+        v = Math.min(v * 16 + __jsHexValue(current().char), 0x110000)
+        pos += 1
+        digits += 1
+      }
+      if (digits == 0 or !eat('}'.code) or v > 0x10FFFF) { return -1 }
+      return v
+    }
+    val v = readHex(4)
+    if (v < 0) { return -1 }
+    if (braces and v >= 0xD800 and v <= 0xDBFF and current() == '\\'.code and ahead(1) == 'u'.code) {
+      val back = pos
+      pos += 2
+      val low = readHex(4)
+      if (low >= 0xDC00 and low <= 0xDFFF) { return 0x10000 + (v - 0xD800) * 0x400 + (low - 0xDC00) }
+      pos = back
+    }
+    return v
+  }
+
+  // n hex digits as a number, or -1 (pos unmoved) where there are not n.
+  internal fun readHex(n : int) : int {
+    var v = 0
+    for (k in 0 ..< n) {
+      val c = ahead(k)
+      if (c < 0 or c >= 0x80 or __jsHexValue(c.char) < 0) { return -1 }
+      v = v * 16 + __jsHexValue(c.char)
+    }
+    pos += n
+    return v
+  }
+
+  // ---- Escapes ----
+
+  // After a \ outside a class.
+  internal fun readAtomEscape() throws JsPatternError {
+    val c = current()
+    if (c < 0) { throw fail("\\ at end of pattern") }
+    if (c >= '1'.code and c <= '9'.code) {
+      // A reference to a group; without u or v one past the groups there is (Annex B) a legacy
+      // octal escape or the digit itself.
+      val back = pos
+      val n = readNumber()
+      if (n <= groupCount) { return }
+      if (unicode) { throw fail("Invalid escape") }
+      pos = back
+      readLegacyOctal()
+      return
+    }
+    if (c == 'k'.code) {
+      if (named) {
+        pos += 1
+        if (!eat('<'.code)) { throw fail("Invalid named reference") }
+        val name = readGroupName()
+        references.add(name)
+        return
+      }
+      pos += 1
+      return
+    }
+    if (readCharacterClassEscape()) { return }
+    readCharacterEscape(false)
+  }
+
+  // \d \D \s \S \w \W, and with u or v \p{...} \P{...}: true where it was one.
+  internal fun readCharacterClassEscape() : bool throws JsPatternError {
+    val c = current()
+    if (c == 'd'.code or c == 'D'.code or c == 's'.code or c == 'S'.code or c == 'w'.code or c == 'W'.code) {
+      pos += 1
+      return true
+    }
+    if (unicode and (c == 'p'.code or c == 'P'.code)) {
+      pos += 1
+      readPropertyEscape(c == 'P'.code)
+      return true
+    }
+    return false
+  }
+
+  // Whether the last \p{...} was a property of strings (which a class may then contain).
+  internal var lastWasStrings = false
+
+  // {name=value} or {name} after \p or \P.
+  internal fun readPropertyEscape(negated : bool) throws JsPatternError {
+    lastWasStrings = false
+    if (!eat('{'.code)) { throw fail("Invalid property name") }
+    val name = readPropertyWord()
+    var value : string? = null
+    if (eat('='.code)) { value = readPropertyWord() }
+    if (!eat('}'.code)) { throw fail("Invalid property name") }
+    if (value != null) {
+      if ((name == "General_Category" or name == "gc") and value!! in __jsCategoryValues) { return }
+      if ((name == "Script" or name == "sc" or name == "Script_Extensions" or name == "scx") and value!! in __jsScriptValues) { return }
+      throw fail("Invalid property name")
+    }
+    if (name in __jsCategoryValues or name in __jsBinaryProperties) { return }
+    if (sets and name in __jsStringProperties) {
+      if (negated) { throw fail("Invalid property name") }
+      lastWasStrings = true
+      return
+    }
+    throw fail("Invalid property name")
+  }
+
+  internal fun readPropertyWord() : string {
+    val sb = StringBuilder()
+    while (true) {
+      val c = current()
+      if (!(c >= 'a'.code and c <= 'z'.code or c >= 'A'.code and c <= 'Z'.code or isDigit(c) or c == '_'.code)) { break }
+      sb.append(c.char)
+      pos += 1
+    }
+    return sb.toString()
+  }
+
+  // A character escape after its \ (in a class where `inClass`): the character, -1 where it
+  // stands for none on its own.
+  internal fun readCharacterEscape(inClass : bool) : int throws JsPatternError {
+    val c = current()
+    if (c < 0) { throw fail("\\ at end of pattern") }
+    pos += 1
+    if (c == 'f'.code) { return 12 }
+    if (c == 'n'.code) { return 10 }
+    if (c == 'r'.code) { return 13 }
+    if (c == 't'.code) { return 9 }
+    if (c == 'v'.code) { return 11 }
+    if (c == 'c'.code) {
+      val l = current()
+      if (l >= 'a'.code and l <= 'z'.code or l >= 'A'.code and l <= 'Z'.code) {
+        pos += 1
+        return l % 32
+      }
+      // Annex B: in a class, \c with a digit or _; elsewhere the \ as itself.
+      if (!unicode and inClass and (isDigit(l) or l == '_'.code)) {
+        pos += 1
+        return l % 32
+      }
+      if (unicode) { throw fail("Invalid unicode escape") }
+      pos -= 1
+      return '\\'.code
+    }
+    if (c == '0'.code and !isDigit(current())) { return 0 }
+    if (c == 'x'.code) {
+      val v = readHex(2)
+      if (v >= 0) { return v }
+      if (unicode) { throw fail("Invalid escape") }
+      return 'x'.code
+    }
+    if (c == 'u'.code) {
+      val v = readUnicodeEscapeBody(unicode)
+      if (v >= 0) { return v }
+      if (unicode) { throw fail("Invalid Unicode escape") }
+      return 'u'.code
+    }
+    if (unicode) {
+      // With u or v only the syntax characters and / are escaped as themselves (- in a class).
+      if (__jsIsSyntaxCharacter(c) or c == '/'.code) { return c }
+      if (inClass and c == '-'.code) { return c }
+      throw fail(isDigit(c) ? (inClass ? "Invalid class escape" : "Invalid decimal escape") : "Invalid escape")
+    }
+    if (isDigit(c)) {
+      // Annex B: \0 before a digit, \1-\7 in a class: legacy octal; \8 \9: the digit.
+      pos -= 1
+      if (c >= '8'.code) {
+        pos += 1
+        return c
+      }
+      return readLegacyOctal()
+    }
+    // Annex B: any other character as itself, but k where groups have names (\k is a
+    // reference there, and in a class nothing).
+    if (c == 'k'.code and named) { throw fail(inClass ? "Invalid escape" : "Invalid named reference") }
+    return c
+  }
+
+  // Up to three octal digits, at most 0o377; or, at 8 or 9, that digit.
+  internal fun readLegacyOctal() : int {
+    val c = current()
+    if (c == '8'.code or c == '9'.code) {
+      pos += 1
+      return c
+    }
+    var v = c - '0'.code
+    pos += 1
+    if (current() >= '0'.code and current() <= '7'.code) {
+      v = v * 8 + (current() - '0'.code)
+      pos += 1
+      if (c <= '3'.code and current() >= '0'.code and current() <= '7'.code) {
+        v = v * 8 + (current() - '0'.code)
+        pos += 1
+      }
+    }
+    return v
+  }
+
+  // ---- Classes without v ----
+
+  // After [: up to and past ].
+  internal fun readClassRanges() throws JsPatternError {
+    eat('^'.code)
+    while (true) {
+      if (pos >= units.size) { throw fail("Unterminated character class") }
+      if (eat(']'.code)) { return }
+      val low = readClassAtom()
+      if (current() == '-'.code and ahead(1) != ']'.code and ahead(1) >= 0) {
+        pos += 1
+        val high = readClassAtom()
+        if (low == -1 or high == -1) {
+          // A class escape at either end: with u an error, Annex B the - as itself.
+          if (unicode) { throw fail("Invalid character class") }
+        } else if (low > high) {
+          throw fail("Range out of order in character class")
+        }
+      }
+    }
+  }
+
+  // A class's atom: its character, or -1 for a class escape (\d, \p{...}).
+  internal fun readClassAtom() : int throws JsPatternError {
+    val c = current()
+    if (c != '\\'.code) {
+      pos += 1
+      if (unicode and c >= 0xD800 and c <= 0xDBFF and current() >= 0xDC00 and current() <= 0xDFFF) {
+        // Cannot happen with code points; kept for a pair written as two kept surrogates.
+        val low = current()
+        pos += 1
+        return 0x10000 + (c - 0xD800) * 0x400 + (low - 0xDC00)
+      }
+      return c
+    }
+    pos += 1
+    val e = current()
+    if (e < 0) { throw fail("\\ at end of pattern") }
+    if (e == 'b'.code) {
+      pos += 1
+      return 8
+    }
+    if (unicode and e == '-'.code) {
+      pos += 1
+      return '-'.code
+    }
+    if (readCharacterClassEscape()) { return -1 }
+    if (!unicode and e == 'c'.code) {
+      // Annex B: \c with a letter, digit or _; else the \ itself (the c read next).
+      val l = ahead(1)
+      if (l >= 'a'.code and l <= 'z'.code or l >= 'A'.code and l <= 'Z'.code or isDigit(l) or l == '_'.code) {
+        pos += 2
+        return l % 32
+      }
+      return '\\'.code
+    }
+    if (!unicode and isDigit(e)) {
+      if (e >= '8'.code) {
+        pos += 1
+        return e
+      }
+      return readLegacyOctal()
+    }
+    return readCharacterEscape(true)
+  }
+
+  // ---- Classes with v ----
+
+  // After [ (of a class or a nested one): up to and past ]. True where it may contain strings.
+  internal fun readClassSet() : bool throws JsPatternError {
+    val negated = eat('^'.code)
+    val strings = readClassSetExpression()
+    if (negated and strings) { throw fail("Negated character class may contain strings") }
+    return strings
+  }
+
+  // A union, an intersection (a && b) or a subtraction (a -- b), up to and past ]. True where
+  // it may contain strings: a union where any operand may, an intersection where all do, a
+  // subtraction where its first does.
+  internal fun readClassSetExpression() : bool throws JsPatternError {
+    if (eat(']'.code)) { return false }
+    // The first operand, or a range.
+    var first = readClassSetOperandOrRange()
+    if (isDouble('&'.code) or isDouble('-'.code)) {
+      val op = current()
+      var all = first.strings
+      if (first.range) { throw fail("Invalid set operation in character class") }
+      while (isDouble(op)) {
+        pos += 2
+        if (op == '&'.code and current() == '&'.code) { throw fail("Invalid character in character class") }
+        val next = readClassSetOperandOrRange()
+        if (next.range) { throw fail("Invalid set operation in character class") }
+        if (op == '&'.code) { all = all and next.strings }
+      }
+      if (isDouble('&'.code) or isDouble('-'.code)) { throw fail("Invalid set operation in character class") }
+      if (!eat(']'.code)) { throw fail(pos >= units.size ? "Unterminated character class" : "Invalid set operation in character class") }
+      return all
+    }
+    // A union.
+    var any = first.strings
+    while (true) {
+      if (pos >= units.size) { throw fail("Unterminated character class") }
+      if (eat(']'.code)) { return any }
+      if (isDouble('&'.code) or isDouble('-'.code)) { throw fail("Invalid set operation in character class") }
+      val next = readClassSetOperandOrRange()
+      any = any or next.strings
+    }
+  }
+
+  internal fun isDouble(c : int) : bool => current() == c and ahead(1) == c
+
+  // An operand (a nested class, \q{...}, a character or a class escape) or a range a-b.
+  internal fun readClassSetOperandOrRange() : JsSetOperand throws JsPatternError {
+    if (pos >= units.size) { throw fail("Unterminated character class") }
+    val c = current()
+    if (c == '['.code) {
+      pos += 1
+      return JsSetOperand(readClassSet(), false)
+    }
+    if (c == '\\'.code) {
+      val e = ahead(1)
+      if (e == 'q'.code) {
+        pos += 2
+        return JsSetOperand(readClassStringDisjunction(), false)
+      }
+      if (e == 'd'.code or e == 'D'.code or e == 's'.code or e == 'S'.code or e == 'w'.code or e == 'W'.code or e == 'p'.code or e == 'P'.code) {
+        pos += 1
+        readCharacterClassEscape()
+        return JsSetOperand(lastWasStrings and (e == 'p'.code), false)
+      }
+    }
+    val low = readClassSetCharacter()
+    if (current() == '-'.code and ahead(1) != '-'.code) {
+      pos += 1
+      val high = readClassSetCharacter()
+      if (low > high) { throw fail("Range out of order in character class") }
+      return JsSetOperand(false, true)
+    }
+    return JsSetOperand(false, false)
+  }
+
+  // One character of a class with v: its code point.
+  internal fun readClassSetCharacter() : int throws JsPatternError {
+    val c = current()
+    if (c < 0) { throw fail("Unterminated character class") }
+    if (c == '\\'.code) {
+      pos += 1
+      val e = current()
+      if (e < 0) { throw fail("\\ at end of pattern") }
+      if (e == 'b'.code) {
+        pos += 1
+        return 8
+      }
+      if (__jsIsClassSetReservedPunctuator(e)) {
+        pos += 1
+        return e
+      }
+      return readCharacterEscape(true)
+    }
+    if (isDouble(c) and __jsIsClassSetReservedDouble(c)) { throw fail("Invalid set operation in character class") }
+    if (__jsIsClassSetSyntaxCharacter(c)) { throw fail("Invalid character in character class") }
+    pos += 1
+    return c
+  }
+
+  // \q{...}: strings separated by |, up to and past }. True where one of them is not one
+  // character long (the empty string too).
+  internal fun readClassStringDisjunction() : bool throws JsPatternError {
+    if (!eat('{'.code)) { throw fail("Invalid escape") }
+    var strings = false
+    var size = 0
+    while (true) {
+      if (pos >= units.size) { throw fail("Unterminated character class") }
+      if (eat('}'.code)) {
+        if (size != 1) { strings = true }
+        return strings
+      }
+      if (eat('|'.code)) {
+        if (size != 1) { strings = true }
+        size = 0
+        continue
+      }
+      readClassSetCharacter()
+      size += 1
+    }
+  }
+}
+
+internal class JsSetOperand(val strings : bool, val range : bool)
+
+internal fun __jsIsSyntaxCharacter(c : int) : bool => c >= 0 and c < 0x80 and "^$\\.*+?()[]{}|".contains(c.char)
+internal fun __jsIsClassSetSyntaxCharacter(c : int) : bool => c >= 0 and c < 0x80 and "()[]{}/-\\|".contains(c.char)
+internal fun __jsIsClassSetReservedPunctuator(c : int) : bool => c >= 0 and c < 0x80 and "&-!#%,:;<=>@`~".contains(c.char)
+internal fun __jsIsClassSetReservedDouble(c : int) : bool => c >= 0 and c < 0x80 and "&!#$%*+,.:;<=>?@^`~".contains(c.char)
+
+// A group name's characters: an identifier's, with $ and _ (and ZWNJ, ZWJ after the first).
+internal fun __jsPatternIdStart(code : int) : bool =>
+  code == '$'.code or code == '_'.code or code >= 0 and code <= 0x10FFFF and !(code >= 0xD800 and code <= 0xDFFF) and code.char.isIdStart()
+internal fun __jsPatternIdContinue(code : int) : bool =>
+  code == '$'.code or code == 0x200C or code == 0x200D or code >= 0 and code <= 0x10FFFF and !(code >= 0xD800 and code <= 0xDFFF) and code.char.isIdContinue()

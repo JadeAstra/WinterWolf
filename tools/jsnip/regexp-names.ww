@@ -1,0 +1,114 @@
+// Makes lib/JSnip/PropertyNames.ww: the names a JSnip regular expression's \p{...} may give, from
+// ECMA-262's tables of Unicode properties (22.2.2.9's "Non-binary Unicode property aliases",
+// "Binary Unicode property aliases" and "Binary Unicode properties of strings") and the Unicode
+// Character Database's PropertyAliases.txt and PropertyValueAliases.txt for each property's and
+// value's other names.
+//
+//   ww tools/jsnip/regexp-names.ww                  the UCD in tests/remote/ucd-17.0.0
+//   ww tools/jsnip/regexp-names.ww <ucd folder>
+//
+// The UCD's files are fetched by tools/tests/fetch.ww (tests/remote/README.md).
+
+val args = Program.arguments
+val ucd = args.size > 0 ? args[0] : "tests/remote/ucd-17.0.0"
+val version = ucd.split("ucd-").last().trimEnd('/')
+
+// ECMA-262's binary properties: those the UCD names, and ASCII, Any and Assigned, which ECMA-262
+// defines itself (they have no other names).
+val binary = ("ASCII ASCII_Hex_Digit Alphabetic Any Assigned Bidi_Control Bidi_Mirrored Case_Ignorable Cased " +
+  "Changes_When_Casefolded Changes_When_Casemapped Changes_When_Lowercased Changes_When_NFKC_Casefolded " +
+  "Changes_When_Titlecased Changes_When_Uppercased Dash Default_Ignorable_Code_Point Deprecated Diacritic " +
+  "Emoji Emoji_Component Emoji_Modifier Emoji_Modifier_Base Emoji_Presentation Extended_Pictographic Extender " +
+  "Grapheme_Base Grapheme_Extend Hex_Digit IDS_Binary_Operator IDS_Trinary_Operator ID_Continue ID_Start " +
+  "Ideographic Join_Control Logical_Order_Exception Lowercase Math Noncharacter_Code_Point Pattern_Syntax " +
+  "Pattern_White_Space Quotation_Mark Radical Regional_Indicator Sentence_Terminal Soft_Dotted " +
+  "Terminal_Punctuation Unified_Ideograph Uppercase Variation_Selector White_Space XID_Continue XID_Start").split(" ")
+// ECMA-262 leaves out an alias its table does not list: White_Space's WSpace (the table gives
+// only space).
+val notListed : Set<string> = Set(["WSpace"])
+val ownNames : Set<string> = Set(["ASCII", "Any", "Assigned"])
+
+// A line of a UCD file, its comment taken off, as its fields.
+fun fieldsOf(line : string) : List<string>? {
+  val text = line.contains('#') ? line[0 ..< line.indexOf('#')] : line
+  if (text.trim().isEmpty()) { return null }
+  return text.split(";").map { f -> f.trim() }
+}
+
+// Each binary property's names: its long name and the UCD's others.
+val binaryNames : List<string> = []
+val aliasesOf : Map<string, List<string>> = {:}
+for (line in FilePath("$ucd/PropertyAliases.txt").readLines()) {
+  val f = fieldsOf(line)
+  if (f == null) { continue }
+  // short ; long ; others...
+  val names : List<string> = [f!![1], f!![0]]
+  for (i in 2 ..< f!!.size) { names.add(f!![i]) }
+  aliasesOf[f!![1]] = names
+}
+for (name in binary) {
+  if (name in ownNames) {
+    binaryNames.add(name)
+    continue
+  }
+  val names = aliasesOf[name]
+  if (names == null) { throw Exception("$name is not in $ucd/PropertyAliases.txt") }
+  for (n in names!!) {
+    if (!(n in notListed) and !(n in binaryNames)) { binaryNames.add(n) }
+  }
+}
+
+// General_Category's and Script's values, each with all its names.
+val categories : List<string> = []
+val scripts : List<string> = []
+for (line in FilePath("$ucd/PropertyValueAliases.txt").readLines()) {
+  val f = fieldsOf(line)
+  if (f == null or f!!.size < 3) { continue }
+  val into = f!![0] == "gc" ? categories : f!![0] == "sc" ? scripts : null
+  if (into == null) { continue }
+  // property ; short ; long ; others...
+  val names : List<string> = [f!![2], f!![1]]
+  for (i in 3 ..< f!!.size) { names.add(f!![i]) }
+  for (n in names) {
+    if (!(n in into!!)) { into!!.add(n) }
+  }
+}
+
+val strings = ["Basic_Emoji", "Emoji_Keycap_Sequence", "RGI_Emoji_Modifier_Sequence", "RGI_Emoji_Flag_Sequence",
+               "RGI_Emoji_Tag_Sequence", "RGI_Emoji_ZWJ_Sequence", "RGI_Emoji"]
+
+// The names as ww source: a set from words, lines kept under 110 characters.
+fun setText(names : view List<string>) : string {
+  val sb = StringBuilder()
+  var line = StringBuilder()
+  val lines : List<string> = []
+  for (n in names) {
+    if (line.size + n.size + 1 > 100) {
+      lines.add(line.toString())
+      line = StringBuilder()
+    }
+    line.append(n).append(" ")
+  }
+  lines.add(line.toString().trimEnd())
+  sb.append("(\n")
+  for (i in 0 ..< lines.size) {
+    sb.append("  \"").append(lines[i]).append(i + 1 < lines.size ? "\" +\n" : "\").split(\" \").toSet().frozen()\n")
+  }
+  return sb.toString()
+}
+
+val out = StringBuilder()
+out.append("// The names a regular expression's \\p{...} may give, for Unicode $version: ECMA-262's tables of\n")
+out.append("// Unicode properties, each property's and value's other names from the Unicode Character\n")
+out.append("// Database. Made by tools/jsnip/regexp-names.ww; Pattern.ww checks names against them, and\n")
+out.append("// JSnip's part J3, which matches by them, brings the characters too.\n\n")
+out.append("// Binary properties: \\p{Alphabetic}.\n")
+out.append("internal val __jsBinaryProperties : FrozenSet<string> = ").append(setText(binaryNames)).append("\n")
+out.append("// General_Category's values: \\p{Lu}, \\p{General_Category=Letter}.\n")
+out.append("internal val __jsCategoryValues : FrozenSet<string> = ").append(setText(categories)).append("\n")
+out.append("// Script's and Script_Extensions's values: \\p{Script=Greek}.\n")
+out.append("internal val __jsScriptValues : FrozenSet<string> = ").append(setText(scripts)).append("\n")
+out.append("// Properties of strings, only with the v flag: \\p{RGI_Emoji}.\n")
+out.append("internal val __jsStringProperties : FrozenSet<string> = ").append(setText(strings))
+FilePath("lib/JSnip/PropertyNames.ww").writeText(out.toString())
+println("lib/JSnip/PropertyNames.ww: ${binaryNames.size} binary property names, ${categories.size} category values, ${scripts.size} script values, Unicode $version")
