@@ -321,6 +321,22 @@ program runs. `x as frozen List<int>` checks that it is one, and throws where it
 `frozen()` makes one. `frozen` is written before `List`, `Map` or `Set`, and only in a type:
 `.frozen()` and a name `frozen` mean what they did.
 
+A list nothing else holds is frozen where it is, with nothing copied: one just made
+(`[1, 2].frozen()`, `xs.map { it * 2 }.frozen()`), or a function's local variable given a list
+just made, then only added to, changed and read (`v.add(x)`, `v[i] = x`, `v.sort()`, `v.size`,
+`for (x in v)`), with `v.frozen()` the last use of it. Passing `v` to anything, keeping it,
+capturing it in a lambda that may run later, or using it after `frozen()` makes it a copy, as
+any other `frozen()` is; what the program sees is the same either way. `ww check --explain-frozen
+<file>` says of each `frozen()` on a list which it is, and for a copy, why.
+
+```ww
+fun squares(n : int) : frozen List<int> {
+  val out : List<int> = []
+  for (i in 0..<n) { out.add(i * i) }
+  return out.frozen()                               // frozen where it is: nothing copied
+}
+```
+
 ### Constants
 
 `const` declares a value known when the program is compiled, written into each place that

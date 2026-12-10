@@ -1,0 +1,92 @@
+// frozen() on a list nothing else holds freezes the list where it is, with nothing copied (the
+// freeze-in-place plan, parts 2 and 3; tests/check/frozen_in_place.ww has which calls do). What it
+// gives is what a copy would be: frozen all the way down, a key where all it holds is stable.
+
+value Bag(val label : string, val items : List<int>)
+class Account(var balance : int)
+fun attempt(block : () -> any?) : string {
+  try { block(); return "changed" } catch (e : Exception) { return e#.name }
+}
+
+// Case A: a list just made.
+fun literal() : frozen List<int> => [1, 2, 3].frozen()
+fun mapped(xs : List<int>) : frozen List<int> => xs.map { it * 2 }.frozen()
+fun parts(s : string) : frozen List<string> => s.split(",").frozen()
+val a = literal()
+val m = mapped([1, 2])
+println(a, a is frozen, m, m is frozen List<int>, parts("x,y"))   // expect: [1, 2, 3] true [2, 4] true ["x", "y"]
+println(attempt { (a as any as open List<int>).add(4) }, a)              // expect: ClassCastException [1, 2, 3]
+
+// Case B: a local built, then frozen last.
+fun built(n : int) : frozen List<int> {
+  val v : List<int> = []
+  for (i in 0..<n) { v.add(i * i) }
+  v[0] = 7
+  v.sort()
+  v.reverse()
+  return v.frozen()
+}
+val b = built(4)
+println(b, b is frozen, attempt { (b as any as open List<int>)[0] = 1 })   // expect: [9, 7, 4, 1] true ClassCastException
+
+// A key, as a copy is: in a set and a map, the same as a list equal to it.
+val keys : Set<frozen List<int>> = setOf(built(3))
+val named : Map<frozen List<int>, string> = {:}
+named[built(2)] = "two"
+println(built(3) in keys, named[built(2)])            // expect: true two
+
+// Items of any: a list, a map or a set among them is given a frozen copy in its place, and the one
+// given is left as it was.
+fun gathered(inner : List<int>, table : Map<string, int>) : frozen List<any> {
+  val v : List<any> = [inner, table, 3, "s"]
+  v.add(setOf(1))
+  return v.frozen()
+}
+val inner = [1, 2]
+val table = {"k": 1}
+val g = gathered(inner, table)
+println(g, g[0] is frozen, g[1] is frozen, g[4] is frozen)           // expect: [[1, 2], {"k": 1}, 3, "s", {1}] true true true
+inner.add(3)
+table["j"] = 2
+println(g[0], g[1], inner is frozen)                                // expect: [1, 2] {"k": 1} false
+
+// Objects of classes are kept by identity, as a copy keeps them.
+fun accounts(x : Account) : frozen List<Account> {
+  val v = [x]
+  v.add(Account(5))
+  return v.frozen()
+}
+val acct = Account(1)
+val held = accounts(acct)
+acct.balance = 9
+println(held[0] === acct, held[0].balance, attempt { setOf(held) })  // expect: true 9 changed
+
+// Values with lists in them: those lists frozen, in the list's own items.
+fun bags(items : List<int>) : frozen List<Bag> {
+  val v = [Bag("a", items)]
+  v.add(Bag("b", [5]))
+  return v.frozen()
+}
+val given = [1]
+val bs = bags(given)
+println(attempt { bs[0].items.add(9) }, bs[0].items is frozen, given is frozen)   // expect: UnsupportedOperationException true false
+given.add(2)
+println(bs[0].items, bs[1].items)                                   // expect: [1] [5]
+
+// Many made and frozen, for the collector.
+var total = 0
+for (i in 0..<2000) { total += built(i % 7 + 1).size + gathered([i], {"n": i}).size }
+println(total)                                                       // expect: 17995
+
+// Lists returned, checked as the function returns them (native code's chkretl): a list, one that may be
+// null, and a frozen one.
+fun give(n : int) : List<int> {
+  val v = [n]
+  v.add(n)
+  return v
+}
+fun giveNull(n : int) : List<int>? => n % 3 == 0 ? null : [n]
+fun giveFrozen(n : int) : frozen List<int> => n % 2 == 0 ? [n].frozen() : [n, n].frozen()
+var sizes = 0
+for (i in 0..<200) { sizes += give(i).size + (giveNull(i)?.size ?: 0) + giveFrozen(i).size }
+println(sizes)                                                       // expect: 833

@@ -1237,6 +1237,8 @@ void registerListMethods(VM& vm) {
     vm.defineMethod(T, "toList", 0, 0, copy);
     // A copy nobody may change, which can be a key (D26).
     vm.defineMethod(T, "frozen", 0, 0, [](VM& vm, Value self, int, Value*) -> Value { return vm.frozenCopy(self); });
+    // frozen() where the checker found nothing else holds the list: the list itself frozen.
+    vm.defineMethod(T, "__frozenHere", 0, 0, [](VM& vm, Value self, int, Value*) -> Value { return vm.frozenHere(self); });
 
 
     // A new list in the opposite order; reverse() turns the list itself round.

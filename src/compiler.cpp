@@ -2632,6 +2632,8 @@ private:
     // The name a method call is compiled with: where the checker could tell which of a name's
     // several forms the call means, that form's own name, with nothing to choose when it runs.
     std::string calledName(const CallExpr& e, const std::string& name) {
+        // A list nothing else holds, frozen where it is rather than copied (the freeze-in-place plan).
+        if (name == "frozen" && session_.checker->frozenInPlace(e)) return "__frozenHere";
         const FunctionDecl* chosen = session_.checker->chosenForm(e);
         // Code copied in from an inline function of another file runs where that file's reach
         // is not: it names the extension function it means whole.

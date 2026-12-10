@@ -1186,6 +1186,10 @@ public:
     // A frozen copy of a list, a map or a set (D26), which nobody may change; the lists, maps
     // and sets inside it are frozen copies too. One already frozen is itself.
     Value frozenCopy(Value v, int depth = 0);
+    // A list nothing else holds, frozen where it is (the freeze-in-place plan): what frozenCopy
+    // would give, with the list itself in place of the copy. Only where the checker has found that
+    // nothing else holds it and nothing looks at it after (Checker::frozenInPlace).
+    Value frozenHere(Value v);
     // A frozen copy's type: the lists, maps and sets it holds frozen, as the copy freezes them,
     // so that it is what the checker says frozen() gives (8.2e).
     ObjTypeInfo* frozenArgs(ObjTypeInfo* type);

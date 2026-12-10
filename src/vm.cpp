@@ -6280,6 +6280,37 @@ Value VM::frozenCopy(Value v, int depth) {
     return keep.get();
 }
 
+Value VM::frozenHere(Value v) {
+    // Anything but a changeable list of this core's own (or another core's, in a parallel
+    // section) is given what frozen() gives it.
+    if (!v.isObjType(ObjType::List) || v.as.obj->frozen != 0 || v.as.obj->core != coreId_) return frozenCopy(v);
+    ObjList* list = asList(v);
+    bool stable = true;
+    if (list->packed()) {
+        if (list->store() == ListStore::Items) {
+            if (list->pack->itemClass->unstableKey) stable = false;
+            // Each item's lists, maps and sets frozen (G27), in the list's own items.
+            const ValueLayout& layout = layoutOf(list->pack->itemClass);
+            if (!layout.objects.empty() || !layout.values.empty())
+                for (size_t i = 0; i < list->size(); i++) freezeInside(itemAt(list, i), layout, 0);
+        }
+    } else {
+        // An item that is a list, a map or a set (of a list of any, or of a class's type) is
+        // given a frozen copy in its place: others may hold it.
+        const size_t n = list->size();
+        for (size_t i = 0; i < n; i++) {
+            const Value item = list->values()[i];
+            if (!item.isObj() && item.kind != ValueKind::Small && item.kind != ValueKind::Ref) continue;
+            const Value made = frozenCopy(item, 1);
+            list->values()[i] = made;
+            stable = stable && stableKey(made);
+        }
+    }
+    list->type = frozenArgs(list->type);
+    list->frozen = stable ? 1 : 2;
+    return v;
+}
+
 // ---- Lazy values (D37) ----
 
 // Tells the threads waiting for a lazy value that it is there, or that working it out failed.
