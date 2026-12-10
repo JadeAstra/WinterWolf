@@ -1,0 +1,119 @@
+// frozen() where something else may hold the list or look at it after: a copy, as frozen() always
+// was (the freeze-in-place plan, part 5's tests). In each, the list the code kept still takes a
+// write, and what frozen() gave does not see it. tests/check/frozen_in_place.ww has why each copies
+// (ww check --explain-frozen); tests/frozen_in_place.ww has those frozen where they are.
+
+class Holder(var items : List<int>)
+fun attempt(block : () -> any?) : string {
+  try { block(); return "changed" } catch (e : Exception) { return e#.name }
+}
+
+// An alias kept: w is the list, and still takes a write after out.frozen().
+fun aliased() : string {
+  val out : List<int> = [1]
+  val w = out
+  val f = out.frozen()
+  w.add(2)
+  return "$f $w"
+}
+println(aliased())                                                    // expect: [1] [1, 2]
+
+// A field's list.
+val h = Holder([1])
+val fromField = h.items.frozen()
+h.items.add(2)
+println(fromField, h.items)                                           // expect: [1] [1, 2]
+
+// An item of another list.
+val rows : List<List<int>> = [[1]]
+val row = rows[0].frozen()
+rows[0].add(2)
+println(row, rows)                                                    // expect: [1] [[1, 2]]
+
+// An argument: the caller still has it.
+fun frozenArgument(v : List<int>) : frozen List<int> => v.frozen()
+val mine = [1]
+val fromArgument = frozenArgument(mine)
+mine.add(2)
+println(fromArgument, mine)                                           // expect: [1] [1, 2]
+
+// A lambda that may run later: it holds the list.
+fun kept() : Pair<frozen List<int>, () -> unit> {
+  val v : List<int> = [1]
+  val later = { v.add(2) }
+  return Pair(v.frozen(), later)
+}
+val k = kept()
+k.second()
+println(k.first)                                                      // expect: [1]
+
+// A task on another core.
+suspend fun tasked() : frozen List<int> {
+  val v : List<int> = [1]
+  val t = thread { v.size }
+  t.get()
+  return v.frozen()
+}
+println(tasked())                                                     // expect: [1]
+
+// Used after frozen().
+fun usedAfter() : string {
+  val v : List<int> = [1]
+  val f = v.frozen()
+  v.add(2)
+  return "$f $v"
+}
+println(usedAfter())                                                  // expect: [1] [1, 2]
+
+// Frozen in a loop it was not declared in: each round's frozen() a list of its own.
+fun looped() : List<frozen List<int>> {
+  val v : List<int> = []
+  val out : List<frozen List<int>> = []
+  for (i in 0..<3) {
+    v.add(i)
+    out.add(v.frozen())
+  }
+  return out
+}
+println(looped())                                                     // expect: [[0], [0, 1], [0, 1, 2]]
+
+// A var given another list.
+fun reassigned() : string {
+  var v : List<int> = [1]
+  val first = v
+  v = [2]
+  val f = v.frozen()
+  first.add(3)
+  return "$f $first"
+}
+println(reassigned())                                                 // expect: [2] [1, 3]
+
+// Lists of changeable lists: copied, the inner lists frozen copies; the outer a key.
+fun nested() : frozen List<frozen List<int>> {
+  val v : List<List<int>> = [[1], [2]]
+  val f = v.frozen()
+  v[0].add(9)
+  return f
+}
+val n = nested()
+val nestedKeys : Set<frozen List<frozen List<int>>> = setOf(n)
+println(n, n[0] is frozen, [[1], [2]].frozen() in nestedKeys)         // expect: [[1], [2]] true true
+
+// Native code: the same in a function called enough times that native code runs it; the list
+// kept and changed after each copy, the copy never changed.
+fun builtAndKept(n : int, kept : List<List<int>>) : frozen List<int> {
+  val v : List<int> = []
+  for (i in 0..<n) { v.add(i) }
+  kept.add(v)
+  return v.frozen()
+}
+val keptLists : List<List<int>> = []
+var sum = 0
+var refused = 0
+for (i in 0..<300) {
+  val f = builtAndKept(i % 5 + 1, keptLists)
+  keptLists[keptLists.size - 1].add(100)
+  sum += f.size
+  if (attempt { (f as any as open List<int>).add(1) } != "changed") { refused += 1 }
+}
+println(sum, refused, keptLists[0])                                   // expect: 900 300 [0, 100]

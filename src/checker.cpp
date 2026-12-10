@@ -5327,6 +5327,12 @@ struct Checker::Impl {
         if (freshListMaker(f)) freshListCalls.insert(&at);
         else if (keepingMethod(f)) keepingCalls.insert(&at);
     }
+    // A list's own methods of ww.exe's (no std function) that keep nothing: ensureCapacity, room
+    // made (BigInt's builders, the freeze-in-place plan's part 5).
+    void noteNativeListCall(const CallExpr& c, const MemberExpr& m, const Type& receiver) {
+        if (silent > 0 || m.name != "ensureCapacity" || withNull(receiver, false).kind != Type::List) return;
+        keepingCalls.insert(&c);
+    }
     // The function, not a lambda, whose code is being checked; null at a file's top level and
     // in a class's fields.
     const FunctionDecl* frozenScope() const {
@@ -12720,6 +12726,7 @@ struct Checker::Impl {
             Type obj = expr(*m.object);
             noteAskedOf(m, obj);
             if (m.name == "frozen" && c.args.empty()) noteFrozen(c, obj, m.safe);
+            noteNativeListCall(c, m, obj);
             if (obj.unknown()) {
                 for (const ExprPtr& a : c.args) expr(*a);
                 return unknownType();

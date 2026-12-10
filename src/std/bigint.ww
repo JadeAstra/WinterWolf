@@ -602,6 +602,12 @@ op float./(other : view BigInt) : float => __bigFloatDividedBy(this, other)
 
 val __BIG_BASE = 1073741824   // 2^30
 val __BIG_MASK = 1073741823
+// No digits, for a builder that gives none: frozen, as their lists are.
+val __BIG_NONE : frozen List<int> = __bigNoDigits()
+fun __bigNoDigits() : frozen List<int> {
+  val none : List<int> = []
+  return none.frozen()
+}
 
 // A list of digits with the zeros at its top taken off.
 fun __bigTrim(d : List<int>) : List<int> {
@@ -619,7 +625,7 @@ fun __bigOfInt(n : int) : BigInt {
     d.add(v & __BIG_MASK)
     v = v >> 30
   }
-  return BigInt(n < 0 ? -1 : 1, d)
+  return BigInt(n < 0 ? -1 : 1, d.frozen())
 }
 
 // Exactly, cut toward zero: the float's whole part a digit at a time from the top, each step a
@@ -763,7 +769,7 @@ fun __bigCmpMag(a : view List<int>, b : view List<int>) : int {
 // a + b, two sizes with no zeros at their tops: the digits added as they are made (no list of
 // zeros filled first), the two parts' loops apart, the carry's digit only where there is one; the
 // room for them made first (each list grown as it went was 1.7 us of 4 for 630 digits).
-fun __bigAddMag(a : view List<int>, b : view List<int>) : List<int> {
+fun __bigAddMag(a : view List<int>, b : view List<int>) : frozen List<int> {
   val long = a.size >= b.size ? a : b
   val short = a.size >= b.size ? b : a
   val out : List<int> = []
@@ -780,11 +786,11 @@ fun __bigAddMag(a : view List<int>, b : view List<int>) : List<int> {
     carry = s >> 30
   }
   if (carry != 0) { out.add(carry) }
-  return out
+  return out.frozen()
 }
 
 // a - b, where a is not below b.
-fun __bigSubMag(a : view List<int>, b : view List<int>) : List<int> {
+fun __bigSubMag(a : view List<int>, b : view List<int>) : frozen List<int> {
   val out : List<int> = []
   out.ensureCapacity(a.size)
   var borrow = 0
@@ -798,11 +804,12 @@ fun __bigSubMag(a : view List<int>, b : view List<int>) : List<int> {
     out.add(s & __BIG_MASK)
     borrow = (s >> 30) & 1
   }
-  return __bigTrim(out)
+  while (out.isNotEmpty() and out[out.size - 1] == 0) { out.removeLast() }
+  return out.frozen()
 }
 
 // A size plus a digit (0 to 2^30 - 1).
-fun __bigAddDigit(a : view List<int>, d : int) : List<int> {
+fun __bigAddDigit(a : view List<int>, d : int) : frozen List<int> {
   val out : List<int> = []
   out.ensureCapacity(a.size + 1)
   var carry = d
@@ -812,11 +819,11 @@ fun __bigAddDigit(a : view List<int>, d : int) : List<int> {
     carry = s >> 30
   }
   if (carry != 0) { out.add(carry) }
-  return out
+  return out.frozen()
 }
 
 // A size minus a digit (0 to 2^30 - 1) not above it.
-fun __bigSubDigit(a : view List<int>, d : int) : List<int> {
+fun __bigSubDigit(a : view List<int>, d : int) : frozen List<int> {
   val out : List<int> = []
   out.ensureCapacity(a.size)
   var borrow = d
@@ -825,7 +832,8 @@ fun __bigSubDigit(a : view List<int>, d : int) : List<int> {
     out.add(s & __BIG_MASK)
     borrow = (s >> 30) & 1
   }
-  return __bigTrim(out)
+  while (out.isNotEmpty() and out[out.size - 1] == 0) { out.removeLast() }
+  return out.frozen()
 }
 
 // The number with sign `sa` and size `a`, plus `v` (above -2^30, below 2^30): no BigInt made of v.
@@ -850,8 +858,8 @@ fun __bigAdd(sa : int, a : view List<int>, sb : int, b : view List<int>) : BigIn
 
 // Long multiplication; Karatsuba's way where both are long (each half times each half three
 // times, not four), from 48 digits.
-fun __bigMulMag(a : view List<int>, b : view List<int>) : List<int> {
-  if (a.isEmpty() or b.isEmpty()) { return [] }
+fun __bigMulMag(a : view List<int>, b : view List<int>) : frozen List<int> {
+  if (a.isEmpty() or b.isEmpty()) { return __BIG_NONE }
   if (a.size >= 48 and b.size >= 48) { return __bigKaratsuba(a, b) }
   val out : List<int> = List(a.size + b.size) { 0 }
   for (i in 0 ..< a.size) {
@@ -871,10 +879,11 @@ fun __bigMulMag(a : view List<int>, b : view List<int>) : List<int> {
       k += 1
     }
   }
-  return __bigTrim(out)
+  while (out.isNotEmpty() and out[out.size - 1] == 0) { out.removeLast() }
+  return out.frozen()
 }
 
-fun __bigKaratsuba(a : view List<int>, b : view List<int>) : List<int> {
+fun __bigKaratsuba(a : view List<int>, b : view List<int>) : frozen List<int> {
   val half = Math.max(a.size, b.size) / 2
   val aLow = __bigTrim(a[0 ..< Math.min(half, a.size)].toList())
   val aHigh = a.size > half ? a[half ..< a.size] : []
@@ -887,14 +896,14 @@ fun __bigKaratsuba(a : view List<int>, b : view List<int>) : List<int> {
 }
 
 // Times the base to the power `n`: `n` zero digits put under it.
-fun __bigShiftDigits(d : List<int>, n : int) : List<int> {
+fun __bigShiftDigits(d : view List<int>, n : int) : view List<int> {
   if (d.isEmpty()) { return d }
   val out : List<int> = List(n) { 0 }
   out.addAll(d)
   return out
 }
 
-fun __bigShlMag(d : view List<int>, by : int) : List<int> {
+fun __bigShlMag(d : view List<int>, by : int) : frozen List<int> {
   val whole = by / 30
   val part = by % 30
   val out : List<int> = List(whole + d.size + 1) { 0 }
@@ -909,20 +918,22 @@ fun __bigShlMag(d : view List<int>, by : int) : List<int> {
     }
     out[whole + d.size] = carry
   }
-  return __bigTrim(out)
+  while (out.isNotEmpty() and out[out.size - 1] == 0) { out.removeLast() }
+  return out.frozen()
 }
 
-fun __bigShrMag(d : view List<int>, by : int) : List<int> {
+fun __bigShrMag(d : view List<int>, by : int) : frozen List<int> {
   val whole = by / 30
   val part = by % 30
-  if (whole >= d.size) { return [] }
+  if (whole >= d.size) { return __BIG_NONE }
   val out : List<int> = List(d.size - whole) { 0 }
   for (i in 0 ..< out.size) {
     val low = d[whole + i] >> part
     val high = part > 0 and whole + i + 1 < d.size ? (d[whole + i + 1] << (30 - part)) & __BIG_MASK : 0
     out[i] = low | high
   }
-  return __bigTrim(out)
+  while (out.isNotEmpty() and out[out.size - 1] == 0) { out.removeLast() }
+  return out.frozen()
 }
 
 // A size divided by a digit: [the quotient, the rest].
@@ -1100,8 +1111,8 @@ fun __bigParse(text : string, radix : int) : BigInt? {
 }
 
 // A size times a digit.
-fun __bigMulSmall(a : view List<int>, by : int) : List<int> {
-  if (by == 0) { return [] }
+fun __bigMulSmall(a : view List<int>, by : int) : frozen List<int> {
+  if (by == 0) { return __BIG_NONE }
   // The digits as they are made; the top one never 0 (no zeros at a's top, `by` not 0).
   val out : List<int> = []
   out.ensureCapacity(a.size + 1)
@@ -1112,7 +1123,7 @@ fun __bigMulSmall(a : view List<int>, by : int) : List<int> {
     carry = t >> 30
   }
   if (carry != 0) { out.add(carry) }
-  return out
+  return out.frozen()
 }
 
 fun __bigToString(x : view BigInt, radix : int) : string {
