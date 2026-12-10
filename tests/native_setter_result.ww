@@ -1,0 +1,46 @@
+// A setter called from native code (a property write, R_SET_PROP_SS) whose own native code leaves for the VM partway (its
+// `owner?.note(..)`, a call native code does not make), the caller's code then the VM's: the setter's result dropped at its
+// return, as the VM's own call of a setter drops it, the caller's stack as deep as before (0.9.50277: jade_controls's ListBox.onEvent,
+// `selected -= 1` then `onSelect(selected)` called on the setter's result, an int; it replaces the fix of
+// B132, tests/native_setter_left.ww, which went on in the slow copy past SET_PROP). Every answer is what `ww --interpret` gives.
+
+class Owner {
+  val seen : List<string> = []
+  fun note(i : int) {
+    if (seen.size < 4) { seen.add("row $i") }
+  }
+}
+
+class Picker(val owner : Owner?) {
+  var onPick : (int) -> unit = {}
+  var picked = 0
+    set(value) {
+      field = value
+      owner?.note(value)
+    }
+  fun up() {
+    if (picked > -1000000) {
+      picked -= 1
+      onPick(picked)
+    }
+  }
+  fun down(n : int) {
+    picked = picked + n
+    onPick(picked)
+  }
+}
+
+var total = 0
+val owner = Owner()
+val p = Picker(owner)
+p.onPick = { i -> total += i & 15 }
+for (i in 0 ..< 3000) { p.up() }
+println(total)                       // expect: 22532
+for (i in 0 ..< 3000) { p.down(i % 3) }
+println("${p.picked} $total")        // expect: 0 45056
+println(owner.seen)                  // expect: ["row -1", "row -2", "row -3", "row -4"]
+val q = Picker(null)
+var other = 0
+q.onPick = { i -> other += i }
+for (i in 0 ..< 3000) { q.up() }
+println(other)                       // expect: -4501500

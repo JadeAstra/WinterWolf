@@ -298,7 +298,7 @@ struct RegionContext {
     // calls, the caller's own where the call came right after a WITH_FRAME_DESTINATION left out (CallInfo::passesDest),
     // else null. mkdest makes the value there, as the VM does; null, it asks the VM (RegionShared::destination).
     const void* dest;
-    // Where the places of a callee with places (FunctionProto::nativePlaceCount) start in the line's PlaceArena (0.9.50247): past those
+    // Where the places of a callee with places (FunctionProto::nativePlaceCount) start in the line's PlaceArena (0.9.50277): past those
     // of the running frame, or of the nearest frame under it with places, as VM::placesStart finds a frame's; and the arena's end.
     // Copied to each callee (kSharedContextWords), one with places given its own past them. Null as a region is entered from the
     // VM: found the first time a call of a callee with places needs them (plcnext, RegionShared::placesNext).
@@ -369,49 +369,69 @@ struct RegionShared {
     // The place given for the result of the function whose frame the region runs on (VM::destinationForRegion, 0.9.5234): its
     // frame's destination, a Value; null where it takes none or the top frame is not the region's.
     const void* (*destination)(void* vm, const void* base) noexcept;
-    // SET_PLACE after a call native code made, given no place (0.9.50247: jade_layout's `val p = cell.component.prefSize()`,
+    // SET_PLACE after a call native code made, given no place (0.9.50277: jade_layout's `val p = cell.component.prefSize()`,
     // the call after WITH_PLACE the VM's before): what the call gave (value) copied into the frame's place (an ObjPlace),
     // and the variable's slot (slot) a Ref to it, as VM::setPlace does; false where the VM is to do it.
     bool (*setPlace)(void* vm, const void* value, void* slot, void* place) noexcept;
-    // Whether the Ref (value) points at a value of the class cls, as the VM's refClass finds it (0.9.50247, refsub: a Ref into an
+    // Whether the Ref (value) points at a value of the class cls, as the VM's refClass finds it (0.9.50277, refsub: a Ref into an
     // object or one deeper than an item's, whose class the Ref does not say).
     bool (*refClassIs)(const void* value, const void* cls) noexcept;
-    // FIELD_DESTINATION (0.9.50247: jade_layout's `sizesCache = content.sizes()` in Component.sizes, the way its cache is made again, the
+    // FIELD_DESTINATION (0.9.50277: jade_layout's `sizesCache = content.sizes()` in Component.sizes, the way its cache is made again, the
     // VM's before): the place the field of the name (an ObjString) keeps a value in, inside the object (obj), into out; null where none.
     void (*fieldDestination)(const void* obj, const void* name, void* out) noexcept;
-    // RegionContext::placesNext and placesEnd (0.9.50247, plcnext): found for the context (ctx), past the places of the VM's running frame
+    // RegionContext::placesNext and placesEnd (0.9.50277, plcnext): found for the context (ctx), past the places of the VM's running frame
     // or the nearest under it with some, the line's arena made where it has none.
     void (*placesNext)(void* vm, void* ctx) noexcept;
-    // A call of a class's static that is C++ the VM calls (an ObjNative marked leaf, 0.9.50247: `__text.width(handle, s)` in TextFont.width,
+    // A call of a class's static that is C++ the VM calls (an ObjNative marked leaf, 0.9.50277: `__text.width(handle, s)` in TextFont.width,
     // step callnat): made as the VM's invoke makes it, the frame at base its slots (call a NativeStaticCall), its result in its slot; false
     // where the VM is to make it (another value there, not one native code may call, an argument the VM boxes, anything thrown).
     bool (*callNative)(void* vm, const void* call, void* base) noexcept;
-    // A field of another value type of a value a region makes (0.9.50247, dstv: `Sizes(pref, pref, Size(...))`): the value in `value` (a
+    // A field of another value type of a value a region makes (0.9.50277, dstv: `Sizes(pref, pref, Size(...))`): the value in `value` (a
     // Ref, a box) written into the one in `made` (a Ref or a box, as mkdest, mkbox, mkplace make it) at the field (a ValueField of
     // the class cls), as the VM's makeFromHeader writes it; false where the VM is to make it (its class not the field's, say).
     bool (*writeField)(void* vm, const void* made, const void* field, const void* cls, const void* value) noexcept;
-    // R_SET_PROP of a field kept inside the object (an inline value, 0.9.50247, setinl: `sizesCache = content.sizes()`): the value in `given`
+    // R_SET_PROP of a field kept inside the object (an inline value, 0.9.50277, setinl: `sizesCache = content.sizes()`): the value in `given`
     // (a box or a Ref of the field's class) copied into the object in `obj` as the VM's quick way copies it, its place's cache at `cache`;
     // false where the VM is to write it.
     bool (*setInline)(void* vm, const void* obj, const void* cache, const void* given) noexcept;
-    // R_GET_PATH (0.9.50247, getpath: `e.insets.left`, a field of a value kept inside an object): the field read from the object or Ref in
+    // R_GET_PATH (0.9.50277, getpath: `e.insets.left`, a field of a value kept inside an object): the field read from the object or Ref in
     // `obj` into `out`, as the VM's quick way reads it by its place's cache at `cache`; false where the VM is to read it.
     bool (*readPath)(void* vm, const void* obj, const void* cache, void* out) noexcept;
-    // A value of a value type copied into the object a region made (boxiv, 0.9.50247): the object in `obj`, the field an
+    // A value of a value type copied into the object a region made (boxiv, 0.9.50277): the object in `obj`, the field an
     // ObjectPlan::Argument with `inlined`, the value fitsField took.
     void (*writeInline)(void* vm, const void* obj, const void* field, const void* value) noexcept;
-    // ITER_INIT of a list, a string or bytes (0.9.50247, iterinit): the iterator made in `slot` from what it holds, as makeIterator
+    // ITER_INIT of a list, a string or bytes (0.9.50277, iterinit): the iterator made in `slot` from what it holds, as makeIterator
     // makes it; false where the VM is to (anything else, a parallel section's band, another core's object).
     bool (*iterInit)(void* vm, void* slot) noexcept;
-    // BUILD_LIST 0 with its TAG_COLLECTION (0.9.50248, mklistt): an empty list of `type` (an ObjTypeInfo) in `slot`, as the VM
+    // BUILD_LIST 0 with its TAG_COLLECTION (0.9.50277, mklistt): an empty list of `type` (an ObjTypeInfo) in `slot`, as the VM
     // makes and types it; false where the VM is to (another core).
     bool (*makeList)(void* vm, void* slot, const void* type) noexcept;
+    // BUILD_LIST of `count` items with its TAG_COLLECTION (0.9.50277, mklistn: `[e]` of `grid[key, default = []] += [e]`): a list of `type`
+    // (an ObjTypeInfo, or null for none) holding the values at `items`, as the VM makes, owns and types it, into `slot` (which may be the
+    // first item's); false where the VM is to (another core).
+    bool (*makeListOf)(void* vm, void* slot, const void* type, const void* items, int64_t count) noexcept;
+    // `a + b` of a list `a` (0.9.50277, listplus): a new list as the VM's + makes it (VM::listPlus: the item, or the items of a collection,
+    // after a's), into `out`; false where the VM is to (another core, or what the VM's would throw: an item of another type).
+    bool (*listPlus)(void* vm, const void* a, const void* b, void* out) noexcept;
+    // OWN_LOCAL of a Ref in `slot` (0.9.50277, ownref): made the variable's own value as the VM's OwnLocal makes it (a copy, in a box
+    // where the value is not small); false where the VM is to (another core, a Ref it cannot read now).
+    bool (*ownRef)(void* vm, void* slot) noexcept;
+    // An object of class `cls` (an ObjClass) made for its initializer called from native code (0.9.50277, mkblank, CallInfo::makes): as
+    // VM::construct makes one before the call, being made, into `slot`; false, null there, where the VM is to make it.
+    bool (*makeBlank)(void* vm, const void* cls, void* slot) noexcept;
+    // `list.sum()` of std's List.sum (0.9.50277, sumlist): the total of a packed List<int> (`want` kTypeInt) or List<float> (kTypeFloat) with
+    // no nulls, into `out`, as __num.sum gives it, where `name` (the call's) still finds std's List.sum; false where the VM is to call it
+    // (another sum of a program's, another kind of list, an overflow).
+    bool (*listSum)(void* vm, const void* list, const void* name, int64_t want, void* out) noexcept;
+    // `list.toList()` (0.9.50277, copylist): the list's own toList (the built-in method `name` finds) made into `out`, then typed as the
+    // TAG_COLLECTION after it types it where `type` (an ObjTypeInfo) is not null; false (nothing written) where the VM is to call it.
+    bool (*copyList)(void* vm, const void* list, const void* name, const void* type, void* out) noexcept;
 };
 // What step callnat calls (RegionShared::callNative): kept as long as the region's code is.
 struct NativeStaticCall {
     const void* cls = nullptr;   // the class seen in the receiver's slot as the region was made (an ObjClass)
     const void* name = nullptr;  // the static's name (an ObjString)
-    // Or a global function called by R_CALL (0.9.50247: compareValues in std's maxOfOrNull): the very one (an ObjNative), slot `receiver`
+    // Or a global function called by R_CALL (0.9.50277: compareValues in std's maxOfOrNull): the very one (an ObjNative), slot `receiver`
     // the callee's; cls and name null.
     const void* fn = nullptr;
     int receiver = 0, result = 0, argc = 0;
@@ -457,7 +477,7 @@ struct ObjectPlan {
         // The check fitsv makes in the code itself, the rest by the VM (fitsField): 0 none; 1 any value (null, a
         // bool, a number, an object); 2 a string; 3 a string or null.
         uint8_t quick = 0;
-        // Or a value of a value type kept inside the object (0.9.50247: an ObjClass::InlineField, `declared` its FieldDecl): checked by fitsv
+        // Or a value of a value type kept inside the object (0.9.50277: an ObjClass::InlineField, `declared` its FieldDecl): checked by fitsv
         // (as CHECK_PARAM checks it where the initializer does, checkType and checkClass), its bytes copied in after mkobj by boxiv, and
         // the field's slot, `offset` bytes from the object's start, given a Ref to them.
         const void* inlined = nullptr;
@@ -494,8 +514,16 @@ struct CallInfo {
     // A method of a value type (2026-12-07: `for (p in ps) { p.step(...) }`): the receiver a value of class `cls` where it
     // is kept, a Ref to a list's item or a frame's place, or a box of it, not an object (steps_x64.cpp's valueReceiver).
     bool valueClass = false;
+    // Its number where the class's values are kept in the value itself (ObjClass::smallId, ValueKind::Small, 0.9.50277):
+    // the receiver may be such a value too, its slot's kind Small and its number in the slot's high 32 bits.
+    uint32_t smallId = 0;
     bool byProto = false;
     int f = 0, s = 0, a = 0, argc = 0;    // the call's slots: the function, where its frame starts, its result
+    // A setter's call (planSetter): its result not wanted. Where its callee leaves, the frame the VM is given drops it at its return
+    // (kOutDropResult, kDropResult), as the VM's own call of a setter (memberSet) does; else its result is pushed where the caller's
+    // top is to be, and the caller goes on with its stack one deeper (0.9.50277: jade_controls's ListBox.onEvent, `selected -= 1`, its
+    // setter left at `owner?.invalidate()`, then `onSelect(selected)` called on that result, an int).
+    bool dropsResult = false;
     uint8_t flags = 0;                    // bit k - 1: argument k a constant
     uint8_t x[kNativeCallArgs] = {};      // each argument's slot, or its constant's number
     uint8_t kinds[kNativeCallArgs] = {};  // the kind each argument in a slot must be (its parameter's check), 0 for any
@@ -524,6 +552,13 @@ struct CallInfo {
     // 2026-12-03: toww's `bus.matches(addr, bytes)`): the ObjType its argument must be, plus one; 0 for any. Null
     // too where `nullable` says. (Read as `classes`.)
     uint8_t objTypes[kNativeCallArgs] = {};
+    // For a parameter of a value type kept in the value itself (0.9.50277: colors_values's `blend(over : Rgba, ..)`): the
+    // type's number (ObjClass::smallId) its argument's slot must hold, its kind Small; 0 for none. (Read as `classes`.)
+    uint32_t smalls[kNativeCallArgs] = {};
+    // For a parameter of a value type kept in a box or a place (0.9.50277: owned_calls's `keep(b : Box)`, given `Box(i, i + 1)`
+    // made in a frame's place): bit k set where `classes[k]` is such a type's class, its argument a Ref, none deep, to a frame's
+    // place of the class, or a box of it (no instance, which the check of a class's asks for); anything else the VM's call.
+    uint8_t valueArgs = 0;
     // Of a table call (ncallv), what a class met after the region was made needs to be given a place of the table
     // while the program runs (fillCallTable, 2026-12-06): the method's name (an ObjString), the kind every callee's
     // result is to be of where the code after the call takes it so (0: any), and the function whose parameters of a
@@ -539,27 +574,33 @@ struct CallInfo {
     // __parallelReplace, `items[index] = transform(item)`: the item, PLACE_INDEX's Ref), given to the callee as its dest,
     // as the VM gives it; -1 for none.
     int16_t destSlot = -1;
-    // Right after a WITH_REF_RESULT left out (0.9.50247): a Value that is undefined, given to the callee as its dest, as the
+    // Right after a WITH_REF_RESULT left out (0.9.50277): a Value that is undefined, given to the callee as its dest, as the
     // VM's WITH_REF_RESULT gives its frame (the caller keeps a Ref the callee gives back where it is: jade_layout's
     // `sizes().pref`, a lambda's `it.moved(...).x`); a Ref given back that is not to a frame's own place taken as it is
     // (refTaken, x86-64). Null for none.
     const void* keptDest = nullptr;
-    // The places the callee keeps values of its variables in (FunctionProto::nativePlaceCount, 0.9.50247): given it past the caller's
+    // The places the callee keeps values of its variables in (FunctionProto::nativePlaceCount, 0.9.50277): given it past the caller's
     // (RegionContext::placesNext), as the VM's ENTER_PLACES gives them; no room, the VM's call. 0 for none.
     int placeCount = 0;
-    // A static function of a class called through the class (0.9.50247: GridPane.sizes's `GridPane.numCols(e.cells)`): the class slot `f`
+    // A static function of a class called through the class (0.9.50277: GridPane.sizes's `GridPane.numCols(e.cells)`): the class slot `f`
     // must hold, the very one, `closure` the function its statics held as the region was made; the callee given the closure in its slot
     // 0, as the VM's call gives it. Where a static function was ever assigned over (staticFunReplaced), the VM's call. Null for any other.
     const void* staticOf = nullptr;
-    // Of a call that met more than one class (0.9.50247): its callee dropped is the VM's call, not a miss, as a table call's (tableDroppedMisses):
+    // Of a call that met more than one class (0.9.50277): its callee dropped is the VM's call, not a miss, as a table call's (tableDroppedMisses):
     // the caller goes on making the other classes' calls (Component.sizes's `content.sizes()`, GridPane.sizes dropped for leaving at
     // each call, Component.sizes then dropped for its misses, and its callers after it).
     bool droppedNoMiss = false;
+    // An object made and its class's initializer called on it (0.9.50277: GridPane.tracks's `Tracks(nc, nr)`, whose initializer works its
+    // lists out, no plan of fields: the VM's, so that the whole function was left to the VM, and each of its calls of prefSize, minSize and
+    // maxSize a way into their native code and out): the class slot `f` must hold, the very one; `closure` its initializer. The object
+    // made first (step mkblank, VM::blankForRegion) in the callee's slot 0, as VM::construct makes it; where it returns, the object no
+    // longer being made (its RETURN_INIT's work, which the callee's return leaves out). Null for any other call. (x86-64 alone.)
+    const void* makes = nullptr;
 };
 // Set by the VM where a program assigns over a static function or a static holding one (`A.f = { 2 }`, VM::assignStatic): every call of a
 // static through its class the VM's from then on (CallInfo::staticOf), as native code checks the class alone. Never cleared.
 inline uint8_t staticFunReplaced = 0;
-// CallInfo::kinds of a parameter of type Number (0.9.50247: Font.width's and Font.engineAt's `scale`): an int or a float, no ValueKind.
+// CallInfo::kinds of a parameter of type Number (0.9.50277: Font.width's and Font.engineAt's `scale`): an int or a float, no ValueKind.
 inline constexpr uint8_t kKindNumber = 0xFE;
 // A place of a call's table (CallInfo::table): what ncall's CallInfo holds of one callee.
 struct CallTableEntry {
@@ -579,6 +620,7 @@ constexpr int kOutLeft = 52;     // a way out's bit: left under callees, their f
 constexpr int kOutCallSlot = 56; // and in a frame left (NativeLeft::out), from this bit, the slot S of the call it was called by
 constexpr int kOutInlined = 53;  // and in a frame left, a mark: left from a body put in place (part 7), its misses the caller's region's
 constexpr int kOutClassMiss = 54; // a way out's bit: a miss where a method call met a class its region had not (part 7.3)
+constexpr int kOutDropResult = 55; // and in a frame left, a mark: its call's result not wanted (a setter's, CallInfo::dropsResult): kDropResult
 // Every C++ function a region calls (the context's above): whatever it throws caught here, before
 // the region's code, and answered `failed` (the region leaves, and the VM does the work again,
 // throwing where it throws). No C++ exception goes through native code (emitter plan part 2: no

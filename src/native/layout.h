@@ -105,6 +105,7 @@ constexpr uint8_t kTypeIterator = 11;
 constexpr uint8_t kTypeInstance = 8;
 constexpr int kInstShape = 32, kInstData = 48;
 constexpr int kInstClass = 24;  // its class (ObjInstance::cls)
+constexpr int kInstConstructing = 40;  // whether it is being made (ObjInstance::constructing, 0.9.50277: cleared where native code made it, mkblank)
 constexpr int kClassSuper = 48;  // a class's parent (ObjClass::super; before any std container, alike everywhere)
 constexpr uint8_t kKindUndefined = 5, kKindRef = 7;
 // A value of a value type (M9.5 B1): a Ref (the object holding it, a list of items say, the item's

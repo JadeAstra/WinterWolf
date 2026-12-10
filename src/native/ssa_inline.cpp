@@ -56,7 +56,7 @@ const std::set<std::string, std::less<>>& noSlots() {
 const std::set<std::string, std::less<>>& frameSlots() {
     static const std::set<std::string, std::less<>> stems = [] {
         std::set<std::string, std::less<>> s = {"isnull", "loadflag", "loadi",  "storei", "storeby", "storeb", "nullslot", "poisonslot",
-                                                "copyslot", "chki",  "chklist", "loadf",  "storef", "setnull", "notnull", "chkf",
+                                                "copyslot", "chki",  "chklist", "fitot", "loadf",  "storef", "setnull", "notnull", "chkf",
                                                 "chkint", "chkbyk", "getpi",  "getpf",  "settrue", "setfalse", "getpv",
                                                 "setpi",  "setpf",  "setpv",  "setpb",  "idxw",    "idxwk",    "idxf",
                                                 "idxfk",  "setwi",  "setf",   "setpc",  "isplace"};
@@ -71,9 +71,26 @@ const std::set<std::string, std::less<>>& frameSlots() {
 // 2026-12-08: a parallel stream's `map { it.x * 0.5 + it.dx }`, the lambda's body not put in place in __parallelMap for
 // them, and the lambda only a body, the VM's call at every item.)
 
+// Steps that make a value of a value type, or read the global its class is in, or check a result's class (0.9.50277: a callee's
+// `return Ball(nx, ny, ..)`, map_moved's Ball.moved, put in place so that what it makes may be kept in registers, ssa_objects.cpp):
+// getg writes its slot2 (its slot unused); mkdest and mkbox read the class in their slot and write the value to their slot2;
+// dsti, dstf, dstb, boxi, boxf and boxb write a field of the value in their slot; fitst reads its slot and the class in its slot2.
+// Put in place, mkdest is mkbox and dst* box*: the place a function is given for its result is the caller's, not the call's.
+// WW_INLINE_VALUES=0: none of them taken, as before.
+bool valueStep(std::string_view stem) {
+    static const bool on = [] {
+        const char* asked = std::getenv("WW_INLINE_VALUES");
+        return asked == nullptr || std::string(asked) != "0";
+    }();
+    return on && (stem == "getg" || stem == "mkdest" || stem == "mkbox" || stem == "dsti" || stem == "dstf" || stem == "dstb" || stem == "boxi" ||
+                  stem == "boxf" || stem == "boxb" || stem == "fitst");
+}
+// Those of them that write their slot2, a slot of the frame.
+bool writesSlot2(std::string_view stem) { return stem == "getg" || stem == "mkdest" || stem == "mkbox"; }
+
 // Of those, the ones that only read their slot.
 bool readsSlotOnly(std::string_view stem) {
-    return stem == "isnull" || stem == "loadflag" || stem == "loadi" || stem == "loadf" || stem == "chki" || stem == "chklist" || stem == "chkf" ||
+    return stem == "isnull" || stem == "loadflag" || stem == "loadi" || stem == "loadf" || stem == "chki" || stem == "chklist" || stem == "fitot" || stem == "chkf" ||
            stem == "chkint" || stem == "chkbyk" || stem == "getpi" || stem == "getpf" || stem == "notnull" || stem == "setpi" || stem == "setpf" ||
            stem == "setpv" || stem == "setpb" || stem == "idxw" || stem == "idxwk" || stem == "idxf" || stem == "idxfk" || stem == "setwi" ||
            stem == "setf" || stem == "setpc" || stem == "isplace" || stem == "valpb" || stem == "valpi" || stem == "valph" || stem == "valpw" ||
@@ -113,6 +130,20 @@ struct Renamer {
     // A step renamed; false where its stem is not one whose slots are known.
     bool step(Step& s) {
         const bool frame = frameSlots().count(s.stem) != 0;
+        if (!frame && valueStep(s.stem)) {
+            regs(s.named);
+            regs(s.uses);
+            regs(s.defs);
+            if (s.stem != "getg") s.slot = slot(s.slot);
+            if (writesSlot2(s.stem) || s.stem == "fitst") s.slot2 = slot(s.slot2);
+            if (s.stem == "mkdest") {
+                s.stem = "mkbox";
+                s.ret = -1;
+            } else if (s.stem == "dsti" || s.stem == "dstf" || s.stem == "dstb") {
+                s.stem = s.stem == "dsti" ? "boxi" : s.stem == "dstf" ? "boxf" : "boxb";
+            }
+            return true;
+        }
         if (!frame && noSlots().count(s.stem) == 0) {
             why = "a step whose slots are not known: " + s.stem;
             return false;
@@ -135,6 +166,7 @@ bool writesParams(const Region& body, int n) {
         for (const Reg& g : s.defs)
             if (g.slot >= 0 && g.slot < n) return true;
         if (s.stem == "getpv") return s.slot2 >= 0 && s.slot2 < n;  // (a field read into slot2: 2026-12-03, a getter's `op.code`)
+        if (valueStep(s.stem)) return writesSlot2(s.stem) && s.slot2 >= 0 && s.slot2 < n;  // (a value's field written: the value's, no slot)
         return frameSlots().count(s.stem) != 0 && !readsSlotOnly(s.stem) && s.slot >= 0 && s.slot < n;
     };
     for (const Instruction& x : body.ins) {
@@ -161,6 +193,14 @@ const Step* resultStore(const Exit& e) {
     for (const Step& st : e.stores)
         if (st.slot == e.top - 1 && (st.stem == "storei" || st.stem == "storef") && !st.uses.empty()) return &st;
     return nullptr;
+}
+// Whether a return's result is in its slot in memory already, nothing writing it back there (0.9.50277: a value made by mkdest, `return
+// Ball(..)`): put in place as the caller's code, copied into the caller's slots S and A. WW_INLINE_VALUES=0: not taken.
+bool resultInMemory(const Exit& e) {
+    if (!valueStep("mkbox")) return false;
+    for (const Step& st : e.stores)
+        if (st.slot == e.top - 1 || (st.stem == "copyslot" && st.slot2 == e.top - 1)) return false;
+    return e.top >= 1;
 }
 
 }  // namespace
@@ -216,6 +256,17 @@ std::string describe(const Region& r) {
 }
 
 thread_local std::string flowRefused;
+// Whether a body makes its result where its caller's call says (mkdest) and the call passes a place on for it (CallInfo::passesDest,
+// destSlot): not put in place, as it would make a box there (0.9.50277: bounce_moved's `replaceAll { it.moved(..) }`, each Ball made in
+// the list's item by the call, boxed and given back once moved's body was the lambda's, the lambda then never __parallelReplace's).
+bool makesIntoGivenPlace(const Region& body, const native::CallInfo& c) {
+    if (!c.passesDest && c.destSlot < 0) return false;
+    for (const Instruction& x : body.ins)
+        for (const Step& st : x.steps)
+            if (st.stem == "mkdest") return true;
+    return false;
+}
+
 bool canFlow(const Region& r, int callIns, const Region& body, const void* call) {
     auto no = [](std::string why) {
         flowRefused = std::move(why);
@@ -224,8 +275,9 @@ bool canFlow(const Region& r, int callIns, const Region& body, const void* call)
     if (callIns < 0 || static_cast<size_t>(callIns) >= r.ins.size() || r.ins[static_cast<size_t>(callIns)].exits.empty()) return no("no call there");
     const native::CallInfo& c = *static_cast<const native::CallInfo*>(call);
     if (writesParams(body, c.argc + 1) || !body.prologue.empty() || !body.headOps.empty() || body.relookAtWays || body.entries.empty()) return no("it writes its receiver or an argument, or looks at lists or fields once");
+    if (makesIntoGivenPlace(body, c)) return no("it makes its value in the place the call is given");
     // (Every step one whose slots are known, and no call of its own: putInPlace then cannot fail.)
-    auto known = [](const Step& st) { return frameSlots().count(st.stem) != 0 || noSlots().count(st.stem) != 0; };
+    auto known = [](const Step& st) { return frameSlots().count(st.stem) != 0 || noSlots().count(st.stem) != 0 || valueStep(st.stem); };
     for (const Instruction& x : body.ins) {
         if (x.call != nullptr || x.inlineIns >= 0) return no("a call of its own");
         for (const Step& st : x.steps)
@@ -238,7 +290,8 @@ bool canFlow(const Region& r, int callIns, const Region& body, const void* call)
     for (const Instruction& x : body.ins) {
         for (size_t e = 0; e < x.exits.size(); e++) {
             if (!isReturn(x.exits[e])) continue;
-            if (resultStore(x.exits[e]) == nullptr || x.fallExit == static_cast<int>(e)) return no("a return not written back from a register");
+            if ((resultStore(x.exits[e]) == nullptr && !resultInMemory(x.exits[e])) || x.fallExit == static_cast<int>(e))
+                return no("a return not written back from a register");
             for (const Step& st : x.steps)
                 if (st.exit == static_cast<int>(e) || (st.jumpExit == static_cast<int>(e) && st.stem != "jump")) return no("a return reached other than by a jump");
         }
@@ -270,6 +323,9 @@ bool canFlow(const Region& r, int callIns, const Region& body, const void* call)
         for (size_t k = 0; k < params.size(); k++) {
             if (params[k] < 0 || st.slot != params[k]) continue;
             const bool fromRegister = (st.stem == "storei" || st.stem == "storef" || st.stem == "storeby") && !st.uses.empty();
+            // (Or a copy of another slot, 0.9.50277: the receiver a GET_LOCAL pushed, `it.moved(..)`, a Ref the body reads in memory:
+            // copied first where the body starts, putInPlace, as the way out would. WW_INLINE_VALUES=0: not.)
+            if (st.stem == "copyslot" && valueStep("mkbox") && st.slot2 >= 0 && st.slot2 != st.slot) continue;
             if (!fromRegister || bodyReadsInMemory(static_cast<int>(k), st.stem)) return no("an argument the call writes back first, read in memory");
         }
     }
@@ -288,6 +344,10 @@ bool putInPlace(Region& r, int callIns, int resumeIns, const Region& body, int64
     }
     if (body.entries.empty() || body.ins.empty()) {
         why = "no body";
+        return false;
+    }
+    if (makesIntoGivenPlace(body, *static_cast<const native::CallInfo*>(call))) {
+        why = "it makes its value in the place the call is given";
         return false;
     }
     Renamer rn;
@@ -356,11 +416,21 @@ bool putInPlace(Region& r, int callIns, int resumeIns, const Region& body, int64
                     steps.push_back(st);
                     continue;
                 }
-                const Step* stored = resultStore(x0.exits[static_cast<size_t>(st.jumpExit)]);
-                const Reg result = rn.reg(stored->uses[0]);
+                const Exit& returned = x0.exits[static_cast<size_t>(st.jumpExit)];
+                const Step* stored = resultStore(returned);
+                const bool inMemory = stored == nullptr;  // (resultInMemory: copied, no register)
+                const Reg result = inMemory ? Reg{} : rn.reg(stored->uses[0]);
                 std::vector<int> into{s};
                 if (a != s) into.push_back(a);
                 for (const int to : into) {
+                    if (inMemory) {
+                        Step copy;
+                        copy.stem = "copyslot";
+                        copy.slot = to;
+                        copy.slot2 = rn.slot(returned.top - 1);
+                        if (copy.slot != copy.slot2) steps.push_back(copy);
+                        continue;
+                    }
                     Step put = *stored;
                     put.named = {result};
                     put.uses = {result};
@@ -381,7 +451,7 @@ bool putInPlace(Region& r, int callIns, int resumeIns, const Region& body, int64
                     // `i3 = i1` in a branch before `i1 = h0(..)`, i3's old value read the next time round. Not where the
                     // register is the slot's value already: the result, just put there; or one the call's own way out
                     // wrote back from that very register, which the body has not touched.)
-                    if ((l.reg.slot == s || l.reg.slot == a) && l.reg.cls == result.cls) continue;
+                    if (!inMemory && (l.reg.slot == s || l.reg.slot == a) && l.reg.cls == result.cls) continue;
                     if (std::any_of(flowFrom->stores.begin(), flowFrom->stores.end(), [&](const Step& w) {
                             return w.slot == l.reg.slot && w.uses.size() == 1 && w.uses[0] == l.reg &&
                                    (w.stem == "storei" || w.stem == "storef" || w.stem == "storeby");
@@ -465,6 +535,9 @@ bool putInPlace(Region& r, int callIns, int resumeIns, const Region& body, int64
         // in, which would have loaded it, gone; canFlow takes only ints and floats the body reads so).
         if (flowFrom != nullptr && added.size() == static_cast<size_t>(body.entries[0].ins)) {
             std::vector<Step> set;
+            // (The receiver's or an argument's slot that the call's way out copies from another first, canFlow: copied here.)
+            for (const Step& w : flowFrom->stores)
+                if (w.stem == "copyslot" && std::find(rn.params.begin(), rn.params.end(), static_cast<int>(w.slot)) != rn.params.end()) set.push_back(w);
             for (int k = 1; k <= c.argc; k++) {
                 if ((c.flags & (1 << (k - 1))) == 0) continue;
                 const Value& v = static_cast<const Value*>(c.constants)[c.x[k - 1]];

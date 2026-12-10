@@ -750,6 +750,18 @@ void valueReceiver(Encoder& e, const CallInfo& c, int other) {
     e.jump(local(ok));
     e.bind(notRef);
     kindOf(e, x1, c.f);
+    if (c.smallId != 0) {  // (a value kept in the value itself, as x86-64's valueReceiver)
+        const int notSmall = e.label();
+        cmpK(e, x1, Lay::kKindSmall);
+        e.jump(NE, local(notSmall));
+        e.load(x1, slotAt(e, c.f, 0, 8));
+        e.shiftImm(Enc::Lsr, x1, x1, 32);
+        cmpK(e, x1, static_cast<int64_t>(c.smallId));
+        e.jump(NE, local(other));
+        e.jump(local(ok));
+        e.bind(notSmall);
+        kindOf(e, x1, c.f);
+    }
     cmpK(e, x1, Lay::kKindObj);
     e.jump(NE, local(other));
     e.loadByte(x1, at(x2, Lay::kObjType));
@@ -764,12 +776,51 @@ void valueReceiver(Encoder& e, const CallInfo& c, int other) {
 // Each argument in a slot of the class its parameter's check asks (CallInfo::classes), as x86-64's argClasses. (x1, x3.)
 void argClasses(Encoder& e, const CallInfo& c, int slow) {
     for (int k = 0; k < c.argc && k < kNativeCallArgs; k++) {
-        if (c.classes[k] == nullptr && c.objTypes[k] == 0) continue;
+        if (c.classes[k] == nullptr && c.objTypes[k] == 0 && c.smalls[k] == 0) continue;
         const int fine = e.label();
         kindOf(e, x1, c.x[k]);
         if ((c.nullable & (1 << k)) != 0) {
             cmpK(e, x1, Lay::kKindNull);
             e.jump(EQ, local(fine));
+        }
+        if (c.smalls[k] != 0) {  // (a value kept in the value itself, as x86-64's argClasses)
+            cmpK(e, x1, Lay::kKindSmall);
+            e.jump(NE, local(slow));
+            e.load(x1, slotAt(e, c.x[k], 0, 8));
+            e.shiftImm(Enc::Lsr, x1, x1, 32);
+            cmpK(e, x1, static_cast<int64_t>(c.smalls[k]));
+            e.jump(NE, local(slow));
+            e.bind(fine);
+            continue;
+        }
+        if ((c.valueArgs & (1 << k)) != 0 && c.classes[k] != nullptr) {  // (a value type's, as x86-64's argClasses)
+            const int notRef = e.label();
+            e.load(x1, slotAt(e, c.x[k], 0, 8));  // (a frame's place: the whole Ref, none deep, its offset 0)
+            cmpK(e, x1, Lay::kKindRef);
+            e.jump(NE, local(notRef));
+            e.load(x3, slotAt(e, c.x[k], 8, 8));
+            e.loadByte(x1, at(x3, Lay::kObjType));
+            cmpK(e, x1, Lay::kTypePlaces);
+            e.jump(NE, local(slow));
+            e.load(x1, at(x3, Lay::kPlaceClass));
+            e.movImm(x3, static_cast<int64_t>(reinterpret_cast<intptr_t>(c.classes[k])));
+            e.cmp(x1, x3);
+            e.jump(NE, local(slow));
+            e.jump(local(fine));
+            e.bind(notRef);
+            kindOf(e, x1, c.x[k]);
+            cmpK(e, x1, Lay::kKindObj);
+            e.jump(NE, local(slow));
+            e.load(x3, slotAt(e, c.x[k], 8, 8));
+            e.loadByte(x1, at(x3, Lay::kObjType));
+            cmpK(e, x1, Lay::kTypeValue);
+            e.jump(NE, local(slow));
+            e.load(x1, at(x3, Lay::kPlaceClass));
+            e.movImm(x3, static_cast<int64_t>(reinterpret_cast<intptr_t>(c.classes[k])));
+            e.cmp(x1, x3);
+            e.jump(NE, local(slow));
+            e.bind(fine);
+            continue;
         }
         cmpK(e, x1, Lay::kKindObj);
         e.jump(NE, local(slow));
@@ -824,7 +875,7 @@ STEP(ncall) {
         e.cmp(x1, x3);
         e.jump(NE, local(other));
     } else if (c.cls == nullptr) {
-        // (A static through its class, 0.9.50247: the very class, CallInfo::staticOf; the VM's call where one was ever assigned over.)
+        // (A static through its class, 0.9.50277: the very class, CallInfo::staticOf; the VM's call where one was ever assigned over.)
         e.movImm(x1, static_cast<int64_t>(reinterpret_cast<intptr_t>(c.staticOf != nullptr ? c.staticOf : c.closure)));
         e.cmp(x1, x2);
         e.jump(NE, local(other));
@@ -864,7 +915,7 @@ STEP(ncall) {
             cmpK(e, x1, Lay::kKindByte);
             e.jump(NE, local(slow));
             e.bind(ok);
-        } else if (c.kinds[k] == kKindNumber) {  // (Number, 0.9.50247: as x86-64's)
+        } else if (c.kinds[k] == kKindNumber) {  // (Number, 0.9.50277: as x86-64's)
             const int ok = e.label();
             kindOf(e, x1, c.x[k]);
             cmpK(e, x1, Lay::kKindInt);
@@ -886,7 +937,7 @@ STEP(ncall) {
     e.load(x4, ctx(offsetof(RegionContext, stackEnd)));
     e.cmp(x3, x4);
     e.jump(HI, local(slow));
-    // A callee with places (0.9.50247, as x86-64's ncall): room for them past the caller's; none, the VM's call.
+    // A callee with places (0.9.50277, as x86-64's ncall): room for them past the caller's; none, the VM's call.
     if (c.placeCount > 0) {
         e.load(x3, ctx(offsetof(RegionContext, placesNext)));
         cmpK(e, x3, 0);
@@ -902,7 +953,7 @@ STEP(ncall) {
     // The function and the arguments, each copied whole (R_CALL_PUT).
     e.loadQ(kF2, slotAt(e, c.f, 0, 16));
     e.storeQ(slotAt(e, to, 0, 16), kF2);
-    if (c.staticOf != nullptr) {  // (the function itself in the callee's slot 0, not its class: 0.9.50247, as x86-64's)
+    if (c.staticOf != nullptr) {  // (the function itself in the callee's slot 0, not its class: 0.9.50277, as x86-64's)
         e.movImm(x3, static_cast<int64_t>(reinterpret_cast<intptr_t>(c.closure)));
         e.store(slotAt(e, to, 8, 8), x3);
     }
@@ -933,7 +984,7 @@ STEP(ncall) {
         e.movImm(x3, static_cast<int64_t>(reinterpret_cast<intptr_t>(c.upvalues)));
     }
     e.store(callee(offsetof(RegionContext, upvalues)), x3);
-    if (c.placeCount > 0) {  // (its places, 0.9.50247: as x86-64's ncall)
+    if (c.placeCount > 0) {  // (its places, 0.9.50277: as x86-64's ncall)
         e.load(x3, ctx(offsetof(RegionContext, placesNext)));
         addK(e, x4, x3, (c.placeCount - 1) * Lay::kPlaceStride);
         e.store(callee(offsetof(RegionContext, places)), x4);
@@ -1007,7 +1058,7 @@ STEP(ncall) {
     e.store(at(x4, static_cast<int32_t>(offsetof(NativeLeft, closure))), x3);
     addressOf(e, x3, kBase, slotOffset(to));
     e.store(at(x4, static_cast<int32_t>(offsetof(NativeLeft, base))), x3);
-    e.movImm(x3, static_cast<int64_t>(static_cast<uint64_t>(c.s) << kOutCallSlot));
+    e.movImm(x3, static_cast<int64_t>((static_cast<uint64_t>(c.s) << kOutCallSlot) | (uint64_t{c.dropsResult} << kOutDropResult)));
     e.alu(Enc::Orr, x3, x3, x0);
     e.store(at(x4, static_cast<int32_t>(offsetof(NativeLeft, out))), x3);
     addK(e, x2, x2, 1);
@@ -1017,7 +1068,7 @@ STEP(ncall) {
     e.ret();
     // No code for the callee: a miss where it was taken away for good, the VM's call where not made yet.
     e.bind(none);
-    if (c.droppedNoMiss) {  // (of a call that met more than one class: the VM's call either way, 0.9.50247)
+    if (c.droppedNoMiss) {  // (of a call that met more than one class: the VM's call either way, 0.9.50277)
         e.jump(local(slow));
     } else {
         e.movImm(x3, static_cast<int64_t>(reinterpret_cast<intptr_t>(c.dropped)));
@@ -1190,7 +1241,7 @@ STEP(ncallv) {
     e.store(at(x4, static_cast<int32_t>(offsetof(NativeLeft, closure))), x3);
     addressOf(e, x3, kBase, slotOffset(to));
     e.store(at(x4, static_cast<int32_t>(offsetof(NativeLeft, base))), x3);
-    e.movImm(x3, static_cast<int64_t>(static_cast<uint64_t>(c.s) << kOutCallSlot));
+    e.movImm(x3, static_cast<int64_t>((static_cast<uint64_t>(c.s) << kOutCallSlot) | (uint64_t{c.dropsResult} << kOutDropResult)));
     e.alu(Enc::Orr, x3, x3, x0);
     e.store(at(x4, static_cast<int32_t>(offsetof(NativeLeft, out))), x3);
     addK(e, x2, x2, 1);
@@ -1273,7 +1324,7 @@ STEP(inl) {
     e.loadByte(x3, at(x3));
     e.cbnz(x3, local(missed));
     for (int k = 0; k < c.argc; k++)
-        if (c.kinds[k] == kKindNumber) {  // (Number, 0.9.50247: as ncall's)
+        if (c.kinds[k] == kKindNumber) {  // (Number, 0.9.50277: as ncall's)
             const int ok = e.label();
             kindOf(e, x1, c.x[k]);
             cmpK(e, x1, Lay::kKindInt);
@@ -1352,7 +1403,8 @@ STEP(nleft) {
     e.store(at(x4, static_cast<int32_t>(offsetof(NativeLeft, closure))), x3);
     addressOf(e, x3, kBase, slotOffset(c.calleeAt));
     e.store(at(x4, static_cast<int32_t>(offsetof(NativeLeft, base))), x3);
-    const uint64_t out = static_cast<uint64_t>(st.slot2) | (uint64_t{1} << kOutInlined) | (static_cast<uint64_t>(c.s) << kOutCallSlot);
+    const uint64_t out = static_cast<uint64_t>(st.slot2) | (uint64_t{1} << kOutInlined) | (static_cast<uint64_t>(c.s) << kOutCallSlot) |
+                         (uint64_t{c.dropsResult} << kOutDropResult);
     e.movImm(x3, static_cast<int64_t>(out));
     e.store(at(x4, static_cast<int32_t>(offsetof(NativeLeft, out))), x3);
     addK(e, x2, x2, 1);
@@ -1388,6 +1440,65 @@ STEP(jninst) {
     e.cmp(kScratch2, kAddr);
     e.jump(NE, region(st.jump));
     e.bind(shared);
+    return true;
+}
+// On to st.jump where a method of a value type's receiver is not a value of its class where it is kept, as x86-64's jnval.
+// (kScratch, kScratch2, kAddr.)
+STEP(jnval) {
+    (void)p;
+    const CallInfo& c = *reinterpret_cast<const CallInfo*>(static_cast<intptr_t>(st.ki));
+    const int ok = e.label(), notRef = e.label(), notList = e.label();
+    e.movImm(kAddr, static_cast<int64_t>(reinterpret_cast<intptr_t>(c.cls)));
+    e.load(kScratch, slotAt(e, c.f, 8, 8));
+    e.load32(kScratch2, slotAt(e, c.f, 0, 4));
+    cmpK(e, kScratch2, Lay::kKindRef);
+    e.jump(NE, local(notRef));
+    e.loadByte(kScratch2, at(kScratch, Lay::kObjType));
+    cmpK(e, kScratch2, Lay::kTypeList);
+    e.jump(NE, local(notList));
+    e.load(kScratch, at(kScratch, Lay::kListPack));
+    e.cbz(kScratch, region(st.jump));
+    e.loadByte(kScratch2, at(kScratch, Lay::kPackStore));
+    cmpK(e, kScratch2, Lay::kStoreItems);
+    e.jump(NE, region(st.jump));
+    e.load(kScratch2, at(kScratch, Lay::kPackItemClass));
+    e.cmp(kScratch2, kAddr);
+    e.jump(NE, region(st.jump));
+    e.jump(local(ok));
+    e.bind(notList);
+    e.load(kScratch2, slotAt(e, c.f, 0, 8));  // (a frame's place: the whole Ref, its offset 0)
+    cmpK(e, kScratch2, Lay::kKindRef);
+    e.jump(NE, region(st.jump));
+    e.loadByte(kScratch2, at(kScratch, Lay::kObjType));
+    cmpK(e, kScratch2, Lay::kTypePlaces);
+    e.jump(NE, region(st.jump));
+    e.load(kScratch2, at(kScratch, Lay::kPlaceClass));
+    e.cmp(kScratch2, kAddr);
+    e.jump(NE, region(st.jump));
+    e.jump(local(ok));
+    e.bind(notRef);
+    kindOf(e, kScratch2, c.f);
+    if (c.smallId != 0) {
+        const int notSmall = e.label();
+        cmpK(e, kScratch2, Lay::kKindSmall);
+        e.jump(NE, local(notSmall));
+        e.load(kScratch2, slotAt(e, c.f, 0, 8));
+        e.shiftImm(Enc::Lsr, kScratch2, kScratch2, 32);
+        cmpK(e, kScratch2, static_cast<int64_t>(c.smallId));
+        e.jump(NE, region(st.jump));
+        e.jump(local(ok));
+        e.bind(notSmall);
+        kindOf(e, kScratch2, c.f);
+    }
+    cmpK(e, kScratch2, Lay::kKindObj);
+    e.jump(NE, region(st.jump));
+    e.loadByte(kScratch2, at(kScratch, Lay::kObjType));
+    cmpK(e, kScratch2, Lay::kTypeValue);
+    e.jump(NE, region(st.jump));
+    e.load(kScratch2, at(kScratch, Lay::kPlaceClass));
+    e.cmp(kScratch2, kAddr);
+    e.jump(NE, region(st.jump));
+    e.bind(ok);
     return true;
 }
 STEP(jnseen) {
@@ -2324,6 +2435,19 @@ STEP(iteri) { return iterPacked(e, st, p, Lay::kStoreInts); }
 STEP(iterv) {
     const int packed = e.label();
     objectOf(e, st, Lay::kTypeIterator, exit());
+    {  // (A piece's band only, none once its section is cancelled, as x86-64's iterv.)
+        const int going = e.label();
+        e.load(kScratch2, at(kScratch, Lay::kIterIndex));
+        e.load(kAddr, at(kScratch, Lay::kIterEnd));
+        e.cmp(kScratch2, kAddr);
+        e.jump(HS, region(st.jump));
+        e.load(kScratch2, at(kScratch, Lay::kIterStop));
+        e.cbz(kScratch2, local(going));
+        e.loadByte(kScratch2, at(kScratch2, 0));
+        cmpK(e, kScratch2, 0);
+        e.jump(NE, region(st.jump));
+        e.bind(going);
+    }
     iteratorList(e, p);
     e.load(kScratch2, at(kScratch, Lay::kListPack));
     e.cbnz(kScratch2, local(packed));
@@ -2461,7 +2585,7 @@ STEP(getpv) {
     e.jump(next());
     e.bind(asValue);
     e.loadByte(kScratch2, at(kScratch));
-    if (st.kf == 0) {  // (else a Ref taken as it is: GET_OWN_REF's, GET_PROP_REF's, 0.9.50247)
+    if (st.kf == 0) {  // (else a Ref taken as it is: GET_OWN_REF's, GET_PROP_REF's, 0.9.50277)
         e.addImm(Enc::Subs, zr, kScratch2, Lay::kKindRef);
         e.jump(EQ, exit());
     }
@@ -3069,7 +3193,7 @@ constexpr Family kFamilies[] = {
     {"jgtfk", jgtfk}, {"jlefk", jlefk}, {"jneii", jneii}, {"jneqff", jneqff}, {"jneqfk", jneqfk}, {"jneqii", jneqii},
     {"jneqik", jneqik}, {"jngeff", jngeff}, {"jngefk", jngefk}, {"jngeii", jngeii}, {"jngeik", jngeik}, {"jngtff", jngtff},
     {"jngtfk", jngtfk}, {"jngtii", jngtii}, {"jngtik", jngtik}, {"jninst", jninst}, {"jnleff", jnleff}, {"jnlefk", jnlefk}, {"jnleii", jnleii},
-    {"jnleik", jnleik}, {"jnltff", jnltff}, {"jnltfk", jnltfk}, {"jnltii", jnltii}, {"jnltik", jnltik}, {"jnseen", jnseen}, {"jtrue", jtrue},
+    {"jnleik", jnleik}, {"jnltff", jnltff}, {"jnltfk", jnltfk}, {"jnltii", jnltii}, {"jnltik", jnltik}, {"jnseen", jnseen}, {"jnval", jnval}, {"jtrue", jtrue},
     {"jump", jump}, {"keepl", keepl}, {"leff", leff}, {"lefk", lefk}, {"leii", leii}, {"leik", leik},
     {"loadf", loadf}, {"loadflag", loadflag}, {"loadi", loadi}, {"lookadd", lookadd}, {"lookf", lookf}, {"lookv", lookv}, {"lookw", lookw}, {"loopback", loopback},
     {"loopbackc", loopbackc}, {"loopbackn", loopbackn}, {"loopeqii", loopeqii}, {"loopeqik", loopeqik}, {"loopgeii", loopgeii}, {"loopgeik", loopgeik},

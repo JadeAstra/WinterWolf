@@ -895,13 +895,15 @@ struct FunctionProto {
         uint16_t slot = 0;
         uint8_t type = 0;
         uint16_t global = 0;
+        // (Or a class nested in the one the global holds, 0.9.50277: GridPane.place's `cell : Cell`, R_GET_GLOBAL GridPane, GET_OWN Cell.)
+        const ObjString* nested = nullptr;
     };
     std::vector<ClassParam> nativeClassParams;
     // And the type each of its returns is checked to be (CHECK_RETURN: int, float or bool), the same at
     // every one; 0 where not: a call's result taken as of that kind after it, checked where it is loaded.
     uint8_t nativeReturnType = 0;
     // And where each of its returns gives back a value of a value type it has just made (`return Ball(...)`: WITH_FRAME_DESTINATION,
-    // CALL, the class read from a global, CHECK_RETURN), that global (0.9.50247); UINT16_MAX where not: a call's result taken as a
+    // CALL, the class read from a global, CHECK_RETURN), that global (0.9.50277); UINT16_MAX where not: a call's result taken as a
     // value of that class after it (a guess, checked where its fields are read: valpf).
     uint16_t nativeReturnGlobal = UINT16_MAX;
     // How many calls native code has made to it, and how many of those it left for the VM in (counted by the
@@ -909,6 +911,9 @@ struct FunctionProto {
     // (a call of it the VM's again, which costs less than leaving from under native code each time).
     uint64_t nativeCallsMade = 0;
     uint64_t nativeCallsLeft = 0;
+    // Whether a call of it was planned from native code before it had code or a body (0.9.50277): its whole region, made later,
+    // code of its own then, never a body alone, which that caller's code, made already, cannot put in place.
+    uint8_t nativeCalledEarly = 0;
     // Whether its code was taken out of its slot for good (it left too often, or missed past the limit): a
     // caller's region counts a call that finds it so as a miss, and no region made after plans one.
     uint8_t nativeCallDropped = 0;
@@ -921,10 +926,10 @@ struct FunctionProto {
     // How many times its whole region, refused as callees it calls had no code yet, was made again as one of them came to
     // have code (WW_WAKE_REFUSED, 2026-12-07; wakeBodyWaiters): at most four.
     uint8_t nativeRefusedWakes = 0;
-    // Its whole region not made yet, as a short loop it would keep in had not been counted (0.9.50247, regions.cpp sets it as it
+    // Its whole region not made yet, as a short loop it would keep in had not been counted (0.9.50277, regions.cpp sets it as it
     // makes none; publishFunction counts more calls first): how many times so, at most four.
     uint8_t nativeWholeWaits = 0;
-    // The places its ENTER_PLACES gives its frame, where a call from native code may enter its whole region (0.9.50247): the caller
+    // The places its ENTER_PLACES gives its frame, where a call from native code may enter its whole region (0.9.50277): the caller
     // gives them (CallInfo::placeCount). 0 for none.
     uint8_t nativePlaceCount = 0;
     bool nativeWholeWaiting = false;
@@ -1187,6 +1192,8 @@ struct RegionCounts {
     bool asked = false;
     // The times the VM went in at its first way in, its loop's head (VM::nativeEnter, 2026-12-03).
     uint64_t entries = 0;
+    // And at another way in, coming back after doing what the region left to it (a call it only weighed, 0.9.50277).
+    uint64_t comebacks = 0;
 };
 
 // What the running program held as a function's regions were asked for (2026-11-17,
@@ -1229,6 +1236,8 @@ struct NativeSeen {
     std::vector<Value> upvalues;
     std::unordered_map<const Obj*, List> lists;
     std::unordered_map<const Obj*, Value> iterated;  // an iterator's source
+    // An iterator over a map's values (map.values): one value the map holds, as the region is made, what its items likely are (0.9.50277).
+    std::unordered_map<const Obj*, Value> iteratedValue;
     std::unordered_map<const Obj*, Instance> instances;
     std::unordered_map<const Obj*, Place> places;
     // For each string constant of the function, whether that bare name is no member of the

@@ -68,6 +68,7 @@ struct ParallelSection {
     Value function;                              // what each piece runs
     const std::vector<Value>* items = nullptr;   // Items, Gather: the function is called on each of these
     ObjList* values = nullptr;                   // Values: on each item of this list of values, where it is
+    ObjList* objects = nullptr;                  // Items, with pieceLoop: the list `items` was collected from (VM::bandReadOnly_)
     const Obj* buffer = nullptr;                 // Chunks: once a piece, with its range of this buffer or list
     const std::vector<Value>* functions = nullptr;  // Functions: one of these a piece
     Value each;                                  // Gather: `function` makes a piece's result, this adds an item to it
@@ -75,6 +76,11 @@ struct ParallelSection {
     bool keep = false;                           // what the function returns is wanted
     bool replace = false;                        // Values: each item replaced by what the function gives for it
     Value* gathered = nullptr;                   // Values, kept: where what each item gives goes, item i's at i (runParallel)
+    // And where the list it goes into is packed (0.9.50277: ParallelStream.map's List<float>), each as that list keeps it, item i's at i;
+    // one of another kind sets packMiss, the list then made from `gathered` as an add makes it.
+    uint8_t* packedOut = nullptr;
+    ListStore packedStore = ListStore::Values;
+    std::atomic<bool> packMiss{false};
 
     std::vector<ParallelPiece> pieces;
     std::atomic<int> left{0};             // pieces not yet done
@@ -84,6 +90,24 @@ struct ParallelSection {
         for (const ParallelSection* s = this; s != nullptr; s = s->parent)
             if (s == other) return true;
         return false;
+    }
+    // Item i's result written where the packed list keeps it (packedOut), where it is of the list's kind.
+    void putPacked(size_t i, const Value& v) {
+        if (packedOut == nullptr) return;
+        switch (packedStore) {
+            case ListStore::Floats:
+                if (v.isFloat()) return void(std::memcpy(packedOut + i * 8, &v.as.d, 8));
+                break;
+            case ListStore::Ints:
+                if (v.isInt()) return void(std::memcpy(packedOut + i * 8, &v.as.i, 8));
+                break;
+            case ListStore::Bools:
+                if (v.isBool()) return void(packedOut[i] = v.as.b ? 1 : 0);
+                break;
+            default:
+                break;
+        }
+        packMiss.store(true, std::memory_order_relaxed);
     }
 };
 
@@ -326,6 +350,7 @@ void VM::runParallelPiece(ParallelPiece& piece) {
     const std::bitset<256>* const savedReadable = readable_;
     ParallelSection* const savedSection = section_;
     const Obj* const savedBand = bandObject_;
+    const Obj* const savedReadOnly = bandReadOnly_;
     const size_t savedFrom = bandFrom_, savedTo = bandTo_;
     const Value savedDestination = pendingDestination_;
     coreId_ = piece.owner;
@@ -336,6 +361,7 @@ void VM::runParallelPiece(ParallelPiece& piece) {
     currentReadable = readable_;
     section_ = &section;
     bandObject_ = nullptr;
+    bandReadOnly_ = nullptr;
     pendingDestination_ = Value::null();
     Obj* const mark = objects_;
     try {
@@ -380,6 +406,10 @@ void VM::runParallelPiece(ParallelPiece& piece) {
                             std::vector<Value>& got = made->values();
                             std::copy(got.begin(), got.begin() + static_cast<std::ptrdiff_t>(std::min(got.size(), piece.to - piece.from)),
                                       section.gathered + piece.from);
+                            if (section.packedOut != nullptr) {
+                                if (got.size() != piece.to - piece.from) section.packMiss.store(true, std::memory_order_relaxed);
+                                for (size_t k = 0; k < got.size() && k < piece.to - piece.from; k++) section.putPacked(piece.from + k, got[k]);
+                            }
                         } else {
                             piece.results = std::move(made->values());
                         }
@@ -402,6 +432,7 @@ void VM::runParallelPiece(ParallelPiece& piece) {
                         if (!there) listSet(list, i, result);
                     } else if (section.gathered != nullptr) {
                         section.gathered[i] = result;
+                        section.putPacked(i, result);
                     } else if (section.keep) {
                         piece.results.push_back(result);
                     }
@@ -421,6 +452,22 @@ void VM::runParallelPiece(ParallelPiece& piece) {
                 break;
             }
             case ParallelSection::Items: {
+                // A forEach over a list of objects (0.9.50277): its band gone through by __parallelEach, as a list of values' is, whose loop
+                // and calls may be native code's (bounce_classes: `forEach { it.move(..) }`, the VM's call of the lambda at each item, and
+                // its call of move into native code, 40 million ways into it and out). The list read alone: bandReadOnly_.
+                if (section.pieceLoop.isObj() && section.objects != nullptr) {
+                    bandReadOnly_ = section.objects;
+                    bandFrom_ = piece.from;
+                    bandTo_ = piece.to;
+                    bandStop_ = &section.cancelled;
+                    struct Cleared {
+                        VM& vm;
+                        ~Cleared() { vm.bandIterated_ = nullptr, vm.bandStop_ = nullptr, vm.bandReadOnly_ = nullptr; }
+                    } cleared{*this};
+                    Value args[2] = {Value::object(section.objects), section.function};
+                    call(section.pieceLoop, 2, args);
+                    break;
+                }
                 if (section.keep) piece.results.reserve(piece.to - piece.from);
                 for (size_t i = piece.from; i < piece.to && !section.cancelled.load(std::memory_order_relaxed); i++) {
                     Value item = (*section.items)[i];
@@ -453,6 +500,7 @@ void VM::runParallelPiece(ParallelPiece& piece) {
     currentReadable = savedReadable;
     section_ = savedSection;
     bandObject_ = savedBand;
+    bandReadOnly_ = savedReadOnly;
     bandFrom_ = savedFrom;
     bandTo_ = savedTo;
     pendingDestination_ = savedDestination;
@@ -714,7 +762,7 @@ void VM::runSection(ParallelSection& section) {
         if (piece.failed) throw piece.error;
 }
 
-Value VM::runParallel(Value source, Value function, bool keep, bool replace) {
+Value VM::runParallel(Value source, Value function, bool keep, bool replace, Value into) {
     if (replace && !source.isObjType(ObjType::List)) throw runtimeError(Thrown::ClassCastException, "replaceAll is for a list, not a value of type " + typeName(source));
     // A list of values (M6.6 part 4): each piece is given its own part of the list, and the items
     // where they are; one that may hold null, null for each that is (G11).
@@ -744,6 +792,14 @@ Value VM::runParallel(Value source, Value function, bool keep, bool replace) {
     static const bool eachCpp = std::getenv("WW_PARALLEL_EACH_CPP") != nullptr;
     if (values != nullptr && !keepAll && !replace && !eachCpp)
         if (const Value loop = globalNamed("__parallelEach"); loop.isObjType(ObjType::Closure)) section.pieceLoop = loop;
+    // (And over a list of objects, 0.9.50277: VM::bandReadOnly_. WW_PARALLEL_OBJECTS_CPP=1: the loop here, as before.)
+    static const bool objectsCpp = std::getenv("WW_PARALLEL_OBJECTS_CPP") != nullptr;
+    if (values == nullptr && !keepAll && !replace && !eachCpp && !objectsCpp && source.isObjType(ObjType::List) &&
+        asList(source)->store() == ListStore::Values && asList(source)->size() == items.size())
+        if (const Value loop = globalNamed("__parallelEach"); loop.isObjType(ObjType::Closure)) {
+            section.pieceLoop = loop;
+            section.objects = asList(source);
+        }
     // And a replaceAll's (0.9.5235): __parallelReplace, each item's replacement built where it is (bench/bounce_moved.ww 0.40 s to
     // 0.30). WW_PARALLEL_REPLACE_CPP=1: this loop, as before.
     static const bool replaceCpp = std::getenv("WW_PARALLEL_REPLACE_CPP") != nullptr;
@@ -767,6 +823,18 @@ Value VM::runParallel(Value source, Value function, bool keep, bool replace) {
         out->values().resize(count);
         section.gathered = out->values().data();
     }
+    // Each result written where the packed list it goes into keeps it, by its piece, as well (0.9.50277; WW_PARALLEL_PACK_OFF=1 not).
+    static const bool packOff = std::getenv("WW_PARALLEL_PACK_OFF") != nullptr;
+    ObjList* const packInto = !packOff && into.isObjType(ObjType::List) && asList(into)->packed() && asList(into)->size() == 0 &&
+                                      into.as.obj->core == coreId_ && !asList(into)->pack->nullable
+                                  ? asList(into)
+                                  : nullptr;
+    if (packInto != nullptr && section.gathered != nullptr &&
+        (packInto->pack->store == ListStore::Floats || packInto->pack->store == ListStore::Ints || packInto->pack->store == ListStore::Bools)) {
+        zeroBlock(packInto->pack->block, count * packInto->pack->width);
+        section.packedOut = packInto->pack->block.data();
+        section.packedStore = packInto->pack->store;
+    }
     runSection(section);
 
     if (replace && values == nullptr) {
@@ -782,12 +850,27 @@ Value VM::runParallel(Value source, Value function, bool keep, bool replace) {
         out->values().reserve(count);
         for (const ParallelPiece& piece : section.pieces) out->values().insert(out->values().end(), piece.results.begin(), piece.results.end());
     }
+    // Into the list of the type the function gives, where that one is packed (0.9.50277: ParallelStream.map's List<R>(), a list of
+    // floats or ints packed as the list a loop makes is, so that what reads it after, toList, sum, xs[i], reads it as one: those
+    // took 20 times as long over 16-byte values, bench/map_plain.ww's frame 3 ms, the map itself 1). Each item checked as an add
+    // checks it. WW_PARALLEL_PACK_OFF=1: the list of values, as before.
+    if (packInto != nullptr) {
+        if (section.packedOut != nullptr && !section.packMiss.load()) {
+            packInto->pack->count = count;  // (written by the pieces)
+            account(packInto->pack->block.capacity());
+        } else {
+            packInto->pack->block.clear();
+            listInsert(packInto, 0, out->values().data(), out->values().size());
+        }
+        std::vector<Value>().swap(out->values());  // (its room given back now)
+        return into;
+    }
     account(out->values().size() * sizeof(Value));
     return Value::object(out);
 }
 
 Value VM::parallelBand(Value list) {
-    if (list.isObj() && list.as.obj == bandObject_ && list.as.obj->type == ObjType::List) {
+    if (list.isObj() && (list.as.obj == bandObject_ || list.as.obj == bandReadOnly_) && list.as.obj->type == ObjType::List) {
         bandIterated_ = list.as.obj;
         return Value::integer(static_cast<int64_t>(bandFrom_));
     }
@@ -1363,9 +1446,10 @@ void registerParallel(VM& vm) {
         parallel->statics.set(vm.intern(name), Value::object(vm.alloc<ObjNative>(std::string("parallel.") + name, minArgs, maxArgs, fn)));
     };
 
-    // run(source, function, keep): the function on every item, the items dealt out to the
-    // cores. With `keep`, the list of what it gave, in the order of the items.
-    def("run", 3, 3, [](VM& vm, int, Value* args) -> Value { return vm.runParallel(args[0], args[1], args[2].truthy()); });
+    // run(source, function, keep[, into]): the function on every item, the items dealt out to the
+    // cores. With `keep`, the list of what it gave, in the order of the items: `into`, an empty list of the type the
+    // function gives (ParallelStream.map's List<R>(), 0.9.50277), where that one is packed.
+    def("run", 3, 4, [](VM& vm, int argc, Value* args) -> Value { return vm.runParallel(args[0], args[1], args[2].truthy(), false, argc > 3 ? args[3] : Value::null()); });
     // replace(list, function): each item of the list replaced by what the function gives for it.
     def("replace", 2, 2, [](VM& vm, int, Value* args) -> Value { return vm.runParallel(args[0], args[1], false, true); });
     // band(list): the next for over the list, where it is this piece's band, going through the band alone

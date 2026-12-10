@@ -9764,7 +9764,7 @@ struct Checker::Impl {
     // `regions[i, j]` of the program's `val regions`, in a block run on a Grid, read std's `Grid.regions`).
     std::unordered_set<const Node*> globalsPastReceiver;
     // A bare name in a method, read or called, that the checker found a static member or class of the class (or of one around it)
-    // by: no member of the object has it, the class's members all known (0.9.50247). The compiler reads the static, not looking on the
+    // by: no member of the object has it, the class's members all known (0.9.50277). The compiler reads the static, not looking on the
     // object first (TRY_IMPLICIT), where a subclass's member of the name took over and native code left (`Tracks(nc, nr)` in
     // GridPane.tracks, GridPane having an interface). WW_STATIC_TRY_IMPLICIT=1: looked on the object first, as before.
     std::unordered_set<const Node*> staticsPastReceiver;

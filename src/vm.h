@@ -1243,7 +1243,7 @@ public:
     // Runs `function` on every item of `source` (a list, a range, anything a loop takes), the
     // items dealt out to the cores. With `keep`, gives the list of what it returned, in order.
     // With `replace`, each item of the list `source` is replaced by what the function gives for it.
-    Value runParallel(Value source, Value function, bool keep, bool replace = false);
+    Value runParallel(Value source, Value function, bool keep, bool replace = false, Value into = Value::null());
     // __parallel.band(list): the list, the next for over it going through this piece's band alone where it is the band.
     Value parallelBand(Value list);
     // Runs `function` on each of `parts` ranges that together cover a `bytes`, one core to
@@ -1603,6 +1603,10 @@ private:
     // goes through the band alone, and stops once the section is cancelled (bandStop_). Taken by that iterator.
     const Obj* bandIterated_ = nullptr;
     const std::atomic<bool>* bandStop_ = nullptr;
+    // A forEach's list of objects (0.9.50277): its band gone through by __parallelEach as bandObject_'s is, the list itself
+    // never this core's to write (unlike bandObject_: an object a core made, put in a list of another core's, is one its
+    // collector cannot see). bandFrom_ and bandTo_ its band.
+    const Obj* bandReadOnly_ = nullptr;
     WwThrow outsideBand(size_t i) const;
     WwThrow wholeBand() const;
     // A built-in function or method given the list of values a section is over, which would
@@ -1778,6 +1782,12 @@ private:
     static void inlineForRegion(void* vm, const void* obj, const void* field, const void* value) noexcept;
     static bool iterInitForRegion(void* vm, void* slot) noexcept;
     static bool listForRegion(void* vm, void* slot, const void* type) noexcept;
+    static bool listOfForRegion(void* vm, void* slot, const void* type, const void* items, int64_t count) noexcept;
+    static bool listPlusForRegion(void* vm, const void* a, const void* b, void* out) noexcept;
+    static bool ownRefForRegion(void* vm, void* slot) noexcept;
+    static bool blankForRegion(void* vm, const void* cls, void* slot) noexcept;
+    static bool sumForRegion(void* vm, const void* list, const void* name, int64_t want, void* out) noexcept;
+    static bool copyForRegion(void* vm, const void* list, const void* name, const void* type, void* out);
     static Value fieldDestinationOf(const Value& obj, const ObjString* name) noexcept;
     static bool tryEndForRegion(void* vm, const void* base);
     static bool addForRegion(void* vm, void* list, const void* value);

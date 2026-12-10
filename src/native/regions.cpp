@@ -23,6 +23,7 @@
 #include <algorithm>
 #include <bit>
 #include <chrono>
+#include <source_location>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -82,7 +83,12 @@ int32_t i32(const Ins& i, int k) {
 [[noreturn]] void refuse(const std::string& why) { throw std::runtime_error(why); }
 // An instruction the region leaves to the VM.
 struct Island {};
-[[noreturn]] void island() { throw Island{}; }
+// (The line of this file that made it, for WW_TRACE_ISLANDS, 0.9.50277.)
+thread_local uint32_t islandLine = 0;
+[[noreturn]] void island(std::source_location from = std::source_location::current()) {
+    islandLine = from.line();
+    throw Island{};
+}
 // WITH_FRAME_DESTINATION the VM's, as before 0.9.5234 (WW_FRAME_DESTINATION_VM=1), not left out.
 bool frameDestinationVm() {
     static const bool vm = std::getenv("WW_FRAME_DESTINATION_VM") != nullptr;
@@ -102,7 +108,7 @@ bool passDestOn() {
     return on;
 }
 // WITH_REF_RESULT left out of native code, the call after it a native call given an undefined dest (CallInfo::keptDest,
-// 0.9.50247: a parallel map's `{ it.moved(780.0, 560.0).x }`, jade_layout's `sizes().pref`, whose regions ended there).
+// 0.9.50277: a parallel map's `{ it.moved(780.0, 560.0).x }`, jade_layout's `sizes().pref`, whose regions ended there).
 // WW_REF_RESULT_VM=1: the VM's, as before.
 bool refResultVm() {
     static const bool vm = std::getenv("WW_REF_RESULT_VM") != nullptr;
@@ -111,59 +117,68 @@ bool refResultVm() {
 // The undefined Value a call after a WITH_REF_RESULT gives its callee as its dest (CallInfo::keptDest).
 const Value keptAsItIs = Value::undefined();
 // GET_OWN_REF's and GET_PROP_REF's getpv leaving where the field holds a Ref (a value kept inside the object), as before
-// 0.9.50247 (WW_GETPV_REF_VM=1); else it copies the Ref, as the VM does (getpv's kf 1).
+// 0.9.50277 (WW_GETPV_REF_VM=1); else it copies the Ref, as the VM does (getpv's kf 1).
 bool getpvRefVm() {
     static const bool vm = std::getenv("WW_GETPV_REF_VM") != nullptr;
     return vm;
 }
-// A call right after a WITH_PLACE the VM's, as before 0.9.50247 (WW_PLACE_CALLS_VM=1); else planned as one after a WITH_REF_RESULT,
+// A call right after a WITH_PLACE the VM's, as before 0.9.50277 (WW_PLACE_CALLS_VM=1); else planned as one after a WITH_REF_RESULT,
 // given no place (CallInfo::keptDest), and the SET_PLACE after it copying what it gave into the place (setplacev).
 bool placeCallsVm() {
     static const bool vm = std::getenv("WW_PLACE_CALLS_VM") != nullptr;
     return vm;
 }
-// GET_PROP_REF and GET_OWN_REF of a field that is a value, of a value of a class the region knows, the VM's, as before 0.9.50247
+// GET_PROP_REF and GET_OWN_REF of a field that is a value, of a value of a class the region knows, the VM's, as before 0.9.50277
 // (WW_REF_SUB_VM=1); else refsub.
 bool refSubVm() {
     static const bool vm = std::getenv("WW_REF_SUB_VM") != nullptr;
     return vm;
 }
-// A value type with a field of another value type (Nested) made by the VM, as before 0.9.50247 (WW_NESTED_VALUES_VM=1).
+// A value type with a field of another value type (Nested) made by the VM, as before 0.9.50277 (WW_NESTED_VALUES_VM=1).
 bool nestedValuesVm() {
     static const bool vm = std::getenv("WW_NESTED_VALUES_VM") != nullptr;
     return vm;
 }
-// A class's static that is C++ (an ObjNative marked leaf) called by the VM, as before 0.9.50247 (WW_NATIVE_STATICS_VM=1).
+// A class's static that is C++ (an ObjNative marked leaf) called by the VM, as before 0.9.50277 (WW_NATIVE_STATICS_VM=1).
 bool nativeStaticsVm() {
     static const bool vm = std::getenv("WW_NATIVE_STATICS_VM") != nullptr;
     return vm;
 }
-// A function with a parameter of type Number not callable from native code, as before 0.9.50247 (WW_NUMBER_PARAMS_VM=1).
+// A function with a parameter of type Number not callable from native code, as before 0.9.50277 (WW_NUMBER_PARAMS_VM=1).
 bool numberParamsVm() {
     static const bool vm = std::getenv("WW_NUMBER_PARAMS_VM") != nullptr;
     return vm;
 }
-// R_GET_PATH the VM's, as before 0.9.50247 (WW_GET_PATH_VM=1).
+// R_GET_PATH the VM's, as before 0.9.50277 (WW_GET_PATH_VM=1).
 bool getPathVm() {
     static const bool vm = std::getenv("WW_GET_PATH_VM") != nullptr;
     return vm;
 }
-// ITER_INIT the VM's, as before (0.9.50247: native code makes a list's, a string's or bytes' iterator, iterinit).
+// ITER_INIT the VM's, as before (0.9.50277: native code makes a list's, a string's or bytes' iterator, iterinit).
 bool iterInitVm() {
     static const bool vm = std::getenv("WW_ITER_INIT_VM") != nullptr;
     return vm;
 }
-// BUILD_LIST 0 with a TAG_COLLECTION the VM's, as before (0.9.50248: native code makes an empty list of a type, mklistt).
+// BUILD_LIST 0 with a TAG_COLLECTION the VM's, as before (0.9.50277: native code makes an empty list of a type, mklistt).
 bool typedListsVm() {
     static const bool vm = std::getenv("WW_TYPED_LISTS_VM") != nullptr;
     return vm;
 }
-// A function with places (ENTER_PLACES of some) not callable from native code, as before 0.9.50247 (WW_CALLEE_PLACES_VM=1).
+// `list.toList()` the VM's, as before (0.9.50277: native code copies it, copylist).
+bool smallCallsVm() {
+    static const bool vm = std::getenv("WW_SMALL_CALLS_VM") != nullptr;
+    return vm;
+}
+bool toListVm() {
+    static const bool vm = std::getenv("WW_TO_LIST_VM") != nullptr;
+    return vm;
+}
+// A function with places (ENTER_PLACES of some) not callable from native code, as before 0.9.50277 (WW_CALLEE_PLACES_VM=1).
 bool calleePlacesVm() {
     static const bool vm = std::getenv("WW_CALLEE_PLACES_VM") != nullptr;
     return vm;
 }
-// FIELD_DESTINATION, and a WITH_DESTINATION_AT before a method call that takes its place, the VM's, as before 0.9.50247 (WW_FIELD_DEST_VM=1).
+// FIELD_DESTINATION, and a WITH_DESTINATION_AT before a method call that takes its place, the VM's, as before 0.9.50277 (WW_FIELD_DEST_VM=1).
 bool fieldDestVm() {
     static const bool vm = std::getenv("WW_FIELD_DEST_VM") != nullptr;
     return vm;
@@ -537,6 +552,8 @@ struct ExitPoint {
     // A miss past whose limit the loop's regions are made again (native::kOutClassMiss): a class a call had not met
     // (part 7.3), or a branch the counted rounds never took (part 9).
     bool remakes = false;
+    // Steps run after what is written back (0.9.50277: dstv's way out, the class put back in the callee's slot mkdest wrote).
+    std::vector<LOp> also;
 };
 
 // What an instruction does, from the state it starts in.
@@ -558,7 +575,7 @@ struct Result {
 
 std::vector<Ins> readRun(const FunctionProto& f, std::unordered_map<uint32_t, int>* index);
 // The global holding the value type every return of `p` is checked to be (CHECK_RETURN of a class type that takes no null, its
-// class from R_GET_GLOBAL, the same global at each), from its code; UINT16_MAX for none (0.9.50247). Worked out where a caller is
+// class from R_GET_GLOBAL, the same global at each), from its code; UINT16_MAX for none (0.9.50277). Worked out where a caller is
 // planned before `p` is marked callable (FunctionProto::nativeReturnGlobal), so that the caller knows the value type of what
 // it gives back from its first region on (jade_layout's Component.prefSize, made before Component.sizes: its read of
 // `sizes().pref` missed, its region was dropped, and so the native calls of GridPane.tracks into it, met with no code, and
@@ -700,6 +717,24 @@ struct Region {
         if (seen == nullptr || seen->runs.empty() || seen->rounds == 0) return -1;
         auto found = seen->runs.find(ins[i].at);
         return found == seen->runs.end() ? 0 : static_cast<double>(found->second) / static_cast<double>(seen->rounds);
+    }
+    // Whether instruction i never ran in the region made first at the loop head `head` (0.9.50277), as it counted, gone into 16 times
+    // or more: a whole function's region has no counts of its own, its loop's region has.
+    bool neverRanInLoop(size_t i, uint32_t head) const {
+        const auto* now = f.regionsNow.load(std::memory_order_acquire);
+        if (now == nullptr) return false;
+        for (const FunctionProto::NativeRegion& r : *now) {
+            if (const char* d = std::getenv("WW_DUMP_NATIVE"); d != nullptr && f.name == d && r.head == head)
+                std::fprintf(stderr, "== %s: never ran at %u? region at %u first %d counts %d entries %llu, %zu counted, %u among them %d\n", f.name.c_str(),
+                             ins[i].at, r.head, r.first ? 1 : 0, r.counts != nullptr ? 1 : 0,
+                             r.counts != nullptr ? static_cast<unsigned long long>(r.counts->entries) : 0ull, r.counts != nullptr ? r.counts->at.size() : 0,
+                             ins[i].at, r.counts != nullptr && std::find(r.counts->at.begin(), r.counts->at.end(), ins[i].at) != r.counts->at.end() ? 1 : 0);
+            if (r.head != head || !r.first || r.counts == nullptr || r.counts->entries < 16) continue;
+            const auto& at = r.counts->at;
+            const auto it = std::find(at.begin(), at.end(), ins[i].at);
+            if (it != at.end()) return r.counts->runs[static_cast<size_t>(it - at.begin())] == 0;
+        }
+        return false;
     }
     std::vector<Result> results;              // each instruction's, in its state
 
@@ -910,7 +945,7 @@ struct Region {
     // The value type a function gives back a value of that it has just made (FunctionProto::nativeReturnGlobal), as the
     // global holds it as the region is made; null where not known.
     const ObjClass* returnedValue(const FunctionProto& p) const {
-        // (Or, where p is not marked yet, as its code says: checkedReturnGlobal, 0.9.50247.)
+        // (Or, where p is not marked yet, as its code says: checkedReturnGlobal, 0.9.50277.)
         const uint16_t global = p.nativeReturnGlobal != UINT16_MAX ? p.nativeReturnGlobal : checkedReturnGlobal(p);
         if (global == UINT16_MAX) return nullptr;
         const Value* const g = globalSeen(global);
@@ -993,11 +1028,59 @@ struct Region {
         if (const int from = copiedFrom(s, slot); from >= 0) slot = from;
         for (const FunctionProto::ClassParam& c : f.nativeClassParams)
             if (c.slot == slot && c.global != FunctionProto::ClassParam::kNoGlobal)
-                if (const Value* g = globalSeen(c.global); g != nullptr && g->isObjType(ObjType::Class)) return asClass(*g);
+                if (const Value* g = paramClassValue(c)) return asClass(*g);
         return nullptr;
+    }
+    // The class value a class's parameter is checked against: the global's, or the class nested in it of the name (0.9.50277); null where
+    // not known as the region is made.
+    const Value* paramClassValue(const FunctionProto::ClassParam& c) const {
+        const Value* g = globalSeen(c.global);
+        if (g == nullptr || !g->isObjType(ObjType::Class)) return nullptr;
+        if (c.nested == nullptr) return g;
+        const Value* const inner = nestedVm() ? nullptr : nestedClass(asClass(*g), c.nested);
+        return inner != nullptr && inner->isObjType(ObjType::Class) ? inner : nullptr;
     }
     bool plannedByProto = false;  // the call planCall plans is checked by its function's prototype (CallInfo::byProto)
     const ObjClass* staticPlanned = nullptr;  // the class planInvoke's call of a static is made through (CallInfo::staticOf)
+    const ObjClass* constructPlanned = nullptr;  // the class planConstruct's call makes an object of (CallInfo::makes)
+    // An R_CALL of a class whose object the region cannot make itself (objectMade: its initializer works something out, no plan of
+    // fields; 0.9.50277: GridPane.tracks's `Tracks(nc, nr)`, its lists made by its initializer): the object made as VM::construct makes
+    // it (mkblank) and its initializer called from native code on it, as a method's call (CallInfo::makes), where the slot held the
+    // class as the region was made. Not a value type's, nor one whose objects need more than construct's quick way gives (a static
+    // block, required fields, an enum's, an abstract class or an interface). (x86-64 alone: ARM64's ncall has no such call yet.)
+    // WW_CONSTRUCT_CALLS_VM=1: the VM's call, as before.
+    void planConstruct(const State& s, const Ins& x, int i) {
+#if defined(__aarch64__) || defined(_M_ARM64)
+        (void)s, (void)x, (void)i;
+        return;
+#else
+        static const bool constructVm = std::getenv("WW_CONSTRUCT_CALLS_VM") != nullptr;
+        // (After planCall, which decided this place afresh: not again, and not where it planned a call or weighed one: a function's call
+        // whose result is in the callee's slot, Label.sizes's `metrics(font)`, was taken for a making of the result's class and its call lost.)
+        if (constructVm || !nativeCallsOn() || calls.count(i) != 0 || likelyCalls.count(i) != 0) return;
+        // (A whole function's region made at a return, where the call made its object into the very slot the class was in: the class
+        // of the object there, a guess ncall checks, as objectMade guesses it.)
+        const Value* const v = valueSeen(s, u8(x, 1));
+        const ObjClass* cls = v != nullptr && v->isObjType(ObjType::Class) ? asClass(*v) : nullptr;
+        if (cls == nullptr && (v == nullptr || !v->isObjType(ObjType::Closure)) && u8(x, 0) == u8(x, 1))
+            if (const Value* const made = frameAt(u8(x, 1)); made != nullptr && made->isObjType(ObjType::Instance)) cls = asInstance(*made)->cls;
+        if (cls == nullptr) return;
+        if (tracedPlace(i))
+            std::fprintf(stderr, "plan %s %u: makes %s? value %d init %d static %d super static %d abstract %d interface %d enum %d entry %d required %d\n",
+                         f.name.c_str(), x.at, cls->name->utf8().c_str(), cls->isValue ? 1 : 0, cls->init != nullptr ? 1 : 0, cls->staticInit != nullptr ? 1 : 0,
+                         cls->super != nullptr && cls->super->staticInit != nullptr ? 1 : 0, cls->isAbstract ? 1 : 0, cls->isInterface ? 1 : 0,
+                         cls->enumSealed ? 1 : 0, cls->nextEntry != nullptr ? 1 : 0, cls->anyRequired ? 1 : 0);
+        if (cls->isValue || cls->init == nullptr || cls->staticInit != nullptr || (cls->super != nullptr && cls->super->staticInit != nullptr) || cls->isAbstract ||
+            cls->isInterface || cls->enumSealed || cls->nextEntry != nullptr || cls->anyRequired ||
+            // (Nor one whose initializer has a plan, which the VM and objectMade make without a frame, faster than its call: Sizes and
+            // Node in layout_classes, where objectMade made none, 0.040 s to 0.047.)
+            cls->initPlanned)
+            return;
+        constructPlanned = cls;
+        planFor(s, registerCall(x, 18, 14, false), x, i, cls->init, nullptr);
+        constructPlanned = nullptr;
+#endif
+    }
     void planCall(const State& s, const Ins& x, int i) {
         if (!planning(i)) return;
         const Value* v = valueSeen(s, u8(x, 1));
@@ -1016,7 +1099,7 @@ struct Region {
     void planInvoke(const State& s, const CallOps& ops, const Ins& x, int i, const Value& name) {
         if (!planning(i) || !name.isObjType(ObjType::String)) return;
         const ObjString* const method = asString(name);
-        // A static function of a class called through it, the slot holding the class as the region was made (0.9.50247: GridPane.sizes's
+        // A static function of a class called through it, the slot holding the class as the region was made (0.9.50277: GridPane.sizes's
         // `GridPane.numCols(e.cells)`, the VM's, so that GridPane.sizes was no function native code could call): called as a function's
         // is, the slot checked to hold that class (CallInfo::staticOf). Not before its statics are worked out, nor a lazy one, nor where
         // one was ever assigned over (native::staticFunReplaced). WW_STATIC_CALLS_VM=1: the VM's, as before.
@@ -1045,7 +1128,9 @@ struct Region {
             classes.push_back(asInstance(*v)->cls);
         } else if (const ObjClass* declared = paramClass(s, ops.f); declared != nullptr) {
             classes.push_back(declared);
-        } else if (const ObjClass* const held = valueClass(s, ops.f); held != nullptr && held->isValue && held->smallId == 0 && !valueCallsVm()) {
+        } else if (const ObjClass* const held = valueClass(s, ops.f); held != nullptr && held->isValue && (held->smallId == 0 || !smallCallsVm()) && !valueCallsVm()) {
+            // (Or one kept in the value itself, 0.9.50277: colors_values's `pixels[i].blend(...)`, Rgba one int, the VM's call at
+            // every pixel, 7.68 million ways into blend's code and out. WW_SMALL_CALLS_VM=1: the VM's, as before.)
             // A value of a value type where it is kept (2026-12-07: `for (p in ps) { p.step(...) }`, its variable the list's
             // item, a Ref): its type's method, called as an object's is (CallInfo::valueClass). Before, the VM's call, the
             // loop the VM's and each call a way into the method's native code and out. WW_VALUE_CALLS_VM=1: as before.
@@ -1111,7 +1196,7 @@ struct Region {
         // (No class known yet, in the region made first, before the call has run: no call weighed. Weighed as
         // one, a loop whose call no class's code may take is made a region the VM leaves at each call: toww's
         // VirtualMachine.runFast 9% slower, 2026-11-29.)
-        // (Whether a class the call met has a method no call was planned for: 0.9.50247, below.)
+        // (Whether a class the call met has a method no call was planned for: 0.9.50277, below.)
         bool unplanned = false;
         const auto plannedHere = [&] {
             const auto chain = chains.find(i);
@@ -1145,7 +1230,7 @@ struct Region {
             for (size_t k = 0; k + 1 < chain->second.size(); k++) chain->second[k]->chained = true;
         }
         // And the last too, where a class the call met has a method none was planned for (one native code cannot call yet): that class
-        // the VM's call, past the others' checks, not a miss (0.9.50247: Component.sizes's `content.sizes()`, a Label's planned once
+        // the VM's call, past the others' checks, not a miss (0.9.50277: Component.sizes's `content.sizes()`, a Label's planned once
         // Label.sizes was callable, a GridPane's a miss each time, till Component.sizes was dropped as a callee). Not where more classes
         // may come (many), whose misses make the region again for them. WW_UNPLANNED_MISS=1: a miss, as before.
         static const bool unplannedMiss = std::getenv("WW_UNPLANNED_MISS") != nullptr;
@@ -1155,7 +1240,7 @@ struct Region {
             else calls.at(i)->chained = true;
             if (traceCalls) std::fprintf(stderr, "call at %s %u: another class the VM's, not a miss\n", f.name.c_str(), x.at);
         }
-        // A call that met more than one class: each class's callee dropped the VM's call, not a miss (CallInfo::droppedNoMiss, 0.9.50247).
+        // A call that met more than one class: each class's callee dropped the VM's call, not a miss (CallInfo::droppedNoMiss, 0.9.50277).
         // WW_DROPPED_MISS=1: a miss, as before.
         static const bool droppedMiss = std::getenv("WW_DROPPED_MISS") != nullptr;
         if (!droppedMiss && met != nullptr && met->size() > 1 && !counting && calls.count(i) != 0) {
@@ -1216,15 +1301,21 @@ struct Region {
     struct ArgChecks {
         const void* classes[native::kNativeCallArgs] = {};
         uint8_t objTypes[native::kNativeCallArgs] = {};
+        uint32_t smalls[native::kNativeCallArgs] = {};
         uint8_t nullable = 0;
+        uint8_t values = 0;  // (CallInfo::valueArgs)
         bool operator==(const ArgChecks& o) const {
             return std::equal(std::begin(classes), std::end(classes), std::begin(o.classes)) &&
-                   std::equal(std::begin(objTypes), std::end(objTypes), std::begin(o.objTypes)) && nullable == o.nullable;
+                   std::equal(std::begin(objTypes), std::end(objTypes), std::begin(o.objTypes)) &&
+                   std::equal(std::begin(smalls), std::end(smalls), std::begin(o.smalls)) && nullable == o.nullable &&
+                   values == o.values;
         }
         void into(native::CallInfo& call) const {
             std::copy(std::begin(classes), std::end(classes), std::begin(call.classes));
             std::copy(std::begin(objTypes), std::end(objTypes), std::begin(call.objTypes));
+            std::copy(std::begin(smalls), std::end(smalls), std::begin(call.smalls));
             call.nullable = nullable;
+            call.valueArgs = values;
         }
     };
     bool classChecks(const State& s, const CallOps& ops, const Ins& x, const FunctionProto& p, ArgChecks& checks) const {
@@ -1256,17 +1347,29 @@ struct Region {
                 if (mayNull) nullable = static_cast<uint8_t>(nullable | (1 << k));
                 continue;
             }
-            const Value* g = globalSeen(c.global);
-            if (g == nullptr || !g->isObjType(ObjType::Class)) return no("of a class not known", k);
+            const Value* g = paramClassValue(c);
+            if (g == nullptr) return no("of a class not known", k);
             if ((flags & (1 << k)) != 0) {
                 const Value& cv = constant(xk);
                 if (cv.isNull() ? !mayNull : (cv.isLazy() || !cv.isObjType(ObjType::Instance) || asInstance(cv)->cls != asClass(*g))) return no("a constant of another class", k);
                 continue;
             }
             if ((s.kind(xk).bits & (kInt | kFloat | kByte | kBool)) != 0) return no("may be a number", k);
+            // (A value type's kept in the value itself, 0.9.50277: its number checked, ArgChecks::smalls; before, an object of the
+            // class was asked for, which no such value is, and every call was the VM's. WW_SMALL_CALLS_VM=1: as before.)
+            if (const ObjClass* const vc = asClass(*g); vc->isValue && vc->smallId != 0 && !smallCallsVm()) {
+                if (checks.smalls[k] != 0 && checks.smalls[k] != vc->smallId) return no("of two classes", k);
+                checks.smalls[k] = vc->smallId;
+                if (mayNull) nullable = static_cast<uint8_t>(nullable | (1 << k));
+                continue;
+            }
             if (classes[k] != nullptr && classes[k] != g->as.obj) return no("of two classes", k);
             classes[k] = g->as.obj;
             if (mayNull) nullable = static_cast<uint8_t>(nullable | (1 << k));
+            // (A value type's in a box or a frame's place, 0.9.50277: CallInfo::valueArgs. WW_VALUE_ARGS_VM=1: an instance asked for, as
+            // before, which no such value is: every call the VM's.)
+            static const bool valueArgsVm = std::getenv("WW_VALUE_ARGS_VM") != nullptr;
+            if (asClass(*g)->isValue && !valueArgsVm) checks.values = static_cast<uint8_t>(checks.values | (1 << k));
         }
         return true;
     }
@@ -1274,6 +1377,7 @@ struct Region {
         if (f.nativeContextSlot <= 0 || tableCallees(ops.argc, method, met, false) == 0) return;
         const int argc = ops.argc, flags = ops.flags;
         for (int back = 1; back <= 2 && i - back >= 0; back++) {
+            if (back == 2 && prefixOfArgument(i)) break;
             const Op before = ins[static_cast<size_t>(i - back)].op;
             if (before == Op::WithTypes || (before == Op::WithDestinationAt && !(back == 1 && destAtSlot(s, i) >= 0)) ||
                 (before == Op::WithFrameDestination && !(back == 1 && passDestOn() && afterFrameDestination(i))) || (before == Op::WithPlace && !(back == 1 && afterPlace(i))) ||
@@ -1291,7 +1395,7 @@ struct Region {
             if (found == nullptr || !found->isObjType(ObjType::Closure)) continue;
             ObjClosure* const closure = asClosure(*found);
             FunctionProto& p = *const_cast<FunctionProto*>(closure->proto);
-            if (!p.nativeCallable || p.arity != argc || p.nativeContextSlot <= 0 || p.nativeCallDropped != 0 || p.nativePlaceCount != 0) continue;  // (one with places: not in a table, 0.9.50247)
+            if (!p.nativeCallable || p.arity != argc || p.nativeContextSlot <= 0 || p.nativeCallDropped != 0 || p.nativePlaceCount != 0) continue;  // (one with places: not in a table, 0.9.50277)
             native::CallTableEntry e;
             bool fits = true;
             for (const auto& [slot, type] : p.nativeParamChecks) {
@@ -1299,7 +1403,7 @@ struct Region {
                     fits = false;
                     break;
                 }
-                if (type == kTypeNumber) {  // (not in a table, 0.9.50247: its check ncall's alone)
+                if (type == kTypeNumber) {  // (not in a table, 0.9.50277: its check ncall's alone)
                     fits = false;
                     break;
                 }
@@ -1382,6 +1486,14 @@ struct Region {
         if (afterRefResult(i) || afterPlace(i)) call->keptDest = &keptAsItIs;
         calls[i] = call;
     }
+    // A call of `p` planned before it had code or a body (FunctionProto::nativeCalledEarly, 0.9.50277). WW_CALLED_EARLY_VM=1: not noted.
+    static void noteCalledEarly(FunctionProto& p) {
+        static const bool vm = std::getenv("WW_CALLED_EARLY_VM") != nullptr;
+        if (vm || p.nativeBody != nullptr ||
+            std::atomic_ref<void*>(p.nativeCallCode).load(std::memory_order_acquire) != nullptr)
+            return;
+        std::atomic_ref<uint8_t>(p.nativeCalledEarly).store(1, std::memory_order_relaxed);
+    }
     // Whether each parameter of `p` past the `argc` given has a default of a constant (FunctionProto::nativeDefaults),
     // and that default.
     static bool defaultsCover(const FunctionProto& p, int argc) {
@@ -1409,12 +1521,19 @@ struct Region {
         // (Fewer arguments than its parameters where each left out has a default of a constant, nativeDefaults: those put
         // in their places, 2026-12-04, toww's `ctx.opWidth()`.)
         const int n = argc < p.arity && defaultsCover(p, argc) ? p.arity : argc;
-        if (counting || (p.run.empty() && argc == p.arity)) {
-            if (n == p.arity && (p.run.empty() || p.nativeCallable)) {
+        // (Or one never called yet, 0.9.50277: its run code the one instruction Translate until then (untranslated), as likely as one with
+        // none. GridPane.tracks's `GridPane.distributeDeficit(...)` for a cell spanning several columns, in a grid with none: an island in
+        // its second loop, which kept the loop out of the function's region and so every call of tracks a way out of its callers.
+        // WW_UNCALLED_AS_BEFORE=1: the VM's.)
+        static const bool uncalledAsBefore = std::getenv("WW_UNCALLED_AS_BEFORE") != nullptr;
+        const bool notRun = p.run.empty() || (!uncalledAsBefore && p.untranslated != nullptr);
+        if (counting || (notRun && argc == p.arity)) {
+            if (n == p.arity && (notRun || p.nativeCallable)) {
                 likelyCalls.insert(i);
                 topsAfterCalls[i + 1] = ops.t;
                 if (const uint16_t k = returnedKind(p); k != 0) callResults[i] = k;
-                if (const ObjClass* const made = returnedValue(p)) callValues[i] = made;  // (as planCall's, 0.9.50247)
+                if (const ObjClass* const made = returnedValue(p)) callValues[i] = made;  // (as planCall's, 0.9.50277)
+                else if (constructPlanned != nullptr) callValues[i] = constructPlanned;   // (the object made, 0.9.50277)
             }
             static const bool traceLikely = std::getenv("WW_TRACE_CALLS") != nullptr;
             if (traceLikely)
@@ -1430,6 +1549,7 @@ struct Region {
             return;
         }
         for (int back = 1; back <= 2 && i - back >= 0; back++) {
+            if (back == 2 && prefixOfArgument(i)) break;
             const Op before = ins[static_cast<size_t>(i - back)].op;
             if (before == Op::WithTypes || (before == Op::WithDestinationAt && !(back == 1 && destAtSlot(s, i) >= 0)) ||
                 (before == Op::WithFrameDestination && !(back == 1 && passDestOn() && afterFrameDestination(i))) || (before == Op::WithPlace && !(back == 1 && afterPlace(i))) ||
@@ -1446,7 +1566,7 @@ struct Region {
         for (const auto& [slot, type] : p.nativeParamChecks) {
             if (slot < 1 || slot > n) return;
             const int k = slot - 1, xk = k < argc ? ops.x[k] : 0;
-            // (Number, 0.9.50247: an int or a float, native::kKindNumber.)
+            // (Number, 0.9.50277: an int or a float, native::kKindNumber.)
             const bool number = type == kTypeNumber;
             const uint8_t kind = number ? native::kKindNumber : static_cast<uint8_t>(type == kTypeInt ? ValueKind::Int : type == kTypeFloat ? ValueKind::Float : ValueKind::Bool);
             if (k >= argc) {
@@ -1479,10 +1599,12 @@ struct Region {
         call->closure = closure;
         call->cls = cls;
         call->valueClass = cls != nullptr && cls->isValue;
+        call->smallId = call->valueClass ? cls->smallId : 0;
         call->byProto = plannedByProto;
         call->proto = closure->proto;
         call->code = &p.nativeCallCode;
         call->made = &p.nativeCallsMade;
+        noteCalledEarly(p);
         call->dropped = &p.nativeCallDropped;
         call->missed = static_cast<uint64_t>(x.at) | (static_cast<uint64_t>(s.top) << 32) | (uint64_t{1} << 48) | (uint64_t{1} << native::kOutClassMiss);
         call->upvalues = closure->upvalues.data();
@@ -1524,19 +1646,23 @@ struct Region {
         if (const uint16_t k = returnedKind(p); k != 0) callResults[i] = k;
         call->passesDest = afterFrameDestination(i);
         call->destSlot = static_cast<int16_t>(destAtSlot(s, i));
-        call->placeCount = p.nativePlaceCount;  // (0.9.50247: given its places, RegionContext::placesNext)
+        call->placeCount = p.nativePlaceCount;  // (0.9.50277: given its places, RegionContext::placesNext)
         call->staticOf = staticPlanned;
         if (staticPlanned != nullptr) call->byProto = false;
+        call->makes = constructPlanned;  // (0.9.50277: an object made, its initializer called on it)
+        if (constructPlanned != nullptr) call->byProto = false;
         if (afterRefResult(i) || afterPlace(i)) call->keptDest = &keptAsItIs;
         // (A value it has just made, of one class: its fields read after as of that class, a guess. Of a chain, none.)
         if (const ObjClass* const made = returnedValue(p); made != nullptr && calls.count(i) == 0) callValues[i] = made;
+        else if (constructPlanned != nullptr && calls.count(i) == 0) callValues[i] = constructPlanned;  // (the object it made, 0.9.50277)
         else callValues.erase(i);
         if (calls.count(i) != 0) chains[i].push_back(call);  // (another class of a method call: 7.3)
         else calls[i] = call;
         // Its body put in place (emitter plan part 7), where the callee's whole region was taken by the
         // SSA tier: the call's check, then the body, in place of the call.
-        // (Not a static's, whose check inl does not make: 0.9.50247.)
-        if (staticPlanned == nullptr) bodyOf(p, call);
+        // (Not a static's, whose check inl does not make: 0.9.50277.)
+        // (Nor one that makes an object, 0.9.50277: inl makes none.)
+        if (staticPlanned == nullptr && constructPlanned == nullptr) bodyOf(p, call);
     }
     // A callee's body, kept for the call (emitter plan part 7); where it has neither that nor code of its own yet (its
     // build asked for after this one's, 2026-12-03, toww's executeOp and its getter `isFallthroughBlocked`, a body
@@ -1597,6 +1723,7 @@ struct Region {
         call->cls = cls;
         call->code = &p.nativeCallCode;
         call->made = &p.nativeCallsMade;
+        noteCalledEarly(p);
         call->dropped = &p.nativeCallDropped;
         call->missed = static_cast<uint64_t>(x.at) | (static_cast<uint64_t>(s.top) << 32) | (uint64_t{1} << 48) | (uint64_t{1} << native::kOutClassMiss);
         call->upvalues = closure->upvalues.data();
@@ -1663,7 +1790,7 @@ struct Region {
         uint8_t kind = 0;
         for (const auto& [slot, type] : p.nativeParamChecks) {
             if (slot != 1) return;
-            const bool number = type == kTypeNumber;  // (an int or a float, 0.9.50247)
+            const bool number = type == kTypeNumber;  // (an int or a float, 0.9.50277)
             kind = number ? native::kKindNumber : static_cast<uint8_t>(type == kTypeInt ? ValueKind::Int : type == kTypeFloat ? ValueKind::Float : ValueKind::Bool);
             const uint16_t bits = static_cast<uint16_t>(s.kind(value).bits & ~(kEntry | kMem | kCopy));
             if (bits != 0 && bits != (type == kTypeInt ? kInt : type == kTypeFloat ? kFloat : kBool) && !(number && (bits == kInt || bits == kFloat))) return;
@@ -1674,10 +1801,12 @@ struct Region {
         call->proto = closure->proto;
         call->code = &p.nativeCallCode;
         call->made = &p.nativeCallsMade;
+        noteCalledEarly(p);
         call->dropped = &p.nativeCallDropped;
         call->missed = static_cast<uint64_t>(x.at) | (static_cast<uint64_t>(s.top) << 32) | (uint64_t{1} << 48) | (uint64_t{1} << native::kOutClassMiss);
         call->upvalues = closure->upvalues.data();
         call->f = u8(x, 1), call->s = at, call->a = at, call->argc = 1;
+        call->dropsResult = std::getenv("WW_SETTER_RESULT_KEPT") == nullptr;  // (WW_SETTER_RESULT_KEPT=1: as before)
         call->flags = 0;
         call->x[0] = static_cast<uint8_t>(value);
         call->kinds[0] = kind;
@@ -1685,18 +1814,9 @@ struct Region {
         call->calleeAt = f.nativeContextSlot + kNativeContextSlots;
         call->calleeContext = p.nativeContextSlot;
         call->calleeEnd = p.nativeContextSlot + kNativeContextSlots;
-        // Where the setter leaves for the VM, the VM's RETURN from its frame puts its result in slot S and the top just above it: the caller
-        // goes on where the VM's own way does, in the instruction's slow copy just past its stack-form SET_PROP (or SET_OWN: u16 name, u16
-        // cache), the top S + 1; that copy's POP (a statement's, which R_SET_PROP_SS took) and its jump back come next. (0.9.50250, B132:
-        // just after the instruction with the top T, which for a statement is S, one too low: the next line's GET_LOCAL pushed the object a
-        // slot too high and its R_SET_PROP_SS read the setter's result as the object, toww's NegOp.execute's `f.overflow = ...`, "cannot set
-        // property 'overflow' on a value of type bool"; tests/native_setter_left.ww. WW_SETTER_LEFT_AS_BEFORE=1: as before.)
-        static const bool leftAsBefore = std::getenv("WW_SETTER_LEFT_AS_BEFORE") != nullptr;
-        const uint32_t slowAt = static_cast<uint32_t>(i32(x, 7));
-        call->left = leftAsBefore ? static_cast<uint64_t>(static_cast<uint32_t>(x.o - f.run.data()) + 11u) | (static_cast<uint64_t>(t) << 32) |
-                                        (uint64_t{1} << native::kOutLeft)
-                                  : static_cast<uint64_t>(slowAt + static_cast<uint32_t>(kThreaded + kOpBytes) + 4u) | (static_cast<uint64_t>(at + 1) << 32) |
-                                        (uint64_t{1} << native::kOutLeft);
+        // (R_SET_PROP_SS: A, B, C, T, S, its cache, its slow way: eleven bytes; on just after it.)
+        call->left = static_cast<uint64_t>(static_cast<uint32_t>(x.o - f.run.data()) + 11u) | (static_cast<uint64_t>(t) << 32) |
+                     (uint64_t{1} << native::kOutLeft);
         if (traceCalls) std::fprintf(stderr, "setter call planned: %s at %u calls %s of %s%s\n", f.name.c_str(), x.at, p.name.c_str(), cls->name->utf8().c_str(), calls.count(i) != 0 ? " (chained)" : "");
         topsAfterCalls[i + 1] = t;
         callResults.erase(i);
@@ -1746,6 +1866,10 @@ struct Region {
     bool fieldStoredAfter(int i) const {
         static const bool vm = std::getenv("WW_DEST_BOX_VM") != nullptr;
         const auto op = [&](int k) { return static_cast<size_t>(i + k) < ins.size() ? ins[static_cast<size_t>(i + k)].op : Op::Count_; };
+        // (Or the object pushed before the field's destination was asked for, 0.9.50277: GridPane.place's `comp.bounds = Rect(...)`, SWAP,
+        // POP, R_SET_PROP_SS, the VM's, its region left there at every call. WW_DEST_BOX_PUSHED_VM=1: the VM's, as before.)
+        static const bool pushedVm = std::getenv("WW_DEST_BOX_PUSHED_VM") != nullptr;
+        if (!vm && !pushedVm && op(1) == Op::Swap && op(2) == Op::Pop && op(3) == Op::RSetPropSS) return true;
         return !vm && op(1) == Op::Swap && op(2) == Op::Pop && (op(3) == Op::GetLocal || op(3) == Op::MoveS) && op(4) == Op::Swap && op(5) == Op::RSetPropSS;
     }
     const ObjClass* boxedClass(const ObjClass* cls, int argc, int i, int& place) const {
@@ -1753,7 +1877,7 @@ struct Region {
         for (int back = i - 1; back >= 0 && back >= i - 64; back--) {
             const Op o = ins[static_cast<size_t>(back)].op;
             // (A WITH_DESTINATION_AT right before, the field it gives written by the R_SET_PROP after (SWAP, POP, the object, SWAP):
-            // made in a box, which that copies in, 0.9.50247: Component.layout's `bounds = Rect(0, 0, width, height)`, the VM's, its
+            // made in a box, which that copies in, 0.9.50277: Component.layout's `bounds = Rect(0, 0, width, height)`, the VM's, its
             // region left there at every call from native code. WW_DEST_BOX_VM=1: the VM's, as before.)
             if (o == Op::WithDestinationAt && back == i - 1 && fieldStoredAfter(i)) break;
             if (o == Op::WithTypes || o == Op::WithDestinationAt) return nullptr;
@@ -1772,7 +1896,7 @@ struct Region {
             const ValueField* field = headerFieldOf(cls, layout, k);
             if (field == nullptr || !(field->kind == ValueField::Int || field->kind == ValueField::Float ||
                                       (field->kind == ValueField::Narrow && field->narrow == Narrow::Byte) ||
-                                      (field->kind == ValueField::Nested && !nestedValuesVm())))  // (0.9.50247: dstv)
+                                      (field->kind == ValueField::Nested && !nestedValuesVm())))  // (0.9.50277: dstv)
                 return nullptr;
         }
         return cls;
@@ -1810,7 +1934,7 @@ struct Region {
         }();
         const Value* v = on ? knownValue(s, callee) : nullptr;
         // (A function's whole region, made at a return, where the call made its object into the very slot the class was in: the class
-        // the object there is of, 0.9.50247, a guess the code checks (objcls) as it does any. A function that makes a typed list first,
+        // the object there is of, 0.9.50277, a guess the code checks (objcls) as it does any. A function that makes a typed list first,
         // `Layout([gap], e, gap, gap * 2)`, its region starting past TYPE_COLLECTION, saw the object and made none.
         // WW_MADE_CLASS_VM=1: none, as before.)
         static const bool madeClassVm = std::getenv("WW_MADE_CLASS_VM") != nullptr;
@@ -1837,7 +1961,7 @@ struct Region {
             later = true;
             return nullptr;
         }
-        // (One with values of value types kept inside it, 0.9.50247: each given by an argument, boxiv. WW_INLINE_MAKING_VM=1: the VM's.)
+        // (One with values of value types kept inside it, 0.9.50277: each given by an argument, boxiv. WW_INLINE_MAKING_VM=1: the VM's.)
         static const bool inlineVm = std::getenv("WW_INLINE_MAKING_VM") != nullptr;
         if (!cls->inlineFields.empty() && inlineVm) return nullptr;
         auto plan = std::make_unique<native::ObjectPlan>();
@@ -1868,7 +1992,17 @@ struct Region {
                 plan->arguments.push_back(given);
                 return true;
             }
-            if (planned.checkedType != 0) return false;  // (checked, as only a value type's is: kept other than inside)
+            if (planned.checkedType != 0) {
+                // (Checked first by CHECK_PARAM: the VM's, but where that is the field's own type, 0.9.50277, `Sizes(val min : Dimension, ...)` of
+                // bench/layout_classes.ww, an object given objects: fitsv's check of the field's type is the same one, and a value it refuses a
+                // miss, the VM's call then throwing as before. Before, the VM's: each leaf's `return Sizes(...)` a way out. WW_CHECKED_ARGS_VM=1.)
+                static const bool checkedVm = std::getenv("WW_CHECKED_ARGS_VM") != nullptr;
+                const ObjClass* checkedClass = planned.checkedClass;
+                if (checkedClass == nullptr)
+                    if (const Value* const g = globalSeen(planned.checkedGlobal); g != nullptr && g->isObjType(ObjType::Class)) checkedClass = asClass(*g);
+                if (checkedVm || planned.argument <= 0 || payload || planned.checkedType != d.type || checkedClass == nullptr || checkedClass != d.typeClass)
+                    return false;
+            }
             if (planned.argument > 0) {
                 native::ObjectPlan::Argument given;
                 given.argument = planned.argument - 1;
@@ -1922,7 +2056,7 @@ struct Region {
             const char* asked = std::getenv("WW_QUICK_OBJECTS");
             return asked == nullptr || std::string(asked) != "0";
         }();
-        if (!on || cls->slotCount > 4096 || !cls->inlineFields.empty()) return;  // (0.9.50247: one with values kept inside it made by the VM's maker)
+        if (!on || cls->slotCount > 4096 || !cls->inlineFields.empty()) return;  // (0.9.50277: one with values kept inside it made by the VM's maker)
         const uint32_t count = cls->slotCount, payload = cls->payloadBytes;
         const size_t bytes = sizeof(ObjInstance) + static_cast<size_t>(count) * sizeof(Value) + payload;
         if (bytes + 16 > objectMemory::kLargest) return;
@@ -1952,6 +2086,9 @@ struct Region {
     // The GetIndexRefs of the region (iref): the list's slot, for the SetPlace after one
     // (setplaceref, 2026-11-16).
     mutable std::map<int, int> refInto;
+    // The GET_PROPs and GET_OWNs of a value kept inside a value, read as a Ref to it (refsub) for the SET_PLACE right after, which
+    // copies it (setplacev), 0.9.50277.
+    mutable std::set<int> refSubPlaced;
     // The field of a value type's header's component `k`: the field of its name.
     static const ValueField* headerFieldOf(const ObjClass* cls, const ValueLayout* layout, int k) {
         if (layout == nullptr || k < 0 || static_cast<size_t>(k) >= cls->components.size()) return nullptr;
@@ -1984,12 +2121,17 @@ struct Region {
     // list of a value type's items; null for anything else.
     const ObjClass* itemsClass(const State& s, int listSlot) const {
         if (const Fact* known = factOf(s, listSlot); known != nullptr && known->items != nullptr) return known->items;
-        // (A copy of a slot as entered, GET_LOCAL's: that slot's list, as valueSeen takes it, 0.9.50247: GridPane.numCols's inlined
+        // (A copy of a slot as entered, GET_LOCAL's: that slot's list, as valueSeen takes it, 0.9.50277: GridPane.numCols's inlined
         // `cells.maxOfOrNull { ... }`, whose whole region is made at a return, where the copy's own slot holds another value by then,
         // its `cells[0]` the VM's at every call, and numCols dropped as a callee. WW_COPIED_ITEMS_VM=1: as before.)
         static const bool copiedVm = std::getenv("WW_COPIED_ITEMS_VM") != nullptr;
         if (const int from = copiedVm ? -1 : copiedFrom(s, listSlot); from >= 0)
             if (const NativeSeen::List* l = listOf(frameAt(from)); l != nullptr && l->store == ListStore::Items && l->itemClass != nullptr) return l->itemClass;
+        // (Or what the region knows the slot holds, a global's list read into it, 0.9.50277: colors_values's `pixels[i] = pixels[i].blend(...)`, its
+        // PLACE_INDEX the VM's, so the loop had no region and every blend call was the VM's. WW_KNOWN_ITEMS_VM=1: as before.)
+        static const bool knownVm = std::getenv("WW_KNOWN_ITEMS_VM") != nullptr;
+        if (!knownVm)
+            if (const NativeSeen::List* l = listOf(knownValue(s, listSlot)); l != nullptr && l->store == ListStore::Items && l->itemClass != nullptr) return l->itemClass;
         const NativeSeen::List* l = listOf(frameAt(listSlot));
         if (l == nullptr || l->store != ListStore::Items) return nullptr;
         return l->itemClass;
@@ -2012,9 +2154,10 @@ struct Region {
         bool isNull = false;  // null itself (fact 0)
         const ObjClass* made = nullptr;  // an object of this class the region made itself (emitter plan part 8)
         bool captured = false;           // `object` what a variable the function captures held (RGetUpvalue, 2026-12-04)
+        bool list = false;               // a list, as far as the region tells: one it made (mklistt, mklistn), or a map's value read with one as its default (0.9.50277)
         bool operator==(const Fact& o) const {
             return hasObject == o.hasObject && (!hasObject || (object.kind == o.object.kind && object.as.i == o.object.as.i)) && items == o.items &&
-                   value == o.value && from == o.from && isNull == o.isNull && made == o.made && captured == o.captured;
+                   value == o.value && from == o.from && isNull == o.isNull && made == o.made && captured == o.captured && list == o.list;
         }
     };
     static Fact nullFact() {
@@ -2127,18 +2270,62 @@ struct Region {
         const ObjString* const name = slowName(slow);
         return name != nullptr && name->utf8() == "size";
     }
+    // The value type the field `name` is declared, not nullable, of the object the slot held as the region was made, or else of the class whose
+    // objects the place's cache saw (by its shape, among the objects NativeSeen kept; an object's class never changes); null for none (0.9.50277).
+    const ObjClass* declaredValueClass(const State& s, int slot, const Value& name, int cache) const {
+        static const bool off = std::getenv("WW_DECLARED_VALUES_VM") != nullptr;
+        if (off || !name.isObjType(ObjType::String)) return nullptr;
+        const ObjClass* k = nullptr;
+        if (const Value* const o = knownValue(s, slot); o != nullptr && o->isObjType(ObjType::Instance)) k = asInstance(*o)->cls;
+        if (k == nullptr && seen != nullptr) {
+            const uint64_t word = cacheSeen(cache);
+            const uint32_t shape = static_cast<uint32_t>(word >> 32);
+            if (word != 0 && shape != 0)
+                for (const auto& [obj, inst] : seen->instances)
+                    if (inst.shape == shape && obj->type == ObjType::Instance) {
+                        k = static_cast<const ObjInstance*>(obj)->cls;
+                        break;
+                    }
+        }
+        if (k == nullptr) return nullptr;
+        const Value* const at = k->declaredIndex.find(asString(name));
+        if (at == nullptr || !at->isInt() || at->as.i < 0 || static_cast<size_t>(at->as.i) >= k->declared.size()) return nullptr;
+        const FieldDecl& d = k->declared[static_cast<size_t>(at->as.i)];
+        if ((d.type & kTypeNullable) != 0 || d.typeClass == nullptr || !d.typeClass->isValue) return nullptr;
+        return d.typeClass;
+    }
+    // The value class whose shape the place `cache`'s cache saw as the region was made, among the classes the globals hold; null for none
+    // (0.9.50277: a guess where the region does not know what it reads a field of; the steps that read it check the class).
+    const ObjClass* shapeValueClass(int cache) const {
+        if (seen == nullptr) return nullptr;
+        const uint32_t shape = static_cast<uint32_t>(cacheSeen(cache) >> 32);
+        if (shape == 0) return nullptr;
+        for (const Value& g : seen->globals)
+            if (g.isObjType(ObjType::Class) && asClass(g)->isValue && asClass(g)->shape == shape) return asClass(g);
+        return nullptr;
+    }
+    // Whether the region reads a field of a value whose class only the place's cache says as the VM's (WW_SHAPE_VALUE_GUESS_VM=1).
+    static bool shapeGuessVm() {
+        static const bool vm = std::getenv("WW_SHAPE_VALUE_GUESS_VM") != nullptr;
+        return vm;
+    }
+    // Whether dstv's way out puts the class back in the callee's slot (o-leave-sizes-amd; WW_DSTV_PUT_BACK=0 not).
+    static bool dstvPutBack() {
+        static const bool on = [] { const char* a = std::getenv("WW_DSTV_PUT_BACK"); return a == nullptr || std::string(a) != "0"; }();
+        return on;
+    }
     // Whether the slot likely holds a list, bytes or a string (what has a size sizew reads).
     bool sizedHere(const State& s, int objSlot, int i = -1) const {
         // (What the region knows the slot likely holds, or the frame: 2026-11-16, an item read by idxv.)
         const Value* known = knownValue(s, objSlot);
         auto sized = [](const Value* v) { return v != nullptr && (v->isObjType(ObjType::List) || v->isObjType(ObjType::Bytes) || v->isString()); };  // (a string's, 2026-11-16)
-        // (Or, where the region's kinds lost it, what the slot GET_LOCALs pushed it from held, 0.9.50247: pushedFrom.)
+        // (Or, where the region's kinds lost it, what the slot GET_LOCALs pushed it from held, 0.9.50277: pushedFrom.)
         if (!sized(known) && i >= 0 && (s.kind(objSlot).bits == kEntry || inMemory(s.kind(objSlot))))
             if (const int from = pushedFrom(i, objSlot); from >= 0) known = frameAt(from);
         return sized(known);
     }
     // The slot whose value GET_LOCALs pushed into `slot` before instruction `i`, followed back to the first, by the VM's tops; -1 for
-    // none (0.9.50247). For a whole function's region, made at a return, where a copy's own slot holds another value by then and a copy
+    // none (0.9.50277). For a whole function's region, made at a return, where a copy's own slot holds another value by then and a copy
     // made in memory keeps no source once its source is written: GridPane.numCols's inlined `cells.maxOfOrNull { ... }`, its `this`
     // a copy of `cells`. A guess: the steps check what they read.
     int pushedFrom(int i, int slot) const {
@@ -2213,6 +2400,24 @@ struct Region {
         return v;
     }
 
+    // A class nested in a class (`Tracks` in GridPane's `Tracks(nc, nr)`: R_GET_GLOBAL GridPane, GET_OWN Tracks), as the class holds it:
+    // a class in its statics, not a static it declares or one it declares a val; null where not. (0.9.50277: read as a field, getpv,
+    // it missed every time on the class, and GridPane.tracks was dropped as a callee after its misses.)
+    static bool nestedVm() {  // (WW_NESTED_CLASS_VM=1: a nested class read off its class the VM's, as before)
+        static const bool on = std::getenv("WW_NESTED_CLASS_VM") != nullptr;
+        return on;
+    }
+    static const Value* nestedClass(const ObjClass* cls, const ObjString* name) {
+        if (const Value* const at = cls->staticIndex.find(name)) {
+            if (!at->isInt() || at->as.i < 0 || static_cast<size_t>(at->as.i) >= cls->staticDeclared.size() ||
+                !cls->staticDeclared[static_cast<size_t>(at->as.i)].isVal)
+                return nullptr;
+        }
+        const Value* const v = cls->statics.find(name);
+        if (v == nullptr || v->isLazy() || !v->isObjType(ObjType::Class)) return nullptr;
+        return v;
+    }
+
     // The address of a place's cache (GetProp's and the like), which the stencils read as the VM
     // fills it: there as long as the run code is.
     int64_t cacheAddress(int cache) const {
@@ -2272,15 +2477,22 @@ struct Region {
             if (const K now = st.kind(slot); now.bits == kEntry && now.fact < 0) st.kinds[slot] = K{kMem, root};
         }
         // A class the region guessed a slot holds (a global read, R_GET_GLOBAL), the island writing neither the slot: still the guess
-        // (0.9.50247: Label.sizes's `Size(fm.stringWidth(text) + 8, ...)`, its class read before the call of stringWidth, the VM's; then
+        // (0.9.50277: Label.sizes's `Size(fm.stringWidth(text) + 8, ...)`, its class read before the call of stringWidth, the VM's; then
         // guessed the frame's slot as a whole function's region saw it, `pref`'s Ref, and made by the VM, where Label.sizes left at every
         // call from native code, and was dropped as a callee). The steps that use it check it. WW_ISLAND_FACTS_VM=1: as before.
         static const bool islandFactsVm = std::getenv("WW_ISLAND_FACTS_VM") != nullptr;
         for (const auto& [slot, k] : before.kinds) {
             if (islandFactsVm || k.fact < 0 || static_cast<size_t>(k.fact) >= facts.size() || written(slot)) continue;
             const Fact& known = facts[static_cast<size_t>(k.fact)];
-            if (!known.hasObject || !known.object.isObjType(ObjType::Class) || known.items != nullptr || known.value != nullptr || known.from >= 0 ||
-                known.made != nullptr || known.isNull || known.captured)
+            // (Or the value type of a value in the slot, as a call's result put in a variable's place said, 0.9.50277: GridPane.tracks's
+            // `val p = cell.component.prefSize()`, its `p.width` read after the calls of minSize and maxSize, guessed as the frame's
+            // slot held it as the whole region was made at a return, another loop's, and read as a field: a miss each time, and
+            // tracks dropped as a callee. valpi and the like check it. WW_ISLAND_VALUE_FACTS_VM=1: as before.)
+            static const bool valueFactsVm = std::getenv("WW_ISLAND_VALUE_FACTS_VM") != nullptr;
+            const bool valueOnly = !valueFactsVm && !known.hasObject && known.value != nullptr && known.items == nullptr && known.from < 0 &&
+                                   known.made == nullptr && !known.isNull && !known.captured;
+            if (!valueOnly && (!known.hasObject || !known.object.isObjType(ObjType::Class) || known.items != nullptr || known.value != nullptr ||
+                               known.from >= 0 || known.made != nullptr || known.isNull || known.captured))
                 continue;
             if (const K now = st.kind(slot); now.bits == kEntry && now.fact < 0 && now.src < 0) st.kinds[slot].fact = k.fact;
         }
@@ -2490,7 +2702,7 @@ struct Region {
                     j++;
                     continue;
                 case Op::RGetProp: {
-                    // u8 A, u8 B, u8 T: another object's field read on the way to the use (0.9.50247: GridPane.tracks's
+                    // u8 A, u8 B, u8 T: another object's field read on the way to the use (0.9.50277: GridPane.tracks's
                     // `Math.max(t.colPref[c], p.width)`, the item read the VM's, as nothing said how it was used).
                     // WW_USE_PAST_PROP=0: no further, as before.
                     static const bool past = native::onUnlessZero("WW_USE_PAST_PROP");
@@ -2677,8 +2889,15 @@ struct Region {
                 // than the VM, 74 ms to 28 for fib(30): its return the VM's, so each call goes in and out. In a loop's region
                 // it is, 2026-12-04: Snippy's `wo_s = pyIAdd(v_s == K ? wo_s : v_s, t)`, on a branch never taken, at the
                 // call's way out; the loop had no region, 3.0 ms to 11.4.)
+                // (Nor in a function's region away from a return, 0.9.50277: GridPane.distribute's `var last = start`, a copy of start
+                // meeting `last = i` at a way out inside its loop; the whole region was refused, and distribute left from under its
+                // callers each time. WW_COPY_MEETS_INT_AS_BEFORE=1: refused.)
+                static const bool copyIntAsBefore = std::getenv("WW_COPY_MEETS_INT_AS_BEFORE") != nullptr;
+                const bool awayFromReturn = function && !copyIntAsBefore && std::none_of(ins.begin(), ins.end(), [&](const Ins& y) {
+                    return y.at == at && (endsFunction(y.op) || y.op == Op::CheckReturn);
+                });
                 if ((w == (kInt | kMem) || w == (kFloat | kMem) || w == (kByte | kMem) || w == (kBool | kMem) || (w & ~(kInt | kFloat | kMem)) == 0 ||
-                     ((w & kCopies) != 0 && ((w & kMem) != 0 || !function) && (w & ~(kCopies | kInt | kFloat | kMem)) == 0)) &&
+                     ((w & kCopies) != 0 && ((w & kMem) != 0 || !function || awayFromReturn) && (w & ~(kCopies | kInt | kFloat | kMem)) == 0)) &&
                     !memorySlots.count(slot))
                     wantMemory.insert(slot);
                 refuse("slot " + std::to_string(slot) + " of two kinds (" + std::to_string(k.bits) + (k.src != -1 ? ", of slot " + std::to_string(k.src) : std::string()) + (memorySlots.count(slot) ? ", written where they meet" : "") + ") at a way out, at " + std::to_string(at));
@@ -3105,6 +3324,16 @@ struct Region {
     // (mapset, setadd: sets-maps-plan part 2): the slot itself as entered or written there, the
     // one it copies, or, where the region holds it in a register (an int, a float, a bool in the
     // flag), the slot with it written there first.
+    // The slot's value in memory in that very slot (0.9.50277, mklistn: the items a step reads one after the other): where memorySlot finds
+    // it in another (a copy of a variable, as entered), copied there.
+    void inOwnSlot(Ctx& c, int slot) {
+        const int from = memorySlot(c, slot);
+        if (from == slot) return;
+        LOp& l = c.op("copyslot");
+        l.slot = slot;
+        l.slot2 = from;
+        c.s.kinds[slot] = K{kMem};
+    }
     int memorySlot(Ctx& c, int slot) {
         const K k = c.s.kind(slot);
         if (k.bits == kEntry || inMemory(k)) return slot;
@@ -3133,8 +3362,8 @@ struct Region {
         } catch (const Island&) {
             static const bool trace = std::getenv("WW_TRACE_ISLANDS") != nullptr;
             if (trace)
-                std::fprintf(stderr, "  island: %s at %u (%s), first slots %d:%d %d:%d\n", opName(x.op), x.at, f.name.c_str(), x.o[0], start.kind(x.o[0]).bits,
-                             x.o[1], start.kind(x.o[1]).bits);
+                std::fprintf(stderr, "  island: %s at %u (%s), first slots %d:%d %d:%d, regions.cpp:%u\n", opName(x.op), x.at, f.name.c_str(), x.o[0],
+                             start.kind(x.o[0]).bits, x.o[1], start.kind(x.o[1]).bits, static_cast<unsigned>(islandLine));
             Result out;
             out.island = true;
             out.fallsThrough = false;
@@ -3145,7 +3374,7 @@ struct Region {
             // So too after a WITH_DESTINATION_AT, which a region leaves out where its call is one (0.9.5235: std's
             // __parallelReplace, `items[index] = transform(item)`, the lambda given no place by the VM's call and its value
             // made in a box, which SET_INDEX then copied in). WW_DEST_AT_EXIT_AS_BEFORE=1: from the call, as before.
-            // And after a WITH_REF_RESULT (0.9.50247), so that a Ref the VM's call gives back is kept where it is, not boxed.
+            // And after a WITH_REF_RESULT (0.9.50277), so that a Ref the VM's call gives back is kept where it is, not boxed.
             static const bool destAtAsBefore = std::getenv("WW_DEST_AT_EXIT_AS_BEFORE") != nullptr;
             uint32_t from = x.at;
             if (i > 0 && ins[static_cast<size_t>(i - 1)].next == x.at && !jumpedTo(i) &&
@@ -3317,7 +3546,7 @@ struct Region {
             l.ki = static_cast<int64_t>(p.offset) - static_cast<int64_t>(layout::kValueData);
         }
         for (const Given& g : values) {
-            if (g.field->inlined != nullptr) {  // (a value kept inside it, 0.9.50247: its bytes copied in)
+            if (g.field->inlined != nullptr) {  // (a value kept inside it, 0.9.50277: its bytes copied in)
                 LOp& l = c.op("boxiv");
                 l.slot = a;
                 l.slot2 = g.field->cell;
@@ -3338,13 +3567,13 @@ struct Region {
                ins[static_cast<size_t>(i - 1)].op == Op::WithFrameDestination && ins[static_cast<size_t>(i - 1)].next == ins[static_cast<size_t>(i)].at &&
                !const_cast<Region*>(this)->jumpedTo(i);
     }
-    // Whether the call at `i` comes right after a WITH_REF_RESULT native code left out (0.9.50247): given an undefined dest
+    // Whether the call at `i` comes right after a WITH_REF_RESULT native code left out (0.9.50277): given an undefined dest
     // (CallInfo::keptDest), as the VM gives it.
     bool afterRefResult(int i) const {
         return i > 0 && !refResultVm() && ins[static_cast<size_t>(i - 1)].op == Op::WithRefResult &&
                ins[static_cast<size_t>(i - 1)].next == ins[static_cast<size_t>(i)].at && !const_cast<Region*>(this)->jumpedTo(i);
     }
-    // The same right after a WITH_PLACE (0.9.50247): the call given no place, its result copied into the place by the SET_PLACE after.
+    // The same right after a WITH_PLACE (0.9.50277): the call given no place, its result copied into the place by the SET_PLACE after.
     bool afterPlace(int i) const {
         return i > 0 && !placeCallsVm() && ins[static_cast<size_t>(i - 1)].op == Op::WithPlace &&
                ins[static_cast<size_t>(i - 1)].next == ins[static_cast<size_t>(i)].at && !const_cast<Region*>(this)->jumpedTo(i);
@@ -3369,18 +3598,20 @@ struct Region {
             Reg reg;
             bool constant;
             Value value;
-            int slot = -1;  // (a Nested field's: the slot its value is read from, in memory, 0.9.50247)
+            int slot = -1;  // (a Nested field's: the slot its value is read from, in memory, 0.9.50277)
         };
         std::vector<Part> parts;
         for (int k = 0; k < argc; k++) {
             const ValueField* field = headerFieldOf(boxed, layout, k);
             const auto [xk, isConstant] = arg(k);
-            // A field of another value type (0.9.50247: jade_layout's `Sizes(pref, pref, Size(...))` in Label.sizes, which left there at
+            // A field of another value type (0.9.50277: jade_layout's `Sizes(pref, pref, Size(...))` in Label.sizes, which left there at
             // every call from native code): its value read where it is (a Ref to a place, a box), in memory, and copied in by the VM's
             // code (dstv, RegionShared::writeField), which checks its class.
             if (field->kind == ValueField::Nested) {
                 const int at = isConstant ? -1 : memorySlot(c, xk);
                 if (at < 0) island();
+                // (dstv's way out puts back the class; where the result's slot is another, one of the arguments, the VM's.)
+                if (dstvPutBack() && a != callee) for (int j = 0; j < argc; j++) if (!arg(j).second && arg(j).first == a) island();
                 parts.push_back(Part{field, Reg{}, false, {}, at});
                 continue;
             }
@@ -3421,6 +3652,16 @@ struct Region {
                 l.ki = static_cast<int64_t>(reinterpret_cast<intptr_t>(p.field));
                 l.ret = static_cast<int64_t>(reinterpret_cast<intptr_t>(boxed));
                 c.leaves(l);
+                // Leaving here, the VM makes the call again, which reads the class where mkdest has written the value
+                // (2026-12-10, o-leave-sizes-amd: "cannot call a value of type Sizes" under WW_NATIVE_LEAVE, and so wherever
+                // writeField refuses): the class put back. WW_DSTV_PUT_BACK=0: as before.
+                if (c.lowering && a == callee && dstvPutBack()) {
+                    LOp put;
+                    put.stem = "setobj";
+                    put.slot = a;
+                    put.ret = static_cast<int64_t>(reinterpret_cast<intptr_t>(boxed));
+                    c.out.exits.back().also.push_back(put);
+                }
                 continue;
             }
             const bool isFloat = p.field->kind == ValueField::Float, isByte = p.field->kind == ValueField::Narrow;
@@ -3529,6 +3770,26 @@ struct Region {
         const Ins& x = c.x;
         State& s = c.s;
         const Typed t = typed(x.op);
+        // `a + b` of a list (0.9.50277: simulation's `... += [e]`): where slot B held a list as the region was made, a new list made as the VM's
+        // + makes it (listplus, RegionShared::listPlus), each operand in memory; no list there as it runs, a miss. WW_LIST_PLUS_VM=1: the VM's.
+        if (x.op == Op::RAddSS) {
+            static const bool listPlusVm = std::getenv("WW_LIST_PLUS_VM") != nullptr;
+            const Value* const left = listPlusVm ? nullptr : knownValue(s, u8(x, 1));
+            const Fact* const leftFact = factOf(s, u8(x, 1));
+            if (!listPlusVm && ((left != nullptr && left->isObjType(ObjType::List)) || (leftFact != nullptr && leftFact->list))) {
+                const int a = memorySlot(c, u8(x, 1)), b = memorySlot(c, u8(x, 2));
+                c.writeMemoryLater(u8(x, 0));
+                LOp& l = c.op("listplus");
+                l.slot = a;
+                l.slot2 = b;
+                l.ki = u8(x, 0);
+                c.leaves(l);
+                c.write(u8(x, 0), K{kMem});
+                s.top = u8(x, 3);
+                c.fall(s);
+                return;
+            }
+        }
         if (t.kind != Typed::None) return arithmetic(c, t, false);
         const Typed u = untyped(x.op);
         if (u.kind != Typed::None) return arithmetic(c, u, true);
@@ -3753,7 +4014,7 @@ struct Region {
                 c.fall(s);
                 return;
             case Op::WithRefResult:
-                // The call after may give back a Ref the caller keeps where it is (0.9.50247: jade_layout's `sizes().pref`, a
+                // The call after may give back a Ref the caller keeps where it is (0.9.50277: jade_layout's `sizes().pref`, a
                 // map's `{ it.moved(780.0, 560.0).x }`): left out. A native call after it gives its callee an undefined dest
                 // (CallInfo::keptDest), as the VM's WITH_REF_RESULT gives its frame; where the call is the VM's, its way out
                 // goes back to here (transfer's island); anything else the region does after it takes no dest, and a call
@@ -3763,7 +4024,7 @@ struct Region {
                 c.fall(s);
                 return;
             case Op::FieldDestination: {  // u16 name: obj -> place
-                // The place a field keeps a value in, for the call after to make its value in (0.9.50247: Component.sizes's `sizesCache =
+                // The place a field keeps a value in, for the call after to make its value in (0.9.50277: Component.sizes's `sizesCache =
                 // content.sizes()`, the way its cache is made again, the VM's: 19% of jade_layout's calls of it left there, and it was
                 // dropped as a callee, its callers left at it): found as the VM finds it (fielddst, RegionShared::fieldDestination).
                 if (fieldDestVm()) island();
@@ -3829,10 +4090,12 @@ struct Region {
                     c.fall(s);
                     return;
                 }
-                // After a call given no place (afterPlace, 0.9.50247: `val p = cell.component.prefSize()`), native or the VM's:
+                // After a call given no place (afterPlace, 0.9.50277: `val p = cell.component.prefSize()`), native or the VM's:
                 // what it gave copied into the variable's place as the VM's setPlace copies it (setplacev, the VM's own code).
-                if (const K k = top >= 0 ? s.kind(top) : K{}; made == madeInPlace.end() && top >= 0 && c.i > 0 && isCall(ins[static_cast<size_t>(c.i - 1)].op) &&
-                                                               afterPlace(c.i - 1) && (k.bits == kEntry || inMemory(k))) {
+                // (Or after a value inside a value read as a Ref to it, refSubPlaced, 0.9.50277.)
+                if (const K k = top >= 0 ? s.kind(top) : K{}; made == madeInPlace.end() && top >= 0 && c.i > 0 &&
+                                                               ((isCall(ins[static_cast<size_t>(c.i - 1)].op) && afterPlace(c.i - 1)) || refSubPlaced.count(c.i - 1) != 0) &&
+                                                               (k.bits == kEntry || inMemory(k))) {
                     if (slot != top) c.writeMemory(slot);
                     LOp& l = c.op("setplacev");
                     l.slot = slot;
@@ -3840,6 +4103,7 @@ struct Region {
                     l.ret = u8(x, 2);
                     c.leaves(l);
                     if (const auto v = callValues.find(c.i - 1); v != callValues.end()) noteValue(s, slot, v->second);
+                    if (tracedPlace(c.i)) std::fprintf(stderr, "plan %s %u: set place %d from %d, call value %s\n", f.name.c_str(), x.at, slot, top, callValues.count(c.i - 1) != 0 ? callValues.at(c.i - 1)->name->utf8().c_str() : "none");
                     c.fall(s);
                     return;
                 }
@@ -4060,7 +4324,7 @@ struct Region {
                 const int top = s.top;
                 const int list = c.objectSlot(top - 2);
                 const ObjClass* const cls = itemsClass(s, list);
-                // (A list kept as values, the frame's or a copy's as entered, 0.9.50247: what the VM's GET_INDEX_REF does with it is GET_INDEX's,
+                // (A list kept as values, the frame's or a copy's as entered, 0.9.50277: what the VM's GET_INDEX_REF does with it is GET_INDEX's,
                 // the item itself (idxv, which checks the list): GridPane.numCols's `cells.maxOfOrNull { ... }` over objects, a generic inline
                 // function's `this[0]`, the VM's at every call, numCols dropped as a callee for it. WW_INDEX_REF_VALUES_VM=1: as before.)
                 static const bool valuesVm = std::getenv("WW_INDEX_REF_VALUES_VM") != nullptr;
@@ -4178,7 +4442,7 @@ struct Region {
                 madeInPlace.erase(c.i);
                 const int a = u8(x, 0), argc = u8(x, 4), flags = u8(x, 5);
                 const int callee = c.objectSlot(u8(x, 1));
-                // A global function that is C++ native code may call itself (0.9.50247: std's maxOfOrNull's `compareValues(value, most)`, the
+                // A global function that is C++ native code may call itself (0.9.50277: std's maxOfOrNull's `compareValues(value, most)`, the
                 // VM's at each item, so that its loop's region was refused and GridPane.numCols left at every call): marked leaf, or leafPlain
                 // (no object but a string among its arguments, which RegionShared::callNative checks), where the slot held it as the region
                 // was made; callnat, as a class's static's. WW_NATIVE_STATICS_VM=1: the VM's call, as before.
@@ -4206,7 +4470,7 @@ struct Region {
                             }
                         }
                         if (inPlace) {
-                            c.writeMemory(a);
+                            c.writeMemoryLater(a);
                             LOp& l = c.op("callnat");
                             l.slot = 0;
                             l.ret = static_cast<int64_t>(reinterpret_cast<intptr_t>(call));
@@ -4242,6 +4506,7 @@ struct Region {
                             island();
                         }
                         planCall(s, x, c.i);
+                        planConstruct(s, x, c.i);  // (0.9.50277: an object made, its initializer called from native code)
                         afterCall(x, c.i);
                         island();
                     }
@@ -4269,6 +4534,40 @@ struct Region {
                 // kind; anything else the VM's, the call made as before. Any other call the VM's.
                 const int a = u8(x, 0), argc = u8(x, 4), flags = u8(x, 5);
                 const Value& name = constant(u16(x, 10));
+                // `list.toList()` (0.9.50277: GridPane.resolveSizes's `pref.toList()`, before its whole region's head, so the function not
+                // callable and every GridPane.layout's call of it the VM's): the list's built-in toList called as the VM calls it (copylist,
+                // RegionShared::copyList), and where TAG_COLLECTION follows with its type kept, typed as it types it, on at its target.
+                // A slot seen holding anything else, the VM's. WW_TO_LIST_VM=1: the VM's, as before.
+                if (!toListVm() && argc == 0 && name.isObjType(ObjType::String) && asString(name)->utf8() == "toList") {
+                    const int list = c.objectSlot(u8(x, 1));
+                    const Value* const seenThere = valueSeen(s, list);
+                    const K lk = s.kind(list);
+                    const size_t next = static_cast<size_t>(c.i) + 1;
+                    const bool tagged = next < ins.size() && ins[next].op == Op::TagCollection;
+                    uint64_t kept = 0;
+                    if (tagged) {
+                        const int cache = u16(ins[next], 0);
+                        if (f.caches != nullptr && cache < static_cast<int>(f.cacheCount)) kept = f.caches[static_cast<size_t>(cache)].load(std::memory_order_acquire);
+                        if (kept == 0 || !Value::object(reinterpret_cast<Obj*>(static_cast<uintptr_t>(kept))).isObjType(ObjType::TypeInfo)) island();
+                    }
+                    if ((seenThere != nullptr && !seenThere->isObjType(ObjType::List)) || !(lk.bits == kEntry || inMemory(lk))) island();
+                    c.writeMemoryLater(a);
+                    LOp& l = c.op("copylist");
+                    l.slot = list;
+                    l.slot2 = a;
+                    l.ki = static_cast<int64_t>(kept);
+                    l.ret = static_cast<int64_t>(reinterpret_cast<intptr_t>(name.as.obj));
+                    c.leaves(l);
+                    c.write(a, K{kMem});
+                    s.top = u8(x, 2);
+                    if (!tagged) {
+                        c.fall(s);
+                        return;
+                    }
+                    c.go(static_cast<uint32_t>(i32(ins[next], 2)), s, c.op("jump"));
+                    c.out.fallsThrough = false;
+                    return;
+                }
                 // `set.contains(k)`, `map.containsKey(k)` (and `k in set`): the key looked up by the
                 // VM's way, the region going on (2026-11-16, sets-maps-plan part 1), into the flag.
                 if (argc == 1 && name.isObjType(ObjType::String) && (asString(name)->utf8() == "contains" || asString(name)->utf8() == "containsKey")) {
@@ -4285,7 +4584,7 @@ struct Region {
                     c.fall(s);
                     return;
                 }
-                // A class's static that is C++ native code may call (an ObjNative marked leaf, 0.9.50247: TextFont.width's `__text.width(handle, s)`,
+                // A class's static that is C++ native code may call (an ObjNative marked leaf, 0.9.50277: TextFont.width's `__text.width(handle, s)`,
                 // the VM's before, so TextFont.width no function native code could call, nor Font.width, Label.sizes, Component.sizes): where the
                 // slot held the class as the region was made, made by the VM's code (callnat, RegionShared::callNative), its arguments in memory;
                 // anything else there, or what the VM is to do, the VM's call.
@@ -4315,7 +4614,7 @@ struct Region {
                             }
                         }
                         if (inPlace && receiver < 256 && a < 256) {
-                            c.writeMemory(a);
+                            c.writeMemoryLater(a);
                             LOp& l = c.op("callnat");
                             l.slot = 0;
                             l.ret = static_cast<int64_t>(reinterpret_cast<intptr_t>(call));
@@ -4546,7 +4845,7 @@ struct Region {
                 // The place the call after it makes its value in: the VM's way of making it where it
                 // goes. A value the region makes (RCall) is put there by the SetIndex after; the VM,
                 // given none, makes the same value as a value of its own.
-                // So too before a method call given the place (destAtSlot, 0.9.50247: Component.sizes's `sizesCache = content.sizes()`): the
+                // So too before a method call given the place (destAtSlot, 0.9.50277: Component.sizes's `sizesCache = content.sizes()`): the
                 // VM's call goes back to here (transfer's way out), and is given it.
                 if (c.i + 1 >= static_cast<int>(ins.size())) island();
                 if (const Op next = ins[static_cast<size_t>(c.i + 1)].op;
@@ -4599,7 +4898,7 @@ struct Region {
                     c.fall(s);
                     return;
                 }
-                // A value in memory under a copy of another slot (0.9.50247: Component.sizes's `sizesCache = content.sizes()`, the call's
+                // A value in memory under a copy of another slot (0.9.50277: Component.sizes's `sizesCache = content.sizes()`, the call's
                 // result under `this` for the R_SET_PROP after, the VM's: its region left there at every call from native code once
                 // Label.sizes was native, and was dropped as a callee): the value copied up (copyslot), the copy's kind moved down (read
                 // from its source, as before). WW_SWAP_MEMORY_VM=1: the VM's, as before.
@@ -4635,7 +4934,8 @@ struct Region {
                 // off the class a global holds, missed each time and dropped VirtualMachine.currentMode's region): the
                 // class checked (objcls), the entry written (setobj). Its class keeps it, and it is never another.
                 if (const Value* const k = knownValue(s, obj); k != nullptr && k->isObjType(ObjType::Class) && name.isObjType(ObjType::String))
-                    if (const Value* const entry = enumEntry(asClass(*k), asString(name))) {
+                    if (const Value* const entry = enumEntry(asClass(*k), asString(name)) != nullptr ? enumEntry(asClass(*k), asString(name))
+                                                   : nestedVm() ? nullptr : nestedClass(asClass(*k), asString(name))) {
                         c.writeMemoryLater(top - 1);  // the class, where the VM does the instruction again
                         LOp& check = c.op("objcls");
                         check.slot = obj;
@@ -4663,6 +4963,10 @@ struct Region {
                     const bool seenGetter = cacheSeen(u16(x, 2)) == 2 ||
                                             (cacheSeen(u16(x, 2)) == 0 && v != nullptr && v->isObjType(ObjType::Instance) &&
                                              asInstance(*v)->cls->hasAccessors && asInstance(*v)->cls->getters.find(pname) != nullptr);
+                    if (tracedPlace(c.i))
+                        std::fprintf(stderr, "plan %s %u: field %s, cache seen %llu, known %s, getter seen %d\n", f.name.c_str(), x.at, pname->utf8().c_str(),
+                                     static_cast<unsigned long long>(cacheSeen(u16(x, 2))), v == nullptr ? "none" : v->isObjType(ObjType::Instance) ? asInstance(*v)->cls->name->utf8().c_str() : "other",
+                                     seenGetter ? 1 : 0);
                     if (seenGetter) {
                         bool many = false;
                         const auto* met = callClassesSeen(u16(x, 2), many);
@@ -4684,13 +4988,14 @@ struct Region {
                         island();
                     }
                 }
-                // A list's, bytes' or string's size read off the top, as RGetProp's (sizew; 0.9.50247: layout_cached_values's
+                // A list's, bytes' or string's size read off the top, as RGetProp's (sizew; 0.9.50277: layout_cached_values's
                 // `(children.size + columns - 1)` in Node.layout, a stack GET_PROP read as a field, getpv, which could not, so the
                 // whole region of Node.layout left there each call and the rest was the VM's). The step checks what it reads; the
-                // object kept where the VM does the instruction again. OFF unless WW_STACK_SIZE=1: measured slower (layout_cached_values
-                // 1.02-1.06 against the build without it, jade_layout no change): more of Node.layout in its whole region, which a leaf
-                // node's call from the VM enters only to return (Node.layout not callable: OWN_LOCAL of `area` in its prologue).
-                static const bool stackSizeVm = std::getenv("WW_STACK_SIZE") == nullptr || std::string(std::getenv("WW_STACK_SIZE")) != "1";
+                // object kept where the VM does the instruction again. Off at first, measured slower (layout_cached_values
+                // 1.02-1.06 against the build without it): more of Node.layout in its whole region, which a leaf node's call from the VM
+                // entered only to return. On since 0.9.50277, Node.layout's recursive call now native: layout_classes 35,751 ways out to
+                // 725 and 0.0273 s to 0.0258 (quiet, best of 7), layout_cached_values 0.0100 to 0.0099, jade_layout the same. WW_STACK_SIZE=0: off.
+                static const bool stackSizeVm = std::getenv("WW_STACK_SIZE") != nullptr && std::string(std::getenv("WW_STACK_SIZE")) == "0";
                 if (!stackSizeVm && x.op == Op::GetProp && name.isObjType(ObjType::String) && asString(name)->utf8() == "size" && sizedHere(s, obj, c.i)) {
                     c.writeMemoryLater(top - 1);
                     const Reg dst{top - 1, CI};
@@ -4701,7 +5006,34 @@ struct Region {
                     c.fall(s);
                     return;
                 }
-                const ObjClass* const vcls = valueClass(s, obj);
+                // (A value type guessed from the frame alone, with no field of the name: a stale guess, the slot another's as the region
+                // was made, and the object read as any object's field, 0.9.50277: GridPane.place's inlined `comp.prefSizeOverride`, its slot
+                // a Size in the frame of the whole region made at a return, an island at every call. WW_STALE_VALUE_GUESS_VM=1: as before.)
+                static const bool staleGuessVm = std::getenv("WW_STALE_VALUE_GUESS_VM") != nullptr;
+                const ObjClass* vcls = valueClass(s, obj);
+                if (const Fact* const vf = factOf(s, obj); !staleGuessVm && vcls != nullptr && (vf == nullptr || vf->value == nullptr) && name.isObjType(ObjType::String) &&
+                                                           fieldOf(vcls, u16(x, 2), -1, asString(name)) == nullptr)
+                    vcls = nullptr;
+                // (Not known where two ways meet, one the VM's, or where a region starts after the value was made (0.9.50277: layout_cached_values's
+                // `child.sizes().pref`, sizes() put in place at compile time, its call the VM's where the class differs; `inner.x` in the region
+                // entered after the call of child.layout, read as an object's field, a miss each time): the value class whose shape the place's
+                // cache saw, among those the globals hold, with a plain field of the name (valp*, which check the class), or a value of the
+                // name inside it where a Ref to it is taken (refsub, which checks it too). WW_SHAPE_VALUE_GUESS_VM=1: as before.)
+                if (vcls == nullptr && !shapeGuessVm() && seen != nullptr && name.isObjType(ObjType::String)) {
+                    const bool refTaken = x.op == Op::GetPropRef || x.op == Op::GetOwnRef ||
+                                          ((x.op == Op::GetProp || x.op == Op::GetOwn) && c.i + 1 < static_cast<int>(ins.size()) &&
+                                           ins[static_cast<size_t>(c.i + 1)].op == Op::SetPlace && ins[static_cast<size_t>(c.i + 1)].at == x.next);
+                    if (const ObjClass* const k = shapeValueClass(u16(x, 2))) {
+                        const ValueField* const named = fieldOf(k, u16(x, 2), -1, asString(name));
+                        if (plainField(k, u16(x, 2), -1, asString(name)) != nullptr || (refTaken && named != nullptr && named->kind == ValueField::Nested)) vcls = k;
+                    }
+                }
+                if (tracedPlace(c.i)) {
+                    const Fact* const kf = factOf(s, obj);
+                    std::fprintf(stderr, "plan %s %u: object slot %d value class %s, fact value %s, kind %x src %d\n", f.name.c_str(), x.at, obj,
+                                 vcls != nullptr ? vcls->name->utf8().c_str() : "none", kf != nullptr && kf->value != nullptr ? kf->value->name->utf8().c_str() : "-",
+                                 static_cast<unsigned>(s.kind(obj).bits), s.kind(obj).src);
+                }
                 if (vcls == nullptr) {
                     // An object a field holds, read on through (`cells.cells`: the field of what a
                     // field holds, which the VM reads through for a value kept in the object):
@@ -4732,7 +5064,7 @@ struct Region {
                             l = &c.op("getpv");
                             l->slot2 = top - 1;
                             // (Of GET_OWN_REF and GET_PROP_REF, a value kept inside the object copied as the Ref to it the field holds, as the
-                            // VM copies it, 0.9.50247: jade_layout's `return sizesCache` in Component.sizes missed each time, its region dropped
+                            // VM copies it, 0.9.50277: jade_layout's `return sizesCache` in Component.sizes missed each time, its region dropped
                             // after 256, and every minSize, prefSize and maxSize call the VM's. kf 1: a Ref taken. WW_GETPV_REF_VM=1: as before.)
                             if ((x.op == Op::GetOwnRef || x.op == Op::GetPropRef) && !getpvRefVm()) l->kf = 1;
                         }
@@ -4743,6 +5075,10 @@ struct Region {
                         c.leaves(*l);
                         c.write(top - 1, made);
                         if (cls < 0) noteFact(s, top - 1, [&](Fact& f) { f.from = c.i; });
+                        // (A field declared a value type, 0.9.50277: its class a guess for what reads the value next, which checks it; layout_cached_values's
+                        // inlined `sizes()`, `return cached`, read on as `.pref`, a miss each time. WW_DECLARED_VALUES_VM=1: as before.)
+                        if (cls < 0)
+                            if (const ObjClass* const declared = declaredValueClass(s, obj, name, u16(x, 2))) noteValue(s, top - 1, declared);
                         c.fall(s);
                         return;
                     }
@@ -4767,10 +5103,17 @@ struct Region {
                     return;
                 }
                 const ValueField* const field = name.isObjType(ObjType::String) ? plainField(vcls, u16(x, 2), -1, asString(name)) : nullptr;
-                // A field that is a value itself, where it is (0.9.50247: Component.maxSize's `sizes().max`, a Sizes kept inside the
+                // A field that is a value itself, where it is (0.9.50277: Component.maxSize's `sizes().max`, a Sizes kept inside the
                 // component, the Ref sizes() gives back): a Ref one deeper (refsub, which checks the value is of the class), its
                 // class noted for what reads it next. Of GET_PROP and GET_OWN, which copy it, the VM's as before.
-                if (field == nullptr && (x.op == Op::GetPropRef || x.op == Op::GetOwnRef) && !refSubVm() && name.isObjType(ObjType::String))
+                // (Of GET_PROP and GET_OWN right before a SET_PLACE, 0.9.50277: layout_values's `val pref = child.sizes().pref`, the
+                // Sizes the call gave back, its Dimension copied into the variable's place: the same Ref, which the SET_PLACE after
+                // copies from as the VM's setPlace does, the copy GET_PROP made never seen. Before, an island from the call on, Node.layout's
+                // regions dropped and every child.sizes() the VM's. WW_REF_SUB_PLACE_VM=1: as before.)
+                static const bool subPlaceVm = std::getenv("WW_REF_SUB_PLACE_VM") != nullptr;
+                const bool placedNext = !subPlaceVm && (x.op == Op::GetProp || x.op == Op::GetOwn) && c.i + 1 < static_cast<int>(ins.size()) &&
+                                        ins[static_cast<size_t>(c.i + 1)].op == Op::SetPlace && ins[static_cast<size_t>(c.i + 1)].at == x.next && !jumpedTo(c.i + 1);
+                if (field == nullptr && (x.op == Op::GetPropRef || x.op == Op::GetOwnRef || placedNext) && !refSubVm() && name.isObjType(ObjType::String))
                     if (const ValueField* const nested = fieldOf(vcls, u16(x, 2), -1, asString(name));
                         nested != nullptr && nested->kind == ValueField::Nested && nested->cls != nullptr && nested->cls->isValue) {
                         c.writeMemoryLater(top - 1);  // (the value, where the VM does the instruction again)
@@ -4782,6 +5125,7 @@ struct Region {
                         c.leaves(l);
                         c.write(top - 1, K{kMem});
                         noteValue(s, top - 1, nested->cls);
+                        if (placedNext) refSubPlaced.insert(c.i);
                         c.fall(s);
                         return;
                     }
@@ -4837,6 +5181,19 @@ struct Region {
                 } else if (k.bits == kEntry || inMemory(k)) {
                     const ObjClass* const cls = valueClass(s, slot);
                     const ValueLayout* const layout = cls != nullptr ? cls->layout.load(std::memory_order_acquire) : nullptr;
+                    // (A Ref to a value not small, or to one of a class not known here, 0.9.50277: layout_cached_values's inlined `sizes()`, the
+                    // Sizes kept in the node copied out of it, `return cached`; the VM's before, a miss each time and Node.layout dropped:
+                    // made the variable's own as the VM makes it, ownref. WW_OWN_REF_VM=1: as before.)
+                    static const bool ownRefVm = std::getenv("WW_OWN_REF_VM") != nullptr;
+                    if (!ownRefVm && (cls == nullptr || cls->smallId == 0 || layout == nullptr || layout->size > 8)) {
+                        LOp& l = c.op("ownref");
+                        l.slot = slot;
+                        c.leaves(l);
+                        c.write(slot, K{kMem});
+                        if (cls != nullptr) noteValue(s, slot, cls);
+                        c.fall(s);
+                        return;
+                    }
                     if (cls == nullptr) {
                         // What the slot holds not known (null on one way, a value on another:
                         // `getOrNull`'s, 2026-11-13): anything but a Ref as it is, a Ref the VM's.
@@ -4968,7 +5325,7 @@ struct Region {
                         c.fall(s);
                         return;
                     }
-                    // An int or a float in its register on one way and as entered (checked as it was loaded) on another (0.9.50247: Font.width's
+                    // An int or a float in its register on one way and as entered (checked as it was loaded) on another (0.9.50277: Font.width's
                     // `engineAt(scale).width(text)`, a call native code makes on one way, the VM's on the other: its region left here at
                     // every return, from under its callers' native calls, and was dropped as a callee): one already, as a number read takes it.
                     // WW_RETURN_ENTRY_VM=1: the VM's, as before.)
@@ -5004,6 +5361,20 @@ struct Region {
                         c.fall(s);
                         return;
                     }
+                }
+                // A String, List, Map, Range or Bytes returned (0.9.50277: GridPane.positions's `: List<int>`, its whole region left at the
+                // return each time, and dropped as a callee): its ObjType checked (fitot), null where the type takes it; anything else the
+                // VM's, which throws. WW_RETURN_BUILTIN_VM=1: the VM's, as before.
+                static const bool builtinReturnVm = std::getenv("WW_RETURN_BUILTIN_VM") != nullptr;
+                if (!builtinReturnVm && x.op == Op::CheckReturn && objTypeOfParam(type) >= 0 &&
+                    (s.kind(top - 1).bits & (kInt | kFloat | kByte | kBool | kWhole | kCopyI | kCopyF)) == 0) {
+                    LOp& l = c.op("fitot");
+                    l.slot = c.objectSlot(top - 1);
+                    l.ki = type;
+                    l.ret = objTypeOfParam(type);
+                    c.leaves(l);
+                    c.fall(s);
+                    return;
                 }
                 if ((type & kTypeMask) != kTypeInstance) island();
                 const K k = s.kind(top - 2);
@@ -5054,6 +5425,39 @@ struct Region {
                 c.write(top - 2, K{kBool});
                 s.top = top - 1;
                 c.fall(s);
+                return;
+            }
+            case Op::WithTypes: {  // type -> (the type arguments of the call after it)
+                // `list.sum()`, std's generic List.sum (0.9.50277: GridPane.sizes's `t.colPref.sum()`, four a call, each its region's way out
+                // here and the VM's call): where the list slot held a list as the region was made and the type argument is int or float,
+                // its total made by sumlist (RegionShared::listSum, which checks the call still finds std's), on past the R_INVOKE; a miss
+                // the VM's, here. Any other WITH_TYPES the VM's. WW_LIST_SUM_VM=1: the VM's, as before.
+                static const bool sumVm = std::getenv("WW_LIST_SUM_VM") != nullptr;
+                const size_t next = static_cast<size_t>(c.i) + 1;
+                if (sumVm || next + 1 >= ins.size() || ins[next].op != Op::RInvoke || u8(ins[next], 4) != 0) island();
+                const Ins& call = ins[next];
+                const Value& name = constant(u16(call, 10));
+                if (!name.isObjType(ObjType::String) || asString(name)->utf8() != "sum") island();
+                const Value* const type = knownValue(s, s.top - 1);
+                if (type == nullptr || !type->isObjType(ObjType::TypeInfo)) island();
+                const ObjTypeInfo* const t = static_cast<const ObjTypeInfo*>(type->as.obj);
+                if (t->args.size() != 1 || t->args[0] == nullptr || t->args[0]->nullable || (t->args[0]->id != kTypeInt && t->args[0]->id != kTypeFloat)) island();
+                const int list = c.objectSlot(u8(call, 1));
+                const Value* const seenThere = valueSeen(s, list);
+                const K lk = s.kind(list);
+                if ((seenThere != nullptr && !seenThere->isObjType(ObjType::List)) || !(lk.bits == kEntry || inMemory(lk))) island();  // (none seen: sumlist checks)
+                const int a = u8(call, 0);
+                c.writeMemoryLater(a);
+                LOp& l = c.op("sumlist");
+                l.slot = list;
+                l.slot2 = a;
+                l.ki = t->args[0]->id;
+                l.ret = static_cast<int64_t>(reinterpret_cast<intptr_t>(name.as.obj));
+                c.leaves(l);
+                c.write(a, K{kMem});
+                s.top = u8(call, 2);
+                c.go(ins[next + 1].at, s, c.op("jump"));
+                c.out.fallsThrough = false;
                 return;
             }
             case Op::CachedType: {  // u16 cache, i32 target: -> [type, at target]
@@ -5209,6 +5613,34 @@ struct Region {
                 c.leaves(l);
                 c.write(a, K{static_cast<uint16_t>(isFloat ? kFloat : isByte ? kByte : kInt)});
                 s.top = u8(x, 3);
+                c.fall(s);
+                return;
+            }
+            case Op::GetIndexOr: {  // map key default -> value
+                // `grid[key, default = []]` (0.9.50277): the map's value for the key, or the default where it has none (mapgetor, as
+                // mapgetv looks it up); anything but a map the VM's. Before, the VM's always: simulation's grouping loop, its call of
+                // Entity.step the VM's at each item. WW_INDEX_OR_VM=1: as before.
+                static const bool indexOrVm = std::getenv("WW_INDEX_OR_VM") != nullptr;
+                const int top = s.top;
+                const int map = c.objectSlot(top - 3);
+                if (indexOrVm || top < 3 || !(frameMapOrSet(s, map) || frameMapOrSet(s, pushedLocal(c.i, map))) || tableKind(s, map, c.i) != ObjType::Map) island();
+                const int keySlot = memorySlot(c, top - 2), orSlot = memorySlot(c, top - 1);
+                const Fact* const given = factOf(s, top - 1);
+                const bool listOr = given != nullptr && given->list;
+                // (The slot as it was on the way out, where the VM does the instruction again: DUP2's copy of the map. writeMemory left it
+                // out, and the VM met the list the last round left there; 2026-12-10, WW_NATIVE_LEAVE.)
+                c.writeMemoryLater(top - 3);
+                LOp& l = c.op("mapgetor");
+                l.slot = map;
+                l.slot2 = orSlot;
+                l.ki = keySlot;
+                l.ret = static_cast<int64_t>(ObjType::Map);
+                const int64_t to = top - 3;
+                std::memcpy(&l.kf, &to, 8);
+                c.leaves(l);
+                c.write(top - 3, K{kMem});
+                if (listOr) noteFact(s, top - 3, [](Fact& f) { f.list = true; });
+                s.top = top - 2;
                 c.fall(s);
                 return;
             }
@@ -5426,6 +5858,11 @@ struct Region {
                     l.slot2 = top;
                     c.go(static_cast<uint32_t>(i32(x, 2)), none, l);
                     c.leaves(l);
+                    // (Over a map's values, 0.9.50277: what the item likely is, one the map held as the region was made, a guess the
+                    // steps on it check: simulation's `here.size` of `for here in grid.values`, a field read that missed, the list's size.)
+                    static const bool sampleVm = std::getenv("WW_MAP_VALUES_VM") != nullptr;
+                    if (seen != nullptr && !sampleVm)
+                        if (auto v = seen->iteratedValue.find(held->as.obj); v != seen->iteratedValue.end()) noteFieldValue(s, top, v->second);
                     s.top = top + 1;
                     c.fall(s);
                     return;
@@ -5512,9 +5949,18 @@ struct Region {
                     c.fall(s);
                     return;
                 }
+                if (tracedPlace(c.i)) {
+                    const Fact* const kf = factOf(s, obj);
+                    std::fprintf(stderr, "plan %s %u: object slot %d fact %s value %s kind %x\n", f.name.c_str(), x.at, obj, kf != nullptr ? "yes" : "no",
+                                 kf != nullptr && kf->value != nullptr ? kf->value->name->utf8().c_str() : "-", static_cast<unsigned>(s.kind(obj).bits));
+                }
                 // A field of a value of a value type (M9.5 B1): a Small value or a Ref to an item,
                 // of the type the region or the frame says, the field the cache saw.
-                if (const ObjClass* const vcls = valueClass(s, obj)) {
+                // (Or, where neither says, the value class whose shape the place's cache saw, 0.9.50277: shapeValueClass; valp* check it.)
+                const ObjClass* vcls = valueClass(s, obj);
+                if (vcls == nullptr && !shapeGuessVm())
+                    if (const ObjClass* const k = shapeValueClass(u16(x, 4)); k != nullptr && plainField(k, u16(x, 4), i32(x, 6)) != nullptr) vcls = k;
+                if (vcls != nullptr) {
                     if (const ValueField* const field = plainField(vcls, u16(x, 4), i32(x, 6))) {
                         const bool isFloat = field->kind == ValueField::Float, isByte = field->kind == ValueField::Narrow;
                         const Reg dst{a, isFloat ? CF : CI};
@@ -5613,7 +6059,7 @@ struct Region {
                 return;
             }
             case Op::IterInit: {  // iterable -> iterator, in the top slot
-                // `for (child in children)` over a list, a string or bytes (0.9.50247): the iterator made by native code (iterinit,
+                // `for (child in children)` over a list, a string or bytes (0.9.50277): the iterator made by native code (iterinit,
                 // RegionShared::iterInit), anything else the VM's. Before, the VM's always: a function with such a loop could not go
                 // from its start to its return without leaving (layout_values's Node.sizes and Node.total, each call in and out).
                 // WW_ITER_INIT_VM=1: the VM's, as before.
@@ -5655,13 +6101,17 @@ struct Region {
                 return;
             }
             case Op::BuildList: {  // u16 count: -> list
-                // An empty list of a type (`List(n) { 0 }`, `val made : List<Row> = []`, 0.9.50248): BUILD_LIST 0 and the TAG_COLLECTION
+                // An empty list of a type (`List(n) { 0 }`, `val made : List<Row> = []`, 0.9.50277): BUILD_LIST 0 and the TAG_COLLECTION
                 // after it as one, the list made with the type the place's cache keeps (made the first time, never freed), as
                 // TAG_COLLECTION gives it, then on at its target, past the code that makes the type (mklistt,
                 // RegionShared::makeList). One not made yet, any other list, the VM's. Before, the VM's always: Jade's
                 // GridPane.Tracks.init, eight such lists, eight regions a call and not callable (WW_TYPED_LISTS_VM=1: as before).
                 const size_t next = static_cast<size_t>(c.i) + 1;
-                if (typedListsVm() || u16(x, 0) != 0 || next >= c.r.ins.size() || c.r.ins[next].op != Op::TagCollection) island();
+                const int count = u16(x, 0);
+                // (Or of a few items, 0.9.50277: `[e]` of simulation's `grid[key, default = []] += [e]`, each item in its own slot in memory,
+                // mklistn, RegionShared::makeListOf. WW_LIST_ITEMS_VM=1: the VM's, as before.)
+                static const bool itemsVm = std::getenv("WW_LIST_ITEMS_VM") != nullptr;
+                if (typedListsVm() || (count != 0 && (itemsVm || count > 8 || count > s.top)) || next >= c.r.ins.size() || c.r.ins[next].op != Op::TagCollection) island();
                 const Ins& tag = c.r.ins[next];
                 const int cache = u16(tag, 0);
                 if (f.caches == nullptr || cache >= static_cast<int>(f.cacheCount)) island();
@@ -5669,6 +6119,22 @@ struct Region {
                 if (kept == 0) island();
                 const Value type = Value::object(reinterpret_cast<Obj*>(static_cast<uintptr_t>(kept)));
                 if (!type.isObjType(ObjType::TypeInfo)) island();
+                if (count != 0) {
+                    const int first = s.top - count;
+                    for (int k = first; k < s.top; k++) inOwnSlot(c, k);
+                    c.writeMemory(first);
+                    LOp& l = c.op("mklistn");
+                    l.slot = first;
+                    l.slot2 = count;
+                    l.ki = static_cast<int64_t>(kept);
+                    c.leaves(l);
+                    c.write(first, K{kMem});
+                    noteFact(s, first, [](Fact& f) { f.list = true; });
+                    s.top = first + 1;
+                    c.go(static_cast<uint32_t>(i32(tag, 2)), s, c.op("jump"));
+                    c.out.fallsThrough = false;
+                    return;
+                }
                 const int slot = s.top;
                 c.writeMemory(slot);
                 LOp& l = c.op("mklistt");
@@ -5676,13 +6142,14 @@ struct Region {
                 l.ki = static_cast<int64_t>(kept);
                 c.leaves(l);
                 c.write(slot, K{kMem});
+                noteFact(s, slot, [](Fact& f) { f.list = true; });
                 s.top++;
                 c.go(static_cast<uint32_t>(i32(tag, 2)), s, c.op("jump"));
                 c.out.fallsThrough = false;
                 return;
             }
             case Op::RGetPath: {  // u8 A, u8 B, u8 T, u8 S, u16 cache, u8 hops, u16 name x3, i32 slow
-                // `e.insets.left` (0.9.50247): a field of a value kept inside an object (or a value where it is kept) read as the VM's quick way
+                // `e.insets.left` (0.9.50277): a field of a value kept inside an object (or a value where it is kept) read as the VM's quick way
                 // reads it, by its place's cache (getpath, RegionShared::readPath); anything else the VM's. Before, the VM's always: GridPane.sizes
                 // five of them, its whole region refused as too little done between them. WW_GET_PATH_VM=1: as before.
                 if (getPathVm()) island();
@@ -5778,7 +6245,7 @@ struct Region {
                     // method call's (7.3); else the VM's.
                     static const bool traceSets = std::getenv("WW_TRACE_CALLS") != nullptr;
                     if (traceSets && seen != 0 && seen < 16) std::fprintf(stderr, "set at %s %u: cache %llu\n", f.name.c_str(), x.at, static_cast<unsigned long long>(seen));
-                    // A value kept inside the object (an inline field of a value type, the cache's bit 2), given another of its type (0.9.50247:
+                    // A value kept inside the object (an inline field of a value type, the cache's bit 2), given another of its type (0.9.50277:
                     // Component.sizes's `sizesCache = content.sizes()`, the VM's: its region left here at every call from native code once
                     // Label.sizes was native, and was dropped as a callee): copied in by the VM's own way (setinl, RegionShared::setInline), the
                     // value in memory; where the VM is to write it, its. WW_SET_INLINE_VM=1: the VM's, as before.
@@ -5853,7 +6320,7 @@ struct Region {
                     // A field kept as a value with no type, no other bit in the cache's word (2026-12-03, `h.mode = m`,
                     // an enum's entry), given a value the region holds in memory, not an object it made itself nor a
                     // value of a value type: written whole (setpv), as the VM's quick way writes one.
-                    // (Or a field typed Number, the value an int or a float, checked by the step: 0.9.50247, Component.sizes's `sizesScale = scale`,
+                    // (Or a field typed Number, the value an int or a float, checked by the step: 0.9.50277, Component.sizes's `sizesScale = scale`,
                     // the VM's, where its region left at every call from native code. WW_NUMBER_FIELDS_VM=1: the VM's, as before.)
                     static const bool numberFieldsVm = std::getenv("WW_NUMBER_FIELDS_VM") != nullptr;
                     const bool numberField = !numberFieldsVm && (seen & 0xFFFF) == (uint64_t{kTypeNumber} << 8);
@@ -5878,7 +6345,7 @@ struct Region {
                     }
                     // (A val with no type while it has no value yet, as the VM's quick way writes one, or a field typed a list, a map, bytes
                     // or a range, a val too while it has no value, which the VM writes the slow way each time, checking its value's type as
-                    // matchesType does: setpv's third way (ww_ret 2), 0.9.50248. Jade's GridPane.Tracks' eight `val colPref = List(nc) { 0 }`,
+                    // matchesType does: setpv's third way (ww_ret 2), 0.9.50277. Jade's GridPane.Tracks' eight `val colPref = List(nc) { 0 }`,
                     // each the VM's, so that Tracks.init left eight times a call. WW_TYPED_FIELDS_VM=1: the VM's, as before.)
                     static const bool typedFieldsVm = std::getenv("WW_TYPED_FIELDS_VM") != nullptr;
                     const uint8_t fieldType = static_cast<uint8_t>((seen >> 8) & 0xFF);
@@ -6671,13 +7138,18 @@ struct Region {
                 // v_s <= K) { v_s += t } else { w_s = true }`, which had no region, 3.0 ms to 16): seen in the states
                 // gone through once past the limit, written to its slot where it is made (memorySlots), and the region
                 // made again.
-                // (So too an int or a float, 0.9.50247: a step that reads its arguments in memory (callnat) put `most` there on the
+                // (So too an int or a float, 0.9.50277: a step that reads its arguments in memory (callnat) put `most` there on the
                 // way round std's maxOfOrNull's loop, an int on the way in: GridPane.numCols's whole region refused, the analysis
                 // taking too long. WW_SETTLE_NUMBERS_VM=1: bools alone, as before.)
                 static const bool boolsOnly = std::getenv("WW_SETTLE_NUMBERS_VM") != nullptr;
                 const uint16_t kinds = boolsOnly ? kBool : static_cast<uint16_t>(kBool | kInt | kFloat);
+                // (And a number meeting a copy of a slot as entered, 0.9.50277: GridPane.positions's `var x = start`, a copy of start on the
+                // way in and an int round the loop, which never settled: its whole region refused, and every call of it the VM's.
+                // WW_SETTLE_COPIES_VM=1: not, as before.)
+                static const bool copiesVm = std::getenv("WW_SETTLE_COPIES_VM") != nullptr;
+                const uint16_t others = copiesVm || boolsOnly ? static_cast<uint16_t>(kMem | kEntry) : static_cast<uint16_t>(kMem | kEntry | kCopies);
                 for (const auto& [slot, k] : in[static_cast<size_t>(i)].kinds.items())
-                    if ((k.bits & kinds) != 0 && (k.bits & ~kinds & (kMem | kEntry)) != 0 && !memorySlots.count(slot)) wantMemory.insert(slot);
+                    if ((k.bits & kinds) != 0 && (k.bits & ~kinds & others) != 0 && !memorySlots.count(slot)) wantMemory.insert(slot);
             }
             work.pop_back();
             done[static_cast<size_t>(i)] = true;
@@ -6840,7 +7312,7 @@ struct Region {
                                            : ins[i].op == Op::Call                                ? in[i].top - u8(ins[i], 0) - 1
                                                                                                   : u8(ins[i], 3);
                         // (A value its callee has just made: of that class, a guess its fields' reads check, not of the kind
-                        // what is read next is read as, 0.9.50247: `b.moved(...).x` added to a float, the Ball taken as a float.)
+                        // what is read next is read as, 0.9.50277: `b.moved(...).x` added to a float, the Ball taken as a float.)
                         const auto made = callValues.find(static_cast<int>(i));
                         uint16_t kind = callResults.count(static_cast<int>(i)) != 0 ? callResults.at(static_cast<int>(i))
                                         : made != callValues.end()                    ? 0
@@ -6885,13 +7357,20 @@ struct Region {
         // The VM's work inside an inner loop: that loop's own region, made as it starts, leaves for
         // it with a few registers to load again; this one would load all of its own each time
         // round the inner loop (Path.flatten's whole loop, once it settled, 35 ms to 41).
+        // (Not one the counts saw never run, 0.9.50277: a branch no way through has taken, which costs nothing until it is: GridPane.tracks's
+        // `GridPane.distributeDeficit(...)` for a cell spanning several columns, in a grid with none, which kept the loop out of the
+        // function's region, and so every call of the function a way out of its callers. WW_COLD_ISLANDS_REFUSE=1: refused, as before.)
+        static const bool coldRefuse = std::getenv("WW_COLD_ISLANDS_REFUSE") != nullptr;
         for (size_t j = 0; j < ins.size(); j++) {
             if (ins[j].op != Op::Loop || !in[j].known) continue;
             const auto t = index.find(static_cast<uint32_t>(i32(ins[j], 0)));
             if (t == index.end() || t->second <= 0) continue;
             for (size_t k = static_cast<size_t>(t->second); k <= j; k++)
-                if (in[k].known && results[k].island && !results[k].ends &&
+                if (in[k].known && results[k].island && !results[k].ends && (coldRefuse || (perRound(k) != 0 && !neverRanInLoop(k, ins[static_cast<size_t>(t->second)].at))) &&
                     !(function && (calls.count(static_cast<int>(k)) != 0 || likelyCalls.count(static_cast<int>(k)) != 0))) {
+                    if (const char* d = std::getenv("WW_DUMP_NATIVE"); d != nullptr && f.name == d)
+                        std::fprintf(stderr, "== %s: the VM's %s at %u inside the loop at %u (run %.3f a round)\n", f.name.c_str(), opName(ins[k].op), ins[k].at,
+                                     ins[static_cast<size_t>(t->second)].at, perRound(k));
                     vmLoop = {t->second, static_cast<int>(j)};
                     refuse("the VM's work inside an inner loop, which has a region of its own");
                 }
@@ -6923,6 +7402,7 @@ struct Region {
             if (in[i].known)
                 for (ExitPoint& e : results[i].exits) {
                     e.stores = stores(e.state, e.at, e.bad);
+                    e.stores.insert(e.stores.end(), e.also.begin(), e.also.end());
                     if (!e.bad.empty()) refuse(e.bad);
                 }
     }
@@ -7502,7 +7982,7 @@ struct Region {
                 if (!in[i].known) continue;
                 for (const LOp& l : results[i].ops) {
                     if (l.stem != "getpi" && l.stem != "getpf" && l.stem != "getpv") continue;
-                    if (l.stem == "getpv" && l.kf != 0) continue;  // (a Ref taken, 0.9.50247: lookp holds none)
+                    if (l.stem == "getpv" && l.kf != 0) continue;  // (a Ref taken, 0.9.50277: lookp holds none)
                     if (l.field == nullptr || writes(l.field)) continue;
                     const int source = sourceOf(i, l);
                     if (source == -1) continue;
@@ -7530,7 +8010,7 @@ struct Region {
             if (!in[i].known) continue;
             for (LOp& l : results[i].ops) {
                 const bool reads = l.stem == "getpi" || l.stem == "getpf" || l.stem == "getpv";
-                if (l.stem == "getpv" && l.kf != 0) continue;  // (a Ref taken, 0.9.50247: lookp holds none)
+                if (l.stem == "getpv" && l.kf != 0) continue;  // (a Ref taken, 0.9.50277: lookp holds none)
                 if (!reads && l.stem != "setpi" && l.stem != "setpf") continue;
                 if (l.field == nullptr || among(writtenWhole, l.field)) continue;
                 if (writes(l.field)) {
@@ -10347,7 +10827,7 @@ struct Region {
             if (!recognise(h, static_cast<int>(e), ah, next, left)) continue;
             std::vector<LOp> ops;
             if (!templateSteps(ah, next, left, ops)) continue;
-            // (Counting, 0.9.50247: a range's times round added up as the template starts, cntadd, for a whole function's region to
+            // (Counting, 0.9.50277: a range's times round added up as the template starts, cntadd, for a whole function's region to
             // weigh it by; its word given as the code is made. WW_TEMPLATE_ROUNDS=0: not.)
             static const bool templateRounds = native::onUnlessZero("WW_TEMPLATE_ROUNDS");
             if (h == 0 && counting && templateRounds && ins[0].op == Op::RangeNext) {
@@ -11868,7 +12348,7 @@ struct Region {
             "jgeii", "jneii", "jnltii", "jnleii", "jngtii", "jngeii", "jneqii", "jeqii", "jnltik", "jnleik", "jngtik", "jngeik", "jneqik", "jeqik",
             "loopltii", "loopleii", "loopgtii", "loopgeii", "loopeqii", "loopneii", "loopltik", "loopleik", "loopgtik", "loopgeik", "loopeqik", "loopneik",
             "ltii", "leii", "gtii", "geii", "eqii", "ltik", "leik", "gtik", "geik", "eqik", "jfalse", "jtrue", "notflag", "noflag", "isnull", "cmpstr", "cmpstrk", "loadflag",
-            "loadi", "storei", "storeby", "storeb", "nullslot", "poisonslot", "copyslot", "chki", "chkf", "chkint", "chkbyk", "chklist", "homesi", "homeli",
+            "loadi", "storei", "storeby", "storeb", "nullslot", "poisonslot", "copyslot", "chki", "chkf", "chkint", "chkbyk", "chklist", "fitot", "sumlist", "homesi", "homeli",
             "jump", "safepoint", "loopback", "ret", "addf", "subf", "mulf", "divf", "addfk", "subfk", "mulfk", "divfk", "addfkr", "subfkr", "mulfkr", "divfkr",
             "movf", "negf", "absf", "sqrtf", "minf", "maxf", "setfk", "cvtif", "cvtfi", "floori", "ceili", "roundi", "ltff", "leff", "gtff", "geff", "eqff",
             "ltfk", "lefk", "gtfk", "gefk", "eqfk", "jnltff", "jnleff", "jngtff", "jngeff", "jneqff", "jnltfk", "jnlefk", "jngtfk", "jngefk", "jneqfk", "jgtfk",
@@ -11938,6 +12418,11 @@ struct Region {
         if (at == index.end()) return false;
         const Ins& x = ins[static_cast<size_t>(at->second)];
         if (x.op == Op::Return) return true;
+        // (An initializer's RETURN_INIT, 0.9.50277: its object on top; the one call from native code that makes it, CallInfo::makes,
+        // leaves the object no longer being made as RETURN_INIT would, and none of its class needs required fields checked.
+        // WW_INIT_RETURN_VM=1: the VM's, as before.)
+        static const bool initReturnVm = std::getenv("WW_INIT_RETURN_VM") != nullptr;
+        if (x.op == Op::ReturnInit) return !initReturnVm;
         if (x.op != Op::CheckReturn) return false;
         const uint16_t bits = e.state.kind(e.state.top - 1).bits;
         const uint8_t type = u8(x, 0);
@@ -12080,6 +12565,8 @@ struct Region {
             missed.classMiss = true;
             const int checks = static_cast<int>(out.ins.size());  // (the second class's check on, an instruction each)
             const bool methods = std::all_of(chain.begin(), chain.end(), [](const void* call) { return static_cast<const native::CallInfo*>(call)->cls != nullptr; });
+            // (A method of a value type's, 0.9.50277: its receiver a value where it is kept, no instance; checked by jnval alone.)
+            const bool values = std::any_of(chain.begin(), chain.end(), [](const void* call) { return static_cast<const native::CallInfo*>(call)->valueClass; });
             std::vector<ssa::Instruction> more;
             for (size_t k = 0; k < chain.size(); k++) {
                 ssa::Instruction made;
@@ -12102,7 +12589,7 @@ struct Region {
                     }
                     // (A method's: its receiver an object of a class this core may use, checked once; each class's
                     // check then compares its class alone.)
-                    if (methods) {
+                    if (methods && !values) {
                         x.exits.push_back(missed);
                         ssa::Step instance;
                         instance.stem = "jninst";
@@ -12115,9 +12602,9 @@ struct Region {
                     x.known = true;
                 }
                 ssa::Step seen;
-                seen.stem = "jnseen";
+                seen.stem = static_cast<const native::CallInfo*>(chain[k])->valueClass ? "jnval" : "jnseen";
                 seen.ki = static_cast<int64_t>(reinterpret_cast<intptr_t>(chain[k]));
-                seen.slot2 = methods ? 1 : 0;
+                seen.slot2 = methods && !values ? 1 : 0;
                 if (k + 1 < chain.size()) {
                     seen.jumpTo = checks + static_cast<int>(k);
                 } else {
@@ -12148,6 +12635,13 @@ struct Region {
         return out;
     }
 
+    // Whether what is two before the call at `i` is for the call just before it, which makes one of its arguments (a WITH_PLACE, a
+    // WITH_TYPES of a constructor's), not this call's (0.9.50277: owned_calls's `k.keep(Box(i, i + 1))`, WITH_PLACE for the Box's R_CALL,
+    // every keep the VM's). WW_PREFIX_OF_ARGUMENT_VM=1: taken as this call's, as before.
+    bool prefixOfArgument(int i) const {
+        static const bool vm = std::getenv("WW_PREFIX_OF_ARGUMENT_VM") != nullptr;
+        return !vm && i >= 1 && isCall(ins[static_cast<size_t>(i) - 1].op);
+    }
     static bool isCall(Op op) {
         switch (op) {
             case Op::Call:
@@ -12500,7 +12994,7 @@ bool mayDo(Op op) {
         static const bool doable = !frameDestinationVm() && native::onUnlessZero("WW_HEAD_DEST_CALL");
         return doable;
     }
-    if (op == Op::WithRefResult) return !refResultVm();  // (left out, 0.9.50247)
+    if (op == Op::WithRefResult) return !refResultVm();  // (left out, 0.9.50277)
     switch (op) {
         case Op::MoveS:
         case Op::GetLocal:
@@ -12555,7 +13049,7 @@ bool mayDo(Op op) {
         case Op::WithDestinationAt:
         case Op::PlaceIndex:
         case Op::WithPlace:
-        case Op::FieldDestination:  // (0.9.50247)
+        case Op::FieldDestination:  // (0.9.50277)
         case Op::PlaceLocal:  // (a for loop's variable over a list of values, 2026-12-07)
         case Op::SetPlace:
         case Op::InvokeImplicit:
@@ -12588,9 +13082,9 @@ bool mayDo(Op op) {
         case Op::RGetProp:
         case Op::RSetPropSS:
         case Op::RSetPropSK: return true;
-        case Op::RGetPath: return !getPathVm();  // (0.9.50247)
-        case Op::IterInit: return !iterInitVm();  // (0.9.50247: a list's, a string's, bytes')
-        // (A TAG_COLLECTION after an empty list, 0.9.50248: done with the BUILD_LIST 0 before it, mklistt, never reached alone.)
+        case Op::RGetPath: return !getPathVm();  // (0.9.50277)
+        case Op::IterInit: return !iterInitVm();  // (0.9.50277: a list's, a string's, bytes')
+        // (A TAG_COLLECTION after an empty list, 0.9.50277: done with the BUILD_LIST 0 before it, mklistt, never reached alone.)
         case Op::TagCollection: return !typedListsVm();
         default: return false;
     }
@@ -12627,6 +13121,11 @@ bool mayDo(const FunctionProto& f, const Ins& x) {
         if (name.isObjType(ObjType::String) && (asString(name)->utf8() == "add" || asString(name)->utf8() == "contains" || asString(name)->utf8() == "containsKey"))
             return true;  // (contains, containsKey: a set's or a map's, 2026-11-16)
     }
+    // (toList, 0.9.50277: copylist.)
+    if (x.op == Op::RInvoke && !toListVm() && u8(x, 4) == 0 && u16(x, 10) < f.constants.size()) {
+        const Value& name = f.constants[u16(x, 10)];
+        if (name.isObjType(ObjType::String) && asString(name)->utf8() == "toList") return true;
+    }
     // (Under WW_HEAD_IS_EMPTY=1, isEmpty and isNotEmpty, a size against 0, so that a function's region may start at one:
     // 2026-12-05 trial, toww's onWatchedWrite, `if memWatches.isEmpty() { return }`; 1.2% slower on toww.)
     static const char* const isEmptyHead = std::getenv("WW_HEAD_IS_EMPTY");
@@ -12634,8 +13133,17 @@ bool mayDo(const FunctionProto& f, const Ins& x) {
         const Value& name = f.constants[u16(x, 10)];
         if (name.isObjType(ObjType::String) && (asString(name)->utf8() == "isEmpty" || asString(name)->utf8() == "isNotEmpty")) return true;
     }
-    // (An empty list, 0.9.50248: with a TAG_COLLECTION after it, an empty list of a type, mklistt.)
-    if (x.op == Op::BuildList) return !typedListsVm() && u16(x, 0) == 0;
+    // (An empty list, 0.9.50277: with a TAG_COLLECTION after it, an empty list of a type, mklistt.)
+    if (x.op == Op::BuildList) return !typedListsVm() && (u16(x, 0) == 0 || (u16(x, 0) <= 8 && std::getenv("WW_LIST_ITEMS_VM") == nullptr));
+    if (x.op == Op::GetIndexOr) return std::getenv("WW_INDEX_OR_VM") == nullptr;
+    // (WITH_TYPES before `list.sum()`, 0.9.50277: sumlist. Every caller's x is one of the function's run code's instructions, all of them
+    // in one vector, and a WITH_TYPES is never the last: a call follows it.)
+    if (x.op == Op::WithTypes && std::getenv("WW_LIST_SUM_VM") == nullptr) {
+        const Ins& call = *(&x + 1);
+        if (call.op != Op::RInvoke || u8(call, 4) != 0 || u16(call, 10) >= f.constants.size()) return false;
+        const Value& name = f.constants[u16(call, 10)];
+        return name.isObjType(ObjType::String) && asString(name)->utf8() == "sum";
+    }
     return mayDo(x.op);
 }
 // And as a loop's instructions are weighed before its region is made: a method's call too, which the SSA
@@ -12758,7 +13266,12 @@ int functionHeadOf(const FunctionProto& f, const std::vector<Ins>& all, const st
             // Ball.moved's native code from there; native code passes the destination on, RegionContext::dest.)
             static const bool destCall = native::onUnlessZero("WW_HEAD_DEST_CALL");
             const bool onDest = destCall && i > 0 && all[static_cast<size_t>(i) - 1].op == Op::WithFrameDestination;
-            // (A static of a built-in class that native code calls itself, on a global read just before, 0.9.50247: TextFont.width's
+            // (A lambda's call of a method of its one parameter, `it`, 0.9.50277: a parallel stream's `forEach { it.move(..) }` over a list
+            // of objects (bounce_classes), its head past the call, so that the lambda had no region and __parallelEach's loop called it
+            // in the VM at each item, and it called move into native code. WW_HEAD_IT_CALL=0: not.)
+            static const bool itCall = native::onUnlessZero("WW_HEAD_IT_CALL");
+            const bool onIt = itCall && f.name == "<lambda>" && f.arity == 1 && u8(x, 1) == 1;
+            // (A static of a built-in class that native code calls itself, on a global read just before, 0.9.50277: TextFont.width's
             // `__text.width(handle, s)`, its head past it, so that it was not callable. WW_NATIVE_STATICS_VM=1: not.)
             auto onLeafStatic = [&] {
                 if (nativeStaticsVm() || i == 0 || x.op != Op::RInvoke || u16(x, 10) >= f.constants.size()) return false;
@@ -12776,7 +13289,7 @@ int functionHeadOf(const FunctionProto& f, const std::vector<Ins>& all, const st
                     if (asString(name)->utf8() == leaf) return true;
                 return false;
             };
-            // (A static function called through its class, read by GET_IMPLICIT a few instructions before, 0.9.50247: GridPane.sizes's
+            // (A static function called through its class, read by GET_IMPLICIT a few instructions before, 0.9.50277: GridPane.sizes's
             // `GridPane.numCols(e.cells)`, its head past it, so that it was not callable. A class's name is Title case, a global
             // variable's not (no globals are seen here). Native code calls it: CallInfo::staticOf. WW_STATIC_CALLS_VM=1: not.)
             auto onStatic = [&] {
@@ -12796,7 +13309,7 @@ int functionHeadOf(const FunctionProto& f, const std::vector<Ins>& all, const st
             return mayDo(f, x) ||
                    onLeafStatic() || onStatic() ||
                    (x.op == Op::RInvoke && nativeCallsOn() &&
-                    (switchFor(anyCall, f.name) || u8(x, 1) == 0 || onOwnField() || onPlace || onDest ||
+                    (switchFor(anyCall, f.name) || u8(x, 1) == 0 || onOwnField() || onPlace || onDest || onIt ||
                      std::find(classChecked.begin(), classChecked.end(), static_cast<int>(u8(x, 1))) != classChecked.end()));
         },
         [&](int i) { return endsFunction(all[static_cast<size_t>(i)].op); },
@@ -12889,7 +13402,11 @@ void makeRegionsTimed(FunctionProto& f, const NativeSeen& seen, uint32_t head, s
             bool inner = false;
             for (const auto& [from, to] : leftOut) inner = inner || (l.first >= from && l.last <= to);
             if (inner || l.first <= h->second || l.last > last) continue;
-            bool keep = keepShort && l.last - l.first <= 40;
+            // (Longer than 40 instructions too, 0.9.50277, where it goes round few times each time it starts, as counted below: GridPane.tracks's
+            // two loops over its cells, four times round each call, left out, so that the function had no return without leaving and every
+            // caller left at its call. WW_WHOLE_LONG_LOOPS=0: short ones alone, as before.)
+            static const bool longLoops = native::onUnlessZero("WW_WHOLE_LONG_LOOPS");
+            bool keep = keepShort && (l.last - l.first <= 40 || longLoops);
             for (const Candidate& o : loops) keep = keep && !(o.first > l.first && o.last < l.last);
             for (int i = l.first; i <= l.last && keep; i++)
                 keep = mayDoInLoop(f, all[static_cast<size_t>(i)]) || all[static_cast<size_t>(i)].op == Op::Return;  // (a return out of the loop: the call's)
@@ -12900,7 +13417,7 @@ void makeRegionsTimed(FunctionProto& f, const NativeSeen& seen, uint32_t head, s
             // One not counted (not run yet, or made again) left out.
             if (keep) {
                 bool few = false;
-                // (Not counted enough yet, 0.9.50247: none at its head, or its region made first entered fewer times than the rule asks.)
+                // (Not counted enough yet, 0.9.50277: none at its head, or its region made first entered fewer times than the rule asks.)
                 bool young = true;
                 if (const auto* now = f.regionsNow.load(std::memory_order_acquire))
                     for (const FunctionProto::NativeRegion& r : *now)
@@ -12910,7 +13427,7 @@ void makeRegionsTimed(FunctionProto& f, const NativeSeen& seen, uint32_t head, s
                             const uint64_t entered = r.counts->entries, round = r.counts->runs[r.counts->at.size()];
                             bool counted = false;  // (more than its first instruction: a template's loop counts nothing past it)
                             for (size_t k = 1; k < r.counts->at.size() && !counted; k++) counted = r.counts->runs[k] != 0;
-                            // (Or a template's, its rounds counted as it starts: cntadd, 0.9.50247; from its second time in, as its rounds are
+                            // (Or a template's, its rounds counted as it starts: cntadd, 0.9.50277; from its second time in, as its rounds are
                             // its range's, not a guess, and the function's region is made after its 64th call, which may come before the loop's
                             // 16th time in: GridPane.spanSize's, 2 times in some runs and 60 in others.)
                             const bool byTemplate = !counted && round != 0;
@@ -12922,7 +13439,7 @@ void makeRegionsTimed(FunctionProto& f, const NativeSeen& seen, uint32_t head, s
                         }
                 keep = few;
                 // Not counted enough yet: no region made now, the function's calls counted again a while first (publishFunction), at
-                // most four times (0.9.50247: GridPane.spanSize's whole region made before its loop's had been entered twice, the loop
+                // most four times (0.9.50277: GridPane.spanSize's whole region made before its loop's had been entered twice, the loop
                 // left out for good and three regions a call, 2 runs in 6, the builder behind). WW_WHOLE_WAIT=0: left out, as before.
                 static const bool wait = native::onUnlessZero("WW_WHOLE_WAIT");
                 if (!few && young && wait && f.nativeWholeWaits < 4) {
@@ -12985,7 +13502,11 @@ void makeRegionsTimed(FunctionProto& f, const NativeSeen& seen, uint32_t head, s
             static const bool firstAgain = std::getenv("WW_FIRST_CHECKED_AGAIN") != nullptr;
             const bool firstMay = (function && !firstAgain) || mayDo(f, all[static_cast<size_t>(c.first)]);
             if (!firstMay || can < (function ? 8 : 3) || cannot * 6 > can) {
-                bodyOnly = function && bodiesOn() && f.nativeCallable && cannot == 0 && can >= 1 && mayDo(f, all[static_cast<size_t>(c.first)]);
+                // (Its first a call too, 0.9.50277: GridPane.layoutChildren, `=> layout(width, height)`, no region at all, so every native call of it
+                // left there, and every Component.layout of a grid with it. WW_CALL_FIRST_VM=1: as before.)
+                static const bool callFirstVm = std::getenv("WW_CALL_FIRST_VM") != nullptr;
+                bodyOnly = function && bodiesOn() && f.nativeCallable && cannot == 0 && can >= 1 &&
+                           (callFirstVm ? mayDo(f, all[static_cast<size_t>(c.first)]) : mayHere(all[static_cast<size_t>(c.first)]));
                 // One that reads a variable it captures (2026-12-04: `fun add(a : int) : int => a + k`, made again each
                 // time its maker runs): its body never put in place (whose captured cells would be the very function's),
                 // so a region of its own, which callers call as any function of its prototype (CallInfo::byProto).
@@ -12997,7 +13518,10 @@ void makeRegionsTimed(FunctionProto& f, const NativeSeen& seen, uint32_t head, s
                 static const bool callersBodyOnly = std::getenv("WW_SMALL_CALLERS_BODY_ONLY") != nullptr;
                 bool calls = false;
                 for (int i = c.first; i <= c.last; i++) calls = calls || all[static_cast<size_t>(i)].op == Op::RInvoke || all[static_cast<size_t>(i)].op == Op::RCall;
-                const bool ownAfterAll = bodyOnly && (captures || (calls && !callersBodyOnly));
+                // (Or one a caller planned a call of before it had code or a body, 0.9.50277: Jade.invalidateRenderCaches, `renderGeneration
+                // += 1`, from jade_layout's loop, whose region, made already, called it into no code and left there every round.)
+                const bool calledEarly = std::atomic_ref<uint8_t>(const_cast<FunctionProto&>(f).nativeCalledEarly).load(std::memory_order_relaxed) != 0;
+                const bool ownAfterAll = bodyOnly && (captures || calledEarly || (calls && !callersBodyOnly));
                 if (ownAfterAll) bodyOnly = false;
                 if (dumping && bodyOnly)
                     std::fprintf(stderr, "== %s: no region of its own for the function at %u (%d instructions): its body described, for callers\n", f.name.c_str(),
@@ -13126,7 +13650,7 @@ void makeRegionsTimed(FunctionProto& f, const NativeSeen& seen, uint32_t head, s
                 if (static const bool traceBodies = std::getenv("WW_TRACE_CALLS") != nullptr; traceBodies)
                     std::fprintf(stderr, "body only: %s (prologue %zu, bodies %zu, counting %d)\n", f.name.c_str(), r.prologue.size(), r.bodies.size(),
                                  r.counting ? 1 : 0);
-                if (r.prologue.empty() && r.bodies.empty() && !r.counting && f.nativePlaceCount == 0) {  // (one with places: never in place, 0.9.50247)
+                if (r.prologue.empty() && r.bodies.empty() && !r.counting && f.nativePlaceCount == 0) {  // (one with places: never in place, 0.9.50277)
                     auto described = std::make_shared<ssa::Region>(r.forSsa());
                     std::lock_guard<std::mutex> hold(bodyLock);
                     f.nativeBody = std::move(described);
@@ -13300,7 +13824,7 @@ bool findLoops(FunctionProto& f) {
         // (One given where its result goes too, a value type's (kTakesDestination), 2026-12-08: native code passes it on,
         // RegionContext::dest. WW_DEST_VM=1: not callable, as before.)
         static const bool destVm = std::getenv("WW_DEST_VM") != nullptr;
-        // (And one with places, 0.9.50247: given them by its caller past its own, CallInfo::placeCount.)
+        // (And one with places, 0.9.50277: given them by its caller past its own, CallInfo::placeCount.)
         const uint8_t typeArgsLeft = calleePlacesVm() ? f.typeArgs : static_cast<uint8_t>(f.typeArgs & ~kHasPlaces);
         const bool plainTypeArgs = typeArgsLeft == 0 || (!destVm && typeArgsLeft == kTakesDestination);
         if (traceCalls && f.nativeCallHead == UINT32_MAX)
@@ -13317,12 +13841,13 @@ bool findLoops(FunctionProto& f) {
             uint8_t placeCount = 0;
             // A parameter the function takes as its own (OWN_LOCAL p: a Ref to a value kept elsewhere copied): nothing
             // to do where p is a parameter of a class's type, whose argument the caller checks to be an object of that
-            // class or null (argClasses, in ncall, ncallv and inl alike), never a Ref (0.9.50248: layout_cached_values'
+            // class or null (argClasses, in ncall, ncallv and inl alike), never a Ref (0.9.50277: layout_cached_values'
             // Node.layout(area : Rectangle), `bounds = area`, not callable, each leaf's call from the VM going into its
-            // native code only to return). OFF unless WW_OWNED_PARAMS=1: measured no faster (layout_cached_values 1.010 with it,
-            // the best of 5; 600,000 calls of a method keeping its Box 0.998: the time is in making the Box, not the call), so
-            // left as before.
-            static const bool ownedVm = std::getenv("WW_OWNED_PARAMS") == nullptr || std::string(std::getenv("WW_OWNED_PARAMS")) != "1";
+            // native code only to return). Once measured no faster (layout_cached_values 1.010 with it; owned_calls 0.998), as its
+            // calls were the VM's still: a WITH_PLACE for the argument's own call taken as the call's (prefixOfArgument), and a value
+            // type's argument checked to be an instance (CallInfo::valueArgs). With those, 0.9.50277: owned_calls 0.040 -> 0.016 s, its
+            // 6M ways out ~2,000. On; WW_OWNED_PARAMS=0: off, as before.
+            static const bool ownedVm = std::getenv("WW_OWNED_PARAMS") != nullptr && std::string(std::getenv("WW_OWNED_PARAMS")) == "0";
             std::vector<uint16_t> owned;
             for (int i = 0; i < fh && plain; i++) {
                 const Ins& x = all[static_cast<size_t>(i)];
@@ -13366,7 +13891,7 @@ bool findLoops(FunctionProto& f) {
                                 (to->second - i == 3 || all[static_cast<size_t>(i) + 3].op == Op::SetTop))
                                 defaults.emplace_back(u16(x, 0), d);
                         }
-                        // (Or the register form, MOVE_K p k, 0.9.50247: Font.width's `scale : Number = 1`, so that a call giving
+                        // (Or the register form, MOVE_K p k, 0.9.50277: Font.width's `scale : Number = 1`, so that a call giving
                         // the text alone, `font.width(text)`, was the VM's. WW_DEFAULT_MOVEK_VM=1: as before.)
                         static const bool moveKVm = std::getenv("WW_DEFAULT_MOVEK_VM") != nullptr;
                         if (!moveKVm && to->second - i == 2) {
@@ -13390,6 +13915,28 @@ bool findLoops(FunctionProto& f) {
                         m.op == Op::MoveS && u8(m, 0) == p && u8(m, 1) + 1 == u8(g, 0)) {
                         classes.push_back(FunctionProto::ClassParam{p, t, u16(g, 3)});
                         i += 3;
+                        if (i + 1 < fh && all[static_cast<size_t>(i) + 1].op == Op::SetTop) i++;
+                        continue;
+                    }
+                }
+                // (Or of a class nested in another, 0.9.50277: GET_LOCAL p, R_GET_GLOBAL the outer class, GET_OWN the name, CHECK_PARAM,
+                // MOVE_S p: GridPane.place's `cell : Cell`, not callable, and every GridPane.layout's call of it the VM's.)
+                if (!Region::nestedVm() && (x.op == Op::GetLocal || x.op == Op::MoveS) && i + 4 < fh) {
+                    const Ins& g = all[static_cast<size_t>(i) + 1];
+                    const Ins& o = all[static_cast<size_t>(i) + 2];
+                    const Ins& c = all[static_cast<size_t>(i) + 3];
+                    const Ins& m = all[static_cast<size_t>(i) + 4];
+                    const uint8_t t = c.op == Op::CheckParam ? u8(c, 2) : 0;
+                    const uint16_t p = x.op == Op::GetLocal ? u16(x, 0) : u8(x, 1);
+                    const ObjString* const name = o.op == Op::GetOwn && u16(o, 0) < f.constants.size() && f.constants[u16(o, 0)].isObjType(ObjType::String)
+                                                      ? asString(f.constants[u16(o, 0)])
+                                                      : nullptr;
+                    if (paramLoad(x, m) && g.op == Op::RGetGlobal && name != nullptr && c.op == Op::CheckParam && (t & kTypeMask) == kTypeInstance &&
+                        m.op == Op::MoveS && u8(m, 0) == p && u8(m, 1) + 1 == u8(g, 0)) {
+                        FunctionProto::ClassParam cp{p, t, u16(g, 3)};
+                        cp.nested = name;
+                        classes.push_back(cp);
+                        i += 4;
                         if (i + 1 < fh && all[static_cast<size_t>(i) + 1].op == Op::SetTop) i++;
                         continue;
                     }
@@ -13431,7 +13978,7 @@ bool findLoops(FunctionProto& f) {
                     returned = type;
                 }
                 if (same) f.nativeReturnType = returned;
-                // A value it has just made at each return, of the class one global holds (0.9.50247: Ball.moved's `return
+                // A value it has just made at each return, of the class one global holds (0.9.50277: Ball.moved's `return
                 // Ball(...)`, whose callers read its fields after the call as of a class not known, getpf, which missed on the
                 // box each time): WITH_FRAME_DESTINATION, CALL or R_CALL, R_GET_GLOBAL, CHECK_RETURN, RETURN.
                 // WW_RETURN_VALUE_GUESS=0: none.
@@ -13448,7 +13995,7 @@ bool findLoops(FunctionProto& f) {
                     const Ins& g = all[static_cast<size_t>(i) - 2];
                     const Ins& call = all[static_cast<size_t>(i) - 3];
                     const Ins& dest = all[static_cast<size_t>(i) - 4];
-                    // (Or any value of that class its CHECK_RETURN, a class type that takes no null, lets by, 0.9.50247: Component.sizes's
+                    // (Or any value of that class its CHECK_RETURN, a class type that takes no null, lets by, 0.9.50277: Component.sizes's
                     // `return sizesCache`, the Ref GET_OWN_REF gives; the callers' reads check it, valpf, refsub. WW_RETURN_CHECKED_GUESS=0: not.)
                     static const bool checkedGuess = native::onUnlessZero("WW_RETURN_CHECKED_GUESS");
                     made = check.op == Op::CheckReturn && g.op == Op::RGetGlobal &&
@@ -13584,6 +14131,17 @@ std::unique_ptr<NativeSeen> takeSeen(const FunctionProto& f, const Value* frame,
                 const Value source = static_cast<const ObjIterator*>(o)->source;
                 s.iterated[o] = source;
                 if (depth < kSeenDepth) follow(source, depth + 1);
+                // (Over a map's values: the first it holds, 0.9.50277.)
+                if (source.isObjType(ObjType::Set)) {
+                    const ObjSet* const view = static_cast<const ObjSet*>(source.as.obj);
+                    if (view->values && view->viewOf != nullptr)
+                        for (const ValueMap::Entry& e : view->viewOf->map.entries())
+                            if (e.live) {
+                                s.iteratedValue[o] = e.value;
+                                if (depth < kSeenDepth) follow(e.value, depth + 1);
+                                break;
+                            }
+                }
                 break;
             }
             case ObjType::Instance: {
@@ -13684,12 +14242,12 @@ bool fillCallTable(const void* info, uint16_t callId) {
     ObjClosure* const closure = asClosure(*found);
     FunctionProto& p = *const_cast<FunctionProto*>(closure->proto);
     if (!p.nativeCallable || p.arity != c.argc || p.nativeContextSlot <= 0 || p.nativeCallDropped != 0) return no("not callable from native code");
-    if (p.nativePlaceCount != 0) return no("it has places (0.9.50247: a table call gives none)");
+    if (p.nativePlaceCount != 0) return no("it has places (0.9.50277: a table call gives none)");
     CallTableEntry e;
     const Value* const constants = static_cast<const Value*>(c.constants);
     for (const auto& [slot, type] : p.nativeParamChecks) {
         if (slot < 1 || slot > c.argc) return no("a parameter's check not given");
-        if (type == kTypeNumber) return no("a parameter of type Number (0.9.50247: checked by ncall alone)");
+        if (type == kTypeNumber) return no("a parameter of type Number (0.9.50277: checked by ncall alone)");
         const int k = slot - 1;
         const uint8_t kind = static_cast<uint8_t>(type == kTypeInt ? ValueKind::Int : type == kTypeFloat ? ValueKind::Float : ValueKind::Bool);
         const bool constant = (c.flags & (1 << k)) != 0;
@@ -13698,7 +14256,7 @@ bool fillCallTable(const void* info, uint16_t callId) {
     }
     if (!p.nativeClassParams.empty()) {
         const auto* const from = static_cast<const FunctionProto*>(c.checksFrom);
-        auto same = [](const FunctionProto::ClassParam& a, const FunctionProto::ClassParam& b) { return a.slot == b.slot && a.type == b.type && a.global == b.global; };
+        auto same = [](const FunctionProto::ClassParam& a, const FunctionProto::ClassParam& b) { return a.slot == b.slot && a.type == b.type && a.global == b.global && a.nested == b.nested; };
         if (from == nullptr || from->nativeClassParams.size() != p.nativeClassParams.size() ||
             !std::equal(p.nativeClassParams.begin(), p.nativeClassParams.end(), from->nativeClassParams.begin(), same))
             return no("other checks of its arguments' classes");

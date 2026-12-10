@@ -3045,8 +3045,10 @@ LABEL(iterNext) {
         if (source->type == ObjType::List) {
             const ObjList* list = static_cast<const ObjList*>(source);
             if (!list->packed()) {
+                // (A piece's band only, none once its section is cancelled, 0.9.50277: a forEach over a list of objects,
+                // __parallelEach, VM::bandReadOnly_. ObjIterator::end and ::stop.)
                 const std::vector<Value>& items = list->values();
-                if (it->index < items.size()) {
+                if (it->index < items.size() && it->index < it->end && (it->stop == nullptr || !it->stop->load(std::memory_order_relaxed))) {
                     *sp++ = items[it->index++];
                     ip += 6;
                 } else {

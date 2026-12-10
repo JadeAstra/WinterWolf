@@ -1,0 +1,44 @@
+// A parallel stream's forEach over a list of objects (0.9.50277): each piece's band of the list gone through by __parallelEach, as a list
+// of values' is (VM::bandReadOnly_), its loop and its calls native code's; the list itself still not the pieces' to write, a band's
+// end and a cancelled section kept to by a for over a list of objects (ObjIterator::end and ::stop in IterNext and iterv), and a
+// lambda's call of a method of `it` the start of its region (WW_HEAD_IT_CALL). Every answer is what `ww --interpret` gives.
+
+class Ball(var x : float, var dx : float, val radius : float) {
+  fun move(width : float) {
+    x += dx
+    if (x < radius) { x = radius; dx = -dx }
+    if (x > width - radius) { x = width - radius; dx = -dx }
+  }
+}
+
+class Counter(var n : int) {
+  fun bump() { n += 1 }
+}
+
+val balls : List<Ball> = []
+for (i in 0 ..< 50000) { balls.add(Ball((i * 7919 % 760) * 1.0 + 10.0, (i % 13 - 6) * 0.75 + 0.5, 3.0 + i % 4)) }
+for (frame in 0 ..< 60) { balls.parallelStream().forEach { it.move(780.0) } }
+var sum = 0.0
+for (b in balls) { sum += b.x }
+println(sum.toInt())                           // expect: 20433106
+
+// Each item once: every counter bumped exactly as often as the stream went over it.
+val counters : List<Counter> = []
+for (i in 0 ..< 10007) { counters.add(Counter(0)) }
+for (round in 0 ..< 25) { counters.parallelStream().forEach { it.bump() } }
+var wrong = 0
+for (c in counters) { if (c.n != 25) { wrong += 1 } }
+println(wrong)                                 // expect: 0
+
+// Nulls among them, handed to the lambda as null.
+val some : List<Counter?> = []
+for (i in 0 ..< 3001) { some.add(i % 3 == 0 ? null : Counter(i)) }
+some.parallelStream().forEach { if (it != null) { it.bump() } }
+var total = 0
+for (c in some) { if (c != null) { total += c.n } }
+println(total)                                 // expect: 3002000
+
+// The list itself still read alone.
+try { counters.parallelStream().forEach { counters[0] = it } } catch (e) { println(e.message) }   // expect: a parallel section changes only the item it was given and what it makes itself: this List is shared with the other cores, so here it can be read and not changed
+// An error in one item stops the section.
+try { counters.parallelStream().forEach { if (it.n == 25) { throw IllegalStateException("stopped") } } } catch (e) { println(e.message) }   // expect: stopped

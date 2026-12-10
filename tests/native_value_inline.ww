@@ -1,0 +1,130 @@
+// A method of a value type that makes a value of its class, its body put in place in the caller's own code and the value it
+// makes kept in registers where only its fields are read (0.9.50277, map_moved's `it.moved(780.0, 560.0).x`): the receiver an
+// item of a list, a local, a box held as `any`; the value read for one field and for several, kept in a local, put in a list,
+// given back, compared. Every answer is what `ww --interpret` gives.
+
+value Ball(val x : float, val y : float, val dx : float, val dy : float, val radius : float) {
+  fun moved(width : float, height : float) : Ball {
+    var nx = x + dx
+    var ny = y + dy
+    var ndx = dx
+    var ndy = dy
+    if (nx < radius) { nx = radius; ndx = -ndx }
+    if (nx > width - radius) { nx = width - radius; ndx = -ndx }
+    if (ny < radius) { ny = radius; ndy = -ndy }
+    if (ny > height - radius) { ny = height - radius; ndy = -ndy }
+    return Ball(nx, ny, ndx, ndy, radius)
+  }
+}
+
+value Rgba(val argb : int) {
+  fun darker() : Rgba => Rgba((argb & 0xFF000000) | ((argb >> 1) & 0x7F7F7F))
+}
+
+fun ballsOf(n : int) : List<Ball> {
+  val balls : List<Ball> = []
+  for (i in 0 ..< n) { balls.add(Ball((i * 7919 % 760) * 1.0 + 10.0, (i * 104729 % 520) * 1.0 + 10.0, (i % 13 - 6) * 0.75 + 0.5, (i % 11 - 5) * 0.75 + 0.5, 3.0 + i % 4)) }
+  return balls
+}
+
+// One field of the made value, the receiver a list's item.
+fun xs(balls : List<Ball>, rounds : int) : float {
+  var s = 0.0
+  for (r in 0 ..< rounds) {
+    for (b in balls) { s += b.moved(100.0 + r, 80.0).x }
+  }
+  return s
+}
+
+// Several fields, the made value in a local.
+fun spread(balls : List<Ball>, rounds : int) : float {
+  var s = 0.0
+  for (r in 0 ..< rounds) {
+    for (b in balls) {
+      val m = b.moved(300.0 - r, 200.0)
+      s += m.x * 2.0 - m.y + m.dx * m.dy + m.radius
+    }
+  }
+  return s
+}
+
+// The made value kept on some ways alone: put in a list now and then, its fields read on every way.
+fun someKept(balls : List<Ball>, rounds : int) : List<Ball> {
+  val kept : List<Ball> = []
+  var n = 0
+  var s = 0.0
+  for (r in 0 ..< rounds) {
+    for (b in balls) {
+      val m = b.moved(250.0, 150.0 + r)
+      n += 1
+      if (n % 101 == 0) { kept.add(m) }
+      s += m.y
+    }
+  }
+  kept.add(Ball(s, 0.0, 0.0, 0.0, 0.0))
+  return kept
+}
+
+// The made value kept: written back into the list, and put in another.
+fun stepAll(balls : List<Ball>, frames : int) : List<Ball> {
+  val kept : List<Ball> = []
+  for (f in 0 ..< frames) {
+    for (i in 0 ..< balls.size) {
+      balls[i] = balls[i].moved(400.0, 300.0)
+      if (i % 97 == 0) { kept.add(balls[i].moved(50.0, 50.0)) }
+    }
+  }
+  return kept
+}
+
+// Given back from a function, and compared.
+fun farther(b : Ball) : Ball => b.moved(500.0, 500.0).moved(500.0, 500.0)
+
+fun sumOf(balls : List<Ball>) : float {
+  var s = 0.0
+  for (b in balls) { s += b.x + b.y * 3.0 + b.dx - b.dy }
+  return s
+}
+
+// The receiver a local, a box held as `any`.
+fun locals(rounds : int) : float {
+  var b = Ball(10.0, 20.0, 3.5, -2.25, 4.0)
+  val held : any = Ball(5.0, 5.0, 1.0, 1.0, 1.0)
+  var s = 0.0
+  for (r in 0 ..< rounds) {
+    s += b.moved(60.0, 40.0).y + (held as Ball).moved(30.0 + r % 7, 30.0).x
+    b = b.moved(60.0, 40.0)
+  }
+  return s + b.x
+}
+
+// A value kept in the value itself (a small one).
+fun darkest(colors : List<Rgba>, rounds : int) : int {
+  var t = 0
+  for (r in 0 ..< rounds) {
+    for (c in colors) { t = (t * 31 + c.darker().argb + r) % 1000003 }
+  }
+  return t
+}
+
+val balls = ballsOf(3000)
+println(xs(balls, 40))                          // expect: 12916727.0
+println(spread(balls, 40))                      // expect: 36103283.25
+val kept = stepAll(balls, 60)
+println("${kept.size} ${sumOf(kept)}")          // expect: 1860 332728.25
+println(sumOf(balls))                           // expect: 2156175.0
+val f = farther(balls[17])
+println("${f.x} ${f.y} ${f == balls[17].moved(500.0, 500.0).moved(500.0, 500.0)} ${f == balls[17]}") // expect: 51.0 219.75 true false
+println(locals(100000))                         // expect: 2599938.25
+val colors : List<Rgba> = []
+for (i in 0 ..< 500) { colors.add(Rgba(0xFF000000 | (i * 2654435761) & 0xFFFFFF)) }
+println(darkest(colors, 300))                   // expect: 74275
+val some = someKept(balls, 40)
+println("${some.size} ${sumOf(some)}")          // expect: 1189 16153632.75
+// In a stream's lambda, on every core: one field read; the value given back.
+var sx = 0.0
+for (frame in 0 ..< 30) { val xs = balls.parallelStream().map { it.moved(780.0, 560.0 - frame).x }.toList(); sx += xs[frame * 7] }
+println(sx)                                     // expect: 6833.25
+var moved = balls
+for (frame in 0 ..< 30) { moved = moved.parallelStream().map { it.moved(700.0, 500.0) }.toList() }
+println(sumOf(moved))                           // expect: 1864187.0

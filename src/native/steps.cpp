@@ -96,6 +96,12 @@ struct Shared {  // native.h's RegionShared
     void (*writeInline)(void* vm, const void* obj, const void* field, const void* value) noexcept;
     bool (*iterInit)(void* vm, void* slot) noexcept;
     bool (*makeList)(void* vm, void* slot, const void* type) noexcept;
+    bool (*makeListOf)(void* vm, void* slot, const void* type, const void* items, int64_t count) noexcept;
+    bool (*listPlus)(void* vm, const void* a, const void* b, void* out) noexcept;
+    bool (*ownRef)(void* vm, void* slot) noexcept;
+    bool (*makeBlank)(void* vm, const void* cls, void* slot) noexcept;
+    bool (*listSum)(void* vm, const void* list, const void* name, int64_t want, void* out) noexcept;
+    bool (*copyList)(void* vm, const void* list, const void* name, const void* type, void* out) noexcept;
 };
 struct Ctx {  // native.h's RegionContext, its words typed as the steps read them
     const volatile uint8_t* attention;
@@ -890,6 +896,19 @@ STENCIL(mapgetv) {
     if (r == 0) storeSlot(&(*slot2At(base)), 0, kKindNull, 0);
     NEXT;
 }
+// GET_INDEX_OR (0.9.50277, `grid[key, default = []]`): the map in slot ww_slot's value for the key in slot ww_ki, or the value in slot
+// ww_slot2 where it has none, into the slot whose number is kf's bits.
+STENCIL(mapgetor) {
+    Slot found;
+    const int r = lookUp(base, base[ww_ki], &found);
+    if (r < 0) EXIT;
+    int64_t to;
+    const double kf = ww_kf;
+    std::memcpy(&to, &kf, 8);
+    if (r == 0) std::memcpy(&found, &(*slot2At(base)), sizeof(Slot));
+    std::memcpy(&base[to], &found, sizeof(Slot));
+    NEXT;
+}
 STENCIL(mapgetk) {
     const int r = lookUp(base, *reinterpret_cast<const Slot*>(ww_ki), &(*slot2At(base)));
     if (r < 0) EXIT;
@@ -956,7 +975,9 @@ STENCIL(setadd) {
 // The table a for over a set goes through (its own, or the map's where it is a view of a map's
 // keys), with the iterator in slot ww_slot; null for anything else (a view of a map's entries or
 // values, which the VM makes; a map itself, whose items are entries; part 3).
-INLINE const uint8_t* iteratedTable(Frame base, uint8_t*& it, bool pairs) {
+static const bool mapValuesVm = std::getenv("WW_MAP_VALUES_VM") != nullptr;  // (WW_MAP_VALUES_VM=1: a map's values the VM's)
+// (`values`, where not null: set where it is a view of a map's values, 0.9.50277, whose entries' values are its items.)
+INLINE const uint8_t* iteratedTable(Frame base, uint8_t*& it, bool pairs, bool* values = nullptr) {
     const Slot& s = (*slotAt(base));
     if (s.kind != kKindObj || s.p[kObjType] != kTypeIterator) return nullptr;
     const Slot& source = *reinterpret_cast<const Slot*>(s.p + kIterSource);
@@ -967,7 +988,12 @@ INLINE const uint8_t* iteratedTable(Frame base, uint8_t*& it, bool pairs) {
     if (o[kObjType] != kTypeSetObj) return nullptr;
     const uint8_t* const viewOf = word<const uint8_t*>(o + kSetViewOf);
     if (viewOf == nullptr) return o + kTableAt;
-    return o[kSetEntries] == 0 && o[kSetValues] == 0 ? viewOf + kTableAt : nullptr;
+    if (o[kSetEntries] != 0) return nullptr;
+    if (o[kSetValues] != 0) {
+        if (values == nullptr || mapValuesVm) return nullptr;
+        *values = true;
+    }
+    return viewOf + kTableAt;
 }
 // The next live entry of that table, its place moved on past it; null at the end. The table's
 // version the one the for began with (anything else the VM's, which stops with its error).
@@ -986,17 +1012,19 @@ INLINE const uint8_t* nextEntry(const uint8_t* m, uint8_t* it, bool& changed) {
     std::memcpy(it + kIterIndex, &next, 8);
     return first + index * kEntrySize;
 }
-// A for over a set, or a map's keys (part 3): the next key to slot ww_slot2; to the jump's target
-// where there are no more.
+// A for over a set, or a map's keys (part 3), or its values (0.9.50277: simulation's `for here in grid.values`, which left at
+// once, its inner loop's region leaving at each cell): the next key, or value, to slot ww_slot2; to the jump's target where there
+// are no more. WW_MAP_VALUES_VM=1: a map's values the VM's, as before.
 STENCIL(iterkey) {
     uint8_t* it;
-    const uint8_t* const m = iteratedTable(base, it, false);
+    bool values = false;
+    const uint8_t* const m = iteratedTable(base, it, false, &values);
     if (m == nullptr) EXIT;
     bool changed;
     const uint8_t* const e = nextEntry(m, it, changed);
     if (changed) EXIT;
     if (e == nullptr) JUMP;
-    std::memcpy(&(*slot2At(base)), e, sizeof(Slot));
+    std::memcpy(&(*slot2At(base)), values ? e + kEntryValue : e, sizeof(Slot));
     NEXT;
 }
 // A for over a map's keys and values (`for ((k, v) in map)`, IterNextPair; part 3): the next key to
@@ -1520,19 +1548,19 @@ STENCIL(mkdest) {
     putValue(&(*slot2At(base)), kKindObj, reinterpret_cast<uint64_t>(box));
     NEXT;
 }
-// A field kept inside the object in slot ww_slot (an inline value, 0.9.50247) given the value in slot ww_slot2, as the VM's quick way
+// A field kept inside the object in slot ww_slot (an inline value, 0.9.50277) given the value in slot ww_slot2, as the VM's quick way
 // writes it (RegionShared::setInline; ww_ki the place's cache); where the VM is to write it, its.
 STENCIL(setinl) {
     if (!ctx->shared->setInline(ctx->vm, &(*slotAt(base)), reinterpret_cast<const void*>(ww_ki), &(*slot2At(base)))) EXIT;
     NEXT;
 }
-// R_GET_PATH (0.9.50247): the field of a value kept inside the object (or a Ref) in slot ww_slot read into slot ww_slot2, as the VM's quick
+// R_GET_PATH (0.9.50277): the field of a value kept inside the object (or a Ref) in slot ww_slot read into slot ww_slot2, as the VM's quick
 // way reads it (RegionShared::readPath; ww_ki the place's cache); where the VM is to read it, its.
 STENCIL(getpath) {
     if (!ctx->shared->readPath(ctx->vm, &(*slotAt(base)), reinterpret_cast<const void*>(ww_ki), &(*slot2At(base)))) EXIT;
     NEXT;
 }
-// A field of another value type of the value made in slot ww_slot (0.9.50247): the value in slot ww_slot2 copied in by the VM's code
+// A field of another value type of the value made in slot ww_slot (0.9.50277): the value in slot ww_slot2 copied in by the VM's code
 // (RegionShared::writeField; ww_ki the ValueField, ww_ret the class); where the VM is to make it, its.
 STENCIL(dstv) {
     if (!ctx->shared->writeField(ctx->vm, &(*slotAt(base)), reinterpret_cast<const void*>(ww_ki), reinterpret_cast<const void*>(ww_ret), &(*slot2At(base)))) EXIT;
@@ -1583,6 +1611,15 @@ STENCIL(mkobjat) {
     putValue(&(*slotAt(base)), kKindObj, reinterpret_cast<uint64_t>(made));
     NEXT;
 }
+// A value of a value type the region kept in registers, made where it leaves (0.9.50277, ssa_objects.cpp's value making): slot ww_slot =
+// a box of the class ww_ki, made whether a collection is due or not (the lowest bit, given to the VM's maker), its fields written next
+// (boxi, boxf, boxb). Memory that cannot be had ends the program, as nothing can be left here.
+STENCIL(mkvalat) {
+    void* const box = ctx->shared->makeBox(ctx->vm, reinterpret_cast<const void*>(ww_ki | 1));
+    if (box == nullptr) std::abort();
+    putValue(&(*slotAt(base)), kKindObj, reinterpret_cast<uint64_t>(box));
+    NEXT;
+}
 // The same, made in the code where it can be (emitter plan part 11, steps_x64.cpp's mkobjq): here the VM's maker.
 STENCIL(mkobjq) {
     void* const made = ctx->shared->makeObject(ctx->vm, reinterpret_cast<const void*>(ww_ki | 1));
@@ -1595,21 +1632,37 @@ STENCIL(fitsv) {
     if (!ctx->shared->fitsField(ctx->vm, reinterpret_cast<const void*>(ww_ki), &(*slotAt(base)))) EXIT;
     NEXT;
 }
-// A value of a value type copied into the object a region made in slot ww_slot (0.9.50247): the field ww_ki (an ObjectPlan::Argument
+// A value of a value type copied into the object a region made in slot ww_slot (0.9.50277): the field ww_ki (an ObjectPlan::Argument
 // with `inlined`), the value kept in cell ww_slot2 (fitsv took it).
 STENCIL(boxiv) {
     ctx->shared->writeInline(ctx->vm, &(*slotAt(base)), reinterpret_cast<const void*>(ww_ki), &ctx->kept[2 * ww_slot2]);
     NEXT;
 }
-// ITER_INIT (0.9.50247): slot ww_slot's list, string or bytes made an iterator over it there (RegionShared::iterInit); else the VM's.
+// ITER_INIT (0.9.50277): slot ww_slot's list, string or bytes made an iterator over it there (RegionShared::iterInit); else the VM's.
 STENCIL(iterinit) {
     if (!ctx->shared->iterInit(ctx->vm, &(*slotAt(base)))) EXIT;
     NEXT;
 }
-// BUILD_LIST 0 with its TAG_COLLECTION (0.9.50248): an empty list of the type ww_ki (an ObjTypeInfo) made in slot ww_slot
+// BUILD_LIST 0 with its TAG_COLLECTION (0.9.50277): an empty list of the type ww_ki (an ObjTypeInfo) made in slot ww_slot
 // (RegionShared::makeList); else the VM's.
 STENCIL(mklistt) {
     if (!ctx->shared->makeList(ctx->vm, &(*slotAt(base)), reinterpret_cast<const void*>(ww_ki))) EXIT;
+    NEXT;
+}
+// BUILD_LIST of ww_slot2 items, those in the slots from ww_slot on, with its TAG_COLLECTION (0.9.50277): slot ww_slot = the list, typed as
+// the ObjTypeInfo at ww_ki (RegionShared::makeListOf).
+STENCIL(mklistn) {
+    if (!ctx->shared->makeListOf(ctx->vm, &(*slotAt(base)), reinterpret_cast<const void*>(ww_ki), &(*slotAt(base)), ww_slot2)) EXIT;
+    NEXT;
+}
+// `a + b` of a list (0.9.50277): slot ww_ki = the list in slot ww_slot + the value in slot ww_slot2, as the VM's + (RegionShared::listPlus);
+// anything else (no list on the left) a miss, the VM's.
+STENCIL(listplus) {
+    const Slot& a = (*slotAt(base));
+    if (a.kind != kKindObj || a.p[kObjType] != kTypeList) EXIT;
+    Slot made;
+    if (!ctx->shared->listPlus(ctx->vm, &a, &(*slot2At(base)), &made)) EXIT;
+    std::memcpy(&base[ww_ki], &made, sizeof(Slot));
     NEXT;
 }
 // The region left here now and then, each ww_ki-th time any is asked (WW_NATIVE_LEAVE, emitter plan part 8.4:
@@ -1648,6 +1701,19 @@ STENCIL(mkplace) {
     std::memset(place + kPlaceType, 0, 8);
     std::memset(place + kPlaceData, 0, kPlaceBytes);
     putValue(&(*slot2At(base)), kKindRef, reinterpret_cast<uint64_t>(place));
+    NEXT;
+}
+// A variable given a value the region keeps in registers (0.9.50277, ssa_objects.cpp: `val m = b.moved(..)`, setplacev's copy):
+// the frame's place ww_ret given the class ww_ki and no type, its bytes zero, and slot ww_slot = a Ref to it, its fields written
+// next (dsti, dstf, dstb); the frame given no places, the VM's.
+STENCIL(plcmk) {
+    if (ctx->places == nullptr) EXIT;
+    uint8_t* const place = ctx->places - ww_ret * kPlaceStride;
+    const int64_t cls = ww_ki;
+    std::memcpy(place + kPlaceClass, &cls, 8);
+    std::memset(place + kPlaceType, 0, 8);
+    std::memset(place + kPlaceData, 0, kPlaceBytes);
+    putValue(&(*slotAt(base)), kKindRef, reinterpret_cast<uint64_t>(place));
     NEXT;
 }
 // A variable given a value made in a place (SetPlace after mkplace's call): the value in the
@@ -1708,7 +1774,7 @@ STENCIL(setplaceref) {
     putValue(&(*slotAt(base)), kKindRef, reinterpret_cast<uint64_t>(to));
     NEXT;
 }
-// A variable given what a call native code made gave back, given no place (SET_PLACE after WITH_PLACE and the call, 0.9.50247:
+// A variable given what a call native code made gave back, given no place (SET_PLACE after WITH_PLACE and the call, 0.9.50277:
 // jade_layout's `val p = cell.component.prefSize()`): the value in slot ww_slot2 copied into the frame's place ww_ret and slot
 // ww_slot a Ref to it, as the VM's setPlace does (RegionShared::setPlace); the frame given no places, or what the VM is to do
 // (an item no longer in its list), the VM's.
@@ -1718,20 +1784,20 @@ STENCIL(setplacev) {
     if (!ctx->shared->setPlace(ctx->vm, &(*slot2At(base)), &(*slotAt(base)), to)) EXIT;
     NEXT;
 }
-// A call of a class's static that is C++ (0.9.50247: `__text.width(handle, s)` in TextFont.width): made by the VM's code
+// A call of a class's static that is C++ (0.9.50277: `__text.width(handle, s)` in TextFont.width): made by the VM's code
 // (RegionShared::callNative; ww_ret its NativeStaticCall, slot 0 the frame's first), its result in its slot; where the VM is to make it, its.
 STENCIL(callnat) {
     if (!ctx->shared->callNative(ctx->vm, reinterpret_cast<const void*>(ww_ret), &(*slotAt(base)))) EXIT;
     NEXT;
 }
-// The place a field keeps a value in, inside the object in slot ww_slot (FIELD_DESTINATION, 0.9.50247: Component.sizes's `sizesCache =
+// The place a field keeps a value in, inside the object in slot ww_slot (FIELD_DESTINATION, 0.9.50277: Component.sizes's `sizesCache =
 // content.sizes()`, the call after given it to make its value in): into slot ww_slot2, as the VM finds it (RegionShared::fieldDestination;
 // ww_ret the field's name); null where it keeps none.
 STENCIL(fielddst) {
     ctx->shared->fieldDestination(&(*slotAt(base)), reinterpret_cast<const void*>(ww_ret), &(*slot2At(base)));
     NEXT;
 }
-// A value's field that is a value itself, where it is (GET_PROP_REF, GET_OWN_REF of a nested field, 0.9.50247: jade_layout's
+// A value's field that is a value itself, where it is (GET_PROP_REF, GET_OWN_REF of a nested field, 0.9.50277: jade_layout's
 // `sizes().max`, a Sizes kept inside a Component): slot ww_slot2 = a Ref one deeper, ww_ki bytes further, to what the Ref in
 // slot ww_slot points at, or to the value in the box in slot ww_slot; as the VM's refField makes it. What it points at checked
 // to be of the class ww_ret (the region's guess): a box's, a frame's place's or a list's items' class here, any other (a Ref
@@ -2229,6 +2295,15 @@ STENCIL(ownsm) {
     putValue(&s, kKindSmall | (what >> 32) << 32, bits);
     NEXT;
 }
+// OWN_LOCAL of slot ww_slot where it may hold any Ref (0.9.50277): anything but a Ref as it is; a Ref made the variable's own value
+// as the VM's OwnLocal makes it (RegionShared::ownRef: a copy, in a box where the value is not small; a frame's place's stays).
+STENCIL(ownref) {
+    Slot& s = (*slotAt(base));
+    const uint64_t head = word<uint64_t>(reinterpret_cast<const uint8_t*>(&s));
+    if ((head & 0xFF) != kKindRef) NEXT;
+    if (!ctx->shared->ownRef(ctx->vm, &s)) EXIT;
+    NEXT;
+}
 // Slot ww_slot2 = the variable the function captures as its upvalue ww_ki, as the VM's
 // R_GET_UPVALUE reads it (2026-11-13: a loop in a lambda reading a variable around it).
 STENCIL(getuv) {
@@ -2259,6 +2334,15 @@ STENCIL(isplace) {
 // CHECK_TYPE of a class type (2026-12-03, toww's `var op : Instruction?`): slot ww_slot's value null where the type
 // takes it (ww_ki, a TypeId: kTypeNullable 0x80), or an object of the class slot ww_slot2 holds; else the VM's
 // check (RegionShared::fitsType: a subclass's object), and where that says no, the VM's, which throws.
+// The value in slot ww_slot checked to be an object of the ObjType ww_ret, or null where ww_ki (a type) is nullable; anything
+// else the VM's, which throws (0.9.50277: CHECK_RETURN of a String, List, Map, Range or Bytes, GridPane.positions's `: List<int>`, whose whole
+// region left at its return each time and was dropped as a callee).
+STENCIL(fitot) {
+    const Slot& v = *slotAt(base);
+    if (v.kind == kKindNull && (ww_ki & 0x80) != 0) NEXT;
+    if (v.kind != kKindObj || v.p[kObjType] != static_cast<uint8_t>(ww_ret)) EXIT;
+    NEXT;
+}
 STENCIL(fitst) {
     const Slot& v = *slotAt(base);
     const Slot& cls = *slot2At(base);
@@ -2612,13 +2696,38 @@ STENCIL(loopback) {
     if (*ctxAttention(base) != 0) EXIT;
     JUMP;
 }
-// Before a call of a callee with places (0.9.50247, CallInfo::placeCount): where they start, past the VM's running frame's, found
+// Before a call of a callee with places (0.9.50277, CallInfo::placeCount): where they start, past the VM's running frame's, found
 // the first time (RegionShared::placesNext) where the context has it not yet: a region entered from the VM, or a callee of one.
 STENCIL(plcnext) {
     if (ctx->placesNext == nullptr) ctx->shared->placesNext(ctx->vm, ctx);
     NEXT;
 }
-// A loop made a template in a region made first (0.9.50247): its times round, the count of a range's that slot ww_slot holds as
+// Before a call that makes an object of class ww_ki and calls its initializer on it (0.9.50277, CallInfo::makes): the object made in the
+// callee's slot 0 (ww_slot), as VM::construct makes it (RegionShared::makeBlank), null there where the VM is to make it. Nothing where
+// the callee's frame (to slot ww_slot2) has no room on the stack: ncall finds so too, before it reads the slot, and leaves the call to
+// the VM.
+// WITH_TYPES and the R_INVOKE of `sum` after it (0.9.50277): the total of the list in slot ww_slot into slot ww_slot2 (RegionShared::listSum,
+// ww_ret the call's name, ww_ki the type it sums to); anything else the VM's, at WITH_TYPES.
+STENCIL(sumlist) {
+    const Slot& s = *slotAt(base);
+    if (s.kind != kKindObj || s.p[kObjType] != kTypeList) EXIT;
+    if (!ctx->shared->listSum(ctx->vm, s.p, reinterpret_cast<const void*>(ww_ret), ww_ki, slot2At(base))) EXIT;
+    NEXT;
+}
+// R_INVOKE of `toList` (and the TAG_COLLECTION after it) (0.9.50277): the copy of the list in slot ww_slot into slot ww_slot2
+// (RegionShared::copyList, ww_ret the call's name, ww_ki the type kept, or 0); anything else the VM's.
+STENCIL(copylist) {
+    const Slot& s = *slotAt(base);
+    if (s.kind != kKindObj || s.p[kObjType] != kTypeList) EXIT;
+    if (!ctx->shared->copyList(ctx->vm, s.p, reinterpret_cast<const void*>(ww_ret), reinterpret_cast<const void*>(ww_ki), slot2At(base))) EXIT;
+    NEXT;
+}
+STENCIL(mkblank) {
+    if (reinterpret_cast<const uint8_t*>(base.s + ww_slot2) <= static_cast<const uint8_t*>(ctx->stackEnd))
+        ctx->shared->makeBlank(ctx->vm, reinterpret_cast<const void*>(ww_ki), base.s + ww_slot);
+    NEXT;
+}
+// A loop made a template in a region made first (0.9.50277): its times round, the count of a range's that slot ww_slot holds as
 // the template starts (RANGE_NEXT's "how many are left"), added to the word at ww_ki, as loopbackc counts each; so that a whole
 // function's region may keep a short loop in (GridPane.spanSize's `for (i in start..<start + span)`, left out and entered
 // three times each call, as its rounds were not known).
@@ -2854,7 +2963,7 @@ STENCIL(setpv) {
     uint8_t* at = fieldAt((*slotAt(base)), base, true, seen);
     const Slot& v = *slot2At(base);
     if (at == nullptr || v.kind == kKindRef || v.kind == kKindUndefined) EXIT;
-    // (ww_ret 2 in its low byte, 0.9.50248: a field typed a list, a map, bytes or a range, as matchesType takes one: the cache's
+    // (ww_ret 2 in its low byte, 0.9.50277: a field typed a list, a map, bytes or a range, as matchesType takes one: the cache's
     // type word (bits 0 to 15) as bits 8 to 23 say, the value null where bit 32 says it may be, else an object of the ObjType
     // in bits 24 to 31 (0xFF: any value, a val with no type); a val (the word's bit 0) only while it has no value yet, as
     // checkFieldAssignment and the VM's quick way say. Jade's GridPane.Tracks' `val colPref = List(nc) { 0 }`.)
@@ -2867,7 +2976,7 @@ STENCIL(setpv) {
         std::memcpy(at, &v, sizeof(Slot));
         NEXT;
     }
-    // (ww_ret 1: or typed Number, 3 /* kTypeNumber */ in bits 8 to 15, the value an int or a float, 0.9.50247.)
+    // (ww_ret 1: or typed Number, 3 /* kTypeNumber */ in bits 8 to 15, the value an int or a float, 0.9.50277.)
     if ((seen & 0xFFFF) != 0 && !(ww_ret == 1 && (seen & 0xFFFF) == 0x0300 && (v.kind == kKindInt || v.kind == kKindFloat))) EXIT;
     std::memcpy(at, &v, sizeof(Slot));
     NEXT;
@@ -2946,7 +3055,7 @@ INLINE bool sizeOf(const Slot& s, Frame base, int64_t& out) {
 I_A(SIZEW, x)
 
 // A field of any kind copied to slot ww_slot2, as the VM copies it (no value held elsewhere). A Ref (a value kept
-// inside the object) where ww_kf is not 0: GET_OWN_REF's and GET_PROP_REF's, which the VM copies so (0.9.50247).
+// inside the object) where ww_kf is not 0: GET_OWN_REF's and GET_PROP_REF's, which the VM copies so (0.9.50277).
 STENCIL(getpv) {
     uint64_t seen;
     const uint8_t* at = fieldAt((*slotAt(base)), base, false, seen);
@@ -3060,6 +3169,9 @@ STENCIL(iterv) {
     const uint8_t* list;
     uint8_t* it = listIterator((*slotAt(base)), list);
     if (it == nullptr) EXIT;
+    // (A piece's band only, none once its section is cancelled, 0.9.50277: ObjIterator::end and ::stop, the VM's IterNext.)
+    if (word<uint64_t>(it + kIterIndex) >= word<uint64_t>(it + kIterEnd)) JUMP;
+    if (const uint8_t* const stop = word<const uint8_t*>(it + kIterStop); stop != nullptr && *stop != 0) JUMP;
     if (const uint8_t* pack = word<const uint8_t*>(list + kListPack)) {
         if (pack[kPackStore] == kStoreItems) {
             // A value type's items kept in the value itself (a Color), any of them null: a Small

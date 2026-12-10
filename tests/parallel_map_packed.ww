@@ -1,0 +1,86 @@
+// A parallel map's results put into a list of the type the function gives (0.9.50277): packed where that is float, int or
+// bool, each piece writing its own items there as they are made, so that what reads the list after reads it as it reads
+// one a loop makes; any other type's as before. Each run many times, as regions are made once a loop has gone round;
+// every answer is what `ww --interpret` gives (the test runner runs it both ways).
+
+value Ball(val x : float, val y : float, val dx : float)
+
+fun balls(n : int) : List<Ball> {
+  val out : List<Ball> = []
+  for (i in 0 ..< n) { out.add(Ball((i * 7919 % 760) * 1.0, (i * 104729 % 520) * 0.5, (i % 13 - 6) * 0.75)) }
+  return out
+}
+
+fun floats(bs : List<Ball>, rounds : int) : float {
+  var total = 0.0
+  for (r in 0 ..< rounds) {
+    val xs = bs.parallelStream().map { it.x * 0.5 + it.dx }.toList()
+    total += xs[r % xs.size] + xs.sum()
+  }
+  return total
+}
+
+fun ints(bs : List<Ball>, rounds : int) : int {
+  var total = 0
+  for (r in 0 ..< rounds) {
+    val ns = bs.parallelStream().map { it.x.toInt() % 97 }.toList()
+    total += ns[r % ns.size] + ns.sum()
+  }
+  return total
+}
+
+fun bools(bs : List<Ball>, rounds : int) : int {
+  var total = 0
+  for (r in 0 ..< rounds) {
+    val bs2 = bs.parallelStream().map { it.dx < 0.0 }.toList()
+    total += bs2.count { it }
+  }
+  return total
+}
+
+fun main() {
+  val bs = balls(5000)
+  println(floats(bs, 60))  // expect: 56946260.0
+  println(ints(bs, 60))  // expect: 14142945
+  println(bools(bs, 60))  // expect: 138600
+
+  // The list it gives goes on as a list of its type: added to, an item set, copied.
+  val xs = bs.parallelStream().map { it.y }.toList()
+  xs.add(0.25)
+  xs[0] = 2.5
+  val copy = xs.toList()
+  println(xs.size, xs[0], xs[xs.size - 1], copy.sum() == xs.sum(), xs is List<float>)  // expect: 5001 2.5 0.25 true true
+
+  // Of other types: strings, a nullable float, a Number (an int or a float), a value; as before.
+  println(bs.parallelStream().map { "b${it.x.toInt() % 10}" }.toList().take(4))  // expect: ["b0", "b9", "b8", "b7"]
+  val maybe = bs.parallelStream().map { it.dx < 0.0 ? null : it.dx }.toList()
+  println(maybe.count { it == null }, maybe.filterNotNull().sum())  // expect: 2310 6048.75
+  val mixed : List<Number> = bs.parallelStream().map { (it.dx < 0.0 ? it.x.toInt() : it.x) as Number }.toList()
+  println(mixed.count { it is int }, mixed.count { it is float })  // expect: 2310 2690
+  println(bs.parallelStream().map { Ball(it.y, it.x, -it.dx) }.toList()[7])  // expect: Ball(x=211.5, y=713.0, dx=-0.75)
+
+  // Over a list of ints (each piece's results kept apart, then put together on one core).
+  val ns : List<int> = List<int>(3000) { it }
+  val squares = ns.parallelStream().map { it * it }.toList()
+  println(squares.sum(), squares[2999], squares is List<int>)  // expect: 8995500500 8994001 true
+
+  // The others that keep what the cores give: filter, count, any, all, none, sumOf, maxOf, minOf; of an empty list too.
+  val left = bs.parallelStream().filter { it.dx < 0.0 }.toList()
+  println(left.size, left[3], bs.parallelStream().count { it.x > 400.0 })  // expect: 2310 Ball(x=197.0, y=53.5, dx=-2.25) 2362
+  println(bs.parallelStream().any { it.x == 0.0 }, bs.parallelStream().all { it.y >= 0.0 }, bs.parallelStream().none { it.dx > 4.0 })  // expect: true true false
+  println(bs.parallelStream().sumOf { it.x }, bs.parallelStream().sumOf { it.x.toInt() }, bs.parallelStream().maxOf { it.y }, bs.parallelStream().minOf { it.dx })  // expect: 1897860.0 1897860 259.5 -4.5
+  println(bs.parallelStream().maxOf { "b${it.x.toInt()}" }, ns.parallelStream().minOf { 7 - it })  // expect: b99 -2992
+  val noBalls : List<Ball> = []
+  println(noBalls.parallelStream().sumOf { it.x }, noBalls.parallelStream().sumOf { it.x.toInt() }, noBalls.parallelStream().filter { it.x > 1.0 }.toList().size)  // expect: 0.0 0 0
+
+  // An empty list, and a function that throws on one item.
+  val none : List<Ball> = []
+  println(none.parallelStream().map { it.x }.toList().size)  // expect: 0
+  try {
+    bs.parallelStream().map { if (it.x == 0.0) { throw IllegalStateException("x 0") }; it.x }.toList()
+  } catch (e : IllegalStateException) {
+    println("caught", e.message)  // expect: caught x 0
+  }
+}
+
+main()

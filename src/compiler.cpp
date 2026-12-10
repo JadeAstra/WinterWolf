@@ -490,7 +490,7 @@ struct ClassState {
     // class object, and the function the declaration is written in.
     std::unordered_set<std::string> members{};  // fields, methods and properties of each object
     std::unordered_set<std::string> statics{};
-    std::unordered_set<std::string> nestedMade{};  // its nested classes an object is made of by calling the name (0.9.50247)
+    std::unordered_set<std::string> nestedMade{};  // its nested classes an object is made of by calling the name (0.9.50277)
     std::unordered_map<std::string, TypeSpec> fieldTypes{};   // declared types of its fields, static ones included
     std::string storage{};
     std::string qualified{};                    // `Outer.Inner` for a class declared inside another
@@ -3306,7 +3306,7 @@ private:
             if (class_->statics.count(name) != 0) {
                 // An inherited member, or one of a lambda's receiver, comes before a static.
                 int toEnd = -1;
-                if (!typeName_ && (namesFromReceiver() || (side == ClassSide::Instance && class_->hasSuper && !staticPastReceiver(at)))) {  // (a type's name never a member: 0.9.50247, `return t` of a Tracks)
+                if (!typeName_ && (namesFromReceiver() || (side == ClassSide::Instance && class_->hasSuper && !staticPastReceiver(at)))) {  // (a type's name never a member: 0.9.50277, `return t` of a Tracks)
                     emitImplicitOp(Op::TryImplicit, stringConstant(name));
                     toEnd = here();
                     emitI32(0);
@@ -6382,7 +6382,7 @@ private:
             if (!type.typed() || (param.isField && type.id() != kTypeInstance)) continue;
             line_ = param.line;
             // An int, a float or a bool checked where it is, as a function's are (CHECK_LOCAL, M6.5 part 4), a byte given for
-            // an int widened there (0.9.50248: before, pushed, checked and popped, the widened copy dropped; and a call from native
+            // an int widened there (0.9.50277: before, pushed, checked and popped, the widened copy dropped; and a call from native
             // code could not enter the initializer past it: Jade's GridPane.Tracks(nc : int, nr : int)). WW_HEADER_CHECK_PARAM=1:
             // as before.
             static const bool headerCheckParam = std::getenv("WW_HEADER_CHECK_PARAM") != nullptr;
@@ -8606,7 +8606,7 @@ private:
             // Where something may come before the static, it is called as a value instead.
             if (namesFromReceiver() || (side == ClassSide::Instance && class_->hasSuper && !staticPastReceiver(callee))) return false;
             // A nested class's object (`Tracks(nc, nr)`): the class read and called (R_CALL), which native code makes the object of in
-            // place (its plan); INVOKE_OWN on the class's storage it left to the VM (0.9.50247). WW_NESTED_INVOKE=1: invoked, as before.
+            // place (its plan); INVOKE_OWN on the class's storage it left to the VM (0.9.50277). WW_NESTED_INVOKE=1: invoked, as before.
             static const bool nestedInvoke = std::getenv("WW_NESTED_INVOKE") != nullptr;
             if (!nestedInvoke && class_->nestedMade.count(name) != 0) return false;
             emitGet(class_->storage, callee);
