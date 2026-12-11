@@ -1,0 +1,753 @@
+// Lykos's fetch, Headers, Request and Response (J4; the plan's question 3), as the Fetch Standard
+// (fetch.spec.whatwg.org) has them and browsers and Node share, over ww's HttpClient (import
+// Web): each request sent on a thread of its own, its answer taken up on the event loop. data:
+// URLs are read here. Not here yet: bodies as streams (Response.body), Blob and FormData,
+// AbortSignal.
+
+import Lykos.Runtime.*
+import Lykos.Web.*
+import Web.*
+
+// ---- Headers ----
+
+class JsHeaderPair(var name : string, var value : string)
+
+class JsHeaders(proto : JsObject?) : JsObject(proto) {
+  // As they were added, each name in lower case.
+  var list : List<JsHeaderPair> = []
+  // "none", "immutable" (a fetched response's), "request" or "response".
+  var guard = "none"
+
+  override view fun className() : string => "Headers"
+
+  override fun inspected(ctx : JsInspectCtx, recurseTimes : int) : string? {
+    val sorted = jsSortedHeaders(list)
+    if (sorted.isEmpty()) { return "Headers {}" }
+    val parts = sorted.map { (jsIsPlainKeyName(it.name) ? it.name : jsQuote(it.name)) + ": " + jsQuote(it.value) }
+    val one = "Headers { " + parts.join(", ") + " }"
+    if (one.size + ctx.indentationLvl <= ctx.breakLength) { return one }
+    val pad = " ".repeat(ctx.indentationLvl + 2)
+    return "Headers {\n" + parts.map { pad + it }.join(",\n") + "\n" + " ".repeat(ctx.indentationLvl) + "}"
+  }
+
+  fun get(name : string) : string? {
+    var found : StringBuilder? = null
+    for p in list {
+      if (p.name != name) { continue }
+      if (found === null) { found = StringBuilder(p.value) } else { found!!.append(", ").append(p.value) }
+    }
+    return found === null ? null : found!!.toString()
+  }
+
+  fun has(name : string) : bool {
+    for p in list {
+      if (p.name == name) { return true }
+    }
+    return false
+  }
+
+  fun append(name : string, value : string) {
+    list.add(JsHeaderPair(name, value))
+  }
+
+  fun remove(name : string) {
+    list = list.filter { it.name != name }.toList()
+  }
+
+  fun set(name : string, value : string) {
+    val kept : List<JsHeaderPair> = []
+    var done = false
+    for p in list {
+      if (p.name != name) {
+        kept.add(p)
+      } else if (!done) {
+        p.value = value
+        kept.add(p)
+        done = true
+      }
+    }
+    if (!done) { kept.add(JsHeaderPair(name, value)) }
+    list = kept
+  }
+}
+
+// The Standard's "sort and combine": by name, each name's values joined, set-cookie's each alone.
+fun jsSortedHeaders(list : view List<JsHeaderPair>) : List<JsHeaderPair> {
+  val names : List<string> = []
+  for p in list {
+    if (!(p.name in names)) { names.add(p.name) }
+  }
+  names.sort()
+  val out : List<JsHeaderPair> = []
+  for name in names {
+    if (name == "set-cookie") {
+      for p in list {
+        if (p.name == name) { out.add(JsHeaderPair(name, p.value)) }
+      }
+    } else {
+      val values : List<string> = []
+      for p in list {
+        if (p.name == name) { values.add(p.value) }
+      }
+      out.add(JsHeaderPair(name, values.join(", ")))
+    }
+  }
+  return out
+}
+
+fun jsTokenChar(c : char) : bool =>
+  (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or (c >= '0' and c <= '9') or "!#$%&'*+-.^_`|~".contains(c)
+
+fun jsHeaderName(name : string, what : string) : string {
+  var ok = name.size > 0
+  for c in name {
+    if (!jsTokenChar(c)) { ok = false }
+  }
+  if (!ok) { jsThrowType(what + ": \"" + name + "\" is an invalid header name.") }
+  return name.lower()
+}
+
+// A value with the HTTP whitespace at its ends taken off, checked.
+fun jsHeaderValue(value0 : string, what : string) : string {
+  var a = 0
+  var b = value0.size
+  val ws = { c : char -> c == ' ' or c == '\t' or c == '\n' or c == '\r' }
+  while (a < b and ws(value0[a])) { a += 1 }
+  while (b > a and ws(value0[b - 1])) { b -= 1 }
+  val value = value0[a..<b]
+  for c in value {
+    if (c == '\u{0}' or c == '\n' or c == '\r' or c.code > 0xFF) { jsThrowType(what + ": \"" + value0 + "\" is an invalid header value.") }
+  }
+  return value
+}
+
+// A ByteString: each code unit a byte, as WebIDL takes one (a code point above 255 a TypeError).
+fun jsByteString(v : any?) : string => jsToString(v)
+
+// Headers filled from an init: another Headers, pairs, or a record.
+fun jsFillHeaders(h : JsHeaders, init : any?) {
+  if (init === jsUndefined or init === null) {
+    if (init === null) { jsThrowType("Headers constructor: Expected init to be an object.") }
+    return
+  }
+  if (!(init is JsObject)) { jsThrowType("Headers constructor: Expected init to be an object.") }
+  val o = init as JsObject
+  if (o is JsHeaders) {
+    for p in (o as JsHeaders).list { h.append(p.name, p.value) }
+    return
+  }
+  val iter = o.getProp(jsSymIterator, o)
+  if (iter !== jsUndefined and iter !== null) {
+    for pair in jsSpreadList(o) {
+      val items = jsSpreadList(pair)
+      if (items.size != 2) { jsThrowType("Headers constructor: expected name/value pair to be length 2, found " + items.size.toString() + ".") }
+      h.append(jsHeaderName(jsByteString(items[0]), "Headers.append"), jsHeaderValue(jsByteString(items[1]), "Headers.append"))
+    }
+    return
+  }
+  for k in o.ownKeys() {
+    if (!(k is string)) { continue }
+    val d = o.getOwn(k!!)
+    if (d === null or !d!!.enumerable) { continue }
+    h.append(jsHeaderName(k as string, "Headers.append"), jsHeaderValue(jsByteString(o.getProp(k!!, o)), "Headers.append"))
+  }
+}
+
+// ---- Bodies ----
+
+// A body's bytes and the Content-Type it brings, from a BodyInit.
+class JsBodyInit(val bytes : Bytes, val type : string?)
+
+fun jsExtractBody(v : any?) : JsBodyInit {
+  if (v is JsSearchParams) {
+    return JsBodyInit(jsWebBytesOf(jsWebUtf8(jsFormText((v as JsSearchParams).list))), "application/x-www-form-urlencoded;charset=UTF-8")
+  }
+  val source = jsWebBufferSource(v)
+  if (source !== null) {
+    val from = source!![1] as int
+    val to = source!![2] as int
+    val b = Bytes(to - from)
+    jsCopyBytes(source!![0] as Bytes, from, b, 0, to - from)
+    return JsBodyInit(b, null)
+  }
+  return JsBodyInit(jsWebBytesOf(jsWebUtf8(jsToString(v))), "text/plain;charset=UTF-8")
+}
+
+// What Request and Response share: a body, read once.
+class JsBody(proto : JsObject?) : JsObject(proto) {
+  var body : Bytes? = null
+  var used = false
+  val headers : JsHeaders = JsHeaders(jsHeadersProto)
+}
+
+var jsHeadersProto : JsObject? = null
+var jsResponseProto : JsObject? = null
+var jsRequestProto : JsObject? = null
+
+// The body's bytes, taken (a rejection where it was taken before), as a promise of `make(bytes)`.
+fun jsConsumeBody(b : JsBody, make : (Bytes) -> any?) : any? {
+  val cap = JsCapability(JsPromise(jsRealm.promiseProto), null, null)
+  if (b.used) {
+    jsSettleCapability(cap, true, jsMakeError(jsRealm.typeErrorProto, "Body is unusable: Body has already been read"))
+    return cap.promise
+  }
+  if (b.body !== null) { b.used = true }
+  try {
+    jsSettleCapability(cap, false, make(b.body ?: Bytes(0)))
+  } catch (t : Throwable) {
+    jsSettleCapability(cap, true, jsCaught(t))
+  }
+  return cap.promise
+}
+
+fun jsInstallBodyMethods(p : JsObject, me : (any?) -> JsBody) {
+  jsWebMethod(p, "text", 0, { t, a, n -> jsConsumeBody(me(t), { b -> jsBodyText(b) }) })
+  jsWebMethod(p, "json", 0, { t, a, n -> jsConsumeBody(me(t), { b -> jsParseJson(jsBodyText(b)).value }) })
+  jsWebMethod(p, "arrayBuffer", 0, { t, a, n ->
+    jsConsumeBody(me(t), { b ->
+      val buffer = jsNewArrayBuffer(b.size)
+      jsCopyBytes(b, 0, buffer.data!!, 0, b.size)
+      buffer
+    })
+  })
+  jsWebMethod(p, "bytes", 0, { t, a, n ->
+    jsConsumeBody(me(t), { b ->
+      val list : List<int> = []
+      for i in 0..<b.size { list.add(b[i].toInt()) }
+      jsWebUint8Array(list)
+    })
+  })
+  jsWebGetter(p, "bodyUsed", { t, a, n -> me(t).used })
+}
+
+// UTF-8 decode: a BOM dropped, errors U+FFFD.
+fun jsBodyText(b : Bytes) : string {
+  val from = b.size >= 3 and b[0].toInt() == 0xEF and b[1].toInt() == 0xBB and b[2].toInt() == 0xBF ? 3 : 0
+  return jsWebUtf8Text(b, from, b.size)
+}
+
+// ---- Response ----
+
+class JsResponse(proto : JsObject?) : JsBody(proto) {
+  var status = 200
+  var statusText = ""
+  var type = "default"
+  var url = ""
+  var redirected = false
+
+  override view fun className() : string => "Response"
+
+  override fun inspected(ctx : JsInspectCtx, recurseTimes : int) : string? {
+    val pad = " ".repeat(ctx.indentationLvl + 2)
+    ctx.indentationLvl += 2
+    val h = headers.inspected(ctx, recurseTimes + 1)!!
+    ctx.indentationLvl -= 2
+    val fields = ["status: " + status.toString(), "statusText: " + jsQuote(statusText), "headers: " + h,
+      "bodyUsed: " + used.toString(), "ok: " + (status >= 200 and status <= 299).toString(),
+      "redirected: " + redirected.toString(), "type: " + jsQuote(type), "url: " + jsQuote(url)]
+    return "Response {\n" + fields.map { pad + it }.join(",\n") + "\n" + " ".repeat(ctx.indentationLvl) + "}"
+  }
+}
+
+fun jsNullBodyStatus(s : int) : bool => s == 101 or s == 103 or s == 204 or s == 205 or s == 304
+fun jsRedirectStatus(s : int) : bool => s == 301 or s == 302 or s == 303 or s == 307 or s == 308
+
+// The Standard's "initialize a response".
+fun jsInitResponse(r : JsResponse, init : any?, body : JsBodyInit?) {
+  if (init !== jsUndefined and init !== null and !(init is JsObject)) { jsThrowType("Response constructor: Expected init to be an object.") }
+  if (init is JsObject) {
+    val o = init as JsObject
+    val status = o.getProp("status", o)
+    if (status !== jsUndefined) {
+      val s = jsToFloat(jsToNumber(status))
+      if (s.isNaN() or s < 200.0 or s > 599.0 or s != s.floor()) { jsThrowRange("init[\"status\"] must be in the range of 200 to 599, inclusive.") }
+      r.status = s.toInt()
+    }
+    val text = o.getProp("statusText", o)
+    if (text !== jsUndefined) {
+      val st = jsToString(text)
+      for c in st {
+        if (c == '\r' or c == '\n' or c.code > 0xFF) { jsThrowType("Response constructor: Invalid statusText") }
+      }
+      r.statusText = st
+    }
+    val headers = o.getProp("headers", o)
+    if (headers !== jsUndefined) { jsFillHeaders(r.headers, headers) }
+  }
+  if (body !== null) {
+    if (jsNullBodyStatus(r.status)) { jsThrowType("Response constructor: Invalid response status code " + r.status.toString()) }
+    r.body = body!!.bytes
+    if (body!!.type !== null and !r.headers.has("content-type")) { r.headers.append("content-type", body!!.type!!) }
+  }
+}
+
+// ---- Request ----
+
+class JsRequest(proto : JsObject?) : JsBody(proto) {
+  var method = "GET"
+  var url = ""
+  var redirect = "follow"
+  override view fun className() : string => "Request"
+}
+
+val jsForbiddenMethods = ["CONNECT", "TRACE", "TRACK"]
+
+fun jsFailedToParse(input : string) : nothing {
+  val e = jsMakeError(jsRealm.typeErrorProto, "Failed to parse URL from " + input)
+  val cause = jsWebError(jsRealm.typeErrorProto, "Invalid URL", "ERR_INVALID_URL")
+  cause.defineOwn("input", jsDataDesc(input, jsWritable | jsEnumerable | jsConfigurable))
+  e.defineOwn("cause", jsDataDesc(cause, jsWritable | jsConfigurable))
+  throw JsThrown(e)
+}
+
+// The Request constructor's work: from a URL or another Request, and an init.
+fun jsMakeRequest(proto : JsObject, input : any?, init : any?) : JsRequest {
+  val r = JsRequest(proto)
+  if (input is JsRequest) {
+    val from = input as JsRequest
+    if (from.used) { jsThrowType("Cannot construct a Request with a Request object that has already been used.") }
+    r.url = from.url
+    r.method = from.method
+    r.redirect = from.redirect
+    for p in from.headers.list { r.headers.append(p.name, p.value) }
+    r.body = from.body
+  } else {
+    val text = jsWebUsv(input)
+    val record = jsUrlParse(text, null, null, -1)
+    if (record === null) { jsFailedToParse(text) }
+    if (record!!.includesCredentials()) { jsThrowType("Request cannot be constructed from a URL that includes credentials: " + text) }
+    r.url = record!!.href()
+  }
+  if (init !== jsUndefined and init !== null and !(init is JsObject)) { jsThrowType("Request constructor: Expected init to be an object.") }
+  if (init is JsObject) {
+    val o = init as JsObject
+    val method = o.getProp("method", o)
+    if (method !== jsUndefined) {
+      val m = jsByteString(method)
+      var ok = m.size > 0
+      for c in m {
+        if (!jsTokenChar(c)) { ok = false }
+      }
+      if (!ok) { jsThrowType("'" + m + "' is not a valid HTTP method.") }
+      val upper = m.upper()
+      if (upper in jsForbiddenMethods) { jsThrowType("'" + m + "' HTTP method is unsupported.") }
+      r.method = upper in ["DELETE", "GET", "HEAD", "OPTIONS", "POST", "PUT"] ? upper : m
+    }
+    val redirect = o.getProp("redirect", o)
+    if (redirect !== jsUndefined) {
+      val rd = jsToString(redirect)
+      if (!(rd in ["follow", "error", "manual"])) {
+        jsThrowType("Request constructor: " + rd + " is not an accepted type. Expected one of follow, error, manual.")
+      }
+      r.redirect = rd
+    }
+    val headers = o.getProp("headers", o)
+    if (headers !== jsUndefined) {
+      r.headers.list = []
+      jsFillHeaders(r.headers, headers)
+    }
+    val body = o.getProp("body", o)
+    if (body !== jsUndefined and body !== null) {
+      if (r.method == "GET" or r.method == "HEAD") { jsThrowType("Request with GET/HEAD method cannot have body.") }
+      val b = jsExtractBody(body)
+      r.body = b.bytes
+      if (b.type !== null and !r.headers.has("content-type")) { r.headers.append("content-type", b.type!!) }
+    }
+  }
+  return r
+}
+
+// ---- fetch ----
+
+// The client every fetch shares, made the first time (its connections kept for the next).
+var jsFetchClient : HttpClient? = null
+var jsFetchManualClient : HttpClient? = null
+
+fun jsFetchFailed(cause : string) : JsErrorObject {
+  val e = jsMakeError(jsRealm.typeErrorProto, "fetch failed")
+  e.defineOwn("cause", jsDataDesc(jsMakeError(jsRealm.errorProto, cause), jsWritable | jsConfigurable))
+  return e
+}
+
+// The Fetch Standard's data: URL processor: [the MIME type, the body], or null.
+fun jsDataUrl(url : JsUrlRecord) : List<any>? {
+  var input = url.href(true)[5..]
+  val comma = input.indexOf(',')
+  if (comma < 0) { return null }
+  var mime = jsWebTrimAscii(input[0..<comma])
+  val encoded = input[(comma + 1)..]
+  var body = jsUrlPercentDecode(encoded)
+  // ";base64" at the end (spaces before it allowed), any case.
+  var m = mime.size
+  val lower = mime.lower()
+  if (lower.endsWith("base64")) {
+    var k = m - 6
+    while (k > 0 and mime[k - 1] == ' ') { k -= 1 }
+    if (k > 0 and mime[k - 1] == ';') {
+      val sb = StringBuilder()
+      for b in body { sb.append(b.char) }
+      val decoded = jsForgivingBase64(sb.toString())
+      if (decoded === null) { return null }
+      body = decoded!!
+      mime = mime[0..<(k - 1)]
+    }
+  }
+  if (mime.startsWith(";")) { mime = "text/plain" + mime }
+  val parsed = jsParseMime(mime)
+  return [parsed ?: "text/plain;charset=US-ASCII", jsWebBytesOf(body)]
+}
+
+fun jsForgivingBase64(s0 : string) : List<int>? {
+  val sb = StringBuilder()
+  for c in s0 {
+    if (!jsWebAsciiSpace(c)) { sb.append(c) }
+  }
+  var s = sb.toString()
+  if (s.size % 4 == 0) {
+    if (s.endsWith("==")) { s = s[0..<(s.size - 2)] } else if (s.endsWith("=")) { s = s[0..<(s.size - 1)] }
+  }
+  if (s.size % 4 == 1) { return null }
+  val chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+  val out : List<int> = []
+  var bits = 0
+  var count = 0
+  for c in s {
+    val v = chars.indexOf(c)
+    if (v < 0) { return null }
+    bits = (bits << 6) | v
+    count += 6
+    if (count >= 8) {
+      count -= 8
+      out.add((bits >> count) & 255)
+    }
+  }
+  return out
+}
+
+// A MIME type parsed and written back as the MIME Sniffing Standard has it, or null.
+fun jsParseMime(s0 : string) : string? {
+  val s = jsWebTrimAscii(s0)
+  val slash = s.indexOf('/')
+  if (slash <= 0) { return null }
+  val type = s[0..<slash]
+  var end = s.indexOf(';')
+  if (end < 0) { end = s.size }
+  if (end < slash) { return null }
+  val subtype = jsWebTrimAscii(s[(slash + 1)..<end])
+  if (subtype.isEmpty()) { return null }
+  for c in type + subtype {
+    if (!jsTokenChar(c)) { return null }
+  }
+  val sb = StringBuilder(type.lower() + "/" + subtype.lower())
+  val seen : List<string> = []
+  var i = end
+  while (i < s.size) {
+    i += 1
+    while (i < s.size and jsWebAsciiSpace(s[i])) { i += 1 }
+    var nameEnd = i
+    while (nameEnd < s.size and s[nameEnd] != ';' and s[nameEnd] != '=') { nameEnd += 1 }
+    val name = s[i..<nameEnd].lower()
+    i = nameEnd
+    if (i < s.size and s[i] == ';') { continue }
+    if (i >= s.size) { break }
+    i += 1
+    var value = ""
+    if (i < s.size and s[i] == '"') {
+      val v = StringBuilder()
+      i += 1
+      while (i < s.size and s[i] != '"') {
+        if (s[i] == '\\' and i + 1 < s.size) { i += 1 }
+        v.append(s[i])
+        i += 1
+      }
+      value = v.toString()
+      while (i < s.size and s[i] != ';') { i += 1 }
+    } else {
+      var vEnd = i
+      while (vEnd < s.size and s[vEnd] != ';') { vEnd += 1 }
+      value = jsWebTrimAscii(s[i..<vEnd])
+      i = vEnd
+      if (value.isEmpty()) { continue }
+    }
+    var ok = name.size > 0 and !(name in seen)
+    for c in name {
+      if (!jsTokenChar(c)) { ok = false }
+    }
+    if (!ok) { continue }
+    seen.add(name)
+    var token = value.size > 0
+    for c in value {
+      if (!jsTokenChar(c)) { token = false }
+    }
+    sb.append(';').append(name).append('=')
+    if (token) {
+      sb.append(value)
+    } else {
+      sb.append('"').append(value.replace("\\", "\\\\").replace("\"", "\\\"")).append('"')
+    }
+  }
+  return sb.toString()
+}
+
+// What a thread brings back from the network: the response, or the error's message.
+class JsFetched(val response : HttpResponse?, val error : string?)
+
+fun jsFetch(input : any?, init : any?) : any? {
+  val cap = JsCapability(JsPromise(jsRealm.promiseProto), null, null)
+  try {
+    val request = jsMakeRequest(jsRequestProto!!, input, init)
+    val url = jsUrlParse(request.url, null, null, -1)!!
+    val scheme = url.scheme
+    if (scheme == "data") {
+      val data = jsDataUrl(url)
+      if (data === null) {
+        jsSettleCapability(cap, true, jsFetchFailed("failed to fetch the data URL"))
+      } else {
+        val r = JsResponse(jsResponseProto!!)
+        r.type = "basic"
+        r.statusText = "OK"
+        r.url = request.url
+        r.headers.append("content-type", data!![0] as string)
+        r.headers.guard = "immutable"
+        r.body = data!![1] as Bytes
+        jsSettleCapability(cap, false, r)
+      }
+    } else if (scheme == "http" or scheme == "https") {
+      jsFetchNetwork(cap, request)
+    } else if (scheme == "about") {
+      jsSettleCapability(cap, true, jsFetchFailed("about scheme is not supported"))
+    } else if (scheme == "file") {
+      jsSettleCapability(cap, true, jsFetchFailed("not implemented... yet..."))
+    } else {
+      jsSettleCapability(cap, true, jsFetchFailed("URL scheme must be a HTTP(S) scheme"))
+    }
+  } catch (e : SecurityException) {
+    // A safe script's (Script.compile), which reaches no network: a network error, its reason the cause.
+    jsSettleCapability(cap, true, jsFetchFailed(e.message ?: e.toString()))
+  } catch (t : Throwable) {
+    jsSettleCapability(cap, true, jsCaught(t))
+  }
+  return cap.promise
+}
+
+fun jsFetchNetwork(cap : JsCapability, request : JsRequest) {
+  val follow = request.redirect == "follow"
+  if (follow and jsFetchClient === null) { jsFetchClient = HttpClient() }
+  if (!follow and jsFetchManualClient === null) { jsFetchManualClient = HttpClient(followRedirects = false) }
+  val client = follow ? jsFetchClient!! : jsFetchManualClient!!
+  val headers = Headers()
+  for p in request.headers.list { headers.add(p.name, p.value) }
+  val body = request.body
+  val sent = HttpRequest(request.method, request.url, headers, body === null ? null : HttpBody(body!!, null))
+  val asked = request.url
+  val manual = request.redirect
+  thread {
+    var fetched = JsFetched(null, null)
+    try {
+      fetched = JsFetched(client.send(sent), null)
+    } catch (e : Exception) {
+      fetched = JsFetched(null, e.message ?: e.toString())
+    }
+    fetched
+  }.then { fetched ->
+    if (fetched.response === null) {
+      jsSettleCapability(cap, true, jsFetchFailed(fetched.error!!))
+    } else {
+      val got = fetched.response!!
+      if (manual == "error" and jsRedirectStatus(got.status)) {
+        jsSettleCapability(cap, true, jsFetchFailed("unexpected redirect"))
+      } else {
+        val r = JsResponse(jsResponseProto!!)
+        r.type = "basic"
+        r.status = got.status
+        r.statusText = got.reason
+        r.url = got.url === null ? asked : got.url!!.toString()
+        r.redirected = r.url != asked
+        for p in got.headers.pairs { r.headers.append(p.first.lower(), p.second) }
+        r.headers.guard = "immutable"
+        r.body = got.body
+        jsSettleCapability(cap, false, r)
+      }
+    }
+  }
+}
+
+// ---- The classes ----
+
+var jsFetchInstalled = false
+
+fun jsFetchInstall() {
+  if (jsFetchInstalled) { return }
+  jsFetchInstalled = true
+  jsWebInstall()
+  val r = jsRealm
+
+  val hp = JsObject(r.objectProto)
+  jsHeadersProto = hp
+  jsWebConstructor(r, "Headers", 0, hp, { t, a, n ->
+    if (n === jsUndefined) { jsThrowType("Class constructor Headers cannot be invoked without 'new'") }
+    val h = JsHeaders(jsProtoFrom(n, hp))
+    jsFillHeaders(h, jsArg(a, 0))
+    h
+  })
+  val me = { t : any? -> t is JsHeaders ? t as JsHeaders : jsWebIllegal("Headers") }
+  val mutable = { h : JsHeaders -> if (h.guard == "immutable") { jsThrowType("immutable") } }
+  jsWebMethod(hp, "append", 2, { t, a, n ->
+    val h = me(t)
+    val name = jsHeaderName(jsByteString(jsArg(a, 0)), "Headers.append")
+    val value = jsHeaderValue(jsByteString(jsArg(a, 1)), "Headers.append")
+    mutable(h)
+    h.append(name, value)
+    jsUndefined
+  })
+  jsWebMethod(hp, "delete", 1, { t, a, n ->
+    val h = me(t)
+    val name = jsHeaderName(jsByteString(jsArg(a, 0)), "Headers.delete")
+    mutable(h)
+    h.remove(name)
+    jsUndefined
+  })
+  jsWebMethod(hp, "get", 1, { t, a, n -> me(t).get(jsHeaderName(jsByteString(jsArg(a, 0)), "Headers.get")) })
+  jsWebMethod(hp, "getSetCookie", 0, { t, a, n ->
+    val out : List<any?> = []
+    for p in me(t).list {
+      if (p.name == "set-cookie") { out.add(p.value) }
+    }
+    jsNewArray(out)
+  })
+  jsWebMethod(hp, "has", 1, { t, a, n -> me(t).has(jsHeaderName(jsByteString(jsArg(a, 0)), "Headers.has")) })
+  jsWebMethod(hp, "set", 2, { t, a, n ->
+    val h = me(t)
+    val name = jsHeaderName(jsByteString(jsArg(a, 0)), "Headers.set")
+    val value = jsHeaderValue(jsByteString(jsArg(a, 1)), "Headers.set")
+    mutable(h)
+    h.set(name, value)
+    jsUndefined
+  })
+  jsWebMethod(hp, "forEach", 1, { t, a, n ->
+    val h = me(t)
+    val f = jsArg(a, 0)
+    if (!jsIsCallable(f)) { jsThrowType("Headers.forEach: Expected callbackFn to be a function.") }
+    for p in jsSortedHeaders(h.list) { jsCall(f, jsArg(a, 1), [p.value, p.name, h]) }
+    jsUndefined
+  })
+  val itp = JsObject(r.iteratorProto)
+  val iterate = { h : JsHeaders, kind : int ->
+    val items : List<any?> = []
+    for p in jsSortedHeaders(h.list) { items.add(kind == 0 ? p.name : kind == 1 ? p.value : jsNewArray([p.name, p.value])) }
+    var at = 0
+    val it = JsObject(itp)
+    it.defineOwn("next", jsDataDesc(jsBuiltin("next", 0, { t2, a2, n2 ->
+      if (at >= items.size) {
+        jsIterResult(jsUndefined, true)
+      } else {
+        at += 1
+        jsIterResult(items[at - 1], false)
+      }
+    }), jsWritable | jsConfigurable))
+    it
+  }
+  val entries = jsWebMethod(hp, "entries", 0, { t, a, n -> iterate(me(t), 2) })
+  jsWebMethod(hp, "keys", 0, { t, a, n -> iterate(me(t), 0) })
+  jsWebMethod(hp, "values", 0, { t, a, n -> iterate(me(t), 1) })
+  hp.defineOwn(jsSymIterator, jsDataDesc(entries, jsWritable | jsConfigurable))
+  hp.defineOwn(jsSymToStringTag, jsDataDesc("Headers", jsConfigurable))
+  itp.defineOwn(jsSymToStringTag, jsDataDesc("Headers Iterator", jsConfigurable))
+
+  // Response.
+  val rp = JsObject(r.objectProto)
+  jsResponseProto = rp
+  val rctor = jsWebConstructor(r, "Response", 0, rp, { t, a, n ->
+    if (n === jsUndefined) { jsThrowType("Class constructor Response cannot be invoked without 'new'") }
+    val resp = JsResponse(jsProtoFrom(n, rp))
+    val body = jsArg(a, 0)
+    jsInitResponse(resp, jsArg(a, 1), body === jsUndefined or body === null ? null : jsExtractBody(body))
+    resp
+  })
+  val res = { t : any? -> t is JsResponse ? t as JsResponse : jsWebIllegal("Response") }
+  jsWebMethod(rctor, "error", 0, { t, a, n ->
+    val resp = JsResponse(rp)
+    resp.type = "error"
+    resp.status = 0
+    resp.headers.guard = "immutable"
+    resp
+  })
+  jsWebMethod(rctor, "json", 1, { t, a, n ->
+    val text = jsJsonText(jsArg(a, 0))
+    if (text === null) { jsThrowType("Value is not JSON serializable") }
+    val resp = JsResponse(rp)
+    jsInitResponse(resp, jsArg(a, 1), JsBodyInit(jsWebBytesOf(jsWebUtf8(text!!)), "application/json"))
+    resp
+  })
+  jsWebMethod(rctor, "redirect", 1, { t, a, n ->
+    val target = jsWebUsv(jsArg(a, 0))
+    val record = jsUrlParse(target, null, null, -1)
+    if (record === null) { jsFailedToParse(target) }
+    val status = jsArg(a, 1) === jsUndefined ? 302 : jsToFloat(jsToNumber(jsArg(a, 1))).toInt()
+    if (!jsRedirectStatus(status)) { jsThrowRange("Invalid status code " + status.toString()) }
+    val resp = JsResponse(rp)
+    resp.status = status
+    resp.headers.append("location", record!!.href())
+    resp.headers.guard = "immutable"
+    resp
+  })
+  jsWebGetter(rp, "type", { t, a, n -> res(t).type })
+  jsWebGetter(rp, "url", { t, a, n -> res(t).url })
+  jsWebGetter(rp, "redirected", { t, a, n -> res(t).redirected })
+  jsWebGetter(rp, "status", { t, a, n -> jsNum(res(t).status.toFloat()) })
+  jsWebGetter(rp, "ok", { t, a, n -> res(t).status >= 200 and res(t).status <= 299 })
+  jsWebGetter(rp, "statusText", { t, a, n -> res(t).statusText })
+  jsWebGetter(rp, "headers", { t, a, n -> res(t).headers })
+  jsInstallBodyMethods(rp, { t -> res(t) })
+  jsWebMethod(rp, "clone", 0, { t, a, n ->
+    val from = res(t)
+    if (from.used) { jsThrowType("Response.clone: Body has already been consumed.") }
+    val c = JsResponse(rp)
+    c.status = from.status
+    c.statusText = from.statusText
+    c.type = from.type
+    c.url = from.url
+    c.redirected = from.redirected
+    for p in from.headers.list { c.headers.append(p.name, p.value) }
+    c.headers.guard = from.headers.guard
+    c.body = from.body
+    c
+  })
+  rp.defineOwn(jsSymToStringTag, jsDataDesc("Response", jsConfigurable))
+
+  // Request.
+  val qp = JsObject(r.objectProto)
+  jsRequestProto = qp
+  jsWebConstructor(r, "Request", 1, qp, { t, a, n ->
+    if (n === jsUndefined) { jsThrowType("Class constructor Request cannot be invoked without 'new'") }
+    if (a.isEmpty()) { jsThrowType("Request constructor: 1 argument required, but only 0 present.") }
+    jsMakeRequest(jsProtoFrom(n, qp), jsArg(a, 0), jsArg(a, 1))
+  })
+  val req = { t : any? -> t is JsRequest ? t as JsRequest : jsWebIllegal("Request") }
+  jsWebGetter(qp, "method", { t, a, n -> req(t).method })
+  jsWebGetter(qp, "url", { t, a, n -> req(t).url })
+  jsWebGetter(qp, "headers", { t, a, n -> req(t).headers })
+  jsWebGetter(qp, "redirect", { t, a, n -> req(t).redirect })
+  jsWebGetter(qp, "credentials", { t, a, n ->
+    req(t)
+    "same-origin"
+  })
+  jsWebGetter(qp, "mode", { t, a, n ->
+    req(t)
+    "cors"
+  })
+  jsWebGetter(qp, "cache", { t, a, n ->
+    req(t)
+    "default"
+  })
+  jsInstallBodyMethods(qp, { t -> req(t) })
+  jsWebMethod(qp, "clone", 0, { t, a, n ->
+    val from = req(t)
+    if (from.used) { jsThrowType("Request.clone: Body has already been consumed.") }
+    jsMakeRequest(qp, from, jsUndefined)
+  })
+  qp.defineOwn(jsSymToStringTag, jsDataDesc("Request", jsConfigurable))
+
+  jsWebMethod(r.global, "fetch", 1, { t, a, n -> jsFetch(jsArg(a, 0), jsArg(a, 1)) })
+  r.global.defineOwn("fetch", jsDataDesc(r.global.getProp("fetch", r.global), jsWritable | jsConfigurable))
+}

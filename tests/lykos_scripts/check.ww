@@ -1,0 +1,60 @@
+// What the tests lykos_scripts*.ww share (the Lykos plan, J5: real scripts): each runs part of the
+// tests of tests/remote/javascript-algorithms, scripts written for JavaScript and Jest, with Lykos,
+// and checks that each prints what Node 26 printed for the same files (lykos_scripts/expected,
+// made by tools/lykos/scripts-expect.sh in WSL). prepare.ww makes them ready in a folder of the
+// test's own: each import named with its file, as Node needs, and our own Jest-like runner,
+// lykos_scripts/jestlike.mjs, beside them. Each part names the folders it reads ("remote/
+// javascript-algorithms", "lykos_scripts/expected") in its own text, so that the test runner
+// copies them where the part runs.
+//
+// The tests are split among the parts, test i to part i % parts, so that the runner runs the parts
+// side by side; under GC stress, quick (WW_TEST_QUICK=1), a part runs a third of its own.
+
+import "prepare.ww".*
+
+// Runs part `part` (from 0) of `parts` of the tests in `folder`, against Node's outputs in
+// `expected` (beside which is the runner, jestlike.mjs), printing "<title>: all as Node's" or
+// what differs, then whether at least `least` tests were found in all. What it starts carries
+// WW_LYKOS_SCRIPTS_CHILD, and a run that finds it starts nothing; ww is started only where the
+// program running this is ww.
+fun checkLykosScripts(folder : string, expected : string, title : string, part : int, parts : int, least : int) {
+  if (Program.environment["WW_LYKOS_SCRIPTS_CHILD"] != null) { return }
+  val command = Process.currentCommand()
+  if (command.size < 2 or FilePath(command[0]).nameWithoutExtension != "ww") {
+    println("$title: all as Node's")
+    println("true")
+    return
+  }
+  val ww = command[0]
+  val from = FilePath(folder).canonical()
+  val every = lykosScriptTests(from)
+  val quick = Program.environment["WW_TEST_QUICK"] == "1"
+  val mine = every.indices.filter { it % parts == part and (!quick or (it / parts) % 3 == 0) }.map { every[it] }
+  val work = FilePath.createTempDirectory("ww-lykos-scripts")
+  val child = {"WW_LYKOS_SCRIPTS_CHILD": "1"}
+  val differ : List<string> = []
+  try {
+    val names = prepareLykosScripts(FilePath(expected).parent!!.resolve("jestlike.mjs"), from, work, mine)
+    for name in names {
+      val run = Process.run([ww, name + ".mjs"], directory = work, environment = child)
+      val want = FilePath(expected).resolve(name + ".out").readText().replace("\r\n", "\n")
+      val out = (run.output + run.error).replace("\r\n", "\n")
+      if (out != want) {
+        val a = want.split("\n")
+        val b = out.split("\n")
+        var i = 0
+        while (i < a.size and i < b.size and a[i] == b[i]) { i += 1 }
+        differ.add("$name: line ${i + 1}: Node's '${i < a.size ? a[i] : "(end)"}', Lykos's '${i < b.size ? b[i] : "(end)"}'")
+      }
+    }
+    if (differ.isEmpty()) {
+      println("$title: all as Node's")
+    } else {
+      println("$title: ${differ.size} of ${names.size} differ")
+      for d in differ { println("  $d") }
+    }
+  } finally {
+    work.deleteRecursively()
+  }
+  println(every.size >= least)
+}

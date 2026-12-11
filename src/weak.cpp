@@ -1,4 +1,4 @@
-// Weak references and cleaners (WeakReference and Cleaner in src/std/weak.ww; JSnip's WeakRef and
+// Weak references and cleaners (WeakReference and Cleaner in src/std/weak.ww; Lykos's WeakRef and
 // FinalizationRegistry are made on them): what the collector does not count as keeping a value
 // alive. Both are tables of the VM's own, looked at once marking is over (VM::sweepWeak, from
 // collectGarbage): a WeakReference whose value nothing else reached is cleared; a Cleaner's job

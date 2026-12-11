@@ -65,8 +65,8 @@ and `isOptional`: the types are kept for a public function declared at the top o
 for a name's forms, and are null for others (a lambda's, a private function's); a function not
 written in WinterWolf gives null. `callFunction(f, args)` calls one with its arguments in a
 list, and `asClass(x)` gives the class a value is when the value is a class itself (`Point`
-handed on as a value), null for anything else. JSnip's imports of WinterWolf code are made of
-them (docs/jsnip.md).
+handed on as a value), null for anything else. Lykos's imports of WinterWolf code are made of
+them (docs/lykos.md).
 
 ```ww
 fun scale(x : float, times : int = 2) : float => x * times

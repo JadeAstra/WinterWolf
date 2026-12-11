@@ -2593,7 +2593,7 @@ private:
     }
 
     // Its parameters' types as written, for choosing a form (markForm) and for parametersOf, which
-    // code that calls a function it was handed reads (JSnip's import from a WinterWolf library, J4).
+    // code that calls a function it was handed reads (Lykos's import from a WinterWolf library, J4).
     void markTypes(FunctionProto& proto, const FunctionDecl& fn) {
         for (size_t i = 0; i < fn.params.size(); i++) {
             TypeSpec type = i < fn.paramTypes.size() ? resolveType(fn.paramTypes[i]) : TypeSpec{};
@@ -2924,7 +2924,7 @@ public:
         // What an inline function's body sees (D59), as hoistImports notes it for a file compiled:
         // without it, an inline function of a unit put back, copied into a file compiled now,
         // found none of its own file's imports and made each name it uses from them a global of
-        // its own folder that nothing defines (2026-12-11: JSnip.Web's jsWebInstall, inlined into
+        // its own folder that nothing defines (2026-12-11: Lykos.Web's jsWebInstall, inlined into
         // a program that was not the first to compile it, "undefined variable 'jsStartRealm'").
         session_.fileImports_[fileKey_] = importsNow();
         for (const StmtPtr& stmt : statements) {
@@ -8225,12 +8225,12 @@ private:
         }
     }
 
-    // What a lambda's calls are called in a trace: in JSnip's code (a script's file, or code its
-    // eval made, "eval at ..."), its label, which names the script's function (lib/JSnip's
+    // What a lambda's calls are called in a trace: in Lykos's code (a script's file, or code its
+    // eval made, "eval at ..."), its label, which names the script's function (lib/Lykos's
     // jsFrameName reads it); elsewhere its name as before (Snippy's tracebacks name theirs).
     std::string lambdaName(const FunctionDecl& fn) const {
         if (!fn.isLambda || fn.label.empty()) return fn.name;
-        return isJsnipPath(file_) || file_.rfind("eval at ", 0) == 0 ? fn.label : fn.name;
+        return isLykosPath(file_) || file_.rfind("eval at ", 0) == 0 ? fn.label : fn.name;
     }
 
     // An anonymous object: the class is made the first time and kept in a global of the file's
@@ -9674,8 +9674,8 @@ void CompilerSession::compileAgain(const Program& from) {
             break;
         }
     for (const Program::Source& source : from.compiledFrom)
-        if (isJsnipPath(source.key)) {
-            loadJsnipTranslator();
+        if (isLykosPath(source.key)) {
+            loadLykosTranslator();
             break;
         }
     for (const Program::Source& source : from.compiledFrom)
@@ -10488,17 +10488,17 @@ std::vector<StmtPtr>* CompilerSession::parseFile(const std::string& key, const s
                 if (fileStamp(file, t.size, t.time)) sourcesRead_.push_back(std::move(t));
             }
         }
-    } else if (isJsnipPath(path) && carriedFile(path) != nullptr) {
-        // A built program's own JSnip file, carried as it was made into WinterWolf (below) and
+    } else if (isLykosPath(path) && carriedFile(path) != nullptr) {
+        // A built program's own Lykos file, carried as it was made into WinterWolf (below) and
         // compiled again as it is: the translator looks on the disk for the files it names, which
         // may not be there where the program runs (2026-12-11: a module with eval, built, then run
         // without its sources: "not the one running", its imports translated as missing).
-    } else if (isJsnipPath(path)) {
-        source = translateJsnip(path, name, source, key == mainKey_);
+    } else if (isLykosPath(path)) {
+        source = translateLykos(path, name, source, key == mainKey_);
         rawSources_.back().text = source;
-        if (!jsnipTranslatorRead_) {
-            jsnipTranslatorRead_ = true;
-            for (const std::string& file : jsnipTranslatorFiles()) {
+        if (!lykosTranslatorRead_) {
+            lykosTranslatorRead_ = true;
+            for (const std::string& file : lykosTranslatorFiles()) {
                 std::string text;
                 if (!readFile(file, text)) continue;
                 SourceRead t{file, textHash(text)};
@@ -10769,7 +10769,7 @@ void CompilerSession::gather(const std::string& key, const std::string& name, co
 void CompilerSession::prefetch(const std::vector<std::pair<std::string, std::string>>& files) {
     std::vector<std::pair<std::string, std::string>> todo;
     for (const auto& [key, name] : files)
-        if (parsed_.count(key) == 0 && prefetched_.count(key) == 0 && !isSnippyPath(key) && !isJsnipPath(key) && !isTemplatePath(key)) {  // one translator, in order
+        if (parsed_.count(key) == 0 && prefetched_.count(key) == 0 && !isSnippyPath(key) && !isLykosPath(key) && !isTemplatePath(key)) {  // one translator, in order
             prefetched_[key];
             todo.emplace_back(key, name);
         }
@@ -11040,7 +11040,7 @@ std::string contractProxies(const std::vector<StmtPtr>& statements) {
 // name (`declared`), and the contract's own otherwise.
 std::string contractGives(const std::vector<StmtPtr>& statements, const std::string& gives, std::string& why,
                           const std::function<bool(const std::string&)>& declared, int language) {
-    const bool snippy = language == kLanguageSnippy, jsnip = language == kLanguageJsnip;
+    const bool snippy = language == kLanguageSnippy, lykos = language == kLanguageLykos;
     const auto interfaces = contractInterfaces(statements);
     auto found = interfaces.find(gives);
     if (found == interfaces.end()) {
@@ -11072,8 +11072,8 @@ std::string contractGives(const std::vector<StmtPtr>& statements, const std::str
                        (unit ? " { " + call + " }\n" : " => " + call + " as " + castSource(m->returnType) + "\n");
             checkNames += std::string(checkNames.empty() ? "" : ", ") + "\"" + m->name + "\"";
             checkCounts += std::string(checkCounts.empty() ? "" : ", ") + std::to_string(m->params.size());
-        } else if (jsnip) {
-            // A JSnip script's (J4): its functions are __js_name, what they give as the member's
+        } else if (lykos) {
+            // A Lykos script's (J4): its functions are __js_name, what they give as the member's
             // type takes it (a whole number where a float is asked, Runtime/ScriptEdge.ww's jsWwAs).
             const std::string call = "__js_" + m->name + "(" + argumentsSource(*m) + ")";
             helpers += "internal fun " + tps + helper + parametersSource(*m) + result +
@@ -11084,11 +11084,11 @@ std::string contractGives(const std::vector<StmtPtr>& statements, const std::str
         }
         object += "  override fun " + tps + m->name + parametersSource(*m) + result + " => " + helper + "(" + argumentsSource(*m) + ")\n";
     }
-    if ((snippy || jsnip) && !properties.empty()) {
-        why = std::string(snippy ? "a Snippy" : "a JSnip") + " script cannot give " + gives + ", which has a property (" + properties[0]->name + ")";
+    if ((snippy || lykos) && !properties.empty()) {
+        why = std::string(snippy ? "a Snippy" : "a Lykos") + " script cannot give " + gives + ", which has a property (" + properties[0]->name + ")";
         return "";
     }
-    if (jsnip) return "import JSnip.Runtime.*\n" + helpers + object + "}\n";
+    if (lykos) return "import Lykos.Runtime.*\n" + helpers + object + "}\n";
     if (snippy)
         return "import Snippy.Runtime.*\n" + helpers + object + "}\npyScriptCheckGives(__pymodule(), \"" + gives + "\", [" + checkNames +
                "], [" + checkCounts + "])\n";
@@ -11221,7 +11221,7 @@ int CompilerSession::compileScript(const std::string& source, const std::string&
                                    const std::string& contractName, const std::string& api, const std::string& gives,
                                    std::vector<int>& modules, std::unordered_map<std::string, int>* contractSlots,
                                    int language) {
-    const bool snippy = language == kLanguageSnippy, jsnip = language == kLanguageJsnip;
+    const bool snippy = language == kLanguageSnippy, lykos = language == kLanguageLykos;
     forgetPaths();
     UsingProvided providing(providedSources, baseDirectory);
     // What the script imports (a library, a folder of its own) is put back from the units ww keeps
@@ -11273,7 +11273,7 @@ int CompilerSession::compileScript(const std::string& source, const std::string&
         // Snippy's source made into WinterWolf's first, seeing its api and its contract's classes
         // as globals; the script's own unit gives its last expression (RunningScript.value).
         std::string exposed = providedNames();
-        if (snippy || jsnip) {
+        if (snippy || lykos) {
             for (const std::string& n : contractNames)
                 if (n.rfind("__", 0) != 0) exposed += (exposed.empty() ? "" : ";") + std::string(n == "api" ? "v:" : "c:") + n;
         }
@@ -11281,10 +11281,10 @@ int CompilerSession::compileScript(const std::string& source, const std::string&
             const std::string hooks = snippyHooks(hostModules, statementHook);
             if (!hooks.empty()) exposed += (exposed.empty() ? "" : ";") + hooks;
         }
-        if (jsnip && (!hostModules.empty() || statementHook))
-            throw CompileError(name, 1, 1, "a JSnip script takes no modules of the host's and no onStatement yet");
+        if (lykos && (!hostModules.empty() || statementHook))
+            throw CompileError(name, 1, 1, "a Lykos script takes no modules of the host's and no onStatement yet");
         const std::string text = snippy ? translateSnippy(name, name, source, false, true, exposed)
-                                 : jsnip ? translateJsnipScript(name, source, exposed) : source;
+                                 : lykos ? translateLykosScript(name, source, exposed) : source;
         lastValue_ = true;
         hookingUnit_ = statementHook && language == kLanguageWinterWolf;
         try {
@@ -11299,7 +11299,7 @@ int CompilerSession::compileScript(const std::string& source, const std::string&
         if (contract != nullptr && !gives.empty()) {
             // Each member it gives, written in the script: a name missing is told as such, before the
             // object that calls them is checked against the interface.
-            const std::string prefix = snippy ? "__py_" : jsnip ? "__js_" : "";
+            const std::string prefix = snippy ? "__py_" : lykos ? "__js_" : "";
             for (const std::string& member : contractGivesNames(*contract, gives))
                 if (auto found = ns->names.find(prefix + member); found == ns->names.end() || !found->second.declared)
                     throw CompileError(name, 1, 1, "the script gives " + gives + ", whose " + member + " it does not declare");
@@ -11329,7 +11329,7 @@ int CompilerSession::compileScript(const std::string& source, const std::string&
 int CompilerSession::compileHere(const std::string& source, const std::string& name, const std::string& baseDirectory,
                                  std::unordered_map<std::string, int>& names, const std::string& contractName,
                                  const std::string& api, const std::string& gives, std::vector<int>& modules, int language) {
-    const bool snippy = language == kLanguageSnippy, jsnip = language == kLanguageJsnip;
+    const bool snippy = language == kLanguageSnippy, lykos = language == kLanguageLykos;
     UsingCarried using_(carried_);
     forgetPaths();
     UsingProvided providing(providedSources, baseDirectory);
@@ -11379,7 +11379,7 @@ int CompilerSession::compileHere(const std::string& source, const std::string& n
             unit(hooksUnit("__hereModulesGiven", "__hereHookGiven"), name + " (the host's)", "<here hooks>" + name + suffix, false);
         // A Snippy one sees its api and the contract's classes as globals.
         std::string exposed = providedNames();
-        if ((snippy || jsnip) && contract != nullptr) {
+        if ((snippy || lykos) && contract != nullptr) {
             if (!api.empty()) exposed += std::string(exposed.empty() ? "" : ";") + "v:api";
             if (const std::vector<StmtPtr>* declared = statementsOf(contract->file))
                 for (const StmtPtr& st : *declared)
@@ -11393,10 +11393,10 @@ int CompilerSession::compileHere(const std::string& source, const std::string& n
         // Code a Snippy program compiles (exec, eval, compile) is named as written, its unit's
         // source marked as Snippy's for tracebacks ("<string>" + "\x01.py": Runtime/Exc.ww).
         const std::string unitName = snippy && !snippyCodeMode.empty() ? name + "\x01.py" : name;
-        if (jsnip && (!hostModules.empty() || statementHook))
-            throw CompileError(name, 1, 1, "JSnip code takes no modules of the host's and no onStatement yet");
+        if (lykos && (!hostModules.empty() || statementHook))
+            throw CompileError(name, 1, 1, "Lykos code takes no modules of the host's and no onStatement yet");
         const std::string text = snippy ? translateSnippy(name, name, source, false, true, exposed)
-                                 : jsnip ? translateJsnipScript(name, source, exposed) : source;
+                                 : lykos ? translateLykosScript(name, source, exposed) : source;
         lastValue_ = true;
         hookingUnit_ = statementHook && language == kLanguageWinterWolf;
         try {
@@ -11411,7 +11411,7 @@ int CompilerSession::compileHere(const std::string& source, const std::string& n
         if (contract != nullptr && !gives.empty()) {
             const std::vector<StmtPtr>* declared = statementsOf(contract->file);
             if (declared == nullptr) throw CompileError(name, 1, 1, "the contract " + contractName + " cannot be read again");
-            const std::string prefix = snippy ? "__py_" : jsnip ? "__js_" : "";
+            const std::string prefix = snippy ? "__py_" : lykos ? "__js_" : "";
             for (const std::string& member : contractGivesNames(*declared, gives))
                 if (auto found = ns->names.find(prefix + member); found == ns->names.end() || !found->second.declared)
                     throw CompileError(name, 1, 1, "the code gives " + gives + ", whose " + member + " it does not declare");

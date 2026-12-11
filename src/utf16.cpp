@@ -1,4 +1,4 @@
-// A string's UTF-16 positions, as JavaScript and Java count them (for JSnip, and for anything
+// A string's UTF-16 positions, as JavaScript and Java count them (for Lykos, and for anything
 // that talks to them): a character past U+FFFF is two units, a pair of surrogates; one that
 // keeps a lone surrogate (src/std/string.ww, U+10F800 and up) is one, that surrogate. A string
 // held at one or two bytes a character has nothing past U+FFFF, so its UTF-16 positions are its

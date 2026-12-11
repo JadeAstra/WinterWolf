@@ -32,7 +32,7 @@ enum Flags : uint32_t {
     // CPython numbers them) go in the bits from kSnippyFlagsShift up; the ones above are not used.
     kSnippy = 128,
     kSnippyBytes = 256,  // with kSnippy, a bytes pattern (each character a byte): ASCII's classes, no \u, \U or \N
-    // ECMAScript's syntax and meaning (JSnip's RegExp, regex_ecma.inc): kCaseInsensitive,
+    // ECMAScript's syntax and meaning (Lykos's RegExp, regex_ecma.inc): kCaseInsensitive,
     // kMultiline and kDotAll for its i, m and s; kEcmaUnicode for u or v, kEcmaSets for v. The
     // text is matched as UTF-16's units without u or v (each character past U+FFFF as its two
     // surrogates, kept as a string keeps a lone one), so that positions are UTF-16's.

@@ -31,7 +31,7 @@ and again when that list changes; `--check` only says what is missing. The test 
 once, naming it, while any is missing. The Unicode Character Database files `tools/unicode`
 makes WinterWolf's Unicode tables from are fetched into `tests/remote` too, and so is test262,
 ECMAScript's conformance suite (about 90 MB more, one archive), which no suite test reads:
-`tools/jsnip/test262.ww` measures JSnip's reader on it, against reference results made as
+`tools/lykos/test262.ww` measures Lykos's reader on it, against reference results made as
 `tests/remote/README.md` says.
 
 Windows (Jade, on a Wayland desktop) and `ww build --exe` work there too. A test of something only

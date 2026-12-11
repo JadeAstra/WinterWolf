@@ -33,20 +33,20 @@ std::vector<std::string> snippyTranslatorFiles();
 // Snippy's translator loaded now, if it is not yet: before a program is compiled again from the
 // sources it carries (Compiler.compile, exec), whose reads see only those, not the translator's.
 void loadSnippyTranslator();
-// JSnip files (.js, .mjs, .cjs, .jsnip), JSnip a JavaScript-like language, made into WinterWolf
-// source as they are read (jsnip.cpp), as Snippy's are; the lines of what they are made into
+// Lykos files (.js, .mjs, .cjs, .lykos), Lykos a JavaScript-like language, made into WinterWolf
+// source as they are read (lykos.cpp), as Snippy's are; the lines of what they are made into
 // carry line marks (lexer.cpp), so that errors and traces name the script's own lines.
-bool isJsnipPath(const std::string& path);
-std::string translateJsnip(const std::string& path, const std::string& name, const std::string& source, bool main);
-// A JSnip script's (Script.compile, a ScriptVM, Compiler.compile; the JSnip plan, J4): `exposed`
+bool isLykosPath(const std::string& path);
+std::string translateLykos(const std::string& path, const std::string& name, const std::string& source, bool main);
+// A Lykos script's (Script.compile, a ScriptVM, Compiler.compile; the Lykos plan, J4): `exposed`
 // what it sees of WinterWolf's, as Snippy's (translateSnippy).
-std::string translateJsnipScript(const std::string& name, const std::string& source, const std::string& exposed);
+std::string translateLykosScript(const std::string& name, const std::string& source, const std::string& exposed);
 // The language of a script's or compiled code's source (Script.compile's `language`, std's
-// __languageOf): WinterWolf's, Snippy's or JSnip's.
-constexpr int kLanguageWinterWolf = 0, kLanguageSnippy = 1, kLanguageJsnip = 2;
-// The files of JSnip's translator (lib/JSnip, its Translator folder).
-std::vector<std::string> jsnipTranslatorFiles();
-void loadJsnipTranslator();
+// __languageOf): WinterWolf's, Snippy's or Lykos's.
+constexpr int kLanguageWinterWolf = 0, kLanguageSnippy = 1, kLanguageLykos = 2;
+// The files of Lykos's translator (lib/Lykos, its Translator folder).
+std::vector<std::string> lykosTranslatorFiles();
+void loadLykosTranslator();
 // Page templates (Name.ww.html), made into WinterWolf source as they are read (templates.cpp, the
 // templates plan): the source, its columns' places in the template set for errors (lexer.h).
 bool isTemplatePath(const std::string& path);
@@ -234,7 +234,7 @@ public:
     // themselves, imported, `api` the program's object (__hereApi), and with `gives` its functions
     // made an object of that interface (__scriptGives). `modules` gets each module to run, in
     // order; `names` the global slot of each name it declares. The code's own module gives its last
-    // expression. `language` is the source's (kLanguageSnippy, kLanguageJsnip).
+    // expression. `language` is the source's (kLanguageSnippy, kLanguageLykos).
     int compileHere(const std::string& source, const std::string& name, const std::string& baseDirectory,
                     std::unordered_map<std::string, int>& names, const std::string& contractName, const std::string& api,
                     const std::string& gives, std::vector<int>& modules, int language);
@@ -297,7 +297,7 @@ private:
     std::vector<std::unique_ptr<std::vector<StmtPtr>>> sources_;
     std::vector<SourceRead> sourcesRead_;
     bool snippyTranslatorRead_ = false;  // the translator's files are among sourcesRead_
-    bool jsnipTranslatorRead_ = false;   // JSnip's translator's, as Snippy's
+    bool lykosTranslatorRead_ = false;   // Lykos's translator's, as Snippy's
     bool templateTranslatorRead_ = false;  // the same for the templates' translator
     std::vector<Program::Source> rawSources_;  // each file's text as read, for keepSourcesIn
     bool reusingUnits_ = true;                 // false in compileAgain

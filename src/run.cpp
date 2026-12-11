@@ -409,7 +409,7 @@ int startExecutable(int argc, char** argv, int (*command)(const std::vector<std:
     // The native-code builder stopped here, before exit() holds the C runtime's lock: a build
     // under way may need that lock (its thread's first use of a function's static registers the
     // static's destructor), and the builder's own handler among exit()'s waits for that build.
-    // ww hung at its end, idle, as a long JSnip translation's builds were under way (2026-12-10).
+    // ww hung at its end, idle, as a long Lykos translation's builds were under way (2026-12-10).
     stopNativeBuilds();
     std::cout.flush();
     return code;

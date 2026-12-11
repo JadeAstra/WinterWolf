@@ -1,0 +1,352 @@
+// Lykos's syntax tree, in the shape the ESTree specification gives (the shape JavaScript's own
+// tools share, acorn's among them): a class for each kind of node, named as ESTree names it with
+// Js before, its fields named as ESTree's are. Each node knows where it is in the source.
+
+abstract class JsNode {
+  // Where it starts and ends: as offsets into the source's characters, and as a line (from 1) and
+  // a column (from 0, in UTF-16 units, as JavaScript counts a line's text).
+  var start = 0
+  var end = 0
+  var line = 0
+  var col = 0
+  var endLine = 0
+  var endCol = 0
+  // Written in parentheses (ESTree leaves them out; the reader's early errors need them).
+  var parenthesized = false
+  // Its ESTree type: "Identifier", "BinaryExpression" and the rest.
+  abstract view fun type() : string
+  // Its fields, as ESTree names them: name, value, name, value ...
+  abstract view fun fields() : List<any?>
+}
+
+// ---- Programs ----
+
+class JsProgram(val body : view List<JsNode>, val sourceType : string) : JsNode() {
+  override fun type() : string => "Program"
+  override fun fields() : List<any?> => ["body", body, "sourceType", sourceType]
+}
+
+// ---- Statements ----
+
+// An expression as a statement; `directive` the text inside the quotes of one in a directive
+// prologue ("use strict"), null for any other.
+class JsExpressionStatement(val expression : JsNode, var directive : string? = null) : JsNode() {
+  override fun type() : string => "ExpressionStatement"
+  override fun fields() : List<any?> {
+    val out : List<any?> = ["expression", expression]
+    if (directive != null) {
+      out.add("directive")
+      out.add(directive)
+    }
+    return out
+  }
+}
+class JsBlockStatement(val body : view List<JsNode>) : JsNode() {
+  override fun type() : string => "BlockStatement"
+  override fun fields() : List<any?> => ["body", body]
+}
+class JsStaticBlock(val body : view List<JsNode>) : JsNode() {
+  override fun type() : string => "StaticBlock"
+  override fun fields() : List<any?> => ["body", body]
+}
+class JsEmptyStatement : JsNode() {
+  override fun type() : string => "EmptyStatement"
+  override fun fields() : List<any?> => []
+}
+class JsDebuggerStatement : JsNode() {
+  override fun type() : string => "DebuggerStatement"
+  override fun fields() : List<any?> => []
+}
+class JsWithStatement(val object : JsNode, val body : JsNode) : JsNode() {
+  override fun type() : string => "WithStatement"
+  override fun fields() : List<any?> => ["object", object, "body", body]
+}
+class JsReturnStatement(val argument : JsNode?) : JsNode() {
+  override fun type() : string => "ReturnStatement"
+  override fun fields() : List<any?> => ["argument", argument]
+}
+class JsLabeledStatement(val label : JsIdentifier, val body : JsNode) : JsNode() {
+  override fun type() : string => "LabeledStatement"
+  override fun fields() : List<any?> => ["label", label, "body", body]
+}
+class JsBreakStatement(val label : JsIdentifier?) : JsNode() {
+  override fun type() : string => "BreakStatement"
+  override fun fields() : List<any?> => ["label", label]
+}
+class JsContinueStatement(val label : JsIdentifier?) : JsNode() {
+  override fun type() : string => "ContinueStatement"
+  override fun fields() : List<any?> => ["label", label]
+}
+class JsIfStatement(val test : JsNode, val consequent : JsNode, val alternate : JsNode?) : JsNode() {
+  override fun type() : string => "IfStatement"
+  override fun fields() : List<any?> => ["test", test, "consequent", consequent, "alternate", alternate]
+}
+class JsSwitchStatement(val discriminant : JsNode, val cases : view List<JsSwitchCase>) : JsNode() {
+  override fun type() : string => "SwitchStatement"
+  override fun fields() : List<any?> => ["discriminant", discriminant, "cases", cases]
+}
+// A case; `test` null for default.
+class JsSwitchCase(val test : JsNode?, val consequent : view List<JsNode>) : JsNode() {
+  override fun type() : string => "SwitchCase"
+  override fun fields() : List<any?> => ["test", test, "consequent", consequent]
+}
+class JsThrowStatement(val argument : JsNode) : JsNode() {
+  override fun type() : string => "ThrowStatement"
+  override fun fields() : List<any?> => ["argument", argument]
+}
+class JsTryStatement(val block : JsBlockStatement, val handler : JsCatchClause?, val finalizer : JsBlockStatement?) : JsNode() {
+  override fun type() : string => "TryStatement"
+  override fun fields() : List<any?> => ["block", block, "handler", handler, "finalizer", finalizer]
+}
+class JsCatchClause(val param : JsNode?, val body : JsBlockStatement) : JsNode() {
+  override fun type() : string => "CatchClause"
+  override fun fields() : List<any?> => ["param", param, "body", body]
+}
+class JsWhileStatement(val test : JsNode, val body : JsNode) : JsNode() {
+  override fun type() : string => "WhileStatement"
+  override fun fields() : List<any?> => ["test", test, "body", body]
+}
+class JsDoWhileStatement(val body : JsNode, val test : JsNode) : JsNode() {
+  override fun type() : string => "DoWhileStatement"
+  override fun fields() : List<any?> => ["body", body, "test", test]
+}
+class JsForStatement(val init : JsNode?, val test : JsNode?, val update : JsNode?, val body : JsNode) : JsNode() {
+  override fun type() : string => "ForStatement"
+  override fun fields() : List<any?> => ["init", init, "test", test, "update", update, "body", body]
+}
+class JsForInStatement(val left : JsNode, val right : JsNode, val body : JsNode) : JsNode() {
+  override fun type() : string => "ForInStatement"
+  override fun fields() : List<any?> => ["left", left, "right", right, "body", body]
+}
+class JsForOfStatement(val isAwait : bool, val left : JsNode, val right : JsNode, val body : JsNode) : JsNode() {
+  override fun type() : string => "ForOfStatement"
+  override fun fields() : List<any?> => ["await", isAwait, "left", left, "right", right, "body", body]
+}
+// var, let, const, using or await using.
+class JsVariableDeclaration(val declarations : view List<JsVariableDeclarator>, val kind : string) : JsNode() {
+  override fun type() : string => "VariableDeclaration"
+  override fun fields() : List<any?> => ["declarations", declarations, "kind", kind]
+}
+class JsVariableDeclarator(val id : JsNode, val init : JsNode?) : JsNode() {
+  override fun type() : string => "VariableDeclarator"
+  override fun fields() : List<any?> => ["id", id, "init", init]
+}
+
+// ---- Functions and classes ----
+
+// A function of any form: a declaration, an expression, an arrow (`expression` true where an
+// arrow's body is an expression), a method's value.
+class JsFunction(val kind : string, val id : JsIdentifier?, val params : view List<JsNode>, val body : JsNode, val isGenerator : bool,
+                 val isAsync : bool, val isExpression : bool) : JsNode() {
+  override fun type() : string => kind
+  override fun fields() : List<any?> => ["id", id, "expression", isExpression, "generator", isGenerator, "async", isAsync, "params", params, "body", body]
+}
+// A class: a declaration or an expression.
+class JsClass(val kind : string, val id : JsIdentifier?, val superClass : JsNode?, val body : JsClassBody) : JsNode() {
+  override fun type() : string => kind
+  override fun fields() : List<any?> => ["id", id, "superClass", superClass, "body", body]
+}
+class JsClassBody(val body : view List<JsNode>) : JsNode() {
+  override fun type() : string => "ClassBody"
+  override fun fields() : List<any?> => ["body", body]
+}
+// A class's method: `kind` "constructor", "method", "get" or "set".
+class JsMethodDefinition(val isStatic : bool, val computed : bool, val key : JsNode, val kind : string, val value : JsFunction) : JsNode() {
+  override fun type() : string => "MethodDefinition"
+  override fun fields() : List<any?> => ["static", isStatic, "computed", computed, "key", key, "kind", kind, "value", value]
+}
+// A class's field.
+class JsPropertyDefinition(val isStatic : bool, val computed : bool, val key : JsNode, val value : JsNode?) : JsNode() {
+  override fun type() : string => "PropertyDefinition"
+  override fun fields() : List<any?> => ["static", isStatic, "computed", computed, "key", key, "value", value]
+}
+
+// ---- Modules ----
+
+class JsImportDeclaration(val specifiers : view List<JsNode>, val source : JsLiteral, val attributes : view List<JsImportAttribute>) : JsNode() {
+  override fun type() : string => "ImportDeclaration"
+  override fun fields() : List<any?> => ["specifiers", specifiers, "source", source, "attributes", attributes]
+}
+// import {imported as local}; `imported` an Identifier or a string Literal.
+class JsImportSpecifier(val imported : JsNode, val local : JsIdentifier) : JsNode() {
+  override fun type() : string => "ImportSpecifier"
+  override fun fields() : List<any?> => ["imported", imported, "local", local]
+}
+class JsImportDefaultSpecifier(val local : JsIdentifier) : JsNode() {
+  override fun type() : string => "ImportDefaultSpecifier"
+  override fun fields() : List<any?> => ["local", local]
+}
+class JsImportNamespaceSpecifier(val local : JsIdentifier) : JsNode() {
+  override fun type() : string => "ImportNamespaceSpecifier"
+  override fun fields() : List<any?> => ["local", local]
+}
+// with {type: "json"}: `key` an Identifier or a string Literal.
+class JsImportAttribute(val key : JsNode, val value : JsLiteral) : JsNode() {
+  override fun type() : string => "ImportAttribute"
+  override fun fields() : List<any?> => ["key", key, "value", value]
+}
+class JsExportNamedDeclaration(val declaration : JsNode?, val specifiers : view List<JsExportSpecifier>, val source : JsLiteral?,
+                               val attributes : view List<JsImportAttribute>) : JsNode() {
+  override fun type() : string => "ExportNamedDeclaration"
+  override fun fields() : List<any?> => ["declaration", declaration, "specifiers", specifiers, "source", source, "attributes", attributes]
+}
+// export {local as exported}: each an Identifier or a string Literal.
+class JsExportSpecifier(val local : JsNode, val exported : JsNode) : JsNode() {
+  override fun type() : string => "ExportSpecifier"
+  override fun fields() : List<any?> => ["local", local, "exported", exported]
+}
+class JsExportDefaultDeclaration(val declaration : JsNode) : JsNode() {
+  override fun type() : string => "ExportDefaultDeclaration"
+  override fun fields() : List<any?> => ["declaration", declaration]
+}
+// export * from "m", export * as name from "m".
+class JsExportAllDeclaration(val exported : JsNode?, val source : JsLiteral, val attributes : view List<JsImportAttribute>) : JsNode() {
+  override fun type() : string => "ExportAllDeclaration"
+  override fun fields() : List<any?> => ["exported", exported, "source", source, "attributes", attributes]
+}
+
+// ---- Expressions ----
+
+class JsIdentifier(val name : string) : JsNode() {
+  override fun type() : string => "Identifier"
+  override fun fields() : List<any?> => ["name", name]
+}
+// #name, its name without the #.
+class JsPrivateIdentifier(val name : string) : JsNode() {
+  override fun type() : string => "PrivateIdentifier"
+  override fun fields() : List<any?> => ["name", name]
+}
+// A literal: `value` null, a bool, a float, a string (a lone surrogate kept as
+// charKeepingSurrogate keeps it), a BigInt (with `bigint` its digits in decimal) or, for a
+// regular expression, null (with `regexPattern` and `regexFlags`); `raw` as written.
+class JsLiteral(val value : any?, val raw : string) : JsNode() {
+  var regexPattern : string? = null
+  var regexFlags : string? = null
+  var bigint : string? = null
+  override fun type() : string => "Literal"
+  override fun fields() : List<any?> {
+    if (regexPattern != null) { return ["value", null, "raw", raw, "regex", {"pattern": regexPattern, "flags": regexFlags}] }
+    if (bigint != null) { return ["value", null, "raw", raw, "bigint", bigint] }
+    return ["value", value, "raw", raw]
+  }
+}
+class JsThisExpression : JsNode() {
+  override fun type() : string => "ThisExpression"
+  override fun fields() : List<any?> => []
+}
+class JsSuper : JsNode() {
+  override fun type() : string => "Super"
+  override fun fields() : List<any?> => []
+}
+// [a, , b]: a hole is null.
+class JsArrayExpression(val elements : view List<JsNode?>) : JsNode() {
+  override fun type() : string => "ArrayExpression"
+  override fun fields() : List<any?> => ["elements", elements]
+}
+class JsObjectExpression(val properties : view List<JsNode>) : JsNode() {
+  override fun type() : string => "ObjectExpression"
+  override fun fields() : List<any?> => ["properties", properties]
+}
+// A property of an object literal or pattern: `kind` "init", "get" or "set".
+class JsProperty(val key : JsNode, var value : JsNode, val kind : string, val method : bool, val shorthand : bool, val computed : bool) : JsNode() {
+  override fun type() : string => "Property"
+  override fun fields() : List<any?> => ["method", method, "shorthand", shorthand, "computed", computed, "key", key, "value", value, "kind", kind]
+}
+class JsTemplateLiteral(val quasis : view List<JsTemplateElement>, val expressions : view List<JsNode>) : JsNode() {
+  override fun type() : string => "TemplateLiteral"
+  override fun fields() : List<any?> => ["expressions", expressions, "quasis", quasis]
+}
+// A template's text between its substitutions: `cooked` null where an escape in a tagged
+// template is not one.
+class JsTemplateElement(val raw : string, val cooked : string?, val tail : bool) : JsNode() {
+  override fun type() : string => "TemplateElement"
+  override fun fields() : List<any?> => ["value", {"raw": raw, "cooked": cooked}, "tail", tail]
+}
+class JsTaggedTemplateExpression(val tag : JsNode, val quasi : JsTemplateLiteral) : JsNode() {
+  override fun type() : string => "TaggedTemplateExpression"
+  override fun fields() : List<any?> => ["tag", tag, "quasi", quasi]
+}
+// ! - + ~ typeof void delete.
+class JsUnaryExpression(val operator : string, val argument : JsNode) : JsNode() {
+  override fun type() : string => "UnaryExpression"
+  override fun fields() : List<any?> => ["operator", operator, "prefix", true, "argument", argument]
+}
+class JsUpdateExpression(val operator : string, val prefix : bool, val argument : JsNode) : JsNode() {
+  override fun type() : string => "UpdateExpression"
+  override fun fields() : List<any?> => ["operator", operator, "prefix", prefix, "argument", argument]
+}
+// A binary operator, or (`logical`, for && || ??) a LogicalExpression.
+class JsBinaryExpression(val operator : string, val left : JsNode, val right : JsNode, val logical : bool) : JsNode() {
+  override fun type() : string => logical ? "LogicalExpression" : "BinaryExpression"
+  override fun fields() : List<any?> => ["operator", operator, "left", left, "right", right]
+}
+class JsAssignmentExpression(val operator : string, val left : JsNode, val right : JsNode) : JsNode() {
+  override fun type() : string => "AssignmentExpression"
+  override fun fields() : List<any?> => ["operator", operator, "left", left, "right", right]
+}
+class JsConditionalExpression(val test : JsNode, val consequent : JsNode, val alternate : JsNode) : JsNode() {
+  override fun type() : string => "ConditionalExpression"
+  override fun fields() : List<any?> => ["test", test, "consequent", consequent, "alternate", alternate]
+}
+class JsCallExpression(val callee : JsNode, val arguments : view List<JsNode>, val optional : bool) : JsNode() {
+  override fun type() : string => "CallExpression"
+  override fun fields() : List<any?> => ["callee", callee, "arguments", arguments, "optional", optional]
+}
+class JsNewExpression(val callee : JsNode, val arguments : view List<JsNode>) : JsNode() {
+  override fun type() : string => "NewExpression"
+  override fun fields() : List<any?> => ["callee", callee, "arguments", arguments]
+}
+class JsMemberExpression(val object : JsNode, val property : JsNode, val computed : bool, val optional : bool) : JsNode() {
+  override fun type() : string => "MemberExpression"
+  override fun fields() : List<any?> => ["object", object, "property", property, "computed", computed, "optional", optional]
+}
+// An optional chain (a?.b.c) around its outermost member or call.
+class JsChainExpression(val expression : JsNode) : JsNode() {
+  override fun type() : string => "ChainExpression"
+  override fun fields() : List<any?> => ["expression", expression]
+}
+class JsSequenceExpression(val expressions : view List<JsNode>) : JsNode() {
+  override fun type() : string => "SequenceExpression"
+  override fun fields() : List<any?> => ["expressions", expressions]
+}
+class JsYieldExpression(val argument : JsNode?, val delegate : bool) : JsNode() {
+  override fun type() : string => "YieldExpression"
+  override fun fields() : List<any?> => ["argument", argument, "delegate", delegate]
+}
+class JsAwaitExpression(val argument : JsNode) : JsNode() {
+  override fun type() : string => "AwaitExpression"
+  override fun fields() : List<any?> => ["argument", argument]
+}
+// new.target, import.meta.
+class JsMetaProperty(val meta : JsIdentifier, val property : JsIdentifier) : JsNode() {
+  override fun type() : string => "MetaProperty"
+  override fun fields() : List<any?> => ["meta", meta, "property", property]
+}
+// import(source, options).
+class JsImportExpression(val source : JsNode, val options : JsNode?) : JsNode() {
+  override fun type() : string => "ImportExpression"
+  override fun fields() : List<any?> => ["source", source, "options", options]
+}
+class JsSpreadElement(val argument : JsNode) : JsNode() {
+  override fun type() : string => "SpreadElement"
+  override fun fields() : List<any?> => ["argument", argument]
+}
+
+// ---- Patterns ----
+
+class JsObjectPattern(val properties : view List<JsNode>) : JsNode() {
+  override fun type() : string => "ObjectPattern"
+  override fun fields() : List<any?> => ["properties", properties]
+}
+class JsArrayPattern(val elements : view List<JsNode?>) : JsNode() {
+  override fun type() : string => "ArrayPattern"
+  override fun fields() : List<any?> => ["elements", elements]
+}
+class JsRestElement(val argument : JsNode) : JsNode() {
+  override fun type() : string => "RestElement"
+  override fun fields() : List<any?> => ["argument", argument]
+}
+class JsAssignmentPattern(val left : JsNode, val right : JsNode) : JsNode() {
+  override fun type() : string => "AssignmentPattern"
+  override fun fields() : List<any?> => ["left", left, "right", right]
+}

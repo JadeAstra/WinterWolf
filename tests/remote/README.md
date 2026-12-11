@@ -60,8 +60,8 @@ there too, in the repository.
 ECMAScript's conformance suite (https://github.com/tc39/test262, commit
 e6c3a0141f64e746b0df54f69dba7cd17791337f), unchanged: the whole repository, fetched as GitHub's
 .tar.gz of that commit (9,655,391 bytes) and unpacked by fetch.ww (std's `Tar` and `Gzip`), 57,437
-files. Not read by the suite: `tools/jsnip/test262.ww` measures JSnip's reader (a JavaScript-like
-language's; the JSnip plan, part J1) on it, so the test runner does not wait for it. Under the BSD
+files. Not read by the suite: `tools/lykos/test262.ww` measures Lykos's reader (a JavaScript-like
+language's; the Lykos plan, part J1) on it, so the test runner does not wait for it. Under the BSD
 3-clause licence, its `LICENSE` file.
 
 ## javascript-algorithms/
@@ -69,18 +69,18 @@ language's; the JSnip plan, part J1) on it, so the test runner does not wait for
 Algorithms and data structures written for JavaScript, each with Jest's tests
 (https://github.com/trekhleb/javascript-algorithms, commit
 85293e3e2b88f4d2ce330d956b139cf628aa1e82), unchanged: the whole repository, fetched as GitHub's
-.tar.gz of that commit (7,561,436 bytes) and unpacked by fetch.ww. The real scripts of the JSnip
-plan's J5: `tests/jsnip_scripts.ww` and its parts run every test of `src` with JSnip, through
-`tools/jsnip/scripts.ww` (which names each import's file) and our own Jest-like runner
-(`tests/jsnip_scripts/jestlike.mjs`), against what Node 26 gave the same files. Under the MIT
+.tar.gz of that commit (7,561,436 bytes) and unpacked by fetch.ww. The real scripts of the Lykos
+plan's J5: `tests/lykos_scripts.ww` and its parts run every test of `src` with Lykos, through
+`tools/lykos/scripts.ww` (which names each import's file) and our own Jest-like runner
+(`tests/lykos_scripts/jestlike.mjs`), against what Node 26 gave the same files. Under the MIT
 licence, `LICENSE-javascript-algorithms.txt`.
 
-## jsnip/
+## lykos/
 
 Made here, not downloaded, and not fetchable by fetch.ww: what acorn (ESTree's reference reader,
 acorn 8.19.0 from https://registry.npmjs.org/acorn/-/acorn-8.19.0.tgz, MIT licence) and V8 (Node.js
-v26.15.0's engine, https://nodejs.org/dist/v26.15.0/) make of each file `tools/jsnip/test262.ww`
-reads, made by `tools/jsnip/reference.mjs` in WSL:
+v26.15.0's engine, https://nodejs.org/dist/v26.15.0/) make of each file `tools/lykos/test262.ww`
+reads, made by `tools/lykos/reference.mjs` in WSL:
 
 - `test262-acorn.jsonl`: for each test262 file and each way it is read (a sloppy script, a strict
   one, a module), the SHA-256 of acorn's tree as the tools dump it, or acorn's and V8's messages
@@ -92,8 +92,8 @@ reads, made by `tools/jsnip/reference.mjs` in WSL:
 
 To make them again (Node.js and acorn unpacked in WSL, test262 fetched):
 
-    node --experimental-vm-modules tools/jsnip/reference.mjs <acorn>/dist/acorn.mjs test262 tests/remote/test262 tests/remote/jsnip/test262-acorn.jsonl
-    node --experimental-vm-modules tools/jsnip/reference.mjs <acorn>/dist/acorn.mjs corpus tests/remote/jsnip/corpus tests/remote/jsnip/corpus-acorn.jsonl
+    node --experimental-vm-modules tools/lykos/reference.mjs <acorn>/dist/acorn.mjs test262 tests/remote/test262 tests/remote/lykos/test262-acorn.jsonl
+    node --experimental-vm-modules tools/lykos/reference.mjs <acorn>/dist/acorn.mjs corpus tests/remote/lykos/corpus tests/remote/lykos/corpus-acorn.jsonl
 
 ## ucd-16.0.0/
 
@@ -108,8 +108,8 @@ until Unicode 17 (2026-12-11); kept to see what changed. Under the Unicode Licen
 The same seven files of the Unicode Character Database 17.0.0
 (https://www.unicode.org/Public/17.0.0/ucd/), unchanged. Not read by the tests:
 `tools/unicode/make.ww` and `make_names.ww` make WinterWolf's own Unicode tables
-(`src/unicode_data.inc`, `src/unicode_names.inc`, which are kept) from them. And `PropertyAliases.txt` and `PropertyValueAliases.txt`, which `tools/jsnip/regexp-names.ww` makes
-the names a JSnip regular expression's `\p{...}` may give from. Under the Unicode License v3,
+(`src/unicode_data.inc`, `src/unicode_names.inc`, which are kept) from them. And `PropertyAliases.txt` and `PropertyValueAliases.txt`, which `tools/lykos/regexp-names.ww` makes
+the names a Lykos regular expression's `\p{...}` may give from. Under the Unicode License v3,
 `LICENSE-Unicode.txt`.
 
 ## cldr-48/
@@ -117,7 +117,7 @@ the names a JSnip regular expression's `\p{...}` may give from. Under the Unicod
 Two files of the Unicode Common Locale Data Repository, release 48
 (https://github.com/unicode-org/cldr, tag release-48), unchanged: `common/supplemental/metaZones.xml`,
 which time zone keeps which metazone over which years, and `common/main/en.xml`, the English names.
-`tools/jsnip/zone-names.ww` makes `lib/JSnip/Runtime/ZoneNames.ww` from them: the names a JSnip
+`tools/lykos/zone-names.ww` makes `lib/Lykos/Runtime/ZoneNames.ww` from them: the names a Lykos
 date's text gives its zone ("Eastern Standard Time"), as V8 has them through ICU. Under the Unicode
 License v3, `LICENSE-Unicode.txt`.
 

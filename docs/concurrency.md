@@ -201,7 +201,7 @@ has something to do after the loop is idle calls `EventLoop.run()` itself.
 has ended: before the next posted job, timer or window event, after the microtasks already
 waiting. The loop runs every microtask waiting, and those they queue, before each thing it runs
 and before it starts, so those the script queues run before anything it posted. It is
-JavaScript's `queueMicrotask`, which JSnip's promises are made on: a task resumed from a
+JavaScript's `queueMicrotask`, which Lykos's promises are made on: a task resumed from a
 microtask (`suspendTask { resume -> EventLoop.microtask { resume(value) } }`) goes on in that
 same turn, as an `await` does. `EventLoop.runMicrotasks()` runs them by hand, for code that calls
 into a script itself, as a browser does after each listener. Each runs under the sandbox it was

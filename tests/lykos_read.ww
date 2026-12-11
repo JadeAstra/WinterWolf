@@ -1,0 +1,83 @@
+// Lykos's reader (the Lykos plan, part J1) against acorn's, ESTree's reference reader:
+// lykos_programs/grammar.mjs, a module that uses every part of the grammar, read and its tree
+// dumped as tools/lykos/reference.mjs dumps acorn's, and compared with acorn's dump
+// (grammar.mjs.dump, made by reference.mjs --dump module). The same check over all of test262
+// and a corpus of real code is tools/lykos/test262.ww. Lykos is a JavaScript-like language.
+import Lykos.*
+
+fun compare(what : string, acorn : string, lykos : string) {
+  if (acorn == lykos) {
+    println(what, "as acorn's")
+    return
+  }
+  var at = 0
+  while (at < acorn.size and at < lykos.size and acorn[at] == lykos[at]) { at += 1 }
+  println(what, "differs at", at)
+  println("  acorn:", acorn[Math.max(0, at - 60) ..< Math.min(acorn.size, at + 60)])
+  println("  lykos:", lykos[Math.max(0, at - 60) ..< Math.min(lykos.size, at + 60)])
+}
+
+val source = FilePath("lykos_programs/grammar.mjs").readText()
+compare("tree:", FilePath("lykos_programs/grammar.mjs.dump").readText().trim(), jsDump(jsParse(source, "grammar.mjs", module = true), source))
+// expect: tree: as acorn's
+
+// What a program is refused for, or "read".
+fun read(source : string, module : bool = false) : string {
+  try {
+    jsParse(source, "t.js", module)
+    return "read"
+  } catch (e : JsSyntaxError) {
+    return "${e.line}:${e.col + 1} ${e.description}"
+  }
+}
+
+// Sloppy scripts take what strict code and modules refuse.
+println(read("with (a) b; var let = 1; 010; '\\07'; function f(a, a) {} <!-- an old comment"))   // expect: read
+println(read("'use strict'; with (a) b;"))                       // expect: 1:15 Strict mode code may not include a with statement
+println(read("'use strict'; 010"))                               // expect: 1:15 Octal literals are not allowed in strict mode.
+println(read("function f(a, a) { 'use strict' }"))               // expect: 1:15 Duplicate parameter name not allowed in this context
+println(read("var let = 1", module = true))                      // expect: 1:5 Unexpected strict mode reserved word
+println(read("await 1", module = true))                          // expect: read
+println(read("await 1"))                                         // expect: 1:1 await is only valid in async functions and the top level bodies of modules
+// Names declared twice, labels and jumps.
+println(read("let a; var a;"))                                   // expect: 1:12 Identifier 'a' has already been declared
+println(read("{ function g() {} function g() {} }"))             // expect: read
+println(read("'use strict'; { function g() {} function g() {} }"))   // expect: 1:42 Identifier 'g' has already been declared
+println(read("try {} catch (e) { var e; for (var e of []) {} }"))   // expect: read
+println(read("try {} catch ({ e }) { var e; }"))                 // expect: 1:28 Identifier 'e' has already been declared
+println(read("f() = 1; f()++; for (f() in x);"))                 // expect: read
+println(read("'use strict'; f() = 1"))                        // expect: 1:15 Invalid left-hand side in assignment
+println(read("f() &&= 1"))                                       // expect: 1:1 Invalid left-hand side in assignment
+println(read("class A { static { arguments: ; } x = () => { arguments: ; } }"))   // expect: read
+println(read("a: a: ;"))                                         // expect: 1:4 Label 'a' has already been declared
+println(read("while (1) { function h() { break; } }"))           // expect: 1:28 Illegal break statement
+println(read("x: { continue x; }"))                              // expect: 1:6 Illegal continue statement: 'x' does not denote an iteration statement
+// Patterns and arrows.
+println(read("({a = 1});"))                                      // expect: 1:5 Invalid shorthand property initializer
+println(read("({a = 1} = {});"))                                 // expect: read
+println(read("[...a, b] = c;"))                                  // expect: 1:6 Rest element must be last element
+println(read("async (await) => 1"))                              // expect: 1:8 'await' is not a valid identifier name in an async function
+println(read("(a, b) => { 'use strict' }; (a = 1) => { 'use strict' }"))   // expect: 1:40 Illegal 'use strict' directive in function with non-simple parameter list
+println(read("a?.b = 1"))                                        // expect: 1:1 Invalid left-hand side in assignment
+// Classes.
+println(read("class A { constructor() {} constructor() {} }"))   // expect: 1:28 A class may only have one constructor
+println(read("class A { #x; m() { this.#y } }"))                 // expect: 1:26 Private field '#y' must be declared in an enclosing class
+println(read("class A { get #x() {} set #x(v) {} static m() { super.m() } }"))   // expect: read
+println(read("class A { m() { super() } }"))                     // expect: 1:17 'super' keyword unexpected here
+println(read("class A extends B { constructor() { super() } }"))   // expect: read
+// Modules.
+println(read("export { x }; export { y as x }; var x, y;", module = true))   // expect: 1:29 Duplicate export of 'x'
+println(read("export { z };", module = true))                    // expect: 1:10 Export 'z' is not defined in module
+println(read("import x from 'm'", module = false))               // expect: 1:1 Cannot use import statement outside a module
+println(read("import.meta", module = false))                     // expect: 1:1 Cannot use 'import.meta' outside a module
+// Regular expressions, checked as ECMAScript's grammar for patterns reads them.
+println(read("/(?<n>a)|(?<n>b)/; /[\\p{L}--\\p{Lu}]/v; /a{/"))  // expect: read
+println(read("/a{/u"))                                           // expect: 1:1 Invalid regular expression: /a{/u: Incomplete quantifier
+println(read("/(?<n>a)(?<n>b)/"))                                // expect: 1:1 Invalid regular expression: /(?<n>a)(?<n>b)/: Duplicate capture group name
+println(read("/a/gg"))                                           // expect: 1:1 Invalid regular expression flags
+// Places count UTF-16 units, as JavaScript does: the emoji is two.
+println(jsDump(jsParse("'😀'; x"), "'😀'; x"))
+// expect: {@0-7@1:0-1:7 body=[{@0-5@1:0-1:5 directive="😀",expression={@0-4@1:0-1:4 raw="'😀'",type="Literal",value="😀"},type="ExpressionStatement"},{@6-7@1:6-1:7 expression={@6-7@1:6-1:7 name="x",type="Identifier"},type="ExpressionStatement"}],sourceType="script",type="Program"}
+// A lone surrogate is kept (as U+10F800 and up, the std's charKeepingSurrogate) and written back.
+println(jsDump(jsParse("'\\uD83D'"), "'\\uD83D'"))
+// expect: {@0-8@1:0-1:8 body=[{@0-8@1:0-1:8 directive="\\uD83D",expression={@0-8@1:0-1:8 raw="'\\uD83D'",type="Literal",value="\ud83d"},type="ExpressionStatement"}],sourceType="script",type="Program"}

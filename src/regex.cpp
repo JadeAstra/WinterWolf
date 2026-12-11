@@ -1181,7 +1181,7 @@ private:
     // ---- Snippy's syntax: Python's re, read by regex_snippy.inc ----
 #include "regex_snippy.inc"
 
-    // ---- ECMAScript's syntax: JSnip's RegExp, read by regex_ecma.inc ----
+    // ---- ECMAScript's syntax: Lykos's RegExp, read by regex_ecma.inc ----
 #include "regex_ecma.inc"
 };
 

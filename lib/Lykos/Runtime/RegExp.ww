@@ -1,0 +1,599 @@
+// Lykos's runtime: RegExp (ECMA-262 22.2), and Annex B's RegExp.prototype.compile and legacy
+// RegExp.$1 and the rest, as Node has them.
+//
+// A pattern is compiled by ww's own regular expression engine (src/regex.cpp), in its
+// ECMAScript dialect (src/regex_ecma.inc): read as ECMA-262 reads a pattern, matched with
+// ECMAScript's meaning (a back reference to a group that took no part matches nothing, a
+// repeat's groups cleared each turn, a look-behind matched backwards), positions UTF-16's.
+// A compiled pattern is kept by its text and flags, and shared by every RegExp of them.
+//
+// The methods follow ECMA-262's steps as written: RegExp.prototype[Symbol.replace] and the rest
+// go through exec, lastIndex and flags as properties, so that a subclass or an object that
+// changes them sees what the specification says it sees.
+
+class JsRegExp(proto : JsObject?) : JsObject(proto) {
+  var matcher : any? = null
+  var source = ""        // [[OriginalSource]]
+  var flags = ""         // [[OriginalFlags]]
+  var global = false
+  var sticky = false
+  var unicode = false    // u or v
+  var hasIndices = false
+  var names : List<string> = []      // the named groups, in the order written (a name maybe more than once)
+  var nameGroups : List<int> = []
+  var groupCount = 0
+  // Annex B's legacy features: whether exec on it sets RegExp.$1 and the rest (one made by this
+  // realm's RegExp itself, not a subclass).
+  var legacy = true
+
+  override view fun className() : string => "RegExp"
+}
+
+// The compiled patterns, by flags and text: the matcher, or the error's words.
+val jsRegExpCompiled : Map<string, any?> = {:}
+
+fun jsRegExpFlagBits(f : string) : int {
+  var bits = 0
+  if (f.contains('i')) { bits = bits | 1 }
+  if (f.contains('m')) { bits = bits | 2 }
+  if (f.contains('s')) { bits = bits | 4 }
+  if (f.contains('u')) { bits = bits | 1024 }
+  if (f.contains('v')) { bits = bits | 3072 }
+  return bits
+}
+
+fun jsRegExpFlagsBad(f : string) : bool {
+  val seen : Set<char> = Set()
+  for (c in f) {
+    if (!("dgimsuvy".contains(c)) or c in seen) { return true }
+    seen.add(c)
+  }
+  return 'u' in seen and 'v' in seen
+}
+
+// RegExpInitialize(o, pattern, flags).
+fun jsRegExpInit(o : JsRegExp, pattern : any?, flags : any?) : JsRegExp {
+  val p = pattern === jsUndefined ? "" : jsToString(pattern)
+  val f = flags === jsUndefined ? "" : jsToString(flags)
+  if (jsRegExpFlagsBad(f)) { jsThrowSyntax("Invalid flags supplied to RegExp constructor '" + f + "'") }
+  val key = f + "/" + p
+  var made = jsRegExpCompiled[key, default = null]
+  if (made === null) {
+    made = __regex.compileEcma(p, jsRegExpFlagBits(f))
+    jsRegExpCompiled[key] = made!!
+  }
+  if (made is List<any?>) { jsThrowSyntax("Invalid regular expression: /" + p + "/" + f + ": " + ((made as List<any?>)[0] as string)) }
+  o.matcher = made
+  o.source = p
+  o.flags = f
+  o.global = f.contains('g')
+  o.sticky = f.contains('y')
+  o.unicode = f.contains('u') or f.contains('v')
+  o.hasIndices = f.contains('d')
+  o.names = __regex.ecmaNames(made!!)
+  o.nameGroups = __regex.ecmaNameGroups(made!!)
+  o.groupCount = __regex.groupCount(made!!)
+  jsSet(o, "lastIndex", 0, true)
+  return o
+}
+
+// RegExpAlloc: the object, with its lastIndex (writable, not enumerable or configurable).
+fun jsRegExpAlloc(proto : JsObject) : JsRegExp {
+  val o = JsRegExp(proto)
+  o.defineOwn("lastIndex", jsDataDesc(0, jsWritable))
+  return o
+}
+
+// RegExpCreate(pattern, flags), and a literal's object (made each time the literal runs).
+fun jsRegExpCreate(pattern : any?, flags : any?) : JsRegExp => jsRegExpInit(jsRegExpAlloc(jsRealm.regExpProto), pattern, flags)
+fun jsRegExpLiteral(pattern : string, flags : string) : JsRegExp => jsRegExpInit(jsRegExpAlloc(jsRealm.regExpProto), pattern, flags)
+
+// EscapeRegExpPattern: source as a literal would write it (a / outside a class escaped, line
+// ends as escapes, the empty pattern as (?:)).
+fun jsEscapePattern(p : string) : string {
+  if (p.isEmpty()) { return "(?:)" }
+  val sb = StringBuilder()
+  var inClass = false
+  var i = 0
+  val n = p.size
+  while (i < n) {
+    val c = p[i]
+    if (c == '\\') {
+      sb.append(c)
+      if (i + 1 < n) {
+        val d = p[i + 1]
+        if (d == '\n') { sb.append("n") } else if (d == '\r') { sb.append("r") } else if (d == '\u{2028}') { sb.append("u2028") }
+        else if (d == '\u{2029}') { sb.append("u2029") } else { sb.append(d) }
+      }
+      i += 2
+      continue
+    }
+    if (c == '[') { inClass = true } else if (c == ']') { inClass = false }
+    if (c == '/' and !inClass) { sb.append("\\/") }
+    else if (c == '\n') { sb.append("\\n") }
+    else if (c == '\r') { sb.append("\\r") }
+    else if (c == '\u{2028}') { sb.append("\\u2028") }
+    else if (c == '\u{2029}') { sb.append("\\u2029") }
+    else { sb.append(c) }
+    i += 1
+  }
+  return sb.toString()
+}
+
+// AdvanceStringIndex(s, index, unicode).
+fun jsAdvanceIndex(s : string, index : int, unicode : bool) : int {
+  if (!unicode) { return index + 1 }
+  val len = s.utf16Size
+  if (index + 1 >= len) { return index + 1 }
+  val u = s.utf16UnitAt(index)
+  if (u >= 0xD800 and u <= 0xDBFF) {
+    val v = s.utf16UnitAt(index + 1)
+    if (v >= 0xDC00 and v <= 0xDFFF) { return index + 2 }
+  }
+  return index + 1
+}
+
+// ---- Annex B's legacy RegExp.$1 and the rest: the last match exec made ----
+
+// (As the legacy RegExp features proposal has them: read through RegExp itself only, and
+// emptied by a match of an object without the features, a subclass's, after which reading
+// them throws.)
+class JsRegExpLegacy {
+  var input = ""
+  var groups : List<int> = []   // the last match's places (UTF-16), whole and groups
+  var valid = true
+}
+val jsRegExpLast = JsRegExpLegacy()
+
+fun jsLegacyPart(i : int) : string {
+  val g = jsRegExpLast.groups
+  if (2 * i + 1 >= g.size or g[2 * i] < 0) { return "" }
+  return jsRegExpLast.input.utf16Slice(g[2 * i], g[2 * i + 1])
+}
+
+// ---- exec ----
+
+// RegExpBuiltinExec(r, s): the match array, or null.
+fun jsRegExpBuiltinExec(r : JsRegExp, s : string) : any? {
+  val length = s.utf16Size
+  var lastIndex = jsToLength(r.getProp("lastIndex", r))
+  val global = r.global
+  val sticky = r.sticky
+  if (!global and !sticky) { lastIndex = 0 }
+  if (lastIndex > length) {
+    if (global or sticky) { jsSet(r, "lastIndex", 0, true) }
+    return null
+  }
+  val found = __regex.findEcma(r.matcher!!, s, lastIndex, sticky, r.unicode)
+  if (found === null) {
+    if (global or sticky) { jsSet(r, "lastIndex", 0, true) }
+    return null
+  }
+  val g = found!!
+  if (global or sticky) { jsSet(r, "lastIndex", g[1], true) }
+  if (r.legacy) {
+    jsRegExpLast.input = s
+    jsRegExpLast.groups = g.toList()
+    jsRegExpLast.valid = true
+  } else {
+    jsRegExpLast.valid = false
+  }
+  val items : List<any?> = []
+  val count = r.groupCount
+  for i in 0 .. count {
+    val b = g[2 * i]
+    items.add(b < 0 ? jsUndefined : s.utf16Slice(b, g[2 * i + 1]))
+  }
+  val a = jsNewArray(items)
+  a.defineOwn("index", jsDataDesc(g[0], jsPlain))
+  a.defineOwn("input", jsDataDesc(s, jsPlain))
+  var groups : any? = jsUndefined
+  if (!r.names.isEmpty()) {
+    val o = JsObject(null)
+    for k in 0 ..< r.names.size {
+      val name = r.names[k]
+      val v = items[r.nameGroups[k]]
+      // A name of more than one group: the one that took part.
+      if (v === jsUndefined and o.getOwn(name) !== null) { continue }
+      o.defineOwn(name, jsDataDesc(v, jsPlain))
+    }
+    groups = o
+  }
+  a.defineOwn("groups", jsDataDesc(groups, jsPlain))
+  if (r.hasIndices) {
+    val pairs : List<any?> = []
+    for i in 0 .. count {
+      val b = g[2 * i]
+      pairs.add(b < 0 ? jsUndefined : jsNewArray([b, g[2 * i + 1]]))
+    }
+    val indices = jsNewArray(pairs)
+    var indexGroups : any? = jsUndefined
+    if (!r.names.isEmpty()) {
+      val o = JsObject(null)
+      for k in 0 ..< r.names.size {
+        val name = r.names[k]
+        val v = pairs[r.nameGroups[k]]
+        if (v === jsUndefined and o.getOwn(name) !== null) { continue }
+        o.defineOwn(name, jsDataDesc(v, jsPlain))
+      }
+      indexGroups = o
+    }
+    indices.defineOwn("groups", jsDataDesc(indexGroups, jsPlain))
+    a.defineOwn("indices", jsDataDesc(indices, jsPlain))
+  }
+  return a
+}
+
+// RegExpExec(r, s): through r's own exec where it has a callable one.
+fun jsRegExpExec(r : JsObject, s : string) : any? {
+  val exec = r.getProp("exec", r)
+  if (jsIsCallable(exec)) {
+    val result = jsCall(exec, r, [s])
+    if (result !== null and !(result is JsObject)) { jsThrowType("RegExp exec method returned something other than an Object or null") }
+    return result
+  }
+  if (!(r is JsRegExp)) { jsThrowType("Method RegExp.prototype.exec called on incompatible receiver " + jsShortText(r)) }
+  return jsRegExpBuiltinExec(r as JsRegExp, s)
+}
+
+fun jsRegExpThis(t : any?, method : string) : JsObject {
+  if (!(t is JsObject)) { jsThrowType("Method RegExp.prototype." + method + " called on incompatible receiver " + jsShortText(t)) }
+  return t as JsObject
+}
+
+// ---- The string iterator matchAll gives ----
+
+class JsRegExpStringIterator(proto : JsObject?, val matcher : JsObject, val s : string, val global : bool, val unicode : bool) : JsObject(proto) {
+  var done = false
+  override view fun className() : string => "RegExp String Iterator"
+}
+
+// ---- The methods with symbols' names ----
+
+fun jsRegExpMatch(rx : JsObject, s : string) : any? {
+  val flags = jsToString(rx.getProp("flags", rx))
+  if (!flags.contains('g')) { return jsRegExpExec(rx, s) }
+  val unicode = flags.contains('u') or flags.contains('v')
+  jsSet(rx, "lastIndex", 0, true)
+  val found : List<any?> = []
+  while (true) {
+    val result = jsRegExpExec(rx, s)
+    if (result === null) { return found.isEmpty() ? null : jsNewArray(found) }
+    val matched = jsToString(jsGet(result, "0"))
+    found.add(matched)
+    if (matched.isEmpty()) {
+      val thisIndex = jsToLength(rx.getProp("lastIndex", rx))
+      jsSet(rx, "lastIndex", jsAdvanceIndex(s, thisIndex, unicode), true)
+    }
+  }
+}
+
+fun jsRegExpReplace(rx : JsObject, s : string, replaceValue0 : any?) : string {
+  val lengthS = s.utf16Size
+  val functional = jsIsCallable(replaceValue0)
+  val replaceValue = functional ? replaceValue0 : jsToString(replaceValue0)
+  val flags = jsToString(rx.getProp("flags", rx))
+  val global = flags.contains('g')
+  var unicode = false
+  if (global) {
+    unicode = flags.contains('u') or flags.contains('v')
+    jsSet(rx, "lastIndex", 0, true)
+  }
+  val results : List<any?> = []
+  while (true) {
+    val result = jsRegExpExec(rx, s)
+    if (result === null) { break }
+    results.add(result)
+    if (!global) { break }
+    val matched = jsToString(jsGet(result, "0"))
+    if (matched.isEmpty()) {
+      val thisIndex = jsToLength(rx.getProp("lastIndex", rx))
+      jsSet(rx, "lastIndex", jsAdvanceIndex(s, thisIndex, unicode), true)
+    }
+  }
+  val sb = StringBuilder()
+  var nextSourcePosition = 0
+  for result in results {
+    val nCaptures = Math.max(jsToLength(jsGet(result, "length")) - 1, 0)
+    val matched = jsToString(jsGet(result, "0"))
+    val matchLength = matched.utf16Size
+    val position = jsToIntegerOrInfinity(jsGet(result, "index"))
+    val pos = position <= 0.0 ? 0 : position >= lengthS.toFloat() ? lengthS : position.toInt()
+    val captures : List<any?> = []
+    for n in 1 .. nCaptures {
+      var capN = jsGet(result, n.toString())
+      if (capN !== jsUndefined) { capN = jsToString(capN) }
+      captures.add(capN)
+    }
+    var namedCaptures = jsGet(result, "groups")
+    var replacement = ""
+    if (functional) {
+      val args : List<any?> = [matched]
+      args.addAll(captures)
+      args.add(pos)
+      args.add(s)
+      if (namedCaptures !== jsUndefined) { args.add(namedCaptures) }
+      replacement = jsToString(jsCall(replaceValue, jsUndefined, args))
+    } else {
+      if (namedCaptures !== jsUndefined) { namedCaptures = jsToObject(namedCaptures) }
+      replacement = jsGetSubstitution(matched, s, pos, captures, namedCaptures, replaceValue as string)
+    }
+    if (pos >= nextSourcePosition) {
+      sb.append(s.utf16Slice(nextSourcePosition, pos))
+      sb.append(replacement)
+      nextSourcePosition = pos + matchLength
+    }
+  }
+  if (nextSourcePosition >= lengthS) { return sb.toString() }
+  sb.append(s.utf16Slice(nextSourcePosition))
+  return sb.toString()
+}
+
+fun jsRegExpSearch(rx : JsObject, s : string) : any? {
+  val previous = rx.getProp("lastIndex", rx)
+  if (!jsSameValue(previous, 0)) { jsSet(rx, "lastIndex", 0, true) }
+  val result = jsRegExpExec(rx, s)
+  val current = rx.getProp("lastIndex", rx)
+  if (!jsSameValue(current, previous)) { jsSet(rx, "lastIndex", previous, true) }
+  return result === null ? -1 : jsGet(result, "index")
+}
+
+fun jsRegExpSplit(rx : JsObject, s : string, limit : any?) : any? {
+  val c = jsSpeciesConstructor(rx, jsRealm.regExpCtor)
+  val flags = jsToString(rx.getProp("flags", rx))
+  val unicode = flags.contains('u') or flags.contains('v')
+  val newFlags = flags.contains('y') ? flags : flags + "y"
+  val splitter = jsConstruct(c as JsFunc, [rx, newFlags], c as JsFunc)
+  val found : List<any?> = []
+  val lim = limit === jsUndefined ? 4294967295 : jsToUint32(limit)
+  if (lim == 0) { return jsNewArray(found) }
+  val size = s.utf16Size
+  if (size == 0) {
+    val z = jsRegExpExec(splitter as JsObject, s)
+    if (z !== null) { return jsNewArray(found) }
+    found.add(s)
+    return jsNewArray(found)
+  }
+  var p = 0
+  var q = p
+  while (q < size) {
+    jsSet(splitter, "lastIndex", q, true)
+    val z = jsRegExpExec(splitter as JsObject, s)
+    if (z === null) {
+      q = jsAdvanceIndex(s, q, unicode)
+      continue
+    }
+    val e = Math.min(jsToLength(jsGet(splitter, "lastIndex")), size)
+    if (e == p) {
+      q = jsAdvanceIndex(s, q, unicode)
+      continue
+    }
+    found.add(s.utf16Slice(p, q))
+    if (found.size == lim) { return jsNewArray(found) }
+    p = e
+    val numberOfCaptures = Math.max(jsToLength(jsGet(z, "length")) - 1, 0)
+    for i in 1 .. numberOfCaptures {
+      found.add(jsGet(z, i.toString()))
+      if (found.size == lim) { return jsNewArray(found) }
+    }
+    q = p
+  }
+  found.add(s.utf16Slice(p, size))
+  return jsNewArray(found)
+}
+
+fun jsRegExpMatchAll(rx : JsObject, s : string) : any? {
+  val c = jsSpeciesConstructor(rx, jsRealm.regExpCtor)
+  val flags = jsToString(rx.getProp("flags", rx))
+  val matcher = jsConstruct(c as JsFunc, [rx, flags], c as JsFunc)
+  val lastIndex = jsToLength(rx.getProp("lastIndex", rx))
+  jsSet(matcher, "lastIndex", lastIndex, true)
+  return JsRegExpStringIterator(jsRealm.regExpStringIteratorProto, matcher as JsObject, s, flags.contains('g'),
+                                flags.contains('u') or flags.contains('v'))
+}
+
+// RegExp.escape(s) (ECMA-262 22.2.5.1).
+fun jsRegExpEscape(v : any?) : string {
+  if (!(v is string)) { jsThrowType("input argument must be a string") }
+  val s = v as string
+  val sb = StringBuilder()
+  var first = true
+  for (ch in s) {
+    val c = ch.codeKeepingSurrogate()
+    if (first and ((c >= '0'.code and c <= '9'.code) or (c >= 'a'.code and c <= 'z'.code) or (c >= 'A'.code and c <= 'Z'.code))) {
+      sb.append("\\x" + jsHex2(c))
+    } else if ("^$\\.*+?()[]{}|/".contains(ch)) {
+      sb.append("\\").append(ch)
+    } else if (c >= 9 and c <= 13) {
+      sb.append("\\").append("tnvfr"[c - 9])
+    } else if (",-=<>#&!%:;@~'`\"".contains(ch) or c == 0x20 or (c >= 9 and c <= 13) or c == 0xA0 or c == 0xFEFF or c == 0x2028 or c == 0x2029 or
+               (c != 0x20 and c > 0x7F and jsIsSpaceSeparator(c)) or (c >= 0xD800 and c <= 0xDFFF)) {
+      if (c <= 0xFF) { sb.append("\\x" + jsHex2(c)) } else { sb.append("\\u" + jsHex4(c)) }
+    } else {
+      sb.append(ch)
+    }
+    first = false
+  }
+  return sb.toString()
+}
+
+fun jsHex2(c : int) : string => (c < 16 ? "0" : "") + c.toString(16)
+fun jsHex4(c : int) : string {
+  val h = c.toString(16)
+  return "0000"[0 ..< 4 - h.size] + h
+}
+fun jsIsSpaceSeparator(c : int) : bool => c == 0x1680 or (c >= 0x2000 and c <= 0x200A) or c == 0x202F or c == 0x205F or c == 0x3000
+
+// ---- Putting it in place ----
+
+class JsRegExpHookIn : JsRegExpHook() {
+  override fun isRegExp(v : any?) : bool => v is JsRegExp
+  override fun create(pattern : any?, flags : any?) : any? => jsRegExpCreate(pattern, flags)
+}
+
+fun jsInstallRegExp(r : JsRealm) {
+  val rp = r.regExpProto
+  val ctor = jsConstructor("RegExp", 2, rp, { t, a, n ->
+    val pattern = jsArg(a, 0)
+    val flags = jsArg(a, 1)
+    val patternIsRegExp = jsIsRegExp(pattern)
+    var newTarget = n
+    if (n === jsUndefined) {
+      newTarget = jsRealm.regExpCtor
+      if (patternIsRegExp and flags === jsUndefined) {
+        val pc = jsGet(pattern, "constructor")
+        if (pc === newTarget) { return@jsConstructor pattern }
+      }
+    }
+    var p : any? = pattern
+    var f : any? = flags
+    if (pattern is JsRegExp) {
+      p = (pattern as JsRegExp).source
+      if (flags === jsUndefined) { f = (pattern as JsRegExp).flags }
+    } else if (patternIsRegExp) {
+      p = jsGet(pattern, "source")
+      if (flags === jsUndefined) { f = jsGet(pattern, "flags") }
+    }
+    val o = jsRegExpAlloc(jsProtoFrom(newTarget, jsRealm.regExpProto))
+    // Annex B: the legacy features for this realm's RegExp's own objects only.
+    o.legacy = newTarget === jsRealm.regExpCtor
+    jsRegExpInit(o, p, f)
+  })
+  r.regExpCtor = ctor
+  jsGetterMethod(ctor, jsSymSpecies, { t, a, n -> t })
+  // Annex B's legacy static accessors, in Node's order.
+  val legacy : List<string> = ["input", "\$_", "lastMatch", "$&", "lastParen", "$+", "leftContext", "$`", "rightContext", "$'",
+                               "$1", "$2", "$3", "$4", "$5", "$6", "$7", "$8", "$9"]
+  for name in legacy {
+    val getter = jsBuiltin("get " + name, 0, { t, a, n ->
+      if (t !== jsRealm.regExpCtor) { jsThrowType("RegExp." + name + " getter called on incompatible receiver " + jsShortText(t)) }
+      val last = jsRegExpLast
+      if (!last.valid) { jsThrowType("RegExp." + name + " is not available after a match of a RegExp subclass") }
+      val g = last.groups
+      if (name == "input" or name == "\$_") { return@jsBuiltin last.input }
+      if (g.isEmpty()) { return@jsBuiltin "" }
+      if (name == "lastMatch" or name == "$&") { return@jsBuiltin jsLegacyPart(0) }
+      if (name == "lastParen" or name == "$+") { return@jsBuiltin g.size > 2 ? jsLegacyPart(g.size / 2 - 1) : "" }
+      if (name == "leftContext" or name == "$`") { return@jsBuiltin last.input.utf16Slice(0, g[0]) }
+      if (name == "rightContext" or name == "$'") { return@jsBuiltin last.input.utf16Slice(g[1]) }
+      jsLegacyPart(name[1].code - 48)
+    })
+    val d = JsDesc()
+    d.getter = getter
+    d.hasGet = true
+    if (name == "input" or name == "\$_") {
+      d.setter = jsBuiltin("set " + name, 1, { t, a, n ->
+        if (t !== jsRealm.regExpCtor) { jsThrowType("RegExp." + name + " setter called on incompatible receiver " + jsShortText(t)) }
+        jsRegExpLast.input = jsToString(jsArg(a, 0))
+        jsUndefined
+      })
+    } else {
+      d.setter = jsUndefined
+    }
+    d.hasSet = true
+    d.configurable = true
+    d.hasConfigurable = true
+    d.hasEnumerable = true
+    ctor.defineOwn(name, d)
+  }
+  jsMethod(ctor, "escape", 1, { t, a, n -> jsRegExpEscape(jsArg(a, 0)) })
+
+  jsMethod(rp, "exec", 1, { t, a, n ->
+    if (!(t is JsRegExp)) { jsThrowType("Method RegExp.prototype.exec called on incompatible receiver " + jsShortText(t)) }
+    jsRegExpBuiltinExec(t as JsRegExp, jsToString(jsArg(a, 0)))
+  })
+  jsMethod(rp, "test", 1, { t, a, n ->
+    val r = jsRegExpThis(t, "test")
+    jsRegExpExec(r, jsToString(jsArg(a, 0))) !== null
+  })
+  jsMethod(rp, "toString", 0, { t, a, n ->
+    val r = jsRegExpThis(t, "toString")
+    "/" + jsToString(r.getProp("source", r)) + "/" + jsToString(r.getProp("flags", r))
+  })
+  jsMethod(rp, "compile", 2, { t, a, n ->
+    if (!(t is JsRegExp)) { jsThrowType("Method RegExp.prototype.compile called on incompatible receiver " + jsShortText(t)) }
+    // (Not a subclass's object: the legacy features proposal.)
+    if (!(t as JsRegExp).legacy) { jsThrowType("RegExp.prototype.compile called on a RegExp subclass's object") }
+    val pattern = jsArg(a, 0)
+    var p : any? = pattern
+    var f : any? = jsArg(a, 1)
+    if (pattern is JsRegExp) {
+      if (f !== jsUndefined) { jsThrowType("Cannot supply flags when constructing one RegExp from another") }
+      p = (pattern as JsRegExp).source
+      f = (pattern as JsRegExp).flags
+    }
+    jsRegExpInit(t as JsRegExp, p, f)
+  })
+  jsGetterMethod(rp, "flags", { t, a, n ->
+    if (!(t is JsObject)) { jsThrowType("RegExp.prototype.flags getter called on non-object " + jsShortText(t)) }
+    val sb = StringBuilder()
+    for pair in [["hasIndices", "d"], ["global", "g"], ["ignoreCase", "i"], ["multiline", "m"], ["dotAll", "s"], ["unicode", "u"],
+                 ["unicodeSets", "v"], ["sticky", "y"]] {
+      if (jsTruthy(jsGet(t, pair[0]))) { sb.append(pair[1]) }
+    }
+    sb.toString()
+  })
+  jsGetterMethod(rp, "source", { t, a, n ->
+    if (t is JsRegExp) { return@jsGetterMethod jsEscapePattern((t as JsRegExp).source) }
+    if (t === jsRealm.regExpProto) { return@jsGetterMethod "(?:)" }
+    jsThrowType("RegExp.prototype.source getter called on non-RegExp object")
+  })
+  for pair in [["hasIndices", "d"], ["global", "g"], ["ignoreCase", "i"], ["multiline", "m"], ["dotAll", "s"], ["unicode", "u"],
+               ["unicodeSets", "v"], ["sticky", "y"]] {
+    val name = pair[0]
+    val letter = pair[1][0]
+    jsGetterMethod(rp, name, { t, a, n ->
+      if (t is JsRegExp) { return@jsGetterMethod (t as JsRegExp).flags.contains(letter) }
+      if (t === jsRealm.regExpProto) { return@jsGetterMethod jsUndefined }
+      jsThrowType("RegExp.prototype." + name + " getter called on non-RegExp object")
+    })
+  }
+  jsMethod(rp, jsSymMatch, 1, { t, a, n ->
+    if (!(t is JsObject)) { jsThrowType("Method RegExp.prototype.@@match called on incompatible receiver " + jsShortText(t)) }
+    jsRegExpMatch(t as JsObject, jsToString(jsArg(a, 0)))
+  })
+  jsMethod(rp, jsSymMatchAll, 1, { t, a, n ->
+    if (!(t is JsObject)) { jsThrowType("Method RegExp.prototype.@@matchAll called on incompatible receiver " + jsShortText(t)) }
+    jsRegExpMatchAll(t as JsObject, jsToString(jsArg(a, 0)))
+  })
+  jsMethod(rp, jsSymReplace, 2, { t, a, n ->
+    if (!(t is JsObject)) { jsThrowType("Method RegExp.prototype.@@replace called on incompatible receiver " + jsShortText(t)) }
+    jsRegExpReplace(t as JsObject, jsToString(jsArg(a, 0)), jsArg(a, 1))
+  })
+  jsMethod(rp, jsSymSearch, 1, { t, a, n ->
+    if (!(t is JsObject)) { jsThrowType("Method RegExp.prototype.@@search called on incompatible receiver " + jsShortText(t)) }
+    jsRegExpSearch(t as JsObject, jsToString(jsArg(a, 0)))
+  })
+  jsMethod(rp, jsSymSplit, 2, { t, a, n ->
+    if (!(t is JsObject)) { jsThrowType("Method RegExp.prototype.@@split called on incompatible receiver " + jsShortText(t)) }
+    jsRegExpSplit(t as JsObject, jsToString(jsArg(a, 0)), jsArg(a, 1))
+  })
+
+  // %RegExpStringIteratorPrototype%.
+  val ip = r.regExpStringIteratorProto
+  jsMethod(ip, "next", 0, { t, a, n ->
+    if (!(t is JsRegExpStringIterator)) {
+      jsThrowType("Method %RegExpStringIterator%.prototype.next called on incompatible receiver " + jsShortText(t))
+    }
+    val it = t as JsRegExpStringIterator
+    if (it.done) { return@jsMethod jsIterResult(jsUndefined, true) }
+    val result = jsRegExpExec(it.matcher, it.s)
+    if (result === null) {
+      it.done = true
+      return@jsMethod jsIterResult(jsUndefined, true)
+    }
+    if (!it.global) {
+      it.done = true
+      return@jsMethod jsIterResult(result, false)
+    }
+    val matched = jsToString(jsGet(result, "0"))
+    if (matched.isEmpty()) {
+      val thisIndex = jsToLength(it.matcher.getProp("lastIndex", it.matcher))
+      jsSet(it.matcher, "lastIndex", jsAdvanceIndex(it.s, thisIndex, it.unicode), true)
+    }
+    jsIterResult(result, false)
+  })
+  ip.defineOwn(jsSymToStringTag, jsDataDesc("RegExp String Iterator", jsConfigurable))
+
+  jsRegExpHook = JsRegExpHookIn()
+}

@@ -1,0 +1,82 @@
+// The real scripts of the Lykos plan's J5, made ready to run (tools/lykos/scripts.ww and the
+// tests lykos_scripts*.ww both use it): the tests of tests/remote/javascript-algorithms (written
+// for Jest, their imports named without an extension, as a bundler takes them) copied into a
+// folder with the files they import, each import naming its file (".js", or a folder's
+// "/index.js"), as Node and Lykos both need; beside them jestlike.mjs, our own runner in Jest's
+// manner, and for each test a module that runs it with that runner. Node and ww then run the
+// same files.
+
+val lykosSpecifiers = Regex("(from|import)(\\s*)(['\"])(\\.\\.?/[^'\"]*)['\"]")
+
+// The text of a file with each import of a relative path made to name its file.
+fun lykosNamed(file : FilePath, text : string) : string {
+  val dir = file.parent!!
+  return lykosSpecifiers.replace(text) { m ->
+    val spec = m.groupValues[4]
+    val quote = m.groupValues[3]
+    var to = spec
+    if (!dir.resolve(spec).isFile()) {
+      if (dir.resolve(spec + ".js").isFile()) {
+        to = spec + ".js"
+      } else if (dir.resolve(spec + "/index.js").isFile()) {
+        to = spec + "/index.js"
+      }
+    }
+    m.groupValues[1] + m.groupValues[2] + quote + to + quote
+  }
+}
+
+// The files a file imports by a relative path, as lykosNamed() names them.
+fun lykosImports(file : FilePath, text : string) : List<FilePath> {
+  val dir = file.parent!!
+  val found : List<FilePath> = []
+  for m in lykosSpecifiers.findAll(text) {
+    val target = dir.resolve(m.groupValues[4])
+    if (target.isFile()) { found.add(target) }
+  }
+  return found
+}
+
+// The tests of the folder's src: paths from the folder, in order.
+fun lykosScriptTests(from : FilePath) : List<string> {
+  val found : List<string> = []
+  for p in from.resolve("src").walk() {
+    if (p.name.endsWith(".test.js") and p.toString().replace("\\", "/").contains("/__test__/")) {
+      found.add(p.relativeTo(from).toString().replace("\\", "/"))
+    }
+  }
+  found.sort()
+  return found
+}
+
+// Makes the tests `tests` (paths from `from`, the javascript-algorithms folder) ready in `out`,
+// with the runner `runner`, and gives each test's module's name: its path without "src/",
+// "/__test__" and ".test.js", "/" made "_" ("src/algorithms/sorting/bubble-sort/__test__/
+// BubbleSort.test.js" is "algorithms_sorting_bubble-sort_BubbleSort", run as that name + ".mjs").
+fun prepareLykosScripts(runner : FilePath, from : FilePath, out : FilePath, tests : List<string>) : List<string> {
+  out.mkdir()
+  val copied : Set<string> = Set()
+  fun copy(file : FilePath) {
+    val key = file.toString()
+    if (key in copied) { return }
+    copied.add(key)
+    val text = lykosNamed(file, file.readText())
+    val target = out.resolve(file.relativeTo(from).toString())
+    target.parent!!.mkdir()
+    target.writeText(text)
+    // (Each import named first, so that what it names is found.)
+    for f in lykosImports(file, text) { copy(f.canonical()) }
+  }
+  out.resolve("package.json").writeText("{ \"type\": \"module\" }\n")
+  runner.copyTo(out.resolve("jestlike.mjs"), overwrite = true)
+  val names : List<string> = []
+  for t in tests {
+    copy(from.resolve(t).canonical())
+    var name = t
+    if (name.startsWith("src/")) { name = name[4..] }
+    name = name.replace("/__test__/", "/").replace(".test.js", "").replace("/", "_")
+    out.resolve(name + ".mjs").writeText("import \"./jestlike.mjs\";\nimport \"./" + t + "\";\nawait __jestlikeRun();\n")
+    names.add(name)
+  }
+  return names
+}

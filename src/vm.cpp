@@ -2238,14 +2238,14 @@ Value VM::snippyFrames() {
     return scriptFrames(snippy);
 }
 
-Value VM::jsnipFrames() {
+Value VM::lykosFrames() {
     return scriptFrames([](const std::string& source) {
         auto ends = [&](const char* tail) {
             const size_t n = std::strlen(tail);
             return source.size() >= n && source.compare(source.size() - n, n, tail) == 0;
         };
         // (Code made at run time: "eval at f (app.js:3), <anonymous>", as V8 names it.)
-        return ends(".js") || ends(".mjs") || ends(".cjs") || ends(".jsnip") || source.rfind("eval at ", 0) == 0;
+        return ends(".js") || ends(".mjs") || ends(".cjs") || ends(".lykos") || source.rfind("eval at ", 0) == 0;
     });
 }
 

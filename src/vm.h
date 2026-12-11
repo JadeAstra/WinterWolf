@@ -1060,9 +1060,9 @@ public:
     // How many of those there are, the module's own (<script>) left out: what a caught exception
     // keeps of where it was caught, with no text made (2026-12-02: a raise and its catch 4.6 us).
     int64_t snippyDepth();
-    // The calls under way in JSnip files (.js, .mjs, .cjs, .jsnip), innermost first, every one, as
-    // snippyFrames gives Snippy's: what an Error's stack is made of (lib/JSnip/Runtime).
-    Value jsnipFrames();
+    // The calls under way in Lykos files (.js, .mjs, .cjs, .lykos), innermost first, every one, as
+    // snippyFrames gives Snippy's: what an Error's stack is made of (lib/Lykos/Runtime).
+    Value lykosFrames();
     Value scriptFrames(const std::function<bool(const std::string&)>& ofScript);
 
     std::ostream* output;
@@ -1134,7 +1134,7 @@ public:
     // The event loop: tasks posted from any thread and timers, run on the main thread.
     void post(Value task);
     // A microtask: run on the main thread once what runs there now has ended, before anything else
-    // the loop has (JavaScript's queueMicrotask, for JSnip). runMicrotasks runs those waiting, and
+    // the loop has (JavaScript's queueMicrotask, for Lykos). runMicrotasks runs those waiting, and
     // those they add, until none is left: the loop does so before each turn.
     void postMicrotask(Value task);
     void runMicrotasks();

@@ -417,7 +417,7 @@ freed: `register(target, held)` watches `target` and gives a `Cleanable`, whose 
 off (until the action has run, even after the target is gone). What is registered beside an
 object is kept alive until then, so it may not hold the object itself, or the object is never
 freed. When the collector runs is its own business: they are for caches and for tidying up after
-what was forgotten, not for what a program must do. JSnip's `WeakRef` and `FinalizationRegistry`
+what was forgotten, not for what a program must do. Lykos's `WeakRef` and `FinalizationRegistry`
 are made on them.
 
 ```ww

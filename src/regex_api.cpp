@@ -173,7 +173,7 @@ void registerRegex(VM& vm) {
         }
     });
     def("snippyFlags", 1, 1, [](VM& vm, int, Value* args) -> Value { return Value::integer(patternOf(vm, args[0]).snippyFlags()); });
-    // A pattern in ECMAScript's syntax (JSnip's RegExp): `flags` regex.h's (kCaseInsensitive,
+    // A pattern in ECMAScript's syntax (Lykos's RegExp): `flags` regex.h's (kCaseInsensitive,
     // kMultiline, kDotAll, kEcmaUnicode, kEcmaSets; kEcma is added). The pattern compiled, or
     // [what is wrong], in V8's words.
     def("compileEcma", 2, 2, [](VM& vm, int, Value* args) -> Value {

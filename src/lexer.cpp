@@ -130,7 +130,7 @@ void Lexer::skipTrivia() {
         } else if (c == ' ' || c == '\t' || c == '\r') {
             pos_++;
         } else if (c == '\x01') {
-            // A line mark, "\x01" digits "\x01", which only a translator writes (JSnip's, which
+            // A line mark, "\x01" digits "\x01", which only a translator writes (Lykos's, which
             // moves a hoisted function to the top of its scope): what follows is that line of the
             // file it was made from, so that errors and traces name the script's own lines.
             size_t at = pos_ + 1;

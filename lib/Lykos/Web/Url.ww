@@ -1,0 +1,1373 @@
+// Lykos's URL and URLSearchParams (J4; the plan's question 3): the URL Standard's URLs
+// (url.spec.whatwg.org), read by its basic URL parser, state by state, and written back by its
+// serializer, as browsers and Node read them. Not ww's Web.Url, RFC 3986's, which keeps a URL as
+// it was written. A host not in ASCII is made ASCII by lower-casing it and Punycode: UTS 46's
+// whole mapping wants Unicode's IdnaMappingTable, which ww does not carry yet.
+
+import Lykos.Runtime.*
+
+// ---- The URL record ----
+
+class JsUrlRecord {
+  var scheme = ""
+  var username = ""
+  var password = ""
+  // The host as it is written back ("example.com", "1.2.3.4", "[::1]", an opaque host), "" the
+  // empty host, null none.
+  var host : string? = null
+  var port : int? = null
+  // The path's segments, or, where `opaque`, the one string opaquePath.
+  var path : List<string> = []
+  var opaque = false
+  var opaquePath = ""
+  var query : string? = null
+  var fragment : string? = null
+
+  fun copy() : JsUrlRecord {
+    val u = JsUrlRecord()
+    u.scheme = scheme
+    u.username = username
+    u.password = password
+    u.host = host
+    u.port = port
+    u.path = path.toList()
+    u.opaque = opaque
+    u.opaquePath = opaquePath
+    u.query = query
+    u.fragment = fragment
+    return u
+  }
+
+  view fun special() : bool => jsUrlDefaultPort(scheme) != -2
+  view fun includesCredentials() : bool => username != "" or password != ""
+  view fun cannotHaveCredentials() : bool => host === null or host == "" or scheme == "file"
+
+  view fun pathText() : string {
+    if (opaque) { return opaquePath }
+    val sb = StringBuilder()
+    for s in path { sb.append('/').append(s) }
+    return sb.toString()
+  }
+
+  view fun href(excludeFragment : bool = false) : string {
+    val sb = StringBuilder()
+    sb.append(scheme).append(':')
+    if (host !== null) {
+      sb.append("//")
+      if (includesCredentials()) {
+        sb.append(username)
+        if (password != "") { sb.append(':').append(password) }
+        sb.append('@')
+      }
+      sb.append(host!!)
+      if (port !== null) { sb.append(':').append(port!!.toString()) }
+    } else if (!opaque and path.size > 1 and path[0] == "") {
+      sb.append("/.")
+    }
+    sb.append(pathText())
+    if (query !== null) { sb.append('?').append(query!!) }
+    if (!excludeFragment and fragment !== null) { sb.append('#').append(fragment!!) }
+    return sb.toString()
+  }
+
+  // Its origin, written ("null" where it is opaque).
+  fun origin() : string {
+    if (scheme == "blob") {
+      val inner = jsUrlParse(pathText(), null, null, -1)
+      if (inner !== null and (inner!!.scheme == "http" or inner!!.scheme == "https")) { return inner!!.origin() }
+      return "null"
+    }
+    if (scheme in ["ftp", "http", "https", "ws", "wss"]) {
+      return scheme + "://" + host!! + (port === null ? "" : ":" + port!!.toString())
+    }
+    return "null"
+  }
+
+  // The Standard's "shorten a URL's path".
+  fun shorten() {
+    if (scheme == "file" and path.size == 1 and jsUrlNormalizedDrive(path[0])) { return }
+    if (path.size > 0) { path.removeAt(path.size - 1) }
+  }
+
+  // "Potentially strip trailing spaces from an opaque path".
+  fun stripOpaqueSpaces() {
+    if (!opaque or fragment !== null or query !== null) { return }
+    var end = opaquePath.size
+    while (end > 0 and opaquePath[end - 1] == ' ') { end -= 1 }
+    opaquePath = opaquePath[0..<end]
+  }
+}
+
+// A special scheme's default port; -1 for file, which has none; -2 for a scheme that is not special.
+fun jsUrlDefaultPort(scheme : string) : int {
+  if (scheme == "http" or scheme == "ws") { return 80 }
+  if (scheme == "https" or scheme == "wss") { return 443 }
+  if (scheme == "ftp") { return 21 }
+  if (scheme == "file") { return -1 }
+  return -2
+}
+
+// ---- Percent-encoding ----
+
+// The Standard's percent-encode sets, each holding the one before it.
+val jsUrlSetC0 = 0
+val jsUrlSetFragment = 1
+val jsUrlSetQuery = 2
+val jsUrlSetSpecialQuery = 3
+val jsUrlSetPath = 4
+val jsUrlSetUserinfo = 5
+val jsUrlSetComponent = 6
+val jsUrlSetForm = 7
+
+fun jsUrlInSet(set : int, c : int) : bool {
+  if (c < 0x20 or c > 0x7E) { return true }
+  if (set == jsUrlSetC0) { return false }
+  if (set == jsUrlSetFragment) { return c == 0x20 or c == 0x22 or c == 0x3C or c == 0x3E or c == 0x60 }
+  if (c == 0x20 or c == 0x22 or c == 0x23 or c == 0x3C or c == 0x3E) { return true }
+  if (set == jsUrlSetQuery) { return false }
+  if (set == jsUrlSetSpecialQuery) { return c == 0x27 }
+  if (c == 0x3F or c == 0x5E or c == 0x60 or c == 0x7B or c == 0x7D) { return true }
+  if (set == jsUrlSetPath) { return false }
+  if (c == 0x2F or c == 0x3A or c == 0x3B or c == 0x3D or c == 0x40 or (c >= 0x5B and c <= 0x5D) or c == 0x7C) { return true }
+  if (set == jsUrlSetUserinfo) { return false }
+  if (c == 0x24 or c == 0x25 or c == 0x26 or c == 0x2B or c == 0x2C) { return true }
+  if (set == jsUrlSetComponent) { return false }
+  return c == 0x21 or (c >= 0x27 and c <= 0x29) or c == 0x7E
+}
+
+val jsUrlHex = "0123456789ABCDEF"
+
+// The code point `c`, or its UTF-8 bytes as %XX where it is in `set`.
+fun jsUrlEncodeInto(sb : StringBuilder, c : int, set : int, spaceAsPlus : bool = false) {
+  if (spaceAsPlus and c == 0x20) {
+    sb.append('+')
+    return
+  }
+  if (!jsUrlInSet(set, c)) {
+    sb.append(c.char)
+    return
+  }
+  val bytes : List<int> = []
+  jsWebAddUtf8(bytes, c)
+  for b in bytes { sb.append('%').append(jsUrlHex[b >> 4]).append(jsUrlHex[b & 15]) }
+}
+
+fun jsUrlEncode(s : string, set : int, spaceAsPlus : bool = false) : string {
+  val sb = StringBuilder()
+  for ch in s { jsUrlEncodeInto(sb, ch.isKeptSurrogate() ? 0xFFFD : ch.code, set, spaceAsPlus) }
+  return sb.toString()
+}
+
+// The bytes of a string's UTF-8 with each %XX made the byte it names (the Standard's
+// "percent-decode").
+fun jsUrlPercentDecode(s : string) : List<int> {
+  val bytes = jsWebUtf8(s)
+  if (!(0x25 in bytes)) { return bytes }
+  val out : List<int> = []
+  var i = 0
+  while (i < bytes.size) {
+    val b = bytes[i]
+    if (b == 0x25 and i + 2 < bytes.size) {
+      val hi = jsHexValue(bytes[i + 1].char)
+      val lo = jsHexValue(bytes[i + 2].char)
+      if (hi >= 0 and lo >= 0) {
+        out.add(hi * 16 + lo)
+        i += 3
+        continue
+      }
+    }
+    out.add(b)
+    i += 1
+  }
+  return out
+}
+
+// ---- Hosts ----
+
+fun jsUrlForbiddenHost(c : int) : bool =>
+  c == 0 or c == 9 or c == 0xA or c == 0xD or c == 0x20 or c == 0x23 or c == 0x2F or c == 0x3A or c == 0x3C or
+  c == 0x3E or c == 0x3F or c == 0x40 or c == 0x5B or c == 0x5C or c == 0x5D or c == 0x5E or c == 0x7C
+
+fun jsUrlForbiddenDomain(c : int) : bool => jsUrlForbiddenHost(c) or c <= 0x1F or c == 0x25 or c == 0x7F
+
+// The host parser: the host written as the URL keeps it, or null where it is not one.
+fun jsUrlHostParse(input : string, isOpaque : bool) : string? {
+  if (input.startsWith("[")) {
+    if (!input.endsWith("]")) { return null }
+    val address = jsUrlIpv6Parse(input[1..<(input.size - 1)])
+    if (address === null) { return null }
+    return "[" + jsUrlIpv6Text(address!!) + "]"
+  }
+  if (isOpaque) {
+    for ch in input {
+      if (jsUrlForbiddenHost(ch.code)) { return null }
+    }
+    return jsUrlEncode(input, jsUrlSetC0)
+  }
+  val bytes = jsUrlPercentDecode(input)
+  val domain = jsWebUtf8Text(jsWebBytesOf(bytes), 0, bytes.size)
+  val ascii = jsUrlDomainToAscii(domain)
+  if (ascii === null) { return null }
+  if (jsUrlEndsInNumber(ascii!!)) { return jsUrlIpv4Parse(ascii!!) }
+  return ascii
+}
+
+// domain to ASCII, with UTS 46's ToASCII as far as ww has its data: ASCII lower-cased, the other
+// full stops made ".", the code points it ignores dropped, other letters lower-cased, labels not
+// in ASCII given as Punycode and labels in Punycode checked.
+fun jsUrlDomainToAscii(domain : string) : string? {
+  var ascii = true
+  for ch in domain {
+    if (ch.code >= 0x80) { ascii = false }
+  }
+  var result = ""
+  if (ascii and !jsUrlHasPunycodeLabel(domain)) {
+    result = domain.lower()
+  } else {
+    val mapped = StringBuilder()
+    for ch in domain {
+      val c = ch.isKeptSurrogate() ? 0xFFFD : ch.code
+      if (c == 0x3002 or c == 0xFF0E or c == 0xFF61) {
+        mapped.append('.')
+      } else if (c == 0xAD or c == 0x34F or (c >= 0x180B and c <= 0x180D) or c == 0x200B or c == 0x2060 or
+                 (c >= 0xFE00 and c <= 0xFE0F) or c == 0xFEFF) {
+        // (UTS 46 ignores these.)
+      } else if (c < 0x80) {
+        mapped.append((c >= 0x41 and c <= 0x5A ? c + 32 : c).char)
+      } else {
+        mapped.append(jsLower(c.char.toString()))
+      }
+    }
+    val labels : List<string> = []
+    for label in mapped.toString().split(".") {
+      var hasWide = false
+      for ch in label {
+        if (ch.code >= 0x80) { hasWide = true }
+      }
+      if (label.startsWith("xn--")) {
+        if (hasWide) { return null }
+        val decoded = jsPunycodeDecode(label[4..])
+        if (decoded === null or decoded!!.isEmpty()) { return null }
+        var allAscii = true
+        for c in decoded!! {
+          if (c >= 0x80) { allAscii = false }
+        }
+        if (allAscii) { return null }
+        labels.add(label)
+      } else if (hasWide) {
+        val cps : List<int> = []
+        for ch in label { cps.add(ch.code) }
+        val encoded = jsPunycodeEncode(cps)
+        if (encoded === null) { return null }
+        labels.add("xn--" + encoded!!)
+      } else {
+        labels.add(label)
+      }
+    }
+    result = labels.join(".")
+  }
+  if (result.isEmpty()) { return null }
+  for ch in result {
+    if (jsUrlForbiddenDomain(ch.code)) { return null }
+  }
+  return result
+}
+
+fun jsUrlHasPunycodeLabel(domain : string) : bool {
+  for label in domain.split(".") {
+    if (label.size >= 4 and label[0..<4].lower() == "xn--") { return true }
+  }
+  return false
+}
+
+// ---- Punycode (RFC 3492) ----
+
+val jsPunyBase = 36
+val jsPunyTMin = 1
+val jsPunyTMax = 26
+val jsPunySkew = 38
+val jsPunyDamp = 700
+
+fun jsPunyAdapt(delta0 : int, points : int, first : bool) : int {
+  var delta = first ? delta0 / jsPunyDamp : delta0 / 2
+  delta += delta / points
+  var k = 0
+  while (delta > ((jsPunyBase - jsPunyTMin) * jsPunyTMax) / 2) {
+    delta /= jsPunyBase - jsPunyTMin
+    k += jsPunyBase
+  }
+  return k + (jsPunyBase - jsPunyTMin + 1) * delta / (delta + jsPunySkew)
+}
+
+fun jsPunyDigit(d : int) : char => (d < 26 ? d + 97 : d + 22).char
+
+fun jsPunycodeEncode(input : view List<int>) : string? {
+  val sb = StringBuilder()
+  for c in input {
+    if (c < 0x80) { sb.append(c.char) }
+  }
+  val basic = sb.size
+  var handled = basic
+  if (basic > 0) { sb.append('-') }
+  var n = 128
+  var delta = 0
+  var bias = 72
+  while (handled < input.size) {
+    var m = 0x7FFFFFFF
+    for c in input {
+      if (c >= n and c < m) { m = c }
+    }
+    delta += (m - n) * (handled + 1)
+    if (delta > 0x7FFFFFFF) { return null }
+    n = m
+    for c in input {
+      if (c < n) { delta += 1 }
+      if (c == n) {
+        var q = delta
+        var k = jsPunyBase
+        while (true) {
+          val t = k <= bias ? jsPunyTMin : k >= bias + jsPunyTMax ? jsPunyTMax : k - bias
+          if (q < t) { break }
+          sb.append(jsPunyDigit(t + (q - t) % (jsPunyBase - t)))
+          q = (q - t) / (jsPunyBase - t)
+          k += jsPunyBase
+        }
+        sb.append(jsPunyDigit(q))
+        bias = jsPunyAdapt(delta, handled + 1, handled == basic)
+        delta = 0
+        handled += 1
+      }
+    }
+    delta += 1
+    n += 1
+  }
+  return sb.toString()
+}
+
+fun jsPunycodeDecode(input : string) : List<int>? {
+  val out : List<int> = []
+  val last = input.lastIndexOf('-')
+  var i = 0
+  if (last > 0) {
+    for j in 0..<last {
+      val c = input[j].code
+      if (c >= 0x80) { return null }
+      out.add(c)
+    }
+  }
+  var at = last > 0 ? last + 1 : 0
+  var n = 128
+  var bias = 72
+  while (at < input.size) {
+    val oldi = i
+    var w = 1
+    var k = jsPunyBase
+    while (true) {
+      if (at >= input.size) { return null }
+      val c = input[at].code
+      at += 1
+      val digit = c >= 0x30 and c <= 0x39 ? c - 22 : c >= 0x41 and c <= 0x5A ? c - 0x41 : c >= 0x61 and c <= 0x7A ? c - 0x61 : -1
+      if (digit < 0) { return null }
+      i += digit * w
+      if (i > 0x7FFFFFFF) { return null }
+      val t = k <= bias ? jsPunyTMin : k >= bias + jsPunyTMax ? jsPunyTMax : k - bias
+      if (digit < t) { break }
+      w *= jsPunyBase - t
+      if (w > 0x7FFFFFFF) { return null }
+      k += jsPunyBase
+    }
+    bias = jsPunyAdapt(i - oldi, out.size + 1, oldi == 0)
+    n += i / (out.size + 1)
+    if (n > 0x10FFFF) { return null }
+    i %= out.size + 1
+    out.add(i, n)
+    i += 1
+  }
+  return out
+}
+
+// ---- IPv4 and IPv6 addresses ----
+
+fun jsUrlEndsInNumber(s : string) : bool {
+  val parts = s.split(".").toList()
+  if (parts[parts.size - 1] == "") {
+    if (parts.size == 1) { return false }
+    parts.removeAt(parts.size - 1)
+  }
+  val last = parts[parts.size - 1]
+  if (last != "") {
+    var digits = true
+    for ch in last {
+      if (ch < '0' or ch > '9') { digits = false }
+    }
+    if (digits) { return true }
+  }
+  return jsUrlIpv4Number(last) >= 0
+}
+
+// An IPv4 part's number, decimal, octal (0...) or hexadecimal (0x...), at most 2^40; -1 where it
+// is not one.
+fun jsUrlIpv4Number(s0 : string) : int {
+  var s = s0
+  if (s == "") { return -1 }
+  var radix = 10
+  if (s.size >= 2 and (s.startsWith("0x") or s.startsWith("0X"))) {
+    s = s[2..]
+    radix = 16
+  } else if (s.size >= 2 and s[0] == '0') {
+    s = s[1..]
+    radix = 8
+  }
+  if (s == "") { return 0 }
+  var v = 0
+  for ch in s {
+    val d = jsHexValue(ch)
+    if (d < 0 or d >= radix) { return -1 }
+    if (v < 1099511627776) { v = v * radix + d }
+  }
+  return v
+}
+
+fun jsUrlIpv4Parse(s : string) : string? {
+  val parts = s.split(".").toList()
+  if (parts[parts.size - 1] == "" and parts.size > 1) { parts.removeAt(parts.size - 1) }
+  if (parts.size > 4) { return null }
+  val numbers : List<int> = []
+  for p in parts {
+    val v = jsUrlIpv4Number(p)
+    if (v < 0) { return null }
+    numbers.add(v)
+  }
+  for i in 0..<(numbers.size - 1) {
+    if (numbers[i] > 255) { return null }
+  }
+  var limit = 1
+  for i in 0..<(5 - numbers.size) { limit *= 256 }
+  if (numbers[numbers.size - 1] >= limit) { return null }
+  var address = numbers[numbers.size - 1]
+  for i in 0..<(numbers.size - 1) {
+    var place = 1
+    for j in 0..<(3 - i) { place *= 256 }
+    address += numbers[i] * place
+  }
+  return (address >> 24).toString() + "." + ((address >> 16) & 255).toString() + "." + ((address >> 8) & 255).toString() + "." + (address & 255).toString()
+}
+
+fun jsUrlIpv6Parse(s : string) : List<int>? {
+  val address : List<int> = [0, 0, 0, 0, 0, 0, 0, 0]
+  val cps : List<int> = []
+  for ch in s { cps.add(ch.code) }
+  val n = cps.size
+  var piece = 0
+  var compress = -1
+  var p = 0
+  val at = { i : int -> i < n ? cps[i] : -1 }
+  if (at(p) == 0x3A) {
+    if (at(p + 1) != 0x3A) { return null }
+    p += 2
+    piece += 1
+    compress = piece
+  }
+  while (at(p) != -1) {
+    if (piece == 8) { return null }
+    if (at(p) == 0x3A) {
+      if (compress != -1) { return null }
+      p += 1
+      piece += 1
+      compress = piece
+      continue
+    }
+    var value = 0
+    var length = 0
+    while (length < 4 and at(p) != -1 and jsHexValue(at(p).char) >= 0) {
+      value = value * 16 + jsHexValue(at(p).char)
+      p += 1
+      length += 1
+    }
+    if (at(p) == 0x2E) {
+      if (length == 0) { return null }
+      p -= length
+      if (piece > 6) { return null }
+      var seen = 0
+      while (at(p) != -1) {
+        var part = -1
+        if (seen > 0) {
+          if (at(p) == 0x2E and seen < 4) { p += 1 } else { return null }
+        }
+        if (at(p) < 0x30 or at(p) > 0x39) { return null }
+        while (at(p) >= 0x30 and at(p) <= 0x39) {
+          val d = at(p) - 0x30
+          if (part == -1) {
+            part = d
+          } else if (part == 0) {
+            return null
+          } else {
+            part = part * 10 + d
+          }
+          if (part > 255) { return null }
+          p += 1
+        }
+        address[piece] = address[piece] * 0x100 + part
+        seen += 1
+        if (seen == 2 or seen == 4) { piece += 1 }
+      }
+      if (seen != 4) { return null }
+      break
+    } else if (at(p) == 0x3A) {
+      p += 1
+      if (at(p) == -1) { return null }
+    } else if (at(p) != -1) {
+      return null
+    }
+    address[piece] = value
+    piece += 1
+  }
+  if (compress != -1) {
+    var swaps = piece - compress
+    piece = 7
+    while (piece != 0 and swaps > 0) {
+      val t = address[piece]
+      address[piece] = address[compress + swaps - 1]
+      address[compress + swaps - 1] = t
+      piece -= 1
+      swaps -= 1
+    }
+  } else if (piece != 8) {
+    return null
+  }
+  return address
+}
+
+fun jsUrlIpv6Text(address : view List<int>) : string {
+  // The first longest run of two or more zeros, written "::".
+  var best = -1
+  var bestLength = 1
+  var i = 0
+  while (i < 8) {
+    if (address[i] == 0) {
+      var j = i
+      while (j < 8 and address[j] == 0) { j += 1 }
+      if (j - i > bestLength) {
+        best = i
+        bestLength = j - i
+      }
+      i = j
+    } else {
+      i += 1
+    }
+  }
+  val sb = StringBuilder()
+  var ignore0 = false
+  for k in 0..<8 {
+    if (ignore0 and address[k] == 0) { continue }
+    ignore0 = false
+    if (k == best) {
+      sb.append(k == 0 ? "::" : ":")
+      ignore0 = true
+      continue
+    }
+    sb.append(address[k].toString(16))
+    if (k != 7) { sb.append(':') }
+  }
+  return sb.toString()
+}
+
+// ---- The basic URL parser ----
+
+val jsUrlSchemeStart = 0
+val jsUrlScheme = 1
+val jsUrlNoScheme = 2
+val jsUrlSpecialRelativeOrAuthority = 3
+val jsUrlPathOrAuthority = 4
+val jsUrlRelative = 5
+val jsUrlRelativeSlash = 6
+val jsUrlSpecialAuthoritySlashes = 7
+val jsUrlSpecialAuthorityIgnoreSlashes = 8
+val jsUrlAuthority = 9
+val jsUrlHost = 10
+val jsUrlHostname = 11
+val jsUrlPort = 12
+val jsUrlFile = 13
+val jsUrlFileSlash = 14
+val jsUrlFileHost = 15
+val jsUrlPathStart = 16
+val jsUrlPath = 17
+val jsUrlOpaquePath = 18
+val jsUrlQuery = 19
+val jsUrlFragment = 20
+
+fun jsUrlAlpha(c : int) : bool => (c >= 0x41 and c <= 0x5A) or (c >= 0x61 and c <= 0x7A)
+fun jsUrlDigit(c : int) : bool => c >= 0x30 and c <= 0x39
+fun jsUrlAsciiLower(c : int) : int => c >= 0x41 and c <= 0x5A ? c + 32 : c
+
+fun jsUrlDrive(s : string) : bool => s.size == 2 and jsUrlAlpha(s[0].code) and (s[1] == ':' or s[1] == '|')
+fun jsUrlNormalizedDrive(s : string) : bool => s.size == 2 and jsUrlAlpha(s[0].code) and s[1] == ':'
+
+fun jsUrlStartsWithDrive(cps : view List<int>, from : int) : bool {
+  val n = cps.size - from
+  if (n < 2 or !jsUrlAlpha(cps[from]) or (cps[from + 1] != 0x3A and cps[from + 1] != 0x7C)) { return false }
+  if (n == 2) { return true }
+  val c = cps[from + 2]
+  return c == 0x2F or c == 0x5C or c == 0x3F or c == 0x23
+}
+
+fun jsUrlSingleDot(s : string) : bool => s == "." or s.lower() == "%2e"
+fun jsUrlDoubleDot(s : string) : bool {
+  val l = s.lower()
+  return l == ".." or l == ".%2e" or l == "%2e." or l == "%2e%2e"
+}
+
+// The basic URL parser: `input` read against `base`, giving a new URL record, or null where it is
+// not a URL. With `url` and a state to start in, `override` (a setter's), it changes `url` and
+// gives it, or null where it stopped at a failure (the setters take both alike).
+fun jsUrlParse(input : string, base : JsUrlRecord?, url0 : JsUrlRecord?, override : int) : JsUrlRecord? {
+  val url = url0 ?: JsUrlRecord()
+  val cps : List<int> = []
+  for ch in input {
+    val c = ch.isKeptSurrogate() ? 0xFFFD : ch.code
+    if (c != 9 and c != 0xA and c != 0xD) { cps.add(c) }
+  }
+  if (url0 === null) {
+    var a = 0
+    var b = cps.size
+    while (a < b and cps[a] <= 0x20) { a += 1 }
+    while (b > a and cps[b - 1] <= 0x20) { b -= 1 }
+    if (a > 0 or b < cps.size) {
+      val kept = cps[a..<b].toList()
+      cps.clear()
+      cps.addAll(kept)
+    }
+  }
+  val n = cps.size
+  val given = override >= 0
+  var state = given ? override : jsUrlSchemeStart
+  var buffer = StringBuilder()
+  var atSignSeen = false
+  var insideBrackets = false
+  var passwordTokenSeen = false
+  var p = 0
+  val at = { i : int -> i >= 0 and i < n ? cps[i] : -1 }
+  while (true) {
+    val c = at(p)
+    if (state == jsUrlSchemeStart) {
+      if (jsUrlAlpha(c)) {
+        buffer.append(jsUrlAsciiLower(c).char)
+        state = jsUrlScheme
+      } else if (!given) {
+        state = jsUrlNoScheme
+        p -= 1
+      } else {
+        return null
+      }
+    } else if (state == jsUrlScheme) {
+      if (c != -1 and (jsUrlAlpha(c) or jsUrlDigit(c) or c == 0x2B or c == 0x2D or c == 0x2E)) {
+        buffer.append(jsUrlAsciiLower(c).char)
+      } else if (c == 0x3A) {
+        val scheme = buffer.toString()
+        if (given) {
+          val nowSpecial = jsUrlDefaultPort(scheme) != -2
+          if (url.special() != nowSpecial) { return url }
+          if ((url.includesCredentials() or url.port !== null) and scheme == "file") { return url }
+          if (url.scheme == "file" and url.host == "") { return url }
+        }
+        url.scheme = scheme
+        if (given) {
+          if (url.port !== null and url.port!! == jsUrlDefaultPort(scheme)) { url.port = null }
+          return url
+        }
+        buffer = StringBuilder()
+        if (scheme == "file") {
+          state = jsUrlFile
+        } else if (url.special() and base !== null and base!!.scheme == scheme) {
+          state = jsUrlSpecialRelativeOrAuthority
+        } else if (url.special()) {
+          state = jsUrlSpecialAuthoritySlashes
+        } else if (at(p + 1) == 0x2F) {
+          state = jsUrlPathOrAuthority
+          p += 1
+        } else {
+          url.opaque = true
+          url.opaquePath = ""
+          state = jsUrlOpaquePath
+        }
+      } else if (!given) {
+        buffer = StringBuilder()
+        state = jsUrlNoScheme
+        p = -1
+      } else {
+        return null
+      }
+    } else if (state == jsUrlNoScheme) {
+      if (base === null or (base!!.opaque and c != 0x23)) { return null }
+      if (base!!.opaque and c == 0x23) {
+        url.scheme = base!!.scheme
+        url.opaque = true
+        url.opaquePath = base!!.opaquePath
+        url.query = base!!.query
+        url.fragment = ""
+        state = jsUrlFragment
+      } else if (base!!.scheme != "file") {
+        state = jsUrlRelative
+        p -= 1
+      } else {
+        state = jsUrlFile
+        p -= 1
+      }
+    } else if (state == jsUrlSpecialRelativeOrAuthority) {
+      if (c == 0x2F and at(p + 1) == 0x2F) {
+        state = jsUrlSpecialAuthorityIgnoreSlashes
+        p += 1
+      } else {
+        state = jsUrlRelative
+        p -= 1
+      }
+    } else if (state == jsUrlPathOrAuthority) {
+      if (c == 0x2F) {
+        state = jsUrlAuthority
+      } else {
+        state = jsUrlPath
+        p -= 1
+      }
+    } else if (state == jsUrlRelative) {
+      val b = base!!
+      url.scheme = b.scheme
+      if (c == 0x2F or (url.special() and c == 0x5C)) {
+        state = jsUrlRelativeSlash
+      } else {
+        url.username = b.username
+        url.password = b.password
+        url.host = b.host
+        url.port = b.port
+        url.path = b.path.toList()
+        url.query = b.query
+        if (c == 0x3F) {
+          url.query = ""
+          state = jsUrlQuery
+        } else if (c == 0x23) {
+          url.fragment = ""
+          state = jsUrlFragment
+        } else if (c != -1) {
+          url.query = null
+          url.shorten()
+          state = jsUrlPath
+          p -= 1
+        }
+      }
+    } else if (state == jsUrlRelativeSlash) {
+      if (url.special() and (c == 0x2F or c == 0x5C)) {
+        state = jsUrlSpecialAuthorityIgnoreSlashes
+      } else if (c == 0x2F) {
+        state = jsUrlAuthority
+      } else {
+        url.username = base!!.username
+        url.password = base!!.password
+        url.host = base!!.host
+        url.port = base!!.port
+        state = jsUrlPath
+        p -= 1
+      }
+    } else if (state == jsUrlSpecialAuthoritySlashes) {
+      state = jsUrlSpecialAuthorityIgnoreSlashes
+      if (c == 0x2F and at(p + 1) == 0x2F) { p += 1 } else { p -= 1 }
+    } else if (state == jsUrlSpecialAuthorityIgnoreSlashes) {
+      if (c != 0x2F and c != 0x5C) {
+        state = jsUrlAuthority
+        p -= 1
+      }
+    } else if (state == jsUrlAuthority) {
+      if (c == 0x40) {
+        val had = buffer.toString()
+        val text = atSignSeen ? "%40" + had : had
+        atSignSeen = true
+        val user = StringBuilder()
+        val pass = StringBuilder()
+        for ch in text {
+          if (ch == ':' and !passwordTokenSeen) {
+            passwordTokenSeen = true
+            continue
+          }
+          jsUrlEncodeInto(passwordTokenSeen ? pass : user, ch.code, jsUrlSetUserinfo)
+        }
+        url.username += user.toString()
+        url.password += pass.toString()
+        buffer = StringBuilder()
+      } else if (c == -1 or c == 0x2F or c == 0x3F or c == 0x23 or (url.special() and c == 0x5C)) {
+        if (atSignSeen and buffer.size == 0) { return null }
+        p -= buffer.toString().size + 1
+        buffer = StringBuilder()
+        state = jsUrlHost
+      } else {
+        buffer.append(c.char)
+      }
+    } else if (state == jsUrlHost or state == jsUrlHostname) {
+      if (given and url.scheme == "file") {
+        p -= 1
+        state = jsUrlFileHost
+      } else if (c == 0x3A and !insideBrackets) {
+        if (buffer.size == 0) { return null }
+        if (given and override == jsUrlHostname) { return null }
+        val host = jsUrlHostParse(buffer.toString(), !url.special())
+        if (host === null) { return null }
+        url.host = host
+        buffer = StringBuilder()
+        state = jsUrlPort
+      } else if (c == -1 or c == 0x2F or c == 0x3F or c == 0x23 or (url.special() and c == 0x5C)) {
+        p -= 1
+        if (url.special() and buffer.size == 0) { return null }
+        if (given and buffer.size == 0 and (url.includesCredentials() or url.port !== null)) { return null }
+        val host = jsUrlHostParse(buffer.toString(), !url.special())
+        if (host === null) { return null }
+        url.host = host
+        buffer = StringBuilder()
+        state = jsUrlPathStart
+        if (given) { return url }
+      } else {
+        if (c == 0x5B) { insideBrackets = true }
+        if (c == 0x5D) { insideBrackets = false }
+        buffer.append(c.char)
+      }
+    } else if (state == jsUrlPort) {
+      if (jsUrlDigit(c)) {
+        buffer.append(c.char)
+      } else if (c == -1 or c == 0x2F or c == 0x3F or c == 0x23 or (url.special() and c == 0x5C) or given) {
+        if (buffer.size != 0) {
+          var port = 0
+          for ch in buffer.toString() {
+            port = port * 10 + (ch.code - 0x30)
+            if (port > 65535) { return null }
+          }
+          url.port = port == jsUrlDefaultPort(url.scheme) ? null : port
+          buffer = StringBuilder()
+          if (given) { return url }
+        }
+        if (given) { return null }
+        state = jsUrlPathStart
+        p -= 1
+      } else {
+        return null
+      }
+    } else if (state == jsUrlFile) {
+      url.scheme = "file"
+      url.host = ""
+      if (c == 0x2F or c == 0x5C) {
+        state = jsUrlFileSlash
+      } else if (base !== null and base!!.scheme == "file") {
+        url.host = base!!.host
+        url.path = base!!.path.toList()
+        url.query = base!!.query
+        if (c == 0x3F) {
+          url.query = ""
+          state = jsUrlQuery
+        } else if (c == 0x23) {
+          url.fragment = ""
+          state = jsUrlFragment
+        } else if (c != -1) {
+          url.query = null
+          if (!jsUrlStartsWithDrive(cps, p)) { url.shorten() } else { url.path = [] }
+          state = jsUrlPath
+          p -= 1
+        }
+      } else {
+        state = jsUrlPath
+        p -= 1
+      }
+    } else if (state == jsUrlFileSlash) {
+      if (c == 0x2F or c == 0x5C) {
+        state = jsUrlFileHost
+      } else {
+        if (base !== null and base!!.scheme == "file") {
+          url.host = base!!.host
+          if (!jsUrlStartsWithDrive(cps, p) and base!!.path.size > 0 and jsUrlNormalizedDrive(base!!.path[0])) {
+            url.path.add(base!!.path[0])
+          }
+        }
+        state = jsUrlPath
+        p -= 1
+      }
+    } else if (state == jsUrlFileHost) {
+      if (c == -1 or c == 0x2F or c == 0x5C or c == 0x3F or c == 0x23) {
+        p -= 1
+        val text = buffer.toString()
+        if (!given and jsUrlDrive(text)) {
+          // (The drive letter stays in the buffer, for the path state.)
+          state = jsUrlPath
+        } else if (text == "") {
+          url.host = ""
+          if (given) { return url }
+          state = jsUrlPathStart
+        } else {
+          var host = jsUrlHostParse(text, false)
+          if (host === null) { return null }
+          if (host == "localhost") { host = "" }
+          url.host = host
+          if (given) { return url }
+          buffer = StringBuilder()
+          state = jsUrlPathStart
+        }
+      } else {
+        buffer.append(c.char)
+      }
+    } else if (state == jsUrlPathStart) {
+      if (url.special()) {
+        state = jsUrlPath
+        if (c != 0x2F and c != 0x5C) { p -= 1 }
+      } else if (!given and c == 0x3F) {
+        url.query = ""
+        state = jsUrlQuery
+      } else if (!given and c == 0x23) {
+        url.fragment = ""
+        state = jsUrlFragment
+      } else if (c != -1) {
+        state = jsUrlPath
+        if (c != 0x2F) { p -= 1 }
+      } else if (given and url.host === null) {
+        url.path.add("")
+      }
+    } else if (state == jsUrlPath) {
+      val slash = c == 0x2F or (url.special() and c == 0x5C)
+      if (c == -1 or slash or (!given and (c == 0x3F or c == 0x23))) {
+        val segment = buffer.toString()
+        if (jsUrlDoubleDot(segment)) {
+          url.shorten()
+          if (!slash) { url.path.add("") }
+        } else if (jsUrlSingleDot(segment) and !slash) {
+          url.path.add("")
+        } else if (!jsUrlSingleDot(segment)) {
+          if (url.scheme == "file" and url.path.isEmpty() and jsUrlDrive(segment)) {
+            url.path.add(segment[0].toString() + ":")
+          } else {
+            url.path.add(segment)
+          }
+        }
+        buffer = StringBuilder()
+        if (c == 0x3F) {
+          url.query = ""
+          state = jsUrlQuery
+        }
+        if (c == 0x23) {
+          url.fragment = ""
+          state = jsUrlFragment
+        }
+      } else {
+        jsUrlEncodeInto(buffer, c, jsUrlSetPath)
+      }
+    } else if (state == jsUrlOpaquePath) {
+      if (c == 0x3F) {
+        url.query = ""
+        state = jsUrlQuery
+      } else if (c == 0x23) {
+        url.fragment = ""
+        state = jsUrlFragment
+      } else if (c == 0x20) {
+        val next = at(p + 1)
+        url.opaquePath += next == 0x3F or next == 0x23 ? "%20" : " "
+      } else if (c != -1) {
+        val sb = StringBuilder()
+        jsUrlEncodeInto(sb, c, jsUrlSetC0)
+        url.opaquePath += sb.toString()
+      }
+    } else if (state == jsUrlQuery) {
+      if ((!given and c == 0x23) or c == -1) {
+        val set = url.special() ? jsUrlSetSpecialQuery : jsUrlSetQuery
+        url.query = (url.query ?: "") + jsUrlEncode(buffer.toString(), set)
+        buffer = StringBuilder()
+        if (c == 0x23) {
+          url.fragment = ""
+          state = jsUrlFragment
+        }
+      } else {
+        buffer.append(c.char)
+      }
+    } else if (state == jsUrlFragment) {
+      if (c != -1) {
+        val sb = StringBuilder()
+        jsUrlEncodeInto(sb, c, jsUrlSetFragment)
+        url.fragment = (url.fragment ?: "") + sb.toString()
+      }
+    }
+    if (p >= n) { break }
+    p += 1
+  }
+  return url
+}
+
+// ---- application/x-www-form-urlencoded ----
+
+class JsUrlPair(var name : string, var value : string)
+
+fun jsFormParse(input : string) : List<JsUrlPair> {
+  val out : List<JsUrlPair> = []
+  for part in input.split("&") {
+    if (part == "") { continue }
+    val eq = part.indexOf('=')
+    var name = eq >= 0 ? part[0..<eq] : part
+    var value = eq >= 0 ? part[(eq + 1)..] : ""
+    name = name.replace("+", " ")
+    value = value.replace("+", " ")
+    val nb = jsUrlPercentDecode(name)
+    val vb = jsUrlPercentDecode(value)
+    out.add(JsUrlPair(jsWebUtf8Text(jsWebBytesOf(nb), 0, nb.size), jsWebUtf8Text(jsWebBytesOf(vb), 0, vb.size)))
+  }
+  return out
+}
+
+fun jsFormText(list : view List<JsUrlPair>) : string {
+  val sb = StringBuilder()
+  for i in 0..<list.size {
+    if (i > 0) { sb.append('&') }
+    sb.append(jsUrlEncode(list[i].name, jsUrlSetForm, true)).append('=').append(jsUrlEncode(list[i].value, jsUrlSetForm, true))
+  }
+  return sb.toString()
+}
+
+// A USVString: lone surrogates U+FFFD.
+fun jsWebUsv(v : any?) : string {
+  val s = jsToString(v)
+  if (!jsHasKeptSurrogate(s)) { return s }
+  val sb = StringBuilder()
+  for c in s { sb.append(c.isKeptSurrogate() ? '\u{FFFD}' : c) }
+  return sb.toString()
+}
+
+// ---- URL and URLSearchParams ----
+
+class JsUrlObject(proto : JsObject?, var url : JsUrlRecord) : JsObject(proto) {
+  var params : JsSearchParams? = null
+
+  override view fun className() : string => "URL"
+
+  override fun inspected(ctx : JsInspectCtx, recurseTimes : int) : string? {
+    if (recurseTimes > ctx.depth) { return "[URL]" }
+    val u = url
+    val fields : List<string> = ["href: " + jsQuote(u.href()), "origin: " + jsQuote(u.origin()), "protocol: " + jsQuote(u.scheme + ":"),
+      "username: " + jsQuote(u.username), "password: " + jsQuote(u.password), "host: " + jsQuote(jsUrlHostText(u)),
+      "hostname: " + jsQuote(u.host ?: ""), "port: " + jsQuote(u.port === null ? "" : u.port!!.toString()),
+      "pathname: " + jsQuote(u.pathText()), "search: " + jsQuote(jsUrlSearchText(u)),
+      "searchParams: " + (params === null ? "URLSearchParams {}" : params!!.inspected(ctx, recurseTimes + 1)!!), "hash: " + jsQuote(jsUrlHashText(u))]
+    val pad = " ".repeat(ctx.indentationLvl + 2)
+    return "URL {\n" + fields.map { pad + it }.join(",\n") + "\n" + " ".repeat(ctx.indentationLvl) + "}"
+  }
+}
+
+class JsSearchParams(proto : JsObject?) : JsObject(proto) {
+  var list : List<JsUrlPair> = []
+  var url : JsUrlObject? = null
+
+  override view fun className() : string => "URLSearchParams"
+
+  override fun inspected(ctx : JsInspectCtx, recurseTimes : int) : string? {
+    if (list.isEmpty()) { return "URLSearchParams {}" }
+    if (recurseTimes > ctx.depth) { return "[URLSearchParams]" }
+    val parts = list.map { jsQuote(it.name) + " => " + jsQuote(it.value) }
+    val one = "URLSearchParams { " + parts.join(", ") + " }"
+    if (one.size <= ctx.breakLength) { return one }
+    val pad = " ".repeat(ctx.indentationLvl + 2)
+    return "URLSearchParams {\n" + parts.map { pad + it }.join(",\n") + " }"
+  }
+
+  // The Standard's "update": the URL's query made the list's.
+  fun update() {
+    if (url === null) { return }
+    val text = jsFormText(list)
+    url!!.url.query = text == "" ? null : text
+    if (text == "") { url!!.url.stripOpaqueSpaces() }
+  }
+}
+
+class JsSearchParamsIterator(proto : JsObject?, val params : JsSearchParams, val kind : int) : JsObject(proto) {
+  var index = 0
+  override view fun className() : string => "URLSearchParams Iterator"
+}
+
+fun jsUrlHostText(u : JsUrlRecord) : string => u.host === null ? "" : u.port === null ? u.host!! : u.host!! + ":" + u.port!!.toString()
+fun jsUrlSearchText(u : JsUrlRecord) : string => u.query === null or u.query == "" ? "" : "?" + u.query!!
+fun jsUrlHashText(u : JsUrlRecord) : string => u.fragment === null or u.fragment == "" ? "" : "#" + u.fragment!!
+
+fun jsUrlInvalid(input : string, base : string?) : nothing {
+  val e = jsWebError(jsRealm.typeErrorProto, "Invalid URL", "ERR_INVALID_URL")
+  e.defineOwn("input", jsDataDesc(input, jsWritable | jsEnumerable | jsConfigurable))
+  if (base !== null) { e.defineOwn("base", jsDataDesc(base!!, jsWritable | jsEnumerable | jsConfigurable)) }
+  throw JsThrown(e)
+}
+
+// The URL `input` names against `base` (undefined for none), or null.
+fun jsUrlFrom(input : string, base : any?) : JsUrlRecord? {
+  var b : JsUrlRecord? = null
+  if (base !== jsUndefined) {
+    b = jsUrlParse(jsWebUsv(base), null, null, -1)
+    if (b === null) { return null }
+  }
+  return jsUrlParse(input, b, null, -1)
+}
+
+fun jsNewUrlObject(proto : JsObject, record : JsUrlRecord, paramsProto : JsObject) : JsUrlObject {
+  val o = JsUrlObject(proto, record)
+  val sp = JsSearchParams(paramsProto)
+  sp.url = o
+  if (record.query !== null) { sp.list = jsFormParse(record.query!!) }
+  o.params = sp
+  return o
+}
+
+fun jsInstallUrl(r : JsRealm) {
+  val up = JsObject(r.objectProto)
+  val spp = JsObject(r.objectProto)
+  val ctor = jsWebConstructor(r, "URL", 1, up, { t, a, n ->
+    if (n === jsUndefined) { jsThrowType("Class constructor URL cannot be invoked without 'new'") }
+    if (a.isEmpty()) { jsWebMissing("url") }
+    val input = jsWebUsv(jsArg(a, 0))
+    val base = jsArg(a, 1)
+    val record = jsUrlFrom(input, base)
+    if (record === null) { jsUrlInvalid(input, base === jsUndefined ? null : jsWebUsv(base)) }
+    jsNewUrlObject(jsProtoFrom(n, up), record!!, spp)
+  })
+  jsWebMethod(ctor, "canParse", 1, { t, a, n ->
+    if (a.isEmpty()) { jsWebMissing("url") }
+    jsUrlFrom(jsWebUsv(jsArg(a, 0)), jsArg(a, 1)) !== null
+  })
+  jsWebMethod(ctor, "parse", 1, { t, a, n ->
+    if (a.isEmpty()) { jsWebMissing("url") }
+    val record = jsUrlFrom(jsWebUsv(jsArg(a, 0)), jsArg(a, 1))
+    record === null ? null : jsNewUrlObject(up, record!!, spp)
+  })
+  val me = { t : any? -> t is JsUrlObject ? t as JsUrlObject : jsWebIllegal("URL") }
+  jsWebMethod(up, "toString", 0, { t, a, n -> me(t).url.href() })
+  jsWebGetter(up, "href", { t, a, n -> me(t).url.href() }, { t, a, n ->
+    val o = me(t)
+    val input = jsWebUsv(jsArg(a, 0))
+    val record = jsUrlParse(input, null, null, -1)
+    if (record === null) { jsUrlInvalid(input, null) }
+    o.url = record!!
+    o.params!!.list = record!!.query === null ? [] : jsFormParse(record!!.query!!)
+    jsUndefined
+  })
+  jsWebGetter(up, "origin", { t, a, n -> me(t).url.origin() })
+  jsWebGetter(up, "protocol", { t, a, n -> me(t).url.scheme + ":" }, { t, a, n ->
+    val o = me(t)
+    jsUrlParse(jsWebUsv(jsArg(a, 0)) + ":", null, o.url, jsUrlSchemeStart)
+    jsUndefined
+  })
+  jsWebGetter(up, "username", { t, a, n -> me(t).url.username }, { t, a, n ->
+    val o = me(t)
+    val v = jsWebUsv(jsArg(a, 0))
+    if (!o.url.cannotHaveCredentials()) { o.url.username = jsUrlEncode(v, jsUrlSetUserinfo) }
+    jsUndefined
+  })
+  jsWebGetter(up, "password", { t, a, n -> me(t).url.password }, { t, a, n ->
+    val o = me(t)
+    val v = jsWebUsv(jsArg(a, 0))
+    if (!o.url.cannotHaveCredentials()) { o.url.password = jsUrlEncode(v, jsUrlSetUserinfo) }
+    jsUndefined
+  })
+  jsWebGetter(up, "host", { t, a, n -> jsUrlHostText(me(t).url) }, { t, a, n ->
+    val o = me(t)
+    val v = jsWebUsv(jsArg(a, 0))
+    if (!o.url.opaque) { jsUrlParse(v, null, o.url, jsUrlHost) }
+    jsUndefined
+  })
+  jsWebGetter(up, "hostname", { t, a, n -> me(t).url.host ?: "" }, { t, a, n ->
+    val o = me(t)
+    val v = jsWebUsv(jsArg(a, 0))
+    if (!o.url.opaque) { jsUrlParse(v, null, o.url, jsUrlHostname) }
+    jsUndefined
+  })
+  jsWebGetter(up, "port", { t, a, n ->
+    val u = me(t).url
+    u.port === null ? "" : u.port!!.toString()
+  }, { t, a, n ->
+    val o = me(t)
+    val v = jsWebUsv(jsArg(a, 0))
+    if (!o.url.cannotHaveCredentials()) {
+      if (v == "") { o.url.port = null } else { jsUrlParse(v, null, o.url, jsUrlPort) }
+    }
+    jsUndefined
+  })
+  jsWebGetter(up, "pathname", { t, a, n -> me(t).url.pathText() }, { t, a, n ->
+    val o = me(t)
+    val v = jsWebUsv(jsArg(a, 0))
+    if (!o.url.opaque) {
+      o.url.path = []
+      jsUrlParse(v, null, o.url, jsUrlPathStart)
+    }
+    jsUndefined
+  })
+  jsWebGetter(up, "search", { t, a, n -> jsUrlSearchText(me(t).url) }, { t, a, n ->
+    val o = me(t)
+    val v = jsWebUsv(jsArg(a, 0))
+    if (v == "") {
+      o.url.query = null
+      o.params!!.list = []
+      o.url.stripOpaqueSpaces()
+    } else {
+      val input = v.startsWith("?") ? v[1..] : v
+      o.url.query = ""
+      jsUrlParse(input, null, o.url, jsUrlQuery)
+      o.params!!.list = jsFormParse(input)
+    }
+    jsUndefined
+  })
+  jsWebGetter(up, "searchParams", { t, a, n -> me(t).params!! })
+  jsWebGetter(up, "hash", { t, a, n -> jsUrlHashText(me(t).url) }, { t, a, n ->
+    val o = me(t)
+    val v = jsWebUsv(jsArg(a, 0))
+    if (v == "") {
+      o.url.fragment = null
+      o.url.stripOpaqueSpaces()
+    } else {
+      o.url.fragment = ""
+      jsUrlParse(v.startsWith("#") ? v[1..] : v, null, o.url, jsUrlFragment)
+    }
+    jsUndefined
+  })
+  jsWebMethod(up, "toJSON", 0, { t, a, n -> me(t).url.href() })
+  up.defineOwn(jsSymToStringTag, jsDataDesc("URL", jsConfigurable))
+
+  // URLSearchParams.
+  val itp = JsObject(r.iteratorProto)
+  jsWebConstructor(r, "URLSearchParams", 0, spp, { t, a, n ->
+    if (n === jsUndefined) { jsThrowType("Class constructor URLSearchParams cannot be invoked without 'new'") }
+    val sp = JsSearchParams(jsProtoFrom(n, spp))
+    val init = jsArg(a, 0)
+    if (init is JsObject) {
+      val io = init as JsObject
+      val iter = io.getProp(jsSymIterator, io)
+      if (iter !== jsUndefined and iter !== null) {
+        if (!jsIsCallable(iter)) { jsWebThrow(jsRealm.typeErrorProto, "Query pairs must be iterable", "ERR_ARG_NOT_ITERABLE") }
+        for pair in jsSpreadList(io) {
+          if (!(pair is JsObject) or jsIsCallable(pair)) {
+            jsWebThrow(jsRealm.typeErrorProto, "Each query pair must be an iterable [name, value] tuple", "ERR_INVALID_TUPLE")
+          }
+          val items = jsSpreadList(pair)
+          if (items.size != 2) { jsWebThrow(jsRealm.typeErrorProto, "Each query pair must be an iterable [name, value] tuple", "ERR_INVALID_TUPLE") }
+          sp.list.add(JsUrlPair(jsWebUsv(items[0]), jsWebUsv(items[1])))
+        }
+      } else {
+        for k in io.ownKeys() {
+          if (!(k is string)) { continue }
+          val d = io.getOwn(k!!)
+          if (d === null or !d!!.enumerable) { continue }
+          sp.list.add(JsUrlPair(jsWebUsv(k), jsWebUsv(io.getProp(k!!, io))))
+        }
+      }
+    } else if (init !== jsUndefined and init !== null) {
+      val s = jsWebUsv(init)
+      sp.list = jsFormParse(s.startsWith("?") ? s[1..] : s)
+    } else if (init === null) {
+      sp.list = jsFormParse("null")
+    }
+    sp
+  })
+  val params = { t : any? -> t is JsSearchParams ? t as JsSearchParams : jsWebIllegal("URLSearchParams") }
+  val need = { a : List<any?>, k : int, names : string ->
+    if (a.size < k) { jsWebThrow(jsRealm.typeErrorProto, names, "ERR_MISSING_ARGS") }
+  }
+  jsWebMethod(spp, "append", 2, { t, a, n ->
+    val sp = params(t)
+    need(a, 2, "The \"name\" and \"value\" arguments must be specified")
+    sp.list.add(JsUrlPair(jsWebUsv(jsArg(a, 0)), jsWebUsv(jsArg(a, 1))))
+    sp.update()
+    jsUndefined
+  })
+  jsWebMethod(spp, "delete", 1, { t, a, n ->
+    val sp = params(t)
+    need(a, 1, "The \"name\" argument must be specified")
+    val name = jsWebUsv(jsArg(a, 0))
+    val value = jsArg(a, 1) === jsUndefined ? null : jsWebUsv(jsArg(a, 1))
+    sp.list = sp.list.filter { !(it.name == name and (value === null or it.value == value)) }.toList()
+    sp.update()
+    jsUndefined
+  })
+  jsWebMethod(spp, "get", 1, { t, a, n ->
+    val sp = params(t)
+    need(a, 1, "The \"name\" argument must be specified")
+    val name = jsWebUsv(jsArg(a, 0))
+    var found : any? = null
+    for p in sp.list {
+      if (p.name == name) {
+        found = p.value
+        break
+      }
+    }
+    found
+  })
+  jsWebMethod(spp, "getAll", 1, { t, a, n ->
+    val sp = params(t)
+    need(a, 1, "The \"name\" argument must be specified")
+    val name = jsWebUsv(jsArg(a, 0))
+    val out : List<any?> = []
+    for p in sp.list {
+      if (p.name == name) { out.add(p.value) }
+    }
+    jsNewArray(out)
+  })
+  jsWebMethod(spp, "has", 1, { t, a, n ->
+    val sp = params(t)
+    need(a, 1, "The \"name\" argument must be specified")
+    val name = jsWebUsv(jsArg(a, 0))
+    val value = jsArg(a, 1) === jsUndefined ? null : jsWebUsv(jsArg(a, 1))
+    var found = false
+    for p in sp.list {
+      if (p.name == name and (value === null or p.value == value)) { found = true }
+    }
+    found
+  })
+  jsWebMethod(spp, "set", 2, { t, a, n ->
+    val sp = params(t)
+    need(a, 2, "The \"name\" and \"value\" arguments must be specified")
+    val name = jsWebUsv(jsArg(a, 0))
+    val value = jsWebUsv(jsArg(a, 1))
+    val kept : List<JsUrlPair> = []
+    var set = false
+    for p in sp.list {
+      if (p.name != name) {
+        kept.add(p)
+      } else if (!set) {
+        p.value = value
+        kept.add(p)
+        set = true
+      }
+    }
+    if (!set) { kept.add(JsUrlPair(name, value)) }
+    sp.list = kept
+    sp.update()
+    jsUndefined
+  })
+  jsWebMethod(spp, "sort", 0, { t, a, n ->
+    val sp = params(t)
+    // Stable, by the names' UTF-16 code units.
+    sp.list = sp.list.sortedWith { x, y -> jsCompareStrings(x.name, y.name) }.toList()
+    sp.update()
+    jsUndefined
+  })
+  jsWebMethod(spp, "toString", 0, { t, a, n -> jsFormText(params(t).list) })
+  jsWebMethod(spp, "forEach", 1, { t, a, n ->
+    val sp = params(t)
+    val f = jsArg(a, 0)
+    if (!jsIsCallable(f)) { jsWebArgType("callback", "of type function", f) }
+    var i = 0
+    while (i < sp.list.size) {
+      val p = sp.list[i]
+      jsCall(f, jsArg(a, 1), [p.value, p.name, sp])
+      i += 1
+    }
+    jsUndefined
+  })
+  jsWebGetter(spp, "size", { t, a, n -> jsNum(params(t).list.size.toFloat()) })
+  val entries = jsWebMethod(spp, "entries", 0, { t, a, n -> JsSearchParamsIterator(itp, params(t), 2) })
+  jsWebMethod(spp, "keys", 0, { t, a, n -> JsSearchParamsIterator(itp, params(t), 0) })
+  jsWebMethod(spp, "values", 0, { t, a, n -> JsSearchParamsIterator(itp, params(t), 1) })
+  spp.defineOwn(jsSymIterator, jsDataDesc(entries, jsWritable | jsConfigurable))
+  spp.defineOwn(jsSymToStringTag, jsDataDesc("URLSearchParams", jsConfigurable))
+  jsWebMethod(itp, "next", 0, { t, a, n ->
+    if (!(t is JsSearchParamsIterator)) { jsWebIllegal("URLSearchParamsIterator") }
+    val it = t as JsSearchParamsIterator
+    if (it.index >= it.params.list.size) {
+      jsIterResult(jsUndefined, true)
+    } else {
+      val p = it.params.list[it.index]
+      it.index += 1
+      jsIterResult(it.kind == 0 ? p.name : it.kind == 1 ? p.value : jsNewArray([p.name, p.value]), false)
+    }
+  })
+  itp.defineOwn(jsSymToStringTag, jsDataDesc("URLSearchParams Iterator", jsConfigurable))
+}

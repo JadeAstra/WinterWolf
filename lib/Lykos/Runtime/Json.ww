@@ -1,0 +1,547 @@
+// Lykos's runtime: the JSON object (ECMA-262 25.5), with JSON.parse's source text given to a
+// reviver and JSON.rawJSON, as V8 has them (the JSON.parse source text access proposal).
+
+// A raw JSON value made by JSON.rawJSON: frozen, with no prototype, its text given out as it is.
+class JsRawJson(val text : string) : JsObject(null)
+
+// ---- JSON.stringify ----
+
+class JsJsonState(val replacer : any?, val keys : List<string>?, val gap : string) {
+  var indent = ""
+  // The objects being written, and the key each was reached by (for the circle's message).
+  val stack : List<JsObject> = []
+  val via : List<string> = []
+}
+
+fun jsJsonQuote(s : string) : string {
+  val sb = StringBuilder("\"")
+  for ch in s {
+    val c = ch.code
+    if (c == 34) {
+      sb.append("\\\"")
+    } else if (c == 92) {
+      sb.append("\\\\")
+    } else if (c == 8) {
+      sb.append("\\b")
+    } else if (c == 12) {
+      sb.append("\\f")
+    } else if (c == 10) {
+      sb.append("\\n")
+    } else if (c == 13) {
+      sb.append("\\r")
+    } else if (c == 9) {
+      sb.append("\\t")
+    } else if (c < 32) {
+      sb.append("\\u").append(c.toString(16).padStart(4, '0'))
+    } else if (ch.isKeptSurrogate()) {
+      sb.append("\\u").append(ch.codeKeepingSurrogate().toString(16).padStart(4, '0'))
+    } else {
+      sb.append(ch)
+    }
+  }
+  sb.append("\"")
+  return sb.toString()
+}
+
+fun jsConstructorNameOf(o : JsObject) : string {
+  val c = jsTryGet(o, "constructor")
+  if (c is JsFunc) {
+    val name = jsTryGet(c, "name")
+    if (name is string and !(name as string).isEmpty()) { return name as string }
+  }
+  return "Object"
+}
+
+fun jsTryGet(o : any?, key : any) : any? {
+  try {
+    return jsGet(o, key)
+  } catch (e : Throwable) {
+    return jsUndefined
+  }
+}
+
+// V8's message for a circle: where it starts, the way round, and the key that closes it.
+fun jsCircleError(state : JsJsonState, o : JsObject, key : string) : nothing {
+  var from = 0
+  while (state.stack[from] !== o) { from += 1 }
+  val sb = StringBuilder("Converting circular structure to JSON\n    --> starting at object with constructor '")
+  sb.append(jsConstructorNameOf(o)).append("'")
+  var i = from + 1
+  while (i < state.stack.size) {
+    sb.append("\n    |     ").append(jsCircleKey(state.via[i])).append(" -> object with constructor '").append(jsConstructorNameOf(state.stack[i])).append("'")
+    i += 1
+  }
+  sb.append("\n    --- ").append(jsCircleKey(key)).append(" closes the circle")
+  jsThrowType(sb.toString())
+}
+
+fun jsCircleKey(key : string) : string => jsArrayIndex(key) >= 0 ? "index " + key : "property '" + key + "'"
+
+fun jsSerializeJson(state : JsJsonState, key : string, holder : JsObject) : string? {
+  var value = holder.getProp(key, holder)
+  if (value is JsObject or value is BigInt) {
+    val toJson = jsGet(value, "toJSON")
+    if (jsIsCallable(toJson)) { value = jsCall(toJson, value, [key]) }
+  }
+  if (state.replacer !== null) { value = jsCall(state.replacer, holder, [key, value]) }
+  if (value is JsPrimitiveObject) {
+    val inner = (value as JsPrimitiveObject).value
+    if (jsIsNumber(inner)) {
+      value = jsToNumber(value)
+    } else if (inner is string) {
+      value = jsToString(value)
+    } else if (inner is bool or inner is BigInt) {
+      value = inner
+    }
+  }
+  if (value is JsRawJson) { return (value as JsRawJson).text }
+  if (value === null) { return "null" }
+  if (value is bool) { return (value as bool) ? "true" : "false" }
+  if (value is string) { return jsJsonQuote(value as string) }
+  if (value is int) { return (value as int).toString() }
+  if (value is float) {
+    val f = value as float
+    return f.isNaN() or f.isInfinite() ? "null" : jsNumberToString(f)
+  }
+  if (value is BigInt) { jsThrowType("Do not know how to serialize a BigInt") }
+  if (value is JsObject and !jsIsCallable(value)) {
+    val o = value as JsObject
+    for s in state.stack {
+      if (s === o) { jsCircleError(state, o, key) }
+    }
+    state.stack.add(o)
+    state.via.add(key)
+    val stepback = state.indent
+    state.indent = stepback + state.gap
+    val parts : List<string> = []
+    var out = ""
+    if (jsIsArray(o)) {
+      val len = jsLengthOf(o)
+      var i = 0
+      while (i < len) {
+        parts.add(jsSerializeJson(state, i.toString(), o) ?: "null")
+        i += 1
+      }
+      out = jsJsonJoin(parts, "[", "]", state.gap, state.indent, stepback)
+    } else {
+      val keys : List<string> = []
+      if (state.keys !== null) {
+        keys.addAll(state.keys!!)
+      } else {
+        for k in o.ownKeys() {
+          if (!(k is string)) { continue }
+          val d = o.getOwn(k)
+          if (d !== null and d!!.enumerable) { keys.add(k as string) }
+        }
+      }
+      for k in keys {
+        val s = jsSerializeJson(state, k, o)
+        if (s !== null) { parts.add(jsJsonQuote(k) + (state.gap.isEmpty() ? ":" : ": ") + s!!) }
+      }
+      out = jsJsonJoin(parts, "{", "}", state.gap, state.indent, stepback)
+    }
+    state.stack.removeAt(state.stack.size - 1)
+    state.via.removeAt(state.via.size - 1)
+    state.indent = stepback
+    return out
+  }
+  return null
+}
+
+fun jsJsonJoin(parts : view List<string>, open : string, close : string, gap : string, indent : string, stepback : string) : string {
+  if (parts.isEmpty()) { return open + close }
+  if (gap.isEmpty()) { return open + parts.join(",") + close }
+  return open + "\n" + indent + parts.join(",\n" + indent) + "\n" + stepback + close
+}
+
+// console.log's %j: JSON.stringify's text, "[Circular]" for a circle, as Node's util.format.
+fun jsJsonText(v : any?) : string? {
+  val w = jsNewObject()
+  w.defineOwn("", jsDataDesc(v, jsPlain))
+  try {
+    return jsSerializeJson(JsJsonState(null, null, ""), "", w)
+  } catch (e : JsThrown) {
+    val m = e.value is JsObject ? jsTryGet(e.value, "message") : jsUndefined
+    if (m is string and (m as string).startsWith("Converting circular structure")) { return "[Circular]" }
+    throw e
+  }
+}
+
+// ---- JSON.parse ----
+
+// What a parse found at one place: its value, and for a primitive the text it was read from.
+class JsJsonNode(val value : any?, val source : string?) {
+  var entries : Map<string, JsJsonNode>? = null
+  var elements : List<JsJsonNode>? = null
+}
+
+class JsJsonReader(val text : string) {
+  var i = 0
+  val n = text.size
+
+  fun fail(message : string) : nothing => jsThrowSyntax(message)
+
+  fun snippet() : string => n <= 40 ? "\"" + text + "\"" : "\"" + text.take(40) + "\"... "
+
+  fun unexpected() : nothing {
+    if (i >= n) { fail("Unexpected end of JSON input") }
+    val c = text[i]
+    if (c == '"' and i > 0) { fail("Unterminated string in JSON at position " + i.toString()) }
+    fail("Unexpected token '" + c.toString() + "', " + snippet() + (n <= 40 ? " " : "") + "is not valid JSON")
+  }
+
+  fun skipSpace() {
+    while (i < n) {
+      val c = text[i]
+      if (c == ' ' or c == '\t' or c == '\n' or c == '\r') { i += 1 } else { break }
+    }
+  }
+
+  fun value() : JsJsonNode {
+    skipSpace()
+    if (i >= n) { unexpected() }
+    val c = text[i]
+    if (c == '{') { return objectValue() }
+    if (c == '[') { return arrayValue() }
+    if (c == '"') {
+      val start = i
+      val s = stringValue()
+      return JsJsonNode(s, text[start ..< i])
+    }
+    if (c == '-' or (c >= '0' and c <= '9')) { return numberValue() }
+    for word in ["true", "false", "null"] {
+      if (i + word.size <= n and text[i ..< i + word.size] == word) {
+        i += word.size
+        return JsJsonNode(word == "true" ? true : word == "false" ? false : null, word)
+      }
+    }
+    unexpected()
+  }
+
+  fun objectValue() : JsJsonNode {
+    i += 1
+    val o = jsNewObject()
+    val node = JsJsonNode(o, null)
+    val entries : Map<string, JsJsonNode> = {:}
+    node.entries = entries
+    skipSpace()
+    if (i < n and text[i] == '}') {
+      i += 1
+      return node
+    }
+    var first = true
+    while (true) {
+      skipSpace()
+      if (i >= n or text[i] != '"') {
+        if (i >= n) { unexpected() }
+        fail((first ? "Expected property name or '}'" : "Expected double-quoted property name") + " in JSON at position " + i.toString() + jsLineColumn())
+      }
+      first = false
+      val key = stringValue()
+      skipSpace()
+      if (i >= n or text[i] != ':') {
+        if (i >= n) { unexpected() }
+        fail("Expected ':' after property name in JSON at position " + i.toString() + jsLineColumn())
+      }
+      i += 1
+      val v = value()
+      jsCreateDataOrThrow(o, key, v.value)
+      entries[key] = v
+      skipSpace()
+      if (i < n and text[i] == ',') {
+        i += 1
+        continue
+      }
+      if (i < n and text[i] == '}') {
+        i += 1
+        return node
+      }
+      if (i >= n) { unexpected() }
+      fail("Expected ',' or '}' after property value in JSON at position " + i.toString() + jsLineColumn())
+    }
+    return node
+  }
+
+  fun arrayValue() : JsJsonNode {
+    i += 1
+    val items : List<any?> = []
+    val elements : List<JsJsonNode> = []
+    skipSpace()
+    if (i < n and text[i] == ']') {
+      i += 1
+      val node = JsJsonNode(jsNewArray(items), null)
+      node.elements = elements
+      return node
+    }
+    while (true) {
+      val v = value()
+      items.add(v.value)
+      elements.add(v)
+      skipSpace()
+      if (i < n and text[i] == ',') {
+        i += 1
+        continue
+      }
+      if (i < n and text[i] == ']') {
+        i += 1
+        break
+      }
+      if (i >= n) { unexpected() }
+      fail("Expected ',' or ']' after array element in JSON at position " + i.toString() + jsLineColumn())
+    }
+    val node = JsJsonNode(jsNewArray(items), null)
+    node.elements = elements
+    return node
+  }
+
+  fun jsLineColumn() : string {
+    var line = 1
+    var col = 1
+    var k = 0
+    while (k < i) {
+      if (text[k] == '\n') {
+        line += 1
+        col = 1
+      } else {
+        col += 1
+      }
+      k += 1
+    }
+    return " (line " + line.toString() + " column " + col.toString() + ")"
+  }
+
+  fun stringValue() : string {
+    i += 1
+    val units : List<int> = []
+    var plain = true
+    val start = i
+    while (true) {
+      if (i >= n) { fail("Unterminated string in JSON at position " + i.toString()) }
+      val c = text[i]
+      if (c == '"') { break }
+      if (c.code < 0x20) { fail("Bad control character in string literal in JSON at position " + i.toString() + jsLineColumn()) }
+      if (c == '\\') {
+        if (plain) {
+          plain = false
+          for ch in text[start ..< i] { jsAddUnits(units, ch) }
+        }
+        i += 1
+        if (i >= n) { fail("Unterminated string in JSON at position " + i.toString()) }
+        val e = text[i]
+        when (e) {
+          '"' -> units.add(34)
+          '\\' -> units.add(92)
+          '/' -> units.add(47)
+          'b' -> units.add(8)
+          'f' -> units.add(12)
+          'n' -> units.add(10)
+          'r' -> units.add(13)
+          't' -> units.add(9)
+          'u' -> {
+            if (i + 4 >= n) { fail("Bad Unicode escape in JSON at position " + (i - 1).toString() + jsLineColumn()) }
+            var v = 0
+            for k in 1..4 {
+              val d = text[i + k]
+              val dv = d >= '0' and d <= '9' ? d.code - 48 : d >= 'a' and d <= 'f' ? d.code - 87 : d >= 'A' and d <= 'F' ? d.code - 55 : -1
+              if (dv < 0) { fail("Bad Unicode escape in JSON at position " + (i - 1).toString() + jsLineColumn()) }
+              v = v * 16 + dv
+            }
+            units.add(v)
+            i += 4
+          }
+          else -> fail("Bad escaped character in JSON at position " + i.toString() + jsLineColumn())
+        }
+        i += 1
+        continue
+      }
+      if (!plain) { jsAddUnits(units, c) }
+      i += 1
+    }
+    val s = plain ? text[start ..< i] : stringFromUtf16(units)
+    i += 1
+    return s
+  }
+
+  fun numberValue() : JsJsonNode {
+    val start = i
+    if (text[i] == '-') { i += 1 }
+    if (i >= n) { fail("No number after minus sign in JSON at position " + i.toString() + jsLineColumn()) }
+    if (text[i] == '0') {
+      i += 1
+      if (i < n and text[i] >= '0' and text[i] <= '9') { fail("Unexpected number in JSON at position " + i.toString() + jsLineColumn()) }
+    } else if (text[i] >= '1' and text[i] <= '9') {
+      while (i < n and text[i] >= '0' and text[i] <= '9') { i += 1 }
+    } else {
+      if (text[start] == '-') { fail("No number after minus sign in JSON at position " + i.toString() + jsLineColumn()) }
+      unexpected()
+    }
+    if (i < n and text[i] == '.') {
+      i += 1
+      if (i >= n or !(text[i] >= '0' and text[i] <= '9')) {
+        if (i >= n) { fail("Unterminated fractional number in JSON at position " + i.toString() + jsLineColumn()) }
+        unexpected()
+      }
+      while (i < n and text[i] >= '0' and text[i] <= '9') { i += 1 }
+    }
+    if (i < n and (text[i] == 'e' or text[i] == 'E')) {
+      i += 1
+      if (i < n and (text[i] == '+' or text[i] == '-')) { i += 1 }
+      if (i >= n or !(text[i] >= '0' and text[i] <= '9')) {
+        if (i >= n) { fail("Exponent part is missing a number in JSON at position " + i.toString() + jsLineColumn()) }
+        unexpected()
+      }
+      while (i < n and text[i] >= '0' and text[i] <= '9') { i += 1 }
+    }
+    val source = text[start ..< i]
+    return JsJsonNode(jsStringToNumber(source), source)
+  }
+}
+
+fun jsAddUnits(units : List<int>, ch : char) {
+  val c = ch.codeKeepingSurrogate()
+  if (c >= 0x10000) {
+    units.add(jsFirstUnit(c))
+    units.add(jsSecondUnit(c))
+  } else {
+    units.add(c)
+  }
+}
+
+fun jsParseJson(text : string) : JsJsonNode {
+  val r = JsJsonReader(text)
+  val v = r.value()
+  r.skipSpace()
+  if (r.i < r.n) {
+    r.fail("Unexpected non-whitespace character after JSON at position " + r.i.toString() + r.jsLineColumn())
+  }
+  return v
+}
+
+// InternalizeJSONProperty: the reviver given each value from the leaves up, with its source
+// text where it is still the primitive the text gave.
+fun jsInternalize(holder : JsObject, name : string, reviver : any?, node : JsJsonNode?) : any? {
+  val v = holder.getProp(name, holder)
+  if (v is JsObject) {
+    val o = v as JsObject
+    val same = node !== null and node!!.value === o
+    if (jsIsArray(o)) {
+      val len = jsLengthOf(o)
+      var k = 0
+      while (k < len) {
+        val prop = k.toString()
+        val els = same ? node!!.elements : null
+        val child = els !== null and k < els!!.size ? els!![k] : null
+        val e = jsInternalize(o, prop, reviver, child)
+        if (e === jsUndefined) {
+          o.deleteOwn(prop)
+        } else {
+          o.defineOwn(prop, jsDataDesc(e, jsPlain))
+        }
+        k += 1
+      }
+    } else {
+      val keys : List<string> = []
+      for k in o.ownKeys() {
+        if (!(k is string)) { continue }
+        val d = o.getOwn(k)
+        if (d !== null and d!!.enumerable) { keys.add(k as string) }
+      }
+      for k in keys {
+        val ents = same ? node!!.entries : null
+        val child = ents !== null and k in ents!!.keys ? ents!![k] : null
+        val e = jsInternalize(o, k, reviver, child)
+        if (e === jsUndefined) {
+          o.deleteOwn(k)
+        } else {
+          o.defineOwn(k, jsDataDesc(e, jsPlain))
+        }
+      }
+    }
+  }
+  val context = jsNewObject()
+  if (node !== null and node!!.source !== null and !(v is JsObject) and jsSameValue(v, node!!.value)) {
+    context.defineOwn("source", jsDataDesc(node!!.source, jsPlain))
+  }
+  return jsCall(reviver, holder, [name, v, context])
+}
+
+fun jsInstallJson(r : JsRealm) {
+  val j = jsNewObject()
+  r.global.defineOwn("JSON", jsDataDesc(j, jsWritable | jsConfigurable))
+  j.defineOwn(jsSymToStringTag, jsDataDesc("JSON", jsConfigurable))
+  jsMethod(j, "isRawJSON", 1, { t, a, n -> jsArg(a, 0) is JsRawJson })
+  jsMethod(j, "parse", 2, { t, a, n ->
+    val text = jsToString(jsArg(a, 0))
+    val reviver = jsArg(a, 1)
+    val node = jsParseJson(text)
+    if (jsIsCallable(reviver)) {
+      val root = jsNewObject()
+      root.defineOwn("", jsDataDesc(node.value, jsPlain))
+      jsInternalize(root, "", reviver, node)
+    } else {
+      node.value
+    }
+  })
+  jsMethod(j, "rawJSON", 1, { t, a, n ->
+    val s = jsToString(jsArg(a, 0))
+    if (s.isEmpty() or " \t\n\r".contains(s[0]) or " \t\n\r".contains(s[s.size - 1])) {
+      jsThrowSyntax("Invalid value for JSON.rawJSON")
+    }
+    val node = jsParseJson(s)
+    if (node.value is JsObject) { jsThrowSyntax("Invalid value for JSON.rawJSON") }
+    val raw = JsRawJson(s)
+    raw.defineOwn("rawJSON", jsDataDesc(s, jsEnumerable))
+    raw.preventExtensions()
+    raw
+  })
+  jsMethod(j, "stringify", 3, { t, a, n ->
+    val value = jsArg(a, 0)
+    val replacerArg = jsArg(a, 1)
+    var space = jsArg(a, 2)
+    var replacer : any? = null
+    var keys : List<string>? = null
+    if (replacerArg is JsObject) {
+      if (jsIsCallable(replacerArg)) {
+        replacer = replacerArg
+      } else if (jsIsArray(replacerArg)) {
+        val list : List<string> = []
+        val ro = replacerArg as JsObject
+        val len = jsLengthOf(ro)
+        var k = 0
+        while (k < len) {
+          val prop = jsAGet(ro, k)
+          var item : string? = null
+          if (prop is string) {
+            item = prop as string
+          } else if (jsIsNumber(prop)) {
+            item = jsToString(prop)
+          } else if (prop is JsPrimitiveObject and ((prop as JsPrimitiveObject).value is string or jsIsNumber((prop as JsPrimitiveObject).value))) {
+            item = jsToString(prop)
+          }
+          if (item !== null and !(item!! in list)) { list.add(item!!) }
+          k += 1
+        }
+        keys = list
+      }
+    }
+    if (space is JsPrimitiveObject) {
+      val inner = (space as JsPrimitiveObject).value
+      if (jsIsNumber(inner)) {
+        space = jsToNumber(space)
+      } else if (inner is string) {
+        space = jsToString(space)
+      }
+    }
+    var gap = ""
+    if (jsIsNumber(space)) {
+      val f = Math.min(10.0, jsToIntegerOrInfinity(space))
+      gap = f < 1.0 ? "" : " ".repeat(f.toInt())
+    } else if (space is string) {
+      gap = (space as string).utf16Slice(0, Math.min(10, (space as string).utf16Size))
+    }
+    val wrapper = jsNewObject()
+    wrapper.defineOwn("", jsDataDesc(value, jsPlain))
+    val out = jsSerializeJson(JsJsonState(replacer, keys, gap), "", wrapper)
+    out === null ? jsUndefined : out
+  })
+}

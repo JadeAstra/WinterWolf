@@ -1,0 +1,1514 @@
+// Lykos's runtime: binary data (ECMA-262 25.1 to 25.4 and 23.2): ArrayBuffer and
+// SharedArrayBuffer, kept in a ww Bytes; the typed arrays, views of a buffer whose elements are
+// read and written through it, least significant byte first; DataView, which reads and writes at
+// any place in either order; and Atomics, which with Lykos's one thread are the plain reads and
+// writes, done at once. A resizable buffer is given new Bytes when its size changes, so that a
+// view sees the change through the buffer; a detached one has none.
+
+// ---- Buffers ----
+
+class JsArrayBuffer(proto : JsObject?, var data : Bytes?, val maxLength : int, val shared : bool) : JsObject(proto) {
+  override view fun className() : string => shared ? "SharedArrayBuffer" : "ArrayBuffer"
+
+  view fun detached() : bool => data === null
+  view fun byteLength() : int => data === null ? 0 : data!!.size
+  // A resizable ArrayBuffer, or a growable SharedArrayBuffer.
+  view fun resizable() : bool => maxLength >= 0
+}
+
+// The most bytes a buffer is given: past this V8 too fails to allocate them.
+val jsMaxBufferBytes = 2147483647
+
+// ToIndex (7.1.22): a whole number from 0 to 2^53 - 1, else a RangeError of `message`.
+fun jsToIndex(v : any?, message : string) : int {
+  if (v === jsUndefined) { return 0 }
+  val i = jsToIntegerOrInfinity(v)
+  if (i < 0.0 or i > 9007199254740991.0) { jsThrowRange(message) }
+  return i.toInt()
+}
+
+// ToIndex where the RangeError's message names the number: `message` given it.
+fun jsToIndexNamed(v : any?, message : (string) -> string) : int {
+  if (v === jsUndefined) { return 0 }
+  val i = jsToIntegerOrInfinity(v)
+  if (i < 0.0 or i > 9007199254740991.0) { jsThrowRange(message(jsNumberToString(jsNum(i)))) }
+  return i.toInt()
+}
+
+// AllocateArrayBuffer: `length` zeros, resizable up to `maxLength` where it is not -1.
+fun jsAllocateBuffer(newTarget : any?, length : int, maxLength : int, shared : bool) : JsArrayBuffer {
+  if (maxLength >= 0 and length > maxLength) { jsThrowRange("Invalid array buffer max length") }
+  if (maxLength > jsMaxBufferBytes) { jsThrowRange("Invalid array buffer max length") }
+  val proto = jsProtoFrom(newTarget, shared ? jsRealm.sharedArrayBufferProto : jsRealm.arrayBufferProto)
+  if (length > jsMaxBufferBytes) { jsThrowRange("Array buffer allocation failed") }
+  return JsArrayBuffer(proto, Bytes(length), maxLength, shared)
+}
+
+fun jsNewArrayBuffer(length : int) : JsArrayBuffer {
+  if (length > jsMaxBufferBytes) { jsThrowRange("Array buffer allocation failed") }
+  return JsArrayBuffer(jsRealm.arrayBufferProto, Bytes(length), -1, false)
+}
+
+// The buffer `t` is, of the kind `shared` says, for a method or getter `what`.
+fun jsThisBuffer(t : any?, shared : bool, what : string) : JsArrayBuffer {
+  if (!(t is JsArrayBuffer) or (t as JsArrayBuffer).shared != shared) {
+    jsThrowType("Method " + what + " called on incompatible receiver " + jsShortText(t))
+  }
+  return t as JsArrayBuffer
+}
+
+// The maxByteLength of an options argument, or -1.
+fun jsMaxLengthOption(options : any?) : int {
+  if (!(options is JsObject)) { return -1 }
+  val m = (options as JsObject).getProp("maxByteLength", options)
+  if (m === jsUndefined) { return -1 }
+  return jsToIndex(m, "Invalid array buffer max length")
+}
+
+// `count` bytes of `from` at `fromAt` into `to` at `toAt`.
+fun jsCopyBytes(from : Bytes, fromAt : int, to : Bytes, toAt : int, count : int) {
+  if (count > 0) { to.copyFrom(from, fromAt, 1, toAt, 1, count) }
+}
+
+// ArrayBuffer.prototype.slice and SharedArrayBuffer.prototype.slice.
+fun jsBufferSlice(t : any?, a : List<any?>, shared : bool) : JsArrayBuffer {
+  val name = shared ? "SharedArrayBuffer" : "ArrayBuffer"
+  val o = jsThisBuffer(t, shared, name + ".prototype.slice")
+  if (o.detached()) { jsThrowType("Cannot perform ArrayBuffer.prototype.slice on a detached ArrayBuffer") }
+  val len = o.byteLength()
+  val first = jsRelIndex(jsArg(a, 0), len, 0)
+  val final = jsRelIndex(jsArg(a, 1), len, len)
+  val newLen = Math.max(final - first, 0)
+  val ctor = jsSpeciesConstructor(o, shared ? jsRealm.sharedArrayBufferCtor : jsRealm.arrayBufferCtor)
+  val made = jsConstruct(ctor as JsFunc, [newLen], ctor as JsFunc)
+  if (!(made is JsArrayBuffer) or (made as JsArrayBuffer).shared != shared) {
+    jsThrowType("Method " + name + ".prototype.slice called on incompatible receiver " + jsShortText(made))
+  }
+  val b = made as JsArrayBuffer
+  if (b.detached()) { jsThrowType("Cannot perform " + name + ".prototype.slice on a detached ArrayBuffer") }
+  if (b === o) { jsThrowType(name + " subclass returned this from species constructor") }
+  if (b.byteLength() < newLen) { jsThrowType("Derived " + name + " constructor created a buffer which was too small") }
+  if (o.detached()) { jsThrowType("Cannot perform " + name + ".prototype.slice on a detached ArrayBuffer") }
+  val current = o.byteLength()
+  if (first < current) { jsCopyBytes(o.data!!, first, b.data!!, 0, Math.min(newLen, current - first)) }
+  return b
+}
+
+// ArrayBufferCopyAndDetach: transfer and transferToFixedLength.
+fun jsBufferTransfer(t : any?, newLength : any?, keepResizable : bool, what : string) : JsArrayBuffer {
+  val o = jsThisBuffer(t, false, what)
+  val length = newLength === jsUndefined ? o.byteLength() : jsToIndex(newLength, "Invalid array buffer length")
+  if (o.detached()) { jsThrowType("Cannot perform " + what + " on a detached ArrayBuffer") }
+  val max = keepResizable and o.resizable() ? o.maxLength : -1
+  if (max >= 0 and length > max) { jsThrowRange(what + ": Invalid length parameter") }
+  if (length > jsMaxBufferBytes) { jsThrowRange("Array buffer allocation failed") }
+  val data = Bytes(length)
+  jsCopyBytes(o.data!!, 0, data, 0, Math.min(length, o.byteLength()))
+  o.data = null
+  return JsArrayBuffer(jsRealm.arrayBufferProto, data, max, false)
+}
+
+fun jsInstallArrayBuffer(r : JsRealm) {
+  val p = r.arrayBufferProto
+  val ctor = jsConstructor("ArrayBuffer", 1, p, { t, a, n ->
+    if (n === jsUndefined) { jsThrowType("Constructor ArrayBuffer requires 'new'") }
+    val length = jsToIndex(jsArg(a, 0), "Invalid array buffer length")
+    jsAllocateBuffer(n, length, jsMaxLengthOption(jsArg(a, 1)), false)
+  })
+  r.arrayBufferCtor = ctor
+  jsMethod(ctor, "isView", 1, { t, a, n -> jsArg(a, 0) is JsTypedArray or jsArg(a, 0) is JsDataView })
+  jsGetterMethod(ctor, jsSymSpecies, { t, a, n -> t })
+  jsGetterMethod(p, "byteLength", { t, a, n -> jsThisBuffer(t, false, "get ArrayBuffer.prototype.byteLength").byteLength() })
+  jsGetterMethod(p, "maxByteLength", { t, a, n ->
+    val b = jsThisBuffer(t, false, "get ArrayBuffer.prototype.maxByteLength")
+    b.detached() ? 0 : b.resizable() ? b.maxLength : b.byteLength()
+  })
+  jsGetterMethod(p, "resizable", { t, a, n -> jsThisBuffer(t, false, "get ArrayBuffer.prototype.resizable").resizable() })
+  jsGetterMethod(p, "detached", { t, a, n -> jsThisBuffer(t, false, "get ArrayBuffer.prototype.detached").detached() })
+  jsMethod(p, "resize", 1, { t, a, n ->
+    if (!(t is JsArrayBuffer) or (t as JsArrayBuffer).shared or !(t as JsArrayBuffer).resizable()) {
+      jsThrowType("Method ArrayBuffer.prototype.resize called on incompatible receiver " + jsShortText(t))
+    }
+    val b = t as JsArrayBuffer
+    val length = jsToIndex(jsArg(a, 0), "ArrayBuffer.prototype.resize: Invalid length parameter")
+    if (b.detached()) { jsThrowType("Cannot perform ArrayBuffer.prototype.resize on a detached ArrayBuffer") }
+    if (length > b.maxLength) { jsThrowRange("ArrayBuffer.prototype.resize: Invalid length parameter") }
+    val data = Bytes(length)
+    jsCopyBytes(b.data!!, 0, data, 0, Math.min(length, b.byteLength()))
+    b.data = data
+    jsUndefined
+  })
+  jsMethod(p, "slice", 2, { t, a, n -> jsBufferSlice(t, a, false) })
+  jsMethod(p, "transfer", 0, { t, a, n -> jsBufferTransfer(t, jsArg(a, 0), true, "ArrayBuffer.prototype.transfer") })
+  jsMethod(p, "transferToFixedLength", 0, { t, a, n ->
+    jsBufferTransfer(t, jsArg(a, 0), false, "ArrayBuffer.prototype.transferToFixedLength")
+  })
+  p.defineOwn(jsSymToStringTag, jsDataDesc("ArrayBuffer", jsConfigurable))
+
+  val sp = r.sharedArrayBufferProto
+  val sctor = jsConstructor("SharedArrayBuffer", 1, sp, { t, a, n ->
+    if (n === jsUndefined) { jsThrowType("Constructor SharedArrayBuffer requires 'new'") }
+    val length = jsToIndex(jsArg(a, 0), "Invalid array buffer length")
+    jsAllocateBuffer(n, length, jsMaxLengthOption(jsArg(a, 1)), true)
+  })
+  r.sharedArrayBufferCtor = sctor
+  jsGetterMethod(sctor, jsSymSpecies, { t, a, n -> t })
+  jsGetterMethod(sp, "byteLength", { t, a, n -> jsThisBuffer(t, true, "get SharedArrayBuffer.prototype.byteLength").byteLength() })
+  jsGetterMethod(sp, "growable", { t, a, n -> jsThisBuffer(t, true, "get SharedArrayBuffer.prototype.growable").resizable() })
+  jsGetterMethod(sp, "maxByteLength", { t, a, n ->
+    val b = jsThisBuffer(t, true, "get SharedArrayBuffer.prototype.maxByteLength")
+    b.resizable() ? b.maxLength : b.byteLength()
+  })
+  jsMethod(sp, "grow", 1, { t, a, n ->
+    if (!(t is JsArrayBuffer) or !(t as JsArrayBuffer).shared or !(t as JsArrayBuffer).resizable()) {
+      jsThrowType("Method SharedArrayBuffer.prototype.grow called on incompatible receiver " + jsShortText(t))
+    }
+    val b = t as JsArrayBuffer
+    val length = jsToIndex(jsArg(a, 0), "SharedArrayBuffer.prototype.grow: Invalid length parameter")
+    if (length > b.maxLength or length < b.byteLength()) { jsThrowRange("SharedArrayBuffer.prototype.grow: Invalid length parameter") }
+    val data = Bytes(length)
+    jsCopyBytes(b.data!!, 0, data, 0, b.byteLength())
+    b.data = data
+    jsUndefined
+  })
+  jsMethod(sp, "slice", 2, { t, a, n -> jsBufferSlice(t, a, true) })
+  sp.defineOwn(jsSymToStringTag, jsDataDesc("SharedArrayBuffer", jsConfigurable))
+}
+
+// ---- Elements ----
+
+// An element type: its constructor's name, its size in bytes, and whether its values are BigInts.
+// `code`: 0 Int8, 1 Uint8, 2 Uint8Clamped, 3 Int16, 4 Uint16, 5 Int32, 6 Uint32, 7 Float16,
+// 8 Float32, 9 Float64, 10 BigInt64, 11 BigUint64.
+class JsElementType(val name : string, val size : int, val code : int) {
+  view fun isBigInt() : bool => code >= 10
+  // An integer type, as Atomics take them.
+  view fun isInteger() : bool => code != 2 and code != 7 and code != 8 and code != 9
+}
+
+val jsElementTypes : List<JsElementType> = [JsElementType("Int8Array", 1, 0), JsElementType("Uint8Array", 1, 1),
+  JsElementType("Uint8ClampedArray", 1, 2), JsElementType("Int16Array", 2, 3), JsElementType("Uint16Array", 2, 4),
+  JsElementType("Int32Array", 4, 5), JsElementType("Uint32Array", 4, 6), JsElementType("Float16Array", 2, 7),
+  JsElementType("Float32Array", 4, 8), JsElementType("Float64Array", 8, 9), JsElementType("BigInt64Array", 8, 10),
+  JsElementType("BigUint64Array", 8, 11)]
+
+val jsTwo64 = BigInt.of(1) << 64
+
+// A value of the element type as it is in `b` at `at`, least significant byte first where `little`.
+fun jsReadElement(b : Bytes, at : int, type : JsElementType, little : bool) : any? {
+  val big = !little
+  when (type.code) {
+    0 -> {
+      val v = b[at].toInt()
+      return v >= 128 ? v - 256 : v
+    }
+    1, 2 -> return b[at].toInt()
+    3 -> return b.int16(at, big)
+    4 -> return b.uint16(at, big)
+    5 -> return b.int32(at, big)
+    6 -> return b.uint32(at, big)
+    7 -> return jsNum(jsFloat16FromBits(b.uint16(at, big)))
+    8 -> return jsNum(b.float32(at, big))
+    9 -> return jsNum(b.float64(at, big))
+    10 -> return BigInt.of(b.int64(at, big))
+    else -> {
+      val v = b.int64(at, big)
+      return v >= 0 ? BigInt.of(v) : BigInt.of(v) + jsTwo64
+    }
+  }
+}
+
+// The value an element is given from `v`: a BigInt for the BigInt types, else a number (ToBigInt or
+// ToNumber, which may run code).
+fun jsElementValue(type : JsElementType, v : any?) : any? => type.isBigInt() ? jsToBigInt(v) : jsToNumber(v)
+
+// Writes `v`, already made a number or BigInt as the type takes it, at `at` in `b`.
+fun jsWriteElement(b : Bytes, at : int, type : JsElementType, v : any?, little : bool) {
+  val big = !little
+  when (type.code) {
+    0, 1 -> b[at] = (jsToInt32(v) & 255).toByte()
+    2 -> b[at] = jsClampToUint8(jsToFloat(v)).toByte()
+    3, 4 -> b.putUint16(at, jsToInt32(v) & 65535, big)
+    5, 6 -> b.putUint32(at, jsToUint32(v), big)
+    7 -> b.putUint16(at, jsFloat16Bits(jsToFloat(v)), big)
+    8 -> b.putFloat32(at, jsToFloat(v), big)
+    9 -> b.putFloat64(at, jsToFloat(v), big)
+    else -> b.putInt64(at, (v as BigInt).asIntN(64).toInt(), big)
+  }
+}
+
+// ToUint8Clamp: to 0..255, a half to the even one.
+fun jsClampToUint8(x : float) : int {
+  if (x.isNaN() or x <= 0.0) { return 0 }
+  if (x >= 255.0) { return 255 }
+  val f = x.floor()
+  if (f + 0.5 < x) { return f.toInt() + 1 }
+  if (x < f + 0.5) { return f.toInt() }
+  return f.toInt() % 2 == 0 ? f.toInt() : f.toInt() + 1
+}
+
+// An IEEE half's bits for x, rounded to the nearest half, ties to even.
+fun jsFloat16Bits(x : float) : int {
+  if (x.isNaN()) { return 0x7E00 }
+  val sign = x < 0.0 or (x == 0.0 and 1.0 / x < 0.0) ? 0x8000 : 0
+  val h = jsF16Round(x)
+  val a = h < 0.0 ? -h : h
+  if (a.isInfinite()) { return sign | 0x7C00 }
+  if (a == 0.0) { return sign }
+  // Below 2^-14 a half is subnormal: a count of 2^-24.
+  if (a < 0.00006103515625) { return sign | (a / 0.000000059604644775390625).toInt() }
+  var e = 0
+  var p = 1.0
+  while (p * 2.0 <= a) {
+    p = p * 2.0
+    e += 1
+  }
+  while (p > a) {
+    p = p / 2.0
+    e -= 1
+  }
+  return sign | ((e + 15) << 10) | ((a / p - 1.0) * 1024.0).toInt()
+}
+
+fun jsFloat16FromBits(h : int) : float {
+  val e = (h >> 10) & 31
+  val m = h & 1023
+  var v = 0.0
+  if (e == 0) {
+    v = m.toFloat() * 0.000000059604644775390625
+  } else if (e == 31) {
+    v = m == 0 ? float.positiveInfinity : float.nan
+  } else {
+    var p = 1.0
+    var k = e - 15
+    while (k > 0) {
+      p = p * 2.0
+      k -= 1
+    }
+    while (k < 0) {
+      p = p / 2.0
+      k += 1
+    }
+    v = (1.0 + m.toFloat() / 1024.0) * p
+  }
+  return (h & 0x8000) != 0 ? -v : v
+}
+
+// ---- Typed arrays ----
+
+// A typed array: `length` elements of `type` from `byteOffset` in `buffer`, or where `length`
+// is -1 as many as the buffer has room for past `byteOffset` (one of a resizable buffer made
+// without a length).
+class JsTypedArray(proto : JsObject?, val type : JsElementType, var buffer : JsArrayBuffer, var byteOffset : int,
+                   var fixedLength : int) : JsObject(proto) {
+  override view fun className() : string => type.name
+
+  // IsTypedArrayOutOfBounds: its buffer detached, or too small for it now.
+  view fun outOfBounds() : bool {
+    if (buffer.detached()) { return true }
+    val bufferLength = buffer.byteLength()
+    if (byteOffset > bufferLength) { return true }
+    return fixedLength >= 0 and byteOffset + fixedLength * type.size > bufferLength
+  }
+
+  // TypedArrayLength, 0 where it is out of bounds.
+  view fun length() : int {
+    if (outOfBounds()) { return 0 }
+    if (fixedLength >= 0) { return fixedLength }
+    return (buffer.byteLength() - byteOffset) / type.size
+  }
+
+  view fun byteLength() : int => length() * type.size
+
+  // The element at i, undefined where i is not a valid index (IsValidIntegerIndex).
+  fun get(i : int) : any? {
+    if (i < 0 or i >= length()) { return jsUndefined }
+    return jsReadElement(buffer.data!!, byteOffset + i * type.size, type, true)
+  }
+
+  // TypedArraySetElement: v made the element's kind of value, then written where i is valid.
+  fun put(i : int, v : any?) {
+    val value = jsElementValue(type, v)
+    if (i >= 0 and i < length()) { jsWriteElement(buffer.data!!, byteOffset + i * type.size, type, value, true) }
+  }
+
+  // A value already the element's kind written at a valid index.
+  fun putValue(i : int, value : any?) {
+    jsWriteElement(buffer.data!!, byteOffset + i * type.size, type, value, true)
+  }
+
+  override fun getOwn(key : any) : JsDesc? {
+    val i = jsNumericIndex(key)
+    if (i === null) { return super.getOwn(key) }
+    val v = jsValidIndex(this, i) ? get(i as int) : jsUndefined
+    if (v === jsUndefined) { return null }
+    return jsDataDesc(v, jsPlain)
+  }
+
+  override fun hasOwn(key : any) : bool {
+    val i = jsNumericIndex(key)
+    if (i === null) { return super.hasOwn(key) }
+    return jsValidIndex(this, i)
+  }
+
+  override fun hasProp(key : any) : bool {
+    val i = jsNumericIndex(key)
+    if (i === null) { return super.hasProp(key) }
+    return jsValidIndex(this, i)
+  }
+
+  override fun getProp(key : any, receiver : any?) : any? {
+    if (key is string) {
+      val i = jsNumericIndex(key)
+      if (i !== null) { return jsValidIndex(this, i) ? get(i as int) : jsUndefined }
+    }
+    return super.getProp(key, receiver)
+  }
+
+  override fun setProp(key : any, value : any?, receiver : any?) : bool {
+    if (key is string) {
+      val i = jsNumericIndex(key)
+      if (i !== null) {
+        if (receiver === this) {
+          val v = jsElementValue(type, value)
+          if (jsValidIndex(this, i)) { putValue(i as int, v) }
+          return true
+        }
+        if (!jsValidIndex(this, i)) { return true }
+        // (Its own element is a data property that may be written: set on the receiver.)
+        return jsSetOnReceiver(key, value, receiver)
+      }
+    }
+    return super.setProp(key, value, receiver)
+  }
+
+  override fun defineOwn(key : any, d : JsDesc) : bool {
+    val i = jsNumericIndex(key)
+    if (i === null) { return super.defineOwn(key, d) }
+    if (!jsValidIndex(this, i)) { return false }
+    if (d.hasConfigurable and !d.configurable) { return false }
+    if (d.hasEnumerable and !d.enumerable) { return false }
+    if (d.isAccessor()) { return false }
+    if (d.hasWritable and !d.writable) { return false }
+    if (d.hasValue) { put(i as int, d.value) }
+    return true
+  }
+
+  override fun deleteOwn(key : any) : bool {
+    val i = jsNumericIndex(key)
+    if (i === null) { return super.deleteOwn(key) }
+    return !jsValidIndex(this, i)
+  }
+
+  override fun ownKeys() : List<any> {
+    val out : List<any> = []
+    val len = length()
+    for k in 0..<len { out.add(k.toString()) }
+    out.addAll(super.ownKeys())
+    return out
+  }
+
+  // A typed array of a resizable buffer, or that follows its buffer's length, may not be made
+  // not extensible.
+  override fun preventExtensions() : bool {
+    if (fixedLength < 0 or (buffer.resizable() and !buffer.shared)) { return false }
+    return super.preventExtensions()
+  }
+}
+
+// CanonicalNumericIndexString: the number a string key is, where it is one ("-0" too), as an
+// int where it is a whole index-like number, else a float; null where it is not a number's text.
+fun jsNumericIndex(key : any) : any? {
+  if (!(key is string)) { return null }
+  val s = key as string
+  if (s.isEmpty()) { return null }
+  val c = s[0]
+  if (!(c.isDigit() or c == '-' or c == 'I' or c == 'N')) { return null }
+  val i = jsArrayIndex(s)
+  if (i >= 0) { return i }
+  if (s == "-0") { return -0.0 }
+  val n = jsStringToNumber(s)
+  if (jsNumberToString(n) != s) { return null }
+  return n
+}
+
+// IsValidIntegerIndex, for a number from jsNumericIndex.
+fun jsValidIndex(o : JsTypedArray, i : any?) : bool {
+  if (o.buffer.detached()) { return false }
+  if (!(i is int)) { return false }
+  val k = i as int
+  return k >= 0 and k < o.length()
+}
+
+// ValidateTypedArray: `t` a typed array not out of bounds, for method `what`.
+fun jsThisTypedArray(t : any?, what : string) : JsTypedArray {
+  if (!(t is JsTypedArray)) { jsThrowType("this is not a typed array.") }
+  val o = t as JsTypedArray
+  if (o.outOfBounds()) { jsThrowType("Cannot perform " + what + " on a detached or out-of-bounds ArrayBuffer") }
+  return o
+}
+
+// A typed array made by `ctor` from `args`, checked as TypedArrayCreateFromConstructor checks it.
+// (`tagText`: what it made named as Object.prototype.toString names it, as V8 has it for of.)
+fun jsTypedArrayFrom(ctor : any?, args : List<any?>, what : string, tagText : bool = false) : JsTypedArray {
+  if (!jsIsConstructor(ctor)) { jsThrowType(jsShortText(ctor) + " is not a constructor") }
+  val made = jsConstruct(ctor as JsFunc, args, ctor as JsFunc)
+  if (!(made is JsTypedArray)) {
+    jsThrowType("Method " + what + " called on incompatible receiver " + (tagText ? jsObjectToString(made) : jsShortText(made)))
+  }
+  val o = made as JsTypedArray
+  if (o.outOfBounds()) { jsThrowType("Cannot perform " + what + " on a detached or out-of-bounds ArrayBuffer") }
+  if (args.size == 1 and jsIsNumber(args[0])) {
+    if (o.length().toFloat() < jsToFloat(args[0])) { jsThrowType("Derived TypedArray constructor created an array which was too small") }
+  }
+  return o
+}
+
+// TypedArraySpeciesCreate.
+fun jsTypedArraySpecies(exemplar : JsTypedArray, args : List<any?>, what : string) : JsTypedArray {
+  val ctor = jsSpeciesConstructor(exemplar, jsRealm.typedArrayCtors[exemplar.type.code])
+  val made = jsTypedArrayFrom(ctor, args, what)
+  if (made.type.isBigInt() != exemplar.type.isBigInt()) { jsThrowType("Cannot mix BigInt and other types, use explicit conversions") }
+  return made
+}
+
+// TypedArrayCreateSameType.
+fun jsTypedArraySameType(exemplar : JsTypedArray, length : int, what : string) : JsTypedArray =>
+  jsTypedArrayFrom(jsRealm.typedArrayCtors[exemplar.type.code], [length], what)
+
+// A new typed array of `type` with `length` zeros, on a new ArrayBuffer.
+fun jsAllocateTypedArray(proto : JsObject, type : JsElementType, length : int) : JsTypedArray {
+  if (length.toFloat() * type.size.toFloat() > jsMaxBufferBytes.toFloat()) { jsThrowRange("Invalid typed array length: " + length.toString()) }
+  return JsTypedArray(proto, type, jsNewArrayBuffer(length * type.size), 0, length)
+}
+
+// The concrete constructors' work (23.2.5.1).
+fun jsConstructTypedArray(type : JsElementType, a : List<any?>, n : any?) : JsTypedArray {
+  if (n === jsUndefined) { jsThrowType("Constructor " + type.name + " requires 'new'") }
+  val first = jsArg(a, 0)
+  if (!(first is JsObject)) {
+    val f = first === jsUndefined ? 0.0 : jsToIntegerOrInfinity(first)
+    if (f < 0.0 or f > 9007199254740991.0) { jsThrowRange("Invalid typed array length: " + jsNumberToString(jsToNumber(first))) }
+    val proto = jsProtoFrom(n, jsRealm.typedArrayProtos[type.code])
+    return jsAllocateTypedArray(proto, type, f.toInt())
+  }
+  val proto = jsProtoFrom(n, jsRealm.typedArrayProtos[type.code])
+  if (first is JsTypedArray) {
+    val src = first as JsTypedArray
+    if (src.outOfBounds()) { jsThrowType("Cannot perform Construct on a detached ArrayBuffer") }
+    val len = src.length()
+    if (src.type.isBigInt() != type.isBigInt()) { jsThrowType("Cannot mix BigInt and other types, use explicit conversions") }
+    val o = jsAllocateTypedArray(proto, type, len)
+    if (src.type === type) {
+      jsCopyBytes(src.buffer.data!!, src.byteOffset, o.buffer.data!!, 0, len * type.size)
+    } else {
+      for k in 0..<len { o.putValue(k, src.get(k)) }
+    }
+    return o
+  }
+  if (first is JsArrayBuffer) {
+    val buffer = first as JsArrayBuffer
+    val offset = jsToIndexNamed(jsArg(a, 1)) { "Start offset " + it + " is outside the bounds of the buffer" }
+    if (offset % type.size != 0) { jsThrowRange("start offset of " + type.name + " should be a multiple of " + type.size.toString()) }
+    val lengthArg = jsArg(a, 2)
+    var newLength = 0
+    if (lengthArg !== jsUndefined) {
+      newLength = jsToIndexNamed(lengthArg) { "Invalid typed array length: " + it }
+    }
+    if (buffer.detached()) { jsThrowType("Cannot perform Construct on a detached ArrayBuffer") }
+    val bufferLength = buffer.byteLength()
+    if (lengthArg === jsUndefined and buffer.resizable()) {
+      if (offset > bufferLength) { jsThrowRange("Start offset " + offset.toString() + " is outside the bounds of the buffer") }
+      return JsTypedArray(proto, type, buffer, offset, -1)
+    }
+    if (lengthArg === jsUndefined) {
+      if (bufferLength % type.size != 0) { jsThrowRange("byte length of " + type.name + " should be a multiple of " + type.size.toString()) }
+      val newByteLength = bufferLength - offset
+      if (newByteLength < 0) { jsThrowRange("Start offset " + offset.toString() + " is outside the bounds of the buffer") }
+      return JsTypedArray(proto, type, buffer, offset, newByteLength / type.size)
+    }
+    if (offset.toFloat() + newLength.toFloat() * type.size.toFloat() > bufferLength.toFloat()) {
+      jsThrowRange("Invalid typed array length: " + newLength.toString())
+    }
+    return JsTypedArray(proto, type, buffer, offset, newLength)
+  }
+  // A list from an iterable, else an array-like.
+  val o = first as JsObject
+  val using = jsGetMethod(o, jsSymIterator)
+  if (using !== jsUndefined) {
+    if (!jsIsCallable(using)) { jsThrowType(jsShortText(using) + " is not a function") }
+    val values : List<any?> = []
+    val it = jsCall(using, o, [])
+    if (!(it is JsObject)) { jsThrowType("Result of the Symbol.iterator method is not an object") }
+    val rec = JsIterRecord(it, jsGet(it, "next"))
+    while (rec.step()) { values.add(rec.value) }
+    val made = jsAllocateTypedArray(proto, type, values.size)
+    for k in 0..<values.size { made.put(k, values[k]) }
+    return made
+  }
+  val len = jsLengthOf(o)
+  val made = jsAllocateTypedArray(proto, type, len)
+  for k in 0..<len { made.put(k, o.getProp(k.toString(), o)) }
+  return made
+}
+
+// The callback argument of a method, a function.
+fun jsCallbackOf(v : any?) : any? {
+  if (!jsIsCallable(v)) { jsThrowType(jsShortText(v) + " is not a function") }
+  return v
+}
+
+// The typed arrays' order of numbers: NaN last, -0 before +0; BigInts as they compare.
+fun jsTypedCompare(x : any?, y : any?) : int {
+  if (x is BigInt) { return (x as BigInt).compareTo(y as BigInt) }
+  val a = jsToFloat(x)
+  val b = jsToFloat(y)
+  if (a.isNaN()) { return b.isNaN() ? 0 : 1 }
+  if (b.isNaN()) { return -1 }
+  if (a < b) { return -1 }
+  if (a > b) { return 1 }
+  if (a == 0.0 and b == 0.0) {
+    val na = 1.0 / a < 0.0
+    val nb = 1.0 / b < 0.0
+    return na == nb ? 0 : na ? -1 : 1
+  }
+  return 0
+}
+
+// The elements in order, by the comparison function `cmp` where it is one (its result a number,
+// NaN as 0), else the typed arrays' order; stable.
+fun jsSortedElements(items : List<any?>, cmp : any?) : List<any?> {
+  if (cmp === jsUndefined) { return items.sortedWith { x, y -> jsTypedCompare(x, y) } }
+  return items.sortedWith { x, y ->
+    val v = jsToFloat(jsToNumber(jsCall(cmp, jsUndefined, [x, y])))
+    v.isNaN() ? 0 : v < 0.0 ? -1 : v > 0.0 ? 1 : 0
+  }
+}
+
+fun jsInstallTypedArrays(r : JsRealm) {
+  val tp = r.typedArrayProto
+  val ta = jsConstructor("TypedArray", 0, tp, { t, a, n -> jsThrowType("Abstract class TypedArray not directly constructable") })
+  // (%TypedArray% is no global.)
+  r.global.deleteOwn("TypedArray")
+  r.typedArrayCtor = ta
+  jsGetterMethod(ta, jsSymSpecies, { t, a, n -> t })
+  jsMethod(ta, "from", 1, { t, a, n ->
+    val c = t
+    if (!jsIsConstructor(c)) { jsThrowType(jsShortText(c) + " is not a constructor") }
+    val mapFn = jsArg(a, 1)
+    val thisArg = jsArg(a, 2)
+    if (mapFn !== jsUndefined and !jsIsCallable(mapFn)) { jsThrowType(jsShortText(mapFn) + " is not a function") }
+    val source = jsArg(a, 0)
+    val using = jsGetMethod(source, jsSymIterator)
+    var values : List<any?> = []
+    var arrayLike : JsObject? = null
+    var len = 0
+    if (using !== jsUndefined) {
+      if (!jsIsCallable(using)) { jsThrowType(jsShortText(using) + " is not a function") }
+      val it = jsCall(using, source, [])
+      if (!(it is JsObject)) { jsThrowType("Result of the Symbol.iterator method is not an object") }
+      val rec = JsIterRecord(it, jsGet(it, "next"))
+      while (rec.step()) { values.add(rec.value) }
+      len = values.size
+    } else {
+      arrayLike = jsToObject(source)
+      len = jsLengthOf(arrayLike!!)
+    }
+    val target = jsTypedArrayFrom(c, [len], "%TypedArray%.from")
+    for k in 0..<len {
+      val v = arrayLike === null ? values[k] : arrayLike!!.getProp(k.toString(), arrayLike)
+      val mapped = mapFn === jsUndefined ? v : jsCall(mapFn, thisArg, [v, k])
+      jsSet(target, k.toString(), mapped, true)
+    }
+    target
+  })
+  jsMethod(ta, "of", 0, { t, a, n ->
+    val target = jsTypedArrayFrom(t, [a.size], "%TypedArray%.of", true)
+    for k in 0..<a.size { jsSet(target, k.toString(), a[k], true) }
+    target
+  })
+
+  // ---- %TypedArray%.prototype ----
+  jsGetterMethod(tp, "buffer", { t, a, n ->
+    if (!(t is JsTypedArray)) { jsThrowType("Method get TypedArray.prototype.buffer called on incompatible receiver " + jsShortText(t)) }
+    (t as JsTypedArray).buffer
+  })
+  jsGetterMethod(tp, "byteLength", { t, a, n ->
+    if (!(t is JsTypedArray)) { jsThrowType("Method get TypedArray.prototype.byteLength called on incompatible receiver " + jsShortText(t)) }
+    (t as JsTypedArray).byteLength()
+  })
+  jsGetterMethod(tp, "byteOffset", { t, a, n ->
+    if (!(t is JsTypedArray)) { jsThrowType("Method get TypedArray.prototype.byteOffset called on incompatible receiver " + jsShortText(t)) }
+    val o = t as JsTypedArray
+    o.outOfBounds() ? 0 : o.byteOffset
+  })
+  jsGetterMethod(tp, "length", { t, a, n ->
+    if (!(t is JsTypedArray)) { jsThrowType("Method get TypedArray.prototype.length called on incompatible receiver " + jsShortText(t)) }
+    (t as JsTypedArray).length()
+  })
+  jsGetterMethod(tp, jsSymToStringTag, { t, a, n -> t is JsTypedArray ? (t as JsTypedArray).type.name : jsUndefined })
+  jsMethod(tp, "at", 1, { t, a, n ->
+    val o = jsThisTypedArray(t, "%TypedArray%.prototype.at")
+    val len = o.length()
+    val rel = jsToIntegerOrInfinity(jsArg(a, 0))
+    val k = rel >= 0.0 ? rel : len.toFloat() + rel
+    k < 0.0 or k >= len.toFloat() ? jsUndefined : o.getProp(k.toInt().toString(), o)
+  })
+  jsMethod(tp, "copyWithin", 2, { t, a, n ->
+    val what = "%TypedArray%.prototype.copyWithin"
+    val o = jsThisTypedArray(t, what)
+    var len = o.length()
+    val to = jsRelIndex(jsArg(a, 0), len, 0)
+    val from = jsRelIndex(jsArg(a, 1), len, 0)
+    val final = jsRelIndex(jsArg(a, 2), len, len)
+    val count = Math.min(final - from, len - to)
+    if (count > 0) {
+      if (o.outOfBounds()) { jsThrowType("Cannot perform " + what + " on a detached or out-of-bounds ArrayBuffer") }
+      len = o.length()
+      val size = o.type.size
+      val limit = len * size + o.byteOffset
+      var toByte = to * size + o.byteOffset
+      var fromByte = from * size + o.byteOffset
+      var countBytes = count * size
+      var direction = 1
+      if (fromByte < toByte and toByte < fromByte + countBytes) {
+        direction = -1
+        fromByte = fromByte + countBytes - 1
+        toByte = toByte + countBytes - 1
+      }
+      val b = o.buffer.data!!
+      while (countBytes > 0) {
+        if (fromByte < limit and toByte < limit) { b[toByte] = b[fromByte] }
+        fromByte += direction
+        toByte += direction
+        countBytes -= 1
+      }
+    }
+    o
+  })
+  jsMethod(tp, "entries", 0, { t, a, n -> JsArrayIterator(jsRealm.arrayIteratorProto, jsThisTypedArray(t, "%TypedArray%.prototype.entries"), 2) })
+  jsMethod(tp, "keys", 0, { t, a, n -> JsArrayIterator(jsRealm.arrayIteratorProto, jsThisTypedArray(t, "%TypedArray%.prototype.keys"), 1) })
+  val values = jsMethod(tp, "values", 0, { t, a, n ->
+    JsArrayIterator(jsRealm.arrayIteratorProto, jsThisTypedArray(t, "%TypedArray%.prototype.values"), 0)
+  })
+  tp.defineOwn(jsSymIterator, jsDataDesc(values, jsWritable | jsConfigurable))
+  // every, some, forEach, find, findIndex, findLast, findLastIndex: a callback over the elements.
+  fun visiting(name : string, backwards : bool, f : (JsTypedArray, int, any?, any?) -> any?, end : (JsTypedArray) -> any?) {
+    jsMethod(tp, name, 1, { t, a, n ->
+      val o = jsThisTypedArray(t, "%TypedArray%.prototype." + name)
+      val len = o.length()
+      val cb = jsCallbackOf(jsArg(a, 0))
+      val thisArg = jsArg(a, 1)
+      var out : any? = jsHole
+      var i = 0
+      while (i < len and out === jsHole) {
+        val k = backwards ? len - 1 - i : i
+        val v = o.getProp(k.toString(), o)
+        out = f(o, k, v, jsCall(cb, thisArg, [v, k, o]))
+        i += 1
+      }
+      out === jsHole ? end(o) : out
+    })
+  }
+  visiting("every", false, { o, k, v, r -> jsTruthy(r) ? jsHole : false }, { o -> true })
+  visiting("some", false, { o, k, v, r -> jsTruthy(r) ? true : jsHole }, { o -> false })
+  visiting("forEach", false, { o, k, v, r -> jsHole }, { o -> jsUndefined })
+  visiting("find", false, { o, k, v, r -> jsTruthy(r) ? v : jsHole }, { o -> jsUndefined })
+  visiting("findIndex", false, { o, k, v, r -> jsTruthy(r) ? k : jsHole }, { o -> -1 })
+  visiting("findLast", true, { o, k, v, r -> jsTruthy(r) ? v : jsHole }, { o -> jsUndefined })
+  visiting("findLastIndex", true, { o, k, v, r -> jsTruthy(r) ? k : jsHole }, { o -> -1 })
+  jsMethod(tp, "fill", 1, { t, a, n ->
+    val what = "%TypedArray%.prototype.fill"
+    val o = jsThisTypedArray(t, what)
+    var len = o.length()
+    val value = jsElementValue(o.type, jsArg(a, 0))
+    val start = jsRelIndex(jsArg(a, 1), len, 0)
+    var end = jsRelIndex(jsArg(a, 2), len, len)
+    if (o.outOfBounds()) { jsThrowType("Cannot perform " + what + " on a detached or out-of-bounds ArrayBuffer") }
+    len = o.length()
+    end = Math.min(end, len)
+    for k in start..<end { o.putValue(k, value) }
+    o
+  })
+  jsMethod(tp, "filter", 1, { t, a, n ->
+    val what = "%TypedArray%.prototype.filter"
+    val o = jsThisTypedArray(t, what)
+    val len = o.length()
+    val cb = jsCallbackOf(jsArg(a, 0))
+    val thisArg = jsArg(a, 1)
+    val kept : List<any?> = []
+    for k in 0..<len {
+      val v = o.getProp(k.toString(), o)
+      if (jsTruthy(jsCall(cb, thisArg, [v, k, o]))) { kept.add(v) }
+    }
+    val made = jsTypedArraySpecies(o, [kept.size], what)
+    for k in 0..<kept.size { jsSet(made, k.toString(), kept[k], true) }
+    made
+  })
+  jsMethod(tp, "includes", 1, { t, a, n ->
+    val o = jsThisTypedArray(t, "%TypedArray%.prototype.includes")
+    val len = o.length()
+    if (len == 0) { return@jsMethod false }
+    var k = jsTypedStart(jsArg(a, 1), len)
+    var found = false
+    while (k < len and !found) {
+      found = jsSameValueZero(o.getProp(k.toString(), o), jsArg(a, 0))
+      k += 1
+    }
+    found
+  })
+  jsMethod(tp, "indexOf", 1, { t, a, n ->
+    val o = jsThisTypedArray(t, "%TypedArray%.prototype.indexOf")
+    val len = o.length()
+    if (len == 0) { return@jsMethod -1 }
+    var k = jsTypedStart(jsArg(a, 1), len)
+    var at = -1
+    while (k < len and at < 0) {
+      if (o.hasProp(k.toString()) and jsStrictEquals(o.getProp(k.toString(), o), jsArg(a, 0))) { at = k }
+      k += 1
+    }
+    at
+  })
+  jsMethod(tp, "lastIndexOf", 1, { t, a, n ->
+    val o = jsThisTypedArray(t, "%TypedArray%.prototype.lastIndexOf")
+    val len = o.length()
+    if (len == 0) { return@jsMethod -1 }
+    val from = a.size > 1 ? jsToIntegerOrInfinity(a[1]) : (len - 1).toFloat()
+    if (from == float.negativeInfinity) { return@jsMethod -1 }
+    var k = from >= 0.0 ? Math.min(from, (len - 1).toFloat()).toInt() : (len.toFloat() + from).toInt()
+    var at = -1
+    while (k >= 0 and at < 0) {
+      if (o.hasProp(k.toString()) and jsStrictEquals(o.getProp(k.toString(), o), jsArg(a, 0))) { at = k }
+      k -= 1
+    }
+    at
+  })
+  jsMethod(tp, "join", 1, { t, a, n ->
+    val o = jsThisTypedArray(t, "%TypedArray%.prototype.join")
+    val len = o.length()
+    val sep = jsArg(a, 0) === jsUndefined ? "," : jsToString(jsArg(a, 0))
+    val sb = StringBuilder()
+    for k in 0..<len {
+      if (k > 0) { sb.append(sep) }
+      val v = o.getProp(k.toString(), o)
+      if (v !== jsUndefined) { sb.append(jsToString(v)) }
+    }
+    sb.toString()
+  })
+  jsMethod(tp, "map", 1, { t, a, n ->
+    val what = "%TypedArray%.prototype.map"
+    val o = jsThisTypedArray(t, what)
+    val len = o.length()
+    val cb = jsCallbackOf(jsArg(a, 0))
+    val thisArg = jsArg(a, 1)
+    val made = jsTypedArraySpecies(o, [len], what)
+    for k in 0..<len {
+      val v = o.getProp(k.toString(), o)
+      jsSet(made, k.toString(), jsCall(cb, thisArg, [v, k, o]), true)
+    }
+    made
+  })
+  for right in [false, true] {
+    val name = right ? "reduceRight" : "reduce"
+    jsMethod(tp, name, 1, { t, a, n ->
+      val o = jsThisTypedArray(t, "%TypedArray%.prototype." + name)
+      val len = o.length()
+      val cb = jsCallbackOf(jsArg(a, 0))
+      if (len == 0 and a.size < 2) { jsThrowType("Reduce of empty array with no initial value") }
+      var i = 0
+      var acc : any? = jsUndefined
+      if (a.size >= 2) {
+        acc = a[1]
+      } else {
+        acc = o.getProp((right ? len - 1 : 0).toString(), o)
+        i = 1
+      }
+      while (i < len) {
+        val k = right ? len - 1 - i : i
+        acc = jsCall(cb, jsUndefined, [acc, o.getProp(k.toString(), o), k, o])
+        i += 1
+      }
+      acc
+    })
+  }
+  jsMethod(tp, "reverse", 0, { t, a, n ->
+    val o = jsThisTypedArray(t, "%TypedArray%.prototype.reverse")
+    val len = o.length()
+    var lo = 0
+    var hi = len - 1
+    while (lo < hi) {
+      val x = o.get(lo)
+      o.putValue(lo, o.get(hi))
+      o.putValue(hi, x)
+      lo += 1
+      hi -= 1
+    }
+    o
+  })
+  jsMethod(tp, "set", 1, { t, a, n ->
+    if (!(t is JsTypedArray)) { jsThrowType("this is not a typed array.") }
+    val target = t as JsTypedArray
+    val offset = jsToIntegerOrInfinity(jsArg(a, 1))
+    if (offset < 0.0) { jsThrowRange("offset is out of bounds") }
+    val source = jsArg(a, 0)
+    if (source is JsTypedArray) {
+      jsSetFromTypedArray(target, offset, source as JsTypedArray)
+    } else {
+      if (target.outOfBounds()) { jsThrowType("Cannot perform %TypedArray%.prototype.set on a detached or out-of-bounds ArrayBuffer") }
+      val targetLength = target.length()
+      val src = jsToObject(source)
+      val srcLength = jsLengthOf(src)
+      if (offset == float.positiveInfinity or srcLength.toFloat() + offset > targetLength.toFloat()) { jsThrowRange("offset is out of bounds") }
+      val at = offset.toInt()
+      for k in 0..<srcLength { target.put(at + k, src.getProp(k.toString(), src)) }
+    }
+    jsUndefined
+  })
+  jsMethod(tp, "slice", 2, { t, a, n ->
+    val what = "%TypedArray%.prototype.slice"
+    val o = jsThisTypedArray(t, what)
+    val len = o.length()
+    val start = jsRelIndex(jsArg(a, 0), len, 0)
+    var end = jsRelIndex(jsArg(a, 1), len, len)
+    var count = Math.max(end - start, 0)
+    val made = jsTypedArraySpecies(o, [count], what)
+    if (count > 0) {
+      if (o.outOfBounds()) { jsThrowType("Cannot perform " + what + " on a detached or out-of-bounds ArrayBuffer") }
+      end = Math.min(end, o.length())
+      count = Math.max(end - start, 0)
+      if (made.type === o.type) {
+        val size = o.type.size
+        val from = o.byteOffset + start * size
+        val to = made.byteOffset
+        val endByte = to + count * size
+        val src = o.buffer.data!!
+        val dst = made.buffer.data!!
+        // (Byte by byte, as the two may share a buffer.)
+        var i = 0
+        while (to + i < endByte) {
+          dst[to + i] = src[from + i]
+          i += 1
+        }
+      } else {
+        var k = start
+        var m = 0
+        while (k < end) {
+          jsSet(made, m.toString(), o.getProp(k.toString(), o), true)
+          k += 1
+          m += 1
+        }
+      }
+    }
+    made
+  })
+  jsMethod(tp, "sort", 1, { t, a, n ->
+    val cmp = jsArg(a, 0)
+    if (cmp !== jsUndefined and !jsIsCallable(cmp)) { jsThrowType("The comparison function must be either a function or undefined: " + jsShortText(cmp)) }
+    val o = jsThisTypedArray(t, "%TypedArray%.prototype.sort")
+    val len = o.length()
+    val items : List<any?> = []
+    for k in 0..<len { items.add(o.get(k)) }
+    val sorted = jsSortedElements(items, cmp)
+    for k in 0..<len { jsSet(o, k.toString(), sorted[k], true) }
+    o
+  })
+  jsMethod(tp, "subarray", 2, { t, a, n ->
+    if (!(t is JsTypedArray)) { jsThrowType("this is not a typed array.") }
+    val o = t as JsTypedArray
+    val srcLength = o.length()
+    val start = jsRelIndex(jsArg(a, 0), srcLength, 0)
+    val begin = o.byteOffset + start * o.type.size
+    if (o.fixedLength < 0 and jsArg(a, 1) === jsUndefined) {
+      return@jsMethod jsTypedArraySpecies(o, [o.buffer, begin], "%TypedArray%.prototype.subarray")
+    }
+    val end = jsRelIndex(jsArg(a, 1), srcLength, srcLength)
+    jsTypedArraySpecies(o, [o.buffer, begin, Math.max(end - start, 0)], "%TypedArray%.prototype.subarray")
+  })
+  jsMethod(tp, "toLocaleString", 0, { t, a, n ->
+    val o = jsThisTypedArray(t, "%TypedArray%.prototype.toLocaleString")
+    val len = o.length()
+    val sb = StringBuilder()
+    for k in 0..<len {
+      if (k > 0) { sb.append(',') }
+      val v = o.getProp(k.toString(), o)
+      if (v !== jsUndefined and v !== null) { sb.append(jsToString(jsCallMethod(v, "toLocaleString", [], "toLocaleString"))) }
+    }
+    sb.toString()
+  })
+  jsMethod(tp, "toReversed", 0, { t, a, n ->
+    val what = "%TypedArray%.prototype.toReversed"
+    val o = jsThisTypedArray(t, what)
+    val len = o.length()
+    val made = jsTypedArraySameType(o, len, what)
+    for k in 0..<len { made.putValue(k, o.get(len - 1 - k)) }
+    made
+  })
+  jsMethod(tp, "toSorted", 1, { t, a, n ->
+    val what = "%TypedArray%.prototype.toSorted"
+    val cmp = jsArg(a, 0)
+    if (cmp !== jsUndefined and !jsIsCallable(cmp)) { jsThrowType("The comparison function must be either a function or undefined: " + jsShortText(cmp)) }
+    val o = jsThisTypedArray(t, what)
+    val len = o.length()
+    val made = jsTypedArraySameType(o, len, what)
+    val items : List<any?> = []
+    for k in 0..<len { items.add(o.get(k)) }
+    val sorted = jsSortedElements(items, cmp)
+    for k in 0..<len { jsSet(made, k.toString(), sorted[k], true) }
+    made
+  })
+  jsMethod(tp, "with", 2, { t, a, n ->
+    val what = "%TypedArray%.prototype.with"
+    val o = jsThisTypedArray(t, what)
+    val len = o.length()
+    val rel = jsToIntegerOrInfinity(jsArg(a, 0))
+    val at = rel >= 0.0 ? rel : len.toFloat() + rel
+    val value = jsElementValue(o.type, jsArg(a, 1))
+    if (!(at >= 0.0 and at < o.length().toFloat())) { jsThrowRange("Invalid typed array index") }
+    val made = jsTypedArraySameType(o, len, what)
+    val i = at.toInt()
+    for k in 0..<len { jsSet(made, k.toString(), k == i ? value : o.getProp(k.toString(), o), true) }
+    made
+  })
+  // toString is Array.prototype's own function.
+  tp.defineOwn("toString", jsDataDesc(jsRealm.arrayProto.getProp("toString", jsRealm.arrayProto), jsWritable | jsConfigurable))
+
+  // ---- The concrete constructors ----
+  for type in jsElementTypes {
+    val proto = JsObject(tp)
+    r.typedArrayProtos.add(proto)
+    val ctor = jsConstructor(type.name, 3, proto, { t, a, n -> jsConstructTypedArray(type, a, n) })
+    ctor.proto = ta
+    r.typedArrayCtors.add(ctor)
+    jsConstant(ctor, "BYTES_PER_ELEMENT", type.size)
+    jsConstant(proto, "BYTES_PER_ELEMENT", type.size)
+  }
+}
+
+// Where includes and indexOf begin: fromIndex, relative to the end where negative.
+fun jsTypedStart(from : any?, len : int) : int {
+  val n = jsToIntegerOrInfinity(from)
+  if (n == float.positiveInfinity) { return len }
+  if (n >= 0.0) { return n.toInt() }
+  if (n == float.negativeInfinity) { return 0 }
+  return Math.max((len.toFloat() + n).toInt(), 0)
+}
+
+// SetTypedArrayFromTypedArray.
+fun jsSetFromTypedArray(target : JsTypedArray, offset : float, source : JsTypedArray) {
+  val what = "%TypedArray%.prototype.set"
+  if (target.outOfBounds()) { jsThrowType("Cannot perform " + what + " on a detached or out-of-bounds ArrayBuffer") }
+  val targetLength = target.length()
+  if (source.outOfBounds()) { jsThrowType("Cannot perform " + what + " on a detached or out-of-bounds ArrayBuffer") }
+  val srcLength = source.length()
+  if (target.type.isBigInt() != source.type.isBigInt()) { jsThrowType("Cannot mix BigInt and other types, use explicit conversions") }
+  if (offset == float.positiveInfinity or srcLength.toFloat() + offset > targetLength.toFloat()) { jsThrowRange("offset is out of bounds") }
+  val at = offset.toInt()
+  var src = source.buffer.data!!
+  var srcAt = source.byteOffset
+  // The same bytes: the source copied first.
+  if (source.buffer === target.buffer) {
+    src = src[srcAt..<(srcAt + srcLength * source.type.size)]
+    srcAt = 0
+  }
+  if (source.type === target.type) {
+    jsCopyBytes(src, srcAt, target.buffer.data!!, target.byteOffset + at * target.type.size, srcLength * source.type.size)
+  } else {
+    for k in 0..<srcLength {
+      target.putValue(at + k, jsReadElement(src, srcAt + k * source.type.size, source.type, true))
+    }
+  }
+}
+
+// ---- DataView ----
+
+class JsDataView(proto : JsObject?, val buffer : JsArrayBuffer, val byteOffset : int, val fixedLength : int) : JsObject(proto) {
+  override view fun className() : string => "DataView"
+
+  // IsViewOutOfBounds.
+  view fun outOfBounds() : bool {
+    if (buffer.detached()) { return true }
+    val bufferLength = buffer.byteLength()
+    if (byteOffset > bufferLength) { return true }
+    return fixedLength >= 0 and byteOffset + fixedLength > bufferLength
+  }
+
+  view fun viewLength() : int => fixedLength >= 0 ? fixedLength : buffer.byteLength() - byteOffset
+}
+
+fun jsThisDataView(t : any?, what : string) : JsDataView {
+  if (!(t is JsDataView)) { jsThrowType("Method " + what + " called on incompatible receiver " + jsShortText(t)) }
+  return t as JsDataView
+}
+
+fun jsInstallDataView(r : JsRealm) {
+  val p = r.dataViewProto
+  jsConstructor("DataView", 1, p, { t, a, n ->
+    if (n === jsUndefined) { jsThrowType("Constructor DataView requires 'new'") }
+    if (!(jsArg(a, 0) is JsArrayBuffer)) { jsThrowType("First argument to DataView constructor must be an ArrayBuffer") }
+    val buffer = jsArg(a, 0) as JsArrayBuffer
+    val offset = jsToIndexNamed(jsArg(a, 1)) { "Start offset " + it + " is outside the bounds of the buffer" }
+    if (buffer.detached()) { jsThrowType("Cannot perform DataView constructor on a detached ArrayBuffer") }
+    var bufferLength = buffer.byteLength()
+    if (offset > bufferLength) { jsThrowRange("Start offset " + offset.toString() + " is outside the bounds of the buffer") }
+    val lengthArg = jsArg(a, 2)
+    var viewLength = -1
+    if (lengthArg === jsUndefined) {
+      if (!buffer.resizable()) { viewLength = bufferLength - offset }
+    } else {
+      viewLength = jsToIndexNamed(lengthArg) { "Invalid DataView length " + it }
+      if (offset + viewLength > bufferLength) { jsThrowRange("Invalid DataView length " + viewLength.toString()) }
+    }
+    val proto = jsProtoFrom(n, jsRealm.dataViewProto)
+    if (buffer.detached()) { jsThrowType("Cannot perform DataView constructor on a detached ArrayBuffer") }
+    bufferLength = buffer.byteLength()
+    if (offset > bufferLength) { jsThrowRange("Start offset " + offset.toString() + " is outside the bounds of the buffer") }
+    if (lengthArg !== jsUndefined and offset + viewLength > bufferLength) { jsThrowRange("Invalid DataView length " + viewLength.toString()) }
+    JsDataView(proto, buffer, offset, viewLength)
+  })
+  jsGetterMethod(p, "buffer", { t, a, n -> jsThisDataView(t, "get DataView.prototype.buffer").buffer })
+  jsGetterMethod(p, "byteLength", { t, a, n ->
+    // (0 where it is out of bounds: ECMA-262 2026, newer than V8's TypeError.)
+    val v = jsThisDataView(t, "get DataView.prototype.byteLength")
+    v.outOfBounds() ? 0 : v.viewLength()
+  })
+  jsGetterMethod(p, "byteOffset", { t, a, n ->
+    val v = jsThisDataView(t, "get DataView.prototype.byteOffset")
+    v.outOfBounds() ? 0 : v.byteOffset
+  })
+  // The get and set methods, in V8's order.
+  val names = ["Int8", "Uint8", "Int16", "Uint16", "Int32", "Uint32", "Float16", "Float32", "Float64", "BigInt64", "BigUint64"]
+  for name in names {
+    val type = jsElementTypes.first { it.name == name + "Array" }
+    val getName = "get" + name
+    jsMethod(p, getName, 1, { t, a, n ->
+      val what = "DataView.prototype." + getName
+      val v = jsThisDataView(t, what)
+      val at = jsToIndex(jsArg(a, 0), "Offset is outside the bounds of the DataView")
+      val little = jsTruthy(jsArg(a, 1))
+      if (v.outOfBounds()) { jsThrowType("Cannot perform " + what + " on a detached or out-of-bounds ArrayBuffer") }
+      if (at + type.size > v.viewLength()) { jsThrowRange("Offset is outside the bounds of the DataView") }
+      jsReadElement(v.buffer.data!!, v.byteOffset + at, type, little)
+    })
+    val setName = "set" + name
+    jsMethod(p, setName, 2, { t, a, n ->
+      val what = "DataView.prototype." + setName
+      val v = jsThisDataView(t, what)
+      val at = jsToIndex(jsArg(a, 0), "Offset is outside the bounds of the DataView")
+      val value = jsElementValue(type, jsArg(a, 1))
+      val little = jsTruthy(jsArg(a, 2))
+      if (v.outOfBounds()) { jsThrowType("Cannot perform " + what + " on a detached or out-of-bounds ArrayBuffer") }
+      if (at + type.size > v.viewLength()) { jsThrowRange("Offset is outside the bounds of the DataView") }
+      jsWriteElement(v.buffer.data!!, v.byteOffset + at, type, value, little)
+      jsUndefined
+    })
+  }
+  p.defineOwn(jsSymToStringTag, jsDataDesc("DataView", jsConfigurable))
+}
+
+// ---- Atomics ----
+
+// ValidateIntegerTypedArray and ValidateAtomicAccess: the typed array and the element's index.
+fun jsAtomicTarget(v : any?, waitable : bool) : JsTypedArray {
+  if (!(v is JsTypedArray)) { jsThrowType(jsShortText(v) + " is not an integer typed array.") }
+  val o = v as JsTypedArray
+  if (o.outOfBounds()) { jsThrowType("Cannot perform Atomics operation on a detached or out-of-bounds ArrayBuffer") }
+  if (waitable) {
+    if (o.type.code != 5 and o.type.code != 10) { jsThrowType(jsShortText(o) + " is not an int32 or BigInt64 typed array.") }
+  } else if (!o.type.isInteger()) {
+    jsThrowType(jsShortText(o) + " is not an integer typed array.")
+  }
+  return o
+}
+
+fun jsAtomicIndex(o : JsTypedArray, v : any?) : int {
+  val length = o.length()
+  val i = jsToIndex(v, "Invalid atomic access index")
+  if (i >= length) { jsThrowRange("Invalid atomic access index") }
+  return i
+}
+
+// RevalidateAtomicAccess: the array still in bounds and the index in it.
+fun jsAtomicRecheck(o : JsTypedArray, i : int) {
+  if (o.outOfBounds()) { jsThrowType("Cannot perform Atomics operation on a detached or out-of-bounds ArrayBuffer") }
+  if (i >= o.length()) { jsThrowRange("Invalid atomic access index") }
+}
+
+// The value an atomic operation writes: a BigInt, or a whole number (ToIntegerOrInfinity).
+fun jsAtomicValue(o : JsTypedArray, v : any?) : any? => o.type.isBigInt() ? jsToBigInt(v) : jsNum(jsToIntegerOrInfinity(v))
+
+fun jsInstallAtomics(r : JsRealm) {
+  val at = jsNewObject()
+  r.global.defineOwn("Atomics", jsDataDesc(at, jsWritable | jsConfigurable))
+  // add, and, exchange, or, sub, xor: the old value, the new one worked out from it.
+  fun modify(name : string, f : (any?, any?) -> any?) {
+    jsMethod(at, name, 3, { t, a, n ->
+      val o = jsAtomicTarget(jsArg(a, 0), false)
+      val i = jsAtomicIndex(o, jsArg(a, 1))
+      val v = jsAtomicValue(o, jsArg(a, 2))
+      jsAtomicRecheck(o, i)
+      val old = o.get(i)
+      o.put(i, f(old, v))
+      old
+    })
+  }
+  modify("add") { x, y -> x is BigInt ? (x as BigInt) + (y as BigInt) : jsToFloat(x) + jsToFloat(y) }
+  modify("and") { x, y -> x is BigInt ? (x as BigInt) & (y as BigInt) : jsToInt32(x) & jsToInt32(y) }
+  modify("exchange") { x, y -> y }
+  modify("or") { x, y -> x is BigInt ? (x as BigInt) | (y as BigInt) : jsToInt32(x) | jsToInt32(y) }
+  modify("sub") { x, y -> x is BigInt ? (x as BigInt) - (y as BigInt) : jsToFloat(x) - jsToFloat(y) }
+  modify("xor") { x, y -> x is BigInt ? (x as BigInt) ^ (y as BigInt) : jsToInt32(x) ^ jsToInt32(y) }
+  jsMethod(at, "compareExchange", 4, { t, a, n ->
+    val o = jsAtomicTarget(jsArg(a, 0), false)
+    val i = jsAtomicIndex(o, jsArg(a, 1))
+    val expected = jsAtomicValue(o, jsArg(a, 2))
+    val replacement = jsAtomicValue(o, jsArg(a, 3))
+    jsAtomicRecheck(o, i)
+    val old = o.get(i)
+    // (Compared as the element holds them: the expected value made the element's type first.)
+    val b = Bytes(o.type.size)
+    jsWriteElement(b, 0, o.type, expected, true)
+    if (jsSameValue(jsReadElement(b, 0, o.type, true), old)) { o.putValue(i, replacement) }
+    old
+  })
+  jsMethod(at, "isLockFree", 1, { t, a, n ->
+    val s = jsToIntegerOrInfinity(jsArg(a, 0))
+    s == 1.0 or s == 2.0 or s == 4.0 or s == 8.0
+  })
+  jsMethod(at, "load", 2, { t, a, n ->
+    val o = jsAtomicTarget(jsArg(a, 0), false)
+    val i = jsAtomicIndex(o, jsArg(a, 1))
+    jsAtomicRecheck(o, i)
+    o.get(i)
+  })
+  jsMethod(at, "store", 3, { t, a, n ->
+    val o = jsAtomicTarget(jsArg(a, 0), false)
+    val i = jsAtomicIndex(o, jsArg(a, 1))
+    val v = jsAtomicValue(o, jsArg(a, 2))
+    jsAtomicRecheck(o, i)
+    o.putValue(i, v)
+    v
+  })
+  jsMethod(at, "notify", 3, { t, a, n ->
+    val o = jsAtomicTarget(jsArg(a, 0), true)
+    val i = jsAtomicIndex(o, jsArg(a, 1))
+    var count = float.positiveInfinity
+    if (jsArg(a, 2) !== jsUndefined) { count = Math.max(jsToIntegerOrInfinity(jsArg(a, 2)), 0.0) }
+    if (!o.buffer.shared) { return@jsMethod 0 }
+    // (No other agent waits: only this one's waitAsync promises are woken, first come first.)
+    val place = o.byteOffset + i * o.type.size
+    var woken = 0
+    var k = 0
+    while (k < jsWaiters.size and woken.toFloat() < count) {
+      val w = jsWaiters[k]
+      if (w.buffer === o.buffer and w.place == place) {
+        jsWaiters.removeAt(k)
+        if (w.timer !== null) { jsClearTimer(w.timer) }
+        jsResolvePromise(w.promise, "ok")
+        woken += 1
+      } else {
+        k += 1
+      }
+    }
+    woken
+  })
+  // wait and waitAsync: with no other agent, the value is as it is or the wait times out.
+  for async in [false, true] {
+    val name = async ? "waitAsync" : "wait"
+    jsMethod(at, name, 4, { t, a, n ->
+      val o = jsAtomicTarget(jsArg(a, 0), true)
+      if (!o.buffer.shared) { jsThrowType(jsShortText(o) + " is not a shared typed array.") }
+      val i = jsAtomicIndex(o, jsArg(a, 1))
+      val v = o.type.isBigInt() ? jsToBigInt(jsArg(a, 2)) : jsToInt32(jsArg(a, 2))
+      val q = jsToFloat(jsToNumber(jsArg(a, 3)))
+      val timeout = q.isNaN() or q == float.positiveInfinity ? float.positiveInfinity : q == float.negativeInfinity ? 0.0 : Math.max(q, 0.0)
+      val equal = o.type.isBigInt() ? jsSameValue(o.get(i), v) : jsToInt32(o.get(i)) == v as int
+      val outcome = equal ? "timed-out" : "not-equal"
+      if (!async) {
+        if (equal) { jsSleepFor(timeout) }
+        return@jsMethod outcome
+      }
+      val result = jsNewObject()
+      if (!equal or timeout == 0.0) {
+        jsDefineData(result, "async", false)
+        jsDefineData(result, "value", outcome)
+        return@jsMethod result
+      }
+      val p = JsPromise(jsRealm.promiseProto)
+      jsDefineData(result, "async", true)
+      jsDefineData(result, "value", p)
+      val w = JsWaiter(o.buffer, o.byteOffset + i * o.type.size, p)
+      jsWaiters.add(w)
+      if (timeout != float.positiveInfinity) {
+        val done = jsBuiltin("", 0, { t2, a2, n2 ->
+          val k = jsWaiters.indexOfFirst { it === w }
+          if (k >= 0) {
+            jsWaiters.removeAt(k)
+            jsResolvePromise(p, "timed-out")
+          }
+          jsUndefined
+        })
+        w.timer = jsMakeTimeout([done, timeout], false)
+      }
+      result
+    })
+  }
+  jsMethod(at, "pause", 0, { t, a, n ->
+    val v = jsArg(a, 0)
+    if (v !== jsUndefined and !(v is int or (v is float and (v as float) == (v as float).floor() and !(v as float).isInfinite()))) {
+      jsThrowType("Atomics.pause: argument must be undefined or an integer")
+    }
+    jsUndefined
+  })
+  at.defineOwn(jsSymToStringTag, jsDataDesc("Atomics", jsConfigurable))
+}
+
+// A waitAsync's promise, waiting at byte `place` of `buffer` for a notify or its time.
+class JsWaiter(val buffer : JsArrayBuffer, val place : int, val promise : JsPromise) {
+  var timer : any? = null
+}
+
+val jsWaiters : List<JsWaiter> = []
+
+// Atomics.wait's wait: `ms` milliseconds, without end where it is infinite. (A built-in may not
+// suspend, so the time is waited out on the clock: no other agent could end the wait sooner.)
+fun jsSleepFor(ms : float) {
+  val end = clock() + ms / 1000.0
+  while (clock() < end) {}
+}
+
+fun jsInstallBinary(r : JsRealm) {
+  jsInstallArrayBuffer(r)
+  jsInstallTypedArrays(r)
+  jsInstallDataView(r)
+  jsInstallAtomics(r)
+  jsInstallBase64(r)
+}
+
+// ---- Uint8Array's base64 and hex (ECMA-262 2026, 23.3) ----
+
+// What FromBase64 and FromHex give: the bytes, how much of the text was read, and the error's
+// message where it stopped at one.
+class JsDecoded(val bytes : List<int>, val read : int, val error : string?)
+
+val jsBase64Chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+val jsBase64BadChar = "Found a character that cannot be part of a valid base64 string."
+val jsBase64Single = "The base64 input terminates with a single character, excluding padding (=)."
+val jsBase64Bits = "The base64 input terminates with non-zero padding bits."
+val jsHexBad = "Input string must contain hex characters in even length"
+
+fun jsSkipAsciiSpace(s : string, from : int) : int {
+  var i = from
+  while (i < s.utf16Size) {
+    val c = s.utf16UnitAt(i)
+    if (c != 9 and c != 10 and c != 12 and c != 13 and c != 32) { break }
+    i += 1
+  }
+  return i
+}
+
+// A whole chunk's 4 characters' values as its 3 bytes.
+fun jsDecodeChunk(v : List<int>, out : List<int>, count : int) {
+  val n = (v[0] << 18) | (v[1] << 12) | (v[2] << 6) | v[3]
+  out.add((n >> 16) & 255)
+  if (count > 1) { out.add((n >> 8) & 255) }
+  if (count > 2) { out.add(n & 255) }
+}
+
+// FromBase64: as much as `maxLength` bytes.
+fun jsFromBase64(s : string, url : bool, lastChunk : string, maxLength : int) : JsDecoded {
+  val bytes : List<int> = []
+  if (maxLength == 0) { return JsDecoded(bytes, 0, null) }
+  var read = 0
+  val chunk : List<int> = []
+  var index = 0
+  val length = s.utf16Size
+  while (true) {
+    index = jsSkipAsciiSpace(s, index)
+    if (index == length) {
+      if (chunk.size > 0) {
+        if (lastChunk == "stop-before-partial") { return JsDecoded(bytes, read, null) }
+        if (lastChunk == "strict" or chunk.size == 1) { return JsDecoded(bytes, read, jsBase64Single) }
+        // Loose: the partial chunk as it is, its extra bits not looked at.
+        val count = chunk.size - 1
+        while (chunk.size < 4) { chunk.add(0) }
+        jsDecodeChunk(chunk, bytes, count)
+      }
+      return JsDecoded(bytes, length, null)
+    }
+    var c = s.utf16UnitAt(index)
+    index += 1
+    if (c == '='.code) {
+      if (chunk.size < 2) { return JsDecoded(bytes, read, jsBase64BadChar) }
+      index = jsSkipAsciiSpace(s, index)
+      if (chunk.size == 2) {
+        if (index == length) {
+          if (lastChunk == "stop-before-partial") { return JsDecoded(bytes, read, null) }
+          return JsDecoded(bytes, read, jsBase64Single)
+        }
+        if (s.utf16UnitAt(index) == '='.code) { index = jsSkipAsciiSpace(s, index + 1) }
+      }
+      if (index < length) { return JsDecoded(bytes, read, jsBase64BadChar) }
+      // DecodeFinalBase64Chunk: the bits past the last byte 0 where the handling is strict.
+      val count = chunk.size - 1
+      while (chunk.size < 4) { chunk.add(0) }
+      val whole : List<int> = []
+      jsDecodeChunk(chunk, whole, 3)
+      if (lastChunk == "strict" and whole[count] != 0) { return JsDecoded(bytes, read, jsBase64Bits) }
+      for k in 0..<count { bytes.add(whole[k]) }
+      return JsDecoded(bytes, length, null)
+    }
+    if (url) {
+      if (c == '+'.code or c == '/'.code) { return JsDecoded(bytes, read, jsBase64BadChar) }
+      if (c == '-'.code) { c = '+'.code }
+      if (c == '_'.code) { c = '/'.code }
+    }
+    val v = c < 128 ? jsBase64Chars.indexOf(c.char) : -1
+    if (v < 0) { return JsDecoded(bytes, read, jsBase64BadChar) }
+    val remaining = maxLength - bytes.size
+    if ((remaining == 1 and chunk.size == 2) or (remaining == 2 and chunk.size == 3)) { return JsDecoded(bytes, read, null) }
+    chunk.add(v)
+    if (chunk.size == 4) {
+      jsDecodeChunk(chunk, bytes, 3)
+      chunk.clear()
+      read = index
+      if (bytes.size == maxLength) { return JsDecoded(bytes, read, null) }
+    }
+  }
+}
+
+// FromHex: as much as `maxLength` bytes.
+fun jsFromHex(s : string, maxLength : int) : JsDecoded {
+  val bytes : List<int> = []
+  val length = s.utf16Size
+  if (length % 2 != 0) { return JsDecoded(bytes, 0, jsHexBad) }
+  var read = 0
+  while (read < length and bytes.size < maxLength) {
+    val hi = jsHexValue(s.utf16UnitAt(read))
+    val lo = jsHexValue(s.utf16UnitAt(read + 1))
+    if (hi < 0 or lo < 0) { return JsDecoded(bytes, read, jsHexBad) }
+    read += 2
+    bytes.add(hi * 16 + lo)
+  }
+  return JsDecoded(bytes, read, null)
+}
+
+fun jsHexValue(c : int) : int {
+  if (c >= '0'.code and c <= '9'.code) { return c - '0'.code }
+  if (c >= 'a'.code and c <= 'f'.code) { return c - 'a'.code + 10 }
+  if (c >= 'A'.code and c <= 'F'.code) { return c - 'A'.code + 10 }
+  return -1
+}
+
+// ValidateUint8Array.
+fun jsThisUint8Array(t : any?, what : string) : JsTypedArray {
+  if (!(t is JsTypedArray) or (t as JsTypedArray).type.code != 1) {
+    // (V8 names a typed array of another type "undefined".)
+    jsThrowType("Method " + what + " called on incompatible receiver " + (t is JsTypedArray ? "undefined" : jsShortText(t)))
+  }
+  return t as JsTypedArray
+}
+
+// GetOptionsObject.
+fun jsOptionsObject(v : any?) : JsObject? {
+  if (v === jsUndefined) { return null }
+  if (!(v is JsObject)) { jsThrowType("invalid_argument") }
+  return v as JsObject
+}
+
+// An option of `options` that is one of `allowed`, the first where it is undefined.
+fun jsStringOption(options : JsObject?, name : string, allowed : List<string>) : string {
+  if (options === null) { return allowed[0] }
+  val v = options!!.getProp(name, options)
+  if (v === jsUndefined) { return allowed[0] }
+  if (!(v is string) or !((v as string) in allowed)) { jsThrowType("invalid option " + jsToStringPrimitiveSafe(v)) }
+  return v as string
+}
+
+fun jsInputString(v : any?) : string {
+  if (!(v is string)) { jsThrowType("input argument must be a string") }
+  return v as string
+}
+
+// The bytes of a decoding written into `into` from its start, then the error thrown where there was one.
+fun jsSetDecoded(into : JsTypedArray, d : JsDecoded) : JsObject {
+  val data = into.buffer.data!!
+  for k in 0..<d.bytes.size { data[into.byteOffset + k] = d.bytes[k].toByte() }
+  if (d.error !== null) { throw JsThrown(jsMakeError(jsRealm.syntaxErrorProto, d.error!!)) }
+  val result = jsNewObject()
+  jsDefineData(result, "read", d.read)
+  jsDefineData(result, "written", d.bytes.size)
+  return result
+}
+
+fun jsInstallBase64(r : JsRealm) {
+  val ctor = r.typedArrayCtors[1]
+  val p = r.typedArrayProtos[1]
+  jsMethod(ctor, "fromBase64", 1, { t, a, n ->
+    val s = jsInputString(jsArg(a, 0))
+    val options = jsOptionsObject(jsArg(a, 1))
+    val url = jsStringOption(options, "alphabet", ["base64", "base64url"]) == "base64url"
+    val lastChunk = jsStringOption(options, "lastChunkHandling", ["loose", "strict", "stop-before-partial"])
+    val d = jsFromBase64(s, url, lastChunk, 9007199254740991)
+    if (d.error !== null) { throw JsThrown(jsMakeError(jsRealm.syntaxErrorProto, d.error!!)) }
+    val o = jsAllocateTypedArray(jsRealm.typedArrayProtos[1], jsElementTypes[1], d.bytes.size)
+    jsSetDecoded(o, d)
+    o
+  })
+  jsMethod(ctor, "fromHex", 1, { t, a, n ->
+    val d = jsFromHex(jsInputString(jsArg(a, 0)), 9007199254740991)
+    if (d.error !== null) { throw JsThrown(jsMakeError(jsRealm.syntaxErrorProto, d.error!!)) }
+    val o = jsAllocateTypedArray(jsRealm.typedArrayProtos[1], jsElementTypes[1], d.bytes.size)
+    jsSetDecoded(o, d)
+    o
+  })
+  jsMethod(p, "toBase64", 0, { t, a, n ->
+    val what = "Uint8Array.prototype.toBase64"
+    val o = jsThisUint8Array(t, what)
+    val options = jsOptionsObject(jsArg(a, 0))
+    val url = jsStringOption(options, "alphabet", ["base64", "base64url"]) == "base64url"
+    val omit = options !== null and jsTruthy(options!!.getProp("omitPadding", options))
+    if (o.outOfBounds()) { jsThrowType("Cannot perform " + what + " on a detached or out-of-bounds ArrayBuffer") }
+    val chars = url ? "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_" : jsBase64Chars
+    val data = o.buffer.data!!
+    val len = o.length()
+    val sb = StringBuilder()
+    var i = 0
+    while (i < len) {
+      val b0 = data[o.byteOffset + i].toInt()
+      val b1 = i + 1 < len ? data[o.byteOffset + i + 1].toInt() : 0
+      val b2 = i + 2 < len ? data[o.byteOffset + i + 2].toInt() : 0
+      val v = (b0 << 16) | (b1 << 8) | b2
+      sb.append(chars[(v >> 18) & 63]).append(chars[(v >> 12) & 63])
+      if (i + 1 < len) { sb.append(chars[(v >> 6) & 63]) } else if (!omit) { sb.append('=') }
+      if (i + 2 < len) { sb.append(chars[v & 63]) } else if (!omit) { sb.append('=') }
+      i += 3
+    }
+    sb.toString()
+  })
+  jsMethod(p, "toHex", 0, { t, a, n ->
+    val what = "Uint8Array.prototype.toHex"
+    val o = jsThisUint8Array(t, what)
+    if (o.outOfBounds()) { jsThrowType("Cannot perform " + what + " on a detached or out-of-bounds ArrayBuffer") }
+    val data = o.buffer.data!!
+    val sb = StringBuilder()
+    for k in 0..<o.length() { sb.append(data[o.byteOffset + k].toInt().toString(16).padStart(2, '0')) }
+    sb.toString()
+  })
+  jsMethod(p, "setFromBase64", 1, { t, a, n ->
+    val what = "Uint8Array.prototype.setFromBase64"
+    val o = jsThisUint8Array(t, what)
+    val s = jsInputString(jsArg(a, 0))
+    val options = jsOptionsObject(jsArg(a, 1))
+    val url = jsStringOption(options, "alphabet", ["base64", "base64url"]) == "base64url"
+    val lastChunk = jsStringOption(options, "lastChunkHandling", ["loose", "strict", "stop-before-partial"])
+    if (o.outOfBounds()) { jsThrowType("Cannot perform " + what + " on a detached or out-of-bounds ArrayBuffer") }
+    jsSetDecoded(o, jsFromBase64(s, url, lastChunk, o.length()))
+  })
+  jsMethod(p, "setFromHex", 1, { t, a, n ->
+    val what = "Uint8Array.prototype.setFromHex"
+    val o = jsThisUint8Array(t, what)
+    val s = jsInputString(jsArg(a, 0))
+    if (o.outOfBounds()) { jsThrowType("Cannot perform " + what + " on a detached or out-of-bounds ArrayBuffer") }
+    jsSetDecoded(o, jsFromHex(s, o.length()))
+  })
+}

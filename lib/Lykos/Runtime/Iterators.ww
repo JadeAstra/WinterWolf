@@ -1,0 +1,419 @@
+// Lykos's runtime: the Iterator constructor and its helpers (ECMA-262 27.1.3, 27.1.4): Iterator.from
+// and Iterator.concat; map, filter, take, drop and flatMap, lazy, each giving an Iterator Helper;
+// reduce, toArray, forEach, some, every and find, at once. An Iterator Helper is a generator in
+// the spec's words; here it is a state and a step (JsIterHelper.step), no fiber needed.
+
+object JsHelperDoneT
+val jsHelperDone : any = JsHelperDoneT
+
+// An Iterator Helper (27.1.2.1): the underlying iterator, what the helper does to it (kind: 0 map,
+// 1 filter, 2 take, 3 drop, 4 flatMap, 5 concat), its function, and the generator's state: 0
+// started not, 1 at a yield, 2 running, 3 done.
+class JsIterHelper(proto : JsObject?, val underlying : JsIterRecord?, val kind : int, val fn : any?) : JsObject(proto) {
+  var state = 0
+  var counter = 0
+  var remaining = 0.0
+  var inner : JsIterRecord? = null
+  // Iterator.concat's iterables and their methods, and which is next.
+  var items : List<any?>? = null
+  var at = 0
+
+  override view fun className() : string => "Object"
+
+  // The next value, or jsHelperDone.
+  fun step() : any? {
+    when (kind) {
+      0 -> {
+        val u = underlying!!
+        if (!u.step()) { return jsHelperDone }
+        try {
+          val v = jsCall(fn, jsUndefined, [u.value, counter])
+          counter += 1
+          return v
+        } catch (e : Throwable) {
+          u.closeAfterThrow()
+          throw e
+        }
+      }
+      1 -> {
+        val u = underlying!!
+        while (true) {
+          if (!u.step()) { return jsHelperDone }
+          val v = u.value
+          var keep = false
+          try {
+            keep = jsTruthy(jsCall(fn, jsUndefined, [v, counter]))
+            counter += 1
+          } catch (e : Throwable) {
+            u.closeAfterThrow()
+            throw e
+          }
+          if (keep) { return v }
+        }
+      }
+      2 -> {
+        val u = underlying!!
+        if (remaining == 0.0) {
+          u.close()
+          return jsHelperDone
+        }
+        if (remaining != jsInfinity) { remaining -= 1.0 }
+        if (!u.step()) { return jsHelperDone }
+        return u.value
+      }
+      3 -> {
+        val u = underlying!!
+        while (remaining > 0.0) {
+          if (remaining != jsInfinity) { remaining -= 1.0 }
+          if (!u.step()) { return jsHelperDone }
+        }
+        if (!u.step()) { return jsHelperDone }
+        return u.value
+      }
+      4 -> {
+        val u = underlying!!
+        while (true) {
+          val i = inner
+          if (i !== null) {
+            var more = false
+            try {
+              more = i!!.step()
+            } catch (e : Throwable) {
+              u.closeAfterThrow()
+              throw e
+            }
+            if (more) { return i!!.value }
+            inner = null
+          }
+          if (!u.step()) { return jsHelperDone }
+          try {
+            val mapped = jsCall(fn, jsUndefined, [u.value, counter])
+            inner = jsIteratorFlattenable(mapped, false, "Iterator.prototype.flatMap")
+            counter += 1
+          } catch (e : Throwable) {
+            u.closeAfterThrow()
+            throw e
+          }
+        }
+      }
+      else -> {
+        val list = items!!
+        while (true) {
+          val i = inner
+          if (i !== null) {
+            if (i!!.step()) { return i!!.value }
+            inner = null
+          }
+          if (at >= list.size) { return jsHelperDone }
+          val iterable = list[at]
+          val method = list[at + 1]
+          at += 2
+          val it = jsCall(method, iterable, [])
+          if (!(it is JsObject)) { jsThrowType(jsShortText(it) + " is not an object") }
+          inner = JsIterRecord(it, jsGet(it, "next"))
+        }
+      }
+    }
+  }
+
+  // What return() does at a yield: the iterators it reads closed, the inner one first.
+  fun closeAll() {
+    val i = inner
+    inner = null
+    if (kind == 5) {
+      if (i !== null) { i!!.close() }
+      return
+    }
+    if (i !== null) {
+      try {
+        i!!.close()
+      } catch (e : Throwable) {
+        underlying!!.closeAfterThrow()
+        throw e
+      }
+    }
+    underlying!!.close()
+  }
+}
+
+// %WrapForValidIteratorPrototype%'s objects: Iterator.from's wrapper of an iterator that does not
+// inherit from Iterator.prototype.
+class JsIterWrap(proto : JsObject?, val iterated : JsIterRecord) : JsObject(proto)
+
+// GetIteratorFlattenable(v, primitives): v's iterator, or v itself where it has no
+// Symbol.iterator; a string iterated where `strings`.
+fun jsIteratorFlattenable(v : any?, strings : bool, what : string) : JsIterRecord {
+  if (!(v is JsObject)) {
+    if (!strings or !(v is string)) { jsThrowType(what + " called on non-object") }
+  }
+  val method = jsGetMethod(v, jsSymIterator)
+  var it : any? = v
+  if (method !== jsUndefined) {
+    it = jsCall(method, v, [])
+    if (!(it is JsObject)) { jsThrowType(jsShortText(it) + " is not an object") }
+  }
+  return JsIterRecord(it, jsGet(it, "next"))
+}
+
+// The this of an Iterator.prototype method: an object, or a TypeError.
+fun jsIterThis(t : any?, name : string) : JsObject {
+  if (!(t is JsObject)) { jsThrowType("Iterator.prototype." + name + " called on non-object") }
+  return t as JsObject
+}
+
+// A function an Iterator.prototype method was given, or the iterator closed and a TypeError.
+fun jsIterCallable(o : JsObject, f : any?) {
+  if (jsIsCallable(f)) { return }
+  val rec = JsIterRecord(o, jsUndefined)
+  rec.closeAfterThrow()
+  jsThrowType(jsTypeof(f) + " " + jsShortText(f) + " is not a function")
+}
+
+// take's and drop's limit: a whole number from 0 to Infinity, or the iterator closed and an error.
+fun jsIterLimit(o : JsObject, v : any?) : float {
+  var n = 0.0
+  try {
+    n = jsToFloat(jsToNumber(v))
+  } catch (e : Throwable) {
+    JsIterRecord(o, jsUndefined).closeAfterThrow()
+    throw e
+  }
+  if (n.isNaN()) {
+    JsIterRecord(o, jsUndefined).closeAfterThrow()
+    jsThrowRange(jsToString(v) + " must be positive")
+  }
+  val whole = jsToIntegerOrInfinity(n)
+  if (whole < 0.0) {
+    JsIterRecord(o, jsUndefined).closeAfterThrow()
+    jsThrowRange(jsToString(v) + " must be positive")
+  }
+  // (Past 2^53 - 1 and finite, a RangeError: test262 since 2026, newer than Node 26.)
+  if (whole > 9007199254740991.0 and whole != jsInfinity) {
+    JsIterRecord(o, jsUndefined).closeAfterThrow()
+    jsThrowRange(jsToString(v) + " is too large")
+  }
+  return whole
+}
+
+fun jsInstallIterators(r : JsRealm) {
+  val g = r.global
+  val proto = r.iteratorProto
+  val ctor = JsFunc(r.functionProto, { t, a, n ->
+    if (n === jsUndefined) { jsThrowType("Constructor Iterator requires 'new'") }
+    if (n === r.iteratorCtor) { jsThrowType("Abstract class Iterator not directly constructable") }
+    JsObject(jsProtoFrom(n, r.iteratorProto))
+  }, jsKindBuiltinNew)
+  r.iteratorCtor = ctor
+  jsFuncProps(ctor, "Iterator", 0)
+  ctor.defineOwn("prototype", jsDataDesc(proto, 0))
+  g.defineOwn("Iterator", jsDataDesc(ctor, jsWritable | jsConfigurable))
+
+  // constructor and Symbol.toStringTag: accessors whose setters set the property on the object
+  // given, not on Iterator.prototype (SetterThatIgnoresPrototypeProperties).
+  for pair in [["constructor", ctor], [jsSymToStringTag, "Iterator"]] {
+    val key = pair[0]!!
+    val value = pair[1]
+    val getter = jsBuiltin("get " + (key is string ? key as string : "[Symbol.toStringTag]"), 0, { t, a, n -> value })
+    val setter = jsBuiltin("set " + (key is string ? key as string : "[Symbol.toStringTag]"), 1, { t, a, n ->
+      if (!(t is JsObject)) { jsThrowType("Iterator.prototype setter called on non-object") }
+      val o = t as JsObject
+      if (o === proto) { jsThrowType("Cannot assign to read only property '" + jsKeyText(key) + "' of object '" + jsObjectToString(o) + "'") }
+      if (o.getOwn(key) === null) {
+        if (!o.defineOwn(key, jsDataDesc(jsArg(a, 0), jsWritable | jsEnumerable | jsConfigurable))) {
+          jsThrowType("Cannot define property " + jsKeyText(key) + ", object is not extensible")
+        }
+      } else {
+        jsSet(o, key, jsArg(a, 0), true)
+      }
+      jsUndefined
+    })
+    val d = JsDesc()
+    d.hasGet = true
+    d.getter = getter
+    d.hasSet = true
+    d.setter = setter
+    d.hasEnumerable = true
+    d.hasConfigurable = true
+    d.configurable = true
+    proto.defineOwn(key, d)
+  }
+
+  // %WrapForValidIteratorPrototype%.
+  val wrapProto = r.iterWrapProto
+  jsMethod(wrapProto, "next", 0, { t, a, n ->
+    if (!(t is JsIterWrap)) { jsThrowType("Method %WrapForValidIteratorPrototype%.next called on incompatible receiver " + jsShortText(t)) }
+    val rec = (t as JsIterWrap).iterated
+    jsCall(rec.next, rec.iterator, [])
+  })
+  jsMethod(wrapProto, "return", 0, { t, a, n ->
+    if (!(t is JsIterWrap)) { jsThrowType("Method %WrapForValidIteratorPrototype%.return called on incompatible receiver " + jsShortText(t)) }
+    val it = (t as JsIterWrap).iterated.iterator
+    val ret = jsGetMethod(it, "return")
+    ret === jsUndefined ? jsIterResult(jsUndefined, true) : jsCall(ret, it, [])
+  })
+
+  jsMethod(ctor, "from", 1, { t, a, n ->
+    val rec = jsIteratorFlattenable(jsArg(a, 0), true, "Iterator.from")
+    val it = rec.iterator
+    if (it is JsObject and jsOrdinaryHasInstance(ctor, it)) { return@jsMethod it }
+    JsIterWrap(wrapProto, rec)
+  })
+  jsMethod(ctor, "concat", 0, { t, a, n ->
+    val items : List<any?> = []
+    for v in a {
+      if (!(v is JsObject)) { jsThrowType("Iterator.concat called on non-object") }
+      val m = jsGetMethod(v, jsSymIterator)
+      if (m === jsUndefined) { jsThrowType(jsShortText(v) + " is not iterable") }
+      items.add(v)
+      items.add(m)
+    }
+    val h = JsIterHelper(r.iterHelperProto, null, 5, null)
+    h.items = items
+    h
+  })
+
+  // %IteratorHelperPrototype%.
+  val helperProto = r.iterHelperProto
+  jsMethod(helperProto, "next", 0, { t, a, n ->
+    if (!(t is JsIterHelper)) { jsThrowType("Method Iterator Helper.prototype.next called on incompatible receiver " + jsShortText(t)) }
+    val h = t as JsIterHelper
+    if (h.state == 2) { jsThrowType("Generator is already running") }
+    if (h.state == 3) { return@jsMethod jsIterResult(jsUndefined, true) }
+    h.state = 2
+    var v : any? = null
+    try {
+      v = h.step()
+    } catch (e : Throwable) {
+      h.state = 3
+      throw e
+    }
+    if (v === jsHelperDone) {
+      h.state = 3
+      return@jsMethod jsIterResult(jsUndefined, true)
+    }
+    h.state = 1
+    jsIterResult(v, false)
+  })
+  jsMethod(helperProto, "return", 0, { t, a, n ->
+    if (!(t is JsIterHelper)) { jsThrowType("Method Iterator Helper.prototype.return called on incompatible receiver " + jsShortText(t)) }
+    val h = t as JsIterHelper
+    if (h.state == 2) { jsThrowType("Generator is already running") }
+    if (h.state == 3) { return@jsMethod jsIterResult(jsUndefined, true) }
+    val started = h.state == 1
+    h.state = 2
+    try {
+      if (started) {
+        h.closeAll()
+      } else if (h.underlying !== null) {
+        h.underlying!!.close()
+      }
+    } finally {
+      h.state = 3
+    }
+    jsIterResult(jsUndefined, true)
+  })
+  helperProto.defineOwn(jsSymToStringTag, jsDataDesc("Iterator Helper", jsConfigurable))
+
+  val lazy = { name : string, kind : int ->
+    jsMethod(proto, name, 1, { t, a, n ->
+      val o = jsIterThis(t, name)
+      var fn : any? = jsUndefined
+      var limit = 0.0
+      if (kind == 2 or kind == 3) {
+        limit = jsIterLimit(o, jsArg(a, 0))
+      } else {
+        fn = jsArg(a, 0)
+        jsIterCallable(o, fn)
+      }
+      val h = JsIterHelper(helperProto, JsIterRecord(o, jsGet(o, "next")), kind, fn)
+      h.remaining = limit
+      h
+    })
+  }
+  lazy("map", 0)
+  lazy("filter", 1)
+  lazy("take", 2)
+  lazy("drop", 3)
+  lazy("flatMap", 4)
+
+  jsMethod(proto, "reduce", 1, { t, a, n ->
+    val o = jsIterThis(t, "reduce")
+    val f = jsArg(a, 0)
+    jsIterCallable(o, f)
+    val rec = JsIterRecord(o, jsGet(o, "next"))
+    var acc : any? = jsUndefined
+    var counter = 0
+    if (a.size < 2) {
+      if (!rec.step()) { jsThrowType("Reduce of a done iterator with no initial value") }
+      acc = rec.value
+      counter = 1
+    } else {
+      acc = a[1]
+    }
+    while (rec.step()) {
+      try {
+        acc = jsCall(f, jsUndefined, [acc, rec.value, counter])
+      } catch (e : Throwable) {
+        rec.closeAfterThrow()
+        throw e
+      }
+      counter += 1
+    }
+    acc
+  })
+  jsMethod(proto, "toArray", 0, { t, a, n ->
+    val o = jsIterThis(t, "toArray")
+    val rec = JsIterRecord(o, jsGet(o, "next"))
+    val items : List<any?> = []
+    while (rec.step()) { items.add(rec.value) }
+    jsNewArray(items)
+  })
+  jsMethod(proto, "forEach", 1, { t, a, n ->
+    val o = jsIterThis(t, "forEach")
+    val f = jsArg(a, 0)
+    jsIterCallable(o, f)
+    val rec = JsIterRecord(o, jsGet(o, "next"))
+    var counter = 0
+    while (rec.step()) {
+      try {
+        jsCall(f, jsUndefined, [rec.value, counter])
+      } catch (e : Throwable) {
+        rec.closeAfterThrow()
+        throw e
+      }
+      counter += 1
+    }
+    jsUndefined
+  })
+  // some (0), every (1), find (2).
+  val search = { name : string, what : int ->
+    jsMethod(proto, name, 1, { t, a, n ->
+      val o = jsIterThis(t, name)
+      val f = jsArg(a, 0)
+      jsIterCallable(o, f)
+      val rec = JsIterRecord(o, jsGet(o, "next"))
+      var counter = 0
+      var answer : any? = what == 0 ? false : what == 1 ? true : jsUndefined
+      while (rec.step()) {
+        val v = rec.value
+        var b = false
+        try {
+          b = jsTruthy(jsCall(f, jsUndefined, [v, counter]))
+        } catch (e : Throwable) {
+          rec.closeAfterThrow()
+          throw e
+        }
+        if (b != (what == 1)) {
+          rec.close()
+          answer = what == 0 ? true : what == 1 ? false : v
+          break
+        }
+        counter += 1
+      }
+      answer
+    })
+  }
+  search("some", 0)
+  search("every", 1)
+  search("find", 2)
+}

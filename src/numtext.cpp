@@ -1,4 +1,4 @@
-// Numbers as text in JavaScript's forms, for JSnip and useful anywhere: toFixed, toPrecision and
+// Numbers as text in JavaScript's forms, for Lykos and useful anywhere: toFixed, toPrecision and
 // toExponential, a float's digits in another radix, and toString(javaScript = true). toFixed,
 // toPrecision and toExponential round the number's exact value, a tie away from zero, as
 // JavaScript's do ("if there are two such n, pick the larger n"); an int is rounded from its own

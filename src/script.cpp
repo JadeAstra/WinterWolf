@@ -70,7 +70,7 @@ struct CompiledScript {
     mutable bool started = false;
     bool safe = true;                            // its VM reaches nothing outside the program (part 3)
     int entry = -1;                              // its own module, whose last expression it gives (5.4)
-    int language = kLanguageWinterWolf;          // Snippy's: its functions are __py_name (5.4); JSnip's __js_name (J4)
+    int language = kLanguageWinterWolf;          // Snippy's: its functions are __py_name (5.4); Lykos's __js_name (J4)
 };
 
 enum Side : int { kProgram = 0, kScript = 1 };
@@ -200,7 +200,7 @@ void addProblems(const CompileError& e, std::vector<Problem>& problems) {
 int languageOf(VM& vm, Value v) {
     if (v.isBool()) return v.truthy() ? kLanguageSnippy : kLanguageWinterWolf;
     const int64_t n = vm.toInt(v, "the source's language");
-    if (n < kLanguageWinterWolf || n > kLanguageJsnip) throw vm.runtimeError(Thrown::IllegalArgumentException, "not a source's language");
+    if (n < kLanguageWinterWolf || n > kLanguageLykos) throw vm.runtimeError(Thrown::IllegalArgumentException, "not a source's language");
     return static_cast<int>(n);
 }
 
@@ -215,7 +215,7 @@ std::string describe(VM& vm, WwThrow& thrown) {
     // A Snippy script's failure carries Python's traceback, which says where (part 5.4): the
     // runtime's own frames are not the script's.
     if (text.find("Traceback (most recent call last):") != std::string::npos) return text;
-    // A JSnip script's carries its stack as V8 writes it ("\n    at f (app.js:2:9)", J4), or for
+    // A Lykos script's carries its stack as V8 writes it ("\n    at f (app.js:2:9)", J4), or for
     // a value thrown that is not an Error, none, as Node has it ("Uncaught 7").
     if (text.find("\n    at ") != std::string::npos || text.substr(0, text.find('\n')).find("Uncaught ") != std::string::npos) return text;
     for (const std::string& line : thrown.trace) text += "\n  " + line;
@@ -1707,7 +1707,7 @@ void registerScriptsHere(VM& vm) {
         };
         // The cache's writer may still be writing the program out (keepProgram, which takes it not
         // to change): what this compiles goes into that program, so the writer is waited for
-        // first (2026-12-10: JSnip's evals, compiled one after another, crashed ww in writeProgram).
+        // first (2026-12-10: Lykos's evals, compiled one after another, crashed ww in writeProgram).
         waitForKeeping();
         try {
             module = session->compileHere(source, name, directory, declared, contract, api, gives, modules, language);

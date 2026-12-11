@@ -1,0 +1,94 @@
+// Lykos, a JavaScript-like language, through the one way in for code (the Lykos plan, J4):
+// Script.compile, ScriptVM.compile and Compiler.compile take a Lykos script by its name (.js,
+// .lykos) or by language = Language.lykos. Its function and class declarations are what the
+// program calls by name (a class made an object of), its last statement's value what the run
+// gives, values crossing as WinterWolf's; what it throws a ScriptException with its stack; its
+// promises' jobs run before the host goes on. A safe script's eval is V8's EvalError where code
+// from strings is not allowed, and its fetch a network error. Code compiled into the program
+// reaches the program's objects (host objects: their methods and fields).
+// The mods of tests/scripts_mods.ww have one of Lykos's, with an api, a contract's class and hooks.
+val jsSource = "function double(n) { return n * 2; }\nfunction greet(name) { return 'hi ' + name; }\n" +
+               "class Box { constructor(v) { this.v = v; } }\ndouble(20) + 2;\n"
+
+val shared = ScriptVM()
+fun make(where : string, source : string, name : string, language : Language? = null) : Script throws ScriptError {
+  if (where == "Script") { return Script.compile(source, name = name, language = language) }
+  if (where == "ScriptVM") { return shared.compile(source, name = name, language = language) }
+  return Compiler.compile(source, name = name, language = language)
+}
+for where in ["Script", "ScriptVM", "Compiler"] {
+  val script = make(where, jsSource, "lang_" + where + ".js")
+  val running = script.start()
+  println(where, script.names, running.value, running.call("double", [21]), running.call("greet", ["you"]), running.call("Box", [[1, 2]]))
+  // The language given, whatever the name.
+  println(where, make(where, "'x'.repeat(3)", "plain_" + where + ".txt", Language.lykos).start().value)
+}
+// expect: Script ["Box", "double", "greet"] 42 42 hi you {"v": [1, 2]}
+// expect: Script xxx
+// expect: ScriptVM ["Box", "double", "greet"] 42 42 hi you {"v": [1, 2]}
+// expect: ScriptVM xxx
+// expect: Compiler ["Box", "double", "greet"] 42 42 hi you {"v": [1, 2]}
+// expect: Compiler xxx
+
+// Values both ways: arrays lists, plain objects maps of strings, Maps and Sets their own, numbers
+// as they are (a whole number an int).
+println(Compiler.run("[1, 2, 3].map(x => x * x)", name = "squares.js"),
+        Compiler.run("({a: [1, 2], b: new Set([3]), c: null, d: 1.5, e: undefined, f: new Map([[1, 'one']]), g: 4 / 2})", language = Language.lykos))
+// expect: [1, 4, 9] {"a": [1, 2], "b": {3}, "c": null, "d": 1.5, "e": null, "f": {1: "one"}, "g": 2}
+val kinds = Script.compile("function kind(v) { return v instanceof Map ? 'Map ' + v.get(1) : Array.isArray(v) ? 'Array ' + v.length : v === null ? 'null' : typeof v + ' ' + JSON.stringify(v) }",
+                           name = "kinds.js").start()
+println([{1: "one"}, {"a": 1}, [1, 2, 3], null, 2.5, 3.0, "s", true].map { kinds.call("kind", [it]) })
+// expect: ["Map one", "object {\"a\":1}", "Array 3", "null", "number 2.5", "number 3", "string \"s\"", "boolean true"]
+
+// What goes wrong: a SyntaxError where it is; what is thrown with its stack, in each place.
+try { Script.compile("function f( {", name = "bad.js") } catch (e : ScriptError) { println(e.problems[0].line, e.problems[0].message) }
+// expect: 1 SyntaxError: Unexpected end of input
+for where in ["Script", "ScriptVM", "Compiler"] {
+  val running = make(where, "function boom(x) {\n  return x.y.z;\n}\n", "boom_" + where + ".js").start()
+  try { running.call("boom", [null]) } catch (e : ScriptException) { println(e.message!!.replace("\n", " | ")) }
+}
+// expect: boom_Script.js: TypeError: Cannot read properties of null (reading 'y') |     at boom (boom_Script.js:2)
+// expect: boom_ScriptVM.js: TypeError: Cannot read properties of null (reading 'y') |     at boom (boom_ScriptVM.js:2)
+// expect: boom_Compiler.js: TypeError: Cannot read properties of null (reading 'y') |     at boom (boom_Compiler.js:2)
+try { Script.compile("throw new RangeError('at the top')", name = "top.js").start() } catch (e : ScriptException) { println(e.message!!.split("\n")[0]) }
+// expect: top.js: RangeError: at the top
+try { Script.compile("throw 7", name = "seven.js").start() } catch (e : ScriptException) { println(e.message) }
+// expect: seven.js: Uncaught 7
+try { Script.compile("console.log(1)", name = "few.js").start().call("missing") } catch (e : ScriptException) { println(e.message) }
+// expect: few.js: the script has no function named 'missing'
+
+// Its output, to the program's function; its promises' jobs, run before the host goes on; its limits.
+val lines : List<string> = []
+val talk = Script.compile("Promise.resolve(1).then(v => console.log('job', v));\nconsole.log('top');\nfunction later() { queueMicrotask(() => console.log('queued')); return 'called'; }\n7",
+                          name = "talk.js").start(output = { lines.add(it) })
+println(talk.value, lines)   // expect: 7 ["top", "job 1"]
+println(talk.call("later"), lines)   // expect: called ["top", "job 1", "queued"]
+val spinning = Script.compile("function spin() { while (true) {} }", name = "spin.js").start(limits = Limits(steps = 100_000))
+try { spinning.call("spin") } catch (e : ScriptLimitException) { println("stopped by its limit") }   // expect: stopped by its limit
+
+// A safe script: no code made from strings, no network. A trusted one's VM keeps no compiler for
+// eval (as Snippy's exec, tests/snippy_exec_hosts.ww); code compiled into the program has one.
+println(Script.compile("try { eval('1 + 2') } catch (e) { e.name + ': ' + e.message }", name = "eval.js").start().value)
+// expect: EvalError: Code generation from strings disallowed for this context
+println(Script.compile("try { eval('1 + 2') } catch (e) { e.name + ': ' + e.message }", name = "trusted.js", trusted = true).start().value)
+// expect: TypeError: eval and new Function need ww's compiler, which this code has none of
+println(Compiler.run("eval('1 + 2') + new Function('a', 'return a * 2')(5)", name = "here.js"))   // expect: 13
+val netLines : List<string> = []
+Script.compile("fetch('https://example.com/').then(r => console.log(r.status), e => console.log(e.name, e.message, String(e.cause)))",
+               name = "net.js").start(output = { netLines.add(it) })
+println(netLines)   // expect: ["TypeError fetch failed Error: a safe script starts no threads, workers or parallel sections"]
+
+// Compiled into the program: the program's objects as host objects, their methods called and
+// their fields read and set (a field that may not be set a TypeError in strict code).
+class Point(var x : float, val y : float) {
+  fun len() : float => Math.sqrt(x * x + y * y)
+  fun scaled(by : float) : Point => Point(x * by, y * by)
+}
+val point = Point(3.0, 4.0)
+val here = Compiler.compile("function f(p) {\n  const a = p.len();\n  p.x = 6;\n  let set = 'set';\n" +
+                            "  try { (function () { 'use strict'; p.y = 1; })(); } catch (e) { set = e.name; }\n" +
+                            "  return [a, p.x, p.y, Object.keys(p), set, typeof p.len, p.missing, p.scaled(2).y];\n}\n" +
+                            "function same(p) { return p; }", name = "objects.js").start()
+println(here.call("f", [point]), point.x, here.call("same", [point]) === point)
+// expect: [5, 6, 4, ["x", "y"], "TypeError", "function", null, 8] 6.0 true
+shared.stop()

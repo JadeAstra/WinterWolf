@@ -1,4 +1,4 @@
-// ECMAScript's pattern syntax (JSnip's RegExp): a pattern read as ECMA-262 reads one (22.2.1),
+// ECMAScript's pattern syntax (Lykos's RegExp): a pattern read as ECMA-262 reads one (22.2.1),
 // with Annex B.1.2's additions where neither u nor v is given, into the parser's nodes. Included
 // inside class Parser (regex.cpp), whose nodes, classes and flags it fills.
 //
