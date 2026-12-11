@@ -14,7 +14,8 @@
 // after the value but spaces, tabs and line ends. Text that is not JSON is a
 // JsonParseException saying what was expected and where, in Python's words: "Expecting ','
 // delimiter: line 3 column 7 (char 41)". A \u escape of half a pair of UTF-16 surrogates with
-// no other half reads as U+FFFD, which a string can hold where half a pair it cannot.
+// no other half reads as that half kept alone (charKeepingSurrogate), and is written back as
+// the same \u escape, as Python and JavaScript keep it.
 //
 // Writing gives what Python's does, its options with theirs: floats in Python's form ("1e-05",
 // "1e+16", "0.1"), every character past ASCII as a \u escape unless ensureAscii is false, and
@@ -60,9 +61,12 @@ object Json {
   }
 
   // The JSON value at `at` in `text`, and where it ends, with whatever follows it left: as
-  // Python's raw_decode, which takes no spaces before the value.
-  fun rawDecode(text : string, at : int = 0, strict : bool = true) : JsonRead throws JsonParseException {
-    val reader = __JsonReader(text, strict, false, null, null, null, null, null)
+  // Python's raw_decode, which takes no spaces before the value. The hooks are read's.
+  fun rawDecode(text : string, at : int = 0, strict : bool = true, objectHook : ((Map<string, any?>) -> any?)? = null,
+                objectPairsHook : ((List<MapEntry<string, any?>>) -> any?)? = null,
+                parseFloat : ((string) -> any?)? = null, parseInt : ((string) -> any?)? = null,
+                parseConstant : ((string) -> any?)? = null) : JsonRead throws JsonParseException {
+    val reader = __JsonReader(text, strict, false, objectHook, objectPairsHook, parseFloat, parseInt, parseConstant)
     val value = reader.valueAt(at)
     return JsonRead(value, reader.end)
   }
@@ -84,13 +88,21 @@ object Json {
   //   checkCircular   a list or map inside itself an error (false: not looked for)
   //   default         what a value JSON has no form of is written as instead
   // A value JSON has no form of, with no `default`, is an IllegalArgumentException.
+  //
+  // Two more, for values of a language or library of their own (Snippy's dicts and tuples, an
+  // object of a class of its own) that are JSON's kinds without being WinterWolf's:
+  //   shape           what a value is that is not null, a bool, a number, a string, a list, a
+  //                   map or a Json tree, asked before anything else: a plain value (written as
+  //                   that value would be), a JsonEntries (an object), a JsonItems (an array),
+  //                   the value itself (left to the rules above: a data class, an enum's
+  //                   entry), or null where it is none of them (then default)
+  //   onFailure       told where an exception came from as it leaves each level it passes
+  //                   through, innermost first (JsonPlace), before it goes on
   fun write(value : any?, indent : (int | string)? = null, itemSeparator : string? = null, keySeparator : string = ": ",
             sortKeys : bool = false, ensureAscii : bool = true, allowNaN : bool = true, skipKeys : bool = false,
-            checkCircular : bool = true, default : ((any?) -> any?)? = null) : string {
-    var step : string? = null
-    if (indent is int) { step = " ".repeat(Math.max(0, indent as int)) } else if (indent is string) { step = indent as string }
-    val items = itemSeparator ?: (step == null ? ", " : ",")
-    val writer = __JsonWriter(step, items, keySeparator, sortKeys, ensureAscii, allowNaN, skipKeys, checkCircular, default)
+            checkCircular : bool = true, default : ((any?) -> any?)? = null, shape : ((any?) -> any?)? = null,
+            onFailure : ((Exception, JsonPlace) -> unit)? = null) : string {
+    val writer = __jsonWriter(indent, itemSeparator, keySeparator, sortKeys, ensureAscii, allowNaN, skipKeys, checkCircular, default, shape, onFailure)
     writer.write(value, 0)
     return writer.out.toString()
   }
@@ -102,11 +114,9 @@ object Json {
   //   FileWriter(path).use { Json.write(rows, it, indent = 2) }
   fun write(value : any?, to : Writer, indent : (int | string)? = null, itemSeparator : string? = null, keySeparator : string = ": ",
             sortKeys : bool = false, ensureAscii : bool = true, allowNaN : bool = true, skipKeys : bool = false,
-            checkCircular : bool = true, default : ((any?) -> any?)? = null) throws IOException {
-    var step : string? = null
-    if (indent is int) { step = " ".repeat(Math.max(0, indent as int)) } else if (indent is string) { step = indent as string }
-    val items = itemSeparator ?: (step == null ? ", " : ",")
-    val writer = __JsonWriter(step, items, keySeparator, sortKeys, ensureAscii, allowNaN, skipKeys, checkCircular, default)
+            checkCircular : bool = true, default : ((any?) -> any?)? = null, shape : ((any?) -> any?)? = null,
+            onFailure : ((Exception, JsonPlace) -> unit)? = null) throws IOException {
+    val writer = __jsonWriter(indent, itemSeparator, keySeparator, sortKeys, ensureAscii, allowNaN, skipKeys, checkCircular, default, shape, onFailure)
     writer.sink = to
     try {
       writer.write(value, 0)
@@ -115,7 +125,66 @@ object Json {
       throw e.failure
     }
   }
+
+  // `value` written as JSON, each piece handed to `pieces` as it is made, in the pieces Python's
+  // json.JSONEncoder.iterencode gives: "[1", ", 2", "]" for [1, 2]; "{", "\"a\"", ": ", "1", "}"
+  // for {"a": 1}. All of them joined are what write gives, with the same options; where writing
+  // fails, the pieces before are already handed out.
+  //   Json.write(rows, { socket.send(it) }, indent = 2)
+  fun write(value : any?, pieces : (string) -> unit, indent : (int | string)? = null, itemSeparator : string? = null, keySeparator : string = ": ",
+            sortKeys : bool = false, ensureAscii : bool = true, allowNaN : bool = true, skipKeys : bool = false,
+            checkCircular : bool = true, default : ((any?) -> any?)? = null, shape : ((any?) -> any?)? = null,
+            onFailure : ((Exception, JsonPlace) -> unit)? = null) {
+    val writer = __jsonWriter(indent, itemSeparator, keySeparator, sortKeys, ensureAscii, allowNaN, skipKeys, checkCircular, default, shape, onFailure)
+    writer.pieces = pieces
+    writer.write(value, 0)
+    writer.cut()
+  }
 }
+
+fun __jsonWriter(indent : (int | string)?, itemSeparator : string?, keySeparator : string, sortKeys : bool, ensureAscii : bool,
+                 allowNaN : bool, skipKeys : bool, checkCircular : bool, default : ((any?) -> any?)?, shape : ((any?) -> any?)?,
+                 onFailure : ((Exception, JsonPlace) -> unit)?) : __JsonWriter {
+  var step : string? = null
+  if (indent is int) { step = " ".repeat(Math.max(0, indent as int)) } else if (indent is string) { step = indent as string }
+  val items = itemSeparator ?: (step == null ? ", " : ",")
+  return __JsonWriter(step, items, keySeparator, sortKeys, ensureAscii, allowNaN, skipKeys, checkCircular, default, shape, onFailure)
+}
+
+// What a `shape` gives for a value to be written as a JSON object of its own: its entries, asked
+// for one at a time as they are written (next() true while there is one, then key() and value()).
+// isEmpty() is asked first, and where it is false "{" is written before the first next(), as
+// Python's writer does. Each key is written as it is given and in the order given: which keys
+// there are, what text each is and their order (sortKeys, skipKeys) are the giver's. The value
+// shape was given is kept open while they are written, for checkCircular.
+abstract class JsonEntries {
+  // Whether there are no entries at all: "{}" written, and next() never asked.
+  abstract fun isEmpty() : bool
+  // On to the next entry: true where there is one, false after the last.
+  abstract fun next() : bool
+  // The entry's key, as it is to be written.
+  abstract fun key() : string
+  // The entry's value, written as any value is.
+  abstract fun value() : any?
+}
+
+// The same for a value to be written as a JSON array: its items, one at a time.
+abstract class JsonItems {
+  // Whether there are no items at all: "[]" written, and next() never asked.
+  abstract fun isEmpty() : bool
+  // On to the next item: true where there is one, false after the last.
+  abstract fun next() : bool
+  // The item, written as any value is.
+  abstract fun value() : any?
+}
+
+// Where writing failed, as onFailure is told it at each level the exception leaves: an item of
+// an array (`index` its place, `key` null), an entry of an object (`key` its key as written,
+// `index` -1), or the value `default` was given, failing as what default made of it (-1 and
+// null). `container` is the list, map or value the item or entry is of (for JsonEntries and
+// JsonItems, the value shape was given; for default, that value), `source` the JsonEntries or
+// JsonItems it came from, or null.
+class JsonPlace(val container : any?, val index : int, val key : string?, val source : any?)
 
 // What Json.rawDecode gives: the value read, and where in the text it ended.
 data JsonRead(val value : any?, val end : int)
@@ -203,7 +272,7 @@ abstract class JsonValue {
   // each level (starting at `level`), and ": " after each key; else all on one line, with
   // nothing between the parts. Characters past ASCII are written as they are.
   view fun toJsonText(prettyPrint : bool = true, level : int = 0, tab : string = "    ") : string {
-    val writer = __JsonWriter(prettyPrint ? tab : null, ",", prettyPrint ? ": " : ":", false, false, true, false, false, null)
+    val writer = __JsonWriter(prettyPrint ? tab : null, ",", prettyPrint ? ": " : ":", false, false, true, false, false, null, null, null)
     writer.write(this, level)
     return writer.out.toString()
   }
@@ -609,13 +678,14 @@ class __JsonReader {
         if (i + 1 >= n) { throw failure("Unterminated string starting at", begin) }
         val e = text[i + 1]
         if (e == 'u') {
-          var code = hexAt(i + 2)
+          // Python's reader wants something after the four digits (the closing quote at least).
+          var code = i + 6 < n ? hexAt(i + 2) : -1
           if (code < 0) { throw failure("Invalid \\uXXXX escape", i + 1) }
           i += 6
           if (code >= 0xD800 and code <= 0xDBFF) {
             // The first half of a pair: the second, where it follows as a \u escape.
             var low = -1
-            if (i + 1 < n and text[i] == '\\' and text[i + 1] == 'u') {
+            if (i + 6 < n and text[i] == '\\' and text[i + 1] == 'u') {
               low = hexAt(i + 2)
               if (low < 0) { throw failure("Invalid \\uXXXX escape", i + 1) }
             }
@@ -766,10 +836,15 @@ class __JsonReader {
 // The IOException of a Writer that JSON was being written to, carried out of the writing.
 class __JsonWriteStopped(val failure : IOException) : RuntimeException(failure.message)
 
+// What shapeOf gives for a value it has no shape for: default's, or none.
+object __JsonUnshaped
+
 class __JsonWriter {
   val out = StringBuilder()
   // Where the text goes as it is made (Json.write to a Writer), or null to keep it all in out.
   var sink : Writer? = null
+  // Where each piece goes (Json.write with pieces), or null.
+  var pieces : ((string) -> unit)? = null
   private val indent : string?
   private val itemSeparator : string
   private val keySeparator : string
@@ -779,11 +854,14 @@ class __JsonWriter {
   private val skipKeys : bool
   private val checkCircular : bool
   private val default : ((any?) -> any?)?
+  private val shape : ((any?) -> any?)?
+  private val onFailure : ((Exception, JsonPlace) -> unit)?
   // The lists, maps and objects being written, each inside the one before.
   private val open : List<any?> = []
 
   internal fun init(indent : string?, itemSeparator : string, keySeparator : string, sortKeys : bool, ensureAscii : bool,
-                    allowNaN : bool, skipKeys : bool, checkCircular : bool, default : ((any?) -> any?)?) {
+                    allowNaN : bool, skipKeys : bool, checkCircular : bool, default : ((any?) -> any?)?,
+                    shape : ((any?) -> any?)?, onFailure : ((Exception, JsonPlace) -> unit)?) {
     this.indent = indent
     this.itemSeparator = itemSeparator
     this.keySeparator = keySeparator
@@ -793,6 +871,8 @@ class __JsonWriter {
     this.skipKeys = skipKeys
     this.checkCircular = checkCircular
     this.default = default
+    this.shape = shape
+    this.onFailure = onFailure
   }
 
   // What is in out handed to the sink, where there is one: all of it, or once it is 64 KB. The
@@ -809,62 +889,273 @@ class __JsonWriter {
     }
   }
 
+  // What is in out handed on as a piece, where pieces are asked for: called where Python's
+  // iterencode ends one.
+  fun cut() {
+    if (pieces != null and out.size > 0) {
+      val piece = out.toString()
+      out.clear()
+      pieces!!(piece)
+    }
+  }
+
   fun write(value : any?, level : int) {
-    writeValue(value, level)
+    val s = shapeOf(value)
+    if (s === __JsonUnshaped) { converted(value, level) } else { written(value, s, level) }
     spill(false)
   }
 
-  private fun writeValue(value : any?, level : int) {
-    if (value == null or value === JsonNull) {
+  // `value` as the writer takes it: itself where it is a kind it knows, else what shape makes it,
+  // else __JsonUnshaped (for default).
+  private fun shapeOf(value : any?) : any? {
+    if (value == null or value is string or value is int or value is float or value is bool or value is List or value is Map or
+        value is BigInt or value is char or value is JsonValue or value is JsonNode) {
+      return value
+    }
+    if (shape != null) {
+      val s = shape!!(value)
+      if (s == null) { return __JsonUnshaped }
+      if (s !== value) { return s }
+    }
+    val cls = value#
+    if (cls.entries.isNotEmpty() or cls.isData) { return value }
+    return __JsonUnshaped
+  }
+
+  // Whether what shapeOf gave is written as a number, a string, true, false or null: in an array,
+  // in the piece with the separator before it.
+  private fun scalar(s : any?) : bool {
+    if (s == null or s is string or s is int or s is float or s is bool or s is BigInt or s is char) { return true }
+    if (s is List or s is Map or s is JsonEntries or s is JsonItems or s is JsonNode or s === __JsonUnshaped) { return false }
+    if (s is JsonValue) { return !(s is JsonObject or s is JsonArray) }
+    return s#.entries.isNotEmpty()
+  }
+
+  // `value`, which shapeOf made `s` (not __JsonUnshaped).
+  private fun written(value : any?, s : any?, level : int) {
+    if (s == null or s === JsonNull) {
       out.append("null")
-    } else if (value is string) {
-      quote(value as string)
-    } else if (value is bool) {
-      out.append(value as bool ? "true" : "false")
-    } else if (value is int or value is BigInt) {
-      out.append(value.toString())
-    } else if (value is float) {
-      out.append(number(value as float))
-    } else if (value is char) {
-      quote((value as char).toString())
-    } else if (value is List) {
-      enter(value)
-      writeList(value as List<any?>, level)
+    } else if (s is string) {
+      quote(s as string)
+    } else if (s is bool) {
+      out.append(s as bool ? "true" : "false")
+    } else if (s is int or s is BigInt) {
+      out.append(s.toString())
+    } else if (s is float) {
+      out.append(number(s as float))
+    } else if (s is char) {
+      quote((s as char).toString())
+    } else if (s is List) {
+      val items = s as List<any?>
+      if (items.isEmpty()) {
+        out.append("[]")
+        return
+      }
+      enter(s)
+      openArray(level)
+      for (i in 0 ..< items.size) {
+        if (i > 0) { separate(level) }
+        item(items[i], level + 1, s, i, null)
+      }
+      closeArray(level)
       leave()
-    } else if (value is Map) {
+    } else if (s is JsonItems) {
+      val items = s as JsonItems
+      if (items.isEmpty()) {
+        out.append("[]")
+        return
+      }
       enter(value)
-      writeMap(value as Map<any?, any?>, level)
+      openArray(level)
+      var i = 0
+      while (items.next()) {
+        if (i > 0) { separate(level) }
+        item(items.value(), level + 1, value, i, items)
+        i += 1
+      }
+      closeArray(level)
       leave()
-    } else if (value is JsonValue) {
-      writeTree(value as JsonValue, level)
-    } else if (value is JsonNode) {
-      write((value as JsonNode).toJson(), level)
+    } else if (s is Map) {
+      val map = s as Map<any?, any?>
+      if (map.isEmpty()) {
+        out.append("{}")
+        return
+      }
+      enter(s)
+      if (sortKeys) {
+        val pairs : List<MapEntry<any?, any?>> = []
+        for ((k, v) in map) { pairs.add(MapEntry<any?, any?>(k, v)) }
+        writePairs(pairs, s, level)
+      } else {
+        openObject()
+        var first = true
+        for ((k, v) in map) { if (entry(k, v, first, level, s)) { first = false } }
+        closeObject(first, level)
+      }
+      leave()
+    } else if (s is JsonEntries) {
+      val entries = s as JsonEntries
+      if (entries.isEmpty()) {
+        out.append("{}")
+        return
+      }
+      enter(value)
+      openObject()
+      var first = true
+      while (entries.next()) {
+        val k = entries.key()
+        keyed(k, first, level)
+        first = false
+        member(entries.value(), level, value, -1, k, entries)
+      }
+      closeObject(first, level)
+      leave()
+    } else if (s is JsonValue) {
+      writeTree(s as JsonValue, level)
+    } else if (s is JsonNode) {
+      write((s as JsonNode).toJson(), level)
     } else {
-      val cls = value#
+      val cls = s#
       if (cls.entries.isNotEmpty()) {
-        quote(__jsonEntryName(value))
+        quote(__jsonEntryName(s))
       } else if (cls.isData) {
-        enter(value)
         val fields = __jsonFieldsOf(cls)
+        if (fields.isEmpty()) {
+          out.append("{}")
+          return
+        }
+        enter(s)
         if (sortKeys) {
-          writePairs(fields.map { MapEntry<any?, any?>(it.key, __jsonGet(it, value)) }, level)
+          writePairs(fields.map { MapEntry<any?, any?>(it.key, __jsonGet(it, s)) }, s, level)
         } else {
-          out.append('{')
+          openObject()
           var first = true
           for (f in fields) {
-            if (entry(f.key, __jsonGet(f, value), first, level)) { first = false }
+            if (entry(f.key, __jsonGet(f, s), first, level, s)) { first = false }
           }
-          close(first, level)
+          closeObject(first, level)
         }
         leave()
-      } else if (default != null) {
-        enter(value)
-        write(default!!(value), level)
-        leave()
       } else {
-        throw IllegalArgumentException("Object of type ${cls.name} is not JSON serializable")
+        converted(s, level)
       }
     }
+  }
+
+  // A value no kind or shape fits: what default makes of it, or an error.
+  private fun converted(value : any?, level : int) {
+    if (default == null) { throw IllegalArgumentException("Object of type ${value#.name} is not JSON serializable") }
+    enter(value)
+    val made = default!!(value)
+    if (onFailure == null) {
+      write(made, level)
+    } else {
+      try {
+        write(made, level)
+      } catch (e : Exception) {
+        failed(e, JsonPlace(value, -1, null, null))
+        throw e
+      }
+    }
+    leave()
+  }
+
+  // An item of an array, after its "[" or separator: a scalar in their piece, anything else after them.
+  private fun item(value : any?, level : int, container : any?, index : int, source : any?) {
+    if (onFailure == null) {
+      itemValue(value, level)
+      return
+    }
+    try {
+      itemValue(value, level)
+    } catch (e : Exception) {
+      failed(e, JsonPlace(container, index, null, source))
+      throw e
+    }
+  }
+
+  private fun itemValue(value : any?, level : int) {
+    val s = shapeOf(value)
+    if (scalar(s)) {
+      written(value, s, level)
+      cut()
+      return
+    }
+    cut()
+    if (s === __JsonUnshaped) { converted(value, level) } else { written(value, s, level) }
+    cut()
+    spill(false)
+  }
+
+  // An entry's value, after its key.
+  private fun member(value : any?, level : int, container : any?, index : int, key : string?, source : any?) {
+    if (onFailure == null) {
+      write(value, level + 1)
+    } else {
+      try {
+        write(value, level + 1)
+      } catch (e : Exception) {
+        failed(e, JsonPlace(container, index, key, source))
+        throw e
+      }
+    }
+    cut()
+  }
+
+  private fun failed(e : Exception, place : JsonPlace) {
+    if (!(e is __JsonWriteStopped)) { onFailure!!(e, place) }
+  }
+
+  private fun openArray(level : int) {
+    out.append('[')
+    newLine(level + 1)
+  }
+
+  private fun separate(level : int) {
+    out.append(itemSeparator)
+    newLine(level + 1)
+  }
+
+  private fun closeArray(level : int) {
+    if (indent != null) {
+      newLine(level)
+      cut()
+    }
+    out.append(']')
+    cut()
+  }
+
+  private fun openObject() {
+    out.append('{')
+    cut()
+  }
+
+  // An entry's key, after the separator or line before it.
+  private fun keyed(key : string, first : bool, level : int) {
+    if (first) {
+      if (indent != null) {
+        newLine(level + 1)
+        cut()
+      }
+    } else {
+      out.append(itemSeparator)
+      newLine(level + 1)
+      cut()
+    }
+    quote(key)
+    cut()
+    out.append(keySeparator)
+    cut()
+  }
+
+  // An object's end: on a line of its own where it had anything in it and is indented.
+  private fun closeObject(empty : bool, level : int) {
+    if (!empty and indent != null) {
+      newLine(level)
+      cut()
+    }
+    out.append('}')
+    cut()
   }
 
   private fun writeTree(value : view JsonValue, level : int) {
@@ -873,13 +1164,17 @@ class __JsonWriter {
       val obj = value as JsonObject
       val map = obj.map
       val keys = obj.keyOrder
+      if (map.isEmpty()) {
+        out.append("{}")
+        return
+      }
       if (sortKeys) {
         val pairs : List<MapEntry<any?, any?>> = []
         for ((k, v) in map) { pairs.add(MapEntry<any?, any?>(k, v)) }
-        writePairs(pairs, level)
+        writePairs(pairs, value, level)
         return
       }
-      out.append('{')
+      openObject()
       var first = true
       var inOrder = keys.size == map.size
       if (inOrder) {
@@ -893,14 +1188,14 @@ class __JsonWriter {
         }
       }
       if (inOrder) {
-        for ((k, v) in map) { if (entry(k, v, first, level)) { first = false } }
+        for ((k, v) in map) { if (entry(k, v, first, level, value)) { first = false } }
       } else {
-        for (k in keys) { if (k in map.keys and entry(k, map[k], first, level)) { first = false } }
-        for ((k, v) in map) { if (k !in keys and entry(k, v, first, level)) { first = false } }
+        for (k in keys) { if (k in map.keys and entry(k, map[k], first, level, value)) { first = false } }
+        for ((k, v) in map) { if (k !in keys and entry(k, v, first, level, value)) { first = false } }
       }
-      close(first, level)
+      closeObject(first, level)
     } else if (value is JsonArray) {
-      writeList((value as JsonArray).list, level)
+      write((value as JsonArray).list, level)
     } else if (value is JsonString) {
       quote((value as JsonString).value)
     } else if (value is JsonInt) {
@@ -916,51 +1211,18 @@ class __JsonWriter {
     }
   }
 
-  private fun writeList(items : view List<any?>, level : int) {
-    if (items.isEmpty()) {
-      out.append("[]")
-      return
-    }
-    out.append('[')
-    newLine(level + 1)
-    var first = true
-    for (item in items) {
-      if (!first) {
-        out.append(itemSeparator)
-        newLine(level + 1)
-      }
-      first = false
-      write(item, level + 1)
-    }
-    newLine(level)
-    out.append(']')
-  }
-
-  private fun writeMap(map : view Map<any?, any?>, level : int) {
-    if (sortKeys) {
-      val pairs : List<MapEntry<any?, any?>> = []
-      for ((k, v) in map) { pairs.add(MapEntry<any?, any?>(k, v)) }
-      writePairs(pairs, level)
-      return
-    }
-    out.append('{')
-    var first = true
-    for ((k, v) in map) { if (entry(k, v, first, level)) { first = false } }
-    close(first, level)
-  }
-
   // An object of `pairs`, sorted where sortKeys says.
-  private fun writePairs(given : view List<MapEntry<any?, any?>>, level : int) {
+  private fun writePairs(given : view List<MapEntry<any?, any?>>, container : any?, level : int) {
     val pairs = sortKeys ? sorted(given) : given
-    out.append('{')
+    openObject()
     var first = true
-    for (pair in pairs) { if (entry(pair.key, pair.value, first, level)) { first = false } }
-    close(first, level)
+    for (pair in pairs) { if (entry(pair.key, pair.value, first, level, container)) { first = false } }
+    closeObject(first, level)
   }
 
   // One key and its value in an object, the key made a string as Python makes it one; false
   // where skipKeys leaves it out.
-  private fun entry(k : any?, value : any?, first : bool, level : int) : bool {
+  private fun entry(k : any?, value : any?, first : bool, level : int, container : any?) : bool {
     var key = ""
     if (k is string) {
       key = k as string
@@ -979,24 +1241,19 @@ class __JsonWriter {
     } else {
       throw IllegalArgumentException("keys must be string, int, float, bool or null, not ${k#.name}")
     }
-    if (!first) { out.append(itemSeparator) }
-    newLine(level + 1)
-    quote(key)
-    out.append(keySeparator)
-    write(value, level + 1)
+    keyed(key, first, level)
+    member(value, level, container, -1, key, null)
     return true
   }
 
-  // An object's end: on a line of its own where it had anything in it and is indented.
-  private fun close(empty : bool, level : int) {
-    if (!empty) { newLine(level) }
-    out.append('}')
-  }
-
-  // Keys sorted as Python sorts them: strings by their characters, numbers by size; keys of
-  // both kinds cannot be.
+  // Keys sorted as Python sorts them: strings by their code points (a lone surrogate as itself),
+  // numbers by size; keys of both kinds cannot be.
   private fun sorted(pairs : view List<MapEntry<any?, any?>>) : List<MapEntry<any?, any?>> {
-    if (pairs.all { it.key is string }) { return pairs.sortedBy { it.key as string } }
+    if (pairs.all { it.key is string }) {
+      val copy = pairs.toList()
+      copy.sort { a, b -> (a.key as string).compareKeepingSurrogates(b.key as string) }
+      return copy
+    }
     if (pairs.all { it.key is int or it.key is float or it.key is bool }) {
       return pairs.sortedBy { k -> k.key is bool ? (k.key as bool ? 1.0 : 0.0) : k.key is int ? (k.key as int).toFloat() : k.key as float }
     }

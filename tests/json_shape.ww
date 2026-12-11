@@ -1,0 +1,69 @@
+// Json.write's shape, onFailure and pieces, and rawDecode's hooks (Snippy's json on std's, step 6
+// of "Snippy wholly ours"): values of a class of one's own written as JSON objects and arrays,
+// where an error came from, and the pieces Python's iterencode gives.
+
+class Point(val x : int, val y : int)
+class Bag(val items : List<any?>)
+data Size(val w : int, val h : int)
+
+class PointEntries(val p : Point) : JsonEntries() {
+  var i = -1
+  override fun isEmpty() : bool => false
+  override fun next() : bool {
+    i += 1
+    return i < 2
+  }
+  override fun key() : string => i == 0 ? "x" : "y"
+  override fun value() : any? => i == 0 ? p.x : p.y
+}
+
+class BagItems(val bag : Bag) : JsonItems() {
+  var i = -1
+  override fun isEmpty() : bool => bag.items.isEmpty()
+  override fun next() : bool {
+    i += 1
+    return i < bag.items.size
+  }
+  override fun value() : any? => bag.items[i]
+}
+
+val shape = { v : any? -> v is Point ? PointEntries(v as Point) : v is Bag ? BagItems(v as Bag) : v is Size ? v : null }
+println(Json.write([Point(1, 2), Bag([1, "x", Bag([])]), Size(3, 4)], shape = shape))
+// expect: [{"x": 1, "y": 2}, [1, "x", []], {"w": 3, "h": 4}]
+println(Json.write(Point(5, 6), indent = 2, shape = shape).replace("\n", "|"))   // expect: {|  "x": 5,|  "y": 6|}
+
+// What shape gives null for goes to default.
+println(Json.write([Bag([Point(1, 1)]), 'c', 2.5], shape = { v -> v is Bag ? BagItems(v as Bag) : null }, default = { "?" }))
+// expect: [["?"], "c", 2.5]
+
+// A value inside itself, through shape, found as any list inside itself is.
+val loop = Bag([])
+(loop.items as open List<any?>).add(loop)
+try {
+  Json.write(loop, shape = shape)
+} catch (e : IllegalArgumentException) {
+  println(e.message)   // expect: Circular reference detected
+}
+
+// The pieces, as Python's JSONEncoder(indent=1).iterencode gives them.
+val pieces : List<string> = []
+Json.write([1, [2], {"k": 3}, [], Point(7, 8)], { pieces.add(it) }, indent = 1, shape = shape)
+println(pieces.map { it.replace("\n", "|") })
+// expect: ["[| 1", ",| ", "[|  2", "| ", "]", ",| ", "{", "|  ", "\"k\"", ": ", "3", "| ", "}", ",| ", "[]", ",| ", "{", "|  ", "\"x\"", ": ", "7", ",|  ", "\"y\"", ": ", "8", "| ", "}", "|", "]"]
+
+// onFailure: told each level an error leaves, innermost first.
+try {
+  Json.write({"a": [1, Bag([2, Point(0, 0), 'q'.code.toFloat() / 0.0])]}, allowNaN = false, shape = shape,
+    onFailure = { e, place -> println("at ${place.index} ${place.key} ${place.source is BagItems}") })
+} catch (e : IllegalArgumentException) {
+  println(e.message)
+}
+// expect: at 2 null true
+// expect: at 1 null false
+// expect: at -1 a false
+// expect: Out of range float values are not JSON compliant: inf
+
+// rawDecode with read's hooks.
+val r = Json.rawDecode("[1.5, 2, NaN, {\"k\": 1}] tail", parseFloat = { "f$it" }, parseInt = { "i$it" },
+  parseConstant = { "c$it" }, objectPairsHook = { pairs -> pairs.map { "${it.key}=${it.value}" } })
+println(r.value, r.end)   // expect: ["f1.5", "i2", "cNaN", ["k=i1"]] 23

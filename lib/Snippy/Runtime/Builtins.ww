@@ -756,7 +756,9 @@ internal fun __pySortsPlainly(keys : view List<any?>) : bool {
     return true
   }
   if (first is string) {
-    for k in keys { if (!(k is string)) { return false } }
+    // A lone surrogate (kept as a character of its own) WinterWolf orders after every other
+    // character, Python at U+D800 to U+DFFF: such text is compared as Python compares it.
+    for k in keys { if (!(k is string) or (k as string).hasKeptSurrogate()) { return false } }
     return true
   }
   return false
@@ -1413,9 +1415,11 @@ internal fun __pyDecodeWide(b : Bytes, enc : string, errors : string) : string {
     }
     return v
   }
+  // surrogatepass: a surrogate half alone read as itself; anything else wrong an error as strict.
+  val pass = errors == "surrogatepass"
   fun bad(start : int, end : int, reason : string) {
     when (errors) {
-      "strict" -> {
+      "strict", "surrogatepass" -> {
         val what = end - start == 1 ? "byte 0x${pyHex(b[start].toInt(), 2)} in position $start" : "bytes in position $start-${end - 1}"
         throw pyError(pyUnicodeDecodeErrorType, "'$enc' codec can't decode $what: $reason")
       }
@@ -1429,14 +1433,26 @@ internal fun __pyDecodeWide(b : Bytes, enc : string, errors : string) : string {
     if (i + size > b.size) { bad(i, b.size, "truncated data"); break }
     val v = read(i)
     if (size == 2 and v >= 0xD800 and v <= 0xDBFF) {
-      if (i + 4 > b.size) { bad(i, b.size, "unexpected end of data"); break }
-      val low = read(i + 2)
-      if (low < 0xDC00 or low > 0xDFFF) { bad(i, i + 2, "illegal UTF-16 surrogate"); i += 2; continue }
-      sb.append((0x10000 + ((v - 0xD800) << 10) + (low - 0xDC00)).char)
-      i += 4
+      val low = i + 4 <= b.size ? read(i + 2) : -1
+      if (low >= 0xDC00 and low <= 0xDFFF) {
+        sb.append((0x10000 + ((v - 0xD800) << 10) + (low - 0xDC00)).char)
+        i += 4
+      } else if (pass) {
+        sb.append(pyChar(v))
+        i += 2
+      } else if (i + 4 > b.size) {
+        bad(i, b.size, "unexpected end of data")
+        break
+      } else {
+        bad(i, i + 2, "illegal UTF-16 surrogate")
+        i += 2
+      }
     } else if (size == 2 and v >= 0xDC00 and v <= 0xDFFF) {
-      bad(i, i + 2, "illegal encoding")
+      if (pass) { sb.append(pyChar(v)) } else { bad(i, i + 2, "illegal encoding") }
       i += 2
+    } else if (size == 4 and pass and v >= 0xD800 and v <= 0xDFFF) {
+      sb.append(pyChar(v))
+      i += 4
     } else if (size == 4 and (v > 0x10FFFF or (v >= 0xD800 and v <= 0xDFFF))) {
       bad(i, i + 4, "code point not in range(0x110000)")
       i += 4
@@ -1462,7 +1478,7 @@ fun pyDecodeUtf8(b : Bytes, errors : string) : string {
   var i = 0
   fun bad(start : int, end : int, reason : string) {
     when (errors) {
-      "strict" -> {
+      "strict", "surrogatepass" -> {
         val what = end - start == 1 ? "byte 0x${pyHex(b[start].toInt(), 2)} in position $start" : "bytes in position $start-${end - 1}"
         throw pyError(pyUnicodeDecodeErrorType, "'utf-8' codec can't decode $what: $reason")
       }
@@ -1487,7 +1503,17 @@ fun pyDecodeUtf8(b : Bytes, errors : string) : string {
     else if (c >= 0xE0 and c <= 0xEF) {
       need = 2
       if (c == 0xE0) { low = 0xA0 }
-      if (c == 0xED) { high = 0x9F }
+      if (c == 0xED) {
+        // A surrogate half's three bytes (ED A0 80 to ED BF BF), whole, read as the half with
+        // surrogatepass; cut short, an error as strict says it.
+        if (errors == "surrogatepass" and i + 2 < n and b[i + 1].toInt() >= 0xA0 and b[i + 1].toInt() <= 0xBF and
+            b[i + 2].toInt() >= 0x80 and b[i + 2].toInt() <= 0xBF) {
+          sb.append(pyChar(0xD000 | ((b[i + 1].toInt() & 0x3F) << 6) | (b[i + 2].toInt() & 0x3F)))
+          i += 3
+          continue
+        }
+        high = 0x9F
+      }
     } else if (c >= 0xF0 and c <= 0xF4) {
       need = 3
       if (c == 0xF0) { low = 0x90 }

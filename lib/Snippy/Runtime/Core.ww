@@ -592,6 +592,7 @@ class PyMethod(val function : any?, val self : any?) : PyCallable() {
 class PyBuiltin(val name : string, val code : (List<any?>, List<string>?) -> any?) : PyCallable() {
   var self : any? = null      // the object it was reached through, for a method
   var owner : string? = null  // the type whose method it is
+  var module : string? = null // where a library class written in Python in CPython has its methods, for their errors
   var abstract = false        // an abstract method of a library ABC (collections.abc): __isabstractmethod__
   override fun callv(args : List<any?>, kwnames : List<string>?) : any? => code(args, kwnames)
   override fun toString() : string => pyRepr(this)
@@ -1016,12 +1017,23 @@ fun pyCallEx(f : any?, pos : view List<any?>, kw : view List<any?>) : any? {
   return pyCallV(f, values, names.isEmpty() ? null : names)
 }
 
+// What a call's errors name a callable as (CPython's _PyObject_FunctionStr): its qualified name
+// and "()", after its module's name but for builtins'.
 fun pyCallableName(f : any?) : string => when (f) {
-  is PyFunction -> (f as PyFunction).qualname + "()"
-  is PyType -> (f as PyType).name + "()"
-  is PyBuiltin -> (f as PyBuiltin).name + "()"
+  is PyFunction -> __pyInModule((f as PyFunction).module, (f as PyFunction).qualname)
+  is PyMethod -> pyCallableName((f as PyMethod).function)
+  is PyType -> __pyInModule((f as PyType).module, (f as PyType).qualname)
+  is PyBuiltin -> {
+    val b = f as PyBuiltin
+    b.owner == null ? b.name + "()" : __pyInModule(b.module, b.owner!! + "." + b.name)
+  }
+  is PyBoundBuiltin -> pyTypeName((f as PyBoundBuiltin).self) + "." + (f as PyBoundBuiltin).name + "()"
+  is PyMethodDescriptor -> (f as PyMethodDescriptor).owner.name + "." + (f as PyMethodDescriptor).name + "()"
   else -> pyTypeName(f) + " object"
 }
+
+internal fun __pyInModule(module : any?, qualname : string) : string =>
+  module is string and module != "builtins" ? "$module.$qualname()" : "$qualname()"
 
 // A call of something that is not a function: an object whose class has __call__.
 fun pyCallObject(f : any?, args : view List<any?>, kwnames : view List<string>?) : any? {
