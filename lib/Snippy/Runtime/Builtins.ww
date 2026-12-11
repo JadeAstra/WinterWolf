@@ -703,7 +703,7 @@ internal fun __pyRoundSpecial(x : any?, n : any?, withN : bool) : any? {
   throw pyTypeError("type ${pyTypeName(x)} doesn't define __round__ method")
 }
 
-// ---- Sorting: a stable merge sort that asks only <, as Python's sort does ----
+// ---- Sorting: Python's sort, asking only <, in the order CPython 3.14 asks it ----
 
 fun pySortList(items : List<any?>, key : any?, reverse : bool) {
   if (items.size < 2) {
@@ -713,7 +713,7 @@ fun pySortList(items : List<any?>, key : any?, reverse : bool) {
   }
   // A def or a lambda of one plain parameter (part 9): its code called for each item at once, as
   // its call1 would call it.
-  val keys : List<any?> = key == null ? items.toList()
+  val keys : List<any?> = key == null ? items
                         : key is PyFunction1 and (key as PyFunction1).spec.simple ? items.map((key as PyFunction1).code)
                         : items.map { pyCall1(key, it) }
   if (__pySortsPlainly(keys)) {
@@ -735,12 +735,23 @@ fun pySortList(items : List<any?>, key : any?, reverse : bool) {
     }
     return
   }
-  // ww's sort (U24): stable, and asking only whether one goes before the other, as CPython's asks
-  // only <; reversed, the other way round, ties still in their order.
-  val order : List<int> = items.indices.toList()
-  order.sort { i, j -> (reverse ? pyLtB(keys[j], keys[i]) : pyLtB(keys[i], keys[j])) ? -1 : 0 }
-  val copy = items.toList()
-  for i in 0..<order.size { items[i] = copy[order[i]] }
+  // Anything else is compared by < in the order CPython compares (__PySorter), so that a TypeError
+  // names the pair CPython's names, an __lt__ is called as CPython calls it, and a comparison that
+  // fails leaves the list as CPython's leaves it. Reversed, the list is turned round before and
+  // after, as CPython turns it, so that equal items keep their order; after a failure too.
+  val values = key == null ? null : items
+  if (reverse) {
+    keys.reverse()
+    if (values != null) { values.reverse() }
+  }
+  try {
+    __PySorter(keys, values).sort()
+  } finally {
+    if (reverse) {
+      keys.reverse()
+      if (values != null) { values.reverse() }
+    }
+  }
 }
 
 // Whether sort keys are all ints, all floats with no NaN, or all strs: those WinterWolf compares as
@@ -1575,4 +1586,459 @@ fun pyDecode(b0 : any?, encoding : string, errors : string) : any? {
     return sb.toString()
   }
   throw pyError(pyLookupErrorType, "unknown encoding: $encoding")
+}
+
+// Python's list sort, asking only <, in the order CPython 3.14 asks it (found by logging what CPython
+// compares): runs found as they come, short ones made up to a length by insertion, merged in the
+// order their places in the list give (each boundary's depth in halvings of the list), each merge
+// trimming the ends that are already in place and galloping where one side keeps winning. The keys
+// are sorted, and the values (the items, where a key function made the keys) moved with them.
+internal class __PySorter(val keys : List<any?>, values : List<any?>?) {
+  private val vals : List<any?> = values ?: []
+  private val paired = values != null
+  private val n = keys.size
+  private val starts : List<int> = []
+  private val sizes : List<int> = []
+  private val depths : List<int> = []
+  // How many wins in a row before a merge gallops; lowered while galloping pays.
+  private var gallopAfter = 7
+
+  fun sort() {
+    if (n < 2) { return }
+    // The length short runs are made up to: all of n under 64; else n halved until under 64, plus
+    // one if any bit halved away was set, so that n / it is a power of two or a little under.
+    var part = n
+    var odd = 0
+    while (part >= 64) { odd = odd | (part & 1); part = part >> 1 }
+    part += odd
+    var lo = 0
+    var left = n
+    while (left > 0) {
+      var size = runAt(lo, left)
+      if (size < part) {
+        val made = left <= part ? left : part
+        insertInto(lo, made, size)
+        size = made
+      }
+      pushRun(lo, size)
+      lo += size
+      left -= size
+    }
+    while (sizes.size > 1) {
+      var i = sizes.size - 2
+      if (i > 0 and sizes[i - 1] < sizes[i + 1]) { i -= 1 }
+      mergeAt(i)
+    }
+  }
+
+  private fun turn(from : int, size : int) {
+    val ks = keys
+    var i = from
+    var j = from + size - 1
+    while (i < j) {
+      val k = ks[i]; ks[i] = ks[j]; ks[j] = k
+      if (paired) { val v = vals[i]; vals[i] = vals[j]; vals[j] = v }
+      i += 1
+      j -= 1
+    }
+  }
+
+  // The run starting at lo, made ascending: as long as each is not less than the one before; or,
+  // from a fall, as long as each is not greater, turned round (equal ones first turned among
+  // themselves, so that they keep their order), and then as long as the next is not less.
+  private fun runAt(lo : int, left : int) : int {
+    val ks = keys
+    var size = 1
+    while (size < left and !pyLtB(ks[lo + size], ks[lo + size - 1])) { size += 1 }
+    if (size == left) { return size }
+    if (size > 1) {
+      // Rising, then a fall: a run of its own unless all of it is equal.
+      if (pyLtB(ks[lo], ks[lo + size - 1])) { return size }
+      turn(lo, size)
+    }
+    size += 1
+    var equal = 0
+    while (size < left) {
+      if (pyLtB(ks[lo + size], ks[lo + size - 1])) {
+        if (equal > 0) { turn(lo + size - equal - 1, equal + 1); equal = 0 }
+      } else if (pyLtB(ks[lo + size - 1], ks[lo + size])) {
+        break
+      } else {
+        equal += 1
+      }
+      size += 1
+    }
+    if (equal > 0) { turn(lo + size - equal - 1, equal + 1) }
+    turn(lo, size)
+    while (size < left and !pyLtB(ks[lo + size], ks[lo + size - 1])) { size += 1 }
+    return size
+  }
+
+  // Items lo + sorted to lo + size - 1 put in place among those before them, each found by halving.
+  private fun insertInto(lo : int, size : int, sorted : int) {
+    val ks = keys
+    val vs = vals
+    for at in lo + sorted ..< lo + size {
+      val k = ks[at]
+      var l = lo
+      var r = at
+      while (l < r) {
+        val p = l + ((r - l) >> 1)
+        if (pyLtB(k, ks[p])) { r = p } else { l = p + 1 }
+      }
+      var i = at
+      if (paired) {
+        val v = vs[at]
+        while (i > l) { ks[i] = ks[i - 1]; vs[i] = vs[i - 1]; i -= 1 }
+        vs[l] = v
+      } else {
+        while (i > l) { ks[i] = ks[i - 1]; i -= 1 }
+      }
+      ks[l] = k
+    }
+  }
+
+  // A new run: those before it merged while their boundary lies deeper than the new one's.
+  private fun pushRun(start : int, size : int) {
+    if (sizes.isNotEmpty()) {
+      val top = sizes.size - 1
+      val depth = depthBetween(starts[top], sizes[top], size)
+      while (sizes.size > 1 and depths[sizes.size - 2] > depth) { mergeAt(sizes.size - 2) }
+      depths[sizes.size - 1] = depth
+    }
+    starts.add(start)
+    sizes.add(size)
+    depths.add(0)
+  }
+
+  // How many halvings of the list it takes for the midpoints of two neighbouring runs to fall into
+  // different halves.
+  private fun depthBetween(s1 : int, n1 : int, n2 : int) : int {
+    var a = 2 * s1 + n1
+    var b = a + n1 + n2
+    var depth = 0
+    while (true) {
+      depth += 1
+      if (a >= n) {
+        a -= n
+        b -= n
+      } else if (b >= n) {
+        break
+      }
+      a = a << 1
+      b = b << 1
+    }
+    return depth
+  }
+
+  private fun mergeAt(i : int) {
+    var a = starts[i]
+    var na = sizes[i]
+    val b = starts[i + 1]
+    var nb = sizes[i + 1]
+    sizes[i] = na + nb
+    if (i == sizes.size - 3) {
+      starts[i + 1] = starts[i + 2]
+      sizes[i + 1] = sizes[i + 2]
+      depths[i + 1] = depths[i + 2]
+    }
+    starts.removeAt(starts.size - 1)
+    sizes.removeAt(sizes.size - 1)
+    depths.removeAt(depths.size - 1)
+    // Those of A already before all of B stay; so do those of B already after all of A.
+    val skip = afterLast(keys[b], keys, a, na, 0)
+    a += skip
+    na -= skip
+    if (na == 0) { return }
+    nb = beforeFirst(keys[a + na - 1], keys, b, nb, nb - 1)
+    if (nb == 0) { return }
+    if (na <= nb) { mergeLow(a, na, b, nb) } else { mergeHigh(a, na, b, nb) }
+  }
+
+  // Where key goes before the first item not less than it, among size items of `from` at base,
+  // looked for from `hint` out, in steps that double, and then by halving.
+  private fun beforeFirst(key : any?, from : List<any?>, base : int, size : int, hint : int) : int {
+    var near = 0
+    var far = 1
+    if (pyLtB(from[base + hint], key)) {
+      val most = size - hint
+      while (far < most and pyLtB(from[base + hint + far], key)) { near = far; far = (far << 1) + 1 }
+      if (far > most) { far = most }
+      near += hint
+      far += hint
+    } else {
+      val most = hint + 1
+      while (far < most and !pyLtB(from[base + hint - far], key)) { near = far; far = (far << 1) + 1 }
+      if (far > most) { far = most }
+      val k = near
+      near = hint - far
+      far = hint - k
+    }
+    near += 1
+    while (near < far) {
+      val m = near + ((far - near) >> 1)
+      if (pyLtB(from[base + m], key)) { near = m + 1 } else { far = m }
+    }
+    return far
+  }
+
+  // Where key goes after the last item not greater than it, found as beforeFirst finds its place.
+  private fun afterLast(key : any?, from : List<any?>, base : int, size : int, hint : int) : int {
+    var near = 0
+    var far = 1
+    if (pyLtB(key, from[base + hint])) {
+      val most = hint + 1
+      while (far < most and pyLtB(key, from[base + hint - far])) { near = far; far = (far << 1) + 1 }
+      if (far > most) { far = most }
+      val k = near
+      near = hint - far
+      far = hint - k
+    } else {
+      val most = size - hint
+      while (far < most and !pyLtB(key, from[base + hint + far])) { near = far; far = (far << 1) + 1 }
+      if (far > most) { far = most }
+      near += hint
+      far += hint
+    }
+    near += 1
+    while (near < far) {
+      val m = near + ((far - near) >> 1)
+      if (pyLtB(key, from[base + m])) { far = m } else { near = m + 1 }
+    }
+    return far
+  }
+
+  // Run A (copied out) and run B merged from the low end, A the shorter. As it ends, or as a
+  // comparison fails, what is left of A goes where it belongs, or after B.
+  private fun mergeLow(a : int, na0 : int, b : int, nb0 : int) {
+    val ks = keys
+    val vs = vals
+    val both = paired
+    val sk = ks[a ..< a + na0].toList()
+    val sv : List<any?> = both ? vs[a ..< a + na0].toList() : []
+    var na = na0
+    var nb = nb0
+    var ia = 0
+    var ib = b
+    var to = a
+    ks[to] = ks[ib]
+    if (both) { vs[to] = vs[ib] }
+    to += 1
+    ib += 1
+    nb -= 1
+    // 0 when B is used up, 1 when one of A is left, -1 while merging.
+    var ending = nb == 0 ? 0 : na == 1 ? 1 : -1
+    try {
+      var after = gallopAfter
+      while (ending < 0) {
+        var winsA = 0
+        var winsB = 0
+        while (true) {
+          if (pyLtB(ks[ib], sk[ia])) {
+            ks[to] = ks[ib]
+            if (both) { vs[to] = vs[ib] }
+            to += 1
+            ib += 1
+            nb -= 1
+            winsB += 1
+            winsA = 0
+            if (nb == 0) { ending = 0; break }
+            if (winsB >= after) { break }
+          } else {
+            ks[to] = sk[ia]
+            if (both) { vs[to] = sv[ia] }
+            to += 1
+            ia += 1
+            na -= 1
+            winsA += 1
+            winsB = 0
+            if (na == 1) { ending = 1; break }
+            if (winsA >= after) { break }
+          }
+        }
+        if (ending >= 0) { break }
+        after += 1
+        while (true) {
+          if (after > 1) { after -= 1 }
+          gallopAfter = after
+          winsA = afterLast(ks[ib], sk, ia, na, 0)
+          if (winsA > 0) {
+            for s in 0 ..< winsA {
+              ks[to] = sk[ia]
+              if (both) { vs[to] = sv[ia] }
+              to += 1
+              ia += 1
+            }
+            na -= winsA
+            if (na == 1) { ending = 1; break }
+            if (na == 0) { ending = 0; break }
+          }
+          ks[to] = ks[ib]
+          if (both) { vs[to] = vs[ib] }
+          to += 1
+          ib += 1
+          nb -= 1
+          if (nb == 0) { ending = 0; break }
+          winsB = beforeFirst(sk[ia], ks, ib, nb, 0)
+          if (winsB > 0) {
+            for s in 0 ..< winsB {
+              ks[to] = ks[ib]
+              if (both) { vs[to] = vs[ib] }
+              to += 1
+              ib += 1
+            }
+            nb -= winsB
+            if (nb == 0) { ending = 0; break }
+          }
+          ks[to] = sk[ia]
+          if (both) { vs[to] = sv[ia] }
+          to += 1
+          ia += 1
+          na -= 1
+          if (na == 1) { ending = 1; break }
+          if (winsA < 7 and winsB < 7) { break }
+        }
+        if (ending >= 0) { break }
+        after += 1
+        gallopAfter = after
+      }
+    } finally {
+      if (ending == 1) {
+        while (nb > 0) {
+          ks[to] = ks[ib]
+          if (both) { vs[to] = vs[ib] }
+          to += 1
+          ib += 1
+          nb -= 1
+        }
+        ks[to] = sk[ia]
+        if (both) { vs[to] = sv[ia] }
+      } else {
+        while (na > 0) {
+          ks[to] = sk[ia]
+          if (both) { vs[to] = sv[ia] }
+          to += 1
+          ia += 1
+          na -= 1
+        }
+      }
+    }
+  }
+
+  // Run A and run B (copied out) merged from the high end, B the shorter. As it ends, or as a
+  // comparison fails, what is left of B goes where it belongs, or before A.
+  private fun mergeHigh(a : int, na0 : int, b : int, nb0 : int) {
+    val ks = keys
+    val vs = vals
+    val both = paired
+    val sk = ks[b ..< b + nb0].toList()
+    val sv : List<any?> = both ? vs[b ..< b + nb0].toList() : []
+    var na = na0
+    var nb = nb0
+    var ia = a + na - 1
+    var ib = nb - 1
+    var to = b + nb - 1
+    ks[to] = ks[ia]
+    if (both) { vs[to] = vs[ia] }
+    to -= 1
+    ia -= 1
+    na -= 1
+    // 0 when A is used up, 1 when one of B is left, -1 while merging.
+    var ending = na == 0 ? 0 : nb == 1 ? 1 : -1
+    try {
+      var after = gallopAfter
+      while (ending < 0) {
+        var winsA = 0
+        var winsB = 0
+        while (true) {
+          if (pyLtB(sk[ib], ks[ia])) {
+            ks[to] = ks[ia]
+            if (both) { vs[to] = vs[ia] }
+            to -= 1
+            ia -= 1
+            na -= 1
+            winsA += 1
+            winsB = 0
+            if (na == 0) { ending = 0; break }
+            if (winsA >= after) { break }
+          } else {
+            ks[to] = sk[ib]
+            if (both) { vs[to] = sv[ib] }
+            to -= 1
+            ib -= 1
+            nb -= 1
+            winsB += 1
+            winsA = 0
+            if (nb == 1) { ending = 1; break }
+            if (winsB >= after) { break }
+          }
+        }
+        if (ending >= 0) { break }
+        after += 1
+        while (true) {
+          if (after > 1) { after -= 1 }
+          gallopAfter = after
+          winsA = na - afterLast(sk[ib], ks, a, na, na - 1)
+          if (winsA > 0) {
+            for s in 0 ..< winsA {
+              ks[to] = ks[ia]
+              if (both) { vs[to] = vs[ia] }
+              to -= 1
+              ia -= 1
+            }
+            na -= winsA
+            if (na == 0) { ending = 0; break }
+          }
+          ks[to] = sk[ib]
+          if (both) { vs[to] = sv[ib] }
+          to -= 1
+          ib -= 1
+          nb -= 1
+          if (nb == 1) { ending = 1; break }
+          winsB = nb - beforeFirst(ks[ia], sk, 0, nb, nb - 1)
+          if (winsB > 0) {
+            for s in 0 ..< winsB {
+              ks[to] = sk[ib]
+              if (both) { vs[to] = sv[ib] }
+              to -= 1
+              ib -= 1
+            }
+            nb -= winsB
+            if (nb == 1) { ending = 1; break }
+            if (nb == 0) { ending = 0; break }
+          }
+          ks[to] = ks[ia]
+          if (both) { vs[to] = vs[ia] }
+          to -= 1
+          ia -= 1
+          na -= 1
+          if (na == 0) { ending = 0; break }
+          if (winsA < 7 and winsB < 7) { break }
+        }
+        if (ending >= 0) { break }
+        after += 1
+        gallopAfter = after
+      }
+    } finally {
+      if (ending == 1) {
+        while (na > 0) {
+          ks[to] = ks[ia]
+          if (both) { vs[to] = vs[ia] }
+          to -= 1
+          ia -= 1
+          na -= 1
+        }
+        ks[to] = sk[ib]
+        if (both) { vs[to] = sv[ib] }
+      } else {
+        while (nb > 0) {
+          ks[to] = sk[ib]
+          if (both) { vs[to] = sv[ib] }
+          to -= 1
+          ib -= 1
+          nb -= 1
+        }
+      }
+    }
+  }
 }
