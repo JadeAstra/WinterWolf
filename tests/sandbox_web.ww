@@ -1,0 +1,95 @@
+import Web.*
+
+// The test the sandbox DNS plan was written for (part 5): in one sandbox, a name server on one
+// machine, a web server on another, and the program on a third looking the web server up by DNS
+// and opening it in the sandbox's browser, every step by the protocols a real deployment uses.
+
+Sandbox.run(hostName = "app.test") {
+  // The web server, on a machine of its own.
+  network.machine("www.test") {
+    HttpServer(80, HttpRouter().get("/hello") { request ->
+      HttpResponse.html("<h1>hello from ${System.hostName}</h1> to ${request.remoteAddress}")
+    }).start()
+  }
+
+  // A name server written here, for the zone shop.test, on a machine of its own: the shop's name
+  // and www.shop.test, a CNAME to it; NXDOMAIN for other names in the zone; REFUSED outside it.
+  val asked = Channel<string>(64)
+  val www = network.address("www.test")
+  network.machine("ns1.test") {
+    val zone = [DnsRecord("shop.test", DnsAddress(www)),
+                DnsRecord("shop.test", DnsMx(10, "mail.shop.test")),
+                DnsRecord("www.shop.test", DnsCname("shop.test"))]
+    val udp = DatagramSocket(53)
+    thread(name = "ns1", daemon = true) {
+      while (true) {
+        val got = udp.receive()
+        val q = DnsMessage.read(got.data)
+        val question = q.question!!
+        val name = question.name.lower().trimEnd('.')
+        asked.send("${got.from.address} asked $name ${DnsType.name(question.type)}")
+        val reply = run {
+          if (name != "shop.test" and !name.endsWith(".shop.test")) {
+            q.reply(rcode = DnsRcode.refused)
+          } else {
+            val here = zone.filter { it.name == name }
+            if (here.isEmpty()) {
+              q.reply(rcode = DnsRcode.nxDomain)
+            } else {
+              val found = here.filter { it.type == question.type }
+              val cname = here.firstOrNull { it.type == DnsType.cname }
+              if (found.isEmpty() and cname != null) {
+                val target = (cname!!.data as DnsCname).target.trimEnd('.')
+                q.reply(answers = [cname!!] + zone.filter { it.name == target and it.type == question.type })
+              } else {
+                q.reply(answers = found)
+              }
+            }
+          }
+        }
+        udp.send(reply.write(), got.from)
+      }
+    }
+  }
+
+  // The program asks ns1 from now on, as a computer whose resolv.conf names it.
+  network.nameServers = [network.address("ns1.test")]
+  val before = network.queries.size
+  println(Dns.servers, Dns.lookup("www.shop.test"))
+  // expect: [192.0.2.3] [192.0.2.2]
+  println(asked.receive(), asked.receive())
+  // expect: 192.0.2.1 asked www.shop.test A 192.0.2.1 asked www.shop.test AAAA
+
+  // Opened in the sandbox's browser, which runs on the program's machine: it looks the name up
+  // as the program does, connects to www's port 80 and reads the page by HTTP.
+  val pages = Channel<string>(1)
+  browser.onOpen { address -> pages.send(HttpClient().get(address).body.decodeToString()) }
+  System.browse("http://www.shop.test/hello")
+  println(pages.receive(), browser.opened)
+  // expect: <h1>hello from www.test</h1> to 192.0.2.1 ["http://www.shop.test/hello"]
+  println(asked.receive(), asked.receive())
+  // expect: 192.0.2.1 asked www.shop.test A 192.0.2.1 asked www.shop.test AAAA
+
+  // Other records of the zone, and what ns1 does not answer for.
+  println(Dns.query("shop.test", DnsType.mx).answers.map { "${it.data}" })
+  // expect: ["10 mail.shop.test."]
+  asked.receive()
+  for (name in ["nowhere.shop.test", "www.test"]) {
+    try { Dns.lookup(name) } catch (e : UnknownHostException) { println(e.message) }
+    asked.receive()
+  }
+  // expect: cannot find host 'nowhere.shop.test'
+  // expect: cannot look up 'www.test': the name server answered REFUSED
+
+  // The sandbox's own name server was not asked: the program's names all went to ns1.
+  println(network.queries.size == before)
+  // expect: true
+
+  // Queries to ns1 lost on the way, the second of each two: the program's resolver asks again,
+  // after the 2 seconds it waits.
+  faults.add(Fault.datagrams("192.0.2.3", every = 2))
+  // ns1 sees the A question and the AAAA one asked again, the first AAAA lost on the way.
+  val start = Instant.now()
+  println(Dns.lookup("shop.test"), [asked.receive(), asked.receive()], Instant.now() - start >= 2.seconds)
+  // expect: [192.0.2.2] ["192.0.2.1 asked shop.test A", "192.0.2.1 asked shop.test AAAA"] true
+}

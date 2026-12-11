@@ -70,6 +70,22 @@ val changes = Sandbox.run(copyFrom = FilePath("project")) { build(); files.chang
   a far side written in WinterWolf that can answer, reset (`peer.reset()`) or go silent
   (`peer.waitForever()`, when a read's `readTimeout` is up at once); a `ServerSocket` listens on a
   port of the sandbox's own, which `network.connect(port)` reaches.
+- **Machines**: `network.machine("www.test") { ... }` runs its block as another computer on the
+  sandbox's network, a sandboxed computer of its own (its own files, programs, faults,
+  randomness, screen, clipboard, browser and wall clock, taking `Sandbox.run`'s settings), at the
+  next free address of 192.0.2.N and 2001:db8::N or one given. The program is the first machine,
+  at 192.0.2.1; the machines reach each other's ports and datagram sockets by address or name,
+  and threads a machine starts stay on it. They share only the network and time passing.
+- **Names, by DNS**: every name looked up in a sandbox (`Dns.lookup`, `Dns.reverse`,
+  `Dns.query`, a connection by name) is a DNS query of the machine's name servers. Unless set,
+  that is the sandbox's own name server, at 192.0.2.53, which answers its machines' and hosts'
+  addresses and the names of those addresses, and records the test adds
+  (`network.records.add("example.test", DnsMx(10, "mail.example.test"))`). `network.queries`
+  lists what it was asked, by which machine. `Fault.lookup(name)` makes it not answer, the
+  resolver's wait gone by at once on the sandbox's clock; `Fault.lookup(name, answer =
+  DnsRcode.servFail)` makes it answer that; `Fault.datagrams(host, every = 2)` loses datagrams on
+  the way. A name server the test runs on a machine answers in its place once
+  `network.nameServers` names it.
 - **The browser**: `System.browse(address)` opens the address in the sandbox's own browser,
   never the system's. `browser.opened` lists every address it was given, and a browser the test
   adds with `browser.onOpen { address -> ... }` runs with each one, on a thread of its own inside
@@ -78,5 +94,21 @@ val changes = Sandbox.run(copyFrom = FilePath("project")) { build(); files.chang
 - **Fonts and the clipboard**: the system's installed fonts, or with `fontsFrom` only those of a
   folder, so that text measures the same on every machine; a clipboard of its own.
 
-A wait for another thread with a time limit still takes real time, and a sandbox has no symbolic
-links.
+A deployment in one sandbox, each part where it would really be (tests/sandbox_web.ww):
+
+```ww
+import Web.*
+
+Sandbox.run(hostName = "app.test") {
+  network.machine("www.test") { HttpServer(80, router).start() }
+  network.machine("ns1.test") { NameServer(zone).start(53) }   // a name server of the test's
+  network.nameServers = [network.address("ns1.test")]            // the program asks ns1
+  val pages = Channel<string>(1)
+  browser.onOpen { address -> pages.send(HttpClient().get(address).body.decodeToString()) }
+  runApp()                          // looks www.shop.test up by DNS, opens it with System.browse
+  println(pages.receive())
+}
+```
+
+A wait for another thread with a time limit still takes real time, as does a resolver's wait
+for an answer lost on the way, and a sandbox has no symbolic links.
