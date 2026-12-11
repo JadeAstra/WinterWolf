@@ -86,6 +86,18 @@ const int kMaximized = 1, kFullscreen = 2, kTiled = 4, kActivated = 8;
 // What a title bar the program draws itself asks of the system (PlatformWindow::frameAction).
 enum class FrameAction : int { Move = 1, ToggleMaximized = 2, Minimize = 3, Menu = 4 };
 
+// One entry of a tray icon's menu (Platform::trayMenu), in the order shown: `id` what choosing it
+// says, 1 and on; `parent` the id of the submenu it is in, 0 for the menu itself; kind 0 an item,
+// 1 an item with a tick, 2 a line between, 3 a submenu.
+struct TrayMenuItem {
+    int id = 0;
+    int parent = 0;
+    int kind = 0;
+    std::string label;
+    bool enabled = true;
+    bool checked = false;
+};
+
 // The shapes a pointer can take, in the order of the toolkit's CursorKind.
 enum class Cursor : int { Default, ResizeH, ResizeV, Text, Hand, Move, ResizeNwse, ResizeNesw, Crosshair };
 enum class PointerMode : int { Normal, Hidden, Locked };
@@ -198,6 +210,26 @@ public:
     // "PNG", and CF_DIB with a BMP file's header. What it holds now, in the order the program that
     // put it there gave; one of them, false where it holds no such; and several put there at once,
     // in place of what it held.
+    // An icon in the system's tray with a tooltip and a menu for a right click, and the
+    // notifications a program shows (o-snips-tray). Windows: the notification area
+    // (Shell_NotifyIcon), its notifications a balloon from the icon, which Windows 10 and 11 show
+    // as a toast. Linux: a StatusNotifierItem over D-Bus, shown by KDE, and by GNOME with its
+    // AppIndicator extension; its notifications the desktop's (org.freedesktop.Notifications),
+    // which every desktop shows. The picture is red, green, blue and alpha, four bytes a pixel,
+    // rows top first. trayCreate gives the icon's number, `shown` false where the system has no
+    // tray to show it in (its notifications still shown), or 0 with `error`. traySet with a width
+    // of 0 keeps the picture. trayNotify gives the notification's number, or 0 with `error`.
+    virtual int trayCreate(const std::vector<uint8_t>& rgba, int width, int height, const std::string& tooltip, bool& shown, std::string& error) = 0;
+    virtual void traySet(int tray, const std::vector<uint8_t>& rgba, int width, int height, const std::string& tooltip) = 0;
+    virtual void trayMenu(int tray, const std::vector<TrayMenuItem>& menu) = 0;
+    virtual int trayNotify(int tray, const std::string& title, const std::string& message, std::string& error) = 0;
+    virtual void trayRemove(int tray) = 0;
+    // The size in pixels a tray's picture is shown at, which a program's is best made at.
+    virtual int trayIconSize() = 0;
+    // What the user did, on the thread that pumps events: kind 0 the icon clicked, 1 an entry of
+    // its menu chosen (`item` its id), 2 a notification clicked (`item` its number).
+    std::function<void(int tray, int kind, int item)> onTray;
+
     virtual std::vector<std::string> clipboardTypes() = 0;
     virtual bool readClipboard(const std::string& type, std::string& data) = 0;
     virtual void writeClipboard(const std::vector<std::pair<std::string, std::string>>& items) = 0;

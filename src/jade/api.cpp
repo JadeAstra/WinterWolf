@@ -15,6 +15,7 @@
 #include <cmath>
 #include <map>
 #include <memory>
+#include <set>
 
 #include "../builtins.h"
 #include "../fmath.h"
@@ -81,6 +82,8 @@ struct State {
     // For tests: a clipboard of the program's own, so that the system's is left alone.
     bool ownClipboard = false;
     std::vector<std::pair<std::string, std::string>> clipboard;
+    // The tray's icons made and not removed: each keeps the event loop going.
+    std::set<int> trays;
 };
 
 // Made the first time it is needed, not as the program starts: this file's code is left out
@@ -593,6 +596,74 @@ void registerJade(VM& vm) {
         clipboardWrite(vm, items);
         return Value::null();
     });
+    // ---- The tray (o-snips-tray) ----
+    // trayCreate(pixels, width, height, tooltip): [its number, whether the system shows it]. What
+    // the user does with it comes to the dispatcher as window 0's "tray": (tray, kind, item).
+    def("trayCreate", 4, 4, [](VM& vm, int, Value* args) -> Value {
+        Platform& platform = need(vm).platform();
+        const int width = vm.toInt32(args[1], "width"), height = vm.toInt32(args[2], "height");
+        const size_t count = static_cast<size_t>(std::max(width, 0)) * static_cast<size_t>(std::max(height, 0));
+        const uint8_t* pixels = gridPixels(vm, args[0], count);
+        if (!platform.onTray) platform.onTray = [](int tray, int kind, int item) { dispatch(0, "tray", tray, kind, item); };
+        bool shown = false;
+        std::string error;
+        const int id = platform.trayCreate(std::vector<uint8_t>(pixels, pixels + count * 4), width, height, vm.toStr(args[3], "tooltip"), shown, error);
+        if (id == 0) throw vm.runtimeError(Thrown::IllegalStateException, error);
+        // Its clicks come through the event loop, which goes on while it is there.
+        hookLoop(vm);
+        state().trays.insert(id);
+        vm.jobStarted();
+        return pairOf(vm, {Value::integer(id), Value::boolean(shown)});
+    });
+    // traySet(tray, pixels or null, width, height, tooltip).
+    def("traySet", 5, 5, [](VM& vm, int, Value* args) -> Value {
+        Platform& platform = need(vm).platform();
+        const int width = vm.toInt32(args[2], "width"), height = vm.toInt32(args[3], "height");
+        std::vector<uint8_t> rgba;
+        int w = 0;
+        if (!args[1].isNull()) {
+            const size_t count = static_cast<size_t>(std::max(width, 0)) * static_cast<size_t>(std::max(height, 0));
+            const uint8_t* pixels = gridPixels(vm, args[1], count);
+            rgba.assign(pixels, pixels + count * 4);
+            w = width;
+        }
+        platform.traySet(vm.toInt32(args[0], "tray"), rgba, w, height, vm.toStr(args[4], "tooltip"));
+        return Value::null();
+    });
+    // trayMenu(tray, entries): each [id, parent, kind, label, enabled, checked], as TrayMenuItem.
+    def("trayMenu", 2, 2, [](VM& vm, int, Value* args) -> Value {
+        Platform& platform = need(vm).platform();
+        if (!args[1].isObjType(ObjType::List)) throw vm.runtimeError(Thrown::IllegalArgumentException, "trayMenu takes a list of entries");
+        std::vector<jade::TrayMenuItem> menu;
+        for (const Value& v : asList(args[1])->values()) {
+            if (!v.isObjType(ObjType::List) || asList(v)->values().size() != 6) throw vm.runtimeError(Thrown::IllegalArgumentException, "a tray menu's entry is six values");
+            const std::vector<Value>& f = asList(v)->values();
+            jade::TrayMenuItem item;
+            item.id = vm.toInt32(f[0], "id");
+            item.parent = vm.toInt32(f[1], "parent");
+            item.kind = vm.toInt32(f[2], "kind");
+            item.label = vm.toStr(f[3], "label");
+            item.enabled = f[4].truthy();
+            item.checked = f[5].truthy();
+            menu.push_back(std::move(item));
+        }
+        platform.trayMenu(vm.toInt32(args[0], "tray"), menu);
+        return Value::null();
+    });
+    def("trayNotify", 3, 3, [](VM& vm, int, Value* args) -> Value {
+        std::string error;
+        const int number = need(vm).platform().trayNotify(vm.toInt32(args[0], "tray"), vm.toStr(args[1], "title"), vm.toStr(args[2], "message"), error);
+        if (number == 0) throw vm.runtimeError(Thrown::IllegalStateException, error);
+        return Value::integer(number);
+    });
+    def("trayRemove", 1, 1, [](VM& vm, int, Value* args) -> Value {
+        const int id = vm.toInt32(args[0], "tray");
+        need(vm).platform().trayRemove(id);
+        if (state().trays.erase(id) != 0) vm.jobFinished();
+        return Value::null();
+    });
+    def("trayIconSize", 0, 0, [](VM& vm, int, Value*) -> Value { return Value::integer(need(vm).platform().trayIconSize()); });
+
     def("clipboardGet", 0, 0, [](VM& vm, int, Value*) -> Value {
         std::string text;
         clipboardRead(vm, kClipboardText, text);

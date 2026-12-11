@@ -32,7 +32,7 @@ source ──lexer──▶ tokens ──parser──▶ AST ──compiler─�
 | `src/text/engine.*`, `api.cpp` | A font at a size: the measuring rule, hinting, drawing; the built-in the library is written on |
 | `src/image/png.*` | PNG files, with the compression they use |
 | `src/std/*.ww` | Standard library, the part written in WinterWolf; packed into `ww.exe` by the build (`cmake/embed.cmake`) and loaded before every program |
-| `src/jade/platform.h`, `platform_win.cpp`, `platform_linux.cpp` | Jade's native layer, the part written per system (Win32, Wayland): a window, its events, the clipboard |
+| `src/jade/platform.h`, `platform_win.cpp`, `platform_linux.cpp` | Jade's native layer, the part written per system (Win32, Wayland): a window, its events, the clipboard, the tray |
 | `src/jade/render.*`, `gl.*` | Drawing with OpenGL: one small record for each shape, the glyph atlas, pictures on the card |
 | `src/jade/api.cpp` | The built-in the Jade library is written on; where layout units become pixels |
 | `lib/Jade/*.ww` | The Jade library: its native layer, the types it takes from the JDK, components, the grid, the widgets, and the window with what it makes of the keyboard and the pointer |

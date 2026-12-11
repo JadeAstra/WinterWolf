@@ -1,0 +1,261 @@
+// An icon in the system's tray, its menu, and notifications shown from it (o-snips-tray).
+
+// An icon in the system's tray: on Windows the notification area by the clock; on Linux a
+// StatusNotifierItem, which KDE shows, and GNOME with its AppIndicator extension. A click on it
+// runs `onClick`; a right click shows `menu` (MenuItem, CheckItem, Separator and Menu, as a
+// window's menus have them); `notify` shows a notification from it, which Windows 10 and 11 show
+// as a toast and Linux as the desktop's notification (shown there even where the desktop has no
+// tray). The program goes on while an icon is open; close() takes it away.
+//
+// Where windows are not shown (Jade.windowOpener a HiddenWindowOpener or a NoWindowOpener), an
+// icon is not shown either, and in a sandbox it is kept on the sandbox's screen
+// (SandboxDisplay.trayIcons): in both, `click`, `choose` and a notification's `click` do what the
+// user's would, for a test.
+class TrayIcon : AutoCloseable {
+  private var currentPicture : Image
+  private var currentTooltip : string
+  private var currentMenu : view List<MenuEntry>
+  // What a click on the icon runs.
+  var onClick : (() -> unit)?
+  // The system's number for it; 0 where it is not the system's.
+  private var number = 0
+  // Whether the system shows it.
+  private var systemShows = false
+  private var open = true
+  private val display : SandboxDisplay?
+  // The menu's entries as the system was given them, by their numbers.
+  private val entries : Map<int, MenuEntry> = {:}
+  private val shown : List<TrayNotification> = []
+
+  fun init(picture : Image, tooltip : string = "", menu : view List<MenuEntry> = [], onClick : (() -> unit)? = null) {
+    this.currentPicture = picture
+    this.currentTooltip = tooltip
+    this.currentMenu = menu
+    this.onClick = onClick
+    this.display = SandboxDisplay.current()
+    val box = display
+    if (box != null) {
+      box.trays.add(this)
+      box.changed()
+    } else if (Jade.windowOpener is NativeWindowOpener) {
+      __jade.setDispatcher(jadeDispatch)
+      try {
+        val made = __jade.trayCreate(fitted(picture).pixels, iconSize, iconSize, tooltip) as List<any>
+        number = made[0] as int
+        systemShows = made[1] as bool
+        if (!systemShows) { problem = "the desktop has no tray to show it in (on GNOME, its AppIndicator extension shows one)" }
+        trayIcons[number] = this
+        sendMenu()
+      } catch (e : IllegalStateException) {
+        problem = e.message      // no tray at all here: kept, as where windows are not shown
+      }
+    }
+  }
+
+  // The size the system shows a tray's picture at, in pixels; a picture of another is fitted to it.
+  private val iconSize : int
+    get() => __jade.trayIconSize() as int
+
+  // The picture, made to fit a square of the size the system shows it at, its sides in proportion.
+  private fun fitted(picture : Image) : Image {
+    val side = iconSize
+    if (picture.width == side and picture.height == side) { return picture }
+    val most = Math.max(picture.width, picture.height)
+    val w = Math.max(1, Math.round(picture.width * side / most.toFloat()).toInt())
+    val h = Math.max(1, Math.round(picture.height * side / most.toFloat()).toInt())
+    val square = Image(side, side)
+    square.canvas().draw(picture.scaled(w, h), (side - w) / 2, (side - h) / 2)
+    return square
+  }
+
+  // Its picture.
+  var picture : Image
+    get() => currentPicture
+    set(value) {
+      currentPicture = value
+      if (number != 0) { __jade.traySet(number, fitted(value).pixels, iconSize, iconSize, currentTooltip) }
+      display?.changed()
+    }
+
+  // What shows when the pointer rests on it.
+  var tooltip : string
+    get() => currentTooltip
+    set(value) {
+      currentTooltip = value
+      if (number != 0) { __jade.traySet(number, null, 0, 0, value) }
+      display?.changed()
+    }
+
+  // What a right click shows. Each entry's `enabledFn` is asked again, and each CheckItem's tick
+  // looked at again, when the menu is set and after each choice from it; updateMenu() asks again
+  // at other times.
+  var menu : view List<MenuEntry>
+    get() => currentMenu
+    set(value) {
+      currentMenu = value
+      sendMenu()
+    }
+
+  // Whether the system shows it: false once closed, where windows are not shown, in a sandbox, and
+  // on a Linux desktop with no tray (GNOME without its AppIndicator extension).
+  val isShown : bool
+    get() => open and systemShows
+
+  // Why the system does not show it, where it has a tray and does not (no session bus on Linux, or
+  // a desktop with no tray); null where it shows it, and where it was never meant to (in a
+  // sandbox, or where windows are not shown).
+  var problem : string? = null
+    private set
+
+  // Whether close() has not been called.
+  val isOpen : bool
+    get() => open
+
+  // The notifications shown from it, the newest last.
+  val notifications : view List<TrayNotification>
+    get() => shown
+
+  // The menu given to the system again, each entry's state as it is now.
+  fun updateMenu() {
+    sendMenu()
+  }
+
+  private fun sendMenu() {
+    entries.clear()
+    val flat : List<any> = []
+    var next = 1
+    fun add(list : view List<MenuEntry>, parent : int) {
+      for (entry in list) {
+        val id = next
+        next += 1
+        entries[id] = entry
+        if (entry is MenuItem) {
+          flat.add([id, parent, 0, entry.label, entry.isEnabled, false])
+        } else if (entry is CheckItem) {
+          flat.add([id, parent, 1, entry.label, entry.enabled, entry.checked])
+        } else if (entry is Menu) {
+          flat.add([id, parent, 3, entry.label, true, false])
+          add(entry.entries, id)
+        } else {
+          flat.add([id, parent, 2, "", true, false])
+        }
+      }
+    }
+    add(currentMenu, 0)
+    if (number != 0) { __jade.trayMenu(number, flat) }
+  }
+
+  // Shows a notification from it: its title and message, and `onClick` run when the user clicks
+  // it. The notification is kept in `notifications`; where the system would not show it, its
+  // `problem` says why.
+  fun notify(title : string, message : string = "", onClick : (() -> unit)? = null) : TrayNotification {
+    if (!open) { throw IllegalStateException("the tray icon has been closed") }
+    val made = TrayNotification(this, title, message, onClick)
+    if (number != 0) {
+      try {
+        made.number = __jade.trayNotify(number, title, message) as int
+      } catch (e : IllegalStateException) {
+        made.problem = e.message   // the system did not take it: kept all the same
+      }
+    }
+    shown.add(made)
+    display?.changed()
+    return made
+  }
+
+  // Does what a click on the icon does.
+  fun click() {
+    if (open) { onClick?.invoke() }
+  }
+
+  // Chooses an entry of the menu as the user would: by its label, or a path of labels through
+  // its submenus ("Recent/notes.txt"). An IllegalArgumentException where there is none, or it
+  // cannot be chosen.
+  fun choose(path : string) {
+    val parts = path.split("/")
+    var list : view List<MenuEntry> = currentMenu
+    for (k in 0 ..< parts.size) {
+      val label = parts[k]
+      val found = list.firstOrNull {
+        (it is MenuItem and it.label == label) or (it is CheckItem and it.label == label) or (it is Menu and it.label == label)
+      }
+      if (found == null) { throw IllegalArgumentException("the tray icon's menu has no \"$path\"") }
+      if (found is Menu) {
+        if (k == parts.size - 1) { throw IllegalArgumentException("\"$path\" is a menu, not an entry to choose") }
+        list = found.entries
+      } else {
+        if (k != parts.size - 1) { throw IllegalArgumentException("the tray icon's menu has no \"$path\"") }
+        run(found)
+      }
+    }
+  }
+
+  // What choosing an entry does.
+  private fun run(entry : MenuEntry) {
+    if (entry is MenuItem) {
+      if (!entry.isEnabled) { throw IllegalArgumentException("\"${entry.label}\" cannot be chosen now") }
+      entry.onClick()
+    } else if (entry is CheckItem) {
+      if (!entry.enabled) { throw IllegalArgumentException("\"${entry.label}\" cannot be chosen now") }
+      entry.toggle()
+    }
+    if (open) { sendMenu() }
+  }
+
+  // What the user did, as the system tells it: kind 0 the icon clicked, 1 an entry of its menu
+  // chosen, 2 a notification clicked.
+  internal fun happened(kind : int, item : int) {
+    if (!open) { return }
+    if (kind == 0) {
+      click()
+    } else if (kind == 1) {
+      val entry = entries[item]
+      if (entry is MenuItem and !entry.isEnabled) { return }
+      if (entry != null) { run(entry) }
+    } else if (kind == 2) {
+      val notification = shown.lastOrNull { it.number == item }
+      notification?.click()
+    }
+  }
+
+  // Takes the icon away; the program no longer goes on for it.
+  override fun close() {
+    if (!open) { return }
+    open = false
+    if (number != 0) {
+      trayIcons.remove(number)
+      __jade.trayRemove(number)
+    }
+    val box = display
+    if (box != null) {
+      box.trays.remove(this)
+      box.changed()
+    }
+  }
+
+  fun toString() : string => "TrayIcon(\"$currentTooltip\")"
+}
+
+// A notification shown from a tray icon (TrayIcon.notify).
+class TrayNotification(val icon : TrayIcon, val title : string, val message : string, val onClick : (() -> unit)?) {
+  // The system's number for it; 0 where it was not the system's.
+  internal var number = 0
+  // Why the system did not show it, where it was meant to; null where it did, and where it was
+  // never meant to.
+  var problem : string? = null
+    internal set
+  // Whether it has been clicked.
+  var clicked = false
+    private set
+
+  // Does what a click on it does.
+  fun click() {
+    clicked = true
+    onClick?.invoke()
+  }
+
+  fun toString() : string => "TrayNotification(\"$title\", \"$message\")"
+}
+
+// The system's tray icons, by their numbers, for what the user does with them.
+internal val trayIcons : Map<int, TrayIcon> = {:}

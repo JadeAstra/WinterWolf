@@ -249,6 +249,30 @@ text, its colour runs, and its pictures. Once a window is shown it is the system
 BMP; a paste of the program's own copy gets it back whole, and another program's gets the colours
 and pictures of its HTML (`StyledText.fromHtml(html)`) and its picture.
 
+**The tray.** A `TrayIcon` is an icon in the system's tray, with a tooltip, a menu for a right
+click and notifications shown from it:
+
+```ww
+val icon = TrayIcon(Image.load("bell.png"), "Snips", [
+  MenuItem("Open") { window.show() },
+  CheckItem("Reminders", true) { on -> remindersOn = on },
+  Separator,
+  MenuItem("Quit") { exit(0) },
+]) { window.show() }                                   // a click on the icon
+icon.notify("Reminder", "Call the bank") { window.show() }   // run when the notification is clicked
+```
+
+On Windows it is in the notification area, and its notifications are balloons, which Windows 10
+and 11 show as toasts. On Linux it is a StatusNotifierItem with a `com.canonical.dbusmenu` menu,
+which KDE shows, and GNOME with its AppIndicator extension; its notifications are the desktop's
+(`org.freedesktop.Notifications`), shown on any desktop, tray or not. `picture`, `tooltip` and
+`menu` can be set again; the picture is fitted to the size the system shows it at. Where the
+system cannot show the icon, `isShown` is false and `problem` says why, and the program goes on
+as before. The program keeps running while an icon is open; `close()` takes it away. Where
+windows are not shown (a `HiddenWindowOpener`), the icon is not shown either, and in a sandbox it
+is kept on the sandbox's screen (`SandboxDisplay.trayIcons`, `notifications`). There a test does
+what the user would: `icon.click()`, `icon.choose("Recent/notes.txt")`, `notification.click()`.
+
 **File dialogs.** `Jade.fileDialog.open(title, filters) { path -> }`, `save(title,
 suggestedName, filters) { }` and `chooseDirectory(title) { }` return at once and give the path
 chosen, or null, to the lambda later. Before any window, and with hidden windows, the file

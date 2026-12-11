@@ -178,6 +178,52 @@ int buttonsOf(WPARAM wParam) {
     return bits;
 }
 
+// An icon of a picture (red, green, blue, alpha, rows top first): a window's, or a tray's. Null
+// for one too small for its size, or one Windows cannot make.
+HICON iconOf(const std::vector<uint8_t>& rgba, int width, int height) {
+    if (width <= 0 || height <= 0 || rgba.size() < static_cast<size_t>(width) * static_cast<size_t>(height) * 4) return nullptr;
+    BITMAPV5HEADER header = {};
+    header.bV5Size = sizeof header;
+    header.bV5Width = width;
+    header.bV5Height = -height;
+    header.bV5Planes = 1;
+    header.bV5BitCount = 32;
+    header.bV5Compression = BI_BITFIELDS;
+    header.bV5RedMask = 0x00FF0000;
+    header.bV5GreenMask = 0x0000FF00;
+    header.bV5BlueMask = 0x000000FF;
+    header.bV5AlphaMask = 0xFF000000;
+    uint8_t* bits = nullptr;
+    HDC screen = GetDC(nullptr);
+    HBITMAP color = CreateDIBSection(screen, reinterpret_cast<BITMAPINFO*>(&header), DIB_RGB_COLORS, reinterpret_cast<void**>(&bits), nullptr, 0);
+    ReleaseDC(nullptr, screen);
+    if (color == nullptr) return nullptr;
+    for (size_t i = 0; i < static_cast<size_t>(width) * static_cast<size_t>(height); i++) {
+        bits[i * 4] = rgba[i * 4 + 2];
+        bits[i * 4 + 1] = rgba[i * 4 + 1];
+        bits[i * 4 + 2] = rgba[i * 4];
+        bits[i * 4 + 3] = rgba[i * 4 + 3];
+    }
+    HBITMAP mask = CreateBitmap(width, height, 1, 1, nullptr);
+    ICONINFO info = {};
+    info.fIcon = TRUE;
+    info.hbmColor = color;
+    info.hbmMask = mask;
+    HICON made = CreateIconIndirect(&info);
+    DeleteObject(color);
+    DeleteObject(mask);
+    return made;
+}
+
+// Text into a fixed array of a Windows structure, cut to fit with its nought.
+template <size_t N>
+void copyWide(wchar_t (&to)[N], const std::string& text) {
+    const std::wstring wide = widen(text);
+    const size_t n = std::min(wide.size(), N - 1);
+    std::copy(wide.begin(), wide.begin() + static_cast<std::ptrdiff_t>(n), to);
+    to[n] = 0;
+}
+
 class WinPlatform;
 
 class WinWindow final : public PlatformWindow {
@@ -292,37 +338,7 @@ public:
     bool focused() const override { return GetFocus() == hwnd; }
 
     void setIcon(const std::vector<uint8_t>& rgba, int width, int height) override {
-        if (width <= 0 || height <= 0 || rgba.size() < static_cast<size_t>(width) * static_cast<size_t>(height) * 4) return;
-        BITMAPV5HEADER header = {};
-        header.bV5Size = sizeof header;
-        header.bV5Width = width;
-        header.bV5Height = -height;
-        header.bV5Planes = 1;
-        header.bV5BitCount = 32;
-        header.bV5Compression = BI_BITFIELDS;
-        header.bV5RedMask = 0x00FF0000;
-        header.bV5GreenMask = 0x0000FF00;
-        header.bV5BlueMask = 0x000000FF;
-        header.bV5AlphaMask = 0xFF000000;
-        uint8_t* bits = nullptr;
-        HDC screen = GetDC(nullptr);
-        HBITMAP color = CreateDIBSection(screen, reinterpret_cast<BITMAPINFO*>(&header), DIB_RGB_COLORS, reinterpret_cast<void**>(&bits), nullptr, 0);
-        ReleaseDC(nullptr, screen);
-        if (color == nullptr) return;
-        for (size_t i = 0; i < static_cast<size_t>(width) * static_cast<size_t>(height); i++) {
-            bits[i * 4] = rgba[i * 4 + 2];
-            bits[i * 4 + 1] = rgba[i * 4 + 1];
-            bits[i * 4 + 2] = rgba[i * 4];
-            bits[i * 4 + 3] = rgba[i * 4 + 3];
-        }
-        HBITMAP mask = CreateBitmap(width, height, 1, 1, nullptr);
-        ICONINFO info = {};
-        info.fIcon = TRUE;
-        info.hbmColor = color;
-        info.hbmMask = mask;
-        HICON made = CreateIconIndirect(&info);
-        DeleteObject(color);
-        DeleteObject(mask);
+        HICON made = iconOf(rgba, width, height);
         if (made == nullptr) return;
         SendMessageW(hwnd, WM_SETICON, ICON_BIG, reinterpret_cast<LPARAM>(made));
         SendMessageW(hwnd, WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(made));
@@ -405,6 +421,21 @@ public:
     int pixelFormat = 0;
     HDC currentDc = nullptr;
     std::map<HWND, WinWindow*> windows;
+    // The tray's icons (o-snips-tray), by number: the icon shown, its tooltip, its menu, and its
+    // last notification's number (what a click on the balloon says).
+    struct Tray {
+        HICON icon = nullptr;
+        std::string tooltip;
+        std::vector<TrayMenuItem> menu;
+        int notification = 0;
+    };
+    std::map<int, Tray> trays;
+    int nextTray = 1, nextNotification = 1;
+    // The message Explorer sends when it starts again: the icons put back.
+    UINT taskbarCreated = RegisterWindowMessageW(L"TaskbarCreated");
+    bool addTray(int id, const Tray& tray);
+    LRESULT helperMessage(UINT message, WPARAM wParam, LPARAM lParam);
+    void showTrayMenu(int id, int x, int y);
 
     bool start(std::string& error) {
         // opengl32.dll is delay-loaded (CMakeLists.txt): each of its functions is found the first
@@ -542,6 +573,13 @@ public:
 
     bool chooseFile(int kind, const std::string& title, const std::vector<std::pair<std::string, std::string>>& filters, const std::string& startDir,
                     const std::string& name, PlatformWindow* owner, std::string& path, std::string& error) override;
+
+    int trayCreate(const std::vector<uint8_t>& rgba, int width, int height, const std::string& tooltip, bool& shown, std::string& error) override;
+    void traySet(int tray, const std::vector<uint8_t>& rgba, int width, int height, const std::string& tooltip) override;
+    void trayMenu(int tray, const std::vector<TrayMenuItem>& menu) override;
+    int trayNotify(int tray, const std::string& title, const std::string& message, std::string& error) override;
+    void trayRemove(int tray) override;
+    int trayIconSize() override { return GetSystemMetricsForDpi(SM_CXSMICON, GetDpiForSystem()); }
 
     std::vector<std::string> clipboardTypes() override;
     bool readClipboard(const std::string& type, std::string& data) override;
@@ -789,6 +827,183 @@ void WinPlatform::writeClipboard(const std::vector<std::pair<std::string, std::s
     }
 }
 
+// ---- The tray (o-snips-tray) ----
+
+namespace {
+const UINT kTrayMessage = WM_APP + 17;  // what the shell sends the helper window of a tray icon
+
+NOTIFYICONDATAW trayData(HWND helper, int id) {
+    NOTIFYICONDATAW data = {};
+    data.cbSize = sizeof data;
+    data.hWnd = helper;
+    data.uID = static_cast<UINT>(id);
+    return data;
+}
+}  // namespace
+
+// Into the notification area, with version 4's messages (the icon's number in each, a left click
+// as NIN_SELECT, a right one as WM_CONTEXTMENU with where it was).
+bool WinPlatform::addTray(int id, const Tray& tray) {
+    NOTIFYICONDATAW data = trayData(helper, id);
+    data.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_SHOWTIP;
+    data.uCallbackMessage = kTrayMessage;
+    data.hIcon = tray.icon;
+    copyWide(data.szTip, tray.tooltip);
+    if (!Shell_NotifyIconW(NIM_ADD, &data)) return false;
+    data.uVersion = NOTIFYICON_VERSION_4;
+    Shell_NotifyIconW(NIM_SETVERSION, &data);
+    return true;
+}
+
+int WinPlatform::trayCreate(const std::vector<uint8_t>& rgba, int width, int height, const std::string& tooltip, bool& shown, std::string& error) {
+    Tray tray;
+    tray.icon = iconOf(rgba, width, height);
+    tray.tooltip = tooltip;
+    if (tray.icon == nullptr) {
+        error = "Windows cannot make an icon of the picture";
+        return 0;
+    }
+    // Taken out as the program ends, so that no icon is left behind until the pointer passes over it.
+    static const bool hooked = [] {
+        atexit([] {
+            if (thePlatform == nullptr) return;
+            for (auto& entry : thePlatform->trays) {
+                NOTIFYICONDATAW data = trayData(thePlatform->helper, entry.first);
+                Shell_NotifyIconW(NIM_DELETE, &data);
+            }
+        });
+        return true;
+    }();
+    (void)hooked;
+    const int id = nextTray++;
+    shown = addTray(id, tray);
+    trays[id] = tray;
+    return id;
+}
+
+void WinPlatform::traySet(int id, const std::vector<uint8_t>& rgba, int width, int height, const std::string& tooltip) {
+    auto found = trays.find(id);
+    if (found == trays.end()) return;
+    Tray& tray = found->second;
+    NOTIFYICONDATAW data = trayData(helper, id);
+    data.uFlags = NIF_TIP | NIF_SHOWTIP;
+    tray.tooltip = tooltip;
+    copyWide(data.szTip, tooltip);
+    HICON old = nullptr;
+    if (width > 0) {
+        if (HICON made = iconOf(rgba, width, height)) {
+            old = tray.icon;
+            tray.icon = made;
+            data.uFlags |= NIF_ICON;
+            data.hIcon = made;
+        }
+    }
+    Shell_NotifyIconW(NIM_MODIFY, &data);
+    if (old != nullptr) DestroyIcon(old);
+}
+
+void WinPlatform::trayMenu(int id, const std::vector<TrayMenuItem>& menu) {
+    auto found = trays.find(id);
+    if (found != trays.end()) found->second.menu = menu;
+}
+
+// A balloon from the icon, its picture the icon's: Windows 10 and 11 show it as a toast, and keep
+// it in the notification centre for a while.
+int WinPlatform::trayNotify(int id, const std::string& title, const std::string& message, std::string& error) {
+    auto found = trays.find(id);
+    if (found == trays.end()) {
+        error = "the tray icon has been closed";
+        return 0;
+    }
+    NOTIFYICONDATAW data = trayData(helper, id);
+    data.uFlags = NIF_INFO;
+    copyWide(data.szInfoTitle, title);
+    copyWide(data.szInfo, message.empty() ? std::string(" ") : message);
+    data.dwInfoFlags = NIIF_USER | NIIF_LARGE_ICON;
+    data.hBalloonIcon = found->second.icon;
+    if (!Shell_NotifyIconW(NIM_MODIFY, &data)) {
+        // Some shells take no picture of the program's own for a balloon: the system's instead.
+        data.dwInfoFlags = NIIF_INFO;
+        data.hBalloonIcon = nullptr;
+        if (!Shell_NotifyIconW(NIM_MODIFY, &data)) {
+            error = "Windows did not take the notification (error " + std::to_string(GetLastError()) + ")";
+            return 0;
+        }
+    }
+    found->second.notification = nextNotification++;
+    return found->second.notification;
+}
+
+void WinPlatform::trayRemove(int id) {
+    auto found = trays.find(id);
+    if (found == trays.end()) return;
+    NOTIFYICONDATAW data = trayData(helper, id);
+    Shell_NotifyIconW(NIM_DELETE, &data);
+    if (found->second.icon != nullptr) DestroyIcon(found->second.icon);
+    trays.erase(found);
+}
+
+// The icon's menu at (x, y) on the screen, made from its entries each time, the helper window in
+// front so that a click elsewhere closes it; what was chosen told to the program.
+void WinPlatform::showTrayMenu(int id, int x, int y) {
+    auto found = trays.find(id);
+    if (found == trays.end() || found->second.menu.empty()) return;
+    const std::vector<TrayMenuItem> entries = found->second.menu;
+    std::map<int, HMENU> menus;
+    HMENU top = CreatePopupMenu();
+    menus[0] = top;
+    for (const TrayMenuItem& entry : entries) {
+        auto in = menus.find(entry.parent);
+        if (in == menus.end()) continue;
+        const std::wstring label = widen(entry.label);
+        UINT flags = entry.enabled ? MF_ENABLED : MF_GRAYED;
+        if (entry.kind == 2) {
+            AppendMenuW(in->second, MF_SEPARATOR, 0, nullptr);
+        } else if (entry.kind == 3) {
+            HMENU sub = CreatePopupMenu();
+            menus[entry.id] = sub;
+            AppendMenuW(in->second, flags | MF_POPUP, reinterpret_cast<UINT_PTR>(sub), label.c_str());
+        } else {
+            if (entry.kind == 1 && entry.checked) flags |= MF_CHECKED;
+            AppendMenuW(in->second, flags | MF_STRING, static_cast<UINT_PTR>(entry.id), label.c_str());
+        }
+    }
+    SetForegroundWindow(helper);
+    const UINT align = GetSystemMetrics(SM_MENUDROPALIGNMENT) != 0 ? TPM_RIGHTALIGN : TPM_LEFTALIGN;
+    const int chosen = static_cast<int>(TrackPopupMenuEx(top, align | TPM_BOTTOMALIGN | TPM_RIGHTBUTTON | TPM_RETURNCMD | TPM_NONOTIFY, x, y, helper, nullptr));
+    PostMessageW(helper, WM_NULL, 0, 0);
+    DestroyMenu(top);  // and the submenus in it
+    if (chosen > 0 && onTray) onTray(id, 1, chosen);
+}
+
+// What the helper window is sent: the tray's messages, and Explorer starting again.
+LRESULT WinPlatform::helperMessage(UINT message, WPARAM wParam, LPARAM lParam) {
+    if (message == kTrayMessage) {
+        const int id = HIWORD(lParam);
+        switch (LOWORD(lParam)) {
+            case NIN_SELECT:
+            case NIN_KEYSELECT:
+                if (trays.count(id) != 0 && onTray) onTray(id, 0, 0);
+                return 0;
+            case WM_CONTEXTMENU:
+                showTrayMenu(id, GET_X_LPARAM(wParam), GET_Y_LPARAM(wParam));
+                return 0;
+            case NIN_BALLOONUSERCLICK: {
+                auto found = trays.find(id);
+                if (found != trays.end() && onTray) onTray(id, 2, found->second.notification);
+                return 0;
+            }
+            default:
+                return 0;
+        }
+    }
+    if (message == taskbarCreated && taskbarCreated != 0) {
+        for (auto& [id, tray] : trays) addTray(id, tray);
+        return 0;
+    }
+    return DefWindowProcW(helper, message, wParam, lParam);
+}
+
 // The system's file dialog (IFileOpenDialog, IFileSaveDialog), on this thread: COM is set up
 // for it here, as the thread may be any (M8).
 bool WinPlatform::chooseFile(int kind, const std::string& title, const std::vector<std::pair<std::string, std::string>>& filters, const std::string& startDir,
@@ -873,6 +1088,7 @@ bool WinPlatform::chooseFile(int kind, const std::string& title, const std::vect
 
 LRESULT CALLBACK WinPlatform::windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) {
     if (thePlatform != nullptr) {
+        if (hwnd == thePlatform->helper) return thePlatform->helperMessage(message, wParam, lParam);
         auto found = thePlatform->windows.find(hwnd);
         if (found != thePlatform->windows.end()) return found->second->handle(message, wParam, lParam);
     }

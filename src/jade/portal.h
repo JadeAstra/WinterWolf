@@ -12,6 +12,8 @@
 #include <utility>
 #include <vector>
 
+#include "platform.h"
+
 namespace ww::jade::portal {
 
 // org.freedesktop.appearance's color-scheme: 1 dark, 2 light, 0 no preference; -1 where it
@@ -35,5 +37,21 @@ void watchAppearance(std::function<void()> changed);
 // it is in front of, as the portal names one ("wayland:<handle>"), or empty.
 bool chooseFile(int kind, const std::string& title, const std::vector<std::pair<std::string, std::string>>& filters, const std::string& startDir,
                 const std::string& name, const std::string& parent, std::string& path, std::string& error);
+
+// ---- The tray and notifications (o-snips-tray), as Platform's tray calls have them ----
+// A tray icon is a StatusNotifierItem (KDE's, which GNOME shows with its AppIndicator extension)
+// with a com.canonical.dbusmenu for its menu, served on a connection and a thread of its own; a
+// notification is the desktop's (org.freedesktop.Notifications). What the user does goes to
+// `events` on that thread: kind 0 the icon clicked, 1 an entry of its menu chosen, 2 a
+// notification clicked. trayStart is called before the rest (again, it gives what it gave):
+// false with `error` where there is no session bus.
+bool trayStart(std::function<void(int tray, int kind, int item)> events, std::string& error);
+// An icon, its number; `shown` whether the desktop has a tray (a StatusNotifierWatcher) now.
+int trayAdd(const std::vector<uint8_t>& rgba, int width, int height, const std::string& tooltip, bool& shown);
+void traySet(int tray, const std::vector<uint8_t>& rgba, int width, int height, const std::string& tooltip);
+void trayMenu(int tray, const std::vector<TrayMenuItem>& menu);
+void trayRemove(int tray);
+// A notification with the icon's picture, its number (what a click on it says).
+int notify(int tray, const std::string& title, const std::string& message);
 
 }  // namespace ww::jade::portal

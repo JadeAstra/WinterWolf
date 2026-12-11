@@ -1,0 +1,76 @@
+// A tray icon, its menu and notifications (o-snips-tray): where windows are not shown it is not
+// shown either, and a test clicks it and chooses from its menu as the user would; in a sandbox it
+// is kept on the sandbox's screen. (The system's tray itself is checked by hand.)
+import Jade.*
+
+Jade.windowOpener = HiddenWindowOpener()
+val said : List<string> = []
+var remind = true
+val icon = TrayIcon(Image(16, 16, Color.red), "Snips", [
+  MenuItem("Open") { said.add("open") },
+  CheckItem("Remind me", remind) { on -> remind = on; said.add("remind $on") },
+  Separator,
+  Menu("Recent", [MenuItem("notes.txt") { said.add("notes") }, Menu("Older", [MenuItem("old.txt") { said.add("old") }])]),
+  MenuItem("Save", enabledFn = { said.size > 2 }) { said.add("save") },
+  MenuItem("Quit", false) { said.add("quit") },
+]) { said.add("clicked") }
+println(icon, icon.isOpen, icon.isShown, icon.tooltip, icon.picture.width)   // expect: TrayIcon("Snips") true false Snips 16
+
+// A click, and each kind of entry chosen.
+icon.click()
+icon.choose("Open")
+icon.choose("Remind me")
+icon.choose("Remind me")
+icon.choose("Recent/notes.txt")
+icon.choose("Recent/Older/old.txt")
+icon.choose("Save")
+println(said)   // expect: ["clicked", "open", "remind false", "remind true", "notes", "old", "save"]
+println(remind) // expect: true
+
+// What cannot be chosen.
+for (path in ["Quit", "Recent", "Nothing", "Open/More", "Recent/Older/new.txt"]) {
+  try {
+    icon.choose(path)
+  } catch (e : IllegalArgumentException) {
+    println(e.message)
+  }
+}
+// expect: "Quit" cannot be chosen now
+// expect: "Recent" is a menu, not an entry to choose
+// expect: the tray icon's menu has no "Nothing"
+// expect: the tray icon's menu has no "Open/More"
+// expect: the tray icon's menu has no "Recent/Older/new.txt"
+
+// Its picture, tooltip and menu changed.
+icon.picture = Image(32, 20, Color.blue)
+icon.tooltip = "Snips: 2 reminders"
+icon.menu = [MenuItem("Only") { said.add("only") }]
+icon.choose("Only")
+println(icon.picture.width, icon.tooltip, said.last())   // expect: 32 Snips: 2 reminders only
+
+// Notifications, kept, and clicked as the user would.
+val first = icon.notify("Reminder", "Call the bank") { said.add("to the bank") }
+val second = icon.notify("No message")
+println(icon.notifications, first.clicked)   // expect: [TrayNotification("Reminder", "Call the bank"), TrayNotification("No message", "")] false
+first.click()
+second.click()
+println(said.last(), first.clicked, second.clicked, second.icon === icon)   // expect: to the bank true true true
+
+// Closed: gone, clicks do nothing, and no more notifications.
+icon.close()
+icon.close()
+icon.click()
+println(icon.isOpen, said.last())   // expect: false to the bank
+try { icon.notify("late") } catch (e : IllegalStateException) { println(e.message) }   // expect: the tray icon has been closed
+
+// In a sandbox: kept on its screen, and taken off it when closed.
+Sandbox.run {
+  val display = SandboxDisplay.current()!!
+  val inside = TrayIcon(Image(8, 8), "Inside", [MenuItem("Hello") { println("hello from the sandbox") }])
+  println(display.trayIcons, inside.isShown)   // expect: [TrayIcon("Inside")] false
+  inside.choose("Hello")                       // expect: hello from the sandbox
+  inside.notify("Done", "All of it")
+  println(display.notifications)               // expect: [TrayNotification("Done", "All of it")]
+  inside.close()
+  println(display.trayIcons, display.notifications)   // expect: [] []
+}

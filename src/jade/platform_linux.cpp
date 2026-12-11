@@ -31,6 +31,7 @@
 #include <cerrno>
 #include <thread>
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -569,6 +570,10 @@ public:
     zxdg_exporter_v2* exporter = nullptr;
     std::mutex handlesMutex;           // the windows' exportHandle, which a dialog's thread reads
     std::atomic<bool> appearanceChanged{false};  // the desktop made light or dark (portal::watchAppearance's thread)
+    // What the user did with the tray, from portal's tray thread: told on the pumping thread.
+    std::mutex trayEventsMutex;
+    std::vector<std::array<int, 3>> trayEvents;
+    std::atomic<bool> trayWaiting{false};
     zwp_pointer_constraints_v1* constraints = nullptr;
     zwp_relative_pointer_manager_v1* relativePointers = nullptr;
     zwp_relative_pointer_v1* relativePointer = nullptr;
@@ -688,6 +693,34 @@ public:
         }
         return portal::chooseFile(kind, title, filters, startDir, name, parent, path, error);
     }
+
+    // The tray: portal's StatusNotifierItem and notifications (o-snips-tray).
+    int trayCreate(const std::vector<uint8_t>& rgba, int width, int height, const std::string& tooltip, bool& shown, std::string& error) override {
+        if (!portal::trayStart(
+                [this](int tray, int kind, int item) {
+                    {
+                        std::lock_guard<std::mutex> hold(trayEventsMutex);
+                        trayEvents.push_back({tray, kind, item});
+                    }
+                    trayWaiting.store(true);
+                    wake();
+                },
+                error))
+            return 0;
+        return portal::trayAdd(rgba, width, height, tooltip, shown);
+    }
+    void traySet(int tray, const std::vector<uint8_t>& rgba, int width, int height, const std::string& tooltip) override {
+        portal::traySet(tray, rgba, width, height, tooltip);
+    }
+    void trayMenu(int tray, const std::vector<TrayMenuItem>& menu) override { portal::trayMenu(tray, menu); }
+    int trayNotify(int tray, const std::string& title, const std::string& message, std::string& error) override {
+        const int number = portal::notify(tray, title, message);
+        if (number == 0) error = "no notification: the tray has no connection to the desktop";
+        return number;
+    }
+    void trayRemove(int tray) override { portal::trayRemove(tray); }
+    // As KDE and GNOME draw a tray's icons: 22 to 24 units.
+    int trayIconSize() override { return 24 * static_cast<int>(std::max(1.0, screenScale())); }
     std::vector<std::string> clipboardTypes() override;
     bool readClipboard(const std::string& type, std::string& data) override;
     void writeClipboard(const std::vector<std::pair<std::string, std::string>>& items) override;
@@ -1541,6 +1574,15 @@ void LinuxPlatform::pump() {
         WW_TRACE("appearance: telling the program (%s)", onAppearanceChanged ? "listening" : "nobody listening");
         if (onAppearanceChanged) onAppearanceChanged();
     }
+    if (trayWaiting.exchange(false)) {
+        std::vector<std::array<int, 3>> happened;
+        {
+            std::lock_guard<std::mutex> hold(trayEventsMutex);
+            happened.swap(trayEvents);
+        }
+        for (const auto& [tray, kind, item] : happened)
+            if (onTray) onTray(tray, kind, item);
+    }
     // Each window's newest configure, once all waiting are read (a copy of the list: drawing
     // may open or close windows).
     const std::vector<LinuxWindow*> now = windows;
@@ -1561,7 +1603,7 @@ void LinuxPlatform::wait(int64_t millis) {
     struct Out {
         ~Out() { at("the program (between events)"); }
     } out;
-    if (!posted.empty() || appearanceChanged.load()) return;
+    if (!posted.empty() || appearanceChanged.load() || trayWaiting.load()) return;
     for (LinuxWindow* w : windows)
         if (w->configurePending) return;
     if (wl_display_prepare_read(display) != 0) return;  // events read already, for the pump
