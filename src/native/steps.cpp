@@ -717,6 +717,24 @@ STENCIL(isnull) {
     i9 = (*slotAt(base)).kind == kKindNull;
     NEXT;
 }
+// A char against a constant one (0.9.50297, strings' read's `t[i] == " "`, Snippy's lexer's `c >= 'a'`): the flag = slot ww_slot holds a char
+// that is ww_slot2 (= l < e <= g > G >=) the char ww_ki; anything else the VM's.
+// Two chars compared (0.9.50297, Snippy's lexer's `c == f.quote`): the flag = the char in slot ww_slot is ww_ki (= l e g G) the char in slot
+// ww_slot2; anything but two chars the VM's.
+STENCIL(eqchs) {
+    const Slot& a = *slotAt(base);
+    const Slot& b = *slot2At(base);
+    if (a.kind != kKindChar || b.kind != kKindChar) EXIT;
+    i9 = ww_ki == 'l' ? a.i < b.i : ww_ki == 'e' ? a.i <= b.i : ww_ki == 'g' ? a.i > b.i : ww_ki == 'G' ? a.i >= b.i : a.i == b.i;
+    NEXT;
+}
+STENCIL(eqchk) {
+    const Slot& v = *slotAt(base);
+    if (v.kind != kKindChar) EXIT;
+    const int64_t c = v.i;
+    i9 = ww_slot2 == 'l' ? c < ww_ki : ww_slot2 == 'e' ? c <= ww_ki : ww_slot2 == 'g' ? c > ww_ki : ww_slot2 == 'G' ? c >= ww_ki : c == ww_ki;
+    NEXT;
+}
 // IDENTICAL of two objects (2026-12-03, toww's `prev.succ !== op`): the flag = the very same object, or both null;
 // a string, a value in its box (the same by their fields) or anything but an object or null the VM's.
 STENCIL(sameobj) {
@@ -3070,6 +3088,34 @@ STENCIL(getpv) {
     std::memcpy(&(*slot2At(base)), at, sizeof(Slot));
     NEXT;
 }
+// A narrow field (a char, a byte, a storage width: G20) copied to slot ww_slot2 as the VM's narrowRead reads it (0.9.50297: Snippy's
+// lexer's `c == f.quote`, a char field, which every other step left to the VM): the place's cache (ww_ki) holding the object's class's
+// shape with the top bit set (VM::narrowEntry), its payload's place and what it keeps; an object of another class, or another core's, the VM's.
+STENCIL(getpn) {
+    const Slot& s = *slotAt(base);
+    if (s.kind != kKindObj || s.p[kObjType] != kTypeInstance) EXIT;
+    const uint64_t seen = *reinterpret_cast<const volatile uint64_t*>(ww_ki);
+    if ((seen >> 63) == 0 || static_cast<uint32_t>(seen >> 32) != (word<uint32_t>(s.p + kInstShape) | 0x80000000u)) EXIT;
+    if (s.p[kObjCore] != 0 && s.p[kObjCore] != ctxCore(base)) EXIT;
+    const uint8_t* const at = s.p + ((seen >> 16) & 0xFFFF);
+    switch (seen & 7) {  // (Narrow's order: None, Byte, Char, Int16, Int32, Uint16, Uint32, Float32)
+        case 1: storeSlot2At(base, kKindByte, *at); break;
+        case 2: storeSlot2At(base, kKindChar, word<uint32_t>(at)); break;
+        case 3: storeSlot2At(base, kKindInt, static_cast<uint64_t>(static_cast<int64_t>(word<int16_t>(at)))); break;
+        case 4: storeSlot2At(base, kKindInt, static_cast<uint64_t>(static_cast<int64_t>(word<int32_t>(at)))); break;
+        case 5: storeSlot2At(base, kKindInt, word<uint16_t>(at)); break;
+        case 6: storeSlot2At(base, kKindInt, word<uint32_t>(at)); break;
+        case 7: {
+            const double d = word<float>(at);
+            uint64_t bits;
+            std::memcpy(&bits, &d, 8);
+            storeSlot2At(base, kKindFloat, bits);
+            break;
+        }
+        default: EXIT;
+    }
+    NEXT;
+}
 
 // ---- A for over a list ----
 
@@ -3316,6 +3362,11 @@ STENCIL(setobj) {
 }
 STENCIL(settrue) {
     storeSlotAt(base, kKindBool, 1);
+    NEXT;
+}
+// Slot ww_slot = the char ww_ki (0.9.50297: Snippy's lexer's peekChar, `... : '\0'`, a char constant the VM's before).
+STENCIL(setch) {
+    storeSlotAt(base, kKindChar, static_cast<uint64_t>(ww_ki));
     NEXT;
 }
 STENCIL(setfalse) {

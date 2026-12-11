@@ -1,0 +1,176 @@
+// Text made in native code (0.9.50297, the strings benchmark's ways out): a string's built-in methods (`t.split(" ")`, `t.indexOf(..)`),
+// `a + b` of text, a string constant, "${..}" (BUILD_STRING), a slice `t[a..<b]` and `t[a..b]`, a string's character by an int and
+// it compared with a constant, an untyped `[]` and a list's sort, indexOf and contains, each in a loop long enough for native code;
+// late in each loop something native code leaves to the VM (an object with a toString, a slice past the end, a list with an object
+// in it, a frozen list), the VM's answer each time. Every answer is what `ww --interpret` gives.
+
+class Named(val name : string) {
+  fun toString() => "<$name>"
+}
+
+class Rank(val n : int) {}
+
+val texts = ["the quick brown fox", "jumps over the lazy dog", "a b c", "", "é and 😀 here"]
+
+fun methods(n : int) : string {
+  var parts = 0
+  var found = 0
+  var starts = 0
+  var upper = 0
+  for (i in 0 ..< n) {
+    val t = texts[i % texts.size]
+    for (w in t.split(" ")) { parts += w.size }
+    found += t.indexOf("o")
+    if (t.startsWith("the")) { starts += 1 }
+    upper += t.upper().size
+  }
+  return "$parts $found $starts $upper"
+}
+
+fun joins(n : int) : string {
+  var total = 0
+  var last = ""
+  val extras : List<any?> = [1, 2.5, true, 'x', null, "s"]
+  for (i in 0 ..< n) {
+    val t = texts[i % texts.size]
+    val e = if (i < n - 3) { extras[i % extras.size] } else { Named("n$i") }
+    val a = t + "/" + i
+    val b = "#" + t
+    val c = t + e
+    val d = "${t}:${i}:${e}:${a.size}"
+    total += a.size + b.size + c.size + d.size
+    last = d
+  }
+  return "$total $last"
+}
+
+fun slices(n : int) : string {
+  var total = 0
+  var last = ""
+  var failed = 0
+  for (i in 0 ..< n) {
+    val t = texts[i % texts.size] + "0123456789"
+    val from = i % 4
+    val to = if (i == n - 2) { t.size + 3 } else { from + 5 }
+    try {
+      val s = t[from ..< to]
+      val u = t[from .. to - 1]
+      total += s.size + u.size
+      last = s + "|" + u + "."
+    } catch (e) {
+      failed += 1
+    }
+  }
+  return "$total $failed $last"
+}
+
+fun characters(n : int) : string {
+  var spaces = 0
+  var exes = 0
+  var seen = 0
+  for (i in 0 ..< n) {
+    val t = texts[i % texts.size]
+    var j = 0
+    while (j < t.size) {
+      if (t[j] == " ") { spaces += 1 }
+      if (t[j] == 'x') { exes += 1 }
+      if (t[j] == "😀") { seen += 1 }
+      j += 1
+    }
+  }
+  return "$spaces $exes $seen"
+}
+
+fun sorting(n : int) : string {
+  var total = 0
+  var firsts = ""
+  for (r in 0 ..< n) {
+    var words = []
+    for (t in texts) { for (w in t.split(" ")) { words.add(w) } }
+    if (r == n - 2) { words.add(7) }
+    try { words.sort() } catch (e) { firsts = firsts + "!" + e.message + "!" }
+    total += words.indexOf("lazy") + (if (words.contains("fox")) { 1 } else { 0 })
+    if (r % 100 == 0 or r >= n - 2) { firsts = firsts + "${words[0]}," }
+  }
+  return "$total $firsts"
+}
+
+fun ranks(n : int) : string {
+  var total = 0
+  for (r in 0 ..< n) {
+    val made = [Rank(r % 7), Rank(3), Rank(11)]
+    total += made.indexOf(made[2]) + (if (made.contains(made[1])) { 1 } else { 0 })
+    val nums = [r % 5, 3, 9, 1]
+    nums.sort()
+    total += nums[0] + nums[3]
+  }
+  return "$total"
+}
+
+fun frozenSort(n : int) : string {
+  var failed = 0
+  var total = 0
+  for (r in 0 ..< n) {
+    val words = ["b", "a", "c"]
+    val held : any = if (r == n - 1) { words.frozen() } else { words }
+    try {
+      val list = held as open List<string>
+      list.sort()
+      total += list.indexOf("c")
+    } catch (e) {
+      failed += 1
+    }
+  }
+  return "$total $failed"
+}
+
+fun mixed(n : int) : string {
+  var total = 0
+  for (r in 0 ..< n) {
+    var items = []
+    items.add("one")
+    items.add(if (r == n - 1) { 5 } else { "two" })
+    val first = items[0]
+    total += "$first".size
+    if (items.contains("two")) { total += 1 }
+  }
+  return "$total"
+}
+
+// A string's chars ordered against constants, against another slot's char, and their codes (Snippy's lexer's
+// `c >= 'a' and c <= 'z'`, `c == f.quote`, `c.code >= 0x80`); a char's other property, and a string's size read off a field.
+class Quoted(val quote : char, val text : string)
+fun charKinds(q : Quoted) : string {
+  var lo = 0
+  var up = 0
+  var dig = 0
+  var other = 0
+  var hi = 0
+  var quotes = 0
+  var named = ""
+  var i = 0
+  while (i < q.text.size) {
+    val c = q.text[i]
+    if (c >= 'a' and c <= 'z') { lo += 1 } else if (c >= 'A' and c <= 'Z') { up += 1 } else if (c > '/' and c < ':') { dig += 1 } else { other += 1 }
+    if (c.code >= 0x80) { hi += 1 }
+    if (c == q.quote) { quotes += 1 }
+    if (i == 5) { named = c.toString() }
+    i += 1
+  }
+  return "$lo $up $dig $other $hi $quotes $named"
+}
+fun chars(n : int) : string {
+  var r = ""
+  val q = Quoted('"', "\"Hello World 2026 é😀 \"quoted\" zZ09/:@[`{")
+  for k in 0 ..< n { r = charKinds(q) }
+  return r
+}
+println(methods(3000))                 // expect: 28200 9000 600 35400
+println(joins(3000))                   // expect: 197610 é and 😀 here:2999:<n2999>:17
+println(slices(3000))                  // expect: 29990 1 nd 😀 |nd 😀 .
+println(characters(3000))              // expect: 7200 600 600
+println(sorting(1500))                 // expect: 16497 ,,,,,,,,,,,,,,,!cannot compare int and string while sorting!the,,
+println(ranks(3000))                   // expect: 38400
+println(frozenSort(3000))              // expect: 5998 1
+println(mixed(3000))                   // expect: 11999
+println(chars(3000))                   // expect: 15 3 6 16 2 3 o

@@ -809,6 +809,21 @@ STEP(isnull) {
     e.set(E, kFlag);
     return true;
 }
+// A char against a constant one (0.9.50297, strings' read's `t[i] == " "`, Snippy's lexer's `c >= 'a'`): the flag = slot ww_slot holds a
+// char that is ww_slot2 (= l e g G) the char ww_ki; anything but a char the C++ step's, which leaves.
+STEP(eqchk) {
+    const int slow = e.label();
+    e.cmpByteImm(slotAt(st.slot), Lay::kKindChar);
+    e.jump(NE, local(slow));
+    e.load(kScratch, slotAt(st.slot, 8));
+    e.alu32(Enc::Xor, kFlag, kFlag);
+    cmpK(e, kScratch, st.ki);
+    e.set(st.slot2 == 'l' ? L : st.slot2 == 'e' ? LE : st.slot2 == 'g' ? G : st.slot2 == 'G' ? GE : E, kFlag);
+    e.jump(next());
+    e.bind(slow);
+    callStep(e, st, p);
+    return true;
+}
 // IDENTICAL of two objects: the flag = the very same object, or both null; a string, a value in its box, anything
 // else the VM's (as steps.cpp's sameobj).
 STEP(sameobj) {
@@ -3736,7 +3751,7 @@ constexpr Family kFamilies[] = {
     {"chkdivi", chkdivi}, {"chkf", chkf}, {"chkgek", chkgek}, {"chki", chki}, {"chkint", chkint}, {"chkle", chkle}, {"chklist", chklist}, {"chkshift", chkshift},
     {"clsflag", clsflag}, {"clsis", clsis}, {"cmpstr", cmpstr}, {"cmpstrk", cmpstrk}, {"copyslot", copyslot}, {"count", count}, {"ctxk", ctxk}, {"ctxlf", ctxlf}, {"ctxli", ctxli},
     {"ctxsf", ctxsf}, {"ctxsi", ctxsi}, {"cvtfi", cvtfi}, {"cvtif", cvtif}, {"deci", deci}, {"divf", divf},
-    {"divfk", divfk}, {"divfkr", divfkr}, {"divi", divi}, {"divik", divik}, {"dstb", dstb}, {"dstf", dstf}, {"dsti", dsti}, {"eqff", eqff}, {"eqfk", eqfk},
+    {"divfk", divfk}, {"divfkr", divfkr}, {"divi", divi}, {"divik", divik}, {"dstb", dstb}, {"dstf", dstf}, {"dsti", dsti}, {"eqchk", eqchk}, {"eqff", eqff}, {"eqfk", eqfk},
     {"eqii", eqii}, {"eqik", eqik}, {"fitsv", fitsv}, {"floori", floori}, {"geff", geff}, {"gefk", gefk}, {"geii", geii}, {"geik", geik},
     {"getg", getg}, {"getpf", getpf}, {"getpi", getpi}, {"getpv", getpv}, {"gtff", gtff}, {"gtfk", gtfk},
     {"gtii", gtii}, {"gtik", gtik}, {"hashstr", hashstr}, {"hgetpf", hgetpf}, {"hgetpi", hgetpi}, {"hgetpv", hgetpv}, {"hidxbool", hidxbool},

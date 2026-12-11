@@ -1943,6 +1943,11 @@ STEP(hidxv) {
     e.storeQ(slotAt(e, st.slot2, 0, 16), kF1);
     return true;
 }
+// A char against a constant one (steps_x64.cpp's eqchk): the C++ step's here.
+STEP(eqchk) {
+    callStep(e, st, p);
+    return true;
+}
 // Part 11.4's strings compared (steps_x64.cpp's cmpstr, cmpstrk): the C++ steps' here.
 STEP(cmpstrk) {
     callStep(e, st, p);
@@ -3177,7 +3182,7 @@ constexpr Family kFamilies[] = {
     {"chkdivi", chkdivi}, {"chkf", chkf}, {"chkgek", chkgek}, {"chki", chki}, {"chkint", chkint}, {"chkle", chkle}, {"chklist", chklist}, {"chkshift", chkshift},
     {"clsflag", clsflag}, {"clsis", clsis}, {"cmpstr", cmpstr}, {"cmpstrk", cmpstrk}, {"copyslot", copyslot}, {"count", count}, {"ctxk", ctxk}, {"ctxlf", ctxlf}, {"ctxli", ctxli},
     {"ctxsf", ctxsf}, {"ctxsi", ctxsi}, {"cvtfi", cvtfi}, {"cvtif", cvtif}, {"deci", deci}, {"divf", divf},
-    {"divfk", divfk}, {"divfkr", divfkr}, {"divi", divi}, {"divik", divik}, {"eqff", eqff}, {"eqfk", eqfk},
+    {"divfk", divfk}, {"divfkr", divfkr}, {"divi", divi}, {"divik", divik}, {"eqchk", eqchk}, {"eqff", eqff}, {"eqfk", eqfk},
     {"eqii", eqii}, {"eqik", eqik}, {"fitsv", fitsv}, {"floori", floori}, {"geff", geff}, {"gefk", gefk}, {"geii", geii},
     {"geik", geik}, {"getg", getg}, {"getpf", getpf}, {"getpi", getpi}, {"getpv", getpv}, {"gtff", gtff},
     {"gtfk", gtfk}, {"gtii", gtii}, {"gtik", gtik}, {"hashstr", hashstr}, {"hgetpf", hgetpf}, {"hgetpi", hgetpi}, {"hgetpv", hgetpv},

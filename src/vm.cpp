@@ -1105,6 +1105,8 @@ void VM::defineNative(const std::string& name, int minArgs, int maxArgs, NativeF
 
 void VM::defineMethod(BuiltinType type, const std::string& name, int minArgs, int maxArgs, NativeMethodFn fn) {
     methods_[static_cast<int>(type)][intern(name)] = NativeMethod{name, minArgs, maxArgs, fn, {}};
+    static_assert(static_cast<int>(BuiltinType::String) == native::kBuiltinString && static_cast<int>(BuiltinType::List) == native::kBuiltinList);
+    native::noteBuiltinMethod(static_cast<int>(type), name);  // (for a region: a call on a string that reaches C++ alone, 0.9.50297)
 }
 
 bool VM::builtinArity(const std::string& name, int& minArgs, int& maxArgs) const {
@@ -8165,9 +8167,13 @@ private:
             std::vector<std::vector<FunctionProto::NativeRegion>> made(current_.size());
             {
                 native::CodeBatch batch;
-                for (size_t k = 0; k < current_.size(); k++) made[k] = makeBuild(*current_[k]);
+                // (The program ending, the rest of the batch not made, 0.9.50297: stop(), at its exit, waits for the builds under way, and a
+                // batch is up to sixteen; each short program waited at its end for regions it would never run, ww build --exe of a Snippy
+                // program the longer for each of its regions made larger.)
+                for (size_t k = 0; k < current_.size() && !stopping_.load(std::memory_order_relaxed); k++) made[k] = makeBuild(*current_[k]);
             }
-            for (size_t k = 0; k < current_.size(); k++) publishBuild(*current_[k], made[k]);
+            if (!stopping_.load(std::memory_order_relaxed))
+                for (size_t k = 0; k < current_.size(); k++) publishBuild(*current_[k], made[k]);
             hold.lock();
             for (const auto& b : current_) {
                 b->done = true;
@@ -8182,7 +8188,7 @@ private:
     std::deque<std::shared_ptr<Build>> queue_;
     std::vector<std::shared_ptr<Build>> current_;  // the builds under way, made in one batch
     bool started_ = false;
-    bool stopping_ = false;
+    std::atomic<bool> stopping_{false};  // (read by the worker between builds, without the lock)
 };
 }  // namespace
 
@@ -8773,6 +8779,154 @@ bool VM::callNativeForRegion(void* vm, const void* call, void* base) noexcept {
     const auto& c = *static_cast<const native::NativeStaticCall*>(call);
     Value* const slots = static_cast<Value*>(base);
     const Value& receiver = slots[c.receiver];
+    if (c.textOp != 0) {
+        // (Text made as the VM makes it, 0.9.50297: R_ADD's join, BUILD_STRING, RANGE's slice. No part an object but a string, so no
+        // toString, no class's operator; where the VM is to make it, false, and it does, as it would have.)
+        if (self.coreId_ != 0) return false;
+        Value parts[native::kNativeCallArgs];
+        const Value* const constants = static_cast<const Value*>(c.constants);
+        for (int k = 0; k < c.argc; k++) {
+            parts[k] = (c.flags & (1 << k)) != 0 ? constants[c.x[k]] : slots[c.x[k]];
+            const Value& p = parts[k];
+            if (p.kind == ValueKind::Ref || p.kind == ValueKind::Small || p.kind == ValueKind::Undefined) return false;
+            if (p.kind == ValueKind::Obj && !p.isString()) return false;
+            if (p.isFromEnd()) return false;
+        }
+        Value made;
+        if (c.textOp == 6) {
+            // (A char's code, 0.9.50297: Snippy's lexer's `c.code >= 0x80`.)
+            if (!receiver.isChar()) return false;
+            slots[c.result] = Value::integer(receiver.as.i);
+            return true;
+        }
+        if (c.textOp == 5) {
+            // (A string's character by an int, as getIndex gives it: an int inside the string; anything else the VM's, which counts from the
+            // end or throws.)
+            if (!receiver.isString() || !parts[0].isInt() || classOf(receiver) != nullptr) return false;
+            const ObjString* const text = asString(receiver);
+            if (parts[0].as.i < 0 || static_cast<uint64_t>(parts[0].as.i) >= text->length) return false;
+            slots[c.result] = Value::character(text->at(static_cast<size_t>(parts[0].as.i)));
+            return true;
+        }
+        if (c.textOp == 3 || c.textOp == 4) {
+            if (!receiver.isString() || !parts[0].isInt() || !parts[1].isInt() || classOf(receiver) != nullptr) return false;
+            const ObjString* const text = asString(receiver);
+            const int64_t n = static_cast<int64_t>(text->length);
+            const int64_t first = parts[0].as.i, last = parts[1].as.i + (c.textOp == 4 ? 1 : 0);
+            if (first < 0 || first > last || last > n) return false;
+            made = self.str(text->slice(static_cast<size_t>(first), static_cast<size_t>(last)));
+        } else if (c.textOp == 1) {
+            const Value a = parts[0], b = parts[1];
+            if (!(a.isString() || b.isString()) || classOf(a) != nullptr || classOf(b) != nullptr) return false;
+            // (Before a string: a list's, a map's or a set's + would come first; none here, as no part is any.)
+            if (a.isString() && b.isString()) {
+                made = Value::object(self.joinStrings(asString(a), asString(b)));
+            } else {
+                Characters joined;
+                joined.units.reserve((a.isString() ? asString(a)->units().size() : 16) + (b.isString() ? asString(b)->units().size() : 16));
+                for (const Value& part : {a, b}) {
+                    if (part.isString()) {
+                        appendText(joined, asString(part));
+                    } else {
+                        std::string shown;
+                        self.stringifyInto(shown, part, false, 0);
+                        joined.appendUtf8Text(shown);
+                    }
+                }
+                made = self.str(std::move(joined));
+            }
+        } else if (c.textOp == 2) {
+            Characters text;
+            size_t characters = 0;
+            for (int i = 0; i < c.argc; i++) {
+                if (parts[i].isString()) {
+                    characters += asString(parts[i])->length;
+                    text.width = std::max(text.width, asString(parts[i])->width);
+                } else {
+                    characters += 20;
+                }
+            }
+            text.units.reserve(characters * text.width);
+            std::string shown;
+            for (int i = 0; i < c.argc; i++) {
+                if (parts[i].isString()) {
+                    appendText(text, asString(parts[i]));
+                } else {
+                    shown.clear();
+                    self.stringifyInto(shown, parts[i], false, 0);
+                    text.appendUtf8Text(shown);
+                }
+            }
+            made = self.str(std::move(text));
+        } else {
+            return false;
+        }
+        slots[c.result] = made;
+        if (self.bytesAllocated_ > self.nextGC_) self.attention_ = true;
+        return true;
+    }
+    if (c.builtin) {
+        // (A string's built-in method, 0.9.50297: as invoke calls it, the receiver still a string and the method the first any call on a string
+        // reaches; no argument an object but a string, so that it runs no WinterWolf code (a toString, a lambda) and nothing goes to an
+        // extension's form. Strings change in no way, so where it throws the VM's call again does nothing twice.)
+        if (!(receiver.isString() || receiver.isObjType(ObjType::List)) || self.coreId_ != 0 || self.pendingEnums_ != 0 ||
+            self.pendingTypeArgs_ != nullptr || !self.pendingDestination_.isNull())
+            return false;
+        // (A list's few, 0.9.50297: sort, sorted, reverse, reversed, contains, indexOf, lastIndexOf, which the region alone calls so: every
+        // item a string, a number, a bool, a character or null, so that no compareTo or equals of WinterWolf's runs. Sorting moves items
+        // only once it has compared them, and none of these throws on such items: done once.)
+        if (receiver.isObjType(ObjType::List)) {
+            const ObjList* const list = asList(receiver);
+            const ListStore store = list->store();
+            if (store == ListStore::Values) {
+                for (const Value& item : list->values())
+                    if (item.kind == ValueKind::Ref || item.kind == ValueKind::Small || item.kind == ValueKind::Undefined ||
+                        (item.kind == ValueKind::Obj && !item.isString()))
+                        return false;
+            } else if (store != ListStore::Ints && store != ListStore::Floats && store != ListStore::Bools) {
+                return false;
+            }
+        }
+        const NativeMethod* const method = self.findNativeMethod(receiver, static_cast<const ObjString*>(c.name));
+        if (method == nullptr || method->fn == nullptr || c.argc < method->minArgs || (method->maxArgs >= 0 && c.argc > method->maxArgs)) return false;
+        if (method->mutates) {
+            try {
+                self.guardWrite(receiver.as.obj);  // (nor a frozen list, D26: the VM's, which throws)
+            } catch (...) {
+                return false;
+            }
+        }
+        Value args[native::kNativeCallArgs];
+        const Value* const constants = static_cast<const Value*>(c.constants);
+        for (int k = 0; k < c.argc; k++) {
+            args[k] = (c.flags & (1 << k)) != 0 ? constants[c.x[k]] : slots[c.x[k]];
+            if (args[k].kind == ValueKind::Ref || args[k].kind == ValueKind::Small || args[k].kind == ValueKind::Undefined) return false;
+            if (args[k].kind == ValueKind::Obj && !args[k].isString()) return false;
+        }
+        Value result;
+        try {
+            result = method->fn(self, receiver, c.argc, args);
+        } catch (...) {
+            return false;
+        }
+        if (result.kind == ValueKind::Undefined) return false;
+        if (c.type != nullptr) {
+            // (TAG_COLLECTION's typing, the instruction right after, which the region goes past.)
+            ObjTypeInfo* const t = static_cast<ObjTypeInfo*>(const_cast<void*>(c.type));
+            if (result.isObjType(ObjType::List)) {
+                ObjList* const list = asList(result);
+                if (list->type == nullptr && t->packs.load(std::memory_order_relaxed) == 0) list->type = t;
+                else self.typeList(list, t);
+            } else if (result.isObjType(ObjType::Map) && t->id == kTypeMap && asMap(result)->type == nullptr) {
+                asMap(result)->type = t;
+            } else if (result.isObjType(ObjType::Set) && t->id == kTypeSet && asSet(result)->type == nullptr) {
+                asSet(result)->type = t;
+            }
+        }
+        slots[c.result] = result;
+        if (self.bytesAllocated_ > self.nextGC_) self.attention_ = true;
+        return true;
+    }
     ObjNative* native = nullptr;
     if (c.fn != nullptr) {
         // (A global function, R_CALL's: the very one the region saw, 0.9.50277.)

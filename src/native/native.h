@@ -438,6 +438,15 @@ struct NativeStaticCall {
     uint8_t flags = 0;                // bit k: argument k a constant
     uint8_t x[8] = {};                // each argument's slot, or its constant's number
     const void* constants = nullptr;  // the function's constants
+    // Or a built-in method of a string (0.9.50297: strings' `t.split(" ")`, `t.indexOf("a")`, the VM's call before): `builtin` set, `name`
+    // the method's, slot `receiver` the string; `type` the type TAG_COLLECTION right after keeps, where one does (the result typed as it
+    // types it). cls and fn null.
+    bool builtin = false;
+    const void* type = nullptr;
+    // Or text made as the VM makes it (0.9.50297, strings' build): 1 `x[0] + x[1]`, one of them a string (R_ADD's); 2 BUILD_STRING of the
+    // argc parts; 3 and 4 a slice of the string in slot `receiver` by the ints x[0] and x[1], the end left out (3, `..<`) or in (4, `..`),
+    // as RANGE right before an index makes it; 5 the character of the string in slot `receiver` at the int x[0]. 6 the code of the char in slot `receiver`. Anything but strings, numbers, bools, characters and null among them: the VM's.
+    uint8_t textOp = 0;
 };
 // The context's words every frame shares, which a call native code makes itself (part 6's ncall) copies from the
 // caller's context to the callee's: one list for both encoders and both kinds of call, so that a word added to the
@@ -600,6 +609,11 @@ struct CallInfo {
 // Set by the VM where a program assigns over a static function or a static holding one (`A.f = { 2 }`, VM::assignStatic): every call of a
 // static through its class the VM's from then on (CallInfo::staticOf), as native code checks the class alone. Never cleared.
 inline uint8_t staticFunReplaced = 0;
+// The names of each BuiltinType's built-in methods (VM::defineMethod notes each, every VM's alike), so that a region knows a call on a
+// string reaches C++ alone (0.9.50297, callnat's built-in form): under a lock (native.cpp), as a region may be made on another thread.
+void noteBuiltinMethod(int type, std::string_view name);
+bool builtinMethodNamed(int type, std::string_view name);
+inline constexpr int kBuiltinString = 0, kBuiltinList = 1;  // BuiltinType::String, ::List (static_assert in vm.cpp)
 // CallInfo::kinds of a parameter of type Number (0.9.50277: Font.width's and Font.engineAt's `scale`): an int or a float, no ValueKind.
 inline constexpr uint8_t kKindNumber = 0xFE;
 // A place of a call's table (CallInfo::table): what ncall's CallInfo holds of one callee.

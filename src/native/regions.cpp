@@ -173,6 +173,22 @@ bool toListVm() {
     static const bool vm = std::getenv("WW_TO_LIST_VM") != nullptr;
     return vm;
 }
+// A string's built-in methods the VM's calls, as before (0.9.50297: native code calls them, callnat's built-in form).
+bool stringMethodsVm() {
+    static const bool vm = std::getenv("WW_STRING_METHODS_VM") != nullptr;
+    return vm;
+}
+// Text the VM's to make, as before (0.9.50297: native code makes a string constant's slot, `a + b` of text, BUILD_STRING and a slice of
+// a string, callnat's text forms).
+bool textOpsVm() {
+    static const bool vm = std::getenv("WW_TEXT_OPS_VM") != nullptr;
+    return vm;
+}
+// A loop's region worked out at once with its strings' and chars' constants native code's, with no first look as the VM's (WW_CONSTANTS_FIRST_VM=1).
+bool constantsFirstVm() {
+    static const bool vm = std::getenv("WW_CONSTANTS_FIRST_VM") != nullptr;
+    return vm;
+}
 // A function with places (ENTER_PLACES of some) not callable from native code, as before 0.9.50277 (WW_CALLEE_PLACES_VM=1).
 bool calleePlacesVm() {
     static const bool vm = std::getenv("WW_CALLEE_PLACES_VM") != nullptr;
@@ -676,6 +692,8 @@ struct Region {
     std::set<int> outside;
     std::set<int> seeds;
     bool function = false;  // a whole function's region
+    bool constantsVm = false;  // its strings' and chars' constants the VM's, as before the strings round: the first look (makeRegionsTimed)
+    bool constantsMet = false;  // whether the first look left a string or a char constant to the VM (and so the second is made)
     // A short inner loop kept in a whole function's region (2026-12-03) that the VM does some of: its start and
     // its Loop, by instruction, for the region to be made again with it left out.
     std::pair<int, int> vmLoop{-1, -1};
@@ -1012,6 +1030,18 @@ struct Region {
     const Value* valueSeen(const State& s, int slot) const {
         if (const int from = copiedFrom(s, slot); from >= 0 && factOf(s, slot) == nullptr) return knownValue(s, from);
         return knownValue(s, slot);
+    }
+    // valueSeen, where a guess of a string, a char or a list of strings rests on it (0.9.50297): in a whole function's region, whose frame
+    // is the one at its return, a slot not a parameter's as entered held what the function left in it there, often another variable's
+    // (Snippy's lexer's readNameOrString: `run`, a list or null, at `run != null`, and `name`, a string, at its end, in one slot;
+    // compared as strings, a miss each time). There what the region itself knows of it (a fact), or nothing.
+    const Value* textSeen(const State& s, int slot) const {
+        if (function) {
+            if (const Fact* const known = factOf(s, slot); known != nullptr && known->hasObject) return &known->object;
+            const int from = copiedFrom(s, slot);
+            if ((from >= 0 ? from : slot) > f.arity) return nullptr;
+        }
+        return valueSeen(s, slot);
     }
     // The slot as entered whose value `slot` holds, a copy of it (MOVE_S, GET_LOCAL: copied in a register, or in memory); -1
     // for none.
@@ -2155,9 +2185,14 @@ struct Region {
         const ObjClass* made = nullptr;  // an object of this class the region made itself (emitter plan part 8)
         bool captured = false;           // `object` what a variable the function captures held (RGetUpvalue, 2026-12-04)
         bool list = false;               // a list, as far as the region tells: one it made (mklistt, mklistn), or a map's value read with one as its default (0.9.50277)
+        bool textItems = false;          // a list or its iterator whose items are strings, as its type says (a string's split, 0.9.50297)
+        bool text = false;               // a string, as far as the region tells (an item of such a list, 0.9.50297): a string's method callable
+        bool ofValues = false;           // a list that keeps its items as values: one the region made with no type, or of strings (0.9.50297)
+        bool character = false;          // a char, as far as the region tells (a string's, by an index, 0.9.50297)
         bool operator==(const Fact& o) const {
             return hasObject == o.hasObject && (!hasObject || (object.kind == o.object.kind && object.as.i == o.object.as.i)) && items == o.items &&
-                   value == o.value && from == o.from && isNull == o.isNull && made == o.made && captured == o.captured && list == o.list;
+                   value == o.value && from == o.from && isNull == o.isNull && made == o.made && captured == o.captured && list == o.list &&
+                   textItems == o.textItems && text == o.text && ofValues == o.ofValues && character == o.character;
         }
     };
     static Fact nullFact() {
@@ -2214,12 +2249,12 @@ struct Region {
         if (at == nullptr) return nullptr;
         const Value& v = *at;
         if (v.isSmall()) return seen->frameSmall[static_cast<size_t>(slot)];
-        if (v.isRef() && v.refDepth == 0 && v.refOffset == 0 && v.as.obj->type == ObjType::List) {
-            const NativeSeen::List* l = listAt(v.as.obj);
-            return l != nullptr && l->store == ListStore::Items ? l->itemClass : nullptr;
-        }
+        // (Each by what was seen as the regions were asked for, the object not read here (0.9.50297): a place may be gone, its fiber ended,
+        // as the builder makes the regions, and a place is no object the collector keeps: ASan's use-after-free, Snippy's glob_cases.)
+        if (v.isRef() && v.refDepth == 0 && v.refOffset == 0)
+            if (const NativeSeen::List* l = listAt(v.as.obj)) return l->store == ListStore::Items ? l->itemClass : nullptr;
         // A value in a place of a frame's (made where a call leaves it, 2026-11-13).
-        if (v.isRef() && v.refDepth == 0 && v.refOffset == 0 && v.as.obj->type == ObjType::Places) {
+        if (v.isRef() && v.refDepth == 0 && v.refOffset == 0) {
             auto place = seen->places.find(v.as.obj);
             if (place != seen->places.end() && place->second.type == nullptr) return place->second.cls;
         }
@@ -2265,8 +2300,20 @@ struct Region {
         return k < layout->fields.size() ? &layout->fields[k] : nullptr;
     }
     // Whether a GetProp reads `size` of a list or bytes the frame holds in slot `objSlot`.
-    bool sizeRead(const State& s, int objSlot, int32_t slow, int i = -1) const {
-        if (!sizedHere(s, objSlot, i)) return false;
+    // A `size` read where nothing the region knows tells what the object is, but the place's cache saw no object's shape there (0.9.50297: Snippy's
+    // lexer's `src.size`, a string read off `this` in a loop's region that the VM's code before had cut short, read as a field, hgetpv, a
+    // miss each time round): a string's, a list's, bytes', a map's or a set's, as sizew reads them, which checks. An object the frame
+    // holds there, a field's as before. WW_SIZE_UNSHAPED_VM=1: as before.
+    bool sizeUnshaped(const State& s, int objSlot, int cache) const {
+        static const bool off = std::getenv("WW_SIZE_UNSHAPED_VM") != nullptr;
+        if (off || seen == nullptr || cacheSeen(cache) != 0) return false;
+        const K k = s.kind(objSlot);
+        if (!(k.bits == kEntry || inMemory(k))) return false;
+        const Value* const v = knownValue(s, objSlot);
+        return v == nullptr || !v->isObjType(ObjType::Instance);
+    }
+    bool sizeRead(const State& s, int objSlot, int32_t slow, int i = -1, int cache = -1) const {
+        if (!sizedHere(s, objSlot, i) && !(cache >= 0 && sizeUnshaped(s, objSlot, cache))) return false;
         const ObjString* const name = slowName(slow);
         return name != nullptr && name->utf8() == "size";
     }
@@ -2317,6 +2364,10 @@ struct Region {
     // Whether the slot likely holds a list, bytes or a string (what has a size sizew reads).
     bool sizedHere(const State& s, int objSlot, int i = -1) const {
         // (What the region knows the slot likely holds, or the frame: 2026-11-16, an item read by idxv.)
+        // (Or a list or a string as far as the region tells, 0.9.50297: strings' `t.split(" ").size`, the list a string's method made, which
+        // no frame held as the region was made; read as a field, a miss each time.)
+        if (const Fact* const f = factOf(s, objSlot); f != nullptr && (f->list || f->text) && (s.kind(objSlot).bits == kEntry || inMemory(s.kind(objSlot))))
+            return true;
         const Value* known = knownValue(s, objSlot);
         auto sized = [](const Value* v) { return v != nullptr && (v->isObjType(ObjType::List) || v->isObjType(ObjType::Bytes) || v->isString()); };  // (a string's, 2026-11-16)
         // (Or, where the region's kinds lost it, what the slot GET_LOCALs pushed it from held, 0.9.50277: pushedFrom.)
@@ -3350,6 +3401,14 @@ struct Region {
             c.s.kinds[slot] = K{kMem};
             return slot;
         }
+        // (An int on one way here and the value as entered on another, 0.9.50297: strings' `t[j]` of a `while` loop's j: read as an int,
+        // checked where it is the value entered, and stored.)
+        if (k.bits == (kEntry | kInt)) {
+            const Reg r = c.read(slot, CI, true);
+            c.op("storei", {r}, {r}).slot = slot;
+            c.s.kinds[slot] = K{kMem};
+            return slot;
+        }
         island();
     }
 
@@ -3790,6 +3849,51 @@ struct Region {
                 return;
             }
         }
+        // `a + b` of text (0.9.50297: strings' `t + "/" + r + " " + t[4..<9]`, an island at each +): where either side is a string as far as
+        // the region tells (one it saw there, a string's item, a string constant, text a step made), the two joined as the VM's + joins
+        // them (callnat's text form 1, RegionShared::callNative: two strings, or a string and a number, a bool, a character or null
+        // shown), each operand in memory; anything else there as it runs (an object, a class's operator), the VM's. WW_TEXT_OPS_VM=1.
+        if ((x.op == Op::RAddSS || x.op == Op::RAddSK || x.op == Op::RAddKS) && !textOpsVm() && u8(x, 0) < 256) {
+            const bool constB = x.op == Op::RAddKS, constC = x.op == Op::RAddSK;
+            auto texty = [&](bool isConst, int operand) {
+                if (isConst) return constant(operand).isString();
+                const Value* const v = textSeen(s, operand);
+                const Fact* const vf = factOf(s, operand);
+                return (v != nullptr && v->isString()) || (vf != nullptr && vf->text);
+            };
+            if (texty(constB, u8(x, 1)) || texty(constC, u8(x, 2))) {
+                auto* const call = new native::NativeStaticCall;
+                call->textOp = 1;
+                call->result = u8(x, 0);
+                call->argc = 2;
+                call->constants = f.constants.data();
+                bool inPlace = true;
+                for (int k = 0; k < 2 && inPlace; k++) {
+                    const int operand = u8(x, 1 + k);
+                    if (k == 0 ? constB : constC) {
+                        call->flags |= static_cast<uint8_t>(1 << k);
+                        call->x[k] = static_cast<uint8_t>(operand);
+                    } else {
+                        const int at = memorySlot(c, operand);
+                        inPlace = at >= 0 && at < 256;
+                        call->x[k] = static_cast<uint8_t>(at);
+                    }
+                }
+                if (inPlace) {
+                    c.writeMemoryLater(u8(x, 0));
+                    LOp& l = c.op("callnat");
+                    l.slot = 0;
+                    l.ret = static_cast<int64_t>(reinterpret_cast<intptr_t>(call));
+                    c.leaves(l);
+                    c.write(u8(x, 0), K{kMem});
+                    noteFact(s, u8(x, 0), [](Fact& f) { f.text = true; });
+                    s.top = u8(x, 3);
+                    c.fall(s);
+                    return;
+                }
+                delete call;
+            }
+        }
         if (t.kind != Typed::None) return arithmetic(c, t, false);
         const Typed u = untyped(x.op);
         if (u.kind != Typed::None) return arithmetic(c, u, true);
@@ -3844,7 +3948,26 @@ struct Region {
                     // A byte (a Color's part written as a number, B3): in a register, a byte.
                     c.op("setik", {Reg{to, CI}}, {}, {Reg{to, CI}}).ki = v.as.i;
                     c.write(to, K{kByte});
+                } else if (v.isString() && !textOpsVm() && !constantsVm) {
+                    // A string (0.9.50297: strings' `"${t}:${r}:${joined.size}"`, its ":" parts): the constant's object in the slot (setobj,
+                    // kept alive by the function's constants), known to be it. Before, the VM's: no region went past one.
+                    c.writeMemory(to);
+                    LOp& set = c.op("setobj");
+                    set.slot = to;
+                    set.ret = static_cast<int64_t>(reinterpret_cast<intptr_t>(v.as.obj));
+                    noteFieldValue(s, to, v);
+                    noteFact(s, to, [](Fact& f) { f.text = true; });
+                } else if (v.isChar() && !textOpsVm() && !constantsVm) {
+                    // A char (0.9.50297: Snippy's lexer's peekChar, `pos < src.size ? src[pos] : NUL`, its arms joined with the char in memory
+                    // either way): written to its slot in memory (setch), known to be a char. Before, the VM's: the arms' join a way out.
+                    c.writeMemory(to);
+                    LOp& set = c.op("setch");
+                    set.slot = to;
+                    set.ki = static_cast<int64_t>(v.as.i);
+                    c.write(to, K{kMem});
+                    noteFact(s, to, [](Fact& f) { f.character = true; });
                 } else {
+                    if (constantsVm && !textOpsVm() && (v.isString() || v.isChar())) constantsMet = true;
                     island();
                 }
                 if (x.op == Op::Const) s.top++;
@@ -4184,6 +4307,42 @@ struct Region {
             case Op::RGetIndexSK: {  // u8 A, u8 B, u8 C, u8 T, u8 S, i32 slow
                 const int a = u8(x, 0);
                 const int list = c.objectSlot(u8(x, 1));
+                // A string's character by an int (0.9.50297: strings' read's `t[i]`): where the slot holds a string as far as the region tells,
+                // in memory, the char as the VM's index gives it (callnat's text form 5: an int inside the string), slot A in memory, a char
+                // as far as the region tells after; anything else there as it runs, the VM's. WW_TEXT_OPS_VM=1: as before.
+                if (!textOpsVm() && a < 256 && list < 256) {
+                    const Value* const seenText = textSeen(s, list);
+                    const Fact* const tf = factOf(s, list);
+                    const K tk = s.kind(list);
+                    if (((seenText != nullptr && seenText->isString()) || (tf != nullptr && tf->text)) && (tk.bits == kEntry || inMemory(tk))) {
+                        int at = -1;
+                        if (x.op == Op::RGetIndexSS) at = memorySlot(c, u8(x, 2));
+                        if (x.op == Op::RGetIndexSK || (at >= 0 && at < 256)) {
+                            auto* const call = new native::NativeStaticCall;
+                            call->textOp = 5;
+                            call->receiver = list;
+                            call->result = a;
+                            call->argc = 1;
+                            call->constants = f.constants.data();
+                            if (x.op == Op::RGetIndexSK) {
+                                call->flags = 1;
+                                call->x[0] = static_cast<uint8_t>(u8(x, 2));
+                            } else {
+                                call->x[0] = static_cast<uint8_t>(at);
+                            }
+                            c.writeMemoryLater(a);
+                            LOp& l = c.op("callnat");
+                            l.slot = 0;
+                            l.ret = static_cast<int64_t>(reinterpret_cast<intptr_t>(call));
+                            c.leaves(l);
+                            c.write(a, K{kMem});
+                            noteFact(s, a, [](Fact& f) { f.character = true; });
+                            s.top = u8(x, 3);
+                            c.fall(s);
+                            return;
+                        }
+                    }
+                }
                 if (const ObjClass* const cls = itemsClass(s, list)) {
                     // An item of a list of a value type's items (M9.5 B1): a copy of it, where it
                     // is kept in the value itself (a Color), in memory; anything else the VM's.
@@ -4263,12 +4422,24 @@ struct Region {
                     const Fact* const known = factOf(s, list);
                     static const bool globalsToo = native::onUnlessZero("WW_IDXV_GLOBALS");
                     const bool fromField = known != nullptr && (known->from >= 0 || globalsToo) && known->hasObject && valuesList(&known->object);
-                    if (!frameValues(list) && (frameOnly || !fromField)) island();
+                    // (Or a list the region knows keeps values, 0.9.50297: one it made with no type, strings' sorting's `words[0]`, or a list of strings.)
+                    const bool madeValues = known != nullptr && known->ofValues;
+                    if (!frameValues(list) && (frameOnly || !fromField) && !madeValues) island();
                     // (Not a slot a field's list of ints or floats is read into anywhere in the loop (fieldLists): the analysis,
                     // which fills fieldLists as it goes, may have read this item as a number in a register where the slot then held
                     // one kind only, and the lowering starts the next instruction from that. 2026-12-07: std's __colorScaled,
                     // `across.index[t]` and `across.weight[t]` into one slot, stored the item read before; tests/picture_ops.ww.)
                     if (fieldLists.count(list) != 0) island();
+                    // (Worked out before slot A is written, which may be the list's own: `t = texts[i % texts.size]`.)
+                    bool itemText = known != nullptr && known->textItems;
+                    {
+                        const Value* lv = textSeen(s, list);
+                        if (lv == nullptr && known != nullptr && known->hasObject) lv = &known->object;
+                        if (!itemText && lv != nullptr && lv->isObjType(ObjType::List)) {
+                            const ObjTypeInfo* const lt = asList(*lv)->type;
+                            itemText = lt != nullptr && lt->id == kTypeList && lt->args.size() == 1 && lt->args[0] != nullptr && lt->args[0]->id == kTypeString;
+                        }
+                    }
                     c.writeMemoryLater(a);
                     LOp* l;
                     if (x.op == Op::RGetIndexSK) {
@@ -4288,6 +4459,9 @@ struct Region {
                     c.write(a, K{kMem});  // written by the step, after its way out
                     // What it likely holds: the frame's list's first item (a string, whose size is read next).
                     if (const NativeSeen::List* const held = listOf(frameAt(list)); held != nullptr && !held->packed && held->size > 0) noteFieldValue(s, a, held->first);
+                    // (A string, 0.9.50297: an item of a list whose items the region knows are strings, or of one it knows whose own type says so,
+                    // `texts[i % texts.size]` of a List<string> global.)
+                    if (itemText) noteFact(s, a, [](Fact& f) { f.text = true; });
                     s.top = u8(x, 3);
                     c.fall(s);
                     return;
@@ -4568,6 +4742,89 @@ struct Region {
                     c.out.fallsThrough = false;
                     return;
                 }
+                // A string's built-in method (0.9.50297: strings' `t.split(" ")`, `t.indexOf("a")`, `t.startsWith("on")`, the VM's call before,
+                // which kept the loops around them out of their functions' regions): where the slot held a string as the region was made and
+                // the VM has a built-in of the name for strings (the first any call on a string reaches), made by the VM's code (callnat's
+                // built-in form, RegionShared::callNative), its arguments in memory, none an object but a string (it checks); a
+                // TAG_COLLECTION right after, its type kept, typed as it types it and on at its target. A string's isEmpty, isNotEmpty and
+                // hashCode are worked out below. Anything else in the slot as it runs, the VM's call. WW_STRING_METHODS_VM=1: as before.
+                if (!stringMethodsVm() && argc <= 4 && name.isObjType(ObjType::String) && asString(name)->utf8() != "hashCode" &&
+                    asString(name)->utf8() != "isEmpty" && asString(name)->utf8() != "isNotEmpty") {
+                    const int receiver = c.objectSlot(u8(x, 1));
+                    const Value* const seenThere = textSeen(s, receiver);
+                    const K rk = s.kind(receiver);
+                    const Fact* const rf = factOf(s, receiver);
+                    const bool onText = (seenThere != nullptr && seenThere->isString()) || (rf != nullptr && rf->text);
+                    // (Or a few of a list's that only compare or move its items, 0.9.50297: strings' sorting's `words.sort()`, where the
+                    // slot held a list or the region made one; the call checks every item is a string, a number, a bool, a character or
+                    // null, so that no compareTo or equals of WinterWolf's runs.)
+                    const std::string& called = asString(name)->utf8();
+                    const bool onList = !onText && ((seenThere != nullptr && seenThere->isObjType(ObjType::List)) || (rf != nullptr && rf->list)) &&
+                                        (called == "sort" || called == "sorted" || called == "reverse" || called == "reversed" || called == "contains" ||
+                                         called == "indexOf" || called == "lastIndexOf");
+                    if ((onText || onList) && (rk.bits == kEntry || inMemory(rk)) && receiver < 256 && a < 256 &&
+                        native::builtinMethodNamed(onText ? native::kBuiltinString : native::kBuiltinList, called)) {
+                        const size_t next = static_cast<size_t>(c.i) + 1;
+                        uint64_t kept = 0;
+                        if (next < ins.size() && ins[next].op == Op::TagCollection) {
+                            const int cache = u16(ins[next], 0);
+                            if (f.caches != nullptr && cache < static_cast<int>(f.cacheCount)) kept = f.caches[static_cast<size_t>(cache)].load(std::memory_order_acquire);
+                            if (kept != 0 && !Value::object(reinterpret_cast<Obj*>(static_cast<uintptr_t>(kept))).isObjType(ObjType::TypeInfo)) kept = 0;
+                        }
+                        auto* const call = new native::NativeStaticCall;
+                        call->builtin = true;
+                        call->name = name.as.obj;
+                        call->type = reinterpret_cast<const void*>(static_cast<uintptr_t>(kept));
+                        call->receiver = receiver;
+                        call->result = a;
+                        call->argc = argc;
+                        call->flags = static_cast<uint8_t>(flags & 0x0F);
+                        call->constants = f.constants.data();
+                        bool inPlace = true;
+                        for (int k = 0; k < argc && inPlace; k++) {
+                            const int xk = u8(x, 6 + k);
+                            if ((flags & (1 << k)) != 0) {
+                                call->x[k] = static_cast<uint8_t>(xk);
+                            } else {
+                                const int at = memorySlot(c, xk);
+                                inPlace = at >= 0 && at < 256;
+                                call->x[k] = static_cast<uint8_t>(at);
+                            }
+                        }
+                        if (inPlace) {
+                            c.writeMemoryLater(a);
+                            LOp& l = c.op("callnat");
+                            l.slot = 0;
+                            l.ret = static_cast<int64_t>(reinterpret_cast<intptr_t>(call));
+                            c.leaves(l);
+                            c.write(a, K{kMem});
+                            // (A list its type says holds strings, `t.split(" ")`'s List<string>: its iterator's items no numbers to guess.)
+                            if (kept != 0) {
+                                const auto* const t = reinterpret_cast<const ObjTypeInfo*>(static_cast<uintptr_t>(kept));
+                                const bool texts = t->args.size() == 1 && t->args[0] != nullptr && t->args[0]->id == kTypeString && !t->args[0]->nullable;
+                                if (t->id == kTypeList)
+                                    noteFact(s, a, [texts](Fact& f) {
+                                        f.list = true;
+                                        f.textItems = texts;
+                                        f.ofValues = texts;
+                                    });
+                            }
+                            // (A string, where a string's method of these gives one: `t.upper().size`. A guess, which what reads it checks.)
+                            if (onText && (called == "upper" || called == "lower" || called == "trim" || called == "trimIndent" || called == "trimMargin" ||
+                                           called == "repeat"))
+                                noteFact(s, a, [](Fact& f) { f.text = true; });
+                            s.top = u8(x, 2);
+                            if (kept == 0) {
+                                c.fall(s);
+                                return;
+                            }
+                            c.go(static_cast<uint32_t>(i32(ins[next], 2)), s, c.op("jump"));
+                            c.out.fallsThrough = false;
+                            return;
+                        }
+                        delete call;
+                    }
+                }
                 // `set.contains(k)`, `map.containsKey(k)` (and `k in set`): the key looked up by the
                 // VM's way, the region going on (2026-11-16, sets-maps-plan part 1), into the flag.
                 if (argc == 1 && name.isObjType(ObjType::String) && (asString(name)->utf8() == "contains" || asString(name)->utf8() == "containsKey")) {
@@ -4697,6 +4954,14 @@ struct Region {
                     planInvoke(s, registerCall(x, 22, 18, true), x, c.i, name);  // (a method the SSA tier may call itself: part 6)
                     afterCall(x, c.i);
                     island();
+                }
+                // (A list the region made empty with no type, its items strings as far as it tells, 0.9.50297: strings' sorting's `words.add(w)` of a
+                // string, `words[0].size` after; anything else added, no longer. A guess: what reads its items checks them.)
+                if (const Fact* const lf = factOf(s, c.objectSlot(u8(x, 1))); lf != nullptr && lf->textItems) {
+                    const Fact* const vf = (flags & 1) ? nullptr : factOf(s, u8(x, 6));
+                    const Value* const vv = (flags & 1) ? nullptr : textSeen(s, u8(x, 6));
+                    const bool text = (flags & 1) ? constant(u8(x, 6)).isString() : (vf != nullptr && vf->text) || (vv != nullptr && vv->isString());
+                    if (!text) noteFact(s, c.objectSlot(u8(x, 1)), [](Fact& f) { f.textItems = false; });
                 }
                 const int list = c.objectSlot(u8(x, 1));
                 if (frameMapOrSet(s, list) || frameMapOrSet(s, pushedLocal(c.i, list))) {
@@ -4930,6 +5195,32 @@ struct Region {
                 const int top = s.top;
                 const int obj = c.objectSlot(top - 1);
                 const Value& name = constant(u16(x, 0));
+                // A char's code, as RGetProp's (0.9.50297: Snippy's __pyDigitOf's `'0'.code`, a char constant setch writes): in memory, the
+                // top's; any other property of a char the VM's. WW_TEXT_OPS_VM=1: as before.
+                if (!textOpsVm()) {
+                    const Fact* const cf = factOf(s, obj);
+                    const Value* const cv = textSeen(s, obj);
+                    if ((cf != nullptr && cf->character) || (cv != nullptr && cv->isChar())) {
+                        const K ck = s.kind(obj);
+                        if (!name.isObjType(ObjType::String) || asString(name)->utf8() != "code" || !(ck.bits == kEntry || inMemory(ck)) || top - 1 >= 256 ||
+                            obj >= 256)
+                            island();
+                        auto* const call = new native::NativeStaticCall;
+                        call->textOp = 6;
+                        call->receiver = obj;
+                        call->result = top - 1;
+                        call->argc = 0;
+                        call->constants = f.constants.data();
+                        c.writeMemoryLater(top - 1);
+                        LOp& l = c.op("callnat");
+                        l.slot = 0;
+                        l.ret = static_cast<int64_t>(reinterpret_cast<intptr_t>(call));
+                        c.leaves(l);
+                        c.write(top - 1, K{kMem});
+                        c.fall(s);
+                        return;
+                    }
+                }
                 // An entry of an enum the slot holds, as the region is made (2026-12-03: toww's `CpuMode.real`, read
                 // off the class a global holds, missed each time and dropped VirtualMachine.currentMode's region): the
                 // class checked (objcls), the entry written (setobj). Its class keeps it, and it is never another.
@@ -4996,7 +5287,7 @@ struct Region {
                 // entered only to return. On since 0.9.50277, Node.layout's recursive call now native: layout_classes 35,751 ways out to
                 // 725 and 0.0273 s to 0.0258 (quiet, best of 7), layout_cached_values 0.0100 to 0.0099, jade_layout the same. WW_STACK_SIZE=0: off.
                 static const bool stackSizeVm = std::getenv("WW_STACK_SIZE") != nullptr && std::string(std::getenv("WW_STACK_SIZE")) == "0";
-                if (!stackSizeVm && x.op == Op::GetProp && name.isObjType(ObjType::String) && asString(name)->utf8() == "size" && sizedHere(s, obj, c.i)) {
+                if (!stackSizeVm && x.op == Op::GetProp && name.isObjType(ObjType::String) && asString(name)->utf8() == "size" && (sizedHere(s, obj, c.i) || sizeUnshaped(s, obj, u16(x, 2)))) {
                     c.writeMemoryLater(top - 1);
                     const Reg dst{top - 1, CI};
                     LOp& l = c.op("sizew", {dst}, {}, {dst});
@@ -5912,6 +6203,11 @@ struct Region {
                     const NativeSeen::List* const source = listOf(sourceOf(*iter));
                     if (source != nullptr && source->store != (cls == CF ? ListStore::Floats : ListStore::Ints)) cls = -1;
                 }
+                // (An iterator the region made over a list its type says holds strings, 0.9.50297: no numbers guessed, each item a string
+                // as far as the region tells, its own methods callable: strings' `for (word in t.split(" "))`, guessed ints, a miss each time.)
+                const Fact* const itf = factOf(s, it);
+                const bool textItems = itf != nullptr && itf->textItems && !stringMethodsVm();
+                if (textItems) cls = -1;
                 const State none = s;  // no more: nothing pushed
                 LOp* l;
                 if (cls >= 0) {
@@ -5928,6 +6224,13 @@ struct Region {
                     l->slot2 = top;
                     c.go(static_cast<uint32_t>(i32(x, 2)), none, *l);
                     c.leaves(*l);
+                    // (A list of strings' item, 0.9.50297: the first the list held as the region was made, what its items likely are, a
+                    // guess the steps on it check: strings' `t.split(" ")` in `for (t in texts)`, a string's method called natively.)
+                    if (!stringMethodsVm())
+                        if (const Value* const iter = frameAt(it); iter != nullptr && iter->isObjType(ObjType::Iterator))
+                            if (const NativeSeen::List* const source = listOf(sourceOf(*iter)); source != nullptr && source->first.isString())
+                                noteFieldValue(s, top, source->first);
+                    if (textItems) noteFact(s, top, [](Fact& f) { f.text = true; });
                 }
                 s.top = top + 1;
                 c.fall(s);
@@ -5937,9 +6240,36 @@ struct Region {
                 const int a = u8(x, 0);
                 const int obj = c.objectSlot(u8(x, 1));
                 const int64_t cache = cacheAddress(u16(x, 4));
+                // A char's code (0.9.50297: Snippy's lexer's `c.code >= 0x80`, c a string's char native code now reads itself): where the slot
+                // holds a char as far as the region tells, in memory, as an int (callnat's text form 6); any other property of a char the
+                // VM's (an island, no guess of a field that misses each time). WW_TEXT_OPS_VM=1: as before.
+                if (!textOpsVm()) {
+                    const Fact* const cf = factOf(s, obj);
+                    const Value* const cv = textSeen(s, obj);
+                    if ((cf != nullptr && cf->character) || (cv != nullptr && cv->isChar())) {
+                        const ObjString* const named = slowName(i32(x, 6));
+                        const K ck = s.kind(obj);
+                        if (named == nullptr || named->utf8() != "code" || !(ck.bits == kEntry || inMemory(ck)) || a >= 256 || obj >= 256) island();
+                        auto* const call = new native::NativeStaticCall;
+                        call->textOp = 6;
+                        call->receiver = obj;
+                        call->result = a;
+                        call->argc = 0;
+                        call->constants = f.constants.data();
+                        c.writeMemoryLater(a);
+                        LOp& l = c.op("callnat");
+                        l.slot = 0;
+                        l.ret = static_cast<int64_t>(reinterpret_cast<intptr_t>(call));
+                        c.leaves(l);
+                        c.write(a, K{kMem});
+                        s.top = u8(x, 2);
+                        c.fall(s);
+                        return;
+                    }
+                }
                 // A list's or bytes' size (a while loop's `i < items.size`), where the frame holds
                 // one as the region is made: read from the object, which the step checks.
-                if (sizeRead(s, obj, i32(x, 6), c.i)) {
+                if (sizeRead(s, obj, i32(x, 6), c.i, u16(x, 4))) {
                     const Reg dst{a, CI};
                     LOp& l = c.op("sizew", {dst}, {}, {dst});
                     c.write(a, K{static_cast<uint16_t>(kInt)});
@@ -6004,6 +6334,23 @@ struct Region {
                 if (cacheSeen(u16(x, 4)) == 0)
                     if (const Value* v = knownValue(s, obj); v != nullptr && v->isObjType(ObjType::Instance))
                         if (const ObjClass* k = asInstance(*v)->cls; k->hasAccessors && k->getters.find(slowName(i32(x, 6))) != nullptr) getterCall();
+                // A narrow field (a char, a byte, a storage width: G20), where the place's cache saw one (VM::narrowEntry, the top bit), read
+                // as the VM's narrowRead reads it (getpn), in memory; a char noted so (0.9.50297: Snippy's lexer's `c == f.quote`, read as a
+                // field of any kind, getpv, which takes no narrow field: a miss each time round). WW_NARROW_FIELDS_VM=1: as before.
+                static const bool narrowVm = std::getenv("WW_NARROW_FIELDS_VM") != nullptr;
+                if (const uint64_t nseen = cacheSeen(u16(x, 4)); !narrowVm && (nseen >> 63) != 0 && (nseen & 7) != 0) {
+                    c.writeMemoryLater(a);
+                    LOp& l = c.op("getpn");
+                    l.slot = obj;
+                    l.slot2 = a;
+                    l.ki = cache;
+                    c.leaves(l);
+                    c.write(a, K{kMem});
+                    if (static_cast<Narrow>(nseen & 7) == Narrow::Char) noteFact(s, a, [](Fact& f) { f.character = true; });
+                    s.top = u8(x, 2);
+                    c.fall(s);
+                    return;
+                }
                 int cls = useClass(c.i, a, u8(x, 2));
                 if (cls < 0) {
                     // What the place's cache saw, where the VM has read the field before (the
@@ -6066,6 +6413,16 @@ struct Region {
                 if (iterInitVm()) island();
                 const int slot = s.top - 1;  // (the slot itself, a copy made there first: objectSlot would give the copy's source)
                 const int from = c.objectSlot(slot);
+                const Fact* const sf = factOf(s, slot);
+                const Fact* const ff = factOf(s, from);
+                bool textItems = (sf != nullptr && sf->textItems) || (ff != nullptr && ff->textItems);
+                // (Or a list the region knows whose own type says strings, `for (t in texts)` of a List<string> global: the list can hold
+                // nothing else.)
+                if (const Value* const lv = textSeen(s, from); !textItems && lv != nullptr && lv->isObjType(ObjType::List)) {
+                    const ObjTypeInfo* const lt = asList(*lv)->type;
+                    textItems = lt != nullptr && lt->id == kTypeList && lt->args.size() == 1 && lt->args[0] != nullptr && lt->args[0]->id == kTypeString &&
+                                !lt->args[0]->nullable;
+                }
                 c.writeMemory(slot);
                 if (from != slot) {
                     LOp& copy = c.op("copyslot");
@@ -6076,6 +6433,7 @@ struct Region {
                 l.slot = slot;
                 c.leaves(l);
                 c.write(slot, K{kMem});
+                if (textItems) noteFact(s, slot, [](Fact& f) { f.textItems = true; });  // (its items strings, 0.9.50297)
                 c.fall(s);
                 return;
             }
@@ -6111,6 +6469,28 @@ struct Region {
                 // (Or of a few items, 0.9.50277: `[e]` of simulation's `grid[key, default = []] += [e]`, each item in its own slot in memory,
                 // mklistn, RegionShared::makeListOf. WW_LIST_ITEMS_VM=1: the VM's, as before.)
                 static const bool itemsVm = std::getenv("WW_LIST_ITEMS_VM") != nullptr;
+                // (Or of no type, no TAG_COLLECTION after it, 0.9.50297: strings' sorting's `var words = []`, a list of any; mklistn of its
+                // items with no type, as BuildList makes it.)
+                if (!typedListsVm() && !itemsVm && !textOpsVm() && count <= 8 && count <= s.top &&
+                    (next >= c.r.ins.size() || c.r.ins[next].op != Op::TagCollection)) {
+                    const int first = s.top - count;
+                    for (int k = first; k < s.top; k++) inOwnSlot(c, k);
+                    c.writeMemory(first);
+                    LOp& l = c.op("mklistn");
+                    l.slot = first;
+                    l.slot2 = count;
+                    l.ki = 0;
+                    c.leaves(l);
+                    c.write(first, K{kMem});
+                    noteFact(s, first, [count](Fact& f) {
+                        f.list = true;
+                        f.ofValues = true;
+                        f.textItems = count == 0;  // (no items yet: strings, till something else is added, 0.9.50297)
+                    });
+                    s.top = first + 1;
+                    c.fall(s);
+                    return;
+                }
                 if (typedListsVm() || (count != 0 && (itemsVm || count > 8 || count > s.top)) || next >= c.r.ins.size() || c.r.ins[next].op != Op::TagCollection) island();
                 const Ins& tag = c.r.ins[next];
                 const int cache = u16(tag, 0);
@@ -6508,6 +6888,76 @@ struct Region {
                 }
                 island();
             }
+            case Op::Range: {  // u8 flags: start, end -> range
+                // `t[4..<9]` (0.9.50297, strings' build): a RANGE right before an R_GET_INDEX_SS that takes it as the index of a string, as
+                // far as the region tells: the part made as the VM's RANGE makes a slice (callnat's text forms 3 and 4: two ints inside
+                // the string), the range never made, on past the index. Anything else there as it runs, the VM's RANGE again, and its
+                // index. Any other RANGE (a step, a list's index, a loop's), the VM's. WW_TEXT_OPS_VM=1: the VM's.
+                const int flags = u8(x, 0);
+                const size_t next = static_cast<size_t>(c.i) + 1;
+                if (textOpsVm() || (flags & 6) != 0 || s.top < 2 || next + 1 >= ins.size() || ins[next].op != Op::RGetIndexSS ||
+                    u8(ins[next], 2) != s.top - 2)
+                    island();
+                const Ins& index = ins[next];
+                const int text = c.objectSlot(u8(index, 1));
+                const Value* const v = textSeen(s, text);
+                const Fact* const vf = factOf(s, text);
+                const K tk = s.kind(text);
+                if (!((v != nullptr && v->isString()) || (vf != nullptr && vf->text)) || !(tk.bits == kEntry || inMemory(tk)) || text >= 256 ||
+                    u8(index, 0) >= 256)
+                    island();
+                const int from = memorySlot(c, s.top - 2), to = memorySlot(c, s.top - 1);
+                if (from < 0 || from >= 256 || to < 0 || to >= 256) island();
+                auto* const call = new native::NativeStaticCall;
+                call->textOp = (flags & 1) != 0 ? 4 : 3;
+                call->receiver = text;
+                call->result = u8(index, 0);
+                call->argc = 2;
+                call->x[0] = static_cast<uint8_t>(from);
+                call->x[1] = static_cast<uint8_t>(to);
+                call->constants = f.constants.data();
+                c.writeMemoryLater(u8(index, 0));
+                LOp& l = c.op("callnat");
+                l.slot = 0;
+                l.ret = static_cast<int64_t>(reinterpret_cast<intptr_t>(call));
+                c.leaves(l);
+                c.write(u8(index, 0), K{kMem});
+                noteFact(s, u8(index, 0), [](Fact& f) { f.text = true; });
+                s.top = u8(index, 3);
+                c.go(ins[next + 1].at, s, c.op("jump"));
+                c.out.fallsThrough = false;
+                return;
+            }
+            case Op::BuildString: {  // u16 count: parts -> string
+                // `"${t}:${r}:${joined.size}"` (0.9.50297, strings' build): the parts joined as the VM's BUILD_STRING joins them (callnat's
+                // text form 2), each in memory, at most eight; a part that is an object but a string as it runs, the VM's (its toString
+                // is WinterWolf code). WW_TEXT_OPS_VM=1: the VM's.
+                const int count = u16(x, 0);
+                if (textOpsVm() || count < 1 || count > native::kNativeCallArgs || s.top < count || s.top - count >= 256) island();
+                auto* const call = new native::NativeStaticCall;
+                call->textOp = 2;
+                call->result = s.top - count;
+                call->argc = count;
+                call->constants = f.constants.data();
+                for (int k = 0; k < count; k++) {
+                    const int at = memorySlot(c, s.top - count + k);
+                    if (at < 0 || at >= 256) {
+                        delete call;
+                        island();
+                    }
+                    call->x[k] = static_cast<uint8_t>(at);
+                }
+                c.writeMemoryLater(s.top - count);
+                LOp& l = c.op("callnat");
+                l.slot = 0;
+                l.ret = static_cast<int64_t>(reinterpret_cast<intptr_t>(call));
+                c.leaves(l);
+                s.top = s.top - count + 1;
+                c.write(s.top - 1, K{kMem});
+                noteFact(s, s.top - 1, [](Fact& f) { f.text = true; });
+                c.fall(s);
+                return;
+            }
             default: island();
         }
     }
@@ -6684,6 +7134,84 @@ struct Region {
                 return;
             }
         }
+        // A char against a constant char, or a string of one character (0.9.50297: strings' read's `t[i] == " "`, the VM's ==, which gives a
+        // char and a string of it alone as equal): where the slot holds a char as far as the region tells (a string's by an index, or one
+        // seen there), in memory, whether it is that char, in the flag (eqchk); anything but a char there as it runs, the VM's.
+        // WW_TEXT_OPS_VM=1: as before.
+        if (untypedOp && (t.kind == Typed::Compare || t.kind == Typed::Jump) && t.form == 1 && !textOpsVm() &&
+            (t.op == '=' || t.op == 'l' || t.op == 'e' || t.op == 'g' || t.op == 'G')) {
+            // (The order too against a char, 0.9.50297: Snippy's lexer's `c >= 'a' and c <= 'z'`, which the int guess missed every time;
+            // a string of one character only for ==, as the VM's own comparison.)
+            const Value& k = constant(cOp);
+            int64_t code = -1;
+            if (k.isChar()) code = k.as.i;
+            else if (t.op == '=' && k.isString() && asString(k)->length == 1) code = static_cast<int64_t>(asString(k)->at(0));
+            const Fact* const bf = factOf(s, bOp);
+            const Value* const bv = textSeen(s, bOp);
+            K bk = s.kind(bOp);
+            int from = bOp;
+            if ((bk.bits & kCopies) != 0 && (bk.bits & ~kCopies) == 0 && bk.src >= 0) from = bk.src, bk = s.kind(from);
+            if (code >= 0 && ((bf != nullptr && bf->character) || (bv != nullptr && bv->isChar())) && (bk.bits == kEntry || inMemory(bk))) {
+                LOp& l = c.op("eqchk");
+                l.slot = from;
+                l.ki = code;
+                l.slot2 = t.op;
+                c.leaves(l);
+                s.flag = -1;
+                if (t.kind == Typed::Compare) {
+                    c.write(u8(x, 0), K{kBool});
+                    s.top = u8(x, 3);
+                    c.fall(s);
+                    return;
+                }
+                State after = s;
+                after.top = u8(x, 2);
+                c.go(static_cast<uint32_t>(i32(x, 3)), after, c.op("jfalse"));
+                c.fall(after);
+                return;
+            }
+        }
+        // A char against another slot's char (0.9.50297: Snippy's lexer's `c == f.quote`): where either slot holds a char as far as the region
+        // tells, both in memory, the two compared as the VM's == and order compare two chars (eqchs), in the flag; anything but two chars
+        // there as it runs, a miss. Any other untyped instruction on a slot known to hold a char, the VM's (an island): before, the int
+        // guess, a miss each time (Snippy's lexer's regions dropped). WW_TEXT_OPS_VM=1: as before.
+        if (untypedOp && !textOpsVm()) {
+            auto charKnown = [&](int slot) {
+                const Fact* const kf = factOf(s, slot);
+                const Value* const kv = textSeen(s, slot);
+                return (kf != nullptr && kf->character) || (kv != nullptr && kv->isChar());
+            };
+            const bool bChar = !bConst && charKnown(bOp), cChar = !cConst && charKnown(cOp);
+            if (bChar || cChar) {
+                auto inSlot = [&](int slot) {
+                    K k = s.kind(slot);
+                    if ((k.bits & kCopies) != 0 && (k.bits & ~kCopies) == 0 && k.src >= 0) slot = k.src, k = s.kind(slot);
+                    return k.bits == kEntry || inMemory(k) ? slot : -1;
+                };
+                const int from = bConst ? -1 : inSlot(bOp), to = cConst ? -1 : inSlot(cOp);
+                if ((t.kind == Typed::Compare || t.kind == Typed::Jump) && t.form == 0 && from >= 0 && to >= 0 &&
+                    (t.op == '=' || t.op == 'l' || t.op == 'e' || t.op == 'g' || t.op == 'G')) {
+                    LOp& l = c.op("eqchs");
+                    l.slot = from;
+                    l.slot2 = to;
+                    l.ki = t.op;
+                    c.leaves(l);
+                    s.flag = -1;
+                    if (t.kind == Typed::Compare) {
+                        c.write(u8(x, 0), K{kBool});
+                        s.top = u8(x, 3);
+                        c.fall(s);
+                        return;
+                    }
+                    State after = s;
+                    after.top = u8(x, 2);
+                    c.go(static_cast<uint32_t>(i32(x, 3)), after, c.op("jfalse"));
+                    c.fall(after);
+                    return;
+                }
+                island();
+            }
+        }
         // Two strings compared (emitter plan part 11.4): where either slot held a string as the region was made (the other one often an item read in the loop, which
         // held nothing yet), each in memory (as entered, written there, or a copy of such), the VM's own comparison of them by a C++ step (cmpstr), its
         // answer in the flag; a slot that holds no string then, a miss. (Before, an island each time: a loop comparing
@@ -6695,11 +7223,17 @@ struct Region {
                 return k.bits == kEntry || inMemory(k) ? slot : -1;
             };
             auto seenString = [&](int slot) {
-                const Value* v = knownValue(s, slot);
+                const Value* v = textSeen(s, slot);
                 return v != nullptr && v->isString();
             };
             const int from = inSlot(bOp), to = inSlot(cOp);
-            if (from >= 0 && to >= 0 && (seenString(bOp) || seenString(cOp))) {  // (one seen: the other checked as it runs, a miss where it is no string)
+            // (Not against null itself, 0.9.50297: `x == null` of a slot seen holding a string, Snippy's __globPieces and __pyFixedAttrs, a
+            // miss each time it held anything else; isnull below.)
+            auto nullItself = [&](int slot) {
+                const Fact* const nf = factOf(s, slot);
+                return nf != nullptr && nf->isNull;
+            };
+            if (from >= 0 && to >= 0 && !nullItself(bOp) && !nullItself(cOp) && (seenString(bOp) || seenString(cOp))) {  // (one seen: the other checked as it runs, a miss where it is no string)
                 LOp& l = c.op("cmpstr");
                 l.slot = from;
                 l.slot2 = to;
@@ -7464,7 +7998,7 @@ struct Region {
             const size_t k = j + 1;
             if (!in[j].known || wrote.island || wrote.ops.empty() || !wrote.fallsThrough || wrote.fallExit >= 0) continue;
             const LOp& last = wrote.ops.back();
-            const bool plain = last.stem == "copyslot" || last.stem == "setnull" || last.stem == "settrue" || last.stem == "setfalse";
+            const bool plain = last.stem == "copyslot" || last.stem == "setnull" || last.stem == "settrue" || last.stem == "setfalse" || last.stem == "setch";
             if (!plain || last.exit >= 0 || last.jumpTo >= 0 || last.jumpExit >= 0) continue;
             if (ins[k].op != Op::Pop || !in[k].known || results[k].island || into[k] != 1 || entries.count(static_cast<int>(k)) ||
                 resumed.count(static_cast<int>(k)) || !results[k].ops.empty() || in[k].top - 1 != last.slot)
@@ -10882,7 +11416,7 @@ struct Region {
     // its life is found as any value's is, and what is alive beside it is given another register.
     void markFlag() {
         static const std::set<std::string> writers = {"isnull", "hasi", "hasv", "hask", "setadd", "noflag", "loadflag", "idxbool",
-                                                      "hidxbool", "clsflag", "eqsm", "notflag", "cmpstr", "cmpstrk", "sameobj", "isent", "istyp", "iskind"};
+                                                      "hidxbool", "clsflag", "eqsm", "notflag", "cmpstr", "cmpstrk", "eqchk", "eqchs", "sameobj", "isent", "istyp", "iskind"};
         static const std::set<std::string> readers = {"jfalse", "jtrue", "notflag", "setbool", "hsetbool", "storeb"};
         const Reg flag{kFlagSlot, CI};
         auto mark = [&](LOp& l) {
@@ -12347,7 +12881,7 @@ struct Region {
             "waddik", "wsubik", "wmulik", "shlik", "shrik", "ushrik", "ushr32", "chkdivi", "chkshift", "chkbyte", "absi", "rcntae", "rcntai", "rcntde", "rcntdi",
             "jgeii", "jneii", "jnltii", "jnleii", "jngtii", "jngeii", "jneqii", "jeqii", "jnltik", "jnleik", "jngtik", "jngeik", "jneqik", "jeqik",
             "loopltii", "loopleii", "loopgtii", "loopgeii", "loopeqii", "loopneii", "loopltik", "loopleik", "loopgtik", "loopgeik", "loopeqik", "loopneik",
-            "ltii", "leii", "gtii", "geii", "eqii", "ltik", "leik", "gtik", "geik", "eqik", "jfalse", "jtrue", "notflag", "noflag", "isnull", "cmpstr", "cmpstrk", "loadflag",
+            "ltii", "leii", "gtii", "geii", "eqii", "ltik", "leik", "gtik", "geik", "eqik", "jfalse", "jtrue", "notflag", "noflag", "isnull", "cmpstr", "cmpstrk", "eqchk", "eqchs", "loadflag",
             "loadi", "storei", "storeby", "storeb", "nullslot", "poisonslot", "copyslot", "chki", "chkf", "chkint", "chkbyk", "chklist", "fitot", "sumlist", "homesi", "homeli",
             "jump", "safepoint", "loopback", "ret", "addf", "subf", "mulf", "divf", "addfk", "subfk", "mulfk", "divfk", "addfkr", "subfkr", "mulfkr", "divfkr",
             "movf", "negf", "absf", "sqrtf", "minf", "maxf", "setfk", "cvtif", "cvtfi", "floori", "ceili", "roundi", "ltff", "leff", "gtff", "geff", "eqff",
@@ -12355,7 +12889,7 @@ struct Region {
             "jlefk", "loadf", "storef", "homesf", "homelf", "ctxsf", "ctxlf", "ctxsi", "ctxli", "numf", "hidxf", "hidxfk", "hidxw", "hidxwk", "hidxbool",
             "hidxn16s", "hidxn16u", "hidxn32s", "hidxn32u", "hidxnk16s", "hidxnk16u", "hidxnk32s", "hidxnk32u", "ctxk", "storew", "idxf", "idxfk", "idxw",
             "idxwk", "sizew", "getpi", "getpf", "notnull", "getg", "clsflag", "hgetpi", "hgetpf", "lookw", "lookf", "lookv", "hidxv", "hidxpb", "hidxpi", "hidxpf",
-            "hidxp2i", "hidxp2w", "hidxp2h", "setnull", "settrue", "setfalse"};
+            "hidxp2i", "hidxp2w", "hidxp2h", "setnull", "settrue", "setfalse", "setch"};
         auto pure = [&](const LOp& l) { return reads.count(l.stem) != 0; };
         if (!calls.empty()) return false;  // (a call the SSA tier makes itself runs another function: part 6)
         for (const LOp& l : prologue)
@@ -13270,7 +13804,7 @@ int functionHeadOf(const FunctionProto& f, const std::vector<Ins>& all, const st
             // of objects (bounce_classes), its head past the call, so that the lambda had no region and __parallelEach's loop called it
             // in the VM at each item, and it called move into native code. WW_HEAD_IT_CALL=0: not.)
             static const bool itCall = native::onUnlessZero("WW_HEAD_IT_CALL");
-            const bool onIt = itCall && f.name == "<lambda>" && f.arity == 1 && u8(x, 1) == 1;
+            const bool onIt = itCall && x.op == Op::RInvoke && f.name == "<lambda>" && f.arity == 1 && u8(x, 1) == 1;  // (an R_INVOKE alone: another may have no byte 1, 0.9.50297)
             // (A static of a built-in class that native code calls itself, on a global read just before, 0.9.50277: TextFont.width's
             // `__text.width(handle, s)`, its head past it, so that it was not callable. WW_NATIVE_STATICS_VM=1: not.)
             auto onLeafStatic = [&] {
@@ -13561,6 +14095,12 @@ void makeRegionsTimed(FunctionProto& f, const NativeSeen& seen, uint32_t head, s
         // and a value meet (memorySlots): each time with something new, up to seven times more (2026-12-03: three were
         // too few for toww's runFast, each slot written to memory uncovering the next).
         std::set<int> intLists, memorySlots;
+        // First worked out with its strings' and chars' constants the VM's, as before the strings round (0.9.50297), where it is weighed:
+        // refused so, refused, at what it cost before; worth a region so, worked out again with them native code's. (Worked out at once
+        // with them native, many a loop of Snippy's parser and translator went on far past where a constant had ended what was known, to
+        // be refused after all, its calls all the VM's: ww build --exe of sixteen Snippy programs 13.0 s to 15.0 on the AMD, its regions'
+        // making 80 ms to 190 each.) WW_CONSTANTS_FIRST_VM=1: at once.
+        bool constantsLooked = constantsFirstVm() || textOpsVm() || bodyOnly;
         for (int attempt = 0; attempt < 8; attempt++) {
         Region r(f);
         r.seen = &seen;
@@ -13568,6 +14108,7 @@ void makeRegionsTimed(FunctionProto& f, const NativeSeen& seen, uint32_t head, s
         r.intLists = intLists;
         r.memorySlots = memorySlots;
         r.function = head == f.nativeCallHead;
+        r.constantsVm = !constantsLooked;
         // (A loop's, made first, counts what it runs; WW_NATIVE_COUNTS=0: none does.)
         static const bool counted = [] {
             const char* asked = std::getenv("WW_NATIVE_COUNTS");
@@ -13607,6 +14148,12 @@ void makeRegionsTimed(FunctionProto& f, const NativeSeen& seen, uint32_t head, s
                         if (r.in[i].known && r.results[i].island) std::fprintf(stderr, "  the VM's: %s at %u\n", opName(r.ins[i].op), r.ins[i].at);
                 r.waitForCallees();
                 refuse("too little done between what the VM does");
+            }
+            // (Only where the first look left such a constant to the VM, 0.9.50297: a region with none is the same either way, and analysing
+            // each twice made the layout benches 6 to 22% slower on intel, layout_cached_values's regions 3.0 ms of analysis to 5.3.)
+            if (r.constantsVm && r.constantsMet) {
+                constantsLooked = true;
+                continue;
             }
             r.lookAtListsOnce();
             r.allowRoom();
@@ -14102,7 +14649,9 @@ std::unique_ptr<NativeSeen> takeSeen(const FunctionProto& f, const Value* frame,
         if ((v.kind != ValueKind::Obj && !ref) || v.as.obj == nullptr) return;
         Obj* const o = v.as.obj;
         if (met.size() >= kSeenObjects || !met.insert(o).second) return;
-        s.roots.push_back(v);
+        // (Not a frame's place (0.9.50297): no object the collector keeps, and gone with its fiber while the build may wait; its class
+        // and type kept below, all the region reads of it. Marked as a root after its fiber ended: ASan's use-after-free, glob_cases.)
+        if (o->type != ObjType::Places) s.roots.push_back(v);
         switch (o->type) {
             case ObjType::List: {
                 const ObjList* const l = static_cast<const ObjList*>(o);
@@ -14192,6 +14741,13 @@ std::unique_ptr<NativeSeen> takeSeen(const FunctionProto& f, const Value* frame,
     // The globals all, as they are; those the function reads (RGetGlobal, GetImplicit,
     // InvokeImplicit) followed.
     s.globals.assign(globals, globals + globalCount);
+    // Each kept while the build holds them (0.9.50297): the program goes on as the regions are made, a global changed and what it
+    // held collected, and shapeValueClass (any global) and globalSeen (a callee's too) read them (the builder's use-after-free under
+    // ASan, Snippy's glob_cases: about 1 run in 25 a crash, since 0.9.50275 or before).
+    for (size_t k = 0; k < globalCount; k++) {
+        const Value& v = globals[k];
+        if (v.kind == ValueKind::Obj && v.as.obj != nullptr) s.roots.push_back(v);
+    }
     for (const int k : read)
         if (static_cast<size_t>(k) < globalCount) follow(globals[k], 0);
     // Whether each bare name is no member of the object the function runs on (noMemberHere).

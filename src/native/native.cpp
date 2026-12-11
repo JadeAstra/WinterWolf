@@ -22,6 +22,24 @@
 #include "x64.h"
 #include "arm64.h"
 
+#include <mutex>
+#include <string>
+
+namespace ww::native {
+namespace {
+std::mutex builtinNamesLock;
+std::set<std::pair<int, std::string>, std::less<>> builtinNames;
+}  // namespace
+void noteBuiltinMethod(int type, std::string_view name) {
+    std::lock_guard<std::mutex> hold(builtinNamesLock);
+    builtinNames.emplace(type, std::string(name));
+}
+bool builtinMethodNamed(int type, std::string_view name) {
+    std::lock_guard<std::mutex> hold(builtinNamesLock);
+    return builtinNames.count(std::pair<int, std::string>(type, std::string(name))) != 0;
+}
+}  // namespace ww::native
+
 #if WW_NATIVE
 #include <atomic>
 #include <deque>
