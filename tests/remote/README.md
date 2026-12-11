@@ -112,6 +112,15 @@ and `PropertyAliases.txt` and `PropertyValueAliases.txt`, which `tools/jsnip/reg
 the names a JSnip regular expression's `\p{...}` may give from. Under the Unicode License v3,
 `LICENSE-Unicode.txt`.
 
+## cldr-48/
+
+Two files of the Unicode Common Locale Data Repository, release 48
+(https://github.com/unicode-org/cldr, tag release-48), unchanged: `common/supplemental/metaZones.xml`,
+which time zone keeps which metazone over which years, and `common/main/en.xml`, the English names.
+`tools/jsnip/zone-names.ww` makes `lib/JSnip/Runtime/ZoneNames.ww` from them: the names a JSnip
+date's text gives its zone ("Eastern Standard Time"), as V8 has them through ICU. Under the Unicode
+License v3, `LICENSE-Unicode.txt`.
+
 ## NIST's notice
 
 The ACVP-Server repository's notice, kept intact as it asks:

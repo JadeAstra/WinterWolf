@@ -171,17 +171,157 @@ fun jsZoneText(t : float) : string {
   val offset = jsOffsetMs(t).toInt()
   val all = (offset < 0 ? -offset : offset) / 60000
   val sign = offset < 0 ? "-" : "+"
-  return " GMT" + sign + jsPad(all / 60, 2) + jsPad(all % 60, 2) + " (" + jsZoneName(sign, all) + ")"
+  return " GMT" + sign + jsPad(all / 60, 2) + jsPad(all % 60, 2) + " (" + jsZoneName(t, sign, all) + ")"
 }
 
-// The zone's name as V8 shows it: UTC's, else the offset (V8 takes zones' long names from CLDR,
-// which JSnip does not have).
-fun jsZoneName(sign : string, minutes : int) : string {
-  val id = jsLocalZone().id
-  if (id == "UTC" or id == "Etc/UTC" or id == "Etc/UCT" or id == "UCT" or id == "Etc/Universal" or id == "Universal" or id == "Etc/Zulu" or id == "Zulu") {
-    return "Coordinated Universal Time"
+// The zones' English names, from CLDR as V8 has them (ZoneNames.ww), read the first time one is
+// asked for: each zone's metazones and when, each metazone's standard, daylight and generic
+// names, the few zones' own names, and tz's newer names for zones CLDR keeps as they were.
+val jsZonePeriods : Map<string, List<List<string>>?> = {:}
+val jsMetazoneNames : Map<string, List<string>?> = {:}
+val jsZoneOwnNames : Map<string, List<string>?> = {:}
+val jsZoneAliases : Map<string, string> = {:}
+
+fun jsZoneNamesRead() {
+  if (jsMetazoneNames.isNotEmpty()) { return }
+  for line in jsZoneNameData.split("\n") {
+    val f = line.split("|")
+    if (f[0] == "Z") {
+      if (!(f[1] in jsZonePeriods.keys)) { jsZonePeriods[f[1]] = [] }
+      jsZonePeriods[f[1]]!!.add([f[2], f[3], f[4]])
+    } else if (f[0] == "M") {
+      jsMetazoneNames[f[1]] = [f[2], f[3], f[4]]
+    } else if (f[0] == "O") {
+      jsZoneOwnNames[f[1]] = [f[2], f[3]]
+    } else if (f[0] == "A") {
+      jsZoneAliases[f[1]] = f[2]
+    }
   }
-  return "GMT" + sign + jsPad(minutes / 60, 2) + ":" + jsPad(minutes % 60, 2)
+}
+
+// Whether summer time is kept at `seconds` as ICU's data has it, which is tz's in its older form
+// with no negative saving: where tz has a zone's summer as its standard time and its winter as a
+// saving below it (Dublin's, Morocco's apart from Ramadan, Namibia's from 1994 to 2017), ICU has the
+// summer as the saving. A saving is negative where its offset is below the standard time's on both
+// sides of it (or on the one side where it has only one). Whether the zone has any is looked for once, every two weeks from 1916 to 2100.
+val jsNegativeSaving : Map<string, bool> = {:}
+
+fun jsIcuDaylight(zone : TimeZone, seconds : int) : bool {
+  val at = Instant.fromEpochSeconds(seconds)
+  val daylight = zone.isDaylightTime(at)
+  if (!(zone.id in jsNegativeSaving.keys)) {
+    var found = false
+    var standardBefore = 0
+    var seenStandard = false
+    var inSaving = false
+    var savingOffset = 0
+    var s = -1704067200
+    while (s < 4102444800 and !found) {
+      val i = Instant.fromEpochSeconds(s)
+      val d = zone.isDaylightTime(i)
+      val o = zone.offsetAt(i).totalSeconds
+      if (d) {
+        if (!inSaving) { inSaving = true; savingOffset = o }
+      } else {
+        if (inSaving and seenStandard and savingOffset < standardBefore and savingOffset < o) { found = true }
+        inSaving = false
+        seenStandard = true
+        standardBefore = o
+      }
+      s += 1209600
+    }
+    jsNegativeSaving[zone.id] = found
+  }
+  if (!jsNegativeSaving[zone.id, default = false]) { return daylight }
+  // The other kind's offsets on both sides, within a year: a saving below the standard time on
+  // both is standard time to ICU, and a standard time above a saving on both is its summer.
+  val offset = zone.offsetAt(at).totalSeconds
+  var before : int? = null
+  var after : int? = null
+  for step in 1..26 {
+    if (before == null) {
+      val i = Instant.fromEpochSeconds(seconds - step * 1209600)
+      if (zone.isDaylightTime(i) != daylight) { before = zone.offsetAt(i).totalSeconds }
+    }
+    if (after == null) {
+      val i = Instant.fromEpochSeconds(seconds + step * 1209600)
+      if (zone.isDaylightTime(i) != daylight) { after = zone.offsetAt(i).totalSeconds }
+    }
+  }
+  // (Where the other kind is on one side only, as when a zone stops keeping summer time, that side
+  // decides.)
+  if (before == null and after == null) { return daylight }
+  val below = (before == null or offset < before!!) and (after == null or offset < after!!)
+  val above = (before == null or before!! < offset) and (after == null or after!! < offset)
+  return daylight ? !below : above
+}
+
+// For a t before 1970 or past 2^31 seconds, V8 looks for summer time on the same day of a year
+// from 2008 to 2037 as long as t's and starting on the same weekday (V8's EquivalentTime).
+fun jsEquivalentTime(t : float) : float {
+  if (t >= 0.0 and t <= 2147483647000.0) { return t }
+  val p = jsDateParts(t)
+  val leap = p[0] % 4 == 0 and (p[0] % 100 != 0 or p[0] % 400 == 0)
+  var weekDay = (jsDaysFromCivil(p[0], 1, 1) + 4) % 7
+  if (weekDay < 0) { weekDay += 7 }
+  val recent = (leap ? 1956 : 1967) + (weekDay * 12) % 28
+  val year = 2008 + (recent + 3 * 28 - 2008) % 28
+  val days = jsDaysFromCivil(year, p[1] + 1, p[2])
+  return days.toFloat() * jsMsPerDay + (p[3] * 3600000 + p[4] * 60000 + p[5] * 1000 + p[6]).toFloat()
+}
+
+// The zone's two names, standard and summer, as ICU's TimeZone::getDisplayName gives them (LONG),
+// made the first time each is asked for and kept, as V8 keeps them: the zone's own name, else its
+// metazone's now (whatever the date being shown); where there is none, the zone's offset now
+// without summer time ("GMT+05:45"), with its saving added for the summer name if the zone keeps
+// summer time this year. The zone as CLDR names it: tz's newer names mapped to CLDR's, and a name
+// CLDR does not know (a link: "US/Eastern") followed to its zone.
+val jsZoneNamesKept : Map<string, string> = {:}
+
+fun jsZoneName(t : float, sign : string, minutes : int) : string {
+  val zone = jsLocalZone()
+  val daylight = jsIcuDaylight(zone, (jsEquivalentTime(t) / 1000.0).floor().toInt())
+  val key = (daylight ? "D|" : "S|") + zone.id
+  val kept = jsZoneNamesKept[key, default = ""]
+  if (kept != "") { return kept }
+  jsZoneNamesRead()
+  var id = jsZoneAliases[zone.id, default = zone.id]
+  if (!(id in jsZonePeriods.keys) and !(id in jsZoneOwnNames.keys)) {
+    val canonical = zone.canonicalId
+    id = jsZoneAliases[canonical, default = canonical]
+  }
+  var name = ""
+  val own = jsZoneOwnNames[id, default = null]
+  if (own !== null) { name = daylight ? own!![1] : own!![0] }
+  val periods = jsZonePeriods[id, default = null]
+  if (name == "" and periods !== null) {
+    for period in periods!! {
+      if (period[2] != "") { continue }
+      val names = jsMetazoneNames[period[0], default = null]
+      if (names !== null) { name = daylight ? names!![1] : names!![0] }
+    }
+  }
+  if (name == "") {
+    // The zone's offsets over this year, every two weeks.
+    val now = Instant.now().epochSeconds
+    val yearStart = (jsDaysFromCivil(jsDateParts(now.toFloat() * 1000.0)[0], 1, 1) * 86400)
+    var least = 1000000
+    var most = -1000000
+    var keeps = false
+    var s = yearStart
+    while (s < yearStart + 31622400) {
+      val o = zone.offsetAt(Instant.fromEpochSeconds(s)).totalSeconds
+      if (o < least) { least = o }
+      if (o > most) { most = o }
+      if (jsIcuDaylight(zone, s)) { keeps = true }
+      s += 1209600
+    }
+    val offset = (least + (daylight and keeps ? most - least : 0)) / 60
+    val all = offset < 0 ? -offset : offset
+    name = "GMT" + (offset < 0 ? "-" : "+") + jsPad(all / 60, 2) + ":" + jsPad(all % 60, 2)
+  }
+  jsZoneNamesKept[key] = name
+  return name
 }
 
 // Date.prototype.toString's text.

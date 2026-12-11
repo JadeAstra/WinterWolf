@@ -54,7 +54,9 @@ zone's calendar; a time the clocks skip is taken as the same time after the skip
 twice as the earlier (`zone.offsetsAt(local)` gives none, one or two offsets). `offsetAt`,
 `isDaylightTime`, `nextTransition` and `previousTransition` answer for a moment; `TimeZone.system()`
 is the system's zone (UTC in a sandbox, which still reads the database), `TimeZone.availableIds()`
-its names and `TimeZone.dataVersion()` the database's version. Fixed offsets are zones too:
+its names and `TimeZone.dataVersion()` the database's version. `zone.canonicalId` is the zone's
+own name where it was made with another (a link: `TimeZone("US/Eastern").canonicalId` is
+`"America/New_York"`), as the database ww carries has its links. Fixed offsets are zones too:
 `TimeZone("+05:30")`, `TimeZone("UTC-3")`; a `UtcOffset` prints as ISO 8601 does (`+01:00`, `Z`).
 
 ## Tasks
