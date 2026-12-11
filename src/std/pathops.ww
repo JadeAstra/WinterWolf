@@ -1,0 +1,486 @@
+// ---- Shapes joined, cut and overlapped (Path.union, intersect, subtract, xor, unionOf) ----
+//
+// The way it works, our own: the shapes are cut into straight edges; every edge is split where
+// another crosses it, touches it or runs along it, so that the edges meet only at their ends;
+// edges that lie on each other become one, counting how many times each shape goes along it
+// each way. These edges cut the plane into faces. Going across an edge changes how many times
+// each shape winds round the point by that count, so once the winding of one face of each
+// connected piece is known (from the pieces round it), every face's is. A face is inside the
+// result if the operation says so of what each shape's fill rule makes of its windings; the
+// result's outline is the edges with the inside on one side and not the other, walked round
+// with the inside on the left, so its outer contours go one way and its holes the other.
+
+// One of the operations: the shapes together, where both are, the first without the second,
+// where one is and not the other, and the first alone (its outline, as it is filled).
+const __clipUnion = 0
+const __clipIntersect = 1
+const __clipSubtract = 2
+const __clipXor = 3
+const __clipAlone = 4
+
+// `a` and `b` joined by operation `op`, curves cut for `pixels` pixels a unit.
+fun __clipShapes(a : view Path, b : view Path?, op : int, pixels : float) : Path {
+  val clip = __Clip()
+  clip.add(a, pixels, 0)
+  if (b != null) { clip.add(b, pixels, 1) }
+  return clip.result(op, a.fillRule, b?.fillRule ?: FillRule.nonZero)
+}
+
+// All of `shapes` together: each first made the outline of what it fills, which winds once
+// round every point inside it, so that all of them winding round a point at least once is
+// where any of them is.
+fun __clipUnionOf(shapes : view List<Shape>, pixels : float) : Path {
+  val clip = __Clip()
+  for (shape in shapes) {
+    val own = __clipShapes(__pathOf(shape), null, __clipAlone, pixels)
+    clip.add(own, pixels, 0)
+  }
+  return clip.result(__clipAlone, FillRule.nonZero, FillRule.nonZero)
+}
+
+class __Clip {
+  // The edges as given: from (x0, y0) to (x1, y1), four numbers each, and which shape (0, 1).
+  private val edges : List<float> = []
+  private val shapeOf : List<int> = []
+
+  // The contours of `path` as straight edges of shape `which`.
+  fun add(path : view Path, pixels : float, which : int) {
+    val flat = path.flatten(pixels)
+    var i = 0
+    while (i < flat.size) {
+      val n = flat[i].toInt()
+      val first = i + 1
+      for (j in 0 ..< n) {
+        val a = first + 2 * j
+        val c = first + 2 * ((j + 1) % n)
+        if (flat[a] != flat[c] or flat[a + 1] != flat[c + 1]) {
+          edges.add(flat[a])
+          edges.add(flat[a + 1])
+          edges.add(flat[c])
+          edges.add(flat[c + 1])
+          shapeOf.add(which)
+        }
+      }
+      i = first + 2 * n
+    }
+  }
+
+  // The places, x and y, of the points where edges meet, each once.
+  private val px : List<float> = []
+  private val py : List<float> = []
+  // How far apart two places may be and still be taken as one, and a point that near an edge be
+  // on it: 2 to the power 32 times less than the largest number of either shape.
+  private var near = 1.0
+
+  // Where each edge is to be split: for edge e, null or its splits, three numbers each: how far
+  // along it (0 to 1), x and y.
+  private val splits : List<List<float>?> = []
+
+  private fun split(e : int, t : float, x : float, y : float) {
+    var s = splits[e]
+    if (s == null) {
+      s = []
+      splits[e] = s
+    }
+    s.add(t)
+    s.add(x)
+    s.add(y)
+  }
+
+  // Splits edge `e` at (x, y) if the point is on it and not at either end; whether it is on it,
+  // at an end or not.
+  private fun splitAt(e : int, x : float, y : float) : bool {
+    val ax = edges[4 * e]
+    val ay = edges[4 * e + 1]
+    val rx = edges[4 * e + 2] - ax
+    val ry = edges[4 * e + 3] - ay
+    val length = Math.hypot(rx, ry)
+    val t = ((x - ax) * rx + (y - ay) * ry) / (length * length)
+    if (t * length < -near or (1.0 - t) * length < -near) { return false }
+    if (Math.abs(rx * (y - ay) - ry * (x - ax)) / length > near) { return false }
+    if (t * length > near and (1.0 - t) * length > near) { split(e, t, x, y) }
+    return true
+  }
+
+  // Splits edges `i` and `j` where they meet: an end of one on the other, or a crossing.
+  private fun meet(i : int, j : int) {
+    val ax = edges[4 * i]
+    val ay = edges[4 * i + 1]
+    val bx = edges[4 * i + 2]
+    val by = edges[4 * i + 3]
+    val cx = edges[4 * j]
+    val cy = edges[4 * j + 1]
+    val dx = edges[4 * j + 2]
+    val dy = edges[4 * j + 3]
+    // Where an end of one is on the other, that is where they meet (or they lie along each other,
+    // and meet at each such end): an edge going on straight from where another ends, or nearly,
+    // would otherwise cross it a little way off that end, the numbers of so shallow a crossing
+    // being far less exact than the ends.
+    val c = splitAt(i, cx, cy)
+    val d = splitAt(i, dx, dy)
+    val a = splitAt(j, ax, ay)
+    val b = splitAt(j, bx, by)
+    if (a or b or c or d) { return }
+    val rx = bx - ax
+    val ry = by - ay
+    val sx = dx - cx
+    val sy = dy - cy
+    val cross = rx * sy - ry * sx
+    val lengthR = Math.hypot(rx, ry)
+    val lengthS = Math.hypot(sx, sy)
+    // Lines as near to lying along each other as this cross only at their ends, found above.
+    if (Math.abs(cross) <= 1e-12 * lengthR * lengthS) { return }
+    val t = ((cx - ax) * sy - (cy - ay) * sx) / cross
+    val u = ((cx - ax) * ry - (cy - ay) * rx) / cross
+    if (t * lengthR <= near or (1.0 - t) * lengthR <= near or u * lengthS <= near or (1.0 - u) * lengthS <= near) { return }
+    val x = ax + t * rx
+    val y = ay + t * ry
+    split(i, t, x, y)
+    split(j, u, x, y)
+  }
+
+  // The edges once split, each once whichever way it was gone along: its two points (the
+  // smaller number first), and how many times each shape goes along it from the first to the
+  // second, less the times it goes back.
+  private val from : List<int> = []
+  private val to : List<int> = []
+  private val count0 : List<int> = []
+  private val count1 : List<int> = []
+
+  // The outline of what operation `op` makes of the two shapes, filled by `rule0` and `rule1`.
+  fun result(op : int, rule0 : FillRule, rule1 : FillRule) : Path {
+    val made = Path()
+    val n = shapeOf.size
+    if (n == 0) { return made }
+    var largest = 0.0
+    for (v in edges) { largest = Math.max(largest, Math.abs(v)) }
+    if (largest == 0.0) { return made }
+    near = largest / 4294967296.0
+    for (i in 0 ..< n) { splits.add(null) }
+    findMeetings(n)
+    joinEdges(n)
+    return outline(op, rule0, rule1)
+  }
+
+  // Each pair of edges whose boxes overlap, met: the edges in order of their left ends, each
+  // against those after it that begin before it ends.
+  private fun findMeetings(n : int) {
+    val left : List<float> = List(n) { e -> Math.min(edges[4 * e], edges[4 * e + 2]) }
+    val order : List<int> = List(n) { e -> e }
+    order.sortBy { e -> left[e] }
+    for (a in 0 ..< n) {
+      val i = order[a]
+      val right = Math.max(edges[4 * i], edges[4 * i + 2]) + near
+      val top = Math.min(edges[4 * i + 1], edges[4 * i + 3]) - near
+      val bottom = Math.max(edges[4 * i + 1], edges[4 * i + 3]) + near
+      var b = a + 1
+      while (b < n) {
+        val j = order[b]
+        if (left[j] > right) { break }
+        if (Math.max(edges[4 * j + 1], edges[4 * j + 3]) >= top and Math.min(edges[4 * j + 1], edges[4 * j + 3]) <= bottom) {
+          meet(i, j)
+        }
+        b += 1
+      }
+    }
+  }
+
+  // The edges split where they meet, and those lying on each other made one.
+  private fun joinEdges(n : int) {
+    // Every place an edge begins or ends, then every place one is split, its splits in order
+    // along it (there are seldom more than a few).
+    val atX : List<float> = []
+    val atY : List<float> = []
+    for (i in 0 ..< 4 * n step 2) {
+      atX.add(edges[i])
+      atY.add(edges[i + 1])
+    }
+    val splitsAt : List<int> = List(n) { 0 }
+    for (e in 0 ..< n) {
+      val s = splits[e]
+      if (s == null) { continue }
+      val k = s.size / 3
+      for (a in 1 ..< k) {
+        var b = a
+        while (b > 0 and s[3 * b - 3] > s[3 * b]) {
+          for (c in 0 ..< 3) {
+            val keep = s[3 * b - 3 + c]
+            s[3 * b - 3 + c] = s[3 * b + c]
+            s[3 * b + c] = keep
+          }
+          b -= 1
+        }
+      }
+      splitsAt[e] = atX.size
+      for (a in 0 ..< k) {
+        atX.add(s[3 * a + 1])
+        atY.add(s[3 * a + 2])
+      }
+    }
+    // Places as near each other as `near` are one point, at the first of them: so an end of an
+    // edge, where there is one, and not a split worked out to be there.
+    val m = atX.size
+    val same : List<int> = List(m) { i -> i }
+    val order : List<int> = List(m) { i -> i }
+    order.sortBy { i -> atX[i] }
+    for (a in 0 ..< m) {
+      val i = order[a]
+      var b = a + 1
+      while (b < m and atX[order[b]] - atX[i] <= near) {
+        val j = order[b]
+        if (Math.abs(atY[j] - atY[i]) <= near) { __clipJoin(same, i, j) }
+        b += 1
+      }
+    }
+    val pointOf : List<int> = List(m) { -1 }
+    for (i in 0 ..< m) {
+      val first = __clipRoot(same, i)
+      if (pointOf[first] < 0) {
+        pointOf[first] = px.size
+        px.add(atX[first])
+        py.add(atY[first])
+      }
+      pointOf[i] = pointOf[first]
+    }
+    val edgeAt : Map<int, int> = {:}
+    for (e in 0 ..< n) {
+      val at : List<int> = [pointOf[2 * e]]
+      val s = splits[e]
+      if (s != null) {
+        for (a in 0 ..< s.size / 3) { at.add(pointOf[splitsAt[e] + a]) }
+      }
+      at.add(pointOf[2 * e + 1])
+      val which = shapeOf[e]
+      for (a in 0 ..< at.size - 1) {
+        val p = at[a]
+        val q = at[a + 1]
+        if (p == q) { continue }
+        val low = Math.min(p, q)
+        val high = Math.max(p, q)
+        val key = low * 2147483648 + high
+        var index = edgeAt[key]
+        if (index == null) {
+          index = from.size
+          edgeAt[key] = index
+          from.add(low)
+          to.add(high)
+          count0.add(0)
+          count1.add(0)
+        }
+        val way = p < q ? 1 : -1
+        if (which == 0) { count0[index] += way } else { count1[index] += way }
+      }
+    }
+  }
+
+  // The outline, from the edges that some shape goes along more one way than the other.
+  private fun outline(op : int, rule0 : FillRule, rule1 : FillRule) : Path {
+    // The edges kept, each two ways: half-edge 2k goes from from[k] to to[k], 2k + 1 back.
+    val kept : List<int> = []
+    for (k in 0 ..< from.size) {
+      if (count0[k] != 0 or count1[k] != 0) { kept.add(k) }
+    }
+    val halves = 2 * kept.size
+    val made = Path()
+    if (halves == 0) { return made }
+    val start : List<int> = List(halves) { h -> h % 2 == 0 ? from[kept[h / 2]] : to[kept[h / 2]] }
+    val end : List<int> = List(halves) { h -> h % 2 == 0 ? to[kept[h / 2]] : from[kept[h / 2]] }
+    // Each point's half-edges going out, in order of their angle; and where each is in that order.
+    val points = px.size
+    val out : List<List<int>> = List(points) { [] }
+    for (h in 0 ..< halves) { out[start[h]].add(h) }
+    val angle : List<float> = List(halves) { h -> Math.atan2(py[end[h]] - py[start[h]], px[end[h]] - px[start[h]]) }
+    val place : List<int> = List(halves) { 0 }
+    for (p in 0 ..< points) {
+      val list = out[p]
+      if (list.size > 1) { list.sortBy { h -> angle[h] } }
+      for (i in 0 ..< list.size) { place[list[i]] = i }
+    }
+    // The faces: each half-edge has one on its left, gone round by taking at the far end the
+    // half-edge next to the way back, turning the other way from the angles' order.
+    val face : List<int> = List(halves) { -1 }
+    val faceStart : List<int> = []
+    for (h in 0 ..< halves) {
+      if (face[h] >= 0) { continue }
+      val f = faceStart.size
+      faceStart.add(h)
+      var g = h
+      while (face[g] < 0) {
+        face[g] = f
+        g = __clipNext(g, out, place, end)
+      }
+    }
+    // The connected pieces, each with its leftmost point (the lowest, of several).
+    val piece : List<int> = List(points) { p -> p }
+    for (h in 0 ..< halves step 2) { __clipJoin(piece, start[h], end[h]) }
+    val leftmost : Map<int, int> = {:}
+    for (p in 0 ..< points) {
+      if (out[p].isEmpty()) { continue }
+      val r = __clipRoot(piece, p)
+      val best = leftmost[r]
+      if (best == null or px[p] < px[best] or (px[p] == px[best] and py[p] < py[best])) { leftmost[r] = p }
+    }
+    // The windings of each face: the face outside each piece, from the other pieces' edges
+    // round its leftmost point, and from there every face of the piece, across its edges.
+    val faces = faceStart.size
+    val winding0 : List<int> = List(faces) { 0 }
+    val winding1 : List<int> = List(faces) { 0 }
+    val known : List<bool> = List(faces) { false }
+    val queue : List<int> = []
+    for ((r, p) in leftmost) {
+      // Its outside lies round the point beyond the half-edge at the greatest angle.
+      val list = out[p]
+      val f = face[list[list.size - 1]]
+      var w0 = 0
+      var w1 = 0
+      for (h in 0 ..< halves step 2) {
+        if (__clipRoot(piece, start[h]) == r) { continue }
+        val k = kept[h / 2]
+        val turn = __clipCrossing(px[start[h]], py[start[h]], px[end[h]], py[end[h]], px[p], py[p])
+        w0 += turn * count0[k]
+        w1 += turn * count1[k]
+      }
+      winding0[f] = w0
+      winding1[f] = w1
+      known[f] = true
+      queue.add(f)
+    }
+    var q = 0
+    while (q < queue.size) {
+      val f = queue[q]
+      q += 1
+      var h = faceStart[f]
+      while (true) {
+        val other = face[h + (h % 2 == 0 ? 1 : -1)]
+        if (!known[other]) {
+          // Going across h from its left to its right takes away what h counts.
+          val k = kept[h / 2]
+          val way = h % 2 == 0 ? 1 : -1
+          winding0[other] = winding0[f] - way * count0[k]
+          winding1[other] = winding1[f] - way * count1[k]
+          known[other] = true
+          queue.add(other)
+        }
+        h = __clipNext(h, out, place, end)
+        if (h == faceStart[f]) { break }
+      }
+    }
+    val inside : List<bool> = List(faces) { f ->
+      val in0 = rule0 == FillRule.nonZero ? winding0[f] != 0 : winding0[f] % 2 != 0
+      val in1 = rule1 == FillRule.nonZero ? winding1[f] != 0 : winding1[f] % 2 != 0
+      op == __clipUnion ? in0 or in1 : op == __clipIntersect ? in0 and in1 : op == __clipSubtract ? in0 and !in1
+        : op == __clipXor ? in0 != in1 : in0
+    }
+    // The outline: the half-edges with the inside on their left and not on their right.
+    val edge : List<bool> = List(halves) { h -> inside[face[h]] and !inside[face[h + (h % 2 == 0 ? 1 : -1)]] }
+    val used : List<bool> = List(halves) { false }
+    for (h in 0 ..< halves) {
+      if (!edge[h] or used[h]) { continue }
+      val ring : List<float> = []
+      var g = h
+      while (!used[g]) {
+        used[g] = true
+        ring.add(px[start[g]])
+        ring.add(py[start[g]])
+        // On at the far end along the first edge of the outline, turning from the way back as
+        // the faces are gone round, so that where outlines touch at a point each goes its own way.
+        val list = out[end[g]]
+        var i = place[g + (g % 2 == 0 ? 1 : -1)]
+        while (true) {
+          i = i == 0 ? list.size - 1 : i - 1
+          if (edge[list[i]]) { break }
+        }
+        g = list[i]
+      }
+      __clipRing(made, ring, near)
+    }
+    made.fillRule = FillRule.nonZero
+    return made
+  }
+}
+
+// The half-edge after `h` round the face on its left.
+fun __clipNext(h : int, out : view List<List<int>>, place : view List<int>, end : view List<int>) : int {
+  val list = out[end[h]]
+  val back = place[h + (h % 2 == 0 ? 1 : -1)]
+  return list[back == 0 ? list.size - 1 : back - 1]
+}
+
+// Union-find over the points: the piece `p` is in.
+fun __clipRoot(piece : List<int>, p : int) : int {
+  var r = p
+  while (piece[r] != r) { r = piece[r] }
+  var a = p
+  while (piece[a] != r) {
+    val up = piece[a]
+    piece[a] = r
+    a = up
+  }
+  return r
+}
+
+fun __clipJoin(piece : List<int>, a : int, b : int) {
+  val ra = __clipRoot(piece, a)
+  val rb = __clipRoot(piece, b)
+  // The smaller the root, so that a group of places is at its first.
+  if (ra < rb) { piece[rb] = ra } else if (rb < ra) { piece[ra] = rb }
+}
+
+// How the edge from (x0, y0) to (x1, y1) winds round (px, py): 1 if it goes up across the line
+// to the right of the point with the point on its left, -1 down with the point on its right, 0
+// if it does not cross that line.
+fun __clipCrossing(x0 : float, y0 : float, x1 : float, y1 : float, px : float, py : float) : int {
+  if (y0 <= py and y1 > py) {
+    if ((x1 - x0) * (py - y0) - (px - x0) * (y1 - y0) > 0.0) { return 1 }
+  } else if (y1 <= py and y0 > py) {
+    if ((x1 - x0) * (py - y0) - (px - x0) * (y1 - y0) < 0.0) { return -1 }
+  }
+  return 0
+}
+
+// A contour of the outline added to `path`, without the points along straight runs (where an
+// edge was split): a point is left out if it is within `near` of the line between the points
+// either side of it and between them. One of fewer than three points is no contour.
+fun __clipRing(path : Path, ring : view List<float>, near : float) {
+  val kept : List<float> = []
+  val n = ring.size / 2
+  for (i in 0 ..< n) {
+    val x = ring[2 * i]
+    val y = ring[2 * i + 1]
+    while (kept.size >= 4 and __clipStraight(kept[kept.size - 4], kept[kept.size - 3], kept[kept.size - 2], kept[kept.size - 1], x, y, near)) {
+      kept.removeAt(kept.size - 1)
+      kept.removeAt(kept.size - 1)
+    }
+    kept.add(x)
+    kept.add(y)
+  }
+  // Round the end, where the contour closes.
+  var changed = true
+  while (changed and kept.size >= 6) {
+    changed = false
+    val m = kept.size
+    if (__clipStraight(kept[m - 4], kept[m - 3], kept[m - 2], kept[m - 1], kept[0], kept[1], near)) {
+      kept.removeAt(m - 1)
+      kept.removeAt(m - 2)
+      changed = true
+    } else if (__clipStraight(kept[m - 2], kept[m - 1], kept[0], kept[1], kept[2], kept[3], near)) {
+      kept.removeAt(0)
+      kept.removeAt(0)
+      changed = true
+    }
+  }
+  if (kept.size < 6) { return }
+  path.moveTo(kept[0], kept[1])
+  for (i in 1 ..< kept.size / 2) { path.lineTo(kept[2 * i], kept[2 * i + 1]) }
+  path.close()
+}
+
+// Whether (bx, by) is on the straight way from (ax, ay) to (cx, cy), within `near`.
+fun __clipStraight(ax : float, ay : float, bx : float, by : float, cx : float, cy : float, near : float) : bool {
+  val rx = cx - ax
+  val ry = cy - ay
+  val length = Math.hypot(rx, ry)
+  if (length == 0.0) { return false }
+  if (Math.abs(rx * (by - ay) - ry * (bx - ax)) / length > near) { return false }
+  return (bx - ax) * rx + (by - ay) * ry > 0.0 and (cx - bx) * rx + (cy - by) * ry > 0.0
+}
