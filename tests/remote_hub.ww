@@ -1,10 +1,12 @@
-// The test hub (the user, 2026-12-09: "can we have the test window that lists machines stay open
-// on this computer and all tests run through it, don't close it ever"): turned on, the first run
-// starts it; a run through it prints what the run prints, ends with its exit code and has its
-// report written; a second run waits its turn; a quiet hold keeps runs waiting until it ends; a run
-// whose runner goes away is stopped; turned off, it ends. A hub of its own: its folder in this
-// test's (LOCALAPPDATA), its port and the one-run-at-a-time port others (this test runs within a
-// run), its window hidden.
+// The test hub on its own (the user, 2026-12-09: "can we have the test window that lists machines
+// stay open on this computer and all tests run through it, don't close it ever"): turned on, the
+// first run starts it; a run through it prints what the run prints, ends with its exit code and has
+// its report written; a second run waits its turn; a quiet hold keeps runs waiting until it ends; a
+// run whose runner goes away is stopped; the runs' temporary folder; turned off, it ends. A hub of
+// its own: its folder in this test's (LOCALAPPDATA), its port and the one-run-at-a-time port others
+// (this test runs within a run), its window hidden. With a test server: remote_hub_2.ww; a stress
+// run's count: remote_hub_3.ww (split off 2026-12-11, so that each part stays well inside the time
+// limit on intel under a suite's load).
 // from source only: it starts the runner next to this file
 // windows only: the hub is this computer's window, on Windows
 import "runner/hublink".*
@@ -100,66 +102,6 @@ println(status().contains("temporary files of runs here: ${hubTmp.text}"))   // 
 val inTmp = run(["--console", "--only", "tmp.ww", "--ways", "script"])
 println(inTmp.output.trim(), hubTmp.list().isEmpty())   // expect: 1 passed, 0 failed true
 println(run(["--hub", "tmp", "off"]).exitCode, status().contains("temporary files"))   // expect: 0 false
-
-// A free test server (the user, 2026-12-09: "why are they all waiting on this pc when intel and amd
-// are idle?"): a run that would wait for this computer goes there instead, unless --here.
-val server = Process([ww, FilePath(tests, "runner/server.ww").text, "--state", FilePath(dir, "server").text, "--port", "0", "--pair-port", "0",
-                      "--console", "--local"], directory = dir, environment = {"WW_TEST_RUN_PORT": "${freePort()}"}, limits = ProcessLimits(processes = 64))
-fun after(line : string, mark : string, until : string) : string {
-  val from = line.indexOf(mark) + mark.size
-  val to = line.indexOf(until, from)
-  return line[from..<(to < 0 ? line.size : to)]
-}
-var serverPort = 0
-var pairPort = 0
-var code = ""
-while (code == "") {
-  val line = server.output.readLine() ?: break
-  if (line!!.contains("listening on port ")) { serverPort = after(line!!, "listening on port ", " ").toInt() }
-  if (line!!.contains("pairing code: ")) {
-    code = after(line!!, "pairing code: ", " ")
-    pairPort = after(line!!, "(on port ", ",").toInt()
-  }
-}
-thread(daemon = true) { while (server.output.readLine() != null) { } }
-println(run(["--pair", code, "--address", "127.0.0.1:$serverPort", "--pair-port", "$pairPort", "--name", "spare"]).exitCode)   // expect: 0
-val spareFree = waitFor { status().contains("test servers free: spare") }
-println(spareFree)   // expect: true
-if (!spareFree) { println(status(), FilePath(dir, "WinterWolf/test-hub/hub.log").readText()) }   // why, where it was not
-FilePath(repo, "tests/slower.ww").writeText("val until = clock() + 20.0\nwhile (clock() < until) { }\nprintln(\"slower\")   ${expects}slower\n")
-val busyHere = start(["--console", "--only", "slower.ww", "--ways", "script"])
-println(waitFor { status().contains("this computer: run 8") })   // expect: true
-val moved = run(["--console", "--only", "hello.ww", "--ways", "script"])
-println(moved.exitCode, moved.output.trim().lines().last(), moved.error.contains("the run goes to spare"))   // expect: 0 1 passed, 0 failed true
-val kept = run(["--console", "--only", "hello.ww", "--ways", "script", "--here"])
-println(kept.exitCode, kept.error.contains("the run goes to"), kept.error.contains("waiting: 1 before it on this computer"))   // expect: 0 false true
-println(busyHere.waitFor())   // expect: 0
-
-// The hub's order (the user, 2026-12-10: "first amd then intel and then on this pc only when the
-// other 2 are busy"): a server named goes first, this computer free or not; a name not paired refused.
-println(run(["--hub", "order", "nosuch"]).exitCode)   // expect: 2
-println(run(["--hub", "order", "spare"]).output.startsWith("a run that may move goes to the first free of: spare, this computer"))   // expect: true
-println(status().contains("a run that may move goes to the first free of: spare, this computer"))   // expect: true
-println(waitFor { status().contains("test servers free: spare") })   // expect: true
-val ordered = run(["--console", "--only", "hello.ww", "--ways", "script"])
-println(ordered.exitCode, ordered.error.contains("the run goes to spare, free and before this computer in the hub's order"))   // expect: 0 true
-println(run(["--hub", "order", "off"]).exitCode, status().contains("first free of: this computer"))   // expect: 0 true
-server.kill()
-
-// A stress run says which setting it is in, its checks counted in that one (the user, 2026-12-10:
-// "fix the stress run check count in the hub"): in a setting after the first, none of its one
-// check done yet (the count had gone on from the settings before, "1 of 1").
-FilePath(repo, "tests/brief.ww").writeText("val until = clock() + 1.5
-while (clock() < until) { }
-println(\"brief\")   ${expects}brief
-")
-val stressed = start(["--console", "--only", "brief.ww", "--ways", "script", "--stress"])
-val inLater = waitFor {
-  val now = status()
-  now.contains(", setting ") and !now.contains(", setting 1 of ") and now.contains("): 0 of 1 checks done, 0 failed, since")
-}
-println(inLater)   // expect: true
-println(stressed.waitFor())   // expect: 0
 
 // Turned off: it ends, and runs go on their own.
 println(run(["--hub", "off"]).exitCode, waitFor { !hubUp() })   // expect: 0 true

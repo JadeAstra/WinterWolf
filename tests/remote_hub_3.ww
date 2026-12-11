@@ -1,0 +1,78 @@
+// The test hub's count of a stress run, and the hub turned off (the third part of remote_hub.ww,
+// split off 2026-12-11 so that each part stays well inside the time limit on intel under a
+// suite's load). A hub of its own: its folder in this test's (LOCALAPPDATA), its port and the
+// one-run-at-a-time port others (this test runs within a run), its window hidden.
+// from source only: it starts the runner next to this file
+// windows only: the hub is this computer's window, on Windows
+import "runner/hublink".*
+
+val ww = Process.currentCommand()[0]
+val tests = FilePath(Process.currentCommand()[1]).absolute.parent!!
+val dir = FilePath.createTempDirectory("ww-hub")
+
+// A small checkout: the runner, a check that passes and one that takes a few seconds. (Their lines
+// of what they print are written in two pieces, so that this file is not read as having them.)
+val expects = "// exp" + "ect: "
+val repo = FilePath(dir, "repo")
+FilePath(repo, "tests/runner").mkdir()
+for (f in FilePath(tests, "runner").list()) {
+  if (f.name.endsWith(".ww")) { f.copyTo(FilePath(repo, "tests/runner/${f.name}")) }
+}
+FilePath(repo, "tests/hello.ww").writeText("println(\"hello\")   ${expects}hello\n")
+FilePath(repo, "tests/slow.ww").writeText("val until = clock() + 4.0\nwhile (clock() < until) { }\nprintln(\"slow\")   ${expects}slow\n")
+val runner = FilePath(repo, "tests/runner/run.ww").text
+
+fun freePort() : int {
+  val s = ServerSocket(0, bindAddress = IpAddress.loopback)
+  val p = s.localPort
+  s.close()
+  return p
+}
+val hubAt = freePort()
+val environment : Map<string, string?> = {"LOCALAPPDATA": dir.text, "WW_TEST_HUB": null, "WW_TEST_HUB_PORT": "$hubAt",
+                                          "WW_TEST_RUN_PORT": "${freePort()}", "WW_TEST_HUB_HIDDEN": "1"}
+// None of the WW_ variables of a runner this runs under (they would keep each run on this computer).
+for (k in Program.environment.names) {
+  if (k.upper().startsWith("WW_") and k !in environment.keys) { environment[k] = null }
+}
+fun run(arguments : List<string>) : ProcessResult =>
+  Process.run([ww, runner] + arguments, directory = dir, environment = environment, timeout = 180.seconds)
+fun start(arguments : List<string>) : Process =>
+  Process([ww, runner] + arguments, directory = dir, environment = environment, limits = ProcessLimits(processes = 64))
+fun status() : string => run(["--hub"]).output
+fun hubUp() : bool => listensHere(hubAt)
+suspend fun waitFor(what : () -> bool) : bool {
+  val until = clock() + 60.0
+  while (clock() < until) {
+    if (what()) { return true }
+    Thread.sleep(200.milliseconds)
+  }
+  return false
+}
+
+
+// Turned on: it starts.
+println(run(["--hub", "on"]).exitCode, hubUp())   // expect: 0 true
+
+// A free test server (the user, 2026-12-09: "why are they all waiting on this pc when intel and amd
+// A stress run says which setting it is in, its checks counted in that one (the user, 2026-12-10:
+// "fix the stress run check count in the hub"): in a setting after the first, none of its one
+// check done yet (the count had gone on from the settings before, "1 of 1").
+FilePath(repo, "tests/brief.ww").writeText("val until = clock() + 1.5
+while (clock() < until) { }
+println(\"brief\")   ${expects}brief
+")
+val stressed = start(["--console", "--only", "brief.ww", "--ways", "script", "--stress"])
+val inLater = waitFor {
+  val now = status()
+  now.contains(", setting ") and !now.contains(", setting 1 of ") and now.contains("): 0 of 1 checks done, 0 failed, since")
+}
+println(inLater)   // expect: true
+println(stressed.waitFor())   // expect: 0
+
+// Turned off: it ends, and runs go on their own.
+println(run(["--hub", "off"]).exitCode, waitFor { !hubUp() })   // expect: 0 true
+val alone = run(["--console", "--only", "hello.ww", "--ways", "script"])
+println(alone.output.trim(), alone.error.contains("test hub"))   // expect: 1 passed, 0 failed false
+
+try { dir.deleteRecursively() } catch (e : IOException) { }   // the hub's ww may be a moment ending

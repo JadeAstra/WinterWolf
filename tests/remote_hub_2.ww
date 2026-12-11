@@ -1,0 +1,105 @@
+// The test hub with a test server (the second part of remote_hub.ww, split off 2026-12-11 so
+// that each part stays well inside the time limit on intel under a suite's load): a run that
+// would wait for this computer goes to a free server, and the hub's order. A hub of its own: its
+// folder in this test's (LOCALAPPDATA), its port and the one-run-at-a-time port others (this test
+// runs within a run), its window hidden.
+// from source only: it starts the runner next to this file
+// windows only: the hub is this computer's window, on Windows
+import "runner/hublink".*
+
+val ww = Process.currentCommand()[0]
+val tests = FilePath(Process.currentCommand()[1]).absolute.parent!!
+val dir = FilePath.createTempDirectory("ww-hub")
+
+// A small checkout: the runner, a check that passes and one that takes a few seconds. (Their lines
+// of what they print are written in two pieces, so that this file is not read as having them.)
+val expects = "// exp" + "ect: "
+val repo = FilePath(dir, "repo")
+FilePath(repo, "tests/runner").mkdir()
+for (f in FilePath(tests, "runner").list()) {
+  if (f.name.endsWith(".ww")) { f.copyTo(FilePath(repo, "tests/runner/${f.name}")) }
+}
+FilePath(repo, "tests/hello.ww").writeText("println(\"hello\")   ${expects}hello\n")
+FilePath(repo, "tests/slow.ww").writeText("val until = clock() + 4.0\nwhile (clock() < until) { }\nprintln(\"slow\")   ${expects}slow\n")
+val runner = FilePath(repo, "tests/runner/run.ww").text
+
+fun freePort() : int {
+  val s = ServerSocket(0, bindAddress = IpAddress.loopback)
+  val p = s.localPort
+  s.close()
+  return p
+}
+val hubAt = freePort()
+val environment : Map<string, string?> = {"LOCALAPPDATA": dir.text, "WW_TEST_HUB": null, "WW_TEST_HUB_PORT": "$hubAt",
+                                          "WW_TEST_RUN_PORT": "${freePort()}", "WW_TEST_HUB_HIDDEN": "1"}
+// None of the WW_ variables of a runner this runs under (they would keep each run on this computer).
+for (k in Program.environment.names) {
+  if (k.upper().startsWith("WW_") and k !in environment.keys) { environment[k] = null }
+}
+fun run(arguments : List<string>) : ProcessResult =>
+  Process.run([ww, runner] + arguments, directory = dir, environment = environment, timeout = 180.seconds)
+fun start(arguments : List<string>) : Process =>
+  Process([ww, runner] + arguments, directory = dir, environment = environment, limits = ProcessLimits(processes = 64))
+fun status() : string => run(["--hub"]).output
+fun hubUp() : bool => listensHere(hubAt)
+suspend fun waitFor(what : () -> bool) : bool {
+  val until = clock() + 60.0
+  while (clock() < until) {
+    if (what()) { return true }
+    Thread.sleep(200.milliseconds)
+  }
+  return false
+}
+
+
+// Turned on: it starts.
+println(run(["--hub", "on"]).exitCode, hubUp())   // expect: 0 true
+
+// A free test server (the user, 2026-12-09: "why are they all waiting on this pc when intel and amd
+// are idle?"): a run that would wait for this computer goes there instead, unless --here.
+val server = Process([ww, FilePath(tests, "runner/server.ww").text, "--state", FilePath(dir, "server").text, "--port", "0", "--pair-port", "0",
+                      "--console", "--local"], directory = dir, environment = {"WW_TEST_RUN_PORT": "${freePort()}"}, limits = ProcessLimits(processes = 64))
+fun after(line : string, mark : string, until : string) : string {
+  val from = line.indexOf(mark) + mark.size
+  val to = line.indexOf(until, from)
+  return line[from..<(to < 0 ? line.size : to)]
+}
+var serverPort = 0
+var pairPort = 0
+var code = ""
+while (code == "") {
+  val line = server.output.readLine() ?: break
+  if (line!!.contains("listening on port ")) { serverPort = after(line!!, "listening on port ", " ").toInt() }
+  if (line!!.contains("pairing code: ")) {
+    code = after(line!!, "pairing code: ", " ")
+    pairPort = after(line!!, "(on port ", ",").toInt()
+  }
+}
+thread(daemon = true) { while (server.output.readLine() != null) { } }
+println(run(["--pair", code, "--address", "127.0.0.1:$serverPort", "--pair-port", "$pairPort", "--name", "spare"]).exitCode)   // expect: 0
+val spareFree = waitFor { status().contains("test servers free: spare") }
+println(spareFree)   // expect: true
+if (!spareFree) { println(status(), FilePath(dir, "WinterWolf/test-hub/hub.log").readText()) }   // why, where it was not
+FilePath(repo, "tests/slower.ww").writeText("val until = clock() + 10.0\nwhile (clock() < until) { }\nprintln(\"slower\")   ${expects}slower\n")
+val busyHere = start(["--console", "--only", "slower.ww", "--ways", "script"])
+println(waitFor { status().contains("this computer: run 1") })   // expect: true
+val moved = run(["--console", "--only", "hello.ww", "--ways", "script"])
+println(moved.exitCode, moved.output.trim().lines().last(), moved.error.contains("the run goes to spare"))   // expect: 0 1 passed, 0 failed true
+val kept = run(["--console", "--only", "hello.ww", "--ways", "script", "--here"])
+println(kept.exitCode, kept.error.contains("the run goes to"), kept.error.contains("waiting: 1 before it on this computer"))   // expect: 0 false true
+println(busyHere.waitFor())   // expect: 0
+
+// The hub's order (the user, 2026-12-10: "first amd then intel and then on this pc only when the
+// other 2 are busy"): a server named goes first, this computer free or not; a name not paired refused.
+println(run(["--hub", "order", "nosuch"]).exitCode)   // expect: 2
+println(run(["--hub", "order", "spare"]).output.startsWith("a run that may move goes to the first free of: spare, this computer"))   // expect: true
+println(status().contains("a run that may move goes to the first free of: spare, this computer"))   // expect: true
+println(waitFor { status().contains("test servers free: spare") })   // expect: true
+val ordered = run(["--console", "--only", "hello.ww", "--ways", "script"])
+println(ordered.exitCode, ordered.error.contains("the run goes to spare, free and before this computer in the hub's order"))   // expect: 0 true
+println(run(["--hub", "order", "off"]).exitCode, status().contains("first free of: this computer"))   // expect: 0 true
+server.kill()
+
+// Turned off: it ends.
+println(run(["--hub", "off"]).exitCode, waitFor { !hubUp() })   // expect: 0 true
+try { dir.deleteRecursively() } catch (e : IOException) { }   // the hub's ww may be a moment ending
