@@ -4,7 +4,7 @@
 // run by backtracking, with the alternatives kept on a stack of its own.
 //
 // What a character is (a letter, a digit, upper or lower case, its category and properties) and
-// its other case come from WinterWolf's own Unicode data (unicode.h, Unicode 16.0), as they do for
+// its other case come from WinterWolf's own Unicode data (unicode.h, Unicode 17.0), as they do for
 // char.isLetter() and the rest, each class as Java's Pattern defines it.
 
 #include "regex.h"
@@ -59,7 +59,7 @@ bool snippyIs(uint32_t c, uint8_t flag) { return (snippyRecord(c).flags & flag) 
 // ---- How CPython's re compares without case, from WinterWolf's own case data ----
 // _sre's lowercase is the simple one (unicode::toLower gives CPython's for every code point), and
 // re._casefix makes one of the characters that are their own lowercase and have the same full
-// uppercase (i and ı are both I; s and ſ are both S): exactly that, 50 of them in Unicode 16, as
+// uppercase (i and ı are both I; s and ſ are both S): exactly that, 50 of them in Unicode 16 and 17, as
 // CPython's Tools/build/generate_re_casefix.py makes it. A character's form is the smallest of its
 // lowercase and those; two characters are the same without case when their forms are.
 struct SnippyCases {

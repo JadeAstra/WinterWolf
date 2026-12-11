@@ -1,0 +1,95 @@
+// Makes lib/Snippy/Text/Classes.ww: for every code point, the classes Python's str methods ask
+// about that the general category does not settle, from the Unicode Character Database's own
+// files (tests/remote/ucd-<version>, as tools/tests/fetch.ww downloads them). From the
+// repository's top:
+//
+//   ww tools/snippy/classes.ww tests/remote/ucd-17.0.0 > lib/Snippy/Text/Classes.ww
+//
+// Each code point gets five bits:
+//   1  decimal      isdecimal()                  Numeric_Type=Decimal  (UnicodeData.txt's 7th field)
+//   2  digit        isdigit()                    Decimal or Digit      (its 8th)
+//   4  numeric      isnumeric()                  any Numeric_Type      (its 9th, or hanNumeric below)
+//   8  id start     isidentifier()               XID_Start, or '_'     (DerivedCoreProperties.txt)
+//   16 id continue  ("a" + c).isidentifier()     XID_Continue
+// The table is the runs of one value, each one number: where it starts times 32, plus the value.
+// A list literal, so nothing is decoded when it is first used (the Snippy speed plan, part 1).
+// tools/snippy/classes.py asks CPython 3.14's own methods the same (on Unicode 16): from
+// ucd-16.0.0 this gives what it gives.
+
+// The ideographs whose numeric value is Unihan's (kPrimaryNumeric, kAccountingNumeric,
+// kOtherNumeric), not UnicodeData.txt's: Numeric_Type=Numeric all the same. As Unicode 16 has them
+// (CPython 3.14's isnumeric()), the Unihan database not being among the files read.
+val hanNumeric = [
+  0x3405, 0x3483, 0x382A, 0x3B4D, 0x4E00, 0x4E03, 0x4E07, 0x4E09, 0x4E24, 0x4E5D, 0x4E8C, 0x4E94,
+  0x4E96, 0x4EAC, 0x4EBF, 0x4EC0, 0x4EDF, 0x4EE8, 0x4F0D, 0x4F70, 0x4FE9, 0x5006, 0x5104, 0x5146,
+  0x5169, 0x516B, 0x516D, 0x5341, 0x5343, 0x5344, 0x5345, 0x534C, 0x53C1, 0x53C2, 0x53C3, 0x53C4,
+  0x56DB, 0x58F1, 0x58F9, 0x5E7A, 0x5EFE, 0x5EFF, 0x5F0C, 0x5F0D, 0x5F0E, 0x5F10, 0x62D0, 0x62FE,
+  0x634C, 0x67D2, 0x6D1E, 0x6F06, 0x7396, 0x767E, 0x7695, 0x79ED, 0x8086, 0x842C, 0x8CAE, 0x8CB3,
+  0x8D30, 0x920E, 0x94A9, 0x9621, 0x9646, 0x964C, 0x9678, 0x96F6, 0x20001, 0x20064, 0x200E2,
+  0x20121, 0x2092A, 0x20983, 0x2098C, 0x2099C, 0x20AEA, 0x20AFD, 0x20B19, 0x22390, 0x22998,
+  0x23B1B, 0x2626D
+]
+
+if (Program.arguments.size != 1) {
+  println("usage: ww tools/snippy/classes.ww <ucd folder>")
+  exit(2)
+}
+val ucd = FilePath(Program.arguments[0])
+val version = ucd.name.removePrefix("ucd-")
+val classes : List<int> = List(0x110000) { 0 }
+
+// UnicodeData.txt: the numeric fields (none in a range's First and Last lines).
+for (line in FilePath(ucd, "UnicodeData.txt").readText().lines()) {
+  if (line == "") { continue }
+  val f = line.split(";")
+  val cp = f[0].toInt(16)
+  var v = 0
+  if (f[6] != "") { v = v | 1 }
+  if (f[7] != "") { v = v | 2 }
+  if (f[8] != "") { v = v | 4 }
+  classes[cp] = v
+}
+for (cp in hanNumeric) { classes[cp] = classes[cp] | 4 }
+
+// DerivedCoreProperties.txt: XID_Start and XID_Continue.
+for (raw in FilePath(ucd, "DerivedCoreProperties.txt").readText().lines()) {
+  val line = raw.substringBefore("#").trim()
+  if (line == "") { continue }
+  val f = line.split(";").map { it.trim() }
+  val bit = f[1] == "XID_Start" ? 8 : f[1] == "XID_Continue" ? 16 : 0
+  if (bit == 0) { continue }
+  val range = f[0].split("..")
+  val first = range[0].toInt(16)
+  val last = range.size > 1 ? range[1].toInt(16) : first
+  for (cp in first .. last) { classes[cp] = classes[cp] | bit }
+}
+classes[0x5F] = classes[0x5F] | 8
+
+val runs : List<int> = []
+var previous = -1
+for (cp in 0 ..< 0x110000) {
+  val v = classes[cp]
+  if (v != previous) {
+    runs.add(cp * 32 + v)
+    previous = v
+  }
+}
+
+println("// The classes of every code point that Python's str methods ask about and the general category")
+println("// does not settle: isdecimal, isdigit and isnumeric (Numeric_Type), and isidentifier's XID_Start")
+println("// and XID_Continue. Unicode $version, made by tools/snippy/classes.ww from the Unicode Character")
+println("// Database's files. Do not edit. Read by pyCharClasses in Text/Repr.ww.")
+println("")
+println("// The ${runs.size} runs, each where it starts times 32 plus its classes.")
+println("internal lazy val __pyClassRuns : frozen List<int> = [")
+var out = "  "
+for (i in runs.indices) {
+  val item = "${runs[i]}" + (i + 1 < runs.size ? "," : "")
+  if (out.size + item.size + 1 > 100) {
+    println(out.trimEnd())
+    out = "  "
+  }
+  out += item + " "
+}
+println(out.trimEnd())
+println("].frozen()")

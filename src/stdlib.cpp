@@ -902,7 +902,7 @@ void registerCharMethods(VM& vm) {
     CHARACTER_CLASS("isIdStart", IdStart)
     CHARACTER_CLASS("isIdContinue", IdContinue)
 #undef CHARACTER_CLASS
-    // Its general category, as Unicode (16.0) names it: "Lu", "Nd", "Zs" and the rest, "Cn" for
+    // Its general category, as Unicode (17.0) names it: "Lu", "Nd", "Zs" and the rest, "Cn" for
     // one unassigned (the Snippy speed plan, part 1: Snippy's unicodedata.category reads it).
     vm.defineMethod(T, "category", 0, 0, [](VM& vm, Value self, int, Value*) -> Value {
         static constexpr const char* kNames[] = {"Cn", "Lu", "Ll", "Lt", "Lm", "Lo", "Mn", "Mc", "Me", "Nd",
@@ -922,7 +922,7 @@ void registerCharMethods(VM& vm) {
     vm.defineMethod(T, "title", 0, 0, [](VM&, Value self, int, Value*) -> Value {
         return Value::character(unicode::toTitle(static_cast<uint32_t>(self.as.i)));
     });
-    // Its name, Unicode's Name property (Unicode 16.0): null where it has none.
+    // Its name, Unicode's Name property (Unicode 17.0): null where it has none.
     vm.defineMethod(T, "unicodeName", 0, 0, [](VM& vm, Value self, int, Value*) -> Value {
         needCharacterNames(vm);
         std::string n = unicode::name(static_cast<uint32_t>(self.as.i));
@@ -1497,7 +1497,7 @@ void registerGlobals(VM& vm) {
         }
     });
 
-    // The character a Unicode name or alias names (Unicode 16.0, ASCII letters in either case), null
+    // The character a Unicode name or alias names (Unicode 17.0, ASCII letters in either case), null
     // where none does; the characters a named sequence stands for, null where it is not one.
     vm.defineNative("charNamed", 1, 1, [](VM& vm, int, Value* args) -> Value {
         needCharacterNames(vm);

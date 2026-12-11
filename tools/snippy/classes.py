@@ -1,8 +1,10 @@
-# Makes lib/Snippy/Text/Classes.ww: for every code point, the classes Python's str methods ask
-# about that the general category does not settle, as the CPython that runs this answers them
-# (CPython 3.14: Unicode 16.0). From the repository's top, in WSL:
+# lib/Snippy/Text/Classes.ww as the CPython that runs this answers it (CPython 3.14: Unicode 16.0):
+# for every code point, the classes Python's str methods ask about that the general category does
+# not settle. It made that file until Unicode 17, which CPython 3.14 does not have; now
+# tools/snippy/classes.ww makes it from the Unicode Character Database's files, and this checks
+# that one: from ucd-16.0.0 it gives what this gives. From the repository's top, in WSL:
 #
-#   python3.14 tools/snippy/classes.py > lib/Snippy/Text/Classes.ww
+#   python3.14 tools/snippy/classes.py > classes-16.ww
 #
 # Each code point gets five bits, from CPython's own methods, not worked out again here:
 #   1  decimal      c.isdecimal()                  Numeric_Type=Decimal

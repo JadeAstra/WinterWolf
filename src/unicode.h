@@ -1,4 +1,4 @@
-// WinterWolf's own Unicode data (Unicode 16.0.0, made by tools/unicode/make.ww from Unicode's own
+// WinterWolf's own Unicode data (Unicode 17.0.0, made by tools/unicode/make.ww from Unicode's own
 // files): what a character is and its other cases, the same on every system and every processor,
 // where the system's tables differed (Windows' from Linux's, and both from Unicode's latest).
 // Characters, strings and regular expressions (outside Snippy's syntax) all ask here, with Java's
@@ -84,7 +84,7 @@ std::u32string title(const std::u32string& s);
 std::u32string capitalize(const std::u32string& s);
 std::u32string swapCase(const std::u32string& s);
 
-// Names (unicode_names.cpp, Unicode 16.0): a character's name, Unicode's Name property with the
+// Names (unicode_names.cpp, Unicode 17.0): a character's name, Unicode's Name property with the
 // names it works out from the code point, "" where it has none (a control, an unassigned code
 // point); the character a name or (where `aliases`) an alias names, ASCII letters in either case,
 // -1 where none does; the characters a named sequence stands for, none where it is not one.

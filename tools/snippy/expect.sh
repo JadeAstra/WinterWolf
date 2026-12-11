@@ -9,7 +9,10 @@ dir="$1"
 shift
 cd "$dir" || exit 1
 files="$@"
-if [ -z "$files" ]; then files=$(ls *.py *.snippy | grep -v "^_"); fi
+# Kept, unless named: outputs that follow Unicode 17, as ww does, where CPython 3.14 is on 16
+# (their counts and digests of every code point; mod_unicodedata.py's unidata_version). Each was
+# checked by leaving out the code points whose data changed: CPython and Snippy then agree.
+if [ -z "$files" ]; then files=$(ls *.py *.snippy | grep -v "^_" | grep -vxF -e case_all.py -e checklist_s.py -e mod_unicodedata.py); fi
 for f in $files; do
   rm -f -- *.tmp   # what a program leaves (mod_io.py's files), gone before and after each
   PYTHONHASHSEED=0 PYTHONDONTWRITEBYTECODE=1 timeout 60 python3.14 "$f" > "$f.out" 2> "$f.stderr" < /dev/null

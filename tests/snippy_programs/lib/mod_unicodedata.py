@@ -1,4 +1,5 @@
-# unicodedata's names as CPython 3.14 has them (Unicode 16.0): name() of characters named in
+# unicodedata's names as CPython 3.14 has them (Unicode 16.0; Snippy's are 17.0 since 2026-12-11, at
+# the user's word, so the .out's unidata_version is 17.0.0 by hand, the rest CPython's): name() of characters named in
 # UnicodeData.txt and of those whose names are worked out (CJK, Hangul, Khitan, Nushu, Egyptian
 # hieroglyphs...), none for controls, unassigned and private use ones and the Tangut ideographs;
 # lookup() of names, aliases (any case) and named sequences; \N{...} in strings, aliases too; and

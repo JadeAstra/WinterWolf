@@ -99,16 +99,16 @@ To make them again (Node.js and acorn unpacked in WSL, test262 fetched):
 
 Seven files of the Unicode Character Database 16.0.0 (https://www.unicode.org/Public/16.0.0/ucd/),
 unchanged: `CaseFolding.txt`, `DerivedCoreProperties.txt`, `NameAliases.txt`, `NamedSequences.txt`,
-`PropList.txt`, `SpecialCasing.txt` and `UnicodeData.txt`. Not read by the tests: `tools/unicode/make.ww`
-and `make_names.ww` make WinterWolf's own Unicode tables (`src/unicode_data.inc`,
-`src/unicode_names.inc`, which are kept) from them. Under the Unicode License v3,
+`PropList.txt`, `SpecialCasing.txt` and `UnicodeData.txt`. WinterWolf's tables were made from them
+until Unicode 17 (2026-12-11); kept to see what changed. Under the Unicode License v3,
 `LICENSE-Unicode.txt`.
 
 ## ucd-17.0.0/
 
 The same seven files of the Unicode Character Database 17.0.0
-(https://www.unicode.org/Public/17.0.0/ucd/), unchanged, for moving WinterWolf's tables to Unicode 17,
-and `PropertyAliases.txt` and `PropertyValueAliases.txt`, which `tools/jsnip/regexp-names.ww` makes
+(https://www.unicode.org/Public/17.0.0/ucd/), unchanged. Not read by the tests:
+`tools/unicode/make.ww` and `make_names.ww` make WinterWolf's own Unicode tables
+(`src/unicode_data.inc`, `src/unicode_names.inc`, which are kept) from them. And `PropertyAliases.txt` and `PropertyValueAliases.txt`, which `tools/jsnip/regexp-names.ww` makes
 the names a JSnip regular expression's `\p{...}` may give from. Under the Unicode License v3,
 `LICENSE-Unicode.txt`.
 

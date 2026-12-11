@@ -1,4 +1,4 @@
-// The names of WinterWolf's characters (Unicode 16.0's, the same on every system): each
+// The names of WinterWolf's characters (Unicode 17.0's, the same on every system): each
 // character's name (Unicode's Name property, the names it works out from the code point
 // included), a character found by its name or one of its aliases, and the named sequences. The
 // table is src/unicode_names.inc, made by tools/unicode/make_names.ww; its layout is said there.
