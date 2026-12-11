@@ -3,8 +3,9 @@
 JSnip is a JavaScript-like language that runs on WinterWolf's virtual machine. It is a language of
 its own, made for scripts inside WinterWolf programs and for the scripts of pages, and not an
 implementation of any other: what it does is checked against ECMAScript's own tests (test262) and
-against what Node prints, but it is written wholly in WinterWolf (lib/JSnip), read, checked and
-translated into WinterWolf as a program starts.
+against what Node prints (for programs of our own, and for scripts written for JavaScript: the
+168 test files of javascript-algorithms, which run as they are), but it is written wholly in
+WinterWolf (lib/JSnip), read, checked and translated into WinterWolf as a program starts.
 
 A file ending in `.js`, `.mjs`, `.cjs` or `.jsnip` is JSnip's: `ww app.mjs` runs it and
 `ww build --exe app.mjs` builds it into a program of its own. A `.mjs` file is a module, with

@@ -64,6 +64,17 @@ files. Not read by the suite: `tools/jsnip/test262.ww` measures JSnip's reader (
 language's; the JSnip plan, part J1) on it, so the test runner does not wait for it. Under the BSD
 3-clause licence, its `LICENSE` file.
 
+## javascript-algorithms/
+
+Algorithms and data structures written for JavaScript, each with Jest's tests
+(https://github.com/trekhleb/javascript-algorithms, commit
+85293e3e2b88f4d2ce330d956b139cf628aa1e82), unchanged: the whole repository, fetched as GitHub's
+.tar.gz of that commit (7,561,436 bytes) and unpacked by fetch.ww. The real scripts of the JSnip
+plan's J5: `tests/jsnip_scripts.ww` and its parts run every test of `src` with JSnip, through
+`tools/jsnip/scripts.ww` (which names each import's file) and our own Jest-like runner
+(`tests/jsnip_scripts/jestlike.mjs`), against what Node 26 gave the same files. Under the MIT
+licence, `LICENSE-javascript-algorithms.txt`.
+
 ## jsnip/
 
 Made here, not downloaded, and not fetchable by fetch.ww: what acorn (ESTree's reference reader,
