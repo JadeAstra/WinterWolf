@@ -1,0 +1,137 @@
+// Names in a sandbox by DNS (the sandbox DNS plan, part 4): every lookup is a query of the
+// machine's name servers, the sandbox's own at 192.0.2.53 unless set, by UDP and TCP; the server
+// answers its machines' and hosts' addresses and their names, and the records a test adds, and
+// lists what it was asked; Fault.lookup makes it not answer, or answer SERVFAIL; a test's own name
+// server, on a machine of the sandbox, answers in its place.
+
+fun names(m : DnsMessage) : string => "${DnsRcode.name(m.rcode)} [${m.answers.map { "${it.data}" }.join(", ")}]"
+
+Sandbox.run(hostName = "app.test") {
+  network.machine("www.test") {
+    val server = ServerSocket(80)
+    thread(name = "www", daemon = true) {
+      while (true) {
+        val c = server.accept()
+        c.writer.write("www.test, to ${c.remoteAddress}\n")
+        c.writer.flush()
+        c.close()
+      }
+    }
+  }
+  network.host("api.test", 443) { peer -> peer.send("api\n") }
+  println(Dns.servers)
+  // expect: [192.0.2.53]
+
+  // Lookups by DNS, seen by the server.
+  println(Dns.lookup("www.test"), Dns.lookup("api.test"), Dns.lookup("app.test"), Dns.lookup("localhost"))
+  // expect: [192.0.2.2, 2001:db8::2] [192.0.2.3] [192.0.2.1] [127.0.0.1, ::1]
+  println(network.queries)
+  // expect: [app.test asked www.test A by udp, app.test asked www.test AAAA by udp, app.test asked api.test A by udp, app.test asked api.test AAAA by udp]
+  println(Dns.reverse(IpAddress("192.0.2.2")), Dns.reverse(IpAddress("2001:db8::2")), Dns.reverse(IpAddress("192.0.2.3")), Dns.reverse(IpAddress("192.0.2.99")))
+  // expect: www.test www.test api.test null
+  println(network.queries.drop(4).map { "${it.name} ${DnsType.name(it.type)}" })
+  // expect: ["2.2.0.192.in-addr.arpa PTR", "2.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.8.b.d.0.1.0.0.2.ip6.arpa PTR", "3.2.0.192.in-addr.arpa PTR", "99.2.0.192.in-addr.arpa PTR"]
+  try { Dns.lookup("nowhere.test") } catch (e : UnknownHostException) { println(e.message) }
+  // expect: cannot find host 'nowhere.test'
+  // From another machine: the same server, asked by that machine.
+  network.machines[1].inside { Dns.lookup("api.test") }
+  println(network.queries.last())
+  // expect: www.test asked api.test AAAA by udp
+
+  // A connection by name looks the name up first.
+  val before = network.queries.size
+  Socket("www.test", 80).use { s -> println(s.reader.readLine()) }
+  // expect: www.test, to 192.0.2.1
+  println(network.queries.drop(before).map { "${it.name} ${DnsType.name(it.type)}" })
+  // expect: ["www.test A", "www.test AAAA"]
+
+  // Records the test adds: an MX, a TXT, an A of a name no machine has, a CNAME followed.
+  network.records.add("app.test", DnsMx(10, "mail.app.test"))
+  network.records.add("app.test", DnsTxt.of("v=spf1 mx -all"))
+  network.records.add("mail.app.test", DnsAddress(network.address("www.test")))
+  network.records.add("shop.test", DnsCname("www.test"))
+  println(names(Dns.query("app.test", DnsType.mx)), names(Dns.query("APP.test.", DnsType.txt)))
+  // expect: NOERROR [10 mail.app.test.] NOERROR ["v=spf1 mx -all"]
+  println(names(Dns.query("shop.test", DnsType.a)), Dns.lookup("shop.test"), Dns.lookup("mail.app.test"))
+  // expect: NOERROR [www.test., 192.0.2.2] [192.0.2.2, 2001:db8::2] [192.0.2.2]
+  Socket("shop.test", 80).use { s -> println(s.reader.readLine()) }
+  // expect: www.test, to 192.0.2.1
+  // A name with records but none of the type asked: no error, no records (NODATA); none at all: NXDOMAIN.
+  println(names(Dns.query("app.test", DnsType.srv)), names(Dns.query("nowhere.test", DnsType.mx)))
+  // expect: NOERROR [] NXDOMAIN []
+  network.records.remove("app.test", DnsType.txt)
+  println(names(Dns.query("app.test", DnsType.txt)), network.records.all.size)
+  // expect: NOERROR [] 3
+  try { network.records.add("a..b", DnsTxt.of("x")) } catch (e : IllegalArgumentException) { println(e.message) }
+  // expect: DNS name 'a..b' has an empty label
+
+  // Past the asker's UDP size, cut short, and asked again by TCP.
+  for (i in 1..40) { network.records.add("big.test", DnsTxt.of("record $i of forty, " + "x".repeat(40))) }
+  val big = Dns.query("big.test", DnsType.txt)
+  println(big.answers.size, big.truncated, network.queries.takeLast(2).map { it.by })
+  // expect: 40 false ["udp", "tcp"]
+
+  // Fault.lookup: the server does not answer, and the time the resolver waits runs out at once
+  // by the sandbox's clock; or it answers SERVFAIL.
+  faults.add(Fault.lookup("api.test"))
+  val then = Instant.now()
+  try { Dns.lookup("API.test") } catch (e : UnknownHostException) { println(e.message) }
+  // expect: cannot look up 'API.test': the name server did not answer
+  // Asked twice, 2 seconds each by the sandbox's clock (and at once in real time: below).
+  println(Instant.now() - then >= 4.seconds)
+  // expect: true
+  try { Socket("api.test", 443) } catch (e : IOException) { println(e.message) }
+  // expect: cannot look up 'api.test': the name server did not answer
+  faults.add(Fault.lookup("www.test", answer = DnsRcode.servFail))
+  try { Dns.lookup("www.test") } catch (e : UnknownHostException) { println(e.message) }
+  // expect: cannot look up 'www.test': the name server answered SERVFAIL
+  println(names(Dns.query("www.test", DnsType.a)))
+  // expect: SERVFAIL []
+  // A fault is the machine's own: another still finds the name.
+  println(network.machines[1].inside { Dns.lookup("api.test") })
+  // expect: [192.0.2.3]
+
+  // Queries lost on the way: the resolver asks again.
+  network.machines[1].inside {
+    faults.add(Fault.datagrams("192.0.2.53", every = 2))
+    val start = network.queries.size
+    println(Dns.lookup("app.test"), network.queries.size - start)
+  }
+  // expect: [192.0.2.1, 2001:db8::1] 2
+
+  // A name server of the test's own, on a machine of the sandbox, in place of the sandbox's.
+  network.machine("ns1.test") {
+    val udp = DatagramSocket(53)
+    thread(name = "ns1", daemon = true) {
+      while (true) {
+        val got = udp.receive()
+        val q = DnsMessage.read(got.data)
+        val name = q.question!!.name
+        val answers = q.question!!.type == DnsType.a ? [DnsRecord(name, DnsAddress(IpAddress("203.0.113.80")))] : []
+        udp.send(q.reply(answers = answers).write(), got.from)
+      }
+    }
+  }
+  network.nameServers = [network.address("ns1.test")]
+  val asked = network.queries.size
+  println(Dns.servers, Dns.lookup("anything.example"), network.queries.size == asked)
+  // expect: [192.0.2.4] [203.0.113.80] true
+  // A machine made now starts with these name servers; one made before keeps its own.
+  println(network.machine("later.test").inside { Dns.servers }, network.machines[1].inside { Dns.servers })
+  // expect: [192.0.2.4] [192.0.2.53]
+  // The sandbox's own name server's address is no machine's.
+  try { network.machine("x.test", address = "192.0.2.53") } catch (e : IllegalArgumentException) { println(e.message) }
+  // expect: 192.0.2.53 is the sandbox's name server's
+}
+
+// A lookup the server does not answer takes no time outside the sandbox: its 4 seconds, two
+// questions of 2 seconds each, go by on the sandbox's clock at once.
+val outside = clock()
+val inside = Sandbox.run {
+  faults.add(Fault.lookup("x.test"))
+  val start = Instant.now()
+  try { Dns.lookup("x.test") } catch (e : UnknownHostException) {}
+  Instant.now() - start
+}
+println(inside >= 4.seconds, clock() - outside < 3.0)
+// expect: true true

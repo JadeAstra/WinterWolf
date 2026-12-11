@@ -498,8 +498,10 @@ internal fun __dnsAskUdp(query : DnsMessage, server : SocketAddress, timeout : D
   val sent = query.write()
   val udp = DatagramSocket()
   try {
-    udp.send(sent, server)
+    // From before it is sent: a sandbox's name server that does not answer moves the sandbox's
+    // clock past it as it is sent (Fault.lookup).
     val deadline = Instant.now() + timeout
+    udp.send(sent, server)
     while (true) {
       val left = deadline - Instant.now()
       if (left <= Duration.zero) { throw SocketTimeoutException("no answer from $server") }
@@ -599,6 +601,49 @@ internal fun __dnsResolvConf(file : FilePath) : List<IpAddress> {
 }
 
 // ---- Inside ----
+
+// A name without its dot at the end, and without capitals unless `lower` is false: as names are
+// kept and compared (the root is "").
+internal fun __dnsBare(name : string, lower : bool = true) : string {
+  val bare = name.endsWith(".") and !name.endsWith("\\.") ? name[0..<name.size - 1] : name
+  return lower ? bare.lower() : bare
+}
+
+// The name a PTR record of `address` is at: 4.3.2.1.in-addr.arpa for 1.2.3.4, IPv6's nibbles
+// backwards under ip6.arpa.
+internal fun __dnsReverseName(address : IpAddress) : string {
+  val b = address.bytes
+  val out = StringBuilder()
+  for (i in (0..<b.size).reversed()) {
+    val v = b[i].toInt()
+    if (address.isIpv4) {
+      out.append("$v.")
+    } else {
+      out.append("0123456789abcdef"[v & 15]).append('.').append("0123456789abcdef"[v >> 4]).append('.')
+    }
+  }
+  out.append(address.isIpv4 ? "in-addr.arpa" : "ip6.arpa")
+  return out.toString()
+}
+
+// The address a reverse name (in-addr.arpa, ip6.arpa) is of; null for any other name.
+internal fun __dnsPointedAt(name : string) : IpAddress? {
+  val key = __dnsBare(name)
+  if (key.endsWith(".in-addr.arpa")) {
+    val parts = key[0..<key.size - 13].split(".")
+    if (parts.size != 4) { return null }
+    return IpAddress.parse(parts.reversed().join("."))
+  }
+  if (key.endsWith(".ip6.arpa")) {
+    val nibbles = key[0..<key.size - 9].split(".")
+    if (nibbles.size != 32 or nibbles.any { it.size != 1 }) { return null }
+    val hex = nibbles.reversed().join("")
+    val groups : List<string> = []
+    for (g in 0..<8) { groups.add(hex[g * 4..<g * 4 + 4]) }
+    return IpAddress.parse(groups.join(":"))
+  }
+  return null
+}
 
 // A name as it is written with its dot at the end: "." for the root.
 internal fun __dnsDotted(name : string) : string {

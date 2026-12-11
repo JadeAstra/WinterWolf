@@ -25,11 +25,13 @@
 // host name, and the test by network.connect; a connection elsewhere is to another machine on
 // its network (network.machine: a sandboxed computer of its own, the sandbox DNS plan, part 3)
 // or to one of its hosts (network.host); datagram sockets send to its own, to its other
-// machines' and to the datagram hosts the test wrote (network.datagrams); Dns finds those names;
-// a Unix domain socket is at one of its files. Nothing reaches the real network. Its trusted roots are those in its files. Its installed fonts
-// are the system's, which nothing can change (a face's path only its file name), or those of a
-// folder it was given (fontsFrom), so that text measures the same on every machine; it has a
-// clipboard of its own.
+// machines' and to the datagram hosts the test wrote (network.datagrams); those names are found
+// by DNS, of the sandbox's own name server or one the test runs (network.nameServers, the
+// sandbox DNS plan, part 4); a Unix domain socket is at one of its files. Nothing reaches the
+// real network. Its trusted roots are those in its files. Its installed fonts are the system's,
+// which nothing can change (a face's path only its file name), or those of a folder it was
+// given (fontsFrom), so that text measures the same on every machine; it has a clipboard of its
+// own.
 
 // How a sandbox's paths are written, whatever the machine: Linux's, /data/a.txt, or Windows',
 // C:\data\a.txt, names compared without case.
@@ -251,8 +253,11 @@ data Fault(val operation : string, val path : string, val after : int, val error
     fun any(path : FilePath | string, error : string = "the device is not ready") : Fault => Fault("any", "$path", 0, error)
     // Connecting to the host fails.
     fun connect(host : string, error : string = "the connection timed out") : Fault => Fault("connect", host, 0, error)
-    // Looking the name up fails (Dns.lookup, and a connection by the name).
-    fun lookup(host : string, error : string = "the name server did not answer") : Fault => Fault("lookup", host, 0, error)
+    // Looking the name up fails (Dns.lookup, Dns.query, and a connection by the name): the
+    // sandbox's own name server does not answer this machine's questions of it, and the time its
+    // resolver waits runs out at once by the sandbox's clock; or, with `answer`, answers that
+    // (DnsRcode.servFail) (the sandbox DNS plan, part 4).
+    fun lookup(host : string, answer : int? = null) : Fault => Fault("lookup", __dnsBare(host), 0, answer == null ? "no answer" : "rcode $answer")
     // The datagrams sent to the host are lost: every one, or every `every`th (2: the second,
     // the fourth...), counted from when the fault is added.
     fun datagrams(host : string, every : int = 1) : Fault {
@@ -265,11 +270,12 @@ data Fault(val operation : string, val path : string, val after : int, val error
 // A sandbox's network (M6.6.2 step 5; the sandbox plan, part 1; machines, the sandbox DNS plan,
 // part 3): its machines, the program's own first, at 192.0.2.1 and 2001:db8::1 and named by
 // Sandbox.run's hostName, and those network.machine makes, each a sandboxed computer of its own;
-// the hosts the test wrote, each a far side in WinterWolf; and the test itself, connecting in or
-// sending, at 198.51.100.1. A machine or host named for the first time takes the next free
-// address of 192.0.2.N, a machine 2001:db8::N beside it. All of them are of TEST-NET and IPv6's
-// documentation prefix, which no network routes. Each machine's `network` is this network as that
-// machine sees it: its localhost, its name, its ports.
+// the hosts the test wrote, each a far side in WinterWolf; the sandbox's own name server, at
+// 192.0.2.53 (part 4); and the test itself, connecting in or sending, at 198.51.100.1. A machine
+// or host named for the first time takes the next free address of 192.0.2.N, a machine
+// 2001:db8::N beside it. All of them are of TEST-NET and IPv6's documentation prefix, which no
+// network routes. Each machine's `network` is this network as that machine sees it: its
+// localhost, its name, its ports, its name servers.
 class Network {
   private val handle : any
   internal val net : __SandboxNet
@@ -349,6 +355,7 @@ class Network {
     __sandbox.join(made, here!!.handle)
     __sandbox.machine(made, cores, arguments, programName, start.epochSeconds * 1000000000 + start.nanosecondOfSecond)
     val mine = net.lock.useKey { net.add(name, v4) }
+    mine.nameServers = here!!.network.me.nameServers
     val box = Sandbox(made, paths, screen, net, mine)
     __Sandboxes.add(box)
     box.inside { box.block() }
@@ -384,29 +391,81 @@ class Network {
     return net.lock.useKey { net.nameOf["$literal"] } ?: host
   }
 
-  // Dns.lookup in the sandbox: this machine's own names, and the other machines' and hosts'.
+  // The name servers this machine asks, as /etc/resolv.conf names them (Dns.servers on it): the
+  // sandbox's own, at 192.0.2.53 (the sandbox DNS plan, part 4), unless set; a machine made starts
+  // with those of the machine that made it.
+  //   network.nameServers = [network.address("ns1.test")]   // a name server the test runs
+  var nameServers : view List<IpAddress>
+    get() => me.nameServers
+    set(servers) { me.nameServers = servers.toList().frozen() }
+
+  // The records the sandbox's own name server gives besides its machines' and hosts' addresses
+  // (the sandbox DNS plan, part 4): an MX or a TXT for a mail test, a CNAME, an A for a name
+  // that is no machine's.
+  //   network.records.add("example.test", DnsMx(10, "mail.example.test"))
+  val records : SandboxRecords
+    get() => net.records
+
+  // What the sandbox's own name server has been asked, by which machine, in order.
+  val queries : view List<SandboxQuery>
+    get() => net.asked
+
+  // Dns.lookup in the sandbox, by DNS (the sandbox DNS plan, part 4): localhost and this
+  // machine's own name answered here, as a hosts file answers them; any other name asked of its
+  // name servers, A and then AAAA, each answer's addresses in the order given. No answer, or
+  // SERVFAIL, is an UnknownHostException that says so; NXDOMAIN, or no address, "cannot find".
   internal fun lookup(name : string) : List<string> throws UnknownHostException {
-    val refused = __sandbox.fault(handle, "lookup", name)
-    if (refused != null) { throw UnknownHostException("cannot look up '$name': $refused") }
-    val key = name.lower()
+    val key = __dnsBare(name)
     if (key == "localhost") { return ["127.0.0.1", "::1"] }
     if (key == me.name.lower()) { return [me.v4] }
-    val address = net.lock.useKey { net.addressOf[key] }
-    if (address == null) { throw UnknownHostException("cannot find host '$name'") }
-    return [address!!]
+    val found : List<string> = []
+    for (type in [DnsType.a, DnsType.aaaa]) {
+      val answer = ask(name, type)
+      if (answer.rcode == DnsRcode.nxDomain) { break }
+      if (answer.rcode != DnsRcode.noError) {
+        throw UnknownHostException("cannot look up '$name': the name server answered ${DnsRcode.name(answer.rcode)}")
+      }
+      for (r in answer.answers) {
+        val d = r.data
+        if (d is DnsAddress and !found.contains("${(d as DnsAddress).address}")) { found.add("${(d as DnsAddress).address}") }
+      }
+    }
+    if (found.isEmpty()) { throw UnknownHostException("cannot find host '$name'") }
+    return found
   }
 
-  // Dns.reverse in the sandbox.
+  // Dns.reverse in the sandbox: localhost and this machine's own addresses here, any other by a
+  // PTR query of its name servers; null where it has no name, or they do not answer.
   internal fun reverse(address : string) : string? {
     val literal = IpAddress.parse(address)
     if (literal == null) { return null }
     if (literal!!.isLoopback) { return "localhost" }
     if ("$literal" == me.v4 or "$literal" == me.v6) { return me.name }
-    return net.lock.useKey { net.nameOf["$literal"] }
+    try {
+      for (r in ask(__dnsReverseName(literal!!), DnsType.ptr).answers) {
+        if (r.data is DnsPtr) { return __dnsBare((r.data as DnsPtr).target, false) }
+      }
+    } catch (e : UnknownHostException) {
+    }
+    return null
+  }
+
+  // One question of this machine's name servers, as its resolver asks it: 2 seconds for each,
+  // twice round. No answer is an UnknownHostException.
+  private fun ask(name : string, type : int) : DnsMessage throws UnknownHostException {
+    try {
+      return __dnsQuery(name, type, me.nameServers.map { SocketAddress(it, 53) }, __sandboxResolverTimeout, 2, false, true, false)
+    } catch (e : SocketTimeoutException) {
+      throw UnknownHostException("cannot look up '$name': the name server did not answer")
+    } catch (e : UnknownHostException) {
+      throw e
+    } catch (e : IOException) {
+      throw UnknownHostException("cannot look up '$name': ${e.message}")
+    }
   }
 
   // Socket.connect in the sandbox: to a port of this machine's own, of another machine's, or to
-  // one of the test's hosts.
+  // one of the test's hosts; a name looked up by DNS first, as on any computer.
   internal fun connectTo(given : string, port : int) : any throws IOException {
     val refused = __sandbox.fault(handle, "connect", given)
     if (refused != null) { throw IOException("cannot connect to $given:$port: $refused") }
@@ -419,21 +478,22 @@ class Network {
       return __io.sandboxDial(listening, to, to)
     }
     val literal = IpAddress.parse(given)
-    val looked = __sandbox.fault(handle, "lookup", given)
-    if (looked != null and literal == null) { throw IOException("cannot look up '$given': $looked") }
+    val address = literal != null ? "$literal" : lookup(given)[0]
+    val six = IpAddress(address).isIpv6
+    // The sandbox's own name server, by TCP.
+    if (address == __nameServerAddress and port == 53) { return net.serveTcp(me, handle) }
     // To another machine: a ServerSocket of its own, which sees this machine's address.
-    val other = net.lock.useKey { literal != null ? net.machineAt("$literal") : net.machineNamed(given) }
+    val other = net.lock.useKey { net.machineAt(address) }
     if (other != null) {
       val listening = net.lock.useKey { other!!.ports[port] }
       if (listening == null or !__io.isOpen(listening)) { throw IOException("cannot connect to $given:$port: the connection was refused") }
-      val six = literal != null and literal!!.isIpv6
       return __io.sandboxDial(listening, six ? other!!.v6 : other!!.v4, six ? me.v6 : me.v4)
     }
-    val host = hostNamed(given)
+    val host = hostNamed(address)
     val peer = net.lock.useKey { net.hosts["$host:$port"] }
     if (peer == null) {
       if (net.lock.useKey { net.hosts.keys.any { it.startsWith("$host:") } }) { throw IOException("cannot connect to $given:$port: the connection was refused") }
-      throw IOException("cannot find host '$given'")
+      throw IOException(literal == null ? "cannot connect to $given:$port: nothing on the sandbox's network is at $address" : "cannot find host '$given'")
     }
     val ends = __io.sandboxSocketPair(host, port, me.v4)
     val far = Peer(Socket().adopt(ends[1]), ends[1])
@@ -454,9 +514,9 @@ class Network {
     return net.lock.useKey {
       var chosen = port
       if (chosen == 0) {
-        while (me.ports[me.nextPort] != null and __io.isOpen(me.ports[me.nextPort]!!)) { me.nextPort += 1 }
-        chosen = me.nextPort
-        me.nextPort += 1
+        // The lowest free from 40000: the same each run, a closed port free again.
+        chosen = 40000
+        while (me.ports[chosen] != null and __io.isOpen(me.ports[chosen]!!)) { chosen += 1 }
       }
       val had = me.ports[chosen]
       if (had != null and __io.isOpen(had!!)) { throw IOException("cannot listen on port $chosen: the address is already in use") }
@@ -480,9 +540,9 @@ class Network {
     return net.lock.useKey {
       var chosen = port
       if (chosen == 0) {
-        while (me.datagramPorts[me.nextDatagramPort] != null and __io.isOpen(me.datagramPorts[me.nextDatagramPort]!!)) { me.nextDatagramPort += 1 }
-        chosen = me.nextDatagramPort
-        me.nextDatagramPort += 1
+        // The lowest free from 40000, as for a ServerSocket: closed, the resolver's take none.
+        chosen = 40000
+        while (me.datagramPorts[chosen] != null and __io.isOpen(me.datagramPorts[chosen]!!)) { chosen += 1 }
       }
       val had = me.datagramPorts[chosen]
       if (had != null and __io.isOpen(had!!)) { throw IOException("cannot open a datagram socket at port $chosen: the address is already in use") }
@@ -509,6 +569,12 @@ class Network {
     }
     val host = hostNamed(address)
     if (dropped(host)) { return }
+    // The sandbox's own name server answers as the query is sent (the sandbox DNS plan, part 4).
+    if (address == __nameServerAddress and to.port == 53) {
+      val reply = net.answer(me, handle, data.copyInto(Bytes(size), 0, offset, offset + size), "udp")
+      if (reply != null) { __io.sandboxDatagramPut(from, reply!!, 0, reply!!.size, __nameServerAddress, 53) }
+      return
+    }
     val other = net.lock.useKey { net.machineAt(address) }
     if (other != null) {
       val target = net.lock.useKey { other!!.datagramPorts[to.port] }
@@ -593,6 +659,7 @@ internal class __SandboxNet {
     val key = name.lower()
     if (addressOf[key] != null) { throw IllegalArgumentException("'$name' is on the sandbox's network already") }
     if (v4 != null and nameOf[v4!!] != null) { throw IllegalArgumentException("$v4 is ${nameOf[v4!!]}'s on the sandbox's network already") }
+    if (v4 == __nameServerAddress) { throw IllegalArgumentException("$v4 is the sandbox's name server's") }
     // 2001:db8::N beside 192.0.2.N; beside an address of another network, one past those.
     val n = v4 == null ? nextFree() : v4!!.startsWith("192.0.2.") ? v4!![8..].toInt() : 256 + machines.size
     val four = v4 ?: "192.0.2.$n"
@@ -630,17 +697,168 @@ internal class __SandboxNet {
     return n
   }
 
-  // The machine at `address`, IPv4 or IPv6, or named `name`; null where none is. Under the lock.
+  // The machine at `address`, IPv4 or IPv6; null where none is. Under the lock.
   fun machineAt(address : string) : __NetMachine? => machines.firstOrNull { it.v4 == address or it.v6 == address }
-  fun machineNamed(name : string) : __NetMachine? => machines.firstOrNull { it.name.lower() == name.lower() }
+
+  // ---- The sandbox's own name server (the sandbox DNS plan, part 4) ----
+
+  // The records the test added (network.records), and what the server has been asked.
+  val records = SandboxRecords(lock)
+  var asked : view List<SandboxQuery> = []
+
+  // Its answer to `query`, asked by `asker` (whose sandbox `handle` is) by "udp" or "tcp": the
+  // machines' and hosts' addresses, A and AAAA, and the names of those addresses, PTR; the
+  // records the test added, a CNAME followed; NXDOMAIN for a name it has nothing of. Null, no
+  // answer, for what is not a query, and where the asker's Fault.lookup says so, its time limit
+  // then run out at once by the sandbox's clock; SERVFAIL, or the answer it names, for
+  // Fault.lookup(name, answer). By UDP, cut short to the asker's EDNS size (512 without).
+  fun answer(asker : __NetMachine, handle : any, query : Bytes, by : string) : Bytes? {
+    var read : DnsMessage? = null
+    try { read = DnsMessage.read(query) } catch (e : DataFormatException) { return null }
+    val q = read!!
+    if (q.isResponse) { return null }
+    if (q.opcode != 0) { return q.reply(rcode = DnsRcode.notImp, recursionAvailable = true).write() }
+    if (q.questions.size != 1) { return q.reply(rcode = DnsRcode.formErr, recursionAvailable = true).write() }
+    val question = q.questions[0]
+    lock.useKey {
+      val more : List<SandboxQuery> = asked.toList()
+      more.add(SandboxQuery(asker.name, question.name, question.type, by))
+      asked = more.frozen()
+    }
+    val fault = __sandbox.fault(handle, "lookup", __dnsBare(question.name))
+    if (fault == "no answer") {
+      __sandbox.advance(handle, __sandboxResolverTimeout.inNanoseconds)
+      return null
+    }
+    val reply = run {
+      if (fault != null) {
+        q.reply(rcode = fault!!.startsWith("rcode ") ? fault!![6..].toInt() : DnsRcode.servFail, recursionAvailable = true)
+      } else {
+        val found = lock.useKey { answers(question.name, question.type) }
+        found == null ? q.reply(rcode = DnsRcode.nxDomain, recursionAvailable = true) : q.reply(answers = found!!, recursionAvailable = true)
+      }
+    }
+    return reply.truncatedTo(by == "tcp" ? 65535 : Math.max(512, q.edns?.udpSize ?: 512)).write()
+  }
+
+  // The records of `asked` of `type` (DnsType.any for all), a CNAME there followed to what it
+  // names, eight deep at most; null where the name has nothing at all. Under the lock.
+  fun answers(asked : string, type : int) : List<DnsRecord>? {
+    val all = held(asked)
+    if (all.isEmpty()) { return null }
+    val matching = all.filter { type == DnsType.any or it.type == type }
+    if (!matching.isEmpty() or type == DnsType.cname) { return matching }
+    val out : List<DnsRecord> = []
+    var at = all.firstOrNull { it.type == DnsType.cname }
+    var steps = 0
+    while (at != null and steps < 8) {
+      out.add(at!!)
+      val there = held((at!!.data as DnsCname).target)
+      val found = there.filter { it.type == type }
+      if (!found.isEmpty()) {
+        out.addAll(found)
+        break
+      }
+      at = there.firstOrNull { it.type == DnsType.cname }
+      steps += 1
+    }
+    return out
+  }
+
+  // Every record at `name`, written as asked: a machine's A and AAAA, a host's A, the PTR of a
+  // reverse name of an address on the network, and the test's records there.
+  private fun held(name : string) : List<DnsRecord> {
+    val key = __dnsBare(name)
+    val out : List<DnsRecord> = []
+    val machine = machines.firstOrNull { it.name.lower() == key }
+    if (machine != null) {
+      out.add(DnsRecord(name, DnsAddress(IpAddress(machine!!.v4)), 60))
+      out.add(DnsRecord(name, DnsAddress(IpAddress(machine!!.v6)), 60))
+    } else if (addressOf[key] != null) {
+      out.add(DnsRecord(name, DnsAddress(IpAddress(addressOf[key]!!)), 60))
+    }
+    val pointed = __dnsPointedAt(key)
+    if (pointed != null and nameOf["$pointed"] != null) { out.add(DnsRecord(name, DnsPtr(nameOf["$pointed"]!!), 60)) }
+    for (r in records.all) {
+      if (__dnsBare(r.name) == key) { out.add(r) }
+    }
+    return out
+  }
+
+  // A connection to the server by TCP from `asker`: each query on it, its length in two bytes
+  // before it, answered in turn until the asker closes it.
+  fun serveTcp(asker : __NetMachine, handle : any) : any {
+    val ends = __io.sandboxSocketPair(__nameServerAddress, 53, asker.v4)
+    val far = Socket().adopt(ends[1])
+    thread(name = "name server", daemon = true) {
+      try {
+        while (true) {
+          val size = __dnsReadAll(far.reader, 2)
+          val reply = answer(asker, handle, __dnsReadAll(far.reader, (size[0].toInt() << 8) | size[1].toInt()), "tcp")
+          if (reply == null) { break }
+          val framed = Bytes(reply!!.size + 2)
+          framed[0] = (reply!!.size >> 8).toByte()
+          framed[1] = (reply!!.size & 0xFF).toByte()
+          for (i in 0..<reply!!.size) { framed[i + 2] = reply!![i] }
+          far.writer.write(framed)
+          far.writer.flush()
+        }
+      } catch (e) {
+      } finally {
+        far.close()
+      }
+    }
+    return ends[0]
+  }
 }
 
-// One machine of a sandbox's network: its name, addresses and ports.
+// The records a sandbox's own name server gives besides its machines' and hosts' addresses (the
+// sandbox DNS plan, part 4), which the test adds: plain records, no zones; names compared without
+// case. Past this, a test runs a name server of its own (network.nameServers).
+class SandboxRecords {
+  private val lock : Lock
+  private var held : view List<DnsRecord> = []
+
+  internal fun init(lock : Lock) {
+    this.lock = lock
+  }
+
+  // Gives `data` at `name` from now on, beside what is there; a name DNS cannot have is an
+  // IllegalArgumentException.
+  //   network.records.add("example.test", DnsTxt.of("v=spf1 mx -all"))
+  fun add(name : string, data : DnsData, ttl : int = 300) {
+    val record = DnsRecord(name, data, ttl)
+    DnsMessage(answers = [record]).write()
+    lock.useKey {
+      val more : List<DnsRecord> = held.toList()
+      more.add(record)
+      held = more.frozen()
+    }
+  }
+
+  // Takes away the records at `name`: those of `type` (DnsType), or all.
+  fun remove(name : string, type : int? = null) {
+    val key = __dnsBare(name)
+    lock.useKey { held = held.filter { !(__dnsBare(it.name) == key and (type == null or it.type == type!!)) }.frozen() }
+  }
+
+  // Every record added, in order.
+  val all : view List<DnsRecord>
+    get() => held
+}
+
+// A question the sandbox's own name server was asked: by which machine, of which name and type,
+// by UDP or TCP.
+data SandboxQuery(val machine : string, val name : string, val type : int, val by : string) {
+  // "app.test asked www.test A by udp".
+  override fun toString() : string => "$machine asked $name ${DnsType.name(type)} by $by"
+}
+
+// One machine of a sandbox's network: its name, addresses, ports and name servers.
 internal class __NetMachine(val name : string, val v4 : string, val v6 : string) {
+  var nameServers : view List<IpAddress> = [IpAddress(__nameServerAddress)]
   val ports : Map<int, any> = {:}
-  var nextPort = 40000
   val datagramPorts : Map<int, any> = {:}
-  var nextDatagramPort = 40000
   val unixPaths : Map<string, any> = {:}
   // Datagrams it sends lost on purpose (Fault.datagrams): every how many, and how many sent so
   // far, by host.
@@ -662,6 +880,9 @@ internal fun __hexDigits(n : int) : string {
 // The address of the program's own computer on a sandbox's network, and of the test.
 internal val __ownAddress = "192.0.2.1"
 internal val __testAddress = "198.51.100.1"
+// The sandbox's own name server's address, and the time its resolver gives a name server to answer.
+internal val __nameServerAddress = "192.0.2.53"
+internal val __sandboxResolverTimeout = 2.seconds
 
 // A datagram sent to one of a sandbox's datagram hosts, as the host's lambda sees it: its bytes,
 // where it came from, and a way to answer it.
