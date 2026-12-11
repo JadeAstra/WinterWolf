@@ -1149,9 +1149,6 @@ internal class TipCard(val text : string) : Content {
   }
 }
 
-// The system's clipboard, for Jade.clipboard once a window is shown: plain text goes to the
-// system; the last copy is kept with its colours and pictures, and a paste of the same text
-// gets them back (another program's copy has none).
 // The system's dialogs for a file to open or save to, or a folder, for Jade.fileDialog once a
 // window is shown (M8): each is shown on a thread of its own while the program goes on, in front
 // of the window in front, and what was chosen (or null) goes to onResult on the window's thread.
@@ -1221,20 +1218,68 @@ class ScriptedFileDialog : FileDialog {
 // One file dialog asked of a ScriptedFileDialog.
 data FileAsk(val kind : string, val title : string, val suggestedName : string?, val filters : List<FileFilter>)
 
+// The system's clipboard, for Jade.clipboard once a window is shown (o-snips-clipboard). A copy
+// puts the plain text there; styled text (colours or pictures) as HTML too, which word
+// processors and browsers take; and a picture alone as PNG and BMP. A paste of the program's own
+// last copy gets it back whole; another program's gets its HTML's colours and pictures where it
+// gave HTML, and its picture (PNG, else BMP) where it gave one.
 class SystemClipboard : Clipboard {
   private var last : StyledText? = null
+  // What marks the program's own copy on the clipboard, under a type of its own.
+  private val mark = Base64.encode(SecureRandom.bytes(12))
 
   override fun copy(content : StyledText) {
     last = content
-    Native.clipboardText = content.plainText()
+    val items : Map<string, Bytes> = {:}
+    val text = content.plainText()
+    val alone = content.picture
+    if (text.isNotEmpty() or alone == null) { items[ClipboardType.text] = text.toBytes() }
+    if (content.runs.isNotEmpty() or content.objects.isNotEmpty()) { items[ClipboardType.html] = content.toHtml().toBytes() }
+    if (alone != null) {
+      val png = __clipboardPicture(alone, ImageFormat.png)
+      if (png != null) { items[ClipboardType.png] = png }
+      val bmp = __clipboardPicture(alone, ImageFormat.bmp)
+      if (bmp != null) { items[ClipboardType.bmp] = bmp }
+    }
+    items[__ownClipboardType] = mark.toBytes()
+    Native.writeClipboard(items)
   }
 
   override fun paste() : StyledText? {
-    val text = Native.clipboardText
+    val types = Native.clipboardTypes
     val kept = last
-    if (kept != null and kept.plainText() == text) { return kept }
-    if (text.isEmpty()) { return null }
-    return StyledText(text)
+    if (kept != null and __ownClipboardType in types) {
+      val marked = Native.readClipboard(__ownClipboardType)
+      if (marked != null and marked.decodeToString() == mark) { return kept }
+    }
+    val text = ClipboardType.text in types ? Native.clipboardText : ""
+    var picture : Bytes? = null
+    if (ClipboardType.png in types) { picture = Native.readClipboard(ClipboardType.png) }
+    if (picture == null and ClipboardType.bmp in types) { picture = Native.readClipboard(ClipboardType.bmp) }
+    if (ClipboardType.html in types) {
+      val html = Native.readClipboard(ClipboardType.html)
+      if (html != null) {
+        val styled = StyledText.fromHtml(html.decodeToString())
+        if (styled.runs.isNotEmpty() or styled.objects.isNotEmpty()) {
+          return StyledText(styled.text, styled.runs, styled.objects, styled.data, picture)
+        }
+      }
+    }
+    if (text.isEmpty() and picture == null) { return null }
+    return StyledText(text, picture = picture)
+  }
+}
+
+// The type that marks the program's own copy.
+internal const __ownClipboardType = "application/x-winterwolf-copy"
+
+// A picture's file as PNG or BMP, for the clipboard; null where it cannot be read.
+internal fun __clipboardPicture(data : Bytes, format : ImageFormat) : Bytes? {
+  if (ImageFormat.of(data) == format) { return data }
+  try {
+    return Image.load(data).encode(format)
+  } catch (e : Exception) {
+    return null
   }
 }
 

@@ -80,7 +80,7 @@ struct State {
 
     // For tests: a clipboard of the program's own, so that the system's is left alone.
     bool ownClipboard = false;
-    std::string clipboard;
+    std::vector<std::pair<std::string, std::string>> clipboard;
 };
 
 // Made the first time it is needed, not as the program starts: this file's code is left out
@@ -110,6 +110,62 @@ Renderer& need(VM& vm) {
         if (state().renderer == nullptr) throw vm.runtimeError(Thrown::IllegalStateException, "no windows or drawing here: " + error);
     }
     return *state().renderer;
+}
+
+// ---- The clipboard by MIME type: a sandbox's, the program's own for tests, or the system's ----
+
+const char* const kClipboardText = "text/plain;charset=utf-8";
+
+// Text by any of its names is the one the program's own and a sandbox's keep it under.
+std::string clipboardName(const std::string& type) {
+    return type == "text/plain" || type == "UTF8_STRING" || type == "STRING" || type == "TEXT" ? std::string(kClipboardText) : type;
+}
+std::vector<std::pair<std::string, std::string>>* keptClipboard(VM& vm, std::unique_lock<std::mutex>& hold) {
+    if (vm.currentHost().isSandbox()) {
+        auto& box = static_cast<SandboxHost&>(vm.currentHost());
+        hold = std::unique_lock<std::mutex>(box.clipboardMutex);
+        return &box.clipboard;
+    }
+    return state().ownClipboard ? &state().clipboard : nullptr;
+}
+void clipboardTypes(VM& vm, std::vector<std::string>& types) {
+    std::unique_lock<std::mutex> hold;
+    if (auto* kept = keptClipboard(vm, hold)) {
+        for (const auto& item : *kept) types.push_back(item.first);
+        return;
+    }
+    types = need(vm).platform().clipboardTypes();
+}
+bool clipboardRead(VM& vm, const std::string& type, std::string& data) {
+    std::unique_lock<std::mutex> hold;
+    if (auto* kept = keptClipboard(vm, hold)) {
+        const std::string name = clipboardName(type);
+        for (const auto& item : *kept)
+            if (item.first == name) {
+                data = item.second;
+                return true;
+            }
+        return false;
+    }
+    return need(vm).platform().readClipboard(type, data);
+}
+void clipboardWrite(VM& vm, const std::vector<std::pair<std::string, std::string>>& items) {
+    std::unique_lock<std::mutex> hold;
+    if (auto* kept = keptClipboard(vm, hold)) {
+        kept->clear();
+        for (const auto& [type, bytes] : items) {
+            const std::string name = clipboardName(type);
+            bool replaced = false;
+            for (auto& item : *kept)
+                if (item.first == name) {
+                    item.second = bytes;
+                    replaced = true;
+                }
+            if (!replaced) kept->emplace_back(name, bytes);
+        }
+        return;
+    }
+    need(vm).platform().writeClipboard(items);
 }
 
 Window& windowOf(VM& vm, Value v) {
@@ -504,24 +560,46 @@ void registerJade(VM& vm) {
         state().ownClipboard = args[0].truthy();
         return Value::null();
     });
-    // In a sandbox, a clipboard of its own (M6.6.2).
-    def("clipboardGet", 0, 0, [](VM& vm, int, Value*) -> Value {
-        if (vm.currentHost().isSandbox()) {
-            auto& box = static_cast<SandboxHost&>(vm.currentHost());
-            std::lock_guard<std::mutex> hold(box.clipboardMutex);
-            return vm.str(box.clipboard);
+    // The clipboard by MIME type (o-snips-clipboard): the system's, or in a sandbox one of its own
+    // (M6.6.2), or the program's own for tests. clipboardGet and clipboardSet are its text.
+    def("clipboardTypes", 0, 0, [](VM& vm, int, Value*) -> Value {
+        std::vector<std::string> types;
+        clipboardTypes(vm, types);
+        ObjList* list = newList(vm);
+        TempRoot keep(vm, Value::object(list));
+        for (const std::string& type : types) list->values().push_back(vm.str(type));
+        return Value::object(list);
+    });
+    def("clipboardRead", 1, 1, [](VM& vm, int, Value* args) -> Value {
+        std::string data;
+        if (!clipboardRead(vm, vm.toStr(args[0], "type"), data)) return Value::null();
+        ObjBytes* made = vm.alloc<ObjBytes>();
+        made->data.assign(data.begin(), data.end());
+        vm.account(made->data.size());
+        return Value::object(made);
+    });
+    // clipboardWrite(types, data): each type with its bytes, at once, in place of what was there.
+    def("clipboardWrite", 2, 2, [](VM& vm, int, Value* args) -> Value {
+        if (!args[0].isObjType(ObjType::List) || !args[1].isObjType(ObjType::List)) throw vm.runtimeError(Thrown::IllegalArgumentException, "clipboardWrite takes two lists");
+        const std::vector<Value>& types = asList(args[0])->values();
+        const std::vector<Value>& data = asList(args[1])->values();
+        if (types.size() != data.size()) throw vm.runtimeError(Thrown::IllegalArgumentException, "clipboardWrite: a type for each item");
+        std::vector<std::pair<std::string, std::string>> items;
+        for (size_t i = 0; i < types.size(); i++) {
+            if (!data[i].isObjType(ObjType::Bytes)) throw vm.runtimeError(Thrown::IllegalArgumentException, "clipboardWrite: each item is Bytes");
+            const std::vector<uint8_t>& bytes = asBytes(data[i])->data;
+            items.emplace_back(vm.toStr(types[i], "type"), std::string(bytes.begin(), bytes.end()));
         }
-        if (state().ownClipboard) return vm.str(state().clipboard);
-        return vm.str(need(vm).platform().clipboardText());
+        clipboardWrite(vm, items);
+        return Value::null();
+    });
+    def("clipboardGet", 0, 0, [](VM& vm, int, Value*) -> Value {
+        std::string text;
+        clipboardRead(vm, kClipboardText, text);
+        return vm.str(text);
     });
     def("clipboardSet", 1, 1, [](VM& vm, int, Value* args) -> Value {
-        const std::string& text = vm.toStr(args[0], "text");
-        if (vm.currentHost().isSandbox()) {
-            auto& box = static_cast<SandboxHost&>(vm.currentHost());
-            std::lock_guard<std::mutex> hold(box.clipboardMutex);
-            box.clipboard = text;
-        } else if (state().ownClipboard) state().clipboard = text;
-        else need(vm).platform().setClipboardText(text);
+        clipboardWrite(vm, {{kClipboardText, vm.toStr(args[0], "text")}});
         return Value::null();
     });
 

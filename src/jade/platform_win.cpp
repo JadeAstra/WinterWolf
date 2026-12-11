@@ -543,34 +543,9 @@ public:
     bool chooseFile(int kind, const std::string& title, const std::vector<std::pair<std::string, std::string>>& filters, const std::string& startDir,
                     const std::string& name, PlatformWindow* owner, std::string& path, std::string& error) override;
 
-    std::string clipboardText() override {
-        std::string text;
-        if (!OpenClipboard(helper)) return text;
-        if (HANDLE data = GetClipboardData(CF_UNICODETEXT)) {
-            if (const wchar_t* wide = static_cast<const wchar_t*>(GlobalLock(data))) {
-                text = narrow(wide, static_cast<int>(wcslen(wide)));
-                GlobalUnlock(data);
-            }
-        }
-        CloseClipboard();
-        return text;
-    }
-    void setClipboardText(const std::string& text) override {
-        const std::wstring wide = widen(text);
-        if (!OpenClipboard(helper)) return;
-        EmptyClipboard();
-        const size_t bytes = (wide.size() + 1) * sizeof(wchar_t);
-        if (HGLOBAL block = GlobalAlloc(GMEM_MOVEABLE, bytes)) {
-            if (void* to = GlobalLock(block)) {
-                memcpy(to, wide.c_str(), bytes);
-                GlobalUnlock(block);
-                if (SetClipboardData(CF_UNICODETEXT, block) == nullptr) GlobalFree(block);
-            } else {
-                GlobalFree(block);
-            }
-        }
-        CloseClipboard();
-    }
+    std::vector<std::string> clipboardTypes() override;
+    bool readClipboard(const std::string& type, std::string& data) override;
+    void writeClipboard(const std::vector<std::pair<std::string, std::string>>& items) override;
 
     int doubleClickTime() override { return static_cast<int>(GetDoubleClickTime()); }
     double screenScale() override { return GetDpiForSystem() / 96.0; }
@@ -591,6 +566,228 @@ WinWindow::~WinWindow() {
 }
 
 bool WinWindow::makeCurrent() { return platform.current(dc); }
+
+// ---- The clipboard (o-snips-clipboard) ----
+
+namespace {
+
+const char* const kText = "text/plain;charset=utf-8";
+
+// The clipboard formats programs put HTML and PNG in, by the names they register them under.
+UINT htmlFormat() {
+    static const UINT format = RegisterClipboardFormatW(L"HTML Format");
+    return format;
+}
+UINT pngFormat() {
+    static const UINT format = RegisterClipboardFormatW(L"PNG");
+    return format;
+}
+
+// The clipboard opened by the helper window, a few times over a moment when another program
+// has it open; closed when this goes.
+struct OpenedClipboard {
+    bool open = false;
+    explicit OpenedClipboard(HWND owner) {
+        for (int tries = 0; tries < 10 && !open; tries++) {
+            open = OpenClipboard(owner) != 0;
+            if (!open) Sleep(10);
+        }
+    }
+    ~OpenedClipboard() {
+        if (open) CloseClipboard();
+    }
+};
+
+// The bytes a format holds now (the clipboard open), its block's whole size.
+bool formatBytes(UINT format, std::string& out) {
+    HANDLE data = GetClipboardData(format);
+    if (data == nullptr) return false;
+    const void* at = GlobalLock(data);
+    if (at == nullptr) return false;
+    out.assign(static_cast<const char*>(at), GlobalSize(data));
+    GlobalUnlock(data);
+    return true;
+}
+
+// Puts bytes in a format (the clipboard open and emptied); the system keeps the block.
+void putFormat(UINT format, const void* bytes, size_t size) {
+    HGLOBAL block = GlobalAlloc(GMEM_MOVEABLE, size == 0 ? 1 : size);
+    if (block == nullptr) return;
+    void* to = GlobalLock(block);
+    if (to == nullptr) {
+        GlobalFree(block);
+        return;
+    }
+    if (size > 0) memcpy(to, bytes, size);
+    GlobalUnlock(block);
+    if (SetClipboardData(format, block) == nullptr) GlobalFree(block);
+}
+
+// A number after `key` in CF_HTML's header ("StartFragment:0000000123"); -1 where there is none.
+long long htmlOffset(const std::string& html, const char* key) {
+    const size_t at = html.find(key);
+    if (at == std::string::npos) return -1;
+    size_t i = at + strlen(key);
+    long long n = 0;
+    bool any = false;
+    while (i < html.size() && html[i] >= '0' && html[i] <= '9') {
+        n = n * 10 + (html[i++] - '0');
+        any = true;
+    }
+    return any ? n : -1;
+}
+
+// CF_HTML's bytes for a fragment: the header whose offsets say where the document and the
+// fragment are, around a document holding the fragment between its two comments.
+std::string cfHtml(const std::string& fragment) {
+    const std::string before = "<html><body>\r\n<!--StartFragment-->";
+    const std::string after = "<!--EndFragment-->\r\n</body></html>";
+    char header[200];
+    const char* form = "Version:0.9\r\nStartHTML:%010zu\r\nEndHTML:%010zu\r\nStartFragment:%010zu\r\nEndFragment:%010zu\r\n";
+    const size_t headerSize = static_cast<size_t>(snprintf(header, sizeof header, form, size_t(0), size_t(0), size_t(0), size_t(0)));
+    const size_t start = headerSize, fragmentStart = start + before.size(), fragmentEnd = fragmentStart + fragment.size();
+    const size_t end = fragmentEnd + after.size();
+    snprintf(header, sizeof header, form, start, end, fragmentStart, fragmentEnd);
+    return std::string(header) + before + fragment + after;
+}
+
+// CF_HTML's fragment, or its document where it marks none, or what follows the header.
+std::string htmlFragment(const std::string& cf) {
+    const std::string text = cf.substr(0, cf.find('\0'));
+    long long from = htmlOffset(text, "StartFragment:"), to = htmlOffset(text, "EndFragment:");
+    if (from < 0 || to < from || static_cast<size_t>(to) > text.size()) {
+        from = htmlOffset(text, "StartHTML:");
+        to = htmlOffset(text, "EndHTML:");
+    }
+    if (from < 0 || to < from || static_cast<size_t>(to) > text.size()) {
+        const size_t tag = text.find('<');
+        return tag == std::string::npos ? std::string() : text.substr(tag);
+    }
+    return text.substr(static_cast<size_t>(from), static_cast<size_t>(to - from));
+}
+
+uint32_t little32(const std::string& b, size_t at) {
+    return static_cast<uint32_t>(static_cast<unsigned char>(b[at])) | static_cast<uint32_t>(static_cast<unsigned char>(b[at + 1])) << 8 |
+           static_cast<uint32_t>(static_cast<unsigned char>(b[at + 2])) << 16 | static_cast<uint32_t>(static_cast<unsigned char>(b[at + 3])) << 24;
+}
+void putLittle32(std::string& b, uint32_t v) {
+    for (int i = 0; i < 4; i++) b += static_cast<char>((v >> (8 * i)) & 0xFF);
+}
+
+// A BMP file from CF_DIB: its 14-byte file header put before, saying where the pixels start
+// (past the info header, the colour masks a 40-byte header with BI_BITFIELDS has after it, and
+// the colour table); empty for a DIB too short to be one.
+std::string bmpOfDib(const std::string& dib) {
+    if (dib.size() < 40) return std::string();
+    const uint32_t headerSize = little32(dib, 0);
+    if (headerSize < 12 || headerSize > dib.size()) return std::string();
+    size_t offset = headerSize;
+    if (headerSize >= 40) {
+        const uint32_t bits = static_cast<uint16_t>(little32(dib, 14));
+        const uint32_t compression = little32(dib, 16);
+        uint32_t colours = little32(dib, 32);
+        if (colours == 0 && bits <= 8) colours = 1u << bits;
+        if (headerSize == 40 && compression == 3) offset += 12;  // BI_BITFIELDS
+        if (headerSize == 40 && compression == 6) offset += 16;  // BI_ALPHABITFIELDS
+        offset += static_cast<size_t>(colours) * 4;
+    }
+    std::string file = "BM";
+    putLittle32(file, static_cast<uint32_t>(14 + dib.size()));
+    putLittle32(file, 0);
+    putLittle32(file, static_cast<uint32_t>(14 + offset));
+    return file + dib;
+}
+
+// A clipboard format's name: a registered one's own, Windows' that have none by what they
+// hold, empty for one with no name here.
+std::string formatName(UINT format) {
+    if (format == CF_UNICODETEXT) return kText;
+    if (format == CF_DIB) return "image/bmp";
+    if (format == htmlFormat()) return "text/html";
+    if (format == pngFormat()) return "image/png";
+    if (format < 0xC000) return std::string();
+    wchar_t name[256];
+    const int n = GetClipboardFormatNameW(format, name, 256);
+    if (n <= 0) return std::string();
+    const std::string named = narrow(name, n);
+    if (named == "Rich Text Format") return "text/rtf";
+    if (named == "image/png") return "image/png";
+    return named;
+}
+
+// The format a name stands for (a name not Windows' own registered, as every program does).
+UINT formatOf(const std::string& type) {
+    if (type == kText || type == "text/plain") return CF_UNICODETEXT;
+    if (type == "image/bmp") return CF_DIB;
+    if (type == "text/html") return htmlFormat();
+    if (type == "image/png") return pngFormat();
+    const std::wstring name = widen(type == "text/rtf" ? std::string("Rich Text Format") : type);
+    return RegisterClipboardFormatW(name.c_str());
+}
+
+}  // namespace
+
+// Every format the clipboard holds with a name here, each once: the text Windows makes from
+// another kind of text as text, a bitmap it makes a DIB of as image/bmp.
+std::vector<std::string> WinPlatform::clipboardTypes() {
+    std::vector<std::string> types;
+    OpenedClipboard opened(helper);
+    if (!opened.open) return types;
+    auto add = [&](const std::string& type) {
+        if (!type.empty() && std::find(types.begin(), types.end(), type) == types.end()) types.push_back(type);
+    };
+    for (UINT format = EnumClipboardFormats(0); format != 0; format = EnumClipboardFormats(format)) {
+        if (format == CF_TEXT || format == CF_OEMTEXT) add(kText);
+        else if (format == CF_BITMAP || format == CF_DIBV5) add("image/bmp");
+        else add(formatName(format));
+    }
+    return types;
+}
+
+bool WinPlatform::readClipboard(const std::string& type, std::string& data) {
+    const UINT format = formatOf(type);
+    if (format == 0) return false;
+    OpenedClipboard opened(helper);
+    if (!opened.open || !IsClipboardFormatAvailable(format)) return false;
+    std::string bytes;
+    if (!formatBytes(format, bytes)) return false;
+    if (format == CF_UNICODETEXT) {
+        const wchar_t* wide = reinterpret_cast<const wchar_t*>(bytes.data());
+        size_t length = 0;
+        const size_t most = bytes.size() / sizeof(wchar_t);
+        while (length < most && wide[length] != 0) length++;
+        data = narrow(wide, static_cast<int>(length));
+    } else if (format == htmlFormat()) {
+        data = htmlFragment(bytes);
+    } else if (format == CF_DIB) {
+        data = bmpOfDib(bytes);
+        if (data.empty()) return false;
+    } else {
+        data = std::move(bytes);
+    }
+    return true;
+}
+
+void WinPlatform::writeClipboard(const std::vector<std::pair<std::string, std::string>>& items) {
+    OpenedClipboard opened(helper);
+    if (!opened.open) return;
+    EmptyClipboard();
+    for (const auto& [type, bytes] : items) {
+        const UINT format = formatOf(type);
+        if (format == 0) continue;
+        if (format == CF_UNICODETEXT) {
+            const std::wstring wide = widen(bytes);
+            putFormat(format, wide.c_str(), (wide.size() + 1) * sizeof(wchar_t));
+        } else if (format == htmlFormat()) {
+            const std::string cf = cfHtml(bytes);
+            putFormat(format, cf.c_str(), cf.size() + 1);
+        } else if (format == CF_DIB) {
+            if (bytes.size() > 14 && bytes[0] == 'B' && bytes[1] == 'M') putFormat(format, bytes.data() + 14, bytes.size() - 14);
+        } else {
+            putFormat(format, bytes.data(), bytes.size());
+        }
+    }
+}
 
 // The system's file dialog (IFileOpenDialog, IFileSaveDialog), on this thread: COM is set up
 // for it here, as the thread may be any (M8).

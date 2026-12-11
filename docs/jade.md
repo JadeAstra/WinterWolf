@@ -232,6 +232,23 @@ case, which is what a shortcut wants: Ctrl+Z is the key whose letter is `"Z"`. `
 `Native.doubleClickTime`, `Native.screenScale`, `Native.nanoTime()`, and
 `Native.isAvailable` and `Native.problem()` for a machine with no OpenGL to draw with.
 
+**The clipboard.** Besides its text, the clipboard holds data of other kinds, each by its MIME
+type: `Native.clipboardTypes` says which it holds now, `Native.readClipboard(type)` gives one's
+bytes (or null), and `Native.writeClipboard({[ClipboardType.text]: ..., [ClipboardType.png]:
+...})` puts several there at once, in place of what it held. `ClipboardType` names the four
+every system has: `text` (UTF-8), `html` (a fragment), `png` and `bmp` (a whole file); any other
+type is kept and given as it is (`"text/rtf"`). On Windows these are `CF_UNICODETEXT`, `CF_HTML`
+(its header put on and taken off), the "PNG" format and `CF_DIB` (its file header put on and
+taken off); on Wayland the MIME types themselves. A sandbox has a clipboard of its own, as does a
+program that calls `Native.useOwnClipboard()` (for tests).
+
+Copy and paste in Jade's widgets go through `Jade.clipboard`, which holds a `StyledText`: the
+text, its colour runs, and its pictures. Once a window is shown it is the system's
+(`SystemClipboard`): a copy puts the plain text there, styled text as HTML as well
+(`styled.toHtml()`, which word processors and browsers take), and a picture alone as PNG and
+BMP; a paste of the program's own copy gets it back whole, and another program's gets the colours
+and pictures of its HTML (`StyledText.fromHtml(html)`) and its picture.
+
 **File dialogs.** `Jade.fileDialog.open(title, filters) { path -> }`, `save(title,
 suggestedName, filters) { }` and `chooseDirectory(title) { }` return at once and give the path
 chosen, or null, to the lambda later. Before any window, and with hidden windows, the file

@@ -190,8 +190,17 @@ public:
     // or chosen another accent colour.
     std::function<void()> onAppearanceChanged;
 
-    virtual std::string clipboardText() = 0;
-    virtual void setClipboardText(const std::string& text) = 0;
+    // The clipboard, in MIME types on every system (o-snips-clipboard): "text/plain;charset=utf-8"
+    // (UTF-8, as every program's text is turned into), "text/html" (a fragment of HTML, UTF-8),
+    // "image/png", "image/bmp" (a whole BMP file), and any other the system names, by that name
+    // ("text/rtf", or on Windows a registered format's name), its bytes as they are. Windows'
+    // own formats are turned into these and back: CF_UNICODETEXT, CF_HTML with its header,
+    // "PNG", and CF_DIB with a BMP file's header. What it holds now, in the order the program that
+    // put it there gave; one of them, false where it holds no such; and several put there at once,
+    // in place of what it held.
+    virtual std::vector<std::string> clipboardTypes() = 0;
+    virtual bool readClipboard(const std::string& type, std::string& data) = 0;
+    virtual void writeClipboard(const std::vector<std::pair<std::string, std::string>>& items) = 0;
 
     // The system's dialog for a file to open (kind 0), to save to (1), or a folder (2), shown
     // and waited for on the calling thread, which need not be the one pumping events; in front

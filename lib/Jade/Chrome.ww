@@ -9,6 +9,397 @@ class StyledText(val text : string, val runs : view List<StyleRun> = [], val obj
                  val data : view Map<string, Bytes> = {:}, val picture : Bytes? = null) {
   // The text as other programs get it: without the pictures' object characters.
   view fun plainText() : string => text.replace(objectChar.toString(), "")
+
+  // The text as HTML, as other programs take styled text from the clipboard: each run's colour a
+  // span's, a line break a <br>, a picture whose data it holds an <img> carrying it (a data: URI),
+  // one without left out, and a picture alone an <img> too.
+  view fun toHtml() : string {
+    val out = StringBuilder()
+    val cuts : Set<int> = setOf(0, text.size)
+    for (r in runs) {
+      cuts.add(Math.max(0, Math.min(r.start, text.size)))
+      cuts.add(Math.max(0, Math.min(r.end, text.size)))
+    }
+    val at = cuts.toList().sorted()
+    var k = 0
+    for (c in 0 ..< at.size - 1) {
+      val a = at[c]
+      val b = at[c + 1]
+      if (a >= b) { continue }
+      val run = runs.firstOrNull { it.start <= a and a < it.end }
+      if (run != null) { out.append("<span style=\"color:${__cssColor(run.color)}\">") }
+      for (i in a ..< b) {
+        val ch = text[i]
+        if (ch == objectChar) {
+          val bytes = k < objects.size ? data[objects[k]] : null
+          k += 1
+          if (bytes != null) { out.append(__htmlImage(bytes)) }
+        } else if (ch == '\n') {
+          out.append("<br>")
+        } else if (ch == '&') {
+          out.append("&amp;")
+        } else if (ch == '<') {
+          out.append("&lt;")
+        } else if (ch == '>') {
+          out.append("&gt;")
+        } else if (ch != '\r') {
+          out.append(ch)
+        }
+      }
+      if (run != null) { out.append("</span>") }
+    }
+    val alone = picture
+    if (text.isEmpty() and alone != null) { out.append(__htmlImage(alone)) }
+    return out.toString()
+  }
+
+  static {
+    // Styled text from HTML as programs put it on the clipboard: the words, with block elements
+    // and <br> as line breaks and runs of spaces as one (but in <pre>); the colours that inline
+    // styles and <font color> give them, as runs; and each <img> that carries its picture (a data:
+    // URI) as an object character, its tag "pasted-1" and on, with the picture's bytes in `data`.
+    // An <img> that only links to its picture is left out, as are <head>, <style> and <script>.
+    fun fromHtml(html : string) : StyledText => __HtmlReader(html).read()
+  }
+}
+
+// The kinds of data on the clipboard, by MIME type, as Native.readClipboard and writeClipboard
+// take them; any other a program names is kept and given as it is.
+object ClipboardType {
+  // UTF-8 text.
+  val text = "text/plain;charset=utf-8"
+  // A fragment of HTML, UTF-8 (on Windows CF_HTML, its header put on and taken off).
+  val html = "text/html"
+  // A PNG file's bytes.
+  val png = "image/png"
+  // A BMP file's bytes (on Windows CF_DIB, its file header put on and taken off).
+  val bmp = "image/bmp"
+}
+
+// "#rrggbb" for an opaque colour, rgba() for one that is not.
+internal fun __cssColor(c : Color) : string {
+  fun two(b : byte) : string => b.toInt().toString(16).padStart(2, '0')
+  if (c.alpha.toInt() == 255) { return "#${two(c.red)}${two(c.green)}${two(c.blue)}" }
+  return "rgba(${c.red.toInt()}, ${c.green.toInt()}, ${c.blue.toInt()}, ${Math.round(c.alpha.toInt() / 255.0 * 1000) / 1000.0})"
+}
+
+// An <img> carrying a picture's file in a data: URI, its type by how the file starts.
+internal fun __htmlImage(bytes : Bytes) : string {
+  val format = ImageFormat.of(bytes)
+  val type = format == ImageFormat.jpeg ? "image/jpeg" : format == ImageFormat.gif ? "image/gif" : format == ImageFormat.bmp ? "image/bmp" :
+      format == ImageFormat.webp ? "image/webp" : "image/png"
+  return "<img src=\"data:$type;base64,${Base64.encode(bytes)}\">"
+}
+
+// A colour as CSS gives it (#rgb, #rrggbb, #rrggbbaa, rgb() and rgba() with numbers or
+// percentages, and the sixteen basic names with orange and grey); null for another (inherit,
+// currentcolor, a system colour's name), which leaves the text's own.
+internal fun __parseCssColor(value : string) : Color? {
+  val v = value.trim().lower()
+  if (v.startsWith("#")) {
+    val h = v[1..]
+    for (ch in h) {
+      if (!(ch.isDigit() or (ch >= 'a' and ch <= 'f'))) { return null }
+    }
+    if (h.size == 3 or h.size == 4) {
+      val r = h[0].toString().toInt(16) * 17
+      val g = h[1].toString().toInt(16) * 17
+      val b = h[2].toString().toInt(16) * 17
+      val a = h.size == 4 ? h[3].toString().toInt(16) * 17 : 255
+      return Color(r.toByte(), g.toByte(), b.toByte(), a.toByte())
+    }
+    if (h.size == 6 or h.size == 8) {
+      val a = h.size == 8 ? h[6 ..< 8].toInt(16) : 255
+      return Color(h[0 ..< 2].toInt(16).toByte(), h[2 ..< 4].toInt(16).toByte(), h[4 ..< 6].toInt(16).toByte(), a.toByte())
+    }
+    return null
+  }
+  if (v.startsWith("rgb(") or v.startsWith("rgba(")) {
+    val open = v.indexOf('(')
+    val close = v.indexOf(')')
+    if (close < open) { return null }
+    val parts = v[open + 1 ..< close].replace("/", ",").replace(",", " ").split(" ").filter { it.isNotEmpty() }
+    if (parts.size < 3) { return null }
+    fun channel(p : string, most : float) : int? {
+      val f = (p.endsWith("%") ? p[0 ..< p.size - 1] : p).toFloatOrNull()
+      if (f == null) { return null }
+      val n = p.endsWith("%") ? f!! / 100.0 * most : f!!
+      return Math.round(Math.max(0.0, Math.min(most, n)) * (most == 1.0 ? 255.0 : 1.0)).toInt()
+    }
+    val r = channel(parts[0], 255.0)
+    val g = channel(parts[1], 255.0)
+    val b = channel(parts[2], 255.0)
+    val a = parts.size > 3 ? channel(parts[3], 1.0) : 255
+    if (r == null or g == null or b == null or a == null) { return null }
+    return Color(r!!.toByte(), g!!.toByte(), b!!.toByte(), a!!.toByte())
+  }
+  val named : Map<string, string> = {"black": "000000", "silver": "c0c0c0", "gray": "808080", "grey": "808080", "white": "ffffff",
+      "maroon": "800000", "red": "ff0000", "purple": "800080", "fuchsia": "ff00ff", "magenta": "ff00ff", "green": "008000",
+      "lime": "00ff00", "olive": "808000", "yellow": "ffff00", "navy": "000080", "blue": "0000ff", "teal": "008080",
+      "aqua": "00ffff", "cyan": "00ffff", "orange": "ffa500"}
+  val hex = named[v]
+  return hex != null ? __parseCssColor("#$hex") : null
+}
+
+// Reads HTML into styled text for StyledText.fromHtml: no tree, only what the words need: which
+// elements are open (for their colours, and whether in <pre>), where lines break, and pictures.
+internal class __HtmlReader(val html : string) {
+  private val out = StringBuilder()
+  private var size = 0
+  private var last : char = '\n'                 // the last character put out; a line's start to begin with
+  private val runs : List<StyleRun> = []
+  private var runStart = 0
+  private var runColor : Color? = null
+  private val open : List<string> = []            // the elements open, by name
+  private val colors : List<Color?> = []          // the colour each gives, or null
+  private var pre = 0                             // how many <pre> are open
+  private val objects : List<string> = []
+  private val data : Map<string, Bytes> = {:}
+
+  private fun color() : Color? {
+    var i = colors.size - 1
+    while (i >= 0) {
+      val c = colors[i]
+      if (c != null) { return c }
+      i -= 1
+    }
+    return null
+  }
+
+  // One character of the text, in the colour of the elements open.
+  private fun put(ch : char) {
+    val c = color()
+    if (c != runColor) {
+      val was = runColor
+      if (was != null and size > runStart) { runs.add(StyleRun(runStart, size, was)) }
+      runStart = size
+      runColor = c
+    }
+    out.append(ch)
+    size += 1
+    last = ch
+  }
+
+  // A line break, unless the text is at a line's start already.
+  private fun breakLine() {
+    if (size > 0 and last != '\n') { put('\n') }
+  }
+
+  // A character of the text where spaces count only once (but in <pre>).
+  private fun word(ch : char) {
+    if (pre == 0 and (ch == ' ' or ch == '\n' or ch == '\t' or ch == '\r' or ch == '\u{0C}')) {
+      if (last != ' ' and last != '\n') { put(' ') }
+    } else {
+      put(ch)
+    }
+  }
+
+  // The character a reference stands for (&amp; &#38; &#x26;), and where it ends; null for none.
+  private fun reference(at : int) : List<any>? {
+    val semi = html.indexOf(';', at + 1)
+    if (semi < 0 or semi - at > 12) { return null }
+    val ref = html[at + 1 ..< semi]
+    var code : int? = null
+    if (ref.startsWith("#x") or ref.startsWith("#X")) {
+      code = ref[2..].toIntOrNull(16)
+    } else if (ref.startsWith("#")) {
+      code = ref[1..].toIntOrNull(10)
+    } else {
+      val names : Map<string, int> = {"amp": 38, "lt": 60, "gt": 62, "quot": 34, "apos": 39, "nbsp": 32, "copy": 169, "reg": 174,
+          "trade": 8482, "hellip": 8230, "mdash": 8212, "ndash": 8211, "lsquo": 8216, "rsquo": 8217, "ldquo": 8220, "rdquo": 8221,
+          "bull": 8226, "middot": 183, "euro": 8364, "times": 215, "deg": 176, "laquo": 171, "raquo": 187}
+      code = names[ref]
+    }
+    if (code == null or code!! <= 0 or code!! > 0x10FFFF or (code!! >= 0xD800 and code!! <= 0xDFFF)) { return null }
+    return [code!!.char, semi + 1]
+  }
+
+  // An attribute's value with its references read.
+  private fun unescape(s : string) : string {
+    if (s.indexOf('&') < 0) { return s }
+    val b = StringBuilder()
+    var i = 0
+    while (i < s.size) {
+      if (s[i] == '&') {
+        val semi = s.indexOf(';', i + 1)
+        if (semi > i) {
+          val ref = __HtmlReader(s[i .. semi]).reference(0)
+          if (ref != null) {
+            b.append(ref[0])
+            i = semi + 1
+            continue
+          }
+        }
+      }
+      b.append(s[i])
+      i += 1
+    }
+    return b.toString()
+  }
+
+  // From the end of an element's name: its attributes, by lower-case name, and where the tag ends.
+  private fun attributes(from : int, into : Map<string, string>) : int {
+    var i = from
+    while (i < html.size) {
+      while (i < html.size and (html[i].isWhitespace() or html[i] == '/')) { i += 1 }
+      if (i >= html.size) { return i }
+      if (html[i] == '>') { return i + 1 }
+      val nameStart = i
+      while (i < html.size and !html[i].isWhitespace() and html[i] != '=' and html[i] != '>' and html[i] != '/') { i += 1 }
+      val name = html[nameStart ..< i].lower()
+      while (i < html.size and html[i].isWhitespace()) { i += 1 }
+      var value = ""
+      if (i < html.size and html[i] == '=') {
+        i += 1
+        while (i < html.size and html[i].isWhitespace()) { i += 1 }
+        if (i < html.size and (html[i] == '"' or html[i] == '\'')) {
+          val quote = html[i]
+          val end = html.indexOf(quote, i + 1)
+          val stop = end < 0 ? html.size : end
+          value = html[i + 1 ..< stop]
+          i = stop + 1
+        } else {
+          val valueStart = i
+          while (i < html.size and !html[i].isWhitespace() and html[i] != '>') { i += 1 }
+          value = html[valueStart ..< i]
+        }
+      }
+      if (name.isNotEmpty() and !(name in into.keys)) { into[name] = unescape(value) }
+    }
+    return i
+  }
+
+  // The colour an element's attributes give: style's color, or <font color>.
+  private fun colorOf(tag : string, attrs : view Map<string, string>) : Color? {
+    val style = attrs["style"]
+    if (style != null) {
+      var found : Color? = null
+      for (decl in style!!.split(";")) {
+        val colon = decl.indexOf(':')
+        if (colon > 0 and decl[0 ..< colon].trim().lower() == "color") {
+          found = __parseCssColor(decl[colon + 1 ..].replace("!important", ""))
+        }
+      }
+      if (found != null) { return found }
+    }
+    val given = attrs["color"]
+    return tag == "font" and given != null ? __parseCssColor(given!!) : null
+  }
+
+  // A picture a data: URI carries, as an object character with its bytes.
+  private fun image(src : string) {
+    if (!src.trim().lower().startsWith("data:")) { return }
+    val comma = src.indexOf(',')
+    if (comma < 0 or !src[0 ..< comma].lower().contains(";base64")) { return }
+    var bytes : Bytes? = null
+    try {
+      bytes = Base64.decode(src[comma + 1 ..].replace(" ", "").replace("\n", "").replace("\r", ""))
+    } catch (e : Exception) {
+      return
+    }
+    if (ImageFormat.of(bytes!!) == null) { return }
+    val tag = "pasted-${objects.size + 1}"
+    objects.add(tag)
+    data[tag] = bytes!!
+    put(objectChar)
+  }
+
+  private val blocks : Set<string> = setOf("p", "div", "h1", "h2", "h3", "h4", "h5", "h6", "li", "ul", "ol", "tr", "table", "blockquote",
+      "pre", "section", "article", "header", "footer", "dl", "dt", "dd", "hr", "address", "figure", "figcaption", "nav", "main", "aside")
+  private val skipped : Set<string> = setOf("head", "style", "script", "title", "template", "noscript")
+  private val empty : Set<string> = setOf("br", "img", "hr", "meta", "link", "input", "wbr", "col", "area", "base", "source")
+
+  fun read() : StyledText {
+    var i = 0
+    while (i < html.size) {
+      val ch = html[i]
+      if (ch == '&') {
+        val ref = reference(i)
+        if (ref != null) {
+          put(ref[0] as char)
+          i = ref[1] as int
+          continue
+        }
+        word(ch)
+        i += 1
+        continue
+      }
+      if (ch != '<') {
+        word(ch)
+        i += 1
+        continue
+      }
+      if (i + 4 <= html.size and html[i ..< i + 4] == "<!--") {
+        val end = html.indexOf("-->", i + 4)
+        i = end < 0 ? html.size : end + 3
+        continue
+      }
+      if (i + 1 < html.size and (html[i + 1] == '!' or html[i + 1] == '?')) {
+        val end = html.indexOf('>', i)
+        i = end < 0 ? html.size : end + 1
+        continue
+      }
+      val closing = i + 1 < html.size and html[i + 1] == '/'
+      var j = closing ? i + 2 : i + 1
+      val nameStart = j
+      while (j < html.size and (html[j].isLetterOrDigit() or html[j] == '-' or html[j] == ':')) { j += 1 }
+      if (j == nameStart) {           // a < that starts no tag
+        word(ch)
+        i += 1
+        continue
+      }
+      val tag = html[nameStart ..< j].lower()
+      val attrs : Map<string, string> = {:}
+      i = attributes(j, attrs)
+      if (closing) {
+        close(tag)
+        continue
+      }
+      if (tag in skipped) {
+        val end = html.indexOf("</$tag", i, ignoreCase = true)
+        if (end < 0) { break }
+        val gt = html.indexOf('>', end)
+        i = gt < 0 ? html.size : gt + 1
+        continue
+      }
+      if (tag == "br") {
+        put('\n')
+      } else if (tag == "img") {
+        val src = attrs["src"]
+        if (src != null) { image(src!!) }
+      } else if (tag in blocks) {
+        breakLine()
+      } else if (tag == "td" or tag == "th") {
+        if (last != '\n' and last != ' ' and last != '\t' and size > 0) { put('\t') }
+      }
+      if (!(tag in empty)) {
+        open.add(tag)
+        colors.add(colorOf(tag, attrs))
+        if (tag == "pre") { pre += 1 }
+      }
+    }
+    // What is left open closes; a last line break or space is dropped.
+    var end = size
+    val text = out.toString()
+    while (end > 0 and (text[end - 1] == '\n' or text[end - 1] == ' ')) { end -= 1 }
+    val was = runColor
+    if (was != null and size > runStart) { runs.add(StyleRun(runStart, size, was)) }
+    val kept = runs.filter { it.start < end }.map { StyleRun(it.start, Math.min(it.end, end), it.color) }
+    return StyledText(text[0 ..< end], kept, objects, data)
+  }
+
+  // An element closed: it and those opened in it, as browsers close them.
+  private fun close(tag : string) {
+    var k = open.size - 1
+    while (k >= 0 and open[k] != tag) { k -= 1 }
+    if (k < 0) { return }
+    while (open.size > k) {
+      val name = open.removeAt(open.size - 1)
+      colors.removeAt(colors.size - 1)
+      if (name == "pre") { pre -= 1 }
+    }
+    if (tag in blocks) { breakLine() }
+  }
 }
 
 // Where copy, cut and paste put and take: Jade.clipboard. A window puts in the system's

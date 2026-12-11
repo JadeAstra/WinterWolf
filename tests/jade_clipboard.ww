@@ -1,0 +1,103 @@
+// The clipboard by MIME type (o-snips-clipboard): several kinds of data put there at once and each
+// read back, styled text as HTML both ways, and SystemClipboard's copy and paste of styled text
+// and pictures. On a clipboard of the program's own, so that the system's is left alone (what
+// Windows' CF_HTML and CF_DIB are turned into is the system's own business, checked by hand).
+import Jade.*
+
+Native.useOwnClipboard()
+
+// -- Kinds of data, by MIME type --
+println(Native.clipboardTypes, Native.readClipboard(ClipboardType.html))   // expect: [] null
+Native.writeClipboard({[ClipboardType.text]: "plain".toBytes(), [ClipboardType.html]: "<b>bold</b>".toBytes(), "text/rtf": "{\\rtf1 x}".toBytes()})
+println(Native.clipboardTypes)                                              // expect: ["text/plain;charset=utf-8", "text/html", "text/rtf"]
+println(Native.readClipboard(ClipboardType.html)!!.decodeToString(), Native.readClipboard("text/rtf")!!.decodeToString())   // expect: <b>bold</b> {\rtf1 x}
+// Text by any of its names, and as clipboardText.
+println(Native.clipboardText, Native.readClipboard("text/plain")!!.decodeToString(), Native.readClipboard("UTF8_STRING")!!.decodeToString())   // expect: plain plain plain
+// What is put there replaces all that was.
+Native.clipboardText = "only text"
+println(Native.clipboardTypes, Native.readClipboard(ClipboardType.html))   // expect: ["text/plain;charset=utf-8"] null
+// Bytes as they are, a nought among them.
+Native.writeClipboard({"application/x-test": Bytes([0, 1, 255])})
+println(Native.readClipboard("application/x-test")!!.toList())   // expect: [0, 1, 255]
+
+// -- Styled text as HTML --
+val red = Color(255, 0, 0)
+val teal = Color(0, 128, 128)
+val styled = StyledText("Hi <you> & me\nnext", [StyleRun(0, 2, red), StyleRun(14, 18, teal)])
+println(styled.toHtml())   // expect: <span style="color:#ff0000">Hi</span> &lt;you&gt; &amp; me<br><span style="color:#008080">next</span>
+val back = StyledText.fromHtml(styled.toHtml())
+println(back.text == styled.text, back.runs)   // expect: true [StyleRun(start=0, end=2, color=Color(255, 0, 0)), StyleRun(start=14, end=18, color=Color(0, 128, 128))]
+
+// A picture among the words goes as an <img> with its file in it; one with no data is left out.
+val dot = Image(3, 2, Color.green).encode(ImageFormat.png)
+val withPicture = StyledText("a\u{FFFC}b\u{FFFC}c", [], ["p1", "p2"], {"p1": dot})
+val html = withPicture.toHtml()
+println(html.startsWith("a<img src=\"data:image/png;base64,"), html.endsWith("\">bc"))   // expect: true true
+val again = StyledText.fromHtml(html)
+println(again.text == "a\u{FFFC}bc", again.objects, again.data["pasted-1"] == dot)   // expect: true ["pasted-1"] true
+println(StyledText("", picture = dot).toHtml().startsWith("<img src=\"data:image/png;base64,"))   // expect: true
+
+// -- HTML as other programs put it there --
+fun hex(c : Color) : string => "#" + [c.red, c.green, c.blue].map { it.toInt().toString(16).padStart(2, '0') }.join("")
+fun show(s : StyledText) : string => "${s.text.replace("\n", "|").replace("\t", "~")} ${s.runs.map { "${it.start}-${it.end}:${hex(it.color)}" }}"
+// Spaces counted once, blocks and <br> as line breaks, references read, <head> and <script> left out.
+println(show(StyledText.fromHtml("<html><head><title>T</title><style>p { color: red }</style></head><body>\n<p>One   two\nthree</p><p>A&amp;B &lt;c&gt; &#233;&#x4E2D; &nbsp;x</p><script>var a = '<p>';</script>end<br>line</body></html>")))   // expect: One two three|A&B <c> é中  x|end|line []
+// Colours from inline styles (hex, rgb(), names, !important), <font color>, nested and closed.
+println(show(StyledText.fromHtml("<span style=\"font-weight:bold; color: #F00\">r<font color=blue>b</font>r</span><span style='COLOR:rgb(0, 100%, 0) !important'>g</span><i style=\"color:inherit\">n</i>")))   // expect: rbrgn ["0-1:#ff0000", "1-2:#0000ff", "2-3:#ff0000", "3-4:#00ff00"]
+// <pre> keeps its spaces and lines; table cells a tab apart; a < that opens nothing is text.
+println(show(StyledText.fromHtml("<pre>a  b\n c</pre><table><tr><td>1</td><td>2</td></tr></table>x < y")))   // expect: a  b| c|1~2|x < y []
+// Windows' CF_HTML as other programs give it, fragment comments and all.
+println(show(StyledText.fromHtml("<html><body>\r\n<!--StartFragment--><span style=\"color:#00ff00\">green</span> text<!--EndFragment-->\r\n</body></html>")))   // expect: green text ["0-5:#00ff00"]
+// A picture linked to, not carried, is left out; one carried that is no picture too.
+println(StyledText.fromHtml("<img src=\"https://example.net/a.png\">x<img src=\"data:image/png;base64,AAAA\">").objects)   // expect: []
+
+// -- SystemClipboard: what a copy puts there and a paste gets back --
+val system = SystemClipboard()
+system.copy(styled)
+println(Native.clipboardTypes)   // expect: ["text/plain;charset=utf-8", "text/html", "application/x-winterwolf-copy"]
+println(Native.clipboardText.replace("\n", "|"))   // expect: Hi <you> & me|next
+println(Native.readClipboard(ClipboardType.html)!!.decodeToString() == styled.toHtml())   // expect: true
+// The program's own copy comes back whole.
+println(system.paste() === styled)   // expect: true
+// Another SystemClipboard (another program) gets the colours from the HTML.
+println(show(SystemClipboard().paste()!!))   // expect: Hi <you> & me|next ["0-2:#ff0000", "14-18:#008080"]
+
+// Plain text goes as text alone.
+system.copy(StyledText("just words"))
+println(Native.clipboardTypes)   // expect: ["text/plain;charset=utf-8", "application/x-winterwolf-copy"]
+println(show(SystemClipboard().paste()!!))   // expect: just words []
+
+// A picture alone goes as PNG and BMP, and another program's comes back as its PNG.
+val photo = StyledText("", picture = dot)
+system.copy(photo)
+println(Native.clipboardTypes)   // expect: ["image/png", "image/bmp", "application/x-winterwolf-copy"]
+val bmp = Image.load(Native.readClipboard(ClipboardType.bmp)!!)
+println(bmp.width, bmp.height, bmp[1, 1])   // expect: 3 2 Color(0, 255, 0)
+println(system.paste() === photo, SystemClipboard().paste()!!.picture == dot)   // expect: true true
+// A picture given only as BMP comes as that; a JPEG kept as a picture's data goes as PNG.
+Native.writeClipboard({[ClipboardType.bmp]: Image(2, 2, Color.red).encode(ImageFormat.bmp)})
+val fromBmp = SystemClipboard().paste()!!
+println(fromBmp.text == "", ImageFormat.of(fromBmp.picture!!), Image.load(fromBmp.picture!!)[0, 0])   // expect: true bmp Color(255, 0, 0)
+system.copy(StyledText("", picture = Image(4, 4, Color.blue).encode(ImageFormat.jpeg)))
+println(ImageFormat.of(Native.readClipboard(ClipboardType.png)!!))   // expect: png
+// A picture that cannot be read goes as nothing but itself, kept for the program's own paste.
+system.copy(StyledText("", picture = Bytes([1, 2, 3])))
+println(Native.clipboardTypes, system.paste()!!.picture!!.size)   // expect: ["application/x-winterwolf-copy"] 3
+
+// Another program's styled text with a picture in it, and its picture apart.
+Native.writeClipboard({[ClipboardType.text]: "see".toBytes(), [ClipboardType.html]: "<b style=\"color:red\">see</b><img src=\"data:image/png;base64,${Base64.encode(dot)}\">".toBytes(), [ClipboardType.png]: dot})
+val mixed = SystemClipboard().paste()!!
+println(mixed.text == "see\u{FFFC}", mixed.runs.size, mixed.data["pasted-1"] == dot, mixed.picture == dot)   // expect: true 1 true true
+// An empty clipboard pastes nothing.
+Native.writeClipboard({:})
+println(SystemClipboard().paste())   // expect: null
+
+// -- A sandbox's clipboard holds kinds of data too, apart from the program's --
+Native.clipboardText = "outside"
+Sandbox.run {
+  println(Native.clipboardTypes)   // expect: []
+  Native.writeClipboard({[ClipboardType.text]: "in".toBytes(), [ClipboardType.png]: dot})
+  println(Native.clipboardTypes, Native.readClipboard(ClipboardType.png) == dot)   // expect: ["text/plain;charset=utf-8", "image/png"] true
+  println(thread { Native.clipboardTypes.size }.get())   // expect: 2
+}
+println(Native.clipboardTypes, Native.clipboardText)   // expect: ["text/plain;charset=utf-8"] outside

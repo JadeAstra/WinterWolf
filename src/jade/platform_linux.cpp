@@ -581,7 +581,7 @@ public:
     std::vector<std::pair<wl_data_offer*, std::vector<std::string>>> offers;
     wl_data_offer* selectionOffer = nullptr;
     wl_data_source* ownSource = nullptr;
-    std::string ownText;
+    std::vector<std::pair<std::string, std::string>> ownItems;  // what we put on the clipboard, by MIME type
     wl_data_offer* dropOffer = nullptr;
     LinuxWindow* dropWindow = nullptr;
     double dropX = 0, dropY = 0;       // device pixels
@@ -688,8 +688,11 @@ public:
         }
         return portal::chooseFile(kind, title, filters, startDir, name, parent, path, error);
     }
-    std::string clipboardText() override;
-    void setClipboardText(const std::string& text) override;
+    std::vector<std::string> clipboardTypes() override;
+    bool readClipboard(const std::string& type, std::string& data) override;
+    void writeClipboard(const std::vector<std::pair<std::string, std::string>>& items) override;
+    // Our item for a type asked for, text under any of its names; null for none.
+    const std::string* ownItem(const std::string& type) const;
     const std::vector<std::string>* typesOf(wl_data_offer* offer) const {
         for (const auto& [o, types] : offers)
             if (o == offer) return &types;
@@ -1242,9 +1245,9 @@ void writeAll(int fd, const std::string& text) {
     }
     pthread_sigmask(SIG_SETMASK, &before, nullptr);
 }
-void onSourceSend(void* data, wl_data_source*, const char*, int32_t fd) {
+void onSourceSend(void* data, wl_data_source*, const char* type, int32_t fd) {
     auto& p = *static_cast<LinuxPlatform*>(data);
-    writeAll(fd, p.ownText);
+    if (const std::string* item = p.ownItem(type != nullptr ? type : "")) writeAll(fd, *item);
     close(fd);
 }
 void onSourceCancelled(void* data, wl_data_source* source) {
@@ -1926,27 +1929,83 @@ void LinuxPlatform::activate(LinuxWindow& target, bool asked) {
     wl_display_flush(display);
 }
 
-// ---- The clipboard ----
+// ---- The clipboard (o-snips-clipboard) ----
 
-// Ours where we set it (Wayland would ask us for it, and we would wait on ourselves), else the
-// offer's, as UTF-8 where it gives that.
-std::string LinuxPlatform::clipboardText() {
-    WW_TRACE("clipboard asked for: %s", ownSource != nullptr ? "ours" : (selectionOffer == nullptr ? "none" : (typesOf(selectionOffer) == nullptr ? "an offer not known" : "an offer")));
-    if (ownSource != nullptr) return ownText;
-    if (selectionOffer == nullptr) return std::string();
-    for (const char* type : {"text/plain;charset=utf-8", "UTF8_STRING", "text/plain", "STRING", "TEXT"})
-        if (hasType(selectionOffer, type)) return readOffer(selectionOffer, type);
-    return std::string();
+namespace {
+// Text's names, the one ww gives first: programs ask for text by any of them.
+const char* const kTextNames[] = {"text/plain;charset=utf-8", "text/plain", "UTF8_STRING", "STRING", "TEXT"};
+bool isTextName(const std::string& type) {
+    for (const char* name : kTextNames)
+        if (type == name) return true;
+    return false;
+}
+}  // namespace
+
+const std::string* LinuxPlatform::ownItem(const std::string& type) const {
+    const bool text = isTextName(type);
+    for (const auto& [t, bytes] : ownItems)
+        if (t == type || (text && t == kTextNames[0])) return &bytes;
+    return nullptr;
 }
 
-// Set as a source of text in every name for it that programs ask by, with the serial of the last
-// input: the compositor takes it from a program the user is using (Control+C), not otherwise.
-void LinuxPlatform::setClipboardText(const std::string& text) {
+// Ours where we set it (Wayland would ask us for it, and we would wait on ourselves), else the
+// offer's as it named them, its text under any name as text/plain;charset=utf-8, each once.
+std::vector<std::string> LinuxPlatform::clipboardTypes() {
+    std::vector<std::string> types;
+    auto add = [&](const std::string& type) {
+        const std::string named = isTextName(type) ? std::string(kTextNames[0]) : type;
+        if (std::find(types.begin(), types.end(), named) == types.end()) types.push_back(named);
+    };
+    if (ownSource != nullptr) {
+        for (const auto& item : ownItems) add(item.first);
+    } else if (const std::vector<std::string>* offered = selectionOffer != nullptr ? typesOf(selectionOffer) : nullptr) {
+        for (const std::string& type : *offered) add(type);
+    }
+    return types;
+}
+
+// One type: ours, or read from the offer (text by the first of its names it gives, as UTF-8).
+bool LinuxPlatform::readClipboard(const std::string& type, std::string& data) {
+    WW_TRACE("clipboard asked for %s: %s", type.c_str(), ownSource != nullptr ? "ours" : (selectionOffer == nullptr ? "none" : (typesOf(selectionOffer) == nullptr ? "an offer not known" : "an offer")));
+    if (ownSource != nullptr) {
+        const std::string* item = ownItem(type);
+        if (item == nullptr) return false;
+        data = *item;
+        return true;
+    }
+    if (selectionOffer == nullptr) return false;
+    if (isTextName(type)) {
+        for (const char* name : kTextNames)
+            if (hasType(selectionOffer, name)) {
+                data = readOffer(selectionOffer, name);
+                return true;
+            }
+        return false;
+    }
+    if (!hasType(selectionOffer, type.c_str())) return false;
+    data = readOffer(selectionOffer, type.c_str());
+    return true;
+}
+
+// Set as a source of every type given (text in every name for it that programs ask by), with the
+// serial of the last input: the compositor takes it from a program the user is using (Control+C),
+// not otherwise.
+void LinuxPlatform::writeClipboard(const std::vector<std::pair<std::string, std::string>>& items) {
     if (dataManager == nullptr || dataDevice == nullptr) return;
-    ownText = text;
+    ownItems.clear();
+    // HTML is given as UTF-8, which a program reads it as only where it says so (as Firefox's does).
+    for (const auto& [type, bytes] : items)
+        ownItems.emplace_back(isTextName(type) ? std::string(kTextNames[0]) : type,
+                              type == "text/html" && bytes.rfind("<meta", 0) != 0 ? "<meta charset=\"utf-8\">" + bytes : bytes);
     wl_data_source* source = wl_data_device_manager_create_data_source(dataManager);
     wl_data_source_add_listener(source, &sourceListener, this);
-    for (const char* type : {"text/plain;charset=utf-8", "text/plain", "UTF8_STRING", "STRING", "TEXT"}) wl_data_source_offer(source, type);
+    for (const auto& item : ownItems) {
+        if (item.first == kTextNames[0]) {
+            for (const char* name : kTextNames) wl_data_source_offer(source, name);
+        } else {
+            wl_data_source_offer(source, item.first.c_str());
+        }
+    }
     wl_data_device_set_selection(dataDevice, source, inputSerial);
     if (ownSource != nullptr) wl_data_source_destroy(ownSource);
     ownSource = source;

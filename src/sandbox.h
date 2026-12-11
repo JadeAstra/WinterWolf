@@ -89,8 +89,9 @@ public:
     // given one; the system's otherwise, which nothing in a sandbox can change.
     std::string fontsFrom;
 
-    // Its clipboard (step 6), in place of the system's.
-    std::string clipboard;
+    // Its clipboard (step 6), in place of the system's: what was put there, by MIME type
+    // (o-snips-clipboard).
+    std::vector<std::pair<std::string, std::string>> clipboard;
     std::mutex clipboardMutex;
 
     // Its computer's name on its network (System.hostName; sandbox plan, part 1): "sandbox"
