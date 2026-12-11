@@ -158,6 +158,7 @@
 {"Sandbox.fault", SandboxClass::Harmless, ""},
 {"Sandbox.hostName", SandboxClass::Harmless, ""},
 {"Sandbox.id", SandboxClass::Harmless, ""},
+{"Sandbox.join", SandboxClass::Inside, "only a machine just made in the sandbox it joins (the sandbox DNS plan, part 3)"},
 {"Sandbox.leave", SandboxClass::Inside, "only with the key its enter gave"},
 {"Sandbox.machine", SandboxClass::Harmless, "sets what its sandbox tells of the machine, as it is made (part 4)"},
 {"Sandbox.make", SandboxClass::Inside, "copyFrom and fontsFrom are read from the files of the sandbox it is made in"},

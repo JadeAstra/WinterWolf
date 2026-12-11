@@ -901,13 +901,21 @@ int64_t keep(VM& vm, std::shared_ptr<Stream> stream) {
 
 // The stream of that number, or null; with `take`, it is taken out of the table as well. Code
 // in a sandbox finds only the streams opened in that sandbox; the real system's code (a test,
-// driving its sandboxes) finds every one.
-std::shared_ptr<Stream> findStream(VM& vm, Value v, bool take = false) {
+// driving its sandboxes) finds every one. With `network`, for a connection or a datagram from
+// one machine of a sandbox to another (the sandbox DNS plan, part 3), the streams of the
+// sandbox's other machines too: a port listened on, a datagram socket.
+std::shared_ptr<Stream> findStream(VM& vm, Value v, bool take = false, bool network = false) {
     Host& here = vm.currentHost();
     std::lock_guard<std::mutex> hold(streamsMutex);
     const auto found = v.isInt() ? streams.find(v.as.i) : streams.end();
     if (found == streams.end()) return nullptr;
-    if (here.isSandbox() && found->second->owner.lock().get() != &here) return nullptr;
+    if (here.isSandbox()) {
+        const std::shared_ptr<Host> owner = found->second->owner.lock();
+        if (owner.get() != &here) {
+            if (!network || owner == nullptr || !owner->isSandbox()) return nullptr;
+            if (static_cast<SandboxHost&>(*owner).root() != static_cast<SandboxHost&>(here).root()) return nullptr;
+        }
+    }
     std::shared_ptr<Stream> stream = found->second;
     if (take) streams.erase(found);
     return stream;
@@ -2829,7 +2837,8 @@ void registerIo(VM& vm) {
 
     def("isOpen", 1, 1, [](VM& vm, int, Value* args) -> Value {
         if (args[0].isInt() && (args[0].as.i == kStandardOutput || args[0].as.i == kStandardError)) return Value::boolean(true);
-        const std::shared_ptr<Stream> s = findStream(vm, args[0]);
+        // A port or datagram socket of another machine of the sandbox's too, as the network sees it.
+        const std::shared_ptr<Stream> s = findStream(vm, args[0], false, true);
         return Value::boolean(s != nullptr && !s->closed.load());
     });
 
@@ -3384,8 +3393,9 @@ void registerIo(VM& vm) {
     // ---- A sandbox's network (M6.6.2 step 5); only in one ----
 
     // A connection to `host`:`port` in a sandbox: [this program's end, the far side's end]. The far
-    // side sees the program at the sandbox's own address (sandbox plan, part 1).
-    def("sandboxSocketPair", 2, 2, [](VM& vm, int, Value* args) -> Value {
+    // side sees the program at `from`, the address of the machine it is on (the sandbox DNS plan,
+    // part 3), the sandbox's own unless given (sandbox plan, part 1).
+    def("sandboxSocketPair", 2, 3, [](VM& vm, int argc, Value* args) -> Value {
         if (!vm.currentHost().isSandbox()) throw vm.runtimeError(Thrown::IllegalStateException, "a sandbox's connection is made in a sandbox");
         static std::atomic<int> nextPort{50000};
         auto link = std::make_shared<SocketLink>();
@@ -3396,7 +3406,7 @@ void registerIo(VM& vm) {
         auto ours = std::make_shared<Stream>(Stream::Kind::Socket);
         ours->channel = std::make_shared<SocketEnd>(link, 0, host, port, local);
         auto theirs = std::make_shared<Stream>(Stream::Kind::Socket);
-        theirs->channel = std::make_shared<SocketEnd>(link, 1, kSandboxOwnAddress, local, port);
+        theirs->channel = std::make_shared<SocketEnd>(link, 1, argc > 2 && !args[2].isNull() ? vm.toStr(args[2], "address") : std::string(kSandboxOwnAddress), local, port);
         return Value::object(newList(vm, {Value::integer(keep(vm, ours)), Value::integer(keep(vm, theirs))}));
     });
     // A port a program listens on in a sandbox: a Listener stream; with `path`, a Unix domain
@@ -3417,7 +3427,8 @@ void registerIo(VM& vm) {
     // the address the accepted end sees it come from: the program's own (127.0.0.1) where it
     // connects to itself, the test's machine where network.connect does (sandbox plan, part 1).
     def("sandboxDial", 1, 3, [](VM& vm, int argc, Value* args) -> Value {
-        const auto listening = streamOf(vm, args[0]);
+        const auto listening = findStream(vm, args[0], false, true);
+        if (listening == nullptr) throw vm.errorOf("IOException", "cannot connect: the connection was refused");
         if (listening->listener == nullptr) throw vm.runtimeError(Thrown::IllegalArgumentException, "not a sandbox's port");
         SandboxListener& l = *listening->listener;
         auto link = std::make_shared<SocketLink>();
@@ -3454,7 +3465,8 @@ void registerIo(VM& vm) {
     // A datagram arrives at a sandbox's datagram socket: `count` of the bytes from `offset`, from
     // `from`:`fromPort`. False where the socket is closed (the datagram is lost, as UDP's are).
     def("sandboxDatagramPut", 6, 6, [](VM& vm, int, Value* args) -> Value {
-        const auto s = findStream(vm, args[0]);
+        // Another machine's datagram socket too (the sandbox DNS plan, part 3).
+        const auto s = findStream(vm, args[0], false, true);
         if (s == nullptr || s->datagrams == nullptr) return Value::boolean(false);
         if (!args[1].isObjType(ObjType::Bytes)) throw vm.runtimeError(Thrown::ClassCastException, "a datagram is Bytes, not " + vm.typeName(args[1]));
         const ObjBytes* bytes = asBytes(args[1]);

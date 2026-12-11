@@ -48,6 +48,13 @@ public:
     // (the sandbox plan, part 2).
     int64_t madeIn = 0;
 
+    // The sandbox this is a machine of (the sandbox DNS plan, part 3), whose clock it keeps time
+    // by and whose network it is on with that sandbox's other machines; null for a sandbox of its
+    // own. A machine's wall clock is its own (wallStart), its time passing the sandbox's: an
+    // advance of any of them moves all.
+    std::shared_ptr<SandboxHost> world;
+    const SandboxHost* root() const { return world != nullptr ? world.get() : this; }
+
     // Its clock, in nanoseconds since it was made (the sandbox plan, part 4, the user's answer):
     // it ticks one second a second, as the real one does, from the time it was made with, and
     // Sandbox.advance moves it on at once. A sleep, a timer's delay and a wait with a time limit
@@ -56,9 +63,14 @@ public:
     static constexpr int64_t kWallStart = 946684800LL * 1000000000LL;
     int64_t wallStart = kWallStart;
     int64_t now() const {
+        if (world != nullptr) return world->now();
         return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - made_).count() + moved_.load();
     }
     void advance(int64_t nanoseconds) {
+        if (world != nullptr) {
+            world->advance(nanoseconds);
+            return;
+        }
         if (nanoseconds > 0) moved_.fetch_add(nanoseconds);
     }
 

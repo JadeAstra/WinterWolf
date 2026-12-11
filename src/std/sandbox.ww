@@ -22,10 +22,11 @@
 // process id. A program started in it is one the sandbox was given (processes.add), run on a
 // thread of its own. Its network is its own (the sandbox plan, part 1): a ServerSocket listens on
 // a port of its own, which the program reaches by localhost, 127.0.0.1, ::1 or the sandbox's
-// host name, and the test by network.connect; a connection elsewhere is to one of its hosts
-// (network.host); datagram sockets send to its own and to the datagram hosts the test wrote
-// (network.datagrams); Dns finds those names; a Unix domain socket is at one of its files.
-// Nothing reaches the real network. Its trusted roots are those in its files. Its installed fonts
+// host name, and the test by network.connect; a connection elsewhere is to another machine on
+// its network (network.machine: a sandboxed computer of its own, the sandbox DNS plan, part 3)
+// or to one of its hosts (network.host); datagram sockets send to its own, to its other
+// machines' and to the datagram hosts the test wrote (network.datagrams); Dns finds those names;
+// a Unix domain socket is at one of its files. Nothing reaches the real network. Its trusted roots are those in its files. Its installed fonts
 // are the system's, which nothing can change (a face's path only its file name), or those of a
 // folder it was given (fontsFrom), so that text measures the same on every machine; it has a
 // clipboard of its own.
@@ -45,7 +46,8 @@ class Sandbox {
   val files : SandboxFiles
   // The programs it runs in place of the system's.
   val processes : Programs
-  // Its hosts and ports, in place of the network.
+  // Its network, in place of the system's: its machines, hosts and ports, as this machine sees
+  // them.
   val network : Network
   // Its screen, in place of the real desktop (the sandbox plan, part 5): what its windows are
   // made on.
@@ -53,15 +55,21 @@ class Sandbox {
   // Its browser, in place of the system's: what System.browse opens addresses in.
   val browser : SandboxBrowser
 
-  internal fun init(handle : any, paths : PathStyle, screen : SandboxScreen = SandboxScreen()) {
+  // A machine of a sandbox (network.machine) is made on that sandbox's network, `net`; a sandbox
+  // of its own on a network of its own, as its first machine.
+  internal fun init(handle : any, paths : PathStyle, screen : SandboxScreen = SandboxScreen(), net : __SandboxNet? = null,
+                    machine : __NetMachine? = null) {
     this.handle = handle
     this.paths = paths
     this.screen = screen
-    this.network = Network(handle, __sandbox.hostName(handle))
+    val world = net ?: __SandboxNet()
+    val mine = machine ?: world.lock.useKey { world.add(__sandbox.hostName(handle), __ownAddress) }
+    this.network = Network(handle, world, mine)
     this.faults = Faults(handle, network)
     this.files = SandboxFiles(handle)
     this.processes = Programs()
     this.browser = SandboxBrowser()
+    world.lock.useKey { world.joined(this) }
   }
 
   // Process(...) and Process.run in it: the program of that name it was given, on a thread of
@@ -156,6 +164,8 @@ class Sandbox {
       } finally {
         __sandbox.leave(key)
         __Sandboxes.release(box)
+        // Its machines, let go of as it is once nothing holds them.
+        for (machine in box.network.machines.drop(1)) { __Sandboxes.release(machine) }
         __Sandboxes.ended(box)
       }
     }
@@ -252,33 +262,35 @@ data Fault(val operation : string, val path : string, val after : int, val error
   }
 }
 
-// A sandbox's network (M6.6.2 step 5; the sandbox plan, part 1): the program's own computer, its
-// host name and localhost, at 127.0.0.1, ::1 and 192.0.2.1; the hosts the test wrote, each a far
-// side in WinterWolf, at 192.0.2.2 and on in the order they were first named; and the test itself,
-// connecting in or sending, at 198.51.100.1. All of them are of TEST-NET, which no network routes.
-class Network(private val handle : any, internal val hostName : string) {
-  internal val hosts : Map<string, (Peer) -> unit throws Exception> = {:}
-  private val lock = Lock()
-  private val ports : Map<int, any> = {:}
-  private var nextPort = 40000
-  private val datagramPorts : Map<int, any> = {:}
-  private var nextDatagramPort = 40000
-  private val datagramHosts : Map<string, (SentDatagram) -> unit throws Exception> = {:}
-  private val unixPaths : Map<string, any> = {:}
-  // Each host's address, by its name without case, and back; the program's own computer apart.
-  private val addressOf : Map<string, string> = {:}
-  private val nameOf : Map<string, string> = {:}
-  private var nextAddress = 2
-  // Datagrams lost on purpose (Fault.datagrams): every how many, and how many sent so far, by host.
-  private val dropEvery : Map<string, int> = {:}
-  private val sentTo : Map<string, int> = {:}
+// A sandbox's network (M6.6.2 step 5; the sandbox plan, part 1; machines, the sandbox DNS plan,
+// part 3): its machines, the program's own first, at 192.0.2.1 and 2001:db8::1 and named by
+// Sandbox.run's hostName, and those network.machine makes, each a sandboxed computer of its own;
+// the hosts the test wrote, each a far side in WinterWolf; and the test itself, connecting in or
+// sending, at 198.51.100.1. A machine or host named for the first time takes the next free
+// address of 192.0.2.N, a machine 2001:db8::N beside it. All of them are of TEST-NET and IPv6's
+// documentation prefix, which no network routes. Each machine's `network` is this network as that
+// machine sees it: its localhost, its name, its ports.
+class Network {
+  private val handle : any
+  internal val net : __SandboxNet
+  internal val me : __NetMachine
+
+  internal fun init(handle : any, net : __SandboxNet, me : __NetMachine) {
+    this.handle = handle
+    this.net = net
+    this.me = me
+  }
+
+  // This machine's name.
+  internal val hostName : string
+    get() => me.name
 
   // Connecting to `name`:`port` in the sandbox runs `peer` on a thread of its own, as the far side
   // of the connection: what it reads is what the code sends, and what it writes the code reads.
   fun host(name : string, port : int, peer : (Peer) -> unit throws Exception) {
-    lock.useKey {
-      hosts["$name:$port"] = peer
-      known(name)
+    net.lock.useKey {
+      net.hosts["$name:$port"] = peer
+      net.known(name)
     }
   }
 
@@ -286,59 +298,100 @@ class Network(private val handle : any, internal val hostName : string) {
   // sending thread, which may reply to it (SentDatagram.reply): so that what a program sends and
   // what comes back are the same every run.
   fun datagrams(name : string, port : int, answer : (SentDatagram) -> unit throws Exception) {
-    lock.useKey {
-      datagramHosts["${name.lower()}:$port"] = answer
-      known(name)
+    net.lock.useKey {
+      net.datagramHosts["${name.lower()}:$port"] = answer
+      net.known(name)
     }
   }
 
-  // Connects to a port a ServerSocket in the sandbox listens on, as another computer would.
+  // Connects to a port a ServerSocket on this machine listens on, as another computer would.
   fun connect(port : int) : Socket throws IOException {
-    val listening = lock.useKey { ports[port] }
+    val listening = net.lock.useKey { me.ports[port] }
     if (listening == null or !__io.isOpen(listening)) { throw IOException("cannot connect to port $port: the connection was refused") }
-    return Socket().adopt(__io.sandboxDial(listening, __ownAddress, __testAddress))
+    return Socket().adopt(__io.sandboxDial(listening, me.v4, __testAddress))
   }
 
-  // Sends `data` as one datagram to `port` of the program's own, as another computer would, from
-  // `fromPort` of the test's address; lost where no datagram socket of the program's is there.
+  // Sends `data` as one datagram to `port` of this machine, as another computer would, from
+  // `fromPort` of the test's address; lost where no datagram socket of the machine's is there.
   fun send(data : Bytes, port : int, fromPort : int = 50000) {
-    val to = lock.useKey { datagramPorts[port] }
+    val to = net.lock.useKey { me.datagramPorts[port] }
     if (to != null) { __io.sandboxDatagramPut(to, data, 0, data.size, __testAddress, fromPort) }
   }
 
-  // The address `name` has in the sandbox, given to it the first time it is named.
-  private fun known(name : string) {
+  // Another computer on the sandbox's network (the sandbox DNS plan, part 3): a sandboxed
+  // computer of its own, named `name` (its System.hostName), at `address` (the next free of
+  // 192.0.2.N unless given; 2001:db8::N beside it), with its own files, programs, faults,
+  // randomness, screen, clipboard and wall clock, made with the settings Sandbox.run takes. Its
+  // clock's time passes with the sandbox's, an advance of either moving both; its wall clock
+  // starts at `startTime`, the sandbox's time now unless given. `block` runs on it, and what that
+  // starts, threads, tasks, timers and servers, stays on it; the machine is given back, to reach
+  // it again (inside) or read its files. Code on any machine reaches the others by name or
+  // address, its sockets' far ends seeing its own address.
+  //   val www = network.machine("www.test") { HttpServer(80, router).start() }
+  //   HttpClient().get("http://www.test/")      // from the program's machine
+  fun machine(name : string, address : (string | IpAddress)? = null, paths : PathStyle = PathStyle.linux, copyFrom : view FilePath? = null,
+              diskSize : int? = null, seed : int = 1, cores : int = 4, arguments : view List<string> = [], programName : string = "program",
+              startTime : Instant? = null, screen : SandboxScreen = SandboxScreen(), block : Sandbox.() -> unit = {}) : Sandbox {
+    val here = Sandbox.current
+    if (here == null or here!!.network.net !== net) { throw IllegalStateException("a machine is made by code in the sandbox whose network it is on") }
     val key = name.lower()
-    if (key == "localhost" or key == hostName.lower() or addressOf[key] != null) { return }
-    val address = "192.0.2.$nextAddress"
-    nextAddress += 1
-    addressOf[key] = address
-    nameOf[address] = name
+    if (name.isEmpty() or key == "localhost" or name.any { it == ' ' or it == ':' or it == '/' }) {
+      throw IllegalArgumentException("'$name' is no name for a machine")
+    }
+    var v4 : string? = null
+    if (address != null) {
+      val given = address is IpAddress ? address as IpAddress : IpAddress.parse(address as string)
+      if (given == null or !given!!.isIpv4) { throw IllegalArgumentException("a machine's address is an IPv4 address, not '$address'") }
+      v4 = "$given"
+    }
+    val start = startTime ?: Instant.now()
+    val made = __sandbox.make(paths == PathStyle.windows, diskSize ?: -1, copyFrom?.text, seed, null, name)
+    __sandbox.join(made, here!!.handle)
+    __sandbox.machine(made, cores, arguments, programName, start.epochSeconds * 1000000000 + start.nanosecondOfSecond)
+    val mine = net.lock.useKey { net.add(name, v4) }
+    val box = Sandbox(made, paths, screen, net, mine)
+    __Sandboxes.add(box)
+    box.inside { box.block() }
+    return box
   }
 
-  // Whether `host` is the program's own computer: its names, or an address of its own.
+  // The address `name` has on the sandbox's network: a machine's or a host's (IPv4); an
+  // IllegalArgumentException where nothing there has that name.
+  fun address(name : string) : IpAddress {
+    val key = name.lower()
+    if (key == "localhost") { return IpAddress.loopback }
+    val found = net.lock.useKey { net.addressOf[key] }
+    if (found == null) { throw IllegalArgumentException("nothing on the sandbox's network is named '$name'") }
+    return IpAddress(found!!)
+  }
+
+  // The sandbox's machines, the program's own first, in the order they were made.
+  val machines : view List<Sandbox>
+    get() => net.boxes
+
+  // Whether `host` is this machine: its names, or an address of its own.
   internal fun isSelf(host : string) : bool {
     val key = host.lower()
-    if (key == "localhost" or key == hostName.lower()) { return true }
+    if (key == "localhost" or key == me.name.lower()) { return true }
     val literal = IpAddress.parse(host)
-    return literal != null and (literal!!.isLoopback or "$literal" == __ownAddress)
+    return literal != null and (literal!!.isLoopback or "$literal" == me.v4 or "$literal" == me.v6)
   }
 
-  // The name a host was given by, where `host` is its address; `host` otherwise.
+  // The name a host or machine was given by, where `host` is its address; `host` otherwise.
   private fun hostNamed(host : string) : string {
     val literal = IpAddress.parse(host)
     if (literal == null) { return host }
-    return lock.useKey { nameOf["$literal"] } ?: host
+    return net.lock.useKey { net.nameOf["$literal"] } ?: host
   }
 
-  // Dns.lookup in the sandbox: the program's own names, and its hosts'.
+  // Dns.lookup in the sandbox: this machine's own names, and the other machines' and hosts'.
   internal fun lookup(name : string) : List<string> throws UnknownHostException {
     val refused = __sandbox.fault(handle, "lookup", name)
     if (refused != null) { throw UnknownHostException("cannot look up '$name': $refused") }
     val key = name.lower()
     if (key == "localhost") { return ["127.0.0.1", "::1"] }
-    if (key == hostName.lower()) { return [__ownAddress] }
-    val address = lock.useKey { addressOf[key] }
+    if (key == me.name.lower()) { return [me.v4] }
+    val address = net.lock.useKey { net.addressOf[key] }
     if (address == null) { throw UnknownHostException("cannot find host '$name'") }
     return [address!!]
   }
@@ -348,31 +401,41 @@ class Network(private val handle : any, internal val hostName : string) {
     val literal = IpAddress.parse(address)
     if (literal == null) { return null }
     if (literal!!.isLoopback) { return "localhost" }
-    if ("$literal" == __ownAddress) { return hostName }
-    return lock.useKey { nameOf["$literal"] }
+    if ("$literal" == me.v4 or "$literal" == me.v6) { return me.name }
+    return net.lock.useKey { net.nameOf["$literal"] }
   }
 
-  // Socket.connect in the sandbox.
+  // Socket.connect in the sandbox: to a port of this machine's own, of another machine's, or to
+  // one of the test's hosts.
   internal fun connectTo(given : string, port : int) : any throws IOException {
     val refused = __sandbox.fault(handle, "connect", given)
     if (refused != null) { throw IOException("cannot connect to $given:$port: $refused") }
     // To itself: a ServerSocket of the program's own (the sandbox plan, part 1).
     if (isSelf(given)) {
-      val listening = lock.useKey { ports[port] }
+      val listening = net.lock.useKey { me.ports[port] }
       if (listening == null or !__io.isOpen(listening)) { throw IOException("cannot connect to $given:$port: the connection was refused") }
       val literal = IpAddress.parse(given)
-      val to = literal != null ? "$literal" : given.lower() == "localhost" ? "127.0.0.1" : __ownAddress
+      val to = literal != null ? "$literal" : given.lower() == "localhost" ? "127.0.0.1" : me.v4
       return __io.sandboxDial(listening, to, to)
     }
+    val literal = IpAddress.parse(given)
     val looked = __sandbox.fault(handle, "lookup", given)
-    if (looked != null and IpAddress.parse(given) == null) { throw IOException("cannot look up '$given': $looked") }
+    if (looked != null and literal == null) { throw IOException("cannot look up '$given': $looked") }
+    // To another machine: a ServerSocket of its own, which sees this machine's address.
+    val other = net.lock.useKey { literal != null ? net.machineAt("$literal") : net.machineNamed(given) }
+    if (other != null) {
+      val listening = net.lock.useKey { other!!.ports[port] }
+      if (listening == null or !__io.isOpen(listening)) { throw IOException("cannot connect to $given:$port: the connection was refused") }
+      val six = literal != null and literal!!.isIpv6
+      return __io.sandboxDial(listening, six ? other!!.v6 : other!!.v4, six ? me.v6 : me.v4)
+    }
     val host = hostNamed(given)
-    val peer = lock.useKey { hosts["$host:$port"] }
+    val peer = net.lock.useKey { net.hosts["$host:$port"] }
     if (peer == null) {
-      if (lock.useKey { hosts.keys.any { it.startsWith("$host:") } }) { throw IOException("cannot connect to $given:$port: the connection was refused") }
+      if (net.lock.useKey { net.hosts.keys.any { it.startsWith("$host:") } }) { throw IOException("cannot connect to $given:$port: the connection was refused") }
       throw IOException("cannot find host '$given'")
     }
-    val ends = __io.sandboxSocketPair(host, port)
+    val ends = __io.sandboxSocketPair(host, port, me.v4)
     val far = Peer(Socket().adopt(ends[1]), ends[1])
     thread(name = "$host:$port", daemon = true) {
       try {
@@ -386,25 +449,25 @@ class Network(private val handle : any, internal val hostName : string) {
     return ends[0]
   }
 
-  // A ServerSocket in the sandbox: a port of its own, 0 for the next free one.
+  // A ServerSocket in the sandbox: a port of this machine's, 0 for the next free one.
   internal fun listen(port : int) : any throws IOException {
-    return lock.useKey {
+    return net.lock.useKey {
       var chosen = port
       if (chosen == 0) {
-        while (ports[nextPort] != null and __io.isOpen(ports[nextPort]!!)) { nextPort += 1 }
-        chosen = nextPort
-        nextPort += 1
+        while (me.ports[me.nextPort] != null and __io.isOpen(me.ports[me.nextPort]!!)) { me.nextPort += 1 }
+        chosen = me.nextPort
+        me.nextPort += 1
       }
-      val had = ports[chosen]
+      val had = me.ports[chosen]
       if (had != null and __io.isOpen(had!!)) { throw IOException("cannot listen on port $chosen: the address is already in use") }
       val listening = __io.sandboxListen(chosen)
-      ports[chosen] = listening
+      me.ports[chosen] = listening
       listening
     }
   }
 
-  // A DatagramSocket in the sandbox: a port of its own, 0 for the next free one; at an address of
-  // the program's own computer, or every one.
+  // A DatagramSocket in the sandbox: a port of this machine's, 0 for the next free one; at an
+  // address of its own, or every one.
   internal fun openDatagram(port : int, bindAddress : string?) : any throws IOException {
     if (port < 0 or port > 65535) { throw IllegalArgumentException("a port is from 0 to 65535, not $port") }
     if (bindAddress != null) {
@@ -414,39 +477,47 @@ class Network(private val handle : any, internal val hostName : string) {
         throw IOException("cannot open a datagram socket at port $port: '$bindAddress' is not an address of this computer")
       }
     }
-    return lock.useKey {
+    return net.lock.useKey {
       var chosen = port
       if (chosen == 0) {
-        while (datagramPorts[nextDatagramPort] != null and __io.isOpen(datagramPorts[nextDatagramPort]!!)) { nextDatagramPort += 1 }
-        chosen = nextDatagramPort
-        nextDatagramPort += 1
+        while (me.datagramPorts[me.nextDatagramPort] != null and __io.isOpen(me.datagramPorts[me.nextDatagramPort]!!)) { me.nextDatagramPort += 1 }
+        chosen = me.nextDatagramPort
+        me.nextDatagramPort += 1
       }
-      val had = datagramPorts[chosen]
+      val had = me.datagramPorts[chosen]
       if (had != null and __io.isOpen(had!!)) { throw IOException("cannot open a datagram socket at port $chosen: the address is already in use") }
       val made = __io.sandboxDatagramOpen(chosen, bindAddress)
-      datagramPorts[chosen] = made
+      me.datagramPorts[chosen] = made
       made
     }
   }
 
-  // DatagramSocket.send in the sandbox: to a datagram socket of the program's own, or to one of the
-  // test's datagram hosts, which answers at once; lost where nothing is there, as UDP's are.
+  // DatagramSocket.send in the sandbox: to a datagram socket of this machine's own or another's,
+  // or to one of the test's datagram hosts, which answers at once; lost where nothing is there,
+  // as UDP's are.
   internal fun sendDatagram(from : any, fromPort : int, data : Bytes, offset : int, size : int, to : SocketAddress) throws IOException {
     if (offset < 0 or size < 0 or offset > data.size or size > data.size - offset) {
       throw IndexOutOfBoundsException("$size bytes from $offset do not fit in bytes of size ${data.size}")
     }
     if (size > 65507) { throw IOException("cannot send a datagram of $size bytes: the most one carries is 65507") }
     val address = "${to.address}"
+    val ownAddress = to.address.isIpv6 ? me.v6 : me.v4
     if (isSelf(address)) {
-      val target = lock.useKey { datagramPorts[to.port] }
-      if (target != null) { __io.sandboxDatagramPut(target, data, offset, size, to.address.isLoopback ? address : __ownAddress, fromPort) }
+      val target = net.lock.useKey { me.datagramPorts[to.port] }
+      if (target != null) { __io.sandboxDatagramPut(target, data, offset, size, to.address.isLoopback ? address : ownAddress, fromPort) }
       return
     }
     val host = hostNamed(address)
     if (dropped(host)) { return }
-    val answer = lock.useKey { datagramHosts["${host.lower()}:${to.port}"] }
+    val other = net.lock.useKey { net.machineAt(address) }
+    if (other != null) {
+      val target = net.lock.useKey { other!!.datagramPorts[to.port] }
+      if (target != null) { __io.sandboxDatagramPut(target, data, offset, size, ownAddress, fromPort) }
+      return
+    }
+    val answer = net.lock.useKey { net.datagramHosts["${host.lower()}:${to.port}"] }
     if (answer == null) { return }
-    val sent = SentDatagram(data.copyInto(Bytes(size), 0, offset, offset + size), SocketAddress(IpAddress(__ownAddress), fromPort), from, SocketAddress(to.address, to.port))
+    val sent = SentDatagram(data.copyInto(Bytes(size), 0, offset, offset + size), SocketAddress(IpAddress(me.v4), fromPort), from, SocketAddress(to.address, to.port))
     try {
       answer(sent)
     } catch (e : __ProgramKilled) {
@@ -456,23 +527,23 @@ class Network(private val handle : any, internal val hostName : string) {
 
   // Whether this datagram to `host` is one Fault.datagrams loses.
   private fun dropped(host : string) : bool {
-    return lock.useKey {
+    return net.lock.useKey {
       val key = host.lower()
-      val every = dropEvery[key]
+      val every = me.dropEvery[key]
       if (every == null) {
         false
       } else {
-        val n = (sentTo[key] ?: 0) + 1
-        sentTo[key] = n
+        val n = (me.sentTo[key] ?: 0) + 1
+        me.sentTo[key] = n
         n % every!! == 0
       }
     }
   }
 
   internal fun dropDatagrams(host : string, every : int) {
-    lock.useKey {
-      dropEvery[host.lower()] = every
-      sentTo[host.lower()] = 0
+    net.lock.useKey {
+      me.dropEvery[host.lower()] = every
+      me.sentTo[host.lower()] = 0
     }
   }
 
@@ -480,24 +551,111 @@ class Network(private val handle : any, internal val hostName : string) {
   // makes it, and goes as the socket is closed.
   internal fun listenUnix(path : view FilePath) : any throws IOException {
     val key = path.absolute.text
-    return lock.useKey {
-      val had = unixPaths[key]
+    return net.lock.useKey {
+      val had = me.unixPaths[key]
       if (had != null and __io.isOpen(had!!)) { throw IOException("cannot listen at ${path.text}: the address is already in use") }
       path.deleteIfExists()
       path.writeBytes(Bytes(0))
       val listening = __io.sandboxListen(0, key)
-      unixPaths[key] = listening
+      me.unixPaths[key] = listening
       listening
     }
   }
 
   // A connection to a Unix domain socket's file in the sandbox.
   internal fun connectUnix(path : view FilePath) : any throws IOException {
-    val listening = lock.useKey { unixPaths[path.absolute.text] }
+    val listening = net.lock.useKey { me.unixPaths[path.absolute.text] }
     if (listening == null or !__io.isOpen(listening)) {
       throw IOException("cannot connect to ${path.text}: " + (path.exists() ? "the connection was refused" : "no such file"))
     }
     return __io.sandboxDial(listening, null, null)
+  }
+}
+
+// What a sandbox's machines share (the sandbox DNS plan, part 3): the machines on it, the hosts
+// the test wrote, and who has which address. Its lock guards it and each machine's ports.
+internal class __SandboxNet {
+  val lock = Lock()
+  val machines : List<__NetMachine> = []
+  // Their sandboxes, in the same order: a list made anew as each joins, so that it is read whole
+  // without the lock.
+  var boxes : view List<Sandbox> = []
+  val hosts : Map<string, (Peer) -> unit throws Exception> = {:}
+  val datagramHosts : Map<string, (SentDatagram) -> unit throws Exception> = {:}
+  // Each machine's and host's IPv4 address, by its name without case; and each address's name,
+  // a machine's IPv6 one too.
+  val addressOf : Map<string, string> = {:}
+  val nameOf : Map<string, string> = {:}
+  private var nextAddress = 1
+
+  // A machine on it: at `v4` where given, the next free address otherwise. Under the lock.
+  fun add(name : string, v4 : string?) : __NetMachine {
+    val key = name.lower()
+    if (addressOf[key] != null) { throw IllegalArgumentException("'$name' is on the sandbox's network already") }
+    if (v4 != null and nameOf[v4!!] != null) { throw IllegalArgumentException("$v4 is ${nameOf[v4!!]}'s on the sandbox's network already") }
+    // 2001:db8::N beside 192.0.2.N; beside an address of another network, one past those.
+    val n = v4 == null ? nextFree() : v4!!.startsWith("192.0.2.") ? v4!![8..].toInt() : 256 + machines.size
+    val four = v4 ?: "192.0.2.$n"
+    val six = "${IpAddress("2001:db8::${__hexDigits(n)}")}"
+    val made = __NetMachine(name, four, six)
+    machines.add(made)
+    addressOf[key] = four
+    nameOf[four] = name
+    nameOf[six] = name
+    return made
+  }
+
+  // The sandbox of the machine added last, made. Under the lock.
+  fun joined(box : Sandbox) {
+    val more : List<Sandbox> = boxes.toList()
+    more.add(box)
+    boxes = more.frozen()
+  }
+
+  // The address `name` has, given to it the first time it is named. Under the lock.
+  fun known(name : string) {
+    val key = name.lower()
+    if (key == "localhost" or addressOf[key] != null) { return }
+    val address = "192.0.2.${nextFree()}"
+    addressOf[key] = address
+    nameOf[address] = name
+  }
+
+  // The next of 192.0.2.N no machine or host has; 53 is kept for a name server.
+  private fun nextFree() : int {
+    while (nameOf["192.0.2.$nextAddress"] != null or nextAddress == 53) { nextAddress += 1 }
+    if (nextAddress > 254) { throw IllegalStateException("a sandbox's network has room for 253 machines and hosts") }
+    val n = nextAddress
+    nextAddress += 1
+    return n
+  }
+
+  // The machine at `address`, IPv4 or IPv6, or named `name`; null where none is. Under the lock.
+  fun machineAt(address : string) : __NetMachine? => machines.firstOrNull { it.v4 == address or it.v6 == address }
+  fun machineNamed(name : string) : __NetMachine? => machines.firstOrNull { it.name.lower() == name.lower() }
+}
+
+// One machine of a sandbox's network: its name, addresses and ports.
+internal class __NetMachine(val name : string, val v4 : string, val v6 : string) {
+  val ports : Map<int, any> = {:}
+  var nextPort = 40000
+  val datagramPorts : Map<int, any> = {:}
+  var nextDatagramPort = 40000
+  val unixPaths : Map<string, any> = {:}
+  // Datagrams it sends lost on purpose (Fault.datagrams): every how many, and how many sent so
+  // far, by host.
+  val dropEvery : Map<string, int> = {:}
+  val sentTo : Map<string, int> = {:}
+}
+
+internal fun __hexDigits(n : int) : string {
+  val digits = "0123456789abcdef"
+  var out = ""
+  var v = n
+  while (true) {
+    out = "${digits[v % 16]}$out"
+    v = v / 16
+    if (v == 0) { return out }
   }
 }
 
@@ -759,6 +917,7 @@ external object __sandbox {
   fun hostName(sandbox : any) : string
   fun advance(sandbox : any, nanoseconds : int)
   fun machine(sandbox : any, cores : int, arguments : view List<string>, programName : string, wallStart : int)
+  fun join(machine : any, sandbox : any)
   fun enter(sandbox : any) : int
   fun leave(key : int)
   fun id(sandbox : any) : int

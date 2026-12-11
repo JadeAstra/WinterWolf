@@ -1,0 +1,176 @@
+// A sandbox's machines (the sandbox DNS plan, part 3): network.machine makes another computer on
+// the sandbox's network, a sandboxed computer of its own (the user, Q5: "it should have its own
+// everything"): its address, name and ports, its files, programs, faults, randomness and wall
+// clock; what its code starts stays on it. Machines reach each other by name or address, IPv4 or
+// IPv6, and see each other's addresses; time passes for all of them together.
+
+// A server on one machine, reached from another.
+fun serve(port : int) {
+  val server = ServerSocket(port)
+  thread(name = "server", daemon = true) {
+    while (true) {
+      val c = server.accept()
+      c.writer.write("${System.hostName} sees ${c.remoteAddress}; ${FilePath("/whose.txt").readText()}\n")
+      c.writer.flush()
+      c.close()
+    }
+  }
+}
+fun ask(host : string, port : int) : string {
+  try {
+    val s = Socket(host, port)
+    val line = s.reader.readLine()
+    val from = s.remoteAddress
+    s.close()
+    return "$line (from $from)"
+  } catch (e : IOException) {
+    return "${e.message}"
+  }
+}
+
+Sandbox.run(hostName = "app.test") {
+  FilePath("/whose.txt").writeText("app's file")
+  val www = network.machine("www.test") {
+    FilePath("/whose.txt").writeText("www's file")
+    serve(80)
+  }
+  val db = network.machine("db.test", address = "10.0.0.5") {
+    FilePath("/whose.txt").writeText("db's file")
+    serve(5432)
+  }
+  println(www.hostName, network.address("www.test"), network.address("db.test"), network.machines.map { it.hostName })
+  // expect: www.test 192.0.2.2 10.0.0.5 ["app.test", "www.test", "db.test"]
+  println(ask("www.test", 80))
+  // expect: www.test sees 192.0.2.1; www's file (from 192.0.2.2)
+  println(ask("2001:db8::2", 80))
+  // expect: www.test sees 2001:db8::1; www's file (from 2001:db8::2)
+  println(ask("10.0.0.5", 5432))
+  // expect: db.test sees 192.0.2.1; db's file (from 10.0.0.5)
+  println(ask("www.test", 5432), "|", ask("app.test", 80))
+  // expect: cannot connect to www.test:5432: the connection was refused | cannot connect to app.test:80: the connection was refused
+  // One machine to another, neither the program's.
+  println(www.inside { ask("db.test", 5432) })
+  // expect: db.test sees 192.0.2.2; db's file (from 10.0.0.5)
+  // A machine's own names are its own: localhost on www is www.
+  println(www.inside { "${ask("localhost", 80)} ${System.hostName} ${Dns.lookup("www.test")} ${Dns.reverse(IpAddress("192.0.2.1"))}" })
+  // expect: www.test sees 127.0.0.1; www's file (from 127.0.0.1) www.test [192.0.2.2] app.test
+  println(Dns.lookup("db.test"), Dns.reverse(IpAddress("10.0.0.5")), Dns.reverse(IpAddress("2001:db8::2")))
+  // expect: [10.0.0.5] db.test www.test
+
+  // Datagrams between machines, from the sender's address.
+  www.inside {
+    val udp = DatagramSocket(7)
+    thread(name = "echo", daemon = true) {
+      while (true) {
+        val d = udp.receive()
+        udp.send("${System.hostName} echoes ${d.data.decodeToString()}".toBytes(), d.from)
+      }
+    }
+  }
+  val udp = DatagramSocket()
+  udp.readTimeout = 1.seconds
+  udp.send("hi".toBytes(), SocketAddress(network.address("www.test"), 7))
+  val back = udp.receive()
+  println(back.data.decodeToString(), back.from)
+  // expect: www.test echoes hi 192.0.2.2:7
+  // Lost on the way, as this machine's fault says: every second datagram to www.
+  faults.add(Fault.datagrams("www.test", every = 2))
+  val heard : List<string> = []
+  for (i in 1..4) {
+    udp.send("$i".toBytes(), SocketAddress(network.address("www.test"), 7))
+    try { heard.add(udp.receive().data.decodeToString()) } catch (e : SocketTimeoutException) { heard.add("lost") }
+  }
+  println(heard)
+  // expect: ["www.test echoes 1", "lost", "www.test echoes 3", "lost"]
+  // A fault is the machine's own: www still reaches db.
+  faults.add(Fault.connect("db.test"))
+  println(ask("db.test", 5432), "|", www.inside { ask("db.test", 5432) })
+  // expect: cannot connect to db.test:5432: the connection timed out | db.test sees 192.0.2.2; db's file (from 10.0.0.5)
+
+  // The test's hosts are reached from every machine, and see which.
+  network.host("api.test", 443) { peer -> peer.send("api sees ${peer.socket.remoteAddress}\n") }
+  println(ask("api.test", 443), "|", www.inside { ask("api.test", 443) })
+  // expect: api sees 192.0.2.1 (from api.test) | api sees 192.0.2.2 (from api.test)
+
+  // Its files, its own: neither sees the other's.
+  println(FilePath("/whose.txt").readText(), www.inside { FilePath("/whose.txt").readText() }, www.files.changes().size > 0)
+  // expect: app's file www's file true
+
+  // What its code starts stays on it: a thread, a task, a pool's timer.
+  val where = Channel<string>(3)
+  val pool = ThreadPool(2)
+  www.inside {
+    thread(name = "t") { where.send("thread on ${System.hostName}") }
+    task { where.send("task on ${Sandbox.current!!.hostName}") }
+    pool.after(10.milliseconds) { where.send("timer on ${System.hostName}") }
+  }
+  println([where.receive(), where.receive(), where.receive()].sorted())
+  pool.close()
+  // expect: ["task on www.test", "thread on www.test", "timer on www.test"]
+
+  // Its programs, its own.
+  www.processes.add("hello") { p -> p.output.write("hello from ${System.hostName}\n") }
+  println(www.inside { Process.run("hello").output.trim() })
+  // expect: hello from www.test
+  try { Process.run("hello") } catch (e : IOException) { println(e.message) }
+  // expect: cannot start 'hello': no program of that name was added to the sandbox
+
+  // Its randomness, from its own seed.
+  val seeded = network.machine("seeded.test", seed = 1)
+  val other = network.machine("other.test", seed = 2)
+  val r = SecureRandom.randomInt(0, 1000000000)
+  println(seeded.inside { SecureRandom.randomInt(0, 1000000000) } == Sandbox.run(seed = 1) { SecureRandom.randomInt(0, 1000000000) },
+          other.inside { SecureRandom.randomInt(0, 1000000000) } != seeded.inside { SecureRandom.randomInt(0, 1000000000) })
+  // expect: true true
+
+  // Its wall clock, its own; time passing, the sandbox's: an advance on any moves all.
+  val late = network.machine("late.test", startTime = Instant.parse("2030-01-01T00:00:00Z"))
+  val here = Instant.now()
+  val there = late.inside { Instant.now() }
+  println(there.toString()[0..<16], here.epochSeconds < 946700000, www.inside { Instant.now() - here < 1.minutes })
+  // expect: 2030-01-01T00:00 true true
+  advance(1.hours)
+  println(Instant.now() - here >= 1.hours, late.inside { Instant.now() } - there >= 1.hours)
+  // expect: true true
+  late.advance(1.hours)
+  println(Instant.now() - here >= 2.hours, www.inside { Instant.now() - here >= 2.hours })
+  // expect: true true
+  // A sleep on a machine ends with an advance made on another.
+  val asleep = Channel<bool>(1)
+  val sleeper = late.inside { thread { asleep.send(true); Thread.sleep(10.hours); System.hostName } }
+  asleep.receive()
+  Thread.sleep(200.milliseconds)
+  advance(10.hours)
+  println(sleeper.get())
+  // expect: late.test
+
+  // A machine made by code on a machine is on the same network.
+  val inner = www.inside { network.machine("inner.test").hostName }
+  println(inner, network.address("inner.test"), network.machines.size)
+  // expect: inner.test 192.0.2.7 7
+
+  // What is refused.
+  for (made in [{ network.machine("www.test") }, { network.machine("WWW.TEST") }, { network.machine("x.test", address = "10.0.0.5") },
+                { network.machine("y.test", address = "2001:db8::9") }, { network.machine("") }, { network.machine("localhost") },
+                { network.machine("a b") }]) {
+    try { made() } catch (e : IllegalArgumentException) { println(e.message) }
+  }
+  // expect: 'www.test' is on the sandbox's network already
+  // expect: 'WWW.TEST' is on the sandbox's network already
+  // expect: 10.0.0.5 is db.test's on the sandbox's network already
+  // expect: a machine's address is an IPv4 address, not '2001:db8::9'
+  // expect: '' is no name for a machine
+  // expect: 'localhost' is no name for a machine
+  // expect: 'a b' is no name for a machine
+  try { network.address("nobody.test") } catch (e : IllegalArgumentException) { println(e.message) }
+  // expect: nothing on the sandbox's network is named 'nobody.test'
+}
+
+// Made only by code in the sandbox: not from outside, nor from another sandbox.
+val kept = Sandbox.run { network }
+try { kept.machine("late.test") } catch (e : IllegalStateException) { println(e.message) }
+// expect: a machine is made by code in the sandbox whose network it is on
+Sandbox.run {
+  try { kept.machine("late.test") } catch (e : IllegalStateException) { println(e.message) }
+}
+// expect: a machine is made by code in the sandbox whose network it is on

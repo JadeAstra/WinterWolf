@@ -1234,7 +1234,20 @@ void registerSandbox(VM& vm) {
         box->cores = cores;
         box->arguments = std::move(arguments);
         box->programName = vm.toStr(args[3], "program name");
-        box->wallStart = vm.toInt(args[4], "start time");
+        // Its wall clock shows the start time now: a machine's clock has been running as long
+        // as its sandbox's has (the sandbox DNS plan, part 3).
+        box->wallStart = vm.toInt(args[4], "start time") - (box->world != nullptr ? box->now() : 0);
+        return Value::null();
+    });
+    // join(machine, sandbox): the machine, a sandbox just made in `sandbox`, keeps time by that
+    // sandbox's clock from now on, as one of its machines (the sandbox DNS plan, part 3); the
+    // machines of a machine are its sandbox's.
+    def("join", 2, 2, [](VM& vm, int, Value* args) -> Value {
+        std::shared_ptr<SandboxHost> machine = sandboxOf(vm, args[0]);
+        std::shared_ptr<SandboxHost> of = sandboxOf(vm, args[1]);
+        if (machine->world != nullptr || machine->madeIn != of->id || machine.get() == of.get())
+            throw vm.runtimeError(Thrown::IllegalStateException, "a machine joins the sandbox it was just made in");
+        machine->world = of->world != nullptr ? of->world : of;
         return Value::null();
     });
     // The number of the sandbox the code running now is in; null on the real system.
