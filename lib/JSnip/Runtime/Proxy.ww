@@ -1,0 +1,449 @@
+// JSnip's runtime: Proxy and Reflect (ECMA-262 10.5, 28.1, 28.2). A proxy's internal methods ask
+// its handler's traps, then check what they answer against the target (the invariants), as each
+// of 10.5's methods says; a trap the handler lacks passes the operation to the target. A proxy
+// of a function is a JsFunc of its own (JsProxyFunc), called and constructed through its traps;
+// any other is a JsProxyObject. Both keep their target and handler in a JsProxyParts.
+
+class JsProxyParts(var target : JsObject?, var handler : JsObject?)
+
+class JsProxyObject(val parts : JsProxyParts) : JsObject(null) {
+  override view fun className() : string => "Object"
+  override fun getOwn(key : any) : JsDesc? => jsProxyGetOwn(parts, key)
+  override fun defineOwn(key : any, d : JsDesc) : bool => jsProxyDefineOwn(parts, key, d)
+  override fun deleteOwn(key : any) : bool => jsProxyDelete(parts, key)
+  override fun ownKeys() : List<any> => jsProxyOwnKeys(parts)
+  override fun getProp(key : any, receiver : any?) : any? => jsProxyGet(parts, key, receiver)
+  override fun setProp(key : any, value : any?, receiver : any?) : bool => jsProxySet(parts, key, value, receiver)
+  override fun hasProp(key : any) : bool => jsProxyHas(parts, key)
+  override fun hasOwn(key : any) : bool => jsProxyGetOwn(parts, key) !== null
+  override fun preventExtensions() : bool => jsProxyPreventExtensions(parts)
+  override fun isExtensible() : bool => jsProxyIsExtensible(parts)
+  override fun getProto() : JsObject? => jsProxyGetProto(parts)
+  override fun setProto(p : JsObject?) : bool => jsProxySetProto(parts, p)
+}
+
+class JsProxyFunc(val parts : JsProxyParts, code : JsCode, kind : int) : JsFunc(null, code, kind) {
+  override fun getOwn(key : any) : JsDesc? => jsProxyGetOwn(parts, key)
+  override fun defineOwn(key : any, d : JsDesc) : bool => jsProxyDefineOwn(parts, key, d)
+  override fun deleteOwn(key : any) : bool => jsProxyDelete(parts, key)
+  override fun ownKeys() : List<any> => jsProxyOwnKeys(parts)
+  override fun getProp(key : any, receiver : any?) : any? => jsProxyGet(parts, key, receiver)
+  override fun setProp(key : any, value : any?, receiver : any?) : bool => jsProxySet(parts, key, value, receiver)
+  override fun hasProp(key : any) : bool => jsProxyHas(parts, key)
+  override fun hasOwn(key : any) : bool => jsProxyGetOwn(parts, key) !== null
+  override fun preventExtensions() : bool => jsProxyPreventExtensions(parts)
+  override fun isExtensible() : bool => jsProxyIsExtensible(parts)
+  override fun getProto() : JsObject? => jsProxyGetProto(parts)
+  override fun setProto(p : JsObject?) : bool => jsProxySetProto(parts, p)
+}
+
+fun jsProxyPartsOf(o : any?) : JsProxyParts? {
+  if (o is JsProxyObject) { return (o as JsProxyObject).parts }
+  if (o is JsProxyFunc) { return (o as JsProxyFunc).parts }
+  return null
+}
+
+// The handler's trap of this name, or null where it has none (the target then does it); a
+// revoked proxy a TypeError.
+fun jsTrap(parts : JsProxyParts, name : string) : any? {
+  val h = parts.handler
+  if (h === null) { jsThrowType("Cannot perform '" + name + "' on a proxy that has been revoked") }
+  val t = jsGetMethod(h, name)
+  return t === jsUndefined ? null : t
+}
+
+fun jsKeyValue(key : any) : any? => key
+
+// IsCompatiblePropertyDescriptor: ValidateAndApplyPropertyDescriptor with no object, a check.
+fun jsCompatibleDesc(extensible : bool, d : JsDesc, current : JsDesc?) : bool {
+  if (current === null) { return extensible }
+  val c = current!!
+  if (!d.hasValue and !d.hasWritable and !d.hasGet and !d.hasSet and !d.hasEnumerable and !d.hasConfigurable) { return true }
+  if (!c.configurable) {
+    if (d.hasConfigurable and d.configurable) { return false }
+    if (d.hasEnumerable and d.enumerable != c.enumerable) { return false }
+    val generic = !d.isAccessor() and !d.isData()
+    if (!generic and d.isAccessor() != c.isAccessor()) { return false }
+    if (c.isAccessor()) {
+      if (d.hasGet and !jsSameValue(d.getter, c.getter)) { return false }
+      if (d.hasSet and !jsSameValue(d.setter, c.setter)) { return false }
+    } else if (!c.writable) {
+      if (d.hasWritable and d.writable) { return false }
+      if (d.hasValue and !jsSameValue(d.value, c.value)) { return false }
+    }
+  }
+  return true
+}
+
+// CompletePropertyDescriptor.
+fun jsCompleteDesc(d : JsDesc) {
+  if (!d.isAccessor()) {
+    if (!d.hasValue) {
+      d.hasValue = true
+      d.value = jsUndefined
+    }
+    if (!d.hasWritable) {
+      d.hasWritable = true
+      d.writable = false
+    }
+  } else {
+    if (!d.hasGet) {
+      d.hasGet = true
+      d.getter = jsUndefined
+    }
+    if (!d.hasSet) {
+      d.hasSet = true
+      d.setter = jsUndefined
+    }
+  }
+  if (!d.hasEnumerable) {
+    d.hasEnumerable = true
+    d.enumerable = false
+  }
+  if (!d.hasConfigurable) {
+    d.hasConfigurable = true
+    d.configurable = false
+  }
+}
+
+fun jsProxyGetProto(parts : JsProxyParts) : JsObject? {
+  val trap = jsTrap(parts, "getPrototypeOf")
+  val target = parts.target!!
+  if (trap === null) { return target.getProto() }
+  val p = jsCall(trap, parts.handler, [target])
+  if (!(p is JsObject) and p !== null) { jsThrowType("'getPrototypeOf' on proxy: trap returned neither object nor null") }
+  if (target.isExtensible()) { return p as JsObject? }
+  if (p !== target.getProto()) { jsThrowType("'getPrototypeOf' on proxy: proxy target is non-extensible but the trap did not return its actual prototype") }
+  return p as JsObject?
+}
+
+fun jsProxySetProto(parts : JsProxyParts, v : JsObject?) : bool {
+  val trap = jsTrap(parts, "setPrototypeOf")
+  val target = parts.target!!
+  if (trap === null) { return target.setProto(v) }
+  if (!jsTruthy(jsCall(trap, parts.handler, [target, v]))) { return false }
+  if (target.isExtensible()) { return true }
+  if (v !== target.getProto()) { jsThrowType("'setPrototypeOf' on proxy: trap returned truish for setting a new prototype on the non-extensible proxy target") }
+  return true
+}
+
+fun jsProxyIsExtensible(parts : JsProxyParts) : bool {
+  val trap = jsTrap(parts, "isExtensible")
+  val target = parts.target!!
+  if (trap === null) { return target.isExtensible() }
+  val b = jsTruthy(jsCall(trap, parts.handler, [target]))
+  if (b != target.isExtensible()) { jsThrowType("'isExtensible' on proxy: trap result does not reflect extensibility of proxy target (which is '" + target.isExtensible().toString() + "')") }
+  return b
+}
+
+fun jsProxyPreventExtensions(parts : JsProxyParts) : bool {
+  val trap = jsTrap(parts, "preventExtensions")
+  val target = parts.target!!
+  if (trap === null) { return target.preventExtensions() }
+  val b = jsTruthy(jsCall(trap, parts.handler, [target]))
+  if (b and target.isExtensible()) { jsThrowType("'preventExtensions' on proxy: trap returned truish but the proxy target is extensible") }
+  return b
+}
+
+fun jsProxyGetOwn(parts : JsProxyParts, key : any) : JsDesc? {
+  val trap = jsTrap(parts, "getOwnPropertyDescriptor")
+  val target = parts.target!!
+  if (trap === null) { return target.getOwn(key) }
+  val r = jsCall(trap, parts.handler, [target, key])
+  if (!(r is JsObject) and r !== jsUndefined) {
+    jsThrowType("'getOwnPropertyDescriptor' on proxy: trap returned neither object nor undefined for property '" + jsKeyText(key) + "'")
+  }
+  val targetDesc = target.getOwn(key)
+  if (r === jsUndefined) {
+    if (targetDesc === null) { return null }
+    if (!targetDesc!!.configurable) {
+      jsThrowType("'getOwnPropertyDescriptor' on proxy: trap returned undefined for property '" + jsKeyText(key) + "' which is non-configurable in the proxy target")
+    }
+    if (!target.isExtensible()) {
+      jsThrowType("'getOwnPropertyDescriptor' on proxy: trap returned undefined for property '" + jsKeyText(key) + "' which exists in the non-extensible proxy target")
+    }
+    return null
+  }
+  val extensible = target.isExtensible()
+  val d = jsToDesc(r)
+  jsCompleteDesc(d)
+  if (!jsCompatibleDesc(extensible, d, targetDesc)) {
+    jsThrowType("'getOwnPropertyDescriptor' on proxy: trap returned descriptor for property '" + jsKeyText(key) + "' that is incompatible with the existing property in the proxy target")
+  }
+  if (!d.configurable) {
+    if (targetDesc === null or targetDesc!!.configurable) {
+      jsThrowType("'getOwnPropertyDescriptor' on proxy: trap reported non-configurability for property '" + jsKeyText(key) + "' which is either non-existent or configurable in the proxy target")
+    }
+    if (d.hasWritable and !d.writable and targetDesc!!.writable) {
+      jsThrowType("'getOwnPropertyDescriptor' on proxy: trap reported non-configurable and writable for property '" + jsKeyText(key) + "' which is non-configurable, non-writable in the proxy target")
+    }
+  }
+  return d
+}
+
+fun jsProxyDefineOwn(parts : JsProxyParts, key : any, d : JsDesc) : bool {
+  val trap = jsTrap(parts, "defineProperty")
+  val target = parts.target!!
+  if (trap === null) { return target.defineOwn(key, d) }
+  val descObj = jsFromPartialDesc(d)
+  if (!jsTruthy(jsCall(trap, parts.handler, [target, key, descObj]))) { return false }
+  val targetDesc = target.getOwn(key)
+  val extensible = target.isExtensible()
+  val settingConfigFalse = d.hasConfigurable and !d.configurable
+  if (targetDesc === null) {
+    if (!extensible) { jsThrowType("'defineProperty' on proxy: trap returned truish for adding property '" + jsKeyText(key) + "'  to the non-extensible proxy target") }
+    if (settingConfigFalse) { jsThrowType("'defineProperty' on proxy: trap returned truish for defining non-configurable property '" + jsKeyText(key) + "' which is either non-existent or configurable in the proxy target") }
+  } else {
+    if (!jsCompatibleDesc(extensible, d, targetDesc)) {
+      jsThrowType("'defineProperty' on proxy: trap returned truish for adding property '" + jsKeyText(key) + "'  that is incompatible with the existing property in the proxy target")
+    }
+    if (settingConfigFalse and targetDesc!!.configurable) {
+      jsThrowType("'defineProperty' on proxy: trap returned truish for defining non-configurable property '" + jsKeyText(key) + "' which is either non-existent or configurable in the proxy target")
+    }
+    if (!targetDesc!!.isAccessor() and !targetDesc!!.configurable and targetDesc!!.writable and d.hasWritable and !d.writable) {
+      jsThrowType("'defineProperty' on proxy: trap returned truish for defining non-configurable property '" + jsKeyText(key) + "' which cannot be non-writable, unless there exists a corresponding non-configurable, non-writable own property of the target object.")
+    }
+  }
+  return true
+}
+
+// FromPropertyDescriptor of a descriptor that may lack fields: only those it has.
+fun jsFromPartialDesc(d : JsDesc) : JsObject {
+  val o = jsNewObject()
+  if (d.hasValue) { jsDefineData(o, "value", d.value) }
+  if (d.hasWritable) { jsDefineData(o, "writable", d.writable) }
+  if (d.hasGet) { jsDefineData(o, "get", d.getter) }
+  if (d.hasSet) { jsDefineData(o, "set", d.setter) }
+  if (d.hasEnumerable) { jsDefineData(o, "enumerable", d.enumerable) }
+  if (d.hasConfigurable) { jsDefineData(o, "configurable", d.configurable) }
+  return o
+}
+
+fun jsProxyHas(parts : JsProxyParts, key : any) : bool {
+  val trap = jsTrap(parts, "has")
+  val target = parts.target!!
+  if (trap === null) { return target.hasProp(key) }
+  val b = jsTruthy(jsCall(trap, parts.handler, [target, key]))
+  if (!b) {
+    val targetDesc = target.getOwn(key)
+    if (targetDesc !== null) {
+      if (!targetDesc!!.configurable) { jsThrowType("'has' on proxy: trap returned falsish for property '" + jsKeyText(key) + "' which exists in the proxy target as non-configurable") }
+      if (!target.isExtensible()) { jsThrowType("'has' on proxy: trap returned falsish for property '" + jsKeyText(key) + "' but the proxy target is not extensible") }
+    }
+  }
+  return b
+}
+
+fun jsProxyGet(parts : JsProxyParts, key : any, receiver : any?) : any? {
+  val trap = jsTrap(parts, "get")
+  val target = parts.target!!
+  if (trap === null) { return target.getProp(key, receiver) }
+  val v = jsCall(trap, parts.handler, [target, key, receiver])
+  val targetDesc = target.getOwn(key)
+  if (targetDesc !== null and !targetDesc!!.configurable) {
+    val td = targetDesc!!
+    if (!td.isAccessor() and !td.writable and !jsSameValue(v, td.value)) {
+      jsThrowType("'get' on proxy: property '" + jsKeyText(key) + "' is a read-only and non-configurable data property on the proxy target but the proxy did not return its actual value (expected '" + jsToDisplay(td.value) + "' but got '" + jsToDisplay(v) + "')")
+    }
+    if (td.isAccessor() and td.getter === jsUndefined and v !== jsUndefined) {
+      jsThrowType("'get' on proxy: property '" + jsKeyText(key) + "' is a non-configurable accessor property on the proxy target and does not have a getter function, but the trap did not return 'undefined' (got '" + jsToDisplay(v) + "')")
+    }
+  }
+  return v
+}
+
+fun jsToDisplay(v : any?) : string {
+  try {
+    return jsToString(v)
+  } catch (t : Throwable) {
+    return jsShortText(v)
+  }
+}
+
+fun jsProxySet(parts : JsProxyParts, key : any, value : any?, receiver : any?) : bool {
+  val trap = jsTrap(parts, "set")
+  val target = parts.target!!
+  if (trap === null) { return target.setProp(key, value, receiver) }
+  if (!jsTruthy(jsCall(trap, parts.handler, [target, key, value, receiver]))) { return false }
+  val targetDesc = target.getOwn(key)
+  if (targetDesc !== null and !targetDesc!!.configurable) {
+    val td = targetDesc!!
+    if (!td.isAccessor() and !td.writable and !jsSameValue(value, td.value)) {
+      jsThrowType("'set' on proxy: trap returned truish for property '" + jsKeyText(key) + "' which exists in the proxy target as a non-configurable and non-writable data property with a different value")
+    }
+    if (td.isAccessor() and td.setter === jsUndefined) {
+      jsThrowType("'set' on proxy: trap returned truish for property '" + jsKeyText(key) + "' which exists in the proxy target as a non-configurable and non-writable accessor property without a setter")
+    }
+  }
+  return true
+}
+
+fun jsProxyDelete(parts : JsProxyParts, key : any) : bool {
+  val trap = jsTrap(parts, "deleteProperty")
+  val target = parts.target!!
+  if (trap === null) { return target.deleteOwn(key) }
+  if (!jsTruthy(jsCall(trap, parts.handler, [target, key]))) { return false }
+  val targetDesc = target.getOwn(key)
+  if (targetDesc === null) { return true }
+  if (!targetDesc!!.configurable) { jsThrowType("'deleteProperty' on proxy: trap returned truish for property '" + jsKeyText(key) + "' which is non-configurable in the proxy target") }
+  if (!target.isExtensible()) { jsThrowType("'deleteProperty' on proxy: trap returned truish for property '" + jsKeyText(key) + "' but the proxy target is non-extensible") }
+  return true
+}
+
+fun jsProxyOwnKeys(parts : JsProxyParts) : List<any> {
+  val trap = jsTrap(parts, "ownKeys")
+  val target = parts.target!!
+  if (trap === null) { return target.ownKeys() }
+  val arr = jsCall(trap, parts.handler, [target])
+  if (!(arr is JsObject)) { jsThrowType("CreateListFromArrayLike called on non-object") }
+  val len = jsToLength(jsGet(arr, "length"))
+  val keys : List<any> = []
+  val seen : Set<any> = Set()
+  var i = 0
+  while (i < len) {
+    val k = jsGetElem(arr, i)
+    if (!(k is string) and !(k is JsSymbol)) { jsThrowType(jsShortText(k) + " is not a valid property name") }
+    if (k!! in seen) { jsThrowType("'ownKeys' on proxy: trap returned duplicate entries") }
+    seen.add(k!!)
+    keys.add(k!!)
+    i += 1
+  }
+  val extensible = target.isExtensible()
+  val targetKeys = target.ownKeys()
+  val configurable : List<any> = []
+  val fixed : List<any> = []
+  for k in targetKeys {
+    val d = target.getOwn(k)
+    if (d !== null and !d!!.configurable) { fixed.add(k) } else { configurable.add(k) }
+  }
+  if (extensible and fixed.isEmpty()) { return keys }
+  val unchecked : Set<any> = Set(keys)
+  for k in fixed {
+    if (!(k in unchecked)) { jsThrowType("'ownKeys' on proxy: trap result did not include '" + jsKeyText(k) + "'") }
+    unchecked.remove(k)
+  }
+  if (extensible) { return keys }
+  for k in configurable {
+    if (!(k in unchecked)) { jsThrowType("'ownKeys' on proxy: trap result did not include '" + jsKeyText(k) + "'") }
+    unchecked.remove(k)
+  }
+  if (!unchecked.isEmpty()) { jsThrowType("'ownKeys' on proxy: trap returned extra keys but proxy target is non-extensible") }
+  return keys
+}
+
+// ProxyCreate(target, handler).
+fun jsProxyCreate(target : any?, handler : any?) : JsObject {
+  if (!(target is JsObject) or !(handler is JsObject)) { jsThrowType("Cannot create proxy with a non-object as target or handler") }
+  val parts = JsProxyParts(target as JsObject, handler as JsObject)
+  if (target is JsFunc) {
+    val tf = target as JsFunc
+    val code : JsCode = { t, a, n ->
+      if (n === jsUndefined) {
+        val trap = jsTrap(parts, "apply")
+        if (trap === null) {
+          jsCall(parts.target, t, a)
+        } else {
+          jsCall(trap, parts.handler, [parts.target, t, jsNewArray(a.toList())])
+        }
+      } else {
+        val trap = jsTrap(parts, "construct")
+        if (trap === null) {
+          jsConstruct(parts.target as JsFunc, a, n as JsFunc)
+        } else {
+          val made = jsCall(trap, parts.handler, [parts.target, jsNewArray(a.toList()), n])
+          if (!(made is JsObject)) { jsThrowType("proxy [[Construct]] must return an object") }
+          made
+        }
+      }
+    }
+    return JsProxyFunc(parts, code, tf.constructible() ? jsKindBuiltinNew : jsKindBuiltin)
+  }
+  return JsProxyObject(parts)
+}
+
+// IsArray, seeing through proxies.
+fun jsIsArrayValue(v : any?) : bool {
+  if (v is JsArray) { return true }
+  val parts = jsProxyPartsOf(v)
+  if (parts === null) { return false }
+  if (parts!!.handler === null) { jsThrowType("Cannot perform 'IsArray' on a proxy that has been revoked") }
+  return jsIsArrayValue(parts!!.target)
+}
+
+fun jsInstallProxy(r : JsRealm) {
+  val g = r.global
+  val proxy = JsFunc(r.functionProto, { t, a, n ->
+    if (n === jsUndefined) { jsThrowType("Constructor Proxy requires 'new'") }
+    jsProxyCreate(jsArg(a, 0), jsArg(a, 1))
+  }, jsKindBuiltinNew)
+  jsFuncProps(proxy, "Proxy", 2)
+  g.defineOwn("Proxy", jsDataDesc(proxy, jsWritable | jsConfigurable))
+  jsMethod(proxy, "revocable", 2, { t, a, n ->
+    val p = jsProxyCreate(jsArg(a, 0), jsArg(a, 1))
+    val parts = jsProxyPartsOf(p)!!
+    val revoke = jsBuiltin("", 0, { t2, a2, n2 ->
+      parts.target = null
+      parts.handler = null
+      jsUndefined
+    })
+    val o = jsNewObject()
+    jsDefineData(o, "proxy", p)
+    jsDefineData(o, "revoke", revoke)
+    o
+  })
+
+  val reflect = jsNewObject()
+  g.defineOwn("Reflect", jsDataDesc(reflect, jsWritable | jsConfigurable))
+  reflect.defineOwn(jsSymToStringTag, jsDataDesc("Reflect", jsConfigurable))
+  val obj = { v : any?, m : string ->
+    if (!(v is JsObject)) { jsThrowType("Reflect." + m + " called on non-object") }
+    v as JsObject
+  }
+  jsMethod(reflect, "apply", 3, { t, a, n ->
+    val f = jsArg(a, 0)
+    if (!jsIsCallable(f)) { jsThrowType("Function.prototype.apply was called on " + jsShortText(f) + ", which is " + jsTypeof(f) + " and not a function") }
+    val args = jsArg(a, 2)
+    if (!(args is JsObject)) { jsThrowType("CreateListFromArrayLike called on non-object") }
+    jsCall(f, jsArg(a, 1), jsListFromArrayLike(args))
+  })
+  jsMethod(reflect, "construct", 2, { t, a, n ->
+    val f = jsArg(a, 0)
+    if (!jsIsConstructor(f)) { jsThrowType(jsShortText(f) + " is not a constructor") }
+    val nt = a.size > 2 ? a[2] : f
+    if (!jsIsConstructor(nt)) { jsThrowType(jsShortText(nt) + " is not a constructor") }
+    val args = jsArg(a, 1)
+    if (!(args is JsObject)) { jsThrowType("CreateListFromArrayLike called on non-object") }
+    jsConstruct(f as JsFunc, jsListFromArrayLike(args), nt as JsFunc)
+  })
+  jsMethod(reflect, "defineProperty", 3, { t, a, n ->
+    val o = obj(jsArg(a, 0), "defineProperty")
+    val k = jsToPropertyKey(jsArg(a, 1))
+    o.defineOwn(k, jsToDesc(jsArg(a, 2)))
+  })
+  jsMethod(reflect, "deleteProperty", 2, { t, a, n -> obj(jsArg(a, 0), "deleteProperty").deleteOwn(jsToPropertyKey(jsArg(a, 1))) })
+  jsMethod(reflect, "get", 2, { t, a, n ->
+    val o = obj(jsArg(a, 0), "get")
+    val k = jsToPropertyKey(jsArg(a, 1))
+    o.getProp(k, a.size > 2 ? a[2] : o)
+  })
+  jsMethod(reflect, "getOwnPropertyDescriptor", 2, { t, a, n ->
+    val d = obj(jsArg(a, 0), "getOwnPropertyDescriptor").getOwn(jsToPropertyKey(jsArg(a, 1)))
+    d === null ? jsUndefined : jsFromDesc(d!!)
+  })
+  jsMethod(reflect, "getPrototypeOf", 1, { t, a, n -> obj(jsArg(a, 0), "getPrototypeOf").getProto() })
+  jsMethod(reflect, "has", 2, { t, a, n -> obj(jsArg(a, 0), "has").hasProp(jsToPropertyKey(jsArg(a, 1))) })
+  jsMethod(reflect, "isExtensible", 1, { t, a, n -> obj(jsArg(a, 0), "isExtensible").isExtensible() })
+  jsMethod(reflect, "ownKeys", 1, { t, a, n -> jsNewArray(obj(jsArg(a, 0), "ownKeys").ownKeys().map { it as any? }) })
+  jsMethod(reflect, "preventExtensions", 1, { t, a, n -> obj(jsArg(a, 0), "preventExtensions").preventExtensions() })
+  jsMethod(reflect, "set", 3, { t, a, n ->
+    val o = obj(jsArg(a, 0), "set")
+    val k = jsToPropertyKey(jsArg(a, 1))
+    o.setProp(k, jsArg(a, 2), a.size > 3 ? a[3] : o)
+  })
+  jsMethod(reflect, "setPrototypeOf", 2, { t, a, n ->
+    val o = obj(jsArg(a, 0), "setPrototypeOf")
+    val p = jsArg(a, 1)
+    if (!(p is JsObject) and p !== null) { jsThrowType("Object prototype may only be an Object or null: " + jsShortText(p)) }
+    o.setProto(p as JsObject?)
+  })
+}

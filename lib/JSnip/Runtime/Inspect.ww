@@ -47,7 +47,7 @@ fun jsFormatLog(args : view List<any?>) : string {
                    !(arg is JsObject) ? jsToStringPrimitiveSafe(arg) : jsInspect(arg, 0)
           } else if (next == 'j') {
             a += 1
-            val s = jsJsonValue(args[a], "", "", [])
+            val s = jsJsonText(args[a])
             temp = s ?: "undefined"
           } else if (next == 'd' or next == 'i') {
             a += 1
@@ -284,10 +284,10 @@ fun jsFormatRaw(ctx : JsInspectCtx, o : JsObject, recurseTimes0 : int) : string 
     val a = o as JsArray
     isArray = true
     keys = jsInspectKeys(o, true, ctx.showHidden)
-    val prefix = constructor != "Array" or tag != "" ? jsInspectPrefix(constructor, tag, "Array", "(" + a.items.size.toString() + ")") : ""
+    val prefix = constructor != "Array" or tag != "" ? jsInspectPrefix(constructor, tag, "Array", "(" + a.length().toString() + ")") : ""
     braces0 = prefix + "["
     braces1 = "]"
-    if (a.items.isEmpty() and keys.isEmpty()) { return braces0 + "]" }
+    if (a.length() == 0 and keys.isEmpty()) { return braces0 + "]" }
   } else {
     keys = jsInspectKeys(o, o is JsPrimitiveObject and (o as JsPrimitiveObject).value is string, ctx.showHidden)
     if (o is JsArguments) {
@@ -306,6 +306,26 @@ fun jsFormatRaw(ctx : JsInspectCtx, o : JsObject, recurseTimes0 : int) : string 
       base = "[" + kind + ": " + jsFormatPrimitive(JsInspectCtx(), pv) + "]"
       if (tag != "" and tag != constructor) { base += " [" + tag + "]" }
       if (keys.isEmpty()) { return base }
+    } else if (o is JsPromise) {
+      braces0 = jsInspectPrefix(constructor, tag, "Promise") + "{"
+    } else if (o is JsMapObject or o is JsSetObject) {
+      val isMap = o is JsMapObject
+      val d = isMap ? (o as JsMapObject).data : (o as JsSetObject).data
+      val prefix = jsInspectPrefix(constructor, tag, isMap ? "Map" : "Set", "(" + d.size.toString() + ")")
+      if (d.size == 0 and keys.isEmpty()) { return prefix + "{}" }
+      braces0 = prefix + "{"
+    } else if (o is JsCollectionIterator) {
+      val it = o as JsCollectionIterator
+      val type = it.isSet ? "Set" : "Map"
+      var t = tag
+      if (t != type + " Iterator") {
+        if (t != "") { t += "] [" }
+        t += type + " Iterator"
+      }
+      braces0 = "[" + t + "] {"
+      if (it.kind == 2) { braces0 = braces0[0..<(braces0.size - 12)] + " Entries] {" }
+    } else if (o is JsWeakCollection) {
+      braces0 = jsInspectPrefix(constructor, tag, (o as JsWeakCollection).isSet ? "WeakSet" : "WeakMap") + "{"
     } else if (constructor == "Object") {
       if (tag != "") { braces0 = jsInspectPrefix(constructor, tag, "Object") + "{" }
       if (keys.isEmpty()) { return braces0 + "}" }
@@ -325,6 +345,51 @@ fun jsFormatRaw(ctx : JsInspectCtx, o : JsObject, recurseTimes0 : int) : string 
   val output : List<string> = []
   if (o is JsArray) {
     jsFormatArray(ctx, o as JsArray, recurseTimes, output)
+  } else if (o is JsMapObject or o is JsSetObject) {
+    val isMap = o is JsMapObject
+    val d = isMap ? (o as JsMapObject).data : (o as JsSetObject).data
+    ctx.indentationLvl += 2
+    for e in jsCollectionEntries(d) {
+      if (isMap) {
+        output.add(jsFormatValue(ctx, e.key, recurseTimes) + " => " + jsFormatValue(ctx, e.value, recurseTimes))
+      } else {
+        output.add(jsFormatValue(ctx, e.key, recurseTimes))
+      }
+    }
+    ctx.indentationLvl -= 2
+  } else if (o is JsCollectionIterator) {
+    // What it has yet to give, not taken from it.
+    val it = o as JsCollectionIterator
+    val left : List<JsMapEntry> = []
+    if (!it.done) {
+      var e = it.data.liveFrom(it.started ? it.at!!.next : it.data.head)
+      while (e !== null) {
+        left.add(e!!)
+        e = it.data.liveFrom(e!!.next)
+      }
+    }
+    ctx.indentationLvl += 2
+    for e in left {
+      if (it.kind == 2) {
+        val pair = [jsFormatValue(ctx, e.key, recurseTimes), jsFormatValue(ctx, it.isSet ? e.key : e.value, recurseTimes)]
+        output.add(jsReduceToSingleString(ctx, pair, "", "[", "]", true, recurseTimes, o))
+      } else {
+        output.add(jsFormatValue(ctx, it.kind == 0 or it.isSet ? e.key : e.value, recurseTimes))
+      }
+    }
+    ctx.indentationLvl -= 2
+  } else if (o is JsWeakCollection) {
+    output.add("<items unknown>")
+  } else if (o is JsPromise) {
+    val pr = o as JsPromise
+    if (pr.state == 0) {
+      output.add("<pending>")
+    } else {
+      ctx.indentationLvl += 2
+      val str = jsFormatValue(ctx, pr.result, recurseTimes)
+      ctx.indentationLvl -= 2
+      output.add(pr.state == 2 ? "<rejected> " + str : str)
+    }
   }
   for k in keys { output.add(jsFormatProperty(ctx, o, recurseTimes, k, false)) }
   val index = ctx.circular[o, default = 0]
@@ -354,6 +419,8 @@ fun jsFunctionBase(f : JsFunc, constructor : string?, tag : string) : string {
   }
   var type = "Function"
   if (f.kind == jsKindGenerator) { type = "GeneratorFunction" }
+  if (f.kind == jsKindAsync) { type = "AsyncFunction" }
+  if (f.kind == jsKindAsyncGenerator) { type = "AsyncGeneratorFunction" }
   var b = "[" + type
   if (constructor === null) { b += " (null prototype)" }
   b += name.isEmpty() ? " (anonymous)" : ": " + name
@@ -373,13 +440,27 @@ fun jsErrorBase(o : JsObject, ctx : JsInspectCtx) : string {
 }
 
 fun jsFormatArray(ctx : JsInspectCtx, a : JsArray, recurseTimes : int, output : List<string>) {
-  val len = a.items.size
+  val len = a.length()
   val shown = Math.min(100, len)
+  val kept = a.propertyIndexes()
   var i = 0
   while (i < shown) {
     if (!a.hasOwn(i.toString())) {
       var holes = 0
       while (i < len and !a.hasOwn(i.toString())) {
+        if (i >= a.items.size) {
+          // Past the list: up to the next element kept as a property, or the end.
+          var next = len
+          for k in kept {
+            if (k > i) {
+              next = k
+              break
+            }
+          }
+          holes += next - i
+          i = next
+          continue
+        }
         holes += 1
         i += 1
       }
@@ -468,7 +549,7 @@ fun jsGroupArrayElements(ctx : JsInspectCtx, output : List<string>, value : JsOb
   var totalLength = 0
   var maxLength = 0
   var outputLength = output.size
-  if (value is JsArray and (value as JsArray).items.size > 100 and output.size > 100) { outputLength -= 1 }
+  if (value is JsArray and (value as JsArray).length() > 100 and output.size > 100) { outputLength -= 1 }
   val separatorSpace = 2
   val dataLen : List<int> = []
   var i = 0

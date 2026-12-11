@@ -123,7 +123,7 @@ class JsRealm {
   var throwTypeError : any? = null
   // %eval%: a call of it by the name eval is a direct eval.
   var evalFn : any? = null
-  val objectProto : JsObject = JsObject(null)
+  val objectProto : JsObject = JsImmutableProto(null)
   val functionProto : JsFunc = JsFunc(objectProto, { t, a, n -> jsUndefined }, jsKindBuiltin)
   val arrayProto : JsArray = JsArray(objectProto, [])
   val stringProto : JsPrimitiveObject = JsPrimitiveObject(objectProto, "")
@@ -138,11 +138,42 @@ class JsRealm {
   val syntaxErrorProto : JsObject = JsObject(errorProto)
   val evalErrorProto : JsObject = JsObject(errorProto)
   val uriErrorProto : JsObject = JsObject(errorProto)
+  val aggregateErrorProto : JsObject = JsObject(errorProto)
+  val suppressedErrorProto : JsObject = JsObject(errorProto)
+  val promiseProto : JsObject = JsObject(objectProto)
+  var promiseCtor : any? = null
+  // Rejected promises no handler has taken yet, and whether a check of them is waiting.
+  val unhandled : List<JsPromise> = []
+  var unhandledCheck = false
+  // The timers waiting, by their numbers; the immediates cleared.
+  val timeoutProto : JsObject = JsObject(objectProto)
+  val immediateProto : JsObject = JsObject(objectProto)
+  val timers : Map<int, JsTimeout?> = {:}
+  var timerCount = 0
+  val cleared : Set<JsObject> = Set()
   val iteratorProto : JsObject = JsObject(objectProto)
   val arrayIteratorProto : JsObject = JsObject(iteratorProto)
   val stringIteratorProto : JsObject = JsObject(iteratorProto)
   val generatorProto : JsObject = JsObject(iteratorProto)
   val generatorFunctionProto : JsObject = JsObject(functionProto)
+  val asyncFunctionProto : JsObject = JsObject(functionProto)
+  val asyncIteratorProto : JsObject = JsObject(objectProto)
+  val asyncGeneratorProto : JsObject = JsObject(asyncIteratorProto)
+  val asyncGeneratorFunctionProto : JsObject = JsObject(functionProto)
+  val asyncFromSyncIteratorProto : JsObject = JsObject(asyncIteratorProto)
+  val mapProto : JsObject = JsObject(objectProto)
+  val setProto : JsObject = JsObject(objectProto)
+  val mapIteratorProto : JsObject = JsObject(iteratorProto)
+  val setIteratorProto : JsObject = JsObject(iteratorProto)
+  val weakMapProto : JsObject = JsObject(objectProto)
+  val weakSetProto : JsObject = JsObject(objectProto)
+  val weakRefProto : JsObject = JsObject(objectProto)
+  val finalizationRegistryProto : JsObject = JsObject(objectProto)
+  val iterHelperProto : JsObject = JsObject(iteratorProto)
+  val iterWrapProto : JsObject = JsObject(iteratorProto)
+  var iteratorCtor : JsFunc? = null
+  val disposableStackProto : JsObject = JsObject(objectProto)
+  val asyncDisposableStackProto : JsObject = JsObject(objectProto)
   val global : JsGlobalObject = JsGlobalObject(objectProto)
   // The shapes a function made by the script starts with: length and name, and prototype after.
   var arrowShape : JsShape = jsRootShape
@@ -178,9 +209,18 @@ fun jsStartRealm() {
   jsInstallErrors(r)
   jsInstallMath(r)
   jsInstallGlobals(r)
+  jsInstallUri(r)
   jsInstallConsole(r)
   jsInstallJson(r)
   jsInstallGenerators(r)
+  jsInstallPromise(r)
+  jsInstallAsync(r)
+  jsInstallTimers(r)
+  jsInstallCollections(r)
+  jsInstallProxy(r)
+  jsInstallIterators(r)
+  jsInstallDisposal(r)
+  jsMethod(r.global.getProp("Array", r.global) as JsFunc, "fromAsync", 1, { t, a, n -> jsFromAsync(t, jsArg(a, 0), jsArg(a, 1), jsArg(a, 2)) })
 }
 
 // ---- Making things ----
@@ -245,7 +285,7 @@ fun jsFuncProps(f : JsFunc, name : string, length : int) {
 // A function of the script: its code, name, length and kind.
 fun jsFunction(code : JsCode, name : string, length : int, kind : int, strict : bool, source : JsSource? = null,
                start : int = 0, end : int = 0) : JsFunc {
-  val f = JsFunc(kind == jsKindGenerator ? jsRealm.generatorFunctionProto : jsRealm.functionProto, code, kind)
+  val f = JsFunc(jsFunctionProtoOf(kind), code, kind)
   f.strict = strict
   f.source = source
   f.sourceStart = start
@@ -260,6 +300,9 @@ fun jsFunction(code : JsCode, name : string, length : int, kind : int, strict : 
     // Its generators' prototype: their methods from %GeneratorPrototype%, no constructor.
     f.shape = jsRealm.functionShape
     f.slots = [length, name, JsObject(jsRealm.generatorProto)]
+  } else if (kind == jsKindAsyncGenerator) {
+    f.shape = jsRealm.functionShape
+    f.slots = [length, name, JsObject(jsRealm.asyncGeneratorProto)]
   } else {
     f.shape = jsRealm.arrowShape
     f.slots = [length, name]
@@ -407,21 +450,25 @@ fun jsRunScript(main : () -> unit) {
   try {
     main()
   } catch (t : Throwable) {
-    val v = jsCaught(t)
-    var text = ""
-    try {
-      if (v is JsErrorObject) {
-        val s = (v as JsObject).getProp("stack", v)
-        text = s is string ? s as string : jsErrorText(v as JsObject)
-      } else {
-        text = jsInspect(v)
-      }
-    } catch (u : Throwable) {
-      text = jsDebugString(v)
-    }
-    printError("Uncaught " + text)
-    exit(1)
+    jsReportUncaught(jsCaught(t))
   }
+}
+
+// An error no code caught, said as Node says one, and the program ended.
+fun jsReportUncaught(v : any?) : nothing {
+  var text = ""
+  try {
+    if (v is JsErrorObject) {
+      val s = (v as JsObject).getProp("stack", v)
+      text = s is string ? s as string : jsErrorText(v as JsObject)
+    } else {
+      text = jsInspect(v)
+    }
+  } catch (u : Throwable) {
+    text = jsDebugString(v)
+  }
+  printError("Uncaught " + text)
+  exit(1)
 }
 
 // ---- Object ----
@@ -464,9 +511,62 @@ fun jsInstallObject(r : JsRealm) {
   jsMethod(p, "toString", 0, { t, a, n -> jsObjectToString(t) })
   jsMethod(p, "toLocaleString", 0, { t, a, n -> jsCallMethod(t, "toString", [], "toString") })
   jsMethod(p, "valueOf", 0, { t, a, n -> jsToObject(t) })
-  jsGetterMethod(p, "__proto__", { t, a, n -> jsToObject(t).getProto() })
+  // Object.prototype.__proto__ and the older ways to define and find accessors (B.2.2).
+  val protoDesc = JsDesc()
+  protoDesc.getter = jsBuiltin("get __proto__", 0, { t, a, n -> jsToObject(t).getProto() })
+  protoDesc.setter = jsBuiltin("set __proto__", 1, { t, a, n ->
+    if (t === jsUndefined or t === null) { jsThrowType("Object.prototype.__proto__ called on null or undefined") }
+    val pr = jsArg(a, 0)
+    if ((pr is JsObject or pr === null) and t is JsObject) {
+      jsSetProtoOrThrow(t as JsObject, pr as JsObject?)
+    }
+    jsUndefined
+  })
+  protoDesc.hasGet = true
+  protoDesc.hasSet = true
+  protoDesc.hasConfigurable = true
+  protoDesc.configurable = true
+  protoDesc.hasEnumerable = true
+  p.defineOwn("__proto__", protoDesc)
+  for setter in [false, true] {
+    jsMethod(p, setter ? "__defineSetter__" : "__defineGetter__", 2, { t, a, n ->
+      val o = jsToObject(t)
+      val f = jsArg(a, 1)
+      if (!jsIsCallable(f)) { jsThrowType("Object.prototype.__define" + (setter ? "Setter" : "Getter") + "__: Expecting function") }
+      val d = JsDesc()
+      if (setter) {
+        d.setter = f
+        d.hasSet = true
+      } else {
+        d.getter = f
+        d.hasGet = true
+      }
+      d.hasEnumerable = true
+      d.enumerable = true
+      d.hasConfigurable = true
+      d.configurable = true
+      val key = jsToPropertyKey(jsArg(a, 0))
+      if (!o.defineOwn(key, d)) { jsThrowType("Cannot redefine property: " + jsKeyText(key)) }
+      jsUndefined
+    })
+    jsMethod(p, setter ? "__lookupSetter__" : "__lookupGetter__", 1, { t, a, n ->
+      var o : JsObject? = jsToObject(t)
+      val key = jsToPropertyKey(jsArg(a, 0))
+      while (o !== null) {
+        val d = o!!.getOwn(key)
+        if (d !== null) { return@jsMethod d!!.isAccessor() ? (setter ? d!!.setter : d!!.getter) ?: jsUndefined : jsUndefined }
+        o = o!!.getProto()
+      }
+      jsUndefined
+    })
+  }
 
   jsMethod(ctor, "keys", 1, { t, a, n -> jsNewArray(jsEnumerableOwn(jsToObject(jsArg(a, 0)), 0)) })
+  jsMethod(ctor, "groupBy", 2, { t, a, n ->
+    val made = JsObject(null)
+    jsGroupBy(jsArg(a, 0), jsArg(a, 1), true) { key, items -> made.defineOwn(key!!, jsDataDesc(jsNewArray(items), jsPlain)) }
+    made
+  })
   jsMethod(ctor, "values", 1, { t, a, n -> jsNewArray(jsEnumerableOwn(jsToObject(jsArg(a, 0)), 1)) })
   jsMethod(ctor, "entries", 1, { t, a, n -> jsNewArray(jsEnumerableOwn(jsToObject(jsArg(a, 0)), 2)) })
   jsMethod(ctor, "assign", 2, { t, a, n ->
@@ -498,7 +598,7 @@ fun jsInstallObject(r : JsRealm) {
     if (!(o is JsObject)) { jsThrowType("Object.defineProperty called on non-object") }
     val k = jsToPropertyKey(jsArg(a, 1))
     if (!(o as JsObject).defineOwn(k, jsToDesc(jsArg(a, 2)))) {
-      if (!(o as JsObject).extensible and (o as JsObject).getOwn(k) === null) {
+      if (!(o as JsObject).isExtensible() and (o as JsObject).getOwn(k) === null) {
         jsThrowType("Cannot define property " + jsKeyText(k) + ", object is not extensible")
       }
       jsThrowType("Cannot redefine property: " + jsKeyText(k))
@@ -549,17 +649,17 @@ fun jsInstallObject(r : JsRealm) {
     val pr = jsArg(a, 1)
     if (o === jsUndefined or o === null) { jsThrowType("Object.setPrototypeOf called on null or undefined") }
     if (!(pr is JsObject) and pr !== null) { jsThrowType("Object prototype may only be an Object or null: " + jsToString(pr)) }
-    if (o is JsObject and !(o as JsObject).setProto(pr as JsObject?)) { jsThrowType("Cyclic __proto__ value") }
+    if (o is JsObject) { jsSetProtoOrThrow(o as JsObject, pr as JsObject?) }
     o
   })
   jsMethod(ctor, "preventExtensions", 1, { t, a, n ->
     val o = jsArg(a, 0)
-    if (o is JsObject) { (o as JsObject).preventExtensions() }
+    if (o is JsObject and !(o as JsObject).preventExtensions()) { jsThrowType("Cannot prevent extensions") }
     o
   })
   jsMethod(ctor, "isExtensible", 1, { t, a, n ->
     val o = jsArg(a, 0)
-    o is JsObject and (o as JsObject).extensible
+    o is JsObject and (o as JsObject).isExtensible()
   })
   jsMethod(ctor, "freeze", 1, { t, a, n -> jsSetIntegrity(jsArg(a, 0), true) })
   jsMethod(ctor, "seal", 1, { t, a, n -> jsSetIntegrity(jsArg(a, 0), false) })
@@ -568,7 +668,10 @@ fun jsInstallObject(r : JsRealm) {
   jsMethod(ctor, "is", 2, { t, a, n -> jsSameValue(jsArg(a, 0), jsArg(a, 1)) })
   jsMethod(ctor, "fromEntries", 1, { t, a, n ->
     val o = jsNewObject()
-    jsIterate(jsArg(a, 0)) { entry ->
+    val iterable = jsArg(a, 0)
+    if (iterable === jsUndefined or iterable === null) { jsThrowType(jsToStringPrimitive(iterable) + " is not iterable") }
+    jsIterate(iterable) { entry ->
+      if (!(entry is JsObject)) { jsThrowType("Iterator value " + (entry is string ? entry as string : jsShortText(entry)) + " is not an entry object") }
       val k = jsGetElem(entry, 0)
       val v = jsGetElem(entry, 1)
       jsDefineData(o, jsToPropertyKey(k), v)
@@ -584,7 +687,7 @@ fun jsObjectToString(t : any?) : string {
   if (t === null) { return "[object Null]" }
   val o = jsToObject(t)
   var builtinTag = "Object"
-  if (o is JsArray) {
+  if (jsIsArray(o)) {
     builtinTag = "Array"
   } else if (o is JsFunc) {
     builtinTag = "Function"
@@ -690,7 +793,7 @@ fun jsDefineProperties(o : JsObject, props : any?) {
 fun jsSetIntegrity(v : any?, frozen : bool) : any? {
   if (!(v is JsObject)) { return v }
   val o = v as JsObject
-  o.preventExtensions()
+  if (!o.preventExtensions()) { jsThrowType(frozen ? "Cannot freeze" : "Cannot seal") }
   for k in o.ownKeys() {
     val d = JsDesc()
     d.hasConfigurable = true
@@ -702,7 +805,7 @@ fun jsSetIntegrity(v : any?, frozen : bool) : any? {
         d.writable = false
       }
     }
-    o.defineOwn(k, d)
+    if (!o.defineOwn(k, d)) { jsThrowType("Cannot redefine property: " + jsKeyText(k)) }
   }
   return v
 }
@@ -710,10 +813,11 @@ fun jsSetIntegrity(v : any?, frozen : bool) : any? {
 fun jsTestIntegrity(v : any?, frozen : bool) : bool {
   if (!(v is JsObject)) { return true }
   val o = v as JsObject
-  if (o.extensible) { return false }
+  if (o.isExtensible()) { return false }
   for k in o.ownKeys() {
-    val d = o.getOwn(k)!!
-    if (d.configurable) { return false }
+    val d = o.getOwn(k)
+    if (d === null) { continue }
+    if (d!!.configurable) { return false }
     if (frozen and !d.isAccessor() and d.writable) { return false }
   }
   return true
@@ -723,16 +827,33 @@ fun jsTestIntegrity(v : any?, frozen : bool) : bool {
 
 // Code a script makes as it runs, compiled and run by JSnip.Eval.
 fun jsRunCode(kind : int, text : string, env : any?, thisv : any?) : any? {
-  val hook = jsRealm.codeHook
-  if (hook === null) {
-    jsThrowType("eval and new Function: JSnip compiles code made at run time where the script names eval or Function, and this one names neither")
+  if (jsRealm.codeHook === null) {
+    // The script named neither eval nor Function, yet reached one (Function as
+    // Object.getPrototypeOf(() => {}).constructor, eval through a variable): JSnip.Eval, which
+    // its translation brings in only where the script names them, compiled into the program now.
+    try {
+      val made = __compileHere("import JSnip.Eval.*\njsEvalInstall()\n0\n", "<JSnip.Eval>", "", false, "", "", "", null, null, false, null) as List<any?>
+      __runHere(made[3], made[0] as int)
+    } catch (e : IllegalStateException) {
+      jsThrowType("eval and new Function need ww's compiler, which this program keeps none of: " + (e.message ?: ""))
+    }
   }
-  return hook!!(kind, text, env, thisv)
+  return jsRealm.codeHook!!(kind, text, env, thisv)
 }
 
-// new Function(p1, p2, ..., body) (and new GeneratorFunction): its text put together as
-// ECMA-262 does (CreateDynamicFunction), compiled and run, giving the function.
-fun jsMakeFunction(a : List<any?>, generator : bool, newTarget : any? = jsUndefined) : any? {
+// The [[Prototype]] of a function of this kind.
+fun jsFunctionProtoOf(kind : int) : JsObject =>
+  kind == jsKindGenerator ? jsRealm.generatorFunctionProto : kind == jsKindAsync ? jsRealm.asyncFunctionProto :
+  kind == jsKindAsyncGenerator ? jsRealm.asyncGeneratorFunctionProto : jsRealm.functionProto
+
+// The opening of a function made from text: kind 3 a function, 4 a generator, 5 async, 6 async generator.
+fun jsDynamicOpening(kind : int) : string =>
+  ["(function anonymous(", "(function* anonymous(", "(async function anonymous(", "(async function* anonymous("][kind - 3]
+
+// new Function(p1, p2, ..., body), and GeneratorFunction, AsyncFunction, AsyncGeneratorFunction
+// (kind 3 to 6): its text put together as ECMA-262 does (CreateDynamicFunction), compiled and
+// run, giving the function.
+fun jsMakeFunction(a : List<any?>, kind : int, newTarget : any? = jsUndefined) : any? {
   val params : List<string> = []
   var i = 0
   while (i + 1 < a.size) {
@@ -741,14 +862,14 @@ fun jsMakeFunction(a : List<any?>, generator : bool, newTarget : any? = jsUndefi
   }
   val body = a.isEmpty() ? "" : jsToString(a[a.size - 1])
   val p = params.join(",")
-  val text = "(" + (generator ? "function*" : "function") + " anonymous(" + p + "
+  val text = jsDynamicOpening(kind) + p + "
 ) {
 " + body + "
 })"
-  val f = jsRunCode(generator ? 4 : 3, text, p.size, jsUndefined)
+  val f = jsRunCode(kind, text, p.size, jsUndefined)
   // (Made by a subclass's super(): its prototype the subclass's.)
   if (newTarget is JsFunc) {
-    (f as JsObject).setProto(jsProtoFrom(newTarget, generator ? jsRealm.generatorFunctionProto : jsRealm.functionProto))
+    (f as JsObject).setProto(jsProtoFrom(newTarget, jsFunctionProtoOf(kind == 3 ? jsKindNormal : kind == 4 ? jsKindGenerator : kind == 5 ? jsKindAsync : jsKindAsyncGenerator)))
   }
   return f
 }
@@ -803,7 +924,7 @@ fun jsInstallFunction(r : JsRealm) {
     d.hasConfigurable = true
     (p as JsObject).defineOwn(key, d)
   }
-  val ctor = jsConstructor("Function", 1, p, { t, a, n -> jsMakeFunction(a, false, n) })
+  val ctor = jsConstructor("Function", 1, p, { t, a, n -> jsMakeFunction(a, 3, n) })
   jsMethod(p, "call", 1, { t, a, n ->
     val rest : List<any?> = []
     var i = 1
@@ -834,32 +955,50 @@ fun jsInstallFunction(r : JsRealm) {
       n2 === jsUndefined ? jsCall(target, boundThis, all) : jsConstruct(target, all, n2 as JsFunc)
     }, target.constructible() ? jsKindBuiltinNew : jsKindBuiltin)
     f.boundTarget = target
-    var len = 0
+    // Its length: the target's less the arguments bound, an infinite one kept (BoundFunctionCreate).
+    var len : any = 0
     if (target.hasOwn("length")) {
       val l = target.getProp("length", target)
-      if (l is int) { len = Math.max(0, (l as int) - bound.size) }
+      if (jsIsNumber(l)) {
+        val lf = jsToFloat(l)
+        if (lf == float.positiveInfinity) {
+          len = lf
+        } else if (lf != float.negativeInfinity) {
+          len = jsNum(Math.max(0.0, jsToIntegerOrInfinity(lf) - bound.size.toFloat()))
+        }
+      }
     }
     val nm = target.getProp("name", target)
-    jsFuncProps(f, "bound " + (nm is string ? nm as string : ""), len)
+    jsFuncProps(f, "bound " + (nm is string ? nm as string : ""), 0)
+    f.defineOwn("length", jsDataDesc(len, jsConfigurable))
     f
   })
   jsMethod(p, "toString", 0, { t, a, n ->
     if (!(t is JsFunc)) { jsThrowType("Function.prototype.toString requires that 'this' be a Function") }
     jsFuncText(t as JsFunc)
   })
-  jsMethod(p, jsSymHasInstance, 1, { t, a, n -> t is JsFunc and jsOrdinaryHasInstance(t as JsFunc, jsArg(a, 0)) })
+  val hasInstance = jsMethod(p, jsSymHasInstance, 1, { t, a, n -> t is JsFunc and jsOrdinaryHasInstance(t as JsFunc, jsArg(a, 0)) })
+  p.defineOwn(jsSymHasInstance, jsDataDesc(hasInstance, 0))
 }
 
 // The elements of an array-like object, as a list.
 fun jsListFromArrayLike(v : any?) : List<any?> {
   if (!(v is JsObject)) { jsThrowType("CreateListFromArrayLike called on non-object") }
   if (v is JsArray) {
+    val a = v as JsArray
     val out : List<any?> = []
-    for x in (v as JsArray).items { out.add(x === jsHole ? jsUndefined : x) }
+    if (a.length() > 10000000) { jsThrowRange("Invalid array length") }
+    var k = 0
+    val len = a.length()
+    while (k < len) {
+      out.add(a.at(k, a))
+      k += 1
+    }
     return out
   }
   val o = v as JsObject
   val n = jsToLength(o.getProp("length", o))
+  if (n > 10000000) { jsThrowRange("Invalid array length") }
   val out : List<any?> = []
   var i = 0
   while (i < n) {
@@ -985,79 +1124,6 @@ fun jsArguments(a : List<any?>, callee : any?, strict : bool) : JsArguments {
 }
 
 // ---- Array ----
-
-fun jsInstallArray(r : JsRealm) {
-  val p = r.arrayProto
-  val ctor = jsConstructor("Array", 1, p, { t, a, n ->
-    val pr = jsProtoFrom(n, jsRealm.arrayProto)
-    if (a.size == 1 and jsIsNumber(a[0])) {
-      val len = jsToUint32(a[0])
-      if (!jsSameNumber(len, a[0]!!)) { jsThrowRange("Invalid array length") }
-      val items : List<any?> = []
-      if (len > 50000000) { jsThrowRange("Invalid array length") }
-      var i = 0
-      while (i < len) {
-        items.add(jsHole)
-        i += 1
-      }
-      JsArray(pr, items)
-    } else {
-      val items : List<any?> = []
-      items.addAll(a)
-      JsArray(pr, items)
-    }
-  })
-  jsMethod(ctor, "isArray", 1, { t, a, n -> jsArg(a, 0) is JsArray })
-  // Array.from and Array.of called on a subclass make one of it (Array.from.call(MyArray, ...)):
-  // the constructor is called, then given the items.
-  val madeBy = { c : any?, items : List<any?>, withLength : bool ->
-    if (c is JsFunc and c !== ctor and (c as JsFunc).constructible()) {
-      val o = jsConstruct(c as JsFunc, withLength ? [items.size.toFloat()] : [], c as JsFunc)
-      if (o is JsArray) {
-        (o as JsArray).items.clear()
-        (o as JsArray).items.addAll(items)
-      } else {
-        var i = 0
-        while (i < items.size) {
-          jsSetElem(o, i.toString(), items[i], true)
-          i += 1
-        }
-        jsSetElem(o, "length", items.size.toFloat(), true)
-      }
-      o
-    } else {
-      jsNewArray(items)
-    }
-  }
-  jsMethod(ctor, "of", 0, { t, a, n ->
-    val items : List<any?> = []
-    items.addAll(a)
-    madeBy(t, items, true)
-  })
-  jsMethod(ctor, "from", 1, { t, a, n ->
-    val src = jsArg(a, 0)
-    val f = jsArg(a, 1)
-    val items : List<any?> = []
-    val iterable = src is JsObject and (src as JsObject).getProp(jsSymIterator, src) !== jsUndefined or src is string
-    if (iterable) {
-      jsIterate(src) { v ->
-        items.add(v)
-        true
-      }
-    } else {
-      items.addAll(jsListFromArrayLike(jsToObject(src)))
-    }
-    if (f !== jsUndefined) {
-      var i = 0
-      while (i < items.size) {
-        items[i] = jsCall(f, jsArg(a, 2), [items[i], i])
-        i += 1
-      }
-    }
-    madeBy(t, items, !iterable)
-  })
-  jsInstallArrayMethods(r, p)
-}
 
 // ---- Strings ----
 
@@ -1250,7 +1316,10 @@ fun jsInstallNumber(r : JsRealm) {
     if (radix < 2 or radix > 36) { jsThrowRange("toString() radix argument must be between 2 and 36") }
     v.toString(radix)
   })
-  jsMethod(gp, "valueOf", 0, { t, a, n -> t is BigInt ? t : (t as JsPrimitiveObject).value })
+  jsMethod(gp, "valueOf", 0, { t, a, n ->
+    t is BigInt ? t : t is JsPrimitiveObject and (t as JsPrimitiveObject).value is BigInt ? (t as JsPrimitiveObject).value
+      : jsThrowType("BigInt.prototype.valueOf requires that 'this' be a BigInt")
+  })
   gp.defineOwn(jsSymToStringTag, jsDataDesc("BigInt", jsConfigurable))
 }
 
@@ -1280,7 +1349,8 @@ fun jsInstallSymbol(r : JsRealm) {
   for pair in [["iterator", jsSymIterator], ["asyncIterator", jsSymAsyncIterator], ["hasInstance", jsSymHasInstance],
                ["toPrimitive", jsSymToPrimitive], ["toStringTag", jsSymToStringTag], ["unscopables", jsSymUnscopables],
                ["species", jsSymSpecies], ["isConcatSpreadable", jsSymIsConcatSpreadable], ["match", jsSymMatch],
-               ["matchAll", jsSymMatchAll], ["replace", jsSymReplace], ["search", jsSymSearch], ["split", jsSymSplit]] {
+               ["matchAll", jsSymMatchAll], ["replace", jsSymReplace], ["search", jsSymSearch], ["split", jsSymSplit],
+               ["dispose", jsSymDispose], ["asyncDispose", jsSymAsyncDispose]] {
     jsConstant(ctor, pair[0]!!, pair[1])
   }
   jsMethod(ctor, "for", 1, { t, a, n ->
@@ -1317,7 +1387,8 @@ fun jsInstallSymbol(r : JsRealm) {
     d === null ? jsUndefined : d
   })
   p.defineOwn(jsSymToStringTag, jsDataDesc("Symbol", jsConfigurable))
-  jsMethod(p, jsSymToPrimitive, 1, { t, a, n -> thisSym(t) })
+  val toPrimitive = jsMethod(p, jsSymToPrimitive, 1, { t, a, n -> thisSym(t) })
+  p.defineOwn(jsSymToPrimitive, jsDataDesc(toPrimitive, jsConfigurable))
 }
 
 // ---- Errors ----
@@ -1329,6 +1400,7 @@ fun jsInstallErrors(r : JsRealm) {
     jsErrorText(t as JsObject)
   })
   jsDefineHidden(r.errorProto, "message", "")
+  jsMethod(base, "isError", 1, { t, a, n -> jsArg(a, 0) is JsErrorObject })
   jsMethod(base, "captureStackTrace", 1, { t, a, n ->
     val o = jsArg(a, 0)
     if (o is JsObject) { jsDefineHidden(o, "stack", jsStackText(o as JsObject)) }
@@ -1339,6 +1411,22 @@ fun jsInstallErrors(r : JsRealm) {
     val e = jsErrorConstructor(pair[0] as string, pair[1] as JsObject, base)
     jsDefineHidden(pair[1], "message", "")
   }
+  // AggregateError(errors, message, options): its errors an array of the iterable's values.
+  val ap = r.aggregateErrorProto
+  val agg = jsConstructor("AggregateError", 2, ap, { t, a, n ->
+    val made = JsErrorObject(jsProtoFrom(n === jsUndefined ? jsRealm.global.getProp("AggregateError", jsRealm.global) : n, ap))
+    made.addOwn("stack", jsUndefined, jsWritable | jsConfigurable)
+    val m = jsArg(a, 1)
+    if (m !== jsUndefined) { made.addOwn("message", jsToString(m), jsWritable | jsConfigurable) }
+    val opts = jsArg(a, 2)
+    if (opts is JsObject and (opts as JsObject).hasProp("cause")) { made.addOwn("cause", (opts as JsObject).getProp("cause", opts), jsWritable | jsConfigurable) }
+    made.defineOwn("errors", jsDataDesc(jsNewArray(jsSpreadList(jsArg(a, 0))), jsWritable | jsConfigurable))
+    made.slots[0] = jsStackText(made)
+    made
+  })
+  agg.setProto(base)
+  jsDefineHidden(ap, "name", "AggregateError")
+  jsDefineHidden(ap, "message", "")
 }
 
 fun jsErrorConstructor(name : string, proto : JsObject, parent : JsFunc?) : JsFunc {
@@ -1401,6 +1489,7 @@ fun jsInstallMath(r : JsRealm) {
   f1("exp") { x -> Math.exp(x) }
   f1("expm1") { x -> Math.expm1(x) }
   f1("fround") { x -> jsFround(x) }
+  f1("f16round") { x -> jsF16Round(x) }
   jsMethod(m, "clz32", 1, { t, a, n ->
     val x = jsToUint32(jsArg(a, 0))
     var c = 0
@@ -1455,6 +1544,28 @@ class JsFloat32 {
 }
 
 val jsFloat32 = JsFloat32()
+
+// x rounded to the nearest IEEE half (binary16), ties to even: Math.f16round, Float16Array.
+fun jsF16Round(x : float) : float {
+  if (x.isNaN() or x.isInfinite() or x == 0.0) { return x }
+  val a = x < 0.0 ? -x : x
+  if (a >= 65520.0) { return x < 0.0 ? float.negativeInfinity : float.positiveInfinity }
+  // The power of two at or below a, no lower than the halves' least normal, 2^-14.
+  var e = 15
+  var p = 32768.0
+  while (p > a and e > -14) {
+    p = p / 2.0
+    e -= 1
+  }
+  var q = p / 1024.0
+  val steps = a / q
+  val fl = steps.floor()
+  val diff = steps - fl
+  var r = fl
+  if (diff > 0.5 or (diff == 0.5 and fl % 2.0 == 1.0)) { r = fl + 1.0 }
+  val out = r * q
+  return x < 0.0 ? -out : out
+}
 
 fun jsFround(x : float) : float {
   jsFloat32.f = x
@@ -1581,95 +1692,57 @@ fun jsInstallConsole(r : JsRealm) {
 
 // ---- JSON (as much as J2's programs ask; J3 gives it all) ----
 
-fun jsInstallJson(r : JsRealm) {
-  val j = jsNewObject()
-  r.global.defineOwn("JSON", jsDataDesc(j, jsWritable | jsConfigurable))
-  j.defineOwn(jsSymToStringTag, jsDataDesc("JSON", jsConfigurable))
-  jsMethod(j, "stringify", 3, { t, a, n ->
-    val indent = jsArg(a, 2)
-    var gap = ""
-    if (jsIsNumber(indent)) {
-      gap = " ".repeat(Math.max(0, Math.min(10, jsToIntegerOrInfinity(indent).toInt())))
-    } else if (indent is string) {
-      gap = (indent as string).take(10)
-    }
-    val out = jsJsonValue(jsArg(a, 0), gap, "", [])
-    out === null ? jsUndefined : out
-  })
+// [[SetPrototypeOf]] or a TypeError saying why not, as V8 says it.
+fun jsSetProtoOrThrow(o : JsObject, p : JsObject?) {
+  if (o.setProto(p)) { return }
+  if (o is JsImmutableProto) { jsThrowType("Immutable prototype object 'Object.prototype' cannot have their prototype set") }
+  if (jsProxyPartsOf(o) !== null) { jsThrowType("'setPrototypeOf' on proxy: trap returned falsish") }
+  if (!o.isExtensible()) { jsThrowType(jsObjectText(o) + " is not extensible") }
+  jsThrowType("Cyclic __proto__ value")
 }
 
-fun jsJsonQuote(s : string) : string {
-  val sb = StringBuilder("\"")
-  for ch in s {
-    val c = ch.code
-    if (c == 34) {
-      sb.append("\\\"")
-    } else if (c == 92) {
-      sb.append("\\\\")
-    } else if (c == 8) {
-      sb.append("\\b")
-    } else if (c == 12) {
-      sb.append("\\f")
-    } else if (c == 10) {
-      sb.append("\\n")
-    } else if (c == 13) {
-      sb.append("\\r")
-    } else if (c == 9) {
-      sb.append("\\t")
-    } else if (c < 32 or (c >= 0x10F800 and c <= 0x10FFFF)) {
-      sb.append("\\u").append(jsFirstUnit(c).toString(16).padStart(4, '0'))
-    } else {
-      sb.append(ch)
+// GroupBy(items, callback): each value of items given to `add` under the key the callback
+// gives it (a property key where `byKey`, else the value itself, -0 as 0), in the order met.
+fun jsGroupBy(items : any?, callback : any?, byKey : bool, add : (any?, List<any?>) -> unit) {
+  if (items === jsUndefined or items === null) { jsThrowType(jsToStringPrimitive(items) + " is not iterable") }
+  if (!jsIsCallable(callback)) { jsThrowType(jsShortText(callback) + " is not a function") }
+  val keys : List<any?> = []
+  val groups : List<List<any?>> = []
+  val it = jsGetIterator(items)
+  var k = 0
+  try {
+    while (it.step()) {
+      val v = it.value
+      var key = jsCall(callback, jsUndefined, [v, k])
+      if (byKey) {
+        key = jsToPropertyKey(key)
+      } else if (key is float and (key as float) == 0.0) {
+        key = 0
+      }
+      var at = -1
+      var i = 0
+      while (i < keys.size) {
+        if (byKey ? keys[i] == key : jsSameValueZero(keys[i], key)) {
+          at = i
+          break
+        }
+        i += 1
+      }
+      if (at < 0) {
+        keys.add(key)
+        groups.add([v])
+      } else {
+        groups[at].add(v)
+      }
+      k += 1
     }
+  } catch (e : Throwable) {
+    it.closeAfterThrow()
+    throw e
   }
-  sb.append("\"")
-  return sb.toString()
-}
-
-fun jsJsonValue(v0 : any?, gap : string, indent : string, stack : List<any?>) : string? {
-  var v = v0
-  if (v is JsObject or v is BigInt) {
-    val toJson = jsGet(v, "toJSON")
-    if (toJson is JsFunc) { v = jsCall(toJson, v, [""]) }
+  var g = 0
+  while (g < keys.size) {
+    add(keys[g], groups[g])
+    g += 1
   }
-  if (v is JsPrimitiveObject) { v = (v as JsPrimitiveObject).value }
-  if (v === null) { return "null" }
-  if (v is bool) { return (v as bool) ? "true" : "false" }
-  if (v is string) { return jsJsonQuote(v as string) }
-  if (v is int) { return (v as int).toString() }
-  if (v is float) {
-    val f = v as float
-    return f.isNaN() or f.isInfinite() ? "null" : jsNumberToString(f)
-  }
-  if (v is BigInt) { jsThrowType("Do not know how to serialize a BigInt") }
-  if (!(v is JsObject) or v is JsFunc) { return null }
-  for s in stack {
-    if (s === v) { jsThrowType("Converting circular structure to JSON") }
-  }
-  stack.add(v)
-  val inner = indent + gap
-  val parts : List<string> = []
-  val o = v as JsObject
-  var out = ""
-  if (o is JsArray) {
-    val n = jsToLength(o.getProp("length", o))
-    var i = 0
-    while (i < n) {
-      val s = jsJsonValue(o.getProp(i.toString(), o), gap, inner, stack)
-      parts.add(s ?: "null")
-      i += 1
-    }
-    out = parts.isEmpty() ? "[]" : gap.isEmpty() ? "[" + parts.join(",") + "]" : "[\n" + inner + parts.join(",\n" + inner) + "\n" + indent + "]"
-  } else {
-    for k in o.ownKeys() {
-      if (!(k is string)) { continue }
-      val d = o.getOwn(k)
-      if (d === null or !d!!.enumerable) { continue }
-      val s = jsJsonValue(o.getProp(k, o), gap, inner, stack)
-      if (s !== null) { parts.add(jsJsonQuote(k as string) + (gap.isEmpty() ? ":" : ": ") + s!!) }
-    }
-    out = parts.isEmpty() ? "{}" : gap.isEmpty() ? "{" + parts.join(",") + "}" : "{\n" + inner + parts.join(",\n" + inner) + "\n" + indent + "}"
-  }
-  stack.removeAt(stack.size - 1)
-  return out
 }

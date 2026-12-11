@@ -1,0 +1,517 @@
+// JSnip's runtime: async functions, async generators and for await (ECMA-262 27.6, 27.7, 14.7.5).
+// Each call's body runs on a fiber of its own (__task.generate), as a generator's does, set aside
+// at each await until the promise awaited settles: its reaction, a microtask, resumes it.
+
+// A body on a fiber: started by the first resume, then resumed where it waits, told how by `mode`
+// (0 with a value, 1 by a throw, 2 by a return) and `transfer`.
+class JsCo {
+  var run : (suspend () -> unit)? = null
+  var fiber : any? = null
+  var mode = 0
+  var transfer : any? = jsUndefined
+
+  fun resume(how : int, value : any?) {
+    mode = how
+    transfer = value
+    if (fiber === null) {
+      fiber = __task.generate(run!!)
+    } else {
+      __task.next(fiber)
+    }
+  }
+}
+
+// A call of an async function: its promise, the body run until its first await. What the body
+// gives fulfils the promise; what it throws rejects it.
+fun jsAsyncStart(body : suspend (JsCo) -> any?) : any? {
+  val promise = JsPromise(jsRealm.promiseProto)
+  val cap = JsCapability(promise, null, null)
+  val co = JsCo()
+  co.run = {
+    var result : any? = jsUndefined
+    var threw = false
+    try {
+      result = body(co)
+    } catch (t : Throwable) {
+      result = jsCaught(t)
+      threw = true
+    }
+    co.run = null
+    jsSettleCapability(cap, threw, result)
+  }
+  co.resume(0, jsUndefined)
+  return promise
+}
+
+// await v: the body set aside until v's promise settles, then resumed with its value, or with its
+// reason thrown.
+suspend fun jsAwait(co : JsCo, v : any?) : any? {
+  val p = jsPromiseResolve(jsRealm.promiseCtor, v) as JsPromise
+  jsPerformThen(p, { x : any? ->
+    co.resume(0, x)
+    jsUndefined
+  }, { e : any? ->
+    co.resume(1, e)
+    jsUndefined
+  }, null)
+  __task.yield()
+  val how = co.mode
+  val value = co.transfer
+  co.transfer = jsUndefined
+  if (how == 1) { throw JsThrown(value) }
+  return value
+}
+
+// ---- Async generators ----
+
+// A request of next, throw or return (0, 1, 2), waiting its turn: its promise's capability.
+class JsAGRequest(val kind : int, val value : any?, val cap : JsCapability)
+
+class JsAsyncGen(proto : JsObject?) : JsObject(proto) {
+  val co = JsCo()
+  // 0 suspended at its start, 1 suspended at a yield, 2 executing, 3 draining its queue, 4 completed.
+  var state = 0
+  val queue : List<JsAGRequest> = []
+
+  override view fun className() : string => "AsyncGenerator"
+}
+
+// What a call of an async generator function gives: its generator, waiting at its start.
+fun jsMakeAsyncGenerator(f : any?, body : suspend (JsAsyncGen) -> any?) : JsAsyncGen {
+  val g = JsAsyncGen(jsProtoFrom(f, jsRealm.asyncGeneratorProto))
+  g.co.run = {
+    var result : any? = jsUndefined
+    var threw = false
+    try {
+      result = body(g)
+    } catch (r : JsGenReturn) {
+      result = r.value
+    } catch (t : Throwable) {
+      result = jsCaught(t)
+      threw = true
+    }
+    g.co.run = null
+    g.state = 3
+    jsAGCompleteStep(g, threw, result, true)
+    jsAGDrainQueue(g)
+  }
+  return g
+}
+
+// AsyncGeneratorCompleteStep: the first request answered, with { value, done } or a rejection.
+fun jsAGCompleteStep(g : JsAsyncGen, threw : bool, value : any?, done : bool) {
+  val next = g.queue.removeAt(0)
+  if (threw) {
+    jsSettleCapability(next.cap, true, value)
+  } else {
+    jsSettleCapability(next.cap, false, jsIterResult(value, done))
+  }
+}
+
+// AsyncGeneratorDrainQueue: the generator done, each request waiting answered.
+fun jsAGDrainQueue(g : JsAsyncGen) {
+  while (true) {
+    if (g.queue.isEmpty()) {
+      g.state = 4
+      return
+    }
+    val next = g.queue[0]
+    if (next.kind == 2) {
+      jsAGAwaitReturn(g)
+      return
+    }
+    if (next.kind == 1) {
+      jsAGCompleteStep(g, true, next.value, true)
+    } else {
+      jsAGCompleteStep(g, false, jsUndefined, true)
+    }
+  }
+}
+
+// AsyncGeneratorAwaitReturn: a return(v) of a generator not running: v awaited, then answered.
+fun jsAGAwaitReturn(g : JsAsyncGen) {
+  val next = g.queue[0]
+  var promise : any? = null
+  try {
+    promise = jsPromiseResolve(jsRealm.promiseCtor, next.value)
+  } catch (t : Throwable) {
+    jsAGCompleteStep(g, true, jsCaught(t), true)
+    jsAGDrainQueue(g)
+    return
+  }
+  jsPerformThen(promise as JsPromise, { v : any? ->
+    jsAGCompleteStep(g, false, v, true)
+    jsAGDrainQueue(g)
+    jsUndefined
+  }, { e : any? ->
+    jsAGCompleteStep(g, true, e, true)
+    jsAGDrainQueue(g)
+    jsUndefined
+  }, null)
+}
+
+// AsyncGeneratorResume: run on from where it waits.
+fun jsAGResume(g : JsAsyncGen, kind : int, value : any?) {
+  g.state = 2
+  g.co.resume(kind, value)
+}
+
+// next, throw and return: each a promise, the request queued and the generator resumed if it waits.
+fun jsAGEnqueue(t : any?, kind : int, value : any?, method : string) : any? {
+  val cap = JsCapability(JsPromise(jsRealm.promiseProto), null, null)
+  if (!(t is JsAsyncGen)) {
+    jsSettleCapability(cap, true, jsMakeError(jsRealm.typeErrorProto,
+      "Method [AsyncGenerator].prototype." + method + " called on incompatible receiver " + jsShortText(t)))
+    return cap.promise
+  }
+  val g = t as JsAsyncGen
+  var state = g.state
+  if (kind == 0) {
+    if (state == 4) {
+      jsSettleCapability(cap, false, jsIterResult(jsUndefined, true))
+      return cap.promise
+    }
+    g.queue.add(JsAGRequest(kind, value, cap))
+    if (state == 0 or state == 1) { jsAGResume(g, 0, value) }
+  } else if (kind == 1) {
+    if (state == 0) {
+      g.state = 4
+      g.co.run = null
+      state = 4
+    }
+    if (state == 4) {
+      jsSettleCapability(cap, true, value)
+      return cap.promise
+    }
+    g.queue.add(JsAGRequest(kind, value, cap))
+    if (state == 1) { jsAGResume(g, 1, value) }
+  } else {
+    g.queue.add(JsAGRequest(kind, value, cap))
+    if (state == 0 or state == 4) {
+      g.state = 3
+      g.co.run = null
+      jsAGAwaitReturn(g)
+    } else if (state == 1) {
+      jsAGResume(g, 2, value)
+    }
+  }
+  return cap.promise
+}
+
+// AsyncGeneratorYield of a value already awaited: the first request answered, then on with the
+// next request waiting, or set aside until one comes. How it is resumed is left in co.mode and
+// co.transfer, a return's value awaited (AsyncGeneratorUnwrapYieldResumption; a throw while
+// awaiting it a resumption by throw).
+suspend fun jsAGYieldReceive(g : JsAsyncGen, v : any?) {
+  jsAGCompleteStep(g, false, v, false)
+  if (!g.queue.isEmpty()) {
+    val r = g.queue[0]
+    g.co.mode = r.kind
+    g.co.transfer = r.value
+  } else {
+    g.state = 1
+    __task.yield()
+  }
+  if (g.co.mode == 2) {
+    try {
+      val awaited = jsAwait(g.co, g.co.transfer)
+      g.co.mode = 2
+      g.co.transfer = awaited
+    } catch (t : Throwable) {
+      g.co.mode = 1
+      g.co.transfer = jsCaught(t)
+    }
+  }
+}
+
+// yield v in an async generator: v awaited, given out; what next() sends in, or what throw()
+// throws, or return() ends it with.
+suspend fun jsAsyncGenYield(g : JsAsyncGen, v : any?) : any? {
+  val awaited = jsAwait(g.co, v)
+  jsAGYieldReceive(g, awaited)
+  val how = g.co.mode
+  val value = g.co.transfer
+  g.co.transfer = jsUndefined
+  if (how == 1) { throw JsThrown(value) }
+  if (how == 2) { throw JsGenReturn(value) }
+  return value
+}
+
+// return v in an async generator: v awaited first.
+suspend fun jsAsyncGenReturn(g : JsAsyncGen, v : any?) : any? => jsAwait(g.co, v)
+
+// yield* x in an async generator: x's async iterator (or its iterator, made async) given out in
+// turn, what is sent, thrown or returned passed on to it.
+suspend fun jsAsyncGenYieldStar(g : JsAsyncGen, x : any?, what : string) : any? {
+  val it = jsGetAsyncIterator(x, what)
+  val iterator = it.iterator
+  var how = 0
+  var received : any? = jsUndefined
+  while (true) {
+    var r : any? = null
+    if (how == 0) {
+      r = jsAwait(g.co, jsCall(it.next, iterator, [received]))
+    } else if (how == 1) {
+      val th = jsGetMethod(iterator, "throw")
+      if (th === jsUndefined) {
+        jsAsyncClose(g.co, it)
+        jsThrowType("The iterator does not provide a 'throw' method")
+      }
+      r = jsAwait(g.co, jsCall(th, iterator, [received]))
+    } else {
+      val ret = jsGetMethod(iterator, "return")
+      if (ret === jsUndefined) { throw JsGenReturn(jsAwait(g.co, received)) }
+      r = jsAwait(g.co, jsCall(ret, iterator, [received]))
+    }
+    if (!(r is JsObject)) { jsThrowType("Iterator result " + jsShortText(r) + " is not an object") }
+    if (jsTruthy(jsGet(r, "done"))) {
+      val v = jsGet(r, "value")
+      if (how == 2) { throw JsGenReturn(v) }
+      return v
+    }
+    jsAGYieldReceive(g, jsGet(r, "value"))
+    how = g.co.mode
+    received = g.co.transfer
+    g.co.transfer = jsUndefined
+  }
+}
+
+// ---- Async iteration ----
+
+// GetIterator(v, async): its [Symbol.asyncIterator](), or its iterator made async.
+fun jsGetAsyncIterator(v : any?, what : string? = null) : JsIterRecord {
+  val m = v === jsUndefined or v === null ? jsUndefined : jsGetMethod(v, jsSymAsyncIterator)
+  if (m === jsUndefined) {
+    val sm = v === jsUndefined or v === null ? jsUndefined : jsGetMethod(v, jsSymIterator)
+    if (sm === jsUndefined) { jsThrowType((what ?: jsShortText(v)) + " is not async iterable") }
+    val si = jsCall(sm, v, [])
+    if (!(si is JsObject)) { jsThrowType("Result of the Symbol.iterator method is not an object") }
+    val sync = JsIterRecord(si, jsGet(si, "next"))
+    val o = JsAsyncFromSync(jsRealm.asyncFromSyncIteratorProto, sync)
+    return JsIterRecord(o, jsGet(o, "next"))
+  }
+  val i = jsCall(m, v, [])
+  if (!(i is JsObject)) { jsThrowType("Result of the Symbol.asyncIterator method is not an object") }
+  return JsIterRecord(i, jsGet(i, "next"))
+}
+
+// A for await's step: next() called and awaited; false at the end.
+suspend fun jsAsyncStep(co : JsCo, it : JsIterRecord) : bool {
+  if (it.done) { return false }
+  it.done = true
+  val r = jsAwait(co, jsCall(it.next, it.iterator, []))
+  if (!(r is JsObject)) { jsThrowType("Iterator result " + jsShortText(r) + " is not an object") }
+  if (jsTruthy(jsGet(r, "done"))) { return false }
+  it.value = jsGet(r, "value")
+  it.done = false
+  return true
+}
+
+// AsyncIteratorClose as a loop is left early: return() called and awaited, if it has one.
+suspend fun jsAsyncClose(co : JsCo, it : JsIterRecord) {
+  if (it.done) { return }
+  it.done = true
+  val ret = jsGetMethod(it.iterator, "return")
+  if (ret === jsUndefined) { return }
+  val r = jsAwait(co, jsCall(ret, it.iterator, []))
+  if (!(r is JsObject)) { jsThrowType("Iterator result " + jsShortText(r) + " is not an object") }
+}
+
+// As the loop is left by a throw: return() called and awaited, what it throws passed over.
+suspend fun jsAsyncCloseAfterThrow(co : JsCo, it : JsIterRecord) {
+  if (it.done) { return }
+  it.done = true
+  try {
+    val ret = jsGetMethod(it.iterator, "return")
+    if (ret !== jsUndefined) { jsAwait(co, jsCall(ret, it.iterator, [])) }
+  } catch (t : Throwable) {}
+}
+
+// %AsyncFromSyncIteratorPrototype%'s objects: a sync iterator, its values awaited.
+class JsAsyncFromSync(proto : JsObject?, val sync : JsIterRecord) : JsObject(proto)
+
+// AsyncFromSyncIteratorContinuation: the promise of { value, done } for a sync result, its value
+// awaited; where that rejects, the sync iterator closed (closeOnRejection).
+fun jsAsyncFromSyncContinuation(result : any?, cap : JsCapability, sync : JsIterRecord, closeOnRejection : bool) : any? {
+  var done = false
+  var value : any? = jsUndefined
+  var wrapper : any? = null
+  try {
+    done = jsTruthy(jsGet(result, "done"))
+    value = jsGet(result, "value")
+  } catch (t : Throwable) {
+    jsSettleCapability(cap, true, jsCaught(t))
+    return cap.promise
+  }
+  try {
+    wrapper = jsPromiseResolve(jsRealm.promiseCtor, value)
+  } catch (t : Throwable) {
+    var e = jsCaught(t)
+    if (!done and closeOnRejection) {
+      try {
+        sync.done = false
+        sync.closeAfterThrow()
+      } catch (u : Throwable) {}
+    }
+    jsSettleCapability(cap, true, e)
+    return cap.promise
+  }
+  val onFulfilled = jsBuiltin("", 1, { t, a, n -> jsIterResult(jsArg(a, 0), done) })
+  var onRejected : any? = null
+  if (!done and closeOnRejection) {
+    onRejected = jsBuiltin("", 1, { t, a, n ->
+      sync.done = false
+      sync.closeAfterThrow()
+      jsThrow(jsArg(a, 0))
+    })
+  }
+  jsPerformThen(wrapper as JsPromise, onFulfilled, onRejected, cap)
+  return cap.promise
+}
+
+fun jsInstallAsync(r : JsRealm) {
+  val fnCtor = r.global.getProp("Function", r.global) as JsObject
+  // %AsyncFunction.prototype% and AsyncFunction.
+  val afp = r.asyncFunctionProto
+  afp.defineOwn(jsSymToStringTag, jsDataDesc("AsyncFunction", jsConfigurable))
+  val actor = JsFunc(fnCtor, { t, a, n -> jsMakeFunction(a, 5, n) }, jsKindBuiltinNew)
+  jsFuncProps(actor, "AsyncFunction", 1)
+  actor.defineOwn("prototype", jsDataDesc(afp, 0))
+  afp.defineOwn("constructor", jsDataDesc(actor, jsConfigurable))
+
+  // %AsyncIteratorPrototype%.
+  jsMethod(r.asyncIteratorProto, jsSymAsyncIterator, 0, { t, a, n -> t })
+
+  // %AsyncGeneratorPrototype%, %AsyncGeneratorFunction.prototype% and AsyncGeneratorFunction.
+  val p = r.asyncGeneratorProto
+  jsMethod(p, "next", 1, { t, a, n -> jsAGEnqueue(t, 0, jsArg(a, 0), "next") })
+  jsMethod(p, "return", 1, { t, a, n -> jsAGEnqueue(t, 2, jsArg(a, 0), "return") })
+  jsMethod(p, "throw", 1, { t, a, n -> jsAGEnqueue(t, 1, jsArg(a, 0), "throw") })
+  p.defineOwn(jsSymToStringTag, jsDataDesc("AsyncGenerator", jsConfigurable))
+  val agfp = r.asyncGeneratorFunctionProto
+  agfp.defineOwn("prototype", jsDataDesc(p, jsConfigurable))
+  p.defineOwn("constructor", jsDataDesc(agfp, jsConfigurable))
+  agfp.defineOwn(jsSymToStringTag, jsDataDesc("AsyncGeneratorFunction", jsConfigurable))
+  val gctor = JsFunc(fnCtor, { t, a, n -> jsMakeFunction(a, 6, n) }, jsKindBuiltinNew)
+  jsFuncProps(gctor, "AsyncGeneratorFunction", 1)
+  gctor.defineOwn("prototype", jsDataDesc(agfp, 0))
+  agfp.defineOwn("constructor", jsDataDesc(gctor, jsConfigurable))
+
+  // %AsyncFromSyncIteratorPrototype%.
+  val sp = r.asyncFromSyncIteratorProto
+  jsMethod(sp, "next", 1, { t, a, n ->
+    val o = t as JsAsyncFromSync
+    val cap = JsCapability(JsPromise(jsRealm.promiseProto), null, null)
+    var result : any? = null
+    try {
+      result = jsCall(o.sync.next, o.sync.iterator, a.isEmpty() ? [] : [a[0]])
+      if (!(result is JsObject)) { jsThrowType("Iterator result " + jsShortText(result) + " is not an object") }
+    } catch (e : Throwable) {
+      jsSettleCapability(cap, true, jsCaught(e))
+      return@jsMethod cap.promise
+    }
+    jsAsyncFromSyncContinuation(result, cap, o.sync, true)
+  })
+  jsMethod(sp, "return", 1, { t, a, n ->
+    val o = t as JsAsyncFromSync
+    val cap = JsCapability(JsPromise(jsRealm.promiseProto), null, null)
+    var result : any? = null
+    try {
+      val ret = jsGetMethod(o.sync.iterator, "return")
+      if (ret === jsUndefined) {
+        jsSettleCapability(cap, false, jsIterResult(jsArg(a, 0), true))
+        return@jsMethod cap.promise
+      }
+      result = jsCall(ret, o.sync.iterator, a.isEmpty() ? [] : [a[0]])
+      if (!(result is JsObject)) { jsThrowType("Iterator result " + jsShortText(result) + " is not an object") }
+    } catch (e : Throwable) {
+      jsSettleCapability(cap, true, jsCaught(e))
+      return@jsMethod cap.promise
+    }
+    jsAsyncFromSyncContinuation(result, cap, o.sync, false)
+  })
+  jsMethod(sp, "throw", 1, { t, a, n ->
+    val o = t as JsAsyncFromSync
+    val cap = JsCapability(JsPromise(jsRealm.promiseProto), null, null)
+    var result : any? = null
+    try {
+      val th = jsGetMethod(o.sync.iterator, "throw")
+      if (th === jsUndefined) {
+        // The sync iterator closed, then a TypeError: the protocol was broken.
+        o.sync.done = false
+        o.sync.close()
+        jsThrowType("The iterator does not provide a 'throw' method")
+      }
+      result = jsCall(th, o.sync.iterator, a.isEmpty() ? [] : [a[0]])
+      if (!(result is JsObject)) { jsThrowType("Iterator result " + jsShortText(result) + " is not an object") }
+    } catch (e : Throwable) {
+      jsSettleCapability(cap, true, jsCaught(e))
+      return@jsMethod cap.promise
+    }
+    jsAsyncFromSyncContinuation(result, cap, o.sync, true)
+  })
+}
+
+// Array.fromAsync(items, mapfn, thisArg) (ECMA-262 23.1.2.2): the array of what an async
+// iterable, an iterable or an array-like gives, each value awaited, as an async function makes it.
+fun jsFromAsync(c : any?, items : any?, mapfn : any?, self : any?) : any? {
+  suspend fun body(co : JsCo) : any? {
+    val mapping = mapfn !== jsUndefined
+    if (mapping and !jsIsCallable(mapfn)) { jsThrowType(jsShortText(mapfn) + " is not a function") }
+    var usingAsync : any? = jsUndefined
+    var usingSync : any? = jsUndefined
+    if (items !== jsUndefined and items !== null) {
+      usingAsync = jsGetMethod(items, jsSymAsyncIterator)
+      if (usingAsync === jsUndefined) { usingSync = jsGetMethod(items, jsSymIterator) }
+    }
+    if (usingAsync !== jsUndefined or usingSync !== jsUndefined) {
+      val made : JsObject = jsIsConstructor(c) ? jsConstruct(c as JsFunc, [], c as JsFunc) as JsObject : jsArrayCreate(0)
+      var rec : JsIterRecord? = null
+      if (usingAsync !== jsUndefined) {
+        val i = jsCall(usingAsync, items, [])
+        if (!(i is JsObject)) { jsThrowType("Result of the Symbol.asyncIterator method is not an object") }
+        rec = JsIterRecord(i, jsGet(i, "next"))
+      } else {
+        val si = jsCall(usingSync, items, [])
+        if (!(si is JsObject)) { jsThrowType("Result of the Symbol.iterator method is not an object") }
+        val o = JsAsyncFromSync(jsRealm.asyncFromSyncIteratorProto, JsIterRecord(si, jsGet(si, "next")))
+        rec = JsIterRecord(o, jsGet(o, "next"))
+      }
+      val it = rec!!
+      var k = 0
+      while (true) {
+        if (k >= jsMaxSafe) {
+          val e = JsThrown(jsMakeError(jsRealm.typeErrorProto, "Array too long"))
+          jsAsyncCloseAfterThrow(co, it)
+          throw e
+        }
+        if (!jsAsyncStep(co, it)) {
+          jsASetLength(made, k)
+          return made
+        }
+        try {
+          var v = it.value
+          if (mapping) { v = jsAwait(co, jsCall(mapfn, self, [v, k])) }
+          jsACreate(made, k, v)
+        } catch (e : Throwable) {
+          jsAsyncCloseAfterThrow(co, it)
+          throw e
+        }
+        k += 1
+      }
+    }
+    val like = jsToObject(items)
+    val len = jsLengthOf(like)
+    val made : JsObject = jsIsConstructor(c) ? jsConstruct(c as JsFunc, [len], c as JsFunc) as JsObject : jsArrayCreate(len)
+    var k = 0
+    while (k < len) {
+      var v = jsAwait(co, jsAGet(like, k))
+      if (mapping) { v = jsAwait(co, jsCall(mapfn, self, [v, k])) }
+      jsACreate(made, k, v)
+      k += 1
+    }
+    jsASetLength(made, len)
+    return made
+  }
+  return jsAsyncStart(body)
+}

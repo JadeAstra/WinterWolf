@@ -81,6 +81,8 @@ class JsTExit(val labels : List<string>, val kind : string, val breakTo : string
   var continueUsed = false
   var breakUsed = false
   var iterator : string? = null
+  // How its iterator is closed as the loop is left early (a for await's awaits its return()).
+  var closeCode = ""
 }
 
 class JsTFn(val parent : JsTFn?, val strict : bool, val arrow : bool) {
@@ -105,6 +107,11 @@ class JsTFn(val parent : JsTFn?, val strict : bool, val arrow : bool) {
   var derivedCtor = false
   // In a generator's body: the generator's name, which yield gives to.
   var genCode : string? = null
+  // In an async function's or async generator's body: its JsCo, which await sets aside.
+  var asyncCode : string? = null
+  var asyncGen = false
+  // Its body a suspend function of its own: return is a plain one.
+  var bodyFun = false
   // Where its sloppy direct evals' vars go (a JsEvalVars), if it has any.
   var evalVarsCode : string? = null
   val exits : List<JsTExit> = []
@@ -308,6 +315,8 @@ internal class JsTranslator(val tree : JsProgram, val source : string, val file 
   var counter = 0
   var fn : JsTFn = JsTFn(null, false, false)
   var scope : JsTScope = JsTScope(null, fn)
+  // The resources of the using declarations of the scope being translated: its JsDisposeStack.
+  var usingDs : string? = null
   var line = 1
   var strict = false
   val shapes : Map<string, string> = {:}
@@ -528,8 +537,8 @@ internal class JsTranslator(val tree : JsProgram, val source : string, val file 
     val had = scope.names[id.name, default = null]
     if (had !== null) { return had!! }
     val b = JsTBinding(id.name, kind, fresh("v") + "_" + jsSafeName(id.name), fn)
-    b.tdz = kind == "let" or kind == "const" or kind == "class"
-    b.constant = kind == "const"
+    b.tdz = kind == "let" or kind == "const" or kind == "class" or kind == "using" or kind == "await using"
+    b.constant = kind == "const" or kind == "using" or kind == "await using"
     b.inSwitch = scope.inSwitch
     scope.names[id.name] = b
     if (b.tdz and codeKind == 0 and tree.sourceType != "module" and fn.top and scope.parent === null and
@@ -710,8 +719,60 @@ internal class JsTranslator(val tree : JsProgram, val source : string, val file 
     val saved = pushScope()
     declareLexicals(body, true)
     hoistFunctions(body)
-    statements(body)
+    disposing(usingKind(body)) { statements(body) }
     scope = saved
+  }
+
+  // The using declarations directly in `body`: 0 none, 1 using only, 2 an await using.
+  fun usingKind(body : view List<JsNode>) : int {
+    var k = 0
+    for s in body {
+      if (s is JsVariableDeclaration) {
+        val kind = (s as JsVariableDeclaration).kind
+        if (kind == "await using") { return 2 }
+        if (kind == "using") { k = 1 }
+      }
+    }
+    return k
+  }
+
+  // What `f` emits, its using declarations' resources disposed of however it ends
+  // (DisposeResources): as it ends, as it throws (the error kept, and a SuppressedError where a
+  // disposal throws too), and by a break, continue or return, which dispose of them as they leave
+  // (an exit of its own, so that they do so before the loops outside close their iterators).
+  fun disposing(kind : int, f : () -> unit) {
+    if (kind == 0) {
+      f()
+      return
+    }
+    val ds = fresh("ds")
+    val t = fresh("t")
+    val dispose = kind == 2 ? "jsDisposeAsync(" + fn.asyncCode!! + ", " + ds + ")" : ds + ".dispose()"
+    emit("val " + ds + " = JsDisposeStack()")
+    emit("try {")
+    emit("run {")
+    val e = JsTExit([], "using", "")
+    e.iterator = ds
+    e.closeCode = dispose
+    fn.exits.add(e)
+    val saved = usingDs
+    usingDs = ds
+    f()
+    usingDs = saved
+    fn.exits.removeAt(fn.exits.size - 1)
+    emit("}")
+    emit("} catch (" + t + " : Throwable) {")
+    emit(ds + ".fail(" + t + ")")
+    emit("} finally {")
+    emit(dispose)
+    emit("}")
+  }
+
+  // A using declaration's value, added to the resources of the scope it is in.
+  fun usingValue(kind : string, value : string) : string {
+    if (kind == "using") { return "jsUsing(" + usingDs!! + ", " + value + ")" }
+    if (kind == "await using") { return "jsAwaitUsing(" + usingDs!! + ", " + value + ")" }
+    return value
   }
 
   fun statement(s : JsNode) {
@@ -792,7 +853,7 @@ internal class JsTranslator(val tree : JsProgram, val source : string, val file 
       }
       if (x.id is JsIdentifier) {
         val id = x.id as JsIdentifier
-        val value = named(x.init!!, id.name)
+        val value = usingValue(d.kind, named(x.init!!, id.name))
         emit(d.kind == "var" ? assignName(id, value, false) : initName(id, value))
       } else {
         val t = fresh("j")
@@ -818,7 +879,9 @@ internal class JsTranslator(val tree : JsProgram, val source : string, val file 
     mark(r)
     var value = r.argument === null ? "jsUndefined" : expr(r.argument!!).code
     val closes = closingAll()
-    val ret = fn.genCode !== null ? "return " : "return@" + fn.label + " "
+    val ret = fn.bodyFun ? "return " : "return@" + fn.label + " "
+    // An async generator's return awaits its value.
+    if (fn.asyncGen and r.argument !== null) { value = "jsAsyncGenReturn(" + fn.genCode!! + ", " + value + ")" }
     if (closes.isEmpty()) {
       emit(ret + value)
     } else {
@@ -835,7 +898,7 @@ internal class JsTranslator(val tree : JsProgram, val source : string, val file 
     var i = fn.exits.size - 1
     while (i >= 0) {
       val it = fn.exits[i].iterator
-      if (it !== null) { sb.append(it!!).append(".close(); ") }
+      if (it !== null) { sb.append(fn.exits[i].closeCode).append("; ") }
       i -= 1
     }
     return sb.toString()
@@ -908,6 +971,25 @@ internal class JsTranslator(val tree : JsProgram, val source : string, val file 
   }
 
   fun forStatement(s : JsForStatement, labels : List<string>) {
+    // for (using x = ...; ...): x disposed of as the loop ends; the loop as one with no head.
+    if (s.init is JsVariableDeclaration and ((s.init as JsVariableDeclaration).kind == "using" or (s.init as JsVariableDeclaration).kind == "await using")) {
+      val d = s.init as JsVariableDeclaration
+      mark(s)
+      emit("run {")
+      val saved = pushScope()
+      declareLexicals([d], false)
+      disposing(d.kind == "await using" ? 2 : 1) {
+        variableDeclaration(d)
+        val rest = JsForStatement(null, s.test, s.update, s.body)
+        rest.line = s.line
+        rest.start = s.start
+        rest.end = s.end
+        forStatement(rest, labels)
+      }
+      scope = saved
+      emit("}")
+      return
+    }
     mark(s)
     emit("run {")
     val saved = pushScope()
@@ -1019,7 +1101,7 @@ internal class JsTranslator(val tree : JsProgram, val source : string, val file 
         declareLexicals([d], false)
         for b in scope.names.values { b!!.declEnd = -1 }
         if (id is JsIdentifier) {
-          emit(initName(id as JsIdentifier, value))
+          emit(initName(id as JsIdentifier, usingValue(d.kind, value)))
         } else {
           bindPattern(id, value, true)
         }
@@ -1030,11 +1112,12 @@ internal class JsTranslator(val tree : JsProgram, val source : string, val file 
   }
 
   fun forOfStatement(s : JsForOfStatement, labels : List<string>) {
-    if (s.isAwait) { notYet("for await", s) }
     mark(s)
     val it = fresh("it")
     val e = loopExit(labels)
     e.iterator = it
+    val co = fn.asyncCode
+    e.closeCode = s.isAwait ? "jsAsyncClose(" + co!! + ", " + it + ")" : it + ".close()"
     emit("run {")
     val outer = pushScope()
     // The right is read where the left's let is in its dead zone.
@@ -1043,20 +1126,24 @@ internal class JsTranslator(val tree : JsProgram, val source : string, val file 
       // (Never bound here: every read of them in the right a ReferenceError.)
       for b in scope.names.values { b!!.declEnd = s.end }
     }
-    emit("val " + it + " = jsGetIterator(" + expr(s.right).code + ", " + jsWwString(calleeText(s.right)) + ")")
+    emit("val " + it + " = " + (s.isAwait ? "jsGetAsyncIterator(" : "jsGetIterator(") + expr(s.right).code + ", " + jsWwString(calleeText(s.right)) + ")")
     scope = outer
     emit("try {")
-    emit(e.breakTo + "@ while (" + it + ".step()) {")
+    emit(e.breakTo + "@ while (" + (s.isAwait ? "jsAsyncStep(" + co!! + ", " + it + ")" : it + ".step()") + ") {")
     val saved = pushScope()
     mark(s)
-    forLeft(s.left, it + ".value")
+    // (for (using x of ...): each turn's x disposed of as the turn ends.)
+    val lk = s.left is JsVariableDeclaration ? (s.left as JsVariableDeclaration).kind : ""
     fn.exits.add(e)
-    bodyStatement(s.body)
+    disposing(lk == "await using" ? 2 : lk == "using" ? 1 : 0) {
+      forLeft(s.left, it + ".value")
+      bodyStatement(s.body)
+    }
     fn.exits.removeAt(fn.exits.size - 1)
     scope = saved
     emit("}")
     emit("} catch (" + it + "e : Throwable) {")
-    emit(it + ".closeAfterThrow()")
+    emit(s.isAwait ? "jsAsyncCloseAfterThrow(" + co!! + ", " + it + ")" : it + ".closeAfterThrow()")
     emit("throw " + it + "e")
     emit("}")
     emit("}")
@@ -1095,7 +1182,7 @@ internal class JsTranslator(val tree : JsProgram, val source : string, val file 
     var i = fn.exits.size - 1
     while (i > target) {
       val it = fn.exits[i].iterator
-      if (it !== null) { sb.append(it!!).append(".close(); ") }
+      if (it !== null) { sb.append(fn.exits[i].closeCode).append("; ") }
       i -= 1
     }
     return sb.toString()
@@ -1108,7 +1195,7 @@ internal class JsTranslator(val tree : JsProgram, val source : string, val file 
       val e = fn.exits[i]
       if (s.label === null ? e.kind == "loop" or e.kind == "switch" : s.label!!.name in e.labels) {
         e.breakUsed = true
-        val close = e.iterator === null ? "" : e.iterator!! + ".close(); "
+        val close = e.iterator === null ? "" : e.closeCode + "; "
         emit(closingTo(i) + close + "break@" + e.breakTo)
         return
       }
@@ -1194,14 +1281,16 @@ internal class JsTranslator(val tree : JsProgram, val source : string, val file 
     emit("val " + k + " = " + (chain == "" ? defaultAt.toString() : chain + "{ " + defaultAt.toString() + " }"))
     fn.exits.add(e)
     val body = capture {
-      var j = 0
-      for c in s.cases {
-        if (c.consequent.isNotEmpty()) {
-          emit("if (" + k + " <= " + j.toString() + ") {")
-          statements(c.consequent)
-          emit("}")
+      disposing(usingKind(all)) {
+        var j = 0
+        for c in s.cases {
+          if (c.consequent.isNotEmpty()) {
+            emit("if (" + k + " <= " + j.toString() + ") {")
+            statements(c.consequent)
+            emit("}")
+          }
+          j += 1
         }
-        j += 1
       }
     }
     fn.exits.removeAt(fn.exits.size - 1)
@@ -1408,7 +1497,6 @@ internal class JsTranslator(val tree : JsProgram, val source : string, val file 
   // A function as a JsFunc: its lambda, named with its label.
   fun function(f : JsFunction, name : string) : string {
     val arrow = f.kind == "ArrowFunctionExpression"
-    if (f.isAsync) { notYet("async functions", f) }
     val body = f.body
     val bodyList : view List<JsNode> = body is JsBlockStatement ? (body as JsBlockStatement).body : []
     val strictHere = fn.strict or inHeritage or (body is JsBlockStatement and jsDirectiveStrict(bodyList))
@@ -1443,8 +1531,10 @@ internal class JsTranslator(val tree : JsProgram, val source : string, val file 
   fun functionCode(f : JsFunction, name : string, kind : string, strictHere : bool, home : string? = null, ctorClass : string? = null,
                    derived : bool = false, lambdaOnly : bool = false, textFrom : int = -1) : string {
     val arrow = f.kind == "ArrowFunctionExpression"
-    if (f.isAsync) { notYet("async functions", f) }
-    val kindCode = f.isGenerator ? "jsKindGenerator" : kind
+    val kindCode = f.isGenerator ? (f.isAsync ? "jsKindAsyncGenerator" : "jsKindGenerator") : f.isAsync ? "jsKindAsync" : kind
+    // An async function's whole call, its parameters' binding too, is its promise's: the body a
+    // suspend function, run by jsAsyncStart.
+    val asyncBody = f.isAsync and !f.isGenerator
     val outerFn = fn
     val outerScope = scope
     val outerLine = line
@@ -1493,8 +1583,16 @@ internal class JsTranslator(val tree : JsProgram, val source : string, val file 
     if (!arrow and uses.usesArguments and selfVar === null) { selfVar = fresh("self") }
     // A class's constructor (made by jsMakeClass, not here): itself is the class's variable.
     if (lambdaOnly and ctorClass !== null and selfVar !== null) { selfVar = ctorClass }
+    var asyncFun = ""
     val code = capture {
       mark(f)
+      if (asyncBody) {
+        val c = fresh("co")
+        asyncFun = fresh("f") + "_" + jsSafeName(name)
+        ctx.asyncCode = c
+        ctx.bodyFun = true
+        emit("suspend fun " + asyncFun + "(" + c + " : JsCo) : any? {")
+      }
       if (!strictHere and (jsOwnDirectEval(f.body) or f.params.any { jsOwnDirectEval(it) })) {
         val ev = fresh("ev")
         emit("val " + ev + " = JsEvalVars()")
@@ -1578,18 +1676,23 @@ internal class JsTranslator(val tree : JsProgram, val source : string, val file 
       ctx.inParams = false
       if (f.isExpression) {
         mark(f.body)
-        emit("return@" + ctx.label + " " + expr(f.body).code)
+        emit((asyncBody ? "return " : "return@" + ctx.label + " ") + expr(f.body).code)
       } else {
         if (f.isGenerator) {
           // The body a suspend function of its own, run on the generator's fiber.
           val g = fresh("gen")
           val body = fresh("f") + "_" + jsSafeName(name)
           ctx.genCode = g
-          emit("suspend fun " + body + "(" + g + " : JsGenerator) : any? {")
+          ctx.bodyFun = true
+          if (f.isAsync) {
+            ctx.asyncCode = g + ".co"
+            ctx.asyncGen = true
+          }
+          emit("suspend fun " + body + "(" + g + " : " + (f.isAsync ? "JsAsyncGen" : "JsGenerator") + ") : any? {")
           inner(f, ctx)
           emit("return jsUndefined")
           emit("}")
-          emit("jsMakeGenerator(" + selfVar!! + ", " + body + ")")
+          emit((f.isAsync ? "jsMakeAsyncGenerator(" : "jsMakeGenerator(") + selfVar!! + ", " + body + ")")
         } else if (derived) {
           // A derived constructor's value checked once its body has ended, its finally blocks
           // and iterators' closing included: the body a lambda of its own, returned from.
@@ -1604,8 +1707,12 @@ internal class JsTranslator(val tree : JsProgram, val source : string, val file 
           emit("jsDerivedReturn(" + bf + "(), " + ctx.derivedThis!! + ")")
         } else {
           inner(f, ctx)
-          emit("jsUndefined")
+          emit(asyncBody ? "return jsUndefined" : "jsUndefined")
         }
+      }
+      if (asyncBody) {
+        emit("}")
+        emit("jsAsyncStart(" + asyncFun + ")")
       }
     }
     fn = outerFn
@@ -1641,7 +1748,7 @@ internal class JsTranslator(val tree : JsProgram, val source : string, val file 
     }
     declareLexicals(bodyListOf(f), false)
     hoistFunctions(bodyListOf(f))
-    statements(bodyListOf(f))
+    disposing(usingKind(bodyListOf(f))) { statements(bodyListOf(f)) }
   }
 
   fun bodyListOf(f : JsFunction) : view List<JsNode> => f.body is JsBlockStatement ? (f.body as JsBlockStatement).body : []
@@ -1934,10 +2041,18 @@ internal class JsTranslator(val tree : JsProgram, val source : string, val file 
     }
     if (e is JsChainExpression) { return JsEx(chain((e as JsChainExpression).expression)) }
     if (e is JsMetaProperty) { return JsEx(fn.newTargetCode) }
+    if (e is JsAwaitExpression) {
+      if (fn.asyncCode === null) { notYet("await here", e) }
+      return JsEx("jsAwait(" + fn.asyncCode!! + ", " + expr((e as JsAwaitExpression).argument).code + ")")
+    }
     if (e is JsYieldExpression) {
       val y = e as JsYieldExpression
       if (fn.genCode === null) { notYet("yield here", e) }
       val v = y.argument === null ? "jsUndefined" : expr(y.argument!!).code
+      if (fn.asyncGen) {
+        if (y.delegate) { return JsEx("jsAsyncGenYieldStar(" + fn.genCode!! + ", " + v + ", " + jsWwString(calleeText(y.argument!!)) + ")") }
+        return JsEx("jsAsyncGenYield(" + fn.genCode!! + ", " + v + ")")
+      }
       if (y.delegate) { return JsEx("jsYieldStar(" + fn.genCode!! + ", " + v + ", " + jsWwString(calleeText(y.argument!!)) + ")") }
       return JsEx("jsYield(" + fn.genCode!! + ", " + v + ")")
     }
@@ -2533,6 +2648,13 @@ internal class JsTranslator(val tree : JsProgram, val source : string, val file 
       if (i < t.expressions.size) { parts.add("jsToString(" + expr(t.expressions[i]).code + ")") }
       i += 1
     }
-    return "(" + parts.join(" + ") + ")"
+    // (Joined as JavaScript joins: surrogates kept alone that meet made one character.)
+    var code = parts[0]
+    var k = 1
+    while (k < parts.size) {
+      code = "jsCat(" + code + ", " + parts[k] + ")"
+      k += 1
+    }
+    return code
   }
 }

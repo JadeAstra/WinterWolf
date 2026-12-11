@@ -19,6 +19,8 @@
 //   ww tools/jsnip/run262.ww --ww <exe>         the ww to run them with (this one's by default)
 //   ww tools/jsnip/run262.ww --report <file>    every failure written there, a line each
 //   ww tools/jsnip/run262.ww --work <folder>    where the files and the cache go (scratch/run262)
+//   ww tools/jsnip/run262.ww --dir <a,b>        test262's folders under test/ to run (language);
+//                                               built-ins/Array and the like for J3's steps
 //
 // test262 is in tests/remote (fetched by tools/tests/fetch.ww).
 
@@ -34,6 +36,7 @@ val ww = option("--ww") ?: Process.currentCommand()[0]
 val reportAt = option("--report")
 val work = FilePath(option("--work") ?: "scratch/run262")
 val root = FilePath("tests/remote/test262")
+val dirs = (option("--dir") ?: "language").split(",").map { it.trim() }.filter { !it.isEmpty() }
 
 // ---- The tests ----
 
@@ -41,7 +44,8 @@ fun metaOf(source : string) : string {
   val from = source.indexOf("/*---")
   if (from < 0) { return "" }
   val to = source.indexOf("---*/", from)
-  return to < 0 ? "" : source[from + 5 ..< to]
+  // (A test of line terminators may have CR or CR LF line ends.)
+  return to < 0 ? "" : source[from + 5 ..< to].replace("\r\n", "\n").replace("\r", "\n")
 }
 
 // A front matter's list `key: [a, b]`, or written as a block of `- a` lines.
@@ -79,32 +83,41 @@ fun wordIn(meta : string, key : string) : string {
 class Test(val rel : string, val source : string, val flags : List<string>, val includes : List<string>, val phase : string, val type : string,
            val features : List<string>)
 
-// The features of later parts: J3's built-ins and async, J4's modules and imports.
+// The features of later parts: J3's built-ins and async, J4's modules and imports. J3's steps take
+// theirs out of this list as each is made (`made`).
+val made : Set<string> = Set(["async-functions", "async-iteration", "Symbol.asyncIterator", "Promise", "promise-with-resolvers",
+                               "AggregateError", "Map", "Set", "WeakMap", "WeakSet", "WeakRef", "FinalizationRegistry",
+                               "Proxy", "Reflect", "Reflect.construct", "Array.fromAsync", "iterator-helpers",
+                               "explicit-resource-management", "iterator-sequencing"])
 val laterFeatures : Map<string, string> = {:}
 for f in ["async-functions", "async-iteration", "Symbol.asyncIterator", "Promise", "promise-with-resolvers", "Proxy", "Reflect",
           "Reflect.construct", "Map", "Set", "WeakMap", "WeakSet", "WeakRef", "FinalizationRegistry", "TypedArray", "ArrayBuffer",
           "DataView", "SharedArrayBuffer", "Atomics", "resizable-arraybuffer", "immutable-arraybuffer", "cross-realm",
           "AggregateError", "regexp-dotall", "regexp-lookbehind", "regexp-named-groups", "regexp-unicode-property-escapes",
           "regexp-match-indices", "regexp-v-flag", "regexp-modifiers", "regexp-duplicate-named-groups", "IsHTMLDDA", "host-gc-required",
-          "Array.fromAsync", "iterator-helpers"] {
-  laterFeatures[f] = "J3"
+          "Array.fromAsync", "iterator-helpers", "explicit-resource-management", "iterator-sequencing"] {
+  if (!(f in made)) { laterFeatures[f] = "J3" }
 }
 for f in ["dynamic-import", "top-level-await", "import.meta", "import-attributes", "json-modules", "import-text", "import-bytes",
           "export-star-as-namespace-from-module", "arbitrary-module-namespace-names"] {
   laterFeatures[f] = "J4"
 }
 for f in ["decorators", "tail-call-optimization", "import-defer", "source-phase-imports", "source-phase-imports-module-source",
-          "explicit-resource-management", "caller"] {
+          "caller", "error-stack-accessor", "Math.sumPrecise", "await-dictionary"] {
   laterFeatures[f] = "not in the plan"
+}
+// Newer than Node 26, JSnip's measure: Iterator.zip and zipKeyed, chunks and windows, includes, join.
+for f in ["joint-iteration", "iterator-chunking", "iterator-includes", "Iterator.prototype.join"] {
+  laterFeatures[f] = "newer than Node 26"
 }
 
 // What a failure says it wanted, where that is a later part's: its name, or "".
 fun laterWant(why : string) : string {
-  for (w in ["async functions", "with", "regular expressions", "ImportExpression"]) {
+  for (w in ["with", "regular expressions", "ImportExpression"]) {
     if (why.contains(w + " is not yet in JSnip")) { return w == "with" ? "with (Annex B's part)" : w == "ImportExpression" ? "import() (J4)" : w + " (J3)" }
   }
-  for (g in ["RegExp", "Map", "Set", "WeakMap", "WeakSet", "WeakRef", "Date", "Promise", "Proxy", "Reflect", "ArrayBuffer", "DataView",
-             "SharedArrayBuffer", "AggregateError", "SuppressedError", "Int8Array", "Uint8Array", "Uint8ClampedArray", "Int16Array",
+  for (g in ["RegExp", "Map", "Set", "WeakMap", "WeakSet", "WeakRef", "Date", "Proxy", "Reflect", "ArrayBuffer", "DataView",
+             "SharedArrayBuffer", "SuppressedError", "Int8Array", "Uint8Array", "Uint8ClampedArray", "Int16Array",
              "Uint16Array", "Int32Array", "Uint32Array", "Float16Array", "Float32Array", "Float64Array", "BigInt64Array", "BigUint64Array"]) {
     if (why.contains("ReferenceError: " + g + " is not defined")) { return "J3 global " + g }
   }
@@ -132,7 +145,7 @@ fun gather(dir : FilePath) {
     }
   }
 }
-gather(FilePath(root, "test/language"))
+for d in dirs { gather(FilePath(root, "test/" + d)) }
 
 val harness : Map<string, string> = {:}
 fun harnessText(name : string) : string {
@@ -158,10 +171,6 @@ for t in tests {
     apart["module (J4)"] = apart["module (J4)", default = 0] + 1
     continue
   }
-  if ("async" in t.flags) {
-    apart["async (J3)"] = apart["async (J3)", default = 0] + 1
-    continue
-  }
   // The host's $262.evalScript (a second script in the realm, as a page's scripts are) comes
   // with J4's host functions; $262.createRealm's tests are cross-realm's, J3's, already.
   if (t.source.contains("$262.evalScript")) {
@@ -183,7 +192,9 @@ fun textOf(r : Run) : string {
   if ("raw" in t.flags) { return t.source }
   val sb = StringBuilder()
   if (r.mode == "strict") { sb.append("\"use strict\";\n") }
-  for h in ["assert.js", "sta.js"] + t.includes {
+  // The host's print, which an async test's $DONE says how it ended with.
+  if ("async" in t.flags) { sb.append("var print = function (s) { console.log(String(s)); };\n") }
+  for h in ["assert.js", "sta.js"] + ("async" in t.flags ? ["doneprintHandle.js"] : []) + t.includes {
     sb.append(harnessText(h)).append("\n")
   }
   sb.append(t.source)
@@ -193,7 +204,7 @@ fun textOf(r : Run) : string {
 work.mkdir()
 val cache = FilePath(work, "cache")
 cache.mkdir()
-val environment : Map<string, string?> = {"WW_CACHE": cache.toString()}
+val environment : Map<string, string?> = {"WW_CACHE": cache.toString(), "JSNIP_UNHANDLED_REJECTIONS": "none"}
 
 // A run's files: its own names (a file just written may still be held a moment, by a scanner
 // reading it), gone once it is judged.
@@ -227,6 +238,10 @@ fun judge(r : Run, code : int) {
     if (!err.contains("Uncaught " + t.type)) { why = "not " + t.type + ": " + firstLine(err, out) }
   } else if (code != 0) {
     why = firstLine(err, out)
+  } else if ("async" in t.flags and !out.contains("Test262:AsyncTestComplete")) {
+    // An async test says how it ended: Test262:AsyncTestComplete, or the failure.
+    val at = out.indexOf("Test262:AsyncTestFailure:")
+    why = at >= 0 ? out[at..].split("\n")[0].trim() : "did not complete: " + firstLine(err, out)
   }
   val want = why == "" ? "" : laterWant(why)
   if (want != "") {
@@ -309,7 +324,7 @@ for g in ranIn.keys.sorted() {
 }
 var wantedRuns = 0
 for k in wanted.keys { wantedRuns += wanted[k, default = 0] }
-println("test262 language/: ${passed} of ${runs.size - wantedRuns} runs passed (${tests.size} files), ${(clock() - started).toInt()} s")
+println("test262 ${dirs.join(", ")}: ${passed} of ${runs.size - wantedRuns} runs passed (${tests.size} files), ${(clock() - started).toInt()} s")
 for k in apart.keys.sorted() { println("  apart: ${k}: ${apart[k, default = 0]} files") }
 for k in wanted.keys.sorted() { println("  apart, wanting ${k}: ${wanted[k, default = 0]} runs") }
 var shown = 0

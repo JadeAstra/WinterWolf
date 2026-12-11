@@ -37,6 +37,8 @@ val jsSafe = 9007199254740992
 class JsSymbol(val description : string?) {
   // Registered by Symbol.for, under this key.
   var registeredAs : string? = null
+  // The weak collections' entries it is a key of (Collections.ww).
+  var weak : Map<any, any?>? = null
   override fun toString() : string => "Symbol(" + (description ?: "") + ")"
 }
 
@@ -53,6 +55,8 @@ val jsSymMatchAll = JsSymbol("Symbol.matchAll")
 val jsSymReplace = JsSymbol("Symbol.replace")
 val jsSymSearch = JsSymbol("Symbol.search")
 val jsSymSplit = JsSymbol("Symbol.split")
+val jsSymDispose = JsSymbol("Symbol.dispose")
+val jsSymAsyncDispose = JsSymbol("Symbol.asyncDispose")
 
 // ---- Property attributes ----
 
@@ -357,6 +361,9 @@ class JsObject(proto : JsObject?) {
     return true
   }
 
+  // [[IsExtensible]].
+  fun isExtensible() : bool => extensible
+
   // [[GetPrototypeOf]], [[SetPrototypeOf]].
   fun getProto() : JsObject? => proto
   fun setProto(p : JsObject?) : bool {
@@ -479,24 +486,32 @@ fun jsOrderKeys(keys : view List<any>, indexes : List<any>?) : List<any> {
   return out
 }
 
+// Object.prototype: an immutable prototype exotic object, whose prototype stays null.
+class JsImmutableProto(proto : JsObject?) : JsObject(proto) {
+  override fun setProto(p : JsObject?) : bool => p === proto
+}
+
 // ---- Arrays ----
 
-// An array: its elements in a list, a hole where there is none; `length` the list's size.
+// An array: its elements in a list, a hole where there is none, and past the list `tail` holes
+// more, so that an array may be as long as 2^32 - 1 with few elements (a.length = 4294967295);
+// its length is items.size + tail. An element that is not plain (an accessor, read-only), or
+// one far past the list, is kept as a property, a hole in the list where it falls in it.
 class JsArray(proto : JsObject?, items : List<any?>) : JsObject(proto) {
   var items : List<any?> = items
+  var tail = 0
   var lengthWritable = true
 
   override view fun className() : string => "Array"
 
+  fun length() : int => items.size + tail
+
   override fun getOwn(key : any) : JsDesc? {
-    if (key == "length") { return jsDataDesc(items.size, lengthWritable ? jsWritable : 0) }
+    if (key == "length") { return jsDataDesc(length(), lengthWritable ? jsWritable : 0) }
     val i = jsArrayIndex(key)
-    if (i >= 0) {
-      if (i < items.size) {
-        val v = items[i]
-        if (v !== jsHole) { return jsDataDesc(v, jsPlain) }
-      }
-      return super.getOwn(key)
+    if (i >= 0 and i < items.size) {
+      val v = items[i]
+      if (v !== jsHole) { return jsDataDesc(v, jsPlain) }
     }
     return super.getOwn(key)
   }
@@ -510,7 +525,7 @@ class JsArray(proto : JsObject?, items : List<any?>) : JsObject(proto) {
 
   override fun getProp(key : any, receiver : any?) : any? {
     if (key is string) {
-      if (key == "length") { return items.size }
+      if (key == "length") { return length() }
       val i = jsArrayIndex(key)
       if (i >= 0 and i < items.size) {
         val v = items[i]
@@ -531,7 +546,8 @@ class JsArray(proto : JsObject?, items : List<any?>) : JsObject(proto) {
 
   override fun setProp(key : any, value : any?, receiver : any?) : bool {
     if (receiver === this and key is string) {
-      if (key == "length") { return setLength(value) }
+      // A read-only length refuses even its own value (OrdinarySet looks before it converts).
+      if (key == "length") { return lengthWritable and setLength(value) }
       val i = jsArrayIndex(key)
       if (i >= 0 and i < items.size and items[i] !== jsHole) {
         items[i] = value
@@ -547,41 +563,54 @@ class JsArray(proto : JsObject?, items : List<any?>) : JsObject(proto) {
       items[i] = value
       return true
     }
-    if (i == items.size and extensible and lengthWritable and !jsIndexedProtos(proto)) {
+    if (i == items.size and tail == 0 and extensible and lengthWritable and !jsIndexedProtos(proto)) {
       items.add(value)
       return true
     }
     return setProp(i.toString(), value, this)
   }
 
+  // a.length = v (ArraySetLength): v made a number twice, as the standard has it.
   fun setLength(value : any?) : bool {
     val n = jsToArrayLength(value)
-    if (n == items.size) { return true }
+    if (n == length()) { return true }
     if (!lengthWritable) { return false }
-    jsResize(this, n)
-    return true
+    return jsResize(this, n)
+  }
+
+  // The list made long enough to hold index `i`, the length growing to i + 1 if it was less.
+  fun place(i : int) {
+    val newLength = Math.max(length(), i + 1)
+    while (items.size <= i) { items.add(jsHole) }
+    tail = newLength - items.size
   }
 
   override fun defineOwn(key : any, d : JsDesc) : bool {
     if (key == "length") {
+      if (!d.hasValue) {
+        if (d.isAccessor()) { return false }
+        if (d.hasConfigurable and d.configurable) { return false }
+        if (d.hasEnumerable and d.enumerable) { return false }
+        if (d.hasWritable and d.writable and !lengthWritable) { return false }
+        if (d.hasWritable) { lengthWritable = d.writable }
+        return true
+      }
+      val n = jsToArrayLength(d.value)
       if (d.isAccessor()) { return false }
       if (d.hasConfigurable and d.configurable) { return false }
       if (d.hasEnumerable and d.enumerable) { return false }
-      if (d.hasValue) {
-        val n = jsToArrayLength(d.value)
-        if (n != items.size) {
-          if (!lengthWritable) { return false }
-          jsResize(this, n)
-        }
+      if (d.hasWritable and d.writable and !lengthWritable) { return false }
+      var ok = true
+      if (n != length()) {
+        if (!lengthWritable) { return false }
+        ok = jsResize(this, n)
       }
-      if (d.hasWritable) {
-        if (d.writable and !lengthWritable) { return false }
-        lengthWritable = d.writable
-      }
-      return true
+      if (d.hasWritable and !d.writable) { lengthWritable = false }
+      return ok
     }
     val i = jsArrayIndex(key)
     if (i >= 0) {
+      val len = length()
       // A plain element stays in the list; any other is kept as a property, a hole in the list.
       val plain = !d.isAccessor() and (!d.hasWritable or d.writable) and (!d.hasEnumerable or d.enumerable) and
                   (!d.hasConfigurable or d.configurable)
@@ -596,24 +625,23 @@ class JsArray(proto : JsObject?, items : List<any?>) : JsObject(proto) {
         super.addOwn(key, had, jsPlain)
         return super.defineOwn(key, d)
       }
-      if (i >= items.size and !lengthWritable) { return false }
       if (super.hasOwn(key)) { return super.defineOwn(key, d) }
+      if (i >= len and !lengthWritable) { return false }
       if (!extensible) { return false }
+      val near = i < items.size + 1000000
       val complete = d.hasValue and d.hasWritable and d.hasEnumerable and d.hasConfigurable
-      if (plain and complete and i < items.size + 1000000) {
-        while (items.size <= i) { items.add(jsHole) }
+      if (plain and complete and near) {
+        place(i)
         items[i] = d.value
         return true
       }
-      if (i >= items.size) {
-        // The length grows past it: holes up to it, kept in the list as far as can be.
-        if (i < items.size + 1000000) {
-          while (items.size <= i) { items.add(jsHole) }
-        } else {
-          jsThrowRange("Invalid array length")
-        }
+      if (!super.defineOwn(key, d)) { return false }
+      if (near) {
+        place(i)
+      } else if (i >= len) {
+        tail = i + 1 - items.size
       }
-      return super.defineOwn(key, d)
+      return true
     }
     return super.defineOwn(key, d)
   }
@@ -628,36 +656,40 @@ class JsArray(proto : JsObject?, items : List<any?>) : JsObject(proto) {
     return super.deleteOwn(key)
   }
 
+  // The indexes kept as properties, rising.
+  fun propertyIndexes() : List<int> {
+    val out : List<int> = []
+    for k in shape.keys {
+      val i = jsArrayIndex(k)
+      if (i >= 0) { out.add(i) }
+    }
+    out.sort()
+    return out
+  }
+
   override fun ownKeys() : List<any> {
-    val idx : List<any> = []
-    val extra : List<int> = []
+    val ints : List<int> = []
     var i = 0
     val n = items.size
     while (i < n) {
-      if (items[i] !== jsHole) { idx.add(i.toString()) } else if (super.hasOwn(i.toString())) { extra.add(i) }
+      if (items[i] !== jsHole) { ints.add(i) }
       i += 1
     }
-    if (extra.isNotEmpty()) {
-      // Elements kept as properties go among the others, by number.
-      val all : List<int> = []
-      for k in idx { all.add((k as string).toInt()) }
-      all.addAll(extra)
-      all.sort()
-      idx.clear()
-      for k in all { idx.add(k.toString()) }
+    val kept = propertyIndexes()
+    if (kept.isNotEmpty()) {
+      ints.addAll(kept)
+      ints.sort()
     }
-    val rest = jsOrderKeys(shape.keys, null)
     val out : List<any> = []
-    out.addAll(idx)
-    for k in rest {
-      val at = jsArrayIndex(k)
-      if (at >= 0 and at < n) { continue }
-      out.add(k)
+    for k in ints { out.add(k.toString()) }
+    // length after the indexes: it is the first string key an array is made with.
+    out.add("length")
+    for k in shape.keys {
+      if (k is string and jsArrayIndex(k) < 0) { out.add(k) }
     }
-    // length after the indexes, as V8 gives it.
-    var put = 0
-    while (put < out.size and out[put] is string and jsArrayIndex(out[put]) >= 0) { put += 1 }
-    out.add(put, "length")
+    for k in shape.keys {
+      if (k is JsSymbol) { out.add(k) }
+    }
     return out
   }
 }
@@ -679,26 +711,47 @@ fun jsIndexedProtos(p : JsObject?) : bool {
   return false
 }
 
-// An array made shorter or longer: what is cut away goes, kept elements past it too.
-fun jsResize(a : JsArray, n : int) {
-  if (n < a.items.size) {
-    while (a.items.size > n) { a.items.removeAt(a.items.size - 1) }
-    val gone : List<any> = []
-    for k in a.shape.keys {
-      val i = jsArrayIndex(k)
-      if (i >= n) { gone.add(k) }
+// An array made shorter or longer (ArraySetLength). Made shorter, its elements past the new
+// length go, from the last; one that cannot be deleted (kept as a property, not configurable)
+// stops it there, the length one past it, and false is given.
+fun jsResize(a : JsArray, n : int) : bool {
+  val len = a.length()
+  if (n >= len) {
+    if (n - a.items.size <= 1000000) {
+      while (a.items.size < n) { a.items.add(jsHole) }
+      a.tail = 0
+    } else {
+      a.tail = n - a.items.size
     }
-    for k in gone { a.deleteOwn(k) }
-    return
+    return true
   }
-  if (n - a.items.size > 50000000) { jsThrowRange("Invalid array length") }
-  while (a.items.size < n) { a.items.add(jsHole) }
+  var to = n
+  var ok = true
+  val kept = a.propertyIndexes()
+  var k = kept.size - 1
+  while (k >= 0 and kept[k] >= n) {
+    if (!a.deleteOwn(kept[k].toString())) {
+      to = kept[k] + 1
+      ok = false
+      break
+    }
+    k -= 1
+  }
+  if (a.items.size > to) {
+    a.items.removeRange(to, a.items.size)
+    a.tail = 0
+  } else {
+    a.tail = to - a.items.size
+  }
+  return ok
 }
 
+// A length given to an array: ToUint32, then ToNumber (each converting the value, as the
+// standard's ArraySetLength does), which must agree.
 fun jsToArrayLength(value : any?) : int {
+  val n = jsToUint32(value)
   val num = jsToNumber(value)
-  val n = jsToUint32(num)
-  if (!jsSameNumber(jsToNumber(n), num)) { jsThrowRange("Invalid array length") }
+  if (jsToFloat(num) != n.toFloat()) { jsThrowRange("Invalid array length") }
   return n
 }
 
@@ -716,6 +769,8 @@ val jsKindBuiltinNew = 3 // a built-in constructor (Error, Array): makes its own
 val jsKindClass = 4      // a class's constructor: constructed only
 val jsKindDerived = 5    // a derived class's constructor
 val jsKindGenerator = 6  // function* (called only; its prototype the generators')
+val jsKindAsync = 7      // async function, async arrow or method: called only, no prototype
+val jsKindAsyncGenerator = 8  // async function* (called only; its prototype the async generators')
 
 // A script's text, which its functions' toString give their parts of.
 class JsSource(val text : string)

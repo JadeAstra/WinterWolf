@@ -1,0 +1,162 @@
+// JSnip's runtime: the host's timers and queueMicrotask, as Node gives them, on ww's event loop.
+// A callback's uncaught error ends the program as an uncaught error of the script's does.
+
+// What setTimeout and setInterval give: the timer, which clearTimeout and clearInterval take (or
+// its number, which [Symbol.toPrimitive] gives).
+class JsTimeout(proto : JsObject?) : JsObject(proto) {
+  var timer : Timer? = null
+  var id = 0
+  var repeat = false
+  var ms = 1
+  var callback : any? = null
+  var args : List<any?> = []
+  var done = false
+
+  override view fun className() : string => "Timeout"
+
+  fun start() {
+    val me = this
+    if (repeat) {
+      timer = EventLoop.every(ms.milliseconds) { me.fire() }
+    } else {
+      timer = EventLoop.after(ms.milliseconds) { me.fire() }
+    }
+  }
+
+  fun fire() {
+    if (done) { return }
+    if (!repeat) {
+      done = true
+      jsRealm.timers.remove(id)
+    }
+    try {
+      jsCall(callback, this, args)
+    } catch (t : Throwable) {
+      jsReportUncaught(jsCaught(t))
+    }
+  }
+
+  fun cancel() {
+    if (done) { return }
+    done = true
+    jsRealm.timers.remove(id)
+    timer?.cancel()
+  }
+}
+
+fun jsCallbackArg(v : any?) : any? {
+  if (!jsIsCallable(v)) {
+    val e = jsMakeError(jsRealm.typeErrorProto, "The \"callback\" argument must be of type function. Received " + jsReceivedText(v))
+    e.addOwn("code", "ERR_INVALID_ARG_TYPE", jsWritable | jsConfigurable | jsEnumerable)
+    jsThrow(e)
+  }
+  return v
+}
+
+// How Node's messages describe a value it was given.
+fun jsReceivedText(v : any?) : string {
+  if (v === jsUndefined) { return "undefined" }
+  if (v === null) { return "null" }
+  if (v is JsFunc) { return "function " + jsFuncName(v as JsFunc) }
+  if (v is JsObject) { return "an instance of " + (jsConstructorName(v as JsObject) ?: "Object") }
+  if (v is string) {
+    var s = v as string
+    if (s.size > 28) { s = s[0..<25] + "..." }
+    return "type string ('" + s + "')"
+  }
+  return "type " + jsTypeof(v) + " (" + jsInspect(v) + ")"
+}
+
+fun jsMakeTimeout(a : List<any?>, repeat : bool) : JsTimeout {
+  val cb = jsCallbackArg(jsArg(a, 0))
+  val d = jsToFloat(jsToNumber(jsArg(a, 1)))
+  val t = JsTimeout(jsRealm.timeoutProto)
+  t.ms = d >= 1.0 and d <= 2147483647.0 ? d.floor().toInt() : 1
+  t.repeat = repeat
+  t.callback = cb
+  var i = 2
+  while (i < a.size) {
+    t.args.add(a[i])
+    i += 1
+  }
+  jsRealm.timerCount += 1
+  t.id = jsRealm.timerCount
+  jsRealm.timers[t.id] = t
+  t.start()
+  return t
+}
+
+fun jsClearTimer(v : any?) {
+  if (v is JsTimeout) {
+    (v as JsTimeout).cancel()
+  } else if (v is int or v is float or v is string) {
+    val n = jsToNumber(v)
+    val k = jsToFloat(n)
+    if (k == k.floor() and k >= 0.0 and k < 2147483648.0) {
+      val t = jsRealm.timers[k.toInt(), default = null]
+      if (t !== null) { t!!.cancel() }
+    }
+  }
+}
+
+fun jsInstallTimers(r : JsRealm) {
+  val g = r.global
+  val p = r.timeoutProto
+  jsMethod(g, "setTimeout", 2, { t, a, n -> jsMakeTimeout(a, false) })
+  jsMethod(g, "setInterval", 2, { t, a, n -> jsMakeTimeout(a, true) })
+  jsMethod(g, "clearTimeout", 1, { t, a, n ->
+    jsClearTimer(jsArg(a, 0))
+    jsUndefined
+  })
+  jsMethod(g, "clearInterval", 1, { t, a, n ->
+    jsClearTimer(jsArg(a, 0))
+    jsUndefined
+  })
+  jsMethod(g, "setImmediate", 1, { t, a, n ->
+    val cb = jsCallbackArg(jsArg(a, 0))
+    val args = a.size > 1 ? a[1..] : []
+    val im = JsObject(jsRealm.immediateProto)
+    EventLoop.post {
+      if (!jsRealm.cleared.contains(im)) {
+        try {
+          jsCall(cb, im, args)
+        } catch (e : Throwable) {
+          jsReportUncaught(jsCaught(e))
+        }
+      }
+    }
+    im
+  })
+  jsMethod(g, "clearImmediate", 1, { t, a, n ->
+    val v = jsArg(a, 0)
+    if (v is JsObject) { jsRealm.cleared.add(v as JsObject) }
+    jsUndefined
+  })
+  jsMethod(g, "queueMicrotask", 1, { t, a, n ->
+    val cb = jsCallbackArg(jsArg(a, 0))
+    EventLoop.microtask {
+      try {
+        jsCall(cb, jsUndefined, [])
+      } catch (e : Throwable) {
+        jsReportUncaught(jsCaught(e))
+      }
+    }
+    jsUndefined
+  })
+  jsMethod(p, "ref", 0, { t, a, n -> t })
+  jsMethod(p, "unref", 0, { t, a, n -> t })
+  jsMethod(p, "hasRef", 0, { t, a, n -> true })
+  jsMethod(p, "close", 0, { t, a, n ->
+    if (t is JsTimeout) { (t as JsTimeout).cancel() }
+    t
+  })
+  jsMethod(p, "refresh", 0, { t, a, n ->
+    if (t is JsTimeout and !(t as JsTimeout).done) {
+      val tm = t as JsTimeout
+      tm.timer?.cancel()
+      tm.start()
+    }
+    t
+  })
+  jsMethod(p, jsSymToPrimitive, 0, { t, a, n -> t is JsTimeout ? (t as JsTimeout).id : jsNaN })
+}

@@ -331,16 +331,38 @@ fun jsUnitString(s : string, i : int) : string => s.utf16Slice(i, i + 1)
 
 fun jsMixError() : nothing { jsThrowType("Cannot mix BigInt and other types, use explicit conversions") }
 
+// Two strings joined as JavaScript joins them: a high surrogate kept alone at the end of the one
+// and a low one at the start of the other become the pair's one character, so that
+// "\uD83D" + "\uDE00" is "\u{1F600}" (string.utf16Join; looked for only where the first ends in one).
+fun jsCat(a : string, b : string) : string {
+  if (a.size > 0 and b.size > 0 and a[a.size - 1].isKeptSurrogate()) { return a.utf16Join(b) }
+  return a + b
+}
+
+// A string built of pieces (a join, a repeat, a padding): any surrogates kept alone that came to
+// meet made pairs.
+fun jsMeetSurrogates(s : string) : string {
+  if (!jsHasKeptSurrogate(s)) { return s }
+  val units : List<int> = []
+  var i = 0
+  val n = s.utf16Size
+  while (i < n) {
+    units.add(s.utf16UnitAt(i))
+    i += 1
+  }
+  return stringFromUtf16(units)
+}
+
 fun jsAdd(a : any?, b : any?) : any? {
   if (a is int and b is int) {
     val r = (a as int) + (b as int)
     return r > jsSafe or r < -jsSafe ? r.toFloat() : r
   }
   if ((a is int or a is float) and (b is int or b is float)) { return jsNum(jsToFloat(a) + jsToFloat(b)) }
-  if (a is string and b is string) { return (a as string) + (b as string) }
+  if (a is string and b is string) { return jsCat(a as string, b as string) }
   val pa = jsToPrimitive(a)
   val pb = jsToPrimitive(b)
-  if (pa is string or pb is string) { return jsToString(pa) + jsToString(pb) }
+  if (pa is string or pb is string) { return jsCat(jsToString(pa), jsToString(pb)) }
   val na = jsToNumeric(pa)
   val nb = jsToNumeric(pb)
   if (na is BigInt or nb is BigInt) {
@@ -766,16 +788,23 @@ fun jsSet(o : any?, key : any, v : any?, strict : bool) : any? {
   if (o === jsUndefined or o === null) {
     jsThrowType("Cannot set properties of " + jsToStringPrimitive(o) + " (setting '" + jsKeyText(key) + "')")
   }
-  val ok = jsProtoOfPrimitive(o, key).setProp(key, v, o)
-  if (strict and !ok) { jsFailedSet(null, key) }
-  if (strict and ok and !(o is JsObject)) {
-    jsThrowType("Cannot create property '" + jsKeyText(key) + "' on " + jsTypeof(o) + " '" + jsToStringPrimitive(o) + "'")
+  val base = jsProtoOfPrimitive(o, key)
+  if (!base.setProp(key, v, o) and strict) {
+    // (A property not there, or one that may be written: refused as the primitive has none.)
+    val d = jsFindProperty(base, key)
+    if (d === null or (!d!!.isAccessor() and d!!.writable)) {
+      jsThrowType("Cannot create property '" + jsKeyText(key) + "' on " + jsTypeof(o) + " '" + jsToStringPrimitive(o) + "'")
+    }
+    if (!d!!.isAccessor()) {
+      jsThrowType("Cannot assign to read only property '" + jsKeyText(key) + "' of " + jsTypeof(o) + " '" + jsToStringPrimitive(o) + "'")
+    }
+    jsFailedSet(null, key)
   }
   return v
 }
 
 fun jsFailedSet(o : JsObject?, key : any) : nothing {
-  if (o !== null and !o!!.hasProp(key) and !o!!.extensible) {
+  if (o !== null and !o!!.hasProp(key) and !o!!.isExtensible()) {
     jsThrowType("Cannot add property " + jsKeyText(key) + ", object is not extensible")
   }
   if (o !== null) {
@@ -791,6 +820,10 @@ fun jsFailedSet(o : JsObject?, key : any) : nothing {
 // What a function's toString gives: its text in the script, or for a built-in or bound one
 // "function name() { [native code] }".
 fun jsFuncText(f : JsFunc) : string {
+  if (f is JsProxyFunc) {
+    val target = (f as JsProxyFunc).parts.target
+    return target is JsFunc ? jsFuncText(target as JsFunc) : "function () { [native code] }"
+  }
   if (f.source !== null) { return f.source!!.text[f.sourceStart..<f.sourceEnd] }
   return "function " + (f.boundTarget === null ? jsFuncName(f) : "") + "() { [native code] }"
 }
@@ -798,7 +831,11 @@ fun jsFuncText(f : JsFunc) : string {
 fun jsObjectText(o : JsObject) : string {
   if (o is JsArray) { return "[object Array]" }
   if (o is JsFunc) { return jsFuncText(o as JsFunc) }
-  val c = o.getProp("constructor", o)
+  // (Read with no getter run, as V8 names a receiver: a constructor that is an accessor gives
+  // the object's tag instead.)
+  val d = jsFindProperty(o, "constructor")
+  if (d !== null and d!!.isAccessor()) { return "[object " + o.className() + "]" }
+  val c = d === null ? jsUndefined : d!!.value
   if (c is JsFunc) {
     val n = (c as JsFunc).getOwn("name")
     if (n !== null and n!!.value is string and (n!!.value as string).isNotEmpty()) { return "#<" + (n!!.value as string) + ">" }
@@ -952,6 +989,12 @@ fun jsProtoFrom(newTarget : any?, otherwise : JsObject) : JsObject {
   if (newTarget is JsObject) {
     val p = (newTarget as JsObject).getProp("prototype", newTarget)
     if (p is JsObject) { return p as JsObject }
+    // GetFunctionRealm: through proxies to their targets, a revoked one a TypeError.
+    var parts = jsProxyPartsOf(newTarget)
+    while (parts !== null) {
+      if (parts!!.handler === null) { jsThrowType("Cannot perform 'undefined' on a proxy that has been revoked") }
+      parts = jsProxyPartsOf(parts!!.target)
+    }
   }
   return otherwise
 }

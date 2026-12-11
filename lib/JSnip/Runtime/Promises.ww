@@ -1,0 +1,489 @@
+// JSnip's runtime: promises (ECMA-262 27.2), and async functions on them. A promise's jobs run as
+// ww's microtasks (EventLoop.microtask), so that thens and awaits come in JavaScript's order to
+// the step; a rejection no handler has taken by the time the microtasks run out ends the program,
+// as Node's does.
+
+class JsPromise(proto : JsObject?) : JsObject(proto) {
+  // 0 pending, 1 fulfilled, 2 rejected.
+  var state = 0
+  var result : any? = jsUndefined
+  var fulfillReactions : List<JsReaction>? = []
+  var rejectReactions : List<JsReaction>? = []
+  var isHandled = false
+  // Its own resolving functions' record taken (a capability of %Promise% settled directly).
+  var isResolving = false
+
+  override view fun className() : string => "Promise"
+}
+
+// A PromiseCapability: a promise and the functions that settle it. For %Promise% itself the
+// functions are made only when asked for (`resolveFn`), the promise settled directly.
+class JsCapability(val promise : any?, var resolve : any?, var reject : any?)
+
+// A PromiseReaction: what runs when a promise settles; `handler` a script's function, a ww
+// function (an await's), or null for none.
+class JsReaction(val capability : JsCapability?, val reject : bool, val handler : any?)
+
+// The resolving functions' shared record: settled once.
+class JsResolved {
+  var done = false
+}
+
+fun jsIsPromise(v : any?) : bool => v is JsPromise
+
+// HostEnqueuePromiseJob.
+fun jsEnqueueJob(job : () -> unit) { EventLoop.microtask(job) }
+
+// ---- Settling ----
+
+fun jsFulfillPromise(p : JsPromise, value : any?) {
+  val reactions = p.fulfillReactions!!
+  p.result = value
+  p.fulfillReactions = null
+  p.rejectReactions = null
+  p.state = 1
+  for r in reactions { jsEnqueueReactionJob(r, value) }
+}
+
+fun jsRejectPromise(p : JsPromise, reason : any?) {
+  val reactions = p.rejectReactions!!
+  p.result = reason
+  p.fulfillReactions = null
+  p.rejectReactions = null
+  p.state = 2
+  if (!p.isHandled) { jsRejectionTracker(p, true) }
+  for r in reactions { jsEnqueueReactionJob(r, reason) }
+}
+
+// The resolve function's steps (CreateResolvingFunctions), the record already checked.
+fun jsResolvePromise(p : JsPromise, resolution : any?) {
+  if (resolution === p) {
+    jsRejectPromise(p, jsMakeError(jsRealm.typeErrorProto, "Chaining cycle detected for promise #<Promise>"))
+    return
+  }
+  if (!(resolution is JsObject)) {
+    jsFulfillPromise(p, resolution)
+    return
+  }
+  var then : any? = null
+  try {
+    then = (resolution as JsObject).getProp("then", resolution)
+  } catch (t : Throwable) {
+    jsRejectPromise(p, jsCaught(t))
+    return
+  }
+  if (!jsIsCallable(then)) {
+    jsFulfillPromise(p, resolution)
+    return
+  }
+  // NewPromiseResolveThenableJob.
+  jsEnqueueJob {
+    val fns = jsResolvingFunctions(p)
+    try {
+      jsCall(then, resolution, [fns[0], fns[1]])
+    } catch (t : Throwable) {
+      jsCall(fns[1], jsUndefined, [jsCaught(t)])
+    }
+  }
+}
+
+// CreateResolvingFunctions(promise): [resolve, reject].
+fun jsResolvingFunctions(p : JsPromise) : List<any?> {
+  val record = JsResolved()
+  val resolve = jsBuiltin("", 1, { t, a, n ->
+    if (!record.done) {
+      record.done = true
+      jsResolvePromise(p, jsArg(a, 0))
+    }
+    jsUndefined
+  })
+  val reject = jsBuiltin("", 1, { t, a, n ->
+    if (!record.done) {
+      record.done = true
+      jsRejectPromise(p, jsArg(a, 0))
+    }
+    jsUndefined
+  })
+  return [resolve, reject]
+}
+
+// NewPromiseReactionJob, queued.
+fun jsEnqueueReactionJob(r : JsReaction, argument : any?) {
+  jsEnqueueJob { jsRunReaction(r, argument) }
+}
+
+fun jsRunReaction(r : JsReaction, argument : any?) {
+  val h = r.handler
+  var value : any? = argument
+  var threw = r.reject
+  if (h !== null) {
+    threw = false
+    try {
+      if (h is JsFunc) {
+        value = jsCall(h, jsUndefined, [argument])
+      } else {
+        value = (h as (any?) -> any?)(argument)
+      }
+    } catch (t : Throwable) {
+      value = jsCaught(t)
+      threw = true
+    }
+  }
+  val cap = r.capability
+  if (cap === null) { return }
+  jsSettleCapability(cap!!, threw, value)
+}
+
+// The capability's resolve or reject called with the value.
+fun jsSettleCapability(cap : JsCapability, reject : bool, value : any?) {
+  val f = reject ? cap.reject : cap.resolve
+  if (f === null) {
+    // %Promise%'s own capability: settled directly, as its functions would.
+    val p = cap.promise as JsPromise
+    if (p.state == 0 and !(p.isResolving)) {
+      p.isResolving = true
+      if (reject) { jsRejectPromise(p, value) } else { jsResolvePromise(p, value) }
+    }
+    return
+  }
+  jsCall(f, jsUndefined, [value])
+}
+
+// ---- Capabilities ----
+
+// NewPromiseCapability(C).
+fun jsNewCapability(c : any?) : JsCapability {
+  if (c === jsRealm.promiseCtor) {
+    return JsCapability(JsPromise(jsRealm.promiseProto), null, null)
+  }
+  if (!jsIsConstructor(c)) { jsThrowType(jsShortText(c) + " is not a constructor") }
+  val cap = JsCapability(null, jsUndefined, jsUndefined)
+  val executor = jsBuiltin("", 2, { t, a, n ->
+    if (cap.resolve !== jsUndefined or cap.reject !== jsUndefined) {
+      jsThrowType("Promise executor has already been invoked with non-undefined arguments")
+    }
+    cap.resolve = jsArg(a, 0)
+    cap.reject = jsArg(a, 1)
+    jsUndefined
+  })
+  val made = jsConstruct(c as JsFunc, [executor], c as JsFunc)
+  if (!jsIsCallable(cap.resolve) or !jsIsCallable(cap.reject)) { jsThrowType("Promise resolve or reject function is not callable") }
+  return JsCapability(made, cap.resolve, cap.reject)
+}
+
+// The capability's resolve and reject as functions (for a capability of %Promise%, made now).
+fun jsCapabilityFunctions(cap : JsCapability) : List<any?> {
+  if (cap.resolve === null) {
+    val p = cap.promise as JsPromise
+    val fns = jsResolvingFunctions(p)
+    cap.resolve = fns[0]
+    cap.reject = fns[1]
+  }
+  return [cap.resolve, cap.reject]
+}
+
+// PromiseResolve(C, x).
+fun jsPromiseResolve(c : any?, x : any?) : any? {
+  if (x is JsPromise) {
+    val xc = (x as JsObject).getProp("constructor", x)
+    if (xc === c) { return x }
+  }
+  val cap = jsNewCapability(c)
+  jsSettleCapability(cap, false, x)
+  return cap.promise
+}
+
+// PerformPromiseThen(promise, onFulfilled, onRejected, capability): each handler a callable
+// JsFunc, a ww function (any?) -> any? (an await's), or null for none.
+fun jsPerformThen(p : JsPromise, onFulfilled : any?, onRejected : any?, cap : JsCapability?) : any? {
+  val fr = JsReaction(cap, false, onFulfilled)
+  val rr = JsReaction(cap, true, onRejected)
+  if (p.state == 0) {
+    p.fulfillReactions!!.add(fr)
+    p.rejectReactions!!.add(rr)
+  } else if (p.state == 1) {
+    jsEnqueueReactionJob(fr, p.result)
+  } else {
+    if (!p.isHandled) { jsRejectionTracker(p, false) }
+    jsEnqueueReactionJob(rr, p.result)
+  }
+  p.isHandled = true
+  return cap === null ? jsUndefined : cap!!.promise
+}
+
+// SpeciesConstructor(o, default).
+fun jsSpeciesConstructor(o : JsObject, otherwise : any?) : any? {
+  val c = o.getProp("constructor", o)
+  if (c === jsUndefined) { return otherwise }
+  if (!(c is JsObject)) { jsThrowType("The .constructor property is not an object") }
+  val s = (c as JsObject).getProp(jsSymSpecies, c)
+  if (s === jsUndefined or s === null) { return otherwise }
+  if (jsIsConstructor(s)) { return s }
+  jsThrowType("object.constructor[Symbol.species] is not a constructor")
+}
+
+// ---- Rejections no one handles ----
+
+// What a rejection no handler takes does, as Node's --unhandled-rejections says it: "throw" (the
+// program ends, Node's default), "warn" (said, and the program goes on) or "none". Read once from
+// the environment variable JSNIP_UNHANDLED_REJECTIONS (test262's runner asks for "none", as
+// test262's hosts leave such promises be).
+var jsUnhandledMode : string? = null
+
+fun jsUnhandledModeNow() : string {
+  if (jsUnhandledMode === null) {
+    var m = "throw"
+    try {
+      val v = Program.environment["JSNIP_UNHANDLED_REJECTIONS"]
+      if (v == "warn" or v == "none" or v == "throw") { m = v!! }
+    } catch (t : Throwable) {}
+    jsUnhandledMode = m
+  }
+  return jsUnhandledMode!!
+}
+
+fun jsRejectionTracker(p : JsPromise, rejected : bool) {
+  if (rejected and jsUnhandledModeNow() == "none") { return }
+  if (rejected) {
+    jsRealm.unhandled.add(p)
+    if (!jsRealm.unhandledCheck) {
+      // Looked at once the microtasks waiting have run, as Node looks.
+      jsRealm.unhandledCheck = true
+      EventLoop.post { jsCheckUnhandled() }
+    }
+  } else {
+    var i = 0
+    while (i < jsRealm.unhandled.size) {
+      if (jsRealm.unhandled[i] === p) {
+        jsRealm.unhandled.removeAt(i)
+        break
+      }
+      i += 1
+    }
+  }
+}
+
+// After the microtasks: a rejection still unhandled ends the program, as Node ends it.
+fun jsCheckUnhandled() {
+  jsRealm.unhandledCheck = false
+  if (jsRealm.unhandled.isEmpty()) { return }
+  val p = jsRealm.unhandled[0]
+  jsRealm.unhandled.clear()
+  val v = p.result
+  if (jsUnhandledModeNow() == "warn") {
+    printError("(JSnip) Warning: a promise rejected with " + jsDebugString(v) + " was not handled")
+    return
+  }
+  if (v is JsErrorObject) { jsReportUncaught(v) }
+  var reason = ""
+  try {
+    reason = jsInspect(v)
+  } catch (u : Throwable) {
+    reason = jsDebugString(v)
+  }
+  printError("Uncaught UnhandledPromiseRejection: This error originated either by throwing inside of an async function without a catch " +
+             "block, or by rejecting a promise which was not handled with .catch(). The promise rejected with the reason \"" + reason + "\".")
+  exit(1)
+}
+
+// ---- The Promise constructor and its methods ----
+
+fun jsThisPromise(t : any?, method : string) : JsPromise {
+  if (!(t is JsPromise)) { jsThrowType("Method Promise.prototype." + method + " called on incompatible receiver " + jsShortText(t)) }
+  return t as JsPromise
+}
+
+// GetPromiseResolve(C).
+fun jsGetPromiseResolve(c : any?) : any? {
+  val r = jsGet(c, "resolve")
+  if (!jsIsCallable(r)) { jsThrowType("Promise resolve or reject function is not callable") }
+  return r
+}
+
+// The combinators' common shape: a capability of C, resolve from C, the iterable's values each
+// passed to `each`; an abrupt step rejects the capability's promise (IfAbruptRejectPromise), the
+// iterator closed where it is not done.
+fun jsPromiseCombinator(c : any?, iterable : any?, each : (JsCapability, any?, JsIterRecord) -> unit) : any? {
+  val cap = jsNewCapability(c)
+  var it : JsIterRecord? = null
+  try {
+    val resolve = jsGetPromiseResolve(c)
+    it = jsGetIterator(iterable)
+    each(cap, resolve, it!!)
+  } catch (t : Throwable) {
+    val e = jsCaught(t)
+    if (it !== null and !it!!.done) { it!!.closeAfterThrow() }
+    jsSettleCapability(cap, true, e)
+  }
+  return cap.promise
+}
+
+// A combinator's element function: called once, its index's value kept.
+fun jsElementFunction(called : JsResolved, f : (any?) -> unit) : JsFunc => jsBuiltin("", 1, { t, a, n ->
+  if (!called.done) {
+    called.done = true
+    f(jsArg(a, 0))
+  }
+  jsUndefined
+})
+
+// Invoke(nextPromise, "then", [onFulfilled, onRejected]).
+fun jsInvokeThen(p : any?, onFulfilled : any?, onRejected : any?) {
+  jsCallMethod(p, "then", [onFulfilled, onRejected], "then")
+}
+
+fun jsInstallPromise(r : JsRealm) {
+  val p = r.promiseProto
+  val ctor = jsConstructor("Promise", 1, p, { t, a, n ->
+    if (n === jsUndefined) { jsThrowType("Promise constructor cannot be invoked without 'new'") }
+    val executor = jsArg(a, 0)
+    if (!jsIsCallable(executor)) { jsThrowType("Promise resolver " + jsShortText(executor) + " is not a function") }
+    val made = JsPromise(jsProtoFrom(n, jsRealm.promiseProto))
+    val fns = jsResolvingFunctions(made)
+    try {
+      jsCall(executor, jsUndefined, [fns[0], fns[1]])
+    } catch (e : Throwable) {
+      jsCall(fns[1], jsUndefined, [jsCaught(e)])
+    }
+    made
+  })
+  r.promiseCtor = ctor
+  jsGetterMethod(ctor, jsSymSpecies, { t, a, n -> t })
+  p.defineOwn(jsSymToStringTag, jsDataDesc("Promise", jsConfigurable))
+  jsMethod(p, "then", 2, { t, a, n ->
+    val pr = jsThisPromise(t, "then")
+    val c = jsSpeciesConstructor(pr, jsRealm.promiseCtor)
+    val cap = jsNewCapability(c)
+    jsPerformThen(pr, jsIsCallable(jsArg(a, 0)) ? jsArg(a, 0) : null, jsIsCallable(jsArg(a, 1)) ? jsArg(a, 1) : null, cap)
+  })
+  jsMethod(p, "catch", 1, { t, a, n -> jsCallMethod(t, "then", [jsUndefined, jsArg(a, 0)], "then") })
+  jsMethod(p, "finally", 1, { t, a, n ->
+    if (!(t is JsObject)) { jsThrowType("Method Promise.prototype.finally called on incompatible receiver " + jsShortText(t)) }
+    val c = jsSpeciesConstructor(t as JsObject, jsRealm.promiseCtor)
+    val onFinally = jsArg(a, 0)
+    var thenFinally : any? = onFinally
+    var catchFinally : any? = onFinally
+    if (jsIsCallable(onFinally)) {
+      thenFinally = jsBuiltin("", 1, { t2, a2, n2 ->
+        val value = jsArg(a2, 0)
+        val result = jsCall(onFinally, jsUndefined, [])
+        val pr = jsPromiseResolve(c, result)
+        jsCallMethod(pr, "then", [jsBuiltin("", 0, { t3, a3, n3 -> value })], "then")
+      })
+      catchFinally = jsBuiltin("", 1, { t2, a2, n2 ->
+        val reason = jsArg(a2, 0)
+        val result = jsCall(onFinally, jsUndefined, [])
+        val pr = jsPromiseResolve(c, result)
+        jsCallMethod(pr, "then", [jsBuiltin("", 0, { t3, a3, n3 -> jsThrow(reason) })], "then")
+      })
+    }
+    jsCallMethod(t, "then", [thenFinally, catchFinally], "then")
+  })
+  jsMethod(ctor, "resolve", 1, { t, a, n ->
+    if (!(t is JsObject)) { jsThrowType("PromiseResolve called on non-object") }
+    jsPromiseResolve(t, jsArg(a, 0))
+  })
+  jsMethod(ctor, "reject", 1, { t, a, n ->
+    val cap = jsNewCapability(t)
+    jsSettleCapability(cap, true, jsArg(a, 0))
+    cap.promise
+  })
+  jsMethod(ctor, "withResolvers", 0, { t, a, n ->
+    val cap = jsNewCapability(t)
+    val fns = jsCapabilityFunctions(cap)
+    val o = jsNewObject()
+    o.defineOwn("promise", jsDataDesc(cap.promise, jsPlain))
+    o.defineOwn("resolve", jsDataDesc(fns[0], jsPlain))
+    o.defineOwn("reject", jsDataDesc(fns[1], jsPlain))
+    o
+  })
+  jsMethod(ctor, "try", 1, { t, a, n ->
+    if (!(t is JsObject)) { jsThrowType("Promise.try called on non-object") }
+    val cap = jsNewCapability(t)
+    val args : List<any?> = []
+    var i = 1
+    while (i < a.size) {
+      args.add(a[i])
+      i += 1
+    }
+    try {
+      val v = jsCall(jsArg(a, 0), jsUndefined, args)
+      // (A promise of the same constructor given back as it is, not wrapped: test262 since
+      // 2026, newer than Node 26, which wraps it.)
+      if (v is JsPromise and (v as JsObject).getProp("constructor", v) === t) { return@jsMethod v }
+      jsSettleCapability(cap, false, v)
+    } catch (e : Throwable) {
+      jsSettleCapability(cap, true, jsCaught(e))
+    }
+    cap.promise
+  })
+  // all, allSettled, any: each value's promise given element functions; the capability settled
+  // once every one has answered (remaining counts them, one more until the iterator ends).
+  for kind in 0..<3 {
+    val name = ["all", "allSettled", "any"][kind]
+    jsMethod(ctor, name, 1, { t, a, n ->
+      jsPromiseCombinator(t, jsArg(a, 0)) { cap, resolve, it ->
+        val values : List<any?> = []
+        var remaining = 1
+        val fns = jsCapabilityFunctions(cap)
+        val finish = { ->
+          if (kind == 2) {
+            val e = jsMakeError(jsRealm.aggregateErrorProto, "All promises were rejected")
+            e.defineOwn("errors", jsDataDesc(jsNewArray(values), jsWritable | jsConfigurable))
+            jsCall(fns[1], jsUndefined, [e])
+          } else {
+            jsCall(fns[0], jsUndefined, [jsNewArray(values)])
+          }
+        }
+        var index = 0
+        while (true) {
+          if (!it.step()) {
+            remaining -= 1
+            if (remaining == 0) { finish() }
+            break
+          }
+          val next = it.value
+          values.add(jsUndefined)
+          val nextPromise = jsCall(resolve, t, [next])
+          val i = index
+          val called = JsResolved()
+          val settle = { v : any? ->
+            values[i] = v
+            remaining -= 1
+            if (remaining == 0) { finish() }
+          }
+          remaining += 1
+          if (kind == 0) {
+            jsInvokeThen(nextPromise, jsElementFunction(called, settle), fns[1])
+          } else if (kind == 1) {
+            val ok = jsElementFunction(called) { v ->
+              val o = jsNewObject()
+              o.defineOwn("status", jsDataDesc("fulfilled", jsPlain))
+              o.defineOwn("value", jsDataDesc(v, jsPlain))
+              settle(o)
+            }
+            val bad = jsElementFunction(called) { v ->
+              val o = jsNewObject()
+              o.defineOwn("status", jsDataDesc("rejected", jsPlain))
+              o.defineOwn("reason", jsDataDesc(v, jsPlain))
+              settle(o)
+            }
+            jsInvokeThen(nextPromise, ok, bad)
+          } else {
+            jsInvokeThen(nextPromise, fns[0], jsElementFunction(called, settle))
+          }
+          index += 1
+        }
+      }
+    })
+  }
+  jsMethod(ctor, "race", 1, { t, a, n ->
+    jsPromiseCombinator(t, jsArg(a, 0)) { cap, resolve, it ->
+      val fns = jsCapabilityFunctions(cap)
+      while (it.step()) {
+        val nextPromise = jsCall(resolve, t, [it.value])
+        jsInvokeThen(nextPromise, fns[0], fns[1])
+      }
+    }
+  })
+}
