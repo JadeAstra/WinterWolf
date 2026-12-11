@@ -173,6 +173,112 @@ void registerRegex(VM& vm) {
         }
     });
     def("snippyFlags", 1, 1, [](VM& vm, int, Value* args) -> Value { return Value::integer(patternOf(vm, args[0]).snippyFlags()); });
+    // A pattern in ECMAScript's syntax (JSnip's RegExp): `flags` regex.h's (kCaseInsensitive,
+    // kMultiline, kDotAll, kEcmaUnicode, kEcmaSets; kEcma is added). The pattern compiled, or
+    // [what is wrong], in V8's words.
+    def("compileEcma", 2, 2, [](VM& vm, int, Value* args) -> Value {
+        const ObjString* source = textOf(vm, args[0]);
+        const uint32_t bits = static_cast<uint32_t>(vm.toInt(args[1], "flags")) | regex::kEcma;
+        const bool unicode = (bits & regex::kEcmaUnicode) != 0;
+        // The pattern as ECMAScript reads it: a kept lone surrogate as the surrogate, and without
+        // u or v, a character past U+FFFF as its two.
+        std::u32string pattern;
+        pattern.reserve(source->length);
+        for (size_t i = 0; i < source->length; i++) {
+            const uint32_t c = source->at(i);
+            if (c >= kKeptSurrogateBase) {
+                pattern.push_back(static_cast<char32_t>(c - kKeptSurrogateBase + 0xD800));
+            } else if (c >= 0x10000 && !unicode) {
+                pattern.push_back(static_cast<char32_t>(0xD800 + ((c - 0x10000) >> 10)));
+                pattern.push_back(static_cast<char32_t>(0xDC00 + ((c - 0x10000) & 0x3FF)));
+            } else {
+                pattern.push_back(static_cast<char32_t>(c));
+            }
+        }
+        try {
+            auto* made = new Pattern(pattern, bits);
+            return Value::object(vm.alloc<ObjResource>("regex", reinterpret_cast<int64_t>(made), &releasePattern));
+        } catch (const regex::SyntaxError& e) {
+            const Value what = vm.str(e.index < 0 && e.description.rfind("The pattern is too large", 0) == 0 ? "Regular expression too large" : e.description);
+            TempRoot keep(vm, what);
+            return Value::object(newList(vm, {what}));
+        }
+    });
+    // A match of a pattern compiled by compileEcma from UTF-16 position `from` (one starting
+    // there where `sticky`), `unicode` as it was compiled: the places of the whole and of each
+    // group as UTF-16 positions (-1 where a group took no part), or null. Without u or v the text
+    // is matched as its UTF-16 units; with them, as its characters.
+    def("findEcma", 5, 5, [](VM& vm, int, Value* args) -> Value {
+        const Pattern& pattern = patternOf(vm, args[0]);
+        const std::function<void()> stop = [&vm] { vm.throwIfStopped(); };
+        const ObjString* text = textOf(vm, args[1]);
+        const int64_t from = vm.toInt(args[2], "position");
+        const Pattern::Mode mode = args[3].truthy() ? Pattern::Mode::AtStart : Pattern::Mode::Search;
+        const bool unicode = args[4].truthy();
+        std::vector<int64_t>& groups = scratchGroups();
+        if (from < 0) return Value::null();
+        if (text->width < 4) {
+            // No character past U+FFFF: a character is a unit.
+            if (static_cast<size_t>(from) > text->length || !pattern.match(text, static_cast<size_t>(from), mode, groups, &stop)) return Value::null();
+            return intList(vm, groups.data(), groups.size());
+        }
+        if (!unicode) {
+            Characters units;
+            units.width = 4;
+            units.units.reserve(text->length * 4 + 64);
+            for (size_t i = 0; i < text->length; i++) {
+                const uint32_t c = text->at(i);
+                if (c >= 0x10000 && c < kKeptSurrogateBase) {
+                    appendChar(units, kKeptSurrogateBase + ((c - 0x10000) >> 10));
+                    appendChar(units, kKeptSurrogateBase + 0x400 + ((c - 0x10000) & 0x3FF));
+                } else {
+                    appendChar(units, c);
+                }
+            }
+            const Value asUnits = vm.str(std::move(units));
+            TempRoot keep(vm, asUnits);
+            const ObjString* s = asString(asUnits);
+            if (static_cast<size_t>(from) > s->length || !pattern.match(s, static_cast<size_t>(from), mode, groups, &stop)) return Value::null();
+            return intList(vm, groups.data(), groups.size());
+        }
+        // With u or v: matched by character, the positions turned to UTF-16's and back. A
+        // position inside a pair is the pair's character.
+        std::vector<int64_t> at16(text->length + 1);
+        int64_t unit = 0;
+        size_t start = text->length + 1;
+        for (size_t i = 0; i < text->length; i++) {
+            at16[i] = unit;
+            const uint32_t c = text->at(i);
+            unit += c >= 0x10000 && c < kKeptSurrogateBase ? 2 : 1;
+            if (start > text->length && unit > from) start = i;
+        }
+        at16[text->length] = unit;
+        if (start > text->length) {
+            if (from > unit) return Value::null();
+            start = text->length;
+        }
+        if (!pattern.match(text, start, mode, groups, &stop)) return Value::null();
+        for (int64_t& g : groups)
+            if (g >= 0) g = at16[static_cast<size_t>(g)];
+        return intList(vm, groups.data(), groups.size());
+    });
+    // A pattern's named groups (compileEcma's), in the order written: their names, and their numbers.
+    def("ecmaNames", 1, 1, [](VM& vm, int, Value* args) -> Value {
+        const auto& names = patternOf(vm, args[0]).ecmaNames();
+        ObjList* list = newList(vm);
+        TempRoot keep(vm, Value::object(list));
+        for (const auto& [name, index] : names) {
+            const Value v = vm.str(name);
+            TempRoot keepName(vm, v);
+            vm.listAdd(list, v);
+        }
+        return Value::object(list);
+    });
+    def("ecmaNameGroups", 1, 1, [](VM& vm, int, Value* args) -> Value {
+        std::vector<int64_t> numbers;
+        for (const auto& [name, index] : patternOf(vm, args[0]).ecmaNames()) numbers.push_back(index);
+        return intList(vm, numbers.data(), numbers.size());
+    });
     // A match of a pattern in Snippy's syntax from `from`, the text taken to end at `to`, as find
     // gives it with the number of the group closed last after it (-1 for none); one that starts at
     // `notEmptyAt` may not be empty there. Mode as find's.

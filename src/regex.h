@@ -32,6 +32,13 @@ enum Flags : uint32_t {
     // CPython numbers them) go in the bits from kSnippyFlagsShift up; the ones above are not used.
     kSnippy = 128,
     kSnippyBytes = 256,  // with kSnippy, a bytes pattern (each character a byte): ASCII's classes, no \u, \U or \N
+    // ECMAScript's syntax and meaning (JSnip's RegExp, regex_ecma.inc): kCaseInsensitive,
+    // kMultiline and kDotAll for its i, m and s; kEcmaUnicode for u or v, kEcmaSets for v. The
+    // text is matched as UTF-16's units without u or v (each character past U+FFFF as its two
+    // surrogates, kept as a string keeps a lone one), so that positions are UTF-16's.
+    kEcma = 512,
+    kEcmaUnicode = 1024,
+    kEcmaSets = 2048,
 };
 constexpr int kSnippyFlagsShift = 16;
 // CPython's numbers for its flags.
@@ -83,6 +90,9 @@ public:
     // With kSnippy: the pattern's flags, with those it sets at its start ((?i)), as CPython's
     // Pattern.flags has them.
     int snippyFlags() const;
+    // With kEcma: each named group's name and number, in the order written (a name may name more
+    // than one group, in different alternatives).
+    const std::vector<std::pair<std::string, int>>& ecmaNames() const;
 
 private:
     std::unique_ptr<Program> program_;

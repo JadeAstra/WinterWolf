@@ -288,6 +288,14 @@ fun jsFormatRaw(ctx : JsInspectCtx, o : JsObject, recurseTimes0 : int) : string 
     braces0 = prefix + "["
     braces1 = "]"
     if (a.length() == 0 and keys.isEmpty()) { return braces0 + "]" }
+  } else if (o is JsTypedArray) {
+    // As an array, its length and type in the head: Uint8Array(3) [ 1, 2, 3 ].
+    val ta = o as JsTypedArray
+    isArray = true
+    keys = jsInspectKeys(o, true, ctx.showHidden)
+    braces0 = jsInspectPrefix(constructor, tag, ta.type.name, "(" + ta.length().toString() + ")") + "["
+    braces1 = "]"
+    if (ta.length() == 0 and keys.isEmpty()) { return braces0 + "]" }
   } else {
     keys = jsInspectKeys(o, o is JsPrimitiveObject and (o as JsPrimitiveObject).value is string, ctx.showHidden)
     if (o is JsArguments) {
@@ -306,8 +314,17 @@ fun jsFormatRaw(ctx : JsInspectCtx, o : JsObject, recurseTimes0 : int) : string 
       base = "[" + kind + ": " + jsFormatPrimitive(JsInspectCtx(), pv) + "]"
       if (tag != "" and tag != constructor) { base += " [" + tag + "]" }
       if (keys.isEmpty()) { return base }
+    } else if (o is JsArrayBuffer) {
+      braces0 = jsInspectPrefix(constructor, tag, o.className()) + "{"
+    } else if (o is JsDataView) {
+      braces0 = jsInspectPrefix(constructor, tag, "DataView") + "{"
     } else if (o is JsPromise) {
       braces0 = jsInspectPrefix(constructor, tag, "Promise") + "{"
+    } else if (o is JsRegExp) {
+      val rx = o as JsRegExp
+      base = "/" + jsEscapePattern(rx.source) + "/" + rx.flags
+      if (constructor != "RegExp" or tag != "") { base = jsInspectPrefix(constructor, tag, "RegExp") + base }
+      if (keys.isEmpty()) { return base }
     } else if (o is JsMapObject or o is JsSetObject) {
       val isMap = o is JsMapObject
       val d = isMap ? (o as JsMapObject).data : (o as JsSetObject).data
@@ -345,6 +362,35 @@ fun jsFormatRaw(ctx : JsInspectCtx, o : JsObject, recurseTimes0 : int) : string 
   val output : List<string> = []
   if (o is JsArray) {
     jsFormatArray(ctx, o as JsArray, recurseTimes, output)
+  } else if (o is JsTypedArray) {
+    val ta = o as JsTypedArray
+    val len = ta.length()
+    val shown = Math.min(100, len)
+    for i in 0..<shown { output.add(jsFormatPrimitive(ctx, ta.get(i))) }
+    if (len > shown) { output.add("... " + (len - shown).toString() + " more item" + (len - shown > 1 ? "s" : "")) }
+  } else if (o is JsArrayBuffer) {
+    // Its bytes in hex, the first 100, and its length.
+    val b = o as JsArrayBuffer
+    if (b.detached()) {
+      output.add("(detached)")
+    } else {
+      val data = b.data!!
+      val sb = StringBuilder()
+      for i in 0..<Math.min(100, data.size) {
+        if (i > 0) { sb.append(' ') }
+        sb.append(data[i].toInt().toString(16).padStart(2, '0'))
+      }
+      if (data.size > 100) { sb.append(" ... " + (data.size - 100).toString() + " more byte" + (data.size - 100 > 1 ? "s" : "")) }
+      output.add("[Uint8Contents]: <" + sb.toString() + ">")
+    }
+    output.add("[byteLength]: " + jsFormatValue(ctx, b.byteLength(), recurseTimes))
+  } else if (o is JsDataView) {
+    val dv = o as JsDataView
+    ctx.indentationLvl += 2
+    for name in ["byteLength", "byteOffset", "buffer"] {
+      output.add("[" + name + "]: " + jsFormatValue(ctx, dv.getProp(name, dv), recurseTimes))
+    }
+    ctx.indentationLvl -= 2
   } else if (o is JsMapObject or o is JsSetObject) {
     val isMap = o is JsMapObject
     val d = isMap ? (o as JsMapObject).data : (o as JsSetObject).data
@@ -549,7 +595,7 @@ fun jsGroupArrayElements(ctx : JsInspectCtx, output : List<string>, value : JsOb
   var totalLength = 0
   var maxLength = 0
   var outputLength = output.size
-  if (value is JsArray and (value as JsArray).length() > 100 and output.size > 100) { outputLength -= 1 }
+  if (jsInspectLength(value) > 100 and output.size > 100) { outputLength -= 1 }
   val separatorSpace = 2
   val dataLen : List<int> = []
   var i = 0
@@ -585,17 +631,21 @@ fun jsGroupArrayElements(ctx : JsInspectCtx, output : List<string>, value : JsOb
     }
     // Numbers line up on the right; anything else on the left.
     var padStart = true
-    val items = (value as JsArray).items
-    var k = 0
-    while (k < output.size and k < items.size) {
-      val x = items[k]
-      if (!(x is int or x is float or x is BigInt)) {
-        padStart = false
-        break
+    if (value is JsTypedArray) {
+      if (output.size > (value as JsTypedArray).length()) { padStart = false }
+    } else {
+      val items = (value as JsArray).items
+      var k = 0
+      while (k < output.size and k < items.size) {
+        val x = items[k]
+        if (!(x is int or x is float or x is BigInt)) {
+          padStart = false
+          break
+        }
+        k += 1
       }
-      k += 1
+      if (output.size > items.size) { padStart = false }
     }
-    if (output.size > items.size) { padStart = false }
     var row = 0
     while (row < outputLength) {
       val max = Math.min(row + columns, outputLength)
@@ -623,3 +673,10 @@ fun jsGroupArrayElements(ctx : JsInspectCtx, output : List<string>, value : JsOb
 
 // Math.round as JavaScript's: a half up.
 fun jsRoundHalfUp(x : float) : int => (x + 0.5).floor().toInt()
+
+// The length of an array or typed array being shown.
+fun jsInspectLength(value : JsObject) : int {
+  if (value is JsArray) { return (value as JsArray).length() }
+  if (value is JsTypedArray) { return (value as JsTypedArray).length() }
+  return 0
+}

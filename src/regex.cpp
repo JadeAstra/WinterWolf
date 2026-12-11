@@ -40,6 +40,10 @@ bool isLineTerminator(uint32_t c, bool unixLines) {
     return c == '\n' || c == '\r' || c == 0x85 || c == 0x2028 || c == 0x2029;
 }
 bool isAsciiWord(uint32_t c) { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'; }
+// ECMAScript's LineTerminator, and its WordCharacters with u (or v) and i, which take in the long
+// s and the Kelvin sign (their simple case foldings are s and k).
+bool isEcmaLineTerminator(uint32_t c) { return c == '\n' || c == '\r' || c == 0x2028 || c == 0x2029; }
+bool isEcmaWordUI(uint32_t c) { return isAsciiWord(c) || c == 0x017F || c == 0x212A; }
 
 // ---- What a character is to CPython's re ----
 // From CPython's own tables (tools/snippy/regex_unicode.py), the same on every system.
@@ -130,6 +134,9 @@ enum class Pred : uint8_t {
     CatCn, CatLu, CatLl, CatLt, CatLm, CatLo, CatMn, CatMc, CatMe, CatNd, CatNl, CatNo, CatPc, CatPd, CatPs, CatPe, CatPi, CatPf,
     CatPo, CatSm, CatSc, CatSk, CatSo, CatZs, CatZl, CatZp, CatCc, CatCf, CatCs, CatCo,
     SnippyWord, SnippyDecimal, SnippySpace,  // CPython's \w, \d and \s on str: str.isalnum() or _, str.isdecimal(), str.isspace()
+    // ECMAScript's \s (WhiteSpace and LineTerminator) and \w with u and i; and the binary
+    // properties \p{...} names that Java's names have no test for.
+    EcmaSpace, EcmaWordUI, Cased, CaseIgnorable, HexDigitProperty, IdStart, IdContinue,
 };
 
 bool test(Pred p, uint32_t c) {
@@ -188,6 +195,15 @@ bool test(Pred p, uint32_t c) {
         case Pred::SnippyWord: return snippyIs(c, kSnippyWord);
         case Pred::SnippyDecimal: return snippyIs(c, kSnippyDecimal);
         case Pred::SnippySpace: return snippyIs(c, kSnippySpace);
+        case Pred::EcmaSpace:
+            return (c >= 9 && c <= 13) || c == ' ' || c == 0xA0 || c == 0x1680 || (c >= 0x2000 && c <= 0x200A) || c == 0x2028 ||
+                   c == 0x2029 || c == 0x202F || c == 0x205F || c == 0x3000 || c == 0xFEFF;
+        case Pred::EcmaWordUI: return isEcmaWordUI(c);
+        case Pred::Cased: return unicode::isCased(c);
+        case Pred::CaseIgnorable: return unicode::isCaseIgnorable(c);
+        case Pred::HexDigitProperty: return unicode::has(c, unicode::kHexDigit);
+        case Pred::IdStart: return unicode::isIdStart(c);
+        case Pred::IdContinue: return unicode::isIdContinue(c);
         default: return false;
     }
 }
@@ -214,6 +230,7 @@ namespace {
 struct ClassNode {
     bool negated = false;
     bool intersection = false;  // a and b, both of which a character must be in
+    bool difference = false;    // in a and not in b (ECMAScript's -- with v)
     int a = -1, b = -1;
     std::vector<std::pair<uint32_t, uint32_t>> ranges;
     std::vector<std::pair<Pred, bool>> preds;  // each, or each's opposite
@@ -232,6 +249,18 @@ enum class Op : uint8_t {
     // CPython's: a character the same as `c` without case (c its form, snippyForm); and on to the next
     // instruction where group `a` has matched, else to `b` ((?(1)yes|no)).
     CharFoldSnippy, IfGroup,
+    // ECMAScript's: a character, a class or any character taken from before the position (a
+    // look-behind is matched backwards); a character the same as `c` once both are canonical
+    // (ECMAScript's Canonicalize, `b` its mode: 4 without u, 5 with), backwards where `behind`;
+    // a back reference as ECMAScript's (a group that took no part matches the empty text; `b`,
+    // where not 0, 1 + the set of groups of one name; `c` the mode; backwards where `behind`);
+    // and groups `a` to `b` cleared, as each turn of a repeat starts.
+    CharBack, ClassBack, AnyBack, ECharFold, EBackRef, ResetCaps,
+    // An ECMAScript repeat too long to write out, counted in register `a`: set to 0; at the top
+    // of each turn, on into the turn below `minLen` turns, out to `b` at `maxLen` (-1 for no
+    // end), else either (`flag` lazy: out first); a turn past the fewest that took nothing (its
+    // start in register `b`) fails; one more turn.
+    CountSet, CountTop, CountEmpty, CountInc,
 };
 
 struct Inst {
@@ -272,6 +301,11 @@ struct Program {
     bool snippy = false;
     int snippyFlags = 0;
     int lastSlot = -1;
+    // ECMAScript's syntax: the named groups in the order written, and the sets of groups one name
+    // names (a back reference to such a name matches whichever took part).
+    bool ecma = false;
+    std::vector<std::pair<std::string, int>> ecmaNames;
+    std::vector<std::vector<int>> refSets;
 };
 
 namespace {
@@ -281,6 +315,8 @@ bool inClassRaw(const Program& p, int index, uint32_t c) {
     bool in;
     if (n.intersection) {
         in = inClassRaw(p, n.a, c) && inClassRaw(p, n.b, c);
+    } else if (n.difference) {
+        in = inClassRaw(p, n.a, c) && !inClassRaw(p, n.b, c);
     } else {
         in = false;
         for (const auto& [lo, hi] : n.ranges)
@@ -328,11 +364,77 @@ bool inClassSnippy(const Program& p, int index, uint32_t c) {
     return n.negated ? !in : in;
 }
 
+// ECMAScript's Canonicalize (22.2.2.7.3), without case: mode 4 (no u or v) a character's
+// uppercase, where that is one character and is not ASCII for a character that is not; mode 5
+// (u or v) its simple case folding. And for each canonical form with more than one character,
+// every character of it, for testing a class: a character is in a class without case when one
+// with its form is.
+struct EcmaCase {
+    std::unordered_map<uint32_t, uint32_t> upper;                  // mode 4's form, where it is not the character
+    std::unordered_map<uint32_t, std::vector<uint32_t>> members[2];  // by mode 4 and 5: form to characters
+};
+
+const EcmaCase& ecmaCase() {
+    static const EcmaCase table = [] {
+        EcmaCase t;
+        std::vector<uint32_t> all = unicode::casedCodePoints();
+        for (uint32_t c = 'A'; c <= 'z'; c++) all.push_back(c);
+        for (uint32_t c : all) {
+            if (c < 128) continue;
+            const std::u32string up = unicode::upper(std::u32string(1, static_cast<char32_t>(c)));
+            if (up.size() == 1 && static_cast<uint32_t>(up[0]) >= 128 && static_cast<uint32_t>(up[0]) != c) t.upper[c] = static_cast<uint32_t>(up[0]);
+        }
+        std::set<uint32_t> seen;
+        for (uint32_t c : all) {
+            if (!seen.insert(c).second) continue;
+            const uint32_t u = c < 128 ? ((c >= 'a' && c <= 'z') ? c - 32 : c) : (t.upper.count(c) ? t.upper.at(c) : c);
+            t.members[0][u].push_back(c);
+            t.members[1][unicode::simpleFold(c)].push_back(c);
+        }
+        for (auto& m : t.members)
+            for (auto it = m.begin(); it != m.end();) it = it->second.size() > 1 ? std::next(it) : m.erase(it);
+        return t;
+    }();
+    return table;
+}
+
+uint32_t ecmaCanon(int mode, uint32_t c) {
+    if (mode == 5) return c < 128 ? ((c >= 'A' && c <= 'Z') ? c + 32 : c) : unicode::simpleFold(c);
+    if (c < 128) return (c >= 'a' && c <= 'z') ? c - 32 : c;
+    const auto& upper = ecmaCase().upper;
+    const auto f = upper.find(c);
+    return f == upper.end() ? c : f->second;
+}
+
+// Whether another character has the same canonical form as `c`.
+bool ecmaCaseOthers(int mode, uint32_t c) {
+    const auto& m = ecmaCase().members[mode == 5 ? 1 : 0];
+    return m.count(ecmaCanon(mode, c)) != 0;
+}
+
+bool inClassEcma(const Program& p, int index, uint32_t c, int mode) {
+    const ClassNode& n = p.classes[static_cast<size_t>(index)];
+    const auto holds = [&](uint32_t x) { return inClassRaw(p, index, x) != n.negated; };
+    bool in = holds(c);
+    if (!in) {
+        const auto& m = ecmaCase().members[mode == 5 ? 1 : 0];
+        const auto f = m.find(ecmaCanon(mode, c));
+        if (f != m.end())
+            for (uint32_t x : f->second)
+                if (x != c && holds(x)) {
+                    in = true;
+                    break;
+                }
+    }
+    return in != n.negated;
+}
+
 bool inClass(const Program& p, int index, uint32_t c) {
     if (c < 128) {
         const auto& bits = p.asciiBits[static_cast<size_t>(index)];
         return (bits[c >> 6] >> (c & 63)) & 1;
     }
+    if (p.classFold[static_cast<size_t>(index)] >= 4) return inClassEcma(p, index, c, p.classFold[static_cast<size_t>(index)]);
     if (p.classFold[static_cast<size_t>(index)] == 3) return inClassSnippy(p, index, c);
     if (inClassRaw(p, index, c)) return true;
     if (p.classFold[static_cast<size_t>(index)] != 2) return false;  // past ASCII only Unicode case folds
@@ -364,6 +466,13 @@ struct Node {
     int min = 0, max = 0;      // Repeat; max -1 for no end
     enum Greed { Greedy, Lazy, Possessive } greed = Greedy;
     bool negative = false, behind = false;  // Look
+    // ECMAScript's: Char compared by Canonicalize (4 without u, 5 with; c its form); BackRef to
+    // one of a set of groups (an index into Program::refSets); Look, Group, BackRef and Repeat
+    // with ECMAScript's meaning, a Repeat clearing groups capFrom to capTo as each turn starts.
+    int ecmaFold = 0;
+    int refSet = -1;
+    bool ecma = false;
+    int capFrom = 0, capTo = -1;
 };
 
 class Parser {
@@ -374,6 +483,10 @@ public:
 
     int parse() {
         if (flags_ & kSnippy) return snippyParseAll();
+        if (flags_ & kEcma) {
+            p_.ecma = true;
+            return ecmaParseAll();
+        }
         if (flags_ & kLiteral) {
             const int seq = add(Node{Node::Concat});
             for (char32_t ch : s_) {
@@ -1067,6 +1180,9 @@ private:
 
     // ---- Snippy's syntax: Python's re, read by regex_snippy.inc ----
 #include "regex_snippy.inc"
+
+    // ---- ECMAScript's syntax: JSnip's RegExp, read by regex_ecma.inc ----
+#include "regex_ecma.inc"
 };
 
 // ---- Compiling ----
@@ -1151,10 +1267,13 @@ public:
     int here() const { return static_cast<int>(p_.code.size()); }
 
     // A part compiled as a program of its own (a look-around or an atomic group): its start.
-    int sub(int node, bool behind) {
+    int sub(int node, bool behind, bool backwards = false) {
         std::vector<Inst> saved;
         saved.swap(p_.code);
+        const bool wasBack = back_;
+        back_ = backwards;
         compile(node);
+        back_ = wasBack;
         if (behind) emit(Inst{Op::AtTarget});
         emit(Inst{Op::Match});
         std::vector<Inst> body;
@@ -1170,18 +1289,29 @@ public:
         switch (n.kind) {
             case Node::Empty: return;
             case Node::Char: {
-                Inst inst{n.snippyFold ? Op::CharFoldSnippy : n.fold ? Op::CharFold : n.asciiFold ? Op::CharFoldAscii : Op::Char};
+                Inst inst{n.ecmaFold != 0 ? Op::ECharFold
+                          : back_         ? Op::CharBack
+                          : n.snippyFold  ? Op::CharFoldSnippy
+                          : n.fold        ? Op::CharFold
+                          : n.asciiFold   ? Op::CharFoldAscii
+                                          : Op::Char};
                 inst.c = n.c;
+                inst.b = n.ecmaFold;
+                inst.behind = back_;
                 emit(inst);
                 return;
             }
             case Node::Class: {
-                Inst inst{Op::Class};
+                Inst inst{back_ ? Op::ClassBack : Op::Class};
                 inst.a = n.cls;
                 emit(inst);
                 return;
             }
             case Node::Dot: {
+                if (back_) {
+                    emit(Inst{Op::AnyBack});  // ECMAScript's, with s: any character
+                    return;
+                }
                 Inst inst{n.dotAll ? Op::AnyAll : Op::AnyLine};
                 inst.flag = n.unixLines;
                 emit(inst);
@@ -1195,6 +1325,7 @@ public:
                 return;
             }
             case Node::Group: {
+                // Backwards, a group is come to at its end and left at its start.
                 if (n.group >= 0) {
                     Inst open{Op::Save};
                     open.a = 2 * n.group;
@@ -1204,11 +1335,16 @@ public:
                 if (n.group >= 0) {
                     Inst close{Op::Save};
                     close.a = 2 * n.group + 1;
+                    close.behind = back_;
                     emit(close);
                 }
                 return;
             }
             case Node::Concat:
+                if (back_) {
+                    for (auto k = n.kids.rbegin(); k != n.kids.rend(); ++k) compile(*k);
+                    return;
+                }
                 for (int k : n.kids) compile(k);
                 return;
             case Node::Alt: {
@@ -1228,6 +1364,15 @@ public:
                 return;
             }
             case Node::BackRef: {
+                if (n.ecma) {
+                    Inst inst{Op::EBackRef};
+                    inst.a = n.group;
+                    inst.b = n.refSet + 1;
+                    inst.c = static_cast<uint32_t>(n.foldMode);
+                    inst.behind = back_;
+                    emit(inst);
+                    return;
+                }
                 if (n.group > p_.groups || n.group < 1) {
                     // A reference to a group that never takes part matches nothing, as in Java.
                     Inst inst{Op::BackRef};
@@ -1245,6 +1390,13 @@ public:
                 Inst inst{Op::Look};
                 inst.flag = n.negative;
                 inst.behind = n.behind;
+                if (n.ecma) {
+                    // ECMAScript's: a look-behind matched backwards from here, to wherever it starts.
+                    inst.c = n.behind ? 1 : 0;
+                    inst.a = sub(n.kids[0], false, n.behind);
+                    emit(inst);
+                    return;
+                }
                 if (n.behind && n.behindWidth >= 0) {
                     // CPython's: of one width, worked out as CPython does.
                     inst.minLen = inst.maxLen = static_cast<int>(std::min<int64_t>(n.behindWidth, INT32_MAX));
@@ -1289,6 +1441,10 @@ public:
                     inst.a = sub(i, false);
                     greedyOnce_ = saved;
                     emit(inst);
+                    return;
+                }
+                if (n.ecma) {
+                    ecmaRepeat(n);
                     return;
                 }
                 const int child = n.kids[0];
@@ -1361,6 +1517,120 @@ public:
         }
     }
 
+    // ECMAScript's repeat (22.2.2.3.1, RepeatMatcher): each turn starts with the groups inside
+    // cleared, and a turn past the fewest that takes nothing fails (where Java's ends the loop).
+    void ecmaRepeat(const Node& n) {
+        const int child = n.kids[0];
+        const bool lazy = n.greed == Node::Lazy;
+        const bool clears = n.capTo >= n.capFrom;
+        const auto clear = [&] {
+            if (!clears) return;
+            Inst reset{Op::ResetCaps};
+            reset.a = n.capFrom;
+            reset.b = n.capTo;
+            emit(reset);
+        };
+        if (n.min > kWrittenOut || n.max > kWrittenOut) {
+            // Counted: set; top: (on, out or either); turn; [empty check]; one more; jmp top.
+            const int counter = p_.loops++;
+            const bool empty = canBeEmpty(child);
+            const int start = empty ? p_.loops++ : -1;
+            Inst set{Op::CountSet};
+            set.a = counter;
+            emit(set);
+            Inst top{Op::CountTop};
+            top.a = counter;
+            top.minLen = n.min;
+            top.maxLen = n.max;
+            top.flag = lazy;
+            const int topAt = emit(top);
+            clear();
+            if (empty) {
+                Inst mark{Op::LoopSet};
+                mark.a = start;
+                emit(mark);
+            }
+            compile(child);
+            if (empty) {
+                Inst check{Op::CountEmpty};
+                check.a = counter;
+                check.b = start;
+                check.minLen = n.min;
+                emit(check);
+            }
+            Inst more{Op::CountInc};
+            more.a = counter;
+            emit(more);
+            Inst back{Op::Jmp};
+            back.a = topAt;
+            emit(back);
+            at(topAt).b = here();
+            return;
+        }
+        const int before = here();
+        for (int k = 0; k < n.min; k++) {
+            clear();
+            compile(child);
+            if (here() == before) break;  // a part that compiles to nothing, once
+        }
+        if (n.max == n.min) return;
+        const Node::Kind childKind = n_[static_cast<size_t>(child)].kind;
+        if (n.max < 0 && !lazy && !back_ && (childKind == Node::Char || childKind == Node::Class || childKind == Node::Dot)) {
+            compile(child);
+            Inst& one = at(here() - 1);
+            one.test = one.op;
+            one.op = Op::Run;
+            return;
+        }
+        const bool empty = canBeEmpty(child);
+        const int reg = empty ? p_.loops++ : -1;
+        const auto body = [&] {
+            clear();
+            if (empty) {
+                Inst mark{Op::LoopSet};
+                mark.a = reg;
+                emit(mark);
+            }
+            compile(child);
+            if (empty) {
+                Inst check{Op::LoopCheck};
+                check.a = reg;
+                check.flag = true;  // an empty turn fails
+                emit(check);
+            }
+        };
+        if (n.max < 0) {
+            const int loop = emit(Inst{Op::Split});
+            const int start = here();
+            body();
+            Inst back{Op::Jmp};
+            back.a = loop;
+            emit(back);
+            const int out = here();
+            at(loop).a = lazy ? out : start;
+            at(loop).b = lazy ? start : out;
+            return;
+        }
+        std::vector<int> splits;
+        for (int k = n.min; k < n.max; k++) {
+            const int split = emit(Inst{Op::Split});
+            splits.push_back(split);
+            at(split).a = here();
+            body();
+            if (here() == split + 1) {
+                p_.code.pop_back();
+                splits.pop_back();
+                break;
+            }
+        }
+        const int out = here();
+        for (int split : splits) {
+            const int start = at(split).a;
+            at(split).a = lazy ? out : start;
+            at(split).b = lazy ? start : out;
+        }
+    }
+
     // Places the programs of look-arounds and atomic groups after the main one, settling where
     // each starts, and their own jumps.
     void finish() {
@@ -1375,12 +1645,12 @@ public:
                 p_.splitNumber[static_cast<size_t>(pc)] = p_.splits;
                 p_.splits += 2;
             }
-            if (op == Op::BackRef || op == Op::IfGroup) memo = false;
+            if (op == Op::BackRef || op == Op::EBackRef || op == Op::IfGroup) memo = false;
         }
         // A back reference in a part's program counts too.
         for (const auto& body : pending_)
             for (const Inst& inst : body)
-                if (inst.op == Op::BackRef || inst.op == Op::LoopSet || inst.op == Op::IfGroup) memo = false;
+                if (inst.op == Op::BackRef || inst.op == Op::EBackRef || inst.op == Op::LoopSet || inst.op == Op::IfGroup) memo = false;
         p_.memo = memo && p_.splits > 0;
         for (size_t k = 0; k < pending_.size(); k++) {
             const int base = here();
@@ -1389,7 +1659,7 @@ public:
                 if (inst.op == Op::Split) {
                     inst.a += base;
                     inst.b += base;
-                } else if (inst.op == Op::LoopCheck || inst.op == Op::IfGroup) {
+                } else if (inst.op == Op::LoopCheck || inst.op == Op::IfGroup || inst.op == Op::CountTop) {
                     inst.b += base;
                 } else if (inst.op == Op::Jmp) {
                     inst.a += base;
@@ -1408,6 +1678,8 @@ private:
     std::vector<std::vector<Inst>> pending_;
     std::vector<int> starts_;
     int greedyOnce_ = -1;  // a possessive repeat being compiled as the greedy one inside it
+    bool back_ = false;    // compiling an ECMAScript look-behind's part, matched backwards
+    static constexpr int kWrittenOut = 100;  // an ECMAScript repeat of more turns than this is counted
 };
 
 // Where a match must start: the start of the input, or at a given character.
@@ -1415,7 +1687,7 @@ void firstOf(const std::vector<Node>& nodes, int i, Program& p) {
     const Node& n = nodes[static_cast<size_t>(i)];
     switch (n.kind) {
         case Node::Char:
-            if (!n.fold && !n.asciiFold && !n.snippyFold) {
+            if (!n.fold && !n.asciiFold && !n.snippyFold && n.ecmaFold == 0) {
                 p.hasFirst = true;
                 p.first = n.c;
             }
@@ -1503,6 +1775,90 @@ public:
                     ok = pos < static_cast<int64_t>(n_) && snippyForm(s_->at(static_cast<size_t>(pos))) == inst.c;
                     if (ok) pos++, pc++;
                     break;
+                case Op::CharBack:
+                    ok = pos > 0 && s_->at(static_cast<size_t>(pos - 1)) == inst.c;
+                    if (ok) pos--, pc++;
+                    break;
+                case Op::ClassBack:
+                    ok = pos > 0 && inClass(p_, inst.a, s_->at(static_cast<size_t>(pos - 1)));
+                    if (ok) pos--, pc++;
+                    break;
+                case Op::AnyBack:
+                    ok = pos > 0;
+                    if (ok) pos--, pc++;
+                    break;
+                case Op::ECharFold:
+                    if (inst.behind) {
+                        ok = pos > 0 && ecmaCanon(inst.b, s_->at(static_cast<size_t>(pos - 1))) == inst.c;
+                        if (ok) pos--, pc++;
+                    } else {
+                        ok = pos < static_cast<int64_t>(n_) && ecmaCanon(inst.b, s_->at(static_cast<size_t>(pos))) == inst.c;
+                        if (ok) pos++, pc++;
+                    }
+                    break;
+                case Op::CountSet:
+                    stack_.push_back(Entry{Entry::Register, 0, regs_[static_cast<size_t>(inst.a)], inst.a});
+                    regs_[static_cast<size_t>(inst.a)] = 0;
+                    pc++;
+                    break;
+                case Op::CountInc:
+                    stack_.push_back(Entry{Entry::Register, 0, regs_[static_cast<size_t>(inst.a)], inst.a});
+                    regs_[static_cast<size_t>(inst.a)]++;
+                    pc++;
+                    break;
+                case Op::CountEmpty:
+                    ok = !(regs_[static_cast<size_t>(inst.a)] >= inst.minLen && regs_[static_cast<size_t>(inst.b)] == pos);
+                    if (ok) pc++;
+                    break;
+                case Op::CountTop: {
+                    const int64_t turns = regs_[static_cast<size_t>(inst.a)];
+                    if (turns < inst.minLen) {
+                        pc++;
+                    } else if (inst.maxLen >= 0 && turns >= inst.maxLen) {
+                        pc = inst.b;
+                    } else if (!inst.flag) {
+                        stack_.push_back(Entry{Entry::Alt, inst.b, pos, 0});
+                        pc++;
+                    } else {
+                        stack_.push_back(Entry{Entry::Alt, pc + 1, pos, 0});
+                        pc = inst.b;
+                    }
+                    break;
+                }
+                case Op::ResetCaps:
+                    for (int g = inst.a; g <= inst.b; g++)
+                        for (size_t slot : {static_cast<size_t>(2 * g), static_cast<size_t>(2 * g + 1)})
+                            if (caps_[slot] != -1) {
+                                stack_.push_back(Entry{Entry::Capture, 0, caps_[slot], static_cast<int64_t>(slot)});
+                                caps_[slot] = -1;
+                            }
+                    pc++;
+                    break;
+                case Op::EBackRef: {
+                    // The group (of those of its name) that took part; none matches the empty text.
+                    int g = inst.a;
+                    if (inst.b > 0)
+                        for (int k : p_.refSets[static_cast<size_t>(inst.b - 1)])
+                            if (caps_[static_cast<size_t>(2 * k + 1)] >= 0) {
+                                g = k;
+                                break;
+                            }
+                    const int64_t from = caps_[static_cast<size_t>(2 * g)], to = caps_[static_cast<size_t>(2 * g + 1)];
+                    if (from < 0 || to < from) {
+                        pc++;
+                        break;
+                    }
+                    const int64_t length = to - from;
+                    const int64_t at = inst.behind ? pos - length : pos;
+                    ok = at >= 0 && at + length <= static_cast<int64_t>(n_);
+                    const int mode = static_cast<int>(inst.c);
+                    for (int64_t k = 0; ok && k < length; k++) {
+                        const uint32_t a = s_->at(static_cast<size_t>(from + k)), b = s_->at(static_cast<size_t>(at + k));
+                        ok = a == b || (mode != 0 && ecmaCanon(mode, a) == ecmaCanon(mode, b));
+                    }
+                    if (ok) pos = inst.behind ? at : pos + length, pc++;
+                    break;
+                }
                 case Op::IfGroup: {
                     const int64_t from = caps_[static_cast<size_t>(2 * inst.a)], to = caps_[static_cast<size_t>(2 * inst.a + 1)];
                     pc = from >= 0 && to >= from ? pc + 1 : inst.b;
@@ -1550,8 +1906,10 @@ public:
                         const int start = inst.a - 1;
                         stack_.push_back(Entry{Entry::Capture, 0, caps_[static_cast<size_t>(start)], start});
                         stack_.push_back(Entry{Entry::Capture, 0, caps_[static_cast<size_t>(inst.a)], inst.a});
-                        caps_[static_cast<size_t>(start)] = regs_[static_cast<size_t>(p_.loops + start / 2)];
-                        caps_[static_cast<size_t>(inst.a)] = pos;
+                        const int64_t held = regs_[static_cast<size_t>(p_.loops + start / 2)];
+                        // Backwards (an ECMAScript look-behind's group) the one held is the end.
+                        caps_[static_cast<size_t>(start)] = inst.behind ? pos : held;
+                        caps_[static_cast<size_t>(inst.a)] = inst.behind ? held : pos;
                         if (p_.lastSlot >= 0) {
                             // CPython's lastindex: the group closed last.
                             stack_.push_back(Entry{Entry::Capture, 0, caps_[static_cast<size_t>(p_.lastSlot)], p_.lastSlot});
@@ -1566,7 +1924,13 @@ public:
                     pc++;
                     break;
                 case Op::LoopCheck:
-                    // An iteration that took nothing ends the loop, what it captured kept, as in Java.
+                    // An iteration that took nothing ends the loop, what it captured kept, as in
+                    // Java; in ECMAScript's (flag) it fails.
+                    if (inst.flag) {
+                        ok = regs_[static_cast<size_t>(inst.a)] != pos;
+                        if (ok) pc++;
+                        break;
+                    }
                     pc = regs_[static_cast<size_t>(inst.a)] == pos ? inst.b : pc + 1;
                     break;
                 case Op::Match:
@@ -1631,7 +1995,9 @@ public:
                     break;
                 case Op::LineStart:
                     // CPython's ^ in MULTILINE: at the start and after every \n, the end of the text too.
-                    ok = inst.c == 1 ? pos == 0 || ch(pos - 1) == '\n' : lineStart(pos, inst.flag);
+                    ok = inst.c == 1   ? pos == 0 || ch(pos - 1) == '\n'
+                         : inst.c == 2 ? pos == 0 || isEcmaLineTerminator(ch(pos - 1))
+                                       : lineStart(pos, inst.flag);
                     if (ok) pc++;
                     break;
                 case Op::EndFinal:
@@ -1639,12 +2005,12 @@ public:
                     if (ok) pc++;
                     break;
                 case Op::LineEnd:
-                    ok = dollar(pos, true, inst.flag);
+                    ok = inst.c == 2 ? pos == static_cast<int64_t>(n_) || isEcmaLineTerminator(ch(pos)) : dollar(pos, true, inst.flag);
                     if (ok) pc++;
                     break;
                 case Op::WordBoundary:
                 case Op::NotWordBoundary: {
-                    const auto word = [&](uint32_t c) { return inst.c == 1 ? snippyIs(c, kSnippyWord) : isAsciiWord(c); };
+                    const auto word = [&](uint32_t c) { return inst.c == 1 ? snippyIs(c, kSnippyWord) : inst.c == 3 ? isEcmaWordUI(c) : isAsciiWord(c); };
                     const bool before = pos > 0 && word(s_->at(static_cast<size_t>(pos - 1)));
                     const bool after = pos < static_cast<int64_t>(n_) && word(s_->at(static_cast<size_t>(pos)));
                     ok = (before != after) == (inst.op == Op::WordBoundary);
@@ -1677,7 +2043,7 @@ public:
                     const size_t mark = stack_.size();
                     bool found = false;
                     depth_++;
-                    if (!inst.behind) {
+                    if (!inst.behind || inst.c == 1) {
                         int64_t e;
                         found = run(inst.a, pos, e);
                     } else {
@@ -1795,6 +2161,7 @@ public:
             case Op::CharFold: return fold(c) == inst.c;
             case Op::CharFoldAscii: return c < 0x80 && (c | 0x20) == inst.c;
             case Op::CharFoldSnippy: return snippyForm(c) == inst.c;
+            case Op::ECharFold: return ecmaCanon(inst.b, c) == inst.c;
             case Op::AnyAll: return true;
             case Op::AnyLine: return !isLineTerminator(c, inst.flag);
             default: return inClass(p_, inst.a, c);
@@ -1932,6 +2299,10 @@ Pattern::Pattern(const std::u32string& pattern, uint32_t flags) : program_(std::
                 if (inClassSnippy(p, static_cast<int>(k), c)) bits[c >> 6] |= uint64_t{1} << (c & 63);
                 continue;
             }
+            if (p.classFold[k] >= 4) {
+                if (inClassEcma(p, static_cast<int>(k), c, p.classFold[k])) bits[c >> 6] |= uint64_t{1} << (c & 63);
+                continue;
+            }
             bool in = inClassRaw(p, static_cast<int>(k), c);
             const bool letter = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
             if (!in && p.classFold[k] != 0 && letter) {
@@ -1954,6 +2325,7 @@ Pattern::~Pattern() = default;
 int Pattern::groupCount() const { return program_->groups; }
 int Pattern::snippyFlags() const { return program_->snippyFlags; }
 const std::map<std::string, int>& Pattern::groupNames() const { return program_->names; }
+const std::vector<std::pair<std::string, int>>& Pattern::ecmaNames() const { return program_->ecmaNames; }
 
 bool Pattern::match(const ObjString* text, size_t from, Mode mode, std::vector<int64_t>& groups, const std::function<void()>* stop, size_t end,
                     int64_t notEmptyAt) const {

@@ -58,6 +58,9 @@ int decimalValue(uint32_t c);
 uint32_t toUpper(uint32_t c);
 uint32_t toLower(uint32_t c);
 uint32_t toTitle(uint32_t c);
+// The simple case folding (CaseFolding.txt's C and S lines; the character itself where it has
+// neither), one character for one, as ECMAScript's regular expressions with u and i compare.
+uint32_t simpleFold(uint32_t c);
 
 // A string in upper or lower case as Java's String.toUpperCase(Locale.ROOT) and toLowerCase
 // give it: the full mappings (ß to SS, İ to i̇), and a final Σ as ς. UTF-8 in and out.

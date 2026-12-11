@@ -322,7 +322,7 @@ fun jsInstallStringMethods(r : JsRealm, p : JsObject) {
       if (jsIsRegExp(searchValue)) {
         val flags = jsGet(searchValue, "flags")
         if (flags === jsUndefined or flags === null) { jsThrowType("String.prototype.replaceAll called with a non-global RegExp argument") }
-        if (!jsToString(flags).contains("g")) { jsThrowType("replaceAll must be called with a global RegExp") }
+        if (!jsToString(flags).contains("g")) { jsThrowType("String.prototype.replaceAll called with a non-global RegExp argument") }
       }
       val m = jsGetMethod(searchValue, jsSymReplace)
       if (m !== jsUndefined) { return@jsMethod jsCall(m, searchValue, [o, replaceValue]) }
@@ -429,8 +429,9 @@ fun jsInstallStringMethods(r : JsRealm, p : JsObject) {
     sb.toString()
   })
   jsMethod(p, "trim", 0, { t, a, n -> jsTrim(jsThisString(t, "trim")) })
-  jsMethod(p, "trimEnd", 0, { t, a, n -> jsTrim(jsThisString(t, "trimEnd"), false, true) })
-  jsMethod(p, "trimStart", 0, { t, a, n -> jsTrim(jsThisString(t, "trimStart"), true, false) })
+  val trimEnd = jsMethod(p, "trimEnd", 0, { t, a, n -> jsTrim(jsThisString(t, "trimEnd"), false, true) })
+  val trimStart = jsMethod(p, "trimStart", 0, { t, a, n -> jsTrim(jsThisString(t, "trimStart"), true, false) })
+  jsInstallStringAnnexB(p, trimStart, trimEnd)
   jsMethod(p, "valueOf", 0, { t, a, n -> jsThisStringValue(t, "valueOf") })
   val values = jsMethod(p, jsSymIterator, 0, { t, a, n ->
     JsStringIterator(jsRealm.stringIteratorProto, jsThisString(t, "[Symbol.iterator]"))
@@ -469,3 +470,43 @@ fun jsLocaleCompare(a : string, b : string) : int {
 
 // normalize: until ww has Unicode normalization, the text as it is where it is ASCII.
 fun jsNormalize(s : string, form : string) : string => s
+
+// Annex B's methods of String.prototype (B.2.2): substr, the HTML methods, and trimLeft and
+// trimRight, the same functions as trimStart and trimEnd.
+fun jsInstallStringAnnexB(p : JsObject, trimStart : JsFunc, trimEnd : JsFunc) {
+  jsMethod(p, "substr", 2, { t, a, n ->
+    val s = jsThisString(t, "substr")
+    val size = s.utf16Size.toFloat()
+    var start = jsToIntegerOrInfinity(jsArg(a, 0))
+    start = start < 0.0 ? Math.max(size + start, 0.0) : Math.min(start, size)
+    val len = jsArg(a, 1) === jsUndefined ? size : Math.min(Math.max(jsToIntegerOrInfinity(jsArg(a, 1)), 0.0), size)
+    val end = Math.min(start + len, size)
+    start >= end ? "" : s.utf16Slice(start.toInt(), end.toInt())
+  })
+  // B.2.2.2.1 CreateHTML: <tag attribute="value">this</tag>, the value's " written &quot;.
+  fun html(name : string, tag : string, attribute : string) {
+    jsMethod(p, name, attribute.isEmpty() ? 0 : 1, { t, a, n ->
+      val s = jsThisString(t, name)
+      val sb = StringBuilder("<").append(tag)
+      if (!attribute.isEmpty()) {
+        sb.append(' ').append(attribute).append("=\"").append(jsToString(jsArg(a, 0)).replace("\"", "&quot;")).append('"')
+      }
+      sb.append('>').append(s).append("</").append(tag).append('>').toString()
+    })
+  }
+  html("anchor", "a", "name")
+  html("big", "big", "")
+  html("blink", "blink", "")
+  html("bold", "b", "")
+  html("fixed", "tt", "")
+  html("fontcolor", "font", "color")
+  html("fontsize", "font", "size")
+  html("italics", "i", "")
+  html("link", "a", "href")
+  html("small", "small", "")
+  html("strike", "strike", "")
+  html("sub", "sub", "")
+  html("sup", "sup", "")
+  p.defineOwn("trimLeft", jsDataDesc(trimStart, jsWritable | jsConfigurable))
+  p.defineOwn("trimRight", jsDataDesc(trimEnd, jsWritable | jsConfigurable))
+}

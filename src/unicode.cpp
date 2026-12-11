@@ -162,6 +162,23 @@ uint32_t toUpper(uint32_t c) { return moved(c, recordOf(c).upper); }
 uint32_t toLower(uint32_t c) { return moved(c, recordOf(c).lower); }
 uint32_t toTitle(uint32_t c) { return moved(c, recordOf(c).title); }
 
+uint32_t simpleFold(uint32_t c) {
+    const UnicodeRecord& r = recordOf(c);
+    if (r.special == 0 || kUnicodeSpecial[r.special - 1].foldLength == 0) return moved(c, r.fold);  // a C line, or none
+    // A full folding (an F line): the S line beside it, where there is one, else the character itself.
+    if ((c >= 0x1F88 && c <= 0x1F8F) || (c >= 0x1F98 && c <= 0x1F9F) || (c >= 0x1FA8 && c <= 0x1FAF)) return c - 8;
+    switch (c) {
+        case 0x1E9E: return 0xDF;
+        case 0x1FBC: return 0x1FB3;
+        case 0x1FCC: return 0x1FC3;
+        case 0x1FFC: return 0x1FF3;
+        case 0x1FD3: return 0x390;
+        case 0x1FE3: return 0x3B0;
+        case 0xFB05: return 0xFB06;
+        default: return c;
+    }
+}
+
 std::u32string upper(const std::u32string& s) {
     std::u32string out;
     out.reserve(s.size());

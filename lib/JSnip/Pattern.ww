@@ -67,6 +67,11 @@ internal class JsPatternReader {
 
   internal fun fail(description : string) : JsPatternError => JsPatternError(description)
 
+  // At a quantifier with nothing before it to repeat: V8's words, "Lone quantifier brackets" for
+  // a { that does not begin a whole {n}, {n,} or {n,m}.
+  internal fun nothingToRepeat() : JsPatternError =>
+    fail(current() == '{'.code and bracedQuantifierEnd(pos) < 0 ? "Lone quantifier brackets" : "Nothing to repeat")
+
   internal fun at(i : int) : int => i < units.size ? units[i] : -1
   internal fun current() : int => at(pos)
   internal fun ahead(n : int) : int => at(pos + n)
@@ -154,12 +159,12 @@ internal class JsPatternReader {
     // Assertions.
     if (c == '^'.code or c == '$'.code) {
       pos += 1
-      if (isQuantifierStart()) { throw fail("Nothing to repeat") }
+      if (isQuantifierStart()) { throw nothingToRepeat() }
       return
     }
     if (c == '\\'.code and (ahead(1) == 'b'.code or ahead(1) == 'B'.code)) {
       pos += 2
-      if (isQuantifierStart()) { throw fail("Nothing to repeat") }
+      if (isQuantifierStart()) { throw nothingToRepeat() }
       return
     }
     if (c == '('.code and ahead(1) == '?'.code) {
@@ -171,13 +176,15 @@ internal class JsPatternReader {
         if (!eat(')'.code)) { throw fail("Unterminated group") }
         // Annex B: a lookahead may be quantified where there is no u or v.
         if (isQuantifierStart()) {
-          if (unicode or lookbehind) { throw fail(lookbehind or unicode ? "Invalid quantifier" : "Nothing to repeat") }
+          if (unicode or lookbehind) {
+            throw fail(current() == '{'.code and bracedQuantifierEnd(pos) < 0 ? "Incomplete quantifier" : "Invalid quantifier")
+          }
           readQuantifier()
         }
         return
       }
     }
-    if (isQuantifierStart()) { throw fail("Nothing to repeat") }
+    if (isQuantifierStart()) { throw nothingToRepeat() }
     readAtom()
     if (isQuantifierStart()) { readQuantifier() }
   }
@@ -220,7 +227,7 @@ internal class JsPatternReader {
       pos += 1
     }
     eat('?'.code)
-    if (isQuantifierStart()) { throw fail("Nothing to repeat") }
+    if (isQuantifierStart()) { throw nothingToRepeat() }
   }
 
   // Decimal digits as a number, held at 2^31 - 1 where it is larger (only its order matters).
@@ -305,7 +312,7 @@ internal class JsPatternReader {
     val dash = eat('-'.code)
     if (dash) { removing = readModifierFlags() }
     if (current() != ':'.code) {
-      throw fail(current() == '-'.code ? "Multiple dashes in flag group" : pos < units.size and dash or adding.size > 0 ? "Invalid flag group" : "Invalid group")
+      throw fail(current() == '-'.code ? "Multiple dashes in flag group" : "Invalid group")
     }
     pos += 1
     if (dash and adding.isEmpty() and removing.isEmpty()) { throw fail("Invalid flag group") }
@@ -428,7 +435,7 @@ internal class JsPatternReader {
   }
 
   // \d \D \s \S \w \W, and with u or v \p{...} \P{...}: true where it was one.
-  internal fun readCharacterClassEscape() : bool throws JsPatternError {
+  internal fun readCharacterClassEscape(inClass : bool = false) : bool throws JsPatternError {
     val c = current()
     if (c == 'd'.code or c == 'D'.code or c == 's'.code or c == 'S'.code or c == 'w'.code or c == 'W'.code) {
       pos += 1
@@ -436,7 +443,7 @@ internal class JsPatternReader {
     }
     if (unicode and (c == 'p'.code or c == 'P'.code)) {
       pos += 1
-      readPropertyEscape(c == 'P'.code)
+      readPropertyEscape(c == 'P'.code, inClass)
       return true
     }
     return false
@@ -446,25 +453,26 @@ internal class JsPatternReader {
   internal var lastWasStrings = false
 
   // {name=value} or {name} after \p or \P.
-  internal fun readPropertyEscape(negated : bool) throws JsPatternError {
+  internal fun readPropertyEscape(negated : bool, inClass : bool) throws JsPatternError {
     lastWasStrings = false
-    if (!eat('{'.code)) { throw fail("Invalid property name") }
+    val bad = inClass ? "Invalid property name in character class" : "Invalid property name"
+    if (!eat('{'.code)) { throw fail(bad) }
     val name = readPropertyWord()
     var value : string? = null
     if (eat('='.code)) { value = readPropertyWord() }
-    if (!eat('}'.code)) { throw fail("Invalid property name") }
+    if (!eat('}'.code)) { throw fail(bad) }
     if (value != null) {
       if ((name == "General_Category" or name == "gc") and value!! in __jsCategoryValues) { return }
       if ((name == "Script" or name == "sc" or name == "Script_Extensions" or name == "scx") and value!! in __jsScriptValues) { return }
-      throw fail("Invalid property name")
+      throw fail(bad)
     }
     if (name in __jsCategoryValues or name in __jsBinaryProperties) { return }
     if (sets and name in __jsStringProperties) {
-      if (negated) { throw fail("Invalid property name") }
+      if (negated) { throw fail(bad) }
       lastWasStrings = true
       return
     }
-    throw fail("Invalid property name")
+    throw fail(bad)
   }
 
   internal fun readPropertyWord() : string {
@@ -500,7 +508,7 @@ internal class JsPatternReader {
         pos += 1
         return l % 32
       }
-      if (unicode) { throw fail("Invalid unicode escape") }
+      if (unicode) { throw fail("Invalid Unicode escape") }
       pos -= 1
       return '\\'.code
     }
@@ -604,7 +612,7 @@ internal class JsPatternReader {
       pos += 1
       return '-'.code
     }
-    if (readCharacterClassEscape()) { return -1 }
+    if (readCharacterClassEscape(true)) { return -1 }
     if (!unicode and e == 'c'.code) {
       // Annex B: \c with a letter, digit or _; else the \ itself (the c read next).
       val l = ahead(1)
@@ -685,7 +693,7 @@ internal class JsPatternReader {
       }
       if (e == 'd'.code or e == 'D'.code or e == 's'.code or e == 'S'.code or e == 'w'.code or e == 'W'.code or e == 'p'.code or e == 'P'.code) {
         pos += 1
-        readCharacterClassEscape()
+        readCharacterClassEscape(true)
         return JsSetOperand(lastWasStrings and (e == 'p'.code), false)
       }
     }

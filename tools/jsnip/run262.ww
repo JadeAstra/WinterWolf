@@ -88,11 +88,14 @@ class Test(val rel : string, val source : string, val flags : List<string>, val 
 val made : Set<string> = Set(["async-functions", "async-iteration", "Symbol.asyncIterator", "Promise", "promise-with-resolvers",
                                "AggregateError", "Map", "Set", "WeakMap", "WeakSet", "WeakRef", "FinalizationRegistry",
                                "Proxy", "Reflect", "Reflect.construct", "Array.fromAsync", "iterator-helpers",
-                               "explicit-resource-management", "iterator-sequencing"])
+                               "explicit-resource-management", "iterator-sequencing",
+                               "regexp-dotall", "regexp-lookbehind", "regexp-named-groups", "regexp-unicode-property-escapes",
+                               "regexp-match-indices", "regexp-v-flag", "regexp-modifiers", "regexp-duplicate-named-groups",
+                               "TypedArray", "ArrayBuffer", "DataView", "SharedArrayBuffer", "Atomics", "resizable-arraybuffer", "uint8array-base64"])
 val laterFeatures : Map<string, string> = {:}
 for f in ["async-functions", "async-iteration", "Symbol.asyncIterator", "Promise", "promise-with-resolvers", "Proxy", "Reflect",
           "Reflect.construct", "Map", "Set", "WeakMap", "WeakSet", "WeakRef", "FinalizationRegistry", "TypedArray", "ArrayBuffer",
-          "DataView", "SharedArrayBuffer", "Atomics", "resizable-arraybuffer", "immutable-arraybuffer", "cross-realm",
+          "DataView", "SharedArrayBuffer", "Atomics", "resizable-arraybuffer", "cross-realm",
           "AggregateError", "regexp-dotall", "regexp-lookbehind", "regexp-named-groups", "regexp-unicode-property-escapes",
           "regexp-match-indices", "regexp-v-flag", "regexp-modifiers", "regexp-duplicate-named-groups", "IsHTMLDDA", "host-gc-required",
           "Array.fromAsync", "iterator-helpers", "explicit-resource-management", "iterator-sequencing"] {
@@ -106,8 +109,8 @@ for f in ["decorators", "tail-call-optimization", "import-defer", "source-phase-
           "caller", "error-stack-accessor", "Math.sumPrecise", "await-dictionary"] {
   laterFeatures[f] = "not in the plan"
 }
-// Newer than Node 26, JSnip's measure: Iterator.zip and zipKeyed, chunks and windows, includes, join.
-for f in ["joint-iteration", "iterator-chunking", "iterator-includes", "Iterator.prototype.join"] {
+// Newer than Node 26, JSnip's measure: Iterator.zip and zipKeyed, chunks and windows, includes, join; immutable ArrayBuffers.
+for f in ["joint-iteration", "iterator-chunking", "iterator-includes", "Iterator.prototype.join", "immutable-arraybuffer"] {
   laterFeatures[f] = "newer than Node 26"
 }
 
@@ -173,6 +176,16 @@ for t in tests {
   }
   // The host's $262.evalScript (a second script in the realm, as a page's scripts are) comes
   // with J4's host functions; $262.createRealm's tests are cross-realm's, J3's, already.
+  // JSnip's main thread may block, as Node's may: a test for hosts where it may not is not JSnip's.
+  if ("CanBlockIsFalse" in t.flags) {
+    apart["for hosts whose main thread may not block"] = apart["for hosts whose main thread may not block", default = 0] + 1
+    continue
+  }
+  // Other agents (\$262.agent): JSnip runs one thread, with no workers.
+  if (t.source.contains("\$262.agent")) {
+    apart["other agents (\$262.agent): no workers in JSnip"] = apart["other agents (\$262.agent): no workers in JSnip", default = 0] + 1
+    continue
+  }
   if (t.source.contains("$262.evalScript")) {
     apart["the host's \$262.evalScript (J4)"] = apart["the host's \$262.evalScript (J4)", default = 0] + 1
     continue
@@ -192,8 +205,11 @@ fun textOf(r : Run) : string {
   if ("raw" in t.flags) { return t.source }
   val sb = StringBuilder()
   if (r.mode == "strict") { sb.append("\"use strict\";\n") }
-  // The host's print, which an async test's $DONE says how it ended with.
-  if ("async" in t.flags) { sb.append("var print = function (s) { console.log(String(s)); };\n") }
+  // The host's print, which an async test's $DONE says how it ended with (and a few others use).
+  sb.append("var print = function (s) { console.log(String(s)); };\n")
+  // The host's \$262, as much of it as a script in one realm has: a buffer detached by
+  // transferring it, gc as nothing.
+  sb.append("var \$262 = { global: globalThis, gc: function () {}, detachArrayBuffer: function (b) { if (!b.detached) b.transfer(); } };\n")
   for h in ["assert.js", "sta.js"] + ("async" in t.flags ? ["doneprintHandle.js"] : []) + t.includes {
     sb.append(harnessText(h)).append("\n")
   }
