@@ -38,6 +38,34 @@ enum Status { waiting, running, passed, failed, skipped }
 // What a check is.
 enum Kind { file, checker, testing, shell, cache, whole, described, page, icon, budgets }
 
+// How much longer ww's start-up takes on a processor than on the i9-14900KF the budgets were set
+// on, timed with the same build on each (runBudgets), keyed by part of the processor's name. The
+// first run and the run after a one-line change agree to within 2% on each. Intel's 2026-12-10
+// and 2026-12-11 (3,500 ms against 2,030 with 0.9.50288); the AMD's 2026-12-10 (its slow stretches
+// aside: it is for quick looks, intel for timings).
+val startUpFactors : Map<string, float> = {"i5-10400F": 1.72, "Ryzen 7 260": 1.15}
+
+// The processor's name as the system gives it ("" if it cannot be read): the registry's on Windows,
+// /proc/cpuinfo's model name on Linux.
+fun processorName() : string {
+  try {
+    if (System.os == OperatingSystem.windows) {
+      val p = Process(["reg", "query", "HKLM\\HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\0", "/v", "ProcessorNameString"],
+                      input = Stream.discard, error = Stream.discard)
+      val text = p.output.readText()
+      p.waitFor()
+      val at = text.indexOf("REG_SZ")
+      return at < 0 ? "" : text[at + 6..].trim()
+    }
+    val info = FilePath("/proc/cpuinfo")
+    if (info.exists()) {
+      val line = info.readLines().firstOrNull { it.startsWith("model name") }
+      if (line != null) { return line[line.indexOf(":") + 1..].trim() }
+    }
+  } catch (e : IOException) { }
+  return ""
+}
+
 // The start-up budgets' measure of a computer's speed (runBudgets): work that is not ww's checking
 // or compiling, each kind the best of five, in ms.
 val speedProbe = [
@@ -1006,6 +1034,15 @@ class Suite(val options : Options) {
       val g = Math.pow(probeBest["sort"]!! / 59.0 * (probeBest["tree"]!! / 40.0) * (probeBest["text"]!! / 90.0), 1.0 / 3.0)
       factor = Math.max(1.0, Math.round(g * 100.0) / 100.0)
     }
+    // The probes run on the ww being tested, so they come down as ww gets faster at their work
+    // (2026-12-11: tree 12 ms on the i9-14900KF, 40 when the budgets were set), and a slower
+    // computer's factor with them: intel's came to 1.24 where its start-up is 1.72 times this PC's,
+    // and it missed every budget. So a processor whose start-up has been timed against the
+    // i9-14900KF's, quietly and with the same build, takes that measured factor instead (the user,
+    // 2026-12-11: budget checks "should run there", on intel, not here).
+    val cpu = processorName()
+    val timed = startUpFactors.keys.firstOrNull { cpu.contains(it) }
+    if (timed != null) { factor = startUpFactors[timed]!! }
     val probeText = probeBest.size == 3 ?
       "sort ${Math.round(probeBest["sort"]!!)} ms, tree ${Math.round(probeBest["tree"]!!)}, text ${Math.round(probeBest["text"]!!)} (59, 40 and 90 where the budgets were set)" : "not timed"
 
@@ -1069,7 +1106,8 @@ class Suite(val options : Options) {
     val per = factor > 1.0 ? ", times $factor for this computer's speed" : ""
     fun ms(v : any) : string => "${Math.round((v as float) * 10.0) / 10.0} ms"
     item.measured = "program: ${parts.size} tests and examples, the standard library and Jade, $lines lines, $files files$leftOut\n" +
-                    "this computer's speed: $probeText, the budgets times $factor\n" +
+                    "this computer's speed: $probeText, the budgets times $factor" +
+                    (timed != null ? " (timed for the $timed)" : cpu.isEmpty() ? "" : " ($cpu)") + "\n" +
                     "ww starting:           ${ms(start)}\n" +
                     "first run:               ${ms(first[0])}  (budget ${firstBudget.toInt()}, 500 per 20,000 lines$per)    ${first[2]}\n" +
                     "second run, unchanged:   ${ms(second[0])}, ${ms(second[1])} on top of ww starting (budget ${secondBudget.toInt()}, 20 per 131 files$per)    ${second[2]}\n" +
