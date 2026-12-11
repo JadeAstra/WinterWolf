@@ -80,13 +80,32 @@ println(run(["--pair", code, "--address", "127.0.0.1:$serverPort", "--pair-port"
 val spareFree = waitFor { status().contains("test servers free: spare") }
 println(spareFree)   // expect: true
 if (!spareFree) { println(status(), FilePath(dir, "WinterWolf/test-hub/hub.log").readText()) }   // why, where it was not
-FilePath(repo, "tests/slower.ww").writeText("val until = clock() + 10.0\nwhile (clock() < until) { }\nprintln(\"slower\")   ${expects}slower\n")
+// It holds this computer until the test lets it go (at most 90 s): a time of its own raced the runs
+// below, and under a suite's load on intel it had ended before the run that was to wait behind it began.
+val release = FilePath(dir, "release")
+val releaseText = release.absolute.text.replace("\\", "/")
+FilePath(repo, "tests/slower.ww").writeText("val until = clock() + 90.0\nwhile (clock() < until and !FilePath(\"$releaseText\").exists()) { Thread.sleep(50.milliseconds) }\nprintln(\"slower\")   ${expects}slower\n")
 val busyHere = start(["--console", "--only", "slower.ww", "--ways", "script"])
 println(waitFor { status().contains("this computer: run 1") })   // expect: true
 val moved = run(["--console", "--only", "hello.ww", "--ways", "script"])
 println(moved.exitCode, moved.output.trim().lines().last(), moved.error.contains("the run goes to spare"))   // expect: 0 1 passed, 0 failed true
-val kept = run(["--console", "--only", "hello.ww", "--ways", "script", "--here"])
-println(kept.exitCode, kept.error.contains("the run goes to"), kept.error.contains("waiting: 1 before it on this computer"))   // expect: 0 false true
+// Kept here, it waits behind that run; once it says so, that run is let go of.
+val kept = start(["--console", "--only", "hello.ww", "--ways", "script", "--here"])
+val keptOutput = StringBuilder()
+val readingKept = thread { keptOutput.append(kept.output.readText()) }
+val keptErrors = StringBuilder()
+var keptWaited = false
+while (true) {
+  val line = kept.error.readLine() ?: break
+  keptErrors.append(line!!).append("\n")
+  if (line!!.contains("waiting: 1 before it on this computer")) {
+    keptWaited = true
+    release.writeText("")
+  }
+}
+release.writeText("")
+println(kept.waitFor(), keptErrors.toString().contains("the run goes to"), keptWaited)   // expect: 0 false true
+readingKept.get()
 println(busyHere.waitFor())   // expect: 0
 
 // The hub's order (the user, 2026-12-10: "first amd then intel and then on this pc only when the

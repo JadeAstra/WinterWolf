@@ -746,6 +746,28 @@ fun safePath(path : string) : bool {
   return path.split("/").all { it != "" and it != "." and it != ".." }
 }
 
+
+// When each file of the store was last marked used, by clock(): marked again an hour after at most.
+val storeTouched : Map<string, float> = {:}
+
+// Last runs' folders moved aside (gone-...), deleted on a thread of their own, one deleting at a
+// time; one a file of which is still open stays for the next run to try again.
+val goneDeleting = Atomic(false)
+fun clearGoneFolders() {
+  if (goneDeleting.exchange(true)) { return }
+  thread(daemon = true) {
+    try {
+      for (f in runs.list().filter { it.name.startsWith("gone-") and it.isDirectory() }) {
+        f.deleteRecursively()
+        if (f.exists()) { say("a last run's folder not all cleared, tried again next run: ${f.name}") }
+      }
+    } catch (e : IOException) {
+      say("the last runs' folders not cleared: ${e.message}")
+    } finally {
+      goneDeleting.set(false)
+    }
+  }
+}
 // The store kept to `keepStore` gigabytes: the files least lately used let go of first.
 fun trimStore() {
   val files = store.list().filter { it.isFile() }.sortedBy { it.lastModified()?.epochSeconds ?: 0 }.toList()
@@ -944,24 +966,46 @@ suspend fun run(wire : Wire, who : string, asked : view Map<string, any?>) throw
     }
     // The last run's window, left open with what it gave, closed: the folder is the new run's.
     closeLastWindow()
+    // Until the runner starts, "phase" says what is being done, so the hub shows it setting up, not
+    // running (the user, 2026-12-11: "it should say loading test or something else, not running if
+    // it's not currently running"; a run of 61,253 files took a minute or more to lay out on intel).
+    record.set("phase", "clearing the last run's folder")
     val folder = FilePath(runs, "current")
-    try {
-      folder.deleteRecursively()
-    } catch (e : IOException) {
-      throw IOException("the last run's folder ($folder) cannot be cleared, something still has a file of it open: ${e.message}")
+    // Moved aside at once and deleted after, on a thread of its own: deleting 61,000 files first
+    // held up every run.
+    if (folder.exists()) {
+      val aside = FilePath(runs, "gone-${runsMade}-${clock().toInt()}")
+      try {
+        folder.moveTo(aside)
+      } catch (e : IOException) {
+        throw IOException("the last run's folder ($folder) cannot be cleared, something still has a file of it open: ${e.message}")
+      }
     }
-    if (folder.exists()) { throw IOException("the last run's folder ($folder) cannot be cleared, something still has a file of it open") }
+    clearGoneFolders()
     folder.mkdir()
     var ww : FilePath? = null
+    val made = Set<string>()
+    val now = Instant.now()
+    var laid = 0
     for (e in entries) {
       val m = e as Map<string, any?>
       val target = FilePath(folder, m["path"] as string)
-      target.parent!!.mkdir()
-      val kept = FilePath(store, m["hash"] as string)
+      // Each folder made once, not once a file.
+      val parent = target.parent!!
+      if (made.add(parent.text)) { parent.mkdir() }
+      val hash = m["hash"] as string
+      val kept = FilePath(store, hash)
       try { target.createLink(kept) } catch (e2 : IOException) { kept.copyTo(target) }
-      try { kept.setTimes(lastModified = Instant.now()) } catch (e3 : IOException) { }
+      // Its use noted for keepStoreSize (least lately used let go of first), once an hour at most.
+      if (clock() - (storeTouched[hash] ?: -3600.0) >= 3600.0) {
+        try { kept.setTimes(lastModified = now) } catch (e3 : IOException) { }
+        storeTouched[hash] = clock()
+      }
       if (m["path"] == "ww.exe" or m["path"] == "ww") { ww = target }
+      laid += 1
+      if (laid % 5000 == 0) { record.set("phase", "laying out files: $laid of ${entries.size}") }
     }
+    record.set("phase", "starting the runner")
     if (ww == null) {
       wire.sendJson({"failed": "no ww in the run"})
       return
@@ -1000,6 +1044,8 @@ suspend fun run(wire : Wire, who : string, asked : view Map<string, any?>) throw
     // Ended with the server, however it ends (a tree started with limits is).
     val process = Process([ww!!.text] + runnerArguments(arguments, live, events, report, ww!!), directory = folder, environment = environment,
                           limits = ProcessLimits(processes = 2000))
+    record.set("phase", null)
+    record.set("runnerStarted", Instant.now().toString())
     if (runnerWindowed) { lastWindow = process }
     val output = StringBuilder()
     val errors = StringBuilder()

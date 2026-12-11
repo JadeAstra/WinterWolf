@@ -24,7 +24,12 @@ for (f in FilePath(tests, "runner").list()) {
   if (f.name.endsWith(".ww")) { f.copyTo(FilePath(repo, "tests/runner/${f.name}")) }
 }
 FilePath(repo, "tests/hello.ww").writeText("println(\"hello\")   ${expects}hello\n")
-FilePath(repo, "tests/slow.ww").writeText("val until = clock() + 4.0\nwhile (clock() < until) { }\nprintln(\"slow\")   ${expects}slow\n")
+// slow.ww holds this computer until the test lets it go (at most 90 s), held.ww until it is
+// stopped: a time of their own raced the runs below under a suite's load (2026-12-11, intel).
+val release = FilePath(dir, "release")
+val releaseText = release.absolute.text.replace("\\", "/")
+FilePath(repo, "tests/slow.ww").writeText("val until = clock() + 90.0\nwhile (clock() < until and !FilePath(\"$releaseText\").exists()) { Thread.sleep(50.milliseconds) }\nprintln(\"slow\")   ${expects}slow\n")
+FilePath(repo, "tests/held.ww").writeText("val until = clock() + 90.0\nwhile (clock() < until) { Thread.sleep(50.milliseconds) }\nprintln(\"held\")   ${expects}held\n")
 val runner = FilePath(repo, "tests/runner/run.ww").text
 
 fun freePort() : int {
@@ -73,9 +78,21 @@ println(report.readText().trim())                // expect: 1 passed, 0 failed
 // Two at once: the second waits for the first.
 val first = start(["--console", "--only", "slow.ww", "--ways", "script"])
 println(waitFor { status().contains("this computer: run 2") })   // expect: true
-val second = run(["--console", "--only", "hello.ww", "--ways", "script"])
+val second = start(["--console", "--only", "hello.ww", "--ways", "script"])
+val secondOutput = StringBuilder()
+val readingSecond = thread { secondOutput.append(second.output.readText()) }
+var secondWaited = false
+while (true) {
+  val line = second.error.readLine() ?: break
+  if (line!!.contains("waiting: 1 before it on this computer")) {
+    secondWaited = true
+    release.writeText("")
+  }
+}
+release.writeText("")
 println(first.waitFor(), first.output.readText().trim())   // expect: 0 1 passed, 0 failed
-println(second.exitCode, second.error.contains("waiting: 1 before it on this computer"))   // expect: 0 true
+println(second.waitFor(), secondWaited)   // expect: 0 true
+readingSecond.get()
 
 // A quiet hold: held at once, shown, and a run waits for it; ended, the run goes.
 val held = run(["--quiet", "5m", "a", "timing"])
@@ -87,7 +104,7 @@ println(run(["--quiet", "off"]).output.lines()[0])   // expect: 1 quiet hold(s) 
 println(waits.waitFor(), waits.output.readText().trim())   // expect: 0 1 passed, 0 failed
 
 // A runner that goes away: its run stopped.
-val gone = start(["--console", "--only", "slow.ww", "--ways", "script"])
+val gone = start(["--console", "--only", "held.ww", "--ways", "script"])
 println(waitFor { status().contains("this computer: run 6") })   // expect: true
 gone.kill()
 println(waitFor { status().contains("this computer: free") })   // expect: true

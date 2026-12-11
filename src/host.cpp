@@ -1,7 +1,8 @@
 // The real host (M6.6.2): files as the system has them. What was in the standard library's file
 // functions (stdlib.cpp) until the host came, and does the same.
 #include "host.h"
-#include "value.h"  // utf16Keeping, utf8Keeping
+#include "value.h"    // utf16Keeping, utf8Keeping
+#include "winpath.h"  // windowsFilePath, withoutLongPrefix
 
 #ifdef _WIN32
 #define NOMINMAX
@@ -26,6 +27,29 @@
 
 namespace ww {
 
+#ifdef _WIN32
+std::wstring windowsFilePath(const std::string& utf8, bool always) {
+    const std::u16string units = utf16Keeping(utf8);
+    std::wstring path(units.begin(), units.end());
+    if ((!always && path.size() < 248) || path.empty() || path.rfind(L"\\\\?\\", 0) == 0) return path;
+    // Made whole first, as the prefix turns off Windows' own handling of "/", "." and "..".
+    const DWORD size = GetFullPathNameW(path.c_str(), 0, nullptr, nullptr);
+    if (size == 0) return path;
+    std::wstring full(size, L'\0');
+    const DWORD length = GetFullPathNameW(path.c_str(), size, full.data(), nullptr);
+    if (length == 0 || length >= size) return path;
+    full.resize(length);
+    if (full.rfind(L"\\\\", 0) == 0) return L"\\\\?\\UNC\\" + full.substr(2);
+    return L"\\\\?\\" + full;
+}
+
+std::wstring withoutLongPrefix(const std::wstring& path) {
+    if (path.rfind(L"\\\\?\\UNC\\", 0) == 0) return L"\\\\" + path.substr(8);
+    if (path.rfind(L"\\\\?\\", 0) == 0) return path.substr(4);
+    return path;
+}
+#endif
+
 namespace {
 
 namespace fs = std::filesystem;
@@ -34,19 +58,22 @@ namespace fs = std::filesystem;
 // name holding half a UTF-16 pair alone (which Windows allows) comes back with the half kept
 // (kKeptSurrogateBase), and goes out as that half again, so the file can be opened by it.
 #ifdef _WIN32
-fs::path toPath(const std::string& utf8) {
-    const std::u16string units = utf16Keeping(utf8);
-    return fs::path(std::wstring(units.begin(), units.end()));
-}
+// Past 260 characters only with the \\?\ prefix (winpath.h); taken off again on the way back, so
+// the program never sees it (2026-12-11: a test server's copy of a deep worktree's test data).
+fs::path toPath(const std::string& utf8) { return fs::path(windowsFilePath(utf8)); }
+
+// A tree's top, prefixed however short, as the paths std::filesystem makes below it grow from it.
+fs::path treePath(const std::string& utf8) { return fs::path(windowsFilePath(utf8, true)); }
 
 std::string fromPath(const fs::path& path) {
-    const std::wstring& units = path.native();
+    const std::wstring units = withoutLongPrefix(path.native());
     return utf8Keeping(reinterpret_cast<const char16_t*>(units.data()), units.size());
 }
 #else
 // On Linux and macOS a name is bytes: one not UTF-8 comes back with each byte that is not part of a
 // character kept as U+DC80 to U+DCFF, and goes out as those bytes again (value.cpp).
 fs::path toPath(const std::string& utf8) { return fs::path(bytesKeeping(utf8)); }
+fs::path treePath(const std::string& utf8) { return toPath(utf8); }
 
 std::string fromPath(const fs::path& path) { return utf8KeepingBytes(path.native()); }
 #endif
@@ -456,7 +483,7 @@ public:
 
     bool remove(const std::string& path, std::error_code& ec) override { return fs::remove(toPath(path), ec) && !ec; }
     uint64_t removeAll(const std::string& path, std::error_code& ec) override {
-        return static_cast<uint64_t>(fs::remove_all(toPath(path), ec));
+        return static_cast<uint64_t>(fs::remove_all(treePath(path), ec));
     }
     void makeDirectory(const std::string& path, bool parents, std::error_code& ec) override {
         if (parents) fs::create_directories(toPath(path), ec);

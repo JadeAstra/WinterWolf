@@ -63,6 +63,7 @@ extern char** environ;
 #include "charset.h"
 #include "sandbox.h"
 #include "vm.h"
+#include "winpath.h"
 
 namespace ww {
 
@@ -551,7 +552,7 @@ struct Stream {
                 closesocket(socket);  // a thread in accept or recv returns with an error
                 socket = INVALID_SOCKET;
             }
-            if (removesFile) DeleteFileW(widen(unixPath).c_str());
+            if (removesFile) DeleteFileW(windowsFilePath(unixPath).c_str());
             return;
         }
         tree.reset();  // with limits, what is left of the tree ends with it
@@ -996,7 +997,7 @@ struct Spawn {
 // being one.
 std::error_code windowsOpenError(const std::string& path, DWORD code) {
     if (code == ERROR_ACCESS_DENIED) {
-        const DWORD attributes = GetFileAttributesW(widen(path).c_str());
+        const DWORD attributes = GetFileAttributesW(windowsFilePath(path).c_str());
         if (attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_DIRECTORY) != 0) return std::make_error_code(std::errc::is_a_directory);
     }
     return std::error_code(static_cast<int>(code), std::system_category());
@@ -1005,7 +1006,7 @@ std::error_code windowsOpenError(const std::string& path, DWORD code) {
 // Opened to read ("r") or to read and write ("rw", made if it is not there), others free to read
 // and write it too, as Java's RandomAccessFile leaves it.
 bool openRandom(const std::string& path, bool writable, Outcome& out) {
-    HANDLE handle = CreateFileW(widen(path).c_str(), GENERIC_READ | (writable ? GENERIC_WRITE : 0), FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+    HANDLE handle = CreateFileW(windowsFilePath(path).c_str(), GENERIC_READ | (writable ? GENERIC_WRITE : 0), FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                                 nullptr, writable ? OPEN_ALWAYS : OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (handle == INVALID_HANDLE_VALUE) {
         const DWORD code = GetLastError();
@@ -1101,7 +1102,7 @@ bool syncOpen(Stream& s, std::string& error) {
 
 bool openFile(const std::string& path, const std::string& mode, Outcome& out) {
     const bool reading = mode == "r";
-    HANDLE handle = CreateFileW(widen(path).c_str(), reading ? GENERIC_READ : (mode == "a" ? FILE_APPEND_DATA : GENERIC_WRITE),
+    HANDLE handle = CreateFileW(windowsFilePath(path).c_str(), reading ? GENERIC_READ : (mode == "a" ? FILE_APPEND_DATA : GENERIC_WRITE),
                                 FILE_SHARE_READ | (reading ? FILE_SHARE_WRITE : 0), nullptr,
                                 reading ? OPEN_EXISTING : (mode == "a" ? OPEN_ALWAYS : CREATE_ALWAYS), FILE_ATTRIBUTE_NORMAL, nullptr);
     if (handle == INVALID_HANDLE_VALUE) {
@@ -1182,7 +1183,7 @@ void openRedirect(VM& vm, const std::string& mode, bool childReads, DWORD standa
         out.child.h = CreateFileW(L"NUL", childReads ? GENERIC_READ : GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, &inheritable, OPEN_EXISTING, 0, nullptr);
     } else if (!mode.empty() && (mode[0] == '>' || mode[0] == '<')) {
         const bool append = mode.compare(0, 2, ">>") == 0;
-        const std::wstring path = widen(mode.substr(append ? 2 : 1));
+        const std::wstring path = windowsFilePath(mode.substr(append ? 2 : 1));
         out.child.h = mode[0] == '<' ? CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, &inheritable, OPEN_EXISTING, 0, nullptr)
                                      : CreateFileW(path.c_str(), append ? FILE_APPEND_DATA : GENERIC_WRITE, FILE_SHARE_READ, &inheritable,
                                                    append ? OPEN_ALWAYS : CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
