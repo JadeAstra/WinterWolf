@@ -38,6 +38,12 @@ void loadSnippyTranslator();
 // carry line marks (lexer.cpp), so that errors and traces name the script's own lines.
 bool isJsnipPath(const std::string& path);
 std::string translateJsnip(const std::string& path, const std::string& name, const std::string& source, bool main);
+// A JSnip script's (Script.compile, a ScriptVM, Compiler.compile; the JSnip plan, J4): `exposed`
+// what it sees of WinterWolf's, as Snippy's (translateSnippy).
+std::string translateJsnipScript(const std::string& name, const std::string& source, const std::string& exposed);
+// The language of a script's or compiled code's source (Script.compile's `language`, std's
+// __languageOf): WinterWolf's, Snippy's or JSnip's.
+constexpr int kLanguageWinterWolf = 0, kLanguageSnippy = 1, kLanguageJsnip = 2;
 // The files of JSnip's translator (lib/JSnip, its Translator folder).
 std::vector<std::string> jsnipTranslatorFiles();
 void loadJsnipTranslator();
@@ -219,7 +225,7 @@ public:
                       std::unordered_map<std::string, int>& names, const std::string& contractSource,
                       const std::string& contractName, const std::string& api, const std::string& gives,
                       std::vector<int>& modules, std::unordered_map<std::string, int>* contractSlots = nullptr,
-                      bool snippy = false);
+                      int language = kLanguageWinterWolf);
 
     // Code compiled into this program as it runs (Compiler.compile, the Snippy plan's part 5.4):
     // with names of its own, as a script's, its imports looked for from `baseDirectory`, so that
@@ -228,10 +234,10 @@ public:
     // themselves, imported, `api` the program's object (__hereApi), and with `gives` its functions
     // made an object of that interface (__scriptGives). `modules` gets each module to run, in
     // order; `names` the global slot of each name it declares. The code's own module gives its last
-    // expression. With `snippy`, the source is Snippy's.
+    // expression. `language` is the source's (kLanguageSnippy, kLanguageJsnip).
     int compileHere(const std::string& source, const std::string& name, const std::string& baseDirectory,
                     std::unordered_map<std::string, int>& names, const std::string& contractName, const std::string& api,
-                    const std::string& gives, std::vector<int>& modules, bool snippy);
+                    const std::string& gives, std::vector<int>& modules, int language);
 
     // A file named as a script's contract (Script.compile(..., api = Door#)): checked to be one
     // (it imports nothing and holds only declarations), and its proxies compiled into this program

@@ -71,7 +71,7 @@ ww --help                   every command and option
 | [Doing several things at once](docs/concurrency.md) | tasks, threads, workers, parallel sections |
 | [Streams, processes, sockets](docs/system.md) | and functions of other libraries |
 | [Windows and widgets: Jade](docs/jade.md), [graphics](docs/graphics.md) | |
-| [Crypto](docs/crypto.md), [Web](docs/web.md), [Formula](docs/formula.md), [Snippy](docs/snippy.md) | the other libraries |
+| [Crypto](docs/crypto.md), [Web](docs/web.md), [Formula](docs/formula.md), [Snippy](docs/snippy.md), [JSnip](docs/jsnip.md) | the other libraries |
 | [Building and using ww](docs/tools.md) | commands, the cache, programs of their own |
 | [Coming from Kotlin](docs/porting.md) | what is written differently |
 | [How ww works, and its tests](docs/internals.md) | |

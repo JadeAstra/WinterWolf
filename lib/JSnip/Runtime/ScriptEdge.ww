@@ -1,0 +1,400 @@
+// JSnip run as a script (Script.compile, a ScriptVM, Compiler.compile; the JSnip plan, J4): its
+// top level run as a script of the realm's own, what goes wrong a ScriptException with its stack
+// as V8 writes it, its functions and classes called by name from WinterWolf. Values cross as
+// WinterWolf's: an array a list, a plain object a map of its keys, a Map a map, a Set a set, each
+// item so too; null and undefined null; numbers, text, bools and bigints as they are. A WinterWolf
+// object JSnip has no kind of its own for (a script's api, a contract's data) comes in as a host
+// object (JsHostObject): its methods and fields its properties, the methods called with JSnip's
+// arguments made WinterWolf's (a whole number given where a float is asked taken as one). A
+// contract's class is a constructor (jsWwClass), with new or without.
+
+// The script's top level (kind 7, Translate.ww's script mode), with what it is given set up
+// first: what its last statement gave, made WinterWolf's.
+fun jsScriptRun(setUp : () -> unit, run : (any?, any?) -> any?) : any? {
+  jsStartRealm()
+  try {
+    setUp()
+    val value = run(null, jsRealm.global)
+    jsScriptJobs()
+    return jsToWinterWolf(value)
+  } catch (t : Throwable) {
+    throw jsScriptFailure(t)
+  }
+}
+
+// The jobs the script's code queued (its promises' reactions), run before the host goes on, as a
+// browser runs them after each script and each listener it calls.
+fun jsScriptJobs() {
+  if (EventLoop.isLoopThread) { EventLoop.runMicrotasks() }
+}
+
+// The script's function `name` called with `args` (WinterWolf's values, made JSnip's), or with
+// `construct` its class made an object of; what it gives made WinterWolf's.
+fun jsScriptCall(name : string, args : view List<any?>, construct : bool = false) : any? {
+  try {
+    if (!jsGlobalHas(name)) { jsThrowReference(name + " is not defined") }
+    val f = jsGlobalGet(name)
+    val given : List<any?> = []
+    for a in args { given.add(jsFromWinterWolf(a)) }
+    val value = construct ? jsNew(f, given, name) : jsCall(f, jsUndefined, given)
+    jsScriptJobs()
+    return jsToWinterWolf(value)
+  } catch (t : Throwable) {
+    throw jsScriptFailure(t)
+  }
+}
+
+// Where a script's value was set up (a global of the realm's, as a host's are: not enumerable).
+fun jsHostGlobal(name : string, value : any?) {
+  jsRealm.global.defineOwn(name, jsDataDesc(jsFromWinterWolf(value), jsWritable | jsConfigurable))
+}
+
+// What leaves the script for its host: a ScriptException saying what was thrown, with its stack
+// (a ScriptException of the host's own, as a limit's, as it is).
+fun jsScriptFailure(t : Throwable) : RuntimeException {
+  if (t is ScriptException) { return t as ScriptException }
+  var v : any? = null
+  try {
+    v = jsCaught(t)
+  } catch (u : RuntimeException) {
+    return u
+  }
+  var text = ""
+  try {
+    if (v is JsErrorObject) {
+      val s = (v as JsObject).getProp("stack", v)
+      text = s is string ? s as string : jsErrorText(v as JsObject)
+    } else {
+      text = "Uncaught " + jsInspect(v)
+    }
+  } catch (u : Throwable) {
+    text = "Uncaught " + jsDebugString(v)
+  }
+  return ScriptException(text)
+}
+
+// A JSnip value as WinterWolf's.
+fun jsToWinterWolf(x : any?) : any? {
+  if (x === jsUndefined or x === null) { return null }
+  if (x is int or x is float or x is string or x is bool or x is BigInt) { return x }
+  if (x is JsHostObject) { return (x as JsHostObject).target }
+  if (x is JsArray) {
+    val a = x as JsArray
+    val out : List<any?> = []
+    for i in 0..<a.length() { out.add(jsToWinterWolf(jsGetElem(a, i))) }
+    return out
+  }
+  if (x is JsMapObject) {
+    val out : Map<any?, any?> = {:}
+    val data = (x as JsMapObject).data
+    var e = data.liveFrom(data.head)
+    while (e !== null) {
+      out[jsToWinterWolf(e!!.key)] = jsToWinterWolf(e!!.value)
+      e = data.liveFrom(e!!.next)
+    }
+    return out
+  }
+  if (x is JsSetObject) {
+    val out : Set<any?> = Set<any?>()
+    val data = (x as JsSetObject).data
+    var e = data.liveFrom(data.head)
+    while (e !== null) {
+      out.add(jsToWinterWolf(e!!.key))
+      e = data.liveFrom(e!!.next)
+    }
+    return out
+  }
+  if (x is JsFunc) { return x }
+  // Bytes: a copy of a typed array's (a Uint8Array's, most often) or an ArrayBuffer's.
+  if (x is JsTypedArray) {
+    val t = x as JsTypedArray
+    val size = t.outOfBounds() ? 0 : t.byteLength()
+    val out = Bytes(size)
+    if (size > 0) { jsCopyBytes(t.buffer.data!!, t.byteOffset, out, 0, size) }
+    return out
+  }
+  if (x is JsArrayBuffer) {
+    val b = x as JsArrayBuffer
+    val out = Bytes(b.byteLength())
+    if (b.byteLength() > 0) { jsCopyBytes(b.data!!, 0, out, 0, b.byteLength()) }
+    return out
+  }
+  if (x is JsObject and x#.name == "JsObject") {
+    // A plain object: its own enumerable string keys, in order.
+    val o = x as JsObject
+    val out : Map<string, any?> = {:}
+    for k in o.ownKeys() {
+      if (!(k is string)) { continue }
+      val d = o.getOwn(k)
+      if (d === null or !d!!.enumerable) { continue }
+      out[k as string] = jsToWinterWolf(o.getProp(k, o))
+    }
+    return out
+  }
+  return x
+}
+
+// A WinterWolf value as JSnip's: lists arrays, maps of strings plain objects (other maps Maps),
+// sets Sets, each item so; an object of no kind of JSnip's a host object.
+fun jsFromWinterWolf(x : any?) : any? {
+  if (x == null) { return null }
+  if (x is int or x is string or x is bool or x is BigInt) { return x }
+  if (x is float) { return jsNum(x as float) }
+  if (x is JsObject) { return x }
+  if (x is Bytes) {
+    // A Uint8Array of a copy.
+    val b = x as Bytes
+    val t = jsAllocateTypedArray(jsRealm.typedArrayProtos[1], jsElementTypes[1], b.size)
+    if (b.size > 0) { jsCopyBytes(b, 0, t.buffer.data!!, 0, b.size) }
+    return t
+  }
+  if (x is List) {
+    val items : List<any?> = []
+    for item in (x as List<any?>) { items.add(jsFromWinterWolf(item)) }
+    return jsNewArray(items)
+  }
+  if (x is Map) {
+    val m = x as Map<any?, any?>
+    if (m.keys.all { it is string }) {
+      val o = jsNewObject()
+      for k in m.keys { o.defineOwn(k as string, jsDataDesc(jsFromWinterWolf(m[k, default = null]), jsPlain)) }
+      return o
+    }
+    val made = JsMapObject(jsRealm.mapProto)
+    for k in m.keys { made.data.add(jsFromWinterWolf(k), jsFromWinterWolf(m[k, default = null])) }
+    return made
+  }
+  if (x is Set) {
+    val made = JsSetObject(jsRealm.setProto)
+    for item in (x as Set<any?>) { made.data.add(jsFromWinterWolf(item), jsUndefined) }
+    return made
+  }
+  val host = JsHostObject(x)
+  // An object of a class imported from WinterWolf: that constructor's prototype its own, so
+  // instanceof finds it.
+  val proto = jsWwPrototypes[x#.name]
+  if (proto != null) { host.proto = proto }
+  return host
+}
+
+// A value a member of a contract gives, as the member's type (`type` its text) takes it: a whole
+// number where a float is asked a float, an integral float where an int is asked an int.
+fun jsWwAs(x : any?, type : string) : any? {
+  val t = type.endsWith("?") ? type[..<(type.size - 1)] : type
+  if (t == "float" and x is int) { return (x as int).toFloat() }
+  if (t == "int" and x is float) {
+    val f = x as float
+    if (f == f.floor() and f >= -9007199254740992.0 and f <= 9007199254740992.0) { return f.toInt() }
+  }
+  return x
+}
+
+// ---- WinterWolf's objects ----
+
+// A WinterWolf object reached from JSnip: its class's methods (each made a function once) and
+// fields are its own properties, the fields set where they may be.
+class JsHostObject(val target : any) : JsObject(jsRealm.objectProto) {
+  internal val functions : Map<string, any?> = {:}
+
+  override view fun className() : string => target#.name
+
+  // Its member `name` as a property's value, or null where it has none by that name.
+  internal fun member(name : string) : JsDesc? {
+    val had = functions[name, default = null]
+    if (had !== null) { return jsDataDesc(had, jsWritable | jsConfigurable) }
+    val cls = target#
+    val forms = cls.methods.filter { it.name == name }
+    if (forms.isNotEmpty()) {
+      val owner = cls.name
+      val f = jsBuiltin(name, forms[0].parameters.size, { t, a, n -> jsWwCallMethod(target, owner, name, forms, a) })
+      functions[name] = f
+      return jsDataDesc(f, jsWritable | jsConfigurable)
+    }
+    val field = cls.field(name)
+    if (field == null) { return null }
+    try {
+      return jsDataDesc(jsFromWinterWolf(field!!.get(target)), (field!!.isMutable ? jsWritable : 0) | jsEnumerable)
+    } catch (e : InvocationTargetException) {
+      throw jsWwFailed(e)
+    }
+  }
+
+  override fun getOwn(key : any) : JsDesc? {
+    if (key is string) {
+      val d = member(key as string)
+      if (d !== null) { return d }
+    }
+    return super.getOwn(key)
+  }
+
+  override fun hasOwn(key : any) : bool => (key is string and member(key as string) !== null) or super.hasOwn(key)
+
+  override fun getProp(key : any, receiver : any?) : any? {
+    if (key is string) {
+      val d = member(key as string)
+      if (d !== null) { return d!!.value }
+    }
+    return super.getProp(key, receiver)
+  }
+
+  override fun setProp(key : any, value : any?, receiver : any?) : bool {
+    if (key is string) {
+      val field = target#.field(key as string)
+      if (field != null) {
+        if (!field!!.isMutable) { return false }
+        try {
+          field!!.set(target, jsWwArgument(field!!.type, value))
+        } catch (e : InvocationTargetException) {
+          throw jsWwFailed(e)
+        } catch (e : IllegalArgumentException) {
+          jsThrowType(e.message ?: "cannot set " + (key as string))
+        }
+        return true
+      }
+    }
+    return super.setProp(key, value, receiver)
+  }
+
+  // Its fields first, as console.log and Object.keys see them.
+  override fun ownKeys() : List<any> {
+    val keys : List<any> = []
+    for f in target#.fields { keys.add(f.name) }
+    for k in super.ownKeys() { if (!(k in keys)) { keys.add(k) } }
+    return keys
+  }
+}
+
+// What a WinterWolf member threw, as JSnip throws it: a JSnip error passed through as it is, else
+// an Error saying what it was.
+internal fun jsWwFailed(e : InvocationTargetException) : RuntimeException {
+  val cause = e.cause ?: e
+  if (cause is JsThrown) { return cause as JsThrown }
+  return JsThrown(jsMakeError(jsRealm.errorProto, cause.toString()))
+}
+
+// A JSnip value as the WinterWolf value a parameter of `type` takes.
+internal fun jsWwArgument(type : view Class, value : any?) : any? {
+  if (type.name == "float" and value is int) { return (value as int).toFloat() }
+  return jsToWinterWolf(value)
+}
+
+internal fun jsWwCallMethod(o : any?, owner : string, name : string, forms : view List<Method>, args : view List<any?>) : any? {
+  val n = args.size
+  var chosen : Method? = null
+  for m in forms {
+    val required = m.parameters.count { !it.isOptional }
+    if (n >= required and n <= m.parameters.size) {
+      chosen = m
+      break
+    }
+  }
+  if (chosen == null) { jsThrowType(owner + "." + name + " takes " + forms[0].parameters.size.toString() + " arguments, not " + n.toString()) }
+  val given : List<any?> = []
+  for (i, p) in chosen!!.parameters.withIndex() {
+    if (i >= n) { break }
+    given.add(jsWwArgument(p.type, args[i]))
+  }
+  try {
+    return jsFromWinterWolf(chosen!!.call(o, *given))
+  } catch (e : InvocationTargetException) {
+    throw jsWwFailed(e)
+  } catch (e : IllegalArgumentException) {
+    jsThrowType(e.message ?: owner + "." + name + ": wrong arguments")
+  }
+}
+
+// A WinterWolf class as JSnip sees it: a constructor, with new or without, of host objects; its
+// arguments by position, those left out their defaults.
+// The prototypes of the classes JSnip has from WinterWolf, by each class's name.
+val jsWwPrototypes : Map<string, JsObject> = {:}
+
+fun jsWwClass(cls : Class) : any? {
+  val prototype = JsObject(jsRealm.objectProto)
+  jsWwPrototypes[cls.name] = prototype
+  val made = jsConstructor(cls.name, 0, prototype, { t, a, n ->
+    var made : any? = null
+    var done = false
+    for c in cls.constructors {
+      if (a.size > c.parameters.size) { continue }
+      if (a.size < c.parameters.count { !it.isOptional }) { continue }
+      val byName : Map<string, any?> = {:}
+      for i in 0..<a.size { byName[c.parameters[i].name] = jsWwArgument(c.parameters[i].type, a[i]) }
+      try {
+        made = c.callBy(byName)
+        done = true
+        break
+      } catch (e : InvocationTargetException) {
+        throw jsWwFailed(e)
+      } catch (e : IllegalArgumentException) {
+        jsThrowType(e.message ?: cls.name + ": wrong arguments")
+      }
+    }
+    if (!done) {
+      val counts = cls.constructors.map { c -> c.parameters.count { !it.isOptional } == c.parameters.size ? c.parameters.size.toString()
+                                                 : c.parameters.count { !it.isOptional }.toString() + " to " + c.parameters.size.toString() }
+      jsThrowType(cls.name + " takes " + counts.join(" or ") + " arguments, not " + a.size.toString())
+    }
+    jsFromWinterWolf(made)
+  }) as JsObject
+  // Its static methods, the constructor's own.
+  val statics : Map<string, List<Method>> = {:}
+  for m in cls.staticMethods { statics.getOrPut(m.name) { [] }.add(m) }
+  for (name, forms) in statics {
+    made.defineOwn(name, jsDataDesc(jsBuiltin(name, forms[0].parameters.size, { t, a, n -> jsWwCallMethod(null, cls.name, name, forms, a) }),
+                                    jsWritable | jsConfigurable))
+  }
+  return made
+}
+
+// A value of a WinterWolf library's as JSnip has it (import { Sha256 } from "ww:Crypto"): a class
+// a constructor, its static methods its own; a function one that takes JSnip's values, a whole
+// number given for a float a float; anything else as jsFromWinterWolf gives it.
+fun jsWwValue(name : string, x : any?) : any? {
+  val cls = asClass(x)
+  if (cls != null) { return jsWwClass(cls!!) }
+  if (x != null and x#.name == "Function") { return jsWwFunction(name, x as any) }
+  return jsFromWinterWolf(x)
+}
+
+fun jsWwFunction(name : string, f : any) : any? {
+  val parameters = parametersOf(f)
+  val count = parameters === null ? 0 : parameters!!.count { !it.isOptional }
+  return jsBuiltin(name, count, { t, a, n ->
+    val given : List<any?> = []
+    for (i, v) in a.withIndex() {
+      val type = parameters !== null and i < parameters!!.size ? parameters!![i].type : null
+      given.add((type == "float" or type == "float?") and v is int ? (v as int).toFloat() : jsToWinterWolf(v))
+    }
+    try {
+      jsFromWinterWolf(callFunction(f, given))
+    } catch (e : IllegalArgumentException) {
+      jsThrowType(e.message ?: name + ": wrong arguments")
+    }
+  })
+}
+
+// The module a WinterWolf library is to JSnip ("ww:Crypto"): the names this file imports from it,
+// each's value read as the module is first linked. A library has no namespace or default to give.
+val jsWwValues : Map<string, any?> = {:}
+
+fun jsWwModule(spec : string, names : view List<string>, values : view List<() -> any?>, whole : bool) : JsModuleRecord {
+  if (whole) {
+    throw JsThrown(jsMakeError(jsRealm.syntaxErrorProto, "A WinterWolf library is imported by name, as import { Name } from '" + spec + "'"))
+  }
+  val exports : List<string> = []
+  for name in names {
+    exports.add(name)
+    exports.add(name)
+  }
+  return JsModuleRecord(spec, [], [], [], exports, [], [], false, { mod : JsModuleRecord ->
+    for (i, name) in names.withIndex() {
+      // One value for a name, whichever file imports it.
+      val key = spec + "\u{0}" + name
+      if (!(key in jsWwValues.keys)) { jsWwValues[key] = jsWwValue(name, values[i]()) }
+      val value = jsWwValues[key]
+      mod.getters[name] = { -> value }
+    }
+    val ev : () -> any? = { -> null }
+    ev
+  })
+}

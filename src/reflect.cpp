@@ -238,6 +238,39 @@ void registerReflection(VM& vm) {
         vm.memberSet(args[0], memberNameOf(vm, args[1], "a member's name"), args[2]);
         return Value::null();
     });
+    // A function's parameters, [name, type as written or null, optional] each (parametersOf): the
+    // types where the compiler kept them (a public top-level function's, a form's), else null;
+    // null for a function that is not written in WinterWolf.
+    vm.defineNative("__functionParameters", 1, 1, [](VM& vm, int, Value* args) -> Value {
+        const FunctionProto* proto = args[0].isObjType(ObjType::Closure)       ? asClosure(args[0])->proto
+                                     : args[0].isObjType(ObjType::BoundMethod) ? asBoundMethod(args[0])->method->proto
+                                                                               : nullptr;
+        if (proto == nullptr || proto->chooser) return Value::null();
+        ObjList* out = newList(vm);
+        TempRoot keep(vm, Value::object(out));
+        const bool typed = proto->paramTypes.size() == static_cast<size_t>(proto->arity);
+        for (int i = 0; i < proto->arity && static_cast<size_t>(i) < proto->paramNames.size(); i++) {
+            std::vector<Value> parts;
+            parts.push_back(Value::object(proto->paramNames[static_cast<size_t>(i)]));
+            const uint8_t type = typed ? proto->paramTypes[static_cast<size_t>(i)] : 0;
+            if (type == 0) {
+                parts.push_back(Value::null());
+            } else {
+                const ObjString* cls = proto->paramClasses[static_cast<size_t>(i)];
+                parts.push_back(vm.str(typeText(type, cls != nullptr ? cls->utf8() : std::string())));
+            }
+            parts.push_back(Value::boolean(i >= proto->requiredArgs() || i == proto->varargIndex));
+            out->values().push_back(Value::object(newList(vm, std::move(parts))));
+        }
+        return Value::object(out);
+    });
+    // Whether the value is a class itself (`Point`, not `Point(1, 2)`): asClass.
+    vm.defineNative("__isClassValue", 1, 1, [](VM&, int, Value* args) -> Value { return Value::boolean(args[0].isObjType(ObjType::Class)); });
+    // A function value called with the arguments in a list (callFunction).
+    vm.defineNative("__functionCall", 2, 2, [](VM& vm, int, Value* args) -> Value {
+        const std::vector<Value> values = argumentsOf(vm, args[1]);
+        return vm.call(args[0], static_cast<int>(values.size()), values.data());
+    });
     vm.defineNative("__memberCall", 3, 3, [](VM& vm, int, Value* args) -> Value {
         const Value method = vm.memberGet(args[0], memberNameOf(vm, args[1], "a method's name"));
         TempRoot keep(vm, method);

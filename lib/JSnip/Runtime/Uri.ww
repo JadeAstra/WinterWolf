@@ -1,5 +1,5 @@
 // JSnip's runtime: encodeURI, encodeURIComponent, decodeURI and decodeURIComponent (ECMA-262
-// 19.2.6): text as UTF-8 in %XX escapes and back; a lone surrogate, a bad escape or bytes that are
+// 19.2.6), and Annex B's escape and unescape: text as UTF-8 in %XX escapes and back; a lone surrogate, a bad escape or bytes that are
 // not UTF-8 a URIError, "URI malformed", as V8 says it.
 
 val jsUriUnreserved = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_.!~*'()"
@@ -92,4 +92,72 @@ fun jsInstallUri(r : JsRealm) {
   jsMethod(g, "decodeURIComponent", 1, { t, a, n -> jsUriDecode(jsToString(jsArg(a, 0)), "") })
   jsMethod(g, "encodeURI", 1, { t, a, n -> jsUriEncode(jsToString(jsArg(a, 0)), jsUriReserved) })
   jsMethod(g, "encodeURIComponent", 1, { t, a, n -> jsUriEncode(jsToString(jsArg(a, 0)), "") })
+  jsMethod(g, "escape", 1, { t, a, n -> jsEscape(jsToString(jsArg(a, 0))) })
+  jsMethod(g, "unescape", 1, { t, a, n -> jsUnescape(jsToString(jsArg(a, 0))) })
+}
+
+// ---- escape and unescape (Annex B.2.1) ----
+
+val jsEscapeKept = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789@*_+-./"
+
+// escape(string): each UTF-16 unit not among those kept as %XX, or %uXXXX past 255.
+fun jsEscape(s : string) : string {
+  val sb = StringBuilder()
+  val hex = "0123456789ABCDEF"
+  for i in 0..<s.utf16Size {
+    val u = s.utf16UnitAt(i)
+    if (u < 128 and jsEscapeKept.contains(jsUnitString(s, i))) {
+      sb.append(jsUnitString(s, i))
+    } else if (u < 256) {
+      sb.append("%").append(hex[u >> 4]).append(hex[u & 15])
+    } else {
+      sb.append("%u").append(hex[(u >> 12) & 15]).append(hex[(u >> 8) & 15]).append(hex[(u >> 4) & 15]).append(hex[u & 15])
+    }
+  }
+  return sb.toString()
+}
+
+fun jsHexDigit(u : int) : int {
+  if (u >= 48 and u <= 57) { return u - 48 }
+  if (u >= 65 and u <= 70) { return u - 55 }
+  if (u >= 97 and u <= 102) { return u - 87 }
+  return -1
+}
+
+// unescape(string): %uXXXX and %XX made the units they name; anything else kept as it is.
+fun jsUnescape(s : string) : string {
+  val n = s.utf16Size
+  val units : List<int> = []
+  var i = 0
+  while (i < n) {
+    var u = s.utf16UnitAt(i)
+    if (u == 37) {
+      if (i + 6 <= n and s.utf16UnitAt(i + 1) == 117) {
+        var v = 0
+        var ok = true
+        for k in 2..<6 {
+          val d = jsHexDigit(s.utf16UnitAt(i + k))
+          if (d < 0) { ok = false }
+          v = v * 16 + d
+        }
+        if (ok) {
+          units.add(v)
+          i += 6
+          continue
+        }
+      }
+      if (i + 3 <= n) {
+        val d1 = jsHexDigit(s.utf16UnitAt(i + 1))
+        val d2 = jsHexDigit(s.utf16UnitAt(i + 2))
+        if (d1 >= 0 and d2 >= 0) {
+          units.add(d1 * 16 + d2)
+          i += 3
+          continue
+        }
+      }
+    }
+    units.add(u)
+    i += 1
+  }
+  return stringFromUtf16(units)
 }

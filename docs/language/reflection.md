@@ -59,6 +59,23 @@ standard library's classes (`List#.origin`, `Deck#.origin`), a library's name fo
 (`Button#.origin` is `"Jade"`), and the program's name, `Program.name`, for the program's own.
 So a program's `Range` and the built-in one, both named `"Range"`, are told apart by it.
 
+**Functions and classes handed around as values.** `parametersOf(f)` lists a function's
+parameters, each a `FunctionParameter` with `name`, `type` (as written, `"float"`, `"Point?"`)
+and `isOptional`: the types are kept for a public function declared at the top of a file and
+for a name's forms, and are null for others (a lambda's, a private function's); a function not
+written in WinterWolf gives null. `callFunction(f, args)` calls one with its arguments in a
+list, and `asClass(x)` gives the class a value is when the value is a class itself (`Point`
+handed on as a value), null for anything else. JSnip's imports of WinterWolf code are made of
+them (docs/jsnip.md).
+
+```ww
+fun scale(x : float, times : int = 2) : float => x * times
+parametersOf(scale)!!.map { it.type }   // ["float", "int"]
+callFunction(scale, [1.5, 4])           // 6.0
+val handed : any? = Person
+asClass(handed)?.name                   // "Person"; asClass(p) is null
+```
+
 ## Annotations
 
 An annotation is declared like a class, with the values it holds in its header, and written

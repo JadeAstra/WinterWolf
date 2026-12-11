@@ -2589,6 +2589,12 @@ private:
     // What the program needs to choose a form when it runs: its signature and its parameters' types.
     void markForm(FunctionProto& proto, const FunctionDecl& fn) {
         proto.signature = signatureText(fn);
+        markTypes(proto, fn);
+    }
+
+    // Its parameters' types as written, for choosing a form (markForm) and for parametersOf, which
+    // code that calls a function it was handed reads (JSnip's import from a WinterWolf library, J4).
+    void markTypes(FunctionProto& proto, const FunctionDecl& fn) {
         for (size_t i = 0; i < fn.params.size(); i++) {
             TypeSpec type = i < fn.paramTypes.size() ? resolveType(fn.paramTypes[i]) : TypeSpec{};
             proto.paramTypes.push_back(type.flags);
@@ -2915,6 +2921,12 @@ public:
             Namespace* imported = session_.importModule(s.path, directory_, file_, s, modules);
             imports_.push_back(Import{imported, s.alias, s.path, s.all, s.picked});
         }
+        // What an inline function's body sees (D59), as hoistImports notes it for a file compiled:
+        // without it, an inline function of a unit put back, copied into a file compiled now,
+        // found none of its own file's imports and made each name it uses from them a global of
+        // its own folder that nothing defines (2026-12-11: JSnip.Web's jsWebInstall, inlined into
+        // a program that was not the first to compile it, "undefined variable 'jsStartRealm'").
+        session_.fileImports_[fileKey_] = importsNow();
         for (const StmtPtr& stmt : statements) {
             if (stmt->kind != StmtKind::Var) continue;
             const auto& v = static_cast<const VarStmt&>(*stmt);
@@ -4748,6 +4760,9 @@ private:
                         bool pending = false;
                         for (const auto& [name, noted] : session_.pendingForms_) pending = pending || name == &entry;
                         if (!pending) session_.pendingForms_.emplace_back(&entry, fn.name);
+                    } else if (entry.visibility == GlobalName::Public && fn.name.rfind("__", 0) != 0) {
+                        // A public function's types, for parametersOf (a form's are marked above).
+                        markTypes(*fs_->proto->protos.back(), fn);
                     }
                     emit(Op::DefineGlobal, global);
                 } else {
@@ -10473,8 +10488,14 @@ std::vector<StmtPtr>* CompilerSession::parseFile(const std::string& key, const s
                 if (fileStamp(file, t.size, t.time)) sourcesRead_.push_back(std::move(t));
             }
         }
+    } else if (isJsnipPath(path) && carriedFile(path) != nullptr) {
+        // A built program's own JSnip file, carried as it was made into WinterWolf (below) and
+        // compiled again as it is: the translator looks on the disk for the files it names, which
+        // may not be there where the program runs (2026-12-11: a module with eval, built, then run
+        // without its sources: "not the one running", its imports translated as missing).
     } else if (isJsnipPath(path)) {
         source = translateJsnip(path, name, source, key == mainKey_);
+        rawSources_.back().text = source;
         if (!jsnipTranslatorRead_) {
             jsnipTranslatorRead_ = true;
             for (const std::string& file : jsnipTranslatorFiles()) {
@@ -11018,7 +11039,8 @@ std::string contractProxies(const std::vector<StmtPtr>& statements) {
 // in the contract (a hook a script may leave out) is the script's where it declares one of that
 // name (`declared`), and the contract's own otherwise.
 std::string contractGives(const std::vector<StmtPtr>& statements, const std::string& gives, std::string& why,
-                          const std::function<bool(const std::string&)>& declared, bool snippy) {
+                          const std::function<bool(const std::string&)>& declared, int language) {
+    const bool snippy = language == kLanguageSnippy, jsnip = language == kLanguageJsnip;
     const auto interfaces = contractInterfaces(statements);
     auto found = interfaces.find(gives);
     if (found == interfaces.end()) {
@@ -11050,15 +11072,23 @@ std::string contractGives(const std::vector<StmtPtr>& statements, const std::str
                        (unit ? " { " + call + " }\n" : " => " + call + " as " + castSource(m->returnType) + "\n");
             checkNames += std::string(checkNames.empty() ? "" : ", ") + "\"" + m->name + "\"";
             checkCounts += std::string(checkCounts.empty() ? "" : ", ") + std::to_string(m->params.size());
+        } else if (jsnip) {
+            // A JSnip script's (J4): its functions are __js_name, what they give as the member's
+            // type takes it (a whole number where a float is asked, Runtime/ScriptEdge.ww's jsWwAs).
+            const std::string call = "__js_" + m->name + "(" + argumentsSource(*m) + ")";
+            helpers += "internal fun " + tps + helper + parametersSource(*m) + result +
+                       (unit ? " { " + call + " }\n"
+                             : " => jsWwAs(" + call + ", \"" + typeSource(m->returnType) + "\") as " + castSource(m->returnType) + "\n");
         } else {
             helpers += "internal fun " + tps + helper + parametersSource(*m) + result + " => " + m->name + "(" + argumentsSource(*m) + ")\n";
         }
         object += "  override fun " + tps + m->name + parametersSource(*m) + result + " => " + helper + "(" + argumentsSource(*m) + ")\n";
     }
-    if (snippy && !properties.empty()) {
-        why = "a Snippy script cannot give " + gives + ", which has a property (" + properties[0]->name + ")";
+    if ((snippy || jsnip) && !properties.empty()) {
+        why = std::string(snippy ? "a Snippy" : "a JSnip") + " script cannot give " + gives + ", which has a property (" + properties[0]->name + ")";
         return "";
     }
+    if (jsnip) return "import JSnip.Runtime.*\n" + helpers + object + "}\n";
     if (snippy)
         return "import Snippy.Runtime.*\n" + helpers + object + "}\npyScriptCheckGives(__pymodule(), \"" + gives + "\", [" + checkNames +
                "], [" + checkCounts + "])\n";
@@ -11190,7 +11220,8 @@ int CompilerSession::compileScript(const std::string& source, const std::string&
                                    std::unordered_map<std::string, int>& names, const std::string& contractSource,
                                    const std::string& contractName, const std::string& api, const std::string& gives,
                                    std::vector<int>& modules, std::unordered_map<std::string, int>* contractSlots,
-                                   bool snippy) {
+                                   int language) {
+    const bool snippy = language == kLanguageSnippy, jsnip = language == kLanguageJsnip;
     forgetPaths();
     UsingProvided providing(providedSources, baseDirectory);
     // What the script imports (a library, a folder of its own) is put back from the units ww keeps
@@ -11213,7 +11244,7 @@ int CompilerSession::compileScript(const std::string& source, const std::string&
         noteModule(index, unitKey);
         sources_.push_back(std::make_unique<std::vector<StmtPtr>>(parseSource(text, unitName)));
         std::vector<StmtPtr>& statements = *sources_.back();
-        if (unitKey == key && !snippy) rewriteHostImports(statements, hostModules, unitName);
+        if (unitKey == key && language == kLanguageWinterWolf) rewriteHostImports(statements, hostModules, unitName);
         gather(unitKey, unitName, baseDirectory, statements, ns.get(), false);
         if (unitKey == key) planReuse();
         check();
@@ -11242,15 +11273,20 @@ int CompilerSession::compileScript(const std::string& source, const std::string&
         // Snippy's source made into WinterWolf's first, seeing its api and its contract's classes
         // as globals; the script's own unit gives its last expression (RunningScript.value).
         std::string exposed = providedNames();
-        if (snippy) {
+        if (snippy || jsnip) {
             for (const std::string& n : contractNames)
                 if (n.rfind("__", 0) != 0) exposed += (exposed.empty() ? "" : ";") + std::string(n == "api" ? "v:" : "c:") + n;
+        }
+        if (snippy) {
             const std::string hooks = snippyHooks(hostModules, statementHook);
             if (!hooks.empty()) exposed += (exposed.empty() ? "" : ";") + hooks;
         }
-        const std::string text = snippy ? translateSnippy(name, name, source, false, true, exposed) : source;
+        if (jsnip && (!hostModules.empty() || statementHook))
+            throw CompileError(name, 1, 1, "a JSnip script takes no modules of the host's and no onStatement yet");
+        const std::string text = snippy ? translateSnippy(name, name, source, false, true, exposed)
+                                 : jsnip ? translateJsnipScript(name, source, exposed) : source;
         lastValue_ = true;
-        hookingUnit_ = statementHook && !snippy;
+        hookingUnit_ = statementHook && language == kLanguageWinterWolf;
         try {
             entry = unit(text, name, key);
         } catch (...) {
@@ -11263,7 +11299,7 @@ int CompilerSession::compileScript(const std::string& source, const std::string&
         if (contract != nullptr && !gives.empty()) {
             // Each member it gives, written in the script: a name missing is told as such, before the
             // object that calls them is checked against the interface.
-            const std::string prefix = snippy ? "__py_" : "";
+            const std::string prefix = snippy ? "__py_" : jsnip ? "__js_" : "";
             for (const std::string& member : contractGivesNames(*contract, gives))
                 if (auto found = ns->names.find(prefix + member); found == ns->names.end() || !found->second.declared)
                     throw CompileError(name, 1, 1, "the script gives " + gives + ", whose " + member + " it does not declare");
@@ -11271,7 +11307,7 @@ int CompilerSession::compileScript(const std::string& source, const std::string&
             const std::string glue = contractGives(*contract, gives, why, [&](const std::string& member) {
                 auto known = ns->names.find(prefix + member);
                 return known != ns->names.end() && known->second.declared && contractNames.count(member) == 0;
-            }, snippy);
+            }, language);
             if (!why.empty()) throw CompileError(name, 1, 1, why);
             unit(glue, name + " (as " + gives + ")", "<script gives>" + name + suffix);
         }
@@ -11292,7 +11328,8 @@ int CompilerSession::compileScript(const std::string& source, const std::string&
 
 int CompilerSession::compileHere(const std::string& source, const std::string& name, const std::string& baseDirectory,
                                  std::unordered_map<std::string, int>& names, const std::string& contractName,
-                                 const std::string& api, const std::string& gives, std::vector<int>& modules, bool snippy) {
+                                 const std::string& api, const std::string& gives, std::vector<int>& modules, int language) {
+    const bool snippy = language == kLanguageSnippy, jsnip = language == kLanguageJsnip;
     UsingCarried using_(carried_);
     forgetPaths();
     UsingProvided providing(providedSources, baseDirectory);
@@ -11325,7 +11362,7 @@ int CompilerSession::compileHere(const std::string& source, const std::string& n
             std::vector<StmtPtr> imported = parseSource(importContract, unitName);
             for (size_t i = 0; i < imported.size(); i++) statements.insert(statements.begin() + static_cast<long>(i), std::move(imported[i]));
         }
-        if (unitKey == key && !snippy) rewriteHostImports(statements, hostModules, unitName);
+        if (unitKey == key && language == kLanguageWinterWolf) rewriteHostImports(statements, hostModules, unitName);
         gather(unitKey, unitName, baseDirectory, statements, ns.get(), false);
         check();
         program.modules[static_cast<size_t>(index)] = compileStatements(statements, unitName, baseDirectory, unitKey, false, ns.get());
@@ -11342,7 +11379,7 @@ int CompilerSession::compileHere(const std::string& source, const std::string& n
             unit(hooksUnit("__hereModulesGiven", "__hereHookGiven"), name + " (the host's)", "<here hooks>" + name + suffix, false);
         // A Snippy one sees its api and the contract's classes as globals.
         std::string exposed = providedNames();
-        if (snippy && contract != nullptr) {
+        if ((snippy || jsnip) && contract != nullptr) {
             if (!api.empty()) exposed += std::string(exposed.empty() ? "" : ";") + "v:api";
             if (const std::vector<StmtPtr>* declared = statementsOf(contract->file))
                 for (const StmtPtr& st : *declared)
@@ -11356,9 +11393,12 @@ int CompilerSession::compileHere(const std::string& source, const std::string& n
         // Code a Snippy program compiles (exec, eval, compile) is named as written, its unit's
         // source marked as Snippy's for tracebacks ("<string>" + "\x01.py": Runtime/Exc.ww).
         const std::string unitName = snippy && !snippyCodeMode.empty() ? name + "\x01.py" : name;
-        const std::string text = snippy ? translateSnippy(name, name, source, false, true, exposed) : source;
+        if (jsnip && (!hostModules.empty() || statementHook))
+            throw CompileError(name, 1, 1, "JSnip code takes no modules of the host's and no onStatement yet");
+        const std::string text = snippy ? translateSnippy(name, name, source, false, true, exposed)
+                                 : jsnip ? translateJsnipScript(name, source, exposed) : source;
         lastValue_ = true;
-        hookingUnit_ = statementHook && !snippy;
+        hookingUnit_ = statementHook && language == kLanguageWinterWolf;
         try {
             entry = unit(text, unitName, key, true);
         } catch (...) {
@@ -11371,7 +11411,7 @@ int CompilerSession::compileHere(const std::string& source, const std::string& n
         if (contract != nullptr && !gives.empty()) {
             const std::vector<StmtPtr>* declared = statementsOf(contract->file);
             if (declared == nullptr) throw CompileError(name, 1, 1, "the contract " + contractName + " cannot be read again");
-            const std::string prefix = snippy ? "__py_" : "";
+            const std::string prefix = snippy ? "__py_" : jsnip ? "__js_" : "";
             for (const std::string& member : contractGivesNames(*declared, gives))
                 if (auto found = ns->names.find(prefix + member); found == ns->names.end() || !found->second.declared)
                     throw CompileError(name, 1, 1, "the code gives " + gives + ", whose " + member + " it does not declare");
@@ -11379,7 +11419,7 @@ int CompilerSession::compileHere(const std::string& source, const std::string& n
             const std::string glue = contractGives(*declared, gives, why, [&](const std::string& member) {
                 auto known = ns->names.find(prefix + member);
                 return known != ns->names.end() && known->second.declared && member != "api";
-            }, snippy);
+            }, language);
             if (!why.empty()) throw CompileError(name, 1, 1, why);
             unit(importContract + glue, name + " (as " + gives + ")", "<here gives>" + name + suffix, false);
         }

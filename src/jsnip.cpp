@@ -29,6 +29,7 @@ struct JsnipTranslator {
     std::unique_ptr<CompilerSession> session;
     std::unique_ptr<Program> program;
     Value translate = Value::null();
+    Value translateScript = Value::null();  // a script's (Script.compile and the rest)
     std::string failure;
     JsnipTranslator() = default;
     JsnipTranslator(JsnipTranslator&&) = default;
@@ -71,6 +72,7 @@ JsnipTranslator& translator() {
             made.vm->load(*program);
             made.vm->runModule(program->entry);
             made.translate = made.vm->globalNamed("jsnipTranslate");
+            made.translateScript = made.vm->globalNamed("jsnipTranslateScript");
         } catch (WwThrow&) {
             made.failure = "JSnip's translator could not start";
         }
@@ -105,19 +107,17 @@ void loadJsnipTranslator() {
     (void)translator();
 }
 
-// What `source`, the JSnip file at `path`, is made into; `main` for the program's own file. A
-// SyntaxError is a CompileError at its place.
-std::string translateJsnip(const std::string& path, const std::string& name, const std::string& source, bool main) {
-    std::lock_guard<std::mutex> one(translating());
-    JsnipTranslator& t = translator();
-    if (!t.failure.empty()) throw CompileError(name, 1, 1, t.failure);
+namespace {
+// The translator's function `script` or not called with `args` (the source first): what the
+// source is made into. A SyntaxError is a CompileError at its place.
+std::string callTranslator(JsnipTranslator& t, bool script, const std::string& name, Value* args, int count) {
     VM& vm = *t.vm;
-    Value args[3] = {vm.str(source), vm.str(path), Value::boolean(main)};
     TempRoot keepSource(vm, args[0]);
-    TempRoot keepPath(vm, args[1]);
+    TempRoot keepSecond(vm, args[1]);
+    TempRoot keepThird(vm, args[2]);
     std::string made;
     try {
-        made = asString(vm.call(t.translate, 3, args))->utf8();
+        made = asString(vm.call(script ? t.translateScript : t.translate, count, args))->utf8();
     } catch (WwThrow& thrown) {
         std::string text;
         try {
@@ -134,6 +134,30 @@ std::string translateJsnip(const std::string& path, const std::string& name, con
         throw CompileError(name, std::stoi(made.substr(1, a - 1)), std::stoi(made.substr(a + 1, b - a - 1)), made.substr(b + 1));
     }
     return made;
+}
+}  // namespace
+
+// What `source`, the JSnip file at `path`, is made into; `main` for the program's own file. A
+// SyntaxError is a CompileError at its place.
+std::string translateJsnip(const std::string& path, const std::string& name, const std::string& source, bool main) {
+    std::lock_guard<std::mutex> one(translating());
+    JsnipTranslator& t = translator();
+    if (!t.failure.empty()) throw CompileError(name, 1, 1, t.failure);
+    VM& vm = *t.vm;
+    Value args[3] = {vm.str(source), vm.str(path), Value::boolean(main)};
+    return callTranslator(t, false, name, args, 3);
+}
+
+// What `source`, a JSnip script named `name` (Script.compile, a ScriptVM, Compiler.compile), is
+// made into; `exposed` what it sees of WinterWolf's ("v:api;c:Class", Translate.ww).
+std::string translateJsnipScript(const std::string& name, const std::string& source, const std::string& exposed) {
+    std::lock_guard<std::mutex> one(translating());
+    JsnipTranslator& t = translator();
+    if (!t.failure.empty()) throw CompileError(name, 1, 1, t.failure);
+    VM& vm = *t.vm;
+    if (t.translateScript.isNull()) throw CompileError(name, 1, 1, "JSnip's translator takes no scripts");
+    Value args[3] = {vm.str(source), vm.str(name), vm.str(exposed)};
+    return callTranslator(t, true, name, args, 3);
 }
 
 }  // namespace ww

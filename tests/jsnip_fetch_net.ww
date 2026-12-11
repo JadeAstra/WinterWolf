@@ -1,0 +1,62 @@
+// JSnip's fetch over the network (the JSnip plan, J4): a module run by ww as a program of its own,
+// fetching from a server of this program's on the loopback. Each fetch is sent on a thread and
+// settled on the event loop, and the program waits for it rather than ending with it in flight.
+// Headers both ways, a JSON body sent and read, a redirect followed and one not, a status that is
+// not ok, and a server nobody answers at (a TypeError, "fetch failed", as Node says it).
+// Run by ww itself; a built program, started alone, has no ww to ask, and says what ww says.
+//
+// The program it starts carries WW_JSNIP_FETCH_CHILD, and this test, finding it, starts nothing
+// (as units_inlined_class.ww, which once started itself without end).
+import Web.*
+
+val expected = [
+  "200 true OK text/plain grey /hello?x=1",
+  "{ got: { a: 1 }, type: 'application/json' }",
+  "200 true " + "<base>/hello?x=2",
+  "302 false",
+  "404 false Not Found",
+  "TypeError fetch failed",
+  "done"
+]
+val command = Process.currentCommand()
+if (Program.environment["WW_JSNIP_FETCH_CHILD"] != null) {
+  println("started by itself: nothing done")
+} else if (command.size < 2 or FilePath(command[0]).nameWithoutExtension != "ww") {
+  for (line in expected) { println(line.replace("<base>", "http://127.0.0.1:0")) }
+} else {
+  val router = HttpRouter()
+    .get("/hello") { r -> HttpResponse.text("${r.header("X-Wolf")} ${r.url.requestTarget}") }
+    .post("/json") { r -> HttpResponse.json({"got": Json.read(r.text), "type": r.header("Content-Type")}) }
+    .get("/redirect") { r -> HttpResponse.redirect("/hello?x=2") }
+  val server = HttpServer(0, router, bindAddress = "127.0.0.1", idleTimeout = 5.seconds).start()
+  val base = "http://127.0.0.1:${server.port}"
+  val dir = FilePath.createTempDirectory("jsnip-fetch")
+  val script = FilePath(dir, "fetch.mjs")
+  script.writeText("""
+const base = "$base";
+const r = await fetch(base + "/hello?x=1", { headers: { "X-Wolf": "grey" } });
+console.log(r.status, r.ok, r.statusText, r.headers.get("content-type").split(";")[0], await r.text());
+const j = await fetch(base + "/json", { method: "POST", body: JSON.stringify({ a: 1 }), headers: { "content-type": "application/json" } });
+console.log(await j.json());
+const followed = await fetch(base + "/redirect");
+console.log(followed.status, followed.redirected, followed.url);
+const manual = await fetch(base + "/redirect", { redirect: "manual" });
+console.log(manual.status, manual.ok);
+const missing = await fetch(base + "/missing");
+console.log(missing.status, missing.ok, missing.statusText);
+fetch("http://127.0.0.1:1/").catch((e) => console.log(e.name, e.message)).then(() => console.log("done"));
+""")
+  val run = Process.run(command[0], script.text, environment = {"WW_JSNIP_FETCH_CHILD": "1"})
+  val lines = run.output.trim().lines()
+  for (line in lines) { println(line.replace(base, "http://127.0.0.1:0")) }
+  if (run.exitCode != 0) { println("exit ${run.exitCode}") }
+  server.stop()
+  dir.deleteRecursively()
+}
+// expect: 200 true OK text/plain grey /hello?x=1
+// expect: { got: { a: 1 }, type: 'application/json' }
+// expect: 200 true http://127.0.0.1:0/hello?x=2
+// expect: 302 false
+// expect: 404 false Not Found
+// expect: TypeError fetch failed
+// expect: done

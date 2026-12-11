@@ -95,20 +95,22 @@ val made : Set<string> = Set(["async-functions", "async-iteration", "Symbol.asyn
 val laterFeatures : Map<string, string> = {:}
 for f in ["async-functions", "async-iteration", "Symbol.asyncIterator", "Promise", "promise-with-resolvers", "Proxy", "Reflect",
           "Reflect.construct", "Map", "Set", "WeakMap", "WeakSet", "WeakRef", "FinalizationRegistry", "TypedArray", "ArrayBuffer",
-          "DataView", "SharedArrayBuffer", "Atomics", "resizable-arraybuffer", "cross-realm",
+          "DataView", "SharedArrayBuffer", "Atomics", "resizable-arraybuffer",
           "AggregateError", "regexp-dotall", "regexp-lookbehind", "regexp-named-groups", "regexp-unicode-property-escapes",
-          "regexp-match-indices", "regexp-v-flag", "regexp-modifiers", "regexp-duplicate-named-groups", "IsHTMLDDA", "host-gc-required",
+          "regexp-match-indices", "regexp-v-flag", "regexp-modifiers", "regexp-duplicate-named-groups",
           "Array.fromAsync", "iterator-helpers", "explicit-resource-management", "iterator-sequencing"] {
   if (!(f in made)) { laterFeatures[f] = "J3" }
 }
-for f in ["dynamic-import", "top-level-await", "import.meta", "import-attributes", "json-modules", "import-text", "import-bytes",
-          "export-star-as-namespace-from-module", "arbitrary-module-namespace-names"] {
-  laterFeatures[f] = "J4"
+for f in ["import-text", "import-bytes"] {
+  laterFeatures[f] = "newer than Node 26"
 }
 for f in ["decorators", "tail-call-optimization", "import-defer", "source-phase-imports", "source-phase-imports-module-source",
           "caller", "error-stack-accessor", "Math.sumPrecise", "await-dictionary"] {
   laterFeatures[f] = "not in the plan"
 }
+// A second realm ($262.createRealm) and a collection the test asks for ($262.gc): not yet.
+laterFeatures["cross-realm"] = "a second realm, not yet"
+laterFeatures["host-gc-required"] = "a collection asked for, not yet"
 // Later, as pages come to need it (the plan's question 4): Temporal.
 laterFeatures["Temporal"] = "later (question 4)"
 // Newer than Node 26, JSnip's measure: Iterator.zip and zipKeyed, chunks and windows, includes, join; immutable ArrayBuffers; ShadowRealm.
@@ -172,12 +174,7 @@ class Run(val test : Test, val mode : string, val n : int) {
 val runs : List<Run> = []
 val apart : Map<string, int> = {:}
 for t in tests {
-  if ("module" in t.flags) {
-    apart["module (J4)"] = apart["module (J4)", default = 0] + 1
-    continue
-  }
-  // The host's $262.evalScript (a second script in the realm, as a page's scripts are) comes
-  // with J4's host functions; $262.createRealm's tests are cross-realm's, J3's, already.
+  // $262.createRealm's tests are cross-realm's, J3's, already.
   // JSnip's main thread may block, as Node's may: a test for hosts where it may not is not JSnip's.
   if ("CanBlockIsFalse" in t.flags) {
     apart["for hosts whose main thread may not block"] = apart["for hosts whose main thread may not block", default = 0] + 1
@@ -188,30 +185,33 @@ for t in tests {
     apart["other agents (\$262.agent): no workers in JSnip"] = apart["other agents (\$262.agent): no workers in JSnip", default = 0] + 1
     continue
   }
-  if (t.source.contains("$262.evalScript")) {
-    apart["the host's \$262.evalScript (J4)"] = apart["the host's \$262.evalScript (J4)", default = 0] + 1
-    continue
-  }
   val later = t.features.filter { laterFeatures[it] != null }
   if (later.isNotEmpty()) {
     val key = "features of " + laterFeatures[later[0]]!!
     apart[key] = apart[key, default = 0] + 1
     continue
   }
-  val modes : List<string> = "raw" in t.flags or "noStrict" in t.flags ? ["sloppy"] : "onlyStrict" in t.flags ? ["strict"] : ["sloppy", "strict"]
+  val modes : List<string> = "module" in t.flags ? ["module"] : "raw" in t.flags or "noStrict" in t.flags ? ["sloppy"] :
+                              "onlyStrict" in t.flags ? ["strict"] : ["sloppy", "strict"]
   for m in modes { runs.add(Run(t, m, runs.size)) }
 }
 
 fun textOf(r : Run) : string {
   val t = r.test
   if ("raw" in t.flags) { return t.source }
+  // A module's harness is its own, in the module (its functions the module's, as a script's are
+  // the global object's).
   val sb = StringBuilder()
   if (r.mode == "strict") { sb.append("\"use strict\";\n") }
   // The host's print, which an async test's $DONE says how it ended with (and a few others use).
   sb.append("var print = function (s) { console.log(String(s)); };\n")
   // The host's \$262, as much of it as a script in one realm has: a buffer detached by
   // transferring it, gc as nothing.
-  sb.append("var \$262 = { global: globalThis, gc: function () {}, detachArrayBuffer: function (b) { if (!b.detached) b.transfer(); } };\n")
+  // Its evalScript, a script of the realm's own (as a page's next script), only where the test
+  // uses it: naming it has the test's own let, const and class kept where such a script finds them.
+  val evalScript = (t.source.contains("\$262.evalScript") ? ", evalScript: __jsnipEvalScript" : "") +
+                   (t.source.contains("\$262.IsHTMLDDA") ? ", IsHTMLDDA: __jsnipIsHTMLDDA" : "")
+  sb.append("var \$262 = { global: globalThis, gc: function () {}, detachArrayBuffer: function (b) { if (!b.detached) b.transfer(); }" + evalScript + " };\n")
   for h in ["assert.js", "sta.js"] + ("async" in t.flags ? ["doneprintHandle.js"] : []) + t.includes {
     sb.append(harnessText(h)).append("\n")
   }
@@ -222,7 +222,8 @@ fun textOf(r : Run) : string {
 work.mkdir()
 val cache = FilePath(work, "cache")
 cache.mkdir()
-val environment : Map<string, string?> = {"WW_CACHE": cache.toString(), "JSNIP_UNHANDLED_REJECTIONS": "none"}
+// (A test's script read as a script: no module found in it, as Node's detection would.)
+val environment : Map<string, string?> = {"WW_CACHE": cache.toString(), "JSNIP_UNHANDLED_REJECTIONS": "none", "JSNIP_DETECT_MODULE": "0"}
 
 // A run's files: its own names (a file just written may still be held a moment, by a scanner
 // reading it), gone once it is judged.
@@ -232,6 +233,52 @@ fun forget(r : Run) {
   for ext in [".js", ".out", ".err"] {
     try { fileOf(r, ext).deleteIfExists() } catch (e : IOException) { }
   }
+  if (ownFolder(r)) { FilePath(work, "m" + r.n.toString()).deleteRecursively() }
+}
+
+fun ownFolder(r : Run) : bool => r.mode == "module" or r.test.source.contains("_FIXTURE") or "dynamic-import" in r.test.features
+
+// The files of the test's folder `text` names (./name, as an import's specifier), and those they
+// name, copied into `dir`.
+fun copyNamed(text : string, from : FilePath, dir : FilePath, seen : Set<string>) {
+  for quote in ["'", "\""] {
+    var at = text.indexOf(quote + "./")
+    while (at >= 0) {
+      val end = text.indexOf(quote, at + 1)
+      if (end < 0) { break }
+      val name = text[at + 3 ..< end]
+      at = text.indexOf(quote + "./", end + 1)
+      if (name.contains("/") or name in seen) { continue }
+      seen.add(name)
+      val f = FilePath(from, name)
+      if (!f.isFile()) { continue }
+      f.copyTo(FilePath(dir, name), overwrite = true)
+      if (name.endsWith(".js")) { copyNamed(f.readText(), from, dir, seen) }
+    }
+  }
+}
+
+// The file ww is given for a run, written: the test's text; a module's folder.
+fun prepare(r : Run) : FilePath {
+  if (!ownFolder(r)) {
+    val file = fileOf(r, ".js")
+    file.writeText(textOf(r))
+    return file
+  }
+  val dir = FilePath(work, "m" + r.n.toString())
+  dir.mkdir()
+  val source = FilePath(root, r.test.rel)
+  val name = source.name
+  FilePath(dir, name).writeText(textOf(r))
+  for f in source.parent!!.list() {
+    if (f.name.contains("_FIXTURE")) { f.copyTo(FilePath(dir, f.name), overwrite = true) }
+  }
+  val seen : Set<string> = Set([name])
+  copyNamed(r.test.source, source.parent!!, dir, seen)
+  if (r.mode != "module") { return FilePath(dir, name) }
+  val main = FilePath(dir, "run.mjs")
+  main.writeText("import \"./" + name + "\";\n")
+  return main
 }
 
 class Failure(val run : Run, val why : string)
@@ -253,7 +300,8 @@ fun judge(r : Run, code : int) {
   if (t.phase == "parse" or t.phase == "early") {
     if (code == 0 or !err.contains("SyntaxError")) { why = "not refused: " + firstLine(err, out) }
   } else if (t.phase == "runtime" or t.phase == "resolution") {
-    if (!err.contains("Uncaught " + t.type)) { why = "not " + t.type + ": " + firstLine(err, out) }
+    val refused = t.phase == "resolution" and t.type == "SyntaxError" and code != 0 and err.contains("error: SyntaxError")
+    if (!err.contains("Uncaught " + t.type) and !refused) { why = "not " + t.type + ": " + firstLine(err, out) }
   } else if (code != 0) {
     why = firstLine(err, out)
   } else if ("async" in t.flags and !out.contains("Test262:AsyncTestComplete")) {
@@ -297,8 +345,7 @@ while (next < runs.size or running.isNotEmpty()) {
   while (next < runs.size and running.size < jobs) {
     val r = runs[next]
     next += 1
-    val file = fileOf(r, ".js")
-    file.writeText(textOf(r))
+    val file = prepare(r)
     r.started = clock()
     r.process = Process(ww, file.toString(), environment = environment, input = Stream.discard,
                         output = fileOf(r, ".out"), error = fileOf(r, ".err"))

@@ -1,5 +1,5 @@
 import JSnip.*
-import JSnip.Runtime.{jsNumberToString, jsNum, jsArrayIndex}
+import JSnip.Runtime.{jsNumberToString, jsNum, jsArrayIndex, jsResolveSpecifier, jsCanonicalPath}
 // JSnip made into WinterWolf: a program's syntax tree (Ast.ww) written as WinterWolf source
 // that runs it on JSnip's runtime (Runtime/). Each of the script's functions is a lambda,
 // labelled with its name (fN_name, which a trace shows as name); each binding a WinterWolf
@@ -12,15 +12,54 @@ import JSnip.Runtime.{jsNumberToString, jsNum, jsArrayIndex}
 
 class JsNotYet(val what : string, val node : JsNode) : RuntimeException("$what is not yet in JSnip")
 
-fun jsTranslate(source : string, path : string) : string throws JsSyntaxError {
+fun jsTranslate(source : string, path : string, main : bool = true) : string throws JsSyntaxError {
   val file = FilePath(path).name
-  val tree = jsParse(source, file)
-  return JsTranslator(tree, source, file).run()
+  val ext = file.contains(".") ? file[file.lastIndexOf(".")..] : ""
+  var tree : JsProgram? = null
+  if (ext == ".mjs" or !main) {
+    // A file an import reached is a module, whatever its name.
+    tree = jsParse(source, file, true)
+  } else if (ext == ".cjs") {
+    tree = jsParse(source, file)
+  } else {
+    // .js and .jsnip: a script, unless what it uses only a module may (Node 26's detection, which
+    // JSNIP_DETECT_MODULE=0 turns off, as Node's --no-experimental-detect-module does).
+    try {
+      tree = jsParse(source, file)
+    } catch (e : JsSyntaxError) {
+      if (Program.environment["JSNIP_DETECT_MODULE"] == "0") { throw e }
+      if (jsModuleOnly(e.description)) {
+        tree = jsParse(source, file, true)
+      } else {
+        // A top-level await reads as something else in a script: a module where it reads as one
+        // that awaits at its top level, else the script's error.
+        var asModule : JsProgram? = null
+        try {
+          asModule = jsParse(source, file, true)
+        } catch (e2 : JsSyntaxError) {
+          throw e
+        }
+        if (!asModule!!.body.any { jsTopAwait(it) }) { throw e }
+        tree = asModule
+      }
+    }
+  }
+  val t = JsTranslator(tree!!, source, file)
+  t.path = path.replace("\\", "/")
+  t.main = main
+  return t.run()
 }
+
+// A script's syntax error that says what it read is a module's.
+fun jsModuleOnly(description : string) : bool =>
+  description == "Cannot use import statement outside a module" or description == "Unexpected token 'export'" or
+  description == "Cannot use 'import.meta' outside a module" or description.startsWith("await is only valid in async functions and the top level bodies of modules")
 
 // Code a running script makes (eval, new Function): `source` translated into a module whose value
 // is a function { env, thisv -> its completion value }. `kind` 1: global code (an indirect eval,
-// new Function's text); 2: a direct eval's, its free names looked for in `env`.
+// new Function's text); 2: a direct eval's, its free names looked for in `env`; 7: a script of
+// its own in the running script's realm (the host's evalScript), its vars, functions, let, const
+// and class the realm's, as each script of a page has them.
 fun jsTranslateCode(source : string, name : string, kind : int, evalFlags : int = 0, privates : view List<string> = []) : string throws JsSyntaxError {
   val tree = jsParse(source, name, false, false, evalFlags, privates)
   val t = JsTranslator(tree, source, name)
@@ -34,6 +73,173 @@ fun jsTranslateCode(source : string, name : string, kind : int, evalFlags : int 
   return t.run()
 }
 
+// Whether the file at `path` translates as a module (a literal import() of it brings it into the
+// program as it is compiled; one that does not is loaded, and fails, as import() runs).
+fun jsModuleTranslates(path : string) : bool {
+  try {
+    jsTranslate(FilePath(path).readText(), path, false)
+    return true
+  } catch (e : JsSyntaxError) {
+    return false
+  } catch (e : JsNotYet) {
+    return false
+  } catch (e : IOException) {
+    return false
+  }
+}
+
+// A JSnip script (Script.compile, a ScriptVM, Compiler.compile; the JSnip plan, J4): `source` run
+// as a script of the realm's own (kind 7, as evalScript runs one), its function and class
+// declarations each a WinterWolf function __js_name the program calls by name, and the unit's
+// last expression what its last statement gave (RunningScript.value), made WinterWolf's
+// (Runtime/ScriptEdge.ww). `exposed`: the WinterWolf names it sees as globals, ";"-separated, its
+// api "v:api" and its contract's classes "c:Name".
+fun jsTranslateScript(source : string, name : string, exposed : string) : string throws JsSyntaxError {
+  val tree = jsParse(source, name)
+  val t = JsTranslator(tree, source, name)
+  t.codeKind = 7
+  t.scriptMode = true
+  t.scriptExposed = exposed
+  return t.run()
+}
+
+// Whether the text after ww: names a library as an import of WinterWolf's would: names joined
+// by / (Jade/Widgets), each a plain name.
+fun jsWwLibraryName(text : string) : bool => text.isNotEmpty() and text.split("/").all { jsPlainWwName(it) }
+
+// A name WinterWolf can write after __js_ as it is: letters, digits and _ of ASCII.
+fun jsPlainWwName(name : string) : bool {
+  for c in name {
+    if (!((c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or (c >= '0' and c <= '9') or c == '_')) { return false }
+  }
+  return true
+}
+
+// ---- Annex B.3.3: functions declared in blocks, in sloppy code ----
+
+// The plain function declarations in blocks (and switch cases, and alone as an if's branch) of a
+// body, not inside its functions, that are a var of the code's as well (ECMA-262 B.3.2): those a
+// `var` in their place would not clash with a let, const or class around them (`topLex`, the
+// body's own), nor with another declaration of the name in their own block.
+fun jsAnnexBFunctions(body : view List<JsNode>, topLex : view List<string>) : List<JsFunction> {
+  val out : List<JsFunction> = []
+  val around : List<List<string>> = [topLex.toList()]
+  for s in body { jsAnnexBStatement(s, around, out) }
+  return out
+}
+
+// The names a block's own statements declare lexically (let, const, class, function), each once
+// for each declaration.
+fun jsBlockLexical(list : view List<JsNode>) : List<string> {
+  val names : List<string> = jsLexicalNames(list)
+  for s in list {
+    if (s is JsFunction and (s as JsFunction).kind == "FunctionDeclaration") { names.add((s as JsFunction).id!!.name) }
+  }
+  return names
+}
+
+fun jsAnnexBList(list : view List<JsNode>, around : List<List<string>>, out : List<JsFunction>) {
+  val own = jsBlockLexical(list)
+  for s in list {
+    if (s is JsFunction and (s as JsFunction).kind == "FunctionDeclaration") {
+      val f = s as JsFunction
+      val name = f.id!!.name
+      if (!f.isGenerator and !f.isAsync and own.count { it == name } == 1 and !around.any { name in it }) { out.add(f) }
+    }
+  }
+  around.add(own)
+  for s in list { jsAnnexBStatement(s, around, out) }
+  around.removeAt(around.size - 1)
+}
+
+fun jsAnnexBStatement(s : JsNode, around : List<List<string>>, out : List<JsFunction>) {
+  if (s is JsBlockStatement) {
+    jsAnnexBList((s as JsBlockStatement).body, around, out)
+  } else if (s is JsIfStatement) {
+    val i = s as JsIfStatement
+    jsAnnexBBranch(i.consequent, around, out)
+    if (i.alternate !== null) { jsAnnexBBranch(i.alternate!!, around, out) }
+  } else if (s is JsWhileStatement) {
+    jsAnnexBStatement((s as JsWhileStatement).body, around, out)
+  } else if (s is JsDoWhileStatement) {
+    jsAnnexBStatement((s as JsDoWhileStatement).body, around, out)
+  } else if (s is JsForStatement) {
+    val f = s as JsForStatement
+    jsAnnexBLoop(f.init, f.body, around, out)
+  } else if (s is JsForInStatement) {
+    val f = s as JsForInStatement
+    jsAnnexBLoop(f.left, f.body, around, out)
+  } else if (s is JsForOfStatement) {
+    val f = s as JsForOfStatement
+    jsAnnexBLoop(f.left, f.body, around, out)
+  } else if (s is JsLabeledStatement) {
+    jsAnnexBStatement((s as JsLabeledStatement).body, around, out)
+  } else if (s is JsWithStatement) {
+    jsAnnexBStatement((s as JsWithStatement).body, around, out)
+  } else if (s is JsTryStatement) {
+    val t = s as JsTryStatement
+    jsAnnexBList(t.block.body, around, out)
+    if (t.handler !== null) {
+      // (A catch's parameter a var may share where it is a plain name, B.3.4.)
+      val param = t.handler!!.param
+      val names : List<string> = []
+      if (param !== null and !(param is JsIdentifier)) {
+        val ids : List<JsIdentifier> = []
+        jsPatternNames(param!!, ids)
+        for id in ids { names.add(id.name) }
+      }
+      around.add(names)
+      jsAnnexBList(t.handler!!.body.body, around, out)
+      around.removeAt(around.size - 1)
+    }
+    if (t.finalizer !== null) { jsAnnexBList(t.finalizer!!.body, around, out) }
+  } else if (s is JsSwitchStatement) {
+    val all : List<JsNode> = []
+    for c in (s as JsSwitchStatement).cases { all.addAll(c.consequent) }
+    jsAnnexBList(all, around, out)
+  }
+}
+
+// An if's branch: a function alone there is as if in a block of its own (B.3.4).
+fun jsAnnexBBranch(s : JsNode, around : List<List<string>>, out : List<JsFunction>) {
+  if (s is JsFunction) {
+    jsAnnexBList([s], around, out)
+  } else {
+    jsAnnexBStatement(s, around, out)
+  }
+}
+
+fun jsAnnexBLoop(head : JsNode?, body : JsNode, around : List<List<string>>, out : List<JsFunction>) {
+  val names : List<string> = []
+  if (head is JsVariableDeclaration and (head as JsVariableDeclaration).kind != "var") {
+    for x in (head as JsVariableDeclaration).declarations {
+      val ids : List<JsIdentifier> = []
+      jsPatternNames(x.id, ids)
+      for id in ids { names.add(id.name) }
+    }
+  }
+  around.add(names)
+  jsAnnexBStatement(body, around, out)
+  around.removeAt(around.size - 1)
+}
+
+// The names a list of statements declares with let, const or class.
+fun jsLexicalNames(body : view List<JsNode>) : List<string> {
+  val names : List<string> = []
+  for s in body {
+    if (s is JsVariableDeclaration and (s as JsVariableDeclaration).kind != "var") {
+      for x in (s as JsVariableDeclaration).declarations {
+        val ids : List<JsIdentifier> = []
+        jsPatternNames(x.id, ids)
+        for id in ids { names.add(id.name) }
+      }
+    } else if (s is JsClass) {
+      names.add((s as JsClass).id!!.name)
+    }
+  }
+  return names
+}
+
 // Whether a script names eval or Function, so that code it makes at run time may see its
 // top-level let, const and class (a guess on the safe side; other ways to reach them are rare).
 // GeneratorFunction too: no global, but the name scripts give the constructor they take from
@@ -41,10 +247,29 @@ fun jsTranslateCode(source : string, name : string, kind : int, evalFlags : int 
 fun jsNamesCode(n : JsNode) : bool {
   if (n is JsIdentifier) {
     val name = (n as JsIdentifier).name
-    return name == "eval" or name == "Function" or name == "GeneratorFunction"
+    return name == "eval" or name == "Function" or name == "GeneratorFunction" or name == "__jsnipEvalScript"
   }
   for k in jsKids(n) {
     if (jsNamesCode(k)) { return true }
+  }
+  return false
+}
+
+// The web host functions (JSnip.Web), put in place for code that names one of them.
+val jsWebNames : Set<string> = Set(["structuredClone", "TextEncoder", "TextDecoder", "URL", "URLSearchParams", "crypto",
+  "Crypto", "DOMException", "QuotaExceededError"])
+
+fun jsNamesWeb(n : JsNode) : bool => jsNamesAny(n, jsWebNames)
+
+// fetch and its classes (JSnip.Fetch, on ww's Web library), likewise.
+val jsFetchNames : Set<string> = Set(["fetch", "Headers", "Request", "Response"])
+
+fun jsNamesFetch(n : JsNode) : bool => jsNamesAny(n, jsFetchNames)
+
+fun jsNamesAny(n : JsNode, names : Set<string>) : bool {
+  if (n is JsIdentifier) { return (n as JsIdentifier).name in names }
+  for k in jsKids(n) {
+    if (jsNamesAny(k, names)) { return true }
   }
   return false
 }
@@ -63,6 +288,8 @@ class JsTBinding(val name : string, val kind : string, val ww : string, val fn :
   var constant = false
   // A function expression's own name: assigning it does nothing (a TypeError in strict code).
   var selfName = false
+  // A module's import: ww the call of its getter, each read checked for the dead zone.
+  var imported = false
 }
 
 class JsTScope(val parent : JsTScope?, val fn : JsTFn) {
@@ -71,6 +298,8 @@ class JsTScope(val parent : JsTScope?, val fn : JsTFn) {
   // A function's own scope, where the function has a sloppy direct eval: the JsEvalVars of the
   // vars and functions those evals declare.
   var evalVars : string? = null
+  // A with statement's scope: the JsWithEnv of its object, whose properties are names here.
+  var withVar : string? = null
 }
 
 // What a break or continue may leave: a loop, a switch, a labelled statement, a for-of whose
@@ -245,6 +474,55 @@ fun jsVarNames(n : JsNode, out : List<JsIdentifier>) {
   for k in jsKids(n) { jsVarNames(k, out) }
 }
 
+// ---- Modules ----
+
+// The ww name of the record of the module whose file is at `path` (canonical): its stem and a
+// hash of its path, so that no two modules' records clash in one program.
+fun jsModuleVar(path : string) : string {
+  var h = 2166136261
+  for c in path { h = ((h ^ c.code) * 16777619) & 4294967295 }
+  val name = FilePath(path).name
+  val stem = name.contains(".") ? name[..<name.lastIndexOf(".")] : name
+  return "jsModule_" + jsSafeName(stem) + "_" + h.toString()
+}
+
+fun jsLiteralText(l : JsLiteral) : string => l.value as string
+
+// The name an import or export specifier gives: an identifier's, or a string's (export { a as "b c" }).
+fun jsExportName(n : JsNode) : string => n is JsIdentifier ? (n as JsIdentifier).name : (n as JsLiteral).value as string
+
+// The names a declaration exported with it binds.
+fun jsDeclaredNames(d : JsNode, out : List<JsIdentifier>) {
+  if (d is JsVariableDeclaration) {
+    for x in (d as JsVariableDeclaration).declarations { jsPatternNames(x.id, out) }
+  } else if (d is JsFunction and (d as JsFunction).id !== null) {
+    out.add((d as JsFunction).id!!)
+  } else if (d is JsClass and (d as JsClass).id !== null) {
+    out.add((d as JsClass).id!!)
+  }
+}
+
+// Whether the tree has an import(), whose module is loaded as it runs (Eval.ww's loader).
+fun jsLoadsModules(n : JsNode) : bool {
+  if (n is JsImportExpression) { return true }
+  for k in jsKids(n) {
+    if (jsLoadsModules(k)) { return true }
+  }
+  return false
+}
+
+// Whether a module's top level awaits (an await, for await, await using; not in its functions).
+fun jsTopAwait(n : JsNode) : bool {
+  if (n is JsFunction) { return false }
+  if (n is JsAwaitExpression) { return true }
+  if (n is JsForOfStatement and (n as JsForOfStatement).isAwait) { return true }
+  if (n is JsVariableDeclaration and (n as JsVariableDeclaration).kind == "await using") { return true }
+  for k in jsKids(n) {
+    if (jsTopAwait(k)) { return true }
+  }
+  return false
+}
+
 fun jsDirectiveStrict(body : view List<JsNode>) : bool {
   for s in body {
     if (!(s is JsExpressionStatement)) { return false }
@@ -324,11 +602,31 @@ internal class JsTranslator(val tree : JsProgram, val source : string, val file 
   val privateNames : List<Map<string, string>> = []
   // 0 a script; 1 global code made at run time; 2 a direct eval's code.
   var codeKind = 0
+  // A script's (jsTranslateScript): what it sees of WinterWolf's ("v:api;c:Class").
+  var scriptMode = false
+  var scriptExposed = ""
   var evalFlags = 0
   // Inside a class's extends: its functions strict, as all of a class is.
   var inHeritage = false
   // A script whose top-level let, const and class are cells code made at run time finds by name.
   var globalLex = false
+  // The file's whole path (forward slashes), and whether it is the program's own.
+  var path = ""
+  var main = true
+  // The files other than JSnip's runtime its translation imports (a module's requests, import()'s
+  // literal specifiers): each canonical path and its alias.
+  val wwImports : Map<string, string> = {:}
+  // Annex B.3.3: by a block function's place in the source, the code that gives its var its value
+  // as the declaration is reached (\u{2} the value).
+  val annexB : Map<int, string?> = {:}
+  // The WinterWolf libraries it imports (ww:Crypto), each's alias; the names asked of each.
+  val wwLibraries : Map<string, string> = {:}
+  val wwLibraryNames : Map<string, List<string>> = {:}
+  val wwLibraryWhole : Set<string> = Set()
+  // In a module: its requests' specifiers, and the code that gives each one's record.
+  val requestSpecs : List<string> = []
+  val requestCode : List<string> = []
+  val requestKeys : List<string> = []
 
   fun fresh(prefix : string) : string {
     counter += 1
@@ -361,6 +659,7 @@ internal class JsTranslator(val tree : JsProgram, val source : string, val file 
 
   fun run() : string {
     if (codeKind != 0) { return runCode() }
+    if (tree.sourceType == "module") { return runModule() }
     strict = tree.sourceType == "module" or jsDirectiveStrict(tree.body)
     globalLex = jsNamesCode(tree)
     fn = JsTFn(null, strict, false)
@@ -378,22 +677,359 @@ internal class JsTranslator(val tree : JsProgram, val source : string, val file 
       }
       for f in funcs { declareGlobal(f.id!!, true) }
       for v in vars { declareGlobal(v, false) }
-      if (globalLex) {
-        // eval and new Function: their translator, and ww's compiler kept for them.
+      if (!strict) { annexBGlobal(false) }
+      if (globalLex or jsLoadsModules(tree)) {
+        // eval and new Function: their translator, and ww's compiler kept for them; import(),
+        // its loader.
         emit("jsEvalInstall()")
         emit("jsDiscard(Compiler)")
       }
+      if (jsNamesWeb(tree)) { emit("jsWebInstall()") }
+      if (jsNamesFetch(tree)) { emit("jsFetchInstall()") }
+      if (main) { emit("jsMainPath = " + jsWwString(jsCanonicalPath(path) ?: path)) }
       declareLexicals(tree.body, false)
       hoistFunctions(tree.body)
       for s in tree.body { statement(s) }
     }
     val sb = StringBuilder()
     sb.append("import JSnip.Runtime.*\n")
-    if (globalLex) { sb.append("import JSnip.Eval.*\n") }
+    if (globalLex or jsLoadsModules(tree)) { sb.append("import JSnip.Eval.*\n") }
+    if (jsNamesWeb(tree) or jsNamesFetch(tree)) { sb.append("import JSnip.Web.*\n") }
+    if (jsNamesFetch(tree)) { sb.append("import JSnip.Fetch.*\n") }
+    sb.append(importsText())
     sb.append(head.toString())
     sb.append("\u{1}1\u{1}jsRunScript(jsMain@ { ->\n")
     sb.append(body)
     sb.append("})\n")
+    return sb.toString()
+  }
+
+  // ---- Modules ----
+
+  // The ww imports of the files the translation names: a module's requests, import()'s.
+  fun importsText() : string {
+    val sb = StringBuilder()
+    for (p, alias) in wwImports { sb.append("import " + jsWwString(p) + " as " + alias + "\n") }
+    for (library, alias) in wwLibraries { sb.append("import " + library + " as " + alias + "\n") }
+    return sb.toString()
+  }
+
+  // The code giving the record of the module `spec` names, asked for from this file (`self` its
+  // canonical path): another file's, through a ww import of it; a missing one's error.
+  fun recordCode(spec : string, self : string, type : string?) : string {
+    val found = jsResolveSpecifier(path, spec)
+    // A WinterWolf library (ww:Crypto, ww:Jade/Widgets): the names this file imports from it.
+    val wwFile = found !== null and found!!.endsWith(".ww")
+    if (type === null and (wwFile or (spec.startsWith("ww:") and jsWwLibraryName(spec[3..])))) {
+      // (A WinterWolf file, ./geo.ww, through an import of it.)
+      val alias = wwFile ? importAlias(found!!) : libraryAlias(spec[3..].replace("/", "."))
+      val names = wwLibraryNames[spec] ?: []
+      val sb = StringBuilder("jsWwModule(" + jsWwString(spec) + ", [")
+      for (i, n) in names.withIndex() { sb.append((i > 0 ? ", " : "") + jsWwString(n)) }
+      sb.append("], [")
+      for (i, n) in names.withIndex() { sb.append((i > 0 ? ", " : "") + "{ -> " + alias + "." + n + " }") }
+      sb.append("], " + (spec in wwLibraryWhole ? "true" : "false") + ")")
+      return sb.toString()
+    }
+    if (found === null) { return "jsModuleMissing(" + jsWwString(spec) + ", " + jsWwString(path) + ")" }
+    // A JSON module: its text, read now, parsed as the modules are linked.
+    if (type == "json") {
+      var text = ""
+      try {
+        text = FilePath(found!!).readText()
+      } catch (e : IOException) {
+        return "jsModuleMissing(" + jsWwString(spec) + ", " + jsWwString(path) + ")"
+      }
+      return "jsJsonModule(" + jsWwString(found!!) + ", " + jsWwString(text) + ")"
+    }
+    if (type !== null) { return "jsModuleTypeUnsupported(" + jsWwString(type!!) + ")" }
+    if (found!!.endsWith(".json")) { return "jsModuleNeedsType(" + jsWwString(found!!) + ")" }
+    if (found!! == self) { return jsModuleVar(self) }
+    return importAlias(found!!) + "." + jsModuleVar(found!!)
+  }
+
+  // The type attribute of an import's with { }, or null.
+  fun typeOf(attributes : view List<JsImportAttribute>) : string? {
+    for a in attributes {
+      if (jsExportName(a.key) == "type") { return a.value.value as string }
+    }
+    return null
+  }
+
+  // Global code's block functions, the global object's vars as well where it may have them
+  // (B.3.2.2): an indirect eval's deletable.
+  fun annexBGlobal(deletable : bool) {
+    for g in jsAnnexBFunctions(tree.body, jsLexicalNames(tree.body)) {
+      val ok = fresh("j")
+      emit("val " + ok + " = jsAnnexBGlobal(" + jsWwString(g.id!!.name) + ", " + (deletable ? "true" : "false") + ")")
+      annexB[g.start] = "if (" + ok + ") { jsGlobalSet(" + jsWwString(g.id!!.name) + ", \u{2}, false) }"
+    }
+  }
+
+  fun libraryAlias(library : string) : string {
+    if (library in wwLibraries.keys) { return wwLibraries[library]!! }
+    val alias = "jw" + (wwLibraries.size + 1).toString()
+    wwLibraries[library] = alias
+    return alias
+  }
+
+  // The names each ww: module (or .ww file) is asked for by this file, and those asked for whole (a namespace,
+  // a default, export *), which a library has none of to give.
+  fun noteLibraryImports() {
+    for s in tree.body {
+      var source : string? = null
+      val names : List<string> = []
+      var whole = false
+      if (s is JsImportDeclaration) {
+        source = jsLiteralText((s as JsImportDeclaration).source)
+        for sp in (s as JsImportDeclaration).specifiers {
+          if (sp is JsImportSpecifier) { names.add(jsExportName((sp as JsImportSpecifier).imported)) } else { whole = true }
+        }
+      } else if (s is JsExportNamedDeclaration and (s as JsExportNamedDeclaration).source !== null) {
+        source = jsLiteralText((s as JsExportNamedDeclaration).source!!)
+        for sp in (s as JsExportNamedDeclaration).specifiers { names.add(jsExportName(sp.local)) }
+      } else if (s is JsExportAllDeclaration) {
+        source = jsLiteralText((s as JsExportAllDeclaration).source)
+        whole = true
+      }
+      if (source === null or !(source!!.startsWith("ww:") or source!!.endsWith(".ww"))) { continue }
+      val list = wwLibraryNames.getOrPut(source!!) { [] }
+      for n in names {
+        if (!jsPlainWwName(n)) {
+          whole = true
+        } else if (!(n in list)) {
+          list.add(n)
+        }
+      }
+      if (whole) { wwLibraryWhole.add(source!!) }
+    }
+  }
+
+  fun importAlias(p : string) : string {
+    if (p in wwImports.keys) { return wwImports[p]!! }
+    val alias = "jm" + (wwImports.size + 1).toString()
+    wwImports[p] = alias
+    return alias
+  }
+
+  fun requestIndex(spec : string, self : string, type : string?) : int {
+    val key = spec + "\u{0}" + (type ?: "")
+    val at = requestKeys.indexOf(key)
+    if (at >= 0) { return at }
+    requestKeys.add(key)
+    requestSpecs.add(spec)
+    requestCode.add(recordCode(spec, self, type))
+    return requestSpecs.size - 1
+  }
+
+  // A module (ECMA-262 16.2): its record (Runtime/Modules.ww), made as ww starts the program; the
+  // code making its bindings and functions (instantiate) gives the code running its body
+  // (evaluate), the two sharing the bindings; in the program's own file, run.
+  fun runModule() : string {
+    strict = true
+    fn = JsTFn(null, true, false)
+    fn.top = true
+    fn.label = "jsMain"
+    fn.thisCode = "jsUndefined"
+    scope = JsTScope(null, fn)
+    val self = jsCanonicalPath(path) ?: path
+    val record = jsModuleVar(self)
+    noteLibraryImports()
+    // Its requests, in the order its file names them.
+    for s in tree.body {
+      if (s is JsImportDeclaration) { requestIndex(jsLiteralText((s as JsImportDeclaration).source), self, typeOf((s as JsImportDeclaration).attributes)) }
+      if (s is JsExportNamedDeclaration and (s as JsExportNamedDeclaration).source !== null) {
+        requestIndex(jsLiteralText((s as JsExportNamedDeclaration).source!!), self, typeOf((s as JsExportNamedDeclaration).attributes))
+      }
+      if (s is JsExportAllDeclaration) { requestIndex(jsLiteralText((s as JsExportAllDeclaration).source), self, typeOf((s as JsExportAllDeclaration).attributes)) }
+    }
+    val hasTLA = tree.body.any { jsTopAwait(it) }
+    val imports : List<string> = []
+    val locals : List<string> = []
+    val indirect : List<string> = []
+    val stars : List<string> = []
+    // Each import's local name: its request and the name it imports (null: the namespace).
+    val importOf : Map<string, Pair<int, string?>> = {:}
+    var defaultBinding : JsTBinding? = null
+    val inst = capture {
+      if (jsNamesCode(tree) or jsLoadsModules(tree)) {
+        emit("jsEvalInstall()")
+        emit("jsDiscard(Compiler)")
+      }
+      if (jsNamesWeb(tree)) { emit("jsWebInstall()") }
+      if (jsNamesFetch(tree)) { emit("jsFetchInstall()") }
+      emit("val jsImps = jsMod.cells")
+      var k = 0
+      for s in tree.body {
+        if (!(s is JsImportDeclaration)) { continue }
+        val d = s as JsImportDeclaration
+        val r = requestIndex(jsLiteralText(d.source), self, typeOf(d.attributes))
+        for sp in d.specifiers {
+          var local : JsIdentifier? = null
+          var name : string? = null
+          if (sp is JsImportSpecifier) {
+            local = (sp as JsImportSpecifier).local
+            name = jsExportName((sp as JsImportSpecifier).imported)
+          } else if (sp is JsImportDefaultSpecifier) {
+            local = (sp as JsImportDefaultSpecifier).local
+            name = "default"
+          } else {
+            local = (sp as JsImportNamespaceSpecifier).local
+          }
+          imports.add(r.toString())
+          imports.add(name === null ? "null" : jsWwString(name!!))
+          val b = JsTBinding(local!!.name, "import", "jsImps[" + k.toString() + "]()", fn)
+          b.constant = true
+          b.imported = true
+          scope.names[local!!.name] = b
+          importOf[local!!.name] = Pair(r, name)
+          k += 1
+        }
+      }
+      // Its vars, its let, const, class and function declarations.
+      val vars : List<JsIdentifier> = []
+      for s in tree.body { jsVarNames(s, vars) }
+      for v in vars { declare(v, "var") }
+      val declared : List<JsNode> = []
+      for s in tree.body {
+        if (s is JsExportNamedDeclaration and (s as JsExportNamedDeclaration).declaration !== null) {
+          declared.add((s as JsExportNamedDeclaration).declaration!!)
+        } else if (s is JsExportDefaultDeclaration) {
+          val d = (s as JsExportDefaultDeclaration).declaration
+          if ((d is JsFunction and (d as JsFunction).kind == "FunctionDeclaration" and (d as JsFunction).id !== null) or
+              (d is JsClass and (d as JsClass).kind == "ClassDeclaration" and (d as JsClass).id !== null)) {
+            declared.add(d)
+          } else {
+            // export default of anything else: the binding *default*, its value given where it is.
+            val anonFunction = d is JsFunction and (d as JsFunction).kind == "FunctionDeclaration"
+            val b = JsTBinding("*default*", anonFunction ? "function" : "let", fresh("v") + "_default", fn)
+            b.tdz = !anonFunction
+            b.declEnd = s.end
+            scope.names["*default*"] = b
+            defaultBinding = b
+            mark(s)
+            emit("var " + b.ww + " : any? = " + (anonFunction ? "jsUndefined" : "jsUninit"))
+          }
+        } else if (!(s is JsImportDeclaration) and !(s is JsExportNamedDeclaration) and !(s is JsExportAllDeclaration)) {
+          declared.add(s)
+        }
+      }
+      declareLexicals(declared, true)
+      hoistFunctions(declared)
+      for s in tree.body {
+        if (s is JsExportDefaultDeclaration and (s as JsExportDefaultDeclaration).declaration is JsFunction) {
+          val f = (s as JsExportDefaultDeclaration).declaration as JsFunction
+          if (f.kind == "FunctionDeclaration" and f.id === null) {
+            mark(f)
+            emit(defaultBinding!!.ww + " = " + function(f, "default"))
+          }
+        }
+      }
+      // Its exports.
+      for s in tree.body {
+        if (s is JsExportNamedDeclaration) {
+          val e = s as JsExportNamedDeclaration
+          if (e.declaration !== null) {
+            val names : List<JsIdentifier> = []
+            jsDeclaredNames(e.declaration!!, names)
+            for id in names {
+              locals.add(id.name)
+              locals.add(id.name)
+            }
+          } else if (e.source !== null) {
+            val r = requestIndex(jsLiteralText(e.source!!), self, typeOf(e.attributes))
+            for sp in e.specifiers {
+              indirect.add(jsWwString(jsExportName(sp.exported)))
+              indirect.add(r.toString())
+              indirect.add(jsWwString(jsExportName(sp.local)))
+            }
+          } else {
+            for sp in e.specifiers {
+              val local = jsExportName(sp.local)
+              val exported = jsExportName(sp.exported)
+              val imp : Pair<int, string?>? = local in importOf.keys ? importOf[local]!! : null
+              if (imp != null) {
+                // An import exported again: an indirect export of what it imports (a namespace
+                // imported, of the namespace: ParseModule's step 10).
+                indirect.add(jsWwString(exported))
+                indirect.add(imp!!.first.toString())
+                indirect.add(imp!!.second == null ? "null" : jsWwString(imp!!.second!!))
+              } else {
+                locals.add(exported)
+                locals.add(local)
+              }
+            }
+          }
+        } else if (s is JsExportDefaultDeclaration) {
+          val d = (s as JsExportDefaultDeclaration).declaration
+          locals.add("default")
+          if (d is JsFunction and (d as JsFunction).kind == "FunctionDeclaration" and (d as JsFunction).id !== null) {
+            locals.add((d as JsFunction).id!!.name)
+          } else if (d is JsClass and (d as JsClass).kind == "ClassDeclaration" and (d as JsClass).id !== null) {
+            locals.add((d as JsClass).id!!.name)
+          } else {
+            locals.add("*default*")
+          }
+        } else if (s is JsExportAllDeclaration) {
+          val e = s as JsExportAllDeclaration
+          val r = requestIndex(jsLiteralText(e.source), self, typeOf(e.attributes))
+          if (e.exported === null) {
+            stars.add(r.toString())
+          } else {
+            indirect.add(jsWwString(jsExportName(e.exported!!)))
+            indirect.add(r.toString())
+            indirect.add("null")
+          }
+        }
+      }
+      // Each local binding exported, a getter of its value as it is (its dead zone's mark too:
+      // an import of it checks).
+      val getterNames : List<string> = []
+      var i = 1
+      while (i < locals.size) {
+        if (!getterNames.contains(locals[i])) { getterNames.add(locals[i]) }
+        i += 2
+      }
+      if (getterNames.isNotEmpty()) {
+        val getters = getterNames.map { n ->
+          val b = scope.names[n, default = null]!!
+          "{ -> " + (b.cell ? b.ww + ".v" : b.ww) + " }"
+        }
+        emit("jsModuleLocals(jsMod, [" + getterNames.map { jsWwString(it) }.join(", ") + "], [" + getters.join(", ") + "])")
+      }
+    }
+    // Its body.
+    var evalCode = ""
+    if (hasTLA) {
+      val co = fresh("co")
+      fn.asyncCode = co
+      fn.bodyFun = true
+      val body = capture {
+        // (A module's top-level using declarations disposed of as its body ends.)
+        disposing(usingKind(tree.body)) { statements(tree.body) }
+      }
+      evalCode = "suspend fun jsMainBody(" + co + " : JsCo) : any? {\n" + body + "return jsUndefined\n}\n" +
+                 "val jsEvaluate : () -> any? = { -> jsAsyncStart(jsMainBody) }\n"
+    } else {
+      val body = capture {
+        disposing(usingKind(tree.body)) { statements(tree.body) }
+      }
+      evalCode = "val jsEvaluate : () -> any? = jsMain@ { ->\n" + body + "null\n}\n"
+    }
+    val sb = StringBuilder()
+    sb.append("import JSnip.Runtime.*\n")
+    if (jsNamesCode(tree) or jsLoadsModules(tree)) { sb.append("import JSnip.Eval.*\n") }
+    if (jsNamesWeb(tree) or jsNamesFetch(tree)) { sb.append("import JSnip.Web.*\n") }
+    if (jsNamesFetch(tree)) { sb.append("import JSnip.Fetch.*\n") }
+    sb.append(importsText())
+    sb.append(head.toString())
+    sb.append("\u{1}1\u{1}val " + record + " : JsModuleRecord = jsModule(" + jsWwString(self) + ", [" + requestSpecs.map { jsWwString(it) }.join(", ") + "], [" +
+              requestCode.map { "{ -> " + it + " }" }.join(", ") + "], [" + imports.join(", ") + "], [" + locals.map { jsWwString(it) }.join(", ") + "], [" +
+              indirect.join(", ") + "], [" + stars.join(", ") + "], " + (hasTLA ? "true" : "false") + ", { jsMod : JsModuleRecord ->\n")
+    sb.append(inst)
+    sb.append(evalCode)
+    sb.append("jsEvaluate\n})\n")
+    if (main) { sb.append("jsRunMainModule(" + record + ")\n") }
     return sb.toString()
   }
 
@@ -423,8 +1059,9 @@ internal class JsTranslator(val tree : JsProgram, val source : string, val file 
       if (!strict and (evalFlags & 64) != 0 and (vars.any { it.name == "arguments" } or funcs.any { it.id!!.name == "arguments" })) {
         emit("jsThrowSyntax(\"Identifier 'arguments' has already been declared\")")
       }
-      if (strict) {
-        // Strict code's vars and functions its own.
+      if (strict and codeKind != 7) {
+        // Strict code's vars and functions its own (eval's; a script's are the realm's however
+        // it is written).
         for f in funcs { declare(f.id!!, "function") }
         for v in vars { declare(v, "var") }
       } else if (codeKind == 2) {
@@ -432,10 +1069,25 @@ internal class JsTranslator(val tree : JsProgram, val source : string, val file 
         emit("jsEnvCheck(env, [" + funcs.map { jsWwString(it.id!!.name) }.join(", ") + "], [" + vars.map { jsWwString(it.name) }.join(", ") + "])")
         for f in funcs { emit("jsEnvDeclare(env, " + jsWwString(f.id!!.name) + ", true)") }
         for v in vars { emit("jsEnvDeclare(env, " + jsWwString(v.name) + ", false)") }
+        // Its blocks' functions, vars of its caller's function as well where nothing between
+        // has the name (B.3.2.3).
+        for g in jsAnnexBFunctions(tree.body, jsLexicalNames(tree.body)) {
+          val ok = fresh("j")
+          emit("val " + ok + " = jsAnnexBEval(env, " + jsWwString(g.id!!.name) + ")")
+          annexB[g.start] = "if (" + ok + ") { jsEnvSet(env, " + jsWwString(g.id!!.name) + ", \u{2}, false) }"
+        }
       } else {
-        emit("jsGlobalCheck([" + funcs.map { jsWwString(it.id!!.name) }.join(", ") + "], [" + vars.map { jsWwString(it.name) }.join(", ") + "])")
+        val funcNames = "[" + funcs.map { jsWwString(it.id!!.name) }.join(", ") + "]"
+        val varNames = "[" + vars.map { jsWwString(it.name) }.join(", ") + "]"
+        if (codeKind == 7) {
+          // A script's: GlobalDeclarationInstantiation, its let, const and class checked too.
+          emit("jsScriptCheck([" + jsLexicalNames(tree.body).map { jsWwString(it) }.join(", ") + "], " + funcNames + ", " + varNames + ")")
+        } else {
+          emit("jsGlobalCheck(" + funcNames + ", " + varNames + ")")
+        }
         for f in funcs { declareGlobal(f.id!!, true) }
         for v in vars { declareGlobal(v, false) }
+        if (!strict) { annexBGlobal(codeKind == 1) }
       }
       declareLexicals(tree.body, false)
       hoistFunctions(tree.body)
@@ -443,13 +1095,45 @@ internal class JsTranslator(val tree : JsProgram, val source : string, val file 
     }
     val sb = StringBuilder()
     sb.append("import JSnip.Runtime.*\n")
+    if (jsNamesWeb(tree) or jsNamesFetch(tree)) { sb.append("import JSnip.Web.*\njsWebInstall()\n") }
+    if (jsNamesFetch(tree)) { sb.append("import JSnip.Fetch.*\njsFetchInstall()\n") }
+    val evals = scriptMode and (jsNamesCode(tree) or jsLoadsModules(tree))
+    if (evals) { sb.append("import JSnip.Eval.*\n") }
     sb.append(head.toString())
     // (Given a name first: a lambda standing alone as a statement has break@ and continue@ inside
     // its run { } blocks refused by ww's compiler, plans/outstanding.html o-bare-lambda-break.)
     sb.append("\u{1}1\u{1}val jsCodeRun = jsCode@ { env : any?, thisv : any? ->\n")
     sb.append(runHead.toString())
     sb.append(body)
-    sb.append("jsCv\n}\njsCodeRun\n")
+    if (!scriptMode) {
+      sb.append("jsCv\n}\njsCodeRun\n")
+      return sb.toString()
+    }
+    sb.append("jsCv\n}\n")
+    // A script's functions and classes, each a function __js_name the program calls by name; then
+    // its top level, run with what it is given set up first, giving what its last statement gave.
+    for s in tree.body {
+      var named : string? = null
+      var construct = false
+      if (s is JsFunction and (s as JsFunction).kind == "FunctionDeclaration") { named = (s as JsFunction).id!!.name }
+      if (s is JsClass and (s as JsClass).id !== null) {
+        named = (s as JsClass).id!!.name
+        construct = true
+      }
+      if (named === null or !jsPlainWwName(named!!)) { continue }
+      sb.append("fun __js_" + named!! + "(vararg args : any?) : any? => jsScriptCall(" + jsWwString(named!!) + ", args" + (construct ? ", true" : "") + ")\n")
+    }
+    val setUp : List<string> = ["jsStartRealm()"]
+    // (Its eval through the compiler of the script's VM, which a safe script's refuses as eval
+    // is called: Compiler is not named, as a program's own file names it to be kept.)
+    if (evals) { setUp.add("jsEvalInstall()") }
+    for item in scriptExposed.split(";") {
+      if (item.size < 3 or item[1] != ':') { continue }
+      val name = item[2..]
+      if (item[0] == 'v') { setUp.add("jsHostGlobal(" + jsWwString(name) + ", " + name + ")") }
+      if (item[0] == 'c') { setUp.add("jsHostGlobal(" + jsWwString(name) + ", jsWwClass(" + name + "#))") }
+    }
+    sb.append("jsScriptRun({ -> " + setUp.join("; ") + " }, jsCodeRun)\n")
     return sb.toString()
   }
 
@@ -468,8 +1152,8 @@ internal class JsTranslator(val tree : JsProgram, val source : string, val file 
         val set = b.constant or b.selfName ? "null" : "{ v : any? -> " + read + " = v; v }"
         slots.add("JsEnvSlot(" + jsWwString(name) + ", { -> " + read + " }, " + set + ", " + flags.toString() + ")")
       }
-      if (slots.isNotEmpty() or s!!.evalVars !== null) {
-        frames.add("JsEnvFrame([" + slots.join(", ") + "], " + (s!!.evalVars ?: "null") + ")")
+      if (slots.isNotEmpty() or s!!.evalVars !== null or s!!.withVar !== null) {
+        frames.add("JsEnvFrame([" + slots.join(", ") + "], " + (s!!.evalVars ?: "null") + ", " + (s!!.withVar ?: "null") + ")")
       }
       s = s!!.parent
     }
@@ -529,7 +1213,7 @@ internal class JsTranslator(val tree : JsProgram, val source : string, val file 
     b.cell = true
     scope.names[id.name] = b
     mark(id)
-    emit("val " + b.ww + " = jsGlobalVar(" + jsWwString(id.name) + ", " + (function ? "true" : "false") + (codeKind != 0 ? ", true" : "") + ")")
+    emit("val " + b.ww + " = jsGlobalVar(" + jsWwString(id.name) + ", " + (function ? "true" : "false") + (codeKind == 1 ? ", true" : "") + ")")
   }
 
   // A binding of the current scope, written as a WinterWolf variable.
@@ -547,7 +1231,7 @@ internal class JsTranslator(val tree : JsProgram, val source : string, val file 
       // (HasRestrictedGlobalProperty): a SyntaxError before the script runs.
       emit("jsThrowSyntax(" + jsWwString("Identifier '" + id.name + "' has already been declared") + ")")
     }
-    if (b.tdz and globalLex and codeKind == 0 and fn.top and scope.parent === null) {
+    if (b.tdz and ((globalLex and codeKind == 0) or codeKind == 7) and fn.top and scope.parent === null) {
       // The script's own: a cell code made at run time finds by name.
       b.cell = true
       emit("val " + b.ww + " = jsGlobalLex(" + jsWwString(id.name) + ", " + (b.constant ? "true" : "false") + ")")
@@ -628,13 +1312,20 @@ internal class JsTranslator(val tree : JsProgram, val source : string, val file 
       val b = s!!.names[name, default = null]
       if (b !== null) { return b }
       if (s!!.evalVars !== null) { vars.add(s!!.evalVars!!) }
+      if (s!!.withVar !== null) { vars.add(s!!.withVar!!) }
       s = s!!.parent
     }
     return null
   }
 
   // A free name: a direct eval's code looks for it in what its caller sees.
-  fun freeRead(name : string) : string => codeKind == 2 ? "jsEnvGet(env, " + jsWwString(name) + ")" : "jsGlobalGet(" + jsWwString(name) + ")"
+  fun freeRead(name : string) : string {
+    // The host's evalScript, for test262's $262 (tools/jsnip/run262.ww): a name of no global.
+    if (name == "__jsnipEvalScript") { return "jsEvalScriptFunction()" }
+    // And its IsHTMLDDA.
+    if (name == "__jsnipIsHTMLDDA") { return "jsHtmlDdaMade()" }
+    return codeKind == 2 ? "jsEnvGet(env, " + jsWwString(name) + ")" : "jsGlobalGet(" + jsWwString(name) + ")"
+  }
 
   fun readName(id : JsIdentifier) : JsEx {
     val name = id.name
@@ -642,19 +1333,44 @@ internal class JsTranslator(val tree : JsProgram, val source : string, val file 
     val b = resolveVars(name, vars)
     var code = ""
     if (b === null) {
-      if (name == "undefined") { return JsEx("jsUndefined") }
-      if (name == "NaN") { return JsEx("jsNaN") }
-      if (name == "Infinity") { return JsEx("jsInfinity") }
+      // (Inside a with, its object may have them.)
+      if (name == "undefined" and vars.isEmpty()) { return JsEx("jsUndefined") }
+      if (name == "NaN" and vars.isEmpty()) { return JsEx("jsNaN") }
+      if (name == "Infinity" and vars.isEmpty()) { return JsEx("jsInfinity") }
       code = freeRead(name)
     } else {
       code = bindingRead(b!!, id)
     }
     if (vars.isEmpty()) { return JsEx(code) }
     val c = fresh("j")
-    return JsEx("run { val " + c + " = jsEvalVarsFind([" + vars.join(", ") + "], " + jsWwString(name) + "); " + c + " !== null ? " + c + "!!.v : " + code + " }")
+    return JsEx("run { val " + c + " = jsScopeFind(" + scopesCode(vars) + ", " + jsWwString(name) + "); " + c + " !== null ? jsRefGet(" + c + "!!, " +
+                strictCode() + ") : " + code + " }")
+  }
+
+  // The scopes a name passes on its way out where it may be found as the program runs (eval-made
+  // vars, with statements' objects), innermost first.
+  fun scopesCode(vars : view List<string>) : string => "listOf<any>(" + vars.join(", ") + ")"
+
+  fun strictCode() : string => fn.strict ? "true" : "false"
+
+  // A name as a place to read and write, found once (x += 1, x++, x ??= y), where a with's object
+  // or an eval-made var may hold it; null where neither may, and the name is read and set as it is.
+  fun nameRef(id : JsIdentifier) : JsTRef? {
+    val vars : List<string> = []
+    val b = resolveVars(id.name, vars)
+    if (vars.isEmpty()) { return null }
+    val c = fresh("j")
+    val other = b === null ? freeRead(id.name) : bindingRead(b!!, id)
+    val setup = "val " + c + " = jsScopeFind(" + scopesCode(vars) + ", " + jsWwString(id.name) + "); "
+    val get = "(" + c + " !== null ? jsRefGet(" + c + "!!, " + strictCode() + ") : " + other + ")"
+    val t = fresh("j")
+    val set = "run { val " + t + " : any? = \u{2}; if (" + c + " !== null) { jsRefSet(" + c + "!!, " + t + ", " + strictCode() + ") } else { " +
+              assignTo(id, b, t, false) + " }; " + t + " }"
+    return JsTRef(setup, get, set)
   }
 
   fun bindingRead(b : JsTBinding, at : JsNode) : string {
+    if (b.imported) { return "jsInit(" + b.ww + ", " + jsWwString(b.name) + ")" }
     val code = b.cell ? b.ww + ".v" : b.ww
     if (needsCheck(b, at)) { return "jsInit(" + code + ", " + jsWwString(b.name) + ")" }
     return code
@@ -671,8 +1387,8 @@ internal class JsTranslator(val tree : JsProgram, val source : string, val file 
     val c = fresh("j")
     // (The name resolved before the value is worked out: x = (eval("var x"), 1) sets the x
     // there was before.)
-    return "run { val " + c + " = jsEvalVarsFind([" + vars.join(", ") + "], " + jsWwString(id.name) + "); val " + t + " : any? = " + value + "; if (" + c +
-           " !== null) { " + c + "!!.v = " + t + " } else { " + assignTo(id, b, t, false) + " }; " + t + " }"
+    return "run { val " + c + " = jsScopeFind(" + scopesCode(vars) + ", " + jsWwString(id.name) + "); val " + t + " : any? = " + value + "; if (" + c +
+           " !== null) { jsRefSet(" + c + "!!, " + t + ", " + strictCode() + ") } else { " + assignTo(id, b, t, false) + " }; " + t + " }"
   }
 
   fun assignTo(id : JsIdentifier, b : JsTBinding?, value : string, asValue : bool) : string {
@@ -777,7 +1493,8 @@ internal class JsTranslator(val tree : JsProgram, val source : string, val file 
 
   fun statement(s : JsNode) {
     if (completes() and (s is JsIfStatement or s is JsWhileStatement or s is JsDoWhileStatement or s is JsForStatement or
-                         s is JsForOfStatement or s is JsForInStatement or s is JsSwitchStatement or s is JsTryStatement)) {
+                         s is JsForOfStatement or s is JsForInStatement or s is JsSwitchStatement or s is JsTryStatement or
+                         s is JsWithStatement)) {
       emit("jsCv = jsUndefined")
     }
     if (s is JsExpressionStatement) {
@@ -790,7 +1507,12 @@ internal class JsTranslator(val tree : JsProgram, val source : string, val file 
     } else if (s is JsVariableDeclaration) {
       variableDeclaration(s as JsVariableDeclaration)
     } else if (s is JsFunction) {
-      // Made at its scope's start.
+      // Made at its scope's start; a block's, in sloppy code, given to its var here as well (B.3.3).
+      val copy = annexB[s.start, default = null]
+      if (copy !== null) {
+        val f = s as JsFunction
+        emit(copy!!.replace("\u{2}", bindingRead(resolve(f.id!!.name)!!, f.id!!)))
+      }
     } else if (s is JsReturnStatement) {
       returnStatement(s as JsReturnStatement)
     } else if (s is JsIfStatement) {
@@ -829,11 +1551,41 @@ internal class JsTranslator(val tree : JsProgram, val source : string, val file 
       val c = s as JsClass
       emit(initName(c.id!!, classExpr(c)))
     } else if (s is JsDebuggerStatement) {
+    } else if (s is JsImportDeclaration or s is JsExportAllDeclaration) {
+      // (A module's links, made before it runs.)
+    } else if (s is JsExportNamedDeclaration) {
+      val d = (s as JsExportNamedDeclaration).declaration
+      if (d !== null) { statement(d!!) }
+    } else if (s is JsExportDefaultDeclaration) {
+      exportDefault(s as JsExportDefaultDeclaration)
     } else if (s is JsWithStatement) {
-      notYet("with", s)
+      // with (o) body: the body's names looked for first on o (ECMA-262 14.11; sloppy code only).
+      mark(s)
+      val w = (s as JsWithStatement)
+      val wv = fresh("w")
+      emit("run {")
+      emit("val " + wv + " = JsWithEnv(jsToObject(" + expr(w.object).code + "))")
+      val saved = pushScope()
+      scope.withVar = wv
+      bodyStatement(w.body)
+      scope = saved
+      emit("}")
     } else {
       notYet(s.type(), s)
     }
+  }
+
+  // export default: a declaration with a name as any; the rest its module's *default* given.
+  fun exportDefault(s : JsExportDefaultDeclaration) {
+    val d = s.declaration
+    if (d is JsFunction and (d as JsFunction).kind == "FunctionDeclaration") { return }
+    if (d is JsClass and (d as JsClass).kind == "ClassDeclaration" and (d as JsClass).id !== null) {
+      statement(d)
+      return
+    }
+    mark(s)
+    val b = scope.names["*default*", default = null]!!
+    emit(b.ww + " = " + named(d, "default"))
   }
 
   fun expressionStatement(e : JsNode) : string {
@@ -924,6 +1676,9 @@ internal class JsTranslator(val tree : JsProgram, val source : string, val file 
   fun bodyStatement(s : JsNode) {
     if (s is JsBlockStatement) {
       block((s as JsBlockStatement).body)
+    } else if (s is JsFunction) {
+      // if (x) function f() {}: as if in a block (B.3.4).
+      block([s])
     } else {
       val saved = pushScope()
       statement(s)
@@ -1161,6 +1916,13 @@ internal class JsTranslator(val tree : JsProgram, val source : string, val file 
       // (Never bound here: every read of them in the right a ReferenceError.)
       for b in scope.names.values { b!!.declEnd = s.end }
     }
+    if (s.left is JsVariableDeclaration and (s.left as JsVariableDeclaration).kind == "var") {
+      // for (var a = 0 in o): the var given its first value before o is worked out (B.3.5).
+      val d = (s.left as JsVariableDeclaration).declarations[0]
+      if (d.init !== null and d.id is JsIdentifier) {
+        emit(assignName(d.id as JsIdentifier, named(d.init!!, (d.id as JsIdentifier).name), false))
+      }
+    }
     emit("val " + o + " : any? = " + expr(s.right).code)
     scope = outer
     emit(e.breakTo + "@ for " + k + " in jsForInKeys(" + o + ") {")
@@ -1357,11 +2119,12 @@ internal class JsTranslator(val tree : JsProgram, val source : string, val file 
 
   // A pattern given `value` (a WinterWolf name or code): its names declared (`init`) or assigned.
   fun bindPattern(p : JsNode, value : string, init : bool, what : string? = null, prepared : ((string) -> string)? = null) {
-    if (prepared !== null and (p is JsMemberExpression or p is JsAssignmentPattern)) {
+    if (prepared !== null and (p is JsMemberExpression or p is JsAssignmentPattern or p is JsIdentifier)) {
       if (p is JsAssignmentPattern) {
         val a = p as JsAssignmentPattern
         val t = fresh("j")
-        emit("val " + t + " : any? = run { val j : any? = " + value + "; j === jsUndefined ? " + named(a.right, "") + " : j }")
+        val name = a.left is JsIdentifier ? (a.left as JsIdentifier).name : ""
+        emit("val " + t + " : any? = run { val j : any? = " + value + "; j === jsUndefined ? " + named(a.right, name) + " : j }")
         emit("jsDiscard(" + prepared!!(t) + ")")
       } else {
         emit("jsDiscard(" + prepared!!(value) + ")")
@@ -1441,6 +2204,14 @@ internal class JsTranslator(val tree : JsProgram, val source : string, val file 
   fun prepareTarget(target : JsNode, init : bool) : ((string) -> string)? {
     if (init) { return null }
     val t = target is JsAssignmentPattern ? (target as JsAssignmentPattern).left : target
+    if (t is JsIdentifier) {
+      // A name a with's object or a direct eval's vars may hold: found before the value is read
+      // (test262's keyed-destructuring-property-reference-target-evaluation-order-with-bindings).
+      val r = nameRef(t as JsIdentifier)
+      if (r === null) { return null }
+      emit(r!!.setup)
+      return { v -> r!!.setTo(v) }
+    }
     if (!(t is JsMemberExpression)) { return null }
     val m = t as JsMemberExpression
     val strictCode = fn.strict ? "true" : "false"
@@ -1470,7 +2241,9 @@ internal class JsTranslator(val tree : JsProgram, val source : string, val file 
 
   // A target that is not a name's declaration: a name, a member, a pattern.
   fun assignTarget(t : JsNode, value : string) {
-    if (t is JsIdentifier) {
+    if (t is JsCallExpression) {
+      emit(callTarget(t, "Invalid left-hand side in assignment"))
+    } else if (t is JsIdentifier) {
       emit(assignName(t as JsIdentifier, value, false))
     } else if (t is JsMemberExpression) {
       emit("jsDiscard(" + memberAssign(t as JsMemberExpression, value) + ")")
@@ -1513,7 +2286,7 @@ internal class JsTranslator(val tree : JsProgram, val source : string, val file 
   fun sourceRef() : string {
     if (sourceVal === null) {
       sourceVal = fresh("src")
-      head.append("val " + sourceVal!! + " = JsSource(" + jsWwString(source) + ")\n")
+      head.append("private val " + sourceVal!! + " = JsSource(" + jsWwString(source) + ")\n")
     }
     return sourceVal!!
   }
@@ -1744,6 +2517,7 @@ internal class JsTranslator(val tree : JsProgram, val source : string, val file 
 
   // A function body's own declarations, then its statements.
   fun inner(f : JsFunction, ctx : JsTFn) {
+    val params : List<string> = scope.names.keys.toList()
     val vars : List<JsIdentifier> = []
     jsVarNames(f.body, vars)
     for v in vars {
@@ -1757,6 +2531,15 @@ internal class JsTranslator(val tree : JsProgram, val source : string, val file 
           scope.names[fid.name] = b
           emit("var " + b.ww + " : any? = jsUndefined")
         }
+      }
+    }
+    if (!ctx.strict) {
+      // Its blocks' functions, vars of the function's as well (B.3.2.1), a parameter's name aside.
+      for g in jsAnnexBFunctions(bodyListOf(f), jsLexicalNames(bodyListOf(f))) {
+        val name = g.id!!.name
+        if (name in params) { continue }
+        val b = scope.names.keys.contains(name) ? scope.names[name, default = null]!! : declare(g.id!!, "var")
+        annexB[g.start] = (b.cell ? b.ww + ".v" : b.ww) + " = \u{2}"
       }
     }
     declareLexicals(bodyListOf(f), false)
@@ -2053,7 +2836,24 @@ internal class JsTranslator(val tree : JsProgram, val source : string, val file 
       return JsEx("run { " + parts.join("; ") + "; " + expr(s.expressions[s.expressions.size - 1]).code + " }")
     }
     if (e is JsChainExpression) { return JsEx(chain((e as JsChainExpression).expression)) }
-    if (e is JsMetaProperty) { return JsEx(fn.newTargetCode) }
+    if (e is JsMetaProperty) {
+      if ((e as JsMetaProperty).meta.name == "import") { return JsEx("jsImportMeta(jsMod)") }
+      return JsEx(fn.newTargetCode)
+    }
+    if (e is JsImportExpression) {
+      val ie = e as JsImportExpression
+      // A module file a literal names comes into the program with this one, its record there to
+      // find, so that a program built (ww build) has it wherever it runs; one that does not
+      // translate is left to the loader, as the rest are, for import() to reject with its error.
+      if (codeKind == 0 and ie.options === null and ie.source is JsLiteral and (ie.source as JsLiteral).value is string) {
+        val found = jsResolveSpecifier(path, (ie.source as JsLiteral).value as string)
+        if (found !== null and !found!!.endsWith(".json") and found!! != (jsCanonicalPath(path) ?: path) and jsModuleTranslates(found!!)) {
+          importAlias(found!!)
+        }
+      }
+      val opts = ie.options === null ? "jsUndefined" : expr(ie.options!!).code
+      return JsEx("jsImportDynamic(" + jsWwString(codeKind == 0 ? (jsCanonicalPath(path) ?: path) : "") + ", " + expr(ie.source).code + ", " + opts + ")")
+    }
     if (e is JsAwaitExpression) {
       if (fn.asyncCode === null) { notYet("await here", e) }
       return JsEx("jsAwait(" + fn.asyncCode!! + ", " + expr((e as JsAwaitExpression).argument).code + ")")
@@ -2153,7 +2953,8 @@ internal class JsTranslator(val tree : JsProgram, val source : string, val file 
                    codeKind == 2 ? "jsEnvTypeof(env, " + jsWwString(name) + ")" : "jsGlobalTypeof(" + jsWwString(name) + ")"
         if (vars.isEmpty()) { return JsEx(free) }
         val c = fresh("j")
-        return JsEx("run { val " + c + " = jsEvalVarsFind([" + vars.join(", ") + "], " + jsWwString(name) + "); " + c + " !== null ? jsTypeof(" + c + "!!.v) : " + free + " }")
+        return JsEx("run { val " + c + " = jsScopeFind(" + scopesCode(vars) + ", " + jsWwString(name) + "); " + c + " !== null ? jsTypeof(jsRefGet(" + c + "!!, " +
+                    strictCode() + ")) : " + free + " }")
       }
     }
     if (op == "delete") { return deleteExpr(u) }
@@ -2211,7 +3012,7 @@ internal class JsTranslator(val tree : JsProgram, val source : string, val file 
       val b = resolveVars(name, vars)
       val free = b !== null ? "false" : codeKind == 2 ? "jsEnvDelete(env, " + jsWwString(name) + ")" : "jsDelete(jsRealm.global, " + jsWwString(name) + ", false)"
       if (vars.isEmpty()) { return JsEx(free, true) }
-      return JsEx("run { val d = jsEvalVarsDelete([" + vars.join(", ") + "], " + jsWwString(name) + "); d >= 0 ? d == 1 : " + free + " }", true)
+      return JsEx("run { val d = jsScopeDelete(" + scopesCode(vars) + ", " + jsWwString(name) + "); d >= 0 ? d == 1 : " + free + " }", true)
     }
     return JsEx("run { jsDiscard(" + expr(a).code + "); true }", true)
   }
@@ -2405,6 +3206,24 @@ internal class JsTranslator(val tree : JsProgram, val source : string, val file 
       val get = m.computed ? "jsMethodElem(" + ot + ", " + expr(m.property).code + ")" : "jsMethodOf(" + ot + ", " + jsWwString((m.property as JsIdentifier).name) + ")"
       return "run { val " + ot + " : any? = " + expr(m.object).code + "; val " + ft + " : any? = " + get + "; jsCallNamed(" + ft + ", " + ot + ", " + args() + ", " + what + ") }"
     }
+    if (callee is JsIdentifier) {
+      val name = (callee as JsIdentifier).name
+      val vars : List<string> = []
+      val b = resolveVars(name, vars)
+      if (vars.isNotEmpty()) {
+        // Found on a with's object, the object is the call's this.
+        val c = fresh("j")
+        val f = fresh("j")
+        val other = b === null ? freeRead(name) : bindingRead(b!!, callee)
+        return "run { val " + c + " = jsScopeFind(" + scopesCode(vars) + ", " + jsWwString(name) + "); val " + f + " : any? = " + c + " !== null ? jsRefGet(" + c +
+               "!!, " + strictCode() + ") : " + other + "; jsCallNamed(" + f + ", jsRefThis(" + c + "), " + args() + ", " + what + ") }"
+      }
+      if (b === null and codeKind == 2) {
+        // In eval code, where the caller's with may hold it.
+        val c = fresh("j")
+        return "run { val " + c + " = jsEnvCallee(env, " + jsWwString(name) + "); jsCallNamed(" + c + "[0], " + c + "[1], " + args() + ", " + what + ") }"
+      }
+    }
     return "jsCallNamed(" + expr(callee).code + ", jsUndefined, " + args() + ", " + what + ")"
   }
 
@@ -2508,9 +3327,15 @@ internal class JsTranslator(val tree : JsProgram, val source : string, val file 
     return expr(e).code
   }
 
+  // f() = v, f() += v, f()++ in sloppy code (Annex B.3.6's web-compatible forms): the call made,
+  // then a ReferenceError, before the value is worked out.
+  fun callTarget(t : JsNode, message : string) : string =>
+    "run { jsDiscard(" + expr(t).code + "); jsThrowReference(" + jsWwString(message) + ") }"
+
   fun assignment(a : JsAssignmentExpression, asValue : bool) : string {
     val op = a.operator
     val left = a.left
+    if (left is JsCallExpression) { return callTarget(left, "Invalid left-hand side in assignment") }
     if (op == "=") {
       if (left is JsIdentifier) {
         // ((f) = function () {} names nothing: a parenthesized target is no IdentifierRef.)
@@ -2526,19 +3351,23 @@ internal class JsTranslator(val tree : JsProgram, val source : string, val file 
     if (op == "&&=" or op == "||=" or op == "??=") {
       val t = fresh("j")
       val test = op == "&&=" ? "!jsTruthy(" + t + ")" : op == "||=" ? "jsTruthy(" + t + ")" : "(" + t + " !== jsUndefined and " + t + " !== null)"
-      if (left is JsIdentifier) {
+      if (left is JsIdentifier and nameRef(left as JsIdentifier) === null) {
         val id = left as JsIdentifier
         return "run { val " + t + " : any? = " + readName(id).code + "; " + test + " ? " + t + " : " + assignName(id, named(a.right, id.name), true) + " }"
+      }
+      if (left is JsIdentifier) {
+        val r = nameRef(left as JsIdentifier)!!
+        return "run { " + r.setup + "val " + t + " : any? = " + r.get + "; " + test + " ? " + t + " : " + r.setTo(named(a.right, (left as JsIdentifier).name)) + " }"
       }
       val r = memberRef(left as JsMemberExpression)
       return "run { " + r.setup + "val " + t + " : any? = " + r.get + "; " + test + " ? " + t + " : " + r.setTo(expr(a.right).code) + " }"
     }
     val bop = op[0..<(op.size - 1)]
-    if (left is JsIdentifier) {
+    if (left is JsIdentifier and nameRef(left as JsIdentifier) === null) {
       val id = left as JsIdentifier
       return assignName(id, binaryCode(bop, readName(id).code, expr(a.right).code), asValue)
     }
-    val r = memberRef(left as JsMemberExpression)
+    val r = left is JsIdentifier ? nameRef(left as JsIdentifier)!! : memberRef(left as JsMemberExpression)
     val v = fresh("j")
     return "run { " + r.setup + "val " + v + " : any? = " + binaryCode(bop, r.get, expr(a.right).code) + "; " + r.setTo(v) + " }"
   }
@@ -2546,14 +3375,17 @@ internal class JsTranslator(val tree : JsProgram, val source : string, val file 
   fun update(u : JsUpdateExpression, asValue : bool) : string {
     val f = u.operator == "++" ? "jsInc" : "jsDec"
     val arg = u.argument
-    if (arg is JsIdentifier) {
+    if (arg is JsCallExpression) {
+      return callTarget(arg, "Invalid left-hand side expression in " + (u.prefix ? "prefix" : "postfix") + " operation")
+    }
+    if (arg is JsIdentifier and nameRef(arg as JsIdentifier) === null) {
       val id = arg as JsIdentifier
       if (!asValue) { return assignName(id, f + "(" + readName(id).code + ")", false) }
       if (u.prefix) { return assignName(id, f + "(" + readName(id).code + ")", true) }
       val t = fresh("j")
       return "run { val " + t + " = jsToNumeric(" + readName(id).code + "); " + assignName(id, f + "(" + t + ")", false) + "; " + t + " }"
     }
-    val r = memberRef(arg as JsMemberExpression)
+    val r = arg is JsIdentifier ? nameRef(arg as JsIdentifier)!! : memberRef(arg as JsMemberExpression)
     val old = fresh("j")
     val set = r.setTo(f + "(" + old + ")")
     return "run { " + r.setup + "val " + old + " = jsToNumeric(" + r.get + "); " + (u.prefix ? set : "jsDiscard(" + set + "); " + old) + " }"
@@ -2612,7 +3444,7 @@ internal class JsTranslator(val tree : JsProgram, val source : string, val file 
       if (shape.isEmpty()) {
         shape = fresh("jsShape")
         shapes[joined] = shape
-        head.append("val " + shape + " = jsShapeOf([" + joined + "])\n")
+        head.append("private val " + shape + " = jsShapeOf([" + joined + "])\n")
       }
       val values : List<string> = []
       var i = 0

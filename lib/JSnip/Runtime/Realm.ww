@@ -62,6 +62,39 @@ class JsGlobalObject(proto : JsObject?) : JsObject(proto) {
 // A script's top-level var or function: the global object's property, non-configurable, kept in
 // a cell (GlobalDeclarationInstantiation's CreateGlobalVarBinding and CreateGlobalFunctionBinding);
 // `deletable` (configurable) where eval's code declares it.
+// Before a script of the realm's own (the host's evalScript) declares anything: its let, const and
+// class may take no name another script's let, const or class has, nor a property the global
+// object holds fixed, as a script's var and function are (SyntaxErrors); eval's var and function,
+// which may be deleted, they hide (as the spec has had it since 2024). Then its functions and
+// vars, as jsGlobalCheck checks eval's.
+fun jsScriptCheck(lexicals : List<string>, functions : List<string>, vars : List<string>) {
+  val g = jsRealm.global
+  for name in lexicals {
+    val i = g.shape.find(name)
+    if (jsRealm.globalLex[name, default = null] !== null or
+        (i >= 0 and (g.shape.attrs[i] & jsConfigurable) == 0)) {
+      jsThrowSyntax("Identifier '" + name + "' has already been declared")
+    }
+  }
+  jsGlobalCheck(functions, vars)
+}
+
+// The host's evalScript: a function that runs a text as a script of the realm's own, set by
+// jsEvalInstall (JSnip.Eval), which has ww's compiler.
+var jsScriptHook : ((string) -> any?)? = null
+var jsEvalScriptMade : any? = null
+
+fun jsEvalScriptFunction() : any? {
+  if (jsEvalScriptMade === null) {
+    jsEvalScriptMade = jsBuiltin("evalScript", 1, { t, a, n ->
+      val hook = jsScriptHook
+      if (hook === null) { jsThrowType("evalScript needs ww's compiler, which this program keeps none of") }
+      hook!!(jsToString(jsArg(a, 0)))
+    })
+  }
+  return jsEvalScriptMade
+}
+
 // Before code made at run time declares its global functions and vars, whether all of them can
 // be (none is made where one cannot): not a top-level let, const or class's name (SyntaxError),
 // and each function a property that may be replaced or added, each var one that may be added.
@@ -342,6 +375,17 @@ fun jsNamed(f : any?, name : any) : any? {
 }
 
 // A built-in function.
+// An object with [[IsHTMLDDA]] (Annex B.3.6), as a page's document.all is: typeof gives
+// "undefined", it is false as a condition, and == null and == undefined; called with nothing or
+// "", it gives null (test262's $262.IsHTMLDDA; a page's host gives its own).
+class JsHtmlDda(proto : JsObject?, code : JsCode) : JsFunc(proto, code, jsKindBuiltin)
+
+fun jsHtmlDdaMade(code : JsCode? = null) : JsHtmlDda {
+  val f = JsHtmlDda(jsRealm.objectProto, code ?: { t, a, n -> a.isEmpty() or jsArg(a, 0) == "" ? null : jsUndefined })
+  jsFuncProps(f, "", 0)
+  return f
+}
+
 fun jsBuiltin(name : string, length : int, code : JsCode) : JsFunc {
   val f = JsFunc(jsRealm.functionProto, code, jsKindBuiltin)
   jsFuncProps(f, name, length)

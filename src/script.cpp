@@ -70,7 +70,7 @@ struct CompiledScript {
     mutable bool started = false;
     bool safe = true;                            // its VM reaches nothing outside the program (part 3)
     int entry = -1;                              // its own module, whose last expression it gives (5.4)
-    bool snippy = false;                         // written in Snippy: its functions are __py_name (5.4)
+    int language = kLanguageWinterWolf;          // Snippy's: its functions are __py_name (5.4); JSnip's __js_name (J4)
 };
 
 enum Side : int { kProgram = 0, kScript = 1 };
@@ -196,6 +196,14 @@ void addProblems(const CompileError& e, std::vector<Problem>& problems) {
     for (const std::string& more : e.more) problems.push_back(problemOf(more));
 }
 
+// The language a compile was given (std's __languageOf): an int, or a bool for Snippy's or not.
+int languageOf(VM& vm, Value v) {
+    if (v.isBool()) return v.truthy() ? kLanguageSnippy : kLanguageWinterWolf;
+    const int64_t n = vm.toInt(v, "the source's language");
+    if (n < kLanguageWinterWolf || n > kLanguageJsnip) throw vm.runtimeError(Thrown::IllegalArgumentException, "not a source's language");
+    return static_cast<int>(n);
+}
+
 // What an error thrown in a VM says, with where it was thrown.
 std::string describe(VM& vm, WwThrow& thrown) {
     std::string text;
@@ -207,6 +215,9 @@ std::string describe(VM& vm, WwThrow& thrown) {
     // A Snippy script's failure carries Python's traceback, which says where (part 5.4): the
     // runtime's own frames are not the script's.
     if (text.find("Traceback (most recent call last):") != std::string::npos) return text;
+    // A JSnip script's carries its stack as V8 writes it ("\n    at f (app.js:2:9)", J4), or for
+    // a value thrown that is not an Error, none, as Node has it ("Uncaught 7").
+    if (text.find("\n    at ") != std::string::npos || text.substr(0, text.find('\n')).find("Uncaught ") != std::string::npos) return text;
     for (const std::string& line : thrown.trace) text += "\n  " + line;
     return text;
 }
@@ -562,8 +573,9 @@ void serve(VM& vm, Side me, const std::shared_ptr<Request>& request) {
         switch (request->kind) {
             case Request::TopLevel: {
                 auto found = names.find(request->member);
-                if (run->compiled->snippy) found = names.find("__py_" + request->member);
-                const Value function = found == names.end() || (!run->compiled->snippy && request->member.rfind("__", 0) == 0) ? Value::null() : vm.globalAt(found->second);
+                const int language = run->compiled->language;
+                if (language != kLanguageWinterWolf) found = names.find((language == kLanguageSnippy ? "__py_" : "__js_") + request->member);
+                const Value function = found == names.end() || (language == kLanguageWinterWolf && request->member.rfind("__", 0) == 0) ? Value::null() : vm.globalAt(found->second);
                 if (!function.isObjType(ObjType::Closure)) {
                     failure = "the script has no function named '" + request->member + "'";
                     break;
@@ -1173,7 +1185,7 @@ Value problemList(VM& vm, std::vector<Problem> problems) {
 struct CompileArgs {
     std::string source, name, directory, contractName, contractSource, api, gives;
     bool safe = true;
-    bool snippy = false;     // the source is Snippy's (Script.compile(..., language = Language.snippy))
+    int language = kLanguageWinterWolf;  // the source's (Script.compile(..., language = Language.snippy))
     // The host's hooks (part 5.4, step 4): files it may import by name, its modules' names, and
     // whether a statement hook is called.
     std::unordered_map<std::string, std::string> sources;
@@ -1223,9 +1235,9 @@ void compileAlone(const CompileArgs& a, std::shared_ptr<CompiledScript>& made, s
             session.providedSources = a.sources;
             session.hostModules = a.modules;
             session.statementHook = a.hook;
-            compiled->snippy = a.snippy;
+            compiled->language = a.language;
             compiled->entry = session.compileScript(a.source, a.name, a.directory, compiled->names, a.contractSource, a.contractName, a.api, a.gives,
-                                                    compiled->modules, &compiled->contractSlots, a.snippy);
+                                                    compiled->modules, &compiled->contractSlots, a.language);
             const double compiledAt = since(began);
             std::ostringstream image;
             writeProgram(session.program, image);
@@ -1281,10 +1293,10 @@ void compileShared(VM& vm, const std::shared_ptr<ScriptHost>& host, const std::s
             session->providedSources = a.sources;
             session->hostModules = a.modules;
             session->statementHook = a.hook;
-            compiled->snippy = a.snippy;
+            compiled->language = a.language;
             try {
                 compiled->entry = session->compileScript(a.source, a.name, a.directory, compiled->names, a.contractSource, a.contractName, a.api, a.gives,
-                                                         compiled->modules, &compiled->contractSlots, a.snippy);
+                                                         compiled->modules, &compiled->contractSlots, a.language);
             } catch (...) {
                 session->providedSources.clear();
                 session->hostModules.clear();
@@ -1413,7 +1425,7 @@ void registerScriptsHere(VM& vm) {
     def("compile", 14, 14, [](VM& vm, int, Value* args) -> Value {
         CompileArgs a{vm.toStr(args[1], "the script's source"), vm.toStr(args[2], "the script's name"), vm.toStr(args[3], "the script's folder"),
                       vm.toStr(args[4], "the contract's name"), vm.toStr(args[5], "the contract"), vm.toStr(args[6], "the api's interface"),
-                      vm.toStr(args[7], "the interface it gives"), args[8].truthy(), args[10].truthy()};
+                      vm.toStr(args[7], "the interface it gives"), args[8].truthy(), languageOf(vm, args[10])};
         a.importRoot = args[9].isNull() ? std::string() : vm.toStr(args[9], "the folder of its imports");
         a.inSandbox = vm.currentHost().isSandbox();
         hostOptions(vm, args[11], args[12], a.sources, a.modules);
@@ -1460,9 +1472,10 @@ void registerScriptsHere(VM& vm) {
     def("names", 1, 1, [](VM& vm, int, Value* args) -> Value {
         const auto& compiled = *compiledOf(vm, args[0]);
         std::vector<std::string> names;
+        const char* prefix = compiled.language == kLanguageSnippy ? "__py_" : "__js_";
         for (const auto& [name, slot] : compiled.names)
-            if (compiled.snippy ? name.rfind("__py_", 0) == 0 : name.rfind("__", 0) != 0 && name != "api")
-                names.push_back(compiled.snippy ? name.substr(5) : name);
+            if (compiled.language != kLanguageWinterWolf ? name.rfind(prefix, 0) == 0 : name.rfind("__", 0) != 0 && name != "api")
+                names.push_back(compiled.language != kLanguageWinterWolf ? name.substr(5) : name);
         std::sort(names.begin(), names.end());
         ObjList* list = newList(vm);
         TempRoot keep(vm, Value::object(list));
@@ -1661,7 +1674,7 @@ void registerScriptsHere(VM& vm) {
         const std::string source = vm.toStr(args[0], "the source");
         const std::string name = vm.toStr(args[1], "its name");
         std::string directory = vm.toStr(args[2], "its folder");
-        const bool snippy = args[3].truthy();
+        const int language = languageOf(vm, args[3]);
         const std::string contract = vm.toStr(args[4], "its contract");
         const std::string api = vm.toStr(args[5], "the api's interface");
         const std::string gives = vm.toStr(args[6], "the interface it gives");
@@ -1697,7 +1710,7 @@ void registerScriptsHere(VM& vm) {
         // first (2026-12-10: JSnip's evals, compiled one after another, crashed ww in writeProgram).
         waitForKeeping();
         try {
-            module = session->compileHere(source, name, directory, declared, contract, api, gives, modules, snippy);
+            module = session->compileHere(source, name, directory, declared, contract, api, gives, modules, language);
         } catch (const CompileError& e) {
             forget();
             // (A Snippy SyntaxError's end after the message: "\x01endLine\x01endCol".)

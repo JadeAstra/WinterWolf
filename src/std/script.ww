@@ -66,7 +66,10 @@
 // A script may be written in Snippy, a Python-like language, as well (the Snippy plan, part 5.4):
 // language = Language.snippy, or a name ending in .py or .snippy. Its defs and classes are what
 // the program calls by name, its last expression what the run gives (RunningScript.value), and
-// what it raises a ScriptException with its traceback. Script.compile, ScriptVM.compile and
+// what it raises a ScriptException with its traceback. Or in JSnip, a JavaScript-like language
+// (the JSnip plan, J4): language = Language.jsnip, or a name ending in .js or .jsnip. Its function
+// and class declarations are what the program calls by name (a class made an object of), its last
+// statement's value what the run gives, and what it throws a ScriptException with its stack. Script.compile, ScriptVM.compile and
 // Compiler.compile take the same kinds of code and the same options; they differ in the VM that
 // runs it.
 //   val script = Script.compile("def double(n):\n    return n * 2\n", name = "double.py")
@@ -113,7 +116,7 @@ class Script {
     // and it imports only files under `folder` (none where no folder is given) and the libraries
     // ww carries. A trusted one reaches what any program does.
     // `language` is the source's: by default Snippy's for a name ending in .py or .snippy,
-    // WinterWolf's otherwise. The host's hooks (the Snippy plan, part 5.4, step 4): `sources`, files
+    // JSnip's for one ending in .js or .jsnip, WinterWolf's otherwise. The host's hooks (the Snippy plan, part 5.4, step 4): `sources`, files
     // its code may import by name ("block2.py", "util.ww") in place of the disk, as if in its own
     // folder (a safe script too); `modules`, what `import name` gives it, the host's object (in
     // Snippy a module of its members, in WinterWolf the object itself, `any`, its members called by
@@ -363,7 +366,7 @@ fun __scriptCompile(vm : any?, source : string, name : string, folder : view Fil
     contract = found
   }
   val made = __script.compile(vm, source, name, (folder ?: FilePath(".")).absolute.toString(), contract?.first ?: "", contract?.second ?: "",
-                              api?.name ?: "", gives?.name ?: "", !trusted, folder?.absolute?.toString(), __isSnippy(language, name),
+                              api?.name ?: "", gives?.name ?: "", !trusted, folder?.absolute?.toString(), __languageOf(language, name),
                               __sourcePairs(sources), modules?.keys?.toList(), onStatement != null)
   if (made is List) {
     val problems = (made as List<List<any>>).map {
@@ -423,7 +426,7 @@ object Compiler {
       }
       contract = found!!.first
     }
-    val made = __compileHere(source, name, folder?.text ?: "", __isSnippy(language, name), contract, api?.name ?: "", gives?.name ?: "",
+    val made = __compileHere(source, name, folder?.text ?: "", __languageOf(language, name), contract, api?.name ?: "", gives?.name ?: "",
                              __sourcePairs(sources), modules?.keys?.toList(), onStatement != null, null) as List<any?>
     return Script(made[0] as any, name, api, gives, made, modules, onStatement)
   }
@@ -441,19 +444,29 @@ enum Language {
   // WinterWolf's own.
   winterwolf,
   // Snippy's, a Python-like language: made into WinterWolf's as it is compiled.
-  snippy
+  snippy,
+  // JSnip's, a JavaScript-like language: made into WinterWolf's as it is compiled (J4).
+  jsnip
 }
 
-// Whether `language`, or where none is given the name's ending (.py, .snippy), is Snippy's.
-internal fun __isSnippy(language : Language?, name : string) : bool =>
-  language != null ? language == Language.snippy : name.endsWith(".py") or name.endsWith(".snippy")
+// The language the compiler is told of (src/compiler.h): 0 WinterWolf's, 1 Snippy's, 2 JSnip's;
+// `language`, or where none is given the name's ending (.py and .snippy, .js and .jsnip).
+internal fun __languageOf(language : Language?, name : string) : int {
+  if (language != null) { return language == Language.snippy ? 1 : language == Language.jsnip ? 2 : 0 }
+  if (name.endsWith(".py") or name.endsWith(".snippy")) { return 1 }
+  if (name.endsWith(".js") or name.endsWith(".jsnip")) { return 2 }
+  return 0
+}
 
 // What code compiled into the program declares at its top level: a Snippy one's defs and classes
-// (its __py_ functions), a WinterWolf one's names but its api and those starting with __, sorted.
+// (its __py_ functions), a JSnip one's functions and classes (__js_), a WinterWolf one's names but
+// its api and those starting with __, sorted.
 internal fun __hereNames(made : view List<any?>) : List<string> {
   val names = made[1] as List<string>
-  val snippy = names.any { it.startsWith("__py_") }
-  return snippy ? names.filter { it.startsWith("__py_") }.map { it[5..] } : names.filter { !it.startsWith("__") and it != "api" }
+  for prefix in ["__py_", "__js_"] {
+    if (names.any { it.startsWith(prefix) }) { return names.filter { it.startsWith(prefix) }.map { it[5..] } }
+  }
+  return names.filter { !it.startsWith("__") and it != "api" }
 }
 
 // The program's object a compile's `api` stands for, as its code starts (one start at a time on
@@ -492,14 +505,14 @@ internal fun __startHere(script : Script, api : any?, output : ((string) -> unit
 internal fun __hereFailed(script : view Script, e : ScriptException) : ScriptException =>
   (e.message ?: "").startsWith(script.name + ": ") ? e : ScriptException("${script.name}: ${e.message ?: ""}")
 
-// A function of code compiled into the program called by its name (a Snippy one's __py_name),
-// what it prints to `output` where there is one.
+// A function of code compiled into the program called by its name (a Snippy one's __py_name, a
+// JSnip one's __js_name), what it prints to `output` where there is one.
 internal fun __callHereNamed(script : view Script, function : string, arguments : view List<any?>, output : ((string) -> unit)?) : any? {
   val made = script.here!!
   val names = made[1] as List<string>
   val slots = made[2] as List<int>
-  val snippy = names.contains("__py_" + function)
-  val at = names.indexOf(snippy ? "__py_" + function : function)
+  val prefix = names.contains("__py_" + function) ? "__py_" : names.contains("__js_" + function) ? "__js_" : ""
+  val at = names.indexOf(prefix + function)
   if (at < 0 or function.startsWith("__") or function == "api") { throw ScriptException("${script.name}: the code has no function named '$function'") }
   if (output != null) { __hereOutput(output) }
   try {
