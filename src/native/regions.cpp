@@ -7642,13 +7642,26 @@ struct Region {
     // Each instruction's state, from what each way in starts knowing and what the instructions
     // before it now give it (not all they ever gave: what one gave on its first time round, from
     // less known, is gone once it gives more). Each `start` is joined in where its way in is.
-    void flow(const std::map<int, State>& start) {
+    // What flow() keeps from one of the analysis's rounds to the next (0.9.50306): what each instruction is given, by which (-1: a way
+    // in), where each last gave something, and whether it has been stepped through.
+    std::vector<std::map<int, State>> flowGiven;
+    std::vector<std::set<int>> flowGaveTo;
+    std::vector<bool> flowDone;
+    // `again` null: from nothing known. Otherwise from what the last round found, the ways in given their states again and the
+    // instructions in `again` stepped through again (those whose way on became a way in), each change carried on from there.
+    void flow(const std::map<int, State>& start, const std::vector<int>* again = nullptr) {
         const size_t n = ins.size();
-        in.assign(n, State{});
-        results.assign(n, Result{});
-        std::vector<std::map<int, State>> given(n);  // what each instruction is given, by which (-1: a way in)
-        std::vector<std::set<int>> gaveTo(n);        // where each last gave something
-        std::vector<bool> done(n, false);
+        const bool warm = again != nullptr && flowGiven.size() == n;
+        if (!warm) {
+            in.assign(n, State{});
+            results.assign(n, Result{});
+            flowGiven.assign(n, {});
+            flowGaveTo.assign(n, {});
+            flowDone.assign(n, false);
+        }
+        auto& given = flowGiven;
+        auto& gaveTo = flowGaveTo;
+        auto& done = flowDone;
         auto recompute = [&](int t) {
             State st;
             for (const auto& [from, g] : given[static_cast<size_t>(t)]) join(st, g);
@@ -7657,6 +7670,9 @@ struct Region {
             return true;
         };
         std::vector<int> work;
+        if (warm)
+            for (const int i : *again)
+                if (i >= 0 && static_cast<size_t>(i) < n) work.push_back(i);
         for (const auto& [e, st] : start) {
             given[static_cast<size_t>(e)][-1] = st;
             recompute(e);
@@ -7797,7 +7813,20 @@ struct Region {
         // A round finds the ways in after the islands its states reach, often one more each round
         // (GIF's LZW writer takes 24): up to 32, the analysis's time held as everywhere else.
         constexpr int kRounds = 32;
-        for (int round = 0; round < kRounds; round++) {
+        // A round after the first starts from what the last found (0.9.50306): only the ways in given their states again, and each
+        // instruction whose way on has become a way in after an island (the one before it, and each jumping to it) stepped through
+        // again; the rest kept, any change carried on. Once those rounds settle, one more from nothing known, as every round was
+        // before: what it finds is what the region is made from, and where it differs the rounds go on. (Snippy's classes.py: 199
+        // regions, 93,000 instructions stepped through over their rounds, three quarters of them in the regions of five rounds or
+        // more.) WW_ANALYSIS_ROUNDS_COLD=1: every round from nothing known, as before.
+        static const bool roundsCold = std::getenv("WW_ANALYSIS_ROUNDS_COLD") != nullptr;
+        std::vector<std::vector<int>> jumpsTo;  // for each instruction, those jumping to it (made at the first warm round)
+        bool coldNext = false;
+        for (int round = 0; round < kRounds + 1; round++) {
+            const std::set<int> wasResumed = resumed;
+            const bool warm = round > 0 && !roundsCold && !coldNext;
+            coldNext = false;
+            if (round == kRounds && warm) break;  // (unreachable: a round past the last is only the check from nothing known)
             resumed = entries;
             resumed.erase(0);
             nextComeBack.clear();
@@ -7818,7 +7847,25 @@ struct Region {
                     start[e] = fresh(topAt(e));
                 }
             }
-            flow(start);
+            if (warm) {
+                if (jumpsTo.empty()) {
+                    jumpsTo.resize(ins.size());
+                    for (size_t i = 0; i < ins.size(); i++) {
+                        const Ins& x = ins[i];
+                        if (const int t = targetOperand(x.op); t > 0 && static_cast<int>(kOpBytes) + (t - 1) + 4 <= static_cast<int>(x.next - x.at - kThreaded))
+                            if (auto to = index.find(static_cast<uint32_t>(i32(x, t - 1))); to != index.end()) jumpsTo[static_cast<size_t>(to->second)].push_back(static_cast<int>(i));
+                    }
+                }
+                std::vector<int> again;
+                for (const int e : resumed) {
+                    if (wasResumed.count(e)) continue;
+                    again.push_back(e - 1);
+                    for (const int from : jumpsTo[static_cast<size_t>(e)]) again.push_back(from);
+                }
+                flow(start, &again);
+            } else {
+                flow(start);
+            }
             // Where the VM comes back in: after an island, where the region knows the top and does
             // the instruction itself; knowing there what is known after each island coming there,
             // and on each way within the region.
@@ -7883,8 +7930,9 @@ struct Region {
                 auto old = comeBack.find(e);
                 same = same && old != comeBack.end() && sameState(old->second, st);
             }
-            if (same) break;
-            if (round == kRounds - 1) refuse("what is known where the VM comes back in does not settle");
+            if (same && !warm) break;
+            if (same) coldNext = true;           // settled from what the last round found: checked from nothing known
+            else if (round >= kRounds - 1) refuse("what is known where the VM comes back in does not settle");
             entries = std::move(more);
             comeBack = nextComeBack;
         }
