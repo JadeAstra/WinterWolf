@@ -2,21 +2,23 @@
 
 ## Building
 
-Windows with Visual Studio 2022 (C++ workload):
+What to install on each, and every step: [Building ww](building.html).
+
+Windows with Visual Studio 2026 or 2022 (the workload "Desktop development with C++" and its part
+"C++ Clang tools for Windows"):
 
 ```
 build.bat
 ```
 
-This finds the MSVC toolchain, configures with the CMake and Ninja that ship with Visual
-Studio, and produces `build\ww.exe`, which carries the standard library and `lib` inside
-itself. Any other CMake setup
-works too (`cmake -S . -B build && cmake --build build`).
+This finds Visual Studio's clang-cl and lld-link, configures with the CMake and Ninja that ship
+with Visual Studio, and produces `build\ww.exe`, which carries the standard library and `lib`
+inside itself. Microsoft's own compiler (`cl.exe`) does not build ww.
 
-Linux with GCC 13 or later, or Clang 17 or later, and CMake:
+Linux with Clang 19 or later (GCC builds it too), CMake and Ninja:
 
 ```
-cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+CXX=clang++ cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
 cmake --build build
 build/ww tools/tests/fetch.ww
 build/ww tests/runner/run.ww --parallel 16

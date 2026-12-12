@@ -33,16 +33,18 @@ for pet in [Animal("Generic"), Dog("Rex")] {
 
 ## Building
 
-Windows, with Visual Studio 2022 (C++ workload):
+What to install, and every step, for both: [Building ww](docs/building.html).
+
+Windows, with Visual Studio 2026 or 2022: the workload "Desktop development with C++" and its part "C++ Clang tools for Windows":
 
 ```
 build.bat
 ```
 
-Linux, with GCC 13 or Clang 17 or later, CMake and Ninja:
+Linux, with Clang 19 or later (GCC builds it too), CMake and Ninja:
 
 ```
-cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+CXX=clang++ cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
 cmake --build build
 ```
 

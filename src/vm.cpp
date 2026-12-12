@@ -8494,15 +8494,6 @@ bool VM::refClassForRegion(const void* value, const void* cls) noexcept {
     }
     return refClassOrNull(v) == static_cast<const ObjClass*>(cls);
 }
-// FIELD_DESTINATION's place (the VM's and RegionShared::fieldDestination's, 0.9.50277): the Ref the field of the name holds where it
-// keeps a value inside the object, an instance its values are kept inside; null where not.
-Value VM::fieldDestinationOf(const Value& obj, const ObjString* name) noexcept {
-    if (!obj.isObjType(ObjType::Instance) || !asInstance(obj)->inlined) return Value::null();
-    ObjInstance* const instance = asInstance(obj);
-    const int64_t at = instance->fieldIndex(name);
-    if (at >= 0 && instance->fields()[at].isRef() && instance->fields()[at].as.obj == instance) return instance->fields()[at];
-    return Value::null();
-}
 void VM::fieldDestinationForRegion(const void* obj, const void* name, void* out) noexcept {
     *static_cast<Value*>(out) = fieldDestinationOf(*static_cast<const Value*>(obj), static_cast<const ObjString*>(name));
 }
@@ -9905,11 +9896,23 @@ WW_TAIL_FN int VM::nativeEnter(WW_TAIL_PARAMS) {
 #undef LABEL
 #undef JUMP_LABEL
 #endif
+// (Outside the tail calls' block: the switch's loop, built by GCC and MSVC, calls it too.)
+// FIELD_DESTINATION's place (the VM's and RegionShared::fieldDestination's, 0.9.50277): the Ref the field of the name holds where it
+// keeps a value inside the object, an instance its values are kept inside; null where not.
+Value VM::fieldDestinationOf(const Value& obj, const ObjString* name) noexcept {
+    if (!obj.isObjType(ObjType::Instance) || !asInstance(obj)->inlined) return Value::null();
+    ObjInstance* const instance = asInstance(obj);
+    const int64_t at = instance->fieldIndex(name);
+    if (at >= 0 && instance->fields()[at].isRef() && instance->fields()[at].as.obj == instance) return instance->fields()[at];
+    return Value::null();
+}
+
 #if !WW_TAIL_CALLS
 void VM::markWaitingBuilds() {}
 void VM::waitForBuilds() {}
 void VM::dropWaitingBuilds() {}
 void VM::writeWaitingWords() {}
+void stopNativeBuilds() {}
 void VM::wholeAtReturn(FunctionProto&, const Value*, const Value*) {}
 #endif
 

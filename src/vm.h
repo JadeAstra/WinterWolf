@@ -1752,6 +1752,8 @@ private:
     // and the lock is not handed to another thread.
     int keyCalls_ = 0;
     friend struct KeyCall;
+    // FIELD_DESTINATION's place (vm.cpp), for the loop in every build and for native code.
+    static Value fieldDestinationOf(const Value& obj, const ObjString* name) noexcept;
 #if WW_TAIL_CALLS
     friend struct TailTable;
     // Instruction `op` (instructions.inc), and an R instruction's slow ways: its two operands
@@ -1798,7 +1800,6 @@ private:
     static bool blankForRegion(void* vm, const void* cls, void* slot) noexcept;
     static bool sumForRegion(void* vm, const void* list, const void* name, int64_t want, void* out) noexcept;
     static bool copyForRegion(void* vm, const void* list, const void* name, const void* type, void* out);
-    static Value fieldDestinationOf(const Value& obj, const ObjString* name) noexcept;
     static bool tryEndForRegion(void* vm, const void* base);
     static bool addForRegion(void* vm, void* list, const void* value);
     static bool roomForRegion(void* vm, const void* list);
