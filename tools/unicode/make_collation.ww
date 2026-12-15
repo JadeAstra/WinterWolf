@@ -1,0 +1,199 @@
+// Makes src/unicode_collation.inc, the collation data of string.compareCollated: CLDR's root order
+// (UTS #10, the Unicode Collation Algorithm, with CLDR's root table), from Unicode's own files
+// (tests/remote/cldr-48/allkeys_CLDR.txt; tests/remote/ucd-17.0.0/PropList.txt and Scripts.txt for
+// the implicit weights; under Unicode's license, tests/remote/LICENSE-Unicode.txt; downloaded by
+// tools/tests/fetch.ww, not kept in the repository). From the repository's top:
+//
+//   ww tools/unicode/make_collation.ww
+//
+// What it holds (namespace unicode_collation):
+//   kCollElements: the collation elements, each its primary weight times 2^14, plus its secondary
+//     times 2^5, plus its tertiary (16, 9 and 5 bits: allkeys_CLDR's widest are FFFE, 127 and 1E).
+//   kCollRuns: the code points the table names alone, in runs (`key` the first times 32 plus
+//     `elements`): a run of `count` code points from `first`, each one element, its primary one more than the one before's (its secondary and
+//     tertiary the same), the first's at `element`; or one code point (count 1) with `elements`
+//     elements from `element`.
+//   kCollContractionChars and kCollContractions: the sequences of more than one code point the table
+//     names, sorted (code point by code point, a shorter sequence before a longer one it begins).
+//   kCollImplicit: the ranges given implicit weights (UTS #10 section 10.1.3, Table 16): Han's
+//     (base FB40 in the blocks CJK Unified Ideographs and CJK Compatibility Ideographs, else FB80)
+//     and the siniform scripts' (Tangut FB00, its components FB01, Nushu FB02, Khitan Small Script
+//     FB03, each counted from `from`). The rest, FBC0.
+
+val ucd = FilePath("tests/remote/ucd-17.0.0")
+val cldr = FilePath("tests/remote/cldr-48")
+
+fun dataLines(file : FilePath) : List<string> {
+  val out : List<string> = []
+  for (line in file.readLines()) {
+    val hash = line.indexOf('#')
+    val data = (hash >= 0 ? line[..<hash] : line).trim()
+    if (data.isEmpty() or data.startsWith("@")) { continue }
+    out.add(data)
+  }
+  return out
+}
+
+fun rangeOf(text : string) : Pair<int, int> {
+  val dots = text.indexOf("..")
+  if (dots < 0) {
+    val c = text.toInt(16)
+    return Pair(c, c)
+  }
+  return Pair(text[..<dots].toInt(16), text[(dots + 2)..].toInt(16))
+}
+
+// ---- The table ----
+
+class Entry(val chars : List<int>, val elements : List<int>)
+
+val singles : Map<int, List<int>> = {:}
+val contractions : List<Entry> = []
+for (data in dataLines(cldr.resolve("allkeys_CLDR.txt"))) {
+  val semi = data.indexOf(';')
+  val chars = data[..<semi].trim().split(' ').filter { it != "" }.map { it.toInt(16) }.toList()
+  val elements : List<int> = []
+  var at = data.indexOf('[', semi)
+  while (at >= 0) {
+    val close = data.indexOf(']', at)
+    // "[.0000.0000.0000]" or "[*0209.0020.0002]": the variable mark is passed over (CLDR's root
+    // order is non-ignorable).
+    val parts = data[(at + 2)..<close].split('.')
+    val p = parts[0].toInt(16)
+    val s = parts[1].toInt(16)
+    val t = parts[2].toInt(16)
+    if (p > 0xFFFF or s > 0x1FF or t > 0x1F) { throw IllegalStateException("a weight too wide: ${data}") }
+    elements.add(p * 16384 + s * 32 + t)
+    at = data.indexOf('[', close)
+  }
+  if (chars.size == 1) {
+    singles[chars[0]] = elements
+  } else {
+    contractions.add(Entry(chars, elements))
+  }
+}
+
+val allElements : List<int> = []
+val runs : List<List<int>> = []   // first, count, element, elements
+for (c in singles.keys.sorted()) {
+  val e = singles[c]!!
+  if (!runs.isEmpty()) {
+    val last = runs[runs.size - 1]
+    if (e.size == 1 and last[3] == 1 and c == last[0] + last[1]) {
+      val firstElement = allElements[last[2]]
+      if (e[0] == firstElement + last[1] * 16384) {
+        last[1] += 1
+        continue
+      }
+    }
+  }
+  runs.add([c, 1, allElements.size, e.size])
+  allElements.addAll(e)
+}
+
+contractions.sortWith { a, b ->
+  var k = 0
+  while (k < a.chars.size and k < b.chars.size and a.chars[k] == b.chars[k]) { k += 1 }
+  if (k < a.chars.size and k < b.chars.size) { a.chars[k] - b.chars[k] } else { a.chars.size - b.chars.size }
+}
+val contractionChars : List<int> = []
+val contractionRows : List<List<int>> = []   // chars at, length, element, elements
+for (e in contractions) {
+  contractionRows.add([contractionChars.size, e.chars.size, allElements.size, e.elements.size])
+  contractionChars.addAll(e.chars)
+  allElements.addAll(e.elements)
+}
+
+// ---- Implicit weights ----
+
+val implicit : List<List<int>> = []   // first, last, base, from (-1: Han's formula)
+for (data in dataLines(ucd.resolve("PropList.txt"))) {
+  val f = data.split(';').map { it.trim() }.toList()
+  if (f[1] != "Unified_Ideograph") { continue }
+  val r = rangeOf(f[0])
+  // A range split where it leaves the two core blocks.
+  var c = r.first
+  while (c <= r.second) {
+    val core = (c >= 0x4E00 and c <= 0x9FFF) or (c >= 0xF900 and c <= 0xFAFF)
+    var end = c
+    while (end + 1 <= r.second and (((end + 1) >= 0x4E00 and (end + 1) <= 0x9FFF) or ((end + 1) >= 0xF900 and (end + 1) <= 0xFAFF)) == core) { end += 1 }
+    implicit.add([c, end, core ? 0xFB40 : 0xFB80, -1])
+    c = end + 1
+  }
+}
+// The siniform scripts' rows of UTS #10's Table 16: the code points assigned in these blocks (block
+// boundaries never move), each with its base and where its counting starts.
+val siniform = [[0x17000, 0x187FF, 0xFB00, 0x17000],   // Tangut
+                [0x18D00, 0x18D7F, 0xFB00, 0x17000],   // Tangut Supplement
+                [0x18800, 0x18AFF, 0xFB01, 0x18800],   // Tangut Components
+                [0x18D80, 0x18DFF, 0xFB01, 0x18800],   // Tangut Components Supplement
+                [0x1B170, 0x1B2FF, 0xFB02, 0x1B170],   // Nushu
+                [0x18B00, 0x18CFF, 0xFB03, 0x18B00]]   // Khitan Small Script
+for (data in dataLines(ucd.resolve("Scripts.txt"))) {
+  val f = data.split(';').map { it.trim() }.toList()
+  val r = rangeOf(f[0])
+  for (b in siniform) {
+    val first = r.first > b[0] ? r.first : b[0]
+    val last = r.second < b[1] ? r.second : b[1]
+    if (first <= last) { implicit.add([first, last, b[2], b[3]]) }
+  }
+}
+implicit.sortBy { it[0] }
+
+// ---- Writing ----
+
+val sb = StringBuilder()
+fun line(text : string) { sb.append(text + "\n") }
+fun numbers(values : List<int>, perLine : int) {
+  var k = 0
+  while (k < values.size) {
+    val end = k + perLine < values.size ? k + perLine : values.size
+    line("  " + values[k..<end].map { "0x" + it.toString(16) }.join(",") + ",")
+    k = end
+  }
+}
+line("// CLDR's root collation order (allkeys_CLDR.txt, CLDR 48, Unicode 17.0.0) for string.compareCollated.")
+line("// Made by tools/unicode/make_collation.ww from Unicode's files (tests/remote, under")
+line("// tests/remote/LICENSE-Unicode.txt). Do not edit.")
+line("")
+line("namespace unicode_collation {")
+line("")
+line("struct CollRun { uint32_t key; uint16_t count; uint16_t element; };   // key: first * 32 + elements")
+line("struct CollContraction { uint16_t chars; uint8_t length; uint16_t element; uint8_t elements; };")
+line("struct CollImplicit { uint32_t first, last; uint16_t base; int32_t from; };")
+line("")
+line("static const uint32_t kCollElements[] = {")
+numbers(allElements, 10)
+line("};")
+line("")
+line("static const CollRun kCollRuns[] = {")
+var k = 0
+while (k < runs.size) {
+  val end = k + 5 < runs.size ? k + 5 : runs.size
+  line("  " + runs[k..<end].map { "{0x${(it[0] * 32 + it[3]).toString(16)},${it[1]},${it[2]}}" }.join(",") + ",")
+  k = end
+}
+line("};")
+line("")
+line("static const uint32_t kCollContractionChars[] = {")
+numbers(contractionChars, 12)
+line("};")
+line("")
+line("static const CollContraction kCollContractions[] = {")
+k = 0
+while (k < contractionRows.size) {
+  val end = k + 6 < contractionRows.size ? k + 6 : contractionRows.size
+  line("  " + contractionRows[k..<end].map { "{${it[0]},${it[1]},${it[2]},${it[3]}}" }.join(",") + ",")
+  k = end
+}
+line("};")
+line("")
+line("static const CollImplicit kCollImplicit[] = {")
+for (r in implicit) { line("  {0x${r[0].toString(16)},0x${r[1].toString(16)},0x${r[2].toString(16)},${r[3] < 0 ? "-1" : "0x" + r[3].toString(16)}},") }
+line("};")
+line("")
+line("}  // namespace unicode_collation")
+FilePath("src/unicode_collation.inc").writeText(sb.toString())
+if (runs.any { it[3] > 31 or it[1] > 65535 }) { throw IllegalStateException("a run too long for its fields") }
+if (allElements.size > 65535) { throw IllegalStateException("too many elements for 16 bits: ${allElements.size}") }
+println("${allElements.size} elements, ${runs.size} runs, ${contractionRows.size} contractions (${contractionChars.size} code points), ${implicit.size} implicit ranges")

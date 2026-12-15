@@ -162,3 +162,20 @@ println(url.host, url.queryParameter("q"), url.effectivePort)   // prints: examp
 println(url.resolve("../about"))                                // prints: https://example.com/about
 println(UrlEncoding.encode("a b/c"))                            // prints: a%20b%2Fc
 ```
+
+A host name written in another script is made into what DNS carries by `Idna` (UTS #46, Unicode
+17.0): each character mapped by Unicode's IDNA table (case folded, compatibility forms made plain,
+some dropped, some refused), the name put in NFC, each label checked (no mark first, joiners only
+where they may stand, right-to-left labels by the bidi rule) and written as `xn--` and its Punycode
+where it is not ASCII. Null where the name is refused. The options are UTS #46's flags; the
+defaults are the URL Standard's. (`Url.parse` still takes only ASCII host names: give it what
+`Idna.toAscii` makes.)
+
+```ww
+import Web.*
+
+println(Idna.toAscii("Bücher.example"), Idna.toAscii("ＡＢＣ。com"))   // prints: xn--bcher-kva.example abc.com
+println(Idna.toUnicode("xn--bcher-kva.example"))                    // prints: bücher.example
+println(Idna.toAscii("a\u{200D}b.com"))                              // prints: null
+println(Idna.toAscii("faß.de"), Idna.toAscii("faß.de", transitional = true))   // prints: xn--fa-hia.de fass.de
+```

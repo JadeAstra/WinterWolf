@@ -2,6 +2,10 @@
 
 #include "unicode.h"
 
+#include <algorithm>
+#include <iterator>
+#include <utility>
+
 #include "builtins.h"
 #include "value.h"
 
@@ -262,5 +266,275 @@ std::string foldCase(const std::string& s) { return isAscii(s) ? lower(s) : toUt
 std::string title(const std::string& s) { return toUtf8(title(fromUtf8(s))); }
 std::string capitalize(const std::string& s) { return toUtf8(capitalize(fromUtf8(s))); }
 std::string swapCase(const std::string& s) { return toUtf8(swapCase(fromUtf8(s))); }
+
+// ---- Normalization (UAX #15) ----
+
+namespace {
+
+#include "unicode_norm.inc"
+
+constexpr uint32_t kSBase = 0xAC00, kLBase = 0x1100, kVBase = 0x1161, kTBase = 0x11A7;
+constexpr uint32_t kLCount = 19, kVCount = 21, kTCount = 28, kNCount = kVCount * kTCount, kSCount = kLCount * kNCount;
+
+uint8_t combiningClass(uint32_t c) {
+    const auto* end = std::end(unicode_norm::kNormClass);
+    const auto* f = std::lower_bound(std::begin(unicode_norm::kNormClass), end, c, [](const unicode_norm::Class& e, uint32_t x) { return e.c < x; });
+    return f != end && f->c == c ? f->ccc : 0;
+}
+
+// `c` fully decomposed (its mapping's code points decomposed in turn), onto `out`.
+void decompose(uint32_t c, bool compat, std::u32string& out) {
+    if (c >= kSBase && c < kSBase + kSCount) {
+        const uint32_t s = c - kSBase;
+        out.push_back(static_cast<char32_t>(kLBase + s / kNCount));
+        out.push_back(static_cast<char32_t>(kVBase + (s % kNCount) / kTCount));
+        if (s % kTCount != 0) out.push_back(static_cast<char32_t>(kTBase + s % kTCount));
+        return;
+    }
+    const auto* end = std::end(unicode_norm::kNormDecomposition);
+    const auto* f = std::lower_bound(std::begin(unicode_norm::kNormDecomposition), end, c,
+                                     [](const unicode_norm::Decomposition& e, uint32_t x) { return e.c < x; });
+    if (f == end || f->c != c || (f->compat && !compat)) {
+        out.push_back(static_cast<char32_t>(c));
+        return;
+    }
+    for (uint32_t k = 0; k < f->count; k++) decompose(unicode_norm::kNormChars[f->first + k], compat, out);
+}
+
+// The primary composite of `a` and `b`, or 0.
+uint32_t compose(uint32_t a, uint32_t b) {
+    if (a >= kLBase && a < kLBase + kLCount && b >= kVBase && b < kVBase + kVCount)
+        return kSBase + ((a - kLBase) * kVCount + (b - kVBase)) * kTCount;
+    if (a >= kSBase && a < kSBase + kSCount && (a - kSBase) % kTCount == 0 && b > kTBase && b < kTBase + kTCount) return a + (b - kTBase);
+    const auto* end = std::end(unicode_norm::kNormComposition);
+    const auto* f = std::lower_bound(std::begin(unicode_norm::kNormComposition), end, std::pair<uint32_t, uint32_t>{a, b},
+                                     [](const unicode_norm::Composition& e, const std::pair<uint32_t, uint32_t>& x) {
+                                         return e.first < x.first || (e.first == x.first && e.second < x.second);
+                                     });
+    return f != end && f->first == a && f->second == b ? f->composite : 0;
+}
+
+}  // namespace
+
+std::u32string normalize(const std::u32string& s, bool compose_, bool compat) {
+    // Decomposed, then each run of characters whose class is not 0 put in order of class (a sort
+    // that keeps the order of those of one class).
+    std::u32string d;
+    d.reserve(s.size());
+    for (char32_t c : s) decompose(static_cast<uint32_t>(c), compat, d);
+    for (size_t i = 1; i < d.size(); i++) {
+        const uint8_t cc = combiningClass(static_cast<uint32_t>(d[i]));
+        if (cc == 0) continue;
+        size_t j = i;
+        while (j > 0) {
+            const uint8_t before = combiningClass(static_cast<uint32_t>(d[j - 1]));
+            if (before == 0 || before <= cc) break;
+            std::swap(d[j - 1], d[j]);
+            j--;
+        }
+    }
+    if (!compose_) return d;
+    // Composed: each character joined to the last starter before it where nothing between them
+    // blocks it (a character of class 0, or of a class not below its own).
+    std::u32string out;
+    out.reserve(d.size());
+    size_t starter = std::u32string::npos;
+    uint8_t lastClass = 0;
+    for (char32_t ch : d) {
+        const uint32_t c = static_cast<uint32_t>(ch);
+        const uint8_t cc = combiningClass(c);
+        if (starter != std::u32string::npos) {
+            const bool blocked = out.size() - 1 != starter && (lastClass == 0 || lastClass >= cc);
+            if (!blocked) {
+                if (const uint32_t joined = compose(static_cast<uint32_t>(out[starter]), c)) {
+                    out[starter] = static_cast<char32_t>(joined);
+                    continue;
+                }
+            }
+        }
+        if (cc == 0) starter = out.size();
+        lastClass = cc;
+        out.push_back(ch);
+    }
+    return out;
+}
+
+std::string normalize(const std::string& s, bool compose_, bool compat) {
+    if (isAscii(s)) return s;
+    return toUtf8(normalize(fromUtf8(s), compose_, compat));
+}
+
+// ---- Collation: UTS #10 with CLDR's root order ----
+
+namespace {
+
+#include "unicode_collation.inc"
+
+using namespace unicode_collation;
+
+// A collation element: primary * 2^14 + secondary * 2^5 + tertiary.
+uint32_t primaryOf(uint32_t e) { return e >> 14; }
+uint32_t secondaryOf(uint32_t e) { return (e >> 5) & 0x1FF; }
+uint32_t tertiaryOf(uint32_t e) { return e & 0x1F; }
+
+// The elements the table gives code point c, added to out; false where it names none.
+bool singleElements(uint32_t c, std::vector<uint32_t>& out) {
+    const auto* end = kCollRuns + std::size(kCollRuns);
+    const auto* at = std::upper_bound(kCollRuns, end, c, [](uint32_t v, const CollRun& r) { return v < (r.key >> 5); });
+    if (at == kCollRuns) return false;
+    --at;
+    const uint32_t first = at->key >> 5;
+    if (c >= first + at->count) return false;
+    if (at->count > 1) {
+        out.push_back(kCollElements[at->element] + (c - first) * 16384u);
+    } else {
+        out.insert(out.end(), kCollElements + at->element, kCollElements + at->element + (at->key & 31));
+    }
+    return true;
+}
+
+// The contraction that is exactly seq, or null.
+const CollContraction* contraction(const char32_t* seq, size_t n) {
+    size_t lo = 0, hi = std::size(kCollContractions);
+    while (lo < hi) {
+        const size_t mid = (lo + hi) / 2;
+        const CollContraction& k = kCollContractions[mid];
+        int c = 0;
+        for (size_t i = 0; i < n && i < k.length && c == 0; ++i) {
+            const uint32_t a = kCollContractionChars[k.chars + i], b = static_cast<uint32_t>(seq[i]);
+            c = a < b ? -1 : a > b ? 1 : 0;
+        }
+        if (c == 0) c = k.length < n ? -1 : k.length > n ? 1 : 0;
+        if (c == 0) return &k;
+        if (c < 0) lo = mid + 1; else hi = mid;
+    }
+    return nullptr;
+}
+
+// True when a contraction begins with code point c.
+bool startsContraction(uint32_t c) {
+    size_t lo = 0, hi = std::size(kCollContractions);
+    while (lo < hi) {
+        const size_t mid = (lo + hi) / 2;
+        if (kCollContractionChars[kCollContractions[mid].chars] < c) lo = mid + 1; else hi = mid;
+    }
+    return lo < std::size(kCollContractions) && kCollContractionChars[kCollContractions[lo].chars] == c;
+}
+
+// The implicit elements of a code point the table does not name (UTS #10 section 10.1).
+void implicitElements(uint32_t c, std::vector<uint32_t>& out) {
+    uint32_t aaaa = 0xFBC0 + (c >> 15), bbbb = (c & 0x7FFF) | 0x8000;
+    const auto* end = kCollImplicit + std::size(kCollImplicit);
+    const auto* at = std::upper_bound(kCollImplicit, end, c, [](uint32_t v, const CollImplicit& r) { return v < r.first; });
+    if (at != kCollImplicit && c <= (at - 1)->last) {
+        const CollImplicit& r = *(at - 1);
+        if (r.from < 0) {
+            aaaa = r.base + (c >> 15);
+        } else {
+            aaaa = r.base;
+            bbbb = (c - static_cast<uint32_t>(r.from)) | 0x8000;
+        }
+    }
+    out.push_back(aaaa * 16384u + 0x20u * 32u + 2u);
+    out.push_back(bbbb * 16384u);
+}
+
+void addElements(const char32_t* seq, size_t n, const CollContraction* k, std::vector<uint32_t>& out) {
+    if (k) {
+        out.insert(out.end(), kCollElements + k->element, kCollElements + k->element + k->elements);
+    } else if (!singleElements(static_cast<uint32_t>(seq[0]), out)) {
+        implicitElements(static_cast<uint32_t>(seq[0]), out);
+    }
+    (void)n;
+}
+
+// The collation elements of text (UTS #10 S1 and S2: NFD, then the longest match at each place,
+// contiguous and then with the unblocked non-starters that follow it).
+std::vector<uint32_t> collationElements(const std::u32string& text) {
+    std::u32string s = normalize(text, false, false);
+    std::vector<uint32_t> out;
+    out.reserve(s.size() + 4);
+    std::u32string seq;
+    size_t i = 0;
+    while (i < s.size()) {
+        const uint32_t c = static_cast<uint32_t>(s[i]);
+        if (!startsContraction(c)) {
+            if (!singleElements(c, out)) implicitElements(c, out);
+            ++i;
+            continue;
+        }
+        // S2.1: the longest contiguous match.
+        size_t length = 1;
+        const CollContraction* match = nullptr;
+        for (size_t n = std::min<size_t>(s.size() - i, 8); n >= 2; --n) {
+            if (const CollContraction* k = contraction(s.data() + i, n)) {
+                match = k;
+                length = n;
+                break;
+            }
+        }
+        seq.assign(s, i, length);
+        // S2.1.1 to S2.1.3: each non-starter after it, not blocked from it, that makes a longer match.
+        size_t j = i + length;
+        uint8_t lastSkipped = 0;
+        while (j < s.size()) {
+            const uint8_t cc = combiningClass(static_cast<uint32_t>(s[j]));
+            if (cc == 0) break;
+            if (cc > lastSkipped) {
+                seq.push_back(s[j]);
+                if (const CollContraction* k = contraction(seq.data(), seq.size())) {
+                    match = k;
+                    s.erase(j, 1);
+                    continue;
+                }
+                seq.pop_back();
+            }
+            lastSkipped = cc;
+            ++j;
+        }
+        addElements(seq.data(), seq.size(), match, out);
+        i += length;
+    }
+    return out;
+}
+
+}  // namespace
+
+int compareCollated(const std::u32string& a, const std::u32string& b) {
+    if (a == b) return 0;
+    const std::vector<uint32_t> x = collationElements(a), y = collationElements(b);
+    // Level by level, each the nonzero weights of that level in order.
+    uint32_t (*levels[3])(uint32_t) = {primaryOf, secondaryOf, tertiaryOf};
+    for (auto weight : levels) {
+        size_t i = 0, j = 0;
+        while (true) {
+            while (i < x.size() && weight(x[i]) == 0) ++i;
+            while (j < y.size() && weight(y[j]) == 0) ++j;
+            if (i == x.size() || j == y.size()) {
+                if (i != x.size()) return 1;
+                if (j != y.size()) return -1;
+                break;
+            }
+            const uint32_t p = weight(x[i]), q = weight(y[j]);
+            if (p != q) return p < q ? -1 : 1;
+            ++i;
+            ++j;
+        }
+    }
+    return 0;
+}
+
+int compareCollated(const std::string& a, const std::string& b, uint32_t keptSurrogates) {
+    if (a == b) return 0;
+    auto points = [keptSurrogates](const std::string& text) {
+        std::u32string p = fromUtf8(text);
+        for (char32_t& ch : p) {
+            const uint32_t c = static_cast<uint32_t>(ch);
+            if (keptSurrogates && c >= keptSurrogates && c < keptSurrogates + 0x800) ch = static_cast<char32_t>(c - keptSurrogates + 0xD800);
+        }
+        return p;
+    };
+    return compareCollated(points(a), points(b));
+}
 
 }  // namespace ww::unicode

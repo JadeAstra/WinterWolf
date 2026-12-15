@@ -487,24 +487,72 @@
     }
 
     // After \p or \P: {name} or {name=value}, as ECMAScript's tables name them.
-    void eProperty(bool opposite, ClassNode& into, bool inClass) {
+    struct EPropertyName {
+        std::string name, value;
+        bool equals = false;
+    };
+    EPropertyName eReadProperty(bool inClass) {
         const char* bad = inClass ? "Invalid property name in character class" : "Invalid property name";
         if (!more() || peek() != '{') eFail(bad);
         at_++;
-        std::string name, value;
-        bool equals = false;
+        EPropertyName n;
         for (;;) {
             if (!more()) eFail(bad);
             const char32_t ch = s_[at_++];
             if (ch == '}') break;
-            if (ch == '=' && !equals) {
-                equals = true;
+            if (ch == '=' && !n.equals) {
+                n.equals = true;
                 continue;
             }
             if (!(eLetter(ch) || eDigit(ch) || ch == '_')) eFail(bad);
-            (equals ? value : name).push_back(static_cast<char>(ch));
+            (n.equals ? n.value : n.name).push_back(static_cast<char>(ch));
         }
-        if (name.empty() || (equals && value.empty())) eFail(bad);
+        if (n.name.empty() || (n.equals && n.value.empty())) eFail(bad);
+        return n;
+    }
+
+    // The set of kPropSets a binary property's name (or alias), or a script's ("sc=" or "scx="
+    // and a script's name or alias), names; -1 for none.
+    static int ePropSet(const std::string& property, const std::string& value) {
+        static const auto tables = [] {
+            struct Tables {
+                std::unordered_map<std::string, int> sets;
+                std::unordered_map<std::string, std::string> binary, scripts;
+            } t;
+            for (size_t k = 0; k < std::size(unicode_props::kPropSets); k++) t.sets[unicode_props::kPropSets[k].key] = static_cast<int>(k);
+            for (const auto& n : unicode_props::kPropBinaryNames) t.binary[n.name] = n.key;
+            for (const auto& n : unicode_props::kPropScriptNames) t.scripts[n.name] = n.key;
+            return t;
+        }();
+        std::string key;
+        if (property.empty()) {
+            const auto f = tables.binary.find(value);
+            if (f == tables.binary.end()) return -1;
+            key = f->second;
+        } else {
+            const auto f = tables.scripts.find(value);
+            if (f == tables.scripts.end()) return -1;
+            key = property + "=" + f->second;
+        }
+        const auto f = tables.sets.find(key);
+        return f == tables.sets.end() ? -1 : f->second;
+    }
+
+    // The property of strings a name names (kPropStrings), -1 for none.
+    static int eStringProperty(const EPropertyName& n) {
+        if (n.equals) return -1;
+        for (size_t k = 0; k < std::size(unicode_props::kPropStrings); k++)
+            if (n.name == unicode_props::kPropStrings[k].name) return static_cast<int>(k);
+        return -1;
+    }
+
+    void eProperty(bool opposite, ClassNode& into, bool inClass) { eApplyProperty(eReadProperty(inClass), opposite, into, inClass); }
+
+    void eApplyProperty(const EPropertyName& n, bool opposite, ClassNode& into, bool inClass) {
+        const char* bad = inClass ? "Invalid property name in character class" : "Invalid property name";
+        const std::string& name = n.name;
+        const std::string& value = n.value;
+        const bool equals = n.equals;
         static const std::map<std::string, Pred> categories = {
             {"L", Pred::MajorL}, {"Letter", Pred::MajorL}, {"LC", Pred::CasedLetter}, {"Cased_Letter", Pred::CasedLetter},
             {"Lu", Pred::CatLu}, {"Uppercase_Letter", Pred::CatLu}, {"Ll", Pred::CatLl}, {"Lowercase_Letter", Pred::CatLl},
@@ -526,25 +574,25 @@
             {"Cf", Pred::CatCf}, {"Format", Pred::CatCf}, {"Cs", Pred::CatCs}, {"Surrogate", Pred::CatCs},
             {"Co", Pred::CatCo}, {"Private_Use", Pred::CatCo}, {"Cn", Pred::CatCn}, {"Unassigned", Pred::CatCn},
         };
-        static const std::map<std::string, Pred> binary = {
-            {"Alphabetic", Pred::Alphabetic}, {"Alpha", Pred::Alphabetic}, {"Uppercase", Pred::Uppercase}, {"Upper", Pred::Uppercase},
-            {"Lowercase", Pred::Lowercase}, {"Lower", Pred::Lowercase}, {"White_Space", Pred::WhiteSpaceProperty}, {"space", Pred::WhiteSpaceProperty},
-            {"Cased", Pred::Cased}, {"Case_Ignorable", Pred::CaseIgnorable}, {"CI", Pred::CaseIgnorable},
-            {"Hex_Digit", Pred::HexDigitProperty}, {"Hex", Pred::HexDigitProperty}, {"ASCII_Hex_Digit", Pred::XDigit}, {"AHex", Pred::XDigit},
-            {"Join_Control", Pred::JoinControl}, {"Join_C", Pred::JoinControl}, {"Ideographic", Pred::Ideographic}, {"Ideo", Pred::Ideographic},
-            {"ID_Start", Pred::IdStart}, {"IDS", Pred::IdStart}, {"ID_Continue", Pred::IdContinue}, {"IDC", Pred::IdContinue},
-            {"ASCII", Pred::Ascii}, {"Any", Pred::Any}, {"Assigned", Pred::Assigned},
-        };
         Pred pred;
         if (equals) {
-            if (name != "General_Category" && name != "gc") eFail(bad);
-            auto f = categories.find(value);
-            if (f == categories.end()) eFail(bad);
-            pred = f->second;
+            if (name == "General_Category" || name == "gc") {
+                auto f = categories.find(value);
+                if (f == categories.end()) eFail(bad);
+                pred = f->second;
+            } else {
+                const char* property = name == "Script" || name == "sc" ? "sc" : name == "Script_Extensions" || name == "scx" ? "scx" : nullptr;
+                if (property == nullptr) eFail(bad);
+                const int set = ePropSet(property, value);
+                if (set < 0) eFail(bad);
+                into.props.push_back({set, opposite});
+                return;
+            }
         } else if (auto f = categories.find(name); f != categories.end()) {
             pred = f->second;
-        } else if (auto b = binary.find(name); b != binary.end()) {
-            pred = b->second;
+        } else if (const int set = ePropSet("", name); set >= 0) {
+            into.props.push_back({set, opposite});
+            return;
         } else {
             eFail(bad);
         }
@@ -606,6 +654,17 @@
             ref.foldMode = eFoldMode();
             ref.ecma = true;
             return add(ref);
+        }
+        if (eV() && (c == 'p' || c == 'P')) {
+            // With v, \p{RGI_Emoji} and the other properties of strings match their strings.
+            const EPropertyName n = eReadProperty(false);
+            if (const int k = eStringProperty(n); k >= 0) {
+                if (c == 'P') eFail("Invalid property name");
+                return eSetNode(eStringSet(k));
+            }
+            ClassNode cls;
+            eApplyProperty(n, c == 'P', cls, false);
+            return eClassNode(std::move(cls));
         }
         ClassNode cls;
         if (eClassEscape(c, cls, false)) return eClassNode(std::move(cls));
@@ -691,6 +750,7 @@
     static void eMerge(ClassNode& into, ClassNode& from) {
         into.ranges.insert(into.ranges.end(), from.ranges.begin(), from.ranges.end());
         into.preds.insert(into.preds.end(), from.preds.begin(), from.preds.end());
+        into.props.insert(into.props.end(), from.props.begin(), from.props.end());
         into.kids.insert(into.kids.end(), from.kids.begin(), from.kids.end());
     }
 
@@ -785,10 +845,42 @@
             s.cls = eAddClass(std::move(singles));
             return s;
         }
+        if (e == 'p' || e == 'P') {
+            const EPropertyName n = eReadProperty(true);
+            if (const int k = eStringProperty(n); k >= 0) {
+                if (e == 'P') eFail("Invalid property name in character class");
+                return eStringSet(k);
+            }
+            ClassNode tests;
+            eApplyProperty(n, e == 'P', tests, true);
+            ESet s;
+            s.cls = eAddClass(std::move(tests));
+            return s;
+        }
         ClassNode tests;
         if (!eClassEscape(e, tests, true)) eFail("Invalid class escape");
         ESet s;
         s.cls = eAddClass(std::move(tests));
+        return s;
+    }
+
+    // A property of strings as a set: its one code points, and its strings.
+    ESet eStringSet(int k) {
+        const unicode_props::PropStrings& ps = unicode_props::kPropStrings[k];
+        ClassNode singles;
+        for (uint32_t r = 0; r < ps.count; r++) {
+            const uint32_t* range = unicode_props::kPropRanges + 2 * static_cast<size_t>(ps.first + r);
+            eRange(singles.ranges, range[0], range[1]);
+        }
+        ESet s;
+        const uint32_t* chars = unicode_props::kPropStringChars + ps.charsFirst;
+        for (uint32_t n = 0; n < ps.strings; n++) {
+            const uint32_t len = *chars++;
+            std::u32string str;
+            for (uint32_t i = 0; i < len; i++) str.push_back(static_cast<char32_t>(*chars++));
+            s.strings.insert(std::move(str));
+        }
+        s.cls = eAddClass(std::move(singles));
         return s;
     }
 
@@ -875,8 +967,9 @@
     }
 
     // A class with v: one Class node, or the strings longest first and then the class.
-    int eSetClassAtom() {
-        ESet s = eSetClass();
+    int eSetClassAtom() { return eSetNode(eSetClass()); }
+
+    int eSetNode(ESet s) {
         Node one{Node::Class};
         one.cls = s.cls;
         const int cls = add(one);

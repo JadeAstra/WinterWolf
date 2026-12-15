@@ -76,6 +76,18 @@ std::u32string lower(const std::u32string& s);
 // lower case; swapCase lowers what is upper case and raises what is lower case, by the full
 // mappings. Lowering anywhere keeps the final sigma rule. UTF-8 in and out, or code points.
 std::string foldCase(const std::string& s);
+// Unicode normalization (UAX #15, Unicode 17.0): decomposed by the canonical mappings, or by the
+// compatibility ones too (`compat`: NFKD, NFKC), the marks put in order of their combining
+// classes, and then composed again where `compose` (NFC, NFKC). UTF-8 in and out, or code points.
+std::string normalize(const std::string& s, bool compose, bool compat);
+std::u32string normalize(const std::u32string& s, bool compose, bool compat);
+// Compares two texts in CLDR's root collation order (UTS #10, the Unicode Collation Algorithm, with
+// CLDR's root table, non-ignorable, to the third level, as ICU's root collator compares at its
+// default strength): -1, 0 or 1. Canonically equivalent texts are equal.
+int compareCollated(const std::u32string& a, const std::u32string& b);
+// The same for UTF-8; where keptSurrogates is not 0, the code points from it to 0x800 past it count as
+// the lone surrogates U+D800 to U+DFFF they keep (ww's strings keep them so).
+int compareCollated(const std::string& a, const std::string& b, uint32_t keptSurrogates = 0);
 std::string title(const std::string& s);
 std::string capitalize(const std::string& s);
 std::string swapCase(const std::string& s);

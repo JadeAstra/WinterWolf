@@ -1,0 +1,41 @@
+// string.compareCollated, CLDR's root collation order (UTS #10), against CLDR's own test,
+// tests/remote/cldr-48/CollationTest_CLDR_NON_IGNORABLE_SHORT.txt (downloaded by
+// tools/tests/fetch.ww, not kept in the repository): its 206,000 texts are in order, so each must
+// compare as no greater than the one after it (where two compare equal, the test orders them by
+// their code points, a level past the third that compareCollated does not have).
+
+println("a".compareCollated("B"), "B".compareCollated("c"), "a".compareCollated("A"), "e".compareCollated("é"), "é".compareCollated("f"))   // expect: -1 -1 -1 -1 -1
+println("o\u{308}".compareCollated("ö"), "Resume".compareCollated("résumé"), "".compareCollated("a"), "a".compareCollated(""), "a\u{1}".compareCollated("a"))   // expect: 0 -1 -1 1 0
+println(["b", "A", "é", "a", "Z", "ä", "10", "9", "中", "国", "亜"].sortedWith { x, y -> x.compareCollated(y) })   // expect: ["10", "9", "a", "A", "ä", "b", "é", "Z", "中", "亜", "国"]
+
+var lines = 0
+var equal = 0
+val failures : List<string> = []
+var previous : string? = null
+var previousLine = ""
+for (line in FilePath("remote/cldr-48/CollationTest_CLDR_NON_IGNORABLE_SHORT.txt").readLines()) {
+  if (line.isEmpty() or line.startsWith("#")) { continue }
+  // (A line with a code point from U+10F800 is left out: ww's strings keep a lone surrogate as
+  // U+10F800 and up, so such a code point counts as the surrogate it would keep.)
+  val points = line.split(' ').map { it.toInt(16) }.toList()
+  if (points.any { it >= 0x10F800 }) { continue }
+  val sb = StringBuilder()
+  for (c in points) { sb.append(charKeepingSurrogate(c)) }
+  val text = sb.toString()
+  lines += 1
+  if (previous !== null) {
+    val c = previous!!.compareCollated(text)
+    if (c > 0 and failures.size < 10) { failures.add("$previousLine > $line") }
+    if (c == 0) {
+      // Equal to the third level: the test's identical level orders them, NFD by code point.
+      equal += 1
+      if (previous!!.normalize("NFD").compareKeepingSurrogates(text.normalize("NFD")) > 0 and failures.size < 10) { failures.add("$previousLine > $line at the identical level") }
+    }
+  }
+  previous = text
+  previousLine = line
+}
+println(lines > 200000, failures)   // expect: true []
+for (f in failures) { println(f) }
+println(equal > 20000)   // expect: true
+// gc stress: leave out (206,000 texts compared: past the limit under GC stress, and the collector meets only short strings)

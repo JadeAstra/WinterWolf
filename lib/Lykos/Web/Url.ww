@@ -1,10 +1,11 @@
 // Lykos's URL and URLSearchParams (J4; the plan's question 3): the URL Standard's URLs
 // (url.spec.whatwg.org), read by its basic URL parser, state by state, and written back by its
 // serializer, as browsers and Node read them. Not ww's Web.Url, RFC 3986's, which keeps a URL as
-// it was written. A host not in ASCII is made ASCII by lower-casing it and Punycode: UTS 46's
-// whole mapping wants Unicode's IdnaMappingTable, which ww does not carry yet.
+// it was written. A host not in ASCII is made ASCII by Web's Idna (UTS #46, Unicode 17.0), with the
+// URL Standard's flags.
 
 import Lykos.Runtime.*
+import Web.Idna.*
 
 // ---- The URL record ----
 
@@ -212,9 +213,10 @@ fun jsUrlHostParse(input : string, isOpaque : bool) : string? {
   return ascii
 }
 
-// domain to ASCII, with UTS 46's ToASCII as far as ww has its data: ASCII lower-cased, the other
-// full stops made ".", the code points it ignores dropped, other letters lower-cased, labels not
-// in ASCII given as Punycode and labels in Punycode checked.
+// domain to ASCII (the URL Standard's): a name in ASCII with no label in Punycode lower-cased, any
+// other by UTS #46's ToASCII (Web's Idna: CheckHyphens off, CheckBidi and CheckJoiners on,
+// UseSTD3ASCIIRules off, nontransitional, no lengths checked); null where that fails, or the
+// result is empty or holds a code point a domain may not.
 fun jsUrlDomainToAscii(domain : string) : string? {
   var ascii = true
   for ch in domain {
@@ -224,47 +226,9 @@ fun jsUrlDomainToAscii(domain : string) : string? {
   if (ascii and !jsUrlHasPunycodeLabel(domain)) {
     result = domain.lower()
   } else {
-    val mapped = StringBuilder()
-    for ch in domain {
-      val c = ch.isKeptSurrogate() ? 0xFFFD : ch.code
-      if (c == 0x3002 or c == 0xFF0E or c == 0xFF61) {
-        mapped.append('.')
-      } else if (c == 0xAD or c == 0x34F or (c >= 0x180B and c <= 0x180D) or c == 0x200B or c == 0x2060 or
-                 (c >= 0xFE00 and c <= 0xFE0F) or c == 0xFEFF) {
-        // (UTS 46 ignores these.)
-      } else if (c < 0x80) {
-        mapped.append((c >= 0x41 and c <= 0x5A ? c + 32 : c).char)
-      } else {
-        mapped.append(jsLower(c.char.toString()))
-      }
-    }
-    val labels : List<string> = []
-    for label in mapped.toString().split(".") {
-      var hasWide = false
-      for ch in label {
-        if (ch.code >= 0x80) { hasWide = true }
-      }
-      if (label.startsWith("xn--")) {
-        if (hasWide) { return null }
-        val decoded = jsPunycodeDecode(label[4..])
-        if (decoded === null or decoded!!.isEmpty()) { return null }
-        var allAscii = true
-        for c in decoded!! {
-          if (c >= 0x80) { allAscii = false }
-        }
-        if (allAscii) { return null }
-        labels.add(label)
-      } else if (hasWide) {
-        val cps : List<int> = []
-        for ch in label { cps.add(ch.code) }
-        val encoded = jsPunycodeEncode(cps)
-        if (encoded === null) { return null }
-        labels.add("xn--" + encoded!!)
-      } else {
-        labels.add(label)
-      }
-    }
-    result = labels.join(".")
+    val made = Idna.toAscii(domain)
+    if (made === null) { return null }
+    result = made!!
   }
   if (result.isEmpty()) { return null }
   for ch in result {
@@ -278,112 +242,6 @@ fun jsUrlHasPunycodeLabel(domain : string) : bool {
     if (label.size >= 4 and label[0..<4].lower() == "xn--") { return true }
   }
   return false
-}
-
-// ---- Punycode (RFC 3492) ----
-
-val jsPunyBase = 36
-val jsPunyTMin = 1
-val jsPunyTMax = 26
-val jsPunySkew = 38
-val jsPunyDamp = 700
-
-fun jsPunyAdapt(delta0 : int, points : int, first : bool) : int {
-  var delta = first ? delta0 / jsPunyDamp : delta0 / 2
-  delta += delta / points
-  var k = 0
-  while (delta > ((jsPunyBase - jsPunyTMin) * jsPunyTMax) / 2) {
-    delta /= jsPunyBase - jsPunyTMin
-    k += jsPunyBase
-  }
-  return k + (jsPunyBase - jsPunyTMin + 1) * delta / (delta + jsPunySkew)
-}
-
-fun jsPunyDigit(d : int) : char => (d < 26 ? d + 97 : d + 22).char
-
-fun jsPunycodeEncode(input : view List<int>) : string? {
-  val sb = StringBuilder()
-  for c in input {
-    if (c < 0x80) { sb.append(c.char) }
-  }
-  val basic = sb.size
-  var handled = basic
-  if (basic > 0) { sb.append('-') }
-  var n = 128
-  var delta = 0
-  var bias = 72
-  while (handled < input.size) {
-    var m = 0x7FFFFFFF
-    for c in input {
-      if (c >= n and c < m) { m = c }
-    }
-    delta += (m - n) * (handled + 1)
-    if (delta > 0x7FFFFFFF) { return null }
-    n = m
-    for c in input {
-      if (c < n) { delta += 1 }
-      if (c == n) {
-        var q = delta
-        var k = jsPunyBase
-        while (true) {
-          val t = k <= bias ? jsPunyTMin : k >= bias + jsPunyTMax ? jsPunyTMax : k - bias
-          if (q < t) { break }
-          sb.append(jsPunyDigit(t + (q - t) % (jsPunyBase - t)))
-          q = (q - t) / (jsPunyBase - t)
-          k += jsPunyBase
-        }
-        sb.append(jsPunyDigit(q))
-        bias = jsPunyAdapt(delta, handled + 1, handled == basic)
-        delta = 0
-        handled += 1
-      }
-    }
-    delta += 1
-    n += 1
-  }
-  return sb.toString()
-}
-
-fun jsPunycodeDecode(input : string) : List<int>? {
-  val out : List<int> = []
-  val last = input.lastIndexOf('-')
-  var i = 0
-  if (last > 0) {
-    for j in 0..<last {
-      val c = input[j].code
-      if (c >= 0x80) { return null }
-      out.add(c)
-    }
-  }
-  var at = last > 0 ? last + 1 : 0
-  var n = 128
-  var bias = 72
-  while (at < input.size) {
-    val oldi = i
-    var w = 1
-    var k = jsPunyBase
-    while (true) {
-      if (at >= input.size) { return null }
-      val c = input[at].code
-      at += 1
-      val digit = c >= 0x30 and c <= 0x39 ? c - 22 : c >= 0x41 and c <= 0x5A ? c - 0x41 : c >= 0x61 and c <= 0x7A ? c - 0x61 : -1
-      if (digit < 0) { return null }
-      i += digit * w
-      if (i > 0x7FFFFFFF) { return null }
-      val t = k <= bias ? jsPunyTMin : k >= bias + jsPunyTMax ? jsPunyTMax : k - bias
-      if (digit < t) { break }
-      w *= jsPunyBase - t
-      if (w > 0x7FFFFFFF) { return null }
-      k += jsPunyBase
-    }
-    bias = jsPunyAdapt(i - oldi, out.size + 1, oldi == 0)
-    n += i / (out.size + 1)
-    if (n > 0x10FFFF) { return null }
-    i %= out.size + 1
-    out.add(i, n)
-    i += 1
-  }
-  return out
 }
 
 // ---- IPv4 and IPv6 addresses ----

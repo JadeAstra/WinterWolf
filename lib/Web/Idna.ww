@@ -1,0 +1,324 @@
+// ---- Internationalized domain names (UTS #46, Unicode 17.0) ----
+//
+//   Idna.toAscii("Bücher.example")    // "xn--bcher-kva.example"
+//   Idna.toUnicode("xn--bcher-kva.example")   // "bücher.example"
+//   Idna.toAscii("a\u{200D}b")         // null: a joiner where it may not be
+//
+// A domain name written in any script made into what DNS carries, as UTS #46 (Unicode IDNA
+// Compatibility Processing) says: each code point mapped by Unicode's IdnaMappingTable (case
+// folded, compatibility forms made plain, some dropped, the disallowed refused), the result in NFC,
+// each label checked (its code points allowed, not beginning with a mark, joiners only where
+// RFC 5892's rules allow them, right-to-left labels as RFC 5893's bidi rule asks), and each label
+// not in ASCII written as "xn--" and its Punycode (RFC 3492). Null where the name is refused.
+//
+// The options are UTS #46's flags; the defaults are the URL Standard's (url.spec.whatwg.org's
+// "domain to ASCII"): hyphens anywhere, ASCII other than letters, digits and hyphens allowed, no
+// lengths checked, nontransitional processing (ß stays ß).
+
+import Web.IdnaData.*
+
+object Idna {
+  // The name in ASCII, or null where UTS #46 refuses it.
+  fun toAscii(domain : string, checkHyphens : bool = false, checkBidi : bool = true, checkJoiners : bool = true,
+              useStd3AsciiRules : bool = false, transitional : bool = false, verifyDnsLength : bool = false,
+              ignoreInvalidPunycode : bool = false) : string? {
+    val processed = __idnaProcess(domain, checkHyphens, checkBidi, checkJoiners, useStd3AsciiRules, transitional, ignoreInvalidPunycode)
+    if (processed.second) { return null }
+    val labels : List<string> = []
+    for (label in processed.first) {
+      if (__idnaIsAscii(label)) {
+        labels.add(label)
+      } else {
+        val encoded = __punycodeEncode(label.map { it.code }.toList())
+        if (encoded === null) { return null }
+        labels.add("xn--" + encoded!!)
+      }
+    }
+    val result = labels.join(".")
+    if (verifyDnsLength) {
+      // The name, without a final dot, 1 to 253 long, and each label 1 to 63 (an empty root label
+      // too is refused, as Unicode's test has it).
+      val size = result.endsWith(".") ? result.size - 1 : result.size
+      if (size < 1 or size > 253) { return null }
+      for (label in labels) {
+        if (label.size < 1 or label.size > 63) { return null }
+      }
+    }
+    return result
+  }
+
+  // The name in Unicode, its labels in Punycode decoded; null where UTS #46 finds an error (the
+  // name is still made, but a name with an error is not one to show).
+  fun toUnicode(domain : string, checkHyphens : bool = false, checkBidi : bool = true, checkJoiners : bool = true,
+                useStd3AsciiRules : bool = false, ignoreInvalidPunycode : bool = false) : string? {
+    val processed = __idnaProcess(domain, checkHyphens, checkBidi, checkJoiners, useStd3AsciiRules, false, ignoreInvalidPunycode)
+    return processed.second ? null : processed.first.join(".")
+  }
+}
+
+// ---- Processing (UTS #46 section 4) ----
+
+internal fun __idnaIsAscii(s : string) : bool {
+  for (ch in s) {
+    if (ch.code >= 0x80) { return false }
+  }
+  return true
+}
+
+// The run of `runs` (each where it starts times `scale` plus a value) that holds `c`: its index.
+internal fun __idnaRunAt(runs : frozen List<int>, scale : int, c : int) : int {
+  var lo = 0
+  var hi = runs.size - 1
+  while (lo < hi) {
+    val mid = (lo + hi + 1) / 2
+    if (runs[mid] / scale <= c) { lo = mid } else { hi = mid - 1 }
+  }
+  return lo
+}
+
+internal fun __idnaStatus(c : int) : int => __idnaRuns[__idnaRunAt(__idnaRuns, 8, c)] % 8
+internal fun __idnaBidiClass(c : int) : int => __idnaBidi[__idnaRunAt(__idnaBidi, 16, c)] % 16
+internal fun __idnaJoiningType(c : int) : int => __idnaJoining[__idnaRunAt(__idnaJoining, 8, c)] % 8
+internal fun __idnaIsVirama(c : int) : bool {
+  val at = __idnaVirama.insertionIndex(c)
+  return at < __idnaVirama.size and __idnaVirama[at] == c
+}
+
+// The labels, and whether there was an error.
+internal fun __idnaProcess(domain : string, checkHyphens : bool, checkBidi : bool, checkJoiners : bool,
+                           useStd3AsciiRules : bool, transitional : bool, ignoreInvalidPunycode : bool) : Pair<List<string>, bool> {
+  var error = false
+  // 1. Map.
+  val mapped = StringBuilder()
+  for (ch in domain) {
+    val c = ch.isKeptSurrogate() ? 0xFFFD : ch.code
+    val run = __idnaRunAt(__idnaRuns, 8, c)
+    val status = __idnaRuns[run] % 8
+    if (status == 1) { continue }
+    if (status == 2 or (status == 3 and transitional)) {
+      val at = __idnaMapAt[run]
+      for (k in 1 .. __idnaMap[at]) { mapped.append(__idnaMap[at + k].char) }
+      continue
+    }
+    if (status == 4) { error = true }
+    mapped.append(c.char)
+  }
+  // 2. Normalize; 3. break into labels.
+  val labels = mapped.toString().normalize("NFC").split(".").toList()
+  // 4. Convert and validate each label.
+  for (k in labels.indices) {
+    var label = labels[k]
+    var checkTransitional = transitional
+    if (label.startsWith("xn--")) {
+      if (!__idnaIsAscii(label)) {
+        error = true
+        continue
+      }
+      val decoded = __punycodeDecode(label[4..])
+      if (decoded === null) {
+        if (!ignoreInvalidPunycode) { error = true }
+        continue
+      }
+      val sb = StringBuilder()
+      for (c in decoded!!) { sb.append(c.char) }
+      label = sb.toString()
+      labels[k] = label
+      if (label.isEmpty() or __idnaIsAscii(label)) { error = true }
+      checkTransitional = false
+    }
+    if (!__idnaValid(label, checkHyphens, checkJoiners, useStd3AsciiRules, checkTransitional)) { error = true }
+  }
+  // RFC 5893's rule, on every label of a name that has a right-to-left one.
+  if (checkBidi) {
+    var bidiName = false
+    for (label in labels) {
+      for (ch in label) {
+        val b = __idnaBidiClass(ch.code)
+        if (b == 2 or b == 3 or b == 4) { bidiName = true }
+      }
+    }
+    if (bidiName) {
+      for (label in labels) {
+        if (!__idnaBidiRule(label)) { error = true }
+      }
+    }
+  }
+  return Pair(labels, error)
+}
+
+// UTS #46 4.1, the validity criteria.
+internal fun __idnaValid(label : string, checkHyphens : bool, checkJoiners : bool, useStd3AsciiRules : bool, transitional : bool) : bool {
+  if (label.isEmpty()) { return true }
+  if (label.normalize("NFC") != label) { return false }
+  if (checkHyphens) {
+    if (label.size >= 4 and label[2] == '-' and label[3] == '-') { return false }
+    if (label.startsWith("-") or label.endsWith("-")) { return false }
+  } else if (label.startsWith("xn--")) {
+    return false
+  }
+  if (label.contains('.')) { return false }
+  if (label[0].category().startsWith("M")) { return false }
+  val cps = label.map { it.code }.toList()
+  for (c in cps) {
+    val status = __idnaStatus(c)
+    if (!(status == 0 or (status == 3 and !transitional))) { return false }
+    if (useStd3AsciiRules and c < 0x80 and !((c >= 0x61 and c <= 0x7A) or (c >= 0x30 and c <= 0x39) or c == 0x2D)) { return false }
+  }
+  if (checkJoiners) {
+    for (i in cps.indices) {
+      val c = cps[i]
+      if (c != 0x200C and c != 0x200D) { continue }
+      // RFC 5892 Appendix A: after a virama, either may stand.
+      if (i > 0 and __idnaIsVirama(cps[i - 1])) { continue }
+      if (c == 0x200D) { return false }
+      // ZWNJ between a joining letter that joins to the right (L or D) and one that joins to the
+      // left (R or D), with only transparent ones (T) between.
+      var j = i - 1
+      while (j >= 0 and __idnaJoiningType(cps[j]) == 4) { j -= 1 }
+      if (j < 0) { return false }
+      val before = __idnaJoiningType(cps[j])
+      if (before != 1 and before != 2) { return false }
+      var m = i + 1
+      while (m < cps.size and __idnaJoiningType(cps[m]) == 4) { m += 1 }
+      if (m >= cps.size) { return false }
+      val after = __idnaJoiningType(cps[m])
+      if (after != 3 and after != 2) { return false }
+    }
+  }
+  return true
+}
+
+// RFC 5893 section 2: its six conditions.
+internal fun __idnaBidiRule(label : string) : bool {
+  if (label.isEmpty()) { return true }
+  val classes = label.map { __idnaBidiClass(it.code) }.toList()
+  val first = classes[0]
+  // 1. The first character L, R or AL.
+  if (first != 1 and first != 2 and first != 3) { return false }
+  var last = classes.size - 1
+  while (last > 0 and classes[last] == 11) { last -= 1 }
+  if (first == 2 or first == 3) {
+    // 2. Right to left: R, AL, AN, EN, ES, CS, ET, ON, BN, NSM only.
+    var en = false
+    var an = false
+    for (b in classes) {
+      if (!(b in [2, 3, 4, 5, 6, 7, 8, 9, 10, 11])) { return false }
+      if (b == 5) { en = true }
+      if (b == 4) { an = true }
+    }
+    // 3. It ends with R, AL, EN or AN (and marks); 4. not both EN and AN.
+    if (!(classes[last] in [2, 3, 5, 4])) { return false }
+    return !(en and an)
+  }
+  // 5. Left to right: L, EN, ES, CS, ET, ON, BN, NSM only; 6. it ends with L or EN (and marks).
+  for (b in classes) {
+    if (!(b in [1, 5, 6, 7, 8, 9, 10, 11])) { return false }
+  }
+  return classes[last] == 1 or classes[last] == 5
+}
+
+// ---- Punycode (RFC 3492) ----
+
+internal fun __punyAdapt(delta0 : int, points : int, first : bool) : int {
+  var delta = first ? delta0 / 700 : delta0 / 2
+  delta += delta / points
+  var k = 0
+  while (delta > ((36 - 1) * 26) / 2) {
+    delta /= 36 - 1
+    k += 36
+  }
+  return k + (36 - 1 + 1) * delta / (delta + 38)
+}
+
+internal fun __punyDigit(d : int) : char => (d < 26 ? d + 0x61 : d - 26 + 0x30).char
+
+// The code points written in Punycode, or null where they overflow.
+internal fun __punycodeEncode(input : view List<int>) : string? {
+  val out = StringBuilder()
+  for (c in input) {
+    if (c < 0x80) { out.append(c.char) }
+  }
+  val basic = out.size
+  var handled = basic
+  if (basic > 0) { out.append('-') }
+  var n = 0x80
+  var delta = 0
+  var bias = 72
+  while (handled < input.size) {
+    var m = 0x7FFFFFFF
+    for (c in input) {
+      if (c >= n and c < m) { m = c }
+    }
+    if (m - n > (0x7FFFFFFF - delta) / (handled + 1)) { return null }
+    delta += (m - n) * (handled + 1)
+    n = m
+    for (c in input) {
+      if (c < n) {
+        delta += 1
+        if (delta > 0x7FFFFFFF - 1) { return null }
+      }
+      if (c == n) {
+        var q = delta
+        var k = 36
+        while (true) {
+          val t = k <= bias ? 1 : k >= bias + 26 ? 26 : k - bias
+          if (q < t) { break }
+          out.append(__punyDigit(t + (q - t) % (36 - t)))
+          q = (q - t) / (36 - t)
+          k += 36
+        }
+        out.append(__punyDigit(q))
+        bias = __punyAdapt(delta, handled + 1, handled == basic)
+        delta = 0
+        handled += 1
+      }
+    }
+    delta += 1
+    n += 1
+  }
+  return out.toString()
+}
+
+// The code points Punycode writes, or null where it is not Punycode.
+internal fun __punycodeDecode(input : string) : List<int>? {
+  val out : List<int> = []
+  val dash = input.lastIndexOf('-')
+  if (dash > 0) {
+    for (k in 0 ..< dash) {
+      val c = input[k].code
+      if (c >= 0x80) { return null }
+      out.add(c)
+    }
+  }
+  var at = dash > 0 ? dash + 1 : 0
+  var n = 0x80
+  var i = 0
+  var bias = 72
+  while (at < input.size) {
+    val old = i
+    var w = 1
+    var k = 36
+    while (true) {
+      if (at >= input.size) { return null }
+      val c = input[at].code
+      at += 1
+      val digit = c >= 0x30 and c <= 0x39 ? c - 0x30 + 26 : c >= 0x41 and c <= 0x5A ? c - 0x41 : c >= 0x61 and c <= 0x7A ? c - 0x61 : -1
+      if (digit < 0) { return null }
+      if (digit > (0x7FFFFFFF - i) / w) { return null }
+      i += digit * w
+      val t = k <= bias ? 1 : k >= bias + 26 ? 26 : k - bias
+      if (digit < t) { break }
+      if (w > 0x7FFFFFFF / (36 - t)) { return null }
+      w *= 36 - t
+      k += 36
+    }
+    bias = __punyAdapt(i - old, out.size + 1, old == 0)
+    if (i / (out.size + 1) > 0x7FFFFFFF - n) { return null }
+    n += i / (out.size + 1)
+    i %= out.size + 1
+    if (n > 0x10FFFF or (n >= 0xD800 and n <= 0xDFFF)) { return null }
+    out.add(i, n)
+    i += 1
+  }
+  return out
+}

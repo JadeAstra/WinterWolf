@@ -1,0 +1,62 @@
+// Web's Idna (UTS #46, Unicode 17.0) against Unicode's own test, tests/remote/idna-17.0.0/
+// IdnaTestV2.txt (downloaded by tools/tests/fetch.ww, not kept in the repository): each line's
+// source, made ASCII (nontransitional) and Unicode, with the URL Standard's flags; the status codes
+// of the flags those leave off (CheckHyphens: V2, V3; UseSTD3ASCIIRules: U1; VerifyDnsLength:
+// A4_1, A4_2, and X4_2, the code toUnicode gives for what VerifyDnsLength finds) not counted, as
+// the file's header says. Then the same with every flag on (toUnicode has no VerifyDnsLength).
+import Web.*
+
+println(Idna.toAscii("Bücher.example"), Idna.toAscii("ＡＢＣ。ｃｏｍ"), Idna.toAscii("faß.de"), Idna.toAscii("faß.de", transitional = true))   // expect: xn--bcher-kva.example abc.com xn--fa-hia.de fass.de
+println(Idna.toUnicode("xn--bcher-kva.example"), Idna.toAscii("a\u{200D}b"), Idna.toAscii("xn--a"), Idna.toAscii("\u{5D0}1.a"), Idna.toAscii("1.\u{5D0}"))   // expect: bücher.example null null xn--1-zhc.a null
+
+// A column's text: \uXXXX and \x{XXXX} escapes, "" the empty string.
+fun text(column : string) : string {
+  if (column == "\"\"") { return "" }
+  val sb = StringBuilder()
+  var i = 0
+  while (i < column.size) {
+    if (column[i] == '\\' and i + 1 < column.size and column[i + 1] == 'u') {
+      sb.append(charKeepingSurrogate(column[(i + 2)..<(i + 6)].toInt(16)))
+      i += 6
+    } else if (column[i] == '\\' and i + 1 < column.size and column[i + 1] == 'x') {
+      val close = column.indexOf('}', i)
+      sb.append(charKeepingSurrogate(column[(i + 3)..<close].toInt(16)))
+      i = close + 1
+    } else {
+      sb.append(column[i])
+      i += 1
+    }
+  }
+  return sb.toString()
+}
+
+// A status column's codes, those of the flags left off taken away.
+fun codes(column : string, off : List<string>) : List<string> {
+  if (column == "" or column == "[]") { return [] }
+  return column.removePrefix("[").removeSuffix("]").split(",").map { it.trim() }.filter { it !in off }.toList()
+}
+
+val whatwgOff = ["V2", "V3", "U1", "A4_1", "A4_2", "X4_2"]
+var lines = 0
+val failures : List<string> = []
+for (line in FilePath("remote/idna-17.0.0/IdnaTestV2.txt").readLines()) {
+  val data = line.substringBefore("#")
+  if (data.trim().isEmpty()) { continue }
+  val f = data.split(';').map { it.trim() }.toList()
+  lines += 1
+  val source = text(f[0])
+  val unicode = f[1] == "" ? source : text(f[1])
+  val asciiN = f[3] == "" ? unicode : text(f[3])
+  val asciiNStatus = f[4] == "" ? f[2] : f[4]
+  for (all in [false, true]) {
+    val off = all ? [] : whatwgOff
+    val gotAscii = all ? Idna.toAscii(source, checkHyphens = true, useStd3AsciiRules = true, verifyDnsLength = true) : Idna.toAscii(source)
+    val wantAscii = codes(asciiNStatus, off).isEmpty() ? asciiN : null
+    if (gotAscii != wantAscii and failures.size < 12) { failures.add("toAscii${all ? " (all)" : ""} of ${f[0]}: $gotAscii, not $wantAscii") }
+    val gotUnicode = all ? Idna.toUnicode(source, checkHyphens = true, useStd3AsciiRules = true) : Idna.toUnicode(source)
+    val wantUnicode = codes(f[2], all ? ["X4_2"] : off).isEmpty() ? unicode : null
+    if (gotUnicode != wantUnicode and failures.size < 12) { failures.add("toUnicode${all ? " (all)" : ""} of ${f[0]}: $gotUnicode, not $wantUnicode") }
+  }
+}
+println(lines > 5000, failures.size)   // expect: true 0
+for (f in failures) { println(f) }

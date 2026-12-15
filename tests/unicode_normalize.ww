@@ -1,0 +1,57 @@
+// string.normalize (Unicode normalization, UAX #15, Unicode 17.0) against Unicode's own test,
+// tests/remote/ucd-17.0.0/NormalizationTest.txt (downloaded by tools/tests/fetch.ww, not kept in
+// the repository): each line's five columns c1 to c5 hold
+//   NFC:  c2 == NFC(c1) == NFC(c2) == NFC(c3),   c4 == NFC(c4) == NFC(c5)
+//   NFD:  c3 == NFD(c1) == NFD(c2) == NFD(c3),   c5 == NFD(c4) == NFD(c5)
+//   NFKC: c4 == NFKC(c1) == ... == NFKC(c5)
+//   NFKD: c5 == NFKD(c1) == ... == NFKD(c5)
+// and every code point Part 1 does not list is its own normal form in all four.
+
+println("é".normalize("NFD").size, "e\u{301}".normalize(), "ﬁ²".normalize("NFKC"), "한".normalize("NFD").size, "\u{1100}\u{1161}\u{11A8}".normalize())   // expect: 2 é fi2 3 각
+println("\u{1E9B}\u{323}".normalize("NFC") == "\u{1E9B}\u{323}", "\u{1E9B}\u{323}".normalize("NFKC") == "\u{1E69}")   // expect: true true
+try { "a".normalize("NFX") } catch (e : IllegalArgumentException) { println(e.message) }   // expect: the normal form is NFC, NFD, NFKC or NFKD, not 'NFX'
+
+fun text(column : string) : string {
+  val sb = StringBuilder()
+  for (h in column.split(' ').filter { it != "" }) { sb.append(h.toInt(16).char) }
+  return sb.toString()
+}
+
+var lines = 0
+val failures : List<string> = []
+val inPart1 : Set<int> = Set()
+var part = ""
+for (line in FilePath("remote/ucd-17.0.0/NormalizationTest.txt").readLines()) {
+  if (line.startsWith("@Part")) {
+    part = line.substringBefore(" ").trim()
+    continue
+  }
+  val data = line.substringBefore("#").trim()
+  if (data.isEmpty()) { continue }
+  val f = data.split(';')
+  val c = (0 ..< 5).map { text(f[it]) }.toList()
+  if (part == "@Part1") { inPart1.add(f[0].trim().toInt(16)) }
+  lines += 1
+  fun check(form : string, want : string, from : List<int>) {
+    for (k in from) {
+      if (c[k].normalize(form) != want and failures.size < 10) { failures.add("$form(c${k + 1}) of ${f[0]}") }
+    }
+  }
+  check("NFC", c[1], [0, 1, 2])
+  check("NFC", c[3], [3, 4])
+  check("NFD", c[2], [0, 1, 2])
+  check("NFD", c[4], [3, 4])
+  check("NFKC", c[3], [0, 1, 2, 3, 4])
+  check("NFKD", c[4], [0, 1, 2, 3, 4])
+}
+var others = 0
+for (cp in 0 .. 0x10FFFF) {
+  if ((cp >= 0xD800 and cp <= 0xDFFF) or cp in inPart1) { continue }
+  val s = cp.char.toString()
+  others += 1
+  for (form in ["NFC", "NFD", "NFKC", "NFKD"]) {
+    if (s.normalize(form) != s and failures.size < 10) { failures.add("$form of ${cp.toString(16)} unchanged") }
+  }
+}
+println(lines > 20000, others > 1000000, failures)   // expect: true true []
+// gc stress: leave out (every code point in four forms: past the limit under GC stress, and nothing for the collector a short program does not give it)

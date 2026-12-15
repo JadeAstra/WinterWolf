@@ -45,6 +45,26 @@ bool isAsciiWord(uint32_t c) { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <
 bool isEcmaLineTerminator(uint32_t c) { return c == '\n' || c == '\r' || c == 0x2028 || c == 0x2029; }
 bool isEcmaWordUI(uint32_t c) { return isAsciiWord(c) || c == 0x017F || c == 0x212A; }
 
+// ---- Unicode's properties for ECMAScript's \p{...} ----
+// Binary properties, scripts and their extensions, and the properties of strings, from Unicode's
+// own files (tools/unicode/make_props.ww): each set its ranges in order.
+
+#include "unicode_props.inc"
+
+// Whether `c` is in set `set` of kPropSets.
+bool inPropSet(int set, uint32_t c) {
+    const unicode_props::PropSet& s = unicode_props::kPropSets[set];
+    const uint32_t* r = unicode_props::kPropRanges + 2 * static_cast<size_t>(s.first);
+    size_t lo = 0, hi = s.count;
+    while (lo < hi) {
+        const size_t mid = (lo + hi) / 2;
+        if (c < r[2 * mid]) hi = mid;
+        else if (c > r[2 * mid + 1]) lo = mid + 1;
+        else return true;
+    }
+    return false;
+}
+
 // ---- What a character is to CPython's re ----
 // From CPython's own tables (tools/snippy/regex_unicode.py), the same on every system.
 
@@ -234,6 +254,7 @@ struct ClassNode {
     int a = -1, b = -1;
     std::vector<std::pair<uint32_t, uint32_t>> ranges;
     std::vector<std::pair<Pred, bool>> preds;  // each, or each's opposite
+    std::vector<std::pair<int, bool>> props;   // sets of kPropSets (\p{Script=Latin}...), each or its opposite
     std::vector<int> kids;                     // classes inside it ([a-z[0-9]])
 };
 
@@ -327,6 +348,12 @@ bool inClassRaw(const Program& p, int index, uint32_t c) {
         if (!in)
             for (const auto& [pred, opposite] : n.preds)
                 if (test(pred, c) != opposite) {
+                    in = true;
+                    break;
+                }
+        if (!in)
+            for (const auto& [set, opposite] : n.props)
+                if (inPropSet(set, c) != opposite) {
                     in = true;
                     break;
                 }

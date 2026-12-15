@@ -11538,6 +11538,7 @@ void CompilerSession::loadFolder(const std::string& folder, const std::string& d
     }
 
     std::vector<Unit> units;
+    size_t firstNew = std::string::npos;  // where the first module loaded here goes in `modules`
     for (const fs::path& path : paths) {
         Unit unit;
         unit.key = fileKeyOf(path);
@@ -11556,6 +11557,7 @@ void CompilerSession::loadFolder(const std::string& folder, const std::string& d
         program.modules.push_back(nullptr);
         modules_[units.back().key] = units.back().index;
         noteModule(units.back().index, units.back().key);
+        if (firstNew == std::string::npos) firstNew = modules.size();
         modules.push_back(units.back().index);
     }
 
@@ -11566,7 +11568,11 @@ void CompilerSession::loadFolder(const std::string& folder, const std::string& d
     if (header > 0xFFFF) throw CompileError(file, at.line, at.col, "too many modules");
     program.modules.push_back(nullptr);
     noteModule(header, "folder:" + folder);
-    modules.insert(modules.end() - static_cast<std::ptrdiff_t>(units.size()), header);
+    // Before the first module loaded here, not before the last units.size(): a module of the folder
+    // loaded alone before (import Web.Url.* ahead of import Web.*) stays among them in `modules`,
+    // and the header put after a new one left that one's classes unmade when it ran (2026-12-15:
+    // "undefined variable 'AcmeClient'").
+    modules.insert(modules.begin() + static_cast<std::ptrdiff_t>(firstNew), header);
     auto shared = std::make_shared<std::vector<int>>(modules);
     for (const Unit& unit : units) units_[unit.key] = shared;
 

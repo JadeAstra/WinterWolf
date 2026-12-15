@@ -74,6 +74,14 @@ a browser besides (`window`, `atob`, `localStorage`, events) comes with pages.
 
 - A stack says the line of each call, not the column.
 - `Intl` and `Temporal` are not there; `toLocaleString` and the like give what en-US gives.
+- `localeCompare` compares in CLDR's root collation order (ww's `string.compareCollated`), what
+  Node gives for en-US; no other language's order, as there is no `Intl.Collator`.
+- `URL` makes a host name ASCII by UTS #46 with the URL Standard's flags (Web's `Idna`), as Node
+  does, but for a label in Punycode that decodes to what UTS #46 refuses (`xn--a`): Node 26 takes
+  it, Lykos refuses it, as the Standard does.
+- Text with a code point from U+10F800 to U+10FFFF (the end of plane 16's private use) counts as
+  lone surrogates: ww keeps a lone surrogate (U+D800 to U+DFFF) as one of those code points, so
+  `"\u{10FFFD}"` and `"\uDFFD"` are the same string.
 - `TextDecoder` knows UTF-8, UTF-16 and a few single-byte encodings, not every one the
   Encoding Standard lists.
 - `fetch`'s Response has no `body` stream, and there is no `Blob`, `FormData` or `AbortSignal`

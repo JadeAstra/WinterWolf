@@ -1,0 +1,101 @@
+// Makes src/unicode_norm.inc, the data of Unicode normalization (UAX #15) for string.normalize,
+// from the Unicode Character Database in tests/remote/ucd-17.0.0 (Unicode's own files, under its
+// license, tests/remote/LICENSE-Unicode.txt; downloaded by tools/tests/fetch.ww, not kept in the
+// repository). From the repository's top:
+//
+//   ww tools/unicode/make_norm.ww
+//
+// What it holds (Hangul syllables are worked out, not listed):
+//   kNormClass: each code point whose canonical combining class is not 0, and its class, in order.
+//   kNormDecomposition: each code point with a decomposition mapping (UnicodeData.txt's sixth
+//     field), in order: the code point, 1 where the mapping is a compatibility one (it has a
+//     <tag>), where its code points start in kNormChars and how many.
+//   kNormComposition: the primary composites, the pairs that compose to one code point: each
+//     canonical decomposition of two code points whose result is not Full_Composition_Exclusion
+//     (DerivedNormalizationProps.txt), by its first code point and then its second.
+
+val folder = FilePath("tests/remote/ucd-17.0.0")
+
+fun fieldsOf(file : FilePath) : List<List<string>> {
+  val out : List<List<string>> = []
+  for (line in file.readLines()) {
+    val hash = line.indexOf('#')
+    val data = (hash >= 0 ? line[..<hash] : line).trim()
+    if (data.isEmpty()) { continue }
+    out.add(data.split(';').map { it.trim() })
+  }
+  return out
+}
+
+val excluded : Set<int> = Set()
+for (f in fieldsOf(folder.resolve("DerivedNormalizationProps.txt"))) {
+  if (f.size >= 2 and f[1] == "Full_Composition_Exclusion") {
+    val dots = f[0].indexOf("..")
+    val first = (dots < 0 ? f[0] : f[0][..<dots]).toInt(16)
+    val last = dots < 0 ? first : f[0][(dots + 2)..].toInt(16)
+    for (c in first .. last) { excluded.add(c) }
+  }
+}
+
+val classes : List<List<int>> = []
+val decompositions : List<List<int>> = []
+val chars : List<int> = []
+val compositions : List<List<int>> = []
+for (f in fieldsOf(folder.resolve("UnicodeData.txt"))) {
+  val c = f[0].toInt(16)
+  val ccc = f[3].toInt()
+  if (ccc != 0) { classes.add([c, ccc]) }
+  if (f[5] == "") { continue }
+  var mapping = f[5]
+  var compat = 0
+  if (mapping.startsWith("<")) {
+    compat = 1
+    mapping = mapping[(mapping.indexOf('>') + 1)..].trim()
+  }
+  val parts = mapping.split(' ').filter { it != "" }.map { it.toInt(16) }
+  decompositions.add([c, compat, chars.size, parts.size])
+  chars.addAll(parts)
+  if (compat == 0 and parts.size == 2 and c !in excluded) { compositions.add([parts[0], parts[1], c]) }
+}
+compositions.sortBy { it[0] * 0x110000 + it[1] }
+
+val sb = StringBuilder()
+fun line(text : string) { sb.append(text + "\n") }
+fun rows(items : List<string>, perLine : int) {
+  var k = 0
+  while (k < items.size) {
+    val end = k + perLine < items.size ? k + perLine : items.size
+    line("    " + items[k..<end].join(", ") + ",")
+    k = end
+  }
+}
+fun hex(n : int) : string => "0x${n.toString(16).upper()}"
+
+line("// The data of Unicode normalization (UAX #15) for string.normalize: combining classes,")
+line("// decomposition mappings and primary composites. Unicode 17.0.0, made by tools/unicode/make_norm.ww")
+line("// from the Unicode Character Database. Do not edit.")
+line("")
+line("namespace unicode_norm {")
+line("")
+line("struct Class { uint32_t c; uint8_t ccc; };")
+line("const Class kNormClass[] = {")
+rows(classes.map { "{${hex(it[0])}, ${it[1]}}" }, 8)
+line("};")
+line("")
+line("struct Decomposition { uint32_t c; uint8_t compat; uint16_t first; uint8_t count; };")
+line("const Decomposition kNormDecomposition[] = {")
+rows(decompositions.map { "{${hex(it[0])}, ${it[1]}, ${it[2]}, ${it[3]}}" }, 5)
+line("};")
+line("")
+line("const uint32_t kNormChars[] = {")
+rows(chars.map { hex(it) }, 10)
+line("};")
+line("")
+line("struct Composition { uint32_t first, second, composite; };")
+line("const Composition kNormComposition[] = {")
+rows(compositions.map { "{${hex(it[0])}, ${hex(it[1])}, ${hex(it[2])}}" }, 4)
+line("};")
+line("")
+line("}  // namespace unicode_norm")
+FilePath("src/unicode_norm.inc").writeText(sb.toString())
+println("${classes.size} classes, ${decompositions.size} decompositions (${chars.size} code points), ${compositions.size} compositions")

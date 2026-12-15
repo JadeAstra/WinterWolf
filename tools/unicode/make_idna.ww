@@ -1,0 +1,140 @@
+// Makes lib/Web/IdnaData.ww, the data of UTS #46 (IDNA compatibility processing) for Web's Idna,
+// from Unicode's own files (tests/remote/idna-17.0.0/IdnaMappingTable.txt and, in
+// tests/remote/ucd-17.0.0, UnicodeData.txt and ArabicShaping.txt; under Unicode's license,
+// tests/remote/LICENSE-Unicode.txt; downloaded by tools/tests/fetch.ww, not kept in the
+// repository). From the repository's top:
+//
+//   ww tools/unicode/make_idna.ww
+//
+// What it holds, each a frozen list of numbers:
+//   __idnaRuns: IdnaMappingTable.txt's ranges, each where it starts times 8 plus its status
+//     (0 valid, 1 ignored, 2 mapped, 3 deviation, 4 disallowed), in order.
+//   __idnaMapAt: for each run, where its mapping starts in __idnaMap (-1 for none).
+//   __idnaMap: the mappings, each its length then its code points.
+//   __idnaBidi: the runs of one Bidi_Class (UnicodeData.txt), each where it starts times 16 plus
+//     the class: 0 another, 1 L, 2 R, 3 AL, 4 AN, 5 EN, 6 ES, 7 CS, 8 ET, 9 ON, 10 BN, 11 NSM.
+//   __idnaJoining: the runs of one Joining_Type (ArabicShaping.txt; one not listed is T where its
+//     category is Mn, Me or Cf, else U), each where it starts times 8 plus the type: 0 U, 1 L,
+//     2 D, 3 R, 4 T, 5 C.
+//   __idnaVirama: the code points whose canonical combining class is Virama (9).
+
+val ucd = FilePath("tests/remote/ucd-17.0.0")
+val idna = FilePath("tests/remote/idna-17.0.0")
+
+fun fieldsOf(file : FilePath) : List<List<string>> {
+  val out : List<List<string>> = []
+  for (line in file.readLines()) {
+    val hash = line.indexOf('#')
+    val data = (hash >= 0 ? line[..<hash] : line).trim()
+    if (data.isEmpty()) { continue }
+    out.add(data.split(';').map { it.trim() })
+  }
+  return out
+}
+
+fun rangeOf(text : string) : Pair<int, int> {
+  val dots = text.indexOf("..")
+  if (dots < 0) {
+    val c = text.toInt(16)
+    return Pair(c, c)
+  }
+  return Pair(text[..<dots].toInt(16), text[(dots + 2)..].toInt(16))
+}
+
+val statuses = ["valid", "ignored", "mapped", "deviation", "disallowed"]
+val runs : List<int> = []
+val mapAt : List<int> = []
+val map : List<int> = []
+var next = 0
+for (f in fieldsOf(idna.resolve("IdnaMappingTable.txt"))) {
+  val r = rangeOf(f[0])
+  if (r.first != next) { throw IllegalStateException("a gap before ${f[0]}") }
+  next = r.second + 1
+  val status = statuses.indexOf(f[1])
+  if (status < 0) { throw IllegalStateException("unknown status ${f[1]} at ${f[0]}") }
+  var at = -1
+  if (f.size > 2 and f[2] != "" and (status == 2 or status == 3)) {
+    val cps = f[2].split(' ').filter { it != "" }.map { it.toInt(16) }
+    at = map.size
+    map.add(cps.size)
+    map.addAll(cps)
+  } else if (status == 3) {
+    // A deviation mapped to nothing (U+200C, U+200D) under transitional processing.
+    at = map.size
+    map.add(0)
+  }
+  // Ranges of one status and one mapping that follow each other become one run.
+  if (!runs.isEmpty() and runs[runs.size - 1] % 8 == status and at == -1 and mapAt[mapAt.size - 1] == -1) { continue }
+  runs.add(r.first * 8 + status)
+  mapAt.add(at)
+}
+if (next != 0x110000) { throw IllegalStateException("the table ends at ${next.toString(16)}") }
+
+// Bidi classes, combining classes and categories from UnicodeData.txt.
+val bidiNames = ["", "L", "R", "AL", "AN", "EN", "ES", "CS", "ET", "ON", "BN", "NSM"]
+val bidi : List<int> = List(0x110000) { 0 }
+val joining : List<int> = List(0x110000) { 0 }
+val virama : List<int> = []
+var rangeStart = -1
+for (f in fieldsOf(ucd.resolve("UnicodeData.txt"))) {
+  val c = f[0].toInt(16)
+  if (f[1].endsWith(", First>")) {
+    rangeStart = c
+    continue
+  }
+  val from = f[1].endsWith(", Last>") ? rangeStart : c
+  val b = bidiNames.indexOf(f[4])
+  val t = f[2] == "Mn" or f[2] == "Me" or f[2] == "Cf" ? 4 : 0
+  for (k in from .. c) {
+    bidi[k] = b < 0 ? 0 : b
+    joining[k] = t
+  }
+  if (f[3] == "9") { virama.add(c) }
+}
+val joiningNames = ["U", "L", "D", "R", "T", "C"]
+for (f in fieldsOf(ucd.resolve("ArabicShaping.txt"))) {
+  val t = joiningNames.indexOf(f[2])
+  if (t < 0) { throw IllegalStateException("unknown joining type ${f[2]}") }
+  joining[f[0].toInt(16)] = t
+}
+fun runsOf(values : List<int>, shift : int) : List<int> {
+  val out : List<int> = []
+  var previous = -1
+  for (c in 0 ..< 0x110000) {
+    if (values[c] != previous) {
+      out.add(c * shift + values[c])
+      previous = values[c]
+    }
+  }
+  return out
+}
+val bidiRuns = runsOf(bidi, 16)
+val joiningRuns = runsOf(joining, 8)
+
+val sb = StringBuilder()
+fun line(text : string) { sb.append(text + "\n") }
+fun list(name : string, comment : string, values : List<int>) {
+  line("// $comment")
+  line("internal lazy val $name : frozen List<int> = [")
+  var k = 0
+  while (k < values.size) {
+    val end = k + 14 < values.size ? k + 14 : values.size
+    line("  " + values[k..<end].map { "$it" }.join(", ") + (end < values.size ? "," : ""))
+    k = end
+  }
+  line("].frozen()")
+  line("")
+}
+line("// The data of UTS #46 (IDNA compatibility processing) for Idna.ww: IdnaMappingTable.txt's")
+line("// statuses and mappings, and the Bidi_Class, Joining_Type and Virama code points its checks ask")
+line("// about. Unicode 17.0.0, made by tools/unicode/make_idna.ww from Unicode's files (tests/remote,")
+line("// under tests/remote/LICENSE-Unicode.txt). Do not edit.")
+line("")
+list("__idnaRuns", "Each run of IdnaMappingTable.txt: where it starts times 8 plus its status.", runs)
+list("__idnaMapAt", "Each run's mapping in __idnaMap, -1 for none.", mapAt)
+list("__idnaMap", "The mappings: each its length, then its code points.", map)
+list("__idnaBidi", "Each run of one Bidi_Class: where it starts times 16 plus the class.", bidiRuns)
+list("__idnaJoining", "Each run of one Joining_Type: where it starts times 8 plus the type.", joiningRuns)
+list("__idnaVirama", "The code points of canonical combining class Virama (9).", virama)
+FilePath("lib/Web/IdnaData.ww").writeText(sb.toString())
+println("${runs.size} runs, ${map.size} mapping numbers, ${bidiRuns.size} bidi runs, ${joiningRuns.size} joining runs, ${virama.size} viramas")

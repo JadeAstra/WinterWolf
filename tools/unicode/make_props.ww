@@ -1,0 +1,270 @@
+// Makes src/unicode_props.inc: the Unicode properties a Lykos regular expression names with
+// \p{...} (ECMA-262 22.2.2.9's tables) that ww's own tables (src/unicode_data.inc) do not carry,
+// from the Unicode Character Database in tests/remote/ucd-17.0.0 (Unicode's own files, under its
+// license, tests/remote/LICENSE-Unicode.txt; downloaded by tools/tests/fetch.ww, not kept in the
+// repository). From the repository's top:
+//
+//   ww tools/unicode/make_props.ww
+//
+// What it holds:
+//   kPropRanges: the ranges of every set, two numbers each (first, last), each set's in order.
+//   kPropSets: each set's key, where its ranges start and how many: a binary property by its
+//     name ("Alphabetic"), a script by "sc=" and its short name ("sc=Latn"), its extensions by
+//     "scx=" ("scx=Latn": the code points whose Script_Extensions hold it; for one not in
+//     ScriptExtensions.txt, its own script).
+//   kPropBinaryNames, kPropScriptNames: each name ECMA-262 takes (the canonical one and the
+//     aliases of PropertyAliases.txt and PropertyValueAliases.txt) and the key it names.
+//   kPropStrings: the properties of strings (with the v flag): each one's single code points as
+//     ranges in kPropRanges, and its strings in kPropStringChars, each its length then its code
+//     points (emoji-sequences.txt and emoji-zwj-sequences.txt; RGI_Emoji is all of them).
+
+val folder = FilePath("tests/remote/ucd-17.0.0")
+
+// The binary properties ECMA-262 names (its table of them), and the files that give them.
+val binaryNames = ["ASCII", "ASCII_Hex_Digit", "Alphabetic", "Any", "Assigned", "Bidi_Control", "Bidi_Mirrored",
+  "Case_Ignorable", "Cased", "Changes_When_Casefolded", "Changes_When_Casemapped", "Changes_When_Lowercased",
+  "Changes_When_NFKC_Casefolded", "Changes_When_Titlecased", "Changes_When_Uppercased", "Dash",
+  "Default_Ignorable_Code_Point", "Deprecated", "Diacritic", "Emoji", "Emoji_Component", "Emoji_Modifier",
+  "Emoji_Modifier_Base", "Emoji_Presentation", "Extended_Pictographic", "Extender", "Grapheme_Base",
+  "Grapheme_Extend", "Hex_Digit", "IDS_Binary_Operator", "IDS_Trinary_Operator", "ID_Continue", "ID_Start",
+  "Ideographic", "Join_Control", "Logical_Order_Exception", "Lowercase", "Math", "Noncharacter_Code_Point",
+  "Pattern_Syntax", "Pattern_White_Space", "Quotation_Mark", "Radical", "Regional_Indicator", "Sentence_Terminal",
+  "Soft_Dotted", "Terminal_Punctuation", "Unified_Ideograph", "Uppercase", "Variation_Selector", "White_Space",
+  "XID_Continue", "XID_Start"]
+val stringNames = ["Basic_Emoji", "Emoji_Keycap_Sequence", "RGI_Emoji_Modifier_Sequence", "RGI_Emoji_Flag_Sequence",
+  "RGI_Emoji_Tag_Sequence", "RGI_Emoji_ZWJ_Sequence", "RGI_Emoji"]
+
+// The data lines of a file: comments and blank lines left out, fields trimmed.
+fun fieldsOf(file : FilePath) : List<List<string>> {
+  val out : List<List<string>> = []
+  for (line in file.readLines()) {
+    val hash = line.indexOf('#')
+    val data = (hash >= 0 ? line[..<hash] : line).trim()
+    if (data.isEmpty()) { continue }
+    out.add(data.split(';').map { it.trim() })
+  }
+  return out
+}
+
+// "0041" or "0041..005A": the first and last code point.
+fun rangeOf(text : string) : Pair<int, int> {
+  val dots = text.indexOf("..")
+  if (dots < 0) {
+    val c = text.toInt(16)
+    return Pair(c, c)
+  }
+  return Pair(text[..<dots].toInt(16), text[(dots + 2)..].toInt(16))
+}
+
+// A set's ranges in order, those that touch or overlap made one.
+fun normal(ranges : List<Pair<int, int>>) : List<Pair<int, int>> {
+  val sorted = ranges.sortedBy { it.first }
+  val out : List<Pair<int, int>> = []
+  for (r in sorted) {
+    if (!out.isEmpty() and r.first <= out[out.size - 1].second + 1) {
+      val last = out[out.size - 1]
+      out[out.size - 1] = Pair(last.first, r.second > last.second ? r.second : last.second)
+    } else {
+      out.add(r)
+    }
+  }
+  return out
+}
+
+// What of `a` is not in `b` (both normal).
+fun without(a : List<Pair<int, int>>, b : List<Pair<int, int>>) : List<Pair<int, int>> {
+  val out : List<Pair<int, int>> = []
+  var j = 0
+  for (r in a) {
+    var lo = r.first
+    val hi = r.second
+    while (j < b.size and b[j].second < lo) { j += 1 }
+    var k = j
+    while (k < b.size and b[k].first <= hi and lo <= hi) {
+      if (b[k].first > lo) { out.add(Pair(lo, b[k].first - 1)) }
+      lo = b[k].second + 1
+      k += 1
+    }
+    if (lo <= hi) { out.add(Pair(lo, hi)) }
+  }
+  return out
+}
+
+val sets : Map<string, List<Pair<int, int>>> = {:}
+fun addTo(key : string, r : Pair<int, int>) {
+  if (key !in sets.keys) { sets[key] = [] }
+  sets[key]!!.add(r)
+}
+
+// The binary properties of PropList.txt, DerivedCoreProperties.txt, DerivedNormalizationProps.txt
+// (Changes_When_NFKC_Casefolded) and emoji-data.txt.
+for (file in [folder.resolve("PropList.txt"), folder.resolve("DerivedCoreProperties.txt"),
+              folder.resolve("DerivedNormalizationProps.txt"), folder.resolve("emoji/emoji-data.txt")]) {
+  for (f in fieldsOf(file)) {
+    if (f.size == 2 and f[1] in binaryNames) { addTo(f[1], rangeOf(f[0])) }
+  }
+}
+// From UnicodeData.txt: Bidi_Mirrored (its tenth field), and Assigned (what has a line, a range by
+// its First and Last lines).
+var rangeStart = -1
+for (f in fieldsOf(folder.resolve("UnicodeData.txt"))) {
+  val c = f[0].toInt(16)
+  if (f[1].endsWith(", First>")) {
+    rangeStart = c
+    continue
+  }
+  val from = f[1].endsWith(", Last>") ? rangeStart : c
+  addTo("Assigned", Pair(from, c))
+  if (f[9] == "Y") { addTo("Bidi_Mirrored", Pair(from, c)) }
+}
+addTo("Any", Pair(0, 0x10FFFF))
+addTo("ASCII", Pair(0, 0x7F))
+for (name in binaryNames) {
+  if (name !in sets.keys) { throw IllegalStateException("no code points for $name") }
+}
+
+// Scripts: Scripts.txt by long names, ScriptExtensions.txt by short ones; PropertyValueAliases.txt
+// gives both, and the other names ECMA-262 takes for each.
+val shortOf : Map<string, string> = {:}
+val scriptNames : List<Pair<string, string>> = []
+val binaryAliases : List<Pair<string, string>> = []
+for (f in fieldsOf(folder.resolve("PropertyValueAliases.txt"))) {
+  if (f[0] != "sc") { continue }
+  for (k in 1 ..< f.size) {
+    shortOf[f[k]] = f[1]
+    scriptNames.add(Pair(f[k], f[1]))
+  }
+}
+for (f in fieldsOf(folder.resolve("PropertyAliases.txt"))) {
+  if (f.size >= 2 and f[1] in binaryNames) {
+    for (k in 0 ..< f.size) { binaryAliases.add(Pair(f[k], f[1])) }
+  }
+}
+for (name in ["Any", "ASCII", "Assigned"]) { binaryAliases.add(Pair(name, name)) }
+val listed : List<Pair<int, int>> = []
+for (f in fieldsOf(folder.resolve("Scripts.txt"))) {
+  val code = shortOf[f[1]] ?: throw IllegalStateException("unknown script ${f[1]}")
+  addTo("sc=$code", rangeOf(f[0]))
+  listed.add(rangeOf(f[0]))
+}
+// What Scripts.txt leaves out is Unknown (Zzzz).
+for (r in without([Pair(0, 0x10FFFF)], normal(listed))) { addTo("sc=Zzzz", r) }
+val explicit : List<Pair<int, int>> = []
+val extensions : Map<string, List<Pair<int, int>>> = {:}
+for (f in fieldsOf(folder.resolve("ScriptExtensions.txt"))) {
+  val r = rangeOf(f[0])
+  explicit.add(r)
+  for (code in f[1].split(' ').filter { it != "" }) {
+    if (code !in extensions.keys) { extensions[code] = [] }
+    extensions[code]!!.add(r)
+  }
+}
+val explicitNormal = normal(explicit)
+for (code in shortOf.values.toSet().toList().sorted()) {
+  val own = normal(sets["sc=$code"] ?: [])
+  val scx = without(own, explicitNormal) + (extensions[code] ?: [])
+  if (!scx.isEmpty()) { sets["scx=$code"] = normal(scx) }
+  if (own.isEmpty()) { sets.remove("sc=$code") }
+}
+
+// The properties of strings: emoji-sequences.txt's types, emoji-zwj-sequences.txt's one.
+val singles : Map<string, List<Pair<int, int>>> = {:}
+val strings : Map<string, List<List<int>>> = {:}
+for (name in stringNames) {
+  singles[name] = []
+  strings[name] = []
+}
+for (file in [folder.resolve("emoji/emoji-sequences.txt"), folder.resolve("emoji/emoji-zwj-sequences.txt")]) {
+  for (f in fieldsOf(file)) {
+    val type = f[1]
+    if (type !in stringNames) { throw IllegalStateException("unknown type $type") }
+    for (name in [type, "RGI_Emoji"]) {
+      if (f[0].contains(' ')) {
+        strings[name]!!.add(f[0].split(' ').filter { it != "" }.map { it.toInt(16) })
+      } else {
+        singles[name]!!.add(rangeOf(f[0]))
+      }
+    }
+  }
+}
+
+// Written out.
+val ranges : List<int> = []
+val sb = StringBuilder()
+fun line(text : string) { sb.append(text + "\n") }
+fun numbers(values : List<int>, perLine : int) {
+  var k = 0
+  while (k < values.size) {
+    val end = k + perLine < values.size ? k + perLine : values.size
+    line("    " + values[k..<end].map { "0x${it.toString(16).upper()}" }.join(", ") + ",")
+    k = end
+  }
+}
+val setRows : List<string> = []
+for (key in sets.keys.toList().sorted()) {
+  val n = normal(sets[key]!!)
+  setRows.add("{\"$key\", ${ranges.size / 2}, ${n.size}}")
+  for (r in n) {
+    ranges.add(r.first)
+    ranges.add(r.second)
+  }
+}
+val stringRows : List<string> = []
+val chars : List<int> = []
+for (name in stringNames) {
+  val n = normal(singles[name]!!)
+  val start = ranges.size / 2
+  for (r in n) {
+    ranges.add(r.first)
+    ranges.add(r.second)
+  }
+  val charsStart = chars.size
+  for (s in strings[name]!!) {
+    chars.add(s.size)
+    chars.addAll(s)
+  }
+  stringRows.add("{\"$name\", $start, ${n.size}, $charsStart, ${strings[name]!!.size}}")
+}
+
+line("// The Unicode properties a Lykos regular expression names with \\p{...} that src/unicode_data.inc")
+line("// does not carry: binary properties, scripts and their extensions, and the properties of strings.")
+line("// Unicode 17.0.0, made by tools/unicode/make_props.ww from the Unicode Character Database. Do not edit.")
+line("")
+line("namespace unicode_props {")
+line("")
+line("// Each set's ranges, first and last, in order.")
+line("const uint32_t kPropRanges[] = {")
+numbers(ranges, 10)
+line("};")
+line("")
+line("struct PropSet { const char* key; uint32_t first, count; };")
+line("const PropSet kPropSets[] = {")
+var k = 0
+while (k < setRows.size) {
+  val end = k + 4 < setRows.size ? k + 4 : setRows.size
+  line("    " + setRows[k..<end].join(", ") + ",")
+  k = end
+}
+line("};")
+line("")
+line("struct PropName { const char* name; const char* key; };")
+line("const PropName kPropBinaryNames[] = {")
+for (a in binaryAliases) { line("    {\"${a.first}\", \"${a.second}\"},") }
+line("};")
+line("const PropName kPropScriptNames[] = {")
+for (a in scriptNames) { line("    {\"${a.first}\", \"${a.second}\"},") }
+line("};")
+line("")
+line("// Each string: its length, then its code points.")
+line("const uint32_t kPropStringChars[] = {")
+numbers(chars, 12)
+line("};")
+line("")
+line("struct PropStrings { const char* name; uint32_t first, count, charsFirst, strings; };")
+line("const PropStrings kPropStrings[] = {")
+for (row in stringRows) { line("    $row,") }
+line("};")
+line("")
+line("}  // namespace unicode_props")
+FilePath("src/unicode_props.inc").writeText(sb.toString())
+println("${setRows.size} sets, ${ranges.size / 2} ranges, ${binaryAliases.size} binary names, ${scriptNames.size} script names, ${chars.size} string numbers")

@@ -49,3 +49,8 @@ for (const [s, b] of [["http://h/a^b|c{d}e`f"], ["http://h/?a'b\"c<d>"], ["foo:/
   show(JSON.stringify([s, b]), () => new URL(s, b).href);
 }
 show("descriptors", () => [Object.keys(URL.prototype), Object.getOwnPropertyDescriptor(URL.prototype, "href").enumerable, URL.length, URLSearchParams.length]);
+// Hosts made ASCII by UTS #46 (IdnaMappingTable, NFC, joiners, bidi, Punycode). (Node 26 takes
+// xn--a.com and xn--ab-.com, which UTS #46 refuses: Lykos refuses them, as the URL Standard does.)
+for (const s of ["http://Faß.DE/", "http://ＡＢＣ。com/", "http://a­b.com/", "http://ﬁ.com/", "http://①.com/", "http://a‍b.com/", "http://क्‍.com/", "http://ب‌ب.com/", "http://a‌b.com/", "http://xn--bcher-KVA.example/", "http://אב.com/", "http://א1.com/", "http://1א.com/", "http://a.א.com/", "http://́a.com/", "http://ä.com/", "http://ab--c.com/", "http://-a-.com/", "http://\u{1F600}.com/", "http://a⒈.com/", "http://�.com/", "http://\u0080.com/"]) {
+  show(JSON.stringify(s), () => new URL(s).host);
+}

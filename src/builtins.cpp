@@ -1022,6 +1022,23 @@ void registerStringMethods(VM& vm) {
         return vm.str(changeCase(asString(self)->utf8(), false));
     });
 
+    // Unicode normalization (UAX #15): "NFC", "NFD", "NFKC" or "NFKD".
+    vm.defineMethod(T, "normalize", 0, 1, [](VM& vm, Value self, int argc, Value* args) -> Value {
+        const std::string form = argc > 0 ? vm.toStr(args[0], "normal form") : std::string("NFC");
+        if (form != "NFC" && form != "NFD" && form != "NFKC" && form != "NFKD")
+            throw vm.runtimeError(Thrown::IllegalArgumentException, "the normal form is NFC, NFD, NFKC or NFKD, not '" + form + "'");
+        const std::string& text = asString(self)->utf8();
+        const std::string out = unicode::normalize(text, form == "NFC" || form == "NFKC", form == "NFKC" || form == "NFKD");
+        return out == text ? self : vm.str(out);
+    });
+
+    // In CLDR's root collation order (UTS #10), as ICU's root collator compares; a lone surrogate
+    // kept in the text counts as the surrogate it keeps.
+    vm.defineMethod(T, "compareCollated", 1, 1, [](VM& vm, Value self, int, Value* args) -> Value {
+        const std::string other = vm.toStr(args[0], "other");
+        return Value::integer(unicode::compareCollated(asString(self)->utf8(), other, kKeptSurrogateBase));
+    });
+
     vm.defineMethod(T, "trim", 0, -1, [](VM& vm, Value self, int argc, Value* args) -> Value { return trimText(vm, self, argc, args, true, true, "trim"); });
 
     // For text written over several lines in the source: trimIndent takes away the indentation
