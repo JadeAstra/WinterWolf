@@ -638,6 +638,7 @@
 {"utf16.fromUnits", SandboxClass::Harmless, ""},
 {"utf16.index", SandboxClass::Harmless, ""},
 {"utf16.join", SandboxClass::Harmless, ""},
+{"utf16.keptChar", SandboxClass::Harmless, ""},
 {"utf16.position", SandboxClass::Harmless, ""},
 {"utf16.size", SandboxClass::Harmless, ""},
 {"utf16.slice", SandboxClass::Harmless, ""},

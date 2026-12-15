@@ -5,11 +5,11 @@
 // The pattern comes as code points with a surrogate as its own value (U+D800 to U+DFFF), and,
 // without u or v, a character past U+FFFF as its two surrogates: what ECMAScript reads a pattern
 // as. A surrogate in the nodes is kept as a string keeps a lone one (kKeptSurrogateBase in
-// value.h, U+10F800 on), and the text is matched in the same form: without u or v each character
+// value.h, 0x110000 on), and the text is matched in the same form: without u or v each character
 // past U+FFFF as its two surrogates, so that a position is a UTF-16 one (regex_api.cpp's
 // findEcma does that). The words of each error are V8's.
 
-    static constexpr uint32_t kKeptBase = 0x10F800;  // value.h's kKeptSurrogateBase
+    static constexpr uint32_t kKeptBase = kKeptSurrogateBase;  // value.h's
 
     int eGroups_ = 0;                 // capturing groups in the whole pattern
     bool eNamed_ = false;             // whether it has a named group anywhere

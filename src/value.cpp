@@ -667,8 +667,9 @@ uint32_t decodeUtf8(std::string_view text, size_t& i) {
         }
         c = (c << 6) | (next & 0x3F);
     }
-    // Too long a spelling, a surrogate, or past the last character.
-    if ((size == 3 && c < 0x800) || (size == 4 && c < 0x10000) || (c >= 0xD800 && c <= 0xDFFF) || c > 0x10FFFF) {
+    // Too long a spelling, a surrogate, or past the last character but for those that keep a lone
+    // surrogate (kKeptSurrogateBase).
+    if ((size == 3 && c < 0x800) || (size == 4 && c < 0x10000) || (c >= 0xD800 && c <= 0xDFFF) || (c > 0x10FFFF && !isKeptSurrogate(c))) {
         i++;
         return 0xFFFD;
     }

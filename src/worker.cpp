@@ -443,7 +443,7 @@ Value decode(VM& vm, Reader& in) {
         case kFloat: return Value::number(in.raw<double>());
         case kChar: {
             const int64_t c = in.raw<int64_t>();
-            if (!isCharacter(c)) throw std::runtime_error("a char in a message that is not a character");
+            if (!isCharacterOrKept(c)) throw std::runtime_error("a char in a message that is not a character");
             return Value::character(static_cast<uint32_t>(c));
         }
         case kByte: return Value::byte(static_cast<uint8_t>(in.raw<int64_t>()));

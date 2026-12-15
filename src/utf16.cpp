@@ -1,6 +1,6 @@
 // A string's UTF-16 positions, as JavaScript and Java count them (for Lykos, and for anything
 // that talks to them): a character past U+FFFF is two units, a pair of surrogates; one that
-// keeps a lone surrogate (src/std/string.ww, U+10F800 and up) is one, that surrogate. A string
+// keeps a lone surrogate (src/std/string.ww, 0x110000 and up) is one, that surrogate. A string
 // held at one or two bytes a character has nothing past U+FFFF, so its UTF-16 positions are its
 // characters' and every answer is there at once; for one at four, a few strings at a time keep
 // an index of where each 64th character starts (VM::utf16Indexes_), made at the first question.
@@ -14,7 +14,7 @@ namespace {
 constexpr uint32_t kKeptBase = kKeptSurrogateBase;
 constexpr size_t kBlock = 64;
 
-bool isKept(uint32_t c) { return c >= kKeptBase; }
+bool isKept(uint32_t c) { return isKeptSurrogate(c); }
 size_t unitsOf(uint32_t c) { return c >= 0x10000 && !isKept(c) ? 2 : 1; }
 
 // The unit a character gives at its first (or, past U+FFFF, its second) place.
@@ -101,6 +101,14 @@ void define(VM& vm, ObjClass* on, const char* name, int minArgs, int maxArgs, Na
 void registerUtf16(VM& vm) {
     ObjClass* utf16 = vm.alloc<ObjClass>(vm.intern("utf16"));
     vm.defineGlobal("__utf16", Value::object(utf16));
+
+    // The character keeping lone surrogate `surrogate` (charKeepingSurrogate).
+    define(vm, utf16, "keptChar", 1, 1, [](VM& vm, int, Value* args) -> Value {
+        const int64_t unit = vm.toInt(args[0], "surrogate");
+        if (unit < 0xD800 || unit > 0xDFFF)
+            throw vm.runtimeError(Thrown::IllegalArgumentException, std::to_string(unit) + " is not a surrogate: they are 55296 to 57343");
+        return Value::character(kKeptBase + static_cast<uint32_t>(unit) - 0xD800);
+    });
 
     define(vm, utf16, "size", 1, 1, [](VM& vm, int, Value* args) -> Value {
         return Value::integer(static_cast<int64_t>(utf16Size(vm, textOf(vm, args[0]))));

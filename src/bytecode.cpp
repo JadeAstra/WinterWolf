@@ -2058,7 +2058,7 @@ struct Reader {
                 }
                 case TagChar: {
                     const uint64_t c = u64();
-                    if (!isCharacter(static_cast<int64_t>(c))) corrupt();
+                    if (!isCharacterOrKept(static_cast<int64_t>(c))) corrupt();
                     f->constants.push_back(Value::character(static_cast<uint32_t>(c)));
                     break;
                 }

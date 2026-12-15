@@ -53,6 +53,7 @@ bool isEcmaWordUI(uint32_t c) { return isAsciiWord(c) || c == 0x017F || c == 0x2
 
 // Whether `c` is in set `set` of kPropSets.
 bool inPropSet(int set, uint32_t c) {
+    if (isKeptSurrogate(c)) c = c - kKeptSurrogateBase + 0xD800;  // a lone surrogate kept: that surrogate
     const unicode_props::PropSet& s = unicode_props::kPropSets[set];
     const uint32_t* r = unicode_props::kPropRanges + 2 * static_cast<size_t>(s.first);
     size_t lo = 0, hi = s.count;

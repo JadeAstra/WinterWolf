@@ -335,9 +335,15 @@ extern thread_local KeyMethods* keyMethods;
 // How many characters (Unicode code points) a piece of UTF-8 text holds.
 size_t countCharacters(std::string_view s);
 // A lone UTF-16 surrogate (U+D800 to U+DFFF), which a string cannot hold, is kept as the character
-// this many past it, U+10F800 to U+10FFFF (src/std/string.ww's charKeepingSurrogate), and given
-// back as the surrogate wherever text leaves as UTF-16 (charset.cpp, utf16.cpp).
-constexpr uint32_t kKeptSurrogateBase = 0x10F800;
+// this many past it, 0x110000 to 0x1107FF: past Unicode, so no real character is taken for one
+// (src/std/string.ww's charKeepingSurrogate). In a string's UTF-8 it is the four bytes F4 90 80 80
+// to F4 90 9F BF, which no UTF-8 from outside holds (read from outside, they are that surrogate
+// too); it is given back as the surrogate wherever text leaves as UTF-16 (charset.cpp, utf16.cpp).
+// (Until 0.9.50310 the range was U+10F800 to U+10FFFF, so a real character there was one.)
+constexpr uint32_t kKeptSurrogateBase = 0x110000;
+constexpr uint32_t kKeptSurrogateEnd = kKeptSurrogateBase + 0x800;  // one past the last
+// Whether `c` is a character keeping a lone surrogate.
+constexpr bool isKeptSurrogate(uint32_t c) { return c >= kKeptSurrogateBase && c < kKeptSurrogateEnd; }
 // UTF-8 as UTF-16 units and back, a lone surrogate kept both ways (value.cpp).
 std::u16string utf16Keeping(std::string_view utf8);
 std::string utf8Keeping(const char16_t* units, size_t count);
@@ -533,6 +539,9 @@ std::string quoteString(std::string_view s);
 std::string quoteCharacter(uint32_t c);
 // Whether `c` is a character: a code point that is not a surrogate's (D25).
 inline bool isCharacter(int64_t c) { return c >= 0 && c <= 0x10FFFF && !(c >= 0xD800 && c <= 0xDFFF); }
+// The same, or one keeping a lone surrogate: what a char may hold (a constant kept compiled, a
+// worker's message).
+inline bool isCharacterOrKept(int64_t c) { return isCharacter(c) || (c >= kKeptSurrogateBase && c < kKeptSurrogateEnd); }
 
 // How many times a key has gone into or out of any Table (2026-11-15): a class's members, its
 // extends, the functions added to a type from outside. What was found not to be a member stays

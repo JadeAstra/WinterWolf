@@ -28,7 +28,8 @@ struct UnicodeSpecial {
 #include "unicode_data.inc"
 
 const UnicodeRecord& recordOf(uint32_t c) {
-    if (c > 0x10FFFF) c = 0x10FFFF;  // nothing past Unicode is assigned (U+10FFFF is not)
+    if (isKeptSurrogate(c)) c = c - kKeptSurrogateBase + 0xD800;  // a lone surrogate kept: a surrogate (Cs)
+    else if (c > 0x10FFFF) c = 0x10FFFF;  // nothing past Unicode is assigned (U+10FFFF is not)
     return kUnicodeRecord[kUnicodeEntry[static_cast<size_t>(kUnicodeBlock[c >> 7]) * 128 + (c & 127)]];
 }
 
