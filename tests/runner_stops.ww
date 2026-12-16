@@ -1,0 +1,53 @@
+// The runner stops at the first failure and runs the quickest checks first (the user, 2026-12-15:
+// "lets order the tests by speed and stop at the first fail so we're not redoing long tests"): a
+// check that fails ends the ones still running and begins no more; --keep-going runs them all; and
+// a run starts with the checks never timed, then the quickest by what each last took.
+// from source only: it starts the runner next to this file
+
+val ww = Process.currentCommand()[0]
+val tests = FilePath(Process.currentCommand()[1]).absolute.parent!!
+val runner = FilePath(tests, "runner/run.ww").text
+val dir = FilePath.createTempDirectory("ww-runner-stops")
+val checks = FilePath(dir, "t")
+checks.mkdir()
+// Their lines of what they print in two pieces, so that this file is not read as having them.
+val expects = "// exp" + "ect: "
+FilePath(checks, "quick.ww").writeText("println(\"quick\")   ${expects}quick\n")
+FilePath(checks, "late.ww").writeText("Thread.sleep(2.seconds)\nprintln(1 + 1)   ${expects}3\n")
+FilePath(checks, "long.ww").writeText("Thread.sleep(60.seconds)\nprintln(\"long\")   ${expects}long\n")
+val times = FilePath(dir, "times.json")
+fun run(extra : List<string>) : ProcessResult => Process.run([ww, runner, "--console", "--tests", checks.text, "--ways", "script", "--no-hold", "--only", "quick.ww,late.ww,long.ww",
+                                                              "--times", times.text] + extra, directory = dir)
+
+// Nothing timed yet: by name. late.ww and long.ww begin together; late.ww fails, long.ww is ended
+// and quick.ww never begun.
+val live = FilePath(dir, "live.txt")
+val from = clock()
+val first = run(["--parallel", "2", "--live", live.text])
+println(first.exitCode, first.output.trim().lines().takeLast(2), clock() - from < 40.0)
+// expect: 1 ["stopped at the first failure (--keep-going runs every check)", "0 passed, 1 failed, 2 not run"] true
+println(live.readLines().map { it.split(":")[0] })
+// expect: ["START plain", "FAIL plain late.ww [script]", "STOPPED plain at the first failure, late.ww", "ALONE plain late.ww", "END plain"]
+// Only what ran to its end is timed.
+println(((Json.read(times.readText()) as Map<string, any?>)["plain"] as Map<string, any?>).keys)   // expect: {"late.ww"}
+
+// The order each began in, from the events file.
+fun begun(events : FilePath) : List<string> {
+  val names : List<string> = []
+  for (line in events.readLines()) {
+    val e = Json.read(line) as Map<string, any?>
+    val name = e["name"] as string
+    if (e["status"] == "running" and name !in names) { names.add(name) }
+  }
+  return names
+}
+// --keep-going: all three, one at a time, those never timed first (by name), then late.ww.
+FilePath(checks, "long.ww").writeText("Thread.sleep(3.seconds)\nprintln(\"long\")   ${expects}long\n")
+val events = FilePath(dir, "events.txt")
+val second = run(["--keep-going", "--events", events.text])
+println(second.exitCode, second.output.trim().lines().last(), begun(events))   // expect: 1 2 passed, 1 failed ["long.ww", "quick.ww", "late.ww"]
+// All timed now: the quickest first.
+events.delete()
+val third = run(["--keep-going", "--events", events.text])
+println(third.exitCode, begun(events))   // expect: 1 ["quick.ww", "late.ww", "long.ww"]
+dir.deleteRecursively()

@@ -21,6 +21,12 @@
 //   --time-limit <s>      seconds a run may take (120; 600 under gc-stress; 2400 for that with the
 //                         sanitizer's build)
 //   --only <a,b>          only the checks with these names (the window: run at once)
+//   --keep-going          every check run whatever fails. Otherwise the checks run quickest first,
+//                         by what each took when it last ran on this computer (kept in
+//                         %LOCALAPPDATA%\WinterWolf\test-times, ~/.local/share elsewhere),
+//                         and the run stops at the first failure: the checks running ended, none
+//                         begun after, the failed one run again alone, no stress setting after it
+//   --times <file>        where the checks' times are kept, in place of the one above
 //   --full                under gc-stress, the tests at full length (for milestones); without it
 //                         they run quick, given WW_TEST_QUICK=1, repeating less of their work
 //   --keep                the folder the checks ran in left, its path printed: the budgets'
@@ -143,6 +149,8 @@ var report : FilePath? = null
 var closeAfter = 10
 var keep = false
 var full = false
+var keepGoing = false
+var timesFile : FilePath? = null
 var live : FilePath? = null
 var memory = 8
 var gcParallel = 0
@@ -198,6 +206,8 @@ while (i < arguments.size) {
     "--run" -> runAtOnce = true
     "--keep" -> keep = true
     "--full" -> full = true
+    "--keep-going" -> keepGoing = true
+    "--times" -> { timesFile = FilePath(value).absolute; i += 1 }
     "--report" -> { report = FilePath(value); i += 1 }
     "--live" -> { live = FilePath(value); i += 1 }
     "--close-after" -> { closeAfter = value.toIntOrNull() ?: -2; i += 1 }
@@ -657,6 +667,8 @@ fun options(s : Setting, w : List<Way>?) : Options {
   o.timeLimit = timeLimit
   o.keep = keep
   o.full = full
+  o.keepGoing = keepGoing
+  if (timesFile != null) { o.timesFile = timesFile!! }
   o.live = live
   o.remote = target
   o.noHold = noHoldAsked
@@ -673,13 +685,17 @@ fun options(s : Setting, w : List<Way>?) : Options {
   return o
 }
 
+// Whether a run stopped at its first failure: the settings after it not run.
+var halted = false
+
 // The suite on the console with one setting: true where everything passed.
 suspend fun onConsole(s : Setting, w : List<Way>?) : bool {
   val suite = Suite(options(s, w))
   val chosen = only == null ? suite.items : suite.items.filter { it.name in only!! }
   suite.run(chosen) { }
-  val (text, ok) = reportOf(chosen)
+  val (text, ok) = reportOf(chosen, suite.halted)
   println(text)
+  if (suite.halted) { halted = true }
   if (suite.kept != null) { println("kept: ${suite.kept}") }
   return ok
 }
@@ -702,6 +718,7 @@ if (console) {
     ok = onConsole(Setting.plain, ways)
     for (s in stressSettings) {
       if (s == Setting.plain) { continue }
+      if (halted) { break }
       println("== ${settingName(s)}")
       if (!onConsole(s, [Way.script])) { ok = false }
     }

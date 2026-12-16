@@ -184,6 +184,13 @@ class Options {
   // the hub writes the server's name into, and the server of a name.
   var moveFile : FilePath? = null
   var moveTo : (string) -> RemoteTarget? = { name -> null }
+  // Every check run whatever fails (--keep-going). Otherwise a run stops at its first failure: the
+  // checks still running ended, none begun after, the failed one run again alone where checks ran
+  // side by side, and no setting after it run (the user, 2026-12-15: "lets order the tests by speed
+  // and stop at the first fail so we're not redoing long tests").
+  var keepGoing = false
+  // Where each check's last time on this computer is kept (--times; a test of the runner gives its own).
+  var timesFile = FilePath(stateFolder("test-times"), "times.json")
 
   fun init(ww : FilePath, tests : FilePath) {
     this.ww = ww
@@ -221,6 +228,9 @@ class Item(val kind : Kind, val name : string, val path : FilePath?) {
   var note = ""                     // why it was passed over, or that it passed only alone
   var measured = ""                 // what it timed, for the budgets
   internal var process : Process? = null
+  // Ended by a run stopping (the user's, or at the first failure) before it had its say: what it
+  // gave from then on is not counted, and it shows as not run unless it had already failed.
+  internal var cut = false
 
   // The labels that failed.
   val failed : view List<string>
@@ -245,6 +255,11 @@ var movedThere : RemoteTarget? = null
 class Suite(val options : Options) {
   val items : view List<Item>
   private var stopping = false
+  // The run stopped at its first failure (Options.keepGoing): `halted` stays set once the run ends,
+  // for whatever runs the settings after it; `cutting` while the checks still going are ended.
+  var halted = false
+  private var cutting = false
+  private fun stoppingNow() : bool => stopping or cutting
   private var scratch : FilePath? = null
   // The folder the last run ran in, where options.keep left it.
   var kept : FilePath? = null
@@ -302,6 +317,8 @@ class Suite(val options : Options) {
   // Call it from a thread of its own where the caller has other work, a window say.
   suspend fun run(chosen : view List<Item>, onChange : (Item) -> unit) throws IOException | ExecutionException {
     stopping = false
+    halted = false
+    cutting = false
     val told = options.events
     if (told != null) {
       val shown = onChange
@@ -314,6 +331,8 @@ class Suite(val options : Options) {
     val target = options.remote ?: movedThere
     if (target != null) {
       runThere(target!!, chosen, onChange)
+      // The runner there stops at its first failure itself; the settings after this one not run.
+      if (!options.keepGoing and chosen.any { it.status == Status.failed }) { halted = true }
       return
     }
     val dir = FilePath.createTempDirectory("ww-tests")
@@ -325,6 +344,7 @@ class Suite(val options : Options) {
       item.note = ""
       item.measured = ""
       item.seconds = 0.0
+      item.cut = false
       onChange(item)
     }
     // The budgets after everything else, alone: they are times.
@@ -336,10 +356,19 @@ class Suite(val options : Options) {
     val begun : Set<string> = setOf()
     val moved : Set<string> = setOf()
     val pool = ThreadPool(Math.max(1, options.parallel), daemon = true)
-    val jobs = chosen.filter { it.kind != Kind.budgets }.map { item -> pool.submit {
+    // The quickest first, by what each took when it last ran on this computer, those never timed
+    // here before them all: a failure is found as soon as it can be, before the long checks start.
+    val times = timesKept()
+    val here = times[timesKey()] ?: {:}
+    val plain = times[settingName(Setting.plain)] ?: {:}
+    val ordered = chosen.filter { it.kind != Kind.budgets }.sortedBy { here[it.name] ?: plain[it.name] ?: -1.0 }
+    val jobs = ordered.map { item -> pool.submit {
       if (placing.useKey { item.name !in moved and begun.add(item.name) }) {
         runAndClear(item, FilePath(dir, safeName(item.name)), onChange)
-        if (item.status == Status.failed) { tell("FAIL $setting ${item.name} [${item.failed.join(", ")}]: ${firstFailure(item)}") }
+        if (item.status == Status.failed) {
+          tell("FAIL $setting ${item.name} [${item.failed.join(", ")}]: ${firstFailure(item)}")
+          if (!options.keepGoing) { halt(setting, item) }
+        }
       }
     } }
     // A move asked for (the hub's, by the move file): every check not begun, the budgets with them,
@@ -347,7 +376,7 @@ class Suite(val options : Options) {
     val ending = Atomic(false)
     val mover = thread(daemon = true) {
       val file = options.moveFile
-      while (file != null and !ending.get() and !stopping) {
+      while (file != null and !ending.get() and !stoppingNow()) {
         var name = ""
         try { if (file!!.exists()) { name = file!!.readText().trim() } } catch (e : IOException) { }
         val there = name == "" ? null : options.moveTo(name)
@@ -373,6 +402,8 @@ class Suite(val options : Options) {
     pool.close()
     ending.set(true)
     mover.get()
+    // Those ended; the one that failed may now be run again alone.
+    cutting = false
     if (options.parallel > 1) {
       for (item in chosen) {
         if (stopping or item.status != Status.failed or item.name in moved) { continue }
@@ -390,10 +421,11 @@ class Suite(val options : Options) {
       }
     }
     for (item in timed) {
-      if (item.name in moved) { continue }
+      if (item.name in moved or halted) { continue }
       runAndClear(item, FilePath(dir, safeName(item.name)), onChange)
       if (item.status == Status.failed) { tell("FAIL $setting ${item.name} [${item.failed.join(", ")}]: ${firstFailure(item)}") }
     }
+    keepTimes(chosen)
     val failedNow = chosen.count { it.status == Status.failed }
     tell("END $setting: ${chosen.count { it.status == Status.passed }} passed, $failedNow failed")
     scratch = null
@@ -422,6 +454,7 @@ class Suite(val options : Options) {
     if (options.timeLimit > 0) { arguments.addAll(["--time-limit", "${options.timeLimit}"]) }
     if (options.full) { arguments.add("--full") }
     if (options.noHold) { arguments.add("--no-hold") }
+    if (options.keepGoing) { arguments.add("--keep-going") }
     if (chosen.size < items.size) { arguments.addAll(["--only", chosen.map { it.name }.join(",")]) }
     try {
       // The server brought up to the code here first, built with the ww running this runner; one
@@ -455,7 +488,7 @@ class Suite(val options : Options) {
             onChange(item!!)
           }
         }
-      }, { -> stopping })
+      }, { -> stoppingNow() })
       // The runner there ended otherwise than with its checks run (1 is a check failed): each it
       // did not reach fails with what it said, unless the run was stopped here, when they stay
       // as they were, as a run here stopped leaves them.
@@ -512,10 +545,66 @@ class Suite(val options : Options) {
   // Stops the runs: the processes running are ended, and no more are started.
   fun stop() {
     stopping = true
+    endRunning()
+  }
+
+  // The checks running ended, each marked as cut short.
+  private fun endRunning() {
     for (item in items) {
       val p = item.process
-      if (p != null) { p.kill() }   // it and everything it started
+      if (p != null) {
+        item.cut = true
+        p.kill()   // it and everything it started
+      }
     }
+  }
+
+  // The run stopped at its first failure: the checks still running ended, none begun after.
+  private fun halt(setting : string, item : Item) {
+    val first = lock.useKey {
+      val f = !halted
+      halted = true
+      cutting = true
+      f
+    }
+    if (!first) { return }
+    tell("STOPPED $setting at the first failure, ${item.name}: the checks running ended, the rest not begun (--keep-going runs them all)")
+    endRunning()
+  }
+
+  // The key a setting's times are kept under: quick GC stress apart from full.
+  private fun timesKey() : string => settingName(options.setting) + (options.quick() ? " (quick)" : "")
+
+  // What each check took when it last ran on this computer, by setting, then by check.
+  private fun timesKept() : Map<string, Map<string, float>> {
+    val kept : Map<string, Map<string, float>> = {:}
+    try {
+      if (!options.timesFile.exists()) { return kept }
+      val read = readJson(options.timesFile.readText()) as Map<string, any?>
+      for ((setting, checks) in read) {
+        val m : Map<string, float> = {:}
+        for ((name, s) in checks as Map<string, any?>) { m[name] = (s as Number).toFloat() }
+        kept[setting] = m
+      }
+    } catch (e : Exception) { }   // none kept, or not readable: the checks in their own order
+    return kept
+  }
+
+  // The times of the checks that ran to their end added to those kept, written whole.
+  private fun keepTimes(chosen : view List<Item>) {
+    try {
+      val kept = timesKept()
+      val key = timesKey()
+      val m = kept[key] ?: {:}
+      for (item in chosen) {
+        if ((item.status == Status.passed or item.status == Status.failed) and !item.cut) { m[item.name] = Math.round(item.seconds * 100.0) / 100.0 }
+      }
+      kept[key] = m
+      options.timesFile.parent!!.mkdir()
+      val part = FilePath(options.timesFile.text + ".part")
+      part.writeText(Json.write(kept))
+      part.moveTo(options.timesFile, overwrite = true)
+    } catch (e : IOException) { }
   }
 
   private fun safeName(name : string) : string => Regex("[^A-Za-z0-9._-]").replace(name, "_")
@@ -531,7 +620,8 @@ class Suite(val options : Options) {
   }
 
   private fun runItem(item : Item, dir : FilePath, onChange : (Item) -> unit) {
-    if (stopping) { return }
+    if (stoppingNow()) { return }
+    item.cut = false
     item.results.clear()
     item.note = ""
     if (item.kind == Kind.file or item.kind == Kind.checker or item.kind == Kind.testing) {
@@ -572,11 +662,13 @@ class Suite(val options : Options) {
         Kind.budgets -> runBudgets(item, dir)
       }
     } catch (e : Exception) {
-      item.results["runner"] = "the runner failed: ${e.message}"
+      if (!item.cut) { item.results["runner"] = "the runner failed: ${e.message}" }
     }
     item.running.clear()
     item.seconds = clock() - start
-    item.status = stopping and item.results.isEmpty() ? Status.waiting : item.failed.isEmpty() ? Status.passed : Status.failed
+    // Cut short, it keeps only a failure it gave before (a file's ways count only until it was cut).
+    if (item.cut and (item.kind != Kind.file or item.failed.isEmpty())) { item.results.clear() }
+    item.status = item.failed.isNotEmpty() ? Status.failed : item.cut or (stopping and item.results.isEmpty()) ? Status.waiting : Status.passed
     onChange(item)
   }
 
@@ -585,7 +677,10 @@ class Suite(val options : Options) {
   // started.
   private fun ww(item : Item?, arguments : List<string>, dir : FilePath, cache : FilePath, input : string? = null,
                    program : FilePath? = null, extra : view Map<string, string?> = {:}) : Run throws IOException {
-    if (stopping) { return Run([], "stopped", -1, false) }
+    if (stoppingNow()) {
+      if (item != null) { item.cut = true }
+      return Run([], "stopped", -1, false)
+    }
     // Windows the tests open show without taking the focus from the window the user is in.
     val environment : Map<string, string?> = {"WW_CACHE": cache.text, "WW_QUIET_WINDOWS": "1", "WW_SANDBOX_DESKTOP": "0"}
     // The setting asked for, and none of the others, whatever this program was started with.
@@ -610,6 +705,11 @@ class Suite(val options : Options) {
     val p = Process(command, directory = dir, environment = environment, input = input != null ? inFile : Stream.discard,
                     output = out, error = err, limits = checkLimits)
     if (item != null) { item.process = p }
+    // Begun as the run stopped, after the processes running were ended: ended too.
+    if (stoppingNow()) {
+      if (item != null) { item.cut = true }
+      p.kill()
+    }
     val limit = options.limit()
     var code = p.waitFor(limit.seconds)
     var timedOut = false
@@ -711,10 +811,15 @@ class Suite(val options : Options) {
     val bytecode = FilePath(dir, "$name.wwc")
     val compileError = marker(text, "// expect compile error: ")
     fun way(w : Way, check : () -> string throws IOException) throws IOException {
-      if (w !in ways or stopping) { return }
+      if (w !in ways) { return }
+      if (stoppingNow()) {
+        item.cut = true
+        return
+      }
       item.running.add(w.name)
       onChange(item)
-      item.results[w.name] = check()
+      val said = check()
+      if (!item.cut) { item.results[w.name] = said }
       item.running.remove(w.name)
       onChange(item)
     }
@@ -736,7 +841,7 @@ class Suite(val options : Options) {
       if (wanted) { item.running.add("script"); onChange(item) }
       first = compare(ww(item, [path.text], dir, cache), expected, errorText, exitCode)
       if (wanted) {
-        item.results["script"] = first
+        if (!item.cut) { item.results["script"] = first }
         item.running.remove("script")
         onChange(item)
       }
@@ -1246,7 +1351,7 @@ class Suite(val options : Options) {
 // What a run of `items` gave, as the console prints it: each failure, `FAIL <name> [<way>]` and what
 // was wrong; the checks that passed only alone; those passed over; then `<n> passed, <m> failed`.
 // Each way a check passed is counted. And whether nothing failed.
-fun reportOf(items : view List<Item>) : Pair<string, bool> {
+fun reportOf(items : view List<Item>, halted : bool = false) : Pair<string, bool> {
   val lines : List<string> = []
   var passed = 0
   var failures = 0
@@ -1268,7 +1373,10 @@ fun reportOf(items : view List<Item>) : Pair<string, bool> {
   for (item in items) {
     if (item.measured != "") { lines.add("${item.name}:\n    " + item.measured.lines().join("\n    ")) }
   }
-  lines.add("$passed passed, $failures failed" + (skipped.isEmpty() ? "" : ", ${skipped.size} passed over"))
+  val notRun = items.count { it.status == Status.waiting }
+  // Said before the counts, which stay the last line (what a server's report is read for).
+  if (halted) { lines.add("stopped at the first failure (--keep-going runs every check)") }
+  lines.add("$passed passed, $failures failed" + (skipped.isEmpty() ? "" : ", ${skipped.size} passed over") + (notRun == 0 ? "" : ", $notRun not run"))
   return Pair(lines.join("\n"), failures == 0)
 }
 
