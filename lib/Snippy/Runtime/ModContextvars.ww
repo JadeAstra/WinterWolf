@@ -1,0 +1,228 @@
+import Snippy.Text.*
+// contextvars (written from the Library Reference's "contextvars" and PEP 567, checked against
+// CPython 3.14's answers): a ContextVar's value in the context that runs; set gives a Token that
+// puts the old value back; a Context is a mapping of the variables set in it, copied by
+// copy_context and run by run(). Each asyncio task runs in a copy of the context it was made in,
+// and the loop's callbacks in the context they were scheduled in (Async.ww). Snippy has no
+// threads: one context runs at a time.
+
+// A variable set in a context: it and its value.
+internal class __PyCvItem(val variable : PyContextVar, val value : any?)
+
+// The context that runs now; the first, empty, made when it is first asked for.
+internal var __pyCtxNow : PyContext? = null
+
+fun pyContextNow() : PyContext {
+  if (__pyCtxNow == null) { __pyCtxNow = PyContext({:}) }
+  return __pyCtxNow!!
+}
+
+// copy_context(): the context that runs, copied.
+fun pyCopyContext() : PyContext => PyContext(pyContextNow().items.toMap())
+
+// `code` run in `ctx`, the context that ran before put back after (a task's step, a callback).
+fun pyInContext(ctx : PyContext, code : () -> any?) : any? {
+  val before = __pyCtxNow
+  val wasEntered = ctx.entered
+  __pyCtxNow = ctx
+  ctx.entered = true
+  try {
+    return code()
+  } finally {
+    ctx.entered = wasEntered
+    __pyCtxNow = before
+  }
+}
+
+// The three types: of the module _contextvars, as CPython's, and none a class may be made from.
+internal fun __pyCvType(name : string, methods : view List<string>, construct : ((PyType, List<any?>, List<string>?) -> any?)?) : PyType {
+  val t = pyNativeType(name, "_contextvars", methods, construct)
+  t.cName = "_contextvars." + name
+  t.dict["__init_subclass__"] = pyLibClassMethod(name, "__init_subclass__") { cls, a ->
+    throw pyTypeError("type '_contextvars.$name' is not an acceptable base type")
+  }
+  return t
+}
+
+// ---- ContextVar ----
+
+internal lazy val __pyCvVarType : PyType = __pyCvType("ContextVar", ["get", "set", "reset", "__repr__"]) { t, args, kw ->
+  val a = PyArgs(args, kw, "ContextVar()")
+  for k in a.kw.keys {
+    if (k != "default") { throw pyTypeError("ContextVar() got an unexpected keyword argument '$k'") }
+  }
+  if (a.pos.isEmpty()) { throw pyTypeError("ContextVar() takes exactly 1 positional argument (0 given)") }
+  if (a.pos.size > 1) { throw pyTypeError("ContextVar() takes at most 1 positional argument (${a.pos.size} given)") }
+  val name = pyUnwrap(a.pos[0])
+  if (!(name is string)) { throw pyTypeError("context variable name must be a str") }
+  PyContextVar(name as string, a.get("default", pyUnbound))
+}.also { it.members = ["name"] }
+
+// A context variable: its name, and its default (pyUnbound where it has none).
+class PyContextVar(val name : string, val defaultValue : any?) : PyNative() {
+  override fun pyType() : PyType => __pyCvVarType
+  override fun attr(name : string) : any? => name == "name" ? this.name : pyUnbound
+
+  // Its value in the context that runs, or `otherwise`, or its default; a LookupError naming it.
+  fun valueOr(otherwise : any?) : any? {
+    val item = pyContextNow().items[identity()]
+    if (item != null) { return item!!.value }
+    if (otherwise !== pyUnbound) { return otherwise }
+    if (defaultValue !== pyUnbound) { return defaultValue }
+    val e = pyNewException(pyLookupErrorType, [this])
+    val err = PyError(e)
+    e.thrown = err
+    throw err
+  }
+
+  fun setValue(value : any?) : PyContextToken {
+    val ctx = pyContextNow()
+    val had = ctx.items[identity()]
+    ctx.items[identity()] = __PyCvItem(this, value)
+    return PyContextToken(ctx, this, had == null ? __pyCvMissing : had!!.value)
+  }
+
+  fun resetTo(given : any?) {
+    if (!(given is PyContextToken)) { throw pyTypeError("expected an instance of Token, got ${pyRepr(given)}") }
+    val t = given as PyContextToken
+    if (t.used) { throw pyRuntimeError("${pyRepr(t)} has already been used once") }
+    if (t.variable !== this) { throw pyValueError("${pyRepr(t)} was created by a different ContextVar") }
+    if (t.ctx !== pyContextNow()) { throw pyValueError("${pyRepr(t)} was created in a different Context") }
+    if (t.old === __pyCvMissing) {
+      t.ctx.items.remove(identity())
+    } else {
+      t.ctx.items[identity()] = __PyCvItem(this, t.old)
+    }
+    t.used = true
+  }
+
+  override fun call(method : string, a : PyArgs) : any? {
+    return when (method) {
+      "get" -> {
+        if (a.kw.isNotEmpty()) { throw pyTypeError("get() takes no keyword arguments") }
+        if (a.pos.size > 1) { throw pyTypeError("get expected at most 1 argument, got ${a.pos.size}") }
+        valueOr(a.pos.isEmpty() ? pyUnbound : a.pos[0])
+      }
+      "set" -> {
+        if (a.kw.isNotEmpty()) { throw pyTypeError("ContextVar.set() takes no keyword arguments") }
+        if (a.pos.size != 1) { throw pyTypeError("ContextVar.set() takes exactly one argument (${a.pos.size} given)") }
+        setValue(a.pos[0])
+      }
+      "reset" -> {
+        if (a.kw.isNotEmpty()) { throw pyTypeError("ContextVar.reset() takes no keyword arguments") }
+        if (a.pos.size != 1) { throw pyTypeError("ContextVar.reset() takes exactly one argument (${a.pos.size} given)") }
+        resetTo(a.pos[0])
+        null
+      }
+      "__repr__" -> "<ContextVar name=${pyRepr(name)}${defaultValue === pyUnbound ? "" : " default=" + pyRepr(defaultValue)} at ${pyHexId(this)}>"
+      else -> throw pyAttributeError("'ContextVar' object has no attribute '$method'", this, method)
+    }
+  }
+}
+
+// ---- Token ----
+
+internal lazy val __pyCvTokenType : PyType = __pyCvType("Token", ["__enter__", "__exit__", "__repr__"]) { t, args, kw ->
+  throw pyRuntimeError("Tokens can only be created by ContextVars")
+}.also {
+  it.members = ["var", "old_value"]
+  it.dict["MISSING"] = __pyCvMissing
+}
+
+// What set gave: the context and the variable it was set in, and the value it had (Token.MISSING
+// where it had none). Used once by reset, or by leaving a with block.
+class PyContextToken(val ctx : PyContext, val variable : PyContextVar, val old : any?) : PyNative() {
+  var used = false
+  override fun pyType() : PyType => __pyCvTokenType
+  override fun attr(name : string) : any? {
+    return when (name) {
+      "var" -> variable
+      "old_value" -> old
+      else -> pyUnbound
+    }
+  }
+  override fun call(method : string, a : PyArgs) : any? {
+    return when (method) {
+      "__enter__" -> this
+      "__exit__" -> { variable.resetTo(this); null }
+      "__repr__" -> "<Token${used ? " used" : ""} var=${pyRepr(variable)} at ${pyHexId(this)}>"
+      else -> throw pyAttributeError("'Token' object has no attribute '$method'", this, method)
+    }
+  }
+}
+
+// Token.MISSING: the old value of a variable that had none.
+internal lazy val __pyCvMissingType : PyType = pyNativeType("Token.MISSING", "_contextvars", ["__repr__"], null)
+class PyContextMissing : PyNative() {
+  override fun pyType() : PyType => __pyCvMissingType
+  override fun call(method : string, a : PyArgs) : any? {
+    if (method == "__repr__") { return "<Token.MISSING>" }
+    throw pyAttributeError("'Token.MISSING' object has no attribute '$method'", this, method)
+  }
+}
+internal val __pyCvMissing : PyContextMissing = PyContextMissing()
+
+// ---- Context ----
+
+internal lazy val __pyCvContextType : PyType = __pyCvType("Context",
+  ["run", "copy", "get", "keys", "values", "items", "__getitem__", "__contains__", "__len__", "__iter__", "__repr__"]) { t, args, kw ->
+  if (args.isNotEmpty()) { throw pyTypeError("Context() does not accept any arguments") }
+  PyContext({:})
+}
+
+// A context: the variables set in it, by their identity, in the order they were first set.
+class PyContext(val items : Map<int, __PyCvItem>) : PyNative() {
+  // Being run (run(), or a task's step or a callback in it): run() may not enter it again.
+  var entered = false
+  override fun pyType() : PyType => __pyCvContextType
+
+  internal fun key(k : any?) : PyContextVar {
+    if (!(k is PyContextVar)) { throw pyTypeError("a ContextVar key was expected, got ${pyRepr(k)}") }
+    return k as PyContextVar
+  }
+
+  override fun call(method : string, a : PyArgs) : any? {
+    return when (method) {
+      "run" -> {
+        if (a.pos.isEmpty()) { throw pyTypeError("run() missing 1 required positional argument") }
+        if (entered) { throw pyRuntimeError("cannot enter context: ${pyRepr(this)} is already entered") }
+        val f = a.pos[0]
+        val rest = a.args[1..]
+        val names = a.kw.isEmpty() ? null : a.kw.keys.toList()
+        pyInContext(this, { -> pyCallV(f, rest, names) })
+      }
+      "copy" -> PyContext(items.toMap())
+      "get" -> {
+        if (a.pos.isEmpty()) { throw pyTypeError("get expected at least 1 argument, got 0") }
+        if (a.pos.size > 2) { throw pyTypeError("get expected at most 2 arguments, got ${a.pos.size}") }
+        val item = items[key(a.pos[0]).identity()]
+        item != null ? item!!.value : (a.pos.size > 1 ? a.pos[1] : null)
+      }
+      "__getitem__" -> {
+        val k = key(a.pos[0])
+        val item = items[k.identity()]
+        if (item == null) { throw pyKeyError(k) }
+        item!!.value
+      }
+      "__contains__" -> key(a.pos[0]).identity() in items.keys
+      "__len__" -> items.size
+      "__iter__", "keys" -> PyListIter(items.values.map { it.variable as any? }.toList())
+      "values" -> PyListIter(items.values.map { it.value }.toList())
+      "items" -> PyListIter(items.values.map { PyTuple([it.variable, it.value]) as any? }.toList())
+      "__repr__" -> "<_contextvars.Context object at ${pyHexId(this)}>"
+      else -> throw pyAttributeError("'Context' object has no attribute '$method'", this, method)
+    }
+  }
+}
+
+fun pyContextvarsModule() : PyModule {
+  val m : Map<string, any?> = {:}
+  m["ContextVar"] = __pyCvVarType
+  m["Token"] = __pyCvTokenType
+  m["Context"] = __pyCvContextType
+  m["copy_context"] = __pyB("copy_context") { a ->
+    if (a.kw.isNotEmpty() or a.pos.isNotEmpty()) { throw pyTypeError("copy_context() takes no arguments (${a.pos.size + a.kw.size} given)") }
+    pyCopyContext()
+  }
+  return pyNativeModule("contextvars", m)
+}

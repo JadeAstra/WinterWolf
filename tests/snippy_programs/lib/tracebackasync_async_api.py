@@ -355,22 +355,31 @@ async def sleep_cases():
     loop = asyncio.get_running_loop()
     show(await asyncio.sleep(0, "zero result"), await asyncio.sleep(0.001, result="timed result"))
     order = []
-    loop.call_later(0.03, order.append, "late 0.03")
-    loop.call_later(0.01, order.append, "late 0.01")
+    # Each due from one start: timed from its own line, a pause between two lines put "at 0.015"
+    # after "late 0.03" once under load (2026-12-16); due times from one start keep their order
+    # however late the loop comes to them.
+    start = loop.time()
+    loop.call_at(start + 0.03, order.append, "late 0.03")
+    loop.call_at(start + 0.01, order.append, "late 0.01")
     h = loop.call_later(0.02, order.append, "cancelled 0.02")
-    loop.call_at(loop.time() + 0.015, order.append, "at 0.015")
+    loop.call_at(start + 0.015, order.append, "at 0.015")
     loop.call_soon(order.append, "soon")
     h.cancel()
     await asyncio.sleep(0.06)
     show(order, h.cancelled())
-    # Each sleep is counted from one start, not from when its task first runs: under load a
-    # task can start 10 ms after the one before it, which would put it due after a later one.
-    start = loop.time()
-    async def sleeper(tag, d):
-        await asyncio.sleep(start + d - loop.time())
+    # Each wakes when its turn is given, a, b, then c, not by a clock: under load, tasks due
+    # 10 ms apart came out of order (a task started late, or all of them past due at once).
+    turns = {t: asyncio.Event() for t in "abc"}
+    async def sleeper(tag):
+        await turns[tag].wait()
         show("woke", tag)
         return tag
-    show(await asyncio.gather(sleeper("c", 0.03), sleeper("a", 0.01), sleeper("b", 0.02)))
+    async def turn_giver(tags):
+        for t in tags:
+            turns[t].set()
+            await asyncio.sleep(0)
+            await asyncio.sleep(0)
+    show((await asyncio.gather(sleeper("c"), sleeper("a"), sleeper("b"), turn_giver("abc")))[:3])
     show("-- sleep(0) rounds")
     async def ticker(tag, n):
         for i in range(n):
@@ -381,20 +390,27 @@ async def sleep_cases():
 
 async def as_completed_cases():
     show("== as_completed")
-    # As above: each sleep is counted from one start, so a task that starts late is not due late.
-    loop = asyncio.get_running_loop()
-    start = loop.time()
-    async def sleeper(tag, d):
-        await asyncio.sleep(start + d - loop.time())
+    # As above: each ends when its turn is given, not by a clock.
+    turns = {}
+    async def sleeper(tag):
+        turns.setdefault(tag, asyncio.Event())
+        await turns[tag].wait()
         return tag
-    for f in asyncio.as_completed([sleeper("b", 0.02), sleeper("a", 0.01), sleeper("c", 0.03)]):
+    async def turn_giver(tags):
+        for t in tags:
+            await asyncio.sleep(0)
+            turns.setdefault(t, asyncio.Event()).set()
+            await asyncio.sleep(0)
+    giver = asyncio.create_task(turn_giver("abc"))
+    for f in asyncio.as_completed([sleeper("b"), sleeper("a"), sleeper("c")]):
         show("got", await f)
-    start = loop.time()
-    async for t in asyncio.as_completed([sleeper("y", 0.02), sleeper("x", 0.01)]):
+    await giver
+    giver = asyncio.create_task(turn_giver("xy"))
+    async for t in asyncio.as_completed([sleeper("y"), sleeper("x")]):
         show("async got", await t)
+    await giver
     try:
-        start = loop.time()
-        for f in asyncio.as_completed([sleeper("never", 10)], timeout=0.01):
+        for f in asyncio.as_completed([sleeper("never")], timeout=0.01):
             await f
     except TimeoutError:
         show("as_completed timed out")

@@ -605,7 +605,7 @@ fun pyEnumerate2(x : any?, start : any?) : any? {
 fun pyZip(iterables : view List<any?>) : any? => __pyZip(iterables, false)
 
 internal fun __pyZip(iterables : view List<any?>, strict : bool) : any? {
-  val its = iterables.map { pyIterSafe(it, "zip() argument #${iterables.indexOf(it) + 1} must support iteration") }
+  val its = iterables.map { pyIter(it) }
   return PyFnIter("zip", {
     if (its.isEmpty()) { pyEnd } else {
       val items : List<any?> = []
@@ -619,18 +619,22 @@ internal fun __pyZip(iterables : view List<any?>, strict : bool) : any? {
         items.add(v)
       }
       if (ended >= 0) {
-        if (strict) {
-          if (ended > 0) { throw pyValueError("zip() argument ${ended + 1} is shorter than argument${ended > 1 ? "s 1-$ended" : " 1"}") }
-          for j in 1..<its.size {
-            if (pyNext(its[j]) !== pyEnd) { throw pyValueError("zip() argument ${j + 1} is longer than argument${j > 1 ? "s 1-$j" : " 1"}") }
-          }
-        }
+        if (strict) { __pyStrictEnd("zip", its, ended) }
         pyEnd
       } else {
         PyTuple(items)
       }
     }
   })
+}
+
+// zip's or map's strict=True where iterator `ended` has ended: an error if it is not the first, or
+// if one after the first has more.
+internal fun __pyStrictEnd(name : string, its : view List<any?>, ended : int) {
+  if (ended > 0) { throw pyValueError("$name() argument ${ended + 1} is shorter than argument${ended > 1 ? "s 1-$ended" : " 1"}") }
+  for j in 1..<its.size {
+    if (pyNext(its[j]) !== pyEnd) { throw pyValueError("$name() argument ${j + 1} is longer than argument${j > 1 ? "s 1-$j" : " 1"}") }
+  }
 }
 
 fun pyReversed(x : any?) : any? {
@@ -937,7 +941,6 @@ internal fun __pyMakeBuiltins() : Map<string, any?> {
     a.size == 1 ? pyIter(a[0]) : PyCallIter(a[0], a[1])
   }
   fixed("next", 1, 2) { a -> a.size == 1 ? pyNextOf1(a[0]) : pyNextOf2(a[0], a[1]) }
-  fixed("reversed", 1, 1) { a -> pyReversed(a[0]) }
   fixed("vars", 0, 1) { a ->
     if (a.isEmpty()) { pyNewDict() } else {
       val d = pyGetAttrOr(a[0], "__dict__", pyUnbound)
@@ -975,34 +978,56 @@ internal fun __pyMakeBuiltins() : Map<string, any?> {
     pySortList(l, a.get("key", null), pyTruth(a.get("reverse", false)))
     l
   }
-  b["enumerate"] = __pyB("enumerate") { a ->
-    a.only(["start", "iterable"])
+  // map, filter, zip, enumerate and reversed: types, as CPython's, their objects the runtime's own
+  // iterators; a class made from one holds such an iterator (layout 14, pyMakeInstance).
+  fun iterType(name : string, code : (PyArgs) -> any?) {
+    val t = __pyIterType(name)
+    t.layout = 14
+    val called = name + "()"
+    t.construct = { tt, args, kw -> code(PyArgs(args, kw, called)) }
+    b[name] = t
+  }
+  iterType("reversed") { a ->
+    if (a.kw.isNotEmpty()) { throw pyTypeError("reversed() takes no keyword arguments") }
+    if (a.pos.size != 1) { throw pyTypeError("reversed expected 1 argument, got ${a.pos.size}") }
+    pyReversed(a.pos[0])
+  }
+  iterType("enumerate") { a ->
+    for k in a.kw.keys { if (!(k in ["start", "iterable"])) { throw pyTypeError("'$k' is an invalid keyword argument for enumerate()") } }
     val it = a.pos.isNotEmpty() ? a.pos[0] : a.get("iterable", pyUnbound)
     if (it === pyUnbound) { throw pyTypeError("enumerate() missing required argument 'iterable'") }
     pyEnumerate2(it, a.pos.size > 1 ? a.pos[1] : a.get("start", 0))
   }
-  b["zip"] = __pyB("zip") { a ->
+  iterType("zip") { a ->
     a.only(["strict"])
     __pyZip(a.pos, pyTruth(a.get("strict", false)))
   }
-  b["map"] = __pyB("map") { a ->
-    a.only([])
+  // strict (Python 3.14): as zip's, an iterable that ends before the others, or after the first
+  // has, an error in zip's words.
+  iterType("map") { a ->
+    a.only(["strict"])
     if (a.pos.size < 2) { throw pyTypeError("map() must have at least two arguments.") }
     val f = a.pos[0]
+    val strict = pyTruth(a.get("strict", false))
     val its = a.pos[1..].map { pyIter(it) }
     PyFnIter("map", {
       val items : List<any?> = []
-      var done = false
-      for it in its {
+      var ended = -1
+      for (i, it) in its.withIndex() {
         val v = pyNext(it)
-        if (v === pyEnd) { done = true; break }
+        if (v === pyEnd) { ended = i; break }
         items.add(v)
       }
-      done ? pyEnd : (items.size == 1 ? pyCall1(f, items[0]) : pyCallV(f, items, null))
+      if (ended >= 0) {
+        if (strict) { __pyStrictEnd("map", its, ended) }
+        pyEnd
+      } else {
+        items.size == 1 ? pyCall1(f, items[0]) : pyCallV(f, items, null)
+      }
     })
   }
-  b["filter"] = __pyB("filter") { a ->
-    a.only([])
+  iterType("filter") { a ->
+    if (a.kw.isNotEmpty()) { throw pyTypeError("filter() takes no keyword arguments") }
     if (a.pos.size != 2) { throw pyTypeError("filter expected 2 arguments, got ${a.pos.size}") }
     val f = a.pos[0]
     val it = pyIter(a.pos[1])
@@ -1179,15 +1204,27 @@ internal fun __pyConstructors() {
       Complex(real, imGiven ? imag : realIm)
     }
   }
+  // str(object='', encoding='utf-8', errors='strict'): with an encoding or errors, the object (b''
+  // when not given) decoded; each a str, as CPython checks them, encoding first, then the object.
   pyStrType.construct = { t, args, kw ->
     val a = PyArgs(args, kw, "str()")
     a.only(["object", "encoding", "errors"])
-    val obj = a.pos.size > 0 ? a.pos[0] : a.get("object", "")
-    if (a.pos.size > 1 or a.has("encoding")) {
-      val enc = a.pos.size > 1 ? a.pos[1] : a.get("encoding", "utf-8")
-      pyDecode(obj, enc as string, a.pos.size > 2 ? a.pos[2] as string : a.get("errors", "strict") as string)
+    if (args.size > 3) { throw pyTypeError("str expected at most 3 arguments, got ${args.size}") }
+    val hasEnc = a.pos.size > 1 or a.has("encoding")
+    val hasErr = a.pos.size > 2 or a.has("errors")
+    if (!hasEnc and !hasErr) {
+      pyStr(a.pos.size > 0 ? a.pos[0] : a.get("object", ""))
     } else {
-      pyStr(obj)
+      fun text(i : int, name : string) : string {
+        val v = pyUnwrap(a.pos.size > i ? a.pos[i] : a.get(name, null))
+        if (!(v is string)) { throw pyTypeError("str() argument '$name' must be str, not ${pyTypeName(v)}") }
+        return v as string
+      }
+      val enc = hasEnc ? text(1, "encoding") : "utf-8"
+      val err = hasErr ? text(2, "errors") : "strict"
+      val obj = a.pos.size > 0 ? a.pos[0] : a.get("object", Bytes(0))
+      if (pyUnwrap(obj) is string) { throw pyTypeError("decoding str is not supported") }
+      pyDecode(obj, enc, err)
     }
   }
   pyListType.construct = { t, args, kw ->

@@ -218,7 +218,7 @@ fun pyGetItem(o : any?, k : any?) : any? {
       }
       val m = t.lookup("__class_getitem__")
       if (m !== pyUnbound) { return pyCall1(pyBindDescriptor(m, t, t), k) }
-      if (t.builtin) { return PyGenericAlias(t, k) }
+      if (t.builtin and !__pyUnsubscriptable(t)) { return PyGenericAlias(t, k) }
       throw pyTypeError("type '${t.name}' is not subscriptable")
     }
     is PyNative -> {
@@ -670,7 +670,8 @@ fun pyTracebackOf(e : PyExc) : any? => PyTraceback(e)
 
 // ---- match ----
 
-fun pyMatchValue(subject : any?, v : any?) : bool => pyEqB(subject, v)
+// A value pattern: ==, as CPython compares it, not the same object first (a NaN matches nothing).
+fun pyMatchValue(subject : any?, v : any?) : bool => pyTruth(pyEq(subject, v))
 
 // A sequence pattern: the subject's items if it is a sequence of the right length (`count` items,
 // or at least that many with a star at `star`, whose items come as one list there); else null.
@@ -920,4 +921,12 @@ internal fun __pyStarredAlias(g : view PyGenericAlias) : PyGenericAlias {
   val s = PyGenericAlias(g.origin, g.argTuple)
   s.unpacked = true
   return s
+}
+
+// The builtins' types that CPython 3.14 gives no __class_getitem__: int[3] and map[int] are errors
+// there (list[int], dict[str, int], enumerate[int], type[int] are not).
+internal fun __pyUnsubscriptable(t : PyType) : bool {
+  if (t.module != "builtins") { return false }
+  return t.name in ["bool", "bytearray", "bytes", "complex", "filter", "float", "int", "map", "object", "property", "range",
+                    "reversed", "slice", "str", "super", "zip"]
 }

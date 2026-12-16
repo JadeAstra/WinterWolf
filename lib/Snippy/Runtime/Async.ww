@@ -58,13 +58,15 @@ internal lazy val __aioTimerHandleType : PyType = pyNativeType("TimerHandle", "a
 // A callback made ready (or, timed, due at `due` on the loop's clock); cancelled, it is passed by.
 class PyHandle(val action : () -> unit, val due : float, val timed : bool, val label : string) : PyNative() {
   var cancelled = false
+  // The context its callback runs in (get_context), where it is a Snippy callback.
+  var context : PyContext? = null
   override fun pyType() : PyType => timed ? __aioTimerHandleType : __aioHandleType
   override fun call(name : string, a : PyArgs) : any? {
     return when (name) {
       "cancel" -> { cancelled = true; null }
       "cancelled" -> cancelled
       "when" -> due
-      "get_context" -> null
+      "get_context" -> context
       "__repr__" -> "<${timed ? "TimerHandle" : "Handle"}${cancelled ? " cancelled" : ""} when=$due $label>"
       else -> throw pyAttributeError("'${pyTypeName(this)}' object has no attribute '$name'", this, name)
     }
@@ -228,7 +230,7 @@ class PyLoop : PyNative() {
     return f.outcome()
   }
 
-  fun createTask(coro : any?, name : any?) : PyTask {
+  fun createTask(coro : any?, name : any?, context : any? = null) : PyTask {
     if (closed) { throw pyRuntimeError("Event loop is closed") }
     if (!(coro is PyGenerator) or (coro as PyGenerator).kind != 1) {
       throw pyTypeError("a coroutine was expected, got ${pyRepr(coro)}")
@@ -241,6 +243,7 @@ class PyLoop : PyNative() {
       shown = pyStr(name)
     }
     val t = PyTask(coro as PyGenerator, this, shown)
+    t.context = __aioContext(context)
     live[t.identity()] = t
     callSoon({ -> t.step(null) })
     return t
@@ -250,21 +253,25 @@ class PyLoop : PyNative() {
     return when (name) {
       "time" -> time()
       "create_future" -> PyFuture(this)
-      "create_task" -> createTask(__aioArg(a, 0, "coro", null), a.get("name", null))
+      "create_task" -> createTask(__aioArg(a, 0, "coro", null), a.get("name", null), a.get("context", null))
+      // Each callback runs in the context given (context=), or in a copy of the one that runs.
       "call_soon" -> {
         val f = a.pos[0]
         val rest = a.pos[1..]
-        callSoon({ -> __aioRunCallback(f, rest) }, __aioCallableName(f))
+        val ctx = __aioContext(a.get("context", null))
+        callSoon({ -> pyInContext(ctx, { -> __aioRunCallback(f, rest); null }) }, __aioCallableName(f)).also { it.context = ctx }
       }
       "call_later" -> {
         val f = a.pos[1]
         val rest = a.pos[2..]
-        callAt(time() + pyToFloat(a.pos[0]), { -> __aioRunCallback(f, rest) }, __aioCallableName(f))
+        val ctx = __aioContext(a.get("context", null))
+        callAt(time() + pyToFloat(a.pos[0]), { -> pyInContext(ctx, { -> __aioRunCallback(f, rest); null }) }, __aioCallableName(f)).also { it.context = ctx }
       }
       "call_at" -> {
         val f = a.pos[1]
         val rest = a.pos[2..]
-        callAt(pyToFloat(a.pos[0]), { -> __aioRunCallback(f, rest) }, __aioCallableName(f))
+        val ctx = __aioContext(a.get("context", null))
+        callAt(pyToFloat(a.pos[0]), { -> pyInContext(ctx, { -> __aioRunCallback(f, rest); null }) }, __aioCallableName(f)).also { it.context = ctx }
       }
       "stop" -> { stopping = true; null }
       "is_running" -> running
@@ -341,8 +348,16 @@ internal lazy val __pyTaskType : PyType = pyNativeType("Task", "asyncio",
    "__await__", "__iter__", "__repr__"],
   { t, args, kw ->
     val a = PyArgs(args, kw, "Task()")
-    __aioLoopFor(a.get("loop", null)).createTask(__aioArg(a, 0, "coro", null), a.get("name", null))
+    __aioLoopFor(a.get("loop", null)).createTask(__aioArg(a, 0, "coro", null), a.get("name", null), a.get("context", null))
   })
+
+// The context a task or a callback runs in: the one given (context=), or a copy of the one that
+// runs, as CPython's.
+internal fun __aioContext(given : any?) : PyContext {
+  if (given == null) { return pyCopyContext() }
+  if (!(given is PyContext)) { throw pyTypeError("an instance of Context was expected, got ${pyRepr(given)}") }
+  return given as PyContext
+}
 
 internal fun __aioLoopFor(given : any?) : PyLoop {
   if (given is PyLoop) { return given as PyLoop }
@@ -352,7 +367,11 @@ internal fun __aioLoopFor(given : any?) : PyLoop {
 }
 
 // A done callback: a Snippy callable given the future, or one of this library's own.
-class PyDoneCallback(val fn : any?, val inner : ((PyFuture) -> unit)?)
+class PyDoneCallback(val fn : any?, val inner : ((PyFuture) -> unit)?) {
+  // The context a Snippy callback runs in (add_done_callback's context=, or a copy of the one
+  // that ran when it was added).
+  var context : PyContext? = null
+}
 
 class PyFuture(val loop : PyLoop) : PyNative() {
   var state = 0   // 0 pending, 1 finished, 2 cancelled
@@ -486,7 +505,12 @@ class PyFuture(val loop : PyLoop) : PyNative() {
       "set_result" -> { setResult(__aioArg(a, 0, "result", null)); null }
       "set_exception" -> { setException(__aioArg(a, 0, "exception", null)); null }
       "cancel" -> cancel(__aioArg(a, 0, "msg", null))
-      "add_done_callback" -> { addCallback(PyDoneCallback(__aioArg(a, 0, "fn", null), null)); null }
+      "add_done_callback" -> {
+        val cb = PyDoneCallback(__aioArg(a, 0, "fn", null), null)
+        cb.context = __aioContext(a.get("context", null))
+        addCallback(cb)
+        null
+      }
       "remove_done_callback" -> removeCallback(__aioArg(a, 0, "fn", null))
       "get_loop" -> loop
       "__await__", "__iter__" -> PyAwaitFuture(this)
@@ -505,6 +529,8 @@ internal fun __aioRunDone(cb : PyDoneCallback, f : PyFuture) {
   val inner = cb.inner
   if (inner != null) {
     inner!!(f)
+  } else if (cb.context != null) {
+    pyInContext(cb.context!!, { -> __aioRunCallback(cb.fn, [f]); null })
   } else {
     __aioRunCallback(cb.fn, [f])
   }
@@ -535,6 +561,8 @@ class PyTask(val coro : PyGenerator, loop : PyLoop, var name : string) : PyFutur
   var nextMessage : any? = null
   // How many cancellations are asked for and not taken back (cancelling(), uncancel()).
   var requests = 0
+  // The context its steps run in (create_task's context=, or a copy of the one that ran).
+  var context : PyContext? = null
 
   override fun pyType() : PyType => __pyTaskType
 
@@ -551,7 +579,9 @@ class PyTask(val coro : PyGenerator, loop : PyLoop, var name : string) : PyFutur
     loop.current = this
     var r : any? = null
     try {
-      r = thrown == null ? coro.resume(null) : __aioThrowIn(coro, thrown!!)
+      val ctx = context
+      r = ctx == null ? (thrown == null ? coro.resume(null) : __aioThrowIn(coro, thrown!!))
+                      : pyInContext(ctx!!, { -> thrown == null ? coro.resume(null) : __aioThrowIn(coro, thrown!!) })
     } catch (t : Throwable) {
       loop.current = previous
       val e = pyCaught(t)
@@ -652,7 +682,7 @@ class PyTask(val coro : PyGenerator, loop : PyLoop, var name : string) : PyFutur
       "get_name" -> this.name
       "set_name" -> { this.name = pyStr(__aioArg(a, 0, "value", null)); null }
       "get_coro" -> coro
-      "get_context" -> null
+      "get_context" -> context
       "get_stack" -> pyNewList([])
       "print_stack" -> null
       "cancelling" -> requests
@@ -1275,14 +1305,14 @@ class PyTaskGroup : PyNative() {
     return sb.toString()
   }
 
-  fun createTask(coro : any?, name : any?) : PyTask {
+  fun createTask(coro : any?, name : any?, context : any? = null) : PyTask {
     if (!entered) { throw pyRuntimeError("TaskGroup ${reprText()} has not been entered") }
     if (exiting and tasks.isEmpty()) { throw pyRuntimeError("TaskGroup ${reprText()} is finished") }
     if (aborting) {
       if (coro is PyGenerator) { (coro as PyGenerator).close() }
       throw pyRuntimeError("TaskGroup ${reprText()} is shutting down")
     }
-    val t = loop!!.createTask(coro, name)
+    val t = loop!!.createTask(coro, name, context)
     val me = this
     tasks.add(t)
     t.addCallback(PyDoneCallback(null, { f -> me.taskDone(f as PyTask) }))
@@ -1350,7 +1380,7 @@ class PyTaskGroup : PyNative() {
 
   override fun call(name : string, a : PyArgs) : any? {
     return when (name) {
-      "create_task" -> createTask(__aioArg(a, 0, "coro", null), a.get("name", null))
+      "create_task" -> createTask(__aioArg(a, 0, "coro", null), a.get("name", null), a.get("context", null))
       "__aenter__" -> {
         val me = this
         pyNativeCoroutine("__aenter__", { g ->
@@ -1391,7 +1421,7 @@ fun pyAsyncioModule() : PyModule {
   values["sleep"] = __pyB("sleep") { a ->
     __aioSleep(pyToFloat(__aioArg(a, 0, "delay", 0)), __aioArg(a, 1, "result", null))
   }
-  values["create_task"] = __pyB("create_task") { a -> __pyRunningLoop().createTask(__aioArg(a, 0, "coro", null), a.get("name", null)) }
+  values["create_task"] = __pyB("create_task") { a -> __pyRunningLoop().createTask(__aioArg(a, 0, "coro", null), a.get("name", null), a.get("context", null)) }
   values["ensure_future"] = __pyB("ensure_future") { a ->
     val x = __aioArg(a, 0, "coro_or_future", null)
     x is PyFuture ? x : __aioEnsureFuture(x, __aioLoopFor(a.get("loop", null)))
