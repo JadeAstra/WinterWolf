@@ -123,6 +123,12 @@ class PyScopes(val file : string) {
   lateinit var module : PyScope
   // A SyntaxError the symbol table finds (a nonlocal with no binding, return outside a function).
   var problem : PySyntaxError? = null
+  // How many loops the statement being looked at is in, within its function or class: break and
+  // continue need one.
+  private var loops = 0
+  // In an except* block, and how many loops it is in there (break, continue and return may not
+  // leave one: -1 when not in one).
+  private var starLoops = -1
   // Inside an annotation (not in a lambda or comprehension in it).
   private var inAnnotation = false
   // How many comprehensions' iterables are being read: a walrus anywhere in one (a lambda's body
@@ -178,6 +184,28 @@ class PyScopes(val file : string) {
   }
   private var capturedBy : Map<PyScope, Set<string>>? = null
 
+  // Whether a global, once bound at the top level, may stop being bound while the top level runs:
+  // a function deletes it (global x; del x), or code reaches the module's names as a dict
+  // (del globals()[name]), or runs code that may delete it (exec, eval). Where none can, the
+  // top level reads a global it has bound with no test of its own.
+  fun globalMayGo(name : string) : bool {
+    if (dictReached == null) {
+      val gone = Set<string>()
+      var reached = false
+      for t in byNode.values {
+        for n in ["globals", "locals", "vars", "exec", "eval"] {
+          if (n in t.used and t.resolve(n).kind == PyRefKind.Global) { reached = true }
+        }
+        if (t !== module) { for n in t.deleted { if (n in t.globals) { gone.add(n) } } }
+      }
+      dictReached = reached
+      goneNames = gone
+    }
+    return dictReached!! or name in goneNames!!
+  }
+  private var dictReached : bool? = null
+  private var goneNames : Set<string>? = null
+
   // The SyntaxErrors CPython's symbol table raises once a scope is whole.
   private fun check(s : PyScope) {
     for name in s.nonlocals {
@@ -209,7 +237,13 @@ class PyScopes(val file : string) {
         f.isCoroutine = st.isAsync
         typeParamsOf(st.typeParams, f, s)
         bindParams(st.args, f)
+        val outerLoops = loops
+        val outerStar = starLoops
+        loops = 0
+        starLoops = -1
         stmts(st.body, f)
+        loops = outerLoops
+        starLoops = outerStar
         if (f.isCoroutine and f.isGenerator) { f.isGenerator = true }
         check(f)
       }
@@ -220,9 +254,16 @@ class PyScopes(val file : string) {
         bind(st.name, s)
         val c = make(PyScopeKind.Class, st.name, s, st)
         typeParamsOf(st.typeParams, c, s)
+        val outerLoops = loops
+        val outerStar = starLoops
+        loops = 0
+        starLoops = -1
         stmts(st.body, c)
+        loops = outerLoops
+        starLoops = outerStar
       }
       is PyReturn -> {
+        if (starLoops >= 0) { fail("'break', 'continue' and 'return' cannot appear in an except* block", st.value ?: st) }
         if (!s.isFunctionLike or s.kind == PyScopeKind.Comprehension) { fail("'return' outside function", st) }
         if (st.value != null) { expr(st.value!!, s) }
       }
@@ -254,13 +295,25 @@ class PyScopes(val file : string) {
       is PyFor -> {
         expr(st.iter, s)
         expr(st.target, s)
+        loops += 1
         stmts(st.body, s)
+        loops -= 1
         stmts(st.orelse, s)
       }
       is PyWhile -> {
         expr(st.test, s)
+        loops += 1
         stmts(st.body, s)
+        loops -= 1
         stmts(st.orelse, s)
+      }
+      is PyBreak -> {
+        if (starLoops == loops) { fail("'break', 'continue' and 'return' cannot appear in an except* block", st) }
+        if (loops == 0) { fail("'break' outside loop", st) }
+      }
+      is PyContinue -> {
+        if (starLoops == loops) { fail("'break', 'continue' and 'return' cannot appear in an except* block", st) }
+        if (loops == 0) { fail("'continue' not properly in loop", st) }
       }
       is PyIf -> {
         expr(st.test, s)
@@ -294,7 +347,10 @@ class PyScopes(val file : string) {
             bind(h.name!!, s)
             s.deleted.add(h.name!!)
           }
+          val outerStar = starLoops
+          if (st.isStar) { starLoops = loops }
           stmts(h.body, s)
+          starLoops = outerStar
         }
         stmts(st.orelse, s)
         stmts(st.finalbody, s)

@@ -1,14 +1,15 @@
 import Snippy.Text.*
-// os, errno and stat (the Snippy plan, part 5.3, step 6), in WinterWolf: thin over std's
-// FilePath, FileInfo, PathSyntax, Program.environment and Program.currentDirectory, which carry
-// what is done (5.3 step 6 made them public for every program). os.path is ModOsPath.ww.
+// os, errno and stat for Snippy programs, written from the Library Reference and from what
+// CPython 3.14 answers: thin over std's FilePath, FileInfo, PathSyntax, Program.environment and
+// Program.currentDirectory, which carry what is done. os.path is ModOsPath.ww.
 //
 // The system's own rules where they are the program's: os.name is "nt" and os.path ntpath on
-// Windows, "posix" and posixpath elsewhere, as CPython has them. What goes wrong is said as
-// CPython on Linux says it, on every system: [Errno 2] No such file or directory, the errno
-// numbers Linux's (errno's names and os.strerror are Linux's, ErrnoTable.ww), as open() and io
-// have it (ModIo.ww). A safe script, which ww lets touch no file, gets PermissionError ([Errno 1]
-// Operation not permitted) for what it cannot do.
+// Windows, "posix" and posixpath elsewhere. What goes wrong is said as CPython on Linux says it,
+// on every system: the errno numbers and words Linux's (errno's names and os.strerror,
+// ErrnoTable.ww), as open() and io have them (ModIo.ww), and a path looked up as Linux looks it
+// up: a name on the way that is a file is NotADirectoryError, as is a path ending in a separator
+// after a file, where Windows would say the path is not there. A safe script, which ww lets touch
+// no file, gets PermissionError ([Errno 1] Operation not permitted) for what it cannot do.
 
 internal fun __pyOsWindows() : bool => PathSyntax.system.isWindows
 
@@ -64,33 +65,179 @@ fun pyOsPathArg(x : any?, fname : string, arg : string = "path", allowFd : bool 
   return PyOsPath(text, isBytes, v)   // an os.PathLike in an error as the text it gave, as CPython has it
 }
 
+// The OSError Linux's error number `code` makes: its subclass, the number, Linux's words, the
+// file names.
+fun pyOsErrno(code : int, filename : any?, filename2 : any? = null) : PyError {
+  val t = when (code) {
+    1, 13 -> pyPermissionErrorType
+    2 -> pyFileNotFoundErrorType
+    17 -> pyFileExistsErrorType
+    20 -> pyNotADirectoryErrorType
+    21 -> pyIsADirectoryErrorType
+    else -> pyOSErrorType
+  }
+  return pyOSError(t, code, pyStrerror(code), filename, filename2)
+}
+
 // What a failure of std's comes to, as CPython on Linux says it: the OSError of its kind, its
-// errno and message, and the file names.
+// errno and message, and the file names. Where std found nothing there, Linux may say more: a
+// file on the way to either path, or the path a file where a directory was wanted, is
+// NotADirectoryError.
 fun pyOsFailed(e : Throwable, filename : any?, filename2 : any? = null) : PyError {
   return when (e) {
-    is NoSuchFileException -> pyOSError(pyFileNotFoundErrorType, 2, "No such file or directory", filename, filename2)
-    is FileAlreadyExistsException -> pyOSError(pyFileExistsErrorType, 17, "File exists", filename, filename2)
-    is AccessDeniedException -> pyOSError(pyPermissionErrorType, 13, "Permission denied", filename, filename2)
-    is NotDirectoryException -> pyOSError(pyNotADirectoryErrorType, 20, "Not a directory", filename, filename2)
-    is IsDirectoryException -> pyOSError(pyIsADirectoryErrorType, 21, "Is a directory", filename, filename2)
-    is DirectoryNotEmptyException -> pyOSError(pyOSErrorType, 39, "Directory not empty", filename, filename2)
-    is SecurityException -> pyOSError(pyPermissionErrorType, 1, "Operation not permitted", filename, filename2)
+    is NoSuchFileException -> pyOsErrno(__pyOsWhyMissing(filename, filename2), filename, filename2)
+    is FileAlreadyExistsException -> pyOsErrno(17, filename, filename2)
+    is AccessDeniedException -> pyOsErrno(13, filename, filename2)
+    is NotDirectoryException -> pyOsErrno(20, filename, filename2)
+    is IsDirectoryException -> pyOsErrno(21, filename, filename2)
+    is DirectoryNotEmptyException -> pyOsErrno(39, filename, filename2)
+    is SecurityException -> pyOsErrno(1, filename, filename2)
     is PyError -> e as PyError
-    else -> pyOSError(pyOSErrorType, 5, "Input/output error", filename, filename2)
+    else -> pyOsErrno(5, filename, filename2)
   }
 }
 
-// What is at a path, without following a link at the end: null where nothing is.
-internal fun __pyOsInfo(p : view PyOsPath, follow : bool) : FileInfo? {
-  try {
-    return FilePath(p.text).info(follow)
-  } catch (e : NoSuchFileException) {
-    return null
-  } catch (e : NotDirectoryException) {
-    return null
-  } catch (e : Throwable) {
-    throw pyOsFailed(e, p.given)
+// ---- Paths as Linux looks them up ----
+
+internal fun __pyOsIsSep(c : char) : bool => c == '/' or (c == '\\' and __pyOsWindows())
+
+// The text of a file name an error was given (str or bytes), or null.
+internal fun __pyOsNameText(x : any?) : string? {
+  if (x is string) { return x as string }
+  if (x is Bytes) { return pyDecodeUtf8(x as Bytes, "surrogateescape") }
+  return null
+}
+
+// Why std found nothing at a path, in Linux's number: 20 where a name on the way to it (or to
+// the second path) is a file, or where the path is a file and a directory was wanted; else 2.
+internal fun __pyOsWhyMissing(filename : any?, filename2 : any?) : int {
+  val first = __pyOsNameText(filename)
+  if (first == null) { return 2 }
+  val way = __pyOsWayErrno(first!!)
+  if (way != 0) { return way }
+  val second = __pyOsNameText(filename2)
+  if (second != null and __pyOsWayErrno(second!!) == 20) { return 20 }
+  if (filename2 == null) {
+    val here = __pyOsStat(__pyOsStripEnd(first!!), true)
+    if (here != null and !here!!.isDirectory) { return 20 }
   }
+  return 2
+}
+
+// What the system keeps of a path, or null where it has nothing there to say.
+internal fun __pyOsStat(text : string, follow : bool) : FileInfo? {
+  try {
+    return FilePath(text).info(follow)
+  } catch (e : Throwable) {
+    return null
+  }
+}
+
+// Where the root of a path ends (C:\, //server/share/, /), as the system's paths have it.
+internal fun __pyOsRootEnd(text : string) : int {
+  val r = PathSyntax.system.splitRoot(text)
+  return r.drive.size + r.root.size
+}
+
+// The path without the separators at its end (a root kept whole).
+internal fun __pyOsStripEnd(text : string) : string {
+  val root = __pyOsRootEnd(text)
+  var end = text.size
+  while (end > root and __pyOsIsSep(text[end - 1])) { end -= 1 }
+  return end == text.size ? text : text[..<end]
+}
+
+// Whether the path ends in a separator after a name ("a/", not "/").
+internal fun __pyOsEndsInSep(text : string) : bool => text.size > __pyOsRootEnd(text) and __pyOsIsSep(text[text.size - 1])
+
+// The last name of a path, as Linux reads it ("" for a root alone).
+internal fun __pyOsLastName(text : string) : string {
+  val stripped = __pyOsStripEnd(text)
+  val root = __pyOsRootEnd(stripped)
+  var start = stripped.size
+  while (start > root and !__pyOsIsSep(stripped[start - 1])) { start -= 1 }
+  return stripped[start..]
+}
+
+// Whether Windows might read the path otherwise than Linux would: a "." or ".." name in it, or a
+// separator at its end, which Windows works out from the text where Linux looks at each name.
+internal fun __pyOsUnusual(text : string) : bool {
+  var i = __pyOsRootEnd(text)
+  while (i < text.size) {
+    var j = i
+    while (j < text.size and !__pyOsIsSep(text[j])) { j += 1 }
+    val n = j - i
+    if (n == 1 and text[i] == '.') { return true }
+    if (n == 2 and text[i] == '.' and text[i + 1] == '.') { return true }
+    if (j < text.size and j + 1 == text.size) { return true }
+    i = j + 1
+  }
+  return false
+}
+
+// Where Linux's lookup of a path stops before its last name: 2 where a directory on the way is
+// not there, 20 where a name on the way is not a directory, 0 where the way is clear.
+internal fun __pyOsWayErrno(text : string) : int {
+  var i = __pyOsRootEnd(text)
+  var end = text.size
+  while (end > i and __pyOsIsSep(text[end - 1])) { end -= 1 }
+  while (true) {
+    while (i < end and __pyOsIsSep(text[i])) { i += 1 }
+    var j = i
+    while (j < end and !__pyOsIsSep(text[j])) { j += 1 }
+    if (j >= end) { return 0 }   // the last name: not on the way
+    val info = __pyOsStat(text[..<j], true)
+    if (info == null) { return 2 }
+    if (!info!!.isDirectory) { return 20 }
+    i = j
+  }
+}
+
+// What is at a path, found as Linux finds it: its FileInfo, or null where the last name is not
+// there. Where the way to it fails, or it ends in a separator and is not a directory, the
+// OSError Linux gives (naming filename and filename2) is thrown; an empty path is not there.
+internal fun __pyOsFind(text : string, follow : bool, filename : any?, filename2 : any? = null) : FileInfo? {
+  if (text.isEmpty()) { throw pyOsErrno(2, filename, filename2) }
+  val unusual = __pyOsUnusual(text)
+  if (unusual) {
+    val way = __pyOsWayErrno(text)
+    if (way != 0) { throw pyOsErrno(way, filename, filename2) }
+  }
+  val trailing = unusual and __pyOsEndsInSep(text)
+  var info : FileInfo? = null
+  try {
+    // A path ending in a separator is looked up through a link at its end, as Linux does.
+    info = FilePath(trailing ? __pyOsStripEnd(text) : text).info(follow or trailing)
+  } catch (e : NoSuchFileException) {
+  } catch (e : NotDirectoryException) {
+  } catch (e : Throwable) {
+    throw pyOsFailed(e, filename, filename2)
+  }
+  if (info == null) {
+    if (!unusual) {
+      val way = __pyOsWayErrno(text)
+      if (way != 0) { throw pyOsErrno(way, filename, filename2) }
+    }
+    return null
+  }
+  if (trailing and !info!!.isDirectory) { throw pyOsErrno(20, filename, filename2) }
+  return info
+}
+
+// Before std is asked to do something with a path: an empty path is not there, and a path
+// Windows would read otherwise than Linux is looked up first, for Linux's error.
+internal fun __pyOsReach(p : view PyOsPath) {
+  if (p.text.isEmpty()) { throw pyOsErrno(2, p.given) }
+  if (__pyOsUnusual(p.text) and __pyOsFind(p.text, true, p.given) == null) { throw pyOsErrno(2, p.given) }
+}
+
+// A mode argument as C's int takes it.
+internal fun __pyOsMode(x : any?) : int {
+  val v = pyIndexValue(x)
+  if (!(v is int) or (v as int) > 2147483647 or (v as int) < -2147483648) {
+    throw pyOverflowError("Python int too large to convert to C int")
+  }
+  return v as int
 }
 
 // ---- stat_result ----
@@ -263,21 +410,32 @@ class PyScandir(val entries : view List<PyDirEntry>) : PyNative() {
   }
 }
 
+// The entries of a directory os.scandir and os.walk read, the errors Linux's: a directory to
+// read that is a file is NotADirectoryError.
+internal fun __pyOsListing(p : view PyOsPath, filename : any?) : List<DirEntry> {
+  __pyOsReach(p)
+  try {
+    return FilePath(p.text).entries()
+  } catch (e : Throwable) {
+    throw pyOsFailed(e, filename)
+  }
+}
+
+// The path of a name in a directory, as scandir makes it: a separator between them unless the
+// directory ends in one (or, on Windows, is a drive alone, C:), nothing before it for "".
+internal fun __pyOsChildPath(dir : string, name : string) : string {
+  if (dir.isEmpty()) { return name }
+  val last = dir[dir.size - 1]
+  if (__pyOsIsSep(last) or (last == ':' and __pyOsWindows())) { return dir + name }
+  return dir + PathSyntax.system.separator + name
+}
+
 // os.scandir(path): the entries of the directory, read now.
 fun pyScandir(x : any?) : PyScandir {
   val p = pyOsPathArg(x, "scandir", allowFd = true, allowNone = true)
-  var found : List<DirEntry> = []
-  try {
-    found = FilePath(p.text).entries()
-  } catch (e : Throwable) {
-    throw pyOsFailed(e, x == null ? "." : p.given)
-  }
-  val sep = PathSyntax.system.separator
+  val found = __pyOsListing(p, x == null ? "." : p.given)
   val made = found.map { e ->
-    // The path as CPython joins it: the directory ("." for scandir()), a separator unless it
-    // ends in one, the name.
-    val last = p.text.size == 0 ? ' ' : p.text[p.text.size - 1]
-    val full = (last == '/' or (__pyOsWindows() and (last == '\\' or last == ':')) or p.text.isEmpty()) ? p.text + e.name : p.text + sep + e.name
+    val full = __pyOsChildPath(p.text, e.name)
     PyDirEntry(e, p.back(e.name), p.back(full), full)
   }
   return PyScandir(made)
@@ -285,69 +443,125 @@ fun pyScandir(x : any?) : PyScandir {
 
 // ---- walk ----
 
-// os.walk as CPython 3.14's: a stack of directories still to read, and (bottom up) of the
-// triples to give once what is below each has been given.
-class PyWalk(top : any?, val topdown : bool, val onerror : any?, val followlinks : bool) : PyIterator() {
-  val stack : List<any?> = [top]
+// What os.walk gives, made as the caller asks for it, as a generator would make it. Top down,
+// a directory's triple is given before what is below it, and the names in its list of
+// directories are read only when the caller comes back for more, so that what the caller left
+// in that list is where the walk goes (in the list's order). Bottom up, a directory's triple
+// comes once everything below it has come. Each directory is read when the walk gets to it; one
+// that cannot be read is given to `onerror` (where there is one) and left out. Links to
+// directories are listed among the directories but gone into only with `followlinks`.
+class PyWalk(val topGiven : any?, val topdown : bool, val onerror : any?, val followlinks : bool) : PyIterator() {
+  var started = false
+  var finished = false
+  var pathModule : any? = null
+  // Top down: the paths still to read, the next one last; the directory last given and its list.
+  val toRead : List<any?> = []
+  var givenTop : any? = null
+  var givenDirs : List<any?>? = null
+  // Bottom up: the directories read and not yet given, the deepest last.
+  val open : List<__PyWalkDir> = []
+
   override fun pyType() : PyType => __pyIterType("generator")
+
   override fun next() : any? {
-    while (stack.isNotEmpty()) {
-      val top = stack.removeLast()
-      if (top is PyTuple) { return top }
-      if (top is __PyWalkDescend) {
-        // Top down, into the directories still listed now the caller has had the triple.
-        val d = top as __PyWalkDescend
-        val pm = __pyOsImport(__pyOsWindows() ? "ntpath" : "posixpath")
-        var k = d.dirs.size - 1
-        while (k >= 0) {
-          val newPath = pyCallM2(pm, "join", d.top, d.dirs[k])
-          if (d.followlinks or !pyTruth(pyCallM1(pm, "islink", newPath))) { stack.add(newPath) }
-          k -= 1
-        }
-        continue
-      }
-      val dirs = pyNewList([])
-      val nondirs = pyNewList([])
-      val walkDirs : List<any?> = []
-      var it : PyScandir? = null
-      try {
-        it = pyScandir(top)
-      } catch (e : PyError) {
-        if (!e.exc.cls.isSubtype(pyOSErrorType)) { throw e }
-        if (onerror != null) { pyCall1(onerror, e.exc) }
-        continue
-      }
-      for entry in it!!.entries {
-        var isDir = false
-        try {
-          isDir = pyTruth(entry.call("is_dir", PyArgs([], null, "is_dir()")))
-        } catch (e : PyError) {
-          isDir = false
-        }
-        if (isDir) { dirs.add(entry.name) } else { nondirs.add(entry.name) }
-        if (!topdown and isDir) {
-          if (followlinks or !entry.entry.isSymbolicLink) { walkDirs.add(entry.path) }
-        }
-      }
-      if (topdown) {
-        // Into the directories still listed once the triple is given: the caller may change the list.
-        stack.add(__PyWalkDescend(top, dirs, followlinks))
-        return PyTuple([top, dirs, nondirs])
-      }
-      stack.add(PyTuple([top, dirs, nondirs]))
-      var k = walkDirs.size - 1
+    if (finished) { return pyEnd }
+    try {
+      val r = topdown ? nextDown() : nextUp()
+      if (r === pyEnd) { finished = true }
+      return r
+    } catch (e : Throwable) {
+      finished = true   // a generator that raised gives nothing more
+      throw e
+    }
+  }
+
+  internal fun start() : any? {
+    started = true
+    pathModule = __pyOsImport(__pyOsWindows() ? "ntpath" : "posixpath")
+    return pyFsPathValue(topGiven)
+  }
+
+  internal fun nextDown() : any? {
+    if (!started) { toRead.add(start()) }
+    val dirs = givenDirs
+    if (dirs != null) {
+      // The caller has had the last triple: go into what its list holds now.
+      givenDirs = null
+      var k = dirs!!.size - 1
       while (k >= 0) {
-        stack.add(walkDirs[k])
+        val below = pyCallM2(pathModule, "join", givenTop, dirs!![k])
+        if (followlinks or !pyTruth(pyCallM1(pathModule, "islink", below))) { toRead.add(below) }
         k -= 1
       }
     }
+    while (toRead.isNotEmpty()) {
+      val top = toRead.removeLast()
+      val d = read(top)
+      if (d == null) { continue }
+      givenTop = top
+      givenDirs = d!!.dirs
+      return PyTuple([top, d!!.dirs, d!!.files])
+    }
     return pyEnd
+  }
+
+  internal fun nextUp() : any? {
+    if (!started) {
+      val d = read(start())
+      if (d == null) { return pyEnd }
+      open.add(d!!)
+    }
+    while (open.isNotEmpty()) {
+      val d = open.last()
+      if (d.next < d.into.size) {
+        val below = read(d.into[d.next])
+        d.next += 1
+        if (below != null) { open.add(below!!) }
+        continue
+      }
+      open.removeLast()
+      return PyTuple([d.top, d.dirs, d.files])
+    }
+    return pyEnd
+  }
+
+  // One directory read: its names sorted into directories and the rest, or null where it could
+  // not be read (`onerror` told).
+  internal fun read(top : any?) : __PyWalkDir? {
+    var entries : List<DirEntry> = []
+    var p : PyOsPath? = null
+    try {
+      p = pyOsPathArg(top, "scandir", allowFd = true, allowNone = true)
+      entries = __pyOsListing(p!!, top)
+    } catch (e : PyError) {
+      if (!e.exc.cls.isSubtype(pyOSErrorType)) { throw e }
+      if (onerror != null) { pyCall1(onerror, e.exc) }
+      return null
+    }
+    val d = __PyWalkDir(top)
+    val path = p!!
+    for e in entries {
+      val isDir = e.isSymbolicLink ? e.path.isDirectory() : e.isDirectory
+      val name = path.back(e.name)
+      if (isDir) {
+        d.dirs.add(name)
+        if (!topdown and (followlinks or !e.isSymbolicLink)) { d.into.add(path.back(__pyOsChildPath(path.text, e.name))) }
+      } else {
+        d.files.add(name)
+      }
+    }
+    return d
   }
 }
 
-// Top down, the subdirectories of `top` to go into: worked out after the caller has had the
-// triple, from the list as it is then.
-class __PyWalkDescend(val top : any?, val dirs : view List<any?>, val followlinks : bool)
+// A directory os.walk has read: its path, its directories and other names (the lists given to
+// the caller), and, bottom up, the paths to go into and how many have been.
+class __PyWalkDir(val top : any?) {
+  val dirs : List<any?> = []
+  val files : List<any?> = []
+  val into : List<any?> = []
+  var next = 0
+}
 
 // ---- environ ----
 
@@ -553,6 +767,7 @@ fun pyOsModule() : PyModule {
   v["chdir"] = __pyB("chdir") { a ->
     a.only(["path"])
     val p = pyOsPathArg(a.pos.size > 0 ? a.pos[0] : a.get("path", null), "chdir", allowFd = true)
+    __pyOsReach(p)
     try {
       Program.changeDirectory(p.text)
     } catch (e : Throwable) {
@@ -565,10 +780,12 @@ fun pyOsModule() : PyModule {
     a.only(["path"])
     val x = a.pos.size > 0 ? a.pos[0] : a.get("path", null)
     val p = pyOsPathArg(x, "listdir", allowFd = true, allowNone = true)
+    val named = x == null ? "." : p.given
+    __pyOsReach(p)
     try {
       pyNewList(FilePath(p.text).list().map { p.back(it.name) }.toList())
     } catch (e : Throwable) {
-      throw pyOsFailed(e, x == null ? "." : p.given)
+      throw pyOsFailed(e, named)
     }
   }
   v["scandir"] = __pyB("scandir") { a ->
@@ -576,115 +793,74 @@ fun pyOsModule() : PyModule {
     pyScandir(a.pos.size > 0 ? a.pos[0] : a.get("path", null))
   }
   v["walk"] = __pyB("walk") { a ->
-    a.only(["top", "topdown", "onerror", "followlinks"])
-    val top = pyFsPathValue(a.pos.size > 0 ? a.pos[0] : a.get("top", null))
-    PyWalk(top, pyTruth(a.pos.size > 1 ? a.pos[1] : a.get("topdown", true)), a.pos.size > 2 ? a.pos[2] : a.get("onerror", null),
-           pyTruth(a.pos.size > 3 ? a.pos[3] : a.get("followlinks", false)))
+    val w = __pyOsBind(a, "walk", ["top", "topdown", "onerror", "followlinks"], 1, [true, null, false])
+    PyWalk(w[0], pyTruth(w[1]), w[2], pyTruth(w[3]))   // the path is read when the walk starts, as a generator's body is
   }
 
   v["stat"] = __pyB("stat") { a ->
     a.only(["path", "dir_fd", "follow_symlinks"])
     val p = pyOsPathArg(a.pos.size > 0 ? a.pos[0] : a.get("path", null), "stat", allowFd = true)
-    try {
-      pyStatResult(FilePath(p.text).info(pyTruth(a.get("follow_symlinks", true))))
-    } catch (e : Throwable) {
-      throw pyOsFailed(e, p.given)
-    }
+    val info = __pyOsFind(p.text, pyTruth(a.get("follow_symlinks", true)), p.given)
+    if (info == null) { throw pyOsErrno(2, p.given) }
+    pyStatResult(info!!)
   }
   v["lstat"] = __pyB("lstat") { a ->
     a.only(["path", "dir_fd"])
     val p = pyOsPathArg(a.pos.size > 0 ? a.pos[0] : a.get("path", null), "lstat")
-    try {
-      pyStatResult(FilePath(p.text).info(false))
-    } catch (e : Throwable) {
-      throw pyOsFailed(e, p.given)
-    }
+    val info = __pyOsFind(p.text, false, p.given)
+    if (info == null) { throw pyOsErrno(2, p.given) }
+    pyStatResult(info!!)
   }
 
   v["mkdir"] = __pyB("mkdir") { a ->
     a.only(["path", "mode", "dir_fd"])
+    if (a.pos.size > 2) { throw pyTypeError("mkdir() takes at most 2 positional arguments (${a.pos.size} given)") }
     val p = pyOsPathArg(a.pos.size > 0 ? a.pos[0] : a.get("path", null), "mkdir")
-    if (__pyOsInfo(p, false) != null) { throw pyOSError(pyFileExistsErrorType, 17, "File exists", p.given) }
-    try {
-      FilePath(p.text).mkdir(false)
-    } catch (e : Throwable) {
-      throw pyOsFailed(e, p.given)
-    }
+    __pyOsMkdir(p, __pyOsMode(a.pos.size > 1 ? a.pos[1] : a.get("mode", 0o777)))
     null
   }
   v["makedirs"] = __pyB("makedirs") { a ->
-    a.only(["name", "mode", "exist_ok"])
-    __pyMakedirs(a.pos.size > 0 ? a.pos[0] : a.get("name", null), pyTruth(a.pos.size > 2 ? a.pos[2] : a.get("exist_ok", false)))
+    val w = __pyOsBind(a, "makedirs", ["name", "mode", "exist_ok"], 1, [0o777, false])
+    __pyMakedirs(w[0], w[1], pyTruth(w[2]))
     null
   }
   v["rmdir"] = __pyB("rmdir") { a ->
     a.only(["path", "dir_fd"])
-    __pyRmdir(a.pos.size > 0 ? a.pos[0] : a.get("path", null))
+    __pyOsRmdir(pyOsPathArg(a.pos.size > 0 ? a.pos[0] : a.get("path", null), "rmdir"))
     null
   }
   v["removedirs"] = __pyB("removedirs") { a ->
-    val name = a.pos.size > 0 ? a.pos[0] : a.get("name", null)
-    __pyRmdir(name)
-    val pm = __pyOsImport(win ? "ntpath" : "posixpath")
-    var parts = pyCallM1(pm, "split", name) as PyTuple
-    if (!pyTruth(parts[1])) { parts = pyCallM1(pm, "split", parts[0]) as PyTuple }
-    while (pyTruth(parts[0]) and pyTruth(parts[1])) {
-      try {
-        __pyRmdir(parts[0])
-      } catch (e : PyError) {
-        if (!e.exc.cls.isSubtype(pyOSErrorType)) { throw e }
-        break
-      }
-      parts = pyCallM1(pm, "split", parts[0]) as PyTuple
-    }
+    __pyRemovedirs(__pyOsBind(a, "removedirs", ["name"], 1, [])[0])
     null
   }
   val remove = __pyB("remove") { a ->
     a.only(["path", "dir_fd"])
-    val p = pyOsPathArg(a.pos.size > 0 ? a.pos[0] : a.get("path", null), a.fname == "unlink()" ? "unlink" : "remove")
-    val info = __pyOsInfo(p, false)
-    if (info == null) { throw pyOSError(pyFileNotFoundErrorType, 2, "No such file or directory", p.given) }
-    if (info!!.isDirectory) { throw pyOSError(pyIsADirectoryErrorType, 21, "Is a directory", p.given) }
-    try {
-      FilePath(p.text).delete()
-    } catch (e : Throwable) {
-      throw pyOsFailed(e, p.given)
-    }
+    __pyOsRemove(pyOsPathArg(a.pos.size > 0 ? a.pos[0] : a.get("path", null), a.fname == "unlink()" ? "unlink" : "remove"))
     null
   }
   v["remove"] = remove
-  v["unlink"] = __pyB("unlink") { a -> pyCallV(remove, a.args, a.kw.isEmpty() ? null : a.kw.keys.toList()) }
-  val rename = __pyB("rename") { a ->
-    a.only(["src", "dst", "src_dir_fd", "dst_dir_fd"])
-    val fname = a.fname == "replace()" ? "replace" : "rename"
-    val src = pyOsPathArg(a.pos.size > 0 ? a.pos[0] : a.get("src", null), fname, "src")
-    val dst = pyOsPathArg(a.pos.size > 1 ? a.pos[1] : a.get("dst", null), fname, "dst")
-    __pyRename(src, dst)
+  v["unlink"] = __pyB("unlink") { a ->
+    a.only(["path", "dir_fd"])
+    __pyOsRemove(pyOsPathArg(a.pos.size > 0 ? a.pos[0] : a.get("path", null), "unlink"))
     null
   }
-  v["rename"] = rename
+  v["rename"] = __pyB("rename") { a ->
+    a.only(["src", "dst", "src_dir_fd", "dst_dir_fd"])
+    val src = pyOsPathArg(a.pos.size > 0 ? a.pos[0] : a.get("src", null), "rename", "src")
+    val dst = pyOsPathArg(a.pos.size > 1 ? a.pos[1] : a.get("dst", null), "rename", "dst")
+    __pyOsRename(src, dst)
+    null
+  }
   v["replace"] = __pyB("replace") { a ->
     a.only(["src", "dst", "src_dir_fd", "dst_dir_fd"])
     val src = pyOsPathArg(a.pos.size > 0 ? a.pos[0] : a.get("src", null), "replace", "src")
     val dst = pyOsPathArg(a.pos.size > 1 ? a.pos[1] : a.get("dst", null), "replace", "dst")
-    __pyRename(src, dst)
+    __pyOsRename(src, dst)
     null
   }
   v["renames"] = __pyB("renames") { a ->
-    val old = a.pos[0]
-    val target = a.pos[1]
-    val pm = __pyOsImport(win ? "ntpath" : "posixpath")
-    var parts = pyCallM1(pm, "split", target) as PyTuple
-    if (pyTruth(parts[0]) and pyTruth(parts[1]) and !pyTruth(pyCallM1(pm, "exists", parts[0]))) { __pyMakedirs(parts[0], false) }
-    __pyRename(pyOsPathArg(old, "rename", "src"), pyOsPathArg(target, "rename", "dst"))
-    parts = pyCallM1(pm, "split", old) as PyTuple
-    if (pyTruth(parts[0]) and pyTruth(parts[1])) {
-      try {
-        pyCallM1(__pyOsImport("os"), "removedirs", parts[0])
-      } catch (e : PyError) {
-        if (!e.exc.cls.isSubtype(pyOSErrorType)) { throw e }
-      }
-    }
+    val w = __pyOsBind(a, "renames", ["old", "new"], 2, [])
+    __pyRenames(w[0], w[1])
     null
   }
 
@@ -694,6 +870,7 @@ fun pyOsModule() : PyModule {
     val mode = pyIndex(a.pos.size > 1 ? a.pos[1] : a.get("mode", null))
     val follow = pyTruth(a.get("follow_symlinks", true))
     if (!follow and !win) { throw __pyOsNotImplemented("chmod: follow_symlinks") }
+    __pyOsReach(p)
     try {
       __file.setPermissions(p.text, mode & 0o7777, follow, false)   // the read-only flag alone on Windows, as CPython
     } catch (e : Throwable) {
@@ -705,6 +882,7 @@ fun pyOsModule() : PyModule {
     a.only(["path", "times", "ns", "dir_fd", "follow_symlinks"])
     val p = pyOsPathArg(a.pos.size > 0 ? a.pos[0] : a.get("path", null), "utime", allowFd = true)
     val t = __pyUtimeTimes(a)
+    __pyOsReach(p)
     try {
       FilePath(p.text).setTimes(t[0], t[1], pyTruth(a.get("follow_symlinks", true)))
     } catch (e : Throwable) {
@@ -715,8 +893,10 @@ fun pyOsModule() : PyModule {
   v["truncate"] = __pyB("truncate") { a ->
     val p = pyOsPathArg(a.pos[0], "truncate", allowFd = true)
     val length = pyIndex(a.pos[1])
-    if (length < 0) { throw pyOSError(pyOSErrorType, 22, "Invalid argument", p.given) }
-    if (__pyOsInfo(p, true) == null) { throw pyOSError(pyFileNotFoundErrorType, 2, "No such file or directory", p.given) }
+    if (length < 0) { throw pyOsErrno(22, p.given) }
+    val info = __pyOsFind(p.text, true, p.given)
+    if (info == null) { throw pyOsErrno(2, p.given) }
+    if (info!!.isDirectory) { throw pyOsErrno(21, p.given) }
     try {
       val f = RandomAccessFile(p.text, "rw")
       f.setSize(length)
@@ -731,7 +911,7 @@ fun pyOsModule() : PyModule {
     a.only(["src", "dst", "src_dir_fd", "dst_dir_fd", "follow_symlinks"])
     val src = pyOsPathArg(a.pos.size > 0 ? a.pos[0] : a.get("src", null), "link", "src")
     val dst = pyOsPathArg(a.pos.size > 1 ? a.pos[1] : a.get("dst", null), "link", "dst")
-    if (__pyOsInfo(dst, false) != null) { throw pyOSError(pyFileExistsErrorType, 17, "File exists", src.given, dst.given) }
+    if (__pyOsStat(dst.text, false) != null) { throw pyOsErrno(17, src.given, dst.given) }
     try {
       FilePath(dst.text).createLink(src.text)
     } catch (e : Throwable) {
@@ -744,7 +924,7 @@ fun pyOsModule() : PyModule {
     val src = pyOsPathArg(a.pos.size > 0 ? a.pos[0] : a.get("src", null), "symlink", "src")
     val dst = pyOsPathArg(a.pos.size > 1 ? a.pos[1] : a.get("dst", null), "symlink", "dst")
     val directory = pyTruth(a.pos.size > 2 ? a.pos[2] : a.get("target_is_directory", false))
-    if (__pyOsInfo(dst, false) != null) { throw pyOSError(pyFileExistsErrorType, 17, "File exists", src.given, dst.given) }
+    if (__pyOsStat(dst.text, false) != null) { throw pyOsErrno(17, src.given, dst.given) }
     try {
       FilePath(dst.text).createSymbolicLink(src.text, directory)
     } catch (e : Throwable) {
@@ -755,9 +935,9 @@ fun pyOsModule() : PyModule {
   v["readlink"] = __pyB("readlink") { a ->
     a.only(["path", "dir_fd"])
     val p = pyOsPathArg(a.pos.size > 0 ? a.pos[0] : a.get("path", null), "readlink")
-    val info = __pyOsInfo(p, false)
-    if (info == null) { throw pyOSError(pyFileNotFoundErrorType, 2, "No such file or directory", p.given) }
-    if (!info!!.isSymbolicLink) { throw pyOSError(pyOSErrorType, 22, "Invalid argument", p.given) }
+    val info = __pyOsFind(p.text, false, p.given)
+    if (info == null) { throw pyOsErrno(2, p.given) }
+    if (!info!!.isSymbolicLink) { throw pyOsErrno(22, p.given) }
     try {
       p.back(FilePath(p.text).linkTarget().text)
     } catch (e : Throwable) {
@@ -768,12 +948,15 @@ fun pyOsModule() : PyModule {
     a.only(["path", "mode", "dir_fd", "effective_ids", "follow_symlinks"])
     val p = pyOsPathArg(a.pos.size > 0 ? a.pos[0] : a.get("path", null), "access", allowFd = true)
     val mode = pyIndex(a.pos.size > 1 ? a.pos[1] : a.get("mode", null))
-    val f = FilePath(p.text)
-    if (!f.exists() and !f.isSymbolicLink()) { false } else {
+    var info : FileInfo? = null
+    try {
+      info = __pyOsFind(p.text, pyTruth(a.get("follow_symlinks", true)), p.given)
+    } catch (e : PyError) {}
+    if (info == null) { false } else {
+      val f = FilePath(p.text)
       ((mode & 4) == 0 or f.isReadable()) and ((mode & 2) == 0 or f.isWritable()) and ((mode & 1) == 0 or f.isExecutable())
     }
   }
-
   v["getpid"] = __pyB("getpid") { a -> Program.processId }
   v["cpu_count"] = __pyB("cpu_count") { a -> availableProcessors() }
   v["process_cpu_count"] = __pyB("process_cpu_count") { a -> availableProcessors() }
@@ -803,11 +986,63 @@ fun pyOsModule() : PyModule {
 
 internal fun __pyOsImport(name : string) : any? => pyImport(name, 0, pyNativeModule("os", {:}))
 
-internal fun __pyRmdir(x : any?) {
-  val p = pyOsPathArg(x, "rmdir")
-  val info = __pyOsInfo(p, false)
-  if (info == null) { throw pyOSError(pyFileNotFoundErrorType, 2, "No such file or directory", p.given) }
-  if (!info!!.isDirectory) { throw pyOSError(pyNotADirectoryErrorType, 20, "Not a directory", p.given) }
+// The arguments of one of os's functions CPython writes in Python, bound as Python binds them:
+// `names` in order, the first `required` of them needed, the others `defaults`.
+internal fun __pyOsBind(a : view PyArgs, fname : string, names : view List<string>, required : int, defaults : view List<any?>) : List<any?> {
+  a.only(names)
+  if (a.pos.size > names.size) {
+    val takes = required == names.size ? "${names.size} positional argument${names.size == 1 ? "" : "s"}"
+                                       : "from $required to ${names.size} positional arguments"
+    throw pyTypeError("$fname() takes $takes but ${a.pos.size} ${a.pos.size == 1 ? "was" : "were"} given")
+  }
+  val values : List<any?> = []
+  val missing : List<string> = []
+  for i in 0..<names.size {
+    if (i < a.pos.size) {
+      if (a.has(names[i])) { throw pyTypeError("$fname() got multiple values for argument '${names[i]}'") }
+      values.add(a.pos[i])
+    } else if (a.has(names[i])) {
+      values.add(a.get(names[i], null))
+    } else {
+      if (i < required) { missing.add("'${names[i]}'") }
+      values.add(i < required ? null : defaults[i - required])
+    }
+  }
+  if (missing.isNotEmpty()) {
+    val listed = missing.size == 1 ? missing[0] : missing[..<(missing.size - 1)].join(", ") + " and " + missing.last()
+    throw pyTypeError("$fname() missing ${missing.size} required positional argument${missing.size == 1 ? "" : "s"}: $listed")
+  }
+  return values
+}
+
+// os.mkdir: a new directory, FileExistsError where something is there; with a mode other than
+// 0o777 (outside Windows, where CPython leaves the mode aside) the permissions the system gave it
+// narrowed to the mode, as mkdir(2) narrows the mode by the umask.
+internal fun __pyOsMkdir(p : view PyOsPath, mode : int) {
+  if (__pyOsFind(p.text, false, p.given) != null) { throw pyOsErrno(17, p.given) }
+  try {
+    FilePath(p.text).mkdir(false)
+  } catch (e : Throwable) {
+    throw pyOsFailed(e, p.given)
+  }
+  if ((mode & 0o777) != 0o777 and !__pyOsWindows()) {
+    try {
+      val given = FilePath(p.text).info(false).permissions
+      val wanted = given & mode & 0o777
+      if (wanted != given) { FilePath(p.text).setPermissions(wanted, false) }
+    } catch (e : Throwable) {}
+  }
+}
+
+// os.rmdir: an empty directory, as Linux removes one: "." at the end of the path is an invalid
+// argument and ".." a directory not empty.
+internal fun __pyOsRmdir(p : view PyOsPath) {
+  val info = __pyOsFind(p.text, false, p.given)
+  if (info == null) { throw pyOsErrno(2, p.given) }
+  if (!info!!.isDirectory) { throw pyOsErrno(20, p.given) }
+  val last = __pyOsLastName(p.text)
+  if (last == ".") { throw pyOsErrno(22, p.given) }
+  if (last == "..") { throw pyOsErrno(39, p.given) }
   try {
     FilePath(p.text).delete()
   } catch (e : Throwable) {
@@ -815,56 +1050,167 @@ internal fun __pyRmdir(x : any?) {
   }
 }
 
-// rename and replace as Linux has them: a file onto a file replaces it, onto a directory is
-// IsADirectoryError, a directory onto an empty directory replaces it, onto one with something
-// in it is "Directory not empty", onto a file NotADirectoryError.
-internal fun __pyRename(src : view PyOsPath, dst : view PyOsPath) {
-  val from = __pyOsInfo(src, false)
-  if (from == null) { throw pyOSError(pyFileNotFoundErrorType, 2, "No such file or directory", src.given, dst.given) }
-  val to = __pyOsInfo(dst, false)
-  if (to != null and !(PathSyntax.system.normalizeCase(FilePath(src.text).absolute.normalized.text) == PathSyntax.system.normalizeCase(FilePath(dst.text).absolute.normalized.text))) {
-    if (from!!.isDirectory and !to!!.isDirectory) { throw pyOSError(pyNotADirectoryErrorType, 20, "Not a directory", src.given, dst.given) }
-    if (!from!!.isDirectory and to!!.isDirectory) { throw pyOSError(pyIsADirectoryErrorType, 21, "Is a directory", src.given, dst.given) }
-    if (to!!.isDirectory) {
-      var empty = false
-      try {
-        empty = FilePath(dst.text).list().isEmpty()
-      } catch (e : Throwable) {}
-      if (!empty) { throw pyOSError(pyOSErrorType, 39, "Directory not empty", src.given, dst.given) }
-      try {
-        FilePath(dst.text).delete()
-      } catch (e : Throwable) {
-        throw pyOsFailed(e, src.given, dst.given)
+// os.remove and os.unlink: a file (or a link), never a directory.
+internal fun __pyOsRemove(p : view PyOsPath) {
+  val info = __pyOsFind(p.text, false, p.given)
+  if (info == null) { throw pyOsErrno(2, p.given) }
+  if (info!!.isDirectory) { throw pyOsErrno(21, p.given) }
+  try {
+    FilePath(p.text).delete()
+  } catch (e : Throwable) {
+    throw pyOsFailed(e, p.given)
+  }
+}
+
+// Whether `dst`, a path whose directory is there, would be inside the directory `src`.
+internal fun __pyOsInside(src : string, dst : string) : bool {
+  val name = __pyOsLastName(dst)
+  if (name.isEmpty() or name == "." or name == "..") { return false }
+  val stripped = __pyOsStripEnd(dst)
+  val dir = stripped[..<(stripped.size - name.size)]
+  try {
+    val syntax = PathSyntax.system
+    val from = syntax.normalizeCase(FilePath(src).canonical().text)
+    val to = syntax.normalizeCase(syntax.join(FilePath(dir.isEmpty() ? "." : dir).canonical().text, name))
+    val sep = syntax.normalizeCase(syntax.separator)
+    return to.startsWith(from.endsWith(sep) ? from : from + sep)
+  } catch (e : Throwable) {
+    return false
+  }
+}
+
+// os.rename and os.replace, as Linux's rename(2) has them, in its order: the directories on the
+// way to each path there; the source there; a file named with a separator at its end is not a
+// directory; renaming a thing to itself does nothing; a directory cannot go inside itself; a
+// file onto a file replaces it, onto a directory is IsADirectoryError, a directory onto an empty
+// directory replaces it, onto one with something in it is "Directory not empty", onto a file
+// NotADirectoryError.
+internal fun __pyOsRename(src : view PyOsPath, dst : view PyOsPath) {
+  val f1 = src.given
+  val f2 = dst.given
+  if (src.text.isEmpty() or dst.text.isEmpty()) { throw pyOsErrno(2, f1, f2) }
+  var way = __pyOsWayErrno(src.text)
+  if (way == 0) { way = __pyOsWayErrno(dst.text) }
+  if (way != 0) { throw pyOsErrno(way, f1, f2) }
+  val from = __pyOsStat(__pyOsStripEnd(src.text), false)
+  if (from == null) { throw pyOsErrno(2, f1, f2) }
+  val fromDir = from!!.isDirectory
+  if (!fromDir and (__pyOsEndsInSep(src.text) or __pyOsEndsInSep(dst.text))) { throw pyOsErrno(20, f1, f2) }
+  val toText = __pyOsStripEnd(dst.text)
+  val to = __pyOsStat(toText, false)
+  if (to != null and __pyOsSameFile(from!!, to!!, src.text, toText)) {
+    // Nothing to do, but on Windows a name spelled in other capitals is taken.
+    if (__pyOsLastName(src.text) == __pyOsLastName(toText)) { return }
+  } else {
+    if (fromDir and __pyOsInside(src.text, dst.text)) { throw pyOsErrno(22, f1, f2) }
+    if (to != null) {
+      if (fromDir and !to!!.isDirectory) { throw pyOsErrno(20, f1, f2) }
+      if (!fromDir and to!!.isDirectory) { throw pyOsErrno(21, f1, f2) }
+      if (to!!.isDirectory) {
+        var empty = false
+        try {
+          empty = FilePath(toText).list().isEmpty()
+        } catch (e : Throwable) {}
+        if (!empty) { throw pyOsErrno(39, f1, f2) }
+        try {
+          FilePath(toText).delete()
+        } catch (e : Throwable) {
+          throw pyOsFailed(e, f1, f2)
+        }
       }
     }
   }
   try {
     FilePath(src.text).moveTo(dst.text, true)
   } catch (e : Throwable) {
-    throw pyOsFailed(e, src.given, dst.given)
+    throw pyOsFailed(e, f1, f2)
   }
 }
 
-// os.makedirs as CPython's os.py has it.
-internal fun __pyMakedirs(name : any?, existOk : bool) {
-  val pm = __pyOsImport(__pyOsWindows() ? "ntpath" : "posixpath")
+// Whether two paths name one file: by the system's numbers for it, else by where they lead.
+internal fun __pyOsSameFile(a : FileInfo, b : FileInfo, aText : string, bText : string) : bool {
+  if (a.fileId != 0 or b.fileId != 0) { return a.isSameFile(b) }
+  try {
+    val syntax = PathSyntax.system
+    return syntax.normalizeCase(FilePath(aText).canonical().text) == syntax.normalizeCase(FilePath(bText).canonical().text)
+  } catch (e : Throwable) {
+    return false
+  }
+}
+
+// os.makedirs, through os.mkdir, os.path.split, os.path.exists and os.path.isdir as the module
+// has them now (a program may have put its own there). The directories that are not there are
+// found first, the deepest first, each split off its child until one is there or nothing is left
+// to split off; then they are made from the top down: those above the leaf with the default mode,
+// a FileExistsError among them no matter, nor (with exist_ok) any error where a directory is
+// there after all; one whose last name is "." (its parent made just before) is not made again.
+// The leaf gets `mode`, and an error there matters unless exist_ok and a directory is there.
+internal fun __pyMakedirs(name : any?, mode : any?, existOk : bool) {
+  val os = __pyOsImport("os")
+  val pm = pyGetAttr(os, "path")
+  val missing : List<any?> = [name]
+  val tails : List<any?> = []
+  var at = name
+  while (true) {
+    var parts = pyCallM1(pm, "split", at) as PyTuple
+    if (!pyTruth(parts[1])) { parts = pyCallM1(pm, "split", parts[0]) as PyTuple }
+    tails.add(parts[1])
+    if (!pyTruth(parts[0]) or !pyTruth(parts[1]) or pyTruth(pyCallM1(pm, "exists", parts[0]))) { break }
+    at = parts[0]
+    missing.add(at)
+  }
+  var k = missing.size - 1
+  while (k >= 0) {
+    val dir = missing[k]
+    val leaf = k == 0
+    val tail = tails[k]
+    k -= 1
+    if (k + 1 < missing.size - 1 and (pyEqB(tail, ".") or pyEqB(tail, __pyOsDotBytes))) { continue }
+    try {
+      pyCallM2(os, "mkdir", dir, leaf ? mode : 0o777)
+    } catch (e : PyError) {
+      if (!e.exc.cls.isSubtype(pyOSErrorType)) { throw e }
+      val there = existOk and pyTruth(pyCallM1(pm, "isdir", dir))
+      if (!there and (leaf or !e.exc.cls.isSubtype(pyFileExistsErrorType))) { throw e }
+    }
+  }
+}
+internal lazy val __pyOsDotBytes : any? = pyEncode(".", "utf-8", "strict")
+
+// os.removedirs: the leaf directory, then each directory above it named in the path, as
+// os.path.split takes them off, until one cannot go (which is no error).
+internal fun __pyRemovedirs(name : any?) {
+  val os = __pyOsImport("os")
+  val pm = pyGetAttr(os, "path")
+  pyCallM1(os, "rmdir", name)
   var parts = pyCallM1(pm, "split", name) as PyTuple
   if (!pyTruth(parts[1])) { parts = pyCallM1(pm, "split", parts[0]) as PyTuple }
-  val head = parts[0]
-  val tail = parts[1]
-  if (pyTruth(head) and pyTruth(tail) and !pyTruth(pyCallM1(pm, "exists", head))) {
+  while (pyTruth(parts[0]) and pyTruth(parts[1])) {
     try {
-      __pyMakedirs(head, existOk)
+      pyCallM1(os, "rmdir", parts[0])
     } catch (e : PyError) {
-      if (!e.exc.cls.isSubtype(pyFileExistsErrorType)) { throw e }
+      if (!e.exc.cls.isSubtype(pyOSErrorType)) { throw e }
+      return
     }
-    if (pyEqB(tail, ".") or pyEqB(tail, pyEncode(".", "utf-8", "strict"))) { return }
+    parts = pyCallM1(pm, "split", parts[0]) as PyTuple
   }
-  try {
-    pyCallM1(__pyOsImport("os"), "mkdir", name)
-  } catch (e : PyError) {
-    if (!e.exc.cls.isSubtype(pyOSErrorType)) { throw e }
-    if (!existOk or !pyTruth(pyCallM1(pm, "isdir", name))) { throw e }
+}
+
+// os.renames: the directories the new path needs made first (os.makedirs), the rename, then
+// the directories the old path named removed as far as they are empty (os.removedirs).
+internal fun __pyRenames(old : any?, new : any?) {
+  val os = __pyOsImport("os")
+  val pm = pyGetAttr(os, "path")
+  val target = pyCallM1(pm, "split", new) as PyTuple
+  if (pyTruth(target[0]) and pyTruth(target[1]) and !pyTruth(pyCallM1(pm, "exists", target[0]))) { pyCallM1(os, "makedirs", target[0]) }
+  pyCallM2(os, "rename", old, new)
+  val source = pyCallM1(pm, "split", old) as PyTuple
+  if (pyTruth(source[0]) and pyTruth(source[1])) {
+    try {
+      pyCallM1(os, "removedirs", source[0])
+    } catch (e : PyError) {
+      if (!e.exc.cls.isSubtype(pyOSErrorType)) { throw e }
+    }
   }
 }
 

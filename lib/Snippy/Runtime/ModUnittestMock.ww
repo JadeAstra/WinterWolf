@@ -1,0 +1,2060 @@
+// unittest.mock for Snippy programs, written from the Library Reference's "unittest.mock" and
+// "unittest.mock — getting started" and CPython 3.14's answers to programs that use it: Mock,
+// MagicMock, NonCallableMock, NonCallableMagicMock, AsyncMock and PropertyMock (their records of
+// calls and awaits, return_value, side_effect, wraps, spec and spec_set, children, names and
+// reprs, the assert methods and their messages, reset_mock, configure_mock, attach_mock,
+// mock_add_spec, the magic methods MagicMock supports and what they give by default), call, ANY,
+// DEFAULT, sentinel, FILTER_DIR, create_autospec and seal. The patch family and mock_open are in
+// ModUnittestMockPatch.ww.
+// Each mock is an object of a class made for it alone (a subclass of the class it was made from),
+// as CPython's are, so that the magic methods set on one mock are its own. What a mock is (its
+// names and parents, children, calls, spec) is kept in a WinterWolf object in its `value`; its
+// classes' __getattribute__, __setattr__ and __delattr__ are Snippy functions, which the runtime
+// honours, so that each attribute read, set or deleted goes through them. Not here: ThreadingMock,
+// pickling mocks, the signatures of builtins (a mock spec'd on one takes any arguments).
+
+// ---- Small helpers ----
+
+internal val __mkModuleName = "unittest.mock"
+
+// A function of this module's with Python's parameters ([positional..., *args, keyword-only...,
+// **kwargs]): the runtime binds its calls, so their errors are CPython's own.
+internal fun __mkFn(qualname : string, params : view List<string>, positional : int, code : (List<any?>) -> any?,
+                    defaults : List<any?>? = null, kwonly : int = 0, kwDefaults : Map<string, any?>? = null,
+                    varargs : bool = false, kwargs : bool = false, posonly : int = 0, flags : int = 0) : PyFunction {
+  val dot = qualname.lastIndexOf(".")
+  val name = dot < 0 ? qualname : qualname[(dot + 1)..]
+  return PyFunctionN(code, PySpec(name, qualname, __mkModuleName, params, posonly, positional, kwonly, varargs, kwargs, 0, flags), defaults, kwDefaults)
+}
+
+// A property whose getter (and setter) are WinterWolf's.
+internal fun __mkProp(name : string, getter : (any?) -> any?, setter : ((any?, any?) -> any?)? = null) : PyProperty {
+  val g = PyBuiltin(name, { args, kw -> getter(args[0]) })
+  var s : any? = null
+  if (setter != null) {
+    val f = setter!!
+    s = PyBuiltin(name, { args, kw -> f(args[0], args[1]) })
+  }
+  return PyProperty(g, s, null, null)
+}
+
+internal fun __mkIsDunder(name : string) : bool => name.size > 4 and name.startsWith("__") and name.endsWith("__")
+
+internal fun __mkIsException(x : any?) : bool => x is PyExc or (x is PyType and (x as PyType).isSubtype(pyBaseExceptionType))
+
+// An AssertionError with `message`, raised from `cause` where it has one.
+internal fun __mkFail(message : string, cause : any?) : PyError {
+  val e = pyNewException(pyAssertionErrorType, [message])
+  return cause == null ? pyRaise(e) : pyRaiseFrom(e, cause)
+}
+
+// The keyword arguments of a call (the last kw.size of `args`, from `from` on) as a dict.
+internal fun __mkKwDict(args : view List<any?>, kw : view List<string>?) : PyDict {
+  val d = PyDict()
+  if (kw == null) { return d }
+  val n = kw!!.size
+  val start = args.size - n
+  for i in 0..<n { d.setStr(kw!![i], args[start + i]) }
+  return d
+}
+
+// A list or tuple itself (not a subclass), as a spec of names is.
+internal fun __mkIsList(x : any?) : bool => x is List<any?> or x is PyTuple
+
+internal fun __mkPformat(items : any?) : string => pyCall1(pyGetAttr(pyImport("pprint", 0, pyNoModule), "pformat"), items) as string
+
+// name(1, 'a', k=2): a call as the messages write it.
+internal fun __mkSignature(name : string, args : any?, kwargs : any?) : string {
+  val parts : List<string> = []
+  for a in pyIterable(args) { parts.add(pyRepr(a)) }
+  if (kwargs is PyDict) {
+    val d = kwargs as PyDict
+    for k in d.keyList() { parts.add("${pyStr(k)}=${pyRepr(d.get(k, null))}") }
+  } else if (kwargs != null) {
+    for k in pyIterable(kwargs) { parts.add("${pyStr(k)}=${pyRepr(pyGetItem(kwargs, k))}") }
+  }
+  return "$name(${parts.join(", ")})"
+}
+
+// ---- sentinel, DEFAULT, ANY ----
+
+internal lazy val __mkSentinelObjectType : PyType = pyLibClass("_SentinelObject", __mkModuleName, [pyObjectType], {
+  "__repr__": pyLibMethod("_SentinelObject", "__repr__") { self, a -> "sentinel." + pyStr(pyGetAttr(self, "name")) },
+  "__reduce__": pyLibMethod("_SentinelObject", "__reduce__") { self, a -> "sentinel." + pyStr(pyGetAttr(self, "name")) },
+  "__copy__": pyLibMethod("_SentinelObject", "__copy__") { self, a -> self },
+  "__deepcopy__": pyLibMethod("_SentinelObject", "__deepcopy__") { self, a -> self },
+})
+
+internal val __mkSentinels : Map<string, any?> = {:}
+
+// The sentinel of that name, one for each name.
+internal fun __mkSentinel(name : string) : any? {
+  val had = __mkSentinels[name, default = null]
+  if (had != null) { return had }
+  val o = PyObject(__mkSentinelObjectType)
+  o.setOwn("name", name)
+  __mkSentinels[name] = o
+  return o
+}
+
+internal lazy val __mkDefault : any? = __mkSentinel("DEFAULT")
+
+internal lazy val __mkSentinelType : PyType = pyLibClass("_Sentinel", __mkModuleName, [pyObjectType], {
+  "__getattr__": pyLibMethod("_Sentinel", "__getattr__") { self, a ->
+    val name = a.pos[0] as string
+    if (name == "__bases__") { throw pyAttributeError("", self, name) }
+    __mkSentinel(name)
+  },
+  "__reduce__": pyLibMethod("_Sentinel", "__reduce__") { self, a -> "sentinel" },
+})
+
+internal lazy val __mkSentinelObj : PyObject = PyObject(__mkSentinelType)
+
+internal lazy val __mkAnyType : PyType = pyLibClass("_ANY", __mkModuleName, [pyObjectType], {
+  "__eq__": pyLibMethod("_ANY", "__eq__") { self, a -> true },
+  "__ne__": pyLibMethod("_ANY", "__ne__") { self, a -> false },
+  "__repr__": pyLibMethod("_ANY", "__repr__") { self, a -> "<ANY>" },
+})
+
+internal lazy val __mkAny : PyObject = PyObject(__mkAnyType)
+
+// ---- call ----
+
+// A call as mocks record it and as `call` makes it: a tuple of (name, args, kwargs), or of
+// (args, kwargs) for call_args (`two`). An attribute of one, or a call of one, is another, named
+// after it (chainName: what that one is named from; null for `call` itself) with it as its
+// parent; `fromCall` where it was made by a call, not by an attribute.
+internal class __MkCall(cls : PyType) : PyObject(cls) {
+  var two = false
+  var chainName : string? = null
+  var chainParent : __MkCall? = null
+  var fromCall = true
+}
+
+internal fun __mkCallOf(name : string, args : PyTuple, kwargs : PyDict, two : bool, chainName : string?, parent : __MkCall?, fromCall : bool) : __MkCall {
+  val c = __MkCall(__mkCallType)
+  c.value = two ? PyTuple([args, kwargs]) : PyTuple([name, args, kwargs])
+  c.two = two
+  c.chainName = chainName
+  c.chainParent = parent
+  c.fromCall = fromCall
+  return c
+}
+
+internal fun __mkItems(c : __MkCall) : view List<any?> => (c.value as PyTuple).items
+internal fun __mkCArgs(c : __MkCall) : any? => c.two ? __mkItems(c)[0] : __mkItems(c)[1]
+internal fun __mkCKwargs(c : __MkCall) : any? => c.two ? __mkItems(c)[1] : __mkItems(c)[2]
+
+// call.name, or c.name: a call not made yet.
+internal fun __mkCallAttr(c : __MkCall, attr : string) : any? {
+  if (__mkIsDunder(attr)) { throw pyAttributeError(attr, c, attr) }
+  val chain = c.chainName
+  if (chain == null) { return __mkCallOf(attr, pyEmptyTuple, PyDict(), false, attr, null, false) }
+  val name = "${chain!!}.$attr"
+  return __mkCallOf(name, pyEmptyTuple, PyDict(), false, name, c, false)
+}
+
+// c(args): the call made.
+internal fun __mkCallCall(args : List<any?>, kw : List<string>?) : any? {
+  val c = args[0] as __MkCall
+  val nkw = kw == null ? 0 : kw!!.size
+  val pos = PyTuple(args[1..<(args.size - nkw)])
+  val kwargs = __mkKwDict(args, kw)
+  val chain = c.chainName
+  if (chain == null) { return __mkCallOf("", pos, kwargs, false, "()", null, true) }
+  return __mkCallOf(chain!!, pos, kwargs, false, chain!! + "()", c, true)
+}
+
+internal fun __mkCallRepr(c : __MkCall) : string {
+  if (!c.fromCall) {
+    val n = c.chainName ?: "call"
+    return n.startsWith("()") ? "call" + n : n
+  }
+  var name = "call"
+  if (!c.two) {
+    val own = pyStr(__mkItems(c)[0])
+    if (own.isNotEmpty()) { name = own.startsWith("()") ? "call" + own : "call." + own }
+  }
+  return __mkSignature(name, __mkCArgs(c), __mkCKwargs(c))
+}
+
+// c == other: other a tuple of 0 to 3 parts read as a call is (a name, args, kwargs, each where it
+// is told apart from the others); the names compared only where c has one, then (other's args and
+// kwargs) == (c's), the other's first, so that ANY in what a test expects is asked first.
+internal fun __mkCallEq(c : __MkCall, other : any?) : any? {
+  var oitems : view List<any?>? = null
+  if (other is PyTuple) {
+    oitems = (other as PyTuple).items
+  } else if (other is PyObject and (other as PyObject).value is PyTuple) {
+    oitems = ((other as PyObject).value as PyTuple).items
+  } else if (other is List<any?>) {
+    oitems = other as List<any?>
+  } else if (other is PyObject and (other as PyObject).value is List<any?> and (other as PyObject).cls.layout == 2) {
+    oitems = (other as PyObject).value as List<any?>
+  }
+  if (oitems == null) { return pyNotImplemented }
+  val o = oitems!!
+  if (other is __MkCall) {
+    val p = c.chainParent
+    val op = (other as __MkCall).chainParent
+    if (p != null and op != null and !pyEqB(p, op)) { return false }
+  }
+  val selfName = c.two ? "" : __mkItems(c)[0]
+  val selfArgs = __mkCArgs(c)
+  val selfKwargs = __mkCKwargs(c)
+  var otherName : any? = ""
+  var otherArgs : any? = pyEmptyTuple
+  var otherKwargs : any? = PyDict()
+  if (o.size == 3) {
+    otherName = o[0]
+    otherArgs = o[1]
+    otherKwargs = o[2]
+  } else if (o.size == 1) {
+    val v = o[0]
+    if (v is PyTuple) { otherArgs = v } else if (v is string) { otherName = v } else { otherKwargs = v }
+  } else if (o.size == 2) {
+    val first = o[0]
+    val second = o[1]
+    if (first is string) {
+      otherName = first
+      if (second is PyTuple) { otherArgs = second } else { otherKwargs = second }
+    } else {
+      otherArgs = first
+      otherKwargs = second
+    }
+  } else if (o.size > 3) {
+    return false
+  }
+  if (pyTruth(selfName) and !pyEqB(otherName, selfName)) { return false }
+  return pyEqB(PyTuple([otherArgs, otherKwargs]), PyTuple([selfArgs, selfKwargs]))
+}
+
+// The calls made along the chain to c, the first first.
+internal fun __mkChainCalls(c : __MkCall) : any? {
+  val found : List<any?> = []
+  var at : __MkCall? = c
+  while (at != null) {
+    if (at!!.fromCall) { found.add(at) }
+    at = at!!.chainParent
+  }
+  found.reverse()
+  return __mkCallList(found)
+}
+
+internal lazy val __mkCallType : PyType = pyLibClass("_Call", __mkModuleName, [pyTupleType], {
+  "__getattr__": pyLibMethod("_Call", "__getattr__") { self, a -> __mkCallAttr(self as __MkCall, a.pos[0] as string) },
+  "__call__": PyBuiltin("__call__", { args, kw -> __mkCallCall(args, kw) }),
+  "__repr__": pyLibMethod("_Call", "__repr__") { self, a -> __mkCallRepr(self as __MkCall) },
+  "__eq__": pyLibMethod("_Call", "__eq__") { self, a -> __mkCallEq(self as __MkCall, a.pos[0]) },
+  "__ne__": pyLibMethod("_Call", "__ne__") { self, a ->
+    val r = __mkCallEq(self as __MkCall, a.pos[0])
+    r === pyNotImplemented ? r : !(r as bool)
+  },
+  "args": __mkProp("args", { c -> __mkCArgs(c as __MkCall) }),
+  "kwargs": __mkProp("kwargs", { c -> __mkCKwargs(c as __MkCall) }),
+  "count": __mkProp("count", { c -> __mkCallAttr(c as __MkCall, "count") }),
+  "index": __mkProp("index", { c -> __mkCallAttr(c as __MkCall, "index") }),
+  "call_list": pyLibMethod("_Call", "call_list") { self, a -> __mkChainCalls(self as __MkCall) },
+})
+
+internal lazy val __mkCallObj : __MkCall = __mkCallOf("", pyEmptyTuple, PyDict(), false, null, null, false)
+
+// A call with no name, as call_args is (two) or mock_calls has them.
+internal fun __mkPlainCall(args : PyTuple, kwargs : PyDict, two : bool) : __MkCall => __mkCallOf("", args, kwargs, two, null, null, true)
+
+// ---- _CallList ----
+
+internal lazy val __mkCallListType : PyType = pyLibClass("_CallList", __mkModuleName, [pyListType], {
+  "__contains__": pyLibMethod("_CallList", "__contains__") { self, a -> __mkCallListHas(__mkListOf(self), a.pos[0]) },
+  "__repr__": pyLibMethod("_CallList", "__repr__") { self, a -> __mkPformat(__mkListOf(self)) },
+})
+
+internal fun __mkCallList(items : List<any?>) : PyObject {
+  val o = PyObject(__mkCallListType)
+  o.value = items
+  return o
+}
+
+// The items of a list, of a list's subclass, or of anything else that is iterable.
+internal fun __mkListOf(x : any?) : List<any?> {
+  if (x is PyObject and (x as PyObject).value is List<any?>) { return (x as PyObject).value as open List<any?> }
+  if (x is List<any?>) { return x as open List<any?> }
+  return pyIterable(x).toList()
+}
+
+internal fun __mkAppend(list : any?, item : any?) {
+  if (list is PyObject and (list as PyObject).value is List<any?>) {
+    ((list as PyObject).value as open List<any?>).add(item)
+  } else if (list is List<any?>) {
+    (list as open List<any?>).add(item)
+  } else if (list != null) {
+    pyCallM1(list, "append", item)
+  }
+}
+
+// value in a call list: a list of calls is in it where they come one after the other in it.
+internal fun __mkCallListHas(items : List<any?>, value : any?) : bool {
+  var sub : List<any?>? = null
+  if (value is List<any?>) {
+    sub = value as open List<any?>
+  } else if (value is PyObject and (value as PyObject).value is List<any?> and (value as PyObject).cls.layout == 2) {
+    sub = (value as PyObject).value as open List<any?>
+  }
+  if (sub == null) {
+    for it in items { if (pyEqB(it, value)) { return true } }
+    return false
+  }
+  val n = sub!!.size
+  var i = 0
+  while (i + n <= items.size) {
+    if (pyEqB(items[i..<(i + n)].toList(), sub)) { return true }
+    i += 1
+  }
+  return false
+}
+
+// ---- Signatures ----
+
+// The parameters calls are bound to, as inspect.Signature has them: each one's name, kind (0
+// positional-only, 1 positional or keyword, 2 *args, 3 keyword-only, 4 **kwargs) and whether it
+// must be given.
+internal class __MkSig(val names : view List<string>, val kinds : view List<int>, val required : view List<bool>)
+
+internal fun __mkSigOfFunction(f : PyFunction, skipFirst : bool) : __MkSig? {
+  val sp = f.spec
+  val names : List<string> = []
+  val kinds : List<int> = []
+  val required : List<bool> = []
+  val d = f.defaults
+  val firstDefault = sp.positional - (d == null ? 0 : d!!.size)
+  var start = 0
+  if (skipFirst) {
+    if (sp.positional > 0) { start = 1 } else if (!sp.hasVarargs) { return null }
+  }
+  for i in start..<sp.positional {
+    names.add(sp.params[i])
+    kinds.add(i < sp.posonly ? 0 : 1)
+    required.add(i < firstDefault)
+  }
+  var at = sp.positional
+  if (sp.hasVarargs) {
+    names.add(sp.params[at])
+    kinds.add(2)
+    required.add(false)
+    at += 1
+  }
+  val kd = f.kwdefaults
+  for i in 0..<sp.kwonly {
+    val n = sp.params[at + i]
+    names.add(n)
+    kinds.add(3)
+    required.add(kd == null or !(n in kd!!.keys))
+  }
+  at += sp.kwonly
+  if (sp.hasKwargs) {
+    names.add(sp.params[at])
+    kinds.add(4)
+    required.add(false)
+  }
+  return __MkSig(names, kinds, required)
+}
+
+// The signature calls of a mock spec'd on `x` are bound to: a function's (without its first
+// parameter where `eatSelf`), a bound method's without its self, a class's __init__'s without its
+// self (none for a class spec'd as an instance), a callable object's __call__'s. Null where Snippy
+// knows none (a builtin's): such a mock takes any arguments.
+internal fun __mkSigFor(x : any?, asInstance : bool, eatSelf : bool) : __MkSig? {
+  if (x is PyType) {
+    if (asInstance) { return null }
+    val init = (x as PyType).lookup("__init__")
+    return init is PyFunction ? __mkSigOfFunction(init as PyFunction, true) : null
+  }
+  if (x is PyClassMethod) {
+    val f = (x as PyClassMethod).function
+    return f is PyFunction ? __mkSigOfFunction(f as PyFunction, true) : null
+  }
+  if (x is PyStaticMethod) {
+    val f = (x as PyStaticMethod).function
+    return f is PyFunction ? __mkSigOfFunction(f as PyFunction, eatSelf) : null
+  }
+  if (x is PyFunction) { return __mkSigOfFunction(x as PyFunction, eatSelf) }
+  if (x is PyMethod) {
+    val f = (x as PyMethod).function
+    return f is PyFunction ? __mkSigOfFunction(f as PyFunction, true) : null
+  }
+  if (x is PyObject and __mkState(x) == null) {
+    val c = (x as PyObject).cls.lookup("__call__")
+    return c is PyFunction ? __mkSigOfFunction(c as PyFunction, true) : null
+  }
+  return null
+}
+
+// A call bound to `sig` as inspect.Signature.bind binds it: [args, kwargs] as BoundArguments gives
+// them; a TypeError with bind's messages where the call does not fit.
+internal fun __mkBind(sig : __MkSig, pos : view List<any?>, kw : PyDict) : List<any?> {
+  val n = sig.names.size
+  val bound : List<any?> = []
+  for i in 0..<n { bound.add(pyUnbound) }
+  val left = kw.copy()
+  val hasVarKw = n > 0 and sig.kinds[n - 1] == 4
+  var pi = 0
+  var ai = 0
+  while (ai < pos.size) {
+    if (pi >= n or sig.kinds[pi] >= 3) { throw pyTypeError("too many positional arguments") }
+    val kind = sig.kinds[pi]
+    if (kind == 2) {
+      bound[pi] = PyTuple(pos[ai..].toList())
+      ai = pos.size
+    } else {
+      if (kind == 1 and left.has(sig.names[pi])) { throw pyTypeError("multiple values for argument '${sig.names[pi]}'") }
+      bound[pi] = pos[ai]
+      ai += 1
+    }
+    pi += 1
+  }
+  var varkw = -1
+  for i in pi..<n {
+    val kind = sig.kinds[i]
+    val name = sig.names[i]
+    if (kind == 2) { continue }
+    if (kind == 4) {
+      varkw = i
+      continue
+    }
+    if (kind == 0 and left.has(name) and !hasVarKw) { throw pyTypeError("'$name' parameter is positional only, but was passed as a keyword") }
+    if (kind != 0 and left.has(name)) {
+      bound[i] = left.get(name, null)
+      left.remove(name)
+    } else if (sig.required[i]) {
+      throw pyTypeError("missing a required argument: '$name'")
+    }
+  }
+  if (left.count > 0) {
+    if (varkw < 0) { throw pyTypeError("got an unexpected keyword argument '${pyStr(left.keyList()[0])}'") }
+    bound[varkw] = left
+  }
+  val args : List<any?> = []
+  val kwargs = PyDict()
+  var kwStarted = false
+  for i in 0..<n {
+    val kind = sig.kinds[i]
+    val v = bound[i]
+    if (!kwStarted) {
+      if (kind >= 3) {
+        kwStarted = true
+      } else if (v === pyUnbound) {
+        kwStarted = true
+        continue
+      } else {
+        if (kind == 2) { args.addAll((v as PyTuple).items) } else { args.add(v) }
+        continue
+      }
+    }
+    if (v === pyUnbound or kind == 2) { continue }
+    if (kind == 4) {
+      val extra = v as PyDict
+      for k in extra.keyList() { kwargs.set(k, extra.get(k, null)) }
+    } else {
+      kwargs.setStr(sig.names[i], v)
+    }
+  }
+  return [PyTuple(args), kwargs]
+}
+
+// ---- What a mock is ----
+
+internal val __mkCallable = 1
+internal val __mkMagic = 2
+internal val __mkAsync = 4
+internal val __mkProperty = 8
+
+internal object __MkDeletedT {
+  override fun toString() : string => "<deleted>"
+}
+internal val __mkDeleted : any = __MkDeletedT
+
+// An attribute of an autospecced mock not made yet: made with create_autospec the first time it
+// is asked for.
+internal class __MkLazy(val spec : any?, val specSet : bool, val instance : bool)
+
+// What CPython keeps in a mock's private attributes. `kind`: callable, magic, async, property.
+internal class __MkState(val kind : int) {
+  var name : string? = null          // its own name (_mock_name)
+  var parent : PyObject? = null      // the mock it is an attribute of (method_calls go up through it)
+  var newName : string = ""          // its name in its parent's mock_calls: "()" for a return value
+  var newParent : PyObject? = null   // the mock whose mock_calls its calls go up to
+  val children : Map<string, any?> = {:}
+  var returnValue : any? = __mkDefault  // as set; DEFAULT where none was
+  var madeReturn : PyObject? = null     // the child made for it where none was set
+  var sideEffect : any? = null
+  var wraps : any? = null
+  var called = false
+  var callCount = 0
+  var callArgs : any? = null
+  var callArgsList : any? = __mkCallList([])
+  var mockCalls : any? = __mkCallList([])
+  var methodCalls : any? = __mkCallList([])
+  var specClass : any? = null
+  var methods : Set<string>? = null
+  var specSet = false
+  var specSig : __MkSig? = null      // calls matched through it in the asserts
+  var checkSig : __MkSig? = null     // calls checked against it (autospec)
+  var specAsyncs : Set<string>? = null
+  var sealed = false
+  var unsafe = false
+  var hidden : Set<string>? = null   // magic methods taken from it: none on its class
+  var magic : Map<string, any?>? = null
+  var awaitCount = 0
+  var awaitArgs : any? = null
+  var awaitArgsList : any? = null
+  var delegate : PyFunction? = null  // the function create_autospec made around it
+  var lazy : Map<string, __MkLazy>? = null
+}
+
+internal fun __mkState(x : any?) : __MkState? {
+  if (x is PyObject) {
+    val v = (x as PyObject).value
+    if (v is __MkState) { return v as __MkState }
+  }
+  return null
+}
+
+internal fun __mkKindOf(cls : PyType) : int {
+  var k = 0
+  if (cls.isSubtype(__mkMockType)) { k = k | __mkCallable }
+  if (cls.isSubtype(__mkNonCallableMagicType) or cls.isSubtype(__mkMagicType) or cls.isSubtype(__mkAsyncType)) { k = k | __mkMagic }
+  if (cls.isSubtype(__mkAsyncType)) { k = k | __mkAsync }
+  if (cls.isSubtype(__mkPropertyType)) { k = k | __mkProperty }
+  return k
+}
+
+internal fun __mkNewState(cls : PyType) : __MkState {
+  val s = __MkState(__mkKindOf(cls))
+  if ((s.kind & __mkAsync) != 0) { s.awaitArgsList = __mkCallList([]) }
+  return s
+}
+
+// Its state, made where a program's own __new__ made it without one.
+internal fun __mkS(o : PyObject) : __MkState {
+  val v = o.value
+  if (v is __MkState) { return v as __MkState }
+  val made = __mkNewState(o.cls)
+  o.value = made
+  return made
+}
+
+// The mock `x` is, or holds: a mock, or the function create_autospec made around one.
+internal fun __mkInner(x : any?) : PyObject? {
+  if (__mkState(x) != null) { return x as PyObject }
+  if (x is PyFunction) {
+    val a = (x as PyFunction).attrs
+    if (a != null) {
+      val m = a!!.get("mock", null)
+      if (__mkState(m) != null) { return m as PyObject }
+    }
+  }
+  return null
+}
+
+// A class made for one mock: a subclass of `cls` of the same name.
+internal fun __mkInstanceType(cls : PyType) : PyType {
+  val t = PyType(cls.name, cls.qualname, cls.module)
+  t.bases = [cls]
+  val mro : List<PyType> = [t]
+  mro.addAll(cls.mro)
+  t.mro = mro
+  t.layout = cls.layout
+  t.metaclass = cls.metaclass
+  t.dict["__module__"] = cls.module
+  t.dict["__doc__"] = cls.dict["__doc__", default = null]
+  return t
+}
+
+internal fun __mkMake(cls : PyType) : PyObject {
+  val o = PyObject(__mkInstanceType(cls))
+  o.value = __mkNewState(cls)
+  return o
+}
+
+internal fun __mkIsLibType(t : PyType) : bool =>
+  t === __mkMockType or t === __mkMagicType or t === __mkNonCallableType or t === __mkNonCallableMagicType or t === __mkAsyncType or t === __mkPropertyType
+
+// The class it was made from (a program's subclass, or one of this module's).
+internal fun __mkOwnType(o : PyObject) : PyType => o.cls.mro.size > 1 and !__mkIsLibType(o.cls) ? o.cls.mro[1] : o.cls
+
+// ---- Names and reprs ----
+
+internal fun __mkMockName(s : __MkState) : string {
+  val n = s.name
+  return n == null or n!!.isEmpty() ? "mock" : n!!
+}
+
+// Its name from the mock at the top: mock.foo().bar.
+internal fun __mkFullName(o : PyObject) : string {
+  val parts : List<string> = []
+  var s = __mkS(o)
+  var guard = 0
+  while (s.newParent != null and guard < 100000) {
+    parts.add(s.newName)
+    s = __mkS(s.newParent!!)
+    guard += 1
+  }
+  var out = __mkMockName(s)
+  var i = parts.size - 1
+  while (i >= 0) {
+    val n = parts[i]
+    out += n == "()" ? n : "." + n
+    i -= 1
+  }
+  return out
+}
+
+internal fun __mkRepr(o : PyObject) : string {
+  val s = __mkS(o)
+  val name = __mkFullName(o)
+  var out = "<" + o.cls.name
+  if (name != "mock" and name != "mock.") { out += " name=" + pyRepr(name) }
+  val sc = s.specClass
+  if (sc != null) {
+    val n = sc is PyType ? (sc as PyType).name : pyStr(pyGetAttr(sc, "__name__"))
+    out += (s.specSet ? " spec_set=" : " spec=") + pyRepr(n)
+  }
+  return out + " id='${pyStr(pyId(o))}'>"
+}
+
+// ---- Children ----
+
+// value made the child of `parent` (named `name` where not null, its newName where not null),
+// where it is a mock with no name or parent of its own and not one of parent's parents.
+internal fun __mkAdopt(parent : PyObject, value : any?, name : string?, newName : string?) : bool {
+  val v = __mkInner(value)
+  if (v == null) { return false }
+  val vs = __mkS(v!!)
+  val own = vs.name
+  if ((own != null and own!!.isNotEmpty()) or vs.newName.isNotEmpty() or vs.parent != null or vs.newParent != null) { return false }
+  var p : PyObject? = parent
+  var guard = 0
+  while (p != null and guard < 100000) {
+    if (p === v) { return false }
+    p = __mkS(p!!).newParent
+    guard += 1
+  }
+  if (newName != null) {
+    vs.newParent = parent
+    vs.newName = newName!!
+  }
+  if (name != null) {
+    vs.parent = parent
+    vs.name = name
+  }
+  return true
+}
+
+internal val __mkAsyncMethodMagics : view List<string> = ["__aenter__", "__aexit__", "__anext__"]
+
+// The class of a child `newName` of o: an AsyncMock for what its spec has as an async function;
+// an AsyncMock's are AsyncMocks but for its sync magic methods and its spec's other names; a
+// MagicMock's async magic methods are AsyncMocks; a PropertyMock's are MagicMocks; a
+// NonCallable one's are Mocks or MagicMocks; else of the class o was made from.
+internal fun __mkChildType(o : PyObject, s : __MkState, newName : string) : PyType {
+  val asyncs = s.specAsyncs
+  if (asyncs != null and newName in asyncs!!) { return __mkAsyncType }
+  if ((s.kind & __mkAsync) != 0) {
+    val methods = s.methods
+    if (newName in __mkSyncMagicSet or (methods != null and newName in methods!!)) { return __mkMagicType }
+    return __mkAsyncType
+  }
+  if ((s.kind & __mkProperty) != 0) { return __mkMagicType }
+  if ((s.kind & __mkCallable) == 0) { return (s.kind & __mkMagic) != 0 ? __mkMagicType : __mkMockType }
+  if ((s.kind & __mkMagic) != 0 and newName in __mkAsyncMethodMagics) { return __mkAsyncType }
+  return __mkOwnType(o)
+}
+
+// A child of o: `attr` names it in the error where o is sealed.
+internal fun __mkNewChild(o : PyObject, s : __MkState, attr : string, name : string?, parent : PyObject?, newName : string, wraps : any?) : PyObject {
+  if (s.sealed) { throw pyAttributeError("${__mkFullName(o)}.$attr", o, attr) }
+  val t = __mkChildType(o, s, newName)
+  if (__mkIsLibType(t)) {
+    val c = __mkMake(t)
+    val cs = __mkS(c)
+    cs.name = name
+    cs.parent = parent
+    cs.newName = newName
+    cs.newParent = o
+    cs.wraps = wraps
+    return c
+  }
+  val values : List<any?> = [name, parent, newName, o]
+  val names : List<string> = ["name", "parent", "_new_name", "_new_parent"]
+  if (wraps != null) {
+    values.add(wraps)
+    names.add("wraps")
+  }
+  val made = pyCallV(t, values, names)
+  return made as PyObject
+}
+
+// Its return value: the one set, else the child made for it.
+internal fun __mkReturnValue(o : PyObject, s : __MkState) : any? {
+  val d = s.delegate
+  if (d != null and d!!.attrs != null) {
+    val v = d!!.attrs!!.get("return_value", pyUnbound)
+    if (v !== pyUnbound and v !== __mkDefault) { return v }
+  }
+  if (s.returnValue !== __mkDefault) { return s.returnValue }
+  val made = s.madeReturn
+  if (made != null) { return made }
+  val c = __mkNewChild(o, s, "return_value", null, null, "()", null)
+  s.madeReturn = c
+  return c
+}
+
+internal fun __mkSetReturnValue(o : PyObject, s : __MkState, v : any?) {
+  val d = s.delegate
+  if (d != null) {
+    pySetAttr(d, "return_value", v)
+    return
+  }
+  s.returnValue = v
+  s.madeReturn = null
+  __mkAdopt(o, v, null, "()")
+}
+
+// What side_effect is given as: an iterable other than an exception or a callable as its iterator.
+internal fun __mkTryIter(v : any?) : any? {
+  if (v == null or __mkIsException(v) or pyTruth(pyCallable(v))) { return v }
+  try {
+    return pyIter(v)
+  } catch (e : PyError) {
+    if (e.exc.cls.isSubtype(pyTypeErrorType)) { return v }
+    throw e
+  }
+}
+
+internal fun __mkSetSideEffect(o : PyObject, s : __MkState, v : any?) {
+  val made = __mkTryIter(v)
+  val d = s.delegate
+  if (d != null) {
+    pySetAttr(d, "side_effect", made)
+    return
+  }
+  s.sideEffect = made
+}
+
+// Its side effect: the one create_autospec's function has, where it has one.
+internal fun __mkSideEffect(s : __MkState) : any? {
+  val d = s.delegate
+  if (d == null) { return s.sideEffect }
+  val a = d!!.attrs
+  if (a == null) { return null }
+  val v = a!!.get("side_effect", null)
+  val made = __mkTryIter(v)
+  if (made !== v) { a!!.set("side_effect", made) }
+  return made
+}
+
+// ---- Attributes ----
+
+internal val __mkPrefixes : view List<string> = ["assert", "assret", "asert", "aseert", "assrt"]
+internal lazy val __mkDenied : Set<string> = run {
+  val d = Set<string>()
+  for n in ["called_once", "called_with", "called_once_with", "any_call", "has_calls", "not_called"] { d.add(n) }
+  d
+}
+
+// An attribute it has none of: a child, made the first time it is asked for, unless its spec has
+// no such name, the name is a magic one, looks like a misspelt assertion, or it was deleted.
+internal fun __mkMissing(o : PyObject, s : __MkState, name : string) : any? {
+  if (name == "_mock_methods" or name == "_mock_unsafe" or name == "_mock_check_sig") { throw pyAttributeError(name, o, name) }
+  val methods = s.methods
+  if (methods != null) {
+    if (!(name in methods!!) or name in __mkAllMagicSet) { throw pyAttributeError("Mock object has no attribute '$name'", o, name) }
+  } else if (__mkIsDunder(name)) {
+    throw pyAttributeError(name, o, name)
+  }
+  if (!s.unsafe and (methods == null or !(name in methods!!))) {
+    var bad = name in __mkDenied
+    if (!bad) { for p in __mkPrefixes { if (name.startsWith(p)) { bad = true; break } } }
+    if (bad) { throw pyAttributeError("'$name' is not a valid assertion. Use a spec for the mock if '$name' is meant to be an attribute.", o, name) }
+  }
+  val had = s.children[name, default = pyUnbound]
+  if (had === __mkDeleted) { throw pyAttributeError(name, o, name) }
+  if (had !== pyUnbound) { return had }
+  val lazy = s.lazy
+  if (lazy != null) {
+    val l = lazy!![name]
+    if (l != null) {
+      lazy!!.remove(name)
+      val made = __mkAutospec(l!!.spec, l!!.specSet, l!!.instance, o, name, null, false)
+      s.children[name] = made
+      return made
+    }
+  }
+  var w : any? = null
+  if (s.wraps != null) { w = pyGetAttr(s.wraps, name) }
+  val made = __mkNewChild(o, s, name, name, o, name, w)
+  s.children[name] = made
+  return made
+}
+
+// What CPython keeps in a mock's private attributes, as programs read them.
+internal fun __mkPrivate(o : PyObject, s : __MkState, name : string) : any? {
+  return when (name) {
+    "_mock_name" -> s.name
+    "_mock_new_name" -> s.newName
+    "_mock_parent" -> s.parent
+    "_mock_new_parent" -> s.newParent
+    "_mock_children" -> {
+      val d = PyDict()
+      for (k, v) in s.children { if (v !== __mkDeleted) { d.setStr(k, v) } }
+      d
+    }
+    "_mock_return_value" -> s.returnValue !== __mkDefault ? s.returnValue : (s.madeReturn ?: __mkDefault)
+    "_mock_side_effect" -> s.sideEffect
+    "_mock_wraps" -> s.wraps
+    "_mock_sealed" -> s.sealed
+    "_mock_methods" -> {
+      val ms = s.methods
+      if (ms == null) { null } else {
+        val l : List<any?> = []
+        for n in ms!! { l.add(n) }
+        l
+      }
+    }
+    "_spec_class" -> s.specClass
+    "_spec_set" -> s.specSet ? true : null
+    "_mock_delegate" -> s.delegate
+    else -> pyUnbound
+  }
+}
+
+internal fun __mkGetAttribute(self : any?, nameAny : any?) : any? {
+  val o = self as PyObject
+  val name = nameAny as string
+  if (name.startsWith("_")) {
+    val s = __mkS(o)
+    if (name == "__class__") { return s.specClass ?: o.cls }
+    val hid = s.hidden
+    if (hid != null and name in hid!!) { return __mkMissing(o, s, name) }
+    if (name.startsWith("_mock_") or name.startsWith("_spec_")) {
+      val v = __mkPrivate(o, s, name)
+      if (v !== pyUnbound) { return v }
+    }
+  }
+  if (name.startsWith("__") and name in __mkMagicSet) {
+    val entry = o.cls.lookup(name)
+    if (entry !== pyUnbound and entry === __mkMagicMembers[name, default = null]) { return __mkMagicGet(o, name) }
+  }
+  val v = pyGenericGetAttr(o, name)
+  if (v !== pyUnbound) { return v }
+  return __mkMissing(o, __mkS(o), name)
+}
+
+internal lazy val __mkAllowed : Set<string> = run {
+  val d = Set<string>()
+  for n in ["return_value", "_mock_return_value", "side_effect", "_mock_side_effect", "_mock_parent", "_mock_new_parent", "_mock_name", "_mock_new_name"] { d.add(n) }
+  d
+}
+
+internal lazy val __mkUnsupported : Set<string> = run {
+  val d = Set<string>()
+  for n in ["__getattr__", "__setattr__", "__init__", "__new__", "__prepare__", "__instancecheck__", "__subclasscheck__", "__del__"] { d.add(n) }
+  d
+}
+
+// Whether it has the attribute: its own, its class's, a child's.
+internal fun __mkHas(o : PyObject, s : __MkState, name : string) : bool {
+  if (o.ownAttr(name) !== pyUnbound) { return true }
+  val c = s.children[name, default = pyUnbound]
+  if (c !== pyUnbound) { return c !== __mkDeleted }
+  if (o.cls.lookup(name) !== pyUnbound) { return true }
+  return s.lazy != null and name in s.lazy!!.keys
+}
+
+internal fun __mkSetAttr(self : any?, nameAny : any?, value : any?) : any? {
+  val o = self as PyObject
+  val name = nameAny as string
+  val s = __mkS(o)
+  if (name in __mkAllowed) {
+    when (name) {
+      "return_value" -> __mkSetReturnValue(o, s, value)
+      "side_effect" -> __mkSetSideEffect(o, s, value)
+      "_mock_return_value" -> s.returnValue = value
+      "_mock_side_effect" -> s.sideEffect = value
+      "_mock_parent" -> s.parent = value as? PyObject
+      "_mock_new_parent" -> s.newParent = value as? PyObject
+      "_mock_name" -> s.name = value == null ? null : pyStr(value)
+      else -> s.newName = value == null ? "" : pyStr(value)
+    }
+    return null
+  }
+  val methods = s.methods
+  if (s.specSet and methods != null and !(name in methods!!) and o.ownAttr(name) === pyUnbound) {
+    throw pyAttributeError("Mock object has no attribute '$name'", o, name)
+  }
+  if (name in __mkUnsupported) { throw pyAttributeError("Attempting to set unsupported magic method '$name'.", o, name) }
+  if (name in __mkAllMagicSet) {
+    if (methods != null and !(name in methods!!)) { throw pyAttributeError("Mock object has no attribute '$name'", o, name) }
+    __mkSetMagic(o, s, name, value)
+    return null
+  }
+  if (name == "__class__") {
+    s.specClass = value
+    return null
+  }
+  if (__mkAdopt(o, value, name, name)) { s.children[name] = value }
+  if (s.sealed and !__mkHas(o, s, name)) { throw pyAttributeError("Cannot set ${__mkFullName(o)}.$name", o, name) }
+  pyGenericSetAttr(o, name, value)
+  return null
+}
+
+internal fun __mkDelAttr(self : any?, nameAny : any?) : any? {
+  val o = self as PyObject
+  val name = nameAny as string
+  val s = __mkS(o)
+  if (name in __mkAllMagicSet) {
+    val hid = s.hidden
+    val onClass = name in o.cls.dict.keys or ((s.kind & __mkMagic) != 0 and name in __mkMagicSet)
+    if (onClass and !(hid != null and name in hid!!)) {
+      __mkMask(o, s, name)
+      pyTypeChanged()
+      if (o.ownAttr(name) === pyUnbound) { return null }
+    }
+  }
+  val had = s.children[name, default = pyUnbound]
+  if (o.ownAttr(name) !== pyUnbound) {
+    pyGenericDelAttr(o, name)
+  } else if (had === __mkDeleted) {
+    throw pyAttributeError(name, o, name)
+  }
+  s.children[name] = __mkDeleted
+  return null
+}
+
+// A magic method taken from its class: object's where object has one, else none at all.
+internal fun __mkMask(o : PyObject, s : __MkState, name : string) {
+  val fallback = pyObjectType.lookup(name)
+  if (fallback === pyUnbound) {
+    o.cls.dict[name] = null
+    if (s.hidden == null) { s.hidden = Set<string>() }
+    s.hidden!!.add(name)
+  } else {
+    o.cls.dict[name] = fallback
+  }
+  val m = s.magic
+  if (m != null) { m!!.remove(name) }
+}
+
+// m.__len__ = value: on its own class, so that len(m) finds it; a function there is a method.
+internal fun __mkSetMagic(o : PyObject, s : __MkState, name : string, value : any?) {
+  if (__mkInner(value) != null) {
+    __mkAdopt(o, value, null, name)
+    s.children[name] = value
+  }
+  o.cls.dict[name] = value
+  val hid = s.hidden
+  if (hid != null) { hid!!.remove(name) }
+  val m = s.magic
+  if (m != null) { m!!.remove(name) }
+  pyTypeChanged()
+}
+
+internal fun __mkFilterDir() : bool {
+  val m = __mkModuleObj
+  if (m == null) { return true }
+  val v = m!!.get("FILTER_DIR")
+  return v === pyUnbound or pyTruth(v)
+}
+
+// dir(m): with FILTER_DIR (the default), its spec's names, its classes' public names, its own
+// attributes and its children; else object's dir.
+internal fun __mkDir(o : PyObject) : any? {
+  if (!__mkFilterDir()) { return __pyDirPlain(o) }
+  val s = __mkS(o)
+  val seen = Set<string>()
+  val out : List<any?> = []
+  fun add(n : string) {
+    if (!(n in seen)) {
+      seen.add(n)
+      out.add(n)
+    }
+  }
+  val methods = s.methods
+  if (methods != null) { for n in methods!! { add(n) } }
+  for t in o.cls.mro {
+    for k in t.dict.keys { if (!k.startsWith("_")) { add(k) } }
+  }
+  for k in o.ownNames() {
+    val n = k as string
+    if (!n.startsWith("_") or __mkIsDunder(n)) { add(n) }
+  }
+  for (k, v) in s.children { if (v !== __mkDeleted) { add(k) } }
+  val lazy = s.lazy
+  if (lazy != null) { for k in lazy!!.keys { add(k) } }
+  pySortList(out, null, false)
+  return out
+}
+
+// ---- Calls ----
+
+// Its calls' records, as CPython's mock keeps them: called, call_count, call_args and
+// call_args_list of its own; mock_calls of its own and of each mock above it by newParent, named
+// from there; method_calls of each above it by parent, as long as the chain of parents goes on.
+internal fun __mkRecord(s : __MkState, args : PyTuple, kwargs : PyDict) : __MkCall {
+  s.called = true
+  s.callCount += 1
+  val two = __mkPlainCall(args, kwargs, true)
+  s.callArgs = two
+  __mkAppend(s.callArgsList, two)
+  __mkAppend(s.mockCalls, __mkPlainCall(args, kwargs, false))
+  var method = s.parent != null
+  var methodName = s.name ?: ""
+  var mockName = s.newName
+  var isCall = mockName == "()"
+  var p = s.newParent
+  var guard = 0
+  while (p != null and guard < 100000) {
+    val ps = __mkS(p!!)
+    if (method) {
+      __mkAppend(ps.methodCalls, __mkCallOf(methodName, args, kwargs, false, null, null, true))
+      method = ps.parent != null
+      if (method) { methodName = (ps.name ?: "") + "." + methodName }
+    }
+    __mkAppend(ps.mockCalls, __mkCallOf(mockName, args, kwargs, false, null, null, true))
+    if (ps.newName.isNotEmpty()) {
+      val dot = isCall ? "" : "."
+      isCall = ps.newName == "()"
+      mockName = ps.newName + dot + mockName
+    }
+    p = ps.newParent
+    guard += 1
+  }
+  __mkSyncDelegate(s, false)
+  return two
+}
+
+// What create_autospec's function shows of the calls of the mock inside it.
+internal fun __mkSyncDelegate(s : __MkState, lists : bool) {
+  val d = s.delegate
+  if (d == null) { return }
+  if (d!!.attrs == null) { d!!.attrs = PyDict() }
+  val a = d!!.attrs!!
+  a.setStr("called", s.called)
+  a.setStr("call_count", s.callCount)
+  a.setStr("call_args", s.callArgs)
+  if (lists) {
+    a.setStr("call_args_list", s.callArgsList)
+    a.setStr("mock_calls", s.mockCalls)
+    a.setStr("method_calls", s.methodCalls)
+  }
+}
+
+internal fun __mkNextOf(it : any?) : any? {
+  val v = pyNext(it)
+  if (v === pyEnd) { throw pyStopIteration(null) }
+  return v
+}
+
+// m(...): checked against its signature (autospec), recorded, then what it gives.
+internal fun __mkCalled(args : List<any?>, kw : List<string>?) : any? {
+  val o = args[0] as PyObject
+  val s = __mkS(o)
+  val nkw = kw == null ? 0 : kw!!.size
+  val pos = PyTuple(args[1..<(args.size - nkw)].toList())
+  val kwargs = __mkKwDict(args, kw)
+  val sig = s.checkSig
+  if (sig != null) { __mkBind(sig!!, pos.items, kwargs) }
+  val two = __mkRecord(s, pos, kwargs)
+  val rest = args[1..].toList()
+  if ((s.kind & __mkAsync) != 0) {
+    return pyNativeCoroutine("AsyncMockMixin._execute_mock_call", { g -> __mkAwaited(g, o, s, rest, kw, two) })
+  }
+  return __mkExecute(o, s, rest, kw)
+}
+
+// What a call gives: its side effect's (an exception raised; an iterator's next, an exception
+// there raised; a function's result, DEFAULT meaning none), else its return value set, else what
+// it wraps gives, else its return value made.
+internal fun __mkExecute(o : PyObject, s : __MkState, args : List<any?>, kw : List<string>?) : any? {
+  val effect = __mkSideEffect(s)
+  if (effect != null) {
+    if (__mkIsException(effect)) { throw pyRaise(effect) }
+    var result : any? = null
+    if (pyTruth(pyCallable(effect))) {
+      result = pyCallV(effect, args, kw)
+    } else {
+      result = __mkNextOf(effect)
+      if (__mkIsException(result)) { throw pyRaise(result) }
+    }
+    if (result !== __mkDefault) { return result }
+  }
+  if (s.returnValue !== __mkDefault) { return s.returnValue }
+  val d = s.delegate
+  if (d != null and d!!.attrs != null) {
+    val v = d!!.attrs!!.get("return_value", __mkDefault)
+    if (v !== __mkDefault) { return v }
+  }
+  if (s.wraps != null) { return pyCallV(s.wraps, args, kw) }
+  return __mkReturnValue(o, s)
+}
+
+internal fun __mkIsCoroutineFunction(f : any?) : bool {
+  if (f is PyFunction) { return ((f as PyFunction).spec.flags & 2) != 0 }
+  if (f is PyMethod) { return __mkIsCoroutineFunction((f as PyMethod).function) }
+  val s = __mkState(f)
+  return s != null and (s!!.kind & __mkAsync) != 0
+}
+
+// An AsyncMock's call awaited: recorded as awaited, then what it gives as __mkExecute's, a
+// coroutine function's result awaited, StopAsyncIteration where its iterator has run out.
+internal suspend fun __mkAwaited(g : PyGenerator, o : PyObject, s : __MkState, args : List<any?>, kw : List<string>?, two : any?) : any? {
+  s.awaitCount += 1
+  s.awaitArgs = two
+  __mkAppend(s.awaitArgsList, two)
+  val effect = __mkSideEffect(s)
+  if (effect != null) {
+    if (__mkIsException(effect)) { throw pyRaise(effect) }
+    var result : any? = null
+    if (pyTruth(pyCallable(effect))) {
+      result = pyCallV(effect, args, kw)
+      if (__mkIsCoroutineFunction(effect)) { result = pyAwait(g, result) }
+    } else {
+      val v = pyNext(effect)
+      if (v === pyEnd) { throw pyRaise(pyNewException(pyStopAsyncIterationType, [])) }
+      if (__mkIsException(v)) { throw pyRaise(v) }
+      result = v
+    }
+    if (result !== __mkDefault) { return result }
+  }
+  if (s.returnValue !== __mkDefault) { return s.returnValue }
+  val w = s.wraps
+  if (w != null) {
+    val r = pyCallV(w, args, kw)
+    return __mkIsCoroutineFunction(w) ? pyAwait(g, r) : r
+  }
+  return __mkReturnValue(o, s)
+}
+
+// ---- Magic methods ----
+
+internal val __mkMagicNames : view List<string> = [
+  "__abs__", "__add__", "__aenter__", "__aexit__", "__aiter__", "__and__", "__anext__", "__bool__", "__ceil__", "__complex__",
+  "__contains__", "__delitem__", "__divmod__", "__enter__", "__eq__", "__exit__", "__float__", "__floor__", "__floordiv__",
+  "__fspath__", "__ge__", "__getitem__", "__gt__", "__hash__", "__iadd__", "__iand__", "__ifloordiv__", "__ilshift__",
+  "__imatmul__", "__imod__", "__imul__", "__index__", "__int__", "__invert__", "__ior__", "__ipow__", "__irshift__", "__isub__",
+  "__iter__", "__itruediv__", "__ixor__", "__le__", "__len__", "__lshift__", "__lt__", "__matmul__", "__mod__", "__mul__",
+  "__ne__", "__neg__", "__next__", "__or__", "__pos__", "__pow__", "__radd__", "__rand__", "__rdivmod__", "__rfloordiv__",
+  "__rlshift__", "__rmatmul__", "__rmod__", "__rmul__", "__ror__", "__round__", "__rpow__", "__rrshift__", "__rshift__",
+  "__rsub__", "__rtruediv__", "__rxor__", "__setitem__", "__sizeof__", "__str__", "__sub__", "__truediv__", "__trunc__", "__xor__"]
+
+internal val __mkOtherMagics : view List<string> = ["__get__", "__set__", "__delete__", "__reversed__", "__missing__", "__reduce__",
+  "__reduce_ex__", "__getinitargs__", "__getnewargs__", "__getstate__", "__setstate__", "__getformat__", "__repr__", "__dir__",
+  "__subclasses__", "__format__", "__getnewargs_ex__"]
+
+internal lazy val __mkMagicSet : Set<string> = run {
+  val d = Set<string>()
+  for n in __mkMagicNames { d.add(n) }
+  d
+}
+
+internal lazy val __mkAllMagicSet : Set<string> = run {
+  val d = Set<string>()
+  for n in __mkMagicNames { d.add(n) }
+  for n in __mkOtherMagics { d.add(n) }
+  d
+}
+
+internal lazy val __mkSyncMagicSet : Set<string> = run {
+  val d = Set<string>()
+  for n in __mkMagicNames { if (!(n in __mkAsyncMethodMagics)) { d.add(n) } }
+  d
+}
+
+// What MagicMock's classes have for each magic method: a builtin that calls the mock's child of
+// that name, made the first time it is asked for, with what MagicMock gives by default; reading
+// the attribute gives the child itself (__getattribute__ sees the builtin on its class).
+internal lazy val __mkMagicMembers : Map<string, any?> = run {
+  val m : Map<string, any?> = {:}
+  for n in __mkMagicNames {
+    val name = n
+    m[name] = PyBuiltin(name, { args, kw ->
+      if (args.isEmpty() or __mkState(args[0]) == null) { throw pyTypeError("descriptor '$name' needs a mock") }
+      pyCallV(__mkMagicGet(args[0] as PyObject, name), args[1..].toList(), kw)
+    }).also { it.owner = "MagicMixin" }
+  }
+  m
+}
+
+internal fun __mkMagicGet(o : PyObject, name : string) : any? {
+  val s = __mkS(o)
+  var m = s.magic
+  if (m != null) {
+    val had = m!![name]
+    if (had != null) { return had }
+  }
+  val c = __mkNewChild(o, s, name, name, null, name, null)
+  __mkMagicDefault(o, c, name)
+  if (m == null) {
+    m = {:}
+    s.magic = m
+  }
+  m!![name] = c
+  s.children[name] = c
+  return c
+}
+
+internal fun __mkIdentityHash(o : PyObject) : int => o.identity() >>> 4
+
+// What a magic method's child gives by default: a value for most, worked out from the mock for
+// __hash__, __str__, __sizeof__ and __fspath__, and a side effect for __eq__ and __ne__ (the
+// return value set, else identity) and __iter__ and __aiter__ (an iterator over the return value
+// set, else over nothing).
+internal fun __mkMagicDefault(o : PyObject, c : PyObject, name : string) {
+  val cs = __mkState(c)
+  if (cs == null) { return }
+  val st = cs!!
+  when (name) {
+    "__lt__", "__gt__", "__le__", "__ge__" -> st.returnValue = pyNotImplemented
+    "__int__", "__index__" -> st.returnValue = 1
+    "__contains__", "__exit__", "__aexit__" -> st.returnValue = false
+    "__len__" -> st.returnValue = 0
+    "__complex__" -> st.returnValue = Complex(0.0, 1.0)
+    "__float__" -> st.returnValue = 1.0
+    "__bool__" -> st.returnValue = true
+    "__hash__" -> st.returnValue = __mkIdentityHash(o)
+    "__str__" -> st.returnValue = __mkRepr(o)
+    "__sizeof__" -> st.returnValue = 16
+    "__fspath__" -> st.returnValue = "${o.cls.name}/${__mkFullName(o)}/${pyStr(pyId(o))}"
+    "__eq__" -> st.sideEffect = PyBuiltin("__eq__", { args, kw ->
+      val rv = st.returnValue
+      rv !== __mkDefault ? rv : (o === args[0] ? true : pyNotImplemented)
+    })
+    "__ne__" -> st.sideEffect = PyBuiltin("__ne__", { args, kw ->
+      val rv = st.returnValue
+      rv !== __mkDefault ? rv : (o === args[0] ? false : pyNotImplemented)
+    })
+    "__iter__" -> st.sideEffect = PyBuiltin("__iter__", { args, kw ->
+      val rv = st.returnValue
+      pyIter(rv === __mkDefault ? pyNewList([]) : rv)
+    })
+    "__aiter__" -> st.sideEffect = PyBuiltin("__aiter__", { args, kw ->
+      val rv = st.returnValue
+      __mkAsyncIterator(pyIter(rv === __mkDefault ? pyNewList([]) : rv))
+    })
+    else -> {}
+  }
+}
+
+internal lazy val __mkAsyncIteratorType : PyType = pyLibClass("_AsyncIterator", __mkModuleName, [pyObjectType], {
+  "__aiter__": pyLibMethod("_AsyncIterator", "__aiter__") { self, a -> self },
+  "__anext__": pyLibMethod("_AsyncIterator", "__anext__") { self, a ->
+    val it = (self as PyObject).value
+    pyNativeCoroutine("_AsyncIterator.__anext__", { g ->
+      val v = pyNext(it)
+      if (v === pyEnd) { throw pyRaise(pyNewException(pyStopAsyncIterationType, [])) }
+      v
+    })
+  },
+})
+
+internal fun __mkAsyncIterator(it : any?) : any? {
+  val o = PyObject(__mkAsyncIteratorType)
+  o.value = it
+  return o
+}
+
+// The magic methods of a magic mock as its spec allows: those its spec has not taken from its
+// class (they are object's there, or none at all), those it has given back.
+internal fun __mkSetMagics(o : PyObject, s : __MkState) {
+  if ((s.kind & __mkMagic) == 0) { return }
+  val methods = s.methods
+  val d = o.cls.dict
+  var changed = false
+  for n in __mkMagicNames {
+    val keep = methods == null or n in methods!!
+    val own = d[n, default = pyUnbound]
+    if (keep) {
+      val hid = s.hidden
+      if (own !== pyUnbound and ((hid != null and n in hid!!) or own === pyObjectType.lookup(n))) {
+        d.remove(n)
+        if (hid != null) { hid!!.remove(n) }
+        changed = true
+      }
+    } else if (own === pyUnbound) {
+      __mkMask(o, s, n)
+      changed = true
+    }
+  }
+  if (changed) { pyTypeChanged() }
+}
+
+// ---- Asserts ----
+
+internal fun __mkCallsRepr(s : __MkState, prefix : string) : string {
+  val calls = __mkListOf(s.mockCalls)
+  if (calls.isEmpty()) { return "" }
+  return "\n$prefix: ${pyRepr(s.mockCalls)}."
+}
+
+// A call as the asserts compare it: bound to its mock's signature (the signature of the child it
+// names, for a named one) where it has one, so that arguments given by position or by name are
+// alike; the TypeError of a call that does not fit it.
+internal fun __mkMatch(o : PyObject, s : __MkState, c : any?) : any? {
+  var items : view List<any?>? = null
+  var two = false
+  if (c is __MkCall) {
+    items = __mkItems(c as __MkCall)
+    two = (c as __MkCall).two
+  } else if (c is PyTuple) {
+    items = (c as PyTuple).items
+    two = items!!.size == 2
+  }
+  if (items == null or (items!!.size != 2 and items!!.size != 3)) { return c }
+  val name = two ? "" : pyStr(items!![0])
+  val args = two ? items!![0] : items!![1]
+  val kwargs = two ? items!![1] : items!![2]
+  var sig = s.specSig
+  if (name.isNotEmpty()) { sig = __mkSigOfChild(s, name) }
+  if (sig == null) { return c }
+  try {
+    val kd = kwargs is PyDict ? kwargs as PyDict : PyDict()
+    val b = __mkBind(sig!!, pyIterable(args), kd)
+    return __mkCallOf(name, b[0] as PyTuple, b[1] as PyDict, false, null, null, true)
+  } catch (e : PyError) {
+    if (!e.exc.cls.isSubtype(pyTypeErrorType)) { throw e }
+    val x = e.exc
+    x.thrown = null
+    x.frames = null
+    return x
+  }
+}
+
+// The signature of the child a dotted name names, as far as its children go.
+internal fun __mkSigOfChild(s : __MkState, name : string) : __MkSig? {
+  var children = s.children
+  var sig : __MkSig? = null
+  for part in name.split(".") {
+    val child = children[part, default = null]
+    val inner = __mkInner(child)
+    if (inner == null) { break }
+    val cs = __mkS(inner!!)
+    children = cs.children
+    sig = cs.specSig
+  }
+  return sig
+}
+
+internal fun __mkFailureMessage(s : __MkState, args : any?, kwargs : any?, action : string) : string {
+  val n = __mkMockName(s)
+  val c = s.callArgs as __MkCall
+  return "expected $action not found.\nExpected: ${__mkSignature(n, args, kwargs)}\n  Actual: ${__mkSignature(n, __mkCArgs(c), __mkCKwargs(c))}"
+}
+
+internal fun __mkAssertCalledWith(o : PyObject, args : PyTuple, kwargs : PyDict) {
+  val s = __mkS(o)
+  if (s.callArgs == null) {
+    throw __mkFail("expected call not found.\nExpected: ${__mkSignature(__mkMockName(s), args, kwargs)}\n  Actual: not called.", null)
+  }
+  val expected = __mkMatch(o, s, __mkPlainCall(args, kwargs, true))
+  val actual = __mkMatch(o, s, s.callArgs)
+  if (pyNeB(actual, expected)) {
+    throw __mkFail(__mkFailureMessage(s, args, kwargs, "call"), expected is PyExc ? expected : null)
+  }
+}
+
+internal fun __mkAssertAnyCall(o : PyObject, args : PyTuple, kwargs : PyDict, list : any?, what : string) {
+  val s = __mkS(o)
+  val expected = __mkMatch(o, s, __mkPlainCall(args, kwargs, true))
+  val cause = expected is PyExc ? expected : null
+  var found = false
+  if (cause == null) {
+    for c in __mkListOf(list) {
+      if (pyEqB(__mkMatch(o, s, c), expected)) {
+        found = true
+        break
+      }
+    }
+  }
+  if (!found) { throw __mkFail("${__mkSignature(__mkMockName(s), args, kwargs)} $what not found", cause) }
+}
+
+internal fun __mkAssertHasCalls(o : PyObject, calls : any?, anyOrder : bool, list : any?, awaits : bool) {
+  val s = __mkS(o)
+  val given = pyIterable(calls).toList()
+  val expected : List<any?> = []
+  var cause : any? = null
+  for c in given {
+    val m = __mkMatch(o, s, c)
+    if (cause == null and m is PyExc) { cause = m }
+    expected.add(m)
+  }
+  val all : List<any?> = []
+  for c in __mkListOf(list) { all.add(__mkMatch(o, s, c)) }
+  if (!anyOrder) {
+    if (__mkCallListHas(all, expected)) { return }
+    if (awaits) {
+      throw __mkFail("Awaits not found.\nExpected: ${__mkPformat(given)}\nActual: ${pyRepr(list)}", cause)
+    }
+    var problem = "Calls not found."
+    if (cause != null) {
+      val errors : List<any?> = []
+      for e in expected { errors.add(e is PyExc ? e : null) }
+      problem = "Error processing expected calls.\nErrors: ${pyRepr(errors)}"
+    }
+    throw __mkFail("$problem\nExpected: ${__mkPformat(given)}\n  Actual: ${__mkPformat(all)}", cause)
+  }
+  val notFound : List<any?> = []
+  for k in expected {
+    var at = -1
+    for i in 0..<all.size {
+      if (pyEqB(all[i], k)) {
+        at = i
+        break
+      }
+    }
+    if (at >= 0) { all.removeAt(at) } else { notFound.add(k) }
+  }
+  if (notFound.isEmpty()) { return }
+  if (awaits) { throw __mkFail("${pyRepr(PyTuple(notFound))} not all found in await list", cause) }
+  throw __mkFail("${pyRepr(__mkMockName(s))} does not contain all of ${pyRepr(PyTuple(notFound))} in its call list, found ${pyRepr(all)} instead", cause)
+}
+
+internal fun __mkSelf(slots : view List<any?>) : PyObject {
+  val o = slots[0]
+  if (__mkState(o) == null) { throw pyTypeError("descriptor requires a mock, not '${pyTypeName(o)}'") }
+  return o as PyObject
+}
+
+internal val __mkSelfOnly : view List<string> = ["self"]
+internal val __mkSelfArgs : view List<string> = ["self", "args", "kwargs"]
+
+internal fun __mkAssertFn(owner : string, name : string, code : (PyObject) -> any?) : PyFunction =>
+  __mkFn("$owner.$name", __mkSelfOnly, 1, { slots -> code(__mkSelf(slots)) })
+
+internal fun __mkAssertArgsFn(owner : string, name : string, code : (PyObject, PyTuple, PyDict) -> any?) : PyFunction =>
+  __mkFn("$owner.$name", __mkSelfArgs, 1, { slots -> code(__mkSelf(slots), slots[1] as PyTuple, slots[2] as PyDict) }, null, 0, null, true, true, 1)
+
+internal lazy val __mkCallAsserts : Map<string, any?> = {
+  "assert_called": __mkAssertFn("NonCallableMock", "assert_called") { o ->
+    val s = __mkS(o)
+    if (s.callCount == 0) { throw __mkFail("Expected '${__mkMockName(s)}' to have been called.", null) }
+    null
+  },
+  "assert_called_once": __mkAssertFn("NonCallableMock", "assert_called_once") { o ->
+    val s = __mkS(o)
+    if (s.callCount != 1) {
+      throw __mkFail("Expected '${__mkMockName(s)}' to have been called once. Called ${s.callCount} times.${__mkCallsRepr(s, "Calls")}", null)
+    }
+    null
+  },
+  "assert_not_called": __mkAssertFn("NonCallableMock", "assert_not_called") { o ->
+    val s = __mkS(o)
+    if (s.callCount != 0) {
+      throw __mkFail("Expected '${__mkMockName(s)}' to not have been called. Called ${s.callCount} times.${__mkCallsRepr(s, "Calls")}", null)
+    }
+    null
+  },
+  "assert_called_with": __mkAssertArgsFn("NonCallableMock", "assert_called_with") { o, args, kwargs ->
+    __mkAssertCalledWith(o, args, kwargs)
+    null
+  },
+  "assert_called_once_with": __mkAssertArgsFn("NonCallableMock", "assert_called_once_with") { o, args, kwargs ->
+    val s = __mkS(o)
+    if (s.callCount != 1) {
+      throw __mkFail("Expected '${__mkMockName(s)}' to be called once. Called ${s.callCount} times.${__mkCallsRepr(s, "Calls")}", null)
+    }
+    __mkAssertCalledWith(o, args, kwargs)
+    null
+  },
+  "assert_any_call": __mkAssertArgsFn("NonCallableMock", "assert_any_call") { o, args, kwargs ->
+    __mkAssertAnyCall(o, args, kwargs, __mkS(o).callArgsList, "call")
+    null
+  },
+  "assert_has_calls": __mkFn("NonCallableMock.assert_has_calls", ["self", "calls", "any_order"], 3, { slots ->
+    val o = __mkSelf(slots)
+    __mkAssertHasCalls(o, slots[1], pyTruth(slots[2]), __mkS(o).mockCalls, false)
+    null
+  }, [false]),
+}
+
+internal lazy val __mkAwaitAsserts : Map<string, any?> = {
+  "assert_awaited": __mkAssertFn("AsyncMockMixin", "assert_awaited") { o ->
+    val s = __mkS(o)
+    if (s.awaitCount == 0) { throw __mkFail("Expected ${__mkMockName(s)} to have been awaited.", null) }
+    null
+  },
+  "assert_awaited_once": __mkAssertFn("AsyncMockMixin", "assert_awaited_once") { o ->
+    val s = __mkS(o)
+    if (s.awaitCount != 1) { throw __mkFail("Expected ${__mkMockName(s)} to have been awaited once. Awaited ${s.awaitCount} times.", null) }
+    null
+  },
+  "assert_not_awaited": __mkAssertFn("AsyncMockMixin", "assert_not_awaited") { o ->
+    val s = __mkS(o)
+    if (s.awaitCount != 0) { throw __mkFail("Expected ${__mkMockName(s)} to not have been awaited. Awaited ${s.awaitCount} times.", null) }
+    null
+  },
+  "assert_awaited_with": __mkAssertArgsFn("AsyncMockMixin", "assert_awaited_with") { o, args, kwargs ->
+    __mkAssertAwaitedWith(o, args, kwargs)
+    null
+  },
+  "assert_awaited_once_with": __mkAssertArgsFn("AsyncMockMixin", "assert_awaited_once_with") { o, args, kwargs ->
+    val s = __mkS(o)
+    if (s.awaitCount != 1) { throw __mkFail("Expected ${__mkMockName(s)} to have been awaited once. Awaited ${s.awaitCount} times.", null) }
+    __mkAssertAwaitedWith(o, args, kwargs)
+    null
+  },
+  "assert_any_await": __mkAssertArgsFn("AsyncMockMixin", "assert_any_await") { o, args, kwargs ->
+    __mkAssertAnyCall(o, args, kwargs, __mkS(o).awaitArgsList, "await")
+    null
+  },
+  "assert_has_awaits": __mkFn("AsyncMockMixin.assert_has_awaits", ["self", "calls", "any_order"], 3, { slots ->
+    val o = __mkSelf(slots)
+    __mkAssertHasCalls(o, slots[1], pyTruth(slots[2]), __mkS(o).awaitArgsList, true)
+    null
+  }, [false]),
+}
+
+internal fun __mkAssertAwaitedWith(o : PyObject, args : PyTuple, kwargs : PyDict) {
+  val s = __mkS(o)
+  if (s.awaitArgs == null) {
+    throw __mkFail("Expected await: ${__mkSignature(__mkMockName(s), args, kwargs)}\nNot awaited", null)
+  }
+  val expected = __mkMatch(o, s, __mkPlainCall(args, kwargs, true))
+  val actual = __mkMatch(o, s, s.awaitArgs)
+  if (pyNeB(actual, expected)) {
+    throw __mkFail(__mkFailureMessage(s, args, kwargs, "await"), expected is PyExc ? expected : null)
+  }
+}
+
+// ---- reset_mock, configure_mock, attach_mock, mock_add_spec ----
+
+internal fun __mkReset(o : PyObject, visited : List<any?>, returnValue : bool, sideEffect : bool) {
+  for v in visited { if (v === o) { return } }
+  visited.add(o)
+  val s = __mkS(o)
+  val ret = s.returnValue !== __mkDefault ? s.returnValue : s.madeReturn
+  s.called = false
+  s.callArgs = null
+  s.callCount = 0
+  s.mockCalls = __mkCallList([])
+  s.callArgsList = __mkCallList([])
+  s.methodCalls = __mkCallList([])
+  if ((s.kind & __mkAsync) != 0) {
+    s.awaitCount = 0
+    s.awaitArgs = null
+    s.awaitArgsList = __mkCallList([])
+  }
+  if (returnValue) {
+    s.returnValue = __mkDefault
+    s.madeReturn = null
+  }
+  if (sideEffect) { s.sideEffect = null }
+  for (k, child) in s.children {
+    val inner = __mkInner(child)
+    if (inner != null) { __mkReset(inner!!, visited, returnValue, sideEffect) }
+  }
+  val r = __mkInner(ret)
+  if (r != null and r !== o) { __mkReset(r!!, visited, false, false) }
+  val d = s.delegate
+  if (d != null) {
+    __mkSyncDelegate(s, true)
+    val dr = d!!.attrs?.get("return_value", null)
+    val inner = __mkInner(dr)
+    if (inner != null and inner !== o) { __mkReset(inner!!, visited, false, false) }
+  }
+}
+
+// configure_mock(**kwargs): each name set, a dotted one on the child its parts name, the ones with
+// fewer dots first.
+internal fun __mkConfigure(o : any?, names : view List<string>, values : view List<any?>) {
+  val order : List<int> = []
+  for i in 0..<names.size { order.add(i) }
+  var dots = 0
+  var most = 0
+  for n in names { val c = n.split(".").size - 1; if (c > most) { most = c } }
+  while (dots <= most) {
+    for i in order {
+      val parts = names[i].split(".")
+      if (parts.size - 1 != dots) { continue }
+      var target = o
+      for j in 0..<(parts.size - 1) { target = pyGetAttr(target, parts[j]) }
+      pySetAttr(target, parts[parts.size - 1], values[i])
+    }
+    dots += 1
+  }
+}
+
+internal fun __mkAttach(o : PyObject, mock : any?, attribute : any?) {
+  val inner = __mkInner(mock)
+  if (inner != null) {
+    val s = __mkS(inner!!)
+    s.parent = null
+    s.newParent = null
+    s.name = ""
+    s.newName = ""
+  }
+  pySetAttr(o, pyStr(attribute), mock)
+}
+
+// Its spec: a list of names, or an object whose names it has (and whose class it says it is of,
+// whose signature its calls are matched through, whose async functions its children are
+// AsyncMocks for).
+internal fun __mkAddSpec(o : PyObject, s : __MkState, spec : any?, specSet : bool, asInstance : bool, eatSelf : bool) {
+  var specClass : any? = null
+  var methods : Set<string>? = null
+  var sig : __MkSig? = null
+  var asyncs : Set<string>? = null
+  if (spec != null) {
+    methods = Set<string>()
+    if (__mkIsList(spec)) {
+      for x in pyIterable(spec) { methods!!.add(pyStr(x)) }
+    } else {
+      specClass = spec is PyType ? spec : pyGetAttrOr(spec, "__class__", pyTypeOf(spec))
+      for x in pyIterable(pyDir(spec)) { methods!!.add(pyStr(x)) }
+      sig = __mkSigFor(spec, asInstance, eatSelf)
+      asyncs = __mkAsyncNames(spec, methods!!)
+    }
+  }
+  s.specClass = specClass
+  s.methods = methods
+  s.specSet = specSet
+  s.specSig = sig
+  s.specAsyncs = asyncs
+}
+
+// The names of a spec whose values are async functions, as its class has them (no property run).
+internal fun __mkAsyncNames(spec : any?, names : Set<string>) : Set<string>? {
+  var out : Set<string>? = null
+  val t = spec is PyType ? spec as PyType : pyTypeOf(spec)
+  for n in names {
+    if (__mkIsDunder(n)) { continue }
+    var v = t.lookup(n)
+    if (v === pyUnbound and spec is PyObject) { v = (spec as PyObject).ownAttr(n) }
+    if (v is PyClassMethod) { v = (v as PyClassMethod).function }
+    if (v is PyStaticMethod) { v = (v as PyStaticMethod).function }
+    if (v is PyFunction and ((v as PyFunction).spec.flags & 2) != 0) {
+      if (out == null) { out = Set<string>() }
+      out!!.add(n)
+    }
+  }
+  return out
+}
+
+// ---- Making mocks ----
+
+internal val __mkMockParams : view List<string> = ["spec", "side_effect", "return_value", "wraps", "name", "spec_set", "parent", "_spec_state", "_new_name", "_new_parent"]
+internal val __mkPlainParams : view List<string> = ["spec", "wraps", "name", "spec_set", "parent", "_spec_state", "_new_name", "_new_parent", "_spec_as_instance", "_eat_self"]
+internal val __mkKnownParams : view List<string> = ["spec", "side_effect", "return_value", "wraps", "name", "spec_set", "parent", "_spec_state",
+  "_new_name", "_new_parent", "_spec_as_instance", "_eat_self", "unsafe"]
+
+// Mock(...) and NonCallableMock(...): what they take by position, their own keywords, and any
+// others configured as configure_mock configures them.
+internal fun __mkInit(args : List<any?>, kw : List<string>?, positional : view List<string>, owner : string) : any? {
+  val o = args[0] as PyObject
+  val nkw = kw == null ? 0 : kw!!.size
+  val npos = args.size - 1 - nkw
+  if (npos > positional.size) {
+    throw pyTypeError("$owner.__init__() takes from 1 to ${positional.size + 1} positional arguments but ${npos + 1} were given")
+  }
+  val opts : Map<string, any?> = {:}
+  for i in 0..<npos { opts[positional[i]] = args[1 + i] }
+  val extra : List<string> = []
+  val extraValues : List<any?> = []
+  for i in 0..<nkw {
+    val k = kw!![i]
+    val v = args[1 + npos + i]
+    if (k in __mkKnownParams and (k in positional or !(k == "side_effect" or k == "return_value"))) {
+      if (k in opts.keys) { throw pyTypeError("$owner.__init__() got multiple values for argument '$k'") }
+      opts[k] = v
+    } else {
+      extra.add(k)
+      extraValues.add(v)
+    }
+  }
+  __mkSetUp(o, opts)
+  if (extra.isNotEmpty()) { __mkConfigure(o, extra, extraValues) }
+  return null
+}
+
+internal fun __mkSetUp(o : PyObject, opts : Map<string, any?>) {
+  val s = __mkS(o)
+  val parent = opts["parent", default = null] as? PyObject
+  s.parent = parent
+  val name = opts["name", default = null]
+  s.name = name == null ? null : pyStr(name)
+  val nn = opts["_new_name", default = null]
+  s.newName = nn == null ? "" : pyStr(nn)
+  val np = opts["_new_parent", default = null] as? PyObject
+  s.newParent = np ?: parent
+  s.unsafe = pyTruth(opts["unsafe", default = false])
+  var spec = opts["spec", default = null]
+  var specSet = false
+  val ss = opts["spec_set", default = null]
+  if (ss != null) {
+    spec = ss
+    specSet = true
+  }
+  val eat = opts["_eat_self", default = null]
+  __mkAddSpec(o, s, spec, specSet, pyTruth(opts["_spec_as_instance", default = false]), eat == null ? parent != null : pyTruth(eat))
+  __mkSetMagics(o, s)
+  s.wraps = opts["wraps", default = null]
+  if ("return_value" in opts.keys) { s.returnValue = opts["return_value"] }
+  if ("side_effect" in opts.keys) { s.sideEffect = __mkTryIter(opts["side_effect"]) }
+}
+
+// A mock made here (a child, a return value, create_autospec's): of one of this module's classes,
+// or of a program's, then called with the keywords.
+internal fun __mkNew(t : PyType, names : view List<string>, values : view List<any?>) : PyObject {
+  if (__mkIsLibType(t)) {
+    val o = __mkMake(t)
+    val opts : Map<string, any?> = {:}
+    val extra : List<string> = []
+    val extraValues : List<any?> = []
+    for i in 0..<names.size {
+      if (names[i] in __mkKnownParams) { opts[names[i]] = values[i] } else {
+        extra.add(names[i])
+        extraValues.add(values[i])
+      }
+    }
+    __mkSetUp(o, opts)
+    if (extra.isNotEmpty()) { __mkConfigure(o, extra, extraValues) }
+    return o
+  }
+  return pyCallV(t, values, names) as PyObject
+}
+
+// ---- The classes ----
+
+internal val __mkNewBuiltin : PyBuiltin = PyBuiltin("__new__", { args, kw ->
+  if (args.isEmpty() or !(args[0] is PyType)) { throw pyTypeError("NonCallableMock.__new__(X): X is not a type object") }
+  __mkMake(args[0] as PyType)
+})
+
+internal val __mkCallBuiltin : PyBuiltin = PyBuiltin("__call__", { args, kw -> __mkCalled(args, kw) }).also { it.owner = "CallableMixin" }
+
+internal fun __mkSpecOf(slots : view List<any?>) : __MkState => __mkS(__mkSelf(slots))
+
+internal fun __mkStateProp(name : string, getter : (PyObject, __MkState) -> any?, setter : (PyObject, __MkState, any?) -> any?) : PyProperty =>
+  __mkProp(name, { self -> getter(self as PyObject, __mkS(self as PyObject)) }, { self, v -> setter(self as PyObject, __mkS(self as PyObject), v) })
+
+internal lazy val __mkBaseMembers : Map<string, any?> = run {
+  val m : Map<string, any?> = {
+    "__new__": __mkNewBuiltin,
+    "__init__": PyBuiltin("__init__", { args, kw -> __mkInit(args, kw, __mkPlainParams, "NonCallableMock") }).also { it.owner = "NonCallableMock" },
+    "__getattribute__": PyFunction2({ a, b -> __mkGetAttribute(a, b) }, PySpec("__getattribute__", "NonCallableMock.__getattribute__", __mkModuleName, ["self", "name"], 0, 2, 0, false, false, 0, 0), null, null),
+    "__setattr__": PyFunction3({ a, b, c -> __mkSetAttr(a, b, c) }, PySpec("__setattr__", "NonCallableMock.__setattr__", __mkModuleName, ["self", "name", "value"], 0, 3, 0, false, false, 0, 0), null, null),
+    "__delattr__": PyFunction2({ a, b -> __mkDelAttr(a, b) }, PySpec("__delattr__", "NonCallableMock.__delattr__", __mkModuleName, ["self", "name"], 0, 2, 0, false, false, 0, 0), null, null),
+    "__dir__": pyLibMethod("NonCallableMock", "__dir__") { self, a -> __mkDir(self as PyObject) },
+    "__repr__": pyLibMethod("NonCallableMock", "__repr__") { self, a -> __mkRepr(self as PyObject) },
+    "__class__": __mkProp("__class__", { self -> __mkS(self as PyObject).specClass ?: (self as PyObject).cls }),
+    "return_value": __mkStateProp("return_value", { o, s -> __mkReturnValue(o, s) }, { o, s, v -> __mkSetReturnValue(o, s, v); null }),
+    "side_effect": __mkStateProp("side_effect", { o, s -> __mkSideEffect(s) }, { o, s, v -> __mkSetSideEffect(o, s, v); null }),
+    "called": __mkStateProp("called", { o, s -> s.called }, { o, s, v -> s.called = pyTruth(v); null }),
+    "call_count": __mkStateProp("call_count", { o, s -> s.callCount }, { o, s, v -> s.callCount = pyIndex(v); null }),
+    "call_args": __mkStateProp("call_args", { o, s -> s.callArgs }, { o, s, v -> s.callArgs = v; null }),
+    "call_args_list": __mkStateProp("call_args_list", { o, s -> s.callArgsList }, { o, s, v -> s.callArgsList = v; null }),
+    "mock_calls": __mkStateProp("mock_calls", { o, s -> s.mockCalls }, { o, s, v -> s.mockCalls = v; null }),
+    "method_calls": __mkStateProp("method_calls", { o, s -> s.methodCalls }, { o, s, v -> s.methodCalls = v; null }),
+    "reset_mock": __mkFn("NonCallableMock.reset_mock", ["self", "visited", "return_value", "side_effect"], 2, { slots ->
+      __mkReset(__mkSelf(slots), [], pyTruth(slots[2]), pyTruth(slots[3]))
+      null
+    }, [null], 2, {"return_value": false, "side_effect": false}),
+    "configure_mock": __mkFn("NonCallableMock.configure_mock", ["self", "kwargs"], 1, { slots ->
+      val d = slots[1] as PyDict
+      val names : List<string> = []
+      val values : List<any?> = []
+      for k in d.keyList() {
+        names.add(k as string)
+        values.add(d.get(k, null))
+      }
+      __mkConfigure(__mkSelf(slots), names, values)
+      null
+    }, null, 0, null, false, true),
+    "attach_mock": __mkFn("NonCallableMock.attach_mock", ["self", "mock", "attribute"], 3, { slots ->
+      __mkAttach(__mkSelf(slots), slots[1], slots[2])
+      null
+    }),
+    "mock_add_spec": __mkFn("NonCallableMock.mock_add_spec", ["self", "spec", "spec_set"], 3, { slots ->
+      val o = __mkSelf(slots)
+      val s = __mkS(o)
+      __mkAddSpec(o, s, slots[1], pyTruth(slots[2]), false, false)
+      __mkSetMagics(o, s)
+      null
+    }, [false]),
+  }
+  for (k, v) in __mkCallAsserts { m[k] = v }
+  m
+}
+
+internal lazy val __mkNonCallableType : PyType = pyLibClass("NonCallableMock", __mkModuleName, [pyObjectType], __mkBaseMembers)
+
+internal lazy val __mkMockType : PyType = pyLibClass("Mock", __mkModuleName, [__mkNonCallableType], {
+  "__init__": PyBuiltin("__init__", { args, kw -> __mkInit(args, kw, __mkMockParams, "Mock") }).also { it.owner = "Mock" },
+  "__call__": __mkCallBuiltin,
+})
+
+internal lazy val __mkNonCallableMagicType : PyType = pyLibClass("NonCallableMagicMock", __mkModuleName, [__mkNonCallableType], __mkMagicMembers)
+
+internal lazy val __mkMagicType : PyType = pyLibClass("MagicMock", __mkModuleName, [__mkMockType], __mkMagicMembers)
+
+internal lazy val __mkAsyncType : PyType = pyLibClass("AsyncMock", __mkModuleName, [__mkMockType], run {
+  val m : Map<string, any?> = {:}
+  for (k, v) in __mkMagicMembers { m[k] = v }
+  for (k, v) in __mkAwaitAsserts { m[k] = v }
+  m["await_count"] = __mkStateProp("await_count", { o, s -> s.awaitCount }, { o, s, v -> s.awaitCount = pyIndex(v); null })
+  m["await_args"] = __mkStateProp("await_args", { o, s -> s.awaitArgs }, { o, s, v -> s.awaitArgs = v; null })
+  m["await_args_list"] = __mkStateProp("await_args_list", { o, s -> s.awaitArgsList }, { o, s, v -> s.awaitArgsList = v; null })
+  m
+})
+
+internal lazy val __mkPropertyType : PyType = pyLibClass("PropertyMock", __mkModuleName, [__mkMockType], {
+  "__get__": pyLibMethod("PropertyMock", "__get__") { self, a -> pyCall0(self) },
+  "__set__": pyLibMethod("PropertyMock", "__set__") { self, a ->
+    pyCall1(self, a.pos[1])
+    null
+  },
+})
+
+// ---- create_autospec ----
+
+internal fun __mkIsFunctionLike(x : any?) : bool => x is PyFunction or x is PyMethod or (x is PyBuiltin and (x as PyBuiltin).owner == null)
+
+// Whether a method of the spec takes its self first as the spec has it: a function of a class's
+// (not a static or class method's) where the spec is a class.
+internal fun __mkMustSkip(spec : any?, entry : string, isType : bool) : bool {
+  var t : PyType? = null
+  if (spec is PyType) {
+    t = spec as PyType
+  } else {
+    if (spec is PyObject and (spec as PyObject).ownAttr(entry) !== pyUnbound) { return false }
+    t = pyTypeOf(spec)
+  }
+  for k in t!!.mro {
+    val v = k.dict[entry, default = pyUnbound]
+    if (v === pyUnbound) { continue }
+    if (v is PyStaticMethod or v is PyClassMethod) { return false }
+    if (v is PyFunction) { return isType }
+    return false
+  }
+  return isType
+}
+
+// The function create_autospec gives for a function spec: it checks each call against the
+// spec's signature, then calls the mock inside it, whose attributes it shows (`mock` among them).
+internal fun __mkFuncCopy(mock : PyObject, spec : any?, sig : __MkSig?) : PyFunction {
+  val ms = __mkS(mock)
+  var name = "funcopy"
+  var module : any? = __mkModuleName
+  var doc : any? = null
+  if (spec is PyFunction) {
+    val sf = spec as PyFunction
+    if (sf.name != "<lambda>") { name = sf.name }
+    module = sf.module
+    doc = sf.doc
+  } else if (spec is PyBuiltin) {
+    name = (spec as PyBuiltin).name
+  }
+  val f = PyFunctionN({ slots -> __mkFuncCopyCall(mock, sig, slots[0] as PyTuple, slots[1] as PyDict) },
+                      PySpec(name, name, __mkModuleName, ["args", "kwargs"], 0, 0, 0, true, true, 0, 0), null, null)
+  f.module = module
+  f.doc = doc
+  f.attrs = PyDict()
+  val a = f.attrs!!
+  a.setStr("mock", mock)
+  ms.delegate = f
+  a.setStr("return_value", __mkReturnValue(mock, ms))
+  a.setStr("side_effect", null)
+  __mkSyncDelegate(ms, true)
+  for n in ["assert_called_with", "assert_called_once_with", "assert_has_calls", "assert_any_call", "assert_called", "assert_called_once", "assert_not_called"] {
+    a.setStr(n, pyGetAttr(mock, n))
+  }
+  if ((ms.kind & __mkAsync) != 0) {
+    for n in ["assert_awaited", "assert_awaited_once", "assert_awaited_with", "assert_awaited_once_with", "assert_any_await", "assert_has_awaits", "assert_not_awaited"] {
+      a.setStr(n, pyGetAttr(mock, n))
+    }
+  }
+  a.setStr("reset_mock", PyBuiltin("reset_mock", { args, kw ->
+    __mkReset(mock, [], false, false)
+    null
+  }))
+  return f
+}
+
+internal fun __mkFuncCopyCall(mock : PyObject, sig : __MkSig?, args : PyTuple, kwargs : PyDict) : any? {
+  if (sig != null) { __mkBind(sig!!, args.items, kwargs) }
+  val all : List<any?> = args.items.toList()
+  val names : List<string> = []
+  for k in kwargs.keyList() {
+    names.add(k as string)
+    all.add(kwargs.get(k, null))
+  }
+  return pyCallV(mock, all, names.isEmpty() ? null : names)
+}
+
+// create_autospec(spec, ...): a mock with spec's names, whose calls (and those of its methods) are
+// checked against their signatures; a class's return value an instance's mock; attributes of
+// other kinds autospecced in turn the first time they are asked for.
+internal fun __mkAutospec(spec0 : any?, specSet : bool, instance : bool, parent : PyObject?, name0 : string?,
+                          kwargs : PyDict?, unsafe : bool) : any? {
+  var spec = spec0
+  if (__mkIsList(spec)) { spec = pyTypeOf(spec) }
+  val isType = spec is PyType
+  if (__mkInner(spec) != null) { throw pyRaise(pyNewException(__mkInvalidSpecType, ["Cannot autospec a Mock object. [object=${pyRepr(spec)}]"])) }
+  val isAsyncFunc = __mkIsCoroutineFunction(spec)
+  val names : List<string> = []
+  val values : List<any?> = []
+  val isData = spec is PyProperty or (spec is PyObject and pyIsDataDescriptor(spec))
+  if (spec != null and !isData) {
+    names.add(specSet ? "spec_set" : "spec")
+    values.add(spec)
+    if (instance) {
+      names.add("_spec_as_instance")
+      values.add(true)
+    }
+  }
+  var name = name0
+  if (kwargs != null) {
+    if (!unsafe) { __mkCheckTypos(kwargs!!) }
+    for k in kwargs!!.keyList() {
+      if (k == "name") {
+        name = pyStr(kwargs!!.get(k, null))
+        continue
+      }
+      names.add(k as string)
+      values.add(kwargs!!.get(k, null))
+    }
+  }
+  var t : PyType = __mkMagicType
+  if (isType and instance and (spec as PyType).lookup("__call__") === pyUnbound) {
+    t = __mkNonCallableMagicType
+  } else if (!isData and !pyTruth(pyCallable(spec))) {
+    t = __mkNonCallableMagicType
+  }
+  if (isAsyncFunc) { t = __mkAsyncType }
+  names.add("parent")
+  values.add(parent)
+  names.add("_new_parent")
+  values.add(parent)
+  names.add("_new_name")
+  values.add(parent == null ? "" : name)
+  names.add("name")
+  values.add(name)
+  val mock = __mkNew(t, names, values)
+  val ms = __mkS(mock)
+  if (__mkIsFunctionLike(spec) and !isData) {
+    val sig = __mkSigFor(spec, false, false)
+    ms.checkSig = sig
+    ms.specSig = sig
+    return parent == null ? __mkFuncCopy(mock, spec, sig) : mock
+  }
+  val sig = __mkSigFor(spec, instance, false)
+  ms.checkSig = sig
+  if (sig != null) { ms.specSig = sig }
+  if (parent != null and !instance) { __mkS(parent!!).children[name ?: ""] = mock }
+  if (isType and !instance and (kwargs == null or !kwargs!!.has("return_value"))) {
+    ms.returnValue = __mkAutospec(spec, specSet, true, mock, "()", null, true)
+    __mkS(ms.returnValue as PyObject).newName = "()"
+  }
+  if (isData) { return mock }
+  for e in pyIterable(pyDir(spec)) {
+    val entry = pyStr(e)
+    if (__mkIsDunder(entry)) { continue }
+    var original : any? = pyUnbound
+    try {
+      original = pyGetAttr(spec, entry)
+    } catch (err : PyError) {
+      if (!err.exc.cls.isSubtype(pyAttributeErrorType)) { throw err }
+      continue
+    }
+    if (!__mkIsFunctionLike(original)) {
+      if (ms.lazy == null) { ms.lazy = {:} }
+      ms.lazy!![entry] = __MkLazy(original, specSet, instance)
+      continue
+    }
+    val skip = __mkMustSkip(spec, entry, isType)
+    val ct = __mkIsCoroutineFunction(original) ? __mkAsyncType : __mkMagicType
+    val child = __mkNew(ct, [specSet ? "spec_set" : "spec", "parent", "name", "_new_name", "_new_parent", "_eat_self"],
+                        [original, mock, entry, entry, mock, skip])
+    val cs = __mkS(child)
+    ms.children[entry] = child
+    val back = __mkNew(ct, [], [])
+    cs.returnValue = back
+    __mkAdopt(child, back, null, "()")
+    val csig = __mkSigFor(original, false, skip)
+    cs.checkSig = csig
+    cs.specSig = csig
+  }
+  return mock
+}
+
+internal fun __mkCheckTypos(kwargs : PyDict) {
+  for k in kwargs.keyList() {
+    val n = pyStr(k)
+    if (n == "autospect" or n == "auto_spec" or n == "set_spec") {
+      throw pyRuntimeError("${pyRepr(n)} might be a typo; use unsafe=True if this is intended")
+    }
+  }
+}
+
+internal lazy val __mkInvalidSpecType : PyType = pyLibClass("InvalidSpecError", __mkModuleName, [pyExceptionType], {:})
+
+internal lazy val __mkCreateAutospec : PyFunction = __mkFn("create_autospec",
+  ["spec", "spec_set", "instance", "_parent", "_name", "unsafe", "kwargs"], 5, { slots ->
+    __mkAutospec(slots[0], pyTruth(slots[1]), pyTruth(slots[2]), slots[3] as? PyObject, slots[4] == null ? null : pyStr(slots[4]),
+                 slots[6] as PyDict, pyTruth(slots[5]))
+  }, [false, false, null, null], 1, {"unsafe": false}, false, true)
+
+// ---- seal ----
+
+internal fun __mkSeal(o : PyObject, visited : List<any?>) {
+  for v in visited { if (v === o) { return } }
+  visited.add(o)
+  val s = __mkS(o)
+  s.sealed = true
+  val kids : List<any?> = []
+  for (k, v) in s.children { kids.add(v) }
+  kids.add(s.returnValue !== __mkDefault ? s.returnValue : s.madeReturn)
+  for v in kids {
+    val inner = __mkInner(v)
+    if (inner != null and __mkS(inner!!).newParent === o) { __mkSeal(inner!!, visited) }
+  }
+}
+
+internal lazy val __mkSealFn : PyFunction = __mkFn("seal", ["mock"], 1, { slots ->
+  val inner = __mkInner(slots[0])
+  if (inner != null) { __mkSeal(inner!!, []) }
+  null
+})
+
+// ---- The module ----
+
+internal var __mkModuleObj : PyModule? = null
+
+fun pyUnittestMockModule() : PyModule {
+  val m : Map<string, any?> = {:}
+  m["__all__"] = PyTuple(["Mock", "MagicMock", "patch", "sentinel", "DEFAULT", "ANY", "call", "create_autospec", "AsyncMock",
+                          "FILTER_DIR", "NonCallableMock", "NonCallableMagicMock", "mock_open", "PropertyMock", "seal"])
+  m["Mock"] = __mkMockType
+  m["MagicMock"] = __mkMagicType
+  m["NonCallableMock"] = __mkNonCallableType
+  m["NonCallableMagicMock"] = __mkNonCallableMagicType
+  m["AsyncMock"] = __mkAsyncType
+  m["PropertyMock"] = __mkPropertyType
+  m["call"] = __mkCallObj
+  m["ANY"] = __mkAny
+  m["DEFAULT"] = __mkDefault
+  m["sentinel"] = __mkSentinelObj
+  m["FILTER_DIR"] = true
+  m["create_autospec"] = __mkCreateAutospec
+  m["seal"] = __mkSealFn
+  m["InvalidSpecError"] = __mkInvalidSpecType
+  m["_Call"] = __mkCallType
+  m["_CallList"] = __mkCallListType
+  m["_ANY"] = __mkAnyType
+  m["_Sentinel"] = __mkSentinelType
+  m["_SentinelObject"] = __mkSentinelObjectType
+  __mkPatchMembers(m)
+  val made = pyNativeModule("unittest.mock", m)
+  __mkModuleObj = made
+  return made
+}

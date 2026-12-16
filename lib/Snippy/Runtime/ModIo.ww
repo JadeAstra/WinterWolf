@@ -346,19 +346,15 @@ internal fun __pyOpenChannelHere(file : any?, m : view PyIoMode) : PyChannel {
     throw pyValueError("Must have exactly one of create/read/write/append mode and at most one plus")
   }
   if (path.contains('\u{0}')) { throw pyValueError("embedded null byte") }
+  // Looked up as Linux looks a path up (ModOs.ww): a file on the way is NotADirectoryError; a
+  // path ending in a separator is IsADirectoryError where the file would be made, and
+  // NotADirectoryError where it is a file to read.
+  if ((m.writing or m.appending or m.creating) and __pyOsEndsInSep(path)) { throw pyOsErrno(21, named) }
+  val info = __pyOsFind(path, true, named)
+  if (info != null and info!!.isDirectory) { throw pyOsErrno(m.creating ? 17 : 21, named) }
+  if (m.creating and info != null) { throw pyOsErrno(17, named) }
+  if (info == null and m.reading) { throw pyOsErrno(2, named) }
   val fp = FilePath(path)
-  if (fp.isDirectory()) {
-    throw pyOSError(m.creating ? pyFileExistsErrorType : pyIsADirectoryErrorType, m.creating ? 17 : 21, m.creating ? "File exists" : "Is a directory", named)
-  }
-  val exists = fp.exists()
-  if (m.creating and exists) { throw pyOSError(pyFileExistsErrorType, 17, "File exists", named) }
-  if (!exists) {
-    if (m.reading and !m.plus) { throw pyOSError(pyFileNotFoundErrorType, 2, "No such file or directory", named) }
-    if (m.reading) { throw pyOSError(pyFileNotFoundErrorType, 2, "No such file or directory", named) }
-    val parent = fp.absolute.parent
-    if (parent != null and !parent!!.exists()) { throw pyOSError(pyFileNotFoundErrorType, 2, "No such file or directory", named) }
-    if (parent != null and !parent!!.isDirectory()) { throw pyOSError(pyNotADirectoryErrorType, 20, "Not a directory", named) }
-  }
   var raf : RandomAccessFile? = null
   try {
     raf = RandomAccessFile(fp, m.writable ? "rw" : "r")
@@ -1261,8 +1257,10 @@ fun pyOpen(a : view PyArgs) : any? {
   if (!(file is string or file is Bytes or file is int or file is bool or (file is PyObject and (file as PyObject).cls.lookup("__fspath__") !== pyUnbound))) {
     throw pyTypeError("expected str, bytes or os.PathLike object, not ${pyTypeName(file)}")
   }
-  val ch = __pyOpenChannel(file, m)
-  val raw = PyBinFile(0, ch, file, m)
+  // An os.PathLike is opened, and named, by the text it gives (open(Path("x")).name is 'x').
+  val named = file is PyObject ? pyFsPathValue(file) : file
+  val ch = __pyOpenChannel(named, m)
+  val raw = PyBinFile(0, ch, named, m)
   if (buffering == 0) {
     if (!m.binary) {
       ch.close()
@@ -1271,7 +1269,7 @@ fun pyOpen(a : view PyArgs) : any? {
     return raw
   }
   val kind = m.plus ? 3 : m.reading ? 1 : 2
-  val buffered = PyBinFile(kind, ch, file, m)
+  val buffered = PyBinFile(kind, ch, named, m)
   buffered.raw = raw
   if (m.binary) { return buffered }
   try {

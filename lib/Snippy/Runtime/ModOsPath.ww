@@ -1,8 +1,10 @@
 import Snippy.Text.*
-// posixpath and ntpath, os.path being the system's one (the Snippy plan, part 5.3, step 6): the
-// rules of paths are std's PathSyntax (posix and windows, the same on every system, as CPython's
-// posixpath and ntpath are importable everywhere); what asks the disk is FilePath. Here, what
-// Python adds: str or bytes in and the same out, os.PathLike, the errors in CPython's words.
+// posixpath and ntpath for Snippy programs, os.path being the system's one, written from the
+// Library Reference and from what CPython 3.14 answers: the rules of paths are std's PathSyntax
+// (posix and windows, the same on every system, as both modules can be imported everywhere);
+// what asks the disk is FilePath, a path looked up name by name as Linux looks it up (ModOs.ww).
+// Here, what Python adds: str or bytes in and the same out, os.PathLike, the errors in CPython's
+// words, and expanduser, isreserved and commonprefix.
 
 // The texts of path arguments, and whether they were bytes.
 class PyPathTexts(val texts : view List<string>, val isBytes : bool) {
@@ -65,7 +67,15 @@ internal fun __pyPathInfo(x : any?, follow : bool) : FileInfo? {
     throw e
   }
   val text = v is Bytes ? pyDecodeUtf8(v as Bytes, "surrogateescape") : v as string
-  if (text.contains('\u{0}')) { return null }
+  if (text.isEmpty() or text.contains('\u{0}')) { return null }
+  if (__pyOsUnusual(text)) {
+    // "." and ".." names and a separator at the end, looked at name by name as Linux does.
+    try {
+      return __pyOsFind(text, follow, null)
+    } catch (e : PyError) {
+      return null
+    }
+  }
   try {
     return FilePath(text).info(follow)
   } catch (e : Throwable) {
@@ -184,74 +194,104 @@ internal fun __pyExpandVarsNt(path : string) : string {
   return out.toString()
 }
 
-// posixpath.expanduser: ~ is HOME (the user's database, which ww does not read, otherwise: the
-// path as it is); ~user stays as it is.
+// posixpath.expanduser: "~" alone or before a "/" is HOME, with the separators at its end left
+// off ("/" where nothing is left). Where HOME is not set, and for "~user", the path stays as it
+// is: ww does not read the system's user database, where CPython on Linux looks such homes up.
 internal fun __pyExpandUserPosix(path : string) : string {
-  if (!path.startsWith("~")) { return path }
-  var i = path.indexOf("/", 1)
-  if (i < 0) { i = path.size }
-  if (i != 1) { return path }
+  if (path.isEmpty() or path[0] != '~') { return path }
+  var end = path.indexOf("/", 1)
+  if (end < 0) { end = path.size }
+  if (end > 1) { return path }
   val home = __pyPathEnv("HOME")
   if (home == null) { return path }
-  var h = home!!
-  while (h.endsWith("/")) { h = h[..<(h.size - 1)] }
-  val made = h + path[i..]
+  var keep = home!!.size
+  while (keep > 0 and home!![keep - 1] == '/') { keep -= 1 }
+  val made = home!![..<keep] + path[end..]
   return made.isEmpty() ? "/" : made
 }
 
-// ntpath.expanduser: USERPROFILE, or HOMEDRIVE and HOMEPATH; ~user beside the user's own home.
+// ntpath.expanduser: the home is USERPROFILE where it is set (even empty), else HOMEDRIVE
+// joined to HOMEPATH, else the path stays as it is. "~user" (up to a "/" or "\") is that home
+// where the user is USERNAME; another user's is taken to be beside it, when the home's last name
+// is USERNAME; otherwise the path stays as it is.
 internal fun __pyExpandUserNt(path : string) : string {
-  if (!path.startsWith("~")) { return path }
-  var i = 1
-  while (i < path.size and path[i] != '/' and path[i] != '\\') { i += 1 }
+  if (path.isEmpty() or path[0] != '~') { return path }
+  var end = 1
+  while (end < path.size and path[end] != '/' and path[end] != '\\') { end += 1 }
+  val nt = PathSyntax.windows
   var home = __pyPathEnv("USERPROFILE")
   if (home == null) {
     val homePath = __pyPathEnv("HOMEPATH")
     if (homePath == null) { return path }
-    home = PathSyntax.windows.join(__pyPathEnv("HOMEDRIVE") ?: "", homePath!!)
+    home = nt.join(__pyPathEnv("HOMEDRIVE") ?: "", homePath!!)
   }
-  var userhome = home!!
-  if (i != 1) {
-    val target = path[1..<i]
-    val current = __pyPathEnv("USERNAME")
-    if (target != current) {
-      if (current != PathSyntax.windows.name(userhome)) { return path }
-      userhome = PathSyntax.windows.join(PathSyntax.windows.directory(userhome), target)
+  if (end > 1) {
+    val user = path[1..<end]
+    val me = __pyPathEnv("USERNAME")
+    if (user != me) {
+      if (me == null or nt.name(home!!) != me) { return path }
+      home = nt.join(nt.directory(home!!), user)
     }
   }
-  return userhome + path[i..]
+  return home!! + path[end..]
 }
 
-// ntpath.isreserved's test of one name.
-internal fun __pyIsReservedName(name : string) : bool {
-  if (name.endsWith(".") or name.endsWith(" ")) { return name != "." and name != ".." }
+// Whether one name in a path is one Windows keeps for itself (ntpath.isreserved): one ending
+// in a dot or a space ("." and ".." aside), one with a control character or any of :*?"<>| in
+// it, and the DOS devices (CON, PRN, AUX, NUL, CONIN$, CONOUT$, COM1-9 and LPT1-9, the digit
+// also a superscript 1, 2 or 3), in any case, whatever follows a first dot, spaces before it
+// no matter.
+internal fun __pyNtReservedName(name : string) : bool {
+  if (name.isEmpty() or name == "." or name == "..") { return false }
+  val last = name[name.size - 1]
+  if (last == '.' or last == ' ') { return true }
   for c in name {
-    if (c.code < 32 or "\"*:<>?|/\\".contains(c)) { return true }
+    if (c.code < 32 or c == ':' or c == '*' or c == '?' or c == '"' or c == '<' or c == '>' or c == '|') { return true }
   }
-  var base = name
-  val dot = base.indexOf(".")
-  if (dot >= 0) { base = base[..<dot] }
-  while (base.endsWith(" ")) { base = base[..<(base.size - 1)] }
-  val up = base.upper()
-  if (up in ["CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"]) { return true }
-  if (up.size == 4 and (up.startsWith("COM") or up.startsWith("LPT")) and "123456789\u{B9}\u{B2}\u{B3}".contains(up[3])) { return true }
+  var stemEnd = name.indexOf(".")
+  if (stemEnd < 0) { stemEnd = name.size }
+  while (stemEnd > 0 and name[stemEnd - 1] == ' ') { stemEnd -= 1 }
+  if (stemEnd < 3 or stemEnd > 7) { return false }
+  val stem = name[..<stemEnd].upper()
+  if (stem == "CON" or stem == "PRN" or stem == "AUX" or stem == "NUL" or stem == "CONIN$" or stem == "CONOUT$") { return true }
+  if (stem.size != 4 or !(stem.startsWith("COM") or stem.startsWith("LPT"))) { return false }
+  val digit = stem[3]
+  return (digit >= '1' and digit <= '9') or digit == '\u{B9}' or digit == '\u{B2}' or digit == '\u{B3}'
+}
+
+// ntpath.isreserved of a whole path: any name after its drive and root reserved.
+internal fun __pyNtReserved(path : string) : bool {
+  val rest = PathSyntax.windows.splitRoot(path).rest
+  var start = 0
+  for i in 0..rest.size {
+    if (i == rest.size or rest[i] == '/' or rest[i] == '\\') {
+      if (__pyNtReservedName(rest[start..<i])) { return true }
+      start = i + 1
+    }
+  }
   return false
 }
 
-// The longest leading part every item of `m` shares (genericpath.commonprefix), for strings,
-// bytes, and lists or tuples of names.
+// os.path.commonprefix: the longest run of items, from the start, that every item of `m` begins
+// with, compared item by item (characters, bytes, or the names of lists and tuples). As CPython
+// works it out: nothing ("") for an `m` that is empty or false; unless m[0] is a list or tuple,
+// each item through os.fspath; then only the least and the greatest of them (min and max)
+// compared, element by element with !=, the least cut where they first differ.
 internal fun __pyCommonPrefix(m : any?) : any? {
-  val items = pyIterable(m)
-  if (items.isEmpty()) { return "" }
-  val first = items[0]
-  val all = (first is PyTuple or first is List) ? items : items.map { pyFsPathValue(it) }
-  val builtins = __pyBuiltinTable()
-  val s1 = pyCall1(builtins["min"], pyNewList(all.toList()))
-  val s2 = pyCall1(builtins["max"], pyNewList(all.toList()))
-  val n = pyIndex(pyLen(s1))
+  if (!pyTruth(m)) { return "" }
+  val first = pyGetItem(m, 0)
+  val listed = pyIsInstance(first, pyListType) or pyIsInstance(first, pyTupleType)
+  val items = PyTuple(listed ? pyIterable(m).toList() : pyIterable(m).map { pyFsPathValue(it) })
+  val low = pyMinV([items])
+  val high = pyMaxV([items])
+  val it = pyIter(low)
   var i = 0
-  while (i < n and pyEqB(pyGetItem(s1, i), pyGetItem(s2, i))) { i += 1 }
-  return pyGetItem(s1, PySlice(null, i, null))
+  while (true) {
+    val c = pyNext(it)
+    if (c === pyEnd) { return low }
+    if (pyNeB(c, pyGetItem(high, i))) { return pyGetItem(low, PySlice(null, i, null)) }
+    i += 1
+  }
 }
 
 // The path's absolute form as os.path.abspath gives it.
@@ -364,12 +404,11 @@ fun pyPathModule(windows : bool) : PyModule {
     __pyRealPath(syntax, p, a.get("strict", false), allowMissing)
   }
   v["relpath"] = __pyB("relpath") { a ->
-    a.only(["path", "start"])
-    val path = a.pos.size > 0 ? a.pos[0] : a.get("path", null)
-    val start = a.pos.size > 1 ? a.pos[1] : a.get("start", null)
-    val pv = pyFsPathValue(path)
+    val w = __pyOsBind(a, "relpath", ["path", "start"], 1, [null])
+    val pv = pyFsPathValue(w[0])
     if (!pyTruth(pv)) { throw pyValueError("no path specified") }
-    val p = __pyPathTexts("relpath", start == null ? [pv] : [pv, start], false)
+    val start = w[1]
+    val p = __pyPathTexts("relpath", start == null ? [pv] : [pv, pyFsPathValue(start)], false)
     val startText = start == null ? "." : p.texts[1]
     try {
       p.back(syntax.relative(__pyAbsText(syntax, p.texts[0]), __pyAbsText(syntax, startText)))
@@ -439,11 +478,7 @@ fun pyPathModule(windows : bool) : PyModule {
     pyEqB(pyGetAttr(a.pos[0], "st_ino"), pyGetAttr(a.pos[1], "st_ino")) and pyEqB(pyGetAttr(a.pos[0], "st_dev"), pyGetAttr(a.pos[1], "st_dev"))
   }
   if (windows) {
-    v["isreserved"] = __pyB("isreserved") { a ->
-      val p = __pyPathText(a.pos[0])
-      val rest = syntax.splitRoot(p.texts[0]).rest.replace("/", "\\")
-      rest.split("\\").any { __pyIsReservedName(it) }
-    }
+    v["isreserved"] = __pyB("isreserved") { a -> __pyNtReserved(__pyPathText(a.pos[0]).texts[0]) }
   }
   return pyNativeModule(name, v)
 }

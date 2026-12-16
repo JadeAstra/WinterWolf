@@ -290,6 +290,9 @@ class PyType(var name : string, var qualname : string, var module : string) : Py
     return own
   }
   var metaclass : PyType? = null
+  // The cell its methods' super() and __class__ read, where they use them (pyCellSet): a class
+  // made again from it (a dataclass's slots=True) is put in it.
+  var classCell : PyCellBox? = null
   // The layout its objects start with (the Snippy speed plan, part 4).
   val rootShape : PyShape = PyShape(__pyNoNames, null)
   // The classes made with it as a base, in the order they were made (type.__subclasses__);
@@ -607,15 +610,41 @@ class PyMethodDescriptor(val owner : PyType, val name : string) : PyCallable() {
     }
     return pyCallMethodV(pyBuiltinSelf(args[0], owner), name, args[1..], kwnames)
   }
-  override fun toString() : string => "<method '$name' of '${owner.name}' objects>"
+  override fun toString() : string => pyDescriptorText(this)
 }
+
+fun pyDescriptorText(d : view PyMethodDescriptor) : string => "<${pyIsSlotName(d.owner, d.name) ? "slot wrapper" : "method"} '${d.name}' of '${d.owner.name}' objects>"
+
+// Whether a special method of a builtin type is one of the type's slots, which CPython shows as a
+// "slot wrapper" (int.__add__), and reached through an object as a "method-wrapper", where its other
+// methods are a "method" and a "built-in method".
+fun pyIsSlotName(owner : view PyType, name : string) : bool {
+  if (!(name in __pySlotNames)) { return false }
+  if (name == "__getitem__") { return owner !== pyDictType and owner !== pyListType }
+  if (name == "__contains__") { return owner !== pyDictType and owner !== pySetType and owner !== pyFrozenSetType }
+  return true
+}
+
+internal val __pySlotNames : Set<string> = ["__abs__", "__add__", "__and__", "__bool__", "__buffer__", "__call__", "__contains__",
+  "__delattr__", "__delete__", "__delitem__", "__divmod__", "__eq__", "__float__", "__floordiv__", "__ge__", "__get__",
+  "__getattribute__", "__getitem__", "__gt__", "__hash__", "__iadd__", "__iand__", "__imul__", "__index__", "__init__", "__int__",
+  "__invert__", "__ior__", "__isub__", "__iter__", "__ixor__", "__le__", "__len__", "__lshift__", "__lt__", "__mod__", "__mul__",
+  "__ne__", "__neg__", "__next__", "__or__", "__pos__", "__pow__", "__radd__", "__rand__", "__rdivmod__", "__release_buffer__",
+  "__repr__", "__rfloordiv__", "__rlshift__", "__rmod__", "__rmul__", "__ror__", "__rpow__", "__rrshift__", "__rshift__", "__rsub__",
+  "__rtruediv__", "__rxor__", "__set__", "__setattr__", "__setitem__", "__str__", "__sub__", "__truediv__", "__xor__"].toSet()
 
 // A builtin method reached through an object: "a".upper.
 class PyBoundBuiltin(val self : any?, val name : string) : PyCallable() {
   override fun callv(args : List<any?>, kwnames : List<string>?) : any? => pyCallMethodV(self, name, args, kwnames)
   fun hashCode() : int => pyHash(self) ^ name.hashCode()
   op ==(other : any?) : bool => other is PyBoundBuiltin and (other as PyBoundBuiltin).self === self and (other as PyBoundBuiltin).name == name
-  override fun toString() : string => "<built-in method $name of ${pyTypeName(self)} object at ${pyHexId(self)}>"
+  override fun toString() : string => pyBoundBuiltinText(this)
+}
+
+fun pyBoundBuiltinText(b : view PyBoundBuiltin) : string {
+  val t = pyTypeOf(b.self)
+  val kind = pyIsSlotName(t.builtin ? t : pyObjectType, b.name) ? "method-wrapper '${b.name}'" : "built-in method ${b.name}"
+  return "<$kind of ${pyTypeName(b.self)} object at ${pyHexId(b.self)}>"
 }
 
 // The value an object of a class made from a builtin stands for: its own, for the builtin's methods.
@@ -1214,6 +1243,11 @@ fun pyImportFile(m : PyModule) : any? {
   return m
 }
 
+// What finds a module neither the translator nor this library knows: a Snippy file on sys.path,
+// compiled and run as it is imported (unittest's test discovery sets it, ModUnittest.ww). It
+// gives the module, or null where there is no such file.
+var pyFileImporter : ((string) -> PyModule?)? = null
+
 // A module of this library's (math, sys...), by its name.
 fun pyImport(name : string, level : int, from : view PyModule) : any? {
   if (level > 0) { throw pyError(pyImportErrorType, "attempted relative import with no known parent package") }
@@ -1221,6 +1255,11 @@ fun pyImport(name : string, level : int, from : view PyModule) : any? {
   if (had !== pyUnbound) { return had }
   val maker = __pyModuleMakers()[name]
   if (maker == null) {
+    val finder = pyFileImporter
+    if (finder != null) {
+      val found = finder!!(name)
+      if (found != null) { return found }
+    }
     val e = pyNewException(pyModuleNotFoundErrorType, ["No module named '$name'"])
     e.dict!!.set("name", name)
     val err = PyError(e)
@@ -1238,10 +1277,39 @@ fun pyImport(name : string, level : int, from : view PyModule) : any? {
   return m
 }
 
+// A relative import in code compiled as it runs (`from . import x`, `from ..a import b`): from the
+// package its globals `g` name in __package__ (or __name__, less its last part).
+fun pyImportRelative(g : any?, name : string, level : int) : any? {
+  var pkg = __pyNsGet(g, "__package__")
+  if (pkg === pyUnbound or pkg == null) {
+    val n = __pyNsGet(g, "__name__")
+    pkg = n is string and __pyNsGet(g, "__path__") === pyUnbound and (n as string).contains(".") ? (n as string)[..<(n as string).lastIndexOf(".")] : n
+  }
+  if (!(pkg is string) or (pkg as string).isEmpty() or pkg == "__main__") {
+    throw pyError(pyImportErrorType, "attempted relative import with no known parent package")
+  }
+  val parts = (pkg as string).split(".").toList()
+  if (level - 1 >= parts.size) { throw pyError(pyImportErrorType, "attempted relative import beyond top-level package") }
+  val base = parts[..<(parts.size - level + 1)].join(".")
+  return pyImport(name.isEmpty() ? base : base + "." + name, 0, pyNoModule)
+}
+
 fun pyImportFrom(m : any?, name : string) : any? {
   if (m is PyModule) {
     val v = (m as PyModule).get(name)
     if (v !== pyUnbound) { return v }
+    // A submodule of a package of the runtime's (from unittest import mock): imported, as
+    // CPython's from-import imports one.
+    val sub = "${(m as PyModule).name}.$name"
+    if (__pyModuleMakers()[sub] != null) { return pyImport(sub, 0, m as PyModule) }
+    // A submodule of a package found as files (pyFileImporter).
+    val finder = pyFileImporter
+    if (finder != null and (m as PyModule).get("__path__") !== pyUnbound) {
+      val found = pyModules.get(sub, pyUnbound)
+      if (found !== pyUnbound) { return found }
+      val made = finder!!(sub)
+      if (made != null) { return made }
+    }
     val file = (m as PyModule).file == "<built-in>" ? "unknown location" : (m as PyModule).file   // CPython's words for a built-in's
     val e = pyNewException(pyImportErrorType, ["cannot import name '$name' from '${(m as PyModule).name}' ($file)"])
     e.dict!!.set("name", name)
@@ -1272,7 +1340,11 @@ fun __pyModuleMakers() : Map<string, () -> PyModule> {
 fun pyNativeModule(name : string, values : view Map<string, any?>) : PyModule {
   val m = PyModule(name, "<built-in>", [], { i : int -> pyUnbound }, { i : int, v : any? -> }, null)
   m.extra["__name__"] = name
-  for (k, v) in values { m.extra[k] = v }
+  for (k, v) in values {
+    m.extra[k] = v
+    // A function of the module has the module as its __self__.
+    if (v is PyBuiltin and (v as PyBuiltin).owner == null and (v as PyBuiltin).self == null) { (v as PyBuiltin).self = m }
+  }
   m.ran = true
   return m
 }
@@ -1352,6 +1424,7 @@ class PyCellBox {
 
 fun pyCellSet(box : PyCellBox, cls : any?) : any? {
   box.value = cls
+  if (cls is PyType) { (cls as PyType).classCell = box }
   return cls
 }
 

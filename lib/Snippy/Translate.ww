@@ -250,6 +250,10 @@ class PyTranslator(val tree : PyModule, val scopes : PyScopes, val path : string
   // Whether it imports doctest or timeit, which compile code as they run (doctest its examples,
   // timeit a statement given as a str).
   private var importsCompiling = false
+  // Whether it imports unittest, and names `discover` (an attribute, or the word as a str: main's
+  // argv): test discovery, which compiles the test files it finds, as they are imported.
+  private var importsUnittest = false
+  private var namesDiscover = false
   // Whether the file imports hashlib or random, whose hashes are in Snippy.Hashing (it imports
   // Crypto, which most programs need not make as they start: the Snippy speed plan, part 1).
   private var importsHashing = false
@@ -406,6 +410,8 @@ class PyTranslator(val tree : PyModule, val scopes : PyScopes, val path : string
   // names __import__, through which it may import them unseen (__import__("doctest").testmod()).
   private fun compilesCode() : bool {
     if (importsCompiling) { return true }
+    // unittest's test discovery imports the test files it finds by compiling them.
+    if (importsUnittest and namesDiscover) { return true }
     for sc in [scopes.module] + scopes.byNode.values.toList() {
       if ("exec" in sc.used or "eval" in sc.used or "compile" in sc.used or "__import__" in sc.used) { return true }
     }
@@ -988,7 +994,11 @@ class PyTranslator(val tree : PyModule, val scopes : PyScopes, val path : string
     cx.scope.resolve(name).kind == PyRefKind.Global
 
   // A place of its own that reads, sets or calls the attribute `name` (Attr.ww, PyAttrSite).
-  private fun site(name : string) : string => hoist("site:" + next()) { "PyAttrSite(${wwString(name)})" }
+  private fun site(name : string) : string {
+    if (name == "discover") { namesDiscover = true }
+    return siteOf(name)
+  }
+  private fun siteOf(name : string) : string => hoist("site:" + next()) { "PyAttrSite(${wwString(name)})" }
 
   private fun builtinValue(name : string) : string => hoist("b:" + name) { "pyBuiltin(${wwString(name)})" }
 
@@ -1023,7 +1033,7 @@ class PyTranslator(val tree : PyModule, val scopes : PyScopes, val path : string
     if (codeMode != null) { return atCodeTop() ? "pyExL(exL, exG, ${wwString(name)})" : "pyExG(exG, ${wwString(name)})" }
     if (name in globalNames) {
       val g = "g_" + pyMangle(name)
-      if (cx.scope.kind == PyScopeKind.Module and name in cx.sure) { return g }
+      if (cx.scope.kind == PyScopeKind.Module and name in cx.sure and !scopes.globalMayGo(name)) { return g }
       return name in __pyBuiltinNames ? "pyGB($g, ${builtinValue(name)})" : "pyG($g, ${wwString(name)})"
     }
     if (scopes.module.importsStar) { return "pyGlobalDyn($moduleVal, ${wwString(name)})" }
@@ -1293,9 +1303,56 @@ class PyTranslator(val tree : PyModule, val scopes : PyScopes, val path : string
     val hasFinally = s.finalbody.isNotEmpty()
     val hasElse = s.orelse.isNotEmpty()
     if (hasElse) { emit("var ok$id = false") }
-    if (hasFinally) { open("try") }
+    if (hasFinally) {
+      // What is on its way out while the finally block runs: the context of what that raises.
+      emit("var p$id : PyExc? = null")
+      open("try")
+      open("try")
+    }
     var after : Set<string>? = null
-    if (s.handlers.isNotEmpty()) {
+    if (s.isStar) {
+      // except* (PEP 654): each clause takes its part of the group, all clauses in turn; what
+      // they raise and what is left is thrown at the end (pyStarEnd).
+      open("try")
+      var a = branch(s.body, before)
+      if (hasElse) { emit("ok$id = true") }
+      closeOpen("catch (t$id : Throwable)")
+      emit("val e$id = pyCaught(t$id); val s$id = PyStar(e$id)")
+      emit("pyHandling(e$id)")
+      open("try")
+      var i = 0
+      for h in s.handlers {
+        val m = "m${id}_$i"
+        goTo(h.line)
+        emit("val $m = pyStarMatch(s$id, ${ex(h.type!!)})")
+        open("if ($m != null)")
+        emit("pyHandling($m!!)")
+        open("try")
+        cx.sure = before.toSet()
+        if (h.name != null) { emit(store(h.name!!, "$m!!")) }
+        branch(h.body, cx.sure.toSet())
+        closeOpen("catch (u${id}_$i : Throwable)")
+        emit("pyStarRaised(s$id, u${id}_$i)")
+        closeOpen("finally")
+        emit("pyHandled()")
+        if (h.name != null) { emit(deleteNameQuiet(h.name!!)) }
+        close()
+        close()
+        i += 1
+      }
+      emit("pyStarEnd(s$id)")
+      closeOpen("finally")
+      emit("pyHandled()")
+      close()
+      close()
+      if (hasElse) {
+        open("if (ok$id)")
+        val e = branch(s.orelse, a ?: before)
+        close()
+        a = e
+      }
+      after = meet(a, before)
+    } else if (s.handlers.isNotEmpty()) {
       open("try")
       var a = branch(s.body, before)
       if (hasElse) { emit("ok$id = true") }
@@ -1342,8 +1399,16 @@ class PyTranslator(val tree : PyModule, val scopes : PyScopes, val path : string
       if (hasElse) { after = branch(s.orelse, after ?: before) }
     }
     if (hasFinally) {
+      closeOpen("catch (q$id : Throwable)")
+      emit("p$id = pyPending(q$id); throw q$id")
+      close()
       closeOpen("finally")
+      emit("if (p$id != null) { pyHandling(p$id!!) }")
+      open("try")
       val f = branch(s.finalbody, before)
+      closeOpen("finally")
+      emit("if (p$id != null) { pyHandled() }")
+      close()
       close()
       val joined = (after ?: before).toSet()
       if (f != null) { for x in f!! { joined.add(x) } }
@@ -1676,9 +1741,9 @@ class PyTranslator(val tree : PyModule, val scopes : PyScopes, val path : string
         }
         else -> {}
       }
-      val boundText = bound == null ? "null" : "{ -> ${ex(bound!!)} }"
+      val boundText = bound == null ? "null" : lazyValue(bound!!)
       val isTuple = bound != null and bound is PyTuple
-      val dfltText = dflt == null ? "null" : "{ -> ${ex(dflt!!)} }"
+      val dfltText = dflt == null ? "null" : lazyValue(dflt!!)
       emit("val ${map[name]!!} = pyTypeParam($kind, ${wwString(name)}, ${moduleNameText()}, $boundText, $isTuple, $dfltText)")
     }
     return vars
@@ -1692,9 +1757,20 @@ class PyTranslator(val tree : PyModule, val scopes : PyScopes, val path : string
   private fun typeAlias(s : PyTypeAlias) {
     val name = (s.name as PyName).id
     val vars = typeParamsStart(s.typeParams, null)
-    val value = ex(s.value)
+    val value = lazyValue(s.value)
     typeParamsEnd(vars)
-    emit(store(name, "pyTypeAlias(${wwString(name)}, ${moduleNameText()}, [${vars.join(", ")}], { -> $value })"))
+    emit(store(name, "pyTypeAlias(${wwString(name)}, ${moduleNameText()}, [${vars.join(", ")}], $value)"))
+  }
+
+  // A lambda working out `e` when asked for, given a run of stand-ins as an annotation's is (the
+  // runtime's pyAnnName): a type alias's value, a type parameter's bound or default.
+  private fun lazyValue(e : PyExpr) : string {
+    val fr = "afr${next()}"
+    val saved = annFr
+    annFr = fr
+    val text = "{ $fr : any? -> ${ex(e)} }"
+    annFr = saved
+    return text
   }
 
   // An annotation's text: as ast.unparse writes it, a string's own text where it is one (as the
@@ -1933,8 +2009,12 @@ class PyTranslator(val tree : PyModule, val scopes : PyScopes, val path : string
       val dot = dotted.indexOf(".")
       val top = dot < 0 ? dotted : dotted[..<dot]
       if (top == "doctest" or top == "timeit") { importsCompiling = true }
+      if (top == "unittest") { importsUnittest = true }
       if (top == "hashlib" or top == "random") { importsHashing = true }
     }
+    // Code compiled as it runs imports relatively from the package its globals name (a file test
+    // discovery imports), as CPython does, not from the files beside it.
+    if (codeMode != null and level > 0) { return "pyImportRelative(exG, ${wwString(dotted)}, $level)" }
     val found = moduleFile(dotted, level)
     if (found != null) {
       var alias = imports[found!!]
@@ -2568,6 +2648,7 @@ class PyTranslator(val tree : PyModule, val scopes : PyScopes, val path : string
 
   private fun constant(v : any?) : string {
     if (v == null) { return "null" }
+    if (v == "discover") { namesDiscover = true }
     if (v is bool) { return v.toString() }
     if (v is int) {
       if (v == -9223372036854775807 - 1) { return hoist("i:$v") { "pyBigConst(\"$v\")" } }
@@ -2612,7 +2693,8 @@ class PyTranslator(val tree : PyModule, val scopes : PyScopes, val path : string
   private fun call(c : PyCall) : string {
     val plain = c.keywords.isEmpty() and c.args.none { it is PyStarred }
     val f = c.func
-    if (f is PyName and isBuiltin((f as PyName).id) and !scopes.module.importsStar) {
+    // (In an annotation a builtin is looked up as any name is, as it may stand for itself.)
+    if (f is PyName and annFr == null and isBuiltin((f as PyName).id) and !scopes.module.importsStar) {
       val name = (f as PyName).id
       if (name == "super" and c.args.isEmpty() and c.keywords.isEmpty()) {
         val cell = cx.scope.outer("__class__")
@@ -2735,6 +2817,8 @@ class PyTranslator(val tree : PyModule, val scopes : PyScopes, val path : string
   private fun lambda(e : PyLambda) : string {
     val f = scopes.byNode[e]!!
     val id = next()
+    // Its frame in a traceback is "<lambda>", not the class body or other body around it.
+    frameNames.add(Triple(e.line, e.endLine, "<lambda>"))
     val ps = paramList(e.args)
     val sp = spec("<lambda>", f, e.args, e.line, 0)
     val dflt = defaults(e.args)

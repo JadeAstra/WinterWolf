@@ -495,27 +495,63 @@ class PyBigRangeIter(var cur : BigInt, val stop : BigInt, val step : BigInt) : P
   override fun pyType() : PyType => __pyIterType("longrange_iterator")
 }
 
-// slice.indices(length) with BigInts: start, stop, step, as CPython's PySlice_GetIndicesEx.
-fun pyBigSliceIndices(s : view PySlice, length : BigInt) : List<BigInt> {
-  val zero = BigInt.of(0)
-  val one = BigInt.of(1)
-  val step = s.step == null ? one : pyBig(pyIndexValue(s.step))
-  if (step == zero) { throw pyValueError("slice step cannot be zero") }
-  val lower = step < zero ? -one : zero
-  val upper = step < zero ? length - one : length
-  fun clamp(v : any?, otherwise : BigInt) : BigInt {
-    if (v == null) { return otherwise }
-    var x = pyBig(pyIndexValue(v))
-    if (x < zero) {
-      x = x + length
-      if (x < lower) { x = lower }
-    } else if (x > upper) { x = upper }
-    return x
+// slice.indices(length), written from the Library Reference and from what CPython 3.14 does: the
+// start, stop and step with which a slice picks from `length` items, ints or BigInts. The step is
+// 1 where there is none. A bound left out is the end the step starts from or walks to; one below 0
+// counts back from the end; one still outside is held at the nearest end, which is 0 or `length`
+// for a step up and -1 or length - 1 for a step down. The length is checked first, then the step,
+// then the bounds, each read once.
+fun pySliceBounds(s : view PySlice, length : any?) : List<any?> {
+  if (length is int ? (length as int) < 0 : (length as BigInt).signum < 0) { throw pyValueError("length should not be negative") }
+  val step = s.step == null ? 1 : __pySliceInt(s.step)
+  if (step is int and (step as int) == 0) { throw pyValueError("slice step cannot be zero") }
+  val down = step is int ? (step as int) < 0 : (step as BigInt).signum < 0
+  val lower = s.lower == null ? null : __pySliceInt(s.lower)
+  val upper = s.upper == null ? null : __pySliceInt(s.upper)
+  if (length is int) {
+    val n = length as int
+    return [lower == null ? (down ? n - 1 : 0) : __pySliceBound(lower, n, down),
+            upper == null ? (down ? -1 : n) : __pySliceBound(upper, n, down), step]
   }
-  val start = clamp(s.lower, step < zero ? upper : lower)
-  val stop = clamp(s.upper, step < zero ? lower : upper)
-  return [start, stop, step]
+  val n = length as BigInt
+  val one = BigInt.of(1)
+  return [pyNorm(lower == null ? (down ? n - one : BigInt.of(0)) : __pyBigSliceBound(pyBig(lower), n, down)),
+          pyNorm(upper == null ? (down ? -one : n) : __pyBigSliceBound(pyBig(upper), n, down)), step]
 }
+
+// A bound of a slice on `n` items (an int): a BigInt bound lies past either end.
+internal fun __pySliceBound(bound : any?, n : int, down : bool) : int {
+  if (bound is BigInt) {
+    if ((bound as BigInt).signum < 0) { return down ? -1 : 0 }
+    return down ? n - 1 : n
+  }
+  var i = bound as int
+  if (i < 0) {
+    i += n
+    if (i < 0) { return down ? -1 : 0 }
+    return i
+  }
+  return i >= n ? (down ? n - 1 : n) : i
+}
+
+internal fun __pyBigSliceBound(bound : BigInt, n : BigInt, down : bool) : BigInt {
+  var i = bound
+  if (i.signum < 0) {
+    i = i + n
+    if (i.signum < 0) { return down ? BigInt.of(-1) : BigInt.of(0) }
+    return i
+  }
+  return i >= n ? (down ? n - BigInt.of(1) : n) : i
+}
+
+// slice.indices as a method: its one argument, the length, an index.
+fun pySliceIndicesMethod(s : view PySlice, args : view List<any?>) : PyTuple {
+  if (args.size != 1) { throw pyTypeError("slice.indices() takes exactly one argument (${args.size} given)") }
+  return PyTuple(pySliceBounds(s, pyIndexValue(args[0])))
+}
+
+// pySliceBounds with BigInts, as a range of BigInts slices.
+fun pyBigSliceIndices(s : view PySlice, length : BigInt) : List<BigInt> => pySliceBounds(s, pyNorm(length)).map { pyBig(it) }.toList()
 
 // ---- Generators ----
 
@@ -642,10 +678,15 @@ class PyGenerator(val spec : PySpec, val kind : int, val body : suspend (PyGener
   fun kindName() : string => kind == 1 ? "coroutine" : kind == 2 ? "async generator" : "generator"
 }
 
-// A StopIteration out of a generator's body is a RuntimeError where it is resumed (PEP 479).
+// A StopIteration out of a generator's body is a RuntimeError where it is resumed (PEP 479), and
+// so is a StopAsyncIteration out of an async generator's.
 internal fun __pyGeneratorStopped(t : view Throwable, kind : int) {
-  if (t is PyError and (t as PyError).exc.cls.isSubtype(pyStopIterationType)) {
-    val err = pyRuntimeError(kind == 1 ? "coroutine raised StopIteration" : "generator raised StopIteration")
+  if (!(t is PyError)) { return }
+  val cls = (t as PyError).exc.cls
+  val sync = cls.isSubtype(pyStopIterationType)
+  if (sync or (kind == 2 and cls.isSubtype(pyStopAsyncIterationType))) {
+    val what = kind == 1 ? "coroutine" : kind == 2 ? "async generator" : "generator"
+    val err = pyRuntimeError("$what raised ${sync ? "StopIteration" : "StopAsyncIteration"}")
     err.exc.cause = (t as PyError).exc
     err.exc.context = (t as PyError).exc
     err.exc.suppressContext = true

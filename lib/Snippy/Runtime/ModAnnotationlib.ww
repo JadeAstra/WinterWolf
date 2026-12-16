@@ -1,13 +1,15 @@
 import Snippy.Text.*
-// annotationlib (part 5.3, step 5), in WinterWolf, after CPython 3.14's annotationlib.py: Format,
-// ForwardRef, get_annotations, call_annotate_function, call_evaluate_function,
-// get_annotate_from_class_namespace, type_repr and annotations_to_string. Where CPython calls a
-// compiler-made __annotate__ with fake globals for the FORWARDREF and STRING formats, Snippy asks
-// the annotations' source for them (Annot.ww): the same values and texts. And __future__.
+// annotationlib, written from the Library Reference ("annotationlib") and CPython 3.14's answers:
+// Format, ForwardRef (its class is Annot.ww's), get_annotations, call_annotate_function,
+// call_evaluate_function, get_annotate_from_class_namespace, type_repr and annotations_to_string.
+// A compiler-made __annotate__ (Annot.ww's PyAnnotateFunction) and a compiler-made evaluator
+// (PyLazyValue) give the FORWARDREF and STRING formats from the source of their values; other
+// callables are asked for each format as the Library Reference describes, falling back to the
+// formats they give. And __future__.
 
 internal lazy val __pyFormatType : PyType = pyMakeIntEnum("annotationlib", "Format", ["VALUE", "VALUE_WITH_FAKE_GLOBALS", "FORWARDREF", "STRING"], [1, 2, 3, 4])
 
-// A format as its number, -1 where it is none of them.
+// A format as its number (a Format member as its value), -1 where it is no int.
 internal fun __anFormat(f : any?) : int {
   val v = pyUnwrap(f)
   if (v is int and !(v is bool)) { return v as int }
@@ -16,123 +18,84 @@ internal fun __anFormat(f : any?) : int {
 
 internal fun __anFormatMember(n : int) : any? => pyCall1(__pyFormatType, n)
 
-// ---- ForwardRef ----
+internal fun __anFakeGlobalsError() : PyError => pyValueError("The VALUE_WITH_FAKE_GLOBALS format is for internal use only")
 
-internal lazy val __pyForwardRefType : PyType = __pyMakeForwardRefType()
+internal fun __anIsNotImplemented(e : PyError) : bool => e.exc.cls.isSubtype(pyNotImplementedErrorType)
 
-internal fun __pyMakeForwardRefType() : PyType {
-  val m : Map<string, any?> = {:}
-  m["__init__"] = pyLibMethod("ForwardRef", "__init__") { self, a ->
-    if (a.pos.size != 1) { throw pyTypeError("ForwardRef.__init__() takes 2 positional arguments but ${a.pos.size + 1} were given") }
-    a.only(["module", "owner", "is_argument", "is_class"])
-    val arg = a.pos[0]
-    if (!(arg is string)) { throw pyTypeError("Forward reference must be a string -- got ${pyRepr(arg)}") }
-    __pyForwardRefInit(self, arg as string, a.get("module", null), a.get("owner", null), a.get("is_argument", true), a.get("is_class", false))
-    null
-  }
-  m["__init_subclass__"] = pyLibClassMethod("ForwardRef", "__init_subclass__") { cls, a -> throw pyTypeError("Cannot subclass ForwardRef") }
-  m["evaluate"] = pyLibMethod("ForwardRef", "evaluate") { self, a ->
-    if (a.pos.isNotEmpty()) { throw pyTypeError("ForwardRef.evaluate() takes 1 positional argument but ${a.pos.size + 1} were given") }
-    a.only(["globals", "locals", "type_params", "owner", "format"])
-    val format = a.get("format", 1)
-    when (__anFormat(format)) {
-      4 -> __pyForwardArg(self)
-      1 -> __pyForwardEvaluate(self, a.get("globals", null), a.get("locals", null), a.get("owner", null), false)
-      3 -> __pyForwardEvaluate(self, a.get("globals", null), a.get("locals", null), a.get("owner", null), true)
-      else -> throw PyError(pyNewException(pyNotImplementedErrorType, [format]))
-    }
-  }
-  m["__forward_arg__"] = PyProperty(pyLibMethod("ForwardRef", "__forward_arg__") { self, a -> __pyForwardArg(self) }, null, null, null)
-  m["__eq__"] = pyLibMethod("ForwardRef", "__eq__") { self, a ->
-    val other = a.pos[0]
-    if (!pyIsInstance(other, __pyForwardRefType)) { pyNotImplemented } else {
-      __pyForwardArg(self) == __pyForwardArg(other) and pyEqB(__pyFwd(self, "__forward_module__"), __pyFwd(other, "__forward_module__")) and
-        __pyFwd(self, "__globals__") === __pyFwd(other, "__globals__") and
-        pyEqB(__pyFwd(self, "__forward_is_class__"), __pyFwd(other, "__forward_is_class__")) and
-        __pyFwd(self, "__cell__") === __pyFwd(other, "__cell__") and pyEqB(__pyFwd(self, "__owner__"), __pyFwd(other, "__owner__")) and
-        pyEqB(__anExtraKey(self), __anExtraKey(other))
-    }
-  }
-  m["__hash__"] = pyLibMethod("ForwardRef", "__hash__") { self, a ->
-    pyHash(PyTuple([__pyForwardArg(self), __pyFwd(self, "__forward_module__"), pyId(__pyFwd(self, "__globals__")),
-                    __pyFwd(self, "__forward_is_class__"), PyTuple([pyId(__pyFwd(self, "__cell__"))]), __pyFwd(self, "__owner__"),
-                    __anExtraKey(self)]))
-  }
-  m["__repr__"] = pyLibMethod("ForwardRef", "__repr__") { self, a ->
-    val sb = StringBuilder()
-    val module = __pyFwd(self, "__forward_module__")
-    if (module != null) { sb.append(", module=${pyRepr(module)}") }
-    if (pyTruth(__pyFwd(self, "__forward_is_class__"))) { sb.append(", is_class=True") }
-    val owner = __pyFwd(self, "__owner__")
-    if (owner != null) { sb.append(", owner=${pyRepr(owner)}") }
-    "ForwardRef(${pyRepr(__pyForwardArg(self))}$sb)"
-  }
-  return pyLibClass("ForwardRef", "annotationlib", [], m)
-}
+// ---- Asking a callable for a format ----
 
-// A ForwardRef's extra names as a sorted tuple of pairs, or None (what __eq__ and __hash__ compare).
-internal fun __anExtraKey(o : any?) : any? {
-  val e = __pyFwd(o, "__extra_names__")
-  if (!(e is PyDict) or (e as PyDict).keyList().isEmpty()) { return null }
-  val d = e as PyDict
-  val keys = d.keyList().map { it as string }.toList()
-  keys.sort()
-  return PyTuple(keys.map { PyTuple([it, d.get(it, null)]) })
-}
-
-// ---- Calling __annotate__ ----
-
-// call_annotate_function(annotate, format, *, owner=None)
-fun pyCallAnnotateFunction(annotate : any?, format : any?, owner : any?) : any? {
-  val f = __anFormat(format)
-  if (f == 2) { throw pyValueError("The VALUE_WITH_FAKE_GLOBALS format is for internal use only") }
-  if (annotate is PyAnnotateFunction) {
-    val src = (annotate as PyAnnotateFunction).source
-    return when (f) {
-      1 -> src.values()
-      3 -> src.forward(owner)
-      4 -> src.strings()
-      else -> throw pyValueError("Invalid format: ${pyRepr(format)}")
-    }
-  }
+// What `annotate(format)` gives, pyUnbound where it raises NotImplementedError.
+internal fun __anTry(annotate : any?, format : any?) : any? {
   try {
     return pyCall1(annotate, format)
   } catch (e : PyError) {
-    if (!e.exc.cls.isSubtype(pyNotImplementedErrorType)) { throw e }
-  }
-  return when (f) {
-    // Without a compiler-made function to give them, the values written as text, as CPython does
-    // where an __annotate__ gives neither.
-    4 -> __anToString(pyCall1(annotate, 1))
-    3 -> pyCall1(annotate, 1)
-    1 -> throw pyRuntimeError("annotate function does not support VALUE format")
-    else -> throw pyValueError("Invalid format: ${pyRepr(format)}")
+    if (!__anIsNotImplemented(e)) { throw e }
+    return pyUnbound
   }
 }
 
-// type_repr(value)
+// call_annotate_function(annotate, format, *, owner=None). A compiler-made __annotate__ gives
+// every format itself. Any other callable is asked for the format; where it does not give it
+// (NotImplementedError), FORWARDREF falls back to VALUE_WITH_FAKE_GLOBALS then VALUE, STRING to
+// those written as text (`toText`), and VALUE fails.
+fun pyCallAnnotateFunction(annotate : any?, format : any?, owner : any?) : any? =>
+  __anCall(annotate, format, owner) { v -> __anToString(v) }
+
+internal fun __anCall(annotate : any?, format : any?, owner : any?, toText : (any?) -> any?) : any? {
+  val f = __anFormat(format)
+  if (f == 2) { throw __anFakeGlobalsError() }
+  if (annotate is PyAnnotateFunction and f >= 0) {
+    val src = (annotate as PyAnnotateFunction).source
+    if (f <= 1) { return src.values() }
+    if (f == 3) { return src.forward(owner) }
+    if (f == 4) { return src.strings() }
+    throw pyValueError("Invalid format: ${pyRepr(format)}")
+  }
+  if (annotate is PyLazyValue and f >= 0 and f != 2) {
+    if (f > 4) { throw pyValueError("Invalid format: ${pyRepr(format)}") }
+    return (annotate as PyLazyValue).inFormat(f, owner)
+  }
+  val got = __anTry(annotate, format)
+  if (got !== pyUnbound) { return got }
+  if (f == 1) { throw pyRuntimeError("annotate function does not support VALUE format") }
+  if (f == 3 or f == 4) {
+    val fake = __anTry(annotate, __anFormatMember(2))
+    if (fake !== pyUnbound) { return f == 4 ? toText(fake) : fake }
+    val v = pyCall1(annotate, __anFormatMember(1))
+    return f == 4 ? toText(v) : v
+  }
+  throw pyValueError("Invalid format: ${pyRepr(format)}")
+}
+
+// ---- Writing values as text ----
+
+// type_repr(value): a class, a function or a built-in function by its module and qualified name
+// (builtins' by name alone), ... as such, anything else by repr.
 fun pyTypeRepr(v : any?) : string {
   if (v is PyType or v is PyFunction or v is PyBuiltin) {
     val module = pyGetAttrOr(v, "__module__", null)
     val qualname = pyStr(pyGetAttrOr(v, "__qualname__", pyGetAttrOr(v, "__name__", "")))
-    if (module == null or module == "builtins") { return qualname }
-    return "${pyStr(module)}.$qualname"
+    return module == null or module == "builtins" ? qualname : "${pyStr(module)}.$qualname"
   }
-  if (v === pyEllipsis) { return "..." }
-  return pyRepr(v)
+  return v === pyEllipsis ? "..." : pyRepr(v)
 }
 
-// annotations_to_string(annotations)
+// annotations_to_string(annotations): each value a string kept, anything else type_repr's text.
 internal fun __anToString(ann : any?) : PyDict {
-  val d = PyDict()
-  for k in pyIterable(ann) {
-    val v = pyGetItem(ann, k)
-    d.set(k, v is string ? v : pyTypeRepr(v))
+  val out = PyDict()
+  val items = pyCallM0(ann, "items")
+  for kv in pyIterable(items) {
+    val k = pyGetItem(kv, 0)
+    val v = pyGetItem(kv, 1)
+    out.set(k, v is string ? v : pyTypeRepr(v))
   }
-  return d
+  return out
 }
 
-internal fun __anDunderAnnotations(obj : any?) : any? {
+// ---- get_annotations ----
+
+// An object's __annotations__, checked: null where it has none (None, or not at all).
+internal fun __anOwn(obj : any?) : PyDict? {
   var ann : any? = null
   if (obj is PyType) {
     try {
@@ -143,108 +106,99 @@ internal fun __anDunderAnnotations(obj : any?) : any? {
     }
   } else {
     ann = pyGetAttrOr(obj, "__annotations__", null)
-    if (ann == null) { return null }
   }
+  if (ann == null) { return null }
   if (!(ann is PyDict)) { throw pyValueError("${pyRepr(obj)}.__annotations__ is neither a dict nor None") }
-  return ann
+  return ann as PyDict
 }
 
-internal fun __anGetAndCall(obj : any?, format : any?) : any? {
+// What an object's __annotate__ gives in a format, checked: null where it has none.
+internal fun __anAnnotated(obj : any?, format : any?) : PyDict? {
   val annotate = pyGetAttrOr(obj, "__annotate__", null)
   if (annotate == null) { return null }
   val ann = pyCallAnnotateFunction(annotate, format, obj)
   if (!(ann is PyDict)) { throw pyValueError("${pyRepr(obj)}.__annotate__ returned a non-dict") }
-  return ann
+  return ann as PyDict
 }
 
-internal fun __anCopy(ann : any?) : PyDict => (ann as PyDict).copy()
-
-// get_annotations(obj, *, globals=None, locals=None, eval_str=False, format=Format.VALUE)
-fun pyGetAnnotations(obj : any?, globals0 : any?, locals0 : any?, evalStr : bool, format : any?) : any? {
+// get_annotations(obj, *, globals=None, locals=None, eval_str=False, format=Format.VALUE).
+// VALUE: __annotations__, else __annotate__'s values. FORWARDREF: __annotations__ where they can be
+// had at all, else __annotate__'s forward references. STRING: __annotate__'s texts, else
+// __annotations__ written as text. A copy each time; with eval_str, the strings among the values
+// evaluated where the object was written.
+fun pyGetAnnotations(obj : any?, globals : any?, locals : any?, evalStr : bool, format : any?) : any? {
   val f = __anFormat(format)
   if (evalStr and f != 1) { throw pyValueError("eval_str=True is only supported with format=Format.VALUE") }
-  var ann : any? = null
+  var ann : PyDict? = null
   when (f) {
-    1 -> {
-      ann = __anDunderAnnotations(obj)
-      if (ann == null) { ann = __anGetAndCall(obj, format) }
-    }
+    1 -> ann = __anOwn(obj) ?: __anAnnotated(obj, format)
+    2 -> throw __anFakeGlobalsError()
     3 -> {
-      var got : any? = null
-      var failed = false
       try {
-        got = __anDunderAnnotations(obj)
+        ann = __anOwn(obj)
       } catch (e : PyError) {
-        failed = true
+        if (!pyIsAnException(e)) { throw e }
       }
-      if (!failed and got != null) { return __anCopy(got) }
-      ann = __anGetAndCall(obj, format)
-      if (ann == null) { ann = __anDunderAnnotations(obj) }
+      if (ann == null) { ann = __anAnnotated(obj, format) ?: __anOwn(obj) }
     }
     4 -> {
-      ann = __anGetAndCall(obj, format)
-      if (ann != null) { return __anCopy(ann) }
-      ann = __anDunderAnnotations(obj)
-      if (ann != null) { return __anToString(ann) }
+      ann = __anAnnotated(obj, format)
+      if (ann == null) {
+        val own = __anOwn(obj)
+        if (own != null) { return __anToString(own) }
+      }
     }
-    2 -> throw pyValueError("The VALUE_WITH_FAKE_GLOBALS format is for internal use only")
     else -> throw pyValueError("Unsupported format ${pyRepr(format)}")
   }
   if (ann == null) {
     if (obj is PyType or pyTruth(pyCallable(obj))) { return PyDict() }
     throw pyTypeError("${pyRepr(obj)} does not have annotations")
   }
-  if ((ann as PyDict).keyList().isEmpty()) { return PyDict() }
-  if (!evalStr) { return __anCopy(ann) }
-  // The strings worked out: in the module of the object, a class's own names first.
+  if (!evalStr) { return ann!!.copy() }
+  return __anEvalStrings(obj, ann!!, globals, locals)
+}
+
+// eval_str: each string among the annotations evaluated (eval()'s way) with the globals and locals
+// given, else those of where the object was written: a class's module and its namespace, a
+// module's own, a function's (through __wrapped__) globals. Type parameters are found after the
+// locals.
+internal fun __anEvalStrings(obj : any?, ann : PyDict, globals0 : any?, locals0 : any?) : PyDict {
   var globals = globals0
   var locals = locals0
-  if (globals == null or locals == null) {
-    var objGlobals : any? = null
-    var objLocals : any? = null
-    if (obj is PyType) {
-      objGlobals = __pyModuleNamed(pyGetAttrOr(obj, "__module__", null))
-      val d = PyDict()
-      for (k, v) in (obj as PyType).dict { d.set(k, v) }
-      objLocals = d
-    } else if (obj is PyModule) {
-      objGlobals = obj
-    } else if (pyTruth(pyCallable(obj))) {
-      var unwrap = obj
-      val seen : List<any?> = [obj]
-      while (true) {
-        val w = pyGetAttrOr(unwrap, "__wrapped__", pyUnbound)
-        if (w === pyUnbound or seen.any { it === w }) { break }
-        seen.add(w)
-        unwrap = w
-      }
-      objGlobals = __pyModuleNamed(pyGetAttrOr(unwrap, "__module__", null))
+  if (obj is PyType) {
+    if (globals == null) { globals = __pyModuleNamed(pyGetAttrOr(obj, "__module__", null)) }
+    if (locals == null) { locals = obj }
+  } else if (obj is PyModule) {
+    if (globals == null) { globals = obj }
+  } else if (globals == null and pyTruth(pyCallable(obj))) {
+    var inner = obj
+    val seen : List<any?> = [obj]
+    while (true) {
+      val w = pyGetAttrOr(inner, "__wrapped__", pyUnbound)
+      if (w === pyUnbound or seen.any { it === w }) { break }
+      seen.add(w)
+      inner = w
     }
-    if (globals == null) { globals = objGlobals }
-    if (locals == null) { locals = objLocals }
+    globals = __pyOwnerModule(inner)
   }
+  var params : PyDict? = null
   val tp = pyGetAttrOr(obj, "__type_params__", null)
-  if (tp != null and pyTruth(tp)) {
-    val d = PyDict()
-    for p in pyIterable(tp) { d.set(pyGetAttr(p, "__name__"), p) }
-    if (locals != null) { for k in pyIterable(locals) { d.set(k, pyGetItem(locals, k)) } }
-    locals = d
+  if (tp != null) {
+    for p in pyIterable(tp) {
+      if (params == null) { params = PyDict() }
+      params!!.set(pyGetAttr(p, "__name__"), p)
+    }
   }
+  val scope = __PyFwdScope(null, null, locals, params, globals)
   val out = PyDict()
-  val g = globals
-  val l = locals
-  val lookup = { n : string ->
-    var v = __pyNsLookup(l, n)
-    if (v === pyUnbound) { v = __pyNsLookup(g, n) }
-    if (v === pyUnbound) { v = __pyBuiltinTable()[n, default = pyUnbound] }
-    v
-  }
-  for k in (ann as PyDict).keyList() {
-    val v = (ann as PyDict).get(k, null)
-    out.set(k, v is string ? __PyAnnEval(__anStarRewrite(v as string), lookup).run() : v)
+  for k in ann.keyList() {
+    val v = ann.get(k, null)
+    out.set(k, v is string ? __PyAnnEval(v as string, true).evaluate { n -> scope.find(n) } : v)
   }
   return out
 }
+
+// ---- The module ----
 
 internal fun __anList(xs : view List<string>) : List<any?> {
   val l : List<any?> = []
@@ -252,7 +206,36 @@ internal fun __anList(xs : view List<string>) : List<any?> {
   return l
 }
 
-internal fun __anStarRewrite(s : string) : string => s.trimStart().startsWith("*") ? s.trimStart() : s
+// A function of the module taking `count` positional arguments (named `names`) and the keywords
+// `keywords`, its errors as a Python function's.
+internal fun __anArgs(a : PyArgs, fname : string, names : view List<string>, keywords : view List<string>) : List<any?> {
+  val n = names.size
+  if (a.pos.size > n) {
+    val takes = n == 1 ? "1 positional argument" : "$n positional arguments"
+    throw pyTypeError("$fname() takes $takes but ${a.pos.size} were given")
+  }
+  for k in a.kw.keys {
+    if (!(k in keywords) and !(k in names)) { throw pyTypeError("$fname() got an unexpected keyword argument '$k'") }
+  }
+  val out : List<any?> = []
+  val missing : List<string> = []
+  for i in 0..<n {
+    if (i < a.pos.size) {
+      out.add(a.pos[i])
+    } else if (a.has(names[i])) {
+      out.add(a.get(names[i], null))
+    } else {
+      missing.add(names[i])
+      out.add(null)
+    }
+  }
+  if (missing.size == 1) { throw pyTypeError("$fname() missing 1 required positional argument: '${missing[0]}'") }
+  if (missing.size > 1) {
+    val quoted = missing.map { "'$it'" }
+    throw pyTypeError("$fname() missing ${missing.size} required positional arguments: ${quoted[..<quoted.size - 1].join(", ")} and ${quoted.last()}")
+  }
+  return out
+}
 
 fun pyAnnotationlibModule() : PyModule {
   val m : Map<string, any?> = {:}
@@ -261,34 +244,32 @@ fun pyAnnotationlibModule() : PyModule {
   m["__all__"] = __anList(["Format", "ForwardRef", "call_annotate_function", "call_evaluate_function",
                            "get_annotate_from_class_namespace", "get_annotations", "annotations_to_string", "type_repr"])
   m["get_annotations"] = __pyB("get_annotations") { a ->
-    if (a.pos.size != 1) { throw pyTypeError("get_annotations() takes 1 positional argument but ${a.pos.size} were given") }
-    a.only(["globals", "locals", "eval_str", "format"])
-    pyGetAnnotations(a.pos[0], a.get("globals", null), a.get("locals", null), pyTruth(a.get("eval_str", false)), a.get("format", 1))
+    if (a.pos.size > 1) { throw pyTypeError("get_annotations() takes 1 positional argument but ${a.pos.size} were given") }
+    val args = __anArgs(a, "get_annotations", ["obj"], ["globals", "locals", "eval_str", "format"])
+    pyGetAnnotations(args[0], a.get("globals", null), a.get("locals", null), pyTruth(a.get("eval_str", false)), a.get("format", 1))
   }
   m["call_annotate_function"] = __pyB("call_annotate_function") { a ->
-    a.only(["owner"])
-    pyCallAnnotateFunction(a.pos[0], a.pos[1], a.get("owner", null))
+    val args = __anArgs(a, "call_annotate_function", ["annotate", "format"], ["owner"])
+    pyCallAnnotateFunction(args[0], args[1], a.get("owner", null))
   }
+  // call_evaluate_function(evaluate, format, *, owner=None): one value asked for as
+  // call_annotate_function asks for annotations.
   m["call_evaluate_function"] = __pyB("call_evaluate_function") { a ->
-    a.only(["owner"])
-    val evaluate = a.pos[0]
-    val format = a.pos[1]
-    val f = __anFormat(format)
-    if (f == 2) { throw pyValueError("The VALUE_WITH_FAKE_GLOBALS format is for internal use only") }
-    var r : any? = pyUnbound
-    try {
-      r = pyCall1(evaluate, format)
-    } catch (e : PyError) {
-      if (!e.exc.cls.isSubtype(pyNotImplementedErrorType)) { throw e }
-    }
-    if (r !== pyUnbound) { r } else if (f == 4) { pyTypeRepr(pyCall1(evaluate, 1)) } else { pyCall1(evaluate, 1) }
+    val args = __anArgs(a, "call_evaluate_function", ["evaluate", "format"], ["owner"])
+    __anCall(args[0], args[1], a.get("owner", null)) { v -> __anToString(v) }
   }
   m["get_annotate_from_class_namespace"] = __pyB("get_annotate_from_class_namespace") { a ->
-    val ns = a.pos[0]
-    if (pyContains(ns, "__annotate__")) { pyGetItem(ns, "__annotate__") } else { pyCallM2(ns, "get", "__annotate_func__", null) }
+    val args = __anArgs(a, "get_annotate_from_class_namespace", ["obj"], [])
+    val ns = args[0]
+    try {
+      pyGetItem(ns, "__annotate__")
+    } catch (e : PyError) {
+      if (!e.exc.cls.isSubtype(pyKeyErrorType)) { throw e }
+      pyCallM2(ns, "get", "__annotate_func__", null)
+    }
   }
-  m["type_repr"] = __pyB("type_repr") { a -> pyTypeRepr(a.pos[0]) }
-  m["annotations_to_string"] = __pyB("annotations_to_string") { a -> __anToString(a.pos[0]) }
+  m["type_repr"] = __pyB("type_repr") { a -> pyTypeRepr(__anArgs(a, "type_repr", ["value"], [])[0]) }
+  m["annotations_to_string"] = __pyB("annotations_to_string") { a -> __anToString(__anArgs(a, "annotations_to_string", ["annotations"], [])[0]) }
   return pyNativeModule("annotationlib", m)
 }
 

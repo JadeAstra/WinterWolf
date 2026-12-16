@@ -1,552 +1,1120 @@
 import Snippy.Text.*
-// random (the Snippy plan, part 5.3, step 3), in WinterWolf: CPython's Mersenne Twister
-// (_randommodule.c) with its seeding, and random.py's ways of making numbers into choices, each
-// drawing as many numbers as CPython's in the same order, so that a seeded program gives the same
-// results. Random is a Python class, which a program may subclass: one that gives its own
-// random() alone has _randbelow work from it, as CPython's __init_subclass__ arranges.
+// random, written from the Library Reference's "random" and CPython 3.14's answers: the Mersenne
+// Twister of Matsumoto and Nishimura (1998), seeded as CPython seeds it, and every way of turning
+// its numbers into integers, choices and distributions, each drawing from it as CPython does (the
+// same words in the same order), so that a seeded program gives CPython's numbers. The
+// distributions are the published ones: Kinderman and Monahan's ratio of uniforms for the normal,
+// Box and Muller's for gauss, Cheng's GB and Ahrens and Dieter's GS for the gamma, Best and
+// Fisher's for von Mises, Hörmann's BTRS and the waits between successes for the binomial.
+// Random is a Python class, to be made subclasses of: a subclass's own random() or getrandbits()
+// is used where CPython uses it, and the first class of its MRO that gives either decides, as the
+// class is made, which of the two makes bounded integers (__init_subclass__). Its arguments are
+// taken as Python's operators take them, so that a Fraction works and a str fails with CPython's
+// message. SystemRandom draws from the system's randomness and keeps no state.
 
-// The generator's state: 624 words and where it is in them.
-class PyTwister : PyNative() {
+// ---- The generator ----
+
+internal lazy val __rnStateType : PyType = pyNativeType("_random_state", "random", ["__copy__", "__deepcopy__"], null)
+
+// MT19937: 624 words of 32 bits, and how many of them have been given out since they were last
+// made anew (624: all of them, so that the next word makes them anew first). A Random keeps one
+// as its object's value, where copy and deepcopy find it (__copy__ and __deepcopy__ make another).
+class RnState : PyNative() {
   val mt : List<int> = []
-  var index = 625
+  var index = 0
   init { for i in 0..<624 { mt.add(0) } }
-  override fun pyType() : PyType => pyObjectType
-  override fun call(name : string, a : PyArgs) : any? => null
+  override fun pyType() : PyType => __rnStateType
+  override fun call(name : string, a : PyArgs) : any? => copy()
 
-  fun initGenrand(s : int) {
-    mt[0] = s & 0xFFFFFFFF
+  fun copy() : RnState {
+    val c = RnState()
+    for i in 0..<624 { c.mt[i] = mt[i] }
+    c.index = index
+    return c
+  }
+
+  // The words from one word, by the paper's recurrence for its starting state.
+  fun fill(s : int) {
+    mt[0] = s
     for i in 1..<624 {
-      val prev = mt[i - 1]
-      mt[i] = (1812433253 * (prev ^ (prev >>> 30)) + i) & 0xFFFFFFFF
+      val p = mt[i - 1]
+      mt[i] = (1812433253 * (p ^ (p >>> 30)) + i) & 0xFFFFFFFF
     }
     index = 624
   }
-  fun initByArray(key : view List<int>) {
-    initGenrand(19650218)
+
+  // The words from a key of any number of words: the starting state of the word 19650218, each
+  // word then mixed with the key's (as long as the longer of the two), and mixed once more.
+  fun fillFrom(key : view List<int>) {
+    fill(19650218)
+    val n = key.size
     var i = 1
     var j = 0
-    var k = 624 > key.size ? 624 : key.size
-    while (k > 0) {
-      val prev = mt[i - 1]
-      mt[i] = ((mt[i] ^ (((prev ^ (prev >>> 30)) * 1664525) & 0xFFFFFFFF)) + key[j] + j) & 0xFFFFFFFF
+    for step in 0..<(n > 624 ? n : 624) {
+      val p = mt[i - 1]
+      mt[i] = ((mt[i] ^ ((p ^ (p >>> 30)) * 1664525)) + key[j] + j) & 0xFFFFFFFF
       i += 1
       j += 1
-      if (i >= 624) { mt[0] = mt[623]; i = 1 }
-      if (j >= key.size) { j = 0 }
-      k -= 1
+      if (i == 624) {
+        mt[0] = mt[623]
+        i = 1
+      }
+      if (j == n) { j = 0 }
     }
-    k = 623
-    while (k > 0) {
-      val prev = mt[i - 1]
-      mt[i] = ((mt[i] ^ (((prev ^ (prev >>> 30)) * 1566083941) & 0xFFFFFFFF)) - i) & 0xFFFFFFFF
+    for step in 0..<623 {
+      val p = mt[i - 1]
+      mt[i] = ((mt[i] ^ ((p ^ (p >>> 30)) * 1566083941)) - i) & 0xFFFFFFFF
       i += 1
-      if (i >= 624) { mt[0] = mt[623]; i = 1 }
-      k -= 1
+      if (i == 624) {
+        mt[0] = mt[623]
+        i = 1
+      }
     }
     mt[0] = 0x80000000
   }
-  fun next32() : int {
-    if (index >= 624) {
-      for kk in 0..<624 {
-        val y = (mt[kk] & 0x80000000) | (mt[(kk + 1) % 624] & 0x7FFFFFFF)
-        mt[kk] = mt[(kk + 397) % 624] ^ (y >>> 1) ^ ((y & 1) != 0 ? 0x9908B0DF : 0)
-      }
-      index = 0
+
+  // The next 624 words: each from the top bit of its own, the low 31 of the next, and the word
+  // 397 on, through the matrix 0x9908B0DF.
+  fun twist() {
+    for k in 0..<227 {
+      val y = (mt[k] & 0x80000000) | (mt[k + 1] & 0x7FFFFFFF)
+      mt[k] = mt[k + 397] ^ (y >>> 1) ^ ((y & 1) * 0x9908B0DF)
     }
+    for k in 227..<623 {
+      val y = (mt[k] & 0x80000000) | (mt[k + 1] & 0x7FFFFFFF)
+      mt[k] = mt[k - 227] ^ (y >>> 1) ^ ((y & 1) * 0x9908B0DF)
+    }
+    val y = (mt[623] & 0x80000000) | (mt[0] & 0x7FFFFFFF)
+    mt[623] = mt[396] ^ (y >>> 1) ^ ((y & 1) * 0x9908B0DF)
+    index = 0
+  }
+
+  // The next word, tempered.
+  fun next32() : int {
+    if (index >= 624) { twist() }
     var y = mt[index]
     index += 1
     y = y ^ (y >>> 11)
     y = y ^ ((y << 7) & 0x9D2C5680)
     y = y ^ ((y << 15) & 0xEFC60000)
-    y = y ^ (y >>> 18)
-    return y & 0xFFFFFFFF
+    return y ^ (y >>> 18)
   }
-  fun random() : float {
+
+  // random(): 27 bits of one word and 26 of the next, a multiple of 2**-53 in [0, 1).
+  fun nextFloat() : float {
     val a = next32() >>> 5
     val b = next32() >>> 6
-    return (a.toFloat() * 67108864.0 + b.toFloat()) * (1.0 / 9007199254740992.0)
+    return (a * 67108864 + b).toFloat() * (1.0 / 9007199254740992.0)
   }
+
+  // getrandbits(k): whole words, the first the lowest, and of the last only its top bits.
   fun bits(k : int) : any? {
-    if (k == 0) { return 0 }
-    if (k <= 32) { return next32() >>> (32 - k) }
-    var r = BigInt.of(0)
-    var shift = 0
-    var left = k
-    while (left > 0) {
-      var w = next32()
-      if (left < 32) { w = w >>> (32 - left) }
-      r = r + (BigInt.of(w) << shift)
-      shift += 32
-      left -= 32
+    if (k <= 32) { return k == 0 ? 0 : next32() >>> (32 - k) }
+    if (k <= 63) {
+      val low = next32()
+      return low | ((next32() >>> (64 - k)) << 32)
     }
-    return pyNorm(r)
+    val words = (k + 31) / 32
+    val raw = Bytes(words * 4)
+    for w in 0..<words {
+      var v = next32()
+      if (w == words - 1 and (k & 31) != 0) { v = v >>> (32 - (k & 31)) }
+      raw[4 * w] = (v & 255).toByte()
+      raw[4 * w + 1] = ((v >>> 8) & 255).toByte()
+      raw[4 * w + 2] = ((v >>> 16) & 255).toByte()
+      raw[4 * w + 3] = (v >>> 24).toByte()
+    }
+    return pyNorm(BigInt.fromBytes(raw, bigEndian = false))
+  }
+
+  // randbytes(n): the bytes of getrandbits(8 n), the lowest first.
+  fun fillBytes(n : int) : Bytes {
+    val out = Bytes(n)
+    var at = 0
+    while (n - at >= 4) {
+      val v = next32()
+      out[at] = (v & 255).toByte()
+      out[at + 1] = ((v >>> 8) & 255).toByte()
+      out[at + 2] = ((v >>> 16) & 255).toByte()
+      out[at + 3] = (v >>> 24).toByte()
+      at += 4
+    }
+    val rest = n - at
+    if (rest > 0) {
+      val v = next32() >>> (32 - 8 * rest)
+      for i in 0..<rest { out[at + i] = ((v >>> (8 * i)) & 255).toByte() }
+    }
+    return out
   }
 }
 
-internal fun __pyTwisterOf(self : any?) : PyTwister {
-  val t = pyGetAttrOr(self, "_twister", null)
-  if (t is PyTwister) { return t as PyTwister }
-  val made = PyTwister()
-  pySetAttr(self, "_twister", made)
-  return made
+// The generator of a Random: made, every word 0, where the object has none yet (as CPython's
+// object is before seed: a subclass whose __init__ does not seed draws zeros).
+internal fun __rnState(self : any?, method : string) : RnState {
+  if (self is PyObject) {
+    val o = self as PyObject
+    val v = o.value
+    if (v is RnState) { return v as RnState }
+    if (v == null and o.cls.isSubtype(__pyRandomType)) {
+      val made = RnState()
+      o.value = made
+      return made
+    }
+  }
+  throw pyTypeError("descriptor '$method' for '_random.Random' objects doesn't apply to a '${pyTypeName(self)}' object")
 }
 
-// seed(a): None from the system's randomness; an int's absolute value; str, bytes and bytearray
-// as an int of their bytes and their SHA-512; a float by its hash, as CPython's random_seed.
-internal fun __pySeed(self : any?, a : any?) {
-  val t = __pyTwisterOf(self)
-  var n : BigInt? = null
+// ---- Seeding ----
+
+// The key words of a whole number at or above 0: its 32-bit words, the lowest first; [0] for 0.
+internal fun __rnKeyOf(n : any?) : List<int> {
+  val key : List<int> = []
+  if (n is int) {
+    val v = n as int
+    key.add(v & 0xFFFFFFFF)
+    if ((v >>> 32) != 0) { key.add(v >>> 32) }
+    return key
+  }
+  val raw = (n as BigInt).toBytes(bigEndian = false)
+  var w = 0
+  while (w < raw.size) {
+    var word = 0
+    for b in 0..<4 { if (w + b < raw.size) { word = word | (raw[w + b].toInt() << (8 * b)) } }
+    key.add(word)
+    w += 4
+  }
+  return key
+}
+
+// A hash as the unsigned number of its 64 bits.
+internal fun __rnUnsigned(h : int) : any? => h >= 0 ? h : pyNorm(BigInt.of(h) + (BigInt.of(1) << 64))
+
+// The older seeding of a str or bytes (version 1): each code mixed into 64 bits by 1000003, the
+// first shifted in first, the length last.
+internal fun __rnOldHash(codes : view List<int>) : any? {
+  if (codes.isEmpty()) { return 0 }
+  var x = codes[0] << 7
+  for c in codes { x = (1000003 &* x) ^ c }
+  return __rnUnsigned(x ^ codes.size)
+}
+
+internal fun __rnIsIntLike(a : any?) : bool => pyIsInt(a) or (a is PyObject and pyIsInstance(a, pyIntType))
+
+// seed(a, version): None from the system's randomness; an int's absolute value; for version 2 a
+// str (as UTF-8), bytes or bytearray with its SHA-512 after it, as one number; for version 1 a
+// str or bytes by the older hash; anything else of the types allowed (a float, or a str under
+// another version) by its hash.
+internal fun __rnSeed(self : any?, a : any?, version : any?) {
+  val st = __rnState(self, "seed")
+  val u = pyUnwrap(a)
+  var n : any? = null
   if (a == null) {
     n = BigInt.fromBytes(SecureRandom.bytes(32))
-  } else if (a is string or a is Bytes or a is PyByteArray) {
-    val raw = a is string ? pyEncode(a as string, "utf-8", "surrogatepass") as Bytes : pyBytesLike(a)!!
-    n = BigInt.fromBytes(raw + __pyHashingGiven().sha512(raw))
-  } else if (pyIsInt(a)) {
-    n = pyBig(pyIndexValue(a)).abs()
-  } else if (a is float) {
-    n = BigInt.of(pyHash(a)).abs()
-  } else {
+  } else if ((u is string or u is Bytes) and pyEqB(version, 1)) {
+    val codes : List<int> = []
+    if (u is string) {
+      val s = u as string
+      for i in 0..<s.size { codes.add(pyOrd(s[i])) }
+    } else {
+      for b in u as Bytes { codes.add(b.toInt()) }
+    }
+    n = __rnOldHash(codes)
+  } else if ((u is string or u is Bytes or u is PyByteArray) and pyEqB(version, 2)) {
+    val raw = u is string ? pyEncode(u as string, "utf-8", "strict") as Bytes : pyBytesLike(u)!!
+    n = pyNorm(BigInt.fromBytes(raw + __pyHashingGiven().sha512(raw)))
+  } else if (!(__rnIsIntLike(a) or u is float or u is string or u is Bytes or u is PyByteArray or pyIsInstance(a, pyFloatType))) {
     throw pyTypeError("The only supported seed types are:\nNone, int, float, str, bytes, and bytearray.")
+  } else if (__rnIsIntLike(a)) {
+    val v = pyIndexValue(u)
+    n = v is int and (v as int) > -9223372036854775807 ? Math.abs(v as int) : pyNorm(pyBig(v).abs())
+  } else {
+    n = __rnUnsigned(pyHash(a))
   }
-  val key : List<int> = []
-  var v = n!!
-  if (v.isZero) { key.add(0) }
-  while (!v.isZero) {
-    key.add((v & BigInt.of(0xFFFFFFFF)).toInt())
-    v = v >> 32
-  }
-  t.initByArray(key)
-  pySetAttr(self, "gauss_next", null)
+  st.fillFrom(__rnKeyOf(n))
 }
 
-// self.random(): the class's own where a subclass gave one, else the generator's.
+// ---- Which of random() and getrandbits() a class draws from ----
+
+// The classes made from Random, each with whether its bounded integers come from random() (a
+// class whose MRO gives random() before getrandbits()) rather than from getrandbits().
+internal val __rnClasses : List<PyType> = []
+internal val __rnFromFloats : List<bool> = []
+
+internal fun __rnPlaceOf(t : PyType) : int {
+  for i in 0..<__rnClasses.size { if (__rnClasses[i] === t) { return i } }
+  return -1
+}
+
+internal fun __rnDecide(cls : PyType) : bool {
+  for c in cls.mro {
+    if (c === __pyRandomType) { return false }
+    val d = c.dict
+    if (d["getrandbits", default = pyUnbound] !== pyUnbound) { return false }
+    if (d["random", default = pyUnbound] !== pyUnbound) { return true }
+  }
+  return false
+}
+
+internal fun __rnUsesFloats(t : PyType) : bool {
+  for i in 0..<__rnClasses.size { if (__rnClasses[i] === t) { return __rnFromFloats[i] } }
+  // A class whose own __init_subclass__ did not pass the call on: as the nearest class above it.
+  var answer = false
+  for c in t.mro {
+    if (c === t) { continue }
+    if (c === __pyRandomType) { break }
+    val at = __rnPlaceOf(c)
+    if (at >= 0) {
+      answer = __rnFromFloats[at]
+      break
+    }
+  }
+  __rnClasses.add(t)
+  __rnFromFloats.add(answer)
+  return answer
+}
+
+// self.random(), as a float: the generator's own where the class keeps Random's.
 internal fun __pyRand(self : any?) : float {
-  val own = pyTypeOf(self).lookup("random")
-  if (own === __pyRandomMethod) { return __pyTwisterOf(self).random() }
+  val t = pyTypeOf(self)
+  if (t === __pyRandomType or t.lookup("random") === __rnRandomMethod) { return __rnState(self, "random").nextFloat() }
   return pyToFloat(pyCallM0(self, "random"))
 }
 
-internal fun __pyGetRandBits(self : any?, k : int) : any? {
-  val own = pyTypeOf(self).lookup("getrandbits")
-  if (own === __pyGetRandBitsMethod) { return __pyTwisterOf(self).bits(k) }
-  return pyCall1(pyGetAttr(self, "getrandbits"), k)
+// self.random() as it gives it, for the few functions that keep what it gives.
+internal fun __rnRandomAsGiven(self : any?) : any? {
+  val t = pyTypeOf(self)
+  if (t === __pyRandomType or t.lookup("random") === __rnRandomMethod) { return __rnState(self, "random").nextFloat() }
+  return pyCallM0(self, "random")
 }
 
-// _randbelow(n): from getrandbits, or, for a subclass that gives random() and not getrandbits(),
-// from random() as CPython's _randbelow_without_getrandbits.
-fun pyRandBelow(self : any?, n0 : any?) : any? {
-  val n = pyBig(pyIndexValue(n0))
+// self.getrandbits(k).
+internal fun __rnBits(self : any?, k : any?) : any? {
   val t = pyTypeOf(self)
-  val ownRandom = t.lookup("random") !== __pyRandomMethod
-  val ownBits = t.lookup("getrandbits") !== __pyGetRandBitsMethod
-  if (ownRandom and !ownBits) {
-    val maxsize = BigInt.of(1) << 53
-    val rem = maxsize % n
-    val limit = (maxsize - rem).toFloat() / maxsize.toFloat()
-    var r = __pyRand(self)
-    while (r >= limit) { r = __pyRand(self) }
-    return pyNorm(BigInt.of(Math.trunc(r * maxsize.toFloat())) % n)
+  if ((t === __pyRandomType or t.lookup("getrandbits") === __rnGetRandBitsMethod) and k is int and (k as int) >= 0) {
+    return __rnState(self, "getrandbits").bits(k as int)
   }
-  if (n.isZero) { return 0 }
-  val k = n.bitLength
-  var r = pyBig(__pyGetRandBits(self, k))
-  while (r >= n) { r = pyBig(__pyGetRandBits(self, k)) }
+  return pyCallM1(self, "getrandbits", k)
+}
+
+// ---- Bounded integers ----
+
+internal const __rnTwo53 = 9007199254740992
+
+internal fun __rnBitLength(n : int) : int => 64 - n.countLeadingZeroBits()
+
+// A whole number in [0, n), n at least 1 and below 2**62: getrandbits of n's bits, drawn again
+// while it is n or past it; for a class drawing from random(), from that.
+internal fun __rnBelow(self : any?, n : int) : int {
+  val t = pyTypeOf(self)
+  if (t !== __pyRandomType) {
+    if (__rnUsesFloats(t)) { return pyIndex(__rnBelowByFloats(self, n)) }
+    if (t.lookup("getrandbits") !== __rnGetRandBitsMethod) { return pyIndex(__rnBelowByCalls(self, n)) }
+  }
+  val st = __rnState(self, "getrandbits")
+  val k = __rnBitLength(n)
+  if (k <= 32) {
+    val shift = 32 - k
+    var r = st.next32() >>> shift
+    while (r >= n) { r = st.next32() >>> shift }
+    return r
+  }
+  var r = st.bits(k) as int
+  while (r >= n) { r = st.bits(k) as int }
+  return r
+}
+
+// The same for any whole number n at least 1.
+internal fun __rnBelowAny(self : any?, n : any?) : any? {
+  if (n is int and (n as int) < 4611686018427387904) { return __rnBelow(self, n as int) }
+  val t = pyTypeOf(self)
+  if (t !== __pyRandomType) {
+    if (__rnUsesFloats(t)) { return __rnBelowByFloats(self, n) }
+    if (t.lookup("getrandbits") !== __rnGetRandBitsMethod) { return __rnBelowByCalls(self, n) }
+  }
+  val st = __rnState(self, "getrandbits")
+  val big = pyBig(n)
+  val k = big.bitLength
+  var r = pyBig(st.bits(k))
+  while (r >= big) { r = pyBig(st.bits(k)) }
   return pyNorm(r)
 }
 
-// bisect.bisect_right(a, x, lo, hi).
-fun pyBisectRight(a : view List<any?>, x : any?, lo0 : int, hi0 : int) : int {
+// From the class's own getrandbits.
+internal fun __rnBelowByCalls(self : any?, n : any?) : any? {
+  val k = n is int ? __rnBitLength(n as int) : pyBig(n).bitLength
+  var r = pyCallM1(self, "getrandbits", k)
+  while (pyGeB(r, n)) { r = pyCallM1(self, "getrandbits", k) }
+  return r
+}
+
+// From random() alone: 53 bits a draw, a draw kept only below the largest multiple of n they
+// reach, then cut to [0, n). Past 53 bits random() cannot reach every number: a warning, and the
+// draw scaled.
+internal fun __rnBelowByFloats(self : any?, n : any?) : any? {
+  if (!(n is int and (n as int) < __rnTwo53)) {
+    pyCallV(pyGetAttr(pyImport("warnings", 0, pyNoModule), "warn"),
+            ["Underlying random() generator does not supply \nenough bits to choose from a population range this large.\n" +
+             "To remove the range limitation, add a getrandbits() method."], null)
+    return pyFloatToInt(__pyRand(self) * pyToFloat(n), -1)
+  }
+  val m = n as int
+  val limit = (__rnTwo53 - __rnTwo53 % m).toFloat() / 9007199254740992.0
+  var r = __pyRand(self)
+  while (r >= limit) { r = __pyRand(self) }
+  return pyMod(pyFloatToInt(r * 9007199254740992.0, -1), m)
+}
+
+// ---- Arguments ----
+
+// The call's arguments by name, as a Python function of these parameters takes them: straight
+// from its positions where it gives all of them so.
+internal fun __rnArgs(a : view PyArgs, fname : string, names : view List<string>, required : int, defaults : view List<any?>,
+                      positional : int = -1) : view List<any?> {
+  if (a.kw.isEmpty() and a.pos.size == names.size and (positional < 0 or positional == names.size)) { return a.pos }
+  return __apArgs(a, fname, names, required, defaults, positional)
+}
+
+internal fun __rnNoArgs(a : view PyArgs, fname : string) {
+  if (a.pos.isNotEmpty() or a.kw.isNotEmpty()) { __apArgs(a, fname, [], 0, []) }
+}
+
+// ---- Float helpers with Python's errors ----
+
+internal fun __rnPositive(x : float) : PyError => pyValueError("expected a positive input, got ${pyReprFloat(x)}")
+internal fun __rnLn(x : float) : float {
+  if (!(x > 0.0) and !x.isNaN()) { throw __rnPositive(x) }
+  return Math.ln(x)
+}
+internal fun __rnLog2(x : float) : float {
+  if (!(x > 0.0) and !x.isNaN()) { throw __rnPositive(x) }
+  return Math.log2(x)
+}
+internal fun __rnSqrt(x : float) : float {
+  if (x < 0.0) { throw pyValueError("expected a nonnegative input, got ${pyReprFloat(x)}") }
+  return Math.sqrt(x)
+}
+internal fun __rnExp(x : any?) : float {
+  val f = pyRealArg(x)
+  val r = Math.exp(f)
+  if (r.isInfinite() and !f.isInfinite()) { throw pyOverflowError("math range error") }
+  return r
+}
+internal fun __rnAcos(x : float) : float {
+  val r = Math.acos(x)
+  if (r.isNaN() and !x.isNaN()) { throw pyValueError("math domain error") }
+  return r
+}
+internal fun __rnByZero() : PyError => pyZeroDivisionError("division by zero")
+
+internal val __rnNvMagic = 4.0 * Math.exp(-0.5) / Math.sqrt(2.0)
+internal val __rnTwoPi = 2.0 * Math.pi
+internal val __rnLog4 = Math.ln(4.0)
+internal val __rnSgMagic = 1.0 + Math.ln(4.5)
+
+// ---- Integers and choices ----
+
+internal fun __rnRandrange(self : any?, start : any?, stop : any?, step : any?) : any? {
+  // Small ints, the common call: no BigInt and no operator look-ups.
+  if (start is int and step is int) {
+    val i = start as int
+    if (stop == null and (step as int) == 1) {
+      if (i > 0) { return __rnBelow(self, i < 4611686018427387904 ? i : 0) }
+      throw pyValueError("empty range for randrange()")
+    }
+    val lim = 2305843009213693952
+    if (stop is int and i > -lim and i < lim and (stop as int) > -lim and (stop as int) < lim and (step as int) > -lim and (step as int) < lim) {
+      val width = (stop as int) - i
+      val s = step as int
+      if (s == 1) {
+        if (width > 0) { return i + __rnBelow(self, width) }
+        throw pyValueError("empty range in randrange($start, $stop)")
+      }
+      if (s == 0) { throw pyValueError("zero step for randrange()") }
+      val n = s > 0 ? (width + s - 1).floorDiv(s) : (width + s + 1).floorDiv(s)
+      if (n <= 0) { throw pyValueError("empty range in randrange($start, $stop, $step)") }
+      return i + s * __rnBelow(self, n)
+    }
+  }
+  val istart = pyIndexValue(start)
+  if (stop == null) {
+    if (!(step is int and (step as int) == 1)) { throw pyTypeError("Missing a non-None stop argument") }
+    if (pyGtB(istart, 0)) { return __rnBelowAny(self, istart) }
+    throw pyValueError("empty range for randrange()")
+  }
+  val istop = pyIndexValue(stop)
+  val width = pySub(istop, istart)
+  val istep = pyIndexValue(step)
+  if (pyEqB(istep, 1)) {
+    if (pyGtB(width, 0)) { return pyAdd(istart, __rnBelowAny(self, width)) }
+    throw pyValueError("empty range in randrange(${pyStr(start)}, ${pyStr(stop)})")
+  }
+  var n : any? = null
+  if (pyGtB(istep, 0)) {
+    n = pyFloorDiv(pySub(pyAdd(width, istep), 1), istep)
+  } else if (pyLtB(istep, 0)) {
+    n = pyFloorDiv(pyAdd(pyAdd(width, istep), 1), istep)
+  } else {
+    throw pyValueError("zero step for randrange()")
+  }
+  if (pyLeB(n, 0)) { throw pyValueError("empty range in randrange(${pyStr(start)}, ${pyStr(stop)}, ${pyStr(step)})") }
+  return pyAdd(istart, pyMul(istep, __rnBelowAny(self, n)))
+}
+
+internal fun __rnRandint(self : any?, a : any?, b : any?) : any? {
+  val lo = pyIndexValue(a)
+  val hi = pyIndexValue(b)
+  if (lo is int and hi is int and (lo as int) > -2305843009213693952 and (hi as int) < 2305843009213693952) {
+    val l = lo as int
+    val h = hi as int
+    if (h < l) { throw pyValueError("empty range in randint($l, $h)") }
+    return l + __rnBelow(self, h - l + 1)
+  }
+  if (pyLtB(hi, lo)) { throw pyValueError("empty range in randint(${pyStr(lo)}, ${pyStr(hi)})") }
+  return pyAdd(lo, __rnBelowAny(self, pyAdd(pySub(hi, lo), 1)))
+}
+
+internal fun __rnChoice(self : any?, seq : any?) : any? {
+  val n = pyLength(seq)
+  if (n == 0) { throw pyIndexError("Cannot choose from an empty sequence") }
+  if (seq is List<any?>) { return (seq as List<any?>)[__rnBelow(self, n)] }
+  // An object's own __len__ is asked again, as CPython asks it.
+  return pyGetItem(seq, __rnBelow(self, seq is PyObject ? pyLength(seq) : n))
+}
+
+// Fisher and Yates's shuffle, from the end: each place swapped with one at or before it.
+internal fun __rnShuffle(self : any?, x : any?) {
+  val n = pyLength(x)
+  if (x is List<any?>) {
+    val l = x as open List<any?>
+    var i = n - 1
+    while (i >= 1) {
+      val j = __rnBelow(self, i + 1)
+      val t = l[i]
+      l[i] = l[j]
+      l[j] = t
+      i -= 1
+    }
+    return
+  }
+  var i = n - 1
+  while (i >= 1) {
+    val j = __rnBelow(self, i + 1)
+    val xj = pyGetItem(x, j)
+    val xi = pyGetItem(x, i)
+    pySetItem(x, i, xj)
+    pySetItem(x, j, xi)
+    i -= 1
+  }
+}
+
+// The first place in a sorted `a` (from lo, before hi) whose item is past x.
+internal fun __rnPlaceAfter(a : view List<any?>, x : any?, lo0 : int, hi0 : int) : int {
   var lo = lo0
   var hi = hi0
+  if (x is float) {
+    val f = x as float
+    while (lo < hi) {
+      val mid = (lo + hi) >>> 1
+      val item = a[mid]
+      if (item is float ? f < (item as float) : pyLtB(f, item)) { hi = mid } else { lo = mid + 1 }
+    }
+    return lo
+  }
   while (lo < hi) {
-    val mid = (lo + hi) / 2
-    if (pyTruth(pyLt(x, a[mid]))) { hi = mid } else { lo = mid + 1 }
+    val mid = (lo + hi) >>> 1
+    if (pyLtB(x, a[mid])) { hi = mid } else { lo = mid + 1 }
   }
   return lo
 }
 
-internal val __pyNvMagic = 4.0 * Math.exp(-0.5) / Math.sqrt(2.0)
-internal val __pyLog4 = Math.ln(4.0)
-internal val __pySgMagic = 1.0 + Math.ln(4.5)
+// The running sums of an iterable (itertools.accumulate): the first item as it is.
+internal fun __rnRunningSums(items : any?) : List<any?> {
+  val out : List<any?> = []
+  var total : any? = pyUnbound
+  for v in pyIterable(items) {
+    total = total === pyUnbound ? v : pyAdd(total, v)
+    out.add(total)
+  }
+  return out
+}
 
-internal fun __pyGammaVariate(self : any?, alpha : float, beta : float) : float {
-  if (alpha <= 0.0 or beta <= 0.0) { throw pyValueError("gammavariate: alpha and beta must be > 0.0") }
-  if (alpha > 1.0) {
-    val ainv = Math.sqrt(2.0 * alpha - 1.0)
-    val bbb = alpha - __pyLog4
-    val ccc = alpha + ainv
+internal fun __rnIsSequence(x : any?) : bool {
+  if (x is List<any?> or x is PyTuple or x is string or x is PyRange or x is Bytes or x is PyByteArray or pyTypeOf(x) === pyRangeType) { return true }
+  __caRegisterBuiltins()
+  return pyIsInstance(x, __caSequence)
+}
+
+internal fun __rnSample(self : any?, population : any?, kArg : any?, counts : any?) : any? {
+  if (!__rnIsSequence(population)) { throw pyTypeError("Population must be a sequence.  For dicts or sets, use sorted(d).") }
+  val n = pyLength(population)
+  if (counts != null) {
+    // Each item repeated as its count says: a sample of the places in the repeated whole, each
+    // place then found among the running sums of the counts.
+    val sums = __rnRunningSums(counts)
+    if (sums.size != n) { throw pyValueError("The number of counts does not match the population") }
+    val total = sums.isEmpty() ? 0 : sums.removeAt(sums.size - 1)
+    if (!__rnIsIntLike(total)) { throw pyTypeError("Counts must be integers") }
+    if (pyLtB(total, 0)) { throw pyValueError("Counts must be non-negative") }
+    val places = pyCallV(pyGetAttr(self, "sample"), [pyCall1(pyRangeType, total), kArg], ["k"])
+    val out : List<any?> = []
+    for s in pyIterable(places) { out.add(pyGetItem(population, __rnPlaceAfter(sums, s, 0, sums.size))) }
+    return out
+  }
+  var k = 0
+  if (kArg is int) {
+    k = kArg as int
+    if (k < 0 or k > n) { throw pyValueError("Sample larger than population or is negative") }
+  } else {
+    if (!(pyLeB(0, kArg) and pyLeB(kArg, n))) { throw pyValueError("Sample larger than population or is negative") }
+    if (!pyIsInt(kArg) and !(kArg is PyObject and (kArg as PyObject).cls.lookup("__index__") !== pyUnbound)) {
+      throw pyTypeError("can't multiply sequence by non-int of type '${pyTypeName(kArg)}'")
+    }
+    k = pyIndex(kArg)
+  }
+  val result : List<any?> = []
+  // A small population is copied and drawn from as a pool, each pick replaced by its last item;
+  // a large one is drawn from in place, a place drawn again where it was drawn before. The size
+  // below which the pool is cheaper: 21, and past 5 picks the power of 4 at or past 3 k more.
+  var poolUpTo = 21
+  if (k > 5) {
+    var p = 1
+    while (p < 3 * k) { p *= 4 }
+    poolUpTo += p
+  }
+  if (n <= poolUpTo) {
+    val pool : List<any?> = pyIterable(population).toList()
+    for i in 0..<k {
+      val j = __rnBelow(self, n - i)
+      result.add(pool[j])
+      pool[j] = pool[n - i - 1]
+    }
+  } else {
+    val taken : Set<int> = Set<int>()
+    val list = population is List<any?> ? population as List<any?> : null
+    for i in 0..<k {
+      var j = __rnBelow(self, n)
+      while (j in taken) { j = __rnBelow(self, n) }
+      taken.add(j)
+      result.add(list != null ? list!![j] : pyGetItem(population, j))
+    }
+  }
+  return result
+}
+
+internal fun __rnChoices(self : any?, population : any?, weights : any?, cumWeights : any?, kArg : any?) : any? {
+  val n = pyLength(population)
+  val out : List<any?> = []
+  if (cumWeights == null and weights == null) {
+    // Equal weights: the floor of random() times the population's size.
+    val k = pyIndex(kArg)
+    val nf = n.toFloat()
+    if (pyTypeOf(self) === __pyRandomType and population is List<any?>) {
+      val st = __rnState(self, "random")
+      val l = population as List<any?>
+      for i in 0..<k { out.add(pyGetItem(l, pyFloatToInt(st.nextFloat() * nf, -1))) }
+      return out
+    }
+    for i in 0..<k { out.add(pyGetItem(population, pyFloatToInt(__pyRand(self) * nf, -1))) }
+    return out
+  }
+  var sums : any? = null
+  if (cumWeights == null) {
+    if (__rnIsIntLike(weights)) { throw pyTypeError("The number of choices must be a keyword argument: k=${pyStr(weights)}") }
+    sums = __rnRunningSums(weights)
+  } else {
+    if (weights != null) { throw pyTypeError("Cannot specify both weights and cumulative weights") }
+    sums = cumWeights
+  }
+  if (pyLength(sums) != n) { throw pyValueError("The number of weights does not match the population") }
+  val total = pyAdd(pyGetItem(sums, -1), 0.0)
+  if (pyLeB(total, 0.0)) { throw pyValueError("Total of weights must be greater than zero") }
+  if (!pyRealArg(total).isFinite()) { throw pyValueError("Total of weights must be finite") }
+  val list : view List<any?> = sums is List<any?> ? sums as List<any?> : sums is PyTuple ? (sums as PyTuple).items : pyIterable(sums)
+  val k = pyIndex(kArg)
+  val hi = n - 1
+  if (total is float) {
+    val t = total as float
+    for i in 0..<k { out.add(pyGetItem(population, __rnPlaceAfter(list, __pyRand(self) * t, 0, hi))) }
+  } else {
+    for i in 0..<k { out.add(pyGetItem(population, __rnPlaceAfter(list, pyMul(__pyRand(self), total), 0, hi))) }
+  }
+  return out
+}
+
+// ---- Distributions ----
+
+internal fun __rnTriangular(self : any?, low : any?, high : any?, mode : any?) : any? {
+  var u = __rnRandomAsGiven(self)
+  var c : any? = 0.5
+  if (mode != null) {
+    val num = pySub(mode, low)
+    val den = pySub(high, low)
+    try {
+      c = pyDiv(num, den)
+    } catch (e : PyError) {
+      if (e.exc.cls.isSubtype(pyZeroDivisionErrorType)) { return low }
+      throw e
+    }
+  }
+  var lo = low
+  var hi = high
+  if (pyGtB(u, c)) {
+    u = pySub(1.0, u)
+    c = pySub(1.0, c)
+    lo = high
+    hi = low
+  }
+  return pyAdd(lo, pyMul(pySub(hi, lo), __rnSqrt(pyRealArg(pyMul(u, c)))))
+}
+
+// Kinderman and Monahan's ratio of uniforms: z = c (u1 - 1/2) / u2 kept where z²/4 <= -ln u2.
+internal fun __rnNormalZ(self : any?) : float {
+  while (true) {
+    val u1 = __pyRand(self)
+    val u2 = 1.0 - __pyRand(self)
+    if (u2 == 0.0) { throw __rnByZero() }
+    val z = __rnNvMagic * (u1 - 0.5) / u2
+    if (z * z / 4.0 <= -__rnLn(u2)) { return z }
+  }
+  return 0.0
+}
+
+// z * sigma: a float times a str, bytes, list or tuple refused as Python refuses it.
+internal fun __rnTimes(z : any?, sigma : any?) : any? {
+  if (z is float and (sigma is string or sigma is Bytes or sigma is PyByteArray or sigma is List<any?> or sigma is PyTuple)) {
+    throw pyTypeError("can't multiply sequence by non-int of type 'float'")
+  }
+  return pyMul(z, sigma)
+}
+
+internal fun __rnNormal(self : any?, mu : any?, sigma : any?) : any? => pyAdd(mu, __rnTimes(__rnNormalZ(self), sigma))
+
+// Box and Muller: two normal values from an angle and a radius; the second kept for the next call.
+internal fun __rnGauss(self : any?, mu : any?, sigma : any?) : any? {
+  var z = pyGetAttr(self, "gauss_next")
+  pySetAttr(self, "gauss_next", null)
+  if (z == null) {
+    val angle = __pyRand(self) * __rnTwoPi
+    val radius = Math.sqrt(-2.0 * __rnLn(1.0 - __pyRand(self)))
+    z = Math.cos(angle) * radius
+    pySetAttr(self, "gauss_next", Math.sin(angle) * radius)
+  }
+  return pyAdd(mu, __rnTimes(z, sigma))
+}
+
+// Best and Fisher's von Mises: a wrapped Cauchy proposal, kept or drawn again.
+internal fun __rnVonMises(self : any?, mu : any?, kappa : any?) : any? {
+  if (pyLeB(kappa, 1e-6)) { return __rnTwoPi * __pyRand(self) }
+  val s = pyRealArg(pyDiv(0.5, kappa))
+  val r = s + Math.sqrt(1.0 + s * s)
+  var z = 0.0
+  while (true) {
+    z = Math.cos(Math.pi * __pyRand(self))
+    val d = z / (r + z)
+    val u2 = __pyRand(self)
+    if (u2 < 1.0 - d * d or u2 <= (1.0 - d) * Math.exp(d)) { break }
+  }
+  val q = 1.0 / r
+  val f = (q + z) / (1.0 + q * z)
+  val u3 = __pyRand(self)
+  val angle = __rnAcos(f)
+  return u3 > 0.5 ? pyMod(pyAdd(mu, angle), __rnTwoPi) : pyMod(pySub(mu, angle), __rnTwoPi)
+}
+
+internal fun __rnGamma(self : any?, alpha : any?, beta : any?) : any? {
+  if (pyLeB(alpha, 0.0) or pyLeB(beta, 0.0)) { throw pyValueError("gammavariate: alpha and beta must be > 0.0") }
+  if (pyGtB(alpha, 1.0)) {
+    // Cheng's GB (1977), for a shape past 1.
+    val ainv = __rnSqrt(pyRealArg(pySub(pyMul(2.0, alpha), 1.0)))
+    val a = pyRealArg(alpha)
+    val bbb = a - __rnLog4
+    val ccc = a + ainv
     while (true) {
       val u1 = __pyRand(self)
       if (!(1e-7 < u1 and u1 < 0.9999999)) { continue }
       val u2 = 1.0 - __pyRand(self)
       val v = Math.ln(u1 / (1.0 - u1)) / ainv
-      val x = alpha * Math.exp(v)
+      val x = a * Math.exp(v)
       val z = u1 * u1 * u2
       val r = bbb + ccc * v - x
-      if (r + __pySgMagic - 4.5 * z >= 0.0 or r >= Math.ln(z)) { return x * beta }
+      if (r + __rnSgMagic - 4.5 * z >= 0.0 or r >= __rnLn(z)) { return pyMul(x, beta) }
     }
   }
-  if (alpha == 1.0) { return -Math.ln(1.0 - __pyRand(self)) * beta }
-  var x = 0.0
+  if (pyEqB(alpha, 1.0)) { return pyMul(-__rnLn(1.0 - __pyRand(self)), beta) }
+  // Ahrens and Dieter's GS (1974), for a shape below 1.
+  val b = pyRealArg(pyAdd(Math.e, alpha)) / Math.e
+  val a = pyRealArg(alpha)
   while (true) {
     val u = __pyRand(self)
-    val b = (Math.e + alpha) / Math.e
     val p = b * u
-    x = p <= 1.0 ? p.pow(1.0 / alpha) : -Math.ln((b - p) / alpha)
+    val x = p <= 1.0 ? p.pow(1.0 / a) : -__rnLn((b - p) / a)
     val u1 = __pyRand(self)
     if (p > 1.0) {
-      if (u1 <= x.pow(alpha - 1.0)) { break }
-    } else if (u1 <= Math.exp(-x)) { break }
+      if (u1 <= x.pow(a - 1.0)) { return pyMul(x, beta) }
+    } else if (u1 <= Math.exp(-x)) {
+      return pyMul(x, beta)
+    }
   }
-  return x * beta
+  return null
 }
 
-internal fun __pyNormal(self : any?, mu : float, sigma : float) : float {
-  var z = 0.0
-  while (true) {
-    val u1 = __pyRand(self)
-    val u2 = 1.0 - __pyRand(self)
-    z = __pyNvMagic * (u1 - 0.5) / u2
-    val zz = z * z / 4.0
-    if (zz <= -Math.ln(u2)) { break }
-  }
-  return mu + z * sigma
+// self.gammavariate(alpha, beta), the class's own where it gives one.
+internal fun __rnGammaOf(self : any?, alpha : any?, beta : any?) : any? {
+  if (pyTypeOf(self).lookup("gammavariate") === __rnGammaMethod) { return __rnGamma(self, alpha, beta) }
+  return pyCallV(pyGetAttr(self, "gammavariate"), [alpha, beta], null)
 }
 
-internal fun __pyBinomial(self : any?, n : int, p : float) : int {
-  if (n < 0) { throw pyValueError("n must be non-negative") }
-  if (p <= 0.0 or p >= 1.0) {
-    if (p == 0.0) { return 0 }
-    if (p == 1.0) { return n }
+internal fun __rnBinomialOf(self : any?, n : any?, p : any?) : any? {
+  if (pyTypeOf(self).lookup("binomialvariate") === __rnBinomialMethod) { return __rnBinomial(self, n, p) }
+  return pyCallV(pyGetAttr(self, "binomialvariate"), [n, p], null)
+}
+
+internal fun __rnFloorOf(x : any?) : any? => x is float ? pyFloatToInt(x as float, -1) : __pyRound(x, "__floor__", -1)
+
+internal fun __rnBinomial(self : any?, n : any?, p : any?) : any? {
+  if (pyLtB(n, 0)) { throw pyValueError("n must be non-negative") }
+  if (pyLeB(p, 0.0) or pyGeB(p, 1.0)) {
+    if (pyEqB(p, 0.0)) { return 0 }
+    if (pyEqB(p, 1.0)) { return n }
     throw pyValueError("p must be in the range 0.0 <= p <= 1.0")
   }
-  if (n == 1) { return __pyRand(self) < p ? 1 : 0 }
-  if (p > 0.5) { return n - __pyBinomial(self, n, 1.0 - p) }
-  if (n.toFloat() * p < 10.0) {
+  if (pyEqB(n, 1)) { return pyLtB(__pyRand(self), p) ? 1 : 0 }
+  if (pyGtB(p, 0.5)) { return pySub(n, __rnBinomialOf(self, n, pySub(1.0, p))) }
+  val np = pyMul(n, p)
+  if (pyLtB(np, 10.0)) {
+    // A small mean: the waits between successes, each geometric, counted until past n.
+    val c = __rnLog2(pyRealArg(pySub(1.0, p)))
+    if (c == 0.0) { return 0 }
     var x = 0
-    var y = 0
-    val c = Math.log2(1.0 - p)
-    if (c == 0.0) { return x }
+    var y : any? = 0
     while (true) {
-      y += __pyFloorF(Math.log2(__pyRand(self)) / c).toInt() + 1
-      if (y > n) { return x }
+      y = pyAdd(y, pyAdd(pyFloatToInt(__rnLog2(__pyRand(self)) / c, -1), 1))
+      if (pyGtB(y, n)) { return x }
       x += 1
     }
   }
-  var setup = false
-  val spq = Math.sqrt(n.toFloat() * p * (1.0 - p))
+  if (!pyGeB(np, 10.0)) { throw pyRaise(pyNewException(pyAssertionErrorType, [])) }
+  // Hörmann's BTRS (1993): a transformed rejection, its fuller test made ready the first time
+  // it is needed.
+  val spq = Math.sqrt(pyRealArg(pyMul(np, pySub(1.0, p))))
   val b = 1.15 + 2.53 * spq
-  val a = -0.0873 + 0.0248 * b + 0.01 * p
-  val c = n.toFloat() * p + 0.5
+  val a = -0.0873 + 0.0248 * b + pyRealArg(pyMul(0.01, p))
+  val c = pyRealArg(pyAdd(np, 0.5))
   val vr = 0.92 - 4.2 / b
+  var ready = false
   var alpha = 0.0
   var lpq = 0.0
-  var m = 0.0
+  var m : any? = 0
   var h = 0.0
   while (true) {
-    var u = __pyRand(self)
-    u -= 0.5
+    val u = __pyRand(self) - 0.5
     val us = 0.5 - Math.abs(u)
-    val kf = __pyFloorF((2.0 * a / us + b) * u + c)
-    if (kf < 0.0 or kf > n.toFloat()) { continue }
-    val k = kf.toInt()
+    if (us == 0.0) { throw __rnByZero() }
+    val k = pyFloatToInt((2.0 * a / us + b) * u + c, -1)
+    if (pyLtB(k, 0) or pyGtB(k, n)) { continue }
     var v = __pyRand(self)
     if (us >= 0.07 and v <= vr) { return k }
-    if (!setup) {
+    if (!ready) {
       alpha = (2.83 + 5.1 / b) * spq
-      lpq = Math.ln(p / (1.0 - p))
-      m = __pyFloorF((n + 1).toFloat() * p)
-      h = pyLgamma(m + 1.0) + pyLgamma(n.toFloat() - m + 1.0)
-      setup = true
+      lpq = __rnLn(pyRealArg(pyDiv(p, pySub(1.0, p))))
+      m = __rnFloorOf(pyMul(pyAdd(n, 1), p))
+      h = pyLgamma(pyRealArg(pyAdd(m, 1))) + pyLgamma(pyRealArg(pyAdd(pySub(n, m), 1)))
+      ready = true
     }
     v *= alpha / (a / (us * us) + b)
-    if (Math.ln(v) <= h - pyLgamma(k.toFloat() + 1.0) - pyLgamma((n - k).toFloat() + 1.0) + (k.toFloat() - m) * lpq) { return k }
+    if (__rnLn(v) <= h - pyLgamma(pyRealArg(pyAdd(k, 1))) - pyLgamma(pyRealArg(pyAdd(pySub(n, k), 1))) + pyRealArg(pySub(k, m)) * lpq) {
+      return k
+    }
   }
   return 0
 }
 
-internal lazy val __pyRandomMethod : PyBuiltin = pyLibMethod("Random", "random") { self, a -> __pyTwisterOf(self).random() }
-internal lazy val __pyGetRandBitsMethod : PyBuiltin = pyLibMethod("Random", "getrandbits") { self, a ->
-  if (a.pos.isEmpty()) { throw pyTypeError("getrandbits() takes exactly one argument (0 given)") }
-  val k = pyIndex(a.pos[0])
-  if (k < 0) { throw pyValueError("Cannot convert negative int") }
-  __pyTwisterOf(self).bits(k)
+// ---- Random ----
+
+internal lazy val __rnRandomMethod : PyBuiltin = pyLibMethod("Random", "random") { self, a ->
+  if (a.kw.isNotEmpty()) { throw pyTypeError("Random.random() takes no keyword arguments") }
+  if (a.pos.isNotEmpty()) { throw pyTypeError("Random.random() takes no arguments (${a.pos.size} given)") }
+  __rnState(self, "random").nextFloat()
 }
 
-internal lazy val __pyRandomType : PyType = __pyMakeRandomType()
+internal lazy val __rnGetRandBitsMethod : PyBuiltin = pyLibMethod("Random", "getrandbits") { self, a ->
+  if (a.kw.isNotEmpty()) { throw pyTypeError("Random.getrandbits() takes no keyword arguments") }
+  if (a.pos.size != 1) { throw pyTypeError("Random.getrandbits() takes exactly one argument (${a.pos.size} given)") }
+  val k = pyIndexValue(a.pos[0])
+  if (pyLtB(k, 0)) { throw pyValueError("Cannot convert negative int") }
+  if (!(k is int)) { throw pyOverflowError(pyBig(k).bitLength > 64 ? "Python int too large for C uint64_t" : "Python int too large to convert to C ssize_t") }
+  if ((k as int) > 68719476736) { throw pyRaise(pyNewException(pyMemoryErrorType, [])) }
+  __rnState(self, "getrandbits").bits(k as int)
+}
 
-internal fun __pyMakeRandomType() : PyType {
+internal lazy val __rnSeedMethod : PyBuiltin = pyLibMethod("Random", "seed") { self, a ->
+  val v = __rnArgs(a, "Random.seed", ["a", "version"], 0, [null, 2])
+  __rnSeed(self, v[0], v[1])
+  pySetAttr(self, "gauss_next", null)
+  null
+}
+
+internal lazy val __rnGammaMethod : PyBuiltin = pyLibMethod("Random", "gammavariate") { self, a ->
+  val v = __rnArgs(a, "Random.gammavariate", ["alpha", "beta"], 2, [])
+  __rnGamma(self, v[0], v[1])
+}
+
+internal lazy val __rnNormalMethod : PyBuiltin = pyLibMethod("Random", "normalvariate") { self, a ->
+  val v = __rnArgs(a, "Random.normalvariate", ["mu", "sigma"], 0, [0.0, 1.0])
+  __rnNormal(self, v[0], v[1])
+}
+
+internal lazy val __rnBinomialMethod : PyBuiltin = pyLibMethod("Random", "binomialvariate") { self, a ->
+  val v = __rnArgs(a, "Random.binomialvariate", ["n", "p"], 0, [1, 0.5])
+  __rnBinomial(self, v[0], v[1])
+}
+
+// The words of a state, as setstate takes them: each an int at or above 0, cut to 32 bits.
+internal fun __rnWord(x : any?) : int {
+  val v = x is PyObject and pyIsInstance(x, pyIntType) ? pyUnwrap(x) : x
+  if (v is int) {
+    if ((v as int) < 0) { throw pyOverflowError("can't convert negative value to unsigned int") }
+    return (v as int) & 0xFFFFFFFF
+  }
+  if (v is bool) { return (v as bool) ? 1 : 0 }
+  if (v is BigInt) {
+    val b = v as BigInt
+    if (b < 0) { throw pyOverflowError("can't convert negative value to unsigned int") }
+    if (b.bitLength > 64) { throw pyOverflowError("Python int too large to convert to C unsigned long") }
+    return (b & BigInt.of(0xFFFFFFFF)).toInt()
+  }
+  throw pyTypeError("an integer is required")
+}
+
+internal fun __rnSetWords(st : RnState, vector : any?) {
+  if (!(vector is PyTuple)) { throw pyTypeError("state vector must be a tuple") }
+  val items = (vector as PyTuple).items
+  if (items.size != 625) { throw pyValueError("state vector is the wrong size") }
+  val words : List<int> = []
+  for i in 0..<624 { words.add(__rnWord(items[i])) }
+  val at = pyIndexValue(items[624])
+  if (!(at is int)) { throw pyOverflowError("Python int too large to convert to C long") }
+  val index = at as int
+  if (index < 0 or index > 624) { throw pyValueError("invalid state") }
+  for i in 0..<624 { st.mt[i] = words[i] }
+  st.index = index
+}
+
+internal fun __rnSetState(self : any?, state : any?) {
+  val version = pyGetItem(state, 0)
+  if (pyEqB(version, 3)) {
+    val parts = pyUnpack(state, 3)
+    __rnSetWords(__rnState(self, "setstate"), parts[1])
+    pySetAttr(self, "gauss_next", parts[2])
+  } else if (pyEqB(version, 2)) {
+    // The words of an older Python, each taken modulo 2**32.
+    val parts = pyUnpack(state, 3)
+    val words : List<any?> = []
+    for w in pyIterable(parts[1]) { words.add(pyMod(w, 4294967296)) }
+    __rnSetWords(__rnState(self, "setstate"), PyTuple(words))
+    pySetAttr(self, "gauss_next", parts[2])
+  } else {
+    throw pyValueError("state with version ${pyStr(version)} passed to Random.setstate() of version ${pyStr(pyGetAttr(self, "VERSION"))}")
+  }
+}
+
+internal fun __rnGetState(self : any?) : any? {
+  val version = pyGetAttr(self, "VERSION")
+  val st = __rnState(self, "getstate")
+  val words : List<any?> = []
+  for w in st.mt { words.add(w) }
+  words.add(st.index)
+  return PyTuple([version, PyTuple(words), pyGetAttr(self, "gauss_next")])
+}
+
+internal lazy val __pyRandomType : PyType = __rnMakeRandomType()
+
+internal fun __rnMakeRandomType() : PyType {
   val m : Map<string, any?> = {:}
   m["VERSION"] = 3
   m["__init__"] = pyLibMethod("Random", "__init__") { self, a ->
-    __pySeed(self, a.pos.isNotEmpty() ? a.pos[0] : a.get("x", null))
+    val v = __rnArgs(a, "Random.__init__", ["x"], 0, [null])
+    if (pyTypeOf(self).lookup("seed") === __rnSeedMethod) {
+      __rnSeed(self, v[0], 2)
+    } else {
+      pyCallM1(self, "seed", v[0])
+    }
+    pySetAttr(self, "gauss_next", null)
     null
   }
-  m["seed"] = pyLibMethod("Random", "seed") { self, a ->
-    val version = a.pos.size > 1 ? a.pos[1] : a.get("version", 2)
-    if (pyIndex(version) != 2 and pyIndex(version) != 1) { throw pyValueError("version must be 1 or 2") }
-    __pySeed(self, a.pos.isNotEmpty() ? a.pos[0] : a.get("a", null))
+  m["__init_subclass__"] = pyLibClassMethod("Random", "__init_subclass__") { cls, a ->
+    val t = cls as PyType
+    val at = __rnPlaceOf(t)
+    if (at >= 0) { __rnFromFloats[at] = __rnDecide(t) } else {
+      __rnClasses.add(t)
+      __rnFromFloats.add(__rnDecide(t))
+    }
     null
   }
-  m["random"] = __pyRandomMethod
-  m["getrandbits"] = __pyGetRandBitsMethod
+  m["seed"] = __rnSeedMethod
+  m["random"] = __rnRandomMethod
+  m["getrandbits"] = __rnGetRandBitsMethod
   m["getstate"] = pyLibMethod("Random", "getstate") { self, a ->
-    val t = __pyTwisterOf(self)
-    val words : List<any?> = []
-    for w in t.mt { words.add(w) }
-    words.add(t.index)
-    PyTuple([3, PyTuple(words), pyGetAttrOr(self, "gauss_next", null)])
+    __rnNoArgs(a, "Random.getstate")
+    __rnGetState(self)
   }
   m["setstate"] = pyLibMethod("Random", "setstate") { self, a ->
-    val st = pyIterable(a.pos[0])
-    if (st.size != 3 or !pyEqB(st[0], 3)) { throw pyValueError("state with version ${pyRepr(st.isEmpty() ? null : st[0])} passed to Random.setstate() of version 3") }
-    val words = pyIterable(st[1])
-    if (words.size != 625) { throw pyValueError("state vector is the wrong size") }
-    val t = __pyTwisterOf(self)
-    for i in 0..<624 { t.mt[i] = pyIndex(words[i]) & 0xFFFFFFFF }
-    t.index = pyIndex(words[624])
-    pySetAttr(self, "gauss_next", st[2])
+    __rnSetState(self, __rnArgs(a, "Random.setstate", ["state"], 1, [])[0])
     null
   }
-  m["randbytes"] = pyLibMethod("Random", "randbytes") { self, a ->
-    val n = pyIndex(a.pos[0])
-    val v = pyBig(__pyGetRandBits(self, n * 8))
-    val out = Bytes(n)
-    for i in 0..<n { out[i] = ((v >> (8 * i)) & BigInt.of(255)).toInt().toByte() }
-    out
+  m["__getstate__"] = pyLibMethod("Random", "__getstate__") { self, a ->
+    __rnNoArgs(a, "Random.__getstate__")
+    pyCallM0(self, "getstate")
   }
-  m["_randbelow"] = pyLibMethod("Random", "_randbelow") { self, a -> pyRandBelow(self, a.pos[0]) }
-  m["randrange"] = pyLibMethod("Random", "randrange") { self, a ->
-    val start = a.pos.isNotEmpty() ? a.pos[0] : a.get("start", null)
-    val stop = a.pos.size > 1 ? a.pos[1] : a.get("stop", null)
-    val stepArg = a.pos.size > 2 ? a.pos[2] : a.get("step", 1)
-    val istart = pyBig(pyIndexValue(start))
-    if (stop == null) {
-      if (!pyEqB(stepArg, 1)) { throw pyTypeError("Missing a non-None stop argument") }
-      if (istart > 0) { pyRandBelow(self, pyNorm(istart)) } else { throw pyValueError("empty range for randrange()") }
+  m["__setstate__"] = pyLibMethod("Random", "__setstate__") { self, a ->
+    pyCallM1(self, "setstate", __rnArgs(a, "Random.__setstate__", ["state"], 1, [])[0])
+    null
+  }
+  m["__reduce__"] = pyLibMethod("Random", "__reduce__") { self, a ->
+    __rnNoArgs(a, "Random.__reduce__")
+    PyTuple([pyTypeOf(self), pyEmptyTuple, pyCallM0(self, "getstate")])
+  }
+  m["randbytes"] = pyLibMethod("Random", "randbytes") { self, a ->
+    val n = __rnArgs(a, "Random.randbytes", ["n"], 1, [])[0]
+    val t = pyTypeOf(self)
+    if (n is int and (n as int) >= 0 and (n as int) < 268435456 and (t === __pyRandomType or t.lookup("getrandbits") === __rnGetRandBitsMethod)) {
+      __rnState(self, "getrandbits").fillBytes(n as int)
     } else {
-      val istop = pyBig(pyIndexValue(stop))
-      val width = istop - istart
-      val istep = pyBig(pyIndexValue(stepArg))
-      if (istep == BigInt.of(1)) {
-        if (width > 0) { pyNorm(istart + pyBig(pyRandBelow(self, pyNorm(width)))) } else {
-          throw pyValueError("empty range in randrange(${pyRepr(start)}, ${pyRepr(stop)})")
-        }
-      } else {
-        if (istep.isZero) { throw pyValueError("zero step for randrange()") }
-        val n = istep > 0 ? (width + istep - 1).floorDiv(istep) : (width + istep + 1).floorDiv(istep)
-        if (n <= 0) { throw pyValueError("empty range in randrange(${pyRepr(start)}, ${pyRepr(stop)}, ${pyRepr(stepArg)})") }
-        pyNorm(istart + istep * pyBig(pyRandBelow(self, pyNorm(n))))
+      // getrandbits(8 n), its bytes the lowest first.
+      val v = __rnBits(self, pyMul(n, 8))
+      val size = pyIndex(n)
+      val big = pyBig(pyIndexValue(v))
+      if (big < 0) { throw pyOverflowError("can't convert negative int to unsigned") }
+      if (big.bitLength > 8 * size) { throw pyOverflowError("int too big to convert") }
+      val out = Bytes(size)
+      if (!big.isZero) {
+        val raw = big.toBytes(bigEndian = false)
+        for i in 0..<raw.size { out[i] = raw[i] }
       }
+      out
+    }
+  }
+  m["randrange"] = pyLibMethod("Random", "randrange") { self, a ->
+    if (a.kw.isEmpty() and a.pos.size == 1) {
+      __rnRandrange(self, a.pos[0], null, 1)
+    } else {
+      val v = __rnArgs(a, "Random.randrange", ["start", "stop", "step"], 1, [null, 1])
+      __rnRandrange(self, v[0], v[1], v[2])
     }
   }
   m["randint"] = pyLibMethod("Random", "randint") { self, a ->
-    val lo = pyBig(pyIndexValue(a.pos[0]))
-    val hi = pyBig(pyIndexValue(a.pos[1]))
-    if (hi < lo) { throw pyValueError("empty range in randint(${lo}, ${hi})") }
-    pyNorm(lo + pyBig(pyRandBelow(self, pyNorm(hi - lo + 1))))
+    val v = __rnArgs(a, "Random.randint", ["a", "b"], 2, [])
+    __rnRandint(self, v[0], v[1])
   }
-  m["choice"] = pyLibMethod("Random", "choice") { self, a ->
-    val seq = a.pos[0]
-    val n = pyLength(seq)
-    if (n == 0) { throw pyIndexError("Cannot choose from an empty sequence") }
-    pyGetItem(seq, pyRandBelow(self, n))
-  }
+  m["choice"] = pyLibMethod("Random", "choice") { self, a -> __rnChoice(self, __rnArgs(a, "Random.choice", ["seq"], 1, [])[0]) }
   m["shuffle"] = pyLibMethod("Random", "shuffle") { self, a ->
-    val x = a.pos[0]
-    var i = pyLength(x) - 1
-    while (i >= 1) {
-      val j = pyRandBelow(self, i + 1)
-      val xi = pyGetItem(x, i)
-      val xj = pyGetItem(x, j)
-      pySetItem(x, i, xj)
-      pySetItem(x, j, xi)
-      i -= 1
-    }
+    __rnShuffle(self, __rnArgs(a, "Random.shuffle", ["x"], 1, [])[0])
     null
   }
   m["sample"] = pyLibMethod("Random", "sample") { self, a ->
-    a.only(["k", "counts"])
-    val population = a.pos[0]
-    if (population is PySet or population is PyDict) { throw pyTypeError("Population must be a sequence.  For dicts or sets, use sorted(d).") }
-    val n = pyLength(population)
-    val kArg = a.pos.size > 1 ? a.pos[1] : a.get("k", null)
-    val k = pyIndex(kArg)
-    val counts = a.get("counts", null)
-    if (counts != null) {
-      val cum : List<any?> = []
-      var total : any? = 0
-      for c in pyIterable(counts) { total = pyAdd(total, c); cum.add(total) }
-      if (cum.size != n) { throw pyValueError("The number of counts does not match the population") }
-      val last = cum.isEmpty() ? 0 : cum.removeAt(cum.size - 1)
-      if (!pyIsInt(last)) { throw pyTypeError("Counts must be integers") }
-      if (pyTruth(pyLt(last, 0))) { throw pyValueError("Counts must be non-negative") }
-      val picks = pyIterable(pyCallV(pyGetAttr(self, "sample"), [PyRange(0, pyIndex(last), 1), k], null))
-      pyNewList(picks.map { pyGetItem(population, pyBisectRight(cum, it, 0, cum.size)) }.toList())
-    } else {
-      if (k < 0 or k > n) { throw pyValueError("Sample larger than population or is negative") }
-      val result : List<any?> = []
-      for i in 0..<k { result.add(null) }
-      var setsize = 21
-      if (k > 5) {
-        val e = __pyCeilF(Math.ln((k * 3).toFloat()) / Math.ln(4.0)).toInt()
-        var p = 1
-        for i in 0..<e { p *= 4 }
-        setsize += p
-      }
-      if (n <= setsize) {
-        val pool : List<any?> = pyIterable(population).toList()
-        for i in 0..<k {
-          val j = pyIndex(pyRandBelow(self, n - i))
-          result[i] = pool[j]
-          pool[j] = pool[n - i - 1]
-        }
-      } else {
-        val selected : Set<int> = Set<int>()
-        for i in 0..<k {
-          var j = pyIndex(pyRandBelow(self, n))
-          while (j in selected) { j = pyIndex(pyRandBelow(self, n)) }
-          selected.add(j)
-          result[i] = pyGetItem(population, j)
-        }
-      }
-      pyNewList(result)
-    }
+    val v = __rnArgs(a, "Random.sample", ["population", "k", "counts"], 2, [null], 2)
+    __rnSample(self, v[0], v[1], v[2])
   }
   m["choices"] = pyLibMethod("Random", "choices") { self, a ->
-    a.only(["weights", "cum_weights", "k"])
-    val population = a.pos[0]
-    val n = pyLength(population)
-    val weights = a.pos.size > 1 ? a.pos[1] : a.get("weights", null)
-    var cum = a.get("cum_weights", null)
-    val k = pyIndex(a.get("k", 1))
-    val out : List<any?> = []
-    if (cum == null and weights == null) {
-      val nf = n.toFloat()
-      for i in 0..<k { out.add(pyGetItem(population, Math.trunc(__pyRand(self) * nf).toInt())) }
-    } else {
-      if (cum != null and weights != null) { throw pyTypeError("Cannot specify both weights and cumulative weights") }
-      val cumList : List<any?> = []
-      if (cum == null) {
-        var total : any? = pyUnbound
-        for w in pyIterable(weights) { total = total === pyUnbound ? w : pyAdd(total, w); cumList.add(total) }
-      } else {
-        cumList.addAll(pyIterable(cum))
-      }
-      if (cumList.size != n) { throw pyValueError("The number of weights does not match the population") }
-      val total = pyToFloat(pyAdd(cumList[n - 1], 0.0))
-      if (total <= 0.0) { throw pyValueError("Total of weights must be greater than zero") }
-      if (total.isNaN() or total.isInfinite()) { throw pyValueError("Total of weights must be finite") }
-      for i in 0..<k { out.add(pyGetItem(population, pyBisectRight(cumList, __pyRand(self) * total, 0, n - 1))) }
-    }
-    pyNewList(out)
+    val v = __rnArgs(a, "Random.choices", ["population", "weights", "cum_weights", "k"], 1, [null, null, 1], 2)
+    __rnChoices(self, v[0], v[1], v[2], v[3])
   }
   m["uniform"] = pyLibMethod("Random", "uniform") { self, a ->
-    val lo = a.pos[0]
-    val hi = a.pos[1]
-    pyAdd(lo, pyMul(pySub(hi, lo), __pyRand(self)))
+    val v = __rnArgs(a, "Random.uniform", ["a", "b"], 2, [])
+    pyAdd(v[0], pyMul(pySub(v[1], v[0]), __rnRandomAsGiven(self)))
   }
   m["triangular"] = pyLibMethod("Random", "triangular") { self, a ->
-    var low = pyToFloat(a.pos.isNotEmpty() ? a.pos[0] : a.get("low", 0.0))
-    var high = pyToFloat(a.pos.size > 1 ? a.pos[1] : a.get("high", 1.0))
-    val mode = a.pos.size > 2 ? a.pos[2] : a.get("mode", null)
-    var u = __pyRand(self)
-    if (high == low and mode != null) { low } else {
-      var c = mode == null ? 0.5 : (pyToFloat(mode) - low) / (high - low)
-      if (u > c) {
-        u = 1.0 - u
-        c = 1.0 - c
-        val t = low
-        low = high
-        high = t
-      }
-      low + (high - low) * Math.sqrt(u * c)
-    }
+    val v = __rnArgs(a, "Random.triangular", ["low", "high", "mode"], 0, [0.0, 1.0, null])
+    __rnTriangular(self, v[0], v[1], v[2])
   }
-  m["normalvariate"] = pyLibMethod("Random", "normalvariate") { self, a ->
-    __pyNormal(self, pyToFloat(a.pos.isNotEmpty() ? a.pos[0] : a.get("mu", 0.0)), pyToFloat(a.pos.size > 1 ? a.pos[1] : a.get("sigma", 1.0)))
-  }
+  m["normalvariate"] = __rnNormalMethod
   m["gauss"] = pyLibMethod("Random", "gauss") { self, a ->
-    val mu = pyToFloat(a.pos.isNotEmpty() ? a.pos[0] : a.get("mu", 0.0))
-    val sigma = pyToFloat(a.pos.size > 1 ? a.pos[1] : a.get("sigma", 1.0))
-    var z = pyGetAttrOr(self, "gauss_next", null)
-    pySetAttr(self, "gauss_next", null)
-    if (z == null) {
-      val x2pi = __pyRand(self) * (2.0 * Math.pi)
-      val g2rad = Math.sqrt(-2.0 * Math.ln(1.0 - __pyRand(self)))
-      z = Math.cos(x2pi) * g2rad
-      pySetAttr(self, "gauss_next", Math.sin(x2pi) * g2rad)
-    }
-    mu + pyToFloat(z) * sigma
+    val v = __rnArgs(a, "Random.gauss", ["mu", "sigma"], 0, [0.0, 1.0])
+    __rnGauss(self, v[0], v[1])
   }
-  m["lognormvariate"] = pyLibMethod("Random", "lognormvariate") { self, a -> Math.exp(__pyNormal(self, pyToFloat(a.pos[0]), pyToFloat(a.pos[1]))) }
+  m["lognormvariate"] = pyLibMethod("Random", "lognormvariate") { self, a ->
+    val v = __rnArgs(a, "Random.lognormvariate", ["mu", "sigma"], 2, [])
+    val normal = pyTypeOf(self).lookup("normalvariate") === __rnNormalMethod ? __rnNormal(self, v[0], v[1])
+                 : pyCallV(pyGetAttr(self, "normalvariate"), [v[0], v[1]], null)
+    __rnExp(normal)
+  }
   m["expovariate"] = pyLibMethod("Random", "expovariate") { self, a ->
-    val lambd = pyToFloat(a.pos.isNotEmpty() ? a.pos[0] : a.get("lambd", 1.0))
-    -Math.ln(1.0 - __pyRand(self)) / lambd
+    val v = __rnArgs(a, "Random.expovariate", ["lambd"], 0, [1.0])
+    pyDiv(-__rnLn(1.0 - __pyRand(self)), v[0])
   }
   m["vonmisesvariate"] = pyLibMethod("Random", "vonmisesvariate") { self, a ->
-    val mu = pyToFloat(a.pos[0])
-    val kappa = pyToFloat(a.pos[1])
-    val twoPi = 2.0 * Math.pi
-    if (kappa <= 1e-6) { twoPi * __pyRand(self) } else {
-      val s = 0.5 / kappa
-      val r = s + Math.sqrt(1.0 + s * s)
-      var z = 0.0
-      while (true) {
-        val u1 = __pyRand(self)
-        z = Math.cos(Math.pi * u1)
-        val d = z / (r + z)
-        val u2 = __pyRand(self)
-        if (u2 < 1.0 - d * d or u2 <= (1.0 - d) * Math.exp(d)) { break }
-      }
-      val q = 1.0 / r
-      val f = (q + z) / (1.0 + q * z)
-      val u3 = __pyRand(self)
-      pyToFloat(pyMod(u3 > 0.5 ? mu + Math.acos(f) : mu - Math.acos(f), twoPi))
-    }
+    val v = __rnArgs(a, "Random.vonmisesvariate", ["mu", "kappa"], 2, [])
+    __rnVonMises(self, v[0], v[1])
   }
-  m["gammavariate"] = pyLibMethod("Random", "gammavariate") { self, a -> __pyGammaVariate(self, pyToFloat(a.pos[0]), pyToFloat(a.pos[1])) }
+  m["gammavariate"] = __rnGammaMethod
   m["betavariate"] = pyLibMethod("Random", "betavariate") { self, a ->
-    val y = __pyGammaVariate(self, pyToFloat(a.pos[0]), 1.0)
-    if (y != 0.0) { y / (y + __pyGammaVariate(self, pyToFloat(a.pos[1]), 1.0)) } else { 0.0 }
+    // The share of the first of two gamma values in their sum.
+    val v = __rnArgs(a, "Random.betavariate", ["alpha", "beta"], 2, [])
+    val y = __rnGammaOf(self, v[0], 1.0)
+    pyTruth(y) ? pyDiv(y, pyAdd(y, __rnGammaOf(self, v[1], 1.0))) : 0.0
   }
   m["paretovariate"] = pyLibMethod("Random", "paretovariate") { self, a ->
+    val v = __rnArgs(a, "Random.paretovariate", ["alpha"], 1, [])
     val u = 1.0 - __pyRand(self)
-    u.pow(-1.0 / pyToFloat(a.pos[0]))
+    pyPow(u, pyDiv(-1.0, v[0]))
   }
   m["weibullvariate"] = pyLibMethod("Random", "weibullvariate") { self, a ->
+    val v = __rnArgs(a, "Random.weibullvariate", ["alpha", "beta"], 2, [])
     val u = 1.0 - __pyRand(self)
-    pyToFloat(a.pos[0]) * (-Math.ln(u)).pow(1.0 / pyToFloat(a.pos[1]))
+    val base = -__rnLn(u)
+    pyMul(v[0], pyPow(base, pyDiv(1.0, v[1])))
   }
-  m["binomialvariate"] = pyLibMethod("Random", "binomialvariate") { self, a ->
-    __pyBinomial(self, pyIndex(a.pos.isNotEmpty() ? a.pos[0] : a.get("n", 1)), pyToFloat(a.pos.size > 1 ? a.pos[1] : a.get("p", 0.5)))
-  }
+  m["binomialvariate"] = __rnBinomialMethod
   return pyLibClass("Random", "random", [pyObjectType], m)
 }
 
-// SystemRandom: random() and getrandbits() from the system's randomness; seed() does nothing.
+// ---- SystemRandom ----
+
+internal fun __rnNoState() : PyError => pyError(pyNotImplementedErrorType, "System entropy source does not have state.")
+
 internal lazy val __pySystemRandomType : PyType = pyLibClass("SystemRandom", "random", [__pyRandomType], {
-  "random": pyLibMethod("SystemRandom", "random") { self, a -> SecureRandom.random() },
+  "random": pyLibMethod("SystemRandom", "random") { self, a ->
+    __rnNoArgs(a, "SystemRandom.random")
+    SecureRandom.random()
+  },
   "getrandbits": pyLibMethod("SystemRandom", "getrandbits") { self, a ->
-    val k = pyIndex(a.pos[0])
-    if (k < 0) { throw pyValueError("number of bits must be non-negative") }
-    val n = (k + 7) / 8
-    pyNorm(BigInt.fromBytes(SecureRandom.bytes(n)) >> (n * 8 - k))
+    val k = __rnArgs(a, "SystemRandom.getrandbits", ["k"], 1, [])[0]
+    if (pyLtB(k, 0)) { throw pyValueError("number of bits must be non-negative") }
+    val bits = pyIndex(k)
+    val n = (bits + 7) / 8
+    pyNorm(BigInt.fromBytes(SecureRandom.bytes(n)) >> (n * 8 - bits))
+  },
+  "randbytes": pyLibMethod("SystemRandom", "randbytes") { self, a ->
+    val n = pyIndex(__rnArgs(a, "SystemRandom.randbytes", ["n"], 1, [])[0])
+    if (n < 0) { throw pyValueError("negative argument not allowed") }
+    SecureRandom.bytes(n)
   },
   "seed": pyLibMethod("SystemRandom", "seed") { self, a -> null },
-  "getstate": pyLibMethod("SystemRandom", "getstate") { self, a -> throw pyError(pyNotImplementedErrorType, "System entropy source does not have state.") },
-  "setstate": pyLibMethod("SystemRandom", "setstate") { self, a -> throw pyError(pyNotImplementedErrorType, "System entropy source does not have state.") }
+  "getstate": pyLibMethod("SystemRandom", "getstate") { self, a -> throw __rnNoState() },
+  "setstate": pyLibMethod("SystemRandom", "setstate") { self, a -> throw __rnNoState() }
 })
+
+// ---- The module ----
+
+internal val __rnFunctionNames = ["seed", "random", "getrandbits", "getstate", "setstate", "randbytes", "randrange", "randint", "choice",
+  "shuffle", "sample", "choices", "uniform", "triangular", "normalvariate", "gauss", "lognormvariate", "expovariate",
+  "vonmisesvariate", "gammavariate", "betavariate", "paretovariate", "weibullvariate", "binomialvariate"]
 
 fun pyRandomModule() : PyModule {
   val m : Map<string, any?> = {:}
-  val inst = pyCall0(__pyRandomType)
-  for name in ["seed", "random", "getrandbits", "getstate", "setstate", "randbytes", "randrange", "randint", "choice", "shuffle",
-               "sample", "choices", "uniform", "triangular", "normalvariate", "gauss", "lognormvariate", "expovariate",
-               "vonmisesvariate", "gammavariate", "betavariate", "paretovariate", "weibullvariate", "binomialvariate"] {
-    m[name] = pyGetAttr(inst, name)
-  }
+  // One generator behind the module's functions, each a bound method of it.
+  val shared = pyCall0(__pyRandomType)
+  for name in __rnFunctionNames { m[name] = pyGetAttr(shared, name) }
   m["Random"] = __pyRandomType
   m["SystemRandom"] = __pySystemRandomType
+  m["NV_MAGICCONST"] = __rnNvMagic
+  m["TWOPI"] = __rnTwoPi
+  m["LOG4"] = __rnLog4
+  m["SG_MAGICCONST"] = __rnSgMagic
+  m["BPF"] = 53
+  m["RECIP_BPF"] = 1.0 / 9007199254740992.0
+  m["__all__"] = pyNewList(["Random", "SystemRandom", "betavariate", "binomialvariate", "choice", "choices", "expovariate",
+    "gammavariate", "gauss", "getrandbits", "getstate", "lognormvariate", "normalvariate", "paretovariate", "randbytes", "randint",
+    "random", "randrange", "sample", "seed", "setstate", "shuffle", "triangular", "uniform", "vonmisesvariate", "weibullvariate"])
   return pyNativeModule("random", m)
 }

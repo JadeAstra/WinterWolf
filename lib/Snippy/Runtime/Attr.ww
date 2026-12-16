@@ -19,11 +19,13 @@ class PyProperty(val fget : any?, val fset : any?, val fdel : any?, var doc : an
   }
 
   fun set(obj : any?, v : any?) {
+    if (fset == null and tupleIndex >= 0) { throw pyAttributeError("can't set attribute", obj, "") }
     if (fset == null) { throw pyAttributeError("property ${__pyPropName(this)}of '${pyTypeName(obj)}' object has no setter", obj, "") }
     pyCall2(fset, obj, v)
   }
 
   fun delete(obj : any?) {
+    if (fdel == null and tupleIndex >= 0) { throw pyAttributeError("can't delete attribute", obj, "") }
     if (fdel == null) { throw pyAttributeError("property ${__pyPropName(this)}of '${pyTypeName(obj)}' object has no deleter", obj, "") }
     pyCall1(fdel, obj)
   }
@@ -34,10 +36,54 @@ internal fun __pyIsAbstract(f : any?) : bool => f != null and pyTruth(pyGetAttrO
 
 internal fun __pyPropName(p : view PyProperty) : string => p.name is string ? "'${p.name}' " : ""
 
-class PyClassMethod(val function : any?) : PyIdentified()
+// classmethod and staticmethod objects have attributes of their own, in a dict that starts with
+// the function's __module__, __name__, __qualname__ and __doc__ (those it has) as they are when
+// classmethod(f) or staticmethod(f) is called; one the runtime makes itself fills it when first
+// asked.
+class PyClassMethod(val function : any?) : PyIdentified() {
+  var dict : PyDict? = null
+  fun attrs() : PyDict {
+    if (dict == null) { dict = __pyWrapperDict(function) }
+    return dict!!
+  }
+}
 // Called as its function is (Python 3.10 on: staticmethod(f)(x) in a class body).
 class PyStaticMethod(val function : any?) : PyCallable() {
+  var dict : PyDict? = null
+  fun attrs() : PyDict {
+    if (dict == null) { dict = __pyWrapperDict(function) }
+    return dict!!
+  }
   override fun callv(args : view List<any?>, kwnames : view List<string>?) : any? => pyCallV(function, args, kwnames)
+}
+
+internal fun __pyWrapperDict(f : any?) : PyDict {
+  val d = PyDict()
+  for name in ["__module__", "__name__", "__qualname__", "__doc__"] {
+    val v = pyGetAttrOr(f, name, pyUnbound)
+    if (v !== pyUnbound) { d.set(name, v) }
+  }
+  return d
+}
+
+// A classmethod's or staticmethod's own attribute, or pyUnbound.
+internal fun __pyWrapperAttr(d : PyDict, name : string) : any? => name == "__dict__" ? d : d.get(name, pyUnbound)
+
+// Sets or deletes (`v` pyUnbound) a classmethod's or staticmethod's own attribute.
+internal fun __pyWrapperSet(o : any?, d : PyDict, name : string, v : any?) : PyDict {
+  if (name == "__func__" or name == "__wrapped__") { throw pyAttributeError("readonly attribute", o, name) }
+  if (name == "__isabstractmethod__") { throw pyAttributeError("attribute '$name' of '${pyTypeName(o)}' objects is not writable", o, name) }
+  if (name == "__dict__") {
+    if (v === pyUnbound) { throw pyTypeError("cannot delete __dict__") }
+    if (!(v is PyDict)) { throw pyTypeError("__dict__ must be set to a dictionary, not a '${pyTypeName(v)}'") }
+    return v as PyDict
+  }
+  if (v !== pyUnbound) {
+    d.set(name, v)
+  } else if (!d.remove(name)) {
+    throw pyAttributeError("'${pyTypeName(o)}' object has no attribute '$name'", o, name)
+  }
+  return d
 }
 
 // super(): what the class after `start` in obj's MRO has.
@@ -221,6 +267,11 @@ internal fun __pyExcAttr(e : PyExc, name : string) : any? {
     }
     "exceptions" -> e.cls.isSubtype(pyBaseExceptionGroupType) ? (e.args.items.size >= 2 ? PyTuple(pyIterable(e.args.items[1])) : pyEmptyTuple) : pyUnbound
     "message" -> e.cls.isSubtype(pyBaseExceptionGroupType) ? (e.args.items.isEmpty() ? null : e.args.items[0]) : pyUnbound
+    "encoding" -> e.unicode == null ? pyUnbound : e.unicode!![0]
+    "object" -> e.unicode == null ? pyUnbound : e.unicode!![1]
+    "start" -> e.unicode == null ? pyUnbound : e.unicode!![2]
+    "end" -> e.unicode == null ? pyUnbound : e.unicode!![3]
+    "reason" -> e.unicode == null ? pyUnbound : e.unicode!![4]
     else -> pyUnbound
   }
 }
@@ -265,7 +316,7 @@ internal fun __pyTypeGetAttr(t : PyType, name : string) : any? {
       "__abstractmethods__" -> {
         // type's own attribute: the class's own, never a base's.
         val v = t.dict[name, default = pyUnbound]
-        if (v === pyUnbound) { throw pyAttributeError("type object '${t.name}' has no attribute '$name'", t, name) }
+        if (v === pyUnbound) { throw pyAttributeError(name, t, name) }
         return v
       }
       "__annotations__" -> return pyTypeAnnotations(t)
@@ -304,6 +355,11 @@ internal fun __pyBuiltinGetAttr(o : any?, name : string) : any? {
   // A WinterWolf object's method or field (part 5.4, step 3).
   val w = pyWwAttr(o, name)
   if (w !== pyUnbound) { return w }
+  // A bound method looks in its function for what it has not itself: the function's error.
+  if (o is PyMethod) {
+    val f = (o as PyMethod).function
+    throw pyAttributeError("'${pyTypeName(f)}' object has no attribute '$name'", f, name)
+  }
   throw pyAttributeError("'${pyTypeName(o)}' object has no attribute '$name'", o, name)
 }
 
@@ -378,7 +434,7 @@ internal fun __pyBuiltinAttrOrUnbound(o : any?, name : string) : any? {
         "__qualname__" -> return (o as PyBuiltin).owner != null ? "${(o as PyBuiltin).owner}.${(o as PyBuiltin).name}" : (o as PyBuiltin).name
         "__self__" -> return (o as PyBuiltin).self
         "__doc__" -> return null
-        "__module__" -> return "builtins"
+        "__module__" -> return (o as PyBuiltin).self is PyModule ? ((o as PyBuiltin).self as PyModule).name : "builtins"
         "__isabstractmethod__" -> { if ((o as PyBuiltin).abstract) { return true } }
         else -> {}
       }
@@ -415,10 +471,14 @@ internal fun __pyBuiltinAttrOrUnbound(o : any?, name : string) : any? {
     is PyClassMethod -> {
       if (name == "__func__" or name == "__wrapped__") { return (o as PyClassMethod).function }
       if (name == "__isabstractmethod__") { return __pyIsAbstract((o as PyClassMethod).function) }
+      val v = __pyWrapperAttr((o as PyClassMethod).attrs(), name)
+      if (v !== pyUnbound) { return v }
     }
     is PyStaticMethod -> {
       if (name == "__func__" or name == "__wrapped__") { return (o as PyStaticMethod).function }
       if (name == "__isabstractmethod__") { return __pyIsAbstract((o as PyStaticMethod).function) }
+      val v = __pyWrapperAttr((o as PyStaticMethod).attrs(), name)
+      if (v !== pyUnbound) { return v }
     }
     is PySlice -> {
       when (name) {
@@ -586,6 +646,8 @@ fun pySetAttr(o : any?, name : string, v : any?) {
     is PyProperty -> {
       if (name == "__doc__") { (o as PyProperty).doc = v } else { throw pyAttributeError("'property' object has no attribute '$name'", o, name) }
     }
+    is PyClassMethod -> (o as PyClassMethod).dict = __pyWrapperSet(o, (o as PyClassMethod).attrs(), name, v)
+    is PyStaticMethod -> (o as PyStaticMethod).dict = __pyWrapperSet(o, (o as PyStaticMethod).attrs(), name, v)
     else -> {
       // A WinterWolf object's field (part 5.4, step 3).
       if (pyWwSetAttr(o, name, v)) { return }
@@ -623,6 +685,26 @@ fun pyGenericSetAttr(o : PyObject, name : string, v : any?) {
       "__suppress_context__" -> { e.suppressContext = pyTruth(v); return }
       "__traceback__" -> return
       else -> {}
+    }
+    val u = e.unicode
+    if (u != null) {
+      val at = ["encoding", "object", "start", "end", "reason"].indexOf(name)
+      if (at >= 0) {
+        if (at == 2 or at == 3) {
+          if (!pyIsInt(v)) { throw pyTypeError("an integer is required") }
+          u!![at] = pyIndex(v)
+        } else if (at == 1 and u!![1] is Bytes) {
+          val b = pyBytesLike(v)
+          if (b == null) { throw pyTypeError("UnicodeError 'object' attribute must be bytes") }
+          u!![1] = b
+        } else if (at == 1) {
+          if (!(pyUnwrap(v) is string)) { throw pyTypeError("UnicodeError 'object' attribute must be a string") }
+          u!![1] = pyUnwrap(v)
+        } else {
+          u!![at] = v
+        }
+        return
+      }
     }
   }
   if (name == "__class__") {
@@ -663,7 +745,7 @@ fun pyDelAttr(o : any?, name : string) {
       pyTypeDelAttr(o as PyType, name)
     }
     is PyModule -> {
-      if (!(o as PyModule).delete(name)) { throw pyAttributeError("module '${(o as PyModule).name}' has no attribute '$name'", o, name) }
+      if (!(o as PyModule).delete(name)) { throw pyAttributeError("'module' object has no attribute '$name'", o, name) }
     }
     is PyFunction -> {
       if (name == "__annotations__") {
@@ -673,6 +755,8 @@ fun pyDelAttr(o : any?, name : string) {
       val a = (o as PyFunction).attrs
       if (a == null or !a!!.remove(name)) { throw pyAttributeError("'function' object has no attribute '$name'", o, name) }
     }
+    is PyClassMethod -> __pyWrapperSet(o, (o as PyClassMethod).attrs(), name, pyUnbound)
+    is PyStaticMethod -> __pyWrapperSet(o, (o as PyStaticMethod).attrs(), name, pyUnbound)
     else -> throw pyAttributeError("'${pyTypeName(o)}' object has no attribute '$name'", o, name)
   }
 }

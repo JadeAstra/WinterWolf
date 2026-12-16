@@ -4,9 +4,40 @@ import Snippy.Text.*
 
 // ---- Output ----
 
-// What print writes to: standard output, or an object with write() given as sys.stdout.
+// What print writes to: standard output (null), an object with write() given as sys.stdout, or
+// __pyNoStdout where sys.stdout is None (print then writes nothing, as CPython's).
 var pyStdout : any? = null
 var pyStderr : any? = null
+
+class PyNoStream : PyIdentified()
+internal val __pyNoStdout = PyNoStream()
+
+// `text` as sys.stdout writes it (UTF-8, strict: a lone surrogate a UnicodeEncodeError, nothing
+// of `text` written) or sys.stderr (backslashreplace: a lone surrogate as its \u escape).
+// Snippy's stdout is strict as CPython's is on Windows and under a UTF-8 locale; under the C,
+// POSIX and C.UTF-8 locales CPython's lets \udc80 to \udcff out as bytes (surrogateescape).
+internal fun __pyStdText(text : string, isError : bool) : string {
+  if (!text.hasKeptSurrogate()) { return text }
+  if (!isError) {
+    pyEncode(text, "utf-8", "strict")
+    return text
+  }
+  val sb = StringBuilder()
+  for c in text {
+    if (c.isKeptSurrogate()) { sb.append("\\u" + pyHex(c.codeKeepingSurrogate(), 4)) } else { sb.append(c) }
+  }
+  return sb.toString()
+}
+
+// print's parts written to standard output one by one, as CPython writes them, where one of them
+// holds a lone surrogate: those before it are written before the UnicodeEncodeError.
+internal fun __pyPrintStdout(args : view List<any?>, sep : string, end : string) {
+  for (i, a) in args.withIndex() {
+    if (i > 0) { write(__pyStdText(sep, false)) }
+    write(__pyStdText(pyStr(a), false))
+  }
+  write(__pyStdText(end, false))
+}
 
 fun pyFlushOutput() {
   flush()
@@ -16,9 +47,9 @@ internal fun __pyWriteTo(file : any?, text : string, isError : bool) {
   if (file == null) {
     if (isError) {
       flush()
-      __pyWriteError(text)
+      __pyWriteError(__pyStdText(text, true))
     } else {
-      write(text)
+      write(__pyStdText(text, false))
     }
     return
   }
@@ -32,10 +63,15 @@ internal fun __pyWriteError(text : string) {
 // print(a, b, ...) with no keywords.
 fun pyPrint(args : view List<any?>) : any? {
   if (pyStdout != null) {
-    __pyPrintTo(pyStdout, args, " ", "\n")
+    if (pyStdout !== __pyNoStdout) { __pyPrintTo(pyStdout, args, " ", "\n") }
     return null
   }
-  println(args.size == 1 ? pyStr(args[0]) : args.map { pyStr(it) }.join(" "), flush = false)  // as CPython, which does not flush
+  val text = args.size == 1 ? pyStr(args[0]) : args.map { pyStr(it) }.join(" ")
+  if (text.hasKeptSurrogate()) {
+    __pyPrintStdout(args, " ", "\n")
+    return null
+  }
+  println(text, flush = false)  // as CPython, which does not flush
   return null
 }
 
@@ -55,6 +91,7 @@ internal fun __pyPrintFull(args : view List<any?>, kw : view Map<string, any?>) 
   if (sep != null and !(sep is string)) { throw pyTypeError("sep must be None or a string, not ${pyTypeName(sep)}") }
   if (end != null and !(end is string)) { throw pyTypeError("end must be None or a string, not ${pyTypeName(end)}") }
   val target = file ?: pyStdout
+  if (target === __pyNoStdout) { return null }
   if (target != null and !(target is PyStdStream)) {
     __pyPrintTo(target, args, sep == null ? " " : sep as string, end == null ? "\n" : end as string)
     if (pyTruth(kw["flush", default = false])) { pyCallM0(target, "flush") }
@@ -62,10 +99,14 @@ internal fun __pyPrintFull(args : view List<any?>, kw : view Map<string, any?>) 
   }
   val text = args.map { pyStr(it) }.join(sep == null ? " " : sep as string) + (end == null ? "\n" : end as string)
   if (target == null) {
-    write(text)
+    if (text.hasKeptSurrogate()) {
+      __pyPrintStdout(args, sep == null ? " " : sep as string, end == null ? "\n" : end as string)
+    } else {
+      write(text)
+    }
   } else if (target === pyStderr and pyStderr is PyStdStream) {
     flush()
-    __pyWriteError(text)
+    __pyWriteError(__pyStdText(text, true))
   } else {
     pyCallM1(target, "write", text)
   }
@@ -108,80 +149,85 @@ class PyArgs(val args : view List<any?>, kwnames : view List<string>?, private v
   }
 }
 
-// ". Did you mean 'x'?" where one of `candidates` is near enough to `name`, as CPython 3.14
-// adds to an unexpected keyword argument; else "".
+// ". Did you mean 'x'?" where one of `candidates` is near enough to `name` (pySuggestion), as
+// CPython 3.14 ends the message of an unexpected keyword argument; else "".
 fun pyDidYouMean(candidates : view List<string>, name : string) : string {
   val s = pySuggestion(candidates, name)
   return s == null ? "" : ". Did you mean '${s!!}'?"
 }
 
-// CPython's suggestion (Python/suggestions.c): the candidate nearest `name` by Levenshtein's
-// distance, a change of case costing 1 and any other change 2, none needing more than about a
-// third of the characters changed; null where there is none.
+// The candidate nearest to `name`, or null where none is near enough, as CPython 3.14 suggests one
+// (its messages and tracebacks show these rules). Nearness is counted over the UTF-8 of the two
+// names: putting a byte in or taking one out costs 2, changing a byte 2, changing only the case of
+// an ASCII letter 1. A candidate is near enough when that cost is at most a third of the two
+// lengths and 3 more, doubled; and, past what the two share at their start and end, neither may
+// have more than 40 bytes left that differ. Of equally near ones the first wins; a list of 750 or
+// more names gives none.
 fun pySuggestion(candidates : view List<string>, name : string) : string? {
   if (candidates.size >= 750) { return null }
+  val wanted = name.toBytes()
   var best : string? = null
-  var bestDistance = 1000000000
+  var bestCost = 0
   for item in candidates {
     if (item == name) { continue }
-    var most = (name.size + item.size + 3) * 2 / 6
-    if (most > bestDistance - 1) { most = bestDistance - 1 }
-    val d = __pyLevenshtein(name, item, most)
-    if (d > most) { continue }
-    if (best == null or d < bestDistance) {
+    val other = item.toBytes()
+    var limit = (wanted.size + other.size + 3) * 2 / 6
+    if (best != null and limit >= bestCost) { limit = bestCost - 1 }
+    if (limit < 0) { continue }
+    val cost = __pyNamesApart(wanted, other, limit)
+    if (cost <= limit) {
       best = item
-      bestDistance = d
+      bestCost = cost
     }
   }
   return best
 }
 
-internal fun __pySubstitutionCost(a : char, b : char) : int {
-  val x = pyOrd(a)
-  val y = pyOrd(b)
-  if ((x & 31) != (y & 31)) { return 2 }
-  if (x == y) { return 0 }
-  val lx = x >= 65 and x <= 90 ? x + 32 : x
-  val ly = y >= 65 and y <= 90 ? y + 32 : y
-  return lx == ly ? 1 : 2
+// What it costs to make `x` into `y` (pySuggestion's costs), or more than `limit` where that is
+// over it.
+internal fun __pyNamesApart(x : Bytes, y : Bytes, limit : int) : int {
+  // What the two share at their start and end costs nothing; only the middles are compared.
+  var start = 0
+  while (start < x.size and start < y.size and x[start] == y[start]) { start += 1 }
+  var xEnd = x.size
+  var yEnd = y.size
+  while (xEnd > start and yEnd > start and x[xEnd - 1] == y[yEnd - 1]) { xEnd -= 1; yEnd -= 1 }
+  val xn = xEnd - start
+  val yn = yEnd - start
+  if (xn == 0 or yn == 0) { return (xn + yn) * 2 }
+  if (xn > 40 or yn > 40) { return limit + 1 }
+  if (Math.abs(xn - yn) * 2 > limit) { return limit + 1 }
+  // costs[j]: the cost of x's middle so far made into y's first j bytes of its middle.
+  val costs : List<int> = []
+  for j in 0..yn { costs.add(j * 2) }
+  for i in 1..xn {
+    val xb = x[start + i - 1].toInt()
+    var diagonal = costs[0]
+    costs[0] = i * 2
+    var lowest = costs[0]
+    for j in 1..yn {
+      val yb = y[start + j - 1].toInt()
+      var change = 0
+      if (xb != yb) { change = __pyCaseOnly(xb, yb) ? 1 : 2 }
+      var c = diagonal + change
+      val taken = costs[j] + 2
+      val put = costs[j - 1] + 2
+      if (taken < c) { c = taken }
+      if (put < c) { c = put }
+      diagonal = costs[j]
+      costs[j] = c
+      if (c < lowest) { lowest = c }
+    }
+    if (lowest > limit) { return limit + 1 }
+  }
+  return costs[yn]
 }
 
-internal fun __pyLevenshtein(a0 : string, b0 : string, most : int) : int {
-  var aFrom = 0
-  var aTo = a0.size
-  var bFrom = 0
-  var bTo = b0.size
-  while (aFrom < aTo and bFrom < bTo and a0[aFrom] == b0[bFrom]) { aFrom += 1; bFrom += 1 }
-  while (aFrom < aTo and bFrom < bTo and a0[aTo - 1] == b0[bTo - 1]) { aTo -= 1; bTo -= 1 }
-  var a = a0[aFrom..<aTo]
-  var b = b0[bFrom..<bTo]
-  if (a.isEmpty() or b.isEmpty()) { return (a.size + b.size) * 2 }
-  if (a.size > 40 or b.size > 40) { return most + 1 }
-  if (b.size < a.size) {
-    val t = a
-    a = b
-    b = t
-  }
-  if ((b.size - a.size) * 2 > most) { return most + 1 }
-  val row : List<int> = []
-  for i in 0..<a.size { row.add((i + 1) * 2) }
-  var result = 0
-  for bi in 0..<b.size {
-    val code = b[bi]
-    var distance = bi * 2
-    result = distance
-    var minimum = 1000000000
-    for i in 0..<a.size {
-      val substitute = distance + __pySubstitutionCost(code, a[i])
-      distance = row[i]
-      val insertDelete = Math.min(result, distance) + 2
-      result = Math.min(insertDelete, substitute)
-      row[i] = result
-      if (result < minimum) { minimum = result }
-    }
-    if (minimum > most) { return most + 1 }
-  }
-  return result
+// Whether bytes `a` and `b` (not equal) are one ASCII letter in its two cases.
+internal fun __pyCaseOnly(a : int, b : int) : bool {
+  if ((a ^ b) != 32) { return false }
+  val lower = a | 32
+  return lower >= 97 and lower <= 122
 }
 
 internal fun __pyB(name : string, code : (PyArgs) -> any?) : PyBuiltin {
@@ -602,6 +648,7 @@ fun pyReversed(x : any?) : any? {
     is PyObject -> {
       val o = x as PyObject
       val m = o.cls.lookup("__reversed__")
+      if (m == null) { throw pyTypeError("'${o.cls.name}' object is not reversible") }
       if (m !== pyUnbound and m != null and !(m is PyMethodDescriptor)) { return __pyCall1Special(m, o) }
       if (o.cls.layout >= 2 and o.value != null) { return pyReversed(o.value) }
       if (o.cls.lookup("__len__") !== pyUnbound and o.cls.lookup("__getitem__") !== pyUnbound) {
@@ -987,11 +1034,11 @@ internal fun __pyMakeBuiltins() : Map<string, any?> {
     val m = a.pos.size > 2 ? a.pos[2] : a.get("mod", null)
     pyPowOf3(x, y, m)
   }
-  b["exit"] = __pyB("exit") { a -> throw PyError(pyNewException(pySystemExitType, a.pos.isEmpty() ? [] : [a.pos[0]])) }
-  b["quit"] = b["exit"]
+  b["exit"] = PyQuitter("exit")
+  b["quit"] = PyQuitter("quit")
   b["open"] = __pyB("open") { a -> pyOpen(a) }
   b["breakpoint"] = __pyB("breakpoint") { a -> null }
-  b["help"] = __pyB("help") { a -> null }
+  b["help"] = PyHelper()
   // copyright, credits and license: objects that show their text, as Python's _Printer does,
   // with Snippy's own text (part 5.3).
   b["copyright"] = PyPrinter("copyright", "Snippy is part of WinterWolf, licensed under the Apache License 2.0 with a runtime library exception.")
@@ -1010,6 +1057,8 @@ internal fun __pyMakeBuiltins() : Map<string, any?> {
   b["eval"] = __pyB("eval") { a -> __pyExecB(a, null, null, true) }
   b["exec"] = __pyB("exec") { a -> __pyExecB(a, null, null, false) }
   b["compile"] = __pyB("compile") { a -> __pyCompileB(a) }
+  // A builtin function has the builtins module as its __self__.
+  for v in b.values { if (v is PyBuiltin and (v as PyBuiltin).owner == null and (v as PyBuiltin).self == null) { (v as PyBuiltin).self = pyBuiltinsModule } }
   return b
 }
 
@@ -1207,8 +1256,37 @@ internal fun __pyConstructors() {
     PyProperty(fget, a.pos.size > 1 ? a.pos[1] : a.get("fset", null), a.pos.size > 2 ? a.pos[2] : a.get("fdel", null),
                doc == null and fget != null ? pyGetAttrOr(fget, "__doc__", null) : doc)
   }
-  pyClassMethodType.construct = { t, args, kw -> PyClassMethod(args[0]) }
-  pyStaticMethodType.construct = { t, args, kw -> PyStaticMethod(args[0]) }
+  // types.ModuleType(name, doc=None): a module of no file, with its own names as CPython's has
+  // them at first.
+  pyModuleType.construct = { t, args, kw ->
+    val a = PyArgs(args, kw, "module()")
+    a.only(["name", "doc"])
+    val given = a.pos.size + a.kw.size
+    if (given > 2) { throw pyTypeError("module() takes at most 2 arguments ($given given)") }
+    if (a.pos.isNotEmpty() and a.has("name")) { throw pyTypeError("argument for module() given by name ('name') and position (1)") }
+    if (a.pos.size > 1 and a.has("doc")) { throw pyTypeError("argument for module() given by name ('doc') and position (2)") }
+    if (a.pos.isEmpty() and !a.has("name")) { throw pyTypeError("module() missing required argument 'name' (pos 1)") }
+    val name = a.pos.isNotEmpty() ? a.pos[0] : a.get("name", null)
+    if (!(name is string)) { throw pyTypeError("module() argument 'name' must be str, not ${name == null ? "None" : pyTypeName(name)}") }
+    val m = PyModule(name as string, "", [], { i : int -> pyUnbound }, { i : int, v : any? -> }, null)
+    m.extra["__name__"] = name
+    m.extra["__doc__"] = a.pos.size > 1 ? a.pos[1] : a.get("doc", null)
+    m.extra["__package__"] = null
+    m.extra["__loader__"] = null
+    m.extra["__spec__"] = null
+    m.ran = true
+    m
+  }
+  pyClassMethodType.construct = { t, args, kw ->
+    val c = PyClassMethod(args[0])
+    c.attrs()
+    c
+  }
+  pyStaticMethodType.construct = { t, args, kw ->
+    val c = PyStaticMethod(args[0])
+    c.attrs()
+    c
+  }
   pySuperType.construct = { t, args, kw ->
     if (args.size != 2) { throw pyRuntimeError("super(): no arguments") }
     if (!(args[0] is PyType)) { throw pyTypeError("super() argument 1 must be a type, not ${pyTypeName(args[0])}") }
@@ -1373,8 +1451,7 @@ fun pyEncode(s : string, encoding : string, errors : string) : any? {
         // As CPython: a run of characters that cannot be written named at once, or one alone.
         var end = j
         if (surrogate) { end = i + 1; while (end < cps.size and cps[end] >= 0xD800 and cps[end] <= 0xDFFF and !writes(cps[end])) { end += 1 } }
-        val what = end - i == 1 ? "character '${__pyEscapedChar(cp)}' in position $i" : "characters in position $i-${end - 1}"
-        throw pyError(pyUnicodeEncodeErrorType, "'$codec' codec can't encode $what: $reason")
+        throw pyUnicodeError(pyUnicodeEncodeErrorType, codec, s, i, end, reason)
       }
       "ignore" -> {}
       "replace" -> { for k in i..<j { encodeOne(63) } }
@@ -1390,7 +1467,7 @@ fun pyEncode(s : string, encoding : string, errors : string) : any? {
         for k in i..<j {
           val c = cps[k]
           if (c < 0xDC80 or c > 0xDCFF) {
-            throw pyError(pyUnicodeEncodeErrorType, "'${enc}' codec can't encode character '${__pyEscapedChar(c)}' in position $k: surrogates not allowed")
+            throw pyUnicodeError(pyUnicodeEncodeErrorType, enc, s, k, k + 1, "surrogates not allowed")
           }
           out.add(c - 0xDC00)
         }
@@ -1431,8 +1508,7 @@ internal fun __pyDecodeWide(b : Bytes, enc : string, errors : string) : string {
   fun bad(start : int, end : int, reason : string) {
     when (errors) {
       "strict", "surrogatepass" -> {
-        val what = end - start == 1 ? "byte 0x${pyHex(b[start].toInt(), 2)} in position $start" : "bytes in position $start-${end - 1}"
-        throw pyError(pyUnicodeDecodeErrorType, "'$enc' codec can't decode $what: $reason")
+        throw pyUnicodeError(pyUnicodeDecodeErrorType, enc, b, start, end, reason)
       }
       "replace" -> sb.append('\u{FFFD}')
       "ignore" -> {}
@@ -1490,8 +1566,7 @@ fun pyDecodeUtf8(b : Bytes, errors : string) : string {
   fun bad(start : int, end : int, reason : string) {
     when (errors) {
       "strict", "surrogatepass" -> {
-        val what = end - start == 1 ? "byte 0x${pyHex(b[start].toInt(), 2)} in position $start" : "bytes in position $start-${end - 1}"
-        throw pyError(pyUnicodeDecodeErrorType, "'utf-8' codec can't decode $what: $reason")
+        throw pyUnicodeError(pyUnicodeDecodeErrorType, "utf-8", b, start, end, reason)
       }
       "replace" -> sb.append('\u{FFFD}')
       "ignore" -> {}
@@ -1579,7 +1654,7 @@ fun pyDecode(b0 : any?, encoding : string, errors : string) : any? {
       if (enc == "ascii" and v >= 128) {
         if (errors == "ignore") { continue }
         if (errors == "replace") { sb.append('\u{FFFD}'); continue }
-        throw pyError(pyUnicodeDecodeErrorType, "'ascii' codec can't decode byte 0x${pyHex(v, 2)} in position $i: ordinal not in range(128)")
+        throw pyUnicodeError(pyUnicodeDecodeErrorType, "ascii", b, i, i + 1, "ordinal not in range(128)")
       }
       sb.append((v + 0).char)
     }

@@ -1,12 +1,11 @@
-# Makes src/regex_unicode.inc: what Python's re (CPython's _sre) takes a character to be, for the
-# regex engine's Snippy syntax (Snippy's re, RegexOption.snippy): whether it is a word character,
-# a decimal digit or whitespace in Unicode's sense (str.isalnum or "_", str.isdecimal,
-# str.isspace), a letter (str.isalpha), or a character a name may start or go on with
-# (str.isidentifier). How it compares without case comes from WinterWolf's own case data
-# (src/regex.cpp, snippyCases), which gives CPython's.
-# From the repository's top, in WSL:
+# The check on tools/snippy/regex_unicode.ww, which makes src/regex_unicode.inc from the Unicode
+# Character Database's own files: this asks CPython's own str methods what Python's re (CPython's
+# _sre) takes a character to be (str.isalnum or "_", str.isdecimal, str.isspace, str.isalpha,
+# str.isidentifier), in the same layout. On CPython 3.14 (Unicode 16) the .ww given
+# tests/remote/ucd-16.0.0 prints what this prints, after their first lines. From the repository's
+# top, in WSL:
 #
-#   python3.14 tools/snippy/regex_unicode.py > src/regex_unicode.inc
+#   python3.14 tools/snippy/regex_unicode.py > /tmp/regex_unicode_cpython.inc
 #
 # Two stages: kSnippyBlock[c >> 7] picks a block of 128 entries in kSnippyEntry, each an index into
 # kSnippyRecord: { flags }.

@@ -37,69 +37,115 @@ fun pyAttrOr(o : any?, name : string, otherwise : any?) : any? => pyGetAttrOr(o,
 internal val __pyWhitespace = " \t\n\r\u{B}\u{C}"
 internal val __pyPunctuation = "!\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~"
 
-// string.Template as CPython 3.14's (U16): its pattern built from the class's delimiter,
-// idpattern and braceidpattern (or the class's own pattern), compiled by Snippy's re on ww's Regex
-// with the class's flags (IGNORECASE where None) and VERBOSE, kept on the class once made, as
-// Template._compile_pattern keeps it; substitute, safe_substitute, get_identifiers and is_valid go
-// over its matches as CPython's do.
-internal fun __pyTemplatePattern(self : any?) : any? {
-  val cls = pyTypeOf(self)
-  val own = cls.dict.get("pattern", null)
-  if (own is PyRePattern) { return own }
-  var pattern = own
-  if (pattern == null) {
-    val delim = __pyReEscapeText(pyGetAttr(cls, "delimiter") as string)
+// ---- string.Template ----
+// Written from the Library Reference and from what CPython 3.14 does. A class's `pattern` is
+// made as the class is (Template's as it is made, a subclass's by its __init_subclass__): the
+// pattern its own body gives, or else the text below, which takes the class's delimiter (escaped),
+// idpattern, and braceidpattern (idpattern where that is empty); either compiled by re.compile
+// with the class's flags and re.VERBOSE. The text is the one Template.pattern.pattern shows.
+
+internal fun __pyTemplateText(delimiter : string, id : string, braceId : string) : string =>
+  "\n            " + delimiter + "(?:\n" +
+  "              (?P<escaped>" + delimiter + ")  |   # Escape sequence of two delimiters\n" +
+  "              (?P<named>" + id + ")       |   # delimiter and a Python identifier\n" +
+  "              {(?P<braced>" + braceId + ")} |   # delimiter and a braced identifier\n" +
+  "              (?P<invalid>)             # Other ill-formed delimiter exprs\n" +
+  "            )\n            "
+
+internal fun __pyTemplateMakePattern(cls : PyType) {
+  val re = pyImport("re", 0, pyNoModule)
+  var source = cls.dict["pattern", default = pyUnbound]
+  if (source === pyUnbound) {
+    val delimiter = pyStr(pyCall1(pyGetAttr(re, "escape"), pyGetAttr(cls, "delimiter")))
     val id = pyGetAttr(cls, "idpattern")
-    val braced = pyGetAttr(cls, "braceidpattern")
-    val bid = pyTruth(braced) ? braced : id
-    pattern = "\n            ${delim}(?:\n              (?P<escaped>${delim})  |   # Escape sequence of two delimiters\n" +
-      "              (?P<named>${pyStr(id)})       |   # delimiter and a Python identifier\n" +
-      "              {(?P<braced>${pyStr(bid)})} |   # delimiter and a braced identifier\n" +
-      "              (?P<invalid>)             # Other ill-formed delimiter exprs\n            )\n            "
+    val braceId = pyGetAttr(cls, "braceidpattern")
+    source = __pyTemplateText(delimiter, pyStr(id), pyStr(pyTruth(braceId) ? braceId : id))
   }
+  // Flags of None are taken as re.IGNORECASE.
   val flags = pyGetAttr(cls, "flags")
-  val made = __pyReCompile(pattern, (flags == null ? 2 : __pyReFlagsOf(flags)) | 64)
-  pySetAttr(cls, "pattern", made)
-  return made
+  pySetAttr(cls, "pattern", pyCall2(pyGetAttr(re, "compile"), source, pyOr(flags == null ? pyGetAttr(re, "IGNORECASE") : flags, pyGetAttr(re, "VERBOSE"))))
 }
 
-internal fun __pyGroup(mo : any?, name : string) : any? => pyCallMethodV(mo, "group", [name], null)
-internal fun __pyUnrecognized(self : any?) : PyError =>
-  PyError(pyNewException(pyValueErrorType, ["Unrecognized named group in pattern", __pyTemplatePattern(self)]))
+internal fun __pyTemplateGroup(mo : any?, name : string) : any? => pyCallMethodV(mo, "group", [name], null)
 
-internal fun __pyTemplateSub(self : any?, mapping : any?, kw : view Map<string, any?>, safe : bool) : string {
+// The name a match of the pattern holds, from `named` or else `braced`, or null.
+internal fun __pyTemplateName(mo : any?) : any? {
+  val named = __pyTemplateGroup(mo, "named")
+  return pyTruth(named) ? named : __pyTemplateGroup(mo, "braced")
+}
+
+internal fun __pyTemplateUnknown(self : any?) : PyError =>
+  PyError(pyNewException(pyValueErrorType, ["Unrecognized named group in pattern", pyGetAttr(self, "pattern")]))
+
+// "Invalid placeholder": the line and column, both from 1, of where `at` is in `text`, lines
+// ending as str.splitlines ends them, a line's end belonging to that line.
+internal fun __pyTemplateInvalid(text : string, at : int) : PyError {
+  var line = 1
+  var lineStart = 0
+  var i = 0
+  while (i < at) {
+    val c = text[i]
+    var breaks = c == '\n' or c == '\r' or c == '\u{B}' or c == '\u{C}' or c == '\u{1C}' or c == '\u{1D}' or c == '\u{1E}' or
+                 c == '\u{85}' or c == '\u{2028}' or c == '\u{2029}'
+    i += 1
+    if (breaks and c == '\r' and i < at and text[i] == '\n') { i += 1 }
+    if (breaks and i < at) {
+      line += 1
+      lineStart = i
+    }
+  }
+  return pyValueError("Invalid placeholder in string: line $line, col ${at - lineStart}")
+}
+
+// substitute (`safe` false) and safe_substitute: `mapping` pyUnbound where none was given.
+internal fun __pyTemplateSubstitute(self : any?, mapping : any?, kw : view Map<string, any?>, safe : bool) : any? {
   val template = pyGetAttr(self, "template")
-  fun lookup(name : any?) : any? {
+  fun valueOf(name : any?) : any? {
     if (name is string and (name as string) in kw.keys) { return kw[name as string] }
-    if (mapping == null) { throw pyKeyError(name) }
-    return pyGetItem(mapping, name)
+    if (mapping === pyUnbound) { throw pyKeyError(name) }
+    if (kw.isEmpty()) { return pyGetItem(mapping, name) }
+    // The keywords and the mapping looked in as one, as a ChainMap of the two is.
+    try {
+      return pyGetItem(mapping, name)
+    } catch (e : PyError) {
+      if (!e.exc.cls.isSubtype(pyKeyErrorType)) { throw e }
+    }
+    throw pyKeyError(name)
   }
-  fun convertMatch(mo : any?) : any? {
-    val n = __pyGroup(mo, "named")
-    val named = pyTruth(n) ? n : __pyGroup(mo, "braced")
-    if (named != null) {
-      if (!safe) { return pyStr(lookup(named)) }
-      try {
-        return pyStr(lookup(named))
-      } catch (e : PyError) {
-        if (!e.exc.cls.isSubtype(pyKeyErrorType)) { throw e }
-        return pyCallMethodV(mo, "group", [], null)
+  val replace = __pyB("convert") { a ->
+    val mo = a.pos[0]
+    val name = __pyTemplateName(mo)
+    if (name != null) {
+      if (safe) {
+        try {
+          pyStr(valueOf(name))
+        } catch (e : PyError) {
+          if (!e.exc.cls.isSubtype(pyKeyErrorType)) { throw e }
+          pyCallMethodV(mo, "group", [], null)
+        }
+      } else {
+        pyStr(valueOf(name))
       }
+    } else if (__pyTemplateGroup(mo, "escaped") != null) {
+      pyGetAttr(self, "delimiter")
+    } else if (__pyTemplateGroup(mo, "invalid") != null) {
+      if (!safe) { throw __pyTemplateInvalid(template as string, pyIndex(pyCallMethodV(mo, "start", ["invalid"], null))) }
+      pyCallMethodV(mo, "group", [], null)
+    } else {
+      throw __pyTemplateUnknown(self)
     }
-    if (__pyGroup(mo, "escaped") != null) { return pyGetAttr(self, "delimiter") }
-    if (__pyGroup(mo, "invalid") != null) {
-      if (safe) { return pyCallMethodV(mo, "group", [], null) }
-      // _invalid: the line and column of where the ill-formed placeholder's group starts.
-      val i = pyIndex(pyCallMethodV(mo, "start", ["invalid"], null))
-      val lines = pyIterable(pyCallMethodV((template as string)[..<i], "splitlines", [true], null))
-      val lineno = lines.isEmpty() ? 1 : lines.size
-      val colno = lines.isEmpty() ? 1 : i - lines[..<(lines.size - 1)].map { (it as string).size }.sum()
-      throw pyValueError("Invalid placeholder in string: line $lineno, col $colno")
-    }
-    throw __pyUnrecognized(self)
   }
-  val convert = __pyB("convert") { a -> convertMatch(a.pos[0]) }
-  return pyCallMethodV(__pyTemplatePattern(self), "sub", [convert, template], null) as string
+  return pyCallMethodV(pyGetAttr(self, "pattern"), "sub", [replace, template], null)
+}
+
+// The matches of the instance's pattern in its template.
+internal fun __pyTemplateMatches(self : any?) : any? =>
+  pyIter(pyCallMethodV(pyGetAttr(self, "pattern"), "finditer", [pyGetAttr(self, "template")], null))
+
+// substitute(mapping, /, **kw) and safe_substitute: their arguments checked.
+internal fun __pyTemplateSubMethod(name : string, safe : bool) : PyBuiltin => pyLibMethod("Template", name) { self, a ->
+  if (a.pos.size > 1) { throw pyTypeError("Template.$name() takes from 1 to 2 positional arguments but ${a.pos.size + 1} were given") }
+  __pyTemplateSubstitute(self, a.pos.isEmpty() ? pyUnbound : a.pos[0], a.kw, safe)
 }
 
 // string.Formatter's parse(): (literal, field name, spec, conversion) for each piece, as
@@ -160,41 +206,57 @@ internal lazy val __pyTemplateType : PyType = pyLibClass("Template", "string", [
   "delimiter": "\$",
   "idpattern": "(?a:[_a-z][_a-z0-9]*)",
   "braceidpattern": null,
-  "flags": null,
-  "__init__": pyLibMethod("Template", "__init__") { self, a ->
-    pySetAttr(self, "template", a.pos.isNotEmpty() ? a.pos[0] : a.get("template", null))
+  "flags": __pyReFlag(2),
+  "__init_subclass__": pyLibClassMethod("Template", "__init_subclass__") { cls, a ->
+    __pyTemplateMakePattern(cls as PyType)
     null
   },
-  "substitute": pyLibMethod("Template", "substitute") { self, a ->
-    __pyTemplateSub(self, a.pos.isNotEmpty() ? a.pos[0] : null, a.kw, false)
+  "__init__": pyLibMethod("Template", "__init__") { self, a ->
+    for k in a.kw.keys {
+      if (k != "template") { throw pyTypeError("Template.__init__() got an unexpected keyword argument '$k'") }
+      if (a.pos.isNotEmpty()) { throw pyTypeError("Template.__init__() got multiple values for argument 'template'") }
+    }
+    if (a.pos.size > 1) { throw pyTypeError("Template.__init__() takes 2 positional arguments but ${a.pos.size + 1} were given") }
+    if (a.pos.isEmpty() and a.kw.isEmpty()) { throw pyTypeError("Template.__init__() missing 1 required positional argument: 'template'") }
+    pySetAttr(self, "template", a.pos.isNotEmpty() ? a.pos[0] : a.kw["template"])
+    null
   },
-  "safe_substitute": pyLibMethod("Template", "safe_substitute") { self, a ->
-    __pyTemplateSub(self, a.pos.isNotEmpty() ? a.pos[0] : null, a.kw, true)
-  },
+  "substitute": __pyTemplateSubMethod("substitute", false),
+  "safe_substitute": __pyTemplateSubMethod("safe_substitute", true),
+  // The names of the template's placeholders, each once, in the order they first come.
   "get_identifiers": pyLibMethod("Template", "get_identifiers") { self, a ->
-    val ids : List<any?> = []
-    for mo in pyIterable(pyCallMethodV(__pyTemplatePattern(self), "finditer", [pyGetAttr(self, "template")], null)) {
-      val n = __pyGroup(mo, "named")
-      val named = pyTruth(n) ? n : __pyGroup(mo, "braced")
-      if (named != null) {
-        if (!ids.any { pyEqB(it, named) }) { ids.add(named) }
-      } else if (__pyGroup(mo, "invalid") == null and __pyGroup(mo, "escaped") == null) {
-        throw __pyUnrecognized(self)
+    val names = pyNewList([])
+    val matches = __pyTemplateMatches(self)
+    while (true) {
+      val mo = pyNext(matches)
+      if (mo === pyEnd) { break }
+      val name = __pyTemplateName(mo)
+      if (name != null) {
+        if (!pyContains(names, name)) { pyCallMethodV(names, "append", [name], null) }
+      } else if (__pyTemplateGroup(mo, "invalid") == null and __pyTemplateGroup(mo, "escaped") == null) {
+        throw __pyTemplateUnknown(self)
       }
     }
-    pyNewList(ids)
+    names
   },
+  // Whether no placeholder of the template is ill-formed.
   "is_valid": pyLibMethod("Template", "is_valid") { self, a ->
+    val matches = __pyTemplateMatches(self)
     var valid = true
-    for mo in pyIterable(pyCallMethodV(__pyTemplatePattern(self), "finditer", [pyGetAttr(self, "template")], null)) {
-      if (__pyGroup(mo, "invalid") != null) { valid = false; break }
-      if (__pyGroup(mo, "named") == null and __pyGroup(mo, "braced") == null and __pyGroup(mo, "escaped") == null) {
-        throw __pyUnrecognized(self)
+    while (true) {
+      val mo = pyNext(matches)
+      if (mo === pyEnd) { break }
+      if (__pyTemplateGroup(mo, "invalid") != null) {
+        valid = false
+        break
+      }
+      if (__pyTemplateGroup(mo, "named") == null and __pyTemplateGroup(mo, "braced") == null and __pyTemplateGroup(mo, "escaped") == null) {
+        throw __pyTemplateUnknown(self)
       }
     }
     valid
   }
-})
+}).also { __pyTemplateMakePattern(it) }
 
 internal lazy val __pyFormatterType : PyType = pyLibClass("Formatter", "string", [pyObjectType], {
   "format": pyLibMethod("Formatter", "format") { self, a ->

@@ -1,7 +1,8 @@
 import Snippy.Text.*
-// functools (the Snippy plan, part 5.3, step 2), in WinterWolf: partial, the lru_cache wrapper,
-// cmp_to_key's keys and singledispatch functions are objects of the runtime's own; cached_property
-// a Python class; total_ordering adds what CPython's adds, by the same rules.
+// functools (the Snippy plan, part 5.3, step 2), in WinterWolf, written from the Library Reference
+// and from what CPython 3.14 does: partial, the lru_cache wrapper, cmp_to_key's keys and
+// singledispatch functions are objects of the runtime's own; cached_property a Python class;
+// total_ordering adds the methods a class lacks.
 
 // ---- partial ----
 
@@ -69,31 +70,149 @@ class PyPartial(val func : any?, val args : view List<any?>, val kwNames : view 
 }
 
 // ---- lru_cache ----
+// Written from the Library Reference and from what CPython 3.14 does. A call's key: its one
+// argument itself where that is the only one and an exact int or str and the cache is not typed;
+// else its positional arguments, then its keywords' names and values in the order given (kept apart
+// from the positional ones, so that f(1, 'b', 2) and f(1, b=2) differ), then, where typed, the
+// types of all the values. Keys are equal as tuples are, so untyped f(1.0) and f(True) share an
+// entry; each is hashed once a call. A bounded cache forgets the entry used longest ago.
 
 internal lazy val __pyCacheInfoType : PyType = pyNamedTuple(PyArgs(["CacheInfo", pyNewList(["hits", "misses", "maxsize", "currsize"])], null, "namedtuple()"))
 internal lazy val __pyLruType : PyType = pyNativeType("_lru_cache_wrapper", "functools", ["__call__", "cache_info", "cache_clear",
   "cache_parameters", "__get__", "__repr__"], null)
-internal val __pyKwMark = PyTuple([])
 
-class PyLruCache(val func : any?, val maxsize : int, val typed : bool) : PyNative() {
-  val cache = PyDict()
+// An entry of a cache. Its key: a plain one (an int or a str), or a tuple of values, `keywords` of
+// them from keywords, its hash `hash` made once. In a bounded cache, a link in its list from the
+// entry used longest ago.
+class PyCacheEntry(val key : any?, val keywords : int, val hash : int, var value : any?) {
+  var older : PyCacheEntry? = null
+  var newer : PyCacheEntry? = null
+}
+
+// `limit` -1 where the cache is unbounded; `shownLimit` and `shownTyped` what cache_parameters
+// gives back, as lru_cache was given them.
+class PyLruCache(val func : any?, val limit : int, val typed : bool, val shownLimit : any?, val shownTyped : any?) : PyNative() {
+  // The entries of plain keys, and the others by their hashes.
+  val plain : Map<any?, PyCacheEntry> = {:}
+  val hashed : Map<int, List<PyCacheEntry>> = {:}
+  var size = 0
+  var oldest : PyCacheEntry? = null
+  var newest : PyCacheEntry? = null
   var hits = 0
   var misses = 0
   val attrs = PyDict()
   override fun pyType() : PyType => __pyLruType
-  fun key(a : view PyArgs) : any? {
-    if (a.kw.isEmpty() and a.pos.size == 1 and !typed and (a.pos[0] is int or a.pos[0] is string)) { return a.pos[0] }
-    val parts : List<any?> = a.pos.toList()
-    if (a.kw.isNotEmpty()) {
-      parts.add(__pyKwMark)
-      for (k, v) in a.kw { parts.add(k); parts.add(v) }
-    }
-    if (typed) {
-      for x in a.pos { parts.add(pyTypeOf(x)) }
-      for (k, v) in a.kw { parts.add(pyTypeOf(v)) }
-    }
-    return PyTuple(parts)
+
+  // The call's plain key, or null where its key is a tuple.
+  fun plainKey(a : view PyArgs) : any? {
+    if (typed or a.kw.isNotEmpty() or a.pos.size != 1) { return null }
+    val only = a.pos[0]
+    return only is int or only is BigInt or only is string ? only : null
   }
+
+  fun tupleKey(a : view PyArgs) : PyTuple {
+    val values : List<any?> = a.pos.toList()
+    for (k, v) in a.kw { values.add(k); values.add(v) }
+    if (typed) {
+      for x in a.pos { values.add(pyTypeOf(x)) }
+      for (k, v) in a.kw { values.add(pyTypeOf(v)) }
+    }
+    return PyTuple(values)
+  }
+
+  fun find(key : any?, keywords : int, hash : int, isPlain : bool) : PyCacheEntry? {
+    if (isPlain) { return plain[key] }
+    val chain = hashed[hash]
+    if (chain == null) { return null }
+    for e in chain!! {
+      if (e.keywords == keywords and (e.key === key or pyEqB(e.key, key))) { return e }
+    }
+    return null
+  }
+
+  fun add(e : PyCacheEntry, isPlain : bool) {
+    if (isPlain) {
+      plain[e.key] = e
+    } else {
+      val chain = hashed[e.hash]
+      if (chain == null) { hashed[e.hash] = [e] } else { chain!!.add(e) }
+    }
+    size += 1
+  }
+
+  fun drop(e : PyCacheEntry) {
+    if (e.key is PyTuple) {
+      val chain = hashed[e.hash]!!
+      chain.remove(e)
+      if (chain.isEmpty()) { hashed.remove(e.hash) }
+    } else {
+      plain.remove(e.key)
+    }
+    size -= 1
+  }
+
+  fun callFunc(a : view PyArgs) : any? {
+    if (a.kw.isEmpty()) { return pyCallV(func, a.pos, null) }
+    val names : List<string> = []
+    val values : List<any?> = a.pos.toList()
+    for (k, v) in a.kw { names.add(k); values.add(v) }
+    return pyCallV(func, values, names)
+  }
+
+  fun unlink(e : PyCacheEntry) {
+    if (e.older == null) { oldest = e.newer } else { e.older!!.newer = e.newer }
+    if (e.newer == null) { newest = e.older } else { e.newer!!.older = e.older }
+    e.older = null
+    e.newer = null
+  }
+
+  fun linkNewest(e : PyCacheEntry) {
+    e.older = newest
+    if (newest == null) { oldest = e } else { newest!!.newer = e }
+    newest = e
+  }
+
+  fun lookUp(a : view PyArgs) : any? {
+    if (limit == 0) {
+      misses += 1
+      return callFunc(a)
+    }
+    var key = plainKey(a)
+    val isPlain = key != null
+    if (!isPlain) { key = tupleKey(a) }
+    val keywords = a.kw.size
+    val hash = isPlain ? 0 : pyHash(key)
+    val had = find(key, keywords, hash, isPlain)
+    if (had != null) {
+      hits += 1
+      if (limit > 0 and had !== newest) {
+        unlink(had!!)
+        linkNewest(had!!)
+      }
+      return had!!.value
+    }
+    misses += 1
+    val result = callFunc(a)
+    // A call inside this one may have cached the same key: an unbounded cache keeps this result,
+    // a bounded one the entry it has.
+    val since = find(key, keywords, hash, isPlain)
+    if (since != null) {
+      if (limit < 0) { since!!.value = result }
+      return result
+    }
+    val e = PyCacheEntry(key, keywords, hash, result)
+    add(e, isPlain)
+    if (limit > 0) {
+      linkNewest(e)
+      if (size > limit) {
+        val gone = oldest!!
+        unlink(gone)
+        drop(gone)
+      }
+    }
+    return result
+  }
+
   override fun attr(name : string) : any? {
     if (name == "__wrapped__") { return func }
     if (name == "__dict__") { return attrs }
@@ -104,41 +223,22 @@ class PyLruCache(val func : any?, val maxsize : int, val typed : bool) : PyNativ
   }
   override fun call(name : string, a : PyArgs) : any? {
     return when (name) {
-      "__call__" -> {
-        if (maxsize == 0) {
-          misses += 1
-          val names : List<string> = []
-          val values : List<any?> = a.pos.toList()
-          for (k, v) in a.kw { names.add(k); values.add(v) }
-          pyCallV(func, values, names.isEmpty() ? null : names)
-        } else {
-          val k = key(a)
-          val had = cache.get(k, pyUnbound)
-          if (had !== pyUnbound) {
-            hits += 1
-            if (maxsize > 0) { cache.remove(k); cache.set(k, had) }
-            had
-          } else {
-            misses += 1
-            val names : List<string> = []
-            val values : List<any?> = a.pos.toList()
-            for (kk, v) in a.kw { names.add(kk); values.add(v) }
-            val r = pyCallV(func, values, names.isEmpty() ? null : names)
-            // A call inside that cached the same key already: that one stays.
-            if (!cache.has(k)) {
-              cache.set(k, r)
-              if (maxsize > 0 and cache.count > maxsize) { cache.remove(cache.keyList()[0]) }
-            }
-            r
-          }
-        }
+      "__call__" -> lookUp(a)
+      "cache_info" -> pyCallV(__pyCacheInfoType, [hits, misses, limit < 0 ? null : limit, size], null)
+      "cache_clear" -> {
+        plain.clear()
+        hashed.clear()
+        size = 0
+        oldest = null
+        newest = null
+        hits = 0
+        misses = 0
+        null
       }
-      "cache_info" -> pyCallV(__pyCacheInfoType, [hits, misses, maxsize < 0 ? null : maxsize, cache.count], null)
-      "cache_clear" -> { cache.clear(); hits = 0; misses = 0; null }
       "cache_parameters" -> {
         val d = PyDict()
-        d.set("maxsize", maxsize < 0 ? null : maxsize)
-        d.set("typed", typed)
+        d.set("maxsize", shownLimit)
+        d.set("typed", shownTyped)
         d
       }
       "__get__" -> a.pos[0] == null ? this : PyMethod(this, a.pos[0])
@@ -148,10 +248,20 @@ class PyLruCache(val func : any?, val maxsize : int, val typed : bool) : PyNativ
   }
 }
 
-internal fun __pyLruOf(func : any?, maxsize : any?, typed : bool) : any? {
+// The wrapper of `func`; `maxsize` null (unbounded) or an int, made 0 where it is negative.
+internal fun __pyLruOf(func : any?, maxsize : any?, typed : any?) : any? {
   if (!pyTruth(pyCallable(func))) { throw pyTypeError("the first argument must be callable") }
-  val n = maxsize == null ? -1 : Math.max(0, pyIndex(maxsize))
-  val w = PyLruCache(func, n, typed)
+  var limit = -1
+  if (maxsize != null) {
+    val n = pyIndexValue(maxsize)
+    if (n is BigInt) {
+      if ((n as BigInt).signum > 0) { throw pyOverflowError("cannot fit 'int' into an index-sized integer") }
+      limit = 0
+    } else {
+      limit = Math.max(0, n as int)
+    }
+  }
+  val w = PyLruCache(func, limit, pyTruth(typed), maxsize, typed)
   __pyUpdateWrapper(w, func)
   return w
 }
@@ -176,45 +286,51 @@ internal fun __pyUpdateWrapper(wrapper : any?, wrapped : any?) : any? {
 }
 
 // ---- total_ordering ----
+// Written from the Library Reference and from what CPython 3.14 does. The class's own or inherited
+// <, <=, > and >= (object's not counting) are its roots; the methods missing are made from one
+// root, the first of __lt__, __le__, __gt__, __ge__ it has. Each made method calls the root as the
+// class has it, gives back a NotImplemented from it as it is, and else answers with Python's own
+// `not`, `and` and `or` over the root's answer and `self == other` or `self != other`.
 
-internal fun __pyDerived(name : string, root : string, combine : (any?, any?, any?) -> any?) : PyBuiltin {
+// One made method: `answer` given the root's answer (never NotImplemented), self and other.
+internal fun __pyOrderingMethod(name : string, root : string, answer : (any?, any?, any?) -> any?) : PyBuiltin {
   val b = PyBuiltin(name, { args, kw ->
+    if (args.size != 2) { throw pyTypeError("$name() takes 2 positional arguments but ${args.size} were given") }
     val self = args[0]
     val other = args[1]
     val r = pyCall2(pyGetAttr(pyTypeOf(self), root), self, other)
-    r === pyNotImplemented ? r : combine(r, self, other)
+    r === pyNotImplemented ? r : answer(r, self, other)
   })
   b.owner = "total_ordering"
   return b
 }
 
+// `r or self == other`, `not r or self == other`, `r and self != other`, `not r and self != other`
+// and `not r`, as each made method answers.
+internal fun __pyOrOrEq(r : any?, s : any?, o : any?) : any? => pyTruth(r) ? r : pyEq(s, o)
+internal fun __pyNotOrEq(r : any?, s : any?, o : any?) : any? => !pyTruth(r) ? true : pyEq(s, o)
+internal fun __pyAndNe(r : any?, s : any?, o : any?) : any? => pyTruth(r) ? pyNe(s, o) : r
+internal fun __pyNotAndNe(r : any?, s : any?, o : any?) : any? => pyTruth(r) ? false : pyNe(s, o)
+internal fun __pyNot(r : any?) : any? => !pyTruth(r)
+
 fun pyTotalOrdering(cls : any?) : any? {
-  val t = cls as PyType
+  val t = cls
   val roots : List<string> = []
   for op in ["__lt__", "__le__", "__gt__", "__ge__"] {
-    val m = t.lookup(op)
-    val fromObject = m === pyUnbound or m == null or (m is PyMethodDescriptor and (m as PyMethodDescriptor).owner === pyObjectType)
-    if (!fromObject) { roots.add(op) }
+    val m = pyGetAttrOr(t, op, null)
+    if (m !== pyGetAttrOr(pyObjectType, op, null)) { roots.add(op) }
   }
   if (roots.isEmpty()) { throw pyValueError("must define at least one ordering operation: < > <= >=") }
-  var root = roots[0]
-  for r in roots { if (r > root) { root = r } }
-  fun eq(s : any?, o : any?) : bool => pyEqB(s, o)
-  val made : List<Pair<string, PyBuiltin>> = when (root) {
-    "__lt__" -> [Pair("__gt__", __pyDerived("__gt__", root, { r, s, o -> !pyTruth(r) and !eq(s, o) })),
-                 Pair("__le__", __pyDerived("__le__", root, { r, s, o -> pyTruth(r) or eq(s, o) })),
-                 Pair("__ge__", __pyDerived("__ge__", root, { r, s, o -> !pyTruth(r) }))]
-    "__le__" -> [Pair("__ge__", __pyDerived("__ge__", root, { r, s, o -> !pyTruth(r) or eq(s, o) })),
-                 Pair("__lt__", __pyDerived("__lt__", root, { r, s, o -> pyTruth(r) and !eq(s, o) })),
-                 Pair("__gt__", __pyDerived("__gt__", root, { r, s, o -> !pyTruth(r) }))]
-    "__gt__" -> [Pair("__lt__", __pyDerived("__lt__", root, { r, s, o -> !pyTruth(r) and !eq(s, o) })),
-                 Pair("__ge__", __pyDerived("__ge__", root, { r, s, o -> pyTruth(r) or eq(s, o) })),
-                 Pair("__le__", __pyDerived("__le__", root, { r, s, o -> !pyTruth(r) }))]
-    else -> [Pair("__le__", __pyDerived("__le__", root, { r, s, o -> !pyTruth(r) or eq(s, o) })),
-             Pair("__gt__", __pyDerived("__gt__", root, { r, s, o -> pyTruth(r) and !eq(s, o) })),
-             Pair("__lt__", __pyDerived("__lt__", root, { r, s, o -> !pyTruth(r) }))]
+  val root = roots[0]
+  fun make(name : string, answer : (any?, any?, any?) -> any?) {
+    if (!(name in roots)) { pySetAttr(t, name, __pyOrderingMethod(name, root, answer)) }
   }
-  for p in made { if (!(p.first in roots)) { pySetAttr(t, p.first, p.second) } }
+  when (root) {
+    "__lt__" -> { make("__gt__", { r, s, o -> __pyNotAndNe(r, s, o) }); make("__le__", { r, s, o -> __pyOrOrEq(r, s, o) }); make("__ge__", { r, s, o -> __pyNot(r) }) }
+    "__le__" -> { make("__ge__", { r, s, o -> __pyNotOrEq(r, s, o) }); make("__lt__", { r, s, o -> __pyAndNe(r, s, o) }); make("__gt__", { r, s, o -> __pyNot(r) }) }
+    "__gt__" -> { make("__lt__", { r, s, o -> __pyNotAndNe(r, s, o) }); make("__ge__", { r, s, o -> __pyOrOrEq(r, s, o) }); make("__le__", { r, s, o -> __pyNot(r) }) }
+    else -> { make("__le__", { r, s, o -> __pyNotOrEq(r, s, o) }); make("__gt__", { r, s, o -> __pyAndNe(r, s, o) }); make("__lt__", { r, s, o -> __pyNot(r) }) }
+  }
   return t
 }
 
@@ -367,15 +483,23 @@ fun pyFunctoolsModule() : PyModule {
     acc
   }
   m["partial"] = __pyPartialType
+  // lru_cache(maxsize=128, typed=False), or lru_cache(user_function) as a decorator at once.
   m["lru_cache"] = __pyB("lru_cache") { a ->
     a.only(["maxsize", "typed"])
-    val typed = pyTruth(a.get("typed", false))
-    val first = a.pos.isNotEmpty() ? a.pos[0] : a.get("maxsize", 128)
-    if (first != null and pyTruth(pyCallable(first)) and !pyIsInt(first)) {
-      __pyLruOf(first, 128, typed)
+    if (a.pos.size > 2) { throw pyTypeError("lru_cache() takes from 0 to 2 positional arguments but ${a.pos.size} were given") }
+    if (a.pos.size >= 1 and a.has("maxsize")) { throw pyTypeError("lru_cache() got multiple values for argument 'maxsize'") }
+    if (a.pos.size == 2 and a.has("typed")) { throw pyTypeError("lru_cache() got multiple values for argument 'typed'") }
+    var maxsize = a.pos.isNotEmpty() ? a.pos[0] : a.get("maxsize", 128)
+    val typed = a.pos.size > 1 ? a.pos[1] : a.get("typed", false)
+    if (pyIsInt(pyUnwrap(maxsize))) {
+      if (pyLtB(maxsize, 0)) { maxsize = 0 }
+      __pyB("decorating_function") { b -> __pyLruOf(b.pos[0], maxsize, typed) }
+    } else if (pyTruth(pyCallable(maxsize)) and typed is bool) {
+      __pyLruOf(maxsize, 128, typed)
+    } else if (maxsize != null) {
+      throw pyTypeError("Expected first argument to be an integer, a callable, or None")
     } else {
-      if (first != null and !pyIsInt(first)) { throw pyTypeError("Expected first argument to be an integer, a callable, or None") }
-      __pyB("decorating_function") { b -> __pyLruOf(b.pos[0], first, typed) }
+      __pyB("decorating_function") { b -> __pyLruOf(b.pos[0], null, typed) }
     }
   }
   m["cache"] = __pyB("cache") { a -> __pyLruOf(a.pos[0], null, false) }

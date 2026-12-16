@@ -1,8 +1,8 @@
 import Snippy.Text.*
-// struct, as CPython 3.14's _struct packs and unpacks on Linux (x86-64): the byte orders @ = < > !,
-// native sizes and alignment for @ (long, size_t and pointers 8 bytes), the standard sizes for the
-// rest, every format character (x c b B ? h H i I l L q Q n N e f d s p P), half floats rounded as
-// PyFloat_Pack2 rounds them, and struct.error, OverflowError and TypeError where CPython raises
+// struct, written from the Library Reference and CPython 3.14's answers on Linux (x86-64): the byte
+// orders @ = < > !, native sizes and alignment for @ (long, size_t and pointers 8 bytes), the standard sizes for the
+// rest, every format character (x c b B ? h H i I l L q Q n N e f d s p P), half floats rounded to
+// the nearest (ties to even), and struct.error, OverflowError and TypeError where CPython raises
 // them, in its words. Struct objects hold a format read once; the functions read theirs each time.
 
 internal lazy val __pyStructErrorType : PyType = __pyExc("error", pyExceptionType).also { it.module = "struct" }
@@ -157,53 +157,67 @@ internal fun __pyStructPutInt(out : Bytes, at : int, size : int, n : any?, big :
   }
 }
 
+// A float as a half float's 16 bits, rounded to the nearest half (a tie to the one whose last bit is
+// 0), as the Library Reference says IEEE 754's binary16 is. Worked from the double's own bits: its
+// 53-bit significand cut to the half's 11 (or fewer, for a subnormal half) by an exact shift. Past
+// the largest half (65504, rounded): OverflowError. NaN packs as the quiet NaN 0x7e00: ww's floats
+// keep no NaN's sign or payload.
 internal fun __pyStructPackHalf(x : float) : int {
   if (x.isNaN()) { return 0x7e00 }
-  var sign = x.toBits() < 0 ? 1 : 0
-  if (x.isInfinite()) { return (sign << 15) | 0x7c00 }
-  if (x == 0.0) { return sign << 15 }
-  val ax = Math.abs(x)
-  val (m, e0) = ax.frexp()
-  var f = m * 2.0
-  var e = e0 - 1
-  if (e >= 16) { throw pyOverflowError("float too large to pack with e format") }
-  if (e < -25) {
-    f = 0.0
-    e = 0
-  } else if (e < -14) {
-    f = Math.ldexp(f, 14 + e)
-    e = 0
-  } else {
-    e += 15
-    f -= 1.0
-  }
-  f *= 1024.0
-  var bits = f.toInt()
-  val rest = f - bits.toFloat()
-  if (rest > 0.5 or (rest == 0.5 and bits % 2 == 1)) {
-    bits += 1
-    if (bits == 1024) {
-      bits = 0
-      e += 1
-      if (e == 31) { throw pyOverflowError("float too large to pack with e format") }
-    }
-  }
-  return (sign << 15) | (e << 10) | bits
+  val bits = x.toBits()
+  val sign = bits < 0 ? 0x8000 : 0
+  val exponent = (bits >> 52) & 0x7ff
+  if (exponent == 0x7ff) { return sign | 0x7c00 }
+  // Zeros and the double's subnormals are far below half the smallest half.
+  if (exponent == 0) { return sign }
+  val significand = (bits & 0xfffffffffffff) | 0x10000000000000
+  // The double is significand * 2^(exponent - 1075). A half is a count of 2^-24 below 2^-14 and
+  // a count of 2^(e - 10) in [2^e, 2^(e + 1)) above it; a carry out of the count runs on into the
+  // next exponent's (or the infinities'), as the half's bits are laid out.
+  var drop = exponent >= 1009 ? 42 : 1051 - exponent
+  if (drop > 54) { return sign }
+  var count = significand >> drop
+  val rest = significand & ((1 << drop) - 1)
+  val halfway = 1 << (drop - 1)
+  if (rest > halfway or (rest == halfway and (count & 1) == 1)) { count += 1 }
+  val half = exponent >= 1009 ? ((exponent - 1008) << 10) + count - 1024 : count
+  if (half >= 0x7c00) { throw pyOverflowError("float too large to pack with e format") }
+  return sign | half
 }
 
+// A half float's 16 bits as the float they stand for (every half is a float exactly).
 internal fun __pyStructUnpackHalf(h : int) : float {
-  val sign = (h >> 15) & 1
-  val e = (h >> 10) & 0x1f
-  val f = h & 0x3ff
+  val exponent = (h >> 10) & 0x1f
+  val fraction = h & 0x3ff
   var x = 0.0
-  if (e == 0x1f) {
-    x = f == 0 ? 1.0 / 0.0 : 0.0 / 0.0
-  } else if (e == 0) {
-    x = Math.ldexp(f.toFloat() / 1024.0, -14)
+  if (exponent == 0x1f) {
+    x = fraction == 0 ? Math.floatFromBits(0x7ff0000000000000) : Math.floatFromBits(0x7ff8000000000000)
+  } else if (exponent == 0) {
+    x = Math.ldexp(fraction.toFloat(), -24)
   } else {
-    x = Math.ldexp(1.0 + f.toFloat() / 1024.0, e - 15)
+    x = Math.ldexp((fraction + 1024).toFloat(), exponent - 25)
   }
-  return sign == 1 ? -x : x
+  return (h & 0x8000) != 0 ? -x : x
+}
+
+// 'e''s value packed: an int (an int's subclass too) past the halves is struct.error's "int too
+// large to convert", as CPython 3.14 words it, and one past the floats "required argument is not a
+// float"; other values past the halves OverflowError.
+internal fun __pyStructHalfOf(v : any?) : int {
+  val isInt = pyIsInt(pyUnwrap(v))
+  var x = 0.0
+  try {
+    x = __pyStructFloat(v)
+  } catch (e : PyError) {
+    if (isInt and e.exc.cls.isSubtype(pyOverflowErrorType)) { throw __pyStructError("required argument is not a float") }
+    throw e
+  }
+  if (!isInt) { return __pyStructPackHalf(x) }
+  try {
+    return __pyStructPackHalf(x)
+  } catch (e : PyError) {
+    throw __pyStructError("int too large to convert")
+  }
 }
 
 // Packs `args` from `from` into `out` at `base`, as `fmt` lays them out.
@@ -234,7 +248,7 @@ internal fun __pyStructPackInto(fmt : view PyStructFormat, out : Bytes, base : i
         }
       }
       '?' -> out[at] = (pyTruth(v) ? 1 : 0).toByte()
-      'e' -> __pyStructPutInt(out, at, 2, __pyStructPackHalf(__pyStructFloat(v)), big)
+      'e' -> __pyStructPutInt(out, at, 2, __pyStructHalfOf(v), big)
       'f' -> {
         val x = __pyStructFloat(v)
         out.putFloat32(at, x, big)

@@ -292,8 +292,8 @@ fun pyBuiltinOp(a0 : any?, b0 : any?, op : int) : any? {
       }
     }
     2 -> {
-      if (pyIsInt(b) and !(a is float) and !(a is Complex)) { return __pySeqRepeat(a, b) }
-      if (pyIsInt(a)) { return __pySeqRepeat(b, a) }
+      if (__pyCountable(b) and !(a is float) and !(a is Complex)) { return __pySeqRepeat(a, b) }
+      if (__pyCountable(a)) { return __pySeqRepeat(b, a) }
     }
     6 -> {
       if (a is string) { return pyPercentFormat(a as string, b) }
@@ -560,14 +560,25 @@ fun __pyCall1Special(m : any?, self : any?) : any? {
   return pyCall0(pyBindDescriptor(m, self, pyTypeOf(self)))
 }
 
+// A sequence that * repeats: str, list, tuple, bytes, bytearray.
+internal fun __pyRepeats(x : any?) : bool => x is string or x is List<any?> or x is PyTuple or x is Bytes or x is PyByteArray
+
+// Whether * takes `b` as a count: an int, or an object with __index__.
+internal fun __pyCountable(b : any?) : bool {
+  if (pyIsInt(b)) { return true }
+  if (!(b is PyObject)) { return false }
+  val m = pyTypeOf(b).lookup("__index__")
+  return m !== pyUnbound and m != null
+}
+
 fun pyUnsupported(a : any?, b : any?, op : int, inplace : bool = false) : PyError {
   if (op == 7 and !inplace) { return pyTypeError("unsupported operand type(s) for ** or pow(): '${pyTypeName(a)}' and '${pyTypeName(b)}'") }
   if (op == 0 and a is string) { return pyTypeError("can only concatenate str (not \"${pyTypeName(b)}\") to str") }
   if (op == 0 and a is List<any?> and !(a is PyTuple)) { return pyTypeError("can only concatenate list (not \"${pyTypeName(b)}\") to list") }
   if (op == 0 and a is PyTuple) { return pyTypeError("can only concatenate tuple (not \"${pyTypeName(b)}\") to tuple") }
-  if (op == 2 and (a is string or a is List<any?> or a is PyTuple) and !(b is PyObject)) {
-    return pyTypeError("can't multiply sequence by non-int of type '${pyTypeName(b)}'")
-  }
+  if (op == 0 and (pyUnwrap(a) is Bytes or pyUnwrap(a) is PyByteArray)) { return pyTypeError("can't concat ${pyTypeName(b)} to ${pyTypeName(a)}") }
+  if (op == 2 and __pyRepeats(pyUnwrap(a))) { return pyTypeError("can't multiply sequence by non-int of type '${pyTypeName(b)}'") }
+  if (op == 2 and __pyRepeats(pyUnwrap(b))) { return pyTypeError("can't multiply sequence by non-int of type '${pyTypeName(a)}'") }
   // In place, as CPython says it: "+=", "**=".
   val symbol = !inplace ? __pyOpSymbols[op] : op == 7 ? "**=" : __pyOpSymbols[op] + "="
   return pyTypeError("unsupported operand type(s) for $symbol: '${pyTypeName(a)}' and '${pyTypeName(b)}'")
@@ -703,6 +714,16 @@ fun pyInplace(a : any?, b : any?, op : int) : any? {
     val r = pyNativeSpecial(a as PyNative, __pyIOpNames[op], [b])
     if (r !== pyUnbound and r !== pyNotImplemented) { return r }
   }
+  if ((a is PyByteArray or (a is List<any?> and !(a is PyTuple))) and (op == 0 or op == 2) and b is PyObject) {
+    // An object's reflected method comes before the in-place concat or repeat, as in CPython.
+    val rm = pyTypeOf(b).lookup(__pyROpNames[op])
+    if (rm !== pyUnbound and rm != null) {
+      val r = __pyCall2Special(rm, b, a)
+      if (r !== pyNotImplemented) { return r }
+    }
+  }
+  if (a is PyByteArray and op == 0 and pyBytesLike(b) == null) { throw pyUnsupported(a, b, 0, true) }
+  if (a is PyByteArray and op == 2 and !__pyCountable(b)) { throw pyUnsupported(a, b, 2, true) }
   if (a is PyByteArray and (op == 0 or op == 2)) { return pyByteArrayMethod(a as PyByteArray, op == 0 ? "__iadd__" : "__imul__", PyArgs([b], null, "")) }
   if (a is List<any?> and !(a is PyTuple)) {
     if (op == 0) {
@@ -712,7 +733,7 @@ fun pyInplace(a : any?, b : any?, op : int) : any? {
     }
     if (op == 2) {
       // (A float or a str: CPython's "can't multiply sequence by non-int", not pyIndex's words.)
-      if (!pyIsInt(b) and !(b is PyObject)) { throw pyUnsupported(a, b, 2, true) }
+      if (!__pyCountable(b)) { throw pyUnsupported(a, b, 2, true) }
       val n = pyIndex(b)
       val copy = (a as List<any?>).toList()
       (a as open List<any?>).clear()
@@ -778,9 +799,21 @@ fun pyIOr(a : any?, b : any?) : any? => pyInplace(a, b, 12)
 // pow(a, b, m): a to the b modulo m.
 fun pyPowMod(a : any?, b : any?, m : any?) : any? {
   if (!(pyIsInt(a) and pyIsInt(b) and pyIsInt(m))) {
+    // a's __pow__, then b's __rpow__ where b is of another class, each with the modulus; the
+    // modulus's own never asked.
     if (a is PyObject) {
       val f = (a as PyObject).cls.lookup("__pow__")
-      if (f !== pyUnbound) { return pyCall3(f, a, b, m) }
+      if (f !== pyUnbound) {
+        val r = pyCall3(f, a, b, m)
+        if (r !== pyNotImplemented) { return r }
+      }
+    }
+    if (b is PyObject and pyTypeOf(b) !== pyTypeOf(a)) {
+      val f = (b as PyObject).cls.lookup("__rpow__")
+      if (f !== pyUnbound) {
+        val r = pyCall3(f, b, a, m)
+        if (r !== pyNotImplemented) { return r }
+      }
     }
     // Numbers that are not all whole: the float's or complex's words; else none takes three, as
     // CPython's ternary operation says.
@@ -1115,6 +1148,8 @@ internal fun __pyBuiltinCompare(a : any?, b : any?, op : int) : any? {
   if (op <= 1 and b is PyObject and pyUnwrap(b) === b and !(a is PyObject)) { return pyNotImplemented }
   if (op == 0) { return pyBuiltinEq(a, b) }
   if (op == 1) { return !pyBuiltinEq(a, b) }
+  if (a is PyTuple and b is PyTuple) { return __pySeqCompare((a as PyTuple).items, (b as PyTuple).items, op) }
+  if (a is List<any?> and b is List<any?> and !(a is PyTuple) and !(b is PyTuple)) { return __pySeqCompare(a as List<any?>, b as List<any?>, op) }
   val c = __pyOrder(a, b)
   if (c === pyNotImplemented) {
     if (a is PySet and b is PySet) {
@@ -1187,8 +1222,6 @@ internal fun __pyOrder(a : any?, b : any?) : any? {
     val c = (a as string).compareKeepingSurrogates(b as string)
     return c < 0 ? -1 : (c == 0 ? 0 : 1)
   }
-  if (a is PyTuple and b is PyTuple) { return __pySeqOrder((a as PyTuple).items, (b as PyTuple).items) }
-  if (a is List<any?> and b is List<any?> and !(a is PyTuple) and !(b is PyTuple)) { return __pySeqOrder(a as List<any?>, b as List<any?>) }
   if ((a is Bytes or a is PyByteArray) and (b is Bytes or b is PyByteArray)) {
     val x = pyBytesLike(a)!!
     val y = pyBytesLike(b)!!
@@ -1200,19 +1233,32 @@ internal fun __pyOrder(a : any?, b : any?) : any? {
   return pyNotImplemented
 }
 
-internal fun __pySeqOrder(x : view List<any?>, y : view List<any?>) : any? {
+// Two lists' or tuples' <, <=, > or >= (op 2 to 5), as CPython's: the first pair not equal gives
+// what its items' own comparison by the same operator gives (whatever object that is), else their
+// lengths compared.
+internal fun __pySeqCompare(x : view List<any?>, y : view List<any?>, op : int) : any? {
   val n = x.size < y.size ? x.size : y.size
   for i in 0..<n {
     val p = x[i]
     val q = y[i]
     if (pyEqB(p, q)) { continue }
-    return pyLtB(p, q) ? -1 : 1
+    return when (op) {
+      2 -> pyLt(p, q)
+      3 -> pyLe(p, q)
+      4 -> pyGt(p, q)
+      else -> pyGe(p, q)
+    }
   }
-  return x.size < y.size ? -1 : (x.size == y.size ? 0 : 1)
+  return when (op) {
+    2 -> x.size < y.size
+    3 -> x.size <= y.size
+    4 -> x.size > y.size
+    else -> x.size >= y.size
+  }
 }
 
-// Whether x comes before y, as __pySeqOrder orders them: the first pair not equal decides, by <; ints
-// and strs compared on the spot, anything else by pyEqB and pyLtB as __pySeqOrder compares it.
+// Whether x comes before y, as __pySeqCompare's < finds it: the first pair not equal decides, by <;
+// ints and strs compared on the spot, anything else by pyEqB and pyLtB.
 internal fun __pySeqLess(x : view List<any?>, y : view List<any?>) : bool {
   val n = x.size < y.size ? x.size : y.size
   for i in 0..<n {
@@ -1271,7 +1317,7 @@ fun pyGe(a : any?, b : any?) : any? {
 fun pyLtB(a : any?, b : any?) : bool {
   if (a is int and b is int) { return (a as int) < (b as int) }
   if (a is float and b is float) { return (a as float) < (b as float) }
-  // Two tuples or two lists (sorting's commonest keys): as __pySeqOrder orders them, ints and strs
+  // Two tuples or two lists (sorting's commonest keys): as __pySeqCompare's < finds it, ints and strs
   // compared on the spot.
   if (a is PyTuple and b is PyTuple) { return __pySeqLess((a as PyTuple).items, (b as PyTuple).items) }
   if (a is List<any?> and b is List<any?> and !(a is PyTuple) and !(b is PyTuple)) { return __pySeqLess(a as List<any?>, b as List<any?>) }

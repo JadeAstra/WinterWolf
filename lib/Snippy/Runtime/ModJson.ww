@@ -232,6 +232,15 @@ class __PyJsonWriting(val skipKeys : bool, val ensureAscii : bool, val checkCirc
                       val default : any?) {
   // As dumps writes (CPython's C encoder), or as dump and iterencode do, piece by piece.
   var whole = true
+  // Separators that are not str, which dump and iterencode take (Json is given stand-ins,
+  // __pyJsonItemMark and __pyJsonKeyMark, and given() puts these back): where one is, odd* is true.
+  var oddItem = false
+  var oddKey = false
+  var itemObj : any? = null
+  var keyObj : any? = null
+  // given()'s state: no piece given yet; the next piece to fail (indent with an odd separator).
+  var firstPiece = true
+  var failNext = false
 
   // The text of a float, as a key or a value: `o` is what an error names.
   fun floatText(x : float, o : any?) : string {
@@ -307,10 +316,20 @@ class __PyJsonWriting(val skipKeys : bool, val ensureAscii : bool, val checkCirc
     try {
       if (pieces == null) {
         return Json.write(o, indent = indent, itemSeparator = itemSeparator, keySeparator = keySeparator, ensureAscii = ensureAscii,
-          allowNaN = allowNan, checkCircular = checkCircular, default = made, shape = shaper, onFailure = noted)
+          allowNaN = allowNan, checkCircular = checkCircular, default = made, shape = shaper, onFailure = noted,
+          numberText = __pyJsonNumberText)
+      }
+      firstPiece = true
+      failNext = false
+      if (oddItem and indent != null) {
+        // A list or tuple that is not empty fails before its first piece (a dict's in given()).
+        val u = pyUnwrap(o)
+        val n = u is PyTuple ? (u as PyTuple).items.size : u is List ? (u as List<any?>).size : 0
+        if (n > 0) { pyAdd(itemObj, "\n" + indent!!) }
       }
       Json.write(o, pieces!!, indent = indent, itemSeparator = itemSeparator, keySeparator = keySeparator, ensureAscii = ensureAscii,
-        allowNaN = allowNan, checkCircular = checkCircular, default = made, shape = shaper, onFailure = noted)
+        allowNaN = allowNan, checkCircular = checkCircular, default = made, shape = shaper, onFailure = noted,
+        numberText = __pyJsonNumberText)
       return ""
     } catch (e : __PyJsonWriteFailed) {
       throw e.failure
@@ -318,7 +337,32 @@ class __PyJsonWriting(val skipKeys : bool, val ensureAscii : bool, val checkCirc
       throw pyValueError(e.message ?: "")
     }
   }
+
+  // A piece as dump and iterencode give it: a separator that is not str put back, given alone or
+  // added to what follows it (an item of a list that is not a list or a dict: the + fails), as
+  // CPython's generator does. With an indent such a separator fails at the outermost list or dict
+  // where it is not empty: a list's before its first piece (in write), a dict's after its "{".
+  fun given(p : string) : any? {
+    if (!oddItem and !oddKey) { return p }
+    if (failNext) { return pyAdd(itemObj, "\n" + indent!!) }
+    if (firstPiece and oddItem and indent != null and p == "{") { failNext = true }
+    firstPiece = false
+    if (oddKey and p == __pyJsonKeyMark) { return keyObj }
+    if (oddItem and p.isNotEmpty() and p[0] == __pyJsonItemMarkChar) {
+      return p.size == 1 ? itemObj : pyAdd(itemObj, p[1 ..< p.size])
+    }
+    return p
+  }
 }
+
+// The stand-ins for separators that are not str: characters of the private use area, which Json
+// writes nowhere else at the start of a piece or as a whole one.
+internal val __pyJsonItemMarkChar = '\u{E000}'
+internal val __pyJsonItemMark = "\u{E000}"
+internal val __pyJsonKeyMark = "\u{E001}"
+
+// A big int's text, held to sys.set_int_max_str_digits as str() is; a float's Json's own.
+internal val __pyJsonNumberText : (any) -> string? = { x -> x is BigInt ? pyBigDecimal(x as BigInt) : null }
 
 // What a piece's writer threw, carried out past the notes, which CPython does not add to it.
 class __PyJsonWriteFailed(val failure : PyError) : RuntimeException(null)
@@ -373,8 +417,10 @@ class __PyJsonEntries(val w : __PyJsonWriting, val dict : PyDict?, val obj : any
       text = k as bool ? "true" : "false"
     } else if (k == null) {
       text = "null"
-    } else if (u is int or u is BigInt) {
+    } else if (u is int) {
       text = u.toString()
+    } else if (u is BigInt) {
+      text = pyBigDecimal(u as BigInt)
     } else if (w.skipKeys) {
       return false
     } else {
@@ -402,34 +448,26 @@ class __PyJsonItems(private var items : view List<any?>?, val obj : any?, val si
   override fun value() : any? => items!![i]
 }
 
-// The pieces iterencode gives, made at the first one asked for; where writing failed, the pieces
-// before the failure and then the failure, as CPython's generator gives them.
-class __PyJsonPieces(val w : __PyJsonWriting, val o : any?) : PyIterator() {
-  private var pieces : List<string>? = null
-  private var failure : RuntimeException? = null
-  private var i = 0
-  override fun next() : any? {
-    if (pieces == null) {
-      val made : List<string> = []
-      pieces = made
-      try {
-        w.write(o, { p -> made.add(p) })
-      } catch (e : RuntimeException) {
-        failure = e
+// The generator iterencode gives: each piece made as it is asked for, Json's writing set aside
+// between them, so default is called and a failure comes when CPython's would. What is thrown in
+// (throw, close) comes out where the writing was set aside, with the notes of the levels it leaves.
+internal fun __pyJsonPiecesOf(w : __PyJsonWriting, o : any?) : PyGenerator {
+  return PyGenerator(__pyJsonPiecesSpec, 0, { g ->
+    w.write(o, { p ->
+      g.transfer = w.given(p)
+      __task.yield()
+      val t = g.throwIn
+      if (t != null) {
+        g.throwIn = null
+        throw pyThrowable(t!!)
       }
-    }
-    if (i < pieces!!.size) {
-      i += 1
-      return pieces!![i - 1]
-    }
-    if (failure != null) {
-      val e = failure!!
-      failure = null
-      throw e
-    }
-    return pyEnd
-  }
+    })
+    null
+  })
 }
+
+internal lazy val __pyJsonPiecesSpec : PySpec = PySpec("_iterencode", "_make_iterencode.<locals>._iterencode", "json.encoder", [], 0, 0, 0,
+                                                     false, false, 0, 1)
 
 internal lazy val __pyJsonPlainWriting : __PyJsonWriting = __PyJsonWriting(false, true, true, true, false, null, ", ", ": ", __pyJsonNoDefault)
 
@@ -437,8 +475,9 @@ internal lazy val __pyJsonNoDefault : PyBuiltin = __pyB("default") { a ->
   throw pyTypeError("Object of type ${pyTypeOf(a.pos[0]).name} is not JSON serializable")
 }
 
-// An encoder's attributes, as iterencode reads them; `whole` where dumps's encoder checks them.
-internal fun __pyJsonWritingOf(enc : any?) : __PyJsonWriting {
+// An encoder's attributes, as iterencode reads them: `lazy` for dump's and iterencode's generator,
+// which takes separators that are not str, else as dumps's encoder checks them.
+internal fun __pyJsonWritingOf(enc : any?, lazy : bool) : __PyJsonWriting {
   val given = pyGetAttr(enc, "indent")
   var indent : string? = null
   if (given != null) {
@@ -447,11 +486,23 @@ internal fun __pyJsonWritingOf(enc : any?) : __PyJsonWriting {
   }
   val keySep = pyGetAttr(enc, "key_separator")
   val itemSep = pyGetAttr(enc, "item_separator")
-  if (!(pyUnwrap(keySep) is string)) { throw pyTypeError("make_encoder() argument 5 must be str, not ${pyTypeOf(keySep).name}") }
-  if (!(pyUnwrap(itemSep) is string)) { throw pyTypeError("make_encoder() argument 6 must be str, not ${pyTypeOf(itemSep).name}") }
-  return __PyJsonWriting(pyTruth(pyGetAttr(enc, "skipkeys")), pyTruth(pyGetAttr(enc, "ensure_ascii")),
+  val keyText = pyUnwrap(keySep) is string
+  val itemText = pyUnwrap(itemSep) is string
+  if (!lazy and !keyText) { throw pyTypeError("make_encoder() argument 5 must be str, not ${pyTypeOf(keySep).name}") }
+  if (!lazy and !itemText) { throw pyTypeError("make_encoder() argument 6 must be str, not ${pyTypeOf(itemSep).name}") }
+  val w = __PyJsonWriting(pyTruth(pyGetAttr(enc, "skipkeys")), pyTruth(pyGetAttr(enc, "ensure_ascii")),
     pyTruth(pyGetAttr(enc, "check_circular")), pyTruth(pyGetAttr(enc, "allow_nan")), pyTruth(pyGetAttr(enc, "sort_keys")),
-    indent, pyUnwrap(itemSep) as string, pyUnwrap(keySep) as string, pyGetAttr(enc, "default"))
+    indent, itemText ? pyUnwrap(itemSep) as string : __pyJsonItemMark, keyText ? pyUnwrap(keySep) as string : __pyJsonKeyMark,
+    pyGetAttr(enc, "default"))
+  if (!itemText) {
+    w.oddItem = true
+    w.itemObj = itemSep
+  }
+  if (!keyText) {
+    w.oddKey = true
+    w.keyObj = keySep
+  }
+  return w
 }
 
 // A str as JSON writes it: encode_basestring(_ascii).
@@ -468,7 +519,7 @@ internal fun __pyJsonEncode(enc : any?, o : any?) : any? {
     val chunks = pyCallV(pyGetAttr(enc, "iterencode"), [o, true], ["_one_shot"])
     return pyCall1(pyGetAttr("", "join"), chunks)
   }
-  return __pyJsonWritingOf(enc).write(o, null)
+  return __pyJsonWritingOf(enc, false).write(o, null)
 }
 
 // dump: each piece written to `fp` as it is made, by the encoder's own iterencode where its
@@ -480,11 +531,12 @@ internal fun __pyJsonDump(enc : any?, o : any?, fp : any?) {
     for chunk in pyIterable(pyCall1(pyGetAttr(enc, "iterencode"), o)) { pyCall1(write, chunk) }
     return
   }
-  val writing = w ?: __pyJsonWritingOf(enc)
+  val writing = w ?: __pyJsonWritingOf(enc, true)
   val write = pyGetAttr(fp, "write")
   writing.write(o, { p ->
+    val piece = writing.given(p)
     try {
-      pyCall1(write, p)
+      pyCall1(write, piece)
     } catch (e : PyError) {
       throw __PyJsonWriteFailed(e)
     }
@@ -507,8 +559,7 @@ internal fun __pyJsonKeywordsOnly(cls : string, a : view PyArgs, names : view Li
 internal lazy val __pyJsonIterencodeMethod : PyBuiltin = __pyJsonMethod("JSONEncoder", "iterencode") { self, a ->
   val oneShot = a.pos.size > 1 ? pyTruth(a.pos[1]) : pyTruth(a.get("_one_shot", false))
   val o = a.pos.isNotEmpty() ? a.pos[0] : a.get("o", null)
-  val w = __pyJsonWritingOf(self)
-  oneShot ? PyTuple([w.write(o, null)]) : __PyJsonPieces(w, o)
+  oneShot ? PyTuple([__pyJsonWritingOf(self, false).write(o, null)]) : __pyJsonPiecesOf(__pyJsonWritingOf(self, true), o)
 }
 
 internal lazy val __pyJsonEncoderType : PyType = pyLibClass("JSONEncoder", "json.encoder", [pyObjectType], {

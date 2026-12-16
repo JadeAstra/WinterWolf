@@ -1,170 +1,243 @@
 import Snippy.Text.*
-// dataclasses (part 5.3, step 5), in WinterWolf, after CPython 3.14's dataclasses.py. Where
-// CPython writes __init__, __repr__, __eq__ and the rest as source and runs it with exec, here
-// they are made directly: __init__ a function of the runtime with CPython's parameters (self, the
-// fields, defaults, keyword-only ones after *), so that a call's errors are a function's; the rest
-// closures over the fields. The decisions (which methods, __hash__ by CPython's table, slots,
-// the class's __doc__ from its signature) are CPython's, in its order.
+// dataclasses for Snippy, in WinterWolf, written from the Library Reference and from what
+// CPython 3.14's programs print, raise and return: the dataclass decorator, field() and Field,
+// fields(), asdict(), astuple(), replace(), make_dataclass(), is_dataclass(), InitVar, KW_ONLY,
+// MISSING and FrozenInstanceError.
+//
+// A class is looked over once, when it is decorated. What each of its fields asks for is read off
+// its Field then and kept in WinterWolf lists, and the methods it is given (__init__, __repr__,
+// __eq__, the order ones, __hash__, a frozen class's __setattr__ and __delattr__) are functions of
+// the runtime that work from those lists, so that a call reads no Field. __init__ has the
+// parameters a written one would have (self, the fields, their defaults, the keyword-only ones
+// after *), so that a call's errors are a function's, and the class's __doc__ is its name and the
+// signature its objects are made with.
 
-internal lazy val __dcFrozenError : PyType = pyLibClass("FrozenInstanceError", "dataclasses", [pyAttributeErrorType], {:})
+// ---- What the module shows ----
 
-internal lazy val __dcFactoryType : PyType = pyLibClass("_HAS_DEFAULT_FACTORY_CLASS", "dataclasses", [], {
+internal lazy val __pyDclFrozenErrorType : PyType = pyLibClass("FrozenInstanceError", "dataclasses", [pyAttributeErrorType], {:})
+
+internal lazy val __pyDclMissingType : PyType = pyLibClass("_MISSING_TYPE", "dataclasses", [], {:})
+internal lazy val __pyDclMissing : any? = pyCall0(__pyDclMissingType)
+internal lazy val __pyDclKwOnlyType : PyType = pyLibClass("_KW_ONLY_TYPE", "dataclasses", [], {:})
+internal lazy val __pyDclKwOnly : any? = pyCall0(__pyDclKwOnlyType)
+
+// The default an __init__ parameter shows where its field has a default_factory: "<factory>".
+internal lazy val __pyDclFactoryType : PyType = pyLibClass("_HAS_DEFAULT_FACTORY_CLASS", "dataclasses", [], {
   "__repr__": pyLibMethod("_HAS_DEFAULT_FACTORY_CLASS", "__repr__") { s, a -> "<factory>" }
 })
-internal lazy val __dcFactory : any? = pyCall0(__dcFactoryType)
-internal lazy val __dcMissingType : PyType = pyLibClass("_MISSING_TYPE", "dataclasses", [], {:})
-internal lazy val __dcMissing : any? = pyCall0(__dcMissingType)
-internal lazy val __dcKwOnlyType : PyType = pyLibClass("_KW_ONLY_TYPE", "dataclasses", [], {:})
-internal lazy val __dcKwOnly : any? = pyCall0(__dcKwOnlyType)
+internal lazy val __pyDclFactory : any? = pyCall0(__pyDclFactoryType)
 
-// What a field is: one, a ClassVar, an InitVar (_FIELD_BASE's three).
-internal lazy val __dcFieldBaseType : PyType = pyLibClass("_FIELD_BASE", "dataclasses", [], {
+// A Field's _field_type: a field, a ClassVar or an InitVar, each repr'd by its name.
+internal lazy val __pyDclKindType : PyType = pyLibClass("_FIELD_BASE", "dataclasses", [], {
   "__init__": pyLibMethod("_FIELD_BASE", "__init__") { s, a -> pySetAttr(s, "name", a.pos[0]); null },
   "__repr__": pyLibMethod("_FIELD_BASE", "__repr__") { s, a -> pyGetAttr(s, "name") }
 })
-internal lazy val __dcField : any? = pyCall1(__dcFieldBaseType, "_FIELD")
-internal lazy val __dcClassVar : any? = pyCall1(__dcFieldBaseType, "_FIELD_CLASSVAR")
-internal lazy val __dcInitVarKind : any? = pyCall1(__dcFieldBaseType, "_FIELD_INITVAR")
+internal lazy val __pyDclKindField : any? = pyCall1(__pyDclKindType, "_FIELD")
+internal lazy val __pyDclKindClassVar : any? = pyCall1(__pyDclKindType, "_FIELD_CLASSVAR")
+internal lazy val __pyDclKindInitVar : any? = pyCall1(__pyDclKindType, "_FIELD_INITVAR")
 
-internal lazy val __dcInitVarType : PyType = pyLibClass("InitVar", "dataclasses", [], {
+// A function of this module, made as a def would make it: its parameters `params`, the first
+// `positional` of them positional (`posonly` of those positional-only), then `kwonly` keyword-only
+// ones, then **kwargs where `kwargs`.
+internal fun __pyDclFn(qualname : string, module : string, params : view List<string>, posonly : int, positional : int, kwonly : int,
+                       kwargs : bool, defaults : List<any?>?, kwdefaults : Map<string, any?>?, code : (List<any?>) -> any?) : PyFunction {
+  val dot = qualname.lastIndexOf(".")
+  val name = dot < 0 ? qualname : qualname[(dot + 1)..]
+  return PyFunctionN(code, PySpec(name, qualname, module, params, posonly, positional, kwonly, false, kwargs, 0, 0), defaults, kwdefaults)
+}
+
+// InitVar(type): an __init__ parameter that is no field, given to __post_init__.
+internal lazy val __pyDclInitVarType : PyType = pyLibClass("InitVar", "dataclasses", [], {
   "__slots__": PyTuple(["type"]),
-  "__init__": pyLibMethod("InitVar", "__init__") { s, a -> pySetAttr(s, "type", a.pos[0]); null },
+  "__init__": __pyDclFn("InitVar.__init__", "dataclasses", ["self", "type"], 0, 2, 0, false, null, null) { sl ->
+    pySetAttr(sl[0], "type", sl[1])
+    null
+  },
   "__repr__": pyLibMethod("InitVar", "__repr__") { s, a ->
     val t = pyGetAttr(s, "type")
     "dataclasses.InitVar[${t is PyType ? (t as PyType).name : pyRepr(t)}]"
   },
-  "__class_getitem__": pyLibClassMethod("InitVar", "__class_getitem__") { cls, a -> pyCall1(__dcInitVarType, a.pos[0]) }
+  "__class_getitem__": pyLibClassMethod("InitVar", "__class_getitem__") { cls, a -> pyCall1(cls, a.pos[0]) }
 })
 
-internal val __dcFieldSlots : frozen List<string> = ["name", "type", "default", "default_factory", "repr", "hash", "init", "compare", "metadata",
-  "kw_only", "doc", "_field_type"].frozen()
+// ---- Field ----
 
-// Field(default, default_factory, init, repr, hash, compare, metadata, kw_only, doc)
-internal lazy val __dcFieldType : PyType = pyLibClass("Field", "dataclasses", [], {
-  "__init__": pyLibMethod("Field", "__init__") { s, a ->
-    val names = ["default", "default_factory", "init", "repr", "hash", "compare", "metadata", "kw_only", "doc"]
-    pySetAttr(s, "name", null)
-    pySetAttr(s, "type", null)
-    for (i, n) in names.withIndex() {
-      var v = i < a.pos.size ? a.pos[i] : a.get(n, null)
-      if (n == "metadata") { v = v == null ? __dcEmptyMetadata : PyMappingProxy(v) }
-      pySetAttr(s, n, v)
-    }
-    pySetAttr(s, "_field_type", null)
+internal val __pyDclFieldNames : frozen List<string> = ["name", "type", "default", "default_factory", "init", "repr", "hash", "compare",
+  "metadata", "kw_only", "doc", "_field_type"].frozen()
+internal val __pyDclFieldParams : frozen List<string> = ["default", "default_factory", "init", "repr", "hash", "compare", "metadata",
+  "kw_only", "doc"].frozen()
+
+internal lazy val __pyDclNoMetadata : any? = PyMappingProxy(PyDict())
+
+// Field(default, default_factory, init, repr, hash, compare, metadata, kw_only, doc): its name,
+// type and _field_type None until dataclass() fills them in; metadata a read-only view.
+internal lazy val __pyDclFieldType : PyType = pyLibClass("Field", "dataclasses", [], {
+  // (Its __slots__ list repr before init, as CPython's does; its repr shows init first.)
+  "__slots__": PyTuple(["name", "type", "default", "default_factory", "repr", "hash", "init", "compare", "metadata", "kw_only", "doc",
+    "_field_type"]),
+  "__init__": __pyDclFn("Field.__init__", "dataclasses", ["self"] + __pyDclFieldParams, 0, 10, 0, false, null, null) { sl ->
+    __pyDclFillField(sl[0], sl[1..])
     null
   },
   "__repr__": pyLibMethod("Field", "__repr__") { s, a ->
-    __dcRecursive(s) { ->
-      val parts = __dcFieldSlots.map { n -> n == "_field_type" ? "$n=${pyStr(pyGetAttr(s, n))}" : "$n=${pyRepr(pyGetAttr(s, n))}" }
-      "Field(" + parts.join(",") + ")"
+    __pyDclGuarded(s) { ->
+      val sb = StringBuilder("Field(")
+      for (i, n) in __pyDclFieldNames.withIndex() {
+        if (i > 0) { sb.append(",") }
+        sb.append(n).append("=").append(pyRepr(pyGetAttr(s, n)))
+      }
+      sb.append(")").toString()
     }
   },
+  // The default's own __set_name__, called with the class and name the Field was given.
   "__set_name__": pyLibMethod("Field", "__set_name__") { s, a ->
     val d = pyGetAttr(s, "default")
-    val func = pyTypeOf(d).lookup("__set_name__")
-    if (func !== pyUnbound and func != null) { pyCall3(func, d, a.pos[0], a.pos[1]) }
+    val hook = pyTypeOf(d).lookup("__set_name__")
+    if (hook !== pyUnbound and hook != null) { pyCall3(hook, d, a.pos[0], a.pos[1]) }
     null
   },
   "__class_getitem__": pyLibClassMethod("Field", "__class_getitem__") { cls, a -> PyGenericAlias(cls as PyType, a.pos[0]) }
 })
 
-internal lazy val __dcEmptyMetadata : any? = PyMappingProxy(PyDict())
-
-internal lazy val __dcParamsType : PyType = pyLibClass("_DataclassParams", "dataclasses", [], {
-  "__repr__": pyLibMethod("_DataclassParams", "__repr__") { s, a ->
-    "_DataclassParams(" + __dcParamNames.map { "$it=${pyRepr(pyGetAttr(s, it))}" }.join(",") + ")"
+// A Field's attributes from Field()'s nine arguments, in order.
+internal fun __pyDclFillField(f : any?, v : view List<any?>) {
+  pySetAttr(f, "name", null)
+  pySetAttr(f, "type", null)
+  for (i, n) in __pyDclFieldParams.withIndex() {
+    pySetAttr(f, n, n == "metadata" ? (v[i] == null ? __pyDclNoMetadata : pyCall1(__pyMappingProxyType, v[i])) : v[i])
   }
-})
-internal val __dcParamNames : frozen List<string> = ["init", "repr", "eq", "order", "unsafe_hash", "frozen", "match_args", "kw_only", "slots", "weakref_slot"].frozen()
-
-// reprlib.recursive_repr: "..." where an object's repr is asked for within itself.
-internal val __dcInRepr : List<any?> = []
-internal fun __dcRecursive(self : any?, body : () -> string) : string {
-  if (__dcInRepr.any { it === self }) { return "..." }
-  __dcInRepr.add(self)
-  try {
-    return body()
-  } finally {
-    __dcInRepr.removeAt(__dcInRepr.indexOfFirst { it === self })
-  }
+  pySetAttr(f, "_field_type", null)
 }
+
+internal fun __pyDclNewField(default : any?) : any? =>
+  pyCallV(__pyDclFieldType, [default, __pyDclMissing, true, true, null, true, null, __pyDclMissing, null], null)
 
 // field(*, default=MISSING, default_factory=MISSING, init=True, repr=True, hash=None, compare=True,
 // metadata=None, kw_only=MISSING, doc=None)
-internal fun __dcFieldOf(a : view PyArgs) : any? {
-  if (a.pos.isNotEmpty()) { throw pyTypeError("field() takes 0 positional arguments but ${a.pos.size} were given") }
-  a.only(["default", "default_factory", "init", "repr", "hash", "compare", "metadata", "kw_only", "doc"])
-  val default = a.get("default", __dcMissing)
-  val factory = a.get("default_factory", __dcMissing)
-  if (default !== __dcMissing and factory !== __dcMissing) { throw pyValueError("cannot specify both default and default_factory") }
-  return pyCallV(__dcFieldType, [default, factory, a.get("init", true), a.get("repr", true), a.get("hash", null), a.get("compare", true),
-    a.get("metadata", null), a.get("kw_only", __dcMissing), a.get("doc", null)], null)
+internal lazy val __pyDclFieldFn : PyFunction = __pyDclFn("field", "dataclasses", __pyDclFieldParams, 0, 0, 9, false, null,
+    { "default": __pyDclMissing, "default_factory": __pyDclMissing, "init": true, "repr": true, "hash": null, "compare": true,
+      "metadata": null, "kw_only": __pyDclMissing, "doc": null }) { sl ->
+  if (sl[0] !== __pyDclMissing and sl[1] !== __pyDclMissing) { throw pyValueError("cannot specify both default and default_factory") }
+  pyCallV(__pyDclFieldType, sl, null)
 }
 
-internal fun __dcA(f : any?, n : string) : any? => pyGetAttr(f, n)
-
-// _is_type: a string annotation naming ClassVar, InitVar or KW_ONLY, through the class's module.
-internal fun __dcIsTypeText(text : string, cls : view PyType, aModule : any?, test : (any?) -> bool) : bool {
-  var s = text.trimStart()
-  var i = 0
-  while (i < s.size and (s[i].isLetterOrDigit() or s[i] == '_')) { i += 1 }
-  if (i == 0) { return false }
-  var first = s[..<i]
-  var rest = s[i..].trimStart()
-  var moduleName : string? = null
-  var name = first
-  if (rest.startsWith(".")) {
-    rest = rest[1..].trimStart()
-    var j = 0
-    while (j < rest.size and (rest[j].isLetterOrDigit() or rest[j] == '_')) { j += 1 }
-    if (j == 0) { return false }
-    moduleName = first
-    name = rest[..<j]
+// "..." for an object whose repr is asked for while its repr is being made (reprlib.recursive_repr).
+internal val __pyDclInRepr : List<any?> = []
+internal fun __pyDclGuarded(self : any?, body : () -> string) : string {
+  for o in __pyDclInRepr { if (o === self) { return "..." } }
+  __pyDclInRepr.add(self)
+  try {
+    return body()
+  } finally {
+    var i = __pyDclInRepr.size - 1
+    while (i >= 0 and __pyDclInRepr[i] !== self) { i -= 1 }
+    if (i >= 0) { __pyDclInRepr.removeAt(i) }
   }
-  val module = __pyModuleNamed(pyGetAttrOr(cls, "__module__", null))
+}
+
+// ---- What a field is, read once ----
+
+// One field of a class as its decoration found it: what its Field said, then.
+internal class __PyDclField(val field : any?) {
+  val name : string = pyGetAttr(field, "name") as string
+  val type : any? = pyGetAttr(field, "type")
+  // 0 a field, 1 a ClassVar, 2 an InitVar
+  val kind : int = __pyDclKindOf(pyGetAttr(field, "_field_type"))
+  val default : any? = pyGetAttr(field, "default")
+  val factory : any? = pyGetAttr(field, "default_factory")
+  val init : bool = pyTruth(pyGetAttr(field, "init"))
+  val inRepr : bool = pyTruth(pyGetAttr(field, "repr"))
+  val compare : bool = pyTruth(pyGetAttr(field, "compare"))
+  // hash=None follows compare.
+  val hashed : bool = __pyDclHashed(pyGetAttr(field, "hash"), compare)
+  val kwOnly : bool = pyTruth(pyGetAttr(field, "kw_only"))
+  val doc : any? = pyGetAttr(field, "doc")
+  val hasDefault : bool get() => default !== __pyDclMissing or factory !== __pyDclMissing
+}
+
+internal fun __pyDclKindOf(k : any?) : int => k === __pyDclKindClassVar ? 1 : k === __pyDclKindInitVar ? 2 : 0
+internal fun __pyDclHashed(h : any?, compare : bool) : bool => h == null ? compare : pyTruth(h)
+
+// ---- The class's own fields ----
+
+// Whether annotation text such as "ClassVar[int]" or "typing.ClassVar" names what `test` takes:
+// its first word looked up in the class's module, or, where it is "m.word", in the module that m
+// there is where that is `module`.
+internal fun __pyDclTextNames(text : string, cls : view PyType, module : any?, test : (any?) -> bool) : bool {
   if (module == null) { return false }
-  var ns : any? = null
-  if (moduleName == null) { ns = module } else if ((module as PyModule).get(moduleName!!) === aModule) { ns = aModule }
-  if (ns == null) { return false }
+  fun word(s : string, from : int) : int {
+    var j = from
+    while (j < s.size and (s[j].isLetterOrDigit() or s[j] == '_')) { j += 1 }
+    return j
+  }
+  fun blanks(s : string, from : int) : int {
+    var j = from
+    while (j < s.size and s[j].isWhitespace()) { j += 1 }
+    return j
+  }
+  val a = blanks(text, 0)
+  val b = word(text, a)
+  if (b == a) { return false }
+  var prefix : string? = null
+  var name = text[a..<b]
+  val c = blanks(text, b)
+  if (c < text.size and text[c] == '.') {
+    val d = blanks(text, c + 1)
+    val e = word(text, d)
+    if (e == d) { return false }
+    prefix = name
+    name = text[d..<e]
+  }
+  val home = __pyModuleNamed(pyGetAttrOr(cls, "__module__", null))
+  if (home == null) { return false }
+  var ns : any? = home
+  if (prefix != null) {
+    if ((home as PyModule).get(prefix!!) !== module) { return false }
+    ns = module
+  }
   val v = __pyNsLookup(ns, name)
   return v !== pyUnbound and test(v)
 }
 
-internal fun __dcIsClassVar(t : any?) : bool {
+internal fun __pyDclIsClassVar(t : any?) : bool {
   val typing = pyModules.get("typing", null)
   if (typing == null) { return false }
   val cv = pyGetAttr(typing, "ClassVar")
   return t === cv or __tyGetOrigin(t) === cv
 }
-internal fun __dcIsInitVar(t : any?) : bool => t === __dcInitVarType or pyTypeOf(t) === __dcInitVarType
-internal fun __dcIsKwOnly(t : any?) : bool => t === __dcKwOnly
+internal fun __pyDclIsInitVar(t : any?) : bool => t === __pyDclInitVarType or pyTypeOf(t) === __pyDclInitVarType
+internal fun __pyDclIsKwOnly(t : any?) : bool => t === __pyDclKwOnly
 
-// _get_field
-internal fun __dcGetField(cls : view PyType, name : string, type : any?, defaultKwOnly : any?) : any? {
-  val default = pyGetAttrOr(cls, name, __dcMissing)
-  val f = pyIsInstance(default, __dcFieldType) ? default : pyCallV(__dcFieldType, [default, __dcMissing, true, true, null, true, null, __dcMissing, null], null)
+internal fun __pyDclNames(t : any?, cls : view PyType, module : any?, test : (any?) -> bool) : bool =>
+  test(t) or (t is string and __pyDclTextNames(t as string, cls, module, test))
+
+// The Field of one annotated name of the class: the one it was given, or one made around its
+// default; its kind found from its annotation, and the errors CPython gives for it.
+internal fun __pyDclOwnField(cls : PyType, name : string, type : any?, kwOnly : any?) : any? {
+  var default = pyGetAttrOr(cls, name, __pyDclMissing)
+  // A slot of a base class gives no default.
+  if (pyTypeOf(default) === __pyMemberDescriptorType) { default = __pyDclMissing }
+  val f = pyIsInstance(default, __pyDclFieldType) ? default : __pyDclNewField(default)
   pySetAttr(f, "name", name)
   pySetAttr(f, "type", type)
-  pySetAttr(f, "_field_type", __dcField)
-  if (__dcIsClassVar(type) or (type is string and __dcIsTypeText(type as string, cls, pyModules.get("typing", null), { __dcIsClassVar(it) }))) {
-    pySetAttr(f, "_field_type", __dcClassVar)
+  var kind = __pyDclKindField
+  if (__pyDclNames(type, cls, pyModules.get("typing", null), { __pyDclIsClassVar(it) })) {
+    kind = __pyDclKindClassVar
+  } else if (__pyDclNames(type, cls, pyModules.get("dataclasses", null), { __pyDclIsInitVar(it) })) {
+    kind = __pyDclKindInitVar
   }
-  if (__dcA(f, "_field_type") === __dcField) {
-    if (__dcIsInitVar(type) or (type is string and __dcIsTypeText(type as string, cls, pyModules.get("dataclasses", null), { __dcIsInitVar(it) }))) {
-      pySetAttr(f, "_field_type", __dcInitVarKind)
-    }
+  pySetAttr(f, "_field_type", kind)
+  if (kind !== __pyDclKindField and pyGetAttr(f, "default_factory") !== __pyDclMissing) {
+    throw pyTypeError("field $name cannot have a default factory")
   }
-  val kind = __dcA(f, "_field_type")
-  if (kind === __dcClassVar or kind === __dcInitVarKind) {
-    if (__dcA(f, "default_factory") !== __dcMissing) { throw pyTypeError("field $name cannot have a default factory") }
+  if (kind === __pyDclKindClassVar) {
+    if (pyGetAttr(f, "kw_only") !== __pyDclMissing) { throw pyTypeError("field $name is a ClassVar but specifies kw_only") }
+  } else if (pyGetAttr(f, "kw_only") === __pyDclMissing) {
+    pySetAttr(f, "kw_only", kwOnly)
   }
-  if (kind === __dcField or kind === __dcInitVarKind) {
-    if (__dcA(f, "kw_only") === __dcMissing) { pySetAttr(f, "kw_only", defaultKwOnly) }
-  } else if (__dcA(f, "kw_only") !== __dcMissing) {
-    throw pyTypeError("field $name is a ClassVar but specifies kw_only")
-  }
-  if (kind === __dcField) {
-    val d = __dcA(f, "default")
+  if (kind === __pyDclKindField) {
+    val d = pyGetAttr(f, "default")
+    // An unhashable default is taken to be one that can change, which every object would share.
     if (pyTypeOf(d).lookup("__hash__") == null) {
       throw pyValueError("mutable default ${pyRepr(pyTypeOf(d))} for field $name is not allowed: use default_factory")
     }
@@ -172,310 +245,474 @@ internal fun __dcGetField(cls : view PyType, name : string, type : any?, default
   return f
 }
 
-// ---- The methods made ----
+// ---- The methods a class is given ----
 
 // The __repr__ functions dataclass() made: pprint lays out a dataclass field by field only where
-// its __repr__ is one of these, as CPython's looks for __create_fn__ in its __wrapped__.
+// its __repr__ is one of these.
 val pyDataclassMadeReprs : List<any?> = []
 
-internal fun __dcSpec(cls : view PyType, name : string, params : view List<string>, positional : int, kwonly : int) : PySpec {
+internal fun __pyDclMethod(cls : view PyType, name : string, params : view List<string>, positional : int, kwonly : int) : PySpec {
   val module = pyGetAttrOr(cls, "__module__", "__main__")
   return PySpec(name, cls.qualname + "." + name, module is string ? module as string : "__main__", params, 0, positional, kwonly, false, false, 0, 0)
 }
 
-// object.__setattr__(self, name, value), past the class's own (frozen ones).
-internal fun __dcObjectSet(self : any?, name : string, v : any?) {
+// object.__setattr__(self, name, value), past any of the class's own.
+internal fun __pyDclObjectSet(self : any?, name : string, v : any?) {
   if (self is PyObject) { pyGenericSetAttr(self as PyObject, name, v) } else { pySetAttr(self, name, v) }
 }
 
-internal fun __dcInit(cls : view PyType, all : view List<any?>, std : view List<any?>, kwonly : view List<any?>, frozen : bool, postInit : bool, slots : bool) : PyFunction {
-  var seenDefault : any? = null
+internal fun __pyDclClassOf(x : any?) : any? => pyGetAttr(x, "__class__")
+
+// __init__: each field set in order, from its parameter, its factory or (in a slots class, where
+// no class attribute holds it) its default; then __post_init__ given the InitVars.
+internal fun __pyDclMakeInit(cls : PyType, allNames : view List<string>, fs : view List<__PyDclField>, frozen : bool, slots : bool,
+                             postInit : bool) : PyFunction {
+  val std = fs.filter { it.init and !it.kwOnly }
+  val kwo = fs.filter { it.init and it.kwOnly }
+  var lastDefault : string? = null
   for f in std {
-    if (pyTruth(__dcA(f, "init"))) {
-      if (!(__dcA(f, "default") === __dcMissing and __dcA(f, "default_factory") === __dcMissing)) { seenDefault = f }
-      else if (seenDefault != null) {
-        throw pyTypeError("non-default argument ${pyRepr(__dcA(f, "name"))} follows default argument ${pyRepr(__dcA(seenDefault, "name"))}")
-      }
+    if (f.hasDefault) {
+      lastDefault = f.name
+    } else if (lastDefault != null) {
+      throw pyTypeError("non-default argument ${pyRepr(f.name)} follows default argument ${pyRepr(lastDefault!!)}")
     }
   }
-  val names : List<string> = []
-  for f in all { names.add(__dcA(f, "name") as string) }
-  val selfName = names.any { it == "self" } ? "__dataclass_self__" : "self"
-  val params : List<string> = [selfName]
+  val params : List<string> = ["self" in allNames ? "__dataclass_self__" : "self"]
   val defaults : List<any?> = []
-  fun dflt(f : any?) : any? => __dcA(f, "default") !== __dcMissing ? __dcA(f, "default") : (__dcA(f, "default_factory") !== __dcMissing ? __dcFactory : pyUnbound)
+  val kwdefaults : Map<string, any?> = {:}
+  fun shown(f : __PyDclField) : any? => f.factory !== __pyDclMissing ? __pyDclFactory : f.default
   for f in std {
-    params.add(__dcA(f, "name") as string)
-    val d = dflt(f)
-    if (d !== pyUnbound) { defaults.add(d) }
+    params.add(f.name)
+    if (f.hasDefault) { defaults.add(shown(f)) }
   }
-  val kw : Map<string, any?> = {:}
-  for f in kwonly {
-    val n = __dcA(f, "name") as string
-    params.add(n)
-    val d = dflt(f)
-    if (d !== pyUnbound) { kw[n] = d }
+  for f in kwo {
+    params.add(f.name)
+    if (f.hasDefault) { kwdefaults[f.name] = shown(f) }
   }
-  val spec = __dcSpec(cls, "__init__", params, std.size + 1, kwonly.size)
-  val initFields = std + kwonly
+  // What each set field takes: 1 its parameter, 2 its parameter or its factory where none was
+  // given, 3 its factory, 4 its default.
+  val names : List<string> = []
+  val how : List<int> = []
+  val at : List<int> = []
+  val from : List<any?> = []
+  // The InitVars' parameters, for __post_init__; -1 for one with init=False, which no parameter holds
+  // (CPython then fails to find its name).
+  val initVars : List<int> = []
+  val initVarNames : List<string> = []
+  for f in fs {
+    val slot = params.indexOf(f.name)
+    if (f.kind == 2) {
+      initVars.add(f.init ? slot : -1)
+      initVarNames.add(f.name)
+      continue
+    }
+    var h = 0
+    if (f.factory !== __pyDclMissing) { h = f.init ? 2 : 3 } else if (f.init) { h = 1 } else if (slots and f.default !== __pyDclMissing) { h = 4 }
+    if (h == 0) { continue }
+    names.add(f.name)
+    how.add(h)
+    at.add(slot)
+    from.add(h == 4 ? f.default : f.factory)
+  }
+  val count = names.size
   val fn = PyFunctionN({ sl ->
     val self = sl[0]
-    val given : Map<string, any?> = {:}
-    for (i, f) in initFields.withIndex() { given[__dcA(f, "name") as string] = sl[i + 1] }
-    val initVars : List<any?> = []
-    for f in all {
-      val n = __dcA(f, "name") as string
-      val factory = __dcA(f, "default_factory")
-      val isInit = pyTruth(__dcA(f, "init"))
-      var value : any? = pyUnbound
-      if (factory !== __dcMissing) {
-        value = isInit ? (given[n] === __dcFactory ? pyCall0(factory) : given[n]) : pyCall0(factory)
-      } else if (isInit) {
-        value = given[n]
-      } else if (slots and __dcA(f, "default") !== __dcMissing) {
-        value = __dcA(f, "default")
+    for i in 0..<count {
+      var v : any? = null
+      when (how[i]) {
+        1 -> v = sl[at[i]]
+        2 -> {
+          v = sl[at[i]]
+          if (v === __pyDclFactory) { v = pyCall0(from[i]) }
+        }
+        3 -> v = pyCall0(from[i])
+        else -> v = from[i]
       }
-      if (__dcA(f, "_field_type") === __dcInitVarKind) {
-        initVars.add(given[n, default = null])
-        continue
-      }
-      if (value === pyUnbound) { continue }
-      if (frozen) { __dcObjectSet(self, n, value) } else { pySetAttr(self, n, value) }
+      if (frozen) { __pyDclObjectSet(self, names[i], v) } else { pySetAttr(self, names[i], v) }
     }
-    if (postInit) { pyCallV(pyGetAttr(self, "__post_init__"), initVars, null) }
+    if (postInit) {
+      val post = pyGetAttr(self, "__post_init__")
+      val given : List<any?> = []
+      for (k, j) in initVars.withIndex() {
+        if (j < 0) { throw pyError(pyNameErrorType, "name '${initVarNames[k]}' is not defined") }
+        given.add(sl[j])
+      }
+      pyCallV(post, given, null)
+    }
     null
-  }, spec, defaults.isEmpty() ? null : defaults, kw.isEmpty() ? null : kw)
+  }, __pyDclMethod(cls, "__init__", params, std.size + 1, kwo.size), defaults.isEmpty() ? null : defaults, kwdefaults.isEmpty() ? null : kwdefaults)
+  val ann = PyDict()
+  for f in fs { if (f.init) { ann.set(f.name, f.type) } }
+  ann.set("return", null)
+  fn.annotations = ann
   return fn
 }
 
-internal fun __dcValues(self : any?, fs : view List<any?>) : PyTuple => PyTuple(fs.map { pyGetAttr(self, __dcA(it, "name") as string) })
-
-// The class's own __setattr__ or __delattr__ after `cls` in its mro (super(cls, self)).
-internal fun __dcSuperAttr(cls : view PyType, self : any?, name : string, set : bool, v : any?) {
-  val mro = pyTypeOf(self).mro
-  val start = mro.indexOfFirst { it === cls }
-  for t in mro[(start + 1)..] {
-    val m = t.dict[set ? "__setattr__" : "__delattr__", default = pyUnbound]
-    if (m !== pyUnbound and !(m is PyMethodDescriptor)) {
-      if (set) { pyCall3(m, self, name, v) } else { pyCall2(m, self, name) }
-      return
+internal fun __pyDclMakeRepr(cls : PyType, fs : view List<__PyDclField>) : PyFunction {
+  val names : List<string> = []
+  for f in fs { if (f.inRepr) { names.add(f.name) } }
+  val fn = PyFunction1({ self ->
+    __pyDclGuarded(self) { ->
+      val c = __pyDclClassOf(self)
+      val sb = StringBuilder(c is PyType ? (c as PyType).qualname : pyStr(pyGetAttr(c, "__qualname__")))
+      sb.append("(")
+      for (i, n) in names.withIndex() {
+        if (i > 0) { sb.append(", ") }
+        sb.append(n).append("=").append(pyRepr(pyGetAttr(self, n)))
+      }
+      sb.append(")").toString()
     }
+  }, __pyDclMethod(cls, "__repr__", ["self"], 1, 0), null, null)
+  pyDataclassMadeReprs.add(fn)
+  return fn
+}
+
+// __eq__: the same object, or one of the same class whose compared fields are equal one by one
+// (the first answer that is not true is the result).
+internal fun __pyDclMakeEq(cls : PyType, fs : view List<__PyDclField>) : PyFunction {
+  val names : List<string> = []
+  for f in fs { if (f.compare) { names.add(f.name) } }
+  return PyFunction2({ self, other ->
+    if (self === other) { return@PyFunction2 true }
+    if (__pyDclClassOf(other) !== __pyDclClassOf(self)) { return@PyFunction2 pyNotImplemented }
+    var r : any? = true
+    for n in names {
+      r = pyEq(pyGetAttr(self, n), pyGetAttr(other, n))
+      if (!pyTruth(r)) { break }
+    }
+    r
+  }, __pyDclMethod(cls, "__eq__", ["self", "other"], 2, 0), null, null)
+}
+
+// __lt__, __le__, __gt__, __ge__ (op 0 to 3): the compared fields as tuples compare, all read
+// first, then compared at the first pair that is not the same object and not equal.
+internal fun __pyDclMakeOrder(cls : PyType, fs : view List<__PyDclField>, name : string, op : int) : PyFunction {
+  val names : List<string> = []
+  for f in fs { if (f.compare) { names.add(f.name) } }
+  return PyFunction2({ self, other ->
+    if (__pyDclClassOf(other) !== __pyDclClassOf(self)) { return@PyFunction2 pyNotImplemented }
+    val x : List<any?> = []
+    for n in names { x.add(pyGetAttr(self, n)) }
+    val y : List<any?> = []
+    for n in names { y.add(pyGetAttr(other, n)) }
+    for i in 0..<x.size {
+      val a = x[i]
+      val b = y[i]
+      if (a === b or pyEqB(a, b)) { continue }
+      return@PyFunction2 when (op) {
+        0 -> pyLt(a, b)
+        1 -> pyLe(a, b)
+        2 -> pyGt(a, b)
+        else -> pyGe(a, b)
+      }
+    }
+    op == 1 or op == 3
+  }, __pyDclMethod(cls, name, ["self", "other"], 2, 0), null, null)
+}
+
+internal fun __pyDclMakeHash(cls : PyType, fs : view List<__PyDclField>) : PyFunction {
+  val names : List<string> = []
+  for f in fs { if (f.hashed) { names.add(f.name) } }
+  return PyFunction1({ self ->
+    val values : List<any?> = []
+    for n in names { values.add(pyGetAttr(self, n)) }
+    pyHash(PyTuple(values))
+  }, __pyDclMethod(cls, "__hash__", ["self"], 1, 0), null, null)
+}
+
+// super(owner, self).__setattr__(name, v), or __delattr__ where v is pyUnbound.
+internal fun __pyDclPassOn(owner : PyType, self : any?, name : any?, v : any?) {
+  val t = pyTypeOf(self)
+  if (!t.isSubtype(owner)) {
+    throw pyTypeError("super(type, obj): obj (instance of ${t.name}) is not an instance or subtype of type (${owner.name}).")
   }
-  if (set) { __dcObjectSet(self, name, v) } else if (self is PyObject) { pyGenericDelAttr(self as PyObject, name) } else { pyDelAttr(self, name) }
+  val sup = PySuper(owner, self)
+  if (v === pyUnbound) { pyCall1(sup.find("__delattr__"), name) } else { pyCall2(sup.find("__setattr__"), name, v) }
 }
 
-internal fun __dcFrozenRaise(what : string, name : any?) : PyError {
-  val e = pyCall1(__dcFrozenError, "cannot $what field ${pyRepr(name)}")
-  return pyRaise(e)
+internal fun __pyDclFrozen(what : string, name : any?) : PyError => pyRaise(pyCall1(__pyDclFrozenErrorType, "cannot $what field ${pyRepr(name)}"))
+
+// A frozen class's __setattr__ and __delattr__: refused for its fields, and for any name on an
+// object of the class itself; passed on for its subclasses' other names.
+internal fun __pyDclMakeFrozen(cls : PyType, fs : view List<__PyDclField>) : List<any?> {
+  val names : List<any?> = []
+  for f in fs { names.add(f.name) }
+  fun refused(self : any?, name : any?) : bool {
+    if (pyTypeOf(self) === cls) { return true }
+    for n in names { if (n === name or pyEqB(n, name)) { return true } }
+    return false
+  }
+  val set = PyFunction3({ self, name, value ->
+    if (refused(self, name)) { throw __pyDclFrozen("assign to", name) }
+    __pyDclPassOn(cls, self, name, value)
+    null
+  }, __pyDclMethod(cls, "__setattr__", ["self", "name", "value"], 3, 0), null, null)
+  val del = PyFunction2({ self, name ->
+    if (refused(self, name)) { throw __pyDclFrozen("delete", name) }
+    __pyDclPassOn(cls, self, name, pyUnbound)
+    null
+  }, __pyDclMethod(cls, "__delattr__", ["self", "name"], 2, 0), null, null)
+  return [set, del]
 }
 
-// ---- _process_class ----
+// ---- dataclass() ----
 
-internal fun __dcHas(cls : view PyType, name : string) : bool => name in cls.dict.keys
+internal val __pyDclFlagNames : frozen List<string> = ["init", "repr", "eq", "order", "unsafe_hash", "frozen", "match_args", "kw_only",
+  "slots", "weakref_slot"].frozen()
 
-internal fun __dcProcess(cls0 : PyType, init : bool, repr : bool, eq : bool, order : bool, unsafeHash : bool, frozen : bool, matchArgs : bool,
-                         kwOnly0 : bool, slots : bool, weakrefSlot : bool) : any? {
-  var cls = cls0
+// _DataclassParams: the decorator's arguments as they were given.
+internal lazy val __pyDclParamsType : PyType = pyLibClass("_DataclassParams", "dataclasses", [], {
+  "__slots__": PyTuple(pyListOfAny(__pyDclFlagNames).toList()),
+  "__init__": __pyDclFn("_DataclassParams.__init__", "dataclasses", ["self"] + __pyDclFlagNames, 0, 11, 0, false, null, null) { sl ->
+    for (i, n) in __pyDclFlagNames.withIndex() { pySetAttr(sl[0], n, sl[i + 1]) }
+    null
+  },
+  "__repr__": pyLibMethod("_DataclassParams", "__repr__") { s, a ->
+    val sb = StringBuilder("_DataclassParams(")
+    for (i, n) in __pyDclFlagNames.withIndex() {
+      if (i > 0) { sb.append(",") }
+      sb.append(n).append("=").append(pyRepr(pyGetAttr(s, n)))
+    }
+    sb.append(")").toString()
+  }
+})
+
+// The class made a dataclass, `flags` the decorator's ten arguments in __pyDclFlagNames's order.
+internal fun __pyDclProcess(target : any?, flags : view List<any?>) : any? {
+  val init = pyTruth(flags[0])
+  val repr = pyTruth(flags[1])
+  val eq = pyTruth(flags[2])
+  val order = pyTruth(flags[3])
+  val unsafeHash = pyTruth(flags[4])
+  val frozen = pyTruth(flags[5])
+  val matchArgs = pyTruth(flags[6])
+  val slots = pyTruth(flags[8])
+  val weakrefSlot = pyTruth(flags[9])
+  // What CPython asks of the class first: its module, then it keeps the arguments on it.
+  pyGetAttr(target, "__module__")
+  pySetAttr(target, "__dataclass_params__", pyCallV(__pyDclParamsType, flags, null))
+  if (!(target is PyType)) {
+    pyGetAttr(target, "__mro__")
+    throw pyTypeError("dataclass() should be called on a class")
+  }
+  val cls = target as PyType
+
+  // The fields of the dataclasses above it, from the farthest down.
   val fields = PyDict()
-  val params = pyCall0(__dcParamsType)
-  val pvals = [init, repr, eq, order, unsafeHash, frozen, matchArgs, kwOnly0, slots, weakrefSlot]
-  for (i, n) in __dcParamNames.withIndex() { pySetAttr(params, n, pvals[i]) }
-  pyTypeSetAttr(cls, "__dataclass_params__", params)
-  var anyFrozenBase = false
-  var allFrozenBases : bool? = null
-  var hasDataclassBases = false
+  var dataclassBases = false
+  var anyFrozen = false
+  var allFrozen = true
   val mro = cls.mro
   var i = mro.size - 1
   while (i >= 1) {
     val b = mro[i]
     i -= 1
-    val bf = pyGetAttrOr(b, "__dataclass_fields__", null)
-    if (bf != null) {
-      hasDataclassBases = true
-      for f in pyIterable(pyCallM0(bf, "values")) { fields.set(__dcA(f, "name"), f) }
-      if (allFrozenBases == null) { allFrozenBases = true }
-      val cf = pyTruth(pyGetAttr(pyGetAttr(b, "__dataclass_params__"), "frozen"))
-      allFrozenBases = allFrozenBases!! and cf
-      anyFrozenBase = anyFrozenBase or cf
-    }
+    val inherited = pyGetAttrOr(b, "__dataclass_fields__", null)
+    if (inherited == null) { continue }
+    dataclassBases = true
+    for f in pyIterable(pyCallM0(inherited, "values")) { fields.set(pyGetAttr(f, "name"), f) }
+    val bf = pyTruth(pyGetAttr(pyGetAttr(b, "__dataclass_params__"), "frozen"))
+    anyFrozen = anyFrozen or bf
+    allFrozen = allFrozen and bf
   }
+
+  // Its own, in the order they are annotated; those after a KW_ONLY pseudo-field keyword-only.
   val ann = pyGetAnnotations(cls, null, null, false, 3) as PyDict
-  val clsFields : List<any?> = []
-  var kwSeen = false
-  var kwOnly : any? = kwOnly0
+  val dcModule = pyModules.get("dataclasses", null)
+  val own : List<any?> = []
+  var kwOnly : any? = flags[7]
+  var kwOnlySeen = false
   for name in ann.keyList() {
     val type = ann.get(name, null)
-    if (__dcIsKwOnly(type) or (type is string and __dcIsTypeText(type as string, cls, pyModules.get("dataclasses", null), { __dcIsKwOnly(it) }))) {
-      if (kwSeen) { throw pyTypeError("${pyRepr(name)} is KW_ONLY, but KW_ONLY has already been specified") }
-      kwSeen = true
+    if (__pyDclNames(type, cls, dcModule, { __pyDclIsKwOnly(it) })) {
+      if (kwOnlySeen) { throw pyTypeError("${pyRepr(name)} is KW_ONLY, but KW_ONLY has already been specified") }
+      kwOnlySeen = true
       kwOnly = true
-    } else {
-      clsFields.add(__dcGetField(cls, name as string, type, kwOnly))
+      continue
     }
+    own.add(__pyDclOwnField(cls, name as string, type, kwOnly))
   }
-  for f in clsFields {
-    val n = __dcA(f, "name") as string
+  // Each own field in the map, and its class attribute its default (none where it has none).
+  for f in own {
+    val n = pyGetAttr(f, "name") as string
     fields.set(n, f)
-    if (pyIsInstance(pyGetAttrOr(cls, n, null), __dcFieldType)) {
-      if (__dcA(f, "default") === __dcMissing) { pyTypeDelAttr(cls, n) } else { pyTypeSetAttr(cls, n, __dcA(f, "default")) }
+    if (pyIsInstance(pyGetAttrOr(cls, n, null), __pyDclFieldType)) {
+      val d = pyGetAttr(f, "default")
+      if (d === __pyDclMissing) { pyDelAttr(cls, n) } else { pySetAttr(cls, n, d) }
     }
   }
-  for (k, v) in cls.dict.toMap() {
-    if (pyIsInstance(v, __dcFieldType) and !ann.has(k)) { throw pyTypeError("${pyRepr(k)} is a field but has no type annotation") }
+  for k in cls.dict.keys.toList() {
+    if (pyIsInstance(cls.dict[k, default = null], __pyDclFieldType) and !ann.has(k)) {
+      throw pyTypeError("${pyRepr(k)} is a field but has no type annotation")
+    }
   }
-  if (hasDataclassBases) {
-    if (anyFrozenBase and !frozen) { throw pyTypeError("cannot inherit non-frozen dataclass from a frozen one") }
-    if (allFrozenBases == false and frozen) { throw pyTypeError("cannot inherit frozen dataclass from a non-frozen one") }
+  if (dataclassBases) {
+    if (anyFrozen and !frozen) { throw pyTypeError("cannot inherit non-frozen dataclass from a frozen one") }
+    if (!allFrozen and frozen) { throw pyTypeError("cannot inherit frozen dataclass from a non-frozen one") }
   }
-  pyTypeSetAttr(cls, "__dataclass_fields__", fields)
-  val classHash = cls.dict["__hash__", default = __dcMissing]
-  val hasExplicitHash = !(classHash === __dcMissing or (classHash == null and __dcHas(cls, "__eq__")))
+  pySetAttr(cls, "__dataclass_fields__", fields)
+
+  // A __hash__ of the class's own counts as one it chose, unless it is the None that a class
+  // defining __eq__ is given.
+  val ownHash = cls.dict["__hash__", default = pyUnbound]
+  val chosenHash = ownHash !== pyUnbound and !(ownHash == null and "__eq__" in cls.dict.keys)
   if (order and !eq) { throw pyValueError("eq must be true if order is true") }
-  val all = fields.valueList().filter { __dcA(it, "_field_type") === __dcField or __dcA(it, "_field_type") === __dcInitVarKind }
-  val std = all.filter { pyTruth(__dcA(it, "init")) and !pyTruth(__dcA(it, "kw_only")) }
-  val kwonlyFields = all.filter { pyTruth(__dcA(it, "init")) and pyTruth(__dcA(it, "kw_only")) }
-  // The methods to give it, by name, with what CPython says where one is there already.
-  val made : List<Triple<string, any?, string?>> = []
+
+  val everyName : List<string> = []
+  val made : List<__PyDclField> = []
+  for f in fields.valueList() {
+    val r = __PyDclField(f)
+    everyName.add(r.name)
+    made.add(r)
+  }
+  val initFields = made.filter { it.kind != 1 }
+  val plain = made.filter { it.kind == 0 }
+
+  // The methods to give it, each with what is done where the class has its own: 0 kept,
+  // 1 refused (an order method), 2 refused (a frozen one), 3 set over it (__hash__).
+  val methods : List<Triple<string, any?, int>> = []
   if (init) {
-    val hasPostInit = pyTruth(pyHasAttr(cls, "__post_init__"))
-    made.add(Triple("__init__", __dcInit(cls, all, std, kwonlyFields, frozen, hasPostInit, slots), null))
+    methods.add(Triple("__init__", __pyDclMakeInit(cls, everyName, initFields, frozen, slots, pyTruth(pyHasAttr(cls, "__post_init__"))), 0))
   }
-  if (!__dcHas(cls, "__replace__")) { cls.dict["__replace__"] = __dcReplaceMethod }
-  val fieldList = fields.valueList().filter { __dcA(it, "_field_type") === __dcField }
-  if (repr) {
-    val flds = fieldList.filter { pyTruth(__dcA(it, "repr")) }
-    val reprFn = PyFunction1({ self ->
-      __dcRecursive(self) { ->
-        pyStr(pyGetAttr(pyGetAttr(self, "__class__"), "__qualname__")) + "(" +
-          flds.map { "${__dcA(it, "name")}=${pyRepr(pyGetAttr(self, __dcA(it, "name") as string))}" }.join(", ") + ")"
-      }
-    }, __dcSpec(cls, "__repr__", ["self"], 1, 0), null, null)
-    pyDataclassMadeReprs.add(reprFn)
-    made.add(Triple("__repr__", reprFn, null))
-  }
-  if (eq) {
-    val cmp = fieldList.filter { pyTruth(__dcA(it, "compare")) }
-    made.add(Triple("__eq__", PyFunction2({ self, other ->
-      if (self === other) { true } else if (pyGetAttr(other, "__class__") === pyGetAttr(self, "__class__")) {
-        var r : any? = true
-        for f in cmp {
-          val n = __dcA(f, "name") as string
-          r = pyEq(pyGetAttr(self, n), pyGetAttr(other, n))
-          if (!pyTruth(r)) { break }
-        }
-        r
-      } else { pyNotImplemented }
-    }, __dcSpec(cls, "__eq__", ["self", "other"], 2, 0), null, null), null))
-  }
+  if (!("__replace__" in cls.dict.keys)) { pySetAttr(cls, "__replace__", __pyDclReplaceMethod) }
+  if (repr) { methods.add(Triple("__repr__", __pyDclMakeRepr(cls, plain), 0)) }
+  if (eq) { methods.add(Triple("__eq__", __pyDclMakeEq(cls, plain), 0)) }
   if (order) {
-    val flds = fieldList.filter { pyTruth(__dcA(it, "compare")) }
-    for (name, op) in [Pair("__lt__", 2), Pair("__le__", 3), Pair("__gt__", 4), Pair("__ge__", 5)] {
-      made.add(Triple(name, PyFunction2({ self, other ->
-        if (pyGetAttr(other, "__class__") === pyGetAttr(self, "__class__")) {
-          val x = __dcValues(self, flds)
-          val y = __dcValues(other, flds)
-          when (op) {
-            2 -> pyLt(x, y)
-            3 -> pyLe(x, y)
-            4 -> pyGt(x, y)
-            else -> pyGe(x, y)
-          }
-        } else { pyNotImplemented }
-      }, __dcSpec(cls, name, ["self", "other"], 2, 0), null, null), "Consider using functools.total_ordering"))
-    }
+    for (k, n) in ["__lt__", "__le__", "__gt__", "__ge__"].withIndex() { methods.add(Triple(n, __pyDclMakeOrder(cls, plain, n, k), 1)) }
   }
   if (frozen) {
-    val names = fieldList.map { __dcA(it, "name") }
-    val owner = cls
-    made.add(Triple("__setattr__", PyFunction3({ self, name, value ->
-      if (pyTypeOf(self) === owner or names.any { pyEqB(it, name) }) { throw __dcFrozenRaise("assign to", name) }
-      __dcSuperAttr(owner, self, name as string, true, value)
-      null
-    }, __dcSpec(cls, "__setattr__", ["self", "name", "value"], 3, 0), null, null), ""))
-    made.add(Triple("__delattr__", PyFunction2({ self, name ->
-      if (pyTypeOf(self) === owner or names.any { pyEqB(it, name) }) { throw __dcFrozenRaise("delete", name) }
-      __dcSuperAttr(owner, self, name as string, false, null)
-      null
-    }, __dcSpec(cls, "__delattr__", ["self", "name"], 2, 0), null, null), ""))
+    val pair = __pyDclMakeFrozen(cls, plain)
+    methods.add(Triple("__setattr__", pair[0], 2))
+    methods.add(Triple("__delattr__", pair[1], 2))
   }
-  // __hash__, by CPython's table: (unsafe_hash, eq, frozen, has explicit hash).
-  val action = __dcHashAction(unsafeHash, eq, frozen, hasExplicitHash)
-  if (action == 3) { throw pyTypeError("Cannot overwrite attribute __hash__ in class ${cls.name}") }
-  if (action == 1) { cls.dict["__hash__"] = null }
-  if (action == 2) {
-    val flds = fieldList.filter { val h = __dcA(it, "hash"); h == null ? pyTruth(__dcA(it, "compare")) : pyTruth(h) }
-    cls.dict["__hash__"] = PyFunction1({ self -> pyHash(__dcValues(self, flds)) }, __dcSpec(cls, "__hash__", ["self"], 1, 0), null, null)
+
+  // __hash__: made where asked for, or where the class is compared by value and frozen; None
+  // where it is compared by value and can change; else left as it is. Where it is decided,
+  // CPython sets it to None at once, then None again or, with the methods, the one made.
+  var makeHash = false
+  var unchanged = false
+  if (unsafeHash) {
+    if (chosenHash) { throw pyTypeError("Cannot overwrite attribute __hash__ in class ${cls.name}") }
+    makeHash = true
+  } else if (eq and !chosenHash) {
+    makeHash = frozen
+  } else {
+    unchanged = true
   }
-  for (name, fn, overwrite) in made {
-    if (__dcHas(cls, name)) {
-      if (overwrite != null) {
-        var msg = "Cannot overwrite attribute $name in class ${cls.name}"
-        if (overwrite!!.isNotEmpty()) { msg += ". $overwrite" }
-        throw pyTypeError(msg)
-      }
-    } else {
-      cls.dict[name] = fn
+  if (!unchanged) {
+    pySetAttr(cls, "__hash__", null)
+    if (makeHash) { methods.add(Triple("__hash__", __pyDclMakeHash(cls, plain), 3)) } else { pySetAttr(cls, "__hash__", null) }
+  }
+
+  for (name, fn, policy) in methods {
+    if (policy != 3 and name in cls.dict.keys) {
+      if (policy == 1) { throw pyTypeError("Cannot overwrite attribute $name in class ${cls.name} Consider using functools.total_ordering") }
+      if (policy == 2) { throw pyTypeError("Cannot overwrite attribute $name in class ${cls.name}") }
+      continue
     }
+    pySetAttr(cls, name, fn)
   }
-  pyTypeChanged()
-  if (!pyTruth(pyGetAttr(cls, "__doc__"))) {
-    cls.dict["__doc__"] = cls.name + __dcSignature(std, kwonlyFields)
+
+  if (!pyTruth(pyGetAttrOr(cls, "__doc__", null))) {
+    val sig = __pyDclSignatureOf(cls)
+    pySetAttr(cls, "__doc__", cls.name + (sig == null ? "" : sig!!.replace(" -> None", "")))
   }
-  if (matchArgs and !__dcHas(cls, "__match_args__")) { cls.dict["__match_args__"] = PyTuple(std.map { __dcA(it, "name") }) }
+  if (matchArgs and !("__match_args__" in cls.dict.keys)) {
+    val names : List<any?> = []
+    for f in initFields { if (f.init and !f.kwOnly) { names.add(f.name) } }
+    pySetAttr(cls, "__match_args__", PyTuple(names))
+  }
   if (weakrefSlot and !slots) { throw pyTypeError("weakref_slot is True but slots is False") }
-  if (slots) { cls = __dcAddSlots(cls, frozen) }
-  __pyUpdateAbstractMethods(cls)
-  pyTypeChanged()
-  return cls
+  var result = cls
+  if (slots) { result = __pyDclWithSlots(cls, plain, frozen, weakrefSlot) }
+  __pyUpdateAbstractMethods(result)
+  return result
 }
 
-// 0 nothing, 1 __hash__ None, 2 a __hash__ of the fields, 3 an error (_hash_action).
-internal fun __dcHashAction(unsafe : bool, eq : bool, frozen : bool, explicit : bool) : int {
-  if (!unsafe) {
-    if (!eq) { return 0 }
-    if (!frozen) { return explicit ? 0 : 1 }
-    return explicit ? 0 : 2
+// ---- The class's signature, for its __doc__ ----
+
+// The signature its objects are made with, as inspect writes it: of the first __new__ or __init__
+// written in Python up its MRO (__new__ first in one class), without its first parameter; "()"
+// where there is none above object; null where a builtin class makes them.
+internal fun __pyDclSignatureOf(cls : PyType) : string? {
+  for c in cls.mro {
+    if (c === pyObjectType) { return "()" }
+    val d = c.dict
+    var found : any? = d["__new__", default = pyUnbound]
+    if (found is PyStaticMethod) { found = (found as PyStaticMethod).function }
+    if (!(found is PyFunction)) { found = d["__init__", default = pyUnbound] }
+    if (found is PyFunction) { return __pyDclSignatureText(found as PyFunction) }
+    if (found !== pyUnbound and !(found is PyBuiltin) and !(found is PyMethodDescriptor)) { return null }
+    if (c.builtin) { return null }
   }
-  return explicit ? 3 : 2
+  return "()"
 }
 
-// The class's signature as inspect writes it: (x: int, y: int = 0, *, z=3).
-internal fun __dcSignature(std : view List<any?>, kwonly : view List<any?>) : string {
-  fun param(f : any?) : string {
-    val name = __dcA(f, "name") as string
-    val t = __dcA(f, "type")
-    var s = name + ": " + __dcFormatAnnotation(t)
-    val d = __dcA(f, "default")
-    val fac = __dcA(f, "default_factory")
-    if (d !== __dcMissing) { s += " = " + pyRepr(d) } else if (fac !== __dcMissing) { s += " = <factory>" }
-    return s
+// A function's parameters after its first, with their annotations and defaults: (a: int, /, b=1,
+// *args, c, **kw) -> int.
+internal fun __pyDclSignatureText(fn : PyFunction) : string {
+  val sp = fn.spec
+  val annotations = pyGetAttrOr(fn, "__annotations__", null)
+  fun annotated(name : string) : string {
+    if (annotations is PyDict and (annotations as PyDict).has(name)) {
+      return name + ": " + __pyDclAnnotationText((annotations as PyDict).get(name, null))
+    }
+    return name
   }
-  val parts : List<string> = std.map { param(it) }.toList()
-  if (kwonly.isNotEmpty()) {
+  fun param(name : string, hasDefault : bool, default : any?) : string {
+    val head = annotated(name)
+    if (!hasDefault) { return head }
+    return head + (head.size > name.size ? " = " : "=") + pyRepr(default)
+  }
+  val parts : List<string> = []
+  val defaults = fn.defaults
+  val ndef = defaults == null ? 0 : defaults!!.size
+  for i in 1..<sp.positional {
+    val d = i - (sp.positional - ndef)
+    parts.add(param(sp.params[i], d >= 0, d >= 0 ? defaults!![d] : null))
+    if (i == sp.posonly - 1) { parts.add("/") }
+  }
+  var at = sp.positional
+  if (sp.hasVarargs) {
+    parts.add("*" + annotated(sp.params[at]))
+    at += 1
+  } else if (sp.kwonly > 0) {
     parts.add("*")
-    parts.addAll(kwonly.map { param(it) })
   }
-  return "(" + parts.join(", ") + ")"
+  val kwd = fn.kwdefaults
+  for j in 0..<sp.kwonly {
+    val n = sp.params[at + j]
+    val has = kwd != null and n in kwd!!.keys
+    parts.add(param(n, has, has ? kwd!![n] : null))
+  }
+  at += sp.kwonly
+  if (sp.hasKwargs) { parts.add("**" + annotated(sp.params[at])) }
+  var text = "(" + parts.join(", ") + ")"
+  if (annotations is PyDict and (annotations as PyDict).has("return")) {
+    text += " -> " + __pyDclAnnotationText((annotations as PyDict).get("return", null))
+  }
+  return text
 }
 
-// inspect.formatannotation
-internal fun __dcFormatAnnotation(t : any?) : string {
-  if (pyGetAttrOr(t, "__module__", null) == "typing") {
-    // Each dotted word's typing. dropped.
+// An annotation as inspect shows it: typing's objects by their repr without "typing.", a class
+// by its name (with its module where that is not builtins), a forward reference by its text,
+// anything else by its repr.
+internal fun __pyDclAnnotationText(t : any?) : string {
+  if (t is PyUnion or pyGetAttrOr(t, "__module__", null) == "typing") {
     val r = pyRepr(t)
     val sb = StringBuilder()
     var i = 0
     while (i < r.size) {
-      if (r[i].isLetterOrDigit() or r[i] == '_' or r[i] == '.') {
-        var j = i
-        while (j < r.size and (r[j].isLetterOrDigit() or r[j] == '_' or r[j] == '.')) { j += 1 }
-        val w = r[i..<j]
-        sb.append(w.startsWith("typing.") ? w[7..] : w)
-        i = j
-      } else {
+      if (!(r[i].isLetterOrDigit() or r[i] == '_' or r[i] == '.')) {
         sb.append(r[i])
         i += 1
+        continue
       }
+      var j = i
+      while (j < r.size and (r[j].isLetterOrDigit() or r[j] == '_' or r[j] == '.')) { j += 1 }
+      val w = r[i..<j]
+      sb.append(w.startsWith("typing.") ? w[7..] : w)
+      i = j
     }
     return sb.toString()
   }
@@ -488,256 +725,380 @@ internal fun __dcFormatAnnotation(t : any?) : string {
   return pyRepr(t)
 }
 
-internal fun __dcAddSlots(cls : view PyType, frozen : bool) : PyType {
-  if (__dcHas(cls, "__slots__")) { throw pyTypeError("${cls.name} already specifies __slots__") }
+// ---- slots=True ----
+
+// The slot names a class above gives its subclasses: its __slots__'s, or, for a class written
+// without them, __weakref__ and __dict__.
+internal fun __pyDclSlotsOf(b : PyType, into : List<string>) {
+  val s = b.dict["__slots__", default = pyUnbound]
+  if (s === pyUnbound) {
+    if (!b.builtin) {
+      into.add("__weakref__")
+      into.add("__dict__")
+    }
+    return
+  }
+  if (s is string) {
+    into.add(s as string)
+    return
+  }
+  for x in pyIterable(s) { into.add(pyStr(x)) }
+}
+
+// The class made again with __slots__ for its fields (a dict of their docs where any has one),
+// past those its bases have; __weakref__ too where asked for and not had. Its methods' __class__
+// is the new class; a frozen one can be pickled by its fields' values.
+internal fun __pyDclWithSlots(cls : PyType, fs : view List<__PyDclField>, frozen : bool, weakrefSlot : bool) : PyType {
+  if ("__slots__" in cls.dict.keys) { throw pyTypeError("${cls.name} already specifies __slots__") }
+  val inherited : List<string> = []
+  for b in cls.mro[1..<(cls.mro.size - 1)] { __pyDclSlotsOf(b, inherited) }
+  val names : List<string> = []
+  var documented = false
+  for f in fs {
+    if (f.doc != null) { documented = true }
+    if (!(f.name in inherited)) { names.add(f.name) }
+  }
+  if (weakrefSlot and !("__weakref__" in inherited)) { names.add("__weakref__") }
   val ns = PyDict()
   for (k, v) in cls.dict { ns.set(k, v) }
-  val names = pyIterable(pyCallM0(pyGetAttr(cls, "__dataclass_fields__"), "values"))
-    .filter { __dcA(it, "_field_type") === __dcField }.map { __dcA(it, "name") }
-  val inherited : List<string> = []
-  for b in cls.mro[1..<(cls.mro.size - 1)] {
-    val s = b.dict["__slots__", default = null]
-    if (s is string) { inherited.add(s as string) } else if (s != null) { for x in pyIterable(s) { inherited.add(x as string) } }
+  if (documented) {
+    val d = PyDict()
+    for n in names {
+      var doc : any? = null
+      for f in fs { if (f.name == n) { doc = f.doc } }
+      d.set(n, doc)
+    }
+    ns.set("__slots__", d)
+  } else {
+    val t : List<any?> = []
+    for n in names { t.add(n) }
+    ns.set("__slots__", PyTuple(t))
   }
-  ns.set("__slots__", PyTuple(names.filter { !(it in inherited) }))
-  for n in names { ns.remove(n) }
+  for f in fs { ns.remove(f.name) }
   ns.remove("__dict__")
   ns.remove("__weakref__")
   val made = pyCallV(pyTypeOf(cls), [cls.name, PyTuple(pyListOfAny(cls.bases)), ns], null) as PyType
-  made.qualname = cls.qualname
+  pySetAttr(made, "__qualname__", cls.qualname)
   if (frozen) {
-    if (!ns.has("__getstate__")) { made.dict["__getstate__"] = pyLibMethod(cls.name, "_dataclass_getstate") { s, a -> pyNewList(__dcValues(s, pyIterable(__dcFieldsOf(s))).items.toList()) } }
-    if (!ns.has("__setstate__")) {
-      made.dict["__setstate__"] = pyLibMethod(cls.name, "_dataclass_setstate") { s, a ->
-        val st = pyIterable(a.pos[0])
-        for (i, f) in pyIterable(__dcFieldsOf(s)).withIndex() { __dcObjectSet(s, __dcA(f, "name") as string, st[i]) }
-        null
-      }
-    }
+    if (!ns.has("__getstate__")) { pySetAttr(made, "__getstate__", __pyDclGetState) }
+    if (!ns.has("__setstate__")) { pySetAttr(made, "__setstate__", __pyDclSetState) }
+  }
+  val cell = cls.classCell
+  if (cell != null and cell!!.value === cls) {
+    cell!!.value = made
+    made.classCell = cell
   }
   return made
 }
 
-// fields(class_or_instance)
-internal fun __dcFieldsOf(x : any?) : any? {
-  val fs = pyGetAttrOr(x, "__dataclass_fields__", pyUnbound)
-  if (fs === pyUnbound) { throw pyTypeError("must be called with a dataclass type or instance") }
-  return PyTuple(pyIterable(pyCallM0(fs, "values")).filter { __dcA(it, "_field_type") === __dcField })
+internal lazy val __pyDclGetState : PyFunction = __pyDclFn("_dataclass_getstate", "dataclasses", ["self"], 0, 1, 0, false, null, null) { sl ->
+  val out : List<any?> = []
+  for f in pyIterable(__pyDclFields(sl[0])) { out.add(pyGetAttr(sl[0], pyGetAttr(f, "name") as string)) }
+  pyNewList(out)
 }
 
-internal fun __dcIsInstance(x : any?) : bool => pyTruth(pyHasAttr(pyTypeOf(x), "__dataclass_fields__"))
+internal lazy val __pyDclSetState : PyFunction = __pyDclFn("_dataclass_setstate", "dataclasses", ["self", "state"], 0, 2, 0, false, null, null) { sl ->
+  val fs = pyIterable(__pyDclFields(sl[0]))
+  val it = pyIter(sl[1])
+  for f in fs {
+    val v = pyNext(it)
+    if (v === pyEnd) { break }
+    __pyDclObjectSet(sl[0], pyGetAttr(f, "name") as string, v)
+  }
+  null
+}
 
-internal fun __dcIsAtomic(x : any?) : bool {
+// ---- fields(), asdict(), astuple() ----
+
+// fields(class_or_instance): its Fields that are fields (no ClassVar, no InitVar), in order.
+internal fun __pyDclFields(x : any?) : any? {
+  val fs = pyGetAttrOr(x, "__dataclass_fields__", pyUnbound)
+  if (fs === pyUnbound) { throw pyTypeError("must be called with a dataclass type or instance") }
+  val out : List<any?> = []
+  for f in pyIterable(pyCallM0(fs, "values")) { if (pyGetAttr(f, "_field_type") === __pyDclKindField) { out.add(f) } }
+  return PyTuple(out)
+}
+
+internal fun __pyDclIsInstance(x : any?) : bool => pyTruth(pyHasAttr(pyTypeOf(x), "__dataclass_fields__"))
+
+// Values asdict and astuple give back as they are: no copy is needed of them.
+internal fun __pyDclAtomic(x : any?) : bool {
+  if (x == null or x is bool or x is int or x is float or x is string) { return true }
   val t = pyTypeOf(x)
   return t === pyNoneType or t === pyBoolType or t === pyIntType or t === pyFloatType or t === pyStrType or t === pyComplexType or
     t === pyBytesType or t === pyEllipsisType or t === pyNotImplementedType or t === pyCodeType or t === pyBuiltinFunctionType or
     t === pyFunctionType or t === pyTypeType or t === pyRangeType or t === pyPropertyType
 }
 
-internal fun __dcDeepCopy(x : any?) : any? => pyDeepCopy(x, PyDict(), [])
+internal val __pyDclGenSpec : PySpec = PySpec("<genexpr>", "<genexpr>", "dataclasses", [".0"], 0, 1, 0, false, false, 0, 1)
 
-internal fun __dcAsDict(obj : any?, factory : any?) : any? {
-  if (__dcIsAtomic(obj)) { return obj }
-  val t = pyTypeOf(obj)
-  if (pyTruth(pyHasAttr(t, "__dataclass_fields__"))) {
-    val fs = pyIterable(__dcFieldsOf(obj))
-    if (factory === pyDictType) {
-      val d = PyDict()
-      for f in fs { d.set(__dcA(f, "name"), __dcAsDict(pyGetAttr(obj, __dcA(f, "name") as string), pyDictType)) }
-      return d
-    }
-    return pyCall1(factory, pyNewList(fs.map { PyTuple([__dcA(it, "name"), __dcAsDict(pyGetAttr(obj, __dcA(it, "name") as string), factory)]) as any? }.toList()))
+// How deep the conversion is: a value inside itself (a list holding itself) is refused at
+// sys.getrecursionlimit() levels, as CPython refuses it, rather than at the end of the VM's stack
+// (which takes seconds to reach and unwind).
+internal var __pyDclDepth = 0
+
+// What asdict (toDict) or astuple makes of a value inside a dataclass: dataclasses by `factory`,
+// named tuples by their class from the items, lists, tuples and dicts by their class from what
+// their items become (a subclass given them as a generator), defaultdicts with their factory,
+// anything else deep-copied.
+internal fun __pyDclConvert(x : any?, factory : any?, toDict : bool) : any? {
+  if (__pyDclAtomic(x)) { return x }
+  if (__pyDclDepth >= pyRecursionLimit) { throw pyError(pyRecursionErrorType, "maximum recursion depth exceeded") }
+  __pyDclDepth += 1
+  try {
+    return __pyDclConvertOne(x, factory, toDict)
+  } finally {
+    __pyDclDepth -= 1
   }
-  if (t === pyListType) { return pyNewList(pyIterable(obj).map { __dcAsDict(it, factory) }.toList()) }
+}
+
+internal fun __pyDclConvertOne(x : any?, factory : any?, toDict : bool) : any? {
+  val t = pyTypeOf(x)
+  if (pyTruth(pyHasAttr(t, "__dataclass_fields__"))) {
+    val fs = pyIterable(__pyDclFields(x))
+    if (toDict) {
+      if (factory === pyDictType) {
+        val d = PyDict()
+        for f in fs {
+          val n = pyGetAttr(f, "name")
+          d.set(n, __pyDclConvert(pyGetAttr(x, n as string), factory, true))
+        }
+        return d
+      }
+      val pairs : List<any?> = []
+      for f in fs {
+        val n = pyGetAttr(f, "name")
+        pairs.add(PyTuple([n, __pyDclConvert(pyGetAttr(x, n as string), factory, true)]))
+      }
+      return pyCall1(factory, pyNewList(pairs))
+    }
+    val values : List<any?> = []
+    for f in fs { values.add(__pyDclConvert(pyGetAttr(x, pyGetAttr(f, "name") as string), factory, false)) }
+    return pyCall1(factory, pyNewList(values))
+  }
+  if (t.isSubtype(pyTupleType) and pyTruth(pyHasAttr(x, "_fields"))) {
+    val items : List<any?> = []
+    for v in pyIterable(x) { items.add(__pyDclConvert(v, factory, toDict)) }
+    return pyCallV(t, items, null)
+  }
+  if (t === pyListType or t === pyTupleType) {
+    val items : List<any?> = []
+    for v in pyIterable(x) { items.add(__pyDclConvert(v, factory, toDict)) }
+    return t === pyListType ? pyNewList(items) : PyTuple(items)
+  }
+  if (t.isSubtype(pyListType) or t.isSubtype(pyTupleType)) {
+    return pyCall1(t, pyGenExpStep(__pyDclGenSpec, pyIter(x), { src -> __pyDclItemStep(src, factory, toDict, false) }))
+  }
   if (t === pyDictType) {
     val d = PyDict()
-    for k in pyIterable(obj) { d.set(__dcAsDict(k, factory), __dcAsDict(pyGetItem(obj, k), factory)) }
+    for kv in pyIterable(pyCallM0(x, "items")) {
+      val pair = pyUnpack(kv, 2)
+      val k = __pyDclConvert(pair[0], factory, toDict)
+      d.set(k, __pyDclConvert(pair[1], factory, toDict))
+    }
     return d
   }
-  if (t === pyTupleType) { return PyTuple(pyIterable(obj).map { __dcAsDict(it, factory) }) }
-  if (t.isSubtype(pyTupleType)) {
-    val items = pyIterable(obj).map { __dcAsDict(it, factory) }
-    return pyTruth(pyHasAttr(obj, "_fields")) ? pyCallV(t, items, null) : pyCall1(t, pyNewList(items.toList()))
-  }
   if (t.isSubtype(pyDictType)) {
-    if (pyTruth(pyHasAttr(t, "default_factory"))) {
-      val r = pyCall1(t, pyGetAttr(obj, "default_factory"))
-      for k in pyIterable(pyCallM0(obj, "keys")) { pySetItem(r, __dcAsDict(k, factory), __dcAsDict(pyGetItem(obj, k), factory)) }
+    // (Snippy's defaultdict keeps default_factory on its objects alone.)
+    if (t.isSubtype(__pyDefaultDictType) or pyTruth(pyHasAttr(t, "default_factory"))) {
+      val r = pyCall1(t, pyGetAttr(x, "default_factory"))
+      for kv in pyIterable(pyCallM0(x, "items")) {
+        val pair = pyUnpack(kv, 2)
+        val k = __pyDclConvert(pair[0], factory, toDict)
+        pySetItem(r, k, __pyDclConvert(pair[1], factory, toDict))
+      }
       return r
     }
-    return pyCall1(t, pyNewList(pyIterable(pyCallM0(obj, "keys")).map { PyTuple([__dcAsDict(it, factory), __dcAsDict(pyGetItem(obj, it), factory)]) as any? }.toList()))
+    return pyCall1(t, pyGenExpStep(__pyDclGenSpec, pyIter(pyCallM0(x, "items")), { src -> __pyDclItemStep(src, factory, toDict, true) }))
   }
-  if (t.isSubtype(pyListType)) { return pyCall1(t, pyNewList(pyIterable(obj).map { __dcAsDict(it, factory) }.toList())) }
-  return __dcDeepCopy(obj)
+  return pyDeepCopy(x, PyDict(), [])
 }
 
-internal fun __dcAsTuple(obj : any?, factory : any?) : any? {
-  if (__dcIsAtomic(obj)) { return obj }
-  if (__dcIsInstance(obj)) {
-    return pyCall1(factory, pyNewList(pyIterable(__dcFieldsOf(obj)).map { __dcAsTuple(pyGetAttr(obj, __dcA(it, "name") as string), factory) }.toList()))
-  }
-  val t = pyTypeOf(obj)
-  if (obj is PyTuple or (t.isSubtype(pyTupleType) and pyTruth(pyHasAttr(obj, "_fields")))) {
-    val items = pyIterable(obj).map { __dcAsTuple(it, factory) }
-    if (pyTruth(pyHasAttr(obj, "_fields"))) { return pyCallV(t, items, null) }
-    return t === pyTupleType ? PyTuple(items) : pyCall1(t, pyNewList(items.toList()))
-  }
-  if (pyIsInstance(obj, pyListType) or pyIsInstance(obj, pyTupleType)) {
-    val items = pyIterable(obj).map { __dcAsTuple(it, factory) }
-    return t === pyListType ? pyNewList(items.toList()) : pyCall1(t, pyNewList(items.toList()))
-  }
-  if (pyIsInstance(obj, pyDictType)) {
-    if (pyTruth(pyHasAttr(t, "default_factory"))) {
-      val r = pyCall1(t, pyGetAttr(obj, "default_factory"))
-      for k in pyIterable(pyCallM0(obj, "keys")) { pySetItem(r, __dcAsTuple(k, factory), __dcAsTuple(pyGetItem(obj, k), factory)) }
-      return r
+// The next item a subclass of list, tuple or dict is made from: an item, or a (key, value) pair,
+// as it becomes; pyEnd at the end.
+internal fun __pyDclItemStep(src : any?, factory : any?, toDict : bool, pairs : bool) : () -> any? {
+  return { ->
+    val v = pyNext(src)
+    if (v === pyEnd) {
+      pyEnd
+    } else if (pairs) {
+      val pair = pyUnpack(v, 2)
+      val k = __pyDclConvert(pair[0], factory, toDict)
+      PyTuple([k, __pyDclConvert(pair[1], factory, toDict)])
+    } else {
+      __pyDclConvert(v, factory, toDict)
     }
-    return pyCall1(t, pyNewList(pyIterable(pyCallM0(obj, "keys")).map { PyTuple([__dcAsTuple(it, factory), __dcAsTuple(pyGetItem(obj, it), factory)]) as any? }.toList()))
   }
-  return __dcDeepCopy(obj)
 }
 
-// _replace(self, /, **changes)
-internal fun __dcReplace(self : any?, changes0 : view Map<string, any?>) : any? {
-  val changes : Map<string, any?> = changes0.toMap()
-  for f in pyIterable(pyCallM0(pyGetAttr(self, "__dataclass_fields__"), "values")) {
-    val kind = __dcA(f, "_field_type")
-    if (kind === __dcClassVar) { continue }
-    val n = __dcA(f, "name") as string
-    if (!pyTruth(__dcA(f, "init"))) {
-      if (n in changes.keys) { throw pyTypeError("field $n is declared with init=False, it cannot be specified with replace()") }
+// ---- replace() ----
+
+// replace(obj, /, **changes): a new object of obj's class, made by its __init__ from `changes`
+// and, for each init field not in them, obj's value.
+internal fun __pyDclReplace(obj : any?, changes : PyDict) : any? {
+  for f in pyIterable(pyCallM0(pyGetAttr(obj, "__dataclass_fields__"), "values")) {
+    val kind = pyGetAttr(f, "_field_type")
+    if (kind === __pyDclKindClassVar) { continue }
+    val n = pyGetAttr(f, "name") as string
+    if (!pyTruth(pyGetAttr(f, "init"))) {
+      if (changes.has(n)) { throw pyTypeError("field $n is declared with init=False, it cannot be specified with replace()") }
       continue
     }
-    if (!(n in changes.keys)) {
-      if (kind === __dcInitVarKind and __dcA(f, "default") === __dcMissing) { throw pyTypeError("InitVar ${pyRepr(n)} must be specified with replace()") }
-      changes[n] = pyGetAttr(self, n)
+    if (changes.has(n)) { continue }
+    if (kind === __pyDclKindInitVar and pyGetAttr(f, "default") === __pyDclMissing) {
+      throw pyTypeError("InitVar ${pyRepr(n)} must be specified with replace()")
     }
+    changes.set(n, pyGetAttr(obj, n))
   }
-  val names = changes.keys.toList()
-  return pyCallV(pyGetAttr(self, "__class__"), names.map { changes[it] }, names)
+  val names : List<string> = []
+  for k in changes.keyList() { names.add(k as string) }
+  return pyCallV(pyGetAttr(obj, "__class__"), changes.valueList(), names)
 }
 
-internal lazy val __dcReplaceMethod : PyBuiltin = pyLibMethod("dataclasses", "_replace") { s, a ->
-  if (a.pos.isNotEmpty()) { throw pyTypeError("_replace() takes 1 positional argument but ${a.pos.size + 1} were given") }
-  __dcReplace(s, a.kw)
+internal lazy val __pyDclReplaceMethod : PyFunction = __pyDclFn("_replace", "dataclasses", ["self", "changes"], 1, 1, 0, true, null, null) { sl ->
+  __pyDclReplace(sl[0], sl[1] as PyDict)
 }
 
-internal fun __dcDecorate(cls : any?, a : view PyArgs) : any? {
-  fun flag(n : string, d : bool) : bool => pyTruth(a.get(n, d))
-  return __dcProcess(cls as PyType, flag("init", true), flag("repr", true), flag("eq", true), flag("order", false), flag("unsafe_hash", false),
-    flag("frozen", false), flag("match_args", true), flag("kw_only", false), flag("slots", false), flag("weakref_slot", false))
+internal lazy val __pyDclReplaceFn : PyFunction = __pyDclFn("replace", "dataclasses", ["obj", "changes"], 1, 1, 0, true, null, null) { sl ->
+  if (!__pyDclIsInstance(sl[0])) { throw pyTypeError("replace() should be called on dataclass instances") }
+  __pyDclReplace(sl[0], sl[1] as PyDict)
 }
 
-internal val __dcFlags : frozen List<string> = ["init", "repr", "eq", "order", "unsafe_hash", "frozen", "match_args", "kw_only", "slots", "weakref_slot"].frozen()
+// ---- make_dataclass() ----
 
-// make_dataclass(cls_name, fields, *, bases=(), namespace=None, ...)
-internal fun __dcMake(a : view PyArgs) : any? {
-  a.only(__dcFlags + ["bases", "namespace", "module", "decorator"])
-  val name = a.pos[0] as string
-  val namespace = a.get("namespace", null)
-  val annotations = PyDict()
+internal lazy val __pyDclAnyMark : any = PyObject(pyObjectType)
+
+internal val __pyDclMakeParams : frozen List<string> = (["cls_name", "fields", "bases", "namespace"] + __pyDclFlagNames + ["module", "decorator"]).frozen()
+
+// make_dataclass(cls_name, fields, *, bases=(), namespace=None, <the flags>, module=None,
+// decorator=dataclass): each field a name (typing.Any its type), (name, type) or (name, type,
+// Field); the class made by types.new_class with the namespace and the defaults in its body.
+internal lazy val __pyDclMakeFn : PyFunction = __pyDclFn("make_dataclass", "dataclasses", __pyDclMakeParams, 0, 2, 14, false, null,
+    { "bases": pyEmptyTuple, "namespace": null, "init": true, "repr": true, "eq": true, "order": false, "unsafe_hash": false,
+      "frozen": false, "match_args": true, "kw_only": false, "slots": false, "weakref_slot": false, "module": null,
+      "decorator": __pyDclDataclassFn }) { sl -> __pyDclMake(sl) }
+
+internal fun __pyDclMake(sl : view List<any?>) : any? {
+  val clsName = sl[0]
+  val namespace = sl[3]
+  val types = PyDict()
   val defaults = PyDict()
-  val seen : List<string> = []
-  for item in pyIterable(a.pos[1]) {
-    var n : any? = null
-    var tp : any? = __dcAnyMarker
-    if (item is string) { n = item } else {
-      val parts = pyIterable(item)
-      if (parts.size == 2) {
-        n = parts[0]
-        tp = parts[1]
-      } else if (parts.size == 3) {
-        n = parts[0]
-        tp = parts[1]
-        defaults.set(n, parts[2])
+  for item in pyIterable(sl[1]) {
+    var name : any? = null
+    var type : any? = __pyDclAnyMark
+    if (item is string) {
+      name = item
+    } else {
+      val size = pyLength(item)
+      if (size == 2) {
+        val p = pyUnpack(item, 2)
+        name = p[0]
+        type = p[1]
+      } else if (size == 3) {
+        val p = pyUnpack(item, 3)
+        name = p[0]
+        type = p[1]
+        defaults.set(name, p[2])
       } else {
         throw pyTypeError("Invalid field: ${pyRepr(item)}")
       }
     }
-    if (!(n is string) or !pyIsIdentifier(n as string)) { throw pyTypeError("Field names must be valid identifiers: ${pyRepr(n)}") }
-    if ((n as string) in __pyKeywords) { throw pyTypeError("Field names must not be keywords: ${pyRepr(n)}") }
-    if ((n as string) in seen) { throw pyTypeError("Field name duplicated: ${pyRepr(n)}") }
-    seen.add(n as string)
-    annotations.set(n, tp)
+    if (!(name is string) or !pyIsIdentifier(name as string)) { throw pyTypeError("Field names must be valid identifiers: ${pyRepr(name)}") }
+    if ((name as string) in __pyKeywords) { throw pyTypeError("Field names must not be keywords: ${pyRepr(name)}") }
+    if (types.has(name)) { throw pyTypeError("Field name duplicated: ${pyRepr(name)}") }
+    types.set(name, type)
   }
-  var valueBlocked = true
-  val typingAny = pyGetAttr(pyImport("typing", 0, pyMainModuleOrAny()), "Any")
-  val annotate = PyBuiltin("annotate_method", { args, kw ->
-    val f = __anFormat(args[0])
-    if (f != 1 and f != 3 and f != 4) { throw PyError(pyNewException(pyNotImplementedErrorType, [])) }
-    if (f == 1 and valueBlocked and annotations.valueList().any { it === __dcAnyMarker }) { throw PyError(pyNewException(pyNotImplementedErrorType, [])) }
+  // Its annotations: typing.Any for a name given alone ("typing.Any" as text).
+  val annotate = PyBuiltin("__annotate__", { args, kw ->
+    val format = __anFormat(args[0])
+    if (format != 1 and format != 3 and format != 4) { throw PyError(pyNewException(pyNotImplementedErrorType, [])) }
     val out = PyDict()
-    for k in annotations.keyList() {
-      val t = annotations.get(k, null)
-      out.set(k, t === __dcAnyMarker ? (f == 4 ? "typing.Any" : typingAny) : t)
+    var any : any? = null
+    for k in types.keyList() {
+      var t = types.get(k, null)
+      if (t === __pyDclAnyMark) {
+        if (format == 4) {
+          t = "typing.Any"
+        } else {
+          if (any == null) { any = pyGetAttr(pyImport("typing", 0, pyMainModuleOrAny()), "Any") }
+          t = any
+        }
+      }
+      out.set(k, t)
     }
-    f == 4 ? __anToString(out) : out
+    format == 4 ? __anToString(out) : out
   })
-  val cls = pyNewClassOf(name, a.get("bases", pyEmptyTuple), null, PyBuiltin("exec_body_callback", { args, kw ->
+  val cls = pyNewClassOf(clsName, sl[2], null, PyBuiltin("exec_body_callback", { args, kw ->
     val ns = args[0]
     if (namespace != null) { for k in pyIterable(namespace) { pySetItem(ns, k, pyGetItem(namespace, k)) } }
     for k in defaults.keyList() { pySetItem(ns, k, defaults.get(k, null)) }
     null
-  })) as PyType
-  __pyTypeSetAnnotate(cls, annotate)
-  val module = a.get("module", null) ?: __pyEnumCallerModule()
-  pyTypeSetAttr(cls, "__module__", module)
-  val decorator = a.get("decorator", null)
-  val names : List<string> = []
+  }))
+  __pyTypeSetAnnotate(cls as PyType, annotate)
+  pySetAttr(cls, "__module__", sl[14] ?: __pyEnumCallerModule())
   val values : List<any?> = [cls]
-  for n in __dcFlags {
+  val names : List<string> = []
+  for (i, n) in __pyDclFlagNames.withIndex() {
     names.add(n)
-    values.add(a.get(n, n == "init" or n == "repr" or n == "eq" or n == "match_args"))
+    values.add(sl[4 + i])
   }
-  val made = decorator == null ? __dcDecorate(cls, PyArgs(values, names, "dataclass()")) : pyCallV(decorator, values, names)
-  valueBlocked = false
-  return made
+  return pyCallV(sl[15], values, names)
 }
 
-internal lazy val __dcAnyMarker : any = PyObject(pyObjectType)
+// ---- The module ----
 
-internal lazy val __dcDataclass : PyBuiltin = PyBuiltin("dataclass", { args, kw ->
-  val a = PyArgs(args, kw, "dataclass()")
-  a.only(__dcFlags)
-  if (a.pos.isEmpty() or a.pos[0] == null) {
-    PyBuiltin("wrap", { args2, kw2 -> __dcDecorate(args2[0], a) })
+// dataclass(cls=None, /, *, <the flags>): the class made a dataclass, or, called without one, the
+// decorator that makes one.
+internal lazy val __pyDclDataclassFn : PyFunction = __pyDclFn("dataclass", "dataclasses", ["cls"] + __pyDclFlagNames, 1, 1, 10, false, [null],
+    { "init": true, "repr": true, "eq": true, "order": false, "unsafe_hash": false, "frozen": false, "match_args": true,
+      "kw_only": false, "slots": false, "weakref_slot": false }) { sl ->
+  val flags = sl[1..]
+  if (sl[0] == null) {
+    __pyDclFn("dataclass.<locals>.wrap", "dataclasses", ["cls"], 0, 1, 0, false, null, null) { w -> __pyDclProcess(w[0], flags) }
   } else {
-    __dcDecorate(a.pos[0], a)
+    __pyDclProcess(sl[0], flags)
   }
-})
+}
+
+internal lazy val __pyDclFieldsFn : PyFunction = __pyDclFn("fields", "dataclasses", ["class_or_instance"], 0, 1, 0, false, null, null) { sl ->
+  __pyDclFields(sl[0])
+}
+
+internal lazy val __pyDclAsDictFn : PyFunction = __pyDclFn("asdict", "dataclasses", ["obj", "dict_factory"], 0, 1, 1, false, null,
+    { "dict_factory": pyDictType }) { sl ->
+  if (!__pyDclIsInstance(sl[0])) { throw pyTypeError("asdict() should be called on dataclass instances") }
+  __pyDclConvert(sl[0], sl[1], true)
+}
+
+internal lazy val __pyDclAsTupleFn : PyFunction = __pyDclFn("astuple", "dataclasses", ["obj", "tuple_factory"], 0, 1, 1, false, null,
+    { "tuple_factory": pyTupleType }) { sl ->
+  if (!__pyDclIsInstance(sl[0])) { throw pyTypeError("astuple() should be called on dataclass instances") }
+  __pyDclConvert(sl[0], sl[1], false)
+}
+
+internal lazy val __pyDclIsDataclassFn : PyFunction = __pyDclFn("is_dataclass", "dataclasses", ["obj"], 0, 1, 0, false, null, null) { sl ->
+  val o = sl[0]
+  pyTruth(pyHasAttr(o is PyType ? o : pyTypeOf(o), "__dataclass_fields__"))
+}
 
 fun pyDataclassesModule() : PyModule {
   val m : Map<string, any?> = {:}
-  m["dataclass"] = __dcDataclass
-  m["field"] = __pyB("field") { a -> __dcFieldOf(a) }
-  m["Field"] = __dcFieldType
-  m["FrozenInstanceError"] = __dcFrozenError
-  m["InitVar"] = __dcInitVarType
-  m["KW_ONLY"] = __dcKwOnly
-  m["MISSING"] = __dcMissing
-  m["fields"] = __pyB("fields") { a -> __dcFieldsOf(a.pos[0]) }
-  m["asdict"] = __pyB("asdict") { a ->
-    a.only(["dict_factory"])
-    if (!__dcIsInstance(a.pos[0])) { throw pyTypeError("asdict() should be called on dataclass instances") }
-    __dcAsDict(a.pos[0], a.get("dict_factory", pyDictType))
-  }
-  m["astuple"] = __pyB("astuple") { a ->
-    a.only(["tuple_factory"])
-    if (!__dcIsInstance(a.pos[0])) { throw pyTypeError("astuple() should be called on dataclass instances") }
-    __dcAsTuple(a.pos[0], a.get("tuple_factory", pyTupleType))
-  }
-  m["make_dataclass"] = __pyB("make_dataclass") { a -> __dcMake(a) }
-  m["replace"] = __pyB("replace") { a ->
-    if (!__dcIsInstance(a.pos[0])) { throw pyTypeError("replace() should be called on dataclass instances") }
-    __dcReplace(a.pos[0], a.kw)
-  }
-  m["is_dataclass"] = __pyB("is_dataclass") { a ->
-    val o = a.pos[0]
-    pyTruth(pyHasAttr(o is PyType ? o : pyTypeOf(o), "__dataclass_fields__"))
-  }
+  m["dataclass"] = __pyDclDataclassFn
+  m["field"] = __pyDclFieldFn
+  m["Field"] = __pyDclFieldType
+  m["FrozenInstanceError"] = __pyDclFrozenErrorType
+  m["InitVar"] = __pyDclInitVarType
+  m["KW_ONLY"] = __pyDclKwOnly
+  m["MISSING"] = __pyDclMissing
+  m["fields"] = __pyDclFieldsFn
+  m["asdict"] = __pyDclAsDictFn
+  m["astuple"] = __pyDclAsTupleFn
+  m["make_dataclass"] = __pyDclMakeFn
+  m["replace"] = __pyDclReplaceFn
+  m["is_dataclass"] = __pyDclIsDataclassFn
   val all : List<any?> = []
-  for n in ["dataclass", "field", "Field", "FrozenInstanceError", "InitVar", "KW_ONLY", "MISSING", "fields", "asdict", "astuple", "make_dataclass",
-            "replace", "is_dataclass"] { all.add(n) }
+  for n in ["dataclass", "field", "Field", "FrozenInstanceError", "InitVar", "KW_ONLY", "MISSING", "fields", "asdict", "astuple",
+            "make_dataclass", "replace", "is_dataclass"] { all.add(n) }
   m["__all__"] = all
   return pyNativeModule("dataclasses", m)
 }

@@ -27,6 +27,65 @@ fun pyError(t : PyType, message : string) : PyError {
   return err
 }
 
+// A UnicodeEncodeError or UnicodeDecodeError as a codec raises it (`encoding` given), or a
+// UnicodeTranslateError (null), its attributes and args all there.
+fun pyUnicodeError(t : PyType, encoding : string?, obj : any?, start : int, end : int, reason : string) : PyError {
+  val e = pyNewException(t, encoding == null ? [obj, start, end, reason] : [encoding, obj, start, end, reason])
+  e.unicode = [encoding, obj, start, end, reason]
+  val err = PyError(e)
+  e.thrown = err
+  return err
+}
+
+// UnicodeEncodeError(encoding, object, start, end, reason), UnicodeDecodeError's the same (object
+// bytes-like, kept as bytes) and UnicodeTranslateError(object, start, end, reason), checked as
+// CPython checks them.
+internal fun __pyUnicodeErrorArgs(e : PyExc, args : view List<any?>) {
+  val translate = e.cls.isSubtype(pyUnicodeTranslateErrorType)
+  val decode = e.cls.isSubtype(pyUnicodeDecodeErrorType)
+  if (!translate and !decode and !e.cls.isSubtype(pyUnicodeEncodeErrorType)) { return }
+  val want = translate ? 4 : 5
+  if (args.size != want) { throw pyTypeError("function takes exactly $want arguments (${args.size} given)") }
+  val k = translate ? 0 : 1
+  fun text(i : int) : string {
+    val v = args[i]
+    if (!(pyUnwrap(v) is string)) { throw pyTypeError("argument ${i + 1} must be str, not ${pyTypeName(v)}") }
+    return pyUnwrap(v) as string
+  }
+  val encoding : string? = translate ? null : text(0)
+  var obj : any? = null
+  if (decode) {
+    val b = pyBytesLike(args[1])
+    if (b == null) { throw pyTypeError("a bytes-like object is required, not '${pyTypeName(args[1])}'") }
+    obj = b
+  } else {
+    obj = text(k)
+  }
+  val start = pyIndex(args[k + 1])
+  val end = pyIndex(args[k + 2])
+  e.unicode = [encoding, obj, start, end, text(k + 3)]
+}
+
+// str() of a Unicode error with its attributes, as CPython makes it from them each time.
+internal fun __pyUnicodeErrorStr(e : PyExc) : string {
+  val u = e.unicode!!
+  val obj = u[1]
+  val start = u[2] as int
+  val end = u[3] as int
+  val reason = pyStr(u[4])
+  if (obj is Bytes) {
+    val b = obj as Bytes
+    val one = start >= 0 and start < b.size and end == start + 1
+    val what = one ? "byte 0x${pyHex(b[start].toInt(), 2)} in position $start" : "bytes in position $start-${end - 1}"
+    return "'${pyStr(u[0])}' codec can't decode $what: $reason"
+  }
+  val s = obj as string
+  val one = start >= 0 and start < s.size and end == start + 1
+  val what = one ? "character '${__pyEscapedChar(s[start].codeKeepingSurrogate())}' in position $start" : "characters in position $start-${end - 1}"
+  if (u[0] == null) { return "can't translate $what: $reason" }
+  return "'${pyStr(u[0])}' codec can't encode $what: $reason"
+}
+
 fun pyTypeError(message : string) : PyError => pyError(pyTypeErrorType, message)
 fun pyValueError(message : string) : PyError => pyError(pyValueErrorType, message)
 fun pyIndexError(message : string) : PyError => pyError(pyIndexErrorType, message)
@@ -88,6 +147,24 @@ fun pyExceptionOf(x : any?) : PyExc {
   throw pyTypeError("exceptions must derive from BaseException")
 }
 
+// What throw(t[, value]) of a generator or coroutine throws in: an exception as it is, or a class
+// made with the value (its arguments where a tuple; the value itself where one of the class).
+fun pyThrowArgs(p : view List<any?>) : PyExc {
+  val first = p[0]
+  val value = p.size > 1 ? p[1] : null
+  if (first is PyType and (first as PyType).isSubtype(pyBaseExceptionType)) {
+    if (value == null) { return pyExceptionOf(first) }
+    if (value is PyExc and (value as PyExc).cls.isSubtype(first as PyType)) { return value as PyExc }
+    if (value is PyTuple) { return pyExceptionOf(pyCallV(first, (value as PyTuple).items, null)) }
+    return pyExceptionOf(pyCall1(first, value))
+  }
+  if (first is PyExc) {
+    if (value != null) { throw pyTypeError("instance exception may not have a separate value") }
+    return first as PyExc
+  }
+  throw pyTypeError("exceptions must be classes or instances deriving from BaseException, not ${pyTypeName(first)}")
+}
+
 // raise x: what to throw.
 fun pyRaise(x : any?) : PyError {
   val e = x is PyExc ? x as PyExc : pyExceptionOf(x)
@@ -146,6 +223,10 @@ fun pyRaiseFrom(x : any?, cause : any?) : PyError {
   return err
 }
 
+// The Snippy exception on its way through a finally block, if a Snippy one: what an exception
+// raised in the block takes as its context.
+fun pyPending(t : Throwable) : PyExc? => t is PyError ? (t as PyError).exc : null
+
 // A bare raise: the exception being handled, as it was thrown.
 fun pyReraise() : PyError {
   if (__pyHandling.isEmpty()) { return pyRuntimeError("No active exception to reraise") }
@@ -163,6 +244,135 @@ fun pyThrowable(e : PyExc) : PyError {
 fun pyAssertFailed(message : any?) : PyError {
   val e = message === pyNoMessage ? pyNewException(pyAssertionErrorType, []) : pyNewException(pyAssertionErrorType, [message])
   return pyRaise(e)
+}
+
+// ---- except* ----
+
+// What an except* statement keeps while its clauses run (PEP 654): the exception caught, what of
+// it no clause has matched yet, the clause now running (its part of the group, and what raising
+// that part again throws), and what the clauses raised: new exceptions, and parts raised again.
+class PyStar(val caught : PyExc) {
+  var rest : PyExc? = caught
+  var part : PyExc? = null
+  var partThrown : PyError? = null
+  val raised : List<PyExc> = []
+  val again : List<PyExc> = []
+}
+
+internal fun __pyIsGroup(e : view PyExc) : bool => e.cls.isSubtype(pyBaseExceptionGroupType)
+
+// What throws `e`, made new, with no context taken from the exception being handled.
+internal fun __pyStarThrowable(e : PyExc) : PyError {
+  val context = e.context
+  val err = PyError(e)
+  e.context = context
+  e.thrown = err
+  return err
+}
+
+// The whole stack an exception was raised in (innermost first), for a part of it cut from it: its
+// traceback is the one caught, made new so that raising the part again raises the part.
+internal fun __pyStarFrames(caught : view PyExc) : List<string>? {
+  val f = caught.frames ?: caught.thrown?.snippyFrames
+  return f == null ? null : f!!.toList()
+}
+
+// A group of `excs`, ExceptionGroup where all are Exceptions, as the class's constructor picks.
+internal fun __pyStarGroup(message : string, excs : List<any?>, asTuple : bool) : PyExc {
+  val all = excs.all { it is PyExc and (it as PyExc).cls.isSubtype(pyExceptionType) }
+  val items : any? = asTuple ? PyTuple(excs) : pyNewList(excs)
+  return pyCallV(all ? pyExceptionGroupType : pyBaseExceptionGroupType, [message, items], null) as PyExc
+}
+
+internal fun __pyStarType(x : any?) {
+  if (!(x is PyType) or !(x as PyType).isSubtype(pyBaseExceptionType)) {
+    throw pyTypeError("catching classes that do not inherit from BaseException is not allowed")
+  }
+  if ((x as PyType).isSubtype(pyBaseExceptionGroupType)) {
+    throw pyTypeError("catching ExceptionGroup with except* is not allowed. Use except instead.")
+  }
+}
+
+// An except* clause of `types`: the part of what is left that they match (a bare exception
+// caught is put in a group of its own), or null where none. The types are checked first, as
+// Python checks them even where nothing is left.
+fun pyStarMatch(st : PyStar, types : any?) : PyExc? {
+  if (types is PyTuple) { for x in (types as PyTuple).items { __pyStarType(x) } } else { __pyStarType(types) }
+  val r = st.rest
+  if (r == null) { return null }
+  var part : PyExc? = null
+  if (!__pyIsGroup(r!!)) {
+    if (!pyExcMatch(r!!, types)) { return null }
+    part = __pyStarGroup("", [r], true)
+    st.rest = null
+  } else {
+    val parts = pyCallM1(r, "split", types)
+    if (!(parts is PyTuple) or (parts as PyTuple).items.size != 2) {
+      throw pyTypeError("Exception group split must return a 2-tuple, got ${pyTypeName(parts)}")
+    }
+    val two = parts as PyTuple
+    if (two.items[0] == null) { return null }
+    part = two.items[0] as PyExc
+    st.rest = two.items[1] == null ? null : two.items[1] as PyExc
+  }
+  st.part = part
+  part!!.frames = __pyStarFrames(st.caught)
+  part!!.caughtDepth = st.caught.caughtDepth
+  st.partThrown = __pyStarThrowable(part!!)
+  return part
+}
+
+// What an except* clause raised: its part again (a bare raise), or something new.
+fun pyStarRaised(st : PyStar, t : Throwable) {
+  val x = pyCaught(t)
+  if (x === st.part and t === st.partThrown) { st.again.add(x) } else { st.raised.add(x) }
+}
+
+internal fun __pyStarLeaves(e : PyExc, out : List<PyExc>) {
+  if (!__pyIsGroup(e)) { out.add(e); return }
+  val excs = e.args.items.size >= 2 ? pyIterable(e.args.items[1]) : []
+  for x in excs { if (x is PyExc) { __pyStarLeaves(x as PyExc, out) } }
+}
+
+// The end of an except* statement's clauses: nothing more to throw where all was handled; else
+// what is left and what was raised again, cut from the group caught (its nesting kept), in one
+// new group with what the clauses raised anew, or alone where they raised nothing new.
+fun pyStarEnd(st : PyStar) {
+  val caught = st.caught
+  if (!__pyIsGroup(caught)) {
+    // A bare exception, put in a group: at most one clause ran.
+    if (st.raised.isNotEmpty()) { throw pyThrowable(st.raised[0]) }
+    if (st.again.isNotEmpty()) { throw pyThrowable(st.again[0]) }
+    if (st.rest != null) { throw pyThrowable(caught) }
+    return
+  }
+  val leaves : List<PyExc> = []
+  for x in st.again { __pyStarLeaves(x, leaves) }
+  if (st.rest != null) { __pyStarLeaves(st.rest!!, leaves) }
+  if (st.raised.isEmpty() and leaves.isEmpty()) { return }
+  var kept : any? = null
+  if (leaves.isNotEmpty()) {
+    val wanted = __pyB("leaf", { a -> leaves.any { it === a.pos[0] } })
+    kept = (pyCallM1(caught, "split", wanted) as PyTuple).items[0]
+  }
+  if (st.raised.isEmpty()) {
+    val k = kept as PyExc
+    k.frames = __pyStarFrames(caught)
+    throw __pyStarThrowable(k)
+  }
+  val all : List<any?> = []
+  for x in st.raised { all.add(x) }
+  if (kept != null) {
+    (kept as PyExc).frames = __pyStarFrames(caught)
+    (kept as PyExc).thrown = null
+    (kept as PyExc).caughtDepth = caught.caughtDepth
+    all.add(kept)
+  }
+  // Raised where the statement ends, its traceback starting in the calls outside it.
+  val g = __pyStarGroup("", all, false)
+  val here : List<string> = __snippyFrames().toList()
+  g.frames = here.isEmpty() ? here : here[1..]
+  throw __pyStarThrowable(g)
 }
 
 // ---- except ----
@@ -230,6 +440,7 @@ fun pyExcMatch(e : view PyExc, t : any?) : bool {
 
 // str(e) for an exception of a class that does not write its own.
 fun pyExcStr(e : PyExc) : string {
+  if (e.unicode != null) { return __pyUnicodeErrorStr(e) }
   val args = e.args.items
   // An OSError with errno and strerror: "[Errno 2] No such file or directory: 'name'".
   if (e.cls.isSubtype(pyOSErrorType) and args.size >= 2 and args.size <= 5) {
@@ -268,8 +479,7 @@ fun pyExcRepr(e : view PyExc) : string {
 
 // The last line of a traceback: the class, and what str gives, if anything.
 fun pyExcLine(e : view PyExc) : string {
-  var name = e.cls.qualname
-  if (e.cls.module != "__main__" and e.cls.module != "builtins") { name = e.cls.module + "." + name }
+  val name = pyExcTypeName(e.cls)
   var text = ""
   try {
     text = pyStr(e)
@@ -277,6 +487,14 @@ fun pyExcLine(e : view PyExc) : string {
     text = "<exception str() failed>"
   }
   return text.isEmpty() ? name : name + ": " + text
+}
+
+// An exception class's name as a traceback's last line gives it: its qualified name, after its
+// module (__module__, as the class has it now) unless that is __main__ or builtins.
+fun pyExcTypeName(t : view PyType) : string {
+  val m = t.dict["__module__", default = pyUnbound]
+  val module = m is string ? m as string : t.module
+  return module == "__main__" or module == "builtins" ? t.qualname : module + "." + t.qualname
 }
 
 // ---- Tracebacks ----
@@ -412,134 +630,307 @@ internal fun __pyFramesWithin(frames : view List<string>, file : string) : List<
   return last < 0 ? [] : frames[..last]
 }
 
-// The traceback of `e` as Python writes it, what caused it first; with `within`, its frames from
-// the code compiled under that name in.
+// ---- Tracebacks written out ----
+//
+// Written from the Library Reference's traceback page and from what CPython 3.14 prints for each
+// shape of chain and group (tests/snippy_programs: tracebackasync_cases.py). An exception is
+// written in parts, each ending in a line end, the parts traceback.format_exception gives:
+// "Traceback (most recent call last):", a part for each frame, then the exception's own parts.
+// What caused it comes first, with the line between that says how they are joined. A group
+// (BaseExceptionGroup) is drawn in a box: "+ Exception Group Traceback" over its frames, a margin
+// of "| " down its left, and a numbered box for each member, drawn two further in.
+
+// The traceback of `e` as lines, what caused it first; with `within`, only its frames from code
+// compiled under that name.
 fun pyFormatException(e : PyExc, seen : view List<PyExc>, within : string? = null) : List<string> {
   val text = pyFormatExceptionParts(e, true, { x -> pyTracebackEntries(within == null ? pyExcFrames(x) : __pyFramesWithin(pyExcFrames(x), within!!)) },
-                                    { x -> pyExcOnlyLines(x) }).join("")
+                                    { x -> pyExcOwnLines(x) }).join("")
   val lines = text.split("\n")
   return lines.isNotEmpty() and lines.last().isEmpty() ? lines.dropLast(1) : lines
 }
 
-// The exception's own lines, each without its line end: "Type: message", then its notes.
+// The exception's line and its notes' lines, each without its line end ("Type: message" one
+// entry however many lines the message has; a note one entry for each of its lines).
 fun pyExcOnlyLines(e : PyExc) : List<string> {
   val out : List<string> = [pyExcLine(e)]
-  val notes = e.dict == null ? pyUnbound : e.dict!!.get("__notes__", pyUnbound)
-  if (notes is List<any?>) {
-    for n in notes as List<any?> { out.add(n is string ? n as string : pyStr(n)) }
-  }
+  __pyNoteLines(e, out)
   return out
 }
 
-// Where CPython's traceback.TracebackException.format is in a format: how deep in exception
-// groups (each a box, its members drawn two further in), and whether a box is yet to be closed.
-class PyExcPrint {
-  var depth = 0
-  var needClose = false
-  val seen : List<PyExc> = []
-  view fun indent() : string => " ".repeat(2 * depth)
-  // `text` (lines, each ending in a line end) drawn at this depth: in a box, behind its margin.
-  fun emit(out : List<string>, text : string, margin : string = "|") {
+// What traceback.format_exception_only gives for one exception, each part without its line end:
+// a SyntaxError's place (file and line, the line's text, carets under the place), the line
+// "Type: message", then the notes' lines.
+fun pyExcOwnLines(e : PyExc) : List<string> {
+  val out : List<string> = []
+  if (e.cls.isSubtype(pySyntaxErrorType)) {
+    __pySyntaxPlace(e, out)
+    val name = pyExcTypeName(e.cls)
+    val msg = pyGetAttrOr(e, "msg", null)
+    out.add(name + ": " + (msg == null ? "<no detail available>" : __pyStrOr(msg, "<exception str() failed>")))
+  } else {
+    out.add(pyExcLine(e))
+  }
+  __pyNoteLines(e, out)
+  return out
+}
+
+internal fun __pyStrOr(x : any?, otherwise : string) : string {
+  try {
+    return pyStr(x)
+  } catch (t : PyError) {
+    return otherwise
+  }
+}
+
+// The lines of `e`'s notes, added to `out`: each note of a sequence of them (str() of one that is
+// not a string), cut at its line ends; anything else given as __notes__ shown by its repr.
+internal fun __pyNoteLines(e : PyExc, out : List<string>) {
+  val notes = e.dict == null ? null : e.dict!!.get("__notes__", null)
+  if (notes == null) { return }
+  val n = notes!!
+  val many = n is List<any?> or n is PyTuple or n is PyRange or (n is PyObject and pyIsSequenceClass((n as PyObject).cls))
+  if (!many) {
+    out.add(__pyReprOr(n, "<__notes__ repr() failed>"))
+    return
+  }
+  for note in pyIterable(n) {
+    val text = note is string ? note as string : __pyStrOr(note, "<note str() failed>")
+    for line in text.split("\n") { out.add(line) }
+  }
+}
+
+internal fun __pyReprOr(x : any?, otherwise : string) : string {
+  try {
+    return pyRepr(x)
+  } catch (t : PyError) {
+    return otherwise
+  }
+}
+
+// Where a SyntaxError is, as its traceback shows it: '  File "name", line N', the line's text
+// (spaces and form feeds before it, line ends after it, left out), and carets under the part
+// named: from offset to end_offset where both are on the line, to the line's end where the end is
+// on another line (or none is given), one caret where end_offset is not given or not after
+// offset. Columns count from 1; before the text's start, no carets.
+internal fun __pySyntaxPlace(e : PyExc, out : List<string>) {
+  val line = pyGetAttrOr(e, "lineno", null)
+  if (line == null) { return }
+  val file = pyGetAttrOr(e, "filename", null)
+  out.add("  File \"${file == null ? "<string>" : pyStr(file)}\", line ${pyStr(line)}")
+  val textAny = pyGetAttrOr(e, "text", null)
+  if (!(textAny is string)) { return }
+  var text = textAny as string
+  var end = text.size
+  while (end > 0 and text[end - 1] == '\n') { end -= 1 }
+  var start = 0
+  while (start < end and (text[start] == ' ' or text[start] == '\u{C}')) { start += 1 }
+  val shown = text[start..<end]
+  out.add("    " + shown)
+  val offset = pyGetAttrOr(e, "offset", null)
+  if (!(offset is int)) { return }
+  val col0 = (offset as int) - 1 - start
+  if (col0 < 0) { return }
+  val col = Math.min(col0, shown.size)
+  var stop = shown.size
+  val endLine = pyGetAttrOr(e, "end_lineno", null)
+  if (endLine != null and pyEqB(endLine, line)) {
+    val endOffset = pyGetAttrOr(e, "end_offset", null)
+    stop = endOffset is int ? Math.min((endOffset as int) - 1 - start, shown.size) : col
+  }
+  val width = Math.max(1, stop - col)
+  val sb = StringBuilder("    ")
+  for i in 0..<col { sb.append(pyIsSpace(shown[i]) ? shown[i] : ' ') }
+  sb.append("^".repeat(width))
+  out.add(sb.toString())
+}
+
+// How a traceback is written: how many members of a group are drawn (the rest counted), how deep
+// in groups within groups, and whether a context hidden behind a cause is passed over from the
+// start (`compact`, as format_exception and an uncaught exception have it), which decides where an
+// exception met twice is written.
+class PyTbOptions(val maxWidth : int = 15, val maxDepth : int = 10, val compact : bool = true)
+
+// An exception as it is to be written: the cause and context written before it (null where it
+// has none, or where that exception is written elsewhere already) and a group's members.
+class PyTbNode(val exc : PyExc) {
+  var cause : PyTbNode? = null
+  var context : PyTbNode? = null
+  var members : List<PyTbNode>? = null
+  // The one written before it: its cause, or its context unless that is suppressed.
+  view fun before() : PyTbNode? => cause != null ? cause : (exc.suppressContext ? null : context)
+}
+
+// The tree of what is written for `e`. Each exception is written once in a chain: a cause or
+// context met a second time is not written again. Members are written wherever they are, but
+// count as met. Which of two places gets an exception met twice follows CPython: the tree is
+// grown from a stack, so the last member's chains are taken first, and a group's members before
+// its context and its context before its cause.
+fun pyTbTree(e : PyExc, compact : bool) : PyTbNode {
+  val met = Set<int>()
+  val root = PyTbNode(e)
+  met.add(e.identity())
+  val todo : List<PyTbNode> = [root]
+  while (todo.isNotEmpty()) {
+    val n = todo.removeLast()
+    val x = n.exc
+    val cause = x.cause
+    if (cause is PyExc and __pyFirstMeeting(met, cause as PyExc)) {
+      n.cause = PyTbNode(cause as PyExc)
+      todo.add(n.cause!!)
+    }
+    val context = x.context
+    if (context is PyExc and (!compact or (cause == null and !x.suppressContext)) and __pyFirstMeeting(met, context as PyExc)) {
+      n.context = PyTbNode(context as PyExc)
+      todo.add(n.context!!)
+    }
+    if (x.cls.isSubtype(pyBaseExceptionGroupType) and x.args.items.size >= 2) {
+      val members : List<PyTbNode> = []
+      for m in pyIterable(x.args.items[1]) {
+        if (m is PyExc) {
+          met.add((m as PyExc).identity())
+          val node = PyTbNode(m as PyExc)
+          members.add(node)
+          todo.add(node)
+        }
+      }
+      n.members = members
+    }
+  }
+  return root
+}
+
+internal val __pyCauseText = "\nThe above exception was the direct cause of the following exception:\n\n"
+internal val __pyContextText = "\nDuring handling of the above exception, another exception occurred:\n\n"
+
+// Writes a tree out in parts. A box's content at depth d (d >= 1) has the margin of 2d spaces
+// and "| "; at depth 0 there is none. A group at the top is drawn at depth 1, its members at 2; a
+// group in a box at that box's depth, its members one further in.
+class PyTbWriter(val chain : bool, val frames : (PyExc) -> List<PyFrameEntry>, val only : (PyExc) -> List<string>,
+                 val options : PyTbOptions) {
+  val out : List<string> = []
+  // Set as the last member's box of a group is begun; whoever draws the closing line under a
+  // box clears it. A group is closed under its last member only if nothing inside that member
+  // closed a box first, as CPython draws them.
+  var closePending = false
+
+  fun put(depth : int, text : string, margin : string = "|") {
     if (depth == 0) {
       out.add(text)
       return
     }
+    val lead = " ".repeat(2 * depth) + margin + " "
     val sb = StringBuilder()
-    val lead = indent() + margin + " "
-    // Every line, an empty one too (CPython's textwrap.indent, told to take all), but for the
-    // nothing after the last line end.
-    val lines = text.split("\n")
-    for li in lines.indices {
-      if (li == lines.size - 1 and lines[li].isEmpty()) { continue }
-      sb.append(lead + lines[li] + "\n")
+    var from = 0
+    while (from < text.size) {
+      var to = text.indexOf("\n", from)
+      if (to < 0) { to = text.size - 1 }
+      sb.append(lead)
+      sb.append(text[from..to])
+      from = to + 1
     }
     out.add(sb.toString())
   }
+
+  // `n` and what led to it, the first cause first, each joined by the line that says how.
+  fun writeChain(n : PyTbNode, level : int, depth : int) {
+    if (!chain) {
+      writeOne(n, level, depth)
+      return
+    }
+    val links : List<PyTbNode> = [n]
+    var at = n.before()
+    while (at != null) {
+      links.add(at!!)
+      at = at!!.before()
+    }
+    for k in (links.size - 1) downTo 0 {
+      val x = links[k]
+      writeOne(x, level, depth)
+      if (k > 0) { put(depth, links[k - 1].cause === x ? __pyCauseText : __pyContextText) }
+    }
+  }
+
+  fun writeOne(n : PyTbNode, level : int, depth : int) {
+    val members = n.members
+    if (members == null) {
+      val stack = frames(n.exc)
+      if (stack.isNotEmpty()) {
+        put(depth, "Traceback (most recent call last):\n")
+        for p in pyFramesText(stack) { put(depth, p) }
+      }
+      for p in only(n.exc) { put(depth, p + "\n") }
+      return
+    }
+    if (level > 0 and level >= options.maxDepth) {
+      put(depth, "... (max_group_depth is ${options.maxDepth})\n")
+      return
+    }
+    val own = depth == 0 ? 1 : depth
+    val stack = frames(n.exc)
+    if (stack.isNotEmpty()) {
+      put(own, "Exception Group Traceback (most recent call last):\n", depth == 0 ? "+" : "|")
+      for p in pyFramesText(stack) { put(own, p) }
+    }
+    for p in only(n.exc) { put(own, p + "\n") }
+    val all = members!!.size
+    val shown = Math.min(all, Math.max(options.maxWidth, 0))
+    val boxes = all > shown ? shown + 1 : shown
+    val pad = " ".repeat(2 * own)
+    for i in 0..<boxes {
+      val last = i == boxes - 1
+      if (last) { closePending = true }
+      out.add(pad + (i == 0 ? "+-" : "  ") + "+---------------- ${i < shown ? (i + 1).toString() : "..."} ----------------\n")
+      if (i < shown) {
+        writeChain(members!![i], level + 1, own + 1)
+      } else {
+        val rest = all - shown
+        put(own + 1, "and $rest more exception${rest == 1 ? "" : "s"}\n")
+      }
+      if (last and closePending) {
+        out.add(pad + "  +------------------------------------\n")
+        closePending = false
+      }
+    }
+  }
 }
 
-// An exception as CPython's traceback module writes it, in parts each ending in a line end (what
-// traceback.format_exception gives): what caused it first (unless `chain` is false), its frames
-// (`frames` of it, outermost first) and its own lines (`only`); an exception group drawn in its
-// boxes, each member numbered, 15 at most and 10 deep, as CPython draws them.
+// An exception as traceback.format_exception writes it, in parts each ending in a line end: what
+// caused it first (unless `chain` is false), each with its frames (`frames` of it, outermost
+// first) and its own parts (`only`, each without its line end).
 fun pyFormatExceptionParts(e : PyExc, chain : bool, frames : (PyExc) -> List<PyFrameEntry>, only : (PyExc) -> List<string>,
-                           ctx : PyExcPrint = PyExcPrint()) : List<string> {
+                           options : PyTbOptions = PyTbOptions()) : List<string> {
+  val w = PyTbWriter(chain, frames, only, options)
+  w.writeChain(pyTbTree(e, options.compact), 0, 0)
+  return w.out
+}
+
+// The same, from a tree already grown (a TracebackException's).
+fun pyFormatTreeParts(n : PyTbNode, chain : bool, frames : (PyExc) -> List<PyFrameEntry>, only : (PyExc) -> List<string>,
+                      options : PyTbOptions) : List<string> {
+  val w = PyTbWriter(chain, frames, only, options)
+  w.writeChain(n, 0, 0)
+  return w.out
+}
+
+// Frames as a traceback writes them, a part for each; a run of the same frame (file, line and
+// function, as a recursion makes) after its third counted on one line instead.
+fun pyFramesText(stack : view List<PyFrameEntry>) : List<string> {
   val out : List<string> = []
-  // The chain, the first cause first.
-  val chained : List<view List<any?>> = []
-  var at : PyExc? = e
-  ctx.seen.add(e)
-  while (at != null) {
-    val x = at!!
-    var message : string? = null
-    var next : PyExc? = null
-    if (chain) {
-      val cause = x.cause
-      val context = x.context
-      if (cause is PyExc and !ctx.seen.any { it === cause }) {
-        message = "\nThe above exception was the direct cause of the following exception:\n\n"
-        next = cause as PyExc
-      } else if (context is PyExc and !x.suppressContext and !ctx.seen.any { it === context }) {
-        message = "\nDuring handling of the above exception, another exception occurred:\n\n"
-        next = context as PyExc
-      }
-    }
-    chained.add([message, x])
-    if (next != null) { ctx.seen.add(next!!) }
-    at = next
-  }
-  for k in (chained.size - 1) downTo 0 {
-    val message = chained[k][0]
-    val x = chained[k][1] as PyExc
-    val members = x.cls.isSubtype(pyBaseExceptionGroupType) and x.args.items.size >= 2 ? pyIterable(x.args.items[1]) : null
-    if (message != null) { ctx.emit(out, message as string) }
-    val stack = frames(x)
-    if (members == null) {
-      if (stack.isNotEmpty()) {
-        ctx.emit(out, "Traceback (most recent call last):\n")
-        for f in stack { ctx.emit(out, __pyFrameText(f)) }
-      }
-      for line in only(x) { ctx.emit(out, line + "\n") }
-    } else if (ctx.depth > 10) {
-      ctx.emit(out, "... (max_group_depth is 10)\n")
-    } else {
-      val top = ctx.depth == 0
-      if (top) { ctx.depth += 1 }
-      if (stack.isNotEmpty()) {
-        ctx.emit(out, "Exception Group Traceback (most recent call last):\n", top ? "+" : "|")
-        for f in stack { ctx.emit(out, __pyFrameText(f)) }
-      }
-      for line in only(x) { ctx.emit(out, line + "\n") }
-      val n = members!!.size <= 15 ? members!!.size : 16
-      ctx.needClose = false
-      for i in 0..<n {
-        val last = i == n - 1
-        if (last) { ctx.needClose = true }
-        val truncated = i >= 15
-        val title = truncated ? "..." : "${i + 1}"
-        out.add(ctx.indent() + (i == 0 ? "+-" : "  ") + "+---------------- $title ----------------\n")
-        ctx.depth += 1
-        if (!truncated) {
-          val member = members!![i]
-          if (member is PyExc) {
-            out.addAll(pyFormatExceptionParts(member as PyExc, chain, frames, only, ctx))
-          } else {
-            ctx.emit(out, pyStr(member) + "\n")
-          }
-        } else {
-          val remaining = members!!.size - 15
-          ctx.emit(out, "and $remaining more exception${remaining > 1 ? "s" : ""}\n")
-        }
-        if (last and ctx.needClose) {
-          out.add(ctx.indent() + "+------------------------------------\n")
-          ctx.needClose = false
-        }
-        ctx.depth -= 1
-      }
-      if (top) { ctx.depth = 0 }
-    }
+  var i = 0
+  while (i < stack.size) {
+    val f = stack[i]
+    var j = i + 1
+    while (j < stack.size and stack[j].line == f.line and stack[j].path == f.path and stack[j].name == f.name) { j += 1 }
+    val run = j - i
+    for k in 0..<Math.min(run, 3) { out.add(__pyFrameText(stack[i + k])) }
+    if (run > 3) { out.add(pyRepeatedLine(run - 3)) }
+    i = j
   }
   return out
 }
+
+// What a run of more than three of the same frame ends with.
+fun pyRepeatedLine(n : int) : string => "  [Previous line repeated $n more time${n == 1 ? "" : "s"}]\n"
 
 // A frame as a traceback writes it: two lines, or one where there is no text.
 internal fun __pyFrameText(f : view PyFrameEntry) : string {
@@ -548,7 +939,8 @@ internal fun __pyFrameText(f : view PyFrameEntry) : string {
   return text != null and text!!.isNotEmpty() ? head + "    ${text!!}\n" : head
 }
 
-// An error nothing caught, written to standard error as Python does; the exit code it makes.
+// An error nothing caught, written as CPython writes it: to sys.stderr where the program has put
+// something else there, to standard error otherwise; the exit code it makes.
 fun pyReportUncaught(t : Throwable) : int {
   val e = pyCaught(t)
   if (e.cls.isSubtype(pySystemExitType)) {
@@ -561,6 +953,25 @@ fun pyReportUncaught(t : Throwable) : int {
   }
   pyFlushOutput()
   if (__pySnippyDebug) { for f in pyExcFrames(e) { printError("  [ww] " + f) } }
+  val sys = pyModules.get("sys", null)
+  val target = sys == null ? null : pyGetAttrOr(sys, "stderr", null)
+  if (target != null and target !== pyStderr) {
+    try {
+      for part in pyFormatExceptionParts(e, true, { x -> pyTracebackEntries(pyExcFrames(x)) }, { x -> pyExcOwnLines(x) }) {
+        pyCallM1(target, "write", part)
+      }
+      return 1
+    } catch (t2 : PyError) {
+    }
+  }
   for line in pyFormatException(e, []) { printError(line) }
   return 1
+}
+
+// Whether `e` is met here for the first time; met from now on.
+internal fun __pyFirstMeeting(met : Set<int>, e : PyExc) : bool {
+  val id = e.identity()
+  if (id in met) { return false }
+  met.add(id)
+  return true
 }

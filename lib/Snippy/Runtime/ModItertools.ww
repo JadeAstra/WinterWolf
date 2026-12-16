@@ -1,7 +1,8 @@
 import Snippy.Text.*
 // itertools (the Snippy plan, part 5.3, step 2), in WinterWolf: each of its functions a type of
 // the module, whose objects are iterators taking each item as it is asked for, as CPython's;
-// groupby's groups share their iterator as CPython's do.
+// groupby's groups share their iterator as CPython's do (written from the Library Reference and
+// CPython 3.14's answers).
 
 internal val __pyItertoolsTypes : Map<string, PyType> = {:}
 
@@ -203,6 +204,11 @@ fun pyItertoolsModule() : PyModule {
   }
   m["groupby"] = __pyItType("groupby") { a ->
     a.only(["iterable", "key"])
+    val given = a.pos.size + a.kw.size
+    if (given > 2) { throw pyTypeError("groupby() takes at most 2 arguments ($given given)") }
+    if (a.pos.isNotEmpty() and a.has("iterable")) { throw pyTypeError("argument for groupby() given by name ('iterable') and position (1)") }
+    if (a.pos.size > 1 and a.has("key")) { throw pyTypeError("argument for groupby() given by name ('key') and position (2)") }
+    if (a.pos.isEmpty() and !a.has("iterable")) { throw pyTypeError("groupby() missing required argument 'iterable' (pos 1)") }
     PyGroupBy(pyIter(a.pos.isNotEmpty() ? a.pos[0] : a.get("iterable", null)), a.pos.size > 1 ? a.pos[1] : a.get("key", null))
   }
   m["islice"] = __pyItType("islice") { a ->
@@ -437,46 +443,58 @@ fun pyItertoolsModule() : PyModule {
   return pyNativeModule("itertools", m)
 }
 
-// groupby: (key, group) for each run of items of one key, each group taking its items from the
-// groupby's own iterator, and given none once the groupby moves on (CPython's groupby_next and
-// _grouper_next).
-class PyGroupBy(val it : any?, val keyFunc : any?) : PyIterator() {
-  var tgtkey : any? = pyUnbound
-  var currkey : any? = pyUnbound
-  var currvalue : any? = pyUnbound
-  var current : any? = null
+// groupby, written from the Library Reference and from what CPython 3.14 does: (key, group) for
+// each run of items with equal keys. The groups take their items from the groupby's own iterator,
+// so that a group is live only until the groupby moves on. An item read but not yet given out,
+// with its key, waits in the groupby for whichever asks next; keys are compared as
+// `group's key == item's key`.
+class PyGroupBy(val source : any?, val keyFunc : any?) : PyIterator() {
+  var waiting = false
+  var waitingItem : any? = null
+  var waitingKey : any? = null
+  var hasGroup = false
+  var groupKey : any? = null
+  var live : PyGrouper? = null
   override fun pyType() : PyType => __pyItType("groupby", null)
-  fun step() : bool {
-    val v = pyNext(it)
-    if (v === pyEnd) { return false }
-    currkey = keyFunc == null ? v : pyCall1(keyFunc, v)
-    currvalue = v
+
+  // Reads the next item and its key into the waiting place; false at the end of the items.
+  fun pull() : bool {
+    val item = pyNext(source)
+    if (item === pyEnd) { return false }
+    val key = keyFunc == null ? item : pyCall1(keyFunc, item)
+    waitingItem = item
+    waitingKey = key
+    waiting = true
     return true
   }
+
   override fun next() : any? {
-    current = null
+    live = null
     while (true) {
-      if (currkey === pyUnbound) {
-      } else if (tgtkey === pyUnbound) { break } else if (!pyEqB(tgtkey, currkey)) { break }
-      if (!step()) { return pyEnd }
+      if (!waiting and !pull()) { return pyEnd }
+      if (!hasGroup or !pyEqB(groupKey, waitingKey)) { break }
+      // An item of the group just left: passed over.
+      waiting = false
+      waitingItem = null
     }
-    tgtkey = currkey
-    val group = PyGrouper(this, tgtkey)
-    current = group
-    return PyTuple([tgtkey, group])
+    groupKey = waitingKey
+    hasGroup = true
+    val group = PyGrouper(this, groupKey)
+    live = group
+    return PyTuple([groupKey, group])
   }
 }
 
-class PyGrouper(val parent : PyGroupBy, val tgtkey : any?) : PyIterator() {
+// One group of a groupby: its items while it is the groupby's live group and their keys equal its own.
+class PyGrouper(val owner : PyGroupBy, val key : any?) : PyIterator() {
   override fun pyType() : PyType => __pyItType("_grouper", null)
   override fun next() : any? {
-    if (parent.current !== this) { return pyEnd }
-    if (parent.currvalue === pyUnbound) {
-      if (!parent.step()) { return pyEnd }
-    }
-    if (!pyEqB(tgtkey, parent.currkey)) { return pyEnd }
-    val r = parent.currvalue
-    parent.currvalue = pyUnbound
-    return r
+    if (owner.live !== this) { return pyEnd }
+    if (!owner.waiting and !owner.pull()) { return pyEnd }
+    if (!pyEqB(key, owner.waitingKey)) { return pyEnd }
+    val item = owner.waitingItem
+    owner.waiting = false
+    owner.waitingItem = null
+    return item
   }
 }

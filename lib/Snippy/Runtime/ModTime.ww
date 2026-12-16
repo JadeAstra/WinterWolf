@@ -1,7 +1,7 @@
 import Snippy.Text.*
 // time (the Snippy plan, part 5.3, step 3), in WinterWolf: the clocks, struct_time, gmtime and
-// localtime, and strftime as glibc's (which Linux's CPython hands it to) and strptime as CPython's
-// _strptime, both of which datetime uses too.
+// localtime, and strftime as glibc's (which Linux's CPython hands it to) and strptime as CPython 3.14
+// answers it (written from the Library Reference and those answers), both of which datetime uses too.
 
 // The names of the days (Monday 0, as tm_wday counts) and months, English as C's locale and
 // CPython's time give them: ww's LocalDate.dayName and monthName (U3).
@@ -26,32 +26,24 @@ fun pyOrdToYmd(n : int) : List<int> {
 }
 // Monday 0.
 fun pyWeekday(y : int, m : int, d : int) : int => LocalDate(y, m, d).dayOfWeek - 1
-// ISO year, week and weekday (1..7).
+// The ordinal of the Monday that starts ISO week 1 of `year`: week 1 is the week with the year's
+// first Thursday in it, so that Monday is the one on or before 4 January.
+fun pyIsoWeekOneMonday(year : int) : int {
+  val jan4 = pyYmdToOrd(year, 1, 4)
+  return jan4 - (jan4 + 6) % 7
+}
+
+// How many ISO weeks `year` has: 52 or 53.
+fun pyIsoWeeksIn(year : int) : int => (pyIsoWeekOneMonday(year + 1) - pyIsoWeekOneMonday(year)) / 7
+
+// ISO year, week and weekday (1..7) of a date. A week belongs to the year its Thursday is in.
 fun pyIsoCalendar(y : int, m : int, d : int) : List<int> {
+  val day = pyYmdToOrd(y, m, d)
+  val weekday = (day + 6) % 7
+  val thursday = day - weekday + 3
   var year = y
-  fun week1Monday(yr : int) : int {
-    val first = pyYmdToOrd(yr, 1, 1)
-    val firstWeekday = (first + 6) % 7
-    var monday = first - firstWeekday
-    if (firstWeekday > 3) { monday += 7 }
-    return monday
-  }
-  var week1 = week1Monday(year)
-  val today = pyYmdToOrd(y, m, d)
-  var week = __pyFdivI(today - week1, 7)
-  var day = __pyFmodI(today - week1, 7)
-  if (week < 0) {
-    year -= 1
-    week1 = week1Monday(year)
-    week = __pyFdivI(today - week1, 7)
-    day = __pyFmodI(today - week1, 7)
-  } else if (week >= 52) {
-    if (today >= week1Monday(year + 1)) {
-      year += 1
-      week = 0
-    }
-  }
-  return [year, week + 1, day + 1]
+  if (thursday < pyYmdToOrd(y, 1, 1)) { year -= 1 } else if (thursday > pyYmdToOrd(y, 12, 31)) { year += 1 }
+  return [year, (thursday - pyIsoWeekOneMonday(year)) / 7 + 1, weekday + 1]
 }
 internal fun __pyFdivI(a : int, b : int) : int => a.floorDiv(b)
 internal fun __pyFmodI(a : int, b : int) : int => a.mod(b)
@@ -332,11 +324,9 @@ fun pyStrptime(text : string, fmt0 : string) : PyParsed {
   if (out.hour12 >= 0) {
     out.hour = out.hour12 % 12 + (out.ampm == 1 ? 12 : 0)
   }
-  if (out.isoYear >= 0 and out.isoWeek >= 0 and out.weekday >= 0) {
-    val jan4 = pyYmdToOrd(out.isoYear, 1, 4)
-    val monday = jan4 - (jan4 + 6) % 7
-    val ymd = pyOrdToYmd(monday + (out.isoWeek - 1) * 7 + out.weekday)
-    out.year = ymd[0]; out.month = ymd[1]; out.day = ymd[2]
+  __pyStrpIsoDirectives(out)
+  if (out.isoYear >= 0) {
+    __pyStrpIsoDate(out)
   } else if (out.julian < 0 and out.weekOfYear >= 0 and out.weekday >= 0) {
     val first = pyYmdToOrd(out.year, 1, 1)
     val firstWeekday = (first + 6) % 7
@@ -355,6 +345,32 @@ fun pyStrptime(text : string, fmt0 : string) : PyParsed {
     throw pyValueError("day is out of range for month")
   }
   return out
+}
+
+// The ISO directives a strptime format had: %G with %V and a weekday, and %V only with %G (and so
+// not with %Y or %y), %j never with %G; else the ValueError CPython 3.14 gives.
+internal fun __pyStrpIsoDirectives(out : view PyParsed) {
+  val weekday = "a weekday directive ('%A', '%a', '%w', or '%u')."
+  if (out.isoYear >= 0) {
+    if (out.julian >= 0) { throw pyValueError("Day of the year directive '%j' is not compatible with ISO year directive '%G'. Use '%Y' instead.") }
+    if (out.isoWeek < 0 or out.weekday < 0) { throw pyValueError("ISO year directive '%G' must be used with the ISO week directive '%V' and $weekday") }
+  } else if (out.isoWeek >= 0) {
+    if (out.hadYear) { throw pyValueError("ISO week directive '%V' is incompatible with the year directive '%Y'. Use the ISO year '%G' instead.") }
+    throw pyValueError("ISO week directive '%V' must be used with the ISO year directive '%G' and $weekday")
+  }
+}
+
+// The date of an ISO year, week and weekday: the week's days counted on from week 1's Monday.
+internal fun __pyStrpIsoDate(out : PyParsed) {
+  // ISO year 0 ends the day before 1 January of year 1: wholly out of range.
+  if (out.isoYear == 0) { throw pyValueError("year must be in 1..9999, not 0") }
+  if (out.isoWeek == 53 and pyIsoWeeksIn(out.isoYear) == 52) { throw pyValueError("Invalid week: 53") }
+  val day = pyIsoWeekOneMonday(out.isoYear) + (out.isoWeek - 1) * 7 + out.weekday
+  if (day > pyYmdToOrd(9999, 12, 31)) { throw pyValueError("year must be in 1..9999, not 10000") }
+  val ymd = pyOrdToYmd(day)
+  out.year = ymd[0]
+  out.month = ymd[1]
+  out.day = ymd[2]
 }
 
 // ---- struct_time ----

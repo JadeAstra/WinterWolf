@@ -192,8 +192,16 @@ internal lazy val __pyOrderedDictType : PyType = __pyCType("OrderedDict", [pyDic
   },
   "copy": pyLibMethod("OrderedDict", "copy") { self, a -> pyCall1(pyTypeOf(self), self) },
   "__repr__": pyLibMethod("OrderedDict", "__repr__") { self, a ->
+    // ... where it is inside itself (one that holds itself), as CPython writes it.
     val d = __pyDictOf(self)
-    d.count == 0 ? "${__pyClassName(self)}()" : "${__pyClassName(self)}(${pyRepr(d)})"
+    if (d.count == 0) { "${__pyClassName(self)}()" } else if (__pyReprInside(self)) { "..." } else {
+      __pyReprStack.add(self)
+      try {
+        "${__pyClassName(self)}(${pyRepr(d)})"
+      } finally {
+        __pyReprStack.removeLast()
+      }
+    }
   }
 })
 
@@ -226,29 +234,61 @@ internal lazy val __pyDefaultDictType : PyType = __pyCType("defaultdict", [pyDic
 
 // ---- deque ----
 
-internal lazy val __pyDequeType : PyType = pyNativeType("deque", "collections", ["append", "appendleft", "pop", "popleft", "extend",
-  "extendleft", "rotate", "remove", "insert", "index", "count", "clear", "copy", "reverse", "__len__", "__getitem__", "__setitem__",
-  "__delitem__", "__iter__", "__reversed__", "__contains__", "__repr__", "__eq__", "__add__", "__mul__", "__iadd__", "__bool__",
-  "__copy__", "__lt__", "__le__", "__gt__", "__ge__"], { t, args, kw ->
+// deque(iterable=(), maxlen=None)'s arguments, checked: the iterable (or null) and the maxlen
+// (-1 for none).
+internal fun __pyDequeArgs(args : view List<any?>, kw : view List<string>?) : Pair<any?, int> {
   val a = PyArgs(args, kw, "deque()")
+  if (a.pos.size > 2) { throw pyTypeError("deque() takes at most 2 arguments (${a.pos.size} given)") }
+  a.only(["iterable", "maxlen"])
   val ml = a.pos.size > 1 ? a.pos[1] : a.get("maxlen", null)
   val maxlen = ml == null ? -1 : pyIndex(ml)
   if (ml != null and maxlen < 0) { throw pyValueError("maxlen must be non-negative") }
-  val d = PyDeque(maxlen)
-  val src = a.pos.isNotEmpty() ? a.pos[0] : a.get("iterable", null)
-  if (src != null) { for x in pyIterable(src) { d.push(x, true) } }
-  d
-})
+  return Pair(a.pos.isNotEmpty() ? a.pos[0] : a.get("iterable", null), maxlen)
+}
+
+// A deque's type; a class made from it gives its objects a deque of their own (layout 13), set
+// up by deque.__init__.
+internal lazy val __pyDequeType : PyType = __pyMakeDequeType()
+
+internal fun __pyMakeDequeType() : PyType {
+  val t = pyNativeType("deque", "collections", ["__init__", "append", "appendleft", "pop", "popleft", "extend",
+    "extendleft", "rotate", "remove", "insert", "index", "count", "clear", "copy", "reverse", "__len__", "__getitem__", "__setitem__",
+    "__delitem__", "__iter__", "__reversed__", "__contains__", "__repr__", "__eq__", "__add__", "__mul__", "__iadd__", "__bool__",
+    "__copy__", "__lt__", "__le__", "__gt__", "__ge__"], { t, args, kw ->
+    val given = __pyDequeArgs(args, kw)
+    val d = PyDeque(given.second)
+    if (given.first != null) { d.extendWith(given.first, true) }
+    d
+  })
+  t.layout = 13
+  t.dict["__hash__"] = null
+  return t
+}
+
+// The deque a value is, or is made from (an object of a class made from deque); null for another.
+internal fun __pyDequeOf(x : any?) : PyDeque? {
+  if (x is PyDeque) { return x as PyDeque }
+  if (x is PyObject and (x as PyObject).value is PyDeque) { return (x as PyObject).value as PyDeque }
+  return null
+}
 
 // Its items are ww's Deck (U25), quick at both ends as CPython's deque is.
-class PyDeque(val maxlen : int) : PyNative() {
+class PyDeque(var maxlen : int) : PyNative() {
   val items = Deck<any?>()
+  // The object of a class made from deque this is the deque of, or null.
+  var shell : PyObject? = null
   override fun pyType() : PyType => __pyDequeType
+  // What programs see: the object of the subclass where there is one.
+  fun me() : any? => shell ?: this
   // Added at one end, an item falling off the other where it is full.
   fun push(x : any?, right : bool) {
     if (maxlen == 0) { return }
     if (right) { items.addLast(x) } else { items.addFirst(x) }
     if (maxlen >= 0 and items.size > maxlen) { if (right) { items.removeFirst() } else { items.removeLast() } }
+  }
+  fun extendWith(src : any?, right : bool) {
+    val xs = pyIterable(src).toList()
+    for x in xs { push(x, right) }
   }
   // Where the first item equal to `x` (Python's ==) is, or -1.
   fun find(x : any?) : int {
@@ -261,18 +301,38 @@ class PyDeque(val maxlen : int) : PyNative() {
     if (i < 0 or i >= items.size) { throw pyIndexError("deque index out of range") }
     return i
   }
+  // A copy, of the subclass where it is one's: made by calling the class with it (and maxlen), as
+  // CPython's copy makes it.
+  fun copied() : any? {
+    if (shell == null) {
+      val d = PyDeque(maxlen)
+      d.items.addAll(items.toList())
+      return d
+    }
+    val args : List<any?> = [shell]
+    if (maxlen >= 0) { args.add(maxlen) }
+    return pyCallV(pyTypeOf(shell), args, null)
+  }
   override fun attr(name : string) : any? => name == "maxlen" ? (maxlen < 0 ? null : maxlen) : pyUnbound
   override fun call(name : string, a : PyArgs) : any? {
     val p = a.pos
     return when (name) {
+      // deque.__init__(iterable=(), maxlen=None): emptied, then filled again.
+      "__init__" -> {
+        val given = __pyDequeArgs(a.args, a.kw.isEmpty() ? null : a.kw.keys.toList())
+        items.clear()
+        maxlen = given.second
+        if (given.first != null) { extendWith(given.first, true) }
+        null
+      }
       "append" -> { push(p[0], true); null }
       "appendleft" -> { push(p[0], false); null }
       "pop", "popleft" -> {
         if (items.isEmpty()) { throw pyIndexError("pop from an empty deque") }
         name == "pop" ? items.removeLast() : items.removeFirst()
       }
-      "extend" -> { val xs = pyIterable(p[0]).toList(); for x in xs { push(x, true) }; null }
-      "extendleft" -> { val xs = pyIterable(p[0]).toList(); for x in xs { push(x, false) }; null }
+      "extend" -> { extendWith(p[0], true); null }
+      "extendleft" -> { extendWith(p[0], false); null }
       "rotate" -> {
         // As CPython's: the shorter way round, an item at a time from one end to the other.
         val n = items.size
@@ -307,13 +367,14 @@ class PyDeque(val maxlen : int) : PyNative() {
       }
       "count" -> items.count { pyEqB(it, p[0]) }
       "clear" -> { items.clear(); null }
-      "copy", "__copy__" -> { val d = PyDeque(maxlen); d.items.addAll(items.toList()); d }
+      "copy", "__copy__" -> copied()
       "reverse" -> {
         val turned = items.reversed()
         items.clear()
         items.addAll(turned)
         null
       }
+      "__hash__" -> throw pyTypeError("unhashable type: '${pyTypeName(this)}'")
       "__len__" -> items.size
       "__bool__" -> items.isNotEmpty()
       "__getitem__" -> items[at(p[0])]
@@ -322,28 +383,46 @@ class PyDeque(val maxlen : int) : PyNative() {
       "__iter__" -> PyListIter(items.toList())
       "__reversed__" -> PyListIter(items.reversed())
       "__contains__" -> items.any { pyEqB(it, p[0]) }
-      "__repr__" -> "deque(${pyRepr(items.toList())}${maxlen >= 0 ? ", maxlen=$maxlen" : ""})"
-      "__eq__" -> p[0] is PyDeque ? pyBuiltinEq(items.toList(), (p[0] as PyDeque).items.toList()) : pyNotImplemented
+      // Its class's name, its items, its maxlen; [...] where it is inside itself.
+      "__repr__" -> {
+        if (__pyReprInside(this)) { "[...]" } else {
+          __pyReprStack.add(this)
+          try {
+            val shown = shell == null ? "deque" : pyTypeOf(shell).name
+            "$shown([" + items.toList().map { pyRepr(it) }.join(", ") + "]${maxlen >= 0 ? ", maxlen=$maxlen" : ""})"
+          } finally {
+            __pyReprStack.removeLast()
+          }
+        }
+      }
+      "__eq__" -> {
+        val other = __pyDequeOf(p[0])
+        other == null ? pyNotImplemented : pyBuiltinEq(items.toList(), other!!.items.toList())
+      }
       "__lt__", "__le__", "__gt__", "__ge__" -> {
-        if (!(p[0] is PyDeque)) { pyNotImplemented } else {
+        val other = __pyDequeOf(p[0])
+        if (other == null) { pyNotImplemented } else {
           val x = items.toList()
-          val y = (p[0] as PyDeque).items.toList()
+          val y = other!!.items.toList()
           when (name) { "__lt__" -> pyLt(x, y); "__le__" -> pyLe(x, y); "__gt__" -> pyGt(x, y); else -> pyGe(x, y) }
         }
       }
       "__add__" -> {
-        if (!(p[0] is PyDeque)) { throw pyTypeError("can only concatenate deque (not \"${pyTypeName(p[0])}\") to deque") }
-        val d = PyDeque(maxlen)
-        for x in items.toList() { d.push(x, true) }
-        for x in (p[0] as PyDeque).items.toList() { d.push(x, true) }
-        d
+        val other = __pyDequeOf(p[0])
+        if (other == null) { throw pyTypeError("can only concatenate deque (not \"${pyTypeName(p[0])}\") to deque") }
+        val made = copied()
+        val d = __pyDequeOf(made)!!
+        for x in other!!.items.toList() { d.push(x, true) }
+        made
       }
-      "__iadd__" -> { for x in pyIterable(p[0]).toList() { push(x, true) }; this }
+      "__iadd__" -> { extendWith(p[0], true); me() }
       "__mul__" -> {
-        val d = PyDeque(maxlen)
+        val made = copied()
+        val d = __pyDequeOf(made)!!
         val xs = items.toList()
+        d.items.clear()
         for i in 0..<Math.max(0, pyIndex(p[0])) { for x in xs { d.push(x, true) } }
-        d
+        made
       }
       else -> throw pyAttributeError("'deque' object has no attribute '$name'", this, name)
     }
@@ -361,7 +440,12 @@ internal val __pyKeywords : frozen List<string> = ["False", "None", "True", "and
 // with a property for each field, made as CPython's collections.namedtuple makes it.
 fun pyNamedTuple(a : view PyArgs) : PyType {
   a.only(["rename", "defaults", "module"])
-  val typename = a.pos[0] as string
+  if (a.pos.size > 2) { throw pyTypeError("namedtuple() takes 2 positional arguments but ${a.pos.size} were given") }
+  if (a.pos.size < 2) {
+    val missing = ["typename", "field_names"][a.pos.size..]
+    throw pyTypeError("namedtuple() missing ${missing.size} required positional argument${missing.size == 1 ? "" : "s"}: ${pyNameList(missing)}")
+  }
+  val typename = pyStr(a.pos[0])
   val given = a.pos[1]
   var fields : List<string> = []
   if (given is string) {
@@ -404,6 +488,7 @@ fun pyNamedTuple(a : view PyArgs) : PyType {
     return o
   }
   members["__slots__"] = PyTuple([])
+  members["__doc__"] = "$typename(${fields.join(", ")})"
   members["_fields"] = PyTuple(fields)
   members["_field_defaults"] = fieldDefaults
   members["__match_args__"] = PyTuple(fields)
@@ -448,12 +533,14 @@ fun pyNamedTuple(a : view PyArgs) : PyType {
     d
   }
   val replace = pyLibMethod(typename, "_replace") { self, a2 ->
+    if (a2.pos.isNotEmpty()) { throw pyTypeError("$typename._replace() takes 1 positional argument but ${a2.pos.size + 1} were given") }
     val t = ((self as PyObject).value as PyTuple).items.toList()
+    val unknown : List<any?> = []
     for (k, v) in a2.kw {
       val i = fields.indexOf(k)
-      if (i < 0) { throw pyValueError("Got unexpected field names: ['$k']") }
-      t[i] = v
+      if (i < 0) { unknown.add(k) } else { t[i] = v }
     }
+    if (unknown.isNotEmpty()) { throw pyTypeError("Got unexpected field names: ${pyRepr(pyNewList(unknown))}") }
     make(pyTypeOf(self), t)
   }
   members["_replace"] = replace

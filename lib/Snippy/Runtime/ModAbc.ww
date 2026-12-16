@@ -1,212 +1,277 @@
 import Snippy.Text.*
-// abc (part 5.3, step 5), in WinterWolf, after CPython 3.14's abc.py and its C part _abc (whose
-// steps _py_abc.py gives in Python): ABCMeta, which gives each class its __abstractmethods__ and
-// keeps its virtual subclasses (register) and its caches of what is and is not a subclass; ABC;
+// abc (Snippy step 6), in WinterWolf, written from the Library Reference's abc page, PEP 3119 and
+// CPython 3.14's answers: ABCMeta, which gives each class it makes its __abstractmethods__ and
+// keeps the classes registered with it (its virtual subclasses) and what its checks found; ABC;
 // abstractmethod and the older abstractclassmethod, abstractstaticmethod and abstractproperty;
-// update_abstractmethods and get_cache_token. A class whose __abstractmethods__ are some cannot
-// be made (the runtime's pyMakeInstance refuses it, as CPython's object.__new__ does).
-// Registries and caches hold their classes, where CPython's hold them weakly.
+// update_abstractmethods and get_cache_token. A class whose __abstractmethods__ are some cannot be
+// made (the runtime's pyMakeInstance refuses it, as CPython's object.__new__ does). What a class
+// keeps holds its classes, where CPython's holds them weakly.
 
-// What ABCMeta keeps for each class (CPython's _abc._abc_data, the class's _abc_impl).
+// ---- What ABCMeta keeps for a class ----
+
 internal lazy val __pyAbcDataType : PyType = pyNativeType("_abc_data", "_abc", [], null)
+
+// A class's _abc_impl: the classes registered with it, in the order they were; the classes found
+// to be its subclasses, and those found not to be, with the registration count when that was
+// last found (a registration since makes those answers stale).
 class PyAbcData : PyNative() {
-  val registry : List<PyType> = []
-  val cache : List<PyType> = []
-  var negative : List<PyType> = []
-  var negativeVersion = 0
+  val registered : List<PyType> = []
+  val found : Map<int, PyType> = {:}
+  var refused : Map<int, PyType> = {:}
+  var refusedAt = 0
   override fun pyType() : PyType => __pyAbcDataType
   override fun call(name : string, a : PyArgs) : any? => throw pyAttributeError("'_abc_data' object has no attribute '$name'", this, name)
+  view fun isRegistered(t : view PyType) : bool => registered.any { it === t }
+  fun forget() {
+    found.clear()
+    refused = {:}
+  }
+  view fun wasFound(t : view PyType) : bool => t.identity() in found.keys
+  view fun wasRefused(t : view PyType) : bool => t.identity() in refused.keys
+  fun keepFound(t : PyType) { found[t.identity()] = t }
+  fun keepRefused(t : PyType) { refused[t.identity()] = t }
 }
 
-// Counts registrations: a negative cache older than it is stale.
-internal var __pyAbcInvalidation = 0
+// How many registrations there have been (get_cache_token).
+internal var __abcRegistrations = 0
 
-// How deep abc's own subclass checks are (typing's protocols let them through).
+// Above zero while abc asks of registered classes and subclasses whether a class is theirs
+// (typing lets a protocol that is not runtime checkable answer those).
 var pyAbcInternal = 0
 
-internal fun __abcHas(l : view List<PyType>, t : any?) : bool => l.any { it === t }
-internal fun __abcAdd(l : List<PyType>, t : any?) {
-  if (t is PyType and !__abcHas(l, t)) { l.add(t as PyType) }
-}
-
-internal fun __abcData(cls : any?) : PyAbcData {
+internal fun __abcDataOf(cls : any?) : PyAbcData {
+  if (cls is PyType) {
+    val own = (cls as PyType).dict["_abc_impl", default = null]
+    if (own is PyAbcData) { return own as PyAbcData }
+  }
   val d = pyGetAttrOr(cls, "_abc_impl", null)
   if (!(d is PyAbcData)) { throw pyTypeError("_abc_impl is set to a wrong type") }
   return d as PyAbcData
 }
 
+// ---- Abstract methods ----
+
 internal fun __abcIsAbstract(v : any?) : bool => v != null and pyTruth(pyGetAttrOr(v, "__isabstractmethod__", false))
 
-// The abstract methods of a class just made from `namespace` and `bases`: its own abstract ones and
-// those of its bases it has not overridden.
-internal fun __abcComputeAbstracts(cls : view PyType, own : view List<any?>, bases : view List<any?>) {
-  val abstracts = PySet(true)
-  var i = 0
-  while (i < own.size) {
-    if (__abcIsAbstract(own[i + 1])) { abstracts.add(own[i]) }
-    i += 2
-  }
-  for base in bases {
-    val names = pyGetAttrOr(base, "__abstractmethods__", null)
-    if (names == null) { continue }
-    for name in pyIterable(names) {
-      if (__abcIsAbstract(pyGetAttrOr(cls, pyStr(name), null))) { abstracts.add(name) }
+// The class's __abstractmethods__ set: those of `bases`' abstract names still abstract in it,
+// with its own abstract members (`own`, name and value by turns) when `ownFirst` is false, before
+// them when it is true (as ABCMeta.__new__ and update_abstractmethods each look).
+internal fun __abcSetAbstracts(cls : PyType, own : view List<any?>, bases : view List<any?>, ownFirst : bool) {
+  val names = PySet(true)
+  fun fromOwn() {
+    var i = 0
+    while (i < own.size) {
+      if (__abcIsAbstract(own[i + 1])) { names.add(own[i]) }
+      i += 2
     }
   }
-  pySetAttr(cls, "__abstractmethods__", abstracts)
+  if (ownFirst) { fromOwn() }
+  for b in bases {
+    val inherited = pyGetAttrOr(b, "__abstractmethods__", null)
+    if (inherited == null) { continue }
+    for n in __caAll(inherited) {
+      if (__abcIsAbstract(pyGetAttrOr(cls, pyStr(n), null))) { names.add(n) }
+    }
+  }
+  if (!ownFirst) { fromOwn() }
+  pySetAttr(cls, "__abstractmethods__", names)
 }
 
-// ABCMeta.__new__
+// ---- ABCMeta ----
+
+// ABCMeta.__new__(mcls, name, bases, namespace, /, **kwargs): the class type.__new__ makes, its
+// abstract methods worked out and its _abc_impl given.
 internal fun __pyAbcNew(args : view List<any?>, kw : view List<string>?) : any? {
   val a = PyArgs(args, kw, "ABCMeta.__new__()")
-  if (a.pos.size != 4) { throw pyTypeError("ABCMeta.__new__() takes exactly 4 positional arguments (${a.pos.size} given)") }
-  val mcls = a.pos[0] as PyType
-  val bases = pyIterable(a.pos[2])
-  val namespace = pyAsDict(a.pos[3])!!
+  val n = a.pos.size
+  if (n > 4) { throw pyTypeError("ABCMeta.__new__() takes 4 positional arguments but $n were given") }
+  if (n < 4) {
+    val missing = ["mcls", "name", "bases", "namespace"][n..]
+    throw pyTypeError("ABCMeta.__new__() missing ${missing.size} required positional argument${missing.size == 1 ? "" : "s"}: ${pyNameList(missing)}")
+  }
+  val mcls = a.pos[0]
+  if (!(mcls is PyType)) { throw pyTypeError("type.__new__(X): X is not a type object (${pyTypeName(mcls)})") }
+  val namespace = pyTypeNewChecked(a.pos[1], a.pos[2], a.pos[3])
+  val bases = (a.pos[2] as PyTuple).items
   val kwNames : List<string> = []
   val kwValues : List<any?> = []
   for (k, v) in a.kw {
     kwNames.add(k)
     kwValues.add(v)
   }
-  val cls = pyNewClass(mcls, a.pos[1] as string, bases, namespace, kwNames, kwValues)
+  val cls = pyNewClass(mcls as PyType, a.pos[1] as string, bases, namespace, kwNames, kwValues)
+  // type.__new__ is called from abc here: a class with no __module__ of its own is abc's.
+  if (!namespace.has("__module__")) {
+    pyTypeSetAttr(cls, "__module__", "abc")
+  }
   val own : List<any?> = []
   for k in namespace.keyList() {
     own.add(k)
     own.add(namespace.get(k, null))
   }
-  __abcComputeAbstracts(cls, own, bases)
+  __abcSetAbstracts(cls, own, bases, true)
   val data = PyAbcData()
-  data.negativeVersion = __pyAbcInvalidation
+  data.refusedAt = __abcRegistrations
   pyTypeSetAttr(cls, "_abc_impl", data)
   return cls
 }
 
+// register(subclass): `subclass` a virtual subclass of `cls` from now on; returned.
 internal fun __pyAbcRegister(cls : any?, subclass : any?) : any? {
   if (!(subclass is PyType)) { throw pyTypeError("Can only register classes") }
   if (pyIsSubclass(subclass, cls)) { return subclass }
+  // cls under subclass already: registering would make a loop.
   if (pyIsSubclass(cls, subclass)) { throw pyRuntimeError("Refusing to create an inheritance cycle") }
-  __abcAdd(__abcData(cls).registry, subclass)
-  __pyAbcInvalidation += 1
+  val data = __abcDataOf(cls)
+  if (!data.isRegistered(subclass as PyType)) { data.registered.add(subclass as PyType) }
+  __abcRegistrations += 1
   return subclass
 }
 
-internal fun __pyAbcInstanceCheck(cls : any?, instance : any?) : bool {
-  val data = __abcData(cls)
-  val subclass = pyGetAttr(instance, "__class__")
-  if (__abcHas(data.cache, subclass)) { return true }
-  val subtype = pyTypeOf(instance)
-  if (subtype === subclass) {
-    if (data.negativeVersion == __pyAbcInvalidation and __abcHas(data.negative, subclass)) { return false }
-    return __pyAbcSubclassCheckCall(cls, subclass)
+// cls.__subclasscheck__(c), looked up through the class as CPython asks it (a metaclass of
+// ABCMeta's may have its own).
+internal fun __abcAsk(cls : any?, c : any?) : bool {
+  if (cls is PyType and (cls as PyType).lookup("__subclasscheck__") === pyUnbound and __pyMetaCheck(cls as PyType, "__subclasscheck__") === __pyAbcSubclassCheckMethod) {
+    return __pyAbcSubclassCheck(cls, c)
   }
-  return __pyAbcSubclassCheckCall(cls, subclass) or __pyAbcSubclassCheckCall(cls, subtype)
+  return pyTruth(pyCall1(pyGetAttr(cls, "__subclasscheck__"), c))
 }
 
-// cls.__subclasscheck__(c), through the class, as CPython calls it.
-internal fun __pyAbcSubclassCheckCall(cls : any?, c : any?) : bool => pyTruth(pyCall1(pyGetAttr(cls, "__subclasscheck__"), c))
+// __instancecheck__: by the class the object says it is (__class__) and the one it is.
+internal fun __pyAbcInstanceCheck(cls : any?, instance : any?) : bool {
+  val data = __abcDataOf(cls)
+  val shown = pyGetAttr(instance, "__class__")
+  if (shown is PyType and data.wasFound(shown as PyType)) { return true }
+  val real = pyTypeOf(instance)
+  if (shown === real) {
+    if (data.refusedAt == __abcRegistrations and data.wasRefused(real)) { return false }
+    return __abcAsk(cls, real)
+  }
+  return __abcAsk(cls, shown) or __abcAsk(cls, real)
+}
 
-internal fun __pyAbcSubclassCheck(cls : any?, subclass : any?) : bool {
-  if (!(subclass is PyType)) { throw pyTypeError("issubclass() arg 1 must be a class") }
-  val data = __abcData(cls)
-  if (__abcHas(data.cache, subclass)) { return true }
-  if (data.negativeVersion < __pyAbcInvalidation) {
-    data.negative = []
-    data.negativeVersion = __pyAbcInvalidation
-  } else if (__abcHas(data.negative, subclass)) {
+// __subclasscheck__: what was found before; else the class's __subclasshook__; else whether cls is
+// in c's MRO, c is registered or under a registered class, or under one of cls's subclasses.
+// Each answer but a registered class's own is kept.
+internal fun __pyAbcSubclassCheck(cls : any?, c : any?) : bool {
+  if (!(c is PyType)) { throw pyTypeError("issubclass() arg 1 must be a class") }
+  val t = c as PyType
+  val data = __abcDataOf(cls)
+  if (data.wasFound(t)) { return true }
+  if (data.refusedAt != __abcRegistrations) {
+    data.refused = {:}
+    data.refusedAt = __abcRegistrations
+  } else if (data.wasRefused(t)) {
     return false
   }
-  val ok = pyCall1(pyGetAttr(cls, "__subclasshook__"), subclass)
-  if (ok !== pyNotImplemented) {
-    if (!(ok is bool)) { throw pyError(pyAssertionErrorType, "__subclasshook__ must return either False, True, or NotImplemented") }
-    if (ok as bool) { __abcAdd(data.cache, subclass) } else { __abcAdd(data.negative, subclass) }
-    return ok as bool
+  val hook = pyCall1(pyGetAttr(cls, "__subclasshook__"), t)
+  if (hook !== pyNotImplemented) {
+    if (!(hook is bool)) { throw pyError(pyAssertionErrorType, "__subclasshook__ must return either False, True, or NotImplemented") }
+    if (hook as bool) { data.keepFound(t) } else { data.keepRefused(t) }
+    return hook as bool
   }
-  if ((subclass as PyType).mro.any { it === cls }) {
-    __abcAdd(data.cache, subclass)
+  if (cls is PyType and t.isSubtype(cls as PyType)) {
+    data.keepFound(t)
     return true
   }
-  // A class registered itself is one, without being cached (as _abc.c's fast path).
-  if (__abcHas(data.registry, subclass)) { return true }
-  // What these ask of the registered classes and the subclasses is abc's own asking (a protocol
-  // that is not runtime checkable lets it: typing's _allow_reckless_class_checks).
+  if (data.isRegistered(t)) { return true }
+  var yes = false
   pyAbcInternal += 1
   try {
-    for r in data.registry.toList() {
-      if (pyIsSubclass(subclass, r)) {
-        __abcAdd(data.cache, subclass)
-        return true
+    for r in data.registered.toList() {
+      if (pyIsSubclass(t, r)) {
+        yes = true
+        break
       }
     }
-    for s in pyIterable(pyCall0(pyGetAttr(cls, "__subclasses__"))) {
-      if (pyIsSubclass(subclass, s)) {
-        __abcAdd(data.cache, subclass)
-        return true
+    if (!yes) {
+      for s in __caAll(pyCall0(pyGetAttr(cls, "__subclasses__"))) {
+        if (pyIsSubclass(t, s)) {
+          yes = true
+          break
+        }
       }
     }
   } finally {
     pyAbcInternal -= 1
   }
-  __abcAdd(data.negative, subclass)
-  return false
+  if (yes) { data.keepFound(t) } else { data.keepRefused(t) }
+  return yes
 }
 
-internal fun __pyAbcSetRepr(l : view List<PyType>) : string => l.isEmpty() ? "set()" : "{" + l.map { pyRepr(it) }.join(", ") + "}"
+// A class as _dump_registry writes it: as CPython's weak reference to it would be.
+internal fun __abcRefText(t : PyType) : string => "<weakref at ${pyHexId(t)}; to '${pyTypeOf(t).name}' at ${pyHexId(t)} (${t.name})>"
+internal fun __abcSetText(ts : view List<PyType>) : string => ts.isEmpty() ? "set()" : "{" + ts.map { __abcRefText(it) }.join(", ") + "}"
+
+// ABCMeta's two checks, which isinstance and issubclass call straight through where a class's
+// metaclass has them (Types.ww).
+internal lazy val __pyAbcInstanceCheckMethod : PyBuiltin = pyLibMethod("ABCMeta", "__instancecheck__") { cls, a ->
+  __pyAbcInstanceCheck(cls, __caOne(a, "ABCMeta.__instancecheck__", "instance"))
+}
+internal lazy val __pyAbcSubclassCheckMethod : PyBuiltin = pyLibMethod("ABCMeta", "__subclasscheck__") { cls, a ->
+  __pyAbcSubclassCheck(cls, __caOne(a, "ABCMeta.__subclasscheck__", "subclass"))
+}
 
 internal lazy val __pyAbcMetaType : PyType = pyLibClass("ABCMeta", "abc", [pyTypeType], {
+  "__doc__": "Metaclass for defining Abstract Base Classes (ABCs).",
   "__new__": PyStaticMethod(PyBuiltin("__new__", { args, kw -> __pyAbcNew(args, kw) })),
-  "register": pyLibMethod("ABCMeta", "register") { cls, a -> __pyAbcRegister(cls, a.pos[0]) },
-  "__instancecheck__": pyLibMethod("ABCMeta", "__instancecheck__") { cls, a -> __pyAbcInstanceCheck(cls, a.pos[0]) },
-  "__subclasscheck__": pyLibMethod("ABCMeta", "__subclasscheck__") { cls, a -> __pyAbcSubclassCheck(cls, a.pos[0]) },
+  "register": pyLibMethod("ABCMeta", "register") { cls, a -> __pyAbcRegister(cls, __caOne(a, "ABCMeta.register", "subclass")) },
+  "__instancecheck__": __pyAbcInstanceCheckMethod,
+  "__subclasscheck__": __pyAbcSubclassCheckMethod,
   "_dump_registry": pyLibMethod("ABCMeta", "_dump_registry") { cls, a ->
-    val data = __abcData(cls)
-    val file = __eArg(a, 0, "file", null)
-    fun out(s : string) {
+    val file = __caOr(__caAt(__caBind(a, "ABCMeta._dump_registry", ["file"], 0), 0), null)
+    val data = __abcDataOf(cls)
+    fun line(s : string) {
       if (file == null) { pyCall1(pyBuiltin("print"), s) } else { pyCallM1(file, "write", s + "\n") }
     }
-    out("Class: ${pyStr(pyGetAttr(cls, "__module__"))}.${pyStr(pyGetAttr(cls, "__qualname__"))}")
-    out("Inv. counter: $__pyAbcInvalidation")
-    out("_abc_registry: ${__pyAbcSetRepr(data.registry)}")
-    out("_abc_cache: ${__pyAbcSetRepr(data.cache)}")
-    out("_abc_negative_cache: ${__pyAbcSetRepr(data.negative)}")
-    out("_abc_negative_cache_version: ${data.negativeVersion}")
+    line("Class: ${pyStr(pyGetAttr(cls, "__module__"))}.${pyStr(pyGetAttr(cls, "__qualname__"))}")
+    line("Inv. counter: $__abcRegistrations")
+    line("_abc_registry: ${__abcSetText(data.registered)}")
+    line("_abc_cache: ${__abcSetText(data.found.values.toList())}")
+    line("_abc_negative_cache: ${__abcSetText(data.refused.values.toList())}")
+    line("_abc_negative_cache_version: ${data.refusedAt}")
     null
   },
-  "_abc_registry_clear": pyLibMethod("ABCMeta", "_abc_registry_clear") { cls, a -> __abcData(cls).registry.clear(); null },
+  "_abc_registry_clear": pyLibMethod("ABCMeta", "_abc_registry_clear") { cls, a ->
+    __abcDataOf(cls).registered.clear()
+    null
+  },
   "_abc_caches_clear": pyLibMethod("ABCMeta", "_abc_caches_clear") { cls, a ->
-    val data = __abcData(cls)
-    data.cache.clear()
-    data.negative = []
+    __abcDataOf(cls).forget()
     null
   }
 })
 
-internal lazy val __pyAbcType : PyType = __pyMakeAbc()
+// ABC: a class with ABCMeta as its metaclass, to subclass.
+internal lazy val __pyAbcType : PyType = __pyAbcNew([__pyAbcMetaType, "ABC", pyEmptyTuple, __pyAbcNamespace()], null) as PyType
 
-internal fun __pyMakeAbc() : PyType {
+internal fun __pyAbcNamespace() : PyDict {
   val ns = PyDict()
   ns.set("__module__", "abc")
   ns.set("__qualname__", "ABC")
   ns.set("__doc__", "Helper class that provides a standard way to create an ABC using\ninheritance.")
   ns.set("__slots__", pyEmptyTuple)
-  return __pyAbcNew([__pyAbcMetaType, "ABC", pyEmptyTuple, ns], null) as PyType
+  return ns
 }
+
+// ---- The functions ----
 
 internal fun __pyAbstractMethod(f : any?) : any? {
   pySetAttr(f, "__isabstractmethod__", true)
   return f
 }
 
-// update_abstractmethods(cls): the abstract methods worked out again, after a class changed.
+// update_abstractmethods(cls): the abstract methods worked out again after the class changed;
+// a class with no __abstractmethods__ (not made by ABCMeta) left as it is.
 internal fun __pyUpdateAbstractMethods(cls : any?) : any? {
-  if (!pyTruth(pyHasAttr(cls, "__abstractmethods__"))) { return cls }
+  if (!pyTruth(pyHasAttr(cls, "__abstractmethods__")) or !(cls is PyType)) { return cls }
   val t = cls as PyType
   val own : List<any?> = []
   for (k, v) in t.dict {
     own.add(k)
     own.add(v)
   }
-  __abcComputeAbstracts(t, own, pyListOfAny(t.bases))
+  __abcSetAbstracts(t, own, pyListOfAny(t.bases), false)
   return cls
 }
 
@@ -214,15 +279,16 @@ fun pyAbcModule() : PyModule {
   val m : Map<string, any?> = {:}
   m["ABCMeta"] = __pyAbcMetaType
   m["ABC"] = __pyAbcType
-  m["abstractmethod"] = __pyB("abstractmethod") { a -> __pyAbstractMethod(a.pos[0]) }
-  m["abstractclassmethod"] = __pyB("abstractclassmethod") { a -> PyClassMethod(__pyAbstractMethod(a.pos[0])) }
-  m["abstractstaticmethod"] = __pyB("abstractstaticmethod") { a -> PyStaticMethod(__pyAbstractMethod(a.pos[0])) }
+  m["abstractmethod"] = __pyB("abstractmethod") { a -> __pyAbstractMethod(__caOne(a, "abstractmethod", "funcobj", 0)) }
+  m["abstractclassmethod"] = __pyB("abstractclassmethod") { a -> PyClassMethod(__pyAbstractMethod(__caOne(a, "abstractclassmethod", "callable", 0))) }
+  m["abstractstaticmethod"] = __pyB("abstractstaticmethod") { a -> PyStaticMethod(__pyAbstractMethod(__caOne(a, "abstractstaticmethod", "callable", 0))) }
   m["abstractproperty"] = __pyB("abstractproperty") { a ->
-    val p = PyProperty(__eArg(a, 0, "fget", null), __eArg(a, 1, "fset", null), __eArg(a, 2, "fdel", null), __eArg(a, 3, "doc", null))
+    val got = __caBind(a, "abstractproperty", ["fget", "fset", "fdel", "doc"], 0, 0)
+    val p = PyProperty(__caOr(__caAt(got, 0), null), __caOr(__caAt(got, 1), null), __caOr(__caAt(got, 2), null), __caOr(__caAt(got, 3), null))
     p.abstract = true
     p
   }
-  m["get_cache_token"] = __pyB("get_cache_token") { a -> __pyAbcInvalidation }
-  m["update_abstractmethods"] = __pyB("update_abstractmethods") { a -> __pyUpdateAbstractMethods(a.pos[0]) }
+  m["get_cache_token"] = __pyB("get_cache_token") { a -> __abcRegistrations }
+  m["update_abstractmethods"] = __pyB("update_abstractmethods") { a -> __pyUpdateAbstractMethods(__caOne(a, "update_abstractmethods", "cls", 0)) }
   return pyNativeModule("abc", m)
 }

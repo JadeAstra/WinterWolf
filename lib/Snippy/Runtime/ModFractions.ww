@@ -1,415 +1,801 @@
 import Snippy.Text.*
-// fractions (the Snippy plan, part 5.3, step 3), in WinterWolf: Fraction as CPython's, a Python
-// class (which a program may subclass) whose objects keep a numerator and a denominator, in
-// lowest terms, the denominator positive. With ints and Fractions it stays exact; with floats and
-// complex numbers it becomes a float or a complex, as CPython's _operator_fallbacks make it.
+// fractions, written from the Library Reference and CPython 3.14's answers: Fraction, a Python
+// class a program may subclass, whose objects hold a PyFractionValue (a numerator and a positive
+// denominator, in lowest terms) as their value. With ints and Fractions its arithmetic stays exact
+// and gives a Fraction; with a float it gives a float, with a complex a complex. Strings, floats,
+// Decimals and anything with as_integer_ratio() make one; format() takes the float presentation
+// types worked out exactly, and no type at all (the fraction itself, padded).
 
-// ---- Rationals as two BigInts ----
+// ---- Ratios of two BigInts, which datetime and statistics use too ----
 
-// n / d, correctly rounded to a float (as Python's int / int).
-fun pyRatioToFloat(n : view BigInt, d : view BigInt) : float {
-  if (n.isZero) { return 0.0 }
-  val negative = (n < 0) != (d < 0)
-  val an = n.abs()
-  val ad = d.abs()
-  var s = 55 + ad.bitLength - an.bitLength
-  if (s < 0) { s = 0 }
-  val scaled = an << s
-  val q = scaled / ad
-  val exact = q * ad == scaled
-  val f = pyExactToFloat((q << 1) + (exact ? 0 : 1), -s - 1)
-  return negative ? -f : f
+// n / d, correctly rounded to a float, as Python's int / int: OverflowError past the largest float.
+fun pyRatioToFloat(n : BigInt, d : BigInt) : float {
+  val f = n.divideToFloat(d)
+  if (f.isInfinite()) { throw pyOverflowError("integer division result too large for a float") }
+  return f
 }
 
-// The round-half-to-even of n / d, as an int.
+// n / d rounded to the nearest int, a half to the even one.
 fun pyRoundHalfEven(n : BigInt, d : BigInt) : BigInt {
-  var q = n.floorDiv(d)
-  val r = n - q * d
-  val twice = r * 2
-  if (twice > d or (twice == d and q.testBit(0))) { q = q + 1 }
-  return q
+  val q = n.floorDiv(d)
+  val twice = (n - q * d) * 2
+  return twice > d or (twice == d and q.testBit(0)) ? q + 1 : q
 }
 
-// ---- Fraction ----
-
-internal fun __pyNum(f : any?) : BigInt => pyBig(pyGetAttr(f, "_numerator"))
-internal fun __pyDen(f : any?) : BigInt => pyBig(pyGetAttr(f, "_denominator"))
-
-// A Fraction of class `cls`, n / d in lowest terms, the sign on n.
-fun pyMakeFraction(cls : any?, n0 : BigInt, d0 : view BigInt, normalize : bool = true) : any? {
-  var n = n0
-  var d = d0
-  if (d.isZero) { throw pyZeroDivisionError("Fraction(${n}, 0)") }
-  if (normalize) {
-    var g = n.gcd(d).abs()
-    if (d < 0) { g = -g }
-    if (!g.isZero) { n = n / g; d = d / g }
-  }
-  val o = PyObject(cls as PyType)
-  o.dict = PyDict()
-  o.dict!!.set("_numerator", pyNorm(n))
-  o.dict!!.set("_denominator", pyNorm(d))
-  return o
-}
-
-internal fun __pyFrac(n : BigInt, d : view BigInt) : any? => pyMakeFraction(__pyFractionType, n, d)
-
-// Whether x is a Rational: an int or a Fraction (or anything with numerator and denominator).
-internal fun __pyIsRational(x : any?) : bool => pyIsInt(x) or pyIsInstance(x, __pyFractionType)
-internal fun __pyNumOf(x : any?) : BigInt => pyIsInt(x) ? pyBig(pyIndexValue(x)) : __pyNum(x)
-internal fun __pyDenOf(x : any?) : BigInt => pyIsInt(x) ? BigInt.of(1) : __pyDen(x)
-
-// A float as n / d exactly.
+// A float as n / d exactly, d a power of two and the pair in lowest terms.
 fun pyFloatRatio(x : float) : Pair<BigInt, BigInt> {
   if (x.isNaN()) { throw pyValueError("cannot convert NaN to integer ratio") }
   if (x.isInfinite()) { throw pyOverflowError("cannot convert Infinity to integer ratio") }
   val p = pyFloatExact(x)
-  if (p.second >= 0) { return Pair(p.first << p.second, BigInt.of(1)) }
-  return Pair(p.first, BigInt.of(1) << (-p.second))
+  var m = p.first
+  var e = p.second
+  if (m.isZero) { return Pair(m, __frOne) }
+  while (e < 0 and !m.testBit(0)) {
+    m = m >> 1
+    e += 1
+  }
+  return e >= 0 ? Pair(m << e, __frOne) : Pair(m, __frOne << (-e))
 }
 
-// Fraction(text), as CPython reads it: a sign, digits with _, /digits, or a point and an exponent.
-internal fun __pyFractionFromText(s0 : string) : Pair<BigInt, BigInt> {
-  val bad = { -> pyValueError("Invalid literal for Fraction: ${pyRepr(s0)}") }
-  val s = s0.trim()
-  var i = 0
-  var negative = false
-  if (i < s.size and (s[i] == '+' or s[i] == '-')) { negative = s[i] == '-'; i += 1 }
+// ---- What a Fraction holds ----
+
+// A Fraction's numerator and denominator. Those Fraction makes are in lowest terms with den > 0;
+// an as_integer_ratio() answer is kept as it was given, as CPython keeps it.
+class PyFractionValue(val num : BigInt, val den : BigInt) {
+  val isInteger : bool get() => den == __frOne
+}
+
+internal val __frOne : BigInt = BigInt.of(1)
+internal val __frZero : BigInt = BigInt.of(0)
+internal val __frTen : BigInt = BigInt.of(10)
+
+// The value of a Fraction (or of an object of a subclass), or null for anything else.
+internal fun __frValue(x : any?) : PyFractionValue? {
+  if (x is PyObject) {
+    val v = (x as PyObject).value
+    if (v is PyFractionValue) { return v as PyFractionValue }
+  }
+  return null
+}
+
+// An int (a bool, an int subclass's object) as a BigInt, or null for anything else.
+internal fun __frInt(x : any?) : BigInt? {
+  if (x is int) { return BigInt.of(x as int) }
+  if (x is BigInt) { return x as BigInt }
+  if (x is bool) { return (x as bool) ? __frOne : __frZero }
+  if (x is PyObject and (x as PyObject).cls.layout == 5) { return pyBig(pyIndexValue((x as PyObject).value)) }
+  return null
+}
+
+// x as a Rational (an int or a Fraction), or null for anything else.
+internal fun __frRational(x : any?) : PyFractionValue? {
+  val v = __frValue(x)
+  if (v != null) { return v }
+  val i = __frInt(x)
+  return i == null ? null : PyFractionValue(i!!, __frOne)
+}
+
+// A Fraction of class `cls` holding n / d as they are.
+internal fun __frObject(cls : PyType, n : BigInt, d : BigInt) : PyObject {
+  val o = PyObject(cls)
+  if (cls.slots != null) { o.dict = null }
+  o.value = PyFractionValue(n, d)
+  return o
+}
+
+// n / d in lowest terms, the sign on n, as a Fraction of class `cls`.
+internal fun __frReduced(cls : PyType, n : BigInt, d : BigInt) : PyObject {
+  if (d.isZero) { throw pyZeroDivisionError("Fraction($n, 0)") }
+  if (d == __frOne) { return __frObject(cls, n, d) }
+  var g = n.gcd(d).abs()
+  if (d < 0) { g = -g }
+  return g == __frOne ? __frObject(cls, n, d) : __frObject(cls, n / g, d / g)
+}
+
+internal fun __frNew(n : BigInt, d : BigInt) : PyObject => __frReduced(__frType, n, d)
+
+// A Fraction as a float, as Python's numerator / denominator.
+internal fun __frFloat(v : PyFractionValue) : float => pyRatioToFloat(v.num, v.den)
+
+// A float or a complex (or an object of a subclass of either) as the float or complex it is; anything else as it is.
+internal fun __frInexact(x : any?) : any? {
+  if (x is PyObject) {
+    val o = x as PyObject
+    if (o.cls.layout == 6 or o.cls.layout == 10) { return o.value }
+  }
+  return x
+}
+
+internal fun __frDivZero() : PyError => pyZeroDivisionError("Fraction(1, 0)")
+
+// ---- Text ----
+
+// The value of decimal digit c (ASCII or another script's), or -1 where it is none.
+internal fun __frDigit(c : char) : int {
+  if (c >= '0' and c <= '9') { return c.code - 48 }
+  if (c.code < 128 or pyCategory(pyOrd(c)) != "Nd") { return -1 }
+  return __pyUnicodeDigit(c)
+}
+
+// Fraction(text): blanks around it; a sign; then digits, a / and digits (blanks allowed around
+// the /), or digits with a point and an exponent; _ between two digits anywhere.
+internal fun __frFromText(text : string) : Pair<BigInt, BigInt> {
+  val bad = { -> pyValueError("Invalid literal for Fraction: ${pyRepr(text)}") }
+  var start = 0
+  var end = text.size
+  while (start < end and pyIsSpace(text[start])) { start += 1 }
+  while (end > start and pyIsSpace(text[end - 1])) { end -= 1 }
+  var i = start
+  // A run of digits with single _ between them, as ASCII digits; "" where there is none.
   fun digits() : string {
-    val start = i
-    while (i < s.size and ((s[i] >= '0' and s[i] <= '9') or (s[i] == '_' and i > start and i + 1 < s.size and s[i + 1] >= '0' and s[i + 1] <= '9'))) { i += 1 }
-    return s[start..<i].replace("_", "")
-  }
-  val whole = digits()
-  var n = BigInt.of(0)
-  var d = BigInt.of(1)
-  if (i < s.size and s[i] == '/') {
-    if (whole.isEmpty()) { throw bad() }
-    i += 1
-    val den = digits()
-    if (den.isEmpty() or i != s.size) { throw bad() }
-    n = BigInt.parse(whole)
-    d = BigInt.parse(den)
-  } else {
-    var frac = ""
-    if (i < s.size and s[i] == '.') {
-      i += 1
-      frac = digits()
-    }
-    if (whole.isEmpty() and frac.isEmpty()) { throw bad() }
-    var exp = 0
-    if (i < s.size and (s[i] == 'e' or s[i] == 'E')) {
-      i += 1
-      var eNeg = false
-      if (i < s.size and (s[i] == '+' or s[i] == '-')) { eNeg = s[i] == '-'; i += 1 }
-      val e = digits()
-      if (e.isEmpty()) { throw bad() }
-      exp = e.toInt()
-      if (eNeg) { exp = -exp }
-    }
-    if (i != s.size) { throw bad() }
-    n = BigInt.parse((whole + frac).isEmpty() ? "0" : whole + frac)
-    exp -= frac.size
-    if (exp >= 0) { n = n * BigInt.of(10).pow(exp) } else { d = BigInt.of(10).pow(-exp) }
-  }
-  if (d.isZero) { throw pyZeroDivisionError("Fraction(${n}, 0)") }
-  return Pair(negative ? -n : n, d)
-}
-
-// What a Fraction op another is: a Fraction with a Rational, a float with a float, a complex
-// with a complex; NotImplemented with anything else (CPython's forward and reverse fallbacks).
-internal fun __pyFracOp(a : any?, b : any?, reverse : bool, exact : (BigInt, BigInt, BigInt, BigInt) -> any?, inexact : (any?, any?) -> any?) : any? {
-  if (__pyIsRational(b)) {
-    val x = reverse ? b : a
-    val y = reverse ? a : b
-    return exact(__pyNumOf(x), __pyDenOf(x), __pyNumOf(y), __pyDenOf(y))
-  }
-  if (b is float) {
-    val fa = pyRatioToFloat(__pyNum(a), __pyDen(a))
-    return reverse ? inexact(b, fa) : inexact(fa, b)
-  }
-  if (b is Complex) {
-    val ca = Complex(pyRatioToFloat(__pyNum(a), __pyDen(a)), 0.0)
-    return reverse ? inexact(b, ca) : inexact(ca, b)
-  }
-  return pyNotImplemented
-}
-
-internal fun __pyFracDivZero(n : view BigInt, d : view BigInt) {
-  if (d.isZero) { throw pyZeroDivisionError("Fraction(${n}, 0)") }
-}
-
-internal fun __pyFracMethod(name : string, reverse : bool, exact : (BigInt, BigInt, BigInt, BigInt) -> any?, inexact : (any?, any?) -> any?) : PyBuiltin =>
-  pyLibMethod("Fraction", name) { self, a -> __pyFracOp(self, a.pos[0], reverse, exact, inexact) }
-
-internal fun __pyFracCompare(self : any?, other : any?, op : (BigInt, BigInt) -> bool) : any? {
-  if (__pyIsRational(other)) { return op(__pyNum(self) * __pyDenOf(other), __pyDen(self) * __pyNumOf(other)) }
-  if (other is float) {
-    val f = other as float
-    if (f.isNaN() or f.isInfinite()) { return op(BigInt.of(0), f.isNaN() ? BigInt.of(0) : (f > 0.0 ? BigInt.of(1) : BigInt.of(-1))) and !f.isNaN() }
-    val r = pyFloatRatio(f)
-    return op(__pyNum(self) * r.second, __pyDen(self) * r.first)
-  }
-  return pyNotImplemented
-}
-
-// Fraction's hash, as CPython's: the numerator's hash times the denominator's inverse modulo 2**61 - 1.
-internal fun __pyFracHash(n : view BigInt, d : BigInt) : int {
-  val modulus = BigInt.of(2305843009213693951)
-  var h = 0
-  if ((d % modulus).isZero) { h = 314159 } else {
-    val dinv = d.modInverse(modulus)
-    h = pyHash(pyNorm(BigInt.of(pyHash(pyNorm(n.abs()))) * dinv))
-  }
-  val r = n < 0 ? -h : h
-  return r == -1 ? -2 : r
-}
-
-// format(Fraction, spec) for the presentation types e, E, f, F, g, G and %, worked out exactly
-// and rounded half to even, as CPython 3.12's Fraction.__format__; with no type, str() padded.
-internal fun __pyFracFormat(n0 : view BigInt, d : BigInt, spec : string, plain : string) : string {
-  val f = PyFormatSpec(spec, "Fraction")
-  val type = f.type
-  if (type == '\u{0}') { return __pyPad("", plain, f, '>') }
-  if (!(type in ['e', 'E', 'f', 'F', 'g', 'G', '%'])) {
-    throw pyValueError("Invalid format specifier '$spec' for object of type 'Fraction'")
-  }
-  val negative = n0 < 0
-  var n = n0.abs()
-  val prec = f.precision < 0 ? 6 : f.precision
-  var body = ""
-  if (type == 'f' or type == 'F' or type == '%') {
-    if (type == '%') { n = n * 100 }
-    val scaled = pyRoundHalfEven(n * BigInt.of(10).pow(prec), d)
-    var digits = scaled.toString().padStart(prec + 1, '0')
-    body = prec > 0 ? digits[..<(digits.size - prec)] + "." + digits[(digits.size - prec)..] : digits + (f.alt ? "." : "")
-    if (type == '%') { body += "%" }
-  } else {
-    // e, E, g, G: the significant figures, and the power of ten of the first.
-    val figures = type == 'e' or type == 'E' ? prec + 1 : (prec == 0 ? 1 : prec)
-    var exp = 0
-    var sig = BigInt.of(0)
-    if (!n.isZero) {
-      exp = n.toString().size - d.toString().size
-      // 10**exp <= n/d < 10**(exp+1)
-      fun pow10(k : int) : Pair<BigInt, BigInt> => k >= 0 ? Pair(BigInt.of(10).pow(k), BigInt.of(1)) : Pair(BigInt.of(1), BigInt.of(10).pow(-k))
-      while (true) {
-        val p = pow10(exp)
-        if (n * p.second < d * p.first) { exp -= 1; continue }
-        val q = pow10(exp + 1)
-        if (n * q.second >= d * q.first) { exp += 1; continue }
+    val sb = StringBuilder()
+    while (i < end) {
+      val d = __frDigit(text[i])
+      if (d >= 0) {
+        sb.append(('0'.code + d).char)
+        i += 1
+      } else if (text[i] == '_' and sb.size > 0 and i + 1 < end and __frDigit(text[i + 1]) >= 0) {
+        i += 1
+      } else {
         break
       }
-      val shift = figures - 1 - exp
-      sig = shift >= 0 ? pyRoundHalfEven(n * BigInt.of(10).pow(shift), d) : pyRoundHalfEven(n, d * BigInt.of(10).pow(-shift))
-      if (sig >= BigInt.of(10).pow(figures)) { sig = sig / 10; exp += 1 }
     }
-    val digits = sig.toString().padStart(figures, '0')
-    if (type == 'e' or type == 'E') {
-      body = digits[..<1] + (figures > 1 or f.alt ? "." : "") + digits[1..] + (type == 'e' ? "e" : "E") + (exp < 0 ? "-" : "+") + Math.abs(exp).toString().padStart(2, '0')
-    } else {
-      if (-4 <= exp and exp < figures) {
-        val decimals = figures - 1 - exp
-        val scaled = pyRoundHalfEven(n * BigInt.of(10).pow(decimals), d)
-        var text = scaled.toString().padStart(decimals + 1, '0')
-        var whole = decimals > 0 ? text[..<(text.size - decimals)] : text
-        var fracPart = decimals > 0 ? text[(text.size - decimals)..] : ""
-        if (!f.alt) { while (fracPart.endsWith("0")) { fracPart = fracPart[..<(fracPart.size - 1)] } }
-        body = fracPart.isEmpty() ? whole + (f.alt ? "." : "") : whole + "." + fracPart
-      } else {
-        var rest = digits[1..]
-        if (!f.alt) { while (rest.endsWith("0")) { rest = rest[..<(rest.size - 1)] } }
-        body = digits[..<1] + (rest.isEmpty() ? (f.alt ? "." : "") : "." + rest) + (type == 'g' ? "e" : "E") + (exp < 0 ? "-" : "+") + Math.abs(exp).toString().padStart(2, '0')
-      }
-    }
+    return sb.toString()
   }
-  if (f.grouping != '\u{0}') {
-    val dot = body.indexOf(".")
-    var intPart = dot >= 0 ? body[..<dot] : body
-    val rest = dot >= 0 ? body[dot..] : ""
-    var end = intPart.size
-    while (end > 0 and !(intPart[end - 1] >= '0' and intPart[end - 1] <= '9')) { end -= 1 }
-    val digitsOnly = intPart[..<end]
-    val sb = StringBuilder()
-    for i in 0..<digitsOnly.size {
-      if (i > 0 and (digitsOnly.size - i) % 3 == 0) { sb.append(f.grouping) }
-      sb.append(digitsOnly[i])
-    }
-    body = sb.toString() + intPart[end..] + rest
+  var negative = false
+  if (i < end and (text[i] == '+' or text[i] == '-')) {
+    negative = text[i] == '-'
+    i += 1
   }
-  val zeroAll = negative and f.z and !body.any { it >= '1' and it <= '9' }
-  val sign = negative and !zeroAll ? "-" : f.sign == '+' ? "+" : f.sign == ' ' ? " " : ""
-  return __pyPad(sign, body, f, '>')
+  val whole = digits()
+  var j = i
+  while (j < end and pyIsSpace(text[j])) { j += 1 }
+  if (whole.isNotEmpty() and j < end and text[j] == '/') {
+    i = j + 1
+    while (i < end and pyIsSpace(text[i])) { i += 1 }
+    val den = digits()
+    if (den.isEmpty() or i != end) { throw bad() }
+    val n = BigInt.parse(whole)
+    val d = BigInt.parse(den)
+    if (d.isZero) { throw pyZeroDivisionError("Fraction(${negative ? -n : n}, 0)") }
+    return Pair(negative ? -n : n, d)
+  }
+  var frac = ""
+  if (i < end and text[i] == '.') {
+    i += 1
+    frac = digits()
+  }
+  if (whole.isEmpty() and frac.isEmpty()) { throw bad() }
+  var exp = 0
+  if (i < end and (text[i] == 'e' or text[i] == 'E')) {
+    i += 1
+    var expNegative = false
+    if (i < end and (text[i] == '+' or text[i] == '-')) {
+      expNegative = text[i] == '-'
+      i += 1
+    }
+    val e = digits()
+    if (e.isEmpty()) { throw bad() }
+    exp = e.toInt()
+    if (expNegative) { exp = -exp }
+  }
+  if (i != end) { throw bad() }
+  var n = BigInt.parse(whole + frac)
+  exp -= frac.size
+  if (negative) { n = -n }
+  return exp >= 0 ? Pair(n * __frTen.pow(exp), __frOne) : Pair(n, __frTen.pow(-exp))
 }
 
-internal lazy val __pyFractionType : PyType = __pyMakeFractionType()
+// ---- Arithmetic ----
 
-internal fun __pyMakeFractionType() : PyType {
+internal fun __frAdd(a : PyFractionValue, b : PyFractionValue, sign : int) : any? {
+  val bn = sign < 0 ? -b.num : b.num
+  if (a.den == b.den) { return __frNew(a.num + bn, a.den) }
+  return __frNew(a.num * b.den + bn * a.den, a.den * b.den)
+}
+
+internal fun __frMul(a : PyFractionValue, b : PyFractionValue) : any? {
+  if (a.num.isZero or b.num.isZero) { return __frObject(__frType, __frZero, __frOne) }
+  // Each numerator shares nothing with its own denominator, so cancelling across is enough.
+  val g1 = a.num.gcd(b.den).abs()
+  val g2 = b.num.gcd(a.den).abs()
+  return __frObject(__frType, (a.num / g1) * (b.num / g2), (a.den / g2) * (b.den / g1))
+}
+
+internal fun __frDiv(a : PyFractionValue, b : PyFractionValue) : any? {
+  if (b.num.isZero) { throw __frDivZero() }
+  return __frNew(a.num * b.den, a.den * b.num)
+}
+
+// a // b, a % b and divmod(a, b) as ints and Fractions: 0, 1 or 2 for which.
+internal fun __frFloorOp(a : PyFractionValue, b : PyFractionValue, which : int) : any? {
+  if (b.num.isZero) { throw pyZeroDivisionError("division by zero") }
+  val p = a.num * b.den
+  val q = a.den * b.num
+  if (which == 0) { return pyNorm(p.floorDiv(q)) }
+  val r = __frNew(p.floorMod(q), a.den * b.den)
+  return which == 1 ? r : PyTuple([pyNorm(p.floorDiv(q)), r])
+}
+
+// a ** p for a whole p: exact, already in lowest terms.
+internal fun __frIntPow(a : PyFractionValue, p : BigInt) : any? {
+  val k = p.abs().toIntOrNull()
+  if (k == null) {
+    if (a.den == __frOne and (a.num.abs() == __frOne or a.num.isZero)) {
+      if (a.num.isZero and p < 0) { throw __frDivZero() }
+      val n = a.num < 0 and p.testBit(0) ? -__frOne : (a.num.isZero ? __frZero : __frOne)
+      return __frObject(__frType, n, __frOne)
+    }
+    throw pyOverflowError("exponent too large")
+  }
+  if (p >= 0) { return __frObject(__frType, a.num.pow(k!!), a.den.pow(k!!)) }
+  if (a.num.isZero) { throw __frDivZero() }
+  val n = a.den.pow(k!!)
+  val d = a.num.abs().pow(k!!)
+  return __frObject(__frType, a.num < 0 and k!! % 2 == 1 ? -n : n, d)
+}
+
+// self ** b, CPython's way: exact for a whole exponent, a float (or complex) power otherwise.
+internal fun __frPow(a : PyFractionValue, b : any?) : any? {
+  val r = __frRational(b)
+  if (r != null) {
+    if (r!!.den == __frOne) { return __frIntPow(a, r!!.num) }
+    return pyPow(__frFloat(a), __frFloat(r!!))
+  }
+  val u = __frInexact(b)
+  if (u is float or u is Complex) { return pyPow(__frFloat(a), b) }
+  return pyNotImplemented
+}
+
+// b ** self, b on the left.
+internal fun __frRPow(self : any?, a : PyFractionValue, b : any?) : any? {
+  if (a.den == __frOne and a.num >= 0) { return pyPow(b, pyNorm(a.num)) }
+  val r = __frRational(b)
+  if (r != null) { return __frPow(r!!, self) }
+  if (a.den == __frOne) { return pyPow(b, pyNorm(a.num)) }
+  return pyPow(b, __frFloat(a))
+}
+
+// A binary operator of Fraction's, forward or reversed: exact with a Rational, a float or
+// complex operation with those (`complexToo` false for //, % and divmod, which a complex lacks).
+internal fun __frBinary(name : string, reversed : bool, complexToo : bool, exact : (PyFractionValue, PyFractionValue) -> any?,
+                        inexact : (any?, any?) -> any?) : PyBuiltin =>
+  PyBuiltin(name, { args, kw ->
+    if (args.size != 2) { throw pyTypeError("expected 1 argument, got ${args.size - 1}") }
+    val a = __frValue(args[0])
+    if (a == null) { throw pyTypeError("descriptor '$name' requires a 'Fraction' object") }
+    val other = args[1]
+    val b = __frRational(other)
+    if (b != null) {
+      reversed ? exact(b!!, a!!) : exact(a!!, b!!)
+    } else if (__frInexact(other) is float or (complexToo and __frInexact(other) is Complex)) {
+      val f = __frFloat(a!!)
+      reversed ? inexact(other, f) : inexact(f, other)
+    } else {
+      pyNotImplemented
+    }
+  })
+
+// A comparison with a Rational, a float or (for == only) a complex; NotImplemented otherwise.
+// op: 0 <, 1 <=, 2 >, 3 >=, 4 ==.
+internal fun __frCompare(a : PyFractionValue, other : any?, op : int) : any? {
+  var bn = __frZero
+  var bd = __frOne
+  val r = __frRational(other)
+  if (r != null) {
+    bn = r!!.num
+    bd = r!!.den
+  } else if (__frInexact(other) is float or (op == 4 and __frInexact(other) is Complex)) {
+    var f = 0.0
+    if (other is Complex) {
+      val z = __frInexact(other) as Complex
+      if (z.im != 0.0) { return false }
+      f = z.re
+    } else {
+      f = __frInexact(other) as float
+    }
+    if (f.isNaN()) { return false }
+    if (f.isInfinite()) {
+      bn = f > 0.0 ? __frOne : -__frOne
+      return __frOrder(__frZero, bn, op)
+    }
+    val p = pyFloatRatio(f)
+    bn = p.first
+    bd = p.second
+  } else {
+    return pyNotImplemented
+  }
+  return __frOrder(a.num * bd, a.den * bn, op)
+}
+
+internal fun __frOrder(x : BigInt, y : BigInt, op : int) : bool => when (op) {
+  0 -> x < y
+  1 -> x <= y
+  2 -> x > y
+  3 -> x >= y
+  else -> x == y
+}
+
+// Fraction's hash, the same as an int's or a float's of equal value: the numerator times the
+// inverse of the denominator modulo 2**61 - 1, or the hash of inf where it has none.
+internal val __frModulus : BigInt = BigInt.of(2305843009213693951)
+
+internal fun __frHash(v : PyFractionValue) : int {
+  val dm = v.den % __frModulus
+  var h = 0
+  if (dm.isZero) {
+    h = 314159
+  } else {
+    h = ((v.num.abs() % __frModulus) * dm.modInverse(__frModulus) % __frModulus).toIntOrNull()!!
+  }
+  if (v.num < 0) { h = -h }
+  return h == -1 ? -2 : h
+}
+
+// round(self, ndigits): an int where ndigits is None, else a Fraction rounded to that place.
+internal fun __frRound(v : PyFractionValue, nd : any?) : any? {
+  if (nd == null) { return pyNorm(pyRoundHalfEven(v.num, v.den)) }
+  val k = __frInt(nd)
+  if (k == null) {
+    pyAbs(nd)
+    throw pyTypeError("both arguments should be Rational instances")
+  }
+  val places = pyIndex(pyNorm(k!!))
+  val shift = __frTen.pow(Math.abs(places))
+  if (places > 0) { return __frNew(pyRoundHalfEven(v.num * shift, v.den), shift) }
+  return __frObject(__frType, pyRoundHalfEven(v.num, v.den * shift) * shift, __frOne)
+}
+
+// The closest Fraction to v with a denominator at most `most`: the last convergent of its
+// continued fraction within the limit, or the best semiconvergent past it, the convergent where
+// the two are equally near.
+internal fun __frLimit(v : PyFractionValue, most : BigInt) : any? {
+  if (v.den <= most) { return __frReduced(__frType, v.num, v.den) }
+  var p0 = __frZero
+  var q0 = __frOne
+  var p1 = __frOne
+  var q1 = __frZero
+  var n = v.num
+  var d = v.den
+  while (true) {
+    val a = n.floorDiv(d)
+    val q2 = q0 + a * q1
+    if (q2 > most) { break }
+    val p2 = p0 + a * p1
+    p0 = p1
+    q0 = q1
+    p1 = p2
+    q1 = q2
+    val rest = n - a * d
+    n = d
+    d = rest
+  }
+  val k = (most - q0).floorDiv(q1)
+  val sp = p0 + k * p1
+  val sq = q0 + k * q1
+  // |p1/q1 - v| <= |sp/sq - v|, worked out over the common denominators.
+  val nearConvergent = (p1 * v.den - v.num * q1).abs() * sq <= (sp * v.den - v.num * sq).abs() * q1
+  return nearConvergent ? __frObject(__frType, p1, q1) : __frObject(__frType, sp, sq)
+}
+
+// ---- format() ----
+
+// What a Fraction's format spec says: [[fill]align][sign][z][#][0][width][,|_][.precision[,|_]][type],
+// the type one of e E f F g G %, or none, which takes only fill, align, sign, # and width (no 0 pad).
+internal class FrSpec(val text : string) {
+  var fill : char = ' '
+  var align : char = '\u{0}'
+  var sign : char = '-'
+  var z = false
+  var alt = false
+  var zeroPad = false
+  var width = 0
+  var thousands : char = '\u{0}'
+  var precision = -1
+  var fracSep : char = '\u{0}'
+  var type : char = '\u{0}'
+
+  init {
+    val bad = { -> pyValueError("Invalid format specifier '$text' for object of type 'Fraction'") }
+    val s = text
+    var i = 0
+    fun isAlign(c : char) : bool => c == '<' or c == '>' or c == '^' or c == '='
+    if (s.size >= 2 and isAlign(s[1])) {
+      fill = s[0]
+      align = s[1]
+      i = 2
+    } else if (s.size >= 1 and isAlign(s[0])) {
+      align = s[0]
+      i = 1
+    }
+    if (i < s.size and (s[i] == '+' or s[i] == '-' or s[i] == ' ')) {
+      sign = s[i]
+      i += 1
+    }
+    if (i < s.size and s[i] == 'z') {
+      z = true
+      i += 1
+    }
+    if (i < s.size and s[i] == '#') {
+      alt = true
+      i += 1
+    }
+    if (i + 1 < s.size and s[i] == '0' and s[i + 1] >= '0' and s[i + 1] <= '9') {
+      zeroPad = true
+      i += 1
+    }
+    val digitsAt = i
+    while (i < s.size and s[i] >= '0' and s[i] <= '9') { i += 1 }
+    if (i - digitsAt > 18) { throw pyOverflowError("cannot fit 'int' into an index-sized integer") }
+    if (i > digitsAt) { width = s[digitsAt..<i].toInt() }
+    if (i < s.size and (s[i] == ',' or s[i] == '_')) {
+      thousands = s[i]
+      i += 1
+    }
+    if (i < s.size and s[i] == '.') {
+      i += 1
+      val at = i
+      while (i < s.size and s[i] >= '0' and s[i] <= '9') { i += 1 }
+      if (i == at) { throw bad() }
+      if (i - at > 18) { throw pyOverflowError("cannot fit 'int' into an index-sized integer") }
+      precision = s[at..<i].toInt()
+      if (i < s.size and (s[i] == ',' or s[i] == '_')) {
+        fracSep = s[i]
+        i += 1
+      }
+    }
+    if (i < s.size and s[i] in ['e', 'E', 'f', 'F', 'g', 'G', '%']) {
+      type = s[i]
+      i += 1
+    }
+    if (i != s.size) { throw bad() }
+    if (type == '\u{0}') {
+      // No type: no z, no precision and no 0 pad (a width of 0 alone is a width).
+      if (z or precision >= 0 or zeroPad) { throw bad() }
+    } else if (zeroPad and align != '\u{0}') {
+      throw bad()
+    }
+  }
+}
+
+// digits with `sep` between each three from the right.
+internal fun __frGroupLeft(digits : string, sep : char) : string {
+  if (digits.size <= 3) { return digits }
+  val sb = StringBuilder()
+  val first = digits.size % 3
+  if (first > 0) { sb.append(digits[..<first]) }
+  var i = first
+  while (i < digits.size) {
+    if (sb.size > 0) { sb.append(sep) }
+    sb.append(digits[i..<(i + 3)])
+    i += 3
+  }
+  return sb.toString()
+}
+
+// digits with `sep` after each three from the left.
+internal fun __frGroupRight(digits : string, sep : char) : string {
+  if (digits.size <= 3) { return digits }
+  val sb = StringBuilder()
+  var i = 0
+  while (i < digits.size) {
+    if (i > 0) { sb.append(sep) }
+    sb.append(digits[i..<Math.min(i + 3, digits.size)])
+    i += 3
+  }
+  return sb.toString()
+}
+
+// format(Fraction, spec).
+internal fun __frFormat(v : PyFractionValue, spec : string) : string {
+  val f = FrSpec(spec)
+  val negative = v.num < 0
+  if (f.type == '\u{0}') {
+    var n = v.num.abs().toString()
+    var d = v.den.toString()
+    if (f.thousands != '\u{0}') {
+      n = __frGroupLeft(n, f.thousands)
+      d = __frGroupLeft(d, f.thousands)
+    }
+    val body = v.den == __frOne and !f.alt ? n : "$n/$d"
+    val sign = negative ? "-" : f.sign == '+' ? "+" : f.sign == ' ' ? " " : ""
+    return __frPad(sign, body, f)
+  }
+  val parts = __frDigits(v.num.abs(), v.den, f)
+  var whole = parts[0]
+  var frac = parts[1]
+  val tail = parts[2]
+  val zero = !whole.any { it != '0' } and !frac.any { it != '0' }
+  val sign = negative and !(f.z and zero) ? "-" : f.sign == '+' ? "+" : f.sign == ' ' ? " " : ""
+  if (f.fracSep != '\u{0}') { frac = __frGroupRight(frac, f.fracSep) }
+  val point = frac.isNotEmpty() or (f.alt and parts[3] == "point") ? "." : ""
+  val rest = point + frac + tail
+  // A 0 pad (or a fill of 0 with = alignment) fills the whole part with zeros, grouped too.
+  if (f.zeroPad or (f.fill == '0' and f.align == '=')) {
+    val needed = f.width - sign.size - rest.size
+    if (f.thousands != '\u{0}') {
+      var count = whole.size
+      while (count + (count - 1) / 3 < needed) { count += 1 }
+      whole = __frGroupLeft(whole.padStart(count, '0'), f.thousands)
+    } else if (needed > whole.size) {
+      whole = whole.padStart(needed, '0')
+    }
+    return sign + whole + rest
+  }
+  if (f.thousands != '\u{0}') { whole = __frGroupLeft(whole, f.thousands) }
+  return __frPad(sign, whole + rest, f)
+}
+
+// body and its sign padded to the width as the spec's alignment says (on the right by default).
+internal fun __frPad(sign : string, body : string, f : FrSpec) : string {
+  val pad = f.width - sign.size - body.size
+  if (pad <= 0) { return sign + body }
+  val fill = f.fill.toString()
+  return when (f.align) {
+    '<' -> sign + body + fill.repeat(pad)
+    '^' -> fill.repeat(pad / 2) + sign + body + fill.repeat(pad - pad / 2)
+    '=' -> sign + fill.repeat(pad) + body
+    else -> fill.repeat(pad) + sign + body
+  }
+}
+
+// n / d (both positive or n zero) written for type e, E, f, F, g, G or %: the whole part's
+// digits, the fraction's digits, what follows them (an exponent, a %), and "point" where # keeps
+// a point with no digits after it.
+internal fun __frDigits(n : BigInt, d : BigInt, f : FrSpec) : List<string> {
+  val type = f.type
+  val prec = f.precision < 0 ? 6 : f.precision
+  if (type == 'f' or type == 'F' or type == '%') {
+    val scaled = type == '%' ? n * 100 : n
+    val text = pyRoundHalfEven(scaled * __frTen.pow(prec), d).toString().padStart(prec + 1, '0')
+    return [text[..<(text.size - prec)], text[(text.size - prec)..], type == '%' ? "%" : "", "point"]
+  }
+  // e, E, g, G: the figures wanted, and the power of ten of the first once rounded to them.
+  val figures = type == 'e' or type == 'E' ? prec + 1 : (prec == 0 ? 1 : prec)
+  var exp = 0
+  var sig = __frZero
+  if (!n.isZero) {
+    exp = n.toString().size - d.toString().size
+    // Now 10**(exp-1) <= n/d < 10**(exp+1): make it 10**exp <= n/d.
+    if (__frBelowPow10(n, d, exp)) { exp -= 1 }
+    val shift = figures - 1 - exp
+    sig = shift >= 0 ? pyRoundHalfEven(n * __frTen.pow(shift), d) : pyRoundHalfEven(n, d * __frTen.pow(-shift))
+    if (sig.toString().size > figures) {
+      sig = sig / 10
+      exp += 1
+    }
+  }
+  val digits = sig.toString().padStart(figures, '0')
+  val upper = type == 'E' or type == 'G'
+  fun exponent(e : int) : string => (upper ? "E" : "e") + (e < 0 ? "-" : "+") + Math.abs(e).toString().padStart(2, '0')
+  if (type == 'e' or type == 'E') { return [digits[..<1], digits[1..], exponent(exp), "point"] }
+  // g, G: fixed where -4 <= exp < figures, else as e; trailing zeros gone unless #.
+  if (-4 <= exp and exp < figures) {
+    val decimals = figures - 1 - exp
+    var whole = ""
+    var frac = ""
+    if (decimals >= 0) {
+      val text = digits.padStart(decimals + 1, '0')
+      whole = text[..<(text.size - decimals)]
+      frac = text[(text.size - decimals)..]
+    } else {
+      whole = digits + "0".repeat(-decimals)
+    }
+    if (!f.alt) { frac = pyTrimEndChar(frac, '0') }
+    return [whole, frac, "", "point"]
+  }
+  var rest = digits[1..]
+  if (!f.alt) { rest = pyTrimEndChar(rest, '0') }
+  return [digits[..<1], rest, exponent(exp), "point"]
+}
+
+// Whether n / d < 10**e.
+internal fun __frBelowPow10(n : BigInt, d : BigInt, e : int) : bool =>
+  e >= 0 ? n < d * __frTen.pow(e) : n * __frTen.pow(-e) < d
+
+// ---- The class ----
+
+internal lazy val __frType : PyType = __frMakeType()
+
+// A method of Fraction's taking only self: code given self's value.
+internal fun __frMethod0(name : string, code : (any?, PyFractionValue) -> any?) : PyBuiltin =>
+  pyLibMethod("Fraction", name) { self, a ->
+    val v = __frValue(self)
+    if (v == null) { throw pyTypeError("descriptor '$name' requires a 'Fraction' object") }
+    if (a.pos.isNotEmpty() or a.kw.isNotEmpty()) { throw pyTypeError("Fraction.$name() takes 1 positional argument but ${a.pos.size + 1} were given") }
+    code(self, v!!)
+  }
+
+internal fun __frProperty(name : string, code : (any?, PyFractionValue) -> any?) : PyProperty =>
+  PyProperty(PyBuiltin(name, { args, kw ->
+    val v = __frValue(args[0])
+    if (v == null) { throw pyTypeError("descriptor '$name' requires a 'Fraction' object") }
+    code(args[0], v!!)
+  }), null, null, null)
+
+// Fraction(numerator=0, denominator=None) of class `cls`.
+internal fun __frConstruct(cls : PyType, num : any?, den : any?) : any? {
+  if (den == null) {
+    val i = __frInt(num)
+    if (i != null) { return __frObject(cls, i!!, __frOne) }
+    val v = __frValue(num)
+    if (v != null) { return __frObject(cls, v!!.num, v!!.den) }
+    if (num is float) {
+      val r = pyFloatRatio(num as float)
+      return __frObject(cls, r.first, r.second)
+    }
+    if (num is string) {
+      val r = __frFromText(num as string)
+      return __frReduced(cls, r.first, r.second)
+    }
+    val ratio = pyGetAttrOr(num, "as_integer_ratio", pyUnbound)
+    if (ratio !== pyUnbound) { return __frFromRatio(cls, pyCall0(ratio)) }
+    throw pyTypeError("argument should be a string or a Rational instance or have the as_integer_ratio() method")
+  }
+  val a = __frRational(num)
+  val b = __frRational(den)
+  if (a == null or b == null) { throw pyTypeError("both arguments should be Rational instances") }
+  return __frReduced(cls, a!!.num * b!!.den, a!!.den * b!!.num)
+}
+
+// A Fraction from what as_integer_ratio() gave, kept as it is.
+internal fun __frFromRatio(cls : PyType, pair : any?) : any? {
+  val items = pyIterable(pair)
+  return __frObject(cls, pyBig(pyIndexValue(items[0])), pyBig(pyIndexValue(items[1])))
+}
+
+internal fun __frMakeType() : PyType {
   val m : Map<string, any?> = {:}
+  m["__doc__"] = "This class implements rational numbers.\n\n    In the two-argument form of the constructor, Fraction(8, 6) will\n    produce a rational number equivalent to 4/3. Both arguments must\n    be Rational. The numerator defaults to 0 and the denominator\n    defaults to 1 so that Fraction(3) == 3 and Fraction() == 0.\n\n    Fractions can also be constructed from:\n\n      - numeric strings similar to those accepted by the\n        float constructor (for example, '-2.3' or '1e10')\n\n      - strings of the form '123/456'\n\n      - float and Decimal instances\n\n      - other Rational instances (including integers)\n\n    "
   m["__slots__"] = PyTuple(["_numerator", "_denominator"])
   m["__new__"] = PyStaticMethod(PyBuiltin("__new__", { args, kw ->
-    val cls = args[0]
-    val a = PyArgs(args[1..], kw, "Fraction()")
+    val a = PyArgs(args, kw, "Fraction.__new__()")
     a.only(["numerator", "denominator"])
-    val num = a.pos.isNotEmpty() ? a.pos[0] : a.get("numerator", 0)
-    val den = a.pos.size > 1 ? a.pos[1] : a.get("denominator", null)
-    if (den == null) {
-      if (pyIsInt(num)) { pyMakeFraction(cls, pyBig(pyIndexValue(num)), BigInt.of(1), false) }
-      else if (pyIsInstance(num, __pyFractionType)) { pyMakeFraction(cls, __pyNum(num), __pyDen(num), false) }
-      else if (num is float) { val r = pyFloatRatio(num as float); pyMakeFraction(cls, r.first, r.second) }
-      else if (num is string) { val r = __pyFractionFromText(num as string); pyMakeFraction(cls, r.first, r.second) }
-      else { throw pyTypeError("argument should be a string or a Rational instance") }
-    } else {
-      if (!__pyIsRational(num) or !__pyIsRational(den)) { throw pyTypeError("both arguments should be Rational instances") }
-      pyMakeFraction(cls, __pyNumOf(num) * __pyDenOf(den), __pyDenOf(num) * __pyNumOf(den))
-    }
+    if (a.pos.size > 3) { throw pyTypeError("Fraction.__new__() takes from 1 to 3 positional arguments but ${a.pos.size} were given") }
+    if (a.pos.isEmpty()) { throw pyTypeError("Fraction.__new__(): not enough arguments") }
+    val cls = a.pos[0]
+    if (!(cls is PyType)) { throw pyTypeError("Fraction.__new__(X): X is not a type object (${pyTypeName(cls)})") }
+    if (a.pos.size > 1 and a.has("numerator")) { throw pyTypeError("Fraction.__new__() got multiple values for argument 'numerator'") }
+    if (a.pos.size > 2 and a.has("denominator")) { throw pyTypeError("Fraction.__new__() got multiple values for argument 'denominator'") }
+    val num = a.pos.size > 1 ? a.pos[1] : a.get("numerator", 0)
+    val den = a.pos.size > 2 ? a.pos[2] : a.get("denominator", null)
+    __frConstruct(cls as PyType, num, den)
   }))
-  m["numerator"] = PyProperty(PyBuiltin("numerator", { args, kw -> pyGetAttr(args[0], "_numerator") }), null, null, null)
-  m["denominator"] = PyProperty(PyBuiltin("denominator", { args, kw -> pyGetAttr(args[0], "_denominator") }), null, null, null)
-  m["real"] = PyProperty(PyBuiltin("real", { args, kw -> args[0] }), null, null, null)
-  m["imag"] = PyProperty(PyBuiltin("imag", { args, kw -> 0 }), null, null, null)
-  m["conjugate"] = pyLibMethod("Fraction", "conjugate") { self, a -> self }
+  // The slots: readable, and settable as CPython's are (the value then kept as it is given).
+  m["_numerator"] = PyProperty(PyBuiltin("_numerator", { args, kw -> pyNorm(__frValue(args[0])!!.num) }),
+    PyBuiltin("_numerator", { args, kw ->
+      val o = args[0] as PyObject
+      o.value = PyFractionValue(pyBig(pyIndexValue(args[1])), (o.value as PyFractionValue).den)
+      null
+    }), null, null)
+  m["_denominator"] = PyProperty(PyBuiltin("_denominator", { args, kw -> pyNorm(__frValue(args[0])!!.den) }),
+    PyBuiltin("_denominator", { args, kw ->
+      val o = args[0] as PyObject
+      o.value = PyFractionValue((o.value as PyFractionValue).num, pyBig(pyIndexValue(args[1])))
+      null
+    }), null, null)
+  m["numerator"] = __frProperty("numerator") { self, v -> pyNorm(v.num) }
+  m["denominator"] = __frProperty("denominator") { self, v -> pyNorm(v.den) }
+  m["real"] = __frProperty("real") { self, v -> __frObject(__frType, v.num, v.den) }
+  m["imag"] = __frProperty("imag") { self, v -> 0 }
+  m["conjugate"] = __frMethod0("conjugate") { self, v -> __frObject(__frType, v.num, v.den) }
   m["from_float"] = pyLibClassMethod("Fraction", "from_float") { cls, a ->
-    val f = a.pos[0]
-    if (pyIsInt(f)) { pyMakeFraction(cls, pyBig(pyIndexValue(f)), BigInt.of(1)) } else {
-      if (!(f is float)) { throw pyTypeError("${pyRepr(f)} is not a float") }
-      val r = pyFloatRatio(f as float)
-      pyMakeFraction(cls, r.first, r.second)
+    val x = a.pos[0]
+    val i = __frInt(x)
+    if (i != null) { __frObject(cls as PyType, i!!, __frOne) }
+    else if (x is float or (x is PyObject and (x as PyObject).cls.layout == 6)) {
+      val r = pyFloatRatio(pyToFloat(pyUnwrap(x)))
+      __frObject(cls as PyType, r.first, r.second)
+    } else {
+      throw pyTypeError("${(cls as PyType).name}.from_float() only takes floats, not ${pyRepr(x)} (${pyTypeOf(x).name})")
     }
+  }
+  m["from_decimal"] = pyLibClassMethod("Fraction", "from_decimal") { cls, a ->
+    val x = a.pos[0]
+    val i = __frInt(x)
+    if (i != null) { __frObject(cls as PyType, i!!, __frOne) }
+    else if (pyIsInstance(x, __dcDecimalType)) { __frFromRatio(cls as PyType, pyCallM0(x, "as_integer_ratio")) }
+    else { throw pyTypeError("${(cls as PyType).name}.from_decimal() only takes Decimals, not ${pyRepr(x)} (${pyTypeOf(x).name})") }
   }
   m["from_number"] = pyLibClassMethod("Fraction", "from_number") { cls, a ->
     val x = a.pos[0]
-    if (pyIsInt(x)) { pyMakeFraction(cls, pyBig(pyIndexValue(x)), BigInt.of(1)) }
-    else if (x is float) { val r = pyFloatRatio(x as float); pyMakeFraction(cls, r.first, r.second) }
-    else if (pyIsInstance(x, __pyFractionType)) { pyMakeFraction(cls, __pyNum(x), __pyDen(x)) }
-    else { throw pyTypeError("${pyRepr(pyTypeOf(x).name)} object cannot be interpreted as a rational number") }
+    val r = __frRational(x)
+    if (r != null) { __frObject(cls as PyType, r!!.num, r!!.den) }
+    else if (x is string) { throw pyTypeError("argument should be a Rational instance or have the as_integer_ratio() method") }
+    else {
+      val ratio = pyGetAttrOr(x, "as_integer_ratio", pyUnbound)
+      if (ratio === pyUnbound) { throw pyTypeError("argument should be a Rational instance or have the as_integer_ratio() method") }
+      __frFromRatio(cls as PyType, pyCall0(ratio))
+    }
   }
-  m["as_integer_ratio"] = pyLibMethod("Fraction", "as_integer_ratio") { self, a -> PyTuple([pyNorm(__pyNum(self)), pyNorm(__pyDen(self))]) }
-  m["is_integer"] = pyLibMethod("Fraction", "is_integer") { self, a -> __pyDen(self) == BigInt.of(1) }
+  m["as_integer_ratio"] = __frMethod0("as_integer_ratio") { self, v -> PyTuple([pyNorm(v.num), pyNorm(v.den)]) }
+  m["is_integer"] = __frMethod0("is_integer") { self, v -> v.isInteger }
   m["limit_denominator"] = pyLibMethod("Fraction", "limit_denominator") { self, a ->
-    val maxDen = pyBig(pyIndexValue(a.pos.isNotEmpty() ? a.pos[0] : a.get("max_denominator", 1000000)))
-    if (maxDen < 1) { throw pyValueError("max_denominator should be at least 1") }
-    if (__pyDen(self) <= maxDen) { pyMakeFraction(pyTypeOf(self), __pyNum(self), __pyDen(self), false) } else {
-      var p0 = BigInt.of(0)
-      var q0 = BigInt.of(1)
-      var p1 = BigInt.of(1)
-      var q1 = BigInt.of(0)
-      var n = __pyNum(self)
-      var d = __pyDen(self)
-      while (true) {
-        val a2 = n.floorDiv(d)
-        val q2 = q0 + a2 * q1
-        if (q2 > maxDen) { break }
-        val np1 = p0 + a2 * p1
-        p0 = p1
-        q0 = q1
-        p1 = np1
-        q1 = q2
-        val nd = n - a2 * d
-        n = d
-        d = nd
-      }
-      val k = (maxDen - q0).floorDiv(q1)
-      if (d * 2 * (q0 + k * q1) <= __pyDen(self)) { __pyFrac(p1, q1) } else { __pyFrac(p0 + k * p1, q0 + k * q1) }
+    val v = __frValue(self)!!
+    a.only(["max_denominator"])
+    val most = a.pos.isNotEmpty() ? a.pos[0] : a.get("max_denominator", 1000000)
+    if (pyLtB(most, 1)) { throw pyValueError("max_denominator should be at least 1") }
+    var limit = __frInt(most)
+    // A float or another real number: what limits a whole denominator is its floor.
+    if (limit == null and most is float) {
+      val x = most as float
+      limit = x.isInfinite() ? v.den : pyBig(pyIntOf1(Math.floor(x)))
     }
+    if (limit == null) { limit = pyBig(pyIndexValue(pyCallM0(most, "__floor__"))) }
+    __frLimit(v, limit!!)
   }
-  m["__repr__"] = pyLibMethod("Fraction", "__repr__") { self, a -> "${pyTypeOf(self).name}(${__pyNum(self)}, ${__pyDen(self)})" }
-  m["__str__"] = pyLibMethod("Fraction", "__str__") { self, a ->
-    __pyDen(self) == BigInt.of(1) ? __pyNum(self).toString() : "${__pyNum(self)}/${__pyDen(self)}"
+  m["__repr__"] = pyLibMethod("Fraction", "__repr__") { self, a ->
+    val v = __frValue(self)!!
+    "${pyTypeOf(self).name}(${v.num}, ${v.den})"
   }
+  m["__str__"] = __frMethod0("__str__") { self, v -> v.den == __frOne ? v.num.toString() : "${v.num}/${v.den}" }
   m["__format__"] = pyLibMethod("Fraction", "__format__") { self, a ->
-    val spec = a.pos[0] as string
-    val plain = __pyDen(self) == BigInt.of(1) ? __pyNum(self).toString() : "${__pyNum(self)}/${__pyDen(self)}"
-    __pyFracFormat(__pyNum(self), __pyDen(self), spec, plain)
+    val spec = a.pos[0]
+    if (!(spec is string)) { throw pyTypeError("Fraction.__format__() argument must be str, not ${pyTypeName(spec)}") }
+    val v = __frValue(self)!!
+    (spec as string).isEmpty() ? pyStr(self) : __frFormat(v, spec as string)
   }
-  fun op(name : string, rname : string, exact : (BigInt, BigInt, BigInt, BigInt) -> any?, inexact : (any?, any?) -> any?) {
-    m[name] = __pyFracMethod(name, false, exact, inexact)
-    m[rname] = __pyFracMethod(rname, true, exact, inexact)
+  fun binary(name : string, rname : string, complexToo : bool, exact : (PyFractionValue, PyFractionValue) -> any?, inexact : (any?, any?) -> any?) {
+    m[name] = __frBinary(name, false, complexToo, exact, inexact)
+    m[rname] = __frBinary(rname, true, complexToo, exact, inexact)
   }
-  op("__add__", "__radd__", { an, ad, bn, bd -> __pyFrac(an * bd + bn * ad, ad * bd) }, { x, y -> pyAdd(x, y) })
-  op("__sub__", "__rsub__", { an, ad, bn, bd -> __pyFrac(an * bd - bn * ad, ad * bd) }, { x, y -> pySub(x, y) })
-  op("__mul__", "__rmul__", { an, ad, bn, bd -> __pyFrac(an * bn, ad * bd) }, { x, y -> pyMul(x, y) })
-  op("__truediv__", "__rtruediv__", { an, ad, bn, bd -> __pyFracDivZero(an * bd, bn * ad); __pyFrac(an * bd, ad * bn) }, { x, y -> pyDiv(x, y) })
-  op("__floordiv__", "__rfloordiv__", { an, ad, bn, bd ->
-    if (bn.isZero) { throw pyZeroDivisionError("Fraction(${an * bd}, 0)") }
-    pyNorm((an * bd).floorDiv(ad * bn))
-  }, { x, y -> pyFloorDiv(x, y) })
-  op("__mod__", "__rmod__", { an, ad, bn, bd ->
-    if (bn.isZero) { throw pyZeroDivisionError("Fraction(${an * bd}, 0)") }
-    val da = ad * bd
-    __pyFrac((an * bd).floorMod(bn * ad), da)
-  }, { x, y -> pyMod(x, y) })
-  op("__divmod__", "__rdivmod__", { an, ad, bn, bd ->
-    if (bn.isZero) { throw pyZeroDivisionError("Fraction(${an * bd}, 0)") }
-    val q = (an * bd).floorDiv(ad * bn)
-    PyTuple([pyNorm(q), __pyFrac((an * bd).floorMod(bn * ad), ad * bd)])
-  }, { x, y -> pyDivmod(x, y) })
-  m["__pow__"] = pyLibMethod("Fraction", "__pow__") { self, a ->
-    val b = a.pos[0]
-    val an = __pyNum(self)
-    val ad = __pyDen(self)
-    if (__pyIsRational(b)) {
-      if (__pyDenOf(b) == BigInt.of(1)) {
-        val power = __pyNumOf(b)
-        val pw = power.abs().toIntOrNull()
-        if (pw == null) { throw pyOverflowError("exponent too large") }
-        if (power >= 0) { pyMakeFraction(__pyFractionType, an.pow(pw!!), ad.pow(pw!!), false) }
-        else if (an > 0) { pyMakeFraction(__pyFractionType, ad.pow(pw!!), an.pow(pw!!), false) }
-        else if (an.isZero) { throw pyZeroDivisionError("Fraction(${ad.pow(pw!!)}, 0)") }
-        else { pyMakeFraction(__pyFractionType, (-ad).pow(pw!!), (-an).pow(pw!!), false) }
-      } else { pyPow(pyRatioToFloat(an, ad), pyRatioToFloat(__pyNumOf(b), __pyDenOf(b))) }
-    } else if (b is float or b is Complex) { pyPow(pyRatioToFloat(an, ad), b) } else { pyNotImplemented }
-  }
-  m["__rpow__"] = pyLibMethod("Fraction", "__rpow__") { self, a ->
-    val base = a.pos[0]
-    val bn = __pyNum(self)
-    val bd = __pyDen(self)
-    if (bd == BigInt.of(1) and bn >= 0) { pyPow(base, pyNorm(bn)) }
-    else if (__pyIsRational(base)) { pyPow(__pyFrac(__pyNumOf(base), __pyDenOf(base)), self) }
-    else if (bd == BigInt.of(1)) { pyPow(base, pyNorm(bn)) }
-    else { pyPow(base, pyRatioToFloat(bn, bd)) }
-  }
-  m["__pos__"] = pyLibMethod("Fraction", "__pos__") { self, a -> pyMakeFraction(__pyFractionType, __pyNum(self), __pyDen(self), false) }
-  m["__neg__"] = pyLibMethod("Fraction", "__neg__") { self, a -> pyMakeFraction(__pyFractionType, -__pyNum(self), __pyDen(self), false) }
-  m["__abs__"] = pyLibMethod("Fraction", "__abs__") { self, a -> pyMakeFraction(__pyFractionType, __pyNum(self).abs(), __pyDen(self), false) }
-  m["__int__"] = pyLibMethod("Fraction", "__int__") { self, a ->
-    val n = __pyNum(self)
-    val d = __pyDen(self)
-    pyNorm(n < 0 ? -((-n) / d) : n / d)
-  }
-  m["__trunc__"] = m["__int__"]
-  m["__floor__"] = pyLibMethod("Fraction", "__floor__") { self, a -> pyNorm(__pyNum(self).floorDiv(__pyDen(self))) }
-  m["__ceil__"] = pyLibMethod("Fraction", "__ceil__") { self, a -> pyNorm(-((-__pyNum(self)).floorDiv(__pyDen(self)))) }
-  m["__round__"] = pyLibMethod("Fraction", "__round__") { self, a ->
-    val nd = a.pos.isNotEmpty() ? a.pos[0] : a.get("ndigits", null)
-    val n = __pyNum(self)
-    val d = __pyDen(self)
-    if (nd == null) { pyNorm(pyRoundHalfEven(n, d)) } else {
-      val k = pyIndex(nd)
-      val shift = BigInt.of(10).pow(Math.abs(k))
-      if (k > 0) { __pyFrac(pyRoundHalfEven(n * shift, d), shift) } else { __pyFrac(pyRoundHalfEven(n, d * shift) * shift, BigInt.of(1)) }
+  binary("__add__", "__radd__", true, { a, b -> __frAdd(a, b, 1) }, { x, y -> pyAdd(x, y) })
+  binary("__sub__", "__rsub__", true, { a, b -> __frAdd(a, b, -1) }, { x, y -> pySub(x, y) })
+  binary("__mul__", "__rmul__", true, { a, b -> __frMul(a, b) }, { x, y -> pyMul(x, y) })
+  binary("__truediv__", "__rtruediv__", true, { a, b -> __frDiv(a, b) }, { x, y -> pyDiv(x, y) })
+  binary("__floordiv__", "__rfloordiv__", false, { a, b -> __frFloorOp(a, b, 0) }, { x, y -> pyFloorDiv(x, y) })
+  binary("__mod__", "__rmod__", false, { a, b -> __frFloorOp(a, b, 1) }, { x, y -> pyMod(x, y) })
+  binary("__divmod__", "__rdivmod__", false, { a, b -> __frFloorOp(a, b, 2) }, { x, y -> pyDivmod(x, y) })
+  m["__pow__"] = PyBuiltin("__pow__", { args, kw ->
+    val v = __frValue(args[0])
+    if (v == null or args.size < 2) { throw pyTypeError("descriptor '__pow__' requires a 'Fraction' object") }
+    // With a modulus no Fraction takes part, as in CPython.
+    if (args.size > 2 and args[2] != null) {
+      throw pyTypeError("unsupported operand type(s) for ** or pow(): '${pyTypeName(args[0])}', '${pyTypeName(args[1])}', '${pyTypeName(args[2])}'")
     }
+    __frPow(v!!, args[1])
+  })
+  m["__rpow__"] = PyBuiltin("__rpow__", { args, kw ->
+    val v = __frValue(args[0])
+    if (v == null or args.size < 2) { throw pyTypeError("descriptor '__rpow__' requires a 'Fraction' object") }
+    if (args.size > 2 and args[2] != null) { pyNotImplemented } else { __frRPow(args[0], v!!, args[1]) }
+  })
+  m["__pos__"] = __frMethod0("__pos__") { self, v -> __frObject(__frType, v.num, v.den) }
+  m["__neg__"] = __frMethod0("__neg__") { self, v -> __frObject(__frType, -v.num, v.den) }
+  m["__abs__"] = __frMethod0("__abs__") { self, v -> __frObject(__frType, v.num.abs(), v.den) }
+  m["__int__"] = __frMethod0("__int__") { self, v -> pyNorm(v.num < 0 ? -((-v.num).floorDiv(v.den)) : v.num.floorDiv(v.den)) }
+  m["__trunc__"] = m["__int__"]
+  m["__floor__"] = __frMethod0("__floor__") { self, v -> pyNorm(v.num.floorDiv(v.den)) }
+  m["__ceil__"] = __frMethod0("__ceil__") { self, v -> pyNorm(-((-v.num).floorDiv(v.den))) }
+  m["__round__"] = pyLibMethod("Fraction", "__round__") { self, a ->
+    a.only(["ndigits"])
+    __frRound(__frValue(self)!!, a.pos.isNotEmpty() ? a.pos[0] : a.get("ndigits", null))
   }
-  m["__float__"] = pyLibMethod("Fraction", "__float__") { self, a -> pyRatioToFloat(__pyNum(self), __pyDen(self)) }
-  m["__complex__"] = pyLibMethod("Fraction", "__complex__") { self, a -> Complex(pyRatioToFloat(__pyNum(self), __pyDen(self)), 0.0) }
-  m["__bool__"] = pyLibMethod("Fraction", "__bool__") { self, a -> !__pyNum(self).isZero }
-  m["__hash__"] = pyLibMethod("Fraction", "__hash__") { self, a -> __pyFracHash(__pyNum(self), __pyDen(self)) }
-  m["__eq__"] = pyLibMethod("Fraction", "__eq__") { self, a ->
-    val b = a.pos[0]
-    if (__pyIsRational(b)) { __pyNum(self) == __pyNumOf(b) and __pyDen(self) == __pyDenOf(b) }
-    else if (b is Complex and (b as Complex).im == 0.0) { __pyFracCompare(self, (b as Complex).re, { x, y -> x == y }) }
-    else if (b is float) { __pyFracCompare(self, b, { x, y -> x == y }) }
-    else { pyNotImplemented }
+  m["__float__"] = __frMethod0("__float__") { self, v -> __frFloat(v) }
+  m["__complex__"] = __frMethod0("__complex__") { self, v -> Complex(__frFloat(v), 0.0) }
+  m["__bool__"] = __frMethod0("__bool__") { self, v -> !v.num.isZero }
+  m["__hash__"] = __frMethod0("__hash__") { self, v -> __frHash(v) }
+  fun compare(name : string, op : int) {
+    m[name] = PyBuiltin(name, { args, kw ->
+      val v = __frValue(args[0])
+      if (v == null or args.size != 2) { throw pyTypeError("descriptor '$name' requires a 'Fraction' object") }
+      __frCompare(v!!, args[1], op)
+    })
   }
-  m["__lt__"] = pyLibMethod("Fraction", "__lt__") { self, a -> __pyFracCompare(self, a.pos[0], { x, y -> x < y }) }
-  m["__le__"] = pyLibMethod("Fraction", "__le__") { self, a -> __pyFracCompare(self, a.pos[0], { x, y -> x <= y }) }
-  m["__gt__"] = pyLibMethod("Fraction", "__gt__") { self, a -> __pyFracCompare(self, a.pos[0], { x, y -> x > y }) }
-  m["__ge__"] = pyLibMethod("Fraction", "__ge__") { self, a -> __pyFracCompare(self, a.pos[0], { x, y -> x >= y }) }
+  compare("__lt__", 0)
+  compare("__le__", 1)
+  compare("__gt__", 2)
+  compare("__ge__", 3)
+  compare("__eq__", 4)
+  // An exact Fraction is its own copy; a subclass's object is made again by its class.
+  m["__copy__"] = __frMethod0("__copy__") { self, v -> pyTypeOf(self) === __frType ? self : pyCall1(pyTypeOf(self), self) }
+  m["__deepcopy__"] = pyLibMethod("Fraction", "__deepcopy__") { self, a -> pyTypeOf(self) === __frType ? self : pyCall1(pyTypeOf(self), self) }
+  m["__reduce__"] = __frMethod0("__reduce__") { self, v -> PyTuple([pyTypeOf(self), PyTuple([pyNorm(v.num), pyNorm(v.den)])]) }
   return pyLibClass("Fraction", "fractions", [pyObjectType], m)
 }
 
 fun pyFractionsModule() : PyModule {
   val m : Map<string, any?> = {:}
-  m["Fraction"] = __pyFractionType
+  m["Fraction"] = __frType
   return pyNativeModule("fractions", m)
 }

@@ -1,0 +1,146 @@
+// Makes src/regex_unicode.inc: what Snippy's re takes a character to be, for the regex engine's
+// Snippy syntax (RegexOption.snippy), as Python's str methods define it, from the Unicode
+// Character Database's own files (tests/remote/ucd-<version>, as tools/tests/fetch.ww downloads
+// them). From the repository's top:
+//
+//   ww tools/snippy/regex_unicode.ww tests/remote/ucd-17.0.0 > src/regex_unicode.inc
+//
+// Each code point gets six flags:
+//   1  word         isalnum() or "_"             a letter (below), or any Numeric_Type
+//   2  decimal      isdecimal()                  Numeric_Type=Decimal (UnicodeData.txt's 7th field)
+//   4  space        isspace()                    category Zs, or bidirectional class WS, B or S
+//   8  alpha        isalpha()                    category Lu, Ll, Lt, Lm or Lo
+//   16 id start     isidentifier()               XID_Start, or "_" (DerivedCoreProperties.txt)
+//   32 id continue  ("a" + c).isidentifier()     XID_Continue
+// How it compares without case comes from WinterWolf's own case data (src/regex.cpp, snippyCases).
+// From ucd-16.0.0 this gives the table CPython 3.14's own methods give (on Unicode 16).
+//
+// Two stages: kSnippyBlock[c >> 7] picks a block of 128 entries in kSnippyEntry, each an index into
+// kSnippyRecord: { flags }.
+
+// The ideographs whose numeric value is Unihan's, not UnicodeData.txt's: Numeric_Type=Numeric all
+// the same (as tools/snippy/classes.ww has them, Unicode 16's: the Unihan files are not read).
+val hanNumeric = [
+  0x3405, 0x3483, 0x382A, 0x3B4D, 0x4E00, 0x4E03, 0x4E07, 0x4E09, 0x4E24, 0x4E5D, 0x4E8C, 0x4E94,
+  0x4E96, 0x4EAC, 0x4EBF, 0x4EC0, 0x4EDF, 0x4EE8, 0x4F0D, 0x4F70, 0x4FE9, 0x5006, 0x5104, 0x5146,
+  0x5169, 0x516B, 0x516D, 0x5341, 0x5343, 0x5344, 0x5345, 0x534C, 0x53C1, 0x53C2, 0x53C3, 0x53C4,
+  0x56DB, 0x58F1, 0x58F9, 0x5E7A, 0x5EFE, 0x5EFF, 0x5F0C, 0x5F0D, 0x5F0E, 0x5F10, 0x62D0, 0x62FE,
+  0x634C, 0x67D2, 0x6D1E, 0x6F06, 0x7396, 0x767E, 0x7695, 0x79ED, 0x8086, 0x842C, 0x8CAE, 0x8CB3,
+  0x8D30, 0x920E, 0x94A9, 0x9621, 0x9646, 0x964C, 0x9678, 0x96F6, 0x20001, 0x20064, 0x200E2,
+  0x20121, 0x2092A, 0x20983, 0x2098C, 0x2099C, 0x20AEA, 0x20AFD, 0x20B19, 0x22390, 0x22998,
+  0x23B1B, 0x2626D
+]
+
+val WORD = 1
+val DECIMAL = 2
+val SPACE = 4
+val ALPHA = 8
+val ID_START = 16
+val ID_CONTINUE = 32
+
+if (Program.arguments.size != 1) {
+  println("usage: ww tools/snippy/regex_unicode.ww <ucd folder>")
+  exit(2)
+}
+val ucd = FilePath(Program.arguments[0])
+val version = ucd.name.removePrefix("ucd-")
+val flags : List<int> = List(0x110000) { 0 }
+
+// The flags UnicodeData.txt's fields give one code point: its category, bidirectional class and
+// numeric fields.
+fun fromFields(f : view List<string>) : int {
+  var v = 0
+  val cat = f[2]
+  if (cat == "Lu" or cat == "Ll" or cat == "Lt" or cat == "Lm" or cat == "Lo") { v = v | ALPHA | WORD }
+  if (f[6] != "") { v = v | DECIMAL }
+  if (f[8] != "") { v = v | WORD }
+  val bidi = f[4]
+  if (cat == "Zs" or bidi == "WS" or bidi == "B" or bidi == "S") { v = v | SPACE }
+  return v
+}
+
+// UnicodeData.txt, a range's First and Last lines standing for every code point between.
+var rangeStart = -1
+for (line in FilePath(ucd, "UnicodeData.txt").readText().lines()) {
+  if (line == "") { continue }
+  val f = line.split(";")
+  val cp = f[0].toInt(16)
+  if (f[1].endsWith(", First>")) {
+    rangeStart = cp
+    continue
+  }
+  val v = fromFields(f)
+  if (f[1].endsWith(", Last>")) {
+    for (c in rangeStart .. cp) { flags[c] = v }
+    rangeStart = -1
+  } else {
+    flags[cp] = v
+  }
+}
+for (cp in hanNumeric) { flags[cp] = flags[cp] | WORD }
+
+// DerivedCoreProperties.txt: XID_Start and XID_Continue.
+for (raw in FilePath(ucd, "DerivedCoreProperties.txt").readText().lines()) {
+  val line = raw.substringBefore("#").trim()
+  if (line == "") { continue }
+  val f = line.split(";").map { it.trim() }
+  val bit = f[1] == "XID_Start" ? ID_START : f[1] == "XID_Continue" ? ID_CONTINUE : 0
+  if (bit == 0) { continue }
+  val range = f[0].split("..")
+  val first = range[0].toInt(16)
+  val last = range.size > 1 ? range[1].toInt(16) : first
+  for (cp in first .. last) { flags[cp] = flags[cp] | bit }
+}
+flags[0x5F] = flags[0x5F] | WORD | ID_START
+
+// The records in the order they are first met, the entries, and the blocks of 128 entries.
+val records : List<int> = []
+val recordIndex : Map<int, int> = {:}
+val entries : List<int> = []
+for (cp in 0 ..< 0x110000) {
+  val v = flags[cp]
+  var at = recordIndex[v]
+  if (at == null) {
+    at = records.size
+    recordIndex[v] = records.size
+    records.add(v)
+  }
+  entries.add(at!!)
+}
+val blocks : List<List<int>> = []
+val blockIndex : Map<string, int> = {:}
+val stage1 : List<int> = []
+for (b in 0 ..< 0x110000 / 128) {
+  val block = entries[b * 128 ..< b * 128 + 128]
+  val key = block.join(",")
+  var at = blockIndex[key]
+  if (at == null) {
+    at = blocks.size
+    blockIndex[key] = blocks.size
+    blocks.add(block)
+  }
+  stage1.add(at!!)
+}
+
+fun rows(values : view List<int>, per : int) {
+  for (k in 0 ..< values.size step per) {
+    println("    " + values[k ..< Math.min(k + per, values.size)].join(", ") + ",")
+  }
+}
+
+println("// Made by tools/snippy/regex_unicode.ww from the Unicode Character Database $version: do not edit.")
+println("// What Snippy's re takes each character to be; see the tool for the layout.")
+println("")
+println("constexpr uint8_t kSnippyWord = $WORD, kSnippyDecimal = $DECIMAL, kSnippySpace = $SPACE, kSnippyAlpha = $ALPHA, kSnippyIdStart = $ID_START, kSnippyIdContinue = $ID_CONTINUE;")
+println("struct SnippyRecord { uint8_t flags; };")
+println("const uint16_t kSnippyBlock[${stage1.size}] = {")
+rows(stage1, 24)
+println("};")
+val flat : List<int> = []
+for (block in blocks) { flat.addAll(block) }
+println("const uint16_t kSnippyEntry[${flat.size}] = {")
+rows(flat, 32)
+println("};")
+println("const SnippyRecord kSnippyRecord[${records.size}] = {")
+println("    " + records.map { "{$it}" }.join(", ") + ",")
+println("};")

@@ -1,8 +1,12 @@
 import Snippy.Text.*
-// async and await (the Snippy plan, question 2: all of the language, async too): coroutines are
-// generators (Iter.ww) that give out what they wait for; asyncio's core is an event loop that
-// runs tasks as CPython's does (callbacks in the order they are made ready, timers by their
-// time), with futures, sleep, gather, wait_for, queues, events, locks and semaphores.
+// async and await, and asyncio, written from the Library Reference's asyncio pages and from the
+// order of events CPython 3.14 gives (tests/snippy_programs: tracebackasync_async_*.py).
+// Coroutines are generators (Iter.ww) that give out what they wait for: a future, or nothing to
+// be run again soon. The event loop runs in rounds: in each it waits for the next timer if
+// nothing is ready, makes the timers that are due ready, then runs the callbacks that were ready
+// when the round began, in the order they were made ready; what they make ready waits for the
+// next round. A task runs its coroutine a step at a time; a future's done callbacks are made
+// ready when it is done, and a task waiting on it goes on in the round after.
 
 // ---- Objects of this library's with methods of their own ----
 
@@ -35,73 +39,442 @@ fun pyNativeType(name : string, module : string, methods : view List<string>, co
   return t
 }
 
-// ---- Futures and tasks ----
+// ---- Exceptions ----
 
-lazy val pyCancelledErrorType : PyType = __pyExc("CancelledError", pyBaseExceptionType).also { it.module = "asyncio" }
-lazy val pyInvalidStateErrorType : PyType = __pyExc("InvalidStateError", pyExceptionType).also { it.module = "asyncio" }
+lazy val pyCancelledErrorType : PyType = __pyExc("CancelledError", pyBaseExceptionType).also { it.module = "asyncio.exceptions" }
+lazy val pyInvalidStateErrorType : PyType = __pyExc("InvalidStateError", pyExceptionType).also { it.module = "asyncio.exceptions" }
+
+// A CancelledError carrying `msg`, or nothing where there is none.
+internal fun __aioCancelled(msg : any?) : PyExc => pyNewException(pyCancelledErrorType, msg == null ? [] : [msg])
+internal fun __aioIsCancel(e : view PyExc) : bool => e.cls.isSubtype(pyCancelledErrorType)
+// An argument given by place or by name.
+internal fun __aioArg(a : view PyArgs, i : int, name : string, otherwise : any?) : any? => i < a.pos.size ? a.pos[i] : a.get(name, otherwise)
+
+// ---- Handles: callbacks the loop runs ----
+
+internal lazy val __aioHandleType : PyType = pyNativeType("Handle", "asyncio", ["cancel", "cancelled", "get_context", "__repr__"], null)
+internal lazy val __aioTimerHandleType : PyType = pyNativeType("TimerHandle", "asyncio", ["cancel", "cancelled", "when", "get_context", "__repr__"], null)
+
+// A callback made ready (or, timed, due at `due` on the loop's clock); cancelled, it is passed by.
+class PyHandle(val action : () -> unit, val due : float, val timed : bool, val label : string) : PyNative() {
+  var cancelled = false
+  override fun pyType() : PyType => timed ? __aioTimerHandleType : __aioHandleType
+  override fun call(name : string, a : PyArgs) : any? {
+    return when (name) {
+      "cancel" -> { cancelled = true; null }
+      "cancelled" -> cancelled
+      "when" -> due
+      "get_context" -> null
+      "__repr__" -> "<${timed ? "TimerHandle" : "Handle"}${cancelled ? " cancelled" : ""} when=$due $label>"
+      else -> throw pyAttributeError("'${pyTypeName(this)}' object has no attribute '$name'", this, name)
+    }
+  }
+}
+
+// A Snippy callback run by the loop: what it raises (but SystemExit and KeyboardInterrupt) is
+// written to standard error and the loop goes on, as CPython's exception handler does.
+internal fun __aioRunCallback(fn : any?, args : view List<any?>) {
+  try {
+    pyCallV(fn, args, null)
+  } catch (t : PyError) {
+    if (t.exc.cls.isSubtype(pySystemExitType) or t.exc.cls.isSubtype(pyKeyboardInterruptType)) { throw t }
+    __aioReport("Exception in callback ${__aioCallableName(fn)}(${args.map { pyRepr(it) }.join(", ")})", t.exc)
+  }
+}
+// An error the loop meets that is no one's to catch, handed to the loop's exception handler
+// (set_exception_handler) with its context ({"message", "exception"}), or written to standard
+// error by the default one.
+internal fun __aioReport(message : string, e : PyExc) {
+  val ctx = PyDict()
+  ctx.set("message", message)
+  ctx.set("exception", e)
+  val loop = __pyLoop
+  if (loop != null and loop!!.handler != null) {
+    pyCallV(loop!!.handler, [loop, ctx], null)
+  } else {
+    __aioDefaultReport(ctx)
+  }
+}
+internal fun __aioDefaultReport(ctx : any?) {
+  pyFlushOutput()
+  printError(pyStr(pyGetItem(ctx, "message")))
+  val e = pyCallM1(ctx, "get", "exception")
+  if (e is PyExc) { for line in pyFormatException(e as PyExc, []) { printError(line) } }
+}
+internal fun __aioCallableName(fn : any?) : string {
+  val q = pyGetAttrOr(fn, "__qualname__", null)
+  return q is string ? q as string : pyRepr(fn)
+}
+
+// ---- The loop ----
+
+internal lazy val __aioLoopType : PyType = pyNativeType("_UnixSelectorEventLoop", "asyncio",
+  ["time", "create_future", "create_task", "call_soon", "call_later", "call_at", "stop", "is_running", "is_closed", "close",
+   "run_until_complete", "run_forever", "get_debug", "set_debug", "set_exception_handler", "get_exception_handler",
+   "call_exception_handler", "default_exception_handler", "__repr__"], null)
+
+// Python's own counter of tasks' names: Task-1, Task-2... over every loop, counting only the
+// tasks not given a name.
+internal var __aioTaskCount = 0
+
+class PyLoop : PyNative() {
+  val ready = Deck<PyHandle>()
+  // The timers, a binary heap by when each is due, kept in heapq's order (ties included).
+  val timers : List<PyHandle> = []
+  var stopping = false
+  var running = false
+  var closed = false
+  var debug = false
+  // What set_exception_handler gave, called as handler(loop, context).
+  var handler : any? = null
+  // The task whose step is running, if any.
+  var current : PyTask? = null
+  // The tasks not yet done, by identity.
+  val live : Map<int, PyTask> = {:}
+
+  override fun pyType() : PyType => __aioLoopType
+
+  fun time() : float => clock()
+
+  fun callSoon(action : () -> unit, label : string = "") : PyHandle {
+    val h = PyHandle(action, 0.0, false, label)
+    ready.addLast(h)
+    return h
+  }
+
+  fun callAt(due : float, action : () -> unit, label : string = "") : PyHandle {
+    val h = PyHandle(action, due, true, label)
+    // Up from the bottom while it is due before its parent.
+    timers.add(h)
+    var at = timers.size - 1
+    while (at > 0) {
+      val parent = (at - 1) / 2
+      if (!(h.due < timers[parent].due)) { break }
+      timers[at] = timers[parent]
+      at = parent
+    }
+    timers[at] = h
+    return h
+  }
+
+  // The first timer taken off the heap: the hole it leaves goes down by the smaller child to a
+  // leaf, where the last one is put and then moved up as far as it goes (heapq's way).
+  fun takeTimer() : PyHandle {
+    val last = timers.removeLast()
+    if (timers.isEmpty()) { return last }
+    val first = timers[0]
+    val n = timers.size
+    var at = 0
+    var child = 1
+    while (child < n) {
+      if (child + 1 < n and !(timers[child].due < timers[child + 1].due)) { child += 1 }
+      timers[at] = timers[child]
+      at = child
+      child = 2 * at + 1
+    }
+    while (at > 0) {
+      val parent = (at - 1) / 2
+      if (!(last.due < timers[parent].due)) { break }
+      timers[at] = timers[parent]
+      at = parent
+    }
+    timers[at] = last
+    return first
+  }
+
+  // One round.
+  fun runOnce() {
+    while (timers.isNotEmpty() and timers[0].cancelled) { takeTimer() }
+    if (ready.isEmpty() and !stopping) {
+      if (timers.isEmpty()) { throw pyRuntimeError("Event loop stopped before Future completed.") }
+      val wait = timers[0].due - time()
+      if (wait > 0.0) { __thread.sleep(Math.ceil(wait * 1000.0)) }
+    }
+    val end = time() + 1.0e-9
+    while (timers.isNotEmpty() and timers[0].due < end) { ready.addLast(takeTimer()) }
+    var count = ready.size
+    while (count > 0) {
+      count -= 1
+      val h = ready.removeFirst()
+      if (!h.cancelled) { h.action() }
+    }
+  }
+
+  // Rounds until `f` is done (its done callback stops the loop at the end of a round); its
+  // result.
+  fun runUntilComplete(f : PyFuture) : any? {
+    if (closed) { throw pyRuntimeError("Event loop is closed") }
+    if (running) { throw pyRuntimeError("This event loop is already running") }
+    val stopper = PyDoneCallback(null, { done ->
+      val e = done.error
+      if (!(done.state == 1 and e != null and __aioIsBaseError(e!!))) { stopping = true }
+    })
+    f.addCallback(stopper)
+    val outer = __pyLoop
+    __pyLoop = this
+    running = true
+    try {
+      while (true) {
+        runOnce()
+        if (stopping) { break }
+      }
+    } finally {
+      stopping = false
+      running = false
+      __pyLoop = outer
+      f.dropCallback(stopper)
+    }
+    if (!f.done()) { throw pyRuntimeError("Event loop stopped before Future completed.") }
+    return f.outcome()
+  }
+
+  fun createTask(coro : any?, name : any?) : PyTask {
+    if (closed) { throw pyRuntimeError("Event loop is closed") }
+    if (!(coro is PyGenerator) or (coro as PyGenerator).kind != 1) {
+      throw pyTypeError("a coroutine was expected, got ${pyRepr(coro)}")
+    }
+    var shown = ""
+    if (name == null) {
+      __aioTaskCount += 1
+      shown = "Task-$__aioTaskCount"
+    } else {
+      shown = pyStr(name)
+    }
+    val t = PyTask(coro as PyGenerator, this, shown)
+    live[t.identity()] = t
+    callSoon({ -> t.step(null) })
+    return t
+  }
+
+  override fun call(name : string, a : PyArgs) : any? {
+    return when (name) {
+      "time" -> time()
+      "create_future" -> PyFuture(this)
+      "create_task" -> createTask(__aioArg(a, 0, "coro", null), a.get("name", null))
+      "call_soon" -> {
+        val f = a.pos[0]
+        val rest = a.pos[1..]
+        callSoon({ -> __aioRunCallback(f, rest) }, __aioCallableName(f))
+      }
+      "call_later" -> {
+        val f = a.pos[1]
+        val rest = a.pos[2..]
+        callAt(time() + pyToFloat(a.pos[0]), { -> __aioRunCallback(f, rest) }, __aioCallableName(f))
+      }
+      "call_at" -> {
+        val f = a.pos[1]
+        val rest = a.pos[2..]
+        callAt(pyToFloat(a.pos[0]), { -> __aioRunCallback(f, rest) }, __aioCallableName(f))
+      }
+      "stop" -> { stopping = true; null }
+      "is_running" -> running
+      "is_closed" -> closed
+      "close" -> {
+        if (running) { throw pyRuntimeError("Cannot close a running event loop") }
+        closed = true
+        null
+      }
+      "run_until_complete" -> {
+        val x = a.pos[0]
+        val f = x is PyFuture ? x as PyFuture : __aioEnsureFuture(x, this)
+        runUntilComplete(f)
+      }
+      "run_forever" -> {
+        if (running) { throw pyRuntimeError("This event loop is already running") }
+        val outer = __pyLoop
+        __pyLoop = this
+        running = true
+        try {
+          while (true) {
+            runOnce()
+            if (stopping) { break }
+          }
+        } finally {
+          stopping = false
+          running = false
+          __pyLoop = outer
+        }
+        null
+      }
+      "get_debug" -> debug
+      "set_exception_handler" -> { handler = a.pos[0]; null }
+      "get_exception_handler" -> handler
+      "call_exception_handler" -> {
+        if (handler != null) { pyCallV(handler, [this, a.pos[0]], null) } else { __aioDefaultReport(a.pos[0]) }
+        null
+      }
+      "default_exception_handler" -> { __aioDefaultReport(a.pos[0]); null }
+      "set_debug" -> { debug = pyTruth(a.pos[0]); null }
+      "__repr__" -> "<_UnixSelectorEventLoop running=${running ? "True" : "False"} closed=${closed ? "True" : "False"} debug=${debug ? "True" : "False"}>"
+      else -> throw pyAttributeError("'${pyTypeName(this)}' object has no attribute '$name'", this, name)
+    }
+  }
+}
+
+internal var __pyLoop : PyLoop? = null
+
+// The loop set as the current one while none runs (unittest's IsolatedAsyncioTestCase sets its own).
+var pyCurrentLoop : PyLoop? = null
+
+// Whether `f` is a coroutine function: an async def, a method of one, or an AsyncMock (unittest.mock).
+fun pyIsCoroutineFunction(f : any?) : bool {
+  val g = f is PyMethod ? (f as PyMethod).function : f
+  if (g is PyFunction) { return ((g as PyFunction).spec.flags & 2) != 0 }
+  return __mkIsCoroutineFunction(g)
+}
+
+internal fun __pyRunningLoop() : PyLoop {
+  val l = __pyLoop
+  if (l == null or !l!!.running) { throw pyRuntimeError("no running event loop") }
+  return l!!
+}
+
+// ---- Futures ----
 
 internal lazy val __pyFutureType : PyType = pyNativeType("Future", "asyncio",
-  ["done", "result", "exception", "set_result", "set_exception", "cancel", "cancelled", "add_done_callback", "__await__"],
-  { t, args, kw -> PyFuture(__pyRunningLoop()) })
+  ["done", "result", "exception", "set_result", "set_exception", "cancel", "cancelled", "add_done_callback", "remove_done_callback",
+   "get_loop", "__await__", "__iter__", "__repr__"],
+  { t, args, kw -> PyFuture(__aioLoopFor(PyArgs(args, kw, "Future()").get("loop", null))) })
 internal lazy val __pyTaskType : PyType = pyNativeType("Task", "asyncio",
-  ["done", "result", "exception", "cancel", "cancelled", "add_done_callback", "get_name", "__await__"], null)
+  ["done", "result", "exception", "set_result", "set_exception", "cancel", "cancelled", "add_done_callback", "remove_done_callback",
+   "get_loop", "get_name", "set_name", "get_coro", "get_context", "get_stack", "print_stack", "cancelling", "uncancel",
+   "__await__", "__iter__", "__repr__"],
+  { t, args, kw ->
+    val a = PyArgs(args, kw, "Task()")
+    __aioLoopFor(a.get("loop", null)).createTask(__aioArg(a, 0, "coro", null), a.get("name", null))
+  })
+
+internal fun __aioLoopFor(given : any?) : PyLoop {
+  if (given is PyLoop) { return given as PyLoop }
+  val l = __pyLoop
+  if (l != null) { return l!! }
+  throw pyRuntimeError("no running event loop")
+}
+
+// A done callback: a Snippy callable given the future, or one of this library's own.
+class PyDoneCallback(val fn : any?, val inner : ((PyFuture) -> unit)?)
 
 class PyFuture(val loop : PyLoop) : PyNative() {
-  var state = 0   // 0 pending, 1 done, 2 cancelled
+  var state = 0   // 0 pending, 1 finished, 2 cancelled
   var value : any? = null
   var error : PyExc? = null
-  val callbacks : List<any?> = []
+  // The message cancel() was given.
+  var cancelMessage : any? = null
+  // A task's: the CancelledError its coroutine ended with, which the first to ask is given.
+  var endedWith : PyExc? = null
+  val callbacks : List<PyDoneCallback> = []
 
   override fun pyType() : PyType => __pyFutureType
   view fun done() : bool => state != 0
 
+  // Done: each done callback made ready, in the order they were added.
+  fun finish(how : int) {
+    state = how
+    if (callbacks.isEmpty()) { return }
+    val all = callbacks.toList()
+    callbacks.clear()
+    val me = this
+    for cb in all { loop.callSoon({ -> __aioRunDone(cb, me) }) }
+  }
+
   fun setResult(v : any?) {
     if (state != 0) { throw pyError(pyInvalidStateErrorType, "invalid state") }
     value = v
-    state = 1
-    schedule()
+    finish(1)
   }
 
-  fun setException(e : PyExc) {
+  fun setException(given : any?) {
     if (state != 0) { throw pyError(pyInvalidStateErrorType, "invalid state") }
+    var e = pyExceptionOf(given)
+    if (e.cls.isSubtype(pyStopIterationType)) {
+      val made = pyNewException(pyRuntimeErrorType, ["StopIteration interacts badly with generators and cannot be raised into a Future"])
+      made.cause = e
+      made.context = e
+      made.suppressContext = true
+      e = made
+    }
     error = e
-    state = 1
-    schedule()
+    finish(1)
   }
 
-  fun cancel() : bool {
+  // Cancelled as a future is: no longer pending.
+  fun cancelFuture(msg : any?) : bool {
     if (state != 0) { return false }
-    state = 2
-    schedule()
+    cancelMessage = msg
+    finish(2)
     return true
   }
 
-  // Its callbacks made ready, in the order they were added.
-  fun schedule() {
-    val cbs = callbacks.toList()
-    callbacks.clear()
-    for cb in cbs {
-      val me = this
-      loop.callSoon({ -> __pyRunCallback(cb, me) })
+  fun cancel(msg : any?) : bool => cancelFuture(msg)
+
+  // The CancelledError result() raises once it is cancelled.
+  fun cancelledError() : PyExc {
+    val kept = endedWith
+    if (kept != null) {
+      endedWith = null
+      return kept!!
     }
+    return __aioCancelled(cancelMessage)
   }
 
-  fun addDone(cb : any?) {
+  // What awaiting it gives: its result, or its exception raised.
+  fun outcome() : any? {
+    if (state == 2) { throw pyThrowable(cancelledError()) }
+    if (state == 0) { throw pyError(pyInvalidStateErrorType, "Result is not set.") }
+    val e = error
+    if (e != null) { throw pyThrowable(e!!) }
+    return value
+  }
+
+  fun exceptionOf() : PyExc? {
+    if (state == 2) { throw pyThrowable(cancelledError()) }
+    if (state == 0) { throw pyError(pyInvalidStateErrorType, "Exception is not set.") }
+    return error
+  }
+
+  fun addCallback(cb : PyDoneCallback) {
     if (state != 0) {
       val me = this
-      loop.callSoon({ -> __pyRunCallback(cb, me) })
+      loop.callSoon({ -> __aioRunDone(cb, me) })
     } else {
       callbacks.add(cb)
     }
   }
 
-  // What awaiting it gives: its result, or its exception raised.
-  fun outcome() : any? {
-    if (state == 2) { throw PyError(pyNewException(pyCancelledErrorType, [])) }
-    if (state == 0) { throw pyError(pyInvalidStateErrorType, "Result is not ready.") }
-    val e = error
-    if (e != null) { throw pyThrowable(e!!) }
-    return value
+  fun dropCallback(cb : PyDoneCallback) {
+    var i = 0
+    while (i < callbacks.size) {
+      if (callbacks[i] === cb) { callbacks.removeAt(i) } else { i += 1 }
+    }
+  }
+
+  // Done callbacks given as `fn` taken off: how many.
+  fun removeCallback(fn : any?) : int {
+    var removed = 0
+    var i = 0
+    while (i < callbacks.size) {
+      val c = callbacks[i].fn
+      if (c != null and (c === fn or pyEqB(c, fn))) {
+        callbacks.removeAt(i)
+        removed += 1
+      } else {
+        i += 1
+      }
+    }
+    return removed
+  }
+
+  view fun stateText() : string => state == 0 ? "pending" : state == 2 ? "cancelled" : "finished"
+
+  fun reprText() : string {
+    val sb = StringBuilder("<Future ${stateText()}")
+    if (state == 1) {
+      val e = error
+      sb.append(e != null ? " exception=${pyRepr(e)}" : " result=${pyRepr(value)}")
+    }
+    if (callbacks.isNotEmpty()) { sb.append(" cb=[${callbacks.map { __aioCallbackName(it) }.join(", ")}]") }
+    sb.append(">")
+    return sb.toString()
   }
 
   override fun call(name : string, a : PyArgs) : any? {
@@ -109,30 +482,35 @@ class PyFuture(val loop : PyLoop) : PyNative() {
       "done" -> done()
       "cancelled" -> state == 2
       "result" -> outcome()
-      "exception" -> {
-        if (state == 2) { throw PyError(pyNewException(pyCancelledErrorType, [])) }
-        error
-      }
-      "set_result" -> { setResult(a.pos[0]); null }
-      "set_exception" -> { setException(pyExceptionOf(a.pos[0])); null }
-      "cancel" -> cancel()
-      "add_done_callback" -> { addDone(a.pos[0]); null }
-      "get_name" -> this is PyTask ? (this as PyTask).name : null
-      "__await__" -> PyAwaitFuture(this)
+      "exception" -> exceptionOf()
+      "set_result" -> { setResult(__aioArg(a, 0, "result", null)); null }
+      "set_exception" -> { setException(__aioArg(a, 0, "exception", null)); null }
+      "cancel" -> cancel(__aioArg(a, 0, "msg", null))
+      "add_done_callback" -> { addCallback(PyDoneCallback(__aioArg(a, 0, "fn", null), null)); null }
+      "remove_done_callback" -> removeCallback(__aioArg(a, 0, "fn", null))
+      "get_loop" -> loop
+      "__await__", "__iter__" -> PyAwaitFuture(this)
+      "__repr__" -> reprText()
       else -> throw pyAttributeError("'${pyTypeName(this)}' object has no attribute '$name'", this, name)
     }
   }
 }
 
-internal fun __pyRunCallback(cb : any?, f : view PyFuture) {
-  if (cb is PyTask) {
-    (cb as PyTask).wakeup()
+internal fun __aioCallbackName(cb : view PyDoneCallback) : string {
+  val fn = cb.fn
+  return fn == null ? "<built-in>" : __aioCallableName(fn) + "()"
+}
+
+internal fun __aioRunDone(cb : PyDoneCallback, f : PyFuture) {
+  val inner = cb.inner
+  if (inner != null) {
+    inner!!(f)
   } else {
-    pyCall1(cb, f)
+    __aioRunCallback(cb.fn, [f])
   }
 }
 
-// A future's __await__: the iterator that gives the future out until it is done.
+// A future's __await__ (and __iter__): the iterator that gives the future out until it is done.
 class PyAwaitFuture(val future : PyFuture) : PyIterator() {
   var given = false
   override fun next() : any? {
@@ -140,179 +518,180 @@ class PyAwaitFuture(val future : PyFuture) : PyIterator() {
       given = true
       return future
     }
+    if (!future.done()) { throw pyRuntimeError("await wasn't used with future") }
+    future.outcome()
     return pyEnd
   }
 }
 
-// A coroutine run by the loop: each step runs it to what it waits for next.
-class PyTask(val coro : PyGenerator, loop : PyLoop, val name : string) : PyFuture(loop) {
-  var waiting : PyFuture? = null
+// ---- Tasks ----
+
+// A coroutine run by the loop, a step at a time: each step runs it to what it waits for next.
+class PyTask(val coro : PyGenerator, loop : PyLoop, var name : string) : PyFuture(loop) {
+  // The future it waits for.
+  var waitingOn : PyFuture? = null
+  // Cancelled while it had nothing to wait for: its next step throws a CancelledError in.
   var mustCancel = false
+  var nextMessage : any? = null
+  // How many cancellations are asked for and not taken back (cancelling(), uncancel()).
+  var requests = 0
 
   override fun pyType() : PyType => __pyTaskType
 
-  fun step() {
+  fun step(given : PyExc?) {
     if (done()) { return }
-    var thrown : PyExc? = null
+    var thrown = given
     if (mustCancel) {
+      // A CancelledError already on its way in (from the future it waited for) is kept.
+      if (thrown == null or !__aioIsCancel(thrown!!)) { thrown = __aioCancelled(nextMessage) }
       mustCancel = false
-      thrown = pyNewException(pyCancelledErrorType, [])
     }
+    waitingOn = null
     val previous = loop.current
     loop.current = this
     var r : any? = null
     try {
-      if (thrown != null) {
-        if (coro.state == 0) {
-          coro.state = 3
-          throw pyThrowable(thrown!!)
-        }
-        coro.throwIn = thrown
-      }
-      r = coro.resume(null)
+      r = thrown == null ? coro.resume(null) : __aioThrowIn(coro, thrown!!)
     } catch (t : Throwable) {
       loop.current = previous
       val e = pyCaught(t)
-      if (e.cls.isSubtype(pyCancelledErrorType)) {
-        super.cancel()
+      if (__aioIsCancel(e)) {
+        endedWith = e
+        cancelFuture(null)
       } else {
         setException(e)
+        if (e.cls.isSubtype(pySystemExitType) or e.cls.isSubtype(pyKeyboardInterruptType)) {
+          ended()
+          throw t
+        }
       }
+      ended()
       return
     }
     loop.current = previous
     if (r === pyEnd) {
-      setResult(coro.result)
-      return
-    }
-    if (r is PyFuture) {
-      val f = r as PyFuture
-      waiting = f
-      f.addDone(this)
-      if (mustCancel and f.cancel()) { mustCancel = false }
-      return
-    }
-    if (r == null) {
-      val me = this
-      loop.callSoon({ -> me.step() })
+      // Cancelled as it ran its last step: cancelled, not finished.
+      if (mustCancel) {
+        mustCancel = false
+        cancelFuture(nextMessage)
+      } else {
+        setResult(coro.result)
+      }
+      ended()
       return
     }
     val me = this
-    val bad = pyRuntimeError("Task got bad yield: ${pyRepr(r)}")
-    loop.callSoon({ ->
-      me.mustCancel = false
-      me.coro.throwIn = bad.exc
-      me.step()
-    })
+    if (r is PyFuture) {
+      val f = r as PyFuture
+      if (f.loop !== loop) {
+        val bad = pyNewException(pyRuntimeErrorType, ["Task ${reprText()} got Future ${f.reprText()} attached to a different loop"])
+        loop.callSoon({ -> me.step(bad) })
+      } else if (f === this) {
+        val bad = pyNewException(pyRuntimeErrorType, ["Task cannot await on itself: ${reprText()}"])
+        loop.callSoon({ -> me.step(bad) })
+      } else {
+        f.addCallback(PyDoneCallback(null, { done -> me.wakeup(done) }))
+        waitingOn = f
+        if (mustCancel and f.cancel(nextMessage)) { mustCancel = false }
+      }
+      return
+    }
+    if (r == null) {
+      loop.callSoon({ -> me.step(null) })
+      return
+    }
+    val bad = pyNewException(pyRuntimeErrorType, ["Task got bad yield: ${pyRepr(r)}"])
+    loop.callSoon({ -> me.step(bad) })
   }
 
-  // The future it waited for is done: it goes on.
-  fun wakeup() {
-    waiting = null
-    step()
+  fun ended() {
+    loop.live.remove(identity())
   }
 
-  override fun cancel() : bool {
+  // The future it waited for is done: it goes on, given that future's exception if it has one.
+  fun wakeup(f : PyFuture) {
+    var e : PyExc? = null
+    if (f.state == 2) {
+      e = f.cancelledError()
+    } else if (f.error != null) {
+      e = f.error
+    }
+    step(e)
+  }
+
+  override fun cancel(msg : any?) : bool {
     if (done()) { return false }
-    val w = waiting
-    if (w != null and w!!.cancel()) { return true }
+    requests += 1
+    val w = waitingOn
+    if (w != null and w!!.cancel(msg)) { return true }
     mustCancel = true
+    nextMessage = msg
     return true
   }
-}
 
-// ---- The loop ----
-
-class PyLoop : PyIdentified() {
-  val ready : List<() -> unit> = []
-  var readyAt = 0
-  // Timers: when each is due, in the order they were made where two are due together.
-  val timers : List<PyTimer> = []
-  var timerSeq = 0
-  var current : PyTask? = null
-  val tasks : List<PyTask> = []
-  val start = Instant.now().epochNanoseconds
-
-  fun time() : float => (Instant.now().epochNanoseconds - start).toFloat() / 1.0e9
-
-  fun callSoon(cb : () -> unit) {
-    ready.add(cb)
+  fun uncancel() : int {
+    if (requests > 0) {
+      requests -= 1
+      if (requests == 0) { mustCancel = false }
+    }
+    return requests
   }
 
-  fun callLater(delay : float, cb : () -> unit) : PyTimer {
-    timerSeq += 1
-    val t = PyTimer(time() + delay, timerSeq, cb)
-    var i = timers.size
-    while (i > 0 and (timers[i - 1].due > t.due or (timers[i - 1].due == t.due and timers[i - 1].seq > t.seq))) { i -= 1 }
-    timers.add(i, t)
-    return t
+  override fun reprText() : string {
+    val sb = StringBuilder("<Task ${stateText()} name=${pyRepr(name)} coro=<${coro.spec.qualname}()>")
+    if (state == 1) {
+      val e = error
+      sb.append(e != null ? " exception=${pyRepr(e)}" : " result=${pyRepr(value)}")
+    }
+    sb.append(">")
+    return sb.toString()
   }
 
-  // One round, as CPython's _run_once: wait for the next timer if nothing is ready, make the
-  // timers due ready, then run what was ready when the round began.
-  fun runOnce() {
-    while (timers.isNotEmpty() and timers[0].cancelled) { timers.removeAt(0) }
-    if (readyAt >= ready.size and timers.isNotEmpty()) {
-      val wait = timers[0].due - time()
-      if (wait > 0.0) { __thread.sleep(Math.ceil(wait * 1000.0)) }
+  override fun call(name : string, a : PyArgs) : any? {
+    return when (name) {
+      "get_name" -> this.name
+      "set_name" -> { this.name = pyStr(__aioArg(a, 0, "value", null)); null }
+      "get_coro" -> coro
+      "get_context" -> null
+      "get_stack" -> pyNewList([])
+      "print_stack" -> null
+      "cancelling" -> requests
+      "uncancel" -> uncancel()
+      "set_result", "set_exception" -> throw pyRuntimeError("Task does not support ${name}() operation")
+      else -> super.call(name, a)
     }
-    val now = time()
-    while (timers.isNotEmpty() and (timers[0].cancelled or timers[0].due <= now + 0.001)) {
-      val t = timers.removeAt(0)
-      if (!t.cancelled) { ready.add(t.callback) }
-    }
-    val todo = ready.size
-    while (readyAt < todo) {
-      val cb = ready[readyAt]
-      readyAt += 1
-      cb()
-    }
-    if (readyAt > 1000 and readyAt == ready.size) {
-      ready.clear()
-      readyAt = 0
-    }
-  }
-
-  fun runUntilComplete(f : view PyFuture) {
-    while (!f.done()) {
-      if (readyAt >= ready.size and timers.isEmpty()) { throw pyRuntimeError("Event loop stopped before Future completed.") }
-      runOnce()
-    }
-  }
-
-  fun createTask(coro : any?, name : any?) : PyTask {
-    if (!(coro is PyGenerator) or (coro as PyGenerator).kind != 1) {
-      throw pyTypeError("a coroutine was expected, got ${pyRepr(coro)}")
-    }
-    val t = PyTask(coro as PyGenerator, this, name == null ? "Task-${tasks.size + 1}" : pyStr(name))
-    tasks.add(t)
-    callSoon({ -> t.step() })
-    return t
   }
 }
 
-class PyTimer(val due : float, val seq : int, val callback : () -> unit) : PyIdentified() {
-  var cancelled = false
+// e thrown into a coroutine where it waits; one not started (or ended) raises it at once.
+internal fun __aioThrowIn(coro : PyGenerator, e : PyExc) : any? {
+  if (coro.state == 0 or coro.state == 3) {
+    coro.state = 3
+    throw pyThrowable(e)
+  }
+  coro.throwIn = e
+  return coro.resume(null)
 }
 
-internal var __pyLoop : PyLoop? = null
-
-internal fun __pyRunningLoop() : PyLoop {
-  val l = __pyLoop
-  if (l == null) { throw pyRuntimeError("no running event loop") }
-  return l!!
-}
-
-// An awaitable as a future of the loop: a coroutine made a task.
-fun pyEnsureFuture(x : any?) : PyFuture {
+// An awaitable as a future of `loop`: a coroutine made a task, an object with __await__ run by
+// one.
+internal fun __aioEnsureFuture(x : any?, loop : PyLoop) : PyFuture {
   if (x is PyFuture) { return x as PyFuture }
-  if (x is PyGenerator and (x as PyGenerator).kind == 1) { return __pyRunningLoop().createTask(x, null) }
+  if (x is PyGenerator and (x as PyGenerator).kind == 1) { return loop.createTask(x, null) }
+  if (x is PyObject and (x as PyObject).cls.lookup("__await__") !== pyUnbound) {
+    return loop.createTask(pyNativeCoroutine("_wrap_awaitable", { g -> pyAwait(g, x) }), null)
+  }
   throw pyTypeError("An asyncio.Future, a coroutine or an awaitable is required")
 }
 
+fun pyEnsureFuture(x : any?) : PyFuture => x is PyFuture ? x as PyFuture : __aioEnsureFuture(x, __pyRunningLoop())
+
 // await on a future: given out until it is done, then its outcome.
 suspend fun pyAwaitFuture(g : any?, f : PyFuture) : any? {
-  if (!f.done()) { pyYield(g, f) }
+  if (!f.done()) {
+    pyYield(g, f)
+    if (!f.done()) { throw pyRuntimeError("await wasn't used with future") }
+  }
   return f.outcome()
 }
 
@@ -340,10 +719,10 @@ fun pyACtxExit(m : any?) : any? {
   val t = pyTypeOf(m)
   val exit = t.lookup("__aexit__")
   if (exit === pyUnbound) {
-    throw pyTypeError("'${t.name}' object does not support the asynchronous context manager protocol (missed __aexit__ method)")
+    throw __pyCtxError(t, true, "__aexit__")
   }
   if (t.lookup("__aenter__") === pyUnbound) {
-    throw pyTypeError("'${t.name}' object does not support the asynchronous context manager protocol (missed __aenter__ method)")
+    throw __pyCtxError(t, true, "__aenter__")
   }
   return pyBindDescriptor(exit, m, t)
 }
@@ -403,185 +782,728 @@ internal fun __pyCoroSpec(name : string) : PySpec => PySpec(name, name, "asyncio
 // A coroutine of this library's, its body given.
 fun pyNativeCoroutine(name : string, body : suspend (PyGenerator) -> any?) : PyGenerator => PyGenerator(__pyCoroSpec(name), 1, body)
 
-fun pyAsyncioModule() : PyModule {
-  val values : Map<string, any?> = {:}
-  values["run"] = __pyB("run") { a ->
-    a.only(["debug"])
-    val coro = a.pos[0]
-    if (__pyLoop != null) { throw pyRuntimeError("asyncio.run() cannot be called from a running event loop") }
-    if (!(coro is PyGenerator) or (coro as PyGenerator).kind != 1) { throw pyValueError("a coroutine was expected, got ${pyRepr(coro)}") }
-    val loop = PyLoop()
-    __pyLoop = loop
-    try {
-      val main = loop.createTask(coro, null)
-      loop.runUntilComplete(main)
-      // What is still running is cancelled, and given the chance to end.
-      val left = loop.tasks.filter { !it.done() }
-      for t in left { t.cancel() }
-      var rounds = 0
-      while (left.any { !it.done() } and rounds < 100) {
-        loop.runOnce()
-        rounds += 1
-      }
-      main.outcome()
-    } finally {
-      __pyLoop = null
-    }
-  }
-  values["sleep"] = __pyB("sleep") { a ->
-    val delay = pyToFloat(a.pos.isNotEmpty() ? a.pos[0] : a.get("delay", 0))
-    val result = a.pos.size > 1 ? a.pos[1] : a.get("result", null)
-    pyNativeCoroutine("sleep", { g ->
-      if (delay <= 0.0) {
-        pyYield(g, null)
-        result
-      } else {
-        val loop = __pyRunningLoop()
-        val f = PyFuture(loop)
-        val timer = loop.callLater(delay, { -> if (!f.done()) { f.setResult(result) } })
-        try {
-          pyAwaitFuture(g, f)
-        } finally {
-          timer.cancelled = true
-        }
-      }
-    })
-  }
-  values["create_task"] = __pyB("create_task") { a -> __pyRunningLoop().createTask(a.pos[0], a.get("name", null)) }
-  values["ensure_future"] = __pyB("ensure_future") { a -> pyEnsureFuture(a.pos[0]) }
-  values["gather"] = __pyB("gather") { a ->
-    a.only(["return_exceptions"])
-    val returnExceptions = pyTruth(a.get("return_exceptions", false))
-    val loop = __pyRunningLoop()
-    val children = a.pos.map { pyEnsureFuture(it) }
-    val outer = PyFuture(loop)
-    if (children.isEmpty()) {
-      outer.setResult(pyNewList([]))
-    } else {
-      var left = children.size
-      for child in children {
-        child.addDone(PyBuiltin("_done", { args, kw ->
-          val c = args[0] as PyFuture
-          if (!outer.done()) {
-            if (!returnExceptions and c.state == 2) {
-              outer.setException(pyNewException(pyCancelledErrorType, []))
-            } else if (!returnExceptions and c.error != null) {
-              outer.setException(c.error!!)
-            } else {
-              left -= 1
-              if (left == 0) {
-                val results : List<any?> = []
-                for ch in children {
-                  results.add(ch.state == 2 ? pyNewException(pyCancelledErrorType, []) : ch.error != null ? ch.error : ch.value)
-                }
-                outer.setResult(results)
-              }
-            }
-          }
-          null
-        }))
-      }
-    }
-    outer
-  }
-  values["wait_for"] = __pyB("wait_for") { a ->
-    val aw = a.pos[0]
-    val timeout = a.pos.size > 1 ? a.pos[1] : a.get("timeout", null)
-    pyNativeCoroutine("wait_for", { g ->
-      val loop = __pyRunningLoop()
-      val inner = pyEnsureFuture(aw)
-      if (timeout == null) {
-        pyAwaitFuture(g, inner)
-      } else {
-        var timedOut = false
-        val timer = loop.callLater(pyToFloat(timeout), { ->
-          if (!inner.done()) {
-            timedOut = true
-            inner.cancel()
-          }
-        })
-        try {
-          if (!inner.done()) { pyYield(g, inner) }
-          if (timedOut and inner.state == 2) { throw pyError(pyTimeoutErrorType, "") }
-          inner.outcome()
-        } finally {
-          timer.cancelled = true
-        }
-      }
-    })
-  }
-  values["get_running_loop"] = __pyB("get_running_loop") { a -> PyLoopObject(__pyRunningLoop()) }
-  values["get_event_loop"] = __pyB("get_event_loop") { a -> PyLoopObject(__pyRunningLoop()) }
-  values["current_task"] = __pyB("current_task") { a -> __pyRunningLoop().current }
-  values["all_tasks"] = __pyB("all_tasks") { a ->
-    val s = PySet(false)
-    for t in __pyRunningLoop().tasks { if (!t.done()) { s.add(t) } }
-    s
-  }
-  values["iscoroutine"] = __pyB("iscoroutine") { a -> a.pos[0] is PyGenerator and (a.pos[0] as PyGenerator).kind == 1 }
-  values["iscoroutinefunction"] = __pyB("iscoroutinefunction") { a -> a.pos[0] is PyFunction and ((a.pos[0] as PyFunction).spec.flags & 2) != 0 }
-  values["Future"] = __pyFutureType
-  values["Task"] = __pyTaskType
-  values["Queue"] = __pyQueueType
-  values["Event"] = __pyEventType
-  values["Lock"] = __pyLockType
-  values["Semaphore"] = __pySemaphoreType
-  values["CancelledError"] = pyCancelledErrorType
-  values["TimeoutError"] = pyTimeoutErrorType
-  values["InvalidStateError"] = pyInvalidStateErrorType
-  values["QueueEmpty"] = __pyQueueEmptyType
-  values["QueueFull"] = __pyQueueFullType
-  return pyNativeModule("asyncio", values)
+// The task running now, which some things need.
+internal fun __aioCurrentTask(what : string) : PyTask {
+  val t = __pyRunningLoop().current
+  if (t == null) { throw pyRuntimeError(what) }
+  return t!!
 }
 
-internal lazy val __pyLoopType : PyType = pyNativeType("_UnixSelectorEventLoop", "asyncio", ["time", "create_future", "create_task", "call_soon", "call_later"], null)
+// asyncio.run: a new loop runs `coro` as a task; then the tasks left are cancelled and given
+// the time to end, and the loop's own shutdown tasks (async generators, the default executor)
+// run, as CPython's do, before the loop is closed.
+internal fun __aioRun(coro : any?) : any? {
+  if (__pyLoop != null and __pyLoop!!.running) { throw pyRuntimeError("asyncio.run() cannot be called from a running event loop") }
+  if (!(coro is PyGenerator) or (coro as PyGenerator).kind != 1) { throw pyValueError("a coroutine was expected, got ${pyRepr(coro)}") }
+  val loop = PyLoop()
+  val outer = __pyLoop
+  __pyLoop = loop
+  try {
+    val main = loop.createTask(coro, null)
+    try {
+      return loop.runUntilComplete(main)
+    } finally {
+      __aioShutdown(loop)
+    }
+  } finally {
+    __pyLoop = outer
+  }
+}
 
-class PyLoopObject(val loop : PyLoop) : PyNative() {
-  override fun pyType() : PyType => __pyLoopType
+internal fun __aioShutdown(loop : PyLoop) {
+  val left = loop.live.values.toList()
+  if (left.isNotEmpty()) {
+    for t in left { t.cancel(null) }
+    loop.runUntilComplete(__aioGather(loop, left.map { it as any? }.toList(), true))
+    for t in left {
+      if (t.state == 1 and t.error != null) { __aioReport("unhandled exception during asyncio.run() shutdown\ntask: ${t.reprText()}", t.error!!) }
+    }
+  }
+  loop.runUntilComplete(loop.createTask(pyNativeCoroutine("shutdown_asyncgens", { g -> null }), null))
+  loop.runUntilComplete(loop.createTask(pyNativeCoroutine("shutdown_default_executor", { g -> null }), null))
+  loop.closed = true
+}
+
+// sleep(delay, result=None): for 0 or less, one round given up; else a timer that sets a future.
+internal fun __aioSleep(delay : float, result : any?) : PyGenerator {
+  return pyNativeCoroutine("sleep", { g ->
+    if (delay <= 0.0) {
+      pyYield(g, null)
+      result
+    } else {
+      val loop = __pyRunningLoop()
+      val f = PyFuture(loop)
+      val timer = loop.callAt(loop.time() + delay, { -> if (!f.done()) { f.setResult(result) } }, "sleep")
+      try {
+        pyAwaitFuture(g, f)
+      } finally {
+        timer.cancelled = true
+      }
+    }
+  })
+}
+
+// ---- gather ----
+
+// What gather gives: done when every child is, its result their results in order (or the
+// first failure, unless exceptions are returned); cancelled, it cancels its children.
+class PyGathering(loop : PyLoop, val children : List<PyFuture>) : PyFuture(loop) {
+  var cancelAsked = false
+  override fun cancel(msg : any?) : bool {
+    if (done()) { return false }
+    var any = false
+    for c in children { if (c.cancel(msg)) { any = true } }
+    if (any) { cancelAsked = true }
+    return any
+  }
+}
+
+internal fun __aioGather(loop0 : PyLoop?, items : view List<any?>, returnExceptions : bool) : PyFuture {
+  if (items.isEmpty()) {
+    val f = PyFuture(loop0 ?: __aioLoopFor(null))
+    f.setResult(pyNewList([]))
+    return f
+  }
+  // Each awaitable once: the same one twice is one child, given in both places.
+  val firstOf : List<any?> = []
+  val made : List<PyFuture> = []
+  val children : List<PyFuture> = []
+  var loop = loop0
+  for x in items {
+    var found : PyFuture? = null
+    for i in firstOf.indices { if (firstOf[i] === x) { found = made[i] } }
+    if (found == null) {
+      val f = x is PyFuture ? x as PyFuture : __aioEnsureFuture(x, loop ?: __pyRunningLoop())
+      if (loop == null) { loop = f.loop }
+      firstOf.add(x)
+      made.add(f)
+      found = f
+    }
+    children.add(found!!)
+  }
+  val outer = PyGathering(loop!!, children)
+  var finished = 0
+  val count = made.size
+  val onDone : (PyFuture) -> unit = { child ->
+    finished += 1
+    if (!outer.done()) {
+      if (!returnExceptions and child.state == 2) {
+        outer.setException(child.cancelledError())
+      } else if (!returnExceptions and child.state == 1 and child.error != null) {
+        outer.setException(child.error!!)
+      } else if (finished == count) {
+        val results : List<any?> = []
+        for c in children {
+          if (c.state == 2) {
+            results.add(pyNewException(pyCancelledErrorType, [c.cancelMessage == null ? "" : c.cancelMessage]))
+          } else {
+            results.add(c.error != null ? c.error : c.value)
+          }
+        }
+        if (outer.cancelAsked) {
+          outer.setException(children[children.size - 1].cancelledError())
+        } else {
+          outer.setResult(results)
+        }
+      }
+    }
+  }
+  val already : List<PyFuture> = []
+  for f in made {
+    if (f.done()) { already.add(f) } else { f.addCallback(PyDoneCallback(null, onDone)) }
+  }
+  for f in already { onDone(f) }
+  return outer
+}
+
+// ---- wait, wait_for, shield, as_completed ----
+
+internal val __aioFirstCompleted = "FIRST_COMPLETED"
+internal val __aioFirstException = "FIRST_EXCEPTION"
+internal val __aioAllCompleted = "ALL_COMPLETED"
+
+// wait(fs, *, timeout=None, return_when=ALL_COMPLETED): (done, pending), sets of the futures.
+internal fun __aioWait(fs : any?, timeout : any?, returnWhen : any?) : PyGenerator {
+  if (fs is PyFuture or (fs is PyGenerator and (fs as PyGenerator).kind == 1)) {
+    throw pyTypeError("expect a list of futures, not ${pyTypeName(fs)}")
+  }
+  val given = pyIterable(fs).toList()
+  if (given.isEmpty()) { throw pyValueError("Set of Tasks/Futures is empty.") }
+  if (!(returnWhen == __aioFirstCompleted or returnWhen == __aioFirstException or returnWhen == __aioAllCompleted)) {
+    throw pyValueError("Invalid return_when value: ${pyStr(returnWhen)}")
+  }
+  for x in given {
+    if (x is PyGenerator and (x as PyGenerator).kind == 1) { throw pyTypeError("Passing coroutines is forbidden, use tasks explicitly.") }
+  }
+  val loop = __pyRunningLoop()
+  // Each once, as a set holds them.
+  val futures : List<PyFuture> = []
+  for x in given {
+    val f = __aioEnsureFuture(x, loop)
+    if (!futures.any { it === f }) { futures.add(f) }
+  }
+  return pyNativeCoroutine("wait", { g ->
+    var left = futures.size
+    val waiter = PyFuture(loop)
+    var timer : PyHandle? = null
+    if (timeout != null) {
+      timer = loop.callAt(loop.time() + pyToFloat(timeout), { -> if (!waiter.done()) { waiter.setResult(null) } }, "wait")
+    }
+    val cb = PyDoneCallback(null, { f ->
+      left -= 1
+      if (left <= 0 or returnWhen == __aioFirstCompleted or (returnWhen == __aioFirstException and f.state == 1 and f.error != null)) {
+        if (timer != null) { timer!!.cancelled = true }
+        if (!waiter.done()) { waiter.setResult(null) }
+      }
+    })
+    for f in futures { f.addCallback(cb) }
+    try {
+      pyAwaitFuture(g, waiter)
+    } finally {
+      if (timer != null) { timer!!.cancelled = true }
+      for f in futures { f.dropCallback(cb) }
+    }
+    val done = PySet(false)
+    val pending = PySet(false)
+    for f in futures { if (f.done()) { done.add(f) } else { pending.add(f) } }
+    PyTuple([done, pending])
+  })
+}
+
+// wait_for(aw, timeout): aw awaited under a timeout; at a timeout of 0 or less, cancelled and
+// waited for, TimeoutError if it was cancelled.
+internal fun __aioWaitFor(aw : any?, timeout : any?) : PyGenerator {
+  return pyNativeCoroutine("wait_for", { g ->
+    if (timeout != null and pyToFloat(timeout) <= 0.0) {
+      val loop = __pyRunningLoop()
+      val f = __aioEnsureFuture(aw, loop)
+      if (f.done()) {
+        f.outcome()
+      } else {
+        val waiter = PyFuture(loop)
+        val cb = PyDoneCallback(null, { done -> if (!waiter.done()) { waiter.setResult(null) } })
+        f.addCallback(cb)
+        try {
+          f.cancel(null)
+          pyAwaitFuture(g, waiter)
+        } finally {
+          f.dropCallback(cb)
+        }
+        if (f.state == 2) {
+          val cancel = f.cancelledError()
+          val te = pyNewException(pyTimeoutErrorType, [])
+          te.cause = cancel
+          te.context = cancel
+          te.suppressContext = true
+          throw PyError(te)
+        }
+        f.outcome()
+      }
+    } else if (timeout == null) {
+      pyAwait(g, aw)
+    } else {
+      val loop = __pyRunningLoop()
+      val tm = PyTimeout(loop.time() + pyToFloat(timeout))
+      tm.enter()
+      var r : any? = null
+      try {
+        r = pyAwait(g, aw)
+      } catch (t : PyError) {
+        tm.exit(t.exc)
+        throw t
+      }
+      tm.exit(null)
+      r
+    }
+  })
+}
+
+// shield(aw): a future that follows aw's outcome; cancelling it leaves aw running.
+internal fun __aioShield(aw : any?) : PyFuture {
+  val inner = __aioEnsureFuture(aw, __pyLoop ?: __pyRunningLoop())
+  if (inner.done()) { return inner }
+  val outer = PyFuture(inner.loop)
+  val onInner = PyDoneCallback(null, { f ->
+    if (outer.state == 2) {
+    } else if (f.state == 2) {
+      outer.cancel(null)
+    } else if (f.error != null) {
+      outer.setException(f.error!!)
+    } else {
+      outer.setResult(f.value)
+    }
+  })
+  inner.addCallback(onInner)
+  outer.addCallback(PyDoneCallback(null, { f -> if (!inner.done()) { inner.dropCallback(onInner) } }))
+  return outer
+}
+
+internal lazy val __aioAsCompletedType : PyType = pyNativeType("_AsCompletedIterator", "asyncio", ["__iter__", "__next__", "__aiter__", "__anext__"], null)
+
+// as_completed(fs, timeout=None): the futures as they are done, awaited (iterated) or given
+// themselves (async for); at the timeout, what is left raises TimeoutError.
+class PyAsCompleted(val loop : PyLoop, fs : view List<PyFuture>, timeout : any?) : PyNative() {
+  val finished = Deck<PyFuture?>()
+  val todo : List<PyFuture> = []
+  var left = 0
+  var timer : PyHandle? = null
+  val getters = Deck<PyFuture>()
+  val cb : PyDoneCallback = PyDoneCallback(null, { f -> this.arrived(f) })
+
+  init {
+    for f in fs { if (!todo.any { it === f }) { todo.add(f) } }
+    left = todo.size
+    val me = this
+    for f in todo { f.addCallback(cb) }
+    if (timeout != null and todo.isNotEmpty()) {
+      timer = loop.callAt(loop.time() + pyToFloat(timeout), { -> me.timedOut() }, "as_completed")
+    }
+  }
+
+  override fun pyType() : PyType => __aioAsCompletedType
+
+  fun arrived(f : PyFuture) {
+    var i = 0
+    while (i < todo.size) { if (todo[i] === f) { todo.removeAt(i) } else { i += 1 } }
+    push(f)
+    if (todo.isEmpty() and timer != null) { timer!!.cancelled = true }
+  }
+
+  fun timedOut() {
+    for f in todo {
+      f.dropCallback(cb)
+      push(null)
+    }
+    todo.clear()
+  }
+
+  fun push(f : PyFuture?) {
+    finished.addLast(f)
+    while (getters.isNotEmpty()) {
+      val w = getters.removeFirst()
+      if (!w.done()) {
+        w.setResult(null)
+        break
+      }
+    }
+  }
+
+  fun next(resolve : bool) : PyGenerator {
+    val me = this
+    return pyNativeCoroutine("_wait_for_one", { g ->
+      while (me.finished.isEmpty()) {
+        val w = PyFuture(me.loop)
+        me.getters.addLast(w)
+        pyAwaitFuture(g, w)
+      }
+      val f = me.finished.removeFirst()
+      if (f == null) { throw PyError(pyNewException(pyTimeoutErrorType, [])) }
+      resolve ? f : f!!.outcome()
+    })
+  }
+
   override fun call(name : string, a : PyArgs) : any? {
     return when (name) {
-      "time" -> loop.time()
-      "create_future" -> PyFuture(loop)
-      "create_task" -> loop.createTask(a.pos[0], a.get("name", null))
-      "call_soon" -> {
-        val f = a.pos[0]
-        val rest = a.pos[1..]
-        loop.callSoon({ -> pyCallV(f, rest, null) })
-        null
+      "__iter__", "__aiter__" -> this
+      "__next__" -> {
+        if (left <= 0) { throw pyStopIteration(null) }
+        left -= 1
+        next(false)
       }
-      "call_later" -> {
-        val f = a.pos[1]
-        val rest = a.pos[2..]
-        loop.callLater(pyToFloat(a.pos[0]), { -> pyCallV(f, rest, null) })
-        null
+      "__anext__" -> {
+        if (left <= 0) {
+          pyNativeCoroutine("__anext__", { g -> throw PyError(pyNewException(pyStopAsyncIterationType, [])) })
+        } else {
+          left -= 1
+          next(true)
+        }
       }
       else -> throw pyAttributeError("'${pyTypeName(this)}' object has no attribute '$name'", this, name)
     }
   }
 }
 
+// ---- timeout ----
+
+internal lazy val __aioTimeoutType : PyType = pyNativeType("Timeout", "asyncio", ["when", "reschedule", "expired", "__aenter__", "__aexit__", "__repr__"], null)
+
+// asyncio.timeout's context manager: when it is due, the task it was entered in is cancelled,
+// and the CancelledError that comes out of the block is turned into TimeoutError.
+class PyTimeout(var due : any?) : PyNative() {
+  var stage = "created"   // created, active, expiring, expired, finished
+  var task : PyTask? = null
+  var cancellingAtEntry = 0
+  var timer : PyHandle? = null
+
+  override fun pyType() : PyType => __aioTimeoutType
+
+  fun enter() {
+    if (stage != "created") { throw pyRuntimeError("Timeout has already been entered") }
+    val t = __pyRunningLoop().current
+    if (t == null) { throw pyRuntimeError("Timeout should be used inside a task") }
+    stage = "active"
+    task = t
+    cancellingAtEntry = t!!.requests
+    reschedule(due)
+  }
+
+  fun reschedule(at : any?) {
+    if (stage != "active") {
+      if (stage == "created") { throw pyRuntimeError("Timeout has not been entered") }
+      throw pyRuntimeError("Cannot change state of $stage Timeout")
+    }
+    due = at
+    if (timer != null) { timer!!.cancelled = true }
+    if (at == null) {
+      timer = null
+    } else {
+      val loop = __pyRunningLoop()
+      val me = this
+      val dueAt = pyToFloat(at)
+      timer = dueAt <= loop.time() ? loop.callSoon({ -> me.expire() }, "timeout") : loop.callAt(dueAt, { -> me.expire() }, "timeout")
+    }
+  }
+
+  fun expire() {
+    task!!.cancel(null)
+    stage = "expiring"
+    timer = null
+  }
+
+  // Leaving the block, with what is coming out of it (null for nothing).
+  fun exit(e : PyExc?) {
+    if (timer != null) {
+      timer!!.cancelled = true
+      timer = null
+    }
+    if (stage == "expiring") {
+      stage = "expired"
+      if (task!!.uncancel() <= cancellingAtEntry and e != null) {
+        if (__aioIsCancel(e!!)) {
+          val te = pyNewException(pyTimeoutErrorType, [])
+          te.cause = e
+          te.context = e
+          te.suppressContext = true
+          throw PyError(te)
+        }
+        __aioTimeoutUnder(e!!)
+        if (e!!.cls.isSubtype(pyBaseExceptionGroupType) and e!!.args.items.size >= 2) {
+          for x in pyIterable(e!!.args.items[1]) { if (x is PyExc) { __aioTimeoutUnder(x as PyExc) } }
+        }
+      }
+    } else if (stage == "active") {
+      stage = "finished"
+    }
+  }
+
+  override fun call(name : string, a : PyArgs) : any? {
+    return when (name) {
+      "when" -> due
+      "reschedule" -> { reschedule(__aioArg(a, 0, "when", null)); null }
+      "expired" -> stage == "expiring" or stage == "expired"
+      "__aenter__" -> {
+        val me = this
+        pyNativeCoroutine("__aenter__", { g ->
+          me.enter()
+          me
+        })
+      }
+      "__aexit__" -> {
+        val me = this
+        val e = a.pos.size > 1 ? a.pos[1] : null
+        pyNativeCoroutine("__aexit__", { g ->
+          me.exit(e is PyExc ? e as PyExc : null)
+          null
+        })
+      }
+      "__repr__" -> {
+        val extra = stage == "active" ? " when=${due == null ? "None" : pyRepr(pyCallV(__pyBuiltinTable()["round"], [due, 3], null))}" : ""
+        "<Timeout [$stage]$extra>"
+      }
+      else -> throw pyAttributeError("'${pyTypeName(this)}' object has no attribute '$name'", this, name)
+    }
+  }
+}
+
+// A block that timed out raised something else, during the handling of the CancelledError: a
+// TimeoutError put between them in its chain of contexts.
+internal fun __aioTimeoutUnder(e : PyExc) {
+  var at = e
+  while (at.context is PyExc) {
+    val c = at.context as PyExc
+    if (__aioIsCancel(c)) {
+      val te = pyNewException(pyTimeoutErrorType, [])
+      te.context = c
+      te.cause = c
+      te.suppressContext = true
+      at.context = te
+      return
+    }
+    at = c
+  }
+}
+
+
+// ---- TaskGroup ----
+
+internal lazy val __aioTaskGroupType : PyType = pyNativeType("TaskGroup", "asyncio", ["create_task", "__aenter__", "__aexit__", "__repr__"],
+  { t, args, kw -> PyTaskGroup() })
+
+// asyncio.TaskGroup: tasks made in it are waited for as the block is left. The first of them
+// to fail cancels the rest and the task the block runs in; what failed is raised together, an
+// ExceptionGroup ("unhandled errors in a TaskGroup").
+class PyTaskGroup : PyNative() {
+  var entered = false
+  var exiting = false
+  var aborting = false
+  var parentCancelAsked = false
+  var parent : PyTask? = null
+  var loop : PyLoop? = null
+  val tasks : List<PyTask> = []
+  val errors : List<PyExc> = []
+  var baseError : PyExc? = null
+  var allDone : PyFuture? = null
+
+  override fun pyType() : PyType => __aioTaskGroupType
+
+  fun reprText() : string {
+    val sb = StringBuilder("<TaskGroup")
+    if (tasks.isNotEmpty()) { sb.append(" tasks=${tasks.size}") }
+    if (errors.isNotEmpty()) { sb.append(" errors=${errors.size}") }
+    if (aborting) { sb.append(" cancelling") } else if (entered) { sb.append(" entered") }
+    sb.append(">")
+    return sb.toString()
+  }
+
+  fun createTask(coro : any?, name : any?) : PyTask {
+    if (!entered) { throw pyRuntimeError("TaskGroup ${reprText()} has not been entered") }
+    if (exiting and tasks.isEmpty()) { throw pyRuntimeError("TaskGroup ${reprText()} is finished") }
+    if (aborting) {
+      if (coro is PyGenerator) { (coro as PyGenerator).close() }
+      throw pyRuntimeError("TaskGroup ${reprText()} is shutting down")
+    }
+    val t = loop!!.createTask(coro, name)
+    val me = this
+    tasks.add(t)
+    t.addCallback(PyDoneCallback(null, { f -> me.taskDone(f as PyTask) }))
+    return t
+  }
+
+  fun abort() {
+    aborting = true
+    for t in tasks.toList() { if (!t.done()) { t.cancel(null) } }
+  }
+
+  fun taskDone(t : PyTask) {
+    var i = 0
+    while (i < tasks.size) { if (tasks[i] === t) { tasks.removeAt(i) } else { i += 1 } }
+    val waiter = allDone
+    if (waiter != null and tasks.isEmpty() and !waiter!!.done()) { waiter!!.setResult(true) }
+    if (t.state == 2) { return }
+    val e = t.error
+    if (e == null) { return }
+    errors.add(e!!)
+    if (__aioIsBaseError(e!!) and baseError == null) { baseError = e }
+    if (parent!!.done()) { return }
+    if (!aborting and !parentCancelAsked) {
+      abort()
+      parentCancelAsked = true
+      parent!!.cancel(null)
+    }
+  }
+
+  suspend fun leave(g : PyGenerator, e : PyExc?) {
+    exiting = true
+    if (e != null and __aioIsBaseError(e!!) and baseError == null) { baseError = e }
+    var cancelToRaise : PyExc? = e != null and __aioIsCancel(e!!) ? e : null
+    if (e != null and !aborting) { abort() }
+    while (tasks.isNotEmpty()) {
+      if (allDone == null) { allDone = PyFuture(loop!!) }
+      try {
+        pyAwaitFuture(g, allDone!!)
+      } catch (c : PyError) {
+        if (!__aioIsCancel(c.exc)) { throw c }
+        if (!aborting) {
+          cancelToRaise = c.exc
+          abort()
+        }
+      }
+      allDone = null
+    }
+    if (baseError != null) { throw pyThrowable(baseError!!) }
+    if (parentCancelAsked and parent!!.uncancel() == 0) { cancelToRaise = null }
+    if (cancelToRaise != null and errors.isEmpty()) { throw pyThrowable(cancelToRaise!!) }
+    if (e != null and !__aioIsCancel(e!!)) { errors.add(e!!) }
+    if (errors.isNotEmpty()) {
+      if (parent!!.requests > 0) {
+        parent!!.uncancel()
+        parent!!.cancel(null)
+      }
+      val members : List<any?> = []
+      for x in errors { members.add(x) }
+      val plain = errors.all { it.cls.isSubtype(pyExceptionType) }
+      val group = pyCallV(plain ? pyExceptionGroupType : pyBaseExceptionGroupType, ["unhandled errors in a TaskGroup", members], null) as PyExc
+      group.suppressContext = true
+      throw PyError(group)
+    }
+  }
+
+  override fun call(name : string, a : PyArgs) : any? {
+    return when (name) {
+      "create_task" -> createTask(__aioArg(a, 0, "coro", null), a.get("name", null))
+      "__aenter__" -> {
+        val me = this
+        pyNativeCoroutine("__aenter__", { g ->
+          if (me.entered) { throw pyRuntimeError("TaskGroup ${me.reprText()} has already been entered") }
+          val l = __pyRunningLoop()
+          val t = l.current
+          if (t == null) { throw pyRuntimeError("TaskGroup ${me.reprText()} cannot determine the parent task") }
+          me.loop = l
+          me.parent = t
+          me.entered = true
+          me
+        })
+      }
+      "__aexit__" -> {
+        val me = this
+        val e = a.pos.size > 1 ? a.pos[1] : null
+        pyNativeCoroutine("__aexit__", { g ->
+          me.leave(g, e is PyExc ? e as PyExc : null)
+          null
+        })
+      }
+      "__repr__" -> reprText()
+      else -> throw pyAttributeError("'${pyTypeName(this)}' object has no attribute '$name'", this, name)
+    }
+  }
+}
+
+internal fun __aioIsBaseError(e : view PyExc) : bool => e.cls.isSubtype(pySystemExitType) or e.cls.isSubtype(pyKeyboardInterruptType)
+
+// ---- The module ----
+
+fun pyAsyncioModule() : PyModule {
+  val values : Map<string, any?> = {:}
+  values["run"] = __pyB("run") { a ->
+    a.only(["main", "debug", "loop_factory"])
+    __aioRun(__aioArg(a, 0, "main", null))
+  }
+  values["sleep"] = __pyB("sleep") { a ->
+    __aioSleep(pyToFloat(__aioArg(a, 0, "delay", 0)), __aioArg(a, 1, "result", null))
+  }
+  values["create_task"] = __pyB("create_task") { a -> __pyRunningLoop().createTask(__aioArg(a, 0, "coro", null), a.get("name", null)) }
+  values["ensure_future"] = __pyB("ensure_future") { a ->
+    val x = __aioArg(a, 0, "coro_or_future", null)
+    x is PyFuture ? x : __aioEnsureFuture(x, __aioLoopFor(a.get("loop", null)))
+  }
+  values["gather"] = __pyB("gather") { a ->
+    a.only(["return_exceptions"])
+    __aioGather(null, a.pos, pyTruth(a.get("return_exceptions", false)))
+  }
+  values["wait"] = __pyB("wait") { a ->
+    __aioWait(__aioArg(a, 0, "fs", null), a.get("timeout", null), a.get("return_when", __aioAllCompleted))
+  }
+  values["wait_for"] = __pyB("wait_for") { a -> __aioWaitFor(__aioArg(a, 0, "fut", null), __aioArg(a, 1, "timeout", null)) }
+  values["shield"] = __pyB("shield") { a -> __aioShield(__aioArg(a, 0, "arg", null)) }
+  values["as_completed"] = __pyB("as_completed") { a ->
+    val loop = __pyRunningLoop()
+    val fs : List<PyFuture> = []
+    for x in pyIterable(__aioArg(a, 0, "fs", null)) { fs.add(__aioEnsureFuture(x, loop)) }
+    PyAsCompleted(loop, fs, __aioArg(a, 1, "timeout", null))
+  }
+  values["timeout"] = __pyB("timeout") { a ->
+    val delay = __aioArg(a, 0, "delay", null)
+    PyTimeout(delay == null ? null : __pyRunningLoop().time() + pyToFloat(delay))
+  }
+  values["timeout_at"] = __pyB("timeout_at") { a -> PyTimeout(__aioArg(a, 0, "when", null)) }
+  values["Timeout"] = __aioTimeoutType
+  values["TaskGroup"] = __aioTaskGroupType
+  values["get_running_loop"] = __pyB("get_running_loop") { a -> __pyRunningLoop() }
+  // The loop running, else the one set as current (an IsolatedAsyncioTestCase's, in its setUp).
+  values["get_event_loop"] = __pyB("get_event_loop") { a ->
+    val l = __pyLoop
+    if ((l == null or !l!!.running) and pyCurrentLoop != null) { pyCurrentLoop } else { __pyRunningLoop() }
+  }
+  values["new_event_loop"] = __pyB("new_event_loop") { a -> PyLoop() }
+  values["current_task"] = __pyB("current_task") { a ->
+    val given = __aioArg(a, 0, "loop", null)
+    (given is PyLoop ? given as PyLoop : __pyRunningLoop()).current
+  }
+  values["all_tasks"] = __pyB("all_tasks") { a ->
+    val given = __aioArg(a, 0, "loop", null)
+    val s = PySet(false)
+    for t in (given is PyLoop ? given as PyLoop : __pyRunningLoop()).live.values { if (!t.done()) { s.add(t) } }
+    s
+  }
+  values["iscoroutine"] = __pyB("iscoroutine") { a -> a.pos[0] is PyGenerator and (a.pos[0] as PyGenerator).kind == 1 }
+  values["iscoroutinefunction"] = __pyB("iscoroutinefunction") { a -> pyIsCoroutineFunction(a.pos[0]) }
+  values["isfuture"] = __pyB("isfuture") { a -> a.pos[0] is PyFuture }
+  values["Future"] = __pyFutureType
+  values["Task"] = __pyTaskType
+  values["Handle"] = __aioHandleType
+  values["TimerHandle"] = __aioTimerHandleType
+  values["Queue"] = __pyQueueType
+  values["Event"] = __pyEventType
+  values["Lock"] = __pyLockType
+  values["Semaphore"] = __pySemaphoreType
+  values["BoundedSemaphore"] = __pyBoundedSemaphoreType
+  values["CancelledError"] = pyCancelledErrorType
+  values["TimeoutError"] = pyTimeoutErrorType
+  values["InvalidStateError"] = pyInvalidStateErrorType
+  values["QueueEmpty"] = __pyQueueEmptyType
+  values["QueueFull"] = __pyQueueFullType
+  values["FIRST_COMPLETED"] = __aioFirstCompleted
+  values["FIRST_EXCEPTION"] = __aioFirstException
+  values["ALL_COMPLETED"] = __aioAllCompleted
+  return pyNativeModule("asyncio", values)
+}
+
 // ---- Queues, events, locks, semaphores ----
 
-internal lazy val __pyQueueEmptyType : PyType = __pyExc("QueueEmpty", pyExceptionType).also { it.module = "asyncio" }
-internal lazy val __pyQueueFullType : PyType = __pyExc("QueueFull", pyExceptionType).also { it.module = "asyncio" }
+// The first of `waiters` not yet done woken (given true); whether there was one.
+internal fun __aioWakeFirst(waiters : Deck<PyFuture>) : bool {
+  for w in waiters {
+    if (!w.done()) {
+      w.setResult(true)
+      return true
+    }
+  }
+  return false
+}
+internal fun __aioDrop(waiters : Deck<PyFuture>, f : PyFuture) {
+  var i = 0
+  while (i < waiters.size) {
+    if (waiters[i] === f) {
+      waiters.removeAt(i)
+      return
+    }
+    i += 1
+  }
+}
+
+internal lazy val __pyQueueEmptyType : PyType = __pyExc("QueueEmpty", pyExceptionType).also { it.module = "asyncio.queues" }
+internal lazy val __pyQueueFullType : PyType = __pyExc("QueueFull", pyExceptionType).also { it.module = "asyncio.queues" }
 
 internal lazy val __pyQueueType : PyType = pyNativeType("Queue", "asyncio",
-  ["put", "get", "put_nowait", "get_nowait", "empty", "full", "qsize", "task_done", "join"],
-  { t, args, kw -> PyQueue(args.isNotEmpty() ? pyIndex(args[0]) : PyArgs(args, kw, "Queue()").get("maxsize", 0).let { pyIndex(it) }) })
+  ["put", "get", "put_nowait", "get_nowait", "empty", "full", "qsize", "task_done", "join", "__repr__"],
+  { t, args, kw -> PyQueue(pyIndex(__aioArg(PyArgs(args, kw, "Queue()"), 0, "maxsize", 0))) })
 
-// Its items and waiters are ww's Decks (U25): taken from the front without moving the rest.
+// asyncio.Queue: getters and putters wait in the order they came, each woken in turn.
 class PyQueue(val maxsize : int) : PyNative() {
   val items = Deck<any?>()
   val getters = Deck<PyFuture>()
   val putters = Deck<PyFuture>()
   var unfinished = 0
-  var finished : PyFuture? = null
+  val finished = PyEvent()
+
+  init { finished.flag = true }
 
   override fun pyType() : PyType => __pyQueueType
 
   fun full() : bool => maxsize > 0 and items.size >= maxsize
 
-  private fun wakeOne(waiters : Deck<PyFuture>) {
+  // The first waiter not yet done woken, the rest left waiting.
+  fun wakeNext(waiters : Deck<PyFuture>) {
     while (waiters.isNotEmpty()) {
       val w = waiters.removeFirst()
       if (!w.done()) {
@@ -595,31 +1517,39 @@ class PyQueue(val maxsize : int) : PyNative() {
     if (full()) { throw PyError(pyNewException(__pyQueueFullType, [])) }
     items.addLast(item)
     unfinished += 1
-    wakeOne(getters)
+    finished.flag = false
+    wakeNext(getters)
   }
 
   fun getNow() : any? {
     if (items.isEmpty()) { throw PyError(pyNewException(__pyQueueEmptyType, [])) }
     val item = items.removeFirst()
-    wakeOne(putters)
+    wakeNext(putters)
     return item
   }
 
   override fun call(name : string, a : PyArgs) : any? {
     return when (name) {
-      "put_nowait" -> { putNow(a.pos[0]); null }
+      "put_nowait" -> { putNow(__aioArg(a, 0, "item", null)); null }
       "get_nowait" -> getNow()
       "empty" -> items.isEmpty()
       "full" -> full()
       "qsize" -> items.size
       "put" -> {
-        val item = a.pos[0]
+        val item = __aioArg(a, 0, "item", null)
         val q = this
         pyNativeCoroutine("put", { g ->
           while (q.full()) {
             val f = PyFuture(__pyRunningLoop())
             q.putters.addLast(f)
-            pyAwaitFuture(g, f)
+            try {
+              pyAwaitFuture(g, f)
+            } catch (e : PyError) {
+              f.cancel(null)
+              __aioDrop(q.putters, f)
+              if (!q.full() and f.state != 2) { q.wakeNext(q.putters) }
+              throw e
+            }
           }
           q.putNow(item)
           null
@@ -631,7 +1561,14 @@ class PyQueue(val maxsize : int) : PyNative() {
           while (q.items.isEmpty()) {
             val f = PyFuture(__pyRunningLoop())
             q.getters.addLast(f)
-            pyAwaitFuture(g, f)
+            try {
+              pyAwaitFuture(g, f)
+            } catch (e : PyError) {
+              f.cancel(null)
+              __aioDrop(q.getters, f)
+              if (q.items.isNotEmpty() and f.state != 2) { q.wakeNext(q.getters) }
+              throw e
+            }
           }
           q.getNow()
         })
@@ -639,113 +1576,223 @@ class PyQueue(val maxsize : int) : PyNative() {
       "task_done" -> {
         if (unfinished <= 0) { throw pyValueError("task_done() called too many times") }
         unfinished -= 1
-        if (unfinished == 0 and finished != null) {
-          finished!!.setResult(null)
-          finished = null
-        }
+        if (unfinished == 0) { finished.set() }
         null
       }
       "join" -> {
         val q = this
         pyNativeCoroutine("join", { g ->
-          if (q.unfinished > 0) {
-            if (q.finished == null) { q.finished = PyFuture(__pyRunningLoop()) }
-            pyAwaitFuture(g, q.finished!!)
-          }
+          if (q.unfinished > 0) { q.finished.waitIn(g) }
           null
         })
       }
+      "__repr__" -> "<Queue maxsize=$maxsize${items.isEmpty() ? "" : " _queue=" + pyRepr(pyNewList(items.toList()))}${unfinished > 0 ? " tasks=$unfinished" : ""}>"
       else -> throw pyAttributeError("'Queue' object has no attribute '$name'", this, name)
     }
   }
 }
 
-internal lazy val __pyEventType : PyType = pyNativeType("Event", "asyncio", ["set", "clear", "is_set", "wait"], { t, args, kw -> PyEvent() })
+internal lazy val __pyEventType : PyType = pyNativeType("Event", "asyncio", ["set", "clear", "is_set", "wait", "__repr__"], { t, args, kw -> PyEvent() })
 
+// asyncio.Event: set, it wakes every waiter at once.
 class PyEvent : PyNative() {
   var flag = false
   val waiters : List<PyFuture> = []
   override fun pyType() : PyType => __pyEventType
+
+  fun set() {
+    if (flag) { return }
+    flag = true
+    for w in waiters { if (!w.done()) { w.setResult(true) } }
+  }
+
+  suspend fun waitIn(g : PyGenerator) : bool {
+    if (flag) { return true }
+    val f = PyFuture(__pyRunningLoop())
+    waiters.add(f)
+    try {
+      pyAwaitFuture(g, f)
+      return true
+    } finally {
+      var i = 0
+      while (i < waiters.size) { if (waiters[i] === f) { waiters.removeAt(i) } else { i += 1 } }
+    }
+  }
+
   override fun call(name : string, a : PyArgs) : any? {
     return when (name) {
       "is_set" -> flag
       "clear" -> { flag = false; null }
-      "set" -> {
-        if (!flag) {
-          flag = true
-          for w in waiters { if (!w.done()) { w.setResult(true) } }
-          waiters.clear()
-        }
-        null
-      }
+      "set" -> { set(); null }
       "wait" -> {
         val e = this
-        pyNativeCoroutine("wait", { g ->
-          if (e.flag) { true } else {
-            val f = PyFuture(__pyRunningLoop())
-            e.waiters.add(f)
-            pyAwaitFuture(g, f)
-          }
-        })
+        pyNativeCoroutine("wait", { g -> e.waitIn(g) })
       }
+      "__repr__" -> "<Event [${flag ? "set" : "unset"}${waiters.isEmpty() ? "" : ", waiters:${waiters.size}"}]>"
       else -> throw pyAttributeError("'Event' object has no attribute '$name'", this, name)
     }
   }
 }
 
-internal lazy val __pyLockType : PyType = pyNativeType("Lock", "asyncio", ["acquire", "release", "locked", "__aenter__", "__aexit__"], { t, args, kw -> PyLockObj(1) })
-internal lazy val __pySemaphoreType : PyType = pyNativeType("Semaphore", "asyncio", ["acquire", "release", "locked", "__aenter__", "__aexit__"],
-  { t, args, kw -> PyLockObj(args.isEmpty() ? 1 : pyIndex(args[0])) })
+internal lazy val __pyLockType : PyType = pyNativeType("Lock", "asyncio", ["acquire", "release", "locked", "__aenter__", "__aexit__", "__repr__"],
+  { t, args, kw -> PyLockObj() })
+internal lazy val __pySemaphoreType : PyType = pyNativeType("Semaphore", "asyncio", ["acquire", "release", "locked", "__aenter__", "__aexit__", "__repr__"],
+  { t, args, kw -> PySemaphore(pyIndex(__aioArg(PyArgs(args, kw, "Semaphore()"), 0, "value", 1)), false) })
+internal lazy val __pyBoundedSemaphoreType : PyType = pyNativeType("BoundedSemaphore", "asyncio",
+  ["acquire", "release", "locked", "__aenter__", "__aexit__", "__repr__"],
+  { t, args, kw -> PySemaphore(pyIndex(__aioArg(PyArgs(args, kw, "BoundedSemaphore()"), 0, "value", 1)), true) })
 
-// A lock (one holder) or semaphore (`count` holders): its waiters in the order they came.
-class PyLockObj(var count : int) : PyNative() {
-  val isLock : bool = count == 1
-  val waiters : List<PyFuture> = []
-  override fun pyType() : PyType => isLock ? __pyLockType : __pySemaphoreType
+// asyncio.Lock: one holder; waiters in the order they came, the first woken at a release.
+class PyLockObj : PyNative() {
+  var held = false
+  val waiters = Deck<PyFuture>()
+  override fun pyType() : PyType => __pyLockType
 
-  fun acquireCoro() : any? {
-    val l = this
-    return pyNativeCoroutine("acquire", { g ->
-      while (l.count <= 0 or l.waiters.any { !it.done() and it.value != true }) {
-        if (l.count > 0 and l.waiters.isEmpty()) { break }
-        val f = PyFuture(__pyRunningLoop())
-        l.waiters.add(f)
+  suspend fun acquireIn(g : PyGenerator) : bool {
+    if (!held and __aioAllCancelled(waiters)) {
+      held = true
+      return true
+    }
+    val f = PyFuture(__pyRunningLoop())
+    waiters.addLast(f)
+    try {
+      try {
         pyAwaitFuture(g, f)
-        l.waiters.remove(f)
-        if (l.count > 0) { break }
+      } finally {
+        __aioDrop(waiters, f)
       }
-      l.count -= 1
-      true
-    })
+    } catch (e : PyError) {
+      if (__aioIsCancel(e.exc) and !held) { wakeFirst() }
+      throw e
+    }
+    held = true
+    return true
   }
 
-  fun releaseNow() {
-    count += 1
-    for w in waiters {
-      if (!w.done()) {
-        w.setResult(true)
-        break
-      }
-    }
+  fun wakeFirst() {
+    if (waiters.isEmpty()) { return }
+    val f = waiters[0]
+    if (!f.done()) { f.setResult(true) }
+  }
+
+  fun release() {
+    if (!held) { throw pyRuntimeError("Lock is not acquired.") }
+    held = false
+    wakeFirst()
   }
 
   override fun call(name : string, a : PyArgs) : any? {
     return when (name) {
-      "acquire", "__aenter__" -> acquireCoro()
-      "release" -> {
-        if (isLock and count >= 1) { throw pyRuntimeError("Lock is not acquired.") }
-        releaseNow()
-        null
-      }
-      "__aexit__" -> {
+      "acquire" -> {
         val l = this
-        pyNativeCoroutine("__aexit__", { g ->
-          l.releaseNow()
+        pyNativeCoroutine("acquire", { g -> l.acquireIn(g) })
+      }
+      "__aenter__" -> {
+        val l = this
+        pyNativeCoroutine("__aenter__", { g ->
+          l.acquireIn(g)
           null
         })
       }
-      "locked" -> count <= 0
+      "release" -> { release(); null }
+      "__aexit__" -> {
+        val l = this
+        pyNativeCoroutine("__aexit__", { g ->
+          l.release()
+          null
+        })
+      }
+      "locked" -> held
+      "__repr__" -> "<Lock [${held ? "locked" : "unlocked"}${waiters.isEmpty() ? "" : ", waiters:${waiters.size}"}]>"
       else -> throw pyAttributeError("'${pyTypeName(this)}' object has no attribute '$name'", this, name)
     }
   }
+}
+
+// asyncio.Semaphore (and BoundedSemaphore): `value` holders at once; waiters in the order they
+// came, as many woken as there is room for.
+class PySemaphore(var value : int, val bounded : bool) : PyNative() {
+  val bound = value
+  val waiters = Deck<PyFuture>()
+
+  init {
+    if (value < 0) { throw pyValueError("Semaphore initial value must be >= 0") }
+  }
+
+  override fun pyType() : PyType => bounded ? __pyBoundedSemaphoreType : __pySemaphoreType
+
+  fun locked() : bool => value == 0 or !__aioAllCancelled(waiters)
+
+  // The first waiter not yet done woken, its place taken for it; whether there was one.
+  fun wakeNext() : bool {
+    for w in waiters {
+      if (!w.done()) {
+        value -= 1
+        w.setResult(true)
+        return true
+      }
+    }
+    return false
+  }
+
+  suspend fun acquireIn(g : PyGenerator) : bool {
+    if (!locked()) {
+      value -= 1
+      return true
+    }
+    val f = PyFuture(__pyRunningLoop())
+    waiters.addLast(f)
+    try {
+      try {
+        pyAwaitFuture(g, f)
+      } finally {
+        __aioDrop(waiters, f)
+      }
+    } catch (e : PyError) {
+      if (__aioIsCancel(e.exc) and f.state == 1) { value += 1 }
+      while (value > 0) { if (!wakeNext()) { break } }
+      throw e
+    }
+    while (value > 0) { if (!wakeNext()) { break } }
+    return true
+  }
+
+  fun release() {
+    if (bounded and value >= bound) { throw pyValueError("BoundedSemaphore released too many times") }
+    value += 1
+    wakeNext()
+  }
+
+  override fun call(name : string, a : PyArgs) : any? {
+    return when (name) {
+      "acquire" -> {
+        val s = this
+        pyNativeCoroutine("acquire", { g -> s.acquireIn(g) })
+      }
+      "__aenter__" -> {
+        val s = this
+        pyNativeCoroutine("__aenter__", { g ->
+          s.acquireIn(g)
+          null
+        })
+      }
+      "release" -> { release(); null }
+      "__aexit__" -> {
+        val s = this
+        pyNativeCoroutine("__aexit__", { g ->
+          s.release()
+          null
+        })
+      }
+      "locked" -> locked()
+      "__repr__" -> "<${bounded ? "BoundedSemaphore" : "Semaphore"} [${locked() ? "locked" : "unlocked, value:$value"}${waiters.isEmpty() ? "" : ", waiters:${waiters.size}"}]>"
+      else -> throw pyAttributeError("'${pyTypeName(this)}' object has no attribute '$name'", this, name)
+    }
+  }
+}
+
+// Whether every one of `waiters` is cancelled (none waiting still).
+internal fun __aioAllCancelled(waiters : Deck<PyFuture>) : bool {
+  for w in waiters { if (w.state != 2) { return false } }
+  return true
 }

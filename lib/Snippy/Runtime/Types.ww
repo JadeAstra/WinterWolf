@@ -224,16 +224,16 @@ fun pyTypeName(x : any?) : string {
 
 fun pyTypeOfB(x : any?) : any? => pyTypeOf(x)
 
-// isinstance(x, cls), cls a class or a tuple of them.
+// isinstance(x, cls), cls a class or a tuple of them. As CPython's: an object of the very class
+// is one; for another, a metaclass's own __instancecheck__ (an ABC's) answers where it has one.
 fun pyIsInstance(x : any?, cls : any?) : bool {
   if (cls is PyType) {
     val c = cls as PyType
-    if (c === pyObjectType) { return true }
     val t = pyTypeOf(x)
-    if (t === c or t.isSubtype(c)) { return true }
-    val check = pyTypeOf(c).lookup("__instancecheck__")
-    if (check !== pyUnbound and !(check is PyMethodDescriptor) and !pyTypeOf(c).builtin) { return pyTruth(pyCall2(check, c, x)) }
-    return false
+    if (t === c) { return true }
+    val check = __pyMetaCheck(c, "__instancecheck__")
+    if (check !== pyUnbound) { return check === __pyAbcInstanceCheckMethod ? __pyAbcInstanceCheck(c, x) : pyTruth(pyCall2(check, c, x)) }
+    return pyIsInstancePlain(x, c)
   }
   if (cls is PyTuple) {
     for c in (cls as PyTuple).items { if (pyIsInstance(x, c)) { return true } }
@@ -256,13 +256,44 @@ fun pyIsInstance(x : any?, cls : any?) : bool {
 
 fun pyIsInstanceB(x : any?, cls : any?) : bool => pyIsInstance(x, cls)
 
+// A check (__instancecheck__ or __subclasscheck__) of c's metaclass's own, not type's; pyUnbound
+// where it has none.
+internal fun __pyMetaCheck(c : PyType, name : string) : any? {
+  val meta = c.metaclass
+  if (meta == null or meta!!.builtin) { return pyUnbound }
+  val check = meta!!.lookup(name)
+  return check is PyMethodDescriptor ? pyUnbound : check
+}
+
+// type.__instancecheck__ and type.__subclasscheck__: whether it is so by the classes themselves,
+// no metaclass asked.
+fun pyIsInstancePlain(x : any?, c : PyType) : bool {
+  if (c === pyObjectType) { return true }
+  val t = pyTypeOf(x)
+  if (t.isSubtype(c)) { return true }
+  // An object whose class gives __class__ as a property (a mock with a spec) is an instance of
+  // the class that gives, as CPython's isinstance asks x.__class__ too.
+  if (x is PyObject) {
+    val p = t.lookup("__class__")
+    if (p is PyProperty) {
+      val given = (p as PyProperty).get(x)
+      if (given is PyType and given !== t and (given === c or (given as PyType).isSubtype(c))) { return true }
+    }
+  }
+  return false
+}
+fun pyIsSubclassPlain(x : any?, c : PyType) : bool {
+  if (!(x is PyType)) { throw pyTypeError("issubclass() arg 1 must be a class") }
+  return (x as PyType).isSubtype(c)
+}
+
+// issubclass(x, cls): a metaclass's own __subclasscheck__ answers where it has one.
 fun pyIsSubclass(x : any?, cls : any?) : bool {
   if (!(x is PyType)) { throw pyTypeError("issubclass() arg 1 must be a class") }
   if (cls is PyType) {
-    if ((x as PyType).isSubtype(cls as PyType)) { return true }
-    val check = pyTypeOf(cls).lookup("__subclasscheck__")
-    if (check !== pyUnbound and !(check is PyMethodDescriptor) and !pyTypeOf(cls).builtin) { return pyTruth(pyCall2(check, cls, x)) }
-    return false
+    val check = __pyMetaCheck(cls as PyType, "__subclasscheck__")
+    if (check !== pyUnbound) { return check === __pyAbcSubclassCheckMethod ? __pyAbcSubclassCheck(cls, x) : pyTruth(pyCall2(check, cls, x)) }
+    return (x as PyType).isSubtype(cls as PyType)
   }
   if (cls is PyTuple) {
     for c in (cls as PyTuple).items { if (pyIsSubclass(x, c)) { return true } }
@@ -402,6 +433,15 @@ internal fun pyFinishClass(meta : any?, name : string, bases : view List<any?>, 
   return pyCallV(meta, args, kw.isEmpty() ? null : kw)
 }
 
+// type.__new__'s name, bases and namespace checked, with CPython's messages: the namespace.
+fun pyTypeNewChecked(name : any?, bases : any?, ns : any?) : PyDict {
+  if (!(name is string)) { throw pyTypeError("type.__new__() argument 1 must be str, not ${pyTypeName(name)}") }
+  if (!(bases is PyTuple)) { throw pyTypeError("type.__new__() argument 2 must be tuple, not ${pyTypeName(bases)}") }
+  val d = pyAsDict(ns)
+  if (d == null) { throw pyTypeError("type.__new__() argument 3 must be dict, not ${pyTypeName(ns)}") }
+  return d!!
+}
+
 // type.__new__(meta, name, bases, ns): a new class.
 fun pyNewClass(meta : PyType, name : string, baseList : view List<any?>, ns : PyDict, kw : view List<string>, kwv : view List<any?>) : PyType {
   val bases : List<PyType> = []
@@ -412,6 +452,7 @@ fun pyNewClass(meta : PyType, name : string, baseList : view List<any?>, ns : Py
     }
     val bt = b as PyType
     if (bt === pyBoolType) { throw pyTypeError("type 'bool' is not an acceptable base type") }
+    if (bases.any { it === bt }) { throw pyTypeError("duplicate base class ${bt.name}") }
     bases.add(bt)
   }
   if (bases.isEmpty()) { bases.add(pyObjectType) }
@@ -482,10 +523,12 @@ fun pyNewClass(meta : PyType, name : string, baseList : view List<any?>, ns : Py
 // cls(args): __new__, then __init__ if what __new__ made is a cls.
 fun pyConstruct(cls : PyType, args : List<any?>, kwnames : List<string>?) : any? {
   if (cls === pyTypeType) {
-    if (args.size == 1 and kwnames == null) { return pyTypeOf(args[0]) }
-    if (args.size == 3) {
-      val bases = args[1]
-      val baseList = bases is PyTuple ? (bases as PyTuple).items : []
+    val nkw = kwnames == null ? 0 : kwnames!!.size
+    val npos = args.size - nkw
+    if (npos == 1 and nkw == 0) { return pyTypeOf(args[0]) }
+    if (npos == 3) {
+      val ns = pyTypeNewChecked(args[0], args[1], args[2])
+      val baseList = (args[1] as PyTuple).items
       // The bases' most derived metaclass makes it, as type.__new__ hands it over (an ABC's).
       var winner : PyType = pyTypeType
       for b in baseList {
@@ -493,7 +536,7 @@ fun pyConstruct(cls : PyType, args : List<any?>, kwnames : List<string>?) : any?
         if (m.isSubtype(winner)) { winner = m }
       }
       if (winner !== pyTypeType) { return pyCallV(winner, args, kwnames) }
-      return pyNewClass(pyTypeType, args[0] as string, baseList, pyAsDict(args[2])!!, [], [])
+      return pyNewClass(pyTypeType, args[0] as string, baseList, ns, kwnames ?: [], args[npos..])
     }
     throw pyTypeError("type() takes 1 or 3 arguments")
   }
@@ -528,7 +571,8 @@ fun pyPlainInit(cls : PyType) : any? {
   // An exception class with BaseException's own __init__ (OSError's is its own): made with its
   // arguments as its args, as pyMakeInstance and that __init__ make it.
   if (cls.layout == 1) {
-    if (initF is PyBuiltin and (initF as PyBuiltin).owner == "BaseException" and !cls.isSubtype(pyOSErrorType)) { cls.plainInit = __pyPlainException }
+    if (initF is PyBuiltin and (initF as PyBuiltin).owner == "BaseException" and !cls.isSubtype(pyOSErrorType) and
+        !(cls.isSubtype(pyUnicodeErrorType) and cls !== pyUnicodeErrorType)) { cls.plainInit = __pyPlainException }
     return cls.plainInit
   }
   if (cls.builtin or cls.layout != 0) { return pyUnbound }
@@ -587,6 +631,7 @@ fun pyMakeInstance(cls : PyType, args : List<any?>, kwnames : List<string>?) : a
     if (cls.isSubtype(pyOSErrorType)) { return __pyNewOSError(cls, args[..<n]) }
     val e = PyExc(cls)
     e.args = PyTuple(args[..<n])
+    if (cls.isSubtype(pyUnicodeErrorType) and cls !== pyUnicodeErrorType) { __pyUnicodeErrorArgs(e, args[..<n]) }
     return e
   }
   val o = PyObject(cls)
@@ -597,6 +642,11 @@ fun pyMakeInstance(cls : PyType, args : List<any?>, kwnames : List<string>?) : a
       2 -> pyNewList([])
       3 -> pyNewDict()
       4 -> pyNewSet()
+      13 -> {
+        val d = PyDeque(-1)
+        d.shell = o
+        d
+      }
       else -> base!!.construct!!(base!!, args, kwnames)
     }
   }
@@ -623,6 +673,9 @@ class PyExc(cls : PyType) : PyObject(cls) {
   var caughtDepth = -1
   // The calls of the stacks it left as it came out of generators, each outside the last.
   var outerFrames : List<string>? = null
+  // A UnicodeEncodeError's, UnicodeDecodeError's or UnicodeTranslateError's encoding (null for a
+  // translate error), object, start, end and reason, which str() is made of; else null.
+  var unicode : List<any?>? = null
 }
 
 // OSError(errno, strerror[, filename[, winerror[, filename2]]]) as CPython makes it (5.3 step 6):

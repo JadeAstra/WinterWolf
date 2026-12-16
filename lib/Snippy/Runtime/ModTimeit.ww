@@ -1,10 +1,12 @@
-// timeit, as CPython 3.14's timeit.py: Timer builds the same function as text from its template
-// (setup indented 4, the statement 8, a callable one called as _setup() or _stmt()), checks that
-// setup and statement compile outside a function, compiles it under "<timeit-src>" and runs it
-// with exec in timeit's own names (or the globals given), as CPython's does; timeit, repeat and
-// autorange time it with time.perf_counter. Timer is a Python class, so a program may subclass it.
-// Not here: main() (python -m timeit), and turning the collector off while it times (ww's runs as
-// it runs).
+// timeit, written from the Library Reference and from what CPython 3.14 does. A Timer makes its
+// function `inner` as text from `template` (also the module's), with the setup indented 4 and
+// the statement 8, or for a callable one a call of it, passed in as _setup or _stmt; runs that
+// text with exec in timeit's own names (or the globals given) and keeps it as `src`. Before that,
+// the setup is compiled alone and the statement after the setup (alone after a callable setup),
+// so that their SyntaxErrors (a `return`, a `break` outside a loop) name lines of their own;
+// timeit, repeat and autorange time `inner` with the timer. Timer is a Python class, so a program
+// may subclass it. Not here: main() (python -m timeit), and turning the collector off while it
+// times (ww's runs as it runs).
 
 internal const __pyTimeitSrcName = "<timeit-src>"
 internal const __pyTimeitTemplate = "\ndef inner(_it, _timer{init}):\n    {setup}\n    _t0 = _timer()\n    for _i in _it:\n        {stmt}\n        pass\n    _t1 = _timer()\n    return _t1 - _t0\n"
@@ -13,61 +15,70 @@ internal var __pyTimeitMade : PyModule? = null
 internal fun __pyTimeitGlobals() : any? => pyGlobalsOf(__pyTimeitMade!!)
 internal fun __pyTimeitDefaultTimer() : any? => pyGetAttr(pyImport("time", 0, pyNoModule), "perf_counter")
 
+// Each line after the first of `src` indented `indent` more.
 internal fun __pyReindent(src : string, indent : int) : string => src.replace("\n", "\n" + " ".repeat(indent))
 
-// Timer's arguments, by position or name: stmt, setup, timer, globals.
-internal fun __pyTimerArgs(a : view PyArgs, offset : int) : List<any?> {
+// Timer(stmt="pass", setup="pass", timer=default_timer, globals=None): its arguments, by position
+// or name, checked as a def's would be.
+internal fun __pyTimerArgs(a : view PyArgs) : List<any?> {
   val names = ["stmt", "setup", "timer", "globals"]
-  a.only(names)
-  val out : List<any?> = []
-  for (i, name) in names.withIndex() {
-    out.add(i < a.pos.size - offset ? a.pos[i + offset] : a.get(name, pyUnbound))
+  if (a.pos.size > 4) { throw pyTypeError("Timer.__init__() takes from 1 to 5 positional arguments but ${a.pos.size + 1} were given") }
+  for k in a.kw.keys {
+    val at = names.indexOf(k)
+    if (at < 0) { throw pyTypeError("Timer.__init__() got an unexpected keyword argument '$k'" + pyDidYouMean(names, k)) }
+    if (at < a.pos.size) { throw pyTypeError("Timer.__init__() got multiple values for argument '$k'") }
   }
-  return out
+  val given : List<any?> = []
+  for (i, name) in names.withIndex() {
+    given.add(i < a.pos.size ? a.pos[i] : a.get(name, pyUnbound))
+  }
+  if (given[0] === pyUnbound) { given[0] = "pass" }
+  if (given[1] === pyUnbound) { given[1] = "pass" }
+  if (given[2] === pyUnbound) { given[2] = __pyTimeitDefaultTimer() }
+  if (given[3] === pyUnbound) { given[3] = null }
+  return given
 }
 
-internal fun __pyTimerInit(self : any?, stmtIn : any?, setupIn : any?, timer : any?, globals : any?) {
+internal fun __pyTimerInit(self : any?, stmt : any?, setup : any?, timer : any?, globals : any?) {
   pySetAttr(self, "timer", timer)
-  val localNs = PyDict()
-  val globalNs = globals == null ? __pyTimeitGlobals() : globals
-  var init = ""
-  var setup = ""
-  var stmtPrefix = ""
-  if (setupIn is string) {
-    pyCompileText(setupIn as string, __pyTimeitSrcName, "exec")
-    stmtPrefix = (setupIn as string) + "\n"
-    setup = __pyReindent(setupIn as string, 4)
-  } else if (pyTruth(pyCallable(setupIn))) {
-    localNs.set("_setup", setupIn)
-    init += ", _setup=_setup"
-    setup = "_setup()"
+  // What `inner` is given (its defaults), and the pieces of its text.
+  val passed = PyDict()
+  var params = ""
+  var setupText = ""
+  var stmtText = ""
+  var before = ""
+  if (setup is string) {
+    pyCompileText(setup as string, __pyTimeitSrcName, "exec")
+    setupText = __pyReindent(setup as string, 4)
+    before = (setup as string) + "\n"
+  } else if (pyTruth(pyCallable(setup))) {
+    passed.set("_setup", setup)
+    params = ", _setup=_setup"
+    setupText = "_setup()"
   } else {
     throw pyValueError("setup is neither a string nor callable")
   }
-  var stmt = ""
-  if (stmtIn is string) {
-    pyCompileText(stmtPrefix + (stmtIn as string), __pyTimeitSrcName, "exec")
-    stmt = __pyReindent(stmtIn as string, 8)
-  } else if (pyTruth(pyCallable(stmtIn))) {
-    localNs.set("_stmt", stmtIn)
-    init += ", _stmt=_stmt"
-    stmt = "_stmt()"
+  if (stmt is string) {
+    pyCompileText(before + (stmt as string), __pyTimeitSrcName, "exec")
+    stmtText = __pyReindent(stmt as string, 8)
+  } else if (pyTruth(pyCallable(stmt))) {
+    passed.set("_stmt", stmt)
+    params += ", _stmt=_stmt"
+    stmtText = "_stmt()"
   } else {
     throw pyValueError("stmt is neither a string nor callable")
   }
-  val src = __pyTimeitTemplate.replace("{stmt}", stmt).replace("{setup}", setup).replace("{init}", init)
+  val src = __pyTimeitTemplate.replace("{init}", params).replace("{setup}", setupText).replace("{stmt}", stmtText)
   pySetAttr(self, "src", src)
   val code = pyCompileText(src, __pyTimeitSrcName, "exec")
-  pyCallV(pyBuiltin("exec"), [code, globalNs, localNs], null)
-  pySetAttr(self, "inner", localNs.get("inner", null))
+  pyCallV(pyBuiltin("exec"), [code, globals == null ? __pyTimeitGlobals() : globals, passed], null)
+  pySetAttr(self, "inner", passed.get("inner", null))
 }
 
 internal lazy val __pyTimerType : PyType = pyLibClass("Timer", "timeit", [pyObjectType], {
   "__init__": pyLibMethod("Timer", "__init__") { self, a ->
-    if (a.pos.size > 4) { throw pyTypeError("Timer.__init__() takes from 1 to 5 positional arguments but ${a.pos.size + 1} were given") }
-    val args = __pyTimerArgs(a, 0)
-    __pyTimerInit(self, args[0] === pyUnbound ? "pass" : args[0], args[1] === pyUnbound ? "pass" : args[1],
-                  args[2] === pyUnbound ? __pyTimeitDefaultTimer() : args[2], args[3] === pyUnbound ? null : args[3])
+    val args = __pyTimerArgs(a)
+    __pyTimerInit(self, args[0], args[1], args[2], args[3])
     null
   },
   // The statement run `number` times (a million where none is given): the seconds it took.

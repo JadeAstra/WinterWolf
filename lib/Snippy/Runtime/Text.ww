@@ -107,15 +107,20 @@ fun pyRepr(x : any?) : string {
     }
     is PyMethod -> {
       val f = (x as PyMethod).function
+      val self = (x as PyMethod).self
       val name = f is PyFunction ? (f as PyFunction).qualname : f is PyBuiltin ? (f as PyBuiltin).name : pyStr(pyGetAttrOr(f, "__qualname__", "?"))
-      "<bound method $name of ${pyRepr((x as PyMethod).self)}>"
+      // A class method of a builtin type (int.from_bytes) is a builtin bound to the type.
+      if (f is PyBuiltin and (f as PyBuiltin).module == null and self is PyType and (self as PyType).builtin) {
+        return "<built-in method $name of type object at ${pyHexId(self)}>"
+      }
+      "<bound method $name of ${pyRepr(self)}>"
     }
     is PyBuiltin -> "<built-in function ${(x as PyBuiltin).name}>"
-    is PyBoundBuiltin -> "<built-in method ${(x as PyBoundBuiltin).name} of ${pyTypeName((x as PyBoundBuiltin).self)} object at ${pyHexId((x as PyBoundBuiltin).self)}>"
-    is PyMethodDescriptor -> "<method '${(x as PyMethodDescriptor).name}' of '${(x as PyMethodDescriptor).owner.name}' objects>"
+    is PyBoundBuiltin -> pyBoundBuiltinText(x as PyBoundBuiltin)
+    is PyMethodDescriptor -> pyDescriptorText(x as PyMethodDescriptor)
     is PyModule -> {
       val m = x as PyModule
-      m.file == "<built-in>" ? "<module '${m.name}' (built-in)>" : "<module '${m.name}' from '${m.file}'>"
+      m.file == "<built-in>" ? "<module '${m.name}' (built-in)>" : m.file.isEmpty() ? "<module '${m.name}'>" : "<module '${m.name}' from '${m.file}'>"
     }
     is PyRange -> {
       val r = x as PyRange
@@ -180,6 +185,8 @@ internal fun __pyObjectRepr(o : PyObject) : string {
 internal fun __pyDefaultRepr(o : view PyObject) : string {
   val m = o.cls.dict["__module__", default = pyUnbound]
   val module = m is string ? m as string : o.cls.module
+  // A class of builtins (object itself) is written without its module, as CPython writes it.
+  if (module == "builtins") { return "<${o.cls.qualname} object at ${pyHexId(o)}>" }
   return "<$module.${o.cls.qualname} object at ${pyHexId(o)}>"
 }
 
@@ -901,6 +908,9 @@ fun pyPercentFormat(fmt : string, args0 : any?, forBytes : bool = false) : strin
             text = v.char.toString()
           }
         } else {
+          if (!(arg is string) and !__pyPercentTakes(arg, 1)) {
+            throw pyTypeError("%c requires an int or a unicode character, not ${__pyTypeFullName(pyTypeOf(arg))}")
+          }
           text = arg is string ? arg as string : pyChar(pyIndex(arg)).toString()
         }
       }
@@ -934,6 +944,9 @@ internal fun __pyPercentTakes(x : any?, kind : int) : bool {
   if (v is float) { return kind != 1 }
   val index = o.cls.lookup("__index__")
   if (index !== pyUnbound and index != null) { return true }
+  // %d, %i and %u take what int() takes by __int__ too (a Fraction).
+  val toInt = o.cls.lookup("__int__")
+  if (kind == 0 and toInt !== pyUnbound and toInt != null) { return true }
   val toFloat = o.cls.lookup("__float__")
   return kind == 2 and toFloat !== pyUnbound and toFloat != null
 }

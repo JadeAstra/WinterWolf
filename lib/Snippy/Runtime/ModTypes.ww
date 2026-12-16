@@ -1,7 +1,8 @@
 import Snippy.Text.*
-// types (part 5.3, step 5), in WinterWolf, after CPython 3.14's types.py: the builtin types by
-// name, GenericAlias and UnionType (Containers.ww), SimpleNamespace, MappingProxyType,
-// DynamicClassAttribute, new_class, prepare_class, resolve_bases, get_original_bases and coroutine.
+// types (part 5.3, step 5; step 6), in WinterWolf, written from the Library Reference's types page
+// and CPython 3.14's answers: the builtin types by name, GenericAlias and UnionType
+// (Containers.ww), SimpleNamespace, MappingProxyType, DynamicClassAttribute, new_class,
+// prepare_class, resolve_bases, get_original_bases and coroutine.
 
 // ---- SimpleNamespace ----
 
@@ -90,7 +91,10 @@ class PyMappingProxy(val mapping : any?) : PyNative() {
 
 // ---- DynamicClassAttribute ----
 
-internal fun __pyDcaInit(self : any?, fget : any?, fset : any?, fdel : any?, doc : any?) {
+// Its parts, each an attribute of its own as programs read them: fget, fset, fdel, its doc (the
+// one given, else fget's), whether a getter may put fget's doc in its place (none was given), and
+// whether it is abstract (fget is).
+internal fun __dcaFill(self : any?, fget : any?, fset : any?, fdel : any?, doc : any?) {
   pySetAttr(self, "fget", fget)
   pySetAttr(self, "fset", fset)
   pySetAttr(self, "fdel", fdel)
@@ -99,134 +103,162 @@ internal fun __pyDcaInit(self : any?, fget : any?, fset : any?, fdel : any?, doc
   pySetAttr(self, "__isabstractmethod__", pyTruth(pyGetAttrOr(fget, "__isabstractmethod__", false)))
 }
 
-internal fun __pyDcaCopy(self : any?, fget : any?, fset : any?, fdel : any?, doc : any?) : any? {
+// Another of its own class with these parts, keeping its overwrite_doc.
+internal fun __dcaRemade(self : any?, fget : any?, fset : any?, fdel : any?, doc : any?) : any? {
   val made = pyCallV(pyTypeOf(self), [fget, fset, fdel, doc], null)
   pySetAttr(made, "overwrite_doc", pyGetAttr(self, "overwrite_doc"))
   return made
 }
 
+internal fun __dcaPart(self : any?, name : string) : any? => pyGetAttr(self, name)
+
 internal lazy val __pyDynamicClassAttributeType : PyType = pyLibClass("DynamicClassAttribute", "types", [], {
+  "__doc__": "Route attribute access on a class to __getattr__.",
   "__init__": pyLibMethod("DynamicClassAttribute", "__init__") { self, a ->
-    __pyDcaInit(self, __eArg(a, 0, "fget", null), __eArg(a, 1, "fset", null), __eArg(a, 2, "fdel", null), __eArg(a, 3, "doc", null))
+    val got = __caBind(a, "DynamicClassAttribute.__init__", ["fget", "fset", "fdel", "doc"], 0)
+    __dcaFill(self, __caOr(__caAt(got, 0), null), __caOr(__caAt(got, 1), null), __caOr(__caAt(got, 2), null), __caOr(__caAt(got, 3), null))
     null
   },
+  // Read through an object, fget's answer; through the class, itself where it is abstract, else
+  // an AttributeError (which sends the class's lookup on to its metaclass).
   "__get__": pyLibMethod("DynamicClassAttribute", "__get__") { self, a ->
-    val instance = a.pos[0]
+    val got = __caBind(a, "DynamicClassAttribute.__get__", ["instance", "ownerclass"], 1)
+    val instance = __caAt(got, 0)
     if (instance == null) {
-      if (pyTruth(pyGetAttr(self, "__isabstractmethod__"))) { self } else { throw PyError(pyNewException(pyAttributeErrorType, [])) }
+      if (!pyTruth(__dcaPart(self, "__isabstractmethod__"))) { throw PyError(pyNewException(pyAttributeErrorType, [])) }
+      self
     } else {
-      val fget = pyGetAttr(self, "fget")
+      val fget = __dcaPart(self, "fget")
       if (fget == null) { throw pyAttributeError("unreadable attribute", self, "fget") }
       pyCall1(fget, instance)
     }
   },
   "__set__": pyLibMethod("DynamicClassAttribute", "__set__") { self, a ->
-    val fset = pyGetAttr(self, "fset")
+    val got = __caBind(a, "DynamicClassAttribute.__set__", ["instance", "value"], 2)
+    val fset = __dcaPart(self, "fset")
     if (fset == null) { throw pyAttributeError("can't set attribute", self, "fset") }
-    pyCall2(fset, a.pos[0], a.pos[1])
+    pyCall2(fset, __caAt(got, 0), __caAt(got, 1))
+    null
   },
   "__delete__": pyLibMethod("DynamicClassAttribute", "__delete__") { self, a ->
-    val fdel = pyGetAttr(self, "fdel")
+    val instance = __caOne(a, "DynamicClassAttribute.__delete__", "instance")
+    val fdel = __dcaPart(self, "fdel")
     if (fdel == null) { throw pyAttributeError("can't delete attribute", self, "fdel") }
-    pyCall1(fdel, a.pos[0])
+    pyCall1(fdel, instance)
+    null
   },
+  // getter(fget): fget's doc in the copy where this one's doc was not given, else this one's.
   "getter": pyLibMethod("DynamicClassAttribute", "getter") { self, a ->
-    val fget = a.pos[0]
-    val fdoc = pyTruth(pyGetAttr(self, "overwrite_doc")) ? pyGetAttrOr(fget, "__doc__", null) : null
-    __pyDcaCopy(self, fget, pyGetAttr(self, "fset"), pyGetAttr(self, "fdel"), pyTruth(fdoc) ? fdoc : pyGetAttr(self, "__doc__"))
+    val fget = __caOne(a, "DynamicClassAttribute.getter", "fget")
+    val fromGetter = pyTruth(__dcaPart(self, "overwrite_doc")) ? pyGetAttrOr(fget, "__doc__", null) : null
+    val doc = pyTruth(fromGetter) ? fromGetter : __dcaPart(self, "__doc__")
+    __dcaRemade(self, fget, __dcaPart(self, "fset"), __dcaPart(self, "fdel"), doc)
   },
   "setter": pyLibMethod("DynamicClassAttribute", "setter") { self, a ->
-    __pyDcaCopy(self, pyGetAttr(self, "fget"), a.pos[0], pyGetAttr(self, "fdel"), pyGetAttr(self, "__doc__"))
+    val fset = __caOne(a, "DynamicClassAttribute.setter", "fset")
+    __dcaRemade(self, __dcaPart(self, "fget"), fset, __dcaPart(self, "fdel"), __dcaPart(self, "__doc__"))
   },
   "deleter": pyLibMethod("DynamicClassAttribute", "deleter") { self, a ->
-    __pyDcaCopy(self, pyGetAttr(self, "fget"), pyGetAttr(self, "fset"), a.pos[0], pyGetAttr(self, "__doc__"))
+    val fdel = __caOne(a, "DynamicClassAttribute.deleter", "fdel")
+    __dcaRemade(self, __dcaPart(self, "fget"), __dcaPart(self, "fset"), fdel, __dcaPart(self, "__doc__"))
   }
 })
 
 // ---- Making classes ----
 
-// resolve_bases(bases): each base that is no class and has __mro_entries__ replaced by what it gives.
+// resolve_bases(bases): each base that is no class but has __mro_entries__ replaced by the tuple
+// that gives (asked with all of `bases`); `bases` itself where none was replaced.
 fun pyResolveBases(bases : any?) : any? {
-  val items = pyIterable(bases)
-  val out : List<any?> = []
-  var updated = false
-  for b in items {
-    if (b is PyType) {
-      out.add(b)
-      continue
-    }
-    val entries = pyGetAttrOr(b, "__mro_entries__", pyUnbound)
+  val given = pyIterable(bases)
+  var out : List<any?>? = null
+  for (i, b) in given.withIndex() {
+    val entries = b is PyType ? pyUnbound : pyGetAttrOr(b, "__mro_entries__", pyUnbound)
     if (entries === pyUnbound) {
-      out.add(b)
+      if (out != null) { out!!.add(b) }
       continue
     }
-    val made = pyCall1(entries, bases)
-    updated = true
-    if (!(made is PyTuple)) { throw pyTypeError("__mro_entries__ must return a tuple") }
-    out.addAll((made as PyTuple).items)
+    val stands = pyCall1(entries, bases)
+    if (!(stands is PyTuple)) { throw pyTypeError("__mro_entries__ must return a tuple") }
+    if (out == null) { out = given[..<i].toList() }
+    out!!.addAll((stands as PyTuple).items)
   }
-  return updated ? PyTuple(out) : bases
+  return out == null ? bases : PyTuple(out!!)
 }
 
-// _calculate_meta(meta, bases): the most derived metaclass.
-internal fun __pyCalculateMeta(meta : any?, bases : view List<any?>) : any? {
+// The metaclass a class with `bases` gets, `meta` asked for: of it and the bases' metaclasses,
+// the one under all the others (the Language Reference's "determining the metaclass").
+internal fun __pyMostDerivedMeta(meta : any?, bases : view List<any?>) : any? {
   var winner = meta
   for b in bases {
-    val bm = pyTypeOf(b)
-    if (pyIsSubclass(winner, bm)) { continue }
-    if (pyIsSubclass(bm, winner)) {
-      winner = bm
-      continue
+    val theirs = pyTypeOf(b)
+    if (pyIsSubclass(winner, theirs)) { continue }
+    if (!pyIsSubclass(theirs, winner)) {
+      throw pyTypeError("metaclass conflict: the metaclass of a derived class must be a (non-strict) subclass of the metaclasses of all its bases")
     }
-    throw pyTypeError("metaclass conflict: the metaclass of a derived class must be a (non-strict) subclass of the metaclasses of all its bases")
+    winner = theirs
   }
   return winner
 }
 
-// prepare_class(name, bases=(), kwds=None): the metaclass, the namespace and the other keywords.
-fun pyPrepareClass(name : any?, bases : any?, kwds0 : any?) : any? {
-  val kwds = kwds0 == null ? PyDict() : pyCall1(pyDictType, kwds0) as PyDict
-  val items = pyIterable(bases)
-  var meta : any? = null
-  if (kwds.has("metaclass")) {
-    meta = kwds.get("metaclass", null)
-    kwds.remove("metaclass")
-  } else {
-    meta = items.isEmpty() ? pyTypeType : pyTypeOf(items[0])
+// A dict's keys and values as a call's keywords: the names, then the values after `first`.
+internal fun __pyKeywordsOf(d : PyDict, first : view List<any?>) : Pair<List<any?>, List<string>?> {
+  val values : List<any?> = first.toList()
+  val names : List<string> = []
+  for k in d.keyList() {
+    if (!(k is string)) { throw pyTypeError("keywords must be strings") }
+    names.add(k as string)
+    values.add(d.get(k, null))
   }
-  if (meta is PyType) { meta = __pyCalculateMeta(meta, items) }
-  var ns : any? = PyDict()
-  val prepare = pyGetAttrOr(meta, "__prepare__", pyUnbound)
-  if (prepare !== pyUnbound) {
-    val names : List<string> = []
-    val values : List<any?> = [name, bases]
-    for k in kwds.keyList() {
-      names.add(k as string)
-      values.add(kwds.get(k, null))
-    }
-    ns = pyCallV(prepare, values, names.isEmpty() ? null : names)
-  }
-  return PyTuple([meta, ns, kwds])
+  return Pair(values, names.isEmpty() ? null : names)
 }
 
-// new_class(name, bases=(), kwds=None, exec_body=None)
+// prepare_class(name, bases=(), kwds=None): (the metaclass, the namespace its __prepare__ gives,
+// the keywords left), kwds copied, its "metaclass" taken out.
+fun pyPrepareClass(name : any?, bases : any?, kwds : any?) : any? {
+  val kw = kwds == null ? PyDict() : pyCall1(pyDictType, kwds) as PyDict
+  val given = pyIterable(bases)
+  var meta : any? = null
+  if (kw.has("metaclass")) {
+    meta = kw.get("metaclass", null)
+    kw.remove("metaclass")
+  } else {
+    meta = given.isEmpty() ? pyTypeType : pyTypeOf(given[0])
+  }
+  if (meta is PyType) { meta = __pyMostDerivedMeta(meta, given) }
+  val prepare = pyGetAttrOr(meta, "__prepare__", pyUnbound)
+  var ns : any? = null
+  if (prepare === pyUnbound) { ns = PyDict() } else {
+    val call = __pyKeywordsOf(kw, [name, bases])
+    ns = pyCallV(prepare, call.first, call.second)
+  }
+  return PyTuple([meta, ns, kw])
+}
+
+// new_class(name, bases=(), kwds=None, exec_body=None): the bases resolved, the class prepared,
+// its body run on the namespace, made by its metaclass; the bases as written kept as
+// __orig_bases__ where they were resolved to others.
 fun pyNewClassOf(name : any?, bases : any?, kwds : any?, execBody : any?) : any? {
   val resolved = pyResolveBases(bases)
-  val p = (pyPrepareClass(name, resolved, kwds) as PyTuple).items
-  val meta = p[0]
-  val ns = p[1]
+  val prepared = (pyPrepareClass(name, resolved, kwds) as PyTuple).items
+  val meta = prepared[0]
+  val ns = prepared[1]
   if (execBody != null) { pyCall1(execBody, ns) }
   if (resolved !== bases) { pySetItem(ns, "__orig_bases__", bases) }
-  // type() takes __module__ from the frame calling it: new_class's, in types.
-  if (!pyContains(ns, "__module__")) { pySetItem(ns, "__module__", "types") }
-  val names : List<string> = []
-  val values : List<any?> = [name, resolved, ns]
-  val kw = p[2] as PyDict
-  for k in kw.keyList() {
-    names.add(k as string)
-    values.add(kw.get(k, null))
+  val ownModule = ns is PyDict and (ns as PyDict).has("__module__")
+  val call = __pyKeywordsOf(prepared[2] as PyDict, [name, resolved, ns])
+  val made = pyCallV(meta, call.first, call.second)
+  // Where type.__new__ itself made it, it was called from here: the class is types'.
+  if (!ownModule and made is PyType and meta is PyType and (meta as PyType).lookup("__new__") === pyTypeType.lookup("__new__")) {
+    pyTypeSetAttr(made as PyType, "__module__", "types")
   }
-  return pyCallV(meta, values, names.isEmpty() ? null : names)
+  return made
+}
+
+// get_original_bases(cls): its bases as written (__orig_bases__ of its own), else __bases__.
+internal fun __pyOriginalBases(cls : any?) : any? {
+  if (!(cls is PyType)) { throw pyTypeError("Expected an instance of type, not ${pyRepr(pyTypeOf(cls).name)}") }
+  val own = (cls as PyType).dict["__orig_bases__", default = pyUnbound]
+  return own !== pyUnbound ? own : pyGetAttr(cls, "__bases__")
 }
 
 // ---- The module ----
@@ -270,16 +302,15 @@ fun pyTypesModule() : PyModule {
   m["NotImplementedType"] = pyNotImplementedType
   m["DynamicClassAttribute"] = __pyDynamicClassAttributeType
   m["new_class"] = __pyB("new_class") { a ->
-    pyNewClassOf(a.pos[0], __eArg(a, 1, "bases", pyEmptyTuple), __eArg(a, 2, "kwds", null), __eArg(a, 3, "exec_body", null))
+    val got = __caBind(a, "new_class", ["name", "bases", "kwds", "exec_body"], 1, 0)
+    pyNewClassOf(__caAt(got, 0), __caOr(__caAt(got, 1), pyEmptyTuple), __caOr(__caAt(got, 2), null), __caOr(__caAt(got, 3), null))
   }
-  m["resolve_bases"] = __pyB("resolve_bases") { a -> pyResolveBases(a.pos[0]) }
-  m["prepare_class"] = __pyB("prepare_class") { a -> pyPrepareClass(a.pos[0], __eArg(a, 1, "bases", pyEmptyTuple), __eArg(a, 2, "kwds", null)) }
-  m["get_original_bases"] = __pyB("get_original_bases") { a ->
-    val cls = a.pos[0]
-    if (!(cls is PyType)) { throw pyTypeError("Expected an instance of type, not ${pyRepr(pyTypeName(cls))}") }
-    val own = (cls as PyType).dict["__orig_bases__", default = pyUnbound]
-    own !== pyUnbound ? own : pyGetAttr(cls, "__bases__")
+  m["resolve_bases"] = __pyB("resolve_bases") { a -> pyResolveBases(__caOne(a, "resolve_bases", "bases", 0)) }
+  m["prepare_class"] = __pyB("prepare_class") { a ->
+    val got = __caBind(a, "prepare_class", ["name", "bases", "kwds"], 1, 0)
+    pyPrepareClass(__caAt(got, 0), __caOr(__caAt(got, 1), pyEmptyTuple), __caOr(__caAt(got, 2), null))
   }
+  m["get_original_bases"] = __pyB("get_original_bases") { a -> __pyOriginalBases(__caOne(a, "get_original_bases", "cls", 0)) }
   // coroutine(func): a function that already is one, as it is.
   m["coroutine"] = __pyB("coroutine") { a ->
     val f = a.pos[0]

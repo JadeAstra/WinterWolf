@@ -1,0 +1,708 @@
+// unittest.mock's patch family and mock_open for Snippy programs, written from the Library
+// Reference's "unittest.mock" and CPython 3.14's answers to programs that use them: patch,
+// patch.object, patch.multiple, patch.dict and patch.stopall, each a context manager, a function's
+// or a class's decorator, or started and stopped by hand; mock_open, whose handle reads the data
+// it is given (again from the start for each open()) and records what is written.
+
+// ---- Finding what to patch ----
+
+// The object a dotted name names: its first part imported, each next part an attribute of the
+// last where it has one, else imported as a submodule.
+internal fun __mkResolve(path : string) : any? {
+  val parts = path.split(".")
+  var obj = pyImport(parts[0], 0, pyNoModule)
+  for i in 1..<parts.size {
+    val v = pyGetAttrOr(obj, parts[i], pyUnbound)
+    obj = v !== pyUnbound ? v : pyImport(parts[0..i].join("."), 0, pyNoModule)
+  }
+  return obj
+}
+
+// Whether `name` is target's own attribute (in its __dict__), not one it gets from its class.
+internal fun __mkIsLocal(target : any?, name : string) : bool {
+  if (target is PyModule) { return (target as PyModule).get(name) !== pyUnbound }
+  if (target is PyType) { return name in (target as PyType).dict.keys }
+  if (target is PyObject) { return (target as PyObject).ownAttr(name) !== pyUnbound }
+  val d = pyGetAttrOr(target, "__dict__", null)
+  return d is PyDict and (d as PyDict).has(name)
+}
+
+internal val __mkTargetSplit : (string) -> List<any?> = { t ->
+  val dot = t.lastIndexOf(".")
+  [t[..<dot], t[(dot + 1)..]]
+}
+
+// ---- _patch ----
+
+// One patch: what it patches (what `getter` gives, its `attribute`) and with what, and while it
+// is started what was there.
+internal class __MkPatch(val getter : () -> any?, val getterObj : any?, val attribute : string) {
+  var new : any? = null
+  var spec : any? = null
+  var create = false
+  var specSet : any? = null
+  var autospec : any? = null
+  var newCallable : any? = null
+  var kwargs : PyDict = PyDict()
+  var unsafe = false
+  var attributeName : string? = null
+  val additional : List<any?> = []
+  var started = false
+  var target : any? = null
+  var original : any? = null
+  var isLocal = false
+}
+
+internal fun __mkPatchOf(x : any?) : __MkPatch {
+  if (x is PyObject and (x as PyObject).value is __MkPatch) { return (x as PyObject).value as __MkPatch }
+  throw pyTypeError("expected a _patch object, not '${pyTypeName(x)}'")
+}
+
+internal fun __mkCheckNew(new : any?, newCallable : any?, autospec : any?) {
+  if (newCallable != null) {
+    if (new !== __mkDefault) { throw pyValueError("Cannot use 'new' and 'new_callable' together") }
+    if (autospec != null) { throw pyValueError("Cannot use 'autospec' and 'new_callable' together") }
+  }
+}
+
+internal fun __mkMakePatch(getter : () -> any?, getterObj : any?, attribute : string, new : any?, spec : any?, create : bool,
+                           specSet : any?, autospec : any?, newCallable : any?, kwargs : PyDict, unsafe : bool) : PyObject {
+  __mkCheckNew(new, newCallable, autospec)
+  if (!unsafe) { __mkCheckTypos(kwargs) }
+  val p = __MkPatch(getter, getterObj, attribute)
+  p.new = new
+  p.spec = spec
+  p.create = create
+  p.specSet = specSet
+  p.autospec = autospec
+  p.newCallable = newCallable
+  p.kwargs = kwargs
+  p.unsafe = unsafe
+  return __mkPatchObject(p)
+}
+
+internal fun __mkPatchObject(p : __MkPatch) : PyObject {
+  val o = PyObject(__mkPatchType)
+  o.value = p
+  o.setOwn("getter", p.getterObj)
+  o.setOwn("attribute", p.attribute)
+  o.setOwn("new", p.new)
+  o.setOwn("new_callable", p.newCallable)
+  o.setOwn("spec", p.spec)
+  o.setOwn("create", p.create)
+  o.setOwn("has_local", false)
+  o.setOwn("spec_set", p.specSet)
+  o.setOwn("autospec", p.autospec)
+  o.setOwn("kwargs", p.kwargs)
+  o.setOwn("additional_patchers", p.additional)
+  o.setOwn("attribute_name", p.attributeName)
+  return o
+}
+
+internal fun __mkCopyPatch(p : __MkPatch) : PyObject {
+  val q = __MkPatch(p.getter, p.getterObj, p.attribute)
+  q.new = p.new
+  q.spec = p.spec
+  q.create = p.create
+  q.specSet = p.specSet
+  q.autospec = p.autospec
+  q.newCallable = p.newCallable
+  q.kwargs = p.kwargs
+  q.unsafe = p.unsafe
+  q.attributeName = p.attributeName
+  for a in p.additional { q.additional.add(__mkCopyPatch(__mkPatchOf(a))) }
+  val o = __mkPatchObject(q)
+  o.setOwn("attribute_name", q.attributeName)
+  return o
+}
+
+internal fun __mkIsClass(x : any?) : bool => x is PyType
+
+// What the patch puts in place: `new` where it was given; else a mock made for it, of
+// new_callable where that was given, spec'd as asked (spec=True: on what is there), or made by
+// create_autospec where autospec was asked for.
+internal fun __mkPatchNew(p : __MkPatch, original : any?) : any? {
+  var new = p.new
+  var spec = p.spec
+  var specSet = p.specSet
+  val autospec = p.autospec
+  val kwargs = p.kwargs
+  if (spec != null and autospec != null) { throw pyTypeError("Can't specify spec and autospec") }
+  if ((spec == true or specSet == true or autospec == true) and original === __mkDefault) {
+    throw pyTypeError("Can't use 'spec' with create=True")
+  }
+  if (new === __mkDefault and autospec == null) {
+    var inherit = false
+    if (specSet == true) {
+      specSet = original
+      if (spec == true) { spec = null }
+      inherit = __mkIsClass(original)
+    } else if (spec == true) {
+      spec = original
+      inherit = __mkIsClass(original)
+    }
+    var klass : any? = null
+    if (p.newCallable != null) {
+      klass = p.newCallable
+    } else {
+      val thisSpec = specSet ?: spec
+      if (thisSpec != null) {
+        var notCallable = false
+        if (__mkIsList(thisSpec)) {
+          notCallable = true
+          for x in pyIterable(thisSpec) { if (pyEqB(x, "__call__")) { notCallable = false } }
+        } else {
+          notCallable = !pyTruth(pyCallable(thisSpec))
+        }
+        klass = __mkIsCoroutineFunction(thisSpec) ? __mkAsyncType : (notCallable ? __mkNonCallableMagicType : __mkMagicType)
+      } else {
+        klass = __mkIsCoroutineFunction(original) ? __mkAsyncType : __mkMagicType
+      }
+    }
+    val names : List<string> = []
+    val values : List<any?> = []
+    if (spec != null) {
+      names.add("spec")
+      values.add(spec)
+    }
+    if (specSet != null) {
+      names.add("spec_set")
+      values.add(specSet)
+    }
+    val isMockClass = klass is PyType and (klass as PyType).isSubtype(__mkNonCallableType)
+    if (isMockClass and p.attribute.isNotEmpty()) {
+      names.add("name")
+      values.add(p.attribute)
+    }
+    for k in kwargs.keyList() {
+      names.add(k as string)
+      values.add(kwargs.get(k, null))
+    }
+    new = pyCallV(klass, values, names.isEmpty() ? null : names)
+    if (inherit and __mkInner(new) != null) {
+      val inst = __mkNew(__mkNonCallableMagicType, [specSet != null ? "spec_set" : "spec", "_spec_as_instance", "_new_parent", "_new_name"],
+                         [specSet ?: spec, true, new, "()"])
+      __mkS(new as PyObject).returnValue = inst
+    }
+    return new
+  }
+  if (autospec != null) {
+    if (new !== __mkDefault) { throw pyTypeError("autospec creates the mock for you. Can't specify autospec and new.") }
+    if (original === __mkDefault) { throw pyTypeError("Can't use 'autospec' with create=True") }
+    val what = autospec == true ? original : autospec
+    return __mkAutospec(what, pyTruth(specSet), false, null, p.attribute, kwargs, true)
+  }
+  if (kwargs.count > 0) { throw pyTypeError("Can't pass kwargs to a mock we aren't creating") }
+  return new
+}
+
+internal fun __mkPatchEnter(o : any?) : any? {
+  val p = __mkPatchOf(o)
+  if (p.started) { throw pyRuntimeError("Patch is already started") }
+  val target = p.getter()
+  p.target = target
+  val local = __mkIsLocal(target, p.attribute)
+  var original = pyGetAttrOr(target, p.attribute, __mkDefault)
+  if (original === __mkDefault and !p.create) {
+    val builtinName = target is PyModule and pyGetAttrOr(pyImport("builtins", 0, pyNoModule), p.attribute, pyUnbound) !== pyUnbound
+    if (!builtinName) { throw pyAttributeError("${pyStr(target)} does not have the attribute ${pyRepr(p.attribute)}", target, p.attribute) }
+  }
+  val new = __mkPatchNew(p, original)
+  p.original = original
+  p.isLocal = local
+  pySetAttr(target, p.attribute, new)
+  p.started = true
+  if (o is PyObject) { (o as PyObject).setOwn("is_local", local) }
+  val an = p.attributeName
+  if (an != null) {
+    val extra = PyDict()
+    if (p.new === __mkDefault) { extra.setStr(an!!, new) }
+    for a in p.additional {
+      val r = __mkPatchEnter(a)
+      if (__mkPatchOf(a).new === __mkDefault and r is PyDict) {
+        val rd = r as PyDict
+        for k in rd.keyList() { extra.set(k, rd.get(k, null)) }
+      }
+    }
+    return extra
+  }
+  return new
+}
+
+internal fun __mkPatchExit(o : any?) : any? {
+  val p = __mkPatchOf(o)
+  if (!p.started) { return null }
+  p.started = false
+  val target = p.target
+  if (p.isLocal and p.original !== __mkDefault) {
+    pySetAttr(target, p.attribute, p.original)
+  } else {
+    pyDelAttr(target, p.attribute)
+    if (p.original !== __mkDefault and !pyTruth(pyHasAttr(target, p.attribute))) { pySetAttr(target, p.attribute, p.original) }
+  }
+  p.target = null
+  p.original = null
+  var i = p.additional.size - 1
+  while (i >= 0) {
+    __mkPatchExit(p.additional[i])
+    i -= 1
+  }
+  return null
+}
+
+// The patches started with start(), the last last: what stopall stops.
+internal val __mkActive : List<any?> = []
+
+internal fun __mkStop(o : any?) : any? {
+  for i in 0..<__mkActive.size {
+    if (__mkActive[i] === o) {
+      __mkActive.removeAt(i)
+      break
+    }
+  }
+  return o is PyObject and (o as PyObject).value is __MkPatchDict ? __mkDictExit(o) : __mkPatchExit(o)
+}
+
+// ---- Decorating ----
+
+internal fun __mkTestPrefix() : string {
+  val a = __mkPatchFn.attrs
+  if (a == null) { return "test" }
+  return pyStr(a!!.get("TEST_PREFIX", "test"))
+}
+
+// A class decorated: each of its attributes whose name starts with patch.TEST_PREFIX and that can
+// be called decorated by a copy of the patch.
+internal fun __mkDecorateClass(klass : any?, copy : () -> any?) : any? {
+  val prefix = __mkTestPrefix()
+  for n in pyIterable(pyDir(klass)) {
+    val name = pyStr(n)
+    if (!name.startsWith(prefix)) { continue }
+    val value = pyGetAttr(klass, name)
+    if (!pyTruth(pyHasAttr(value, "__call__"))) { continue }
+    pySetAttr(klass, name, pyCall1(copy(), value))
+  }
+  return klass
+}
+
+// A function made to stand for `func`, with its name, qualified name, module and doc, and
+// __wrapped__ (as functools.wraps gives them); a coroutine function for a coroutine function.
+internal fun __mkWrapper(func : any?, async : bool, code : (PyTuple, PyDict) -> any?) : PyFunction {
+  var name = "wrapper"
+  var qualname = "wrapper"
+  if (func is PyFunction) {
+    name = (func as PyFunction).name
+    qualname = (func as PyFunction).qualname
+  } else {
+    val n = pyGetAttrOr(func, "__name__", null)
+    if (n is string) { name = n as string; qualname = n as string }
+    val q = pyGetAttrOr(func, "__qualname__", null)
+    if (q is string) { qualname = q as string }
+  }
+  val f = PyFunctionN({ slots -> code(slots[0] as PyTuple, slots[1] as PyDict) },
+                      PySpec(name, qualname, __mkModuleName, ["args", "kwargs"], 0, 0, 0, true, true, 0, async ? 2 : 0), null, null)
+  f.module = pyGetAttrOr(func, "__module__", null)
+  f.doc = pyGetAttrOr(func, "__doc__", null)
+  f.attrs = PyDict()
+  val fattrs = pyGetAttrOr(func, "__dict__", null)
+  if (fattrs is PyDict) {
+    val d = fattrs as PyDict
+    for k in d.keyList() { f.attrs!!.set(k, d.get(k, null)) }
+  }
+  f.attrs!!.setStr("__wrapped__", func)
+  return f
+}
+
+internal fun __mkCallWith(func : any?, args : view List<any?>, kwargs : PyDict) : any? {
+  val all : List<any?> = args.toList()
+  val names : List<string> = []
+  for k in kwargs.keyList() {
+    names.add(k as string)
+    all.add(kwargs.get(k, null))
+  }
+  return pyCallV(func, all, names.isEmpty() ? null : names)
+}
+
+// The patches entered, the first first; what they give added to the call's arguments (a patch
+// with new left DEFAULT adds its mock; patch.multiple's add keyword arguments).
+internal fun __mkEnterAll(patchings : view List<any?>, args : PyTuple, kwargs : PyDict, entered : List<any?>) : List<any?> {
+  val all : List<any?> = args.items.toList()
+  val kw = kwargs
+  for q in patchings {
+    val r = __mkPatchEnter(q)
+    entered.add(q)
+    val p = __mkPatchOf(q)
+    if (p.attributeName != null) {
+      if (r is PyDict) {
+        val rd = r as PyDict
+        for k in rd.keyList() { kw.set(k, rd.get(k, null)) }
+      }
+    } else if (p.new === __mkDefault) {
+      all.add(r)
+    }
+  }
+  return all
+}
+
+internal fun __mkExitAll(entered : List<any?>) {
+  var i = entered.size - 1
+  while (i >= 0) {
+    __mkPatchExit(entered[i])
+    i -= 1
+  }
+}
+
+// A function decorated: where it was decorated by patches already, this one is added to them.
+internal fun __mkDecorateCallable(self : PyObject, func : any?) : any? {
+  if (func is PyFunction) {
+    val a = (func as PyFunction).attrs
+    if (a != null) {
+      val ps = a!!.get("patchings", null)
+      if (ps is List<any?>) {
+        (ps as open List<any?>).add(self)
+        return func
+      }
+    }
+  }
+  val patchings : List<any?> = [self]
+  val async = __mkIsCoroutineFunction(func)
+  val f = __mkWrapper(func, async, { args, kwargs ->
+    if (async) {
+      pyNativeCoroutine(pyStr(pyGetAttrOr(func, "__qualname__", "patched")), { g ->
+        val entered : List<any?> = []
+        try {
+          val all = __mkEnterAll(patchings, args, kwargs, entered)
+          pyAwait(g, __mkCallWith(func, all, kwargs))
+        } finally {
+          __mkExitAll(entered)
+        }
+      })
+    } else {
+      val entered : List<any?> = []
+      try {
+        val all = __mkEnterAll(patchings, args, kwargs, entered)
+        __mkCallWith(func, all, kwargs)
+      } finally {
+        __mkExitAll(entered)
+      }
+    }
+  })
+  f.attrs!!.setStr("patchings", patchings)
+  return f
+}
+
+internal fun __mkPatchCall(self : PyObject, func : any?) : any? {
+  if (func is PyType) { return __mkDecorateClass(func, { -> __mkCopyPatch(__mkPatchOf(self)) }) }
+  return __mkDecorateCallable(self, func)
+}
+
+internal lazy val __mkPatchType : PyType = pyLibClass("_patch", __mkModuleName, [pyObjectType], {
+  "__enter__": pyLibMethod("_patch", "__enter__") { self, a -> __mkPatchEnter(self) },
+  "__exit__": pyLibMethod("_patch", "__exit__") { self, a -> __mkPatchExit(self) },
+  "start": pyLibMethod("_patch", "start") { self, a ->
+    val r = __mkPatchEnter(self)
+    __mkActive.add(self)
+    r
+  },
+  "stop": pyLibMethod("_patch", "stop") { self, a -> __mkStop(self) },
+  "copy": pyLibMethod("_patch", "copy") { self, a -> __mkCopyPatch(__mkPatchOf(self)) },
+  "__call__": pyLibMethod("_patch", "__call__") { self, a -> __mkPatchCall(self as PyObject, a.pos[0]) },
+  "decorate_callable": pyLibMethod("_patch", "decorate_callable") { self, a -> __mkDecorateCallable(self as PyObject, a.pos[0]) },
+  "decorate_class": pyLibMethod("_patch", "decorate_class") { self, a ->
+    val o = self as PyObject
+    __mkDecorateClass(a.pos[0], { -> __mkCopyPatch(__mkPatchOf(o)) })
+  },
+})
+
+// ---- patch, patch.object, patch.multiple, patch.stopall ----
+
+internal fun __mkGetterOf(path : string) : PyBuiltin => PyBuiltin("<lambda>", { args, kw -> __mkResolve(path) })
+
+internal lazy val __mkPatchFn : PyFunction = __mkFn("patch",
+  ["target", "new", "spec", "create", "spec_set", "autospec", "new_callable", "unsafe", "kwargs"], 7, { slots ->
+    val target = slots[0]
+    if (!(target is string) or !(target as string).contains(".")) {
+      throw pyTypeError("Need a valid target to patch. You supplied: ${pyRepr(target)}")
+    }
+    val parts = __mkTargetSplit(target as string)
+    val path = parts[0] as string
+    val getter = __mkGetterOf(path)
+    __mkMakePatch({ -> __mkResolve(path) }, getter, parts[1] as string, slots[1], slots[2], pyTruth(slots[3]), slots[4], slots[5], slots[6],
+                  slots[8] as PyDict, pyTruth(slots[7]))
+  }, [__mkDefault, null, false, null, null, null], 1, {"unsafe": false}, false, true)
+
+internal lazy val __mkPatchObjectFn : PyFunction = __mkFn("_patch_object",
+  ["target", "attribute", "new", "spec", "create", "spec_set", "autospec", "new_callable", "unsafe", "kwargs"], 8, { slots ->
+    val target = slots[0]
+    if (target is string) { throw pyTypeError("${pyRepr(target)} must be the actual object to be patched, not a str") }
+    val getter = PyBuiltin("<lambda>", { args, kw -> target })
+    __mkMakePatch({ -> target }, getter, pyStr(slots[1]), slots[2], slots[3], pyTruth(slots[4]), slots[5], slots[6], slots[7],
+                  slots[9] as PyDict, pyTruth(slots[8]))
+  }, [__mkDefault, null, false, null, null, null], 1, {"unsafe": false}, false, true)
+
+internal lazy val __mkPatchMultipleFn : PyFunction = __mkFn("_patch_multiple",
+  ["target", "spec", "create", "spec_set", "autospec", "new_callable", "unsafe", "kwargs"], 6, { slots ->
+    val target = slots[0]
+    var getter : () -> any? = { -> target }
+    var getterObj : any? = null
+    if (target is string) {
+      val path = target as string
+      getter = { -> __mkResolve(path) }
+      getterObj = __mkGetterOf(path)
+    } else {
+      getterObj = PyBuiltin("<lambda>", { args, kw -> target })
+    }
+    val values = slots[7] as PyDict
+    if (values.count == 0) { throw pyValueError("Must supply at least one keyword argument with patch.multiple") }
+    val keys = values.keyList()
+    var first : PyObject? = null
+    for k in keys {
+      val name = pyStr(k)
+      val o = __mkMakePatch(getter, getterObj, name, values.get(k, null), slots[1], pyTruth(slots[2]), slots[3], slots[4], slots[5],
+                            PyDict(), pyTruth(slots[6]))
+      val p = __mkPatchOf(o)
+      p.attributeName = name
+      o.setOwn("attribute_name", name)
+      if (first == null) { first = o } else { __mkPatchOf(first!!).additional.add(o) }
+    }
+    first
+  }, [null, false, null, null, null], 1, {"unsafe": false}, false, true)
+
+internal lazy val __mkStopAllFn : PyFunction = __mkFn("_patch_stopall", [], 0, { slots ->
+  while (__mkActive.isNotEmpty()) {
+    val o = __mkActive.removeLast()
+    if (o is PyObject and (o as PyObject).value is __MkPatchDict) { __mkDictExit(o) } else { __mkPatchExit(o) }
+  }
+  null
+})
+
+// ---- patch.dict ----
+
+internal class __MkPatchDict {
+  var inDict : any? = null
+  var values : any? = null
+  var clear = false
+  var original : any? = null
+  var started = false
+  var target : any? = null
+}
+
+internal fun __mkDictOf(x : any?) : __MkPatchDict {
+  if (x is PyObject and (x as PyObject).value is __MkPatchDict) { return (x as PyObject).value as __MkPatchDict }
+  throw pyTypeError("expected a _patch_dict object, not '${pyTypeName(x)}'")
+}
+
+internal fun __mkDictEnter(o : any?) : any? {
+  val p = __mkDictOf(o)
+  var d = p.inDict
+  if (d is string) { d = __mkResolve(d as string) }
+  p.target = d
+  var original : any? = null
+  try {
+    original = pyCallM0(d, "copy")
+  } catch (e : PyError) {
+    if (!e.exc.cls.isSubtype(pyAttributeErrorType)) { throw e }
+    val made = PyDict()
+    for k in pyIterable(d) { made.set(k, pyGetItem(d, k)) }
+    original = made
+  }
+  p.original = original
+  if (p.clear) { __mkClearDict(d) }
+  val values = p.values
+  try {
+    pyCallM1(d, "update", values)
+  } catch (e : PyError) {
+    if (!e.exc.cls.isSubtype(pyAttributeErrorType)) { throw e }
+    for k in pyIterable(values) { pySetItem(d, k, pyGetItem(values, k)) }
+  }
+  p.started = true
+  return d
+}
+
+internal fun __mkClearDict(d : any?) {
+  try {
+    pyCallM0(d, "clear")
+  } catch (e : PyError) {
+    if (!e.exc.cls.isSubtype(pyAttributeErrorType)) { throw e }
+    for k in pyIterable(d).toList() { pyDelItem(d, k) }
+  }
+}
+
+internal fun __mkDictExit(o : any?) : any? {
+  val p = __mkDictOf(o)
+  if (!p.started) { return false }
+  p.started = false
+  val d = p.target
+  __mkClearDict(d)
+  val original = p.original
+  try {
+    pyCallM1(d, "update", original)
+  } catch (e : PyError) {
+    if (!e.exc.cls.isSubtype(pyAttributeErrorType)) { throw e }
+    for k in pyIterable(original) { pySetItem(d, k, pyGetItem(original, k)) }
+  }
+  p.original = null
+  p.target = null
+  return false
+}
+
+internal fun __mkCopyDict(p : __MkPatchDict) : PyObject {
+  val o = PyObject(__mkPatchDictType)
+  val q = __MkPatchDict()
+  q.inDict = p.inDict
+  q.values = p.values
+  q.clear = p.clear
+  o.value = q
+  o.setOwn("in_dict", q.inDict)
+  o.setOwn("values", q.values)
+  o.setOwn("clear", q.clear)
+  return o
+}
+
+internal fun __mkDictDecorate(self : PyObject, func : any?) : any? {
+  if (func is PyType) { return __mkDecorateClass(func, { -> __mkCopyDict(__mkDictOf(self)) }) }
+  val async = __mkIsCoroutineFunction(func)
+  return __mkWrapper(func, async, { args, kwargs ->
+    if (async) {
+      pyNativeCoroutine(pyStr(pyGetAttrOr(func, "__qualname__", "patched")), { g ->
+        __mkDictEnter(self)
+        try {
+          pyAwait(g, __mkCallWith(func, args.items, kwargs))
+        } finally {
+          __mkDictExit(self)
+        }
+      })
+    } else {
+      __mkDictEnter(self)
+      try {
+        __mkCallWith(func, args.items, kwargs)
+      } finally {
+        __mkDictExit(self)
+      }
+    }
+  })
+}
+
+internal lazy val __mkPatchDictType : PyType = pyLibClass("_patch_dict", __mkModuleName, [pyObjectType], {
+  "__init__": __mkFn("_patch_dict.__init__", ["self", "in_dict", "values", "clear", "kwargs"], 4, { slots ->
+    val o = slots[0] as PyObject
+    val p = __MkPatchDict()
+    p.inDict = slots[1]
+    val values = pyCall1(pyDictType, slots[2])
+    val extra = slots[4] as PyDict
+    for k in extra.keyList() { pySetItem(values, k, extra.get(k, null)) }
+    p.values = values
+    p.clear = pyTruth(slots[3])
+    o.value = p
+    o.setOwn("in_dict", p.inDict)
+    o.setOwn("values", p.values)
+    o.setOwn("clear", p.clear)
+    null
+  }, [PyTuple([]), false], 0, null, false, true),
+  "__enter__": pyLibMethod("_patch_dict", "__enter__") { self, a -> __mkDictEnter(self) },
+  "__exit__": pyLibMethod("_patch_dict", "__exit__") { self, a -> __mkDictExit(self) },
+  "start": pyLibMethod("_patch_dict", "start") { self, a ->
+    val r = __mkDictEnter(self)
+    __mkActive.add(self)
+    r
+  },
+  "stop": pyLibMethod("_patch_dict", "stop") { self, a -> __mkStop(self) },
+  "copy": pyLibMethod("_patch_dict", "copy") { self, a -> __mkCopyDict(__mkDictOf(self)) },
+  "__call__": pyLibMethod("_patch_dict", "__call__") { self, a -> __mkDictDecorate(self as PyObject, a.pos[0]) },
+})
+
+// ---- mock_open ----
+
+internal val __mkFileSpec : view List<string> = ["_CHUNK_SIZE", "__class__", "__del__", "__delattr__", "__dict__", "__dir__", "__doc__",
+  "__enter__", "__eq__", "__exit__", "__format__", "__ge__", "__getattribute__", "__getstate__", "__gt__", "__hash__", "__init__",
+  "__init_subclass__", "__iter__", "__le__", "__lt__", "__module__", "__ne__", "__new__", "__next__", "__reduce__", "__reduce_ex__",
+  "__repr__", "__setattr__", "__setstate__", "__sizeof__", "__str__", "__subclasshook__", "_checkClosed", "_checkReadable",
+  "_checkSeekable", "_checkWritable", "_finalizing", "buffer", "close", "closed", "detach", "encoding", "errors", "fileno", "flush",
+  "getbuffer", "getvalue", "isatty", "line_buffering", "name", "newlines", "read", "read1", "readable", "readinto", "readinto1",
+  "readline", "readlines", "reconfigure", "seek", "seekable", "tell", "truncate", "writable", "write", "write_through", "writelines"]
+
+internal val __mkOpenSpec : view List<string> = ["__call__", "__class__", "__delattr__", "__dir__", "__doc__", "__eq__", "__format__",
+  "__ge__", "__getattribute__", "__getstate__", "__gt__", "__hash__", "__init__", "__init_subclass__", "__le__", "__lt__", "__module__",
+  "__name__", "__ne__", "__new__", "__qualname__", "__reduce__", "__reduce_ex__", "__repr__", "__self__", "__setattr__", "__sizeof__",
+  "__str__", "__subclasshook__", "__text_signature__"]
+
+// The return value set on one of the handle's methods (other than None), or null.
+internal fun __mkOwnReturn(handle : any?, method : string) : any? {
+  val inner = __mkInner(pyGetAttr(handle, method))
+  if (inner == null) { return null }
+  val rv = __mkS(inner!!).returnValue
+  return rv === __mkDefault ? null : rv
+}
+
+internal fun __mkMockOpen(given : any?, readData : any?) : any? {
+  val io = pyImport("io", 0, pyNoModule)
+  val isBytes = pyIsInstance(readData, pyBytesType) or pyTypeName(readData) == "bytearray"
+  val maker = pyGetAttr(io, isBytes ? "BytesIO" : "StringIO")
+  val data : List<any?> = [pyCall1(maker, readData)]
+  val empty = isBytes ? pyCall0(pyBytesType) : ""
+  var mock = given
+  if (mock == null) { mock = __mkNew(__mkMagicType, ["name", "spec"], ["open", __mkStrList(__mkOpenSpec)]) }
+  val handle = __mkNew(__mkMagicType, ["spec"], [__mkStrList(__mkFileSpec)])
+  pySetAttr(pyGetAttr(handle, "__enter__"), "return_value", handle)
+  for n in ["write", "read", "readline", "readlines"] { pySetAttr(pyGetAttr(handle, n), "return_value", null) }
+  pySetAttr(pyGetAttr(handle, "read"), "side_effect", PyBuiltin("read", { args, kw ->
+    val own = __mkOwnReturn(handle, "read")
+    if (own != null) { own } else { pyCallV(pyGetAttr(data[0], "read"), args, kw) }
+  }))
+  pySetAttr(pyGetAttr(handle, "readline"), "side_effect", PyBuiltin("readline", { args, kw ->
+    val own = __mkOwnReturn(handle, "readline")
+    if (own != null) { own } else { pyCallM0(data[0], "readline") }
+  }))
+  pySetAttr(pyGetAttr(handle, "readlines"), "side_effect", PyBuiltin("readlines", { args, kw ->
+    val own = __mkOwnReturn(handle, "readlines")
+    if (own != null) { own } else { pyCallM0(data[0], "readlines") }
+  }))
+  pySetAttr(pyGetAttr(handle, "__iter__"), "side_effect", PyBuiltin("__iter__", { args, kw ->
+    val own = __mkOwnReturn(handle, "readline")
+    if (own != null) { pyIter(pyNewList([own])) } else { pyIter(pyNewList(pyIterable(data[0]).toList())) }
+  }))
+  pySetAttr(pyGetAttr(handle, "__next__"), "side_effect", PyBuiltin("__next__", { args, kw ->
+    val own = __mkOwnReturn(handle, "readline")
+    if (own != null) { own } else {
+      val line = pyCallM0(data[0], "readline")
+      if (!pyTruth(line)) { throw pyStopIteration(null) }
+      line
+    }
+  }))
+  pySetAttr(pyGetAttr(handle, "__exit__"), "side_effect", PyBuiltin("__exit__", { args, kw ->
+    pyCallM0(handle, "close")
+    __mkDefault
+  }))
+  pySetAttr(mock, "side_effect", PyBuiltin("reset_data", { args, kw ->
+    data[0] = pyCall1(maker, readData)
+    __mkDefault
+  }))
+  pySetAttr(mock, "return_value", handle)
+  return mock
+}
+
+internal lazy val __mkMockOpenFn : PyFunction = __mkFn("mock_open", ["mock", "read_data"], 2, { slots ->
+  __mkMockOpen(slots[0], slots[1])
+}, [null, ""])
+
+// The patch family and mock_open, as unittest.mock's names.
+internal fun __mkPatchMembers(m : Map<string, any?>) {
+  val p = __mkPatchFn
+  if (p.attrs == null) { p.attrs = PyDict() }
+  val a = p.attrs!!
+  a.setStr("object", __mkPatchObjectFn)
+  a.setStr("dict", __mkPatchDictType)
+  a.setStr("multiple", __mkPatchMultipleFn)
+  a.setStr("stopall", __mkStopAllFn)
+  a.setStr("TEST_PREFIX", "test")
+  m["patch"] = p
+  m["mock_open"] = __mkMockOpenFn
+  m["_patch"] = __mkPatchType
+  m["_patch_dict"] = __mkPatchDictType
+}
+
+internal fun __mkStrList(names : view List<string>) : List<any?> {
+  val out : List<any?> = []
+  for n in names { out.add(n) }
+  return out
+}

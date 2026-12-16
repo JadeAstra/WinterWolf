@@ -618,11 +618,37 @@ internal fun __pyBytesFind(b : Bytes, sub : Bytes, from : int) : int {
 
 // ---- with ----
 
+// A class as CPython's messages name it (%T): with its module, unless builtins or __main__.
+internal fun __pyTypeFullName(t : PyType) : string {
+  val m = t.dict["__module__", default = pyUnbound]
+  val module = m is string ? m as string : t.module
+  return module == "builtins" or module == "__main__" ? t.qualname : "$module.${t.qualname}"
+}
+
+internal fun __pyHas(t : PyType, name : string) : bool {
+  val f = t.lookup(name)
+  return f !== pyUnbound and f != null
+}
+
+// The TypeError of a with (or an async with) whose object misses `missed`, with a hint where the
+// object is a context manager of the other kind.
+internal fun __pyCtxError(t : PyType, isAsync : bool, missed : string?) : PyError {
+  val kind = isAsync ? "asynchronous context manager protocol" : "context manager protocol"
+  var text = "'${__pyTypeFullName(t)}' object does not support the $kind"
+  if (missed != null) { text += " (missed $missed method)" }
+  if (isAsync and __pyHas(t, "__enter__") and __pyHas(t, "__exit__")) {
+    text += " but it supports the context manager protocol. Did you mean to use 'with'?"
+  } else if (!isAsync and __pyHas(t, "__aenter__") and __pyHas(t, "__aexit__")) {
+    text += " but it supports the asynchronous context manager protocol. Did you mean to use 'async with'?"
+  }
+  return pyTypeError(text)
+}
+
 fun pyCtxEnter(m : any?) : any? {
   val t = pyTypeOf(m)
   val enter = t.lookup("__enter__")
   if (enter === pyUnbound or enter == null) {
-    throw pyTypeError("'${t.name}' object does not support the context manager protocol")
+    throw __pyCtxError(t, false, null)
   }
   return __pyCall1Special(enter, m)
 }
@@ -631,11 +657,11 @@ fun pyCtxExit(m : any?) : any? {
   val t = pyTypeOf(m)
   val exit = t.lookup("__exit__")
   if (exit === pyUnbound or exit == null) {
-    throw pyTypeError("'${t.name}' object does not support the context manager protocol (missed __exit__ method)")
+    throw __pyCtxError(t, false, "__exit__")
   }
   val enter = t.lookup("__enter__")
   if (enter === pyUnbound or enter == null) {
-    throw pyTypeError("'${t.name}' object does not support the context manager protocol (missed __enter__ method)")
+    throw __pyCtxError(t, false, "__enter__")
   }
   return pyBindDescriptor(exit, m, t)
 }

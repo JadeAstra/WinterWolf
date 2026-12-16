@@ -1,0 +1,161 @@
+// unittest's IsolatedAsyncioTestCase for Snippy programs, written from the Library Reference's
+// "unittest" and CPython 3.14's answers to programs that use it: each test run on an event loop
+// of its own, made as the run starts and closed as it ends (what is still running then
+// cancelled); setUp, then asyncSetUp on the loop, the test (awaited where it is a coroutine
+// function), asyncTearDown, tearDown, then the cleanups, last added first, each awaited where it
+// is async (addAsyncCleanup, enterAsyncContext). Not here: contextvars (Snippy has none, so
+// setUp's context is not carried into the test) and loop_factory (Snippy has one kind of loop).
+
+internal val __unAsyncOwner = "IsolatedAsyncioTestCase"
+
+// Whether `f` is an async def, a method of one or an AsyncMock, or says it is one (its
+// __code__.co_flags has CO_COROUTINE).
+internal fun __unIsCoroutineFunction(f : any?) : bool {
+  if (pyIsCoroutineFunction(f)) { return true }
+  val g = f is PyMethod ? (f as PyMethod).function : f
+  if (g is PyFunction or !(g is PyObject)) { return false }
+  val code = pyGetAttrOr(g, "__code__", null)
+  if (code == null) { return false }
+  val flags = pyGetAttrOr(code, "co_flags", 0)
+  return flags is int and ((flags as int) & 128) != 0
+}
+
+internal fun __unIsCoroutine(x : any?) : bool => x is PyGenerator and (x as PyGenerator).kind == 1
+
+// `coro` run to its end on the case's loop: what it gives, or what it raises raised here.
+internal fun __unRunOnLoop(self : any?, coro : any?) : any? {
+  val loop = __unCaseOf(self).loop
+  if (loop == null) { throw pyRaise(__unBare(pyAssertionErrorType, "")) }
+  if (!__unIsCoroutine(coro)) { throw pyValueError("a coroutine was expected, got ${pyRepr(coro)}") }
+  if (__pyLoop != null) { throw pyRuntimeError("Runner.run() cannot be called from a running event loop") }
+  __pyLoop = loop
+  try {
+    val task = loop!!.createTask(coro, null)
+    loop!!.runUntilComplete(task)
+    return task.outcome()
+  } finally {
+    __pyLoop = null
+  }
+}
+
+// `f` called; what it gives run on the loop where it is a coroutine function.
+internal fun __unMaybeAsync(self : any?, f : any?, args : view List<any?>, kwargs : PyDict?) : any? {
+  val made = __UnCall(f, args, kwargs).call()
+  if (__unIsCoroutineFunction(f)) {
+    return __unRunOnLoop(self, made)
+  }
+  return made
+}
+
+// The case run with a loop of its own, closed afterwards: the tasks still running cancelled and
+// given rounds of the loop to end.
+internal fun __unWithLoop(self : any?, body : () -> any?) : any? {
+  val state = __unCaseOf(self)
+  val had = state.loop
+  val loop = PyLoop()
+  state.loop = loop
+  val current = pyCurrentLoop
+  pyCurrentLoop = loop
+  try {
+    return body()
+  } finally {
+    state.loop = had
+    pyCurrentLoop = current
+    val outer = __pyLoop
+    __pyLoop = loop
+    loop.running = true
+    try {
+      val left = loop.live.values.toList().filter { !it.done() }
+      for t in left { t.cancel(null) }
+      var rounds = 0
+      while (left.any { !it.done() } and rounds < 100) {
+        loop.runOnce()
+        rounds += 1
+      }
+    } finally {
+      loop.running = false
+      __pyLoop = outer
+    }
+  }
+}
+
+internal fun __unAsyncM(name : string, names : view List<string>, required : int, defaults : view List<any?>, body : (any?, List<any?>) -> any?) : PyBuiltin {
+  val p = __unP(__unAsyncOwner, name, names, required, defaults)
+  return pyLibMethod(__unAsyncOwner, name) { self, a -> body(self, __unBind(a, p)) }
+}
+
+// asyncSetUp and asyncTearDown as the class has them: async functions that do nothing.
+internal fun __unDoNothingAsync(name : string) : PyFunction =>
+  PyFunction1({ self -> pyNativeCoroutine("$__unAsyncOwner.$name", { g -> null }) },
+              PySpec(name, "$__unAsyncOwner.$name", "unittest.async_case", ["self"], 0, 1, 0, false, false, 0, 2), null, null)
+
+// `f` called and run on the loop: an async function, else the failure CPython gives.
+internal fun __unCallAsync(self : any?, f : any?) : any? {
+  if (!__unIsCoroutineFunction(f)) { throw pyRaise(__unBare(pyAssertionErrorType, "${pyRepr(f)} is not an async function")) }
+  return __unRunOnLoop(self, pyCall0(f))
+}
+
+// enterAsyncContext's coroutine: `cm` entered (awaited), its __aexit__ added as an async cleanup.
+internal fun __unEnterAsyncContext(self : any?, cm : any?) : any? => pyNativeCoroutine("$__unAsyncOwner.enterAsyncContext", { g ->
+  val cls = pyTypeOf(cm)
+  val enter = cls.lookup("__aenter__")
+  val exit = cls.lookup("__aexit__")
+  if (enter === pyUnbound or exit === pyUnbound) {
+    var text = "'${cls.module}.${cls.qualname}' object does not support the asynchronous context manager protocol"
+    if (cls.lookup("__enter__") !== pyUnbound and cls.lookup("__exit__") !== pyUnbound) {
+      text += " but it supports the context manager protocol. Did you mean to use enterContext()?"
+    }
+    val e = __unBare(pyTypeErrorType, text)
+    e.suppressContext = true
+    throw pyRaise(e)
+  }
+  val entered = pyAwait(g, pyCall1(enter, cm))
+  pyCallV(pyGetAttr(self, "addAsyncCleanup"), [exit, cm, null, null, null], null)
+  entered
+})
+
+internal lazy val __unAsyncCaseType : PyType = pyLibClass(__unAsyncOwner, "unittest.async_case", [__unCaseType], {
+  "loop_factory": null,
+  "asyncSetUp": __unDoNothingAsync("asyncSetUp"),
+  "asyncTearDown": __unDoNothingAsync("asyncTearDown"),
+  "addAsyncCleanup": pyLibMethod(__unAsyncOwner, "addAsyncCleanup") { self, a ->
+    if (a.pos.isEmpty()) { throw pyTypeError("$__unAsyncOwner.addAsyncCleanup() missing 1 required positional argument: 'func'") }
+    val args : List<any?> = a.pos.toList()
+    val names : List<string> = []
+    for (k, v) in a.kw {
+      args.add(v)
+      names.add(k)
+    }
+    pyCallV(pyGetAttr(self, "addCleanup"), args, names.isEmpty() ? null : names)
+    null
+  },
+  "enterAsyncContext": __unAsyncM("enterAsyncContext", ["cm"], 1, []) { self, v -> __unEnterAsyncContext(self, v[0]) },
+  "_callSetUp": __unAsyncM("_callSetUp", [], 0, []) { self, v ->
+    pyCallM0(self, "setUp")
+    __unCallAsync(self, pyGetAttr(self, "asyncSetUp"))
+    null
+  },
+  "_callTestMethod": __unAsyncM("_callTestMethod", ["method"], 1, []) { self, v ->
+    val gave = __unMaybeAsync(self, v[0], [], null)
+    if (gave != null) {
+      val text = "It is deprecated to return a value that is not None from a test case (${pyStr(v[0])} returned ${pyRepr(pyTypeOf(gave).name)})"
+      // (A tuple of the text, as CPython's warning is given it.)
+      pyCallV(pyGetAttr(__unModule("warnings"), "warn"), [PyTuple([text]), pyDeprecationWarningType, 4], null)
+    }
+    null
+  },
+  "_callTearDown": __unAsyncM("_callTearDown", [], 0, []) { self, v ->
+    __unCallAsync(self, pyGetAttr(self, "asyncTearDown"))
+    pyCallM0(self, "tearDown")
+    null
+  },
+  "_callCleanup": pyLibMethod(__unAsyncOwner, "_callCleanup") { self, a ->
+    if (a.pos.isEmpty()) { throw pyTypeError("$__unAsyncOwner._callCleanup() missing 1 required positional argument: 'function'") }
+    __unMaybeAsync(self, a.pos[0], a.pos[1..].toList(), a.kw.isEmpty() ? null : __unKwDict(a))
+  },
+  "run": __unAsyncM("run", ["result"], 0, [null]) { self, v -> __unWithLoop(self) { __unRunCase(self, v[0]) } },
+  "debug": __unAsyncM("debug", [], 0, []) { self, v ->
+    __unWithLoop(self) { __unDebugCase(self) }
+    null
+  },
+})

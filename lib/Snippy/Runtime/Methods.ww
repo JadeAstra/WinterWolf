@@ -61,11 +61,18 @@ fun pyInitRuntime() {
   fill(pyObjectType, __pyCommonDunders())
   pyObjectType.laterSet("__init__", __pyObjectInit)
   pyObjectType.laterSet("__new__", __pyObjectNew)
-  pyObjectType.laterSet("__init_subclass__", PyClassMethod(PyBuiltin("__init_subclass__", { a, k -> null })))
+  pyObjectType.laterSet("__init_subclass__", PyClassMethod(PyBuiltin("__init_subclass__", { a, k ->
+    if (k != null and k!!.isNotEmpty()) { throw pyTypeError("${(a[0] as PyType).name}.__init_subclass__() takes no keyword arguments") }
+    null
+  })))
   pyObjectType.laterSet("__subclasshook__", PyClassMethod(PyBuiltin("__subclasshook__", { a, k -> pyNotImplemented })))
   pyObjectType.laterSet("__doc__", "The base class of the class hierarchy.")
   __pyObjectInit.owner = "object"
-  for t in [pyIntType, pyFloatType, pyComplexType] { fill(t, __pyNumberDunders()) }
+  for t in [pyIntType, pyFloatType] { fill(t, __pyNumberDunders()) }
+  // complex has no floor division, remainder, rounding or conversion to int or float.
+  val notComplex = ["__floordiv__", "__rfloordiv__", "__mod__", "__rmod__", "__divmod__", "__rdivmod__", "__int__", "__float__",
+                    "__round__", "__trunc__", "__floor__", "__ceil__"]
+  fill(pyComplexType, __pyNumberDunders().filter { it !in notComplex }.toList())
   // The special methods CPython's immutable builtins list as their own (int.__dict__ has
   // __hash__ and __eq__), so that a class mixing one in finds them before a later base's: an
   // IntEnum's hash is its int's, not Enum's.
@@ -145,7 +152,8 @@ fun pyInitRuntime() {
       val bases = a[2]
       val kwN = k ?: []
       val nPos = a.size - kwN.size
-      pyNewClass(meta, a[1] as string, bases is PyTuple ? (bases as PyTuple).items : [], pyAsDict(a[3])!!, kwN, a[nPos..])
+      val ns = pyTypeNewChecked(a[1], bases, a[3])
+      pyNewClass(meta, a[1] as string, (bases as PyTuple).items, ns, kwN, a[nPos..])
     }
   })))
   pyTypeType.laterSet("__prepare__", PyClassMethod(PyBuiltin("__prepare__", { a, k -> pyNewDict() })))
@@ -275,7 +283,13 @@ internal fun __pyBuiltinMethodCall(self : any?, name : string, args : List<any?>
     is int, is bool, is BigInt -> __pyIntMethod(self, name, a)
     is float -> __pyFloatMethod(self as float, name, a)
     is Complex -> {
-      if (name == "conjugate") { Complex((self as Complex).re, -(self as Complex).im) } else { __pyCommonMethod(self, name, a) }
+      val z = self as Complex
+      when (name) {
+        "conjugate" -> Complex(z.re, -z.im)
+        "__complex__" -> z
+        "__getnewargs__" -> PyTuple([z.re, z.im])
+        else -> __pyCommonMethod(self, name, a)
+      }
     }
     is PyGenerator -> __pyGenMethod(self as PyGenerator, name, a)
     is PyIterator -> {
@@ -306,16 +320,7 @@ internal fun __pyBuiltinMethodCall(self : any?, name : string, args : List<any?>
     }
     is PySlice -> {
       when (name) {
-        "indices" -> {
-          val n = pyIndexValue(a.pos[0])
-          if (pyBig(n) < BigInt.of(0)) { throw pyValueError("length should not be negative") }
-          if (n is BigInt) {
-            PyTuple(pyBigSliceIndices(self as PySlice, n as BigInt).map { pyNorm(it) })
-          } else {
-            val ix = pySliceIndices(self as PySlice, n as int)
-            PyTuple([ix[0], ix[1], ix[2]])
-          }
-        }
+        "indices" -> pySliceIndicesMethod(self as PySlice, a.pos)
         else -> __pyCommonMethod(self, name, a)
       }
     }
@@ -340,8 +345,8 @@ internal fun __pyBuiltinMethodCall(self : any?, name : string, args : List<any?>
       when (name) {
         "mro" -> pyListOfAny((self as PyType).mro)
         "__subclasses__" -> pyTypeSubclasses(self as PyType)
-        "__instancecheck__" -> pyIsInstance(a.pos[0], self)
-        "__subclasscheck__" -> pyIsSubclass(a.pos[0], self)
+        "__instancecheck__" -> pyIsInstancePlain(a.pos[0], self as PyType)
+        "__subclasscheck__" -> pyIsSubclassPlain(a.pos[0], self as PyType)
         "__call__" -> pyTypeCall(self as PyType, args, kw)
         else -> __pyCommonMethod(self, name, a)
       }
@@ -1295,7 +1300,7 @@ internal fun __pyGenMethod(g : PyGenerator, name : string, a : view PyArgs) : an
     "__aiter__" -> g
     "__anext__" -> PyANextAwaitable(g, null, null)
     "asend" -> PyANextAwaitable(g, p[0], null)
-    "athrow" -> PyANextAwaitable(g, null, pyExceptionOf(p[0]))
+    "athrow" -> PyANextAwaitable(g, null, pyThrowArgs(p))
     "aclose" -> {
       pyNativeCoroutine("aclose", { gen ->
         if (g.state == 1) {
@@ -1310,16 +1315,7 @@ internal fun __pyGenMethod(g : PyGenerator, name : string, a : view PyArgs) : an
         null
       })
     }
-    "throw" -> {
-      var e : PyExc = pyNewException(pyTypeErrorType, [])
-      val first = p[0]
-      if (first is PyType) {
-        e = p.size > 1 and p[1] is PyExc ? p[1] as PyExc : pyExceptionOf(p.size > 1 and p[1] != null ? pyCall1(first, p[1]) : first)
-      } else {
-        e = pyExceptionOf(first)
-      }
-      g.throwInto(e)
-    }
+    "throw" -> g.throwInto(pyThrowArgs(p))
     "close" -> { g.close(); null }
     else -> __pyCommonMethod(g, name, a)
   }

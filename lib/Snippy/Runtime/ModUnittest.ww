@@ -13,8 +13,11 @@
 // fixtures) is kept here in WinterWolf objects beside the Snippy ones; the attributes programs
 // read (_testMethodName, _testMethodDoc, a suite's _tests, a class's tearDown_exceptions) are kept.
 // A report's traceback starts at the test's own code, as CPython's does once it has left out
-// unittest's frames. Not here: discover (and `python -m unittest discover`),
-// IsolatedAsyncioTestCase, unittest.mock, Ctrl-C handling (installHandler does nothing), the
+// unittest's frames. Test discovery (TestLoader.discover, and main's `discover` and its run with no
+// module): the test files found are compiled and run as they are imported (pyFileImporter), which
+// needs ww's compiler, kept where a file that imports unittest names `discover`.
+// IsolatedAsyncioTestCase is in ModUnittestAsync.ww, unittest.mock in ModUnittestMock*.ww. Not
+// here: `-m unittest` (Snippy has no -m), Ctrl-C handling (installHandler does nothing), the
 // locals in tracebacks (--locals), colours in tracebacks.
 
 // ---- Small helpers ----
@@ -230,6 +233,7 @@ internal class __UnCase {
   var tearDownFunc : any? = null
   var description : any? = null
   var message : any? = pyUnbound    // a subtest's message; pyUnbound where it was given none
+  var loop : PyLoop? = null         // an IsolatedAsyncioTestCase's event loop, while it runs
 }
 
 // A test being run: its result, whether the part under way went well, whether a failure is
@@ -505,12 +509,12 @@ internal fun __unRunCase(self : any?, given : any?) : any? {
     state.run = run
     try {
       val started = __unNow()
-      __unPart(run, self) { pyCallM0(self, "setUp") }
+      __unPart(run, self) { __unCallSetUp(self) }
       if (run.success) {
         run.expecting = expecting
-        __unPart(run, self) { __unCallTest(method) }
+        __unPart(run, self) { __unCallTestMethod(self, method) }
         run.expecting = false
-        __unPart(run, self) { pyCallM0(self, "tearDown") }
+        __unPart(run, self) { __unCallTearDown(self) }
       }
       pyCallM0(self, "doCleanups")
       __unAddDuration(result, self, __unNow() - started)
@@ -535,12 +539,48 @@ internal fun __unRunCase(self : any?, given : any?) : any? {
   }
 }
 
+// The parts of a run a subclass may change (IsolatedAsyncioTestCase does): _callSetUp,
+// _callTestMethod, _callTearDown and _callCleanup, each called where the class has its own, else
+// done here at once.
+internal lazy val __unCallSetUpM : PyBuiltin = pyLibMethod("TestCase", "_callSetUp") { self, a -> pyCallM0(self, "setUp"); null }
+internal lazy val __unCallTestMethodM : PyBuiltin = pyLibMethod("TestCase", "_callTestMethod") { self, a -> __unCallTest(a.pos[0]); null }
+internal lazy val __unCallTearDownM : PyBuiltin = pyLibMethod("TestCase", "_callTearDown") { self, a -> pyCallM0(self, "tearDown"); null }
+internal lazy val __unCallCleanupM : PyBuiltin = pyLibMethod("TestCase", "_callCleanup") { self, a ->
+  if (a.pos.isEmpty()) { throw pyTypeError("TestCase._callCleanup() missing 1 required positional argument: 'function'") }
+  __UnCall(a.pos[0], a.pos[1..].toList(), a.kw.isEmpty() ? null : __unKwDict(a)).call()
+}
+
+internal fun __unOwnHook(self : any?, name : string, base : PyBuiltin) : bool => pyTypeOf(self).lookup(name) !== base
+
+internal fun __unCallSetUp(self : any?) {
+  if (__unOwnHook(self, "_callSetUp", __unCallSetUpM)) { pyCallM0(self, "_callSetUp") } else { pyCallM0(self, "setUp") }
+}
+
+internal fun __unCallTestMethod(self : any?, method : any?) {
+  if (__unOwnHook(self, "_callTestMethod", __unCallTestMethodM)) { pyCallM1(self, "_callTestMethod", method) } else { __unCallTest(method) }
+}
+
+internal fun __unCallTearDown(self : any?) {
+  if (__unOwnHook(self, "_callTearDown", __unCallTearDownM)) { pyCallM0(self, "_callTearDown") } else { pyCallM0(self, "tearDown") }
+}
+
+internal fun __unCallCleanup(self : any?, c : __UnCall) {
+  if (!__unOwnHook(self, "_callCleanup", __unCallCleanupM)) {
+    c.call()
+    return
+  }
+  val kw = c.kwargs
+  val args : List<any?> = [c.function]
+  args.addAll(c.args)
+  if (kw == null or kw!!.count == 0) { pyCallV(pyGetAttr(self, "_callCleanup"), args, null) } else { pyCallEx(pyGetAttr(self, "_callCleanup"), args, [null, kw]) }
+}
+
 internal fun __unDoCleanups(self : any?) : bool {
   val state = __unCaseOf(self)
   val run = state.run ?: __UnRun(null)
   while (state.cleanups.isNotEmpty()) {
     val c = state.cleanups.removeLast()
-    __unPart(run, self) { c.call() }
+    __unPart(run, self) { __unCallCleanup(self, c) }
   }
   return run.success
 }
@@ -548,11 +588,11 @@ internal fun __unDoCleanups(self : any?) : bool {
 internal fun __unDebugCase(self : any?) {
   val method = __unTestMethod(self)
   if (__unIsSkipped(self, method)) { throw pyRaise(pyCall1(__unSkipTestType, __unSkipReason(self, method))) }
-  pyCallM0(self, "setUp")
-  __unCallTest(method)
-  pyCallM0(self, "tearDown")
+  __unCallSetUp(self)
+  __unCallTestMethod(self, method)
+  __unCallTearDown(self)
   val state = __unCaseOf(self)
-  while (state.cleanups.isNotEmpty()) { state.cleanups.removeLast().call() }
+  while (state.cleanups.isNotEmpty()) { __unCallCleanup(self, state.cleanups.removeLast()) }
 }
 
 // `cm` entered, its __exit__ given to `addCleanup` to be called later: what __enter__ gave.
@@ -1461,6 +1501,10 @@ internal fun __unCaseMembers() : Map<string, any?> {
   m["countTestCases"] = __unM("countTestCases", [], 0, []) { self, v -> 1 }
   m["defaultTestResult"] = __unM("defaultTestResult", [], 0, []) { self, v -> pyCall0(__unResultType) }
   m["setUp"] = __unM("setUp", [], 0, []) { self, v -> null }
+  m["_callSetUp"] = __unCallSetUpM
+  m["_callTestMethod"] = __unCallTestMethodM
+  m["_callTearDown"] = __unCallTearDownM
+  m["_callCleanup"] = __unCallCleanupM
   m["tearDown"] = __unM("tearDown", [], 0, []) { self, v -> null }
   m["setUpClass"] = pyLibClassMethod("TestCase", "setUpClass") { cls, a -> null }
   m["tearDownClass"] = pyLibClassMethod("TestCase", "tearDownClass") { cls, a -> null }
@@ -2063,7 +2107,8 @@ internal lazy val __unFailedTestType : PyType = pyLibClass("_FailedTest", "unitt
   "__getattr__": pyLibMethod("_FailedTest", "__getattr__") { self, a ->
     val name = a.pos[0]
     if (!pyEqB(name, pyGetAttr(self, "_testMethodName"))) {
-      throw pyAttributeError("'_FailedTest' object has no attribute '${pyStr(name)}'", self, pyStr(name))
+      // (What CPython's gives: its own __getattr__ asks super() for one, which object has not.)
+      throw pyAttributeError("'super' object has no attribute '__getattr__'", self, "__getattr__")
     }
     val e = __unCaseOf(self).testFunc as PyExc
     PyBuiltin("testFailure", { args, kw ->
@@ -2202,6 +2247,260 @@ internal fun __unLoadFromName(self : any?, name : string, given : any?) : any? {
   throw pyTypeError("don't know how to make test from: ${pyStr(obj)}")
 }
 
+// ---- Test discovery ----
+
+internal fun __unOsPath() : any? => pyGetAttr(__unModule("os"), "path")
+internal fun __unPath1(name : string, x : any?) : any? => pyCallM1(__unOsPath(), name, x)
+internal fun __unJoin(a : any?, b : any?) : string => pyStr(pyCallM2(__unOsPath(), "join", a, b))
+internal fun __unIsDir(p : any?) : bool => pyTruth(__unPath1("isdir", p))
+internal fun __unIsFile(p : any?) : bool => pyTruth(__unPath1("isfile", p))
+internal fun __unAbs(p : any?) : string => pyStr(__unPath1("abspath", p))
+
+// Whether each dotted part of `name` is an identifier: a name a file can be imported by.
+internal fun __unImportableName(name : string) : bool {
+  for part in name.split(".") {
+    if (part.isEmpty() or part[0].isDigit()) { return false }
+    for c in part { if (!(c.isLetterOrDigit() or c == '_')) { return false } }
+  }
+  return true
+}
+
+// A module the translator did not see, as unittest's discovery imports one: `name.py`, or the
+// package `name/__init__.py`, in a folder of sys.path (or of its package's __path__), compiled and
+// run in a module of its own, put in sys.modules first and taken out again where it fails. Null
+// where there is no such file.
+internal fun __unFindModule(name : string) : PyModule? {
+  if (!__unImportableName(name)) { return null }
+  val dot = name.lastIndexOf(".")
+  var dirs : List<any?> = []
+  if (dot > 0) {
+    val path = pyGetAttrOr(pyImport(name[..<dot], 0, pyNoModule), "__path__", null)
+    if (path == null) { return null }
+    dirs = pyIterable(path).toList()
+  } else {
+    dirs = pyIterable(pyGetAttr(__unSys(), "path")).toList()
+  }
+  val last = name[(dot + 1)..]
+  for d in dirs {
+    if (!(d is string)) { continue }
+    val folder = __unJoin(d, last)
+    val init = __unJoin(folder, "__init__.py")
+    if (__unIsFile(init)) { return __unRunFile(name, init, folder) }
+    val file = __unJoin(d, last + ".py")
+    if (__unIsFile(file)) { return __unRunFile(name, file, null) }
+  }
+  return null
+}
+
+internal fun __unRunFile(name : string, file : string, folder : string?) : PyModule {
+  var text = ""
+  try {
+    text = FilePath(file).readText().replace("\r\n", "\n")
+  } catch (e : IOException) {
+    throw pyError(pyOSErrorType, e.message ?: file)
+  }
+  val m = PyModule(name, file, [], { i : int -> pyUnbound }, { i : int, v : any? -> }, null)
+  m.ran = true
+  val dot = name.lastIndexOf(".")
+  m.extra["__name__"] = name
+  m.extra["__doc__"] = null
+  m.extra["__package__"] = folder != null ? name : (dot > 0 ? name[..<dot] : "")
+  m.extra["__file__"] = file
+  if (folder != null) { m.extra["__path__"] = pyNewList([folder]) }
+  pyKnownFiles[__pyFileName(file)] = file
+  pyModules.set(name, m)
+  m.running = true
+  try {
+    pyCompileText(text, file, "exec").run!!(m, m)
+  } catch (t : Throwable) {
+    pyModules.remove(name)
+    throw t
+  } finally {
+    m.running = false
+  }
+  if (dot > 0) {
+    val parent = pyModules.get(name[..<dot], null)
+    if (parent is PyModule) { (parent as PyModule).set(name[(dot + 1)..], m) }
+  }
+  return m
+}
+
+// A file name discovery imports: a name of letters, digits and underscores, not starting with a
+// digit, ending ".py" in any case.
+internal fun __unValidModuleFile(base : string) : bool {
+  if (base.size < 4 or base[(base.size - 3)..].lower() != ".py") { return false }
+  val stem = base[..<(base.size - 3)]
+  if (stem.isEmpty() or stem[0].isDigit()) { return false }
+  for c in stem { if (!(c.isLetterOrDigit() or c == '_')) { return false } }
+  return true
+}
+
+// The dotted name of a file or folder under the loader's top-level folder ("." for that folder).
+internal fun __unNameFromPath(self : any?, path : string) : string {
+  val top = pyGetAttr(self, "_top_level_dir")
+  if (pyEqB(path, top)) { return "." }
+  val stem = pyGetItem(__unPath1("splitext", __unPath1("normpath", path)), 0)
+  val rel = pyStr(pyCallM2(__unOsPath(), "relpath", stem, top))
+  if (pyTruth(__unPath1("isabs", rel)) or rel.startsWith("..")) { throw pyRaise(__unBare(pyAssertionErrorType, "Path must be within the project")) }
+  return rel.replace(pyStr(pyGetAttr(__unModule("os"), "sep")), ".")
+}
+
+// A suite of one test, named `name`, that is skipped for `e`'s reason: a module that raised
+// SkipTest as it was imported.
+internal fun __unSkippedModule(self : any?, name : string, e : PyExc) : any? {
+  val skipped = PyFunction1({ s -> null }, __unSpec("testSkipped", "_make_skipped_test.<locals>.testSkipped", ["self"], false), null, null)
+  pySetAttr(skipped, "__unittest_skip__", true)
+  pySetAttr(skipped, "__unittest_skip_why__", pyStr(e))
+  val members : Map<string, any?> = {:}
+  members[name] = skipped
+  val cls = pyLibClass("ModuleSkipped", "unittest.loader", [__unCaseType], members)
+  return pyCall1(pyGetAttr(self, "suiteClass"), PyTuple([pyCall1(cls, name)]))
+}
+
+// The module `name` imported for discovery; a suite standing for it where that failed (a test
+// that fails with the import's error, or one skipped where it raised SkipTest).
+internal fun __unDiscoveryImport(self : any?, name : string) : List<any?> {
+  try {
+    pyCall1(pyBuiltin("__import__"), name)
+    return [pyGetItem(pyGetAttr(__unSys(), "modules"), name), null]
+  } catch (t : Throwable) {
+    val e = __unCatch(t)
+    if (e.cls.isSubtype(__unSkipTestType)) { return [null, __unSkippedModule(self, name, e)] }
+    val message = "Failed to import test module: $name\n" + __unFormatted(e)
+    val imported = __unBare(pyImportErrorType, message)
+    __unThrow(imported)
+    __unSettle(imported, [])
+    return [null, __unFailedTest(self, name, imported, message)]
+  }
+}
+
+internal fun __unStem(path : any?) : string => pyStr(pyGetItem(__unPath1("splitext", __unPath1("realpath", path)), 0))
+
+// What discovery makes of one entry of a folder: the tests of a module file that matches the
+// pattern, or of a package (the folder itself), or null; and whether to go on into the folder (a
+// package without load_tests of its own).
+internal fun __unDiscoverEntry(self : any?, full : string, pattern : any?) : List<any?> {
+  val base = pyStr(__unPath1("basename", full))
+  if (__unIsFile(full)) {
+    if (!__unValidModuleFile(base)) { return [null, false] }
+    if (!pyTruth(pyCall2(pyGetAttr(__unModule("fnmatch"), "fnmatch"), base, pattern))) { return [null, false] }
+    val name = __unNameFromPath(self, full)
+    val got = __unDiscoveryImport(self, name)
+    if (got[0] == null) { return [got[1], false] }
+    val module = got[0]
+    val modFile = __unAbs(pyGetAttrOr(module, "__file__", full))
+    if (__unStem(modFile).lower() != __unStem(full).lower()) {
+      val stem = pyStr(pyGetItem(__unPath1("splitext", base), 0))
+      val text = "${pyRepr(stem)} module incorrectly imported from ${pyRepr(__unPath1("dirname", __unStem(modFile)))}. " +
+                 "Expected ${pyRepr(__unPath1("dirname", full))}. Is this module globally installed?"
+      throw pyRaise(__unBare(pyImportErrorType, text))
+    }
+    return [pyCallV(pyGetAttr(self, "loadTestsFromModule"), [module, pattern], ["pattern"]), false]
+  }
+  if (!__unIsDir(full) or !__unIsFile(__unJoin(full, "__init__.py"))) { return [null, false] }
+  val name = __unNameFromPath(self, full)
+  val got = __unDiscoveryImport(self, name)
+  if (got[0] == null) { return [got[1], false] }
+  val loadTests = pyGetAttrOr(got[0], "load_tests", null)
+  val loading = pyGetAttr(self, "_loading_packages")
+  pyCallM1(loading, "add", name)
+  try {
+    val tests = pyCallV(pyGetAttr(self, "loadTestsFromModule"), [got[0], pattern], ["pattern"])
+    return [tests, loadTests == null]
+  } finally {
+    pyCallM1(loading, "discard", name)
+  }
+}
+
+// The tests under the folder `dir`, added to `out`: its own (where it is a package and not one
+// being loaded already), then each entry's, in sorted order, packages gone into after their own.
+internal fun __unDiscoverIn(self : any?, dir : string, pattern : any?, out : List<any?>) {
+  val name = __unNameFromPath(self, dir)
+  if (name != "." and !pyContains(pyGetAttr(self, "_loading_packages"), name)) {
+    val found = __unDiscoverEntry(self, dir, pattern)
+    if (found[0] != null) { out.add(found[0]) }
+    if (!(found[1] as bool)) { return }
+  }
+  val entries = pyIterable(pyCallM1(__unModule("os"), "listdir", dir)).map { pyStr(it) }.toList()
+  entries.sort()
+  for entry in entries {
+    val full = __unJoin(dir, entry)
+    val found = __unDiscoverEntry(self, full, pattern)
+    if (found[0] != null) { out.add(found[0]) }
+    if (found[1] as bool) {
+      val sub = __unNameFromPath(self, full)
+      val loading = pyGetAttr(self, "_loading_packages")
+      pyCallM1(loading, "add", sub)
+      try {
+        __unDiscoverIn(self, full, pattern, out)
+      } finally {
+        pyCallM1(loading, "discard", sub)
+      }
+    }
+  }
+}
+
+// The folder a module's file is in, or for a package the folder its folder is in.
+internal fun __unFolderOfModule(module : any?) : string {
+  val full = __unAbs(pyGetAttr(module, "__file__"))
+  val dir = __unPath1("dirname", full)
+  return pyStr(pyStr(__unPath1("basename", full)).lower().startsWith("__init__.py") ? __unPath1("dirname", dir) : dir)
+}
+
+internal fun __unDiscover(self : any?, startGiven : any?, pattern : any?, topGiven : any?) : any? {
+  val sysPath = pyGetAttr(__unSys(), "path")
+  val before = pyGetAttr(self, "_top_level_dir")
+  var top = topGiven
+  var implicitTop = false
+  if (top == null) {
+    if (before != null) { top = before } else {
+      implicitTop = true
+      top = startGiven
+    }
+  }
+  val topDir = __unAbs(top)
+  if (!pyContains(sysPath, topDir)) { pyCallM2(sysPath, "insert", 0, topDir) }
+  pySetAttr(self, "_top_level_dir", topDir)
+  var start : any? = startGiven
+  var notImportable = false
+  if (__unIsDir(__unAbs(start))) {
+    start = __unAbs(start)
+    if (start != topDir) { notImportable = !__unIsFile(__unJoin(start, "__init__.py")) }
+  } else {
+    var module : any? = null
+    try {
+      pyCall1(pyBuiltin("__import__"), start)
+      module = pyGetItem(pyGetAttr(__unSys(), "modules"), start)
+    } catch (t : Throwable) {
+      val e = pyCaught(t)
+      if (!e.cls.isSubtype(pyImportErrorType)) { throw pyThrowable(e) }
+      notImportable = true
+    }
+    if (module != null) {
+      val file = pyGetAttrOr(module, "__file__", null)
+      if (file == null or file == "<built-in>") {
+        if (pyContains(pyGetAttr(__unSys(), "builtin_module_names"), pyGetAttr(module, "__name__"))) {
+          throw pyRaise(__unBare(pyTypeErrorType, "Can not use builtin modules as dotted module names"))
+        }
+        throw pyRaise(__unBare(pyTypeErrorType, "don't know how to discover from ${pyRepr(module)}"))
+      }
+      start = __unAbs(__unPath1("dirname", file))
+      if (implicitTop) {
+        val topModule = pyGetItem(pyGetAttr(__unSys(), "modules"), pyStr(startGiven).split(".")[0])
+        pySetAttr(self, "_top_level_dir", __unFolderOfModule(topModule))
+        pyCallM1(sysPath, "remove", topDir)
+      }
+    }
+  }
+  if (notImportable) { throw pyRaise(__unBare(pyImportErrorType, "Start directory is not importable: ${pyRepr(start)}")) }
+  val tests : List<any?> = []
+  __unDiscoverIn(self, pyStr(start), pattern, tests)
+  pySetAttr(self, "_top_level_dir", before)
+  return pyCall1(pyGetAttr(self, "suiteClass"), pyNewList(tests))
+}
+
+internal val __unDiscoverParams = __unP("TestLoader", "discover", ["start_dir", "pattern", "top_level_dir"], 1, ["test*.py", null])
+
 internal fun __unThreeWay(a : any?, b : any?) : any? => pySub(pyGt(a, b), pyLt(a, b))
 
 internal lazy val __unLoaderType : PyType = pyLibClass("TestLoader", "unittest.loader", [pyObjectType], {
@@ -2210,9 +2509,11 @@ internal lazy val __unLoaderType : PyType = pyLibClass("TestLoader", "unittest.l
                                                      PySpec("three_way_cmp", "three_way_cmp", "unittest.util", ["x", "y"], 0, 2, 0, false, false, 0, 0), null, null)),
   "testNamePatterns": null,
   "suiteClass": __unSuiteType,
+  "_top_level_dir": null,
   "__init__": pyLibMethod("TestLoader", "__init__") { self, a ->
     __unBind(a, __unP("TestLoader", "__init__", [], 0))
     pySetAttr(self, "errors", pyNewList([]))
+    pySetAttr(self, "_loading_packages", PySet(false))
     null
   },
   "loadTestsFromTestCase": pyLibMethod("TestLoader", "loadTestsFromTestCase") { self, a ->
@@ -2235,7 +2536,8 @@ internal lazy val __unLoaderType : PyType = pyLibClass("TestLoader", "unittest.l
     pyNewList(__unTestCaseNames(self, __unBind(a, __unP("TestLoader", "getTestCaseNames", ["testCaseClass"], 1))[0]))
   },
   "discover": pyLibMethod("TestLoader", "discover") { self, a ->
-    throw pyRaise(pyNotImplementedError("TestLoader.discover() is not supported by Snippy: load tests by module or by name"))
+    val v = __unBind(a, __unDiscoverParams)
+    __unDiscover(self, v[0], v[1], v[2])
   },
 })
 
@@ -2737,6 +3039,13 @@ internal val __unExamples = "Examples:\n" +
   "  %(prog)s MyTestCase                - run all 'test*' test methods\n" +
   "                                       in MyTestCase\n"
 
+// The examples where no module is given (tests named, or discovered).
+internal val __unNoModuleExamples = "Examples:\n" +
+  "  %(prog)s test_module               - run tests from test_module\n" +
+  "  %(prog)s module.TestClass          - run tests from module.TestClass\n" +
+  "  %(prog)s module.Class.test_method  - run specified test method\n" +
+  "  %(prog)s path/to/test_file.py      - run tests from test_file.py\n"
+
 // -k's pattern: one with no * matched anywhere in a test's name.
 internal val __unSelectPattern : PyBuiltin = __pyB("select_pattern") { a ->
   val p = pyStr(a.pos[0])
@@ -2747,9 +3056,9 @@ internal fun __unAddOption(parser : any?, flags : view List<string>, values : vi
   pyCallV(pyGetAttr(parser, "add_argument"), flags.map { it as any? }.toList() + values, names)
 }
 
-internal fun __unProgramParser(self : any?) : any? {
-  val argparse = __unModule("argparse")
-  val parserType = pyGetAttr(argparse, "ArgumentParser")
+// The options the parser of test names and the parser of discovery share.
+internal fun __unParentParser(self : any?) : any? {
+  val parserType = pyGetAttr(__unModule("argparse"), "ArgumentParser")
   val parent = pyCallV(parserType, [false], ["add_help"])
   __unAddOption(parent, ["-v", "--verbose"], ["verbosity", "store_const", 2, "Verbose output"], ["dest", "action", "const", "help"])
   __unAddOption(parent, ["-q", "--quiet"], ["verbosity", "store_const", 0, "Quiet output"], ["dest", "action", "const", "help"])
@@ -2771,9 +3080,27 @@ internal fun __unProgramParser(self : any?) : any? {
     __unAddOption(parent, ["-k"], ["testNamePatterns", "append", __unSelectPattern, "Only run tests which match the given substring"], ["dest", "action", "type", "help"])
     pySetAttr(self, "testNamePatterns", pyNewList([]))
   }
-  val parser = pyCallV(parserType, [pyNewList([parent])], ["parents"])
+  return parent
+}
+
+internal fun __unProgramParser(self : any?, parent : any?) : any? {
+  val parser = pyCallV(pyGetAttr(__unModule("argparse"), "ArgumentParser"), [pyNewList([parent])], ["parents"])
   pySetAttr(parser, "prog", pyGetAttr(self, "progName"))
   __unAddOption(parser, ["tests"], ["*", "a list of any number of test modules, classes and test methods."], ["nargs", "help"])
+  return parser
+}
+
+// The parser of `prog discover`'s arguments: -s, -p and -t, or the three in their places.
+internal fun __unDiscoveryParser(self : any?, parent : any?) : any? {
+  val argparse = __unModule("argparse")
+  val parser = pyCallV(pyGetAttr(argparse, "ArgumentParser"), [pyNewList([parent])], ["parents"])
+  pySetAttr(parser, "prog", "${pyStr(pyGetAttr(self, "progName"))} discover")
+  pySetAttr(parser, "epilog", "For test discovery all test modules must be importable from the top level directory of the project.")
+  __unAddOption(parser, ["-s", "--start-directory"], ["start", "Directory to start discovery ('.' default)"], ["dest", "help"])
+  __unAddOption(parser, ["-p", "--pattern"], ["pattern", "Pattern to match tests ('test*.py' default)"], ["dest", "help"])
+  __unAddOption(parser, ["-t", "--top-level-directory"], ["top", "Top level directory of project (defaults to start directory)"], ["dest", "help"])
+  val suppress = pyGetAttr(argparse, "SUPPRESS")
+  for name in ["start", "pattern", "top"] { __unAddOption(parser, [name], ["?", suppress, suppress], ["nargs", "default", "help"]) }
   return parser
 }
 
@@ -2802,18 +3129,38 @@ internal fun __unConvertName(name : any?) : any? {
   return normal[..<(normal.size - 3)].replace("\\", ".").replace("/", ".")
 }
 
+// Discovery's arguments (none given: its defaults) read into the program, then its tests found.
+internal fun __unDoDiscovery(self : any?, parent : any?, args : List<any?>?) {
+  pySetAttr(self, "start", ".")
+  pySetAttr(self, "pattern", "test*.py")
+  pySetAttr(self, "top", null)
+  if (args != null) { pyCallM2(__unDiscoveryParser(self, parent), "parse_args", pyNewList(args!!), self) }
+  pyCallV(pyGetAttr(self, "createTests"), [true], ["from_discovery"])
+}
+
 internal fun __unParseArgs(self : any?, argv : any?) {
   val args = pyIterable(argv).toList()
-  val parser = __unProgramParser(self)
+  val parent = __unParentParser(self)
+  val parser = __unProgramParser(self, parent)
+  val noModule = pyGetAttr(self, "module") == null
+  if (noModule and args.size > 1 and pyStr(pyCallM0(args[1], "lower")) == "discover") {
+    __unDoDiscovery(self, parent, args[2..].toList())
+    return
+  }
   val rest = pyNewList(args[1..].toList())
   if (__unAsksHelp(rest)) {
     val prog = pyGetAttr(self, "progName")
     pyCall1(pyBuiltin("print"), pyCallM0(parser, "format_help"))
-    pyCall1(pyBuiltin("print"), pyPercentFormat(__unExamples, pyDictOfPairs(["prog", prog])))
+    pyCall1(pyBuiltin("print"), pyPercentFormat(noModule ? __unNoModuleExamples : __unExamples, pyDictOfPairs(["prog", prog])))
+    if (noModule) { pyCallM0(__unDiscoveryParser(self, parent), "print_help") }
     throw __unSystemExit(0)
   }
   pyCallM2(parser, "parse_args", rest, self)
   val tests = pyGetAttrOr(self, "tests", null)
+  if (noModule and !pyTruth(tests)) {
+    __unDoDiscovery(self, parent, null)
+    return
+  }
   val defaultTest = pyGetAttr(self, "defaultTest")
   if (pyTruth(tests)) {
     pySetAttr(self, "testNames", pyNewList(pyIterable(tests).map { __unConvertName(it) }.toList()))
@@ -2827,14 +3174,20 @@ internal fun __unParseArgs(self : any?, argv : any?) {
   pyCallM0(self, "createTests")
 }
 
-internal fun __unCreateTests(self : any?) {
-  val loader = pyGetAttr(self, "testLoader")
+internal val __unCreateTestsParams = __unP("TestProgram", "createTests", ["from_discovery", "Loader"], 0, [false, null])
+
+internal fun __unCreateTests(self : any?, fromDiscovery : bool, loaderClass : any?) {
   val patterns = pyGetAttr(self, "testNamePatterns")
-  if (pyTruth(patterns)) { pySetAttr(loader, "testNamePatterns", patterns) }
+  if (pyTruth(patterns)) { pySetAttr(pyGetAttr(self, "testLoader"), "testNamePatterns", patterns) }
+  if (fromDiscovery) {
+    val loader = loaderClass == null ? pyGetAttr(self, "testLoader") : pyCall0(loaderClass)
+    pySetAttr(self, "test", pyCallM3(loader, "discover", pyGetAttr(self, "start"), pyGetAttr(self, "pattern"), pyGetAttr(self, "top")))
+    return
+  }
+  val loader = pyGetAttr(self, "testLoader")
   val names = pyGetAttr(self, "testNames")
   val module = pyGetAttr(self, "module")
   if (names == null) {
-    if (module == null) { throw pyRaise(pyNotImplementedError("test discovery is not supported by Snippy: name the tests to run")) }
     pySetAttr(self, "test", pyCallM1(loader, "loadTestsFromModule", module))
   } else {
     pySetAttr(self, "test", pyCallM2(loader, "loadTestsFromNames", names, module))
@@ -2913,7 +3266,11 @@ internal lazy val __unProgramType : PyType = pyLibClass("TestProgram", "unittest
     null
   },
   "parseArgs": pyLibMethod("TestProgram", "parseArgs") { self, a -> __unParseArgs(self, a.pos[0]); null },
-  "createTests": pyLibMethod("TestProgram", "createTests") { self, a -> __unCreateTests(self); null },
+  "createTests": pyLibMethod("TestProgram", "createTests") { self, a ->
+    val v = __unBind(a, __unCreateTestsParams)
+    __unCreateTests(self, pyTruth(v[0]), v[1])
+    null
+  },
   "runTests": pyLibMethod("TestProgram", "runTests") { self, a -> __unRunTests(self); null },
 })
 
@@ -2924,6 +3281,8 @@ internal val __unRemoveParams = __unP("", "removeResult", ["result"], 1)
 internal val __unRemoveHandlerParams = __unP("", "removeHandler", ["method"], 0, [null])
 
 fun pyUnittestModule() : PyModule {
+  // Test discovery imports the test files it finds, which the translator did not see.
+  if (pyFileImporter == null) { pyFileImporter = { name : string -> __unFindModule(name) } }
   val m : Map<string, any?> = {:}
   m["__all__"] = pyNewList(["TestResult", "TestCase", "IsolatedAsyncioTestCase", "TestSuite", "TextTestRunner", "TestLoader", "FunctionTestCase", "main",
                             "defaultTestLoader", "SkipTest", "skip", "skipIf", "skipUnless", "expectedFailure", "TextTestResult", "installHandler",
@@ -2932,6 +3291,7 @@ fun pyUnittestModule() : PyModule {
   m["TestResult"] = __unResultType
   m["TestCase"] = __unCaseType
   m["FunctionTestCase"] = __unFunctionCaseType
+  m["IsolatedAsyncioTestCase"] = __unAsyncCaseType
   m["SkipTest"] = __unSkipTestType
   m["BaseTestSuite"] = __unBaseSuiteType
   m["TestSuite"] = __unSuiteType

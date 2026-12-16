@@ -98,11 +98,15 @@ object Json {
   //                   entry), or null where it is none of them (then default)
   //   onFailure       told where an exception came from as it leaves each level it passes
   //                   through, innermost first (JsonPlace), before it goes on
+  //   numberText      the text of a float or a BigInt, as a value or a key, or null for Json's
+  //                   own (a language's own number text; an error thrown there is a failure
+  //                   at that value, as any other)
   fun write(value : any?, indent : (int | string)? = null, itemSeparator : string? = null, keySeparator : string = ": ",
             sortKeys : bool = false, ensureAscii : bool = true, allowNaN : bool = true, skipKeys : bool = false,
             checkCircular : bool = true, default : ((any?) -> any?)? = null, shape : ((any?) -> any?)? = null,
-            onFailure : ((Exception, JsonPlace) -> unit)? = null) : string {
-    val writer = __jsonWriter(indent, itemSeparator, keySeparator, sortKeys, ensureAscii, allowNaN, skipKeys, checkCircular, default, shape, onFailure)
+            onFailure : ((Exception, JsonPlace) -> unit)? = null,
+            numberText : ((any) -> string?)? = null) : string {
+    val writer = __jsonWriter(indent, itemSeparator, keySeparator, sortKeys, ensureAscii, allowNaN, skipKeys, checkCircular, default, shape, onFailure, numberText)
     writer.write(value, 0)
     return writer.out.toString()
   }
@@ -115,8 +119,9 @@ object Json {
   fun write(value : any?, to : Writer, indent : (int | string)? = null, itemSeparator : string? = null, keySeparator : string = ": ",
             sortKeys : bool = false, ensureAscii : bool = true, allowNaN : bool = true, skipKeys : bool = false,
             checkCircular : bool = true, default : ((any?) -> any?)? = null, shape : ((any?) -> any?)? = null,
-            onFailure : ((Exception, JsonPlace) -> unit)? = null) throws IOException {
-    val writer = __jsonWriter(indent, itemSeparator, keySeparator, sortKeys, ensureAscii, allowNaN, skipKeys, checkCircular, default, shape, onFailure)
+            onFailure : ((Exception, JsonPlace) -> unit)? = null,
+            numberText : ((any) -> string?)? = null) throws IOException {
+    val writer = __jsonWriter(indent, itemSeparator, keySeparator, sortKeys, ensureAscii, allowNaN, skipKeys, checkCircular, default, shape, onFailure, numberText)
     writer.sink = to
     try {
       writer.write(value, 0)
@@ -134,8 +139,9 @@ object Json {
   fun write(value : any?, pieces : (string) -> unit, indent : (int | string)? = null, itemSeparator : string? = null, keySeparator : string = ": ",
             sortKeys : bool = false, ensureAscii : bool = true, allowNaN : bool = true, skipKeys : bool = false,
             checkCircular : bool = true, default : ((any?) -> any?)? = null, shape : ((any?) -> any?)? = null,
-            onFailure : ((Exception, JsonPlace) -> unit)? = null) {
-    val writer = __jsonWriter(indent, itemSeparator, keySeparator, sortKeys, ensureAscii, allowNaN, skipKeys, checkCircular, default, shape, onFailure)
+            onFailure : ((Exception, JsonPlace) -> unit)? = null,
+            numberText : ((any) -> string?)? = null) {
+    val writer = __jsonWriter(indent, itemSeparator, keySeparator, sortKeys, ensureAscii, allowNaN, skipKeys, checkCircular, default, shape, onFailure, numberText)
     writer.pieces = pieces
     writer.write(value, 0)
     writer.cut()
@@ -144,11 +150,11 @@ object Json {
 
 fun __jsonWriter(indent : (int | string)?, itemSeparator : string?, keySeparator : string, sortKeys : bool, ensureAscii : bool,
                  allowNaN : bool, skipKeys : bool, checkCircular : bool, default : ((any?) -> any?)?, shape : ((any?) -> any?)?,
-                 onFailure : ((Exception, JsonPlace) -> unit)?) : __JsonWriter {
+                 onFailure : ((Exception, JsonPlace) -> unit)?, numberText : ((any) -> string?)?) : __JsonWriter {
   var step : string? = null
   if (indent is int) { step = " ".repeat(Math.max(0, indent as int)) } else if (indent is string) { step = indent as string }
   val items = itemSeparator ?: (step == null ? ", " : ",")
-  return __JsonWriter(step, items, keySeparator, sortKeys, ensureAscii, allowNaN, skipKeys, checkCircular, default, shape, onFailure)
+  return __JsonWriter(step, items, keySeparator, sortKeys, ensureAscii, allowNaN, skipKeys, checkCircular, default, shape, onFailure, numberText)
 }
 
 // What a `shape` gives for a value to be written as a JSON object of its own: its entries, asked
@@ -272,7 +278,7 @@ abstract class JsonValue {
   // each level (starting at `level`), and ": " after each key; else all on one line, with
   // nothing between the parts. Characters past ASCII are written as they are.
   view fun toJsonText(prettyPrint : bool = true, level : int = 0, tab : string = "    ") : string {
-    val writer = __JsonWriter(prettyPrint ? tab : null, ",", prettyPrint ? ": " : ":", false, false, true, false, false, null, null, null)
+    val writer = __JsonWriter(prettyPrint ? tab : null, ",", prettyPrint ? ": " : ":", false, false, true, false, false, null, null, null, null)
     writer.write(this, level)
     return writer.out.toString()
   }
@@ -856,12 +862,15 @@ class __JsonWriter {
   private val default : ((any?) -> any?)?
   private val shape : ((any?) -> any?)?
   private val onFailure : ((Exception, JsonPlace) -> unit)?
+  private val numberText : ((any) -> string?)?
   // The lists, maps and objects being written, each inside the one before.
   private val open : List<any?> = []
 
   internal fun init(indent : string?, itemSeparator : string, keySeparator : string, sortKeys : bool, ensureAscii : bool,
                     allowNaN : bool, skipKeys : bool, checkCircular : bool, default : ((any?) -> any?)?,
-                    shape : ((any?) -> any?)?, onFailure : ((Exception, JsonPlace) -> unit)?) {
+                    shape : ((any?) -> any?)?, onFailure : ((Exception, JsonPlace) -> unit)?,
+                    numberText : ((any) -> string?)?) {
+    this.numberText = numberText
     this.indent = indent
     this.itemSeparator = itemSeparator
     this.keySeparator = keySeparator
@@ -939,10 +948,10 @@ class __JsonWriter {
       quote(s as string)
     } else if (s is bool) {
       out.append(s as bool ? "true" : "false")
-    } else if (s is int or s is BigInt) {
+    } else if (s is int) {
       out.append(s.toString())
-    } else if (s is float) {
-      out.append(number(s as float))
+    } else if (s is BigInt or s is float) {
+      out.append(numberOf(s!!))
     } else if (s is char) {
       quote((s as char).toString())
     } else if (s is List) {
@@ -1226,13 +1235,13 @@ class __JsonWriter {
     var key = ""
     if (k is string) {
       key = k as string
-    } else if (k is float) {
-      key = number(k as float)
+    } else if (k is float or k is BigInt) {
+      key = numberOf(k!!)
     } else if (k is bool) {
       key = k as bool ? "true" : "false"
     } else if (k == null) {
       key = "null"
-    } else if (k is int or k is BigInt) {
+    } else if (k is int) {
       key = k.toString()
     } else if (k is char) {
       key = (k as char).toString()
@@ -1276,6 +1285,15 @@ class __JsonWriter {
 
   private fun leave() {
     if (checkCircular) { open.removeAt(open.size - 1) }
+  }
+
+  // A float's or a BigInt's text: numberText's, where it gives one, else Json's own.
+  private fun numberOf(x : any) : string {
+    if (numberText != null) {
+      val text = numberText!!(x)
+      if (text != null) { return text!! }
+    }
+    return x is float ? number(x as float) : x.toString()
   }
 
   private fun number(x : float) : string {

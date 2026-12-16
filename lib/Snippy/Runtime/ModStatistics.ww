@@ -1,157 +1,531 @@
 import Snippy.Text.*
-// statistics (the Snippy plan, part 5.3, step 3), in WinterWolf, after CPython's statistics.py:
-// sums worked out exactly as fractions, their type the data's (ints stay ints where exact, then
-// floats; Fractions stay Fractions), square roots of fractions correctly rounded, fsum and
-// sumprod where CPython uses them, and NormalDist with its AS241 inverse.
+// statistics, written from the Library Reference and CPython 3.14's answers: averages and spreads
+// summed exactly (floats as BigInts times powers of two, the rest as fractions), their results
+// given back in the data's own type (an int where whole, a Fraction, a Decimal in the context of
+// the moment, a float subclass), square roots of exact ratios correctly rounded (a Decimal's
+// corrected to the nearest), sums of products as math.sumprod makes them (runs of int products and
+// of float products kept to about three floats' precision), kde and kde_random with all nine kernels,
+// and NormalDist with the AS241 inverse of its cumulative function.
 
-internal lazy val __pyStatisticsErrorType : PyType = __pyMakeStatisticsError()
-internal fun __pyMakeStatisticsError() : PyType {
-  val t = __pyExc("StatisticsError", pyValueErrorType)
-  t.module = "statistics"
-  return t
-}
-internal fun __pyStatError(message : string) : PyError => pyError(__pyStatisticsErrorType, message)
+internal lazy val __stErrorType : PyType = __pyExc("StatisticsError", pyValueErrorType).also { it.module = "statistics" }
 
-// The kind of a number for the sums' type: 0 int (and bool), 1 Fraction, 2 float.
-internal fun __pyNumKind(x : any?) : int {
-  if (pyIsInt(x)) { return 0 }
-  if (x is float) { return 2 }
-  if (pyIsInstance(x, __pyFractionType)) { return 1 }
-  throw pyTypeError("can't convert type '${pyTypeName(x)}' to numerator/denominator")
-}
+internal fun __stError(message : string) : PyError => pyError(__stErrorType, message)
 
-// CPython's _sum: (the kind, the exact total, how many), or with a NaN or infinity among them a float total.
-class PyStatSum(val kind : int, val n : BigInt, val d : BigInt, val count : int, val special : float?)
+internal fun __stSpec(name : string, qualname : string, params : view List<string>, posonly : int, positional : int, kwonly : int) : PySpec =>
+  PySpec(name, qualname, "statistics", params, posonly, positional, kwonly, false, false, 0, 0)
 
-internal fun __pySum(data : view List<any?>) : PyStatSum {
-  var kind = 0
-  var n = BigInt.of(0)
-  var d = BigInt.of(1)
-  var special : float? = null
-  for x in data {
-    val k = __pyNumKind(x)
-    if (k > kind) { kind = k }
-    if (x is float and ((x as float).isNaN() or (x as float).isInfinite())) {
-      special = special == null ? x as float : special!! + (x as float)
-      continue
+// ---- Exact sums ----
+
+internal val __stZero : BigInt = BigInt.of(0)
+internal val __stOne : BigInt = BigInt.of(1)
+
+// A sum kept exactly: its floats as bm * 2**be, everything else as the fraction rn / rd.
+internal class StExact {
+  var bm : BigInt = __stZero
+  var be : int = 0
+  var rn : BigInt = __stZero
+  var rd : BigInt = __stOne
+
+  fun addBinary(m : BigInt, e : int) {
+    if (m.isZero) { return }
+    if (bm.isZero) {
+      bm = m
+      be = e
+    } else if (e >= be) {
+      bm = bm + (m << (e - be))
+    } else {
+      bm = (bm << (be - e)) + m
+      be = e
     }
-    val r = x is float ? pyFloatRatio(x as float) : Pair(__pyNumOf(x), __pyDenOf(x))
-    n = n * r.second + r.first * d
-    d = d * r.second
-    val g = n.gcd(d).abs()
-    if (!g.isZero) { n = n / g; d = d / g }
   }
-  return PyStatSum(kind, n, d, data.size, special)
+
+  fun addRatio(n : BigInt, d : BigInt) {
+    if (d == rd) {
+      rn = rn + n
+    } else if (d == __stOne) {
+      rn = rn + n * rd
+    } else {
+      val g = rd.gcd(d).abs()
+      val dg = g == __stOne ? d : d / g
+      rn = rn * dg + n * (g == __stOne ? rd : rd / g)
+      rd = rd * dg
+    }
+  }
+
+  // The sum, in lowest terms.
+  fun total() : Pair<BigInt, BigInt> {
+    var n = rn
+    var d = rd
+    if (!bm.isZero) {
+      if (be >= 0) {
+        n = n + (bm << be) * d
+      } else {
+        // d * 2**-be over both: n * 2**-be + bm * d.
+        n = (n << (-be)) + bm * d
+        d = d << (-be)
+      }
+    }
+    if (n.isZero) { return Pair(__stZero, __stOne) }
+    val g = n.gcd(d).abs()
+    return g == __stOne ? Pair(n, d) : Pair(n / g, d / g)
+  }
 }
 
-// A value made the sums' type, as CPython's _convert: an int where it is whole, else a float.
-internal fun __pyConvert(n : BigInt, d : BigInt, kind : int) : any? {
-  if (kind == 1) { return __pyFrac(n, d) }
-  if (kind == 0 and (n % d).isZero) { return pyNorm(n / d) }
-  return pyRatioToFloat(n, d)
+// The type a mix of `t` and `s` is given back in (s a value's type, bools counted as ints): an
+// int gives way to anything, a class to its subclass, a Fraction to a float; a Decimal mixes with
+// neither of those.
+internal fun __stCoerce(t : PyType, s : PyType) : PyType {
+  if (t === s) { return t }
+  if (t === pyIntType) { return s }
+  if (s === pyIntType) { return t }
+  if (s.isSubtype(t)) { return s }
+  if (t.isSubtype(s)) { return t }
+  if (t.isSubtype(pyIntType)) { return s }
+  if (s.isSubtype(pyIntType)) { return t }
+  if (t.isSubtype(__frType) and s.isSubtype(pyFloatType)) { return s }
+  if (t.isSubtype(pyFloatType) and s.isSubtype(__frType)) { return t }
+  throw pyTypeError("don't know how to coerce ${t.name} and ${s.name}")
 }
 
-// The square root of n/m, correctly rounded, as CPython's _float_sqrt_of_frac.
-fun pySqrtOfRatio(n : view BigInt, m : BigInt) : float {
+// Whether x is an infinity or a NaN (a float's, a float subclass's or a Decimal's).
+internal fun __stSpecial(x : any?) : bool {
+  if (x is float) { return (x as float).isNaN() or (x as float).isInfinite() }
+  if (x is PyObject) {
+    val v = (x as PyObject).value
+    if (v is float and (x as PyObject).cls.layout == 6) { return (v as float).isNaN() or (v as float).isInfinite() }
+    if (v is Decimal) { return !(v as Decimal).isFinite }
+  }
+  return false
+}
+
+// A sum of data as statistics makes it: exactly, with the type to give it back in, how many, and
+// (where there were infinities or NaNs) those summed as Python sums them; with `squares` the sum
+// of the squares too.
+internal class StSum(val squares : bool) {
+  val s1 = StExact()
+  val s2 = StExact()
+  var count = 0
+  var special : any? = pyUnbound
+  // The types seen, each once, in the order first seen; mixed only once all are summed, as CPython does.
+  var last : PyType = pyIntType
+  val seen : List<PyType> = []
+
+  // The type the sum is given back in.
+  fun type() : PyType {
+    var r = pyIntType
+    for t in seen { r = __stCoerce(r, t) }
+    return r
+  }
+
+  fun add(x : any?) {
+    count += 1
+    val t = x is bool ? pyIntType : pyTypeOf(x)
+    if (t !== last) {
+      last = t
+      if (!seen.any { it === t }) { seen.add(t) }
+    }
+    if (x is int) {
+      val n = BigInt.of(x as int)
+      s1.addRatio(n, __stOne)
+      if (squares) { s2.addRatio(n * n, __stOne) }
+      return
+    }
+    if (x is float) {
+      val f = x as float
+      if (f.isNaN() or f.isInfinite()) {
+        addSpecial(x)
+        return
+      }
+      if (f == 0.0) { return }
+      val p = pyFloatExact(f)
+      s1.addBinary(p.first, p.second)
+      if (squares) { s2.addBinary(p.first * p.first, 2 * p.second) }
+      return
+    }
+    if (x is bool or x is BigInt) {
+      addRatio(pyBig(x), __stOne)
+      return
+    }
+    if (x is PyObject) {
+      val o = x as PyObject
+      if (o.cls === __frType) {
+        val v = o.value as PyFractionValue
+        addRatio(v.num, v.den)
+        return
+      }
+      if (__stSpecial(x)) {
+        addSpecial(x)
+        return
+      }
+    }
+    val ratio = pyGetAttrOr(x, "as_integer_ratio", pyUnbound)
+    if (ratio === pyUnbound) { throw pyTypeError("can't convert type '${pyTypeOf(x).name}' to numerator/denominator") }
+    val pair = pyIterable(pyCall0(ratio))
+    addRatio(pyBig(pyIndexValue(pair[0])), pyBig(pyIndexValue(pair[1])))
+  }
+
+  fun addRatio(n : BigInt, d : BigInt) {
+    s1.addRatio(n, d)
+    if (squares) { s2.addRatio(n * n, d * d) }
+  }
+
+  // An infinity or a NaN: summed from 0 by Python's +, as CPython sums them.
+  fun addSpecial(x : any?) {
+    special = pyAdd(special === pyUnbound ? 0 : special, x)
+  }
+
+  val hasSpecial : bool get() => special !== pyUnbound
+}
+
+// n / d given back in type t: an int where it is whole (else a float), t made of it otherwise
+// (a Decimal as t(n) / t(d) in the context of the moment).
+internal fun __stConvert(n : BigInt, d : BigInt, t : PyType) : any? {
+  if (t === pyIntType or t.isSubtype(pyIntType)) {
+    if (d != __stOne) { return pyRatioToFloat(n, d) }
+    return t === pyIntType ? pyNorm(n) : pyCall1(t, pyNorm(n))
+  }
+  if (t === pyFloatType) { return pyRatioToFloat(n, d) }
+  if (t === __frType) { return __frObject(__frType, n, d) }
+  if (t.isSubtype(pyFloatType)) { return pyCall1(t, pyRatioToFloat(n, d)) }
+  if (t.isSubtype(__dcDecimalType)) { return pyDiv(pyCall1(t, pyNorm(n)), pyCall1(t, pyNorm(d))) }
+  return pyCall1(t, __frObject(__frType, n, d))
+}
+
+// A value already worked out (an infinity's or NaN's sum) given back in type t.
+internal fun __stConvertValue(x : any?, t : PyType) : any? {
+  if (pyTypeOf(x) === t) { return x }
+  if (t === pyIntType or t.isSubtype(pyIntType)) { return pyFloatOf1(x) }
+  return pyCall1(t, x)
+}
+
+// The sum of the squares of the data's deviations from their mean, exactly: (n, d).
+internal fun __stSquares(s : StSum) : Pair<BigInt, BigInt> {
+  val a = s.s1.total()
+  val b = s.s2.total()
+  val count = BigInt.of(s.count)
+  // b - a**2 / count over a common denominator.
+  val num = count * b.first * a.second * a.second - a.first * a.first * b.second
+  val den = count * b.second * a.second * a.second
+  if (num.isZero) { return Pair(__stZero, __stOne) }
+  val g = num.gcd(den).abs()
+  return Pair(num / g, den / g)
+}
+
+// The square root of n / d (n >= 0, d > 0), correctly rounded.
+internal fun __stSqrtRatio(n : BigInt, d : BigInt) : float {
   if (n.isZero) { return 0.0 }
-  var k = (120 - n.bitLength + m.bitLength) / 2
+  // Scaled by 4**k so that the root has at least 60 bits; the last bit kept odd where any were lost.
+  var k = (122 - n.bitLength + d.bitLength) / 2
   if (k < 0) { k = 0 }
   val scaled = n << (2 * k)
-  val q = scaled / m
-  val exactDiv = q * m == scaled
+  val q = scaled / d
   val r = q.sqrt()
-  val exact = exactDiv and r * r == q
-  return pyExactToFloat((r << 1) + (exact ? 0 : 1), -k - 1)
+  val exact = r * r == q and q * d == scaled
+  val f = pyExactToFloat(exact ? r : (r << 1) + 1, exact ? -k : -k - 1)
+  if (f.isInfinite()) { throw pyOverflowError("integer division result too large for a float") }
+  return f
 }
 
-// CPython's _ss: the sum of squares of the deviations from the mean (or from c), exactly.
-class PyStatSS(val kind : int, val ssN : BigInt, val ssD : BigInt, val cN : BigInt, val cD : BigInt, val count : int, val special : float?)
+// The square root of n / d as a Decimal of type t: Decimal's own root of t(n) / t(d) in the context
+// of the moment, then moved one step where a neighbour is nearer the exact root.
+internal fun __stDecimalSqrt(n : BigInt, d : BigInt, t : PyType) : any? {
+  if (n.isZero) { return pyCall1(t, "0.0") }
+  val root = pyCallM0(pyDiv(pyCall1(t, pyNorm(n)), pyCall1(t, pyNorm(d))), "sqrt")
+  val plus = pyCallM0(root, "next_plus")
+  if (__stBeyondMidpoint(root, plus, n, d) > 0) { return plus }
+  val minus = pyCallM0(root, "next_minus")
+  if (__stBeyondMidpoint(root, minus, n, d) > 0) { return minus }
+  return root
+}
 
-internal fun __pySS(data : view List<any?>, c : any?) : PyStatSS {
-  if (c != null) {
-    val devs : List<any?> = []
-    for x in data {
-      val dx = pySub(x, c)
-      devs.add(pyMul(dx, dx))
-    }
-    val s = __pySum(devs)
-    return PyStatSS(s.kind, s.n, s.d, BigInt.of(0), BigInt.of(1), s.count, s.special)
+// Where n / d lies against the square of the midpoint of two Decimals: 1 beyond it (on b's side), -1 short of it, 0 on it.
+internal fun __stBeyondMidpoint(a : any?, b : any?, n : BigInt, d : BigInt) : int {
+  val ra = pyIterable(pyCallM0(a, "as_integer_ratio"))
+  val rb = pyIterable(pyCallM0(b, "as_integer_ratio"))
+  val an = pyBig(ra[0])
+  val ad = pyBig(ra[1])
+  val bn = pyBig(rb[0])
+  val bd = pyBig(rb[1])
+  // mid = (an*bd + bn*ad) / (2*ad*bd); compare n/d with mid**2.
+  val top = an * bd + bn * ad
+  val lhs = n * ad * ad * bd * bd * 4
+  val rhs = top * top * d
+  val above = lhs > rhs ? 1 : (lhs < rhs ? -1 : 0)
+  // Beyond means past the midpoint on b's side.
+  return bn * ad > an * bd ? above : -above
+}
+
+// ---- Sums of products, as math.sumprod gives them ----
+
+// A sum of float products kept to about three times a float's precision: each product as its
+// float p and what p left out (by a fused multiply-add), the sum's high part, the high part's
+// error, and the error of that; with the plain float sum beside it, which is the answer where the
+// careful one overflows (an infinity or a NaN).
+internal class StDot {
+  var hi = 0.0
+  var lo = 0.0
+  var tiny = 0.0
+  var plain = 0.0
+
+  fun clear() {
+    hi = 0.0
+    lo = 0.0
+    tiny = 0.0
+    plain = 0.0
   }
-  var kind = 0
-  var sxN = BigInt.of(0)
-  var sxD = BigInt.of(1)
-  var sxxN = BigInt.of(0)
-  var sxxD = BigInt.of(1)
-  var special : float? = null
-  for x in data {
-    val k = __pyNumKind(x)
-    if (k > kind) { kind = k }
-    if (x is float and ((x as float).isNaN() or (x as float).isInfinite())) {
-      special = special == null ? x as float : special!! + (x as float)
+
+  fun add(a : float, b : float) {
+    val p = a * b
+    plain += p
+    val e = p.isFinite() ? Math.fma(a, b, -p) : 0.0
+    // hi + p, then lo + its error, then lo + e, the errors of the last two kept in tiny.
+    var s = hi + p
+    var bb = s - hi
+    var t = (hi - (s - bb)) + (p - bb)
+    hi = s
+    s = lo + t
+    bb = s - lo
+    tiny += (lo - (s - bb)) + (t - bb)
+    lo = s
+    s = lo + e
+    bb = s - lo
+    tiny += (lo - (s - bb)) + (e - bb)
+    lo = s
+  }
+
+  fun value() : float {
+    val v = hi + (lo + tiny)
+    return v.isFinite() ? v : plain
+  }
+}
+
+// x . y for floats, as math.sumprod gives it.
+internal fun __stSumprod(x : view List<float>, y : view List<float>) : float {
+  val d = StDot()
+  for i in x.indices { d.add(x[i], y[i]) }
+  return d.value()
+}
+
+internal val __stLongMin : BigInt = BigInt.of(-9223372036854775807) - 1
+internal val __stLongMax : BigInt = BigInt.of(9223372036854775807)
+
+// a * b, or null past a 64-bit int's range.
+internal fun __stLongProduct(a : int, b : int) : int? {
+  if (a > -3037000499 and a < 3037000499 and b > -3037000499 and b < 3037000499) { return a * b }
+  return (BigInt.of(a) * BigInt.of(b)).toIntOrNull()
+}
+
+internal fun __stLongSum(a : int, b : int) : int? {
+  if (a > -4611686018427387904 and a < 4611686018427387904 and b > -4611686018427387904 and b < 4611686018427387904) { return a + b }
+  return (BigInt.of(a) + BigInt.of(b)).toIntOrNull()
+}
+
+// x . y as math.sumprod gives it for any numbers, which is in runs: products of ints summed as
+// ints while they stay within 64 bits (and only where the sum so far is an int), products with a
+// float among ints, bools and floats summed as StDot sums them, each run's sum then added to the
+// total by Python's +; the first product that fits neither (or an int run that would overflow),
+// and everything after it, by Python's * and + one at a time.
+internal fun __stSumprodAny(x : view List<any?>, y : view List<any?>) : any? {
+  var total : any? = 0
+  var phase = 0                       // 1 an int run, 2 a float run
+  var ia = 0
+  val dot = StDot()
+  var at = 0
+  val n = x.size
+  while (at < n) {
+    val a = x[at]
+    val b = y[at]
+    if (a is int and b is int and (phase == 1 or (phase == 0 and total is int))) {
+      val p = __stLongProduct(a as int, b as int)
+      val s = p == null ? null : (phase == 1 ? __stLongSum(ia, p!!) : p)
+      if (s != null) {
+        phase = 1
+        ia = s!!
+        at += 1
+        continue
+      }
+    } else if ((a is float or b is float) and (a is float or a is int or a is bool or a is BigInt) and (b is float or b is int or b is bool or b is BigInt)) {
+      if (phase != 2) {
+        if (phase == 1) { total = pyAdd(total, ia) }
+        phase = 2
+        dot.clear()
+      }
+      dot.add(pyToFloat(a), pyToFloat(b))
+      at += 1
       continue
     }
-    val r = x is float ? pyFloatRatio(x as float) : Pair(__pyNumOf(x), __pyDenOf(x))
-    sxN = sxN * r.second + r.first * sxD
-    sxD = sxD * r.second
-    sxxN = sxxN * r.second * r.second + r.first * r.first * sxxD
-    sxxD = sxxD * r.second * r.second
+    break
   }
-  val count = data.size
-  if (count == 0 or special != null) {
-    return PyStatSS(kind, BigInt.of(0), BigInt.of(1), BigInt.of(0), BigInt.of(1), count, special)
+  if (phase == 1) { total = pyAdd(total, ia) }
+  if (phase == 2) { total = pyAdd(total, dot.value()) }
+  while (at < n) {
+    total = pyAdd(total, pyMul(x[at], y[at]))
+    at += 1
   }
-  // ssd = (count * sxx - sx * sx) / count, c = sx / count.
-  val cnt = BigInt.of(count)
-  val num = (cnt * sxxN * sxD * sxD - sxN * sxN * sxxD)
-  val den = sxxD * sxD * sxD * cnt
-  val g = num.gcd(den).abs()
-  return PyStatSS(kind, g.isZero ? num : num / g, g.isZero ? den : den / g, sxN, sxD * cnt, count, null)
+  return total
 }
 
-internal fun __pySorted(data : any?) : List<any?> => pySortedBy(pyIterable(data).toList(), { x -> x }, false)
-
-// sqrt(x * y) with care, as CPython's _sqrtprod.
-internal fun __pySqrtProd(x : float, y : float) : float {
+// sqrt(x * y) without overflow or underflow on the way, then one step of Newton's to the nearest.
+internal fun __stSqrtProd(x : float, y : float) : float {
   val h = Math.sqrt(x * y)
-  if (h.isNaN() or h.isInfinite()) {
-    if (h.isInfinite() and !x.isInfinite() and !y.isInfinite()) {
-      val scale = 2.0.pow(-512)
-      return __pySqrtProd(scale * x, scale * y) / scale
-    }
-    return h
+  if (h.isInfinite() and !x.isInfinite() and !y.isInfinite()) {
+    val scale = __pyTwoTo(-512)
+    return __stSqrtProd(scale * x, scale * y) / scale
   }
-  if (h == 0.0) {
-    if (x != 0.0 and y != 0.0) {
-      val scale = 2.0.pow(537)
-      return __pySqrtProd(scale * x, scale * y) / scale
-    }
-    return h
+  if (h == 0.0 and x != 0.0 and y != 0.0) {
+    val scale = __pyTwoTo(537)
+    return __stSqrtProd(scale * x, scale * y) / scale
   }
-  val d = pySumprodFloats([x, h], [y, -h])
-  return h + d / (2.0 * h)
+  if (h.isNaN() or h.isInfinite() or h == 0.0) { return h }
+  return h + __stSumprod([x, h], [y, -h]) / (2.0 * h)
 }
 
-// _rank: ranks from `start`, ties given the mean of theirs.
-internal fun __pyRank(data : view List<any?>, start : float) : List<float> {
-  val idx = pySortedBy(data.indices.map { PyTuple([data[it], it]) as any? }.toList(), { x -> x }, false)
-  val result : List<float> = data.map { 0.0 }.toList()
-  var i = start - 1.0
+// ---- Helpers of the functions ----
+
+internal fun __stList(data : any?) : List<any?> => pyIterable(data).toList()
+
+internal fun __stSorted(data : any?) : List<any?> {
+  val items = pyIterable(data).toList()
+  pySortList(items, null, false)
+  return items
+}
+
+// The data's floats, as math.fsum takes them.
+internal fun __stFloats(items : view List<any?>) : List<float> => items.map { pyRealArg(it) }.toList()
+
+// The first place in sorted `items` where x could go, before any equal to it, and after.
+internal fun __stBisectLeft(items : view List<any?>, x : any?, lo0 : int = 0) : int {
+  var lo = lo0
+  var hi = items.size
+  while (lo < hi) {
+    val mid = (lo + hi) / 2
+    if (pyLtB(items[mid], x)) { lo = mid + 1 } else { hi = mid }
+  }
+  return lo
+}
+
+internal fun __stBisectRight(items : view List<any?>, x : any?, lo0 : int = 0) : int {
+  var lo = lo0
+  var hi = items.size
+  while (lo < hi) {
+    val mid = (lo + hi) / 2
+    if (pyLtB(x, items[mid])) { hi = mid } else { lo = mid + 1 }
+  }
+  return lo
+}
+
+// The variance family: data's spread with its own mean or one given (c), divided by count - ddof.
+// The data are summed first (their errors first), then counted.
+internal fun __stVariance(name : string, data0 : any?, c : any?, sample : bool, root : bool) : any? {
+  val data = pyIterable(data0)
+  val n = data.size
+  val s = StSum(c == null)
+  if (c == null) {
+    for x in data { s.add(x) }
+  } else {
+    // A mean given: the deviations from it squared by Python's own operators, then summed exactly.
+    for x in data {
+      val dx = pySub(x, c)
+      s.add(pyMul(dx, dx))
+    }
+  }
+  if (n < (sample ? 2 : 1)) { throw __stError("$name requires at least ${sample ? "two data points" : "one data point"}") }
+  val divisor = BigInt.of(sample ? n - 1 : n)
+  val t = s.type()
+  if (s.hasSpecial) {
+    if (root) { throw pyValueError("inf or nan encountered in data") }
+    return __stConvertValue(pyDiv(s.special, pyNorm(divisor)), t)
+  }
+  val ss = c == null ? __stSquares(s) : s.s1.total()
+  val ssN = ss.first
+  val ssD = ss.second
+  if (!root) {
+    val g = ssN.gcd(divisor).abs()
+    return g.isZero or g == __stOne ? __stConvert(ssN, ssD * divisor, t) : __stConvert(ssN / g, ssD * (divisor / g), t)
+  }
+  if (t.isSubtype(__dcDecimalType)) { return __stDecimalSqrt(ssN, ssD * divisor, t) }
+  return __stSqrtRatio(ssN, ssD * divisor)
+}
+
+// Ranks of the data from `start`, equal items given the mean of their places.
+internal fun __stRanks(data : view List<any?>, start : float) : List<float> {
+  val n = data.size
+  val pairs : List<any?> = []
+  for i in 0..<n { pairs.add(PyTuple([data[i], i])) }
+  pySortList(pairs, null, false)
+  val out : List<float> = []
+  for i in 0..<n { out.add(0.0) }
   var at = 0
-  while (at < idx.size) {
-    var end = at
-    val v = (idx[at] as PyTuple).items[0]
-    while (end < idx.size and pyEqB((idx[end] as PyTuple).items[0], v)) { end += 1 }
-    val size = (end - at).toFloat()
-    val rank = i + (size + 1.0) / 2.0
-    for k in at..<end { result[(idx[k] as PyTuple).items[1] as int] = rank }
-    i += size
+  while (at < n) {
+    val v = (pairs[at] as PyTuple).items[0]
+    var end = at + 1
+    while (end < n and pyEqB((pairs[end] as PyTuple).items[0], v)) { end += 1 }
+    val rank = start + (at + end - 1).toFloat() / 2.0
+    for k in at..<end { out[(pairs[k] as PyTuple).items[1] as int] = rank }
     at = end
   }
-  return result
+  return out
 }
 
-// AS241, as CPython's _normal_dist_inv_cdf.
-fun pyNormalInvCdf(p : float, mu : float, sigma : float) : float {
+// The deviations of a list from its mean as fsum makes it, by Python's -: floats.
+internal fun __stDeviations(items : view List<any?>, n : int) : Pair<List<float>, float> {
+  val mean = pyFsum(__stFloats(items)) / n.toFloat()
+  val out : List<float> = []
+  for x in items { out.add(pyToFloat(pySub(x, mean))) }
+  return Pair(out, mean)
+}
+
+// The two inputs of covariance, correlation and linear_regression, checked as CPython checks them.
+internal fun __stPairs(name : string, x : any?, y : any?) : Pair<List<any?>, List<any?>> {
+  val n = pyLength(x)
+  if (pyLength(y) != n) { throw __stError("$name requires that both inputs have same number of data points") }
+  if (n < 2) { throw __stError("$name requires at least two data points") }
+  return Pair(__stList(x), __stList(y))
+}
+
+// ---- NormalDist ----
+
+// What a NormalDist holds: its mean and standard deviation, floats as its constructor makes them
+// (though __setstate__ and the _mu and _sigma setters keep whatever they are given).
+internal class StNormal(val mu : any?, val sigma : any?) {
+  val floats : bool = mu is float and sigma is float
+  val fmu : float get() => mu as float
+  val fsigma : float get() => sigma as float
+}
+
+internal val __stTau : float = 2.0 * Math.pi
+internal val __stSqrt2 : float = Math.sqrt(2.0)
+
+internal fun __stNormalOf(x : any?) : StNormal? {
+  if (x is PyObject) {
+    val v = (x as PyObject).value
+    if (v is StNormal) { return v as StNormal }
+  }
+  return null
+}
+
+internal fun __stNormal(self : any?) : StNormal {
+  val v = __stNormalOf(self)
+  if (v == null) { throw pyTypeError("descriptor requires a 'NormalDist' object but received '${pyTypeName(self)}'") }
+  return v!!
+}
+
+// NormalDist(mu, sigma) of the base class, as its arithmetic makes one (for a subclass's too):
+// sigma checked, both made floats.
+internal fun __stNewNormal(mu : any?, sigma : any?) : PyObject {
+  if (!(sigma is float) and pyLtB(sigma, 0.0) or sigma is float and (sigma as float) < 0.0) { throw __stError("sigma must be non-negative") }
+  val o = PyObject(__stNormalType)
+  o.dict = null
+  o.value = StNormal(mu is float ? mu : pyFloatOf1(mu), sigma is float ? sigma : pyFloatOf1(sigma))
+  return o
+}
+
+// The variance, as sigma * sigma.
+internal fun __stVarianceOf(nd : StNormal) : any? => nd.floats ? nd.fsigma * nd.fsigma : pyMul(nd.sigma, nd.sigma)
+
+// The inverse of the standard normal cumulative function at p, by Wichura's algorithm AS241
+// (PPND16): rational functions of degree 7 in three ranges.
+internal fun __stInvCdf(p : float, mu : float, sigma : float) : float {
   val q = p - 0.5
   if (Math.abs(q) <= 0.425) {
     val r = 0.180625 - q * q
@@ -163,8 +537,7 @@ fun pyNormalInvCdf(p : float, mu : float, sigma : float) : float {
                 4.2313330701600911252e+1) * r + 1.0)
     return mu + (num / den) * sigma
   }
-  var r = q <= 0.0 ? p : 1.0 - p
-  r = Math.sqrt(-Math.ln(r))
+  var r = Math.sqrt(-Math.ln(q <= 0.0 ? p : 1.0 - p))
   var num = 0.0
   var den = 0.0
   if (r <= 5.0) {
@@ -184,379 +557,734 @@ fun pyNormalInvCdf(p : float, mu : float, sigma : float) : float {
             7.86869131145613259100e-4) * r + 1.48753612908506148525e-2) * r + 1.36929880922735805310e-1) * r +
             5.99832206555887937690e-1) * r + 1.0)
   }
-  var x = num / den
-  if (q < 0.0) { x = -x }
+  val x = q < 0.0 ? -(num / den) : num / den
   return mu + x * sigma
 }
 
-internal val __pySqrt2 = Math.sqrt(2.0)
-
-internal fun __pyND(self : any?) : Pair<float, float> => Pair(pyToFloat(pyGetAttr(self, "_mu")), pyToFloat(pyGetAttr(self, "_sigma")))
-internal fun __pyMakeND(cls : any?, mu : float, sigma : float) : any? => pyCallV(cls, [mu, sigma], null)
-internal fun __pyNDCdf(mu : float, sigma : float, x : float) : float {
-  if (sigma == 0.0) { throw __pyStatError("cdf() not defined when sigma is zero") }
-  return 0.5 * Math.erfc((mu - x) / (sigma * __pySqrt2))
+// The random module as `import random` gives it (made now where no program has imported it).
+internal fun __stRandomModule() : any? {
+  val had = pyModules.get("random", pyUnbound)
+  if (had !== pyUnbound) { return had }
+  val m = pyRandomModule()
+  pyModules.set("random", m)
+  return m
 }
 
-internal lazy val __pyNormalDistType : PyType = __pyMakeNormalDist()
-internal fun __pyMakeNormalDist() : PyType {
+internal lazy val __stNormalType : PyType = __stMakeNormalType()
+
+internal fun __stMethod(name : string, params : view List<string>, defaults : List<any?>?, code : (List<any?>) -> any?) : PyFunction =>
+  PyFunctionN(code, __stSpec(name, "NormalDist." + name, params, 0, params.size, 0), defaults, null)
+
+internal fun __stMakeNormalType() : PyType {
   val m : Map<string, any?> = {:}
-  m["__slots__"] = PyTuple(["_mu", "_sigma"])
-  m["__init__"] = pyLibMethod("NormalDist", "__init__") { self, a ->
-    val mu = pyToFloat(pyFloatOf1(a.pos.isNotEmpty() ? a.pos[0] : a.get("mu", 0.0)))
-    val sigma = pyToFloat(pyFloatOf1(a.pos.size > 1 ? a.pos[1] : a.get("sigma", 1.0)))
-    if (sigma < 0.0) { throw __pyStatError("sigma must be non-negative") }
-    pySetAttr(self, "_mu", mu)
-    pySetAttr(self, "_sigma", sigma)
+  m["__doc__"] = "Normal distribution of a random variable"
+  val slots = PyDict()
+  slots.set("_mu", "Arithmetic mean of a normal distribution")
+  slots.set("_sigma", "Standard deviation of a normal distribution")
+  m["__slots__"] = slots
+  m["_mu"] = PyProperty(PyBuiltin("_mu", { args, kw -> __stNormal(args[0]).mu }),
+    PyBuiltin("_mu", { args, kw ->
+      val o = args[0] as PyObject
+      val v = __stNormalOf(o)
+      o.value = StNormal(args[1], v == null ? 0.0 : v!!.sigma)
+      null
+    }), null, "Arithmetic mean of a normal distribution")
+  m["_sigma"] = PyProperty(PyBuiltin("_sigma", { args, kw -> __stNormal(args[0]).sigma }),
+    PyBuiltin("_sigma", { args, kw ->
+      val o = args[0] as PyObject
+      val v = __stNormalOf(o)
+      o.value = StNormal(v == null ? 0.0 : v!!.mu, args[1])
+      null
+    }), null, "Standard deviation of a normal distribution")
+  m["__init__"] = __stMethod("__init__", ["self", "mu", "sigma"], [0.0, 1.0]) { s ->
+    val sigma = s[2]
+    if (pyLtB(sigma, 0.0)) { throw __stError("sigma must be non-negative") }
+    val o = s[0] as PyObject
+    o.value = StNormal(pyFloatOf1(s[1]), pyFloatOf1(sigma))
     null
   }
-  m["from_samples"] = pyLibClassMethod("NormalDist", "from_samples") { cls, a ->
-    val data = pyIterable(a.pos[0])
-    val ss = __pySS(data, null)
-    if (ss.count < 2) { throw __pyStatError("stdev requires at least two data points") }
-    val mean = pyRatioToFloat(ss.cN, ss.cD)
-    val sd = pySqrtOfRatio(ss.ssN, ss.ssD * BigInt.of(ss.count - 1))
-    __pyMakeND(cls, mean, sd)
-  }
-  fun prop(name : string, f : (float, float) -> any?) {
-    m[name] = PyProperty(PyBuiltin(name, { args, kw -> val p = __pyND(args[0]); f(p.first, p.second) }), null, null, null)
-  }
-  prop("mean", { mu, sigma -> mu })
-  prop("median", { mu, sigma -> mu })
-  prop("mode", { mu, sigma -> mu })
-  prop("stdev", { mu, sigma -> sigma })
-  prop("variance", { mu, sigma -> sigma * sigma })
-  m["pdf"] = pyLibMethod("NormalDist", "pdf") { self, a ->
-    val p = __pyND(self)
-    val variance = p.second * p.second
-    if (variance == 0.0) { throw __pyStatError("pdf() not defined when sigma is zero") }
-    val diff = pyToFloat(a.pos[0]) - p.first
-    Math.exp(diff * diff / (-2.0 * variance)) / Math.sqrt(2.0 * Math.pi * variance)
-  }
-  m["cdf"] = pyLibMethod("NormalDist", "cdf") { self, a -> val p = __pyND(self); __pyNDCdf(p.first, p.second, pyToFloat(a.pos[0])) }
-  m["inv_cdf"] = pyLibMethod("NormalDist", "inv_cdf") { self, a ->
-    val p = __pyND(self)
-    val x = pyToFloat(a.pos[0])
-    if (x <= 0.0 or x >= 1.0) { throw __pyStatError("p must be in the range 0.0 < p < 1.0") }
-    pyNormalInvCdf(x, p.first, p.second)
-  }
-  m["quantiles"] = pyLibMethod("NormalDist", "quantiles") { self, a ->
-    val p = __pyND(self)
-    val n = pyIndex(a.pos.isNotEmpty() ? a.pos[0] : a.get("n", 4))
-    pyNewList((1..<n).map { pyNormalInvCdf(it.toFloat() / n.toFloat(), p.first, p.second) as any? }.toList())
-  }
-  m["zscore"] = pyLibMethod("NormalDist", "zscore") { self, a ->
-    val p = __pyND(self)
-    if (p.second == 0.0) { throw __pyStatError("zscore() not defined when sigma is zero") }
-    (pyToFloat(a.pos[0]) - p.first) / p.second
-  }
-  m["overlap"] = pyLibMethod("NormalDist", "overlap") { self, a ->
-    var x = __pyND(self)
-    var y = __pyND(a.pos[0])
-    if (y.second < x.second or (y.second == x.second and y.first < x.first)) { val t = x; x = y; y = t }
-    val xv = x.second * x.second
-    val yv = y.second * y.second
-    if (xv == 0.0 or yv == 0.0) { throw __pyStatError("overlap() not defined when sigma is zero") }
-    val dv = yv - xv
-    val dm = Math.abs(y.first - x.first)
-    if (dv == 0.0) { 2.0 * __pyNDCdf(dm, 2.0 * x.second, 0.0) } else {
-      val aa = x.first * yv - y.first * xv
-      val b = x.second * y.second * Math.sqrt(dm * dm + dv * Math.ln(yv / xv))
-      val x1 = (aa + b) / dv
-      val x2 = (aa - b) / dv
-      1.0 - (Math.abs(__pyNDCdf(y.first, y.second, x1) - __pyNDCdf(x.first, x.second, x1)) +
-             Math.abs(__pyNDCdf(y.first, y.second, x2) - __pyNDCdf(x.first, x.second, x2)))
+  m["from_samples"] = PyClassMethod(PyFunction2({ cls, data0 ->
+    // The mean and the sample standard deviation, both worked out exactly and then made floats.
+    val s = StSum(true)
+    var n = 0
+    for x in pyIterable(data0) {
+      s.add(x)
+      n += 1
     }
-  }
-  // As CPython's: random.random (the random module's, looked up now) without a seed, so that
-  // random.seed() before it gives CPython's numbers; a Random of its own with one.
-  m["samples"] = pyLibMethod("NormalDist", "samples") { self, a ->
-    val p = __pyND(self)
-    val seed = a.get("seed", null)
+    if (n < 2) { throw __stError("stdev requires at least two data points") }
+    var mean : any? = null
+    var sd : any? = null
+    if (s.hasSpecial) {
+      mean = pyFloatOf1(pyDiv(s.special, n))
+      sd = pyNaN
+    } else {
+      val t = s.s1.total()
+      mean = pyRatioToFloat(t.first, t.second * BigInt.of(n))
+      val ss = __stSquares(s)
+      sd = __stSqrtRatio(ss.first, ss.second * BigInt.of(n - 1))
+    }
+    pyCall2(cls, mean, sd)
+  }, __stSpec("from_samples", "NormalDist.from_samples", ["cls", "data"], 0, 2, 0), null, null))
+  m["samples"] = PyFunctionN({ s ->
+    val nd = __stNormal(s[0])
+    val mu = pyRealArg(nd.mu)
+    val sigma = pyRealArg(nd.sigma)
+    val seed = s[2]
     val rng = seed == null ? null : pyCall1(__pyRandomType, seed)
-    val draw = seed == null ? pyGetAttr(__pyRandomModuleNow(), "random") : null
+    val draw = seed == null ? pyGetAttr(__stRandomModule(), "random") : null
+    val count = pyIndex(s[1])
     val out : List<any?> = []
-    for i in 0..<pyIndex(a.pos[0]) {
-      val r = rng != null ? __pyRand(rng) : pyToFloat(pyCall0(draw))
-      out.add(pyNormalInvCdf(r, p.first, p.second))
+    for i in 0..<count { out.add(__stInvCdf(rng != null ? __pyRand(rng) : pyToFloat(pyCall0(draw)), mu, sigma)) }
+    out
+  }, __stSpec("samples", "NormalDist.samples", ["self", "n", "seed"], 0, 2, 1), null, pyKwDefaults(["seed", null]))
+  m["pdf"] = __stMethod("pdf", ["self", "x"], null) { s ->
+    val nd = __stNormal(s[0])
+    val x = s[1]
+    if (nd.floats and (x is float or x is int)) {
+      val variance = nd.fsigma * nd.fsigma
+      if (variance == 0.0) { throw __stError("pdf() not defined when sigma is zero") }
+      val diff = (x is float ? x as float : (x as int).toFloat()) - nd.fmu
+      Math.exp(diff * diff / (-2.0 * variance)) / Math.sqrt(__stTau * variance)
+    } else {
+      val variance = __stVarianceOf(nd)
+      if (!pyTruth(variance)) { throw __stError("pdf() not defined when sigma is zero") }
+      val diff = pySub(x, nd.mu)
+      val e = pyDiv(pyMul(diff, diff), pyMul(-2.0, variance))
+      pyDiv(Math.exp(pyRealArg(e)), Math.sqrt(pyRealArg(pyMul(__stTau, variance))))
     }
-    pyNewList(out)
   }
-  m["__add__"] = pyLibMethod("NormalDist", "__add__") { self, a ->
-    val p = __pyND(self)
-    val o = a.pos[0]
-    if (pyIsInstance(o, __pyNormalDistType)) { val q = __pyND(o); __pyMakeND(pyTypeOf(self), p.first + q.first, Math.hypot(p.second, q.second)) }
-    else { __pyMakeND(pyTypeOf(self), p.first + pyToFloat(o), p.second) }
+  m["cdf"] = __stMethod("cdf", ["self", "x"], null) { s ->
+    val nd = __stNormal(s[0])
+    val x = s[1]
+    if (!pyTruth(nd.sigma)) { throw __stError("cdf() not defined when sigma is zero") }
+    if (nd.floats and (x is float or x is int)) {
+      0.5 * Math.erfc((nd.fmu - (x is float ? x as float : (x as int).toFloat())) / (nd.fsigma * __stSqrt2))
+    } else {
+      __stCdfAt(nd, x)
+    }
+  }
+  m["inv_cdf"] = __stMethod("inv_cdf", ["self", "p"], null) { s ->
+    val nd = __stNormal(s[0])
+    val p = s[1]
+    if (pyLeB(p, 0.0) or pyGeB(p, 1.0)) { throw __stError("p must be in the range 0.0 < p < 1.0") }
+    __stInvCdf(pyRealArg(p), pyRealArg(nd.mu), pyRealArg(nd.sigma))
+  }
+  m["quantiles"] = __stMethod("quantiles", ["self", "n"], [4]) { s ->
+    val nd = __stNormal(s[0])
+    val n = pyIndex(s[1])
+    val mu = pyRealArg(nd.mu)
+    val sigma = pyRealArg(nd.sigma)
+    val out : List<any?> = []
+    for i in 1..<n { out.add(__stInvCdf(pyToFloat(pyDiv(i, n)), mu, sigma)) }
+    out
+  }
+  m["zscore"] = __stMethod("zscore", ["self", "x"], null) { s ->
+    val nd = __stNormal(s[0])
+    if (!pyTruth(nd.sigma)) { throw __stError("zscore() not defined when sigma is zero") }
+    pyDiv(pySub(s[1], nd.mu), nd.sigma)
+  }
+  m["overlap"] = __stMethod("overlap", ["self", "other"], null) { s ->
+    val a = __stNormal(s[0])
+    val b0 = __stNormalOf(s[1])
+    if (b0 == null) { throw pyTypeError("Expected another NormalDist instance") }
+    __stOverlap(a, b0!!)
+  }
+  fun prop(name : string, f : (StNormal) -> any?) {
+    m[name] = PyProperty(PyBuiltin(name, { args, kw -> f(__stNormal(args[0])) }), null, null, null)
+  }
+  prop("mean") { it.mu }
+  prop("median") { it.mu }
+  prop("mode") { it.mu }
+  prop("stdev") { it.sigma }
+  prop("variance") { __stVarianceOf(it) }
+  // The arithmetic: with another NormalDist (independent variables), or with a constant; each
+  // result a new NormalDist of the base class.
+  m["__add__"] = __stMethod("__add__", ["x1", "x2"], null) { s ->
+    val a = __stNormal(s[0])
+    val b = __stNormalOf(s[1])
+    b != null ? __stNewNormal(pyAdd(a.mu, b!!.mu), Math.hypot(pyRealArg(a.sigma), pyRealArg(b!!.sigma))) : __stNewNormal(pyAdd(a.mu, s[1]), a.sigma)
   }
   m["__radd__"] = m["__add__"]
-  m["__sub__"] = pyLibMethod("NormalDist", "__sub__") { self, a ->
-    val p = __pyND(self)
-    val o = a.pos[0]
-    if (pyIsInstance(o, __pyNormalDistType)) { val q = __pyND(o); __pyMakeND(pyTypeOf(self), p.first - q.first, Math.hypot(p.second, q.second)) }
-    else { __pyMakeND(pyTypeOf(self), p.first - pyToFloat(o), p.second) }
+  m["__sub__"] = __stMethod("__sub__", ["x1", "x2"], null) { s ->
+    val a = __stNormal(s[0])
+    val b = __stNormalOf(s[1])
+    b != null ? __stNewNormal(pySub(a.mu, b!!.mu), Math.hypot(pyRealArg(a.sigma), pyRealArg(b!!.sigma))) : __stNewNormal(pySub(a.mu, s[1]), a.sigma)
   }
-  m["__rsub__"] = pyLibMethod("NormalDist", "__rsub__") { self, a -> val p = __pyND(self); __pyMakeND(pyTypeOf(self), pyToFloat(a.pos[0]) - p.first, p.second) }
-  m["__mul__"] = pyLibMethod("NormalDist", "__mul__") { self, a -> val p = __pyND(self); val k = pyToFloat(a.pos[0]); __pyMakeND(pyTypeOf(self), p.first * k, p.second * Math.abs(k)) }
+  m["__rsub__"] = __stMethod("__rsub__", ["x1", "x2"], null) { s ->
+    // -(x1 - x2)
+    val a = __stNormal(s[0])
+    val d = __stNewNormal(pySub(a.mu, s[1]), a.sigma).value as StNormal
+    __stNewNormal(-d.fmu, d.sigma)
+  }
+  m["__mul__"] = __stMethod("__mul__", ["x1", "x2"], null) { s ->
+    val a = __stNormal(s[0])
+    val k = s[1]
+    val mu = pyMul(a.mu, k)
+    __stNewNormal(mu, pyMul(a.sigma, Math.abs(pyRealArg(k))))
+  }
   m["__rmul__"] = m["__mul__"]
-  m["__truediv__"] = pyLibMethod("NormalDist", "__truediv__") { self, a -> val p = __pyND(self); val k = pyToFloat(a.pos[0]); __pyMakeND(pyTypeOf(self), p.first / k, p.second / Math.abs(k)) }
-  m["__pos__"] = pyLibMethod("NormalDist", "__pos__") { self, a -> val p = __pyND(self); __pyMakeND(pyTypeOf(self), p.first, p.second) }
-  m["__neg__"] = pyLibMethod("NormalDist", "__neg__") { self, a -> val p = __pyND(self); __pyMakeND(pyTypeOf(self), -p.first, p.second) }
-  m["__eq__"] = pyLibMethod("NormalDist", "__eq__") { self, a ->
-    if (!pyIsInstance(a.pos[0], __pyNormalDistType)) { pyNotImplemented } else {
-      val p = __pyND(self)
-      val q = __pyND(a.pos[0])
-      p.first == q.first and p.second == q.second
-    }
+  m["__truediv__"] = __stMethod("__truediv__", ["x1", "x2"], null) { s ->
+    val a = __stNormal(s[0])
+    val k = s[1]
+    val mu = pyDiv(a.mu, k)
+    __stNewNormal(mu, pyDiv(a.sigma, Math.abs(pyRealArg(k))))
   }
-  m["__hash__"] = pyLibMethod("NormalDist", "__hash__") { self, a -> val p = __pyND(self); pyHash(PyTuple([p.first, p.second])) }
-  m["__repr__"] = pyLibMethod("NormalDist", "__repr__") { self, a ->
-    val p = __pyND(self)
-    "${pyTypeOf(self).name}(mu=${pyRepr(p.first)}, sigma=${pyRepr(p.second)})"
+  m["__pos__"] = __stMethod("__pos__", ["x1"], null) { s ->
+    val a = __stNormal(s[0])
+    __stNewNormal(a.mu, a.sigma)
+  }
+  m["__neg__"] = __stMethod("__neg__", ["x1"], null) { s ->
+    val a = __stNormal(s[0])
+    __stNewNormal(pyNeg(a.mu), a.sigma)
+  }
+  m["__eq__"] = __stMethod("__eq__", ["x1", "x2"], null) { s ->
+    val a = __stNormal(s[0])
+    val b = __stNormalOf(s[1])
+    b == null ? pyNotImplemented : pyEqB(a.mu, b!!.mu) and pyEqB(a.sigma, b!!.sigma)
+  }
+  m["__hash__"] = __stMethod("__hash__", ["self"], null) { s ->
+    val a = __stNormal(s[0])
+    pyHash(PyTuple([a.mu, a.sigma]))
+  }
+  m["__repr__"] = __stMethod("__repr__", ["self"], null) { s ->
+    val a = __stNormal(s[0])
+    "${pyTypeOf(s[0]).name}(mu=${pyRepr(a.mu)}, sigma=${pyRepr(a.sigma)})"
+  }
+  m["__getstate__"] = __stMethod("__getstate__", ["self"], null) { s ->
+    val a = __stNormal(s[0])
+    PyTuple([a.mu, a.sigma])
+  }
+  m["__setstate__"] = __stMethod("__setstate__", ["self", "state"], null) { s ->
+    val st = pyIterable(s[1])
+    (s[0] as PyObject).value = StNormal(st[0], st[1])
+    null
   }
   return pyLibClass("NormalDist", "statistics", [pyObjectType], m)
 }
 
-internal lazy val __pyLinearRegressionType : PyType =
+// The overlapping coefficient of two normal distributions (Inman and Bradley): the area under both
+// densities, from where the two cross.
+internal fun __stOverlap(a0 : StNormal, b0 : StNormal) : any? {
+  var x = a0
+  var y = b0
+  // X the narrower (or, as wide, the one with the lower mean).
+  if (pyLtB(PyTuple([y.sigma, y.mu]), PyTuple([x.sigma, x.mu]))) {
+    x = b0
+    y = a0
+  }
+  val xv = __stVarianceOf(x)
+  val yv = __stVarianceOf(y)
+  if (!pyTruth(xv) or !pyTruth(yv)) { throw __stError("overlap() not defined when sigma is zero") }
+  val dv = pySub(yv, xv)
+  val dm = Math.abs(pyRealArg(pySub(y.mu, x.mu)))
+  if (!pyTruth(dv)) {
+    // As wide: twice the area of NormalDist(dm, 2 sigma) below 0.
+    return 2.0 * (0.5 * Math.erfc(dm / (pyRealArg(pyMul(2.0, x.sigma)) * __stSqrt2)))
+  }
+  val a = pySub(pyMul(x.mu, yv), pyMul(y.mu, xv))
+  val b = pyMul(pyMul(x.sigma, y.sigma), Math.sqrt(pyRealArg(pyAdd(dm * dm, pyMul(dv, Math.ln(pyRealArg(pyDiv(yv, xv))))))))
+  val x1 = pyDiv(pyAdd(a, b), dv)
+  val x2 = pyDiv(pySub(a, b), dv)
+  return 1.0 - (Math.abs(__stCdfAt(y, x1) - __stCdfAt(x, x1)) + Math.abs(__stCdfAt(y, x2) - __stCdfAt(x, x2)))
+}
+
+internal fun __stCdfAt(nd : StNormal, x : any?) : float {
+  if (nd.floats and x is float) { return 0.5 * Math.erfc((nd.fmu - (x as float)) / (nd.fsigma * __stSqrt2)) }
+  return 0.5 * Math.erfc(pyRealArg(pyDiv(pySub(nd.mu, x), pyMul(nd.sigma, __stSqrt2))))
+}
+
+// ---- kde ----
+
+// A kernel: its density, its cumulative function, its inverse (for kde_random) and how far it
+// reaches (0 for all the way).
+internal class StKernel(val pdf : (float) -> float, val cdf : (float) -> float, val invcdf : (float) -> float, val support : float) {
+  // The normal kernel works on t as it is (so a Decimal t fails in its * or /); the rest on float(t).
+  var raw = false
+}
+
+// The kernel's density (or with `cum` its cumulative function) at t.
+internal fun __stKernelAt(k : StKernel, cum : bool, t : any?) : float {
+  if (t is float) { return cum ? k.cdf(t as float) : k.pdf(t as float) }
+  if (k.raw and !(t is int or t is bool)) {
+    if (cum) { return 0.5 * Math.erfc(pyRealArg(pyDiv(pyNeg(t), __stSqrt2))) }
+    return Math.exp(pyRealArg(pyMul(pyMul(-0.5, t), t))) / Math.sqrt(__stTau)
+  }
+  val f = pyToFloat(t)
+  return cum ? k.cdf(f) : k.pdf(f)
+}
+
+internal fun __stSumprodSmall(c : view List<float>, v : view List<float>) : float => __stSumprod(c, v)
+
+internal lazy val __stKernels : Map<string, StKernel> = __stMakeKernels()
+
+internal fun __stMakeKernels() : Map<string, StKernel> {
+  val k : Map<string, StKernel> = {:}
+  val pi = Math.pi
+  k["normal"] = StKernel({ t -> Math.exp(-0.5 * t * t) / Math.sqrt(__stTau) }, { t -> 0.5 * Math.erfc(-t / __stSqrt2) },
+                         { p -> __stInvCdf(p, 0.0, 1.0) }, 0.0)
+  k["normal"]!!.raw = true
+  k["logistic"] = StKernel({ t -> 0.5 / (1.0 + __stCosh(t)) }, { t -> 1.0 - 1.0 / (__stExp(t) + 1.0) },
+                           { p -> Math.ln(p / (1.0 - p)) }, 0.0)
+  k["sigmoid"] = StKernel({ t -> 1.0 / pi / __stCosh(t) }, { t -> 2.0 / pi * Math.atan(__stExp(t)) },
+                          { p -> Math.ln(Math.tan(pi / 2.0 * p)) }, 0.0)
+  k["rectangular"] = StKernel({ t -> 0.5 }, { t -> 0.5 * t + 0.5 }, { p -> 2.0 * p - 1.0 }, 1.0)
+  k["triangular"] = StKernel({ t -> 1.0 - Math.abs(t) },
+                             { t -> t < 0.0 ? t * t / 2.0 + t + 0.5 : -t * t / 2.0 + t + 0.5 },
+                             { p -> p < 0.5 ? Math.sqrt(2.0 * p) - 1.0 : 1.0 - Math.sqrt(2.0 - 2.0 * p) }, 1.0)
+  k["parabolic"] = StKernel({ t -> 0.75 * (1.0 - t * t) },
+                            { t -> __stSumprodSmall([-0.25, 0.75, 0.5], [__stPow(t, 3.0), t, 1.0]) },
+                            { p -> 2.0 * Math.cos((Math.acos(2.0 * p - 1.0) + pi) / 3.0) }, 1.0)
+  k["quartic"] = StKernel({ t -> 15.0 / 16.0 * __stPow(1.0 - t * t, 2.0) },
+                          { t -> __stSumprodSmall([3.0 / 16.0, -5.0 / 8.0, 15.0 / 16.0, 0.5], [__stPow(t, 5.0), __stPow(t, 3.0), t, 1.0]) },
+                          { p -> 0.0 }, 1.0)
+  k["triweight"] = StKernel({ t -> 35.0 / 32.0 * __stPow(1.0 - t * t, 3.0) },
+                            { t -> __stSumprodSmall([-5.0 / 32.0, 21.0 / 32.0, -35.0 / 32.0, 35.0 / 32.0, 0.5],
+                                                    [__stPow(t, 7.0), __stPow(t, 5.0), __stPow(t, 3.0), t, 1.0]) },
+                            { p -> 0.0 }, 1.0)
+  k["cosine"] = StKernel({ t -> pi / 4.0 * Math.cos(pi / 2.0 * t) }, { t -> 0.5 * Math.sin(pi / 2.0 * t) + 0.5 },
+                         { p -> 2.0 * Math.asin(2.0 * p - 1.0) / pi }, 1.0)
+  k["gauss"] = k["normal"]!!
+  k["uniform"] = k["rectangular"]!!
+  k["epanechnikov"] = k["parabolic"]!!
+  k["biweight"] = k["quartic"]!!
+  return k
+}
+
+// exp and cosh as Python's math gives them: OverflowError past the largest float.
+internal fun __stExp(t : float) : float {
+  val r = Math.exp(t)
+  if (r.isInfinite() and !t.isInfinite()) { throw pyOverflowError("math range error") }
+  return r
+}
+
+internal fun __stCosh(t : float) : float {
+  val r = Math.cosh(t)
+  if (r.isInfinite() and !t.isInfinite()) { throw pyOverflowError("math range error") }
+  return r
+}
+
+// The inverse of the quartic's or triweight's cumulative function at p: the root in [-1, 1] of
+// cdf(t) = p, found by bisection to the last bit and then the nearer of the two ends.
+internal fun __stInvertCdf(cdf : (float) -> float, p : float) : float {
+  var lo = -1.0
+  var hi = 1.0
+  if (p <= 0.0) { return -1.0 }
+  if (p >= 1.0) { return 1.0 }
+  for i in 0..<200 {
+    val mid = (lo + hi) / 2.0
+    if (mid == lo or mid == hi) { break }
+    if (cdf(mid) < p) { lo = mid } else { hi = mid }
+  }
+  return Math.abs(cdf(lo) - p) <= Math.abs(cdf(hi) - p) ? lo : hi
+}
+
+// kde's and kde_random's checks: the data, the bandwidth and the kernel's name, in CPython's order.
+internal fun __stKdeCheck(data : any?, h : any?, kernel : any?) : StKernel {
+  val n = pyLength(data)
+  if (n == 0) { throw __stError("Empty data sequence") }
+  val first = pyGetItem(data, 0)
+  if (!(first is int or first is float or first is bool or first is BigInt)) { throw pyTypeError("Data sequence must contain ints or floats") }
+  if (pyLeB(h, 0.0)) { throw __stError("Bandwidth h must be positive, not h=${pyRepr(h)}") }
+  val k : StKernel? = kernel is string and (kernel as string) in __stKernels.keys ? __stKernels[kernel as string] : null
+  if (k == null) { throw __stError("Unknown kernel name: ${pyRepr(kernel)}") }
+  return k!!
+}
+
+internal fun __stKde(data : any?, h : any?, kernel : any?, cumulative : any?) : any? {
+  val k = __stKdeCheck(data, h, kernel)
+  val cum = pyTruth(cumulative)
+  val name = cum ? "cdf" : "pdf"
+  var code : (any?) -> any? = { x -> null }
+  if (k.support == 0.0) {
+    // Reaching all the way: every point counts, the data and its size read at each call.
+    code = { x ->
+      val items = pyIterable(data)
+      val n = items.size
+      // Summed as Python's sum() sums floats.
+      val terms : List<any?> = []
+      for xi in items { terms.add(__stKernelAt(k, cum, pyDiv(pySub(x, xi), h))) }
+      cum ? pyDiv(pySum1(pyNewList(terms)), n) : pyDiv(pySum1(pyNewList(terms)), pyMul(n, h))
+    }
+  } else {
+    // Reaching only so far: the points within h * support of x, from a sorted copy made again
+    // whenever the data's size changes.
+    var sorted : List<any?> = []
+    var sortedSize = -1
+    val reach = pyMul(h, k.support)
+    code = { x ->
+      val n = pyLength(data)
+      if (n != sortedSize) {
+        sorted = __stSorted(data)
+        sortedSize = n
+      }
+      val i = __stBisectLeft(sorted, pySub(x, reach))
+      val j = __stBisectRight(sorted, pyAdd(x, reach))
+      // Summed as Python's sum() sums floats; the cumulative sum starting from the points below.
+      val terms : List<any?> = []
+      for at in i..<j { terms.add(__stKernelAt(k, cum, pyDiv(pySub(x, sorted[at]), h))) }
+      cum ? pyDiv(pySum2(pyNewList(terms), i), n) : pyDiv(pySum1(pyNewList(terms)), pyMul(n, h))
+    }
+  }
+  val f = PyFunction1(code, __stSpec(name, "kde.<locals>." + name, ["x"], 0, 1, 0), null, null)
+  f.doc = "${cum ? "CDF" : "PDF"} estimate with h=${pyRepr(h)} and kernel=${pyRepr(kernel)}"
+  return f
+}
+
+internal fun __stKdeRandom(data : any?, h : any?, kernel : any?, seed : any?) : any? {
+  val k = __stKdeCheck(data, h, kernel)
+  val rng = pyCall1(__pyRandomType, seed)
+  val name = kernel as string
+  val exact = name == "quartic" or name == "biweight" or name == "triweight"
+  val f = PyFunction0({ ->
+    val x = pyCallM1(rng, "choice", data)
+    val p = __pyRand(rng)
+    pyAdd(x, pyMul(h, exact ? __stInvertCdf(k.cdf, p) : k.invcdf(p)))
+  }, __stSpec("rand", "kde_random.<locals>.rand", [], 0, 0, 0), null, null)
+  f.doc = "Random KDE selection with h=${pyRepr(h)} and kernel=${pyRepr(kernel)}"
+  return f
+}
+
+// ---- The module's functions ----
+
+internal lazy val __stFmean : PyFunction = PyFunction2({ data0, weights ->
+  if (weights == null) {
+    val data = __stFloats(pyIterable(data0))
+    if (data.isEmpty()) { throw __stError("fmean requires at least one data point") }
+    pyFsum(data) / data.size.toFloat()
+  } else {
+    val data = __stList(data0)
+    val w = __stList(weights)
+    if (w.size != data.size) { throw __stError("data and weights must be the same length") }
+    val num = __stSumprodAny(data, w)
+    val den = pyFsum(__stFloats(w))
+    if (den == 0.0) { throw __stError("sum of weights must be non-zero") }
+    pyDiv(num, den)
+  }
+}, __stSpec("fmean", "fmean", ["data", "weights"], 0, 2, 0), [null], null)
+
+internal fun __stMean(data0 : any?) : any? {
+  val s = StSum(false)
+  for x in pyIterable(data0) { s.add(x) }
+  if (s.count == 0) { throw __stError("mean requires at least one data point") }
+  if (s.hasSpecial) { return __stConvertValue(pyDiv(s.special, s.count), s.type()) }
+  val t = s.s1.total()
+  val count = BigInt.of(s.count)
+  val g = t.first.gcd(count).abs()
+  return g.isZero or g == __stOne ? __stConvert(t.first, t.second * count, s.type()) : __stConvert(t.first / g, t.second * (count / g), s.type())
+}
+
+internal fun __stGeometricMean(data0 : any?) : any? {
+  var n = 0
+  var foundZero = false
+  val logs : List<float> = []
+  for x in pyIterable(data0) {
+    n += 1
+    if (pyGtB(x, 0.0)) {
+      logs.add(__stLog(x))
+    } else if (pyEqB(x, 0.0)) {
+      foundZero = true
+    } else if (pyUnwrap(x) is float and (pyUnwrap(x) as float).isNaN()) {
+      logs.add(pyNaN)
+    } else {
+      throw pyRaise(pyCallV(__stErrorType, ["No negative inputs allowed", x], null))
+    }
+  }
+  if (n == 0) { throw __stError("Must have a non-empty dataset") }
+  val total = pyFsum(logs)
+  if (total.isNaN()) { return total }
+  if (foundZero) { return total == pyInf ? pyNaN : 0.0 }
+  val r = Math.exp(total / n.toFloat())
+  if (r.isInfinite() and !total.isInfinite()) { throw pyOverflowError("math range error") }
+  return r
+}
+
+// math.log of a value above 0: an int's however large; anything else's as a float, which may
+// have come to 0.0 on the way.
+internal fun __stLog(x : any?) : float {
+  if (x is int or x is BigInt or x is bool) { return pyToFloat(pyCall1(__stMathLog, x)) }
+  val f = pyRealArg(x)
+  if (f <= 0.0) { throw pyValueError("expected a positive input, got ${pyRepr(f)}") }
+  return pyToFloat(pyCall1(__stMathLog, f))
+}
+
+internal lazy val __stMathLog : any? = pyGetAttr(pyImport("math", 0, pyNoModule), "log")
+
+internal fun __stHarmonicMean(data0 : any?, weights : any?) : any? {
+  val data = __stList(data0)
+  val n = data.size
+  if (n < 1) { throw __stError("harmonic_mean requires at least one data point") }
+  val errmsg = "harmonic mean does not support negative values"
+  if (n == 1 and weights == null) {
+    val x = data[0]
+    if (x is int or x is float or x is bool or x is BigInt or __frValue(x) != null or __dcIs(x) or
+        (x is PyObject and ((x as PyObject).cls.layout == 5 or (x as PyObject).cls.layout == 6))) {
+      if (pyLtB(x, 0)) { throw __stError(errmsg) }
+      return x
+    }
+    throw pyTypeError("unsupported type")
+  }
+  var sumW : any? = null
+  var ws : List<any?> = []
+  if (weights == null) {
+    for i in 0..<n { ws.add(1) }
+  } else {
+    ws = __stList(weights)
+    if (ws.size != n) { throw __stError("Number of weights does not match data size") }
+  }
+  // The weights checked first; then the terms w / x, each x checked as it comes, an x of 0 (with a
+  // weight) making the mean 0 at once.
+  if (weights != null) { for w in ws { if (pyLtB(w, 0)) { throw __stError(errmsg) } } }
+  val s = StSum(false)
+  for i in 0..<n {
+    val x = data[i]
+    val w = ws[i]
+    if (pyLtB(x, 0)) { throw __stError(errmsg) }
+    if (!pyTruth(w)) { continue }
+    try {
+      s.add(pyDiv(w, x))
+    } catch (e : PyError) {
+      if (pyIsInstance(e.exc, pyZeroDivisionErrorType)) { return 0 }
+      throw e
+    }
+  }
+  var swN = BigInt.of(n)
+  var swD = __stOne
+  if (weights != null) {
+    val sw = StSum(false)
+    for w in ws { sw.add(w) }
+    if (sw.hasSpecial) {
+      sumW = sw.special
+    } else {
+      val t = sw.s1.total()
+      swN = t.first
+      swD = t.second
+    }
+  }
+  if (s.hasSpecial) {
+    if (pyLeB(s.special, 0)) { throw __stError("Weighted sum must be positive") }
+    val top = sumW != null ? sumW : __frObject(__frType, swN, swD)
+    return __stConvertValue(pyDiv(top, s.special), s.type())
+  }
+  val t = s.s1.total()
+  if (t.first <= __stZero) { throw __stError("Weighted sum must be positive") }
+  if (sumW != null) { return __stConvertValue(pyDiv(sumW, __frObject(__frType, t.first, t.second)), s.type()) }
+  val num = swN * t.second
+  val den = swD * t.first
+  val g = num.gcd(den).abs()
+  return __stConvert(num / g, den / g, s.type())
+}
+
+internal fun __stMedianGrouped(data0 : any?, interval0 : any?) : any? {
+  val data = __stSorted(data0)
+  val n = data.size
+  if (n == 0) { throw __stError("no median for empty data") }
+  val x0 = data[n / 2]
+  val i = __stBisectLeft(data, x0)
+  val j = __stBisectRight(data, x0, i)
+  val interval = __stGroupedFloat(interval0)
+  val x = __stGroupedFloat(x0)
+  val low = x - interval / 2.0
+  return low + interval * (n.toFloat() / 2.0 - i.toFloat()) / (j - i).toFloat()
+}
+
+// float(v) as median_grouped makes it: a ValueError becomes "Value cannot be converted to a float".
+internal fun __stGroupedFloat(v : any?) : float {
+  try {
+    return pyToFloat(pyFloatOf1(v))
+  } catch (e : PyError) {
+    if (pyIsInstance(e.exc, pyValueErrorType)) { throw pyTypeError("Value cannot be converted to a float") }
+    throw e
+  }
+}
+
+// The distinct values of the data in the order first seen, and how many times each came, as a
+// Counter counts them: by hash and equality, a float NaN (which equals nothing) counted as the
+// one object the same NaN is in Python.
+internal class StTally(data : view List<any?>) {
+  val values : List<any?> = []
+  val counts : List<int> = []
+  init {
+    val at = PyDict()
+    var nanAt = -1
+    for x in data {
+      var i = -1
+      if (x is float and (x as float).isNaN()) {
+        if (nanAt < 0) { nanAt = values.size }
+        i = nanAt
+      } else {
+        var found : any? = pyUnbound
+        try {
+          found = at.get(x, pyUnbound)
+        } catch (e : PyError) {
+          // An unhashable value: TypeError "unhashable type: ...", as Counter gives it.
+          pyHash(x)
+          throw e
+        }
+        if (found === pyUnbound) {
+          at.set(x, values.size)
+        } else {
+          i = found as int
+        }
+      }
+      if (i < 0 or i == values.size) {
+        values.add(x)
+        counts.add(1)
+      } else {
+        counts[i] = counts[i] + 1
+      }
+    }
+  }
+}
+
+internal fun __stMode(data0 : any?) : any? {
+  val t = StTally(pyIterable(data0))
+  if (t.values.isEmpty()) { throw __stError("no mode for empty data") }
+  var best = 0
+  for i in 1..<t.values.size { if (t.counts[i] > t.counts[best]) { best = i } }
+  return t.values[best]
+}
+
+internal fun __stMultimode(data0 : any?) : any? {
+  val t = StTally(pyIterable(data0))
+  var most = 0
+  for c in t.counts { if (c > most) { most = c } }
+  val out : List<any?> = []
+  for i in t.values.indices { if (t.counts[i] == most) { out.add(t.values[i]) } }
+  return out
+}
+
+internal fun __stQuantiles(data0 : any?, n0 : any?, method : any?) : any? {
+  if (pyLtB(n0, 1)) { throw __stError("n must be at least 1") }
+  val data = __stSorted(data0)
+  val ld = data.size
+  if (ld == 0) { throw __stError("must have at least one data point") }
+  val n = pyIndex(n0)
+  val out : List<any?> = []
+  if (ld == 1) {
+    for i in 1..<n { out.add(data[0]) }
+    return out
+  }
+  if (pyEqB(method, "inclusive")) {
+    val m = ld - 1
+    for i in 1..<n {
+      val j = i * m / n
+      val delta = i * m - j * n
+      out.add(pyDiv(pyAdd(pyMul(data[j], n - delta), pyMul(data[j + 1], delta)), n))
+    }
+    return out
+  }
+  if (pyEqB(method, "exclusive")) {
+    val m = ld + 1
+    for i in 1..<n {
+      var j = i * m / n
+      if (j < 1) { j = 1 }
+      if (j > ld - 1) { j = ld - 1 }
+      val delta = i * m - j * n
+      out.add(pyDiv(pyAdd(pyMul(data[j - 1], n - delta), pyMul(data[j], delta)), n))
+    }
+    return out
+  }
+  throw pyValueError("Unknown method: ${pyRepr(method)}")
+}
+
+internal fun __stMedian(data0 : any?, which : int) : any? {
+  val data = __stSorted(data0)
+  val n = data.size
+  if (n == 0) { throw __stError("no median for empty data") }
+  if (n % 2 == 1) { return data[n / 2] }
+  return when (which) {
+    0 -> pyDiv(pyAdd(data[n / 2 - 1], data[n / 2]), 2)
+    1 -> data[n / 2 - 1]
+    else -> data[n / 2]
+  }
+}
+
+internal fun __stCovariance(x0 : any?, y0 : any?) : any? {
+  val p = __stPairs("covariance", x0, y0)
+  val n = p.first.size
+  val dx = __stDeviations(p.first, n).first
+  val dy = __stDeviations(p.second, n).first
+  return __stSumprod(dx, dy) / (n - 1).toFloat()
+}
+
+internal fun __stCorrelation(x0 : any?, y0 : any?, method : any?) : any? {
+  val p = __stPairs("correlation", x0, y0)
+  val n = p.first.size
+  if (!pyEqB(method, "linear") and !pyEqB(method, "ranked")) { throw pyValueError("Unknown method: ${pyRepr(method)}") }
+  var x : List<float> = []
+  var y : List<float> = []
+  if (pyEqB(method, "ranked")) {
+    val start = (n - 1).toFloat() / -2.0
+    x = __stRanks(p.first, start)
+    y = __stRanks(p.second, start)
+  } else {
+    x = __stDeviations(p.first, n).first
+    y = __stDeviations(p.second, n).first
+  }
+  val sxy = __stSumprod(x, y)
+  val sxx = __stSumprod(x, x)
+  val syy = __stSumprod(y, y)
+  val den = __stSqrtProd(sxx, syy)
+  if (den == 0.0) { throw __stError("at least one of the inputs is constant") }
+  return sxy / den
+}
+
+internal fun __stLinearRegression(x0 : any?, y0 : any?, proportional : any?) : any? {
+  val p = __stPairs("linear regression", x0, y0)
+  val n = p.first.size
+  if (pyTruth(proportional)) {
+    val sxy = pyAdd(__stSumprodAny(p.first, p.second), 0.0)
+    val sxx = __stSumprodAny(p.first, p.first)
+    if (pyEqB(sxx, 0)) { throw __stError("x is constant") }
+    return pyCallV(__stLinearRegressionType, [pyDiv(sxy, sxx), 0.0], null)
+  }
+  val dx = __stDeviations(p.first, n)
+  val dy = __stDeviations(p.second, n)
+  val sxy = __stSumprod(dx.first, dy.first)
+  val sxx = __stSumprod(dx.first, dx.first)
+  if (sxx == 0.0) { throw __stError("x is constant") }
+  val slope = sxy / sxx
+  return pyCallV(__stLinearRegressionType, [slope, dy.second - slope * dx.second], null)
+}
+
+internal lazy val __stLinearRegressionType : PyType =
   pyNamedTuple(PyArgs(["LinearRegression", PyTuple(["slope", "intercept"]), "statistics"], ["module"], "namedtuple()"))
 
 fun pyStatisticsModule() : PyModule {
   val m : Map<string, any?> = {:}
-  m["StatisticsError"] = __pyStatisticsErrorType
-  m["mean"] = __pyB("mean") { a ->
-    val data = pyIterable(a.pos[0])
-    if (data.isEmpty()) { throw __pyStatError("mean requires at least one data point") }
-    val s = __pySum(data)
-    if (s.special != null) { s.special!! } else { __pyConvert(s.n, s.d * BigInt.of(s.count), s.kind) }
+  fun one(name : string, code : (any?) -> any?) {
+    m[name] = PyFunction1(code, __stSpec(name, name, ["data"], 0, 1, 0), null, null)
   }
-  m["fmean"] = __pyB("fmean") { a ->
-    val data = __pyFloats(a.pos[0])
-    val weights = a.pos.size > 1 ? a.pos[1] : a.get("weights", null)
-    if (weights == null) {
-      if (data.isEmpty()) { throw __pyStatError("fmean requires at least one data point") }
-      pyFsum(data) / data.size.toFloat()
-    } else {
-      val w = __pyFloats(weights)
-      if (w.size != data.size) { throw __pyStatError("data and weights must be the same length") }
-      val den = pyFsum(w)
-      if (den == 0.0) { throw __pyStatError("sum of weights must be non-zero") }
-      pySumprodFloats(data, w) / den
-    }
-  }
-  m["geometric_mean"] = __pyB("geometric_mean") { a ->
-    var n = 0
-    var foundZero = false
-    val logs : List<float> = []
-    for x in pyIterable(a.pos[0]) {
-      n += 1
-      val v = pyRealArg(x)
-      if (v > 0.0 or v.isNaN()) { logs.add(Math.ln(v)) }
-      else if (v == 0.0) { foundZero = true }
-      else { throw __pyStatError("No negative inputs allowed") }
-    }
-    if (n == 0) { throw __pyStatError("Must have a non-empty dataset") }
-    val total = pyFsum(logs)
-    if (total.isNaN()) { total } else if (foundZero) { total == pyInf ? pyNaN : 0.0 } else { Math.exp(total / n.toFloat()) }
-  }
-  m["harmonic_mean"] = __pyB("harmonic_mean") { a ->
-    val data = pyIterable(a.pos[0])
-    val errmsg = "harmonic mean does not support negative values"
-    val n = data.size
-    if (n < 1) { throw __pyStatError("harmonic_mean requires at least one data point") }
-    val weights = a.pos.size > 1 ? a.pos[1] : a.get("weights", null)
-    if (n == 1 and weights == null) {
-      val x = data[0]
-      if (pyTruth(pyLt(x, 0))) { throw __pyStatError(errmsg) }
-      x
-    } else {
-      val ws : view List<any?> = weights == null ? data.map { 1 as any? } : pyIterable(weights)
-      if (ws.size != n) { throw __pyStatError("Number of weights does not match data size") }
-      for w in ws { if (pyTruth(pyLt(w, 0))) { throw __pyStatError(errmsg) } }
-      val sw = weights == null ? null : __pySum(ws)
-      var zero = false
-      val terms : List<any?> = []
-      for i in 0..<n {
-        val x = data[i]
-        if (pyTruth(pyLt(x, 0))) { throw __pyStatError(errmsg) }
-        if (!pyTruth(ws[i])) { terms.add(0); continue }
-        if (pyEqB(x, 0)) { zero = true; break }
-        terms.add(pyDiv(ws[i], x))
-      }
-      if (zero) { 0 } else {
-        val t = __pySum(terms)
-        if (t.special == null and !(t.n > 0)) { throw __pyStatError("Weighted sum must be positive") }
-        val swN = sw == null ? BigInt.of(n) : sw!!.n
-        val swD = sw == null ? BigInt.of(1) : sw!!.d
-        __pyConvert(swN * t.d, swD * t.n, t.kind)
-      }
-    }
-  }
-  m["median"] = __pyB("median") { a ->
-    val data = __pySorted(a.pos[0])
-    val n = data.size
-    if (n == 0) { throw __pyStatError("no median for empty data") }
-    if (n % 2 == 1) { data[n / 2] } else { pyDiv(pyAdd(data[n / 2 - 1], data[n / 2]), 2) }
-  }
-  m["median_low"] = __pyB("median_low") { a ->
-    val data = __pySorted(a.pos[0])
-    val n = data.size
-    if (n == 0) { throw __pyStatError("no median for empty data") }
-    n % 2 == 1 ? data[n / 2] : data[n / 2 - 1]
-  }
-  m["median_high"] = __pyB("median_high") { a ->
-    val data = __pySorted(a.pos[0])
-    if (data.isEmpty()) { throw __pyStatError("no median for empty data") }
-    data[data.size / 2]
-  }
-  m["median_grouped"] = __pyB("median_grouped") { a ->
-    val data = __pySorted(a.pos[0])
-    val n = data.size
-    if (n == 0) { throw __pyStatError("no median for empty data") }
-    val x = data[n / 2]
-    val i = data.indexOfFirst { !pyTruth(pyLt(it, x)) }
-    var j = i
-    while (j < n and !pyTruth(pyLt(x, data[j]))) { j += 1 }
-    val interval = pyToFloat(pyFloatOf1(a.pos.size > 1 ? a.pos[1] : a.get("interval", 1.0)))
-    val xf = pyToFloat(pyFloatOf1(x))
-    val low = xf - interval / 2.0
-    low + interval * (n.toFloat() / 2.0 - i.toFloat()) / (j - i).toFloat()
-  }
-  m["mode"] = __pyB("mode") { a ->
-    val data = pyIterable(a.pos[0])
-    if (data.isEmpty()) { throw __pyStatError("no mode for empty data") }
-    val counts = PyDict()
-    for x in data { counts.set(x, pyAdd(counts.get(x, 0), 1)) }
-    var best : any? = null
-    var bestCount = -1
-    for k in counts.keyList() {
-      val c = pyIndex(counts.get(k, 0))
-      if (c > bestCount) { best = k; bestCount = c }
-    }
-    best
-  }
-  m["multimode"] = __pyB("multimode") { a ->
-    val counts = PyDict()
-    for x in pyIterable(a.pos[0]) { counts.set(x, pyAdd(counts.get(x, 0), 1)) }
-    var most = 0
-    for k in counts.keyList() { most = Math.max(most, pyIndex(counts.get(k, 0))) }
-    pyNewList(counts.keyList().filter { pyIndex(counts.get(it, 0)) == most }.toList())
-  }
-  fun variance(name : string, population : bool, root : bool) {
-    m[name] = __pyB(name) { a ->
-      val data = pyIterable(a.pos[0])
-      val c = a.pos.size > 1 ? a.pos[1] : a.get(population ? "mu" : "xbar", null)
-      val ss = __pySS(data, c)
-      val least = population ? 1 : 2
-      if (ss.count < least) {
-        val what = root ? (population ? "pstdev" : "stdev") : (population ? "pvariance" : "variance")
-        throw __pyStatError("$what requires at least ${population ? "one data point" : "two data points"}")
-      }
-      if (ss.special != null) { ss.special!! } else {
-        val div = BigInt.of(population ? ss.count : ss.count - 1)
-        if (root) { pySqrtOfRatio(ss.ssN, ss.ssD * div) } else { __pyConvert(ss.ssN, ss.ssD * div, ss.kind) }
-      }
-    }
-  }
-  variance("variance", false, false)
-  variance("pvariance", true, false)
-  variance("stdev", false, true)
-  variance("pstdev", true, true)
-  m["quantiles"] = __pyB("quantiles") { a ->
-    a.only(["n", "method"])
-    val n = pyIndex(a.get("n", 4))
-    val method = a.get("method", "exclusive")
-    if (n < 1) { throw __pyStatError("n must be at least 1") }
-    val data = __pySorted(a.pos[0])
-    val ld = data.size
-    val out : List<any?> = []
-    if (ld < 2) {
-      if (ld == 1) { for i in 0..<(n - 1) { out.add(data[0]) } } else { throw __pyStatError("must have at least one data point") }
-    } else if (method == "inclusive") {
-      val mm = ld - 1
-      for i in 1..<n {
-        val j = (i * mm) / n
-        val delta = (i * mm) % n
-        out.add(pyDiv(pyAdd(pyMul(data[j], n - delta), pyMul(data[j + 1], delta)), n))
-      }
-    } else if (method == "exclusive") {
-      val mm = ld + 1
-      for i in 1..<n {
-        var j = i * mm / n
-        j = j < 1 ? 1 : j > ld - 1 ? ld - 1 : j
-        val delta = i * mm - j * n
-        out.add(pyDiv(pyAdd(pyMul(data[j - 1], n - delta), pyMul(data[j], delta)), n))
-      }
-    } else { throw pyValueError("Unknown method: ${pyRepr(method)}") }
-    pyNewList(out)
-  }
-  m["covariance"] = __pyB("covariance") { a ->
-    val x = __pyFloats(a.pos[0])
-    val y = __pyFloats(a.pos[1])
-    val n = x.size
-    if (y.size != n) { throw __pyStatError("covariance requires that both inputs have same number of data points") }
-    if (n < 2) { throw __pyStatError("covariance requires at least two data points") }
-    val xbar = pyFsum(x) / n.toFloat()
-    val ybar = pyFsum(y) / n.toFloat()
-    pySumprodFloats(x.map { it - xbar }, y.map { it - ybar }) / (n - 1).toFloat()
-  }
-  m["correlation"] = __pyB("correlation") { a ->
-    a.only(["method"])
-    var x = __pyFloats(a.pos[0])
-    var y = __pyFloats(a.pos[1])
-    val n = x.size
-    if (y.size != n) { throw __pyStatError("correlation requires that both inputs have same number of data points") }
-    if (n < 2) { throw __pyStatError("correlation requires at least two data points") }
-    val method = a.get("method", "linear")
-    if (method != "linear" and method != "ranked") { throw pyValueError("Unknown method: ${pyRepr(method)}") }
-    if (method == "ranked") {
-      val start = (n - 1).toFloat() / -2.0
-      x = __pyRank(pyIterable(a.pos[0]), start)
-      y = __pyRank(pyIterable(a.pos[1]), start)
-    } else {
-      val xbar = pyFsum(x) / n.toFloat()
-      val ybar = pyFsum(y) / n.toFloat()
-      x = x.map { it - xbar }
-      y = y.map { it - ybar }
-    }
-    val sxy = pySumprodFloats(x, y)
-    val sxx = pySumprodFloats(x, x)
-    val syy = pySumprodFloats(y, y)
-    val den = __pySqrtProd(sxx, syy)
-    if (den == 0.0) { throw __pyStatError("at least one of the inputs is constant") }
-    sxy / den
-  }
-  m["linear_regression"] = __pyB("linear_regression") { a ->
-    a.only(["proportional"])
-    var x = __pyFloats(a.pos[0])
-    var y = __pyFloats(a.pos[1])
-    val n = x.size
-    if (y.size != n) { throw __pyStatError("linear regression requires that both inputs have same number of data points") }
-    if (n < 2) { throw __pyStatError("linear regression requires at least two data points") }
-    val proportional = pyTruth(a.get("proportional", false))
-    var xbar = 0.0
-    var ybar = 0.0
-    if (!proportional) {
-      xbar = pyFsum(x) / n.toFloat()
-      ybar = pyFsum(y) / n.toFloat()
-      x = x.map { it - xbar }
-      y = y.map { it - ybar }
-    }
-    val sxy = pySumprodFloats(x, y) + 0.0
-    val sxx = pySumprodFloats(x, x)
-    if (sxx == 0.0) { throw __pyStatError("x is constant") }
-    val slope = sxy / sxx
-    val intercept = proportional ? 0.0 : ybar - slope * xbar
-    pyCallV(__pyLinearRegressionType, [slope, intercept], null)
-  }
-  m["LinearRegression"] = __pyLinearRegressionType
-  m["NormalDist"] = __pyNormalDistType
+  m["StatisticsError"] = __stErrorType
+  m["NormalDist"] = __stNormalType
+  m["LinearRegression"] = __stLinearRegressionType
+  one("mean") { d -> __stMean(d) }
+  m["fmean"] = __stFmean
+  one("geometric_mean") { d -> __stGeometricMean(d) }
+  m["harmonic_mean"] = PyFunction2({ d, w -> __stHarmonicMean(d, w) }, __stSpec("harmonic_mean", "harmonic_mean", ["data", "weights"], 0, 2, 0), [null], null)
+  one("median") { d -> __stMedian(d, 0) }
+  one("median_low") { d -> __stMedian(d, 1) }
+  one("median_high") { d -> __stMedian(d, 2) }
+  m["median_grouped"] = PyFunction2({ d, i -> __stMedianGrouped(d, i) }, __stSpec("median_grouped", "median_grouped", ["data", "interval"], 0, 2, 0), [1.0], null)
+  one("mode") { d -> __stMode(d) }
+  one("multimode") { d -> __stMultimode(d) }
+  m["quantiles"] = PyFunction3({ d, n, method -> __stQuantiles(d, n, method) },
+                               __stSpec("quantiles", "quantiles", ["data", "n", "method"], 0, 1, 2), null, pyKwDefaults(["n", 4, "method", "exclusive"]))
+  m["pvariance"] = PyFunction2({ d, mu -> __stVariance("pvariance", d, mu, false, false) }, __stSpec("pvariance", "pvariance", ["data", "mu"], 0, 2, 0), [null], null)
+  m["variance"] = PyFunction2({ d, xbar -> __stVariance("variance", d, xbar, true, false) }, __stSpec("variance", "variance", ["data", "xbar"], 0, 2, 0), [null], null)
+  m["pstdev"] = PyFunction2({ d, mu -> __stVariance("pstdev", d, mu, false, true) }, __stSpec("pstdev", "pstdev", ["data", "mu"], 0, 2, 0), [null], null)
+  m["stdev"] = PyFunction2({ d, xbar -> __stVariance("stdev", d, xbar, true, true) }, __stSpec("stdev", "stdev", ["data", "xbar"], 0, 2, 0), [null], null)
+  m["covariance"] = PyFunction2({ x, y -> __stCovariance(x, y) }, __stSpec("covariance", "covariance", ["x", "y"], 2, 2, 0), null, null)
+  m["correlation"] = PyFunction3({ x, y, method -> __stCorrelation(x, y, method) },
+                                 __stSpec("correlation", "correlation", ["x", "y", "method"], 2, 2, 1), null, pyKwDefaults(["method", "linear"]))
+  m["linear_regression"] = PyFunction3({ x, y, prop -> __stLinearRegression(x, y, prop) },
+                                       __stSpec("linear_regression", "linear_regression", ["x", "y", "proportional"], 2, 2, 1), null, pyKwDefaults(["proportional", false]))
+  m["kde"] = PyFunction4({ d, h, kernel, cum -> __stKde(d, h, kernel, cum) },
+                         __stSpec("kde", "kde", ["data", "h", "kernel", "cumulative"], 0, 3, 1), ["normal"], pyKwDefaults(["cumulative", false]))
+  m["kde_random"] = PyFunction4({ d, h, kernel, seed -> __stKdeRandom(d, h, kernel, seed) },
+                                __stSpec("kde_random", "kde_random", ["data", "h", "kernel", "seed"], 0, 3, 1), ["normal"], pyKwDefaults(["seed", null]))
   return pyNativeModule("statistics", m)
 }
 
-// The random module, as `import random` gives it (made now if no program has imported it yet).
-internal fun __pyRandomModuleNow() : any? {
-  val had = pyModules.get("random", pyUnbound)
-  if (had !== pyUnbound) { return had }
-  val m = __pyModuleMakers()["random"]!!()
-  pyModules.set("random", m)
-  return m
-}
+// t ** k for a float t, as Python's ** gives it.
+internal fun __stPow(t : float, k : float) : float => pyToFloat(pyPow(t, k))
