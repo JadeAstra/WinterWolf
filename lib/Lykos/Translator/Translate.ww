@@ -2144,6 +2144,35 @@ internal class JsTranslator(val tree : JsProgram, val source : string, val file 
   // ---- Patterns ----
 
   // A pattern given `value` (a WinterWolf name or code): its names declared (`init`) or assigned.
+  // A parameter that is an object pattern of plain names (`p`, `op` its pattern), from `value`:
+  // where it is jsKwPassed, from the call's literal's values instead (jsCallKw1_0 to 3_4), each name at its
+  // turn as reading the object would give it: the literal's value, else Object.prototype's, else
+  // (a getter there, which would see the object) from the object, made then, once.
+  // `names`: the body's site and the literal's four values.
+  fun kwBind(p : JsNode, op : JsObjectPattern, value : string, names : view List<string>) {
+    val values = names.drop(1).join(", ")
+    emit("if (" + value + " === jsKwPassed) {")
+    val m = fresh("km")
+    val o = fresh("ko")
+    emit("val " + m + " = " + names[0] + ".map")
+    emit("var " + o + " : any? = null")
+    var i = 0
+    for prop in op.properties {
+      val pr = prop as JsProperty
+      val key = jsWwString((pr.key as JsIdentifier).name)
+      val prep = prepareTarget(pr.value, true)
+      val v = fresh("j")
+      emit("var " + v + " : any? = jsKwGiven(" + m + ", " + i.toString() + ", " + values + ")")
+      emit("if (" + v + " === jsKwAbsent) { " + v + " = jsKwInherited(" + key + "); if (" + v + " === jsKwAbsent) { if (" + o + " === null) { " + o +
+           " = jsKwObject(" + names[0] + ", " + values + ") }; " + v + " = jsGet(" + o + ", " + key + ") } }")
+      bindPattern(pr.value, v, true, null, prep)
+      i += 1
+    }
+    emit("} else {")
+    bindPattern(p, value, true)
+    emit("}")
+  }
+
   fun bindPattern(p : JsNode, value : string, init : bool, what : string? = null, prepared : ((string) -> string)? = null) {
     if (prepared !== null and (p is JsMemberExpression or p is JsAssignmentPattern or p is JsIdentifier)) {
       if (p is JsAssignmentPattern) {
@@ -2190,7 +2219,13 @@ internal class JsTranslator(val tree : JsProgram, val source : string, val file 
         taken.add(kt)
         val prep = prepareTarget(pr.value, init)
         val v = fresh("j")
-        emit("val " + v + " = jsGetElem(" + t + ", " + kt + ")")
+        // A plain name's read through a site of its own, as o.name's (siteFor); else as o[k].
+        val site = !pr.computed and pr.key is JsIdentifier ? siteFor((pr.key as JsIdentifier).name) : null
+        if (site !== null) {
+          emit("val " + v + " = jsGetAt(" + t + ", " + jsWwString((pr.key as JsIdentifier).name) + ", " + site!! + ")")
+        } else {
+          emit("val " + v + " = jsGetElem(" + t + ", " + kt + ")")
+        }
         bindPattern(pr.value, v, init, null, prep)
       }
     } else if (p is JsArrayPattern) {
@@ -2395,21 +2430,50 @@ internal class JsTranslator(val tree : JsProgram, val source : string, val file 
     // arguments.callee: the function itself.
     if (!arrow and uses.usesArguments and selfVar === null) { selfVar = fresh("self") }
     // Its body called with this and its arguments as they are (JsFunc.d0 to d3, jsCallNamed1 and
-    // the like), its own lambda: for a plain function of no more than three plain parameters, of
-    // names of their own, that needs no list of them (no arguments, no new.target, no direct eval).
+    // the like), its own lambda: for a plain function of no more than three parameters, none a
+    // rest, plain names of their own or with defaults or patterns (each bound from its value as
+    // from the list's), that needs no list of them (no arguments, no new.target, no direct eval).
     var directCount = -1
     if (!lambdaOnly and !f.isGenerator and !f.isAsync and !derived and ctorClass === null and f.params.size <= 3 and
-        f.params.all { it is JsIdentifier } and !uses.usesArguments and !uses.usesNewTarget) {
+        !f.params.any { it is JsRestElement } and !uses.usesArguments and !uses.usesNewTarget) {
       val seen : List<string> = []
+      var plainNames = 0
       for p in f.params {
-        val nm = (p as JsIdentifier).name
-        if (!(nm in seen)) { seen.add(nm) }
+        if (p is JsIdentifier) {
+          plainNames += 1
+          val nm = (p as JsIdentifier).name
+          if (!(nm in seen)) { seen.add(nm) }
+        }
       }
-      if (seen.size == f.params.size) { directCount = f.params.size }
+      if (seen.size == plainNames) { directCount = f.params.size }
     }
     val ps : List<string> = []
     if (directCount >= 0) {
       for p in f.params { ps.add(fresh("p")) }
+    }
+    // Of those parameters, the last that is an object pattern of plain names ({ a, b = 1 }, with a
+    // default or not): a call whose last argument is an object literal in its place passes the
+    // literal's values, not the object (jsCallKw1_0 to 3_4; JsFunc.kw). Its body then takes three
+    // parameters, the call's site and the literal's four values.
+    var kwAt = -1
+    var kwPattern : JsObjectPattern? = null
+    val kwNames : List<string> = []
+    if (directCount >= 0) {
+      var k = 0
+      for p in f.params {
+        var op : JsObjectPattern? = null
+        if (p is JsObjectPattern) { op = p as JsObjectPattern }
+        if (p is JsAssignmentPattern and (p as JsAssignmentPattern).left is JsObjectPattern) { op = (p as JsAssignmentPattern).left as JsObjectPattern }
+        if (op !== null and op!!.properties.all { it is JsProperty and !(it as JsProperty).computed and (it as JsProperty).key is JsIdentifier }) {
+          kwAt = k
+          kwPattern = op
+        }
+        k += 1
+      }
+      if (kwAt >= 0) {
+        while (ps.size < 3) { ps.add(fresh("p")) }
+        for i in 0..<5 { kwNames.add(fresh(i == 0 ? "ks" : "kl")) }
+      }
     }
     // A class's constructor (made by jsMakeClass, not here): itself is the class's variable.
     if (lambdaOnly and ctorClass !== null and selfVar !== null) { selfVar = ctorClass }
@@ -2500,8 +2564,10 @@ internal class JsTranslator(val tree : JsProgram, val source : string, val file 
           emit(initName(p as JsIdentifier, directCount >= 0 ? ps[i] : "jsArg(" + a + ", " + i.toString() + ")"))
         } else if (p is JsRestElement) {
           bindPattern((p as JsRestElement).argument, "jsRest(" + a + ", " + i.toString() + ")", true)
+        } else if (i == kwAt) {
+          kwBind(p, kwPattern!!, ps[i], kwNames)
         } else {
-          bindPattern(p, "jsArg(" + a + ", " + i.toString() + ")", true)
+          bindPattern(p, directCount >= 0 ? ps[i] : "jsArg(" + a + ", " + i.toString() + ")", true)
         }
         i += 1
       }
@@ -2561,12 +2627,32 @@ internal class JsTranslator(val tree : JsProgram, val source : string, val file 
         unpack.add(", jsArg(" + a + ", " + k.toString() + ")")
         k += 1
       }
+      if (kwAt >= 0) {
+        while (unpack.size < 3) { unpack.add(", jsUndefined") }
+        unpack.add(", jsNoKwSite, jsUndefined, jsUndefined, jsUndefined, jsUndefined")
+      }
       lambda = "{ " + t + " : any?, " + a + " : List<any?>, " + n + " : any? -> " + dv + "(" + t + unpack.join("") + ") }"
     }
     var made = "jsFunction(" + lambda + ", " + jsWwString(name) + ", " + paramsLength(f.params).toString() + ", " + kindCode + ", " +
                (strictHere ? "true" : "false") + ", " + sourceRef() + ", " + (textFrom >= 0 ? textFrom : f.start).toString() + ", " +
                f.end.toString() + ")"
-    if (directCount >= 0) {
+    if (directCount >= 0 and kwAt >= 0) {
+      // Its body takes a call's literal's values too: its d entry and code call it with the
+      // object in the pattern's place (jsNoKwSite and no values), jsCallKw1_0 to 3_4 with the values.
+      val fv = fresh("fn")
+      val dl = ctx.label + "@ { " + t + " : any?" + ps.map { ", " + it + " : any?" }.join("") + ", " + kwNames[0] + " : JsKwSite" +
+               kwNames.drop(1).map { ", " + it + " : any?" }.join("") + " ->\n" + code + "}" + markText()
+      val xs : List<string> = []
+      for k in 0..<directCount { xs.add(fresh("x")) }
+      val given : List<string> = []
+      for k in 0..<3 { given.add(k < directCount ? xs[k] : "jsUndefined") }
+      val rest = ", jsNoKwSite, jsUndefined, jsUndefined, jsUndefined, jsUndefined)"
+      val entry = "{ " + t + " : any?" + xs.map { ", " + it + " : any?" }.join("") + " -> " + dv + "(" + t + ", " + given.join(", ") + rest + " }"
+      val keys = fresh("jsKwKeys")
+      head.append("private val " + keys + " : List<string> = [" + kwPattern!!.properties.map { jsWwString(((it as JsProperty).key as JsIdentifier).name) }.join(", ") + "]\n")
+      made = "run { val " + dv + " = " + dl + "; val " + fv + " = " + made + "; " + fv + ".d" + directCount.toString() + " = " + entry + "; " +
+             fv + ".kw = " + dv + "; " + fv + ".kwAt = " + kwAt.toString() + "; " + fv + ".kwKeys = " + keys + "; " + fv + " }"
+    } else if (directCount >= 0) {
       val fv = fresh("fn")
       val dl = ctx.label + "@ { " + t + " : any?" + ps.map { ", " + it + " : any?" }.join("") + " ->\n" + code + "}" + markText()
       made = "run { val " + dv + " = " + dl + "; val " + fv + " = " + made + "; " + fv + ".d" + directCount.toString() + " = " + dv + "; " + fv + " }"
@@ -3310,6 +3396,31 @@ internal class JsTranslator(val tree : JsProgram, val source : string, val file 
   // like (with no list, where the function has a body to call so); else with their list, made by
   // `args`. `nodes` the arguments, where they are a call's own.
   fun invokeCode(f : string, t : string, nodes : view List<JsNode>?, args : () -> string, what : string) : string {
+    // Its last argument an object literal of up to four plain keys: its values passed as they
+    // are where the function takes them so, the object never made (jsCallKw1_0 to 3_4).
+    if (nodes !== null and nodes!!.size >= 1 and nodes!!.size <= 3 and !nodes!!.any { it is JsSpreadElement } and nodes!!.last() is JsObjectExpression) {
+      val lit = nodes!!.last() as JsObjectExpression
+      val litKeys = plainLiteralKeys(lit)
+      if (litKeys !== null and litKeys!!.size <= 4) {
+        val keys = litKeys!!
+        val at = nodes!!.size - 1
+        val site = fresh("jsKw")
+        (codeKind != 0 ? runHead : head).append((codeKind != 0 ? "val " : "private val ") + site + " = JsKwSite(" + at.toString() + ", [" +
+                                                keys.map { jsWwString(it) }.join(", ") + "], " + literalShape(keys) + ")\n")
+        // The function first, then the arguments before the literal and the literal's values, in
+        // order (jsCallKw<arguments>_<values> passes the values, or makes the object, as the
+        // function takes them).
+        val parts : List<string> = [site, f, t]
+        for k in 0..<at { parts.add(expr(nodes!![k]).code) }
+        var i = 0
+        for p in lit.properties {
+          parts.add(named((p as JsProperty).value, keys[i]))
+          i += 1
+        }
+        parts.add(what)
+        return "jsCallKw" + nodes!!.size.toString() + "_" + keys.size.toString() + "(" + parts.join(", ") + ")"
+      }
+    }
     if (nodes !== null and nodes!!.size <= 3 and !nodes!!.any { it is JsSpreadElement }) {
       val parts : List<string> = [f, t]
       for x in nodes!! { parts.add(expr(x).code) }
@@ -3595,42 +3706,45 @@ internal class JsTranslator(val tree : JsProgram, val source : string, val file 
   }
 
   // An object literal: made with its shape at once where its keys are plain and known.
-  fun objectLiteral(o : JsObjectExpression) : string {
+  // A literal's keys where they are plain and known (no spread, computed key, accessor, method,
+  // __proto__, index or key twice), else null.
+  fun plainLiteralKeys(o : JsObjectExpression) : List<string>? {
     val keys : List<string> = []
-    var plain = true
     for p in o.properties {
-      if (!(p is JsProperty)) {
-        plain = false
-        break
-      }
+      if (!(p is JsProperty)) { return null }
       val pr = p as JsProperty
-      if (pr.computed or pr.kind != "init" or pr.method) {
-        plain = false
-        break
-      }
+      if (pr.computed or pr.kind != "init" or pr.method) { return null }
       var k = ""
       if (pr.key is JsIdentifier) {
         k = (pr.key as JsIdentifier).name
       } else if (pr.key is JsLiteral and (pr.key as JsLiteral).value is string) {
         k = (pr.key as JsLiteral).value as string
       } else {
-        plain = false
-        break
+        return null
       }
-      if (k == "__proto__" or k in keys or jsArrayIndex(k) >= 0) {
-        plain = false
-        break
-      }
+      if (k == "__proto__" or k in keys or jsArrayIndex(k) >= 0) { return null }
       keys.add(k)
     }
-    if (plain) {
-      val joined = keys.map { jsWwString(it) }.join(", ")
-      var shape = shapes[joined, default = ""]
-      if (shape.isEmpty()) {
-        shape = fresh("jsShape")
-        shapes[joined] = shape
-        head.append("private val " + shape + " = jsShapeOf([" + joined + "])\n")
-      }
+    return keys
+  }
+
+  // The shape a literal of those keys makes: its val, one for the script.
+  fun literalShape(keys : view List<string>) : string {
+    val joined = keys.map { jsWwString(it) }.join(", ")
+    var shape = shapes[joined, default = ""]
+    if (shape.isEmpty()) {
+      shape = fresh("jsShape")
+      shapes[joined] = shape
+      head.append("private val " + shape + " = jsShapeOf([" + joined + "])\n")
+    }
+    return shape
+  }
+
+  fun objectLiteral(o : JsObjectExpression) : string {
+    val plainKeys = plainLiteralKeys(o)
+    if (plainKeys !== null) {
+      val keys = plainKeys!!
+      val shape = literalShape(keys)
       val values : List<string> = []
       var i = 0
       for p in o.properties {
