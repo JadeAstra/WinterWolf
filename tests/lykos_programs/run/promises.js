@@ -14,11 +14,14 @@ Promise.resolve(thenable).then((v) => say(v));
 Promise.reject(new Error("nope")).catch((e) => say("caught " + e.message)).finally(() => say("finally"));
 
 const delayed = (v, ms) => new Promise((r) => setTimeout(() => r(v), ms));
-Promise.all([delayed("x", 20), delayed("y", 5), "z"]).then((v) => say("all " + v.join(",")));
+// (Every timer started in one statement, their times far apart: a machine under load that stalls
+// between two statements does not then fire a later one first.)
+const [x, y, b, slow, fast] = [delayed("x", 160), delayed("y", 120), delayed("b", 40), delayed("slow", 240), delayed("fast", 80)];
+Promise.all([x, y, "z"]).then((v) => say("all " + v.join(",")));
 Promise.allSettled([Promise.reject(1), 2]).then((r) => say("allSettled " + JSON.stringify(r)));
-Promise.any([Promise.reject(new Error("a")), delayed("b", 1)]).then((v) => say("any " + v));
+Promise.any([Promise.reject(new Error("a")), b]).then((v) => say("any " + v));
 Promise.any([Promise.reject(1), Promise.reject(2)]).catch((e) => say(e.constructor.name + " " + e.errors.join("+") + " " + e.message));
-Promise.race([delayed("slow", 30), delayed("fast", 2)]).then((v) => say("race " + v));
+Promise.race([slow, fast]).then((v) => say("race " + v));
 
 const { promise, resolve } = Promise.withResolvers();
 promise.then((v) => say("withResolvers " + v));
