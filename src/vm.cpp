@@ -2187,16 +2187,19 @@ Value VM::rawTrace(int top) {
 // a deep stack's ten innermost and two outermost with how many were left out between
 // (captureTraceFrom's lines); or, where `snippy`, the calls in Snippy files only, every one, with
 // no count of repeats (snippyFrames' lines). Null gives no lines.
-Value VM::traceText(Value raw, bool snippy) {
+Value VM::traceText(Value raw, int scripts) {
     std::vector<std::string> trace;
     if (!raw.isObjType(ObjType::List)) return traceList(*this, trace);
     const std::vector<Value>& values = asList(raw)->values();
     const size_t n = values.size() / 3;
-    auto snippyFile = [](const std::string& source) {
+    // Only a script's own calls (Snippy's tracebacks, a Lykos error's stack): those in its files.
+    const bool snippy = scripts != 0;
+    auto snippyFile = [scripts](const std::string& source) {
         auto ends = [&](const char* tail) {
             const size_t k = std::strlen(tail);
             return source.size() >= k && source.compare(source.size() - k, k, tail) == 0;
         };
+        if (scripts == 2) return ends(".js") || ends(".mjs") || ends(".cjs") || ends(".lykos") || source.rfind("eval at ", 0) == 0;
         return ends(".py") || ends(".snippy");
     };
     for (size_t k = 0; k < n; k++) {

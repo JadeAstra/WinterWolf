@@ -1,0 +1,103 @@
+// Lykos's speed (the Lykos plan, J6): sections.mjs's 21 sections, each the same work as
+// bench/snippy/sections.py's, each in a process of its own, the best of three; beside Snippy's
+// (sections.py), ww's own written as a ww program would write it (bench/snippy/sections.ww), and
+// Node's, where a node is given.
+//
+//   ww bench/lykos/compare.ww [--dir <folder>] [--node <node>] [--runs <n>] [--only <a,b>]
+//
+// The folder (this one if not given) holds sections.mjs and clock.ww, and sections.py and
+// sections.ww (bench/snippy's, if they are not there). A table comes out, a line a section, in ms;
+// with --line, all of it on one line, rows parted by " ;; " (for a test's report, which shows one).
+
+val args = Program.arguments
+var dir = FilePath(Process.currentCommand().firstOrNull { it.endsWith("compare.ww") } ?: "compare.ww").absolute.parent!!
+var node : string? = null
+var runs = 3
+var only : List<string> = []
+var oneLine = false
+var i = 0
+while (i < args.size) {
+  val a = args[i]
+  if (a == "--dir" and i + 1 < args.size) {
+    dir = FilePath(args[i + 1]).absolute
+    i += 1
+  } else if (a == "--node" and i + 1 < args.size) {
+    node = args[i + 1]
+    i += 1
+  } else if (a == "--runs" and i + 1 < args.size) {
+    runs = args[i + 1].toIntOrNull() ?: 3
+    i += 1
+  } else if (a == "--only" and i + 1 < args.size) {
+    only = args[i + 1].split(",")
+    i += 1
+  } else if (a == "--line") {
+    oneLine = true
+  } else {
+    println("ww bench/lykos/compare.ww [--dir <folder>] [--node <node>] [--runs <n>] [--only <a,b>] [--line]")
+    exit(2)
+  }
+  i += 1
+}
+val ww = Process.currentCommand()[0]
+
+fun found(name : string) : FilePath {
+  val here = FilePath(dir, name)
+  if (here.exists()) { return here }
+  return FilePath(FilePath(dir.parent!!, "snippy"), name)
+}
+
+val mjs = FilePath(dir, "sections.mjs")
+val py = found("sections.py")
+val wwSource = found("sections.ww")
+
+// Node's copy: sections.mjs with its clock Node's (performance.now(), the section's name from argv).
+var nodeScript : FilePath? = null
+if (node != null) {
+  val nd = FilePath.createTempDirectory("lykos-node")
+  FilePath(nd, "node_clock.mjs").writeText("export const nowMs = () => performance.now();\nexport const wanted = () => process.argv[2] ?? \"\";\n")
+  FilePath(nd, "sections.mjs").writeText(mjs.readText().replace("from \"./clock.ww\"", "from \"./node_clock.mjs\""))
+  nodeScript = FilePath(nd, "sections.mjs")
+}
+
+// The section's time, as the script prints it ("name ms"): the best of `runs`, or -1 where it
+// failed.
+fun timeOf(command : List<string>, name : string) : float {
+  var best = -1.0
+  var k = 0
+  while (k < runs) {
+    k += 1
+    val r = Process.run(command + [name], timeout = 300.seconds)
+    if (r.exitCode != 0) { return -1.0 }
+    val line = r.output.trim().split("\n").lastOrNull { it.startsWith(name + " ") } ?: ""
+    val parts = line.trim().split(" ")
+    val t = parts.size > 0 ? parts[parts.size - 1].toFloatOrNull() : null
+    if (t == null) { return -1.0 }
+    if (best < 0.0 or t!! < best) { best = t!! }
+  }
+  return best
+}
+
+fun cell(t : float) : string => t < 0.0 ? "failed" : t < 10.0 ? "${Math.round(t * 100.0) / 100.0}" : "${Math.round(t * 10.0) / 10.0}"
+
+val names : List<string> = []
+for line in Process.run([ww, mjs.toString()], timeout = 600.seconds).output.trim().split("\n") {
+  val parts = line.trim().split(" ")
+  if (parts.size >= 2) { names.add(parts.dropLast(1).join(" ")) }
+}
+val rows : List<string> = [node != null ? "section | Lykos | Snippy | ww | Node | Lykos/Node | Lykos/Snippy" : "section | Lykos | Snippy | ww | Lykos/Snippy"]
+if (!oneLine) { println(rows[0]) }
+for name in names {
+  if (only.isNotEmpty() and !(name in only)) { continue }
+  val l = timeOf([ww, mjs.toString()], name)
+  val s = timeOf([ww, py.toString()], name)
+  val w = timeOf([ww, wwSource.toString()], name)
+  var row = name + " | " + cell(l) + " | " + cell(s) + " | " + cell(w)
+  if (node != null) {
+    val n = timeOf([node!!, nodeScript!!.toString()], name)
+    row += " | " + cell(n) + " | " + (l > 0.0 and n > 0.0 ? (l / n < 10.0 ? "${Math.round(l / n * 10.0) / 10.0}x" : "${Math.round(l / n)}x") : "-")
+  }
+  row += " | " + (l > 0.0 and s > 0.0 ? "${Math.round(l / s * 10.0) / 10.0}x" : "-")
+  rows.add(row)
+  if (!oneLine) { println(row) }
+}
+if (oneLine) { println(rows.join(" ;; ")) }

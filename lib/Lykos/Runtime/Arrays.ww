@@ -32,15 +32,38 @@ fun jsASetLength(o : JsObject, n : int) {
 fun jsACreate(o : JsObject, k : int, v : any?) {
   if (o is JsArray) {
     val a = o as JsArray
-    if (k == a.items.size and a.tail == 0 and a.extensible and a.lengthWritable and a.shape.keys.isEmpty()) {
-      a.items.add(v)
-      return
+    if (k < a.items.size and a.shape.indexKeys == 0) {
+      // Within the list: a plain element replaced, or a hole filled where the array may grow
+      // (an array made with its length, as map and slice make one). (An element that is not
+      // plain is kept as a property, which indexKeys counts.)
+      if (a.items[k] !== jsHole or a.extensible) {
+        a.items[k] = v
+        return
+      }
+    }
+    if (k == a.items.size and a.extensible and a.shape.indexKeys == 0) {
+      // The next element: past the length only where the length may grow; within it (an array
+      // made with its length, as map makes one), the first of the holes at the end filled.
+      if (a.tail > 0) {
+        a.items.add(v)
+        a.tail -= 1
+        return
+      }
+      if (a.lengthWritable) {
+        a.items.add(v)
+        return
+      }
     }
   }
   jsCreateDataOrThrow(o, k.toString(), v)
 }
 
 fun jsCreateDataOrThrow(o : JsObject, key : any, v : any?) {
+  // A new property of an ordinary object that may grow: added, without a descriptor.
+  if (o.plainOwn and o.extensible and o.shape.find(key) < 0) {
+    o.addOwn(key, v, jsPlain)
+    return
+  }
   if (!o.defineOwn(key, jsDataDesc(v, jsPlain))) {
     if (o.getOwn(key) !== null) { jsThrowType("Cannot redefine property: " + jsKeyText(key)) }
     jsThrowType("Cannot add property " + jsKeyText(key) + ", object is not extensible")
@@ -138,7 +161,7 @@ fun jsSortCompare(x : any?, y : any?, cmp : any?) : int {
   if (x === jsUndefined) { return 1 }
   if (y === jsUndefined) { return -1 }
   if (cmp !== jsUndefined) {
-    val r = jsToFloat(jsToNumber(jsCall(cmp, jsUndefined, [x, y])))
+    val r = jsToFloat(jsToNumber(jsCall2(cmp, jsUndefined, x, y)))
     return r < 0.0 ? -1 : r > 0.0 ? 1 : 0
   }
   return jsCompareStrings(jsToString(x), jsToString(y))
@@ -175,7 +198,37 @@ fun jsSortValues(o : JsObject, len : int, cmp : any?, skipHoles : bool) : List<a
     }
     return out
   }
-  return values.sortedWith { x, y -> jsSortCompare(x, y, cmp) }
+  // The comparator is never given undefined (SortCompare puts it last without asking), so the
+  // others are sorted alone, undefined after them; a comparator with a body to call with two
+  // values as they are (JsFunc.d2) called so, a whole number it gives taken as it is.
+  val undefs = values.count { it === jsUndefined }
+  val rest = undefs == 0 ? values : values.filter { it !== jsUndefined }.toList()
+  var sorted : List<any?> = []
+  val d2 = cmp is JsFunc and !(cmp as JsFunc).exact ? (cmp as JsFunc).d2 : null
+  if (d2 !== null) {
+    val d = d2!!
+    sorted = rest.sortedWith { x, y ->
+      val r = d(jsUndefined, x, y)
+      if (r is int) {
+        val i = r as int
+        i < 0 ? -1 : i > 0 ? 1 : 0
+      } else {
+        val f = jsToFloat(jsToNumber(r))
+        f < 0.0 ? -1 : f > 0.0 ? 1 : 0
+      }
+    }
+  } else {
+    sorted = rest.sortedWith { x, y -> jsSortCompare(x, y, cmp) }
+  }
+  if (undefs == 0) { return sorted }
+  val out : List<any?> = []
+  out.addAll(sorted)
+  var u = 0
+  while (u < undefs) {
+    out.add(jsUndefined)
+    u += 1
+  }
+  return out
 }
 
 fun jsCheckComparator(cmp : any?) {
@@ -189,7 +242,7 @@ fun jsFlattenInto(target : JsObject, source : JsObject, sourceLen : int, start :
   while (sourceIndex < sourceLen) {
     if (jsAHas(source, sourceIndex)) {
       var element = jsAGet(source, sourceIndex)
-      if (mapper !== null) { element = jsCall(mapper, self, [element, sourceIndex, source]) }
+      if (mapper !== null) { element = jsCall3(mapper, self, element, sourceIndex, source) }
       if (depth > 0.0 and jsIsArray(element)) {
         val e = element as JsObject
         targetIndex = jsFlattenInto(target, e, jsLengthOf(e), targetIndex, depth - 1.0, null, null)
@@ -250,7 +303,7 @@ fun jsInstallArray(r : JsRealm) {
       JsArray(pr, items)
     }
   })
-  jsMethod(ctor, "isArray", 1, { t, a, n -> jsIsArray(jsArg(a, 0)) })
+  jsMethod1(ctor, "isArray", 1, { t, x0 -> jsIsArray(x0) })
   jsGetterMethod(ctor, jsSymSpecies, { t, a, n -> t })
   jsMethod(ctor, "of", 0, { t, a, n ->
     val len = a.size
@@ -284,7 +337,7 @@ fun jsInstallArray(r : JsRealm) {
         }
         try {
           if (k >= jsMaxSafe) { jsThrowType("Array too long") }
-          val v = mapping ? jsCall(mapfn, self, [rec.value, k]) : rec.value
+          val v = mapping ? jsCall2(mapfn, self, rec.value, k) : rec.value
           jsACreate(made, k, v)
         } catch (e : Throwable) {
           rec.closeAfterThrow()
@@ -300,7 +353,7 @@ fun jsInstallArray(r : JsRealm) {
       var k = 0
       while (k < len) {
         val v = jsAGet(like, k)
-        jsACreate(made, k, mapping ? jsCall(mapfn, self, [v, k]) : v)
+        jsACreate(made, k, mapping ? jsCall2(mapfn, self, v, k) : v)
         k += 1
       }
       jsASetLength(made, len)
@@ -313,10 +366,10 @@ fun jsInstallArray(r : JsRealm) {
 // ---- Array.prototype ----
 
 fun jsInstallArrayMethods(r : JsRealm, p : JsArray) {
-  jsMethod(p, "at", 1, { t, a, n ->
+  jsMethod1(p, "at", 1, { t, x0 ->
     val o = jsToObject(t)
     val len = jsLengthOf(o)
-    val rel = jsToIntegerOrInfinity(jsArg(a, 0))
+    val rel = jsToIntegerOrInfinity(x0)
     val k = rel >= 0.0 ? rel : len.toFloat() + rel
     k < 0.0 or k >= len.toFloat() ? jsUndefined : jsAGet(o, k.toInt())
   })
@@ -397,7 +450,7 @@ fun jsInstallArrayMethods(r : JsRealm, p : JsArray) {
       while (k < len) {
         if (jsAHas(o, k)) {
           val v = jsAGet(o, k)
-          val r = jsCall(f, self, [v, k, o])
+          val r = jsCall3(f, self, v, k, o)
           if (kind == 1) {
             jsACreate(made!!, k, r)
           } else if (kind == 2) {
@@ -443,74 +496,74 @@ fun jsInstallArrayMethods(r : JsRealm, p : JsArray) {
       var k = last ? len - 1 : 0
       while (last ? k >= 0 : k < len) {
         val v = jsAGet(o, k)
-        if (jsTruthy(jsCall(f, self, [v, k, o]))) { return@jsMethod kind % 2 == 0 ? v : k }
+        if (jsTruthy(jsCall3(f, self, v, k, o))) { return@jsMethod kind % 2 == 0 ? v : k }
         k += last ? -1 : 1
       }
       kind % 2 == 0 ? jsUndefined : -1
     })
   }
-  jsMethod(p, "flat", 0, { t, a, n ->
+  jsMethod1(p, "flat", 0, { t, x0 ->
     val o = jsToObject(t)
     val len = jsLengthOf(o)
     var depth = 1.0
-    if (jsArg(a, 0) !== jsUndefined) {
-      depth = jsToIntegerOrInfinity(jsArg(a, 0))
+    if (x0 !== jsUndefined) {
+      depth = jsToIntegerOrInfinity(x0)
       if (depth < 0.0) { depth = 0.0 }
     }
     val made = jsArraySpeciesCreate(o, 0)
     jsFlattenInto(made, o, len, 0, depth, null, null)
     made
   })
-  jsMethod(p, "flatMap", 1, { t, a, n ->
+  jsMethod2(p, "flatMap", 1, { t, x0, x1 ->
     val o = jsToObject(t)
     val len = jsLengthOf(o)
-    val f = jsArg(a, 0)
+    val f = x0
     if (!jsIsCallable(f)) { jsThrowType("flatMap mapper function is not callable") }
     val made = jsArraySpeciesCreate(o, 0)
-    jsFlattenInto(made, o, len, 0, 1.0, f, jsArg(a, 1))
+    jsFlattenInto(made, o, len, 0, 1.0, f, x1)
     made
   })
   each("forEach", 0)
-  jsMethod(p, "includes", 1, { t, a, n ->
+  jsMethod2(p, "includes", 1, { t, x0, x1 ->
     val o = jsToObject(t)
     val len = jsLengthOf(o)
-    if (len == 0) { return@jsMethod false }
-    val x = jsArg(a, 0)
-    val f = jsToIntegerOrInfinity(jsArg(a, 1))
-    if (f >= len.toFloat()) { return@jsMethod false }
+    if (len == 0) { return@jsMethod2 false }
+    val x = x0
+    val f = jsToIntegerOrInfinity(x1)
+    if (f >= len.toFloat()) { return@jsMethod2 false }
     var k = f >= 0.0 ? f.toInt() : Math.max(0.0, len.toFloat() + f).toInt()
     while (k < len) {
-      if (jsSameValueZero(jsAGet(o, k), x)) { return@jsMethod true }
+      if (jsSameValueZero(jsAGet(o, k), x)) { return@jsMethod2 true }
       k += 1
     }
     false
   })
-  jsMethod(p, "indexOf", 1, { t, a, n ->
+  jsMethod2(p, "indexOf", 1, { t, x0, x1 ->
     val o = jsToObject(t)
     val len = jsLengthOf(o)
-    if (len == 0) { return@jsMethod -1 }
-    val x = jsArg(a, 0)
-    val f = jsToIntegerOrInfinity(jsArg(a, 1))
-    if (f >= len.toFloat()) { return@jsMethod -1 }
+    if (len == 0) { return@jsMethod2 -1 }
+    val x = x0
+    val f = jsToIntegerOrInfinity(x1)
+    if (f >= len.toFloat()) { return@jsMethod2 -1 }
     val from = f >= 0.0 ? f.toInt() : Math.max(0.0, len.toFloat() + f).toInt()
     val present = jsPresentIndexes(o, from, len)
     if (present !== null) {
       for k in present!! {
-        if (jsStrictEquals(jsAGet(o, k), x)) { return@jsMethod k }
+        if (jsStrictEquals(jsAGet(o, k), x)) { return@jsMethod2 k }
       }
-      return@jsMethod -1
+      return@jsMethod2 -1
     }
     var k = from
     while (k < len) {
-      if (jsAHas(o, k) and jsStrictEquals(jsAGet(o, k), x)) { return@jsMethod k }
+      if (jsAHas(o, k) and jsStrictEquals(jsAGet(o, k), x)) { return@jsMethod2 k }
       k += 1
     }
     -1
   })
-  jsMethod(p, "join", 1, { t, a, n ->
+  jsMethod1(p, "join", 1, { t, x0 ->
     val o = jsToObject(t)
     val len = jsLengthOf(o)
-    val sep = jsArg(a, 0) === jsUndefined ? "," : jsToString(jsArg(a, 0))
+    val sep = x0 === jsUndefined ? "," : jsToString(x0)
     jsJoin(o, sep, len)
   })
   jsMethod(p, "keys", 0, { t, a, n -> JsArrayIterator(jsRealm.arrayIteratorProto, jsToObject(t), 1) })
@@ -557,7 +610,7 @@ fun jsInstallArrayMethods(r : JsRealm, p : JsArray) {
     jsASetLength(o, len - 1)
     v
   })
-  jsMethod(p, "push", 1, { t, a, n ->
+  val push = jsMethod(p, "push", 1, { t, a, n ->
     if (t is JsArray) {
       val arr = t as JsArray
       if (arr.tail == 0 and arr.lengthWritable and arr.extensible and arr.shape.keys.isEmpty() and !jsIndexedProtos(arr.proto)) {
@@ -576,6 +629,18 @@ fun jsInstallArrayMethods(r : JsRealm, p : JsArray) {
     jsASetLength(o, k)
     k
   })
+  // push(x), the most made call, with no list (only with one: it counts its arguments).
+  push.d1 = pushOne@ { t, x ->
+    if (t is JsArray) {
+      val arr = t as JsArray
+      if (arr.tail == 0 and arr.lengthWritable and arr.extensible and arr.shape.keys.isEmpty() and !jsIndexedProtos(arr.proto)) {
+        arr.items.add(x)
+        return@pushOne arr.items.size
+      }
+    }
+    push.code(t, [x], jsUndefined)
+  }
+  push.exact = true
   // reduce and reduceRight.
   for right in [false, true] {
     jsMethod(p, right ? "reduceRight" : "reduce", 1, { t, a, n ->
@@ -600,7 +665,7 @@ fun jsInstallArrayMethods(r : JsRealm, p : JsArray) {
         if (!found) { jsThrowType("Reduce of empty array with no initial value") }
       }
       while (right ? k >= 0 : k < len) {
-        if (jsAHas(o, k)) { acc = jsCall(f, jsUndefined, [acc, jsAGet(o, k), k, o]) }
+        if (jsAHas(o, k)) { acc = jsCall4(f, jsUndefined, acc, jsAGet(o, k), k, o) }
         k += step
       }
       acc
@@ -663,11 +728,11 @@ fun jsInstallArrayMethods(r : JsRealm, p : JsArray) {
     jsASetLength(o, len - 1)
     first
   })
-  jsMethod(p, "slice", 2, { t, a, n ->
+  jsMethod2(p, "slice", 2, { t, x0, x1 ->
     val o = jsToObject(t)
     val len = jsLengthOf(o)
-    val from = jsClampIndex(jsArg(a, 0), len)
-    val end = jsArg(a, 1) === jsUndefined ? len : jsClampIndex(jsArg(a, 1), len)
+    val from = jsClampIndex(x0, len)
+    val end = x1 === jsUndefined ? len : jsClampIndex(x1, len)
     val count = Math.max(end - from, 0)
     val made = jsArraySpeciesCreate(o, count)
     var k = from
@@ -687,8 +752,8 @@ fun jsInstallArrayMethods(r : JsRealm, p : JsArray) {
     made
   })
   each("some", 4)
-  jsMethod(p, "sort", 1, { t, a, n ->
-    val cmp = jsArg(a, 0)
+  jsMethod1(p, "sort", 1, { t, x0 ->
+    val cmp = x0
     jsCheckComparator(cmp)
     val o = jsToObject(t)
     val len = jsLengthOf(o)
@@ -797,8 +862,8 @@ fun jsInstallArrayMethods(r : JsRealm, p : JsArray) {
     }
     made
   })
-  jsMethod(p, "toSorted", 1, { t, a, n ->
-    val cmp = jsArg(a, 0)
+  jsMethod1(p, "toSorted", 1, { t, x0 ->
+    val cmp = x0
     jsCheckComparator(cmp)
     val o = jsToObject(t)
     val len = jsLengthOf(o)
@@ -877,14 +942,14 @@ fun jsInstallArrayMethods(r : JsRealm, p : JsArray) {
   val values = jsMethod(p, "values", 0, { t, a, n -> JsArrayIterator(jsRealm.arrayIteratorProto, jsToObject(t), 0) })
   p.defineOwn(jsSymIterator, jsDataDesc(values, jsWritable | jsConfigurable))
   r.arrayValues = values
-  jsMethod(p, "with", 2, { t, a, n ->
+  jsMethod2(p, "with", 2, { t, x0, x1 ->
     val o = jsToObject(t)
     val len = jsLengthOf(o)
-    val rel = jsToIntegerOrInfinity(jsArg(a, 0))
+    val rel = jsToIntegerOrInfinity(x0)
     val at = rel >= 0.0 ? rel : len.toFloat() + rel
     if (at >= len.toFloat() or at < 0.0) { jsThrowRange("Invalid index : " + jsNumberToString(jsNum(rel))) }
     val made = jsArrayCreate(len)
-    val v = jsArg(a, 1)
+    val v = x1
     val i = at.toInt()
     var k = 0
     while (k < len) {

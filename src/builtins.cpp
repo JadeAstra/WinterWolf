@@ -535,7 +535,9 @@ void registerGlobals(VM& vm) {
     // Where an error is being made, for Throwable's frames (VM::stackHere).
     vm.defineNative("__stackHere", 0, 0, [](VM& vm, int, Value*) -> Value { return vm.stackHere(); });
     // The text of such a trace when it is read: every call, or the calls in Snippy files (VM::traceText).
-    vm.defineNative("__traceText", 2, 2, [](VM& vm, int, Value* args) -> Value { return vm.traceText(args[0], args[1].truthy()); });
+    vm.defineNative("__traceText", 2, 2, [](VM& vm, int, Value* args) -> Value { return vm.traceText(args[0], args[1].truthy() ? 1 : 0); });
+    // The same for the calls in Lykos files, for a Lykos error's stack when it is read.
+    vm.defineNative("__lykosTraceText", 1, 1, [](VM& vm, int, Value* args) -> Value { return vm.traceText(args[0], 2); });
     // The calls under way in Snippy files, for Snippy's tracebacks (VM::snippyFrames).
     vm.defineNative("__snippyFrames", 0, 0, [](VM& vm, int, Value*) -> Value { return vm.snippyFrames(); });
     vm.defineNative("__lykosFrames", 0, 0, [](VM& vm, int, Value*) -> Value { return vm.lykosFrames(); });

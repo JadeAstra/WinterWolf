@@ -8,6 +8,10 @@
 // The global object: its own properties as any object's, but a script's top-level var or
 // function lives in a cell its code reads at once, the property the same cell.
 class JsGlobalObject(proto : JsObject?) : JsObject(proto) {
+  init {
+    plainOwn = false  // its own getOwn and defineOwn
+    plainNamed = false  // and names got and set its own way
+  }
   override fun getOwn(key : any) : JsDesc? {
     val i = shape.find(key)
     if (i < 0) { return null }
@@ -132,6 +136,7 @@ fun jsGlobalVar(name : string, function : bool, deletable : bool = false) : JsCe
     val cell = JsCell((a & jsAccessorBit) != 0 ? g.getProp(name, g) : v)
     if ((a & jsAccessorBit) != 0 or function) {
       g.ownShape()
+      jsProtoEpoch += 1
       g.shape.attrs[i] = (a & jsConfigurable) != 0 ? jsWritable | jsEnumerable | (deletable ? jsConfigurable : 0) : a
     }
     g.slots[i] = cell
@@ -400,6 +405,21 @@ fun jsMethod(o : JsObject, key : any, length : int, code : JsCode) : JsFunc {
   return f
 }
 
+// A built-in method whose body reads its arguments only as jsArg does (undefined where one is
+// not given, those past its count left alone), its body called with them as they are where a
+// call gives no more (JsFunc.d1, d2): jsCallNamed1 and the like make no list for it.
+fun jsMethod1(o : JsObject, key : any, length : int, body : (any?, any?) -> any?) : JsFunc {
+  val f = jsMethod(o, key, length, { t, a, n -> body(t, jsArg(a, 0)) })
+  f.d1 = body
+  return f
+}
+
+fun jsMethod2(o : JsObject, key : any, length : int, body : (any?, any?, any?) -> any?) : JsFunc {
+  val f = jsMethod(o, key, length, { t, a, n -> body(t, jsArg(a, 0), jsArg(a, 1)) })
+  f.d2 = body
+  return f
+}
+
 fun jsGetterMethod(o : JsObject, key : any, code : JsCode) {
   val name = key is JsSymbol ? "[" + ((key as JsSymbol).description ?: "") + "]" : key as string
   val f = jsBuiltin("get " + name, 0, code)
@@ -433,18 +453,28 @@ fun jsMakeError(proto : JsObject, message : string?) : JsErrorObject {
   val e = JsErrorObject(proto)
   e.addOwn("stack", jsUndefined, jsWritable | jsConfigurable)
   if (message !== null) { e.addOwn("message", message!!, jsWritable | jsConfigurable) }
-  e.slots[0] = jsStackText(e)
+  e.slots[0] = jsStackLater()
   return e
 }
 
 // An error's stack: its name and message, then the calls under way in Lykos files.
-fun jsStackText(e : JsObject) : string {
+fun jsStackText(e : JsObject) : string => jsStackTextOf(e, __lykosFrames() as List<any?>)
+
+// Where an error is made, kept until its stack is read (JsErrorObject), as V8 keeps it: the
+// calls' text is most of making an error, and most errors' stacks are never read. Its first line
+// then takes the error's name and message as they are when it is read, as V8's does.
+class JsPendingStack(val raw : any?)
+
+fun jsStackLater() : JsPendingStack => JsPendingStack(__stackHere())
+
+// The stack's text: the error's own text, then the calls in the script's files.
+fun jsStackTextOf(e : JsObject, lines : view List<any?>) : string {
   var head = "Error"
   try {
     head = jsErrorText(e)
   } catch (t : Throwable) {}
   val out = StringBuilder(head)
-  for line in __lykosFrames() {
+  for line in lines {
     val l = line as string
     // "at f12_add (app.js:3)": the function's own name.
     if (!l.startsWith("at ")) { continue }
@@ -547,12 +577,12 @@ fun jsInstallObject(r : JsRealm) {
       jsToObject(v)
     }
   })
-  jsMethod(p, "hasOwnProperty", 1, { t, a, n ->
-    val k = jsToPropertyKey(jsArg(a, 0))
+  jsMethod1(p, "hasOwnProperty", 1, { t, x0 ->
+    val k = jsToPropertyKey(x0)
     jsToObject(t).hasOwn(k)
   })
-  jsMethod(p, "isPrototypeOf", 1, { t, a, n ->
-    val v = jsArg(a, 0)
+  jsMethod1(p, "isPrototypeOf", 1, { t, x0 ->
+    val v = x0
     if (!(v is JsObject)) {
       false
     } else {
@@ -566,8 +596,8 @@ fun jsInstallObject(r : JsRealm) {
       found
     }
   })
-  jsMethod(p, "propertyIsEnumerable", 1, { t, a, n ->
-    val d = jsToObject(t).getOwn(jsToPropertyKey(jsArg(a, 0)))
+  jsMethod1(p, "propertyIsEnumerable", 1, { t, x0 ->
+    val d = jsToObject(t).getOwn(jsToPropertyKey(x0))
     d !== null and d!!.enumerable
   })
   jsMethod(p, "toString", 0, { t, a, n -> jsObjectToString(t) })
@@ -623,14 +653,14 @@ fun jsInstallObject(r : JsRealm) {
     })
   }
 
-  jsMethod(ctor, "keys", 1, { t, a, n -> jsNewArray(jsEnumerableOwn(jsToObject(jsArg(a, 0)), 0)) })
-  jsMethod(ctor, "groupBy", 2, { t, a, n ->
+  jsMethod1(ctor, "keys", 1, { t, x0 -> jsNewArray(jsEnumerableOwn(jsToObject(x0), 0)) })
+  jsMethod2(ctor, "groupBy", 2, { t, x0, x1 ->
     val made = JsObject(null)
-    jsGroupBy(jsArg(a, 0), jsArg(a, 1), true) { key, items -> made.defineOwn(key!!, jsDataDesc(jsNewArray(items), jsPlain)) }
+    jsGroupBy(x0, x1, true) { key, items -> made.defineOwn(key!!, jsDataDesc(jsNewArray(items), jsPlain)) }
     made
   })
-  jsMethod(ctor, "values", 1, { t, a, n -> jsNewArray(jsEnumerableOwn(jsToObject(jsArg(a, 0)), 1)) })
-  jsMethod(ctor, "entries", 1, { t, a, n -> jsNewArray(jsEnumerableOwn(jsToObject(jsArg(a, 0)), 2)) })
+  jsMethod1(ctor, "values", 1, { t, x0 -> jsNewArray(jsEnumerableOwn(jsToObject(x0), 1)) })
+  jsMethod1(ctor, "entries", 1, { t, x0 -> jsNewArray(jsEnumerableOwn(jsToObject(x0), 2)) })
   jsMethod(ctor, "assign", 2, { t, a, n ->
     val to = jsToObject(jsArg(a, 0))
     var i = 1
@@ -647,11 +677,11 @@ fun jsInstallObject(r : JsRealm) {
     }
     to
   })
-  jsMethod(ctor, "create", 2, { t, a, n ->
-    val pr = jsArg(a, 0)
+  jsMethod2(ctor, "create", 2, { t, x0, x1 ->
+    val pr = x0
     if (!(pr is JsObject) and pr !== null) { jsThrowType("Object prototype may only be an Object or null: " + jsToString(pr)) }
     val o = JsObject(pr as JsObject?)
-    val props = jsArg(a, 1)
+    val props = x1
     if (props !== jsUndefined) { jsDefineProperties(o, props) }
     o
   })
@@ -670,19 +700,19 @@ fun jsInstallObject(r : JsRealm) {
     }
     o
   })
-  jsMethod(ctor, "defineProperties", 2, { t, a, n ->
-    val o = jsArg(a, 0)
+  jsMethod2(ctor, "defineProperties", 2, { t, x0, x1 ->
+    val o = x0
     if (!(o is JsObject)) { jsThrowType("Object.defineProperties called on non-object") }
-    jsDefineProperties(o as JsObject, jsArg(a, 1))
+    jsDefineProperties(o as JsObject, x1)
     o
   })
-  jsMethod(ctor, "getOwnPropertyDescriptor", 2, { t, a, n ->
-    val o = jsToObject(jsArg(a, 0))
-    val d = o.getOwn(jsToPropertyKey(jsArg(a, 1)))
+  jsMethod2(ctor, "getOwnPropertyDescriptor", 2, { t, x0, x1 ->
+    val o = jsToObject(x0)
+    val d = o.getOwn(jsToPropertyKey(x1))
     d === null ? jsUndefined : jsFromDesc(d!!)
   })
-  jsMethod(ctor, "getOwnPropertyDescriptors", 1, { t, a, n ->
-    val o = jsToObject(jsArg(a, 0))
+  jsMethod1(ctor, "getOwnPropertyDescriptors", 1, { t, x0 ->
+    val o = jsToObject(x0)
     val out = jsNewObject()
     for k in o.ownKeys() {
       val d = o.getOwn(k)
@@ -690,50 +720,50 @@ fun jsInstallObject(r : JsRealm) {
     }
     out
   })
-  jsMethod(ctor, "hasOwn", 2, { t, a, n ->
-    val o = jsToObject(jsArg(a, 0))
-    o.getOwn(jsToPropertyKey(jsArg(a, 1))) !== null
+  jsMethod2(ctor, "hasOwn", 2, { t, x0, x1 ->
+    val o = jsToObject(x0)
+    o.getOwn(jsToPropertyKey(x1)) !== null
   })
-  jsMethod(ctor, "getOwnPropertyNames", 1, { t, a, n ->
+  jsMethod1(ctor, "getOwnPropertyNames", 1, { t, x0 ->
     val keys : List<any?> = []
-    for k in jsToObject(jsArg(a, 0)).ownKeys() {
+    for k in jsToObject(x0).ownKeys() {
       if (k is string) { keys.add(k) }
     }
     jsNewArray(keys)
   })
-  jsMethod(ctor, "getOwnPropertySymbols", 1, { t, a, n ->
+  jsMethod1(ctor, "getOwnPropertySymbols", 1, { t, x0 ->
     val keys : List<any?> = []
-    for k in jsToObject(jsArg(a, 0)).ownKeys() {
+    for k in jsToObject(x0).ownKeys() {
       if (k is JsSymbol) { keys.add(k) }
     }
     jsNewArray(keys)
   })
-  jsMethod(ctor, "getPrototypeOf", 1, { t, a, n -> jsToObject(jsArg(a, 0)).getProto() })
-  jsMethod(ctor, "setPrototypeOf", 2, { t, a, n ->
-    val o = jsArg(a, 0)
-    val pr = jsArg(a, 1)
+  jsMethod1(ctor, "getPrototypeOf", 1, { t, x0 -> jsToObject(x0).getProto() })
+  jsMethod2(ctor, "setPrototypeOf", 2, { t, x0, x1 ->
+    val o = x0
+    val pr = x1
     if (o === jsUndefined or o === null) { jsThrowType("Object.setPrototypeOf called on null or undefined") }
     if (!(pr is JsObject) and pr !== null) { jsThrowType("Object prototype may only be an Object or null: " + jsToString(pr)) }
     if (o is JsObject) { jsSetProtoOrThrow(o as JsObject, pr as JsObject?) }
     o
   })
-  jsMethod(ctor, "preventExtensions", 1, { t, a, n ->
-    val o = jsArg(a, 0)
+  jsMethod1(ctor, "preventExtensions", 1, { t, x0 ->
+    val o = x0
     if (o is JsObject and !(o as JsObject).preventExtensions()) { jsThrowType("Cannot prevent extensions") }
     o
   })
-  jsMethod(ctor, "isExtensible", 1, { t, a, n ->
-    val o = jsArg(a, 0)
+  jsMethod1(ctor, "isExtensible", 1, { t, x0 ->
+    val o = x0
     o is JsObject and (o as JsObject).isExtensible()
   })
-  jsMethod(ctor, "freeze", 1, { t, a, n -> jsSetIntegrity(jsArg(a, 0), true) })
-  jsMethod(ctor, "seal", 1, { t, a, n -> jsSetIntegrity(jsArg(a, 0), false) })
-  jsMethod(ctor, "isFrozen", 1, { t, a, n -> jsTestIntegrity(jsArg(a, 0), true) })
-  jsMethod(ctor, "isSealed", 1, { t, a, n -> jsTestIntegrity(jsArg(a, 0), false) })
-  jsMethod(ctor, "is", 2, { t, a, n -> jsSameValue(jsArg(a, 0), jsArg(a, 1)) })
-  jsMethod(ctor, "fromEntries", 1, { t, a, n ->
+  jsMethod1(ctor, "freeze", 1, { t, x0 -> jsSetIntegrity(x0, true) })
+  jsMethod1(ctor, "seal", 1, { t, x0 -> jsSetIntegrity(x0, false) })
+  jsMethod1(ctor, "isFrozen", 1, { t, x0 -> jsTestIntegrity(x0, true) })
+  jsMethod1(ctor, "isSealed", 1, { t, x0 -> jsTestIntegrity(x0, false) })
+  jsMethod2(ctor, "is", 2, { t, x0, x1 -> jsSameValue(x0, x1) })
+  jsMethod1(ctor, "fromEntries", 1, { t, x0 ->
     val o = jsNewObject()
-    val iterable = jsArg(a, 0)
+    val iterable = x0
     if (iterable === jsUndefined or iterable === null) { jsThrowType(jsToStringPrimitive(iterable) + " is not iterable") }
     jsIterate(iterable) { entry ->
       if (!(entry is JsObject)) { jsThrowType("Iterator value " + (entry is string ? entry as string : jsShortText(entry)) + " is not an entry object") }
@@ -1004,9 +1034,9 @@ fun jsInstallFunction(r : JsRealm) {
     }
     jsCallNamed(t, jsArg(a, 0), rest, "Function.prototype.call")
   })
-  jsMethod(p, "apply", 2, { t, a, n ->
-    val list = jsArg(a, 1)
-    jsCallNamed(t, jsArg(a, 0), list === jsUndefined or list === null ? [] : jsListFromArrayLike(list), "Function.prototype.apply")
+  jsMethod2(p, "apply", 2, { t, x0, x1 ->
+    val list = x1
+    jsCallNamed(t, x0, list === jsUndefined or list === null ? [] : jsListFromArrayLike(list), "Function.prototype.apply")
   })
   jsMethod(p, "bind", 1, { t, a, n ->
     if (!(t is JsFunc)) { jsThrowType("Bind must be called on a function") }
@@ -1096,6 +1126,10 @@ class JsArguments(proto : JsObject?, items : List<any?>) : JsObject(proto) {
 // parameter are one variable, the parameter's cell, until the index is deleted, redefined as an
 // accessor or made read-only.
 class JsMappedArguments(proto : JsObject?, val cells : List<JsCell?>) : JsArguments(proto, []) {
+  init {
+    plainOwn = false  // its own getOwn and defineOwn
+    plainNamed = false  // and names got and set its own way
+  }
   fun cellOf(key : any) : JsCell? {
     val i = jsArrayIndex(key)
     return i >= 0 and i < cells.size ? cells[i] : null
@@ -1205,6 +1239,9 @@ fun jsInstallString(r : JsRealm) {
     val s = a.isEmpty() ? "" : (n === jsUndefined and a[0] is JsSymbol) ? (a[0] as JsSymbol).toString() : jsToString(a[0])
     n === jsUndefined ? s : JsPrimitiveObject(jsProtoFrom(n, jsRealm.stringProto), s)
   })
+  // String(x), called: with no list (only with one: String() is "").
+  ctor.d1 = { t, x -> x is JsSymbol ? (x as JsSymbol).toString() : jsToString(x) }
+  ctor.exact = true
   // String.raw(template, ...subs): the template's raw strings with the substitutions between.
   jsMethod(ctor, "raw", 1, { t, a, n ->
     val cooked = jsToObject(jsArg(a, 0))
@@ -1264,25 +1301,25 @@ fun jsInstallNumber(r : JsRealm) {
   jsConstant(ctor, "POSITIVE_INFINITY", float.positiveInfinity)
   jsConstant(ctor, "NEGATIVE_INFINITY", float.negativeInfinity)
   jsConstant(ctor, "NaN", jsNaN)
-  jsMethod(ctor, "isInteger", 1, { t, a, n ->
-    val v = jsArg(a, 0)
+  jsMethod1(ctor, "isInteger", 1, { t, x0 ->
+    val v = x0
     v is int or (v is float and !(v as float).isNaN() and !(v as float).isInfinite() and (v as float) == (v as float).floor())
   })
-  jsMethod(ctor, "isSafeInteger", 1, { t, a, n ->
-    val v = jsArg(a, 0)
+  jsMethod1(ctor, "isSafeInteger", 1, { t, x0 ->
+    val v = x0
     (v is int and Math.abs(v as int) <= 9007199254740991) or (v is float and !(v as float).isNaN() and !(v as float).isInfinite() and (v as float) == (v as float).floor() and Math.abs(v as float) <= 9007199254740991.0)
   })
-  jsMethod(ctor, "isFinite", 1, { t, a, n ->
-    val v = jsArg(a, 0)
+  jsMethod1(ctor, "isFinite", 1, { t, x0 ->
+    val v = x0
     v is int or (v is float and !(v as float).isNaN() and !(v as float).isInfinite())
   })
-  jsMethod(ctor, "isNaN", 1, { t, a, n ->
-    val v = jsArg(a, 0)
+  jsMethod1(ctor, "isNaN", 1, { t, x0 ->
+    val v = x0
     v is float and (v as float).isNaN()
   })
-  jsMethod(p, "toString", 1, { t, a, n ->
+  jsMethod1(p, "toString", 1, { t, x0 ->
     val v = jsThisNumber(t, "toString")
-    val rx = jsArg(a, 0)
+    val rx = x0
     val radix = rx === jsUndefined ? 10 : jsToIntegerOrInfinity(rx).toInt()
     if (radix < 2 or radix > 36) { jsThrowRange("toString() radix argument must be between 2 and 36") }
     if (radix == 10) {
@@ -1296,15 +1333,15 @@ fun jsInstallNumber(r : JsRealm) {
   })
   jsMethod(p, "toLocaleString", 0, { t, a, n -> jsNumberToString(jsThisNumber(t, "toLocaleString")) })
   jsMethod(p, "valueOf", 0, { t, a, n -> jsThisNumber(t, "valueOf") })
-  jsMethod(p, "toFixed", 1, { t, a, n ->
+  jsMethod1(p, "toFixed", 1, { t, x0 ->
     val v = jsToFloat(jsThisNumber(t, "toFixed"))
-    val d = jsToIntegerOrInfinity(jsArg(a, 0))
+    val d = jsToIntegerOrInfinity(x0)
     if (d < 0.0 or d > 100.0) { jsThrowRange("toFixed() digits argument must be between 0 and 100") }
     v.isNaN() ? "NaN" : v.isInfinite() ? (v > 0.0 ? "Infinity" : "-Infinity") : Math.abs(v) >= 1e21 ? jsNumberToString(jsNum(v)) : v.toFixed(d.toInt())
   })
-  jsMethod(p, "toPrecision", 1, { t, a, n ->
+  jsMethod1(p, "toPrecision", 1, { t, x0 ->
     val v = jsThisNumber(t, "toPrecision")
-    val pa = jsArg(a, 0)
+    val pa = x0
     if (pa === jsUndefined) {
       jsNumberToString(v)
     } else {
@@ -1320,9 +1357,9 @@ fun jsInstallNumber(r : JsRealm) {
       }
     }
   })
-  jsMethod(p, "toExponential", 1, { t, a, n ->
+  jsMethod1(p, "toExponential", 1, { t, x0 ->
     val f = jsToFloat(jsThisNumber(t, "toExponential"))
-    val pa = jsArg(a, 0)
+    val pa = x0
     val d = jsToIntegerOrInfinity(pa)
     if (f.isNaN()) {
       "NaN"
@@ -1425,8 +1462,8 @@ fun jsInstallSymbol(r : JsRealm) {
                ["dispose", jsSymDispose], ["asyncDispose", jsSymAsyncDispose]] {
     jsConstant(ctor, pair[0]!!, pair[1])
   }
-  jsMethod(ctor, "for", 1, { t, a, n ->
-    val key = jsToString(jsArg(a, 0))
+  jsMethod1(ctor, "for", 1, { t, x0 ->
+    val key = jsToString(x0)
     val had = jsRealm.symbolRegistry[key, default = null]
     if (had !== null) {
       had
@@ -1472,7 +1509,7 @@ fun jsInstallErrors(r : JsRealm) {
     jsErrorText(t as JsObject)
   })
   jsDefineHidden(r.errorProto, "message", "")
-  jsMethod(base, "isError", 1, { t, a, n -> jsArg(a, 0) is JsErrorObject })
+  jsMethod1(base, "isError", 1, { t, x0 -> x0 is JsErrorObject })
   jsMethod(base, "captureStackTrace", 1, { t, a, n ->
     val o = jsArg(a, 0)
     if (o is JsObject) { jsDefineHidden(o, "stack", jsStackText(o as JsObject)) }
@@ -1493,7 +1530,7 @@ fun jsInstallErrors(r : JsRealm) {
     val opts = jsArg(a, 2)
     if (opts is JsObject and (opts as JsObject).hasProp("cause")) { made.addOwn("cause", (opts as JsObject).getProp("cause", opts), jsWritable | jsConfigurable) }
     made.defineOwn("errors", jsDataDesc(jsNewArray(jsSpreadList(jsArg(a, 0))), jsWritable | jsConfigurable))
-    made.slots[0] = jsStackText(made)
+    made.slots[0] = jsStackLater()
     made
   })
   agg.setProto(base)
@@ -1509,7 +1546,7 @@ fun jsErrorConstructor(name : string, proto : JsObject, parent : JsFunc?) : JsFu
     if (m !== jsUndefined) { made.addOwn("message", jsToString(m), jsWritable | jsConfigurable) }
     val opts = jsArg(a, 1)
     if (opts is JsObject and (opts as JsObject).hasProp("cause")) { made.addOwn("cause", (opts as JsObject).getProp("cause", opts), jsWritable | jsConfigurable) }
-    made.slots[0] = jsStackText(made)
+    made.slots[0] = jsStackLater()
     made
   })
   if (parent !== null) { f.setProto(parent) }
@@ -1532,7 +1569,7 @@ fun jsInstallMath(r : JsRealm) {
   jsConstant(m, "SQRT2", 1.4142135623730951)
   jsConstant(m, "SQRT1_2", 0.7071067811865476)
   val f1 = { name : string, op : (float) -> float ->
-    jsMethod(m, name, 1, { t, a, n -> jsNum(op(jsToFloat(jsToNumber(jsArg(a, 0))))) })
+    jsMethod1(m, name, 1, { t, x -> jsNum(op(jsToFloat(jsToNumber(x)))) })
   }
   f1("abs") { x -> Math.abs(x) }
   f1("sqrt") { x -> Math.sqrt(x) }
@@ -1562,8 +1599,8 @@ fun jsInstallMath(r : JsRealm) {
   f1("expm1") { x -> Math.expm1(x) }
   f1("fround") { x -> jsFround(x) }
   f1("f16round") { x -> jsF16Round(x) }
-  jsMethod(m, "clz32", 1, { t, a, n ->
-    val x = jsToUint32(jsArg(a, 0))
+  jsMethod1(m, "clz32", 1, { t, x0 ->
+    val x = jsToUint32(x0)
     var c = 0
     var bit = 2147483648
     while (bit > 0 and (x & bit) == 0) {
@@ -1572,9 +1609,9 @@ fun jsInstallMath(r : JsRealm) {
     }
     c
   })
-  jsMethod(m, "imul", 2, { t, a, n -> (jsToInt32(jsArg(a, 0)) &* jsToInt32(jsArg(a, 1))).toInt32Wrapped() })
-  jsMethod(m, "atan2", 2, { t, a, n -> jsNum(Math.atan2(jsToFloat(jsToNumber(jsArg(a, 0))), jsToFloat(jsToNumber(jsArg(a, 1))))) })
-  jsMethod(m, "pow", 2, { t, a, n -> jsNum(jsPowFloat(jsToFloat(jsToNumber(jsArg(a, 0))), jsToFloat(jsToNumber(jsArg(a, 1))))) })
+  jsMethod2(m, "imul", 2, { t, x0, x1 -> (jsToInt32(x0) &* jsToInt32(x1)).toInt32Wrapped() })
+  jsMethod2(m, "atan2", 2, { t, x0, x1 -> jsNum(Math.atan2(jsToFloat(jsToNumber(x0)), jsToFloat(jsToNumber(x1)))) })
+  jsMethod2(m, "pow", 2, { t, x0, x1 -> jsNum(jsPowFloat(jsToFloat(jsToNumber(x0)), jsToFloat(jsToNumber(x1)))) })
   jsMethod(m, "random", 0, { t, a, n -> Math.random() })
   jsMethod(m, "hypot", 2, { t, a, n ->
     var sum = 0.0
@@ -1667,16 +1704,16 @@ fun jsInstallGlobals(r : JsRealm) {
     val x = jsArg(a, 0)
     x is string ? jsRunCode(1, x as string, null, jsRealm.global) : x
   })
-  jsMethod(g, "isNaN", 1, { t, a, n ->
-    val v = jsToNumber(jsArg(a, 0))
+  jsMethod1(g, "isNaN", 1, { t, x0 ->
+    val v = jsToNumber(x0)
     v is float and (v as float).isNaN()
   })
-  jsMethod(g, "isFinite", 1, { t, a, n ->
-    val v = jsToNumber(jsArg(a, 0))
+  jsMethod1(g, "isFinite", 1, { t, x0 ->
+    val v = jsToNumber(x0)
     v is int or (!(v as float).isNaN() and !(v as float).isInfinite())
   })
-  val parseFloat = jsMethod(g, "parseFloat", 1, { t, a, n -> jsParseFloat(jsToString(jsArg(a, 0))) })
-  val parseInt = jsMethod(g, "parseInt", 2, { t, a, n -> jsParseInt(jsToString(jsArg(a, 0)), jsArg(a, 1)) })
+  val parseFloat = jsMethod1(g, "parseFloat", 1, { t, x0 -> jsParseFloat(jsToString(x0)) })
+  val parseInt = jsMethod2(g, "parseInt", 2, { t, x0, x1 -> jsParseInt(jsToString(x0), x1) })
   val number = g.getProp("Number", g) as JsObject
   jsDefineHidden(number, "parseFloat", parseFloat)
   jsDefineHidden(number, "parseInt", parseInt)

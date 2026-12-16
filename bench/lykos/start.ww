@@ -1,0 +1,90 @@
+// Lykos's start beside Node's (the Lykos plan, J6: "a page's worth of script (a large library's
+// sources) started in a time measured against Node's"): lodash's 17,000 lines
+// (tests/remote/lodash, fetched by tools/tests/fetch.ww), and after them a line using it (lodash
+// its global `_`, as a browser has it; Node's module.exports), run as a script from the start of
+// the process to its end, each run a process of its own, timed from outside. Lykos's first run on
+// a cache of its own, made fresh (nothing kept: the file translated and compiled), then its runs
+// from what was kept, as a script run again starts; Node's runs (its own code cache, as it comes,
+// none for a file run so).
+//
+//   ww bench/lykos/start.ww [--lodash <file>] [--node <node>] [--runs <n>] [--line]
+//
+// What comes out: the first run's time, and the best and the middle of the runs after, in ms;
+// with --line, all on one line (for a test's report, which shows one).
+
+val args = Program.arguments
+val here = FilePath(Process.currentCommand().firstOrNull { it.endsWith("start.ww") } ?: "start.ww").absolute.parent!!
+var lodash = FilePath(FilePath(FilePath(here.parent!!.parent!!, "tests"), "remote"), "lodash/lodash.js")
+var node : string? = null
+var runs = 11
+var oneLine = false
+var i = 0
+while (i < args.size) {
+  val a = args[i]
+  if (a == "--lodash" and i + 1 < args.size) {
+    lodash = FilePath(args[i + 1]).absolute
+    i += 1
+  } else if (a == "--node" and i + 1 < args.size) {
+    node = args[i + 1]
+    i += 1
+  } else if (a == "--runs" and i + 1 < args.size) {
+    runs = args[i + 1].toIntOrNull() ?: 11
+    i += 1
+  } else if (a == "--line") {
+    oneLine = true
+  } else {
+    println("ww bench/lykos/start.ww [--lodash <file>] [--node <node>] [--runs <n>] [--line]")
+    exit(2)
+  }
+  i += 1
+}
+if (!lodash.exists()) {
+  println("no ${lodash}: ww tools/tests/fetch.ww fetches it")
+  exit(1)
+}
+
+val ww = Process.currentCommand()[0]
+val dir = FilePath.createTempDirectory("lykos-start")
+val script = FilePath(dir, "lodash_used.js")
+script.writeText(lodash.readText() + "\nvar lo = typeof module === \"object\" && module.exports && module.exports.chunk ? module.exports : _;\n" +
+                 "console.log(JSON.stringify(lo.chunk([1, 2, 3, 4, 5], 2)), lo.camelCase(\"page of script\"), " +
+                 "lo.template(\"<%= n %> lines\")({ n: 17000 }), lo.VERSION);\n")
+val cache = {"WW_CACHE": FilePath(dir, "cache").text}
+
+// One run's time in ms, from outside; what it printed checked against the first.
+var printed : string? = null
+fun timed(command : List<string>, environment : Map<string, string>) : float {
+  val t = clock()
+  val r = Process.run(command, environment = environment, timeout = 300.seconds)
+  val took = (clock() - t) * 1000.0
+  val out = r.output.trim()
+  if (r.exitCode != 0 or (printed != null and out != printed)) {
+    println("a run failed (${r.exitCode}): ${out} ${r.error.trim()}")
+    exit(1)
+  }
+  printed = out
+  return took
+}
+
+fun cell(t : float) : string => t < 10.0 ? "${Math.round(t * 100.0) / 100.0}" : "${Math.round(t * 10.0) / 10.0}"
+
+// The best and the middle of `n` runs.
+fun runsOf(command : List<string>, environment : Map<string, string>) : List<float> {
+  val all : List<float> = []
+  for k in 0..<runs { all.add(timed(command, environment)) }
+  all.sort()
+  return [all[0], all[all.size / 2]]
+}
+
+val lines : List<string> = []
+val first = timed([ww, script.text], cache)
+val again = runsOf([ww, script.text], cache)
+lines.add("Lykos: first run ${cell(first)}, then best ${cell(again[0])}, middle ${cell(again[1])}")
+if (node != null) {
+  val n = runsOf([node!!, script.text], {:})
+  lines.add("Node: best ${cell(n[0])}, middle ${cell(n[1])}")
+  lines.add("Lykos/Node: best ${Math.round(again[0] / n[0] * 10.0) / 10.0}x, middle ${Math.round(again[1] / n[1] * 10.0) / 10.0}x")
+}
+lines.add("(it printed: ${printed})")
+if (oneLine) { println(lines.join(" ;; ")) } else { for l in lines { println(l) } }
+dir.deleteRecursively()

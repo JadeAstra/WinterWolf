@@ -239,6 +239,10 @@ fun jsToObject(v : any?) : JsObject {
 
 // A Number, String, Boolean, Symbol or BigInt object holding `v`.
 class JsPrimitiveObject(proto : JsObject?, val value : any?) : JsObject(proto) {
+  init {
+    plainOwn = false  // its own getOwn and defineOwn
+    plainNamed = false  // and names got and set its own way
+  }
   override view fun className() : string {
     if (value is string) { return "String" }
     if (value is bool) { return "Boolean" }
@@ -260,9 +264,13 @@ class JsPrimitiveObject(proto : JsObject?, val value : any?) : JsObject(proto) {
   override fun hasOwn(key : any) : bool => getOwn(key) !== null
 
   override fun getProp(key : any, receiver : any?) : any? {
+    // A String object's own length and indexes (which its shape never holds: defineOwn keeps
+    // them), else its shape's and its prototypes'.
     if (value is string) {
-      val own = getOwn(key)
-      if (own !== null and !super.hasOwn(key)) { return own!!.value }
+      val s = value as string
+      if (key == "length") { return s.utf16Size }
+      val i = jsArrayIndex(key)
+      if (i >= 0 and i < s.utf16Size) { return jsUnitString(s, i) }
     }
     return super.getProp(key, receiver)
   }
@@ -957,6 +965,280 @@ fun jsCallNamed(f : any?, thisArg : any?, args : List<any?>, what : string) : an
   jsThrowType(what + " is not a function")
 }
 
+// f(), f(x), f(x, y), f(x, y, z): as jsCallNamed, with no list of the arguments where the
+// function has a body to call with them as they are (JsFunc.d0 to d3): the one for their count;
+// else, where it is not `exact`, another, those it does not take left out and those it takes but
+// is not given undefined.
+fun jsCallNamed0(f : any?, t : any?, what : string) : any? {
+  if (f is JsFunc) {
+    val fn = f as JsFunc
+    val d0 = fn.d0
+    if (d0 !== null) { return d0!!(t) }
+    if (!fn.exact) {
+      val d1 = fn.d1
+      if (d1 !== null) { return d1!!(t, jsUndefined) }
+      val d2 = fn.d2
+      if (d2 !== null) { return d2!!(t, jsUndefined, jsUndefined) }
+      val d3 = fn.d3
+      if (d3 !== null) { return d3!!(t, jsUndefined, jsUndefined, jsUndefined) }
+    }
+  }
+  return jsCallNamed(f, t, [], what)
+}
+
+fun jsCallNamed1(f : any?, t : any?, x : any?, what : string) : any? {
+  if (f is JsFunc) {
+    val fn = f as JsFunc
+    val d1 = fn.d1
+    if (d1 !== null) { return d1!!(t, x) }
+    if (!fn.exact) {
+      val d0 = fn.d0
+      if (d0 !== null) { return d0!!(t) }
+      val d2 = fn.d2
+      if (d2 !== null) { return d2!!(t, x, jsUndefined) }
+      val d3 = fn.d3
+      if (d3 !== null) { return d3!!(t, x, jsUndefined, jsUndefined) }
+    }
+  }
+  return jsCallNamed(f, t, [x], what)
+}
+
+fun jsCallNamed2(f : any?, t : any?, x : any?, y : any?, what : string) : any? {
+  if (f is JsFunc) {
+    val fn = f as JsFunc
+    val d2 = fn.d2
+    if (d2 !== null) { return d2!!(t, x, y) }
+    if (!fn.exact) {
+      val d0 = fn.d0
+      if (d0 !== null) { return d0!!(t) }
+      val d1 = fn.d1
+      if (d1 !== null) { return d1!!(t, x) }
+      val d3 = fn.d3
+      if (d3 !== null) { return d3!!(t, x, y, jsUndefined) }
+    }
+  }
+  return jsCallNamed(f, t, [x, y], what)
+}
+
+fun jsCallNamed3(f : any?, t : any?, x : any?, y : any?, z : any?, what : string) : any? {
+  if (f is JsFunc) {
+    val fn = f as JsFunc
+    val d3 = fn.d3
+    if (d3 !== null) { return d3!!(t, x, y, z) }
+    if (!fn.exact) {
+      val d0 = fn.d0
+      if (d0 !== null) { return d0!!(t) }
+      val d1 = fn.d1
+      if (d1 !== null) { return d1!!(t, x) }
+      val d2 = fn.d2
+      if (d2 !== null) { return d2!!(t, x, y) }
+    }
+  }
+  return jsCallNamed(f, t, [x, y, z], what)
+}
+
+// The runtime's own calls of a script's function (a callback, a comparator), the same way: as
+// jsCall where it has no body to call so (its message naming the value).
+fun jsCall1(f : any?, t : any?, x : any?) : any? {
+  if (f is JsFunc) {
+    val fn = f as JsFunc
+    val d1 = fn.d1
+    if (d1 !== null) { return d1!!(t, x) }
+    if (!fn.exact) {
+      val d0 = fn.d0
+      if (d0 !== null) { return d0!!(t) }
+      val d2 = fn.d2
+      if (d2 !== null) { return d2!!(t, x, jsUndefined) }
+      val d3 = fn.d3
+      if (d3 !== null) { return d3!!(t, x, jsUndefined, jsUndefined) }
+    }
+  }
+  return jsCall(f, t, [x])
+}
+
+fun jsCall2(f : any?, t : any?, x : any?, y : any?) : any? {
+  if (f is JsFunc) {
+    val fn = f as JsFunc
+    val d2 = fn.d2
+    if (d2 !== null) { return d2!!(t, x, y) }
+    if (!fn.exact) {
+      val d0 = fn.d0
+      if (d0 !== null) { return d0!!(t) }
+      val d1 = fn.d1
+      if (d1 !== null) { return d1!!(t, x) }
+      val d3 = fn.d3
+      if (d3 !== null) { return d3!!(t, x, y, jsUndefined) }
+    }
+  }
+  return jsCall(f, t, [x, y])
+}
+
+fun jsCall3(f : any?, t : any?, x : any?, y : any?, z : any?) : any? {
+  if (f is JsFunc) {
+    val fn = f as JsFunc
+    val d3 = fn.d3
+    if (d3 !== null) { return d3!!(t, x, y, z) }
+    if (!fn.exact) {
+      val d0 = fn.d0
+      if (d0 !== null) { return d0!!(t) }
+      val d1 = fn.d1
+      if (d1 !== null) { return d1!!(t, x) }
+      val d2 = fn.d2
+      if (d2 !== null) { return d2!!(t, x, y) }
+    }
+  }
+  return jsCall(f, t, [x, y, z])
+}
+
+fun jsCall4(f : any?, t : any?, w : any?, x : any?, y : any?, z : any?) : any? {
+  if (f is JsFunc) {
+    val fn = f as JsFunc
+    if (!fn.exact) {
+      val d3 = fn.d3
+      if (d3 !== null) { return d3!!(t, w, x, y) }
+      val d2 = fn.d2
+      if (d2 !== null) { return d2!!(t, w, x) }
+      val d1 = fn.d1
+      if (d1 !== null) { return d1!!(t, w) }
+      val d0 = fn.d0
+      if (d0 !== null) { return d0!!(t) }
+    }
+  }
+  return jsCall(f, t, [w, x, y, z])
+}
+
+// ---- Sites ----
+
+// Where one place in the script (o.name, o.name = v, o.name()) last found a property: the
+// shape of the object it was on and the property's place in it, and, where it was the object's
+// prototype's, that prototype and its shape. Looked for again on an object of that shape (with
+// that prototype, of that shape), it is there at once. Only shared shapes, which never change,
+// and data properties, are kept; and objects whose names are a plain object's (plainNamed).
+class JsSite {
+  var shape : JsShape? = null
+  var slot = 0
+  var holder : JsObject? = null
+  var holderShape : JsShape? = null
+  // At a site that sets (o.name = v), where the name was added: the shape it gave, the object's
+  // prototype then, and jsProtoEpoch then (the prototypes then having no setter and no read-only
+  // property of the name).
+  var added : JsShape? = null
+  var addedProto : JsObject? = null
+  var epoch = -1
+}
+
+// o.name, `name` neither an index nor "length".
+fun jsGetAt(o : any?, key : string, s : JsSite) : any? {
+  if (o is JsObject) {
+    val ob = o as JsObject
+    if (ob.shape === s.shape and ob.plainNamed) {
+      val h = s.holder
+      if (h === null) { return ob.slots[s.slot] }
+      if (ob.proto === h and h!!.shape === s.holderShape) { return h!!.slots[s.slot] }
+    }
+    return jsGetFilling(ob, key, s)
+  }
+  return jsGet(o, key)
+}
+
+// o.name found the long way, the site told where it was where it may keep it.
+fun jsGetFilling(ob : JsObject, key : string, s : JsSite) : any? {
+  val sh = ob.shape
+  if (ob.plainNamed and sh.shared) {
+    val i = sh.find(key)
+    if (i >= 0) {
+      if ((sh.attrs[i] & jsAccessorBit) == 0) {
+        s.shape = sh
+        s.slot = i
+        s.holder = null
+        s.holderShape = null
+        return ob.slots[i]
+      }
+    } else {
+      val p = ob.proto
+      if (p !== null) {
+        val h = p!!
+        val hs = h.shape
+        if (h.plainNamed and hs.shared) {
+          val j = hs.find(key)
+          if (j >= 0 and (hs.attrs[j] & jsAccessorBit) == 0) {
+            s.shape = sh
+            s.slot = j
+            s.holder = h
+            s.holderShape = hs
+            return h.slots[j]
+          }
+        }
+      }
+    }
+  }
+  return ob.getProp(key, ob)
+}
+
+// o.name as a call's callee.
+fun jsMethodAt(o : any?, key : string, s : JsSite) : any? => o is JsObject ? jsGetAt(o, key, s) : jsGet(o, key)
+
+// o.name = v: an own data property that may be written, set in its place; else as jsSet.
+fun jsSetAt(o : any?, key : string, v : any?, strict : bool, s : JsSite) : any? {
+  if (o is JsObject) {
+    val ob = o as JsObject
+    if (ob.shape === s.shape and ob.plainNamed) {
+      val a = s.added
+      if (a === null) {
+        ob.slots[s.slot] = v
+        return v
+      }
+      if (ob.proto === s.addedProto and s.epoch == jsProtoEpoch and ob.extensible and ob.plainOwn) {
+        ob.shape = a!!
+        ob.slots.add(v)
+        return v
+      }
+    }
+    val sh = ob.shape
+    if (ob.plainNamed and sh.shared) {
+      val i = sh.find(key)
+      if (i >= 0) {
+        if ((sh.attrs[i] & (jsAccessorBit | jsWritable)) == jsWritable) {
+          s.shape = sh
+          s.slot = i
+          s.added = null
+          ob.slots[i] = v
+          return v
+        }
+      } else if (ob.plainOwn and ob.extensible and jsMayAdd(ob.proto, key)) {
+        // Added as OrdinarySet adds it (CreateDataProperty on the object), the site told how.
+        val made = sh.adding(key, jsPlain)
+        if (made.shared) {
+          s.shape = sh
+          s.slot = sh.size()
+          s.added = made
+          s.addedProto = ob.proto
+          s.epoch = jsProtoEpoch
+        }
+        ob.shape = made
+        ob.slots.add(v)
+        return v
+      }
+    }
+  }
+  return jsSet(o, key, v, strict)
+}
+
+// Whether setting `key` on an object of prototype `p`, which has no such property of its own,
+// adds it as its own: no prototype has it as an accessor or read-only, nor answers names its own
+// way, before one has it as a plain data property (or none has it).
+fun jsMayAdd(p : JsObject?, key : string) : bool {
+  var at = p
+  while (at !== null) {
+    val h = at!!
+    if (!h.plainNamed) { return false }
+    val j = h.shape.find(key)
+    if (j >= 0) { return (h.shape.attrs[j] & (jsAccessorBit | jsWritable)) == jsWritable }
+    at = h.proto
+  }
+  return true
+}
+
 // o.key(args).
 fun jsCallMethod(o : any?, key : any, args : List<any?>, what : string) : any? {
   val f = o is JsObject ? (o as JsObject).getProp(key, o) : jsGet(o, key)
@@ -1072,6 +1354,37 @@ fun jsGlobalGet(name : string) : any? {
   }
   if (!g.hasProp(name)) { jsThrowReference(name + " is not defined") }
   return g.getProp(name, g)
+}
+
+// Where one place in the script last found a global name on the global object, and how many
+// names the scripts' let, const and class had declared then (which come first, and only grow).
+// Read again while the name is still at that place in the global object's shape, a data
+// property, and no such name has been declared since, it is there at once. (The global object's
+// shape is its own, changed in place, but its keys and values move together: its key there
+// being the name, its value there is the name's.)
+class JsGlobalSite {
+  var slot = -1
+  var lexSize = 0
+}
+
+fun jsGlobalGetAt(name : string, s : JsGlobalSite) : any? {
+  val g = jsRealm.global
+  val i = s.slot
+  if (i >= 0 and jsRealm.globalLex.size == s.lexSize) {
+    val sh = g.shape
+    if (i < sh.keys.size and sh.keys[i] == name and (sh.attrs[i] & jsAccessorBit) == 0) {
+      val v = g.slots[i]
+      return v is JsCell ? (v as JsCell).v : v
+    }
+  }
+  if (jsRealm.globalLex[name, default = null] === null) {
+    val j = g.shape.find(name)
+    if (j >= 0 and (g.shape.attrs[j] & jsAccessorBit) == 0) {
+      s.slot = j
+      s.lexSize = jsRealm.globalLex.size
+    }
+  }
+  return jsGlobalGet(name)
 }
 
 fun jsGlobalTypeof(name : string) : string {

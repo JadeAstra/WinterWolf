@@ -300,7 +300,6 @@ private:
     bool lykosTranslatorRead_ = false;   // Lykos's translator's, as Snippy's
     bool templateTranslatorRead_ = false;  // the same for the templates' translator
     std::vector<Program::Source> rawSources_;  // each file's text as read, for keepSourcesIn
-    bool reusingUnits_ = true;                 // false in compileAgain
     // compileAgain's: the sources the program carries, which its later compiles read too.
     std::shared_ptr<void> carried_;
     std::map<std::string, FolderRead> foldersRead_;

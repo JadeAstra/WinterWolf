@@ -21,6 +21,10 @@
 //   ww tools/lykos/run262.ww --work <folder>    where the files and the cache go (scratch/run262)
 //   ww tools/lykos/run262.ww --dir <a,b>        test262's folders under test/ to run (language);
 //                                               built-ins/Array and the like for J3's steps
+//   ww tools/lykos/run262.ww --stop             each failure printed as it is found, and the run
+//                                               stopped at the first (none run after a failure)
+//   ww tools/lykos/run262.ww --known <file>     failures listed there (as --report writes them,
+//                                               from another ww) not counted by --stop
 //
 // test262 is in tests/remote (fetched by tools/tests/fetch.ww).
 
@@ -37,6 +41,12 @@ val reportAt = option("--report")
 val work = FilePath(option("--work") ?: "scratch/run262")
 val root = FilePath("tests/remote/test262")
 val dirs = (option("--dir") ?: "language").split(",").map { it.trim() }.filter { !it.isEmpty() }
+val stopAtFailure = args.contains("--stop")
+// What a --known report lists: each line's test and way ("path (mode)").
+val known : Set<string> = (option("--known") === null ? [] : FilePath(option("--known")!!).readText().split("\n").map { line ->
+  val at = line.indexOf("): ")
+  at < 0 ? line.trim() : line[0 ..< at + 1]
+}.filter { !it.isEmpty() }).toSet()
 
 // ---- The tests ----
 
@@ -370,6 +380,19 @@ while (next < runs.size or running.isNotEmpty()) {
       running.removeAt(i)
       done += 1
       ended = true
+      if (stopAtFailure and failures.isNotEmpty()) {
+        val f = failures[failures.size - 1]
+        val key = f.run.test.rel + " (" + f.run.mode + ")"
+        if (f.run === r and !(key in known)) {
+          println("failed: " + key + ": " + f.why)
+          println("stopped at the first failure, after ${done} of ${runs.size} runs, ${(clock() - started).toInt()} s")
+          for o in running {
+            o.process!!.kill()
+            o.process!!.waitFor()
+          }
+          exit(1)
+        }
+      }
       if (done % 2000 == 0) { println("  ${done} of ${runs.size} runs, ${failures.size} failed, ${(clock() - started).toInt()} s") }
     } else {
       i += 1

@@ -785,7 +785,13 @@ std::string builtInLibraries() {
         fs::create_directories(temporary, ec);
         bool written = !ec && writeLibraryFiles(temporary);
         if (written) written = static_cast<bool>(std::ofstream(temporary / ".whole", std::ios::binary) << kLibHash);
-        if (written) fs::rename(temporary, dir, ec);
+        // (Tried again for a while: on Windows a scanner looking at the files just written may
+        // hold the folder a moment, and the move fails though nothing is wrong.)
+        for (int attempt = 0; written && attempt < 40; ++attempt) {
+            fs::rename(temporary, dir, ec);
+            if (!ec || fs::exists(dir / ".whole")) break;
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        }
         if (!written || ec) {
             fs::remove_all(temporary, ec);
             if (!fs::exists(dir / ".whole", ec)) return {};  // another ww may have put the same in place meanwhile
@@ -950,11 +956,17 @@ int loadProgram(const std::string& path, VM& vm, CompilerSession*& session, Prog
             program = programOwner.get();
             session = nullptr;
         }
-        if (program != nullptr && session == nullptr && !looksLikeBytecode(data) && namesGlobal(*program, {"Compiler"}, true)) {
+        if (program != nullptr && session == nullptr && !looksLikeBytecode(data) && program->compiledFrom.empty() &&
+            namesGlobal(*program, {"Compiler"}, true)) {
             // It compiles code into itself as it runs (Compiler.compile), which needs the compiler's
-            // session that made it: compiled from its source again, the units kept put back.
+            // session that made it, and was kept without what it was compiled from: compiled from its
+            // source again, the units kept put back. (Kept with it, below, it starts at once, and that
+            // session is made again from it at its first Compiler.compile, as a built program's is:
+            // a Lykos or Snippy script that names eval or new Function, lodash's 17,000 lines
+            // 0.8 s to start where they were made again each time.)
             programOwner.reset();
             program = nullptr;
+            compileTimes.cacheRead = 0;  // (WW_TIMES: not started from the program kept)
         }
         if (program == nullptr) {
             sessionOwner = std::make_unique<CompilerSession>(vm);
@@ -963,7 +975,9 @@ int loadProgram(const std::string& path, VM& vm, CompilerSession*& session, Prog
             session = sessionOwner.get();
             program = &sessionOwner->program;
             const Program* made = program;
-            if (!namesGlobal(*made, {"Compiler"}, true)) keepProgram(path, session->sourcesRead(), session->foldersRead(), [made] {
+            // One that compiles code into itself is kept with what it was compiled from (above).
+            if (namesGlobal(*made, {"Compiler"}, true)) session->keepSourcesIn(session->program);
+            keepProgram(path, session->sourcesRead(), session->foldersRead(), [made] {
                 std::ostringstream image;
                 writeProgram(*made, image);
                 return image.str();

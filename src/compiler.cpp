@@ -9665,7 +9665,9 @@ void CompilerSession::compileAgain(const Program& from) {
             if (!at.filename().empty()) sources.folders[at.parent_path().string()].insert(at.filename().string());
     }
     libraryPaths = from.compiledLibraries;
-    reusingUnits_ = false;
+    // The units kept are put back as in any compile: they are found by their files' texts, which are
+    // the texts carried here, so what comes out is what compiling them would give. (Until 0.9.50312
+    // none were: a Lykos script naming new Function, lodash's, 0.5 s at its first one.)
     carried_ = made;
     // A Snippy file among them is translated again, by a translator read from ww's libraries.
     for (const Program::Source& source : from.compiledFrom)
@@ -9689,7 +9691,7 @@ void CompilerSession::compileAgain(const Program& from) {
 
 int CompilerSession::compileFile(const std::string& path) {
     forgetPaths();
-    keepingUnits_ = stopAtTypeErrors && reusingUnits_;  // `ww check` lists mistakes, and keeps nothing
+    keepingUnits_ = stopAtTypeErrors;  // `ww check` lists mistakes, and keeps nothing
     try {
         // The whole program is parsed and checked first, then compiled.
         const std::string key = fileKeyOf(fs::path(path));

@@ -1,5 +1,6 @@
 import Lykos.*
 import Lykos.Runtime.{jsNumberToString, jsNum, jsArrayIndex, jsResolveSpecifier, jsCanonicalPath}
+import Lykos.Translator.Typed.*
 // Lykos made into WinterWolf: a program's syntax tree (Ast.ww) written as WinterWolf source
 // that runs it on Lykos's runtime (Runtime/). Each of the script's functions is a lambda,
 // labelled with its name (fN_name, which a trace shows as name); each binding a WinterWolf
@@ -290,6 +291,9 @@ class JsTBinding(val name : string, val kind : string, val ww : string, val fn :
   var selfName = false
   // A module's import: ww the call of its getter, each read checked for the dead zone.
   var imported = false
+  // A typed number (Typed.ww): 1 a WinterWolf int, 2 a float; 0 any value. Its type.
+  var num = 0
+  var numTy : JsNumTy? = null
 }
 
 class JsTScope(val parent : JsTScope?, val fn : JsTFn) {
@@ -344,6 +348,8 @@ class JsTFn(val parent : JsTFn?, val strict : bool, val arrow : bool) {
   // Where its sloppy direct evals' vars go (a JsEvalVars), if it has any.
   var evalVarsCode : string? = null
   val exits : List<JsTExit> = []
+  // Its locals that are typed numbers (Typed.ww), by where the name in each one's declaration starts.
+  var typed : Map<int, JsNumTy> = {:}
 }
 
 // A translated expression: its code, and whether it is a WinterWolf bool already.
@@ -1227,6 +1233,13 @@ internal class JsTranslator(val tree : JsProgram, val source : string, val file 
     b.constant = kind == "const" or kind == "using" or kind == "await using"
     b.inSwitch = scope.inSwitch
     scope.names[id.name] = b
+    if (id.start in fn.typed.keys and (kind == "let" or kind == "const" or kind == "var")) {
+      b.numTy = fn.typed[id.start]!!
+      b.num = b.numTy!!.kind
+      b.tdz = false
+      emit("var " + b.ww + (b.num == 1 ? " : int = 0" : " : float = 0.0"))
+      return b
+    }
     if (b.tdz and codeKind == 0 and tree.sourceType != "module" and fn.top and scope.parent === null and
         (id.name == "undefined" or id.name == "NaN" or id.name == "Infinity")) {
       // A script's let, const or class may not name a global the global object holds fixed
@@ -1326,7 +1339,11 @@ internal class JsTranslator(val tree : JsProgram, val source : string, val file 
     if (name == "__lykosEvalScript") { return "jsEvalScriptFunction()" }
     // And its IsHTMLDDA.
     if (name == "__lykosIsHTMLDDA") { return "jsHtmlDdaMade()" }
-    return codeKind == 2 ? "jsEnvGet(env, " + jsWwString(name) + ")" : "jsGlobalGet(" + jsWwString(name) + ")"
+    if (codeKind == 2) { return "jsEnvGet(env, " + jsWwString(name) + ")" }
+    // (A site of its own, JsGlobalSite.)
+    val site = fresh("jsGlobal")
+    (codeKind != 0 ? runHead : head).append((codeKind != 0 ? "val " : "private val ") + site + " = JsGlobalSite()\n")
+    return "jsGlobalGetAt(" + jsWwString(name) + ", " + site + ")"
   }
 
   fun readName(id : JsIdentifier) : JsEx {
@@ -1372,6 +1389,7 @@ internal class JsTranslator(val tree : JsProgram, val source : string, val file 
   }
 
   fun bindingRead(b : JsTBinding, at : JsNode) : string {
+    if (b.num != 0) { return numBoxed(b.ww, b.num) }
     if (b.imported) { return "jsInit(" + b.ww + ", " + jsWwString(b.name) + ")" }
     val code = b.cell ? b.ww + ".v" : b.ww
     if (needsCheck(b, at)) { return "jsInit(" + code + ", " + jsWwString(b.name) + ")" }
@@ -1406,6 +1424,7 @@ internal class JsTranslator(val tree : JsProgram, val source : string, val file 
       return "jsGlobalSet(" + jsWwString(id.name) + ", " + value + ", " + strictText + ")"
     }
     val bb = b!!
+    if (bb.num != 0) { notYet("a value of any kind given to a typed local", id) }
     if (bb.constant or bb.selfName) {
       val check = needsCheck(bb, id) ? "jsInit(" + (bb.cell ? bb.ww + ".v" : bb.ww) + ", " + jsWwString(bb.name) + "); " : ""
       if (bb.selfName and !fn.strict) { return "run { " + check + value + " }" }
@@ -1607,6 +1626,11 @@ internal class JsTranslator(val tree : JsProgram, val source : string, val file 
       }
       if (x.id is JsIdentifier) {
         val id = x.id as JsIdentifier
+        val tb = typedBinding(id)
+        if (tb !== null) {
+          emit(tb!!.ww + " = " + numCode(x.init!!, tb!!.num))
+          continue
+        }
         val value = usingValue(d.kind, named(x.init!!, id.name))
         emit(d.kind == "var" ? assignName(id, value, false) : initName(id, value))
       } else {
@@ -2367,8 +2391,26 @@ internal class JsTranslator(val tree : JsProgram, val source : string, val file 
     val uses = JsTUses()
     for p in f.params { jsScanUses(p, uses) }
     jsScanUses(f.body, uses)
+    ctx.typed = jsTypedLocals(f)
     // arguments.callee: the function itself.
     if (!arrow and uses.usesArguments and selfVar === null) { selfVar = fresh("self") }
+    // Its body called with this and its arguments as they are (JsFunc.d0 to d3, jsCallNamed1 and
+    // the like), its own lambda: for a plain function of no more than three plain parameters, of
+    // names of their own, that needs no list of them (no arguments, no new.target, no direct eval).
+    var directCount = -1
+    if (!lambdaOnly and !f.isGenerator and !f.isAsync and !derived and ctorClass === null and f.params.size <= 3 and
+        f.params.all { it is JsIdentifier } and !uses.usesArguments and !uses.usesNewTarget) {
+      val seen : List<string> = []
+      for p in f.params {
+        val nm = (p as JsIdentifier).name
+        if (!(nm in seen)) { seen.add(nm) }
+      }
+      if (seen.size == f.params.size) { directCount = f.params.size }
+    }
+    val ps : List<string> = []
+    if (directCount >= 0) {
+      for p in f.params { ps.add(fresh("p")) }
+    }
     // A class's constructor (made by jsMakeClass, not here): itself is the class's variable.
     if (lambdaOnly and ctorClass !== null and selfVar !== null) { selfVar = ctorClass }
     var asyncFun = ""
@@ -2455,7 +2497,7 @@ internal class JsTranslator(val tree : JsProgram, val source : string, val file 
       ctx.inParams = true
       for p in f.params {
         if (p is JsIdentifier) {
-          emit(initName(p as JsIdentifier, "jsArg(" + a + ", " + i.toString() + ")"))
+          emit(initName(p as JsIdentifier, directCount >= 0 ? ps[i] : "jsArg(" + a + ", " + i.toString() + ")"))
         } else if (p is JsRestElement) {
           bindPattern((p as JsRestElement).argument, "jsRest(" + a + ", " + i.toString() + ")", true)
         } else {
@@ -2508,11 +2550,27 @@ internal class JsTranslator(val tree : JsProgram, val source : string, val file 
     fn = outerFn
     scope = outerScope
     line = outerLine
-    val lambda = ctx.label + "@ { " + t + " : any?, " + a + " : List<any?>, " + n + " : any? ->\n" + code + "}" + markText()
+    var lambda = ctx.label + "@ { " + t + " : any?, " + a + " : List<any?>, " + n + " : any? ->\n" + code + "}" + markText()
     if (lambdaOnly) { return lambda }
-    val made = "jsFunction(" + lambda + ", " + jsWwString(name) + ", " + paramsLength(f.params).toString() + ", " + kindCode + ", " +
+    // The body its own lambda, called by the function's code with the list's values.
+    val dv = directCount >= 0 ? fresh("d") : ""
+    if (directCount >= 0) {
+      val unpack : List<string> = []
+      var k = 0
+      while (k < directCount) {
+        unpack.add(", jsArg(" + a + ", " + k.toString() + ")")
+        k += 1
+      }
+      lambda = "{ " + t + " : any?, " + a + " : List<any?>, " + n + " : any? -> " + dv + "(" + t + unpack.join("") + ") }"
+    }
+    var made = "jsFunction(" + lambda + ", " + jsWwString(name) + ", " + paramsLength(f.params).toString() + ", " + kindCode + ", " +
                (strictHere ? "true" : "false") + ", " + sourceRef() + ", " + (textFrom >= 0 ? textFrom : f.start).toString() + ", " +
                f.end.toString() + ")"
+    if (directCount >= 0) {
+      val fv = fresh("fn")
+      val dl = ctx.label + "@ { " + t + " : any?" + ps.map { ", " + it + " : any?" }.join("") + " ->\n" + code + "}" + markText()
+      made = "run { val " + dv + " = " + dl + "; val " + fv + " = " + made + "; " + fv + ".d" + directCount.toString() + " = " + dv + "; " + fv + " }"
+    }
     if (selfVar !== null) {
       return "run { var " + selfVar!! + " : any? = jsUndefined; " + selfVar!! + " = " + made + "; " + selfVar!! + " }"
     }
@@ -2806,6 +2864,10 @@ internal class JsTranslator(val tree : JsProgram, val source : string, val file 
   // ---- Expressions ----
 
   fun expr(e : JsNode) : JsEx {
+    if (fn.typed.isNotEmpty() and (e is JsBinaryExpression or e is JsUnaryExpression or e is JsConditionalExpression)) {
+      val t = numTy(e)
+      if (t !== null and t!!.kind != 0) { return JsEx(numBoxed(numCode(e, t!!.kind), t!!.kind)) }
+    }
     if (e is JsLiteral) { return literal(e as JsLiteral) }
     if (e is JsIdentifier) { return readName(e as JsIdentifier) }
     if (e is JsBinaryExpression) { return binary(e as JsBinaryExpression) }
@@ -2900,6 +2962,16 @@ internal class JsTranslator(val tree : JsProgram, val source : string, val file 
       return JsEx("run { val " + t + " : any? = " + l.code + "; " + test + " ? " + r.code + " : " + t + " }")
     }
     if (op == "in" and b.left is JsPrivateIdentifier) { return JsEx("jsPrivHas(" + expr(b.right).code + ", " + privateKey(b.left as JsPrivateIdentifier) + ")", true) }
+    if (fn.typed.isNotEmpty() and (op == "<" or op == ">" or op == "<=" or op == ">=" or op == "===" or op == "!==" or op == "==" or op == "!=")) {
+      // Two typed numbers compared as WinterWolf's (NaN equal to nothing, -0 to 0, as here).
+      val lt = numTy(b.left)
+      val rt = numTy(b.right)
+      if (lt !== null and rt !== null and lt!!.kind != 0 and rt!!.kind != 0) {
+        val k = lt!!.kind == 1 and rt!!.kind == 1 ? 1 : 2
+        val wop = op == "===" ? "==" : op == "!==" ? "!=" : op
+        return JsEx("(" + numCode(b.left, k) + " " + wop + " " + numCode(b.right, k) + ")", true)
+      }
+    }
     val l = expr(b.left).code
     val r = expr(b.right).code
     return when (op) {
@@ -2928,6 +3000,66 @@ internal class JsTranslator(val tree : JsProgram, val source : string, val file 
       else -> notYet("the operator " + op, b)
     }
   }
+
+  // ---- Typed numbers (Typed.ww) ----
+
+  // The typed local `id` names, here: null where it names another.
+  fun typedBinding(id : JsIdentifier) : JsTBinding? {
+    if (fn.typed.isEmpty()) { return null }
+    val b = resolve(id.name)
+    return b !== null and b!!.num != 0 and b!!.fn === fn ? b : null
+  }
+
+  fun numTy(e : JsNode) : JsNumTy? => jsTyOf(e, { id ->
+    val b = resolve(id.name)
+    b !== null and b!!.num != 0 and b!!.fn === fn ? b!!.numTy : null
+  })
+
+  // A typed number's value as the runtime holds a number.
+  fun numBoxed(code : string, kind : int) : string => kind == 2 ? "jsNum(" + code + ")" : code
+
+  // A typed number expression as a WinterWolf int (kind 1) or float (2).
+  fun numCode(e : JsNode, kind : int) : string {
+    val t = numTy(e)
+    if (t === null or t!!.kind == 0 or (t!!.kind == 2 and kind == 1)) { notYet("a typed number of another kind", e) }
+    if (t!!.kind == 1 and kind == 2) { return "(" + numCode(e, 1) + ").toFloat()" }
+    if (e is JsLiteral) {
+      val v = (e as JsLiteral).value
+      if (kind == 1) {
+        val i = v is int ? v as int : jsTyWhole(v as float)!!
+        return i < 0 ? "(" + i.toString() + ")" : i.toString()
+      }
+      return jsFloatCode(v is int ? (v as int).toFloat() : v as float)
+    }
+    if (e is JsIdentifier) { return resolve((e as JsIdentifier).name)!!.ww }
+    if (e is JsUnaryExpression) {
+      val u = e as JsUnaryExpression
+      val x = numCode(u.argument, kind)
+      return u.operator == "-" ? "(-" + x + ")" : x
+    }
+    if (e is JsBinaryExpression) {
+      val b = e as JsBinaryExpression
+      return numBinary(b.operator, b.left, b.right, kind)
+    }
+    val c = e as JsConditionalExpression
+    return "(" + cond(c.test) + " ? " + numCode(c.consequent, kind) + " : " + numCode(c.alternate, kind) + ")"
+  }
+
+  // A typed local stepped by one (x++, x += 1): an int that may reach 2^53 held there, as the
+  // number would round back to it. As a value: the new one (prefix) or the old.
+  fun numStep(b : JsTBinding, dir : int, prefix : bool, asValue : bool) : string {
+    val w = b.ww
+    val t = b.numTy!!
+    var set = w + " = " + w + (dir > 0 ? " + " : " - ") + (b.num == 1 ? "1" : "1.0")
+    if (b.num == 1 and dir > 0 and t.hi >= 9007199254740992) { set = "if (" + w + " < 9007199254740992) { " + set + " }" }
+    if (b.num == 1 and dir < 0 and t.lo <= -9007199254740992) { set = "if (" + w + " > -9007199254740992) { " + set + " }" }
+    if (!asValue) { return set }
+    if (prefix) { return "run { " + set + "; " + numBoxed(w, b.num) + " }" }
+    val o = fresh("j")
+    return "run { val " + o + " = " + w + "; " + set + "; " + numBoxed(o, b.num) + " }"
+  }
+
+  fun numBinary(op : string, l : JsNode, r : JsNode, kind : int) : string => "(" + numCode(l, kind) + " " + op + " " + numCode(r, kind) + ")"
 
   fun binaryCode(op : string, l : string, r : string) : string {
     return when (op) {
@@ -3081,12 +3213,25 @@ internal class JsTranslator(val tree : JsProgram, val source : string, val file 
            superHome(m) + "), " + k + ", " + th + ") }"
   }
 
+  // A site of its own for o.name (JsSite), where the name is not "length" (an array's and a
+  // string's own, which no shape holds): its val, made with the script's (or, in code made at
+  // run time, each time that code runs), or null.
+  fun siteFor(name : string) : string? {
+    if (name == "length") { return null }
+    val site = fresh("jsSite")
+    (codeKind != 0 ? runHead : head).append((codeKind != 0 ? "val " : "private val ") + site + " = JsSite()\n")
+    return site
+  }
+
   fun member(m : JsMemberExpression) : string {
     if (m.object is JsSuper) { return superRead(m) }
     if (m.property is JsPrivateIdentifier) { return "jsPrivGet(" + expr(m.object).code + ", " + privateKey(m.property as JsPrivateIdentifier) + ")" }
     val o = expr(m.object).code
     if (m.computed) { return "jsGetElem(" + o + ", " + expr(m.property).code + ")" }
-    return "jsGet(" + o + ", " + jsWwString((m.property as JsIdentifier).name) + ")"
+    val name = (m.property as JsIdentifier).name
+    val site = siteFor(name)
+    if (site !== null) { return "jsGetAt(" + o + ", " + jsWwString(name) + ", " + site!! + ")" }
+    return "jsGet(" + o + ", " + jsWwString(name) + ")"
   }
 
   fun memberAssign(m : JsMemberExpression, value : string) : string {
@@ -3103,7 +3248,10 @@ internal class JsTranslator(val tree : JsProgram, val source : string, val file 
     }
     val o = expr(m.object).code
     if (m.computed) { return "jsSetElem(" + o + ", " + expr(m.property).code + ", " + value + ", " + strictCode + ")" }
-    return "jsSet(" + o + ", " + jsWwString((m.property as JsIdentifier).name) + ", " + value + ", " + strictCode + ")"
+    val name = (m.property as JsIdentifier).name
+    val site = siteFor(name)
+    if (site !== null) { return "jsSetAt(" + o + ", " + jsWwString(name) + ", " + value + ", " + strictCode + ", " + site!! + ")" }
+    return "jsSet(" + o + ", " + jsWwString(name) + ", " + value + ", " + strictCode + ")"
   }
 
   // How V8 names a callee in "... is not a function".
@@ -3156,7 +3304,20 @@ internal class JsTranslator(val tree : JsProgram, val source : string, val file 
     return "run { " + parts.join("; ") + "; " + l + " }"
   }
 
-  fun call(c : JsCallExpression) : string => callTo(c.callee, c, { arguments(c.arguments) })
+  fun call(c : JsCallExpression) : string => callTo(c.callee, c, { arguments(c.arguments) }, c.arguments)
+
+  // A call of `f` with this `t`: with up to three arguments and no spread, by jsCallNamed1 and the
+  // like (with no list, where the function has a body to call so); else with their list, made by
+  // `args`. `nodes` the arguments, where they are a call's own.
+  fun invokeCode(f : string, t : string, nodes : view List<JsNode>?, args : () -> string, what : string) : string {
+    if (nodes !== null and nodes!!.size <= 3 and !nodes!!.any { it is JsSpreadElement }) {
+      val parts : List<string> = [f, t]
+      for x in nodes!! { parts.add(expr(x).code) }
+      parts.add(what)
+      return "jsCallNamed" + nodes!!.size.toString() + "(" + parts.join(", ") + ")"
+    }
+    return "jsCallNamed(" + f + ", " + t + ", " + args() + ", " + what + ")"
+  }
 
   // A tagged template, tag`a${b}c`: the tag called as a call's callee is, with the site's template
   // object (the same one each time the site runs) and the substitutions.
@@ -3166,7 +3327,7 @@ internal class JsTranslator(val tree : JsProgram, val source : string, val file 
     val raw = e.quasi.quasis.map { jsWwString(it.raw) }.join(", ")
     // (In code made at run time, made each time that code runs: each eval parses its text anew,
     // so its sites are new, though Lykos compiles a text once.)
-    (codeKind != 0 ? runHead : head).append("val " + site + " = JsTemplateSite([" + cooked + "], [" + raw + "])
+    (codeKind != 0 ? runHead : head).append((codeKind != 0 ? "val " : "private val ") + site + " = JsTemplateSite([" + cooked + "], [" + raw + "])
 ")
     return callTo(e.tag, e, {
       val parts : List<string> = ["jsTemplateObject(" + site + ")"]
@@ -3176,7 +3337,7 @@ internal class JsTranslator(val tree : JsProgram, val source : string, val file 
   }
 
   // A call of `callee`, its arguments' code made by `args` when their turn comes.
-  fun callTo(callee : JsNode, c : JsNode, args : () -> string) : string {
+  fun callTo(callee : JsNode, c : JsNode, args : () -> string, nodes : view List<JsNode>? = null) : string {
     val what = jsWwString(calleeText(callee))
     if (jsIsDirectEval(c)) {
       val f = expr(callee).code
@@ -3207,8 +3368,15 @@ internal class JsTranslator(val tree : JsProgram, val source : string, val file 
       // (The method found before the arguments are worked out: o.missing.f(g()) calls no g.)
       val ot = fresh("j")
       val ft = fresh("j")
-      val get = m.computed ? "jsMethodElem(" + ot + ", " + expr(m.property).code + ")" : "jsMethodOf(" + ot + ", " + jsWwString((m.property as JsIdentifier).name) + ")"
-      return "run { val " + ot + " : any? = " + expr(m.object).code + "; val " + ft + " : any? = " + get + "; jsCallNamed(" + ft + ", " + ot + ", " + args() + ", " + what + ") }"
+      var get = ""
+      if (m.computed) {
+        get = "jsMethodElem(" + ot + ", " + expr(m.property).code + ")"
+      } else {
+        val name = (m.property as JsIdentifier).name
+        val site = siteFor(name)
+        get = site !== null ? "jsMethodAt(" + ot + ", " + jsWwString(name) + ", " + site!! + ")" : "jsMethodOf(" + ot + ", " + jsWwString(name) + ")"
+      }
+      return "run { val " + ot + " : any? = " + expr(m.object).code + "; val " + ft + " : any? = " + get + "; " + invokeCode(ft, ot, nodes, args, what) + " }"
     }
     if (callee is JsIdentifier) {
       val name = (callee as JsIdentifier).name
@@ -3228,7 +3396,7 @@ internal class JsTranslator(val tree : JsProgram, val source : string, val file 
         return "run { val " + c + " = jsEnvCallee(env, " + jsWwString(name) + "); jsCallNamed(" + c + "[0], " + c + "[1], " + args() + ", " + what + ") }"
       }
     }
-    return "jsCallNamed(" + expr(callee).code + ", jsUndefined, " + args() + ", " + what + ")"
+    return invokeCode(expr(callee).code, "jsUndefined", nodes, args, what)
   }
 
   // An optional chain: a?.b.c, a?.(), a.b?.[c]: undefined as soon as an optional link's object is
@@ -3340,6 +3508,15 @@ internal class JsTranslator(val tree : JsProgram, val source : string, val file 
     val op = a.operator
     val left = a.left
     if (left is JsCallExpression) { return callTarget(left, "Invalid left-hand side in assignment") }
+    if (left is JsIdentifier) {
+      val tb = typedBinding(left as JsIdentifier)
+      if (tb !== null and jsTyStep(a) != 0) { return numStep(tb!!, jsTyStep(a), true, asValue) }
+      if (tb !== null) {
+        val v = op == "=" ? numCode(a.right, tb!!.num) : numBinary(op[0..<(op.size - 1)], left, a.right, tb!!.num)
+        if (!asValue) { return tb!!.ww + " = " + v }
+        return "run { " + tb!!.ww + " = " + v + "; " + numBoxed(tb!!.ww, tb!!.num) + " }"
+      }
+    }
     if (op == "=") {
       if (left is JsIdentifier) {
         // ((f) = function () {} names nothing: a parenthesized target is no IdentifierRef.)
@@ -3381,6 +3558,10 @@ internal class JsTranslator(val tree : JsProgram, val source : string, val file 
     val arg = u.argument
     if (arg is JsCallExpression) {
       return callTarget(arg, "Invalid left-hand side expression in " + (u.prefix ? "prefix" : "postfix") + " operation")
+    }
+    if (arg is JsIdentifier) {
+      val tb = typedBinding(arg as JsIdentifier)
+      if (tb !== null) { return numStep(tb!!, jsTyStep(u), u.prefix, asValue) }
     }
     if (arg is JsIdentifier and nameRef(arg as JsIdentifier) === null) {
       val id = arg as JsIdentifier

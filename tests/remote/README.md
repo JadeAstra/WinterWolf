@@ -75,6 +75,13 @@ plan's J5: `tests/lykos_scripts.ww` and its parts run every test of `src` with L
 (`tests/lykos_scripts/jestlike.mjs`), against what Node 26 gave the same files. Under the MIT
 licence, `LICENSE-javascript-algorithms.txt`.
 
+## lodash/
+
+`lodash.js`, Lodash 4.17.21 as npm gives it (https://cdn.jsdelivr.net/npm/lodash@4.17.21/lodash.js,
+544,098 bytes, unchanged): a large library's sources, 17,000 lines, for the Lykos plan's J6, a
+page's worth of script started in a time measured against Node's (`bench/lykos/start.ww`). Under
+the MIT licence, which the file carries at its head.
+
 ## lykos/
 
 Made here, not downloaded, and not fetchable by fetch.ww: what acorn (ESTree's reference reader,

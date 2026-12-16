@@ -1,0 +1,558 @@
+import Lykos.*
+// Typed numbers (the Lykos plan, J6): a function's local that is only ever given numbers is a
+// WinterWolf variable of a type of its own: an int where each value it may hold is known to be a
+// whole number of no more than 2^53 either way and never -0, else a float (which a JavaScript
+// number is: a float local behaves as the number would, NaN, the infinities and -0 too). The
+// arithmetic on such locals and number literals is then WinterWolf's own, with no tests and no
+// calls; a value leaves as the runtime holds a number (an int where it is a whole one).
+//
+// A local is typed only where nothing else may see or change it: declared once in the function,
+// with a first value (let, const, or a var among the body's own statements or in the head of a
+// for loop among them), not a parameter, named only after its declaration and within its scope,
+// by no function inside it (no closure), in a function with no with and no direct eval; and only
+// where every value given to it is a number: a literal, a typed local, or + - * / % and unary -
+// of those (and ? : of two).
+
+// What a local is, or what an expression gives: kind 0 nothing known yet (a local whose values
+// have not been looked at), 1 an int from lo to hi, 2 a float.
+class JsNumTy(val kind : int, val lo : int, val hi : int) {
+  fun same(o : JsNumTy) : bool => kind == o.kind and (kind != 1 or (lo == o.lo and hi == o.hi))
+  fun within(o : JsNumTy) : bool => kind == 0 or (kind == 1 and o.kind == 1 and lo >= o.lo and hi <= o.hi) or o.kind == 2
+}
+
+val jsTyBottom = JsNumTy(0, 0, 0)
+val jsTyFloat = JsNumTy(2, 0, 0)
+// The largest whole number the runtime holds as an int (each above it a float).
+internal val jsTyLimit = 9007199254740992
+
+internal fun jsTyInt(lo : int, hi : int) : JsNumTy => lo < -jsTyLimit or hi > jsTyLimit ? jsTyFloat : JsNumTy(1, lo, hi)
+
+internal fun jsTyJoin(a : JsNumTy, b : JsNumTy) : JsNumTy {
+  if (a.kind == 0) { return b }
+  if (b.kind == 0) { return a }
+  if (a.kind == 1 and b.kind == 1) { return JsNumTy(1, a.lo < b.lo ? a.lo : b.lo, a.hi > b.hi ? a.hi : b.hi) }
+  return jsTyFloat
+}
+
+// What a op b gives, of these types (+ - * / %); null for another operator.
+fun jsTyArith(op : string, a : JsNumTy, b : JsNumTy) : JsNumTy? {
+  if (!(op == "+" or op == "-" or op == "*" or op == "/" or op == "%")) { return null }
+  if (a.kind == 0 or b.kind == 0) { return jsTyBottom }
+  if (a.kind != 1 or b.kind != 1 or op == "/") { return jsTyFloat }
+  if (op == "+") { return jsTyInt(a.lo + b.lo, a.hi + b.hi) }
+  if (op == "-") { return jsTyInt(a.lo - b.hi, a.hi - b.lo) }
+  if (op == "*") {
+    // (0 times a negative number is -0, which only a float holds.)
+    if ((a.lo <= 0 and a.hi >= 0 and b.lo < 0) or (b.lo <= 0 and b.hi >= 0 and a.lo < 0)) { return jsTyFloat }
+    val big = jsTyLimit.toFloat()
+    val fs = [a.lo.toFloat() * b.lo.toFloat(), a.lo.toFloat() * b.hi.toFloat(), a.hi.toFloat() * b.lo.toFloat(), a.hi.toFloat() * b.hi.toFloat()]
+    for p in fs {
+      if (p > big or p < -big) { return jsTyFloat }
+    }
+    val ps = [a.lo * b.lo, a.lo * b.hi, a.hi * b.lo, a.hi * b.hi]
+    var lo = ps[0]
+    var hi = ps[0]
+    for p in ps {
+      if (p < lo) { lo = p }
+      if (p > hi) { hi = p }
+    }
+    return JsNumTy(1, lo, hi)
+  }
+  // a % b: an int where a is not below 0 (a negative one's 0 is -0) and b is not 0 (NaN): from 0
+  // to one less than b's size.
+  if (a.lo < 0 or (b.lo <= 0 and b.hi >= 0)) { return jsTyFloat }
+  val bl = b.lo < 0 ? -b.lo : b.lo
+  val bh = b.hi < 0 ? -b.hi : b.hi
+  val most = (bl > bh ? bl : bh) - 1
+  return JsNumTy(1, 0, a.hi < most ? a.hi : most)
+}
+
+// What `e` gives, with `env` the type of the typed local a name is (null for any other): null
+// where it is not a number known so.
+fun jsTyOf(e : JsNode, env : (JsIdentifier) -> JsNumTy?) : JsNumTy? {
+  if (e is JsLiteral) {
+    val v = (e as JsLiteral).value
+    if (v is int) { return jsTyInt(v as int, v as int) }
+    if (v is float) {
+      // (The parser's numbers are floats: a whole one an int's, as the runtime holds it.)
+      val i = jsTyWhole(v as float)
+      return i === null ? jsTyFloat : jsTyInt(i!!, i!!)
+    }
+    return null
+  }
+  if (e is JsIdentifier) { return env(e as JsIdentifier) }
+  if (e is JsUnaryExpression) {
+    val u = e as JsUnaryExpression
+    if (u.operator != "-" and u.operator != "+") { return null }
+    val t = jsTyOf(u.argument, env)
+    if (t === null or u.operator == "+" or t!!.kind != 1) { return t }
+    // (-0 a float's.)
+    return t!!.lo > 0 or t!!.hi < 0 ? JsNumTy(1, -t!!.hi, -t!!.lo) : jsTyFloat
+  }
+  if (e is JsBinaryExpression) {
+    val b = e as JsBinaryExpression
+    val op = b.operator
+    if (!(op == "+" or op == "-" or op == "*" or op == "/" or op == "%")) { return null }
+    val l = jsTyOf(b.left, env)
+    if (l === null) { return null }
+    val r = jsTyOf(b.right, env)
+    if (r === null) { return null }
+    return jsTyArith(op, l!!, r!!)
+  }
+  if (e is JsConditionalExpression) {
+    val c = e as JsConditionalExpression
+    val a = jsTyOf(c.consequent, env)
+    if (a === null) { return null }
+    val b = jsTyOf(c.alternate, env)
+    if (b === null) { return null }
+    return jsTyJoin(a!!, b!!)
+  }
+  return null
+}
+
+// The whole number a float is, where the runtime holds it as an int; else null.
+fun jsTyWhole(f : float) : int? {
+  if (f.isNaN() or f.isInfinite() or f != f.floor() or Math.abs(f) > 9007199254740992.0 or (f == 0.0 and 1.0 / f < 0.0)) { return null }
+  return f.toInt()
+}
+
+// Whether `w` steps a local by one: x++, ++x, x--, --x, x += 1, x -= 1; its direction 1 or -1,
+// else 0. (A step holds an int at 2^53 from going past it, as the float sum would round back:
+// 2^53 + 1 is 2^53, so that a counter is an int however far it may go.)
+fun jsTyStep(w : JsNode) : int {
+  if (w is JsUpdateExpression) { return (w as JsUpdateExpression).operator == "++" ? 1 : -1 }
+  if (!(w is JsAssignmentExpression)) { return 0 }
+  val a = w as JsAssignmentExpression
+  if (a.operator != "+=" and a.operator != "-=") { return 0 }
+  if (!(a.right is JsLiteral)) { return 0 }
+  val v = (a.right as JsLiteral).value
+  val one = v is int ? (v as int) == 1 : v is float and (v as float) == 1.0
+  return one ? (a.operator == "+=" ? 1 : -1) : 0
+}
+
+// What a step of `t` (by `dir`) gives.
+internal fun jsTyStepped(t : JsNumTy, dir : int) : JsNumTy {
+  if (t.kind != 1) { return t }
+  if (dir > 0) { return JsNumTy(1, t.lo + 1 > jsTyLimit ? jsTyLimit : t.lo + 1, t.hi + 1 > jsTyLimit ? jsTyLimit : t.hi + 1) }
+  return JsNumTy(1, t.lo - 1 < -jsTyLimit ? -jsTyLimit : t.lo - 1, t.hi - 1 < -jsTyLimit ? -jsTyLimit : t.hi - 1)
+}
+
+// A float's WinterWolf literal.
+fun jsFloatCode(f : float) : string {
+  if (f.isNaN()) { return "(0.0 / 0.0)" }
+  if (f.isInfinite()) { return f > 0.0 ? "(1.0 / 0.0)" : "(-1.0 / 0.0)" }
+  if (f == 0.0) { return 1.0 / f < 0.0 ? "(-0.0)" : "0.0" }
+  if (f == f.floor() and Math.abs(f) < 9007199254740992.0) {
+    val i = f.toInt()
+    return i < 0 ? "(" + i.toString() + ".0)" : i.toString() + ".0"
+  }
+  val s = f.toString()
+  var plain = s.contains(".")
+  for c in s {
+    if (!((c >= '0' and c <= '9') or c == '.')) { plain = false }
+  }
+  if (plain) { return s }
+  return "Math.floatFromBits(" + f.toBits().toString() + ")"
+}
+
+// The typed locals of function `f`, each one's type (kind 1 or 2), by where the name in its
+// declaration starts.
+fun jsTypedLocals(f : JsFunction) : Map<int, JsNumTy> {
+  if (!(f.body is JsBlockStatement)) { return {:} }
+  return JsTyScan(f).run()
+}
+
+internal class JsTyLocal(val name : string, val decl : JsVariableDeclarator, val constant : bool, val from : int, val to : int) {
+  // Its declarator, and each assignment and ++ or -- of it.
+  val writes : List<JsNode> = []
+  var ty : JsNumTy = jsTyBottom
+  var dead = false
+}
+
+internal fun jsTyKids(n : JsNode) : List<JsNode> {
+  val out : List<JsNode> = []
+  val f = n.fields()
+  var i = 1
+  while (i < f.size) {
+    val v = f[i]
+    if (v is JsNode) {
+      out.add(v as JsNode)
+    } else if (v is List<any?>) {
+      for x in v as List<any?> {
+        if (x is JsNode) { out.add(x as JsNode) }
+      }
+    }
+    i += 2
+  }
+  return out
+}
+
+// The names a pattern (or a declaration of one) binds.
+internal fun jsTyBound(p : JsNode?, out : List<string>) {
+  if (p === null) { return }
+  val n = p!!
+  if (n is JsIdentifier) {
+    out.add((n as JsIdentifier).name)
+  } else if (n is JsVariableDeclaration) {
+    for x in (n as JsVariableDeclaration).declarations { jsTyBound(x.id, out) }
+  } else if (n is JsObjectPattern) {
+    for prop in (n as JsObjectPattern).properties {
+      if (prop is JsProperty) { jsTyBound((prop as JsProperty).value, out) } else { jsTyBound(prop, out) }
+    }
+  } else if (n is JsArrayPattern) {
+    for e in (n as JsArrayPattern).elements { jsTyBound(e, out) }
+  } else if (n is JsRestElement) {
+    jsTyBound((n as JsRestElement).argument, out)
+  } else if (n is JsAssignmentPattern) {
+    jsTyBound((n as JsAssignmentPattern).left, out)
+  }
+}
+
+// Whether `n` (or anything inside it, its functions too) has a with or calls eval by name.
+internal fun jsTyOpaque(n : JsNode) : bool {
+  if (n is JsWithStatement) { return true }
+  if (n is JsCallExpression and (n as JsCallExpression).callee is JsIdentifier and ((n as JsCallExpression).callee as JsIdentifier).name == "eval") { return true }
+  for k in jsTyKids(n) {
+    if (jsTyOpaque(k)) { return true }
+  }
+  return false
+}
+
+internal class JsTyScan(val f : JsFunction) {
+  // Each name's locals (of one name, each in a scope of its own: two loops' `let i`).
+  val locals : Map<string, List<JsTyLocal>> = {:}
+  // Names something else declares too (a parameter, a function, a pattern): none of theirs typed.
+  val dead : Map<string, bool> = {:}
+  // The for loops whose update steps a local by one towards a bound its test sets.
+  val loops : List<JsForStatement> = []
+
+  fun kill(name : string) { dead[name] = true }
+
+  fun killAll(p : JsNode?) {
+    val names : List<string> = []
+    jsTyBound(p, names)
+    for nm in names { kill(nm) }
+  }
+
+  fun run() : Map<int, JsNumTy> {
+    val out : Map<int, JsNumTy> = {:}
+    val body = f.body as JsBlockStatement
+    if (jsTyOpaque(body) or f.params.any { jsTyOpaque(it) }) { return out }
+    for s in body.body { decls(s, body.start, body.end, true, false) }
+    for p in f.params { killAll(p) }
+    kill("arguments")
+    for nm in dead.keys { locals.remove(nm) }
+    // (Two of one name, one inside the other's scope: neither.)
+    for nm in locals.keys.toList() {
+      val ls = locals[nm]!!
+      var i = 0
+      while (i < ls.size) {
+        var j = i + 1
+        while (j < ls.size) {
+          if (ls[i].from < ls[j].to and ls[j].from < ls[i].to) { locals.remove(nm) }
+          j += 1
+        }
+        i += 1
+      }
+    }
+    for p in f.params { refs(p, 0) }
+    refs(body, 0)
+    val all : List<JsTyLocal> = []
+    for ls in locals.values {
+      for l in ls {
+        // (A name ruled out as the names were looked at, a function inside naming it, rules out
+        // each of its locals, for what reads them too: they are any value.)
+        if (l.name in dead.keys) { l.dead = true }
+        if (!l.dead) { all.add(l) }
+      }
+    }
+    if (all.isEmpty()) { return out }
+    // Each local's type: the join of what its values give, from nothing known, until none
+    // changes. An int bound that moves goes as far as an int may (so that a sum in a loop
+    // becomes a float at once, and a counter is held by its loop's test); then, with every type
+    // settled, each worked out again from the others as they are, to take back what that went too far.
+    var rounds = 0
+    var changed = true
+    while (changed) {
+      changed = false
+      rounds += 1
+      if (rounds > 50) { return out }
+      for l in all {
+        if (l.dead) { continue }
+        val t = valuesTy(l)
+        if (t === null) {
+          l.dead = true
+          changed = true
+          continue
+        }
+        var j = jsTyJoin(l.ty, t!!)
+        if (j.kind == 1 and l.ty.kind == 1) {
+          j = JsNumTy(1, j.lo < l.ty.lo ? -jsTyLimit : j.lo, j.hi > l.ty.hi ? jsTyLimit : j.hi)
+        }
+        if (!j.same(l.ty)) {
+          l.ty = j
+          changed = true
+        }
+      }
+    }
+    var narrow = 0
+    while (narrow < 4) {
+      narrow += 1
+      for l in all {
+        if (l.dead) { continue }
+        val t = valuesTy(l)
+        if (t !== null and t!!.kind != 0 and t!!.within(l.ty)) { l.ty = t!! }
+      }
+    }
+    for l in all {
+      if (!l.dead and l.ty.kind != 0) { out[l.decl.id.start] = l.ty }
+    }
+    return out
+  }
+
+  // The local a name is, where it is one of these: the one of its name whose scope it is in.
+  fun local(id : JsIdentifier) : JsTyLocal? {
+    if (!(id.name in locals.keys)) { return null }
+    for l in locals[id.name]!! {
+      if (id.start >= l.from and id.start < l.to) { return l }
+    }
+    return null
+  }
+
+  fun env() : (JsIdentifier) -> JsNumTy? => { id ->
+    val l = local(id)
+    l === null or l!!.dead ? null : l!!.ty
+  }
+
+  // What each value given to `l` gives, joined; null where one is not a number known so.
+  fun valuesTy(l : JsTyLocal) : JsNumTy? {
+    var t = jsTyBottom
+    val e = env()
+    for w in l.writes {
+      var wt : JsNumTy? = null
+      val step = jsTyStep(w)
+      if (step != 0) {
+        wt = jsTyStepped(before(l, w), step)
+      } else if (w is JsVariableDeclarator) {
+        wt = jsTyOf((w as JsVariableDeclarator).init!!, e)
+      } else if (w is JsAssignmentExpression) {
+        val a = w as JsAssignmentExpression
+        if (a.operator == "=") {
+          wt = jsTyOf(a.right, e)
+        } else {
+          val r = jsTyOf(a.right, e)
+          wt = r === null ? null : jsTyArith(a.operator[0..<(a.operator.size - 1)], before(l, w), r!!)
+        }
+      }
+      if (wt === null) { return null }
+      t = jsTyJoin(t, wt!!)
+    }
+    return t
+  }
+
+  // What `l` is as `w` changes it: where `w` is the update of a loop whose test bounds it, and
+  // nothing else in the loop changes it, within that bound.
+  fun before(l : JsTyLocal, w : JsNode) : JsNumTy {
+    val t = l.ty
+    if (t.kind != 1) { return t }
+    for s in loops {
+      if (s.update !== w) { continue }
+      val test = s.test as JsBinaryExpression
+      for o in l.writes {
+        if ((o.start >= test.start and o.start < test.end) or (o.start >= s.body.start and o.start < s.body.end)) { return t }
+      }
+      val r = jsTyOf(test.right, env())
+      if (r === null or r!!.kind != 1) { return t }
+      var lo = t.lo
+      var hi = t.hi
+      val op = test.operator
+      if (op == "<" and r!!.hi - 1 < hi) { hi = r!!.hi - 1 }
+      if (op == "<=" and r!!.hi < hi) { hi = r!!.hi }
+      if (op == ">" and r!!.lo + 1 > lo) { lo = r!!.lo + 1 }
+      if (op == ">=" and r!!.lo > lo) { lo = r!!.lo }
+      // (A loop that never runs its body never runs its update.)
+      return lo > hi ? jsTyBottom : JsNumTy(1, lo, hi)
+    }
+    return t
+  }
+
+  // The declarations: `from` to `to` the scope a let or const is in; `atBody` where a var is
+  // among the body's own statements (or in the head of a for loop among them).
+  fun decls(n : JsNode, from : int, to : int, atBody : bool, inSwitch : bool) {
+    if (n is JsFunction) {
+      val g = n as JsFunction
+      if (g.id !== null) { kill(g.id!!.name) }
+      return
+    }
+    if (n is JsClass) {
+      val c = n as JsClass
+      if (c.id !== null) { kill(c.id!!.name) }
+      return
+    }
+    if (n is JsVariableDeclaration) {
+      val d = n as JsVariableDeclaration
+      val plain = d.kind == "let" or d.kind == "const" or (d.kind == "var" and atBody)
+      for x in d.declarations {
+        if (plain and !inSwitch and x.id is JsIdentifier and x.init !== null) {
+          val name = (x.id as JsIdentifier).name
+          if (!(name in locals.keys)) { locals[name] = [] }
+          if (d.kind == "var") {
+            locals[name]!!.add(JsTyLocal(name, x, false, f.body.start, f.body.end))
+          } else {
+            locals[name]!!.add(JsTyLocal(name, x, d.kind == "const", from, to))
+          }
+        } else {
+          killAll(x.id)
+        }
+        if (x.init !== null) { decls(x.init!!, from, to, false, inSwitch) }
+      }
+      return
+    }
+    if (n is JsBlockStatement) {
+      for s in (n as JsBlockStatement).body { decls(s, n.start, n.end, false, false) }
+      return
+    }
+    if (n is JsForStatement) {
+      val s = n as JsForStatement
+      if (s.init !== null) { decls(s.init!!, s.start, s.end, atBody, inSwitch) }
+      if (s.test !== null) { decls(s.test!!, s.start, s.end, false, inSwitch) }
+      if (s.update !== null) { decls(s.update!!, s.start, s.end, false, inSwitch) }
+      decls(s.body, s.start, s.end, false, inSwitch)
+      return
+    }
+    if (n is JsForInStatement) {
+      val s = n as JsForInStatement
+      killAll(s.left)
+      decls(s.right, from, to, false, inSwitch)
+      decls(s.body, s.start, s.end, false, inSwitch)
+      return
+    }
+    if (n is JsForOfStatement) {
+      val s = n as JsForOfStatement
+      killAll(s.left)
+      decls(s.right, from, to, false, inSwitch)
+      decls(s.body, s.start, s.end, false, inSwitch)
+      return
+    }
+    if (n is JsCatchClause) {
+      val c = n as JsCatchClause
+      killAll(c.param)
+      decls(c.body, from, to, false, false)
+      return
+    }
+    val switching = inSwitch or n is JsSwitchStatement
+    for k in jsTyKids(n) { decls(k, from, to, false, switching) }
+  }
+
+  // Each name of a local: read, or given a value (`write`, the assignment or update), at a depth
+  // of functions inside the function.
+  fun see(id : JsIdentifier, depth : int, write : JsNode?) {
+    if (!(id.name in locals.keys)) { return }
+    if (depth > 0) {
+      kill(id.name)
+      return
+    }
+    val l = local(id)
+    // (Outside each scope of its name: another binding's, outside the function or in it.)
+    if (l === null) { return }
+    if (id.start < l!!.decl.end or id.end > l!!.to) {
+      l!!.dead = true
+      return
+    }
+    if (write !== null) {
+      if (l!!.constant) {
+        l!!.dead = true
+        return
+      }
+      if (write is JsAssignmentExpression) {
+        val op = (write as JsAssignmentExpression).operator
+        if (op == "&&=" or op == "||=" or op == "??=") {
+          l!!.dead = true
+          return
+        }
+      }
+      l!!.writes.add(write!!)
+    }
+  }
+
+  fun refs(n : JsNode, depth : int) {
+    if (n is JsIdentifier) {
+      see(n as JsIdentifier, depth, null)
+      return
+    }
+    if (n is JsFunction or n is JsClass) {
+      for k in jsTyKids(n) { refs(k, depth + 1) }
+      return
+    }
+    if (n is JsMemberExpression) {
+      val m = n as JsMemberExpression
+      refs(m.object, depth)
+      if (m.computed) { refs(m.property, depth) }
+      return
+    }
+    if (n is JsProperty) {
+      val p = n as JsProperty
+      if (p.computed) { refs(p.key, depth) }
+      refs(p.value, depth)
+      return
+    }
+    if (n is JsLabeledStatement) {
+      refs((n as JsLabeledStatement).body, depth)
+      return
+    }
+    if (n is JsBreakStatement or n is JsContinueStatement or n is JsMetaProperty) { return }
+    if (n is JsVariableDeclarator) {
+      val x = n as JsVariableDeclarator
+      if (x.id is JsIdentifier) {
+        val l = local(x.id as JsIdentifier)
+        if (l !== null and l!!.decl === x) { l!!.writes.add(x) }
+      } else {
+        refs(x.id, depth)
+      }
+      if (x.init !== null) { refs(x.init!!, depth) }
+      return
+    }
+    if (n is JsAssignmentExpression) {
+      val a = n as JsAssignmentExpression
+      if (a.left is JsIdentifier) {
+        see(a.left as JsIdentifier, depth, a)
+      } else {
+        if (!(a.left is JsMemberExpression)) { killAll(a.left) }
+        refs(a.left, depth)
+      }
+      refs(a.right, depth)
+      return
+    }
+    if (n is JsUpdateExpression) {
+      val u = n as JsUpdateExpression
+      if (u.argument is JsIdentifier) { see(u.argument as JsIdentifier, depth, u) } else { refs(u.argument, depth) }
+      return
+    }
+    if (n is JsUnaryExpression and (n as JsUnaryExpression).operator == "delete" and (n as JsUnaryExpression).argument is JsIdentifier) {
+      kill(((n as JsUnaryExpression).argument as JsIdentifier).name)
+      return
+    }
+    if (n is JsForInStatement) { killAll((n as JsForInStatement).left) }
+    if (n is JsForOfStatement) { killAll((n as JsForOfStatement).left) }
+    if (n is JsForStatement and depth == 0) { noteLoop(n as JsForStatement) }
+    for k in jsTyKids(n) { refs(k, depth) }
+  }
+
+  // A loop whose update is i++, ++i, i += 1 (or the same downwards) and whose test is i < bound
+  // or i <= bound (i > bound, i >= bound).
+  fun noteLoop(s : JsForStatement) {
+    if (s.update === null or s.test === null or !(s.test is JsBinaryExpression)) { return }
+    val u = s.update!!
+    val dir = jsTyStep(u)
+    if (dir == 0) { return }
+    val target = u is JsUpdateExpression ? (u as JsUpdateExpression).argument : (u as JsAssignmentExpression).left
+    if (!(target is JsIdentifier)) { return }
+    val name = (target as JsIdentifier).name
+    val up = dir > 0
+    val t = s.test as JsBinaryExpression
+    if (!(t.left is JsIdentifier) or (t.left as JsIdentifier).name != name) { return }
+    if (up and t.operator != "<" and t.operator != "<=") { return }
+    if (!up and t.operator != ">" and t.operator != ">=") { return }
+    loops.add(s)
+  }
+}

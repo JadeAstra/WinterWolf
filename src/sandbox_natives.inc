@@ -198,6 +198,7 @@
 {"__isOpen", SandboxClass::Harmless, ""},
 {"__localOffset", SandboxClass::Inside, "the sandbox's time zone, UTC"},
 {"__lykosFrames", SandboxClass::Harmless, "the program's own source paths"},
+{"__lykosTraceText", SandboxClass::Harmless, "the program's own source paths"},
 {"__memberCall", SandboxClass::Harmless, ""},
 {"__memberGet", SandboxClass::Harmless, ""},
 {"__memberSet", SandboxClass::Harmless, ""},

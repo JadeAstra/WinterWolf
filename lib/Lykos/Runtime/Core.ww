@@ -116,6 +116,9 @@ fun jsDataDesc(value : any?, attrs : int) : JsDesc {
 class JsShape(keys : List<any>, attrs : List<int>, val shared : bool) {
   val keys : List<any> = keys
   val attrs : List<int> = attrs
+  // How many of the keys are array indexes ("0", "7"): an array's push and a new element look
+  // along the prototypes for any (jsIndexedProtos), at once with this.
+  var indexKeys = __jsIndexKeysIn(keys)
   // Where each key is, for a shape of more than 8.
   private var places : Map<any, int>? = null
   // The shapes one key longer, by that key, with the plain attributes; and those with others.
@@ -154,6 +157,7 @@ class JsShape(keys : List<any>, attrs : List<int>, val shared : bool) {
     if (!shared) {
       keys.add(key)
       attrs.add(attr)
+      if (jsArrayIndex(key) >= 0) { indexKeys += 1 }
       val p = places
       if (p !== null) { p!![key] = keys.size - 1 }
       return this
@@ -210,6 +214,7 @@ class JsShape(keys : List<any>, attrs : List<int>, val shared : bool) {
 
   // Without the key at `i` (an owned shape's).
   fun removeAt(i : int) {
+    if (jsArrayIndex(keys[i]) >= 0) { indexKeys -= 1 }
     keys.removeAt(i)
     attrs.removeAt(i)
     places = null
@@ -217,6 +222,21 @@ class JsShape(keys : List<any>, attrs : List<int>, val shared : bool) {
 }
 
 val jsRootShape = JsShape([], [], true)
+
+// Counted up wherever an object may come to stop a property's being added to an object it is a
+// prototype of: given an accessor or a read-only property, a property's attributes changed, or
+// its prototype changed. A site that adds a property (JsSite) keeps the count it found the
+// prototypes clear at, and adds at once again only while the count is that.
+var jsProtoEpoch = 0
+
+// How many of `keys` are array indexes.
+fun __jsIndexKeysIn(keys : view List<any>) : int {
+  var n = 0
+  for k in keys {
+    if (jsArrayIndex(k) >= 0) { n += 1 }
+  }
+  return n
+}
 
 // ---- Objects ----
 
@@ -228,6 +248,15 @@ class JsObject(proto : JsObject?) {
   var shape : JsShape = jsRootShape
   var slots : List<any?> = []
   var extensible = true
+  // Whether its own properties are its shape's alone, as a plain object's: false for a class
+  // that answers getOwn or defineOwn its own way (an array, a proxy, a String object), whose
+  // init says so. Where true, setting and making a property go to the shape at once.
+  var plainOwn = true
+  // Whether a property of a name (not an index, not "length") is got and set as a plain object's,
+  // its own as its shape has it, else its prototype's: false for a class that answers some names
+  // its own way (a proxy, a typed array's numeric names, an error's stack), whose init says so.
+  // Where true, a site of the script may keep where it found one (JsSite).
+  var plainNamed = true
   // Its private names' values (Classes.ww), where it has any.
   var privates : Map<any, any?>? = null
 
@@ -267,6 +296,7 @@ class JsObject(proto : JsObject?) {
 
   // A property added at the end, where nothing of that key is (the object's own, its shape's).
   fun addOwn(key : any, value : any?, attr : int) {
+    if ((attr & jsAccessorBit) != 0 or (attr & jsWritable) == 0) { jsProtoEpoch += 1 }
     shape = shape.adding(key, attr)
     slots.add(value)
   }
@@ -303,6 +333,9 @@ class JsObject(proto : JsObject?) {
     val i = shape.find(key)
     if (i < 0) { return true }
     if ((shape.attrs[i] & jsConfigurable) == 0) { return false }
+    // (What is known of the prototypes through jsProtoEpoch, that a getter or a read-only
+    // property is where it was, is not known after one goes.)
+    if ((shape.attrs[i] & jsAccessorBit) != 0 or (shape.attrs[i] & jsWritable) == 0) { jsProtoEpoch += 1 }
     ownShape()
     shape.removeAt(i)
     slots.removeAt(i)
@@ -377,6 +410,7 @@ class JsObject(proto : JsObject?) {
       if (at === this) { return false }
       at = at!!.proto
     }
+    jsProtoEpoch += 1
     proto = p
     return true
   }
@@ -386,6 +420,19 @@ class JsObject(proto : JsObject?) {
 fun jsSetOnReceiver(key : any, value : any?, receiver : any?) : bool {
   if (!(receiver is JsObject)) { return false }
   val r = receiver as JsObject
+  if (r.plainOwn) {
+    // OrdinarySet's end on an ordinary object, without the descriptors.
+    val i = r.shape.find(key)
+    if (i < 0) {
+      if (!r.extensible) { return false }
+      r.addOwn(key, value, jsPlain)
+      return true
+    }
+    val a = r.shape.attrs[i]
+    if ((a & jsAccessorBit) != 0 or (a & jsWritable) == 0) { return false }
+    r.slots[i] = value
+    return true
+  }
   val own = r.getOwn(key)
   if (own !== null) {
     if (own!!.isAccessor() or !own!!.writable) { return false }
@@ -399,6 +446,7 @@ fun jsSetOnReceiver(key : any, value : any?, receiver : any?) : bool {
 
 // ValidateAndApplyPropertyDescriptor for the existing property at `i` of a plain object's shape.
 fun jsApplyDesc(o : JsObject, i : int, d : JsDesc) : bool {
+  jsProtoEpoch += 1
   val a = o.shape.attrs[i]
   val wasAccessor = (a & jsAccessorBit) != 0
   if ((a & jsConfigurable) == 0) {
@@ -501,6 +549,7 @@ class JsImmutableProto(proto : JsObject?) : JsObject(proto) {
 // its length is items.size + tail. An element that is not plain (an accessor, read-only), or
 // one far past the list, is kept as a property, a hole in the list where it falls in it.
 class JsArray(proto : JsObject?, items : List<any?>) : JsObject(proto) {
+  init { plainOwn = false }  // its own getOwn and defineOwn
   var items : List<any?> = items
   var tail = 0
   var lengthWritable = true
@@ -705,9 +754,7 @@ fun jsIndexedProtos(p : JsObject?) : bool {
     if (o is JsArray) {
       if ((o as JsArray).items.isNotEmpty()) { return true }
     }
-    for k in o.shape.keys {
-      if (jsArrayIndex(k) >= 0) { return true }
-    }
+    if (o.shape.indexKeys > 0) { return true }
     if (!(o is JsArray) and o.className() != "Object" and o.className() != "Function") { return true }
     at = o.proto
   }
@@ -791,6 +838,17 @@ class JsFunc(proto : JsObject?, val code : JsCode, val kind : int) : JsObject(pr
   var home : JsObject? = null
   // A class constructor's fields, set on each object it makes.
   var fields : ((any?) -> unit)? = null
+  // Its body called with this and its arguments as they are, with no list of them (jsCallNamed1
+  // and the like): where the translator made one, for a function of no more than three plain
+  // parameters that needs no list (no `arguments`, no new.target), the one for its count; the
+  // others null. `code` then calls it too.
+  var d0 : ((any?) -> any?)? = null
+  var d1 : ((any?, any?) -> any?)? = null
+  var d2 : ((any?, any?, any?) -> any?)? = null
+  var d3 : ((any?, any?, any?, any?) -> any?)? = null
+  // A built-in's: its body called so only with as many arguments as it takes (Array.prototype.push
+  // with one), for it counts them.
+  var exact = false
 
   override view fun className() : string => "Function"
 
@@ -806,7 +864,37 @@ class JsThrown(val value : any?) : RuntimeException(null) {
 
 // What a JavaScript Error object is beyond a plain one: [[ErrorData]].
 class JsErrorObject(proto : JsObject?) : JsObject(proto) {
+  init { plainNamed = false }  // names got and set its own way
   override view fun className() : string => "Error"
+
+  // Its stack's text made where it is first read, from where it was made (jsStackLater). (Its
+  // other own properties are a plain object's: setting `stack` puts the value in its place.)
+  fun settleStack(key : any) {
+    if (key == "stack") {
+      val i = shape.find(key)
+      if (i >= 0) {
+        val v = slots[i]
+        if (v is JsPendingStack) {
+          // (Its text may run the script's code, a name getter, which may read or set the stack
+          // too: it reads undefined meanwhile, and what it sets is kept.)
+          slots[i] = jsUndefined
+          val text = jsStackTextOf(this, __lykosTraceText((v as JsPendingStack).raw) as List<any?>)
+          val j = shape.find(key)
+          if (j >= 0 and slots[j] === jsUndefined) { slots[j] = text }
+        }
+      }
+    }
+  }
+
+  override fun getOwn(key : any) : JsDesc? {
+    settleStack(key)
+    return super.getOwn(key)
+  }
+
+  override fun getProp(key : any, receiver : any?) : any? {
+    settleStack(key)
+    return super.getProp(key, receiver)
+  }
 }
 
 // The text of a value for a WinterWolf message: no calls of the script's code.

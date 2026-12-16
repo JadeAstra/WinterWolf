@@ -186,6 +186,34 @@ class JsElementType(val name : string, val size : int, val code : int) {
   view fun isInteger() : bool => code != 2 and code != 7 and code != 8 and code != 9
 }
 
+// %TypedArray%.prototype.length's getter, as the realm made it; and a prototype known to come to it
+// (through ordinary objects, none with a length of its own before it) while jsProtoEpoch is what
+// it was then.
+var jsTypedLengthGetter : any? = null
+var jsTypedLengthProto : JsObject? = null
+var jsTypedLengthEpoch = -1
+fun jsTypedLengthQuick(o : JsTypedArray) : bool {
+  if (o.shape.find("length") >= 0) { return false }
+  val p = o.proto
+  if (p === null) { return false }
+  if (p === jsTypedLengthProto and jsTypedLengthEpoch == jsProtoEpoch) { return true }
+  var q = p
+  while (q !== null) {
+    val ob = q!!
+    if (!ob.plainNamed) { return false }
+    val i = ob.shape.find("length")
+    if (i >= 0) {
+      if ((ob.shape.attrs[i] & jsAccessorBit) == 0) { return false }
+      if ((ob.slots[i] as JsAccessor).getter !== jsTypedLengthGetter) { return false }
+      jsTypedLengthProto = p
+      jsTypedLengthEpoch = jsProtoEpoch
+      return true
+    }
+    q = ob.proto
+  }
+  return false
+}
+
 val jsElementTypes : List<JsElementType> = [JsElementType("Int8Array", 1, 0), JsElementType("Uint8Array", 1, 1),
   JsElementType("Uint8ClampedArray", 1, 2), JsElementType("Int16Array", 2, 3), JsElementType("Uint16Array", 2, 4),
   JsElementType("Int32Array", 4, 5), JsElementType("Uint32Array", 4, 6), JsElementType("Float16Array", 2, 7),
@@ -301,6 +329,10 @@ fun jsFloat16FromBits(h : int) : float {
 // without a length).
 class JsTypedArray(proto : JsObject?, val type : JsElementType, var buffer : JsArrayBuffer, var byteOffset : int,
                    var fixedLength : int) : JsObject(proto) {
+  init {
+    plainOwn = false  // its own getOwn and defineOwn
+    plainNamed = false  // and names got and set its own way
+  }
   override view fun className() : string => type.name
 
   // IsTypedArrayOutOfBounds: its buffer detached, or too small for it now.
@@ -359,6 +391,9 @@ class JsTypedArray(proto : JsObject?, val type : JsElementType, var buffer : JsA
 
   override fun getProp(key : any, receiver : any?) : any? {
     if (key is string) {
+      // ta.length, as %TypedArray%.prototype's getter has it, where that is the getter it comes
+      // to (no getter called, nor the prototypes asked).
+      if (key == "length" and receiver === this and jsTypedLengthQuick(this)) { return length() }
       val i = jsNumericIndex(key)
       if (i !== null) { return jsValidIndex(this, i) ? get(i as int) : jsUndefined }
     }
@@ -646,6 +681,8 @@ fun jsInstallTypedArrays(r : JsRealm) {
     if (!(t is JsTypedArray)) { jsThrowType("Method get TypedArray.prototype.length called on incompatible receiver " + jsShortText(t)) }
     (t as JsTypedArray).length()
   })
+  jsTypedLengthGetter = (tp.slots[tp.shape.find("length")] as JsAccessor).getter
+  jsTypedLengthProto = null
   jsGetterMethod(tp, jsSymToStringTag, { t, a, n -> t is JsTypedArray ? (t as JsTypedArray).type.name : jsUndefined })
   jsMethod(tp, "at", 1, { t, a, n ->
     val o = jsThisTypedArray(t, "%TypedArray%.prototype.at")
