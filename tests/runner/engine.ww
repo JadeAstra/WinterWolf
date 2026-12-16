@@ -367,7 +367,10 @@ class Suite(val options : Options) {
         runAndClear(item, FilePath(dir, safeName(item.name)), onChange)
         if (item.status == Status.failed) {
           tell("FAIL $setting ${item.name} [${item.failed.join(", ")}]: ${firstFailure(item)}")
-          if (!options.keepGoing) { halt(setting, item) }
+          // Past the time limit alone, with others beside it: load, as often as not (remote_build.ww,
+          // 32 s alone, went past 120 s in three of four whole runs on intel by 2026-12-16): run again
+          // alone at the end, stopping the run only if it fails there too (the user, 2026-12-16).
+          if (!options.keepGoing and !(options.parallel > 1 and onlyTimedOut(item))) { halt(setting, item) }
         }
       }
     } }
@@ -417,6 +420,10 @@ class Suite(val options : Options) {
           tell("ALONE $setting ${item.name}: passed only when run alone")
         } else {
           tell("ALONE $setting ${item.name}: failed alone too [${item.failed.join(", ")}]: ${firstFailure(item)}")
+          if (!options.keepGoing and !halted) {
+            halted = true
+            tell("STOPPED $setting at ${item.name}, which failed alone too: no setting after it (--keep-going runs them all)")
+          }
         }
       }
     }
@@ -558,6 +565,10 @@ class Suite(val options : Options) {
       }
     }
   }
+
+  // Whether each way of the check that failed went past the time limit, and nothing else.
+  private fun onlyTimedOut(item : Item) : bool =>
+    item.failed.isNotEmpty() and item.failed.all { (item.results[it] ?: "").startsWith("stopped after ") and (item.results[it] ?: "").contains("past the time limit") }
 
   // The run stopped at its first failure: the checks still running ended, none begun after.
   private fun halt(setting : string, item : Item) {
@@ -1377,7 +1388,10 @@ fun reportOf(items : view List<Item>, halted : bool = false) : Pair<string, bool
   // Said before the counts, which stay the last line (what a server's report is read for).
   if (halted) { lines.add("stopped at the first failure (--keep-going runs every check)") }
   lines.add("$passed passed, $failures failed" + (skipped.isEmpty() ? "" : ", ${skipped.size} passed over") + (notRun == 0 ? "" : ", $notRun not run"))
-  return Pair(lines.join("\n"), failures == 0)
+  // A run stopped at a failure has not passed, nor one whose check passed only when run again alone
+  // (the user, 2026-12-16: a time-out that passes alone is still said, and the run exits 1).
+  val alone = items.any { it.note.startsWith("passed only when run alone") }
+  return Pair(lines.join("\n"), failures == 0 and !halted and !alone)
 }
 
 // The settings a run under --stress goes through: none, then each stress setting.

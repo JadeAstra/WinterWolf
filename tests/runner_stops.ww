@@ -50,4 +50,23 @@ println(second.exitCode, second.output.trim().lines().last(), begun(events))   /
 events.delete()
 val third = run(["--keep-going", "--events", events.text])
 println(third.exitCode, begun(events))   // expect: 1 ["quick.ww", "late.ww", "long.ww"]
+
+// A check that fails, then passes when run again alone: the run stopped still has not passed.
+val mark = FilePath(dir, "ran-once").text.replace("\\", "/")
+FilePath(checks, "late.ww").writeText("val m = FilePath(\"$mark\")\nval again = m.exists()\nm.writeText(\"\")\n" +
+                                      "println(again ? 3 : 2)   ${expects}3\n")
+val fourth = run(["--parallel", "2"])
+// (quick.ww, beside it, may be ended with long.ww as the run stops, or have ended first.)
+println(fourth.exitCode, fourth.output.contains("passed only when run alone: late.ww"), fourth.output.trim().lines().last().contains(" passed, 0 failed, "))
+// expect: 1 true true
+
+// Past the time limit with another beside it: the run goes on, the check run again alone at the
+// end; failing there too, the run stops (no setting after it).
+FilePath(checks, "late.ww").writeText("Thread.sleep(10.seconds)\nprintln(3)   ${expects}3\n")
+FilePath(checks, "long.ww").writeText("println(\"long\")   ${expects}long\n")
+live.delete()
+val fifth = run(["--parallel", "2", "--time-limit", "5", "--live", live.text])
+println(fifth.exitCode, fifth.output.trim().lines().last())   // expect: 1 2 passed, 1 failed
+println(live.readLines().map { it.split(":")[0].split(",")[0] })
+// expect: ["START plain", "FAIL plain late.ww [script]", "ALONE plain late.ww", "STOPPED plain at late.ww", "END plain"]
 dir.deleteRecursively()

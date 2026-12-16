@@ -975,10 +975,28 @@ suspend fun run(wire : Wire, who : string, asked : view Map<string, any?>) throw
     // held up every run.
     if (folder.exists()) {
       val aside = FilePath(runs, "gone-${runsMade}-${clock().toInt()}")
-      try {
-        folder.moveTo(aside)
-      } catch (e : IOException) {
-        throw IOException("the last run's folder ($folder) cannot be cleared, something still has a file of it open: ${e.message}")
+      // A folder is moved only once nothing has a file of it open: the last run's processes, ended
+      // as it was stopped, may still be going under load (2026-12-16, remote_server.ww on intel in
+      // whole runs, passing alone). Tried again for 20 s; then deleted where it is, as before
+      // 0.9.50307, which takes the files others hold open but let be deleted.
+      var moved = false
+      val until = clock() + 20.0
+      while (!moved) {
+        try {
+          folder.moveTo(aside)
+          moved = true
+        } catch (e : IOException) {
+          if (clock() > until) { break }
+          Thread.sleep(250.milliseconds)
+        }
+      }
+      if (!moved) {
+        try {
+          folder.deleteRecursively()
+        } catch (e : IOException) {
+          throw IOException("the last run's folder ($folder) cannot be cleared, something still has a file of it open: ${e.message}")
+        }
+        if (folder.exists()) { throw IOException("the last run's folder ($folder) cannot be cleared, something still has a file of it open") }
       }
     }
     clearGoneFolders()
