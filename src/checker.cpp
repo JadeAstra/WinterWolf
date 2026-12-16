@@ -10074,6 +10074,12 @@ struct Checker::Impl {
     std::deque<ThrowScope> throwScopes;
     std::deque<TryRecord> tryRecords;
     std::unordered_map<const void*, ThrowRoot> throwRoots;  // by a FunctionDecl, a ClassInfo, or a FnCtx's sink
+    // The roots made (or made again) since judgeThrows last worked them out: only these, and
+    // those that read what one of them may throw, are worked out again. What an older root
+    // throws reads only older keys (a call names its callee as written, no overrider), so code
+    // compiled later (Snippy's exec, the shell) cannot change it: worked out again, all 7,400
+    // roots of the standard library and Snippy's runtime took 7 ms of each exec (2026-12-16).
+    std::vector<const void*> freshThrowRoots;
     std::unordered_map<const FunctionDecl*, LambdaThrows> lambdaThrows;
     std::vector<const FunctionDecl*> taskScopeBlocks;          // the blocks of taskScope { } being checked
     std::vector<const CallExpr*> callsBeingChecked;            // the innermost last
@@ -10100,6 +10106,7 @@ struct Checker::Impl {
 
     ThrowScope* newThrowRoot(const void* key, ThrowRoot::Kind kind, const Node& at, FuncInfo* fn = nullptr) {
         ThrowRoot& r = throwRoots[key];
+        freshThrowRoots.push_back(key);
         r.kind = kind;
         r.scope = newScope();
         r.unit = unit;
@@ -10509,10 +10516,14 @@ struct Checker::Impl {
         // nothing does; what each may throw only grows, so it ends.
         std::deque<const void*> work;
         std::unordered_set<const void*> waiting;
-        for (const auto& [key, root] : throwRoots) {
-            work.push_back(key);
-            waiting.insert(key);
-        }
+        std::vector<std::pair<const void*, const ThrowRoot*>> judgedRoots;
+        for (const void* key : freshThrowRoots)
+            if (waiting.insert(key).second) {
+                work.push_back(key);
+                const ThrowRoot& root = throwRoots.find(key)->second;
+                if (judging.count(root.unit) != 0) judgedRoots.emplace_back(key, &root);
+            }
+        freshThrowRoots.clear();
         std::vector<const void*> reads;
         while (!work.empty()) {
             const void* key = work.front();
@@ -10540,7 +10551,9 @@ struct Checker::Impl {
         // A lambda given where it is only called passes on what it throws; any other is kept,
         // to be called where nothing catches what it throws but what its type says (D30, D52).
         std::unordered_set<const FunctionDecl*> passedOn;
-        for (const auto& [key, root] : throwRoots) {
+        // (Only the lambdas of the files judged now are told of, each in a root of its file's.)
+        for (const auto& [key, rootOf] : judgedRoots) {
+            const ThrowRoot& root = *rootOf;
             std::vector<const ThrowScope*> stack{root.scope};
             while (!stack.empty()) {
                 const ThrowScope* s = stack.back();
@@ -10571,10 +10584,10 @@ struct Checker::Impl {
                                 "as " + describe(kept.as) + ", which throws " + (allowed.empty() ? std::string("nothing checked") : classList(allowed)) +
                                 "; catch it inside the lambda (D35)");
         }
-        for (const auto& [key, root] : throwRoots) {
+        for (const auto& [key, rootOf] : judgedRoots) {
+            const ThrowRoot& root = *rootOf;
             const ThrowSet& set = thrownBy[key];
             unit = root.unit;
-            if (judging.count(root.unit) == 0) continue;
             if (root.kind == ThrowRoot::Sink && !set.classes.empty())
                 report(*root.scope->firstAt, "this starting value may throw " + classList(set.classes) +
                                                  ", which nothing can catch where it is worked out: catch it here (D35)");
@@ -10591,14 +10604,13 @@ struct Checker::Impl {
                               "throws " + classList(set.classes) + " (D35)");
             }
         }
-        // An override throws no more than what it takes the place of may (D53).
-        for (const auto& [decl, f] : funcOf) {
-            if (f->owner == nullptr || f->isStatic || f->decl == nullptr) continue;
-            const std::vector<FuncInfo*>& takingPlace = overridersOf(f);
-            if (takingPlace.empty()) continue;
-            const ThrowSet above = allowance(f);
-            for (FuncInfo* g : takingPlace) {
-                if (g->decl == nullptr || g->unit == nullptr || judging.count(g->unit) == 0) continue;
+        // An override throws no more than what it takes the place of may (D53): each of the
+        // files judged now, by what it takes the place of.
+        eachJudgedFunc([&](FuncInfo* g) {
+            if (g->unit == nullptr || judging.count(g->unit) == 0) return;
+            for (FuncInfo* f : overriddenBy(g)) {
+                if (f->owner == nullptr || f->isStatic || f->decl == nullptr) continue;
+                const ThrowSet above = allowance(f);
                 const std::vector<ClassInfo*> extra = beyond(allowance(g).classes, above.classes);
                 if (extra.empty()) continue;
                 unit = g->unit;
@@ -10606,7 +10618,7 @@ struct Checker::Impl {
                                      " it takes the place of cannot: callers through " + f->owner->name + " would not catch it; " +
                                      "catch it here, or write throws " + classList(extra) + " on " + f->owner->name + "." + f->name + " (D53)");
             }
-        }
+        });
         // A property's getter or setter, or an extend's getter, taking the place of a property
         // above throws no more than that one's may, which is what callers through it handle
         // (D53, G38, G39); a property above with no getter or setter of its own may throw nothing.
@@ -11228,25 +11240,26 @@ struct Checker::Impl {
             path.pop_back();
             state[f] = 2;
         };
+        // Only from the files judged now: code before them calls none of theirs, and a cycle of
+        // its own was told of as it was judged.
         for (const auto& [f, calls] : inlineCallsFrom)
-            if (state[f] == 0) visit(f);
+            if (state[f] == 0 && (judgedEverything || (f->unit != nullptr && judging.count(f->unit) != 0))) visit(f);
         // A member's calls are copies of its own body: nothing may take its place, and it has one.
-        for (const auto& [decl, f] : funcOf) {
-            if (!decl->isInline || f->unit == nullptr) continue;
+        eachJudgedFunc([&](FuncInfo* f) {
+            if (f->unit == nullptr) return;
             Unit* saved = unit;
-            if (decl->isAbstract) {
+            if (f->decl->isInline && f->decl->isAbstract) {
                 unit = f->unit;
-                report(*decl, "inline fun " + f->name + " has no body to copy into its calls (D59)");
+                report(*f->decl, "inline fun " + f->name + " has no body to copy into its calls (D59)");
             }
-            if (f->owner != nullptr && !f->isStatic)
-                for (FuncInfo* g : overridersOf(f)) {
-                    if (g->unit == nullptr || g->decl == nullptr) continue;
-                    unit = g->unit;
-                    report(*g->decl, "'" + g->name + "' would take the place of inline fun " + f->owner->name + "." + f->name +
-                                         ", whose calls are copies of its own body: an inline member cannot be overridden (D59)");
-                }
+            for (FuncInfo* above : overriddenBy(f)) {
+                if (above->decl == nullptr || !above->decl->isInline || above->unit == nullptr || above->owner == nullptr || above->isStatic) continue;
+                unit = f->unit;
+                report(*f->decl, "'" + f->name + "' would take the place of inline fun " + above->owner->name + "." + above->name +
+                                     ", whose calls are copies of its own body: an inline member cannot be overridden (D59)");
+            }
             unit = saved;
-        }
+        });
     }
 
     // `a name b` calls a function marked infix (D72).
@@ -12956,6 +12969,7 @@ struct Checker::Impl {
     // Checks the files added since the last time: the standard library on its own first, then
     // a program and what it imports, then any worker's script the program names.
     size_t checkedUnits = 0;
+    size_t judgedExtends = 0;
     void runAll() {
         const size_t first = checkedUnits;
         checkedUnits = units.size();
@@ -12977,6 +12991,8 @@ struct Checker::Impl {
             });
         }
         ctx = nullptr;
+        judgedEverything = judgedExtends != extendsDeclared.size() || first == 0;
+        judgedExtends = extendsDeclared.size();
         judgeWaits();
         judgeFrozen();
         judgeCaptures();
@@ -12986,6 +13002,7 @@ struct Checker::Impl {
         for (size_t i = first; i < units.size(); i++) judging.insert(units[i].get());
         judgeInline();
         judgeThrows();
+        funcsBeforeJudged = funcStore.size();
     }
 
     // Where a file meets two of one thing that nothing written could tell apart (G32): a bare
@@ -13060,7 +13077,19 @@ struct Checker::Impl {
             std::vector<Brought> brought;
             if (imp.all) {
                 if (imp.ns == u.ns || table == byNamespace.end()) continue;
-                for (const auto& [name, sym] : table->second) brought.push_back(Brought{name, name, &sym});
+                if (privateNames.size() + folderNames.size() < table->second.size()) {
+                    // Only a name this file or its folder declares can clash with one .* brings in,
+                    // which is all it is told of: those looked up, where they are fewer (2026-12-16:
+                    // each of Snippy's exec units went through the thousands of its runtime's).
+                    auto take = [&](const std::string& name) {
+                        if (auto f = table->second.find(name); f != table->second.end()) brought.push_back(Brought{name, name, &f->second});
+                    };
+                    for (const auto& [name, sym] : privateNames) take(name);
+                    for (const auto& [name, sym] : folderNames)
+                        if (privateNames.count(name) == 0) take(name);
+                } else {
+                    for (const auto& [name, sym] : table->second) brought.push_back(Brought{name, name, &sym});
+                }
             } else {
                 for (const PickedName& p : imp.picked) {
                     const GlobalSym* sym = nullptr;
@@ -14010,7 +14039,17 @@ struct Checker::Impl {
     std::vector<WaitingCall> waitingCalls;
     std::map<std::pair<FuncInfo*, int>, int> inPlaceKnown;  // 1 being worked out, 2 yes, 3 no
     std::unordered_map<FuncInfo*, std::vector<FuncInfo*>> overriders;
+    std::unordered_map<FuncInfo*, std::vector<FuncInfo*>> overridden;  // the other way: what each takes the place of
     bool overridersKnown = false;
+    // How many of funcStore and of extendsDeclared the two have taken in: each check takes in the
+    // functions made since, and all again only where an extend was added, which may fit a class
+    // made before to an interface (D33). Worked out again whole, they took a millisecond of each
+    // Snippy exec, growing with the program (2026-12-16).
+    size_t overridersFuncs = 0, overridersExtends = 0;
+    // The functions of funcStore made before the files judged now (judgeThrows, judgeInline):
+    // the files judged now are the ones whose functions come after; all, where an extend was added.
+    size_t funcsBeforeJudged = 0;
+    bool judgedEverything = true;
 
     static NoWait noWaitOf(const FunctionDecl& d, bool method) {
         if (d.accessor == FunctionDecl::Accessor::Get) return Getter;
@@ -14126,15 +14165,39 @@ struct Checker::Impl {
     const std::vector<FuncInfo*>& overridersOf(FuncInfo* f) {
         if (!overridersKnown) {
             overridersKnown = true;
-            for (const auto& [decl, g] : funcOf) {
+            if (overridersExtends != extendsDeclared.size()) {
+                overriders.clear();
+                overridden.clear();
+                overridersFuncs = 0;
+                overridersExtends = extendsDeclared.size();
+            }
+            for (; overridersFuncs < funcStore.size(); overridersFuncs++) {
+                FuncInfo* g = funcStore[overridersFuncs].get();
                 if (g->owner == nullptr || g->isStatic || g->decl == nullptr || !g->decl->isOverride) continue;
                 for (FuncInfo* above : formsAbove(g->owner, g->name))
-                    if (above != g && takesPlaceOf(g, above)) overriders[above].push_back(g);
+                    if (above != g && takesPlaceOf(g, above)) {
+                        overriders[above].push_back(g);
+                        overridden[g].push_back(above);
+                    }
             }
         }
         static const std::vector<FuncInfo*> none;
         auto found = overriders.find(f);
         return found == overriders.end() ? none : found->second;
+    }
+    const std::vector<FuncInfo*>& overriddenBy(FuncInfo* g) {
+        overridersOf(g);
+        static const std::vector<FuncInfo*> none;
+        auto found = overridden.find(g);
+        return found == overridden.end() ? none : found->second;
+    }
+    // The functions of the files judged now (judging), or every one where an extend was added.
+    template <typename F>
+    void eachJudgedFunc(F&& each) {
+        for (size_t i = judgedEverything ? 0 : funcsBeforeJudged; i < funcStore.size(); i++) {
+            FuncInfo* f = funcStore[i].get();
+            if (f->decl != nullptr && (judgedEverything || (f->unit != nullptr && judging.count(f->unit) != 0))) each(f);
+        }
     }
 
     // Whether a function only calls what is passed for one of its parameters, there and then:
@@ -14184,7 +14247,6 @@ struct Checker::Impl {
 
     void judgeWaits() {
         inPlaceKnown.clear();
-        overriders.clear();
         overridersKnown = false;
         Unit* saved = unit;
         for (const WaitingCall& w : waitingCalls) {

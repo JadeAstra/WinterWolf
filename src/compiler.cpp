@@ -9477,6 +9477,59 @@ static std::string fileKeyOf(const fs::path& path) {
     return canonical.string();
 }
 
+// The canonical path of the file that imports, worked out the first time it is needed: only a
+// file found of the name imported is compared with it (2026-12-16: worked out for each import of
+// each Snippy exec, it took a quarter of a millisecond).
+struct ImportingFile {
+    fs::path folder, file;
+    mutable bool known = false;
+    mutable fs::path canonical;
+    const fs::path& get() const {
+        if (!known) {
+            std::error_code ec;
+            canonical = canonicalPath(folder / file, ec);
+            known = true;
+        }
+        return canonical;
+    }
+};
+
+// What was found of paths forgotten, but for those in the folders of `libraries` (written as
+// given, or as their canonical paths): code compiled as a program runs (compileHere: Snippy's
+// exec, eval and compile, Compiler.compile) reads the program's folder again, which it may have
+// written to, but not the libraries, whose files the session has read already (2026-12-16: the
+// Snippy runtime's folder listed and each of its 71 files looked up again took 3 ms of each exec).
+static void forgetPathsBut(const std::vector<std::string>& libraries) {
+    std::vector<fs::path::string_type> roots;
+    auto addRoot = [&](fs::path::string_type root) {
+        while (root.size() > 1 && (root.back() == '/' || root.back() == '\\')) root.pop_back();
+        if (!root.empty()) roots.push_back(std::move(root));
+    };
+    for (const std::string& library : libraries) {
+        if (library.empty()) continue;
+        addRoot(fs::path(library).native());
+        std::error_code ec;
+        const fs::path canonical = canonicalPath(fs::path(library), ec);
+        if (!ec) addRoot(canonical.native());
+    }
+    auto under = [&](const fs::path::string_type& path) {
+        for (const auto& root : roots)
+            if (path.size() >= root.size() && path.compare(0, root.size(), root) == 0 &&
+                (path.size() == root.size() || path[root.size()] == '/' || path[root.size()] == '\\'))
+                return true;
+        return false;
+    };
+    PathFacts& facts = pathFacts();
+    auto keepUnder = [&](auto& map) {
+        for (auto it = map.begin(); it != map.end();) it = under(it->first) ? std::next(it) : map.erase(it);
+    };
+    keepUnder(facts.canonical);
+    keepUnder(facts.kind);
+    keepUnder(facts.listings);
+    keepUnder(facts.asked);
+    for (auto it = facts.folders.begin(); it != facts.folders.end();) it = under(fs::path(it->first).native()) ? std::next(it) : facts.folders.erase(it);
+}
+
 // The .ww files directly in a folder, in name order, its page templates (.ww.html) among them.
 static std::vector<fs::path> folderFiles(const std::string& folder) {
     auto known = pathFacts().folders.find(folder);
@@ -10558,10 +10611,10 @@ bool CompilerSession::findImport(const std::string& path, const std::string& fro
     places.push_back(fs::path(fromDirectory));
     for (const std::string& library : libraryPaths) places.push_back(fs::path(library));
     std::error_code ec;
-    fs::path self = canonicalPath(fs::path(fromDirectory) / fs::path(file), ec);
+    const ImportingFile self{fs::path(fromDirectory), fs::path(file)};
     auto usable = [&](const fs::path& candidate) {
         if (pathKind(candidate) != 1) return false;
-        return canonicalPath(candidate, ec) != self;
+        return canonicalPath(candidate, ec) != self.get();
     };
     for (const fs::path& place : places) {
         fs::path candidate = place / fs::path(path);
@@ -10600,7 +10653,7 @@ static bool sameNameAnyCase(const fs::path::string_type& a, const fs::path::stri
 // What the plain names `parts` could lead to in `place`, the case of each not looked at (a
 // folder jade is Jade, on every system): each file (as written, or with .ww added) and folder,
 // as it is named there ("jade/" for a folder) and by its canonical path; `self` passed over.
-static void namedIn(const fs::path& place, const std::vector<fs::path::string_type>& parts, const fs::path& self,
+static void namedIn(const fs::path& place, const std::vector<fs::path::string_type>& parts, const ImportingFile& self,
                     std::vector<std::pair<std::string, std::string>>& out) {
     std::vector<std::pair<fs::path, std::string>> folders{{place, ""}};
     for (size_t i = 0; i < parts.size() && !folders.empty(); i++) {
@@ -10620,7 +10673,7 @@ static void namedIn(const fs::path& place, const std::vector<fs::path::string_ty
                     else next.emplace_back(at, name + "/");
                 } else if (last && kind == 1 && (sameNameAnyCase(entry.first, parts[i]) || sameNameAnyCase(entry.first, withExtension))) {
                     std::error_code ec;
-                    if (canonicalPath(at, ec) != self) out.emplace_back(name, fileKeyOf(at));
+                    if (canonicalPath(at, ec) != self.get()) out.emplace_back(name, fileKeyOf(at));
                 }
             }
         }
@@ -10643,8 +10696,7 @@ std::string CompilerSession::importClash(const std::string& path, const std::str
         parts.push_back(part.native());
     }
     if (parts.empty()) return "";
-    std::error_code ec;
-    const fs::path self = canonicalPath(fs::path(fromDirectory) / fs::path(file), ec);
+    const ImportingFile self{fs::path(fromDirectory), fs::path(file)};
     std::vector<std::pair<std::string, std::string>> here, library;
     namedIn(fs::path(fromDirectory), parts, self, here);
     for (const std::string& folder : libraryPaths) {
@@ -11151,19 +11203,23 @@ const CompilerSession::ScriptContract& CompilerSession::useContract(const std::s
 }
 
 // The files a script's host gave it, readable while it compiles on this thread (providedFile).
+// (What was found of paths in `libraries` is kept: the files given are in the code's own
+// folder, none in a library's; forgetPathsBut.)
 struct UsingProvided {
     const std::unordered_map<std::string, std::string>* before;
     std::string folderBefore;
-    UsingProvided(const std::unordered_map<std::string, std::string>& sources, const std::string& folder)
-        : before(provided), folderBefore(providedFolder()) {
+    const std::vector<std::string>& libraries;
+    UsingProvided(const std::unordered_map<std::string, std::string>& sources, const std::string& folder,
+                  const std::vector<std::string>& libraries)
+        : before(provided), folderBefore(providedFolder()), libraries(libraries) {
         provided = &sources;
         providedFolder() = folder;
-        forgetPaths();
+        forgetPathsBut(libraries);
     }
     ~UsingProvided() {
         provided = before;
         providedFolder() = folderBefore;
-        forgetPaths();
+        forgetPathsBut(libraries);
     }
 };
 
@@ -11225,7 +11281,7 @@ int CompilerSession::compileScript(const std::string& source, const std::string&
                                    int language) {
     const bool snippy = language == kLanguageSnippy, lykos = language == kLanguageLykos;
     forgetPaths();
-    UsingProvided providing(providedSources, baseDirectory);
+    UsingProvided providing(providedSources, baseDirectory, libraryPaths);
     // What the script imports (a library, a folder of its own) is put back from the units ww keeps
     // compiled where nothing it was made from has changed, and kept so where compiled here: a
     // library is compiled once, for every script and every program that imports it (D145).
@@ -11333,8 +11389,8 @@ int CompilerSession::compileHere(const std::string& source, const std::string& n
                                  const std::string& api, const std::string& gives, std::vector<int>& modules, int language) {
     const bool snippy = language == kLanguageSnippy, lykos = language == kLanguageLykos;
     UsingCarried using_(carried_);
-    forgetPaths();
-    UsingProvided providing(providedSources, baseDirectory);
+    forgetPathsBut(libraryPaths);
+    UsingProvided providing(providedSources, baseDirectory, libraryPaths);
     // Names of its own, however many compiles of the name the program makes.
     const std::string suffix = "#" + std::to_string(++scriptsCompiled_);
     const std::string key = "<here>" + name + suffix;

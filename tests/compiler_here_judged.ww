@@ -1,0 +1,63 @@
+// Code compiled as the program runs is judged as a program's is: what it may throw (D35, D53, D54),
+// its inline functions (D59). Since 2026-12-16 only what each compile adds is worked out again (the
+// roots of what may be thrown made since, the functions of its own file, the overriders added),
+// and all of it again where an extend was added; each mistake is still told of, compile after
+// compile, and a compile that failed leaves nothing behind for the next.
+import compiler.judged.*
+
+val uses = "import compiler.judged.*\n"
+
+// What a compile said: the first line of its message, without the file's place (name:line:col: error: ).
+fun said(source : string, name : string) : string {
+  try {
+    Compiler.compile(uses + source, name = name)
+    return "compiled"
+  } catch (e : IllegalArgumentException) {
+    var m = e.message!!
+    val end = m.indexOf("\n")
+    if (end >= 0) { m = m[..<end] }
+    val at = m.indexOf("error: ")
+    return at < 0 ? m : m[at + 7..]
+  }
+}
+
+// A compile with nothing wrong, first: the program's own roots and functions worked out then.
+println(Compiler.run(uses + "Base().go()", name = "first.ww"))   // expect: 1
+
+// An override that may throw what the one above cannot (D53).
+println(said("class Sub : Base() { override fun go() : int => throw Oops() }", "d53.ww"))
+// expect: 'go' may throw Oops, which Base.go it takes the place of cannot: callers through Base would not catch it; catch it here, or write throws Oops on Base.go (D53)
+
+// A function whose throws does not name what it may throw (D54).
+println(said("fun g() throws IllegalStateException { throw Oops() }", "d54.ww"))
+// expect: 'g' may throw Oops, which its throws does not name: catch it, or add it (D54)
+
+// A lambda kept that may throw what its type does not say (D35).
+println(said("val kept : () -> unit = { throw Oops() }\nkept", "lambda.ww"))
+// expect: this lambda may throw Oops, which nothing can catch where it is called: it is kept as a () -> unit, which throws nothing checked; catch it inside the lambda (D35)
+
+// A starting value that may throw.
+println(said("fun risky() : int throws Oops => throw Oops()\nclass Settings {\n  static {\n    val home : int = risky()\n  }\n}", "sink.ww"))
+// expect: this starting value may throw Oops, which nothing can catch where it is worked out: catch it here (D35)
+
+// Inline functions that call each other, and an inline member taken the place of (D59).
+println(said("inline fun a() : int => b()\ninline fun b() : int => a()\na()", "cycle.ww"))
+// expect: inline fun a calls itself (a -> b -> a): copied into each call, it would never end; take 'inline' from one of them (D59)
+println(said("class Sub2 : Base() { override fun copied() : int => 3 }", "inline.ww"))
+// expect: 'copied' would take the place of inline fun Base.copied, whose calls are copies of its own body: an inline member cannot be overridden (D59)
+
+// Each again, compile after compile: told of each time.
+println(said("class Sub3 : Base() { override fun go() : int => throw Oops() }", "d53again.ww").startsWith("'go' may throw Oops"))   // expect: true
+println(said("val kept2 : () -> unit = { throw Oops() }\nkept2", "lambda2.ww").startsWith("this lambda may throw Oops"))  // expect: true
+
+// What a compile that failed declared is gone: the same names compile, and run.
+println(Compiler.run(uses + "class Sub : Base() { override fun go() : int => 7 }\nSub().go()", name = "fine.ww"))   // expect: 7
+
+// An override that catches what it may throw: no mistake.
+println(Compiler.run(uses + "class Careful : Base() { override fun go() : int { try { throw Oops() } catch (e : Oops) { return 5 } } }\nCareful().go()",
+  name = "careful.ww"))   // expect: 5
+
+// An extend in a compile (D33): everything judged again, and still nothing wrong where nothing is.
+println(Compiler.run(uses + "class Box(val n : int)\nextend Box : Sized { fun size() : int => n }\n(Box(4) as Sized).size()", name = "extend.ww"))   // expect: 4
+println(said("class Sub4 : Base() { override fun go() : int => throw Oops() }", "afterextend.ww").startsWith("'go' may throw Oops"))   // expect: true
+println(Compiler.run(uses + "Base().go() + 1", name = "last.ww"))   // expect: 2
