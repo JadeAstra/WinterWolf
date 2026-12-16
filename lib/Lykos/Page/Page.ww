@@ -1,0 +1,326 @@
+// A web page's scripts, run as a browser runs them (the Lykos plan, J7): in Lykos, a
+// JavaScript-like language, in a safe ScriptVM of the page's own (a sandbox: it reaches nothing
+// of the machine), with a browser's window around them (Lykos.Window). What the page reaches
+// outside goes through its host, a PageHost: the network, only as a browser lets a page reach it
+// (its own origin, and another's that allows it by CORS); its storage; its dialogs; where it
+// navigates. Its document is the host's too: code of the host's, in WinterWolf, run in the
+// page's VM beside its scripts, gives `document` and the rest (`dom`).
+//
+//   val page = Page("https://example.com/", host = MyHost())
+//   page.run(scriptText, "https://example.com/app.js")   // each script of the page, in order
+//   page.loaded()                                        // DOMContentLoaded and load
+//   page.frame()                                         // each frame shown: requestAnimationFrame's
+//   page.stop()
+//
+// The page's console.log lines and its errors go to the host (PageHost.output and error).
+
+import Web.*
+
+// A request the page made: fetch's or XMLHttpRequest's. `origin` the page's.
+class PageRequest(val method : string, val url : string, val headers : view List<Pair<string, string>>, val body : Bytes?, val origin : string) {
+  // A header's value by name (any case), or null.
+  fun header(name : string) : string? {
+    val want = name.lower()
+    for p in headers {
+      if (p.first.lower() == want) { return p.second }
+    }
+    return null
+  }
+}
+
+// What answered it. `url` where it was answered from, after any redirect.
+class PageResponse(val status : int, val url : string, val headers : view List<Pair<string, string>> = [], val body : Bytes = Bytes(0),
+                   val statusText : string = "") {
+  fun header(name : string) : string? {
+    val want = name.lower()
+    var found : string? = null
+    for p in headers {
+      if (p.first.lower() == want) { found = found == null ? p.second : found!! + ", " + p.second }
+    }
+    return found
+  }
+}
+
+// What a page reaches outside itself. Each member is called on the program's thread, but fetch,
+// which is called on a thread of its own for each request a page makes (a synchronous
+// XMLHttpRequest's on the program's).
+class PageHost {
+  // The network: by default the program's own, through HttpClient. The page's rules of origin
+  // are kept before this is called (Page): a request that reaches it may go out.
+  fun fetch(request : PageRequest) : PageResponse throws IOException {
+    val headers = Headers()
+    for p in request.headers { headers.add(p.first, p.second) }
+    val got = HttpClient().send(HttpRequest(request.method, request.url, headers, request.body == null ? null : HttpBody(request.body!!, null)))
+    return PageResponse(got.status, got.url == null ? request.url : got.url!!.toString(), got.headers.pairs, got.body, got.reason)
+  }
+
+  // Where the page asked to go (location.href = ..., a form): the host loads it, or not.
+  fun navigate(url : string, replace : bool) {}
+  // The page's URL changed where it is (its fragment, history.pushState).
+  fun moved(url : string) {}
+  // history.go past the page's own entries: by how many before its first (negative) or after its last.
+  fun history(delta : int) {}
+  fun alert(message : string) {}
+  fun confirm(message : string) : bool => false
+  fun prompt(message : string, value : string) : string? => null
+  fun print() {}
+  // window.open(url, target): the host opens it, or not; the page gets no window of it.
+  fun open(url : string, target : string) {}
+  fun close() {}
+  // Whether a media query (matchMedia's) holds for the view.
+  fun matches(media : string) : bool => false
+  // The origin's localStorage as the page starts, and as it changes.
+  fun stored(origin : string) : Map<string, string> => {:}
+  fun store(origin : string, items : view Map<string, string>) {}
+  // A message from the page's own code (its document's, as the host's code there sends it).
+  fun received(kind : string, data : any?) {}
+  // A line the page's console printed, and an error no code of the page's caught.
+  fun output(line : string) { println(line) }
+  fun error(text : string) { printError(text) }
+}
+
+// The size of a page's view, and of the screen: in CSS pixels, and device pixels to one.
+value PageView(val width : float = 1280.0, val height : float = 720.0, val scale : float = 1.0, val screenWidth : float = 1920.0,
+               val screenHeight : float = 1080.0)
+
+// The headers a request may have and still be one CORS lets go without asking first, and the
+// response's headers every page may read.
+val __pageSafeRequestHeaders = ["accept", "accept-language", "content-language", "content-type", "range"]
+val __pageSafeResponseHeaders = ["cache-control", "content-language", "content-length", "content-type", "expires", "last-modified", "pragma"]
+
+// A URL's origin, as the URL Standard has it for http and https ("null" for anything else).
+fun __pageOrigin(url : string) : string {
+  val colon = url.indexOf("://")
+  if (colon < 0) { return "null" }
+  val scheme = url[..<colon].lower()
+  if (scheme != "http" and scheme != "https") { return "null" }
+  var rest = url[(colon + 3)..]
+  for stop in ["/", "?", "#"] {
+    val at = rest.indexOf(stop)
+    if (at >= 0) { rest = rest[..<at] }
+  }
+  val at = rest.lastIndexOf('@')
+  if (at >= 0) { rest = rest[(at + 1)..] }
+  var host = rest.lower()
+  if ((scheme == "http" and host.endsWith(":80")) or (scheme == "https" and host.endsWith(":443"))) { host = host[..<host.lastIndexOf(':')] }
+  return scheme + "://" + host
+}
+
+class Page {
+  // Where the page is, and what it reaches outside itself.
+  val url : string
+  val host : PageHost
+  internal val origin : string
+  internal val vm : ScriptVM
+  internal val window : RunningScript
+  // Its sessionStorage, kept here for as long as the page is.
+  internal var session : view List<string> = []
+
+  // A page at `url`: its VM made and its window put in place. `limits` each call's into the page
+  // (a script's top level, a frame, a timer's callback), its memory and depth; `view` its size;
+  // `userAgent` and `languages` what its navigator tells. `dom`, code of the host's in
+  // WinterWolf, run in the page's VM before its scripts: files by name, as Script.compile's
+  // `sources`, whose "dom.ww" declares `fun install()`, which puts the document in place with
+  // Lykos's runtime (Lykos.Runtime, Lykos.Web: JsEventTarget, jsWebConstructor and the rest).
+  fun init(url : string, host : PageHost = PageHost(), limits : Limits? = Limits(time = 10.seconds, memory = 512 * 1024 * 1024),
+           view : PageView = PageView(), userAgent : string = "Mozilla/5.0 (compatible; Lykos)", languages : view List<string> = ["en-US"],
+           dom : view Map<string, string>? = null) throws ScriptError {
+    this.url = url
+    this.host = host
+    this.origin = __pageOrigin(url)
+    val me = host
+    // Compiling as it runs: a page's eval and new Function, which pages count on.
+    this.vm = ScriptVM(output = { line -> me.output(line) }, limits = limits, compiles = true)
+    val bridge = __bridge()
+    val sources : Map<string, string> = {:}
+    if (dom != null) { for (k, v) in dom!! { sources[k] = v } }
+    val hasDom = dom != null and "dom.ww" in dom!!.keys
+    val boot = "import Lykos.Runtime.*\nimport Lykos.Web.*\nimport Lykos.Window.*\nimport pagehost\n" +
+               (hasDom ? "import \"dom.ww\".*\n" : "") +
+               "fun start(url : string, local : List<string>, session : List<string>, view : List<float>, userAgent : string, languages : List<string>) {\n" +
+               "  jsWindowStart(url, local, session, view, userAgent, languages, pagehost as Map<string, any?>)\n" +
+               (hasDom ? "  install()\n" : "") + "}\n" +
+               "fun delivered(id : int, answer : List<any?>) { jsPageDelivered(id, answer) }\n" +
+               "fun frame(time : float) { jsPageFrame(time < 0.0 ? jsPerformanceNow() : time) }\n" +
+               "fun fire(type : string) { jsFireWindow(type) }\n" +
+               "fun resize(w : float, h : float, scale : float) { jsPageResize(w, h, scale) }\n" +
+               "fun mediaChanged() { jsPageMediaChanged() }\n" +
+               "fun received(kind : string, data : any?) { jsPageReceived(kind, data) }\n" +
+               "fun syntaxError(message : string, file : string, line : int, column : int) { jsPageReportError(jsMakeError(jsRealm.syntaxErrorProto, message), [file, line, column]) }\n"
+    this.window = vm.compile(boot, name = "<window>", sources = sources, modules = {"pagehost": bridge}).start()
+    val local : List<string> = []
+    for (k, v) in host.stored(origin) {
+      local.add(k)
+      local.add(v)
+    }
+    window.call("start", [url, local, [], [view.width, view.height, view.scale, view.screenWidth, view.screenHeight], userAgent, languages.toList()])
+  }
+
+  // A classic script of the page's, run as its <script> is: its top level now, then what it set
+  // going (timers, promises) as the page's VM goes on. What goes wrong is the page's error (its
+  // error event, then PageHost.error), a SyntaxError among them; the page goes on.
+  fun run(source : string, name : string = url) {
+    var script : Script? = null
+    try {
+      script = vm.compile(source, name = name, language = Language.lykos)
+    } catch (e : ScriptError) {
+      val p = e.problems.isEmpty() ? null : e.problems[0]
+      // Where it is, as a browser says it: the script's URL, and its line and column (from 1).
+      window.call("syntaxError", [p == null ? e.message ?: "SyntaxError" : p!!.message.removePrefix("SyntaxError: "), name, p?.line ?: 0, p?.column ?: 0])
+      return
+    }
+    try {
+      script!!.start()
+    } catch (e : ScriptLimitException) {
+      host.error("$name: " + (e.message ?: "a limit was passed"))
+    } catch (e : ScriptException) {
+      host.error(e.message ?: e.toString())
+    }
+  }
+
+  // The document has been read (DOMContentLoaded, the document's, where the host's code gives one)
+  // and everything in it loaded: the window's load event.
+  fun loaded() {
+    fire("load")
+    fire("pageshow")
+  }
+
+  // The window's event of this type, fired now.
+  fun fire(type : string) { window.call("fire", [type]) }
+
+  // A frame shown: each callback requestAnimationFrame was given since the last, called with its
+  // time (by default the page's clock's).
+  fun frame(time : float = -1.0) { window.call("frame", [time]) }
+
+  // The view's new size: the window's resize event, and its media queries asked again.
+  fun resize(view : PageView) { window.call("resize", [view.width, view.height, view.scale]) }
+
+  // Something the media queries ask of (a dark theme, say) changed: each asked again.
+  fun mediaChanged() { window.call("mediaChanged") }
+
+  // A message to the page's own code (to the host's code in it: jsPageReceiver).
+  fun send(kind : string, data : any? = null) { window.call("received", [kind, data]) }
+
+  // The page gone: its unload events, then its VM stopped.
+  fun stop() {
+    try {
+      fire("pagehide")
+      fire("unload")
+    } catch (e : Exception) {}
+    vm.stop()
+  }
+
+  // ---- What the page's VM calls ----
+
+  internal fun __bridge() : Map<string, any?> {
+    val me = this
+    val h = host
+    return {
+      "fetch": { id : int, method : string, url : string, headers : List<string>, body : Bytes?, sync : bool -> me.__fetch(id, method, url, headers, body, sync) },
+      "navigate": { url : string, replace : bool -> h.navigate(url, replace) },
+      "moved": { url : string -> h.moved(url) },
+      "history": { delta : int -> h.history(delta) },
+      "alert": { m : string -> h.alert(m) },
+      "confirm": { m : string -> h.confirm(m) },
+      "prompt": { m : string, v : string -> h.prompt(m, v) },
+      "print": { -> h.print() },
+      "open": { url : string, target : string -> h.open(url, target) },
+      "close": { -> h.close() },
+      "matches": { q : string -> h.matches(q) },
+      "store": { kind : string, items : List<string> -> me.__store(kind, items) },
+      "send": { kind : string, data : any? -> h.received(kind, data) },
+      "error": { text : string -> h.error(text) }
+    }
+  }
+
+  internal fun __store(kind : string, items : List<string>) {
+    if (kind == "session") {
+      session = items
+      return
+    }
+    val map : Map<string, string> = {:}
+    var i = 0
+    while (i + 1 < items.size) {
+      map[items[i]] = items[i + 1]
+      i += 2
+    }
+    host.store(origin, map)
+  }
+
+  internal fun __fetch(id : int, method : string, url : string, headers : List<string>, body : Bytes?, sync : bool) : List<any?>? {
+    val pairs : List<Pair<string, string>> = []
+    var i = 0
+    while (i + 1 < headers.size) {
+      pairs.add(Pair(headers[i], headers[i + 1]))
+      i += 2
+    }
+    val request = PageRequest(method, url, pairs, body, origin)
+    if (sync) { return __answer(request) }
+    val me = this
+    thread { me.__answer(request) }.then { answer ->
+      try {
+        me.window.call("delivered", [id, answer])
+      } catch (e : Exception) {}
+    }
+    return null
+  }
+
+  // The request answered as a browser lets a page have it: [status, statusText, url, headers,
+  // body], or [the network error's reason].
+  internal fun __answer(request : PageRequest) : List<any?> {
+    try {
+      val target = __pageOrigin(request.url)
+      if (target == "null") { return ["Lykos's pages fetch only http and https"] }
+      if (target == origin) { return __listed(host.fetch(request), null) }
+      // Another origin's: CORS. A request that is not simple asked about first.
+      val method = request.method.upper()
+      val unsafe : List<string> = []
+      for p in request.headers {
+        val k = p.first.lower()
+        val safe = k in __pageSafeRequestHeaders and
+                   (k != "content-type" or p.second.lower().split(";")[0].trim() in ["application/x-www-form-urlencoded", "multipart/form-data", "text/plain"])
+        if (!safe and !(k in unsafe)) { unsafe.add(k) }
+      }
+      unsafe.sort()
+      val headers : List<Pair<string, string>> = request.headers.toList()
+      headers.add(Pair("Origin", origin))
+      if (!(method in ["GET", "HEAD", "POST"]) or unsafe.isNotEmpty()) {
+        val ask : List<Pair<string, string>> = [Pair("Origin", origin), Pair("Access-Control-Request-Method", method)]
+        if (unsafe.isNotEmpty()) { ask.add(Pair("Access-Control-Request-Headers", unsafe.join(","))) }
+        val pre = host.fetch(PageRequest("OPTIONS", request.url, ask, null, origin))
+        if (pre.status < 200 or pre.status > 299 or !__allows(pre)) { return ["CORS: the preflight request to " + request.url + " did not allow it"] }
+        val methods = (pre.header("access-control-allow-methods") ?: "").split(",").map { it.trim().upper() }
+        if (!(method in ["GET", "HEAD", "POST"]) and !(method in methods) and !("*" in methods)) {
+          return ["CORS: method " + method + " is not allowed by " + target]
+        }
+        val allowed = (pre.header("access-control-allow-headers") ?: "").split(",").map { it.trim().lower() }
+        for k in unsafe {
+          if (!(k in allowed) and !("*" in allowed)) { return ["CORS: header " + k + " is not allowed by " + target] }
+        }
+      }
+      val got = host.fetch(PageRequest(request.method, request.url, headers, request.body, origin))
+      if (!__allows(got)) { return ["CORS: " + request.url + " gives no Access-Control-Allow-Origin for " + origin] }
+      val exposed = (got.header("access-control-expose-headers") ?: "").split(",").map { it.trim().lower() }
+      return __listed(got, exposed)
+    } catch (e : Exception) {
+      return [e.message ?: e.toString()]
+    }
+  }
+
+  internal fun __allows(r : PageResponse) : bool {
+    val allow = r.header("access-control-allow-origin")
+    return allow != null and (allow!!.trim() == "*" or allow!!.trim() == origin)
+  }
+
+  // `exposed`: for another origin's response, the headers beside the safe ones it lets be read.
+  internal fun __listed(r : PageResponse, exposed : view List<string>?) : List<any?> {
+    val headers : List<string> = []
+    for p in r.headers {
+      val k = p.first.lower()
+      if (exposed != null and !(k in __pageSafeResponseHeaders) and !(k in exposed!!) and !("*" in exposed!!)) { continue }
+      headers.add(p.first)
+      headers.add(p.second)
+    }
+    return [r.status, r.statusText, r.url, headers, r.body]
+  }
+}

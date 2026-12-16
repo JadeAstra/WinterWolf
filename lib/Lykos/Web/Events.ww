@@ -1,0 +1,544 @@
+// Lykos's events (J7; the plan's question 3): Event, CustomEvent and EventTarget, as the DOM
+// Standard (dom.spec.whatwg.org) has them, and AbortController and AbortSignal, which browsers
+// and Node share, Node's wording where the two differ. A target's events go to it alone; what
+// shows a page gives its nodes a parent for an event (JsEventTarget.eventParent), and an event
+// dispatched to one then goes through the capture phase from the top and bubbles back up.
+
+import Lykos.Runtime.*
+
+// ---- Events ----
+
+// What `new Event(...)` makes, and the events the host fires.
+class JsEvent(proto : JsObject?) : JsObject(proto) {
+  var type = ""
+  var bubbles = false
+  var cancelable = false
+  var composed = false
+  var isTrusted = false
+  var timeStamp = 0.0
+  var target : any? = null
+  var currentTarget : any? = null
+  var phase = 0
+  var canceled = false
+  var stopped = false
+  var stoppedNow = false
+  var inPassive = false
+  var dispatching = false
+  var path : List<JsEventTarget> = []
+  // What an event handler attribute is called with where not the event alone (window.onerror's
+  // message, source, line, column and error), and whether its giving true cancels the event.
+  var handlerArgs : List<any?>? = null
+  var cancelOnTrue = false
+
+  override view fun className() : string => "Event"
+
+  // preventDefault's step: canceled where it may be.
+  fun cancel() {
+    if (cancelable and !inPassive) { canceled = true }
+  }
+}
+
+class JsCustomEvent(proto : JsObject?) : JsEvent(proto) {
+  var detail : any? = null
+
+  override view fun className() : string => "CustomEvent"
+}
+
+// A listener added: its callback a function or an object with handleEvent. An event handler
+// attribute's (onabort and the rest) is one whose callback is the attribute's value.
+class JsListener(val type : string, var callback : any?, val capture : bool, val once : bool, val passive : bool) {
+  var removed = false
+  var isHandler = false
+}
+
+class JsEventTarget(proto : JsObject?) : JsObject(proto) {
+  var listeners : List<JsListener> = []
+  // What its listeners see as the target and `this`, where not itself: a page's window, the global
+  // object, whose events a target of its own keeps.
+  var face : any? = null
+  // Its event handler attributes' listeners, by event type.
+  var handlers : Map<string, JsListener>? = null
+
+  override view fun className() : string => "EventTarget"
+
+  // Where an event dispatched here goes after this target as it bubbles (and before it in the
+  // capture phase): nothing, but a page's node gives its parent.
+  fun eventParent(e : JsEvent) : JsEventTarget? => null
+
+  fun findListener(type : string, callback : any?, capture : bool) : JsListener? {
+    for l in listeners {
+      if (!l.removed and !l.isHandler and l.type == type and l.callback === callback and l.capture == capture) { return l }
+    }
+    return null
+  }
+
+  fun removeListener(l : JsListener) {
+    l.removed = true
+    listeners.remove(l)
+  }
+
+  fun handlerValue(type : string) : any? {
+    val l = handlers?.get(type)
+    return l === null ? null : l!!.callback
+  }
+
+  // An event handler attribute set: a function, or null for anything else (which takes its
+  // listener away). Its listener keeps the place it had when it was first set.
+  fun setHandler(type : string, v : any?) {
+    val value = v is JsObject ? v : null
+    if (handlers === null) { handlers = {:} }
+    val l = handlers!!.get(type)
+    if (value === null) {
+      if (l !== null) {
+        removeListener(l!!)
+        handlers!!.remove(type)
+      }
+      return
+    }
+    if (l !== null) {
+      l!!.callback = value
+      return
+    }
+    val made = JsListener(type, value, false, false, false)
+    made.isHandler = true
+    listeners.add(made)
+    handlers!![type] = made
+  }
+}
+
+// The global object's events' target (a page's window): its methods' `this` where it is the
+// global object, or none (addEventListener called bare).
+var jsGlobalTarget : JsEventTarget? = null
+
+fun jsTargetOf(t : any?) : JsEventTarget {
+  if (t is JsEventTarget) { return t as JsEventTarget }
+  val g = jsGlobalTarget
+  if (g !== null and (t === jsRealm.global or t === jsUndefined or t === null)) { return g!! }
+  jsWebIllegal("EventTarget")
+}
+
+fun jsFaceOf(t : JsEventTarget) : any? => t.face === null ? t : t.face
+
+// What a listener's error does: Node reports it as uncaught once the dispatch's code has run;
+// what shows a page sets this to report it as the page's error and go on.
+var jsListenerError : ((any?) -> unit)? = null
+
+fun jsReportListenerError(v : any?) {
+  val report = jsListenerError
+  if (report !== null) {
+    report!!(v)
+  } else {
+    jsEnqueueJob { jsReportUncaught(v) }
+  }
+}
+
+var jsEventProto : JsObject? = null
+var jsCustomEventProto : JsObject? = null
+var jsEventTargetProto : JsObject? = null
+
+// An event the host fires, as `new Event(type)` makes it but trusted.
+fun jsNewEvent(type : string, bubbles : bool = false, cancelable : bool = false) : JsEvent {
+  val e = JsEvent(jsEventProto)
+  e.type = type
+  e.bubbles = bubbles
+  e.cancelable = cancelable
+  e.isTrusted = true
+  e.timeStamp = jsPerformanceNow()
+  return e
+}
+
+// The dispatch: its path from the target up, the capture phase down it, the target, and back up
+// for an event that bubbles. Whether it was not canceled.
+fun jsDispatch(target : JsEventTarget, e : JsEvent) : bool {
+  if (e.dispatching) {
+    val err = jsMakeError(jsRealm.errorProto, "The event \"" + e.type + "\" is already being dispatched")
+    err.defineOwn("code", jsDataDesc("ERR_EVENT_RECURSION", jsWritable | jsEnumerable | jsConfigurable))
+    throw JsThrown(err)
+  }
+  e.dispatching = true
+  e.target = jsFaceOf(target)
+  val path : List<JsEventTarget> = [target]
+  var up = target.eventParent(e)
+  while (up !== null) {
+    path.add(up!!)
+    up = up!!.eventParent(e)
+  }
+  e.path = path
+  var i = path.size - 1
+  while (i >= 1) {
+    jsInvokeListeners(path[i], e, 1, true)
+    i -= 1
+  }
+  jsInvokeListeners(target, e, 2, true)
+  jsInvokeListeners(target, e, 2, false)
+  if (e.bubbles) {
+    for j in 1..<path.size { jsInvokeListeners(path[j], e, 3, false) }
+  }
+  e.phase = 0
+  e.currentTarget = null
+  e.path = []
+  e.dispatching = false
+  e.stopped = false
+  e.stoppedNow = false
+  return !e.canceled
+}
+
+// The listeners of `t` for this phase: capture ones, or the others.
+fun jsInvokeListeners(t : JsEventTarget, e : JsEvent, phase : int, capture : bool) {
+  if (e.stopped) { return }
+  if (t.listeners.isEmpty()) { return }
+  e.phase = phase
+  val face = jsFaceOf(t)
+  e.currentTarget = face
+  val now = t.listeners.toList()
+  for l in now {
+    if (l.removed or l.type != e.type or l.capture != capture) { continue }
+    if (l.once) { t.removeListener(l) }
+    e.inPassive = l.passive
+    try {
+      val cb = l.callback
+      if (l.isHandler) {
+        if (jsIsCallable(cb)) {
+          val given = e.handlerArgs
+          val args : List<any?> = given === null ? [e as any?] : given!!
+          val back = jsCall(cb, face, args)
+          if (e.cancelOnTrue ? back === true : back === false and e.type != "beforeunload") { e.cancel() }
+        }
+      } else if (jsIsCallable(cb)) {
+        jsCall(cb, face, [e])
+      } else {
+        val handle = jsGet(cb, "handleEvent")
+        if (!jsIsCallable(handle)) { jsThrowType("'handleEvent' property of event listener should be a function") }
+        jsCall(handle, cb, [e])
+      }
+    } catch (x : Throwable) {
+      jsReportListenerError(jsCaught(x))
+    }
+    e.inPassive = false
+    if (e.stoppedNow) { break }
+  }
+}
+
+// An event handler attribute (onabort and the rest) on `proto`, for its targets' `type` events.
+fun jsEventHandlerAttribute(proto : JsObject, name : string, type : string, me : (any?) -> JsEventTarget) {
+  jsWebGetter(proto, name, { t, a, n -> me(t).handlerValue(type) }, { t, a, n ->
+    me(t).setHandler(type, jsArg(a, 0))
+    jsUndefined
+  })
+}
+
+// The `options` of addEventListener and removeEventListener: [capture, once, passive, signal].
+fun jsListenerOptions(v : any?) : List<any?> {
+  if (v is JsObject) {
+    val o = v as JsObject
+    val signal = o.getProp("signal", o)
+    if (signal !== jsUndefined and !(signal is JsAbortSignal)) {
+      jsWebThrow(jsRealm.typeErrorProto, "The \"options.signal\" property must be an instance of AbortSignal. Received " + jsReceivedText(signal), "ERR_INVALID_ARG_TYPE")
+    }
+    return [jsTruthy(o.getProp("capture", o)), jsTruthy(o.getProp("once", o)), jsTruthy(o.getProp("passive", o)),
+            signal === jsUndefined ? null : signal]
+  }
+  return [jsTruthy(v), false, false, null]
+}
+
+fun jsInstallEvents(r : JsRealm) {
+  // Event
+  val ep = JsObject(r.objectProto)
+  jsEventProto = ep
+  val eventCtor = jsWebConstructor(r, "Event", 1, ep, { t, a, n ->
+    if (n === jsUndefined) { jsThrowType("Class constructor Event cannot be invoked without 'new'") }
+    if (a.isEmpty()) { jsWebMissing("type") }
+    val e = JsEvent(jsProtoFrom(n, ep))
+    jsInitEvent(e, a)
+    e
+  })
+  val me = { t : any? -> t is JsEvent ? t as JsEvent : jsWebIllegal("Event") }
+  jsWebGetter(ep, "type", { t, a, n -> me(t).type })
+  jsWebGetter(ep, "target", { t, a, n -> me(t).target })
+  jsWebGetter(ep, "currentTarget", { t, a, n -> me(t).currentTarget })
+  jsWebGetter(ep, "srcElement", { t, a, n -> me(t).target })
+  jsWebGetter(ep, "eventPhase", { t, a, n -> me(t).phase })
+  jsWebGetter(ep, "bubbles", { t, a, n -> me(t).bubbles })
+  jsWebGetter(ep, "cancelable", { t, a, n -> me(t).cancelable })
+  jsWebGetter(ep, "composed", { t, a, n -> me(t).composed })
+  jsWebGetter(ep, "defaultPrevented", { t, a, n -> me(t).canceled })
+  jsWebGetter(ep, "isTrusted", { t, a, n -> me(t).isTrusted })
+  jsWebGetter(ep, "timeStamp", { t, a, n -> jsNum(me(t).timeStamp) })
+  jsWebGetter(ep, "returnValue", { t, a, n -> !me(t).canceled }, { t, a, n ->
+    if (!jsTruthy(jsArg(a, 0))) { me(t).cancel() }
+    jsUndefined
+  })
+  jsWebGetter(ep, "cancelBubble", { t, a, n -> me(t).stopped }, { t, a, n ->
+    if (jsTruthy(jsArg(a, 0))) { me(t).stopped = true }
+    jsUndefined
+  })
+  jsWebMethod(ep, "composedPath", 0, { t, a, n ->
+    val e = me(t)
+    jsNewArray(e.dispatching ? e.path.map { jsFaceOf(it) } : [])
+  })
+  jsWebMethod(ep, "stopPropagation", 0, { t, a, n ->
+    me(t).stopped = true
+    jsUndefined
+  })
+  jsWebMethod(ep, "stopImmediatePropagation", 0, { t, a, n ->
+    val e = me(t)
+    e.stopped = true
+    e.stoppedNow = true
+    jsUndefined
+  })
+  jsWebMethod(ep, "preventDefault", 0, { t, a, n ->
+    me(t).cancel()
+    jsUndefined
+  })
+  jsWebMethod(ep, "initEvent", 1, { t, a, n ->
+    val e = me(t)
+    if (a.isEmpty()) { jsWebMissing("type") }
+    if (!e.dispatching) {
+      e.type = jsToString(jsArg(a, 0))
+      e.bubbles = jsTruthy(jsArg(a, 1))
+      e.cancelable = jsTruthy(jsArg(a, 2))
+      e.canceled = false
+      e.stopped = false
+      e.stoppedNow = false
+      e.target = null
+    }
+    jsUndefined
+  })
+  val phases = ["NONE", "CAPTURING_PHASE", "AT_TARGET", "BUBBLING_PHASE"]
+  for i in 0..<phases.size {
+    eventCtor.defineOwn(phases[i], jsDataDesc(i, jsEnumerable))
+    ep.defineOwn(phases[i], jsDataDesc(i, jsEnumerable))
+  }
+  ep.defineOwn(jsSymToStringTag, jsDataDesc("Event", jsConfigurable))
+
+  // CustomEvent
+  val cp = JsObject(ep)
+  jsCustomEventProto = cp
+  val customCtor = jsWebConstructor(r, "CustomEvent", 1, cp, { t, a, n ->
+    if (n === jsUndefined) { jsThrowType("Class constructor CustomEvent cannot be invoked without 'new'") }
+    if (a.isEmpty()) { jsWebMissing("type") }
+    val e = JsCustomEvent(jsProtoFrom(n, cp))
+    jsInitEvent(e, a)
+    val init = jsArg(a, 1)
+    if (init is JsObject) {
+      val d = (init as JsObject).getProp("detail", init)
+      if (d !== jsUndefined) { e.detail = d }
+    }
+    e
+  })
+  customCtor.setProto(eventCtor)
+  jsWebGetter(cp, "detail", { t, a, n -> t is JsCustomEvent ? (t as JsCustomEvent).detail : jsWebIllegal("CustomEvent") })
+  cp.defineOwn(jsSymToStringTag, jsDataDesc("CustomEvent", jsConfigurable))
+
+  // EventTarget
+  val tp = JsObject(r.objectProto)
+  jsEventTargetProto = tp
+  jsWebConstructor(r, "EventTarget", 0, tp, { t, a, n ->
+    if (n === jsUndefined) { jsThrowType("Class constructor EventTarget cannot be invoked without 'new'") }
+    JsEventTarget(jsProtoFrom(n, tp))
+  })
+  val target = { t : any? -> jsTargetOf(t) }
+  jsWebMethod(tp, "addEventListener", 2, { t, a, n ->
+    val et = target(t)
+    if (a.size < 2) { jsWebMissing2("type", "listener") }
+    val type = jsToString(jsArg(a, 0))
+    val cb = jsArg(a, 1)
+    if (cb === null or cb === jsUndefined) { return@jsWebMethod jsUndefined }
+    if (!(cb is JsObject)) { jsWebArgType("listener", "an instance of EventListener", cb) }
+    val o = jsListenerOptions(jsArg(a, 2))
+    val capture = o[0] as bool
+    val signal = o[3]
+    if (signal is JsAbortSignal and (signal as JsAbortSignal).aborted) { return@jsWebMethod jsUndefined }
+    if (et.findListener(type, cb, capture) !== null) { return@jsWebMethod jsUndefined }
+    val l = JsListener(type, cb, capture, o[1] as bool, o[2] as bool)
+    et.listeners.add(l)
+    if (signal is JsAbortSignal) {
+      (signal as JsAbortSignal).algorithms.add { if (!l.removed) { et.removeListener(l) } }
+    }
+    jsUndefined
+  })
+  jsWebMethod(tp, "removeEventListener", 2, { t, a, n ->
+    val et = target(t)
+    if (a.size < 2) { jsWebMissing2("type", "listener") }
+    val o = jsListenerOptions(jsArg(a, 2))
+    val l = et.findListener(jsToString(jsArg(a, 0)), jsArg(a, 1), o[0] as bool)
+    if (l !== null) { et.removeListener(l!!) }
+    jsUndefined
+  })
+  jsWebMethod(tp, "dispatchEvent", 1, { t, a, n ->
+    val et = target(t)
+    if (a.isEmpty()) { jsWebMissing("event") }
+    val e = jsArg(a, 0)
+    if (!(e is JsEvent)) { jsWebArgType("event", "an instance of Event", e) }
+    (e as JsEvent).isTrusted = false
+    jsDispatch(et, e as JsEvent)
+  })
+  tp.defineOwn(jsSymToStringTag, jsDataDesc("EventTarget", jsConfigurable))
+
+  jsInstallAbort(r)
+}
+
+fun jsWebMissing2(first : string, second : string) : nothing {
+  jsWebThrow(jsRealm.typeErrorProto, "The \"" + first + "\" and \"" + second + "\" arguments must be specified", "ERR_MISSING_ARGS")
+}
+
+// The type and EventInit of `new Event(type, init)`, put on `e`.
+fun jsInitEvent(e : JsEvent, a : List<any?>) {
+  e.type = jsToString(jsArg(a, 0))
+  val init = jsArg(a, 1)
+  if (init !== jsUndefined and init !== null) {
+    if (!(init is JsObject)) { jsWebArgType("options", "of type object", init) }
+    val o = init as JsObject
+    e.bubbles = jsTruthy(o.getProp("bubbles", o))
+    e.cancelable = jsTruthy(o.getProp("cancelable", o))
+    e.composed = jsTruthy(o.getProp("composed", o))
+  }
+  e.timeStamp = jsPerformanceNow()
+}
+
+// ---- Aborting ----
+
+class JsAbortSignal(proto : JsObject?) : JsEventTarget(proto) {
+  var aborted = false
+  var reason : any? = jsUndefined
+  // What aborting it does before its abort event: listeners added with it taken away, a fetch
+  // ended, and the rest.
+  var algorithms : List<() -> unit> = []
+  // The signals AbortSignal.any made that follow this one.
+  var dependents : List<JsAbortSignal> = []
+  // Made by AbortSignal.any: the signals it follows.
+  var sources : List<JsAbortSignal>? = null
+
+  override view fun className() : string => "AbortSignal"
+
+  // Aborted for `why`: those that follow it too, then its algorithms and abort event, then theirs.
+  fun abort(why : any?) {
+    if (aborted) { return }
+    aborted = true
+    reason = why
+    val following : List<JsAbortSignal> = []
+    for d in dependents {
+      if (!d.aborted) {
+        d.aborted = true
+        d.reason = why
+        following.add(d)
+      }
+    }
+    runAbortSteps()
+    for d in following { d.runAbortSteps() }
+  }
+
+  fun runAbortSteps() {
+    val now = algorithms.toList()
+    algorithms.clear()
+    for step in now { step() }
+    jsDispatch(this, jsNewEvent("abort"))
+  }
+}
+
+class JsAbortController(proto : JsObject?, val signal : JsAbortSignal) : JsObject(proto) {
+  override view fun className() : string => "AbortController"
+}
+
+var jsAbortSignalProto : JsObject? = null
+
+fun jsNewAbortSignal() : JsAbortSignal => JsAbortSignal(jsAbortSignalProto)
+
+fun jsAbortError() : any? => jsNewDomException(jsDomExceptionProto!!, "This operation was aborted", "AbortError")
+
+fun jsInstallAbort(r : JsRealm) {
+  val sp = JsObject(jsEventTargetProto)
+  jsAbortSignalProto = sp
+  val signalCtor = jsWebConstructor(r, "AbortSignal", 0, sp, { t, a, n -> jsWebThrow(jsRealm.typeErrorProto, "Illegal constructor", "ERR_ILLEGAL_CONSTRUCTOR") })
+  signalCtor.setProto(r.global.getProp("EventTarget", r.global) as JsObject)
+  val sig = { t : any? -> t is JsAbortSignal ? t as JsAbortSignal : jsWebIllegal("AbortSignal") }
+  jsWebGetter(sp, "aborted", { t, a, n -> sig(t).aborted })
+  jsWebGetter(sp, "reason", { t, a, n -> sig(t).reason })
+  jsWebMethod(sp, "throwIfAborted", 0, { t, a, n ->
+    val s = sig(t)
+    if (s.aborted) { throw JsThrown(s.reason) }
+    jsUndefined
+  })
+  jsEventHandlerAttribute(sp, "onabort", "abort", sig)
+  sp.defineOwn(jsSymToStringTag, jsDataDesc("AbortSignal", jsConfigurable))
+  jsWebMethod(signalCtor, "abort", 0, { t, a, n ->
+    val s = jsNewAbortSignal()
+    val why = jsArg(a, 0)
+    s.aborted = true
+    s.reason = why === jsUndefined ? jsAbortError() : why
+    s
+  })
+  jsWebMethod(signalCtor, "timeout", 1, { t, a, n ->
+    val d = jsToFloat(jsToNumber(jsArg(a, 0)))
+    if (d.isNaN() or d < 0.0 or d > 4294967295.0) {
+      jsWebThrow(jsRealm.rangeErrorProto, "The value of \"delay\" is out of range. It must be >= 0 && <= 4294967295. Received " + jsInspect(jsArg(a, 0)), "ERR_OUT_OF_RANGE")
+    }
+    val s = jsNewAbortSignal()
+    EventLoop.after(d.floor().toInt().milliseconds) {
+      try {
+        s.abort(jsNewDomException(jsDomExceptionProto!!, "The operation was aborted due to timeout", "TimeoutError"))
+      } catch (x : Throwable) {
+        jsReportUncaught(jsCaught(x))
+      }
+    }
+    s
+  })
+  jsWebMethod(signalCtor, "any", 1, { t, a, n ->
+    val list = jsSpreadList(jsArg(a, 0))
+    val given : List<JsAbortSignal> = []
+    for i in 0..<list.size {
+      val v = list[i]
+      if (!(v is JsAbortSignal)) {
+        jsWebThrow(jsRealm.typeErrorProto, "signals[" + i.toString() + "] is not of type AbortSignal.", "ERR_INVALID_ARG_TYPE")
+      }
+      given.add(v as JsAbortSignal)
+    }
+    val made = jsNewAbortSignal()
+    for s in given {
+      if (s.aborted) {
+        made.aborted = true
+        made.reason = s.reason
+        return@jsWebMethod made
+      }
+    }
+    val sources : List<JsAbortSignal> = []
+    for s in given {
+      val from = s.sources
+      for f in (from === null ? [s] : from!!) {
+        if (!sources.any { it === f }) {
+          sources.add(f)
+          f.dependents.add(made)
+        }
+      }
+    }
+    made.sources = sources
+    made
+  })
+
+  val acp = JsObject(r.objectProto)
+  jsWebConstructor(r, "AbortController", 0, acp, { t, a, n ->
+    if (n === jsUndefined) { jsThrowType("Class constructor AbortController cannot be invoked without 'new'") }
+    JsAbortController(jsProtoFrom(n, acp), jsNewAbortSignal())
+  })
+  val ctl = { t : any? -> t is JsAbortController ? t as JsAbortController : jsWebIllegal("AbortController") }
+  jsWebGetter(acp, "signal", { t, a, n -> ctl(t).signal })
+  jsWebMethod(acp, "abort", 0, { t, a, n ->
+    val why = jsArg(a, 0)
+    ctl(t).signal.abort(why === jsUndefined ? jsAbortError() : why)
+    jsUndefined
+  })
+  acp.defineOwn(jsSymToStringTag, jsDataDesc("AbortController", jsConfigurable))
+}
+
+// `s` made to follow `source`, as AbortSignal.any([source]) is: aborted with it, at once where it is.
+fun jsFollowSignal(s : JsAbortSignal, source : JsAbortSignal) {
+  if (source.aborted) {
+    s.aborted = true
+    s.reason = source.reason
+    return
+  }
+  val from = source.sources
+  val list : List<JsAbortSignal> = from === null ? [source] : from!!
+  for f in list { f.dependents.add(s) }
+  s.sources = list.toList()
+}

@@ -1,0 +1,1416 @@
+// Lykos's window (J7; the plan's question 3): what a page's scripts expect of a browser that is
+// not the page itself, put in place in the VM a page runs in (Lykos.Page makes one). The global
+// object is the window (window, self, frames, parent and top), an EventTarget whose events
+// onload and the rest also take; location and history; localStorage and sessionStorage;
+// XMLHttpRequest and fetch, through the host; requestAnimationFrame, at the frames the host
+// gives; alert, confirm and prompt, which the host answers; matchMedia, screen and the size of
+// the view; an error no code caught an error event, then the host's to report, the page going
+// on. The document is the host's: code of the host's own, run here, gives it (host objects).
+
+import Lykos.Runtime.*
+import Lykos.Web.*
+import Lykos.Fetch.*
+
+// ---- The host ----
+
+// What the host gave: its functions, by name (Lykos.Page's bridge).
+var jsPageHost : view Map<string, any?> = {:}
+var jsPageStarted = false
+
+fun jsHostFn(name : string) : any? => name in jsPageHost.keys ? jsPageHost[name] : null
+
+// The page's own code's message to the host (its document's, say), and the host's to it.
+fun jsPageSend(kind : string, data : any?) {
+  val f = jsHostFn("send")
+  if (f !== null) { (f as (string, any?) -> unit)(kind, data) }
+}
+
+var jsPageReceiver : ((string, any?) -> unit)? = null
+
+fun jsPageReceived(kind : string, data : any?) {
+  val r = jsPageReceiver
+  if (r !== null) { r!!(kind, data) }
+}
+
+// ---- Where the page is ----
+
+var jsPageUrl : JsUrlRecord = JsUrlRecord()
+var jsPageOrigin = "null"
+
+fun jsPageSetUrl(u : JsUrlRecord) {
+  jsPageUrl = u
+  jsFetchBase = u
+}
+
+// A URL the page gave, read against where it is; a SyntaxError DOMException where it is none.
+fun jsPageResolve(v : any?, what : string) : JsUrlRecord {
+  val text = jsWebUsv(v)
+  val u = jsUrlParse(text, jsPageUrl, null, -1)
+  if (u === null) { jsThrowDom("Failed to execute '" + what + "': '" + text + "' is not a valid URL.", "SyntaxError") }
+  return u!!
+}
+
+fun jsPageNavigate(u : JsUrlRecord, replace : bool) {
+  val f = jsHostFn("navigate")
+  if (f !== null) { (f as (string, bool) -> unit)(u.href(), replace) }
+}
+
+// The page's URL changed where it is (a fragment, history.pushState): the host told.
+fun jsPageMoved(u : JsUrlRecord) {
+  jsPageSetUrl(u)
+  val f = jsHostFn("moved")
+  if (f !== null) { (f as (string) -> unit)(u.href()) }
+}
+
+// ---- Errors ----
+
+var jsPageInError = false
+
+fun jsPageErrorText(v : any?) : string {
+  try {
+    if (v is JsErrorObject) {
+      val s = (v as JsObject).getProp("stack", v)
+      return s is string ? s as string : jsErrorText(v as JsObject)
+    }
+    return jsInspect(v)
+  } catch (u : Throwable) {
+    return jsDebugString(v)
+  }
+}
+
+fun jsPageHostError(text : string) {
+  val f = jsHostFn("error")
+  if (f !== null) { (f as (string) -> unit)(text) } else { printError(text) }
+}
+
+// Where an error was thrown, from its stack's first place: [file, line].
+fun jsPageErrorPlace(v : any?) : List<any?> {
+  if (!(v is JsErrorObject)) { return ["", 0] }
+  var s = ""
+  try {
+    val st = (v as JsObject).getProp("stack", v)
+    if (st is string) { s = st as string }
+  } catch (u : Throwable) {}
+  for line in s.split("\n") {
+    val t = line.trim()
+    if (!t.startsWith("at ")) { continue }
+    var place = t[3..]
+    val open = place.lastIndexOf('(')
+    if (open >= 0 and place.endsWith(")")) { place = place[(open + 1)..<(place.size - 1)] }
+    val colon = place.lastIndexOf(':')
+    if (colon > 0) {
+      val n = place[(colon + 1)..].toIntOrNull()
+      if (n !== null) { return [place[..<colon], n!!] }
+    }
+    return [place, 0]
+  }
+  return ["", 0]
+}
+
+// An error no code caught: the window's error event (window.onerror taking the message, source,
+// line, column and error, its true cancelling), then, uncancelled, the host's to report.
+// `at`: where it was, [file, line, column], where its stack does not say (a script's SyntaxError).
+fun jsPageReportError(v : any?, at : view List<any?>? = null) {
+  val text = "Uncaught " + jsPageErrorText(v)
+  if (jsPageInError or jsGlobalTarget === null) {
+    jsPageHostError(text)
+    return
+  }
+  jsPageInError = true
+  try {
+    var message = ""
+    if (v is JsErrorObject) {
+      message = "Uncaught " + jsErrorText(v as JsObject)
+    } else {
+      message = "Uncaught " + jsPageShortText(v)
+    }
+    val place = at ?: jsPageErrorPlace(v)
+    val e = JsErrorEvent(jsErrorEventProto)
+    e.type = "error"
+    e.cancelable = true
+    e.isTrusted = true
+    e.timeStamp = jsPerformanceNow()
+    e.message = message
+    e.filename = place[0] as string
+    e.lineno = place[1] as int
+    if (place.size > 2) { e.colno = place[2] as int }
+    e.error = v
+    e.handlerArgs = [message, e.filename, e.lineno, e.colno, v]
+    e.cancelOnTrue = true
+    if (jsDispatch(jsGlobalTarget!!, e)) { jsPageHostError(text) }
+  } catch (t : Throwable) {
+    jsPageHostError(text)
+  }
+  jsPageInError = false
+}
+
+fun jsPageShortText(v : any?) : string {
+  try {
+    return jsToString(v)
+  } catch (t : Throwable) {
+    return jsDebugString(v)
+  }
+}
+
+// A rejection no handler took: the window's unhandledrejection event, then the host's.
+fun jsPageReportRejection(p : JsPromise) {
+  val text = "Uncaught (in promise) " + jsPageErrorText(p.result)
+  val target = jsGlobalTarget
+  if (target === null) {
+    jsPageHostError(text)
+    return
+  }
+  try {
+    val e = JsPromiseRejectionEvent(jsRejectionEventProto)
+    e.type = "unhandledrejection"
+    e.cancelable = true
+    e.isTrusted = true
+    e.timeStamp = jsPerformanceNow()
+    e.promise = p
+    e.reason = p.result
+    if (jsDispatch(target!!, e)) { jsPageHostError(text) }
+  } catch (t : Throwable) {
+    jsPageHostError(text)
+  }
+}
+
+// ---- Events of the window's ----
+
+class JsErrorEvent(proto : JsObject?) : JsEvent(proto) {
+  var message = ""
+  var filename = ""
+  var lineno = 0
+  var colno = 0
+  var error : any? = jsUndefined
+  override view fun className() : string => "ErrorEvent"
+}
+
+class JsPromiseRejectionEvent(proto : JsObject?) : JsEvent(proto) {
+  var promise : any? = jsUndefined
+  var reason : any? = jsUndefined
+  override view fun className() : string => "PromiseRejectionEvent"
+}
+
+class JsProgressEvent(proto : JsObject?) : JsEvent(proto) {
+  var lengthComputable = false
+  var loaded = 0.0
+  var total = 0.0
+  override view fun className() : string => "ProgressEvent"
+}
+
+class JsHashChangeEvent(proto : JsObject?) : JsEvent(proto) {
+  var oldURL = ""
+  var newURL = ""
+  override view fun className() : string => "HashChangeEvent"
+}
+
+class JsPopStateEvent(proto : JsObject?) : JsEvent(proto) {
+  var state : any? = null
+  override view fun className() : string => "PopStateEvent"
+}
+
+class JsMessageEvent(proto : JsObject?) : JsEvent(proto) {
+  var data : any? = null
+  var origin = ""
+  var lastEventId = ""
+  var source : any? = null
+  override view fun className() : string => "MessageEvent"
+}
+
+var jsErrorEventProto : JsObject? = null
+var jsRejectionEventProto : JsObject? = null
+var jsProgressEventProto : JsObject? = null
+var jsHashChangeEventProto : JsObject? = null
+var jsPopStateEventProto : JsObject? = null
+var jsMessageEventProto : JsObject? = null
+
+// An event class of the window's: its constructor (an Event's, then `init` for its own members
+// from the init dictionary), its getters, its tag.
+fun jsEventClass(r : JsRealm, name : string, make : (JsObject) -> JsEvent, init : (JsEvent, JsObject) -> unit,
+                 getters : Map<string, (JsEvent) -> any?>) : JsObject {
+  val p = JsObject(jsEventProto)
+  val ctor = jsWebConstructor(r, name, 1, p, { t, a, n ->
+    if (n === jsUndefined) { jsThrowType("Class constructor " + name + " cannot be invoked without 'new'") }
+    if (a.isEmpty()) { jsWebMissing("type") }
+    val e = make(jsProtoFrom(n, p))
+    jsInitEvent(e, a)
+    val o = jsArg(a, 1)
+    if (o is JsObject) { init(e, o as JsObject) }
+    e
+  })
+  ctor.setProto(r.global.getProp("Event", r.global) as JsObject)
+  for (k, get) in getters {
+    jsWebGetter(p, k, { t, a, n ->
+      if (!(t is JsEvent) or (t as JsEvent).className() != name) { jsWebIllegal(name) }
+      get(t as JsEvent)
+    })
+  }
+  p.defineOwn(jsSymToStringTag, jsDataDesc(name, jsConfigurable))
+  return p
+}
+
+fun jsInitNumber(o : JsObject, key : string, otherwise : float) : float {
+  val v = o.getProp(key, o)
+  return v === jsUndefined ? otherwise : jsToFloat(jsToNumber(v))
+}
+
+fun jsInitString(o : JsObject, key : string, otherwise : string) : string {
+  val v = o.getProp(key, o)
+  return v === jsUndefined ? otherwise : jsToString(v)
+}
+
+fun jsInstallWindowEvents(r : JsRealm) {
+  jsErrorEventProto = jsEventClass(r, "ErrorEvent", { p -> JsErrorEvent(p) }, { e, o ->
+    val x = e as JsErrorEvent
+    x.message = jsInitString(o, "message", "")
+    x.filename = jsInitString(o, "filename", "")
+    x.lineno = jsInitNumber(o, "lineno", 0.0).toInt()
+    x.colno = jsInitNumber(o, "colno", 0.0).toInt()
+    val er = o.getProp("error", o)
+    x.error = er === jsUndefined ? jsUndefined : er
+  }, {"message": { e -> (e as JsErrorEvent).message }, "filename": { e -> (e as JsErrorEvent).filename },
+      "lineno": { e -> (e as JsErrorEvent).lineno }, "colno": { e -> (e as JsErrorEvent).colno }, "error": { e -> (e as JsErrorEvent).error }})
+  jsRejectionEventProto = jsEventClass(r, "PromiseRejectionEvent", { p -> JsPromiseRejectionEvent(p) }, { e, o ->
+    val x = e as JsPromiseRejectionEvent
+    x.promise = o.getProp("promise", o)
+    x.reason = o.getProp("reason", o)
+  }, {"promise": { e -> (e as JsPromiseRejectionEvent).promise }, "reason": { e -> (e as JsPromiseRejectionEvent).reason }})
+  jsProgressEventProto = jsEventClass(r, "ProgressEvent", { p -> JsProgressEvent(p) }, { e, o ->
+    val x = e as JsProgressEvent
+    x.lengthComputable = jsTruthy(o.getProp("lengthComputable", o))
+    x.loaded = jsInitNumber(o, "loaded", 0.0)
+    x.total = jsInitNumber(o, "total", 0.0)
+  }, {"lengthComputable": { e -> (e as JsProgressEvent).lengthComputable }, "loaded": { e -> jsNum((e as JsProgressEvent).loaded) },
+      "total": { e -> jsNum((e as JsProgressEvent).total) }})
+  jsHashChangeEventProto = jsEventClass(r, "HashChangeEvent", { p -> JsHashChangeEvent(p) }, { e, o ->
+    val x = e as JsHashChangeEvent
+    x.oldURL = jsInitString(o, "oldURL", "")
+    x.newURL = jsInitString(o, "newURL", "")
+  }, {"oldURL": { e -> (e as JsHashChangeEvent).oldURL }, "newURL": { e -> (e as JsHashChangeEvent).newURL }})
+  jsPopStateEventProto = jsEventClass(r, "PopStateEvent", { p -> JsPopStateEvent(p) }, { e, o ->
+    val s = o.getProp("state", o)
+    (e as JsPopStateEvent).state = s === jsUndefined ? null : s
+  }, {"state": { e -> (e as JsPopStateEvent).state }})
+  jsMessageEventProto = jsEventClass(r, "MessageEvent", { p -> JsMessageEvent(p) }, { e, o ->
+    val x = e as JsMessageEvent
+    val d = o.getProp("data", o)
+    x.data = d === jsUndefined ? null : d
+    x.origin = jsInitString(o, "origin", "")
+    x.lastEventId = jsInitString(o, "lastEventId", "")
+    val s = o.getProp("source", o)
+    x.source = s === jsUndefined ? null : s
+  }, {"data": { e -> (e as JsMessageEvent).data }, "origin": { e -> (e as JsMessageEvent).origin },
+      "lastEventId": { e -> (e as JsMessageEvent).lastEventId }, "source": { e -> (e as JsMessageEvent).source },
+      "ports": { e -> jsNewArray([]) }})
+}
+
+fun jsProgress(type : string, loaded : float, total : float, computable : bool) : JsProgressEvent {
+  val e = JsProgressEvent(jsProgressEventProto)
+  e.type = type
+  e.isTrusted = true
+  e.timeStamp = jsPerformanceNow()
+  e.loaded = loaded
+  e.total = total
+  e.lengthComputable = computable
+  return e
+}
+
+// The window's own event, fired now: load, resize and the rest.
+fun jsFireWindow(type : string, cancelable : bool = false) : bool {
+  val t = jsGlobalTarget
+  if (t === null) { return true }
+  return jsDispatch(t!!, jsNewEvent(type, false, cancelable))
+}
+
+// The event handler attributes a window has (GlobalEventHandlers and WindowEventHandlers).
+val jsWindowHandlers : List<string> = ["abort", "afterprint", "beforeprint", "beforeunload", "blur", "change", "click", "close",
+  "contextmenu", "dblclick", "error", "focus", "hashchange", "input", "keydown", "keypress", "keyup", "languagechange", "load",
+  "message", "messageerror", "mousedown", "mouseenter", "mouseleave", "mousemove", "mouseout", "mouseover", "mouseup", "offline",
+  "online", "pagehide", "pageshow", "pointerdown", "pointermove", "pointerup", "pointercancel", "popstate", "rejectionhandled",
+  "resize", "scroll", "storage", "submit", "touchstart", "touchmove", "touchend", "touchcancel", "unhandledrejection", "unload",
+  "wheel", "animationend", "transitionend", "visibilitychange"]
+
+// ---- Storage ----
+
+// localStorage and sessionStorage: their items its named properties (storage.key = "v" sets
+// one), as WebIDL's legacy platform objects have them, an item hidden where its name is one of
+// the prototypes' (getItem). A change is the host's to keep, once the task that made it ends.
+class JsStorage(proto : JsObject?, val kind : string) : JsObject(proto) {
+  val items : Map<string, string> = {:}
+  var used = 0
+  var flushing = false
+
+  init {
+    plainOwn = false
+    plainNamed = false
+  }
+
+  override view fun className() : string => "Storage"
+
+  fun named(key : any) : bool => key is string and (key as string) in items.keys and !(proto !== null and proto!!.hasProp(key))
+
+  fun setItem(key : string, value : string) {
+    val old : string? = key in items.keys ? items[key] : null
+    val grown = used - (old === null ? 0 : key.size + old!!.size) + key.size + value.size
+    if (grown > 5_000_000) {
+      jsThrowDom("Failed to execute 'setItem' on 'Storage': Setting the value of '" + key + "' exceeded the quota.", "QuotaExceededError")
+    }
+    if (old == value) { return }
+    items[key] = value
+    used = grown
+    changed()
+  }
+
+  fun removeItem(key : string) {
+    val old : string? = key in items.keys ? items[key] : null
+    if (old === null) { return }
+    items.remove(key)
+    used -= key.size + old!!.size
+    changed()
+  }
+
+  fun clearItems() {
+    if (items.isEmpty()) { return }
+    items.clear()
+    used = 0
+    changed()
+  }
+
+  fun load(list : view List<string>) {
+    var i = 0
+    while (i + 1 < list.size) {
+      items[list[i]] = list[i + 1]
+      used += list[i].size + list[i + 1].size
+      i += 2
+    }
+  }
+
+  fun changed() {
+    if (flushing) { return }
+    flushing = true
+    val me = this
+    EventLoop.post { me.flush() }
+  }
+
+  fun flush() {
+    flushing = false
+    val f = jsHostFn("store")
+    if (f === null) { return }
+    val list : List<string> = []
+    for (k, v) in items {
+      list.add(k)
+      list.add(v)
+    }
+    (f as (string, List<string>) -> unit)(kind, list)
+  }
+
+  override fun getOwn(key : any) : JsDesc? {
+    if (named(key)) { return jsDataDesc(items[key as string], jsWritable | jsEnumerable | jsConfigurable) }
+    return super.getOwn(key)
+  }
+
+  override fun getProp(key : any, receiver : any?) : any? {
+    if (named(key)) { return items[key as string] }
+    return super.getProp(key, receiver)
+  }
+
+  override fun setProp(key : any, value : any?, receiver : any?) : bool {
+    if (key is string and receiver === this and super.getOwn(key) === null) {
+      setItem(key as string, jsToString(value))
+      return true
+    }
+    return super.setProp(key, value, receiver)
+  }
+
+  override fun defineOwn(key : any, d : JsDesc) : bool {
+    if (key is string and super.getOwn(key) === null) {
+      if (d.isAccessor()) { return false }
+      setItem(key as string, jsToString(d.hasValue ? d.value : jsUndefined))
+      return true
+    }
+    return super.defineOwn(key, d)
+  }
+
+  override fun deleteOwn(key : any) : bool {
+    if (named(key)) {
+      removeItem(key as string)
+      return true
+    }
+    return super.deleteOwn(key)
+  }
+
+  override fun hasOwn(key : any) : bool => named(key) or super.hasOwn(key)
+
+  override fun ownKeys() : List<any> {
+    val keys : List<any> = []
+    for k in items.keys { keys.add(k) }
+    for k in super.ownKeys() { keys.add(k) }
+    return keys
+  }
+}
+
+fun jsInstallStorage(r : JsRealm, local : view List<string>, session : view List<string>) : List<JsStorage> {
+  val sp = JsObject(r.objectProto)
+  jsWebConstructor(r, "Storage", 0, sp, { t, a, n -> jsWebThrow(jsRealm.typeErrorProto, "Illegal constructor", "ERR_ILLEGAL_CONSTRUCTOR") })
+  val me = { t : any? -> t is JsStorage ? t as JsStorage : jsWebIllegal("Storage") }
+  jsWebGetter(sp, "length", { t, a, n -> me(t).items.size })
+  jsWebMethod(sp, "key", 1, { t, a, n ->
+    val s = me(t)
+    if (a.isEmpty()) { jsWebMissing("index") }
+    val i = jsToFloat(jsToNumber(jsArg(a, 0)))
+    if (i.isNaN() or i < 0.0 or i >= s.items.size.toFloat()) { return@jsWebMethod null }
+    var k = 0
+    var found : string? = null
+    for key in s.items.keys {
+      if (k == i.floor().toInt()) {
+        found = key
+        break
+      }
+      k += 1
+    }
+    found
+  })
+  jsWebMethod(sp, "getItem", 1, { t, a, n ->
+    val s = me(t)
+    if (a.isEmpty()) { jsWebMissing("key") }
+    val k = jsToString(jsArg(a, 0))
+    k in s.items.keys ? s.items[k] : null
+  })
+  jsWebMethod(sp, "setItem", 2, { t, a, n ->
+    val s = me(t)
+    if (a.size < 2) { jsWebMissing2("key", "value") }
+    s.setItem(jsToString(jsArg(a, 0)), jsToString(jsArg(a, 1)))
+    jsUndefined
+  })
+  jsWebMethod(sp, "removeItem", 1, { t, a, n ->
+    val s = me(t)
+    if (a.isEmpty()) { jsWebMissing("key") }
+    s.removeItem(jsToString(jsArg(a, 0)))
+    jsUndefined
+  })
+  jsWebMethod(sp, "clear", 0, { t, a, n ->
+    me(t).clearItems()
+    jsUndefined
+  })
+  sp.defineOwn(jsSymToStringTag, jsDataDesc("Storage", jsConfigurable))
+  val l = JsStorage(sp, "local")
+  l.load(local)
+  val s = JsStorage(sp, "session")
+  s.load(session)
+  r.global.defineOwn("localStorage", jsDataDesc(l, jsEnumerable | jsConfigurable))
+  r.global.defineOwn("sessionStorage", jsDataDesc(s, jsEnumerable | jsConfigurable))
+  return [l, s]
+}
+
+// ---- The network ----
+
+// A response the host gave: [status, statusText, url, headers (names and values in turn), body]
+// or [the network error's reason].
+class JsPageResponse(val status : int, val statusText : string, val url : string, val headers : List<string>, val body : Bytes)
+
+var jsPageRequests = 0
+val jsPagePending : Map<int, (JsPageResponse?, string?) -> unit> = {:}
+
+fun jsPageResponseOf(list : view List<any?>) : JsPageResponse? {
+  if (list.size < 5) { return null }
+  return JsPageResponse(list[0] as int, list[1] as string, list[2] as string, (list[3] as List<string>).toList(), list[4] as Bytes)
+}
+
+// A request sent through the host, which keeps to a browser's rules of origin; `done` called with
+// the response or the network error's reason, later (or at once where `sync`).
+fun jsPageNetwork(method : string, url : string, headers : view List<string>, body : Bytes?, sync : bool, done : (JsPageResponse?, string?) -> unit) {
+  val f = jsHostFn("fetch")
+  if (f === null) {
+    done(null, "the page's host gives no network")
+    return
+  }
+  jsPageRequests += 1
+  val id = jsPageRequests
+  val send = f as (int, string, string, List<string>, Bytes?, bool) -> List<any?>?
+  if (!sync) { jsPagePending[id] = done }
+  val back = send(id, method, url, headers.toList(), body, sync)
+  if (sync) {
+    val got = back === null ? null : jsPageResponseOf(back!!)
+    done(got, got === null ? (back === null or back!!.isEmpty() ? "no response" : back!![0] as string) : null)
+  }
+}
+
+// The host's answer to a request that was not sync.
+fun jsPageDelivered(id : int, list : view List<any?>) {
+  if (!(id in jsPagePending.keys)) { return }
+  val done = jsPagePending[id]
+  if (done === null) { return }
+  jsPagePending.remove(id)
+  val got = jsPageResponseOf(list)
+  done!!(got, got === null ? (list.isEmpty() ? "no response" : list[0] as string) : null)
+}
+
+// fetch's way out in a page: the host's.
+fun jsPageFetch(request : JsRequest, settle : (bool, any?) -> unit) {
+  val headers : List<string> = []
+  for p in request.headers.list {
+    headers.add(p.name)
+    headers.add(p.value)
+  }
+  val asked = request.url
+  val manual = request.redirect
+  jsPageNetwork(request.method, request.url, headers, request.body, false, { got, error ->
+    if (got === null) {
+      settle(true, jsFetchFailed(error ?: "network error"))
+    } else if (manual == "error" and jsRedirectStatus(got!!.status)) {
+      settle(true, jsFetchFailed("unexpected redirect"))
+    } else {
+      val r = JsResponse(jsResponseProto!!)
+      // "cors" where what answered is another origin's (the host checked it allowed this page).
+      r.type = jsUrlParse(got!!.url, null, null, -1)?.origin() != jsPageOrigin ? "cors" : "basic"
+      r.status = got!!.status
+      r.statusText = got!!.statusText
+      r.url = got!!.url
+      r.redirected = got!!.url != asked
+      var i = 0
+      while (i + 1 < got!!.headers.size) {
+        r.headers.append(got!!.headers[i].lower(), got!!.headers[i + 1])
+        i += 2
+      }
+      r.headers.guard = "immutable"
+      r.body = got!!.body
+      settle(false, r)
+    }
+  })
+}
+
+// ---- XMLHttpRequest ----
+
+val jsForbiddenRequestHeaders = ["accept-charset", "accept-encoding", "access-control-request-headers", "access-control-request-method",
+  "connection", "content-length", "cookie", "cookie2", "date", "dnt", "expect", "host", "keep-alive", "origin", "referer", "te",
+  "trailer", "transfer-encoding", "upgrade", "via"]
+
+class JsXhr(proto : JsObject?, val upload : JsEventTarget) : JsEventTarget(proto) {
+  var state = 0
+  var method = "GET"
+  var url = ""
+  var async = true
+  var sent = false
+  var requestHeaders : List<JsHeaderPair> = []
+  var timeout = 0
+  var withCredentials = false
+  var responseType = ""
+  var status = 0
+  var statusText = ""
+  var responseUrl = ""
+  var responseHeaders : List<string> = []
+  var body : Bytes? = null
+  var mimeOverride : string? = null
+  var generation = 0
+  var jsonDone = false
+  var json : any? = null
+
+  override view fun className() : string => "XMLHttpRequest"
+
+  fun ready(s : int) {
+    state = s
+    jsDispatch(this, jsNewEvent("readystatechange"))
+  }
+
+  fun progress(type : string, onUpload : bool = false) {
+    val n = body === null ? 0.0 : body!!.size.toFloat()
+    jsDispatch(onUpload ? upload : this, jsProgress(type, n, n, n > 0.0))
+  }
+
+  fun reset() {
+    status = 0
+    statusText = ""
+    responseUrl = ""
+    responseHeaders = []
+    body = null
+    jsonDone = false
+    json = null
+  }
+
+  // The request ended without a response: a network error, a timeout or an abort.
+  fun failed(type : string, hadUpload : bool) {
+    reset()
+    sent = false
+    ready(4)
+    if (hadUpload) {
+      jsDispatch(upload, jsProgress(type, 0.0, 0.0, false))
+      jsDispatch(upload, jsProgress("loadend", 0.0, 0.0, false))
+    }
+    jsDispatch(this, jsProgress(type, 0.0, 0.0, false))
+    jsDispatch(this, jsProgress("loadend", 0.0, 0.0, false))
+  }
+
+  fun received(got : JsPageResponse, hadUpload : bool) {
+    status = got.status
+    statusText = got.statusText
+    responseUrl = got.url
+    responseHeaders = got.headers
+    sent = false
+    if (hadUpload) {
+      jsDispatch(upload, jsProgress("progress", 0.0, 0.0, false))
+      jsDispatch(upload, jsProgress("load", 0.0, 0.0, false))
+      jsDispatch(upload, jsProgress("loadend", 0.0, 0.0, false))
+    }
+    if (async) {
+      ready(2)
+      body = got.body
+      ready(3)
+      progress("progress")
+    }
+    body = got.body
+    ready(4)
+    progress("load")
+    progress("loadend")
+  }
+
+  fun header(name : string) : string? {
+    val want = name.lower()
+    var found : string? = null
+    var i = 0
+    while (i + 1 < responseHeaders.size) {
+      val k = responseHeaders[i].lower()
+      if (k == want and k != "set-cookie" and k != "set-cookie2") {
+        found = found === null ? responseHeaders[i + 1] : found!! + ", " + responseHeaders[i + 1]
+      }
+      i += 2
+    }
+    return found
+  }
+
+  // The body as text: in the charset its MIME type (or overrideMimeType's) names, else UTF-8.
+  fun text() : string {
+    val b = body
+    if (b === null) { return "" }
+    var encoding = "utf-8"
+    val mime = mimeOverride ?: header("content-type")
+    if (mime !== null) {
+      for part in mime!!.split(";") {
+        val p = part.trim()
+        if (p.lower().startsWith("charset=")) {
+          val e = jsWebEncodingOf(p[8..].replace("\"", ""))
+          if (e !== null) { encoding = e!! }
+        }
+      }
+    }
+    if (encoding == "utf-8") { return jsWebUtf8Text(b!!, 0, b!!.size) }
+    return JsTextDecoder(null, encoding, false, false).decode(b!!, 0, b!!.size, false)
+  }
+}
+
+fun jsXhrState(what : string) : nothing {
+  jsThrowDom("Failed to execute '" + what + "' on 'XMLHttpRequest': The object's state must be OPENED.", "InvalidStateError")
+}
+
+fun jsInstallXhr(r : JsRealm) {
+  val ctorOf = { name : string -> r.global.getProp(name, r.global) as JsObject }
+  val tp = JsObject(jsEventTargetProto)
+  val tctor = jsWebConstructor(r, "XMLHttpRequestEventTarget", 0, tp, { t, a, n -> jsWebThrow(jsRealm.typeErrorProto, "Illegal constructor", "ERR_ILLEGAL_CONSTRUCTOR") })
+  tctor.setProto(ctorOf("EventTarget"))
+  for h in ["loadstart", "progress", "abort", "error", "load", "timeout", "loadend"] {
+    jsEventHandlerAttribute(tp, "on" + h, h, { t -> t is JsEventTarget ? t as JsEventTarget : jsWebIllegal("XMLHttpRequestEventTarget") })
+  }
+  tp.defineOwn(jsSymToStringTag, jsDataDesc("XMLHttpRequestEventTarget", jsConfigurable))
+  val up = JsObject(tp)
+  val uctor = jsWebConstructor(r, "XMLHttpRequestUpload", 0, up, { t, a, n -> jsWebThrow(jsRealm.typeErrorProto, "Illegal constructor", "ERR_ILLEGAL_CONSTRUCTOR") })
+  uctor.setProto(tctor)
+  up.defineOwn(jsSymToStringTag, jsDataDesc("XMLHttpRequestUpload", jsConfigurable))
+
+  val xp = JsObject(tp)
+  val xctor = jsWebConstructor(r, "XMLHttpRequest", 0, xp, { t, a, n ->
+    if (n === jsUndefined) { jsThrowType("Failed to construct 'XMLHttpRequest': Please use the 'new' operator, this DOM object constructor cannot be called as a function.") }
+    JsXhr(jsProtoFrom(n, xp), JsEventTarget(up))
+  })
+  xctor.setProto(tctor)
+  val states = ["UNSENT", "OPENED", "HEADERS_RECEIVED", "LOADING", "DONE"]
+  for i in 0..<states.size {
+    xctor.defineOwn(states[i], jsDataDesc(i, jsEnumerable))
+    xp.defineOwn(states[i], jsDataDesc(i, jsEnumerable))
+  }
+  val me = { t : any? -> t is JsXhr ? t as JsXhr : jsWebIllegal("XMLHttpRequest") }
+  jsEventHandlerAttribute(xp, "onreadystatechange", "readystatechange", { t -> me(t) })
+  jsWebGetter(xp, "readyState", { t, a, n -> me(t).state })
+  jsWebGetter(xp, "status", { t, a, n -> me(t).status })
+  jsWebGetter(xp, "statusText", { t, a, n -> me(t).statusText })
+  jsWebGetter(xp, "responseURL", { t, a, n -> me(t).responseUrl })
+  jsWebGetter(xp, "upload", { t, a, n -> me(t).upload })
+  jsWebGetter(xp, "timeout", { t, a, n -> me(t).timeout }, { t, a, n ->
+    val x = me(t)
+    if (!x.async and x.state != 0) { jsThrowDom("Failed to set the 'timeout' property on 'XMLHttpRequest': Timeouts cannot be set for synchronous requests made from a document.", "InvalidAccessError") }
+    x.timeout = jsToFloat(jsToNumber(jsArg(a, 0))).toInt()
+    jsUndefined
+  })
+  jsWebGetter(xp, "withCredentials", { t, a, n -> me(t).withCredentials }, { t, a, n ->
+    val x = me(t)
+    if (x.state > 1 or x.sent) { jsThrowDom("Failed to set the 'withCredentials' property on 'XMLHttpRequest': The value may only be set if the object's state is UNSENT or OPENED.", "InvalidStateError") }
+    x.withCredentials = jsTruthy(jsArg(a, 0))
+    jsUndefined
+  })
+  jsWebGetter(xp, "responseType", { t, a, n -> me(t).responseType }, { t, a, n ->
+    val x = me(t)
+    val v = jsToString(jsArg(a, 0))
+    if (v in ["", "text", "json", "arraybuffer", "blob", "document"]) {
+      if (x.state >= 3) { jsThrowDom("Failed to set the 'responseType' property on 'XMLHttpRequest': The response type cannot be set if the object's state is LOADING or DONE.", "InvalidStateError") }
+      x.responseType = v
+    }
+    jsUndefined
+  })
+  jsWebGetter(xp, "responseText", { t, a, n ->
+    val x = me(t)
+    if (x.responseType != "" and x.responseType != "text") {
+      jsThrowDom("Failed to read the 'responseText' property from 'XMLHttpRequest': The value is only accessible if the object's 'responseType' is '' or 'text' (was '" + x.responseType + "').", "InvalidStateError")
+    }
+    x.state < 3 ? "" : x.text()
+  })
+  jsWebGetter(xp, "response", { t, a, n ->
+    val x = me(t)
+    if (x.responseType == "" or x.responseType == "text") {
+      x.state < 3 ? "" : x.text()
+    } else if (x.state != 4 or x.body === null) {
+      null
+    } else if (x.responseType == "json") {
+      if (!x.jsonDone) {
+        x.jsonDone = true
+        try {
+          x.json = jsParseJson(x.text()).value
+        } catch (e : Throwable) {
+          x.json = null
+        }
+      }
+      x.json
+    } else if (x.responseType == "arraybuffer") {
+      val b = x.body!!
+      val copy = Bytes(b.size)
+      for i in 0..<b.size { copy[i] = b[i] }
+      JsArrayBuffer(jsRealm.arrayBufferProto, copy, -1, false)
+    } else {
+      // (No Blob or document in Lykos yet.)
+      null
+    }
+  })
+  jsWebGetter(xp, "responseXML", { t, a, n ->
+    me(t)
+    null
+  })
+  jsWebMethod(xp, "open", 2, { t, a, n ->
+    val x = me(t)
+    if (a.size < 2) { jsThrowType("Failed to execute 'open' on 'XMLHttpRequest': 2 arguments required, but only " + a.size.toString() + " present.") }
+    val m = jsToString(jsArg(a, 0))
+    var ok = m.size > 0
+    for c in m {
+      if (!jsTokenChar(c)) { ok = false }
+    }
+    if (!ok) { jsThrowDom("Failed to execute 'open' on 'XMLHttpRequest': '" + m + "' is not a valid HTTP method.", "SyntaxError") }
+    val upper = m.upper()
+    if (upper in jsForbiddenMethods) { jsThrowDom("Failed to execute 'open' on 'XMLHttpRequest': '" + m + "' HTTP method is unsupported.", "SecurityError") }
+    val u = jsPageResolve(jsArg(a, 1), "open' on 'XMLHttpRequest")
+    val async = a.size < 3 or jsTruthy(jsArg(a, 2))
+    x.generation += 1
+    x.method = upper in ["DELETE", "GET", "HEAD", "OPTIONS", "POST", "PUT", "PATCH"] ? upper : m
+    x.url = u.href()
+    x.async = async
+    x.sent = false
+    x.requestHeaders = []
+    x.reset()
+    if (x.state != 1) { x.ready(1) }
+    jsUndefined
+  })
+  jsWebMethod(xp, "setRequestHeader", 2, { t, a, n ->
+    val x = me(t)
+    if (a.size < 2) { jsThrowType("Failed to execute 'setRequestHeader' on 'XMLHttpRequest': 2 arguments required, but only " + a.size.toString() + " present.") }
+    if (x.state != 1 or x.sent) { jsXhrState("setRequestHeader") }
+    val name = jsHeaderName(jsByteString(jsArg(a, 0)), "XMLHttpRequest.setRequestHeader")
+    val value = jsHeaderValue(jsByteString(jsArg(a, 1)), "XMLHttpRequest.setRequestHeader")
+    val low = name.lower()
+    if (low in jsForbiddenRequestHeaders or low.startsWith("proxy-") or low.startsWith("sec-")) { return@jsWebMethod jsUndefined }
+    for p in x.requestHeaders {
+      if (p.name.lower() == low) {
+        p.value = p.value + ", " + value
+        return@jsWebMethod jsUndefined
+      }
+    }
+    x.requestHeaders.add(JsHeaderPair(name, value))
+    jsUndefined
+  })
+  jsWebMethod(xp, "getResponseHeader", 1, { t, a, n ->
+    val x = me(t)
+    if (a.isEmpty()) { jsWebMissing("name") }
+    x.state < 2 ? null : x.header(jsByteString(jsArg(a, 0)))
+  })
+  jsWebMethod(xp, "getAllResponseHeaders", 0, { t, a, n ->
+    val x = me(t)
+    if (x.state < 2) { return@jsWebMethod "" }
+    val names : List<string> = []
+    var i = 0
+    while (i + 1 < x.responseHeaders.size) {
+      val k = x.responseHeaders[i].lower()
+      if (!(k in names) and k != "set-cookie" and k != "set-cookie2") { names.add(k) }
+      i += 2
+    }
+    names.sort()
+    val sb = StringBuilder()
+    for k in names { sb.append(k).append(": ").append(x.header(k)!!).append("\r\n") }
+    sb.toString()
+  })
+  jsWebMethod(xp, "overrideMimeType", 1, { t, a, n ->
+    val x = me(t)
+    if (x.state >= 3) { jsThrowDom("Failed to execute 'overrideMimeType' on 'XMLHttpRequest': MimeType cannot be overridden when the state is LOADING or DONE.", "InvalidStateError") }
+    x.mimeOverride = jsToString(jsArg(a, 0))
+    jsUndefined
+  })
+  jsWebMethod(xp, "send", 0, { t, a, n ->
+    val x = me(t)
+    if (x.state != 1 or x.sent) { jsXhrState("send") }
+    var body : Bytes? = null
+    val given = jsArg(a, 0)
+    if (x.method != "GET" and x.method != "HEAD" and given !== jsUndefined and given !== null) {
+      val b = jsExtractBody(given)
+      body = b.bytes
+      if (b.type !== null and !x.requestHeaders.any { it.name.lower() == "content-type" }) {
+        x.requestHeaders.add(JsHeaderPair("Content-Type", given is string ? "text/plain;charset=UTF-8" : b.type!!))
+      }
+    }
+    val headers : List<string> = []
+    for p in x.requestHeaders {
+      headers.add(p.name)
+      headers.add(p.value)
+    }
+    val hadUpload = body !== null and x.async
+    x.sent = true
+    val generation = x.generation
+    if (!x.async) {
+      var failure : string? = null
+      jsPageNetwork(x.method, x.url, headers, body, true, { got, error ->
+        if (got === null) {
+          failure = error ?: "network error"
+        } else {
+          x.received(got!!, false)
+        }
+      })
+      if (failure !== null) {
+        x.failed("error", false)
+        jsThrowDom("Failed to execute 'send' on 'XMLHttpRequest': Failed to load '" + x.url + "'.", "NetworkError")
+      }
+      return@jsWebMethod jsUndefined
+    }
+    jsDispatch(x, jsProgress("loadstart", 0.0, 0.0, false))
+    if (hadUpload) { jsDispatch(x.upload, jsProgress("loadstart", 0.0, 0.0, false)) }
+    if (x.timeout > 0) {
+      EventLoop.after(x.timeout.milliseconds) {
+        if (x.sent and x.generation == generation) {
+          x.generation += 1
+          try {
+            x.failed("timeout", hadUpload)
+          } catch (e : Throwable) {
+            jsReportUncaught(jsCaught(e))
+          }
+        }
+      }
+    }
+    jsPageNetwork(x.method, x.url, headers, body, false, { got, error ->
+      if (x.sent and x.generation == generation) {
+        if (got === null) { x.failed("error", hadUpload) } else { x.received(got!!, hadUpload) }
+      }
+    })
+    jsUndefined
+  })
+  jsWebMethod(xp, "abort", 0, { t, a, n ->
+    val x = me(t)
+    x.generation += 1
+    if (x.sent and x.state >= 1 and x.state <= 3) {
+      x.failed("abort", false)
+    }
+    if (x.state == 4) {
+      x.state = 0
+      x.reset()
+    }
+    jsUndefined
+  })
+  xp.defineOwn(jsSymToStringTag, jsDataDesc("XMLHttpRequest", jsConfigurable))
+}
+
+// ---- Frames ----
+
+class JsFrameCallback(val id : int, val callback : any?) {
+  var cancelled = false
+}
+
+var jsFrameCallbacks : List<JsFrameCallback> = []
+var jsFrameCount = 0
+
+// A frame the host shows: each callback asked for before it, called with its time.
+fun jsPageFrame(time : float) {
+  val now = jsFrameCallbacks
+  jsFrameCallbacks = []
+  for c in now {
+    if (c.cancelled) { continue }
+    try {
+      jsCall(c.callback, jsUndefined, [jsNum(time)])
+    } catch (t : Throwable) {
+      jsPageReportError(jsCaught(t))
+    }
+  }
+}
+
+// ---- Media queries ----
+
+class JsMediaQueryList(proto : JsObject?, val media : string) : JsEventTarget(proto) {
+  var matches = false
+  override view fun className() : string => "MediaQueryList"
+}
+
+val jsMediaLists : List<JsMediaQueryList> = []
+
+fun jsMediaMatches(q : string) : bool {
+  val f = jsHostFn("matches")
+  return f !== null and (f as (string) -> bool)(q)
+}
+
+// The host's view changed: each list asked again, a change event where it changed.
+fun jsPageMediaChanged() {
+  for m in jsMediaLists.toList() {
+    val now = jsMediaMatches(m.media)
+    if (now != m.matches) {
+      m.matches = now
+      val e = jsNewEvent("change")
+      e.handlerArgs = null
+      jsDispatch(m, e)
+    }
+  }
+}
+
+// ---- The view ----
+
+// The view's size and the screen's: innerWidth, innerHeight, devicePixelRatio, screen width and height.
+var jsViewport : List<float> = [1280.0, 720.0, 1.0, 1920.0, 1080.0]
+
+fun jsPageResize(w : float, h : float, scale : float) {
+  jsViewport[0] = w
+  jsViewport[1] = h
+  jsViewport[2] = scale
+  jsFireWindow("resize")
+  jsPageMediaChanged()
+}
+
+// ---- History ----
+
+class JsHistoryEntry(var url : JsUrlRecord, var state : any?)
+
+class JsHistory(proto : JsObject?) : JsObject(proto) {
+  val entries : List<JsHistoryEntry> = []
+  var index = 0
+  var scrollRestoration = "auto"
+  override view fun className() : string => "History"
+}
+
+fun jsInstallHistory(r : JsRealm) : JsHistory {
+  val hp = JsObject(r.objectProto)
+  jsWebConstructor(r, "History", 0, hp, { t, a, n -> jsWebThrow(jsRealm.typeErrorProto, "Illegal constructor", "ERR_ILLEGAL_CONSTRUCTOR") })
+  val me = { t : any? -> t is JsHistory ? t as JsHistory : jsWebIllegal("History") }
+  jsWebGetter(hp, "length", { t, a, n -> me(t).entries.size })
+  jsWebGetter(hp, "state", { t, a, n ->
+    val h = me(t)
+    h.entries[h.index].state
+  })
+  jsWebGetter(hp, "scrollRestoration", { t, a, n -> me(t).scrollRestoration }, { t, a, n ->
+    val v = jsToString(jsArg(a, 0))
+    if (v == "auto" or v == "manual") { me(t).scrollRestoration = v }
+    jsUndefined
+  })
+  val change = { h : JsHistory, a : List<any?>, push : bool, what : string ->
+    val state = jsClone(jsArg(a, 0), {:})
+    var u = jsPageUrl.copy()
+    val given = jsArg(a, 2)
+    if (given !== jsUndefined and given !== null) {
+      u = jsPageResolve(given, what + "' on 'History")
+      if (u.origin() != jsPageUrl.origin()) {
+        jsThrowDom("Failed to execute '" + what + "' on 'History': A history state object with URL '" + u.href() +
+                   "' cannot be created in a document with origin '" + jsPageOrigin + "' and URL '" + jsPageUrl.href() + "'.", "SecurityError")
+      }
+    }
+    if (push) {
+      while (h.entries.size > h.index + 1) { h.entries.removeAt(h.entries.size - 1) }
+      h.entries.add(JsHistoryEntry(u, state))
+      h.index += 1
+    } else {
+      h.entries[h.index] = JsHistoryEntry(u, state)
+    }
+    jsPageMoved(u)
+  }
+  jsWebMethod(hp, "pushState", 2, { t, a, n ->
+    change(me(t), a, true, "pushState")
+    jsUndefined
+  })
+  jsWebMethod(hp, "replaceState", 2, { t, a, n ->
+    change(me(t), a, false, "replaceState")
+    jsUndefined
+  })
+  val go = { h : JsHistory, by : int ->
+    val to = h.index + by
+    if (by != 0 and to >= 0 and to < h.entries.size) {
+      EventLoop.post {
+        try {
+          val from = h.entries[h.index].url
+          h.index = to
+          val entry = h.entries[to]
+          val hashOnly = from.href(true) == entry.url.href(true)
+          val old = jsPageUrl.href()
+          jsPageMoved(entry.url)
+          val e = JsPopStateEvent(jsPopStateEventProto)
+          e.type = "popstate"
+          e.isTrusted = true
+          e.state = entry.state
+          jsDispatch(jsGlobalTarget!!, e)
+          if (hashOnly and from.fragment != entry.url.fragment) { jsFireHashChange(old, jsPageUrl.href()) }
+        } catch (x : Throwable) {
+          jsPageReportError(jsCaught(x))
+        }
+      }
+    } else if (by != 0) {
+      val f = jsHostFn("history")
+      if (f !== null) { (f as (int) -> unit)(to < 0 ? to : to - h.entries.size + 1) }
+    }
+  }
+  jsWebMethod(hp, "go", 0, { t, a, n ->
+    val d = jsArg(a, 0)
+    go(me(t), d === jsUndefined ? 0 : jsToFloat(jsToNumber(d)).toInt())
+    jsUndefined
+  })
+  jsWebMethod(hp, "back", 0, { t, a, n ->
+    go(me(t), -1)
+    jsUndefined
+  })
+  jsWebMethod(hp, "forward", 0, { t, a, n ->
+    go(me(t), 1)
+    jsUndefined
+  })
+  hp.defineOwn(jsSymToStringTag, jsDataDesc("History", jsConfigurable))
+  val h = JsHistory(hp)
+  h.entries.add(JsHistoryEntry(jsPageUrl.copy(), null))
+  return h
+}
+
+fun jsFireHashChange(old : string, now : string) {
+  val e = JsHashChangeEvent(jsHashChangeEventProto)
+  e.type = "hashchange"
+  e.isTrusted = true
+  e.oldURL = old
+  e.newURL = now
+  jsDispatch(jsGlobalTarget!!, e)
+}
+
+// ---- Location ----
+
+class JsLocation(proto : JsObject?) : JsObject(proto) {
+  override view fun className() : string => "Location"
+}
+
+fun jsInstallLocation(r : JsRealm, history : JsHistory) : JsLocation {
+  val lp = JsObject(r.objectProto)
+  jsWebConstructor(r, "Location", 0, lp, { t, a, n -> jsWebThrow(jsRealm.typeErrorProto, "Illegal constructor", "ERR_ILLEGAL_CONSTRUCTOR") })
+  val me = { t : any? -> t is JsLocation ? t as JsLocation : jsWebIllegal("Location") }
+  // A part of the URL set: a navigation to the URL so changed.
+  val part = { key : string, get : (JsUrlRecord) -> string, set : (JsUrlRecord, string) -> unit ->
+    jsWebGetter(lp, key, { t, a, n ->
+      me(t)
+      get(jsPageUrl)
+    }, { t, a, n ->
+      me(t)
+      val u = jsPageUrl.copy()
+      set(u, jsWebUsv(jsArg(a, 0)))
+      jsPageNavigate(u, false)
+      jsUndefined
+    })
+  }
+  jsWebGetter(lp, "href", { t, a, n ->
+    me(t)
+    jsPageUrl.href()
+  }, { t, a, n ->
+    me(t)
+    jsPageNavigate(jsPageResolve(jsArg(a, 0), "href"), false)
+    jsUndefined
+  })
+  jsWebGetter(lp, "origin", { t, a, n ->
+    me(t)
+    jsPageUrl.origin()
+  })
+  part("protocol", { u -> u.scheme + ":" }, { u, v -> jsUrlParse(v + ":", null, u, jsUrlSchemeStart) })
+  part("host", { u -> jsUrlHostText(u) }, { u, v -> jsUrlParse(v, null, u, jsUrlHost) })
+  part("hostname", { u -> u.host ?: "" }, { u, v -> jsUrlParse(v, null, u, jsUrlHostname) })
+  part("port", { u -> u.port === null ? "" : u.port!!.toString() }, { u, v -> if (v == "") { u.port = null } else { jsUrlParse(v, null, u, jsUrlPort) } })
+  part("pathname", { u -> u.pathText() }, { u, v ->
+    u.path = []
+    jsUrlParse(v, null, u, jsUrlPathStart)
+  })
+  part("search", { u -> jsUrlSearchText(u) }, { u, v ->
+    if (v == "") {
+      u.query = null
+    } else {
+      u.query = ""
+      jsUrlParse(v.startsWith("?") ? v[1..] : v, null, u, jsUrlQuery)
+    }
+  })
+  // The fragment changed where the page is: no navigation, a hashchange event.
+  jsWebGetter(lp, "hash", { t, a, n ->
+    me(t)
+    jsUrlHashText(jsPageUrl)
+  }, { t, a, n ->
+    me(t)
+    val v = jsWebUsv(jsArg(a, 0))
+    val u = jsPageUrl.copy()
+    val f = v.startsWith("#") ? v[1..] : v
+    u.fragment = ""
+    jsUrlParse(f, null, u, jsUrlFragment)
+    if (u.fragment != jsPageUrl.fragment) {
+      val old = jsPageUrl.href()
+      while (history.entries.size > history.index + 1) { history.entries.removeAt(history.entries.size - 1) }
+      history.entries.add(JsHistoryEntry(u, null))
+      history.index += 1
+      jsPageMoved(u)
+      val now = u.href()
+      EventLoop.post {
+        try {
+          jsFireHashChange(old, now)
+        } catch (x : Throwable) {
+          jsPageReportError(jsCaught(x))
+        }
+      }
+    }
+    jsUndefined
+  })
+  jsWebMethod(lp, "assign", 1, { t, a, n ->
+    me(t)
+    jsPageNavigate(jsPageResolve(jsArg(a, 0), "assign' on 'Location"), false)
+    jsUndefined
+  })
+  jsWebMethod(lp, "replace", 1, { t, a, n ->
+    me(t)
+    jsPageNavigate(jsPageResolve(jsArg(a, 0), "replace' on 'Location"), true)
+    jsUndefined
+  })
+  jsWebMethod(lp, "reload", 0, { t, a, n ->
+    me(t)
+    jsPageNavigate(jsPageUrl, true)
+    jsUndefined
+  })
+  jsWebMethod(lp, "toString", 0, { t, a, n ->
+    me(t)
+    jsPageUrl.href()
+  })
+  lp.defineOwn(jsSymToStringTag, jsDataDesc("Location", jsConfigurable))
+  return JsLocation(lp)
+}
+
+// ---- The window ----
+
+// The page's window put in place: `url` where it is, `local` and `session` its storages' items
+// (names and values in turn), `view` its size (jsViewport's), what its navigator tells, and the
+// host's functions.
+fun jsWindowStart(url : string, local : view List<string>, session : view List<string>, view : view List<float>,
+                  userAgent : string, languages : view List<string>, host : view Map<string, any?>) {
+  if (jsPageStarted) { return }
+  jsPageStarted = true
+  jsPageHost = host
+  jsWebInstall()
+  jsFetchInstall()
+  val r = jsRealm
+  val g = r.global
+  val u = jsUrlParse(url, null, null, -1) ?: jsUrlParse("about:blank", null, null, -1)!!
+  jsPageSetUrl(u!!)
+  jsPageOrigin = u!!.origin()
+  jsFetchTransport = { request, settle -> jsPageFetch(request, settle) }
+  jsFetchFailedText = "Failed to fetch"  // Chrome's words (its cause, why, is ww's)
+  for i in 0..<view.size {
+    if (i < jsViewport.size) { jsViewport[i] = view[i] }
+  }
+  jsNavigatorUserAgent = userAgent
+  jsNavigatorLanguages = languages.toList()
+
+  // As a browser's: timers' numbers, no Node's setImmediate; errors reported, the page going on.
+  jsTimerNumbers = true
+  g.deleteOwn("setImmediate")
+  g.deleteOwn("clearImmediate")
+  jsUncaughtHook = { v -> jsPageReportError(v) }
+  jsUnhandledHook = { p -> jsPageReportRejection(p) }
+  jsListenerError = { v -> jsPageReportError(v) }
+
+  // The global object the window: Window.prototype, then EventTarget.prototype.
+  val ctorOf = { name : string -> g.getProp(name, g) as JsObject }
+  val wp = JsObject(jsEventTargetProto)
+  val wctor = jsWebConstructor(r, "Window", 0, wp, { t, a, n -> jsWebThrow(jsRealm.typeErrorProto, "Illegal constructor", "ERR_ILLEGAL_CONSTRUCTOR") })
+  wctor.setProto(ctorOf("EventTarget"))
+  wp.defineOwn(jsSymToStringTag, jsDataDesc("Window", jsConfigurable))
+  g.setProto(wp)
+  val target = JsEventTarget(null)
+  target.face = g
+  jsGlobalTarget = target
+  val win = { t : any? -> jsTargetOf(t) }
+  for h in jsWindowHandlers { jsEventHandlerAttribute(wp, "on" + h, h, win) }
+  for name in ["window", "self", "frames", "parent", "top"] {
+    g.defineOwn(name, jsDataDesc(g, name == "window" ? jsEnumerable : jsWritable | jsEnumerable | jsConfigurable))
+  }
+  g.defineOwn("name", jsDataDesc("", jsWritable | jsEnumerable | jsConfigurable))
+  g.defineOwn("closed", jsDataDesc(false, jsWritable | jsEnumerable | jsConfigurable))
+  g.defineOwn("length", jsDataDesc(0, jsWritable | jsEnumerable | jsConfigurable))
+  g.defineOwn("opener", jsDataDesc(null, jsWritable | jsEnumerable | jsConfigurable))
+  g.defineOwn("frameElement", jsDataDesc(null, jsWritable | jsEnumerable | jsConfigurable))
+  g.defineOwn("origin", jsDataDesc(jsPageOrigin, jsWritable | jsEnumerable | jsConfigurable))
+  val secure = u!!.scheme == "https" or u!!.host == "localhost" or u!!.host == "127.0.0.1" or u!!.scheme == "file"
+  g.defineOwn("isSecureContext", jsDataDesc(secure, jsEnumerable | jsConfigurable))
+  g.defineOwn("crossOriginIsolated", jsDataDesc(false, jsEnumerable | jsConfigurable))
+  val viewGetter = { key : string, at : int -> jsWebGetter(wp, key, { t, a, n -> jsNum(jsViewport[at]) }) }
+  viewGetter("innerWidth", 0)
+  viewGetter("innerHeight", 1)
+  viewGetter("outerWidth", 0)
+  viewGetter("outerHeight", 1)
+  viewGetter("devicePixelRatio", 2)
+  for key in ["screenX", "screenY", "screenLeft", "screenTop", "scrollX", "scrollY", "pageXOffset", "pageYOffset"] {
+    jsWebGetter(wp, key, { t, a, n -> 0 })
+  }
+  for key in ["scroll", "scrollTo", "scrollBy", "focus", "blur", "stop"] {
+    jsWebMethod(wp, key, 0, { t, a, n -> jsUndefined })
+  }
+
+  // screen
+  val scp = JsObject(r.objectProto)
+  jsWebConstructor(r, "Screen", 0, scp, { t, a, n -> jsWebThrow(jsRealm.typeErrorProto, "Illegal constructor", "ERR_ILLEGAL_CONSTRUCTOR") })
+  for (key, at) in [Pair("width", 3), Pair("height", 4), Pair("availWidth", 3), Pair("availHeight", 4)] {
+    jsWebGetter(scp, key, { t, a, n -> jsNum(jsViewport[at]) })
+  }
+  jsWebGetter(scp, "colorDepth", { t, a, n -> 24 })
+  jsWebGetter(scp, "pixelDepth", { t, a, n -> 24 })
+  scp.defineOwn(jsSymToStringTag, jsDataDesc("Screen", jsConfigurable))
+  g.defineOwn("screen", jsDataDesc(JsObject(scp), jsWritable | jsEnumerable | jsConfigurable))
+
+  // navigator's members a browser's has beside Node's
+  val np = (g.getProp("navigator", g) as JsObject).proto!!
+  jsWebGetter(np, "onLine", { t, a, n -> true })
+  jsWebGetter(np, "cookieEnabled", { t, a, n -> false })
+  jsWebGetter(np, "vendor", { t, a, n -> "" })
+  jsWebGetter(np, "maxTouchPoints", { t, a, n -> 0 })
+
+  jsInstallWindowEvents(r)
+  val history = jsInstallHistory(r)
+  g.defineOwn("history", jsDataDesc(history, jsEnumerable | jsConfigurable))
+  val location = jsInstallLocation(r, history)
+  g.defineOwn("location", jsDataDesc(location, jsEnumerable))
+  jsInstallStorage(r, local, session)
+  jsInstallXhr(r)
+
+  // requestAnimationFrame and requestIdleCallback
+  jsWebMethod(wp, "requestAnimationFrame", 1, { t, a, n ->
+    val cb = jsArg(a, 0)
+    if (!jsIsCallable(cb)) { jsThrowType("Failed to execute 'requestAnimationFrame' on 'Window': The callback provided as parameter 1 is not a function.") }
+    jsFrameCount += 1
+    jsFrameCallbacks.add(JsFrameCallback(jsFrameCount, cb))
+    jsFrameCount
+  })
+  jsWebMethod(wp, "cancelAnimationFrame", 1, { t, a, n ->
+    val id = jsToFloat(jsToNumber(jsArg(a, 0))).toInt()
+    for c in jsFrameCallbacks {
+      if (c.id == id) { c.cancelled = true }
+    }
+    jsUndefined
+  })
+  val idp = JsObject(r.objectProto)
+  jsWebMethod(idp, "timeRemaining", 0, { t, a, n -> 50 })
+  jsWebGetter(idp, "didTimeout", { t, a, n -> false })
+  jsWebMethod(wp, "requestIdleCallback", 1, { t, a, n ->
+    val cb = jsArg(a, 0)
+    if (!jsIsCallable(cb)) { jsThrowType("Failed to execute 'requestIdleCallback' on 'Window': The callback provided as parameter 1 is not a function.") }
+    val made = jsMakeTimeout([cb, 1, JsObject(idp)], false)
+    made.id
+  })
+  jsWebMethod(wp, "cancelIdleCallback", 1, { t, a, n ->
+    jsClearTimer(jsArg(a, 0))
+    jsUndefined
+  })
+
+  // alert, confirm, prompt, print, open, close: the host's
+  jsWebMethod(wp, "alert", 0, { t, a, n ->
+    val f = jsHostFn("alert")
+    if (f !== null) { (f as (string) -> unit)(a.isEmpty() ? "" : jsToString(jsArg(a, 0))) }
+    jsUndefined
+  })
+  jsWebMethod(wp, "confirm", 0, { t, a, n ->
+    val f = jsHostFn("confirm")
+    f !== null and (f as (string) -> bool)(a.isEmpty() ? "" : jsToString(jsArg(a, 0)))
+  })
+  jsWebMethod(wp, "prompt", 0, { t, a, n ->
+    val f = jsHostFn("prompt")
+    if (f === null) { return@jsWebMethod null }
+    (f as (string, string) -> string?)(a.isEmpty() ? "" : jsToString(jsArg(a, 0)), a.size < 2 ? "" : jsToString(jsArg(a, 1)))
+  })
+  jsWebMethod(wp, "print", 0, { t, a, n ->
+    val f = jsHostFn("print")
+    if (f !== null) { (f as () -> unit)() }
+    jsUndefined
+  })
+  jsWebMethod(wp, "open", 0, { t, a, n ->
+    val f = jsHostFn("open")
+    if (f !== null and a.isNotEmpty() and jsArg(a, 0) !== jsUndefined) {
+      (f as (string, string) -> unit)(jsPageResolve(jsArg(a, 0), "open' on 'Window").href(), a.size < 2 ? "_blank" : jsToString(jsArg(a, 1)))
+    }
+    null
+  })
+  jsWebMethod(wp, "close", 0, { t, a, n ->
+    val f = jsHostFn("close")
+    if (f !== null) { (f as () -> unit)() }
+    jsUndefined
+  })
+
+  // postMessage to itself, and reportError
+  jsWebMethod(wp, "postMessage", 1, { t, a, n ->
+    if (a.isEmpty()) { jsThrowType("Failed to execute 'postMessage' on 'Window': 1 argument required, but only 0 present.") }
+    val data = jsClone(jsArg(a, 0), {:})
+    EventLoop.post {
+      try {
+        val e = JsMessageEvent(jsMessageEventProto)
+        e.type = "message"
+        e.isTrusted = true
+        e.timeStamp = jsPerformanceNow()
+        e.data = data
+        e.origin = jsPageOrigin
+        e.source = jsRealm.global
+        jsDispatch(jsGlobalTarget!!, e)
+      } catch (x : Throwable) {
+        jsPageReportError(jsCaught(x))
+      }
+    }
+    jsUndefined
+  })
+  jsWebMethod(wp, "reportError", 1, { t, a, n ->
+    if (a.isEmpty()) { jsThrowType("Failed to execute 'reportError' on 'Window': 1 argument required, but only 0 present.") }
+    jsPageReportError(jsArg(a, 0))
+    jsUndefined
+  })
+
+  // matchMedia
+  val mp = JsObject(jsEventTargetProto)
+  val mctor = jsWebConstructor(r, "MediaQueryList", 0, mp, { t, a, n -> jsWebThrow(jsRealm.typeErrorProto, "Illegal constructor", "ERR_ILLEGAL_CONSTRUCTOR") })
+  mctor.setProto(ctorOf("EventTarget"))
+  val mql = { t : any? -> t is JsMediaQueryList ? t as JsMediaQueryList : jsWebIllegal("MediaQueryList") }
+  jsWebGetter(mp, "media", { t, a, n -> mql(t).media })
+  jsWebGetter(mp, "matches", { t, a, n -> mql(t).matches })
+  jsEventHandlerAttribute(mp, "onchange", "change", { t -> mql(t) })
+  jsWebMethod(mp, "addListener", 1, { t, a, n ->
+    val m = mql(t)
+    val cb = jsArg(a, 0)
+    if (cb is JsObject and m.findListener("change", cb, false) === null) { m.listeners.add(JsListener("change", cb, false, false, false)) }
+    jsUndefined
+  })
+  jsWebMethod(mp, "removeListener", 1, { t, a, n ->
+    val m = mql(t)
+    val l = m.findListener("change", jsArg(a, 0), false)
+    if (l !== null) { m.removeListener(l!!) }
+    jsUndefined
+  })
+  mp.defineOwn(jsSymToStringTag, jsDataDesc("MediaQueryList", jsConfigurable))
+  jsWebMethod(wp, "matchMedia", 1, { t, a, n ->
+    if (a.isEmpty()) { jsThrowType("Failed to execute 'matchMedia' on 'Window': 1 argument required, but only 0 present.") }
+    val q = jsToString(jsArg(a, 0))
+    val m = JsMediaQueryList(mp, q)
+    m.matches = jsMediaMatches(q)
+    jsMediaLists.add(m)
+    m
+  })
+}

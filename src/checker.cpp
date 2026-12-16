@@ -10690,6 +10690,10 @@ struct Checker::Impl {
     std::unordered_map<const Node*, InlineCallFact> inlineCalls;
     // The inline functions each inline function's body calls, to find one that calls itself.
     std::map<FuncInfo*, std::vector<std::pair<FuncInfo*, const Node*>>> inlineCallsFrom;
+    // Its keys in the order their first calls were noted: judgeInline goes through them so, which
+    // a map of pointers, in the order of their addresses, did not (which function of a cycle was
+    // told of first changed from run to run).
+    std::vector<FuncInfo*> inlineCallers;
     std::map<std::pair<FuncInfo*, int>, int> copiedKnown;  // 1 being worked out, 2 yes, 3 no
 
     // A call of a small function, put in place of the call as an inline function's is (the user,
@@ -11177,8 +11181,11 @@ struct Checker::Impl {
         inlineCalls[&at] = InlineCallFact{f, b.paramOf};
         FnCtx* c = ctx;
         while (c != nullptr && c->isLambda) c = c->parent;
-        if (c != nullptr && c->fn != nullptr && c->fn->decl != nullptr && c->fn->decl->isInline)
-            inlineCallsFrom[c->fn].emplace_back(f, &at);
+        if (c != nullptr && c->fn != nullptr && c->fn->decl != nullptr && c->fn->decl->isInline) {
+            auto& calls = inlineCallsFrom[c->fn];
+            if (calls.empty()) inlineCallers.push_back(c->fn);
+            calls.emplace_back(f, &at);
+        }
     }
 
     bool copiedIn(FuncInfo* f, int param) {
@@ -11242,7 +11249,7 @@ struct Checker::Impl {
         };
         // Only from the files judged now: code before them calls none of theirs, and a cycle of
         // its own was told of as it was judged.
-        for (const auto& [f, calls] : inlineCallsFrom)
+        for (FuncInfo* f : inlineCallers)
             if (state[f] == 0 && (judgedEverything || (f->unit != nullptr && judging.count(f->unit) != 0))) visit(f);
         // A member's calls are copies of its own body: nothing may take its place, and it has one.
         eachJudgedFunc([&](FuncInfo* f) {

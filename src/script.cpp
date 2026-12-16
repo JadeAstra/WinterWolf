@@ -113,6 +113,7 @@ struct ScriptHost {
     std::deque<std::shared_ptr<Request>> asked[2];  // what each side has to do for the other
     CompilerSession* session = nullptr;             // a ScriptVM's compiler, on its own thread
     bool safe = true;                               // a ScriptVM's: its scripts reach nothing outside
+    bool compiles = false;  // a safe ScriptVM's scripts compile code as they run (eval, exec), safe still
     // Where its scripts' print goes, where the program gave a function for it: that function's
     // handle in the program's VM (-1 for none), and the stream that sends it each line.
     int64_t output = -1;
@@ -807,8 +808,10 @@ void refuseGlobal(VM& vm, const char* name, NativeFn refusal) {
     if (Value* original = vm.builtinNamed(name); original != nullptr && original->isObjType(ObjType::Native)) vm.defineGlobal(name, refusing(vm, *original, refusal));
 }
 
-// Makes a script's VM safe, before anything of the program is in it.
-void makeSafe(VM& vm) {
+// Makes a script's VM safe, before anything of the program is in it. `compiles`: its code may
+// compile more as it runs (a ScriptVM's with compiles = true: a page's eval), which its compiler
+// compiles as safe as the rest, importing only the libraries ww carries.
+void makeSafe(VM& vm, bool compiles) {
     refuseIn(vm, "__file", refuseFiles, {}, {"separator"});
     refuseIn(vm, "__io", refuseStreams);
     refuseIn(vm, "__foreign", refuseForeign);
@@ -819,7 +822,7 @@ void makeSafe(VM& vm) {
     refuseIn(vm, "__script", refuseNesting, {"vm", "compile", "start"});  // its own api and handles go on
     refuseIn(vm, "__text", refuseFonts, {"families", "hasFamily", "typefaces", "countIn", "load", "find", "fallback"});
     refuseGlobal(vm, "input", refuseInput);
-    refuseGlobal(vm, "__compileHere", refuseCompile);  // Snippy's exec, eval and compile (part 5.5)
+    if (!compiles) refuseGlobal(vm, "__compileHere", refuseCompile);  // Snippy's exec, eval and compile (part 5.5)
     refuseGlobal(vm, "__browse", refuseBrowse);
     for (const char* name : {"__arguments", "__environment", "__setEnvironment", "__processId", "__hostName"}) refuseGlobal(vm, name, refuseProgram);
 }
@@ -966,7 +969,7 @@ Value refuseExitHooks(VM& vm, int, Value*) {
 // says. Neither kind has windows, the screen or the clipboard (Jade's __jade), as a worker has
 // none: the program draws; a use of them says so.
 void prepare(VM& vm, const std::shared_ptr<ScriptHost>& host, bool safe) {
-    if (safe) makeSafe(vm);
+    if (safe) makeSafe(vm, host->compiles);
     refuseIn(vm, "__exitHooks", refuseExitHooks);
     routeOutput(vm, host, safe);
     // Its limits that are the VM's; steps counted, the same on every machine, with no native code.
@@ -1115,6 +1118,9 @@ void sharedMain(std::shared_ptr<ScriptHost> host, std::shared_ptr<Host> files, V
         try {
             session = new CompilerSession(*vm);  // within the try: making it may throw (a compile of the library)
             session->libraryPaths = commandLibraryPaths();
+            session->alwaysLimited = host->safe;  // what its scripts compile as they run, too
+            // Its scripts' code compiles more as it runs (compileHere) with this compiler, where it may.
+            if (host->compiles) vm->liveSession = session;
             vm->load(session->program);
             // The standard library's top level, now: run by the first script's start it was counted
             // in that script's limits (a time limit of 50 ms passed under GC stress), which a
@@ -1143,6 +1149,7 @@ void sharedMain(std::shared_ptr<ScriptHost> host, std::shared_ptr<Host> files, V
         }
         // What its compiles kept is written from the session's code, so before the session goes.
         finishKeeping();
+        vm->liveSession = nullptr;
         if (session != nullptr && !vm->threadsAlive()) delete session;
     }
     hostEnded(*host, failure);
@@ -1395,10 +1402,11 @@ void registerScriptsHere(VM& vm) {
     // vm(safe, output, limits): a ScriptVM, its thread started and its VM made (safe or trusted, as
     // one), the standard library loaded; `output` the program's function for what its scripts
     // print, if any; `limits` its scripts' (limitsOf), each call's and the VM's.
-    def("vm", 3, 3, [](VM& vm, int, Value* args) -> Value {
+    def("vm", 4, 4, [](VM& vm, int, Value* args) -> Value {
         auto host = std::make_shared<ScriptHost>();
         host->shared = true;
         host->safe = args[0].truthy();
+        host->compiles = args[3].truthy();
         host->limits = limitsOf(vm, args[2]);
         host->output = keepOutput(vm, args[1], host.get());
         host->sides[kProgram] = &vm;
@@ -1448,10 +1456,12 @@ void registerScriptsHere(VM& vm) {
                 if (there != nullptr) there->postNative([host, job](VM& own) { compileShared(own, host, job); });
             }
             if (there == nullptr) throw vm.runtimeError(Thrown::IllegalStateException, "the ScriptVM has been stopped");
+            // Waiting, what its scripts ask of the program is served: a task of one that calls the
+            // program as the compile waits its turn would wait for the program as the program waited
+            // for it.
+            waitServing(vm, host, kProgram, [&] { return job->done; });
             {
-                LockReleased released(vm);
-                std::unique_lock<std::mutex> hold(host->mutex);
-                host->changed.wait(hold, [&] { return job->done || host->ended; });
+                std::lock_guard<std::mutex> hold(host->mutex);
                 if (!job->done) broke = "the ScriptVM ended" + (host->failure.empty() ? std::string() : ": " + host->failure);
             }
             made = job->made;
@@ -1693,7 +1703,7 @@ void registerScriptsHere(VM& vm) {
         // carries and the sources it was given, as the compiler reads the real system's files.
         const bool wasLimited = session->importsLimited;
         const std::vector<std::string> wasRoots = session->importRoots;
-        if (vm.currentHost().isSandbox()) {
+        if (vm.currentHost().isSandbox() || session->alwaysLimited) {
             session->importsLimited = true;
             session->importRoots.clear();
         }

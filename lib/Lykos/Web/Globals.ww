@@ -1,0 +1,344 @@
+// Lykos's atob and btoa, navigator and performance (J7; the plan's question 3), as the HTML
+// Standard and High Resolution Time have them and browsers and Node share, Node's wording where
+// the two differ. What shows a page sets what its navigator tells (jsNavigatorUserAgent and the
+// rest) before the page's scripts run.
+
+import Lykos.Runtime.*
+
+// ---- atob and btoa ----
+
+val jsBase64Letters = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+
+fun jsBase64Value(c : char) : int {
+  if (c >= 'A' and c <= 'Z') { return c.code - 'A'.code }
+  if (c >= 'a' and c <= 'z') { return c.code - 'a'.code + 26 }
+  if (c >= '0' and c <= '9') { return c.code - '0'.code + 52 }
+  if (c == '+') { return 62 }
+  if (c == '/') { return 63 }
+  return -1
+}
+
+// The forgiving-base64 decode of the Infra Standard, its checks in Node's order: a character
+// that is not base64 (an '=' before the end or a third one among them), then '=' where the
+// count is not a whole number of quartets, then one letter left over.
+fun jsAtob(text : string) : string {
+  val letters : List<char> = []
+  var equals = 0
+  for c in text {
+    if (jsWebAsciiSpace(c)) { continue }
+    if (c == '=') {
+      equals += 1
+      if (equals > 2) { jsThrowDom("Invalid character", "InvalidCharacterError") }
+    } else if (equals > 0 or jsBase64Value(c) < 0) {
+      jsThrowDom("Invalid character", "InvalidCharacterError")
+    }
+    letters.add(c)
+  }
+  var left = letters.size % 4
+  if (left == 0) {
+    left = (letters.size - equals) % 4
+  } else if (equals > 0) {
+    jsThrowDom("Invalid character", "InvalidCharacterError")
+  }
+  if (left == 1) { jsThrowDom("The string to be decoded is not correctly encoded.", "InvalidCharacterError") }
+  val sb = StringBuilder()
+  var bits = 0
+  var count = 0
+  for c in letters {
+    if (c == '=') { break }
+    bits = ((bits << 6) | jsBase64Value(c)) & 0xFFFFFF
+    count += 6
+    if (count >= 8) {
+      count -= 8
+      sb.append(((bits >> count) & 0xFF).char)
+    }
+  }
+  return sb.toString()
+}
+
+fun jsBtoa(text : string) : string {
+  val bytes : List<int> = []
+  for c in text {
+    if (c.code > 0xFF) { jsThrowDom("Invalid character", "InvalidCharacterError") }
+    bytes.add(c.code)
+  }
+  val sb = StringBuilder()
+  var i = 0
+  while (i + 2 < bytes.size) {
+    val n = (bytes[i] << 16) | (bytes[i + 1] << 8) | bytes[i + 2]
+    sb.append(jsBase64Letters[n >> 18]).append(jsBase64Letters[(n >> 12) & 63]).append(jsBase64Letters[(n >> 6) & 63]).append(jsBase64Letters[n & 63])
+    i += 3
+  }
+  val left = bytes.size - i
+  if (left == 1) {
+    val n = bytes[i] << 16
+    sb.append(jsBase64Letters[n >> 18]).append(jsBase64Letters[(n >> 12) & 63]).append("==")
+  } else if (left == 2) {
+    val n = (bytes[i] << 16) | (bytes[i + 1] << 8)
+    sb.append(jsBase64Letters[n >> 18]).append(jsBase64Letters[(n >> 12) & 63]).append(jsBase64Letters[(n >> 6) & 63]).append('=')
+  }
+  return sb.toString()
+}
+
+fun jsInstallAtob(r : JsRealm) {
+  jsWebMethod(r.global, "atob", 1, { t, a, n ->
+    if (a.isEmpty()) { jsWebMissing("input") }
+    jsAtob(jsToString(jsArg(a, 0)))
+  })
+  jsWebMethod(r.global, "btoa", 1, { t, a, n ->
+    if (a.isEmpty()) { jsWebMissing("input") }
+    jsBtoa(jsToString(jsArg(a, 0)))
+  })
+}
+
+// ---- navigator ----
+
+// What navigator tells: a page's host sets these as the browser it stands for would.
+var jsNavigatorUserAgent = "Lykos"
+var jsNavigatorLanguages : List<string> = ["en-US"]
+
+fun jsNavigatorPlatform() : string {
+  if (System.os == OperatingSystem.windows) { return "Win32" }
+  if (System.os == OperatingSystem.macos) { return "MacIntel" }
+  return System.architecture == Architecture.arm64 ? "Linux aarch64" : "Linux x86_64"
+}
+
+class JsNavigator(proto : JsObject?) : JsObject(proto) {
+  override view fun className() : string => "Navigator"
+}
+
+fun jsInstallNavigator(r : JsRealm) {
+  val np = JsObject(r.objectProto)
+  jsWebConstructor(r, "Navigator", 0, np, { t, a, n -> jsWebThrow(jsRealm.typeErrorProto, "Illegal constructor", "ERR_ILLEGAL_CONSTRUCTOR") })
+  val me = { t : any? -> t is JsNavigator ? t as JsNavigator : jsWebIllegal("Navigator") }
+  jsWebGetter(np, "hardwareConcurrency", { t, a, n ->
+    me(t)
+    System.processors
+  })
+  jsWebGetter(np, "language", { t, a, n ->
+    me(t)
+    jsNavigatorLanguages.isEmpty() ? "en-US" : jsNavigatorLanguages[0]
+  })
+  jsWebGetter(np, "languages", { t, a, n ->
+    me(t)
+    jsNewArray(jsNavigatorLanguages.map { it as any? })
+  })
+  jsWebGetter(np, "userAgent", { t, a, n ->
+    me(t)
+    jsNavigatorUserAgent
+  })
+  jsWebGetter(np, "platform", { t, a, n ->
+    me(t)
+    jsNavigatorPlatform()
+  })
+  np.defineOwn(jsSymToStringTag, jsDataDesc("Navigator", jsConfigurable))
+  r.global.defineOwn("navigator", jsDataDesc(JsNavigator(np), jsWritable | jsConfigurable))
+}
+
+// ---- performance ----
+
+// Where performance.now() counts from: the clock as the web host functions were put in place.
+var jsPerformanceStart = -1.0
+var jsPerformanceOrigin = 0.0
+
+fun jsPerformanceNow() : float {
+  if (jsPerformanceStart < 0.0) {
+    jsPerformanceStart = clock()
+    jsPerformanceOrigin = Instant.now().epochMilliseconds.toFloat()
+  }
+  return (clock() - jsPerformanceStart) * 1000.0
+}
+
+class JsPerformanceEntry(proto : JsObject?, val name : string, val entryType : string, val startTime : float, val duration : float) : JsObject(proto) {
+  var detail : any? = null
+
+  override view fun className() : string => entryType == "mark" ? "PerformanceMark" : entryType == "measure" ? "PerformanceMeasure" : "PerformanceEntry"
+}
+
+class JsPerformance(proto : JsObject?) : JsEventTarget(proto) {
+  val entries : List<JsPerformanceEntry> = []
+
+  override view fun className() : string => "Performance"
+
+  // A mark's time by name: its latest.
+  fun markTime(name : string) : float {
+    var i = entries.size - 1
+    while (i >= 0) {
+      val e = entries[i]
+      if (e.entryType == "mark" and e.name == name) { return e.startTime }
+      i -= 1
+    }
+    jsThrowDom("The \"" + name + "\" performance mark has not been set", "SyntaxError")
+  }
+
+  // A measure's start or end: a mark's name, or a time.
+  fun timeOf(v : any?) : float {
+    if (v is string) { return markTime(v as string) }
+    val f = jsToFloat(jsToNumber(v))
+    if (f < 0.0) { jsWebThrow(jsRealm.typeErrorProto, "The value of \"time\" is out of range. It must be >= 0. Received " + jsInspect(v), "ERR_OUT_OF_RANGE") }
+    return f
+  }
+
+  fun clear(type : string, name : any?) {
+    entries.removeAll { it.entryType == type and (name === jsUndefined or it.name == jsToString(name)) }
+  }
+
+  fun listed(keep : (JsPerformanceEntry) -> bool) : any? {
+    val chosen = entries.filter(keep)
+    chosen.sortBy { it.startTime }
+    return jsNewArray(chosen.map { it as any? })
+  }
+}
+
+var jsPerformanceEntryProto : JsObject? = null
+var jsPerformanceMarkProto : JsObject? = null
+var jsPerformanceMeasureProto : JsObject? = null
+
+// A mark's detail: a clone of what was given (structuredClone's), or null.
+fun jsEntryDetail(options : any?) : any? {
+  if (!(options is JsObject)) { return null }
+  val d = (options as JsObject).getProp("detail", options)
+  return d === jsUndefined ? null : jsClone(d, {:})
+}
+
+fun jsNewMark(proto : JsObject, a : List<any?>) : JsPerformanceEntry {
+  if (a.isEmpty()) { jsWebMissing("name") }
+  val name = jsToString(jsArg(a, 0))
+  val options = jsArg(a, 1)
+  var start = jsPerformanceNow()
+  if (options is JsObject) {
+    val s = (options as JsObject).getProp("startTime", options)
+    if (s !== jsUndefined) {
+      start = jsToFloat(jsToNumber(s))
+      if (start < 0.0) { jsWebThrow(jsRealm.typeErrorProto, "The value of \"startTime\" is out of range. It must be >= 0. Received " + jsInspect(s), "ERR_OUT_OF_RANGE") }
+    }
+  }
+  val e = JsPerformanceEntry(proto, name, "mark", start, 0.0)
+  e.detail = jsEntryDetail(options)
+  return e
+}
+
+fun jsInstallPerformance(r : JsRealm) {
+  jsPerformanceNow()
+  val ctorOf = { name : string -> r.global.getProp(name, r.global) as JsObject }
+
+  // PerformanceEntry, PerformanceMark and PerformanceMeasure
+  val pep = JsObject(r.objectProto)
+  jsPerformanceEntryProto = pep
+  val entryCtor = jsWebConstructor(r, "PerformanceEntry", 0, pep, { t, a, n -> jsWebThrow(jsRealm.typeErrorProto, "Illegal constructor", "ERR_ILLEGAL_CONSTRUCTOR") })
+  val entry = { t : any? -> t is JsPerformanceEntry ? t as JsPerformanceEntry : jsWebIllegal("PerformanceEntry") }
+  jsWebGetter(pep, "name", { t, a, n -> entry(t).name })
+  jsWebGetter(pep, "entryType", { t, a, n -> entry(t).entryType })
+  jsWebGetter(pep, "startTime", { t, a, n -> jsNum(entry(t).startTime) })
+  jsWebGetter(pep, "duration", { t, a, n -> jsNum(entry(t).duration) })
+  jsWebMethod(pep, "toJSON", 0, { t, a, n ->
+    val e = entry(t)
+    val keys = ["name", "entryType", "startTime", "duration"]
+    val values : List<any?> = [e.name, e.entryType, jsNum(e.startTime), jsNum(e.duration)]
+    if (e.entryType == "mark" or e.entryType == "measure") {
+      keys.add("detail")
+      values.add(e.detail)
+    }
+    jsObjectOf(jsShapeOf(keys), values)
+  })
+  pep.defineOwn(jsSymToStringTag, jsDataDesc("PerformanceEntry", jsConfigurable))
+
+  val pmp = JsObject(pep)
+  jsPerformanceMarkProto = pmp
+  val markCtor = jsWebConstructor(r, "PerformanceMark", 1, pmp, { t, a, n ->
+    if (n === jsUndefined) { jsThrowType("Class constructor PerformanceMark cannot be invoked without 'new'") }
+    jsNewMark(jsProtoFrom(n, pmp), a)
+  })
+  markCtor.setProto(entryCtor)
+  jsWebGetter(pmp, "detail", { t, a, n -> entry(t).detail })
+  pmp.defineOwn(jsSymToStringTag, jsDataDesc("PerformanceMark", jsConfigurable))
+
+  val pmsp = JsObject(pep)
+  jsPerformanceMeasureProto = pmsp
+  val measureCtor = jsWebConstructor(r, "PerformanceMeasure", 0, pmsp, { t, a, n -> jsWebThrow(jsRealm.typeErrorProto, "Illegal constructor", "ERR_ILLEGAL_CONSTRUCTOR") })
+  measureCtor.setProto(entryCtor)
+  jsWebGetter(pmsp, "detail", { t, a, n -> entry(t).detail })
+  pmsp.defineOwn(jsSymToStringTag, jsDataDesc("PerformanceMeasure", jsConfigurable))
+
+  // Performance and performance
+  val pp = JsObject(jsEventTargetProto)
+  val perfCtor = jsWebConstructor(r, "Performance", 0, pp, { t, a, n ->
+    if (n === jsUndefined) { jsThrowType("Class constructor Performance cannot be invoked without 'new'") }
+    jsWebThrow(jsRealm.typeErrorProto, "Illegal constructor", "ERR_ILLEGAL_CONSTRUCTOR")
+  })
+  perfCtor.setProto(ctorOf("EventTarget"))
+  val perf = { t : any? -> t is JsPerformance ? t as JsPerformance : jsWebIllegal("Performance") }
+  jsWebMethod(pp, "now", 0, { t, a, n ->
+    perf(t)
+    jsNum(jsPerformanceNow())
+  })
+  jsWebGetter(pp, "timeOrigin", { t, a, n ->
+    perf(t)
+    jsNum(jsPerformanceOrigin)
+  })
+  jsWebMethod(pp, "mark", 1, { t, a, n ->
+    val p = perf(t)
+    val e = jsNewMark(pmp, a)
+    p.entries.add(e)
+    e
+  })
+  jsWebMethod(pp, "measure", 1, { t, a, n ->
+    val p = perf(t)
+    if (a.isEmpty()) { jsWebMissing("name") }
+    val name = jsToString(jsArg(a, 0))
+    val second = jsArg(a, 1)
+    var start = 0.0
+    var end = jsPerformanceNow()
+    var detail : any? = null
+    if (second is JsObject) {
+      val o = second as JsObject
+      val s = o.getProp("start", o)
+      val en = o.getProp("end", o)
+      val du = o.getProp("duration", o)
+      detail = jsEntryDetail(o)
+      if (s !== jsUndefined) { start = p.timeOf(s) }
+      if (en !== jsUndefined) {
+        end = p.timeOf(en)
+        if (s === jsUndefined and du !== jsUndefined) { start = end - jsToFloat(jsToNumber(du)) }
+      } else if (du !== jsUndefined) {
+        end = start + jsToFloat(jsToNumber(du))
+      }
+    } else {
+      if (second !== jsUndefined) { start = p.timeOf(second) }
+      val third = jsArg(a, 2)
+      if (third !== jsUndefined) { end = p.timeOf(third) }
+    }
+    val e = JsPerformanceEntry(pmsp, name, "measure", start, end - start)
+    e.detail = detail
+    p.entries.add(e)
+    e
+  })
+  jsWebMethod(pp, "clearMarks", 0, { t, a, n ->
+    perf(t).clear("mark", jsArg(a, 0))
+    jsUndefined
+  })
+  jsWebMethod(pp, "clearMeasures", 0, { t, a, n ->
+    perf(t).clear("measure", jsArg(a, 0))
+    jsUndefined
+  })
+  jsWebMethod(pp, "getEntries", 0, { t, a, n -> perf(t).listed { true } })
+  jsWebMethod(pp, "getEntriesByType", 1, { t, a, n ->
+    val p = perf(t)
+    if (a.isEmpty()) { jsWebMissing("type") }
+    val type = jsToString(jsArg(a, 0))
+    p.listed { it.entryType == type }
+  })
+  jsWebMethod(pp, "getEntriesByName", 1, { t, a, n ->
+    val p = perf(t)
+    if (a.isEmpty()) { jsWebMissing("name") }
+    val name = jsToString(jsArg(a, 0))
+    val type = jsArg(a, 1)
+    p.listed { it.name == name and (type === jsUndefined or it.entryType == jsToString(type)) }
+  })
+  jsWebMethod(pp, "toJSON", 0, { t, a, n ->
+    perf(t)
+    jsObjectOf(jsShapeOf(["timeOrigin"]), [jsNum(jsPerformanceOrigin)])
+  })
+  pp.defineOwn(jsSymToStringTag, jsDataDesc("Performance", jsConfigurable))
+  r.global.defineOwn("performance", jsDataDesc(JsPerformance(pp), jsWritable | jsConfigurable | jsEnumerable))
+}

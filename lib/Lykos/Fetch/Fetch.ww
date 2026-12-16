@@ -287,6 +287,8 @@ class JsRequest(proto : JsObject?) : JsBody(proto) {
   var method = "GET"
   var url = ""
   var redirect = "follow"
+  // Its own signal, which follows the one it was made with.
+  var signal : JsAbortSignal = jsNewAbortSignal()
   override view fun className() : string => "Request"
 }
 
@@ -311,9 +313,10 @@ fun jsMakeRequest(proto : JsObject, input : any?, init : any?) : JsRequest {
     r.redirect = from.redirect
     for p in from.headers.list { r.headers.append(p.name, p.value) }
     r.body = from.body
+    jsFollowSignal(r.signal, from.signal)
   } else {
     val text = jsWebUsv(input)
-    val record = jsUrlParse(text, null, null, -1)
+    val record = jsUrlParse(text, jsFetchBase, null, -1)
     if (record === null) { jsFailedToParse(text) }
     if (record!!.includesCredentials()) { jsThrowType("Request cannot be constructed from a URL that includes credentials: " + text) }
     r.url = record!!.href()
@@ -341,6 +344,14 @@ fun jsMakeRequest(proto : JsObject, input : any?, init : any?) : JsRequest {
       }
       r.redirect = rd
     }
+    val signal = o.getProp("signal", o)
+    if (signal !== jsUndefined) {
+      if (signal !== null and !(signal is JsAbortSignal)) {
+        jsThrowType("RequestInit: Expected signal (\"" + jsToString(signal) + "\") to be an instance of AbortSignal.")
+      }
+      r.signal = jsNewAbortSignal()
+      if (signal !== null) { jsFollowSignal(r.signal, signal as JsAbortSignal) }
+    }
     val headers = o.getProp("headers", o)
     if (headers !== jsUndefined) {
       r.headers.list = []
@@ -359,12 +370,21 @@ fun jsMakeRequest(proto : JsObject, input : any?, init : any?) : JsRequest {
 
 // ---- fetch ----
 
+// A page's (Lykos.Window): the URL a request's is read against (its document's), and what sends
+// a request over the network and settles its fetch (its host's, under a browser's rules of
+// origin). Where none is set, a URL must be whole and a request goes out through HttpClient.
+var jsFetchBase : JsUrlRecord? = null
+var jsFetchTransport : ((JsRequest, (bool, any?) -> unit) -> unit)? = null
+
 // The client every fetch shares, made the first time (its connections kept for the next).
 var jsFetchClient : HttpClient? = null
 var jsFetchManualClient : HttpClient? = null
 
+// What a fetch that failed says: Node's words, a browser's in a page (Lykos.Window).
+var jsFetchFailedText = "fetch failed"
+
 fun jsFetchFailed(cause : string) : JsErrorObject {
-  val e = jsMakeError(jsRealm.typeErrorProto, "fetch failed")
+  val e = jsMakeError(jsRealm.typeErrorProto, jsFetchFailedText)
   e.defineOwn("cause", jsDataDesc(jsMakeError(jsRealm.errorProto, cause), jsWritable | jsConfigurable))
   return e
 }
@@ -496,12 +516,32 @@ fun jsFetch(input : any?, init : any?) : any? {
   val cap = JsCapability(JsPromise(jsRealm.promiseProto), null, null)
   try {
     val request = jsMakeRequest(jsRequestProto!!, input, init)
+    val signal = request.signal
+    if (signal.aborted) {
+      jsSettleCapability(cap, true, signal.reason)
+      return cap.promise
+    }
+    // Aborted before it settles: rejected with the signal's reason, what comes later let go.
+    var settled = false
+    signal.algorithms.add {
+      if (!settled) {
+        settled = true
+        jsSettleCapability(cap, true, signal.reason)
+      }
+    }
+    val settle = { failed : bool, v : any? ->
+      if (!settled) {
+        settled = true
+        jsSettleCapability(cap, failed, v)
+      }
+    }
     val url = jsUrlParse(request.url, null, null, -1)!!
     val scheme = url.scheme
     if (scheme == "data") {
+      // A job later, as a network fetch settles later: an abort meanwhile wins.
       val data = jsDataUrl(url)
       if (data === null) {
-        jsSettleCapability(cap, true, jsFetchFailed("failed to fetch the data URL"))
+        jsEnqueueJob { settle(true, jsFetchFailed("failed to fetch the data URL")) }
       } else {
         val r = JsResponse(jsResponseProto!!)
         r.type = "basic"
@@ -510,10 +550,10 @@ fun jsFetch(input : any?, init : any?) : any? {
         r.headers.append("content-type", data!![0] as string)
         r.headers.guard = "immutable"
         r.body = data!![1] as Bytes
-        jsSettleCapability(cap, false, r)
+        jsEnqueueJob { settle(false, r) }
       }
     } else if (scheme == "http" or scheme == "https") {
-      jsFetchNetwork(cap, request)
+      jsFetchNetwork(settle, request)
     } else if (scheme == "about") {
       jsSettleCapability(cap, true, jsFetchFailed("about scheme is not supported"))
     } else if (scheme == "file") {
@@ -530,7 +570,12 @@ fun jsFetch(input : any?, init : any?) : any? {
   return cap.promise
 }
 
-fun jsFetchNetwork(cap : JsCapability, request : JsRequest) {
+fun jsFetchNetwork(settle : (bool, any?) -> unit, request : JsRequest) {
+  val transport = jsFetchTransport
+  if (transport !== null) {
+    transport!!(request, settle)
+    return
+  }
   val follow = request.redirect == "follow"
   if (follow and jsFetchClient === null) { jsFetchClient = HttpClient() }
   if (!follow and jsFetchManualClient === null) { jsFetchManualClient = HttpClient(followRedirects = false) }
@@ -551,11 +596,11 @@ fun jsFetchNetwork(cap : JsCapability, request : JsRequest) {
     fetched
   }.then { fetched ->
     if (fetched.response === null) {
-      jsSettleCapability(cap, true, jsFetchFailed(fetched.error!!))
+      settle(true, jsFetchFailed(fetched.error!!))
     } else {
       val got = fetched.response!!
       if (manual == "error" and jsRedirectStatus(got.status)) {
-        jsSettleCapability(cap, true, jsFetchFailed("unexpected redirect"))
+        settle(true, jsFetchFailed("unexpected redirect"))
       } else {
         val r = JsResponse(jsResponseProto!!)
         r.type = "basic"
@@ -566,7 +611,7 @@ fun jsFetchNetwork(cap : JsCapability, request : JsRequest) {
         for p in got.headers.pairs { r.headers.append(p.first.lower(), p.second) }
         r.headers.guard = "immutable"
         r.body = got.body
-        jsSettleCapability(cap, false, r)
+        settle(false, r)
       }
     }
   }
@@ -728,6 +773,7 @@ fun jsFetchInstall() {
   jsWebGetter(qp, "url", { t, a, n -> req(t).url })
   jsWebGetter(qp, "headers", { t, a, n -> req(t).headers })
   jsWebGetter(qp, "redirect", { t, a, n -> req(t).redirect })
+  jsWebGetter(qp, "signal", { t, a, n -> req(t).signal })
   jsWebGetter(qp, "credentials", { t, a, n ->
     req(t)
     "same-origin"

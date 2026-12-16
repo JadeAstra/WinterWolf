@@ -67,8 +67,59 @@ octal, `__proto__`, and an object like a page's `document.all` for a host to giv
 
 What browsers and Node share: `console`, `setTimeout`, `setInterval`, `queueMicrotask`,
 `structuredClone`, `TextEncoder` and `TextDecoder`, `URL` and `URLSearchParams`, `fetch` with
-`Headers`, `Request` and `Response`, and `crypto.getRandomValues`. What a page's scripts expect of
-a browser besides (`window`, `atob`, `localStorage`, events) comes with pages.
+`Headers`, `Request` and `Response`, `crypto.getRandomValues`, `atob` and `btoa`, `Event`,
+`CustomEvent` and `EventTarget`, `AbortController` and `AbortSignal` (with `AbortSignal.timeout`
+and `any`, and fetch's `signal`), `navigator`, and `performance` with marks and measures. What
+only a page has (`window`, `location`, `localStorage`, `XMLHttpRequest`, `requestAnimationFrame`,
+a document) comes with pages.
+
+## Pages
+
+`Lykos.Page` runs a web page's scripts as a browser runs them. A page has a safe ScriptVM of its
+own, which reaches nothing of the machine, and a browser's window around its scripts. What it
+reaches outside goes through its host, a `PageHost`, whose members the program overrides:
+
+```ww
+import Lykos.Page.*
+
+class Host : PageHost() {
+  override fun output(line : string) { println("console: " + line) }
+  override fun alert(message : string) { showDialog(message) }
+}
+
+val page = Page("https://example.com/app/", host = Host())
+page.run(scriptText, "https://example.com/app/main.js")   // each <script>, in order
+page.loaded()                                             // the window's load
+page.frame()                                              // each frame shown
+page.stop()
+```
+
+- **The window.** The global object is the window (`window`, `self`, `top` and `frames` are it,
+  and its prototype is `Window.prototype`, an `EventTarget`). It has `location` and `history`
+  (pushState and replaceState, hashchange and popstate), `localStorage` and `sessionStorage`,
+  `XMLHttpRequest`, `requestAnimationFrame` and `requestIdleCallback`, `matchMedia`, `screen`,
+  `innerWidth` and `devicePixelRatio`, `alert`, `confirm`, `prompt` and `open`, `postMessage`,
+  and `reportError`. Timers give numbers, as a browser's do, and there is no `process`.
+- **The network.** `fetch` and `XMLHttpRequest` go through `PageHost.fetch`, which by default is
+  the program's own HTTP client. Before a request reaches it, the page's rules of origin are
+  kept as a browser keeps them: its own origin freely, another's only where that one allows it
+  by CORS, asked first with a preflight where a browser asks.
+- **Storage.** `localStorage` starts as `PageHost.stored` gives it and goes to `PageHost.store`
+  after each task that changed it, up to 5,000,000 characters. `sessionStorage` lasts as long as
+  the Page.
+- **Errors.** What no code of the page catches is the window's `error` event (`onerror`
+  returning true cancels it), with the script's URL and line, a SyntaxError's too. Then it goes
+  to `PageHost.error`, and the page goes on. A rejection no code handles is an
+  `unhandledrejection` event first.
+- **eval.** A page's scripts have `eval` and `new Function`, as pages count on them. Their code is
+  as safe as the rest: it reaches no files. A ScriptVM of the program's own does this when made
+  with `compiles = true`.
+- **The document is the host's.** `Page(..., dom = {"dom.ww": code})` runs WinterWolf code of the
+  host's in the page's VM before its scripts. Its `fun install()` puts `document` and its nodes in
+  place with Lykos's runtime: a node is a `JsEventTarget`, whose `eventParent` says where its
+  events bubble. tests/lykos_page.ww has a small one, in which a click bubbles from a button
+  through the document to the window. `page.send(kind, data)` hands that code something of the
+  host's (a click it saw), and its `jsPageSend` hands the host something back (`PageHost.received`).
 
 ## Where it differs
 
@@ -81,10 +132,19 @@ a browser besides (`window`, `atob`, `localStorage`, events) comes with pages.
   it, Lykos refuses it, as the Standard does.
 - `TextDecoder` knows UTF-8, UTF-16 and a few single-byte encodings, not every one the
   Encoding Standard lists.
-- `fetch`'s Response has no `body` stream, and there is no `Blob`, `FormData` or `AbortSignal`
-  yet; `crypto.subtle` is not there.
-- A script run through `Script` or `ScriptVM` has no compiler kept for its `eval`, which says so
-  (a TypeError); code compiled into the program (`Compiler.compile`) and programs `ww` runs have
-  one. A Lykos script takes no modules of the host's and no `onStatement` hook yet.
+- `fetch`'s Response has no `body` stream, and there is no `Blob` or `FormData`;
+  `crypto.subtle` is not there.
+- A script run through `Script` or a `ScriptVM` has no compiler kept for its `eval`, which says so
+  (an EvalError where it is safe, a TypeError where it is trusted). A ScriptVM made with
+  `compiles = true`, code compiled into the program (`Compiler.compile`) and programs `ww` runs
+  have one. A Lykos script takes no modules of the host's and no `onStatement` hook yet.
+- At the target of an event, capture listeners run before the others, as the DOM Standard and
+  browsers have it; Node runs them in the order they were added. `Event.prototype` has the phase
+  constants (`AT_TARGET` and the rest) as browsers' does; Node's has them only on `Event`.
+- `navigator` says `[object Navigator]`, as a browser's does, and its `userAgent` is `Lykos`.
+  `performance.toJSON()` gives only `timeOrigin`.
+- `AbortSignal.timeout` keeps a program going until it fires; Node's does not.
+- In a page, a failed fetch says `Failed to fetch`, as a browser says it, and its `cause` says
+  why; an error event's column is 0, as stacks carry no columns.
 - A name a WinterWolf library does not have is an error of ww's compiler, whose column counts in
   the translated line, not in the import.

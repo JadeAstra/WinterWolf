@@ -267,6 +267,8 @@ public:
     // folders (its own, where it was given one) and the libraries ww carries.
     bool importsLimited = false;
     std::vector<std::string> importRoots;
+    // A safe ScriptVM's: what its code compiles as it runs (compileHere) is limited so, always.
+    bool alwaysLimited = false;
     bool importAllowed(const std::string& found) const;
 
 private:

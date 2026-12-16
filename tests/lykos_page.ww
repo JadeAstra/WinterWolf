@@ -1,0 +1,247 @@
+// A web page's scripts in Lykos, a JavaScript-like language, as a browser runs them (the Lykos
+// plan, J7; Lykos.Page): in a safe ScriptVM of the page's own, the global object its window, what
+// it reaches outside through its host (the network under a browser's rules of origin, storage,
+// dialogs, navigation), errors reported as a browser reports them and the page going on, eval as
+// pages count on it, and a document of the host's, code in WinterWolf run beside the page's
+// scripts (host objects), whose events bubble from a node up to the window.
+import Lykos.Page.*
+
+val log : List<string> = []
+fun show(label : string) {
+  println(label, log)
+  log.clear()
+}
+
+class TestHost : PageHost() {
+  val files : Map<string, string> = {"https://site.test/data.json": "{\"n\": 5}", "https://site.test/hello.txt": "héllo",
+                                     "https://open.test/data.txt": "open data", "https://shut.test/data.txt": "shut data"}
+  val stored : Map<string, string> = {"kept": "from before"}
+
+  override fun fetch(request : PageRequest) : PageResponse throws IOException {
+    log.add(request.method + " " + request.url + (request.header("origin") == null ? "" : " from " + request.header("origin")!!))
+    if (request.url.startsWith("https://open.test/")) {
+      val allow = [Pair("Access-Control-Allow-Origin", "https://site.test"), Pair("Access-Control-Allow-Methods", "PUT"),
+                   Pair("Access-Control-Allow-Headers", "x-wanted"), Pair("Access-Control-Expose-Headers", "x-shown")]
+      if (request.method == "OPTIONS") { return PageResponse(204, request.url, allow) }
+      return PageResponse(200, request.url, allow + [Pair("X-Shown", "yes"), Pair("X-Hidden", "no"), Pair("Content-Type", "text/plain")], "open data".toBytes())
+    }
+    if (!(request.url in files.keys)) { return PageResponse(404, request.url, [Pair("Content-Type", "text/plain")], "missing".toBytes(), "Not Found") }
+    val text = files[request.url]!!
+    return PageResponse(200, request.url, [Pair("Content-Type", request.url.endsWith(".json") ? "application/json" : "text/plain; charset=utf-8"),
+                                           Pair("X-Mine", "1")], text.toBytes(), "OK")
+  }
+  override fun output(line : string) { log.add("console " + line) }
+  override fun error(text : string) { log.add("error " + text.split("\n")[0]) }
+  override fun alert(message : string) { log.add("alert " + message) }
+  override fun confirm(message : string) : bool => message == "yes?"
+  override fun prompt(message : string, value : string) : string? => message == "name?" ? "Wolf" : null
+  override fun navigate(url : string, replace : bool) { log.add("navigate " + url + (replace ? " replacing" : "")) }
+  override fun moved(url : string) { log.add("moved " + url) }
+  override fun matches(media : string) : bool => media == "(prefers-color-scheme: dark)" and dark
+  override fun stored(origin : string) : Map<string, string> => stored
+  override fun store(origin : string, items : view Map<string, string>) { log.add("store " + origin + " " + items.toString()) }
+  override fun received(kind : string, data : any?) { log.add("received " + kind + " " + data.toString()) }
+  var dark = false
+}
+
+// The host's document: a few nodes, as host objects made with Lykos's runtime.
+val dom = """
+import Lykos.Runtime.*
+import Lykos.Web.*
+import Lykos.Window.*
+
+class DomNode(proto : JsObject?, val tag : string) : JsEventTarget(proto) {
+  var parent : DomNode? = null
+  val kids : List<DomNode> = []
+  var text = ""
+  var id = ""
+  override view fun className() : string => tag == "#document" ? "Document" : "HTMLElement"
+  // A node's events bubble to its parent, the document's to the window.
+  override fun eventParent(e : JsEvent) : JsEventTarget? => parent != null ? parent : tag == "#document" ? jsGlobalTarget : null
+}
+
+var nodeProto : JsObject? = null
+var document : DomNode? = null
+
+fun find(n : DomNode, id : string) : DomNode? {
+  if (n.id == id) { return n }
+  for k in n.kids {
+    val f = find(k, id)
+    if (f != null) { return f }
+  }
+  return null
+}
+
+fun install() {
+  val r = jsRealm
+  val np = JsObject(jsEventTargetProto)
+  nodeProto = np
+  jsWebConstructor(r, "Node", 0, np, { t, a, n -> jsThrowType("Illegal constructor") })
+  val me = { t : any? -> t is DomNode ? t as DomNode : jsWebIllegal("Node") }
+  jsWebGetter(np, "id", { t, a, n -> me(t).id }, { t, a, n ->
+    me(t).id = jsToString(jsArg(a, 0))
+    jsUndefined
+  })
+  jsWebGetter(np, "tagName", { t, a, n -> me(t).tag.upper() })
+  jsWebGetter(np, "parentNode", { t, a, n -> me(t).parent })
+  jsWebGetter(np, "textContent", { t, a, n -> me(t).text }, { t, a, n ->
+    me(t).text = jsToString(jsArg(a, 0))
+    jsUndefined
+  })
+  jsWebMethod(np, "appendChild", 1, { t, a, n ->
+    val kid = me(jsArg(a, 0))
+    kid.parent = me(t)
+    me(t).kids.add(kid)
+    kid
+  })
+  jsEventHandlerAttribute(np, "onclick", "click", { t -> me(t) })
+  val d = DomNode(np, "#document")
+  document = d
+  jsWebMethod(d, "createElement", 1, { t, a, n -> DomNode(np, jsToString(jsArg(a, 0)).lower()) })
+  jsWebMethod(d, "getElementById", 1, { t, a, n -> find(d, jsToString(jsArg(a, 0))) })
+  jsWebGetter(d, "title", { t, a, n -> d.text }, { t, a, n ->
+    d.text = jsToString(jsArg(a, 0))
+    jsPageSend("title", d.text)
+    jsUndefined
+  })
+  r.global.defineOwn("document", jsDataDesc(d, jsEnumerable | jsConfigurable))
+  // A click the host's view saw, on the node of that id: an event that bubbles.
+  jsPageReceiver = { kind, data ->
+    if (kind == "click") {
+      val target = find(d, data as string)
+      if (target != null) { jsDispatch(target!!, jsNewEvent("click", true, true)) }
+    }
+  }
+}
+"""
+
+// Waits for a line of the log that holds `text`: what the page does later (a timer, an answer
+// from the network on another thread) is waited for, not timed.
+suspend fun until(text : string) {
+  var waited = 0
+  while (!log.any { it.contains(text) }) {
+    if (waited > 20000) {
+      println("waited 20 s for", text)
+      return
+    }
+    delay(5.milliseconds)
+    waited += 5
+  }
+}
+
+// Where the network answers on threads of the host's, in any order: the section sorted.
+fun showSorted(label : string) {
+  log.sort()
+  show(label)
+}
+
+val host = TestHost()
+task {
+  val page = Page("https://site.test/app/index.html?q=1#top", host = host, view = PageView(width = 800.0, height = 600.0, scale = 2.0), dom = {"dom.ww": dom})
+  // The window, the global object.
+  page.run("console.log(typeof window, window === globalThis, self === window, top === window, String(window), Object.getPrototypeOf(Window.prototype) === EventTarget.prototype);\n" +
+           "console.log(typeof setTimeout(() => {}, 1), typeof setImmediate, typeof process, this === window, innerWidth, innerHeight, devicePixelRatio, screen.width);\n" +
+           "var declared = 1; console.log(window.declared, 'declared' in window);",
+           "https://site.test/app/window.js")
+  show("window")
+  // location and history.
+  page.run("console.log(location.href, location.origin, location.protocol, location.host, location.pathname, location.search, location.hash, String(location));\n" +
+           "location.hash = 'two'; addEventListener('hashchange', e => console.log('hashchange', e.oldURL, e.newURL));\n" +
+           "history.pushState({ a: 1 }, '', '../next?x=2'); console.log(location.href, history.length, history.state.a);\n" +
+           "try { history.pushState(null, '', 'https://other.test/'); } catch (e) { console.log(e.name); }\n" +
+           "location.assign('/elsewhere'); location.replace('https://other.test/'); location.reload();",
+           "https://site.test/app/location.js")
+  until("hashchange")
+  show("location")
+  // localStorage and sessionStorage: items as named properties; the host keeps localStorage's.
+  page.run("console.log(localStorage.length, localStorage.kept, localStorage.getItem('kept'), localStorage.getItem('none'));\n" +
+           "localStorage.x = 1; localStorage.setItem('y', 'two'); delete localStorage.kept; localStorage.getItem = 'an item';\n" +
+           "console.log(localStorage.length, Object.keys(localStorage), localStorage.key(0), typeof localStorage.getItem, String(localStorage));\n" +
+           "sessionStorage.s = 'session'; console.log(sessionStorage.s, sessionStorage.length, localStorage.s);",
+           "https://site.test/app/storage.js")
+  until("store ")
+  show("storage")
+  // Dialogs, matchMedia and messages to the host.
+  page.run("alert('hi'); alert(); console.log(confirm('yes?'), confirm('no?'), prompt('name?'), prompt('other?', 'x'));\n" +
+           "const mq = matchMedia('(prefers-color-scheme: dark)'); mq.addEventListener('change', e => console.log('change', mq.matches, e.type));\n" +
+           "console.log(mq.media, mq.matches, String(mq));\n" +
+           "document.title = 'A page';",
+           "https://site.test/app/dialogs.js")
+  host.dark = true
+  page.mediaChanged()
+  show("dialogs")
+  // fetch and XMLHttpRequest, through the host: the page's origin, and another's by CORS.
+  page.run("Promise.allSettled([fetch('/data.json').then(r => r.json()).then(j => console.log('fetch', j.n)),\n" +
+           "  fetch('https://open.test/data.txt').then(r => r.text().then(t => console.log('cors', r.type, t, r.headers.get('x-shown'), r.headers.get('x-hidden')))),\n" +
+           "  fetch('https://shut.test/data.txt').catch(e => console.log('shut', e.name, e.message, String(e.cause))),\n" +
+           "  fetch('https://open.test/data.txt', { method: 'PUT', headers: { 'X-Wanted': '1' } }).then(r => console.log('preflighted', r.status)),\n" +
+           "  fetch('https://open.test/data.txt', { headers: { 'X-Unwanted': '1' } }).catch(e => console.log('not allowed', String(e.cause)))]).then(() => console.log('fetched all'));",
+           "https://site.test/app/fetch.js")
+  until("fetched all")
+  showSorted("fetch")
+  page.run("let ended = 0; const end = () => { if (++ended == 4) console.log('xhr all'); };\n" +
+           "const x = new XMLHttpRequest(); const states = [];\n" +
+           "x.onreadystatechange = () => states.push(x.readyState);\n" +
+           "x.open('GET', '/hello.txt'); x.onload = e => console.log('xhr', states.join(), x.status, x.statusText, x.responseText, x.getResponseHeader('X-MINE'), JSON.stringify(x.getAllResponseHeaders()), e.type, e.loaded, e.lengthComputable);\n" +
+           "x.onloadend = () => { console.log('loadend', x.readyState); end(); }; x.send();\n" +
+           "const j = new XMLHttpRequest(); j.open('GET', '/data.json'); j.responseType = 'json'; j.onload = () => { console.log('json', j.response.n); end(); }; j.send();\n" +
+           "const s = new XMLHttpRequest(); s.open('GET', '/hello.txt', false); s.send(); console.log('sync', s.readyState, s.responseText);\n" +
+           "const m = new XMLHttpRequest(); m.open('GET', '/missing'); m.onload = () => { console.log('missing', m.status, m.statusText); end(); }; m.send();\n" +
+           "const f = new XMLHttpRequest(); f.open('GET', 'https://shut.test/data.txt'); f.onerror = e => { console.log('xhr error', f.readyState, f.status, e.type); end(); }; f.send();\n" +
+           "const a = new XMLHttpRequest(); a.open('GET', '/hello.txt'); a.onabort = () => console.log('abort', a.readyState); a.send(); a.abort(); console.log('after abort', a.readyState);\n" +
+           "try { new XMLHttpRequest().send(); } catch (e) { console.log(e.name, e.message); }",
+           "https://site.test/app/xhr.js")
+  until("xhr all")
+  showSorted("xhr")
+  // Errors: an error event (onerror's true cancels it) or the host's, the page going on; a
+  // rejection no one handles; a SyntaxError and a script's own throw, each with its place.
+  page.run("window.onerror = (message, source, line, column, error) => { console.log('onerror', message, source, line, column, error instanceof TypeError); return message.includes('cancel'); };\n" +
+           "addEventListener('unhandledrejection', e => console.log('unhandledrejection', e.reason.message, e.promise instanceof Promise));\n" +
+           "setTimeout(() => { null.cancel; }, 1); setTimeout(() => { undefined.kept; }, 5); setTimeout(() => console.log('timers done'), 30); Promise.reject(new Error('nobody'));",
+           "https://site.test/app/errors.js")
+  until("timers done")
+  page.run("var fine = 1;\nthis is not lykos", "https://site.test/app/bad.js")
+  page.run("throw new RangeError('at the top')", "https://site.test/app/top.js")
+  page.run("console.log('still going', typeof fine)", "https://site.test/app/after.js")
+  show("errors")
+  // eval and new Function, as pages count on; code of the page reaches no file.
+  page.run("console.log(eval('1 + 2'), new Function('a', 'b', 'return a * b')(6, 7), (0, eval)('typeof window'), eval('declared + 1'));\n" +
+           "import('./lykos_page.ww').catch(e => console.log('import', e.name));",
+           "https://site.test/app/eval.js")
+  until("import")
+  show("eval")
+  // The document, the host's: events bubble from a node through the document to the window.
+  page.run("const b = document.createElement('button'); b.id = 'go'; document.appendChild(b);\n" +
+           "b.onclick = e => console.log('onclick', e.target === b, e.currentTarget === b, e.eventPhase);\n" +
+           "document.addEventListener('click', e => console.log('document', e.target.tagName, e.currentTarget === document, e.eventPhase));\n" +
+           "addEventListener('click', e => console.log('window', e.currentTarget === window, e.composedPath().length));\n" +
+           "addEventListener('click', e => console.log('capture', e.eventPhase), true);\n" +
+           "console.log(typeof document, document.getElementById('go') === b, b.parentNode === document);",
+           "https://site.test/app/dom.js")
+  page.send("click", "go")
+  show("document")
+  // postMessage, frames, load, resize.
+  page.run("addEventListener('message', e => console.log('message', e.data.n, e.origin, e.source === window)); postMessage({ n: 1 }, '*');\n" +
+           "requestAnimationFrame(t => console.log('frame', t)); const no = requestAnimationFrame(() => console.log('cancelled')); cancelAnimationFrame(no);\n" +
+           "addEventListener('load', e => console.log('load', e.target === window)); onload = function () { console.log('onload', this === window); };\n" +
+           "onresize = () => console.log('resize', innerWidth, innerHeight, devicePixelRatio);",
+           "https://site.test/app/frames.js")
+  until("message")
+  page.frame(16.0)
+  page.frame(32.0)
+  page.loaded()
+  page.resize(PageView(width = 1024.0, height = 768.0, scale = 1.0))
+  show("frames")
+  page.stop()
+}
+
+// expect: window ["console object true true true [object Window] true", "console number undefined undefined true 800 600 2 1920", "console 1 true"]
+// expect: location ["console https://site.test/app/index.html?q=1#top https://site.test https: site.test /app/index.html ?q=1 #top https://site.test/app/index.html?q=1#top", "moved https://site.test/app/index.html?q=1#two", "moved https://site.test/next?x=2", "console https://site.test/next?x=2 3 1", "console SecurityError", "navigate https://site.test/elsewhere", "navigate https://other.test/ replacing", "navigate https://site.test/next?x=2 replacing", "console hashchange https://site.test/app/index.html?q=1#top https://site.test/app/index.html?q=1#two"]
+// expect: storage ["console 1 from before from before null", "console 3 [ 'x', 'y' ] x function [object Storage]", "console session 1 undefined", "store https://site.test {\"x\": \"1\", \"y\": \"two\", \"getItem\": \"an item\"}"]
+// expect: dialogs ["alert hi", "alert ", "console true false Wolf null", "console (prefers-color-scheme: dark) false [object MediaQueryList]", "received title A page", "console change true change"]
+// expect: fetch ["GET https://open.test/data.txt from https://site.test", "GET https://shut.test/data.txt from https://site.test", "GET https://site.test/data.json", "OPTIONS https://open.test/data.txt from https://site.test", "OPTIONS https://open.test/data.txt from https://site.test", "PUT https://open.test/data.txt from https://site.test", "console cors cors open data yes null", "console fetch 5", "console fetched all", "console not allowed Error: CORS: header x-unwanted is not allowed by https://open.test", "console preflighted 200", "console shut TypeError Failed to fetch Error: CORS: https://shut.test/data.txt gives no Access-Control-Allow-Origin for https://site.test"]
+// expect: xhr ["GET https://shut.test/data.txt from https://site.test", "GET https://site.test/data.json", "GET https://site.test/hello.txt", "GET https://site.test/hello.txt", "GET https://site.test/hello.txt", "GET https://site.test/missing", "console InvalidStateError Failed to execute 'send' on 'XMLHttpRequest': The object's state must be OPENED.", "console abort 4", "console after abort 0", "console json 5", "console loadend 4", "console missing 404 Not Found", "console sync 4 héllo", "console xhr 1,2,3,4 200 OK héllo 1 \"content-type: text/plain; charset=utf-8\\r\\nx-mine: 1\\r\\n\" load 6 true", "console xhr all", "console xhr error 4 0 error"]
+// expect: errors ["console unhandledrejection nobody true", "error Uncaught (in promise) Error: nobody", "console onerror Uncaught TypeError: Cannot read properties of null (reading 'cancel') https://site.test/app/errors.js 3 0 true", "console onerror Uncaught TypeError: Cannot read properties of undefined (reading 'kept') https://site.test/app/errors.js 3 0 true", "error Uncaught TypeError: Cannot read properties of undefined (reading 'kept')", "console timers done", "console onerror Uncaught SyntaxError: Unexpected identifier 'is' https://site.test/app/bad.js 2 6 false", "error Uncaught SyntaxError: Unexpected identifier 'is'", "console onerror Uncaught RangeError: at the top https://site.test/app/top.js 1 0 false", "error Uncaught RangeError: at the top", "console still going undefined"]
+// expect: eval ["console 3 42 object 2", "console import Error"]
+// expect: document ["console object true true", "console capture 1", "console onclick true true 2", "console document BUTTON true 3", "console window true 3"]
+// expect: frames ["console message 1 https://site.test true", "console frame 16", "console load true", "console onload true", "console resize 1024 768 1"]

@@ -578,6 +578,19 @@ const std::string* providedFile(const fs::path& path) {
 }
 }  // namespace
 
+// The compiling thread's provided files, taken on by a thread that reads files for it (prefetch's
+// helpers): without them a helper that read one of them found no such file, and the import gave
+// no names, now and then, as the helpers took the files (2026-12-16, a page's dom.ww).
+struct ProvidedHere {
+    const std::unordered_map<std::string, std::string>* given;
+    std::string folder;
+    ProvidedHere() : given(provided), folder(providedFolder()) {}
+    void takeOn() const {
+        provided = given;
+        providedFolder() = folder;
+    }
+};
+
 std::string providedNames();  // for Snippy's translator: the names of the files the host gave
 
 bool readFile(const std::string& path, std::string& out) {
@@ -10835,7 +10848,9 @@ void CompilerSession::prefetch(const std::vector<std::pair<std::string, std::str
     std::vector<Prefetched*> slots;
     for (const auto& [key, name] : todo) slots.push_back(&prefetched_[key]);
     std::atomic<size_t> next{0};
+    const ProvidedHere here;
     auto work = [&] {
+        here.takeOn();
         for (size_t i = next++; i < todo.size(); i = next++) {
             Prefetched& p = *slots[i];
             const std::string& key = todo[i].first;
